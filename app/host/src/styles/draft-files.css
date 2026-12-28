@@ -36,7 +36,6 @@
 }
 .draft-files .composer-att__btn > svg { flex: none; color: var(--st-ink-muted); }
 .draft-files .composer-att[data-kind=pdf] .composer-att__btn > svg:first-child { color: var(--st-danger-text); }
-.draft-files .composer-att__btn > svg:last-child { color: var(--st-accent-text); }
 .draft-files .composer-att__btn small { font: inherit; color: var(--st-ink-muted); }
 .draft-files .composer-att .st-btn--icon, .draft-files__issue .st-btn--icon { flex: none; width: 27px; height: 27px; }
 .draft-files__summary, .draft-files__issue {

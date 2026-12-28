@@ -562,6 +562,8 @@ export function ChatScreen() {
             letGo(el);
             if (pinned.current)
                 el.scrollTop = el.scrollHeight;
+            else
+                setAwayFromBottom(page.newer || distanceFromBottom(el) > PILL_DISTANCE);
             setLastPromptOff(promptOffset(el));
         });
         ro.observe(inner);
@@ -862,6 +864,7 @@ export function ChatScreen() {
         }} onWheel={(e) => {
             readerInput.current = Date.now();
             if (wheelLeavesBottom(e.deltaY) && e.currentTarget.scrollTop > 0) pinned.current = false;
+            else if (e.deltaY > 0 && distanceFromBottom(e.currentTarget) <= FOLLOW_SLACK) pinned.current = true;
         }} onTouchMove={() => { readerInput.current = Date.now(); }} onPointerDown={() => { readerInput.current = Date.now(); }} onKeyDown={(e) => {
             readerInput.current = Date.now();
             if (KEYS_UP.has(e.key) && e.target === e.currentTarget && e.currentTarget.scrollTop > 0) pinned.current = false;
@@ -1048,12 +1051,24 @@ function readerHasSelection(scroller: HTMLElement): boolean {
     return !!sel && !sel.isCollapsed && !!sel.anchorNode && scroller.contains(sel.anchorNode) && sel.toString().trim().length > 0;
 }
 const NO_QUOTES: Quote[] = [];
-function cleanQuotePreview(raw: string): string {
+export function cleanQuotePreview(raw: string): string {
     return raw
         .split('\n')
+        .filter(line => !/^\s*(?:`{3,}|~{3,})/.test(line))
         .filter(line => !/^\s*\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?\s*$/.test(line))
-        .map(line => line.replace(/^\s*\|\s*|\s*\|\s*$/g, '').replace(/\s*\|\s*/g, ' · '))
+        .filter(line => !/^\s*(?:(?:-\s*){3,}|(?:\*\s*){3,}|(?:_\s*){3,})$/.test(line))
+        .map(line => line
+            .replace(/^\s*\|\s*|\s*\|\s*$/g, '')
+            .replace(/\s*\|\s*/g, ' · ')
+            .replace(/^\s*(?:#{1,6}\s+|>\s?|[-*+]\s+)/, ''))
         .join(' ')
+        .replace(/!\[([^\]]*)\]\([^\s)]+\)/g, '$1')
+        .replace(/\[([^\]]+)\]\([^\s)]+\)/g, '$1')
+        .replace(/`+([^`]+)`+/g, '$1')
+        .replace(/\*\*([^*]+)\*\*/g, '$1')
+        .replace(/__([^_]+)__/g, '$1')
+        .replace(/~~([^~]+)~~/g, '$1')
+        .replace(/\*([^*\s][^*\n]*?[^*\s]|[^*\s])\*/g, '$1')
         .replace(/\s+/g, ' ')
         .trim();
 }
@@ -1632,7 +1647,7 @@ function MessageView({ message, branchDisabled, onReviewDraft, planApproval, ret
     const hasRecovery = !!m.error && isLast && (!!failedRemote || !!contextRecovery(m.errorCode, chatMode).onRetry);
     return (<div className="st-msg st-msg--assistant" data-message-id={m.id} data-last={isLast || undefined} data-streaming={m.streaming || undefined} data-error={m.error ? 'true' : undefined}>
       {activeSession && (m.memoriesUsed?.length || m.handoffLimits) ? <ContextDisclosure message={m} sessionId={activeSession}/> : null}
-      {m.reasoning ? <ReasoningBlock message={m} workSteps={workLog?.steps} hasStageChecklist={hasStage}/> : null}
+      {m.reasoning ? <ReasoningBlock message={m} workSteps={stageSummary ? undefined : workLog?.steps} hasStageChecklist={hasStage}/> : null}
       {hasStage &&
         <StageChecklist summary={stageSummary} streaming={!!m.streaming}
           startedAt={m.streaming ? (Date.parse(m.at) || undefined) : undefined}

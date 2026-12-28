@@ -17,7 +17,7 @@
   max-width: 100%;
   min-height: 30px;
   padding: 4px 8px;
-  margin-inline-start: -8px;
+  margin-inline-start: 0;
   color: var(--st-ink-muted);
   font-size: var(--st-fs-xs);
   font-weight: 500;
@@ -114,7 +114,7 @@
   background: color-mix(in srgb, var(--st-ink) 6%, transparent);
   color: var(--st-ink-soft);
 }
-.chatcol .st-msg .stage-card:not([open]) { width: fit-content; max-width: 100%; }
+.chatcol .st-msg .stage-card:not([open]) { width: fit-content; max-width: calc(100% + 8px); margin-inline-start: -8px; }
 .chatcol .stage-card__chev { flex: none; margin-inline-start: 2px; transform: rotate(-90deg); opacity: 0.78; transition: transform var(--st-t-control) var(--st-ease-standard); }
 .chatcol .stage-card[open] .stage-card__chev { margin-inline-start: auto; transform: rotate(0deg); }
 .chatcol .stage-card__time { margin-inline: 0; font-size: var(--st-fs-xs); font-variant-numeric: tabular-nums; color: var(--st-ink-muted); }

@@ -10,13 +10,23 @@ const SKIP_DIR = /^(?:\.|node_modules$|__pycache__$|\$)/;
 const MAX_FILES = 4000, MAX_TEXT = 200_000, MAX_TOTAL = 24_000_000, BUDGET_MS = 1500;
 
 const TYPES = {
-  html: ['html', 'htm'], markdown: ['md', 'markdown'], pdf: ['pdf'], csv: ['csv', 'tsv'],
+  html: ['html', 'htm'], markdown: ['md', 'mdx', 'markdown'], pdf: ['pdf'], csv: ['csv', 'tsv'],
   image: ['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp', 'ico'],
-  code: ['js', 'mjs', 'cjs', 'ts', 'tsx', 'jsx', 'py', 'rs', 'go', 'java', 'c', 'h', 'cpp', 'cs', 'sh', 'ps1', 'bat', 'css', 'json', 'yaml', 'yml', 'toml', 'xml', 'sql', 'rb', 'php', 'swift', 'kt'],
-  text: ['txt', 'log', 'ini', 'cfg'],
+  code: [
+    'js', 'mjs', 'cjs', 'ts', 'tsx', 'jsx', 'mts', 'cts', 'py', 'pyi', 'rs', 'go', 'java',
+    'c', 'h', 'cc', 'cpp', 'cxx', 'hh', 'hpp', 'hxx', 'cu', 'cuh', 'inl', 'ipp',
+    'cs', 'sh', 'bash', 'zsh', 'ps1', 'bat', 'cmd',
+    'css', 'scss', 'less', 'sass', 'vue', 'svelte', 'astro',
+    'json', 'jsonc', 'jsonl', 'yaml', 'yml', 'toml', 'xml', 'sql', 'graphql', 'gql', 'prisma',
+    'rb', 'php', 'swift', 'kt', 'kts', 'dart', 'scala', 'r', 'jl', 'ex', 'exs', 'erl', 'hs', 'clj', 'groovy', 'gradle',
+    'cmake', 'metal', 'hlsl', 'glsl', 'wgsl', 'proto', 'zig', 'lua', 'dockerfile', 'makefile', 'mk', 'tf', 'nix',
+  ],
+  text: ['txt', 'log', 'ini', 'cfg', 'conf', 'env', 'rst'],
 };
 export function fileType(path) {
-  const ext = extname(String(path)).slice(1).toLowerCase();
+  const name = basename(String(path)).toLowerCase();
+  if (name === 'dockerfile' || name === 'makefile' || name === 'gnumakefile' || name === 'cmakelists.txt') return 'code';
+  const ext = extname(name).slice(1);
   for (const [type, list] of Object.entries(TYPES)) if (list.includes(ext)) return type;
   return 'other';
 }

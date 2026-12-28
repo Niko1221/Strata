@@ -5286,6 +5286,9 @@ html[data-motion='reduced'] .nav-update-btn__pulse { animation: none; }
   right: 20px;
   gap: 8px;
 }
+.app:has(.chatsplit[data-preview='true']) .st-toasts {
+  top: 112px;
+}
 .st-toast,
 .st-toast--toned {
   align-items: flex-start;
@@ -5341,7 +5344,7 @@ html[data-motion='reduced'] .nav-update-btn__pulse { animation: none; }
   color: var(--st-ink-muted);
 }
 .error-notice {
-  align-items: center;
+  align-items: flex-start;
   gap: 8px;
   padding: 7px 11px;
   margin: 8px 0;
@@ -5353,7 +5356,8 @@ html[data-motion='reduced'] .nav-update-btn__pulse { animation: none; }
   line-height: 1.4;
 }
 .error-notice > svg {
-  margin-top: 0;
+  flex: none;
+  margin-top: 2px;
   color: var(--st-danger-text);
 }
 .error-notice strong {

@@ -129,6 +129,7 @@ import { fileType } from './agent/deliverables.mjs';
 const MIME = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', svg: 'image/svg+xml', bmp: 'image/bmp', ico: 'image/x-icon', pdf: 'application/pdf' };
 export const mimeOf = file => MIME[String(file).split('.').pop().toLowerCase()] ?? 'application/octet-stream';
 const MAX_PREVIEW_TEXT = 1_000_000;
+const BINARY_PREVIEW_EXT = /\.(?:zip|tar|gz|tgz|bz2|xz|7z|rar|exe|dll|so|dylib|wasm|bin|dat|o|obj|a|lib|pdb|gguf|strata|safetensors|onnx|pt|pth|ckpt|mp4|webm|mov|mkv|avi|mp3|wav|m4a|ogg|flac|docx?|xlsx?|pptx?|sqlite|db|dmg|iso|msi|appimage|deb|rpm|whl|jar|class|pyc)$/i;
 
 /** A small CSV/TSV reader for the table preview: quotes, doubled quotes, commas/tabs inside quotes. */
 export function parseCsv(text, delimiter = ',', maxRows = 500) {
@@ -156,11 +157,12 @@ export function previewFile(root, rawPath, sessionId) {
   const base = { kind, name: basename(file), path: file, size: st.size, mtime: Math.round(st.mtimeMs), url: pathToFileURL(file).href };
   const raw = `/api/files/raw?sessionId=${encodeURIComponent(sessionId)}&path=${encodeURIComponent(file)}`;
   if (kind === 'image' || kind === 'pdf') return { ...base, rawUrl: raw, mime: mimeOf(file) };
-  if (kind === 'other') return { ...base, note: 'This kind of file has no preview. Open it in its own app.' };
-  if (st.size > MAX_PREVIEW_TEXT) return { ...base, note: 'This file is too big to show here. Open it in its own app.' };
+  if (kind === 'other' && BINARY_PREVIEW_EXT.test(file)) return { ...base, note: 'This kind of file has no preview. Open it in its own app.' };
+  if (st.size > MAX_PREVIEW_TEXT) return { ...base, note: kind === 'other' ? 'This kind of file has no preview. Open it in its own app.' : 'This file is too big to show here. Open it in its own app.' };
   const buf = readBytes(file);
   if (buf.subarray(0, 2048).includes(0)) return { ...base, kind: 'other', note: 'This file is not text, so it has no preview.' };
   const text = buf.toString('utf8');
+  if (kind === 'other') return { ...base, kind: 'text', text };
   if (kind === 'csv') {
     const limit = 500;
     const rows = parseCsv(text, file.toLowerCase().endsWith('.tsv') ? '\t' : ',', limit + 1);

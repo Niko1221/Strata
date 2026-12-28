@@ -120,6 +120,8 @@ function inlineMarks(text: string, onOpenLink?: (url: string) => void, imageSess
             return renderInlineCode(part.slice(1, -1), i, handlers);
         if (part.startsWith('**') && part.endsWith('**'))
             return <strong key={i}>{part.slice(2, -2)}</strong>;
+        if (part.startsWith('~~') && part.endsWith('~~') && part.length > 4)
+            return <del key={i}>{part.slice(2, -2)}</del>;
         if (part.startsWith('*') && part.endsWith('*'))
             return <em key={i}>{part.slice(1, -1)}</em>;
         const link = part.match(/^\[([^\]]+)\]\(([^)]+)\)$/);
@@ -204,10 +206,11 @@ export function failedCall(lines: string[], at: number): { raw: string; end: num
     const raw = out.join('\n');
     return /<function=|<parameter=/.test(raw) ? { raw: raw.trim(), end, rest } : null;
 }
+const THEMATIC_BREAK = /^\s*(?:(?:-\s*){3,}|(?:\*\s*){3,}|(?:_\s*){3,})$/;
 /** Does this line continue the paragraph above it, or does it start a block of its own? */
 export function continuesParagraph(lines: string[], at: number): boolean {
     const line = lines[at];
-    if (!line.trim() || openFence(line) || failedCall(lines, at) || /^(#{1,6})\s+(.+)$/.test(line) || /^\s*[-*+]\s+\S/.test(line) || /^\s*\d+[.)]\s+\S/.test(line) || /^>\s?/.test(line))
+    if (!line.trim() || openFence(line) || failedCall(lines, at) || THEMATIC_BREAK.test(line) || /^(#{1,6})\s+(.+)$/.test(line) || /^\s*[-*+]\s+\S/.test(line) || /^\s*\d+[.)]\s+\S/.test(line) || /^>\s?/.test(line))
         return false;
     if (line.includes('|') && at + 1 < lines.length && /^\s*\|?\s*:?-{3,}/.test(lines[at + 1]))
         return false;
@@ -231,9 +234,7 @@ const CodeFenceBlock = memo(function CodeFenceBlock({ language, code, lineCount,
         aria-label={tr(wrap ? 'Unwrap lines' : 'Wrap lines')} title={tr(wrap ? 'Unwrap lines' : 'Wrap lines')}
         onClick={() => setWrap(v => !v)}>{tr('Wrap')}</button>;
     const copy = <CopyBtn text={code} label="Code" title="Copy code" size={15} showLabel/>;
-    const source = incomplete
-      ? <pre tabIndex={0} className={wrap ? 'syntax-code is-wrapped' : 'syntax-code'}><code>{code}</code></pre>
-      : <SyntaxCode text={code} language={language} lineNumbers={multiLine} wrap={wrap}/>;
+    const source = <SyntaxCode text={code} language={language} lineNumbers={multiLine} wrap={wrap} highlight={!incomplete}/>;
     return (<div className="st-code" data-wrapped={wrap || undefined}>
       <div className="st-code__head">
         <span className="st-code__lang">
@@ -453,8 +454,13 @@ const MarkdownSegment = memo(function MarkdownSegment({ text, onOpenLink, previe
         }
         const heading = line.match(/^(#{1,6})\s+(.+)$/);
         if (heading) {
-            const Tag = heading[1].length <= 2 ? 'h2' : heading[1].length === 3 ? 'h3' : 'h4';
+            const Tag = heading[1].length === 1 ? 'h1' : heading[1].length === 2 ? 'h2' : heading[1].length === 3 ? 'h3' : 'h4';
             nodes.push(<Tag key={i}>{tr(inline(heading[2], onOpenLink, imageSession, fileHandlers))}</Tag>);
+            i++;
+            continue;
+        }
+        if (THEMATIC_BREAK.test(line)) {
+            nodes.push(<hr className="md-hr" key={i}/>);
             i++;
             continue;
         }

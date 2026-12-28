@@ -143,6 +143,7 @@
 .chatcol {
   container: conversation / inline-size;
   --chat-width: 780px;
+  /* 57ch renders 68 median / 72 max chars per line in measure.mjs (45-75 band); 58ch jumps to 78. */
   --st-measure: 57ch;
   --st-stage-bg: var(--chat-paper);
   --chat-gap: clamp(14px, 3.8cqi, 32px);
@@ -228,11 +229,9 @@
   font: 400 14px/1.45 var(--st-font);
 }
 .chatcol .chat__inner > .st-msg--user + [data-plan-approval],
-.chatcol .st-msg--assistant:has(> .st-msg__meta) + .st-msg--user {
+.chatcol .st-msg--assistant:has(> .st-msg__meta) + .st-msg--user,
+.chatcol .st-msg--user + .st-msg--assistant {
   margin-block-start: calc(-1 * var(--turn-gap));
-}
-@container conversation (width < 780px) {
-  .chatcol .st-msg--user + .st-msg--assistant { margin-block-start: calc(-1 * var(--turn-gap)); }
 }
 .chatcol .st-msg--user .st-bubble__text { font: inherit; }
 .chatcol .st-prompt-body {
@@ -288,7 +287,7 @@ html[data-motion='reduced'] .chatcol .st-prompt-toggle__chev { transition: none;
   font-size: var(--st-content-fs, 17px);
   font-family: var(--chat-prose);
   font-weight: 400;
-  line-height: 1.64;
+  line-height: 1.62;
   color: var(--chat-text);
   padding: 0;
   letter-spacing: -0.003em;
@@ -297,9 +296,25 @@ html[data-motion='reduced'] .chatcol .st-prompt-toggle__chev { transition: none;
   max-width: var(--st-measure);
   margin-block: 0 .82em;
 }
+.chatcol .st-msg--assistant .st-bubble :is(p, li):has(.md-code--file) {
+  line-height: 1.68;
+}
 .chatcol .st-msg--assistant .st-bubble > :is(ol, ul, blockquote) {
   max-width: min(100%, calc(var(--st-measure) + 2.4em));
   margin-block: 0 .88em;
+}
+.chatcol .st-msg--assistant .st-bubble > .md-hr,
+.st-bubble > .md-hr,
+.document-markdown > .md-hr {
+  border: 0;
+  border-top: 1px solid var(--chat-edge, var(--st-line));
+  margin-block: 1.25em;
+  height: 0;
+}
+.chatcol .st-msg--assistant .st-bubble del,
+.document-markdown del {
+  color: var(--st-ink-muted);
+  text-decoration-thickness: 1.5px;
 }
 .chatcol .st-msg--assistant .st-bubble > :is(h1, h2, h3, h4) {
   color: var(--st-ink);
@@ -337,19 +352,16 @@ html[data-motion='reduced'] .chatcol .st-prompt-toggle__chev { transition: none;
   color: var(--st-ink-soft);
 }
 
-/* Reuse the space beside a desktop prompt for its controls. Focus or hover
-   never moves the next turn. Narrow views retain the separate action row. */
+/* Keep a compact single-row hover bar directly beneath the right-aligned user bubble
+   at all widths so desktop prompts breathe up to 82% without a 222px left gutter squeeze. */
 .chatcol .st-msg__actions { margin: 0; gap: 2px; }
 .chatcol .st-msg__meta { font-family: var(--st-font); }
-.chatcol .st-msg--user .st-msg__meta { font-size: var(--st-fs-sm); }
-@container conversation (min-width: 780px) {
-  .app:not([data-focus='true']) .chatcol .chat__inner > .st-msg--user {
-    flex-direction: row-reverse;
-    align-items: flex-end;
-    column-gap: 12px;
-  }
-  .app:not([data-focus='true']) .chatcol .st-msg--user > .st-bubble { max-width: calc(100% - 222px); }
-  .app:not([data-focus='true']) .chatcol .st-msg--user .st-msg__meta { width: auto; align-self: center; }
+.chatcol .st-msg--user .st-msg__meta {
+  width: 100%;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--st-fs-sm);
 }
 .chatcol .st-msg--assistant .st-msg__meta { align-items: center; flex-wrap: wrap; gap: 4px 10px; margin-top: 8px; }
 .chatcol .st-msg--assistant .response-stats {
@@ -565,6 +577,9 @@ html[data-motion='reduced'] .chatcol .st-prompt-toggle__chev { transition: none;
   background: color-mix(in srgb, var(--chat-field) 65%, var(--chat-paper));
   box-shadow: inset 0 1px var(--st-specular-soft);
 }
+:root:not([data-theme='dark']) .chatcol .st-code {
+  background: #f4f6f9;
+}
 .chatcol .chat-table .md-table-wrap {
   max-width: 100%;
   margin: 0;
@@ -578,16 +593,33 @@ html[data-motion='reduced'] .chatcol .st-prompt-toggle__chev { transition: none;
   text-align: start;
   vertical-align: top;
 }
+.chat-table .md-table :is(th, td .md-code) {
+  white-space: nowrap;
+}
 .chat-table .md-table th {
   font-size: .92em;
-  color: var(--st-ink-soft);
-  font-weight: 500;
+  color: var(--st-ink);
+  font-weight: 600;
+  background: color-mix(in srgb, var(--st-ink) 5%, transparent);
 }
 .chat-table > .st-code__copy {
   display: flex;
   margin-block-end: 6px;
   margin-inline-start: auto;
+  opacity: 0;
+  transition: opacity var(--st-t-control) var(--st-ease-standard);
 }
+.chat-table:is(:hover, :focus-within) > .st-code__copy,
+.chat-table > .st-code__copy[data-copied] {
+  opacity: 1;
+}
+@media (hover: none) {
+  .chat-table > .st-code__copy { opacity: 1; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .chat-table > .st-code__copy { transition: none; }
+}
+html[data-motion='reduced'] .chat-table > .st-code__copy { transition: none; }
 .chatcol :is(h1, h2, h3, h4):has(+ .chat-table) {
   padding-inline-end: 10rem;
 }
@@ -652,6 +684,11 @@ html[data-motion='reduced'] .chatcol .st-prompt-toggle__chev { transition: none;
   background: transparent;
 }
 .chatcol .st-code__actions > .st-btn--icon { width: 32px; padding: 0; }
+.chatcol .st-code__actions > .st-code__copy,
+.code-reader .st-code__copy {
+  min-width: 6.4rem;
+  justify-content: center;
+}
 .chatcol :is(.st-code__actions, .chat-table) .st-btn:is(:hover, [data-copied]) {
   background: var(--st-fill-hover);
   color: var(--st-ink);
@@ -667,20 +704,22 @@ html[data-motion='reduced'] .chatcol .st-prompt-toggle__chev { transition: none;
   min-width: 0;
   max-height: min(54dvh, 640px);
   overflow: auto;
-  font: max(15px, var(--st-fs-read-sm))/1.58 var(--st-font-mono);
+  font: max(13px, .84em)/1.58 var(--st-font-mono);
   padding: 14px 16px;
   tab-size: 4;
   color: var(--st-code-ink);
-  --syntax-comment: var(--st-code-muted);
-  --syntax-operator: var(--st-code-muted);
+  --syntax-comment: #57606a;
+  --syntax-operator: #57606a;
   --syntax-attr: var(--syntax-type);
-  --syntax-keyword: #844760;
-  --syntax-type: #36647d;
-  --syntax-function: #605488;
-  --syntax-string: #32695b;
-  --syntax-number: #855829;
+  --syntax-keyword: #a42048;
+  --syntax-type: #0a588a;
+  --syntax-function: #0550ae;
+  --syntax-string: #116329;
+  --syntax-number: #953800;
 }
 [data-theme='dark'] :is(.chatcol .st-code, .code-reader) pre.syntax-code {
+  --syntax-comment: var(--st-code-muted);
+  --syntax-operator: var(--st-code-muted);
   --syntax-keyword: #d7a4b7;
   --syntax-type: #9dc2da;
   --syntax-function: #c1b6e0;
@@ -688,8 +727,12 @@ html[data-motion='reduced'] .chatcol .st-prompt-toggle__chev { transition: none;
   --syntax-number: #d6bc98;
 }
 .chatcol .st-code pre.syntax-code :is(code, .syntax-text) { font: inherit; }
-.chatcol .st-code pre.code-preview { padding-inline: 0; }
-.chatcol .st-code .syntax-gutter { color: var(--st-code-muted); font-size: var(--st-fs-xs); }
+.chatcol .st-code pre.syntax-code.code-preview,
+.code-reader pre.syntax-code.code-preview { padding: 14px 0; min-width: 0; }
+.chatcol .st-code .code-preview .syntax-line,
+.code-reader .code-preview .syntax-line { min-height: 1.58em; align-items: baseline; }
+.chatcol .st-code .syntax-gutter,
+.code-reader .syntax-gutter { color: var(--st-code-muted); font-size: var(--st-fs-xs); line-height: 1.58; }
 .code-reader .dialog-head, .code-reader .dialog-head__actions { flex-wrap: wrap; gap: 8px; }
 .code-reader .dialog-head h2 { overflow-wrap: anywhere; }
 .code-reader .dialog-head__actions { max-width: 100%; margin-inline-start: auto; }
@@ -716,9 +759,9 @@ html[data-motion='reduced'] .chatcol .st-prompt-toggle__chev { transition: none;
 @container conversation (max-width: 390px) {
   .chatcol :is(h1, h2, h3, h4):has(+ .chat-table) { padding-inline-end: 40px; }
   .chatcol .st-code__copy-text { display: none; }
-  .chatcol .st-code__copy.st-btn { width: 32px; padding-inline: 0; }
+  .chatcol .st-code__copy.st-btn { width: 32px; min-width: 32px; padding-inline: 0; }
 }
 @media (max-width: 480px) {
   .code-reader .st-code__copy-text { display: none; }
-  .code-reader .st-code__copy.st-btn { width: 32px; padding-inline: 0; }
+  .code-reader .st-code__copy.st-btn { width: 32px; min-width: 32px; padding-inline: 0; }
 }

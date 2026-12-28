@@ -78,7 +78,7 @@ export const DraftAttachments = memo(function DraftAttachments({ owner, onPrevie
         return <div key={id} className="composer-att" data-kind={kind} data-state={state}>
           {state === 'ready' ?
             <button type="button" className="composer-att__btn" title={[name,format,size,label].filter(Boolean).join(' · ')} aria-label={[tr('Preview {0}', [name]),format,size,label].filter(Boolean).join(' · ')} onClick={() => onPreview({ ...draftPreview(file), title: name })}>
-              {details}<Icon name="check" size={14}/>
+              {details}
             </button> :
             <span className="composer-att__btn" title={name} role="status">{details}<small>{label}</small></span>}
           <IconBtn name="x" size={14} title={tr('Remove {0}', [name])} onClick={() => { removeDraftFile(owner, id); focus(); }}/>
