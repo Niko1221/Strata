@@ -278,6 +278,7 @@ int compile_hy4_v2_library(mtl::Context& cx, const std::string& msl_dir, bool en
         files.push_back(msl_dir + "/hy4_indexer_v2.metal");
         files.push_back(msl_dir + "/hy4_mla_mpp_v3.metal");
         files.push_back(msl_dir + "/hy4_hcp_v3.metal");
+        files.push_back(msl_dir + "/hy4_pp_turbo_v4.metal");
         return cx.compile_try(files, prelude, false, &err);
     }
 
@@ -309,14 +310,29 @@ int compile_hy4_v2_library(mtl::Context& cx, const std::string& msl_dir, bool en
         }
         ofs.write(mla_v3_src.data(), (std::streamsize)mla_v3_src.size());
     }
+    const std::string pp_v4_src = strip_mpp_blocks(mtl::read_file(msl_dir + "/hy4_pp_turbo_v4.metal"));
+    const std::string tmp_v4_path = "/tmp/hy4_pp_v4_nompp_" + std::to_string((long)::getpid()) + "_" +
+                                    std::to_string((unsigned long long)seq_id) + ".metal";
+    {
+        std::ofstream ofs(tmp_v4_path, std::ios::binary | std::ios::trunc);
+        if (!ofs) {
+            std::remove(tmp_path.c_str());
+            std::remove(tmp_mla_path.c_str());
+            err = "failed to write stripped non-MPP PP v4 shader to " + tmp_v4_path;
+            return -1;
+        }
+        ofs.write(pp_v4_src.data(), (std::streamsize)pp_v4_src.size());
+    }
     files.push_back(tmp_path);
     files.push_back(msl_dir + "/hy4_gpu_route_v2.metal");
     files.push_back(msl_dir + "/hy4_indexer_v2.metal");
     files.push_back(tmp_mla_path);
     files.push_back(msl_dir + "/hy4_hcp_v3.metal");
+    files.push_back(tmp_v4_path);
     const int lib = cx.compile_try(files, prelude, false, &err);
     std::remove(tmp_path.c_str());
     std::remove(tmp_mla_path.c_str());
+    std::remove(tmp_v4_path.c_str());
     return lib;
 }
 
@@ -383,15 +399,22 @@ void V2DispatchStats::reset() {
     trunk_mla_v3_hits.store(0, std::memory_order_relaxed);
     hcp_v3_hits.store(0, std::memory_order_relaxed);
     dfly_v2_gemv16_hits.store(0, std::memory_order_relaxed);
+    v4_unabs_swa_hits.store(0, std::memory_order_relaxed);
+    v4_dsa_mpp_hits.store(0, std::memory_order_relaxed);
+    v4_moe_bucket_hits.store(0, std::memory_order_relaxed);
+    v4_idx_mpp_hits.store(0, std::memory_order_relaxed);
+    v4_hc_pf_hits.store(0, std::memory_order_relaxed);
+    v4_post_hc_hits.store(0, std::memory_order_relaxed);
 }
 
 std::string V2DispatchStats::format_dispatch_stats() const {
-    char buf[640];
+    char buf[768];
     std::snprintf(
         buf, sizeof(buf),
         "HY4_FLASH_V2_DISPATCH_STATS mpp_dense=%llu mpp_moe=%llu m3_qmm=%llu m3_moe=%llu "
         "gpu_route=%llu idx_v2=%llu mla_f16=%llu dfly_batched=%llu gemv16=%llu "
-        "wcache_hit=%llu wcache_miss=%llu engram_pool=%llu mla_v3=%llu hcp_v3=%llu dfly_gv16=%llu",
+        "wcache_hit=%llu wcache_miss=%llu engram_pool=%llu mla_v3=%llu hcp_v3=%llu dfly_gv16=%llu "
+        "v4_unabs_swa=%llu v4_dsa_mpp=%llu v4_moe_bkt=%llu v4_idx_mpp=%llu v4_hc_pf=%llu v4_post_hc=%llu",
         (unsigned long long)mpp_dense_hits.load(std::memory_order_relaxed),
         (unsigned long long)mpp_moe_hits.load(std::memory_order_relaxed),
         (unsigned long long)m3_qmm_hits.load(std::memory_order_relaxed),
@@ -406,7 +429,13 @@ std::string V2DispatchStats::format_dispatch_stats() const {
         (unsigned long long)engram_pool_jobs.load(std::memory_order_relaxed),
         (unsigned long long)trunk_mla_v3_hits.load(std::memory_order_relaxed),
         (unsigned long long)hcp_v3_hits.load(std::memory_order_relaxed),
-        (unsigned long long)dfly_v2_gemv16_hits.load(std::memory_order_relaxed));
+        (unsigned long long)dfly_v2_gemv16_hits.load(std::memory_order_relaxed),
+        (unsigned long long)v4_unabs_swa_hits.load(std::memory_order_relaxed),
+        (unsigned long long)v4_dsa_mpp_hits.load(std::memory_order_relaxed),
+        (unsigned long long)v4_moe_bucket_hits.load(std::memory_order_relaxed),
+        (unsigned long long)v4_idx_mpp_hits.load(std::memory_order_relaxed),
+        (unsigned long long)v4_hc_pf_hits.load(std::memory_order_relaxed),
+        (unsigned long long)v4_post_hc_hits.load(std::memory_order_relaxed));
     return buf;
 }
 

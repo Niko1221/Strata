@@ -362,6 +362,17 @@ kernel void hy4_v2_indexer_score_pf_f16(device const float* iq [[buffer(0)]], de
         float s[64 * 32];            // 8 KiB: 64 (tok, head) x 32 pool scores
     } u;
     const uint t0 = tgp.y * 4u, g0 = tgp.x * 32u;
+    const uint nt_blk = min(4u, a.n_tok - t0);
+    int max_pos = -1;
+    for (uint tl = 0u; tl < nt_blk; ++tl) max_pos = max(max_pos, pos[t0 + tl]);
+    const int min_pool_end = int(a.kpool) * int(g0) + int(a.kpool) - 1;
+    if (min_pool_end > max_pos) {
+        if (tid < 128u) {
+            const uint tl = tid >> 5, gl = tid & 31u;
+            if (tl < nt_blk && g0 + gl < a.n_pool) score[ulong(t0 + tl) * a.s_stride + g0 + gl] = -INFINITY;
+        }
+        return;
+    }
     for (uint i = tid; i < 32u * 32u; i += 256u) {
         const uint r = i >> 5, c = i & 31u;
         const uint g = g0 + r;

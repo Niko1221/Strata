@@ -17,6 +17,7 @@
 #include <cstring>
 #include <functional>
 #include <map>
+#include <thread>
 
 namespace strata::hy4_flash {
 namespace {
@@ -319,6 +320,49 @@ struct Hy4V3ElemF16Args {
     float limit;
 };
 
+// Mirror structs for v4 Metal Prefill Turbo shaders (hy4_pp_turbo_v4.metal).
+struct Hy4V4QbHmArgs {
+    uint32_t n_tok, t_pad, n_head, head_dim, n_rot;
+    float theta_scale;
+    uint32_t pos_stride, mlen1, mlen2;
+};
+struct Hy4V4PackKvArgs {
+    uint32_t swa_total, s_pad, kv_stride;
+};
+struct Hy4V4DqTransKbArgs {
+    uint32_t n_head, kv_lora, nope, row_bytes, head_bytes;
+};
+struct Hy4V4BatchedGemmArgs {
+    int32_t M, N, K, ldc;
+    uint64_t w_stride_h, y_stride_h;
+};
+struct Hy4V4UnabsSwaArgs {
+    uint32_t n_tok, t_pad, n_head, swa_prev, swa_total, s_pad, window;
+    float kq_scale;
+};
+struct Hy4V4QPackDsaArgs {
+    uint32_t n_head, qk_dim, nope_dim, kv_lora, kv_w;
+};
+struct Hy4V4BucketPlanArgs {
+    uint32_t n_ent, topk, n_expert, n_blocks, gu_gx, dn_gx, n_latent, n_ff, n_tok, tile_cap;
+};
+struct Hy4V4CombineArgs {
+    uint32_t n_latent, topk, n_tok, flags;
+};
+struct Hy4V4HcPrePfArgs {
+    uint32_t n_embd, x_stride, fn_row_bytes, n_tok, flags;
+    float eps, norm_eps, hc_eps, hc_mag;
+};
+struct Hy4V4PostHcArgs {
+    uint32_t n_embd, x_stride, y_stride;
+    float eps;
+};
+struct Hy4V4MoeMatArgs {
+    uint64_t w_off, w_stride;
+    uint32_t row_bytes, K, N;
+    float limit;
+};
+
 constexpr uint32_t kV3MlaMaxSplits = 8;
 constexpr uint32_t kV3MlaWsStride = 514;
 constexpr uint32_t kV3HcParts = 24;
@@ -408,6 +452,21 @@ struct Forward::Impl {
     mtl::Pipeline p_v3_mla_mpp, p_v3_mla_mpp_tsh, p_v3_mla_simd, p_v3_mla_simd_tsh, p_v3_mla_reduce;
     mtl::Pipeline p_v3_hc_reduce, p_v3_rms_f16, p_v3_gate_mul_f16, p_v3_swiglu_f16;
     std::map<int, mtl::Pipeline> v3_hc_part_;
+    // v4 Metal Prefill Turbo pipelines (hy4_pp_turbo_v4.metal)
+    mtl::Pipeline p_v4_qb_hm, p_v4_qb_hm_mrope, p_v4_pack_kv, p_v4_bgemm_m3;
+    mtl::Pipeline p_v4_bgemm_mpp_64, p_v4_bgemm_mpp_128, p_v4_unabs_swa_mpp, p_v4_unabs_swa_m3;
+    mtl::Pipeline p_v4_q_pack_dsa, p_v4_dsa_mpp_f16, p_v4_idx_score_pf_mpp;
+    mtl::Pipeline p_v4_mm_scan_bucket, p_v4_moe_swiglu_f16, p_v4_mm_combine_f16, p_v4_post_norm_hc_post;
+    std::map<int, mtl::Pipeline> v4_dq_tkb_, v4_dq_f16_, v4_hc_pre_pf_;
+    std::map<std::pair<int, int>, mtl::Pipeline> v4_moe_mm_;     // (format, TM=64|32|16)
+    std::map<std::pair<int, int>, mtl::Pipeline> v4_moe_upglu_;  // (format, TM=64|32|16) fused Up+SwiGLU -> HS
+    bool v4_use_unabs_swa = true;
+    bool v4_use_dsa_mpp = true;
+    bool v4_use_moe_bucket = true;
+    bool v4_use_idx_mpp = true;
+    bool v4_use_hc_pf = true;
+    bool v4_use_post_hc = true;
+    uint32_t v4_tile_cap = 0;
     bool v3_use_mla = true;
     bool v3_use_hcp = true;
     bool v3_head_f16 = true;
@@ -818,7 +877,8 @@ struct Forward::Impl {
         RopeArgs a{(uint32_t) rope_dim, n_head, head_dim, off, stride, stride, tscale,
                    mr ? rope_plane() : 0u, mr ? (uint32_t) img_mlen1 : 0u, mr ? (uint32_t) img_mlen2 : 0u};
         d.args = {mtl::Arg::B(x), mtl::Arg::B(x), mtl::Arg::B(mr ? rope_pos : pos_b), mtl::Arg::V(a)};
-        d.grid[0] = (uint32_t) rope_dim / 2;
+        // Fix 32x grid overlaunch: tg[0] = 32 handles 32 rotated pairs per TG (n_rot = 64 -> 1 TG, not 32!).
+        d.grid[0] = (((uint32_t) rope_dim / 2u) + 31u) / 32u;
         d.grid[1] = n_head;
         d.grid[2] = (uint32_t) rows;
         d.tg[0] = 32;
@@ -858,12 +918,82 @@ struct Forward::Impl {
             it = v3_hc_part_.emplace(type, cx->pipeline(lib, "hy4_v3_hc_mix_part_" + std::to_string(type))).first;
         return it->second;
     }
+    static bool v4_moe_supports(int type) {
+        switch (type) {
+            case hy4q::IQ2_XXS: case hy4q::IQ2_XS: case hy4q::IQ2_S:
+            case hy4q::IQ3_XXS: case hy4q::IQ3_S:  case hy4q::Q1_0:
+            case hy4q::Q2_K:    case hy4q::Q3_K:   case hy4q::Q4_K:
+            case hy4q::Q5_K:    case hy4q::Q6_K:   case hy4q::Q8_0:
+            case hy4q::IQ4_NL:  case hy4q::IQ4_XS: case hy4q::BF16:
+                return true;
+            default:
+                return false;
+        }
+    }
+    const mtl::Pipeline& v4_dq_tkb_pipe(int type) {
+        auto it = v4_dq_tkb_.find(type);
+        if (it == v4_dq_tkb_.end())
+            it = v4_dq_tkb_.emplace(type, cx->pipeline(lib, "hy4_v4_dq_transpose_kb_" + std::to_string(type))).first;
+        return it->second;
+    }
+    const mtl::Pipeline& v4_dq_f16_pipe(int type) {
+        auto it = v4_dq_f16_.find(type);
+        if (it == v4_dq_f16_.end())
+            it = v4_dq_f16_.emplace(type, cx->pipeline(lib, "hy4_v2_dq_f16_" + std::to_string(type))).first;
+        return it->second;
+    }
+    const mtl::Pipeline& v4_hc_pre_pf_pipe(int type) {
+        auto it = v4_hc_pre_pf_.find(type);
+        if (it == v4_hc_pre_pf_.end())
+            it = v4_hc_pre_pf_.emplace(type, cx->pipeline(lib, "hy4_v4_hc_pre_norm_pf_" + std::to_string(type))).first;
+        return it->second;
+    }
+    const mtl::Pipeline& v4_moe_mm_pipe(int type, int tm) {
+        const std::pair<int, int> k{type, tm};
+        auto it = v4_moe_mm_.find(k);
+        if (it == v4_moe_mm_.end())
+            it = v4_moe_mm_.emplace(k, cx->pipeline(lib, "hy4_v4_moe_mm_" + std::to_string(type) + "_" + std::to_string(tm))).first;
+        return it->second;
+    }
+    const mtl::Pipeline& v4_moe_upglu_pipe(int type, int tm) {
+        const std::pair<int, int> k{type, tm};
+        auto it = v4_moe_upglu_.find(k);
+        if (it == v4_moe_upglu_.end())
+            it = v4_moe_upglu_.emplace(k, cx->pipeline(lib, "hy4_v4_moe_upglu_" + std::to_string(type) + "_" + std::to_string(tm))).first;
+        return it->second;
+    }
     // `norm_w` / `norm_y` / `norm_h`: fused 2-dispatch v3 iHC + dual FP16/FP32 RMSNorm (T <= kMaxWindow, !want_dump),
-    // returning true when `norm_h` was written directly (skipping standalone `act_f16`).
+    // and fused 1-dispatch v4 prefill iHC + dual FP16/FP32 RMSNorm (T > kMaxWindow, !want_dump, 0 `flat` DRAM!).
+    // Returns true when `norm_h` was written directly (skipping standalone `act_f16`).
     bool hc_pre(std::vector<mtl::Dispatch>& ds, const BW& b, const mtl::Buffer& x, int which, int T,
                 const gguf::Tensor* norm_w = nullptr, const mtl::Buffer* norm_y = nullptr, float norm_eps = 0,
                 const mtl::Buffer* norm_h = nullptr, bool want_dump = false) {
         const gguf::Tensor* fn = b.t[which == 0 ? W_HCA_FN : W_HCF_FN];
+        if (v4_use_hc_pf && !want_dump && norm_w != nullptr && norm_y != nullptr && T > Forward::kMaxWindow &&
+            hc == 4 && (n_embd % 4) == 0 && ((4 * n_embd) % 16) == 0 && v3_hc_supports(fn->type)) {
+            const bool write_h = (norm_h != nullptr && norm_h->handle != nullptr);
+            Hy4V4HcPrePfArgs ha{(uint32_t) n_embd, (uint32_t) hcw,
+                                (uint32_t) hy4q::row_bytes(fn->type, hcw), (uint32_t) T,
+                                1u | (write_h ? 2u : 0u), eps, norm_eps, m->geo.hc_eps, m->geo.hc_magnitude};
+            mtl::Dispatch d;
+            d.p = &v4_hc_pre_pf_pipe(fn->type);
+            d.args = {mtl::Arg::B(x),
+                      mtl::Arg::B(m->dense, fn->offset),
+                      mtl::Arg::B(m->dense, b.t[which == 0 ? W_HCA_SCALE : W_HCF_SCALE]->offset),
+                      mtl::Arg::B(m->dense, b.t[which == 0 ? W_HCA_BASE : W_HCF_BASE]->offset),
+                      mtl::Arg::B(m->dense, norm_w->offset),
+                      mtl::Arg::B(which == 0 ? pre_a : pre_f),
+                      mtl::Arg::B(which == 0 ? post_a : post_f),
+                      mtl::Arg::B(*norm_y),
+                      mtl::Arg::B(write_h ? *norm_h : anorm_h),
+                      mtl::Arg::V(ha)};
+            d.grid[0] = ((uint32_t) T + 3u) / 4u;
+            d.tg[0] = 256;
+            mtl::require_fit(d, "hy4_v4_hc_pre_norm_pf");
+            ds.push_back(d);
+            v2_stats.v4_hc_pf_hits.fetch_add(1, std::memory_order_relaxed);
+            return write_h;
+        }
         if (v3_use_hcp && !want_dump && norm_w != nullptr && norm_y != nullptr && T <= Forward::kMaxWindow &&
             hc == 4 && n_embd == 3072 && v3_hc_part.handle != nullptr && v3_hc_supports(fn->type)) {
             const uint32_t part_elems = (uint32_t) hcw / kV3HcParts;   // 12288 / 24 = 512
@@ -926,6 +1056,25 @@ struct Forward::Impl {
         mtl::require_fit(d, "hy4_flash_hc_mix");
         ds.push_back(d);
         return false;
+    }
+    void post_norm_hc_post(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& y, const gguf::Tensor* norm_w,
+                           const mtl::Buffer& norm_tmp, const mtl::Buffer& residual, const mtl::Buffer& post,
+                           const mtl::Buffer& out, int T, bool want_dump) {
+        if (v4_use_post_hc && !want_dump && T > Forward::kMaxWindow && hc == 4 && (n_embd % 4) == 0) {
+            Hy4V4PostHcArgs pa{(uint32_t) n_embd, (uint32_t) hcw, (uint32_t) n_embd, eps};
+            mtl::Dispatch d;
+            d.p = &p_v4_post_norm_hc_post;
+            d.args = {mtl::Arg::B(y), mtl::Arg::B(m->dense, norm_w->offset), mtl::Arg::B(residual),
+                      mtl::Arg::B(post), mtl::Arg::B(out), mtl::Arg::V(pa)};
+            d.grid[0] = (uint32_t) T;
+            d.tg[0] = 256;
+            mtl::require_fit(d, "hy4_v4_post_norm_hc_post");
+            ds.push_back(d);
+            v2_stats.v4_post_hc_hits.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        rms(ds, y, 0, (uint32_t) n_embd, norm_w, norm_tmp, 0, (uint32_t) n_embd, (uint32_t) n_embd, T, eps);
+        hc_post(ds, norm_tmp, residual, post, out, T);
     }
     void hc_post(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& y, const mtl::Buffer& residual,
                  const mtl::Buffer& post, const mtl::Buffer& out, int T) {
@@ -1088,6 +1237,30 @@ std::string Forward::Impl::open(Model& mm, mtl::Context& c, const std::string& p
     v3_use_mla = env_flag_default("HY4_FLASH_V3_MLA", kv_w == 576 && kv_lora == 512);
     v3_use_hcp = env_flag_default("HY4_FLASH_V3_HCP", hc == 4 && n_embd == 3072);
     v3_head_f16 = env_flag_default("HY4_FLASH_V3_HEAD_F16", true);
+    v4_use_unabs_swa = env_flag_default("HY4_FLASH_V4_UNABS_SWA", true);
+    v4_use_dsa_mpp = use_mpp && env_flag_default("HY4_FLASH_V4_DSA_MPP", true);
+    v4_use_moe_bucket = use_mpp && env_flag_default("HY4_FLASH_V4_MOE_BUCKET", true);
+    v4_use_idx_mpp = use_mpp && env_flag_default("HY4_FLASH_V4_IDX_MPP", true);
+    v4_use_hc_pf = env_flag_default("HY4_FLASH_V4_HC_PF", hc == 4 && (n_embd % 4) == 0);
+    v4_use_post_hc = env_flag_default("HY4_FLASH_V4_POST_HC", hc == 4 && (n_embd % 4) == 0);
+
+    p_v4_qb_hm = cx->pipeline(lib, "hy4_v4_qb_rope_to_hm_f16");
+    p_v4_qb_hm_mrope = cx->pipeline(lib, "hy4_v4_qb_mrope_to_hm_f16");
+    p_v4_pack_kv = cx->pipeline(lib, "hy4_v4_pack_kv_pad");
+    p_v4_bgemm_m3 = cx->pipeline(lib, "hy4_v4_batched_gemm_m3_hm_h");
+    p_v4_unabs_swa_m3 = cx->pipeline(lib, "hy4_v4_unabs_swa_m3");
+    p_v4_q_pack_dsa = cx->pipeline(lib, "hy4_v4_q_pack_dsa_f16");
+    p_v4_mm_scan_bucket = cx->pipeline(lib, "hy4_v4_mm_scan_bucket");
+    p_v4_moe_swiglu_f16 = cx->pipeline(lib, "hy4_v4_moe_swiglu_f16");
+    p_v4_mm_combine_f16 = cx->pipeline(lib, "hy4_v4_mm_combine_f16");
+    p_v4_post_norm_hc_post = cx->pipeline(lib, "hy4_v4_post_norm_hc_post");
+    if (use_mpp) {
+        p_v4_bgemm_mpp_64 = cx->pipeline(lib, "hy4_v4_bgemm_mpp_hm_64_64_4");
+        p_v4_bgemm_mpp_128 = cx->pipeline(lib, "hy4_v4_bgemm_mpp_hm_64_128_4");
+        p_v4_unabs_swa_mpp = cx->pipeline(lib, "hy4_v4_unabs_swa_mpp");
+        p_v4_dsa_mpp_f16 = cx->pipeline(lib, "hy4_v4_dsa_mla_mpp_h16_f16");
+        p_v4_idx_score_pf_mpp = cx->pipeline(lib, "hy4_v4_idx_score_pf_mpp");
+    }
 
     p_v2_act_f16 = cx->pipeline(lib, "hy4_v2_act_f16");
     p_v2_kpool_dense = cx->pipeline(lib, "hy4_v2_indexer_kpool_dense");
@@ -1408,26 +1581,28 @@ void Forward::Impl::alloc_scratch(int Tm, int as, int ms, const std::function<mt
         const uint32_t n_ent = (uint32_t) Tm * (uint32_t) topk;
         v2_max_rows = ((n_ent + 15u * (uint32_t) n_experts + 15u) / 16u) * 16u;
         v2_n_blocks = (n_ent + 1023u) / 1024u;
+        v4_tile_cap = (uint32_t) ((size_t) n_experts + (size_t) (n_ent + 15u) / 16u + 16ull);
         v2_bcnt = get(4ull * v2_n_blocks * (size_t) n_experts);
         v2_boff = get(4ull * v2_n_blocks * (size_t) n_experts);
         v2_eoff = get(4ull * (size_t) n_experts);
-        v2_tiles = get(8ull * ((size_t) n_experts + (size_t) (n_ent + 15u) / 16u + 16ull));
-        v2_meta = get(4ull * 16ull);
+        v2_tiles = get(8ull * 3ull * (size_t) v4_tile_cap);
+        v2_meta = get(4ull * 32ull);
         v2_srt_tok = get(4ull * v2_max_rows);
         v2_srt_w = get(4ull * v2_max_rows);
         v2_pos = get(4ull * n_ent);
         v2_XS = get(2ull * v2_max_rows * (size_t) latent);
         v2_HS = get(2ull * v2_max_rows * (size_t) expert_ff);
         v2_YE = get(4ull * v2_max_rows * (size_t) latent);
-        bool any_split = false;
+        bool need_g_tmp = v4_use_moe_bucket && use_mpp;
         const int32_t n_trunk_ord = m->geo.n_expert_ordinals() - m->geo.n_mtp_blocks;
-        for (int32_t o = 0; o < n_trunk_ord && (size_t) o < m->experts.size(); ++o) {
+        for (int32_t o = 0; !need_g_tmp && o < n_trunk_ord && (size_t) o < m->experts.size(); ++o) {
             const ExpertSlices& es = m->experts[(size_t) o];
             if (v2::select_moe_v2_kernels(arch, es.type[kGate], es.type[kUp], es.type[kDown]).is_split)
-                any_split = true;
+                need_g_tmp = true;
         }
-        v2_G_tmp = any_split ? get(4ull * v2_max_rows * (size_t) expert_ff) : mtl::Buffer{};
+        v2_G_tmp = need_g_tmp ? get(4ull * v2_max_rows * (size_t) expert_ff) : mtl::Buffer{};
     } else {
+        v4_tile_cap = 0;
         v2_bcnt = v2_boff = v2_eoff = v2_tiles = v2_meta = v2_srt_tok = v2_srt_w = v2_pos = mtl::Buffer{};
         v2_XS = v2_HS = v2_YE = v2_G_tmp = mtl::Buffer{};
     }
@@ -1444,7 +1619,7 @@ void Forward::Impl::alloc_scratch(int Tm, int as, int ms, const std::function<mt
         da = f32((size_t) Tm * m->geo.dense_ff);
     }
     for (int es = 0; es < kEngramSlots; ++es) {
-        const int rows_es = es == 0 ? Tm : std::min(Tm, Forward::kMaxWindow);
+        const int rows_es = (es == 0 || m->resident_uma) ? Tm : std::min(Tm, Forward::kMaxWindow);
         eng_rows[es] = get(std::max<size_t>(16, (size_t) rows_es * (size_t) cols *
                                                     (m->engram_row_bytes != 0 ? m->engram_row_bytes : 1)));
         eng_valid[es] = f32((size_t) rows_es * cols);
@@ -1508,7 +1683,8 @@ std::string Forward::Impl::alloc() {
     const size_t n_pool_max = (size_t) ctx / (size_t) idx_kpool + 1;
     n_pool_max_ = n_pool_max;
     if (v2_use_dense_idx) {
-        dense_pooled = cx->alloc(2 * idx_blocks * n_pool_max * (size_t) idx_dim);
+        // +64 trailing safe padding pools so hy4_v4_idx_score_pf_mpp 64-pool edge tiles never OOB.
+        dense_pooled = cx->alloc(2 * (idx_blocks * n_pool_max + 64ull) * (size_t) idx_dim);
     }
     pool32 = f32(v2_use_dense_idx ? 16ull : (n_pool_max * (size_t) idx_dim));
     v2_vplan = cx->alloc_untracked(4 * (size_t) kV2VpInts);
@@ -1691,30 +1867,16 @@ void Forward::Impl::encode_block(std::vector<mtl::Dispatch>& ds, std::vector<int
             (uint32_t) m->geo.q_lora_rank, (uint32_t) m->geo.q_lora_rank, T, eps);
         d_qb.append(ds, m->dense, qbw->offset, q_resid, (uint32_t) m->geo.q_lora_rank, qb, H * (uint32_t) qk, 0, uT);
     }
-    rope(ds, qb, H, (uint32_t) qk, (uint32_t) (qk - rope_dim), H * (uint32_t) qk, b.tscale, T);
-    // q_abs = wk_b[h] . q_nope[h], every head in one dispatch (grid.y = head, bitwise the per-head dispatches it
-    // replaces - gemv.metal's note on function constants 10-12); then the rotated tail is copied in beside it
     const gguf::Tensor* kb = b.t[W_K_B];
+    const gguf::Tensor* vb = b.t[W_V_B];
+    const gguf::Tensor* ao = b.t[W_AOUT];
+    const DenseGemvF32& d_ao = gv_big(ao);
     const uint32_t nope = (uint32_t) (qk - rope_dim);
     const size_t kb_head = (size_t) kv_lora * hy4q::row_bytes(kb->type, (int) nope);
-    gvh(kb->type, nope, (uint32_t) kv_lora, GemvHeads{(uint32_t) kb_head, (uint32_t) qk, (uint32_t) kv_w})
-        .append_heads(ds, m->dense, kb->offset, qb, H * (uint32_t) qk, Q, H * (uint32_t) kv_w, 0, uT, H);
-    {
-        ElemArgs a{(uint32_t) rope_dim, (uint32_t) qk, 0, (uint32_t) kv_w};
-        elem(ds, p_copy,
-             {mtl::Arg::B(qb, 4 * (size_t) nope), mtl::Arg::B(Q, 4 * (size_t) kv_lora), mtl::Arg::V(a)}, a.n,
-             T * (int) H, "hy4_flash_copy_f32 (q_pe)");
-        // and a packed copy of the same values, so the dump can carry the reference's q_pe node - only when a
-        // dump is taken: nothing else reads qpe
-        if (want_dump) {
-            ElemArgs a2{(uint32_t) rope_dim, (uint32_t) qk, 0, (uint32_t) rope_dim};
-            elem(ds, p_copy, {mtl::Arg::B(qb, 4 * (size_t) nope), mtl::Arg::B(qpe), mtl::Arg::V(a2)}, a2.n,
-                 T * (int) H, "hy4_flash_copy_f32 (q_pe dump)");
-        }
-    }
-    // the shared key: rope on its tail, the latent normed, both into the f16 cache.
-    // Sliding blocks with ring buffers stage prefill chunks (T > kMaxWindow) into contiguous `swa_stage`
-    // so long chunks never alias within the ring before attention reads them.
+    const size_t vb_head = (size_t) v_mla * hy4q::row_bytes(vb->type, kv_lora);
+    const uint32_t hv_n = H * (uint32_t) v_mla;
+
+    // Shared key projection & KV cache staging (needed identically by both Unabsorbed SWA and Absorbed MLA)
     if (anorm_f16) d_kva.append_f16x(ds, m->dense, kva->offset, anorm_h, (uint32_t) n_embd, kvp, (uint32_t) kv_w, 0, uT);
     else d_kva.append(ds, m->dense, kva->offset, anorm, (uint32_t) n_embd, kvp, (uint32_t) kv_w, 0, uT);
     const bool use_swa_stage = b.kv_ring > 0 && T > Forward::kMaxWindow;
@@ -1760,6 +1922,176 @@ void Forward::Impl::encode_block(std::vector<mtl::Dispatch>& ds, std::vector<int
         ElemArgs a{(uint32_t) rope_dim, (uint32_t) kv_w, 0, (uint32_t) rope_dim};
         elem(ds, p_copy, {mtl::Arg::B(kvp, 4 * (size_t) kv_lora), mtl::Arg::B(kpe), mtl::Arg::V(a)}, a.n, T,
              "hy4_flash_copy_f32 (k_pe dump)");
+    }
+
+    // Check eligibility for v4 Unabsorbed SWA Flash-MLA Prefill (2.125x less math + eliminates q_abs, v_up, gate_mul!)
+    const uint32_t unabs_t_pad = ((uT + 31u) / 32u) * 32u;
+    const uint32_t unabs_S = use_swa_stage ? (uint32_t) (swa_prev + T) : (uint32_t) (p0 + T);
+    const uint32_t unabs_s_pad = ((unabs_S + 127u) / 128u) * 128u;
+    const auto align256 = [](size_t x) -> size_t { return (x + 255ull) & ~255ull; };
+    const size_t off_wkb = 0ull;
+    const size_t off_wvb = align256(off_wkb + (size_t) H * 192ull * 512ull * 2ull);
+    const size_t off_ckv = align256(off_wvb + (size_t) H * 256ull * 512ull * 2ull);
+    const size_t off_kpe = align256(off_ckv + (size_t) unabs_s_pad * 512ull * 2ull);
+    const size_t need_gated = off_kpe + (size_t) unabs_s_pad * 64ull * 2ull;
+    const bool use_unabs_swa =
+        v4_use_unabs_swa && !want_dump && T > Forward::kMaxWindow && b.sliding && !b.has_indexer && pf_mma_ok &&
+        kv_w == 576 && kv_lora == 512 && qk == 256 && v_mla == 256 && rope_dim == 64 && (H % 16u == 0u) &&
+        v3_hc_supports(kb->type) && strata_hy4_flash_metal::dense_mm_supports(vb->type) && d_ao.has_v2_prefill() &&
+        (size_t) H * (size_t) unabs_t_pad * 256ull * 2ull <= Q.bytes &&
+        (size_t) H * (size_t) unabs_s_pad * 192ull * 2ull <= attn_o.bytes &&
+        (size_t) H * (size_t) unabs_s_pad * 256ull * 2ull <= kqv.bytes &&
+        need_gated <= gated.bytes && (size_t) T * (size_t) hv_n * 2ull <= v2_act_h.bytes;
+
+    if (use_unabs_swa) {
+        // Compute attn_gate early so gproj is ready for the fused sigmoid(gproj) epilogue!
+        if (anorm_f16) d_ag.append_f16x(ds, m->dense, ag->offset, anorm_h, (uint32_t) n_embd, gproj, hv_n, 0, uT);
+        else d_ag.append(ds, m->dense, ag->offset, anorm, (uint32_t) n_embd, gproj, hv_n, 0, uT);
+
+        // 1. Fused RoPE/M-RoPE + FP32->FP16 head-major transpose qb -> Q (Q_hm[H, T_pad, 256])
+        {
+            const bool mr = images();
+            Hy4V4QbHmArgs qa{uT, unabs_t_pad, H, (uint32_t) qk, (uint32_t) rope_dim, b.tscale,
+                             mr ? rope_plane() : 0u, mr ? (uint32_t) img_mlen1 : 0u, mr ? (uint32_t) img_mlen2 : 0u};
+            mtl::Dispatch d;
+            d.p = mr ? &p_v4_qb_hm_mrope : &p_v4_qb_hm;
+            d.args = {mtl::Arg::B(qb), mtl::Arg::B(Q), mtl::Arg::B(mr ? rope_pos : pos_b), mtl::Arg::V(qa)};
+            d.grid[0] = unabs_t_pad;
+            d.grid[1] = H;
+            d.tg[0] = 128;
+            mtl::require_fit(d, "hy4_v4_qb_rope_to_hm_f16");
+            ds.push_back(d);
+        }
+        // 2. Pack zero-padded c_kv[S_pad, 512] + k_pe[S_pad, 64] inside `gated`
+        const size_t at_unabs_prep = ds.size();
+        {
+            Hy4V4PackKvArgs pa{unabs_S, unabs_s_pad, (uint32_t) kv_w};
+            const mtl::Arg kv_src = use_swa_stage ? mtl::Arg::B(swa_stage) : mtl::Arg::B(kv, 2 * (size_t) b.kv_off);
+            mtl::Dispatch d;
+            d.p = &p_v4_pack_kv;
+            d.args = {kv_src, mtl::Arg::B(gated, off_ckv), mtl::Arg::B(gated, off_kpe), mtl::Arg::V(pa)};
+            d.grid[0] = unabs_s_pad;
+            d.tg[0] = 256;
+            mtl::require_fit(d, "hy4_v4_pack_kv_pad");
+            ds.push_back(d);
+        }
+        // 3. Dequantize+transpose W_K_B -> gated+off_wkb, and dequantize W_V_B -> gated+off_wvb (disjoint slices of `gated`)
+        {
+            Hy4V4DqTransKbArgs ta{H, (uint32_t) kv_lora, nope, (uint32_t) hy4q::row_bytes(kb->type, (int) nope),
+                                  (uint32_t) kb_head};
+            mtl::Dispatch d;
+            d.p = &v4_dq_tkb_pipe(kb->type);
+            d.args = {mtl::Arg::B(m->dense, kb->offset), mtl::Arg::B(gated, off_wkb), mtl::Arg::V(ta)};
+            d.grid[0] = (uint32_t) kv_lora / 16u;
+            d.grid[1] = nope / 16u;
+            d.grid[2] = H;
+            d.tg[0] = 256;
+            mtl::require_fit(d, "hy4_v4_dq_transpose_kb");
+            ds.push_back(d);
+        }
+        {
+            V2DqArgs da{(uint32_t) kv_lora, hv_n, (uint32_t) hy4q::row_bytes(vb->type, kv_lora), (uint32_t) kv_lora};
+            mtl::Dispatch d;
+            d.p = &v4_dq_f16_pipe(vb->type);
+            d.args = {mtl::Arg::B(m->dense, vb->offset), mtl::Arg::B(gated, off_wvb), mtl::Arg::V(da)};
+            d.grid[0] = ((((uint32_t) kv_lora / 32u) * 4u) + 63u) / 64u;
+            d.grid[1] = hv_n;
+            d.tg[0] = 64;
+            mtl::require_fit(d, "hy4_v2_dq_f16 (unabs vb)");
+            ds.push_back(d);
+        }
+        relax_after(ds, at_unabs_prep, kOverlapGemvSplit);
+        // 4. Batched Head-Major GEMMs: K_nope_hm -> attn_o, V_hm -> kqv (independent outputs!)
+        const size_t at_unabs_gemm = ds.size();
+        {
+            Hy4V4BatchedGemmArgs ka{(int32_t) unabs_s_pad, 192, 512, 192, 192ull * 512ull,
+                                    (uint64_t) unabs_s_pad * 192ull};
+            mtl::Dispatch d;
+            d.p = use_mpp ? &p_v4_bgemm_mpp_64 : &p_v4_bgemm_m3;
+            d.args = {mtl::Arg::B(gated, off_ckv), mtl::Arg::B(gated, off_wkb), mtl::Arg::B(attn_o), mtl::Arg::V(ka)};
+            d.grid[0] = 192u / 64u;
+            d.grid[1] = (unabs_s_pad + 63u) / 64u;
+            d.grid[2] = H;
+            d.tg[0] = 128;
+            mtl::require_fit(d, "hy4_v4_bgemm_hm (K_nope)");
+            ds.push_back(d);
+        }
+        {
+            Hy4V4BatchedGemmArgs va{(int32_t) unabs_s_pad, 256, 512, 256, 256ull * 512ull,
+                                    (uint64_t) unabs_s_pad * 256ull};
+            mtl::Dispatch d;
+            d.p = use_mpp ? &p_v4_bgemm_mpp_128 : &p_v4_bgemm_m3;
+            d.args = {mtl::Arg::B(gated, off_ckv), mtl::Arg::B(gated, off_wvb), mtl::Arg::B(kqv), mtl::Arg::V(va)};
+            d.grid[0] = use_mpp ? (256u / 128u) : (256u / 64u);
+            d.grid[1] = (unabs_s_pad + 63u) / 64u;
+            d.grid[2] = H;
+            d.tg[0] = 128;
+            mtl::require_fit(d, "hy4_v4_bgemm_hm (V)");
+            ds.push_back(d);
+        }
+        relax_after(ds, at_unabs_gemm, kOverlapGemvSplit);
+        // 5. Q-Blocked Unabsorbed SWA Flash-MLA + fused sigmoid(gproj) -> v2_act_h!
+        {
+            Hy4V4UnabsSwaArgs ua{uT, unabs_t_pad, H, use_swa_stage ? (uint32_t) swa_prev : (uint32_t) p0,
+                                 unabs_S, unabs_s_pad, (uint32_t) swa_win, 1.0f / std::sqrt((float) qk)};
+            const mtl::Arg sinks_arg = mut.no_sinks ? mtl::Arg::B(mut_sinks) : mtl::Arg::B(m->dense, b.t[W_SINKS]->offset);
+            mtl::Dispatch d;
+            d.p = use_mpp ? &p_v4_unabs_swa_mpp : &p_v4_unabs_swa_m3;
+            d.args = {mtl::Arg::B(Q), mtl::Arg::B(attn_o), mtl::Arg::B(gated, off_kpe), mtl::Arg::B(kqv),
+                      sinks_arg, mtl::Arg::B(gproj), mtl::Arg::B(v2_act_h), mtl::Arg::V(ua)};
+            d.grid[0] = use_mpp ? ((uT + 31u) / 32u) : ((uT + 15u) / 16u);
+            d.grid[1] = H;
+            d.tg[0] = use_mpp ? 128u : 256u;
+            mtl::require_fit(d, use_mpp ? "hy4_v4_unabs_swa_mpp" : "hy4_v4_unabs_swa_m3");
+            ds.push_back(d);
+            v2_stats.v4_unabs_swa_hits.fetch_add(1, std::memory_order_relaxed);
+        }
+        // 6. Commit tail of swa_stage back into ring buffer + attn_output directly from v2_act_h!
+        if (use_swa_stage) {
+            const int keep = std::min(T, (int) b.kv_ring);
+            const int keep_pos = p0 + T - keep;
+            const size_t stage_off = (size_t) (keep_pos - swa_stage_base) * (size_t) kv_w;
+            SwaCopyArgs sc_out{(uint32_t) kv_w, b.kv_ring, (uint32_t) keep_pos, (uint32_t) keep};
+            elem(ds, p_swa_store,
+                 {mtl::Arg::B(swa_stage, 2 * stage_off), mtl::Arg::B(kv, 2 * (size_t) b.kv_off), mtl::Arg::V(sc_out)},
+                 (uint32_t) kv_w, keep, "hy4_flash_swa_ring_store");
+        }
+        d_ao.append_f16x(ds, m->dense, ao->offset, v2_act_h, hv_n, attn_y, (uint32_t) n_embd, 0, uT);
+        post_norm_hc_post(ds, attn_y, b.t[W_POST_ATTN], attn_out, *resid, post_a, hc_mid, T, want_dump);
+    } else {
+    rope(ds, qb, H, (uint32_t) qk, (uint32_t) (qk - rope_dim), H * (uint32_t) qk, b.tscale, T);
+    // q_abs = wk_b[h] . q_nope[h], every head in one dispatch (grid.y = head, bitwise the per-head dispatches it
+    // replaces - gemv.metal's note on function constants 10-12); then the rotated tail is copied in beside it
+    gvh(kb->type, nope, (uint32_t) kv_lora, GemvHeads{(uint32_t) kb_head, (uint32_t) qk, (uint32_t) kv_w})
+        .append_heads(ds, m->dense, kb->offset, qb, H * (uint32_t) qk, Q, H * (uint32_t) kv_w, 0, uT, H);
+    const DenseGemvF32& d_vb =
+        gvh(vb->type, (uint32_t) kv_lora, (uint32_t) v_mla,
+            GemvHeads{(uint32_t) vb_head, (uint32_t) kv_lora, (uint32_t) v_mla});
+    const bool use_v4_dsa_mpp =
+        v4_use_dsa_mpp && use_mpp && !want_dump && T > Forward::kMaxWindow && b.has_indexer && pf_mma_ok &&
+        kv_w == 576 && kv_lora == 512 && (H % 16u == 0u) && d_vb.has_v2_prefill() &&
+        (size_t) T * (size_t) H * (size_t) kv_w * 2ull <= attn_o.bytes &&
+        (size_t) T * (size_t) H * (size_t) kv_lora * 2ull <= v2_act_h.bytes;
+    if (use_v4_dsa_mpp) {
+        Hy4V4QPackDsaArgs qa{H, (uint32_t) qk, nope, (uint32_t) kv_lora, (uint32_t) kv_w};
+        mtl::Dispatch d;
+        d.p = &p_v4_q_pack_dsa;
+        d.args = {mtl::Arg::B(Q), mtl::Arg::B(qb), mtl::Arg::B(attn_o), mtl::Arg::V(qa)};
+        d.grid[0] = H;
+        d.grid[1] = uT;
+        d.tg[0] = 256;
+        mtl::require_fit(d, "hy4_v4_q_pack_dsa_f16");
+        ds.push_back(d);
+    } else {
+        ElemArgs a{(uint32_t) rope_dim, (uint32_t) qk, 0, (uint32_t) kv_w};
+        elem(ds, p_copy,
+             {mtl::Arg::B(qb, 4 * (size_t) nope), mtl::Arg::B(Q, 4 * (size_t) kv_lora), mtl::Arg::V(a)}, a.n,
+             T * (int) H, "hy4_flash_copy_f32 (q_pe)");
+        if (want_dump) {
+            ElemArgs a2{(uint32_t) rope_dim, (uint32_t) qk, 0, (uint32_t) rope_dim};
+            elem(ds, p_copy, {mtl::Arg::B(qb, 4 * (size_t) nope), mtl::Arg::B(qpe), mtl::Arg::V(a2)}, a2.n,
+                 T * (int) H, "hy4_flash_copy_f32 (q_pe dump)");
+        }
     }
 
     // ---- the indexer, on the sparse blocks
@@ -1835,8 +2167,13 @@ void Forward::Impl::encode_block(std::vector<mtl::Dispatch>& ds, std::vector<int
             ds.push_back(d);
         }
         const gguf::Tensor* iqb = b.t[W_IQ_B];
-        gv(iqb).append(ds, m->dense, iqb->offset, q_resid, (uint32_t) m->geo.q_lora_rank, iq,
-                       (uint32_t) (idx_heads * idx_dim), 0, uT);
+        if (T > Forward::kMaxWindow && !want_dump && qb_f16 && gv_big(iqb).has_v2_prefill()) {
+            gv_big(iqb).append_f16x(ds, m->dense, iqb->offset, v2_act_h, (uint32_t) m->geo.q_lora_rank, iq,
+                                    (uint32_t) (idx_heads * idx_dim), 0, uT);
+        } else {
+            gv(iqb).append(ds, m->dense, iqb->offset, q_resid, (uint32_t) m->geo.q_lora_rank, iq,
+                           (uint32_t) (idx_heads * idx_dim), 0, uT);
+        }
         rope(ds, iq, (uint32_t) idx_heads, (uint32_t) idx_dim, (uint32_t) (idx_dim - rope_dim),
              (uint32_t) (idx_heads * idx_dim), b.tscale, T);
         const gguf::Tensor* ip = b.t[W_IPROJ];
@@ -1876,7 +2213,13 @@ void Forward::Impl::encode_block(std::vector<mtl::Dispatch>& ds, std::vector<int
                               mtl::Arg::B(pos_b, 4 * (size_t) t0),
                               mtl::Arg::B(score),
                               mtl::Arg::V(a)};
-                    if (mma) {
+                    if (mma && v4_use_idx_mpp && use_mpp && v2_use_dense_idx) {
+                        d.p = &p_v4_idx_score_pf_mpp;
+                        d.grid[0] = (n_pool + 63u) / 64u;
+                        d.grid[1] = (nt + 3u) / 4u;
+                        d.tg[0] = 128;
+                        v2_stats.v4_idx_mpp_hits.fetch_add(1, std::memory_order_relaxed);
+                    } else if (mma) {
                         d.p = v2_use_dense_idx ? &p_v2_idx_score_pf : &p_idx_score_pf;
                         d.grid[0] = (n_pool + 31u) / 32u;
                         d.grid[1] = (nt + 3u) / 4u;
@@ -2073,7 +2416,20 @@ void Forward::Impl::encode_block(std::vector<mtl::Dispatch>& ds, std::vector<int
                   mtl::Arg::B(sc),
                   mtl::Arg::B(attn_o, 4 * (size_t) t0 * H * (size_t) kv_lora),
                   mtl::Arg::V(a)};
-        if (attn_mma) {
+        if (use_v4_dsa_mpp) {
+            mtl::Dispatch d;
+            d.p = &p_v4_dsa_mpp_f16;
+            d.args = {mtl::Arg::B(attn_o), attn_kv_arg,
+                      mut.no_sinks ? mtl::Arg::B(mut_sinks) : mtl::Arg::B(m->dense, b.t[W_SINKS]->offset),
+                      mtl::Arg::B(sel), mtl::Arg::B(nsel), mtl::Arg::B(kqv), mtl::Arg::B(v2_act_h), mtl::Arg::V(a)};
+            d.grid[0] = nt;
+            d.grid[1] = (H + 15u) / 16u;
+            d.tg[0] = 128;
+            mtl::require_fit(d, "hy4_v4_dsa_mla_mpp_h16_f16");
+            ds.push_back(d);
+            v2_stats.v4_dsa_mpp_hits.fetch_add(1, std::memory_order_relaxed);
+            v2_stats.mla_f16_hits.fetch_add(1, std::memory_order_relaxed);
+        } else if (attn_mma) {
             // the MMA kernel's eight arguments: q, kv, sinks, sel, n_sel, pos, o, the args bytes (no score scratch)
             mtl::Dispatch d;
             d.p = b.has_indexer ? &attn_pf_sel : &attn_pf_range;
@@ -2102,16 +2458,13 @@ void Forward::Impl::encode_block(std::vector<mtl::Dispatch>& ds, std::vector<int
     }
 
     // kqv = wv_b[h] . o[h]
-    const gguf::Tensor* vb = b.t[W_V_B];
-    const size_t vb_head = (size_t) v_mla * hy4q::row_bytes(vb->type, kv_lora);
-    gvh(vb->type, (uint32_t) kv_lora, (uint32_t) v_mla,
-        GemvHeads{(uint32_t) vb_head, (uint32_t) kv_lora, (uint32_t) v_mla})
-        .append_heads(ds, m->dense, vb->offset, attn_o, H * (uint32_t) kv_lora, kqv, H * (uint32_t) v_mla, 0, uT, H);
+    if (use_v4_dsa_mpp) {
+        d_vb.append_f16x(ds, m->dense, vb->offset, v2_act_h, H * (uint32_t) kv_lora, kqv, H * (uint32_t) v_mla, 0, uT, H);
+    } else {
+        d_vb.append_heads(ds, m->dense, vb->offset, attn_o, H * (uint32_t) kv_lora, kqv, H * (uint32_t) v_mla, 0, uT, H);
+    }
     if (anorm_f16) d_ag.append_f16x(ds, m->dense, ag->offset, anorm_h, (uint32_t) n_embd, gproj, H * (uint32_t) v_mla, 0, uT);
     else d_ag.append(ds, m->dense, ag->offset, anorm, (uint32_t) n_embd, gproj, H * (uint32_t) v_mla, 0, uT);
-    const gguf::Tensor* ao = b.t[W_AOUT];
-    const DenseGemvF32& d_ao = gv_big(ao);
-    const uint32_t hv_n = H * (uint32_t) v_mla;
     const bool ao_f16 = v3_use_hcp && !want_dump &&
                         ((T > Forward::kMaxWindow) ? d_ao.has_v2_prefill() : d_ao.has_v2_gemv16()) &&
                         (size_t) T * (size_t) hv_n * 2ull <= v2_act_h.bytes;
@@ -2127,9 +2480,8 @@ void Forward::Impl::encode_block(std::vector<mtl::Dispatch>& ds, std::vector<int
              "hy4_flash_gate_mul");
         d_ao.append(ds, m->dense, ao->offset, gated, hv_n, attn_y, (uint32_t) n_embd, 0, uT);
     }
-    rms(ds, attn_y, 0, (uint32_t) n_embd, b.t[W_POST_ATTN], attn_out, 0, (uint32_t) n_embd, (uint32_t) n_embd, T,
-        eps);
-    hc_post(ds, attn_out, *resid, post_a, hc_mid, T);
+    post_norm_hc_post(ds, attn_y, b.t[W_POST_ATTN], attn_out, *resid, post_a, hc_mid, T, want_dump);
+    }   // end else (!use_unabs_swa)
 
     // ---- the FFN half
     const bool ffn_want_h =
@@ -2174,9 +2526,24 @@ void Forward::Impl::encode_block(std::vector<mtl::Dispatch>& ds, std::vector<int
                 d_fg.append(ds, m->dense, wg->offset, fnorm, (uint32_t) n_embd, dg, (uint32_t) m->geo.dense_ff, 0, uT);
                 d_fu.append(ds, m->dense, wu->offset, fnorm, (uint32_t) n_embd, du, (uint32_t) m->geo.dense_ff, 0, uT);
             }
-            glu(ds, dg, du, da, (uint32_t) m->geo.dense_ff, T, INFINITY);   // the dense FFN does NOT clamp
+            const DenseGemvF32& d_fd = gv_big(wd);
+            if (!want_dump && T > Forward::kMaxWindow && d_fd.has_v2_prefill() &&
+                (size_t) T * (size_t) m->geo.dense_ff * 2ull <= v2_act_h.bytes) {
+                const uint32_t dfn = (uint32_t) m->geo.dense_ff;
+                Hy4V3ElemF16Args sa{dfn, dfn, dfn, dfn, dfn, 2u, INFINITY};
+                elem(ds, p_v3_swiglu_f16,
+                     {mtl::Arg::B(dg), mtl::Arg::B(du), mtl::Arg::B(da), mtl::Arg::B(v2_act_h), mtl::Arg::V(sa)},
+                     dfn, T, "hy4_v3_swiglu_f16 (dense)");
+                d_fd.append_f16x(ds, m->dense, wd->offset, v2_act_h, dfn, ffn_sum, (uint32_t) n_embd, 0, uT);
+            } else {
+                glu(ds, dg, du, da, (uint32_t) m->geo.dense_ff, T, INFINITY);   // the dense FFN does NOT clamp
+                d_fd.append(ds, m->dense, wd->offset, da, (uint32_t) m->geo.dense_ff, ffn_sum, (uint32_t) n_embd, 0, uT);
+            }
         }
-        gv_big(wd).append(ds, m->dense, wd->offset, da, (uint32_t) m->geo.dense_ff, ffn_sum, (uint32_t) n_embd, 0, uT);
+        if (T <= Forward::kMaxWindow && v2_dense.enable_gemv16 && v2_pair_supports(wg->type, wu->type) &&
+            n_embd % 32 == 0) {
+            gv_big(wd).append(ds, m->dense, wd->offset, da, (uint32_t) m->geo.dense_ff, ffn_sum, (uint32_t) n_embd, 0, uT);
+        }
         ffn_result = &ffn_sum;
     } else {
         const ExpertSlices& es = m->experts[(size_t) b.ordinal];
@@ -2195,8 +2562,20 @@ void Forward::Impl::encode_block(std::vector<mtl::Dispatch>& ds, std::vector<int
 
         if (v2_pf_moe) {
             // 100% GPU-Routed Prefill MoE on ResidentUmaArena: ZERO host cuts, ZERO MoeSlots::fill(),
-            // full Metal 4 MPP (mm_gu7 / gate7+up_glu7 / mm_down7) on M5 & pure Metal 3 (mm_gu6_m3 / mm_down6_m3) on M1-M4!
-            gv(gi).append(ds, m->dense, gi->offset, fnorm, (uint32_t) n_embd, mlogits, (uint32_t) n_experts, 0, uT);
+            // full Metal 4 MPP (64/32/16 bucket + fused Up+SwiGLU) on M5 & pure Metal 3 on M1-M4!
+            const DenseGemvF32& d_sg = gv_big(sg);
+            const DenseGemvF32& d_su = gv_big(su);
+            const DenseGemvF32& d_sd = gv_big(sd);
+            const DenseGemvF32& d_rd = gv_big(rd);
+            const DenseGemvF32& d_ru = gv_big(ru);
+            const DenseGemvF32& d_gi = gv_big(gi);
+            const bool f_f16 = d_sg.has_v2_prefill() && d_su.has_v2_prefill() && d_rd.has_v2_prefill();
+            if ((f_f16 || d_gi.has_v2_prefill()) && !fnorm_h_ready)
+                act_f16(ds, fnorm, fnorm_h, uT * (uint32_t) n_embd);
+            if (d_gi.has_v2_prefill())
+                d_gi.append_f16x(ds, m->dense, gi->offset, fnorm_h, (uint32_t) n_embd, mlogits, (uint32_t) n_experts, 0, uT);
+            else
+                gv(gi).append(ds, m->dense, gi->offset, fnorm, (uint32_t) n_embd, mlogits, (uint32_t) n_experts, 0, uT);
             {
                 mtl::Dispatch d;
                 d.p = &p_router;
@@ -2209,19 +2588,22 @@ void Forward::Impl::encode_block(std::vector<mtl::Dispatch>& ds, std::vector<int
                 ds.push_back(d);
             }
             const V2MoePfPipes& mp = v2_moe_pf(es.type[kGate], es.type[kUp], es.type[kDown]);
+            const bool use_v4_moe_bucket =
+                v4_use_moe_bucket && use_mpp && v2_G_tmp.handle != nullptr &&
+                v4_moe_supports(es.type[kGate]) && v4_moe_supports(es.type[kUp]) && v4_moe_supports(es.type[kDown]) &&
+                (latent % 32 == 0) && (expert_ff % 32 == 0);
             const uint32_t n_ent = uT * (uint32_t) topk;
             const uint32_t n_blocks = (n_ent + 1023u) / 1024u;
-            const uint32_t gu_gx = ((uint32_t) expert_ff + (uint32_t) mp.choice.tn_gu - 1u) / (uint32_t) mp.choice.tn_gu;
-            const uint32_t dn_gx = ((uint32_t) latent + (uint32_t) mp.choice.tn_dn - 1u) / (uint32_t) mp.choice.tn_dn;
+            const uint32_t gu_gx = use_v4_moe_bucket
+                                       ? (((uint32_t) expert_ff + 127u) / 128u)
+                                       : (((uint32_t) expert_ff + (uint32_t) mp.choice.tn_gu - 1u) / (uint32_t) mp.choice.tn_gu);
+            const uint32_t dn_gx = use_v4_moe_bucket
+                                       ? (((uint32_t) latent + 127u) / 128u)
+                                       : (((uint32_t) latent + (uint32_t) mp.choice.tn_dn - 1u) / (uint32_t) mp.choice.tn_dn);
             Hy4V2MmPlanArgs pa{n_ent, (uint32_t) topk, (uint32_t) n_experts, (uint32_t) mp.choice.ms,
                                n_blocks, gu_gx, dn_gx, (uint32_t) latent, uT};
-            // Shared expert + rdown share fnorm_h
-            const DenseGemvF32& d_sg = gv_big(sg);
-            const DenseGemvF32& d_su = gv_big(su);
-            const DenseGemvF32& d_rd = gv_big(rd);
-            const bool f_f16 = d_sg.has_v2_prefill() && d_su.has_v2_prefill() && d_rd.has_v2_prefill();
+            // Shared expert + rdown share fnorm_h (already written by hy4_v4_hc_pre_norm_pf!)
             if (f_f16) {
-                act_f16(ds, fnorm, fnorm_h, uT * (uint32_t) n_embd);
                 d_sg.append_f16x(ds, m->dense, sg->offset, fnorm_h, (uint32_t) n_embd, shg, (uint32_t) expert_ff, 0, uT);
                 d_su.append_f16x(ds, m->dense, su->offset, fnorm_h, (uint32_t) n_embd, shu, (uint32_t) expert_ff, 0, uT);
                 d_rd.append_f16x(ds, m->dense, rd->offset, fnorm_h, (uint32_t) n_embd, rdown, (uint32_t) latent, 0, uT);
@@ -2230,10 +2612,19 @@ void Forward::Impl::encode_block(std::vector<mtl::Dispatch>& ds, std::vector<int
                 d_su.append(ds, m->dense, su->offset, fnorm, (uint32_t) n_embd, shu, (uint32_t) expert_ff, 0, uT);
                 d_rd.append(ds, m->dense, rd->offset, fnorm, (uint32_t) n_embd, rdown, (uint32_t) latent, 0, uT);
             }
-            glu(ds, shg, shu, sha, (uint32_t) expert_ff, T, INFINITY);
-            gv_big(sd).append(ds, m->dense, sd->offset, sha, (uint32_t) expert_ff, sho, (uint32_t) n_embd, 0, uT);
+            if (d_sd.has_v2_prefill() && (size_t) T * (size_t) expert_ff * 2ull <= v2_act_h.bytes) {
+                const uint32_t efn = (uint32_t) expert_ff;
+                Hy4V3ElemF16Args sa{efn, efn, efn, efn, efn, 2u, INFINITY};
+                elem(ds, p_v3_swiglu_f16,
+                     {mtl::Arg::B(shg), mtl::Arg::B(shu), mtl::Arg::B(sha), mtl::Arg::B(v2_act_h), mtl::Arg::V(sa)},
+                     efn, T, "hy4_v3_swiglu_f16 (shexp)");
+                d_sd.append_f16x(ds, m->dense, sd->offset, v2_act_h, efn, sho, (uint32_t) n_embd, 0, uT);
+            } else {
+                glu(ds, shg, shu, sha, (uint32_t) expert_ff, T, INFINITY);
+                d_sd.append(ds, m->dense, sd->offset, sha, (uint32_t) expert_ff, sho, (uint32_t) n_embd, 0, uT);
+            }
 
-            // GPU ragged-tile planner: clear -> hist -> scan6 -> place -> gather_f16
+            // GPU ragged-tile planner: clear -> hist -> scan -> place -> gather_f16
             {
                 mtl::Dispatch d;
                 d.p = &p_v2_mm_clear;
@@ -2252,7 +2643,18 @@ void Forward::Impl::encode_block(std::vector<mtl::Dispatch>& ds, std::vector<int
                 mtl::require_fit(d, "hy4_v2_mm_hist");
                 ds.push_back(d);
             }
-            {
+            if (use_v4_moe_bucket) {
+                Hy4V4BucketPlanArgs bpa{n_ent, (uint32_t) topk, (uint32_t) n_experts, n_blocks,
+                                        gu_gx, dn_gx, (uint32_t) latent, (uint32_t) expert_ff, uT, v4_tile_cap};
+                mtl::Dispatch d;
+                d.p = &p_v4_mm_scan_bucket;
+                d.args = {mtl::Arg::B(v2_bcnt), mtl::Arg::B(v2_boff), mtl::Arg::B(v2_eoff), mtl::Arg::B(v2_tiles),
+                          mtl::Arg::B(v2_meta), mtl::Arg::V(bpa)};
+                d.grid[0] = 1;
+                d.tg[0] = (uint32_t) n_experts;
+                mtl::require_fit(d, "hy4_v4_mm_scan_bucket");
+                ds.push_back(d);
+            } else {
                 mtl::Dispatch d;
                 d.p = &p_v2_mm_scan6;
                 d.args = {mtl::Arg::B(v2_bcnt), mtl::Arg::B(v2_boff), mtl::Arg::B(v2_eoff), mtl::Arg::B(v2_tiles),
@@ -2277,7 +2679,7 @@ void Forward::Impl::encode_block(std::vector<mtl::Dispatch>& ds, std::vector<int
                 d.p = &p_v2_mm_gather_f16;
                 d.args = {mtl::Arg::B(rdown), mtl::Arg::B(v2_srt_tok), mtl::Arg::B(v2_XS), mtl::Arg::V(pa)};
                 d.indirect = &v2_meta;
-                d.ind_off = 8u * 4u;
+                d.ind_off = (use_v4_moe_bucket ? 22u : 8u) * 4u;
                 d.tg[0] = 256;
                 mtl::require_fit(d, "hy4_v2_mm_gather_f16");
                 ds.push_back(d);
@@ -2286,72 +2688,144 @@ void Forward::Impl::encode_block(std::vector<mtl::Dispatch>& ds, std::vector<int
 
             // Ragged-tile MoE GEMM (separate Wg/Wu/Wd bindings handle multi-chunk ResidentUmaArena transparently!)
             const mtl::Buffer& uma_W = m->expert_weights();
-            Hy4V2MoeMmArgs mma{};
-            mma.gate_off = 0;
-            mma.up_off = 0;
-            mma.down_off = 0;
-            mma.gate_stride = es.stride[kGate];
-            mma.up_stride = es.stride[kUp];
-            mma.down_stride = es.stride[kDown];
-            mma.gate_row = (uint32_t) hy4q::row_bytes(es.type[kGate], latent);
-            mma.up_row = (uint32_t) hy4q::row_bytes(es.type[kUp], latent);
-            mma.down_row = (uint32_t) hy4q::row_bytes(es.type[kDown], expert_ff);
-            mma.n_latent = (uint32_t) latent;
-            mma.n_ff = (uint32_t) expert_ff;
-            mma.n_tile = 0;
-            mma.limit = b.clamp;
-            mma.max_rows = v2_max_rows;
-
-            if (!mp.choice.is_split) {
-                mtl::Dispatch d;
-                d.p = &mp.p_gu;
-                d.args = {mtl::Arg::B(uma_W, es.off[kGate]), mtl::Arg::B(uma_W, es.off[kUp]), mtl::Arg::B(v2_XS),
-                          mtl::Arg::B(v2_HS), mtl::Arg::B(v2_tiles), mtl::Arg::V(mma)};
-                d.indirect = &v2_meta;
-                d.ind_off = 2u * 4u;
-                d.tg[0] = (uint32_t) mp.choice.sg_gu * 32u;
-                mtl::require_fit(d, "hy4_v2_mm_gu");
-                ds.push_back(d);
-            } else {
-                mtl::Dispatch dg0;
-                dg0.p = &mp.p_gate;
-                dg0.args = {mtl::Arg::B(uma_W, es.off[kGate]), mtl::Arg::B(v2_XS), mtl::Arg::B(v2_G_tmp),
-                            mtl::Arg::B(v2_HS), mtl::Arg::B(v2_tiles), mtl::Arg::V(mma)};
-                dg0.indirect = &v2_meta;
-                dg0.ind_off = 2u * 4u;
-                dg0.tg[0] = (uint32_t) mp.choice.sg_gu * 32u;
-                mtl::require_fit(dg0, "hy4_v2_mm_gate7");
-                ds.push_back(dg0);
-
-                mtl::Dispatch du0;
-                du0.p = &mp.p_up_glu;
-                du0.args = {mtl::Arg::B(uma_W, es.off[kUp]), mtl::Arg::B(v2_XS), mtl::Arg::B(v2_G_tmp),
-                            mtl::Arg::B(v2_HS), mtl::Arg::B(v2_tiles), mtl::Arg::V(mma)};
-                du0.indirect = &v2_meta;
-                du0.ind_off = 2u * 4u;
-                du0.tg[0] = (uint32_t) mp.choice.sg_gu * 32u;
-                mtl::require_fit(du0, "hy4_v2_mm_up_glu7");
-                ds.push_back(du0);
-            }
-            {
-                mtl::Dispatch d;
-                d.p = &mp.p_dn;
-                d.args = {mtl::Arg::B(uma_W, es.off[kDown]), mtl::Arg::B(v2_HS), mtl::Arg::B(v2_YE),
-                          mtl::Arg::B(v2_tiles), mtl::Arg::V(mma)};
-                d.indirect = &v2_meta;
-                d.ind_off = 5u * 4u;
-                d.tg[0] = (uint32_t) mp.choice.sg_dn * 32u;
-                mtl::require_fit(d, "hy4_v2_mm_down");
-                ds.push_back(d);
-            }
-            if (mp.choice.is_mpp) {
+            if (use_v4_moe_bucket) {
+                // Multi-bucket 64/32/16 x 128 x 32 SG=4 double-buffered Metal 4 MPP + fused Up+SwiGLU -> HS!
+                // Eliminates standalone swiglu dispatch + 35 GB v2_YE DRAM round-trip per chunk!
+                const Hy4V4MoeMatArgs ga{0ull, es.stride[kGate], (uint32_t) hy4q::row_bytes(es.type[kGate], latent),
+                                         (uint32_t) latent, (uint32_t) expert_ff, b.clamp};
+                const Hy4V4MoeMatArgs ua{0ull, es.stride[kUp], (uint32_t) hy4q::row_bytes(es.type[kUp], latent),
+                                         (uint32_t) latent, (uint32_t) expert_ff, b.clamp};
+                const Hy4V4MoeMatArgs da{0ull, es.stride[kDown], (uint32_t) hy4q::row_bytes(es.type[kDown], expert_ff),
+                                         (uint32_t) expert_ff, (uint32_t) latent, b.clamp};
+                const int bkts[3] = {64, 32, 16};
+                const size_t t_offs[3] = {0ull, 8ull * (size_t) v4_tile_cap, 16ull * (size_t) v4_tile_cap};
+                const uint32_t gu_ind[3] = {4u * 4u, 7u * 4u, 10u * 4u};
+                const uint32_t dn_ind[3] = {13u * 4u, 16u * 4u, 19u * 4u};
+                const size_t at_g = ds.size();
+                for (int bi = 0; bi < 3; ++bi) {
+                    mtl::Dispatch dg0;
+                    dg0.p = &v4_moe_mm_pipe(es.type[kGate], bkts[bi]);
+                    dg0.args = {mtl::Arg::B(uma_W, es.off[kGate]), mtl::Arg::B(v2_XS), mtl::Arg::B(v2_G_tmp),
+                                mtl::Arg::B(v2_tiles, t_offs[bi]), mtl::Arg::V(ga)};
+                    dg0.indirect = &v2_meta;
+                    dg0.ind_off = gu_ind[bi];
+                    dg0.tg[0] = 128;
+                    mtl::require_fit(dg0, "hy4_v4_moe_mm (gate)");
+                    ds.push_back(dg0);
+                }
+                relax_after(ds, at_g, kOverlapMoeGu);
+                const size_t at_u = ds.size();
+                for (int bi = 0; bi < 3; ++bi) {
+                    mtl::Dispatch du0;
+                    du0.p = &v4_moe_upglu_pipe(es.type[kUp], bkts[bi]);
+                    du0.args = {mtl::Arg::B(uma_W, es.off[kUp]), mtl::Arg::B(v2_XS), mtl::Arg::B(v2_G_tmp),
+                                mtl::Arg::B(v2_HS), mtl::Arg::B(v2_tiles, t_offs[bi]), mtl::Arg::V(ua)};
+                    du0.indirect = &v2_meta;
+                    du0.ind_off = gu_ind[bi];
+                    du0.tg[0] = 128;
+                    mtl::require_fit(du0, "hy4_v4_moe_upglu");
+                    ds.push_back(du0);
+                }
+                relax_after(ds, at_u, kOverlapMoeGu);
+                const size_t at_dn = ds.size();
+                for (int bi = 0; bi < 3; ++bi) {
+                    mtl::Dispatch dd0;
+                    dd0.p = &v4_moe_mm_pipe(es.type[kDown], bkts[bi]);
+                    dd0.args = {mtl::Arg::B(uma_W, es.off[kDown]), mtl::Arg::B(v2_HS), mtl::Arg::B(v2_YE),
+                                mtl::Arg::B(v2_tiles, t_offs[bi]), mtl::Arg::V(da)};
+                    dd0.indirect = &v2_meta;
+                    dd0.ind_off = dn_ind[bi];
+                    dd0.tg[0] = 128;
+                    mtl::require_fit(dd0, "hy4_v4_moe_mm (down)");
+                    ds.push_back(dd0);
+                }
+                relax_after(ds, at_dn, kOverlapMoeDown);
+                v2_stats.v4_moe_bucket_hits.fetch_add(1, std::memory_order_relaxed);
                 v2_stats.mpp_moe_hits.fetch_add(2, std::memory_order_relaxed);
                 moe_mpp_hits += 2;
             } else {
-                v2_stats.m3_moe_hits.fetch_add(2, std::memory_order_relaxed);
-                moe_sg_hits += 2;
+                Hy4V2MoeMmArgs mma{};
+                mma.gate_off = 0;
+                mma.up_off = 0;
+                mma.down_off = 0;
+                mma.gate_stride = es.stride[kGate];
+                mma.up_stride = es.stride[kUp];
+                mma.down_stride = es.stride[kDown];
+                mma.gate_row = (uint32_t) hy4q::row_bytes(es.type[kGate], latent);
+                mma.up_row = (uint32_t) hy4q::row_bytes(es.type[kUp], latent);
+                mma.down_row = (uint32_t) hy4q::row_bytes(es.type[kDown], expert_ff);
+                mma.n_latent = (uint32_t) latent;
+                mma.n_ff = (uint32_t) expert_ff;
+                mma.n_tile = 0;
+                mma.limit = b.clamp;
+                mma.max_rows = v2_max_rows;
+
+                if (!mp.choice.is_split) {
+                    mtl::Dispatch d;
+                    d.p = &mp.p_gu;
+                    d.args = {mtl::Arg::B(uma_W, es.off[kGate]), mtl::Arg::B(uma_W, es.off[kUp]), mtl::Arg::B(v2_XS),
+                              mtl::Arg::B(v2_HS), mtl::Arg::B(v2_tiles), mtl::Arg::V(mma)};
+                    d.indirect = &v2_meta;
+                    d.ind_off = 2u * 4u;
+                    d.tg[0] = (uint32_t) mp.choice.sg_gu * 32u;
+                    mtl::require_fit(d, "hy4_v2_mm_gu");
+                    ds.push_back(d);
+                } else {
+                    mtl::Dispatch dg0;
+                    dg0.p = &mp.p_gate;
+                    dg0.args = {mtl::Arg::B(uma_W, es.off[kGate]), mtl::Arg::B(v2_XS), mtl::Arg::B(v2_G_tmp),
+                                mtl::Arg::B(v2_HS), mtl::Arg::B(v2_tiles), mtl::Arg::V(mma)};
+                    dg0.indirect = &v2_meta;
+                    dg0.ind_off = 2u * 4u;
+                    dg0.tg[0] = (uint32_t) mp.choice.sg_gu * 32u;
+                    mtl::require_fit(dg0, "hy4_v2_mm_gate7");
+                    ds.push_back(dg0);
+
+                    mtl::Dispatch du0;
+                    du0.p = &mp.p_up_glu;
+                    du0.args = {mtl::Arg::B(uma_W, es.off[kUp]), mtl::Arg::B(v2_XS), mtl::Arg::B(v2_G_tmp),
+                                mtl::Arg::B(v2_HS), mtl::Arg::B(v2_tiles), mtl::Arg::V(mma)};
+                    du0.indirect = &v2_meta;
+                    du0.ind_off = 2u * 4u;
+                    du0.tg[0] = (uint32_t) mp.choice.sg_gu * 32u;
+                    mtl::require_fit(du0, "hy4_v2_mm_up_glu7");
+                    ds.push_back(du0);
+                }
+                {
+                    mtl::Dispatch d;
+                    d.p = &mp.p_dn;
+                    d.args = {mtl::Arg::B(uma_W, es.off[kDown]), mtl::Arg::B(v2_HS), mtl::Arg::B(v2_YE),
+                              mtl::Arg::B(v2_tiles), mtl::Arg::V(mma)};
+                    d.indirect = &v2_meta;
+                    d.ind_off = 5u * 4u;
+                    d.tg[0] = (uint32_t) mp.choice.sg_dn * 32u;
+                    mtl::require_fit(d, "hy4_v2_mm_down");
+                    ds.push_back(d);
+                }
+                if (mp.choice.is_mpp) {
+                    v2_stats.mpp_moe_hits.fetch_add(2, std::memory_order_relaxed);
+                    moe_mpp_hits += 2;
+                } else {
+                    v2_stats.m3_moe_hits.fetch_add(2, std::memory_order_relaxed);
+                    moe_sg_hits += 2;
+                }
             }
-            {
+            const bool ru_f16 = (latent % 4 == 0) && d_ru.has_v2_prefill() &&
+                                (size_t) T * (size_t) latent * 2ull <= v2_act_h.bytes;
+            if (latent % 4 == 0) {
+                Hy4V4CombineArgs ca{(uint32_t) latent, (uint32_t) topk, uT, ru_f16 ? 2u : 1u};
+                mtl::Dispatch d;
+                d.p = &p_v4_mm_combine_f16;
+                d.args = {mtl::Arg::B(v2_YE), mtl::Arg::B(v2_pos), mtl::Arg::B(v2_srt_w), mtl::Arg::B(mlat),
+                          mtl::Arg::B(v2_act_h), mtl::Arg::V(ca)};
+                d.grid[0] = (((uint32_t) latent / 4u) + 63u) / 64u;
+                d.grid[1] = uT;
+                d.tg[0] = 64;
+                mtl::require_fit(d, "hy4_v4_mm_combine_f16");
+                ds.push_back(d);
+                if (ru_f16) d_ru.append_f16x(ds, m->dense, ru->offset, v2_act_h, (uint32_t) latent, upo, (uint32_t) n_embd, 0, uT);
+                else d_ru.append(ds, m->dense, ru->offset, mlat, (uint32_t) latent, upo, (uint32_t) n_embd, 0, uT);
+            } else {
                 mtl::Dispatch d;
                 d.p = &p_v2_mm_combine;
                 d.args = {mtl::Arg::B(v2_YE), mtl::Arg::B(v2_pos), mtl::Arg::B(v2_srt_w), mtl::Arg::B(mlat),
@@ -2361,8 +2835,8 @@ void Forward::Impl::encode_block(std::vector<mtl::Dispatch>& ds, std::vector<int
                 d.tg[0] = 256;
                 mtl::require_fit(d, "hy4_v2_mm_combine");
                 ds.push_back(d);
+                d_ru.append(ds, m->dense, ru->offset, mlat, (uint32_t) latent, upo, (uint32_t) n_embd, 0, uT);
             }
-            gv_big(ru).append(ds, m->dense, ru->offset, mlat, (uint32_t) latent, upo, (uint32_t) n_embd, 0, uT);
             {
                 ElemArgs a{(uint32_t) n_embd, (uint32_t) n_embd, (uint32_t) n_embd, (uint32_t) n_embd};
                 elem(ds, p_add, {mtl::Arg::B(upo), mtl::Arg::B(sho), mtl::Arg::B(ffn_sum), mtl::Arg::V(a)}, a.n, T,
@@ -2469,7 +2943,13 @@ void Forward::Impl::encode_block(std::vector<mtl::Dispatch>& ds, std::vector<int
             ffn_result = &ffn_sum;
         } else {
         // Streaming / dump / forced-routing path: host router cut + ExpertStream
-        gv(gi).append(ds, m->dense, gi->offset, fnorm, (uint32_t) n_embd, mlogits, (uint32_t) n_experts, 0, uT);
+        if (T > Forward::kMaxWindow && !want_dump && gv_big(gi).has_v2_prefill()) {
+            if (!fnorm_h_ready) act_f16(ds, fnorm, fnorm_h, uT * (uint32_t) n_embd);
+            gv_big(gi).append_f16x(ds, m->dense, gi->offset, fnorm_h, (uint32_t) n_embd, mlogits,
+                                   (uint32_t) n_experts, 0, uT);
+        } else {
+            gv(gi).append(ds, m->dense, gi->offset, fnorm, (uint32_t) n_embd, mlogits, (uint32_t) n_experts, 0, uT);
+        }
         {
             mtl::Dispatch d;
             d.p = &p_router;
@@ -2717,10 +3197,7 @@ void Forward::Impl::encode_block(std::vector<mtl::Dispatch>& ds, std::vector<int
         ffn_result = &ffn_sum;
         }   // end else (!v2_pf_moe && !v2_dec_moe)
     }
-    rms(ds, *ffn_result, 0, (uint32_t) n_embd, b.t[W_POST_FFW], fout, 0, (uint32_t) n_embd, (uint32_t) n_embd, T,
-        eps);
-    hc_post(ds, fout, hc_mid, post_f, out, T);
-    (void) want_dump;
+    post_norm_hc_post(ds, *ffn_result, b.t[W_POST_FFW], fout, hc_mid, post_f, out, T, want_dump);
 }
 
 void Forward::Impl::encode_head(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& x, int x_t0, int T,
@@ -3460,7 +3937,9 @@ void cut_tramp(void* u, int s) { ((Forward::Impl*) u)->at_cut(s); }
 }  // namespace
 
 int Forward::Impl::engram_slot(const BW& b, int T) const {
-    return (T <= Forward::kMaxWindow && b.engram_table >= 0 && b.engram_table < kEngramSlots) ? b.engram_table : 0;
+    return ((T <= Forward::kMaxWindow || m->resident_uma) && b.engram_table >= 0 && b.engram_table < kEngramSlots)
+               ? b.engram_table
+               : 0;
 }
 
 /// The window's Engram rows and validity into slot `slot` of the per-table Engram buffers (`eng_rows[4]`).
@@ -3494,9 +3973,50 @@ std::string Forward::Impl::embed_window(const int32_t* all_tokens, int T) {
     const gguf::Tensor* te = m->find("token_embd.weight");
     if (te == nullptr) return "no tensor token_embd.weight";
     const size_t rb = hy4q::row_bytes(te->type, n_embd);
+    float* dst = hcA.as<float>();
+    const bool embd_res = m->on_file.find("token_embd.weight") == m->on_file.end() && m->dense.ptr != nullptr;
+    if (embd_res && T >= 256) {
+        for (int t = 0; t < T; ++t) {
+            const int32_t tok = all_tokens[p0 + t];
+            if (tok < 0 || tok >= vocab) return "token id " + std::to_string(tok) + " is outside the vocabulary";
+            if (img != nullptr && !img->empty()) {
+                const int64_t at = (int64_t) p0 + t;
+                for (const Forward::ImageSpanRows& s : *img)
+                    if (at >= s.start && at < s.start + s.count && s.rows == nullptr)
+                        return "internal: image span at position " + std::to_string(at) + " was not encoded";
+            }
+        }
+        const uint8_t* base = (const uint8_t*) m->dense.ptr + te->offset;
+        const int n_th = 4;
+        std::vector<std::thread> workers;
+        workers.reserve((size_t) n_th);
+        for (int wi = 0; wi < n_th; ++wi) {
+            const int t_beg = (T * wi) / n_th;
+            const int t_end = (T * (wi + 1)) / n_th;
+            workers.emplace_back([&, t_beg, t_end]() {
+                std::vector<float> row((size_t) n_embd);
+                for (int t = t_beg; t < t_end; ++t) {
+                    const int32_t tok = all_tokens[p0 + t];
+                    hy4q::dequant_row(te->type, base + (uint64_t) tok * rb, row.data(), (size_t) n_embd);
+                    const float* src = row.data();
+                    if (img != nullptr && !img->empty()) {
+                        const int64_t at = (int64_t) p0 + t;
+                        for (const Forward::ImageSpanRows& s : *img)
+                            if (at >= s.start && at < s.start + s.count) {
+                                src = s.rows + (size_t) (at - s.start) * (size_t) n_embd;
+                                break;
+                            }
+                    }
+                    for (int i = 0; i < hc; ++i)
+                        std::memcpy(dst + (size_t) t * hcw + (size_t) i * n_embd, src, 4 * (size_t) n_embd);
+                }
+            });
+        }
+        for (std::thread& th : workers) th.join();
+        return {};
+    }
     std::vector<float> row((size_t) n_embd);
     std::vector<uint8_t> raw(rb);
-    float* dst = hcA.as<float>();
     for (int t = 0; t < T; ++t) {
         const int32_t tok = all_tokens[p0 + t];
         if (tok < 0 || tok >= vocab) return "token id " + std::to_string(tok) + " is outside the vocabulary";
@@ -3884,25 +4404,85 @@ std::string Forward::prefill(const int32_t* all_tokens, int p0, int T, const Pre
                                !im.exp_stats_on && im.pf.noise <= 0 && !im.mut.router_biased &&
                                im.v2_XS.handle != nullptr;
     if (v2_pf_batched) {
-        // 4 Engram-segmented command buffers, ZERO host router cuts, O(N) barrier pruning!
+        // Optional per-operator prefill GPU profiler (HY4_FLASH_PF_PROFILE=1 or =<p0> to profile one chunk).
+        static const int prof_mode = []() -> int {
+            const char* e = std::getenv("HY4_FLASH_PF_PROFILE");
+            if (e == nullptr || *e == '\0') return -2;
+            if (std::string(e) == "all") return -1;
+            return std::atoi(e);
+        }();
+        const bool do_prof = (prof_mode == -1) || (prof_mode >= 0 && p0 == prof_mode);
+        struct ProfStat { uint64_t n = 0; double ms = 0.0; };
+        std::map<std::string, ProfStat> prof_map;
+        double prof_tot_gpu = 0.0, prof_eng_ms = 0.0;
+        // 4-slot Engram prefill on ResidentUmaArena: flush block 0 first (overlaps GPU block 0 with async 4-thread
+        // Engram SSD reads!), then join all 4 Engram tables into eng_rows[0..3] and run blocks 1..41 in ONE CB!
         bool eng0_loaded = false;
+        bool all_eng_joined = false;
         auto flush_pf = [&]() {
             if (ds.empty()) return;
             const size_t seen = ds.size();
             const size_t drop = prune_on() ? v2::prune_redundant_barriers(ds, nullptr, &im.v2_ro_keys) : 0;
             im.pf_pr_seen += seen;
             im.pf_pr_dropped += drop;
-            const double g = im.cx->run_graph(ds) * 1e3;
-            im.tm.pf_gpu_ms += g;
+            if (do_prof) {
+                std::vector<mtl::Dispatch> one(1);
+                for (const mtl::Dispatch& d : ds) {
+                    one[0] = d;
+                    one[0].barrier = true;
+                    const double g = im.cx->run_graph(one) * 1e3;
+                    im.tm.pf_gpu_ms += g;
+                    prof_tot_gpu += g;
+                    std::string k = d.p ? d.p->name : "unknown";
+                    if (k.find("hy4_v2_gemm_f16") == 0 && d.args.size() >= 4 && d.args[3].bytes.size() >= 12) {
+                        int32_t mnk[3];
+                        std::memcpy(mnk, d.args[3].bytes.data(), 12);
+                        k += "(" + std::to_string(mnk[1]) + "x" + std::to_string(mnk[2]) + ")";
+                    } else if ((k.find("hy4_flash_mm_") == 0 || k.find("hy4_v2_qmm_") == 0) && d.args.size() >= 4 && d.args[3].bytes.size() >= 8) {
+                        uint32_t io[2];
+                        std::memcpy(io, d.args[3].bytes.data(), 8);
+                        k += "(" + std::to_string(io[1]) + "x" + std::to_string(io[0]) + (d.grid[2] > 1 ? "xH" + std::to_string(d.grid[2]) : "") + ")";
+                    } else if (k.find("hy4_v2_mla_pf") == 0 && d.args.size() >= 8 && d.args[7].bytes.size() >= 36) {
+                        uint32_t win = 0;
+                        std::memcpy(&win, d.args[7].bytes.data() + 32, 4);
+                        k += (win > 0 ? "(SWA)" : "(DSA)");
+                    }
+                    ProfStat& ps = prof_map[k];
+                    ps.n++;
+                    ps.ms += g;
+                }
+            } else {
+                const double g = im.cx->run_graph(ds) * 1e3;
+                im.tm.pf_gpu_ms += g;
+            }
             ds.clear();
             cuts.clear();
         };
         for (size_t l = 0; l < im.blk.size(); ++l) {
             const Impl::BW& b = im.blk[l];
             if (b.engram_table >= 0) {
-                if (eng0_loaded) flush_pf();
-                if (const std::string e = im.engram_rows_for(b.id, T, 0); !e.empty()) return e;
-                eng0_loaded = true;
+                if (im.m->resident_uma && b.engram_table < Impl::kEngramSlots) {
+                    if (!all_eng_joined) {
+                        // Run block 0 on GPU while the 4 Engram worker threads finish reading in parallel!
+                        if (!ds.empty()) flush_pf();
+                        const double te0 = mtl::now_s();
+                        for (const Impl::BW& eb : im.blk) {
+                            if (eb.engram_table >= 0 && eb.engram_table < Impl::kEngramSlots) {
+                                if (const std::string e = im.engram_rows_for(eb.id, T, im.engram_slot(eb, T)); !e.empty())
+                                    return e;
+                                im.eng_slot_hits++;
+                            }
+                        }
+                        prof_eng_ms += (mtl::now_s() - te0) * 1e3;
+                        all_eng_joined = true;
+                    }
+                } else {
+                    if (eng0_loaded) flush_pf();
+                    const double te0 = mtl::now_s();
+                    if (const std::string e = im.engram_rows_for(b.id, T, 0); !e.empty()) return e;
+                    prof_eng_ms += (mtl::now_s() - te0) * 1e3;
+                    eng0_loaded = true;
+                }
             }
             const double t_enc = mtl::now_s();
             im.encode_block(ds, cuts, b, *in, *out, T, false);
@@ -3910,6 +4490,22 @@ std::string Forward::prefill(const int32_t* all_tokens, int p0, int T, const Pre
             std::swap(in, out);
         }
         flush_pf();
+        if (do_prof) {
+            std::vector<std::pair<double, std::string>> rows;
+            rows.reserve(prof_map.size());
+            for (const auto& kv : prof_map) rows.emplace_back(kv.second.ms, kv.first);
+            std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+            std::fprintf(stderr,
+                         "\n=== HY4_FLASH_PF_PROFILE p0=%d T=%d sum_gpu=%.1f ms eng_join=%.1f ms wall_so_far=%.1f ms ===\n",
+                         p0, T, prof_tot_gpu, prof_eng_ms, (mtl::now_s() - t_chunk) * 1e3);
+            for (size_t i = 0; i < rows.size() && i < 40; ++i) {
+                const ProfStat& ps = prof_map[rows[i].second];
+                std::fprintf(stderr, "  %-44s n=%5llu  %7.1f ms (%5.1f%%)  %.3f ms/disp\n",
+                             rows[i].second.c_str(), (unsigned long long) ps.n, ps.ms,
+                             100.0 * ps.ms / std::max(1e-6, prof_tot_gpu), ps.ms / (double) ps.n);
+            }
+            std::fprintf(stderr, "=== END HY4_FLASH_PF_PROFILE ===\n\n");
+        }
     } else {
         for (size_t l = 0; l < im.blk.size(); ++l) {
             const Impl::BW& b = im.blk[l];
@@ -4280,9 +4876,14 @@ void Forward::print_active_features(int dfly_rv) const {
     const std::string v2_line = v2::format_active_features(
         im.arch, im.m != nullptr && im.m->resident_uma, im.v2_use_gpu_route, im.v2_use_dense_idx,
         im.v2_use_wcache && im.v2_all_dec_moe, im.eng_ready ? im.eng.pool_workers() : 0);
-    std::fprintf(stderr, "%s dense_q8=%d expert_mask=%d expert_stats=%d mla_v3=%d hcp_v3=%d head_f16=%d\n",
+    std::fprintf(stderr,
+                 "%s dense_q8=%d expert_mask=%d expert_stats=%d mla_v3=%d hcp_v3=%d head_f16=%d "
+                 "v4_unabs_swa=%d v4_dsa_mpp=%d v4_moe_bkt=%d v4_idx_mpp=%d v4_hc_pf=%d v4_post_hc=%d\n",
                  v2_line.c_str(), (im.m != nullptr && im.m->dense_is_q8) ? 1 : 0, im.exp_mask.active() ? 1 : 0,
-                 im.exp_stats_on ? 1 : 0, im.v3_use_mla ? 1 : 0, im.v3_use_hcp ? 1 : 0, im.v3_head_f16 ? 1 : 0);
+                 im.exp_stats_on ? 1 : 0, im.v3_use_mla ? 1 : 0, im.v3_use_hcp ? 1 : 0, im.v3_head_f16 ? 1 : 0,
+                 im.v4_use_unabs_swa ? 1 : 0, (im.v4_use_dsa_mpp && im.use_mpp) ? 1 : 0,
+                 (im.v4_use_moe_bucket && im.use_mpp) ? 1 : 0, (im.v4_use_idx_mpp && im.use_mpp) ? 1 : 0,
+                 im.v4_use_hc_pf ? 1 : 0, im.v4_use_post_hc ? 1 : 0);
 }
 
 void Forward::print_dispatch_stats(uint64_t dfly_topn_hits, uint64_t dfly_cand_hits,

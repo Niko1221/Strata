@@ -60,7 +60,8 @@ list(REMOVE_ITEM STRATA_METAL_TESTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/runtime_he
      ${CMAKE_CURRENT_SOURCE_DIR}/tests/shared_kv_gate_test.cpp
      ${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4_own_quant_test.cpp ${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4_quant_gpu_test.cpp
      ${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4_g3g4_test.cpp ${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4_metal_v2_test.cpp
-     ${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4_metal_v3_opt2_test.cpp)
+     ${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4_metal_v3_opt2_test.cpp
+     ${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4_metal_pp_turbo_test.cpp)
 enable_testing()
 foreach(src ${STRATA_METAL_TESTS})
   get_filename_component(t ${src} NAME_WE)
@@ -129,7 +130,8 @@ if(STRATA_BUILD_HY4_FLASH_METAL)
 # them.  Every source is named, so a new one has to be added here on purpose.
 set(STRATA_HY4_FLASH_METAL_HOST_SOURCES
   ${STRATA_ROOT}/src/hy4flash_gguf/geometry.cpp ${STRATA_ROOT}/src/hy4flash_gguf/engram.cpp
-  ${STRATA_ROOT}/src/hy4flash_gguf/engram_io.cpp ${STRATA_ROOT}/src/hy4flash_gguf/sampler.cpp
+  ${STRATA_ROOT}/src/hy4flash_gguf/engram_io.cpp ${STRATA_ROOT}/src/hy4flash_gguf/host_memory.cpp
+  ${STRATA_ROOT}/src/hy4flash_gguf/sampler.cpp
   ${STRATA_ROOT}/src/kernels/ngram.cpp ${STRATA_ROOT}/src/ngram/ple_reader.cpp
   ${STRATA_ROOT}/src/platform/direct_file.cpp ${STRATA_ROOT}/src/platform/memory.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/src/engine/stream.cpp
@@ -229,6 +231,15 @@ target_compile_definitions(hy4_metal_v3_opt2_test PRIVATE
   STRATA_METAL_HY4_FLASH_KERNELS_DEFAULT="${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/msl")
 target_link_libraries(hy4_metal_v3_opt2_test PRIVATE strata_hy4_flash_metal_host)
 add_test(NAME hy4_metal_v3_opt2 COMMAND hy4_metal_v3_opt2_test)
+
+# hy4_metal_pp_turbo_test: v4 Metal Prefill Turbo kernels (Unabsorbed SWA MPP + M1-M4 M3, Absorbed DSA MPP,
+# Multi-Bucket 64/32/16 mixed-quant MoE MPP + SwiGLU + Combine-F16, MPP Indexer + M3 causal skip, fused iHC + Post-HC).
+add_executable(hy4_metal_pp_turbo_test tests/hy4_metal_pp_turbo_test.cpp src/hy4flash_gguf/gguf_geometry_own.cpp)
+target_include_directories(hy4_metal_pp_turbo_test PRIVATE src/hy4flash_gguf src/hy4flash_gguf/msl src/engine ${STRATA_ROOT}/include)
+target_compile_definitions(hy4_metal_pp_turbo_test PRIVATE
+  STRATA_METAL_HY4_FLASH_KERNELS_DEFAULT="${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/msl")
+target_link_libraries(hy4_metal_pp_turbo_test PRIVATE strata_hy4_flash_metal_host)
+add_test(NAME hy4_metal_pp_turbo COMMAND hy4_metal_pp_turbo_test)
 endif()
 
 # ---- the device runtime and the engine (mac-design) ---------------------------------------------------------------

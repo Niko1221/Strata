@@ -111,6 +111,13 @@ struct V2DispatchStats {
     std::atomic<uint64_t> trunk_mla_v3_hits{0};
     std::atomic<uint64_t> hcp_v3_hits{0};
     std::atomic<uint64_t> dfly_v2_gemv16_hits{0};
+    // v4 Metal Prefill Turbo (ARCH-22 / 24C) zero-env dispatch telemetry
+    std::atomic<uint64_t> v4_unabs_swa_hits{0};
+    std::atomic<uint64_t> v4_dsa_mpp_hits{0};
+    std::atomic<uint64_t> v4_moe_bucket_hits{0};
+    std::atomic<uint64_t> v4_idx_mpp_hits{0};
+    std::atomic<uint64_t> v4_hc_pf_hits{0};
+    std::atomic<uint64_t> v4_post_hc_hits{0};
 
     void reset();
     std::string format_dispatch_stats() const;
