@@ -166,11 +166,11 @@ inline ArchTuning arch_tuning_for(int cc, int sm_count, bool integrated, double 
             t.cpu_miss_worker_cap = 16;
             t.vision_gpu_min_vram_gib = 22.0;
             t.engram_ram_promote_gib = 192.0;
-            t.auto_mtp_q8 = vram_gib < 48.0;
-            t.super_moe_max_tok = vram_gib >= 48.0 ? 16384 : 4096;  // >=48 GiB uses 16K; 32 GiB RTX 5090 uses 4096 so 2-slot ping-pong + 40/40 Super-MoE fits cleanly!
+            t.auto_mtp_q8 = vram_gib < 45.5;
+            t.super_moe_max_tok = vram_gib >= 45.5 ? 16384 : 4096;  // P12: >=45.5 GiB (48 GB cards report 46-47.5 GiB) uses 16K; 32 GiB RTX 5090 uses 4096!
             t.super_moe_cpu_tail_max = 0;  // Rule-2: sequential CPU tail loop stalls GPU; opt-in via env only
             t.l2_persist_mib = 48;
-            t.c4_prefetch_experts = vram_gib < 48.0 ? 8 : 0;
+            t.c4_prefetch_experts = vram_gib < 45.5 ? 8 : 0;
             t.host_pin_token_embd = (vram_gib > 0.0 && vram_gib <= 32.5);
             t.quantize_output_q8_tight = false;
             t.bf16_layer_major_state = false;
@@ -282,8 +282,8 @@ inline ArchTuning arch_tuning_for(int cc, int sm_count, bool integrated, double 
         t.cpu_miss_worker_cap = 16;
         t.vision_gpu_min_vram_gib = 22.0;
         t.engram_ram_promote_gib = 192.0;
-        t.auto_mtp_q8 = vram_gib < 48.0;
-        t.super_moe_max_tok = vram_gib >= 48.0 ? 16384 : 4096;
+        t.auto_mtp_q8 = vram_gib < 45.5;
+        t.super_moe_max_tok = vram_gib >= 45.5 ? 16384 : 4096;
         t.super_moe_cpu_tail_max = 0;
         t.l2_persist_mib = 32;
         t.c4_prefetch_experts = 0;
@@ -303,7 +303,7 @@ inline ArchTuning arch_tuning_for(int cc, int sm_count, bool integrated, double 
             t.mmvq_min_warps = 1280;
             t.mmvq_q1_0_min_warps = 1280;
             t.cpu_miss_worker_cap = 14;
-            t.super_moe_max_tok = vram_gib >= 48.0 ? 16384 : 4096;  // <=32 GiB stays 4096 so kFfnSc=320 MiB keeps 40/40 Super-MoE layers!
+            t.super_moe_max_tok = vram_gib >= 45.5 ? 16384 : 4096;  // P12: 48 GB cards report ~46-47.5 GiB; <=32 GiB stays 4096!
             t.super_moe_cpu_tail_max = 0;
             t.l2_persist_mib = 48;  // RTX 4090 / L40S / RTX 6000 Ada (72-96 MiB L2)
             t.c4_prefetch_experts = vram_gib < 40.0 ? 8 : 0;

@@ -247,6 +247,34 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
     // #521 P0 Vision OOM cap: picture prompts bypass layer-major prefill so cap chunk <= 512 tokens.
     const int chunk = req.picture != nullptr ? std::min(prefill_compute_chunk(), 512) : prefill_chunk_max();
     int done = reuse;
+    // C1: Optional system-prompt SWA ring checkpoint split so new chats sharing the same system prompt
+    // resume directly without re-prefilling it.
+    if (req.system_checkpoint_pos > done && req.system_checkpoint_pos < N && req.on_system_checkpoint) {
+        const int sys_end = req.system_checkpoint_pos;
+        while (done < sys_end) {
+            if (req.should_stop && req.should_stop()) return DflyFinish::cancel;
+            const int take = std::min(chunk, sys_end - done);
+            const std::vector<int32_t> part(prompt.begin() + done, prompt.begin() + done + take);
+            ForwardOptions co = fo;
+            co.picture = req.picture;
+            co.rope_delta = req.picture != nullptr ? 0 : req.rope_delta;
+            co.history = &history;
+            co.want_logits = false;
+            if (req.tail_last_row_only) co.logits_last_only = true;
+            co.dfly = nullptr;
+            co.exact_columns = false;
+            bool cancelled = false;
+            co.cancel = req.should_stop;
+            co.cancelled_out = &cancelled;
+            if (!forward_prefill(gguf, g, pack, part, lg, err, co)) {
+                if (cancelled) return DflyFinish::cancel;
+                return fail("dfly: system prompt chunk at " + std::to_string(done) + ": " + err);
+            }
+            done += take;
+            if (req.on_prompt_chunk) req.on_prompt_chunk(done, N);
+        }
+        req.on_system_checkpoint(sys_end);
+    }
     while (N - done > chunk) {
         if (req.should_stop && req.should_stop()) return DflyFinish::cancel;   // the cache holds [0, done)
         const std::vector<int32_t> part(prompt.begin() + done, prompt.begin() + done + chunk);
@@ -292,32 +320,39 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
         if ((have_dfly_req && !rt.tail.valid) || (req.device_logits && dlg == nullptr))
             return fail("dfly: the prompt's last chunk: " + err);
     }
+    // C1: Checkpoint SWA rings at prompt end (before decode advances them past the 32-token rewind margin!).
+    if (req.on_prefill_done) req.on_prefill_done(N);
     st.prefill_ms = ms_since(t_pf);
     const float* first_row = row_of(tail_one_row ? 0 : rest.size() - 1);
 
     // ---- the drafter, once the target is warm: the expert tier has been sized from the VRAM that was free.
-    // Checked before anything is output, so a request that cannot draft fails without a partial answer.
-    const bool have_dfly = have_dfly_req;
+    // C8: If drafter load/bind/offload-window fails, log a clear warning and continue in plain decode
+    // instead of failing every request!
+    bool have_dfly = have_dfly_req;
     const bool use_suffix = use_suffix_req;
-    if (!have_dfly && !use_suffix) {
-        err = "dfly: requires either a DFly draft_path or enable_suffix=true";
-        return DflyFinish::error;
-    }
     const bool offload_verify = !dense_experts_complete(dense);
-    if (offload_verify && !expert_window_enabled()) {
-        err = "dfly: a partial expert tier requires the offload verification window "
-              "(STRATA_HY4_FLASH_WINDOW=1, STRATA_HY4_FLASH_ASYNC_MOE=1, STRATA_DF_PDL=0)";
-        return DflyFinish::error;
+    if (have_dfly && offload_verify && !expert_window_enabled()) {
+        std::fprintf(stderr,
+                     "hy4_flash: WARNING: partial expert tier without offload verify window; continuing in plain decode\n");
+        have_dfly = false;
     }
-    if (have_dfly && !rt.drafter.loaded() && !rt.drafter.load(req.draft_path, g, err)) return DflyFinish::error;
-
+    if (have_dfly && !rt.drafter.loaded()) {
+        std::string lerr;
+        if (!rt.drafter.load(req.draft_path, g, lerr)) {
+            std::fprintf(stderr, "hy4_flash: WARNING: drafter load failed (%s); continuing in plain decode\n",
+                         lerr.c_str());
+            have_dfly = false;
+        }
+    }
     if (have_dfly && req.k_max > rt.drafter.max_drafts()) {
-        err = "dfly: --draft-max exceeds the GGUF block size minus the anchor";
-        return DflyFinish::error;
+        std::fprintf(stderr,
+                     "hy4_flash: WARNING: --draft-max (%d) exceeds drafter max (%d); continuing in plain decode\n",
+                     req.k_max, rt.drafter.max_drafts());
+        have_dfly = false;
     }
     // Plan 3 T2 + S11: apply SSD or offload-calibrated cost ratios & small first-check cap.
     const bool ssd_active = forward_ssd_active(dense);
-    if ((offload_verify || ssd_active) && req.window == DflyWindow::confidence &&
+    if (have_dfly && (offload_verify || ssd_active) && req.window == DflyWindow::confidence &&
         std::getenv("STRATA_HY4_FLASH_DFLY_GATE") == nullptr) {
         gcfg.costs = ssd_active ? DflyCostConfig::ssd_defaults() : DflyCostConfig::offload_defaults();
         gcfg.first_round_cap = ssd_active ? 1 : 2;
@@ -334,12 +369,24 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
     if (req.emit && !req.emit(xa, first_row)) return DflyFinish::cancel;
     if (is_stop(xa)) return DflyFinish::stop;
     if ((int) produced.size() >= req.max_new) return DflyFinish::length;
-    if (have_dfly && !rt.drafter.bound() && !rt.drafter.bind(dense, cache, err)) return DflyFinish::error;
+    if (have_dfly && !rt.drafter.bound()) {
+        std::string berr;
+        if (!rt.drafter.bind(dense, cache, berr)) {
+            std::fprintf(stderr, "hy4_flash: WARNING: drafter bind failed (%s); continuing in plain decode\n",
+                         berr.c_str());
+            have_dfly = false;
+        }
+    }
     if (have_dfly) rt.drafter.reset_shortlist_for_prompt(history.data(), history.size());
     const std::array<int, 5> layers = have_dfly ? rt.drafter.target_layers() : std::array<int, 5>{0, 0, 0, 0, 0};
     int a = N;
     DflyContext ctx;
-    if (have_dfly && !dfly_context_from_capture(rt.tail, 0, layers, ctx, err)) return fail("dfly: " + err);
+    if (have_dfly && !dfly_context_from_capture(rt.tail, 0, layers, ctx, err)) {
+        std::fprintf(stderr, "hy4_flash: WARNING: drafter tail capture unavailable (%s); continuing in plain decode\n",
+                     err.c_str());
+        err.clear();
+        have_dfly = false;
+    }
     if (use_suffix) {
         rt.suffix.reset();
         rt.suffix.set_prompt_len(prompt.size());

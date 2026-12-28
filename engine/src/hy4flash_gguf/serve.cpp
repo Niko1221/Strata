@@ -1,6 +1,7 @@
 // src/hy4flash_gguf/serve.cpp - see include/strata/hy4flash_gguf/serve.hpp.
 #include "strata/hy4flash_gguf/serve.hpp"
 #include "strata/hy4flash_gguf/conversation_cache.hpp"
+#include "strata/hy4flash_gguf/reply_ledger.hpp"
 #if defined(STRATA_HY4_FLASH_GPU_SAMPLER)
 #include "strata/hy4flash_gguf/gpu_sampler.hpp"
 #endif
@@ -217,13 +218,14 @@ int serve_loop(const ServeState& s) {
         if(!graph||!std::atoi(graph)||!cached||!std::atoi(cached)){std::printf("ERR DEVICE_LOOP requires MTP_GRAPH and MTP_CACHE_ONLY\n");return 2;}
     }
     if(device_accept && (!gpu_sampling || !s.mtp)){std::printf("ERR DEVICE_ACCEPT requires GPU sampling and MTP\n");return 2;}
-    if (s.dfly != nullptr && (s.mtp != nullptr || s.dfly_model == nullptr || s.dfly_k_max < 1)) {
+    if (s.dfly != nullptr && (s.mtp != nullptr || (!s.enable_suffix && s.dfly_model == nullptr) || s.dfly_k_max < 1)) {
         std::printf("ERR serve: --draft dfly needs its drafter, k >= 1 and no --mtp\n");
         return 2;
     }
     if (s.dfly != nullptr)
-        std::fprintf(stderr, "HY4_FLASH_DFLY enabled k_max=%d window=%s verification=sample_and_match sampler=%s\n",
-                     s.dfly_k_max, dfly_window_name(s.dfly_window), gpu_sampling ? "gpu" : "host");
+        std::fprintf(stderr, "HY4_FLASH_DFLY enabled k_max=%d window=%s suffix_only=%d verification=sample_and_match sampler=%s\n",
+                     s.dfly_k_max, dfly_window_name(s.dfly_window), s.dfly_model == nullptr ? 1 : 0,
+                     gpu_sampling ? "gpu" : "host");
     if(device_continue) {
         const char* graph=std::getenv("STRATA_HY4_FLASH_MTP_GRAPH");const char* cache=std::getenv("STRATA_HY4_FLASH_MTP_CACHE_ONLY");
         if(!device_accept||!graph||std::atoi(graph)==0||!cache||std::atoi(cache)==0) {
@@ -276,7 +278,16 @@ int serve_loop(const ServeState& s) {
     if (s.dfly == nullptr && s.mtp == nullptr && suffix_enabled) {
         suffix_only_rt = std::make_unique<DflyRuntime>();
     }
-    std::printf("INFO hy4_flash_raw_completion=1 hy4_flash_exact_reply=1 hy4_flash_image_prefix_reuse=1\n");
+    // C4: Load GGUF vocab table for exact-reply-token canonicalization (Plan 2 G3) and Suffix-SAM helpers.
+    Hy4VocabTable vocab_table;
+    Hy4ReplyLedger reply_ledger;
+    const bool exact_reply_on = Hy4ReplyLedger::enabled() && vocab_table.load_from_gguf(*s.gguf);
+    if (exact_reply_on) {
+        std::fprintf(stderr, "HY4_FLASH_EXACT_REPLY_LEDGER active=1 vocab=%d digit0=%d\n",
+                     vocab_table.size(), vocab_table.digit0_id);
+    }
+    std::printf("INFO hy4_flash_raw_completion=1 hy4_flash_exact_reply=%d hy4_flash_image_prefix_reuse=1\n",
+                exact_reply_on ? 1 : 0);
     std::printf("READY %d stop\n", s.max_context);
     std::fflush(stdout);
 
@@ -305,7 +316,10 @@ int serve_loop(const ServeState& s) {
     }();
     while (in->next(line)) {
         if (line.empty()) continue;
-        if (line == "QUIT") return 0;
+        if (line == "QUIT") {
+            conversations.flush_background_saves();
+            return 0;
+        }
         if (line == "STOP") continue;   // nothing is running; the main engine ignores it too
         if (line == "STATS_RESET") {
             if (s.fo && s.fo->dense) forward_expert_stats_reset(*s.fo->dense);
@@ -390,6 +404,20 @@ int serve_loop(const ServeState& s) {
         // The drafter only has sequential text positions. Use target-only decode for
         // pictures, including subsequent generated tokens with the image position offset.
         Mtp* const request_mtp = picture ? nullptr : s.mtp;
+
+        // C2: Cancel any pending debounced background save as soon as the next turn arrives.
+        conversations.cancel_pending_background_save();
+
+        // C4: Canonicalize re-tokenized assistant replies back to their exact resident generated token IDs
+        // BEFORE prefix matching so multi-turn chats never reset RESUME back to 0 on BPE boundary drift!
+        if (exact_reply_on && reuse_prompt && !no_reuse && prompt_images.empty()) {
+            int replaced_toks = 0;
+            const int splices = reply_ledger.canonicalize(ids, vocab_table, prompt_images, &replaced_toks);
+            if (splices > 0) {
+                std::fprintf(stderr, "HY4_FLASH_EXACT_REPLY canonicalized spans=%d replaced_tokens=%d\n",
+                             splices, replaced_toks);
+            }
+        }
 
         // ---- CONTINUE FROM THE LONGEST SHARED PREFIX (Plan 2 G3 exact reply tokens + G4 image hashes).
         std::size_t reuse = 0;
@@ -510,6 +538,23 @@ int serve_loop(const ServeState& s) {
         long dfly_drafted = 0, dfly_gated = 0;
         double dfly_propose_ms = 0, dfly_verify_ms = 0;
         std::string dfly_k_hist;
+        // C1: Detect a long system-prompt boundary (first `<|hy_middle|>` 120001 or `<|hy_end|>` 120025 at >= 256)
+        // so new chats sharing the same system prompt can resume from the 11 MB SWA ring checkpoint!
+        const int idx_group = std::max(1, s.g->idx_key_dim > 0 ? s.g->idx_kpool : 1);
+        int sys_ckpt_pos = 0;
+        if (keep_turn && s.cache->has_rings() && prompt_images.empty() && reuse == 0 && ids.size() >= 280) {
+            for (std::size_t i = 256; i + 16 < ids.size(); ++i) {
+                if (ids[i] == 120001 || ids[i] == 120025) {
+                    const int aligned_end = static_cast<int>(((i + 1) / static_cast<std::size_t>(idx_group)) *
+                                                             static_cast<std::size_t>(idx_group));
+                    if (aligned_end >= 256 && aligned_end < static_cast<int>(ids.size()) &&
+                        !conversations.has_system_checkpoint_for(ids, aligned_end)) {
+                        sys_ckpt_pos = aligned_end;
+                    }
+                    break;
+                }
+            }
+        }
         DflyRuntime* active_dfly = s.dfly ? s.dfly : ((suffix_enabled || !prediction_ids.empty()) && s.mtp == nullptr ? (suffix_only_rt ? suffix_only_rt.get() : (suffix_only_rt = std::make_unique<DflyRuntime>()).get()) : nullptr);
         if (active_dfly != nullptr) {
             // 18A: Run the shared DFly / zero-VRAM Suffix loop for BOTH text and post-image Vision turns!
@@ -527,6 +572,15 @@ int serve_loop(const ServeState& s) {
             req.enable_suffix = suffix_enabled || !prediction_ids.empty() || !s.dfly;
             if (!prediction_ids.empty()) req.prediction = &prediction_ids;
             req.tail_last_row_only = true;   // run_target's prompt rule: the last row's logits only
+            req.system_checkpoint_pos = sys_ckpt_pos;
+            req.on_system_checkpoint = [&](int pos) {
+                if (keep_turn)
+                    (void) conversations.checkpoint_system_rings(s, pos, ids, prompt_images, turn_rope_delta);
+            };
+            req.on_prefill_done = [&](int pos) {
+                if (keep_turn)
+                    (void) conversations.checkpoint_prompt_rings(s, pos, ids, prompt_images, turn_rope_delta);
+            };
 #if defined(STRATA_HY4_FLASH_GPU_SAMPLER)
             req.device_logits = gpu_sampler != nullptr;
 #endif
@@ -603,7 +657,32 @@ int serve_loop(const ServeState& s) {
         // 16K-32K superchunk into monolithic activation scratch on picture prompts; cap <= 512 tokens.
         const int chunk = picture ? std::min(prefill_compute_chunk(), 512) : prefill_chunk_max();
         std::size_t done = reuse;
-        while (!failed && ids.size() - done > (std::size_t) chunk) {
+        // C1: System-prompt SWA ring checkpoint in plain/MTP path too!
+        if (sys_ckpt_pos > static_cast<int>(done) && sys_ckpt_pos < static_cast<int>(ids.size())) {
+            while (!failed && done < static_cast<std::size_t>(sys_ckpt_pos)) {
+                if (control()) { finish = "cancel"; break; }
+                const std::size_t take = std::min<std::size_t>(static_cast<std::size_t>(chunk),
+                                                               static_cast<std::size_t>(sys_ckpt_pos) - done);
+                const std::vector<std::int32_t> part(ids.begin() + (long) done,
+                                                     ids.begin() + (long) (done + take));
+                std::vector<float> ignored;
+                bool prefill_cancelled = false;
+                if (!run_target(part, ignored, false, true, true, &prefill_cancelled)) {
+                    finish = "cancel";
+                    break;
+                }
+                catchup(part, (int) done);
+                done += take;
+                const double elapsed_ms = ms_since(t_prompt);
+                std::printf("PP %zu %zu %.0f %.1f\n", done, ids.size(), elapsed_ms,
+                            1000.0 * (done - reuse) / std::max(1.0, elapsed_ms));
+                std::fflush(stdout);
+            }
+            if (!failed && std::strcmp(finish, "cancel") != 0 && done == static_cast<std::size_t>(sys_ckpt_pos)) {
+                (void) conversations.checkpoint_system_rings(s, sys_ckpt_pos, ids, prompt_images, turn_rope_delta);
+            }
+        }
+        while (!failed && std::strcmp(finish, "cancel") != 0 && ids.size() - done > (std::size_t) chunk) {
             if (control()) { finish="cancel"; break; }
             const std::vector<std::int32_t> part(ids.begin() + (long) done,
                                                  ids.begin() + (long) done + chunk);
@@ -682,6 +761,9 @@ int serve_loop(const ServeState& s) {
                 catchup(step,base);
                 if(produced==0) {
                     prompt_ms=ms_since(t_prompt);
+                    // C1: Checkpoint SWA rings at prompt end before generation advances past the rewind window.
+                    if (keep_turn)
+                        (void) conversations.checkpoint_prompt_rings(s, (int) ids.size(), ids, prompt_images, turn_rope_delta);
                     static const bool loan_metrics=[] {const char* e=std::getenv("STRATA_HY4_FLASH_PREFILL_BORROW");return e&&std::atoi(e)!=0;}();
                     if(loan_metrics) std::fprintf(stderr,"HY4_FLASH_PREFILL_LOAN prompt_complete\n");
                 }
@@ -783,11 +865,15 @@ int serve_loop(const ServeState& s) {
                 (unsigned long long)c.c.window_unique,c.wall_ms,produced,device_loop?1:0);
         }
         std::fflush(stdout);
-        if(quit)return 0;
-        // Plan 2 G3: record exact generated reply token IDs before truncating to committed KV length,
-        // and emit exact reply token ID count on stderr/protocol diagnostics so callers preserve exact IDs.
+        if(quit) {
+            conversations.flush_background_saves();
+            return 0;
+        }
+        // Plan 2 G3 / C4: record exact generated reply token IDs into ReplyLedger so re-tokenization
+        // on future turns never resets RESUME to 0; schedule async debounced SSD save (C2).
         if (std::strcmp(finish, "nonfinite") == 0) {
             conversations.clear();
+            reply_ledger.clear();
             cached.clear();
             cached_images.clear();
             cached_vision_rope_delta = 0;
@@ -797,13 +883,16 @@ int serve_loop(const ServeState& s) {
             if (history.size() > ids.size()) {
                 exact_reply_ids.assign(history.begin() + (long)ids.size(), history.end());
             }
+            if (exact_reply_on && !exact_reply_ids.empty() && prompt_images.empty()) {
+                reply_ledger.record(ids, exact_reply_ids, s.stop_tokens, vocab_table);
+            }
             history.resize(std::min(history.size(), size_t(s.cache->len)));
             cached = std::move(history);
             cached_images = std::move(prompt_images);
             cached_vision_rope_delta = cached_images.empty() ? 0 : turn_rope_delta;
             if (conversations.disk_enabled() && !cached.empty() && cached_images.empty()) {
                 try {
-                    (void) conversations.park_live_to_disk(s, hidden.p, cached, cached_images, cached_vision_rope_delta);
+                    (void) conversations.schedule_background_disk_save(s, hidden.p, cached, cached_images, cached_vision_rope_delta);
                 } catch (const std::exception& e) {
                     std::fprintf(stderr, "hy4-flash session disk park skipped: %s\n", e.what());
                 }

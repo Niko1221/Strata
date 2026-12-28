@@ -754,6 +754,47 @@ void test_f2_rope_delta_session_persistence() {
           "F2: restored vision session preserves exact rope_delta=-1023, image_spans, and meta");
 }
 
+void test_c2_same_chat_prefix_supersede() {
+    using namespace strata::hy4_flash;
+    DirGuard dg{make_temp_dir("c2super")};
+    Session3TierConfig cfg{};
+    cfg.ram_budget_bytes = 0;
+    cfg.ram_max_slots = 0;
+    cfg.ssd_dir = dg.path.string();
+    cfg.ssd_max_bytes = 64ull << 20;
+    cfg.ssd_max_files = 16;
+    cfg.ssd_min_free_bytes = 0;
+
+    Session3TierManager mgr(cfg);
+    SessionPayload p{};
+    p.kv_format = 2;
+    p.model_key = 0xAA01ULL;
+    p.geometry_key = 0xBB02ULL;
+    p.ring_min_pos = 0;
+    p.rows.assign(1024, 0x11);
+    p.rings.assign(128, 0x22);
+
+    // Save 3 successive turns of the SAME chat (prefix grows 8 -> 12 -> 16).
+    p.ids = {1, 2, 3, 4, 5, 6, 7, 8};
+    check(mgr.park_ssd_direct(p), "C2: turn 1 saved");
+    p.ids = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    check(mgr.park_ssd_direct(p), "C2: turn 2 saved");
+    p.ids = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+    check(mgr.park_ssd_direct(p), "C2: turn 3 saved");
+
+    // A separate unrelated chat must NOT be deleted!
+    SessionPayload other = p;
+    other.ids = {99, 98, 97, 96, 95, 94, 93, 92};
+    check(mgr.park_ssd_direct(other), "C2: unrelated chat saved");
+
+    int stpark_files = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(dg.path)) {
+        if (entry.path().extension() == ".stpark") ++stpark_files;
+    }
+    check(mgr.ssd_entry_count() == 2 && stpark_files == 2,
+          "C2: superseded turns of the same chat were replaced (2 files total: latest chat A + chat B, not 4)");
+}
+
 }  // namespace
 
 int main() {
@@ -766,6 +807,7 @@ int main() {
     test_sycl_stage1_adapter();
     test_metal_stage1_adapter();
     test_f2_rope_delta_session_persistence();
+    test_c2_same_chat_prefix_supersede();
     std::printf("session_3tier_test: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

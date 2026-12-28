@@ -2647,36 +2647,120 @@ int run_impl(int argc, char** argv) {
             return 2;
         }
         ss.enable_suffix = draft_enable_suffix;
-        // The drafter is read and checked here, before READY, so a wrong file fails the start and not the
-        // first request; it is bound to the target after the first pass with logits (dfly_generate).
+        // The drafter is read and checked here, before READY.
+        // C8: If drafter init/load fails, log a clear warning and fall back to plain decode instead
+        // of aborting server startup or failing every request!
         DflyRuntime dfly_rt;
         if (draft_kind != nullptr && draft_max > 0) {
             if (draft_has_dfly) {
                 std::string derr;
                 if (!dfly_runtime_init(dfly_rt, g, derr) || !dfly_rt.drafter.load(draft_model, g, derr)) {
-                    std::fprintf(stderr, "\nhy4_flash: --draft %s: %s\n", draft_kind, derr.c_str());
-                    return 2;
+                    std::fprintf(stderr,
+                                 "hy4_flash: WARNING: --draft %s unavailable (%s); continuing in plain decode\n",
+                                 draft_kind, derr.c_str());
+                    draft_has_dfly = false;
+                    fo.draft_vram_reserve = 0;
+                    ss.dfly = nullptr;
+                    ss.dfly_model = nullptr;
+                } else {
+                    // Drafter weights are loaded, but dfly_rt.bind() still allocates capture/draft KV scratch.
+                    fo.draft_vram_reserve = 256ull << 20;
+                    if (!draft_max_explicit && dfly_rt.drafter.schema_version() >= 2) {
+                        draft_max = DflyDrafter::kMaxK;
+                    }
+                    std::printf("  draft          dfly v2.%d%s, k <= %d, window %s, %s; every request, sample-and-match\n",
+                                dfly_rt.drafter.schema_version() >= 2 ? 1 : 0,
+                                draft_enable_suffix ? "+suffix" : "",
+                                draft_max, dfly_window_name(draft_window), draft_model.c_str());
+                    std::fflush(stdout);
+                    ss.dfly = &dfly_rt;
+                    ss.dfly_model = &draft_model;
+                    ss.dfly_k_max = draft_max;
+                    ss.dfly_window = draft_window;
                 }
-                // Drafter weights are loaded, but dfly_rt.bind() still allocates capture/draft KV scratch after first prefill.
-                fo.draft_vram_reserve = 256ull << 20;
-                if (!draft_max_explicit && dfly_rt.drafter.schema_version() >= 2) {
-                    draft_max = DflyDrafter::kMaxK;
-                }
-                std::printf("  draft          dfly v2.%d%s, k <= %d, window %s, %s; every request, sample-and-match\n",
-                            dfly_rt.drafter.schema_version() >= 2 ? 1 : 0,
-                            draft_enable_suffix ? "+suffix" : "",
-                            draft_max, dfly_window_name(draft_window), draft_model.c_str());
             } else {
                 std::printf("  draft          suffix (zero-VRAM copy drafter, k <= %d); every request, sample-and-match\n",
                             draft_max);
+                std::fflush(stdout);
+                ss.dfly = &dfly_rt;
+                ss.dfly_model = nullptr;
+                ss.dfly_k_max = draft_max;
+                ss.dfly_window = draft_window;
             }
-            std::fflush(stdout);
-            ss.dfly = &dfly_rt;
-            ss.dfly_model = draft_has_dfly ? &draft_model : nullptr;
-            ss.dfly_k_max = draft_max;
-            ss.dfly_window = draft_window;
         } else if (draft_kind != nullptr) {
             std::printf("  draft          %s OFF: --draft-max 0; plain decoding\n", draft_kind);
+        }
+        // M1: Allocate dense/pool/indexer/scratch + bind drafter via a 1-token warmup BEFORE READY,
+        // with graceful OOM retry ladder (chunk/2 -> free scratch -> drop drafter) so Turn 1 never OOMs!
+        const bool skip_pre_ready_warmup = [] {
+            const char* e = std::getenv("STRATA_HY4_FLASH_SKIP_WARMUP");
+            return e != nullptr && std::atoi(e) != 0;
+        }();
+        if (!skip_pre_ready_warmup) {
+            const auto t_wu0 = std::chrono::steady_clock::now();
+            const std::vector<int32_t> wu_tok = {1};
+            std::vector<float> wu_logits;
+            bool wu_ok = false;
+            std::string werr;
+            const int orig_chunk = prefill_compute_chunk();
+            for (int attempt = 0; attempt < 3 && !wu_ok; ++attempt) {
+                if (attempt == 1) {
+                    forward_release_temp_scratch(dense);
+                    const int smaller = std::max(128, orig_chunk / 2);
+                    forward_set_prefill_chunk_cap(smaller);
+                    std::fprintf(stderr, "hy4_flash: pre-READY warmup OOM retry 1: stepping chunk %d -> %d\n",
+                                 orig_chunk, smaller);
+                } else if (attempt == 2) {
+                    forward_release_temp_scratch(dense);
+                    if (ss.dfly != nullptr && draft_has_dfly) {
+                        dfly_rt.drafter.unbind();
+                        dfly_rt.tail.release();
+                        dfly_rt.win.release();
+                        ss.dfly = nullptr;
+                        ss.dfly_model = nullptr;
+                        draft_has_dfly = false;
+                        fo.draft_vram_reserve = 0;
+                        std::fprintf(stderr, "hy4_flash: pre-READY warmup OOM retry 2: dropping drafter to fit target\n");
+                    } else {
+                        break;
+                    }
+                }
+                cache.len = 0;
+                ForwardOptions wu_opt = fo;
+                wu_opt.history = &wu_tok;
+                wu_opt.want_logits = true;
+                wu_opt.logits_last_only = true;
+                wu_opt.no_engram = true; // Warmup tests GPU dense/pool/indexer/scratch without blocking on cold Engram I/O!
+                werr.clear();
+                wu_ok = forward_prefill(gguf_path, g, pack_path, wu_tok, wu_logits, werr, wu_opt);
+                if (!wu_ok) {
+                    std::fprintf(stderr, "hy4_flash: pre-READY warmup attempt %d failed: %s\n", attempt + 1, werr.c_str());
+                    std::string rerr;
+                    (void) dfly_abort_reset(dense, cache, rerr);
+                }
+            }
+            if (wu_ok) {
+                if (ss.dfly != nullptr && draft_has_dfly && dfly_rt.drafter.loaded() && !dfly_rt.drafter.bound()) {
+                    std::string berr;
+                    if (!dfly_rt.drafter.bind(dense, cache, berr)) {
+                        std::fprintf(stderr,
+                                     "hy4_flash: WARNING: pre-READY drafter bind failed (%s); continuing in plain decode\n",
+                                     berr.c_str());
+                        ss.dfly = nullptr;
+                        ss.dfly_model = nullptr;
+                        draft_has_dfly = false;
+                    }
+                }
+                std::string rerr;
+                (void) dfly_abort_reset(dense, cache, rerr);
+                const double wu_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - t_wu0).count();
+                std::fprintf(stderr, "HY4_FLASH_PRE_READY_WARMUP ok=1 ms=%.1f chunk=%d drafter=%d\n",
+                             wu_ms, prefill_compute_chunk(), (ss.dfly != nullptr && draft_has_dfly) ? 1 : 0);
+            } else {
+                std::fprintf(stderr, "hy4_flash: pre-READY warmup exhausted retries: %s\n", werr.c_str());
+                return 2;
+            }
         }
         {
             const auto at_feat = detect_arch_tuning(own::engine_device());

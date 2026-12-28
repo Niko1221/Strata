@@ -2,6 +2,7 @@
 #include "strata/hy4flash_gguf/arch_tuning.hpp"
 #include "strata/hy4flash_gguf/cpu/own_rows.hpp"
 #include "strata/hy4flash_gguf/cpu/pool.hpp"
+#include "strata/hy4flash_gguf/reply_ledger.hpp"
 #include "strata/hy4flash_gguf/dfly.hpp"
 #include "strata/hy4flash_gguf/engram_io.hpp"
 #include "strata/hy4flash_gguf/expert_heat.hpp"
@@ -1510,6 +1511,77 @@ int main(int argc, char** argv) {
                       "F6: service_thread_core pins strictly to reserved host core or its SMT sibling");
             }
         }
+    }
+
+    // Wave 1 unit checks: C4 Hy4ReplyLedger multi-turn BPE canonicalization + M4/P2 SsdExpertStore.
+    {
+        using namespace strata::hy4_flash;
+        Hy4VocabTable vt;
+        vt.pieces = {"", "Hel", "lo", "Hello", " ", "world", "!", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9"};
+        vt.is_special.assign(vt.pieces.size(), 0);
+        vt.detect_digit0();
+        check(vt.digit0_id == 7, "C4/C6: Hy4VocabTable detects contiguous ASCII '0'..'9' base ID");
+
+        Hy4ReplyLedger ledger;
+        // Turn 1: prompt [3, 4] ("Hello "), exact generated reply [1, 2, 4, 5, 6] ("Hello world!")
+        const std::vector<int32_t> p1 = {3, 4};
+        const std::vector<int32_t> r1 = {1, 2, 4, 5, 6};
+        ledger.record(p1, r1, {}, vt);
+        // Turn 2: re-tokenized reply changed [1, 2] ("Hel"+"lo") into [3] ("Hello") -> [3, 4, 3, 4, 5, 6, 4, 7]
+        std::vector<int32_t> p2 = {3, 4, 3, 4, 5, 6, 4, 7};
+        int replaced = 0;
+        const int sp = ledger.canonicalize(p2, vt, {}, &replaced);
+        const std::vector<int32_t> expected_p2 = {3, 4, 1, 2, 4, 5, 6, 4, 7};
+        check(sp == 1 && replaced == 4 && p2 == expected_p2,
+              "C4: Hy4ReplyLedger canonicalizes re-tokenized assistant reply back to exact resident token IDs");
+
+        // P2 + M4: SsdExpertStore guarantees min RAM allocation even when floor_bytes is huge,
+        // and SsdPrefillReadAhead::read_group skips experts already resident in RAM!
+        namespace fs = std::filesystem;
+        const fs::path tmp_bin = fs::temp_directory_path() / "strata_hy4_w1_ssd_test.bin";
+        {
+            std::vector<uint8_t> blob(64u * 1024u, 0);
+            for (std::size_t i = 0; i < blob.size(); ++i) blob[i] = static_cast<uint8_t>((i * 131 + 17) & 0xFF);
+            std::ofstream ofs(tmp_bin, std::ios::binary | std::ios::trunc);
+            ofs.write(reinterpret_cast<const char*>(blob.data()), static_cast<std::streamsize>(blob.size()));
+        }
+        SsdExpertStore store;
+        SsdExpertStore::Config scfg{};
+        scfg.budget_bytes = 256u << 10;
+        scfg.floor_bytes = uint64_t(1) << 50; // huge floor proves M4 force_min initial commit works!
+        scfg.allow_direct = false;
+        scfg.io_threads = 2;
+        SsdExpertStore::LayerSpec ls{};
+        ls.block = 0;
+        ls.n_expert = 8;
+        ls.size_class = 0;
+        ls.file_idx[0] = ls.file_idx[1] = ls.file_idx[2] = 0;
+        ls.stride[0] = ls.stride[1] = ls.stride[2] = 1024;
+        ls.file_off[0] = 0;
+        ls.file_off[1] = 8192;
+        ls.file_off[2] = 16384;
+        std::string serr;
+        check(store.init(scfg, {tmp_bin.string()}, {ls}, serr) && store.allocated_bytes() > 0,
+              "M4: SsdExpertStore guarantees minimum initial RAM commit even under tight RAM floor");
+        // Bring experts 0 and 2 into RAM store via begin_layer/wait_item
+        const int warm_e[2] = {0, 2};
+        SsdExpertStore::LayerHandle lh;
+        store.begin_layer(0, warm_e, 2, lh);
+        check(store.wait_item(lh, 0) && store.wait_item(lh, 1), "P2: warm experts 0 and 2 loaded into RAM store");
+        store.release_layer(lh);
+        // Now read_group {0, 1, 2, 3} -> must skip 2 RAM-resident experts (0 and 2) and read only {1, 3} from SSD!
+        std::vector<uint8_t> p0(4 * 1024, 0), p1b(4 * 1024, 0), p2b(4 * 1024, 0);
+        void* dsts[3] = {p0.data(), p1b.data(), p2b.data()};
+        const std::size_t strides[3] = {1024, 1024, 1024};
+        const int32_t want[4] = {0, 1, 2, 3};
+        std::size_t skipped = 0;
+        check(SsdPrefillReadAhead::read_group(*store.queue(), store, 0, want, 4, dsts, strides, &skipped),
+              "P2: SsdPrefillReadAhead::read_group succeeded");
+        check(skipped == 2, "P2: SsdPrefillReadAhead::read_group skipped 2 RAM-resident experts without SSD reads");
+        store.advance_token(1);
+        store.shutdown();
+        std::error_code ec;
+        fs::remove(tmp_bin, ec);
     }
 
     if (fails == 0) {

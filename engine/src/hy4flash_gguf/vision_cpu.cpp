@@ -5,8 +5,11 @@
 #include "strata/artifact/gguf_reader.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <stdexcept>
@@ -458,11 +461,32 @@ void cpu_attention(const float* q, const float* k, const float* v, float* out, i
     });
 }
 
-void encode_one_image_cpu(const CpuWeights& w, const CpuPictureInput& pic, float* result, int n_threads) {
+void encode_one_image_cpu(const CpuWeights& w, const CpuPictureInput& pic, float* result,
+                          int n_threads, int img_idx, int img_total) {
+    const auto t0 = std::chrono::steady_clock::now();
     const int width = pic.width, height = pic.height;
     const int gw = width / 16, gh = height / 16;
     const int n = gw * gh;
     const int rows = n / 4;
+    // M8: Enforce a sane CPU pixel cap (default 2 MP, overridable via STRATA_HY4_FLASH_VISION_CPU_MAX_PIXELS)
+    // so an accidental 4 MP 2048x2048 image fails fast with an actionable message instead of stalling for minutes.
+    static const int64_t cpu_max_pixels = [] {
+        if (const char* e = std::getenv("STRATA_HY4_FLASH_VISION_CPU_MAX_PIXELS")) {
+            const long long v = std::atoll(e);
+            if (v > 0) return static_cast<int64_t>(v);
+        }
+        return int64_t(2097152); // 2.0 MP default ceiling on CPU (~2048x1024 or ~1440x1440)
+    }();
+    if (static_cast<int64_t>(width) * height > cpu_max_pixels) {
+        throw std::runtime_error(
+            "CPU vision image " + std::to_string(width) + "x" + std::to_string(height) + " (" +
+            std::to_string(static_cast<long long>(width) * height) + " px) exceeds CPU limit (" +
+            std::to_string(static_cast<long long>(cpu_max_pixels)) +
+            " px); resize image <= 2 MP or pass --vision-mode gpu / STRATA_HY4_FLASH_VISION_CPU_MAX_PIXELS");
+    }
+    std::fprintf(stderr, "HY4_FLASH_VISION_CPU start image=%d/%d size=%dx%d patches=%d threads=%d\n",
+                 img_idx + 1, img_total, width, height, n, n_threads);
+    std::fflush(stderr);
 
     std::vector<float> patches(static_cast<size_t>(n) * 768);
     parallel_for(n, n_threads, [&](int p0, int p1) {
@@ -524,6 +548,13 @@ void encode_one_image_cpu(const CpuWeights& w, const CpuPictureInput& pic, float
         cpu_layernorm(x.data(), w.vec(p + "ln2.weight"), w.vec(p + "ln2.bias"), norm_x.data(), n, w.epsilon, n_threads);
         cpu_linear(w, p + "ffn_up", norm_x.data(), work.data(), n, kHidden, kFfn, CpuAct::GeluTanh, false, n_threads);
         cpu_linear(w, p + "ffn_down", work.data(), x.data(), n, kFfn, kHidden, CpuAct::Linear, true, n_threads);
+        // M8: Emit live per-layer progress so server silence watchdogs & logs see active CPU vision encoding.
+        if ((i + 1) % 3 == 0 || i + 1 == kLayers) {
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            std::fprintf(stderr, "HY4_FLASH_VISION_CPU image=%d/%d layer=%d/%d patches=%d elapsed_ms=%.0f\n",
+                         img_idx + 1, img_total, i + 1, kLayers, n, ms);
+            std::fflush(stderr);
+        }
     }
 
     // RMSNorm + 2x2 spatial gather into merged [rows, 4 * hidden] (matches vision_kernels.cuh::normalize).
@@ -572,8 +603,11 @@ bool encode_pictures_cpu(const std::string& shard, const std::vector<CpuPictureI
         const unsigned hw = std::thread::hardware_concurrency();
         const int n_threads = static_cast<int>(std::max(1u, std::min(hw ? hw : 4u, 16u)));
         int row = 0;
-        for (const auto& img : images) {
-            encode_one_image_cpu(weights, img, out_rows.data() + static_cast<size_t>(row) * kOutput, n_threads);
+        const int img_total = static_cast<int>(images.size());
+        for (int idx = 0; idx < img_total; ++idx) {
+            const auto& img = images[static_cast<std::size_t>(idx)];
+            encode_one_image_cpu(weights, img, out_rows.data() + static_cast<size_t>(row) * kOutput,
+                                 n_threads, idx, img_total);
             row += img.rows();
         }
         return true;

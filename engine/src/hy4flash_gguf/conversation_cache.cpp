@@ -8,8 +8,14 @@
 
 #include <cuda_runtime.h>
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <mutex>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace strata::hy4_flash {
 namespace {
@@ -113,7 +119,48 @@ void set_position(KvCache& kv, IndexerCache* idx, int position) {
 
 uint64_t compute_model_key(const ServeState& s) {
     uint64_t h = session_fnv1a_init();
-    if (s.gguf) h = session_hash_string(*s.gguf, h);
+    if (s.gguf) {
+        h = session_hash_string(*s.gguf, h);
+        // C9: Strengthen saved-chat key with exact file size + hash of the first 64 KiB GGUF header
+        // so replacing a model file at the same path never silently restores incompatible KV!
+        struct HeaderSig {
+            uint64_t size = 0;
+            int64_t mtime_ns = 0;
+            uint64_t hdr_hash = 0;
+        };
+        static std::mutex sig_mu;
+        static std::unordered_map<std::string, HeaderSig> sig_cache;
+        std::error_code ec;
+        const uint64_t fsz = std::filesystem::file_size(*s.gguf, ec);
+        if (!ec) {
+            const auto mt = std::filesystem::last_write_time(*s.gguf, ec);
+            const int64_t mt_ns = ec ? 0 : static_cast<int64_t>(mt.time_since_epoch().count());
+            uint64_t hdr_h = 0;
+            bool cached_hit = false;
+            {
+                std::lock_guard<std::mutex> lk(sig_mu);
+                auto it = sig_cache.find(*s.gguf);
+                if (it != sig_cache.end() && it->second.size == fsz && it->second.mtime_ns == mt_ns) {
+                    hdr_h = it->second.hdr_hash;
+                    cached_hit = true;
+                }
+            }
+            if (!cached_hit) {
+                hdr_h = session_fnv1a_init();
+                std::ifstream f(*s.gguf, std::ios::binary);
+                if (f) {
+                    std::vector<uint8_t> buf(65536);
+                    f.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+                    const std::streamsize got = f.gcount();
+                    if (got > 0) hdr_h = session_fnv1a_update(hdr_h, buf.data(), static_cast<std::size_t>(got));
+                }
+                std::lock_guard<std::mutex> lk(sig_mu);
+                sig_cache[*s.gguf] = HeaderSig{fsz, mt_ns, hdr_h};
+            }
+            h = session_fnv1a_update(h, &fsz, sizeof(fsz));
+            h = session_fnv1a_update(h, &hdr_h, sizeof(hdr_h));
+        }
+    }
     if (s.g) h = session_fnv1a_update(h, &s.g->vocab_size, sizeof(s.g->vocab_size));
     return h;
 }
@@ -256,9 +303,89 @@ ConversationCache::ConversationCache(int mib, int slots, std::string disk_dir,
     cfg.ssd_max_bytes = disk_max_bytes;
     cfg.ssd_max_files = disk_max_files;
     tier_.configure(cfg);
+    if (const char* e = std::getenv("STRATA_HY4_FLASH_SESSION_DEBOUNCE_MS")) {
+        const int v = std::atoi(e);
+        if (v >= 0) bg_debounce_ms_ = v;
+    }
+    if (const char* e = std::getenv("STRATA_HY4_FLASH_SESSION_MIN_TOKENS")) {
+        const int v = std::atoi(e);
+        if (v >= 0) bg_min_tokens_ = v;
+    }
+    if (tier_.ssd_enabled()) {
+        bg_thread_ = std::thread([this] { bg_worker_loop(); });
+    }
 }
 
-void ConversationCache::event(const char* name, int tokens) const {
+ConversationCache::~ConversationCache() {
+    flush_background_saves();
+    if (bg_thread_.joinable()) {
+        {
+            std::lock_guard<std::mutex> lk(bg_mu_);
+            bg_stop_ = true;
+            bg_flush_now_ = true;
+        }
+        bg_cv_.notify_all();
+        bg_thread_.join();
+    }
+}
+
+void ConversationCache::bg_worker_loop() {
+    for (;;) {
+        std::optional<SessionPayload> job;
+        {
+            std::unique_lock<std::mutex> lk(bg_mu_);
+            bg_cv_.wait(lk, [&] { return bg_stop_ || bg_pending_.has_value(); });
+            if (bg_stop_ && !bg_pending_.has_value()) return;
+            while (!bg_stop_ && !bg_flush_now_ && bg_pending_.has_value()) {
+                const auto now = std::chrono::steady_clock::now();
+                if (now >= bg_due_) break;
+                bg_cv_.wait_until(lk, bg_due_);
+            }
+            if (!bg_pending_.has_value()) {
+                if (bg_stop_) return;
+                continue;
+            }
+            job = std::move(bg_pending_);
+            bg_pending_.reset();
+            bg_flush_now_ = false;
+            bg_busy_ = true;
+        }
+        if (job.has_value()) {
+            try {
+                std::lock_guard<std::mutex> tlk(tier_mu_);
+                if (tier_.park_ssd_direct(*job)) {
+                    event_locked("parked-ssd-bg", static_cast<int>(job->ids.size()));
+                }
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "hy4-flash async session save failed: %s\n", e.what());
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lk(bg_mu_);
+            bg_busy_ = false;
+        }
+        bg_cv_.notify_all();
+    }
+}
+
+void ConversationCache::cancel_pending_background_save() {
+    if (!bg_thread_.joinable()) return;
+    std::lock_guard<std::mutex> lk(bg_mu_);
+    bg_pending_.reset();
+    bg_flush_now_ = false;
+}
+
+void ConversationCache::flush_background_saves() {
+    if (!bg_thread_.joinable()) return;
+    std::unique_lock<std::mutex> lk(bg_mu_);
+    if (bg_pending_.has_value()) {
+        bg_flush_now_ = true;
+        bg_cv_.notify_all();
+    }
+    bg_cv_.wait(lk, [&] { return !bg_pending_.has_value() && !bg_busy_; });
+}
+
+void ConversationCache::event_locked(const char* name, int tokens) const {
     const auto& st = tier_.stats();
     std::fprintf(stderr,
                  "strata serve: conversation cache: %s %d tokens; ram_parked=%zu ram_bytes=%llu "
@@ -273,7 +400,114 @@ void ConversationCache::event(const char* name, int tokens) const {
 }
 
 void ConversationCache::clear() {
+    cancel_pending_background_save();
+    prompt_ckpt_.clear();
+    system_ckpt_.clear();
+    std::lock_guard<std::mutex> tlk(tier_mu_);
     tier_.clear_ram();
+}
+
+size_t ConversationCache::parked_count() const {
+    std::lock_guard<std::mutex> tlk(tier_mu_);
+    return tier_.ram_entry_count();
+}
+size_t ConversationCache::used_bytes() const {
+    std::lock_guard<std::mutex> tlk(tier_mu_);
+    return tier_.ram_used_bytes();
+}
+size_t ConversationCache::evictions() const {
+    std::lock_guard<std::mutex> tlk(tier_mu_);
+    const auto& st = tier_.stats();
+    return static_cast<size_t>(st.ram_evict_to_ssd + st.ram_evict_dropped);
+}
+bool ConversationCache::disk_enabled() const {
+    std::lock_guard<std::mutex> tlk(tier_mu_);
+    return tier_.ssd_enabled();
+}
+size_t ConversationCache::disk_saves() const {
+    std::lock_guard<std::mutex> tlk(tier_mu_);
+    const auto& st = tier_.stats();
+    return static_cast<size_t>(st.ram_evict_to_ssd + st.ssd_direct_parks);
+}
+size_t ConversationCache::disk_restores() const {
+    std::lock_guard<std::mutex> tlk(tier_mu_);
+    return static_cast<size_t>(tier_.stats().ssd_restores);
+}
+Session3TierStats ConversationCache::stats() const {
+    std::lock_guard<std::mutex> tlk(tier_mu_);
+    return tier_.stats();
+}
+std::string ConversationCache::telemetry_info_line() const {
+    std::lock_guard<std::mutex> tlk(tier_mu_);
+    return tier_.telemetry_info_line();
+}
+
+bool ConversationCache::capture_ring_checkpoint(const ServeState& s, int pos, const std::vector<int32_t>& ids,
+                                                const std::vector<ImageSpanHash>& images, int32_t rope_delta,
+                                                RingCheckpoint& out) {
+    if (!s.cache || !s.g || !s.cache->has_rings() || pos <= 0 || static_cast<int>(ids.size()) < pos)
+        return false;
+    if (s.cache->len < pos) return false;
+    const int rcap = ring_capacity(*s.cache);
+    const int rmin = std::max(0, s.cache->len - rcap);
+    if (!swa_can_reuse(*s.cache, rmin, s.cache->len, pos)) return false;
+
+    const int group = std::max(1, s.g->idx_key_dim > 0 ? s.g->idx_kpool : 1);
+    std::vector<Region> dummy_regions;
+    std::vector<RingRegion> ring_regions;
+    append_regions(dummy_regions, ring_regions, *s.cache, nullptr, group);
+    if (s.mtp) append_regions(dummy_regions, ring_regions, s.mtp->kv_cache(), nullptr, group);
+    size_t ring_bytes = 0;
+    for (const auto& r : ring_regions) ring_bytes += r.bytes;
+    if (ring_bytes == 0) return false;
+
+    try {
+        checked(strata::hy4_flash::own::device_sync());
+        out.rings.resize(ring_bytes);
+        auto* dst = out.rings.data();
+        for (const auto& r : ring_regions) {
+            checked(cudaMemcpy(dst, r.device, r.bytes, cudaMemcpyDeviceToHost));
+            if (r.is_pos) {
+                auto* p = reinterpret_cast<int32_t*>(dst);
+                const size_t cnt = r.bytes / sizeof(int32_t);
+                for (size_t i = 0; i < cnt; ++i)
+                    if (p[i] >= pos) p[i] = KvCache::kInvalidPos;
+            }
+            dst += r.bytes;
+        }
+        out.pos = pos;
+        out.ring_min_pos = rmin;
+        out.model_key = compute_model_key(s);
+        out.geometry_key = compute_geometry_key(s);
+        out.kv_format = static_cast<uint32_t>(kv_format(*s.cache));
+        out.ids.assign(ids.begin(), ids.begin() + pos);
+        out.images.clear();
+        for (const auto& ih : images)
+            if (ih.start + ih.rows <= pos) out.images.push_back(ih);
+        out.rope_delta = out.images.empty() ? 0 : rope_delta;
+        return true;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "strata serve: SWA ring checkpoint capture failed: %s\n", e.what());
+        (void) cudaGetLastError();
+        out.clear();
+        return false;
+    }
+}
+
+bool ConversationCache::checkpoint_prompt_rings(const ServeState& s, int pos, const std::vector<int32_t>& ids,
+                                                const std::vector<ImageSpanHash>& images, int32_t rope_delta) {
+    return capture_ring_checkpoint(s, pos, ids, images, rope_delta, prompt_ckpt_);
+}
+
+bool ConversationCache::checkpoint_system_rings(const ServeState& s, int pos, const std::vector<int32_t>& ids,
+                                                const std::vector<ImageSpanHash>& images, int32_t rope_delta) {
+    return capture_ring_checkpoint(s, pos, ids, images, rope_delta, system_ckpt_);
+}
+
+bool ConversationCache::has_system_checkpoint_for(const std::vector<int32_t>& ids, int pos) const {
+    if (!system_ckpt_.valid() || pos <= 0 || system_ckpt_.pos != pos || static_cast<int>(ids.size()) < pos)
+        return false;
+    return std::equal(system_ckpt_.ids.begin(), system_ckpt_.ids.end(), ids.begin());
 }
 
 int ConversationCache::resume(const ServeState& s, float* hidden, const std::vector<int32_t>& live,
@@ -295,6 +529,67 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
     int best = aligned(std::min(common, last));
     if (!swa_can_reuse(*s.cache, live_ring_min, available, best)) best = 0;
 
+    // C1: Check lightweight (~11 MB) SWA ring checkpoints (prompt-end & system-prompt boundary).
+    // Because sparse KV & pooled indexer keys stay resident up to `available`, restoring just the
+    // 30 SWA rings (~0.5 ms) resumes follow-up turns after thinking-strip AND shared system prompts!
+    const uint64_t mkey = compute_model_key(s);
+    const uint64_t gkey = compute_geometry_key(s);
+    const uint32_t kvfmt = static_cast<uint32_t>(kv_format(*s.cache));
+    const RingCheckpoint* chosen_ckpt = nullptr;
+    int ckpt_best = best;
+    if (has_rings && available > 0) {
+        const RingCheckpoint* cands[2] = {&prompt_ckpt_, &system_ckpt_};
+        for (const RingCheckpoint* ck : cands) {
+            if (!ck->valid() || ck->pos > available) continue;
+            if (ck->model_key != mkey || ck->geometry_key != gkey || ck->kv_format != kvfmt) continue;
+            // Verify live sparse KV still matches ck->ids[0..ck->pos) so sparse KV + indexer are 100% consistent.
+            if (!std::equal(ck->ids.begin(), ck->ids.end(), live.begin())) continue;
+            const int ck_common = image_safe_prefix(shared_prefix(ck->ids, prompt, ck->pos), ck->images, prompt_images);
+            const int target = aligned(std::min(ck_common, last));
+            if (target > ckpt_best && swa_can_reuse(*s.cache, ck->ring_min_pos, ck->pos, target)) {
+                ckpt_best = target;
+                chosen_ckpt = ck;
+            }
+        }
+    }
+
+    auto restore_ring_ckpt = [&](const RingCheckpoint& ck, int target) -> bool {
+        IndexerCache* target_idx = (s.fo && s.fo->dense) ? forward_indexer(*s.fo->dense) : nullptr;
+        if (target_idx && target > target_idx->valid_pos) return false;
+        if (s.mtp && target > s.mtp->position()) return false;
+        std::vector<Region> dummy_regions;
+        std::vector<RingRegion> ring_regions;
+        append_regions(dummy_regions, ring_regions, *s.cache, nullptr, group);
+        if (s.mtp) append_regions(dummy_regions, ring_regions, s.mtp->kv_cache(), nullptr, group);
+        size_t ring_bytes = 0;
+        for (const auto& r : ring_regions) ring_bytes += r.bytes;
+        if (ck.rings.size() != ring_bytes || ring_bytes == 0) return false;
+        try {
+            checked(strata::hy4_flash::own::device_sync());
+            const auto* src = ck.rings.data();
+            for (const auto& r : ring_regions) {
+                checked(cudaMemcpy(r.device, src, r.bytes, cudaMemcpyHostToDevice));
+                src += r.bytes;
+            }
+            if (target < ck.pos && !kv_cache_swa_truncate(*s.cache, target, nullptr)) return false;
+            set_position(*s.cache, target_idx, target);
+            if (s.mtp) {
+                set_position(s.mtp->kv_cache(), &s.mtp->indexer_cache(), target);
+                s.mtp->forget_speculation();
+            }
+            std::fprintf(stderr, "HY4_FLASH_SWA_CKPT_RESTORE kind=%s pos=%d->%d ring_mib=%.2f\n",
+                         (&ck == &prompt_ckpt_) ? "prompt" : "system", ck.pos, target,
+                         static_cast<double>(ring_bytes) / (1024.0 * 1024.0));
+            return true;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "strata serve: SWA ring checkpoint restore failed (%s)\n", e.what());
+            (void) cudaGetLastError();
+            return false;
+        }
+    };
+
+    if (chosen_ckpt != nullptr) best = ckpt_best;
+
     auto finalize_live_rings = [&] {
         if (!has_rings) return;
         if (best == 0 && s.cache->len > 0) {
@@ -305,39 +600,58 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
         }
     };
 
-    if (!tier_.enabled()) {
+    const bool tier_is_enabled = [&] {
+        std::lock_guard<std::mutex> tlk(tier_mu_);
+        return tier_.enabled();
+    }();
+    if (!tier_is_enabled) {
+        if (chosen_ckpt != nullptr && restore_ring_ckpt(*chosen_ckpt, best)) {
+            if (restored_rope_delta_out)
+                *restored_rope_delta_out = (best > 0 && !prompt_images.empty()) ? chosen_ckpt->rope_delta : 0;
+            return best;
+        }
+        if (chosen_ckpt != nullptr) best = 0;
         finalize_live_rings();
         if (restored_rope_delta_out)
             *restored_rope_delta_out = (best > 0 && !prompt_images.empty()) ? live_rope_delta : 0;
         return best;
     }
 
-    const uint64_t mkey = compute_model_key(s);
-    const uint64_t gkey = compute_geometry_key(s);
-    const uint32_t kvfmt = static_cast<uint32_t>(kv_format(*s.cache));
     const std::vector<SessionImageSpan> prompt_spans = to_session_spans(prompt_images);
-
     auto swa_check = [&](int32_t rmin, int stored_len, int target_len) -> bool {
         return swa_can_reuse(*s.cache, rmin, stored_len, target_len);
     };
-    const Session3TierManager::Match match =
-        tier_.find_best(mkey, gkey, kvfmt, prompt, prompt_spans, group, best, swa_check);
+    Session3TierManager::Match match;
+    {
+        std::lock_guard<std::mutex> tlk(tier_mu_);
+        match = tier_.find_best(mkey, gkey, kvfmt, prompt, prompt_spans, group, best, swa_check);
+    }
     const bool have_donor = (match.tier != Session3TierManager::Tier::None);
-    if (have_donor) best = match.matched_tokens;
+    if (have_donor) {
+        best = match.matched_tokens;
+        chosen_ckpt = nullptr;
+    }
 
     int capture = aligned(available);
-    if (keep_turn && !have_donor && common >= capture) capture = 0;
+    if (keep_turn && !have_donor && (common >= capture || chosen_ckpt != nullptr)) capture = 0;
     if (capture > 0 && has_rings && !swa_can_reuse(*s.cache, live_ring_min, s.cache->len, capture)) capture = 0;
 
     // Skip re-parking when an identical prefix image (same tokens AND same image hashes) is already parked in RAM.
     const uint64_t protect_ram_id = (match.tier == Session3TierManager::Tier::Ram) ? match.ram_id : 0;
     if (capture > 0) {
         const std::vector<SessionImageSpan> live_spans = to_session_spans(live_images, capture);
+        std::lock_guard<std::mutex> tlk(tier_mu_);
         if (tier_.touch_if_parked_in_ram(live, size_t(capture), live_spans, live_ring_min, protect_ram_id)) {
             capture = 0;
         }
     }
     if (!capture && !have_donor) {
+        if (chosen_ckpt != nullptr && restore_ring_ckpt(*chosen_ckpt, best)) {
+            if (restored_rope_delta_out)
+                *restored_rope_delta_out = (best > 0 && !prompt_images.empty()) ? chosen_ckpt->rope_delta : 0;
+            return best;
+        }
+        if (chosen_ckpt != nullptr) best = 0;
         finalize_live_rings();
         if (restored_rope_delta_out)
             *restored_rope_delta_out = (best > 0 && !prompt_images.empty()) ? live_rope_delta : 0;
@@ -376,28 +690,36 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
             capture_device_payload(s, regions, ring_regions, live, live_images,
                                    capture, group, live_ring_min, live_rope_delta,
                                    group_bytes, ring_bytes, captured);
+            std::lock_guard<std::mutex> tlk(tier_mu_);
             const auto outcome = tier_.park(std::move(captured), protect_ram_id, ram_admit);
             if (outcome == Session3TierManager::ParkOutcome::ParkedRam) {
-                event("parked-ram", capture);
+                event_locked("parked-ram", capture);
             } else if (outcome == Session3TierManager::ParkOutcome::SpilledDirectSsd) {
-                event("parked-ssd-direct", capture);
+                event_locked("parked-ssd-direct", capture);
             } else if (outcome == Session3TierManager::ParkOutcome::Skipped) {
-                event("skipped", capture);
+                event_locked("skipped", capture);
             }
         } catch (const std::bad_alloc&) {
-            event("skipped", capture);
+            std::lock_guard<std::mutex> tlk(tier_mu_);
+            event_locked("skipped", capture);
         }
     }
 
     // Step 2: Restore winning donor (from Tier-2 RAM with copy-on-restore, OR from Tier-3 SSD with RAM promotion).
     if (match.tier == Session3TierManager::Tier::Ssd) {
         SessionPayload disk_donor;
-        if (tier_.restore_ssd(match.ssd_path, mkey, gkey, kvfmt, disk_donor, ram_admit, protect_ram_id) &&
+        bool loaded_ssd = false;
+        {
+            std::lock_guard<std::mutex> tlk(tier_mu_);
+            loaded_ssd = tier_.restore_ssd(match.ssd_path, mkey, gkey, kvfmt, disk_donor, ram_admit, protect_ram_id);
+        }
+        if (loaded_ssd &&
             restore_device_payload(s, disk_donor, regions, ring_regions, target_idx,
                                    best, group, group_bytes, ring_bytes)) {
             if (restored_rope_delta_out)
                 *restored_rope_delta_out = prompt_images.empty() ? 0 : disk_donor.rope_delta;
-            event("restored-ssd", best);
+            std::lock_guard<std::mutex> tlk(tier_mu_);
+            event_locked("restored-ssd", best);
         } else {
             best = 0;
             set_position(*s.cache, target_idx, 0);
@@ -408,13 +730,23 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
             finalize_live_rings();
         }
     } else if (match.tier == Session3TierManager::Tier::Ram) {
-        const SessionPayload* ram_donor = tier_.restore_ram(match.ram_id);
-        if (ram_donor != nullptr &&
-            restore_device_payload(s, *ram_donor, regions, ring_regions, target_idx,
+        SessionPayload ram_copy;
+        bool have_ram = false;
+        {
+            std::lock_guard<std::mutex> tlk(tier_mu_);
+            const SessionPayload* ram_donor = tier_.restore_ram(match.ram_id);
+            if (ram_donor != nullptr) {
+                ram_copy = *ram_donor;
+                have_ram = true;
+            }
+        }
+        if (have_ram &&
+            restore_device_payload(s, ram_copy, regions, ring_regions, target_idx,
                                    best, group, group_bytes, ring_bytes)) {
             if (restored_rope_delta_out)
-                *restored_rope_delta_out = prompt_images.empty() ? 0 : ram_donor->rope_delta;
-            event("restored-ram", best);
+                *restored_rope_delta_out = prompt_images.empty() ? 0 : ram_copy.rope_delta;
+            std::lock_guard<std::mutex> tlk(tier_mu_);
+            event_locked("restored-ram", best);
         } else {
             best = 0;
             set_position(*s.cache, target_idx, 0);
@@ -425,6 +757,12 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
             finalize_live_rings();
         }
     } else {
+        if (chosen_ckpt != nullptr && restore_ring_ckpt(*chosen_ckpt, best)) {
+            if (restored_rope_delta_out)
+                *restored_rope_delta_out = (best > 0 && !prompt_images.empty()) ? chosen_ckpt->rope_delta : 0;
+            return best;
+        }
+        if (chosen_ckpt != nullptr) best = 0;
         if (restored_rope_delta_out)
             *restored_rope_delta_out = (best > 0 && !prompt_images.empty()) ? live_rope_delta : 0;
         finalize_live_rings();
@@ -435,7 +773,7 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
 bool ConversationCache::park_live_to_disk(const ServeState& s, float* hidden, const std::vector<int32_t>& live,
                                           const std::vector<ImageSpanHash>& live_images,
                                           int32_t live_rope_delta) {
-    if (!tier_.ssd_enabled() || !s.cache || !s.g || live.empty()) return false;
+    if (!disk_enabled() || !s.cache || !s.g || live.empty()) return false;
     const int group = std::max(1, s.g->idx_key_dim > 0 ? s.g->idx_kpool : 1);
     auto aligned = [&](int n) { return std::max(0, (n / group) * group); };
     const int available = std::min(int(live.size()), s.cache->len);
@@ -467,10 +805,59 @@ bool ConversationCache::park_live_to_disk(const ServeState& s, float* hidden, co
     capture_device_payload(s, regions, ring_regions, live, live_images,
                            capture, group, live_ring_min, live_rope_delta,
                            group_bytes, ring_bytes, captured);
+    std::lock_guard<std::mutex> tlk(tier_mu_);
     if (tier_.park_ssd_direct(captured)) {
-        event("parked-ssd-direct", capture);
+        event_locked("parked-ssd-direct", capture);
         return true;
     }
     return false;
+}
+
+bool ConversationCache::schedule_background_disk_save(const ServeState& s, float* hidden,
+                                                      const std::vector<int32_t>& live,
+                                                      const std::vector<ImageSpanHash>& live_images,
+                                                      int32_t live_rope_delta) {
+    if (!bg_thread_.joinable() || !disk_enabled() || !s.cache || !s.g || live.empty()) return false;
+    const int group = std::max(1, s.g->idx_key_dim > 0 ? s.g->idx_kpool : 1);
+    auto aligned = [&](int n) { return std::max(0, (n / group) * group); };
+    const int available = std::min(int(live.size()), s.cache->len);
+    int capture = aligned(available);
+    // C2: Skip short chats (< bg_min_tokens_, default 1024) to avoid churning SSD for tiny turns.
+    if (capture < bg_min_tokens_) return false;
+    const bool has_rings = s.cache->has_rings();
+    const int rcap = has_rings ? ring_capacity(*s.cache) : 0;
+    const int live_ring_min = has_rings ? std::max(0, s.cache->len - rcap) : 0;
+    if (has_rings && !swa_can_reuse(*s.cache, live_ring_min, s.cache->len, capture)) return false;
+
+    IndexerCache* target_idx = (s.fo && s.fo->dense) ? forward_indexer(*s.fo->dense) : nullptr;
+    if (target_idx) capture = std::min(capture, aligned(target_idx->valid_pos));
+    if (capture < bg_min_tokens_) return false;
+    std::vector<Region> regions;
+    std::vector<RingRegion> ring_regions;
+    append_regions(regions, ring_regions, *s.cache, target_idx, group);
+    if (s.mtp) {
+        capture = std::min(capture, aligned(s.mtp->position()));
+        if (capture < bg_min_tokens_) return false;
+        append_regions(regions, ring_regions, s.mtp->kv_cache(), &s.mtp->indexer_cache(), group);
+        regions.push_back({hidden + s.g->hidden_dim, nullptr, 0, size_t(group) * s.g->hidden_dim * sizeof(float)});
+    }
+    size_t group_bytes = 0;
+    for (const auto& region : regions) group_bytes += region.bytes_per_group;
+    size_t ring_bytes = 0;
+    for (const auto& ring : ring_regions) ring_bytes += ring.bytes;
+
+    checked(strata::hy4_flash::own::device_sync());
+    SessionPayload captured;
+    capture_device_payload(s, regions, ring_regions, live, live_images,
+                           capture, group, live_ring_min, live_rope_delta,
+                           group_bytes, ring_bytes, captured);
+    {
+        std::lock_guard<std::mutex> lk(bg_mu_);
+        bg_pending_ = std::move(captured);
+        bg_due_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(bg_debounce_ms_);
+        bg_flush_now_ = (bg_debounce_ms_ == 0);
+    }
+    bg_cv_.notify_all();
+    return true;
 }
 } // namespace strata::hy4_flash

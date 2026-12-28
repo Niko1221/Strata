@@ -98,6 +98,12 @@ struct DflyRequest {
     std::function<bool()> should_stop;
     /// After each whole prompt chunk before the last: the positions now in the cache and the prompt's length.
     std::function<void(int, int)> on_prompt_chunk;
+    /// C1: Optional system-prompt checkpoint boundary (aligned to kpool, > reuse and < prompt.size()).
+    int system_checkpoint_pos = 0;
+    /// C1: Called right after prefilling up to `system_checkpoint_pos` so the server can snapshot SWA rings.
+    std::function<void(int)> on_system_checkpoint;
+    /// C1: Called right after the prompt's final chunk finishes prefilling (at `cache.len == N`), before decode.
+    std::function<void(int)> on_prefill_done;
 };
 
 /// Reuse only a pool-aligned prefix shorter than the prompt. Replay the final prompt token to obtain its

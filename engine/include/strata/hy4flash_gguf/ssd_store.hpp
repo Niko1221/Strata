@@ -351,9 +351,12 @@ public:
         const uint64_t max_bytes = a0 < size_ ? (size_ - a0) : 0;
         if (max_bytes < (off - a0) + len) return false;
 #ifdef _WIN32
+        // M9: Set low-order bit 1 on ov.hEvent so synchronous reads on an IOCP-associated handle
+        // NEVER post a dangling stack OVERLAPPED* completion packet to DirectIoQueue's IOCP!
+        HANDLE ev = CreateEventA(nullptr, TRUE, FALSE, nullptr);
+        if (!ev) return false;
         OVERLAPPED ov{};
-        ov.hEvent = CreateEventA(nullptr, TRUE, FALSE, nullptr);
-        if (!ov.hEvent) return false;
+        ov.hEvent = reinterpret_cast<HANDLE>(reinterpret_cast<uintptr_t>(ev) | uintptr_t(1));
         uint64_t done = 0;
         bool ok = true;
         while (done < span) {
@@ -362,7 +365,7 @@ public:
             const uint64_t pos = a0 + done;
             ov.Offset = static_cast<DWORD>(pos & 0xffffffffull);
             ov.OffsetHigh = static_cast<DWORD>(pos >> 32);
-            ResetEvent(ov.hEvent);
+            ResetEvent(ev);
             DWORD got = 0;
             BOOL r = ReadFile(h_direct_, static_cast<uint8_t*>(dst_aligned) + done, want, &got, &ov);
             if (!r) {
@@ -381,7 +384,7 @@ public:
             done += got;
             if (done >= max_bytes) break;
         }
-        CloseHandle(ov.hEvent);
+        CloseHandle(ev);
         return ok && done >= (off - a0) + len;
 #else
         uint64_t done = 0;
@@ -406,9 +409,11 @@ public:
         if (!is_open() || len == 0 || off + len > size_) return false;
 #ifdef _WIN32
         (void) drop_cache;
+        // M9: Low-order bit 1 suppresses IOCP queuing for synchronous fallback on IOCP-bound h_buf_.
+        HANDLE ev = CreateEventA(nullptr, TRUE, FALSE, nullptr);
+        if (!ev) return false;
         OVERLAPPED ov{};
-        ov.hEvent = CreateEventA(nullptr, TRUE, FALSE, nullptr);
-        if (!ov.hEvent) return false;
+        ov.hEvent = reinterpret_cast<HANDLE>(reinterpret_cast<uintptr_t>(ev) | uintptr_t(1));
         uint64_t done = 0;
         bool ok = true;
         while (done < len) {
@@ -416,7 +421,7 @@ public:
             const uint64_t pos = off + done;
             ov.Offset = static_cast<DWORD>(pos & 0xffffffffull);
             ov.OffsetHigh = static_cast<DWORD>(pos >> 32);
-            ResetEvent(ov.hEvent);
+            ResetEvent(ev);
             DWORD got = 0;
             BOOL r = ReadFile(h_buf_, static_cast<uint8_t*>(dst) + done, want, &got, &ov);
             if (!r && GetLastError() == ERROR_IO_PENDING) {
@@ -425,7 +430,7 @@ public:
             if (!r || got == 0) { ok = false; break; }
             done += got;
         }
-        CloseHandle(ov.hEvent);
+        CloseHandle(ev);
         return ok;
 #else
         uint64_t done = 0;
@@ -1235,8 +1240,15 @@ public:
                 return false;
             }
             cl.slots.reset(new Slot[cl.n_max]);
-            grow_class_locked(c);
+            // M4: Guarantee initial minimum RAM commitment even when free RAM is near floor_bytes
+            // so the SSD store never silently starts with n_alloc == 0 and fails every miss.
+            if (!grow_class_locked(c, /*force_min=*/true)) {
+                err = "ssd_store: minimum initial RAM commit failed for class " + std::to_string(c);
+                shutdown();
+                return false;
+            }
         }
+        last_shrink_check_ = std::chrono::steady_clock::now();
 
         max_block_ = 0;
         max_expert_ = 0;
@@ -1399,7 +1411,7 @@ public:
         batch.reserve(static_cast<std::size_t>(h.count) * 3);
 
         std::lock_guard<std::mutex> lk(mu_);
-        heat_.advance_tokens(1);
+        // M5: Do NOT call heat_.advance_tokens(1) per layer (41x/token); callers advance once per token/pass!
         for (int i = 0; i < h.count; ++i) {
             const int e = experts[i];
             h.experts[i] = e;
@@ -1512,16 +1524,67 @@ public:
         return good;
     }
 
+    /// M5: Tick dual-timescale heat clock once per token/pass (not once per layer).
+    void advance_token(uint64_t n = 1) {
+        if (!active_ || n == 0) return;
+        std::lock_guard<std::mutex> lk(mu_);
+        heat_.advance_tokens(n);
+    }
+
+    /// P2: Thread-safe check+copy of a single RAM-resident expert into caller plane buffers.
+    /// Returns true if the expert was ready in RAM (skipping an SSD read!), false otherwise.
+    bool copy_ready_expert(int block, int expert, void* dst_planes[3], const std::size_t dst_off[3]) {
+        if (!active_ || block < 0 || block >= max_block_ || expert < 0 || expert >= max_expert_) return false;
+        const int li = layer_by_block_[static_cast<std::size_t>(block)];
+        if (li < 0) return false;
+        const LayerSpec& ls = layers_[static_cast<std::size_t>(li)];
+        std::lock_guard<std::mutex> lk(mu_);
+        const int s = find_ready(block, expert);
+        if (s < 0) return false;
+        auto& cl = classes_[ls.size_class];
+        Slot& sp = cl.slots[static_cast<std::size_t>(s)];
+        sp.tick = ++clock_;
+        for (int r = 0; r < 3; ++r) {
+            if (!dst_planes[r]) return false;
+            std::memcpy(static_cast<uint8_t*>(dst_planes[r]) + dst_off[r],
+                        sp.base + cl.plane_off[r], ls.stride[r]);
+        }
+        st_.ram_hits.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+
+    /// P2: Count how many experts of `block` are currently ready in the RAM store.
+    int count_ready_in_block(int block) {
+        if (!active_ || block < 0 || block >= max_block_) return 0;
+        const int li = layer_by_block_[static_cast<std::size_t>(block)];
+        if (li < 0) return 0;
+        const LayerSpec& ls = layers_[static_cast<std::size_t>(li)];
+        std::lock_guard<std::mutex> lk(mu_);
+        int hits = 0;
+        for (int e = 0; e < ls.n_expert; ++e) {
+            if (find_ready(block, e) >= 0) ++hits;
+        }
+        return hits;
+    }
+
     void release_layer(LayerHandle& h) {
         if (!active_ || h.size_class < 0) return;
-        auto& cl = classes_[h.size_class];
-        std::lock_guard<std::mutex> lk(mu_);
-        for (int i = 0; i < h.count; ++i) {
-            if (h.slots[i] >= 0) {
-                Slot& sp = cl.slots[static_cast<std::size_t>(h.slots[i])];
-                if (sp.pin > 0) sp.pin--;
-                h.slots[i] = -1;
+        {
+            auto& cl = classes_[h.size_class];
+            std::lock_guard<std::mutex> lk(mu_);
+            for (int i = 0; i < h.count; ++i) {
+                if (h.slots[i] >= 0) {
+                    Slot& sp = cl.slots[static_cast<std::size_t>(h.slots[i])];
+                    if (sp.pin > 0) sp.pin--;
+                    h.slots[i] = -1;
+                }
             }
+        }
+        // M4: Periodically check host RAM pressure (once per second) and shrink tail chunks if needed.
+        const auto now = std::chrono::steady_clock::now();
+        if (now - last_shrink_check_ >= std::chrono::seconds(1)) {
+            last_shrink_check_ = now;
+            (void) maybe_shrink_under_pressure();
         }
     }
 
@@ -1734,13 +1797,14 @@ private:
         }
     }
 
-    bool grow_class_locked(int c) {
+    bool grow_class_locked(int c, bool force_min = false) {
         auto& cl = classes_[c];
         if (cl.n_alloc >= cl.n_max) return false;
-        const std::size_t add = std::min<std::size_t>(kChunkSlots, cl.n_max - cl.n_alloc);
+        const std::size_t chunk_sz = force_min ? std::min<std::size_t>(32, kChunkSlots) : kChunkSlots;
+        const std::size_t add = std::min<std::size_t>(chunk_sz, cl.n_max - cl.n_alloc);
         const std::size_t bytes = add * cl.slot_bytes;
         const uint64_t avail = ssd_available_ram_bytes();
-        if (avail != ~uint64_t{0} && avail < bytes + cfg_.floor_bytes) return false;
+        if (!force_min && avail != ~uint64_t{0} && avail < bytes + cfg_.floor_bytes) return false;
         uint8_t* p = cl.arena + cl.n_alloc * cl.slot_bytes;
         if (!ssd_commit_va(p, bytes)) return false;
         for (std::size_t i = 0; i < add; ++i) cl.slots[cl.n_alloc + i].base = p + i * cl.slot_bytes;
@@ -1859,6 +1923,7 @@ private:
     std::unique_ptr<DirectIoQueue> io_;
     std::atomic<bool> frozen_{false};
     bool active_ = false;
+    std::chrono::steady_clock::time_point last_shrink_check_{};
     Stats st_;
 };
 
@@ -1918,10 +1983,15 @@ public:
     }
 
     /// Start reading all 3 planes of `block` in file order into double-buffer `slot` (0 or 1).
+    /// P2: When `store` is provided and >= 12.5% of the layer's experts are already ready in RAM,
+    /// copies those resident experts directly from RAM and submits coalesced SSD reads ONLY for misses!
     /// Supports Plan 3 S9 optional `mirror_files` to stripe 4 MiB chunks across two NVMe drives.
     bool start_layer(DirectIoQueue& q, int slot, int block, const DirectIoFile* files[3],
                      const uint64_t file_offs[3], const std::size_t plane_bytes[3],
-                     const DirectIoFile* mirror_files[3] = nullptr) {
+                     const DirectIoFile* mirror_files[3] = nullptr,
+                     SsdExpertStore* store = nullptr,
+                     std::size_t* skipped_ram_experts_out = nullptr) {
+        if (skipped_ram_experts_out) *skipped_ram_experts_out = 0;
         if (slot < 0 || slot > 1 || !bufs_[slot].data) return false;
         auto& b = bufs_[slot];
         while (b.left.load(std::memory_order_acquire) > 0) q.wait_any(1000);
@@ -1935,37 +2005,90 @@ public:
         b.block = block;
         b.bad.store(false, std::memory_order_relaxed);
 
-        // Split large tensor planes into 4 MiB chunks to maintain QD >= 16 on NVMe.
         constexpr std::size_t kChunk = 4u << 20;
         std::vector<DirectIoQueue::Job> jobs;
         uint64_t chunk_id = 0;
-        for (int r = 0; r < 3; ++r) {
-            const DirectIoFile* mf = mirror_files ? mirror_files[r] : nullptr;
-            for (std::size_t pos = 0; pos < plane_bytes[r]; pos += kChunk) {
-                const std::size_t len = std::min(kChunk, plane_bytes[r] - pos);
-                DirectIoQueue::Job j{};
-                j.file = (mf && mf->is_open() && (chunk_id & 1ull)) ? mf : files[r];
-                j.off = file_offs[r] + pos;
-                j.len = len;
-                j.dst = static_cast<uint8_t*>(b.data) + b.plane_off[r] + pos;
-                j.exact = true;
-                j.left = &b.left;
-                j.bad = &b.bad;
-                jobs.push_back(j);
-                ++chunk_id;
+        const SsdExpertStore::LayerSpec* ls = (store && store->active()) ? store->layer_spec(block) : nullptr;
+        const int ram_hits_est = ls ? store->count_ready_in_block(block) : 0;
+        if (ls && ram_hits_est > 0 && ram_hits_est * 8 >= ls->n_expert) {
+            // P2: Copy RAM-resident experts directly and coalesce SSD reads for remaining miss runs!
+            void* base_ptrs[3] = {
+                static_cast<uint8_t*>(b.data) + b.plane_off[0],
+                static_cast<uint8_t*>(b.data) + b.plane_off[1],
+                static_cast<uint8_t*>(b.data) + b.plane_off[2]
+            };
+            std::vector<uint8_t> is_hit(static_cast<std::size_t>(ls->n_expert), 0);
+            std::size_t copied = 0;
+            for (int e = 0; e < ls->n_expert; ++e) {
+                const std::size_t offs[3] = {
+                    static_cast<std::size_t>(e) * ls->stride[0],
+                    static_cast<std::size_t>(e) * ls->stride[1],
+                    static_cast<std::size_t>(e) * ls->stride[2]
+                };
+                if (store->copy_ready_expert(block, e, base_ptrs, offs)) {
+                    is_hit[static_cast<std::size_t>(e)] = 1;
+                    ++copied;
+                }
+            }
+            if (skipped_ram_experts_out) *skipped_ram_experts_out = copied;
+            for (int r = 0; r < 3; ++r) {
+                const DirectIoFile* mf = mirror_files ? mirror_files[r] : nullptr;
+                const std::size_t per = ls->stride[r];
+                int e = 0;
+                while (e < ls->n_expert) {
+                    if (is_hit[static_cast<std::size_t>(e)]) { ++e; continue; }
+                    int e1 = e + 1;
+                    while (e1 < ls->n_expert && !is_hit[static_cast<std::size_t>(e1)]) ++e1;
+                    const std::size_t run_off = static_cast<std::size_t>(e) * per;
+                    const std::size_t run_len = static_cast<std::size_t>(e1 - e) * per;
+                    for (std::size_t pos = 0; pos < run_len; pos += kChunk) {
+                        const std::size_t len = std::min(kChunk, run_len - pos);
+                        DirectIoQueue::Job j{};
+                        j.file = (mf && mf->is_open() && (chunk_id & 1ull)) ? mf : files[r];
+                        j.off = file_offs[r] + run_off + pos;
+                        j.len = len;
+                        j.dst = static_cast<uint8_t*>(b.data) + b.plane_off[r] + run_off + pos;
+                        j.exact = true;
+                        j.left = &b.left;
+                        j.bad = &b.bad;
+                        jobs.push_back(j);
+                        ++chunk_id;
+                    }
+                    e = e1;
+                }
+            }
+        } else {
+            // Split large tensor planes into 4 MiB chunks to maintain QD >= 16 on NVMe.
+            for (int r = 0; r < 3; ++r) {
+                const DirectIoFile* mf = mirror_files ? mirror_files[r] : nullptr;
+                for (std::size_t pos = 0; pos < plane_bytes[r]; pos += kChunk) {
+                    const std::size_t len = std::min(kChunk, plane_bytes[r] - pos);
+                    DirectIoQueue::Job j{};
+                    j.file = (mf && mf->is_open() && (chunk_id & 1ull)) ? mf : files[r];
+                    j.off = file_offs[r] + pos;
+                    j.len = len;
+                    j.dst = static_cast<uint8_t*>(b.data) + b.plane_off[r] + pos;
+                    j.exact = true;
+                    j.left = &b.left;
+                    j.bad = &b.bad;
+                    jobs.push_back(j);
+                    ++chunk_id;
+                }
             }
         }
         b.left.store(static_cast<int>(jobs.size()), std::memory_order_release);
-        q.push(jobs.data(), static_cast<int>(jobs.size()), false);
+        if (!jobs.empty()) q.push(jobs.data(), static_cast<int>(jobs.size()), false);
         return true;
     }
 
     /// Plan 3 S4 Version 2: ring-based group Direct-IO read-ahead for 16 GB cards where a 2.2 GB
-    /// whole-layer buffer does not fit. Reads `want[0..n-1]` experts directly into caller-provided
-    /// pinned ring staging buffers (`dst_planes[r] + i * dst_stride[r]`) in one parallel NVMe batch!
-    static bool read_group(DirectIoQueue& q, const SsdExpertStore& store, int block,
+    /// whole-layer buffer does not fit. P2: Copies experts already resident in RAM (`find_ready`)
+    /// directly without re-reading from SSD, and batches Direct-IO ONLY for SSD misses!
+    static bool read_group(DirectIoQueue& q, SsdExpertStore& store, int block,
                            const int32_t* want, int n,
-                           void* dst_planes[3], const std::size_t dst_stride[3]) {
+                           void* dst_planes[3], const std::size_t dst_stride[3],
+                           std::size_t* skipped_ram_out = nullptr) {
+        if (skipped_ram_out) *skipped_ram_out = 0;
         if (n <= 0 || !want) return true;
         const auto* ls = store.layer_spec(block);
         if (!ls) return false;
@@ -1974,24 +2097,36 @@ public:
         std::vector<DirectIoQueue::Job> jobs;
         jobs.reserve(static_cast<std::size_t>(n) * 3);
         uint64_t seq = 0;
-        for (int r = 0; r < 3; ++r) {
-            const std::size_t per = ls->stride[r];
-            if (!dst_planes[r] || per > dst_stride[r]) return false;
-            auto* base_dst = static_cast<uint8_t*>(dst_planes[r]);
-            for (int i = 0; i < n; ++i) {
-                const int e = want[i];
-                if (e < 0 || e >= ls->n_expert) return false;
+        std::size_t ram_skipped = 0;
+        for (int i = 0; i < n; ++i) {
+            const int e = want[i];
+            if (e < 0 || e >= ls->n_expert) return false;
+            const std::size_t offs[3] = {
+                static_cast<std::size_t>(i) * dst_stride[0],
+                static_cast<std::size_t>(i) * dst_stride[1],
+                static_cast<std::size_t>(i) * dst_stride[2]
+            };
+            if (store.copy_ready_expert(block, e, dst_planes, offs)) {
+                ++ram_skipped;
+                continue;
+            }
+            for (int r = 0; r < 3; ++r) {
+                const std::size_t per = ls->stride[r];
+                if (!dst_planes[r] || per > dst_stride[r]) return false;
+                auto* base_dst = static_cast<uint8_t*>(dst_planes[r]);
                 DirectIoQueue::Job j{};
                 j.file = store.pick_file_striped(ls->file_idx[r], seq++);
                 j.off = ls->file_off[r] + static_cast<uint64_t>(e) * per;
                 j.len = per;
-                j.dst = base_dst + static_cast<std::size_t>(i) * dst_stride[r];
+                j.dst = base_dst + offs[r];
                 j.exact = true;
                 j.left = &left;
                 j.bad = &bad;
                 jobs.push_back(j);
             }
         }
+        if (skipped_ram_out) *skipped_ram_out = ram_skipped;
+        if (jobs.empty()) return true;
         left.store(static_cast<int>(jobs.size()), std::memory_order_release);
         q.push(jobs.data(), static_cast<int>(jobs.size()), false);
         while (left.load(std::memory_order_acquire) > 0) q.wait_any(1000);

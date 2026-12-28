@@ -768,7 +768,8 @@ bool serve_window_group(WindowLayer& a, WindowMailbox& m, std::atomic<uint32_t>&
                 if (exclusive) {
                     const std::vector<Miss> batch(jobs.begin() + first, jobs.begin() + end);
                     if (!transfer_exclusive(a.block, a.stride, batch)) { window_fail("expert exchange"); return true; }
-                    if (async_device_plan && async_map_dirty && end == (int) jobs.size()) {
+                    // M9: Refresh device map when either full dirty flag OR per-block async_dirty_mask is set!
+                    if (async_device_plan && (async_map_dirty || async_dirty_mask) && end == (int) jobs.size()) {
                         if (!upload_device_map()) { window_fail("window device map upload"); return true; }
                     }
                 } else if (ssd_active && ssd_store && ssd_store->active()) {
@@ -1029,6 +1030,8 @@ void observe_window_heat(int accepted_rows) {
     const int rows = std::clamp(accepted_rows, 0, window_exec.tokens);
     if (rows <= 0) return;
     heat.advance_tokens((uint64_t) rows);
+    // M5: Advance SSD store heat clock once per committed verify round (not 41x per layer!).
+    if (ssd_active && ssd_store && ssd_store->active()) ssd_store->advance_token((uint64_t) rows);
     const int entries = rows * kWindowTopK;
     for (auto& ptr : window_exec.layers) {
         if (!ptr || ptr->last_tokens < rows) continue;

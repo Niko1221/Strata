@@ -208,6 +208,10 @@ ForwardV3Stats forward_v3_telemetry() noexcept;
 void forward_expert_stats_reset(DenseResidency& dense);
 bool forward_expert_stats_dump(DenseResidency& dense, const std::string& path, std::string& err);
 
+/// M1: Runtime prefill chunk cap override & temporary scratch release for pre-READY OOM retry ladder.
+void forward_set_prefill_chunk_cap(int chunk) noexcept;
+void forward_release_temp_scratch(DenseResidency& dense);
+
 /// Preload the ordinary host copy or seed the bounded GPU/RAM pools before the first request.
 bool prepare_experts(const std::string& path, const Geometry& g, const ForwardOptions& opt,
                               std::string& err);

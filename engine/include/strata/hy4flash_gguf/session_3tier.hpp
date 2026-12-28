@@ -498,6 +498,28 @@ private:
         const uint64_t fsz = std::filesystem::file_size(final_path, ec);
         const uint64_t actual_bytes = ec ? need_disk : fsz;
 
+        // C2: Replace superseded older SSD files from the SAME chat (strict prefix of payload.ids
+        // with matching image spans) so multi-turn agent loops keep 1 latest file per chat instead
+        // of accumulating tens of GB of older turn snapshots.
+        for (auto it = ssd_index_.begin(); it != ssd_index_.end();) {
+            if (it->path != final_path &&
+                it->model_key == payload.model_key &&
+                it->geometry_key == payload.geometry_key &&
+                it->kv_format == payload.kv_format &&
+                !it->ids.empty() && it->ids.size() < payload.ids.size() &&
+                std::equal(it->ids.begin(), it->ids.end(), payload.ids.begin())) {
+                const bool spans_match = it->image_spans.size() <= payload.image_spans.size() &&
+                    std::equal(it->image_spans.begin(), it->image_spans.end(), payload.image_spans.begin());
+                if (spans_match) {
+                    std::error_code rm_ec;
+                    std::filesystem::remove(it->path, rm_ec);
+                    it = ssd_index_.erase(it);
+                    continue;
+                }
+            }
+            ++it;
+        }
+
         for (auto& e : ssd_index_) {
             if (e.path == final_path) {
                 e.model_key = payload.model_key;

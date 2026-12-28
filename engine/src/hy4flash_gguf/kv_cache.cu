@@ -1058,6 +1058,8 @@ bool kv_cache_reset(KvCache& c, void* stream) {
         const int cap = c.block_cap[(std::size_t) b];
         fill_i32_k<<<(cap + 255) / 256, 256, 0, st>>>(c.ring_kv_pos[(std::size_t) b], cap, KvCache::kInvalidPos);
     }
+    // M9: Wait for GPU ring-clear kernels before shrinking elastic VMM backing or returning to caller.
+    if (cudaStreamSynchronize(st) != cudaSuccess) return false;
     if (c.elastic && c.vmm != nullptr) {
         kv_cache_shrink(c, 256);
     }
