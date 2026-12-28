@@ -3382,6 +3382,32 @@ struct Model::Impl {
                 avail[gi] += std::max(0.0, (double) devs[(size_t) m].free0 - (double) per_dev_fixed - 400.0 * (1 << 20));
             avail_sum += avail[gi];
         }
+        // --dspark-gpu: the drafter's card also takes trunk layers (the last ones) with what the drafter leaves free
+        // there - its own footprint (blocks + experts) comes off the card's room first, and so do the chunk path's
+        // buffers and the staging ring, which any group holding trunk layers allocates on its device
+        double avail_dg = 0.0;
+        if (dspark_dev >= 0) {
+            double dbytes = 0.0;
+            for (const Layer& l : L)
+                if (l.mtp) dbytes += (double) l.dense_bytes + (double) l.blob * l.n_exp;
+            Chunk tc;
+            chunk_dims(tc, 1);
+            tc.has_first = true;
+            tc.has_eg = pk.eg_layers > 0;
+            tc.w16_elems = (size_t) 8 << 20;
+            const double chunk_b = (double) lay_chunk(tc, chunk, nullptr, 3);
+            const char* rm = std::getenv("DS4_RING_MB");
+            const double ring_b = (rm != nullptr && std::atoi(rm) > 0) ? (double) ((size_t) std::atoi(rm) << 20)
+                                                                        : (double) (ring_mb_auto(true) << 20);
+            const Dev& dd = devs[(size_t) dspark_dev];
+            avail_dg = std::max(0.0, (double) dd.free0 - (double) per_dev_fixed - 400.0 * (1 << 20) - dbytes - chunk_b - ring_b);
+        }
+        const bool dg_in_split = dspark_dev >= 0 && avail_dg > 0.0;
+        const int n_split = n_main_groups + (dg_in_split ? 1 : 0);
+        if (dg_in_split) {
+            avail[(size_t) n_main_groups] = avail_dg;
+            avail_sum += avail_dg;
+        }
         double need_sum = (double) head_b;
         for (const Layer& l : L)
             if (!(dspark_dev >= 0 && l.mtp)) need_sum += (double) l.dense_bytes + (double) l.blob * l.n_exp;
@@ -3397,7 +3423,7 @@ struct Model::Impl {
             for (Layer* lp : order) {
                 Layer& l = *lp;
                 const double lb = (double) l.dense_bytes + (double) l.blob * l.n_exp;
-                if (cum + lb / 2 > target && d + 1 < n_main_groups) {
+                if (cum + lb / 2 > target && d + 1 < n_split) {
                     ++d;
                     target += avail[d] / avail_sum * need_sum;
                 }
@@ -3407,8 +3433,8 @@ struct Model::Impl {
             // with the chunked prompt path: the contiguous split that streams the least into its busiest member (its
             // VRAM short of its layers' experts, per member) - a chunk's groups run as a pipeline, its slowest stage
             // sets the pace; a token's decode passes every layer either way, the experts in VRAM the same in all
-            if (chunk > 0 && n_main_groups > 1 && n_main_groups <= 6 && std::getenv("DS4_SPLIT") == nullptr) {
-                const int G = n_main_groups, NL = g.nl;
+            if (chunk > 0 && n_split > 1 && n_split <= 6 && std::getenv("DS4_SPLIT") == nullptr) {
+                const int G = n_split, NL = g.nl;
                 std::vector<double> cap(groups.size());
                 for (int gi = 0; gi < G; ++gi) {
                     const int nm = (int) groups[(size_t) gi].mem.size();
@@ -3418,6 +3444,7 @@ struct Model::Impl {
                                                             400.0 * (1 << 20) - 1.1 * (1 << 30)));   // (the chunk's buffers)
                     cap[(size_t) gi] = mn * nm;
                 }
+                if (dg_in_split) cap[(size_t) n_main_groups] = std::max(0.0, avail_dg - 1.1 * (1 << 30));
                 for (const Layer& l : L)
                     if (l.mtp && dspark_dev < 0) cap[0] -= (double) l.dense_bytes + (double) l.blob * l.n_exp;
                 cap[(size_t) G - 1] -= (double) head_b;
@@ -4333,7 +4360,7 @@ struct Model::Impl {
         link_bw[d.id] = best;
         return best;
     }
-    size_t ring_mb_auto() const {
+    size_t ring_mb_auto(bool quiet = false) const {
         double exp_b = 0, other_b = 0, room = 0;
         const double share = gpu_expert_share(&exp_b, &room, &other_b);
         // One rule for the staging ring (ds4_experts_rule.hpp: staging_ring_mb): 16 MB where the cards hold the experts, a small
@@ -4348,7 +4375,7 @@ struct Model::Impl {
         const size_t mb = (tp_rg.active && tp_rg.staging_ring_mb > 0 && !defaults_026())
             ? (size_t) tp_rg.staging_ring_mb
             : (size_t) strata::ds4::staging_ring_mb(exp_b > 0 ? share : 0.0, room, (int) devs.size(), unified, rdna4(), defaults_026());
-        if (o.verbose)
+        if (o.verbose && !quiet)
             std::fprintf(stderr, "ds4: staging ring: experts %.1f GB, VRAM room %.1f GB, dense %.1f GB -> %d MB\n", exp_b / 1e9,
                          room / 1e9, other_b / 1e9, (int) mb);
         return mb;
@@ -11938,7 +11965,6 @@ struct Model::Impl {
     // confidences, as draft_() makes them for one.  The drafter's argmax only (no sampled drafts).  draft_() itself
     // is not used here: one conversation drafts exactly as before.
     bool can_draft_multi(const int* sv, int n) const {
-        if (dspark_dev >= 0) return false;   // (--dspark-gpu: the solo drafter carries the offload; multi drafts one after another)
         const int T = g.d_block;
         if (g.n_mtp == 0 || sqs.empty() || n < 2 || T < 1 || n * T > kWin || n * (T + 1) > kWin + 2 || dump_d != nullptr)
             return false;
@@ -12049,6 +12075,15 @@ struct Model::Impl {
         // each conversation's markov chain: its tokens at d_ints + c * (block + 1) (its y first), its rows c * block ..
         const int W = T + 1;
         for (int c = 0; c < n; ++c) h_idx[(size_t) c * W] = ys[c];
+        const bool dsp = dspark_dev >= 0 && g.n_mtp > 0;   // (--dspark-gpu: the chain and the confidence run on the drafter's card)
+        if (dsp) {   // the trunk head's logits for the NR rows cross back through the host
+            cudaSetDevice(hd.id);
+            CK(cudaMemcpyAsync(d_logits_bounce, hd.logits, (size_t) NR * V * 4, cudaMemcpyDeviceToHost, hd.st));
+            CK(cudaEventRecord(ev_dsp_logits, hd.st));
+            cudaSetDevice(dl.id);
+            CK(cudaStreamWaitEvent(dl.st, ev_dsp_logits, 0));
+            CK(cudaMemcpyAsync(d_dlogits, d_logits_bounce, (size_t) NR * V * 4, cudaMemcpyHostToDevice, dl.st));
+        }
         if (mk) {   // (over the group, as draft_(): each member its rows of the bias, every member the global argmax)
             const int nm = (int) hg.size();
             const unsigned seq = ++mk_seq;
@@ -12075,28 +12110,32 @@ struct Model::Impl {
             }
             cudaSetDevice(hd.id);
         } else {
-            CK(cudaMemcpyAsync(d_ints, h_idx, (size_t) n * W * 4, cudaMemcpyHostToDevice, hd.st));
+            float* ch_logits = dsp ? d_dlogits : hd.logits;
+            int* ch_ints = dsp ? d_dints : d_ints;
+            cudaStream_t ch_st = dsp ? dl.st : hd.st;
+            CK(cudaMemcpyAsync(ch_ints, h_idx, (size_t) n * W * 4, cudaMemcpyHostToDevice, ch_st));
             strata::dsv41k::SamplerParams sp;
             sp.greedy = true;
             sp.temperature = 0.0f;
             for (int c = 0; c < n; ++c)
                 for (int i = 0; i < T; ++i) {
-                    float* row = hd.logits + (size_t) (c * T + i) * V;
-                    int* ic = d_ints + (size_t) c * W;
-                    if (d_mk_head_q8 != nullptr) markov_add_q8(row, d_mk_embed, d_mk_head_q8, ic + i, V, R, hd.st);
-                    else markov_add(row, d_mk_embed, d_mk_head, ic + i, V, R, hd.st);
-                    strata::dsv41k::sample_tokens(row, 1, V, nullptr, 0, sp, ic + i + 1, hd.st);
+                    float* row = ch_logits + (size_t) (c * T + i) * V;
+                    int* ic = ch_ints + (size_t) c * W;
+                    if (d_mk_head_q8 != nullptr) markov_add_q8(row, d_mk_embed, d_mk_head_q8, ic + i, V, R, ch_st);
+                    else markov_add(row, d_mk_embed, d_mk_head, ic + i, V, R, ch_st);
+                    strata::dsv41k::sample_tokens(row, 1, V, nullptr, 0, sp, ic + i + 1, ch_st);
                 }
         }
         for (int c = 0; c < n; ++c)
-            confidence(hd.x + (size_t) c * T * D, d_mk_embed, d_ints + (size_t) c * W, d_conf, T, D, R, d_confv + (size_t) c * T,
-                       hd.st);
+            confidence(dsp ? dl.x + (size_t) c * T * D : hd.x + (size_t) c * T * D, d_mk_embed,
+                       dsp ? d_dints + (size_t) c * W : d_ints + (size_t) c * W, d_conf, T, D, R,
+                       d_confv + (size_t) c * T, dsp ? dl.st : hd.st);
 #if defined(STRATA_METAL)
         ds4_metal_flush();   // (a host read of a device result: commit the batched dispatches first)
 #endif
-        CK(cudaMemcpyAsync(h_idx, d_ints, (size_t) n * W * 4, cudaMemcpyDeviceToHost, hd.st));
-        CK(cudaMemcpyAsync(h_w, d_confv, (size_t) NR * 4, cudaMemcpyDeviceToHost, hd.st));
-        CK(cudaStreamSynchronize(hd.st));
+        CK(cudaMemcpyAsync(h_idx, dsp ? d_dints : d_ints, (size_t) n * W * 4, cudaMemcpyDeviceToHost, dsp ? dl.st : hd.st));
+        CK(cudaMemcpyAsync(h_w, d_confv, (size_t) NR * 4, cudaMemcpyDeviceToHost, dsp ? dl.st : hd.st));
+        CK(cudaStreamSynchronize(dsp ? dl.st : hd.st));
         for (int c = 0; c < n; ++c)
             for (int i = 0; i < T; ++i) {
                 out[(size_t) c].push_back(h_idx[(size_t) c * W + i + 1]);
