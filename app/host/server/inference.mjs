@@ -5,18 +5,18 @@
  *   1. the Strata engine — the C++ engine behind Strata's own Python API worker. This is the
  *      product's inference path and is tried first. `STRATA_SERVER_URL` names it explicitly;
  *      otherwise the Strata worker's default loopback address is probed.
- *   2. the engine Strata supervises itself (llama.cpp), when one is configured
- *   3. a *different* OpenAI-compatible server already running on localhost, but only when it
+ *   2. a *different* OpenAI-compatible server already running on localhost, but only when it
  *      identifies itself as one; a host that merely answers a port is not adopted silently
- *   4. a clearly-labelled demo engine — **development only**. A packaged or `STRATA_REAL_ENGINE=1`
+ *   3. a clearly-labelled demo engine — **development only**. A packaged or `STRATA_REAL_ENGINE=1`
  *      run never reaches this branch: it raises a typed error instead, so no simulated answer can
  *      enter a production success path.
  */
-import * as supervisor from './supervisor.mjs';
 import { get as getStore } from './store.mjs';
 import { which } from './util.mjs';
 import { chatOutput, readCompletion } from './completion-stream.mjs';
 import { samplingFromExpert } from './agent/llm-shape.mjs';
+import { askWithin } from './agent/context-budget.mjs';
+import { wholeSigns } from './agent/plugins/strata-stream-repair.mjs';
 
 /** Where Strata's own API worker listens by default (`serve/server.py`, `--port 8095`). */
 const STRATA_DEFAULT_URL = 'http://127.0.0.1:8095/v1';
@@ -100,24 +100,7 @@ export async function detectBackend({ force = false } = {}) {
     return backend;
   }
 
-  if (requiresRealEngine() && !supervisor.isRunning()) {
-    // No simulation is permitted here. Try the supervisor and the identified candidates below,
-    // and if none is a real engine the caller gets a typed error rather than invented tokens.
-  }
-
-  if (supervisor.isRunning()) {
-    const status = supervisor.status();
-    backend = {
-      kind: 'engine',
-      name: 'Strata engine · llama.cpp',
-      baseUrl: `http://127.0.0.1:${status.port}/v1`,
-      models: status.modelId ? [status.modelId] : [],
-    };
-    checkedAt = Date.now();
-    return backend;
-  }
-
-  if (!force && backend && backend.kind !== 'engine' && Date.now() - checkedAt < 20_000) return backend;
+  if (!force && backend && Date.now() - checkedAt < 20_000) return backend;
 
   for (const c of CANDIDATES) {
     try {
@@ -147,7 +130,7 @@ export async function detectBackend({ force = false } = {}) {
       baseUrl: null,
       models: [],
       error:
-        `No Strata engine answered at ${strataUrl()} and no supervised engine is running. ` +
+        `No Strata engine answered at ${strataUrl()}. ` +
         'Start Strata (or load a model) and retry. Simulated output is disabled in this build.',
     };
     checkedAt = Date.now();
@@ -167,18 +150,7 @@ export async function detectBackend({ force = false } = {}) {
   return backend;
 }
 
-export function currentBackend() {
-  if (supervisor.isRunning()) {
-    const status = supervisor.status();
-    return {
-      kind: 'engine',
-      name: 'Strata engine · llama.cpp',
-      baseUrl: `http://127.0.0.1:${status.port}/v1`,
-      models: status.modelId ? [status.modelId] : [],
-    };
-  }
-  return backend;
-}
+export const currentBackend = () => backend;
 
 /* ------------------------------------------------------------------- utils --- */
 
@@ -218,13 +190,12 @@ export async function streamChat({ message, history = [], systemPrompt = '', mod
       systemPrompt,
       onFrame,
       signal,
-      supervised: false,
       engine,
       modelId: be.modelId || 'strata',
     });
   }
 
-  if (be.kind === 'engine' || be.kind === 'openai-compatible') {
+  if (be.kind === 'openai-compatible') {
     return proxyCompletion({
       baseUrl: be.baseUrl,
       message,
@@ -232,10 +203,9 @@ export async function streamChat({ message, history = [], systemPrompt = '', mod
       systemPrompt,
       onFrame,
       signal,
-      supervised: be.kind === 'engine',
       engine,
       // an adopted server (Ollama, LM Studio, llama.cpp) is asked for a model it listed, not the placeholder "local" (#5574)
-      ...(be.kind === 'openai-compatible' ? { modelId: chatModelId(be.models) } : {}),
+      modelId: chatModelId(be.models),
     });
   }
 
@@ -249,7 +219,7 @@ export async function streamChat({ message, history = [], systemPrompt = '', mod
 
 /* --------------------------------------------------------- real engine path --- */
 
-export async function proxyCompletion({ baseUrl, message, history = [], systemPrompt = '', onFrame, signal, supervised = false, engine,modelId='local',authorization,images=[],extra={} }) {
+export async function proxyCompletion({ baseUrl, message, history = [], systemPrompt = '', onFrame, signal, engine,modelId='local',authorization,images=[],extra={},window=0 }) {
   const started = Date.now();
   engine?.beginReading(0, engine.variantId);
   const messages = [
@@ -259,24 +229,17 @@ export async function proxyCompletion({ baseUrl, message, history = [], systemPr
   ];
 
   const sampling = samplingFromExpert(getStore().expert);
-  const res = await fetch(`${baseUrl}/chat/completions`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', ...(authorization?{authorization:`Bearer ${authorization}`} :supervised && getStore().serving?.apiKey ? { authorization: `Bearer ${getStore().serving.apiKey}` } : {}) },
-    signal,
-    body: JSON.stringify({
-      model: modelId,
-      stream: true,
-      stream_options: { include_usage: true },
-      ...sampling,
-      ...extra,
-      messages,
-    }),
-  });
-
-  if (!res.ok || !res.body) {
+  const res = await askWithin(messages, window, async () => {
+    const res = await fetch(`${baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...(authorization?{authorization:`Bearer ${authorization}`}:{}) },
+      signal,
+      body: wholeSigns(JSON.stringify({ model: modelId, stream: true, stream_options: { include_usage: true }, ...sampling, ...extra, messages })),
+    });
+    if (res.ok && res.body) return res;
     const detail = await res.text().catch(() => '');
-    throw new Error(`Engine responded ${res.status}${detail ? `: ${detail.slice(0, 200)}` : ''}`);
-  }
+    throw new Error(`Engine responded ${res.status}${detail ? `: ${detail.slice(0, 1000)}` : ''}`);
+  });
 
   onFrame({ type: 'start', demo: false });
 
@@ -314,7 +277,7 @@ export async function proxyCompletion({ baseUrl, message, history = [], systemPr
     onFrame({ type, text });
     liveStats();
   }, true);
-  await readCompletion(res.body, signal, parsed => {
+  const finishReason = await readCompletion(res.body, signal, parsed => {
     if (parsed.error) throw new Error(parsed.error.message ?? 'Inference failed.');
     if (parsed.strata_mcp) {
       const event = parsed.strata_mcp;
@@ -328,9 +291,8 @@ export async function proxyCompletion({ baseUrl, message, history = [], systemPr
     if (Number.isFinite(usage?.prompt_tokens_details?.cached_tokens)) cachedTokens = usage.prompt_tokens_details.cached_tokens;
     return output.accept(parsed);
   });
-  output.finish(toolResult);
+  output.finish(toolResult, finishReason === 'length');
   signal?.throwIfAborted();
-  const finishReason = 'stop';
   const durationMs = Date.now() - started;
   const decodeMs = firstTokenAt === null ? 0 : Date.now() - firstTokenAt;
   const measured = Number.isFinite(timings?.predicted_per_second) && timings.predicted_per_second > 0;

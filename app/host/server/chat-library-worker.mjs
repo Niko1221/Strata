@@ -1,15 +1,29 @@
+import './safe-rm.mjs';
 import { parentPort, workerData } from 'node:worker_threads';
 import { existsSync, readdirSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { ChatStoreError, storeFailure, syncDirectory, validChatId } from './chat-store.mjs';
-import { activate, exceptions, lockProfile } from './chat-migration.mjs';
-import { changeTrash, conflict, legacySummary, parseSave, rejectId, tailOf } from './chat-sql.mjs';
+import { activate, exceptions, lockProfile, mendLibrary, openDatabase } from './chat-migration.mjs';
+import { changeTrash, conflict, createSqlChats, legacySummary, parseSave, rejectId, tailOf } from './chat-sql.mjs';
 import { openResumeJournal } from './ui-resume.mjs';
 import { firstMatch, searchChats } from './chat-search.mjs';
+import { onFileNotice } from './atomic-file.mjs';
+import { isDamaged } from './agent/request-receipts.mjs';
 
 const { paths, target } = workerData;
 const progress = status => parentPort.postMessage({ status });
-let owner, db, sql, legacy, excluded, resume;
+onFileNotice(notice => { parentPort.postMessage({ notice }); return true; });
+let owner, db, sql, legacy, excluded, scanning, resume;
+const broken = e => sql && (isDamaged(e) || e.code === 'chat-damaged' || e instanceof SyntaxError);
+
+/** `seen`: the library that the failed call used. Another call may have mended it since. */
+async function mend(seen) {
+  scanning?.controller.abort();   // a search reads with a connection of its own, which would hold the file
+  await scanning?.done;
+  if (db !== seen) return;
+  try { db = mendLibrary(paths, db); } finally { if (!db.isOpen) db = openDatabase(paths.database); sql = createSqlChats(db); }
+  parentPort.postMessage({ info: sql.list() });
+}
 
 /** The space of deleted chats goes back to the disk when Strata ends: a delete itself gives back only a little, so that it stays quick. In steps, and
  * for half a second at most; what is left is used by new chats, or goes back the next time. */
@@ -59,7 +73,9 @@ async function open() {
   owner = lockProfile(paths.home);
   ({ db, sql, legacy } = await activate(paths, target, progress));
   excluded = exceptions(paths.root);
-  const info = sql ? sql.list() : await legacyIndex();
+  let info;
+  try { info = sql ? sql.list() : await legacyIndex(); }
+  catch (e) { if (!broken(e)) throw e; await mend(db); info = sql.list(); }
   return { ...info, damaged: [...(info.damaged ?? []), ...excluded.damaged], newer: [...(info.newer ?? []), ...excluded.newer] };
 }
 
@@ -110,7 +126,6 @@ async function trash(id, { baseRev, restore }) {
 }
 
 async function search(term) {
-
   const query = term.trim().toLowerCase();
   const results = [];
   if (query) for (const { id, rev } of legacy.list().chats) {
@@ -164,14 +179,20 @@ function failure(e) {
 let queue = Promise.resolve(), scans = Promise.resolve();
 const controllers = new Map();
 
-async function respond(serial, method, args, controller) {
+async function respond(serial, method, args, controller, again) {
+  const seen = db;
   try {
     if (controller) {
       controller.signal.throwIfAborted();
-      const value = await searchChats(paths.database, args[0], controller.signal);
+      const found = searchChats(paths.database, args[0], controller.signal);
+      scanning = { controller, done: found.catch(() => {}) };
+      const value = await found.finally(() => { scanning = null; });
       parentPort.postMessage({ serial, value });
     } else parentPort.postMessage({ serial, ...await run(method, args) });
   } catch (e) {
+    if (!again && method !== 'open' && broken(e)) {
+      try { await mend(seen); return await respond(serial, method, args, controller, true); } catch (failed) { e = failed; }
+    }
     if (method === 'open') await close().catch(() => {});
     const { message, status, code } = failure(e);
     parentPort.postMessage({ serial, error: { message, status, code }, retained: e.retained });

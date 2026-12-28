@@ -9,6 +9,7 @@ import { readdirSync } from 'node:fs';
 import { open, readFile, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { syncDirectory, validChatId } from './chat-store.mjs';
+import { linesOf } from './agent/say.mjs';
 
 const suffix = '.reply.jsonl';
 const textOf = value => typeof value === 'string' ? value : '';
@@ -80,9 +81,9 @@ export function createChatRecovery(root, { interval = 500, warn = id => console.
     const owner = owners.get(id);
     if (!validChatId(id) || !requestId || owner?.requestId !== requestId) return;
     discard(id);
-    let bound, model, agent, timer, closed = false, failed = false, first = true, answered = false, hasResult = false;
+    let bound, model, agent, timer, closed = false, failed = false, warned = false, good = 0, first = true, answered = false, hasResult = false;
     const pendingTools = new Set();
-    let pending = [], current, size = 0;
+    let pending = [], kept = [], current, size = 0;
     function flush() {
       clearTimeout(timer);
       timer = undefined;
@@ -96,14 +97,21 @@ export function createChatRecovery(root, { interval = 500, warn = id => console.
       }
       return enqueue(id, async () => {
         if (failed) return; // never append after a potentially torn line
-        const handle = await open(path(id), initial ? 'wx' : 'a', 0o600);
+        // Batches kept from a refused write go first, in one line with this one.
+        const all = [...kept, ...batch], line = Buffer.from(JSON.stringify(all) + '\n');
+        kept = all;
+        // It holds more than any refused write before it, so it covers what that left behind.
+        const handle = await open(path(id), good ? 'r+' : 'w', 0o600);
         try {
-          await handle.writeFile(JSON.stringify(batch) + '\n');
+          if ((await handle.write(line, 0, line.length, good)).bytesWritten < line.length) throw new Error('The disk took only a part of it.');
           await handle.sync();
         } finally { await handle.close(); }
+        good += line.length; kept = [];
         if (initial) await syncDirectory(root);
       }, () => {
-        failed = true;
+        if (kept.length > 20_000) failed = true;
+        if (warned) return;
+        warned = true;
         warn(id);
         try { onFailure?.(); } catch { /* an unavailable page cannot prevent the full save */ }
       });
@@ -141,6 +149,13 @@ export function createChatRecovery(root, { interval = 500, warn = id => console.
         flush();
         return;
       }
+      if (f.type === 'resync' && f.replace) {
+        // An attempt broke off and the answer began anew: from here this text counts, not the lines before it.
+        pending.push(current = { replace: true, content: textOf(f.content), reasoning: textOf(f.reasoning), followUps: f.followUps, said: f.said });
+        answered = textOf(f.content).trim().length > 0;
+        flush();
+        return;
+      }
       // Only remember IDs in memory. An outstanding action must not become
       // a successful reply when the checkpoint is replayed without its cards.
       if (f.type === 'agent-tool' && f.tool?.id) {
@@ -159,6 +174,7 @@ export function createChatRecovery(root, { interval = 500, warn = id => console.
       if (!text) return;
       if (!current) pending.push(current = { content: '', reasoning: '' });
       current[f.type === 'delta' ? 'content' : 'reasoning'] += text;
+      if (linesOf(f).length) current.said = [...(current.said ?? []), ...linesOf(f)];
       size += text.length;
       // First visible output immediately. Thereafter one append per interval,
       // including a short burst followed by a quiet tool or model wait.
@@ -187,8 +203,8 @@ export function createChatRecovery(root, { interval = 500, warn = id => console.
       const raw = await readFile(path(id), 'utf8');
       // Ignore an unterminated tail, even if its JSON happens to parse.
       const lines = raw.slice(0, raw.lastIndexOf('\n') + 1).split('\n');
-      let header, content = '', reasoning = '', done;
-      const followUps = [];
+      let header, content = '', reasoning = '', done, replace;
+      const followUps = [], said = [];
       for (const line of lines) {
         if (!line || done) break;
         let batch;
@@ -202,7 +218,9 @@ export function createChatRecovery(root, { interval = 500, warn = id => console.
             ? m.role === 'user' : m.role === 'assistant' && m.requestId === requestId)) return null;
         }
         for (const piece of batch) {
+          if (piece.replace) { replace = true; content = reasoning = ''; said.length = 0; if (piece.followUps) followUps.splice(0, Infinity, ...piece.followUps); }
           if (piece.followUp) followUps.push({ ...piece.followUp, offset: content.length, reasoningOffset: reasoning.length });
+          if (Array.isArray(piece.said)) said.push(...piece.said);
           content += textOf(piece.content);
           reasoning += textOf(piece.reasoning);
           if (piece.done) { done = piece; break; }
@@ -211,7 +229,7 @@ export function createChatRecovery(root, { interval = 500, warn = id => console.
       if (!header || (!content && !reasoning && !followUps.length && !done?.hasResult) || active.get(id)?.live || !files.has(id)) return null;
       const frames = [
         { type: 'start', requestId, resumed: true, model: header.model, agent: header.agent },
-        { type: 'resync', requestId, checkpoint: true, content, reasoning, followUps },
+        { type: 'resync', requestId, checkpoint: true, replace, content, said, reasoning, followUps },   // replace: the saved chat may still hold the lost attempt
       ];
       // Older journals recorded even unverified EOF as done. Keep their text only.
       if (done?.verified && (done.hasResult || content.slice(followUps.at(-1)?.offset ?? 0).trim()))

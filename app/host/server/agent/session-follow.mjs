@@ -102,13 +102,13 @@ export function followSession(gw, request, handlers, after) {
       if (before > cursor + 1) {
         const held = waiting = { live: [], controller: new AbortController() };
         const signal = AbortSignal.any([held.controller.signal, AbortSignal.timeout(15_000)]);
-        void backfill(gw, address, item, cursor, signal).then(restored => {
+        // Given back: an event in it that cannot be read is caught where all others are (gateway-client.mjs).
+        return backfill(gw, address, item, cursor, signal).then(restored => {
           if (waiting !== held) return;
           waiting = null;
           deliver(restored);
           for (const live of held.live) deliver(live);
         }, error => { if (waiting === held) fail(error); });
-        return;
       }
     }
     deliver(item);

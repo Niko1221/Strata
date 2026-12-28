@@ -29,6 +29,7 @@ import { createServer } from 'node:net';
 import { draftingHint, NATIVE_FIELDS, APP_OWNED_FIELDS, withoutDraftLayer, withPromptCacheSpread, withoutPromptCacheSpread, resolveDrafter, validateNativeSettings, validateMcpServers, publicMcpServers, publicNativeEnv, restoreNativeEnv, mergeEnvChanges, speedSwitchRows } from './native-settings.mjs';
 import { validModelPort } from './ports.mjs';
 import { resourceSettings, saferStart, reserveChoice, validRamReserve, withRamReserve, launchBudgetArgs, engineVersionOfExe } from './native-resources.mjs';
+import { IN_USE, replaceFile, retryLocked } from './atomic-file.mjs';
 import { USER_KEY, capture as captureUserArgs, flagValue, merge as mergeUserArgs, setFlag as setUserFlag, stamped as stampedUserArgs } from './native-user-args.mjs';
 import { resolvePython, venvPython } from './python-resolver.mjs';
 import os from 'node:os';
@@ -102,6 +103,9 @@ const safeId=value=>typeof value==='string'&&/^[a-z0-9](?:[a-z0-9_-]|\.(?!\.)){0
 const busy=requests=>requests.some(r=>['queued','generating'].includes(r.state));
 function readJson(path,fallback={}){try{return JSON.parse(readFileSync(path,'utf8').replace(/^\uFEFF/,''));}catch{return fallback;}}
 
+/* These give back much memory when they stop: longer than the 23 s of the others. */
+const DRAIN_S={[LING32_ARCH]:LING32_DRAIN_S,[NEMOCHONK_ARCH]:NEMOCHONK_DRAIN_S,[QWEN4_ARCH]:QWEN4_DRAIN_S},drainOf=instance=>DRAIN_S[instance.arch]?{drainSeconds:DRAIN_S[instance.arch]}:{};
+const CHOICES_UNSAVED='Your choices for this model could not be saved. Its settings file may be read-only, or another program has it open.';
 /* Saved combined KV for the ordinary Flash-Next families, not an observed engine precision. */
 function savedKv(config,model,catalog){
  const family=catalog?.families?.find(f=>(f.sizes??[]).some(s=>s.id===model))?.family;
@@ -146,7 +150,7 @@ export function markLocalFilesOnDisk(catalog,folder){
 
 /** The plain words for "no usable engine": the model still downloads, but loading needs the engine (owner decision 2026-10-18). */
 export const ENGINE_NOT_RECOGNISED='Strata didn’t recognise an engine for this computer. The model is downloaded, but it can’t run until the right engine is installed. Open Models → Engines.';
-export function createNativeControl({directory,requests=()=>[],changed=()=>{},spawnProcess=spawn,fetcher=fetch,modelsDirectory,nativeDataDirectory=value=>value,beforeUpdate=async()=>{},afterUpdate=async()=>{},beforeLoad=async()=>{},hardwareProbe=()=>[],control=null,ready=null,appUpdater=null,apiKey=()=>null,lockWaitMs=60000,lockPollMs=2000,connectWaitMs=8000,mcpIdleMs=Number(process.env.STRATA_MCP_IDLE_MS??60000),statfsImpl=statfsSync,defaultRepo=process.env.STRATA_NATIVE_REPO??resolve(ROOT,'../../Strata')}={}){
+export function createNativeControl({directory,requests=()=>[],changed=()=>{},spawnProcess=spawn,fetcher=fetch,modelsDirectory,nativeDataDirectory=value=>value,beforeUpdate=async()=>{},afterUpdate=async()=>{},beforeLoad=async()=>{},hardwareProbe=()=>[],control=null,ready=null,appUpdater=null,apiKey=()=>null,lockWaitMs=60000,lockPollMs=2000,connectWaitMs=8000,lostWindowMs=30*60_000,mcpIdleMs=Number(process.env.STRATA_MCP_IDLE_MS??60000),statfsImpl=statfsSync,defaultRepo=process.env.STRATA_NATIVE_REPO??resolve(ROOT,'../../Strata')}={}){
  mkdirSync(directory,{recursive:true});
  const settingsPath=join(directory,'native-host.json');
  let preferences=readJson(settingsPath,{repo:defaultRepo});
@@ -241,7 +245,8 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
   if(!Number.isFinite(age)||age<0||age>RESUME_MAX_AGE_MS)return null;
   return snap;
  }
- async function reloadFromResumeSnapshot(snap){
+ /* `updateJob`: the update that stopped them. While it runs no other job can begin, so they load in it. */
+ async function reloadFromResumeSnapshot(snap,updateJob=null){
   if(!snap?.instances?.length)return;
   for(let idx=0;idx<snap.instances.length;idx++){
    const entry=snap.instances[idx];
@@ -249,6 +254,7 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
    const installed=snapshot.installed?.models?.find(m=>m.model===entry.model&&m.ready);
    if(!installed||engineRefusal(snapshot.catalog,entry.model,snapshot.engineInfo))continue;
    try{
+    if(updateJob?.state==='running'){await loadEngine(updateJob,{...entry,multiple:idx>0});continue;}
     const job=operation('load',{...entry,multiple:idx>0});
     const deadline=Date.now()+600000;
     while(Date.now()<deadline&&!closing){
@@ -256,7 +262,7 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
      if(!cur||cur.state!=='running')break;
      await new Promise(r=>setTimeout(r,400));
     }
-   }catch(error){updateLog(`post-update model resume skipped ${entry.model}: ${String(error?.message??error).slice(0,200)}`);}
+   }catch(error){await dropFailedInstances().catch(()=>{});updateLog(`post-update model resume skipped ${entry.model}: ${String(error?.message??error).slice(0,200)}`);}
   }
   if(snap.defaultModel){
    const match=[...instances.values()].find(i=>i.model===snap.defaultModel&&i.status==='ready');
@@ -276,8 +282,29 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
   preferences=next;
   return autoLoad();
  }
+ /* The person unloaded it: no goal loads it until somebody does, also after a restart. When another model still runs, that one is the last. */
+ function noteUnloaded(model){
+  if(!model||preferences.lastLoaded?.model!==model)return;
+  const left=instances.get(defaultId);if(left?.status==='ready')return noteLastLoaded(left.loadArgs??{model:left.model});
+  const next={...preferences,lastLoaded:{...preferences.lastLoaded,unloaded:true}};
+  try{const temp=settingsPath+'.last-loaded-tmp';writeFileSync(temp,JSON.stringify(next,null,2),{mode:0o600});renameSync(temp,settingsPath);preferences=next;}catch{}
+ }
+ /* For a goal that waits for a model (index.mjs), and only then: a server that ended is started again, or the model of before is loaded. Once in half an hour, never beside other work, and not
+    after the person stopped such a start (Infinity) until a model runs again. */
+ let nextLoad=0;
+ const nothingRuns=()=>snapshot.available&&!closing&&!externalRunning().length&&![...jobs.values()].some(j=>j.state==='running')&&[...instances.values()].every(i=>i.status==='error');
+ function loadable(){const last=preferences.lastLoaded;return last?.model&&!last.unloaded&&nextLoad<Infinity&&snapshot.installed?.models?.some(m=>m.model===last.model&&m.ready)&&!engineRefusal(snapshot.catalog,last.model,snapshot.engineInfo)?last:null;}
+ const onlyByHand=()=>nothingRuns()&&!instances.size&&!loadable();
+ function loadLast(){
+  if(!nothingRuns()||nextLoad===Infinity||(nextLoad>Date.now()&&nextLoad<=Date.now()+lostWindowMs))return false;   /* further ahead: the clock was set back */
+  const lost=packaged?[...instances.values()].find(i=>i.profile):null,last=lost?null:loadable();
+  if(!lost&&!last)return false;
+  nextLoad=Date.now()+lostWindowMs;stoppedForUpdate=null;/* the offer to start it again is taken */
+  if(lost){begin('restart-models',async job=>{await stopOwned(lost).catch(()=>{});await startSaved(job,lost);return {summary:`${lost.label} stopped and was started again.`};},{model:lost.model});return true;}
+  try{operation('load',{model:last.model,confirmedUnloads:[],...(last.resourceProfile?{resourceProfile:last.resourceProfile}:{}),...(last.vision?{vision:last.vision}:{})});return true;}catch{return false;}
+ }
  function noteLastLoaded(args){
-  if(!args?.model)return;
+  if(!args?.model)return;nextLoad=0;
   const lastLoaded={model:String(args.model),...(args.resourceProfile?{resourceProfile:String(args.resourceProfile)}:{}),...(args.vision?{vision:String(args.vision)}:{})};
   const next={...preferences,lastLoaded};
   try{const temp=settingsPath+'.last-loaded-tmp';writeFileSync(temp,JSON.stringify(next,null,2),{mode:0o600});renameSync(temp,settingsPath);preferences=next;}catch{}
@@ -479,6 +506,8 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
  function setDownloadDirectory(input,{insideJob=false}={}){if(!insideJob&&[...jobs.values()].some(j=>j.state==='running'))throw new Error('Finish the current operation before changing the folder.');if(typeof input!=='string'||!input.trim()||/[\r\n\0]/.test(input))throw new Error('Choose a model folder.');let path;try{path=realpathSync(input.trim());}catch{throw new Error('That folder does not exist. Check the path, or that the drive is connected.');}if(!statSync(path).isDirectory())throw new Error('Choose a folder, not a file.');/* A whole drive (D:\) is not filled with models: D:\Strata is made and used. */if(isDriveRoot(path)){const own=dataFolderFromPick(path).path;makeFolder(own);path=realpathSync(own);}try{accessSync(path,constants.R_OK|constants.W_OK);}catch{throw new Error('Strata cannot write in that folder. Choose a folder you can save files in.');}preferences={...preferences,downloadDirectory:path};/* the same choice for the installer and the Terminal: the Control settings file */if(packaged)rememberDataFolder(controlSettingsFile(),path,Date.now()/1000,true);writeFileSync(settingsPath,JSON.stringify(preferences,null,2),{mode:0o600});shareDataFolder();invalidateDiskSpace();disconnect();lastRead=0;emit();void refresh(true);return state();}
  function recordFile(model){if(!safeId(model))throw new Error('Choose an installed model.');const entry=snapshot.installed?.models?.find(i=>i.model===model);if(!entry)throw new Error('This model is not installed. Download and prepare it first.');const path=realpathSync(entry.configPath??join(repo(),entry.config));if(dirname(path)!==repo()||!/^strata-[a-z0-9_.-]+\.json$/i.test(basename(path)))throw new Error('The model configuration is outside the Strata installation.');return {entry,path};}
  function record(model){const {entry,path}=recordFile(model);return {entry,path,config:readJson(path)};}
+ /* For a change of single values: the whole file, or an error, because all of it is written back. A wrong value in it is no reason: it may be what the person mends. */
+ function recordToChange(model){const {entry,path}=recordFile(model),text=savedText(path);let config=null;try{config=JSON.parse(text.replace(/^\uFEFF/,''));}catch{/* named below */}if(!config||typeof config!=='object'||Array.isArray(config))checkedSettingsConfig(text,'nothing was changed');return {entry,path,config};}
  /* The text file a power user edits by hand: where it is and what is wrong in it (run-config-check.mjs). */
  async function conversationCache(model, action = {}) {
   const {path} = recordFile(model);
@@ -538,11 +567,11 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
  function settingsFile(model){const {path}=recordFile(model);return {model,path,name:basename(path),...checkRunConfig(readFileSync(path,'utf8')),note:'Changes you make in the file apply the next time the model starts.'};}
  async function openSettingsFile(model,options={}){const info=settingsFile(model);await openTextFile(info.path,options);return info;}
  /* A mistake in the file holds the start back with the line, instead of an engine that dies on it. Warnings (an unknown key) never do. */
- function checkedSettingsConfig(text){const check=checkAndParseRunConfig(text);if(!check.ok)throw new Error(`The settings file for this model has a mistake, so the model was not started. ${describeIssues(check.issues,'error').join(' ')}`);return check.config;}
+ function checkedSettingsConfig(text,so='the model was not started'){const check=checkAndParseRunConfig(text);if(!check.ok)throw new Error(`The settings file for this model has a mistake, so ${so}. ${describeIssues(check.issues,'error').join(' ')}`);return check.config;}
  function settings(model){const {entry,config}=record(model);const values=Object.fromEntries(NATIVE_FIELDS.map(f=>[f.id,config[f.id]??null]));if(typeof values.aliases==='string')values.aliases=values.aliases.split(',').map(v=>v.trim()).filter(Boolean);const companion=companionEngine(config);if(companion){values.ling_mtp=companion.choice(config);values.mtp=null;values[companion.effort]=companion.effortChoice(config);}if(isNemochonk(config)){values.ling_mtp=nemochonkMtpChoice(config);values.mtp=null;values.nemo_effort=nemochonkEffortChoice(config);}if(isGlimmer(config)){values.ling_mtp=glimmerMtpChoice(config);values.mtp=null;values.glimmer_effort=glimmerEffortChoice(config);}if(isDsv41(config)){values.ling_mtp=dsv41MtpChoice(config);values.mtp=null;values.dsv41_effort=dsv41EffortChoice(config);}if(isLing32(config)){values.ling_mtp=ling32MtpChoice(config);values.ling_skip=ling32SkipChoice(config);values.mtp=null;values.thinking=config.thinking??'off';}if(isQwen4(config)){values.q4_mtp=qwen4MtpChoice(config);values.mtp=null;values.effort=qwen4EffortChoice(config);values.q4_loop=qwen4LoopChoice(config);}/* Ling-3.2-Air: the switch shows what the saved model does (its sidecar named and not switched off), and thinking is off unless the file says on */values.sampling=config.sampling??{};values.args=config.args??[];values.env=publicNativeEnv(config.env??{});return {model,values,mcp:publicMcpServers(config.mcp_servers??config.mcpServers??{}),restartNeeded:true,speedSwitches:speedSwitchRows(config.env??{},{deepseek:!!entry?.retired,arch:config.arch??null,vision:!!config.vision,backend:config.backend??entry?.backend??snapshot.installed?.engine?.backend??null,gpus:snapshot.hardware?.gpus??[]})};}
  /* The Drafting hint of this model's settings: the size of the drafter DFlash2 would fetch for it (Control's plan with the choice DFlash2); the generic hint when Control does not say. */
  async function settingsHints(model){try{const {path,config}=record(model);if(companionEngine(config))return {ling_mtp:companionEngine(config).family==='glimmer'?'Use the DFlash-2 drafter prepared with this model.':'Use the DSpark-3 drafter prepared with this model.'};if(isHy4Gguf(config))return {drafting:'Choose DFly2.1 or built-in MTP for faster replies. Off disables drafting.'};if(isHy4(config))return {drafting:'DFly2 is Hy4-Flash’s built-in speculative drafter (on by default). Off disables speculative drafting.'};if(isNemochonk(config))return {ling_mtp:'DMTP5 is NemoChonk-Nano-95B-A7B’s drafter: a 1.00 GB file (NemoChonk-Nano-95B-A7B-DMTP5.strata) that setup downloads beside the model and the engine loads at the start. Auto and On draft with it, Off never loads it.',vram_reserve_mib:'The model gets the card’s memory less this number, for other apps. Empty (the default) gives it all of the card.'};if(isInkling(config))return {drafting:'DFlash 2 is Inkling-2-Mini’s drafter: a 0.55 GB file (dflash2.safetensors) that setup downloads beside the model. Without the file the model runs with no drafter. Off disables speculative drafting.'};if(!packaged||typeof control.draftingPlan!=='function')return {};const d=await control.draftingPlan({configPath:path,mode:'dflash2'});return Number(d?.drafter_gb)>0?{drafting:draftingHint(d.drafter_gb)}:{};}catch{return {};}}
- function save(model,{values,mcp,base}){if([...jobs.values()].some(j=>j.state==='running'))throw new Error('Finish the current operation before saving native settings.');const {path,config}=record(model);if(busy(requests().filter(r=>instances.get(r.instanceId)?.model===model)))throw new Error('Finish this model’s requests before saving its settings.');const patch=validateNativeSettings(values??{},config);const companion=companionEngine(config);let next={...config},lingSkip,q4Loop;/* #6772: the panel sends the values it loaded as `base`: only what the person changed in it is written, and an entry added to the file by hand since (an env flag, an argument) stays. Without a base the whole form is written, as before. */let baseValues=null;try{if(base&&typeof base==='object'&&!Array.isArray(base))baseValues=validateNativeSettings(base,config);}catch{baseValues=null;}const changed=key=>!baseValues||!(key in baseValues)||JSON.stringify(patch[key])!==JSON.stringify(baseValues[key]);for(const field of nativeFields())if(field.supported===false&&patch[field.id]!=null&&JSON.stringify(patch[field.id])!==JSON.stringify(config[field.id]))throw new Error(`${field.label} needs a newer native Strata installation. Update it in Settings → About.`);for(const [key,value] of Object.entries(patch)){if(!changed(key))continue;if(key==='env')next.env=restoreNativeEnv(baseValues?mergeEnvChanges(value,baseValues.env??{},config.env??{}):value,config.env??{});else if(key==='ling_skip'){lingSkip=value??'off';}else if(key==='q4_loop'){q4Loop=value??'off';}else if(key==='glimmer_effort'||key==='dsv41_effort'){if(companion?.effort===key){for(const [k,v] of Object.entries(companion.effortPatch(value))){if(v===null)delete next[k];else next[k]=v;}}}else if(key==='nemo_effort'){if(isNemochonk(next)){for(const [k,v] of Object.entries(nemochonkEffortPatch(value??'high'))){if(v===null)delete next[k];else next[k]=v;}}}else if(key==='ling_mtp'){for(const [k,v] of Object.entries(companion?companion.mtp(value):isNemochonk(next)?nemochonkMtpPatch(value):ling32MtpPatch(value))){if(v===null)delete next[k];else next[k]=v;}}else if(key==='effort'&&isQwen4(next)){for(const [k,v] of Object.entries(qwen4EffortPatch(value))){if(v===null)delete next[k];else next[k]=v;}}else if(key==='q4_mtp'){if(isQwen4(next)){for(const [k,v] of Object.entries(qwen4MtpPatch(value??'auto'))){if(v===null)delete next[k];else next[k]=v;}if((value??'auto')!=='dflash2'&&next.drafting==='dflash2')next.drafting='off';}}else if(value===null)delete next[key];else next[key]=value;}if('vram_reserve_mib' in patch&&changed('vram_reserve_mib')&&!isNemochonk(next)){const base=captureUserArgs(next);const mine=setUserFlag(base,'--vram-reserve-mib',patch.vram_reserve_mib);if(mine.length)next[USER_KEY]=mine;else delete next[USER_KEY];next.args=mine.length&&patch.vram_reserve_mib!==null?mergeUserArgs(next.args??[],mine):setUserFlag(next.args??[],'--vram-reserve-mib',null);delete next.ui_reserve_applied;if(Array.isArray(next.args_written))next.args_written=[...next.args];}if(q4Loop!==undefined&&isQwen4(next)&&QWEN4_LOOP_CHOICES.includes(q4Loop)){const path=qwen4LoopPath(next,repo());if(q4Loop==='on'&&!path)throw new Error(QWEN4_LOOP_MISSING);next=qwen4WithLoop(next,q4Loop,path);}if(lingSkip!==undefined&&isLing32(next))next=ling32WithSkip(next,lingSkip);/* Expert skip: the pair `--skip-tau 0.05` in the args and in user_args (ling32.mjs), nothing at all for Off */if(mcp!==undefined){next.mcp_servers=validateMcpServers(mcp,config.mcp_servers??config.mcpServers??{});delete next.mcpServers;}if(isNemochonk(next))next=nemochonkNormalized(next);copyFileSync(path,path+'.bak');chmodSync(path+'.bak',0o600);const temp=path+'.ui-tmp';writeFileSync(temp,JSON.stringify(next,null,2)+'\n',{mode:0o600});renameSync(temp,path);return settings(model);}
+ function save(model,{values,mcp,base}){if([...jobs.values()].some(j=>j.state==='running'))throw new Error('Finish the current operation before saving native settings.');const {path,config}=recordToChange(model);if(busy(requests().filter(r=>instances.get(r.instanceId)?.model===model)))throw new Error('Finish this model’s requests before saving its settings.');const patch=validateNativeSettings(values??{},config);const companion=companionEngine(config);let next={...config},lingSkip,q4Loop;/* #6772: the panel sends the values it loaded as `base`: only what the person changed in it is written, and an entry added to the file by hand since (an env flag, an argument) stays. Without a base the whole form is written, as before. */let baseValues=null;try{if(base&&typeof base==='object'&&!Array.isArray(base))baseValues=validateNativeSettings(base,config);}catch{baseValues=null;}const changed=key=>!baseValues||!(key in baseValues)||JSON.stringify(patch[key])!==JSON.stringify(baseValues[key]);for(const field of nativeFields())if(field.supported===false&&patch[field.id]!=null&&JSON.stringify(patch[field.id])!==JSON.stringify(config[field.id]))throw new Error(`${field.label} needs a newer native Strata installation. Update it in Settings → About.`);for(const [key,value] of Object.entries(patch)){if(!changed(key))continue;if(key==='env')next.env=restoreNativeEnv(baseValues?mergeEnvChanges(value,baseValues.env??{},config.env??{}):value,config.env??{});else if(key==='ling_skip'){lingSkip=value??'off';}else if(key==='q4_loop'){q4Loop=value??'off';}else if(key==='glimmer_effort'||key==='dsv41_effort'){if(companion?.effort===key){for(const [k,v] of Object.entries(companion.effortPatch(value))){if(v===null)delete next[k];else next[k]=v;}}}else if(key==='nemo_effort'){if(isNemochonk(next)){for(const [k,v] of Object.entries(nemochonkEffortPatch(value??'high'))){if(v===null)delete next[k];else next[k]=v;}}}else if(key==='ling_mtp'){for(const [k,v] of Object.entries(companion?companion.mtp(value):isNemochonk(next)?nemochonkMtpPatch(value):ling32MtpPatch(value))){if(v===null)delete next[k];else next[k]=v;}}else if(key==='effort'&&isQwen4(next)){for(const [k,v] of Object.entries(qwen4EffortPatch(value))){if(v===null)delete next[k];else next[k]=v;}}else if(key==='q4_mtp'){if(isQwen4(next)){for(const [k,v] of Object.entries(qwen4MtpPatch(value??'auto'))){if(v===null)delete next[k];else next[k]=v;}if((value??'auto')!=='dflash2'&&next.drafting==='dflash2')next.drafting='off';}}else if(value===null)delete next[key];else next[key]=value;}if('vram_reserve_mib' in patch&&changed('vram_reserve_mib')&&!isNemochonk(next)){const base=captureUserArgs(next);const mine=setUserFlag(base,'--vram-reserve-mib',patch.vram_reserve_mib);if(mine.length)next[USER_KEY]=mine;else delete next[USER_KEY];next.args=mine.length&&patch.vram_reserve_mib!==null?mergeUserArgs(next.args??[],mine):setUserFlag(next.args??[],'--vram-reserve-mib',null);delete next.ui_reserve_applied;if(Array.isArray(next.args_written))next.args_written=[...next.args];}if(q4Loop!==undefined&&isQwen4(next)&&QWEN4_LOOP_CHOICES.includes(q4Loop)){const path=qwen4LoopPath(next,repo());if(q4Loop==='on'&&!path)throw new Error(QWEN4_LOOP_MISSING);next=qwen4WithLoop(next,q4Loop,path);}if(lingSkip!==undefined&&isLing32(next))next=ling32WithSkip(next,lingSkip);/* Expert skip: the pair `--skip-tau 0.05` in the args and in user_args (ling32.mjs), nothing at all for Off */if(mcp!==undefined){next.mcp_servers=validateMcpServers(mcp,config.mcp_servers??config.mcpServers??{});delete next.mcpServers;}if(isNemochonk(next))next=nemochonkNormalized(next);writeConfigExact(path,next);return settings(model);}
  function previousEngine(){if(packaged)return !!snapshot.engine?.previous;try{const data=snapshot.installed?.data_dir??snapshot.installed?.data_folder;return [join(repo(),'engine/.previous'),data&&join(data,'engine/.previous')].filter(Boolean).some(existsSync)&&readFileSync(join(repo(),'setup.py'),'utf8').includes('--rollback-engine');}catch{return false;}}
  /* Re-prepare the selected custom build from its original file or folder. The source path is part of Control's run id. */
  function customModelArgs(args){
@@ -815,7 +844,7 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
        ((result.install.family ?? args.family ?? 'qwen') === 'qwen' ? String(args.model).toLowerCase() : `${args.family}-${String(args.model).toLowerCase()}`);
      if (args.catalogId && runId && runId !== args.catalogId) throw new Error('The prepared files do not match the selected model.');
      if(manifest){
-      rememberLocalFiles(record(preparedId),local,manifest);
+      rememberLocalFiles(recordToChange(preparedId),local,manifest);
       await refresh(true);
      }
      const note=engineStep?.summaryNote();
@@ -826,7 +855,7 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
      if(job.state!=='running')return;
      if(reviewed&&currentDraft){
       try{
-       const rec=record(preparedId);
+       const rec=recordToChange(preparedId);
        const planned=await draftPlan({model:preparedId,values:{drafting:currentDraft.drafter}},rec.path);
        if(planned?.needed && currentDraft.drafter==='dflash2'){
         if(!Number.isFinite(planned.gb)||planned.gb>currentDraft.gb)throw new Error('Drafter size changed. Review it in Model files.');
@@ -877,7 +906,10 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
   return {summary:'The model is ready on the faster engine. Load it from Models.'};}
  function terminate(proc,signal='SIGTERM'){if(!proc)return;if(process.platform!=='win32'&&proc.pid){try{process.kill(-proc.pid,signal);return;}catch{}}proc.kill(signal);}
  async function stopProcess(proc){if(!proc||proc.exitCode!=null)return;await new Promise(resolve=>{const timeout=setTimeout(()=>{terminate(proc,'SIGKILL');resolve();},8000);proc.once('exit',()=>{clearTimeout(timeout);resolve();});terminate(proc);});}
- const dispatchable = instance => instance.status==='ready' && !['unavailable','error'].includes(instance.phase);
+ /* Instances whose server is not known to be the one that was started: after the computer slept, or when another answers on the port. A look that got no answer, or an engine that is held,
+    is no reason to refuse a message: the server decides. */
+ const unverified = new WeakSet();
+ const dispatchable = instance => instance.status==='ready' && instance.phase!=='error' && !unverified.has(instance);
  function rememberLaunch(instance, result) {
   const identity = result?.instance_id;
   if (typeof identity === 'string' && /^[a-f0-9]{32}$/.test(identity)) serverIdentities.set(instance,identity);
@@ -1205,24 +1237,23 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
  }
  /* The DFlash2 drafter, before a load that uses it: Control says whether the choice needs it (and the file is not here), downloads it pinned and checked, and packs it, with plain progress in the job.
     Never stops the load: a drafter that cannot be had leaves the MTP running if its layer is here, else no drafter, and the job says so. The choice itself is remembered in the model's settings file. */
- async function prepareDrafter(job,args,cfg,configFile,drafts,{noSplit=false}={}){
-  if(args.onceWithout==='drafting')return;
-  let asked=args.values?.drafting;
+ function rememberDrafting(args,cfg,configFile){
+  const asked=args.values?.drafting,engine=companionEngine(cfg);
   if(isQwen4(cfg)&&args.values?.q4_mtp!==undefined){
    const q4Choice=args.values.q4_mtp;
    for(const [k,v] of Object.entries(qwen4MtpPatch(q4Choice??'auto')))rememberSetting(configFile,k,v);
-   if(q4Choice!=='dflash2'){try{if(readJson(configFile)?.drafting==='dflash2')rememberSetting(configFile,'drafting','off');}catch{/* best effort */}}
-   if(asked===undefined&&q4Choice==='dflash2')asked='dflash2';
-  }else if(companionEngine(cfg)&&args.values?.ling_mtp!==undefined){
-   const engine=companionEngine(cfg);
-   for(const [key,value] of Object.entries(engine.mtp(args.values.ling_mtp))){
-    if(key!==engine.draft)rememberSetting(configFile,key,value);
-   }
+   if(q4Choice!=='dflash2'&&savedNow(configFile)?.drafting==='dflash2')rememberSetting(configFile,'drafting','off');
+  }else if(engine&&args.values?.ling_mtp!==undefined){
+   for(const [key,value] of Object.entries(engine.mtp(args.values.ling_mtp)))if(key!==engine.draft)rememberSetting(configFile,key,value);
   }else if(asked!==undefined){
-   if(!isNativeStrata(cfg)&&['auto','mtp','dflash2'].includes(asked)&&readJson(configFile).mtp===false)
-    rememberSetting(configFile,'mtp',null);
+   if(!isNativeStrata(cfg)&&['auto','mtp','dflash2'].includes(asked)&&savedNow(configFile)?.mtp===false)rememberSetting(configFile,'mtp',null);
    rememberSetting(configFile,'drafting',asked===null||asked==='auto'?null:asked);
   }
+ }
+ async function prepareDrafter(job,args,cfg,configFile,drafts,{noSplit=false}={}){
+  if(args.onceWithout==='drafting')return;
+  try{rememberDrafting(args,cfg,configFile);}catch{/* this start has the choice all the same; keepChoices tries again and says it */}
+  const asked=args.values?.drafting===undefined&&isQwen4(cfg)&&args.values?.q4_mtp==='dflash2'?'dflash2':args.values?.drafting;
   /* Only the Models screen's own Load passes the choice (its dialog has listed the download): a restart, a tuning run or any other load leaves `asked` undefined and never fetches; the model then starts with the drafter that is on this computer and says why. */
  if(!packaged||typeof control.draftingFetch!=='function'||asked===undefined||drafts?.needed!==true||args.downloadDrafter!==true)return;
   const work=join(directory,'native-instances');mkdirSync(work,{recursive:true});const probe=join(work,'drafting-'+randomUUID()+'.json');
@@ -1274,7 +1305,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
    throw new Error('The available drafter changed. Review the model files.');
   if(args.reviewedGb!==undefined&&args.reviewedGb!==(drafts.needed?drafts.gb:drafts.mtp_gb))
    throw new Error('The download size changed. Review the model files.');
-  if(!chosen)rememberSetting(configFile,'ui_drafter_offer',null);
+  if(!chosen)tryRemember(configFile,'ui_drafter_offer',null);
   if(drafts.needed!==true&&drafts.mtp_needed!==true){
    if(chosen&&drafts.drafter!==chosen)throw new Error('This drafter is unavailable for the selected model and cards.');
    return {summary:'The draft layer is already on this computer.'};
@@ -1297,8 +1328,8 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   const kind=drafts.mtp_needed===true?'mtp':'dflash2';
   if(ready){
    const declines=readJson(configFile).ui_drafter_declined;
-   if(Array.isArray(declines))rememberSetting(configFile,'ui_drafter_declined',declines.filter(k=>k!==kind));
-   rememberSetting(configFile,'ui_drafter_offer',null);
+   if(Array.isArray(declines))tryRemember(configFile,'ui_drafter_declined',declines.filter(k=>k!==kind));
+   tryRemember(configFile,'ui_drafter_offer',null);
   }
   for(const instance of instances.values())if(instance.model===args.model){if(ready){if(instance.drafterOffer?.kind===kind)instance.drafterOffer=null;if(instance.drafterMissing?.kind===kind)instance.drafterMissing=null;if(!chosen){instance.drafterReady=true;instance.drafterReadyKind=kind;}}}
   emit();
@@ -1314,14 +1345,16 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   const kind=args.drafting??offered;
   if(!['mtp','dflash2'].includes(kind)||(offered&&kind!==offered))throw new Error('The drafter offer changed. Review it again.');
   const prior=Array.isArray(config.ui_drafter_declined)?config.ui_drafter_declined:[];
-  rememberSetting(configFile,'ui_drafter_declined',[...new Set([...prior,kind])]);
-  rememberSetting(configFile,'ui_drafter_offer','declined');
+  tryRemember(configFile,'ui_drafter_declined',[...new Set([...prior,kind])]);
+  tryRemember(configFile,'ui_drafter_offer','declined');
   for(const instance of instances.values())if(instance.model===args.model&&instance.drafterOffer?.kind===kind)instance.drafterOffer=null;
   emit();
   return {summary:'Not now. The Drafting choice keeps the download.'};
  }
  /* One key of a model's settings file, set or removed (the Drafting choice): written like the Settings screen writes it, to be there for the next load. */
- function rememberSetting(configFile,key,value){try{const current=readJson(configFile);if(value===null?!(key in current):current[key]===value)return;const next={...current};if(value===null)delete next[key];else next[key]=value;const temp=configFile+'.ui-tmp';writeFileSync(temp,JSON.stringify(next,null,2)+'\n',{mode:0o600});renameSync(temp,configFile);}catch{/* the load goes on with the choice for this start */}}
+ function rememberSetting(configFile,key,value){const current=checkedSettingsConfig(savedText(configFile));if(value===null?!(key in current):current[key]===value)return;const next={...current};if(value===null)delete next[key];else next[key]=value;replaceConfig(configFile,next);}
+ /* The same where the work goes on without it: it is asked again the next time. */
+ const tryRemember=(...change)=>{try{rememberSetting(...change);}catch{/* held or read-only */}};
  /* Which drafter runs, when it is not the one that was asked for (the engine's own words, "Drafting: MTP (DFlash2 didn't fit)"): under Details of the load. */
  /* What the server really serves (announced-context.mjs): the context the engine sized, when it is less than the Load asked for. The agent's window and the chat's follow it. */
  async function noteContext(job,instance,key){try{const r=await fetcher(`http://127.0.0.1:${instance.port}/v1/models`,{headers:{authorization:`Bearer ${key}`},signal:AbortSignal.timeout(2000)});if(!r.ok)return;const announced=announcedContext(await r.json());const asked=Number(instance.context);const use=effectiveContext(asked,announced);if(announced>0&&asked>0&&use<asked){instance.askedContext=asked;instance.context=use;const note=announcedContextNote(asked,announced);if(note)job.details=[job.details,note].filter(Boolean).join('\n');}}catch{/* a convenience: the asked-for context stays */}}
@@ -1358,6 +1391,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
     }
   }
   legacyChecks.delete(instance);
+  unverified.add(instance);
   instance.phase = 'unavailable';
   instance.metrics = null;
   throw new Error('The model server changed. Reload this model.');
@@ -1365,7 +1399,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
  async function noteDrafting(job,instance,key){
   const generation = resumeGeneration;
   // A health response alone cannot confirm a packaged launch's owner.
-  if (serverIdentities.has(instance)) instance.phase = 'unavailable';
+  if (serverIdentities.has(instance)) { instance.phase = 'unavailable'; unverified.add(instance); }
   let note='',fellBack=false;
   try {
    const r=await fetcher(`http://127.0.0.1:${instance.port}/metrics`,{headers:{authorization:`Bearer ${key}`},signal:AbortSignal.timeout(2000)});
@@ -1374,6 +1408,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
     if (generation !== resumeGeneration) return;
     await verifyServer(instance,metrics);
     if (generation !== resumeGeneration) return;
+    unverified.delete(instance);
     if (instance.phase === 'unavailable' && !instance.misses) instance.phase = 'idle';
     const engine=metrics?.engine;note=String(engine?.drafting_note??'');fellBack=engine?.split_fallback===true;instance.slotCache=Number(engine?.slot_cache_mib)||0;}}catch{/* a convenience */}/* the all-cards split engine: the line of what runs (the server starts the normal layer split by itself when the split engine would not come up) */const lines=[job.drafterNote,fellBack?SPLIT_FELL_BACK:instance.splitNote,note].filter(Boolean);if(lines.length)job.details=[job.details,...lines].filter(Boolean).join('\n');}
  /* ---- The picture files of an installed model that has none (strata_control/pictures.py, run by Control) ----
@@ -1559,7 +1594,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   }
   if(job.state!=='running')return;
   let {entry,path:configFile}=recordFile(args.model);if(entry.retired)throw new Error(entry.retired.refusal);
-  let raw=readFileSync(configFile,'utf8');
+  let raw=savedText(configFile);
   let config=checkedSettingsConfig(raw);
   launch.lookupMs=elapsed();
   let decision=launchRecords.get(args.model);
@@ -1574,7 +1609,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
    if(job.state!=='running')return;
    // The run config is a new file now: read the row, the file and the watch list again.
    await refresh(true);if(job.state!=='running')return;
-   ({entry,path:configFile}=recordFile(args.model));raw=readFileSync(configFile,'utf8');config=checkedSettingsConfig(raw);decision=launchRecords.get(args.model);
+   ({entry,path:configFile}=recordFile(args.model));raw=savedText(configFile);config=checkedSettingsConfig(raw);decision=launchRecords.get(args.model);
    job.summary='Loading the model…';job.details=undefined;emit();
   }
   // Chat approves no replacements. Check before any side effects and again
@@ -1586,7 +1621,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   ])).digest('hex'):null;
   if(keyOfLoad){
    const ready=[...instances.values()].find(i=>i.status==='ready'&&i.fingerprint&&i.requestKey===keyOfLoad);
-   if(ready&&(args.multiple||instances.size===1))return {summary:`${ready.label} is already ready.`,instanceId:ready.id};
+   if(ready&&!ready.unsavedNote&&!ready.held&&(args.multiple||instances.size===1))return {summary:`${ready.label} is already ready.`,instanceId:ready.id};
   }
   const checkReplacements=(target=null)=>{
    if(Array.isArray(args.confirmedUnloads)&&[...instances.values()].some(i=>i.status!=='error'&&(!args.multiple||i===target)&&
@@ -1607,10 +1642,12 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   if(externalRunning().length)throw new Error('A Strata server is already running outside this UI. Stop it before loading here, or connect its API in Settings → Models.');
   if(args.multiple&&instances.size>=8)throw new Error('Unload an instance before adding another. Up to eight native instances can run here.');
   /* Ling-3.2-Air's Expert skip chosen in this Load is saved with the model, as the Terminal's `--expert-skip` saves it (the pair in the args and in user_args), so it is still there after a restart and in the Terminal. A Load that carries no choice leaves the saved config alone. */
-  if(isLing32(config)&&LING32_SKIP_CHOICES.includes(args.values?.ling_skip)&&ling32SkipChoice(config)!==args.values.ling_skip){const saved=ling32WithSkip(config,args.values.ling_skip);try{writeConfigExact(configFile,saved);config=saved;}catch{/* a read-only folder: this start still carries the choice (buildConfig) */}}
+  /* What cannot be written now (late) goes into the file as it is when the model is ready; this start carries the choice all the same (buildConfig). */
+  let late=null;const keepNow=change=>{const saved=change(config);try{writeConfigExact(configFile,saved);config=saved;}catch{const before=late;late=c=>change(before?before(c):c);}};
+  if(isLing32(config)&&LING32_SKIP_CHOICES.includes(args.values?.ling_skip)&&ling32SkipChoice(config)!==args.values.ling_skip){const skip=args.values.ling_skip;keepNow(c=>ling32WithSkip(c,skip));}
   /* Qwen4's Loop (2 steps) chosen in this Load is saved with the model (the key and the two flags, in the args and in user_args), so it is there after a restart and in the Terminal. A Load with no choice leaves the saved config alone. */
   const q4LoopWant=qwen4LoopReadyFor(config)?args.values?.q4_loop:(isQwen4(config)&&qwen4LoopChoice(config)==='on'?'off':undefined);   /* Loop is coming for this build on this backend: nothing is turned on, and a key an earlier version saved is stripped */
-  if(isQwen4(config)&&QWEN4_LOOP_CHOICES.includes(q4LoopWant)&&qwen4LoopChoice(config)!==q4LoopWant){const path=qwen4LoopPath(config,repo());if(q4LoopWant==='on'&&!path)throw new Error(QWEN4_LOOP_MISSING);const saved=qwen4WithLoop(config,q4LoopWant,path);try{writeConfigExact(configFile,saved);config=saved;}catch{/* a read-only folder: this start still carries the choice (buildConfig) */}}
+  if(isQwen4(config)&&QWEN4_LOOP_CHOICES.includes(q4LoopWant)&&qwen4LoopChoice(config)!==q4LoopWant){const path=qwen4LoopPath(config,repo());if(q4LoopWant==='on'&&!path)throw new Error(QWEN4_LOOP_MISSING);keepNow(c=>qwen4WithLoop(c,q4LoopWant,path));}
   /* Off is Off: Loop Off with Loop flags still in the saved file (an older On, a setup run that put the app's copy back, either spelling) is written Off again before the start, whatever the Load carried. */
   if(isQwen4(config)){const clean=qwen4WithoutStaleLoop(config);if(clean!==config){try{writeConfigExact(configFile,clean);}catch{/* a read-only folder: the launch copy is cleaned below */}config=clean;}}
   // An explicit vision selection must be satisfied or reviewed. A missing
@@ -1623,9 +1660,9 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   }
   // Snapshot after the synchronous saved-choice edits. Never adopt an
   // external edit as the expected contents after awaiting Control.
-  let prepared=localOnly?readFileSync(configFile,'utf8'):null;
+  let prepared=localOnly?savedText(configFile):null;
   const checkFiles=()=>{
-   if(localOnly&&(prepared!==readFileSync(configFile,'utf8')||!unchanged(decision,{skipConfig:true})))
+   if(localOnly&&(prepared!==savedText(configFile)||!unchanged(decision,{skipConfig:true})))
     throw new Error('Model files or settings changed. Review the model and try again.');
   };
   let picturesNote=null;{const got=await ensurePictures(job,args,configFile,config,{missing:entry.picturesMissing===true});if(job.state!=='running')return;config=got.config;args=got.args;picturesNote=got.note;}
@@ -1652,10 +1689,10 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   const q4RepairAsked=packaged&&isQwen4(config)&&qwen4MtpChoice(config)==='auto'&&loadSaysAuto(args.values?.q4_mtp)&&loadSaysAuto(args.values?.drafting);
   const q4Repair=q4RepairAsked&&!localOnly?await qwen4RepairPlan(args,configFile):null;
   if(q4Repair?.mtp_repair===true&&q4Repair?.mtp_needed===true){
-   await repairMtpLayer(job,args,config,q4Repair?.mtp_gb===0);if(job.state!=='running')return;await refresh(true);config=checkedSettingsConfig(readFileSync(recordFile(args.model).path,'utf8'));drafts=await draftPlan(args,configFile);
+   await repairMtpLayer(job,args,config,q4Repair?.mtp_gb===0);if(job.state!=='running')return;await refresh(true);config=checkedSettingsConfig(savedText(configFile));drafts=await draftPlan(args,configFile);
    if((await qwen4RepairPlan(args,configFile))?.mtp_needed===true){job.drafterNote=job.drafterNote??MTP_REPAIR_FAILED;}
    job.summary='Loading the model…';job.details=undefined;emit();}
-  if(args.downloadDrafter===true&&drafts?.mtp_needed===true&&(args.values?.drafting!==undefined||(drafts.split===true||args.firstLoad===true)&&(config.drafting==null||String(config.drafting).toLowerCase()==='auto'))){/* firstLoad: the load right after a setup (Prepare and load), whose plan listed the layer: Auto meaning the MTP on this card fetches it, as the Models screen does (QAGUI 0213) *//* the Models screen's own Load carries the choice; a plain Auto load fetches the layer too when Control says the all-cards split engine will take the start (it runs the MTP and nothing else): the same as the Terminal */await installMtpLayer(job,args,config);if(job.state!=='running')return;await refresh(true);config=checkedSettingsConfig(readFileSync(recordFile(args.model).path,'utf8'));drafts=await draftPlan(args,configFile);
+  if(args.downloadDrafter===true&&drafts?.mtp_needed===true&&(args.values?.drafting!==undefined||(drafts.split===true||args.firstLoad===true)&&(config.drafting==null||String(config.drafting).toLowerCase()==='auto'))){/* firstLoad: the load right after a setup (Prepare and load), whose plan listed the layer: Auto meaning the MTP on this card fetches it, as the Models screen does (QAGUI 0213) *//* the Models screen's own Load carries the choice; a plain Auto load fetches the layer too when Control says the all-cards split engine will take the start (it runs the MTP and nothing else): the same as the Terminal */await installMtpLayer(job,args,config);if(job.state!=='running')return;await refresh(true);config=checkedSettingsConfig(savedText(configFile));drafts=await draftPlan(args,configFile);
    /* the offline words say the model starts without a drafter: not when another drafter on this computer stands in (Control's plan names the one the start runs) */
    if(job.drafterNote===MTP_OFFLINE_NOTE&&typeof drafts?.drafter==='string'&&drafts.drafter!=='off'){job.drafterNote=undefined;emit();}
    /* The draft layer for the split could not be had (no internet, disk): the load goes on as the 0.2.10 app did, the normal layer split with the plan DFlash2's again (the Models screen's own Load fetches that drafter below). One plain line says so. */
@@ -1666,18 +1703,30 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   let parallelNote=chosenNote;
   const preparing=prepareDrafter(job,args,cfg,configFile,drafts,{noSplit});
   // prepareDrafter persists choices synchronously before its first await.
-  if(localOnly)prepared=readFileSync(configFile,'utf8');
+  if(localOnly)prepared=savedText(configFile);
   await preparing;if(job.state!=='running')return;
   checkFiles();
   const fingerprint=createHash('sha256').update(JSON.stringify({...cfg,api_key:undefined,port:undefined})).digest('hex');
   const placement=Array.isArray(cfg.gpu)?cfg.gpu:cfg.gpu===undefined?[]:[cfg.gpu];const matching=[...instances.values()].find(i=>i.model===args.model&&JSON.stringify(i.gpus)===JSON.stringify(placement));
-  if(matching?.status==='ready'&&matching.fingerprint===fingerprint&&(args.multiple||instances.size===1))return {summary:`${matching.label} is already ready.`,instanceId:matching.id};
+  /* The model runs: choices that cannot be written down take nothing from it. They go into the file as it is now, so what the person wrote meanwhile stays. */
+  const keepChoices=instance=>{
+   const rolePatch=(args.gpuRoles!==undefined||(args.firstLoad===true&&(args.gpus!==undefined||cfg.gpu!==undefined||cfg.gpu_roles!==undefined)))?{gpu:cfg.gpu,gpu_order:cfg.gpu_order,gpu_none:cfg.gpu_none,gpu_roles:cfg.gpu_roles,gpu_cards:cfg.gpu_cards,layer_split:cfg.layer_split,hip_ordinal:args.gpuRoles!==undefined?undefined:cfg.hip_ordinal,gpus_asked:true}:null;
+   try{
+    if(args.onceWithout!=='drafting')rememberDrafting(args,cfg,configFile);
+    if(late)writeConfigExact(configFile,late(checkedSettingsConfig(savedText(configFile))));
+    if(resources||rolePatch||args.vision!==undefined||args.contextChosen===true||JSON.stringify(cfg[USER_KEY]??null)!==JSON.stringify(config[USER_KEY]??null))writeModelConfig(configFile,{...savedNow(configFile,config),...(resources?{...resources,ui_resource_profile:args.resourceProfile}:{}),...(rolePatch??{}),...visionPreferences,...(args.contextChosen===true?{ui_context_chosen:true}:{}),...(cfg[USER_KEY]?{[USER_KEY]:cfg[USER_KEY]}:{})});
+    delete instance.unsavedNote;return '';
+   }catch(error){instance.unsavedNote=CHOICES_UNSAVED;append(instance.id,`${CHOICES_UNSAVED} ${String(error?.message??error).slice(0,200)}`);return ' '+CHOICES_UNSAVED;}
+  };
+  if(matching?.status==='ready'&&!matching.held&&matching.fingerprint===fingerprint&&(args.multiple||instances.size===1))return {summary:`${matching.label} is already ready.${matching.unsavedNote?keepChoices(matching):''}`,instanceId:matching.id};
   const wasDefault=matching?.id===defaultId;
   const id=matching?.id??randomUUID();let apiModelId=matching?.apiModelId??args.model,suffix=1;while(!matching&&[...instances.values()].some(i=>i.apiModelId===apiModelId))apiModelId=`${args.model}--${++suffix}`;
   cfg.aliases=[...new Set([...(Array.isArray(cfg.aliases)?cfg.aliases:typeof cfg.aliases==='string'?cfg.aliases.split(',').map(s=>s.trim()).filter(Boolean):[]),apiModelId])];
   const configuredKey=typeof apiKey==='function'?String(apiKey()??'').trim():'';
   const existingKey=typeof cfg.api_key==='string'?cfg.api_key.trim():'';
-  const key=configuredKey||existingKey||randomBytes(32).toString('hex');cfg.api_key=key;cfg.port=await freePort(args.port);
+  /* The same model again keeps its key and its port: what the person or another program set up with them goes on. A port that another program has is refused before anything is unloaded. */
+  const key=configuredKey||existingKey||matching?.key||randomBytes(32).toString('hex');cfg.api_key=key;
+  if(args.port!==undefined&&![...instances.values()].some(i=>i.port===Number(args.port)&&(i.id===matching?.id||!args.multiple)))await freePort(args.port);
   const work=join(directory,'native-instances');mkdirSync(work,{recursive:true});const configPath=join(work,`${id}.json`);
   const py=packaged?null:venvPython(repo());if(!packaged&&!existsSync(py))throw new Error('The Strata Python environment is missing. Use Download / repair first.');
   if(job.state!=='running')return;
@@ -1687,7 +1736,12 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   await beforeLoad();if(job.state!=='running')return;
   checkReplacements(matching);
   checkFiles();
-  if(!args.multiple){if(busy(requests().filter(r=>instances.has(r.instanceId))))throw new Error('Finish or cancel native requests before switching models.');for(const id of [...instances.keys()])await unload(id);}else if(matching)await unload(matching.id);
+  if(!args.multiple&&busy(requests().filter(r=>instances.has(r.instanceId))))throw new Error('Finish or cancel native requests before switching models.');
+  const kept=[...instances.values()].filter(i=>i.status==='ready'&&i.profile&&(!args.multiple||i===matching)).flatMap(i=>{try{return [{instance:i,wasDefault:i.id===defaultId,config:readFileSync(i.configPath,'utf8')}];}catch{return [];}});
+  if(!args.multiple)for(const id of [...instances.keys()])await unload(id);else if(matching)await unload(matching.id);
+  if(kept.length)replaced.set(job,kept);
+  /* Asked for, then the saved one, then the one it had, else the next free one. */
+  cfg.port=undefined;for(const want of [args.port,modelPort().port,matching?.port])if(want!=null)cfg.port??=await freePort(want).catch(()=>undefined);cfg.port??=await freePort();
   if(job.state!=='running')return;
   checkFiles();
   if(!localOnly)await refreshDraftLayer(job,args,configFile,config);
@@ -1745,7 +1799,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
     if(job.state!=='running')return;
     checkFiles();
     launch.startMs=elapsed();
-    return rememberLaunch(instance,await control.start(profile,{waitSeconds:startWait,...(isLing32(run)?{drainSeconds:LING32_DRAIN_S}:isNemochonk(run)?{drainSeconds:NEMOCHONK_DRAIN_S}:instance.arch===QWEN4_ARCH?{drainSeconds:QWEN4_DRAIN_S}:{})}));
+    return rememberLaunch(instance,await control.start(profile,{waitSeconds:startWait,...drainOf(instance)}));
    };
    /* A Control whose wait ran out has NOT stopped the engine: `runtime start` answers "startup_wait_expired" (exit 8), or "runtime operation wait expired" when the owner was too busy to answer in time, while the engine is still loading (#5177 #4293). That is not a failure: Control is asked, and a start it still reports as starting (or ready) is kept and watched below instead of being stopped and marked failed. */
    const stillLoading=async e=>{if(!/startup_wait_expired|runtime operation wait expired/i.test(String(e?.message??'')+JSON.stringify(e?.output??'')))return false;if(!instance.profile||typeof control.status!=='function'||job.state!=='running')return false;try{const st=await control.status(instance.profile);if(st?.state==='ready')rememberLaunch(instance,st);return st?.state==='starting'||st?.state==='ready';}catch{return false;}};
@@ -1788,7 +1842,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   const deadline=Date.now()+(adopted?Math.max(300,startWait??300)*1000:300000);let lastAsked=0;while(Date.now()<deadline&&job.state==='running'){
    if(instance.status==='error')throw new Error(instance.error);
    if(adopted&&instance.profile&&Date.now()-lastAsked>10000){lastAsked=Date.now();const st=await control.status(instance.profile).catch(()=>null);if(st?.state==='ready'&&!serverIdentities.has(instance))rememberLaunch(instance,st);if(st&&['failed','stopped','stale'].includes(st.state)){instance.status='error';instance.error=humanStartError({message:st.error||'server_exited',output:st});emit();throw new Error(instance.error);}}
-   try{const response=await fetcher(`http://127.0.0.1:${instance.port}/health`,{headers:{authorization:`Bearer ${key}`},signal:AbortSignal.timeout(2000)});if(job.state!=='running'){await unload(id);return;}if(response.ok){launch.readyMs=elapsed();instance.status='ready';instance.phase='idle';await noteDrafting(job,instance,key);await noteContext(job,instance,key);const rolePatch=(args.gpuRoles!==undefined||(args.firstLoad===true&&(args.gpus!==undefined||cfg.gpu!==undefined||cfg.gpu_roles!==undefined)))?{gpu:cfg.gpu,gpu_order:cfg.gpu_order,gpu_none:cfg.gpu_none,gpu_roles:cfg.gpu_roles,gpu_cards:cfg.gpu_cards,layer_split:cfg.layer_split,hip_ordinal:args.gpuRoles!==undefined?undefined:cfg.hip_ordinal,gpus_asked:true}:null;if((resources||rolePatch||args.vision!==undefined||args.contextChosen===true||JSON.stringify(cfg[USER_KEY]??null)!==JSON.stringify(config[USER_KEY]??null))&&(!localOnly||readFileSync(configFile,'utf8')===prepared)){writeModelConfig(configFile,{...savedNow(configFile,config),...(resources?{...resources,ui_resource_profile:args.resourceProfile}:{}),...(rolePatch??{}),...visionPreferences,...(args.contextChosen===true?{ui_context_chosen:true}:{}),...(cfg[USER_KEY]?{[USER_KEY]:cfg[USER_KEY]}:{})});}emit();ensurePoll();noteLastLoaded(args);instance.parallelNote=parallelNote;return {summary:retried?`${instance.label} is ready, after a second try: ${retried.words}`:`${instance.label} is ready.${parallelNote?' '+parallelNote:''}${picturesNote?' '+picturesNote:''}`,instanceId:id};}}catch{}
+   try{const response=await fetcher(`http://127.0.0.1:${instance.port}/health`,{headers:{authorization:`Bearer ${key}`},signal:AbortSignal.timeout(2000)});if(job.state!=='running'){await unload(id);return;}if(response.ok){launch.readyMs=elapsed();instance.status='ready';instance.phase='idle';await noteDrafting(job,instance,key);await noteContext(job,instance,key);const unsaved=keepChoices(instance);emit();ensurePoll();noteLastLoaded(args);instance.parallelNote=parallelNote;return {summary:retried?`${instance.label} is ready, after a second try: ${retried.words}`:`${instance.label} is ready.${parallelNote?' '+parallelNote:''}${picturesNote?' '+picturesNote:''}${unsaved}`,instanceId:id};}}catch{}
    await new Promise(resolve=>setTimeout(resolve,1200));
   }
   if(job.state!=='running'){await unload(id);return;}
@@ -1818,6 +1872,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   resumeGeneration++;
   for (const instance of instances.values()) if (instance.status === 'ready') {
     instance.phase='unavailable';
+    unverified.add(instance);
     instance.metrics=null;
     instance.lastMcp=undefined;
   }
@@ -1826,7 +1881,18 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   await poll();
   return publicState();
  }
- async function poll(){if(polling||closing)return;const generation=resumeGeneration;polling=true;pollCount++;try{await Promise.all([...instances.values()].map(async instance=>{if(instance.status!=='ready')return;try{const hadMetrics=!!instance.metrics;const full=!hadMetrics||instance.metrics.totals?.requests!==instance.lastFullRequestsTotal;const response=await fetcher(`http://127.0.0.1:${instance.port}/metrics${full?'?requests=all':''}`,{headers:{authorization:`Bearer ${instance.key}`},signal:AbortSignal.timeout(1500)});if(!response.ok)throw new Error('Metrics unavailable');const fresh=await response.json();if(generation!==resumeGeneration)return;await verifyServer(instance,fresh);if(generation!==resumeGeneration)return;if(full)instance.lastFullRequestsTotal=fresh.totals?.requests;const older=instance.metrics?.requests,recent=fresh.requests;let merged=full||!Array.isArray(older)||!Array.isArray(recent)||!recent.length?recent:[...recent,...older.filter(r=>Number(r.time)<Math.min(...recent.map(x=>Number(x.time))))];if(Array.isArray(merged)&&merged.length>MAX_METRICS_REQUESTS)merged=[...merged].sort((a,b)=>(Number(b?.time)||0)-(Number(a?.time)||0)).slice(0,MAX_METRICS_REQUESTS);instance.metrics=Array.isArray(merged)?{...fresh,requests:merged}:fresh;const ticks=instance.pollTicks??0;const wantMcp=!hadMetrics||instance.lastMcp===undefined||ticks%15===0;instance.pollTicks=ticks+1;if(wantMcp){const tools=await fetcher(`http://127.0.0.1:${instance.port}/mcp`,{headers:{authorization:`Bearer ${instance.key}`},signal:AbortSignal.timeout(1500)});const toolsNow=tools.ok?await tools.json():null;if(generation!==resumeGeneration)return;instance.lastMcp=toolsNow;}if(instance.lastMcp)instance.metrics.mcp=instance.lastMcp;instance.phase=instance.metrics.live?.state??'idle';instance.misses=0;noteEnginePower(instance.id,metricsPowerW(instance.metrics));}catch{if(generation!==resumeGeneration)return;legacyChecks.delete(instance);instance.metrics=null;instance.pollTicks=0;noteEnginePower(instance.id,null);instance.phase='unavailable';instance.misses=(instance.misses??0)+1;await reconcileLost(instance);}}));if(![...instances.values()].some(i=>i.status==='ready')&&timer){clearInterval(timer);timer=null;}emit();}catch(error){console.warn('[strata host] Native polling failed; the next poll will retry:',error);}finally{polling=false;if(generation!==resumeGeneration)void poll();}}
+ /* A missed poll empties instance.metrics, but the engine still has the same slots and window. */
+ function noteServed(instance,read){const slots=read?.live?.slots?.length,context=read?.engine?.max_context;if(slots>0)instance.servedSlots=slots;if(context>0)instance.servedContext=context;}
+ /* The server does not start a crashing engine again for some minutes. /metrics says only "unloaded"; the 503 of a request says why (serve/server.py). `where`: the instance's id or its
+    address. This only tells: a message still goes out and the server decides. */
+ function noteRefusal(where,text){text=String(text);try{text=JSON.parse(text.slice(text.indexOf('{'))).error.message;}catch{/* no JSON: the sentence itself */}const said=/(\d+) times in (\d+) minutes, so (?:it|the engine) is not started again/.exec(String(text));const instance=said&&[...instances.values()].find(i=>i.id===where||String(where).startsWith(`http://127.0.0.1:${i.port}/`));if(!instance)return;const last=/last thing it said: (.*?)\. (?:Its log:|This is the known|A request after)|\(the last: (.*?)\)\. Check/s.exec(text);instance.refused??={count:Number(said[1]),until:Date.now()/1000+60*Number(said[2]),reason:last?.[1]??last?.[2]??''};}
+ function showHeld(instance){
+  if(instance.refused&&(instance.metrics.live?.state!=='unloaded'||Date.now()/1000>=instance.refused.until))delete instance.refused;
+  const held=instance.metrics.live?.held??instance.refused;
+  if(held){instance.phase='unavailable';instance.error=`The engine stopped ${held.count} times in 10 minutes. A message starts it again, at the latest from ${new Date(held.until*1000).toLocaleTimeString()} on. ${String(held.reason??'').slice(0,300)}`;instance.held=true;}
+  else if(instance.held){instance.error=null;delete instance.held;}
+ }
+ async function poll(){if(polling||closing)return;const generation=resumeGeneration;polling=true;pollCount++;try{await Promise.all([...instances.values()].map(async instance=>{if(instance.status!=='ready')return;try{const hadMetrics=!!instance.metrics;const full=!hadMetrics||instance.metrics.totals?.requests!==instance.lastFullRequestsTotal;const response=await fetcher(`http://127.0.0.1:${instance.port}/metrics${full?'?requests=all':''}`,{headers:{authorization:`Bearer ${instance.key}`},signal:AbortSignal.timeout(1500)});if(!response.ok)throw new Error('Metrics unavailable');const fresh=await response.json();if(generation!==resumeGeneration)return;await verifyServer(instance,fresh);if(generation!==resumeGeneration)return;unverified.delete(instance);noteServed(instance,fresh);if(full)instance.lastFullRequestsTotal=fresh.totals?.requests;const older=instance.metrics?.requests,recent=fresh.requests;let merged=full||!Array.isArray(older)||!Array.isArray(recent)||!recent.length?recent:[...recent,...older.filter(r=>Number(r.time)<Math.min(...recent.map(x=>Number(x.time))))];if(Array.isArray(merged)&&merged.length>MAX_METRICS_REQUESTS)merged=[...merged].sort((a,b)=>(Number(b?.time)||0)-(Number(a?.time)||0)).slice(0,MAX_METRICS_REQUESTS);instance.metrics=Array.isArray(merged)?{...fresh,requests:merged}:fresh;const ticks=instance.pollTicks??0;const wantMcp=!hadMetrics||instance.lastMcp===undefined||ticks%15===0;instance.pollTicks=ticks+1;if(wantMcp){const tools=await fetcher(`http://127.0.0.1:${instance.port}/mcp`,{headers:{authorization:`Bearer ${instance.key}`},signal:AbortSignal.timeout(1500)});const toolsNow=tools.ok?await tools.json():null;if(generation!==resumeGeneration)return;instance.lastMcp=toolsNow;}if(instance.lastMcp)instance.metrics.mcp=instance.lastMcp;instance.phase=instance.metrics.live?.state??'idle';showHeld(instance);instance.misses=0;noteEnginePower(instance.id,metricsPowerW(instance.metrics));}catch{if(generation!==resumeGeneration)return;legacyChecks.delete(instance);instance.phase='unavailable';instance.misses=(instance.misses??0)+1;/* the numbers of before stand for two missed looks: the agent's watchdog reads them */if(instance.misses>2||unverified.has(instance)){instance.metrics=null;instance.pollTicks=0;noteEnginePower(instance.id,null);}await reconcileLost(instance);}}));if(![...instances.values()].some(i=>i.status==='ready')&&timer){clearInterval(timer);timer=null;}emit();}catch(error){console.warn('[strata host] Native polling failed; the next poll will retry:',error);}finally{polling=false;if(generation!==resumeGeneration)void poll();}}
  /* The engine of a ready instance stopped answering. After a few looks in a row Control is asked: an owner that says the engine is stopped, failed or lost ends the "ready" the app was still showing (the model looked loaded for good while every request failed, #4973); an engine that is only busy stays as it is. */
  async function reconcileLost(instance) {
   if(instance.status!=='ready')return;
@@ -1840,6 +1906,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   // A stale failure would remove the worker from the first poll after wake.
   if (generation !== resumeGeneration || instance.status !== 'ready') return;
   if (['stopped','failed','stale'].includes(st?.state)) {
+   append(instance.id,`The model server ended: ${[st.state,exitCodeText(st.engine_exit_code??st.exit_code),st.error,st.log_tail].filter(Boolean).join(' · ').replaceAll(instance.key,'[redacted]').slice(-600)}`);
    instance.status = 'error';
    instance.error = 'Engine stopped. Open diagnostics or reload.';
   }
@@ -1853,7 +1920,17 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
  /* "Update Strata" pauses the agent first (beforeUpdate), because an app install ends the app. Most updates end without one (a Control-only release, "already up to date", a failed or cancelled
     job), and this app keeps running: the agent works again at once (afterUpdate), instead of staying paused until the next start (#7099). Only a finished app install (appInstalledFor) keeps the pause. */
  const appInstalledFor=new Set();
+ const resumeAgents=async()=>{try{await afterUpdate();}catch(error){updateLog(`could not resume agent work after the update: ${String(error?.message??error).slice(0,200)}`);}};
  async function program(job,args){
+  if(job.kind==='update-engine'&&args?.stopModel===true){
+   /* Work on the model pauses the agent. Asked now and again when Control stops the model: chats go on during the download. */
+   let paused=null;const pause=()=>paused??=busy(requests().filter(r=>instances.has(r.instanceId)))?beforeUpdate():null;
+   try{
+    await pause();
+    try{return await programRun(job,{...args,onStopping:()=>void pause()?.catch(error=>updateLog(`could not pause agent work for the update: ${String(error?.message??error).slice(0,200)}`))});}
+    finally{await paused?.catch(()=>{});if(paused&&stoppedForUpdate&&job.state==='running')await restartStopped(job);}
+   }finally{if(paused)await resumeAgents();}
+  }
   if(job.kind!=='update-strata')return programRun(job,args);
   if(args?.seamless===true){
    let paused=false;
@@ -1868,7 +1945,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
    }finally{
     if(typeof args.finish==='function')args.finish();
     if(appInstalledFor.delete(job.id))updateLog('the app installer took over; agent work stays paused until the restart');
-    else if(paused){try{await afterUpdate();}catch(error){updateLog(`could not resume agent work after the update: ${String(error?.message??error).slice(0,200)}`);}}
+    else if(paused)await resumeAgents();
    }
   }
   try{
@@ -1877,7 +1954,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
    return await programRun(job,args);
   }finally{
    if(appInstalledFor.delete(job.id))updateLog('the app installer took over; agent work stays paused until the restart');
-   else{try{await afterUpdate();}catch(error){updateLog(`could not resume agent work after the update: ${String(error?.message??error).slice(0,200)}`);}}
+   else await resumeAgents();
   }
  }
  async function programRun(job,args){
@@ -1903,11 +1980,11 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
     await new Promise((resolve,reject)=>{const proc=spawnProcess(command,[...prefix,join(folder,'setup.py'),'--update'],{cwd:folder,windowsHide:true,detached:process.platform!=='win32',stdio:['ignore','pipe','pipe'],env:{...process.env,PYTHONUNBUFFERED:'1',PYTHONUTF8:'1',PYTHONIOENCODING:'utf-8'}});job.process=proc;for(const stream of [proc.stdout,proc.stderr])stream.on('data',chunk=>{chunk.toString().split('\n').filter(Boolean).forEach(line=>append(job.id,line));job.summary=chunk.toString().trim().slice(-500);emit();});proc.on('error',reject);proc.on('exit',code=>{delete job.process;code===0?resolve():reject(new Error(`Operation stopped (exit ${code}). Open diagnostics for details.`));});});
     try{rmSync(resumePath,{force:true});}catch{}
     lastRead=0;await refresh(true).catch(()=>{});
-    if(savedResume){job.summary='Reloading your model…';emit();await reloadFromResumeSnapshot(savedResume);}
+    if(savedResume){job.summary='Reloading your model…';emit();await reloadFromResumeSnapshot(savedResume,job);}
     return {summary:'Strata is updated.',result:{reloadWindow:true}};
    }catch(error){
     try{rmSync(resumePath,{force:true});}catch{}
-    if(unloaded&&savedResume)await reloadFromResumeSnapshot(savedResume).catch(()=>{});
+    if(unloaded&&savedResume)await reloadFromResumeSnapshot(savedResume,job).catch(()=>{});
     throw error;
    }
   }
@@ -1976,7 +2053,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
     throw new Error('Review installed versions in Models > Engines before changing engines.');
    /* A model is loaded and the person said yes to stopping it (the dialog names it): Control downloads while it serves, stops it cleanly, updates, and leaves it stopped.
       Whatever the result, the models it stopped are kept so the app offers to start them again, on the new engine or, after a failed update, on the old one. */
-   const gate=args.stopModel===true&&instances.size?updateGate(job):null;
+   const gate=args.stopModel===true&&instances.size?updateGate(job,args.onStopping):null;
    try{/* force: the person pressed Update, so a version that failed its test start here earlier (held back for a day) is tried again (QAGUI-LIN 0213) */const done=await control.update({engine:true,control:false,force:true,stopModel:!!gate,onEvent:gate?e=>{onEvent(e);gate.event(e);}:onEvent,signal:job.abort.signal});gate?.finish(true);return {summary:updateSummary(done),result:done};}
    catch(error){gate?.finish(false);if(gate?.refusal)throw Object.assign(new Error(gate.refusal),{details:`Running outside this app: ${gate.outside.join(', ')}`});throw error;}
   }
@@ -2047,7 +2124,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
     const controlSwitched=switchControl();
     try{rmSync(resumePath,{force:true});}catch{}
     lastRead=0;await refresh(true).catch(()=>{});
-    if(savedResume&&unloaded){job.summary='Reloading your model…';emit();await reloadFromResumeSnapshot(savedResume);}
+    if(savedResume&&unloaded){job.summary='Reloading your model…';emit();await reloadFromResumeSnapshot(savedResume,job);}
     if(!controlChanged&&!verdict.available){
      return {summary:notes.filter(Boolean).join(' '),result:done};
     }
@@ -2057,7 +2134,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
    }catch(error){
     if(!appInstalledFor.has(job.id)){
      try{rmSync(resumePath,{force:true});}catch{}
-     if(unloaded&&savedResume)await reloadFromResumeSnapshot(savedResume).catch(()=>{});
+     if(unloaded&&savedResume)await reloadFromResumeSnapshot(savedResume,job).catch(()=>{});
     }
     throw error;
    }
@@ -2096,7 +2173,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
  }
  /* The engine update with a model loaded (strata update --stop-model --output jsonl). The `models` events say what Control is doing to the models; this turns them into the app's own
     state: the model leaves the list when it is stopped, and a model the app did not start is never stopped (the update is ended before anything is downloaded). */
- function updateGate(job){
+ function updateGate(job,onStopping){
   const mine=new Map([...instances.values()].filter(i=>i.profile).map(i=>[i.profile,i])),stopped=[],gate={refusal:null,event(e){
    if(e.event!=='models')return;
    const models=Array.isArray(e.models)?e.models:[],label=m=>mine.get(m.profile)?.label??m.name??'The model';
@@ -2105,7 +2182,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
     if(other.length){gate.refusal='A model that was not started from this app is running, so nothing was changed. Stop it, then update the engine again.';gate.outside=other.map(label);job.abort.abort();return;}
     job.step='getting-ready';job.models=models.map(label);job.summary=`Getting the new engine ready. ${job.models.join(' and ')} keeps running until it is ready.`;
    }
-   else if(e.phase==='stopping'){for(const m of models){const i=mine.get(m.profile);if(i)i.status='unloading';}job.step='stopping';job.models=models.map(label);job.summary=`Stopping ${job.models.join(' and ')}. Answers in progress finish first.`;}
+   else if(e.phase==='stopping'){onStopping?.();for(const m of models){const i=mine.get(m.profile);if(i)i.status='unloading';}job.step='stopping';job.models=models.map(label);job.summary=`Stopping ${job.models.join(' and ')}. Answers in progress finish first.`;}
    else if(e.phase==='stopped'){for(const m of models){const i=mine.get(m.profile);if(i&&instances.get(i.id)===i){instances.delete(i.id);stopped.push(i);if(defaultId===i.id)defaultId=instances.keys().next().value??null;}}job.step='stopped';job.models=models.map(label);job.summary=`${job.models.join(' and ')} stopped. Updating the engine…`;}
    emit();
   },finish(updated){stoppedForUpdate=stopped.length?{updated,at:new Date().toISOString(),instances:stopped}:null;emit();}};
@@ -2117,35 +2194,55 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   stoppedForUpdate=null;emit();
   const labels=[];
   for(const old of offer.instances){
-   const instance={...old,status:'loading',phase:'loading',error:null,metrics:null,loadedAt:new Date().toISOString()};
+   try{await startSaved(job,old);}catch(error){if(job.state==='running')nextLoad=Date.now()+lostWindowMs;/* a goal tries again */throw error;}
+   labels.push(old.label);
+  }
+  return {summary:`${labels.join(' and ')} ${labels.length>1?'are':'is'} running again with the same settings.`};
+ }
+ /* The models that a load took the place of, until it is ready. Jobs are shown and saved, and a run config holds the key: so not in the job. */
+ const replaced=new WeakMap();
+ async function bringBack(job){
+  const kept=replaced.get(job);replaced.delete(job);if(!kept||closing)return;
+  for(const {instance,config,wasDefault} of kept){
+   if(job.state!=='running'||instances.has(instance.id))continue;
+   try{writeFileSync(instance.configPath,config,{mode:0o600});await control.saveProfile(instance.profile,instance.configPath);await startSaved(job,instance);if(wasDefault)defaultId=instance.id;append(instance.id,'The other model did not start, so this one was started again.');}
+   catch(error){append(instance.id,`It could not be started again: ${String(error?.message??error).slice(0,300)}`);await dropFailedInstances().catch(()=>{});}
+  }
+ }
+ /* The saved profile again, on the engine that Control uses now. */
+ async function startSaved(job,old){
+   const instance={...old,status:'loading',phase:'loading',error:null,metrics:null,servedSlots:undefined,servedContext:undefined,loadedAt:new Date().toISOString()};delete instance.refused;delete instance.held;
    instances.set(instance.id,instance);if(!defaultId||!instances.has(defaultId))defaultId=instance.id;job.summary=`Starting ${instance.label}. Loading can take a few minutes.`;emit();
    await autoDrafterFor(job,instance.model,`Starting ${instance.label}. Loading can take a few minutes.`);
    let wait=960;try{const {config,entry}=record(instance.model);wait=startWaitFor(config,entry,instance.model);}catch{/* the usual wait */}
    try{
-    rememberLaunch(instance,await control.start(instance.profile,{waitSeconds:wait,...(instance.arch===LING32_ARCH?{drainSeconds:LING32_DRAIN_S}:instance.arch===NEMOCHONK_ARCH?{drainSeconds:NEMOCHONK_DRAIN_S}:instance.arch===QWEN4_ARCH?{drainSeconds:QWEN4_DRAIN_S}:{})}));
+    rememberLaunch(instance,await control.start(instance.profile,{waitSeconds:wait,...drainOf(instance)}));
     const deadline=Date.now()+300000;let ready=false;
     while(!ready&&Date.now()<deadline&&job.state==='running'){try{const response=await fetcher(`http://127.0.0.1:${instance.port}/health`,{headers:{authorization:`Bearer ${instance.key}`},signal:AbortSignal.timeout(2000)});ready=response.ok;}catch{/* not yet */}if(!ready)await new Promise(resolve=>setTimeout(resolve,1200));}
     if(!ready)throw new Error('Loading took more than five minutes. Check the engine log and free memory.');
-    await noteContext(job,instance,instance.key);instance.status='ready';instance.phase='idle';if(serverIdentities.has(instance))await noteDrafting(job,instance,instance.key);ensurePoll();emit();labels.push(instance.label);
+    await noteContext(job,instance,instance.key);instance.status='ready';instance.phase='idle';if(serverIdentities.has(instance))await noteDrafting(job,instance,instance.key);ensurePoll();emit();
    }catch(error){
     await stopOwned(instance).catch(()=>{});
     instance.status='error';instance.error=humanStartError(error);emit();throw new Error(`${instance.label} did not start again. ${instance.error}`);
    }
-  }
-  return {summary:`${labels.join(' and ')} ${labels.length>1?'are':'is'} running again with the same settings.`};
  }
  function dismissRestart(){stoppedForUpdate=null;emit();return state();}
  function updateSummary(done){const isEngine=c=>c==='engine'||(typeof c==='string'&&c.startsWith('strata-')&&c!=='strata-control');const r=[...new Set((done.results??[]).filter(x=>x.status==='updated').map(x=>x.shape&&x.note?x.note:isEngine(x.component)?'The engine is updated and ready.':CONTROL_UPDATED))];return r.length?r.join(' '):'Everything is already up to date.';}
  function execute(cmd,args,cwd){return new Promise((resolve,reject)=>{let output='';const process=spawnProcess(cmd,args,{cwd,stdio:['ignore','pipe','pipe']});process.stdout.on('data',c=>{output+=c;if(output.length>100000)process.kill();});process.stderr.on('data',c=>append('update',c.toString()));process.on('error',reject);process.on('exit',code=>code===0?resolve(output):reject(new Error('Git could not update this installation. Open diagnostics.')));});}
  /* The run config as it is on disk now (the load wrote its Drafting choice there, prepareDrafter / rememberSetting, after this load read the file): the write at ready starts from it, so a chosen Off, MTP or DFlash2 is kept for the next start (0.2.15 release test T6-app). */
- function savedNow(path,fallback){try{return checkedSettingsConfig(readFileSync(path,'utf8'));}catch{return fallback;}}
+ /* A file that another program holds is waited for (1 s), then it is an error: something else in its place would be written over the settings of the person. */
+ const savedText=path=>{try{return retryLocked(()=>readFileSync(path,'utf8'));}catch(error){throw error.code==='EBUSY'?Object.assign(error,{message:IN_USE}):error;}};
+ /* The fallback is for a damaged file. */
+ function savedNow(path,fallback){const text=savedText(path);try{return checkedSettingsConfig(text);}catch{return fallback;}}
  /* Every write of a model's run config keeps the person's options: those they wrote into "args" or "user_args" since the file was last written are read from the file itself, go over what the caller built, and "args_written" is refreshed. */
  /* The config exactly as given (writeModelConfig keeps the options of the file on disk that `next` no longer has, which a removed option must not do). */
- function writeConfigExact(path,next){copyFileSync(path,path+'.bak');chmodSync(path+'.bak',0o600);const temp=path+'.ui-tmp';writeFileSync(temp,JSON.stringify(next,null,2)+'\n',{mode:0o600});renameSync(temp,path);}
- function writeModelConfig(path,next){const current=readJson(path);const mine=mergeUserArgs(captureUserArgs(current),next[USER_KEY]??[]);next=stampedUserArgs(next,mine);if(JSON.stringify(current)===JSON.stringify(next))return;copyFileSync(path,path+'.bak');chmodSync(path+'.bak',0o600);const temp=path+'.ui-tmp';writeFileSync(temp,JSON.stringify(next,null,2)+'\n',{mode:0o600});renameSync(temp,path);}
+ function writeConfigExact(path,next){writeFileSync(path+'.bak',savedText(path),{mode:0o600});chmodSync(path+'.bak',0o600);replaceConfig(path,next);}
+ /* Windows gives a read-only file the same error as one that is held. Waiting for it would hold up the whole host for a second. */
+ function replaceConfig(path,next){if(process.platform==='win32')accessSync(path,constants.W_OK);replaceFile(path,JSON.stringify(next,null,2)+'\n',{prepare:temp=>chmodSync(temp,0o600)});}
+ function writeModelConfig(path,next){const current=savedNow(path,{});const mine=mergeUserArgs(captureUserArgs(current),next[USER_KEY]??[]);next=stampedUserArgs(next,mine);if(JSON.stringify(current)===JSON.stringify(next))return;writeConfigExact(path,next);}
  async function tune(job,args){
   await refresh(true);if(job.state!=='running')return;
-  const chosen=record(args.model);
+  const chosen=recordToChange(args.model);
   verifyLoad(chosen.entry, chosen.config, {model: args.model});
   /* The resource preference writes the Qwen engine's options (--pool-workers, --vram-reserve-mib); a DeepSeek settings file (no longer run) is left as it is. */
   const resourceFor=config=>resourceSettings(config,snapshot.hardware,args.profile,modelArena(args.model));
@@ -2158,7 +2255,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   const initialValues=resourceFor(chosen.config);writeModelConfig(chosen.path,{...chosen.config,...initialValues,ui_resource_profile:args.profile});
   if(args.calibrate!==false&&state().capabilities.calibration){job.summary='Measuring the best engine settings for this computer…';emit();await program(job,args);}
   if(job.state!=='running')return;
-  const current=record(args.model),values=resourceFor(current.config);
+  const current=recordToChange(args.model),values=resourceFor(current.config);
   const next={...current.config,...values,ui_resource_profile:args.profile};
   writeModelConfig(current.path,next);
   job.summary='Applying your resource preference and loading the model…';emit();
@@ -2207,7 +2304,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   if(snapshot.available||closing||!OPERATION_KINDS.includes(kind)||(packaged&&(COMPONENT_KINDS.includes(kind)||kind==='restart-models')))return operationNow(kind,args);
   return waitForConnection().then(()=>operationNow(kind,args));
  }
- function operationNow(kind,args={}){if(!OPERATION_KINDS.includes(kind))throw new Error('Choose a supported native operation.');if(kind==='restart-models'&&!packaged)throw new Error('Choose a supported native operation.');if(!snapshot.available&&!(packaged&&(COMPONENT_KINDS.includes(kind)||kind==='restart-models')))throw new Error(snapshot.error??'Connect the native Strata installation first.');if(kind==='install'||kind==='load'||kind==='prepare-load'){const refusal=engineRefusal(snapshot.catalog,args.model,snapshot.engineInfo,{action:kind});if(refusal)throw new Error(refusal);}return begin(kind,job=>kind==='install'?install(job,args):(kind==='load'||kind==='prepare-load')?loadEngine(job,args).catch(async error=>{await dropFailedInstances().catch(()=>{});emit();throw error;}):kind==='pictures'?picturesOnly(job,args):kind==='benchmark'?benchmark(job,args):kind==='tune'?tune(job,args):kind==='autotune'||kind==='recheck'?autotune(job,args):kind==='remove'?removeModel(job,args):kind==='reset'?resetModel(job,args):kind==='update-model'?updateModelFile(job,args):kind==='drafter'?drafterDownload(job,args):kind==='drafter-decline'?declineDrafter(job,args):kind==='restart-models'?restartStopped(job):program(job,args),{guided:args.guided===true,model:args.model,...(kind==='install'?{catalogId:args.customModelId??args.catalogId,imported:!!args.gguf_dir}:{}),...(args.family?{family:args.family}:{})});}
+ function operationNow(kind,args={}){if(!OPERATION_KINDS.includes(kind))throw new Error('Choose a supported native operation.');if(kind==='restart-models'&&!packaged)throw new Error('Choose a supported native operation.');if(!snapshot.available&&!(packaged&&(COMPONENT_KINDS.includes(kind)||kind==='restart-models')))throw new Error(snapshot.error??'Connect the native Strata installation first.');if(kind==='install'||kind==='load'||kind==='prepare-load'){const refusal=engineRefusal(snapshot.catalog,args.model,snapshot.engineInfo,{action:kind});if(refusal)throw new Error(refusal);}return begin(kind,job=>kind==='install'?install(job,args):(kind==='load'||kind==='prepare-load')?loadEngine(job,args).catch(async error=>{await dropFailedInstances().catch(()=>{});await bringBack(job);emit();throw error;}):kind==='pictures'?picturesOnly(job,args):kind==='benchmark'?benchmark(job,args):kind==='tune'?tune(job,args):kind==='autotune'||kind==='recheck'?autotune(job,args):kind==='remove'?removeModel(job,args):kind==='reset'?resetModel(job,args):kind==='update-model'?updateModelFile(job,args):kind==='drafter'?drafterDownload(job,args):kind==='drafter-decline'?declineDrafter(job,args):kind==='restart-models'?restartStopped(job):program(job,args),{guided:args.guided===true,model:args.model,...(kind==='install'?{catalogId:args.customModelId??args.catalogId,imported:!!args.gguf_dir}:{}),...(args.family?{family:args.family}:{})});}
  /* ---- The models folder card (0.2.2): what a picked folder means, and the three choices. The copying is Control's (strata models move). ---- */
  const currentModelsFolder=()=>preferences.downloadDirectory??(modelsDirectory?modelsDirectory():snapshot.installed?.data_folder)??null;
  const moveFile=()=>join(directory,'models-move.cancel');
@@ -2305,7 +2402,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   invalidateDiskSpace();lastRead=0;await refresh(true);
   return {done:true,folder:st.from,partial:st.to,removed:result.removed??0,restored:result.restored??0};
  }
- async function cancel(id){const job=jobs.get(id);if(!job||job.state!=='running')throw new Error('This operation is no longer running.');if(job.refreshAbort&&!job.refreshAbort.signal.aborted){job.refreshAbort.abort();job.summary='Skipping the draft layer update…';emit();return state();}   /* the first Stop while the draft layer is being updated skips only that update: the model loads with the earlier one */job.engineAbort?.abort();/* (a load's drafter download too, not only an install's engine download) */if(job.kind==='install'&&job.abort){job.abort.abort();/* the move to the main engine (moveToMain): Control's own program ends, the run config is as it was */}else if(job.kind==='install'){await tool('strata_install',{cancel:true});}else if(job.kind==='models-move'){/* a safe stop: the copy in flight is dropped, files already moved stay */try{writeFileSync(job.cancelFile,'stop');}catch{/* the run ends anyway */}job.summary='Stopping…';emit();return state();}else if(job.abort)job.abort.abort();else if(job.process){if(!['tune','calibrate','autotune','recheck'].includes(job.kind))throw new Error('File updates cannot be cancelled safely while files are being replaced.');job.state='cancelled';await stopProcess(job.process);}job.state='cancelled';job.summary=job.kind==='install'?'Stopped. Completed downloads are kept.':'Stopped.';emit();return state();}
+ async function cancel(id){const job=jobs.get(id);if(!job||job.state!=='running')throw new Error('This operation is no longer running.');if(job.refreshAbort&&!job.refreshAbort.signal.aborted){job.refreshAbort.abort();job.summary='Skipping the draft layer update…';emit();return state();}   /* the first Stop while the draft layer is being updated skips only that update: the model loads with the earlier one */job.engineAbort?.abort();/* (a load's drafter download too, not only an install's engine download) */if(job.kind==='install'&&job.abort){job.abort.abort();/* the move to the main engine (moveToMain): Control's own program ends, the run config is as it was */}else if(job.kind==='install'){await tool('strata_install',{cancel:true});}else if(job.kind==='models-move'){/* a safe stop: the copy in flight is dropped, files already moved stay */try{writeFileSync(job.cancelFile,'stop');}catch{/* the run ends anyway */}job.summary='Stopping…';emit();return state();}else if(job.abort)job.abort.abort();else if(job.process){if(!['tune','calibrate','autotune','recheck'].includes(job.kind))throw new Error('File updates cannot be cancelled safely while files are being replaced.');job.state='cancelled';await stopProcess(job.process);}if(job.kind==='load'||job.kind==='restart-models')nextLoad=Infinity;job.state='cancelled';job.summary=job.kind==='install'?'Stopped. Completed downloads are kept.':'Stopped.';emit();return state();}
  /* A call to the installer made while the connection is being closed: it may start the installer again (connect() refuses once closing is set). */
  async function quitCall(name,args,timeout){if(!child||!definitions.length){if(connecting)await connecting;else await startClient();}const result=await send('tools/call',{name,arguments:args},timeout);let value=result.structuredContent;if(!value){const text=result.content?.find(c=>c.type==='text')?.text;try{value=JSON.parse(text);}catch{value={summary:text};}}return value??{};}
  /* Quitting while "Prepare and load" runs: the installer's job (setup and the model packer under it) is stopped, and the stop is checked. Three things made it miss before: a start
@@ -2341,5 +2438,5 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
    return result;
   });
  }
- return {state:publicState,engineJob,drafterOptions,downloadSource,saveDownloadSource,hasPendingResume:()=>existsSync(resumePath),writeUpdateResume,ramReserve,saveRamReserve,modelPort,saveModelPort,promptCacheSpread,savePromptCacheSpread,autoLoad,saveAutoLoad,settingsHints,tuneStatus,tuneEffective,tuneOff,tunePresets:{list:()=>autotuner.list(),action:(kind,id,extra)=>autotuner.action(kind,id,extra),undoFor:async args=>withTuneConfig(directory,tuneConfig(args),path=>autotuner.undoFor(path))},refresh,localPreview,configure,setDownloadDirectory,planModelsFolder,startModelsFolder,interruptedMove,finishInterruptedMove,leaveInterruptedMove,plan,settings,save,conversationCache,settingsFile,openSettingsFile,operation,resetPlan,dismissRestart,cancel,unload,resolveInstance,poll,resumeAfterSleep,hasPollTimer:()=>timer!==null,hasMcpClient:()=>child!==null,logs:()=>logs.slice(),benchmarkReport:()=>readJson(join(directory,'native-benchmark.json'),null),setDefault(id){defaultId=resolveInstance(id).id;emit();return publicState();},hasLive:()=>[...instances.values()].some(i=>i.status==='ready'),hasActiveWork:()=>[...instances.values()].some(i=>i.status==='loading'||(i.status==='ready'&&i.phase&&i.phase!=='idle'&&i.phase!=='unavailable'))||busy(requests().filter(r=>instances.has(r.instanceId))),readyInstances:()=>[...instances.values()].filter(dispatchable),reservedPorts:()=>[...instances.values()].map(i=>i.port),defaultInstanceId:()=>defaultId,close};
+ return {state:publicState,engineJob,drafterOptions,downloadSource,saveDownloadSource,hasPendingResume:()=>existsSync(resumePath),writeUpdateResume,ramReserve,saveRamReserve,modelPort,saveModelPort,promptCacheSpread,savePromptCacheSpread,autoLoad,saveAutoLoad,settingsHints,tuneStatus,tuneEffective,tuneOff,tunePresets:{list:()=>autotuner.list(),action:(kind,id,extra)=>autotuner.action(kind,id,extra),undoFor:async args=>withTuneConfig(directory,tuneConfig(args),path=>autotuner.undoFor(path))},refresh,localPreview,configure,setDownloadDirectory,planModelsFolder,startModelsFolder,interruptedMove,finishInterruptedMove,leaveInterruptedMove,plan,settings,save,conversationCache,settingsFile,openSettingsFile,operation,resetPlan,dismissRestart,cancel,async unload(id,force){const model=instances.get(id)?.model,s=await unload(id,force);noteUnloaded(model);return s;},loadLast,onlyByHand,noteRefusal,resolveInstance,poll,resumeAfterSleep,hasPollTimer:()=>timer!==null,hasMcpClient:()=>child!==null,logs:()=>logs.slice(),benchmarkReport:()=>readJson(join(directory,'native-benchmark.json'),null),setDefault(id){defaultId=resolveInstance(id).id;emit();return publicState();},hasLive:()=>[...instances.values()].some(i=>i.status==='ready'),hasActiveWork:()=>[...instances.values()].some(i=>i.status==='loading'||(i.status==='ready'&&i.phase&&!['idle','unavailable','unloaded'].includes(i.phase)))||busy(requests().filter(r=>instances.has(r.instanceId))),readyInstances:()=>[...instances.values()].filter(dispatchable),reservedPorts:()=>[...instances.values()].map(i=>i.port),defaultInstanceId:()=>defaultId,close};
 }

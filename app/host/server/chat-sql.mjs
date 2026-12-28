@@ -111,8 +111,8 @@ export function summaryOf(meta, count, last, assistant, work, photoIds, latestFi
   const needsRecovery = Boolean(last?.streaming || last?.interrupted || (last?.error && !last.stopped && !last.usageSource && last.interrupted === undefined) || work || hasWork(meta));
   const boardMessages = assistant ? [{
     ...tailOf(assistant), at: assistant.at, completedAt: assistant.completedAt, durationMs: assistant.durationMs,
-    demo: assistant.demo, example: assistant.example, stopped: assistant.stopped, error: assistant.error?.slice?.(0, 240),
-    content: visible(assistant).slice(0, 240),
+    demo: assistant.demo, example: assistant.example, stopped: assistant.stopped, goalEnd: assistant.goalEnd, error: assistant.error?.slice?.(0, 240),
+    content: visible(assistant).slice(0, 240), appLines: assistant.appLines,
   }] : [];
   // A local notice or unanswered prompt after an assistant reply means that
   // reply is no longer the final message. Tasks must not call it newly finished.

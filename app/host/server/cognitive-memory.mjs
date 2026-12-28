@@ -9,10 +9,14 @@ import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { isDamaged, setAsideRows } from './agent/request-receipts.mjs';
+import { untilWritable } from './atomic-file.mjs';
 
 const VECTOR_DIM = 256;
 const RRF_K = 60;
 const MAX_MEMORIES_PER_SCOPE = 500;
+/** Of one rule in the first message of a chat, so that the others have room: its share, but never less than the first number. */
+const ENTRY = [240, 900];
 const TITLE_LIMIT = 160;
 // Old 'auto' and 'tool' rows predate consent. Keep them available for local review
 // only. They must never compete for model recall, even through lexical search.
@@ -133,7 +137,7 @@ export function cosineInt8(a, b) {
 }
 
 function toFtsQuery(query) {
-  const terms = [...new Set(tokenize(query).map(t => t.replace(/[^a-z0-9_]/gi, '')).filter(t => t.length >= 2))].slice(0, 16);
+  const terms = [...new Set(tokenize(query).filter(t => t.length >= 2))].slice(0, 16);
   if (!terms.length) return '';
   return terms.map(t => `"${t}"*`).join(' OR ');
 }
@@ -197,9 +201,22 @@ export function createCognitiveMemoryStore({ dataDir }) {
   let db = null;
   let stmts = null;
 
-  function ensureDb() {
-    if (db && stmts) return stmts;
+  const ensureDb = () => stmts ?? open();
+  /** Damaged notes, or a damaged search table beside whole ones, would refuse every note for ever: the notes that can still be read go into a new file. */
+  const mending = work => (...args) => {
+    try { return work(...args); } catch (e) { if (!stmts) close(); if (!isDamaged(e) && !/^invalid fts5/.test(e.message)) throw e; }
+    close();
+    const rows = setAsideRows(dbPath, 'memories'), { stmtInsertFts } = open();
+    for (const row of rows) try {
+      db.prepare(`INSERT INTO memories(${Object.keys(row)}) VALUES (${Object.keys(row).map(() => '?')})`).run(...Object.values(row));
+      stmtInsertFts.run(row.id, row.title, row.content, JSON.parse(row.tags_json).join(' '), row.kind);
+    } catch { /* a damaged row */ }
+    return work(...args);
+  };
+
+  function open() {
     mkdirSync(memoryDir, { recursive: true });
+    untilWritable(dbPath);
     db = new DatabaseSync(dbPath);
     db.function('workspace_path_key', normalizeWorkspaceKey);
     db.exec(`
@@ -293,7 +310,7 @@ export function createCognitiveMemoryStore({ dataDir }) {
       db.exec('COMMIT');
       return result;
     } catch (error) {
-      db.exec('ROLLBACK');
+      try { db.exec('ROLLBACK'); } catch { /* SQLite has ended it already, as it does for a damaged file: the first error counts */ }
       throw error;
     }
   }
@@ -486,8 +503,10 @@ export function createCognitiveMemoryStore({ dataDir }) {
     for (const m of merged) {
       const staleTag = m.stale ? ` [Verify: ${m.staleFiles.join(', ')}]` : '';
       const title = m.content.startsWith(m.title) ? '' : m.title + ': ';
-      const entry = `- (${m.kind}) ${title}${m.content.replace(/\s+/g, ' ').trim()}${staleTag}`;
-      if (lines.join('\n').length + entry.length + 1 > maxChars) continue;
+      let entry = `- (${m.kind}) ${title}${m.content.replace(/\s+/g, ' ').trim()}${staleTag}`;
+      const room = Math.min(maxChars - lines.join('\n').length - 1, Math.min(ENTRY[1], Math.max(ENTRY[0], Math.floor((maxChars - lines[0].length) / merged.length) - 1))), rest = ' … [memory_recall gives the whole rule]';
+      if (room < 160 && entry.length > room) continue;
+      if (entry.length > room) entry = entry.slice(0, room - rest.length).toWellFormed() + rest;
       lines.push(entry);
       used.push({ id: m.id, scope: m.scope, source: m.source, updatedAt: m.updatedAt, stale: m.stale });
     }
@@ -520,5 +539,5 @@ export function createCognitiveMemoryStore({ dataDir }) {
     stmts = null;
   }
 
-  return { remember, recall, list, forget, forgetWorkspace, recallForFirstTurn, consolidateTurn, close, dbPath };
+  return { remember: mending(remember), recall: mending(recall), list: mending(list), forget: mending(forget), forgetWorkspace: mending(forgetWorkspace), recallForFirstTurn: mending(recallForFirstTurn), consolidateTurn: mending(consolidateTurn), close, dbPath };
 }

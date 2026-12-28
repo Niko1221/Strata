@@ -10,12 +10,23 @@ export const nowIso = () => new Date().toISOString();
 export const clamp = (n, lo, hi) => Math.min(hi, Math.max(lo, n));
 export const round = (n, d = 1) => Number(n.toFixed(d));
 
+/**
+ * Calls `over` after `ms` of time in which the PC was awake; the answer ends that. A single timer of a quarter of an hour fires as soon as the PC wakes up.
+ * Here a step that comes late, however late, counts once.
+ */
+export function awakeTimeout(over, ms) {
+  const step = Math.min(15_000, ms / 20); let left = ms;
+  const timer = setInterval(() => { left -= step; if (left <= 0) { clearInterval(timer); over(); } }, step); timer.unref?.();
+  return () => clearInterval(timer);
+}
+
 export function json(res, status, body) {
   const payload = JSON.stringify(body);
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
     'content-length': Buffer.byteLength(payload),
     'cache-control': 'no-store',
+    ...(status === 413 ? { connection: 'close' } : {}),   // the rest of the body may still be on its way
   });
   res.end(payload);
 }
@@ -64,11 +75,11 @@ export function badRequest(res) {
   res.end(payload);
 }
 
-export class InvalidJsonError extends Error {}
+export class InvalidJsonError extends Error { status = 400; }
 export class BodyTooLargeError extends Error {
-  constructor(limit) {
-    super('Request body too large');
-    this.limit = limit;
+  constructor(limit, message = 'Request body too large') {
+    super(message);
+    Object.assign(this, { limit, status: 413, code: 'too-big' });
   }
 }
 
@@ -84,16 +95,26 @@ export function inferenceBodyLimit(env = process.env) {
   return DEFAULT_INFERENCE_BODY_MIB * 1024 * 1024;
 }
 
-export async function readBody(req, limit = 4 * 1024 * 1024) {
-  const chunks = [];
-  let size = 0;
+/** How much of a body that is over its limit is still read and thrown away, so that the sender gets the answer instead of a broken connection. */
+const DISCARD_MAX = 64 * 1024 * 1024;
+
+/** The raw bytes of a request body, up to `limit`. A longer one is refused with 413 (error() then closes the connection). */
+export async function readRaw(req, limit = 16 * 1024 * 1024, message = 'That upload is too big.') {
+  let chunks = [], size = 0;
   for await (const chunk of req) {
     size += chunk.length;
-    if (size > limit) throw new BodyTooLargeError(limit);
-    chunks.push(chunk);
+    if (size <= limit) chunks.push(chunk);
+    else if (size > limit + DISCARD_MAX) break;
+    else chunks = [];
   }
-  if (!chunks.length) return {};
-  const raw = Buffer.concat(chunks).toString('utf8');
+  if (size > limit) throw new BodyTooLargeError(limit, message);
+  return Buffer.concat(chunks);
+}
+
+export async function readBody(req, limit = 4 * 1024 * 1024) {
+  const bytes = await readRaw(req, limit, 'This request is too big.');
+  if (!bytes.length) return {};
+  const raw = bytes.toString('utf8');
   try {
     return JSON.parse(raw);
   } catch {
@@ -101,12 +122,13 @@ export async function readBody(req, limit = 4 * 1024 * 1024) {
   }
 }
 
-/** Run a command, returning stdout or '' when it is missing or fails. */
-export async function probe(cmd, args = [], timeout = 4000) {
+/** Run a command, returning stdout or '' when it is missing or fails. `late` is called when it ran out of time: '' says nothing then. */
+export async function probe(cmd, args = [], timeout = 4000, late = () => {}) {
   try {
     const { stdout } = await exec(cmd, args, { timeout, maxBuffer: 4 * 1024 * 1024 });
     return stdout.trim();
-  } catch {
+  } catch (e) {
+    if (e.killed) late();
     return '';
   }
 }
@@ -125,6 +147,20 @@ export async function which(binary, { env = process.env, platform = process.plat
  * event may queue up to this much, then the client is let go: the page reconnects by itself and asks for the state again.
  */
 export const EVENT_BACKLOG_MAX = 4 * 1024 * 1024;
+const overSince = new WeakMap();
+/** A stream that carries chat answers stays over the same limit for `graceMs`. (The catch-up of a long turn may be larger for a moment: that is no reason.) */
+export function stoppedReading(res, graceMs = 5000) {
+  if (res.writableLength <= EVENT_BACKLOG_MAX) overSince.delete(res);
+  else if (!overSince.has(res)) overSince.set(res, Date.now());
+  else return Date.now() - overSince.get(res) > graceMs;
+  return false;
+}
+/** One frame of an agent's chat stream. A window that has stopped reading is let go; the turn goes on, and the page goes on after its last frame or takes the turn over again. */
+export function writeFrame(res, frame, graceMs) {
+  if (res.writableEnded || res.destroyed) return;
+  res.write(`${JSON.stringify(frame)}\n`);   // first: a channel keeps this frame for the page that comes back
+  if (stoppedReading(res, graceMs)) res.destroy();
+}
 /** A skipped monitor update forces a full snapshot on the next writable tick. */
 const REPLACEABLE = new Set(['monitor']);
 
@@ -185,7 +221,7 @@ export class EventHub {
       try {
         if (res.destroyed || res.writableEnded) { this.#clients.delete(res); continue; }
         if (res.writableNeedDrain && REPLACEABLE.has(event)) continue;
-        if (res.writableLength > EVENT_BACKLOG_MAX) { this.#clients.delete(res); res.destroy(); continue; }
+        if (res.carriesChats ? stoppedReading(res) : res.writableLength > EVENT_BACKLOG_MAX) { this.#clients.delete(res); res.destroy(); continue; }
         if (!monitor || last === null) {
           res.write(frame ??= sse(event, payload));
           continue;
@@ -211,16 +247,4 @@ export class EventHub {
   monitorSnapshot(value) {
     return { seq: this.#monitorSeq, value };
   }
-}
-
-/** The raw bytes of a request body (an upload), up to `limit`. */
-export async function readRaw(req, limit = 16 * 1024 * 1024) {
-  const chunks = [];
-  let size = 0;
-  for await (const chunk of req) {
-    size += chunk.length;
-    if (size > limit) throw new Error('That upload is too big.');
-    chunks.push(chunk);
-  }
-  return Buffer.concat(chunks);
 }

@@ -9,9 +9,10 @@
  */
 
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync, realpathSync } from 'node:fs';
+import { statSync, realpathSync } from 'node:fs';
 import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { jsonFile } from './atomic-file.mjs';
 import { externalEnvironment } from './external-env.mjs';
 
 /** A folder no chat may use as its project: the top of a drive, or the system's own folders. */
@@ -31,18 +32,17 @@ export const isInside = (root, target) => {
   return rel === '' || (!!rel && !rel.startsWith('..') && !isAbsolute(rel));
 };
 
-/** The chat -> folder table, kept in one small file. */
+/** The chat -> folder table, kept in one small file. While another program holds the file at the start, every call throws: a chat must not work in the default folder instead of its own. */
 export function createChatFolders({ file }) {
-  let table = {};
-  try { const parsed = JSON.parse(readFileSync(file, 'utf8')); if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) table = parsed; } catch { /* first run */ }
-  const save = () => {
-    try { mkdirSync(dirname(file), { recursive: true }); const tmp = file + '.tmp'; writeFileSync(tmp, JSON.stringify(table, null, 2)); renameSync(tmp, file); } catch { /* kept in memory */ }
-  };
+  const table = jsonFile(file, {
+    empty: () => ({}), valid: v => v !== null && typeof v === 'object' && !Array.isArray(v),
+    held: 'Another program is using the list of chat folders, so Strata does not know where this chat works. Wait a moment, then try again.',
+  });
   const alive = p => { try { return statSync(p).isDirectory(); } catch { return false; } };
   return {
     /** The folder of a chat, or null (none chosen, or it was deleted: then the chat falls back to the default). */
-    get(chatId) { const p = table[chatId]; return typeof p === 'string' && alive(p) ? p : null; },
-    info(chatId) { const p = table[chatId]; return p ? { path: p, name: basename(p) || p, exists: alive(p) } : null; },
+    get(chatId) { const p = table.get()[chatId]; return typeof p === 'string' && alive(p) ? p : null; },
+    info(chatId) { const p = table.get()[chatId]; return p ? { path: p, name: basename(p) || p, exists: alive(p) } : null; },
     set(chatId, dir) {
       const target = resolve(String(dir ?? '').trim());
       if (!String(dir ?? '').trim() || !isAbsolute(target)) throw Object.assign(new Error('Choose a folder first.'), { code: 'folder-missing' });
@@ -50,10 +50,10 @@ export function createChatFolders({ file }) {
       if (!st.isDirectory()) throw Object.assign(new Error("That's a file, not a folder."), { code: 'folder-missing' });
       const why = refusedFolder(target);
       if (why) throw Object.assign(new Error(why), { code: 'folder-refused' });
-      table[chatId] = target; save();
+      table.set({ ...table.get(), [chatId]: target });
       return { path: target, name: basename(target) || target, exists: true };
     },
-    clear(chatId) { delete table[chatId]; save(); },
+    clear(chatId) { const { [chatId]: had, ...rest } = table.get(); if (had !== undefined) table.set(rest); },
   };
 }
 

@@ -70,8 +70,8 @@ const yamlText = value => JSON.stringify(String(value ?? '').replace(/\s+/g, ' '
 const hashedSlug = value => `skill-${createHash('sha256').update(value).digest('hex').slice(0, 16)}`;
 
 /** `SKILL.md` text: the frontmatter the Harness reads, then the instructions. */
-export function skillFileText({ name, title = null, description, body, hidden = false }) {
-  return `---\nname: ${skillSlug(name)}\n${title ? `title: ${yamlText(title)}\n` : ''}description: ${yamlText(description ?? name)}\n${hidden ? 'disable-model-invocation: true\n' : ''}---\n\n${String(body ?? '').trim()}\n`;
+export function skillFileText({ name, title = null, description, body, hidden = false, manualOnly = false, onlyIn = null, notIn = [], alsoIn = [] }) {
+  return `---\nname: ${skillSlug(name)}\n${title ? `title: ${yamlText(title)}\n` : ''}description: ${yamlText(description ?? name)}\n${hidden || manualOnly ? 'disable-model-invocation: true\n' : ''}${hidden ? 'user-invocable: false\n' : ''}${onlyIn ? `metadata:\n  strata-only-in: ${JSON.stringify(onlyIn)}\n${notIn.length ? `  strata-not-in: ${JSON.stringify(JSON.stringify(notIn))}\n` : ''}${alsoIn.length ? `  strata-also-in: ${JSON.stringify(JSON.stringify(alsoIn))}\n` : ''}` : ''}---\n\n${String(body ?? '').trim()}\n`;
 }
 
 /** Name, description and instructions out of a SKILL.md (frontmatter optional). */
@@ -93,7 +93,7 @@ export function parseSkillFile(text) {
     try { if (/^["']/.test(line)) return typeof JSON.parse(line.replace(/^'(.*)'$/, '"$1"')) === 'string' ? JSON.parse(line.replace(/^'(.*)'$/, '"$1"')) : line; } catch { /* plain scalar */ }
     return line;
   };
-  return { name: field('name'), title: field('title'), description: field('description'), body: raw.slice(m[0].length).trim() };
+  return { name: field('name'), title: field('title'), description: field('description'), body: raw.slice(m[0].length).trim(), ...(/^(?:true|yes|on|1)$/i.test(field('disable-model-invocation') ?? '') ? { manualOnly: true } : {}) };
 }
 
 /** Keep the import review identical to the entry a folder scan would show. */
@@ -105,6 +105,7 @@ export function folderSkill(name, text, source = 'workspace') {
     description: parsed.description ?? (source === 'created' ? 'A skill you wrote.' : `Workspace skill loaded from ${name}/SKILL.md`),
     triggers: [label],
     body: parsed.body,
+    ...(parsed.manualOnly ? { manualOnly: true } : {}),   // only the person may start it: /name
   };
 }
 
@@ -166,17 +167,19 @@ export function materializeSkills(root, skills, folders = {}) {
     while (keep.has(unique) || isForeign(root, unique, manifest)) unique = `${slug}-${n++}`;
     keep.add(unique);
     const dir = join(root, unique);
+    try {
     mkdirSync(dir, { recursive: true });
     const triggerList = Array.isArray(s.triggers) ? s.triggers.map(t => String(t ?? '').trim()).filter(Boolean).slice(0, 6) : [];
     const baseDesc = `${s.name}. ${s.description ?? ''}`.trim();
     const extraTriggers = triggerList.filter(t => !baseDesc.toLowerCase().includes(t.toLowerCase()));
     const fullDesc = extraTriggers.length ? `${baseDesc} (Triggers: ${extraTriggers.join(', ')})` : baseDesc;
     const text = skillFileText({ name: unique, title: !naturalSlug || /^skill-[a-f0-9]{16}$/.test(slug) ? s.name : null,
-      description: fullDesc, body: s.body, hidden: s.enabled === false });
+      description: fullDesc, body: s.body, hidden: s.enabled === false, manualOnly: s.manualOnly === true, onlyIn: s.onlyInPath, notIn: s.notInPaths, alsoIn: s.alsoInPaths });
     const file = join(dir, 'SKILL.md');
     // Only a changed skill is rewritten: the agent watches this folder and treats every write as a change to its list.
     let same = false; try { same = readFileSync(file, 'utf8') === text; } catch { /* not there yet */ }
     if (!same) writeFileSync(file, text);
+    } catch (e) { console.warn(`skills · could not write "${unique}"; it keeps its old text:`, e.message); }
     const from = folderOf(s.id);
     if (from) { try { copySkillExtras(from, dir); } catch (e) { console.warn(`skills · could not copy the files of "${unique}":`, e.message); } }
   }
@@ -235,7 +238,7 @@ function isOwned(root, name, manifest) {
 function looksWritten(root, name) {
   try {
     const text = readFileSync(join(root, name, 'SKILL.md'), 'utf8');
-    return text.startsWith(`---\nname: ${name}\n`) && /^---\nname: [^\n]*\n(?:title: "[^\n]*"\n)?description: "[^\n]*"\n(?:disable-model-invocation: true\n)?---\n\n/.test(text);
+    return text.startsWith(`---\nname: ${name}\n`) && /^---\nname: [^\n]*\n(?:title: "[^\n]*"\n)?description: "[^\n]*"\n(?:disable-model-invocation: true\n)?(?:user-invocable: false\n)?(?:metadata:\n  strata-only-in: [^\n]*\n(?:  strata-not-in: [^\n]*\n)?(?:  strata-also-in: [^\n]*\n)?)?---\n\n/.test(text);
   } catch { return false; }
 }
 

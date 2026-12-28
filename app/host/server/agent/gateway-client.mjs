@@ -41,6 +41,7 @@ function postCompact(url, headers, payload, signal) {
       headers: { ...headers, 'content-length': body.byteLength },
     }, res => {
       const status = res.statusCode;
+      if (status === 401) { res.resume(); resolve({ status }); return; }
       gatewayBody('commands/execute', status, () => readJson(res)).then(body => resolve({ status, body }), reject);
     });
     req.once('error', reject);
@@ -50,15 +51,16 @@ function postCompact(url, headers, payload, signal) {
 
 export class GatewayClient {
   #base; #token; #cookie = null; #rpcId = 0; #ws = null; #wsReady = null; #streams = new Map(); #nextStream = 0;
-  #closed = false; #reconnectTimer = null; #onState;
+  #closed = false; #reconnectTimer = null; #onState; #log;
 
   /**
-   * @param {{baseUrl: string, token: string, onState?: (state: 'open'|'closed') => void}} options
+   * @param {{baseUrl: string, token: string, onState?: (state: 'open'|'closed') => void, log?: (text: string) => void}} options
    */
-  constructor({ baseUrl, token, onState = () => {} }) {
+  constructor({ baseUrl, token, onState = () => {}, log = () => {} }) {
     this.#base = baseUrl.replace(/\/+$/, '');
     this.#token = token;
     this.#onState = onState;
+    this.#log = log;
   }
 
   /** Exchange the launch token for the API cookie. */
@@ -70,7 +72,7 @@ export class GatewayClient {
   }
 
   /** One unary call. Resolves with the value, rejects with a GatewayError carrying the gateway's code. */
-  async rpc(method, args = {}, { signal } = {}) {
+  async rpc(method, args = {}, { signal } = {}, renewed = false) {
     if (!this.#cookie) throw new GatewayError('not connected', { code: 'gateway/not-connected' });
     const rpcId = `h${++this.#rpcId}`;
     const url = `${this.#base}/api/${method}`;
@@ -82,8 +84,11 @@ export class GatewayClient {
     } else {
       const res = await fetch(url, { method: 'POST', headers, body: payload, signal });
       status = res.status;
-      body = await gatewayBody(method, status, () => res.json());
+      if (status === 401) await res.body?.cancel(); else body = await gatewayBody(method, status, () => res.json());
     }
+    // The cookie ends after 30 days, and is refused while the clock is behind its issue time. The gateway refuses it before the
+    // handler runs, and the launch token lives as long as the process: renew the cookie and send the call once more.
+    if (status === 401 && !renewed && !this.#closed) { await this.connect({ signal }); return this.rpc(method, args, { signal }, true); }
     const result = body?.result;
     if (!result?.ok) {
       const e = result?.error ?? {};
@@ -175,7 +180,7 @@ export class GatewayClient {
         // Streams are re-opened by a new socket; a dropped socket must not strand a follower.
         clearTimeout(this.#reconnectTimer);
         if (this.#streams.size) this.#reconnectTimer = setTimeout(() => {
-          this.#ensureSocket().catch(() => {
+          this.connect({ signal: AbortSignal.timeout(5000) }).catch(() => {}).then(() => this.#ensureSocket()).catch(() => {
             for (const s of [...this.#streams.values()]) s.onError?.(new GatewayError('the agent socket could not be re-opened', { code: 'gateway/socket' }));
           });
         }, 500);
@@ -197,7 +202,9 @@ export class GatewayClient {
     let m; try { m = JSON.parse(text); } catch { return; }
     const s = this.#streams.get(m.streamId);
     if (!s) return;
-    if (m.type === 'item') s.onItem?.(m.value);
+    // No single event ends the app: only the stream it came in. A follower that first reads missed events gives back a promise.
+    const unread = e => { this.#log(`agent · an event of ${s.endpoint} could not be read: ${e.stack}`); s.onError?.(new GatewayError('an event could not be read')); };
+    if (m.type === 'item') try { s.onItem?.(m.value)?.catch?.(unread); } catch (e) { unread(e); }
     else if (m.type === 'end') { this.#streams.delete(s.streamId); s.onEnd?.(); }
     else if (m.type === 'error') s.onError?.(new GatewayError(m.error?.message ?? 'stream failed', { code: m.error?.code, details: m.error?.details }));
   }

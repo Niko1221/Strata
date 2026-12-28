@@ -131,7 +131,10 @@ export async function callHostTool(name, rawArgs, { apiBase = API_BASE, token = 
       ...(origin ? { origin } : {}),
     }),
     // The host sees the closed connection when the person stops the reply: a step that still waits there is not done.
-    signal: stop ? AbortSignal.any([AbortSignal.timeout(30_000), stop]) : AbortSignal.timeout(30_000),
+    signal: stop ? AbortSignal.any([AbortSignal.timeout(50_000), stop]) : AbortSignal.timeout(50_000),   // the gateway gives up after 60 s; a search answers after about 25 s (project-search.mjs)
+  }).catch(err => {
+    if (err?.name !== 'TimeoutError') throw err;
+    throw new Error(name === 'workspace_search' ? 'The search took too long and was stopped. What it has read is kept, so a second search is faster. You can also use grep.' : 'This took too long, and its result is unknown. Look with memory_list before you try again.');
   });
   const body = await response.json().catch(() => ({}));
   if (!response.ok) {

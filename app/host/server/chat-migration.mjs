@@ -7,6 +7,9 @@ import { dirname, join } from 'node:path';
 import { ChatStoreError, createChatStore, mergeMessageDelta, realIo, syncDirectory, validChatId } from './chat-store.mjs';
 import { createSqlChats, digest, readEnvelope, schema, transaction } from './chat-sql.mjs';
 import { makePrivateDir } from './private-file.mjs';
+import { setAside, untilWritable } from './atomic-file.mjs';
+import { isDamaged } from './agent/request-receipts.mjs';
+import { visible } from './chat-search.mjs';
 
 const guard = 'This Strata profile uses versioned chat storage. Use the supported rollback tool.\n';
 const versionName = /^(.+)\.(rev\d+|rejected-\d+-\d+)\.json$/;
@@ -44,6 +47,7 @@ function freshFile(path) {
 export function lockProfile(home) {
   const path = join(home, 'owner.sqlite');
   try { freshFile(path); } catch (e) { if (e.code !== 'EEXIST') throw e; file(path); }
+  untilWritable(path);
   const owner = new DatabaseSync(path);
   try { owner.exec('BEGIN EXCLUSIVE'); }
   catch (e) {
@@ -56,9 +60,10 @@ export function lockProfile(home) {
   return owner;
 }
 
-function openDatabase(path, fresh = false) {
+export function openDatabase(path, fresh = false) {
   if (fresh) freshFile(path);
   else if (!existsSync(path) || !file(path).size) throw unsafe();
+  untilWritable(path);
   const db = new DatabaseSync(path);
   try {
     if (!fresh && (db.prepare('PRAGMA application_id').get().application_id !== 1398035009 ||
@@ -70,6 +75,60 @@ function openDatabase(path, fresh = false) {
     else db.exec('PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=1000; PRAGMA journal_size_limit=8388608; PRAGMA wal_checkpoint(TRUNCATE);');
     return db;
   } catch (e) { db.close(); throw e; }
+}
+
+/** Row after row by its number, because one damaged page ends every longer read. Such a page takes the numbers of its rows with it. */
+function copyRows(from, to, table) {
+  let read, insert;
+  try { read = from.prepare(`SELECT rowid AS n,* FROM ${table} NOT INDEXED WHERE rowid>? ORDER BY rowid LIMIT 1`); } catch { return; }
+  for (let at = 0, failed = 0; failed < 100_000;) {
+    let found;
+    try { found = read.get(at); } catch { at++; failed++; continue; }
+    if (!found) return;
+    const { n, ...row } = found, values = Object.values(row);
+    (insert ??= to.prepare(`INSERT OR IGNORE INTO ${table} VALUES(${values.map(() => '?')})`)).run(...values);
+    at = Math.max(at + 1, n); failed = 0;
+  }
+}
+const mendedOf = paths => paths.database + '.new';
+/** The new library takes the name. The log of the damaged one must not be played into it. */
+function takeMended(paths) {
+  for (const suffix of ['-wal', '-shm']) rmSync(paths.database + suffix, { force: true });
+  renameSync(mendedOf(paths), paths.database);
+}
+/**
+ * One damaged page would keep some chats, or the whole library, closed for ever. What can still be read goes into a new library, and only when that is
+ * complete the damaged one is set aside. A chat that lost messages keeps the others; one that lost its row gets a name from its first message.
+ * When no chat can be read nothing changes. `old` is closed in any case.
+ */
+export function mendLibrary(paths, old = new DatabaseSync(paths.database)) {
+  let db;
+  try {
+    ensureSpace(paths.home, file(paths.database).size);
+    rmSync(mendedOf(paths), { force: true });
+    db = openDatabase(mendedOf(paths), true);
+    old.exec('PRAGMA writable_schema=ON');   // else a file that was cut off is refused as a whole
+    transaction(db, () => {
+      for (const table of ['chats', 'messages', 'filters', 'versions', 'deleted']) copyRows(old, db, table);
+      const chats = createSqlChats(db);
+      for (const { id } of db.prepare('SELECT id FROM chats UNION SELECT id FROM messages').all()) {
+        try { if (readEnvelope(db, id)) continue; } catch { /* a part of it is gone */ }
+        const row = db.prepare('SELECT rev,saved,meta FROM chats WHERE id=?').get(id), messages = [];
+        for (const { body } of db.prepare('SELECT body FROM messages WHERE id=? ORDER BY seq').all(id)) try { messages.push(JSON.parse(body)); } catch { /* damaged */ }
+        db.prepare('DELETE FROM messages WHERE id=?').run(id);
+        const now = new Date().toISOString();
+        let meta = { title: visible(messages[0]).trim().slice(0, 60), createdAt: messages[0]?.at ?? now, updatedAt: messages.at(-1)?.at ?? now };
+        try { meta = JSON.parse(row.meta); } catch { /* its row is gone */ }
+        chats.write({ meta: { ...meta, id, messages: [] }, from: 0, messages }, (row?.rev ?? 0) + 1, row?.saved ?? now);   // another revision: a page that still has all of it does not save parts over this
+      }
+      db.exec('DELETE FROM filters WHERE id NOT IN (SELECT id FROM chats)');
+      if (!db.prepare('SELECT 1 FROM chats LIMIT 1').get()) throw Object.assign(new Error('No chat can be read.'), { errcode: 11 });
+    });
+  } catch (e) { db?.close(); rmSync(mendedOf(paths), { force: true }); throw e; } finally { old.close(); }
+  db.close();
+  setAside(paths.database, undefined, undefined, undefined, 'part');
+  takeMended(paths);
+  return openDatabase(paths.database);
 }
 
 function capacity(home, bytes) {
@@ -256,6 +315,10 @@ async function exportJson(db, paths, progress) {
 
 export async function activate(paths, target, progress) {
   const pending = join(paths.home, 'copying');
+  if (!existsSync(paths.database) && !existsSync(paths.rollback) && existsSync(mendedOf(paths))) takeMended(paths);   // the app ended between the two names
+  // The marker says which of two places counts. When no copy was under way only one of them is there, so a damaged marker is written again.
+  if (existsSync(paths.mode) && !existsSync(pending) && existsSync(paths.database) !== existsSync(paths.rollback)) try { marker(paths.mode); }
+    catch { untilWritable(paths.mode); file(paths.mode); await publish(paths.mode, existsSync(paths.database) ? 'sqlite' : 'rollback'); }
   let active = marker(paths.mode);
   const stage = marker(pending);
   if (target && !['sqlite', 'rollback'].includes(target)) throw unsafe();
@@ -265,7 +328,10 @@ export async function activate(paths, target, progress) {
   if (!active && stage && (stage !== 'sqlite' || (!existsSync(paths.root) && !existsSync(paths.legacy)))) throw unsafe();
   if (!active && stage && !existsSync(paths.root) && !lstatSync(paths.legacy).isDirectory()) throw unsafe();
   if (existsSync(paths.legacy) && !lstatSync(paths.legacy).isDirectory()) {
-    if (file(paths.legacy).size !== guard.length || readFileSync(paths.legacy, 'utf8') !== guard) throw unsafe();
+    if (file(paths.legacy).size !== guard.length || readFileSync(paths.legacy, 'utf8') !== guard) {
+      if (!active || stage) throw unsafe();
+      await publish(paths.legacy, guard, join(paths.home, 'guard.new'));
+    }
   } else if (active || existsSync(paths.root) && existsSync(paths.legacy)) throw unsafe();
 
   if (stage) {
@@ -327,7 +393,8 @@ export async function activate(paths, target, progress) {
   }
 
   if (active === 'rollback') return { legacy: createChatStore({ dir: paths.rollback }) };
-  const db = openDatabase(paths.database);
+  let db;
+  try { db = openDatabase(paths.database); } catch (e) { if (!isDamaged(e)) throw e; db = mendLibrary(paths); }
   return { db, sql: createSqlChats(db) };
 }
 

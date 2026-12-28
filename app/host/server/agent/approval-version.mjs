@@ -1,5 +1,6 @@
 import { lstatSync, realpathSync } from 'node:fs';
-import { isAbsolute, relative, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
+import { mayLook } from './closed-places.mjs';
 
 /** Bind a native file edit to its workspace and the file the user saw. Never
  * read the file or follow a link outside the workspace to make a preview. */
@@ -16,8 +17,18 @@ export function approvalVersion(root, tool) {
     const file = tool.args?.file_path ?? tool.args?.path ?? tool.args?.filePath;
     if (typeof file !== 'string' || !file) return null;
     const target = resolve(root, file);
-    const path = relative(root, target);
-    if (!path || isAbsolute(path) || path === '..' || path.startsWith('..' + sep)) return null;
+    let path = relative(root, target);
+    if (isAbsolute(path) || path === '..' || path.startsWith('..' + sep)) {
+      path = '';
+      if (!mayLook(target, [realpathSync.native(root)])) return null;   // not before the yes
+      // One folder can have two names on Windows (ADMINI~1, a link and its real path), on either side. Find it above the file by
+      // its identity, never by following a link below it.
+      for (let up = dirname(target); directory.ino && up !== dirname(up); up = dirname(up)) {
+        const stat = lstatSync(up, { bigint: true, throwIfNoEntry: false });
+        if (stat?.isDirectory() && stat.dev === directory.dev && stat.ino === directory.ino) { path = relative(up, target); break; }
+      }
+    }
+    if (!path) return null;
     const parts = path.split(sep);
     let cursor = base;
     for (const [i, part] of parts.entries()) {

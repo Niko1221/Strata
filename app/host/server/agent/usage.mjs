@@ -9,7 +9,7 @@ function reading(usage) {
   const read = tokens(usage.cacheReadTokens), write = tokens(usage.cacheWriteTokens);
   const input = promptTokensOf({ inputTokens: usage.inputTokens, cacheReadTokens: read, cacheWriteTokens: write });
   const output = usage.outputTokens;
-  if (!count(input + output)) return null;
+  if (!count(input + output) || input + output === 0) return null;
   return { input, output, read, write, readKnown: count(usage.cacheReadTokens), writeKnown: count(usage.cacheWriteTokens) };
 }
 

@@ -5,8 +5,11 @@
  */
 import { randomUUID } from 'node:crypto';
 import { lastLine } from './task-report.mjs';
+import { awakeTimeout } from './util.mjs';
 const frequencies = ['hourly', 'daily', 'weekdays', 'weekly'];
 export const TASK_MODES = ['plan', 'manual', 'bypass'];
+/** The time one run has in all. strata-hold.mjs offers a task no longer wait than fits into it. */
+export const TASK_LIMIT_MS = 15 * 60_000;
 export function validateTask(input) {
   const title = typeof input.title === 'string' ? input.title.trim() : '';
   const prompt = typeof input.prompt === 'string' ? input.prompt.trim() : '';
@@ -55,7 +58,7 @@ export function nextRun(task, after = Date.now()) {
 function emptyResult() {
   return {
     resultRunAt: null, finishedAt: null, output: '', demo: false, error: null, attention: null,
-    lastLine: null, files: [], modelLabel: null, lastMode: null, ackedAt: null,
+    lastLine: null, files: [], modelLabel: null, lastMode: null, ackedAt: null, stoppedCommands: [],
   };
 }
 
@@ -63,13 +66,17 @@ function recordEvidence(task, result) {
   if (!result) return;
   task.resultRunAt = task.lastRunAt;
   task.files = Array.isArray(result.files) ? result.files.slice(0, 30) : [];
+  task.stoppedCommands = Array.isArray(result.stoppedCommands) ? result.stoppedCommands.slice(0, 10).map(String) : [];
   // Only keep the runner's display name, never a path, URL or the current sidebar model.
   const model = typeof result.modelLabel === 'string' ? result.modelLabel.trim() : '';
   task.modelLabel = model && !/[\\/\r\n]/.test(model) ? model.slice(0, 160) : null;
   if (TASK_MODES.includes(result.mode)) task.lastMode = result.mode;
 }
 
-export function createTaskService({ read, write, run, notify = () => {}, now = Date.now, timeoutMs = 15 * 60_000 }) {
+/** What the pages are told when a run has ended. */
+const notice = ({ id, title, status, attention, error, stoppedCommands }) => ({ id, title, status, attention, error, stoppedCommands });
+
+export function createTaskService({ read, write, run, notify = () => {}, now = Date.now, timeoutMs = TASK_LIMIT_MS }) {
   let records = read().map(t => ({
     ...t,
     // A restart gives us no finish time. A legacy running record may still
@@ -122,8 +129,7 @@ export function createTaskService({ read, write, run, notify = () => {}, now = D
     const controller = new AbortController();
     controllers.set(id, controller);
     save();
-    const timeout = setTimeout(() => controller.abort('timeout'), timeoutMs);
-    timeout.unref?.();
+    const endTimeout = awakeTimeout(() => controller.abort('timeout'), timeoutMs);
     try {
       const result = await run(t, controller.signal);
       recordEvidence(t, result);
@@ -135,6 +141,8 @@ export function createTaskService({ read, write, run, notify = () => {}, now = D
       t.status = 'done';
     } catch (e) {
       recordEvidence(t, e?.taskEvidence);
+      const kept = String(e?.taskEvidence?.text ?? '').trim();
+      if (kept) { t.output = kept.slice(0, 100000); t.lastLine = lastLine(t.output); }
       if (controller.signal.reason === 'timeout') {
         t.status = 'error';
         t.error = 'The task reached its time limit.';
@@ -150,10 +158,10 @@ export function createTaskService({ read, write, run, notify = () => {}, now = D
       }
     } finally {
       t.finishedAt = new Date(now()).toISOString();
-      clearTimeout(timeout);
+      endTimeout();
       controllers.delete(id);
       save();
-      try { notify(t); } catch { /* a notification is a courtesy */ }
+      try { notify(notice(t)); } catch { /* a notification is a courtesy */ }
     }
   }
   function remove(id) {
@@ -163,6 +171,12 @@ export function createTaskService({ read, write, run, notify = () => {}, now = D
     save();
     return { removed: id };
   }
-  function tick() { for (const t of records) if (t.enabled && !t.archived && t.status !== 'running' && t.nextRunAt && Date.parse(t.nextRunAt) <= now()) void execute(t.id); }
+  /** One scheduled run at a time: tasks that are due together share one engine and would run each other into their time limit. */
+  function tick() {
+    if (controllers.size) return;
+    const due = records.filter(t => t.enabled && !t.archived && t.status !== 'running' && t.nextRunAt && Date.parse(t.nextRunAt) <= now());
+    due.sort((a, b) => Date.parse(a.nextRunAt) - Date.parse(b.nextRunAt));
+    if (due[0]) void execute(due[0].id);
+  }
   return { list, put, remove, execute, tick, stop: id => controllers.get(id)?.abort(), close: () => controllers.forEach(c => c.abort('closed')) };
 }

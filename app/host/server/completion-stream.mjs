@@ -3,10 +3,10 @@ import { cancelOnAbort } from './stream-abort.mjs';
 export const interrupted = (message = 'The response ended early. Partial output is preserved.') =>
   Object.assign(new Error(message), { interrupted: true });
 
+/** 'length': the reply is cut at its limit. That is an end, not a fault: status.mjs says it and how to go on. */
 export function checkFinish(reason) {
-  if (['stop', 'end_turn', 'stop_sequence'].includes(reason)) return;
-  if (['length', 'max_tokens', 'model_context_window_exceeded'].includes(reason))
-    throw interrupted('The model reached its token limit. Partial output is preserved.');
+  if (['stop', 'end_turn', 'stop_sequence'].includes(reason)) return 'stop';
+  if (['length', 'max_tokens', 'model_length', 'model_context_window_exceeded'].includes(reason)) return 'length';
   if (['aborted', 'cancelled', 'canceled', 'stopped'].includes(reason))
     throw Object.assign(interrupted('Request cancelled. Partial output is preserved.'), { cancelled: true });
   throw interrupted('The response ended early. Partial output is preserved.');
@@ -16,12 +16,12 @@ const invalid = () => interrupted('The model sent an invalid stream event. Parti
 const record = value => value && typeof value === 'object' && !Array.isArray(value);
 
 /** Consume SSE data until the protocol terminator, even when the HTTP connection
- * stays open. Some local engines send one JSON event per line without blank lines. */
+ * stays open. Answers how the reply ended: 'stop' or 'length'. Some local engines send one JSON event per line without blank lines. */
 export async function readCompletion(body, signal, consume, { chat = true, lost = () => interrupted() } = {}) {
   const reader = body.getReader();
   const off = cancelOnAbort(reader, signal);
   const decoder = new TextDecoder('utf-8', { fatal: true });
-  let buffer = '', event = '', finished = false, terminal = false, trailerTimer;
+  let buffer = '', event = '', finished = false, terminal = false, trailerTimer, end_ = 'stop';
   function dispatch() {
     signal?.throwIfAborted();
     if (!event) return;
@@ -33,7 +33,7 @@ export async function readCompletion(body, signal, consume, { chat = true, lost 
     if (!record(data) || (finished && data.choices?.length)) throw invalid();
     const reason = consume(data);
     if (reason != null) {
-      checkFinish(reason);
+      if (checkFinish(reason) === 'length') end_ = 'length';
       finished = true;
       // A verified stop can precede a separate usage trailer and [DONE].
       // Bound only this optional tail, never the wait for model output.
@@ -67,6 +67,7 @@ export async function readCompletion(body, signal, consume, { chat = true, lost 
     }
     signal?.throwIfAborted();
     if (!terminal && !finished) throw lost();
+    return end_;
   } finally {
     clearTimeout(trailerTimer);
     off();
@@ -130,8 +131,10 @@ export function chatOutput(emit, inline) {
       if (text) content(text);
       return choice.finish_reason;
     },
-    finish(toolResult = false) {
+    /** `cut`: the limit came first, perhaps while the model still thought. */
+    finish(toolResult = false, cut = false) {
       if (pending) output(mode === 'thinking' ? 'reasoning' : 'delta', pending);
+      if (cut) return;
       if (mode === 'thinking' || (!answered && !toolResult))
         throw interrupted('The model returned no final answer. Partial output is preserved.');
     },

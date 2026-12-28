@@ -109,7 +109,7 @@ export const SNAPSHOT_EXPRESSION = `(() => {
       if (el.value) item.value = clean(el.value, 100);
       if ('placeholder' in el && el.placeholder) item.placeholder = clean(el.placeholder, 80);
     }
-    if (el.disabled || el.getAttribute('aria-disabled') === 'true') item.disabled = true;
+    if (el.matches(':disabled') || el.getAttribute('aria-disabled') === 'true') item.disabled = true;
     for (const attr of ['checked', 'expanded', 'selected', 'pressed']) {
       const value = el.getAttribute('aria-' + attr);
       if (value === 'true' || value === 'false') item[attr] = value === 'true';
@@ -153,11 +153,38 @@ export function resolveRefExpression(ref) {
     return {
       ref: '${cleanRef}',
       tag: el.tagName.toLowerCase(),
-      type: el.getAttribute('type') || '',
+      type: (el.getAttribute('type') || '').toLowerCase(),
       label,
       rect: { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) },
       center: { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) },
     };
+  })()`;
+}
+
+/** The start of a script that changes a field: `el` with the focus, or an answer when the page drew it again or holds it locked. A page may unlock a field when it gets the focus.
+ *  `again`: script for the field that may stand in for one that was drawn again. */
+export const fieldStart = (ref, again = 'null') => `const el = document.querySelector('[data-strata-ref="${ref}"]') ?? ${again};
+    if (!el) return { gone: true };
+    if ('value' in el) el.focus();
+    if (el.matches(':disabled') || el.readOnly) return { locked: true, value: el.value.slice(0, 100) };`;
+/** Fields that take no typed letters, each with an example of what they take. Their value is set as a whole. */
+export const VALUE_FIELDS = Object.freeze({ date: '2026-12-31', time: '08:30', 'datetime-local': '2026-12-31T08:30', month: '2026-12', week: '2026-W05', color: '#00ff00', range: '40', number: '12.5' });
+/** Set such a field and tell the page. A value the field refuses is not left there: the browser would keep an empty field, black, or the nearest number. */
+export function setValueExpression(ref, value) {
+  return `(() => {
+    ${fieldStart(ref)}
+    const want = ${JSON.stringify(value)}, old = el.value, set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+    set.call(el, want);
+    const now = el.value, done = el.type === 'range' ? want !== '' && Number(now) === Number(want)
+      : el.type === 'color' ? now !== '#000000' || /^(#000(000)?|black)$/i.test(want) : now !== '' || want === '';
+    if (!done) {
+      const [min, max] = el.type === 'range' ? [el.min || '0', el.max || '100'] : [el.min, el.max];
+      const like = [${JSON.stringify(VALUE_FIELDS)}[el.type], old, min, max, '0'].find(v => { set.call(el, v); return v && el.value === v && el.validity.valid; });   // an example this very field takes
+      set.call(el, old);
+      return { done, value: old, like, limits: (min ? ', not under ' + min : '') + (max ? ', not over ' + max : '') + (el.step && el.step !== 'any' ? ', in steps of ' + el.step : '') };
+    }
+    for (const name of ['input', 'change']) el.dispatchEvent(new Event(name, { bubbles: true }));
+    return { done, complaint: el.validationMessage };
   })()`;
 }
 

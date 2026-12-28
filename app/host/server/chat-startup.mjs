@@ -32,6 +32,7 @@ export function libraryStartup(server, { port, host, packaged }) {
     const done = Math.min(total,Number(status.done) || 0);
     const heading = failure ? 'Couldn’t open your chat library' : 'Preparing your chats';
     const detail = failure === 'disk-full' ? 'Free some space on this drive, then try again.' :
+      failure === 'EBUSY' ? 'Another program is using the file with your chats. Close it or wait a moment, then try again.' :
       failure === 'permission' ? 'Check that Strata can write to your data folder, then try again.' :
       failure ? 'Keep your data folder intact. Check the Strata log before trying again.' :
       total ? done + ' of ' + total + ' conversations checked' : 'Checking saved conversations…';

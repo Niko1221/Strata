@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { mkdirSync } from 'node:fs';
 import { makePrivateDir } from './private-file.mjs';
 import { ChatStoreError, validChatId } from './chat-store.mjs';
+import { tell } from './atomic-file.mjs';
 
 export function libraryPaths(dir) {
   const home = join(dir, 'history');
@@ -37,8 +38,16 @@ export async function openChatStore({ dir, privateDir = makePrivateDir, onSaved,
   worker.on('exit', () => {
     if (!closed || calls.size) fail(new ChatStoreError('The chat storage worker stopped.', 503, 'storage-stopped'));
   });
-  worker.on('message', ({ serial, value, update, retained, error, status }) => {
+  function fill(info) {
+    index.clear(); conflicts.clear();
+    for (const entry of info.chats) index.set(entry.id, entry);
+    for (const id of info.conflicts) conflicts.add(id);
+    for (const id of info.deleted) deleted.add(id.toLowerCase());
+  }
+  worker.on('message', ({ serial, value, update, retained, error, status, notice, info }) => {
     if (status) { progress?.(status); return; }
+    if (notice) { tell(notice); return; }
+    if (info) { fill(info); return; }   // the library was damaged and is a new one
     const call = calls.get(serial);
     if (!call) return;
     calls.delete(serial);
@@ -83,11 +92,9 @@ export async function openChatStore({ dir, privateDir = makePrivateDir, onSaved,
   let info;
   try { info = await run('open'); }
   catch (error) { await worker.terminate(); throw error; }
-  for (const entry of info.chats) index.set(entry.id, entry);
+  fill(info);
   for (const id of info.damaged) damaged.add(id);
   for (const id of info.newer) newer.add(id);
-  for (const id of info.conflicts) conflicts.add(id);
-  for (const id of info.deleted) deleted.add(id.toLowerCase());
   const incremental = info.incremental;
   const save = (id, text, options = {}) => run('save', id, text, options);
   return {

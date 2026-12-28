@@ -20,14 +20,14 @@ export function cardLine(card) {
  * @param {{text:string, cards:Array}} run
  * @returns {{text:string, attention:string|null, demo:boolean}}
  */
-export function taskReport({ text, cards }) {
+export function taskReport({ text, cards, couldAsk = true }) {
   const done = cards.filter(c => ['done', 'error', 'denied'].includes(c.state) && !c.superseded);
   const refused = cards.filter(c => c.state === 'denied');
   const lines = done.map(cardLine);
   const answer = String(text ?? '').trim();
   let out = answer || (cards.length ? 'The task ran.' : 'The task ran and had nothing to report.');
   if (lines.length) out += `\n\n---\n\n**What it did**\n\n${lines.join('\n')}`;
-  const attention = refused.length
+  const attention = refused.length && couldAsk
     ? `This task needed a yes, which nobody could give while it ran by itself: ${refused.map(c => clip(c.effect || c.name, 100)).join('; ')}.`
     : null;
   if (attention) out += `\n\n> ${attention}`;
