@@ -29,6 +29,7 @@ public:
         std::shared_ptr<const Index> index;
         std::shared_ptr<const uint8_t[]> data;
         size_t size = 0, metadata = 0;
+        bool mapped = false; // data is a file mapping, not RAM owned by the cache
         explicit operator bool() const { return bool(data); }
     };
 
@@ -144,7 +145,7 @@ public:
                 auto mapped = it->backing.map(value.size);
                 if (!mapped) return {};
                 entries_.splice(entries_.begin(), entries_, it);
-                return {value.index, std::move(mapped), value.size};
+                return {value.index, std::move(mapped), value.size, 0, true};
             }
             if (!it->backing.load || !it->backing.load(data.get(), value.size)) {
                 erase(key);

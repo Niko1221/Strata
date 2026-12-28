@@ -26,6 +26,23 @@ struct SessionImage {
     size_t prefix() const { return metadata ? metadata + 32 : 0; }
 };
 
+// Hand a finished part of a file mapping back to the system. Without it, a multi-GiB snapshot
+// counts as used physical RAM until the whole file is unmapped.
+inline void settle_mapping(const uint8_t* data, size_t bytes, bool written) {
+    if (!bytes) return;
+#ifdef _WIN32
+    auto* p = const_cast<uint8_t*>(data);
+    if (written) FlushViewOfFile(p, bytes);
+    VirtualUnlock(p, bytes); // pages that are not locked leave the working set
+#else
+    const uintptr_t page = uintptr_t(::sysconf(_SC_PAGESIZE));
+    const uintptr_t begin = reinterpret_cast<uintptr_t>(data) & ~(page - 1);
+    const size_t length = reinterpret_cast<uintptr_t>(data) + bytes - begin;
+    if (written) ::msync(reinterpret_cast<void*>(begin), length, MS_SYNC);
+    ::madvise(reinterpret_cast<void*>(begin), length, MADV_DONTNEED);
+#endif
+}
+
 struct SessionImageProvider {
     static constexpr uint64_t format_id = 22; // 21 used a byte-wise checksum
     using Image = SessionImage;
@@ -106,7 +123,8 @@ struct SessionImageProvider {
     static uint64_t encoded_bytes(const SessionImage& c) {
         return c.prefix() + (6 + c.layout.size()) * sizeof(uint64_t) + uint64_t(c.ids.size()) * 4 + c.payload_len;
     }
-    static uint64_t checksum(const uint8_t* p, size_t n) {
+    static uint64_t checksum(const uint8_t* p, size_t n, bool mapped = false) {
+        constexpr size_t part = size_t(64) << 20;
         // Four independent lanes of 64-bit words: a multi-GiB payload is checked on every save and restore.
         constexpr uint64_t prime = 0x9E3779B185EBCA87ull;
         uint64_t lane[4] = {prime, ~prime, prime ^ n, n};
@@ -115,7 +133,9 @@ struct SessionImageProvider {
             uint64_t word[4];
             std::memcpy(word, p + i, 32);
             for (int k = 0; k < 4; ++k) lane[k] = std::rotl((lane[k] ^ word[k]) * prime, 29);
+            if (mapped && (i + 32) % part == 0) settle_mapping(p + i + 32 - part, part, false);
         }
+        if (mapped) settle_mapping(p + n / part * part, n % part, false);
         uint64_t sum = 14695981039346656037ull;
         for (uint64_t v : lane) sum = std::rotl((sum ^ v) * prime, 31);
         for (; i < n; ++i) sum = (sum ^ p[i]) * 1099511628211ull;
@@ -179,7 +199,7 @@ struct SessionImageProvider {
         for (auto word : *layout) put_pod(out, word);
         put_pod(out, uint64_t(c.ids.size()));
         put_pod(out, c.payload_len);
-        put_pod(out, checksum(payload, c.payload_len));
+        put_pod(out, checksum(payload, c.payload_len, bool(options.capture)));
         if (!c.ids.empty()) out.write(reinterpret_cast<const char*>(c.ids.data()), c.ids.size() * 4);
         if (!options.capture && c.payload_len) out.write(reinterpret_cast<const char*>(c.payload.get()), c.payload_len);
         out.close();
@@ -235,7 +255,7 @@ struct SessionImageProvider {
         } else
         if (!data || !in.read(reinterpret_cast<char*>(limits.dst), limits.bytes) || in.peek() != EOF)
             data = nullptr;
-        if (!data || checksum(data, limits.bytes) != sum) {
+        if (!data || checksum(data, limits.bytes, limits.mapped) != sum) {
             error = "invalid session snapshot payload";
             if (status) status->error = SessionError::invalid;
             return false;
