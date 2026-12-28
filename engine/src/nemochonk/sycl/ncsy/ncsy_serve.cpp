@@ -136,6 +136,16 @@ bool pipe_pp_enabled() {
     return on;
 }
 
+// Wall-clock ms budget per pipelined prefill slice when DECODE slots are parked (NCSY_PIPE_SLICE_MS, default 4000; 0 = unlimited).
+double pipe_slice_ms() {
+    static const double ms = []() {
+        const char* v = std::getenv("NCSY_PIPE_SLICE_MS");
+        if (!v) return 4000.0;
+        return std::max(0.0, std::atof(v));
+    }();
+    return ms;
+}
+
 int choose_pipe_chunk(int rem, int max_ch) {
     static const int env_ch = []() {
         const char* v = std::getenv("NCSY_PIPE_CHUNK");
@@ -1031,6 +1041,7 @@ int run_serve_multi(Engine& e0, Engine* e1, const ServeOpts& so, int num_slots) 
         std::vector<int> live;
         std::vector<SlotCkpt> ckpts;
         uint64_t last_used = 0;
+        uint64_t admitted_seq = 0;
 
         long long rid = -1;
         int max_new = 0;
@@ -1066,6 +1077,7 @@ int run_serve_multi(Engine& e0, Engine* e1, const ServeOpts& so, int num_slots) 
     }
 
     uint64_t tick = 0;
+    uint64_t admit_seq = 0;
     const int ckpt_cap_per_slot = std::max(2, std::min(so.max_ckpts, 4));
 
     auto prune_slot = [&](ServeSlot& sl) {
@@ -1269,6 +1281,7 @@ int run_serve_multi(Engine& e0, Engine* e1, const ServeOpts& so, int num_slots) 
 
                 ServeSlot& sl = slots[static_cast<size_t>(pick_s)];
                 sl.rid = rid;
+                sl.admitted_seq = ++admit_seq;
                 sl.max_new = max_new;
                 sl.temp = temp;
                 sl.top_p = top_p;
@@ -1304,26 +1317,50 @@ int run_serve_multi(Engine& e0, Engine* e1, const ServeOpts& so, int num_slots) 
                 std::fflush(stdout);
             }
 
-            // 3. Advance prefill for one PREFILL slot (pipelined across both GPUs when no decode slots are active & NCSY_PIPE_PP=1,
-            //    or one chunk per tick so active decode slots stay responsive)
+            // 3. Advance prefill for the earliest-arriving (FIFO) PREFILL slot:
+            //    - With NCSY_PIPE_PP=1 (dual-GPU): prefill has priority and runs pipelined across both GPUs.
+            //      If DECODE slots are parked in VRAM and a prompt exceeds NCSY_PIPE_SLICE_MS (default 4s),
+            //      yield briefly to a batched DECODE slice (up to 1s) so streaming clients never time out.
+            //    - Default (NCSY_PIPE_PP=0): one chunk per tick interleaved with active DECODE slots.
             bool any_decode = false;
             for (const auto& s : slots) {
                 if (s.state == ServeSlot::DECODE) { any_decode = true; break; }
             }
-            for (auto& sl : slots) {
-                if (sl.state != ServeSlot::PREFILL) continue;
+            int pick_pf = -1;
+            for (size_t i = 0; i < slots.size(); ++i) {
+                if (slots[i].state != ServeSlot::PREFILL) continue;
+                if (pick_pf < 0 || slots[i].admitted_seq < slots[static_cast<size_t>(pick_pf)].admitted_seq) {
+                    pick_pf = static_cast<int>(i);
+                }
+            }
+            const double slice_ms = pipe_slice_ms();
+            bool did_prefill = false;
+            bool slice_expired = false;
+            if (pick_pf >= 0) {
+                ServeSlot& sl = slots[static_cast<size_t>(pick_pf)];
+                did_prefill = true;
                 const int n = static_cast<int>(sl.prompt_ids.size());
                 bool last = false;
                 double ms = 0.0;
                 e0.bind_slot(sl.idx);
                 if (e1) e1->bind_slot(sl.idx);
 
-                if (e1 && pipe_pp && !any_decode && (n - sl.pp_done) > 256) {
+                if (e1 && pipe_pp && (n - sl.pp_done) > 256) {
+                    const double burst_t0 = now_s();
+                    int prod_chunks = 0;
                     prefill_dual_pipelined(
                         e0, *e1, h_stage, sl.prompt_ids, n, sl.pp_done, sl.next_cp, so.prefix_cache,
                         [&]() {
-                            std::lock_guard<std::mutex> lk(mq.mu);
-                            return mq.quit || mq.stop_all || mq.stop_rids.count(sl.rid) != 0;
+                            {
+                                std::lock_guard<std::mutex> lk(mq.mu);
+                                if (mq.quit || mq.stop_all || mq.stop_rids.count(sl.rid) != 0) return true;
+                            }
+                            if (any_decode && slice_ms > 0.0 && prod_chunks > 0 && (now_s() - burst_t0) * 1000.0 >= slice_ms) {
+                                slice_expired = true;
+                                return true;
+                            }
+                            ++prod_chunks;
+                            return false;
                         },
                         [&](int done_after) {
                             auto ck = std::make_unique<Ckpt>();
@@ -1433,21 +1470,29 @@ int run_serve_multi(Engine& e0, Engine* e1, const ServeOpts& so, int num_slots) 
                         }
                     }
                 }
-                break;  // one prefill chunk per tick so active decode slots stay responsive
             }
+            // With NCSY_PIPE_PP=1, loop back to handle STOP / admit newly arrived GENs / drain any remaining PREFILLs
+            // before resuming batched DECODE — unless the PP time slice expired while DECODE slots are parked.
+            if (pipe_pp && did_prefill && !slice_expired) continue;
 
-            // 4. Batched decode step for ALL active DECODE slots together!
-            int dec_slots[Engine::kMaxParallel];
-            int32_t dec_toks[Engine::kMaxParallel];
-            int B = 0;
-            for (auto& sl : slots) {
-                if (sl.state != ServeSlot::DECODE) continue;
-                dec_slots[B] = sl.idx;
-                dec_toks[B] = sl.next_tok;
-                sl.live.push_back(sl.next_tok);
-                ++B;
-            }
-            if (B > 0) {
+            // 4. Batched decode step(s) for ALL active DECODE slots together!
+            //    When yielding from a long prefill slice, give parked DECODE slots slice_ms / num_slots
+            //    (equal slot-time fairness: 1 PP slot vs batched DECODE slots) so streaming clients stay alive
+            //    and short parked decodes can finish and free their slots.
+            const double dec_t0 = now_s();
+            const double dec_budget_ms = slice_expired ? (slice_ms / static_cast<double>(std::max(1, num_slots))) : 0.0;
+            for (;;) {
+                int dec_slots[Engine::kMaxParallel];
+                int32_t dec_toks[Engine::kMaxParallel];
+                int B = 0;
+                for (auto& sl : slots) {
+                    if (sl.state != ServeSlot::DECODE) continue;
+                    dec_slots[B] = sl.idx;
+                    dec_toks[B] = sl.next_tok;
+                    sl.live.push_back(sl.next_tok);
+                    ++B;
+                }
+                if (B == 0) break;
                 if (e1) {
                     e0.forward_stage0_multi(dec_slots, dec_toks, B, h_stage.data());
                     e1->forward_stage1_multi(dec_slots, h_stage.data(), B);
@@ -1477,6 +1522,13 @@ int run_serve_multi(Engine& e0, Engine* e1, const ServeOpts& so, int num_slots) 
                     }
                 }
                 std::fflush(stdout);
+                if (!slice_expired || (now_s() - dec_t0) * 1000.0 >= dec_budget_ms) break;
+                bool has_ctrl = false;
+                {
+                    std::lock_guard<std::mutex> lk(mq.mu);
+                    has_ctrl = mq.quit || mq.stop_all || !mq.stop_rids.empty();
+                }
+                if (has_ctrl) break;
             }
         }
     } catch (const std::exception& ex) {
