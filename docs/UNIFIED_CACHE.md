@@ -7,7 +7,10 @@ TobbyTravel's swap accounting (`eed02329c`) and erkineren's picture test
 conversation. The physical free-memory probe already sees that allocation.
 
 The SSD tier uses beforetheflood's `SnapshotStore` and `BackgroundWriter`
-(`2df70e0af`). Only SnapshotStore owns files, reservations and disk eviction.
+from [077430013](https://github.com/beforetheflood/Strata/tree/07743001307ec021e43b927310152822e3ca62a5).
+The local version keeps the namespace and budget helpers in `spill_common.hpp`
+and uses `contains_serial()` to check an entry without copying its index.
+Only SnapshotStore owns files, reservations and disk eviction.
 UCE encodes opaque payloads and descriptor words in `session_snapshots.hpp`. Qwen keeps its existing cache implementation.
 
 ## API
@@ -219,6 +222,10 @@ hits and MTP wraparound against the original RAM path on hardware.
 Configure the engine with `-DSTRATA_BUILD_CONVERSATION_TESTS=ON`.
 Build and run `unified_cache_test`, `snapshot_provider_test`, `conversation_cache_test`,
 `conversation_cache_publication_test` and `conversation_spill_test`.
+To check direct SSD capture and mapped restore alone, run
+`ctest --test-dir <build> -R '^direct_sessions$' --output-on-failure`.
+This runs the same CPU cases as `unified_cache_test`, including a simulated
+217,000-token session with a 5 MiB payload and a 4 MiB RAM cache.
 On a CUDA host run the Glimmer unit suite including `test_conversation_cache`.
 It compares greedy output for RAM and forced SSD reloads against uninterrupted
 generation and exercises image prompts, wrapped rings and constrained RAM.

@@ -147,6 +147,7 @@ static void managed_sessions(const fs::path& root) {
     }
 }
 
+
 static void direct_sessions(const fs::path& root) {
     using namespace strata::core;
     using Sessions = UnifiedSessionCache<int, int>;
@@ -170,6 +171,22 @@ static void direct_sessions(const fs::path& root) {
         CHECK(std::all_of(src, src + bytes, [&](auto x) { return x == v.state; }));
         ids = *v.ids;
     };
+    // RFC #11744: switch away from a 217K-token chat and restore it from
+    // SSD. Scale the payload down to 5 MiB against a 4 MiB RAM limit.
+    {
+        SessionCacheOptions small_ram{4, (root / "long-chat").string(), 24, 0};
+        free_bytes = 32 << 20;
+        bytes = 5 << 20;
+        Sessions sessions(small_ram, {1, 2}, cb, 1024, probe);
+        ids.assign(217000, 1);
+        CHECK(sessions.put(live()) && sessions.resident() < bytes);
+        ids.assign(1025, 2);
+        CHECK(sessions.get(1, live()));
+        CHECK(ids == Sessions::Tokens(217000, 1));
+        CHECK(sessions.get(2, live()));
+        CHECK(ids == Sessions::Tokens(1025, 2));
+        sessions.clear();
+    }
     for (bytes = 512 << 10; bytes <= (2 << 20); bytes *= 4) {
         free_bytes = bytes < (1 << 20) ? 16384 : 4 << 20;
         Sessions sessions(options, {1, 2}, cb, 1024, probe);
@@ -397,7 +414,15 @@ static void registered_types(const fs::path& root) {
     }
 }
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc > 1 && (argc != 2 || std::string(argv[1]) != "--direct-sessions")) return 2;
+    auto root = fs::temp_directory_path() / ("unified-test-" + std::to_string(std::random_device{}()));
+    CHECK(fs::create_directory(root));
+    if (argc == 2) {
+        direct_sessions(root);
+        fs::remove_all(root);
+        return 0;
+    }
     session_policy();
     Store::Handle held;
     {
@@ -419,8 +444,6 @@ int main() {
     // The writer shares the RAM allocation. SnapshotStore alone decides
     // what fits, including its 1 MiB transient reservation.
     using namespace strata::core;
-    auto root = fs::temp_directory_path() / ("unified-test-" + std::to_string(std::random_device{}()));
-    CHECK(fs::create_directory(root));
     managed_sessions(root);
     direct_sessions(root);
     for (size_t capacity : {0, 1, 2}) {

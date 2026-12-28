@@ -36,6 +36,7 @@ struct CounterProvider {
         return index(c) == s;
     }
     static size_t resident_bytes(const Counter&) { return sizeof(Counter); }
+    static uint64_t encoded_bytes(const Counter& c, const WriteOptions&) { return encoded_bytes(c); }
     static uint64_t encoded_bytes(const Counter&) { return sizeof(Counter) + 2 * sizeof(uint64_t); }
     static bool write(const std::string& path, const Counter& c, SessionFileIdentity id, size_t& n,
                       std::string&, WriteOptions opt, SessionStatus* = nullptr) {

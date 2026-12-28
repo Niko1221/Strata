@@ -100,6 +100,7 @@ struct SessionImageProvider {
     }
     static bool matches(const SessionImage& c, const SnapshotIndex& s) { return index(c) == s; }
     static size_t resident_bytes(const SessionImage& c) { return c.payload_len; }
+    static uint64_t encoded_bytes(const SessionImage& c, const WriteOptions&) { return encoded_bytes(c); }
     static uint64_t encoded_bytes(const SessionImage& c) {
         return c.prefix() + (6 + c.layout.size()) * sizeof(uint64_t) + uint64_t(c.ids.size()) * 4 + c.payload_len;
     }

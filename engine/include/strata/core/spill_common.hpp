@@ -32,6 +32,7 @@
 #else
 #include <fcntl.h>
 #include <sys/file.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #if defined(__linux__)
 #include <sys/resource.h>
@@ -79,6 +80,25 @@ struct SpillBudget {
 };
 
 namespace spill_detail {
+// Create cache directories owner-only at creation time. Never chmod an
+// existing directory: it may have been supplied by the caller.
+inline bool make_directory(const std::filesystem::path& dir, std::error_code& ec) {
+#if defined(_WIN32)
+    return std::filesystem::create_directory(dir, ec);
+#else
+    if (::mkdir(dir.c_str(), 0700) == 0) { ec.clear(); return true; }
+    ec = std::error_code(errno, std::generic_category());
+    return false;
+#endif
+}
+inline bool ensure_directory(const std::filesystem::path& dir, std::error_code& ec) {
+    if (make_directory(dir, ec)) return true;
+    if (ec == std::errc::no_such_file_or_directory && dir.has_parent_path() && dir.parent_path() != dir) {
+        if (!ensure_directory(dir.parent_path(), ec)) return false;
+        if (make_directory(dir, ec)) return true;
+    }
+    return (!ec || ec == std::errc::file_exists) && std::filesystem::is_directory(dir, ec);
+}
 inline bool is_namespace_name(const std::string& n) {
     const size_t dash = n.find('-');
     if (dash == std::string::npos || dash == 0 || n.size() != dash + 17) return false;
@@ -166,6 +186,21 @@ public:
     SpillNamespace& operator=(const SpillNamespace&) = delete;
     ~SpillNamespace() { close(); }
 
+    // Some persistent codecs keep their index in each file in the caller's
+    // directory. Lock it, but never sweep other files or create fp-* folders.
+    bool open_flat(const std::filesystem::path& root, const char* lock_name, std::string& error) {
+        close();
+        std::error_code ec;
+        if (!spill_detail::ensure_directory(root, ec) || std::filesystem::is_symlink(root, ec) || ec ||
+            (lock_ = spill_detail::try_lock(root / lock_name)) == spill_detail::no_lock()) {
+            error = "cannot lock the conversation cache directory";
+            return false;
+        }
+        persistent_ = true;
+        dir_ = root;
+        return true;
+    }
+
     /// `persist_fp`: the model fingerprint whose stable folder `<root>/fp-<hex>` is taken instead of a per-process one (it and its
     /// files outlive the process).  The folders of other fingerprints nobody holds are removed; when the stable folder is held by a
     /// live engine, this one falls back to its own per-process folder (persistent() false).
@@ -173,9 +208,8 @@ public:
               const uint64_t* persist_fp = nullptr) {
         close();
         std::error_code ec;
-        std::filesystem::create_directories(root, ec);
-        if (ec || !std::filesystem::is_directory(root, ec) || std::filesystem::is_symlink(root, ec)) {
-            error = "spill folder " + root.string() + " cannot be used" + (ec ? ": " + ec.message() : std::string());
+        if (!spill_detail::ensure_directory(root, ec) || std::filesystem::is_symlink(root, ec) || ec) {
+            error = "spill folder " + snapshot_utf8(root) + " cannot be used" + (ec ? ": " + ec.message() : std::string());
             return false;
         }
         const std::string keep = persist_fp ? spill_detail::persist_name(*persist_fp) : std::string();
@@ -184,7 +218,7 @@ public:
         if (persist_fp) {
             const std::filesystem::path pdir = root / keep;
             std::error_code e3;
-            if (!std::filesystem::is_symlink(pdir, e3) && (std::filesystem::is_directory(pdir, e3) || std::filesystem::create_directory(pdir, e3))) {
+            if (spill_detail::ensure_directory(pdir, e3) && !std::filesystem::is_symlink(pdir, e3) && !e3) {
                 const spill_detail::LockHandle h = spill_detail::try_lock(pdir / ".lock");
                 if (h != spill_detail::no_lock()) {
                     lock_ = h;
@@ -199,14 +233,14 @@ public:
         char name[64];
         std::snprintf(name, sizeof name, "%lu-%08x%08x", spill_detail::own_pid(), (unsigned) rd(), (unsigned) rd());
         const std::filesystem::path dir = root / name;
-        if (!std::filesystem::create_directory(dir, ec) || ec) {
-            error = "spill folder " + dir.string() + " cannot be made" + (ec ? ": " + ec.message() : std::string());
+        if (!spill_detail::make_directory(dir, ec)) {
+            error = "spill folder " + snapshot_utf8(dir) + " cannot be made" + (ec ? ": " + ec.message() : std::string());
             return false;
         }
         lock_ = spill_detail::try_lock(dir / ".lock");
         if (lock_ == spill_detail::no_lock()) {
             std::filesystem::remove_all(dir, ec);
-            error = "spill folder " + dir.string() + ": its lock cannot be taken";
+            error = "spill folder " + snapshot_utf8(dir) + ": its lock cannot be taken";
             return false;
         }
         root_ = root;
@@ -221,7 +255,7 @@ public:
         std::error_code ec;
         const std::filesystem::path pdir = root / spill_detail::persist_name(*persist_fp);
         if (std::filesystem::is_symlink(pdir, ec) || !std::filesystem::is_directory(pdir, ec)) {
-            error = "spill folder " + pdir.string() + " is not there";
+            error = "spill folder " + snapshot_utf8(pdir) + " is not there";
             return false;
         }
         root_ = root;
@@ -260,8 +294,8 @@ public:
         for (std::filesystem::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
             const std::filesystem::path p = it->path();
             std::error_code e2;
-            if (it->is_symlink(e2) || !it->is_directory(e2) || !(spill_detail::is_namespace_name(p.filename().string()) ||
-                (persist && spill_detail::is_persist_name(p.filename().string()) && p.filename().string() != keep))) continue;
+            if (it->is_symlink(e2) || !it->is_directory(e2) || !(spill_detail::is_namespace_name(snapshot_utf8(p.filename())) ||
+                (persist && spill_detail::is_persist_name(snapshot_utf8(p.filename())) && snapshot_utf8(p.filename()) != keep))) continue;
             const spill_detail::LockHandle h = spill_detail::try_lock(p / ".lock");
             if (h == spill_detail::no_lock()) continue;   // a live engine holds it (or it cannot be checked): kept
             spill_detail::unlock(h);

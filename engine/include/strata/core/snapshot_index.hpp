@@ -3,10 +3,17 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
 namespace strata::core {
+
+inline bool valid_split_frontend(const char* digest) {
+    return digest && std::strlen(digest) == 64 && std::strspn(digest, "0123456789abcdef") == 64;
+}
 
 // What the file is bound to: the model files it was computed with, and the engine settings that change what the
 // saved bytes mean.  A read with any other identity is refused before the payload is parsed.
@@ -35,6 +42,30 @@ struct SessionStatus {
     bool dir_flush_unsupported = false;
     // Failed write: basename of our exclusive temporary if cleanup also failed.
     std::string unremoved_temp;
+    // A paired native index may fail independently of its payload. Roll back only names we published.
+    bool sidecar_published = false;
+};
+
+// An immutable range of the codec's ordinary byte stream. An SPS3 index
+// replaces these ranges with references, not offsets into a parent snapshot.
+// A page name depends only on integers checked when adopting the index.
+struct SnapshotPage {
+    uint64_t offset, bytes;       // logical offset and size in the expanded stream
+    uint64_t part, tokens;        // provider part and complete prefix ending here
+    uint64_t owner = 0, number = 0;
+    uint64_t skipped = 0;        // preceding page bytes, derived not serialized
+    bool created = false;         // only used for rollback of a new file
+    auto key() const { return std::pair{owner, number}; }
+    std::string name() const { return "kv-" + std::to_string(owner) + "-" + std::to_string(number) + ".kv"; }
+    static constexpr size_t max_bytes = 2u << 20;
+};
+using SnapshotPages = std::vector<SnapshotPage>;
+struct SnapshotPageWriter {
+    SnapshotPages& pages;
+    uint64_t serial;
+    // A candidate page failed byte comparison. Reserve a private replacement
+    // before the codec writes it. All reservations belong to this publication.
+    std::function<bool(size_t)> replace;
 };
 
 struct ConversationImageKey {

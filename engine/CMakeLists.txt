@@ -245,6 +245,7 @@ if(STRATA_BUILD_CONVERSATION_TESTS)
   target_include_directories(unified_cache_test PRIVATE include)
   target_link_libraries(unified_cache_test PRIVATE Threads::Threads)
   add_test(NAME unified_cache_test COMMAND unified_cache_test)
+  add_test(NAME direct_sessions COMMAND unified_cache_test --direct-sessions)
   # The storage policy must work without linking the native session codec.
   add_executable(snapshot_provider_test src/core/snapshot_provider_test.cpp)
   target_include_directories(snapshot_provider_test PRIVATE include)
