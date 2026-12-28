@@ -1201,8 +1201,35 @@ struct Engine {
 #endif
         return nullptr;
     }
+    // NCX_TRUNK_F32 (opt-in): on pre-Volta CUDA (sm < 70, arch bf16_f32) a dequantised trunk weight sits in
+    // d_wscratch, so bf16_f32_scratch() refuses it (w == d_wscratch) and nc_bf16_linear() falls into its 4-row
+    // GEMV loop, which re-reads the whole weight matrix once per 4 rows (M/4 weight passes per GEMM). A dedicated
+    // FP32 scratch keeps the cuBLAS SGEMM path open for those calls. Same guard set as bf16_f32_scratch()
+    // (M > 8, main stream only); on allocation failure the GEMV fallback stays. On sm_60 the FP16 trunk path
+    // discussed in #12109 is the faster route; this one targets sm_61/62, where FP16 runs at a fraction of FP32.
+    float* d_trunk_f32 = nullptr;
+    size_t trunk_f32_floats = 0;
+    bf16* trunk_f32_scratch(int N, int K, int M) {
+#if !defined(STRATA_USE_HIP)
+        static const bool trunk_f32_on = std::getenv("NCX_TRUNK_F32") && std::atoi(std::getenv("NCX_TRUNK_F32")) != 0;
+        if (!trunk_f32_on || M <= 8 || bf16_f32_stream == nullptr || st != bf16_f32_stream) return nullptr;
+        const size_t need = (size_t)N * K + (size_t)M * ((size_t)K + N);  // w_f32 + a_f32 + c_f32, as in nc_bf16_linear
+        if (need > trunk_f32_floats) {
+            float* p = nullptr;
+            if (cudaMalloc((void**)&p, need * sizeof(float)) != cudaSuccess) { (void)cudaGetLastError(); return nullptr; }
+            cudaFree(d_trunk_f32);
+            d_trunk_f32 = p;
+            trunk_f32_floats = need;
+        }
+        return reinterpret_cast<bf16*>(d_trunk_f32);
+#else
+        (void)N; (void)K; (void)M;
+        return nullptr;
+#endif
+    }
     void bf16_linear(const bf16* x, const bf16* w, bf16* y, int M, int N, int K) {
-        nc_bf16_linear(cb, x, w, y, M, N, K, st, bf16_f32_scratch(w, M, N, K, true));
+        bf16* sc = bf16_f32_scratch(w, M, N, K, true);
+        nc_bf16_linear(cb, x, w, y, M, N, K, st, sc ? sc : trunk_f32_scratch(N, K, M));
     }
     void bf16_linear(const bf16* x, const bf16* w, float* y, int M, int N, int K) {
         nc_bf16_linear_f32(cb, x, w, y, M, N, K, st, bf16_f32_scratch(w, M, N, K, false));
@@ -1278,7 +1305,7 @@ struct Engine {
             if (!d_wscratch) d_wscratch = dalloc<bf16>(std::max<size_t>(wscratch_elems, (size_t)w.N * w.K));
             if (trunk_f16(w, x, M, y, nullptr, d_wscratch)) return;
             ncx::launch_dequant_qsub(w.code, w.raw, w.hi, w.sd, w.su, w.N, w.K, w.fwht, d_wscratch, st);
-            nc_bf16_linear(cb, x, d_wscratch, y, M, w.N, w.K, st);
+            bf16_linear(x, d_wscratch, y, M, w.N, w.K);
             return;
         }
         if (w.q && dp4a_ready(M, w.K)) {
@@ -1299,7 +1326,7 @@ struct Engine {
 #endif
             if (!d_wscratch) d_wscratch = dalloc<bf16>(std::max<size_t>(wscratch_elems, (size_t)w.N * w.K));
             ncx::launch_dequant_q8(w.q, w.sc, w.N, w.K, w.fwht, d_wscratch, st);
-            nc_bf16_linear(cb, x, d_wscratch, y, M, w.N, w.K, st);
+            bf16_linear(x, d_wscratch, y, M, w.N, w.K);
         }
     }
     // y = W relu2(x): the activation of the shared / dense expert middle layer fused into the GEMV when possible
