@@ -56,6 +56,42 @@ interface ExpertFlag {
 }
 const ENV_NAME_RE = /^STRATA_[A-Z0-9_]+$/;
 const RESERVED_ARGS = new Set(['--host', '--port', '--api-key']);
+
+export interface EngineArgPair {
+    flag: string | null;
+    value: string | null;
+    startIndex: number;
+    count: number;
+}
+
+/** Group raw CLI argv tokens into clean (--flag, value) pairs so users see structured rows instead of disconnected pills. */
+export function pairEngineArgs(args: readonly string[]): EngineArgPair[] {
+    const out: EngineArgPair[] = [];
+    for (let i = 0; i < args.length; i++) {
+        const cur = args[i];
+        const next = args[i + 1];
+        if (cur.startsWith('-') && next !== undefined && !next.startsWith('-')) {
+            out.push({ flag: cur, value: next, startIndex: i, count: 2 });
+            i++;
+        } else if (cur.startsWith('-')) {
+            out.push({ flag: cur, value: null, startIndex: i, count: 1 });
+        } else {
+            out.push({ flag: null, value: cur, startIndex: i, count: 1 });
+        }
+    }
+    return out;
+}
+
+/** Shorten long filesystem paths for single-line readability while keeping the full path in tooltips. */
+export function formatArgValue(value: string): string {
+    if (value.length <= 44) return value;
+    const sep = value.includes('\\') ? '\\' : value.includes('/') ? '/' : '';
+    if (!sep) return value;
+    const parts = value.split(sep).filter(Boolean);
+    if (parts.length <= 3) return value;
+    const prefix = value.startsWith(sep) ? sep : '';
+    return `${prefix}${parts[0]}${sep}…${sep}${parts.slice(-2).join(sep)}`;
+}
 const switchGroup = (sw: SpeedSwitch) => sw.group ?? 'Speed';
 const switchHas = (entries: Record<string, string> | undefined, env: Record<string, string> | undefined) => !!entries && Object.keys(entries).length > 0 && Object.entries(entries).every(([name, value]) => env?.[name] === value);
 const switchIsSet = (sw: SpeedSwitch, env: Record<string, string> | undefined) => switchHas(sw.env, env) || switchHas(sw.legacy, env);
@@ -193,9 +229,9 @@ export function NativeSettings({ model, expanded = false, footerTarget, editorSt
         change('args', [...(Array.isArray(values.args) ? values.args : []), ...tokens]);
         setNewArg('');
     };
-    const removeExtraArg = (index: number) => {
+    const removeExtraArg = (startIndex: number, count = 1) => {
         const list = Array.isArray(values.args) ? values.args.slice() : [];
-        list.splice(index, 1);
+        list.splice(startIndex, count);
         change('args', list);
     };
     async function save() {
@@ -296,6 +332,7 @@ export function NativeSettings({ model, expanded = false, footerTarget, editorSt
     const switchRows = switches.filter(sw => matches(sw.id, sw.label, switchGroup(sw)));
     const envMap: Record<string, string> = values.env ?? {};
     const extraArgs: string[] = Array.isArray(values.args) ? values.args : [];
+    const argPairs = pairEngineArgs(extraArgs);
     const customEnvCount = Object.keys(envMap).length;
     const knownFlagNames = new Set(expertFlags.map(f => f.name));
     const extraCustomEnv = Object.entries(envMap).filter(([k]) => !knownFlagNames.has(k));
@@ -371,7 +408,7 @@ export function NativeSettings({ model, expanded = false, footerTarget, editorSt
             {['fields', 'flags', 'json', 'tools'].map(t => <button key={t} type="button" role="tab" aria-selected={tab === t}
               onClick={() => chooseTab(t)}>
                 {tr(t === 'fields' ? 'Parameters' : t === 'flags' ? 'Engine flags' : t === 'json' ? 'JSON' : 'MCP tools')}
-                {t === 'flags' && (customEnvCount > 0 || extraArgs.length > 0) && <span className="native-tab-count">{customEnvCount + extraArgs.length}</span>}
+                {t === 'flags' && (customEnvCount > 0 || argPairs.length > 0) && <span className="native-tab-count">{customEnvCount + argPairs.length}</span>}
               </button>)}
           </div>
           {(tab === 'fields' || tab === 'flags') && <div className="native-param-search">
@@ -408,21 +445,27 @@ export function NativeSettings({ model, expanded = false, footerTarget, editorSt
             {searchFlagsInParams.map(renderExpertFlagRow)}
           </section>}
           {!search && expertFlags.length > 0 && <section className="native-settings-group native-flags-teaser">
-            <div>
+            <div className="native-flags-teaser__copy">
               <h3 className="h4">{tr('All engine opt-ins & CLI arguments')}</h3>
               <p className="small muted">{tr('{0} tunable STRATA_ flags available for this model and GPU.', [expertFlags.length])}</p>
             </div>
             <Btn size="sm" onClick={() => chooseTab('flags')}>{tr('Browse engine flags')}</Btn>
           </section>}
         </> : tab === 'flags' ? <div className="native-flags-pane">
-          <section className="native-settings-group">
-            <h3 className="h4">{tr('Extra engine arguments')}</h3>
-            <p className="small muted">{tr('Add command-line flags passed directly to the engine on launch.')}</p>
-            {extraArgs.length > 0 && <div className="native-arg-chips">
-              {extraArgs.map((arg, i) => <span className="native-arg-chip" key={`${arg}-${i}`}>
-                <code>{arg}</code>
-                <button type="button" aria-label={tr('Remove {0}', [arg])} onClick={() => removeExtraArg(i)}><Icon name="x" size={12}/></button>
-              </span>)}
+          <section className="native-settings-group native-args-section">
+            <div className="native-args-head">
+              <h3 className="h4">{tr('Extra engine arguments')}</h3>
+              <p className="small muted">{tr('Add command-line flags passed directly to the engine on launch.')}</p>
+            </div>
+            {argPairs.length > 0 && <div className="native-arg-list" role="list">
+              {argPairs.map(pair => {
+                const label = [pair.flag, pair.value].filter(Boolean).join(' ');
+                return <div className="native-arg-row" role="listitem" key={`${pair.startIndex}-${label}`}>
+                  {pair.flag && <code className="native-arg-flag">{pair.flag}</code>}
+                  {pair.value !== null && <code className="native-arg-val" title={pair.value}>{formatArgValue(pair.value)}</code>}
+                  <button type="button" className="native-arg-remove" aria-label={tr('Remove {0}', [label])} title={tr('Remove {0}', [label])} onClick={() => removeExtraArg(pair.startIndex, pair.count)}><Icon name="x" size={14}/></button>
+                </div>;
+              })}
             </div>}
             <div className="native-add-row">
               <input className="st-input" dir="ltr" spellCheck={false} aria-label={tr('Extra engine arguments')}
@@ -480,7 +523,7 @@ export function NativeSettings({ model, expanded = false, footerTarget, editorSt
           <p className="small muted">{tr("Engine arguments and STRATA environment flags are editable here. Program paths and network access remain managed by the host.")}</p>
           <textarea ref={jsonEditor} className="st-input native-json" aria-label={tr("Native configuration JSON")} spellCheck={false}
             value={text} onChange={e => { setText(e.target.value); clearFeedback(); }}/>
-        </> : <><p className="small muted">{tr("Add local programs or HTTP MCP servers. Connected tools can read or change the resources you give them access to. Enable tools in chat when you want the model to use them.")}</p><NativeMcpEditor text={mcp} onChange={value => { setMcp(value); clearFeedback(); }}/><details><summary className="small">{tr("Configuration example")}</summary><pre className="native-example">{'{\n  "files": {\n    "command": "npx",\n    "args": ["-y", "@modelcontextprotocol/server-filesystem", "/your/folder"],\n    "disabled": false\n  }\n}'}</pre><p className="xs muted">{tr("Saved credentials are masked. Keep the mask to preserve an existing value; type a new value to replace it.")}</p></details></>}
+        </> : <div className="native-mcp-pane"><p className="native-mcp-intro">{tr("Add local programs or HTTP MCP servers. Connected tools can read or change the resources you give them access to. Enable tools in chat when you want the model to use them.")}</p><NativeMcpEditor text={mcp} onChange={value => { setMcp(value); clearFeedback(); }}/><details className="native-mcp-disclosure"><summary><span>{tr("Configuration example")}</span><Icon name="chevron" size={14} className="native-mcp-disclosure__chev"/></summary><div className="native-mcp-disclosure__body"><pre className="native-example">{'{\n  "files": {\n    "command": "npx",\n    "args": ["-y", "@modelcontextprotocol/server-filesystem", "/your/folder"],\n    "disabled": false\n  }\n}'}</pre><p className="xs muted">{tr("Saved credentials are masked. Keep the mask to preserve an existing value; type a new value to replace it.")}</p></div></details></div>}
       </fieldset>
       {footerTarget ? createPortal(footer, footerTarget) : footer}
     </>);

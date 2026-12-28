@@ -43,8 +43,8 @@ test('Connect an API: the only model of a server is chosen at once, and a list o
 });
 
 test('Models can request the engine in place without wizard routing', () => {
-  assert.match(src('src/components/EngineWarning.tsx'), /onClick=\{onReview\}[^<]*Review engine/);
-  assert.match(src('src/components/NativeModels.tsx'), /onReview=\{\(\) => openEngineReview\(true\)\}/);
+  assert.match(src('src/components/EngineWarning.tsx'), /onClick=\{onReview\}[^<]*Engines/);
+  assert.match(src('src/components/NativeModels.tsx'), /onReview=\{\(\) => setView\('engines'\)\}/);
   assert.doesNotMatch(src('src/screens/Settings.tsx'), /Run setup|Guided setup/);
   assert.match(src('src/lib/commands.ts'), /slash: \['model-help', 'setup'\], run: \(\) => openModelHelp\(true\)/);
 });

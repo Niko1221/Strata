@@ -109,5 +109,8 @@
  "uiRev2_33": "Usar este motor",
  "uiRev2_34": "Descargar y usar el motor",
  "uiRev2_35": "Disponible en el archivo de versiones",
- "uiRev2_36": "Conecta una URL de servidor OpenAI/Anthropic personalizada o local."
+ "uiRev2_36": "Conecta una URL de servidor OpenAI/Anthropic personalizada o local.",
+ "uiRev3_01": "Mejor opción",
+ "uiRev3_02": "No se pudo descargar ningún paquete de motor compatible para este equipo.",
+ "uiRev3_03": "Los motores se pueden gestionar en la aplicación Strata instalada."
 }

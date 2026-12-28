@@ -49,25 +49,31 @@ export function EngineRequiredDialog({
   const [loadingInfo, setLoadingInfo] = useState(false);
   const [candidate, setCandidate] = useState<EngineCandidate | null>(null);
   const [downloading, setDownloading] = useState(false);
+  const [downloadJobId, setDownloadJobId] = useState('');
   const [error, setError] = useState('');
 
   const modelName = entry
     ? displayModelTitle(entry.family?.family, entry.family?.title || entry.saved?.model_name || entry.id)
     : '';
-  const activeJob = native?.jobs.slice().reverse().find(j => j.kind === 'update-engine' && j.state === 'running');
-  const finishedJob = native?.jobs.slice().reverse().find(j => j.kind === 'update-engine' && j.state === 'done');
-  const failedJob = native?.jobs.slice().reverse().find(j => j.kind === 'update-engine' && j.state === 'error');
+  const trackedJob = downloadJobId
+    ? native?.jobs.find(j => j.id === downloadJobId)
+    : native?.jobs.slice().reverse().find(j => j.kind === 'update-engine' && j.state === 'running');
+  const activeJob = trackedJob?.state === 'running' ? trackedJob : undefined;
+  const finishedJob = trackedJob?.state === 'done' ? trackedJob : undefined;
+  const failedJob = trackedJob?.state === 'error' ? trackedJob : undefined;
 
   useEffect(() => {
     if (!entry) {
       setCandidate(null);
       setDownloading(false);
+      setDownloadJobId('');
       setError('');
       return;
     }
     let cancelled = false;
     setLoadingInfo(true);
     setError('');
+    setDownloadJobId('');
     setCandidate(null);
     const wantedFamily = targetEngineFamily(entry);
     const defaultBackend = native?.hardware?.engine_vendor || native?.hardware?.gpus?.find(g => g.usable !== false)?.vendor || '';
@@ -126,42 +132,48 @@ export function EngineRequiredDialog({
 
   // Once download finishes, refresh inventory and immediately trigger loading the model.
   useEffect(() => {
-    if (!downloading || !entry) return;
+    if (!downloading || !entry || !downloadJobId) return;
     if (failedJob && !activeJob) {
       setDownloading(false);
+      setDownloadJobId('');
       setError(failedJob.error || failedJob.summary || tr('Engine download failed.'));
       return;
     }
     if (finishedJob && !activeJob) {
       setDownloading(false);
+      setDownloadJobId('');
       void refreshNative(true).then(() => {
         const target = entry;
         onClose();
         onLoadedReady(target);
       });
     }
-  }, [downloading, activeJob?.id, finishedJob?.id, failedJob?.id]);
+  }, [downloading, downloadJobId, activeJob?.id, finishedJob?.id, failedJob?.id]);
 
   async function startDownloadAndLoad() {
     if (!entry || !candidate || downloading) return;
     setError('');
     setDownloading(true);
     try {
+      let started: NativeJob | undefined;
       if (candidate.identity && candidate.family && !candidate.firstRun) {
-        await api.post('/api/engines/stage', {
+        const res = await api.post<{ job?: NativeJob }>('/api/engines/stage', {
           family: candidate.family,
           revision: candidate.revision,
           identity: candidate.identity,
         });
+        started = res?.job;
       } else {
-        await api.post<NativeJob>('/api/native/operations', {
+        started = await api.post<NativeJob>('/api/native/operations', {
           kind: 'update-engine',
-          args: { firstRun: true },
+          args: { firstRun: true, wantEngine: true, family: candidate.family || targetEngineFamily(entry) },
         });
       }
+      if (started?.id) setDownloadJobId(started.id);
       void refreshNative(true);
     } catch (e) {
       setDownloading(false);
+      setDownloadJobId('');
       setError(e instanceof Error ? e.message : String(e));
     }
   }

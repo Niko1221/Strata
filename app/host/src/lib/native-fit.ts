@@ -17,6 +17,7 @@ export interface FitInput {
   memory_gb?: number;
   mem_total?: boolean;
   fit_gb?: number | null;
+  download_gb?: number | null;
   context_fit?: ContextFit | null;
   qwen4?: {
     mode: string;
@@ -230,6 +231,53 @@ export function versionMemoryGb(v: FitInput): number | null {
   const size = typeof v.fit_gb === 'number' && Number.isFinite(v.fit_gb) ? v.fit_gb
     : (v.memory_gb || v.experts_gb || v.ram_needed_gb) ? memoryNeeded(v) : 0;
   return Number.isFinite(size) && size > 0 ? size : null;
+}
+
+/** Single-line total VRAM + System RAM needed for a version, strictly excluding PLE / Engram lookup tables. */
+export function discoverMemoryGb(v: FitInput): number | null {
+  const direct = versionMemoryGb(v);
+  if (direct != null && direct > 0) return direct;
+  if (v.qwen4) {
+    const q = v.qwen4;
+    const vram = q.vram_need_gib ?? q.placement?.vram_gb;
+    const ram = q.ram_need_gib ?? q.placement?.ram_gb;
+    if (q.unified && typeof ram === 'number' && Number.isFinite(ram) && ram > 0) return round1(ram);
+    if (typeof vram === 'number' && Number.isFinite(vram) && vram > 0) return round1(vram);
+    if (typeof ram === 'number' && Number.isFinite(ram) && ram > 0) return round1(ram);
+  }
+  if (typeof v.hy4?.ram_need_gb === 'number' && Number.isFinite(v.hy4.ram_need_gb) && v.hy4.ram_need_gb > 0) {
+    return round1(v.hy4.ram_need_gb);
+  }
+  const placement = ((v.hy4 as { placement?: { vram_gb: number; ram_gb: number } } | null | undefined)
+    ?? (v.inkling as { placement?: { vram_gb: number; ram_gb: number } } | null | undefined)
+    ?? (v.ling32 as { placement?: { vram_gb: number; ram_gb: number } } | null | undefined)
+    ?? (v.nemochonk as { placement?: { vram_gb: number; ram_gb: number } } | null | undefined)
+    ?? v.glimmer
+    ?? v.dsv41)?.placement;
+  if (placement && Number.isFinite(placement.vram_gb) && Number.isFinite(placement.ram_gb) && placement.vram_gb + placement.ram_gb > 0) {
+    return round1(placement.vram_gb + placement.ram_gb);
+  }
+  if (typeof v.download_gb === 'number' && Number.isFinite(v.download_gb) && v.download_gb > 0) {
+    if (typeof v.hy4?.engram_gb === 'number' && Number.isFinite(v.hy4.engram_gb) && v.download_gb > v.hy4.engram_gb) {
+      return round1(v.download_gb - v.hy4.engram_gb);
+    }
+    return round1(v.download_gb);
+  }
+  return null;
+}
+
+/** Fit tier from total memory needed (excluding PLE) vs total (VRAM + System RAM, or unified RAM):
+ *  > 7 GB headroom => 'fits' ("Fits"), 0..7 GB headroom => 'likely' ("Likely to fit"), < 0 => 'slower' ("May run slower"). */
+export function discoverFitStatus(memoryGb: number | null, hardware: FitHardware | null | undefined): 'fits' | 'likely' | 'slower' | 'unknown' {
+  if (memoryGb == null || !Number.isFinite(memoryGb) || memoryGb <= 0 || !hardware) return 'unknown';
+  const ram = Number(hardware.ram_gb ?? 0);
+  const vram = hardware.shared ? 0 : Number(hardware.vram_gb ?? 0);
+  const total = (Number.isFinite(ram) && ram > 0 ? ram : 0) + (Number.isFinite(vram) && vram > 0 ? vram : 0);
+  if (total <= 0) return 'unknown';
+  const margin = total - memoryGb;
+  if (margin > 7) return 'fits';
+  if (margin >= 0) return 'likely';
+  return 'slower';
 }
 
 const positive = (n: unknown): n is number => typeof n === 'number' && Number.isFinite(n) && n > 0;

@@ -13,12 +13,12 @@ const SHAPE_BY_FAMILY: Record<string, string> = {
   'qwen4-35b-a3b': 'q4_lite',
 };
 
-/** True when `family` runs on its own shape engine (e.g. `strata-inkling` or `strata-hy4`) and that shape engine or a ready model of that family is already installed. */
+/** True when `family` runs on its own shape engine (e.g. `strata-q4-lite`, `strata-inkling`, `strata-hy4`) and that shape engine or a ready model of that family is already installed. */
 export const shapeEngineUsable = (native: NativeState | null | undefined, family?: string | null): boolean => {
   if (!family || !native) return false;
   const shape = SHAPE_BY_FAMILY[family];
   if (!shape) return false;
-  const entries = native.engine?.shapes?.filter(s => s.shape === shape);
+  const entries = native.engine?.shapes?.filter(s => s.shape === shape || (shape === 'inkling2' && s.shape === 'inkling'));
   if (entries?.length) {
     const vendor = vendorName(native.hardware?.engine_vendor || modelHardware(native).gpu?.vendor);
     return entries.some(s => s.usable === true && (!s.backend || !vendor || vendorName(s.backend) === vendor));
@@ -30,10 +30,8 @@ export const shapeEngineUsable = (native: NativeState | null | undefined, family
   return (native.installed?.models ?? []).some(m => m.ready === true && !m.missing_files?.length && !m.retired && m.model.toLowerCase().startsWith(prefix));
 };
 
-function compatibleEngine(native: NativeState, family: string, version?: CatalogVersion, id?: string) {
+function compatibleEngine(native: NativeState, family: string, _version?: CatalogVersion, _id?: string) {
   if (native.engine?.usable !== false && !native.engine?.wrongMake) return true;
-  if (family === 'qwen4-35b-a3b' && (version?.qwen4?.main_route || version?.format === 'gguf' ||
-      !/^(?:qwen4-35b-a3b-)?(Compact|Balanced|Ultra)$/i.test(version?.model ?? id ?? ''))) return false;
   return shapeEngineUsable(native, family);
 }
 

@@ -173,7 +173,7 @@ test('no recognised engine: the app still downloads, warns in the card, and load
   const source = readSource(new URL('../server/native-control.mjs', import.meta.url), 'utf8');
   assert.equal((source.match(/ENGINE_NOT_RECOGNISED\+/g) ?? []).length, 2, 'both load paths use it');
   const models = readSource(new URL('../src/components/NativeModels.tsx', import.meta.url), 'utf8');
-  assert.match(models, /<EngineWarning native=\{native\}[^>]*onReview=\{\(\) => openEngineReview\(true\)\}/);
+  assert.match(models, /<EngineWarning native=\{native\}[^>]*onReview=\{\(\) => setView\('engines'\)\}/);
   const warn = readSource(new URL('../src/components/EngineWarning.tsx', import.meta.url), 'utf8');
   assert.match(warn, /An engine is needed before this model can run\./);
   assert.match(warn, /tr\("Hide"\)/, 'engine notice can always be hidden');

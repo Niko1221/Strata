@@ -23,39 +23,92 @@ const TOP_Y = 10;
 const BASE_Y = 110;
 const PLOT_H = BASE_Y - TOP_Y;
 
-// Observations are decode rates on a real time axis. Draw each contiguous span
-// separately with clean headroom so steady speeds do not saturate the chart.
-function plot(samples: readonly ReplySample[], duration: number | null) {
+const round1 = (n: number) => Math.round(n * 10) / 10;
+
+/** Build one smooth, monotone-clamped cubic Bezier path through ordered points with zero overshoot or white gaps. */
+function buildContinuousPath(coords: readonly { x: number; y: number }[]): string {
+  if (!coords.length) return '';
+  if (coords.length === 1) return `M${coords[0].x} ${coords[0].y}`;
+  if (coords.length === 2) return `M${coords[0].x} ${coords[0].y}L${coords[1].x} ${coords[1].y}`;
+  const n = coords.length;
+  const dx: number[] = new Array(n - 1);
+  const dy: number[] = new Array(n - 1);
+  const m: number[] = new Array(n - 1);
+  for (let i = 0; i < n - 1; i++) {
+    dx[i] = Math.max(0.01, coords[i + 1].x - coords[i].x);
+    dy[i] = coords[i + 1].y - coords[i].y;
+    m[i] = dy[i] / dx[i];
+  }
+  const tangents: number[] = new Array(n);
+  tangents[0] = m[0];
+  tangents[n - 1] = m[n - 2];
+  for (let i = 1; i < n - 1; i++) {
+    if (m[i - 1] * m[i] <= 0) tangents[i] = 0;
+    else tangents[i] = (m[i - 1] + m[i]) / 2;
+  }
+  // Fritsch-Carlson monotonicity limiter so curves never dip below 0 or spike past peaks.
+  for (let i = 0; i < n - 1; i++) {
+    if (Math.abs(m[i]) < 1e-6) {
+      tangents[i] = 0;
+      tangents[i + 1] = 0;
+      continue;
+    }
+    const a = tangents[i] / m[i];
+    const b = tangents[i + 1] / m[i];
+    const h = Math.hypot(a, b);
+    if (h > 3) {
+      const s = 3 / h;
+      tangents[i] = s * a * m[i];
+      tangents[i + 1] = s * b * m[i];
+    }
+  }
+  const clampY = (y: number) => round1(Math.max(TOP_Y, Math.min(BASE_Y, y)));
+  let d = `M${coords[0].x} ${coords[0].y}`;
+  for (let i = 0; i < n - 1; i++) {
+    const p0 = coords[i], p1 = coords[i + 1];
+    const step = (p1.x - p0.x) / 3;
+    const c1x = round1(p0.x + step);
+    const c1y = clampY(p0.y + tangents[i] * step);
+    const c2x = round1(p1.x - step);
+    const c2y = clampY(p1.y - tangents[i + 1] * step);
+    d += `C${c1x} ${c1y} ${c2x} ${c2y} ${p1.x} ${p1.y}`;
+  }
+  return d;
+}
+
+// Observations are decode rates on a real time axis. Always connect every sample
+// into ONE continuous curve and area fill with clean headroom so tool/API pauses
+// never fragment the chart into disconnected vertical slivers or white gaps.
+export function plot(samples: readonly ReplySample[], duration: number | null, firstToken: number | null = null) {
   const end = Math.max(samples.at(-1)!.ms, duration ?? 0, 1);
   const peak = Math.max(...samples.map(s => s.tps));
   const scaled = speedScale(peak * 1.3);
   const ceiling = Math.max(scaled.top, peak * 1.25, 1);
-  let stroke = '', fill = '', segFirst = 0, segCount = 0, segBuf = '';
-  const points = samples.map((s, i) => {
-    const x = Math.round(s.ms / end * CHART_W * 10) / 10;
-    const y = Math.round((BASE_Y - PLOT_H * Math.min(1, s.tps / ceiling)) * 10) / 10;
-    const segment = !i || s.gap;
-    if (segment) { segFirst = x; segCount = 0; segBuf = ''; }
-    const cmd = `${segment ? 'M' : 'L'}${x} ${y}`;
-    stroke += cmd;
-    segBuf += cmd;
-    segCount += 1;
-    if (!samples[i + 1] || samples[i + 1].gap) {
-      if (segCount > 1) fill += `${segBuf}V${BASE_Y}H${segFirst}Z`;
-    }
+  const points = samples.map(s => {
+    const x = round1(s.ms / end * CHART_W);
+    const y = round1(BASE_Y - PLOT_H * Math.min(1, s.tps / ceiling));
     return { x, y, ...s };
   });
-  return { end, ceiling, points, stroke, fill };
+  const marker = firstToken !== null && firstToken > 0 && firstToken <= end ? round1(firstToken / end * CHART_W) : null;
+  // Anchor the continuous area right at the First token guide so there is zero white gap between prefill and decode.
+  const curveCoords: { x: number; y: number }[] =
+    marker !== null && points.length > 0 && marker < points[0].x
+      ? [{ x: marker, y: points[0].y }, ...points]
+      : points;
+  const stroke = buildContinuousPath(curveCoords);
+  const fill = curveCoords.length > 1
+    ? `${stroke}V${BASE_Y}H${curveCoords[0].x}Z`
+    : '';
+  return { end, ceiling, points, stroke, fill, marker };
 }
 
 export const ReplySpeedChart = memo(function ReplySpeedChart({ samples, duration, firstToken }: ChartProps) {
   useStore(s => s.language);
   const id = useId();
   const [selected, setSelected] = useState<number | null>(null);
-  const { end, ceiling, points, stroke, fill } = useMemo(() => plot(samples, duration), [samples, duration]);
+  const { end, ceiling, points, stroke, fill, marker } = useMemo(() => plot(samples, duration, firstToken), [samples, duration, firstToken]);
   const index = selected === null ? points.length - 1 : Math.min(points.length - 1, selected);
   const point = points[index];
-  const marker = firstToken !== null && firstToken > 0 && firstToken <= end ? Math.round(firstToken / end * CHART_W * 10) / 10 : null;
   const text = `${preciseTime(point.ms)} · ${point.estimated ? '≈' : ''}${formatSpeed(point.tps)} tok/s`;
   const mid = ceiling / 2;
   // Keyboard steps through individual readings. The pointer uses their actual
@@ -87,8 +140,6 @@ export const ReplySpeedChart = memo(function ReplySpeedChart({ samples, duration
         {marker !== null && marker >= 4 && <rect x="0" y="10" width={marker} height="100" className="perf-prefill"/>}
         {fill && <path d={fill} fill={`url(#${id})`}/>}
         <path d={stroke} fill="none" stroke="currentColor" strokeWidth="2" strokeLinejoin="round" strokeLinecap="round"/>
-        {points.map((s, i) => (s.gap || i === 0) && (!points[i + 1] || points[i + 1].gap) &&
-          <circle key={s.ms} cx={s.x} cy={s.y} r="2.5" fill="currentColor"/>)}
         {marker !== null && <path d={`M${marker} 10V110`} className="perf-guide"/>}
         {selected !== null && <path d={`M${point.x} 10V110`} className="perf-guide"/>}
         <circle cx={point.x} cy={point.y} r="6.5" fill="currentColor" opacity=".16"/>

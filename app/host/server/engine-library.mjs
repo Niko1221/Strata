@@ -283,7 +283,31 @@ export function createEngineLibrary({ control, native, otherWork = () => false, 
       if (!group || group.revision !== revision || !group.engines.some(e => e.folder === request.folder)) return fail('Engines or models changed. Review the versions again.');
       return changeEngine(control, action, { family, folder: request.folder }, { modelsRunning: () => !idle(native.state()) || running(list) });
     }
-    if (!['use', 'remove', 'stage', 'compare'].includes(action) || !/^[a-f0-9]{64}$/.test(identity)) return fail('Choose an engine from the list.', 400);
+    if (action === 'stage') {
+      const hasIdentity = typeof identity === 'string' && /^[a-f0-9]{64}$/.test(identity);
+      const response = await inventory();
+      if (closed) return fail('Strata is closing.');
+      if (reservation || (queued && !waiting)) return fail('Cancel the queued switch first.');
+      const list = response.body;
+      if (response.status !== 200) return response;
+      if (!list.available) return fail('Engines can be managed in the installed Strata app.', 501);
+      const group = list.families.find(group => group.family === family);
+      if (list.policy_version === 1) {
+        if (!hasIdentity) return fail('Choose an engine from the list.', 400);
+        if (group && group.revision !== revision) return fail('Engines or models changed. Review the versions again.');
+        if (!offers.some(offer => offer.family === family && offer.identity === identity)) return fail('Check for engine updates again.');
+        if (list.busy || !idle(native.state())) return fail('Unload models and wait for active work to finish first.');
+        return reply({ job: await native.operation('update-engine', { stageEngine: identity }) });
+      }
+      // Control without policy_version (e.g. schema_version: 1): still installs offered engines via `strata update --want-engine`.
+      if (group && revision && group.revision !== revision) return fail('Engines or models changed. Review the versions again.');
+      if (hasIdentity && offers.length > 0 && !offers.some(offer => offer.family === family && offer.identity === identity)) {
+        return fail('Check for engine updates again.');
+      }
+      if (list.busy || !idle(native.state())) return fail('Unload models and wait for active work to finish first.');
+      return reply({ job: await native.operation('update-engine', { wantEngine: true, family: family || 'qwen', ...(hasIdentity ? { expectedIdentity: identity } : {}) }) });
+    }
+    if (!['use', 'remove', 'compare'].includes(action) || !/^[a-f0-9]{64}$/.test(identity)) return fail('Choose an engine from the list.', 400);
     const response = await inventory();
     if (closed) return fail('Strata is closing.');
     if (reservation || (queued && !waiting)) return fail('Cancel the queued switch first.');
@@ -291,12 +315,6 @@ export function createEngineLibrary({ control, native, otherWork = () => false, 
     if (response.status !== 200) return response;
     if (list.policy_version !== 1) return fail('Update Strata to manage engine versions.', 501);
     const group = list.families.find(group => group.family === family);
-    if (action === 'stage') {
-      if (group && group.revision !== revision) return fail('Engines or models changed. Review the versions again.');
-      if (!offers.some(offer => offer.family === family && offer.identity === identity)) return fail('Check for engine updates again.');
-      if (list.busy || !idle(native.state())) return fail('Unload models and wait for active work to finish first.');
-      return reply({ job: await native.operation('update-engine', { stageEngine: identity }) });
-    }
     if (!group || group.revision !== revision) return fail('Engines or models changed. Review the versions again.');
     const engine = group.engines.find(e => e.identity === identity && e.folder === request.folder);
     if (!engine) return fail('Choose an installed engine from the list.', 400);

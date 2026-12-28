@@ -12,7 +12,7 @@ import { tr } from '../lib/i18n';
 import { Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { lazyScreen } from '../lib/lazy-screen';
 import { Screen } from './layout';
-import { VersionPicker, versionName } from './VersionPicker';
+import { VersionPicker, versionName, versionSummaryText } from './VersionPicker';
 import { FamilySwitch } from './FamilySwitch';
 import { PcComputer } from './PcComputer';
 import { cardRoomGb, cardMemoryGb, sharesMemory, contextCacheGb, fitOn, memoryNeeded, versionFit } from '../lib/native-fit';
@@ -35,7 +35,7 @@ import { NativeDeleteDialog } from './NativeDelete';
 import { NativeResetDialog } from './NativeReset';
 import { plainFailureText } from '../lib/plain-errors';
 import { api } from '../lib/client';
-import { go, getState, openEngineReview, setSettingsSection, selectRemoteModel, pushToast } from '../lib/store';
+import { go, getState, setSettingsSection, selectRemoteModel, pushToast } from '../lib/store';
 import { openChatHistory } from '../lib/chat-history';
 import { guardRoute, navigate, useLocation } from '../lib/router';
 import { versionForParam } from '../lib/models-param';
@@ -163,6 +163,15 @@ export function NativeModels({ onOtherModels, onImport }: {
         if (!native) return 0;
         const { running: r, downloaded: d } = libraryEntries(native, families);
         return r.length + d.length;
+    }, [native, families]);
+    const libraryWarningFamily = useMemo(() => {
+        if (!native) return undefined;
+        const { running: r, downloaded: d } = libraryEntries(native, families);
+        const entries = [...r, ...d];
+        if (!entries.length) return undefined;
+        const missing = entries.find(e => engineMissingFor(native, e.family?.family ?? e.version?.sourceFamily));
+        if (missing) return missing.family?.family ?? missing.version?.sourceFamily;
+        return entries[0].family?.family ?? entries[0].version?.sourceFamily;
     }, [native, families]);
     // A background catalog refresh must never substitute another version or unmount a dirty editor.
     const [target, setTarget] = useState<{ group: typeof families[number]; version: CatalogVersion; saved?: InstalledModel } | null>(null);
@@ -627,7 +636,7 @@ export function NativeModels({ onOtherModels, onImport }: {
     async function loadSaved(entry: LibraryEntry) {
         if (!native || pending || active || listPending || native.error || !native.available || (!(expert && multiple) && running.some(inUse))) return;
         if (engineMissingFor(native, entry.family?.family ?? entry.version?.sourceFamily)) {
-            openEngineReview(true);
+            setEnginePrompt(entry);
             return;
         }
         const request = savedLoad(entry, native, expert && multiple);
@@ -943,15 +952,33 @@ export function NativeModels({ onOtherModels, onImport }: {
         presetPending.current = selectedSize.id !== preset.id;
         setEngineTab(false);
         setRoles(null); setSplit('auto'); setContext(v.context ?? 32768); setVision(v.vision ?? 'no'); setKv(v.kv ?? 'int8'); setLowRam(v.low_ram ?? 'auto'); }}/> : null}{tuningPage ? <Btn icon="models" size="sm" variant="ghost" onClick={() => setManage(true)}>{tr("Manage models")}</Btn> : null}</span></div>
-      <div className="native-version"><VersionPicker native={native} versions={selectedFamily?.sizes ?? []}
-        familyId={selectedFamily?.family} familyTitle={selectedFamily?.title} selectedId={selectedSize.id} selectedPle={q4Ple} details={expert} downloaded={readyIds}
-        hardware={labelHardware} cache={{ context, kv: q4Kv, drafter: fitDrafter, ple:q4Ple, pleModel:selectedSize.id }}
-        goals={quantRecommendations(selectedFamily?.sizes ?? [], native, { context, kv: q4Kv, drafter: fitDrafter, ple:q4Ple, pleModel:selectedSize.id }, deviceError ? null : labelHardware)}
-        unavailable={v => quantUnavailable(v, native)}
-        onSelect={id => {
-          const next = selectedFamily?.sizes.find(v => v.id === id);
-          if (next && !quantUnavailable(next, native) && pinVersion(id)) setEngineTab(false);
-        }} onOwnGguf={() => (onImport ?? onOtherModels)()}/></div>
+      <div className="native-version">{(() => {
+        const allFamilyVersions = selectedFamily?.sizes ?? [];
+        const localVersions = allFamilyVersions.filter(v => readyIds.has(v.id) || v.id === selectedSize.id);
+        const scopedForInstalled = panel && !!installed && !tuningPage;
+        if (scopedForInstalled && localVersions.length <= 1) {
+          const pleLabel = profileLabel(selectedSize, q4Ple) ?? versionName(selectedSize);
+          const fitNote = versionSummaryText(selectedSize, q4Ple, labelHardware, selectedSize.qwen4 ? quantFit(selectedSize, native, { context, kv: q4Kv, drafter: fitDrafter, ple: q4Ple, pleModel: selectedSize.id }, labelHardware) : null);
+          return <div className="version-static-card" aria-label={[tr('Model version'), selectedFamily?.title, pleLabel].filter(Boolean).join(' · ')}>
+            <span className="version-static-card__main">
+              <strong dir="auto">{pleLabel}</strong>
+              <span className="version-tag">{tr(selectedSize.custom ? 'Custom' : 'Downloaded')}</span>
+            </span>
+            {fitNote && <span className="version-static-card__meta">{fitNote}</span>}
+          </div>;
+        }
+        const pickerVersions = scopedForInstalled ? localVersions : allFamilyVersions;
+        return <VersionPicker native={native} versions={pickerVersions} fullVersions={allFamilyVersions}
+          showRecommended={!scopedForInstalled}
+          familyId={selectedFamily?.family} familyTitle={selectedFamily?.title} selectedId={selectedSize.id} selectedPle={q4Ple} details={expert} downloaded={readyIds}
+          hardware={labelHardware} cache={{ context, kv: q4Kv, drafter: fitDrafter, ple:q4Ple, pleModel:selectedSize.id }}
+          goals={quantRecommendations(pickerVersions, native, { context, kv: q4Kv, drafter: fitDrafter, ple:q4Ple, pleModel:selectedSize.id }, deviceError ? null : labelHardware)}
+          unavailable={v => quantUnavailable(v, native)}
+          onSelect={id => {
+            const next = selectedFamily?.sizes.find(v => v.id === id);
+            if (next && !quantUnavailable(next, native) && pinVersion(id)) setEngineTab(false);
+          }} onOwnGguf={() => (onImport ?? onOtherModels)()}/>;
+      })()}</div>
       {tr(!unavailable && fitState === 'ssd' && !isQ4Selected && !isLingSelected ? <p className="small muted native-spill-note"><Icon name="disk" size={16}/>{tr("may run slower")}</p> : null)}
       {tr(isGgufSelected && selectedSize?.hy4?.fit?.level === 'tight' ? <p className="small muted native-spill-note"><Icon name="warning" size={16}/>{tr("This build wants about {0} GB of RAM and this PC has {1} GB: the experts that do not fit are read from the SSD, which is much slower.", [selectedSize.hy4.ram_need_gb, Math.round(pcRam ?? 0)])}{tr(selectedSize.hy4.fit.suggest ? <> {tr("The less-RAM build needs about {0} GB.", [selectedFamily?.sizes.find(s => s.model === selectedSize.hy4!.fit!.suggest)?.ram_needed_gb])}</> : null)}</p> : null)}
       <div className="native-choice__row">
@@ -981,7 +1008,7 @@ export function NativeModels({ onOtherModels, onImport }: {
      </> : null)}
      {!lostTarget && unavailable && !notOffered && !selectedSize?.needsNewerEngine && <p className="small muted" role="status">{tr(unavailable)}</p>}
      <Btn size="sm" icon="engine" variant="ghost" onClick={() => leaveEditor(() => { setPanel(false); setView('engines'); })}>{tr('Manage engines')}</Btn>
-     {installed?.ready ? <EngineWarning native={native} family={selectedFamily?.family} onReview={() => openEngineReview(true)}/> : null}
+     {installed?.ready ? <EngineWarning native={native} family={selectedFamily?.family} onReview={() => leaveEditor(() => { setPanel(false); setView('engines'); })}/> : null}
      {engineUpdate}
      {installed?.update && !selectedSize?.custom ? <V3UpdateCard model={selectedSize!.id} update={installed.update} hint={q4?.update_hint} runningModel={!!loadedSelected} busy={!!active || pending || !!(loadedSelected && inUse(loadedSelected))} job={native?.jobs.filter(j => j.kind === 'update-model' && j.model === selectedSize!.id).at(-1)} onStart={async () => { await perform(async () => { const result = await nativeAction<NativeJob>('operations', { kind: 'update-model', args: { model: selectedSize!.id } }); setJobId(result.id); }); }}/> : null}
      {!active && installed && moveNote(installed) ? <p className="small muted native-move-note" role="status">{tr(moveNote(installed)!)}</p> : null}
@@ -1053,7 +1080,7 @@ export function NativeModels({ onOtherModels, onImport }: {
               <p>{tr(gpuUnavailable(native)!)}</p></div>
               <Btn size="sm" icon="refresh" onClick={retryInventory}>{tr('Check again')}</Btn>
               <Btn size="sm" onClick={() => setView('api')}>{tr('API connections')}</Btn>
-            </section> : view === 'library' && readyIds.size > 0 ? <EngineWarning native={native} family={selectedFamily?.family} onReview={() => setView('engines')}/> : null}
+            </section> : view === 'library' && readyIds.size > 0 ? <EngineWarning native={native} family={libraryWarningFamily ?? selectedFamily?.family} onReview={() => setView('engines')}/> : null}
             {!panel && engineUpdate}
             {view === 'discover' ? <Suspense fallback={<ModelsLoading label={tr('Loading…')}/>}><ModelDiscover native={native} families={families}
                   pending={pendingRow} multiple={expert && multiple}

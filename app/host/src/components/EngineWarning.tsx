@@ -25,7 +25,7 @@ export function EngineWarning({ native, family, onReview }: { native: NativeStat
         ? tr('This engine is for a different GPU. Install the right engine before running this model.')
         : tr('An engine is needed before this model can run.')}</p>
       <div className="engine-warning__actions">
-        {onReview && <Btn size="sm" onClick={onReview}>{tr("Review engine")}</Btn>}
+        {onReview && <Btn size="sm" onClick={onReview}>{tr("Engines")}</Btn>}
         <Btn size="sm" variant="ghost" onClick={() => setHidden(true)}>{tr("Hide")}</Btn>
       </div>
     </div>

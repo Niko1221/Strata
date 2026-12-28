@@ -210,7 +210,16 @@ export function ChatScreen() {
         document.addEventListener('keydown', exit);
         return () => document.removeEventListener('keydown', exit);
     }, [expanded]);
-    const [previews, setPreviews] = useState<PreviewArtifact[]>([]);
+    const previewSessionKey = session?.id ?? '__new__';
+    const [previewStore, setPreviewStore] = useState<{ sessionKey: string; items: PreviewArtifact[] }>({ sessionKey: previewSessionKey, items: [] });
+    const previews = previewStore.sessionKey === previewSessionKey ? previewStore.items : [];
+    const setPreviews = useCallback((next: PreviewArtifact[] | ((old: PreviewArtifact[]) => PreviewArtifact[])) => {
+        setPreviewStore(prev => {
+            const base = prev.sessionKey === previewSessionKey ? prev.items : [];
+            const items = typeof next === 'function' ? next(base) : next;
+            return prev.sessionKey === previewSessionKey && prev.items === items ? prev : { sessionKey: previewSessionKey, items };
+        });
+    }, [previewSessionKey]);
     const [selectedPreview, setSelectedPreview] = useState<string | null>(null);
     const timeSkipRuns = (session?.timeSkips ?? []).filter(run => session?.messages.some(m => m.timeSkipId === run.id && m.role === 'assistant') && (!run.job || (run.job.files?.length ?? 0) > 0));
     const runTabs = timeSkipRuns.map((run, i) => ({ id: timeSkipTabId(run.id), title: timeSkipRuns.length > 1 ? `Time-skip ${i + 1}` : 'Time-skip', icon: 'branch' as const, controls: 'time-skip-content' })).filter(tab => !session?.closedPreviews?.includes(tab.id));
@@ -287,7 +296,7 @@ export function ChatScreen() {
         const items = messageArtifacts(session?.messages);
         if (items.length)
             setPreviews(old => syncArtifacts(old, items, session?.closedPreviews));
-    }, [previewCount]);
+    }, [session?.id, previewCount]);
     const localUrls = useRef<string[]>([]);
     useEffect(() => {
         const id = session?.previewOpen;

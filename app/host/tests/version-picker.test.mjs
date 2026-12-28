@@ -33,7 +33,7 @@ test('IQ3_S downloaded and recommended: it is at the top once, with its readines
   const rows = qwen38.map(v => ({ v, ready: v.id === 'iq3_s', goal: v.id === 'iq3_s' ? 'system' : undefined }));
   const shortlist = quantShortlist(rows, 'iq3_s');
   assert.deepEqual(shortlist.map(r => [r.v.id, r.ready]), [['iq3_s', true]]);
-  assert.doesNotMatch(source, /version-tag--pick/);
+  assert.match(source, /version-rank-badge/);
 });
 
 test('the recommended versions from us come first, in order, then the downloaded ones, then the rest', () => {
@@ -58,15 +58,15 @@ test('no downloads and no pick: everything is in the one list below, and the fir
   assert.ok(!more.some(x => x.id === 'iq3_s' || x.id === 'gyro-gyro-s'));
 });
 
-test("the list writes Fits nowhere; only 'may run slower' is a word", () => {
+test("the list uses single-line Discover fit bands (Fits / Likely to fit / May run slower)", () => {
   const big = { id: 'x', download_gb: 111, memory_gb: 78 }, small = { id: 'y', download_gb: 66, memory_gb: 35 };
   assert.equal(versionFit(small, { ram_gb: 128, vram_gb: 24 }), 'fits');
   assert.equal(versionFit(big, { ram_gb: 64, vram_gb: 12 }), 'ssd', 'part of the experts read from the SSD');
   assert.equal(versionFit(small, null), 'unknown', 'no hardware figures: no claim');
-  assert.ok(!/'Fits'|"Fits"|Fits with SSD streaming/.test(source), 'no Fits word in the picker');
-  assert.match(source, /fit === 'ssd'/);
-  assert.match(source, /'May read from SSD'/);
-  assert.match(source, /fit === 'unknown'/);
+  assert.match(source, /'Fits'/);
+  assert.match(source, /'Likely to fit'/);
+  assert.match(source, /'May run slower'/);
+  assert.doesNotMatch(source, /Fits with SSD streaming/);
   assert.doesNotMatch(source, /Compact · fastest|High accuracy|Maximum detail/);
 });
 
@@ -101,7 +101,8 @@ test('the size is the files without the lookup table (fit_gb): UD-IQ4_XS-v31 is 
 
 test("the list is for one base model: the page passes only the chosen model's versions", async () => {
   const screen = await readFile(new URL('../src/components/NativeModels.tsx', import.meta.url), 'utf8');
-  assert.match(screen, /<VersionPicker [^>]*versions=\{selectedFamily\?\.sizes \?\? \[\]\}/);
+  assert.match(screen, /const allFamilyVersions = selectedFamily\?\.sizes \?\? \[\];/);
+  assert.match(screen, /<VersionPicker [^>]*versions=\{pickerVersions\} fullVersions=\{allFamilyVersions\}/);
   assert.ok(!/models=\{families\}/.test(screen));
 });
 

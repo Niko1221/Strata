@@ -92,10 +92,11 @@ export function SettingsEngine() {
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<{ message: string; detail?: string } | null>(null);
   const [said, setSaid] = useState('');
-  const [activateAfter, setActivateAfter] = useState<{ family: string; version: string; identity: string } | null>(null);
+  const [activateAfter, setActivateAfter] = useState<{ family: string; version: string; identity: string; jobId?: string } | null>(null);
   const autoChecked = useRef(false);
 
-  const job = native?.jobs.slice().reverse().find(j => ['engine-choice', 'update-engine', 'compare-engines'].includes(j.kind));
+  const job = (activateAfter?.jobId ? native?.jobs.find(j => j.id === activateAfter.jobId) : undefined)
+    ?? native?.jobs.slice().reverse().find(j => ['engine-choice', 'update-engine', 'compare-engines'].includes(j.kind));
   const jobsActive = !!native?.jobs.some(j => j.state === 'running');
   const running = !!native?.instances.some(i => i.status !== 'error');
   const busy = jobsActive || running || !!list?.busy;
@@ -113,30 +114,41 @@ export function SettingsEngine() {
 
   // Automatically check available engine versions inline when opening the Engines tab (no modal popup!).
   useEffect(() => {
-    if (!enabled || autoChecked.current || checking || jobsActive) return;
+    if (!list?.available || autoChecked.current || checking || jobsActive) return;
     autoChecked.current = true;
     setChecking(true);
     void api.post<{ offers?: EngineOffer[] }>('/api/engines/check', {})
       .then(() => reload())
       .catch(() => undefined)
       .finally(() => setChecking(false));
-  }, [enabled, checking, jobsActive, reload]);
+  }, [list?.available, checking, jobsActive, reload]);
 
-  // After an inline engine download completes, automatically activate it as the family default.
+  // After an inline engine download completes, refresh & surface failure or activate as family default.
   useEffect(() => {
-    if (!activateAfter || jobsActive || !list?.available) return;
+    if (!activateAfter || jobsActive) return;
+    const tracked = activateAfter.jobId ? native?.jobs.find(j => j.id === activateAfter.jobId) : job;
+    if (tracked?.state === 'running') return;
+    if (tracked?.state === 'error') {
+      setError({ message: tracked.error || tracked.summary || tr('Engine download failed.'), detail: tracked.details });
+      setActivateAfter(null);
+      return;
+    }
+    if (!list?.available) return;
     const targetGroup = list.families.find(g => g.family === activateAfter.family);
     const installed = targetGroup?.engines.find(e =>
       (activateAfter.identity && e.identity === activateAfter.identity) || e.version === activateAfter.version
     );
-    if (!installed || installed.active) {
-      setActivateAfter(null);
+    if (!installed) {
+      if (tracked?.state === 'done') {
+        void reload();
+        setActivateAfter(null);
+      }
       return;
     }
     setActivateAfter(null);
-    if (!installed.fits || !canUseEngine(installed)) return;
+    if (installed.active || !installed.fits || !canUseEngine(installed)) return;
     void activateInline(targetGroup!, installed, 'follow');
-  }, [activateAfter, jobsActive, list]);
+  }, [activateAfter, jobsActive, list, job?.state, job?.id]);
 
   const picked = review && review.action !== 'stage' ? review.engine : null;
   const needNewer = picked && review?.action === 'use' ? modelsNeedingNewer(native, picked) : [];
@@ -166,7 +178,7 @@ export function SettingsEngine() {
     setError(null);
     try {
       await reload();
-      if (enabled && !jobsActive) {
+      if (list?.available && !jobsActive) {
         await api.post('/api/engines/check', {}).catch(() => undefined);
         await reload();
       }
@@ -256,16 +268,21 @@ export function SettingsEngine() {
     setError(null);
     setSaid('');
     try {
-      if (offer.identity && enabled) {
-        await api.post('/api/engines/stage', {
+      let started: NativeJob | undefined;
+      if (offer.identity && list?.available) {
+        const res = await api.post<{ job?: NativeJob }>('/api/engines/stage', {
           family: group.family,
           revision: group.revision,
           identity: offer.identity,
         });
+        started = res?.job;
       } else {
-        await api.post('/api/native/operations', { kind: 'update-engine', args: { firstRun: true } });
+        started = await api.post<NativeJob>('/api/native/operations', {
+          kind: 'update-engine',
+          args: { firstRun: true, wantEngine: true, family: group.family },
+        });
       }
-      setActivateAfter({ family: group.family, version: offer.version, identity: offer.identity });
+      setActivateAfter({ family: group.family, version: offer.version, identity: offer.identity, jobId: started?.id });
       void refreshNative(true);
       await reload();
     } catch (e) {
@@ -349,14 +366,15 @@ export function SettingsEngine() {
 
   function renderAvailableRow(group: EngineGroup, offer: EngineOffer) {
     const key = `stage:${group.family}:${offer.identity || offer.version}`;
-    const isDownloading = pendingKey === key || (jobsActive && job?.kind === 'update-engine' && activateAfter?.family === group.family && activateAfter.version === offer.version);
+    const tracked = activateAfter?.family === group.family && activateAfter.version === offer.version;
+    const isDownloading = pendingKey === key || (tracked && (!job || job.state === 'running' || jobsActive));
     const meta = formatEngineMeta({
       backend: offer.backend || group.engines[0]?.backend || defaultBackend,
       variant: offer.variant || group.engines[0]?.variant,
       bytes: offer.bytes,
       released_at: offer.released_at,
     }, localeTag());
-    const progress = isDownloading ? jobProgressText(job, offer.bytes) : '';
+    const progress = isDownloading ? (jobProgressText(job, offer.bytes) || tr('Downloading…')) : '';
     const installable = offer.installable !== false && (!!offer.identity || !enabled);
     return <li className="engine-version-row engine-version-row--available" key={`avail:${offer.version}:${offer.identity || 'rel'}`}>
       <div className="engine-version-row__info">
@@ -398,7 +416,7 @@ export function SettingsEngine() {
         <Btn size="sm" icon="refresh" className={refreshing ? 'engine-btn--spinning' : undefined} aria-busy={refreshing || undefined} disabled={pending} onClick={() => void refreshInline()}>
           {tr('Refresh')}
         </Btn>
-        {enabled && <Btn size="sm" icon="refresh" className={checking ? 'engine-btn--spinning' : undefined} aria-busy={checking || undefined} disabled={disabled} onClick={() => void checkInline()}>
+        {list?.available && <Btn size="sm" icon="refresh" className={checking ? 'engine-btn--spinning' : undefined} aria-busy={checking || undefined} disabled={disabled} onClick={() => void checkInline()}>
           {checking ? tr('Checking…') : tr('Check for updates')}
         </Btn>}
       </div>
@@ -473,9 +491,10 @@ export function SettingsEngine() {
         {extraOffers.slice(0, 3).map(offer => {
           const syntheticGroup: EngineGroup = { family: offer.family, shape: offer.family.startsWith('shape:') ? offer.family.slice(6) : undefined, title: null, engines: [] };
           const key = `stage:${syntheticGroup.family}:${offer.identity || offer.version}`;
-          const isDownloading = pendingKey === key || (jobsActive && job?.kind === 'update-engine' && activateAfter?.family === syntheticGroup.family && activateAfter.version === offer.version);
+          const tracked = activateAfter?.family === syntheticGroup.family && activateAfter.version === offer.version;
+          const isDownloading = pendingKey === key || (tracked && (!job || job.state === 'running' || jobsActive));
           const meta = formatEngineMeta({ backend: offer.backend || defaultBackend, variant: offer.variant, bytes: offer.bytes, released_at: offer.released_at }, localeTag());
-          const progress = isDownloading ? jobProgressText(job, offer.bytes) : '';
+          const progress = isDownloading ? (jobProgressText(job, offer.bytes) || tr('Downloading…')) : '';
           return <li className="engine-version-row engine-version-row--available" key={offer.identity || offer.version}>
             <div className="engine-version-row__info">
               <div className="engine-version-row__top">

@@ -10,50 +10,20 @@ import { ModelLogo } from './ModelLogo';
 import { RetryButton } from './ModelFeedback';
 import { distinctName, duplicateCustomIds, familyKey, matchesModel, modelTerms, versionKey } from '../lib/model-search';
 import { useModelScroll } from '../lib/use-model-scroll';
-import { VersionPicker, versionMemoryGb } from './VersionPicker';
+import { VersionPicker } from './VersionPicker';
 import { defaultDiscoverVersion, formatGb, quantAttribution, quantGoalLabel, versionName } from '../lib/quant-picker';
 import { discoverAction, transferGb, modelSuggestion } from '../lib/discover-actions';
 import { instanceReady } from '../lib/no-model';
 import { navigate } from '../lib/router';
 import { inUse, modelActionText, type LibraryEntry } from '../lib/model-library';
-import type { FitHardware } from '../lib/native-fit';
+import { discoverFitStatus, discoverMemoryGb } from '../lib/native-fit';
 import { Btn, Icon, IconBtn, Select } from './ui';
 import '../styles/model-discover.css';
 
+export { discoverFitStatus, discoverMemoryGb };
+
 type Filter = 'all' | 'fits' | 'downloaded' | 'images';
 const PAGE_SIZE = 24;
-
-/** Single-line total VRAM + System RAM needed for a version, strictly excluding PLE / Engram lookup tables. */
-export function discoverMemoryGb(v: CatalogVersion): number | null {
-  const direct = versionMemoryGb(v);
-  if (direct != null && direct > 0) return direct;
-  if (v.qwen4) {
-    const q = v.qwen4;
-    const vram = q.vram_need_gib ?? q.placement?.vram_gb;
-    const ram = q.ram_need_gib ?? q.placement?.ram_gb;
-    if (q.unified && typeof ram === 'number' && Number.isFinite(ram) && ram > 0) return ram;
-    if (typeof vram === 'number' && Number.isFinite(vram) && vram > 0) return vram;
-  }
-  const placement = (v.hy4 ?? v.inkling ?? v.ling32 ?? v.nemochonk ?? v.glimmer ?? v.dsv41)?.placement;
-  if (placement && Number.isFinite(placement.vram_gb) && Number.isFinite(placement.ram_gb) && placement.vram_gb + placement.ram_gb > 0) {
-    return Math.round((placement.vram_gb + placement.ram_gb) * 10) / 10;
-  }
-  return null;
-}
-
-/** Fit tier from total memory needed (excluding PLE) vs total (VRAM + System RAM, or unified RAM):
- *  > 7 GB headroom => 'fits' ("Fits"), 0..7 GB headroom => 'likely' ("Likely to fit"), < 0 => 'slower' ("May run slower"). */
-export function discoverFitStatus(memoryGb: number | null, hardware: FitHardware | null | undefined): 'fits' | 'likely' | 'slower' | 'unknown' {
-  if (memoryGb == null || !Number.isFinite(memoryGb) || memoryGb <= 0 || !hardware) return 'unknown';
-  const ram = Number(hardware.ram_gb ?? 0);
-  const vram = hardware.shared ? 0 : Number(hardware.vram_gb ?? 0);
-  const total = (Number.isFinite(ram) && ram > 0 ? ram : 0) + (Number.isFinite(vram) && vram > 0 ? vram : 0);
-  if (total <= 0) return 'unknown';
-  const margin = total - memoryGb;
-  if (margin > 7) return 'fits';
-  if (margin >= 0) return 'likely';
-  return 'slower';
-}
 
 type DiscoverProps = {
   native: NativeState;

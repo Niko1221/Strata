@@ -22,8 +22,11 @@ export function useChatFiles(session: Session | null, previews: PreviewArtifact[
                 read: () => ({ ...draftPreview(file), title: name }),
             });
         }
-        return collectFiles(session?.messages ?? [], previews, drafts);
-    }, [session?.messages, previews, files, photos]);
+        // Scope inline previews strictly to the active chat so another chat's files never bleed in.
+        const sid = session?.id ?? 'chat';
+        const scopedPreviews = previews.filter(p => !p.id.startsWith('inline:') || p.id.startsWith(`inline:${sid}:`));
+        return collectFiles(session?.messages ?? [], scopedPreviews, drafts);
+    }, [session?.id, session?.messages, previews, files, photos]);
 }
 
 /** A slow disk read can't select a different chat's preview, revive a closed

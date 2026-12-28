@@ -327,5 +327,7 @@ test('ready IDs respect a missing engine and a short placement while preserving 
   n.engine.shapes[1].backend = 'cuda';
   assert.deepEqual([...quantReadyIds(n)],[v.id]);
   v.qwen4.main_route = true;
+  assert.deepEqual([...quantReadyIds(n)],[v.id]);
+  n.engine.shapes[1].backend = 'hip';
   assert.deepEqual([...quantReadyIds(n)],[]);
 });

@@ -280,7 +280,24 @@
   border-top: 1px solid var(--ui-rule);
   pointer-events: none;
 }
-.app .nav__foot .navitem { border-radius: 9px; padding-inline: 12px; text-align: start; }
+.app .nav__foot .navitem {
+  border-radius: 9px;
+  padding-inline: 12px;
+  text-align: start;
+  line-height: 1.2;
+}
+.app .nav__foot .navitem .st-icon {
+  display: block;
+  flex: none;
+}
+.app .nav__foot .navitem .navitem__text {
+  display: inline-block;
+  line-height: 1.2;
+  transform: translateY(1.5px);
+}
+.app .nav__foot .nav__more {
+  line-height: 1.2;
+}
 .app .nav__foot .navitem[aria-current='page'] { font-weight: 500; }
 .app .nav__foot .nav__more[aria-expanded='true'] { background: var(--st-fill-press); }
 .app .nav__foot .enginechip {
@@ -537,7 +554,9 @@
   }
 }
 @media (hover: none) {
-  .app .ws__row > .st-btn--icon,
+  .app .ws__row .ws__actions {
+    display: flex;
+  }
   .app .ws__session .session-overflow {
     opacity: 1;
     pointer-events: auto;

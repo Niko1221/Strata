@@ -109,5 +109,8 @@
  "uiRev2_33": "Diese Engine verwenden",
  "uiRev2_34": "Engine herunterladen und verwenden",
  "uiRev2_35": "Im Release-Archiv verfügbar",
- "uiRev2_36": "Verbinden Sie eine benutzerdefinierte oder lokale OpenAI-/Anthropic-Server-URL."
+ "uiRev2_36": "Verbinden Sie eine benutzerdefinierte oder lokale OpenAI-/Anthropic-Server-URL.",
+ "uiRev3_01": "Beste Wahl",
+ "uiRev3_02": "Für diesen Computer konnte kein kompatibles Engine-Paket heruntergeladen werden.",
+ "uiRev3_03": "Engines können in der installierten Strata-App verwaltet werden."
 }

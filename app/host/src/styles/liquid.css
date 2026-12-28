@@ -597,9 +597,21 @@ body {
    the actions join it on hover. */
 .ws__row {
   position: relative;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  border-radius: var(--st-r-item);
+  transition: background-color var(--st-t-micro) var(--st-ease-standard);
+}
+.ws__row:hover {
+  background: var(--st-fill-hover);
 }
 .ws__row.is-active {
   background: transparent;
+}
+.ws__row.is-active:hover {
+  background: var(--st-fill-hover);
 }
 .ws__row.is-active .ws__name {
   color: var(--st-ink);
@@ -607,28 +619,38 @@ body {
 .ws__row.is-active .ws__name .st-icon {
   color: var(--st-ink-soft);
 }
-.ws__row > .st-btn--icon {
-  position: absolute;
-  top: 50%;
-  right: 2px;
-  width: 28px;
-  height: 28px;
-  translate: 0 -50%;
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity var(--st-t-micro) var(--st-ease-standard);
+.ws__row .ws__name {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
 }
-.ws__row > .st-btn--icon:nth-last-child(2) {
-  right: 30px;
+.ws__row .ws__name:hover {
+  background: transparent;
 }
-/* a third action (New chat in this workspace, #4913) on a row that also has Rename and Remove */
-.ws__row > .st-btn--icon:nth-last-child(3) {
-  right: 58px;
+.ws__row .ws__name > span {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
-.ws__row:hover > .st-btn--icon,
-.ws__row:focus-within > .st-btn--icon {
-  opacity: 1;
-  pointer-events: auto;
+.ws__actions {
+  display: none;
+  align-items: center;
+  flex-shrink: 0;
+  gap: 1px;
+  padding-inline-end: 3px;
+}
+.ws__row:hover .ws__actions,
+.ws__row:focus-within .ws__actions {
+  display: flex;
+}
+.ws__actions > .st-btn--icon {
+  width: 26px;
+  height: 26px;
+  min-width: 26px;
+  min-height: 26px;
+  flex-shrink: 0;
 }
 
 .ws__session {

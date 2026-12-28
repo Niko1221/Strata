@@ -107,8 +107,10 @@ test('a saved Qwen4 load requires the right engine and model ID but can opt into
     version.qwen4.mode = 'short';
     assert.equal(libraryAction({id,saved,version},native),'unsupported');
     version.qwen4.mode = 'resident';
-    native.engine = {usable:false,shapes:[{shape:'q4_lite',usable:true}]};
+    native.engine = {usable:false,shapes:[{shape:'inkling2',usable:true}]};
     assert.equal(libraryAction({id,saved,version},native),'unsupported');
+    native.engine = {usable:false,shapes:[{shape:'q4_lite',usable:true,backend:'cuda'}]};
+    assert.equal(libraryAction({id,saved,version},native),'load');
     version.qwen4.main_route = false;
     assert.equal(libraryAction({id,saved,version},native),'load');
 });

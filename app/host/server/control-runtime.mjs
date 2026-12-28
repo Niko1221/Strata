@@ -366,7 +366,13 @@ export function createControl({ control = findControl(), env = process.env, run 
       const args = ['update', '--output', 'jsonl', ...feedArgs(feed), ...(engine ? (wantEngine ? ['--want-engine'] : []) : ['--no-engine']), ...(withControl ? [] : ['--no-control']),
         ...(stageControl ? ['--stage-control', stageControl] : []), ...(expectedControl ? ['--expected-control', expectedControl] : []),
         ...(appVersion ? ['--app-version', appVersion] : []), ...(stageEngine ? ['--stage-engine', stageEngine] : []), ...(force ? ['--force'] : []), ...(stopModel ? ['--stop-model'] : [])];
-      const result = await callWantingEngine(args, { timeoutMs: 3 * 3600_000, acquire: true, onLine: onEvent ?? (() => {}), signal });
+      let result = await callWantingEngine(args, { timeoutMs: 3 * 3600_000, acquire: true, onLine: onEvent ?? (() => {}), signal });
+      if (stageEngine && result.code === 2 && /unrecognized arguments?:?[^\n]*--stage-engine/i.test(`${result.stderr ?? ''}\n${result.text ?? ''}`)) {
+        const fallbackArgs = args.filter((a, i, arr) => a !== '--stage-engine' && arr[i - 1] !== '--stage-engine');
+        if (engine && !fallbackArgs.includes('--want-engine')) fallbackArgs.push('--want-engine');
+        if (!fallbackArgs.includes('--force')) fallbackArgs.push('--force');
+        result = await callWantingEngine(fallbackArgs, { timeoutMs: 3 * 3600_000, acquire: true, onLine: onEvent ?? (() => {}), signal });
+      }
       if (result.json?.ok) { invalidateEngineStatus(); return result.json; }
       const failed = result.json?.results?.find?.(r => r.status === 'failed');
       if (failed) throw Object.assign(new ControlError(failed.error, { exitCode: failed.exit_code ?? result.code, output: result.json }), { code: result.code === 7 && !UPDATE_LOCK_HELD.test(failed.error ?? '') ? 'engine_serving' : result.code === 7 ? 'update_busy' : 'update_failed' });

@@ -562,11 +562,11 @@ html[data-motion='reduced'] .dictation-feedback, html[data-motion='reduced'] .di
 .native-field-grid { display:grid; grid-template-columns:1fr 1fr; gap:16px; margin-top:0; padding:16px 0; border-top:1px solid var(--st-line-soft); }
 .native-field-grid[data-single] { grid-template-columns:1fr; }
 .native-field-grid[data-single] > .input-field { display:grid; grid-template-columns:minmax(0,1.4fr) minmax(170px,210px); align-items:center; gap:20px; }
-.native-settings-file { border-top:1px solid var(--st-line-soft); padding:15px 0; display:grid; gap:12px; }
+.native-settings-file { border-top:1px solid var(--ui-rule); margin-top:20px; padding:18px 0 4px; display:grid; gap:12px; }
 .native-settings-file__row { display:flex; align-items:center; justify-content:space-between; gap:20px; }
 .native-settings-file__row > span { flex:1; min-width:0; }
-.native-settings-file__row strong { display:block; font-size:13px; font-weight:600; line-height:1.35; }
-.native-settings-file__row small { display:block; margin-top:4px; line-height:1.5; color:var(--st-ink-muted); font-size:12px; }
+.native-settings-file__row strong { display:block; font-size:var(--st-fs-md); font-weight:600; line-height:1.35; }
+.native-settings-file__row small { display:block; margin-top:4px; line-height:1.5; color:var(--st-ink-muted); font-size:var(--st-fs-sm); }
 .native-settings-file__row > .st-btn { flex-shrink:0; }
 .native-unprepared-note { margin:0; padding-top:15px; border-top:1px solid var(--st-line-soft); }
 .native-gpu-options { display:grid; gap:8px; margin-top:14px; }
@@ -640,8 +640,8 @@ html[data-motion='reduced'] .dictation-feedback, html[data-motion='reduced'] .di
 .native-mcp-list>div { display:flex; gap:12px; align-items:center; border:1px solid var(--st-line); padding:12px; border-radius:10px; }
 .native-mcp-list>div>span { flex:1; min-width:0; font-size:13px; }
 .native-mcp-list small { display:block; font-size:11px; color:var(--st-ink-muted); overflow-wrap:anywhere; margin-top:5px; }
-.native-mcp-json { margin-top:18px; }
-.native-mcp-json summary { font-size:12px; cursor:pointer; }
+.native-mcp-json:not(.native-mcp-disclosure) { margin-top:18px; }
+.native-mcp-json:not(.native-mcp-disclosure) summary { font-size:var(--st-fs-sm); cursor:pointer; }
 
 .native-model-toolbar{display:flex;align-items:center;gap:12px;padding:0 0 20px;margin-bottom:20px;border-bottom:1px solid var(--st-line)}
 .native-toolbar-summary{display:flex;align-items:center;gap:10px;flex:1;min-width:0;flex-wrap:wrap}.native-toolbar-summary small{color:var(--st-ink-muted)}

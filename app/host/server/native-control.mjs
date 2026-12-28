@@ -2041,7 +2041,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
  }
  async function componentSteps(job,subject,args={}){
   const onEvent=event=>{
-   if(event.event==='progress'){job.summary=`Downloading: ${event.percent}%`;job.result={install:{step:job.summary,download:{file:event.label,percent:event.percent}}};}
+   if(event.event==='progress'){job.summary=`Downloading: ${event.percent}%`;job.progress={done:event.done,total:event.total,percent:event.percent};job.result={install:{step:job.summary,download:{file:event.label,percent:event.percent}}};}
    else if(event.event==='phase'&&PHASE_TEXT[event.phase])job.summary=PHASE_TEXT[event.phase];
    else if(event.event==='waiting')job.summary='Waiting for the running model to stop…';
    emit();
@@ -2055,12 +2055,14 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
     const done=await control.update({engine:true,control:false,stageEngine:args.stageEngine,wantEngine:true,onEvent,signal:job.abort.signal});
     return {summary:done.results?.[0]?.note??updateSummary(done),result:done};
    }
-   if(snapshot.engine?.pinned || snapshot.engine?.usable && typeof control.engines==='function')
+   const explicitInstall=args.wantEngine===true||args.firstRun===true;
+   if(!explicitInstall&&(snapshot.engine?.pinned || snapshot.engine?.usable && typeof control.engines==='function'))
     throw new Error('Review installed versions in Models > Engines before changing engines.');
    /* A model is loaded and the person said yes to stopping it (the dialog names it): Control downloads while it serves, stops it cleanly, updates, and leaves it stopped.
       Whatever the result, the models it stopped are kept so the app offers to start them again, on the new engine or, after a failed update, on the old one. */
    const gate=args.stopModel===true&&instances.size?updateGate(job,args.onStopping):null;
-   try{/* force: the person pressed Update, so a version that failed its test start here earlier (held back for a day) is tried again (QAGUI-LIN 0213) */const done=await control.update({engine:true,control:false,force:true,stopModel:!!gate,onEvent:gate?e=>{onEvent(e);gate.event(e);}:onEvent,signal:job.abort.signal});gate?.finish(true);return {summary:updateSummary(done),result:done};}
+   const wantEngine=explicitInstall||!snapshot.engine?.usable;
+   try{/* force: the person pressed Update, so a version that failed its test start here earlier (held back for a day) is tried again (QAGUI-LIN 0213) */const done=await control.update({engine:true,control:false,force:true,wantEngine,stopModel:!!gate,onEvent:gate?e=>{onEvent(e);gate.event(e);}:onEvent,signal:job.abort.signal});gate?.finish(true);const rows=Array.isArray(done?.results)?done.results:[];const engRow=rows.find(r=>r.component==='engine'||(typeof r.component==='string'&&r.component.startsWith('strata-')&&r.component!=='strata-control'));if(explicitInstall&&engRow&&['not-used','none-for-this-pc','wrong-make','not-in-feed','skipped','failed-before'].includes(engRow.status)){throw new Error(engRow.note||engRow.error||'No compatible engine package could be downloaded for this computer.');}return {summary:updateSummary(done),result:done};}
    catch(error){gate?.finish(false);if(gate?.refusal)throw Object.assign(new Error(gate.refusal),{details:`Running outside this app: ${gate.outside.join(', ')}`});throw error;}
   }
   if(job.kind==='update-strata'&&args.seamless===true){

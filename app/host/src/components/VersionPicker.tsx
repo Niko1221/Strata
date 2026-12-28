@@ -7,7 +7,7 @@ import { curatedTopPicks, formatGb, groupedVersions, matchRanges, quantAttributi
 import { quantFit, type QuantGoal } from '../lib/quant-recommendations';
 import type { NativeState } from '../lib/native';
 import { hy4VersionBadge, hy4VersionHint, versionNote, type CatalogVersion } from '../lib/native-catalog';
-import { versionMemoryGb, type CacheChoice, type FitHardware } from '../lib/native-fit';
+import { discoverFitStatus, discoverMemoryGb, versionMemoryGb, type CacheChoice, type FitHardware } from '../lib/native-fit';
 import { cx } from '../lib/format';
 import { Icon, IconBtn } from './ui';
 import { FloatingMenu } from './FloatingMenu';
@@ -24,14 +24,39 @@ export function qwenMemoryText(v: CatalogVersion, ple?: string, hardware?: FitHa
   return [tr('{0} GB VRAM', [formatGb(card).replace(' GB', '')]), tr('{0} RAM', [amount(budget.ram)])];
 }
 
-function memory(v: CatalogVersion, ple?: string, hardware?: FitHardware | null, fit?: string | null) {
-  if (v.qwen4) {
-    if (fit === 'ssd') return tr('May read from SSD');
-    if (fit === 'unknown') return tr('Fit unknown');
-    return qwenMemoryText(v, ple, hardware)?.join(' · ') ?? tr('Fit unknown');
+function resolvedFitTier(v: CatalogVersion, hardware?: FitHardware | null, fit?: string | null): 'fits' | 'likely' | 'slower' | 'unknown' {
+  const memGb = discoverMemoryGb(v);
+  const tier = discoverFitStatus(memGb, hardware);
+  if (tier !== 'unknown') return tier;
+  if (fit === 'fits') return 'fits';
+  if (fit === 'ssd') return 'slower';
+  return 'unknown';
+}
+
+function fitTierWord(tier: 'fits' | 'likely' | 'slower' | 'unknown'): string {
+  if (tier === 'fits') return tr('Fits');
+  if (tier === 'likely') return tr('Likely to fit');
+  if (tier === 'slower') return tr('May run slower');
+  return tr('Fit unknown');
+}
+
+export function versionSummaryText(v: CatalogVersion, ple?: string, hardware?: FitHardware | null, fit?: string | null): string {
+  const memGb = discoverMemoryGb(v);
+  const tier = resolvedFitTier(v, hardware, fit);
+  if (memGb != null && memGb > 0) {
+    return tier !== 'unknown'
+      ? [amount(memGb), fitTierWord(tier)].join(' · ')
+      : [tr('Estimated memory'), amount(memGb)].join(' · ');
   }
-  const size = versionMemoryGb(v);
-  return size ? [tr('Estimated memory'), amount(size)].join(' · ') : tr('Fit unknown');
+  if (v.qwen4) {
+    const qText = qwenMemoryText(v, ple, hardware)?.join(' · ');
+    if (qText) return qText;
+  }
+  return fitTierWord(tier);
+}
+
+function memory(v: CatalogVersion, ple?: string, hardware?: FitHardware | null, fit?: string | null) {
+  return versionSummaryText(v, ple, hardware, fit);
 }
 
 function highlight(text: string, words: string[]) {
@@ -121,14 +146,11 @@ const goalIcon = { system: 'computer', speed: 'bolt', quality: 'layers' } as con
 const groupLabel = (name: string) => name === 'Local files' ? tr(name) : name;
 const versionButtons = '.version-row:enabled, .version-group, .version-all, .version-reset';
 
-/** Crisp monochrome Anron-style numbered badge (1, 2, 3) for curated top quant picks. */
+/** Sleek circular rank medals (1, 2, 3) with clear visual hierarchy for curated top quant picks. */
 function RankIcon({ rank }: { rank: 1 | 2 | 3 }) {
-  return <svg className="version-rank-icon" width="18" height="18" viewBox="0 0 18 18" fill="none" aria-hidden="true">
-    <rect x="1.25" y="1.25" width="15.5" height="15.5" rx="4.75" stroke="currentColor" strokeWidth="1.4"/>
-    {rank === 1 && <path d="M7.6 6.75L9.35 5.3V12.7M7.5 12.7H11.1" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round"/>}
-    {rank === 2 && <path d="M6.85 7.05C6.85 5.95 7.75 5.25 9.05 5.25C10.35 5.25 11.15 5.98 11.15 7.02C11.15 7.95 10.65 8.58 9.25 9.75L6.85 11.8V12.7H11.3" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round"/>}
-    {rank === 3 && <path d="M7.0 6.5C7.35 5.72 8.15 5.25 9.15 5.25C10.35 5.25 11.15 5.9 11.15 6.95C11.15 7.82 10.55 8.48 9.55 8.7C10.68 8.9 11.35 9.6 11.35 10.65C11.35 11.88 10.42 12.75 9.05 12.75C7.95 12.75 7.15 12.28 6.75 11.48" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round"/>}
-  </svg>;
+  return <span className="version-rank-badge" data-rank={rank} aria-hidden="true">
+    {rank}
+  </span>;
 }
 
 /** The menu mounts only while open. Recommendation membership comes from the
@@ -282,9 +304,16 @@ function VersionChoices({ versions, familyId, selectedId, selectedPle, native, h
       : !size || (onDisk && v.remaining_download_gb == null) ? tr('Check download')
       : tr(onDisk ? 'Resume · {0}' : 'Download · {0}', [amount(size)]));
     const fit = reason ? null : quantFit(v, native, cache, hardware);
+    const tier = reason ? null : resolvedFitTier(v, hardware, fit);
+    const memGb = discoverMemoryGb(v);
+    const fitSummary = !reason && tier
+      ? (memGb != null && memGb > 0
+        ? [amount(memGb), fitTierWord(tier)].join(' · ')
+        : fitTierWord(tier))
+      : null;
     const goalLabel = quantGoalLabel(goal);
     const name = distinctName(priority || rank ? versionName(v) : quantCode(v), v.id, repeated);
-    const hint = goal === 'system' ? (fit === 'fits' ? tr('Likely to fit') : '') : goal === 'speed' ? tr('Lower precision') :
+    const hint = goal === 'system' ? (tier === 'fits' || fit === 'fits' ? tr('Likely to fit') : '') : goal === 'speed' ? tr('Lower precision') :
       goal === 'quality' ? tr('Higher precision') : '';
     const table = profileTable(v, ple);
     const subtitle = rank ? [attribution, table] : priority && goal ? [name, table, hint] : [attribution, table, goalLabel];
@@ -300,16 +329,18 @@ function VersionChoices({ versions, familyId, selectedId, selectedPle, native, h
       aria-describedby={groupedReason} onClick={() => choose(v)}>
       <span className="version-row__lead">{rank ? <RankIcon rank={rank}/> : priority ? <Icon name={goal ? goalIcon[goal] : ready ? 'disk' : 'layers'} size={17}/> : null}</span>
       <span className="version-row__body">
-        <strong dir="auto">{highlight(rank ? name : priority && goal ? goalLabel : name, words)}</strong>
+        <span className="version-row__title">
+          <strong dir="auto">{highlight(rank ? name : priority && goal ? goalLabel : name, words)}</strong>
+          {rank === 1 && <span className="version-tag version-tag--pick">{tr('Top pick')}</span>}
+        </span>
         {subtitle.some(Boolean) && <span className="version-row__hint">{highlight(subtitle.filter(Boolean).join(' · '), words)}</span>}
         {badge && <span className="version-tag">{tr(badge)}</span>}
         {reason && !groupedReason && <span className="version-row__fit" data-fit="no">{tr(reason)}</span>}
-        {fit === 'ssd' && <span className="version-row__fit" data-fit="ssd">{tr('May read from SSD')}</span>}
-        {fit === 'unknown' && <span className="version-row__fit">{tr('Fit unknown')}</span>}
+        {fitSummary && <span className="version-row__fit" data-fit={tier === 'slower' ? 'ssd' : tier ?? undefined}>{fitSummary}</span>}
         {v.offered === false && !reason && (v.sourceFamily === 'nemochonk' ? <span className="version-tag" title={v.offered_note ? tr(v.offered_note) : undefined}>{tr("Not available here yet")}</span> : <span className="version-tag">{tr("No longer offered")}</span>)}
         {have && v.update_available && <span className="version-tag">{tr("Update available")}</span>}
         {expanded && <span className="version-row__tech">
-          {[memory(v, ple, hardware, fit), disk && disk > 0 ? tr('On disk') + ' · ' + amount(disk) : ''].filter(Boolean).join(' · ')}
+          {disk && disk > 0 ? <span>{tr('On disk') + ' · ' + amount(disk)}</span> : null}
           {goal && <span>{goal === 'speed' ? tr('Catalog speed pick for GSQ-RCO. Speed varies by device.')
             : goal === 'quality' ? tr('Higher precision within this group uses more memory.')
             : tr('Recommended for this computer')}</span>}
