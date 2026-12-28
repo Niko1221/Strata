@@ -62,6 +62,21 @@ test('a new skill keeps its enabled state, trigger phrases and workspace scope a
   } finally { await host.stop(); await rm(home, { recursive: true, force: true, maxRetries: 3 }).catch(() => {}); }
 });
 
+test('a skill that another window changed since it was opened is not overwritten: the older form is told so', { timeout: 60000 }, async () => {
+  const home = await mkdtemp(join(tmpdir(), 'strata-skill-twice-')), host = await startHost(home);
+  try {
+    const { data: { id } } = await host.call('/api/skills', 'POST', { name: 'Notes', body: 'Old words.', triggers: ['note'] });
+    const save = body => host.call('/api/skills/' + id, 'PATCH', body), now = async () => (await host.call('/api/skills')).data.find(s => s.id === id);
+    assert.equal((await save({ body: 'Words of A.', was: { body: 'Old words.' } })).status, 200);
+    assert.equal((await save({ body: 'Words of A.', was: { body: 'Old words.' } })).status, 200, 'the same save once more');
+    const late = await save({ body: 'Words of B.', was: { body: 'Old words.' } });
+    assert.deepEqual([late.status, (await now()).body], [409, 'Words of A.']);
+    assert.ok(Object.values(JSON.parse(await readFile(join(root, 'src/locales/guic-en.json'), 'utf8'))).includes(late.data.error), 'a sentence that every language has');
+    assert.equal((await save({ triggers: ['b'], was: { triggers: ['note'] } })).status, 200, 'another field is no conflict');
+    assert.deepEqual([(await now()).body, (await now()).triggers], ['Words of A.', ['b']]);
+  } finally { await host.stop(); await rm(home, { recursive: true, force: true, maxRetries: 3 }).catch(() => {}); }
+});
+
 test('import requires the same reviewed folder and keeps original instructions, scope and edits across restarts', { timeout: 60000 }, async () => {
   const home = await mkdtemp(join(tmpdir(), 'strata-import-'));
   const path = join(home, 'incoming', 'notes');

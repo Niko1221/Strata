@@ -236,6 +236,8 @@ test('patched: in a folder with [ ] PowerShell misses files after -LiteralPath; 
   assert.match(r.out, NAME); assert.match(r.out, /\]\ntext of a\nFalse$/, 'PowerShell mends this itself now: take the line out'); assert.equal(s.text('shop [1]/enc/b.txt'), 'y\r\n');
   for (const c of missed.split('; ').slice(0, 2)) assert.ok(told(c), c);
   for (const c of ['Get-Content -LiteralPath "$PWD\\enc\\a.txt"', 'Get-Content enc/a.txt', "Set-Content enc/b.txt 'y'"]) assert.ok(!told(c), c); assert.ok(!told(missed, s.top), 'not in other folders');
+  // In a folder with a backtick such a name is found. The line about [ ] stood there too, and was wrong.
+  const tick = s.at('a`b'); mkdirSync(join(tick, 'enc'), { recursive: true }); writeFileSync(join(tick, 'enc', 'a.txt'), 'text of a\r\n'); assert.ok(!told(missed, tick)); assert.equal(s.run("Get-Content -LiteralPath 'enc/a.txt'; Test-Path -LiteralPath:.\\enc\\a.txt; Set-Content enc/b.txt 'y'; (Get-Location).ProviderPath", tick).out, 'text of a\nTrue\n' + tick); assert.equal(readFileSync(join(tick, 'enc', 'b.txt'), 'utf8'), 'y\r\n');
   assert.equal(s.run('Get-Content -LiteralPath "$PWD\\enc\\a.txt"; Set-Content -LiteralPath "$PWD\\enc\\b.txt" y; Get-Content enc/a.txt', own).out, 'text of a\ntext of a', 'the advice is right'); assert.equal(s.text('shop [1]/enc/b.txt'), 'y\r\n');
   assert.equal(s.run(`Set-Content '${s.at('made\\c.txt')}' z; Write-Output 'sc'`, own).out, 'sc', 'a full path somewhere else works, a word is no command'); assert.equal(s.text('made/c.txt'), 'z\r\n');
 });

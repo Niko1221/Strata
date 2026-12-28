@@ -96,7 +96,7 @@ test('step ID and its execution constraints survive removing a duplicate and add
 
 test('invalid edits are refused before saving, and the host rejects oversized requests independently', async t => {
   t.mock.method(globalThis, 'fetch', () => assert.fail('invalid edit reached the network'));
-  for (const invalid of [Array(13).fill({ text: 'Step' }), [{ text: 'X'.repeat(141) }], [{ text: 'Step', detail: 'x'.repeat(221) }]]) {
+  for (const invalid of [Array(41).fill({ text: 'Step' }), [{ text: 'X'.repeat(141) }], [{ text: 'Step', detail: 'x'.repeat(221) }]]) {
     await assert.rejects(P.planEdit('limits', fixture(), invalid), /limits/);
     assert.throws(() => editedSteps(invalid), { code: 'plan-steps' });
   }
@@ -147,4 +147,10 @@ test('a goal starts in Ask first only in the reviewed chat, and a failed approva
     assert.equal(runs.length, 2, 'no replay on failure');
     await S.flushSessions();
   } finally { fake.restore(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('words after /goal typed during a reply: the host did them, the page says so in the chat, and nothing waits', async t => {
+  const answer = { ok: true, command: 'goal', text: 'Paused. Your files stay as they are.', said: [{ text: 'Paused. Your files stay as they are.', key: 'x' }] }, waits = [{ id: 'm', text: 'other', deliverAt: 'step' }]; let got; P.applyQueueFrame('typed', waits);
+  t.mock.method(globalThis, 'fetch', async () => Response.json(answer)); assert.equal(await P.queueMessage('typed', '/goal pause', 'r', x => { got = x; }), true); assert.deepEqual([got.text, P.queueOf('typed')], [answer.text, waits]);
+  const S = await load("export * from './src/lib/store';"), { id } = S.newSession(); S.rememberReceipt(id, got); const s = S.getState().sessions.find(x => x.id === id); assert.deepEqual(s.messages.map(m => [m.role, m.content]), [['assistant', answer.text]]); assert.ok(!s.waitingInputs?.length);
 });

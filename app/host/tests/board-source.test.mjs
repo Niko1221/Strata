@@ -153,3 +153,10 @@ test('unchanged tasks and approvals do not repaint, stale approvals are discarde
   assert.match(getSnapshot().approvalError, /verify/);
   off();
 });
+
+test('the goals that ask for the person come with the approvals', async t => {
+  const { subscribe, calls, getSnapshot } = await host(t), off = subscribe(() => {}); assert.equal(getSnapshot().goals, null, 'not known yet'); const goals = [{ chatId: 'c', at: 5, said: [] }];
+  calls[0].answer({ tasks: [] }); calls[1].answer({ chats: [], goals }); await setImmediate(); await setImmediate(); assert.deepEqual([getSnapshot().goals, getSnapshot().pending], [goals, []]);
+  window.dispatchEvent(new Event('strata:goals')); assert.deepEqual(calls.slice(2).map(c => c.url), ['/api/agent/pending'], 'a goal changed: asked at once, only for this'); calls[2].answer({ chats: [], goals: [] }); await setImmediate(); await setImmediate(); assert.deepEqual(getSnapshot().goals, [], 'news of the goals alone');
+  off(); window.dispatchEvent(new Event('strata:goals')); assert.equal(calls.length, 3);
+});

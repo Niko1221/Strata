@@ -266,7 +266,7 @@ test('strata-context plugin isolates Context Optimizer lock and /strata-context 
       tokenMeter: meter,
       llm,
       on: () => {},
-      inject: (_deps, fn) => fn({ commands: { register: def => registered.set(def.name, def) } }),
+      inject: (_deps, fn) => fn({ on: () => {}, commands: { register: def => registered.set(def.name, def) } }),
     };
 
     applyContextPlugin(ctx, {

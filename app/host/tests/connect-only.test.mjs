@@ -36,6 +36,12 @@ test('the generic entry opens the chooser before credentials while explicit comp
   assert.match(s, /matches.length !== 1/);
 });
 
+test('Connect an API: the only model of a server is chosen at once, and a list of several comes into sight', () => {
+  const s = src('src/components/SettingsModels.tsx'), found = /setAvailable\(data\.models\);\s*if \(data\.models\.length === 1 && !draft\.models\.length\) update\(\{ models: data\.models \}\);[^\n]*\s*else setNotice\(/;
+  assert.match(s, found, 'one model, none chosen before: chosen'); assert.match(s, /if \(available\.length\) found\.current\?\.scrollIntoView/); assert.match(s, /className="provider-models" ref=\{found\}/);
+  assert.match(s, /const canSave = [^;]*!!draft\.models\.length/, 'without a chosen model nothing can be saved');
+});
+
 test('Models can request the engine in place without wizard routing', () => {
   assert.match(src('src/components/EngineWarning.tsx'), /onClick=\{onReview\}[^<]*Review engine/);
   assert.match(src('src/components/NativeModels.tsx'), /onReview=\{\(\) => openEngineReview\(true\)\}/);

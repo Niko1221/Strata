@@ -295,7 +295,7 @@ test('a question the agent asks the person waits for the person (#4244); a skip 
   assert.ok(asked, 'the question reaches the page as a frame');
   assert.equal(asked.questions[0].id, 'q1'); assert.deepEqual(asked.questions[0].options.map(o => o.label), ['Red', 'Blue']);
   await r.bridge.answerQuestion({ chatId: 'chat-ask', callId: asked.callId, skip: true });
-  const result = await Promise.race([promise, new Promise(x => setTimeout(() => x('hung'), 30_000))]);
+  const result = await Promise.race([promise, new Promise(x => setTimeout(x, 30_000, 'hung').unref())]);
   assert.notEqual(result, 'hung', 'the turn must not wait forever once the question is skipped');
   assert.equal(frames.at(-1).type, 'done');
   assert.equal(frames.filter(f => f.type === 'agent-tool').at(-1).tool.name, 'ask_user_question');

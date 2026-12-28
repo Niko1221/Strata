@@ -22,6 +22,10 @@ test('switch off: the old form, byte for byte, for 0, 1 and 8 quotes (composeQuo
   assert.equal(Q.composeQuoted([...eight, 'ninth'], 'x'), Q.composeQuoted(eight, 'x'), 'the limit of eight is unchanged');
 });
 
+test('a long quote is never cut inside an emoji', () => {
+  for (const pad of ['', 'a']) { const text = Q.cleanQuote(pad + '😀'.repeat(3000)); assert.ok(text.isWellFormed()); assert.ok(text.endsWith('😀…') && text.length <= Q.MAX_QUOTE_CHARS); }
+});
+
 test('switch on: no quote and one quote are the same text as with the switch off, and keep no sources', () => {
   assert.deepEqual(Q.composeNumbered([], 'hi'), { text: 'hi', sources: [] });
   const one = Q.composeNumbered([q('only', 'm1', 'assistant')], 'yes');
@@ -83,7 +87,7 @@ test('the switch is a saved preference, off by default, and the composer reads i
   const store = src('src/lib/store.ts');
   assert.match(store, /numberQuotes: false,/);
   assert.match(store, /numberQuotes: parsed\.numberQuotes === true,/);
-  assert.match(store, /export function setNumberQuotes\(numberQuotes: boolean\) \{\n  set\(\{ numberQuotes: numberQuotes === true \}\);\n  savePrefs\(\);\n\}/);
+  assert.match(store, /export function setNumberQuotes\(numberQuotes: boolean\) \{ savePrefs\(\{ numberQuotes \}\); \}/);
   assert.match(store, /const quoteSources = takeQuoteSources\(body\);/);
   assert.match(store, /\.\.\.\(quoteSources\?\{quotes:quoteSources\}:\{\}\)/);
   const chat = src('src/screens/Chat.tsx');

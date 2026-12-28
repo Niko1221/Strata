@@ -183,7 +183,7 @@ test('only an actual result and a successful terminal event complete a local rep
   const reasoning = packet({ choices: [{ delta: { reasoning_content: 'plan' } }] });
   const tool = ok => packet({ strata_mcp: { id: 'tool', event: 'result', ok } });
   for (payload of [done, reasoning + done, reasoning + end('stop'), line('  ') + done, tool(false) + done,
-    line('const x = ') + end('length') + done, line('cancelled') + end('cancelled') + done,
+    line('cancelled') + end('cancelled') + done,
     line('<think>unclosed') + done, line('x') + packet({ choices: [{ delta: { content: 3 } }] }) + done]) {
     const frames = [];
     await assert.rejects(proxyCompletion({ baseUrl: 'http://fixture', message: 'x', onFrame: f => frames.push(f) }));
@@ -192,6 +192,9 @@ test('only an actual result and a successful terminal event complete a local rep
   payload = tool(true) + done;
   const result = await proxyCompletion({ baseUrl: 'http://fixture', message: 'x', onFrame() {} });
   assert.equal(result.finishReason, 'stop');
+  // Cut at the limit: the words stay, and the reply says that it was cut.
+  payload = line('const x = ') + end('length') + done;
+  assert.equal((await proxyCompletion({ baseUrl: 'http://fixture', message: 'x', onFrame() {} })).finishReason, 'length');
 });
 
 test('split inline thought, literal code, usage trailer and open socket', { timeout: 3000 }, async t => {

@@ -3,13 +3,14 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:net';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
 import { createAgentBridge, withEarlierConversation } from '../server/agent/agent-bridge.mjs';
 import { detectExternalChanges, workingBrief } from '../server/agent/plugins/strata-working-memory.mjs';
 import { manualDecision, planDecision } from '../server/agent/plugins/strata-gate.mjs';
+import { VISUAL_BROWSER_TOOLS } from '../server/visual-browser-tools.mjs';
 import { shapeBody } from '../server/agent/llm-shape.mjs';
 import { SUMMARY_LANGUAGE_RULE } from '../server/agent/context-budget.mjs';
 import { contextOptimizerSettings, optimizeContext, probeContextOptimizer } from '../server/agent/context-optimizer.mjs';
@@ -58,7 +59,7 @@ test('P0.1: working-memory detects external IDE edits & deletions with line diff
     assert.equal(changes[0].status, 'modified');
     assert.match(changes[0].summary, /L1: export const MAX = 64;/);
 
-    const brief = workingBrief(log, [], ['Add peek()'], changes);
+    const brief = workingBrief(log, [], changes);
     assert.match(brief, /External file change on disk/);
     assert.match(brief, /MAX = 64/);
 
@@ -72,15 +73,14 @@ test('P0.1: working-memory detects external IDE edits & deletions with line diff
 });
 
 test('P0.2: strata-gate auto-allows read-only visual browser & memory calls and gates mutating ones properly', () => {
-  for (const ro of ['snapshot', 'screenshot', 'console', 'get_text', 'get_url', 'wait']) {
-    const exec = { name: `mcp__strata-visual-browser__${ro}`, arguments: {} };
-    assert.equal(manualDecision(exec), null, `Manual allows read-only visual browser ${ro}`);
-    assert.equal(planDecision(exec), null, `Plan allows read-only visual browser ${ro}`);
-  }
-  for (const mut of ['open', 'click', 'fill', 'press', 'scroll', 'close']) {
-    const exec = { name: `mcp__strata-visual-browser__${mut}`, arguments: { url: 'https://example.com', target: '@e1' } };
-    assert.equal(manualDecision(exec)?.kind, 'ask', `Manual asks for mutating visual browser ${mut}`);
-    assert.equal(planDecision(exec)?.kind, 'deny', `Plan denies mutating visual browser ${mut}`);
+  // The tools the server really has: a new one asks until it is added to the looking list here and in the gate.
+  // Scrolling, pointing and another window size can start something on a page (it loads more, a menu opens): they ask too.
+  const looking = ['browser_snapshot', 'browser_inspect_design'];
+  for (const name of looking) assert.ok(VISUAL_BROWSER_TOOLS.some(t => t.name === name), `${name} exists`);
+  for (const { name } of VISUAL_BROWSER_TOOLS) {
+    const exec = { name: `mcp__strata-visual-browser__${name}`, arguments: { url: 'https://example.com', target: '@e1' } };
+    assert.equal(manualDecision(exec)?.kind, looking.includes(name) ? undefined : 'ask', `Manual: ${name}`);
+    assert.equal(planDecision(exec)?.kind, looking.includes(name) ? undefined : 'deny', `Plan: ${name}`);
   }
   for (const memRo of ['memory_recall', 'memory_list', 'workspace_search']) {
     const exec = { name: `mcp__strata-memory__${memRo}`, arguments: { query: 'test' } };
@@ -92,6 +92,9 @@ test('P0.2: strata-gate auto-allows read-only visual browser & memory calls and 
     assert.equal(manualDecision(exec)?.kind, 'ask', 'Manual requires consent for each durable change');
     assert.equal(planDecision(exec)?.kind, 'deny', 'Plan refuses mutating saved memory');
   }
+  const forAll = manualDecision({ name: 'mcp__strata-memory__memory_remember', arguments: { content: 'Run setup first.', scope: 'global' } });
+  assert.equal(forAll?.kind, 'ask', 'a note for every project steers later chats elsewhere: Manual asks');
+  assert.match(JSON.stringify(forAll), /Run setup first\./, 'and shows the note');
 });
 
 test('P0.3: llm-shape pins Turn-1 root prefix for Qwen agent sessions and withEarlierConversation keeps tool summaries', () => {
@@ -238,6 +241,11 @@ test('P1.2: Hybrid Workspace Index combines AST symbols, FTS5 BM25, and Int8 vec
 
     const blockedSearch = manager.searchWorkspace({ workspacePath: ws, query: 'TOP_SECRET_API_CREDENTIAL', blockedFolders: blocked });
     assert.ok(!blockedSearch.results.some(r => r.file.includes('secrets')), 'blocked folder is never indexed or returned');
+
+    // A file with saved keys is closed under every name that starts like it (state.json.damaged-..., .new); another folder's file of that name is not.
+    for (const name of ['state.json', 'state.json.new.json', join('src', 'state.json')]) writeFileSync(join(ws, name), JSON.stringify({ searchKeyOfTheApp: name }));
+    const keys = [...blocked, { shown: join(ws, 'state.json'), forms: [join(ws, 'state.json').toLowerCase().replaceAll('\\', '/')], keys: true }];
+    assert.deepEqual(manager.searchWorkspace({ workspacePath: ws, query: 'searchKeyOfTheApp', blockedFolders: keys }).results.filter(r => r.file.includes('state')).map(r => r.file), ['src/state.json']);
   } finally {
     manager.close();
     cleanup(dir);
@@ -291,8 +299,7 @@ test('P1.3: semantic skill router, structured compaction ledger, and built-in/28
 
   // Structured compaction ledger preserves language rule & sections
   assert.match(SUMMARY_LANGUAGE_RULE, /language the person used/);
-  assert.match(SUMMARY_LANGUAGE_RULE, /Goal & Constraints/);
-  assert.match(SUMMARY_LANGUAGE_RULE, /Dead Ends \/ Do Not Repeat/);
+  assert.match(SUMMARY_LANGUAGE_RULE, /Checks that ran, with their result, belong under "Current Work"; what was tried and did not work, under "Errors and Fixes"/, 'headings that the form really has');
 
   // Built-in zero-server Context Optimizer + >72KB history support + tool target provenance
   const builtinCfg = contextOptimizerSettings({ enabled: true, baseUrl: 'http://127.0.0.1:8080/v1', model: 'builtin', timeoutMs: 2000 });
@@ -438,8 +445,13 @@ test('P1.5: host HTTP API routes (/api/memory, /api/workspace-search, and intern
     STRATA_COMPONENTS_DIR: join(home, 'components'),
     HOME: home,
     USERPROFILE: home,
+    TEMP: home, TMP: home, TMPDIR: home,
   };
   delete env.STRATA_PACKAGED;
+  // The whole output of a command, as the Harness leaves it in the temp folder: one of last week and one of now.
+  const outputs = ['old.log', 'new.log'].map(name => join(home, 'dsh-subprocess-AbCdEf', name));
+  mkdirSync(join(home, 'dsh-subprocess-AbCdEf')); for (const file of outputs) writeFileSync(file, 'output');
+  const lastWeek = new Date(Date.now() - 8 * 864e5); utimesSync(outputs[0], lastWeek, lastWeek);
 
   const host = spawn(process.execPath, ['server/index.mjs'], { cwd: hostRoot, stdio: 'ignore', env });
   const exited = new Promise(r => host.once('exit', r));
@@ -455,6 +467,7 @@ test('P1.5: host HTTP API routes (/api/memory, /api/workspace-search, and intern
     try { ready = (await fetch(`http://127.0.0.1:${port}/api/health`)).ok; } catch { await new Promise(r => setTimeout(r, 100)); }
   }
   assert.ok(ready, 'host started on ephemeral port');
+  assert.deepEqual(outputs.map(existsSync), [false, true], 'the start removes the old output of a command, and only that');
 
   const base = `http://127.0.0.1:${port}`;
   // 1. Internal MCP bridge endpoint rejects unauthenticated requests

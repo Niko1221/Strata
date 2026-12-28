@@ -14,6 +14,13 @@ test('every dictionary family appears once in the shared manifest', () => {
   assert.deepEqual(manifest.slice(1).sort(), families.sort());
 });
 
+test('the texts have one source, the JSON files: no script carries an old list that would write over them', () => {
+  const scripts = new URL('../scripts/', import.meta.url), writes = /\bwriteFile(?:Sync)?\(|\.write_text\(|\bopen\([^)]*["']w/;
+  const text = f => readFileSync(new URL(f, scripts), 'utf8');
+  const found = readdirSync(scripts).filter(f => /\.(?:mjs|py)$/.test(f) && /\blocales\b/.test(text(f)) && writes.test(text(f)));
+  assert.deepEqual(found, ['catalogs.mjs'], 'only the import lists are generated');
+});
+
 test('each language has a complete catalog, loaded lazily in the same order', () => {
   const loader = readFileSync(new URL('i18n.ts', lib), 'utf8');
   assert.equal(langs.length, 10);

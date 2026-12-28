@@ -131,7 +131,7 @@ test('engineMissing hides yellow banner for installed shape engine family and ke
 
 test('host server wires shapeEngines, allows .strata local preview, and skips Qwen engineStep for Inkling', () => {
   const indexSrc = readFileSync(new URL('../server/index.mjs', import.meta.url), 'utf8');
-  assert.match(indexSrc, /fileType:\/\\\.\(gguf\|strata\)\$\/i/, '/api/native/local/preview accepts .gguf and .strata');
+  assert.match(indexSrc, /pick\(\(await readBody\(req\)\)\.path,[^\n]*,\/\\\.\(gguf\|strata\)\$\/i\)/, '/api/native/local/preview accepts .gguf and .strata');
   assert.match(indexSrc, /anyUsableEngine/, '/api/control/status exposes anyUsableEngine');
   assert.match(indexSrc, /shapeEngines/, '/api/control/status exposes shapeEngines');
 

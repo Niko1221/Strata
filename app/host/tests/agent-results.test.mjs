@@ -112,6 +112,33 @@ test('preserves a middle npm failure or failed status field even when the tail l
   for (const field of ['"id": 50,', '"ok": false', '"exitCode": 23', 'FAILED_VALIDATION', '"id": 70,', '"statusCode": 503']) assert.ok(text.includes(field));
 });
 
+test('the preview of a red test shows both values and the place, also when they stand far below the name of the test', () => {
+  const both = ['+ actual - expected', '', '  {', "    customer: { name: 'Ada' },", '    id: 7,', '    items: [', '      {', '        qty: 3,', '+       price: 7', '-       price: 9', '      }', '    ]', '  }', '', '    at TestContext.<anonymous> (C:\\w\\a.test.cjs:5:5)'];
+  const passed = Array.from({ length: 140 }, (_, i) => `\u2714 cart case number ${i} keeps the total of the basket (0.1ms)`);
+  const spec = [...passed, '\u2716 checkout builds the order (2.1ms)', '\u2139 tests 141', '\u2716 failing tests:', '', 'test at a.test.cjs:4:1', '\u2716 checkout builds the order (2.1ms)', '  AssertionError [ERR_ASSERTION]: Expected values to be strictly deep-equal:', ...both.map(l => '  ' + l)];
+  const tap = [...passed.map((l, i) => `ok ${i + 1} - ${l.slice(2)}`), 'not ok 141 - checkout builds the order', '  ---', "  location: 'a.test.cjs:4:1'", "  failureType: 'testCodeFailure'", '  error: |-', '    Expected values to be strictly deep-equal:', ...both.map(l => '    ' + l), '  ...', '1..141', '# tests 141'];
+  for (const rows of [spec, tap]) {
+    const out = projectResults(fixture('bash', rows.join('\n')).options).messages.at(-1).content[0].text;
+    assert.match(out, /^Test log preview/); for (const part of ['price: 7', 'price: 9', 'a.test.cjs:5:5']) assert.ok(out.includes(part), part + ' in ' + out.slice(-1500));
+  }
+});
+
+test('a long log of go, cargo, pytest, dotnet, ctest and unittest becomes a short preview with the failure', () => {
+  const log = (first, red, green, end) => [...first, ...Array.from({ length: 300 }, (_, i) => i === 142 ? red : green(i)).flat(), ...end].join('\n'), why = 'total = 41, want 42';
+  const logs = {
+    go: log([], ['=== RUN   TestCart142', '    cart_test.go:88: ' + why, '--- FAIL: TestCart142 (0.00s)'], i => [`=== RUN   TestCart${i}`, `--- PASS: TestCart${i} (0.00s)`], ['FAIL', 'FAIL\texample.com/shop\t1.204s']),
+    cargo: log(['running 300 tests'], 'test cart::case_142 ... FAILED', i => `test cart::tests::case_number_${i} ... ok`, ['', 'failures:', '', `thread 'cart::case_142' panicked at src/cart.rs:88: ${why}`, 'test result: FAILED. 299 passed; 1 failed']),
+    pytest: log(['===== test session starts ====='], 'tests/test_cart.py::test_case_142 FAILED   [ 47%]', i => `tests/test_cart.py::test_case_${i} PASSED   [ ${i / 3 | 0}%]`, ['===== FAILURES =====', 'E       assert 41 == 42, ' + why, 'tests/test_cart.py:88: AssertionError', '===== 1 failed, 299 passed in 3.21s =====']),
+    dotnet: log(['Starting test execution, please wait...'], ['  Failed Shop.Tests.CartCase142 [2 ms]', '  Error Message:', '   ' + why], i => `  Passed Shop.Tests.CartCase${i} [< 1 ms]`, ['Total tests: 300', '     Passed: 299', '     Failed: 1']),
+    ctest: log(['Test project C:/build'], ['      Start 143: cart_142', `143/300 Test #143: cart_142 ....***Failed  ${why}    0.01 sec`], i => [`      Start ${i + 1}: cart_${i}`, `${i + 1}/300 Test #${i + 1}: cart_${i} ....   Passed    0.01 sec`], ['99% tests passed, 1 tests failed out of 300']),
+    unittest: log([], 'test_142 (tests.test_cart.CartTests.test_142) ... FAIL', i => `test_${i} (tests.test_cart.CartTests.test_${i}) ... ok`, ['', 'FAIL: test_142', 'AssertionError: ' + why, 'Ran 300 tests in 1.2s', 'FAILED (failures=1)']),
+  };
+  for (const [runner, text] of Object.entries(logs)) {
+    const out = projectResults(fixture('bash', text).options).messages.at(-1).content[0].text;
+    assert.match(out, /want 42/, runner); assert.ok(out.length < 1800, `${runner}: ${out.length} of ${text.length} characters`);
+  }
+});
+
 test('grep excerpts preserve each file heading and never wrap a capped native search', () => {
   const text = 'Found 140 matches\n\nfirst.ts\n' + ('Line 123: alpha ' + 'a'.repeat(80) + '\n').repeat(70) +
     '\nsecond.ts\n' + ('Line 456: beta ' + 'b'.repeat(80) + '\n').repeat(70);
@@ -225,12 +252,12 @@ test('structured JSON and git excerpts retain error and hunk identities and pres
   assert.match(text, /60 records/);
   assert.match(text, /"status": "failed"/);
   assert.equal(await retriever(entries)({ ref: refOf(text), line: 42, count: 1 }), json.split('\n')[41]);
-  const diff = 'diff --git a/readme.md b/readme.md\n--- a/readme.md\n+++ b/readme.md\n@@ -1,1 +1,301 @@\n--- old\n+++ new\n' +
-    '+hello world from the build\n'.repeat(300);
+  const diff = 'diff --git a/readme.md b/readme.md\n--- a/readme.md\n+++ b/readme.md\n@@ -1,1 +1,1001 @@\n--- old\n+++ new\n' +
+    '+hello world from the build\n'.repeat(1000);
   const result = projectResults(fixture('pwsh', diff).options).messages.at(-1).content[0].text;
   assert.match(result, /Git diff preview/);
-  assert.match(result, /\+301 \/ -1/);
-  assert.match(result, /@@ -1,1 \+1,301 @@/);
+  assert.match(result, /\+1001 \/ -1/);
+  assert.match(result, /@@ -1,1 \+1,1001 @@/);
   const bad = fixture('bash', json.slice(0, -2));
   assert.equal(projectResults(bad.options), bad.options);
 });

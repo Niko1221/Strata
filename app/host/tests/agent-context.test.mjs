@@ -12,7 +12,7 @@ import { resolveHarness } from '../server/agent/harness-runtime.mjs';
 import { buildProfile } from '../server/agent/profile.mjs';
 import { guardPressureCompaction } from '../server/agent/plugins/strata-compaction.mjs';
 import { apply as applyContextPlugin, projectForeignReasoning } from '../server/agent/plugins/strata-context.mjs';
-import { clipMessage, densityOf, estimateMessage, isContextOverflow, pressureNow, promptTokensOf, splitMessages, summaryBudget, usageOfEvent, SUMMARY_LANGUAGE_RULE, withSummaryLanguage } from '../server/agent/context-budget.mjs';
+import { clipMessage, densityOf, estimateMessage, estimateTools, isContextOverflow, pressureNow, promptTokensOf, splitMessages, summaryBudget, usageOfEvent, SUMMARY_LANGUAGE_RULE, withSummaryLanguage } from '../server/agent/context-budget.mjs';
 
 const HARNESS = process.env.STRATA_HARNESS_DIR;
 const skip = !HARNESS || !resolveHarness({ env: process.env }).ok ? 'STRATA_HARNESS_DIR is not set to a built Harness' : false;
@@ -172,12 +172,16 @@ test('usage helpers: prompt side only, from a message or from its stream', () =>
   assert.equal(promptTokensOf(null), 0);
   assert.deepEqual(usageOfEvent({ data: { usage: { inputTokens: 7 } } }), { inputTokens: 7 });
   assert.deepEqual(usageOfEvent({ data: { stream: [{ type: 'chunk', chunk: { type: 'text-delta' } }, { type: 'chunk', chunk: { type: 'usage', usage: { inputTokens: 9 } } }] } }), { inputTokens: 9 });
+  assert.deepEqual(usageOfEvent({ data: { stream: [{ inputTokens: 1 }, { inputTokens: 9, outputTokens: 4 }].map(usage => ({ type: 'chunk', chunk: { type: 'usage', usage } })) } }), { inputTokens: 9, outputTokens: 4 }, 'a server that counts on the way: the last count is the whole one');
   assert.equal(usageOfEvent({ data: {} }), null);
 });
 
 test('a refusal for the context window is recognised by its code and by the engine\'s own words', () => {
   assert.ok(isContextOverflow({ code: 'CONTEXT_WINDOW_EXCEEDED', message: 'x' }));
   assert.ok(isContextOverflow(new Error('400: {"type":"invalid_request_error","message":"request exceeds the context window: prompt (70141 tokens) leaves no room to answer in the context (65536); requests are never truncated"}')));
+  for (const message of ['429: {"message":"Too many tokens per minute"}', 'my-api API error (429): {"message":"Too many tokens"}', '403 {"error":"no right to the maximum context length"}', '401: {"message":"this key does not reach the maximum context length"}', '429: {"message":"Rate limit reached for m on tokens per min (TPM): Limit 30000, Used 29000, Requested 4000."}']) assert.ok(!isContextOverflow({ code: 'CONTEXT_WINDOW_EXCEEDED', message }), message);
+  assert.ok(isContextOverflow({ message: '400: {"message":"maximum context length is 429 tokens"}' }));
+  for (const status of [429, 413]) assert.ok(isContextOverflow({ code: 'RATE_LIMIT', message: `${status}: {"message":"Request too large for m in organization o on tokens per min (TPM): Limit 30000, Requested 40133."}` }), 'one request over the limit of a minute never gets through by waiting');
   assert.ok(!isContextOverflow(new Error('fetch failed')));
   assert.ok(!isContextOverflow(null));
 });
@@ -201,7 +205,55 @@ test('a summary request is split into pieces that fit, each message whole when i
   const result = { role: 'tool', toolCallId: 'c', content: [{ type: 'text', text: 'y'.repeat(2000) }] };
   const paired = splitMessages([text(2000), call, result, text(2000)], 1200, 1);
   assert.ok(paired.every(r => !r.includes(call) || r.includes(result)), 'the call and its result are in one piece');
-  assert.ok(summaryBudget({ window: 65536, summaryTokens: 5734, toolsTokens: 10133, systemTokens: 400 }) > 40000);
+  assert.equal(summaryBudget({ window: 65536, summaryTokens: 5734, fixedTokens: 10133 + 400 + 900 }), 65536 - 5734 - 11433 - 1024);
+});
+
+/** The plugin over a model that takes at most `most` tokens at the Harness price. Each summary gives the requests that it sent. */
+function summaries(most) {
+  const events = {}, sent = [], llm = {
+    async resolveModelInfo() { return { context: { contextWindow: 65536 } }; },
+    async *stream({ messages, tools }) {
+      // The summary that is carried on has its own room.
+      const price = messages.filter(m => !m.content[0].text.startsWith('<compacted-summary>')).reduce((n, m) => n + estimateMessage(m), 0) + estimateTools({ tools }); sent.push({ price, tools });
+      if (price > most) yield { type: 'finish', reason: { kind: 'error', failure: { code: 'CONTEXT_WINDOW_EXCEEDED' } } };
+      else { yield { type: 'text-delta', text: 'What was done.' }; yield { type: 'finish', reason: { kind: 'stop' } }; }
+    },
+  };
+  applyContextPlugin({ llm, inject() {}, on: (name, fn) => { events[name] = fn; }, tokenMeter: { measure: () => ({ surfaceTokens: 500, totalTokens: 500, nodes: [{ seq: 1, heuristicTokens: 500, tokens: 500 }] }) } });
+  const line = (role, length) => ({ role, content: [{ type: 'text', text: 'x'.repeat(length) }] });
+  return { events, async ask(count, tools) {
+    sent.length = 0;
+    const end = (await Array.fromAsync(llm.stream({ purpose: 'compaction', provider: 'api-remote', model: 'm', sessionId: 's', maxTokens: 4096, tools, messages: [line('system', 2000), ...Array.from({ length: count }, () => line('user', 4000)), line('user', 20_000)] }))).at(-1);
+    assert.equal(end.reason.kind, 'stop'); return sent.slice();
+  } };
+}
+
+test('each piece of a summary leaves room for the instruction and for the tools that go with it', async () => {
+  const tools = [{ name: 'read', description: 'y'.repeat(32_000) }], room = 65536 - 2 * 4096 - 1024;   // the summary that is written, the one that is carried on, the slack
+  const long = await summaries(room).ask(75, tools); assert.ok(long.length > 1);
+  assert.ok(long.every(r => r.tools === undefined), 'the chat alone is too long: its tools do not go');
+  for (const { price } of long.slice(0, -1)) assert.ok(price <= room && price > room - 1100, `${price} of ${room}`);
+  // The whole request seemed to fit and was refused. From now on a token counts 1.6 times.
+  const [whole, ...pieces] = await summaries(room / 1.6).ask(35, tools); assert.ok(whole.price > room / 1.6 && pieces.length > 1);
+  assert.ok(pieces.every(r => r.tools), 'they fit, so the engine keeps the prompt that it holds');
+  for (const { price } of pieces.slice(0, -1)) assert.ok(price * 1.6 <= room && price * 1.6 > room - 1800, `${price} of ${room / 1.6}`);
+});
+
+test('a piece of a summary that is refused is asked for once more, much smaller, and the next summary knows it', async () => {
+  const most = 36_000, { ask } = summaries(most), refused = sent => sent.filter(r => r.price > most).length;
+  assert.equal(refused(await ask(75)), 1); assert.equal(refused(await ask(75)), 0);
+});
+
+test('what was learned about the tokens of one model ends with a change of model', async () => {
+  const session = { id: 's', requestHeader: () => ({ tools: [] }) }, change = { type: 'model/selection' };
+  const refused = summaries(20_000); assert.ok((await refused.ask(20))[0].price > 20_000, 'the first request was refused');
+  assert.ok((await refused.ask(20)).length > 1); refused.events['session/event'](session, change);
+  assert.ok((await refused.ask(20))[0].price > 20_000, 'the other model is asked for the whole again');
+  // The same after a measured answer: 3,000 tokens for a prompt that the Harness priced at 500.
+  const measured = summaries(60_000);
+  assert.equal((await measured.ask(20)).length, 1);
+  measured.events['session/event'](session, { type: 'assistant/message', seq: 2, data: { usage: { inputTokens: 3000 } } }); assert.ok((await measured.ask(20)).length > 1);
+  measured.events['session/event'](session, change); assert.equal((await measured.ask(20)).length, 1);
 });
 
 test('parallel tool outputs share a piece with their calls, even when individually too large', () => {
@@ -310,6 +362,28 @@ test('a late context refusal retries only the unsummarised messages', async t =>
     { type: 'text-delta', text: 'DONE 1,2,3,4,5,6' },
     { type: 'finish', reason: { kind: 'stop' } },
   ]);
+});
+
+test('a summary that meets the limit of the minute waits and asks for the same piece again; Stop ends the wait; an account that stays refused ends it too', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const line = text => ({ role: 'user', content: [{ type: 'text', text }] }), settle = async () => { for (let i = 0; i < 30; i++) await new Promise(r => setImmediate(r)); };
+  const run = refused => {
+    const calls = [], stop = new AbortController(), llm = {
+      async resolveModelInfo() { return { context: { contextWindow: 4500 } }; },
+      async *stream({ messages }) {
+        calls.push(messages.flatMap(m => /^PART (\d+)\b/u.exec(m.content[0].text)?.[1] ?? []).join(''));
+        if (refused(calls.length)) { yield { type: 'finish', reason: { kind: 'error', failure: { code: 'RATE_LIMIT', message: '429: {"message":"Rate limit reached"}' } } }; return; }
+        yield { type: 'text-delta', text: 'What was done.' }; yield { type: 'finish', reason: { kind: 'stop' } };
+      },
+    };
+    applyContextPlugin({ llm, inject: () => {} });
+    const over = Array.fromAsync(llm.stream({ purpose: 'compaction', signal: stop.signal, maxTokens: 256, messages: [...Array.from({ length: 6 }, (_, i) => line(`PART ${i + 1}\n` + 'x'.repeat(4000))), line('Condense this history.')] }));
+    over.catch(() => {}); return { calls, stop, over };
+  };
+  const once = run(n => n === 2); await settle(); assert.deepEqual(once.calls, ['12', '34']); t.mock.timers.tick(4900); await settle(); assert.equal(once.calls.length, 2, 'it waits');
+  t.mock.timers.tick(100); await settle(); assert.deepEqual(once.calls, ['12', '34', '34', '56']); assert.equal((await once.over).at(-1).reason.kind, 'stop');
+  const stopped = run(n => n > 1); await settle(); stopped.stop.abort(); await assert.rejects(stopped.over, { name: 'AbortError' }); assert.equal(stopped.calls.length, 2);
+  const never = run(() => true); for (let i = 0; i < 12; i++) { await settle(); t.mock.timers.tick(10_000); } assert.equal((await never.over).at(-1).reason.failure.code, 'RATE_LIMIT'); assert.equal(never.calls.length, 5);
 });
 
 /** The scripted model server counting like the engine (3 characters a token here: logs and code) in a 32K window. */
@@ -438,7 +512,7 @@ import { COUNT_ABOVE_CHARS, FIT_TEXT, countTokens, decideFit, fill, oversizedRep
 import { TurnProjector, friendlyFailure, isContextFailure } from '../server/agent/events.mjs';
 
 test('fit: a message that fits is sent, one that fits after a summary is summarised first, one that never fits is not sent', () => {
-  // Gyro-S at 64K: 65,536 window, a new chat already holds about 12,000 (system prompt and tools), the reply needs 4,096.
+  // Gyro-S at 64K: 65,536 window, a new chat already holds about 6,500 (system prompt and tools), the reply needs 4,096.
   assert.equal(decideFit({ window: 65536, pressure: 12000, messageTokens: 5000 }).action, 'send');
   assert.equal(decideFit({ window: 65536, pressure: 30000, messageTokens: 25000 }).action, 'send', 'it fits with the reply room');
   assert.equal(decideFit({ window: 65536, pressure: 59048, messageTokens: 5000 }).action, 'summarize', 'the chat is full but the message alone is small');
@@ -446,7 +520,8 @@ test('fit: a message that fits is sent, one that fits after a summary is summari
   assert.equal(huge.action, 'too-large', 'the 103 KB message of 2026-10-22 (70,141 tokens) can never fit a 65,536 window');
   assert.equal(decideFit({ window: 65536, pressure: 0, messageTokens: 49000 }).action, 'send');
   assert.equal(decideFit({ window: 65536, pressure: 20000, messageTokens: 49000 }).action, 'summarize');
-  assert.equal(decideFit({ window: 65536, pressure: 20000, messageTokens: 50000 }).action, 'too-large', 'with 12,000 for the empty chat and 4,096 for the reply, 49,440 is the most');
+  assert.equal(decideFit({ window: 65536, pressure: 20000, messageTokens: 54900 }).action, 'summarize');
+  assert.equal(decideFit({ window: 65536, pressure: 20000, messageTokens: 55000 }).action, 'too-large', 'with 6,500 for the empty chat and 4,096 for the reply, 54,940 is the most');
   assert.equal(decideFit({ window: 0, messageTokens: 99999 }).action, 'send', 'no window known: nothing is blocked');
   assert.equal(decideFit({ window: 8192, pressure: 0, messageTokens: 5000 }).action, 'too-large', 'a small window has less room for a message');
 });
@@ -520,7 +595,7 @@ test('compaction shows in the chat: a status line while it runs and one plain li
   assert.equal(done.length, 1);
   assert.equal(done[0].key, FIT_TEXT.summarizedWas);
   assert.deepEqual(done[0].values, [90]);
-  assert.match(done[0].text, /Older messages were summarized to make room\. The chat was 90% full\./);
+  assert.match(done[0].text, /^\n\nOlder messages were summarized to make room\. The chat was 90% full\.\n\n$/, 'the answer after it begins its own paragraph');
   assert.equal(done[0].own, true);
   // A summary that failed says nothing here (the turn's own error does), and an end with no start (an older log) says nothing.
   const failed = new TurnProjector({ window: 65536 });
@@ -549,7 +624,7 @@ test('a message that fits only after a summary is sent after one, and the chat s
   assert.equal(frames.at(-1).type, 'done', JSON.stringify(frames.at(-1)).slice(0, 300));
   const note = frames.find(f => f.type === 'delta' && f.noteReason === 'compacted');
   assert.ok(note, 'a line says the older messages were summarized');
-  assert.match(note.text, /summarized to make room/);
+  assert.match(note.text, /summarized to make room[\s\S]*\n\n$/);
   const later = worker.requests.slice(before);
   const firstAnswer = later.findIndex(r => !r.summary);
   assert.ok(later.slice(0, firstAnswer).some(r => r.summary), 'the summary was asked for before the message was sent');

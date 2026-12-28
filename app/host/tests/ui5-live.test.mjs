@@ -63,7 +63,7 @@ test('items 15, 16, 17: counts on the Subagents title row, Privacy as plain text
   assert.match(bar, /title=\{visible\.length \|\| archived\.length \? "Subagents" : "No subagents recorded"\}\s+detail=\{visible\.length/); assert.ok(!/subagents-overview-summary/.test(bar), 'no second line of counts');
   assert.match(pop, /telepop__detail/);
   assert.ok(!/Icon/.test(privacy), 'no icons in Privacy');
-  assert.ok(!/>\{tr\("Latest"\)\}</.test(chat) && (chat.match(/aria-label=\{tr\("Scroll to the latest message"\)\}/g) ?? []).length === 2, 'the Latest button is a round arrow');
+  assert.ok(!/>\{tr\("Latest"\)\}</.test(chat) && (chat.match(/aria-label=\{tr\("Scroll to the latest message"\)\}/g) ?? []).length === 1 && (chat.match(/\{toLatest\}/g) ?? []).length === 2, 'the Latest button is a round arrow');
 });
 
 test('prompt processing and generation are independent and missing speeds do not reuse an older reply', () => {

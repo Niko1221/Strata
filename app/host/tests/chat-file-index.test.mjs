@@ -68,7 +68,7 @@ test('legacy attachment prose is not proof of sending, invalid text offsets cann
 
 test('media, photos and file paths are indexed without requesting file data or duplicating tabs', () => {
     const media = { title: 'Motion', src: '/examples/motion.mp4', kind: 'video' };
-    const output = reply('m2', { media: [media], deliverables: [{ path: 'report.pdf', abs: '/x/report.pdf', name: 'report.pdf', kind: 'pdf' }] });
+    const output = reply('m2', { media: [media], deliverables: [{ path: 'report.pdf', abs: '/x/report.pdf', name: 'report.pdf', kind: 'pdf' }, { path: 'old.pdf', abs: '/x/old.pdf', name: 'old.pdf', kind: 'pdf', status: 'deleted' }] });   // a deleted file is no file of the chat
     const files = collectFiles([{ role: 'user', id: 'm1', photos: [{ id: 'image', name: 'photo.png' }] }, output],
         [{ id: 'file:/x/report.pdf', title: 'report.pdf', kind: 'pdf' }], []);
     assert.deepEqual(files.map(f => f.kind), ['video', 'pdf', 'image']);

@@ -11,7 +11,7 @@ import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { startScriptedWorker } from './helpers/scripted-worker.mjs';
-import { createAgentBridge, plainBlocker, goalEnding, plainGoalError } from '../server/agent/agent-bridge.mjs';
+import { createAgentBridge, goalEnding, plainGoalError } from '../server/agent/agent-bridge.mjs';
 import { resolveHarness } from '../server/agent/harness-runtime.mjs';
 import { ChildProjector, activityOf } from '../server/agent/children.mjs';
 
@@ -68,8 +68,8 @@ test('only a helper request that needs the person becomes a card, and its id nam
 });
 
 test('goal wording: plain, never a code', () => {
-  assert.match(plainBlocker({ code: 'round-limit' }), /most steps/);
-  assert.match(goalEnding({ phase: 'complete' }), /complete/);
+  assert.match(goalEnding({ phase: 'blocked', blockedReason: { code: 'round-limit' } })[0].text, /most steps/);
+  assert.match(goalEnding({ phase: 'complete' })[0].text, /complete/);
   assert.match(plainGoalError(new Error('goal "x" is not finished; an unfinished goal must be edited')), /already has a goal/);
   assert.doesNotMatch(plainGoalError(new Error('boom')), /boom/);
 });
@@ -92,7 +92,7 @@ async function rig(t, { slots = 4, context = 32768, serial = false, onGoal } = {
     const result = goal ? await bridge.runTurn({ chatId, workspacePath: ws, mode, goal, onFrame: on }) : await bridge.runTurn({ chatId, message, workspacePath: ws, mode, onFrame: on });
     return { frames, result };
   };
-  return { worker, bridge, dir, ws, run };
+  return { worker, bridge, dir, ws, run, local };
 }
 const rows = frames => { const m = new Map(); for (const f of frames.filter(x => x.type === 'agent')) m.set(f.agent.id, [...(m.get(f.agent.id) ?? []), f.agent]); return m; };
 const text = frames => frames.filter(f => f.type === 'delta').map(f => f.text).join('');
@@ -245,6 +245,16 @@ test('a follow-up to an idle helper shows each reply once and confirms its own s
   await wait('working');
   assert.equal((await r.bridge.stopHelper({ chatId, helperId })).ok, true);
   assert.equal(state().status, 'cancelled');
+});
+
+test('a helper goes on after another local model was loaded in the place of its own', { skip, timeout: 40_000 }, async t => {
+  const r = await rig(t), chatId = 'helper-after-swap', next = await startScriptedWorker({ model: 'model-b' }); t.after(() => next.close());
+  const [helperId] = rows((await r.run(chatId, 'SCRIPT:spawn 1 echo First reply')).frames).keys();
+  r.local[0] = { ...r.local[0], id: 'inst-2', label: 'Model B', baseUrl: next.url, modelId: 'model-b' };
+  const { frames } = await r.run(chatId, 'SCRIPT:call send_message ' + JSON.stringify({ agent_id: helperId, message: 'SCRIPT:echo Second reply' }));
+  assert.equal(rows(frames).get(helperId)?.at(-1).status, 'completed');
+  assert.equal(r.bridge.helperState(chatId, helperId).replies.at(-1).text, 'Second reply');
+  assert.ok(next.requests.some(q => q.raw.includes('SCRIPT:echo First reply') && q.directive === 'echo' && q.model === 'model-b'), 'the new model reads the helper\'s own talk');
 });
 
 test('update preparation waits for a helper that is still running after its parent finished', { skip, timeout: 40_000 }, async t => {
@@ -400,7 +410,7 @@ test('/goal: sets a goal, runs its rounds in the chat, says how it ended, refuse
   assert.match((await say('a different goal')).find(f => f.type === 'error').message, /already has a goal/);
   assert.match(text(await say('clear')), /cleared/);
   // a long goal is paused by Stop, and can be resumed
-  const slowGoal = r.run('g2', null, { goal: { action: 'create', objective: 'keep going', maxRounds: 50 } });
+  const slowGoal = r.run('g2', null, { goal: { action: 'create', objective: 'keep going SCRIPT:slow 400', maxRounds: 50 } });
   r.worker.requests.length = 0;
   await new Promise(res => setTimeout(res, 3500));
   const stop = await r.bridge.stop('g2');
@@ -470,7 +480,7 @@ test('Manual to Bypass leaves a helper proposal pending until explicitly approve
   assert.equal(r.bridge.pendingFor('mid').length, 0);
   // Bypass then Plan: nothing waiting, and the chat now reports Plan to the next call.
   assert.equal((await r.bridge.setMode('mid', 'plan')).mode, 'plan');
-  assert.deepEqual(await r.bridge.setMode('nobody-yet', 'manual'), { applied: false, mode: 'manual', reason: 'no session yet' });
+  const early = await r.bridge.setMode('nobody-yet', 'manual', 7); assert.deepEqual(early, { applied: true, settled: 0, mode: 'manual', n: 7 }, 'a chat that the host does not know yet: the pick is kept');
 });
 
 test('the gate stops a helper asking once the chat has left Manual', async () => {

@@ -127,7 +127,7 @@ test('the client still accepts legacy snapshots, handles unnamed heartbeats and 
   const events = [], statuses = [];
   const stop = onEvent(e => events.push(e), status => statuses.push(status));
   const [source] = connections;
-  assert.match(source.url, /api\/events\?monitor=delta$/);
+  assert.match(source.url, /api\/events\?monitor=delta&chat=1$/);
   source.send('open');
   source.send('monitor', { history: [{ t: 1 }] });
   t.mock.timers.tick(10000);

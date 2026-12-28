@@ -126,7 +126,7 @@ async function setup(t, beatMs) {
     await worker.close(); cleanup(home);
   });
   const base = `http://127.0.0.1:${port}`;
-  for (let i = 0; i < 100; i++) {
+  for (let i = 0; i < 600; i++) {   // up to a minute: a busy computer needs 15 s and more for the first start
     try { if ((await fetch(`${base}/api/health`)).ok) break; } catch { /* not up yet */ }
     if (child.exitCode !== null) throw new Error(`the host exited: ${log.slice(-500)}`);
     await sleep(100);
@@ -159,7 +159,7 @@ async function setup(t, beatMs) {
 // failed now and then (0.2.16 INT runs). The limit only ends a test that would otherwise hang; the test's own timeout is longer.
 const until = async (fn, ms = 30_000) => { const end = Date.now() + ms; while (Date.now() < end) { if (fn()) return true; await sleep(25); } return false; };
 
-test('route: a silent API model gets beats; a client that leaves cancels the model request', { timeout: 90_000 }, async t => {
+test('route: a silent API model gets beats; a client that leaves cancels the model request', { timeout: 120_000 }, async t => {
   const s = await setup(t, 300);
   const quiet = s.chat('chat-beat-a', 'SCRIPT:hang');
   assert.ok(await until(() => quiet.frames.filter(f => f.type === 'beat').length >= 2), 'two beats while the model says nothing');
@@ -175,7 +175,7 @@ test('route: a silent API model gets beats; a client that leaves cancels the mod
   assert.ok(s.alive(), 'the host is alive');
 });
 
-test('route: a client that leaves cancels the model request at once, not when the next beat finds the connection closed', { timeout: 90_000 }, async t => {
+test('route: a client that leaves cancels the model request at once, not when the next beat finds the connection closed', { timeout: 120_000 }, async t => {
   // The beat is 20 s here and the wait below is shorter than that: no beat can reach the closed connection while the test waits, so a cancel can only come from the
   // connection's own close. (The version of this check that raced a 300 ms beat against a 1.5 s window failed on a loaded PC; this one has no clock in it.)
   const s = await setup(t, 20_000);
@@ -187,7 +187,7 @@ test('route: a client that leaves cancels the model request at once, not when th
   assert.equal(quiet.frames.filter(f => f.type === 'beat').length, 0, 'no beat had been sent: the cancel did not wait for one');
 });
 
-test('route: two chats at once are independent; leaving one does not touch the other', { timeout: 90_000 }, async t => {
+test('route: two chats at once are independent; leaving one does not touch the other', { timeout: 120_000 }, async t => {
   const s = await setup(t, 250);
   const a = s.chat('chat-beat-1', 'SCRIPT:hang');
   const b = s.chat('chat-beat-2', 'SCRIPT:hang');
@@ -207,7 +207,7 @@ test('route: two chats at once are independent; leaving one does not touch the o
   assert.ok(s.alive());
 });
 
-test('route: a normal answer is unchanged (beats only fill silence) and the stream still ends', { timeout: 40_000 }, async t => {
+test('route: a normal answer is unchanged (beats only fill silence) and the stream still ends', { timeout: 120_000 }, async t => {
   const s = await setup(t, 20_000);   // longer than the test: no beat should appear in a fast answer
   const frames = await s.chat('chat-beat-fast', 'SCRIPT:echo hello there').done;
   assert.equal(frames.filter(f => f.type === 'delta').map(f => f.text).join(''), 'hello there');

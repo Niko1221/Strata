@@ -138,5 +138,5 @@ test('reasoning_effort is written max, never xhigh; xhigh is still accepted when
   // a start and a save of a NemoChonk file write max
   const control = src('server/native-control.mjs');
   assert.match(control, /if\(isNemochonk\(cfg\)\)Object\.assign\(cfg,nemochonkNormalized\(cfg\)\);/, 'a start');
-  assert.match(control, /if\(isNemochonk\(next\)\)next=nemochonkNormalized\(next\);copyFileSync\(path,path\+'\.bak'\)/, 'a save of the settings');
+  assert.match(control, /if\(isNemochonk\(next\)\)next=nemochonkNormalized\(next\);writeConfigExact\(path,next\)/, 'a save of the settings');
 });

@@ -51,6 +51,12 @@ test('a task card has one next step and a menu, by what happened', () => {
   assert.equal(by('yes').reason.tone, 'warn');
 });
 
+test('the card of a task whose command was stopped says so, not the promise of its answer', () => {
+  const card = over => boardCards(input({ tasks: [task({ lastLine: 'The build still runs.', output: 'The build still runs.', ...over })] })).columns.done[0].line;
+  assert.equal(card({ stoppedCommands: ['npm run build', 'npm run dev'] }), 'Still running at the end of the task, so it was stopped: npm run build, npm run dev');
+  assert.equal(card({ stoppedCommands: [] }), 'The build still runs.');
+});
+
 test('dismissing a task hides that run only; a newer run brings its problem back', () => {
   const failed = task({ status: 'error', error: 'boom', finishedAt: ago(3 * HOUR) });
   assert.equal(boardCards(input({ tasks: [{ ...failed, ackedAt: ago(HOUR) }] })).need, 0);
@@ -208,6 +214,15 @@ test('a loop that ended is Done, unless 3 runs in a row failed; then it needs at
   assert.equal(boardCards(input({ sessions: [running] })).columns.done[0].chip.text, 'Stopped when Strata closed', 'a record that says running with no loop behind it is a loop the window closed on');
 });
 
+test('an answer that failed after a loop had ended is on the board, also when the card of the loop was dismissed', () => {
+  const at = ms => [msg('user', 'go', { at: ago(ms) }), msg('assistant', '', { at: ago(ms), error: 'The model stopped answering.' })];
+  const board = (endedAgo, answeredAgo, over = {}) => { const x = input({ sessions: [chat({ messages: at(answeredAgo), updatedAt: ago(answeredAgo), lastReadAt: ago(DAY), loop: { prompt: 'watch', everyMs: MIN, startedAt: NOW - 10 * DAY, state: 'ended', endedWhy: 'count', endedAt: NOW - endedAgo, answers: 3 }, ...over })] }), b = boardCards(x); return [boardNeedCount(x), b.columns.attention.map(c => c.reason.kind), b.columns.done.map(c => c.source)]; };
+  assert.deepEqual(board(HOUR, 10 * MIN), [1, ['chat-failed'], []]);
+  assert.deepEqual(board(HOUR, 10 * MIN, { ackedAt: ago(30 * MIN) }), [1, ['chat-failed'], []]);
+  assert.deepEqual(board(9 * DAY, 10 * MIN), [1, ['chat-failed'], []], 'the loop ended long ago');
+  assert.deepEqual(board(10 * MIN, HOUR), [0, [], ['loop']], 'nothing was asked after the loop: its card stays');
+});
+
 test('chats show up only with something to do, from the last 7 days', () => {
   const b = boardCards(input({ sessions: [
     chat({ id: 'unread', lastReadAt: ago(2 * HOUR) }),
@@ -346,4 +361,15 @@ test('createTaskService.remove deletes a saved task cleanly unless it is current
   assert.deepEqual(svc.remove(created.id), { removed: created.id });
   assert.equal(svc.list().length, 0);
   assert.equal(db().length, 0);
+});
+
+test('a goal that was not reached: the board says what the goal bar says, whatever the last reply was, until the person dismisses it', () => {
+  const goals = [{ chatId: 'c1', at: NOW - HOUR, said: [{ text: 'log in: It needs a person: the key', key: '{0}: {1}', values: ['log in', 'It needs a person: the key'] }] }], good = chat({ updatedAt: ago(MIN) }), missed = chat({ messages: [msg('user', '/goal x'), msg('assistant', 'Goal 1 not reached: x', { goalEnd: 'missed' })] });
+  const see = (session, more) => { const x = input({ sessions: [session], pending: [], ...more }), b = boardCards(x); assert.equal(boardNeedCount(x), b.need); return [b.columns.attention.map(c => [c.reason.kind, c.line]), b.columns.done.length]; };
+  assert.deepEqual(see(good, { goals }), [[['goal-missed', 'log in: It needs a person: the key']], 0], 'a later goal was reached, or later words were answered'); assert.deepEqual(see(good, { goals: [] }), [[], 1]);
+  assert.deepEqual(see({ ...good, ackedAt: ago(0) }, { goals }), [[], 0], 'dismissed'); assert.equal(see({ ...good, ackedAt: ago(2 * HOUR) }, { goals })[0].length, 1, 'dismissed before that goal'); assert.deepEqual(see(good, { goals: [{ ...goals[0], at: NOW - 8 * DAY }] }), [[], 1], 'too old');
+  assert.equal(see(missed, { goals: null })[0].length, 1, 'the host has not said it yet: the reply counts'); assert.deepEqual(see(missed, { goals: [] })[0], [], 'the goals were removed: the reply decides nothing');
+  assert.deepEqual(boardCards(input({ sessions: [missed], pending: [], goals: [] })).columns.done.map(c => c.chip), [{ text: 'Not reached', tone: 'plain' }], 'and it is no good end');
+  assert.deepEqual(see(chat({ messages: [msg('user', 'go'), msg('assistant', '', { error: 'The model is gone' })] }), { goals }), [[['chat-failed', undefined]], 0], 'an answer that failed speaks first');
+  assert.deepEqual(boardCards(input({ sessions: [good], goals, liveChats: ['c1'] })).columns.attention, [], 'while it works it is running');
 });

@@ -249,14 +249,14 @@ test('control passes the model, the family and --throttle to Control and not --m
   assert.deepEqual(calls[2], ['drafting', 'fetch', '--config', 'C:/w/c.json', '--mode', 'auto', '--if-needed', '--throttle', '--output', 'jsonl']);
 });
 
-test('#7918: a restart of the stopped models and a tuning run go through the one helper, which fetches nothing; a plain load only with downloadDrafter', async () => {
+test('#7918: a restart of the stopped models and a tuning run fetch nothing; a plain load only with downloadDrafter', async () => {
   const { readFileSync: read } = await import('node:fs');
   const source = read(new URL('../server/native-control.mjs', import.meta.url), 'utf8');
   const restart = source.slice(source.indexOf('async function restartStopped'), source.indexOf('function dismissRestart'));
-  assert.match(restart, /await autoDrafterFor\(job,instance\.model,[^)]*\);[\s\S]*await control\.start\(instance\.profile/, 'before the engine starts again');
+  assert.match(restart, /await control\.start\(instance\.profile/, 'the engine starts again');
   const tune = source.slice(source.indexOf('async function autotune'), source.indexOf('function operation'));
-  assert.match(tune, /await autoDrafterFor\(job,args\.model,/);
-  assert.match(source, /async function autoDrafterFor\(job,model,after\)\{\s*return false;/, 'the helper fetches nothing');
+  assert.match(tune, /autotuner\.start\(job,/);
+  for (const part of [restart, tune]) assert.doesNotMatch(part, /draftingFetch|fetchAutoDrafter|prepareDrafter|installMtpLayer/, 'fetches nothing');
   assert.match(source, /if\(args\.downloadDrafter===true&&args\.values\?\.drafting===undefined&&drafts\?\.needed===true\)\{const got=await fetchAutoDrafter\(/, 'a plain load: only when asked');
   assert.match(source, /!autoChoice\(readJson\(configFile\)\.drafting\)\)return false/, 'a saved choice wins');
 });

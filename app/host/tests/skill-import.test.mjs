@@ -4,7 +4,8 @@ import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { skillImports } from '../server/skill-import.mjs';
-import { archiveSkillFolder } from '../server/skill-files.mjs';
+import { archiveSkillFolder, folderSkill, materializeSkills } from '../server/skill-files.mjs';
+import { selectSkills } from '../server/skill-selection.mjs';
 
 async function fixture(t) {
   const home = await mkdtemp(join(tmpdir(), 'strata-skill-review-'));
@@ -49,7 +50,25 @@ test('same-length changes, missing instructions and folders created by someone e
   assert.equal(await readFile(join(destination, 'SKILL.md'), 'utf8'), 'Owned by someone else.');
 });
 
-test('review does not follow linked content', async t => {
+test('an imported skill that only a person may start stays one: not offered to the model, not added by a word, still there for /name', async t => {
+  const { preview, add, file, source, destination, home } = await fixture(t);
+  const picked = [], offered = [];
+  for (const mark of ['disable-model-invocation: true\n', '']) {
+    await writeFile(file, `---\nname: deploy\ndescription: Deploys to production\n${mark}---\n\nPush to production.\n`);
+    await rm(destination, { recursive: true, force: true });
+    await add(await preview(source), () => {});
+    const skill = { ...folderSkill('deploy', await readFile(join(destination, 'SKILL.md'), 'utf8')), id: 'ws-deploy', enabled: true };
+    picked.push(selectSkills([skill], 'When did we deploy last?', 'w').length);
+    materializeSkills(join(home, 'live'), [skill]);
+    offered.push(await readFile(join(home, 'live', 'deploy', 'SKILL.md'), 'utf8'));
+  }
+  assert.deepEqual(picked, [0, 1], 'the word "deploy" in plain chat');
+  assert.match(offered[0], /^disable-model-invocation: true$/m);
+  assert.doesNotMatch(offered[0], /user-invocable: false/, 'the person can start it');
+  assert.doesNotMatch(offered[1], /disable-model-invocation/);
+});
+
+test('review does not follow linked content',async t => {
   const { preview, home, source } = await fixture(t);
   await symlink(home, join(source, 'link'), 'junction');
   await assert.rejects(preview(source), /Symbolic links/);

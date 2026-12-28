@@ -356,6 +356,7 @@ test('sweepPreviews, sweepIncomingEngines, cloneOrCopyFile, archiveSkillFolder b
     const ws = join(root, 'ws');
     mkdirSync(ws, { recursive: true });
     writeFileSync(join(ws, 'app.txt'), 'v0');
+    utimesSync(join(ws, 'app.txt'), oldDate, oldDate);   // from before the run: the person changed nothing since
 
     const orphanDir = join(tsDir, 'orphan1');
     mkdirSync(join(orphanDir, 'A'), { recursive: true });
@@ -380,15 +381,20 @@ test('sweepPreviews, sweepIncomingEngines, cloneOrCopyFile, archiveSkillFolder b
     }));
 
     const forkTs = createForkTimeskip({ agent: {}, dir: tsDir });
-    assert.equal(existsSync(orphanDir), false, 'dead-session orphan run swept on startup');
+    assert.equal(existsSync(join(orphanDir, 'A')), false, 'the copies of a run that was cut off are swept on startup');
+    assert.equal(forkTs.status('orphan1').phase, 'failed', 'and the run says that it was cut off');
     assert.equal(forkTs.has('done1'), true, 'completed recent run reloaded on startup');
 
     const applied = forkTs.apply({ id: 'done1', which: 'b' });
     assert.equal(applied.applied, 'b');
-    assert.equal(existsSync(join(completedDir, 'A')), false, 'A/ copy deleted after apply()');
-    assert.equal(existsSync(join(completedDir, 'B')), false, 'B/ copy deleted after apply()');
+    assert.equal(existsSync(join(completedDir, 'A')) && existsSync(join(completedDir, 'B')), true, 'both copies stay while the original can be put back');
     assert.equal(existsSync(join(completedDir, 'rollback')), true, 'rollback preserved after apply()');
+    writeFileSync(join(ws, 'app.txt'), 'my own words');
+    assert.throws(() => forkTs.apply({ id: 'done1', restore: true }), /app\.txt changed after this version was kept/);
+    writeFileSync(join(ws, 'app.txt'), 'vB');
     assert.deepEqual(forkTs.apply({ id: 'done1', restore: true }), { restored: true });
+    writeFileSync(join(ws, 'app.txt'), 'my own words');
+    assert.throws(() => forkTs.apply({ id: 'done1', which: 'a' }), /app\.txt changed after this run started/, 'a file the person saved since is never overwritten');
 
     // 5. findBrowser caches lookup for 60s when cache: true
     clearBrowserCache();

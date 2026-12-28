@@ -12,7 +12,7 @@ async function bundle(file) {
   return import(`data:text/javascript;base64,${Buffer.from(result.outputFiles[0].text).toString('base64')}`);
 }
 globalThis.window ??= globalThis; globalThis.localStorage ??= { getItem: () => null, setItem: () => {} };
-const { COMPACT_FILES_FROM, deliveryFolder, dirOf, rootOf } = await bundle('deliverables.ts');
+const { COMPACT_FILES_FROM, deliveryFolder, fileParts, dirOf, rootOf } = await bundle('deliverables.ts');
 const LANGS = ['en', 'zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he'];
 
 test('1: Read pictures is a plain checkmark: no explanation, no download button; Load does the rest', () => {
@@ -132,8 +132,9 @@ test('8: where a run delivered to, from its files', () => {
 test('8: a few files keep their cards; many are one compact block with an accessible, keyboard-usable count', () => {
   assert.equal(COMPACT_FILES_FROM, 6);
   const chat = src('src/screens/Chat.tsx'), parts = src('src/components/Deliverables.tsx'), css = src('src/styles/liquid.css');
-  assert.match(chat, /m\.deliverables\.length >= COMPACT_FILES_FROM \? <FilesSummary files=\{m\.deliverables\}/);
-  assert.match(chat, /<FileCard key=\{f\.path\}/, 'a short list is unchanged');
+  assert.match(chat, /<ResultFiles files=\{m\.deliverables\}/);
+  assert.deepEqual([5, 6].map(n => fileParts(Array.from({ length: n }, (_, i) => f(`a${i}.js`)))[0].compact), [false, true]);
+  assert.match(parts, /part\.compact\s+\? <FilesSummary [^]*?: part\.files\.map\(f => <FileCard key=\{f\.path\}/, 'a short list is unchanged');
   const block = parts.slice(parts.indexOf('export function FilesSummary'), parts.indexOf('The saved skills an answer used'));
   assert.match(block, /<button type="button" className="fsum__toggle" aria-expanded=\{open\} aria-controls=\{id\}/, 'a real button: Enter and Space work, the state is announced');
   assert.match(block, /className="fsum__open" aria-label=\{tr\("Open \{0\}", \[p\.name\]\)\}/, 'each folder button says which folder');

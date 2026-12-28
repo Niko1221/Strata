@@ -113,13 +113,14 @@ test('an interrupted host does not invent an end time or emit an older answer on
 });
 
 test('timeouts and shutdowns are distinct from a deliberate stop and preserve the schedule', async t => {
-  t.mock.timers.enable({ apis: ['setTimeout'] });
+  t.mock.timers.enable({ apis: ['setInterval'] });   // awakeTimeout counts in steps
   const svc = scheduler((_task, signal) => new Promise((_resolve, reject) => {
     signal.addEventListener('abort', () => reject(signal.reason), { once: true });
   }));
   const task = svc.put({ ...base, enabled: true });
   const timeout = svc.execute(task.id);
-  t.mock.timers.tick(15 * 60_000);
+  t.mock.timers.tick(15 * 60_000 - 1); assert.equal(task.status, 'running');
+  t.mock.timers.tick(1);
   await timeout;
   assert.equal(taskOutcome(task), 'error');
   assert.match(task.error, /time limit/);
@@ -135,6 +136,7 @@ test('the agent records observed metadata and confirmed files, even when generat
   const frames = [
     { type: 'start', model: 'Model A', mode: 'plan' },
     { type: 'deliverable', abs: file.path, name: file.name },
+    { type: 'deliverable', abs: '/work/old.md', name: 'old.md', status: 'deleted' },   // no result to open
     { type: 'delta', text: 'Partial.' },
     { type: 'error', code: 'BLOCKED', message: 'Unavailable in this mode.' },
   ];
@@ -147,7 +149,7 @@ test('the agent records observed metadata and confirmed files, even when generat
   assert.equal(task.lastMode, 'plan');
   assert.match(taskHandoverMessage(task), /Partial\./);
   frames[0].model = 'C:\\Users\\me\\private.gguf';
-  frames[3] = { type: 'error', message: 'Connection lost' };
+  frames[frames.length - 1] = { type: 'error', message: 'Connection lost' };
   await svc.execute(task.id);
   assert.equal(taskOutcome(task), 'error');
   assert.equal(task.modelLabel, null);
@@ -169,4 +171,15 @@ test('hourly labels, displayed dates, weekly spring gaps and half-hour transitio
   assert.equal(nextRun(repeatedHour, Date.parse('2026-11-01T06:10:00Z')), '2026-11-02T06:30:00.000Z');
   const halfHour = { ...base, at: '02:45', timeZone: 'Australia/Lord_Howe' };
   assert.equal(nextRun(halfHour, Date.parse('2026-10-03T15:00:00Z')), '2026-10-03T15:45:00.000Z');
+});
+
+test('a command that was stopped with the run is named in the task and in the handoff, and a new run clears it', async () => {
+  let commands = ['npm run build'], hold = null;
+  const service = scheduler(async () => { await hold; return { text: 'The build runs.', stoppedCommands: commands }; });
+  const { id } = service.put(base); await service.execute(id);
+  const said = /Still running at the end of the task, so it was stopped: npm run build/, task = service.list()[0];
+  assert.equal(taskOutcome(task), 'done'); assert.match(render(task), said); assert.match(taskHandoverMessage(task), said);
+  let go; const held = new Promise(r => { go = r; }); commands = undefined; hold = held; const running = service.execute(id);
+  assert.deepEqual([service.list()[0].status, service.list()[0].stoppedCommands], ['running', []]); go(); await running;
+  assert.doesNotMatch(render(service.list()[0]), /so it was stopped/);
 });

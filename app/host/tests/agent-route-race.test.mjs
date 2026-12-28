@@ -103,6 +103,23 @@ test('a turn that does become live (its own user message arrives) is not ended b
   assert.equal(stop.ended, 'unconfirmed', 'a cancel acknowledgement alone does not confirm the end');
 });
 
+test('an own command may be silent as long as the person allows it; another tool that says nothing is ended', async t => {
+  const r = rig(t, { stallMs: 800, stallToolMs: 800, tools: () => ({ off: new Set(), search: { provider: 'builtin', key: '' }, servers: {}, hasCommandTools: true, toolFile: 'C:/tools.json' }) });
+  const turns = ['mcp__strata-commands__full_suite', 'mcp__other__work'].map((name, i) => {
+    const x = r.turn('chat-' + i);
+    x.work = (async () => {
+      while (!r.follows.some(f => JSON.stringify(f.args).includes(`-${i + 1}"`))) await sleep(20);
+      r.push(i, { type: 'event', event: { seq: 1, type: 'user/message', data: { source: { rpcId: 'req-chat-' + i } } } });
+      r.push(i, { type: 'event', event: { seq: 2, type: 'tool/call', time: Date.now(), data: { callId: 'c', name, arguments: '{}' } } });
+    })();
+    return x;
+  });
+  await Promise.all(turns.map(x => x.work));
+  assert.equal(await untilEnded(turns[1], 5000), true); await sleep(600);
+  assert.equal(turns[0].ended(), false, 'the own command goes on: ' + turns[0].error()?.message);
+  assert.ok(turns[0].frames.some(f => f.type === 'agent-tool' && f.tool.state === 'running'), 'it is known to run');
+});
+
 test('(c) a restart of the Harness waits for a chat that already holds the running one, and goes on when that chat\'s turn has ended', async t => {
   const gate = deferred();
   let held = 0;

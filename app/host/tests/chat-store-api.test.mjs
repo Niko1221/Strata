@@ -25,7 +25,8 @@ async function startHost(home) {
   const host = spawn(process.execPath, ['server/index.mjs'], { cwd: root, stdio: 'ignore', env });
   const exit = new Promise(r => host.once('exit', (code, signal) => r({ code, signal })));
   let up = false;
-  for (let i = 0; i < 150 && !up; i++) { try { up = (await fetch(`http://127.0.0.1:${port}/api/health`)).ok; } catch { await delay(100); } }
+  for (let i = 0; i < 600 && !up; i++) { try { up = (await fetch(`http://127.0.0.1:${port}/api/health`)).ok; } catch { await delay(100); } }
+  if (!up) host.kill('SIGKILL');
   assert.ok(up, 'host started');
   const base = `http://127.0.0.1:${port}`;
   return { base, stop: async () => { host.kill('SIGKILL'); await exit; } };
@@ -97,7 +98,7 @@ test('the chat routes: named page only, other sites refused, save / read / list 
   } finally { await h.stop(); await rm(home, { recursive: true, force: true }).catch(() => {}); }
 });
 
-test('a save in one window is announced to the others on the event stream, with the name of the window that made it', async () => {
+test('a save in one window is announced to the others on the event stream, with the name of the window that made it, and so is the end of a task', async () => {
   const home = await mkdtemp(join(tmpdir(), 'strata-chats-events-'));
   const h = await startHost(home);
   try {
@@ -109,10 +110,16 @@ test('a save in one window is announced to the others on the event stream, with 
     await delay(200);
     await fetch(`${h.base}/api/chats/s_ev`, { method: 'PUT', headers: named('window-A'), body: JSON.stringify(chat('s_ev', 1, 5)) });
     for (let i = 0; i < 50 && !seen.includes('event: chats'); i++) await delay(50);
+    const send = async (path, body) => (await fetch(h.base + path, { method: 'POST', headers: named('window-A', { 'content-type': 'application/json' }), body: JSON.stringify(body ?? {}) })).json();
+    const task = await send('/api/tasks', { title: 'Nightly', prompt: 'say hello', frequency: 'daily', at: '09:00' });   // no model is loaded, so its run fails
+    await send(`/api/tasks/${task.id}/run?version=${task.version}&attempt=`);
+    for (let i = 0; i < 400 && !seen.includes('event: task\n'); i++) await delay(50);
     controller.abort(); await read;
     const frame = /event: chats\ndata: (.*)\n/.exec(seen);
     assert.ok(frame, 'a chats event arrived');
     assert.deepEqual(JSON.parse(frame[1]), { id: 's_ev', rev: 1, from: 'window-A' });
+    const told = JSON.parse(/event: task\ndata: (.*)\n/.exec(seen)?.[1] ?? '{}'); assert.ok(told.error);
+    assert.deepEqual(told, { id: task.id, title: 'Nightly', status: 'error', attention: null, error: told.error, stoppedCommands: [] });
   } finally { await h.stop(); await rm(home, { recursive: true, force: true }).catch(() => {}); }
 });
 
@@ -120,7 +127,7 @@ test('a page that comes back asks which chats have a turn running; with none, th
   const home = await mkdtemp(join(tmpdir(), 'strata-chats-active-'));
   const h = await startHost(home);
   try {
-    assert.deepEqual(await (await fetch(`${h.base}/api/chat/active`)).json(), { turns: [], woken: [] });
+    assert.deepEqual(await (await fetch(`${h.base}/api/chat/active`)).json(), { turns: [], modes: [], woken: [] });
     const none = await fetch(`${h.base}/api/chat/attach`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ sessionId: 's_nothing', requestId: 'req-1' }) });
     assert.equal(none.status, 404);
     assert.equal((await none.json()).code, 'no-turn');

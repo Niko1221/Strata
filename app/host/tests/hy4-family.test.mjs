@@ -145,9 +145,9 @@ test('Hy4-Flash on-demand Vision fetch, Step 4 tune() vision preservation, and U
   const settings = read('../src/components/NativeSettings.tsx');
   const sidebar = read('../src/app/Sidebar.tsx');
   assert.match(nc, /vision:\(isNativeStrata\(current\.config\)\|\|current\.config\.vision\)\?args\.vision:'no'/);
-  assert.match(nc, /withoutHy4Vision/);
-  assert.match(bridge, /known\.vision === false && vision === true/);
-  assert.match(bridge, /isHy4Route = route\.kind === 'local' && \/\^hy4-flash\/i\.test/);
+  assert.match(nc, /cfg\.args=withoutNativeStrataVision\(cfg,cfg\.args\)/);
+  assert.match(bridge, /resolve\(cwd\)\)\) \{ ownership\.retire\(c\.id\); known = null; \}\n    if \(known\) \{\n      if \(typeof vision === 'boolean' && known\.vision !== vision\) ownership\.update\(c\.id, \{ vision \}\);\n      return /, 'only another folder gives the session up; a model that reads pictures goes on in it (agent-sight.test.mjs shows that it sees them)');
+  assert.match(bridge, /LOCAL_LEVELS = \[[^\n]*\[\/\^hy4-flash\/i, 'hy4flash', 'High'\]/);
   assert.match(composer, /hy4Efforts = \['Off', 'High', 'Max'\]/);
   assert.match(composer, /isHy4Active[\s\S]*'High' : isInklingActive \? 'Low' : isLingActive \? 'Off' : 'Medium'/);
   assert.match(models, /isHy4Selected = isNativeStrataFamily\(selectedFamily\?\.family\)/);

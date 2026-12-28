@@ -1,6 +1,7 @@
 /** Interleave real renderer state, HTTP parsing and disposable chat files. No live model or profile. */
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { agentHistory } from '../server/agent/handoff.mjs';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -8,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import { createChatStore } from '../server/chat-store.mjs';
 import { installFakeHostFetch } from './helpers/fake-host-chats.mjs';
+test.after(() => { setTimeout(() => process.exit(process.exitCode ?? 0), 800); });   // the page's own timers would keep the process open
 
 const path = p => fileURLToPath(new URL(p, import.meta.url));
 const { outputFiles } = await build({
@@ -562,4 +564,153 @@ test('handoff metadata preserves only the selected branch, and reply disclosures
   const final = JSON.parse(await disk.read(branch)).session.messages.at(-1);
   assert.deepEqual(final.memoriesUsed, [rule]);
   assert.deepEqual(final.handoffLimits, limits);
+});
+
+for (const [what, during, press, last, notes] of [
+  ['is not confirmed', [], true, {type:'error',message:'The assistant did not confirm that it stopped.',code:'AGENT_STOPPED'}, 1],
+  ['was pressed in another window and is not confirmed', [], false, {type:'error',message:'The assistant did not confirm that it stopped.',code:'AGENT_STOPPED',stopAsked:true}, 1],
+  ['comes after a further message of the person', [{type:'agent-follow-up',message:{id:'steer-1',text:'and the logs too',at:'2026-03-02T10:00:00.000Z'}},{type:'delta',text:'yes'}], true, {type:'done',finishReason:'aborted',cancelled:true}, 2],
+]) test('N69: Stop ' + what + ': every message of that turn is handed on with the word that it was stopped', async t => {
+  const {fetch} = profile(t), app = await openWindow(), asked = [], line = f => new TextEncoder().encode(JSON.stringify(f) + '\n');
+  await app.loadChatsFromHost();
+  const {id} = app.newSession(), over = Promise.withResolvers();
+  globalThis.fetch = async (url, init) => {
+    if(url === '/api/chat/stop') { over.resolve(); return Response.json({stopped:false,ended:'unconfirmed'}); }
+    if(url !== '/api/chat/stream') return fetch(url,init);
+    asked.push(JSON.parse(init.body));
+    if(asked.length !== 2) return new Response('{"type":"start","agent":true}\n{"type":"delta","text":"fine"}\n{"type":"done"}\n');
+    return new Response(new ReadableStream({async start(c) {
+      for(const f of [{type:'start',agent:true},{type:'delta',text:'I begin'},...during]) c.enqueue(line(f));
+      await over.promise; c.enqueue(line(last)); c.close();
+    }}));
+  };
+  await app.sendMessage('Hello',{target:id});
+  const run = app.sendMessage('Delete the old folder',{target:id}), rows = () => app.getState().sessions.find(s=>s.id===id).messages;
+  await t.waitFor(() => assert.match(rows().at(-1).content, during.length ? /yes/ : /I begin/), {timeout:10000});
+  if(press) app.stopSession(id); else over.resolve();
+  await run;
+  assert.equal(rows().at(-1).error, last.message, 'the person still reads what happened');
+  await app.sendMessage('How are you?',{target:id});
+  const NOTE = '[The person stopped this message. Do not carry it out unless they ask again.]\n', told = asked[2].history.filter(m => m.role === 'user').map(m => m.content);
+  assert.deepEqual(told, ['Hello', NOTE + 'Delete the old folder', NOTE + 'and the logs too'].slice(0, 1 + notes));
+  await app.flushSessions();
+});
+
+test('after "continue" the model reads its own words, not the sentence of the app about the length limit; the person still sees it', async t => {
+  const {fetch} = profile(t), app = await openWindow(), asked = [];
+  await app.loadChatsFromHost();
+  const {id} = app.newSession(), key = 'The reply reached its length limit{0} and was cut off. Say “continue” to go on.';
+  const cut = {type:'delta',text:'\n\n'+key.replace('{0}',' (4 tokens)'),key,values:[' (4 tokens)'],noteReason:'cut'};
+  const answers = [[{type:'delta',text:'one two three and'},cut], [{type:'reasoning',text:'hm'},cut], [{type:'delta',text:'four'}]];
+  globalThis.fetch = async (url, init) => {
+    if(url !== '/api/chat/stream') return fetch(url,init);
+    asked.push(JSON.parse(init.body));
+    return new Response([{type:'start'},...answers[asked.length-1],{type:'done',finishReason:'length'}].map(f=>JSON.stringify(f)+'\n').join(''));
+  };
+  for(const text of ['count','continue','go on']) await app.sendMessage(text,{target:id});
+  const replies = n => asked[n].history.filter(m=>m.role==='assistant').map(m=>m.content);
+  assert.deepEqual(replies(1),['one two three and']);
+  assert.equal(replies(2).length,2); assert.match(replies(2)[1],/length limit/,'a reply without words of its own is not left out: questions and answers keep taking turns');
+  assert.match(app.getState().sessions.find(s=>s.id===id).messages[1].content,/^one two three and\n\nThe reply reached its length limit \(4 tokens\)/);
+  await app.flushSessions();
+});
+
+test('a reply that the end of the app cut off goes with the next message, its end first: the assistant has lost it; a whole reply does not', async t => {
+  const {disk, fetch} = profile(t), asked = [], id = 's_cut';
+  await disk.save(id, JSON.stringify({ ...chat(id, 'Tell me a story'), messages: [{ id: 'm1', role: 'user', content: 'Tell me a story', at: '2026-03-02' },
+    { id: 'm2', role: 'assistant', content: 'Once upon a time ' + 'and on '.repeat(1000) + 'the king said', at: '2026-03-02', agentTurn: true, streaming: true }] }));
+  const app = await openWindow(); await app.loadChatsFromHost(); app.selectSession(id);
+  globalThis.fetch = async (url, init) => {
+    if(url !== '/api/chat/stream') return fetch(url,init);
+    asked.push(JSON.parse(init.body));
+    return new Response('{"type":"start","agent":true}\n{"type":"delta","text":"stop, and they stopped."}\n{"type":"done"}\n');
+  };
+  await t.waitFor(() => assert.equal(app.getState().sessions.find(s=>s.id===id)?.messages.length, 2), {timeout:10000});
+  await app.continueLast(); await app.sendMessage('Thanks',{target:id});
+  const since = n => agentHistory(asked[n]).historySinceAgent;   // the page sends where that talk begins (historyHints)
+  const [last, ...more] = since(0); assert.deepEqual(more, [], 'the question is in the session of the assistant already');
+  assert.deepEqual([last?.role, last?.interrupted, /^Once upon[^]*and on the king said$/.test(last?.content), asked[0].history.at(-1).interrupted], ['assistant', true, true, true]);   // the host takes its end
+  assert.match(asked[0].message, /^Continue from where you left off/); assert.deepEqual(since(1), []);
+  await app.flushSessions();
+});
+
+test('what was said without the agent since its last reply goes along whole: the host knows how much the model can read', async t => {
+  const {disk, fetch} = profile(t), asked = [], id = 's_gap', plan = 'PLAN ' + 'one more point. '.repeat(400) + 'END-PLAN', at = '2026-03-02';
+  await disk.save(id, JSON.stringify({ ...chat(id, 'Hello'), messages: [{ id: 'm1', role: 'user', content: 'Hello', at }, { id: 'm2', role: 'assistant', content: 'Hello.', at, agentTurn: true },
+    { id: 'p0', role: 'user', content: 'WISH all in Danish', at }, { id: 'p1', role: 'assistant', content: plan, at }, ...Array.from({ length: 14 }, (_, i) => ({ id: 'q' + i, role: i % 2 ? 'assistant' : 'user', content: 'talk ' + i, at }))] }));
+  const app = await openWindow(); await app.loadChatsFromHost(); app.selectSession(id);
+  globalThis.fetch = async (url, init) => {
+    if(url !== '/api/chat/stream') return fetch(url,init);
+    asked.push(JSON.parse(init.body));
+    return new Response('{"type":"start","agent":true}\n{"type":"delta","text":"fine"}\n{"type":"done"}\n');
+  };
+  await t.waitFor(() => assert.equal(app.getState().sessions.find(s=>s.id===id)?.messages.length, 18), {timeout:10000});
+  await app.sendMessage('Build it by this plan',{target:id});
+  const since = agentHistory(asked[0]).historySinceAgent;
+  assert.deepEqual([since.length, since[0].content, since[1].content === plan], [16, 'WISH all in Danish', true]);
+  await app.flushSessions();
+});
+
+test('the call of Stop does not arrive at first: it is sent again, the chat says Stopped only when the host has stopped, and when the app is closed before that, the reply is a stopped one after the start', async t => {
+  const {disk, fetch} = profile(t), app = await openWindow(), over = Promise.withResolvers(); let calls = 0;
+  await app.loadChatsFromHost();
+  const {id} = app.newSession(), reply = (a = app) => { const m = a.getState().sessions.find(s=>s.id===id)?.messages.at(-1); return m && {text:m.content,streaming:!!m.streaming,stopped:!!m.stopped,interrupted:!!m.interrupted,error:m.error}; };
+  globalThis.fetch = async (url, init) => {
+    if(url === '/api/chat/stop') { calls++; if(calls === 1) throw new TypeError('Failed to fetch'); if(calls === 2) return Response.json({error:'busy'},{status:503}); over.resolve(); return Response.json({stopped:true}); }
+    if(url !== '/api/chat/stream') return fetch(url,init);
+    return new Response(new ReadableStream({async start(c) {
+      const put = f => c.enqueue(new TextEncoder().encode(JSON.stringify(f) + '\n')), gone = Promise.withResolvers(); init.signal.addEventListener('abort', gone.resolve);
+      put({type:'start',agent:true}); put({type:'delta',text:'I begin'});
+      await Promise.race([over.promise, gone.promise]); if(init.signal.aborted) return c.error(init.signal.reason);
+      put({type:'done',finishReason:'aborted',cancelled:true}); c.close();
+    }}));
+  };
+  const run = app.sendMessage('Delete the old folder',{target:id});
+  await t.waitFor(() => assert.equal(reply().text,'I begin'), {timeout:10000});
+  app.stopSession(id); await t.waitFor(() => assert.equal(calls,1), {timeout:5000}); await new Promise(r => setTimeout(r,200));
+  assert.equal(reply().streaming, true, 'the host still works, so nothing says Stopped');
+  await t.waitFor(async () => assert.match(JSON.stringify(await disk.read(id)), /I begin/), {timeout:5000});
+  const later = await openWindow(); await later.loadChatsFromHost(); later.selectSession(id);   // what a start of the app finds now
+  await t.waitFor(() => assert.equal(reply(later)?.text,'I begin'), {timeout:10000});
+  assert.deepEqual(reply(later), {text:'I begin',streaming:false,stopped:true,interrupted:false,error:undefined});
+  await run; assert.equal(calls,3); assert.deepEqual([reply().streaming,reply().stopped], [false,true]);
+  await app.flushSessions();
+});
+
+test('the page is loaded again while a message starts, then Stop, and the host has nothing to take over any more: the reply says Stopped, not an error', async t => {
+  const {disk, fetch} = profile(t), id = 's_again', at = '2026-03-02', gate = Promise.withResolvers(); let asked = false;
+  await disk.save(id, JSON.stringify({ ...chat(id, 'Hello'), messages: [{ id: 'm1', role: 'user', content: 'Hello', at }, { id: 'm2', role: 'assistant', content: '', at, requestId: 'req-again', streaming: true }] }));
+  const app = await openWindow(); await app.loadChatsFromHost(); app.selectSession(id); const reply = () => app.getState().sessions.find(s=>s.id===id)?.messages.at(-1);
+  await t.waitFor(() => assert.equal(reply()?.interrupted, true), {timeout:10000});
+  globalThis.fetch = async (url, init) => {
+    if(url === '/api/chat/stop') { gate.resolve(); return Response.json({stopped:false,reason:'turn changed'}); }
+    if(url === '/api/chat/attach') { asked = true; await gate.promise; return Response.json({error:'There is no turn to take over.',code:'no-turn'},{status:404}); }
+    return fetch(url,init);
+  };
+  const run = app.sendMessage('', {reattach:id,requestId:'req-again'}); await t.waitFor(() => assert.ok(asked), {timeout:5000});
+  app.stopSession(id); await run;
+  assert.deepEqual([reply().stopped,!!reply().interrupted,reply().error], [true,false,undefined]); await app.flushSessions();
+});
+
+test('N69: a message that was stopped is handed on only with the word that it was stopped; the person sees it as typed',async t => {
+  const {fetch} = profile(t), app = await openWindow(), asked = [];
+  await app.loadChatsFromHost();
+  const {id} = app.newSession();
+  globalThis.fetch = async (url, init) => {
+    if(url !== '/api/chat/stream') return fetch(url,init);
+    const body = JSON.parse(init.body); asked.push(body);
+    if(asked.length === 2) return new Promise((_, no) => init.signal.addEventListener('abort', () => no(init.signal.reason)));
+    return new Response('{"type":"start","agent":true}\n{"type":"delta","text":"fine"}\n{"type":"done"}\n');
+  };
+  await app.sendMessage('Hello',{target:id});
+  const run = app.sendMessage('Delete the old folder',{target:id});
+  await t.waitFor(() => assert.equal(asked.length,2), {timeout:10000});
+  app.stopSession(id); await run;
+  await app.sendMessage('How are you?',{target:id});
+  const NOTE = '[The person stopped this message. Do not carry it out unless they ask again.]\n';
+  for(const list of [asked[2].history, agentHistory(asked[2]).history]) assert.equal(list.find(m => m.content.includes('Delete'))?.content, NOTE + 'Delete the old folder');
+  assert.ok(!asked[2].history.some(m => m.content.includes('Hello') && m.content.includes(NOTE)));
+  assert.equal(asked[2].message,'How are you?');
+  assert.deepEqual(app.getState().sessions.find(s=>s.id===id).messages.filter(m=>m.role==='user').map(m=>m.content),['Hello','Delete the old folder','How are you?']);
+  await app.flushSessions();
 });

@@ -254,7 +254,10 @@ test('8. offline: a Load attempts nothing and shows no error; the button\'s atte
 
 const src = readFileSync(join(import.meta.dirname, '../server/native-control.mjs'), 'utf8');
 test('a restart of stopped models and a tuning run never fetch either', () => {
-  assert.match(src, /async function autoDrafterFor\(job,model,after\)\{\s*return false;/);
+  for (const [from, to] of [['async function restartStopped', 'function dismissRestart'], ['async function autotune', 'function operation']]) {
+    const part = src.slice(src.indexOf(from), src.indexOf(to));
+    assert.ok(part.length > 300); assert.doesNotMatch(part, /draftingFetch|fetchAutoDrafter|prepareDrafter|installMtpLayer/);
+  }
   assert.match(src, /if\(args\.downloadDrafter===true&&drafts\?\.mtp_needed===true/);
   assert.match(src, /if\(args\.downloadDrafter===true&&args\.values\?\.drafting===undefined&&drafts\?\.needed===true\)/);
   assert.match(src, /asked===undefined\|\|drafts\?\.needed!==true\|\|args\.downloadDrafter!==true\)return;/);

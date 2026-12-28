@@ -14,10 +14,11 @@ test('the message row is a memoised component', () => {
 });
 
 test('the list passes handlers whose identity never changes', () => {
-  assert.match(chat, /const messageHandlers = useMemo\(\(\) => \(\{[\s\S]*?\}\), \[\]\)/);
+  assert.match(chat, /const messageHandlers = useMemo\(\(\) => Object\.fromEntries\([^;]*latestHandlers\.current[^;]*\) as typeof handlers, \[\]\);/);
   for (const name of ['onEditPrompt', 'onPreview', 'onOpenTimeSkip', 'onOpenLink'])
-    assert.match(chat, new RegExp(`${name}=\{messageHandlers\.${name}\}`), name);
-  assert.doesNotMatch(chat, /onEditPrompt=\{editPrompt\}/);
+    assert.match(chat, new RegExp(`const handlers = \\{[^;]*\\b${name}: `), name);
+  assert.match(chat, /<Message key=[\s\S]{0,700}?\{\.\.\.messageHandlers\}\/>/);
+  assert.doesNotMatch(chat, /onEditPrompt=\{editPrompt\}|<Message [^/]*\{\.\.\.handlers\}/);
 });
 
 const store = readFileSync(resolve(import.meta.dirname, '../src/lib/store.ts'), 'utf8');

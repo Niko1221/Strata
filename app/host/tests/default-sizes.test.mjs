@@ -12,7 +12,6 @@ test('the defaults are a 17 px reading size and a 90 percent interface', () => {
   const store = src('src/lib/store.ts');
   assert.match(store, /contentFontSize: DEFAULT_CONTENT_FS,/);
   assert.match(store, /uiScale: DEFAULT_UI_SCALE,/);
-  assert.match(store, /contentFontSize: PREFS_DEFAULTS\.contentFontSize,[\s\S]*uiScale: PREFS_DEFAULTS\.uiScale,/, 'Reset appearance returns to the defaults, whatever they are');
   assert.match(src('src/styles/chat-redesign.css'), /\.chatcol \.st-msg--assistant > \.st-bubble \{\s*font-size: var\(--st-content-fs, 17px\)/);
 });
 

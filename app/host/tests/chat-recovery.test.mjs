@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { appendFile, mkdtemp, mkdir, readFile, readdir, rm } from 'node:fs/promises';
+import { appendFile, mkdtemp, mkdir, open, readFile, readdir, rename, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createChatStore } from '../server/chat-store.mjs';
@@ -120,8 +120,28 @@ test('delivered follow-ups preserve the order of the answer and reasoning across
   w.frame({type:'delta',text:'C'});
   await w.finish();d.restart();
   const [,sync]=await d.replay('a');
-  assert.equal(sync.content,'A📚BC');
+  assert.equal(sync.content,'A📚BC'); assert.equal(sync.replace,undefined);
   assert.deepEqual(sync.followUps.map(p=>[p.id,p.offset,p.reasoningOffset]),[['p1',3,1],['p2',4,1]]);
+});
+
+test('an answer that began anew after a lost connection is kept once, with its follow-ups',async t=>{
+  const d=await setup(t);
+  const w=await d.begin('a','req');
+  w.frame({type:'reasoning',text:'α'});
+  w.frame({type:'delta',text:'Whole. '});
+  w.frame({type:'agent-follow-up',message:{id:'p1',text:'second',at:'2026-04-04'}});
+  w.frame({type:'delta',text:'The pagoda has '});
+  w.frame({type:'agent-follow-up',message:{id:'p2',text:'it comes again with the new attempt',at:'2026-04-05'}});
+  await d.recovery.drain();
+  w.frame({type:'resync',content:'shown to a page that came back',reasoning:''});
+  w.frame({type:'resync',replace:true,content:'Whole. ',reasoning:'α',followUps:[{id:'p1',text:'second',at:'2026-04-04',offset:7,reasoningOffset:1}]});
+  w.frame({type:'delta',text:'The pagoda has seven floors.'});
+  await w.finish();d.restart();
+  const [,sync]=await d.replay('a');
+  assert.equal(sync.content,'Whole. The pagoda has seven floors.');
+  assert.equal(sync.replace,true,'the saved chat may still hold the lost half: the page must know');
+  assert.equal(sync.reasoning,'α');
+  assert.deepEqual(sync.followUps.map(p=>[p.id,p.offset,p.reasoningOffset]),[['p1',7,1]]);
 });
 
 test('a late flush or cleanup cannot corrupt the next turn or a parallel chat',async t=>{
@@ -152,6 +172,28 @@ test('a failed incremental write warns once and leaves the durable chat availabl
   await w.finish();
   assert.deepEqual(warnings,['a']); assert.equal(notices,1);
   assert.deepEqual(await d.read('a'),turn('a'));
+});
+
+test('a write that is refused once loses nothing: the next one brings all of the text, also over a torn line',async t=>{
+  const d=await setup(t,{warn(){}}), w=await d.begin('a','req'), file=d.path('a');
+  w.frame({type:'delta',text:'one '});await d.recovery.drain();
+  await rename(file,file+'.away');await mkdir(file);
+  w.frame({type:'delta',text:'two '});await d.recovery.drain();
+  await rm(file,{recursive:true});await rename(file+'.away',file);await appendFile(file,'[{"content":"TO');
+  w.frame({type:'delta',text:'three'});await w.finish();d.restart();
+  assert.equal((await d.replay('a'))[1].content,'one two three');
+});
+
+test('a line that the disk took only in part, without an error, spoils nothing: the next one brings all of the text',async t=>{
+  const d=await setup(t,{warn(){}}), w=await d.begin('a','req');
+  w.frame({type:'delta',text:'one '});await d.recovery.drain();
+  const h=await open(d.path('a')), proto=Object.getPrototypeOf(h), write=proto.write;await h.close();
+  t.after(()=>{proto.write=write;});
+  proto.write=function(b,from,length,at){return write.call(this,b,from,length>>1,at);};
+  w.frame({type:'delta',text:'two '});await d.recovery.drain();proto.write=write;
+  w.frame({type:'delta',text:'three '});await d.recovery.drain();
+  w.frame({type:'delta',text:'four'});await w.finish();d.restart();
+  assert.equal((await d.replay('a'))[1].content,'one two three four');
 });
 
 test('cleanup after a shutdown between the final save or delete and unlink retains unrelated interrupted turns',async t=>{

@@ -2,9 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
-import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import fs, { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { takeFileNotices } from '../server/atomic-file.mjs';
 import { openSessionOwnership } from '../server/agent/session-ownership.mjs';
 import { createAgentBridge } from '../server/agent/agent-bridge.mjs';
 import { resolveHarness } from '../server/agent/harness-runtime.mjs';
@@ -61,6 +63,66 @@ test('legacy chat labels remain distinct without permitting paths as session IDs
   assert.throws(() => store.activate('Test', store.reserve('Test', '/example', false), 'a/other'));
 });
 
+test('a session stays blank until its first message, also over a restart, and the map for an older version does not name it', t => {
+  const p = profile(t), first = p.store();
+  first.activate('a', first.reserve('a', '/w', false), 'session-a'); assert.equal(first.active.a.blank, true);
+  assert.doesNotMatch(p.read(), /blank/, 'an older version checks this file against its own fields');
+  first.close(); const again = p.store(); assert.equal(again.health().ok, true); assert.equal(again.active.a.blank, true);
+  again.update('a', { blank: undefined }); again.close(); assert.equal(p.store().active.a.blank, undefined);
+});
+
+test('an index that another program holds at the start is opened as soon as it is free', t => {
+  const p = profile(t, legacy); p.store().close();
+  const other = new DatabaseSync(join(p.root, 'session-ownership.sqlite')); other.exec('BEGIN EXCLUSIVE');
+  const store = p.store();
+  try {
+    assert.throws(store.ready, { code: 'file-held', status: 503 }); assert.equal(store.health().code, 'file-held'); assert.equal(store.active.first, undefined);
+  } finally { other.exec('ROLLBACK'); other.close(); }
+  assert.equal(store.health().ok, true); assert.deepEqual(store.owned('second'), ['bb']); assert.equal(store.active.first.sessionId, 'aa');
+  store.activate('third', store.reserve('third', '/x', false), 'cc'); assert.equal(JSON.parse(p.read()).third.sessionId, 'cc');
+  store.close(); assert.throws(store.ready, blocked, 'closed stays closed');
+});
+
+test('no room for the session map alone disturbs no chat: the index has saved it, and the map is written when there is room', t => {
+  const p = profile(t, legacy), store = p.store(), real = fs.writeFileSync, put = f => { fs.writeFileSync = f; syncBuiltinESMExports(); }; t.after(() => put(real));
+  const third = store.reserve('third', '/x', false); put((file, text, ...more) => { real(file, String(text).slice(0, 5), ...more); throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' }); });
+  store.activate('third', third, 'cc'); assert.deepEqual(store.owned('first'), ['aa']); assert.equal(store.health().ok, true); assert.equal(p.read(), legacy); assert.deepEqual(readdirSync(p.root).filter(f => f.endsWith('.tmp')), [], 'half files take no room');
+  put(real); assert.deepEqual(store.owned('third'), ['cc']); assert.equal(JSON.parse(p.read()).third.sessionId, 'cc');
+});
+
+test('a disk that is full for a moment pauses the chats, says so, and they go on when there is room', t => {
+  const p = profile(t, legacy), log = [], store = openSessionOwnership(p.root, line => log.push(line)), exec = DatabaseSync.prototype.exec; let code = 0;
+  DatabaseSync.prototype.exec = function (sql) { if (code && /^(BEGIN IMMEDIATE|COMMIT)/.test(sql)) throw Object.assign(new Error('refused'), { errcode: code }); return exec.call(this, sql); };
+  try {
+    for (code of [13, 778]) {   // SQLITE_FULL, SQLITE_IOERR_WRITE (a used-up quota on Linux)
+      const full = code; assert.throws(() => store.update('first', { commands: ['build ' + full] }), { code: 'file-held', message: /The disk may be full/ });
+      code = 0; assert.equal(store.health().ok, true); assert.equal(store.active.first.sessionId, 'aa'); assert.equal(store.active.first.commands, undefined, 'what stands on the disk counts');
+    }
+    store.update('first', { commands: ['build'] }); assert.deepEqual(store.active.first.commands, ['build']); assert.equal(log.length, 2, 'once each: ' + log);
+  } finally { DatabaseSync.prototype.exec = exec; store.close(); }
+});
+
+test('a damaged index is set aside and built again from the map; when the map is damaged too, both stay as they are', t => {
+  const damages = { zero: b => Buffer.alloc(b.length), cut: b => b.subarray(0, b.length >> 1), tail: b => Buffer.concat([b.subarray(0, -4096), Buffer.alloc(4096)]), end: b => Buffer.concat([b.subarray(0, -40), Buffer.alloc(40)]) };
+  for (const [name, damage] of Object.entries(damages)) for (const both of [false, true]) {
+    const p = profile(t, legacy), file = join(p.root, 'session-ownership.sqlite'); p.store().close();
+    const bad = damage(readFileSync(file)); writeFileSync(file, bad); if (both) writeFileSync(p.file, '{'); takeFileNotices();
+    const store = p.store(), kept = readdirSync(p.root).filter(f => f.startsWith('session-ownership.sqlite.damaged-'));
+    assert.equal(store.health().ok, !both, name);
+    if (both) { assert.throws(store.ready, blocked); assert.deepEqual(kept, []); assert.deepEqual(readFileSync(file), bad); assert.equal(p.read(), '{'); continue; }
+    assert.deepEqual([store.owned('first'), store.owned('second')], [['aa'], ['bb']]); assert.equal(p.read(), legacy);
+    assert.deepEqual(readFileSync(join(p.root, kept[0])), bad); assert.deepEqual(takeFileNotices(), [{ kind: 'damaged', file: 'session-ownership.sqlite', kept: kept[0], rest: 'again' }]);
+    store.close(); assert.equal(p.store().health().ok, true);
+  }
+});
+
+test('an index that contradicts itself brings nothing of its own into the new one', t => {
+  const p = profile(t, legacy); p.store().close();
+  const db = new DatabaseSync(join(p.root, 'session-ownership.sqlite')); try { db.exec("UPDATE sessions SET chatId='unexpected' WHERE sessionId='aa'"); } finally { db.close(); }
+  const store = p.store(); assert.equal(store.health().ok, true); assert.deepEqual(Object.keys(store.active).sort(), ['first', 'second']); assert.deepEqual(store.owned('unexpected'), []); assert.equal(p.read(), legacy);
+  store.close(); assert.equal(p.store().health().ok, true);
+});
+
 test('missing map and unreadable map are distinct', t => {
   const empty = profile(t).store();
   assert.equal(empty.health().ok, true);
@@ -93,6 +155,27 @@ test('first valid map is preserved for recovery before any later chat operation'
   const restored = p.bridge();
   assert.equal(restored.sessionHealth().recovered, true);
   assert.deepEqual(JSON.parse(p.read()), original);
+});
+
+test('the map and the index from two moments, as in a copy made while Strata worked: every chat goes on in its newest session', t => {
+  const p = profile(t, legacy), index = join(p.root, 'session-ownership.sqlite'), store = p.store(), take = (chat, id) => store.activate(chat, store.reserve(chat, '/x', false), id);
+  const files = () => [readFileSync(p.file), readFileSync(index)], write = (map, db) => { writeFileSync(p.file, map); writeFileSync(index, db); };
+  store.close(); const [oldMap, oldIndex] = files(), next = p.store(); Object.assign(store, next);
+  store.retire('first'); take('first', 'a2'); take('third', 'cc'); store.reserve('fourth', '/x', false); store.close(); const [newMap, newIndex] = files();
+  const now = { first: 'a2', second: 'bb', third: 'cc' };
+  for (const [map, db, what] of [[oldMap, newIndex, 'the map is older'], [newMap, oldIndex, 'the index is older']]) {
+    write(map, db); const again = p.store(); assert.equal(again.health().ok, true, what);
+    assert.deepEqual(Object.fromEntries(Object.entries(again.active).map(([chat, info]) => [chat, info.sessionId])), now, what); assert.deepEqual(again.owned('first'), ['aa', 'a2'], what); assert.equal(again.owner('cc'), 'third');
+    again.close(); assert.deepEqual(Object.keys(JSON.parse(p.read())).sort(), Object.keys(now)); const later = p.store(); assert.equal(later.health().ok, true, 'the next start'); later.close();
+  }
+  // A goal handed its session to its chat between the two moments: the chat keeps its own one, and nothing works for the goal any more.
+  const q = profile(t, legacy), goals = q.store(), add = (chat, id) => goals.activate(chat, goals.reserve(chat, '/x', false), id); add('goal:g:1.1', 'session-goal-1'); const early = readFileSync(q.file);
+  goals.give('goal:g:1.1', 'first'); add('other', 'o1'); add('other2', 'o2'); goals.close(); writeFileSync(q.file, early);
+  const after = q.store(); assert.equal(after.health().ok, true); assert.deepEqual(Object.keys(after.active).sort(), ['first', 'other', 'other2', 'second']); assert.equal(after.active.first.sessionId, 'aa'); assert.equal(after.owner('session-goal-1'), 'first');
+  // A session that is in use in another chat than the map says is no such pair, not even for a goal.
+  after.close(); writeFileSync(q.file, JSON.stringify({ 'goal:g:1.1': { sessionId: 'aa' } })); assert.equal(q.store().health().ok, false);
+  // A session that two chats claim is no such pair.
+  write(JSON.stringify({ ...JSON.parse(newMap), other: { sessionId: 'bb' }, second: { sessionId: 'dd' } }), newIndex); assert.equal(p.store().health().ok, false);
 });
 
 test('external change or another active writer cannot silently replace a mapping', async t => {
@@ -166,6 +249,57 @@ test('exclusive ownership survives rotation, helper creation, crash between SQLi
   assert.deepEqual(JSON.parse(p.read()), { second: original.second });
 });
 
+test('N70: the commands that run are named in the index only, so 0.2.1 can still check the map; they survive an end without a goodbye', t => {
+  const p = profile(t), store = p.store(), made = store.reserve('chat', '/example', true); store.activate('chat', made, made.sessionId);
+  const map = p.read();
+  store.update('chat', { commands: ['npm run build', 'dev server'], ended: ['npm test (job j: completed)'] }); store.update('chat', { plainThrough: 'm-1' });
+  assert.doesNotMatch(p.read(), /commands|npm/); assert.notEqual(p.read(), map, 'the other fields are still written');
+  store.close();   // the row was committed at once, close() writes nothing
+  const again = p.store();
+  assert.equal(again.health().ok, true); assert.deepEqual(again.active.chat.commands, ['npm run build', 'dev server']); assert.deepEqual(again.active.chat.ended, ['npm test (job j: completed)']); assert.equal(again.active.chat.plainThrough, 'm-1');
+  again.update('chat', { commands: [] }); assert.deepEqual(again.active.chat.commands, []);
+  // The map does not name them, so it is not written for them.
+  const at = () => { const s = statSync(p.file, { bigint: true }); return s.ino + ' ' + s.mtimeNs; }, was = at();
+  again.update('chat', { commands: ['a'] }); again.update('chat', { ended: ['b (job k: failed)'] }); assert.equal(at(), was); again.update('chat', { plainThrough: 'm-2' }); assert.notEqual(at(), was);
+  for (const patch of [{ commands: [1] }, { ended: [1] }, { ended: 'b' }]) assert.throws(() => again.update('chat', patch)); assert.deepEqual(again.active.chat.ended, ['b (job k: failed)']);
+});
+
+test('the mode of a chat stands in the index only, for a chat without a session too; what is no mode is left out, and a full disk disturbs no chat', t => {
+  const p = profile(t, legacy), store = p.store(), at = () => { const s = statSync(p.file, { bigint: true }); return s.ino + ' ' + s.mtimeNs; }, was = at(), why = 'The rules changed.';
+  store.keep('first', { mode: 'plan', n: 5 }); store.keep('none', { mode: 'bypass', n: 6, why }); store.keep('second', { mode: 'manual', n: 7 }); store.keep('second', { mode: 'chat', n: 8 }); assert.throws(() => store.keep('a/b', { mode: 'plan', n: 1 }));
+  assert.equal(store.retire('first', 'aa'), true); assert.equal(store.health().ok, true); const { picks } = store; store.close();
+  const again = p.store(); assert.deepEqual([...again.picks].sort(), [['first', { mode: 'plan', n: 5 }], ['none', { mode: 'bypass', n: 6, why }], ['second', { mode: 'chat', n: 8 }]]); assert.deepEqual([...picks].sort(), [...again.picks].sort());
+  const map = at(); again.keep('second', { mode: 'plan', n: 9 }); assert.equal(at(), map, 'the map is not written for a mode'); assert.notEqual(map, was);
+  assert.equal(again.release('second', ['bb']), true); assert.equal(again.release('none', []), true); again.close();
+  const db = new DatabaseSync(join(p.root, 'session-ownership.sqlite')); try { for (const [chat, data] of [['x1', '{"mode":"unattended","n":9}'], ['x2', '{"mode":"plan","n":"9"}'], ['x3', '{'], ['x4', 'null'], ['x5', '{"mode":"plan","n":9,"why":1}']]) db.prepare('INSERT INTO picks VALUES (?,?)').run(chat, data); } finally { db.close(); }
+  const last = p.store(); assert.equal(last.health().ok, true); assert.deepEqual([...last.picks], [['first', { mode: 'plan', n: 5 }]]);
+  const { prepare } = DatabaseSync.prototype; DatabaseSync.prototype.prepare = function (sql) { if (/^INSERT/.test(sql)) throw Object.assign(new Error('database or disk is full'), { errcode: 13 }); return prepare.call(this, sql); };
+  try { last.keep('first', { mode: 'manual', n: 10 }); assert.equal(last.health().ok, true); assert.deepEqual(last.owned('first'), ['aa']); } finally { DatabaseSync.prototype.prepare = prepare; }
+  last.ready(); last.close(); assert.deepEqual([...p.store().picks], [['first', { mode: 'manual', n: 10 }]], 'it is written with the next call');
+});
+
+for (const other of [false, true]) test(`the disk is full when a mode is picked${other ? ', and another write has found no room since' : ''}; there is room again, and the app ends before anything asks: the mode is there at the next start`, t => {
+  const p = profile(t, legacy), store = p.store(), { exec } = DatabaseSync.prototype, no = () => { throw Object.assign(new Error('database or disk is full'), { errcode: 13 }); };
+  DatabaseSync.prototype.exec = function (sql) { return /^(BEGIN IMMEDIATE|CREATE)/.test(sql) ? no() : exec.call(this, sql); };
+  try { store.keep('first', { mode: 'plan', n: 5 }); if (other) assert.throws(() => store.update('first', { commands: ['a'] }), { code: 'file-held' }); } finally { DatabaseSync.prototype.exec = exec; }
+  store.close(); assert.deepEqual([...p.store().picks], [['first', { mode: 'plan', n: 5 }]]);
+});
+
+test('the log of an ended goal is thrown away: the chat, which goes on, keeps its mode', t => {
+  const p = profile(t, legacy), store = p.store(), take = chat => { const r = store.reserve(chat, '/w', false); store.activate(chat, r, r.sessionId); return r.sessionId; };
+  store.keep('first', { mode: 'plan', n: 5 }); const goal = take('goal:g1:1.1'); store.give('goal:g1:1.1', 'first'); assert.equal(store.release('first', [goal], true), true); assert.deepEqual(store.owned('first'), ['aa']);
+  store.close(); const again = p.store(); assert.deepEqual([...again.picks], [['first', { mode: 'plan', n: 5 }]]); assert.equal(again.release('first', ['aa']), true); assert.equal(again.picks.size, 0);
+});
+
+test('a goal session has its own kind of id, and goes to the chat of the person when the goal is over', t => {
+  const p = profile(t), store = p.store(), take = chat => { const r = store.reserve(chat, '/w', false); store.activate(chat, r, r.sessionId); return r.sessionId; };
+  const own = take('chat-1'), goal = take('goal:g1:1.1'); assert.match(goal, /^session-goal-/); assert.doesNotMatch(own, /^session-goal-/);
+  store.children('goal:g1:1.1', goal, ['helper-1']); store.give('goal:g1:1.1', 'chat-1');
+  assert.equal(store.active['goal:g1:1.1'], undefined); assert.equal(store.active['chat-1'].sessionId, own, 'the session of the chat stays the one it talks in'); assert.equal(store.owner(goal), 'chat-1');
+  store.close(); const again = p.store(); assert.equal(again.health().ok, true); assert.deepEqual(again.owned('goal:g1:1.1'), []); assert.deepEqual(again.owned('chat-1').toSorted(), [own, goal, 'helper-1'].toSorted());
+  assert.equal(again.release('chat-1', again.owned('chat-1')), true, 'deleting the chat deletes all of them'); assert.deepEqual(again.inventory(), []);
+});
+
 test('an unclean process exit leaves a reusable, exactly named creation intent', t => {
   const p = profile(t, legacy);
   const code = [
@@ -203,7 +337,8 @@ test('bridge release requires exact ownership and clears replay payload, forget 
   bridge.reserveRequest('task:t1', 'ephemeral').finishCommand('done');
   assert.ok(bridge.requestReceipt('task:t1', 'ephemeral'));
   bridge.forget('task:t1');
-  assert.deepEqual(bridge.ownedSessions('task:t1'), []);
+  assert.equal(bridge.sessionOf('task:t1'), null);
+  assert.deepEqual(bridge.ownedSessions('task:t1'), ['t1'], 'the logs keep their owner until the clean-up has removed them');
   assert.equal(bridge.requestReceipt('task:t1', 'ephemeral'), undefined);
   const last = { requestId: 'old', content: 'sensitive' };
   const chats = bridge._debug().chats;
@@ -216,7 +351,7 @@ test('bridge release requires exact ownership and clears replay payload, forget 
   assert.equal(last.content, '');
   assert.equal(bridge.sessionOwner('aa'), null);
   await bridge.close();
-  assert.deepEqual(p.bridge().sessionInventory().map(r => [r.chatId, r.state]), [['second', 'retired']]);
+  assert.deepEqual(p.bridge().sessionInventory().map(r => [r.chatId, r.state]).sort(), [['second', 'retired'], ['task:t1', 'retired']]);
 });
 
 const hasHarness = process.env.STRATA_HARNESS_DIR && resolveHarness({ env: process.env }).ok;

@@ -4,6 +4,7 @@ import http from 'node:http';
 import { once } from 'node:events';
 import { libraryStartup } from '../server/chat-startup.mjs';
 import { projectSearch } from '../server/project-search.mjs';
+import { readFileSync } from 'node:fs';
 import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -29,8 +30,17 @@ test('startup responds during migration, withholds mutations, and offers a retry
   assert.match(doc,/Free some space/);assert.doesNotMatch(doc,/sensitive-file-path/);
   assert.equal((await get(doc.match(/action="([^"]+)"/)[1],'POST')).status,303);
   await pending;
+  const held=startup.retry({code:'EBUSY',message:'x'}), busy=(await get('/')).text;
+  assert.match(busy,/Another program is using the file with your chats/);
+  await get(busy.match(/action="([^"]+)"/)[1],'POST'); await held;
   startup.finish((req,res)=>res.end('Ready'),()=>{});
   assert.equal((await get('/')).text,'Ready');
+});
+
+test('the look at the hardware, about 3 s on Windows, runs beside the opening of the chats and not behind it',()=>{
+  const host=readFileSync(new URL('../server/index.mjs',import.meta.url),'utf8');
+  const look=host.indexOf('= hardware.detect({ force: true });'),chats=host.indexOf('await openLibrary();'),use=host.indexOf('const boot = await ');
+  assert.ok(look>0&&look<chats&&chats<use,[look,chats,use].join(' '));
 });
 
 test('cancelled searches and clearing rebuildable indexes keep the workspace intact',async t=>{

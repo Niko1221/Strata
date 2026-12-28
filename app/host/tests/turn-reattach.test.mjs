@@ -349,11 +349,63 @@ test('whole-turn replay from older hosts skips already saved text and never shor
   await disk.save(chat.id, JSON.stringify(chat));
   await store.loadChatsFromHost();
   await until(() => globalThis.__attachCalls.length && !store.getState().liveChats, 'old host replay');
-  await store.flushSessions();
-  const rows = JSON.parse(await disk.read(chat.id)).session.messages;
+  // On the host it comes later: the window that asked may hold more of it (two-windows.test.mjs).
+  const rows = store.getState().sessions.find(s => s.id === chat.id).messages;
   assert.deepEqual(rows.map(m => m.content), ['build the thing','One','follow0','Two','follow1','Three']);
   assert.equal(rows.at(-1).reasoning,'c');
   assert.equal(rows.at(-1).interrupted,true);
+});
+
+test('saved progress of an answer that began anew takes the place of the lost half, and never of newer text', async t => {
+  const at = '2026-11-04T10:00:10Z', group = {kind:'group',id:'g1',closed:true,line:'Looked at 2 files',files:[]};
+  const point = {id:'wait-u',text:'and the colour',at,offset:0,reasoningOffset:0};
+  const said = {half:'I look. SECOND whole',newer:'I look. SECOND whole',quiet:'I look. ',waited:'SECOND whole'};
+  const {disk,store} = await scenario(t, {attach(body,frame) {
+    frame({type:'start',agent:true,resumed:true,requestId:body.requestId});
+    frame({type:'resync',checkpoint:true,replace:true,content:said[body.sessionId],reasoning:'',followUps:body.sessionId === 'waited' ? [point] : []});
+  }});
+  for (const [id,content] of Object.entries({half:'I look. FIRST half',newer:'I look. SECOND whole answer.',quiet:'I look. FIRST half',waited:'FIRST half'})) {
+    const chat = chatWithCutOffReply(id,'r-'+id,{streaming:true,content,error:undefined});
+    if (id === 'half') chat.messages[1].blocks = [{kind:'text',text:'I look. '},group,{kind:'text',text:'FIRST half'}];
+    if (id === 'waited') chat.messages.push({id:point.id,role:'user',content:point.text,at},{...chat.messages[1],id:'waited-b',content:''});
+    await disk.save(id,JSON.stringify(chat));
+  }
+  await store.loadChatsFromHost();
+  await until(() => globalThis.__attachCalls.length === 4 && !store.getState().liveChats, 'four replays');
+  // On the host it comes later: the window that asked may hold more of it (two-windows.test.mjs).
+  const rows = async id => store.getState().sessions.find(s => s.id === id).messages.slice(1);
+  const [half] = await rows('half');
+  assert.equal(half.content,'I look. SECOND whole'); assert.equal(half.interrupted,true);
+  assert.deepEqual(half.blocks.map(b => b.text ?? b.id),['I look. ','g1','SECOND whole']);
+  assert.equal((await rows('newer'))[0].content,'I look. SECOND whole answer.');
+  assert.equal((await rows('quiet'))[0].content,'I look. FIRST half','what the person has read stays while nothing took its place');
+  assert.deepEqual((await rows('waited')).map(m => m.content),['','and the colour','SECOND whole']);
+});
+
+test('an answer began anew and a message was answered while no window was open: the first reply comes back whole, also from a host that runs on', async t => {
+  const at = '2026-11-04T10:00:10Z', note = 'Older messages were summarized to make room.';
+  const kept = [{kind:'text',text:note},{kind:'group',id:'g1',closed:true,line:'Looked at 2 files',files:[]},{kind:'text',text:'\n\nOne.'}];
+  // id: [the reply in the saved chat, what the host has of it, the frame, its blocks]
+  const cases = {
+    file: ['FIRST half','SECOND whole answer.',{checkpoint:true,replace:true}],
+    more: ['I look. FIRST half','I look. SECOND whole answer.',{checkpoint:true,replace:true}],
+    live: ['FIRST half','SECOND whole answer.',{replace:true}],
+    none: ['I look. FIRST half','I look. ',{replace:true}],
+    line: [note + '\n\nOne.','One.',{},kept],   // nothing broke off: what the window has stays as it is
+  };
+  const {disk,store} = await scenario(t, {attach(body,frame) {
+    const [,said,extra] = cases[body.sessionId], point = {id:'q-' + body.sessionId,text:'and the colour',at,offset:said.length,reasoningOffset:0};
+    frame({type:'start',agent:true,resumed:true,requestId:body.requestId});
+    frame({type:'resync',...extra,content:said + 'THIRD',reasoning:'',followUps:[point]});
+    frame({type:'done',tokensIn:1,tokensOut:1,durationMs:5,usageSource:'reported'});
+  }});
+  for (const [id,[content,,,blocks]] of Object.entries(cases)) await disk.save(id,JSON.stringify(chatWithCutOffReply(id,'r-'+id,{streaming:true,content,blocks,error:undefined})));
+  await store.loadChatsFromHost();
+  await until(() => globalThis.__attachCalls.length === 5 && !store.getState().liveChats, 'five replays');
+  const rows = id => store.getState().sessions.find(s => s.id === id).messages.slice(1);
+  for (const [id,[had,said]] of Object.entries(cases))
+    assert.deepEqual(rows(id).map(m => m.content),[id === 'line' ? had : said,'and the colour','THIRD'],id);
+  assert.deepEqual(rows('line')[0].blocks,kept);
 });
 
 test('the first stream request sees a persisted placeholder, a clean EOF preserves partial text as interrupted', async t => {
@@ -455,7 +507,7 @@ test('checkpoint EOF preserves provider recovery and a conflicting checkpoint ca
     const row = JSON.parse(await disk.read(id)).session.messages.at(-1);
     assert.equal(row.content, 'const x = ');
     assert.equal(row.interrupted, true);
-    assert.equal(row.completedAt, null);
+    assert.equal(row.completedAt ?? null, null);   // nothing new was said: the saved answer is not written again
     assert.equal(row.planRun.state, 'started');
     if (id === 'dropped') {
       assert.equal(row.errorCode, 'remote-unavailable');
@@ -490,7 +542,9 @@ test('a checkpoint must extend every saved reply and match each follow-up before
     await disk.save(id, JSON.stringify(chat));
   }
   await store.loadChatsFromHost();
+  store.cutAnswer.waitMs = 20;   // this copy is saved only when no other window has a newer one
   await until(() => globalThis.__attachCalls.length === cases.length && !store.getState().liveChats, 'replayed journals');
+  for (let i = 0; i < 300 && JSON.parse(await disk.read('matching-alias')).session.messages.at(-1).content !== 'Final answer'; i++) await new Promise(r => setTimeout(r, 10));
   await store.flushSessions();
   for (const id of cases) {
     const rows = JSON.parse(await disk.read(id)).session.messages;
@@ -505,7 +559,7 @@ test('a checkpoint must extend every saved reply and match each follow-up before
     } else {
       assert.deepEqual(rows.map(m => [m.content, m.reasoning]), originals.get(id), id);
       assert.equal(last.interrupted, true, id);
-      assert.equal(last.completedAt, null, id);
+      assert.equal(last.completedAt ?? null, null, id);
       assert.equal(last.planRun.state, 'started', id);
     }
   }

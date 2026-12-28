@@ -65,7 +65,7 @@ test('DL99: completed transfers with no usable engine lead to engine review', as
   const page = readFileSync(new URL('../src/components/ChatWelcome.tsx', import.meta.url), 'utf8');
   assert.match(page, /missing[\s\S]*openEngineReview\(true\)/);
   assert.equal(lib.tr(NOT_READY), NOT_READY);
-  // all nine languages have it (scripts/make-engine-locales.py)
+  // all nine languages have it (src/locales/engine-*.json)
   const en = JSON.parse(readFileSync(new URL('../src/locales/engine-en.json', import.meta.url), 'utf8'));
   const key = Object.keys(en).find(k => en[k] === NOT_READY);
   assert.ok(key, 'in the English catalog');

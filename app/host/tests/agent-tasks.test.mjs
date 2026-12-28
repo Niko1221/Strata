@@ -47,6 +47,13 @@ test('the result lists what it did in plain words and says exactly what needed a
   assert.match(cardLine({ state: 'error', effect: 'Opens a web page.', preview: 'https://x' }), /It did not work/);
 });
 
+test('a reply that broke off and was said again stands once in the result of a task', async () => {
+  const agent = { stop: async () => {}, forget() {}, runTurn: async ({ onFrame }) => {
+    for (const f of [{ type: 'start', model: 'm', mode: 'plan' }, { type: 'delta', text: 'First. ' }, { type: 'delta', text: 'The half' }, { type: 'resync', replace: true, content: 'First. ' }, { type: 'delta', text: 'The whole answer.' }, { type: 'done' }]) onFrame(f);
+  } };
+  assert.equal((await createAgentTaskRunner({ agent, workspace: '.', choice: () => ({ instanceId: 'i' }) })({ id: 'x', prompt: 'hi' })).text, 'First. The whole answer.');
+});
+
 test('a task scheduled two minutes ahead runs when its minute comes (fake clock), is reported through notify, and the schedule moves on', async () => {
   let clock = Date.parse('2026-10-16T10:00:20Z');
   const stored = [];
@@ -67,6 +74,19 @@ test('a task scheduled two minutes ahead runs when its minute comes (fake clock)
   assert.equal(service.list()[0].output, 'Opened.');
   assert.equal(service.list()[0].nextRunAt, nextRun({ ...base, at }, clock), 'tomorrow, not again now');
   service.close();
+});
+
+test('tasks that are due together run one after the other; "Run now" does not wait', async t => {
+  let clock = Date.parse('2026-10-16T08:59:00Z'), most = 0; const open = new Map();
+  const service = createTaskService({ read: () => [], write() {}, now: () => clock, run: task => new Promise(end => { open.set(task.title, () => { open.delete(task.title); end({ text: 'ok' }); }); most = Math.max(most, open.size); }) });
+  t.after(() => service.close());
+  for (const title of ['A', 'B', 'C', 'D']) service.put({ ...base, title, enabled: true });
+  clock = Date.parse('2026-10-16T09:00:05Z');
+  for (let i = 0; i < 4; i++) { service.tick(); service.tick(); assert.equal(open.size, 1, 'after a look at the clock'); [...open.values()][0](); await new Promise(r => setImmediate(r)); }
+  service.tick();
+  assert.deepEqual([service.list().map(x => x.status), most, open.size], [['done', 'done', 'done', 'done'], 1, 0]);
+  for (const x of service.list().slice(0, 2)) void service.execute(x.id);
+  assert.equal(open.size, 2); for (const end of open.values()) end();
 });
 
 async function rig(t, { slots = 2 } = {}) {
@@ -107,6 +127,12 @@ test('every run of a task starts a session of its own, and a model that is not r
   assert.ok(r.worker.requests.length > first);
   const none = createAgentTaskRunner({ agent: r.agent, workspace: r.ws, choice: () => null });
   assert.equal(await none({ id: 'x', prompt: 'hi' }), null);
+});
+
+test('a task that asks something goes on at once without an answer, and its result names the question', { skip }, async (t) => {
+  const r = await rig(t);
+  const out = await r.runner({ id: 'ask', prompt: 'SCRIPT:ask', mode: 'bypass' }, AbortSignal.timeout(10_000));
+  assert.match(out.text, /^Tool finished\. Result: .*Nobody can answer/); assert.match(out.text, /- Asks you a question\. \(Which colour\?\)/);
 });
 
 test('Stop on the task ends its agent run', { skip }, async (t) => {

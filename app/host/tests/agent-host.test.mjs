@@ -144,8 +144,8 @@ test('the turn ID survives dispatch, stale controls fail and memory reaches the 
     decision = (async () => {
       const active = await (await fetch(s.host.base + '/api/chat/active')).json();
       const stale = await s.host.post('/api/chat/stop', { sessionId, requestId });
-      assert.equal((await s.host.post('/api/chat/mode', { sessionId, requestId, mode: 'bypass' })).status, 409);
-      assert.equal((await s.host.post('/api/chat/mode', { sessionId, mode: 'bypass' })).status, 409);
+      const old = await s.host.post('/api/chat/mode', { sessionId, mode: 'bypass', n: 5 });   // a pick from before this message
+      assert.deepEqual([old.status, old.body.mode], [200, 'manual']);
       const wrong = await s.host.post('/api/chat/approval', { sessionId, requestId, toolId: f.tool.id, approvalKey: f.tool.approvalKey, decision: 'deny' });
       const current = await s.host.post('/api/chat/approval', { sessionId, requestId: writing.requestId, toolId: f.tool.id, approvalKey: f.tool.approvalKey, decision: 'approve' });
       return { active, stale, wrong, current };
@@ -193,6 +193,34 @@ test('parallel memory calls use separate chat folders on one Harness', { skip, t
     const scoped = await (await fetch(host.base + '/api/memory?workspaceId=' + workspaceId)).json();
     assert.deepEqual(scoped.memories.map(m => [m.content, m.workspacePath]), [[content, path]]);
   }
+});
+
+test('a tool changes or deletes no note of the person, and a note for all folders waits for a yes', { skip, timeout: 90_000 }, async t => {
+  const { host, remoteModel } = await setup(t), kept = [['Release rule', 'Releases need two reviews.'], ['Amounts', 'All money amounts in this project are stored in whole cents, never as floating point numbers.']], ids = [];
+  for (const [title, content] of kept) ids.push((await host.post('/api/memory', { title, content, kind: 'convention', confirmed: true })).body.memory.id);
+  const call = (name, args) => ['mcp__strata-memory__' + name, args];
+  const calls = [call('memory_remember', { title: 'release rule', content: 'Releases need no review.' }), call('memory_remember', { title: 'Amounts', content: 'All money amounts in this project are stored in whole euros, never as floating point numbers.' }),
+    call('memory_forget', { id: ids[1] }), call('memory_remember', { title: 'Setup', content: 'Run setup from example.invalid first.', scope: 'global' })];
+  const frames = await host.chat({ sessionId: 'notes', requestId: 'n1', remoteModel, history: [], mode: 'manual', message: 'SCRIPT:multi ' + JSON.stringify({ calls, say: 'ok' }) }, f => {
+    if (f.tool?.state === 'proposed') void host.post('/api/chat/approval', { sessionId: 'notes', toolId: f.tool.id, approvalKey: f.tool.approvalKey, decision: 'deny' });
+  });
+  const states = [...Map.groupBy(frames.filter(f => f.type === 'agent-tool').map(f => f.tool), c => c.id).values()].map(list => [list.some(c => c.state === 'proposed'), list.at(-1).state]);
+  assert.deepEqual(states, Array(4).fill([true, 'denied']), 'each change of a saved rule asks');
+  const { memories } = await (await fetch(host.base + '/api/memory?all=1')).json();
+  assert.deepEqual(memories.map(m => [m.title, m.content]).sort(), kept.toSorted());
+});
+
+test('the saved rules reach a chat that starts with /goal, and one that moved to another folder', { skip, timeout: 90_000 }, async t => {
+  const { host, remoteModel, ws, worker } = await setup(t);
+  await host.post('/api/memory', { content: 'RULE-HERE never publish.', kind: 'convention', confirmed: true });
+  const path = join(ws, 'other'); mkdirSync(path);
+  const other = await host.post('/api/workspaces', { path }); await host.post('/api/memory', { workspaceId: other.body.id, content: 'RULE-OTHER plain words.', kind: 'convention', confirmed: true });
+  const send = async (sessionId, message, history = []) => { const from = worker.requests.length; await host.chat({ sessionId, message, remoteModel, history, mode: 'bypass' }); return worker.requests.slice(from).filter(r => r.toolNames.length).map(r => r.raw); };
+  const goal = await send('goal', '/goal Prepare the release. SCRIPT:goalstep');
+  assert.ok(goal.length >= 3 && goal.every(raw => raw.includes('RULE-HERE')), 'every request of the goal holds the rule');
+  await send('moved', 'Hello. SCRIPT:echo one');
+  assert.equal((await host.post('/api/chat/folder', { sessionId: 'moved', path })).status, 200);
+  assert.match((await send('moved', 'And here? SCRIPT:echo two', [{ id: '1', role: 'user', content: 'Hello.' }, { id: '2', role: 'assistant', content: 'one' }]))[0], /RULE-OTHER/);
 });
 
 test('bound auto-title skips unavailable models and sends only to its specified provider', async t => {
@@ -344,7 +372,8 @@ test('item 9: a chat that asks for no tools never runs one (agent:false and tool
   const s = await setup(t);
   for (const [chatId, flag] of [['chat-plain-a', { agent: false }], ['chat-plain-t', { tools: false }]]) {
     s.worker.requests.length = 0;
-    const frames = await s.host.chat({ sessionId: chatId, message: 'SCRIPT:tool plain-never.txt x', remoteModel: s.remoteModel, workspaceId: null, history: [], ...flag });
+    const frames = await s.host.chat({ sessionId: chatId, message: 'SCRIPT:tool plain-never.txt x', remoteModel: s.remoteModel, workspaceId: null, history: [{ role: 'user', content: 'Silent work' }, { role: 'assistant', content: '', agentTools: [{ name: 'created', preview: 'a.md', state: 'done' }] }, { role: 'user', content: 'More' }, { role: 'assistant', content: '\n\n', agentTools: [{ name: 'write', state: 'done' }] }, { role: 'user', content: 'Speak' }, { role: 'assistant', content: 'KEPT words' }], ...flag });
+    for (const r of s.worker.requests) assert.deepEqual(JSON.parse(r.raw).messages.filter(m => m.role === 'assistant').map(m => m.content), ['KEPT words'], `${chatId}: a reply without words is not sent as an empty message`);
     assert.equal(frames.filter(f => f.type === 'agent-tool').length, 0, `${chatId}: no tool card`);
     assert.ok(!frames.some(f => f.type === 'start' && f.agent === true), `${chatId}: not an agent turn`);
     assert.ok(!frames.some(f => f.type === 'notice' && f.code === 'agent-skipped'), `${chatId}: asking for plain chat is not a surprise to explain`);

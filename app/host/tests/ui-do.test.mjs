@@ -2,6 +2,7 @@
 // backed by scripts/ui-do-drive.mjs, which drives the built app.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { REMOVED_PLUGIN_IDS, standardPreset } from '../server/agent/preset.mjs';
 import { readFileSync } from 'node:fs';
 import { build, transform } from 'esbuild';
 
@@ -309,22 +310,22 @@ import { createAgentBridge } from '../server/agent/agent-bridge.mjs';
 
 test('#4749 a message for a helper is checked before anything is sent, and an agent that is not running says so', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'strata-helper-msg-'));
-  let bridge;
+  const bridge = createAgentBridge({ dataDir: dir, localInstances: () => [], connections: () => [], env: process.env });
   try {
-    bridge = createAgentBridge({ dataDir: dir, localInstances: () => [], connections: () => [], env: process.env });
     const code = async args => { try { await bridge.messageHelper(args); return 'sent'; } catch (e) { return e.code; } };
     assert.equal(await code({ chatId: 'c', helperId: 'child-1', text: '   ' }), 'helper-empty');
     assert.equal(await code({ chatId: 'c', helperId: '', text: 'hi' }), 'helper-unknown');
     assert.equal(await code({ chatId: 'c', helperId: 'a b; rm -rf /', text: 'hi' }), 'helper-unknown');
     assert.equal(await code({ chatId: 'c', helperId: 'child-1', text: 'use ISO dates' }), 'helper-idle', 'no running agent, no live parent');
-  } finally { await bridge?.close(); await removeDir(dir); }
+  } finally { await bridge.close(); await removeDir(dir); }
 });
 
 test('#4749 the bridge uses the Harness own subagents/prompt with the documented request, steer for a working helper, queue for a finished one', () => {
   const bridge = readFileSync(new URL('../server/agent/agent-bridge.mjs', import.meta.url), 'utf8');
-  assert.match(bridge, /boundedRpc\(runtime, 'subagents\/prompt', \{ request: \{ requestId: `helper-\$\{randomUUID\(\)\}`, parentSessionId: parent, childSessionId: String\(helperId\), mode: 'continuable', delivery: delivery === 'steer' \? 'steer' : 'queue', content: \[\{ type: 'text', text: clean \}\] \} \}\)/);
+  assert.match(bridge, /boundedRpc\(runtime, 'subagents\/prompt', \{ request: \{ requestId: `helper-\$\{randomUUID\(\)\}`, parentSessionId: parent, childSessionId: id, mode: 'continuable', delivery: way, content: \[\{ type: 'text', text: clean \}\] \} \}\)/);
+  assert.match(bridge, /way = delivery === 'steer' \? 'steer' : 'queue';/); assert.match(bridge, /id = String\(helperId \?\? ''\);\s+if \(!clean\)/);
   const index = readFileSync(new URL('../server/index.mjs', import.meta.url), 'utf8');
-  assert.match(index, /path === '\/api\/chat\/helper' && method === 'POST'/);
+  assert.match(index, /is\('POST', '\/api\/chat\/helper'\)/);
   const row = src('components/SubagentRow.tsx');
   assert.match(row, /const delivery = a\.status === 'working' \? 'steer' : 'queue'/);
   assert.match(row, /sessionId && !archived && a\.status !== 'cancelled'/);
@@ -368,10 +369,10 @@ test('#4783 the composer acts on the choice, the default keeps today\'s behaviou
   const chat = src('screens/Chat.tsx');
   const steer = chat.slice(chat.indexOf("const plan = busyPlan(whileBusy)"), chat.indexOf("const timeSkip = timeSkipPrompt(text)"));
   assert.match(steer, /steerMessage\(id, out, requestId\)/);
-  assert.match(src('lib/store.ts'), /await api\.post[^\n]*?\('\/api\/chat\/steer', \{ sessionId, message, \.\.\.\(requestId \? \{ requestId \} : \{\}\) \}\);/, 'the receipt leaves transcript ordering to the ordered agent stream');
+  assert.match(src('lib/store.ts'), /await api\.post[^\n]*?\('\/api\/chat\/steer', \{ sessionId, message, requestId \}\);/, 'the receipt leaves transcript ordering to the ordered agent stream');
   assert.match(src('lib/store.ts'), /type === 'agent-follow-up'/, 'the agent stream records the accepted live message');
   const acknowledgment = chat.slice(chat.indexOf('const acknowledge = () =>'), chat.indexOf('const plan = busyPlan(whileBusy)'));
-  assert.match(steer, /sent\.then\(async delivered => \{[\s\S]*?if \(!delivered\) parkMessage\(id, out, requestId\);[\s\S]*?const saved = await flushSessions\(\);\s*if \(!saved\.failed\.some\(f => f\.id === id\)\) acknowledge\(\);[\s\S]*?\}, e =>/,
+  assert.match(steer, /sent\.then\(async delivered => \{[\s\S]*?if \(!delivered && !parkMessage\(id, out, requestId\)\) return;[\s\S]*?const saved = await flushSessions\(\);\s*if \(!saved\.failed\.some\(f => f\.id === id\)\) acknowledge\(\);[\s\S]*?\}, e =>/,
     'a parked follow-up keeps its draft until the owning chat confirms the save');
   assert.match(acknowledgment, /if \(getState\(\)\.quotes\[session\.id\] === quotes\) clearQuotes\(session\.id\)/);
   assert.match(acknowledgment, /acknowledgeDraftFiles\(session\.id, \(attachments \?\? \[\]\)\.map\(a => a\.id\), !!queuedPhotos\.length\)/, 'only discard the sent chips');
@@ -390,7 +391,7 @@ test('live follow-ups split the streamed answer, so later agent text stays below
   assert.equal(isLiveFollowUp({ id: 'prompt', role: 'user' }), false);
   const store = src('lib/store.ts');
   assert.match(store, /const continuationId = uid\('m'\);/);
-  assert.match(store, /messages: \[\.\.\.session\.messages\.slice\(0, replyIndex\), \{ \.\.\.reply, streaming: false \}, next, continuation/);
+  assert.match(store, /messages: \[\.\.\.session\.messages\.slice\(0, replyIndex\), \{ \.\.\.reply, streaming: false \}, next, continuedReply\(reply, continuationId, at\)/);
   assert.match(store, /const continuation = recordAgentFollowUp\(sessionId, \{ id, text, at \}, assistantId\);\s*if \(continuation\) assistantId = continuation;/);
   const chat = src('screens/Chat.tsx');
   assert.doesNotMatch(chat, /visibleChatMessages/, 'the view keeps the persisted temporal order');
@@ -440,7 +441,7 @@ test('#4785 quoting is wired: the menu, the selection, the box above the compose
   assert.match(chat, /if \(!quotes\.length \|\| text\.startsWith\('\/'\)\) return text;/, 'a command goes out as typed');
   assert.match(chat, /if \(!numbered\) return composeQuoted\(quotes\.map\(q => q\.text\), text\);/, '#5993: with "Number quotes" off the form is the one of #4785');
   assert.match(chat, /const body = session \? quotedMessage\(quotes, text, numberQuotes\) : text;/);
-  assert.match(chat, /void sendMessage\(body, \{ target: session\?\.id, composer: true, attachments: files, promptOffset,\s+onAccepted: acknowledge,/);
+  assert.match(chat, /return sendMessage\(body, \{ target: session\?\.id, composer: true, attachments: files, promptOffset,\s+onAccepted: acknowledge,/);
   assert.match(chat, /composer\.getDraft\(\) === rawDraft : readSavedDraft\(actions\.key\) === rawDraft\) \{\s+if \(composer\) composer\.setDraft\(''\);/, 'only clear the draft whose question was saved');
   assert.match(chat, /const sentQuote = m\.role === 'user' \? parseQuoted\(m\.content\) : null;/);
 });
@@ -488,14 +489,13 @@ test('#4244 the page side: the card needs every question answered, and sends the
 });
 
 test('#4244 the tool is offered again, as the group "Questions for you", and the bridge answers through the Harness result', () => {
-  const preset = readFileSync(new URL('../server/agent/preset.mjs', import.meta.url), 'utf8');
-  assert.match(preset, /export const REMOVED_PLUGIN_IDS = \['tool-schedule', 'planning'\];/);
-  assert.match(preset, /\{ id: 'tool-ask-user', name: '@deepseek-ai\/dsh-tool-ask-user' \}/);
+  assert.deepEqual(REMOVED_PLUGIN_IDS, ['tool-schedule', 'planning']);
+  assert.deepEqual(standardPreset().plugins.filter(p => p.id === 'tool-ask-user'), [{ id: 'tool-ask-user', name: '@deepseek-ai/dsh-tool-ask-user' }]);
   const catalog = readFileSync(new URL('../server/agent/tools-catalog.mjs', import.meta.url), 'utf8');
   assert.match(catalog, /id: 'questions'[^\n]*plugins: \['tool-ask-user'\]/);
   const bridge = readFileSync(new URL('../server/agent/agent-bridge.mjs', import.meta.url), 'utf8');
   assert.match(bridge, /await rt\.gw\.answerEvent\(\{ clientId: entry\.clientId \?\? rt\.clientId, eventId: entry\.eventId, outcome \}\);/);
-  assert.match(bridge, /if \(!turn \|\| turn\.finished \|\| turn\.stopping \|\| turn\.plan \|\| !turn\.announceQuestion \|\| !items\.length\) \{\s*void runtime\.gw\.answerEvent\(\{ clientId: runtime\.clientId, eventId: value\.eventId, outcome: 'next' \}\)/, 'a stopping or unattended chat or an empty request is still declared unanswerable');
+  assert.match(bridge, /if \(!turn \|\| turn\.finished \|\| turn\.stopping \|\| turn\.plan \|\| chatId\.startsWith\('task:'\) \|\| !items\.length\) \{\s*void runtime\.gw\.answerEvent\(\{ clientId: runtime\.clientId, eventId: value\.eventId, outcome: 'next' \}\)/, 'a stopping or unattended chat or an empty request is still declared unanswerable');
   const gateway = readFileSync(new URL('../server/agent/gateway-client.mjs', import.meta.url), 'utf8');
   assert.match(gateway, /const wire = outcome === 'next' \? \{ kind: 'next' \} : \{ kind: 'result', value: outcome \};/, 'a structured answer travels as the result value');
   assert.match(src('components/ApprovalCard.tsx'), /asks\.map\(a => <QuestionCard key=\{JSON\.stringify\(\[sessionId, requestId, a\.callId\]\)\} sessionId=\{sessionId!\} ask=\{a\}\/>\)/);
@@ -512,12 +512,13 @@ test('#4244 the new words are translated', async () => {
 test('#3818 the transcript lets go of the newest token while the reader has words selected in it, and offers the way back', () => {
   const chat = src('screens/Chat.tsx');
   assert.match(chat, /function readerHasSelection\(scroller: HTMLElement\): boolean \{\s*const sel = window\.getSelection\(\);\s*return !!sel && !sel\.isCollapsed && !!sel\.anchorNode && scroller\.contains\(sel\.anchorNode\) && sel\.toString\(\)\.trim\(\)\.length > 0;/);
-  assert.match(chat, /if \(pinned\.current && readerHasSelection\(el\)\) \{\s*\/\/[^\n]*\n\s*pinned\.current = false;\s*setAwayFromBottom\(distanceFromBottom\(el\) > PILL_DISTANCE\);\s*\}\s*if \(pinned\.current\)\s*el\.scrollTop = el\.scrollHeight;/, 'the observer that follows a growing reply');
-  assert.match(chat, /if \(pinned\.current && !sent && readerHasSelection\(el\)\) \{\s*pinned\.current = false;/, 'and the effect that follows each token; sending a message still brings the reader to it');
+  assert.match(chat, /const letGo = \(el: HTMLElement\) => \{\s*if \(!pinned\.current \|\| !readerHasSelection\(el\)\) return;\s*pinned\.current = false;\s*setAwayFromBottom\(distanceFromBottom\(el\) > PILL_DISTANCE\);\s*\};/);
+  assert.match(chat, /letGo\(el\);\s*if \(pinned\.current\)\s*el\.scrollTop = el\.scrollHeight;/, 'the observer that follows a growing reply');
+  assert.match(chat, /if \(!sent\) letGo\(el\);\s*if \(sent \|\| \(pinned\.current && !page\.newer\)\)\s*scrollToLatest\(\);/, 'and the effect that follows each token; sending a message still brings the reader to it');
 });
 
 test('#4244/#7265 an unattended plan step or loop still declines questions while an interactive goal routes them to the user', () => {
   const bridge = readFileSync(new URL('../server/agent/agent-bridge.mjs', import.meta.url), 'utf8');
-  assert.match(bridge, /if \(!turn \|\| turn\.finished \|\| turn\.stopping \|\| turn\.plan \|\| !turn\.announceQuestion \|\| !items\.length\) \{\s*void runtime\.gw\.answerEvent\(\{ clientId: runtime\.clientId, eventId: value\.eventId, outcome: 'next' \}\)/);
-  assert.match(src('lib/store.ts'), /if \(ask && loopScheduler\.isRunning\(sessionId\)\) \{ void answerAgentAsk\(sessionId, ask\.callId, null\)\.catch\(\(\) => \{\}\); return; \}/);
+  assert.match(bridge, /if \(!turn \|\| turn\.finished \|\| turn\.stopping \|\| turn\.plan \|\| chatId\.startsWith\('task:'\) \|\| !items\.length\) \{\s*void runtime\.gw\.answerEvent\(\{ clientId: runtime\.clientId, eventId: value\.eventId, outcome: 'next' \}\)/);
+  assert.match(src('lib/store.ts'), /if \(!ask\) return;\s*\/\/[^\n]*\n\s*if \(loopScheduler\.answering\(sessionId\)\) \{ void answerAgentAsk\(sessionId, ask\.callId, null\)\.catch\(\(\) => \{\}\); return; \}/);
 });

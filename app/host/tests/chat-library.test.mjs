@@ -1,11 +1,12 @@
 /** Integration and crash tests for the shipped storage worker. Every path is temporary. */
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
+import { takeFileNotices } from '../server/atomic-file.mjs';
 import { libraryPaths, openChatStore, readCommittedChat } from '../server/chat-library.mjs';
 import { createChatStore } from '../server/chat-store.mjs';
 import { createSqlChats, readEnvelope, schema } from '../server/chat-sql.mjs';
@@ -230,6 +231,21 @@ test('a missing or newer active database never creates an empty replacement', as
   assert.equal(existsSync(paths.database), false);
 });
 
+test('a damaged marker file is written again from what lies there, but never while a copy was under way', async t => {
+  const { dir, paths, open } = profile(t), first = await open(), names = [paths.mode, paths.legacy]; await first.save('one', json(sample('one')), { baseRev: 0 }); await first.close();
+  const check = async where => {
+    const whole = names.map(f => readFileSync(f, 'utf8'));
+    for (const bad of ['', '\0'.repeat(6), 'x'.repeat(400)]) {
+      for (const f of names) writeFileSync(f, bad);
+      const store = await open(); assert.deepEqual(JSON.parse(await store.read('one')).session ?? JSON.parse(await store.read('one')), sample('one'), where); await store.close();
+      assert.deepEqual(names.map(f => readFileSync(f, 'utf8')), whole, where);
+    }
+  };
+  await check('sqlite'); await (await open({ target: 'rollback' })).close(); await check('rollback'); await (await open({ target: 'sqlite' })).close();
+  writeFileSync(paths.mode, ''); writeFileSync(join(paths.home, 'copying'), 'rollback');
+  await assert.rejects(open(), code('storage-layout')); assert.equal(readFileSync(paths.mode, 'utf8'), '');
+});
+
 const migration = new URL('../server/chat-migration.mjs', import.meta.url).href;
 const library = new URL('../server/chat-library.mjs', import.meta.url).href;
 function killAt(dir, action) {
@@ -328,6 +344,39 @@ test('a damaged summary is rebuilt from the stored turns, without revising the t
   assert.equal(recovered.summary('one').needsRecovery, true);
   assert.deepEqual(recovered.photoIds(), new Set(['shared']));
   assert.deepEqual((await readCommittedChat(dir, 'one')).session, original);
+});
+
+test('one damaged page of the library: Strata opens, what can be read goes into a new library, the damaged one is kept and the person is told', async t => {
+  const { paths, open } = profile(t), first = await open(), N = 12, name = i => 'chat' + String(i).padStart(2, '0');
+  const chat = i => ({ ...sample(name(i)), title: 'Chat ' + i, messages: Array.from({ length: 8 }, (_, k) => ({ id: 'm' + k, role: k % 2 ? 'assistant' : 'user', at: '2026-01-0' + (k + 1), content: `word${i} ` + 'text of this chat '.repeat(60) })) });
+  for (let i = 0; i < N; i++) await first.save(name(i), json(chat(i)), { baseRev: 0 });
+  await first.save('gone', json(sample('gone')), { baseRev: 0 }); await first.remove('gone', { baseRev: 1 }); await first.close();
+  const whole = readFileSync(paths.database), look = new DatabaseSync(paths.database, { readOnly: true }), pages = look.prepare('SELECT name,pageno,pagetype FROM dbstat').all(); look.close();
+  const page = (table, type) => pages.filter(p => p.name === table && p.pagetype === type).at(-1).pageno, files = () => readdirSync(paths.home).filter(f => f.startsWith('library')).sort();
+  const hurt = no => { for (const f of files()) rmSync(join(paths.home, f)); const bytes = Buffer.from(whole); bytes.fill(0, (no - 1) * 4096, no * 4096); writeFileSync(paths.database, bytes); takeFileNotices(); };
+  const read = async (store, i) => JSON.parse(await store.read(name(i))).session;
+  for (const [table, type] of [['chats', 'leaf'], ['chats', 'internal'], ['unique_name', 'leaf'], ['sqlite_autoindex_chats_1', 'leaf'], ['sqlite_autoindex_messages_1', 'internal'], ['filters', 'leaf'], ['messages', 'leaf']]) {
+    const what = table + ' ' + type; if (!pages.some(p => p.name === table && p.pagetype === type)) { assert.equal(type, 'internal', what); continue; }
+    hurt(page(table, type)); const store = await open(); let lost = 0;
+    for (let i = 0; i < N; i++) {
+      const { messages, title } = await read(store, i), want = chat(i).messages; assert.ok(title, what);
+      assert.deepEqual(messages, want.filter(m => messages.some(x => x.id === m.id)), what); lost += want.length - messages.length;
+      const more = { ...chat(i), messages: [...messages, { id: 'new', role: 'user', content: 'more' }] };
+      assert.equal((await store.save(name(i), json(more), { baseRev: store.rev(name(i)) })).conflict, false, what); assert.equal((await read(store, i)).messages.length, messages.length + 1, what);
+    }
+    assert.ok(table === 'messages' && type === 'leaf' ? lost > 0 && lost < 9 : !lost, `${what}: ${lost} messages lost`);
+    assert.equal((await store.search('word3')).length, 1, what); assert.equal(store.deleted('gone'), true, what);
+    await store.close(); const kept = files(); assert.equal(kept.length, 2, what + ' ' + kept); assert.match(kept[1], /^library\.sqlite\.damaged-\d+$/);
+    assert.deepEqual(takeFileNotices(), [{ kind: 'damaged', file: 'library.sqlite', kept: kept[1], rest: 'part' }], what);
+    const again = await open(); assert.equal(again.list().chats.length, N, what); await again.close(); assert.deepEqual(files(), kept, 'mended once');
+  }
+  // The file was cut off.
+  hurt(1); writeFileSync(paths.database, whole.subarray(0, Math.floor(whole.length * 0.7 / 4096) * 4096)); const cut = await open(); assert.ok(cut.list().chats.length > N / 2); await cut.close();
+  // The first page is gone: nothing can be read, so nothing is changed.
+  hurt(1); await assert.rejects(open(), code('storage-damaged')); assert.deepEqual(files(), ['library.sqlite']); assert.deepEqual(takeFileNotices(), []);
+  // The app ended after the damaged library was set aside and before the new one had its name; its old log lies there.
+  writeFileSync(paths.database, whole); renameSync(paths.database, paths.database + '.new'); writeFileSync(paths.database + '-wal', 'the log of the damaged one');
+  const late = await open(); assert.deepEqual(await read(late, 3), chat(3)); assert.equal(existsSync(paths.database + '.new'), false);
 });
 
 test('completed tool and helper histories stay on demand but a pending permission recovers immediately', async t => {

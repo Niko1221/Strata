@@ -7,6 +7,7 @@ import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
+import { effortWord } from '../server/effort-word.mjs';
 import {
   QWEN4_ARCH, QWEN4_FAMILY, QWEN4_COMPONENT, QWEN4_GGUF_BUILDS, QWEN4_GGUF_TITLES, qwen4GgufBuildOf, QWEN4_MODELS, QWEN4_EFFORTS, QWEN4_DEFAULT_EFFORT, QWEN4_EFFORT_MENU, QWEN4_LOOP_FLAGS, QWEN4_LOOP_KEY, QWEN4_LOOP_FILE, QWEN4_LOOP_STEPS, QWEN4_READY_S,
   isQwen4, isQwen4Family, isQwen4Instance, qwen4VisionShard, withoutQwen4Vision, qwen4EffortWord, qwen4EffortChoice, qwen4EffortPatch, qwen4MtpChoice, qwen4MtpPatch, qwen4LoopChoice, qwen4LoopArgs,
@@ -18,7 +19,7 @@ import { isNativeStrata, isNativeStrataFamily, nativeStrataVisionShard, withoutN
 import { runtimeVision, markPictures } from '../server/native-vision.mjs';
 import { checkRunConfig } from '../server/run-config-check.mjs';
 import { looksLikeStrataModelId, sameModelName } from '../server/model-ids.mjs';
-import { QWEN4_LOCAL_EFFORTS, LOCAL_EFFORTS, LING32_LOCAL_EFFORTS, effortOf } from '../server/agent/profile.mjs';
+import { buildProfile, QWEN4_LOCAL_EFFORTS, LOCAL_EFFORTS, LING32_LOCAL_EFFORTS, effortOf } from '../server/agent/profile.mjs';
 
 const root = join(import.meta.dirname, '..');
 const bundle = async entry => {
@@ -167,11 +168,12 @@ test('Qwen4 has four effort levels and they are never collapsed', () => {
 });
 
 test('the effort reaches the request: the chat sends the level word, the menu has four words, the default is High', async () => {
-  const index = src('server/index.mjs');
-  assert.match(index, /const effortWord = q4Local\s*\? qwen4EffortWord\(thinkKey\)/, 'the Models-page chat');
-  assert.match(index, /const effortWord=q4Local\?qwen4EffortWord\(thinkKey\)/, 'the other chat route');
-  assert.match(src('server/agent/profile.mjs'), /isQwen4Model \? QWEN4_LOCAL_EFFORTS : LOCAL_EFFORTS/);
-  assert.match(src('server/agent/agent-bridge.mjs'), /isQwen4Route \? 'High' : isHy4Route/, 'the assistant: default level High');
+  assert.deepEqual(['Off', 'Low', 'Medium', 'X-High'].map(level => effortWord({ arch: QWEN4_ARCH }, level)), ['off', 'low', 'high', 'xhigh'], 'the direct chat sends the word of this family');
+  for (const model of [{ arch: 'qwen4exp_q4_lite', modelId: 'renamed' }, { modelId: 'qwen4-35b-a3b-k' }]) {
+    const { patch } = buildProfile({ local: [{ id: 'a', baseUrl: 'http://127.0.0.1:9/v1', context: 32768, ...model }] });
+    assert.deepEqual(JSON.parse(patch.slice(patch.indexOf('\n'))).find(e => e.id === 'llm-pi-ai').config.providers['strata-local'].models[0].reasoningEfforts, QWEN4_LOCAL_EFFORTS);
+  }
+  assert.match(src('server/agent/agent-bridge.mjs'), /\[\/\^qwen4-35b-a3b\/i, 'qwen4exp_q4_lite', 'High'\]/, 'the assistant: default level High');
   assert.equal(effortOf('High'), 'high');
   const composer = src('src/components/ComposerControls.tsx');
   assert.match(composer, /isQwen4Active \? qwen4Efforts : efforts/);
@@ -189,11 +191,12 @@ test('the host installs and loads Qwen4 like the other native programs', () => {
   assert.match(control, /&&!isQwen4Family\(args\.family\)&&packaged&&typeof control\.update/, 'the install job runs no Qwen engine step: setup fetches the shape engine itself');
   assert.match(control, /isQwen4\(config\)\?QWEN4_READY_S:300/);
   assert.ok(QWEN4_READY_S >= 300);
-  assert.equal(control.split('drainSeconds:QWEN4_DRAIN_S').length, 3, 'a start and a restart pass the drain');
+  assert.equal(control.split('...drainOf(instance)').length, 3, 'a start and a restart pass the drain');
   assert.match(control, /isQwen4\(cfg\)\?QWEN4_ARCH:\(companionEngine\(cfg\)\?\.arch\?\?cfg\.arch\?\?null\)/, 'the instance says arch qwen4exp_q4_lite');
   assert.match(control, /:isQwen4\(config\)\?'qwen4-35b-a3b':/, 'a missing picture reader is fetched for Qwen4');
   assert.match(control, /!isLing32\(cfg\)&&!isQwen4\(cfg\)\?chooseParallel/, 'one slot, no Flash-Next parallel rule');
   assert.match(control, /isQwen4Family\(args\.family\)\|\|\(args\.family==='hy4-flash'/, 'no Qwen draft pack is planned for it');
+  assert.match(control, /\[QWEN4_ARCH\]:QWEN4_DRAIN_S/);
   assert.match(control, /if\(cfg\.mtp===false\)delete cfg\[QWEN4_MTP_KEY\]/, 'Draft layer off leaves the sidecar out of the start');
   assert.match(src('server/native-resources.mjs'), /isNativeStrata\(config\)\)return \{args/, 'no resource profile rewrites its arguments');
   assert.match(src('server/native-settings.mjs'), /arch==='qwen4exp_q4_lite'\)return false/, 'the Qwen environment switches do not apply');

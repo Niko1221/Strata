@@ -68,7 +68,7 @@ test('the host asks Control before a load, and Control decides (the app never re
 
 test('explicit preparation fetches only an approved drafter and reports what ran', () => {
   const source = read('../server/native-control.mjs');
-  const prepare = source.slice(source.indexOf('async function prepareDrafter'), source.indexOf('function rememberSetting'));
+  const prepare = source.slice(source.indexOf('function rememberDrafting'), source.indexOf('function rememberSetting'));
   assert.match(prepare, /rememberSetting\(configFile,'drafting',asked===null\|\|asked==='auto'\?null:asked\)/, 'the choice is kept for the next load');
   assert.match(prepare, /drafts\?\.needed!==true\|\|args\.downloadDrafter!==true\)return/, 'only what Control says is needed, and only when the person asked (#7918: a Load never downloads a drafter by itself)');
   assert.match(prepare, /control\.draftingFetch\(/);
@@ -144,7 +144,7 @@ test('Settings > Native engine settings hides the Drafting row where it has no c
 
 test('the DFlash2 drafter is fetched only by the Models screen own Load: a restart, a tuning run or any other load never downloads', () => {
   const source = read('../server/native-control.mjs');
-  const prepare = source.slice(source.indexOf('async function prepareDrafter'), source.indexOf('function rememberSetting'));
+  const prepare = source.slice(source.indexOf('function rememberDrafting'), source.indexOf('function rememberSetting'));
   assert.match(prepare, /asked===undefined\|\|drafts\?\.needed!==true/, 'no explicit choice in this job: return before any fetch');
   const loadScreen = read('../src/components/NativeModels.tsx');
   assert.match(loadScreen, /\.\.\.\(draftingChoices \? \{ values: \{ drafting \} \} : isLingSelected && \(lingMtp !== \(installed\?\.lingMtp \?\? 'auto'\) \|\| lingSkip !== \(installed\?\.lingSkip \?\? 'off'\)\) \? \{ values: \{ \.\.\.\(lingMtp !== \(installed\?\.lingMtp \?\? 'auto'\) \? \{ ling_mtp: lingMtp \} : \{\}\), \.\.\.\(lingSkip !== \(installed\?\.lingSkip \?\? 'off'\) \? \{ ling_skip: lingSkip \} : \{\}\) \} \} : (?:isQ4Selected && .*? \} \} : )?\{\}\)/, 'the screen passes the choice only when it showed the dropdown');

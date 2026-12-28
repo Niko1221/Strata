@@ -640,6 +640,18 @@ test('#5923: a reply streamed for a minute into a 1 MB chat writes about 12 MB (
   assert.ok(tr2.puts >= 2, `a small chat saves about once a second (${tr2.puts} saves in 3 s)`);
 });
 
+test('the chat library gets only the new part of a chat: the wait before the next save grows with that part', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const rest = async () => { for (let i = 0; i < 5; i++) await new Promise(r => setImmediate(r)); };
+  const waited = async size => {
+    let puts = 0; const w = createSessionWriter({ transport: { incremental: () => true, async put(_id, _text, rev) { puts++; return { rev: rev + 1, conflict: false }; } } });
+    const row = n => [{ ...chat('s', 1, 10), messages: [{ id: 'a', role: 'assistant', content: 'x'.repeat(size + n) }] }];
+    w.schedule(row(1)); await w.flush(); w.schedule(row(2));
+    for (let ms = 500; ms <= 10_000; ms += 500) { t.mock.timers.tick(500); await rest(); if (puts > 1) return ms; }
+  };
+  assert.deepEqual([await waited(200), await waited(200_000), await waited(4_000_000)].map(ms => ms <= 1000 ? 'at once' : ms < 5000 ? 'later' : ms), ['at once', 'later', 5000]);
+});
+
 test('#7435: 15-30s streaming checkpoints pass durable:false and turn-end flush upgrades to durable:true', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const big = chat('big7435', 20, 50_000);
@@ -924,6 +936,15 @@ test('a repaired legacy transcript or a read-only follower cannot reuse a differ
     assert.deepEqual(disk,next.messages);
     assert.equal(writer.canEvict('chat'),true);
   }
+});
+
+test('a chat that is taken over while another one is being saved is not saved in its old form', async () => {
+  const row = (id, content) => ({ id, messages: [{ id: 'm', role: 'assistant', content }] }), sent = []; let go;
+  const writer = createSessionWriter({ transport: { incremental: () => true, async put(id, text, rev) { sent.push(id); if (id === 'x') await new Promise(r => { go = r; }); return { rev: rev + 1, conflict: false }; } } });
+  const old = row('y', 'at work'), now = row('y', 'done'); writer.adopt(row('x', 'a'), 1); writer.adopt(old, 1);
+  writer.schedule([row('x', 'ab'), old]); const saved = writer.flush(); while (!go) await new Promise(r => setTimeout(r, 5));
+  writer.adopt(now, 1, null); go(); await saved;
+  assert.deepEqual([sent, writer.dirty(now)], [['x'], false]);
 });
 
 test('migration and a stale ownership flag both preserve unreadable browser records',async()=>{

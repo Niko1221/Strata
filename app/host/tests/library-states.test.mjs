@@ -65,3 +65,16 @@ test('default and unload feedback identify the targeted instance when two copies
         assert.match(html.split('</li>')[1], new RegExp(message));
     }
 });
+
+test('a model whose engine is held says so, and not that it reconnects', () => {
+    const held = { id: 'one', model: 'model-0', label: 'One', status: 'ready', phase: 'unavailable', gpus: [], error: 'The engine stopped 3 times in 10 minutes. CUDA error: out of memory' };
+    assert.match(render({instances: [{...held, held: true}]}), /The engine stopped several times, so it is not started again for now\./);
+    assert.doesNotMatch(render({instances: [{...held, held: true}]}), /reconnect/);
+    assert.match(render({instances: [held]}), /Waiting for the local model to reconnect/);
+});
+
+test('a running model names what it lacks: pictures, and choices that could not be saved', () => {
+    const one = { id: 'one', model: 'model-0', label: 'One', status: 'ready', phase: 'idle', gpus: [], picturesNote: 'No pictures.', unsavedNote: 'Not saved.' };
+    assert.match(render({instances: [one]}), /<span class="library-detail">No pictures\.<\/span><span class="library-detail">Not saved\.<\/span>/);
+    assert.doesNotMatch(render({instances: [{...one, picturesNote: undefined, unsavedNote: undefined}]}), /undefined|No pictures|Not saved/);
+});

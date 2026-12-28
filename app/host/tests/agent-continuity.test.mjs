@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
@@ -39,12 +39,18 @@ test('one committed request per chat, including competing writers and missing te
   } finally { a.close(); b.close(); }
 });
 
-test('unreadable admission database cannot silently reset the duplicate check', t => {
-  const root = directory(t);
+test('unreadable admission database cannot silently reset the duplicate check: it is kept and reported, and new claims hold', t => {
+  const root = directory(t), log = [];
   writeFileSync(join(root, 'requests.sqlite'), 'broken request receipts');
-  const store = requestReceipts(root);
-  assert.throws(() => store.reserve('A', 'req'));
-  assert.throws(() => store.receipt('A', 'req'));
+  const store = requestReceipts(root, line => log.push(line));
+  try {
+    assert.ok(store.reserve('A', 'req'));
+    assert.equal(store.reserve('A', 'req'), null);
+    assert.equal(store.receipt('A', 'req').state, 'reserved');
+    const kept = readdirSync(root).find(f => f.startsWith('requests.sqlite.damaged-'));
+    assert.equal(readFileSync(join(root, kept), 'utf8'), 'broken request receipts');
+    assert.equal(log.length, 1); assert.match(log[0], /could not be read/);
+  } finally { store.close(); }
 });
 
 const rows = (start, end) => Array.from({ length: end - start + 1 }, (_, i) =>

@@ -186,29 +186,7 @@ test('fresh host sensors fill missing native fields and take precedence on stale
   assert.equal(fallback.ramUsedGb,16);
 });
 
-test('original engine projection keeps untimed activity and missing rates distinct from zero', async ()=>{
-  const {originalDashboard}=await import('../server/monitor-dashboard.mjs');
-  const raw={engine:{max_context:4096},live:{state:'thinking'},history:{tok_s:[1,2],cpu:[12]},
-    requests:[{time:95,finish:'error'},{time:96,finish_reason:'error'},{finish:'stop'}]};
-  const fallback={context:{},hardware:{},history:[],totals:{},telemetry:{}};
-  const data=originalDashboard(raw,hardware,fallback);
-  assert.equal(data.phaseLabel,'Thinking');
-  assert.equal(data.queue.running,1);
-  assert.equal(data.outputTps,null);
-  assert.equal(data.context.usedTokens,null);
-  assert.equal(data.sampledAt,undefined);
-  assert.deepEqual(data.history.map(s=>s.t),[null,null]);
-  assert.deepEqual(data.history.map(s=>s.cpuLoad),[null,12]);
-  assert.deepEqual(data.requests.map(r=>r.state),['error','error','done']);
-  assert.equal(data.requests[2].at,'');
-  const measured=originalDashboard({...raw,time:100,live:{state:'generating',tok_s:0}},hardware,fallback);
-  assert.equal(measured.outputTps,0);
-  assert.equal(measured.sampledAt,100000);
-  assert.deepEqual(measured.history.map(s=>s.t),[99000,100000]);
-});
-
-test('both flat PCIe spellings populate device and transfer history, including a real zero', async ()=>{
-  const {originalDashboard}=await import('../server/monitor-dashboard.mjs');
+test('both flat PCIe spellings populate device and transfer history, including a real zero', ()=>{
   const inventory={...hardware,gpus:[hardware.gpus[0]]};
   for (const prefix of ['gpu_pcie_','pcie_']) {
     const a=model('a');
@@ -218,12 +196,9 @@ test('both flat PCIe spellings populate device and transfer history, including a
     a.metrics.history[prefix+'rx_mb']=[0,null,240];
     const native=nativeMonitorData({instances:[a]},inventory);
     assert.deepEqual(native.history.map(s=>s.gpus[0].pcieRxMbs),[0,null,240]);
-    const original=originalDashboard({...a.metrics,engine:{}},inventory,{context:{},hardware:{},history:[],telemetry:{}});
-    for (const data of [native,original]) {
-      const [gpu]=data.hardware.gpus;
-      assert.deepEqual([gpu.pcieGen,gpu.pcieGenMax,gpu.pcieWidth,gpu.pcieRxMbs],[4,5,16,240]);
-      assert.equal(data.hardware.pcieRxMbs,240);
-      assert.deepEqual(data.history.map(s=>s.pcieRxMbs),[0,null,240]);
-    }
+    const [gpu]=native.hardware.gpus;
+    assert.deepEqual([gpu.pcieGen,gpu.pcieGenMax,gpu.pcieWidth,gpu.pcieRxMbs],[4,5,16,240]);
+    assert.equal(native.hardware.pcieRxMbs,240);
+    assert.deepEqual(native.history.map(s=>s.pcieRxMbs),[0,null,240]);
   }
 });

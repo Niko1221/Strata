@@ -9,7 +9,7 @@ export const resumeNewDraft = source => source === "command" && testStore.state.
 export const openModelHelp = open => testStore.calls.push(['help',open]);
 export const selectSession = id => { testStore.state.activeSession = id; testStore.calls.push(['select',id]); };
 export const go = (...args) => testStore.calls.push(['go',...args]);
-export const exportConversation=()=>{},newSession=()=>({id:'new'}),pushToast=()=>{},restartEngine=()=>{},setFocus=()=>{},setNavOpen=()=>{},setPalette=()=>{},setShortcuts=()=>{},setSettingsSection=()=>{},toggleFocus=()=>{},toggleRail=()=>{},unloadModel=()=>{};`, loader: 'js' })); } }] });
+export const exportConversation=()=>{},newSession=()=>({id:'new'}),pushToast=()=>{},setFocus=()=>{},setNavOpen=()=>{},setPalette=()=>{},setShortcuts=()=>{},setSettingsSection=()=>{},toggleFocus=()=>{},toggleRail=()=>{},unloadChatModel=()=>{};`, loader: 'js' })); } }] });
 function harness(overrides={}) {
   const testStore={state:{theme:'light',sessions:Array.from({length:8},(_,i)=>({id:String(i),messages:[],title:'Chat '+i,updatedAt:`2026-10-${String(10-i).padStart(2,'0')}`})),activeSession:'7'},calls:[]};
   const module={exports:{}};

@@ -28,6 +28,18 @@ test('usage is folded once across live and durable records, including reconnects
   });
 });
 
+test('0 tokens in and 0 out is a server that reported nothing, 10 in and 0 out is a reading', () => {
+  const done = usage => { const parent = new TurnProjector(); parent.consume(chunk({ type: 'usage', usage })); return finish(parent); };
+  assert.equal(done({ inputTokens: 0, outputTokens: 0 }).usageSource, 'unavailable');
+  assert.deepEqual([done({ inputTokens: 10, outputTokens: 0 }).usageSource, done({ inputTokens: 10, outputTokens: 0 }).tokensIn], ['reported', 10]);
+});
+
+test('a helper that was cut at the length limit has failed and says so', () => {
+  const helper = new ChildProjector({ id: 'h', name: 'Review' });
+  helper.consume(event('turn/end', { reason: { kind: 'max-tokens' } }));
+  assert.equal(helper.status, 'failed'); assert.match(helper.failure, /length limit/);
+});
+
 test('missing cache metadata is distinct from a measured zero and partial coverage never claims a hit rate', () => {
   const parent = new TurnProjector();
   parent.consume(settled({ inputTokens: 8, outputTokens: 2, cacheReadTokens: 0 }));

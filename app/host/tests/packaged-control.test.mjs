@@ -376,6 +376,7 @@ test('packaged: an engine that stops while loading keeps the code and the last e
     const job = await finish(f.native, f.native.operation('load', { model: 'iq2_xs' }).id);
     assert.equal(job.state, 'error');
     assert.match(job.error, /^server_exited: memory guard: 5\.1 GiB free/);
+    assert.deepEqual(f.native.state().instances, [], 'the model that did not start is not shown as loaded');
   } finally { await f.native.close(); f.cleanup(); }
 });
 

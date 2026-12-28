@@ -20,10 +20,9 @@ test('#7670: Linux desktops start with the glass blur off; Windows, macOS and a 
   assert.equal(TRANSPARENCY_CHOSEN_KEY, 'strata.transparency.chosen');
 });
 
-test('#7670: the saved preference goes through it on load, a choice in Settings is remembered, and a reset forgets it', async () => {
+test('#7670: the saved preference goes through it on load, and a choice in Settings is remembered', async () => {
   const store = await readFile(new URL('../src/lib/store.ts', import.meta.url), 'utf8');
   assert.match(store, /transparency: linuxTransparency\(parsed\.transparency === 'opaque' \? 'opaque' : 'translucent'\)/);
   assert.match(store, /transparency: linuxTransparency\(PREFS_DEFAULTS\.transparency\)/);
   assert.match(store, /localStorage\.setItem\(TRANSPARENCY_CHOSEN_KEY, '1'\)/);
-  assert.match(store, /localStorage\.removeItem\(TRANSPARENCY_CHOSEN_KEY\)/);
 });

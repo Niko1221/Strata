@@ -56,20 +56,21 @@ async function rig(t) {
   return { worker, bridge, dir, ws, run, preset };
 }
 
-test('mode mapping: three presets, Manual by default, unknown values fall back to Manual', () => {
-  assert.deepEqual(Object.keys(MODE_PRESETS), ['manual', 'plan', 'bypass']);
+test('mode mapping: four presets, Manual by default, unknown values fall back to Manual', () => {
+  assert.deepEqual(Object.keys(MODE_PRESETS), ['manual', 'plan', 'unattended', 'bypass']);
   // Manual leaves the sandbox open and asks BEFORE a change through the Strata gate (plugins/strata-gate.mjs).
   assert.deepEqual([MODE_PRESETS.manual.sandbox, MODE_PRESETS.manual.approval], ['danger-full-access', 'ask']);
   assert.deepEqual([MODE_PRESETS.plan.sandbox, MODE_PRESETS.plan.approval], ['read-only', 'never']);
   assert.deepEqual([MODE_PRESETS.bypass.sandbox, MODE_PRESETS.bypass.approval], ['danger-full-access', 'never']);
-  for (const v of ['manual', 'plan', 'bypass']) assert.equal(modeOf(v), v);
+  assert.deepEqual([MODE_PRESETS.unattended.sandbox, MODE_PRESETS.unattended.approval], ['workspace-write', 'never']);
+  for (const v of ['manual', 'plan', 'unattended', 'bypass']) assert.equal(modeOf(v), v);
   for (const v of [undefined, null, '', 'auto', 'accept-edits', 'danger-full-access', 'constructor']) assert.equal(modeOf(v), 'manual', String(v));
-  // Only Bypass gives full access WITHOUT asking, and the profile names our three and nothing else.
+  // Only Bypass gives full access WITHOUT asking, and the profile names our four and nothing else.
   const entry = JSON.parse(buildProfile({ local: [] }).patch.split('\n').slice(1).join('\n')).find(e => e.id === 'permission');
-  assert.deepEqual(Object.keys(entry.config.presets), ['strata-manual', 'strata-plan', 'strata-bypass']);
+  assert.deepEqual(Object.keys(entry.config.presets), ['strata-manual', 'strata-plan', 'strata-unattended', 'strata-bypass']);
   assert.equal(entry.config.defaultPreset, 'strata-manual');
   assert.deepEqual(Object.entries(entry.config.presets).filter(([, p]) => p.sandbox === 'danger-full-access' && p.approval === 'never').map(([k]) => k), ['strata-bypass']);
-  assert.deepEqual(Object.entries(entry.config.presets).filter(([, p]) => p.sandbox !== 'danger-full-access').map(([k]) => k), ['strata-plan']);
+  assert.deepEqual(Object.entries(entry.config.presets).filter(([, p]) => p.sandbox !== 'danger-full-access').map(([k]) => k), ['strata-plan', 'strata-unattended']);
 });
 
 test('projection: under "never" no card ever offers Approve; "ask" marks the approved card', () => {
@@ -277,10 +278,9 @@ test('a permission change keeps the original file stamp and invalidates the firs
   assert.ok(card);
   const { requestId } = bridge.turnOf(chatId);
   const first = { chatId, requestId, callId: card.id, decision: 'approve', approvalKey: card.approvalKey };
-  await assert.rejects(bridge.setMode(chatId, 'bypass', 'another-turn'), { code: 'mode-unavailable' });
   await assert.rejects(bridge.approve({ ...first, approvalKey: undefined }), { code: 'approval-gone' });
   writeFileSync(file, 'changed elsewhere');
-  assert.equal((await bridge.setMode(chatId, 'bypass', requestId)).waiting, 1);
+  assert.equal((await bridge.setMode(chatId, 'bypass')).waiting, 1);
   await assert.rejects(bridge.approve(first), { code: 'approval-gone' });
   let resumed;
   const controller = new AbortController();
@@ -304,7 +304,7 @@ test('switching to Plan rejects a pending write and refuses a late answer from a
   for (let i = 0; i < 400 && (!card || !bridge.pendingFor(chatId).length); i++) await sleep(50);
   assert.ok(card);
   const { requestId } = bridge.turnOf(chatId);
-  const change = bridge.setMode(chatId, 'plan', requestId);
+  const change = bridge.setMode(chatId, 'plan');
   const stale = { chatId, requestId, callId: card.id, decision: 'approve', approvalKey: card.approvalKey };
   await assert.rejects(bridge.approve(stale), { code: 'approval-gone' });
   assert.equal((await change).settled, 1);
@@ -331,9 +331,17 @@ test('the final tool guard rejects a helper whose parent entered Plan before dis
   parent.mode = PLAN_PRESET;
   hooks.get('session/event')(parent, { type: 'permission/preset', data: { preset: parent.mode } });
   parent.mode = MANUAL_PRESET;
-  assert.match(guard(exec), /Permissions changed/);
+  assert.match(guard(exec), /mode of this chat was changed just now, so this call did not run\. Make the call again/);
   assert.equal((await prepare()).kind, 'ask');
   assert.equal(guard(exec), undefined);
-  sessions.clear();
-  assert.equal((await prepare()).kind, 'deny');
+  // The person changes the mode while the card is open. Read only has its own event above, the others only the new mode.
+  for (const [mode, runs] of [['strata-unattended', false], ['unknown', false], ['strata-bypass', true]]) {
+    parent.mode = MANUAL_PRESET; assert.equal((await prepare()).kind, 'ask');
+    parent.mode = mode;
+    if (runs) assert.equal(guard(exec), undefined, 'Auto asks for less: the call that waits may go on'); else assert.match(guard(exec) ?? 'it would run', /mode of this chat was changed just now/, mode);
+  }
+  for (const lose of [() => { parent.mode = 'unknown'; }, () => sessions.clear()]) {
+    lose(); const no = await prepare();
+    assert.equal(no.kind, 'deny'); assert.match(no.reason, /did not run, and no tool can run here now/); assert.doesNotMatch(no.reason, /again/, 'it would be refused each time');
+  }
 });

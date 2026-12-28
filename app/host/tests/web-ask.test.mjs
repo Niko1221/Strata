@@ -7,7 +7,7 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { build } from 'esbuild';
@@ -80,6 +80,7 @@ test('switching through Plan revokes pending and previous Manual web grants', as
   const chat = r.session('permissions');
   const throughPlan = () => r.sessionEvent(chat, { type: 'permission/preset', data: { preset: PLAN_PRESET } });
   const before = r.call(chat, SEARCH);
+  while (!r.asked.length) await new Promise(ok => setTimeout(ok, 0));   // the card is there
   throughPlan();
   assert.equal((await before).kind, 'deny');
   assert.equal((await r.call(chat, SEARCH)).kind, 'allow');
@@ -87,6 +88,15 @@ test('switching through Plan revokes pending and previous Manual web grants', as
   throughPlan();
   assert.equal((await r.call(chat, SEARCH)).kind, 'allow');
   assert.equal(r.asked.length, 3, 'a previous grant is revoked');
+});
+
+test('a change to Read only while the gate waits for the right of a goal: no card comes, nothing runs, no later call is free', async () => {
+  const r = rig(), chat = r.session('permissions'), command = { name: process.platform === 'win32' ? 'pwsh' : 'bash', arguments: { command: 'node build.mjs' } };
+  for (const exec of [SEARCH, command]) {
+    const early = r.call(chat, exec); r.sessionEvent(chat, { type: 'permission/preset', data: { preset: PLAN_PRESET } });
+    assert.match((await early).reason, /mode of this chat was changed/, exec.name); assert.equal(r.asked.length, 0, exec.name);
+  }
+  assert.equal((await r.call(chat, command)).kind, 'ask'); await r.call(chat, SEARCH); assert.equal(r.asked.length, 1, 'back in Ask first the web asks again');
 });
 
 test('Manual: the first search asks, Approve lets the rest of that chat search and open pages without asking again', async () => {
@@ -152,6 +162,16 @@ test('Bypass never asks, Plan is unchanged, and the Settings switch skips the qu
   assert.equal(write.kind, 'ask');
 });
 
+test('"without asking" taken back while something works: the next search asks, and what is off stands in the file that a running Harness reads', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'strata-web-back-'));
+  try {
+    let saved = {}; const tools = createAgentTools({ read: () => saved, write: v => { saved = v; }, dataDir: dir }); tools.update({ webWithoutAsking: true });
+    const r = rig({ config: { web: { skipAsk: true }, settings: tools.filePath } }), chat = r.session('c'); assert.equal((await r.call(chat, SEARCH)).kind, 'allow'); assert.equal(r.asked.length, 0);
+    tools.update({ webWithoutAsking: false, groups: { fetch: false } }); assert.equal((await r.call(chat, SEARCH)).kind, 'allow'); assert.equal(r.asked.length, 1); assert.deepEqual(JSON.parse(readFileSync(tools.filePath, 'utf8')).off, ['fetch']);
+    const old = join(dir, 'older.json'); writeFileSync(old, JSON.stringify({ blocked: [] })); const o = rig({ config: { web: { skipAsk: true }, settings: old } }); assert.equal((await o.call(o.session('d'), SEARCH)).kind, 'allow'); assert.equal(o.asked.length, 0, 'the file of an older version does not say it: nothing was taken back');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 // ---------------------------------------------------------------------------------------------- the setting and the profile
 
 test('Settings -> Tools: "search the web without asking" is off at first, remembered, and reaches the gate', () => {
@@ -174,7 +194,7 @@ test('the profile names the search service in the gate\'s question, and carries 
   const gateOf = tools => JSON.parse(buildProfile({ local: [], tools }).patch.split('\n').slice(1).join('\n')).flatMap(e => e.insert ?? []).find(e => e.id === 'strata-gate').config.web;
   const base = { off: new Set(), search: { provider: 'builtin', key: '' }, servers: {}, webWithoutAsking: false };
   assert.deepEqual(gateOf(base), { provider: 'DuckDuckGo, or Bing when DuckDuckGo is busy', skipAsk: false });
-  assert.deepEqual(gateOf({ ...base, search: { provider: 'exa', key: 'k' }, webWithoutAsking: true }), { provider: 'Exa', skipAsk: true });
+  assert.deepEqual(gateOf({ ...base, search: { provider: 'exa', key: 'k' }, webWithoutAsking: true }), { provider: 'Exa, or DuckDuckGo and Bing when Exa cannot answer', skipAsk: true });
   assert.equal(gateOf({ ...base, search: { provider: 'perplexity', key: '' } }).provider, 'DuckDuckGo, or Bing when DuckDuckGo is busy', 'a service without its key is not used, so it is not named');
 });
 

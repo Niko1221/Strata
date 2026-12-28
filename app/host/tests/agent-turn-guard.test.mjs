@@ -151,6 +151,39 @@ const resultStep = (guard, name, args, text) => {
   return guard.observe({ type: 'step/end' });
 };
 
+test('one quick call 40 times is a loop, also when every answer is new; a slow one is not', t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1e12 });
+  const quick = new ProgressGuard(); for (let i = 1; i <= 40; i++) assert.equal(resultStep(quick, 'read', { path: 'x' }, 'line ' + i), i === 40 ? 'no-progress' : null, String(i));
+  const slow = new ProgressGuard(); for (let i = 1; i <= 50; i++) {
+    slow.observe({ type: 'tool/call', data: { callId: 'c', name: 'read', arguments: { path: 'x' } } }); t.mock.timers.tick(11_000);
+    slow.observe({ type: 'tool/result', data: { message: { toolCallId: 'c', content: [{ type: 'text', text: 'line ' + i }] } } }); assert.equal(slow.observe({ type: 'step/end' }), null);
+  }
+});
+
+test('an answer that says one passage again and again is stopped, unless the person asked for exactly that', () => {
+  const passage = 'The quick brown fox jumps over the lazy dog. ', says = asked => {
+    const guard = new ProgressGuard(); guard.asked = asked; let out = null;
+    for (let i = 0; i < 100; i++) out ??= guard.observeStream({ type: 'chunk', attemptId: 1, chunk: { type: 'text-delta', text: passage.repeat(10) } });
+    return out;
+  };
+  assert.equal(says('Write a story.'), 'repeated-answer'); assert.equal(says('Write this 1000 times: ' + passage), 'repeated-answer'); assert.equal(says('Go on with this text: ' + passage.repeat(4)), null);
+});
+
+test('goal rounds that wait for a long command are no loop; the same rounds without a wait still are', t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1e12 });
+  const run = (look, wait) => {
+    const guard = new ProgressGuard(); let out = null;
+    const see = (type, data = {}) => { out ??= guard.observe({ type, data }); };
+    for (let i = 0; i < 14; i++) {
+      if (look) { see('tool/call', { callId: `j${i}`, name: 'job_output', arguments: '{"job_id":"pwsh-1"}' }); see('tool/result', { message: { toolCallId: `j${i}`, content: [{ type: 'text', text: '(no new output)\n[status: running]' }] } }); }
+      see('step/end'); t.mock.timers.tick(wait); see('turn/end');
+    }
+    return out;
+  };
+  assert.equal(run(true, 60_000), null); assert.equal(run(false, 60_000), null);
+  assert.equal(run(true, 100), 'repeated-work'); assert.equal(run(false, 100), 'no-progress');
+});
+
 test('repeated test reports do not make progress by changing only runner durations', () => {
   const reports = [
     ['node --test fixture.mjs', n => '✔ check settings (' + n + '.123ms)\nℹ pass 1\nℹ duration_ms ' + n + '.4'],
@@ -191,7 +224,10 @@ test('the real Harness stops repeated reads, while 14 distinct reads finish and 
   const attached = [];
   const replay = r.bridge.attach({ chatId: 'repeat', requestId: 'repeat-case', onFrame: f => attached.push(f) });
   assert.equal(replay.live, false);
-  assert.equal(attached.filter(f => f.type === 'delta' && f.noteReason === 'repeated-work').length, 1);
+  const shown = list => list.reduce((s, f) => f.type === 'resync' ? f.content : f.type === 'delta' ? s + f.text : s, '');
+  assert.equal(shown(attached), shown(repeat), 'the page that comes back has the text of the page that stayed');
+  assert.equal(shown(attached).split(GUARD_NOTES['repeated-work']).length, 2, 'the closing sentence stands there once');
+  assert.ok(attached.find(f => f.type === 'resync').said.some(l => l.key === GUARD_NOTES['repeated-work']), 'with its key, so the person reads it in the own language');
   assert.equal(attached.at(-1).noteReason, 'repeated-work');
 
   const work = [];
@@ -225,6 +261,13 @@ test('periodic reasoning stops during the stream; distinct reasoning and new att
   const longBlock = Array.from({ length: 18 }, (_, i) => `Step ${i + 1}: re-checking the exact same fallback branch for this case. `).join('');
   assert.ok(longBlock.length > 600 && longBlock.length <= 2048);
   assert.equal(wide.observeStream(frame(longBlock.repeat(4), 30)), 'repeated-thinking');
+});
+
+test('an answer that repeats one passage stops with a sentence about that, not about steps', () => {
+  const guard = new ProgressGuard(), said = text => guard.observeStream({ type: 'chunk', attemptId: 1, chunk: { type: 'text-delta', text } });
+  assert.equal(said(Array.from({ length: 4000 }, (_, i) => String(i)).join(' ')), null);
+  assert.equal(said('The same sentence comes again and again. '.repeat(500)), 'repeated-answer');
+  assert.match(guardNote('repeated-answer').key, /repeating the same passage/);
 });
 
 test('the real Harness aborts a repeated reasoning stream and reports why', { skip }, async t => {

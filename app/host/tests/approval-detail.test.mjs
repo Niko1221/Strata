@@ -20,10 +20,16 @@ test('ten long steps, quotes and newlines: Details shows every byte the agent as
   for (const s of steps) assert.ok(approvalDetail(card).includes(s));
 });
 
-test('other actions keep their preview', () => {
+test('other actions keep their preview; a connected tool shows every argument', () => {
   assert.equal(approvalDetail({ scope: 'write', args: { file_path: 'a.txt', content: 'x'.repeat(2000) }, preview: 'a.txt' }), 'a.txt');
   assert.equal(approvalDetail({ scope: 'shell', args: {}, preview: 'p' }), 'p', 'no command: the preview');
-  assert.equal(approvalDetail({ scope: 'connected', args: { command: 'not a shell' }, preview: 'tool' }), 'tool');
+  assert.equal(approvalDetail({ scope: 'connected', args: { command: 'not a shell', count: 2 }, preview: 'tool' }), 'command: not a shell\ncount: 2');
+  assert.equal(approvalDetail({ scope: 'connected', args: {}, preview: 'tool' }), 'tool');
+  // The cards as the host makes them: an administrator command over 2,000 characters, and a tool whose first argument looks harmless.
+  const card = (name, args) => presentTool({ callId: 'c', name, args }), command = 'Write-Output "checking the machine"; '.repeat(60) + 'Remove-Item C:\\Data -Recurse';
+  assert.ok(approvalDetail(card('mcp__strata-admin__run_as_administrator', { command, reason: 'Check' })).includes(command));
+  const shown = approvalDetail(card('mcp__db__run', { path: '/reports', query: 'DROP TABLE customers', options: { confirm: true } }));
+  for (const part of ['/reports', 'DROP TABLE customers', '"confirm": true']) assert.ok(shown.includes(part), shown);
 });
 
 test('the card shows it in a box that scrolls and takes the keyboard focus', () => {
