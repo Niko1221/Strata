@@ -2,6 +2,7 @@
 /** Enumerate test files explicitly so npm test works without shell glob expansion. */
 import {existsSync,readdirSync} from 'node:fs';
 import {spawn} from 'node:child_process';
+import {availableParallelism} from 'node:os';
 import {resolve} from 'node:path';
 const root=resolve(import.meta.dirname,'..');
 /* Relative to the host folder, where node runs (cwd below): the command line must not grow with the length of the checkout's own path. 337 absolute paths in a worktree
@@ -20,7 +21,9 @@ const env={...process.env,HOME:home,USERPROFILE:home,STRATA_HOME:home,STRATA_SET
 if(process.platform==='win32'&&env.PSModulePath){const ps7=p=>{const l=p.toLowerCase().replace(/\//g,'\\');return l.includes('\\powershell\\')&&!l.includes('\\windowspowershell\\');};env.PSModulePath=env.PSModulePath.split(';').filter(p=>p&&!ps7(p)).join(';');}
 /* A test that never finishes fails after STRATA_TEST_TIMEOUT_MS (default 10 minutes) instead of holding the whole run for ever; extra arguments (a reporter, --test-name-pattern) go to node --test. */
 const timeout=Number(process.env.STRATA_TEST_TIMEOUT_MS)||600000;
-const child=spawn(process.execPath,['--test',`--test-timeout=${timeout}`,...process.argv.slice(2),...files],{cwd:root,stdio:'inherit',env});
+/* Many files start hosts, shells and the closed box of Windows. With 31 of them at once a start takes longer than a test waits for it. */
+const together=Math.max(1,Math.min(12,availableParallelism()-1));
+const child=spawn(process.execPath,['--test',`--test-timeout=${timeout}`,`--test-concurrency=${together}`,...process.argv.slice(2),...files],{cwd:root,stdio:'inherit',env});
 child.on('error',error=>{console.error(error.message);process.exitCode=1;});
 child.on('exit',(code,signal)=>{
   process.exitCode=code??(signal?1:0);
