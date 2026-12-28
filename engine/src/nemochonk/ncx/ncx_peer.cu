@@ -345,7 +345,12 @@ bool PeerExperts::init(const Pack& pack, int dev0, int dev1, int tmax, bool forc
     PCK(cudaFree(0));
     PCK(cudaStreamCreateWithFlags(&s1_, cudaStreamNonBlocking));
 #if defined(STRATA_USE_HIP)
-    for (int i = 0; i < kPipeSlots; ++i) PCK(cudaEventCreateWithFlags(&ev_out_[i], cudaEventDisableTiming));
+    // events recorded on s1_ belong to the peer card: creating one while the primary is current
+    // makes hipEventRecord fail with "invalid resource handle" on its first record
+    for (int i = 0; i < kPipeSlots; ++i) {
+        PCK(cudaEventCreateWithFlags(&ev_out_[i], cudaEventDisableTiming));
+        PCK(cudaEventCreateWithFlags(&ev_rd_[i], cudaEventDisableTiming));
+    }
 #else
     PCK(cudaEventCreateWithFlags(&ev_out_, cudaEventDisableTiming));
 #endif
@@ -367,11 +372,12 @@ bool PeerExperts::init(const Pack& pack, int dev0, int dev1, int tmax, bool forc
 #if defined(STRATA_USE_HIP)
     pipe_seq_ = 0;
     cur_slot_ = 0;
+    // these three are recorded on the primary's streams and only waited on across cards, so they
+    // belong to the primary device; ev_rd_ is the peer's and is created with it above
     for (int i = 0; i < kPipeSlots; ++i) {
         PCK(cudaEventCreateWithFlags(&ev_in_[i], cudaEventDisableTiming));
         PCK(cudaEventCreateWithFlags(&ev_yp_[i], cudaEventDisableTiming));
         PCK(cudaEventCreateWithFlags(&ev_merge_[i], cudaEventDisableTiming));
-        PCK(cudaEventCreateWithFlags(&ev_rd_[i], cudaEventDisableTiming));
     }
 #else
     PCK(cudaEventCreateWithFlags(&ev_in_, cudaEventDisableTiming));
