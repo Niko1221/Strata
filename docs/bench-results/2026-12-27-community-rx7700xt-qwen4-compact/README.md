@@ -58,7 +58,7 @@ interactive and coding work on this machine.
 | Expert cache hit rate | **84–91%** of decode lookups served from the graphics-memory tier |
 | KV streaming | **94–97%** of KV block reads hit graphics memory |
 | Engine memory footprint | ~8.6 GB working set while serving |
-| Cold start (engine ready) | ~960 s including model load and warm-up |
+| Cold start (engine ready) | **~56 s** on the last start (17:49:35 → 17:50:31 local); 53–75 s across the other six loads that day |
 
 ### Notes
 
