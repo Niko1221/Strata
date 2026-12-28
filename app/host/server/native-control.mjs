@@ -14,7 +14,7 @@ import { nemochonkRamKeepGib, nemochonkVramReserveMib, nemochonkOwnRamKeep, nemo
 import { isGlimmer, GLIMMER_ARCH, GLIMMER_DRAFT_KEY, GLIMMER_DFLASH_FILE, GLIMMER_VISION_KEY, GLIMMER_VISION_DEVICE_KEY, glimmerVisionDevice, glimmerPicturesCard, glimmerVisionPatch, glimmerPictureArgs, glimmerMtpChoice, glimmerMtpPatch, glimmerEffortChoice, glimmerEffortPatch } from './glimmer.mjs';
 import { isDsv41, DSV41_ARCH, DSV41_DSPARK_KEY, DSV41_DSPARK_FILE, DSV41_VISION_KEY, DSV41_VISION_DEVICE_KEY, dsv41VisionDevice, dsv41PicturesCard, dsv41VisionPatch, dsv41PictureArgs, dsv41MtpChoice, dsv41MtpPatch, dsv41EffortChoice, dsv41EffortPatch } from './dsv41.mjs';
 import { isQwen4, isQwen4Family, QWEN4_ARCH, QWEN4_MTP_KEY, QWEN4_MTP_FILE, QWEN4_MTP_MODE_KEY, qwen4MtpChoice, qwen4MtpPatch, qwen4EffortChoice, qwen4EffortPatch, qwen4LoopChoice, qwen4LoopPath, qwen4WithLoop, qwen4WithoutStaleLoop, QWEN4_LOOP_CHOICES, qwen4LoopReadyFor, qwen4ParallelFor, qwen4RunsOnMainEngine, qwen4ParallelPlan, qwen4MtpReadyFor, qwen4VisionReadyFor, withoutQwen4Vision, QWEN4_LOOP_MISSING, QWEN4_READY_S, QWEN4_DRAIN_S, qwen4RamReserveArgs, qwen4VramReserveArgs } from './qwen4.mjs';
-import { applyHyDraft, companionList, draftList, hyDraftList, offerDeclined } from './drafter-options.mjs';
+import { applyHyDraft, companionList, draftList, hyDraftList, normalizeHyDraft, offerDeclined } from './drafter-options.mjs';
 import { companionEngine, companionFamily, companionPicturePatch, applyCompanionOptions } from './native-companions.mjs';
 import { GLIMMER_KV_FORMATS } from './glimmer.mjs';
 import { isNativeStrata, isNativeStrataFamily, nativeStrataVisionShard, withoutNativeStrataVision } from './native-strata.mjs';
@@ -1043,10 +1043,15 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   if(isHy4Gguf(cfg)&&args.onceWithout!=='drafting'){
    const word=values0.drafting??config.drafting;
    if(word && ['auto','dfly','dfly2.1','mtp','off'].includes(word)){
-    if(values0.drafting!==undefined||word==='off'||word==='auto'||(word==='mtp'&&!cfg.args?.includes('--mtp'))||
-       (word.startsWith('dfly')&&word!==flagValue(cfg.args,'--draft')))applyHyDraft(cfg,repo(),word);
+    const want=normalizeHyDraft(word);
+    const currentDraft=normalizeHyDraft(flagValue(cfg.args,'--draft'));
+    const hasDfly=currentDraft==='dfly2.1'&&!!flagValue(cfg.args,'--draft-model');
+    if(values0.drafting!==undefined||want==='off'||want==='auto'||(want==='mtp'&&!cfg.args?.includes('--mtp'))||
+       (want==='dfly2.1'&&!hasDfly))applyHyDraft(cfg,repo(),word);
     cfg.mtp=cfg.drafting==='mtp';
     if(cfg.drafting!=='off'&&!cfg.mtp)delete cfg.mtp;
+   } else if(!word&&cfg.mtp===false&&normalizeHyDraft(flagValue(cfg.args,'--draft'))==='dfly2.1'&&flagValue(cfg.args,'--draft-model')){
+    delete cfg.mtp;
    }
   }
   if((cfg.mtp===false||cfg.drafting==='off')&&Array.isArray(cfg.args))cfg.args=withoutDraftLayer(cfg.args);
