@@ -477,7 +477,7 @@ __global__ void scale_k(float* __restrict__ x, float s, long long n) {
 bool idx_fast_on() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_HY4_FLASH_IDX_FAST");
-        return v != nullptr && *v != '\0' && *v != '0';
+        return v == nullptr || *v == '\0' || *v != '0';
     }();
     return on;
 }

@@ -692,8 +692,13 @@ int run_impl(int argc, char** argv) {
         }
     }
     if (const char* ls = flag_value(argc, argv, "--layer-split")) {
-        fo.layer_split_spec = ls;
-        if (fo.gpu_mode == 0) fo.gpu_mode = 2;
+        (void) ls;
+        std::fprintf(stderr, "hy4_flash: --layer-split is not implemented in hy4flash_gguf; use --gpu-mode peer\n");
+        return 2;
+    }
+    if (fo.gpu_mode == 2) {
+        std::fprintf(stderr, "hy4_flash: --gpu-mode layer-split is not implemented in hy4flash_gguf; use --gpu-mode peer\n");
+        return 2;
     }
     if (fo.gpu_mode != 0) {
         // Layer-split (and passive peer pool when STRATA_HY4_FLASH_PEER_COMPUTE=0) disables single-GPU decode graphs;
