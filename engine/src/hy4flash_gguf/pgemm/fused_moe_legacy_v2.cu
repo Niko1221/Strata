@@ -458,8 +458,8 @@ group_scan_legacy_k(GroupTables tb, int n_slot) {
     const int c = (e < n_slot) ? tb.cnt[e] : 0;
     const int n64 = (c > 32) ? ((c + 31) / 64) : 0;
     const int rem = c - n64 * 64;
-    const int n32 = (rem > 16) ? 1 : 0;
-    const int n16 = (rem > 0 && rem <= 16) ? 1 : 0;
+    const int n32 = (rem > 16 || (n64 > 0 && rem > 0)) ? 1 : 0;
+    const int n16 = (n64 == 0 && rem > 0 && rem <= 16) ? 1 : 0;
 
     int tot_rows = 0, tot_64 = 0, tot_32 = 0, tot_16 = 0;
     const int o   = block_excl_sum(c,   &tot_rows, sh);
@@ -508,7 +508,7 @@ group_scan_legacy_large_k(GroupTables tb, int n_slot) {
             pos += 64;
         }
         const int rem = c - pos;
-        if (rem > 16) {
+        if (rem > 16 || (pos > 0 && rem > 0)) {
             tb.tiles32[t32++] = LegacyTileDesc{e, pos};
         } else if (rem > 0) {
             tb.tiles16[t16++] = LegacyTileDesc{e, pos};

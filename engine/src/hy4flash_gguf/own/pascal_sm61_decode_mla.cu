@@ -526,7 +526,7 @@ k_sm61_mmvq(const char* __restrict__ weights, std::size_t w_stride_bytes,
             const char* __restrict__ x_dec, std::size_t x_stride_bytes,
             float* __restrict__ y, int n_in, int n_out, int n_group,
             const std::int32_t* __restrict__ w_index) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 610
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ != 610 && __CUDA_ARCH__ != 620)
     (void) weights; (void) w_stride_bytes; (void) x_dec; (void) x_stride_bytes;
     (void) y; (void) n_in; (void) n_out; (void) n_group; (void) w_index;
     return;
@@ -586,7 +586,7 @@ __global__ void __launch_bounds__(128)
 k_sm61_mmvq_pair(const char* __restrict__ w_gate, const char* __restrict__ w_up,
                  const char* __restrict__ x_dec, float* __restrict__ y_gate, float* __restrict__ y_up,
                  int n_in, int n_out) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 610
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ != 610 && __CUDA_ARCH__ != 620)
     (void) w_gate; (void) w_up; (void) x_dec; (void) y_gate; (void) y_up; (void) n_in; (void) n_out;
     return;
 #else
@@ -739,7 +739,7 @@ struct SmemMlaDp4a {
 template <int FMT>
 __global__ void __launch_bounds__(kMlaThreads)
 k_sm61_mla_g8_dp4a(const Sm61MlaDevArgs a) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 610
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ != 610 && __CUDA_ARCH__ != 620)
     (void) a;
     return;
 #else
@@ -1206,21 +1206,6 @@ k_sm61_mla_merge(const float* __restrict__ part, const float* __restrict__ pmd,
 // ---------------------------------------------------------------------------------------------------------------
 // Host-side caps & dispatch helpers
 
-bool icontains_d61(const char* hay, const char* needle) {
-    if (!hay || !needle || !needle[0]) return false;
-    for (const char* p = hay; *p; ++p) {
-        std::size_t i = 0;
-        for (; needle[i] && p[i]; ++i) {
-            char a = p[i], b = needle[i];
-            if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
-            if (b >= 'A' && b <= 'Z') b = static_cast<char>(b - 'A' + 'a');
-            if (a != b) break;
-        }
-        if (needle[i] == '\0') return true;
-    }
-    return false;
-}
-
 struct DevCapsD61 {
     bool init = false;
     int cc = 0;
@@ -1245,10 +1230,8 @@ DevCapsD61 query_caps_d61(int device) {
         if (cudaGetDeviceProperties(&prop, device) == cudaSuccess) {
             c.cc = prop.major * 10 + prop.minor;
             c.sm_count = prop.multiProcessorCount;
-            const bool turing_tc = (c.cc == 75) &&
-                (icontains_d61(prop.name, "RTX 20") || icontains_d61(prop.name, "TITAN RTX") ||
-                 icontains_d61(prop.name, "Quadro RTX") || icontains_d61(prop.name, "Tesla T"));
-            c.ok = (c.cc == 61 || c.cc == 62) || (c.cc == 75 && !turing_tc);
+            // Strict sm_61/sm_62 Pascal-only split (matches device __CUDA_ARCH__ guard; NEVER sm_60/70/75+!).
+            c.ok = (c.cc == 61 || c.cc == 62);
         } else {
             cudaGetLastError();
         }

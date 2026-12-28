@@ -356,7 +356,7 @@ struct SmemSmall {
 template <int TYPE>
 __global__ void __launch_bounds__(128)
 k_sm61_dp4a_small(const DevParams p) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 610
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ != 610 && __CUDA_ARCH__ != 620)
     (void) p;
     return;
 #else
@@ -512,7 +512,7 @@ struct SmemTiled {
 template <int TYPE, int BM, int BN, int NT>
 __global__ void __launch_bounds__(NT)
 k_sm61_dp4a_tiled(const DevParams p) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 610
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ != 610 && __CUDA_ARCH__ != 620)
     (void) p;
     return;
 #else
@@ -811,7 +811,7 @@ struct SmemQ80Small {
 
 __global__ void __launch_bounds__(128)
 k_sm61_dp4a_q80_small(const DevParams p) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 610
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ != 610 && __CUDA_ARCH__ != 620)
     (void) p;
     return;
 #else
@@ -901,7 +901,7 @@ struct SmemQ80Tiled {
 template <int BM, int BN, int NT>
 __global__ void __launch_bounds__(NT)
 k_sm61_dp4a_q80_tiled(const DevParams p) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 610
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ != 610 && __CUDA_ARCH__ != 620)
     (void) p;
     return;
 #else
@@ -1226,21 +1226,6 @@ k_sm61_bf16_to_f32(const std::uint16_t* __restrict__ src, float* __restrict__ ds
 // ---------------------------------------------------------------------------------------------------------------
 // Host-side device detection & dispatch helpers
 
-bool icontains_p61(const char* hay, const char* needle) {
-    if (!hay || !needle || !needle[0]) return false;
-    for (const char* p = hay; *p; ++p) {
-        std::size_t i = 0;
-        for (; needle[i] && p[i]; ++i) {
-            char a = p[i], b = needle[i];
-            if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
-            if (b >= 'A' && b <= 'Z') b = static_cast<char>(b - 'A' + 'a');
-            if (a != b) break;
-        }
-        if (needle[i] == '\0') return true;
-    }
-    return false;
-}
-
 struct DevCapP61 {
     bool init = false;
     int cc = 0;
@@ -1263,11 +1248,8 @@ DevCapP61 query_cap(int device) {
         cudaDeviceProp prop{};
         if (cudaGetDeviceProperties(&prop, device) == cudaSuccess) {
             c.cc = prop.major * 10 + prop.minor;
-            const bool is_turing_tc = (c.cc == 75) &&
-                (icontains_p61(prop.name, "RTX 20") || icontains_p61(prop.name, "TITAN RTX") ||
-                 icontains_p61(prop.name, "Quadro RTX") || icontains_p61(prop.name, "Tesla T"));
-            // Strict sm_61 != sm_60 split: enable on sm_61/sm_62 and non-TC sm_75 (GTX 16xx), NEVER sm_60!
-            c.pascal_dp4a_ok = (c.cc == 61 || c.cc == 62) || (c.cc == 75 && !is_turing_tc);
+            // Strict sm_61/sm_62 Pascal-only split (matches device __CUDA_ARCH__ guard; NEVER sm_60/70/75+!).
+            c.pascal_dp4a_ok = (c.cc == 61 || c.cc == 62);
         } else {
             cudaGetLastError();
         }

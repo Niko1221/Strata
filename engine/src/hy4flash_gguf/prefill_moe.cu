@@ -560,7 +560,7 @@ std::size_t latent_moe_fused_v2_scratch_bytes(int expert_dim, int expert_ff, int
     if (cudaGetDevice(&dev) == cudaSuccess) {
         if (fused_moe_legacy_v2_enabled() && fused_moe_legacy_v2::available(dev)) {
             return fused_moe_legacy_v2::scratch_bytes(expert_dim, expert_ff, n_slot, k, n_tok,
-                                                      /*fused_scatter_add=*/true, /*dm16=*/false);
+                                                      /*fused_scatter_add=*/false, /*dm16=*/fused_v2_dm16());
         }
         if (ampere_sm86::query_device_profile(dev).is_sm86) {
             b = std::max(b, ampere_sm86::moe_scratch_bytes(expert_dim, expert_ff, n_slot, k, n_tok, fused_v2_dm16()));
@@ -592,6 +592,11 @@ PrefillMoeV2Stats prefill_moe_v2_stats() {
 
 const char* prefill_moe_v2_backend_name() {
     if (!fused_v2_enabled()) return "disabled";
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+    if (fused_moe_legacy_v2_enabled() && fused_moe_legacy_v2::available()) {
+        return fused_moe_legacy_v2::active_arch_name();
+    }
+#endif
     return FM2::active_backend_name(fused_v2_backend());
 }
 
@@ -949,8 +954,8 @@ bool latent_moe_experts_mmq(const float* routed_in, const ExpertGroup& grp, int 
             lpl.swiglu_clamp = swiglu_clamp;
             lpl.latent_out = latent;
             lpl.accumulate = accumulate;
-            lpl.fused_scatter_add = true;
-            lpl.dm16 = false;
+            lpl.fused_scatter_add = false;
+            lpl.dm16 = fused_v2_dm16();
             lpl.scratch = scratch;
             lpl.scratch_bytes = scratch_bytes;
             if (fused_moe_legacy_v2::can_run(lpl) && fused_moe_legacy_v2::run_fused_moe_legacy(lpl, stream)) {
@@ -1259,6 +1264,10 @@ bool latent_moe_experts_fused_v2_ptrs(const float* routed_in, const ExpertGroup&
     const std::size_t total_b = 3u * ptr_arr_b + mask_arr_b;
     if (mc->ptr_cap < total_b) {
         for (int i = 0; i < MoeCtx::kPtrRing; ++i) {
+            if (mc->ptr_pending[i] && mc->ptr_ev[i] != nullptr) {
+                (void) cudaEventSynchronize(mc->ptr_ev[i]);
+                mc->ptr_pending[i] = false;
+            }
             if (mc->ptr_dev[i]) { cudaFree(mc->ptr_dev[i]); mc->ptr_dev[i] = nullptr; }
             if (mc->ptr_host[i]) { cudaFreeHost(mc->ptr_host[i]); mc->ptr_host[i] = nullptr; }
         }
@@ -1276,6 +1285,10 @@ bool latent_moe_experts_fused_v2_ptrs(const float* routed_in, const ExpertGroup&
 
     const int ring = mc->ptr_next;
     mc->ptr_next = (mc->ptr_next + 1) % MoeCtx::kPtrRing;
+    if (mc->ptr_pending[ring] && mc->ptr_ev[ring] != nullptr) {
+        (void) cudaEventSynchronize(mc->ptr_ev[ring]);
+        mc->ptr_pending[ring] = false;
+    }
     auto* hb = static_cast<char*>(mc->ptr_host[ring]);
     auto* db = static_cast<char*>(mc->ptr_dev[ring]);
     auto* h_g = reinterpret_cast<const void**>(hb);
@@ -1301,6 +1314,11 @@ bool latent_moe_experts_fused_v2_ptrs(const float* routed_in, const ExpertGroup&
     }
     const auto st = static_cast<cudaStream_t>(stream);
     if (cudaMemcpyAsync(db, hb, total_b, cudaMemcpyHostToDevice, st) != cudaSuccess) return false;
+    auto record_ring_ev = [&]() {
+        if (mc->ptr_ev[ring] == nullptr) (void) cudaEventCreateWithFlags(&mc->ptr_ev[ring], cudaEventDisableTiming);
+        if (mc->ptr_ev[ring] != nullptr && cudaEventRecord(mc->ptr_ev[ring], st) == cudaSuccess)
+            mc->ptr_pending[ring] = true;
+    };
 #if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
     if (fused_moe_legacy_v2_enabled() && fused_moe_legacy_v2::available() &&
         fused_moe_legacy_v2::supported_triplet(gate_type, up_type, down_type)) {
@@ -1315,9 +1333,12 @@ bool latent_moe_experts_fused_v2_ptrs(const float* routed_in, const ExpertGroup&
         lpl.slot_of = reinterpret_cast<const int32_t*>(db + 3u * ptr_arr_b);
         lpl.top_k = k; lpl.n_tok = n_tok; lpl.ids = ids; lpl.rw = rw;
         lpl.swiglu_clamp = swiglu_clamp; lpl.latent_out = latent; lpl.accumulate = accumulate;
-        lpl.fused_scatter_add = true; lpl.dm16 = false;
+        lpl.fused_scatter_add = false; lpl.dm16 = fused_v2_dm16();
         lpl.scratch = scratch; lpl.scratch_bytes = scratch_bytes;
-        if (fused_moe_legacy_v2::can_run(lpl) && fused_moe_legacy_v2::run_fused_moe_legacy(lpl, stream)) return true;
+        if (fused_moe_legacy_v2::can_run(lpl) && fused_moe_legacy_v2::run_fused_moe_legacy(lpl, stream)) {
+            record_ring_ev();
+            return true;
+        }
     }
     if (sm86_moe_v2_selected(gate_type, up_type, down_type, n_tok, k, n_expert)) {
         ampere_sm86::MoeLaunchParams mp{};
@@ -1333,7 +1354,10 @@ bool latent_moe_experts_fused_v2_ptrs(const float* routed_in, const ExpertGroup&
         mp.swiglu_clamp = swiglu_clamp; mp.latent_out = latent; mp.accumulate = accumulate;
         mp.dm16 = fused_v2_dm16();
         mp.scratch = scratch; mp.scratch_bytes = scratch_bytes;
-        if (ampere_sm86::can_run_moe(mp) && ampere_sm86::run_sm86_moe(mp, stream)) return true;
+        if (ampere_sm86::can_run_moe(mp) && ampere_sm86::run_sm86_moe(mp, stream)) {
+            record_ring_ev();
+            return true;
+        }
     }
 #endif
 
@@ -1361,7 +1385,9 @@ bool latent_moe_experts_fused_v2_ptrs(const float* routed_in, const ExpertGroup&
     lp.backend = fused_v2_backend();
     lp.scratch = scratch;
     lp.scratch_bytes = scratch_bytes;
-    return FM2::can_run(lp) && FM2::run_fused_moe(lp, stream);
+    const bool ok = FM2::can_run(lp) && FM2::run_fused_moe(lp, stream);
+    record_ring_ev();
+    return ok;
 }
 
 bool latent_moe_experts_fused_v2_mixed(const float* routed_in,
@@ -1387,6 +1413,10 @@ bool latent_moe_experts_fused_v2_mixed(const float* routed_in,
     const std::size_t total_b = 3u * ptr_arr_b + mask_arr_b;
     if (mc->ptr_cap < total_b) {
         for (int i = 0; i < MoeCtx::kPtrRing; ++i) {
+            if (mc->ptr_pending[i] && mc->ptr_ev[i] != nullptr) {
+                (void) cudaEventSynchronize(mc->ptr_ev[i]);
+                mc->ptr_pending[i] = false;
+            }
             if (mc->ptr_dev[i]) { cudaFree(mc->ptr_dev[i]); mc->ptr_dev[i] = nullptr; }
             if (mc->ptr_host[i]) { cudaFreeHost(mc->ptr_host[i]); mc->ptr_host[i] = nullptr; }
         }
@@ -1417,9 +1447,11 @@ bool latent_moe_experts_fused_v2_mixed(const float* routed_in,
 
     const auto st = static_cast<cudaStream_t>(stream);
     if (cudaMemcpyAsync(db, hb, total_b, cudaMemcpyHostToDevice, st) != cudaSuccess) return false;
-    if (mc->ptr_ev[ring] == nullptr) (void) cudaEventCreateWithFlags(&mc->ptr_ev[ring], cudaEventDisableTiming);
-    if (mc->ptr_ev[ring] != nullptr && cudaEventRecord(mc->ptr_ev[ring], st) == cudaSuccess)
-        mc->ptr_pending[ring] = true;
+    auto record_ring_ev = [&]() {
+        if (mc->ptr_ev[ring] == nullptr) (void) cudaEventCreateWithFlags(&mc->ptr_ev[ring], cudaEventDisableTiming);
+        if (mc->ptr_ev[ring] != nullptr && cudaEventRecord(mc->ptr_ev[ring], st) == cudaSuccess)
+            mc->ptr_pending[ring] = true;
+    };
 
 #if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
     if (fused_moe_legacy_v2_enabled() && fused_moe_legacy_v2::available() &&
@@ -1435,9 +1467,12 @@ bool latent_moe_experts_fused_v2_mixed(const float* routed_in,
         lpl.slot_of = reinterpret_cast<const int32_t*>(db + 3u * ptr_arr_b);
         lpl.top_k = k; lpl.n_tok = n_tok; lpl.ids = ids; lpl.rw = rw;
         lpl.swiglu_clamp = swiglu_clamp; lpl.latent_out = latent; lpl.accumulate = accumulate;
-        lpl.fused_scatter_add = true; lpl.dm16 = false;
+        lpl.fused_scatter_add = false; lpl.dm16 = fused_v2_dm16();
         lpl.scratch = scratch; lpl.scratch_bytes = scratch_bytes;
-        if (fused_moe_legacy_v2::can_run(lpl) && fused_moe_legacy_v2::run_fused_moe_legacy(lpl, stream)) return true;
+        if (fused_moe_legacy_v2::can_run(lpl) && fused_moe_legacy_v2::run_fused_moe_legacy(lpl, stream)) {
+            record_ring_ev();
+            return true;
+        }
     }
     if (sm86_moe_v2_selected(gate_type, up_type, down_type, n_tok, k, n_expert)) {
         ampere_sm86::MoeLaunchParams mp{};
@@ -1453,7 +1488,10 @@ bool latent_moe_experts_fused_v2_mixed(const float* routed_in,
         mp.swiglu_clamp = swiglu_clamp; mp.latent_out = latent; mp.accumulate = accumulate;
         mp.dm16 = fused_v2_dm16();
         mp.scratch = scratch; mp.scratch_bytes = scratch_bytes;
-        if (ampere_sm86::can_run_moe(mp) && ampere_sm86::run_sm86_moe(mp, stream)) return true;
+        if (ampere_sm86::can_run_moe(mp) && ampere_sm86::run_sm86_moe(mp, stream)) {
+            record_ring_ev();
+            return true;
+        }
     }
 #endif
 
@@ -1481,7 +1519,9 @@ bool latent_moe_experts_fused_v2_mixed(const float* routed_in,
     lp.backend = fused_v2_backend();
     lp.scratch = scratch;
     lp.scratch_bytes = scratch_bytes;
-    return FM2::can_run(lp) && FM2::run_fused_moe(lp, stream);
+    const bool ok = FM2::can_run(lp) && FM2::run_fused_moe(lp, stream);
+    record_ring_ev();
+    return ok;
 }
 
 bool latent_moe_experts_mmq_sliced(const float* routed_in, const ExpertGroup& grp,
@@ -1508,7 +1548,7 @@ bool latent_moe_experts_mmq_sliced(const float* routed_in, const ExpertGroup& gr
             lpl.n_expert = n_expert; lpl.n_slot = n_expert;
             lpl.top_k = k; lpl.n_tok = n_tok; lpl.ids = ids; lpl.rw = rw;
             lpl.swiglu_clamp = swiglu_clamp; lpl.latent_out = latent; lpl.accumulate = false;
-            lpl.fused_scatter_add = true; lpl.dm16 = false;
+            lpl.fused_scatter_add = false; lpl.dm16 = fused_v2_dm16();
             lpl.scratch = scratch; lpl.scratch_bytes = scratch_bytes;
             if (fused_moe_legacy_v2::can_run(lpl) && fused_moe_legacy_v2::run_fused_moe_legacy(lpl, stream)) {
                 const auto tb = fused_moe_legacy_v2::group_tables_view(scratch, (std::int64_t) n_tok * k, n_expert);
