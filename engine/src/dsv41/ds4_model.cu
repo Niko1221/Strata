@@ -1422,6 +1422,7 @@ struct Model::Impl {
     unsigned* mk_slots = nullptr;
     unsigned mk_seq = 0;
     int d_dev = 0;                    // the drafter's first block's device
+    int dspark_dev = -1;              // --dspark-gpu: the drafter's own card's index in devs (-1: the trunk's, as before)
     bool spec_win = false;            // the window being run is a draft's verification (layer() keeps backups)
     float* h_taps = nullptr;          // pinned [kWin][targets][dim]: the last window's taps
     cudaEvent_t ev_seed = nullptr;    // the drafter's seeding read h_taps: the next window's taps wait for it
@@ -2988,6 +2989,31 @@ struct Model::Impl {
             peer_ids.assign(ids.begin() + 1, ids.end());
             ids.resize(1);
         }
+        // --dspark-gpu N: the DSpark drafter's blocks on their own card, appended after the model's cards (a card the
+        // model's own list does not name: the drafter's weights and experts then take its free VRAM, and the trunk's
+        // cards keep all of theirs)
+        if (o.dspark_gpu >= 0 && !o.dspark) {
+            err = "--dspark-gpu " + std::to_string(o.dspark_gpu) + " needs the drafter loaded (--dspark on, or drop --dspark off/none)";
+            return false;
+        }
+        if (o.dspark_gpu >= 0 && o.dspark) {
+            if (o.dspark_gpu >= ndev) {
+                err = "--dspark-gpu " + std::to_string(o.dspark_gpu) + ": this process sees " + std::to_string(ndev) + " CUDA device(s)";
+                return false;
+            }
+            for (int id : ids)
+                if (id == o.dspark_gpu) {
+                    err = "--dspark-gpu " + std::to_string(o.dspark_gpu) + ": that card already carries the model's own layers (--gpus)";
+                    return false;
+                }
+            for (int id : peer_ids)
+                if (id == o.dspark_gpu) {
+                    err = "--dspark-gpu " + std::to_string(o.dspark_gpu) + ": that card is a peer tier's expert card (--gpu-mode peer)";
+                    return false;
+                }
+            ids.push_back(o.dspark_gpu);
+            dspark_dev = (int) ids.size() - 1;
+        }
         devs.resize(ids.size());
         if (prof_on) prof_pool.resize((size_t) ndev);
         for (size_t i = 0; i < ids.size(); ++i) {
@@ -3076,8 +3102,9 @@ struct Model::Impl {
 #if defined(STRATA_METAL)
         if (std::getenv("DS4_NO_CHUNKS") == nullptr) prompt_par = true;   // the chunked prompt path on one device, the decode steps stay on the host-routed path
 #endif
-        const bool tp_all = tp > 1 && tp == (int) devs.size();
-        for (size_t i = 0; i < devs.size();) {
+        const size_t n_main_devs = dspark_dev >= 0 ? devs.size() - 1 : devs.size();
+        const bool tp_all = tp > 1 && tp == (int) n_main_devs;
+        for (size_t i = 0; i < n_main_devs;) {
             Group G;
             G.mem.push_back((int) i);
             size_t j = i + 1;
@@ -3091,6 +3118,13 @@ struct Model::Impl {
                 }
             } else groups.push_back(G);
             i = j;
+        }
+        // --dspark-gpu: the drafter's card is a group of its own, after the model's groups - the split and the
+        // budgets treat it like any other group, only no trunk layer ever lands in it
+        if (dspark_dev >= 0) {
+            Group dg;
+            dg.mem.push_back(dspark_dev);
+            groups.push_back(dg);
         }
         for (size_t gi = 0; gi < groups.size(); ++gi)
             for (size_t m = 0; m < groups[gi].mem.size(); ++m) {
@@ -3113,10 +3147,11 @@ struct Model::Impl {
                     continue;
                 (n.find(".ffn.experts.") != std::string::npos ? exp_b : other_b) += (double) kt.second.bytes;
             }
-            for (const Dev& d : devs)
-                room += std::max(0.0, (double) d.free0 - (double) ((size_t) o.reserve_mib << 20) -
-                                          (prompt_par ? 1.5 : 0.4) * (1 << 30)) *
-                        o.vram_experts;
+            for (size_t di = 0; di < devs.size(); ++di)
+                if ((int) di != dspark_dev)   // (the drafter's own card holds no trunk experts)
+                    room += std::max(0.0, (double) devs[di].free0 - (double) ((size_t) o.reserve_mib << 20) -
+                                              (prompt_par ? 1.5 : 0.4) * (1 << 30)) *
+                            o.vram_experts;
             file_experts = exp_b - std::max(0.0, room - other_b) + (double) kRamMargin > (double) ram_avail();
         }
         // The default prompt chunk, one rule (ds4_experts_rule.hpp: prefill_chunk_default).  Measured: the chunked pass streams the experts the GPUs
@@ -3128,7 +3163,8 @@ struct Model::Impl {
         const bool multi_tp = rdna4() && !own_default && !o.threads && devs.size() >= 2;   // (the 4-card default-tp run the 1024 chunk was also measured on; an explicit --prefill-chunk below wins over the rule)
         const bool gguf_copy = pk.gguf && (o.mmap_experts == 0 || (store_gb() <= 0.0 && auto_copy_all));
         uint64_t vmin_bytes = ~0ull;
-        for (const Dev& dv : devs) vmin_bytes = std::min<uint64_t>(vmin_bytes, dev_usable_vram(dv));
+        for (size_t di = 0; di < devs.size(); ++di)
+            if ((int) di != dspark_dev) vmin_bytes = std::min<uint64_t>(vmin_bytes, dev_usable_vram(devs[di]));
         if (devs.empty()) vmin_bytes = 0;
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
         const bool hip_build = true;
@@ -3191,7 +3227,7 @@ struct Model::Impl {
         if (o.vision_only) return true;
 
         // layers: roles and the sources they read
-        if (o.dspark_auto && o.dspark && g.n_mtp > 0) {   // (see Options::dspark_auto)
+        if (o.dspark_auto && o.dspark && g.n_mtp > 0 && o.dspark_gpu < 0) {   // (see Options::dspark_auto; --dspark-gpu says it outright)
             double exp_b = 0, room_b = 0;
             for (const auto& kt : pk.t)
                 if (kt.first.rfind("layers.", 0) == 0 && kt.first.find(".ffn.experts.") != std::string::npos) exp_b += (double) kt.second.bytes;
@@ -3316,28 +3352,30 @@ struct Model::Impl {
         const size_t per_dev_fixed = (size_t) o.reserve_mib << 20;
         const size_t kv_per_src_dev = 0;   // counted after the split
         (void) kv_per_src_dev;
+        const int n_main_groups = (int) groups.size() - (dspark_dev >= 0 ? 1 : 0);
         std::vector<double> avail(groups.size(), 0.0);
         double avail_sum = 0;
-        for (size_t gi = 0; gi < groups.size(); ++gi) {
+        for (size_t gi = 0; gi < (size_t) n_main_groups; ++gi) {
             for (int m : groups[gi].mem)
                 avail[gi] += std::max(0.0, (double) devs[(size_t) m].free0 - (double) per_dev_fixed - 400.0 * (1 << 20));
             avail_sum += avail[gi];
         }
         double need_sum = (double) head_b;
-        for (const Layer& l : L) need_sum += (double) l.dense_bytes + (double) l.blob * l.n_exp;
+        for (const Layer& l : L)
+            if (!(dspark_dev >= 0 && l.mtp)) need_sum += (double) l.dense_bytes + (double) l.blob * l.n_exp;
         {
             // contiguous layer ranges, each group's share of the total by its free memory
             size_t d = 0;
             double cum = 0, target = avail[0] / avail_sum * need_sum;
             std::vector<Layer*> order;   // the drafter's blocks first (the first GPU), then the trunk's layers
             for (Layer& l : L)
-                if (l.mtp) order.push_back(&l);
+                if (l.mtp && dspark_dev < 0) order.push_back(&l);
             for (Layer& l : L)
                 if (!l.mtp) order.push_back(&l);
             for (Layer* lp : order) {
                 Layer& l = *lp;
                 const double lb = (double) l.dense_bytes + (double) l.blob * l.n_exp;
-                if (cum + lb / 2 > target && d + 1 < groups.size()) {
+                if (cum + lb / 2 > target && d + 1 < n_main_groups) {
                     ++d;
                     target += avail[d] / avail_sum * need_sum;
                 }
@@ -3347,8 +3385,8 @@ struct Model::Impl {
             // with the chunked prompt path: the contiguous split that streams the least into its busiest member (its
             // VRAM short of its layers' experts, per member) - a chunk's groups run as a pipeline, its slowest stage
             // sets the pace; a token's decode passes every layer either way, the experts in VRAM the same in all
-            if (chunk > 0 && groups.size() > 1 && groups.size() <= 6 && std::getenv("DS4_SPLIT") == nullptr) {
-                const int G = (int) groups.size(), NL = g.nl;
+            if (chunk > 0 && n_main_groups > 1 && n_main_groups <= 6 && std::getenv("DS4_SPLIT") == nullptr) {
+                const int G = n_main_groups, NL = g.nl;
                 std::vector<double> cap(groups.size());
                 for (int gi = 0; gi < G; ++gi) {
                     const int nm = (int) groups[(size_t) gi].mem.size();
@@ -3359,7 +3397,7 @@ struct Model::Impl {
                     cap[(size_t) gi] = mn * nm;
                 }
                 for (const Layer& l : L)
-                    if (l.mtp) cap[0] -= (double) l.dense_bytes + (double) l.blob * l.n_exp;
+                    if (l.mtp && dspark_dev < 0) cap[0] -= (double) l.dense_bytes + (double) l.blob * l.n_exp;
                 cap[(size_t) G - 1] -= (double) head_b;
                 std::vector<double> pe(NL + 1, 0.0), pd(NL + 1, 0.0);   // prefix sums: experts, dense
                 for (int il = 0; il < NL; ++il) {
@@ -3400,16 +3438,23 @@ struct Model::Impl {
                     if (*q == ',') ++q;
                 }
                 int il = 0;
-                for (size_t gi = 0; gi < n.size() && gi < groups.size(); ++gi)
+                for (size_t gi = 0; gi < n.size() && gi < (size_t) n_main_groups; ++gi)
                     for (int j = 0; j < n[gi] && il < g.nl; ++j) L[(size_t) il++].grp = (int) gi;
-                for (; il < g.nl; ++il) L[(size_t) il].grp = (int) groups.size() - 1;
+                for (; il < g.nl; ++il) L[(size_t) il].grp = n_main_groups - 1;
             }
+            // --dspark-gpu: the drafter's blocks out of the trunk's split, on their own card's group
+            if (dspark_dev >= 0)
+                for (Layer& l : L)
+                    if (l.mtp) l.grp = n_main_groups;
             for (Layer& l : L) {
                 l.dev = groups[(size_t) l.grp].mem[0];
                 l.nm = l.mtp ? 1 : (int) groups[(size_t) l.grp].mem.size();   // (the drafter's blocks: on the lead alone)
             }
             head_dev = L[(size_t) g.nl - 1].dev;
             d_dev = g.n_mtp > 0 ? L[(size_t) g.nl].dev : 0;
+            if (dspark_dev >= 0)
+                std::fprintf(stderr, "ds4: the DSpark drafter (%d block%s) runs on CUDA%d (--dspark-gpu), off the trunk's cards\n",
+                             g.n_mtp, g.n_mtp == 1 ? "" : "s", devs[(size_t) dspark_dev].id);
         }
         // the dense weights (attention, the shared experts, the head) always live in VRAM - only the routed experts
         // can go to RAM, the CPU lane or the disk - so a GPU whose free memory cannot hold its layers' dense weights
@@ -4211,8 +4256,10 @@ struct Model::Impl {
                 continue;
             (n.find(".ffn.experts.") != std::string::npos ? exp_b : other_b) += (double) kt.second.bytes;
         }
-        for (const Dev& d : devs)
-            room += std::max(0.0, (double) d.free0 - (double) ((size_t) o.reserve_mib << 20) - 1.5 * (1 << 30)) * o.vram_experts;
+        for (size_t di = 0; di < devs.size(); ++di)
+            if ((int) di != dspark_dev)   // (the drafter's own card holds no trunk experts)
+                room += std::max(0.0, (double) devs[di].free0 - (double) ((size_t) o.reserve_mib << 20) - 1.5 * (1 << 30)) *
+                       o.vram_experts;
         if (exp_out) *exp_out = exp_b;
         if (room_out) *room_out = room;
         if (other_out) *other_out = other_b;
@@ -5886,10 +5933,17 @@ struct Model::Impl {
                 hip_dspark_cpu_exp = !is_uma;
             }
 #endif
-            const bool dspark_cpu_exp = force_cpu || (!force_vram && (hip_dspark_cpu_exp || tight_prof().dspark_cpu_experts || (want > 0.0 && budget < 0.60 * want)));
+            const bool offload_grp = dspark_dev >= 0 && (int) gi == (int) groups.size() - 1;
+            bool dspark_cpu_exp;
+            if (offload_grp)   // (the drafter's own card: its experts in VRAM whenever the card holds them)
+                dspark_cpu_exp = want_mtp > 0.0 && (budget < want_mtp || force_cpu);
+            else
+                dspark_cpu_exp = force_cpu || (!force_vram && (hip_dspark_cpu_exp || tight_prof().dspark_cpu_experts ||
+                                                               (want > 0.0 && budget < 0.60 * want)));
             if (dspark_cpu_exp && want_mtp > 0.0) {
-                std::fprintf(stderr, "ds4: DSpark experts (%.2f GB) kept on CPU/RAM so main trunk keeps 100%% of VRAM (%.2f GB; DS4_DSPARK_VRAM=1 forces VRAM)\n",
-                             want_mtp / 1e9, budget / 1e9);
+                std::fprintf(stderr, "ds4: DSpark experts (%.2f GB) kept on CPU/RAM%s (%.2f GB%s; DS4_DSPARK_VRAM=1 forces VRAM)\n",
+                             want_mtp / 1e9, offload_grp ? " on the drafter's card" : " so main trunk keeps 100% of VRAM",
+                             budget / 1e9, offload_grp ? " free there" : "");
             }
             const TightVramProfile tp_mtp = tight_prof();
             double budget_t = budget;
@@ -15820,6 +15874,10 @@ struct Model::Impl {
                 if (ch == '\n' || ch == '\r') ch = ' ';
             v.push_back("NOTE images: OFF - the model's vision tower did not load (" + why + ")");
             v.push_back("INFO vision=off");
+        }
+        if (dspark_dev >= 0) {   // (--dspark-gpu: where the drafter runs, for the Monitor)
+            std::snprintf(b, sizeof b, "INFO dspark_gpu=%d dspark_blocks=%d", devs[(size_t) dspark_dev].id, g.n_mtp);
+            v.push_back(b);
         }
         return v;
     }
