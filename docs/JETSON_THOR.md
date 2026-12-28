@@ -5,6 +5,15 @@ the Spark's GB10 is `sm_121`, the Thor is `sm_110` (compute capability 11.0) - a
 code, so an `sm_121`-only binary cannot run on it. One `linux-aarch64` CUDA engine package carries
 machine code for both: `sm_121` + `sm_110` cubins plus `compute_110` PTX.
 
+**Before the install below, know what it does and does not buy you.** This is the packaging half of Thor
+support: the binary that lands on the machine carries `sm_110` machine code and stops the installer from
+refusing the driver a Thor reports. A Thor still does not serve out of the box with this alone, because two
+more pieces live in other pull requests: the provider table has to answer `tuning_for(110)` instead of
+returning `unsupported` (otherwise the engine stops at `CUDA provider configuration unavailable` - #10933,
+by @cliz5219), and Terminal has to recognise `sm_110` as supported hardware rather than fall back to CPU
+(#10947, by @irjie). Those two are this machine's remaining path to "download and run"; everything below
+assumes the engine's own CUDA path, which is what this change unblocks.
+
 ## Install
 
 ```sh

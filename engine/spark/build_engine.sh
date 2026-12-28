@@ -115,9 +115,12 @@ if [ "${BUILD_VISION:-1}" = 1 ]; then
   # The reader moved from tools/vision to terminal/tools/vision in the 0.2.16 layout move. A
   # $vision_dir left behind by an older checkout carries a cache naming the old source, and cmake
   # stops with "does not match the source used to generate cache" - which names no path the operator
-  # can guess at. Start that directory over instead of failing the whole engine package.
+  # can guess at. Start that directory over instead of failing the whole engine package.  -F because $repo is
+  # a path and not a pattern: with a checkout under a name carrying regex metacharacters (~/Strata[thor] for
+  # instance) the pattern below never matches the cache the directory really has, and this would delete a good
+  # vision build on every single run.
   if [ -f "$vision_dir/CMakeCache.txt" ] &&
-     ! grep -qx "CMAKE_HOME_DIRECTORY:INTERNAL=$repo/terminal/tools/vision" "$vision_dir/CMakeCache.txt"; then
+     ! grep -qxF "CMAKE_HOME_DIRECTORY:INTERNAL=$repo/terminal/tools/vision" "$vision_dir/CMakeCache.txt"; then
     echo "build_engine.sh: $vision_dir holds a cache for a different source (the reader lives in terminal/tools/vision now); starting it over" >&2
     rm -rf "$vision_dir"
   fi
