@@ -187,6 +187,77 @@ inline double dist_prob_of(const SparseDist& dist, int32_t tok) {
     return 0.0;
 }
 
+// A8: Exact penalty-table builder for GPU top-K & GPU DFly2.1 prob dev_chain.
+// Returns count of unique penalized token IDs in [0..max_n], or -1 if unique count exceeds max_n.
+inline int build_penalty_table(const SampleOpts& s, const std::vector<int32_t>& hist, int max_n, int32_t* out_ids, int32_t* out_cnt) {
+    if (!s.penalties() || s.last_n <= 0 || hist.empty()) return 0;
+    const size_t from = hist.size() > (size_t)s.last_n ? hist.size() - (size_t)s.last_n : 0;
+    int n = 0;
+    for (size_t i = from; i < hist.size(); ++i) {
+        const int32_t id = hist[i];
+        int found = -1;
+        for (int j = 0; j < n; ++j) {
+            if (out_ids[j] == id) { found = j; break; }
+        }
+        if (found >= 0) {
+            out_cnt[found] += 1;
+        } else {
+            if (n >= max_n) return -1;
+            out_ids[n] = id;
+            out_cnt[n] = 1;
+            ++n;
+        }
+    }
+    return n;
+}
+
+// A8: Exact normalized distribution from GPU-extracted sorted Top-K (ids[0..K-1], vals[0..K-1]).
+// Bit-identical to compute_dist_full (penalties were already applied on GPU in k_sample_topk_rows).
+inline void compute_dist_from_topk(const int32_t* ids, const float* vals, int K, const SampleOpts& s, SparseDist& out) {
+    out.clear();
+    const int ntop = std::min(std::max(1, K), 64);
+    if (ntop <= 0) return;
+    if (s.greedy()) {
+        out.push_back({ids[0], 1.0});
+        return;
+    }
+    double p[64];
+    const double mx = (double)vals[0];
+    double sum = 0.0;
+    for (int i = 0; i < ntop; ++i) {
+        p[i] = std::exp(((double)vals[i] - mx) / (double)s.temperature);
+        sum += p[i];
+    }
+    if (!(sum > 0.0)) {
+        out.push_back({ids[0], 1.0});
+        return;
+    }
+    for (int i = 0; i < ntop; ++i) p[i] /= sum;
+    int keep = ntop;
+    if (s.min_p > 0.f) {
+        const double thr = (double)s.min_p * p[0];
+        keep = 1;
+        while (keep < ntop && p[keep] >= thr) ++keep;
+    }
+    if (s.top_p < 1.f) {
+        double c = 0.0;
+        int k2 = 0;
+        while (k2 < keep) {
+            c += p[k2++];
+            if (c >= (double)s.top_p) break;
+        }
+        keep = std::max(1, k2);
+    }
+    double z = 0.0;
+    for (int i = 0; i < keep; ++i) z += p[i];
+    out.reserve((size_t)keep);
+    if (z > 0.0) {
+        for (int i = 0; i < keep; ++i) out.push_back({ids[i], p[i] / z});
+    } else {
+        out.push_back({ids[0], 1.0});
+    }
+}
+
 constexpr int DFLY_MASK_ID = 120009;
 constexpr int DFLY_KMAX = 7;
 constexpr int DFLY_BMAX = DFLY_KMAX + 1;
@@ -585,6 +656,9 @@ struct DFly2 {
     hipGraphExec_t dg_dev_chain = nullptr;
     int dg_dc_K = -1, dg_dc_N = -1, dg_dc_sam = -1;
     uint64_t dg_dc_kv_gen = ~0ull;
+    hipGraphExec_t dg_dev_chain_prob = nullptr;
+    int dg_dcp_K = -1, dg_dcp_N = -1;
+    uint64_t dg_dcp_kv_gen = ~0ull;
 #endif
     void dg_clear() {
         for (auto& e : dg_cache) if (e.exec) (void)hipGraphExecDestroy(e.exec);
@@ -595,6 +669,8 @@ struct DFly2 {
 #if !HY4_CUDA
         if (dg_dev_chain) { (void)hipGraphExecDestroy(dg_dev_chain); dg_dev_chain = nullptr; }
         dg_dc_K = dg_dc_N = dg_dc_sam = -1;
+        if (dg_dev_chain_prob) { (void)hipGraphExecDestroy(dg_dev_chain_prob); dg_dev_chain_prob = nullptr; }
+        dg_dcp_K = dg_dcp_N = -1;
 #endif
     }
 #endif
@@ -745,7 +821,8 @@ struct DFly2 {
             total_dev += nbytes;
         }
         size_t fr = 0, tot = 0;
-        if (hipMemGetInfo(&fr, &tot) == hipSuccess) {
+        gpu_mem_avail(fr, tot);
+        {
             const size_t min_need = (size_t)total_dev + ((size_t)192 << 20);
             if (fr < min_need) {
                 err = "insufficient free VRAM for DFly2.1 (" + std::to_string(fr / 1048576) + " MiB free, need " + std::to_string(min_need / 1048576) + " MiB)";
@@ -828,7 +905,8 @@ struct DFly2 {
             return false;
         }
         size_t fr = 0, tot = 0;
-        if (hipMemGetInfo(&fr, &tot) == hipSuccess) {
+        gpu_mem_avail(fr, tot);
+        {
             // DFly2 runtime scratch + KV capture lists need ~96 MiB plus safety margin; avoid HCK exit(3) on OOM!
             const size_t min_need = (size_t)192 << 20;
             if (fr < min_need) {
@@ -1479,8 +1557,99 @@ struct DFly2 {
         int N = 0;
 #if !HY4_CUDA
         static const bool dev_chain_env = !getenv("HY4_HIP_V2_DEV_CHAIN") || atoi(getenv("HY4_HIP_V2_DEV_CHAIN")) != 0;
+        int prob_npen = 0;
+        int32_t prob_pen_ids[128] = {};
+        int32_t prob_pen_cnt[128] = {};
+        bool prob_dev_ok = false;
+        if (prob_mode && dev_chain_env && is_v21 && rv > 0 && rv <= 256 && dev_chain.d_state != nullptr && dev_chain.d_args != nullptr && dev_chain.h_args != nullptr && d_slot_scale != nullptr && !r.prof && !r.prof2 && !r.dump && skip == 0 && rng != nullptr) {
+            if (!samp->penalties() || !tok_hist) {
+                prob_npen = 0;
+                prob_dev_ok = true;
+            } else {
+                prob_npen = build_penalty_table(*samp, *tok_hist, 128, prob_pen_ids, prob_pen_cnt);
+                prob_dev_ok = (prob_npen >= 0);
+            }
+        }
         const bool use_dev_chain = dev_chain_env && !prob_mode && is_v21 && rv > 0 && dev_chain.d_state != nullptr && d_slot_scale != nullptr && !r.prof && !r.prof2 && !r.dump && skip == 0;
-        if (!run_block_backbone(a, xa, K, N, !use_dev_chain)) return false;
+        const bool use_dev_chain_any = use_dev_chain || prob_dev_ok;
+        if (!run_block_backbone(a, xa, K, N, !use_dev_chain_any)) return false;
+        if (prob_dev_ok && N > 0 && N <= 256) {
+            Runner::PS pc(&r, "dfly_dev_chain_prob");
+            const int max_nodes = std::min(K + 1, DFLY_BMAX);
+            hipv2::sam::DevPcalTable ptab{};
+            static constexpr float kMid[6] = {0.1f, 0.3f, 0.5f, 0.7f, 0.85f, 0.95f};
+            for (int b = 0; b < 6; ++b) ptab.pcal[b] = (float)std::clamp(pcal_fn(kMid[b]), 0.02, 0.995);
+            auto& ha = *dev_chain.h_args;
+            ha.xa = xa;
+            ha.pcal = ptab;
+            ha.early_cut = early_cut;
+            ha.enable_tree = enable_tree ? 1 : 0;
+            ha.prob_mode = 1;
+            ha.temperature = samp->temperature;
+            ha.top_p = samp->top_p;
+            ha.top_k = samp->top_k;
+            ha.min_p = samp->min_p;
+            ha.rep = samp->rep;
+            ha.freq = samp->freq;
+            ha.pres = samp->pres;
+            ha.rng_seed = (*rng)();
+            ha.n_pen = prob_npen;
+            for (int i = 0; i < prob_npen; ++i) { ha.pen_ids[i] = prob_pen_ids[i]; ha.pen_cnt[i] = prob_pen_cnt[i]; }
+            HCK(hipMemcpyAsync(dev_chain.d_args, dev_chain.h_args, sizeof(hipv2::sam::DevChainArgs), hipMemcpyHostToDevice, st));
+#if HY4_HAS_GRAPHS
+            if (r.cuda_graph_on && !r.prof && !r.prof2 && !r.dump) {
+                if (!dg_dev_chain_prob || dg_dcp_K != K || dg_dcp_N != N || dg_dcp_kv_gen != r.kv_gen) {
+                    if (dg_dev_chain_prob) { (void)hipGraphExecDestroy(dg_dev_chain_prob); dg_dev_chain_prob = nullptr; }
+                    hipGraph_t gr = nullptr;
+                    HCK(hipStreamBeginCapture(st, hipStreamCaptureModeThreadLocal));
+                    dev_chain.begin_tree_d(st);
+                    for (int step = 0; step < K; ++step) {
+                        emit_slot_dev(N);
+                        dev_chain.step_tree_prob_d(st, d_cand, d_cscore, N, K, max_nodes);
+                    }
+                    dev_chain.finalize_tree(st, nullptr, 999, max_nodes);
+                    HCK(hipStreamEndCapture(st, &gr));
+                    HCK(hipGraphInstantiate(&dg_dev_chain_prob, gr, nullptr, nullptr, 0));
+                    HCK(hipGraphDestroy(gr));
+                    dg_dcp_K = K; dg_dcp_N = N; dg_dcp_kv_gen = r.kv_gen;
+                }
+                hipv2::hip_v2_stats().dfly_dev_chain_steps.fetch_add((uint64_t)K, std::memory_order_relaxed);
+                r.cg_launch(dg_dev_chain_prob, st);
+            } else
+#endif
+            {
+                dev_chain.begin_tree_d(st);
+                for (int step = 0; step < K; ++step) {
+                    emit_slot_dev(N);
+                    dev_chain.step_tree_prob_d(st, d_cand, d_cscore, N, K, max_nodes);
+                }
+                dev_chain.finalize_tree(st, nullptr, 999, max_nodes);
+            }
+            hipv2::hip_v2_stats().dfly_prob_dev_chain.fetch_add(1, std::memory_order_relaxed);
+            if (!dev_chain.fetch_host_prob(st)) return false;
+            const auto& hs = *dev_chain.h_state;
+            tree = TreeSpec{};
+            tree.M = std::max(1, std::min(hs.M, max_nodes));
+            if (node_qdist) { node_qdist->clear(); node_qdist->resize((size_t)tree.M); }
+            for (int i = 0; i < tree.M; ++i) {
+                tree.tok[i] = hs.tok[i];
+                tree.parent[i] = hs.parent[i];
+                tree.depth[i] = hs.depth[i];
+                node_conf[i] = hs.node_conf[i];
+                node_reach[i] = hs.node_reach[i];
+                for (int dd = 0; dd < 8; ++dd) tree.anc[i][dd] = hs.anc[i][dd];
+                if (node_qdist && i > 0) {
+                    const int qn = std::max(0, std::min(hs.qdist_n[i], 64));
+                    auto& qd = (*node_qdist)[(size_t)i];
+                    qd.reserve((size_t)qn);
+                    for (int qi = 0; qi < qn; ++qi) qd.push_back({hs.qdist_id[i][qi], (double)hs.qdist_p[i][qi]});
+                }
+            }
+            n_chain_evals += K;
+            t_draft += now_s() - t0;
+            ++n_draft;
+            return true;
+        }
         if (use_dev_chain && N > 0) {
             Runner::PS pc(&r, "dfly_dev_chain");
             const int max_nodes = std::min(K + 1, DFLY_BMAX);

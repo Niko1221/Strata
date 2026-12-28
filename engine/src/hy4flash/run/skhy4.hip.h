@@ -58,8 +58,9 @@ inline int& lin_dp4a() {
 inline void linear_h(hipStream_t s, int fmt, const void* W, int N, int K, const __half* X, float* Y, int M) {
     if (is_gguf_fmt(fmt) || fmt == FMT_F32) {
 #if !HY4_CUDA
+        static const int wmma128_dense_i8 = getenv("HY4_WMMA128_DENSE_I8") ? atoi(getenv("HY4_WMMA128_DENSE_I8")) : 0;
         if (is_gguf_fmt(fmt) && M >= 32 && hipv2::wmma128::fmt_supports_wmma128(fmt) &&
-            hipv2::wmma128::linear_wmma128_gguf(s, fmt, W, N, K, X, Y, M, /*int8_mode=*/0)) {
+            hipv2::wmma128::linear_wmma128_gguf(s, fmt, W, N, K, X, Y, M, /*int8_mode=*/wmma128_dense_i8)) {
             return;
         }
 #endif

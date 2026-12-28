@@ -627,7 +627,7 @@ struct VisionEncoder {
         if (const char* ec = getenv("HY4_VIT_CPU")) return atoi(ec) != 0;
         const bool is_uma = gpu_is_uma();
         size_t vfr = 0, vtot = 0;
-        if (hipMemGetInfo(&vfr, &vtot) != hipSuccess) (void)hipGetLastError();
+        gpu_mem_avail(vfr, vtot);
         if (!is_uma && vtot > 0 && vtot < ((size_t)22 << 30)) return true;
         if (vfr > 0 && vfr < (size_t)need_bytes + ((size_t)512 << 20)) return true;
         return false;
@@ -720,7 +720,10 @@ struct VisionEncoder {
                 if (!pack_gguf_mmproj_host(path, h_w, err)) return false;
             } else {
                 h_w.resize((size_t)bytes);
-                read_file_parallel(path, vi.sec1_off, vi.sec1_len, h_w.data(), &t_load, "vision(cpu)");
+                if (!read_file_parallel_checked(path, vi.sec1_off, vi.sec1_len, h_w.data(), &t_load, "vision(cpu)", err)) {
+                    h_w.clear();
+                    return false;
+                }
             }
             cpu_mode = true;
             loaded = true;
@@ -737,10 +740,18 @@ struct VisionEncoder {
                 return false;
             }
             const double tu0 = now_s();
-            HCK(hipMemcpy(d_w, packed.data(), (size_t)bytes, hipMemcpyHostToDevice));
+            if (hipMemcpy(d_w, packed.data(), (size_t)bytes, hipMemcpyHostToDevice) != hipSuccess) {
+                (void)hipGetLastError();
+                (void)hipFree(d_w); d_w = nullptr;
+                err = "failed uploading mmproj GGUF weights to GPU";
+                return false;
+            }
             t_load += now_s() - tu0;
         } else {
-            stream_to_device(path, vi.sec1_off, vi.sec1_len, d_w, &t_load, "vision");
+            if (!stream_to_device_checked(path, vi.sec1_off, vi.sec1_len, d_w, &t_load, "vision", err)) {
+                (void)hipFree(d_w); d_w = nullptr;
+                return false;
+            }
         }
 #if HY4_MMA && !HY4_CUDA
         {  // matrix-core kernels on gfx11 (RDNA3 / 3.5) and gfx12 (RDNA4); all other GPUs (RDNA2/RDNA1/MI50/Vega/CDNA) select fdot2 or plain
@@ -775,11 +786,17 @@ struct VisionEncoder {
         loaded = false;
     }
 
+    std::function<void(int done_layers, int total_layers, double elapsed_s)> progress_cb;
+
     // CPU ViT fallback for < 6 GB GPUs or tight VRAM: exact same math (FP16 weights -> FP32 accumulate), copies only final rows to GPU.
     bool encode_cpu(hipStream_t st, const uint8_t* rgb, int h, int w, float* rows_out, std::string& err) {
+        const double t_cpu0 = now_s();
         const VitCfg& c = vi.c;
         const int P = c.patch, D = c.hidden, NH = c.heads, HD = D / NH, FF = c.ffn, OD = c.out_hidden;
         const int gh = h / P, gw = w / P, N = gh * gw, oh = gh / 2, ow = gw / 2, M2 = oh * ow;
+        fprintf(stderr, "[vision-cpu] encoding %dx%d (%d patches, %d layers)...\n", w, h, N, c.layers);
+        fflush(stderr);
+        if (progress_cb) progress_cb(0, c.layers, 0.0);
         const int nt = std::max(1, std::min(16, (int)std::thread::hardware_concurrency()));
         auto par_rows = [&](int total_rows, auto&& fn) {
             if (nt <= 1 || total_rows < 8) { fn(0, total_rows); return; }
@@ -902,6 +919,12 @@ struct VisionEncoder {
             ln_cpu(x.data(), cwf(p + "post_attention_layernorm.weight"), cwf(p + "post_attention_layernorm.bias"), hbuf.data());
             gemm_cpu(hbuf.data(), cwh(p + "mlp.dense_h_to_4h.weight"), cwf(p + "mlp.dense_h_to_4h.bias"), ff.data(), N, FF, D, gelu_tanh_ffn ? 2 : 3);
             gemm_cpu(ff.data(), cwh(p + "mlp.dense_4h_to_h.weight"), cwf(p + "mlp.dense_4h_to_h.bias"), x.data(), N, D, FF, 1);
+            if (((il + 1) % 3) == 0 || il + 1 == c.layers) {
+                const double el = now_s() - t_cpu0;
+                fprintf(stderr, "[vision-cpu] layer %d/%d (%.1f s)\n", il + 1, c.layers, el);
+                fflush(stderr);
+                if (progress_cb) progress_cb(il + 1, c.layers, el);
+            }
         }
         // Adapter: RMSNorm + 2x2 merge -> proj.0 (GELU erf) -> proj.2 -> rowmap + image_newline
         std::vector<float> A((size_t)M2 * D * 4), mid((size_t)M2 * D * 4), out_cells((size_t)M2 * OD);
@@ -1299,7 +1322,14 @@ struct VisionCtx {
             err = "out of device memory for the vision rope table";
             return false;
         }
-        for (int a = 0; a < 3; ++a) HCK(hipMemcpy(d_tab + (size_t)a * tab_n, pos.p[a].data(), (size_t)tab_n * 4, hipMemcpyHostToDevice));
+        for (int a = 0; a < 3; ++a) {
+            if (hipMemcpy(d_tab + (size_t)a * tab_n, pos.p[a].data(), (size_t)tab_n * 4, hipMemcpyHostToDevice) != hipSuccess) {
+                (void)hipGetLastError();
+                release();
+                err = "failed uploading vision rope table to device";
+                return false;
+            }
+        }
         map_cap = max_chunk;
         if (hipMalloc((void**)&d_map, (size_t)map_cap * 4) != hipSuccess) {
             (void)hipGetLastError();

@@ -529,14 +529,23 @@ struct DevTreeState {
     MlaAttnArgs::TreeDev mla_tree;
     hy4::idx::IdxTree    idx_tree;
 
-    // Step-to-step chain state (read by next emit_slot on device)
+    // A8: Output sparse draft distributions q_c for probabilistic tree nodes (copied back only in prob_mode)
+    int32_t qdist_n[8];
+    int32_t qdist_id[8][64];
+    float   qdist_p[8][64];
+
+    // Step-to-step chain state (read by next emit_slot on device; host does not need to copy below here)
     int32_t cur_node;       // tree node index currently being expanded (0..7)
     int32_t cur_slot;       // DFly slot j (1..K) to evaluate next
     int32_t cur_prev_tok;   // previous token id passed to emit_slot
     float   cur_conf;       // confidence written by emit_slot
     int32_t done;           // 1 = early-exited or M == max_nodes (remaining slots skip work!)
     int32_t n_frontier;
+    uint64_t rng_state;     // deterministic SplitMix64 state for probabilistic GPU draft draws
     DevTreeFrontierItem frontier[16];
+    int32_t f_qdist_n[16];
+    int32_t f_qdist_id[16][64];
+    float   f_qdist_p[16][64];
 };
 
 struct DevPcalTable {
@@ -548,7 +557,29 @@ struct DevChainArgs {
     DevPcalTable pcal;
     float early_cut;
     int32_t enable_tree;
+    // A8: Probabilistic sampling parameters for GPU DFly2.1 dev_chain (temp > 0 / top_p / min_p / penalties)
+    int32_t prob_mode;
+    float   temperature;
+    float   top_p;
+    int32_t top_k;
+    float   min_p;
+    float   rep;
+    float   freq;
+    float   pres;
+    uint64_t rng_seed;
+    int32_t n_pen;
+    int32_t pen_ids[128];
+    int32_t pen_cnt[128];
 };
+
+__device__ __forceinline__ double dev_splitmix_u01(uint64_t& st) {
+    st += 0x9e3779b97f4a7c15ull;
+    uint64_t z = st;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+    z = z ^ (z >> 31);
+    return (double)(z >> 11) * (1.0 / 9007199254740992.0);
+}
 
 __device__ __forceinline__ float dev_pcal_lookup(const DevPcalTable& pt, float cf) {
     int b = 0;
@@ -569,14 +600,17 @@ __global__ void __launch_bounds__(32) k_dfly_dev_tree_init(
     st->depth[0] = 0;
     st->node_conf[0] = 1.0f;
     st->node_reach[0] = 1.0f;
-    for (int i = 0; i < 8; ++i)
+    for (int i = 0; i < 8; ++i) {
+        st->qdist_n[i] = 0;
         for (int d = 0; d < 8; ++d) st->anc[i][d] = 0;
+    }
     st->cur_node = 0;
     st->cur_slot = 1;
     st->cur_prev_tok = xa;
     st->cur_conf = 1.0f;
     st->done = 0;
     st->n_frontier = 0;
+    st->rng_state = 0x57A7A123456789ABull;
 }
 
 __global__ void __launch_bounds__(32) k_dfly_dev_tree_init_d(
@@ -589,14 +623,230 @@ __global__ void __launch_bounds__(32) k_dfly_dev_tree_init_d(
     st->depth[0] = 0;
     st->node_conf[0] = 1.0f;
     st->node_reach[0] = 1.0f;
-    for (int i = 0; i < 8; ++i)
+    for (int i = 0; i < 8; ++i) {
+        st->qdist_n[i] = 0;
         for (int d = 0; d < 8; ++d) st->anc[i][d] = 0;
+    }
     st->cur_node = 0;
     st->cur_slot = 1;
     st->cur_prev_tok = xa;
     st->cur_conf = 1.0f;
     st->done = 0;
     st->n_frontier = 0;
+    st->rng_state = args->rng_seed ? args->rng_seed : 0x57A7A123456789ABull;
+}
+
+// A8: Single-CTA GPU probabilistic DFly2.1 step (N <= 256 candidates in LDS, 0 per-slot WDDM host syncs!).
+// Exact SpecInfer tree expansion: applies history + tree-branch penalties, exact FP64 softmax/min_p/top_p over
+// top-K (<=64), draws primary child y1 + optional without-replacement sibling y2, exports sparse qdist[<=64]!
+__global__ void __launch_bounds__(256) k_dfly_dev_prob_step(
+    DevTreeState* __restrict__ st,
+    const int32_t* __restrict__ d_cand_all,
+    const float* __restrict__ d_cscore,
+    int N, int K, int max_nodes,
+    const DevChainArgs* __restrict__ d_args) {
+    if (st->done != 0) return;
+    const int tid = (int)threadIdx.x;
+    const int d_next = st->cur_slot;
+    if (d_next < 1 || d_next > K || N <= 0 || N > 256) {
+        if (tid == 0) st->done = 1;
+        return;
+    }
+
+    __shared__ float   s_sc[256];
+    __shared__ int32_t s_id[256];
+    __shared__ float   s_p[64];
+    const int32_t* cids = d_cand_all + (size_t)(d_next - 1) * (size_t)N;
+    const bool has_pen = (d_args->rep != 1.0f || d_args->freq != 0.0f || d_args->pres != 0.0f);
+    const int u = st->cur_node;
+
+    if (tid < N) {
+        const int32_t id = cids[tid];
+        float sc = d_cscore[tid];
+        if (!isfinite(sc)) sc = -3.0e38f;
+        if (has_pen) {
+            int cnt = 0;
+            const int np = min(max(d_args->n_pen, 0), 128);
+            for (int j = 0; j < np; ++j) {
+                if (d_args->pen_ids[j] == id) { cnt += d_args->pen_cnt[j]; break; }
+            }
+            for (int cur = u; cur > 0; cur = (int)st->parent[cur]) {
+                if (st->tok[cur] == id) ++cnt;
+            }
+            if (cnt > 0) {
+                if (d_args->rep != 1.0f) sc = sc > 0.0f ? (sc / d_args->rep) : (sc * d_args->rep);
+                sc -= (float)cnt * d_args->freq + (d_args->pres != 0.0f ? d_args->pres : 0.0f);
+            }
+        }
+        s_sc[tid] = sc;
+        s_id[tid] = id;
+    } else {
+        s_sc[tid] = -3.4e38f;
+        s_id[tid] = 0x7fffffff;
+    }
+    __syncthreads();
+
+    // 256-thread parallel bitonic sort descending by (sc, -id) in LDS (~1 us instead of serial O(K*N)!)
+    for (int k = 2; k <= 256; k <<= 1) {
+        const bool desc = ((tid & k) == 0);
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            const int ixj = tid ^ j;
+            if (ixj > tid) {
+                const float sa = s_sc[tid], sb = s_sc[ixj];
+                const int32_t ia = s_id[tid], ib = s_id[ixj];
+                const bool a_gt_b = (sa > sb) || (sa == sb && ia < ib);
+                if (desc ? !a_gt_b : a_gt_b) {
+                    s_sc[tid] = sb; s_id[tid] = ib;
+                    s_sc[ixj] = sa; s_id[ixj] = ia;
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    const int ks = min(min(max(1, d_args->top_k), 64), N);
+    if (tid < ks) {
+        if (d_args->temperature <= 0.0f) {
+            s_p[tid] = (tid == 0) ? 1.0f : 0.0f;
+        } else {
+            s_p[tid] = expf((s_sc[tid] - s_sc[0]) / d_args->temperature);
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        float p[64];
+        int keep = ks;
+        if (d_args->temperature <= 0.0f) {
+            keep = 1;
+            p[0] = 1.0f;
+        } else {
+            float sum = 0.0f;
+            for (int i = 0; i < ks; ++i) { p[i] = s_p[i]; sum += p[i]; }
+            if (!(sum > 0.0f)) {
+                keep = 1;
+                p[0] = 1.0f;
+            } else {
+                const float inv_s = 1.0f / sum;
+                for (int i = 0; i < ks; ++i) p[i] *= inv_s;
+                if (d_args->min_p > 0.0f) {
+                    const float thr = d_args->min_p * p[0];
+                    keep = 1;
+                    while (keep < ks && p[keep] >= thr) ++keep;
+                }
+                if (d_args->top_p < 1.0f) {
+                    float c = 0.0f;
+                    int k2 = 0;
+                    while (k2 < keep) {
+                        c += p[k2++];
+                        if (c >= d_args->top_p) break;
+                    }
+                    keep = max(1, k2);
+                }
+                float z = 0.0f;
+                for (int i = 0; i < keep; ++i) z += p[i];
+                if (z > 0.0f) {
+                    const float inv_z = 1.0f / z;
+                    for (int i = 0; i < keep; ++i) p[i] *= inv_z;
+                } else {
+                    keep = 1;
+                    p[0] = 1.0f;
+                }
+            }
+        }
+
+        auto draw_from = [&](const int32_t* ids, const float* probs, int n_p) -> int32_t {
+            const float r = (float)dev_splitmix_u01(st->rng_state);
+            float c = 0.0f;
+            for (int i = 0; i < n_p; ++i) {
+                c += probs[i];
+                if (r <= c) return ids[i];
+            }
+            return ids[n_p - 1];
+        };
+
+        const float cf = st->cur_conf;
+        const float p_acc = dev_pcal_lookup(d_args->pcal, cf);
+        const float r_u = st->node_reach[u];
+        const int32_t y1 = draw_from(s_id, p, keep);
+
+        if (st->n_frontier < 16) {
+            const int fi = st->n_frontier++;
+            st->frontier[fi] = {u, d_next, y1, cf, r_u * p_acc, 0};
+            st->f_qdist_n[fi] = keep;
+            for (int i = 0; i < keep; ++i) {
+                st->f_qdist_id[fi][i] = s_id[i];
+                st->f_qdist_p[fi][i] = p[i];
+            }
+        }
+
+        if (d_args->enable_tree && keep >= 2 && st->n_frontier < 16) {
+            float z2 = 0.0f;
+            int32_t id2[64];
+            float p2a[64];
+            int k2 = 0;
+            for (int i = 0; i < keep; ++i) {
+                if (s_id[i] != y1) {
+                    id2[k2] = s_id[i];
+                    p2a[k2] = p[i];
+                    z2 += p[i];
+                    ++k2;
+                }
+            }
+            if (z2 > 0.08f && k2 > 0) {
+                const float inv_z2 = 1.0f / z2;
+                for (int i = 0; i < k2; ++i) p2a[i] *= inv_z2;
+                const int32_t y2 = draw_from(id2, p2a, k2);
+                const float p2 = fminf(1.0f - p_acc, z2 * 0.75f);
+                if (p2 > 0.05f) {
+                    const int fi = st->n_frontier++;
+                    st->frontier[fi] = {u, d_next, y2, fminf(fmaxf(p2, 0.01f), 0.95f), r_u * p2, 0};
+                    st->f_qdist_n[fi] = k2;
+                    for (int i = 0; i < k2; ++i) {
+                        st->f_qdist_id[fi][i] = id2[i];
+                        st->f_qdist_p[fi][i] = p2a[i];
+                    }
+                }
+            }
+        }
+
+        const float early_cut = d_args->early_cut;
+        while (st->M < max_nodes) {
+            int best = -1;
+            float best_r = -1.0f;
+            for (int f = 0; f < st->n_frontier; ++f) {
+                if (!st->frontier[f].used && st->frontier[f].reach > best_r) {
+                    best_r = st->frontier[f].reach;
+                    best = f;
+                }
+            }
+            if (best < 0 || (early_cut > 0.0f && st->M > 1 && best_r < early_cut)) {
+                st->done = 1;
+                return;
+            }
+            st->frontier[best].used = 1;
+            const DevTreeFrontierItem pick = st->frontier[best];
+            const int idx = st->M++;
+            st->tok[idx] = pick.tok;
+            st->parent[idx] = (int8_t)pick.parent;
+            st->depth[idx] = (uint8_t)pick.depth;
+            st->node_conf[idx] = pick.conf;
+            st->node_reach[idx] = pick.reach;
+            const int qn = st->f_qdist_n[best];
+            st->qdist_n[idx] = qn;
+            for (int i = 0; i < qn; ++i) {
+                st->qdist_id[idx][i] = st->f_qdist_id[best][i];
+                st->qdist_p[idx][i] = st->f_qdist_p[best][i];
+            }
+            if (st->M < max_nodes && pick.depth < K && (early_cut <= 0.0f || pick.reach >= early_cut)) {
+                st->cur_node = idx;
+                st->cur_slot = pick.depth + 1;
+                st->cur_prev_tok = pick.tok;
+                return;
+            }
+        }
+        st->done = 1;
+    }
 }
 
 // Single-CTA GPU step executed immediately after emit_slot fills d_cscore[0..N-1] and st->cur_conf.
@@ -830,6 +1080,13 @@ struct Hy4DflyDevChain {
                            d_state, d_cand_all, d_cscore, N, K, max_nodes, dummy, 0.f, 0, (const DevChainArgs*)d_args);
     }
 
+    void step_tree_prob_d(hipStream_t s, const int32_t* d_cand_all, const float* d_cscore,
+                          int N, int K, int max_nodes) {
+        hip_v2_stats().dfly_dev_chain_steps.fetch_add(1, std::memory_order_relaxed);
+        hipLaunchKernelGGL(k_dfly_dev_prob_step, dim3(1), dim3(256), 0, s,
+                           d_state, d_cand_all, d_cscore, N, K, max_nodes, (const DevChainArgs*)d_args);
+    }
+
     void finalize_tree(hipStream_t s, const Hy4SamResult* d_sam_res = nullptr, int min_sam_match = 4, int max_nodes = 8) {
         hipLaunchKernelGGL(k_dfly_dev_tree_finalize, dim3(1), dim3(32), 0, s, d_state, d_sam_res, min_sam_match, max_nodes);
     }
@@ -841,7 +1098,12 @@ struct Hy4DflyDevChain {
     const hy4::idx::IdxTree*    dev_idx_tree_ptr() const { return &d_state->idx_tree; }
 
     bool fetch_host(hipStream_t s) {
-        if (hipMemcpyAsync(h_state, d_state, sizeof(DevTreeState), hipMemcpyDeviceToHost, s) != hipSuccess) return false;
+        if (hipMemcpyAsync(h_state, d_state, offsetof(DevTreeState, qdist_n), hipMemcpyDeviceToHost, s) != hipSuccess) return false;
+        return hipStreamSynchronize(s) == hipSuccess;
+    }
+
+    bool fetch_host_prob(hipStream_t s) {
+        if (hipMemcpyAsync(h_state, d_state, offsetof(DevTreeState, cur_node), hipMemcpyDeviceToHost, s) != hipSuccess) return false;
         return hipStreamSynchronize(s) == hipSuccess;
     }
 };

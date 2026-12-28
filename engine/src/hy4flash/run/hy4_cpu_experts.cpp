@@ -1525,7 +1525,7 @@ struct CpuExperts::Impl {
     Job job;
     SpinBarrier bar;
     std::unique_ptr<TScratch[]> ts;
-    int spin_us = 300;
+    int spin_us = 20000;  // A6: keep pool threads warm between MoE layers (41x/tok), then sleep cleanly on cv_work.wait once idle
     // ---- scratch (grown in submit, never while a job runs)
     ABuf<BlockQ8_1_G64> tokq, h2q;  // library path: [Tc][24], [P][24]
     ABuf<ActRow> tokA, h2A;         // fast path:    [Tc],     [P]

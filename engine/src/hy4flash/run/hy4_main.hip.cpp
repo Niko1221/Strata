@@ -399,6 +399,12 @@ static int run_dump_dfly_batch(Runner& r, const std::string& manifest_path, cons
 
 int main(int argc, char** argv) {
 #if defined(__linux__) && !HY4_CUDA
+    // A10: Match Qwen engine Linux AMD stability default (prevents RDNA2/MI50 SDMA faults on small pinned H2D copies).
+    // Must be set before any HIP runtime initialization.
+    if (!getenv("GPU_PINNED_MIN_XFER_SIZE")) {
+        const char* xfer = getenv("STRATA_PIN_XFER");
+        hy4_setenv("GPU_PINNED_MIN_XFER_SIZE", (xfer && xfer[0] != '\0') ? xfer : "1000000", 0);
+    }
     // Must run before any worker thread is created: hipHostRegister on Linux HIP creates KFD userptr mappings that
     // kernel.numa_balancing=1 otherwise invalidates, stalling AMD GPU queues for 77-236 s (numa_balancing.hpp).
     if (const std::string nb = strata::platform::numa_balancing::keep_scanner_off(); !nb.empty()) {
@@ -414,7 +420,8 @@ int main(int argc, char** argv) {
     VisionMode vision_mode = VisionMode::Auto;
     std::vector<std::string> image_files;
     std::string info_file;
-    int64_t image_max_pixels = 4194304;
+    int64_t image_max_pixels = 1048576;
+    bool image_max_pixels_explicit = false;
     bool load_only = false, dump = false, save_logits = false, all_logits = false, no_engram = false, no_index = false, prof = false, prof2 = false;
     int gen = 0, max_ctx = 0, chunk = 0 /* 0: auto from the card */, index_topk = 2048;
     bool serve = false, session_reuse = false;
@@ -435,7 +442,9 @@ int main(int argc, char** argv) {
     SampleOpts cli_samp;
     int tail_skip_arg = 0;  // opt-in only (0 = OFF by default)
     int kv_resident_arg = -1;  // --kv-resident <cells>: -1=auto, 0=off, >0=hot VRAM window cells
-    std::string expert_mask_path;  // opt-in --expert-mask <path>
+    std::string expert_mask_path;          // opt-in --expert-mask <path>
+    std::string expert_profile_path;       // A13: --expert-profile <path>
+    std::string save_expert_profile_path;  // A13: --save-expert-profile <path>
     float route_prior_arg = 0.0f;  // opt-in --route-prior <lambda> / STRATA_ROUTE_PRIOR (default 0.0f = OFF)
     if (const char* rpe = getenv("STRATA_ROUTE_PRIOR")) {
         const float v = (float)atof(rpe);
@@ -498,6 +507,8 @@ int main(int argc, char** argv) {
         else if (a == "--spec-early") scfg.early_cut = (float)atof(nxt().c_str());
         else if (a == "--tail-skip") tail_skip_arg = atoi(nxt().c_str());
         else if (a == "--expert-mask") expert_mask_path = nxt();
+        else if (a == "--expert-profile") expert_profile_path = nxt();
+        else if (a == "--save-expert-profile") save_expert_profile_path = nxt();
         else if (a == "--route-prior") {
             const float v = (float)atof(nxt().c_str());
             if (v < 0.0f || !std::isfinite(v)) {
@@ -539,7 +550,10 @@ int main(int argc, char** argv) {
         else if (a == "--spec-exact") scfg.exact = atoi(nxt().c_str()) != 0;
         else if (a == "--parity-m") parity_list = nxt();
         else if (a == "--session-reuse") session_reuse = atoi(nxt().c_str()) != 0;
-        else if (a == "--conversation-cache-dir" || a == "--session-cache-dir") cc_dir = nxt();
+        else if (a == "--conversation-cache-dir" || a == "--session-cache-dir") {
+            cc_dir = nxt();
+            if (cc_dir.empty()) cc_dir = "off";  // F8: explicit empty dir disables SSD session cache instead of falling back to default!
+        }
         else if (a == "--conversation-cache-gib" || a == "--session-cache-max-gib") {
             const std::string v = nxt();
             char* end = nullptr;
@@ -595,7 +609,7 @@ int main(int argc, char** argv) {
             }
         }
         else if (a == "--image") image_files.push_back(nxt());  // HY4-VISION (offline runs): a picture file per image-pad token of --tokens, in order (the engine expands each pad)
-        else if (a == "--image-max-pixels") image_max_pixels = atoll(nxt().c_str());
+        else if (a == "--image-max-pixels") { image_max_pixels = atoll(nxt().c_str()); image_max_pixels_explicit = true; }
         else if (a == "--vram-experts-gb" || a == "--expert-vram") {
             const std::string v = nxt();
             vram_experts_gb = atof(v.c_str());
@@ -660,9 +674,14 @@ int main(int argc, char** argv) {
             else if (ke == "fp16" || ke == "f16") hy4_setenv("HY4_KV_Q8", "0", 1);
         }
     }
-    // Canonicalize cross-vendor --draft aliases before serve/CLI dispatch.
-    if (draft == "none") draft = "off";
-    else if (draft == "dfly" || draft == "dfly21") draft = "dfly2.1";
+    // F13 (#7376): Canonicalize cross-vendor --draft aliases (case-insensitive off/none/0/false) before serve/CLI dispatch.
+    {
+        std::string dl = draft;
+        for (char& ch : dl) if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
+        if (dl == "off" || dl == "none" || dl == "0" || dl == "false" || dl == "disabled") draft = "off";
+        else if (dl == "dfly" || dl == "dfly21") draft = "dfly2.1";
+        else draft = dl;
+    }
     if (!info_file.empty()) return print_info(info_file, vision_path, draft_model);
 #ifdef STRATA_HY4_DISTRIBUTED
     if (mpi_experts && (!serve || !gpus_csv.empty() || gpu > 0)) {
@@ -759,6 +778,7 @@ int main(int argc, char** argv) {
         so.vision = vision_path;  // HY4-VISION
         so.vision_mode = vision_mode;
         so.image_max_pixels = image_max_pixels;
+        so.image_max_pixels_explicit = image_max_pixels_explicit;
         so.primary_gpu = primary_gpu;
         so.peer_devs = peer_devs;
         so.vram_experts_gb = vram_experts_gb;
@@ -766,6 +786,8 @@ int main(int argc, char** argv) {
         so.kv_resident = kv_resident_arg;
         so.layer_split = layer_split;
         so.expert_mask_path = expert_mask_path;
+        so.expert_profile_path = expert_profile_path;
+        so.save_expert_profile_path = save_expert_profile_path;
         so.route_prior = route_prior_arg;
 #ifdef STRATA_HY4_DISTRIBUTED
         if (mpi_experts) {
@@ -833,7 +855,7 @@ int main(int argc, char** argv) {
     for (int pd : peer_devs) {
         HCK(hipSetDevice(pd));
         size_t pfr = 0, ptot = 0;
-        HCK(hipMemGetInfo(&pfr, &ptot));
+        gpu_mem_avail(pfr, ptot);
         min_peer_tot = (min_peer_tot == 0) ? ptot : std::min(min_peer_tot, ptot);
     }
     if (!peer_devs.empty()) HCK(hipSetDevice(primary_gpu));
@@ -851,6 +873,8 @@ int main(int argc, char** argv) {
     g.ram_experts_gb_cap = ram_experts_gb;
     g.layer_split_spec = layer_split;
     g.peer_devs = peer_devs;
+    g.expert_profile_path = expert_profile_path;
+    g.save_expert_profile_path = save_expert_profile_path;
     if (!expert_mask_path.empty()) {
         std::string merr;
         if (!g.expert_mask.load_file(expert_mask_path, 41, 512, 16, merr)) {
@@ -941,7 +965,7 @@ int main(int argc, char** argv) {
     {
         int k_feat = 0;
         if (spec_mode) {
-            k_feat = scfg.K > 0 ? scfg.K : (r.hyb ? 3 : ((df.is_v21 && gpu_is_uma()) ? 7 : 5));
+            k_feat = scfg.K > 0 ? scfg.K : ((df.is_v21 && !r.has_cold) ? 7 : (r.hyb ? 3 : 5));
             const int max_k = df.is_v21 ? DFLY_KMAX : 5;
             k_feat = std::max(1, std::min(k_feat, max_k));
         }
@@ -951,14 +975,18 @@ int main(int argc, char** argv) {
     VisionEncoder venc;
     VisionCtx vctx;
     if (!recs.empty()) {
+        const int vc_before = r.vcache_nslots;
         if (!VisionEncoder::should_use_cpu(vision_mode))
             r.vcache_release_vram(1280ull << 20);  // reclaim ~1.25 GiB from tail vcache slabs only when Vision runs on GPU
         if (!venc.load(vision_path, err, vision_mode) || !vctx.setup(venc, r.st, tok, recs, r.Tc, err)) {
+            venc.unload();
+            if (r.vcache_nslots < vc_before) r.vcache_reclaim_vram();
             fprintf(stderr, "images: %s\n", err.c_str());
             return 1;
         }
         fprintf(stderr, "[vision] %zu picture(s), %d image rows, encoded in %.2f s%s\n", recs.size(), vctx.n_rows, vctx.t_encode, venc.cpu_mode ? " (CPU)" : "");
         venc.unload();
+        if (r.vcache_nslots < vc_before) r.vcache_reclaim_vram();
         r.vis = &vctx;
     }
     if (prof && r.engram_ready) {
@@ -1340,7 +1368,11 @@ int main(int argc, char** argv) {
                     (c1.cold_bytes - cold0.cold_bytes) / 1e6 / nt, (c1.cold_hits - cold0.cold_hits) / nt, (c1.cold_io_s - cold0.cold_io_s) > 0 ? (c1.cold_bytes - cold0.cold_bytes) / 1e9 / (c1.cold_io_s - cold0.cold_io_s) : 0.0,
                     (c1.cold_wait_s - cold0.cold_wait_s) * 1000 / nt, (unsigned long long)c1.cold_errors);
         }
-        fprintf(stderr, "[decode] %zu tokens in %.2f s = %.2f tok/s (median step %.1f ms)\n", times.size(), td, times.size() / td, times.empty() ? 0.0 : times[times.size() / 2] * 1000);
+        fprintf(stderr, "[decode] %zu tokens in %.2f s = %.2f tok/s (median step %.1f ms, p99 %.1f ms, max_pause %.1f ms)\n",
+                times.size(), td, times.size() / td,
+                times.empty() ? 0.0 : times[times.size() / 2] * 1000,
+                times.empty() ? 0.0 : times[(size_t)(0.99 * (double)(times.size() - 1))] * 1000,
+                times.empty() ? 0.0 : times.back() * 1000);
         std::ofstream f(out_dir + "/gen_ids.txt");
         f << gen_ids << "\n";
         if (want_margins) {
@@ -1359,9 +1391,10 @@ int main(int argc, char** argv) {
         fprintf(stderr, "[vcache] session: %.1f%% VRAM expert hit rate (%llu / %llu pairs), %llu promotions\n", 100.0 * (double)r.vc_hits / (double)tot_p,
                 (unsigned long long)r.vc_hits, (unsigned long long)tot_p, (unsigned long long)r.vc_promotes);
     }
+    if (!save_expert_profile_path.empty()) r.save_expert_profile(save_expert_profile_path);
     {
         size_t f2 = 0, t2 = 0;
-        HCK(hipMemGetInfo(&f2, &t2));
+        gpu_mem_avail(f2, t2);
         fprintf(stderr, "[gpu] end: used %.2f GiB of %.2f GiB (free %.2f)\n", (t2 - f2) / 1073741824.0, t2 / 1073741824.0, f2 / 1073741824.0);
     }
     auto s = r.eio.stats();

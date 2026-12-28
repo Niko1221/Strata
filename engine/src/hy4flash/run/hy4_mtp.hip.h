@@ -216,7 +216,7 @@ struct MtpDraft {
             return false;
         }
         size_t fr = 0, tot = 0;
-        if (hipMemGetInfo(&fr, &tot) != hipSuccess) (void)hipGetLastError();
+        gpu_mem_avail(fr, tot);
         // Decide BF16 vs load-time Q8_0 compression and whether the 3 expert stacks sit in VRAM or host-mapped RAM.
         const char* env_q8 = getenv("HY4_MTP_Q8");
         const bool is_uma = gpu_is_uma();

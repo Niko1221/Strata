@@ -21,6 +21,7 @@
 #include "hy4_uma_pool.h"
 #include "strata/artifact/strata_reader.hpp"
 #include "strata/hy4flash_gguf/expert_mask.hpp"
+#include "strata/hy4flash_gguf/zipf_profile.hpp"
 #include "strata/platform/cgroup_mem.hpp"
 #if !HY4_CUDA
 #include "strata/hip_uma_guard.hpp"
@@ -196,6 +197,11 @@ struct GpuModel {
     uint64_t vram_expert_bytes = 0, host_expert_bytes = 0, n_vram_experts = 0, n_host_experts = 0;
     std::vector<uint8_t> expert_tier;
     std::vector<int> expert_rank;              // [41*512] indexed by moe_layer*512 + expert_id -> hotness rank 0..511
+    std::string expert_profile_path;           // A13: explicit --expert-profile <path> (or companion auto-discovered STRP)
+    std::string save_expert_profile_path;      // A13: optional --save-expert-profile <path>
+    std::vector<float> expert_heat;            // [41*512] normalized per-layer routing frequency prior (STRP or router prior)
+    bool expert_profile_loaded = false;        // true when calibrated STRP file was loaded
+    bool expert_rank_by_profile = false;       // true when VRAM/RAM/SSD ordering uses routing profile or router prior
     std::vector<std::vector<bool>> cpu_mask;   // [41][512] by expert id: tier-2 experts (resident in host RAM, computed by hy4_cpu_experts); empty when none
     std::vector<std::vector<bool>> cold_mask;  // [41][512] by expert id: tier-3 experts (do not fit the RAM budget: read from the .strata on demand by hy4_cpu_experts); empty when none
     // host-mapped embed_tokens (discrete cards < 48 GB): frees 0.38 GB of d_trunk VRAM
@@ -280,8 +286,9 @@ inline bool load_expert_shard(GpuModel& g, const std::string& path, size_t budge
 }
 #endif
 
-// Parallel direct read into a host-accessible buffer (used for UMA zero-copy mapped load).
-inline void read_file_parallel(const std::string& path, uint64_t file_off, uint64_t bytes, uint8_t* dst, double* seconds, const char* what) {
+// Parallel direct read into a host-accessible buffer (checked non-exiting variant for HY-04 Vision error handling).
+inline bool read_file_parallel_checked(const std::string& path, uint64_t file_off, uint64_t bytes, uint8_t* dst, double* seconds, const char* what, std::string& err) {
+    if (bytes == 0) { *seconds = 0.0; return true; }
     const size_t CH = 64ull << 20;
     const uint64_t nchunks = (bytes + CH - 1) / CH;
     const int NT = (int)std::min<uint64_t>(4, std::max<uint64_t>(1, nchunks));
@@ -313,23 +320,54 @@ inline void read_file_parallel(const std::string& path, uint64_t file_off, uint6
         });
     }
     for (auto& t : th) t.join();
-    if (failed.load()) exit(1);
+    if (failed.load()) {
+        err = std::string("short read while loading ") + what + " from " + path;
+        return false;
+    }
     *seconds = now_s() - t0;
+    return true;
 }
 
-// Streams [file_off, file_off+bytes) into device memory dst with parallel unbuffered readers and a ring of pinned staging buffers (handles arbitrary file_off alignment).
-inline void stream_to_device(const std::string& path, uint64_t file_off, uint64_t bytes, uint8_t* dst, double* seconds, const char* what) {
-    if (bytes == 0) { *seconds = 0.0; return; }
+inline void read_file_parallel(const std::string& path, uint64_t file_off, uint64_t bytes, uint8_t* dst, double* seconds, const char* what) {
+    std::string err;
+    if (!read_file_parallel_checked(path, file_off, bytes, dst, seconds, what, err)) {
+        fprintf(stderr, "%s\n", err.c_str());
+        exit(1);
+    }
+}
+
+// Non-exiting variant of stream_to_device (HY-04: allows bad/truncated .strata Vision shards to report ERR instead of exit(1)/exit(3)).
+inline bool stream_to_device_checked(const std::string& path, uint64_t file_off, uint64_t bytes, uint8_t* dst, double* seconds, const char* what, std::string& err) {
+    if (bytes == 0) { *seconds = 0.0; return true; }
     const uint64_t fo_al = file_off & ~4095ull;
     const size_t head_skip = (size_t)(file_off - fo_al);
     const uint64_t total_span = bytes + head_skip;
     const size_t CH = 64ull << 20;
     const int NB = 4;
-    std::vector<void*> buf(NB);
-    std::vector<hipEvent_t> ev(NB);
+    std::vector<void*> buf(NB, nullptr);
+    std::vector<hipEvent_t> ev(NB, nullptr);
+    hipStream_t st = nullptr;
+    auto cleanup = [&]() {
+        if (st) { (void)hipStreamSynchronize(st); (void)hipStreamDestroy(st); st = nullptr; }
+        for (int i = 0; i < NB; ++i) {
+            if (ev[i]) { (void)hipEventDestroy(ev[i]); ev[i] = nullptr; }
+            if (buf[i]) { (void)hipHostFree(buf[i]); buf[i] = nullptr; }
+        }
+    };
     for (int i = 0; i < NB; ++i) {
-        HCK(hipHostMalloc(&buf[i], CH, hipHostMallocDefault));
-        HCK(hipEventCreateWithFlags(&ev[i], hipEventDisableTiming));
+        if (hipHostMalloc(&buf[i], CH, hipHostMallocDefault) != hipSuccess ||
+            hipEventCreateWithFlags(&ev[i], hipEventDisableTiming) != hipSuccess) {
+            (void)hipGetLastError();
+            cleanup();
+            err = std::string("failed to allocate pinned staging buffers for ") + what;
+            return false;
+        }
+    }
+    if (hipStreamCreate(&st) != hipSuccess) {
+        (void)hipGetLastError();
+        cleanup();
+        err = std::string("failed to create HIP stream for ") + what;
+        return false;
     }
     uint64_t nchunks = (total_span + CH - 1) / CH;
     const int NRD = (int)std::min<uint64_t>(4, std::max<uint64_t>(1, nchunks));
@@ -377,8 +415,6 @@ inline void stream_to_device(const std::string& path, uint64_t file_off, uint64_
             }
         });
     }
-    hipStream_t st;
-    HCK(hipStreamCreate(&st));
     uint64_t copied = 0, last_print = 0;
     while (copied < nchunks && !failed.load()) {
         bool did = false;
@@ -387,9 +423,14 @@ inline void stream_to_device(const std::string& path, uint64_t file_off, uint64_
                 uint64_t c = slot_chunk[s];
                 const size_t sk = (c == 0) ? head_skip : 0;
                 const uint64_t dst_off = (c == 0) ? 0 : (c * CH - head_skip);
-                HCK(hipMemcpyAsync(dst + dst_off, (const uint8_t*)buf[s] + sk, slot_len[s] - sk, hipMemcpyHostToDevice, st));
-                HCK(hipEventRecord(ev[s], st));
-                HCK(hipEventSynchronize(ev[s]));
+                if (hipMemcpyAsync(dst + dst_off, (const uint8_t*)buf[s] + sk, slot_len[s] - sk, hipMemcpyHostToDevice, st) != hipSuccess ||
+                    hipEventRecord(ev[s], st) != hipSuccess ||
+                    hipEventSynchronize(ev[s]) != hipSuccess) {
+                    (void)hipGetLastError();
+                    failed = 1;
+                    slot_state[s].store(0, std::memory_order_release);
+                    break;
+                }
                 slot_state[s].store(0, std::memory_order_release);
                 ++copied;
                 did = true;
@@ -403,14 +444,22 @@ inline void stream_to_device(const std::string& path, uint64_t file_off, uint64_
         if (!did) std::this_thread::sleep_for(std::chrono::microseconds(100));
     }
     for (auto& t : readers) t.join();
-    if (failed.load()) exit(1);
-    HCK(hipStreamSynchronize(st));
-    HCK(hipStreamDestroy(st));
-    for (int i = 0; i < NB; ++i) {
-        HCK(hipEventDestroy(ev[i]));
-        HCK(hipHostFree(buf[i]));
+    cleanup();
+    if (failed.load()) {
+        err = std::string("failed streaming ") + what + " from " + path;
+        return false;
     }
     *seconds = now_s() - t0;
+    return true;
+}
+
+// Streams [file_off, file_off+bytes) into device memory dst with parallel unbuffered readers and a ring of pinned staging buffers (handles arbitrary file_off alignment).
+inline void stream_to_device(const std::string& path, uint64_t file_off, uint64_t bytes, uint8_t* dst, double* seconds, const char* what) {
+    std::string err;
+    if (!stream_to_device_checked(path, file_off, bytes, dst, seconds, what, err)) {
+        fprintf(stderr, "%s\n", err.c_str());
+        exit(1);
+    }
 }
 
 // Modern x86-64 CPUs (AVX2 / AVX-512) and ARM64 dotprod CPUs run fast CPU experts + AdaptiveExpertCache + bounce-ring prefill streaming.
@@ -1321,7 +1370,7 @@ inline bool load_experts_tiered(GpuModel& g, const std::string& path, size_t vra
     g.vcache_slot_bytes = vcache_slot_sz;
     {
         size_t vf_s = 0, vt_s = 0;
-        HCK(hipMemGetInfo(&vf_s, &vt_s));
+        gpu_mem_avail(vf_s, vt_s);
         // Finer 64 MiB slabs on <= 13.5 GiB cards so KV growth / Vision reclaims only 64 MiB at a time and zero VRAM is lost to slab rounding!
         const size_t slab_bytes = (vt_s <= (size_t)(13.5 * 1073741824.0)) ? (64ull << 20) : (384ull << 20);
         g.vcache_slots_per_slab = vcache_slot_sz > 0 ? std::max(1, (int)(slab_bytes / vcache_slot_sz)) : 1;
@@ -1334,7 +1383,8 @@ inline bool load_experts_tiered(GpuModel& g, const std::string& path, size_t vra
         const size_t slab_b = (size_t)take * vcache_slot_sz;
         if (keep_res_bytes > 0) {
             size_t cur_fr = 0, cur_tot = 0;
-            if (hipMemGetInfo(&cur_fr, &cur_tot) == hipSuccess && cur_fr <= slab_b + keep_res_bytes) {
+            gpu_mem_avail(cur_fr, cur_tot);
+            if (cur_fr <= slab_b + keep_res_bytes) {
                 break;  // Never eat into reserved KV + workspace + VRAM safety headroom (#6693)
             }
         }
@@ -1675,9 +1725,22 @@ inline bool load_experts_tiered_gguf(GpuModel& g, const std::string& path, size_
 
     uint64_t hb = 0;
     const size_t n_moe = N / 512;
-    for (size_t e = 0; e < 512; ++e) {
+    // A13: Build per-layer hot-to-cold expert ordering from STRP profile (or router weight/bias prior) instead of raw e=0..511!
+    std::vector<std::vector<int>> rank_order(n_moe, std::vector<int>(512));
+    for (size_t L = 0; L < n_moe; ++L) {
+        for (int e = 0; e < 512; ++e) rank_order[L][(size_t)e] = e;
+        if (g.expert_rank.size() == N) {
+            std::stable_sort(rank_order[L].begin(), rank_order[L].end(), [&](int a, int b) {
+                const int ra = g.expert_rank[L * 512 + (size_t)a];
+                const int rb = g.expert_rank[L * 512 + (size_t)b];
+                return ra != rb ? (ra < rb) : (a < b);
+            });
+        }
+    }
+    for (size_t r = 0; r < 512; ++r) {
         bool any_placed = false;
         for (size_t L = 0; L < n_moe; ++L) {
+            const size_t e = (size_t)rank_order[L][r];
             const size_t i = L * 512 + e;
             if (tier[i] == 5) continue;
             const uint64_t sz = al(ebytes(i));
@@ -1733,8 +1796,10 @@ inline bool load_experts_tiered_gguf(GpuModel& g, const std::string& path, size_
         if (host_total > host_room_bytes) {
             uint64_t used2 = 0;
             bool cold = false;
-            for (size_t e = 0; e < 512; ++e)
+            // A13: Place hottest-ranked experts in RAM (tier 2) and spill coldest-ranked tail to SSD (tier 3)!
+            for (size_t r = 0; r < 512; ++r)
                 for (size_t L = 0; L < n_moe; ++L) {
+                    const size_t e = (size_t)rank_order[L][r];
                     const size_t i = L * 512 + e;
                     if (tier[i] != 2) continue;
                     const uint64_t sz = al(ebytes(i));
@@ -1742,8 +1807,10 @@ inline bool load_experts_tiered_gguf(GpuModel& g, const std::string& path, size_
                     if (cold) { tier[i] = 3; ++n_cold; cold_bytes += sz; --n_h; }
                     else used2 += sz;
                 }
-            fprintf(stderr, "[load] GGUF RAM budget %.1f GB (%.1f GB wanted): %llu experts (%.2f GB) stay on SSD\n",
-                    ram_budget_gb, host_total / 1e9, (unsigned long long)n_cold, cold_bytes / 1e9);
+            fprintf(stderr, "[load] GGUF RAM budget %.1f GB (%.1f GB wanted, %s-ranked): %llu experts (%.2f GB) stay on SSD\n",
+                    ram_budget_gb, host_total / 1e9,
+                    g.expert_profile_loaded ? "strp-profile" : (g.expert_rank_by_profile ? "router-prior" : "index"),
+                    (unsigned long long)n_cold, cold_bytes / 1e9);
         }
     }
 
@@ -1777,7 +1844,7 @@ inline bool load_experts_tiered_gguf(GpuModel& g, const std::string& path, size_
     g.vcache_slot_bytes = vcache_slot_sz;
     {
         size_t vf_s = 0, vt_s = 0;
-        HCK(hipMemGetInfo(&vf_s, &vt_s));
+        gpu_mem_avail(vf_s, vt_s);
         const size_t slab_bytes = (vt_s <= (size_t)(13.5 * 1073741824.0)) ? (64ull << 20) : (384ull << 20);
         g.vcache_slots_per_slab = vcache_slot_sz > 0 ? std::max(1, (int)(slab_bytes / vcache_slot_sz)) : 1;
     }
@@ -1789,7 +1856,8 @@ inline bool load_experts_tiered_gguf(GpuModel& g, const std::string& path, size_
         const size_t slab_b = (size_t)take * vcache_slot_sz;
         if (keep_res_bytes > 0) {
             size_t cur_fr = 0, cur_tot = 0;
-            if (hipMemGetInfo(&cur_fr, &cur_tot) == hipSuccess && cur_fr <= slab_b + keep_res_bytes) break;
+            gpu_mem_avail(cur_fr, cur_tot);
+            if (cur_fr <= slab_b + keep_res_bytes) break;
         }
         uint8_t* slab = nullptr;
         if (hipMalloc((void**)&slab, slab_b) != hipSuccess) {
@@ -1844,8 +1912,10 @@ inline bool load_experts_tiered_gguf(GpuModel& g, const std::string& path, size_
             if (cur_ram_b > safe_commit) {
                 uint64_t used2 = 0;
                 uint64_t demoted = 0;
-                for (size_t e = 0; e < 512; ++e) {
+                // A13: Demote coldest-ranked experts to SSD first under Windows commit guard!
+                for (size_t r = 0; r < 512; ++r) {
                     for (size_t L = 0; L < n_moe; ++L) {
+                        const size_t e = (size_t)rank_order[L][r];
                         const size_t i = L * 512 + e;
                         if (tier[i] != 2) continue;
                         const uint64_t sz = al(ebytes(i));
@@ -2249,10 +2319,14 @@ inline bool load_gpu_model_gguf(GpuModel& g, const std::string& path, bool with_
         }
     }
 
-    // Initialize expert table
+    // Initialize expert table + A13 routing-frequency profile / router-prior ranking
     const size_t N = g.gguf_expert_locs.size();
+    const size_t n_moe = N / 512;
     g.experts.assign(N, ExpertRef{0, 0, 0, 0, 0});
     g.expert_rank.assign(N, 0);
+    g.expert_heat.assign(N, 1.0f / 512.0f);
+    g.expert_profile_loaded = false;
+    g.expert_rank_by_profile = false;
     auto al = [](uint64_t x) { return (x + 4095ull) & ~4095ull; };
     uint64_t cur_off = 0;
     for (size_t i = 0; i < N; ++i) {
@@ -2261,6 +2335,106 @@ inline bool load_gpu_model_gguf(GpuModel& g, const std::string& path, bool with_
         g.experts[i] = ExpertRef{masked ? 0ull : cur_off, loc.gate_bytes + loc.up_bytes, loc.gu_code, loc.dn_code, masked ? (uint8_t)5 : (uint8_t)0, loc.up_code};
         g.expert_rank[i] = (int)(i % 512);
         if (!masked) cur_off += al((uint64_t)loc.gate_bytes + loc.up_bytes + loc.down_bytes);
+    }
+    if (n_moe > 0 && N == n_moe * 512) {
+        std::vector<std::string> prof_cands;
+        if (!g.expert_profile_path.empty()) prof_cands.push_back(g.expert_profile_path);
+        if (const char* ep_env = getenv("STRATA_EXPERT_PROFILE"); ep_env && ep_env[0]) prof_cands.push_back(ep_env);
+        {
+            prof_cands.push_back(path + ".profile");
+            prof_cands.push_back(path + ".strp");
+            const size_t dot = path.rfind('.');
+            if (dot != std::string::npos) {
+                prof_cands.push_back(path.substr(0, dot) + ".profile");
+                prof_cands.push_back(path.substr(0, dot) + ".strp");
+            }
+            const size_t sl = path.find_last_of("/\\");
+            const std::string dir = (sl == std::string::npos) ? std::string(".") : path.substr(0, sl);
+            prof_cands.push_back(dir + "/hy41_expert_profile.strp");
+            prof_cands.push_back(dir + "/expert_profile.strp");
+        }
+        for (const std::string& pc : prof_cands) {
+            std::error_code ec;
+            if (!std::filesystem::exists(pc, ec)) continue;
+            strata::hy4_flash::ZipfExpertProfile zp;
+            std::string perr;
+            if (strata::hy4_flash::read_strp_profile(pc, (int32_t)n_moe, 512, zp, perr) && zp.valid()) {
+                g.expert_heat = zp.p_hit;
+                for (size_t L = 0; L < n_moe; ++L) {
+                    std::vector<int> ord(512);
+                    for (int e = 0; e < 512; ++e) ord[(size_t)e] = e;
+                    std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) {
+                        return g.expert_heat[L * 512 + (size_t)a] > g.expert_heat[L * 512 + (size_t)b];
+                    });
+                    for (int r = 0; r < 512; ++r) g.expert_rank[L * 512 + (size_t)ord[(size_t)r]] = r;
+                }
+                g.expert_profile_loaded = true;
+                g.expert_rank_by_profile = true;
+                fprintf(stderr, "[profile] loaded STRP v%u routing profile %s (%zu ranked pairs)\n",
+                        zp.version, pc.c_str(), zp.ranked.size());
+                break;
+            } else if (!g.expert_profile_path.empty() && pc == g.expert_profile_path) {
+                fprintf(stderr, "[profile] warning: failed loading %s (%s)\n", pc.c_str(), perr.c_str());
+            }
+        }
+        // Zero-env A13 fallback when no .strp file exists: rank experts by real Hy4.1 router propensity
+        // (e_score_correction_bias + normalized router row L2 norm from already-loaded trunk) instead of raw index 0..511!
+        if (!g.expert_profile_loaded && g.d_trunk != nullptr) {
+            std::vector<float> rb(512), rw;
+            bool any_scored = false;
+            for (size_t L = 0; L < n_moe; ++L) {
+                const std::string pfx = "model.layers." + std::to_string(L + 1) + ".mlp.gate.";
+                auto it_b = g.man.T.find(pfx + "e_score_correction_bias");
+                auto it_w = g.man.T.find(pfx + "weight");
+                if (it_b == g.man.T.end() && it_w == g.man.T.end()) continue;
+                std::vector<float> sc(512, 0.0f);
+                if (it_b != g.man.T.end() && it_b->second.bytes >= 512u * 4u) {
+                    if (hipMemcpy(rb.data(), g.d_trunk + it_b->second.off, 512u * 4u, hipMemcpyDeviceToHost) == hipSuccess) {
+                        for (int e = 0; e < 512; ++e) sc[(size_t)e] += std::isfinite(rb[(size_t)e]) ? rb[(size_t)e] : 0.0f;
+                        any_scored = true;
+                    } else { (void)hipGetLastError(); }
+                }
+                if (it_w != g.man.T.end() && it_w->second.fmt == F_F32 && it_w->second.rows() == 512 && it_w->second.cols() > 0) {
+                    const size_t K = (size_t)it_w->second.cols();
+                    rw.resize(512u * K);
+                    if (hipMemcpy(rw.data(), g.d_trunk + it_w->second.off, 512u * K * 4u, hipMemcpyDeviceToHost) == hipSuccess) {
+                        std::vector<float> norms(512, 0.0f);
+                        double mean_n = 0.0;
+                        for (int e = 0; e < 512; ++e) {
+                            double ss = 0.0;
+                            const float* rowp = rw.data() + (size_t)e * K;
+                            for (size_t k = 0; k < K; ++k) ss += (double)rowp[k] * (double)rowp[k];
+                            norms[(size_t)e] = (float)std::sqrt(ss);
+                            mean_n += norms[(size_t)e];
+                        }
+                        mean_n /= 512.0;
+                        const float inv_n = mean_n > 1e-6 ? (float)(1.0 / mean_n) : 0.0f;
+                        for (int e = 0; e < 512; ++e) sc[(size_t)e] += 0.25f * (norms[(size_t)e] * inv_n - 1.0f);
+                        any_scored = true;
+                    } else { (void)hipGetLastError(); }
+                }
+                std::vector<int> ord(512);
+                for (int e = 0; e < 512; ++e) ord[(size_t)e] = e;
+                std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) {
+                    return sc[(size_t)a] != sc[(size_t)b] ? (sc[(size_t)a] > sc[(size_t)b]) : (a < b);
+                });
+                double z = 0.0;
+                for (int r = 0; r < 512; ++r) {
+                    const int e = ord[(size_t)r];
+                    g.expert_rank[L * 512 + (size_t)e] = r;
+                    const float w = (float)std::pow((double)(r + 1), -0.95);
+                    g.expert_heat[L * 512 + (size_t)e] = w;
+                    z += w;
+                }
+                if (z > 0.0) {
+                    for (int e = 0; e < 512; ++e) g.expert_heat[L * 512 + (size_t)e] = (float)(g.expert_heat[L * 512 + (size_t)e] / z);
+                }
+            }
+            if (any_scored) {
+                g.expert_rank_by_profile = true;
+                fprintf(stderr, "[profile] derived router-propensity prior across %zu MoE layers (pass --expert-profile <strp> for corpus-calibrated ranking)\n", n_moe);
+            }
+        }
     }
 
     if (with_experts) {
@@ -2693,7 +2867,7 @@ inline bool load_gpu_model(GpuModel& g, const std::string& path, bool with_exper
                     (void)hipGetLastError();
                     fprintf(stderr, "[load] full expert hipMalloc (%.2f GB) failed; falling back to tiered loading\n", sec4_al / 1e9);
                     size_t fr2 = 0, tot2 = 0;
-                    HCK(hipMemGetInfo(&fr2, &tot2));
+                    gpu_mem_avail(fr2, tot2);
                     budget = (double)fr2 - reserve_gb * 1073741824.0;
                 }
             }

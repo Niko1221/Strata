@@ -43,8 +43,11 @@ struct HipV2Stats {
     std::atomic<uint64_t> mla_q8_v2_attend{0};
     std::atomic<uint64_t> suffix_sam_queries{0};
     std::atomic<uint64_t> dfly_dev_chain_steps{0};
+    std::atomic<uint64_t> dfly_prob_dev_chain{0};
+    std::atomic<uint64_t> gpu_sample_topk{0};
     std::atomic<uint64_t> hip_graph_replays{0};
     std::atomic<uint64_t> async_promo_swaps{0};
+    std::atomic<uint64_t> vc_reclaims{0};
 };
 
 inline HipV2Stats& hip_v2_stats() {

@@ -664,6 +664,219 @@ __global__ void k_argmax(const float* __restrict__ logits, int V, int32_t* __res
     }
 }
 
+// ---- A8: Exact GPU Top-K (K <= 64) penalty-aware logits filter for sampled decode & DFly2.1 verify (T <= 8).
+// Copies 516 B/row D2H instead of 483 KB/row (937x less PCIe traffic, 0 host full-vocab scans), bit-exact to compute_dist_full!
+__device__ __forceinline__ uint32_t float_to_ordered_u32(float v) {
+    const uint32_t u = __float_as_uint(v);
+    return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
+}
+
+__global__ void __launch_bounds__(1024) k_sample_topk_rows(
+    const float* __restrict__ logits, int V, int K,
+    int n_pen, const int32_t* __restrict__ pen_ids, const int32_t* __restrict__ pen_cnt,
+    float rep, float freq, float pres,
+    const int32_t* __restrict__ extra_ids, const int32_t* __restrict__ extra_n,
+    int32_t* __restrict__ out_ids, float* __restrict__ out_vals, int32_t* __restrict__ out_nonfinite) {
+    __shared__ uint32_t s_hist[2048];
+    __shared__ uint32_t s_pen_bloom[32];
+    __shared__ int32_t  s_pen_ids[264];
+    __shared__ int32_t  s_pen_cnt[264];
+    __shared__ int32_t  s_npen;
+    __shared__ float    s_gt_val[64];
+    __shared__ int32_t  s_gt_id[64];
+    __shared__ float    s_eq_val[512];
+    __shared__ int32_t  s_eq_id[512];
+    __shared__ uint32_t s_gt_cnt;
+    __shared__ uint32_t s_eq_cnt;
+    __shared__ int32_t  s_bcut;
+    __shared__ int32_t  s_nf;
+    __shared__ float    s_rv[32];
+    __shared__ int32_t  s_ri[32];
+
+    const int row = (int)blockIdx.x;
+    const int tid = (int)threadIdx.x;
+    const int kk  = min(max(K, 1), 64);
+    const float* lg = logits + (size_t)row * (size_t)V;
+
+    for (int i = tid; i < 2048; i += 1024) s_hist[i] = 0u;
+    if (tid < 32) s_pen_bloom[tid] = 0u;
+    if (tid == 0) {
+        s_gt_cnt = 0u;
+        s_eq_cnt = 0u;
+        s_bcut = 0;
+        s_nf = 0;
+        int np = min(max(n_pen, 0), 256);
+        for (int i = 0; i < np; ++i) {
+            s_pen_ids[i] = pen_ids[i];
+            s_pen_cnt[i] = pen_cnt[i];
+        }
+        if (extra_ids && extra_n) {
+            const int en = min(max(extra_n[row], 0), 8);
+            const int32_t* ep = extra_ids + row * 8;
+            for (int j = 0; j < en; ++j) {
+                const int32_t eid = ep[j];
+                if (eid < 0 || eid >= V) continue;
+                int found = -1;
+                for (int i = 0; i < np; ++i) {
+                    if (s_pen_ids[i] == eid) { found = i; break; }
+                }
+                if (found >= 0) s_pen_cnt[found] += 1;
+                else if (np < 264) { s_pen_ids[np] = eid; s_pen_cnt[np] = 1; ++np; }
+            }
+        }
+        s_npen = np;
+    }
+    __syncthreads();
+
+    const int np = s_npen;
+    const bool has_pen = (np > 0) && (rep != 1.0f || freq != 0.0f || pres != 0.0f);
+    if (has_pen && tid < np) {
+        const uint32_t idu = (uint32_t)s_pen_ids[tid];
+        atomicOr(&s_pen_bloom[(idu >> 5) & 31u], 1u << (idu & 31u));
+    }
+    __syncthreads();
+
+    auto eval_logit = [&](int id, bool& bad) -> float {
+        float x = lg[id];
+        if (!isfinite(x)) { bad = true; return -3.0e38f; }
+        if (has_pen && ((s_pen_bloom[((uint32_t)id >> 5) & 31u] >> ((uint32_t)id & 31u)) & 1u)) {
+            for (int j = 0; j < np; ++j) {
+                if (s_pen_ids[j] == id) {
+                    if (rep != 1.0f) x = x > 0.0f ? (x / rep) : (x * rep);
+                    x -= (float)s_pen_cnt[j] * freq + (pres != 0.0f ? pres : 0.0f);
+                    break;
+                }
+            }
+        }
+        return x;
+    };
+
+    // Pass 1: single coalesced VRAM scan -> 11-bit order-preserving float histogram + nonfinite check
+    bool local_nf = false;
+    for (int i = tid; i < V; i += 1024) {
+        const float v = eval_logit(i, local_nf);
+        const uint32_t b = float_to_ordered_u32(v) >> 21;
+        atomicAdd(&s_hist[b], 1u);
+    }
+    if (local_nf) atomicExch(&s_nf, 1);
+    __syncthreads();
+
+    if (tid == 0) {
+        uint32_t cum = 0u;
+        int cut = 0;
+        for (int b = 2047; b >= 0; --b) {
+            cum += s_hist[b];
+            if ((int)cum >= kk) { cut = b; break; }
+        }
+        s_bcut = cut;
+    }
+    __syncthreads();
+
+    const uint32_t bcut = (uint32_t)s_bcut;
+    const bool eq_overflow = (s_hist[bcut] > 512u);
+
+    // Pass 2: collect all elements strictly above bcut (< K) and elements in bcut (<= 512) from hot L2/MALL
+    for (int i = tid; i < V; i += 1024) {
+        bool dummy_nf = false;
+        const float v = eval_logit(i, dummy_nf);
+        const uint32_t b = float_to_ordered_u32(v) >> 21;
+        if (b > bcut) {
+            const uint32_t p = atomicAdd(&s_gt_cnt, 1u);
+            if (p < 64u) { s_gt_val[p] = v; s_gt_id[p] = i; }
+        } else if (b == bcut && !eq_overflow) {
+            const uint32_t p = atomicAdd(&s_eq_cnt, 1u);
+            if (p < 512u) { s_eq_val[p] = v; s_eq_id[p] = i; }
+        }
+    }
+    __syncthreads();
+
+    // Rare degenerate fallback when > 512 elements share the exact top-11 float bits at the cutoff (e.g. uniform logits):
+    // peel the exact remaining (kk - s_gt_cnt) winners from bucket bcut via block argmax with exact ascending-id tie-break.
+    if (eq_overflow) {
+        const int gt_n = min((int)s_gt_cnt, kk);
+        const int need = kk - gt_n;
+        for (int r = 0; r < need; ++r) {
+            float bv = -3.0e38f;
+            int32_t bi = 0x7fffffff;
+            for (int i = tid; i < V; i += 1024) {
+                bool dummy_nf = false;
+                const float v = eval_logit(i, dummy_nf);
+                const uint32_t b = float_to_ordered_u32(v) >> 21;
+                if (b != bcut) continue;
+                bool taken = false;
+                for (int u = gt_n; u < gt_n + r; ++u) {
+                    if (s_gt_id[u] == i) { taken = true; break; }
+                }
+                if (taken) continue;
+                if (v > bv || (v == bv && i < bi)) { bv = v; bi = i; }
+            }
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+                const float ov = __shfl_xor(bv, o, 32);
+                const int32_t oi = __shfl_xor(bi, o, 32);
+                if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+            }
+            if ((tid & 31) == 0) { s_rv[tid >> 5] = bv; s_ri[tid >> 5] = bi; }
+            __syncthreads();
+            if (tid == 0) {
+                float b2 = s_rv[0]; int32_t i2 = s_ri[0];
+                for (int w = 1; w < 32; ++w) {
+                    if (s_rv[w] > b2 || (s_rv[w] == b2 && s_ri[w] < i2)) { b2 = s_rv[w]; i2 = s_ri[w]; }
+                }
+                s_gt_val[gt_n + r] = b2;
+                s_gt_id[gt_n + r] = i2;
+            }
+            __syncthreads();
+        }
+        if (tid == 0) s_gt_cnt = (uint32_t)kk;
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        int gt_n = min((int)s_gt_cnt, 64);
+        // Insertion-sort s_gt descending by (val, -id)
+        for (int i = 1; i < gt_n; ++i) {
+            const float kv = s_gt_val[i];
+            const int32_t ki = s_gt_id[i];
+            int j = i - 1;
+            while (j >= 0 && (s_gt_val[j] < kv || (s_gt_val[j] == kv && s_gt_id[j] > ki))) {
+                s_gt_val[j + 1] = s_gt_val[j];
+                s_gt_id[j + 1] = s_gt_id[j];
+                --j;
+            }
+            s_gt_val[j + 1] = kv;
+            s_gt_id[j + 1] = ki;
+        }
+        if (!eq_overflow && gt_n < kk) {
+            const int eq_n = min((int)s_eq_cnt, 512);
+            const int need = min(kk - gt_n, eq_n);
+            for (int r = 0; r < need; ++r) {
+                int best = r;
+                for (int j = r + 1; j < eq_n; ++j) {
+                    if (s_eq_val[j] > s_eq_val[best] ||
+                        (s_eq_val[j] == s_eq_val[best] && s_eq_id[j] < s_eq_id[best])) {
+                        best = j;
+                    }
+                }
+                if (best != r) {
+                    const float tv = s_eq_val[r]; s_eq_val[r] = s_eq_val[best]; s_eq_val[best] = tv;
+                    const int32_t ti = s_eq_id[r]; s_eq_id[r] = s_eq_id[best]; s_eq_id[best] = ti;
+                }
+                s_gt_val[gt_n] = s_eq_val[r];
+                s_gt_id[gt_n] = s_eq_id[r];
+                ++gt_n;
+            }
+        }
+        int32_t* oid = out_ids + (size_t)row * 64;
+        float* oval = out_vals + (size_t)row * 64;
+        for (int i = 0; i < kk; ++i) {
+            oid[i] = (i < gt_n) ? s_gt_id[i] : 0;
+            oval[i] = (i < gt_n) ? s_gt_val[i] : -3.0e38f;
+        }
+        if (out_nonfinite) out_nonfinite[row] = s_nf;
+    }
+}
+
 // ---- Engram: raw rows [T][16][100 B] (f32 scale + 96 int8) -> normed rows r[T][1536] fp16
 // r[t][c*96+i] = rmsnorm96(row) * lookup_norm[c][i] * valid[t][c]
 __global__ void k_engram_rows(const uint8_t* __restrict__ raw, const float* __restrict__ lnw /*[16][96]*/, const uint8_t* __restrict__ valid /*[T][16]*/,

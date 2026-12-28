@@ -2234,9 +2234,11 @@ size_t mla_cache_bytes(int slots, bool kv_q8) {
 
 static int max_keys_of(const MlaAttnArgs& a) {
     if (a.mode == MLA_CAUSAL) {
-        if (g_mla_batch_invariant && a.M <= 16) {
+        if (a.M <= 16) {
             if (a.p0 + a.M <= 2064) return 2048;
-            return std::max(a.p0 + a.M, a.cache_slots);
+            if (g_mla_batch_invariant) return std::max(a.p0 + a.M, a.cache_slots);
+            // Bucket causal split-K key ceiling to 2048-token steps so decode graphs don't recapture on every token!
+            return ((a.p0 + a.M + 2047) & ~2047);
         }
         return a.p0 + a.M;
     }
