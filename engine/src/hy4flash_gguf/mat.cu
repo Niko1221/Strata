@@ -2,6 +2,12 @@
 #include "strata/hy4flash_gguf/arch_tuning.hpp"
 #include "strata/hy4flash_gguf/mat.hpp"
 #include "strata/hy4flash_gguf/moe_tma_fp4_sm120.hpp"
+#if !defined(__HIPCC__)
+#include "strata/hy4flash_gguf/ampere_sm86_moe_v2.hpp"
+#include "strata/hy4flash_gguf/ada_fp8_prefill.hpp"
+#include "strata/hy4flash_gguf/pascal_dp4a_moe.hpp"
+#include "strata/hy4flash_gguf/pascal_sm60_hfma2.hpp"
+#endif
 
 #include "strata/hy4flash_gguf/own_decode.hpp"
 #include "own/sm120_backend.hpp"
@@ -10,6 +16,7 @@
 #include "pgemm/prompt_gemm.hpp"
 
 #include <atomic>
+#include <unordered_map>
 
 #if defined(__HIPCC__)
 #include <hip/hip_runtime.h>
@@ -115,8 +122,27 @@ struct MatCtx {
     int device = -1;                   ///< the CUDA device this context was built on
     long overflow = 0;                 ///< preps that did not fit the arena (reported once)
     bool overflow_said = false;
+#if !defined(__HIPCC__)
+    // Phase B (46-3 / 46-4): lazy scratch for exact block-32 Q8_0xQ8_1 & Ada FP8 dense prefill
+    void* pb_act_sc = nullptr;
+    std::size_t pb_act_sc_bytes = 0;
+    struct AdaFp8PackedEntry {
+        void* buf = nullptr;
+        std::size_t bytes = 0;
+        ada_fp8::PackedFp8Weight view{};
+    };
+    std::unordered_map<const void*, AdaFp8PackedEntry> ada_fp8_cache;
+    std::size_t ada_fp8_cache_bytes = 0;
+#endif
 
     ~MatCtx() {
+#if !defined(__HIPCC__)
+        for (auto& kv : ada_fp8_cache) {
+            if (kv.second.buf != nullptr) cudaFree(kv.second.buf);
+        }
+        ada_fp8_cache.clear();
+        if (pb_act_sc != nullptr) cudaFree(pb_act_sc);
+#endif
         fast_dense.reset();
         gemm.reset();
         if (f16 != nullptr) cudaFree(f16);
@@ -157,6 +183,114 @@ bool dense_w8a8_on() {
     }();
     return v;
 }
+
+#if !defined(__HIPCC__)
+bool pb_dense_q8_tc_on() {
+    static const bool v = [] {
+        const char* e = std::getenv("STRATA_HY4_FLASH_PB_Q8_TC");
+        return e == nullptr || std::atoi(e) != 0;
+    }();
+    return v;
+}
+
+bool ada_fp8_dense_on() {
+    static const bool v = [] {
+        const char* e = std::getenv("STRATA_HY4_FLASH_ADA_FP8_DENSE");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    return v;
+}
+
+bool ensure_pb_act_scratch(MatCtx* mc, std::size_t need) {
+    if (mc == nullptr || need == 0) return false;
+    if (mc->pb_act_sc != nullptr && mc->pb_act_sc_bytes >= need) return true;
+    if (mc->pb_act_sc != nullptr) { cudaFree(mc->pb_act_sc); mc->pb_act_sc = nullptr; mc->pb_act_sc_bytes = 0; }
+    if (cudaMalloc(&mc->pb_act_sc, need) != cudaSuccess) {
+        cudaGetLastError();
+        return false;
+    }
+    mc->pb_act_sc_bytes = need;
+    return true;
+}
+
+bool ensure_mat_cublas(MatCtx* mc, void* stream) {
+    if (mc == nullptr) return false;
+    if (mc->cublas == nullptr) {
+        cublasHandle_t h = nullptr;
+        if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) return false;
+        if (cublasSetMathMode(h, CUBLAS_PEDANTIC_MATH) != CUBLAS_STATUS_SUCCESS) {
+            cublasDestroy(h);
+            return false;
+        }
+        mc->cublas = h;
+    }
+    return cublasSetStream(static_cast<cublasHandle_t>(mc->cublas), static_cast<cudaStream_t>(stream)) == CUBLAS_STATUS_SUCCESS;
+}
+
+/// 46-3: Exact block-32 Q8_0 x Q8_1 INT8 Tensor Core dense GEMM on Ampere/Ada (cc 80/86/89 ONLY — NEVER sm_120a!).
+/// Strictly #10804-safe (native per-32 FP16 weight scales, zero per-row W8A8 collapse, 0x4B400000 zero-I2F).
+bool try_pb_dense_q8_tc(MatCtx* mc, const void* w, const float* x, float* y,
+                        std::int64_t n_in, std::int64_t n_out, int T, void* stream) {
+    if (!pb_dense_q8_tc_on() || mc == nullptr || x == nullptr || T < 16 || (n_in % 64) != 0) return false;
+    const int cc = detect_arch_tuning(mc->device).cc;
+    if (cc != 80 && cc != 86 && cc != 89) return false;
+    const std::size_t need = ampere_sm86::dense_q8_scratch_bytes(T, static_cast<int>(n_in));
+    if (!ensure_pb_act_scratch(mc, need)) return false;
+    ampere_sm86::DenseQ8Params dp{};
+    dp.w_q8_0 = w;
+    dp.x_f32  = x;
+    dp.y_f32  = y;
+    dp.M      = T;
+    dp.N      = static_cast<int>(n_out);
+    dp.K      = static_cast<int>(n_in);
+    dp.scratch = mc->pb_act_sc;
+    dp.scratch_bytes = mc->pb_act_sc_bytes;
+    return ampere_sm86::can_run_dense_q8(dp, mc->device) && ampere_sm86::run_dense_q8_tc(dp, stream);
+}
+
+/// 46-4: Ada sm_89 pre-packed FP8 E4M3 dense GEMM (strictly cc == 89, NEVER sm_86 or sm_120a; KLD-gated in Step A).
+bool try_ada_fp8_dense(MatCtx* mc, int ggml_type, const void* w, const float* x, float* y,
+                       std::int64_t n_in, std::int64_t n_out, int T, void* stream) {
+    if (!ada_fp8_dense_on() || mc == nullptr || x == nullptr || T < 32 || (n_in % 64) != 0 || (n_out % 16) != 0)
+        return false;
+    if (ggml_type != ada_fp8::kTypeBF16 && ggml_type != ada_fp8::kTypeQ8_0) return false;
+    if (detect_arch_tuning(mc->device).cc != 89 || !ada_fp8::fp8_supported(mc->device)) return false;
+    const std::size_t sc_need = ada_fp8::dense_fp8_scratch_bytes(T, static_cast<int>(n_in));
+    if (!ensure_pb_act_scratch(mc, sc_need)) return false;
+    const auto mode = []() {
+        const char* e = std::getenv("STRATA_HY4_FLASH_ADA_FP8_F16ACC");
+        return (e != nullptr && std::atoi(e) != 0) ? ada_fp8::AccumMode::Fp16Block : ada_fp8::AccumMode::Fp32Accum;
+    }();
+    auto it = mc->ada_fp8_cache.find(w);
+    if (it == mc->ada_fp8_cache.end()) {
+        const std::size_t wb = ada_fp8::packed_fp8_weight_bytes(static_cast<int>(n_out), static_cast<int>(n_in));
+        std::size_t fb = 0, tb = 0;
+        const bool room = (cudaMemGetInfo(&fb, &tb) == cudaSuccess) &&
+                          (fb > wb + (1536ull << 20)) &&
+                          (mc->ada_fp8_cache_bytes + wb <= (2048ull << 20));
+        if (room) {
+            void* pbuf = nullptr;
+            if (cudaMalloc(&pbuf, wb) == cudaSuccess) {
+                ada_fp8::PackedFp8Weight pv{};
+                if (ada_fp8::pack_dense_weights_fp8(w, ggml_type, static_cast<int>(n_out),
+                                                    static_cast<int>(n_in), mode, pbuf, pv, stream)) {
+                    mc->ada_fp8_cache_bytes += wb;
+                    it = mc->ada_fp8_cache.emplace(w, MatCtx::AdaFp8PackedEntry{pbuf, wb, pv}).first;
+                } else {
+                    cudaFree(pbuf);
+                }
+            } else {
+                cudaGetLastError();
+            }
+        }
+    }
+    if (it != mc->ada_fp8_cache.end() && it->second.view.N == static_cast<int>(n_out) &&
+        it->second.view.K == static_cast<int>(n_in)) {
+        return ada_fp8::run_dense_fp8_packed(it->second.view, x, y, T, mc->pb_act_sc, mc->pb_act_sc_bytes, stream);
+    }
+    return false;
+}
+#endif
 
 inline std::size_t align128_u16(std::size_t elems) {
     return (elems + 127u) & ~std::size_t(127u);
@@ -694,6 +828,14 @@ static bool mat_sgemm_ldc(MatCtx* mc, const float* w, const float* x, float* y, 
 static bool dense_bf16_sgemm_sm61(MatCtx* mc, const void* w, const float* x, float* y,
                                   std::int64_t n_in, std::int64_t n_out, int T, void* stream) {
     if (mc == nullptr || !mc->ok || mc->wscratch == nullptr || mc->wscratch_elems <= 0) return false;
+#if !defined(__HIPCC__)
+    if (ensure_mat_cublas(mc, stream) &&
+        pgemm::pascal_bf16_dense_sgemm(mc->cublas, static_cast<const std::uint16_t*>(w), x, y,
+                                       n_in, n_out, T, reinterpret_cast<float*>(mc->wscratch),
+                                       mc->wscratch_elems / 2, stream)) {
+        return true;
+    }
+#endif
     const std::int64_t f32_cap = mc->wscratch_elems / 2;
     const std::int64_t rows_per = f32_cap / n_in;
     if (rows_per <= 0) return false;
@@ -705,6 +847,31 @@ static bool dense_bf16_sgemm_sm61(MatCtx* mc, const void* w, const float* x, flo
     }
     return true;
 }
+
+#if !defined(__HIPCC__)
+static bool dense_bf16_fp16_sm60(MatCtx* mc, const void* w, const float* x, float* y,
+                                 std::int64_t n_in, std::int64_t n_out, int T, std::uint64_t stamp, void* stream) {
+    if (mc == nullptr || !mc->ok || !sm60::sm60_device_is_gp100(mc->device)) return false;
+    if (mc->gemm_deferred) {
+        std::string gerr;
+        if (!build_gemm(mc, stream, gerr)) return false;
+    }
+    if (mc->wscratch == nullptr || mc->wscratch_elems <= 0) return false;
+    if (!ensure_mat_cublas(mc, stream)) return false;
+    const std::uint16_t* x_f16 = get_cached_f16(mc, x, n_in, T, stamp, stream);
+    if (x_f16 == nullptr) return false;
+    const std::int64_t rows_per = mc->wscratch_elems / n_in;
+    if (rows_per <= 0) return false;
+    for (std::int64_t r0 = 0; r0 < n_out; r0 += rows_per) {
+        const std::int64_t nr = std::min(rows_per, n_out - r0);
+        const auto* w_slice = static_cast<const std::uint16_t*>(w) + r0 * n_in;
+        if (!sm60::sm60_dequant_to_f16(30, w_slice, mc->wscratch, nr, n_in, stream)) return false;
+        if (!sm60::sm60_fp16_cublas_gemm(mc->cublas, mc->wscratch, x_f16, y + r0, n_in, nr, T, n_out, stream))
+            return false;
+    }
+    return true;
+}
+#endif
 
 void mat_apply(const MatIn& x, int ggml_type, const void* w, float* y, std::int64_t n_in,
                std::int64_t n_out, int T, void* stream, unsigned site) {
@@ -736,9 +903,17 @@ void mat_apply(const MatIn& x, int ggml_type, const void* w, float* y, std::int6
     if (ggml_type == 30) {
         if (!x.f32) throw std::invalid_argument("BF16 projection needs its F32 activation");
         if (gemm_ok) {
+#if !defined(__HIPCC__)
+            // 46-4: Ada sm_89 pre-packed FP8 E4M3 dense prefill (opt-in / KLD-gated; strictly cc == 89).
+            if (try_ada_fp8_dense(x.mc, ggml_type, w, x.f32, y, n_in, n_out, T, stream)) return;
+#endif
             // Direct native CUDA_R_16BF Tensor Core GEMM on sm_80+ (zero BF16->FP16 weight round-trip).
             if (dense_bf16_direct(x.mc, x.f32, w, y, n_in, n_out, T, x.stamp, stream)) return;
-            // A2: Pascal GP102/104/106 (sm_61) has 1/64x FP16 throughput -> use FP32 cublasSgemm!
+#if !defined(__HIPCC__)
+            // 46-8: Pascal GP100 (sm_60) native 18.7 TFLOPS FP16 cuBLAS GEMM (ZERO __dp4a!).
+            if (dense_bf16_fp16_sm60(x.mc, w, x.f32, y, n_in, n_out, T, x.stamp, stream)) return;
+#endif
+            // A2 / 46-7: Pascal GP102/104/106 (sm_61) has 1/64x FP16 throughput -> use FP32 cublasSgemm!
             if (detect_arch_tuning().allow_bf16_f32_sgemm &&
                 dense_bf16_sgemm_sm61(x.mc, w, x.f32, y, n_in, n_out, T, stream)) return;
             const std::uint16_t* f16 =
@@ -782,6 +957,18 @@ void mat_apply(const MatIn& x, int ggml_type, const void* w, float* y, std::int6
         dense_q8_w8a8(x.mc, w, x.f32, y, n_in, n_out, T, x.stamp, stream)) {
         return;
     }
+#if !defined(__HIPCC__)
+    // 46-4: Ada sm_89 pre-packed FP8 E4M3 dense prefill for Q8_0 weights (strictly cc == 89, KLD-gated).
+    if (ggml_type == own::kTypeQ8_0 && x.f32 != nullptr &&
+        try_ada_fp8_dense(x.mc, ggml_type, w, x.f32, y, n_in, n_out, T, stream)) {
+        return;
+    }
+    // 46-3: Exact block-32 Q8_0 x Q8_1 INT8 TC dense prefill on Ampere/Ada (cc 80/86/89, #10804-safe!).
+    if (ggml_type == own::kTypeQ8_0 && x.f32 != nullptr &&
+        try_pb_dense_q8_tc(x.mc, w, x.f32, y, n_in, n_out, T, stream)) {
+        return;
+    }
+#endif
     // ---- MMQ FIRST, when it covers this matrix: the weight stays quantised and nothing is dequantised.
     // Reached only past the guard above, so every condition that protects decode protects this too.
     if (dense_mmq(x.mc, ggml_type, w, x.f32, y, n_in, n_out, T, x.stamp, stream)) return;

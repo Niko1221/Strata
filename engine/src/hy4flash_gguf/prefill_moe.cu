@@ -2,6 +2,11 @@
 #include "strata/hy4flash_gguf/arch_tuning.hpp"
 #include "strata/hy4flash_gguf/moe_tma_fp4_sm120.hpp"
 #include "strata/hy4flash_gguf/prefill_moe.hpp"
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+#include "strata/hy4flash_gguf/ampere_sm86_moe_v2.hpp"
+#include "strata/hy4flash_gguf/fused_moe_legacy_v2.hpp"
+#include "strata/hy4flash_gguf/pascal_dp4a_moe.hpp"
+#endif
 
 #include "pgemm/fused_moe_v2.cuh"
 #include "pgemm/pgemm_tc_legacy.cuh"
@@ -359,6 +364,76 @@ bool fused_v2_enabled() {
     return on;
 }
 
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+// 46-3: sm_86 64x128 2-stage MoE dispatch policy:
+//   1 (default): Q3_K / Q2_K on sm_86 (Stage-1 silicon: 1.24-1.28x faster on 3060/3090, cos=1.0000000!)
+//   2: force all 4 supported types (IQ2_XXS, IQ2_S, Q2_K, Q3_K) on sm_86 for A/B
+//   0: disable
+int sm86_moe_v2_mode() {
+    static const int m = [] {
+        const char* v = std::getenv("STRATA_HY4_FLASH_SM86_MOE_V2");
+        return v != nullptr ? std::atoi(v) : 1;
+    }();
+    return m;
+}
+
+bool sm86_moe_v2_selected(int gate_type, int up_type, int down_type, int dev = -1) {
+    const int mode = sm86_moe_v2_mode();
+    if (mode <= 0) return false;
+    if (!ampere_sm86::query_device_profile(dev).is_sm86) return false;
+    if (!ampere_sm86::supported_moe_triplet(gate_type, up_type, down_type)) return false;
+    if (mode >= 2) return true;
+    // Default (mode == 1): Q3_K and Q2_K where 2-stage 64x128 beats fused_moe_v2 on sm_86!
+    return (gate_type == ampere_sm86::kTypeQ3_K || gate_type == ampere_sm86::kTypeQ2_K) &&
+           (up_type   == ampere_sm86::kTypeQ3_K || up_type   == ampere_sm86::kTypeQ2_K) &&
+           (down_type == ampere_sm86::kTypeQ3_K || down_type == ampere_sm86::kTypeQ2_K);
+}
+
+bool fused_moe_legacy_v2_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_HY4_FLASH_FUSED_MOE_LEGACY_V2");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    return on;
+}
+
+void record_cnt_ptr_async(MoeCtx* mc, const int32_t* d_cnt, int n_slot, cudaStream_t st) {
+    if (mc == nullptr || d_cnt == nullptr || n_slot <= 0) return;
+    if (mc->cnt_pending && mc->cnt_stream != st && mc->cnt_ready != nullptr) {
+        (void) cudaEventSynchronize(mc->cnt_ready);
+        mc->cnt_pending = false;
+    }
+    if (mc->pinned_cnt_cap < n_slot) {
+        if (mc->cnt_pending && mc->cnt_ready != nullptr) {
+            (void) cudaEventSynchronize(mc->cnt_ready);
+            mc->cnt_pending = false;
+        }
+        if (mc->pinned_cnt) { cudaFreeHost(mc->pinned_cnt); mc->pinned_cnt = nullptr; mc->pinned_cnt_cap = 0; }
+        if (cudaHostAlloc((void**)&mc->pinned_cnt, (std::size_t) n_slot * sizeof(int32_t),
+                          strata::hy4_flash::own::host_alloc_flags(cudaHostAllocDefault)) == cudaSuccess)
+            mc->pinned_cnt_cap = n_slot;
+        else
+            cudaGetLastError();
+    }
+    if (mc->pinned_cnt == nullptr || mc->pinned_cnt_cap < n_slot) return;
+    if (mc->cnt_ready == nullptr) {
+        if (cudaEventCreateWithFlags(&mc->cnt_ready, cudaEventDisableTiming) != cudaSuccess) {
+            cudaGetLastError();
+            return;
+        }
+    }
+    if (cudaMemcpyAsync(mc->pinned_cnt, d_cnt, (std::size_t) n_slot * sizeof(int32_t),
+                        cudaMemcpyDeviceToHost, st) == cudaSuccess &&
+        cudaEventRecord(mc->cnt_ready, st) == cudaSuccess) {
+        mc->last_cnt_n = n_slot;
+        mc->cnt_stream = st;
+        mc->cnt_pending = true;
+    } else {
+        cudaGetLastError();
+    }
+}
+#endif
+
 bool fused_v2_dm16() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_HY4_FLASH_FUSED_MOE_DM16");
@@ -456,13 +531,20 @@ std::int64_t tile_opt_rows(std::int64_t total_rows, int n_expert, std::int64_t m
 
 bool moe_fused_v2_usable(int gate_type, int up_type, int down_type, int expert_dim, int expert_ff, int n_tok) {
     if (!enabled() || !fused_v2_enabled() || n_tok <= kMoeBatchMin) return false;
-    if (!FM2::supported_triplet(gate_type, up_type, down_type)) return false;
     if (expert_dim <= 0 || expert_ff <= 0 || (expert_dim % 256) != 0 || (expert_ff % 256) != 0) return false;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) {
         cudaGetLastError();
         return false;
     }
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+    // 46-2: Volta (sm_70) & Turing TC (sm_75) zero-sync fused MoE pipeline!
+    if (fused_moe_legacy_v2_enabled() && fused_moe_legacy_v2::available(dev) &&
+        fused_moe_legacy_v2::supported_triplet(gate_type, up_type, down_type)) {
+        return true;
+    }
+#endif
+    if (!FM2::supported_triplet(gate_type, up_type, down_type)) return false;
     const FM2::Backend req = fused_v2_backend();
     if (req == FM2::Backend::Mxfp8Sm120) return FM2::mxfp8_available(dev);
     if (req == FM2::Backend::Int8Tc) return FM2::int8_available(dev);
@@ -471,7 +553,22 @@ bool moe_fused_v2_usable(int gate_type, int up_type, int down_type, int expert_d
 
 std::size_t latent_moe_fused_v2_scratch_bytes(int expert_dim, int expert_ff, int n_slot, int k, int n_tok) {
     if (expert_dim <= 0 || expert_ff <= 0 || n_slot <= 0 || k <= 0 || n_tok <= kMoeBatchMin) return 0;
-    return FM2::scratch_bytes(expert_dim, expert_ff, n_slot, k, n_tok, fused_v2_dm16());
+    std::size_t b = FM2::scratch_bytes(expert_dim, expert_ff, n_slot, k, n_tok, fused_v2_dm16());
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+    int dev = 0;
+    if (cudaGetDevice(&dev) == cudaSuccess) {
+        if (fused_moe_legacy_v2_enabled() && fused_moe_legacy_v2::available(dev)) {
+            return fused_moe_legacy_v2::scratch_bytes(expert_dim, expert_ff, n_slot, k, n_tok,
+                                                      /*fused_scatter_add=*/true, /*dm16=*/false);
+        }
+        if (ampere_sm86::query_device_profile(dev).is_sm86) {
+            b = std::max(b, ampere_sm86::moe_scratch_bytes(expert_dim, expert_ff, n_slot, k, n_tok, fused_v2_dm16()));
+        }
+    } else {
+        cudaGetLastError();
+    }
+#endif
+    return b;
 }
 
 PrefillMoeV2Stats prefill_moe_v2_stats() {
@@ -818,12 +915,88 @@ bool latent_moe_experts_mmq(const float* routed_in, const ExpertGroup& grp, int 
         }
     }
 
-    // Rewrite #1 + #3: Fused MoE Prefill v2 (1x token quant, fused G+U+Clamped-SwiGLU+Q8/MXFP8,
-    // 0-ULP Q3_K/Q2_K int8 folding, GPU bucketed grouping with 0 host syncs, 3.15x less scratch).
+    // Rewrite #1 + #3 + Phase B (46-2 Volta/Turing & 46-3 Ampere sm_86):
+    // Zero-sync GPU-grouped fused Gate+Up+Clamped-SwiGLU+Q8 MoE prefill.
     if (fused_v2_enabled() && plan == nullptr && parts_out == nullptr) {
         const std::size_t base_g = by_slot ? 0 : (std::size_t) resident_base * grp.gate_stride;
         const std::size_t base_u = by_slot ? 0 : (std::size_t) resident_base * grp.up_stride;
         const std::size_t base_d = by_slot ? 0 : (std::size_t) resident_base * grp.down_stride;
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+        // 46-2: Volta (sm_70) & Turing TC (sm_75) zero-sync fused MoE v2!
+        if (fused_moe_legacy_v2_enabled() && fused_moe_legacy_v2::available() &&
+            fused_moe_legacy_v2::supported_triplet(gate_type, up_type, down_type)) {
+            fused_moe_legacy_v2::LaunchParams lpl{};
+            lpl.routed_in = routed_in;
+            lpl.weights.gate_base = static_cast<const char*>(grp.gate) + base_g;
+            lpl.weights.up_base   = static_cast<const char*>(grp.up)   + base_u;
+            lpl.weights.down_base = static_cast<const char*>(grp.down) + base_d;
+            lpl.weights.gate_stride = grp.gate_stride;
+            lpl.weights.up_stride   = grp.up_stride;
+            lpl.weights.down_stride = grp.down_stride;
+            lpl.gate_type = gate_type;
+            lpl.up_type   = up_type;
+            lpl.down_type = down_type;
+            lpl.dim       = expert_dim;
+            lpl.hidden    = expert_ff;
+            lpl.n_expert  = n_expert;
+            lpl.n_slot    = n_idx;
+            lpl.slot_of   = slot_of;
+            lpl.top_k     = k;
+            lpl.n_tok     = n_tok;
+            lpl.ids       = ids;
+            lpl.rw        = rw;
+            lpl.swiglu_clamp = swiglu_clamp;
+            lpl.latent_out = latent;
+            lpl.accumulate = accumulate;
+            lpl.fused_scatter_add = true;
+            lpl.dm16 = false;
+            lpl.scratch = scratch;
+            lpl.scratch_bytes = scratch_bytes;
+            if (fused_moe_legacy_v2::can_run(lpl) && fused_moe_legacy_v2::run_fused_moe_legacy(lpl, stream)) {
+                if (!by_slot || n_idx == n_expert) {
+                    const auto tb = fused_moe_legacy_v2::group_tables_view(scratch, (std::int64_t) n_tok * k, n_idx);
+                    record_cnt_ptr_async(moe_ctx(), tb.cnt, n_idx, static_cast<cudaStream_t>(stream));
+                }
+                return true;
+            }
+        }
+        // 46-3: Ampere sm_86 high-occupancy 64x128 2-stage L2-swizzled MoE (Q3_K / Q2_K default)!
+        if (sm86_moe_v2_selected(gate_type, up_type, down_type)) {
+            ampere_sm86::MoeLaunchParams mp{};
+            mp.routed_in = routed_in;
+            mp.weights.gate_base = static_cast<const char*>(grp.gate) + base_g;
+            mp.weights.up_base   = static_cast<const char*>(grp.up)   + base_u;
+            mp.weights.down_base = static_cast<const char*>(grp.down) + base_d;
+            mp.weights.gate_stride = grp.gate_stride;
+            mp.weights.up_stride   = grp.up_stride;
+            mp.weights.down_stride = grp.down_stride;
+            mp.gate_type = gate_type;
+            mp.up_type   = up_type;
+            mp.down_type = down_type;
+            mp.dim       = expert_dim;
+            mp.hidden    = expert_ff;
+            mp.n_expert  = n_expert;
+            mp.n_slot    = n_idx;
+            mp.slot_of   = slot_of;
+            mp.top_k     = k;
+            mp.n_tok     = n_tok;
+            mp.ids       = ids;
+            mp.rw        = rw;
+            mp.swiglu_clamp = swiglu_clamp;
+            mp.latent_out = latent;
+            mp.accumulate = accumulate;
+            mp.dm16 = fused_v2_dm16();
+            mp.scratch = scratch;
+            mp.scratch_bytes = scratch_bytes;
+            if (ampere_sm86::can_run_moe(mp) && ampere_sm86::run_sm86_moe(mp, stream)) {
+                if (!by_slot || n_idx == n_expert) {
+                    const auto tb = ampere_sm86::moe_group_tables_view(scratch, (std::int64_t) n_tok * k, n_idx);
+                    record_cnt_ptr_async(moe_ctx(), tb.cnt, n_idx, static_cast<cudaStream_t>(stream));
+                }
+                return true;
+            }
+        }
+#endif
         FM2::LaunchParams lp{};
         lp.routed_in = routed_in;
         lp.weights.gate_base = static_cast<const char*>(grp.gate) + base_g;
@@ -1127,6 +1300,41 @@ bool latent_moe_experts_fused_v2_ptrs(const float* routed_in, const ExpertGroup&
     }
     const auto st = static_cast<cudaStream_t>(stream);
     if (cudaMemcpyAsync(db, hb, total_b, cudaMemcpyHostToDevice, st) != cudaSuccess) return false;
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+    if (fused_moe_legacy_v2_enabled() && fused_moe_legacy_v2::available() &&
+        fused_moe_legacy_v2::supported_triplet(gate_type, up_type, down_type)) {
+        fused_moe_legacy_v2::LaunchParams lpl{};
+        lpl.routed_in = routed_in;
+        lpl.weights.gate_ptrs = reinterpret_cast<const void* const*>(db);
+        lpl.weights.up_ptrs   = reinterpret_cast<const void* const*>(db + ptr_arr_b);
+        lpl.weights.down_ptrs = reinterpret_cast<const void* const*>(db + 2u * ptr_arr_b);
+        lpl.gate_type = gate_type; lpl.up_type = up_type; lpl.down_type = down_type;
+        lpl.dim = expert_dim; lpl.hidden = expert_ff;
+        lpl.n_expert = n_expert; lpl.n_slot = n_expert;
+        lpl.slot_of = reinterpret_cast<const int32_t*>(db + 3u * ptr_arr_b);
+        lpl.top_k = k; lpl.n_tok = n_tok; lpl.ids = ids; lpl.rw = rw;
+        lpl.swiglu_clamp = swiglu_clamp; lpl.latent_out = latent; lpl.accumulate = accumulate;
+        lpl.fused_scatter_add = true; lpl.dm16 = false;
+        lpl.scratch = scratch; lpl.scratch_bytes = scratch_bytes;
+        if (fused_moe_legacy_v2::can_run(lpl) && fused_moe_legacy_v2::run_fused_moe_legacy(lpl, stream)) return true;
+    }
+    if (sm86_moe_v2_selected(gate_type, up_type, down_type)) {
+        ampere_sm86::MoeLaunchParams mp{};
+        mp.routed_in = routed_in;
+        mp.weights.gate_ptrs = reinterpret_cast<const void* const*>(db);
+        mp.weights.up_ptrs   = reinterpret_cast<const void* const*>(db + ptr_arr_b);
+        mp.weights.down_ptrs = reinterpret_cast<const void* const*>(db + 2u * ptr_arr_b);
+        mp.gate_type = gate_type; mp.up_type = up_type; mp.down_type = down_type;
+        mp.dim = expert_dim; mp.hidden = expert_ff;
+        mp.n_expert = n_expert; mp.n_slot = n_expert;
+        mp.slot_of = reinterpret_cast<const int32_t*>(db + 3u * ptr_arr_b);
+        mp.top_k = k; mp.n_tok = n_tok; mp.ids = ids; mp.rw = rw;
+        mp.swiglu_clamp = swiglu_clamp; mp.latent_out = latent; mp.accumulate = accumulate;
+        mp.dm16 = fused_v2_dm16();
+        mp.scratch = scratch; mp.scratch_bytes = scratch_bytes;
+        if (ampere_sm86::can_run_moe(mp) && ampere_sm86::run_sm86_moe(mp, stream)) return true;
+    }
+#endif
 
     FM2::LaunchParams lp{};
     lp.routed_in = routed_in;
@@ -1212,6 +1420,42 @@ bool latent_moe_experts_fused_v2_mixed(const float* routed_in,
     if (mc->ptr_ev[ring] != nullptr && cudaEventRecord(mc->ptr_ev[ring], st) == cudaSuccess)
         mc->ptr_pending[ring] = true;
 
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+    if (fused_moe_legacy_v2_enabled() && fused_moe_legacy_v2::available() &&
+        fused_moe_legacy_v2::supported_triplet(gate_type, up_type, down_type)) {
+        fused_moe_legacy_v2::LaunchParams lpl{};
+        lpl.routed_in = routed_in;
+        lpl.weights.gate_ptrs = reinterpret_cast<const void* const*>(db);
+        lpl.weights.up_ptrs   = reinterpret_cast<const void* const*>(db + ptr_arr_b);
+        lpl.weights.down_ptrs = reinterpret_cast<const void* const*>(db + 2u * ptr_arr_b);
+        lpl.gate_type = gate_type; lpl.up_type = up_type; lpl.down_type = down_type;
+        lpl.dim = expert_dim; lpl.hidden = expert_ff;
+        lpl.n_expert = n_expert; lpl.n_slot = n_expert;
+        lpl.slot_of = reinterpret_cast<const int32_t*>(db + 3u * ptr_arr_b);
+        lpl.top_k = k; lpl.n_tok = n_tok; lpl.ids = ids; lpl.rw = rw;
+        lpl.swiglu_clamp = swiglu_clamp; lpl.latent_out = latent; lpl.accumulate = accumulate;
+        lpl.fused_scatter_add = true; lpl.dm16 = false;
+        lpl.scratch = scratch; lpl.scratch_bytes = scratch_bytes;
+        if (fused_moe_legacy_v2::can_run(lpl) && fused_moe_legacy_v2::run_fused_moe_legacy(lpl, stream)) return true;
+    }
+    if (sm86_moe_v2_selected(gate_type, up_type, down_type)) {
+        ampere_sm86::MoeLaunchParams mp{};
+        mp.routed_in = routed_in;
+        mp.weights.gate_ptrs = reinterpret_cast<const void* const*>(db);
+        mp.weights.up_ptrs   = reinterpret_cast<const void* const*>(db + ptr_arr_b);
+        mp.weights.down_ptrs = reinterpret_cast<const void* const*>(db + 2u * ptr_arr_b);
+        mp.gate_type = gate_type; mp.up_type = up_type; mp.down_type = down_type;
+        mp.dim = expert_dim; mp.hidden = expert_ff;
+        mp.n_expert = n_expert; mp.n_slot = n_expert;
+        mp.slot_of = reinterpret_cast<const int32_t*>(db + 3u * ptr_arr_b);
+        mp.top_k = k; mp.n_tok = n_tok; mp.ids = ids; mp.rw = rw;
+        mp.swiglu_clamp = swiglu_clamp; mp.latent_out = latent; mp.accumulate = accumulate;
+        mp.dm16 = fused_v2_dm16();
+        mp.scratch = scratch; mp.scratch_bytes = scratch_bytes;
+        if (ampere_sm86::can_run_moe(mp) && ampere_sm86::run_sm86_moe(mp, stream)) return true;
+    }
+#endif
+
     FM2::LaunchParams lp{};
     lp.routed_in = routed_in;
     lp.weights.gate_ptrs = reinterpret_cast<const void* const*>(db);
@@ -1248,9 +1492,48 @@ bool latent_moe_experts_mmq_sliced(const float* routed_in, const ExpertGroup& gr
     if (routed_in == nullptr || ids == nullptr || rw == nullptr || latent == nullptr || scratch == nullptr ||
         stream == nullptr || grp.gate == nullptr || grp.up == nullptr || grp.down == nullptr)
         return false;
-    // Rewrite #1 + #3: fused_moe_v2 handles the full super-MoE batch (e.g. 4096 tok) in ONE unsliced,
+    // Rewrite #1 + #3 + Phase B (46-2 / 46-3): fused MoE handles the full super-MoE batch in ONE unsliced,
     // zero-host-sync pass using only 320 MiB scratch (0 parts_buf needed!).
     if (fused_v2_enabled()) {
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+        if (fused_moe_legacy_v2_enabled() && fused_moe_legacy_v2::available() &&
+            fused_moe_legacy_v2::supported_triplet(gate_type, up_type, down_type)) {
+            fused_moe_legacy_v2::LaunchParams lpl{};
+            lpl.routed_in = routed_in;
+            lpl.weights.gate_base = grp.gate; lpl.weights.up_base = grp.up; lpl.weights.down_base = grp.down;
+            lpl.weights.gate_stride = grp.gate_stride; lpl.weights.up_stride = grp.up_stride; lpl.weights.down_stride = grp.down_stride;
+            lpl.gate_type = gate_type; lpl.up_type = up_type; lpl.down_type = down_type;
+            lpl.dim = expert_dim; lpl.hidden = expert_ff;
+            lpl.n_expert = n_expert; lpl.n_slot = n_expert;
+            lpl.top_k = k; lpl.n_tok = n_tok; lpl.ids = ids; lpl.rw = rw;
+            lpl.swiglu_clamp = swiglu_clamp; lpl.latent_out = latent; lpl.accumulate = false;
+            lpl.fused_scatter_add = true; lpl.dm16 = false;
+            lpl.scratch = scratch; lpl.scratch_bytes = scratch_bytes;
+            if (fused_moe_legacy_v2::can_run(lpl) && fused_moe_legacy_v2::run_fused_moe_legacy(lpl, stream)) {
+                const auto tb = fused_moe_legacy_v2::group_tables_view(scratch, (std::int64_t) n_tok * k, n_expert);
+                record_cnt_ptr_async(moe_ctx(), tb.cnt, n_expert, static_cast<cudaStream_t>(stream));
+                return true;
+            }
+        }
+        if (sm86_moe_v2_selected(gate_type, up_type, down_type)) {
+            ampere_sm86::MoeLaunchParams mp{};
+            mp.routed_in = routed_in;
+            mp.weights.gate_base = grp.gate; mp.weights.up_base = grp.up; mp.weights.down_base = grp.down;
+            mp.weights.gate_stride = grp.gate_stride; mp.weights.up_stride = grp.up_stride; mp.weights.down_stride = grp.down_stride;
+            mp.gate_type = gate_type; mp.up_type = up_type; mp.down_type = down_type;
+            mp.dim = expert_dim; mp.hidden = expert_ff;
+            mp.n_expert = n_expert; mp.n_slot = n_expert;
+            mp.top_k = k; mp.n_tok = n_tok; mp.ids = ids; mp.rw = rw;
+            mp.swiglu_clamp = swiglu_clamp; mp.latent_out = latent; mp.accumulate = false;
+            mp.dm16 = fused_v2_dm16();
+            mp.scratch = scratch; mp.scratch_bytes = scratch_bytes;
+            if (ampere_sm86::can_run_moe(mp) && ampere_sm86::run_sm86_moe(mp, stream)) {
+                const auto tb = ampere_sm86::moe_group_tables_view(scratch, (std::int64_t) n_tok * k, n_expert);
+                record_cnt_ptr_async(moe_ctx(), tb.cnt, n_expert, static_cast<cudaStream_t>(stream));
+                return true;
+            }
+        }
+#endif
         FM2::LaunchParams lp{};
         lp.routed_in = routed_in;
         lp.weights.gate_base = grp.gate;
@@ -1513,13 +1796,21 @@ bool grouped_product_mmq(const void* w, int ggml_type, std::size_t head_stride, 
             return cst == CUBLAS_STATUS_SUCCESS && cudaGetLastError() == cudaSuccess;
         }
         if (bf16_mode == 2) {
-            // A2: Volta (sm_70) / Turing (sm_75) / Pascal P100 (sm_60): BF16 -> FP16 batched HMMA/FP16x2!
+            // A2 / 46-2: Volta (sm_70) / Turing (sm_75) / Pascal P100 (sm_60): BF16 -> FP16 batched HMMA/FP16x2!
             const std::size_t w_bytes = (std::size_t) total_w * sizeof(__half);
             if (mc->bf16_w_cap < w_bytes) {
                 if (mc->bf16_w_tmp) { cudaFree(mc->bf16_w_tmp); mc->bf16_w_tmp = nullptr; mc->bf16_w_cap = 0; }
                 if (cudaMalloc(&mc->bf16_w_tmp, w_bytes) != cudaSuccess) { cudaGetLastError(); return false; }
                 mc->bf16_w_cap = w_bytes;
             }
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+            if (fused_moe_legacy_v2::available()) {
+                fused_moe_legacy_v2::bf16_to_f16_clamped(w, mc->bf16_w_tmp, total_w, stream);
+                return fused_moe_legacy_v2::grouped_bf16_legacy_fp16_run(
+                    mc->bf16_w_tmp, /*w_is_f16=*/true, x, n_in, n_out, n_group, n_tok,
+                    y, scratch, scratch_bytes, mc->cublas, stream);
+            }
+#endif
             auto* w_f16 = static_cast<__half*>(mc->bf16_w_tmp);
             auto* x_f16 = static_cast<__half*>(scratch);
             bf16_to_f16_clamped_k<<<grid_for(total_w), kBlock, 0, st>>>(static_cast<const uint16_t*>(w), w_f16, total_w);
@@ -1535,13 +1826,21 @@ bool grouped_product_mmq(const void* w, int ggml_type, std::size_t head_stride, 
                 n_group, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
             return cst == CUBLAS_STATUS_SUCCESS && cudaGetLastError() == cudaSuccess;
         }
-        // A2: Pascal GP102/104/106 (sm_61): BF16 -> F32 + cublasSgemmStridedBatched (avoids 1/64x FP16!).
+        // A2 / 46-7: Pascal GP102/104/106 (sm_61): BF16 -> F32 + cublasSgemmStridedBatched (avoids 1/64x FP16!).
         const std::size_t w_bytes = (std::size_t) total_w * sizeof(float);
         if (mc->bf16_w_cap < w_bytes) {
             if (mc->bf16_w_tmp) { cudaFree(mc->bf16_w_tmp); mc->bf16_w_tmp = nullptr; mc->bf16_w_cap = 0; }
             if (cudaMalloc(&mc->bf16_w_tmp, w_bytes) != cudaSuccess) { cudaGetLastError(); return false; }
             mc->bf16_w_cap = w_bytes;
         }
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+        if (MMQ::pascal_bf16_batched_sgemm(
+                mc->cublas, static_cast<const std::uint16_t*>(w), (std::int64_t) n_in * n_out,
+                x, (std::int64_t) n_in * n_tok, y, (std::int64_t) n_out * n_tok,
+                n_in, n_out, n_tok, n_group, static_cast<float*>(mc->bf16_w_tmp), total_w, stream)) {
+            return true;
+        }
+#endif
         auto* w_f32 = static_cast<float*>(mc->bf16_w_tmp);
         bf16_to_f32_k<<<grid_for(total_w), kBlock, 0, st>>>(static_cast<const uint16_t*>(w), w_f32, total_w);
         const cublasStatus_t cst = cublasSgemmStridedBatched(

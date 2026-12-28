@@ -20,6 +20,10 @@
 #include "strata/hy4flash_gguf/own_decode.hpp"
 #include "own/verify_dedup_v2.cuh"
 #include "strata/hy4flash_gguf/arch_tuning.hpp"
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+#include "strata/hy4flash_gguf/pascal_sm61_decode_mla.hpp"
+#include "strata/hy4flash_gguf/pascal_sm60_hfma2.hpp"
+#endif
 #define GGML_COMMON_IMPL_CUDA
 #include "strata/quant/strata-quant-common.h"
 
@@ -2125,6 +2129,19 @@ void mmvq(int type, const void* weights, const void* x, float* y, int n_in, int 
         throw std::runtime_error("mmvq: dense_mmvq_q8_packed failed");
     }
     if (sm120_dense_q8_act(type, weights, x, y, n_in, n_out, ncols, stream)) return;
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+    {
+        const ArchTuning& at = cached_arch_tuning();
+        if (at.cc == 61 && sm61_mmvq_type_supported(type) &&
+            sm61_mmvq(type, weights, x, y, n_in, n_out, ncols, stream, g_rows_override.load(std::memory_order_relaxed))) {
+            return;
+        }
+        if (at.cc == 60 && sm60::sm60_type_supported(type) &&
+            sm60::sm60_hfma2_mmvq(type, weights, x, y, n_in, n_out, ncols, stream)) {
+            return;
+        }
+    }
+#endif
     static const bool smem_iq_on = [] {
         const char* e = std::getenv("STRATA_HY4_FLASH_SMEM_IQ");
         return !e || std::atoi(e) != 0;
@@ -2153,6 +2170,12 @@ bool mmvq_dual_q8(const void* w0, const void* w1, const void* x, float* y0, floa
 
 bool mmvq_pair(int type, const void* w1, const void* w2, const void* x, float* y1, float* y2, int n_in, int n_out,
                int ncols, void* stream) {
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+    if (cached_arch_tuning().cc == 61 && sm61_mmvq_type_supported(type) &&
+        sm61_mmvq_pair(type, w1, w2, x, y1, y2, n_in, n_out, ncols, stream)) {
+        return true;
+    }
+#endif
     return run_grouped("mmvq_pair", type, w1, 0, w2, 0, x, 0, y1, y2, n_in, n_out, 1, ncols, stream, nullptr,
                        kMaxGridY, false);
 }
@@ -2164,6 +2187,19 @@ void mmvq_grouped_context(int type, const void* weights, std::size_t w_stride_by
                           const int32_t* w_index, int) {
     if (sm120_moe_grouped(type, weights, w_stride_bytes, x, x_stride_bytes, y, n_in, n_out, n_group, w_index, stream))
         return;
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+    {
+        const ArchTuning& at = cached_arch_tuning();
+        if (at.cc == 61 && sm61_mmvq_type_supported(type) &&
+            sm61_mmvq_grouped(type, weights, w_stride_bytes, x, x_stride_bytes, y, n_in, n_out, n_group, 1, w_index, stream)) {
+            return;
+        }
+        if (at.cc == 60 && sm60::sm60_type_supported(type) &&
+            sm60::sm60_hfma2_mmvq_grouped(type, weights, w_stride_bytes, x, x_stride_bytes, y, n_in, n_out, n_group, 1, w_index, stream)) {
+            return;
+        }
+    }
+#endif
     run_grouped("mmvq_grouped", type, weights, w_stride_bytes, nullptr, 0, x, x_stride_bytes, y, nullptr, n_in, n_out,
                 n_group, 1, stream, w_index, kMaxGridY, true);
 }
@@ -2184,6 +2220,19 @@ bool mmvq_grouped_multi(int type, const void* weights, std::size_t w_stride_byte
                         std::size_t x_stride_bytes, float* y, int n_in, int n_out, int n_group, int ncols, void* stream,
                         const int32_t* w_index) {
     if (ncols < 1 || ncols > 16) return false;
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+    {
+        const ArchTuning& at = cached_arch_tuning();
+        if (at.cc == 61 && sm61_mmvq_type_supported(type) &&
+            sm61_mmvq_grouped(type, weights, w_stride_bytes, x, x_stride_bytes, y, n_in, n_out, n_group, ncols, w_index, stream)) {
+            return true;
+        }
+        if (at.cc == 60 && sm60::sm60_type_supported(type) &&
+            sm60::sm60_hfma2_mmvq_grouped(type, weights, w_stride_bytes, x, x_stride_bytes, y, n_in, n_out, n_group, ncols, w_index, stream)) {
+            return true;
+        }
+    }
+#endif
     return run_grouped("mmvq_grouped_multi", type, weights, w_stride_bytes, nullptr, 0, x, x_stride_bytes, y, nullptr,
                        n_in, n_out, n_group, ncols, stream, w_index, kMaxGridY, false);
 }

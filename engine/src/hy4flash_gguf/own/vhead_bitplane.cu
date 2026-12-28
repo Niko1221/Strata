@@ -49,8 +49,21 @@ namespace {
 
 constexpr float kBoundSafety = 1.005f;
 constexpr float kActFlush    = 1e-30f;
-constexpr int   kMagicI      = 0x4B400000;
-constexpr float kMagicF      = 12582912.0f;
+[[maybe_unused]] constexpr int   kMagicI      = 0x4B400000;
+[[maybe_unused]] constexpr float kMagicF      = 12582912.0f;
+
+__device__ __forceinline__ int vhead_dp4a(int a, int b, int c) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
+    return __dp4a(a, b, c);
+#else
+    int r = c;
+    r += ((a << 24) >> 24) * ((b << 24) >> 24);
+    r += ((a << 16) >> 24) * ((b << 16) >> 24);
+    r += ((a << 8) >> 24) * ((b << 8) >> 24);
+    r += (a >> 24) * (b >> 24);
+    return r;
+#endif
+}
 
 struct Q81Blk {
     float d;
@@ -90,14 +103,14 @@ __device__ __forceinline__ uint16_t f32_to_f16_round_up(float v) {
 __device__ __forceinline__ float bf16_u16_to_f32(uint16_t b) {
     return __uint_as_float(static_cast<uint32_t>(b) << 16);
 }
-__device__ __forceinline__ uint32_t unpack_s4x4(uint16_t p) {
+[[maybe_unused]] __device__ __forceinline__ uint32_t unpack_s4x4(uint16_t p) {
     const uint32_t v = static_cast<uint32_t>(p & 0x000Fu) |
                        (static_cast<uint32_t>(p & 0x00F0u) << 4) |
                        (static_cast<uint32_t>(p & 0x0F00u) << 8) |
                        (static_cast<uint32_t>(p & 0xF000u) << 12);
     return v | ((v & 0x08080808u) * 0x1Eu);
 }
-__device__ __forceinline__ float dotf_magic(int32_t d) {
+[[maybe_unused]] __device__ __forceinline__ float dotf_magic(int32_t d) {
     return __int_as_float(d) - kMagicF;
 }
 
@@ -890,7 +903,7 @@ __device__ __forceinline__ float exact_dot_q8_0_warp(const std::uint8_t* __restr
             const std::uint8_t* p = blk + 2 + j * 4;
             const int wv = static_cast<int>(static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
                                             (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24));
-            dot = __dp4a(wv, x4[j], dot);
+            dot = vhead_dp4a(wv, x4[j], dot);
         }
         sum = fmaf(dw * dx, static_cast<float>(dot), sum);
     }
@@ -928,7 +941,7 @@ __device__ __forceinline__ float exact_dot_q6_k_warp(const std::uint8_t* __restr
             const uint32_t u4 = ((vl >> (4 * i)) & 0x0F0F0F0Fu) | (((vh >> (4 * i)) << 4) & 0x30303030u);
             const uint32_t vi = ((u4 | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
             const int u = reinterpret_cast<const int*>(xb[bq8_off + 2 * i].qs)[u_idx];
-            sumf += xb[bq8_off + 2 * i].d * static_cast<float>(__dp4a(static_cast<int>(vi), u, 0) * static_cast<int>(sc[4 * i]));
+            sumf += xb[bq8_off + 2 * i].d * static_cast<float>(vhead_dp4a(static_cast<int>(vi), u, 0) * static_cast<int>(sc[4 * i]));
         }
         sum += d_all * sumf;
     }
@@ -964,8 +977,8 @@ __device__ __forceinline__ float exact_dot_q4_k_warp(const std::uint8_t* __restr
             const uint32_t ql = static_cast<uint32_t>(qp[0]) | (static_cast<uint32_t>(qp[1]) << 8) |
                                 (static_cast<uint32_t>(qp[2]) << 16) | (static_cast<uint32_t>(qp[3]) << 24);
             const uint32_t wv = (ql >> sh) & 0x0F0F0F0Fu;
-            dot1 = __dp4a(static_cast<int>(wv), x4[j], dot1);
-            sumq = __dp4a(0x01010101, x4[j], sumq);
+            dot1 = vhead_dp4a(static_cast<int>(wv), x4[j], dot1);
+            sumq = vhead_dp4a(0x01010101, x4[j], sumq);
         }
         sum = fmaf(d_sub * dx, static_cast<float>(dot1), fmaf(-m_sub * dx, static_cast<float>(sumq), sum));
     }

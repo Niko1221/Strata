@@ -374,6 +374,15 @@ void SlabTierPoolStreamer::destroy() {
 std::size_t SlabTierPoolStreamer::slab_vram_bytes() const noexcept {
     return impl_ ? impl_->total_slab_vram : 0u;
 }
+int SlabTierPoolStreamer::slab_experts() const noexcept {
+    return impl_ ? impl_->cfg.slab_experts : 0;
+}
+int SlabTierPoolStreamer::ring_depth() const noexcept {
+    return impl_ ? impl_->ring_depth : 0;
+}
+std::size_t SlabTierPoolStreamer::expert_blob_bytes() const noexcept {
+    return impl_ ? impl_->cfg.expert_blob_bytes : 0u;
+}
 
 bool SlabTierPoolStreamer::execute_layer(const void* const* tier_blob_ptrs,
                                          const void* const* host_blob_ptrs,
@@ -532,6 +541,167 @@ bool SlabTierPoolStreamer::execute_layer(const void* const* tier_blob_ptrs,
     g_slab_layers_run.fetch_add(1, std::memory_order_relaxed);
     g_slab_resident_bound.fetch_add(static_cast<std::uint64_t>(n_res), std::memory_order_relaxed);
     g_slab_misses_streamed.fetch_add(static_cast<std::uint64_t>(gpu_misses.size()), std::memory_order_relaxed);
+    g_slab_bytes_h2d.fetch_add(rep.bytes_copied_h2d, std::memory_order_relaxed);
+    g_slab_bytes_avoided_d2d.fetch_add(rep.bytes_avoided_d2d, std::memory_order_relaxed);
+
+    if (report_out != nullptr) *report_out = rep;
+    return true;
+}
+
+bool SlabTierPoolStreamer::execute_layer_3plane(const std::size_t per_bytes[3],
+                                                const void* const* tier_planes[3],
+                                                const void* const* host_planes[3],
+                                                const std::int32_t* expert_token_counts,
+                                                const SlabCompute3PlaneFn& compute_fn,
+                                                void* compute_stream,
+                                                SlabRunReport* report_out,
+                                                const SlabCopyAsyncFn& copy_async_fn,
+                                                const SlabAdmit3PlaneFn& admit_fn) {
+    if (impl_ == nullptr || !compute_fn || per_bytes == nullptr || host_planes == nullptr) return false;
+    Impl& m = *impl_;
+    const int n_exp = m.cfg.n_experts;
+    const int slab_cap = m.cfg.slab_experts;
+    const std::size_t per_sum = per_bytes[0] + per_bytes[1] + per_bytes[2];
+    if (per_sum == 0u || per_sum > m.cfg.expert_blob_bytes) return false;
+    const cudaStream_t cst = static_cast<cudaStream_t>(compute_stream);
+
+    SlabRunReport rep{};
+    rep.peak_slab_vram_bytes = m.total_slab_vram;
+
+    std::vector<std::int32_t> res_ids;
+    std::vector<std::int32_t> miss_ids;
+    res_ids.reserve(static_cast<std::size_t>(n_exp));
+    miss_ids.reserve(static_cast<std::size_t>(n_exp));
+
+    for (int e = 0; e < n_exp; ++e) {
+        const int cnt = (expert_token_counts != nullptr) ? expert_token_counts[e] : 1;
+        if (cnt <= 0) continue;
+        const bool is_res = (tier_planes != nullptr &&
+                             tier_planes[0] != nullptr && tier_planes[0][e] != nullptr &&
+                             tier_planes[1] != nullptr && tier_planes[1][e] != nullptr &&
+                             tier_planes[2] != nullptr && tier_planes[2][e] != nullptr);
+        if (is_res) res_ids.push_back(e);
+        else        miss_ids.push_back(e);
+    }
+
+    rep.resident_experts_bound = static_cast<int>(res_ids.size());
+    rep.missed_experts_streamed = static_cast<int>(miss_ids.size());
+    rep.bytes_copied_h2d = miss_ids.size() * per_sum;
+    rep.bytes_avoided_d2d = res_ids.size() * per_sum;
+
+    const int num_slabs = (static_cast<int>(miss_ids.size()) + slab_cap - 1) / slab_cap;
+    rep.num_slabs_launched = num_slabs;
+
+    auto kick_slab_h2d = [&](int s) -> bool {
+        const int ring = s % m.ring_depth;
+        if (s >= m.ring_depth) {
+            if (cudaStreamWaitEvent(m.copy_stream, m.comp_done[ring], 0) != cudaSuccess) return false;
+        }
+        const int beg = s * slab_cap;
+        const int end = std::min(beg + slab_cap, static_cast<int>(miss_ids.size()));
+        const int cnt = end - beg;
+        const std::size_t off[3] = {
+            0u,
+            static_cast<std::size_t>(cnt) * per_bytes[0],
+            static_cast<std::size_t>(cnt) * (per_bytes[0] + per_bytes[1]),
+        };
+        for (int r = 0; r < 3; ++r) {
+            int j = 0;
+            while (j < cnt) {
+                const int e0 = miss_ids[static_cast<std::size_t>(beg + j)];
+                const auto* src0 = static_cast<const std::uint8_t*>(host_planes[r][e0]);
+                if (src0 == nullptr) return false;
+                int run = 1;
+                while (j + run < cnt) {
+                    const int en = miss_ids[static_cast<std::size_t>(beg + j + run)];
+                    const auto* srcn = static_cast<const std::uint8_t*>(host_planes[r][en]);
+                    if (srcn == src0 + static_cast<std::size_t>(run) * per_bytes[r]) ++run;
+                    else break;
+                }
+                void* dst = m.d_ring_vram[ring] + off[r] + static_cast<std::size_t>(j) * per_bytes[r];
+                const std::size_t rb = static_cast<std::size_t>(run) * per_bytes[r];
+                if (copy_async_fn) {
+                    if (!copy_async_fn(dst, src0, rb, m.copy_stream)) return false;
+                } else {
+                    if (cudaMemcpyAsync(dst, src0, rb, cudaMemcpyHostToDevice, m.copy_stream) != cudaSuccess)
+                        return false;
+                }
+                j += run;
+            }
+        }
+        return cudaEventRecord(m.h2d_done[ring], m.copy_stream) == cudaSuccess;
+    };
+
+    // Kick Miss Slab 0 H2D immediately to overlap PCIe with Pass 0 (in-place TierPool resident compute)!
+    if (num_slabs > 0) {
+        if (!kick_slab_h2d(0)) return false;
+    }
+
+    std::vector<const void*> h_g(static_cast<std::size_t>(n_exp), nullptr);
+    std::vector<const void*> h_u(static_cast<std::size_t>(n_exp), nullptr);
+    std::vector<const void*> h_d(static_cast<std::size_t>(n_exp), nullptr);
+    std::vector<std::int32_t> h_mask(static_cast<std::size_t>(n_exp), -1);
+
+    int pass_idx = 0;
+    if (!res_ids.empty()) {
+        for (int e : res_ids) {
+            h_g[static_cast<std::size_t>(e)] = tier_planes[0][e];
+            h_u[static_cast<std::size_t>(e)] = tier_planes[1][e];
+            h_d[static_cast<std::size_t>(e)] = tier_planes[2][e];
+            h_mask[static_cast<std::size_t>(e)] = e;
+        }
+        if (!compute_fn(h_g.data(), h_u.data(), h_d.data(), h_mask.data(),
+                        static_cast<int>(res_ids.size()), pass_idx, compute_stream))
+            return false;
+        ++pass_idx;
+    }
+
+    for (int s = 0; s < num_slabs; ++s) {
+        const int ring = s % m.ring_depth;
+        const int beg  = s * slab_cap;
+        const int cnt  = std::min(slab_cap, static_cast<int>(miss_ids.size()) - beg);
+
+        if (cudaStreamWaitEvent(cst, m.h2d_done[ring], 0) != cudaSuccess) return false;
+        if (s + 1 < num_slabs && m.ring_depth > 1) {
+            if (!kick_slab_h2d(s + 1)) return false;
+        }
+
+        std::fill(h_mask.begin(), h_mask.end(), -1);
+        const std::size_t off[3] = {
+            0u,
+            static_cast<std::size_t>(cnt) * per_bytes[0],
+            static_cast<std::size_t>(cnt) * (per_bytes[0] + per_bytes[1]),
+        };
+        for (int j = 0; j < cnt; ++j) {
+            const int e = miss_ids[static_cast<std::size_t>(beg + j)];
+            h_g[static_cast<std::size_t>(e)] = m.d_ring_vram[ring] + off[0] + static_cast<std::size_t>(j) * per_bytes[0];
+            h_u[static_cast<std::size_t>(e)] = m.d_ring_vram[ring] + off[1] + static_cast<std::size_t>(j) * per_bytes[1];
+            h_d[static_cast<std::size_t>(e)] = m.d_ring_vram[ring] + off[2] + static_cast<std::size_t>(j) * per_bytes[2];
+            h_mask[static_cast<std::size_t>(e)] = e;
+        }
+
+        if (admit_fn) {
+            admit_fn(miss_ids.data() + beg, cnt, h_g.data(), h_u.data(), h_d.data(), compute_stream);
+        }
+        if (!compute_fn(h_g.data(), h_u.data(), h_d.data(), h_mask.data(), cnt, pass_idx, compute_stream))
+            return false;
+        ++pass_idx;
+
+        if (cudaEventRecord(m.comp_done[ring], cst) != cudaSuccess) return false;
+        if (s + 1 < num_slabs && m.ring_depth == 1) {
+            if (!kick_slab_h2d(s + 1)) return false;
+        }
+    }
+
+    // Ensure copy_stream is idle relative to compute_stream before returning so caller never races host/ring teardown.
+    if (num_slabs > 0) {
+        const int last_ring = (num_slabs - 1) % m.ring_depth;
+        if (cudaStreamWaitEvent(m.copy_stream, m.comp_done[last_ring], 0) != cudaSuccess) return false;
+    }
+
+    g_slab_layers_run.fetch_add(1, std::memory_order_relaxed);
+    g_slab_resident_bound.fetch_add(static_cast<std::uint64_t>(res_ids.size()), std::memory_order_relaxed);
+    g_slab_misses_streamed.fetch_add(static_cast<std::uint64_t>(miss_ids.size()), std::memory_order_relaxed);
     g_slab_bytes_h2d.fetch_add(rep.bytes_copied_h2d, std::memory_order_relaxed);
     g_slab_bytes_avoided_d2d.fetch_add(rep.bytes_avoided_d2d, std::memory_order_relaxed);
 

@@ -18,7 +18,16 @@ if(NOT STRATA_ENABLE_HIP AND NOT STRATA_HIP_GFX906)
       src/hy4flash_gguf/kv_vmm_elastic.cu
       src/hy4flash_gguf/dfly_cond_graph.cu
       src/hy4flash_gguf/own/overlapped_moe_v2.cu
-      src/hy4flash_gguf/own/wide_verify_w32.cu)
+      src/hy4flash_gguf/own/wide_verify_w32.cu
+      src/hy4flash_gguf/pgemm/ampere_sm86_moe_v2.cu
+      src/hy4flash_gguf/pgemm/ada_fp8_prefill.cu
+      src/hy4flash_gguf/own/vhead_bitplane.cu
+      src/hy4flash_gguf/own/slab_tierpool_v2.cu
+      src/hy4flash_gguf/pgemm/fused_moe_legacy_v2.cu
+      src/hy4flash_gguf/own/indexer_hmma_legacy.cu
+      src/hy4flash_gguf/pgemm/pascal_dp4a_moe.cu
+      src/hy4flash_gguf/own/pascal_sm61_decode_mla.cu
+      src/hy4flash_gguf/pgemm/pascal_sm60_hfma2.cu)
   set(_hy4_sm120a_archs "")
   foreach(_entry IN LISTS CMAKE_CUDA_ARCHITECTURES)
     if("${_entry}" MATCHES "^(12[01])a?(-real|-virtual)?$")
@@ -159,6 +168,15 @@ if(NOT STRATA_ENABLE_HIP AND NOT STRATA_HIP_GFX906)
   add_executable(hy4_flash_bw_c7_c11_test EXCLUDE_FROM_ALL tests/hy4flash_gguf/bw_c7_c11_test.cu)
   target_include_directories(hy4_flash_bw_c7_c11_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/pgemm)
   target_link_libraries(hy4_flash_bw_c7_c11_test PRIVATE strata_hy4_flash strata_hy4_flash_own CUDA::cudart)
+  add_executable(hy4_flash_pb_ampere_ada_test EXCLUDE_FROM_ALL tests/hy4flash_gguf/pb_ampere_ada_test.cu)
+  target_include_directories(hy4_flash_pb_ampere_ada_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/pgemm)
+  target_link_libraries(hy4_flash_pb_ampere_ada_test PRIVATE strata_hy4_flash strata_hy4_flash_own CUDA::cudart CUDA::cublas)
+  add_executable(hy4_flash_pb_volta_turing_test EXCLUDE_FROM_ALL tests/hy4flash_gguf/pb_volta_turing_test.cu)
+  target_include_directories(hy4_flash_pb_volta_turing_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/pgemm)
+  target_link_libraries(hy4_flash_pb_volta_turing_test PRIVATE strata_hy4_flash strata_hy4_flash_own CUDA::cudart CUDA::cublas)
+  add_executable(hy4_flash_pb_pascal_test EXCLUDE_FROM_ALL tests/hy4flash_gguf/pb_pascal_test.cu)
+  target_include_directories(hy4_flash_pb_pascal_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/pgemm)
+  target_link_libraries(hy4_flash_pb_pascal_test PRIVATE strata_hy4_flash strata_hy4_flash_own CUDA::cudart CUDA::cublas)
 endif()
 if(STRATA_BUILD_TESTS)
   add_executable(router_sigmoid_parity tests/hy4flash_gguf/router_test.cpp)

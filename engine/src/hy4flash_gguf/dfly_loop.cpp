@@ -614,6 +614,14 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
             const bool want_capture = have_dfly && !skip_capture;
             co.logits_last_only = (w == 1) && !want_capture;
             co.device_logits_out = (req.device_logits || use_gpu_greedy) ? &dlg : nullptr;
+            std::vector<int32_t> vhead_toks;
+            std::vector<float> vhead_scores;
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+            if (use_gpu_greedy && w >= 1 && w <= 16) {
+                co.greedy_argmax_out = &vhead_toks;
+                co.greedy_scores_out = &vhead_scores;
+            }
+#endif
             co.dfly = want_capture ? &rt.win : nullptr;
             co.speculative = offload_verify && (w > 1 || want_capture);
             co.decode_equivalent = (offload_verify && (w > 1 || want_capture)) || is_wide_chunk;
@@ -628,7 +636,8 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
             const double c_verify_ms = ms_since(tv);
             round_verify_ms += c_verify_ms;
             st.verify_ms += c_verify_ms;
-            const bool rows = (req.device_logits || use_gpu_greedy) ? dlg != nullptr : lg.size() >= (std::size_t) w * (std::size_t) vocab;
+            const bool vhead_ok = (vhead_toks.size() == (std::size_t) w && vhead_scores.size() == (std::size_t) w);
+            const bool rows = vhead_ok || ((req.device_logits || use_gpu_greedy) ? dlg != nullptr : lg.size() >= (std::size_t) w * (std::size_t) vocab);
             if (!ok || (want_capture && !rt.win.valid) || !rows)
                 return fail("dfly: verify at " + std::to_string(cur_a) + " (w " + std::to_string(w) + "): " + err);
 
@@ -636,7 +645,29 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
             bool all_matched = true;
             bool gpu_verified = false;
 #if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
-            if (use_gpu_greedy && dlg != nullptr) {
+            if (vhead_ok) {
+                gpu_verified = true;
+                dfly_cond::record_gpu_greedy_verify((std::uint64_t) w * (std::uint64_t) vocab * sizeof(float));
+                for (int j = 0; j < w; ++j) {
+                    if (!std::isfinite(vhead_scores[(std::size_t) j])) {
+                        fin = DflyFinish::nonfinite;
+                        finished = true;
+                        all_matched = false;
+                        break;
+                    }
+                    const int32_t y = vhead_toks[(std::size_t) j];
+                    const bool match = (j < chunk_kv && y == draft[verified_offset + j]);
+                    out.push_back(y);
+                    history.push_back(y);
+                    ++cm;
+                    ++m;
+                    if (match) { ++cr; ++r; }
+                    if (is_stop(y)) { fin = DflyFinish::stop; finished = true; all_matched = false; break; }
+                    if ((int) produced.size() + m >= req.max_new) { fin = DflyFinish::length; finished = true; all_matched = false; break; }
+                    if (!match) { all_matched = false; break; }
+                }
+                if (is_wide_chunk && cr > 0) own::wide_verify_w32_record_accepted((std::uint64_t) cr);
+            } else if (use_gpu_greedy && dlg != nullptr) {
                 static thread_local GpuGreedyVerifyBuf gbuf;
                 const int n_stops = (req.stop_tokens != nullptr) ? (int) req.stop_tokens->size() : 0;
                 if (gbuf.ensure(n_stops)) {

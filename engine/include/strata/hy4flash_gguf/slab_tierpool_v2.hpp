@@ -74,6 +74,26 @@ using SlabComputeFn = std::function<bool(const void* const* d_blob_ptrs,
 /// AVX2/AVX-512 CPU workers can process sparse tail experts concurrently with GPU slab streaming.
 using SlabCpuTailFn = std::function<void(const std::int32_t* tail_expert_ids, int n_tail_experts)>;
 
+/// Callback for 3-plane (`gate`, `up`, `down`) TierPool + double-buffered miss-only slab streaming.
+/// `h_gate/h_up/h_down`: host arrays `[n_experts]` of device pointers (valid where `h_mask[e] >= 0`).
+/// `h_mask`: host array `[n_experts]` (`e` if active in this pass, `-1` if skipped).
+/// `pass_idx`: `0` for in-place TierPool resident pass, `1..K` for miss-only slabs.
+using SlabCompute3PlaneFn = std::function<bool(const void* const* h_gate,
+                                               const void* const* h_up,
+                                               const void* const* h_down,
+                                               const std::int32_t* h_mask,
+                                               int n_active,
+                                               int pass_idx,
+                                               void* compute_stream)>;
+
+/// Optional async H2D copy helper (e.g. `gg.copy_expert_async`) for 3-plane slab streaming.
+using SlabCopyAsyncFn = std::function<bool(void* dst, const void* src, std::size_t bytes, void* copy_stream)>;
+
+/// Optional post-slab admission callback invoked after slab `pass_idx >= 1` H2D is ready on `compute_stream`.
+using SlabAdmit3PlaneFn = std::function<void(const std::int32_t* slab_expert_ids, int n_slab,
+                                             const void* const* h_gate, const void* const* h_up,
+                                             const void* const* h_down, void* compute_stream)>;
+
 struct SlabStreamerConfig {
     int n_experts = 512;
     int slab_experts = kDefaultSlabExperts;   ///< <= 128 experts per ring slot (bounds Q3_K VRAM to ~384 MiB/slot)
@@ -119,7 +139,25 @@ public:
                        SlabRunReport* report_out = nullptr,
                        const SlabCpuTailFn& cpu_tail_fn = {});
 
+    /// 3-plane (`gate`, `up`, `down`) in-place TierPool resident binding + double-buffered miss-only
+    /// slab streaming directly into `latent_moe_experts_fused_v2_mixed` (0 B extra D2D, 0-ULP GPU-only).
+    /// `per_bytes[3]`: exact byte size per expert for `{gate, up, down}` (sum <= cfg.expert_blob_bytes).
+    /// `tier_planes[3]`: host arrays `[n_experts]` of VRAM pointers for resident experts (`nullptr` if miss).
+    /// `host_planes[3]`: host arrays `[n_experts]` of host pointers for ALL experts (used only for misses).
+    bool execute_layer_3plane(const std::size_t per_bytes[3],
+                              const void* const* tier_planes[3],
+                              const void* const* host_planes[3],
+                              const std::int32_t* expert_token_counts,
+                              const SlabCompute3PlaneFn& compute_fn,
+                              void* compute_stream,
+                              SlabRunReport* report_out = nullptr,
+                              const SlabCopyAsyncFn& copy_async_fn = {},
+                              const SlabAdmit3PlaneFn& admit_fn = {});
+
     std::size_t slab_vram_bytes() const noexcept;
+    int slab_experts() const noexcept;
+    int ring_depth() const noexcept;
+    std::size_t expert_blob_bytes() const noexcept;
 
 private:
     struct Impl;

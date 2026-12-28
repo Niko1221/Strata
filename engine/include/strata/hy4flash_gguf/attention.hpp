@@ -9,6 +9,8 @@
 /// Gated MLA uses 192 unrotated and 64 rotary channels per query head.
 namespace strata::hy4_flash {
 
+namespace own { struct VheadBitplaneHandle; }
+
 class PeerExpertTier;
 
 /// Apply unscaled GGML normal RoPE to adjacent pairs. Channels beyond n_rot pass through.
@@ -318,6 +320,10 @@ void output_head(const float* x, const void* hc_fn, int hc_fn_type, const float*
                  /// Optional: copy the LAST `export_rows` rows of the hidden (after `output_norm`, before the LM
                  /// head's quantisation) to this device pointer, `[export_rows, n_embd]`. nullptr: nothing.
                  float* export_hidden = nullptr, int export_rows = 0,
-                 const PeerExpertTier* peer_lm = nullptr, bool peer_lm_decode = false);
+                 const PeerExpertTier* peer_lm = nullptr, bool peer_lm_decode = false,
+                 /// Phase B (46-5): Optional 4-bit exact-greedy bitplane LM head (`>= 22 GiB`, `T = 1..16`).
+                 own::VheadBitplaneHandle* vhead = nullptr,
+                 std::int32_t* vhead_tokens_out = nullptr,
+                 float* vhead_scores_out = nullptr);
 
 }  // namespace strata::hy4_flash

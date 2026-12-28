@@ -171,6 +171,12 @@ struct ForwardOptions {
     std::string expert_stats_out_path;
     /// C2: keep `output.weight` in native BF16 even on <= 16.5 GiB cards (`--lm-head-bf16`).
     bool lm_head_bf16 = false;
+    /// Phase B (46-5): Optional exact-greedy bitplane LM head output (`>= 22 GiB`, `T = 1..16`).
+    /// When set on a greedy pass without full-logits request, if `vhead_bitplane` is active it skips
+    /// the full vocab GEMV + logits D2H and fills `*greedy_argmax_out` (and optional `*greedy_scores_out`).
+    /// If `vhead_bitplane` is inactive, leaves `*greedy_argmax_out` empty so caller falls back seamlessly.
+    std::vector<int32_t>* greedy_argmax_out = nullptr;
+    std::vector<float>* greedy_scores_out = nullptr;
 };
 
 struct ForwardV3Stats {

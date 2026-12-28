@@ -19,6 +19,10 @@
 #include "own/host_alloc.hpp"
 #include "own/mla_hmma_legacy.cuh"
 #include "own/mla_indexer_v2.cuh"
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+#include "strata/hy4flash_gguf/pascal_sm61_decode_mla.hpp"
+#include "strata/hy4flash_gguf/pascal_sm60_hfma2.hpp"
+#endif
 #include "own/expert_mask_ops.cuh"
 #include "own/verify_dedup_v2.cuh"
 #include "own/sm120_backend.hpp"
@@ -1831,10 +1835,16 @@ std::size_t mla_attention_scratch_bytes(int kv_lora, int v_head, int n_head, int
 #if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
     const bool leg_hmma_maybe = mma_maybe && strata::hy4_flash::own::compute_major() < 8 &&
                                 own::mla_hmma_legacy_supported(kv_lora, kMmaRot, n_head, own::kMlaLegacyF16);
+    const bool p61_mla_maybe  = mma_maybe && strata::hy4_flash::own::compute_major() < 8 && !leg_hmma_maybe &&
+                                own::sm61_mla_supported(kv_lora, kMmaRot, n_head, own::kSm61MlaQ8_0);
+    const bool p60_mla_maybe  = mma_maybe && strata::hy4_flash::own::compute_major() < 8 && !leg_hmma_maybe && !p61_mla_maybe &&
+                                sm60::sm60_hfma2_mla_supported(kv_lora, kMmaRot, n_head, sm60::kSm60MlaQ8_0);
 #else
     const bool leg_hmma_maybe = false;
+    const bool p61_mla_maybe  = false;
+    const bool p60_mla_maybe  = false;
 #endif
-    const bool tc_gather_maybe = mma_maybe && (strata::hy4_flash::own::compute_major() >= 8 || leg_hmma_maybe);
+    const bool tc_gather_maybe = mma_maybe && (strata::hy4_flash::own::compute_major() >= 8 || leg_hmma_maybe || p61_mla_maybe || p60_mla_maybe);
     const bool bitmask_needed = max_sel > 0 && !(tc_gather_maybe && attn_gather() != 0);
     if (bitmask_needed)
         b += (std::size_t) n_tok * sel_mask_words(n_kv) * sizeof(uint32_t);
@@ -1851,6 +1861,14 @@ std::size_t mla_attention_scratch_bytes(int kv_lora, int v_head, int n_head, int
         sp = std::max(sp, own::mla_hmma_legacy_suggest_splits(n_head, sp_tok, n_kv, 0));
         if (max_sel > 0) sp = std::max(sp, own::mla_hmma_legacy_suggest_splits(n_head, sp_tok, n_kv, max_sel));
     }
+    if (p61_mla_maybe) {
+        sp = std::max(sp, own::sm61_mla_suggest_splits(n_head, sp_tok, n_kv, 0));
+        if (max_sel > 0) sp = std::max(sp, own::sm61_mla_suggest_splits(n_head, sp_tok, n_kv, max_sel));
+    }
+    if (p60_mla_maybe) {
+        sp = std::max(sp, sm60::sm60_hfma2_mla_suggest_splits(n_head, sp_tok, n_kv, 0));
+        if (max_sel > 0) sp = std::max(sp, sm60::sm60_hfma2_mla_suggest_splits(n_head, sp_tok, n_kv, max_sel));
+    }
 #endif
     if (sp > 1 || mma_maybe) {
         b += (std::size_t) n_head * n_tok * sp * kv_lora * f;
@@ -1866,7 +1884,11 @@ bool mla_per_query_supported(int kv_lora, int n_rot, int n_head, bool kv_fp16, i
 #if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
     const bool tc_ok = mla_mma_usable(kv_lora, n_rot, n_head, kv_fp16) ||
                        own::mla_hmma_legacy_supported(kv_lora, n_rot, n_head,
-                                                      kv_fp16 ? own::kMlaLegacyF16 : own::kMlaLegacyF32);
+                                                      kv_fp16 ? own::kMlaLegacyF16 : own::kMlaLegacyF32) ||
+                       own::sm61_mla_supported(kv_lora, n_rot, n_head,
+                                               kv_fp16 ? own::kSm61MlaF16 : own::kSm61MlaF32) ||
+                       sm60::sm60_hfma2_mla_supported(kv_lora, n_rot, n_head,
+                                                      kv_fp16 ? sm60::kSm60MlaF16 : sm60::kSm60MlaF32);
 #else
     const bool tc_ok = mla_mma_usable(kv_lora, n_rot, n_head, kv_fp16);
 #endif
@@ -1929,23 +1951,36 @@ void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_c
     // A2: Unlock Volta (sm_70) / Turing (sm_75) VerifyGraph & WindowGraph via per-query d_n_kv_q!
     const bool legacy_hmma = !mma && fused && leg_fmt >= 0 &&
                              own::mla_hmma_legacy_supported(kv_lora, n_rot, n_head, leg_fmt);
+    // 46-7 & 46-8: Pascal sm_61 (G=8 __dp4a) & sm_60 (G=8 __hfma2) Split-K MLA with per-query d_n_kv_q!
+    const int p_fmt = std::is_same<KvT, float>::value ? 0
+                    : std::is_same<KvT, __half>::value ? 1
+                    : std::is_same<KvT, KvQ8>::value ? 2
+                    : std::is_same<KvT, KvQ4>::value ? 4 : -1;
+    const bool pascal_sm61 = !mma && !legacy_hmma && fused && p_fmt >= 0 &&
+                             own::sm61_mla_supported(kv_lora, n_rot, n_head, p_fmt);
+    const bool pascal_sm60 = !mma && !legacy_hmma && !pascal_sm61 && fused && p_fmt >= 0 &&
+                             sm60::sm60_hfma2_mla_supported(kv_lora, n_rot, n_head, p_fmt);
 #else
     const bool legacy_hmma = false;
+    const bool pascal_sm61 = false;
+    const bool pascal_sm60 = false;
 #endif
     // Sized from `kv_stride`, the reservation, because a captured graph bakes the grid; see `mla_splits`.
-    const int n_group = (fused && !mma && !legacy_hmma) ? mla_head_group(n_head) : 1;
+    const int n_group = (fused && !mma && !legacy_hmma && !pascal_sm61 && !pascal_sm60) ? mla_head_group(n_head) : 1;
     // Per-query: every query takes the chunk count and the precision of a ONE-token call, which is what
-    // makes each of them that call's answer. Both Ampere+ MMA and Volta/Turing legacy HMMA support it.
-    if (pq != nullptr && (!(mma || legacy_hmma) || pq->n_kv == nullptr || pq->head_of == nullptr ||
+    // makes each of them that call's answer. Ampere+ MMA, Volta/Turing HMMA, and Pascal G=8 MLA all support it.
+    if (pq != nullptr && (!(mma || legacy_hmma || pascal_sm61 || pascal_sm60) || pq->n_kv == nullptr || pq->head_of == nullptr ||
                           (wv_b_type != 30 && !own::mmvq_grouped_supported(wv_b_type, 1))))
-        throw std::invalid_argument("mla_attention: the per-query mode needs a tensor-core kernel, both "
+        throw std::invalid_argument("mla_attention: the per-query mode needs a tensor-core or Pascal G=8 kernel, both "
                                     "device arrays and a grouped wv_b type (mla_per_query_supported)");
     const int q_tok = pq != nullptr ? 1 : n_tok;
     const int eff_sel_cap = (sel != nullptr && n_sel > 0) ? std::max(max_sel, n_sel) : 0;
 #if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
     const int n_split = mma ? mla_mma_splits(n_head, q_tok, kv_stride, eff_sel_cap)
                             : (legacy_hmma ? own::mla_hmma_legacy_suggest_splits(n_head, q_tok, kv_stride, eff_sel_cap)
-                                           : (fused ? mla_splits(n_head, n_tok, kv_stride, n_group) : 1));
+                                           : (pascal_sm61 ? own::sm61_mla_suggest_splits(n_head, q_tok, kv_stride, eff_sel_cap)
+                                                          : (pascal_sm60 ? sm60::sm60_hfma2_mla_suggest_splits(n_head, q_tok, kv_stride, eff_sel_cap)
+                                                                         : (fused ? mla_splits(n_head, n_tok, kv_stride, n_group) : 1))));
 #else
     const int n_split = mma ? mla_mma_splits(n_head, q_tok, kv_stride, eff_sel_cap)
                             : (fused ? mla_splits(n_head, n_tok, kv_stride, n_group) : 1);
@@ -1956,6 +1991,8 @@ void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_c
         std::fprintf(stderr, "hy4_flash attention: %s\n",
                      mma ? (mla_mma_prec(n_tok) <= 1 ? "tensor cores (Strata's mla_latent_attn, 16 heads a block, 1 FP16 plane)" : "tensor cores (Strata's mla_latent_attn, 16 heads a block, FP16 hi + lo planes)")
                      : legacy_hmma ? "legacy FP16 HMMA tensor cores (sm_70/sm_75 mla_hmma_legacy)"
+                     : pascal_sm61 ? "Pascal sm_61 G=8 shared-KV __dp4a split-K MLA (46-7)"
+                     : pascal_sm60 ? "Pascal sm_60 GP100 G=8 shared-KV __hfma2 split-K MLA (46-8)"
                      : fused ? "the scalar split-KV kernel"
                              : "the two-pass scalar kernels");
         return true;
@@ -1977,7 +2014,7 @@ void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_c
     float* head_out = take((std::size_t) v_head * n_tok * n_head * f);
     // Allocate sel_mask only for the bitmask path (gathered tensor-core sparse attention uses sel_list only,
     // allowing scratch to be sized by visible window rather than full kv_stride).
-    const bool gathered = sel != nullptr && n_sel > 0 && (mma || legacy_hmma) && max_sel > 0 && attn_gather() != 0;
+    const bool gathered = sel != nullptr && n_sel > 0 && (mma || legacy_hmma || pascal_sm61 || pascal_sm60) && max_sel > 0 && attn_gather() != 0;
     const int mask_words = (!gathered && sel != nullptr && n_sel > 0) ? sel_mask_words(kv_stride) : 0;
     uint32_t* sel_mask = mask_words > 0
                              ? (uint32_t*) take((std::size_t) n_tok * mask_words * sizeof(uint32_t))
@@ -1991,7 +2028,7 @@ void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_c
     // Allocate fixed-size buffers before giving the remaining space to q8.
     float* part = nullptr;
     float* pmd = nullptr;
-    const bool split_path = mma || legacy_hmma || (fused && (n_split > 1 || sel_mask != nullptr));
+    const bool split_path = mma || legacy_hmma || pascal_sm61 || pascal_sm60 || (fused && (n_split > 1 || sel_mask != nullptr));
     if (split_path) {
         part = take((std::size_t) n_head * n_tok * n_split * kv_lora * f);
         pmd = take((std::size_t) n_head * n_tok * n_split * 2 * f);
@@ -2135,6 +2172,68 @@ void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_c
             la.n_split = n_split;
             if (!own::mla_hmma_legacy_partials(la, stream))
                 throw std::runtime_error("mla_attention: mla_hmma_legacy_partials failed");
+        } else if (pascal_sm61) {
+            own::Sm61MlaArgs pa{};
+            pa.q_absorbed = q_absorbed;
+            pa.q_pe = q_pe;
+            pa.kv_cmpr = kv_cmpr;
+            pa.k_pe = k_pe;
+            pa.kv_format = p_fmt;
+            pa.kv_lora = kv_lora;
+            pa.n_rot = n_rot;
+            pa.n_head = n_head;
+            pa.n_tok = n_tok;
+            pa.n_kv = n_kv;
+            pa.n_kv_max = kv_stride;
+            pa.d_n_kv = pq != nullptr ? nullptr : d_n_kv;
+            pa.d_n_kv_q = d_n_kv_q;
+            pa.q_pos = q_pos;
+            pa.kv_pos = kv_pos;
+            pa.causal_window = causal_window;
+            pa.kq_scale = kq_scale;
+            pa.sel_slots = sel_list;
+            pa.n_sel = sel_list != nullptr ? n_sel : 0;
+            pa.sel_mask = sel_mask;
+            pa.mask_words = mask_words;
+            pa.sinks = sinks;
+            pa.part = part;
+            pa.pmd = pmd;
+            pa.latent_out = latent;
+            pa.n_split = n_split;
+            if (!own::sm61_mla_run(pa, stream))
+                throw std::runtime_error("mla_attention: sm61_mla_run failed");
+            whole_row_done = true;
+        } else if (pascal_sm60) {
+            sm60::Sm60MlaArgs pa{};
+            pa.q_absorbed = q_absorbed;
+            pa.q_pe = q_pe;
+            pa.kv_cmpr = kv_cmpr;
+            pa.k_pe = k_pe;
+            pa.kv_format = p_fmt;
+            pa.kv_lora = kv_lora;
+            pa.n_rot = n_rot;
+            pa.n_head = n_head;
+            pa.n_tok = n_tok;
+            pa.n_kv = n_kv;
+            pa.n_kv_max = kv_stride;
+            pa.d_n_kv = pq != nullptr ? nullptr : d_n_kv;
+            pa.d_n_kv_q = d_n_kv_q;
+            pa.q_pos = q_pos;
+            pa.kv_pos = kv_pos;
+            pa.causal_window = causal_window;
+            pa.kq_scale = kq_scale;
+            pa.sel_slots = sel_list;
+            pa.n_sel = sel_list != nullptr ? n_sel : 0;
+            pa.sel_mask = sel_mask;
+            pa.mask_words = mask_words;
+            pa.sinks = sinks;
+            pa.part = part;
+            pa.pmd = pmd;
+            pa.latent_out = latent;
+            pa.n_split = n_split;
+            if (!sm60::sm60_hfma2_mla_run(pa, stream))
+                throw std::runtime_error("mla_attention: sm60_hfma2_mla_run failed");
+            whole_row_done = true;
         } else
 #endif
         // Scalar split-KV kernels (sm_61 Pascal, sm_70 Volta, sm_75 Turing) consume sel_mask directly.

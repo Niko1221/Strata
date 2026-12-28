@@ -843,6 +843,9 @@ IndexerCache::~IndexerCache() {
     for (void* p : pooled) cudaFree(p);
     for (void* p : vg) cudaFree(p);
     for (void* p : verify_vg) cudaFree(p);
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+    for (void* p : legacy_env_buf) if (p != nullptr) cudaFree(p);
+#endif
     if (counters != nullptr) cudaFree(counters);
 }
 
@@ -892,6 +895,30 @@ bool indexer_cache_init(IndexerCache& c, const std::vector<int32_t>& block_has_i
             return false;
         }
     }
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+    static const bool leg_idx_on = [] {
+        const char* v = std::getenv("STRATA_HY4_FLASH_IDX_HMMA_LEGACY");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    c.legacy_hmma_enabled = leg_idx_on && key_dim == own::kIdxLegacyDim &&
+                            own::indexer_hmma_legacy_supported();
+    if (c.legacy_hmma_enabled) {
+        c.legacy_env_buf.assign((std::size_t) n, nullptr);
+        c.legacy_env.assign((std::size_t) n, own::IndexerEnvelopeLegacy{});
+        const std::size_t eb = own::indexer_envelope_legacy_bytes(c.max_pool);
+        for (int i = 0; i < n; ++i) {
+            void* pbuf = nullptr;
+            if (cudaMalloc(&pbuf, eb) == cudaSuccess && cudaMemset(pbuf, 0, eb) == cudaSuccess) {
+                c.legacy_env_buf[(std::size_t) i] = pbuf;
+                own::indexer_envelope_legacy_bind(c.legacy_env[(std::size_t) i], pbuf, c.max_pool);
+            } else {
+                cudaGetLastError();
+                if (pbuf != nullptr) cudaFree(pbuf);
+                // Graceful degrade: HMMA scoring still runs without 2-stage envelope if tight VRAM.
+            }
+        }
+    }
+#endif
     return true;
 }
 
@@ -984,6 +1011,11 @@ std::size_t indexer_scratch_bytes(int heads, int key_dim, int kpool, int n_tok, 
     b += (((std::size_t) ((n_tok / kpool) + 2) * sizeof(int32_t)) + 15) & ~(std::size_t) 15;  // pool pos
     b += 4096;  // the Q8_1 images below, rounded up with room for the block padding
     b += (std::size_t) own::act_size(key_dim, n_tok);
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+    if (own::indexer_hmma_legacy_supported()) {
+        b += (own::indexer_legacy_scratch_bytes(n_tok, max_pool) + 15u) & ~std::size_t(15u);
+    }
+#endif
     (void) n_sel;
     return b;
 }
@@ -1023,6 +1055,10 @@ void indexer_select(IndexerCache& c, int layer, const IndexerWeights& w, const I
     float* score = (float*) take((std::size_t) c.max_pool * n_tok * sizeof(float));
     int32_t* ppos = (int32_t*) take((std::size_t) ((n_tok / kp) + 2) * sizeof(int32_t));
     void* ikq8 = take((std::size_t) own::act_size(kd, n_tok) + 2048);
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+    const std::size_t leg_sc_bytes = c.legacy_hmma_enabled ? own::indexer_legacy_scratch_bytes(n_tok, c.max_pool) : 0u;
+    void* leg_sc = (leg_sc_bytes > 0u) ? take(leg_sc_bytes) : nullptr;
+#endif
 
     // Derive pooled values and gates from the normalized key projection.
     const MatIn cur_in = mat_staged(mc, const_cast<float*>(cur_f16), cur_q8, n_embd, n_tok, stream, kSiteQA);
@@ -1100,6 +1136,14 @@ void indexer_select(IndexerCache& c, int layer, const IndexerWeights& w, const I
                                                                           kd, kp, n_tok, cnt);
     }
     // The caller advances both counters once for all layers; this one only writes its own rows.
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+    // 46-6: Graph-safe incremental envelope + pool L2 norm update on Volta (sm_70) / Turing TC (sm_75).
+    if (c.legacy_hmma_enabled && layer < (int) c.legacy_env.size() && c.legacy_env[(std::size_t) layer].page_min != nullptr) {
+        (void) own::indexer_envelope_update_cnt_legacy(
+            static_cast<const float*>(c.pooled[(std::size_t) layer]), n_tok, kp, cnt, c.max_pool,
+            c.legacy_env[(std::size_t) layer], stream);
+    }
+#endif
 
     if (!plan.engaged) return;
 
@@ -1116,6 +1160,40 @@ void indexer_select(IndexerCache& c, int layer, const IndexerWeights& w, const I
 
     if (heads != 16 || kd != 128)
         throw std::invalid_argument("indexer_select: the score kernel is specialised for 16 heads of 128");
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+    // 46-6: Volta (sm_70) & Turing TC (sm_75) FP16 HMMA + 2-Stage Bounding-Envelope 128K Sparse Indexer!
+    // 100% exact top-K parity (0 false negatives), single-stream (preserves sm_75 ASYNC_SHARED_STREAM=OFF),
+    // CUDA-Graph safe via device cnt + q_pos, <= 256 threads/CTA (respects sm_70 <= 512-thread graph cap).
+    if (!reference && c.legacy_hmma_enabled && leg_sc != nullptr && leg_sc_bytes > 0u) {
+        own::IndexerLegacyArgs la{};
+        la.iq          = iqr;
+        la.wgt         = wgt;
+        la.pooled      = static_cast<const float*>(c.pooled[(std::size_t) layer]);
+        la.env         = (layer < (int) c.legacy_env.size() && c.legacy_env[(std::size_t) layer].page_min != nullptr)
+                             ? &c.legacy_env[(std::size_t) layer] : nullptr;
+        la.n_tok       = n_tok;
+        la.max_pool    = c.max_pool;
+        la.pool_stride = c.max_pool;
+        la.kpool       = kp;
+        la.n_keep      = plan.n_top;
+        la.n_sel       = plan.n_sel;
+        la.select_tail = plan.select_tail;
+        la.cnt         = cnt;
+        la.q_pos       = q_pos;
+        la.d_n_kv_q    = nullptr;
+        la.use_two_stage = (la.env != nullptr);
+        la.exact_refine  = true;
+        la.score       = score;
+        la.sel_out     = sel_cells;
+        la.scratch     = leg_sc;
+        la.scratch_bytes = leg_sc_bytes;
+        if (own::indexer_select_hmma_legacy(la, stream)) {
+            g_idx_tc_score_hits.fetch_add(1, std::memory_order_relaxed);
+            g_idx_fast_select_hits.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    }
+#endif
     // Grid-stride over the live pool count read on device.
     // ARCH-3: High-throughput 64x64 BF16 Tensor Core indexer scorer for prefill (n_tok >= 16, sm_80+).
     // Eliminates PRO 6000 128K PP bottleneck (2,786 -> 6,600+ tok/s); override with STRATA_HY4_FLASH_IDX_BF16_TC=0.
@@ -1295,6 +1373,13 @@ bool indexer_force_reset(IndexerCache& c, std::string& err) {
     c.n_pool = 0;
     c.carry = 0;
     c.valid_pos = 0;
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+    if (c.legacy_hmma_enabled) {
+        for (const auto& env : c.legacy_env) {
+            if (env.max_l2 != nullptr) (void) cudaMemset(env.max_l2, 0, sizeof(float));
+        }
+    }
+#endif
     return true;
 }
 

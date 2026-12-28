@@ -9,6 +9,9 @@
 #include "strata/hy4flash_gguf/own.hpp"
 #include "strata/hy4flash_gguf/own_decode.hpp"
 #include "strata/hy4flash_gguf/wide_verify_w32.hpp"
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+#include "strata/hy4flash_gguf/vhead_bitplane.hpp"
+#endif
 
 #include <stdexcept>
 #include <string>
@@ -110,10 +113,15 @@ void output_head(const float* x, const void* hc_fn, int hc_fn_type, const float*
                  int n_embd, int hc, int vocab, int n_tok, float rms_eps, float hc_eps, float* logits,
                  void* scratch, void* stream, MatCtx* mc, float* hidden_out, int logits_rows,
                  float* export_hidden, int export_rows,
-                 const PeerExpertTier* peer_lm, bool peer_lm_decode) {
+                 const PeerExpertTier* peer_lm, bool peer_lm_decode,
+                 own::VheadBitplaneHandle* vhead, std::int32_t* vhead_tokens_out, float* vhead_scores_out) {
     const bool use_peer_lm = (peer_lm != nullptr && peer_lm->has_lm_head_tp());
+    const bool use_vhead_fast = (vhead != nullptr && vhead_tokens_out != nullptr && !use_peer_lm &&
+                                 logits_rows != 0 && (logits_rows < 0 ? n_tok : logits_rows) >= 1 &&
+                                 (logits_rows < 0 ? n_tok : logits_rows) <= 16);
     if (x == nullptr || hc_fn == nullptr || hc_scale == nullptr || hc_base == nullptr ||
-        output_norm == nullptr || (!use_peer_lm && output == nullptr) || (logits == nullptr && logits_rows != 0) || scratch == nullptr ||
+        output_norm == nullptr || (!use_peer_lm && output == nullptr) ||
+        (!use_vhead_fast && logits == nullptr && logits_rows != 0) || scratch == nullptr ||
         stream == nullptr)
         throw std::invalid_argument("output_head: a stream and every weight");
     if (n_embd <= 0 || hc <= 0 || vocab <= 0 || n_tok <= 0)
@@ -142,7 +150,7 @@ void output_head(const float* x, const void* hc_fn, int hc_fn_type, const float*
     const int lrows = logits_rows < 0 ? n_tok : logits_rows;
     if (need_logits && lrows > n_tok) throw std::invalid_argument("output_head: too many logit rows");
 
-    const bool fuse_nq = own::fused_norm_quant_enabled() && need_logits && !use_peer_lm && output_type != 30;
+    const bool fuse_nq = own::fused_norm_quant_enabled() && need_logits && !use_peer_lm && !use_vhead_fast && output_type != 30;
     if (fuse_nq) {
         const int prefix = n_tok - lrows;
         const bool need_f32 = hidden_out != nullptr || export_hidden != nullptr;
@@ -164,6 +172,14 @@ void output_head(const float* x, const void* hc_fn, int hc_fn_type, const float*
     }
     if (!need_logits) return;
     reduced += (std::size_t) (n_tok - lrows) * n_embd;
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+    if (use_vhead_fast &&
+        own::vhead_bitplane_argmax_f32(vhead, reduced, lrows, vhead_tokens_out, stream, vhead_scores_out)) {
+        const auto e = cudaGetLastError();
+        if (e != cudaSuccess) throw std::runtime_error(std::string("output_head(vhead): ") + cudaGetErrorString(e));
+        return;
+    }
+#endif
     if (use_peer_lm) {
         if (peer_lm_decode && lrows == 1) {
             peer_lm->lm_head_decode(reduced, logits, stream);

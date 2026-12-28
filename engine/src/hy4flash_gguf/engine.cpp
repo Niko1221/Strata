@@ -20,6 +20,17 @@
 #include "strata/hy4flash_gguf/overlapped_moe_v2.hpp"
 #include "strata/hy4flash_gguf/prefill_moe.hpp"
 #include "strata/hy4flash_gguf/wide_verify_w32.hpp"
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+#include "strata/hy4flash_gguf/ampere_sm86_moe_v2.hpp"
+#include "strata/hy4flash_gguf/ada_fp8_prefill.hpp"
+#include "strata/hy4flash_gguf/vhead_bitplane.hpp"
+#include "strata/hy4flash_gguf/slab_tierpool_v2.hpp"
+#include "strata/hy4flash_gguf/fused_moe_legacy_v2.hpp"
+#include "strata/hy4flash_gguf/indexer_hmma_legacy.hpp"
+#include "strata/hy4flash_gguf/pascal_dp4a_moe.hpp"
+#include "strata/hy4flash_gguf/pascal_sm61_decode_mla.hpp"
+#include "strata/hy4flash_gguf/pascal_sm60_hfma2.hpp"
+#endif
 #include "strata/hy4flash_gguf/sampler.hpp"
 #include "strata/core/conversation_memory.hpp"
 #include "strata/hy4flash_gguf/serve.hpp"
@@ -646,6 +657,43 @@ int run_dfly_cli(const char* path, const Geometry& g, const char* pack, const st
                 (unsigned long long) c10s.zero_doorbell_tier0_layers, (unsigned long long) c10s.layers_launched,
                 (unsigned long long) c11s.wide_moe_calls, (unsigned long long) c11s.wide_logits_calls,
                 (unsigned long long) c11s.wide_accept_calls, (unsigned long long) c11s.total_wide_tokens);
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+            const auto s86 = ampere_sm86::stats();
+            const auto s89 = ada_fp8::stats();
+            const auto svh = own::vhead_bitplane_stats();
+            const auto ssl = own::slab_tierpool_v2_stats();
+            const auto slm = fused_moe_legacy_v2::stats();
+            const auto sli = own::indexer_hmma_legacy_stats();
+            const auto sp1m = pgemm::pascal_dp4a_moe_stats();
+            const auto sp1d = own::pascal_sm61_decode_mla_stats();
+            const auto sp0  = sm60::pascal_sm60_hfma2_stats();
+            std::fprintf(stderr,
+                "HY4_FLASH_PB_DISPATCH sm86_moe_gu=%llu sm86_moe_dn=%llu pb_q8_gemm=%llu "
+                "ada_fp8_f32=%llu ada_fp8_f16=%llu ada_l2_pins=%llu ada_l2_mib=%llu "
+                "vhead_calls=%llu vhead_toks=%llu "
+                "slab_layers=%llu slab_res=%llu slab_miss=%llu slab_h2d_mib=%llu fetch_pulls=%llu fetch_hits=%llu "
+                "leg_moe_70=%llu leg_moe_75=%llu leg_bf16=%llu leg_idx_70=%llu leg_idx_75=%llu leg_idx_2s=%llu "
+                "p61_moe=%llu p61_q8=%llu p61_bf16=%llu p61_mv=%llu p61_mla=%llu "
+                "p60_gemm=%llu p60_fp16=%llu p60_mv=%llu p60_mla=%llu\n",
+                (unsigned long long) s86.moe_gu_launches, (unsigned long long) s86.moe_down_launches,
+                (unsigned long long) s86.dense_q8_gemm_calls,
+                (unsigned long long) s89.dense_fp8_f32acc_calls, (unsigned long long) s89.dense_fp8_f16acc_calls,
+                (unsigned long long) s89.l2_pin_calls, (unsigned long long) (s89.l2_pinned_bytes >> 20),
+                (unsigned long long) svh.calls, (unsigned long long) svh.tokens_scored,
+                (unsigned long long) ssl.slab_layers_run, (unsigned long long) ssl.slab_resident_bound,
+                (unsigned long long) ssl.slab_misses_streamed, (unsigned long long) (ssl.slab_bytes_h2d >> 20),
+                (unsigned long long) ssl.fetch_graph_pulls, (unsigned long long) ssl.fetch_all_hit_skips,
+                (unsigned long long) slm.sm70_gu_launches, (unsigned long long) slm.sm75_gu_launches,
+                (unsigned long long) slm.bf16_batched_gemms,
+                (unsigned long long) sli.sm70_hmma_calls, (unsigned long long) sli.sm75_hmma_calls,
+                (unsigned long long) sli.two_stage_calls,
+                (unsigned long long) sp1m.moe_launches, (unsigned long long) sp1m.dense_q8_launches,
+                (unsigned long long) sp1m.bf16_sgemm_launches,
+                (unsigned long long) (sp1d.mmvq_launches + sp1d.mmvq_pair_launches + sp1d.mmvq_grouped_launches),
+                (unsigned long long) sp1d.mla_partial_launches,
+                (unsigned long long) sp0.gemm_launches, (unsigned long long) sp0.fp16_cublas_launches,
+                (unsigned long long) sp0.mmvq_launches, (unsigned long long) sp0.mla_partial_launches);
+#endif
         }
         if (!fo.expert_stats_out_path.empty()) {
             std::string serr;
@@ -2618,6 +2666,7 @@ int run_impl(int argc, char** argv) {
                 "res_pdl=%d l2_mib=%d smoe_max=%d c4_pf=%d async_rw=1 mla_wr=%d idx_tc2=%d hc_v2=1 eng_c2=1 "
                 "session_3tier_spill=%d "
                 "c7_vmm=%d c8_c13=%d c8_gpu_ver=%d c9_l2_win=%d c9_fp4_tc=%d c10_zd_t0=%d c11_w32=%d "
+                "pb_q8tc=%d pb_sm86_moe=%d pb_ada_fp8=%d pb_vhead=%d pb_slab=%d pb_leg_moe=%d pb_leg_idx=%d pb_p61=%d pb_p60=%d "
                 "suffix_default=%d win_graph_flat=1 dfly_cold_guard=1 draft_window=%s%s\n",
                 at_feat.name, at_feat.cc, at_feat.sm_count, at_feat.unified_memory ? 1 : 0, prefill_compute_chunk(),
                 ef_on("STRATA_HY4_FLASH_DENSE_ARENA", true) ? 1 : 0,
@@ -2667,6 +2716,19 @@ int run_impl(int argc, char** argv) {
                 sm120_moe::sm120_available() ? 1 : 0,
                 ef_on("STRATA_HY4_FLASH_C10_TIER0_ZD", true) ? 1 : 0,
                 ef_on("STRATA_HY4_FLASH_WIDE_VERIFY_W32", true) ? 1 : 0,
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+                (ef_on("STRATA_HY4_FLASH_PB_Q8_TC", true) && (at_feat.cc == 80 || at_feat.cc == 86 || at_feat.cc == 89)) ? 1 : 0,
+                (ef_on("STRATA_HY4_FLASH_SM86_MOE_V2", true) && at_feat.cc == 86) ? 1 : 0,
+                (ef_on("STRATA_HY4_FLASH_ADA_FP8_DENSE", false) && at_feat.cc == 89) ? 1 : 0,
+                (ef_on("STRATA_HY4_FLASH_VHEAD_BITPLANE", own::vhead_bitplane_auto_eligible()) && own::vhead_bitplane_hw_supported()) ? 1 : 0,
+                ef_on("STRATA_HY4_FLASH_SLAB_TIERPOOL_V2", true) ? 1 : 0,
+                (ef_on("STRATA_HY4_FLASH_FUSED_MOE_LEGACY_V2", true) && fused_moe_legacy_v2::available()) ? 1 : 0,
+                (ef_on("STRATA_HY4_FLASH_IDX_HMMA_LEGACY", true) && own::indexer_hmma_legacy_supported()) ? 1 : 0,
+                pgemm::pascal_dp4a_device_supported() ? 1 : 0,
+                sm60::sm60_device_is_gp100() ? 1 : 0,
+#else
+                0, 0, 0, 0, 0, 0, 0, 0, 0,
+#endif
                 ef_on("STRATA_HY4_FLASH_SUFFIX_DRAFT", true) ? 1 : 0,
                 dfly_window_name(draft_window), rp_feat.c_str());
         }
@@ -2690,6 +2752,7 @@ int run_impl(int argc, char** argv) {
             "q8_i8tc=%d bf16_f16=%d bf16_sg=%d q8_pack=%d pin_embd=%d out_q8=%d bf16_lm=%d "
             "res_pdl=%d l2_mib=%d smoe_max=%d c4_pf=%d async_rw=1 mla_wr=%d idx_tc2=%d hc_v2=1 eng_c2=1 "
             "c7_vmm=%d c8_c13=%d c8_gpu_ver=%d c9_l2_win=%d c9_fp4_tc=%d c10_zd_t0=%d c11_w32=%d "
+            "pb_q8tc=%d pb_sm86_moe=%d pb_ada_fp8=%d pb_vhead=%d pb_slab=%d pb_leg_moe=%d pb_leg_idx=%d pb_p61=%d pb_p60=%d "
             "suffix_default=%d win_graph_flat=1 dfly_cold_guard=1 draft_window=%s%s\n",
             at_feat.name, at_feat.cc, at_feat.sm_count, at_feat.unified_memory ? 1 : 0, prefill_compute_chunk(),
             ef_on("STRATA_HY4_FLASH_DENSE_ARENA", true) ? 1 : 0,
@@ -2737,6 +2800,19 @@ int run_impl(int argc, char** argv) {
             sm120_moe::sm120_available() ? 1 : 0,
             ef_on("STRATA_HY4_FLASH_C10_TIER0_ZD", true) ? 1 : 0,
             ef_on("STRATA_HY4_FLASH_WIDE_VERIFY_W32", true) ? 1 : 0,
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+            (ef_on("STRATA_HY4_FLASH_PB_Q8_TC", true) && (at_feat.cc == 80 || at_feat.cc == 86 || at_feat.cc == 89)) ? 1 : 0,
+            (ef_on("STRATA_HY4_FLASH_SM86_MOE_V2", true) && at_feat.cc == 86) ? 1 : 0,
+            (ef_on("STRATA_HY4_FLASH_ADA_FP8_DENSE", false) && at_feat.cc == 89) ? 1 : 0,
+            (ef_on("STRATA_HY4_FLASH_VHEAD_BITPLANE", own::vhead_bitplane_auto_eligible()) && own::vhead_bitplane_hw_supported()) ? 1 : 0,
+            ef_on("STRATA_HY4_FLASH_SLAB_TIERPOOL_V2", true) ? 1 : 0,
+            (ef_on("STRATA_HY4_FLASH_FUSED_MOE_LEGACY_V2", true) && fused_moe_legacy_v2::available()) ? 1 : 0,
+            (ef_on("STRATA_HY4_FLASH_IDX_HMMA_LEGACY", true) && own::indexer_hmma_legacy_supported()) ? 1 : 0,
+            pgemm::pascal_dp4a_device_supported() ? 1 : 0,
+            sm60::sm60_device_is_gp100() ? 1 : 0,
+#else
+            0, 0, 0, 0, 0, 0, 0, 0, 0,
+#endif
             ef_on("STRATA_HY4_FLASH_SUFFIX_DRAFT", true) ? 1 : 0,
             dfly_window_name(draft_window), rp_feat.c_str());
     }
@@ -2823,44 +2899,64 @@ int run_impl(int argc, char** argv) {
 
     for (int n = 0; n < max_new; ++n) {
         std::vector<float> logits;
+        std::vector<int32_t> vhead_toks;
+        std::vector<float> vhead_scores;
         rd.step = n;
         fo.history = &history;
         // Only use the multi-row head above the GEMM threshold.
         fo.logits_last_only = (int) step.size() > kGemmT;
+        const bool want_logits_dump = (std::getenv("HY4_FLASH_LOGITS_DIR") != nullptr);
+        const bool try_vhead = sc.greedy() && !want_logits_dump && step.size() == 1 && n > 0;
+        fo.greedy_argmax_out = try_vhead ? &vhead_toks : nullptr;
+        fo.greedy_scores_out = try_vhead ? &vhead_scores : nullptr;
         if (want_phases) fo.timing = &pt;
         const auto t0 = std::chrono::steady_clock::now();
         if (!forward_prefill(path, g, pack, step, logits, err, fo)) {
             std::fprintf(stderr, "\nhy4_flash: %s\n", err.c_str());
             return 2;
         }
-        // The last prompt row predicts the next token.
-        const std::size_t last =
-            fo.logits_last_only ? 0 : (std::size_t) ((int64_t) step.size() - 1) * vocab;
-        const int64_t argmax = sampler.pick(logits.data() + last, vocab, history);
-        if (argmax < 0) {
-            std::fprintf(stderr, "\nhy4_flash: the logits are not all finite at step %d\n", n);
-            return 2;
-        }
-        // Dump the entire logits row for each step so comparisons include non-argmax values.
-        if (const char* dir = std::getenv("HY4_FLASH_LOGITS_DIR")) {
-            char file[2048];
-            std::snprintf(file, sizeof file, "%s/step-%03d.f32", dir, n);
-            std::FILE* f = std::fopen(file, "wb");
-            if (f == nullptr) {
-                std::fprintf(stderr, "\nhy4_flash: cannot write %s\n", file);
+        fo.greedy_argmax_out = nullptr;
+        fo.greedy_scores_out = nullptr;
+        int64_t argmax = -1;
+        double argmax_logit = 0.0;
+        if (try_vhead && !vhead_toks.empty() && !vhead_scores.empty()) {
+            if (!std::isfinite(vhead_scores.back())) {
+                std::fprintf(stderr, "\nhy4_flash: the logits are not all finite at step %d\n", n);
                 return 2;
             }
-            const std::size_t wrote = std::fwrite(logits.data() + last, sizeof(float), (std::size_t) vocab, f);
-            std::fclose(f);
-            if (wrote != (std::size_t) vocab) {
-                std::fprintf(stderr, "\nhy4_flash: short write to %s\n", file);
+            argmax = (int64_t) vhead_toks.back();
+            argmax_logit = (double) vhead_scores.back();
+        } else {
+            // The last prompt row predicts the next token.
+            const std::size_t last =
+                fo.logits_last_only ? 0 : (std::size_t) ((int64_t) step.size() - 1) * vocab;
+            argmax = sampler.pick(logits.data() + last, vocab, history);
+            if (argmax < 0) {
+                std::fprintf(stderr, "\nhy4_flash: the logits are not all finite at step %d\n", n);
                 return 2;
+            }
+            argmax_logit = (double) logits[last + (std::size_t) argmax];
+            // Dump the entire logits row for each step so comparisons include non-argmax values.
+            if (const char* dir = std::getenv("HY4_FLASH_LOGITS_DIR")) {
+                char file[2048];
+                std::snprintf(file, sizeof file, "%s/step-%03d.f32", dir, n);
+                std::FILE* f = std::fopen(file, "wb");
+                if (f == nullptr) {
+                    std::fprintf(stderr, "\nhy4_flash: cannot write %s\n", file);
+                    return 2;
+                }
+                const std::size_t wrote = std::fwrite(logits.data() + last, sizeof(float), (std::size_t) vocab, f);
+                std::fclose(f);
+                if (wrote != (std::size_t) vocab) {
+                    std::fprintf(stderr, "\nhy4_flash: short write to %s\n", file);
+                    return 2;
+                }
             }
         }
         const double secs =
             std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         std::printf("  token %-2d       %lld (logit %.4f, %d cached) %.2f ms (%.2f t/s)\n", n,
-                    (long long) argmax, (double) logits[last + (std::size_t) argmax], cache.len, secs * 1e3,
+                    (long long) argmax, argmax_logit, cache.len, secs * 1e3,
                     secs > 0.0 ? 1.0 / secs : 0.0);
         // Refresh the memory report when the residency grows.
         if (dense.tier_filled != reported) {
@@ -3105,6 +3201,43 @@ int run_impl(int argc, char** argv) {
                 (unsigned long long) c10s.zero_doorbell_tier0_layers, (unsigned long long) c10s.layers_launched,
                 (unsigned long long) c11s.wide_moe_calls, (unsigned long long) c11s.wide_logits_calls,
                 (unsigned long long) c11s.wide_accept_calls, (unsigned long long) c11s.total_wide_tokens);
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+            const auto s86 = ampere_sm86::stats();
+            const auto s89 = ada_fp8::stats();
+            const auto svh = own::vhead_bitplane_stats();
+            const auto ssl = own::slab_tierpool_v2_stats();
+            const auto slm = fused_moe_legacy_v2::stats();
+            const auto sli = own::indexer_hmma_legacy_stats();
+            const auto sp1m = pgemm::pascal_dp4a_moe_stats();
+            const auto sp1d = own::pascal_sm61_decode_mla_stats();
+            const auto sp0  = sm60::pascal_sm60_hfma2_stats();
+            std::fprintf(stderr,
+                "HY4_FLASH_PB_DISPATCH sm86_moe_gu=%llu sm86_moe_dn=%llu pb_q8_gemm=%llu "
+                "ada_fp8_f32=%llu ada_fp8_f16=%llu ada_l2_pins=%llu ada_l2_mib=%llu "
+                "vhead_calls=%llu vhead_toks=%llu "
+                "slab_layers=%llu slab_res=%llu slab_miss=%llu slab_h2d_mib=%llu fetch_pulls=%llu fetch_hits=%llu "
+                "leg_moe_70=%llu leg_moe_75=%llu leg_bf16=%llu leg_idx_70=%llu leg_idx_75=%llu leg_idx_2s=%llu "
+                "p61_moe=%llu p61_q8=%llu p61_bf16=%llu p61_mv=%llu p61_mla=%llu "
+                "p60_gemm=%llu p60_fp16=%llu p60_mv=%llu p60_mla=%llu\n",
+                (unsigned long long) s86.moe_gu_launches, (unsigned long long) s86.moe_down_launches,
+                (unsigned long long) s86.dense_q8_gemm_calls,
+                (unsigned long long) s89.dense_fp8_f32acc_calls, (unsigned long long) s89.dense_fp8_f16acc_calls,
+                (unsigned long long) s89.l2_pin_calls, (unsigned long long) (s89.l2_pinned_bytes >> 20),
+                (unsigned long long) svh.calls, (unsigned long long) svh.tokens_scored,
+                (unsigned long long) ssl.slab_layers_run, (unsigned long long) ssl.slab_resident_bound,
+                (unsigned long long) ssl.slab_misses_streamed, (unsigned long long) (ssl.slab_bytes_h2d >> 20),
+                (unsigned long long) ssl.fetch_graph_pulls, (unsigned long long) ssl.fetch_all_hit_skips,
+                (unsigned long long) slm.sm70_gu_launches, (unsigned long long) slm.sm75_gu_launches,
+                (unsigned long long) slm.bf16_batched_gemms,
+                (unsigned long long) sli.sm70_hmma_calls, (unsigned long long) sli.sm75_hmma_calls,
+                (unsigned long long) sli.two_stage_calls,
+                (unsigned long long) sp1m.moe_launches, (unsigned long long) sp1m.dense_q8_launches,
+                (unsigned long long) sp1m.bf16_sgemm_launches,
+                (unsigned long long) (sp1d.mmvq_launches + sp1d.mmvq_pair_launches + sp1d.mmvq_grouped_launches),
+                (unsigned long long) sp1d.mla_partial_launches,
+                (unsigned long long) sp0.gemm_launches, (unsigned long long) sp0.fp16_cublas_launches,
+                (unsigned long long) sp0.mmvq_launches, (unsigned long long) sp0.mla_partial_launches);
+#endif
         }
         if (!fo.expert_stats_out_path.empty()) {
             std::string serr;

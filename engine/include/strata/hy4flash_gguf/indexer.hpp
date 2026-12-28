@@ -1,5 +1,8 @@
 #pragma once
 #include "strata/hy4flash_gguf/vision.hpp"
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+#include "strata/hy4flash_gguf/indexer_hmma_legacy.hpp"
+#endif
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -42,6 +45,12 @@ struct IndexerCache {
     std::vector<void*> verify_vg;
     int verify_capacity = 0, verify_base = -1, verify_tokens = 0;
     std::vector<int32_t> ids;   ///< layer index by block id, -1 when the block has no indexer
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+    /// Phase B (46-6): Volta (sm_70) & Turing (sm_75) bounding-envelope + L2 norm cache per sparse layer.
+    std::vector<void*> legacy_env_buf;
+    std::vector<own::IndexerEnvelopeLegacy> legacy_env;
+    bool legacy_hmma_enabled = false;
+#endif
 
     ~IndexerCache();
     IndexerCache() = default;

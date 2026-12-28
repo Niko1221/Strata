@@ -20,6 +20,10 @@
 #include "prompt_gemm.hpp"
 #include "pgemm_tc_legacy.cuh"
 #include "strata/hy4flash_gguf/arch_tuning.hpp"
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+#include "strata/hy4flash_gguf/pascal_dp4a_moe.hpp"
+#include "strata/hy4flash_gguf/pascal_sm60_hfma2.hpp"
+#endif
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -1274,11 +1278,24 @@ int pick_cfg(std::int64_t w_rows, std::int64_t rows_typ, int max_cfg) {
 
 }  // namespace
 
-bool built() { return cur_cc() >= 61; }
+bool built() {
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+    return cur_cc() >= 60;
+#else
+    return cur_cc() >= 61;
+#endif
+}
 
 bool supported(int t) { return type_ok(t); }
 
-bool fits(int t, std::int64_t w_rows) { return type_ok(t) && w_rows > 0 && w_rows <= (1ll << 24) && cur_cc() >= 61; }
+bool fits(int t, std::int64_t w_rows) {
+    if (!type_ok(t) || w_rows <= 0 || w_rows > (1ll << 24)) return false;
+    const int cc = cur_cc();
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+    if (cc == 60) return sm60::sm60_type_supported(t);
+#endif
+    return cc >= 61;
+}
 
 static int dense_int8_env() {
     static const int v = [] {
@@ -1354,7 +1371,11 @@ bool Context::can_run(const Product& p) const {
     if (p.type != kTypeMXFP4 && (reinterpret_cast<std::uintptr_t>(p.w) & 1)) return false;
     if (p.type != kTypeMXFP4 && (p.expert_bytes & 1)) return false;
     if (reinterpret_cast<std::uintptr_t>(p.xq) & 3) return false;
-    return cur_cc() >= 61;
+    const int cc = cur_cc();
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+    if (cc == 60) return sm60::sm60_type_supported(p.type);
+#endif
+    return cc >= 61;
 }
 
 struct Context::Impl {
@@ -1446,6 +1467,143 @@ void Context::run(const Product& p, void* stream) {
     const bool mma = at.pgemm_use_mma && cc >= 80 && g_force_path.load() == 0;
     const int max_cfg = (p.type == kTypeQ1_0) ? at.pgemm_q1_0_max_cfg : at.pgemm_max_cfg;
     const auto st = static_cast<cudaStream_t>(stream);
+
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+    // Phase B (46-8): Pascal GP100 (sm_60, Tesla P100) native FP16x2 (__hfma2) MoE & dense GEMM (ZERO __dp4a!).
+    if (cc == 60 && g_force_path.load() == 0 && sm60::sm60_type_supported(p.type)) {
+        static_assert(sizeof(TileDesc) == sizeof(sm60::Sm60TileDesc), "TileDesc/Sm60TileDesc size mismatch");
+        sm60::Sm60GemmProduct sp{};
+        sp.w = p.w;
+        sp.type = p.type;
+        sp.w_rows = p.w_rows;
+        sp.w_cols = p.w_cols;
+        sp.expert_bytes = p.expert_bytes;
+        sp.n = p.n;
+        sp.xq = p.xq;
+        sp.bounds = p.bounds;
+        sp.ids = p.ids;
+        sp.max_rows = p.max_rows;
+        sp.opt_rows = p.opt_rows;
+        sp.dst = p.dst;
+        sp.ld_dst = p.ld_dst;
+        if (bucketed_dispatch_on() && p.host_counts != nullptr && p.n > 1 && g_force_cfg.load() < 0 && impl_) {
+            auto& b1 = impl_->b1; auto& b0 = impl_->b0; auto& b3 = impl_->b3;
+            b1.clear(); b0.clear(); b3.clear();
+            for (int z = 0; z < p.n; ++z) {
+                const int c = p.host_counts[z];
+                if (c <= 0) continue;
+                int pos = 0;
+                while (c - pos > 32) { b1.push_back({z, pos}); pos += 64; }
+                while (c - pos > 8)  { b0.push_back({z, pos}); pos += 32; }
+                if (pos < c)         { b3.push_back({z, pos}); }
+            }
+            const std::size_t tot = b1.size() + b0.size() + b3.size();
+            if (tot > 0 && tot <= 65535 && impl_->ensure(dev, tot)) {
+                const int slot = impl_->next_slot;
+                impl_->next_slot = (slot + 1) % Impl::kRing;
+                if (impl_->armed[slot]) { (void) cudaEventSynchronize(impl_->ev[slot]); impl_->armed[slot] = false; }
+                TileDesc* h = impl_->h_ring[slot];
+                TileDesc* d = impl_->d_ring[slot];
+                std::size_t off = 0;
+                const std::size_t off1 = off; if (!b1.empty()) { std::memcpy(h + off, b1.data(), b1.size() * sizeof(TileDesc)); off += b1.size(); }
+                const std::size_t off0 = off; if (!b0.empty()) { std::memcpy(h + off, b0.data(), b0.size() * sizeof(TileDesc)); off += b0.size(); }
+                const std::size_t off3 = off; if (!b3.empty()) { std::memcpy(h + off, b3.data(), b3.size() * sizeof(TileDesc)); off += b3.size(); }
+                if (cudaMemcpyAsync(d, h, tot * sizeof(TileDesc), cudaMemcpyHostToDevice, st) == cudaSuccess) {
+                    bool ok60 = true;
+                    auto run60 = [&](int cfg, std::size_t b_off, std::size_t b_cnt) {
+                        if (!ok60 || b_cnt == 0) return;
+                        sm60::Sm60GemmProduct sb = sp;
+                        sb.tiles = reinterpret_cast<const sm60::Sm60TileDesc*>(d + b_off);
+                        sb.n_tiles = static_cast<std::int32_t>(b_cnt);
+                        ok60 = sm60::sm60_hfma2_gemm_run(sb, stream, cfg);
+                    };
+                    run60(2, off1, b1.size());
+                    run60(1, off0, b0.size());
+                    run60(0, off3, b3.size());
+                    if (ok60) {
+                        if (cudaEventRecord(impl_->ev[slot], st) == cudaSuccess) impl_->armed[slot] = true;
+                        g_bucketed_launches.fetch_add(1, std::memory_order_relaxed);
+                        return;
+                    }
+                }
+            }
+        }
+        if (sm60::sm60_hfma2_gemm_can_run(sp, dev) && sm60::sm60_hfma2_gemm_run(sp, stream)) {
+            g_legacy_launches.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    }
+
+    // Phase B (46-7): Pascal sm_61 (GTX 1080 Ti / P40) & non-TC sm_75 (GTX 16xx) Warp-Broadcast Dp4aTile GEMM!
+    if (g_force_path.load() == 0 && pascal_dp4a_device_supported(dev) && pascal_dp4a_type_supported(p.type)) {
+        if (p.n == 1 && p.type == kTypeQ8_0 && p.max_rows > 0 &&
+            pascal_dp4a_dense_q8(p.w, p.xq, p.dst, p.w_rows, p.w_cols, p.max_rows, p.ld_dst, stream)) {
+            g_legacy_launches.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        static_assert(sizeof(TileDesc) == sizeof(PascalTileDesc), "TileDesc/PascalTileDesc size mismatch");
+        PascalDp4aProduct pp{};
+        pp.w = p.w;
+        pp.type = p.type;
+        pp.w_rows = p.w_rows;
+        pp.w_cols = p.w_cols;
+        pp.expert_bytes = p.expert_bytes;
+        pp.n = p.n;
+        pp.xq = p.xq;
+        pp.bounds = p.bounds;
+        pp.ids = p.ids;
+        pp.max_rows = p.max_rows;
+        pp.opt_rows = p.opt_rows;
+        pp.dst = p.dst;
+        pp.ld_dst = p.ld_dst;
+        if (bucketed_dispatch_on() && p.host_counts != nullptr && p.n > 1 && g_force_cfg.load() < 0 && impl_) {
+            auto& b1 = impl_->b1; auto& b0 = impl_->b0; auto& b3 = impl_->b3;
+            b1.clear(); b0.clear(); b3.clear();
+            for (int z = 0; z < p.n; ++z) {
+                const int c = p.host_counts[z];
+                if (c <= 0) continue;
+                int pos = 0;
+                while (c - pos > 32) { b1.push_back({z, pos}); pos += 64; }
+                while (c - pos > 8)  { b0.push_back({z, pos}); pos += 32; }
+                if (pos < c)         { b3.push_back({z, pos}); }
+            }
+            const std::size_t tot = b1.size() + b0.size() + b3.size();
+            if (tot > 0 && tot <= 65535 && impl_->ensure(dev, tot)) {
+                const int slot = impl_->next_slot;
+                impl_->next_slot = (slot + 1) % Impl::kRing;
+                if (impl_->armed[slot]) { (void) cudaEventSynchronize(impl_->ev[slot]); impl_->armed[slot] = false; }
+                TileDesc* h = impl_->h_ring[slot];
+                TileDesc* d = impl_->d_ring[slot];
+                std::size_t off = 0;
+                const std::size_t off1 = off; if (!b1.empty()) { std::memcpy(h + off, b1.data(), b1.size() * sizeof(TileDesc)); off += b1.size(); }
+                const std::size_t off0 = off; if (!b0.empty()) { std::memcpy(h + off, b0.data(), b0.size() * sizeof(TileDesc)); off += b0.size(); }
+                const std::size_t off3 = off; if (!b3.empty()) { std::memcpy(h + off, b3.data(), b3.size() * sizeof(TileDesc)); off += b3.size(); }
+                if (cudaMemcpyAsync(d, h, tot * sizeof(TileDesc), cudaMemcpyHostToDevice, st) == cudaSuccess) {
+                    bool ok61 = true;
+                    auto run61 = [&](int cfg, std::size_t b_off, std::size_t b_cnt) {
+                        if (!ok61 || b_cnt == 0) return;
+                        PascalDp4aProduct pb = pp;
+                        pb.tiles = reinterpret_cast<const PascalTileDesc*>(d + b_off);
+                        pb.n_tiles = static_cast<std::int32_t>(b_cnt);
+                        ok61 = pascal_dp4a_run(pb, stream, cfg);
+                    };
+                    run61(2, off1, b1.size());
+                    run61(1, off0, b0.size());
+                    run61(0, off3, b3.size());
+                    if (ok61) {
+                        if (cudaEventRecord(impl_->ev[slot], st) == cudaSuccess) impl_->armed[slot] = true;
+                        g_bucketed_launches.fetch_add(1, std::memory_order_relaxed);
+                        return;
+                    }
+                }
+            }
+        }
+        if (pascal_dp4a_can_run(pp, dev) && pascal_dp4a_run(pp, stream)) {
+            g_legacy_launches.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    }
+#endif
 
     const bool want_legacy_tc = !mma && g_force_path.load() == 0 && (cc == 75 || cc == 70);
     LegacyProduct lp_base{};
