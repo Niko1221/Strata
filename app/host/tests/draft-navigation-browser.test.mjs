@@ -397,7 +397,9 @@ for (const partial of [false, true]) test(partial
   await page.route('**/api/chats/alpha',r=>{
     if (r.request().method()==='PUT') {
       const sent=r.request().postDataJSON();
-      Object.assign(body,sent.session || sent);
+      // Only the end of a chat is sent when the rest is saved already: from which message on, and those.
+      if (sent.from !== undefined) Object.assign(body, sent.meta, { messages: [...body.messages.slice(0, sent.from), ...sent.messages] });
+      else Object.assign(body,sent.session || sent);
       revision++;
     }
     return r.fulfill({json:{session:body,rev:revision}});
