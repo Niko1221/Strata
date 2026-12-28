@@ -847,6 +847,8 @@ struct Chunk {
     size_t stage_stride = 0;
     std::unique_ptr<Pool> readers;
     cublasHandle_t blas = nullptr;
+    uint8_t* blas_ws = nullptr;
+    size_t blas_ws_bytes = 0;
     // the busy experts' path (run_set, DS4_FAT_ROWS): one expert's weights as FP16 (gate and up, then down), the rows
     // gathered for its GEMM, the GEMM's gate | up output - fat_r rows a piece; allocated at the first use
     uint16_t *fat_w = nullptr, *fat_x = nullptr;
@@ -2344,6 +2346,18 @@ struct Model::Impl {
     }
     std::vector<std::pair<void*, size_t>> host_maps;
     bool host_pinned = false;   // host_maps page-locked (chunk > 0, when the OS let them all be: #521)
+
+    size_t lazy_vram_reserve_bytes(const Dev& d) const {
+#if defined(__CUDACC__) && !defined(STRATA_METAL) && !defined(STRATA_USE_HIP)
+        if (!file_experts) return 0;
+        cudaDeviceProp ip{};
+        if (cudaGetDeviceProperties(&ip, d.id) == cudaSuccess && ip.integrated != 0) return 0;
+        return (size_t) 96 << 20;   // headroom for post-startup lazy light_buf + split scratch
+#else
+        (void) d;
+        return 0;
+#endif
+    }
 
     template <class T>
     bool dalloc(Dev& d, T*& p, size_t n, std::string& err, size_t* acct = nullptr) {
@@ -4174,7 +4188,7 @@ struct Model::Impl {
                 size_t fr = 0, tot = 0;
                 CK(cudaMemGetInfo(&fr, &tot));
                 fr = uma_free(d.id, fr);
-                room += std::max(0.0, (double) fr - (double) ((size_t) o.reserve_mib << 20)) * o.vram_experts;
+                room += std::max(0.0, (double) fr - (double) (((size_t) o.reserve_mib << 20) + lazy_vram_reserve_bytes(d))) * o.vram_experts;
             }
             for (const Layer& l : L) all += (double) l.blob * l.n_exp;
             const double need = std::max(0.0, all - room);
@@ -4439,25 +4453,49 @@ struct Model::Impl {
         for (size_t di = 0; di < chunks.size(); ++di) {
             if (!chunks[di] || chunks[di]->blas == nullptr) continue;
             Chunk& c = *chunks[di];
-            if (c.C < T) continue;
-            cudaSetDevice(devs[di].id);
-            (void) cublasSgemm(c.blas, CUBLAS_OP_T, CUBLAS_OP_N, n_mix, T, hcd, &one, c.h, hcd, c.h, hcd, &zero, c.mix, 32);
-            const int ns[2] = {256, 32};
-            std::string dummy;
-            for (int n : ns)
-                (void) gemm_f16_ex(c, n, T, D, one, c.w16, D, c.x16, D, zero, c.y, n, dummy);
-            (void) cudaStreamSynchronize(devs[di].st);
+            Dev& d = devs[di];
+            cudaSetDevice(d.id);
+            if (c.borrow || !c.h || !c.mix || !c.x16 || !c.y) {
+                const int T_w = std::min(T, kWin);
+                const int n_mix_w = std::min(std::min(n_mix, kWin), 32);
+                if (T_w > 0 && n_mix_w > 0 && d.h != nullptr && d.mix != nullptr) {
+                    (void) cublasSgemm(c.blas, CUBLAS_OP_T, CUBLAS_OP_N, n_mix_w, T_w, hcd, &one, d.h, hcd, d.h, hcd, &zero, d.mix, 32);
+                }
+                if (T_w > 0 && c.w16 != nullptr && c.w16_elems >= (size_t) 256 * (size_t) D &&
+                    d.emb_rows != nullptr && d.ao != nullptr && D >= 256) {
+                    const int ns[2] = {256, 32};
+                    std::string dummy;
+                    for (int n : ns)
+                        (void) gemm_f16_ex(c, n, T_w, D, one, c.w16, D, d.emb_rows, D, zero, d.ao, n, dummy);
+                }
+            } else {
+                if (c.C >= std::max(T, n_mix)) {
+                    (void) cublasSgemm(c.blas, CUBLAS_OP_T, CUBLAS_OP_N, n_mix, T, hcd, &one, c.h, hcd, c.h, hcd, &zero, c.mix, 32);
+                }
+                if (c.C >= T && c.w16 != nullptr && c.w16_elems >= (size_t) 256 * (size_t) D && D >= 256) {
+                    const int ns[2] = {256, 32};
+                    std::string dummy;
+                    for (int n : ns)
+                        (void) gemm_f16_ex(c, n, T, D, one, c.w16, D, c.x16, D, zero, c.y, n, dummy);
+                }
+            }
+            (void) cudaStreamSynchronize(d.st);
             (void) cudaGetLastError();
         }
     }
     // The warm-up runs once the model is loaded, on a thread of its own: HIP serialises the BLAS start with the store's page-locked
     // arena (measured: beside the store's read it finished only when the read did, 21 s, and load still grew by its 3.5 s), so
-    // it cannot hide inside the load; after it, a person typing gives it the seconds it needs.  A chunked pass that starts first
-    // waits for it (warm_mu) - never later than that pass would have been without it - and a warm-up that finds the flow already
-    // used does nothing.  DS4_WARM=0 turns it off.
+    // it cannot hide inside the load; after it, a person typing gives it the seconds it needs.  Any decode/forward path that
+    // starts first joins it via join_warm() so warm_bg can never race devs[di].st or d.* buffers.  DS4_WARM=0 turns it off.
     std::mutex warm_mu;
     std::atomic<bool> flow_used{false};
+    std::atomic<bool> warm_done{true};
     std::thread warm_bg;
+    void join_warm() {
+        if (warm_done.load(std::memory_order_acquire)) return;
+        flow_used.store(true, std::memory_order_release);
+        std::lock_guard<std::mutex> lk(warm_mu);
+    }
     void start_warm() {
 #if defined(STRATA_METAL)
         // Not on Metal: warm_flow() calls cublasSgemm / cublasGemmEx on tiny scratch inputs, and the Metal compatibility layer
@@ -4466,9 +4504,11 @@ struct Model::Impl {
         return;
 #endif
         if (chunk <= 0 ||(std::getenv("DS4_WARM") && std::atoi(std::getenv("DS4_WARM")) == 0)) return;
+        warm_done.store(false, std::memory_order_release);
         warm_bg = std::thread([this] {
             std::lock_guard<std::mutex> lk(warm_mu);
-            if (flow_used.load() || quit.load()) return;
+            struct Done { std::atomic<bool>& f; ~Done() { f.store(true, std::memory_order_release); } } done{warm_done};
+            if (flow_used.load(std::memory_order_acquire) || quit.load()) return;
             const double tw = now_ms();
             warm_flow();
             if (o.verbose) std::fprintf(stderr, "ds4: prompt path warmed up in %.0f ms\n", now_ms() - tw);
@@ -4800,6 +4840,21 @@ struct Model::Impl {
                 err = "cuBLAS on CUDA" + std::to_string(d.id);
                 return false;
             }
+#if defined(__CUDACC__) && !defined(STRATA_METAL) && !defined(STRATA_USE_HIP)
+            {
+                const char* ws_env = std::getenv("DS4_CUBLAS_WS_MB");
+                const int ws_mb = ws_env ? std::max(0, std::atoi(ws_env)) : 32;
+                if (ws_mb > 0) {
+                    const size_t ws_bytes = (size_t) ws_mb << 20;
+                    if (!dalloc(d, c.blas_ws, ws_bytes, err)) return false;
+                    c.blas_ws_bytes = ws_bytes;
+                    if (cublasSetWorkspace(c.blas, c.blas_ws, c.blas_ws_bytes) != CUBLAS_STATUS_SUCCESS) {
+                        err = "cuBLAS workspace on CUDA" + std::to_string(d.id);
+                        return false;
+                    }
+                }
+            }
+#endif
             // (the hand-offs between groups: none where one group holds every layer - a chunk's h alone is 80 KB a row)
             const bool hands = d.mi == 0 && groups.size() > 1;
             for (int sl = 0; sl < 2; ++sl) {
@@ -6321,7 +6376,7 @@ struct Model::Impl {
             cudaSetDevice(d.id);
             size_t fr = 0, tot = 0;
             CK(mem_info(&fr, &tot));
-            const double room_e = std::max(0.0, (double) fr - (double) ((size_t) o.reserve_mib << 20)) * o.vram_experts;
+            const double room_e = std::max(0.0, (double) fr - (double) (((size_t) o.reserve_mib << 20) + lazy_vram_reserve_bytes(d))) * o.vram_experts;
             size_t need = lay_chunk(c, chunk, nullptr, 2);
             double dev_exp = 0.0;
             for (const Layer& l : L)
@@ -6383,7 +6438,8 @@ struct Model::Impl {
                     uma_extra = (4.0 + 2.0e-4 * std::max(0.0, (double) o.max_context - 16384.0)) * (double) (1ull << 30);
                     if (const char* v = std::getenv("DS4_UMA_GPU_RESERVE_GB")) uma_extra = std::atof(v) * (double) (1ull << 30);
                 }
-                budget = std::min(budget, std::max(0.0, ((double) fr - (double) ((size_t) o.reserve_mib << 20) - uma_extra)) *
+                const size_t lazy_r = lazy_vram_reserve_bytes(devs[(size_t) m]);
+                budget = std::min(budget, std::max(0.0, ((double) fr - (double) (((size_t) o.reserve_mib << 20) + lazy_r) - uma_extra)) *
                                               o.vram_experts);
 #if defined(STRATA_METAL)
                 if (o.vram_experts_auto && std::getenv("DS4_NO_AUTO_VX") == nullptr) {
@@ -12530,6 +12586,7 @@ struct Model::Impl {
         return ok;
     }
     bool draft_(int y, std::vector<int>& out, std::vector<float>& conf, std::string& err) {
+        join_warm();
         out.clear();
         conf.clear();
         const int T = g.d_block, D = g.dim, H = g.hc, V = g.vocab, R = g.d_rank;
@@ -12747,6 +12804,7 @@ struct Model::Impl {
     }
     bool draft_multi_(const int* sv, const int* ys, int n, std::vector<std::vector<int>>& out,
                       std::vector<std::vector<float>>& conf, std::string& err) {
+        join_warm();
         const int T = g.d_block, D = g.dim, H = g.hc, V = g.vocab, R = g.d_rank, NR = n * T;
         WinPlan dp;   // (the rows: conversation sv[c]'s block at rows c * T .., its positions pos ..)
         dp.nrow = NR;
@@ -13101,6 +13159,7 @@ struct Model::Impl {
 
     // ---- a window: T tokens at positions pos .. pos + T - 1 through every layer; the logits of its last `logits` rows
     bool step(int token, bool want_logits, std::string& err) {
+        join_warm();
         tok_ab_begin();
         const bool ok = forward(&token, 1, want_logits ? 1 : 0, err);
         tok_ab_end(1, ok);
@@ -13779,8 +13838,12 @@ struct Model::Impl {
         Chunk& c = *chunks[(size_t) member(L0, mi).dev];
         float* const h0 = c.h;
         float* const pre0 = c.pre;
+        int* const topk0 = c.topk;
+        int* const cand0 = c.cand;
         c.h += (size_t) r0 * g.hc * g.dim;
         c.pre += (size_t) r0 * 8;
+        if (c.topk != nullptr) c.topk += (size_t) r0 * topk_stride();
+        if (c.cand != nullptr) c.cand += (size_t) r0 * cand_stride();
         WinPlan w1 = wp;
         w1.snap_n = 0;
         for (int i = 0; i < wp.snap_n; ++i)
@@ -13791,6 +13854,8 @@ struct Model::Impl {
         const bool ok = layer_chunk(L0, mi, p0 + r0, T - r0, w1, S, err);
         c.h = h0;
         c.pre = pre0;
+        c.topk = topk0;
+        c.cand = cand0;
         return ok;
     }
 
@@ -13920,11 +13985,29 @@ struct Model::Impl {
         const int D = g.dim, H = g.hc, nk = (int) run.T.size();
         Streamer S;
         const int B = std::max(1, c.ring_n / Chunk::kParts);
+        struct IoDrainGuard {
+            Impl* self;
+            Chunk& c;
+            int dev_id;
+            bool armed = false;
+            ~IoDrainGuard() {
+                if (!armed || !c.flow) return;
+                if (c.io) {
+                    for (size_t i = c.base; i < c.n_read; ++i)
+                        while (self->fit(c, i).left.load(std::memory_order_acquire) != 0) c.io->wait_any(500);
+                }
+                if (c.cs != nullptr) {
+                    cudaSetDevice(dev_id);
+                    (void) cudaStreamSynchronize(c.cs);
+                }
+            }
+        } io_drain{this, c, d.id, false};
         if (c.flow) {   // (the flow decides its streams as the layers route; nothing planned here)
             CK(cudaStreamSynchronize(s));
             CK(cudaStreamSynchronize(c.cs));
             c.items.clear();
             c.base = c.n_read = c.n_dma = c.n_comp = 0;
+            io_drain.armed = true;
             c.n_file = 0;
             std::fill(c.stage_item.begin(), c.stage_item.end(), -1);
             c.fl_layers.clear();
@@ -14554,6 +14637,18 @@ struct Model::Impl {
         if (!any) return true;
         cache_drain();
         if (ln_one || ln_land || rc_in_tail()) rc_drain();   // (none of them: v1.1.27's path, no wait)
+        for (size_t di = 0; di < chunks.size(); ++di) {
+            if (chunks[di] == nullptr || !chunks[di]->borrow) continue;
+            Chunk& c = *chunks[di];
+            if (c.cs != nullptr) {
+                cudaSetDevice(devs[di].id);
+                const cudaError_t cse = cudaStreamSynchronize(c.cs);
+                if (cse != cudaSuccess) {
+                    err = std::string("borrow_begin c.cs sync failed: ") + cudaGetErrorString(cse);
+                    return false;
+                }
+            }
+        }
         // Consume per-step tail-slot mutation notifications recorded since the last backup.
         const uint64_t all_dirty = tail_dirty_all.exchange(0, std::memory_order_acq_rel);
         for (size_t di = 0; di < devs.size(); ++di) {
@@ -14972,8 +15067,7 @@ struct Model::Impl {
             return false;
         }
         if (n < 1) return true;
-        flow_used.store(true);
-        std::lock_guard<std::mutex> warm_lk(warm_mu);   // (the warm-up, if it is running, finishes first)
+        join_warm();   // (the warm-up, if it is running, finishes first)
         if (pos + n > o.max_context) {
             err = "the context is full";
             return false;
@@ -15604,6 +15698,7 @@ struct Model::Impl {
     }
 
     bool forward(const int* tk, int T, int logits_rows, std::string& err, int seed_rows = -1) {
+        join_warm();
 #if defined(STRATA_METAL)
         struct BusyAll {   // DS4_BUSY_ALL: the GPU is held busy for the whole step (the host gaps between its bursts too)
             bool on;
@@ -16967,6 +17062,7 @@ struct Model::Impl {
     // the indexer's top k) through the window code a row at a time (layer(), attn_core); the Engram rows by its own
     // tokens; the drafter's rings seeded for each conversation as its own step seeds them.
     bool step_multi(const int* sv, const int* tk, int T, std::string& err) {
+        join_warm();
         if (T < 1 || T > kWin) {
             err = "a multi step of " + std::to_string(T) + " rows";
             return false;
@@ -16993,6 +17089,7 @@ struct Model::Impl {
     // `spec` each run is a verify window (its backups kept, its drafter rings left for verify_multi to seed with the
     // rows it keeps), without it every row seeds its conversation's drafter rings here (Project Maya #611)
     bool step_runs(const int* sv, const int* const* toks, const int* lens, int n, bool spec, std::string& err) {
+        join_warm();
         if (sqs.empty()) {
             err = "one conversation (no --parallel)";
             return false;

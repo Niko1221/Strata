@@ -3443,17 +3443,23 @@ struct LightBuf {
 };
 std::mutex g_lmu;
 std::map<std::pair<int, cudaStream_t>, LightBuf> g_light;   // (device, stream): the default stream 0 is one handle on every device
-LightBuf* light_buf(cudaStream_t s, int k) {
+LightBuf* light_buf(cudaStream_t s, int n_exp, int k) {
     std::lock_guard<std::mutex> lk(g_lmu);
     int dev = 0;
     cudaGetDevice(&dev);
     LightBuf& b = g_light[{dev, s}];
-    const size_t need = (size_t) kLightMaxExp * kLightRows * (size_t) std::max(k, 8192);
+    const size_t eff_exp = (size_t) std::min(std::max(n_exp, 1), kLightMaxExp);
+    const size_t eff_k = (size_t) std::max(k, 256);
+    const size_t need = eff_exp * (size_t) kLightRows * eff_k;
     if (b.cap < need) {
         if (b.q != nullptr) cudaFree(b.q);
         if (b.d != nullptr) cudaFree(b.d);
         b = LightBuf{};
         if (cudaMalloc(&b.q, need) != cudaSuccess || cudaMalloc(&b.d, need / 32 * sizeof(float)) != cudaSuccess) {
+            if (b.q != nullptr) cudaFree(b.q);
+            if (b.d != nullptr) cudaFree(b.d);
+            b = LightBuf{};
+            (void) cudaGetLastError();
             std::fprintf(stderr, "ds4 iq: the light sets' scratch (%zu MB) failed\n", need >> 20);
             return nullptr;
         }
@@ -3493,7 +3499,7 @@ void launch_light(const SetArgs& a, const LightBuf& b, int max_light, cudaStream
 }
 bool light_set(const SetArgs& a, bool gu, cudaStream_t s, int max_light = kLightRows) {
     const int K = gu ? a.n_embd : a.n_ff;
-    LightBuf* b = light_buf(s, K);
+    LightBuf* b = light_buf(s, a.n_exp, std::max(a.n_embd, a.n_ff));
     if (b == nullptr) return false;
     const dim3 gq((unsigned) ((K / 32 + kWarps - 1) / kWarps), (unsigned) (a.n_exp * kLightRows));
     strata_ds4_launch(light_q8_kernel, gq, kThreads, 0, s, gu ? a.xf : nullptr, gu ? nullptr : a.xh, a.idx, a.ldx, K, a.bounds,
