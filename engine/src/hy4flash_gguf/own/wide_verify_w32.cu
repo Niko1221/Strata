@@ -300,16 +300,21 @@ __global__ void __launch_bounds__(256) k_wide_argmax_rows(
     std::int32_t* __restrict__ argmax_out) {
     __shared__ float s_val[8];
     __shared__ std::int32_t s_idx[8];
+    __shared__ int s_nf[8];
 
     const int t = blockIdx.x;
     if (t >= n_tok) return;
     const float* row = logits + static_cast<std::size_t>(t) * static_cast<std::size_t>(vocab_size);
 
-    float best_v = -1.0e38f;
-    std::int32_t best_i = 0;
+    float best_v = -__int_as_float(0x7F800000);
+    std::int32_t best_i = vocab_size;
+    int bad = 0;
     for (int i = threadIdx.x; i < vocab_size; i += blockDim.x) {
         const float v = row[i];
-        if (v > best_v || (v == best_v && i < best_i)) {
+        const std::uint32_t bits = __float_as_uint(v);
+        if ((bits & 0x7F800000u) == 0x7F800000u) {
+            bad = 1;
+        } else if (v > best_v || (v == best_v && i < best_i)) {
             best_v = v;
             best_i = i;
         }
@@ -321,24 +326,29 @@ __global__ void __launch_bounds__(256) k_wide_argmax_rows(
     for (int o = 16; o > 0; o >>= 1) {
         const float ov = __shfl_xor_sync(0xffffffffu, best_v, o);
         const std::int32_t oi = __shfl_xor_sync(0xffffffffu, best_i, o);
+        const int ob = __shfl_xor_sync(0xffffffffu, bad, o);
+        bad |= ob;
         if (ov > best_v || (ov == best_v && oi < best_i)) {
             best_v = ov;
             best_i = oi;
         }
     }
-    if (lane == 0) { s_val[warp] = best_v; s_idx[warp] = best_i; }
+    if (lane == 0) { s_val[warp] = best_v; s_idx[warp] = best_i; s_nf[warp] = bad; }
     __syncthreads();
 
     if (warp == 0) {
-        float bv = (lane < 8) ? s_val[lane] : -1.0e38f;
-        std::int32_t bi = (lane < 8) ? s_idx[lane] : 0;
+        float bv = (lane < 8) ? s_val[lane] : -__int_as_float(0x7F800000);
+        std::int32_t bi = (lane < 8) ? s_idx[lane] : vocab_size;
+        int bn = (lane < 8) ? s_nf[lane] : 0;
 #pragma unroll
         for (int o = 4; o > 0; o >>= 1) {
             const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
             const std::int32_t oi = __shfl_xor_sync(0xffffffffu, bi, o);
+            const int ob = __shfl_xor_sync(0xffffffffu, bn, o);
+            bn |= ob;
             if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
         }
-        if (lane == 0) argmax_out[t] = bi;
+        if (lane == 0) argmax_out[t] = (bn != 0 || bi >= vocab_size) ? -1 : bi;
     }
 }
 
@@ -354,6 +364,7 @@ __global__ void __launch_bounds__(32) k_wide_accept_prefix(
     int accepted = 0;
     int emitted_cnt = 0;
     int stopped = 0;
+    int nonfinite = 0;
 
     auto is_stop = [&](std::int32_t tok) {
         for (int s = 0; s < n_stops; ++s) {
@@ -366,6 +377,10 @@ __global__ void __launch_bounds__(32) k_wide_accept_prefix(
     // Compare target_argmax[t] against draft_toks[t + 1]!
     for (int t = 0; t < n_tok; ++t) {
         const std::int32_t pred = target_argmax[t];
+        if (pred < 0) {
+            nonfinite = 1;
+            break;
+        }
         verdict->emitted[emitted_cnt++] = pred;
         if (is_stop(pred)) {
             stopped = 1;
@@ -379,12 +394,13 @@ __global__ void __launch_bounds__(32) k_wide_accept_prefix(
             break;
         }
     }
-    if (!stopped && emitted_cnt == n_tok) {
+    if (!stopped && !nonfinite && emitted_cnt == n_tok) {
         verdict->bonus_tok = target_argmax[n_tok - 1];
     }
     verdict->accepted_drafts = accepted;
     verdict->emitted_count   = emitted_cnt;
     verdict->stopped         = stopped;
+    verdict->nonfinite       = nonfinite;
 }
 
 }  // namespace
@@ -559,6 +575,10 @@ void wide_verify_w32_stats_reset() noexcept {
     g_w32_accept_calls.store(0, std::memory_order_relaxed);
     g_w32_tokens.store(0, std::memory_order_relaxed);
     g_w32_accepted.store(0, std::memory_order_relaxed);
+}
+
+void wide_verify_w32_record_accepted(std::uint64_t accepted_delta) noexcept {
+    g_w32_accepted.fetch_add(accepted_delta, std::memory_order_relaxed);
 }
 
 }  // namespace strata::hy4_flash::own

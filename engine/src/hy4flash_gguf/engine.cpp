@@ -10,11 +10,16 @@
 #include "strata/core/weights.hpp"
 #include "strata/hy4flash_gguf/attention.hpp"
 #include "strata/hy4flash_gguf/dfly.hpp"
+#include "strata/hy4flash_gguf/dfly_cond_graph.hpp"
 #include "strata/hy4flash_gguf/dfly_loop.hpp"
 #include "strata/hy4flash_gguf/dfly_slim.hpp"
 #include "strata/hy4flash_gguf/forward.hpp"
+#include "strata/hy4flash_gguf/kv_vmm_elastic.hpp"
 #include "strata/hy4flash_gguf/mat.hpp"
+#include "strata/hy4flash_gguf/moe_tma_fp4_sm120.hpp"
+#include "strata/hy4flash_gguf/overlapped_moe_v2.hpp"
 #include "strata/hy4flash_gguf/prefill_moe.hpp"
+#include "strata/hy4flash_gguf/wide_verify_w32.hpp"
 #include "strata/hy4flash_gguf/sampler.hpp"
 #include "strata/core/conversation_memory.hpp"
 #include "strata/hy4flash_gguf/serve.hpp"
@@ -524,6 +529,7 @@ int run_dfly_cli(const char* path, const Geometry& g, const char* pack, const st
     req.stop_tokens = &stop_ids;
     req.sampler = sc;
     req.draft_path = draft_model;
+    req.emit_uses_logits = (dir != nullptr);
     req.emit = [&](int32_t, const float* row) {
         if (dir != nullptr) {
             char file[2048];
@@ -617,6 +623,30 @@ int run_dfly_cli(const char* path, const Geometry& g, const char* pack, const st
             (unsigned long long) v3t.resident_pdl_passes, (unsigned long long) v3t.dfly_async_rewinds,
             (unsigned long long) v3t.entropy_quota_layers, (unsigned long long) v3t.zipf_warm_experts,
             (unsigned long long) ec2.hits, (unsigned long long) ec2.misses);
+        {
+            const auto c7s = vmm_kv::stats();
+            const auto c8s = dfly_cond::stats();
+            const auto c9s = sm120_moe::stats();
+            const auto c10s = own::overlapped_moe_v2_stats();
+            const auto c11s = own::wide_verify_w32_stats();
+            std::fprintf(stderr,
+                "HY4_FLASH_C7_C11_DISPATCH c7_vmm=%llu c7_grow=%llu c7_reclaim_mib=%llu c7_fp8=%llu "
+                "c8_gpu_ver=%llu c8_d2h_saved_mib=%llu c8_c13_if=%llu c8_cond=%llu "
+                "c9_ws_gu=%llu c9_ws_dn=%llu c9_fp4=%llu c9_l2_pins=%llu c9_l2_mib=%llu "
+                "c10_zd_t0=%llu c10_ov2=%llu "
+                "c11_w32_moe=%llu c11_w32_lg=%llu c11_w32_acc=%llu c11_w32_tok=%llu\n",
+                (unsigned long long) c7s.arenas_vmm_active, (unsigned long long) c7s.vmm_grows,
+                (unsigned long long) (c7s.reclaimed_vram_bytes >> 20), (unsigned long long) c7s.fp8_attend_calls,
+                (unsigned long long) c8s.gpu_greedy_verify_rounds,
+                (unsigned long long) (c8s.d2h_logits_bytes_saved >> 20),
+                (unsigned long long) c8s.cuda13_if_captures, (unsigned long long) c8s.cond_graph_launches,
+                (unsigned long long) c9s.tma_ws_gu_calls, (unsigned long long) c9s.tma_ws_down_calls,
+                (unsigned long long) (c9s.mxfp4_tc_calls + c9s.nvfp4_tc_calls),
+                (unsigned long long) c9s.l2_pin_calls, (unsigned long long) (c9s.l2_pinned_bytes >> 20),
+                (unsigned long long) c10s.zero_doorbell_tier0_layers, (unsigned long long) c10s.layers_launched,
+                (unsigned long long) c11s.wide_moe_calls, (unsigned long long) c11s.wide_logits_calls,
+                (unsigned long long) c11s.wide_accept_calls, (unsigned long long) c11s.total_wide_tokens);
+        }
         if (!fo.expert_stats_out_path.empty()) {
             std::string serr;
             if (!forward_expert_stats_dump(dense, fo.expert_stats_out_path, serr))
@@ -1312,7 +1342,10 @@ int run_impl(int argc, char** argv) {
             return 2;
         }
     }
-    const bool elastic_kv = has_flag(argc, argv, "--elastic") || kv_cache_elastic_default();
+    const char* el_env = std::getenv("STRATA_HY4_FLASH_ELASTIC");
+    const bool explicit_no_elastic = has_flag(argc, argv, "--no-elastic") || (el_env != nullptr && std::atoi(el_env) == 0);
+    const bool explicit_elastic = has_flag(argc, argv, "--elastic") || (el_env != nullptr && std::atoi(el_env) != 0);
+    bool elastic_kv = explicit_elastic;
     int kv_resident_cells = 0;
     if (const char* kr = flag_value(argc, argv, "--kv-resident")) {
         kv_resident_cells = std::atoi(kr);
@@ -1348,8 +1381,8 @@ int run_impl(int argc, char** argv) {
             }
         }
     }
-    // Auto-engage --kv-resident on tight VRAM at 128K-1M context (alongside --elastic VMM) when even
-    // quantized full-VRAM KV would crowd out the dense trunk!
+    // Auto-engage --kv-resident on tight VRAM at 128K-1M context when even quantized full-VRAM KV
+    // would crowd out the dense trunk (pass `explicit_elastic`, not auto-elastic, so 12-16 GB 128K stays OOM-safe!).
     if (kv_resident_cells == 0 && reserve >= 131072 &&
         flag_value(argc, argv, "--kv-resident") == nullptr &&
         std::getenv("STRATA_HY4_FLASH_KV_RESIDENT") == nullptr) {
@@ -1361,13 +1394,33 @@ int run_impl(int argc, char** argv) {
                 double(vtotal) / (1024.0 * 1024.0 * 1024.0),
                 double(vfree) / (1024.0 * 1024.0 * 1024.0),
                 reserve, n_blocks - n_swa_blocks, g.kv_lora_rank, g.rope_dim, kv_fmt,
-                integrated, kv_resident_cells, elastic_kv);
+                integrated, kv_resident_cells, explicit_elastic);
             if (rp.enabled && rp.resident_cells > 0) {
                 kv_resident_cells = rp.resident_cells;
                 std::fprintf(stderr,
                              "HY4_FLASH_KV_RESIDENT_AUTO engaged resident_cells=%d/%d (vram=%.1f MiB, pinned_host=%.1f MiB, reason=%s)\n",
                              rp.resident_cells, reserve,
                              rp.vram_res_bytes / 1048576.0, rp.full_host_bytes / 1048576.0, rp.reason);
+            }
+        }
+    }
+    // C7: C++ Default-ON Elastic VMM (16K->32K->64K->131K staircase, 0 base-pointer invalidation)
+    // on VMM-capable discrete GPUs whenever --kv-resident is not active and reserve >= 8192!
+    if (!elastic_kv && !explicit_no_elastic && kv_resident_cells == 0 && reserve >= 8192) {
+        std::size_t vfree = 0, vtotal = 0;
+        cudaDeviceProp prop{};
+        const bool integrated = (cudaGetDeviceProperties(&prop, own::engine_device()) == cudaSuccess && prop.integrated != 0);
+        if (!integrated && own::mem_info(&vfree, &vtotal) == cudaSuccess && vtotal > 0) {
+            const auto vcaps = vmm_kv::probe_vmm_caps(own::engine_device());
+            if (vcaps.vmm_supported && vcaps.min_granularity > 0) {
+                elastic_kv = true;
+                const int init_t = (vtotal <= (std::size_t(9) << 30)) ? 4096 : std::min(reserve, vmm_kv::kElasticStep16K);
+                const auto bp = vmm_kv::plan_elastic_kv_budget(vtotal, kv_fmt, reserve, init_t, true, true);
+                std::fprintf(stderr,
+                             "HY4_FLASH_C7_BUDGET vram_gib=%.1f init_tok=%d max_tok=%d reclaimed_mib=%.1f hot_iq2=%d fits_standalone=%d\n",
+                             double(vtotal) / 1073741824.0, init_t, reserve,
+                             double(bp.reclaimed_kv_bytes) / 1048576.0, bp.hot_iq2_xxs_experts,
+                             bp.fits_standalone ? 1 : 0);
             }
         }
     }
@@ -2564,6 +2617,7 @@ int run_impl(int argc, char** argv) {
                 "q8_i8tc=%d bf16_f16=%d bf16_sg=%d q8_pack=%d pin_embd=%d out_q8=%d bf16_lm=%d "
                 "res_pdl=%d l2_mib=%d smoe_max=%d c4_pf=%d async_rw=1 mla_wr=%d idx_tc2=%d hc_v2=1 eng_c2=1 "
                 "session_3tier_spill=%d "
+                "c7_vmm=%d c8_c13=%d c8_gpu_ver=%d c9_l2_win=%d c9_fp4_tc=%d c10_zd_t0=%d c11_w32=%d "
                 "suffix_default=%d win_graph_flat=1 dfly_cold_guard=1 draft_window=%s%s\n",
                 at_feat.name, at_feat.cc, at_feat.sm_count, at_feat.unified_memory ? 1 : 0, prefill_compute_chunk(),
                 ef_on("STRATA_HY4_FLASH_DENSE_ARENA", true) ? 1 : 0,
@@ -2606,6 +2660,13 @@ int run_impl(int argc, char** argv) {
                 (ef_on("STRATA_HY4_FLASH_IDX_BF16_TC", at_feat.cc >= 80)) ? 1 : 0,
                 (!ss.session_cache_dir.empty() && !is_session_dir_disabled(ss.session_cache_dir) &&
                  ss.session_cache_max_gib > 0.0 && ss.session_cache_slots > 0) ? 1 : 0,
+                cache.elastic ? 1 : 0,
+                dfly_cond::compiled_with_cuda13_cond_graphs() ? 1 : 0,
+                ef_on("STRATA_HY4_FLASH_GPU_GREEDY_VERIFY", true) ? 1 : 0,
+                (ef_on("STRATA_HY4_FLASH_L2_PERSIST_WINDOW", false) && at_feat.l2_persist_mib > 0 && at_feat.cc >= 80) ? 1 : 0,
+                sm120_moe::sm120_available() ? 1 : 0,
+                ef_on("STRATA_HY4_FLASH_C10_TIER0_ZD", true) ? 1 : 0,
+                ef_on("STRATA_HY4_FLASH_WIDE_VERIFY_W32", true) ? 1 : 0,
                 ef_on("STRATA_HY4_FLASH_SUFFIX_DRAFT", true) ? 1 : 0,
                 dfly_window_name(draft_window), rp_feat.c_str());
         }
@@ -2628,6 +2689,7 @@ int run_impl(int argc, char** argv) {
             "t1_planner=%d dev_hits_plan=%d win_wave_pipe=%d engram_inplace=1 "
             "q8_i8tc=%d bf16_f16=%d bf16_sg=%d q8_pack=%d pin_embd=%d out_q8=%d bf16_lm=%d "
             "res_pdl=%d l2_mib=%d smoe_max=%d c4_pf=%d async_rw=1 mla_wr=%d idx_tc2=%d hc_v2=1 eng_c2=1 "
+            "c7_vmm=%d c8_c13=%d c8_gpu_ver=%d c9_l2_win=%d c9_fp4_tc=%d c10_zd_t0=%d c11_w32=%d "
             "suffix_default=%d win_graph_flat=1 dfly_cold_guard=1 draft_window=%s%s\n",
             at_feat.name, at_feat.cc, at_feat.sm_count, at_feat.unified_memory ? 1 : 0, prefill_compute_chunk(),
             ef_on("STRATA_HY4_FLASH_DENSE_ARENA", true) ? 1 : 0,
@@ -2668,6 +2730,13 @@ int run_impl(int argc, char** argv) {
             at_feat.c4_prefetch_experts,
             (ef_on("STRATA_HY4_FLASH_WHOLE_ROW_MLA", false) && at_feat.cc >= 80) ? 1 : 0,
             (ef_on("STRATA_HY4_FLASH_IDX_BF16_TC", at_feat.cc >= 80)) ? 1 : 0,
+            cache.elastic ? 1 : 0,
+            dfly_cond::compiled_with_cuda13_cond_graphs() ? 1 : 0,
+            ef_on("STRATA_HY4_FLASH_GPU_GREEDY_VERIFY", true) ? 1 : 0,
+            (ef_on("STRATA_HY4_FLASH_L2_PERSIST_WINDOW", false) && at_feat.l2_persist_mib > 0 && at_feat.cc >= 80) ? 1 : 0,
+            sm120_moe::sm120_available() ? 1 : 0,
+            ef_on("STRATA_HY4_FLASH_C10_TIER0_ZD", true) ? 1 : 0,
+            ef_on("STRATA_HY4_FLASH_WIDE_VERIFY_W32", true) ? 1 : 0,
             ef_on("STRATA_HY4_FLASH_SUFFIX_DRAFT", true) ? 1 : 0,
             dfly_window_name(draft_window), rp_feat.c_str());
     }
@@ -3013,6 +3082,30 @@ int run_impl(int argc, char** argv) {
             (unsigned long long) v3t.resident_pdl_passes, (unsigned long long) v3t.dfly_async_rewinds,
             (unsigned long long) v3t.entropy_quota_layers, (unsigned long long) v3t.zipf_warm_experts,
             (unsigned long long) ec2.hits, (unsigned long long) ec2.misses);
+        {
+            const auto c7s = vmm_kv::stats();
+            const auto c8s = dfly_cond::stats();
+            const auto c9s = sm120_moe::stats();
+            const auto c10s = own::overlapped_moe_v2_stats();
+            const auto c11s = own::wide_verify_w32_stats();
+            std::fprintf(stderr,
+                "HY4_FLASH_C7_C11_DISPATCH c7_vmm=%llu c7_grow=%llu c7_reclaim_mib=%llu c7_fp8=%llu "
+                "c8_gpu_ver=%llu c8_d2h_saved_mib=%llu c8_c13_if=%llu c8_cond=%llu "
+                "c9_ws_gu=%llu c9_ws_dn=%llu c9_fp4=%llu c9_l2_pins=%llu c9_l2_mib=%llu "
+                "c10_zd_t0=%llu c10_ov2=%llu "
+                "c11_w32_moe=%llu c11_w32_lg=%llu c11_w32_acc=%llu c11_w32_tok=%llu\n",
+                (unsigned long long) c7s.arenas_vmm_active, (unsigned long long) c7s.vmm_grows,
+                (unsigned long long) (c7s.reclaimed_vram_bytes >> 20), (unsigned long long) c7s.fp8_attend_calls,
+                (unsigned long long) c8s.gpu_greedy_verify_rounds,
+                (unsigned long long) (c8s.d2h_logits_bytes_saved >> 20),
+                (unsigned long long) c8s.cuda13_if_captures, (unsigned long long) c8s.cond_graph_launches,
+                (unsigned long long) c9s.tma_ws_gu_calls, (unsigned long long) c9s.tma_ws_down_calls,
+                (unsigned long long) (c9s.mxfp4_tc_calls + c9s.nvfp4_tc_calls),
+                (unsigned long long) c9s.l2_pin_calls, (unsigned long long) (c9s.l2_pinned_bytes >> 20),
+                (unsigned long long) c10s.zero_doorbell_tier0_layers, (unsigned long long) c10s.layers_launched,
+                (unsigned long long) c11s.wide_moe_calls, (unsigned long long) c11s.wide_logits_calls,
+                (unsigned long long) c11s.wide_accept_calls, (unsigned long long) c11s.total_wide_tokens);
+        }
         if (!fo.expert_stats_out_path.empty()) {
             std::string serr;
             if (!forward_expert_stats_dump(dense, fo.expert_stats_out_path, serr))

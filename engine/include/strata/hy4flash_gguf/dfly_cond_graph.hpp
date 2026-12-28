@@ -121,6 +121,9 @@ struct DflyCondGraphStats {
     std::uint64_t secondary_branch_accepts = 0;
     std::uint64_t fallback_launches = 0;
     std::uint64_t host_syncs_saved = 0;
+    std::uint64_t cuda13_if_captures = 0;
+    std::uint64_t gpu_greedy_verify_rounds = 0;
+    std::uint64_t d2h_logits_bytes_saved = 0;
 };
 
 /// Returns true iff compiled with CUDA 13.0+ conditional graph support (`CUDART_VERSION >= 13000`).
@@ -182,5 +185,7 @@ private:
 /// Telemetry accessors.
 DflyCondGraphStats stats() noexcept;
 void reset_stats() noexcept;
+void record_cuda13_if_capture(std::uint64_t delta = 1) noexcept;
+void record_gpu_greedy_verify(std::uint64_t d2h_bytes_saved) noexcept;
 
 }  // namespace strata::hy4_flash::dfly_cond

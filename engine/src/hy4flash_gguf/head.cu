@@ -8,6 +8,7 @@
 #include "strata/kernels/elementwise.hpp"
 #include "strata/hy4flash_gguf/own.hpp"
 #include "strata/hy4flash_gguf/own_decode.hpp"
+#include "strata/hy4flash_gguf/wide_verify_w32.hpp"
 
 #include <stdexcept>
 #include <string>
@@ -173,10 +174,17 @@ void output_head(const float* x, const void* hc_fn, int hc_fn_type, const float*
     } else {
         if (!fuse_nq && output_type != 30) own::quantize_act(reduced, q8, n_embd, lrows, stream);
         // Keep the output head on the matvec path to bound workspace use.
-        if (output_type == 30)
-            own::bf16_gemv_cols(reduced, static_cast<const uint16_t*>(output), logits,
-                                            n_embd, vocab, lrows, stream);
-        else
+        if (output_type == 30) {
+            // C11: Single-read BF16 LM-head over W=9..32 wide verify rows (4x less output.weight HBM traffic!).
+            if (lrows >= 9 && lrows <= own::kWideMaxTokens &&
+                own::wide_verify_logits_bf16(reduced, static_cast<const uint16_t*>(output), logits,
+                                             n_embd, vocab, lrows, stream)) {
+                // handled by C11 wide_verify_logits_bf16
+            } else {
+                own::bf16_gemv_cols(reduced, static_cast<const uint16_t*>(output), logits,
+                                                n_embd, vocab, lrows, stream);
+            }
+        } else
             own::mmvq(output_type, output, q8, logits, n_embd, vocab, lrows, stream);
     }
 

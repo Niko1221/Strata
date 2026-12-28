@@ -50,6 +50,7 @@ using namespace strata::hy4_flash;
 // Standalone test harness provides exact Rule-E `quantize_act`, `moe_combine_multi`, and
 // `mmvq_weight_bytes` (so the harness links in <10s without pulling `sm120_backend.cu`, while
 // the 5 library .cu modules link cleanly against engine `decode_misc.cu`/`decode_mv.cu` in Stage 2!).
+#ifdef STRATA_BW_C7_C11_STANDALONE_STUBS
 namespace strata::hy4_flash::own {
 namespace {
 __global__ void __launch_bounds__(128) test_quant_warp_k(
@@ -136,6 +137,7 @@ std::size_t mmvq_weight_bytes(int type, int n_in, int n_out) {
     return static_cast<std::size_t>(n_out) * (static_cast<std::size_t>(n_in) / be) * bb;
 }
 }  // namespace strata::hy4_flash::own
+#endif  // STRATA_BW_C7_C11_STANDALONE_STUBS
 
 namespace {
 

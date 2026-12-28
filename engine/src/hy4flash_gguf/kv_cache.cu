@@ -2,6 +2,7 @@
 // prompt-tile staging and compact speculative rollback journal.
 #include "strata/hy4flash_gguf/kv_cache.hpp"
 
+#include "strata/hy4flash_gguf/kv_vmm_elastic.hpp"
 #include "strata/kernels/pdl.hpp"
 
 #include <algorithm>
@@ -35,92 +36,14 @@
 namespace strata::hy4_flash {
 
 #if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
-namespace {
-struct KvVmmApi {
-    bool ok = false;
-    decltype(&cuDeviceGetAttribute)          dev_attr = nullptr;
-    decltype(&cuMemGetAllocationGranularity) get_gran = nullptr;
-    decltype(&cuMemAddressReserve)           reserve  = nullptr;
-    decltype(&cuMemAddressFree)              free_va  = nullptr;
-    decltype(&cuMemCreate)                   create   = nullptr;
-    decltype(&cuMemRelease)                  release  = nullptr;
-    decltype(&cuMemMap)                      map      = nullptr;
-    decltype(&cuMemUnmap)                    unmap    = nullptr;
-    decltype(&cuMemSetAccess)                access   = nullptr;
-
-    template <class F>
-    static bool resolve(const char* name, F& f) {
-        cudaDriverEntryPointQueryResult q{};
-        void* p = nullptr;
-#if CUDART_VERSION >= 12050
-        const cudaError_t e = cudaGetDriverEntryPointByVersion(name, &p, 12000, cudaEnableDefault, &q);
-#else
-        const cudaError_t e = cudaGetDriverEntryPoint(name, &p, cudaEnableDefault, &q);
-#endif
-        if (e != cudaSuccess || q != cudaDriverEntryPointSuccess || p == nullptr) {
-            (void)cudaGetLastError();
-            return false;
-        }
-        f = reinterpret_cast<F>(p);
-        return true;
-    }
-
-    static const KvVmmApi& get() {
-        static KvVmmApi a;
-        static std::once_flag once;
-        std::call_once(once, [] {
-            if (resolve("cuDeviceGetAttribute", a.dev_attr) &&
-                resolve("cuMemGetAllocationGranularity", a.get_gran) &&
-                resolve("cuMemAddressReserve", a.reserve) &&
-                resolve("cuMemAddressFree", a.free_va) &&
-                resolve("cuMemCreate", a.create) &&
-                resolve("cuMemRelease", a.release) &&
-                resolve("cuMemMap", a.map) &&
-                resolve("cuMemUnmap", a.unmap) &&
-                resolve("cuMemSetAccess", a.access)) {
-                a.ok = true;
-            }
-        });
-        return a;
-    }
-};
-
-struct KvVmmBuf {
-    CUdeviceptr base = 0;
-    std::size_t reserved = 0;
-    std::size_t mapped_chunks = 0;
-    std::vector<CUmemGenericAllocationHandle> handles;
-};
-}  // namespace
-
 struct KvCache::VmmState {
-    int dev_id = 0;
-    std::size_t gran = 0;
-    std::size_t lat_row_bytes = 0;
-    std::size_t pe_row_bytes = 0;
-    int mapped_tokens = 0;
-    std::vector<KvVmmBuf> lat;
-    std::vector<KvVmmBuf> pe;
+    vmm_kv::ElasticVmmKvArena arena;
+    std::vector<int> block_to_sparse;
+    int initial_tokens = 256;
 
     void release_all() {
-        const auto& a = KvVmmApi::get();
-        if (!a.ok) return;
-        auto free_vec = [&](std::vector<KvVmmBuf>& v) {
-            for (auto& b : v) {
-                for (std::size_t i = 0; i < b.handles.size(); ++i) {
-                    if (b.handles[i] != 0) {
-                        a.unmap(b.base + i * gran, gran);
-                        a.release(b.handles[i]);
-                    }
-                }
-                if (b.base != 0 && b.reserved > 0) a.free_va(b.base, b.reserved);
-                b.base = 0; b.reserved = 0; b.mapped_chunks = 0; b.handles.clear();
-            }
-            v.clear();
-        };
-        free_vec(lat);
-        free_vec(pe);
-        mapped_tokens = 0;
+        arena.release();
+        block_to_sparse.clear();
     }
     ~VmmState() { release_all(); }
 };
@@ -812,104 +735,24 @@ bool kv_cache_elastic_default() {
 bool kv_cache_ensure_mapped(KvCache& c, int needed_tokens, std::string& err) {
     if (!c.elastic || c.vmm == nullptr) return true;
 #if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
-    auto& st = *c.vmm;
-    if (needed_tokens <= st.mapped_tokens) return true;
     if (needed_tokens > c.max_tokens) {
         err = "kv_cache_ensure_mapped: " + std::to_string(needed_tokens) + " exceeds max_tokens " +
               std::to_string(c.max_tokens);
         return false;
     }
-    const auto& a = KvVmmApi::get();
-    CUmemAllocationProp prop{};
-    prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
-    prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-    prop.location.id = st.dev_id;
-    CUmemAccessDesc acc{};
-    acc.location = prop.location;
-    acc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-
-    bool did_memset = false;
-    auto grow = [&](std::vector<KvVmmBuf>& vec, std::size_t row_bytes) -> bool {
-        const std::size_t need_bytes = (std::size_t) needed_tokens * row_bytes;
-        const std::size_t need_chunks = (need_bytes + st.gran - 1) / st.gran;
-        for (auto& b : vec) {
-            if (b.base == 0) continue;   // SWA ring block backed by cudaMalloc
-            while (b.mapped_chunks < need_chunks) {
-                const std::size_t ci = b.mapped_chunks;
-                if ((ci + 1) * st.gran > b.reserved) {
-                    err = "kv_cache_ensure_mapped: exceeded VMM reservation";
-                    return false;
-                }
-                CUmemGenericAllocationHandle h = 0;
-                if (a.create(&h, st.gran, &prop, 0) != CUDA_SUCCESS) {
-                    err = "kv_cache_ensure_mapped: cuMemCreate failed (out of VRAM)";
-                    return false;
-                }
-                if (a.map(b.base + ci * st.gran, st.gran, 0, h, 0) != CUDA_SUCCESS) {
-                    a.release(h);
-                    err = "kv_cache_ensure_mapped: cuMemMap failed";
-                    return false;
-                }
-                if (a.access(b.base + ci * st.gran, st.gran, &acc, 1) != CUDA_SUCCESS) {
-                    a.unmap(b.base + ci * st.gran, st.gran);
-                    a.release(h);
-                    err = "kv_cache_ensure_mapped: cuMemSetAccess failed";
-                    return false;
-                }
-                if (cudaMemset(reinterpret_cast<void*>(b.base + ci * st.gran), 0, st.gran) != cudaSuccess) {
-                    (void) cudaGetLastError();
-                    a.unmap(b.base + ci * st.gran, st.gran);
-                    a.release(h);
-                    err = "kv_cache_ensure_mapped: cudaMemset failed";
-                    return false;
-                }
-                did_memset = true;
-                b.handles.push_back(h);
-                ++b.mapped_chunks;
-            }
-        }
-        return true;
-    };
-    if (!grow(st.lat, st.lat_row_bytes) || !grow(st.pe, st.pe_row_bytes)) return false;
-    // Complete stream-0 clears before any non-blocking compute stream appends into newly mapped chunks.
-    if (did_memset && cudaStreamSynchronize(0) != cudaSuccess) {
-        (void) cudaGetLastError();
-        err = "kv_cache_ensure_mapped: clear sync failed";
-        return false;
-    }
-    st.mapped_tokens = needed_tokens;
+    // C7 staircase growth (16K -> 32K -> 64K -> 131K) with 0 base-pointer invalidation!
+    return c.vmm->arena.ensure_mapped(needed_tokens, err, /*use_staircase=*/true);
 #else
     (void) needed_tokens; (void) err;
-#endif
     return true;
+#endif
 }
 
 void kv_cache_shrink(KvCache& c, int keep_tokens) {
     if (!c.elastic || c.vmm == nullptr) return;
 #if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
-    auto& st = *c.vmm;
-    if (keep_tokens < 1) keep_tokens = 1;
-    if (keep_tokens >= st.mapped_tokens) return;
-    const auto& a = KvVmmApi::get();
-    if (!a.ok) return;
-    cudaDeviceSynchronize();
-    auto shrink_vec = [&](std::vector<KvVmmBuf>& vec, std::size_t row_bytes) {
-        const std::size_t keep_bytes = (std::size_t) keep_tokens * row_bytes;
-        const std::size_t keep_chunks = std::max<std::size_t>(1, (keep_bytes + st.gran - 1) / st.gran);
-        for (auto& b : vec) {
-            if (b.base == 0) continue;
-            while (b.mapped_chunks > keep_chunks) {
-                const std::size_t ci = b.mapped_chunks - 1;
-                a.unmap(b.base + ci * st.gran, st.gran);
-                if (ci < b.handles.size() && b.handles[ci] != 0) a.release(b.handles[ci]);
-                b.handles.pop_back();
-                --b.mapped_chunks;
-            }
-        }
-    };
-    shrink_vec(st.lat, st.lat_row_bytes);
-    shrink_vec(st.pe, st.pe_row_bytes);
-    st.mapped_tokens = keep_tokens;
+    const int floor_tok = std::max(1, keep_tokens);
+    (void) c.vmm->arena.shrink(floor_tok, /*retain_for_loan=*/false);
 #else
     (void) keep_tokens;
 #endif
@@ -919,10 +762,16 @@ std::size_t kv_cache_mapped_bytes(const KvCache& c) {
     if (!c.elastic || c.vmm == nullptr)
         return kv_cache_bytes(c.n_blocks, c.kv_lora, c.n_rot, c.max_tokens, c.format);
 #if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
-    std::size_t total = 0;
-    for (const auto& b : c.vmm->lat) total += b.mapped_chunks * c.vmm->gran;
-    for (const auto& b : c.vmm->pe) total += b.mapped_chunks * c.vmm->gran;
-    return total;
+    return c.vmm->arena.mapped_physical_bytes();
+#else
+    return 0;
+#endif
+}
+
+std::size_t kv_cache_unmapped_bytes(const KvCache& c) {
+    if (!c.elastic || c.vmm == nullptr) return 0;
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+    return c.vmm->arena.reclaimed_vs_upfront_bytes();
 #else
     return 0;
 #endif
@@ -1050,68 +899,56 @@ bool kv_cache_init_swa(KvCache& c, int n_blocks, int kv_lora, int n_rot, int max
 
 #if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
     if (elastic && n_swa < n_blocks) {
-        const auto& a = KvVmmApi::get();
         int dev_id = 0;
         cudaGetDevice(&dev_id);
-        int vmm_ok = 0;
-        std::size_t gran = 0;
-        if (a.ok && a.dev_attr(&vmm_ok, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, (CUdevice) dev_id) == CUDA_SUCCESS && vmm_ok) {
-            CUmemAllocationProp prop{};
-            prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
-            prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-            prop.location.id = dev_id;
-            if (a.get_gran(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) != CUDA_SUCCESS) gran = 0;
-        }
-        if (gran > 0) {
+        const vmm_kv::VmmCaps caps = vmm_kv::probe_vmm_caps(dev_id);
+        if (caps.vmm_supported && caps.min_granularity > 0) {
+            std::size_t vfree = 0, vtotal = 0;
+            (void) cudaMemGetInfo(&vfree, &vtotal);
+            const int n_sparse = n_blocks - n_swa;
+            // C7 Elastic VMM: start at minimal 1-chunk floor (256 tok = 2 MiB/region, maximizing
+            // startup VRAM reclamation and honoring kv_cache_shrink(c, 256) == init_mapped) and
+            // grow along the 16K -> 32K -> 64K -> 131K staircase on demand with 0 base-pointer change!
+            const int initial_tok = max_tokens < 256 ? max_tokens : 256;
+
             auto* st = new KvCache::VmmState();
-            st->dev_id = dev_id;
-            st->gran = gran;
-            st->lat_row_bytes = lat_rb;
-            st->pe_row_bytes = pe_rb;
-            st->lat.resize((std::size_t) n_blocks);
-            st->pe.resize((std::size_t) n_blocks);
-            const std::size_t lat_res = ((lat_rb * (std::size_t) max_tokens + gran - 1) / gran) * gran;
-            const std::size_t pe_res = ((pe_rb * (std::size_t) max_tokens + gran - 1) / gran) * gran;
-            bool ok = true;
-            for (int b = 0; b < n_blocks && ok; ++b) {
-                if (c.is_ring[(std::size_t) b]) continue;
-                CUdeviceptr pl = 0, pp = 0;
-                if (a.reserve(&pl, lat_res, gran, 0, 0) != CUDA_SUCCESS ||
-                    a.reserve(&pp, pe_res, gran, 0, 0) != CUDA_SUCCESS) {
-                    if (pl != 0) a.free_va(pl, lat_res);
-                    if (pp != 0) a.free_va(pp, pe_res);
-                    ok = false;
-                    break;
-                }
-                st->lat[(std::size_t) b].base = pl;
-                st->lat[(std::size_t) b].reserved = lat_res;
-                st->pe[(std::size_t) b].base = pp;
-                st->pe[(std::size_t) b].reserved = pe_res;
-                c.kv_cmpr[(std::size_t) b] = reinterpret_cast<void*>(pl);
-                c.k_pe[(std::size_t) b] = reinterpret_cast<void*>(pp);
+            st->initial_tokens = initial_tok;
+            st->block_to_sparse.assign((std::size_t) n_blocks, -1);
+            int sidx = 0;
+            for (int b = 0; b < n_blocks; ++b) {
+                if (!c.is_ring[(std::size_t) b]) st->block_to_sparse[(std::size_t) b] = sidx++;
             }
-            if (ok) {
-                c.vmm = st;
-                c.elastic = true;
-                const int initial_tok = max_tokens < 256 ? max_tokens : 256;
-                if (!kv_cache_ensure_mapped(c, initial_tok, err)) {
-                    free_cache_buffers(c);
-                    return false;
-                }
-                std::fprintf(stderr,
-                             "HY4_FLASH_KV_ELASTIC enabled: %s, %d VMM blocks x %d max_pos (gran %zu MiB, initial mapped %.1f MiB / %.1f MiB virtual)\n",
-                             kv_format_name(format), n_blocks - n_swa, max_tokens, gran >> 20,
-                             double(kv_cache_mapped_bytes(c)) / (1024.0 * 1024.0),
-                             double(kv_cache_bytes(n_blocks - n_swa, kv_lora, n_rot, max_tokens, format)) / (1024.0 * 1024.0));
-            } else {
-                delete st;
+            vmm_kv::ElasticVmmConfig vcfg{};
+            vcfg.n_sparse_blocks = n_sparse;
+            vcfg.kv_lora = kv_lora;
+            vcfg.n_rot = n_rot;
+            vcfg.max_tokens = max_tokens;
+            vcfg.initial_tokens = initial_tok;
+            vcfg.format = format;
+            vcfg.include_indexer_pool = false;
+            std::string verr;
+            if (st->arena.init(vcfg, verr, dev_id) && st->arena.is_vmm_active()) {
                 for (int b = 0; b < n_blocks; ++b) {
-                    if (!c.is_ring[(std::size_t) b]) {
-                        c.kv_cmpr[(std::size_t) b] = nullptr;
-                        c.k_pe[(std::size_t) b] = nullptr;
+                    const int sp = st->block_to_sparse[(std::size_t) b];
+                    if (sp >= 0) {
+                        c.kv_cmpr[(std::size_t) b] = st->arena.kv_cmpr(sp);
+                        c.k_pe[(std::size_t) b] = st->arena.k_pe(sp);
                     }
                 }
-                std::fprintf(stderr, "hy4_flash: --elastic VMM reservation failed, falling back to cudaMalloc\n");
+                c.vmm = st;
+                c.elastic = true;
+                std::fprintf(stderr,
+                             "HY4_FLASH_KV_ELASTIC enabled: %s, %d VMM blocks x %d max_pos (init %d tok, gran %zu MiB, "
+                             "mapped %.1f MiB / %.1f MiB virtual, reclaimed %.1f MiB)\n",
+                             kv_format_name(format), n_sparse, max_tokens, initial_tok,
+                             st->arena.granularity() >> 20,
+                             double(st->arena.mapped_physical_bytes()) / (1024.0 * 1024.0),
+                             double(st->arena.reserved_virtual_bytes()) / (1024.0 * 1024.0),
+                             double(st->arena.reclaimed_vs_upfront_bytes()) / (1024.0 * 1024.0));
+            } else {
+                delete st;
+                std::fprintf(stderr, "hy4_flash: --elastic VMM init declined (%s), falling back to cudaMalloc\n",
+                             verr.c_str());
             }
         } else {
             std::fprintf(stderr, "hy4_flash: --elastic requested but CUDA VMM is unavailable on this device; using cudaMalloc\n");
@@ -1221,7 +1058,9 @@ bool kv_cache_reset(KvCache& c, void* stream) {
         const int cap = c.block_cap[(std::size_t) b];
         fill_i32_k<<<(cap + 255) / 256, 256, 0, st>>>(c.ring_kv_pos[(std::size_t) b], cap, KvCache::kInvalidPos);
     }
-    if (c.elastic) kv_cache_shrink(c, 256);
+    if (c.elastic && c.vmm != nullptr) {
+        kv_cache_shrink(c, 256);
+    }
     return cudaGetLastError() == cudaSuccess;
 }
 

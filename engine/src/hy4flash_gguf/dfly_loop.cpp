@@ -1,10 +1,16 @@
 // src/hy4flash_gguf/dfly_loop.cpp - the one Dfly request loop. See include/strata/hy4flash_gguf/dfly_loop.hpp.
 #include "strata/hy4flash_gguf/dfly_loop.hpp"
 
+#include "strata/hy4flash_gguf/dfly_cond_graph.hpp"
 #include "strata/hy4flash_gguf/geometry.hpp"
 #include "strata/hy4flash_gguf/indexer.hpp"
 #include "strata/hy4flash_gguf/kv_cache.hpp"
 #include "strata/hy4flash_gguf/mat.hpp"
+#include "strata/hy4flash_gguf/wide_verify_w32.hpp"
+
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+#include <cuda_runtime.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -60,6 +66,43 @@ KSeq parse_k_seq(const char* name) {
 const KSeq& forced_k_seq() { static const KSeq s = parse_k_seq("STRATA_HY4_FLASH_DFLY_K_SEQ"); return s; }
 const KSeq& forced_kv_seq() { static const KSeq s = parse_k_seq("STRATA_HY4_FLASH_DFLY_KV_SEQ"); return s; }
 
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+struct GpuGreedyVerifyBuf {
+    int32_t* d_inputs = nullptr;
+    int32_t* d_stops = nullptr;
+    int stops_cap = 0;
+    own::WideVerifyVerdict* d_verdict = nullptr;
+    bool ok = false;
+
+    bool ensure(int n_stops) {
+        if (!d_inputs && cudaMalloc((void**) &d_inputs, (std::size_t) own::kWideMaxTokens * sizeof(int32_t)) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        if (!d_verdict && cudaMalloc((void**) &d_verdict, sizeof(own::WideVerifyVerdict)) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        if (n_stops > stops_cap) {
+            if (d_stops) { cudaFree(d_stops); d_stops = nullptr; stops_cap = 0; }
+            const int cap = std::max(n_stops, 16);
+            if (cudaMalloc((void**) &d_stops, (std::size_t) cap * sizeof(int32_t)) != cudaSuccess) {
+                (void) cudaGetLastError();
+                return false;
+            }
+            stops_cap = cap;
+        }
+        ok = true;
+        return true;
+    }
+    ~GpuGreedyVerifyBuf() {
+        if (d_verdict) cudaFree(d_verdict);
+        if (d_stops) cudaFree(d_stops);
+        if (d_inputs) cudaFree(d_inputs);
+    }
+};
+#endif
+
 }  // namespace
 
 const char* dfly_finish_name(DflyFinish f) {
@@ -100,7 +143,8 @@ bool dfly_runtime_init(DflyRuntime& rt, const Geometry& g, std::string& err) {
     }
     rt.tail.mode = DflyCapture::Mode::prefill_tail;
     rt.win.mode = DflyCapture::Mode::verify_window;
-    return rt.tail.init(g, 1, err) && rt.win.init(g, DflyDrafter::kMaxK + 1, err);
+    // C11: Size verify capture to 32 rows (+1.66 MiB) so W=9..32 SuffixSamV2 bursts keep DFly context hot with 0 resync!
+    return rt.tail.init(g, 1, err) && rt.win.init(g, own::kWideMaxTokens, err);
 }
 
 DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::string& pack,
@@ -360,9 +404,14 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
     int pause_len = 16;
     int suffix_bypass_cooldown = 0;
     bool need_dfly_resync = false;
-    const int copy_max = [] (int req_max) {
+    const bool c11_wide_default = [] {
+        const char* e = std::getenv("STRATA_HY4_FLASH_WIDE_VERIFY_W32");
+        return e == nullptr || std::atoi(e) != 0;
+    }() && dense_experts_complete(dense);
+    const int copy_max = [&] (int req_max) {
         const char* e = std::getenv("STRATA_HY4_FLASH_COPY_WINDOW_MAX");
-        const int v = e ? std::atoi(e) : req_max;
+        const int base_max = (c11_wide_default && req_max == 16) ? (own::kWideMaxTokens - 1) : req_max;
+        const int v = e ? std::atoi(e) : base_max;
         return std::clamp(v, 1, SuffixSamDrafter::kMaxDraftTokens);
     }(req.suffix_copy_max);
     for (;;) {
@@ -503,9 +552,29 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
                 return fail("dfly: the verify does not match the pending proposal: " + err);
         }
 
-        // ---- the verify: supports both single-chunk (<= 8 rows) and Plan 2 E3 multi-chunk copy windows
-        // (up to 32 tokens verified in exact <= 8-row GPU graph groups with early exit on first mismatch).
-        const int max_chunk_drafts = DflyDrafter::kMaxK; // 7 drafts + 1 anchor = 8 rows per GPU verify graph
+        // ---- the verify: supports single-chunk (<= 8 rows), C11 dynamic wide-batch verify (W = 9..32
+        // on SuffixSamV2 exact-match bursts when experts are resident), and Plan 2 E3 multi-chunk copy windows!
+        static const bool c11_wide_on = [] {
+            const char* e = std::getenv("STRATA_HY4_FLASH_WIDE_VERIFY_W32");
+            return e == nullptr || std::atoi(e) != 0;
+        }();
+        static const bool c8_gpu_greedy_on = [] {
+            const char* e = std::getenv("STRATA_HY4_FLASH_GPU_GREEDY_VERIFY");
+            return e == nullptr || std::atoi(e) != 0;
+        }();
+        int max_chunk_drafts = DflyDrafter::kMaxK; // 7 drafts + 1 anchor = 8 rows per GPU verify graph
+        if (c11_wide_on && total_drafts > DflyDrafter::kMaxK && dense_experts_complete(dense)) {
+            const int kv_headroom = std::max(0, cache.max_tokens - a);
+            const own::WideWindowDecision wd = own::choose_wide_verify_window(
+                suffix_k >= 10 ? suffix_k : total_drafts,
+                suffix_bypass ? 0.95f : 0.92f,
+                /*vram_resident_frac=*/1.0f,
+                remaining,
+                kv_headroom);
+            if (wd.use_wide_path && wd.window_w > DflyDrafter::kMaxK + 1) {
+                max_chunk_drafts = std::min(own::kWideMaxTokens - 1, wd.window_w - 1);
+            }
+        }
         std::vector<int32_t> out;
         int m = 0, r = 0;
         int cur_a = a;
@@ -526,9 +595,17 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
                                        indexer_plan(g.idx_top_k, g.idx_kpool, g.idx_select_tail, cur_a, chunk_kv + 1).engaged)
                 --chunk_kv;
             const int w = chunk_kv + 1;
+            const bool is_wide_chunk = (w > DflyDrafter::kMaxK + 1);
             std::vector<int32_t> inputs{cur_xa};
             for (int j = 0; j < chunk_kv; ++j) inputs.push_back(draft[verified_offset + j]);
 
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+            const bool use_gpu_greedy = c8_gpu_greedy_on && req.sampler.greedy() && !req.pick &&
+                                        !req.device_logits && !req.emit_uses_logits &&
+                                        w >= 1 && w <= own::kWideMaxTokens;
+#else
+            const bool use_gpu_greedy = false;
+#endif
             ForwardOptions co = fo;
             co.picture = nullptr;
             co.rope_delta = req.rope_delta;
@@ -536,11 +613,12 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
             co.want_logits = true;
             const bool want_capture = have_dfly && !skip_capture;
             co.logits_last_only = (w == 1) && !want_capture;
-            co.device_logits_out = req.device_logits ? &dlg : nullptr;
+            co.device_logits_out = (req.device_logits || use_gpu_greedy) ? &dlg : nullptr;
             co.dfly = want_capture ? &rt.win : nullptr;
             co.speculative = offload_verify && (w > 1 || want_capture);
-            co.decode_equivalent = offload_verify && (w > 1 || want_capture);
+            co.decode_equivalent = (offload_verify && (w > 1 || want_capture)) || is_wide_chunk;
             co.exact_columns = (w > 1) || want_capture;
+            co.wide_verify = is_wide_chunk;
             if (want_capture) rt.win.mode = DflyCapture::Mode::verify_window;
             dlg = nullptr;
             if (w > 1 && cache.has_rings() && !kv_cache_swa_snapshot(cache, cur_a, w, nullptr))
@@ -550,24 +628,77 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
             const double c_verify_ms = ms_since(tv);
             round_verify_ms += c_verify_ms;
             st.verify_ms += c_verify_ms;
-            const bool rows = req.device_logits ? dlg != nullptr : lg.size() >= (std::size_t) w * (std::size_t) vocab;
+            const bool rows = (req.device_logits || use_gpu_greedy) ? dlg != nullptr : lg.size() >= (std::size_t) w * (std::size_t) vocab;
             if (!ok || (want_capture && !rt.win.valid) || !rows)
                 return fail("dfly: verify at " + std::to_string(cur_a) + " (w " + std::to_string(w) + "): " + err);
 
             int cm = 0, cr = 0;
             bool all_matched = true;
-            for (int j = 0; j < w; ++j) {
-                const int64_t y = pick(row_of((std::size_t) j), history);
-                if (y < 0) { fin = DflyFinish::nonfinite; finished = true; all_matched = false; break; }
-                const bool match = j < chunk_kv && y == draft[verified_offset + j];
-                out.push_back((int32_t) y);
-                history.push_back((int32_t) y);
-                ++cm;
-                ++m;
-                if (match) { ++cr; ++r; }
-                if (is_stop((int32_t) y)) { fin = DflyFinish::stop; finished = true; all_matched = false; break; }
-                if ((int) produced.size() + m >= req.max_new) { fin = DflyFinish::length; finished = true; all_matched = false; break; }
-                if (!match) { all_matched = false; break; }
+            bool gpu_verified = false;
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+            if (use_gpu_greedy && dlg != nullptr) {
+                static thread_local GpuGreedyVerifyBuf gbuf;
+                const int n_stops = (req.stop_tokens != nullptr) ? (int) req.stop_tokens->size() : 0;
+                if (gbuf.ensure(n_stops)) {
+                    bool cp_ok = (cudaMemcpy(gbuf.d_inputs, inputs.data(),
+                                             (std::size_t) w * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess);
+                    if (cp_ok && n_stops > 0) {
+                        cp_ok = (cudaMemcpy(gbuf.d_stops, req.stop_tokens->data(),
+                                            (std::size_t) n_stops * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess);
+                    }
+                    own::WideVerifyVerdict hv{};
+                    if (cp_ok &&
+                        own::wide_verify_accept_greedy_gpu(dlg, (int) vocab, w, gbuf.d_inputs,
+                                                           n_stops > 0 ? gbuf.d_stops : nullptr, n_stops,
+                                                           gbuf.d_verdict, nullptr) &&
+                        cudaMemcpy(&hv, gbuf.d_verdict, sizeof(hv), cudaMemcpyDeviceToHost) == cudaSuccess) {
+                        gpu_verified = true;
+                        dfly_cond::record_gpu_greedy_verify((std::uint64_t) w * (std::uint64_t) vocab * sizeof(float));
+                        const int max_emit = std::min(hv.emitted_count, w);
+                        for (int j = 0; j < max_emit; ++j) {
+                            const int32_t y = hv.emitted[j];
+                            const bool match = (j < chunk_kv && y == draft[verified_offset + j]);
+                            out.push_back(y);
+                            history.push_back(y);
+                            ++cm;
+                            ++m;
+                            if (match) { ++cr; ++r; }
+                            if (is_stop(y)) { fin = DflyFinish::stop; finished = true; all_matched = false; break; }
+                            if ((int) produced.size() + m >= req.max_new) { fin = DflyFinish::length; finished = true; all_matched = false; break; }
+                            if (!match) { all_matched = false; break; }
+                        }
+                        if (!finished && hv.nonfinite) {
+                            fin = DflyFinish::nonfinite;
+                            finished = true;
+                            all_matched = false;
+                        }
+                        if (is_wide_chunk && cr > 0) own::wide_verify_w32_record_accepted((std::uint64_t) cr);
+                    } else {
+                        (void) cudaGetLastError();
+                    }
+                }
+            }
+#endif
+            if (!gpu_verified) {
+                if (use_gpu_greedy && dlg != nullptr) {
+                    lg.resize((std::size_t) w * (std::size_t) vocab);
+                    if (cudaMemcpy(lg.data(), dlg, lg.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess)
+                        return fail("dfly: fallback logits D2H copy failed");
+                }
+                for (int j = 0; j < w; ++j) {
+                    const int64_t y = pick(row_of((std::size_t) j), history);
+                    if (y < 0) { fin = DflyFinish::nonfinite; finished = true; all_matched = false; break; }
+                    const bool match = j < chunk_kv && y == draft[verified_offset + j];
+                    out.push_back((int32_t) y);
+                    history.push_back((int32_t) y);
+                    ++cm;
+                    ++m;
+                    if (match) { ++cr; ++r; }
+                    if (is_stop((int32_t) y)) { fin = DflyFinish::stop; finished = true; all_matched = false; break; }
+                    if ((int) produced.size() + m >= req.max_new) { fin = DflyFinish::length; finished = true; all_matched = false; break; }
+                    if (!match) { all_matched = false; break; }
+                }
+                if (is_wide_chunk && cr > 0) own::wide_verify_w32_record_accepted((std::uint64_t) cr);
             }
             const int chunk_new_len = cur_a + cm;
             if (want_capture) {
@@ -711,7 +842,8 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
         }
         for (int j = 0; j < m; ++j) {
             produced.push_back(out[(std::size_t) j]);
-            if (req.emit && !req.emit(out[(std::size_t) j], row_of((std::size_t) j))) {
+            const float* emit_row = (req.emit_uses_logits || req.device_logits) ? row_of((std::size_t) j) : nullptr;
+            if (req.emit && !req.emit(out[(std::size_t) j], emit_row)) {
                 st.decode_ms = ms_since(t_dec);
                 return DflyFinish::cancel;
             }

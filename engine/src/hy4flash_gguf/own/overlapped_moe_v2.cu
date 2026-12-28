@@ -20,6 +20,7 @@ namespace {
 std::atomic<std::uint64_t> g_ov2_layers_launched{0};
 std::atomic<std::uint64_t> g_ov2_all_hit{0};
 std::atomic<std::uint64_t> g_ov2_overlap{0};
+std::atomic<std::uint64_t> g_ov2_zero_doorbell_tier0{0};
 std::atomic<std::uint64_t> g_ov2_h2d_uniq{0};
 std::atomic<std::uint64_t> g_ov2_cpu_uniq{0};
 std::atomic<std::uint64_t> g_ov2_stall_h2d{0};
@@ -567,13 +568,14 @@ OverlappedMoeV2Stats OverlappedMoeV2::snapshot_stats() const noexcept {
 
 OverlappedMoeV2Stats overlapped_moe_v2_stats() noexcept {
     OverlappedMoeV2Stats s{};
-    s.layers_launched      = g_ov2_layers_launched.load(std::memory_order_relaxed);
-    s.all_hit_fast_layers  = g_ov2_all_hit.load(std::memory_order_relaxed);
-    s.overlap_layers       = g_ov2_overlap.load(std::memory_order_relaxed);
-    s.h2d_unique_experts   = g_ov2_h2d_uniq.load(std::memory_order_relaxed);
-    s.cpu_unique_experts   = g_ov2_cpu_uniq.load(std::memory_order_relaxed);
-    s.gpu_stall_cycles_h2d = g_ov2_stall_h2d.load(std::memory_order_relaxed);
-    s.gpu_stall_cycles_cpu = g_ov2_stall_cpu.load(std::memory_order_relaxed);
+    s.layers_launched            = g_ov2_layers_launched.load(std::memory_order_relaxed);
+    s.all_hit_fast_layers        = g_ov2_all_hit.load(std::memory_order_relaxed);
+    s.overlap_layers             = g_ov2_overlap.load(std::memory_order_relaxed);
+    s.zero_doorbell_tier0_layers = g_ov2_zero_doorbell_tier0.load(std::memory_order_relaxed);
+    s.h2d_unique_experts         = g_ov2_h2d_uniq.load(std::memory_order_relaxed);
+    s.cpu_unique_experts         = g_ov2_cpu_uniq.load(std::memory_order_relaxed);
+    s.gpu_stall_cycles_h2d       = g_ov2_stall_h2d.load(std::memory_order_relaxed);
+    s.gpu_stall_cycles_cpu       = g_ov2_stall_cpu.load(std::memory_order_relaxed);
     return s;
 }
 
@@ -581,10 +583,15 @@ void overlapped_moe_v2_stats_reset() noexcept {
     g_ov2_layers_launched.store(0, std::memory_order_relaxed);
     g_ov2_all_hit.store(0, std::memory_order_relaxed);
     g_ov2_overlap.store(0, std::memory_order_relaxed);
+    g_ov2_zero_doorbell_tier0.store(0, std::memory_order_relaxed);
     g_ov2_h2d_uniq.store(0, std::memory_order_relaxed);
     g_ov2_cpu_uniq.store(0, std::memory_order_relaxed);
     g_ov2_stall_h2d.store(0, std::memory_order_relaxed);
     g_ov2_stall_cpu.store(0, std::memory_order_relaxed);
+}
+
+void overlapped_moe_v2_record_tier0_layer(std::uint64_t delta) noexcept {
+    g_ov2_zero_doorbell_tier0.fetch_add(delta, std::memory_order_relaxed);
 }
 
 }  // namespace strata::hy4_flash::own

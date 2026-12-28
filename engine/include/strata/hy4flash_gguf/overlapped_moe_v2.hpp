@@ -101,6 +101,7 @@ struct OverlappedMoeV2Stats {
     std::uint64_t layers_launched = 0;
     std::uint64_t all_hit_fast_layers = 0;
     std::uint64_t overlap_layers = 0;
+    std::uint64_t zero_doorbell_tier0_layers = 0;
     std::uint64_t h2d_unique_experts = 0;
     std::uint64_t cpu_unique_experts = 0;
     std::uint64_t gpu_stall_cycles_h2d = 0;
@@ -151,5 +152,6 @@ private:
 /// Global module telemetry accessors.
 OverlappedMoeV2Stats overlapped_moe_v2_stats() noexcept;
 void overlapped_moe_v2_stats_reset() noexcept;
+void overlapped_moe_v2_record_tier0_layer(std::uint64_t delta = 1) noexcept;
 
 }  // namespace strata::hy4_flash::own

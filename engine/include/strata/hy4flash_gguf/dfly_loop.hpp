@@ -75,6 +75,9 @@ struct DflyRequest {
     /// The rows `pick` and `emit` are given live on the device (`ForwardOptions::device_logits_out`) and
     /// are valid until the next pass; false: host copies.
     bool device_logits = false;
+    /// True iff `emit` reads its `const float* row` argument (e.g. `HY4_FLASH_LOGITS_DIR`); when false,
+    /// greedy rounds use single-launch GPU argmax+accept (C8/C11) with zero full-vocab D2H logits copy!
+    bool emit_uses_logits = false;
     /// The final prompt row supplies the first token's logits.
     bool tail_last_row_only = false;
     std::string draft_path;                                      ///< loaded and bound after the first prefill (empty = standalone suffix-only E2)

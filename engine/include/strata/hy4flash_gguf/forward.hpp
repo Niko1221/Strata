@@ -131,6 +131,8 @@ struct ForwardOptions {
     DflyCapture* dfly = nullptr;
     /// Exact 1–4-row verification requires a cache and one indexer plan for the entire window.
     bool exact_columns = false;
+    /// C11: Dynamic wide-batch verification (`W = 9..32`) for `SuffixSamV2` verbatim bursts (0-ULP vs W=1 AR).
+    bool wide_verify = false;
     /// Enable CUDA decode graphs (--decode-graphs; default ON on single GPU, guarded OFF with multi-GPU peer).
     bool decode_graphs = true;
     /// Multi-GPU mode: 0 = single, 1 = peer VRAM expert pooling (--gpu-mode peer), 2 = layer-split (--gpu-mode layer-split).

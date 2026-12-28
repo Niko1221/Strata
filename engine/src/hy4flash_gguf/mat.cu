@@ -1,6 +1,7 @@
 // src/hy4flash_gguf/mat.cu - see include/strata/hy4flash_gguf/mat.hpp.
 #include "strata/hy4flash_gguf/arch_tuning.hpp"
 #include "strata/hy4flash_gguf/mat.hpp"
+#include "strata/hy4flash_gguf/moe_tma_fp4_sm120.hpp"
 
 #include "strata/hy4flash_gguf/own_decode.hpp"
 #include "own/sm120_backend.hpp"
@@ -753,6 +754,28 @@ void mat_apply(const MatIn& x, int ggml_type, const void* w, float* y, std::int6
             return;
         own::mmvq(ggml_type, w, x.q8, y, (int) n_in, (int) n_out, T, stream);
         return;
+    }
+    // C9: Native Blackwell sm_120a kind::mxf4nvf4 (2x INT8/FP8 TC TOPS) for open GGUF MXFP4 (39) / NVFP4 (40)!
+    if ((ggml_type == sm120_moe::kTypeMXFP4 || ggml_type == sm120_moe::kTypeNVFP4) &&
+        x.f32 != nullptr && T >= 16 && (n_in % 64) == 0 && (n_out % 64) == 0 &&
+        sm120_moe::sm120_available()) {
+        const std::size_t fp4_bytes = (std::size_t) T * (std::size_t) (n_in / 64) * sm120_moe::kFp4ActBlockBytes;
+        const std::size_t fp4_u16 = align128_u16((fp4_bytes + 1u) / 2u);
+        if (x.mc != nullptr && x.mc->f16 != nullptr && x.mc->f16_used + fp4_u16 <= x.mc->f16_elems) {
+            void* dst_fp4 = static_cast<void*>(x.mc->f16 + x.mc->f16_used);
+            if (sm120_moe::quantize_act_fp4(x.f32, T, (int) n_in, ggml_type, dst_fp4, stream)) {
+                x.mc->f16_used += fp4_u16;
+                sm120_moe::Fp4TcGemmParams fp{};
+                fp.weight_type = ggml_type;
+                fp.act_fp4 = dst_fp4;
+                fp.weights = w;
+                fp.out = y;
+                fp.M = T;
+                fp.N = (int) n_out;
+                fp.K = (int) n_in;
+                if (sm120_moe::run_fp4_tc_gemm(fp, stream)) return;
+            }
+        }
     }
     // Direct Q8_0 W8A8 INT8 Tensor Core GEMM (strictly guarded OFF on sm_86 #10804 & sm_121/UMA GB10!).
     if (ggml_type == own::kTypeQ8_0 && x.f32 != nullptr &&

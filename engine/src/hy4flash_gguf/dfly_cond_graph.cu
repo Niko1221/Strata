@@ -23,6 +23,9 @@ std::atomic<std::uint64_t> g_tree_rounds{0};
 std::atomic<std::uint64_t> g_sec_accepts{0};
 std::atomic<std::uint64_t> g_fallback_launches{0};
 std::atomic<std::uint64_t> g_host_syncs_saved{0};
+std::atomic<std::uint64_t> g_cuda13_if_captures{0};
+std::atomic<std::uint64_t> g_gpu_greedy_verify_rounds{0};
+std::atomic<std::uint64_t> g_d2h_logits_bytes_saved{0};
 
 __device__ __forceinline__ double splitmix64_unit(std::uint64_t& state) {
     state += 0x9E3779B97F4A7C15ULL;
@@ -822,6 +825,9 @@ DflyCondGraphStats stats() noexcept {
     s.secondary_branch_accepts = g_sec_accepts.load(std::memory_order_relaxed);
     s.fallback_launches        = g_fallback_launches.load(std::memory_order_relaxed);
     s.host_syncs_saved         = g_host_syncs_saved.load(std::memory_order_relaxed);
+    s.cuda13_if_captures       = g_cuda13_if_captures.load(std::memory_order_relaxed);
+    s.gpu_greedy_verify_rounds = g_gpu_greedy_verify_rounds.load(std::memory_order_relaxed);
+    s.d2h_logits_bytes_saved   = g_d2h_logits_bytes_saved.load(std::memory_order_relaxed);
     return s;
 }
 
@@ -833,6 +839,18 @@ void reset_stats() noexcept {
     g_sec_accepts.store(0, std::memory_order_relaxed);
     g_fallback_launches.store(0, std::memory_order_relaxed);
     g_host_syncs_saved.store(0, std::memory_order_relaxed);
+    g_cuda13_if_captures.store(0, std::memory_order_relaxed);
+    g_gpu_greedy_verify_rounds.store(0, std::memory_order_relaxed);
+    g_d2h_logits_bytes_saved.store(0, std::memory_order_relaxed);
+}
+
+void record_cuda13_if_capture(std::uint64_t delta) noexcept {
+    g_cuda13_if_captures.fetch_add(delta, std::memory_order_relaxed);
+}
+
+void record_gpu_greedy_verify(std::uint64_t d2h_bytes_saved) noexcept {
+    g_gpu_greedy_verify_rounds.fetch_add(1, std::memory_order_relaxed);
+    g_d2h_logits_bytes_saved.fetch_add(d2h_bytes_saved, std::memory_order_relaxed);
 }
 
 }  // namespace strata::hy4_flash::dfly_cond

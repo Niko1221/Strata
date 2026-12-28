@@ -166,15 +166,16 @@ __global__ void __launch_bounds__(256) k_fp8_kv_append_v2(
     int kv_lora, int n_rot, int n_tok,
     const std::int32_t* __restrict__ d_at,
     int h_at) {
-    const long long base_pos = d_at != nullptr ? static_cast<long long>(*d_at) : static_cast<long long>(h_at);
+    const int base_pos = d_at != nullptr ? *d_at : h_at;
     const int dim = kv_lora + n_rot;
-    const int lane = threadIdx.x & 31;
-    const long long warp_id = static_cast<long long>(blockIdx.x) * (blockDim.x >> 5) + (threadIdx.x >> 5);
-    const long long n_warps = static_cast<long long>(gridDim.x) * (blockDim.x >> 5);
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int warp_id = static_cast<int>(blockIdx.x) * (static_cast<int>(blockDim.x) >> 5) +
+                        (static_cast<int>(threadIdx.x) >> 5);
+    const int n_warps = static_cast<int>(gridDim.x) * (static_cast<int>(blockDim.x) >> 5);
 
-    for (long long t = warp_id; t < static_cast<long long>(n_tok); t += n_warps) {
-        const float* lat = src_lat + t * kv_lora;
-        const float* pe  = src_pe  + t * n_rot;
+    for (int t = warp_id; t < n_tok; t += n_warps) {
+        const float* lat = src_lat + static_cast<std::size_t>(t) * static_cast<std::size_t>(kv_lora);
+        const float* pe  = src_pe  + static_cast<std::size_t>(t) * static_cast<std::size_t>(n_rot);
         std::uint32_t max_fin = 0u;
         for (int i = lane; i < dim; i += 32) {
             const float v = (i < kv_lora) ? lat[i] : pe[i - kv_lora];
@@ -199,18 +200,24 @@ __global__ void __launch_bounds__(256) k_fp8_kv_append_v2(
         const float scale = all_zero ? 1.0f : __uint_as_float(f << 23);
         const float inv   = all_zero ? 0.0f : __uint_as_float((254u - f) << 23);
 
-        const long long slot = base_pos + t;
+        const std::size_t slot = static_cast<std::size_t>(base_pos + t);
         std::uint16_t* row16 = reinterpret_cast<std::uint16_t*>(
-            dst_codes + static_cast<std::size_t>(slot) * static_cast<std::size_t>(dim));
-        const int half_dim = dim >> 1;
-        for (int p = lane; p < half_dim; p += 32) {
-            const int i0 = 2 * p;
-            const int i1 = i0 + 1;
-            const float raw0 = (i0 < kv_lora) ? lat[i0] : pe[i0 - kv_lora];
-            const float raw1 = (i1 < kv_lora) ? lat[i1] : pe[i1 - kv_lora];
+            dst_codes + slot * static_cast<std::size_t>(dim));
+        const int half_lat = kv_lora >> 1;
+        const int half_rot = n_rot >> 1;
+        for (int p = lane; p < half_lat; p += 32) {
+            const float raw0 = lat[2 * p];
+            const float raw1 = lat[2 * p + 1];
             const float s0 = ((__float_as_uint(raw0) & 0x7FFFFFFFu) < 0x7F800000u) ? (raw0 * inv) : 0.0f;
             const float s1 = ((__float_as_uint(raw1) & 0x7FFFFFFFu) < 0x7F800000u) ? (raw1 * inv) : 0.0f;
             row16[p] = fp8_e4m3x2_encode(s0, s1);
+        }
+        for (int p = lane; p < half_rot; p += 32) {
+            const float raw0 = pe[2 * p];
+            const float raw1 = pe[2 * p + 1];
+            const float s0 = ((__float_as_uint(raw0) & 0x7FFFFFFFu) < 0x7F800000u) ? (raw0 * inv) : 0.0f;
+            const float s1 = ((__float_as_uint(raw1) & 0x7FFFFFFFu) < 0x7F800000u) ? (raw1 * inv) : 0.0f;
+            row16[half_lat + p] = fp8_e4m3x2_encode(s0, s1);
         }
         if (lane == 0) dst_scales[slot] = scale;
     }
@@ -371,10 +378,13 @@ VmmCaps probe_vmm_caps(int device) {
 
 std::size_t lat_row_bytes(int kv_lora, int format, int n_rot) noexcept {
     switch (format) {
-        case kFmtQ8:  return static_cast<std::size_t>(kv_lora) + static_cast<std::size_t>(kv_lora / 32) * 2u;
-        case kFmtFp8: return static_cast<std::size_t>(kv_lora + n_rot);
-        case kFmtF16: return static_cast<std::size_t>(kv_lora) * 2u;
-        default:      return static_cast<std::size_t>(kv_lora) * 4u;
+        case kFmtQ8:    return static_cast<std::size_t>(kv_lora) + static_cast<std::size_t>(kv_lora / 32) * 2u;
+        case kFmtQ5:    return static_cast<std::size_t>(kv_lora / 2) + static_cast<std::size_t>(kv_lora / 8) + static_cast<std::size_t>(kv_lora / 32) * 2u;
+        case kFmtQ4:    return static_cast<std::size_t>(kv_lora / 2) + static_cast<std::size_t>(kv_lora / 32) * 2u;
+        case kFmtNvfp4: return static_cast<std::size_t>(kv_lora / 2) + static_cast<std::size_t>(kv_lora / 16);
+        case kFmtFp8:   return static_cast<std::size_t>(kv_lora + n_rot);
+        case kFmtF16:   return static_cast<std::size_t>(kv_lora) * 2u;
+        default:        return static_cast<std::size_t>(kv_lora) * 4u;
     }
 }
 

@@ -13,7 +13,7 @@ namespace strata::hy4_flash {
 /// table, prompt-tile staging for chunked prefill, and a compact rollback journal
 /// for speculative draft rejection. Sparse blocks retain full history.
 struct KvCache {
-    static constexpr int kSwaVerifyMargin = 16;          ///< extra ring slots so verify windows (w <= 16) never clobber live predecessors
+    static constexpr int kSwaVerifyMargin = 32;          ///< extra ring slots so verify windows (w <= 32, C11) never clobber live predecessors
     static constexpr int32_t kInvalidPos = 0x3fffffff;   ///< sentinel for unwritten ring slots (always > q_pos)
 
     int n_blocks = 0, kv_lora = 0, n_rot = 0, max_tokens = 0;
@@ -178,6 +178,9 @@ void kv_cache_shrink(KvCache& c, int keep_tokens);
 
 /// Total physical bytes currently mapped on device (equals full reserved bytes when not elastic).
 std::size_t kv_cache_mapped_bytes(const KvCache& c);
+
+/// Virtual sparse KV bytes reserved but not yet physically mapped (0 when not elastic).
+std::size_t kv_cache_unmapped_bytes(const KvCache& c);
 
 /// Reset logical length to 0 and mark all SWA ring slots invalid (safe before starting a fresh sequence).
 bool kv_cache_reset(KvCache& c, void* stream = nullptr);

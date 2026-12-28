@@ -2,6 +2,10 @@
 #include "strata/hy4flash_gguf/attention.hpp"
 #include "strata/hy4flash_gguf/peer_tier.hpp"
 #include "strata/hy4flash_gguf/kv_cache.hpp"
+#include "strata/hy4flash_gguf/kv_vmm_elastic.hpp"
+#include "strata/hy4flash_gguf/dfly_cond_graph.hpp"
+#include "strata/hy4flash_gguf/overlapped_moe_v2.hpp"
+#include "strata/hy4flash_gguf/wide_verify_w32.hpp"
 #include "strata/hy4flash_gguf/window.hpp"
 
 #include "strata/hy4flash_gguf/mat.hpp"
@@ -2546,6 +2550,33 @@ void mla_attention(const float* q_absorbed, const float* q_pe, const void* kv_cm
             return;
         }
         if (want_fp8) {
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+            // C7: Warp-cooperative FP8 E4M3 MLA attention (`mla_fp8_kv_attend_v2`) before scalar fallback!
+            if (kv_lora == 512 && n_rot == 64 && causal_window == 0 && per_query == nullptr) {
+                vmm_kv::MlaFp8KvV2Args fa{};
+                fa.q_absorbed = q_absorbed;
+                fa.q_pe = q_pe;
+                fa.fp8_codes = kv_cmpr;
+                fa.fp8_scales = static_cast<const float*>(k_pe);
+                fa.sinks = sinks;
+                fa.kv_lora = kv_lora;
+                fa.n_rot = n_rot;
+                fa.n_head = n_head;
+                fa.n_tok = n_tok;
+                fa.n_kv = n_kv_cap;
+                fa.d_n_kv = d_n_kv;
+                fa.q_pos = q_pos;
+                fa.sel_slots = sel_list;
+                fa.n_sel = sel_list != nullptr ? n_sel : 0;
+                fa.kq_scale = kq_scale;
+                fa.latent_out = latent;
+                if (vmm_kv::mla_fp8_kv_attend_v2(fa, stream)) {
+                    mla_project_values_epilogue(latent, wv_b, wv_b_type, kv_lora, v_head, n_head, n_tok,
+                                                head_out, q8, vsc, out, stream, per_query);
+                    return;
+                }
+            }
+#endif
             // Portable FP8 E4M3 fallback kernel (pre-Blackwell GPUs or multi-token sparse prefill).
             mla_fp8_attend_fallback_k<<<static_cast<unsigned>(n_head * n_tok), 256, 0,
                                         static_cast<cudaStream_t>(stream)>>>(
@@ -3544,14 +3575,18 @@ std::size_t latent_moe_scratch_bytes(int n_embd, int expert_dim, int expert_ff, 
     b += use_fm2_sc
              ? latent_moe_fused_v2_scratch_bytes(expert_dim, expert_ff, n_expert, k, n_tok)
              : latent_moe_mmq_scratch_bytes(expert_dim, expert_ff, std::max(n_expert, mmq_slots), k, n_tok, mmq_rows);
-    // Append window scratch ONLY for W=2..8 verify windows (n_tok <= 8); prefill chunks never use resident stripes
-    // (fixes 362 MiB wasted VRAM at chunk=1024 and 1.45 GiB wasted VRAM at chunk=4096!).
+    // Append window scratch ONLY for W=2..8 verify windows (full stripe layout) or C11 W=9..32 compact wide-verify layout!
     if (resident_stripe_groups() > 0 && n_tok > 1 && n_tok <= 8) {
         const std::size_t wn = (std::size_t) k * (std::size_t) n_tok;
         b += wn * (std::size_t) expert_dim * f;                            // the activation, one per entry
         b += own::act_size(expert_dim, (int) wn);        // and its Q8_1 image
         b += 2 * wn * (std::size_t) expert_ff * f;                         // every entry's gate / up
         b += own::act_size(expert_ff, (int) wn);         // every entry's SwiGLU
+    } else if (n_tok >= 9 && n_tok <= own::kWideMaxTokens) {
+        const std::size_t wn = (std::size_t) k * (std::size_t) n_tok;
+        b += own::wide_verify_plan_bytes((int) wn) + 64; // compact WideVerifyPlan (~37 KiB at W=32)
+        b += own::act_size(expert_dim, n_tok);           // ONLY n_tok rows (16x less!)
+        b += own::act_size(expert_ff, (int) wn);         // SwiGLU Q8_1 rows
     }
     // NO per-group expert arena any more: the matvecs read each expert where it already is, by index.
     (void) gate_type;
@@ -3651,17 +3686,23 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
         : latent_moe_mmq_scratch_bytes(expert_dim, expert_ff,
                                        std::max(n_expert, w.stage_scratch_slots), k, n_tok, w.stage_scratch_rows);
     void* mmq_scratch = mmq_scratch_bytes != 0 ? take(mmq_scratch_bytes) : nullptr;
-    // Append resident-window buffers ONLY for W=2..8 verify windows (matching latent_moe_scratch_bytes).
+    // Append resident-window buffers for W=2..8 (stripe/dedup) OR C11 W=9..32 compact wide-verify!
     const int w_entries = k * n_tok;
     const bool size_resident_window = resident_stripe_groups() > 0 && n_tok > 1 && n_tok <= 8;
-    const bool want_resident_window = size_resident_window && w.verify_exact;
+    const bool size_wide_window = (n_tok >= 9 && n_tok <= own::kWideMaxTokens);
+    const bool want_resident_window = (size_resident_window || size_wide_window) && w.verify_exact;
     float* w_x = nullptr; void* w_xq = nullptr;
     float* w_gate = nullptr; float* w_up = nullptr; void* w_hq = nullptr;
+    void* w_wide_plan_ws = nullptr;
     if (size_resident_window) {
         w_x = (float*) take((std::size_t) w_entries * expert_dim * f);
         w_xq = take(own::act_size(expert_dim, w_entries));
         w_gate = (float*) take((std::size_t) w_entries * expert_ff * f);
         w_up = (float*) take((std::size_t) w_entries * expert_ff * f);
+        w_hq = take(own::act_size(expert_ff, w_entries));
+    } else if (size_wide_window) {
+        w_wide_plan_ws = take(own::wide_verify_plan_bytes(w_entries) + 64);
+        w_xq = take(own::act_size(expert_dim, n_tok));
         w_hq = take(own::act_size(expert_ff, w_entries));
     }
     // The exact window's buffers, taken last so nothing above moves (see latent_moe_scratch_bytes).
@@ -3789,6 +3830,10 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
             const char* e = std::getenv("STRATA_HY4_FLASH_WINDOW_DEVICE_PLAN");
             return e == nullptr || std::atoi(e) != 0;
         }();
+        static const bool c10_tier0_zd = [] {
+            const char* e = std::getenv("STRATA_HY4_FLASH_C10_TIER0_ZD");
+            return e == nullptr || std::atoi(e) != 0;
+        }();
         if (mid > 0 && mid < n_tok && w.window->mailbox_b != nullptr) {
             window_publish_k<<<1,128,0,static_cast<cudaStream_t>(stream)>>>(w.window->mailbox,ids,mid*k);
             window_publish_k<<<1,128,0,static_cast<cudaStream_t>(stream)>>>(w.window->mailbox_b,ids+mid*k,(n_tok-mid)*k);
@@ -3797,7 +3842,8 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
             const int batches = (n_tok * k + kWindowStage - 1) / kWindowStage;
             window_publish_fast_k<<<1,128,0,static_cast<cudaStream_t>(stream)>>>(
                 w.window->mailbox, ids, w.window->index, w.window->device_slot_of,
-                w.window->n_expert, w.window->permanent_slots, n_tok * k, batches, w.window->fast_counter);
+                w.window->n_expert, w.window->permanent_slots, n_tok * k, batches,
+                w.window->fast_counter, w.window->tier0_counter, c10_tier0_zd ? 1 : 0);
         } else {
             window_publish_k<<<1,128,0,static_cast<cudaStream_t>(stream)>>>(w.window->mailbox,ids,n_tok*k);
         }
@@ -3917,7 +3963,7 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
         own::moe_combine_multi(parts,rw,nullptr,latent,expert_dim,k,n_tok,stream);
         batched=true;
     }
-    if (resident && n_tok > 1 && w.resident_base >= 0) {
+    if (resident && n_tok > 1 && w.resident_base >= 0 && !(w.verify_exact && n_tok <= own::kWideMaxTokens)) {
         const std::size_t need = use_fm2_sc
             ? latent_moe_fused_v2_scratch_bytes(expert_dim, expert_ff, n_expert, k, n_tok)
             : latent_moe_mmq_scratch_bytes(expert_dim, expert_ff, n_expert, k, n_tok);
@@ -3949,7 +3995,21 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
         const auto st = static_cast<cudaStream_t>(stream);
         const auto xb = own::act_size(expert_dim, 1);
         const auto hb = own::act_size(expert_ff, 1);
-        if (vdedup_on && n_tok >= 2 && n_tok <= 8 &&
+        if (size_wide_window && w_wide_plan_ws != nullptr &&
+            w_entries <= own::kWideMaxEntries &&
+            own::wide_verify_supported(w.gate_exps_type) &&
+            own::wide_verify_supported(w.down_exps_type)) {
+            // C11: 0-ULP bit-exact W=9..32 deduplicated MoE for SuffixSamV2 exact-match bursts!
+            own::quantize_act(routed_in, w_xq, expert_dim, n_tok, stream);
+            const auto wplan = own::make_wide_verify_plan(w_wide_plan_ws, w_entries);
+            window_striped = own::wide_verify_moe_run(
+                w.gate_exps_type, w.up_exps_type, w.down_exps_type,
+                w.resident->gate, w.resident->gate_stride,
+                w.resident->up, w.resident->up_stride,
+                w.resident->down, w.resident->down_stride,
+                w_xq, slots, n_tok, k, expert_dim, expert_ff, swiglu_clamp,
+                w_hq, parts, wplan, stream);
+        } else if (vdedup_on && n_tok >= 2 && n_tok <= 8 &&
             w_entries <= own::kVerifyDedupMaxEntries &&
             own::verify_dedup_supported(w.gate_exps_type) &&
             own::verify_dedup_supported(w.down_exps_type)) {
@@ -3965,7 +4025,7 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
                 w_xq, slots, n_tok, k, expert_dim, expert_ff, swiglu_clamp,
                 w_hq, parts, plan, stream);
         }
-        if (!window_striped) {
+        if (!window_striped && size_resident_window) {
             const int stripes = resident_stripe_groups();
             window_repeat_k<<<grid_for((long long) w_entries * expert_dim), kBlock, 0, st>>>(
                 routed_in, w_x, expert_dim, w_entries);

@@ -32,10 +32,13 @@ constexpr int kElasticStep64K  = 65536;
 constexpr int kElasticStep131K = 131200;
 
 /// KV row format IDs aligned with `strata::hy4_flash::KvFormat`.
-constexpr int kFmtF32 = 0;
-constexpr int kFmtF16 = 1;
-constexpr int kFmtQ8  = 2;
-constexpr int kFmtFp8 = 6;
+constexpr int kFmtF32   = 0;
+constexpr int kFmtF16   = 1;
+constexpr int kFmtQ8    = 2;
+constexpr int kFmtQ5    = 3;
+constexpr int kFmtQ4    = 4;
+constexpr int kFmtNvfp4 = 5;
+constexpr int kFmtFp8   = 6;
 
 /// Device VMM capability probe result.
 struct VmmCaps {

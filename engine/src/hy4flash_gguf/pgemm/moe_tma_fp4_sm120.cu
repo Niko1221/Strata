@@ -1030,6 +1030,10 @@ bool launch_ws_t(const WsMoePrefillParams& p, cudaStream_t s) {
 }  // namespace
 
 bool sm120_available(int device) noexcept {
+#if defined(STRATA_HY4_FLASH_NO_SM120A)
+    (void) device;
+    return false;
+#else
     int dev = device;
     if (dev < 0) {
         if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return false; }
@@ -1040,6 +1044,7 @@ bool sm120_available(int device) noexcept {
         return false;
     }
     return major >= 12;
+#endif
 }
 
 bool ws_type_supported(int quant_type) noexcept {

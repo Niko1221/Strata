@@ -1,5 +1,6 @@
 // src/hy4flash_gguf/prefill_moe.cu - see include/strata/hy4flash_gguf/prefill_moe.hpp.
 #include "strata/hy4flash_gguf/arch_tuning.hpp"
+#include "strata/hy4flash_gguf/moe_tma_fp4_sm120.hpp"
 #include "strata/hy4flash_gguf/prefill_moe.hpp"
 
 #include "pgemm/fused_moe_v2.cuh"
@@ -747,6 +748,75 @@ bool latent_moe_experts_mmq(const float* routed_in, const ExpertGroup& grp, int 
     // The ring may hold fewer slots than there are experts. Every mapped slot in
     // the current batch must be within the launch bounds.
     if (n_idx <= 0) return false;
+
+    // C9: Opt-in/A/B Blackwell sm_120a warp-specialized cp.async.bulk + mbarrier MoE prefill
+    // (evaluated head-to-head against fused_moe_v2 on PRO 6000 / 5090 before Rule-2 promotion).
+    static const bool sm120_ws_moe_on = [] {
+        const char* v = std::getenv("STRATA_HY4_FLASH_SM120_WS_MOE");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    if (sm120_ws_moe_on && plan == nullptr && parts_out == nullptr && !by_slot &&
+        gate_type == up_type && sm120_moe::sm120_available() &&
+        sm120_moe::ws_type_supported(gate_type) && sm120_moe::ws_type_supported(down_type) &&
+        (expert_dim % 256) == 0 && (expert_ff % 256) == 0 && n_tok >= 32) {
+        const std::size_t ent_ws = (std::size_t) n_tok * (std::size_t) k;
+        const std::size_t need_ws =
+            align16((std::size_t) n_idx * 4) + align16((std::size_t) n_idx * 4) +
+            align16((std::size_t) (n_idx + 1) * 4) + align16(16) +
+            align16(ent_ws * 4) + align16(ent_ws * 4) +
+            align16((std::size_t) n_tok * (std::size_t) (expert_dim / 64) * sm120_moe::kWsActBlockBytes) +
+            align16(ent_ws * (std::size_t) (expert_ff / 64) * sm120_moe::kWsActBlockBytes) +
+            align16(ent_ws * (std::size_t) expert_dim * sizeof(float)) + 256u;
+        if (scratch_bytes >= need_ws) {
+            const auto st_ws = static_cast<cudaStream_t>(stream);
+            char* pw = static_cast<char*>(scratch);
+            auto take_ws = [&pw](std::size_t bytes) { void* at = pw; pw += align16(bytes); return at; };
+            auto* cnt_w = (int32_t*) take_ws((std::size_t) n_idx * 4);
+            auto* cur_w = (int32_t*) take_ws((std::size_t) n_idx * 4);
+            auto* bnd_w = (int32_t*) take_ws((std::size_t) (n_idx + 1) * 4);
+            auto* dmx_w = (int32_t*) take_ws(16);
+            auto* src_w = (int32_t*) take_ws(ent_ws * 4);
+            auto* inv_w = (int32_t*) take_ws(ent_ws * 4);
+            void* xq_w  = take_ws((std::size_t) n_tok * (std::size_t) (expert_dim / 64) * sm120_moe::kWsActBlockBytes);
+            void* hq_w  = take_ws(ent_ws * (std::size_t) (expert_ff / 64) * sm120_moe::kWsActBlockBytes);
+            auto* do_w  = (float*) take_ws(ent_ws * (std::size_t) expert_dim * sizeof(float));
+            if (cudaMemsetAsync(cnt_w, 0, (std::size_t) n_idx * 4, st_ws) == cudaSuccess) {
+                route_count_k<<<grid_for((long long) ent_ws), kBlock, 0, st_ws>>>(ids, (int) ent_ws, n_expert, n_idx, nullptr, cnt_w);
+                route_scan_k<<<1, 32, 0, st_ws>>>(cnt_w, n_idx, bnd_w, cur_w, dmx_w);
+                route_scatter_k<<<grid_for((long long) ent_ws), kBlock, 0, st_ws>>>(ids, (int) ent_ws, k, n_expert, n_idx, nullptr, cur_w, src_w, inv_w, nullptr);
+                if (sm120_moe::quantize_act_ws_q8(routed_in, n_tok, expert_dim, xq_w, stream)) {
+                    const std::size_t base_g = (std::size_t) resident_base * grp.gate_stride;
+                    const std::size_t base_u = (std::size_t) resident_base * grp.up_stride;
+                    const std::size_t base_d = (std::size_t) resident_base * grp.down_stride;
+                    sm120_moe::WsMoePrefillParams wp{};
+                    wp.act_q8 = xq_w;
+                    wp.gate_base = static_cast<const char*>(grp.gate) + base_g;
+                    wp.up_base   = static_cast<const char*>(grp.up)   + base_u;
+                    wp.down_base = static_cast<const char*>(grp.down) + base_d;
+                    wp.gate_stride = grp.gate_stride;
+                    wp.up_stride   = grp.up_stride;
+                    wp.down_stride = grp.down_stride;
+                    wp.gate_type = gate_type;
+                    wp.up_type   = up_type;
+                    wp.down_type = down_type;
+                    wp.n_experts = n_idx;
+                    wp.expert_off = bnd_w;
+                    wp.row_src = src_w;
+                    wp.total_rows = (int) ent_ws;
+                    wp.dim = expert_dim;
+                    wp.hidden = expert_ff;
+                    wp.swiglu_clamp = swiglu_clamp;
+                    wp.inter_q8 = hq_w;
+                    wp.down_out = do_w;
+                    if (sm120_moe::run_ws_moe_gu_swiglu(wp, stream) && sm120_moe::run_ws_moe_down(wp, stream)) {
+                        moe_combine_rows_k<<<grid_for((long long) expert_dim * n_tok), kBlock, 0, st_ws>>>(
+                            do_w, inv_w, rw, k, expert_dim, n_tok, latent, accumulate ? 1 : 0);
+                        if (cudaGetLastError() == cudaSuccess) return true;
+                    }
+                }
+            }
+        }
+    }
 
     // Rewrite #1 + #3: Fused MoE Prefill v2 (1x token quant, fused G+U+Clamped-SwiGLU+Q8/MXFP8,
     // 0-ULP Q3_K/Q2_K int8 folding, GPU bucketed grouping with 0 host syncs, 3.15x less scratch).

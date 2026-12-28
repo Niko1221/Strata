@@ -6,26 +6,38 @@ __global__ void window_publish_k(WindowMailbox* m,const int32_t* ids,int n) {
     __syncthreads();__threadfence_system();__syncthreads();
     if(i==0){const uint32_t e=m->request+1;if(!e)m->error=1;else m->request=e;}
 }
-/// Rewrite #4 (`device_hits_plan`): GPU-side all-hit fast path for verify windows (W=1..8).
-/// Checks Region 0 (`[0, permanent_slots)`) resident slots directly on GPU; when all `n` routed
-/// experts hit, populates `dev_index` directly on GPU and publishes `m->fast_epoch = e` so
-/// `window_plan_k` / `window_wait_k` / `window_consumed_k` return immediately with ZERO host stall!
+/// Rewrite #4 (`device_hits_plan`) + C10 Zero-Doorbell Partial-Hit Tier-0 Dispatch (`OverlappedMoeV2`):
+/// Checks Region 0 (`[0, permanent_slots)`) resident slots directly on GPU:
+///   - When ALL `n` routed experts hit: populates `dev_index[0..batches]` and publishes `m->fast_epoch = e`
+///     (ZERO host stall for all phases!).
+///   - When SOME experts hit and SOME miss (partial hit, `enable_tier0_zd != 0`): STILL populates
+///     `dev_index[0..n-1]` with every Region-0 hit (and `-1` for misses) and publishes `m->tier0_dev_epoch = e`
+///     so GPU immediately launches `ph=0` Tier-0 VRAM experts with ZERO host-plan doorbell wait while the host
+///     concurrently plans misses, launches CPU workers, and streams H2D DMA for `ph >= 1`!
 __global__ void window_publish_fast_k(WindowMailbox* m, const int32_t* ids, int32_t* dev_index,
                                       const int32_t* device_slot_of, int n_expert, int permanent_slots,
-                                      int n, int batches, unsigned long long* fast_counter) {
+                                      int n, int batches, unsigned long long* fast_counter,
+                                      unsigned long long* tier0_counter, int enable_tier0_zd) {
     __shared__ int s_all_hit;
+    __shared__ int s_any_hit;
     const int i = threadIdx.x;
-    if (i == 0) { s_all_hit = 1; m->stall[0] = 0; m->stall[1] = 0; }
+    if (i == 0) { s_all_hit = 1; s_any_hit = 0; m->stall[0] = 0; m->stall[1] = 0; }
     __syncthreads();
     int32_t s = -1;
     if (i < n) {
         const int32_t e = ids[i];
         m->ids[i] = e;
         if (e >= 0 && e < n_expert) s = device_slot_of[e];
-        if (s < 0 || s >= permanent_slots) atomicExch(&s_all_hit, 0);
+        if (s < 0 || s >= permanent_slots) {
+            s = -1;
+            atomicExch(&s_all_hit, 0);
+        } else {
+            atomicExch(&s_any_hit, 1);
+        }
     }
     __syncthreads();
     const bool all_hit = (s_all_hit != 0);
+    const bool partial_tier0 = (!all_hit && enable_tier0_zd != 0 && s_any_hit != 0);
     if (all_hit) {
         if (i < n) dev_index[i] = s;
         else if (i < kWindowEntries) dev_index[i] = -1;
@@ -33,6 +45,10 @@ __global__ void window_publish_fast_k(WindowMailbox* m, const int32_t* ids, int3
             if (i < kWindowEntries) dev_index[ph * kWindowEntries + i] = -1;
         }
         if (i < kWindowTokens) m->cpu_mask[i] = 0;
+    } else if (partial_tier0) {
+        // C10: Populate Phase-0 Tier-0 resident hits directly on GPU so GPU starts ph=0 with 0 host doorbell!
+        if (i < n) dev_index[i] = s;
+        else if (i < kWindowEntries) dev_index[i] = -1;
     }
     __syncthreads();
     __threadfence_system();
@@ -43,18 +59,33 @@ __global__ void window_publish_fast_k(WindowMailbox* m, const int32_t* ids, int3
         else {
             if (all_hit) {
                 m->fast_epoch = e;
+                m->tier0_dev_epoch = e;
                 __threadfence_system();
                 if (fast_counter != nullptr) atomicAdd(fast_counter, 1ULL);
+            } else if (partial_tier0) {
+                m->tier0_dev_epoch = e;
+                __threadfence_system();
+                if (tier0_counter != nullptr) atomicAdd(tier0_counter, 1ULL);
             }
             m->request = e;
         }
     }
 }
-__global__ void window_plan_k(WindowMailbox* m,int32_t* indices,int n) {
-    if(m->fast_epoch==m->request&&!m->error)return;
-    if(threadIdx.x==0)while(m->plan_ready<m->request&&!m->error)STRATA_HY4_NAP(128);
-    __syncthreads();__threadfence_system();
-    for(int i=threadIdx.x;i<n;i+=blockDim.x)indices[i]=m->error?-1:((volatile int32_t*)m->index)[i];
+/// Phase-0 plan wait: returns in 0 cycles whenever GPU already populated dev_index[0] (fast all-hit OR C10 partial-hit)!
+__global__ void window_plan_ph0_k(WindowMailbox* m, int32_t* indices) {
+    if ((m->fast_epoch == m->request || m->tier0_dev_epoch == m->request) && !m->error) return;
+    if (threadIdx.x == 0) while (m->plan_ready < m->request && !m->error) STRATA_HY4_NAP(128);
+    __syncthreads(); __threadfence_system();
+    for (int i = threadIdx.x; i < kWindowEntries; i += blockDim.x)
+        indices[i] = m->error ? -1 : ((volatile int32_t*) m->index)[i];
+}
+/// Miss-phase plan copy (runs AFTER GPU finishes ph=0 Tier-0 compute -> host plan already finished in parallel!).
+__global__ void window_plan_misses_k(WindowMailbox* m, int32_t* indices, int total_n) {
+    if (m->fast_epoch == m->request && !m->error) return;
+    if (threadIdx.x == 0) while (m->plan_ready < m->request && !m->error) STRATA_HY4_NAP(128);
+    __syncthreads(); __threadfence_system();
+    for (int i = kWindowEntries + threadIdx.x; i < total_n; i += blockDim.x)
+        indices[i] = m->error ? -1 : ((volatile int32_t*) m->index)[i];
 }
 __global__ void window_wait_k(WindowMailbox* m,int ph) {
     if(m->fast_epoch==m->request&&!m->error)return;
@@ -151,6 +182,7 @@ struct WindowConditional {
         cudaGraphNodeParams params{};params.type=cudaGraphNodeTypeConditional;
         params.conditional.handle=handle;params.conditional.type=cudaGraphCondTypeIf;params.conditional.size=1;
         checked(cudaGraphAddNode(&node,graph,deps,edges,count,&params));
+        strata::hy4_flash::dfly_cond::record_cuda13_if_capture(1);
         checked(cudaStreamUpdateCaptureDependencies(stream,&node,nullptr,1,cudaStreamSetCaptureDependencies));
         checked(cudaStreamBeginCaptureToGraph(side,params.conditional.phGraph_out[0],nullptr,nullptr,0,cudaStreamCaptureModeThreadLocal));
         main=stream;body=side;return body;
@@ -204,7 +236,7 @@ static void window_experts_collect_group(WindowMailbox* mailbox, int32_t* dev_in
     const int batches = (n + stage_width - 1) / stage_width;
     auto s = static_cast<cudaStream_t>(stream);
     const auto xb = own::act_size(dim, 1), hb = own::act_size(ff, 1);
-    window_plan_k<<<1, 128, 0, s>>>(mailbox, dev_index, (batches + 1) * kWindowEntries);
+    window_plan_ph0_k<<<1, 128, 0, s>>>(mailbox, dev_index);
     static const bool pair = [] { const char* e = std::getenv("STRATA_HY4_FLASH_WINDOW_PAIR"); return !e || std::atoi(e) != 0; }();
     static const bool grouped = [] { const char* e = std::getenv("STRATA_HY4_FLASH_WINDOW_GROUPED"); return e && std::atoi(e) != 0; }();
     static const bool compact = [] { const char* e = std::getenv("STRATA_HY4_FLASH_WINDOW_COMPACT"); return e && std::atoi(e) != 0; }();
@@ -212,6 +244,7 @@ static void window_experts_collect_group(WindowMailbox* mailbox, int32_t* dev_in
     static const int stripes = [] { const char* e = std::getenv("STRATA_HY4_FLASH_WINDOW_STRIPES"); return e ? std::max(0, std::min(32, std::atoi(e))) : 0; }();
     static const bool skip_idle_miss = [] { const char* e = std::getenv("STRATA_HY4_FLASH_SKIP_IDLE_MISS"); return !e || std::atoi(e) != 0; }();
     for (int ph = 0; ph <= batches; ++ph) {
+        if (ph == 1) window_plan_misses_k<<<1, 128, 0, s>>>(mailbox, dev_index, (batches + 1) * kWindowEntries);
         const int32_t* index = dev_index + ph * kWindowEntries;
         WindowConditional conditional;
         const auto main = s;

@@ -66,6 +66,7 @@ struct alignas(64) WideVerifyVerdict {
     std::int32_t emitted_count = 1;         ///< total tokens emitted = accepted_drafts + 1 in [1, W]
     std::int32_t bonus_tok = 0;             ///< target token predicted after last accepted draft
     std::int32_t stopped = 0;
+    std::int32_t nonfinite = 0;             ///< 1 if any reached logits row contains NaN/Inf
     std::int32_t emitted[kWideMaxTokens] = {};
 };
 
@@ -150,5 +151,6 @@ bool wide_verify_accept_greedy_gpu(const float* logits, int vocab_size, int n_to
 /// Telemetry accessors.
 WideVerifyW32Stats wide_verify_w32_stats() noexcept;
 void wide_verify_w32_stats_reset() noexcept;
+void wide_verify_w32_record_accepted(std::uint64_t accepted_delta) noexcept;
 
 }  // namespace strata::hy4_flash::own

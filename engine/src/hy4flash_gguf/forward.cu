@@ -63,6 +63,9 @@ namespace { struct OffloadNvtx { explicit OffloadNvtx(const char*){} }; }
 #include "own/peer_tier.hpp"
 #include "own/sm120_backend.hpp"
 #include "own/dense_packed_hc_v2.cuh"
+#include "strata/hy4flash_gguf/moe_tma_fp4_sm120.hpp"
+#include "strata/hy4flash_gguf/overlapped_moe_v2.hpp"
+#include "strata/hy4flash_gguf/wide_verify_w32.hpp"
 #include "own/expert_mask_ops.cuh"
 #include "strata/hy4flash_gguf/expert_mask.hpp"
 #include "strata/hy4flash_gguf/expert_stats.hpp"
@@ -1117,6 +1120,8 @@ public:
 
     // Default-off owner for the exact native tensor bytes, never a dequantized copy.
     bool dense_arena_ready() const { return dense_arena_.p != nullptr; }
+    const void* dense_arena_ptr() const { return dense_arena_.p; }
+    std::size_t dense_arena_bytes() const { return dense_arena_bytes_; }
     bool dense_arena_failed() const { return dense_arena_failed_; }
     void dense_take_check(const std::string& name) {
         static const int fail_at = [] {
@@ -4189,17 +4194,22 @@ if(cudaStreamCreateWithPriority(&copy,cudaStreamNonBlocking,hi_p)!=cudaSuccess)r
             const int n = (int) std::min<unsigned>(hw == 0 ? 8u : hw, (unsigned) kWays);
             pool.reset(new Pool(n));
         }
-        // A3 + Blackwell L2 persistence: configure cudaLimitPersistingL2CacheSize (48 MiB AdaHigh/BW_BIG,
-        // 32 MiB BW_MID/AdaMid, 24 MiB BW_SMALL) so dense/KV working sets retain hot L2 lines.
+        // A3 + C9 Blackwell L2 persistence: configure cudaLimitPersistingL2CacheSize (60 MiB BW_BIG,
+        // 40 MiB BW_MID, 30 MiB BW_SMALL, 48 MiB AdaHigh) — actual cudaAccessPolicyWindow pinning is
+        // bound onto the compute stream once dense_arena is resident!
         {
             const auto at_tier = detect_arch_tuning(strata::hy4_flash::own::engine_device());
-            if (at_tier.l2_persist_mib > 0 && at_tier.cc >= 80) {
+            int want_l2_mib = at_tier.l2_persist_mib;
+            if (const char* l2e = std::getenv("STRATA_HY4_FLASH_L2_PERSIST_MIB")) {
+                want_l2_mib = std::max(0, std::atoi(l2e));
+            }
+            if (want_l2_mib > 0 && at_tier.cc >= 80) {
                 cudaDeviceProp prop{};
                 int dev_cur = 0;
                 if (cudaGetDevice(&dev_cur) == cudaSuccess &&
                     cudaGetDeviceProperties(&prop, dev_cur) == cudaSuccess &&
                     prop.persistingL2CacheMaxSize > 0) {
-                    const std::size_t want_b = static_cast<std::size_t>(at_tier.l2_persist_mib) << 20;
+                    const std::size_t want_b = static_cast<std::size_t>(want_l2_mib) << 20;
                     const std::size_t clamped = std::min<std::size_t>(want_b, static_cast<std::size_t>(prop.persistingL2CacheMaxSize));
                     if (clamped > 0 && cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, clamped) == cudaSuccess) {
                         g_v3_l2_persist_mib.store(clamped >> 20, std::memory_order_relaxed);
@@ -6184,6 +6194,22 @@ static void open_expert_tier(ExpertSlices& slices, Gguf& gg, const Geometry& g, 
         unloaded_dense += indexer_cache_bytes(n_sparse, g.idx_key_dim, g.idx_kpool, opt.cache->max_tokens);
     }
     unloaded_dense += opt.draft_vram_reserve;
+    // C7 Elastic VMM safety guard:
+    // - On <= 14 GiB cards (8 GB / 12 GB), allow TierPool to reclaim up to 512 MiB of unmapped sparse KV
+    //   VRAM (+36.3% TG at 64K on RTX 5070 12 GB and enables standalone 8 GB fit!).
+    // - On > 14 GiB cards (16 GB+ where layer-major super-MoE relies on steady scratch headroom), reserve
+    //   the full unmapped KV growth budget in TierPool sizing while ElasticVmmKvArena still saves physical
+    //   OS/GPU VRAM at startup (72-1728 MiB reclaimed with 0 base-pointer invalidation).
+    if (opt.cache != nullptr && opt.cache->elastic) {
+        const std::size_t unmapped_kv = kv_cache_unmapped_bytes(*opt.cache);
+        std::size_t fb_el = 0, tb_el = 0;
+        const bool tight_card = (strata::hy4_flash::own::mem_info(&fb_el, &tb_el) == cudaSuccess &&
+                                 tb_el > 0 && tb_el <= (std::size_t(14) << 30));
+        const std::size_t max_reclaim = tight_card ? (std::size_t(512) << 20) : 0;
+        if (unmapped_kv > max_reclaim) {
+            unloaded_dense += (unmapped_kv - max_reclaim);
+        }
+    }
     // On partial-VRAM GPUs (>= 20 GiB) under auto expert sizing (engine sets expert_vram_bytes = total_vram),
     // ensure headroom covers one full layer-major staging buffer (e.g. ~2.1 GiB for Q4_K_M so Q4_K_M stays
     // on full layer-major instead of falling back to streamed_experts=1) and, for 20-46 GiB IQ2_CH runs,
@@ -7837,7 +7863,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             lm_min_tokens = (std::size_t) std::max(prefill_compute_chunk(), 512);
         }
     }
-    if(lm_eligible && lm_use && (!auto_chunk_on() || g_auto_dispatch) && !g_layer_major && (tokens.size()>lm_min_tokens || (allow_borrow && tokens.size()>(std::size_t)kGemmT))){
+    if(lm_eligible && lm_use && !opt.wide_verify && (!auto_chunk_on() || g_auto_dispatch) && !g_layer_major && (tokens.size()>lm_min_tokens || (allow_borrow && tokens.size()>(std::size_t)kGemmT))){
         if(!opt.cache || !opt.dense || (opt.want_logits && !opt.logits_last_only) || opt.on_block || opt.teacher_state || opt.on_routing || opt.poison_scratch){
             err="layer-major requires cached last-row inference without diagnostic hooks";return false;
         }
@@ -9700,11 +9726,36 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         names.erase(std::unique(names.begin(), names.end()), names.end());
         if (!gg.prepare_dense_arena(names, err)) return false;
     }
-
+    // C9 L2 AccessPolicyWindow: strictly opt-in (`STRATA_HY4_FLASH_L2_PERSIST_WINDOW=1`).
+    // Rule-2 silicon A/B across PRO 6000 (96G), RTX 5080 (16G), and RTX 5070 (12G) proved pinning
+    // dense_arena[0..60 MiB] locks L2 onto layer 0 / embeddings and starves layers 1..41 MoE & MLA KV
+    // (-3.1% TG on PRO 6000 Q3_K, -0.8% on PRO 6000 IQ2_XXS, -18.7% on RTX 5070).
+    static const bool c9_l2_window_optin = [] {
+        const char* e = std::getenv("STRATA_HY4_FLASH_L2_PERSIST_WINDOW");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    if (c9_l2_window_optin && gg.dense_arena_ready() && gg.dense_arena_bytes() > 0 &&
+        sm120_moe::stats().l2_pin_calls == 0) {
+        const auto at_l2 = detect_arch_tuning(own::engine_device());
+        int want_l2_mib = at_l2.l2_persist_mib;
+        if (const char* l2e = std::getenv("STRATA_HY4_FLASH_L2_PERSIST_MIB")) {
+            want_l2_mib = std::max(0, std::atoi(l2e));
+        }
+        if (want_l2_mib > 0 && at_l2.cc >= 80) {
+            const std::size_t pin_b = std::min<std::size_t>(
+                static_cast<std::size_t>(want_l2_mib) << 20, gg.dense_arena_bytes());
+            if (sm120_moe::set_l2_persist_window(stream, gg.dense_arena_ptr(), pin_b, 1.0f, own::engine_device())) {
+                const auto l2st = sm120_moe::stats();
+                g_v3_l2_persist_mib.store(l2st.l2_pinned_bytes >> 20, std::memory_order_relaxed);
+                std::fprintf(stderr, "HY4_FLASH_C9_L2_WINDOW pinned_mib=%zu hit_prop=Persisting arch=%s\n",
+                             static_cast<std::size_t>(l2st.l2_pinned_bytes >> 20), at_l2.name);
+            }
+        }
+    }
 
     // Resolve automatic chunking AFTER the real dense/expert allocations, before mutating KV or
     // indexer contents. Recursive calls perform the original numerical path at the chosen extent.
-    if(auto_chunk_on() && !g_auto_dispatch && nt>kGemmT) {
+    if(auto_chunk_on() && !g_auto_dispatch && !opt.wide_verify && nt>kGemmT) {
         if(!res || !opt.cache || !dense_arena_on || opt.on_block || opt.teacher_state ||
            opt.on_routing || opt.poison_scratch || (opt.want_logits && !opt.logits_last_only)) {
             err="automatic prefill chunk requires dense arena, cached last-row inference and no hooks";
@@ -9862,7 +9913,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     if(allow_borrow){
         if(!layer_major_on()){err="prefill borrow currently requires layer-major";return false;}
         const auto before=sc_pool.generation;
-        if(!prefill_phase_transition(res,g,opt,nt>kGemmT||g_layer_major,nt,stream,err))return false;
+        if(!prefill_phase_transition(res,g,opt,(!opt.wide_verify && nt>kGemmT)||g_layer_major,nt,stream,err))return false;
         // The transition clears persistent scratch. Reacquire the positions and device metadata;
         // no earlier GPU computation in this call has consumed them.
         if(sc_pool.generation!=before){
@@ -10283,9 +10334,10 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         }
     }
     if (opt.exact_columns) {
-        if (nt < 1 || nt > DflyDrafter::kMaxK + 1 || nt > gemm_t()) {
+        const int max_exact = opt.wide_verify ? own::kWideMaxTokens : std::min(DflyDrafter::kMaxK + 1, gemm_t());
+        if (nt < 1 || nt > max_exact) {
             err = "dfly exact_columns: unsupported verification width (n_tok " + std::to_string(nt) +
-                  ", gemm_t " + std::to_string(gemm_t()) + ")";
+                  ", max_exact " + std::to_string(max_exact) + ")";
             return false;
         }
         if (wk.idx != nullptr &&
@@ -11166,7 +11218,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         const bool pq_merged = pq_meta.n_kv != nullptr && !pq_loop_env &&
                                mla_per_query_supported(kv_lora, n_rot, n_head, kv_format(*opt.cache) != kKvF32, kb.type, vb.type);
         const bool per_query = pq_merged || ((per_query_env || opt.exact_columns) && opt.cache != nullptr &&
-                                             nt >= 2 && nt <= kGemmT);
+                                             nt >= 2 && nt <= (opt.wide_verify ? own::kWideMaxTokens : kGemmT));
         // Sized by visible window (SWA ring cap / sparse top-k) rather than full kv_stride, keeping
         // graph scratch pointers stable while saving up to ~1.9 GB VRAM at 128K context.
         const bool swa_ring_blk = opt.cache != nullptr && opt.cache->block_is_ring(il);
@@ -11788,7 +11840,8 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             // The resident stripes for every verify window, MTP's and Dfly's: the same per-entry arithmetic
             // as the token loop, one launch a stage. An explicit DFLY_MOE_WINDOW/WIDE request keeps the loop
             // it asks for; STRATA_HY4_FLASH_RESIDENT_STRIPES=0 turns the stripes off for both.
-            mw.verify_exact = (opt.decode_equivalent || (opt.exact_columns && !moe_window && !moe_wide)) && nt <= 8;
+            mw.verify_exact = (opt.decode_equivalent || (opt.exact_columns && !moe_window && !moe_wide)) &&
+                              nt <= (opt.wide_verify ? own::kWideMaxTokens : 8);
             mw.context_n_tok = opt.exact_columns ? 1 : 0;
             mw.exact_window = moe_window;
             mw.exact_wide = moe_wide;
