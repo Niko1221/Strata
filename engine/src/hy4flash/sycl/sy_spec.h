@@ -9,6 +9,7 @@
 #include <functional>
 
 #include "sy_dfly2.h"
+#include "sy_dfly_v3_turbo.hpp"
 #include "sy_mtp42.h"
 
 namespace hy4s {
@@ -62,6 +63,7 @@ public:
     float node_reach[DFLY_BMAX] = {};
     std::vector<float> h_vlogits;
     std::vector<SparseDist> node_qdist;
+    turbo_v3::DflyTurboControllerV3 turbo;
 
     Spec(Runner& rr, DFly2& dd, const SpecCfg& c) : r(rr), d(dd), cfg(c), V(rr.c.vocab) {
         for (int b = 0; b < 6; ++b) { cn[b] = 2.0; cy[b] = 2.0 * MID[b]; }
@@ -70,6 +72,12 @@ public:
         if (cfg.K < 1) cfg.K = 1;
         d.rv = cfg.rv;
         plain_left = 2;  // calibrate the plain step time first
+        // C2: Configure Hy4.1 `<think>` (120029) / `</think>` (120030) dual-Platt regimes + hardware cost profile.
+        turbo.set_think_tokens(120029, 120030);
+        if (r.gguf_exp && r.gguf_exp->active()) {
+            if (r.gguf_exp->ssd_experts() > 0) turbo.set_platt_config(turbo_v3::DflyDualPlattConfigV3::ssd_defaults());
+            else if (r.gguf_exp->ram_experts() > 0) turbo.set_platt_config(turbo_v3::DflyDualPlattConfigV3::offload_defaults());
+        }
     }
 
     static int bucket(float c) {
@@ -162,8 +170,11 @@ public:
         std::mt19937_64 local_rng(samp && samp->seed ? samp->seed : 0x57A7A123456789ABull);
         if (prob_mode && !rng) rng = &local_rng;
         int fwd = (int)tok.size();
+        turbo.seed_prompt(tok.data(), tok.size());
         auto push_emit = [&](int t) -> bool {
             tok.push_back(t);
+            const int32_t t32 = static_cast<int32_t>(t);
+            turbo.append_committed(&t32, 1);
             ++made;
             ++S.tokens;
             if (!emit(t)) { finish = "cancel"; return false; }
@@ -172,9 +183,14 @@ public:
             return true;
         };
         int x = sample_host_row0(samp, tok, rng);
-        if (limit <= 0 || !push_emit(x)) { made_out = made; return fwd; }
+        if (limit <= 0 || !push_emit(x)) {
+            r.dfly_turbo_stats = turbo.stats();
+            made_out = made;
+            return fwd;
+        }
         auto pcal_fn = [this](float c) { return pcal(c); };
         const bool clamp32 = std::getenv("HY4S_CLAMP32") && std::getenv("HY4S_CLAMP32")[0] == '1';
+        std::vector<int32_t> sam_draft;
         for (;;) {
             const int a = (int)tok.size() - 1;
             fwd = a;
@@ -200,19 +216,46 @@ public:
                 if (!push_emit(nx)) break;
                 continue;
             }
-            // Draft (Tree-8 + Early-Exit + Probabilistic-aware)
+            // C2: Attempt 0.00 ms SuffixSamV2 priority bypass (0 GPU draft launches on repetitive/code/JSON spans!)
             const double td0 = now_s();
             TreeSpec tr;
-            const float ecut = (cfg.adaptive && cfg.cut < 0) ? cfg.early_cut : 0.f;
-            if (!d.draft_tree(a, tok[a], Kd, tr, node_conf, node_reach, samp, &tok, rng, prob_mode ? &node_qdist : nullptr, ecut, cfg.tree, pcal_fn)) {
-                finish = "error";
-                err = "draft failed";
-                break;
+            bool used_sam_bypass = false;
+            int sam_proposed = 0;
+            if (!prob_mode && !cfg.check && turbo.sam_enabled()) {
+                int sam_mlen = 0;
+                sam_proposed = turbo.try_suffix_bypass(Kd, sam_draft, sam_mlen);
+                if (sam_proposed > 0) {
+                    tr = TreeSpec{};
+                    tr.M = 1 + sam_proposed;
+                    tr.tok[0] = tok[a];
+                    tr.parent[0] = -1;
+                    tr.depth[0] = 0;
+                    node_conf[0] = 1.0f;
+                    node_reach[0] = 1.0f;
+                    for (int i = 0; i < sam_proposed; ++i) {
+                        tr.tok[i + 1] = sam_draft[static_cast<size_t>(i)];
+                        tr.parent[i + 1] = static_cast<int8_t>(i);
+                        tr.depth[i + 1] = static_cast<uint8_t>(i + 1);
+                        node_conf[i + 1] = 0.92f;
+                        node_reach[i + 1] = 0.92f;
+                    }
+                    tr.build_anc();
+                    used_sam_bypass = true;
+                }
+            }
+            if (!used_sam_bypass) {
+                (void)turbo.should_engage_split_kv(a);
+                const float ecut = (cfg.adaptive && cfg.cut < 0) ? cfg.early_cut : 0.f;
+                if (!d.draft_tree(a, tok[a], Kd, tr, node_conf, node_reach, samp, &tok, rng, prob_mode ? &node_qdist : nullptr, ecut, cfg.tree, pcal_fn)) {
+                    finish = "error";
+                    err = "draft failed";
+                    break;
+                }
             }
             const double tdraft = (now_s() - td0) * 1000.0;
             S.t_draft += tdraft;
             S.drafted += (tr.M - 1);
-            int T = choose_m(tr);
+            int T = used_sam_bypass ? tr.M : choose_m(tr);
             if (T > tr.M) T = tr.M;
             tr.M = T;
             const int Kp = T - 1;
@@ -414,11 +457,20 @@ public:
             if (alive) alive = push_emit(nxt);
             fwd = std::min(fwd, (int)tok.size());
             const double itms = (now_s() - ti0) * 1000.0;
+            if (used_sam_bypass) {
+                turbo.observe_suffix_bypass(sam_proposed, n);
+            } else {
+                float slot_conf[DFLY_KMAX] = {};
+                const int nconf = std::min(Kp, DFLY_KMAX);
+                for (int j = 0; j < nconf; ++j) slot_conf[j] = node_conf[j + 1];
+                turbo.platt().observe(slot_conf, nconf, n + 1, n, tver_ms, itms);
+            }
             S.t_spec_total += itms;
             note_iter(itms, n + 1, true);
             if (!cfg.check) r.commit_vram_adapt_path(path, n + 1, a + n + 1);
             if (!alive) break;
         }
+        r.dfly_turbo_stats = turbo.stats();
         made_out = made;
         return std::min(fwd, (int)tok.size());
     }

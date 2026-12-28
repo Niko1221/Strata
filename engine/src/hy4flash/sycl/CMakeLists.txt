@@ -194,7 +194,17 @@ if(NOT TARGET strata_quant)
   endif()
 endif()
 
-# ---- Host support library (GGUF header-only + legacy .strata readers + CPU experts + IQ tables) ----
+# ---- Host support library (GGUF header-only + legacy .strata readers + CPU experts + IQ tables + Wave-A fused CPU MoE) ----
+set(_hy4_fused_cpu_srcs
+  "${_hy4_engine_root}/src/hy4flash_gguf/cpu/own_rows.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/sy_fused_gu_cpu_wrap.cpp"
+)
+if(STRATA_CPU_X86)
+  list(APPEND _hy4_fused_cpu_srcs
+    "${_hy4_engine_root}/src/hy4flash_gguf/cpu/own_rows_avx2.cpp"
+    "${_hy4_engine_root}/src/hy4flash_gguf/cpu/own_rows_vnni.cpp"
+  )
+endif()
 add_library(strata_hy4_sycl_host STATIC
   "${_hy4_engine_root}/src/artifact/strata_reader.cpp"
   "${_hy4_engine_root}/src/ngram/hy4_engram_reader.cpp"
@@ -202,13 +212,42 @@ add_library(strata_hy4_sycl_host STATIC
   "${_hy4_run_root}/hy4_cpu_experts.cpp"
   "${_hy4_run_root}/hy4_cpu_k512.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/sy_gguf_tables.cpp"
+  ${_hy4_fused_cpu_srcs}
 )
 target_include_directories(strata_hy4_sycl_host PUBLIC
   "${_hy4_engine_root}/include"
+  "${_hy4_engine_root}/src/hy4flash_gguf"
   "${_hy4_run_root}"
   "${CMAKE_CURRENT_SOURCE_DIR}"
   "${_hy4_engine_root}/third_party/stb"
 )
+target_compile_definitions(strata_hy4_sycl_host PUBLIC HY4S_HAVE_FUSED_GU_CPU=1)
+if(STRATA_CPU_X86)
+  target_compile_definitions(strata_hy4_sycl_host PUBLIC STRATA_OWN_ROWS_X86=1)
+  if(_hy4_msvc_frontend)
+    set_source_files_properties(
+      "${_hy4_engine_root}/src/hy4flash_gguf/cpu/own_rows.cpp"
+      "${CMAKE_CURRENT_SOURCE_DIR}/sy_fused_gu_cpu_wrap.cpp"
+      PROPERTIES COMPILE_OPTIONS "/fp:precise;/clang:-ffp-contract=off")
+    set_source_files_properties(
+      "${_hy4_engine_root}/src/hy4flash_gguf/cpu/own_rows_avx2.cpp"
+      PROPERTIES COMPILE_OPTIONS "/arch:AVX2;/fp:precise;/clang:-ffp-contract=off")
+    set_source_files_properties(
+      "${_hy4_engine_root}/src/hy4flash_gguf/cpu/own_rows_vnni.cpp"
+      PROPERTIES COMPILE_OPTIONS "/arch:AVX512;/clang:-mavx512vnni;/fp:precise;/clang:-ffp-contract=off")
+  else()
+    set_source_files_properties(
+      "${_hy4_engine_root}/src/hy4flash_gguf/cpu/own_rows.cpp"
+      "${CMAKE_CURRENT_SOURCE_DIR}/sy_fused_gu_cpu_wrap.cpp"
+      PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+    set_source_files_properties(
+      "${_hy4_engine_root}/src/hy4flash_gguf/cpu/own_rows_avx2.cpp"
+      PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-ffp-contract=off")
+    set_source_files_properties(
+      "${_hy4_engine_root}/src/hy4flash_gguf/cpu/own_rows_vnni.cpp"
+      PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx2;-mfma;-mf16c;-ffp-contract=off")
+  endif()
+endif()
 if(_hy4_zstd_inc)
   target_include_directories(strata_hy4_sycl_host PRIVATE "${_hy4_zstd_inc}")
 endif()
@@ -226,7 +265,9 @@ endif()
 add_library(strata_hy4_sycl_gpu STATIC
   "${CMAKE_CURRENT_SOURCE_DIR}/sy_xe2_esimd.dp.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/sy_esimd_moe_v2.dp.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/sy_esimd_moe_decode_v3.dp.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/sy_esimd_mla_q8.dp.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/sy_xe2_mla_xmx_v3.dp.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/sy_l0_copy_engine.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/sy_gguf_experts.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/sy_mla.cpp"
@@ -321,4 +362,25 @@ if(STRATA_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test_hy4_sycl_v2.d
   target_link_options(test_hy4_sycl_v2 PRIVATE ${_hy4_sycl_link})
   set_target_properties(test_hy4_sycl_v2 PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
   add_test(NAME test_hy4_sycl_v2 COMMAND test_hy4_sycl_v2)
+endif()
+
+if(STRATA_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test_hy4_sycl_v3_opt2.dp.cpp")
+  add_executable(test_hy4_sycl_v3_opt2
+    "${CMAKE_CURRENT_SOURCE_DIR}/test_hy4_sycl_v3_opt2.dp.cpp"
+  )
+  target_compile_definitions(test_hy4_sycl_v3_opt2 PRIVATE ${_hy4_sycl_defs})
+  target_compile_options(test_hy4_sycl_v3_opt2 PRIVATE
+    ${_hy4_sycl_compile} ${_hy4_sycl_fp} -Wno-deprecated-declarations -Wno-ignored-attributes)
+  if(_hy4_msvc_frontend)
+    target_compile_options(test_hy4_sycl_v3_opt2 PRIVATE /utf-8)
+  endif()
+  target_link_libraries(test_hy4_sycl_v3_opt2 PRIVATE
+    strata_hy4_sycl_gpu
+    strata_hy4_sycl_host
+    strata_quant
+    Threads::Threads
+  )
+  target_link_options(test_hy4_sycl_v3_opt2 PRIVATE ${_hy4_sycl_link})
+  set_target_properties(test_hy4_sycl_v3_opt2 PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+  add_test(NAME test_hy4_sycl_v3_opt2 COMMAND test_hy4_sycl_v3_opt2)
 endif()

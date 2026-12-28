@@ -22,6 +22,7 @@
 #include <unordered_map>
 
 #include "hy4_session_g3g4.h"
+#include "sy_convcache_3tier.h"
 #include "sy_spec.h"
 
 namespace hy4s {
@@ -93,6 +94,12 @@ struct ServeOpts {
     bool hi_act = false;
     bool no_index = false, no_engram = false;
     bool session_reuse = false;
+    std::string cc_dir;         // C5: --session-cache-dir / --conversation-cache-dir (empty=auto default-ON, "off"=disabled)
+    double cc_gib = 32.0;       // --session-cache-max-gib / --conversation-cache-gib
+    int cc_ssd_slots = 64;      // --session-cache-slots
+    double cc_ram_mib = -1.0;   // --conversation-cache-mib (-1=auto from free RAM)
+    int cc_ram_slots = 4;       // --conversation-cache-slots
+    int cc_min = 256;           // --conversation-cache-min-tokens
     std::string draft = "auto";
     bool spec_k_explicit = false;
     std::string vision;
@@ -449,14 +456,27 @@ inline int hy4s_serve_main(const ServeOpts& o) {
             if (vision_probe_any(o.vision, vprobe_info, vis_is_gguf, verr)) images_ok = true;
             else fprintf(stderr, "[vision] disabled: %s\n", verr.c_str());
         }
-        SySwaCheckpoint swa_ck;
-        if (o.session_reuse) swa_ck.init(r);
+        // C5: Unified 3-Tier Session Offloading (VRAM <-> Host RAM LRU <-> NVMe SSD STHY4PK2), default-ON with 0 user env vars!
+        SyConvCache3Tier cc;
+        const auto hram_cc = v3::query_host_ram_info_v3();
+        const double avail_ram_gb = hram_cc.avail_ram_bytes > 0 ? (double)hram_cc.avail_ram_bytes / 1073741824.0 : -1.0;
+        cc.init(r, o.cc_dir, o.cc_gib, o.cc_ssd_slots, o.cc_ram_mib, o.cc_ram_slots, o.cc_min, o.model,
+                strata::hy4_flash::SessionDiskStore::kDefaultMinFreeBytes, avail_ram_gb);
+        cc.set_ram_admit([](std::size_t need_bytes) -> bool {
+            const auto hr = v3::query_host_ram_info_v3();
+            if (hr.avail_ram_bytes == 0) return true;
+            return hr.avail_ram_bytes >= (2ull << 30) + need_bytes;
+        });
+        fprintf(stderr, "%s\n", cc.telemetry_info_line().c_str());
+        const bool reuse = o.session_reuse || cc.on;
         const int V = r.c.vocab, EOS = r.c.eos, EOT = 120008;
         std::vector<int32_t> tok;
         tok.reserve((size_t)max_ctx + 16);      // real model token IDs [0, V): the Engram prefetch thread reads it
         std::vector<int32_t> key_tok;           // G4 prefix-matching keys: text tokens verbatim, image positions = synthetic hash IDs >= V
         key_tok.reserve((size_t)max_ctx + 16);
+        std::vector<strata::hy4_flash::SessionImageSpan> live_img_spans;
         int fwd = 0;                            // positions whose KV is resident (tok[0, fwd) went through forward_chunk)
+        bool dirty = false;
         std::vector<float> hl((size_t)V);
         std::string base = o.model;
         size_t sl = base.find_last_of("/\\");
@@ -465,9 +485,10 @@ inline int hy4s_serve_main(const ServeOpts& o) {
         const int draft_win = use_spec ? eff_k : (use_mtp ? 1 : 0);
         print_hy4_active_features(g, r, drafter_name, draft_win);
         print_hy4_v2_active_features(g, r, drafter_name, draft_win);
-        proto("INFO engine=hy4-serve-sycl-0 arch=hy4flash backend=sycl format=%s model=%s layers=%d vocab=%d chunk=%d session_reuse=%d drafter=%s draft_window=%d images=%d kv_resident=%d g3_exact_reply=%d g4_image_reuse=1",
+        print_hy4_v3_active_features(g, r, drafter_name, draft_win, cc.on);
+        proto("INFO engine=hy4-serve-sycl-0 arch=hy4flash backend=sycl format=%s model=%s layers=%d vocab=%d chunk=%d session_reuse=%d session_3tier_spill=%d drafter=%s draft_window=%d images=%d kv_resident=%d g3_exact_reply=%d g4_image_reuse=1",
               g.is_gguf ? "gguf" : "strata", base.c_str(), r.c.n_layers, V,
-              r.Tc, o.session_reuse ? 1 : 0, drafter_name, draft_win, images_ok ? 1 : 0,
+              r.Tc, reuse ? 1 : 0, cc.ssd_on ? 1 : 0, drafter_name, draft_win, images_ok ? 1 : 0,
               r.kv_resident_on ? r.kv_resident_cells : 0, (g3_env_on && vocab.ready()) ? 1 : 0);
         proto("READY %d stop", max_ctx);
 
@@ -557,11 +578,16 @@ inline int hy4s_serve_main(const ServeOpts& o) {
                 proto("ERR prefill=1 is not supported");
                 continue;
             }
-            // G4 KV reuse: works for BOTH text-only AND multimodal (picture) chats using `key_tok` vs `key_ids`!
-            // Supports pure extension, 4-token IndexPool-aligned live rewind, AND prompt-end SWA ring checkpoint rewind.
+            // G4 + C5 3-tier KV reuse: Tier-1 live VRAM/host -> Tier-2 RAM LRU -> Tier-3 NVMe SSD (STHY4PK2)!
+            std::vector<strata::hy4_flash::SessionImageSpan> prompt_img_spans;
+            prompt_img_spans.reserve(req_spans.size());
+            for (size_t i = 0; i < req_spans.size(); ++i) {
+                const uint64_t ih = (i < img_hashes.size()) ? img_hashes[i] : 0ull;
+                prompt_img_spans.push_back(strata::hy4_flash::SessionImageSpan{req_spans[i].start, req_spans[i].n, ih});
+            }
             int start = 0;
             bool from_ck = false;
-            if (o.session_reuse && q.cache_prompt && fwd > 0 && (int)key_tok.size() >= fwd) {
+            if (reuse && q.cache_prompt && fwd > 0 && (int)key_tok.size() >= fwd) {
                 int lcp = 0;
                 const int lim = std::min(fwd, T0);
                 while (lcp < lim && key_tok[lcp] == key_ids[lcp]) ++lcp;
@@ -571,8 +597,8 @@ inline int hy4s_serve_main(const ServeOpts& o) {
                 } else if (lcp >= 4) {
                     const int s_live_cand = hy4::align_prefix_for_images(lcp, req_spans, T0, 4);
                     const int s_live = (s_live_cand > 0 && std::max(0, s_live_cand - r.c.window + 1) >= std::max(0, fwd - r.ring)) ? s_live_cand : -1;
-                    const int s_ck = (swa_ck.ready() && swa_ck.ck_pos > 0 && swa_ck.ck_pos <= fwd)
-                                         ? swa_ck.start_for(lcp, swa_ck.ck_pos, T0, req_spans)
+                    const int s_ck = (cc.rewind_on && cc.ck_pos > 0 && cc.ck_pos <= fwd)
+                                         ? cc.start_for(lcp, cc.ck_pos, T0, prompt_img_spans)
                                          : -1;
                     if (s_live > 0 && s_live >= s_ck) start = s_live;
                     else if (s_ck > 0) {
@@ -581,6 +607,40 @@ inline int hy4s_serve_main(const ServeOpts& o) {
                     }
                 }
             }
+            SyConvCache3Tier::Pick pk;
+            if (cc.on && q.cache_prompt) {
+                pk = cc.best(key_ids, prompt_img_spans, start);
+                if (pk.valid()) {
+                    pk.start = hy4::clamp_prefix_for_images(pk.start, req_spans, T0);
+                    pk.start = (pk.start / 4) * 4;
+                    if (pk.start <= start + 64) pk = SyConvCache3Tier::Pick();
+                }
+            }
+            const bool same_conv = start > 0 && (cc.ck_pos > 0 ? start >= cc.ck_pos - 64 : fwd - start <= 512);
+            if (cc.on && dirty && fwd >= cc.min_tokens && (pk.valid() || !same_conv)) {
+                cc.park(r, key_tok, fwd,
+                        [](void* h, const void* d, size_t n) { d2h(h, d, n); },
+                        []() { wait(); },
+                        pk.id, live_img_spans);
+                dirty = false;
+            }
+            if (pk.valid()) {
+                std::string cerr;
+                if (cc.restore(r, pk,
+                               [](void* d, const void* h, size_t n) { h2d(d, h, n); },
+                               []() { wait(); },
+                               cerr)) {
+                    start = pk.start;
+                    from_ck = false;
+                    fprintf(stderr, "[session-3tier] restored %d tokens from %s\n",
+                            start, pk.tier == strata::hy4_flash::Session3TierManager::Tier::Ssd ? "NVMe SSD" : "Host RAM");
+                } else {
+                    fprintf(stderr, "[session-3tier] restore failed (%s); falling back to start=%d\n", cerr.c_str(), start);
+                }
+            } else if (from_ck) {
+                cc.restore_swa_checkpoint(r, [](void* d, const void* h, size_t n) { h2d(d, h, n); }, []() { wait(); });
+            }
+            if (start == 0 || pk.valid()) cc.ck_pos = -1;
             // G4 Vision setup AFTER `start` is chosen: skip ViT encoding for already-cached pictures while preserving 3D mRoPE `pos.delta`!
             if (has_images) {
                 std::string ierr;
@@ -588,6 +648,7 @@ inline int hy4s_serve_main(const ServeOpts& o) {
                 if (need_enc > 0) {
                     venc.cancel = &in.stop;
                     if (!venc.load(o.vision, ierr, o.vision_mode)) {
+                        if (pk.valid() || from_ck) { fwd = 0; key_tok.clear(); live_img_spans.clear(); }
                         if (in.stop.load()) {
                             proto("DONE 0 %d %.1f 0.0 cancel", T0, (now_s() - t_req) * 1000.0);
                             continue;
@@ -598,6 +659,7 @@ inline int hy4s_serve_main(const ServeOpts& o) {
                 }
                 int encoded_pics = 0;
                 if (!vctx.setup_for_resume(need_enc > 0 ? &venc : nullptr, q.ids, recs, start, r.Tc, active_vcfg.image_token, ierr, &encoded_pics)) {
+                    if (pk.valid() || from_ck) { fwd = 0; key_tok.clear(); live_img_spans.clear(); }
                     if (in.stop.load()) {
                         proto("DONE 0 %d %.1f 0.0 cancel", T0, (now_s() - t_req) * 1000.0);
                         continue;
@@ -614,10 +676,9 @@ inline int hy4s_serve_main(const ServeOpts& o) {
                 }
                 r.vis = &vctx;
             }
-            if (from_ck) swa_ck.restore(r);
-            if (start == 0) swa_ck.ck_pos = -1;
             tok.assign(q.ids.begin(), q.ids.end());
             key_tok.assign(key_ids.begin(), key_ids.end());
+            live_img_spans = prompt_img_spans;
             fwd = start;
             if (r.gguf_engram_ready) {
                 r.gguf_eng.cancel_all();
@@ -644,7 +705,9 @@ inline int hy4s_serve_main(const ServeOpts& o) {
                     }
                     const double ms = (now_s() - t0) * 1000.0;
                     proto("PP %d %d %.0f %.1f", done, tot, ms, (done - start) / std::max(1e-9, ms / 1000.0));
-                    if (last && swa_ck.ready()) swa_ck.save(r, tot);
+                    if (last && cc.rewind_on) {
+                        cc.save_swa_checkpoint(r, tot, [](void* h, const void* d, size_t n) { d2h(h, d, n); }, []() { wait(); });
+                    }
                     if (!last && in.stop.load()) {
                         cancelled = true;
                         return false;
@@ -655,10 +718,12 @@ inline int hy4s_serve_main(const ServeOpts& o) {
                     failed = true;
                 }
             } else {
-                r.prefetch_engram(tok.data(), done, std::min(r.Tc, T0 - done));
+                // C6 (#521): Cap vision prefill sub-chunk at <= 512 tokens/slice to prevent multi-image peak VRAM OOM!
+                const int eff_chunk = has_images ? std::min(r.Tc, 512) : r.Tc;
+                r.prefetch_engram(tok.data(), done, std::min(eff_chunk, T0 - done));
                 while (done < T0) {
-                    const int T = std::min(r.Tc, T0 - done);
-                    if (done + T < T0) r.prefetch_engram(tok.data(), done + T, std::min(r.Tc, T0 - (done + T)));
+                    const int T = std::min(eff_chunk, T0 - done);
+                    if (done + T < T0) r.prefetch_engram(tok.data(), done + T, std::min(eff_chunk, T0 - (done + T)));
                     if (!r.forward_chunk(tok.data(), done, T, err)) {
                         failed = true;
                         break;
@@ -675,7 +740,9 @@ inline int hy4s_serve_main(const ServeOpts& o) {
                     const double ms = (now_s() - t0) * 1000.0;
                     proto("PP %d %d %.0f %.1f", done, T0, ms, (done - start) / std::max(1e-9, ms / 1000.0));
                     fwd = done;
-                    if (last && swa_ck.ready()) swa_ck.save(r, T0);
+                    if (last && cc.rewind_on) {
+                        cc.save_swa_checkpoint(r, T0, [](void* h, const void* d, size_t n) { d2h(h, d, n); }, []() { wait(); });
+                    }
                     if (!last && in.stop.load()) {
                         cancelled = true;
                         break;
@@ -687,20 +754,25 @@ inline int hy4s_serve_main(const ServeOpts& o) {
                 proto("ERR forward: %s", err.c_str());
                 return 1;
             }
+            if (fwd > start) dirty = true;
             const double prompt_ms = (now_s() - t0) * 1000.0;
             int made = 0;
             const char* finish = "length";
             const double t1 = now_s();
             if (cancelled) {
                 // Preserve completed prefill chunks in resident KV + SWA checkpoint so next turn resumes cleanly!
-                if (o.session_reuse && q.cache_prompt && fwd > 0) {
+                if (reuse && q.cache_prompt && fwd > 0) {
                     tok.resize((size_t)fwd);
                     key_tok.resize((size_t)fwd);
-                    if (swa_ck.ready()) swa_ck.save(r, fwd);
+                    if (cc.rewind_on) {
+                        cc.save_swa_checkpoint(r, fwd, [](void* h, const void* d, size_t n) { d2h(h, d, n); }, []() { wait(); });
+                    }
                 } else {
                     fwd = 0;
                     key_tok.clear();
-                    swa_ck.ck_pos = -1;
+                    live_img_spans.clear();
+                    cc.ck_pos = -1;
+                    dirty = false;
                 }
                 proto("DONE 0 %d %.1f 0.0 cancel 0 0 %d", T0, prompt_ms, start);
                 continue;
@@ -777,16 +849,47 @@ inline int hy4s_serve_main(const ServeOpts& o) {
                     reply_ledger.record(prompt_key, tok.data() + T0, (size_t)(tok.size() - (size_t)T0), EOS, EOT, vocab);
                 }
             }
-            if (!o.session_reuse || !q.cache_prompt || nonfinite) {
+            if (!reuse || !q.cache_prompt || nonfinite) {
                 fwd = 0;
                 key_tok.clear();
-                swa_ck.ck_pos = -1;
+                live_img_spans.clear();
+                cc.ck_pos = -1;
+                dirty = false;
+                if (nonfinite) cc.clear_ram();
             }
             r.vis = nullptr;
             const double decode_ms = (now_s() - t1) * 1000.0;
             print_hy4_dispatch_stats(r);
             print_hy4_v2_dispatch_stats(r);
+            print_hy4_v3_dispatch_stats(r);
+            fprintf(stderr, "%s\n", cc.stats_line().c_str());
+            {
+                const auto mv = xe2_v2::get_moe_v2_stats();
+                const auto ml = mla_v2::get_mla_v2_stats();
+                const auto mx = mla_v3::get_mla_xmx_v3_stats();
+                const auto md = xe2_v3::get_moe_decode_v3_stats();
+                const GgufExpertStats gs = gexp.active() ? gexp.stats() : GgufExpertStats{};
+                fprintf(stderr,
+                        "[hy4-sycl-v3-proof] moe_v2_pf=%llu moe_dec_v3=%llu mla_q8=%llu mla_xmx_v3=%llu "
+                        "idx_xmx=%llu bf16_mv=%llu ce_waves=%llu evw_avoided=%llu fused_cpu=%llu sam_hits=%llu\n",
+                        (unsigned long long)(mv.raw_gu_fused_launches + mv.raw_gu_mixed_launches),
+                        (unsigned long long)md.decode_v3_calls,
+                        (unsigned long long)ml.mla_q8_esimd_launches,
+                        (unsigned long long)(mx.prep_q_xmx_launches + mx.vup_xmx_launches),
+                        (unsigned long long)ml.indexer_xmx_launches,
+                        (unsigned long long)xe2::get_dispatch_stats().bf16_mv,
+                        (unsigned long long)gs.ce_waves,
+                        (unsigned long long)gs.wddm_evw_waits_avoided,
+                        (unsigned long long)gs.fused_gu_cpu_experts,
+                        (unsigned long long)r.dfly_turbo_stats.sam_bypass_hits);
+            }
             proto("DONE %d %d %.1f %.1f %s %ld %ld %d", made, T0, prompt_ms, decode_ms, finish, spec ? spec->S.accepted - acc0 : 0L, spec ? spec->S.drafted - off0 : 0L, start);
+        }
+        if (cc.on && dirty && fwd >= cc.min_tokens) {
+            cc.park(r, key_tok, fwd,
+                    [](void* h, const void* d, size_t n) { d2h(h, d, n); },
+                    []() { wait(); },
+                    0, live_img_spans);
         }
         wait();
         if (!o.expert_stats_out.empty() && gexp.active()) {
@@ -799,6 +902,8 @@ inline int hy4s_serve_main(const ServeOpts& o) {
         }
         print_hy4_dispatch_stats(r);
         print_hy4_v2_dispatch_stats(r);
+        print_hy4_v3_dispatch_stats(r);
+        fprintf(stderr, "%s\n", cc.stats_line().c_str());
         hy4s_exit_fast(0);
     } catch (const sycl::exception& e) {
         proto("ERR sycl: %s", e.what());

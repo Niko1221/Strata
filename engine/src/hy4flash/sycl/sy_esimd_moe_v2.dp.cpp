@@ -1234,7 +1234,8 @@ void set_mt_override(int mt) { g_mt_override.store(mt, std::memory_order_relaxed
 int get_mt_override() { return g_mt_override.load(std::memory_order_relaxed); }
 
 int choose_mt(int avg_ntok, int gate_fmt, int up_fmt, int dn_fmt) {
-    if (gate_fmt == FMT_GGUF_Q6_K || up_fmt == FMT_GGUF_Q6_K || dn_fmt == FMT_GGUF_Q6_K) return 4;
+    if (gate_fmt == FMT_GGUF_Q6_K || up_fmt == FMT_GGUF_Q6_K || dn_fmt == FMT_GGUF_Q6_K ||
+        gate_fmt == FMT_GGUF_Q5_K || up_fmt == FMT_GGUF_Q5_K || dn_fmt == FMT_GGUF_Q5_K) return 4;
     const int ov = g_mt_override.load(std::memory_order_relaxed);
     if (ov == 4 || ov == 8) return ov;
     // Real B70 silicon tuning: Q2_K is faster at MT=4 (1.43 ms vs 1.61 ms); IQ2_XXS/IQ2_S/Q3_K/Q4_K/Q8_0 win at MT=8 for >48 tok/exp!
@@ -1409,12 +1410,12 @@ bool moe_prefill_raw_prequant_v2(sycl::queue& q,
         const uint32_t* gu_grid = grid_ptr_for_fmt(q, gate_fmt);
         const bool ok_gu = dispatch_raw_fmt(gate_fmt, [&](auto ftag) {
             constexpr int FMT = decltype(ftag)::value;
-            if (mt == 4 || FMT == FMT_GGUF_Q6_K) {
+            if (mt == 4 || FMT == FMT_GGUF_Q6_K || FMT == FMT_GGUF_Q5_K) {
                 launch_gu_fused_v2<FMT, 4, 128>(q, d_items, ws.tile0, ws.rb0, ws.rb_exp, ws.nrb,
                                                 ws.xq, ws.dx, ws.hq, ws.dh, gu_grid, max_rb, D, F, swiglu_clamp);
                 g_mt4_launches.fetch_add(1, std::memory_order_relaxed);
             } else {
-                if constexpr (FMT != FMT_GGUF_Q6_K) {
+                if constexpr (FMT != FMT_GGUF_Q6_K && FMT != FMT_GGUF_Q5_K) {
                     launch_gu_fused_v2<FMT, 8, 128>(q, d_items, ws.tile0, ws.rb0, ws.rb_exp, ws.nrb,
                                                     ws.xq, ws.dx, ws.hq, ws.dh, gu_grid, max_rb, D, F, swiglu_clamp);
                     g_mt8_launches.fetch_add(1, std::memory_order_relaxed);
@@ -1432,13 +1433,13 @@ bool moe_prefill_raw_prequant_v2(sycl::queue& q,
         const uint32_t* u_grid = grid_ptr_for_fmt(q, up_fmt);
         const bool ok_g = dispatch_raw_fmt(gate_fmt, [&](auto ftag) {
             constexpr int FMT = decltype(ftag)::value;
-            if (mt == 4 || FMT == FMT_GGUF_Q6_K) launch_proj_v2<FMT, 4, 128>(q, d_items, 0, ws.tile0, ws.rb0, ws.rb_exp, ws.nrb, ws.xq, ws.dx, ws.g_tmp, g_grid, max_rb, F, D);
-            else if constexpr (FMT != FMT_GGUF_Q6_K) launch_proj_v2<FMT, 8, 128>(q, d_items, 0, ws.tile0, ws.rb0, ws.rb_exp, ws.nrb, ws.xq, ws.dx, ws.g_tmp, g_grid, max_rb, F, D);
+            if (mt == 4 || FMT == FMT_GGUF_Q6_K || FMT == FMT_GGUF_Q5_K) launch_proj_v2<FMT, 4, 128>(q, d_items, 0, ws.tile0, ws.rb0, ws.rb_exp, ws.nrb, ws.xq, ws.dx, ws.g_tmp, g_grid, max_rb, F, D);
+            else if constexpr (FMT != FMT_GGUF_Q6_K && FMT != FMT_GGUF_Q5_K) launch_proj_v2<FMT, 8, 128>(q, d_items, 0, ws.tile0, ws.rb0, ws.rb_exp, ws.nrb, ws.xq, ws.dx, ws.g_tmp, g_grid, max_rb, F, D);
         });
         const bool ok_u = dispatch_raw_fmt(up_fmt, [&](auto ftag) {
             constexpr int FMT = decltype(ftag)::value;
-            if (mt == 4 || FMT == FMT_GGUF_Q6_K) launch_proj_v2<FMT, 4, 128>(q, d_items, 1, ws.tile0, ws.rb0, ws.rb_exp, ws.nrb, ws.xq, ws.dx, ws.u_tmp, u_grid, max_rb, F, D);
-            else if constexpr (FMT != FMT_GGUF_Q6_K) launch_proj_v2<FMT, 8, 128>(q, d_items, 1, ws.tile0, ws.rb0, ws.rb_exp, ws.nrb, ws.xq, ws.dx, ws.u_tmp, u_grid, max_rb, F, D);
+            if (mt == 4 || FMT == FMT_GGUF_Q6_K || FMT == FMT_GGUF_Q5_K) launch_proj_v2<FMT, 4, 128>(q, d_items, 1, ws.tile0, ws.rb0, ws.rb_exp, ws.nrb, ws.xq, ws.dx, ws.u_tmp, u_grid, max_rb, F, D);
+            else if constexpr (FMT != FMT_GGUF_Q6_K && FMT != FMT_GGUF_Q5_K) launch_proj_v2<FMT, 8, 128>(q, d_items, 1, ws.tile0, ws.rb0, ws.rb_exp, ws.nrb, ws.xq, ws.dx, ws.u_tmp, u_grid, max_rb, F, D);
         });
         if (!ok_g || !ok_u) return false;
         const int nkb_ff = F >> 5;
@@ -1495,12 +1496,12 @@ bool moe_prefill_raw_prequant_v2(sycl::queue& q,
         const uint32_t* dn_grid = grid_ptr_for_fmt(q, dn_fmt);
         const bool ok_dn = dispatch_raw_fmt(dn_fmt, [&](auto ftag) {
             constexpr int FMT = decltype(ftag)::value;
-            if (mt == 4 || FMT == FMT_GGUF_Q6_K) {
+            if (mt == 4 || FMT == FMT_GGUF_Q6_K || FMT == FMT_GGUF_Q5_K) {
                 launch_proj_v2<FMT, 4, 128>(q, d_items, 2, ws.tile0, ws.rb0, ws.rb_exp, ws.nrb,
                                             ws.hq, ws.dh, y_packed, dn_grid, max_rb, D, F);
                 g_mt4_launches.fetch_add(1, std::memory_order_relaxed);
             } else {
-                if constexpr (FMT != FMT_GGUF_Q6_K) {
+                if constexpr (FMT != FMT_GGUF_Q6_K && FMT != FMT_GGUF_Q5_K) {
                     launch_proj_v2<FMT, 8, 128>(q, d_items, 2, ws.tile0, ws.rb0, ws.rb_exp, ws.nrb,
                                                 ws.hq, ws.dh, y_packed, dn_grid, max_rb, D, F);
                     g_mt8_launches.fetch_add(1, std::memory_order_relaxed);

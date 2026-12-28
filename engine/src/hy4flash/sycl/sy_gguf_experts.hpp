@@ -40,6 +40,18 @@ struct GgufExpertStats {
     uint64_t async_promo_landed = 0;
     uint64_t prefill_heat_seeded = 0;
     uint64_t layer_major_sweeps = 0;
+    uint64_t fused_gu_cpu_experts = 0;
+    uint64_t fused_gu_cpu_tokens = 0;
+    uint64_t direct_io_batches = 0;
+    uint64_t direct_io_bytes = 0;
+    uint64_t page_cache_evicted_bytes = 0;
+    int full_vram_layers = 0;
+    int vasync_layers = 0;
+    int usm_pinned_experts = 0;
+    uint64_t usm_pinned_bytes = 0;
+    uint64_t wddm_evw_waits_avoided = 0;
+    uint64_t full_vram_zero_sync_layers_run = 0;
+    uint64_t vasync_zero_sync_layers_run = 0;
     double gpu_seconds = 0.0;
     double cpu_seconds = 0.0;
     double ssd_bytes = 0.0;
@@ -78,11 +90,19 @@ public:
     bool pingpong_active() const;
     bool prefill_gpu_only(int moe_layer, int T) const;
 
-    // Wave-B V2 raw-GGUF ESIMD + Level Zero V2 Copy Engine + GPU Routing queries
+    // Wave-B V2/V3 raw-GGUF ESIMD + Level Zero V2 Copy Engine + GPU Routing + Hybrid Packer / vasync queries
     bool layer_raw_v2(int moe_layer) const;
+    bool layer_dec_v3(int moe_layer) const;
     bool all_layers_raw_v2() const;
     bool layer_all_vram(int moe_layer) const;
     int raw_v2_layers() const;
+    int dec_v3_layers() const;
+    int full_vram_layers() const;
+    int vasync_layers() const;
+    int usm_pinned_experts() const;
+    const char* fused_cpu_tier_name() const;
+    const char* direct_io_backend_name() const;
+    void note_zero_sync_layer(int moe_layer, int T);
     int stream_ring_slots() const;
     l0v2::CopyEngineInfo copy_engine_info() const;
     const l0v2::ExpertPtrTriple* layer_exp_table(int moe_layer) const;

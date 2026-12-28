@@ -127,10 +127,11 @@ static void top5_line(const float* lg, int V, int pos, std::string& out) {
 }
 
 int main(int argc, char** argv) {
-    // Pre-scan model argument BEFORE SYCL device/queue init:
+    // B1.3: Pre-scan model argument BEFORE SYCL device/queue init and synchronize BOTH Level Zero V2 env vars!
     //   * Native GGUF models use cleanroom Xe2 ESIMD (ZERO oneMKL!) -> keep Level Zero V2 ENABLED so
     //     hardware L0 V2 Copy Engine (`qc`, 57.1 GB/s) & ExpertStreamRing activate with 0 user env vars!
-    //   * Legacy `.strata` models that invoke oneMKL keep UR_LOADER_USE_LEVEL_ZERO_V2=0 workaround when unset.
+    //   * Legacy `.strata` models that invoke oneMKL keep BOTH SYCL_UR & UR_LOADER L0_V2=0 when unset so
+    //     oneAPI 2026.2+ never mismatches adapters (UR_RESULT_ERROR_UNSUPPORTED_FEATURE error 44).
     {
         bool is_gguf_arg = false;
         for (int i = 1; i + 1 < argc; ++i) {
@@ -142,9 +143,11 @@ int main(int argc, char** argv) {
                 break;
             }
         }
-        if (!is_gguf_arg && !std::getenv("UR_LOADER_USE_LEVEL_ZERO_V2")) {
+        if (!is_gguf_arg && !std::getenv("UR_LOADER_USE_LEVEL_ZERO_V2") && !std::getenv("SYCL_UR_USE_LEVEL_ZERO_V2")) {
             hy4s_setenv("UR_LOADER_USE_LEVEL_ZERO_V2", "0", 0);
+            hy4s_setenv("SYCL_UR_USE_LEVEL_ZERO_V2", "0", 0);
         }
+        v3::ensure_sycl_env_init_v3();
     }
     // Backend: Level Zero with SYCL command_graph replay (~2.15 us/kernel) beats OpenCL eager (~7.35 us/kernel) on both prefill & decode!
     // HY4S_BACKEND=opencl (or an explicit ONEAPI_DEVICE_SELECTOR) overrides.
@@ -177,6 +180,12 @@ int main(int argc, char** argv) {
     bool detnotap = false;
     bool load_only = false, dbg = false, dump = false, all_logits = false, no_engram = false, no_index = false, prof = false, prof2 = false, warm = false, hi_act = false;
     bool serve = false, session_reuse = false, vision_requested = false;
+    std::string cc_dir;
+    double cc_gib = 32.0;
+    int cc_ssd_slots = 64;
+    double cc_ram_mib = -1.0;
+    int cc_ram_slots = 4;
+    int cc_min = 256;
     std::string vision_path;
     int64_t image_max_pixels = 1048576;
     double vram_experts_gb = -1.0, ram_experts_gb = -1.0;
@@ -293,8 +302,54 @@ int main(int argc, char** argv) {
         else if (a == "--spec-tree") scfg.tree = true;
         else if (a == "--no-spec-tree") scfg.tree = false;
         else if (a == "--spec-early-cut") scfg.early_cut = (float)atof(nxt().c_str());
-        else if (a == "--temp" || a == "--repeat-penalty" || a == "--repeat-last" ||
-                 a == "--conversation-cache-mib" || a == "--conversation-cache-slots") { (void)nxt(); }
+        else if (a == "--session-cache-dir" || a == "--conversation-cache-dir") cc_dir = nxt();
+        else if (a == "--session-cache-max-gib" || a == "--conversation-cache-gib") {
+            const std::string v = nxt();
+            char* end = nullptr;
+            const double gval = std::strtod(v.c_str(), &end);
+            if (v.empty() || end == v.c_str() || *end != '\0' || !std::isfinite(gval) || gval < 0.0) {
+                printf("ERR %s requires a nonnegative finite number\n", a.c_str());
+                fflush(stdout);
+                return 2;
+            }
+            cc_gib = gval;
+        }
+        else if (a == "--session-cache-slots") {
+            const std::string v = nxt();
+            char* end = nullptr;
+            const long sval = std::strtol(v.c_str(), &end, 10);
+            if (v.empty() || end == v.c_str() || *end != '\0' || sval < 0) {
+                printf("ERR --session-cache-slots requires a nonnegative integer\n");
+                fflush(stdout);
+                return 2;
+            }
+            cc_ssd_slots = (int)sval;
+        }
+        else if (a == "--conversation-cache-mib") {
+            const std::string v = nxt();
+            char* end = nullptr;
+            const double mval = std::strtod(v.c_str(), &end);
+            if (v.empty() || end == v.c_str() || *end != '\0' || !std::isfinite(mval) || mval < 0.0) {
+                printf("ERR --conversation-cache-mib requires a nonnegative finite number\n");
+                fflush(stdout);
+                return 2;
+            }
+            cc_ram_mib = mval;
+        }
+        else if (a == "--conversation-cache-slots") {
+            const std::string v = nxt();
+            char* end = nullptr;
+            const long rval = std::strtol(v.c_str(), &end, 10);
+            if (v.empty() || end == v.c_str() || *end != '\0' || rval < 0) {
+                printf("ERR --conversation-cache-slots requires a nonnegative integer\n");
+                fflush(stdout);
+                return 2;
+            }
+            cc_ram_slots = (int)rval;
+        }
+        else if (a == "--conversation-cache-min-tokens") cc_min = std::max(4, atoi(nxt().c_str()));
+        else if (a == "--temp" || a == "--temperature" || a == "--top-k" || a == "--top-p" || a == "--seed" ||
+                 a == "--repeat-penalty" || a == "--repeat-last") { (void)nxt(); }
         else if (a == "--greedy") { /* accepted for --set CLI parity */ }
         else {
             fprintf(stderr, "unknown arg %s\n", a.c_str());
@@ -358,6 +413,12 @@ int main(int argc, char** argv) {
         so.no_index = no_index;
         so.no_engram = no_engram;
         so.session_reuse = session_reuse;
+        so.cc_dir = cc_dir;
+        so.cc_gib = cc_gib;
+        so.cc_ssd_slots = cc_ssd_slots;
+        so.cc_ram_mib = cc_ram_mib;
+        so.cc_ram_slots = cc_ram_slots;
+        so.cc_min = cc_min;
         so.draft = draft.empty() ? "auto" : draft;
         so.spec_k_explicit = spec_k_explicit;
         so.vision_requested = vision_requested;
@@ -445,7 +506,9 @@ int main(int argc, char** argv) {
         // so plain and DFly2 ALWAYS receive the exact same VRAM slot count -> 100% bitwise plain == DFly2 even with adaptive=1!
         if (scfg.check || wincheck > 0 || detcheck > 0) hy4s_setenv("HY4S_VRAM_STATIC", "1", 1);
         const bool want_gx = (!g.is_gguf && gx_mb > 0 && (load_only || T0 >= gx_min_t));
-        const size_t gx_reserve = (want_gx ? ((size_t)gx_mb * 2 / 3 + 220) * (1ull << 20) : 0) + (spec_mode && g.is_gguf ? (960ull << 20) : (16ull << 20));
+        // C1: With dfly_slim (Q8_0 -> Hybrid IQ4_NL), DFly2.1 VRAM reserve drops 960 -> 544 MiB (+240 extra hot B70 experts!).
+        const size_t dfly_rsv = (spec_mode && g.is_gguf) ? turbo_v3::recommended_dfly_reserve_bytes_v3() : (16ull << 20);
+        const size_t gx_reserve = (want_gx ? ((size_t)gx_mb * 2 / 3 + 220) * (1ull << 20) : 0) + dfly_rsv;
         const size_t host_oh = r.kv_host_bytes + g.host_bytes_total + ((size_t)std::max(gx_mb, 0) << 20) + (640ull << 20);
         if (g.is_gguf) {
             if (!gexp.init(g.gguf, threads, vram_experts_gb, ram_experts_gb, gx_reserve, host_oh, err, 1400, peer_devs,
@@ -479,6 +542,7 @@ int main(int argc, char** argv) {
         }
         print_hy4_active_features(g, r, spec_mode ? (df.is_v21 ? "dfly2.1" : "dfly2") : "off", spec_mode ? scfg.K : 0);
         print_hy4_v2_active_features(g, r, spec_mode ? (df.is_v21 ? "dfly2.1" : "dfly2") : "off", spec_mode ? scfg.K : 0);
+        print_hy4_v3_active_features(g, r, spec_mode ? (df.is_v21 ? "dfly2.1" : "dfly2") : "off", spec_mode ? scfg.K : 0, false);
         (void)warm;
         if (load_only) return 0;
         // Start Chunk 0 Engram NVMe fetch upfront so it overlaps with GpuExperts setup AND Layer 0!
@@ -823,6 +887,7 @@ int main(int argc, char** argv) {
         }
         print_hy4_dispatch_stats(r);
         print_hy4_v2_dispatch_stats(r);
+        print_hy4_v3_dispatch_stats(r);
     } catch (const sycl::exception& e) {
         fprintf(stderr, "SYCL exception: %s\n", e.what());
         return 4;

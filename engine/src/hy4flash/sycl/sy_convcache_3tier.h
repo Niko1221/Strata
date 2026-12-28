@@ -88,9 +88,10 @@ public:
 
     template <class RunnerT>
     bool init(const RunnerT& r, const std::string& ssd_dir, double ssd_gib = 32.0,
-              int ssd_max_files = 64, double ram_mib = 2048.0, int ram_slots = 4,
+              int ssd_max_files = 64, double ram_mib = -1.0, int ram_slots = 4,
               int min_tok = 256, const std::string& model_path = "",
-              uint64_t ssd_min_free_bytes = strata::hy4_flash::SessionDiskStore::kDefaultMinFreeBytes) {
+              uint64_t ssd_min_free_bytes = strata::hy4_flash::SessionDiskStore::kDefaultMinFreeBytes,
+              double avail_ram_gb = -1.0) {
         min_tokens = std::max(4, min_tok);
         if (!init_geometry_(r, model_path)) return false;
         ck_buf_.assign(ring_set_bytes_(), 0);
@@ -107,8 +108,21 @@ public:
         }
         dir = resolved_dir;
 
+        // Auto-size Tier-2 Host RAM budget when ram_mib < 0 (respecting >= 2.5 GiB free host RAM floor).
+        double eff_ram_mib = ram_mib;
+        if (eff_ram_mib < 0.0) {
+            if (avail_ram_gb > 2.5) {
+                const double usable_mib = (avail_ram_gb - 2.5) * 1024.0 * 0.25;
+                eff_ram_mib = std::clamp(usable_mib, 512.0, 4096.0);
+            } else if (avail_ram_gb >= 0.0) {
+                eff_ram_mib = 0.0;  // Tight RAM: bypass RAM tier and spill directly to Tier-3 NVMe SSD!
+            } else {
+                eff_ram_mib = 2048.0;
+            }
+        }
+
         strata::hy4_flash::Session3TierConfig cfg{};
-        cfg.ram_budget_bytes = (ram_mib > 0.0) ? static_cast<std::size_t>(ram_mib * 1048576.0) : 0;
+        cfg.ram_budget_bytes = (eff_ram_mib > 0.0) ? static_cast<std::size_t>(eff_ram_mib * 1048576.0) : 0;
         cfg.ram_max_slots = (ram_slots > 0) ? static_cast<std::size_t>(ram_slots) : 0;
         cfg.ssd_dir = resolved_dir;
         cfg.ssd_max_bytes = resolved_dir.empty() ? 0 : static_cast<uint64_t>(ssd_gib * double(1ull << 30));
@@ -122,7 +136,36 @@ public:
         return true;
     }
 
+    void set_ram_admit(strata::hy4_flash::Session3TierManager::RamAdmitFn fn) {
+        ram_admit_ = std::move(fn);
+    }
+
     int rewind_limit() const noexcept { return std::max(0, ring_ - window_ - 32); }
+
+    template <class SpanT>
+    int start_for(int lcp, int P, int T0, const std::vector<SpanT>& spans) const {
+        if (P <= 0 || lcp <= 0) return -1;
+        int s = std::min(lcp, P);
+        if (s >= T0) s = T0 - 1;
+        // Clamp across image spans so no image is split in half, and 4-token align for IndexPool.
+        bool changed = true;
+        while (changed && s > 0) {
+            changed = false;
+            for (const auto& sp : spans) {
+                if (s > sp.start && s < sp.start + sp.rows) {
+                    s = sp.start;
+                    changed = true;
+                }
+            }
+            const int aligned = (s / 4) * 4;
+            if (aligned != s) {
+                s = aligned;
+                changed = true;
+            }
+        }
+        if (s <= 0 || P - s > rewind_limit()) return -1;
+        return s;
+    }
 
     template <class RunnerT, class CopyD2H, class WaitFn>
     void save_swa_checkpoint(const RunnerT& r, int pos, CopyD2H&& copy_d2h, WaitFn&& sync_fn) {
@@ -242,7 +285,7 @@ public:
         }
         sync_fn();
 
-        const auto outcome = tier_.park(std::move(payload), protect_id);
+        const auto outcome = tier_.park(std::move(payload), protect_id, ram_admit_);
         return outcome == strata::hy4_flash::Session3TierManager::ParkOutcome::ParkedRam ||
                outcome == strata::hy4_flash::Session3TierManager::ParkOutcome::SpilledDirectSsd ||
                outcome == strata::hy4_flash::Session3TierManager::ParkOutcome::AlreadyParked;
@@ -263,7 +306,7 @@ public:
             src_ptr = tier_.restore_ram(p.id);
             if (!src_ptr) { err = "SYCL RAM parked entry no longer present"; return false; }
         } else if (p.tier == strata::hy4_flash::Session3TierManager::Tier::Ssd) {
-            if (!tier_.restore_ssd(p.ssd_path, model_key_, geom_key_, static_cast<uint32_t>(kv_fmt_), ssd_loaded)) {
+            if (!tier_.restore_ssd(p.ssd_path, model_key_, geom_key_, static_cast<uint32_t>(kv_fmt_), ssd_loaded, ram_admit_)) {
                 err = "SYCL SSD parked entry verification failed";
                 return false;
             }
@@ -345,6 +388,23 @@ public:
 
     const strata::hy4_flash::Session3TierStats& stats() const noexcept { return tier_.stats(); }
     std::string telemetry_info_line() const { return tier_.telemetry_info_line(); }
+    std::string stats_line() const {
+        const auto& st = tier_.stats();
+        char buf[512];
+        std::snprintf(buf, sizeof(buf),
+                      "HY4_FLASH_SESSION_3TIER_STATS backend=sycl enabled=%d ssd_on=%d ram_on=%d "
+                      "ram_parks=%llu ram_restores=%llu ram_evict_to_ssd=%llu ssd_direct_parks=%llu "
+                      "ssd_restores=%llu ssd_promote_to_ram=%llu ssd_evictions=%llu ssd_floor_rejects=%llu "
+                      "ram_entries=%zu ssd_entries=%zu ram_mib=%.1f ssd_mib=%.1f",
+                      on ? 1 : 0, ssd_on ? 1 : 0, ram_park_on ? 1 : 0,
+                      (unsigned long long)st.ram_parks, (unsigned long long)st.ram_restores,
+                      (unsigned long long)st.ram_evict_to_ssd, (unsigned long long)st.ssd_direct_parks,
+                      (unsigned long long)st.ssd_restores, (unsigned long long)st.ssd_promote_to_ram,
+                      (unsigned long long)st.ssd_evictions, (unsigned long long)st.ssd_floor_rejects,
+                      st.ram_entries, st.ssd_entries,
+                      st.ram_bytes_used / 1048576.0, st.ssd_bytes_used / 1048576.0);
+        return std::string(buf);
+    }
     strata::hy4_flash::Session3TierManager& manager() noexcept { return tier_; }
     void clear_ram() { tier_.clear_ram(); }
 
@@ -385,6 +445,7 @@ private:
     std::size_t ring_set_bytes_() const noexcept { return swa_layers_.size() * ring_bytes_(); }
 
     strata::hy4_flash::Session3TierManager tier_;
+    strata::hy4_flash::Session3TierManager::RamAdmitFn ram_admit_;
     std::vector<int> swa_layers_;
     std::vector<int> sparse_layers_;
     std::vector<uint8_t> ck_buf_;

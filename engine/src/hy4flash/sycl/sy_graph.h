@@ -21,8 +21,10 @@
 #include "hy4_cpu_experts.h"
 #include "hy4_engram.h"
 #include "sy_common.h"
+#include "sy_dfly_v3_turbo.hpp"
 #include "sy_engram_gguf.h"
 #include "sy_esimd_mla_q8.dp.hpp"
+#include "sy_esimd_moe_decode_v3.dp.hpp"
 #include "sy_esimd_moe_v2.dp.hpp"
 #include "sy_gemm_xmx.h"
 #include "sy_gguf_experts.hpp"
@@ -39,6 +41,7 @@
 #include "sy_vram_cache.h"
 #include "sy_peer.h"
 #include "sy_xe2_mla.hpp"
+#include "sy_xe2_mla_xmx_v3.dp.hpp"
 #include "strata/hy4flash_gguf/expert_mask.hpp"
 
 namespace hy4s {
@@ -363,13 +366,15 @@ public:
     uint8_t* d_qa_act_q8 = nullptr;
     uint64_t prequant_reuse_hits = 0;
 
-    // Wave-B V2: opt-in --route-prior, opt-in --expert-mask bias rows, Layer-Major & ARCH-13 telemetry
+    // Wave-B V2/V3: opt-in --route-prior, opt-in --expert-mask bias rows, Layer-Major, ARCH-13 & ARCH-18 telemetry
     float route_prior_lambda = 0.0f;
     std::vector<float*> d_masked_bias;  // [n_layers] non-null only when --expert-mask is active
     uint64_t dfly_b_eq_k_calls = 0;
     uint64_t dfly_prequant_reuse_hits = 0;
     uint64_t layer_major_superchunks = 0;
     int last_superchunk_S = 1;
+    turbo_v3::DflySlimStatsV3 dfly_slim_stats{};
+    turbo_v3::DflyTurboStatsV3 dfly_turbo_stats{};
 
     void init_expert_mask_bias(const strata::hy4_flash::ExpertMask& mask) {
         for (float* p : d_masked_bias) if (p) dfree(p);
@@ -1720,9 +1725,10 @@ public:
         const bool can_pre = (gguf_exp && gguf_exp->can_gpu_prelaunch_vram(il - 1, T) &&
                               !dump && force_route_dir.empty());
         if (can_pre && gguf_exp->layer_all_vram(il - 1)) {
-            // 100%-VRAM layer: ZERO host sync (evw.wait() eliminated completely)!
+            // 100%-VRAM or zero-sync vasync layer: ZERO host sync (evw.wait() eliminated completely)!
             mlp_moe_shared(il, T);
             gguf_exp->launch_gpu_vram_pre(il - 1, T, moe_idx, moe_w, z_f, zout_f);
+            gguf_exp->note_zero_sync_layer(il - 1, T);
             mlp_moe_post(il, T);
             return;
         }
@@ -1883,8 +1889,9 @@ public:
             const bool pre_il = (gs->key.v2_prelaunch != 0) && gguf_exp && gguf_exp->can_gpu_prelaunch_vram(il - 1, T);
             const bool all_vram_il = pre_il && gguf_exp->layer_all_vram(il - 1);
             if (all_vram_il) {
-                // 100%-VRAM layer: ZERO host sync! GPU executes shared + resident MoE + post/next continuously!
+                // 100%-VRAM or zero-sync vasync layer: ZERO host sync! GPU executes shared + resident MoE + post/next continuously!
                 Q().ext_oneapi_graph(*gs->g_shared[il]);
+                gguf_exp->note_zero_sync_layer(il - 1, T);
                 Q().ext_oneapi_graph(*gs->g_post_next[il]);
                 continue;
             }
@@ -2017,9 +2024,12 @@ public:
         const size_t usable_ram = (avail_ram > kFloor) ? (avail_ram - kFloor) : 0;
         const int needed_sc = (N_rem + Tc - 1) / Tc;
         int max_S_ram = (usable_ram >= (size_t)Tc * kHostPerTok) ? (int)(usable_ram / ((size_t)Tc * kHostPerTok)) : 1;
-        // Also validate against planner (cap at S=8 -> 32K tokens = 1.92 GiB host, 246 MiB transient GPU!)
-        const auto plan = l0v2::plan_layer_major_superchunk(N_rem, Tc, avail_ram, kFloor, 32768);
-        int S = std::min({needed_sc, max_S_ram, std::max(1, plan.subchunks_per_super), 8});
+        // B1.4: Enforce per-SKU TDR-safe superchunk ceiling (e.g., 8192 Windows B70, 16384 Linux B70, 2048 Windows B580).
+        const int sku_max_sc = (sku_profile().sku != v3::IntelSkuV3::Unknown)
+                                   ? std::max(Tc, sku_profile().max_superchunk_tokens)
+                                   : 32768;
+        const auto plan = l0v2::plan_layer_major_superchunk(N_rem, Tc, avail_ram, kFloor, sku_max_sc);
+        int S = std::min({needed_sc, max_S_ram, std::max(1, plan.subchunks_per_super), std::max(1, sku_max_sc / std::max(1, Tc)), 8});
         if (S > 1 && S < needed_sc) {
             int p2 = 1;
             while (p2 * 2 <= S) p2 *= 2;
@@ -2453,6 +2463,87 @@ inline void print_hy4_v2_dispatch_stats(const Runner& r) {
         (unsigned long long)gs.async_promo_landed,
         (unsigned long long)r.dfly_b_eq_k_calls,
         (unsigned long long)r.dfly_prequant_reuse_hits);
+    std::fflush(stderr);
+}
+
+// ARCH-18 Option 2 (V3) Zero-Env Startup Feature Telemetry & Kernel Dispatch Proof (Rule 2.2)
+inline void print_hy4_v3_active_features(const SyModel& g, const Runner& r,
+                                         const char* drafter_name, int draft_k,
+                                         bool session_3tier_on = false) {
+    const auto& sp = sku_profile();
+    const bool gexp_on = (r.gguf_exp && r.gguf_exp->active());
+    const int dec_v3_layers = gexp_on ? r.gguf_exp->dec_v3_layers() : 0;
+    const int full_vram_l = gexp_on ? r.gguf_exp->full_vram_layers() : 0;
+    const int vasync_l = gexp_on ? r.gguf_exp->vasync_layers() : 0;
+    const int usm_exp = gexp_on ? r.gguf_exp->usm_pinned_experts() : 0;
+    const char* cpu_tier = gexp_on ? r.gguf_exp->fused_cpu_tier_name() : turbo_v3::fused_cpu_active_tier_name_v3();
+    const char* dio_be = gexp_on ? r.gguf_exp->direct_io_backend_name() : "none";
+    std::fprintf(stderr,
+        "HY4_FLASH_V3_ACTIVE_FEATURES backend=sycl sku=%s arch_tag=%s vram_gib=%.2f "
+        "b11_bf16_gate=1 b13_big_fill_zero=1 mla_xmx_v3=%d moe_dec_v3=%d moe_dec_v3_layers=%d "
+        "hybrid_vram_packer=%d full_vram_layers=%d vasync_layers=%d usm_pinned_experts=%d "
+        "fused_gu_cpu=1 fused_cpu_tier=%s direct_io_backend=%s "
+        "dfly_slim=%d dfly_slim_tensors=%d dfly_slim_saved_mib=%.1f "
+        "suffix_sam_v2=1 split_kv_2k_clamp=1 dual_think_platt=1 "
+        "vision_512_subchunk=1 session_3tier=%d kv=%s drafter=%s draft_k=%d\n",
+        sp.sku_name, sp.arch_tag, dev_caps().global_mem / 1073741824.0,
+        (g.is_gguf && xe2::esimd_enabled()) ? 1 : 0,
+        (dec_v3_layers > 0) ? 1 : 0, dec_v3_layers,
+        (full_vram_l > 0) ? 1 : 0, full_vram_l, vasync_l, usm_exp,
+        cpu_tier, dio_be,
+        r.dfly_slim_stats.enabled ? 1 : 0, r.dfly_slim_stats.tensors_slimmed,
+        r.dfly_slim_stats.bytes_saved / 1048576.0,
+        session_3tier_on ? 1 : 0, hy4s_kv_fmt_name(r.kv_fmt),
+        drafter_name ? drafter_name : "off", draft_k);
+    std::fflush(stderr);
+}
+
+inline void print_hy4_v3_dispatch_stats(const Runner& r) {
+    const auto mx = mla_v3::get_mla_xmx_v3_stats();
+    const auto md = xe2_v3::get_moe_decode_v3_stats();
+    const auto ds = xe2::get_dispatch_stats();
+    GgufExpertStats gs{};
+    if (r.gguf_exp && r.gguf_exp->active()) gs = r.gguf_exp->stats();
+    const auto& dt = r.dfly_turbo_stats;
+    std::fprintf(stderr,
+        "HY4_FLASH_V3_DISPATCH_STATS b11_bf16_mv=%llu "
+        "mla_prep_q_xmx_v3=%llu mla_vup_xmx_v3=%llu mla_v3_iq4=%llu "
+        "moe_dec_v3_prep_quant=%llu moe_dec_v3_gu_ks2=%llu moe_dec_v3_gu_mix=%llu "
+        "moe_dec_v3_dn_ks2=%llu moe_dec_v3_scatter=%llu moe_dec_v3_r1=%llu moe_dec_v3_r4=%llu moe_dec_v3_r8=%llu "
+        "full_vram_layers=%d vasync_layers=%d evw_waits_avoided=%llu "
+        "full_vram_zero_sync_runs=%llu vasync_zero_sync_runs=%llu "
+        "fused_gu_cpu_exps=%llu fused_gu_cpu_toks=%llu "
+        "direct_io_batches=%llu direct_io_mb=%.1f page_cache_evicted_mb=%.1f "
+        "dfly_slim_saved_mib=%.1f sam_bypass_hits=%llu sam_tok_acc=%llu "
+        "split_kv_clamped=%llu split_kv_engaged=%llu platt_think_upd=%llu platt_ans_upd=%llu\n",
+        (unsigned long long)ds.bf16_mv,
+        (unsigned long long)mx.prep_q_xmx_launches,
+        (unsigned long long)mx.vup_xmx_launches,
+        (unsigned long long)(mx.prep_q_iq4_nl_launches + mx.vup_iq4_nl_launches),
+        (unsigned long long)md.prep_quant_fused_launches,
+        (unsigned long long)md.gu_fused_ks2_launches,
+        (unsigned long long)md.gu_mixed_ks2_launches,
+        (unsigned long long)md.dn_ks2_launches,
+        (unsigned long long)md.scatter_launches,
+        (unsigned long long)md.r1_calls,
+        (unsigned long long)md.r4_calls,
+        (unsigned long long)md.r8_calls,
+        gs.full_vram_layers, gs.vasync_layers,
+        (unsigned long long)gs.wddm_evw_waits_avoided,
+        (unsigned long long)gs.full_vram_zero_sync_layers_run,
+        (unsigned long long)gs.vasync_zero_sync_layers_run,
+        (unsigned long long)gs.fused_gu_cpu_experts,
+        (unsigned long long)gs.fused_gu_cpu_tokens,
+        (unsigned long long)gs.direct_io_batches,
+        gs.direct_io_bytes / 1048576.0,
+        gs.page_cache_evicted_bytes / 1048576.0,
+        r.dfly_slim_stats.bytes_saved / 1048576.0,
+        (unsigned long long)dt.sam_bypass_hits,
+        (unsigned long long)dt.sam_tokens_accepted,
+        (unsigned long long)dt.split_kv_clamped_rounds,
+        (unsigned long long)dt.split_kv_engaged_rounds,
+        (unsigned long long)dt.platt_think_updates,
+        (unsigned long long)dt.platt_answer_updates);
     std::fflush(stderr);
 }
 

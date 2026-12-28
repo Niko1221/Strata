@@ -20,6 +20,7 @@
 #include "sy_gguf_portable.h"
 #include "sy_mla.h"
 #include "sy_xe2_esimd.hpp"
+#include "sy_xe2_mla_xmx_v3.dp.hpp"
 
 namespace hy4s {
 
@@ -355,6 +356,11 @@ inline void mla_prep_q_gguf_t(const uint8_t* W_kb, const float* q_b, half* qa,
 inline void mla_prep_q_gguf(int fmt, const void* W_kb_v, const float* q_b, half* qa,
                             int M, int NH, int p0_host, const StepParams* d_step, bool use_dfly_a,
                             float theta, TreePos tp_host = {}) {
+    // B2.1: Batched per-head GRF128 0-spill Xe2 XMX DPAS + fused RoPE (loads attn_k_b ONCE across T=1..8!).
+    if (xe2::esimd_enabled() &&
+        mla_v3::mla_prep_q_xmx_v3(Q(), fmt, W_kb_v, q_b, qa, M, NH, p0_host, d_step, use_dfly_a, theta, tp_host)) {
+        return;
+    }
     const uint8_t* W_kb = static_cast<const uint8_t*>(W_kb_v);
     const gguf_kern::PortableTables tbl = gguf_kern::make_portable_tables(gguf_dev_tables(Q()));
     if (fmt == FMT_GGUF_Q8_0)        mla_prep_q_gguf_t<FMT_GGUF_Q8_0>(W_kb, q_b, qa, M, NH, p0_host, d_step, use_dfly_a, theta, tp_host, tbl);
@@ -394,6 +400,11 @@ inline void mla_vup_gguf_t(const uint8_t* W_vb, const half* ctx, const float* ga
 
 inline void mla_vup_gguf(int fmt, const void* W_vb_v, const half* ctx, const float* gate,
                          half* o, int M, int NH) {
+    // B2.1: Batched per-head GRF128 0-spill Xe2 XMX DPAS + fused sigmoid gate (loads attn_v_b ONCE across T=1..8!).
+    if (xe2::esimd_enabled() &&
+        mla_v3::mla_vup_xmx_v3(Q(), fmt, W_vb_v, ctx, gate, o, M, NH)) {
+        return;
+    }
     const uint8_t* W_vb = static_cast<const uint8_t*>(W_vb_v);
     const gguf_kern::PortableTables tbl = gguf_kern::make_portable_tables(gguf_dev_tables(Q()));
     if (!gguf_kern::dispatch_all_gguf_fmts(fmt, [&](auto tag) {

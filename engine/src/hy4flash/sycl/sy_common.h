@@ -25,6 +25,8 @@
 #include <unistd.h>
 #endif
 
+#include "sy_vasync_tierpool_v3.hpp"
+
 #define REQD_SG16 [[sycl::reqd_sub_group_size(16)]]
 #define REQD_SG32 [[sycl::reqd_sub_group_size(32)]]
 
@@ -373,9 +375,19 @@ inline bool probe_peer_p2p(sycl::queue& q0, sycl::queue& qp) {
 #endif
 }
 
-// M3: VRAM-tier defaults respecting real Level Zero reported global_mem_size
+// Per-SKU Intel Arc profile (B1.4: strictly separates B70 bmg-g31 != B60/B580 bmg-g21 != CoreUltra UMA != Alchemist).
+inline const v3::IntelSkuProfileV3& sku_profile() {
+    static const v3::IntelSkuProfileV3 p = v3::probe_intel_sku_v3(Q().get_device());
+    return p;
+}
+
+// M3 + B1.4: SKU-aware VRAM-tier defaults respecting real Level Zero reported global_mem_size
 // (32 GB Arc Pro B70 reports ~31.16 GiB; 24 GB Arc Pro B60 reports ~22.8-23.5 GiB; 12 GB Arc B580 reports ~11.6 GiB).
 inline int default_chunk_for_vram(size_t global_mem) {
+    if (global_mem == dev_caps().global_mem) {
+        const auto& sp = sku_profile();
+        if (sp.sku != v3::IntelSkuV3::Unknown) return sp.prefill_chunk;
+    }
     return global_mem >= (15ull << 30) ? 4096 : 2048;
 }
 inline int default_kv_host_above_for_vram(size_t global_mem) {
@@ -415,7 +427,9 @@ inline void dfree(void* p) { sycl::free(p, Q()); }
 inline void h2d(void* d, const void* h, size_t bytes) { Q().memcpy(d, h, bytes); }
 inline void d2h(void* h, const void* d, size_t bytes) { Q().memcpy(h, d, bytes); }
 inline void d2d(void* dst, const void* src, size_t bytes) { Q().memcpy(dst, src, bytes); }
-inline void dzero(void* d, size_t bytes) { Q().memset(d, 0, bytes); }
+// B1.3: Route multi-MiB device clears through chunked <=256 MiB compute-kernel zeroing
+// (preventing B70 blitter CAT-error GT resets) while keeping <=1 MiB async inside command_graph!
+inline void dzero(void* d, size_t bytes) { v3::big_fill_zero_v3(Q(), d, bytes); }
 
 // ---- weight formats (same ids as skgemm.hip.h Fmt, and as hy4_manifest.h WFmt; 200+ = native GGUF types)
 enum Fmt {

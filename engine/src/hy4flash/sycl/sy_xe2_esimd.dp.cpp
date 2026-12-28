@@ -2889,7 +2889,9 @@ bool linear_gguf_xe2(sycl::queue& q, int fmt, const void* W, bool is_packed,
                      DenseScratch& scratch) {
     if (!esimd_enabled() || !W || !Y || M <= 0 || N <= 0 || K <= 0) return false;
     if (fmt == FMT_GGUF_BF16) {
-        if ((K & 15) == 0) {
+        // B1.1: Gate bf16_gemm_xmx_v2 to M >= 9 (prefill 64x128 XMX) or M >= 5 && N >= 4096 (verify lm_head),
+        // keeping 4-way K-split KHy4Xe2Bf16Mv for M=1..4 lm_head and all 41 N=512 MoE routers!
+        if ((K & 15) == 0 && (M >= 9 || (M >= 5 && N >= 4096))) {
             const size_t need = static_cast<size_t>(M) * static_cast<size_t>(K) * sizeof(uint16_t);
             uint8_t* abuf = nullptr;
             size_t abytes = 0;

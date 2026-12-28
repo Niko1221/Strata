@@ -89,7 +89,8 @@ bool prep_resident_jobs_and_quant_v3(sycl::queue& q,
                                      int32_t* d_njobs_out,              // [2]: [0]=unique GPU jobs, [1]=misses
                                      const float* z_dev,                // [M][D]
                                      MoeDecodeV3Workspace& ws,
-                                     int M, int E, int topk, int D);
+                                     int M, int E, int topk, int D,
+                                     uint32_t req_flag_mask = 1u);
 
 // Standalone token Q8_1 quantizer (used when caller already constructed `d_jobs` externally).
 bool quantize_decode_tokens_v3(sycl::queue& q, const float* z_dev, MoeDecodeV3Workspace& ws, int M, int D);

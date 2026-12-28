@@ -1022,12 +1022,19 @@ class VerifierRegressionTests(unittest.TestCase):
                          mock.patch.object(ec, "detect_backend", return_value=(bname, "test")):
                         hy4_flash.defaults(st, comp, HERE)
                         self.assertEqual(st.drafting, "dfly2.1", (fname, bs, bname))
-                        self.assertEqual(st.draft_tokens, 5, (fname, bs, bname))
+                        # C4 (Rule 2.4): Leave draft_tokens=None when user did not override so C++ K auto-tuner stands!
+                        self.assertIsNone(st.draft_tokens, (fname, bs, bname))
                         cfg = hy4_flash.config(st, HERE)
                     self.assertEqual(cfg["drafting"], "dfly2.1")
                     self.assertEqual(cfg["args"][cfg["args"].index("--draft") + 1], want_flag, (fname, bname, cfg["args"]))
-                    self.assertEqual(cfg["args"][cfg["args"].index(want_k_flag) + 1], "5", (fname, bname, cfg["args"]))
+                    self.assertNotIn(want_k_flag, cfg["args"], (fname, bname, cfg["args"]))
                     self.assertEqual(Path(cfg["args"][cfg["args"].index("--draft-model") + 1]).resolve(), dfly.resolve())
+                    # Explicit user override still forwards --draft-max / --draft-tokens cleanly
+                    st.draft_tokens = 4
+                    with mock.patch.object(hy4_flash, "missing_pack", return_value=[]), \
+                         mock.patch.object(ec, "detect_backend", return_value=(bname, "test")):
+                        cfg_exp = hy4_flash.config(st, HERE)
+                    self.assertEqual(cfg_exp["args"][cfg_exp["args"].index(want_k_flag) + 1], "4", (fname, bname, cfg_exp["args"]))
                     srv_args = server.engine_args(cfg, str(exe), announce=False)
                     self.assertEqual(srv_args[srv_args.index("--draft") + 1], want_flag)
                     self.assertEqual(Path(srv_args[srv_args.index("--draft-model") + 1]).resolve(), dfly.resolve())
@@ -1119,7 +1126,7 @@ class VerifierRegressionTests(unittest.TestCase):
             self.assertEqual(s_lbl.family, "hy4-flash")
             self.assertEqual(s_lbl.custom_label, "MyHy4")
 
-            # #105 P2-2: draft_tokens=None never emits '--draft-max None' (defaults to 5).
+            # #105 P2-2 + C4: draft_tokens=None omits --draft-max so C++ K auto-tuner runs (never emits '--draft-max None').
             pack_d = root / "pack_p22"
             pack_d.mkdir()
             (pack_d / "tokenizer").mkdir()
@@ -1127,7 +1134,22 @@ class VerifierRegressionTests(unittest.TestCase):
                                         engine_path=str(hip_exe), dfly_model=str(dfly_q8), draft_tokens=None, expert_vram=16.0)
             with mock.patch.object(hy4_flash, "missing_pack", return_value=[]):
                 cfg_k = hy4_flash.config(s_none_k, HERE)
-            self.assertEqual(cfg_k["args"][cfg_k["args"].index("--draft-max") + 1], "5")
+            self.assertNotIn("--draft-max", cfg_k["args"])
+            self.assertNotIn("None", cfg_k["args"])
+
+            # C4: Backend-gated <20 GB dense_trunk_gib Q8 assumption & dfly_slim reserve savings!
+            self.assertAlmostEqual(hy4_flash.dense_trunk_gib("IQ2_CH", vram_gib=12.0, backend="cuda"), 4.80, places=2)
+            self.assertAlmostEqual(hy4_flash.dense_trunk_gib("IQ2_CH", vram_gib=12.0, backend="metal"), 4.80, places=2)
+            self.assertAlmostEqual(hy4_flash.dense_trunk_gib("IQ2_CH", vram_gib=12.0, backend="sycl"), 10.01, places=2)
+            self.assertAlmostEqual(hy4_flash.dense_trunk_gib("IQ2_CH", vram_gib=12.0, backend="hip"), 10.01, places=2)
+            with _patch_virtual_sizes({dfly_q8: 910_535_456}):
+                s_slim_on = S.LaunchSettings(family="hy4-flash", dfly_model=str(dfly_q8), context=131072)
+                s_slim_off = S.LaunchSettings(family="hy4-flash", dfly_model=str(dfly_q8), context=131072,
+                                              extra={"STRATA_HY4_FLASH_DFLY_SLIM": "0"})
+                r_on = hy4_flash.dfly_reserve_gib(s_slim_on)
+                r_off = hy4_flash.dfly_reserve_gib(s_slim_off)
+                self.assertGreater(r_off - r_on, 0.34)
+                self.assertLess(r_on, 0.65)
 
 
 class OfficialGsqRcoFetchDedupDeleteTests(unittest.TestCase):

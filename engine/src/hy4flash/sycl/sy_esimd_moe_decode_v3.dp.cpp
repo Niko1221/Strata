@@ -139,27 +139,38 @@ HY4_DV3_FN es::simd<uint32_t, 16> ld32a_st(const uint8_t* base, es::simd<uint32_
 }
 
 HY4_DV3_FN es::simd<uint32_t, 64> ld128a_st(const uint8_t* base, es::simd<uint32_t, 16> off) {
-    return es::gather<uint32_t, 64, 4>(reinterpret_cast<const uint32_t*>(base), off, kWStream);
+    return es::gather<uint32_t, 64, 4>(reinterpret_cast<const uint32_t*>(base), off,
+                                       es::simd_mask<16>(1), es::simd<uint32_t, 64>(0), kWStream);
 }
 
 HY4_DV3_FN es::simd<uint32_t, 128> ld256a_st(const uint8_t* base, es::simd<uint32_t, 16> off) {
-    return es::gather<uint32_t, 128, 8>(reinterpret_cast<const uint32_t*>(base), off, kWStream);
+    return es::gather<uint32_t, 128, 8>(reinterpret_cast<const uint32_t*>(base), off,
+                                        es::simd_mask<16>(1), es::simd<uint32_t, 128>(0), kWStream);
 }
 
 HY4_DV3_FN es::simd<uint32_t, 128> ld256_u2_st(const uint8_t* base, es::simd<uint32_t, 16> off) {
     es::simd<uint32_t, 16> a = off & ~3u;
-    es::simd<uint32_t, 128> v = ld256a_st(base, a);
+    es::simd<uint32_t, 64> v_lo = ld128a_st(base, a);
+    es::simd<uint32_t, 64> v_hi = ld128a_st(base, a + 16u);
     es::simd<uint32_t, 16> v8 = ld32a_st(base, a + 32u);
     es::simd<uint32_t, 16> sh = (off & 2u) << 3;
     es::simd<uint32_t, 128> out(0u);
 #pragma unroll
-    for (int r = 0; r < 7; ++r) {
-        es::simd<uint32_t, 16> lo = v.template select<16, 1>(16 * r);
-        es::simd<uint32_t, 16> hi = v.template select<16, 1>(16 * (r + 1));
+    for (int r = 0; r < 3; ++r) {
+        es::simd<uint32_t, 16> lo = v_lo.template select<16, 1>(16 * r);
+        es::simd<uint32_t, 16> hi = v_lo.template select<16, 1>(16 * (r + 1));
         out.template select<16, 1>(16 * r) = (lo >> sh) | ((hi << 16) << (16u - sh));
     }
-    es::simd<uint32_t, 16> lo7 = v.template select<16, 1>(112);
-    out.template select<16, 1>(112) = (lo7 >> sh) | ((v8 << 16) << (16u - sh));
+    out.template select<16, 1>(48) =
+        (v_lo.template select<16, 1>(48) >> sh) | ((v_hi.template select<16, 1>(0) << 16) << (16u - sh));
+#pragma unroll
+    for (int r = 0; r < 3; ++r) {
+        es::simd<uint32_t, 16> lo = v_hi.template select<16, 1>(16 * r);
+        es::simd<uint32_t, 16> hi = v_hi.template select<16, 1>(16 * (r + 1));
+        out.template select<16, 1>(64 + 16 * r) = (lo >> sh) | ((hi << 16) << (16u - sh));
+    }
+    out.template select<16, 1>(112) =
+        (v_hi.template select<16, 1>(48) >> sh) | ((v8 << 16) << (16u - sh));
     return out;
 }
 
@@ -291,9 +302,14 @@ HY4_DV3_FN void load_raw_sb_st(const uint8_t* We, es::simd<uint32_t, 16> ro, uin
     } else if constexpr (F == FMT_GGUF_Q3_K) {
         const uint32_t P = static_cast<uint32_t>(sb) * 110u;
         d = half16_to_f32(ld16_u2_st(We, ro + (P + 108u)));
-        w0 = ld32_u2_st(We, ro + (P + 96u));
-        w1 = ld32_u2_st(We, ro + (P + 100u));
-        w2 = ld32c_u2_st(We, ro + (P + 104u), lim);
+        const es::simd<uint32_t, 16> s0 = ld32_u2_st(We, ro + (P + 96u));
+        const es::simd<uint32_t, 16> s1 = ld32_u2_st(We, ro + (P + 100u));
+        const es::simd<uint32_t, 16> s2 = ld32c_u2_st(We, ro + (P + 104u), lim);
+        // Pre-unpack all 16 6-bit scales once per superblock (zero dynamic shifts in ib loop!).
+        w0 = (s0 & 0x0f0f0f0fu) | ((s2 & 0x03030303u) << 4);
+        w1 = (s1 & 0x0f0f0f0fu) | (((s2 >> 2) & 0x03030303u) << 4);
+        w2 = ((s0 >> 4) & 0x0f0f0f0fu) | (((s2 >> 4) & 0x03030303u) << 4);
+        w3 = ((s1 >> 4) & 0x0f0f0f0fu) | (((s2 >> 6) & 0x03030303u) << 4);
         qh_sb = ld256_u2_st(We, ro + P);
     } else if constexpr (F == FMT_GGUF_Q6_K) {
         const uint32_t P = static_cast<uint32_t>(sb) * 210u;
@@ -394,16 +410,10 @@ HY4_DV3_FN void decode_raw_ib_st(const uint8_t* We, es::simd<uint32_t, 16> ro, u
         }
     } else if constexpr (F == FMT_GGUF_Q3_K) {
         const uint32_t P = static_cast<uint32_t>(sb) * 110u;
-        es::simd<uint32_t, 16> w_lo = (ib & 2) ? w1 : w0;
-        const uint32_t bsh = static_cast<uint32_t>(16 * (ib & 1));
-        const uint32_t nsh = static_cast<uint32_t>(ib & 4);
-        const uint32_t hsh = static_cast<uint32_t>(ib & 6);
-        const es::simd<uint32_t, 16> lo0 = (w_lo >> (bsh + nsh)) & 0xfu;
-        const es::simd<uint32_t, 16> lo1 = (w_lo >> (bsh + 8u + nsh)) & 0xfu;
-        const es::simd<uint32_t, 16> hi0 = (w2 >> (bsh + hsh)) & 0x3u;
-        const es::simd<uint32_t, 16> hi1 = (w2 >> (bsh + 8u + hsh)) & 0x3u;
-        const es::simd<int16_t, 16> sc0_s = es::simd<int16_t, 16>(es::simd<int, 16>(lo0 | (hi0 << 4)) - 32);
-        const es::simd<int16_t, 16> sc1_s = es::simd<int16_t, 16>(es::simd<int, 16>(lo1 | (hi1 << 4)) - 32);
+        const es::simd<uint32_t, 16> wp = (ib < 2) ? w0 : (ib < 4) ? w1 : (ib < 6) ? w2 : w3;
+        const es::simd<uint32_t, 16> wp16 = (ib & 1) ? (wp >> 16) : wp;
+        const es::simd<int, 16> sc0_s = es::simd<int, 16>(wp16 & 0x3fu) - 32;
+        const es::simd<int, 16> sc1_s = es::simd<int, 16>((wp16 >> 8) & 0x3fu) - 32;
         sw0 = -d;
         if ((ib & 3) == 0) qs_pair = ld256_u2_st(We, ro + (P + 32u + 32u * static_cast<uint32_t>(ib >> 2)));
         const uint32_t qsh = static_cast<uint32_t>((ib & 3) * 2);
@@ -411,16 +421,16 @@ HY4_DV3_FN void decode_raw_ib_st(const uint8_t* We, es::simd<uint32_t, 16> ro, u
         for (int r = 0; r < 8; ++r) {
             const es::simd<uint32_t, 16> ql = (qs_pair.template select<16, 1>(16 * r) >> qsh) & 0x03030303u;
             const es::simd<uint32_t, 16> hm = (qh_sb.template select<16, 1>(16 * r) >> ib) & 0x01010101u;
-            const es::simd<int16_t, 16> sc_r = (r < 4) ? sc0_s : sc1_s;
-            es::simd<int8_t, 64> packed;
+            const es::simd<int, 16> sc_r = (r < 4) ? sc0_s : sc1_s;
+            es::simd<uint32_t, 16> pw(0u);
 #pragma unroll
             for (int b = 0; b < 4; ++b) {
-                const es::simd<int16_t, 16> lo_b = es::convert<int16_t>(es::simd<uint32_t, 16>((ql >> (8 * b)) & 3u));
-                const es::simd<int16_t, 16> hb_b = es::convert<int16_t>(es::simd<uint32_t, 16>((((hm >> (8 * b)) & 1u) ^ 1u) << 2));
-                const es::simd<int16_t, 16> nq_b = hb_b - lo_b;
-                packed.template select<16, 4>(b) = es::convert<int8_t>(es::simd<int16_t, 16>(nq_b * sc_r));
+                const es::simd<int, 16> lo_b = es::simd<int, 16>((ql >> (8 * b)) & 3u);
+                const es::simd<int, 16> hb_b = es::simd<int, 16>((((hm >> (8 * b)) & 1u) ^ 1u) << 2);
+                const es::simd<int, 16> prod = (hb_b - lo_b) * sc_r;
+                pw |= (es::simd<uint32_t, 16>(prod) & 0xffu) << (8 * b);
             }
-            fr0.template select<16, 1>(16 * r) = packed.template bit_cast_view<uint32_t>();
+            fr0.template select<16, 1>(16 * r) = pw;
         }
     } else if constexpr (F == FMT_GGUF_Q4_K) {
         const uint32_t P = static_cast<uint32_t>(sb) * 144u;
@@ -624,13 +634,17 @@ HY4_DV3_FN void dpas_accum_r(es::simd<float, 16 * R_MAX>& acc,
 #pragma unroll
     for (int r = 0; r < R_RUN; ++r) {
         if (r < cnt) {
+            const float dx_r = float(dxv[r]);
             if constexpr (HAS_MIN1) {
-                acc.template select<16, 1>(r * 16) += tf.template select<16, 1>(r * 16) * (sw0 * dxv[r]) - mw0 * sxv[r];
+                const float sx_r = float(sxv[r]);
+                acc.template select<16, 1>(r * 16) += tf.template select<16, 1>(r * 16) * (sw0 * dx_r) - mw0 * sx_r;
             } else if constexpr (HAS_MIN2) {
-                acc.template select<16, 1>(r * 16) += tf.template select<16, 1>(r * 16) * (sw0 * dxv[r]) -
-                                                      (mw0 * sx0v[r] + mw1 * sx1v[r]);
+                const float sx0_r = float(sx0v[r]);
+                const float sx1_r = float(sx1v[r]);
+                acc.template select<16, 1>(r * 16) += tf.template select<16, 1>(r * 16) * (sw0 * dx_r) -
+                                                      (mw0 * sx0_r + mw1 * sx1_r);
             } else {
-                acc.template select<16, 1>(r * 16) += tf.template select<16, 1>(r * 16) * (sw0 * dxv[r]);
+                acc.template select<16, 1>(r * 16) += tf.template select<16, 1>(r * 16) * (sw0 * dx_r);
             }
         }
     }
@@ -639,7 +653,8 @@ HY4_DV3_FN void dpas_accum_r(es::simd<float, 16 * R_MAX>& acc,
 #pragma unroll
         for (int r = 0; r < R_RUN; ++r) {
             if (r < cnt) {
-                acc.template select<16, 1>(r * 16) += tg.template select<16, 1>(r * 16) * (sw1 * dxv[r]);
+                const float dx_r = float(dxv[r]);
+                acc.template select<16, 1>(r * 16) += tg.template select<16, 1>(r * 16) * (sw1 * dx_r);
             }
         }
     }
@@ -1107,7 +1122,8 @@ bool prep_resident_jobs_and_quant_v3(sycl::queue& q,
                                      int32_t* d_njobs_out,
                                      const float* z_dev,
                                      MoeDecodeV3Workspace& ws,
-                                     int M, int E, int topk, int D) {
+                                     int M, int E, int topk, int D,
+                                     uint32_t req_flag_mask) {
     if (!d_idx || !d_w || !d_exp_tbl || !d_jobs_out || !d_njobs_out || !z_dev) return false;
     if (M <= 0 || M > l0v2::kMaxTokV2 || E <= 0 || E > 512 || topk <= 0 || D <= 0 || (D & 31) != 0) return false;
     if (ws.cap_M < M || ws.cap_D < D || !ws.xq_tok) return false;
@@ -1160,7 +1176,7 @@ bool prep_resident_jobs_and_quant_v3(sycl::queue& q,
                             const int e = d_idx[p];
                             if (e >= 0 && e < E) {
                                 const l0v2::ExpertPtrTriple tr = d_exp_tbl[e];
-                                if ((tr.flags & 1u) != 0u && tr.gate != nullptr) {
+                                if ((tr.flags & req_flag_mask) != 0u && tr.gate != nullptr) {
                                     // Read/modify 1 mask byte in SLM using aligned dword load/store.
                                     const uint32_t woff = OFF_MASK + static_cast<uint32_t>(e & ~3);
                                     const uint32_t sh = static_cast<uint32_t>((e & 3) * 8);

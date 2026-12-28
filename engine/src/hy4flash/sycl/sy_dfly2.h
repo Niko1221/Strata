@@ -17,6 +17,7 @@
 #include <utility>
 #include <vector>
 
+#include "sy_dfly_v3_turbo.hpp"
 #include "sy_graph.h"
 
 namespace hy4s {
@@ -603,6 +604,7 @@ struct DFly2 {
     long n_draft = 0;
     long n_chain_evals = 0;
     long n_early_exits = 0;
+    turbo_v3::DflySlimStatsV3 slim_stats{};
 
 #if HY4S_HAS_GRAPH
     struct DraftGraphKey {
@@ -761,27 +763,55 @@ struct DFly2 {
             for (int i = 0; i < 5; ++i) target_layers[i] = meta.target_layers[i];
 
             const bool use_xe2 = xe2::esimd_enabled();
+            const bool want_slim = turbo_v3::dfly_slim_enabled_v3();
+
+            // C1: Batch-transcode eligible Q8_0 DFly2.1 tensors -> Hybrid IQ4_NL (-398.72 MiB VRAM, <90 ms!)
+            // Preserves rank-128 bottleneck lc_down & lc_out in Q8_0 and all F32 norms/gates/scales/conf!
+            std::vector<turbo_v3::DflySlimBatchItem> slim_batch;
+            slim_batch.reserve(gf.tensors().size());
+            for (const auto& t : gf.tensors()) {
+                const uint8_t* src = gf.tensor_data(t);
+                if (!src) {
+                    err = "DFly2.1 GGUF null tensor_data for " + t.name;
+                    return false;
+                }
+                turbo_v3::DflySlimBatchItem sb;
+                sb.name = canonical_dfly21_tensor_name(t.name);
+                sb.src_gguf_type = static_cast<int>(t.type);
+                sb.src_ptr = src;
+                sb.src_bytes = static_cast<size_t>(gguf_tensor_byte_size(t));
+                slim_batch.push_back(std::move(sb));
+            }
+            slim_stats = turbo_v3::transcode_dfly_tensors_v3(slim_batch, want_slim, 0);
+            r.dfly_slim_stats = slim_stats;
+
             struct DItem {
                 const strata::TensorInfo* gt = nullptr;
+                size_t slim_idx = 0;
                 std::string cname;
                 int fmt = 0, rows = 0, cols = 0;
                 uint64_t raw_bytes = 0, dev_bytes = 0;
                 bool pack_xe2 = false;
             };
             std::vector<DItem> items;
+            items.reserve(gf.tensors().size());
             uint64_t total_dev = 0, max_pack = 0;
-            for (const auto& t : gf.tensors()) {
+            for (size_t ti_idx = 0; ti_idx < gf.tensors().size(); ++ti_idx) {
+                const auto& t = gf.tensors()[ti_idx];
+                const auto& sb = slim_batch[ti_idx];
                 DItem it;
                 it.gt = &t;
-                it.cname = canonical_dfly21_tensor_name(t.name);
-                it.fmt = gguf_type_to_fmt((int)t.type);
-                it.raw_bytes = gguf_tensor_byte_size(t);
+                it.slim_idx = ti_idx;
+                it.cname = sb.name;
+                it.fmt = gguf_type_to_fmt(sb.dst_gguf_type);
+                it.raw_bytes = sb.slimmed ? static_cast<uint64_t>(sb.iq4_storage.size()) : static_cast<uint64_t>(sb.src_bytes);
                 if (t.shape.size() == 2) { it.cols = (int)t.shape[0]; it.rows = (int)t.shape[1]; }
                 else if (t.shape.size() == 1) { it.rows = (int)t.shape[0]; it.cols = 1; }
                 else if (t.shape.size() == 3) { it.cols = (int)t.shape[0]; it.rows = (int)(t.shape[1] * t.shape[2]); }
                 const bool is_kvb = (it.cname.find("attn_k_b") != std::string::npos || it.cname.find("attn_v_b") != std::string::npos);
                 const bool is_lc_out = (it.cname == "dfly_logit_correction_out.weight");
-                // Keep attn_k_b, attn_v_b, and dfly_logit_correction_out.weight (or compact dfly_correction_out.weight) raw for direct MLA/candidate gather!
+                // Keep attn_k_b, attn_v_b (handled by B2.1 mla_prep_q_xmx_v3/mla_vup_xmx_v3 IQ4_NL XMX!),
+                // and dfly_logit_correction_out.weight raw for direct MLA/candidate gather!
                 it.pack_xe2 = !is_kvb && !is_lc_out && t.shape.size() == 2 && it.rows > 1 && it.cols > 1 &&
                               use_xe2 && xe2::pack_supported(it.fmt, it.cols);
                 const uint64_t db = it.pack_xe2 ? xe2::packed_bytes(it.fmt, it.rows, it.cols) : it.raw_bytes;
@@ -804,7 +834,8 @@ struct DFly2 {
             uint8_t* pbuf = max_pack ? halloc<uint8_t>(max_pack + 4096) : nullptr;
             uint64_t pos = 0;
             for (const auto& it : items) {
-                const uint8_t* src = gf.tensor_data(*it.gt);
+                const auto& sb = slim_batch[it.slim_idx];
+                const uint8_t* src = sb.slimmed ? sb.iq4_storage.data() : sb.src_ptr;
                 if (!src) {
                     if (pbuf) sycl::free(pbuf, Q());
                     err = "DFly2.1 GGUF null tensor_data for " + it.gt->name;
@@ -826,8 +857,9 @@ struct DFly2 {
             alloc_common_ws();
             wait();
             ok = true;
-            fprintf(stderr, "[dfly2.1] loaded %s (%s, %.1f MiB VRAM, %zu tensors, %zu Xe2-packed, block_size=%d, lc_rank=%d, lc_len=%d, lc_slots=%d, conf_lc=%d, anchor=%d, mask_id=%d)\n",
+            fprintf(stderr, "[dfly2.1] loaded %s (%s, %.1f MiB VRAM, slim=%d [%d->IQ4_NL, saved %.1f MiB in %.1f ms], %zu tensors, %zu Xe2-packed, block_size=%d, lc_rank=%d, lc_len=%d, lc_slots=%d, conf_lc=%d, anchor=%d, mask_id=%d)\n",
                     dfly_path.c_str(), compact_v2 ? "compact-v2" : "v2", total_dev / 1048576.0,
+                    slim_stats.enabled ? 1 : 0, slim_stats.tensors_slimmed, slim_stats.bytes_saved / 1048576.0, slim_stats.transcode_ms,
                     items.size(), v21_xe2.size(), block_size, lc_rank, lc_len, lc_slots, conf_with_lc ? 1 : 0, sample_from_anchor ? 1 : 0, mask_id);
             return true;
         } catch (const std::exception& e) {
@@ -896,7 +928,8 @@ struct DFly2 {
             for (int d = 0; d < 5; ++d) {
                 const int L = target_layers[d];
                 const std::string p = "blk." + std::to_string(d) + ".";
-                const bool use_list = r.cap_list[d];
+                // C2: <2K split-KV clamp (`engaged=0` when ctx < 2048 -> direct causal MLA without sparse list overhead).
+                const bool use_list = r.cap_list[d] && turbo_v3::dfly_split_kv_engaged_v3(a);
                 rms_rows(H, wf(p + "attn_norm.weight"), nullptr, hn, HID, c.rms_eps, B, 256);
                 // ARCH-13: Quantize `hn` ONCE and reuse across q_a + kv_a_mqa + attn_gate (saves 10 launches/round!)
                 const std::string qa_nm = p + "attn_q_a.weight";

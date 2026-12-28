@@ -186,7 +186,7 @@ def wide_reserve_gib(s, vram: float) -> float:
     return 0.0
 
 
-def fit_default_context(s, card, vram: float | None, pictures: bool, *, vision_mode: str = "gpu") -> int:
+def fit_default_context(s, card, vram: float | None, pictures: bool, *, vision_mode: str = "gpu", backend: str | None = None) -> int:
     """The start context when none was named: DEFAULT_CONTEXT (128K) when the card holds its SWA ring KV cache and still leaves the expert pool
     at least MIN_EXPERT_VRAM_GIB, else the largest of DEFAULT_FIT_CONTEXT_STEPS that does. Vision in CPU mode consumes 0 VRAM."""
     if vram is None:
@@ -196,7 +196,7 @@ def fit_default_context(s, card, vram: float | None, pictures: bool, *, vision_m
     build = detect_build(s)
     for ctx in DEFAULT_FIT_CONTEXT_STEPS:
         s.context = ctx
-        reserve = (trunk_reserve_gib(ctx, s.kv, build=build, vram_gib=vram) + vis_vram + measured_extra_reserve_gib(card) + wide + dfly_reserve_gib(s))
+        reserve = (trunk_reserve_gib(ctx, s.kv, build=build, vram_gib=vram, backend=backend) + vis_vram + measured_extra_reserve_gib(card) + wide + dfly_reserve_gib(s))
         if vram - reserve >= MIN_EXPERT_VRAM_GIB:
             return ctx
     return DEFAULT_FIT_CONTEXT_STEPS[-1]
@@ -414,11 +414,13 @@ def defaults(s, computer, src: Path | None = None):
         dfly_is_v21 = is_dfly21
         cap_max_k = 7 if (is_dfly21 or "dfly21" in draft_caps) else 5
         max_k = min(int(dfly_info["max_drafts"]), cap_max_k) if dfly_info.get("block_size") is not None else cap_max_k
-        if s.draft_tokens is None:
-            s.draft_tokens = min(5, max_k) if is_dfly21 else min(3, max_k)
-        if not 1 <= s.draft_tokens <= max_k:
+        # C4 (Rule 2.4): For DFly2.1 leave draft_tokens=None when unset so C++'s hardware-aware K auto-tuner
+        # (e.g. K=3 offload vs K=7 resident) stands; legacy DFly2.0 keeps its K=3 default.
+        if s.draft_tokens is None and not is_dfly21:
+            s.draft_tokens = min(3, max_k)
+        if s.draft_tokens is not None and not 1 <= s.draft_tokens <= max_k:
             raise ValueError(f"hy4-flash Dfly --draft-tokens must be 1..{max_k}")
-        if not is_dfly21 and s.draft_tokens > 3 and "dfly5" not in draft_caps and "dfly21" not in draft_caps:
+        if not is_dfly21 and s.draft_tokens is not None and s.draft_tokens > 3 and "dfly5" not in draft_caps and "dfly21" not in draft_caps:
             raise ValueError("Rebuild the hy4-flash Dfly engine to use more than 3 draft tokens")
     elif s.drafting in ("dfly", "dfly2.1"):
         raise ValueError("--drafting dfly requires --dfly-model GGUF (or Hy4.1-flash-DFly2.1-Q8_0.gguf beside the model)")
@@ -540,10 +542,10 @@ def defaults(s, computer, src: Path | None = None):
     s.kv = kv_format(s, src)
     vram = available_vram_gib(card) if s.expert_vram is None or s.mtp is None else None
     if not s.context:
-        s.context = fit_default_context(s, card, vram, pictures, vision_mode=vmode)
+        s.context = fit_default_context(s, card, vram, pictures, vision_mode=vmode, backend=target_backend)
     draft_reserve = draft_workspace_gib(s.context, s.kv)
     build = detect_build(s)
-    reserve = trunk_reserve_gib(s.context, s.kv, build=build, vram_gib=vram) + vis_vram + measured_extra_reserve_gib(card)
+    reserve = trunk_reserve_gib(s.context, s.kv, build=build, vram_gib=vram, backend=target_backend) + vis_vram + measured_extra_reserve_gib(card)
     wide_reserve = 0.0
     if vram is not None:
         wide_reserve = wide_reserve_gib(s, vram)
@@ -594,7 +596,7 @@ def defaults(s, computer, src: Path | None = None):
             if exe is not None and "window_borrow" in runtime_capabilities(str(exe)):
                 pool += wide_reserve + profile[2]
         if pool < 0:
-            raise ValueError(_vram_fit_refusal(s, card, vram, need, vis_vram, wide_reserve, build))
+            raise ValueError(_vram_fit_refusal(s, card, vram, need, vis_vram, wide_reserve, build, backend=target_backend))
         s.expert_vram = round(pool, 2)
     if not math.isfinite(s.expert_vram) or s.expert_vram < 0:
         raise ValueError("--expert-vram must be a finite, non-negative GiB budget.")
@@ -1010,20 +1012,20 @@ def mtp_worth_enabling(pool_no_mtp: float, pool_with_mtp: float, *,
     return t_mtp <= t_plain * 0.98
 
 
-def _largest_fitting_context(vram: float, kv: str, build: str | None, extra_reserve: float) -> int | None:
+def _largest_fitting_context(vram: float, kv: str, build: str | None, extra_reserve: float, *, backend: str | None = None) -> int | None:
     for ctx in (131072, 65536, 32768, 16384, 8192, 4096):
-        if vram - (trunk_reserve_gib(ctx, kv, build=build, vram_gib=vram) + extra_reserve) >= 0.0:
+        if vram - (trunk_reserve_gib(ctx, kv, build=build, vram_gib=vram, backend=backend) + extra_reserve) >= 0.0:
             return ctx
     return None
 
 
-def _vram_fit_refusal(s, card, vram: float, need: float, vis_vram: float, wide_reserve: float, build: str | None) -> str:
+def _vram_fit_refusal(s, card, vram: float, need: float, vis_vram: float, wide_reserve: float, build: str | None, *, backend: str | None = None) -> str:
     """Helpful refusal when dense trunk + KV + reserve exceed free GPU VRAM (B5)."""
     extra = vis_vram + measured_extra_reserve_gib(card) + wide_reserve + dfly_reserve_gib(s)
     label = build or "hy4-flash"
-    ctx_same = _largest_fitting_context(vram, s.kv or "fp16", build, extra)
-    ctx_int8 = _largest_fitting_context(vram, "int8", build, extra) if (s.kv or "fp16") != "int8" else None
-    ctx_iq2 = _largest_fitting_context(vram, "int8", "IQ2_CH", extra)
+    ctx_same = _largest_fitting_context(vram, s.kv or "fp16", build, extra, backend=backend)
+    ctx_int8 = _largest_fitting_context(vram, "int8", build, extra, backend=backend) if (s.kv or "fp16") != "int8" else None
+    ctx_iq2 = _largest_fitting_context(vram, "int8", "IQ2_CH", extra, backend=backend)
     hints: list[str] = []
     if ctx_same is not None:
         hints.append(f"use --context {ctx_same} (largest context that fits {label} on this GPU)")
@@ -1110,35 +1112,50 @@ DENSE_Q8_AUTO_COMPRESS_VRAM_GIB = 20.0
 DEFAULT_DENSE_TRUNK_GIB = 9.65
 
 
-def dense_trunk_gib(build: str | None = None, *, vram_gib: float | None = None) -> float:
+def dense_trunk_gib(build: str | None = None, *, vram_gib: float | None = None, backend: str | None = None) -> float:
     """Dense trunk VRAM footprint (GiB) per quant:
-    - IQ2_CH / IQ2_AH: 10.01 GiB BF16, or 4.80 GiB on < 20 GB cards where Q8_0 dense auto-compression activates.
+    - IQ2_CH / IQ2_AH: 10.01 GiB BF16, or 4.80 GiB on < 20 GB cards when backend supports Q8_0 dense
+      auto-compression (`cuda`, `metal`, or legacy unspecified backend).
     - Q4_K_M: 7.45 GiB.
     - Generic/unknown build: 9.65 GiB baseline."""
     if not build:
         return DEFAULT_DENSE_TRUNK_GIB
     key = str(build).upper()
     if key in ("IQ2_CH", "IQ2_AH"):
-        if vram_gib is not None and float(vram_gib) < DENSE_Q8_AUTO_COMPRESS_VRAM_GIB:
+        if (vram_gib is not None and float(vram_gib) < DENSE_Q8_AUTO_COMPRESS_VRAM_GIB
+                and backend in (None, "cuda", "metal")):
             return DENSE_TRUNK_Q8_COMPRESSED_GIB
         return DENSE_TRUNK_GIB[key]
     return DENSE_TRUNK_GIB.get(key, DEFAULT_DENSE_TRUNK_GIB)
 
 
-def trunk_reserve_gib(context: int, kv: str, *, build: str | None = None, vram_gib: float | None = None) -> float:
+def trunk_reserve_gib(context: int, kv: str, *, build: str | None = None, vram_gib: float | None = None, backend: str | None = None) -> float:
     """Dense trunk (per-quant) + 30x512 SWA ring KV + 12-layer DSA IndexPool working reserve (GiB)."""
     row_b = KV_ROW_BYTES["int8" if kv in ("int8", "q8", "q8_0") else "fp16"]
     kv_bytes = (SWA_SPARSE_LAYERS * context + SWA_RING_LAYERS * SWA_RING_WINDOW) * row_b
     idx_bytes = context * INDEXER_BYTES_PER_TOKEN
-    return VRAM_MARGIN_GIB + dense_trunk_gib(build, vram_gib=vram_gib) + (kv_bytes + idx_bytes) / 2**30
+    return VRAM_MARGIN_GIB + dense_trunk_gib(build, vram_gib=vram_gib, backend=backend) + (kv_bytes + idx_bytes) / 2**30
 
 
 def dfly_reserve_gib(s) -> float:
     # The drafter shares the target KV. Allow for its uploaded weights, fixed scratch
     # and one int32 key-position table spanning the requested context.
+    # C1/C4: With default-ON `dfly_slim` (`Q8_0 -> Hybrid IQ4_NL`), Q8_0 DFly2.1 drops ~0.85 -> ~0.49 GiB (-0.36..-0.39 GiB).
     if not s.dfly_model:
         return 0.0
-    return (Path(s.dfly_model).stat().st_size + 4 * (s.context or DEFAULT_CONTEXT)) / 2**30 + 0.125
+    p = Path(s.dfly_model)
+    raw_bytes = p.stat().st_size
+    slim_val = str((getattr(s, "extra", None) or {}).get(
+        "STRATA_HY4_FLASH_DFLY_SLIM",
+        os.environ.get("STRATA_HY4_FLASH_DFLY_SLIM", "1"),
+    )).strip().lower()
+    slim_on = slim_val not in ("0", "false", "off")
+    is_bf16 = "bf16" in p.name.lower() or raw_bytes > int(1.2 * 2**30)
+    if slim_on and not is_bf16 and raw_bytes >= (64 << 20):
+        weight_bytes = int(raw_bytes * 56 // 100) + (16 << 20)
+    else:
+        weight_bytes = raw_bytes
+    return (weight_bytes + 4 * (s.context or DEFAULT_CONTEXT)) / 2**30 + 0.125
 
 
 def draft_workspace_gib(context: int, kv: str) -> float:
@@ -1209,7 +1226,9 @@ def _metal_config(s, src: Path, model, pack, mtp: bool) -> dict:
             args += ["--vision-mode", vmode]
     if s.dfly_model:
         draft_kind = "dfly21" if s.drafting == "dfly2.1" else "dfly"
-        args += ["--draft", draft_kind, "--draft-model", s.dfly_model, "--draft-tokens", str(s.draft_tokens or 5)]
+        args += ["--draft", draft_kind, "--draft-model", s.dfly_model]
+        if s.draft_tokens is not None:
+            args += ["--draft-tokens", str(s.draft_tokens)]
     elif mtp:
         args.append("--mtp")
         if s.draft_tokens is not None:
@@ -1503,8 +1522,9 @@ def config(s, src: Path) -> dict:
             vision_args +
             (["--resident-experts"] if s.resident_experts else []) +
             (["--mtp", "--draft-tokens", str(s.draft_tokens or 3)] if mtp else []) +
-            (["--draft", draft_kind, "--draft-model", s.dfly_model, "--draft-max", str(s.draft_tokens or 5),
-              "--draft-window", str(s.extra.get("--draft-window") or "confidence")] if s.dfly_model else []) +
+            (["--draft", draft_kind, "--draft-model", s.dfly_model] +
+             (["--draft-max", str(s.draft_tokens)] if s.draft_tokens is not None else []) +
+             ["--draft-window", str(s.extra.get("--draft-window") or "confidence")] if s.dfly_model else []) +
             session_cache_cli_args(s, backend, caps))
     user_args = _strip_flags(_extract_user_args(s), {"--kv-resident"}) if backend == "metal" else _extract_user_args(s)
     auto_args = [a for a in args if a not in user_args]
