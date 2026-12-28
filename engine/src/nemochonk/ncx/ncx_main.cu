@@ -354,11 +354,26 @@ struct Tier {
     std::vector<int> res;         // global expert -> slot (-1 not resident)
     std::vector<uint64_t> last;   // slot -> last use clock
     uint64_t clock = 1;
-    uint8_t* h_pin = nullptr;     // pinned copy of the hottest slabs
-    uint8_t* d_pin_dev = nullptr; // device-mapped pointer to h_pin (zero-sync Tier-1 direct PCIe reads when direct_pin is active)
-    bool direct_pin = false;      // true when 100% of experts reside in VRAM hot slots + device-mapped pinned RAM (unlocks hipGraph!)
-    std::vector<int64_t> pin_off; // global expert -> offset in h_pin (-1 not pinned)
+    struct PinSlice {
+        uint8_t* h = nullptr;
+        uint8_t* d = nullptr;
+        uint64_t bytes = 0;
+    };
+    std::vector<PinSlice> pin_slices;   // sliced pinned host allocations (avoids Windows WDDM single-alloc ceiling)
+    std::vector<uint8_t*> pin_ptr;      // global expert -> host pointer in pin_slices (nullptr if not pinned)
+    std::vector<uint8_t*> pin_dev;      // global expert -> device-mapped pointer in pin_slices (nullptr if unmapped/not pinned)
+    bool direct_pin = false;            // true when 100% of experts reside in VRAM hot slots + device-mapped pinned RAM (unlocks hipGraph!)
     uint64_t pin_bytes = 0;
+    void free_pin() {
+        for (auto& s : pin_slices) {
+            if (s.h) (void)cudaFreeHost(s.h);
+        }
+        pin_slices.clear();
+        std::fill(pin_ptr.begin(), pin_ptr.end(), nullptr);
+        std::fill(pin_dev.begin(), pin_dev.end(), nullptr);
+        pin_bytes = 0;
+        direct_pin = false;
+    }
     std::vector<uint8_t> h_pageable;   // stable ordinary-pageable slabs; never resized after setup or while CPU jobs can refer to them
     std::vector<int64_t> pageable_off; // global expert -> offset in h_pageable (-1 not pageable; empty when the tier is off or setup failed)
     uint64_t pageable_bytes = 0;
@@ -473,6 +488,7 @@ struct Engine {
         ncx::hip_iq_dump_w2_zstat();
 #endif
         if (arch_ready) (void)cudaDeviceSynchronize();
+        tier.free_pin();
     }
     ncx::Pack pack;
     ncx::Pack* P = &pack;  // pack the up_* loaders read from (swapped to the DMTP5 pack while it loads)
@@ -527,15 +543,14 @@ struct Engine {
     // NCX_KCOPY=1 (#10872): during decode a kernel on the compute stream reads missed experts from pinned RAM instead of the copy engine.
     bool kcopy_opt = [] { const char* v = std::getenv("NCX_KCOPY"); return v && std::atoi(v) != 0; }();
     bool kcopy = false;
-    const uint8_t* d_pin_base = nullptr;
     const uint8_t* d_stage_base = nullptr;
-    void expert_h2d(int slot, const uint8_t* src, uint32_t bytes, cudaStream_t cs);
+    void expert_h2d(int slot, const uint8_t* src, uint32_t bytes, cudaStream_t cs, const uint8_t* d_src = nullptr);
     bool pp_readahead = [] { const char* v = std::getenv("NCX_PP_READAHEAD"); return v ? (std::atoi(v) != 0) : true; }();
     std::unique_ptr<PPReadPool> pp_read_pool;  // destroyed before tier and pack
     enum TierHome { HOME_VRAM = 0, HOME_PINNED = 1, HOME_PAGEABLE = 2, HOME_PACK = 3, HOME_COUNT = 4 };
     // The one source-of-truth for a nonresident expert. PAGEABLE remains ordinary host memory: only CPU code may dereference it directly.
     TierHome source_home(int g) const {
-        if (!tier.pin_off.empty() && tier.pin_off[(size_t)g] >= 0) return HOME_PINNED;
+        if (!tier.pin_ptr.empty() && tier.pin_ptr[(size_t)g] != nullptr) return HOME_PINNED;
         if (!tier.pageable_off.empty() && tier.pageable_off[(size_t)g] >= 0) return HOME_PAGEABLE;
         return HOME_PACK;
     }
@@ -2819,7 +2834,8 @@ void Engine::setup_experts() {
     tier.slot_g.assign((size_t)tier.nslots, -1);
     tier.last.assign((size_t)tier.nslots, 0);
     tier.res.assign(total_experts, -1);
-    tier.pin_off.assign(total_experts, -1);
+    tier.pin_ptr.assign(total_experts, nullptr);
+    tier.pin_dev.assign(total_experts, nullptr);
     tier.miss_heat.assign(total_experts, 0);
     tier.heat.assign(total_experts, 0.f);
     for (size_t i = 0; i < total_experts; ++i) tier.heat[i] = std::min(2.0f, std::max(0.05f, pack.experts[i].p_hit * 25.0f));  // gentle prior [0.05..2.0] so active prompt locality adapts within 2-3 hits
@@ -2979,10 +2995,9 @@ void Engine::setup_experts() {
             // Windows APU (Strix Halo, 890M): the GPU memory IS system RAM, a pinned tier next to the GPU's own share would starve the machine (it hung once).
             // Auto = no pinned tier there (the old behaviour); an explicit --ram-gib still wins.
             if (arch.integrated && !std::getenv("NCX_UMA_RAM_TIER")) ram_budget_gib = 0;
-            // Discrete Windows hosts: try up to 22 GiB on 64 GB+ hosts (the 4-step backoff below handles any WDDM pin ceiling safely),
-            // else cap at 14 GiB and let auto pageable overflow hold the rest.
+            // Discrete Windows hosts: sliced pinning bypasses the ~15 GiB WDDM single-allocation ceiling and stops cleanly at the OS pin limit.
             else {
-                const double win_pin_cap = avail_gib >= 36.0 ? 22.0 : 14.0;
+                const double win_pin_cap = avail_gib >= 32.0 ? 28.0 : 22.0;
                 if (ram_budget_gib > win_pin_cap) ram_budget_gib = win_pin_cap;
             }
 #elif defined(STRATA_USE_HIP)
@@ -3003,49 +3018,122 @@ void Engine::setup_experts() {
         }
         uint64_t budget = (uint64_t)(ram_budget_gib * 1073741824.0);
         if (budget > 0) {
-            // Back off cleanly if cudaHostAlloc / cudaMallocHost fails at the initial budget (e.g. OS pin ceiling / RLIMIT_MEMLOCK).
-            uint8_t* pin = nullptr;
-            bool pin_mapped = false;
-            std::vector<int> pinned;
-            std::vector<int64_t> offsets;
-            uint64_t off = 0;
-            for (int attempt = 0; attempt < 4 && budget >= (1ull << 30); ++attempt) {
-                offsets.assign(total_experts, -1);
-                pinned.clear();
-                off = 0;
-                for (int g : ram_order) {
-                    if (off + pack.experts[(size_t)g].bytes > budget) break;
-                    offsets[(size_t)g] = (int64_t)off;
-                    off += pack.experts[(size_t)g].bytes;
-                    pinned.push_back(g);
-                }
-                if (off == 0) break;
-                cudaError_t alloc_rc = cudaHostAlloc((void**)&pin, (size_t)off, cudaHostAllocMapped);
-                if (alloc_rc == cudaSuccess) { pin_mapped = true; break; }
-                (void)cudaGetLastError();
-                pin = nullptr;
-                alloc_rc = cudaMallocHost(&pin, (size_t)off);
-                if (alloc_rc == cudaSuccess) { pin_mapped = false; break; }
-                if (pin) { (void)cudaFreeHost(pin); pin = nullptr; }
-                (void)cudaGetLastError();
-                std::fprintf(stderr, "[ncx] pinned RAM tier: %.2f GiB allocation failed (%s); backing off\n",
-                             off / 1073741824.0, cudaGetErrorString(alloc_rc));
-                budget = (off * 3) / 4;
+            // Sliced pinned allocation: pack experts into slices (default 512 MiB, NCX_PIN_SLICE_MIB) so Windows WDDM's
+            // single-allocation cudaHostAlloc ceiling doesn't cap the pinned tier when ample host RAM is available.
+            uint64_t slice_bytes = 512ull << 20;
+            if (const char* sv = std::getenv("NCX_PIN_SLICE_MIB")) {
+                const int mib = std::atoi(sv);
+                if (mib > 0) slice_bytes = (uint64_t)mib << 20;
             }
-            if (!pin) {
+            struct PinJob {
+                int g = -1;
+                uint8_t* h = nullptr;
+                uint8_t* d = nullptr;
+            };
+            auto try_alloc_slice = [](uint64_t bytes, uint8_t*& out_h, uint8_t*& out_d, cudaError_t& out_rc) -> bool {
+                out_h = nullptr;
+                out_d = nullptr;
+                out_rc = cudaHostAlloc((void**)&out_h, (size_t)bytes, cudaHostAllocMapped);
+                if (out_rc == cudaSuccess && out_h != nullptr) {
+                    void* dptr = nullptr;
+                    if (cudaHostGetDevicePointer(&dptr, out_h, 0) == cudaSuccess && dptr != nullptr) {
+                        out_d = reinterpret_cast<uint8_t*>(dptr);
+                    } else {
+                        (void)cudaGetLastError();
+                    }
+                    return true;
+                }
+                (void)cudaGetLastError();
+                out_h = nullptr;
+                out_rc = cudaMallocHost(&out_h, (size_t)bytes);
+                if (out_rc == cudaSuccess && out_h != nullptr) return true;
+                if (out_h) { (void)cudaFreeHost(out_h); out_h = nullptr; }
+                (void)cudaGetLastError();
+                return false;
+            };
+
+            std::vector<Tier::PinSlice> slices;
+            std::vector<PinJob> jobs;
+            uint64_t total_pinned = 0;
+            size_t mapped_slices = 0;
+            size_t ri = 0;
+            while (ri < ram_order.size() && total_pinned < budget) {
+                while (ri < ram_order.size() && pack.experts[(size_t)ram_order[ri]].bytes == 0) ++ri;
+                if (ri >= ram_order.size()) break;
+                const uint64_t first_eb_al = ((uint64_t)pack.experts[(size_t)ram_order[ri]].bytes + 15ull) & ~15ull;
+                if (total_pinned + first_eb_al > budget) break;
+
+                uint64_t sbytes = 0;
+                std::vector<std::pair<int, uint64_t>> batch;
+                const uint64_t max_slice = std::min<uint64_t>(std::max<uint64_t>(slice_bytes, first_eb_al), budget - total_pinned);
+                while (ri < ram_order.size()) {
+                    const int g = ram_order[ri];
+                    const uint64_t eb = pack.experts[(size_t)g].bytes;
+                    if (eb == 0) { ++ri; continue; }
+                    const uint64_t eb_al = (eb + 15ull) & ~15ull;
+                    if (total_pinned + sbytes + eb_al > budget) break;
+                    if (!batch.empty() && sbytes + eb_al > max_slice) break;
+                    batch.emplace_back(g, sbytes);
+                    sbytes += eb_al;
+                    ++ri;
+                }
+                if (batch.empty() || sbytes == 0) break;
+
+                uint8_t* sh = nullptr;
+                uint8_t* sd = nullptr;
+                cudaError_t alloc_rc = cudaSuccess;
+                bool ok = try_alloc_slice(sbytes, sh, sd, alloc_rc);
+                bool hit_ceiling = false;
+                if (!ok) {
+                    std::fprintf(stderr, "[ncx] pinned RAM tier: slice %zu (%.0f MiB) failed after %.2f GiB (%s)\n",
+                                 slices.size(), sbytes / 1048576.0, total_pinned / 1073741824.0, cudaGetErrorString(alloc_rc));
+                    // Try one half-size slice to reclaim partial headroom below the OS ceiling, then stop cleanly.
+                    const uint64_t half_cap = sbytes / 2;
+                    std::vector<std::pair<int, uint64_t>> half_batch;
+                    uint64_t half_bytes = 0;
+                    for (const auto& entry : batch) {
+                        const uint64_t eb_al = ((uint64_t)pack.experts[(size_t)entry.first].bytes + 15ull) & ~15ull;
+                        if (half_bytes + eb_al > half_cap) break;
+                        half_batch.emplace_back(entry.first, half_bytes);
+                        half_bytes += eb_al;
+                    }
+                    if (!half_batch.empty() && half_bytes > 0 && half_bytes < sbytes) {
+                        ok = try_alloc_slice(half_bytes, sh, sd, alloc_rc);
+                        if (ok) {
+                            batch.swap(half_batch);
+                            sbytes = half_bytes;
+                        } else {
+                            std::fprintf(stderr, "[ncx] pinned RAM tier: half-size slice (%.0f MiB) also failed (%s); stopping cleanly\n",
+                                         half_bytes / 1048576.0, cudaGetErrorString(alloc_rc));
+                        }
+                    }
+                    hit_ceiling = true;
+                }
+                if (!ok) break;
+
+                slices.push_back(Tier::PinSlice{sh, sd, sbytes});
+                if (sd != nullptr) ++mapped_slices;
+                for (const auto& entry : batch) {
+                    jobs.push_back(PinJob{entry.first, sh + entry.second, sd ? (sd + entry.second) : nullptr});
+                }
+                total_pinned += sbytes;
+                if (hit_ceiling) break;
+            }
+
+            if (slices.empty()) {
                 std::fprintf(stderr, "[ncx] pinned RAM tier: unavailable; experts remain on pageable/PACK\n");
             } else {
                 std::atomic<bool> read_ok{true};
-                const int nth = 16;
+                const int nth = (int)std::min<size_t>(16, jobs.size());
                 std::vector<std::thread> th;
-                th.reserve(nth);
+                th.reserve((size_t)nth);
                 for (int t = 0; t < nth; ++t)
                     th.emplace_back([&, t]() {
-                        for (size_t i = (size_t)t; i < pinned.size(); i += nth) {
+                        for (size_t i = (size_t)t; i < jobs.size(); i += (size_t)nth) {
                             if (!read_ok.load(std::memory_order_relaxed)) break;
-                            const int g = pinned[i];
-                            const ncx::Expert& x = pack.experts[(size_t)g];
-                            if (!pack.pread_expert(x, pin + offsets[(size_t)g])) {
+                            const PinJob& j = jobs[i];
+                            const ncx::Expert& x = pack.experts[(size_t)j.g];
+                            if (!pack.pread_expert(x, j.h)) {
                                 read_ok.store(false, std::memory_order_relaxed);
                                 break;
                             }
@@ -3053,21 +3141,22 @@ void Engine::setup_experts() {
                     });
                 for (auto& x : th) x.join();
                 if (!read_ok.load()) {
-                    (void)cudaFreeHost(pin);
+                    for (auto& s : slices) {
+                        if (s.h) (void)cudaFreeHost(s.h);
+                    }
                     std::fprintf(stderr, "[ncx] pinned RAM tier: pack read failed; its experts remain on PACK/pageable\n");
                 } else {
-                    tier.h_pin = pin;
-                    tier.pin_off.swap(offsets);
-                    tier.pin_bytes = off;
-                    tier.d_pin_dev = nullptr;
-                    if (pin_mapped) {
-                        void* dptr = nullptr;
-                        if (cudaHostGetDevicePointer(&dptr, pin, 0) == cudaSuccess && dptr != nullptr) {
-                            tier.d_pin_dev = reinterpret_cast<uint8_t*>(dptr);
-                        } else {
-                            (void)cudaGetLastError();
-                        }
+                    tier.pin_slices.swap(slices);
+                    tier.pin_ptr.assign(total_experts, nullptr);
+                    tier.pin_dev.assign(total_experts, nullptr);
+                    for (const PinJob& j : jobs) {
+                        tier.pin_ptr[(size_t)j.g] = j.h;
+                        tier.pin_dev[(size_t)j.g] = j.d;
                     }
+                    tier.pin_bytes = total_pinned;
+                    std::fprintf(stderr, "[ncx] pinned RAM tier: %.2f GiB in %zu slice(s) (%.0f MiB target, %zu mapped)\n",
+                                 tier.pin_bytes / 1073741824.0, tier.pin_slices.size(),
+                                 slice_bytes / 1048576.0, mapped_slices);
                 }
             }
         }
@@ -3107,7 +3196,7 @@ void Engine::setup_experts() {
                     std::vector<int> pageable;
                     uint64_t off = 0;
                     for (int g : ram_order) {
-                        if (tier.pin_off[(size_t)g] >= 0) continue;  // no duplicate pinned/pageable homes
+                        if (tier.pin_ptr[(size_t)g] != nullptr) continue;  // no duplicate pinned/pageable homes
                         const uint32_t bytes = pack.experts[(size_t)g].bytes;
                         if (off + bytes > budget) break;
                         offsets[(size_t)g] = (int64_t)off;
@@ -3159,7 +3248,7 @@ void Engine::setup_experts() {
             const int NJ = 3;
             std::vector<int> pick;
             for (size_t i = order.size(); i-- > 0 && (int)pick.size() < 4 * NJ;)
-                if (tier.pin_off[(size_t)order[i]] >= 0 && pack.experts[(size_t)order[i]].bytes > 0) pick.push_back(order[i]);
+                if (tier.pin_ptr[(size_t)order[i]] != nullptr && pack.experts[(size_t)order[i]].bytes > 0) pick.push_back(order[i]);
             if ((int)pick.size() >= NJ) {
                 std::vector<float> zt((size_t)NJ * LAT), yt((size_t)NJ * LAT);
                 for (size_t i = 0; i < zt.size(); ++i) zt[i] = 0.01f * (float)((int)(i % 37) - 18);
@@ -3171,7 +3260,7 @@ void Engine::setup_experts() {
                     for (int k = 0; k < NJ; ++k) {
                         const int g = pick[(size_t)((rep * NJ + k) % (int)pick.size())];
                         ncx::NcxCpuExpertJob j;
-                        j.slab = tier.h_pin + tier.pin_off[(size_t)g];
+                        j.slab = tier.pin_ptr[(size_t)g];
                         j.w2off = h_tab_meta[(size_t)g].w2off;
                         j.c1 = h_tab_meta[(size_t)g].c1;
                         j.c2 = h_tab_meta[(size_t)g].c2;
@@ -3262,7 +3351,7 @@ void Engine::setup_experts() {
     // Zero-sync Tier-1 direct-mapped pinned RAM: when 100% of experts fit in VRAM hot slots + device-mapped pinned RAM,
     // populate a static d_exp table so decode/verify (T<=8) runs with ZERO host ev_ids syncs and unlocks hipGraph capture!
     tier.direct_pin = false;
-    if (acfg.direct_pin && !peer && cpu_threads <= 0 && tier.d_pin_dev != nullptr && !tier.pin_off.empty()) {
+    if (acfg.direct_pin && !peer && cpu_threads <= 0 && !tier.pin_slices.empty() && !tier.pin_dev.empty()) {
         size_t n_vram = 0, n_pin = 0, n_miss = 0;
         std::vector<ncx::ExpDesc> dp_tab = tab;
         for (size_t g = 0; g < total_experts; ++g) {
@@ -3270,8 +3359,8 @@ void Engine::setup_experts() {
             if (r >= 0 && r < tier.nhot) {
                 dp_tab[g].base = tier.d_pool + tier.slot_off[(size_t)r];
                 ++n_vram;
-            } else if (tier.pin_off[g] >= 0) {
-                dp_tab[g].base = tier.d_pin_dev + tier.pin_off[g];
+            } else if (tier.pin_dev[g] != nullptr) {
+                dp_tab[g].base = tier.pin_dev[g];
                 ++n_pin;
             } else {
                 ++n_miss;
@@ -3789,9 +3878,9 @@ void Engine::fetch_experts_batch(const int* gs, const int* slots, int count, cud
         const int g = gs[i], slot = slots[i];
         pp_note_stg_slot(slot);
         const ncx::Expert& x = pack.experts[(size_t)g];
-        if (tier.pin_off[(size_t)g] >= 0) {
+        if (tier.pin_ptr[(size_t)g] != nullptr) {
             dsts.push_back(tier.d_pool + tier.slot_off[(size_t)slot]);
-            srcs.push_back(tier.h_pin + tier.pin_off[(size_t)g]);
+            srcs.push_back(tier.pin_ptr[(size_t)g]);
             sizes.push_back(x.bytes);
             tier.fetch_bytes += x.bytes;
         } else {
@@ -4068,31 +4157,24 @@ __global__ void k_expert_h2d(uint4* dst, const uint4* src, uint32_t n) {
     }
 }
 
-void Engine::expert_h2d(int slot, const uint8_t* src, uint32_t bytes, cudaStream_t cs) {
+void Engine::expert_h2d(int slot, const uint8_t* src, uint32_t bytes, cudaStream_t cs, const uint8_t* d_src) {
     uint8_t* dst = tier.d_pool + tier.slot_off[(size_t)slot];
     if (kcopy && (bytes & 15u) == 0u) {
-        const uint8_t* hbase = nullptr;
-        const uint8_t** dbase = nullptr;
-        if (tier.h_pin && src >= tier.h_pin && src < tier.h_pin + tier.pin_bytes) {
-            hbase = tier.h_pin;
-            dbase = &d_pin_base;
-        } else if (tier.h_stage && src >= tier.h_stage && src < tier.h_stage + Tier::NSTAGE * tier.slot_bytes) {
-            hbase = tier.h_stage;
-            dbase = &d_stage_base;
-        }
-        if (hbase) {
-            if (!*dbase) {
+        const uint8_t* dev_ptr = d_src;
+        if (!dev_ptr && tier.h_stage && src >= tier.h_stage && src < tier.h_stage + Tier::NSTAGE * tier.slot_bytes) {
+            if (!d_stage_base) {
                 void* p = nullptr;
-                if (cudaHostGetDevicePointer(&p, (void*)hbase, 0) == cudaSuccess) *dbase = (const uint8_t*)p;
+                if (cudaHostGetDevicePointer(&p, (void*)tier.h_stage, 0) == cudaSuccess) d_stage_base = (const uint8_t*)p;
                 else (void)cudaGetLastError();
             }
-            if (*dbase) {
-                const uint32_t n = bytes >> 4;
-                const uint32_t blocks = (n + 1023u) / 1024u;
-                k_expert_h2d<<<blocks, 256, 0, cs>>>((uint4*)dst, (const uint4*)(*dbase + (size_t)(src - hbase)), n);
-                CK(cudaGetLastError());
-                return;
-            }
+            if (d_stage_base) dev_ptr = d_stage_base + (size_t)(src - tier.h_stage);
+        }
+        if (dev_ptr && (reinterpret_cast<uintptr_t>(dev_ptr) & 15u) == 0u) {
+            const uint32_t n = bytes >> 4;
+            const uint32_t blocks = (n + 1023u) / 1024u;
+            k_expert_h2d<<<blocks, 256, 0, cs>>>((uint4*)dst, (const uint4*)dev_ptr, n);
+            CK(cudaGetLastError());
+            return;
         }
     }
     CK(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, cs));
@@ -4105,8 +4187,9 @@ void Engine::fetch_expert(int g, int slot, cudaStream_t cs) {
     const TierHome home = source_home(g);
     if (home == HOME_PINNED) {
         // Pinned homes keep the original direct asynchronous H2D path.
-        const uint8_t* src = tier.h_pin + tier.pin_off[(size_t)g];
-        expert_h2d(slot, src, x.bytes, cs);
+        const uint8_t* src = tier.pin_ptr[(size_t)g];
+        const uint8_t* d_src = tier.pin_dev[(size_t)g];
+        expert_h2d(slot, src, x.bytes, cs, d_src);
         tier.fetch_bytes += x.bytes;
         return;
     }
@@ -4593,7 +4676,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
             const int g = base_g + e;
             const ncx::Expert& x = pack.experts[(size_t)g];
             const TierHome home = source_home(g);
-            const uint8_t* slab = home == HOME_PINNED ? tier.h_pin + tier.pin_off[(size_t)g]
+            const uint8_t* slab = home == HOME_PINNED ? tier.pin_ptr[(size_t)g]
                                   : home == HOME_PAGEABLE ? tier.h_pageable.data() + tier.pageable_off[(size_t)g]
                                                           : pack.map + x.off;
             if (home == HOME_PACK) {
