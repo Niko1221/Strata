@@ -6,7 +6,10 @@ target_include_directories(strata_hy4_flash_own PUBLIC ${CMAKE_CURRENT_SOURCE_DI
 target_compile_options(strata_hy4_flash_own PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>)
 target_link_libraries(strata_hy4_flash_own PUBLIC CUDA::cudart CUDA::cublas)
 if(NOT STRATA_ENABLE_HIP AND NOT STRATA_HIP_GFX906)
+  target_link_libraries(strata_hy4_flash_own PUBLIC CUDA::cublasLt)
   target_sources(strata_hy4_flash_own PRIVATE
+      src/hy4flash_gguf/layer_major_8k_pipe.cu
+      src/hy4flash_gguf/pgemm/selective_dense_pp.cu
       src/hy4flash_gguf/pgemm/fused_moe_v2.cu
       src/hy4flash_gguf/pgemm/dense_bf16_w8a8.cu
       src/hy4flash_gguf/pgemm/pgemm_tc_legacy.cu

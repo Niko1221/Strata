@@ -1892,7 +1892,9 @@ public:
 
     bool init(std::size_t max_layer_bytes) {
         release();
-        const std::size_t alloc_sz = static_cast<std::size_t>(ssd_align_up(max_layer_bytes + 4 * kSsdPlaneSlack));
+        // start_layer places kSsdPlaneSlack before/between/after all 3 aligned planes + trailing guard (5*slack + 3*4K align).
+        const std::size_t alloc_sz = static_cast<std::size_t>(
+            ssd_align_up(max_layer_bytes + 6 * kSsdPlaneSlack + 16384u));
         for (int s = 0; s < 2; ++s) {
             bufs_[s].data = ssd_alloc_aligned(alloc_sz);
             if (!bufs_[s].data) { release(); return false; }

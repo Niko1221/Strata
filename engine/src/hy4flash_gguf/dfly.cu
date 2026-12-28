@@ -1785,6 +1785,11 @@ DflyResult DflyDrafter::propose(int32_t anchor, int a, const DflyContext& ctx, i
     const int w = k + 1;
     if (a != m.cache->len) return refuse("a = " + std::to_string(a) + " but cache.len = " + std::to_string(m.cache->len));
     if (a < 1 || a + w > m.max_tokens) return refuse("the block [a, a+w) does not fit the KV reservation");
+    if (m.cache->elastic) {
+        std::string merr;
+        if (!kv_cache_ensure_mapped(*m.cache, a + w, merr))
+            return refuse("elastic KV grow failed: " + merr);
+    }
     if (ctx.owner == nullptr || !ctx.owner->valid || ctx.owner->generation != ctx.generation)
         return refuse("the context's capture is no longer valid");
     if (ctx.source_pos != a - 1)

@@ -7,6 +7,7 @@
 #include "strata/hy4flash_gguf/ada_fp8_prefill.hpp"
 #include "strata/hy4flash_gguf/pascal_dp4a_moe.hpp"
 #include "strata/hy4flash_gguf/pascal_sm60_hfma2.hpp"
+#include "strata/hy4flash_gguf/selective_dense_pp.hpp"
 #endif
 
 #include "strata/hy4flash_gguf/own_decode.hpp"
@@ -39,9 +40,14 @@
 namespace MMQ = strata::hy4_flash::pgemm;
 
 namespace strata::hy4_flash {
-namespace { thread_local bool decode_equivalent = false; }
+namespace {
+thread_local bool decode_equivalent = false;
+thread_local int g_current_layer = -1;
+}
 bool mat_decode_equivalent() { return decode_equivalent; }
 void mat_set_decode_equivalent(bool enabled) { decode_equivalent = enabled; }
+void mat_set_current_layer(int layer_idx) noexcept { g_current_layer = layer_idx; }
+int mat_current_layer() noexcept { return g_current_layer; }
 namespace {
 
 constexpr int kBlock = 256;
@@ -73,6 +79,9 @@ struct MatCtx {
     // Keep device workspaces when switching compute streams.
     std::unique_ptr<strata::hy4_flash::pgemm::DenseGemm> gemm;
     std::unique_ptr<strata::hy4_flash::pgemm::DenseBf16W8A8> fast_dense;
+#if !defined(__HIPCC__)
+    std::unique_ptr<strata::hy4_flash::selective_dense_pp::SelectiveDensePrefill> selective_pp;
+#endif
     bool strict_router = false;
     void* cublas = nullptr;            ///< our own handle for the router's SGEMM (Gemm keeps its own private)
     void* stream = nullptr;
@@ -142,6 +151,7 @@ struct MatCtx {
         }
         ada_fp8_cache.clear();
         if (pb_act_sc != nullptr) cudaFree(pb_act_sc);
+        selective_pp.reset();
 #endif
         fast_dense.reset();
         gemm.reset();
@@ -198,6 +208,18 @@ bool pb_dense_q8_tc_on() {
 bool ada_fp8_dense_on() {
     static const bool v = [] {
         const char* e = std::getenv("STRATA_HY4_FLASH_ADA_FP8_DENSE");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    return v;
+}
+
+bool selective_dense_pp_on() {
+    static const bool v = [] {
+        // Rule-2 Quality Gate (measured on PRO 6000 sm_120a & RTX 5090 sm_120):
+        // MXFP8/INT8 selective dense prefill saves ~1% wall time (-29..-40 ms at 8K) but increases
+        // Golden-36 KLD to 0.0266-0.0604 (5.3x-12.1x above the 0.005 quality ceiling, 31-34/36 top-1).
+        // Keep strictly opt-in via STRATA_HY4_FLASH_SELECTIVE_DENSE_PP=1 (default OFF -> 0.0000 KLD).
+        const char* e = std::getenv("STRATA_HY4_FLASH_SELECTIVE_DENSE_PP");
         return e != nullptr && std::atoi(e) != 0;
     }();
     return v;
@@ -373,6 +395,22 @@ bool build_gemm(MatCtx* mc, void* stream, std::string& err) {
                           mc->workspace, mc->ws_bytes, ferr)) {
         mc->fast_dense = std::move(fd);
     }
+#if !defined(__HIPCC__)
+    {
+        std::string serr;
+        auto sp = std::make_unique<strata::hy4_flash::selective_dense_pp::SelectiveDensePrefill>();
+        if (sp->init_external(stream, mc->wscratch, (std::size_t) mc->wscratch_elems * sizeof(std::uint16_t),
+                              mc->workspace, mc->ws_bytes, serr)) {
+            // On surplus-VRAM Blackwell GPUs (>= 48 GiB, e.g. PRO 6000 96G), allow bounded MXFP8 weight cache
+            // (<= 2.5 GiB, strictly keeping >= 8 GiB free VRAM) so multi-chunk 8K/64K/128K prompts pack weights ONCE!
+            const auto prof = selective_dense_pp::query_device_profile(mc->device);
+            if (!prof.integrated && prof.cc == 120 && prof.vram_gib >= 48.0) {
+                sp->set_weight_cache_budget(2560ull << 20, 8ull << 30);
+            }
+            mc->selective_pp = std::move(sp);
+        }
+    }
+#endif
     mc->gemm_deferred = false;
     return true;
 }
@@ -408,6 +446,11 @@ MatCtx* mat_ctx(int chunk_max, std::int64_t widest_row, std::int64_t weight_elem
         if (mc->fast_dense && !mc->fast_dense->set_stream(stream)) {
             mc->fast_dense.reset();
         }
+#if !defined(__HIPCC__)
+        if (mc->selective_pp && !mc->selective_pp->set_stream(stream)) {
+            mc->selective_pp.reset();
+        }
+#endif
         mc->stream = stream;
         mc->f16_used = 0;
         mc->act_cached = 0;
@@ -490,7 +533,20 @@ void mat_pass_begin(MatCtx* mc) {
         mc->q8_used = 0;
         mc->q8_cached = 0;
         mc->act_cached = 0;
+#if !defined(__HIPCC__)
+        if (mc->selective_pp) mc->selective_pp->begin_pass();
+#endif
     }
+}
+
+void* mat_cublas_handle(MatCtx* mc, void* stream) {
+#if !defined(__HIPCC__)
+    if (!ensure_mat_cublas(mc, stream)) return nullptr;
+    return mc->cublas;
+#else
+    (void) mc; (void) stream;
+    return nullptr;
+#endif
 }
 
 int gemm_t() {
@@ -875,6 +931,51 @@ static bool dense_bf16_fp16_sm60(MatCtx* mc, const void* w, const float* x, floa
 }
 #endif
 
+#if !defined(__HIPCC__)
+static bool try_selective_dense_pp(MatCtx* mc, int ggml_type, const void* w, const float* x, float* y,
+                                   std::int64_t n_in, std::int64_t n_out, int T, std::uint64_t stamp,
+                                   void* stream, unsigned site) {
+    if (!selective_dense_pp_on() || mc == nullptr || x == nullptr || w == nullptr || y == nullptr) return false;
+    if (T < selective_dense_pp::kMinSelectiveM) return false;
+    const int layer = mat_current_layer();
+    if (layer < selective_dense_pp::kMinSelectiveLayer || layer > selective_dense_pp::kMaxSelectiveLayer) return false;
+    selective_dense_pp::DenseProjQuery q{};
+    q.kind = selective_dense_pp::proj_kind_from_mat_site(site, layer);
+    q.layer_idx = layer;
+    q.M = T;
+    q.N = static_cast<int>(n_out);
+    q.K = static_cast<int>(n_in);
+    q.weight_type = ggml_type;
+    if (!selective_dense_pp::is_eligible_for_fast_pp(q)) return false;
+    if (!ensure_fast_dense(mc, stream) || mc->selective_pp == nullptr) return false;
+    if (!mc->selective_pp->can_run(q)) return false;
+
+    // Carve optional activation scratch from mc->f16 arena so sibling projections (ShexpGate/Up, AttnGate)
+    // reuse the exact same quantized activation image with 0 B extra persistent VRAM!
+    void* act_sc = nullptr;
+    std::size_t act_sc_b = 0;
+    if (mc->f16 != nullptr) {
+        const auto prof = selective_dense_pp::query_device_profile(mc->device);
+        selective_dense_pp::ActFormat fmt = selective_dense_pp::ActFormat::None;
+        if (prof.default_path == selective_dense_pp::ArchFastPath::BlackwellSm120Mxfp8)
+            fmt = prof.cublaslt_mxfp8_available ? selective_dense_pp::ActFormat::Mxfp8Swizzled
+                                                : selective_dense_pp::ActFormat::Mxfp8Linear;
+        else if (prof.default_path == selective_dense_pp::ArchFastPath::AdaSm89Block32Fp8)
+            fmt = selective_dense_pp::ActFormat::Fp8Block32;
+        else if (prof.default_path == selective_dense_pp::ArchFastPath::AmpereSm86Block32Int8)
+            fmt = selective_dense_pp::ActFormat::Q8_1Block32;
+        const std::size_t need_b = selective_dense_pp::act_quant_bytes(fmt, T, static_cast<int>(n_in));
+        const std::size_t need_u16 = align128_u16((need_b + 1u) / 2u);
+        if (need_b > 0 && mc->f16_used + need_u16 <= mc->f16_elems) {
+            act_sc = static_cast<void*>(mc->f16 + mc->f16_used);
+            act_sc_b = need_u16 * sizeof(std::uint16_t);
+            mc->f16_used += need_u16;
+        }
+    }
+    return mc->selective_pp->gemm(q, x, w, y, act_sc, act_sc_b, stamp);
+}
+#endif
+
 void mat_apply(const MatIn& x, int ggml_type, const void* w, float* y, std::int64_t n_in,
                std::int64_t n_out, int T, void* stream, unsigned site) {
     if (decode_equivalent && T>1 && T<=8 && ggml_type!=30 && ggml_type!=0) {
@@ -906,6 +1007,8 @@ void mat_apply(const MatIn& x, int ggml_type, const void* w, float* y, std::int6
         if (!x.f32) throw std::invalid_argument("BF16 projection needs its F32 activation");
         if (gemm_ok) {
 #if !defined(__HIPCC__)
+            // ARCH-19b: Selective Non-Sensitive Dense Prefill (layers 1..41 allowlist, M>=128, 0 B extra VRAM).
+            if (try_selective_dense_pp(x.mc, ggml_type, w, x.f32, y, n_in, n_out, T, x.stamp, stream, site)) return;
             // 46-4: Ada sm_89 pre-packed FP8 E4M3 dense prefill (opt-in / KLD-gated; strictly cc == 89).
             if (try_ada_fp8_dense(x.mc, ggml_type, w, x.f32, y, n_in, n_out, T, stream)) return;
 #endif
@@ -960,6 +1063,11 @@ void mat_apply(const MatIn& x, int ggml_type, const void* w, float* y, std::int6
         return;
     }
 #if !defined(__HIPCC__)
+    // ARCH-19b: Selective Non-Sensitive Dense Prefill for Q8_0 / F16 / Q8_0_Packed (layers 1..41, M>=128, #10804-safe!).
+    if ((ggml_type == own::kTypeQ8_0 || ggml_type == 1 || ggml_type == 108) && x.f32 != nullptr &&
+        try_selective_dense_pp(x.mc, ggml_type, w, x.f32, y, n_in, n_out, T, x.stamp, stream, site)) {
+        return;
+    }
     // 46-4: Ada sm_89 pre-packed FP8 E4M3 dense prefill for Q8_0 weights (strictly cc == 89, KLD-gated).
     if (ggml_type == own::kTypeQ8_0 && x.f32 != nullptr &&
         try_ada_fp8_dense(x.mc, ggml_type, w, x.f32, y, n_in, n_out, T, stream)) {

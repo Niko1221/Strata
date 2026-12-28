@@ -825,7 +825,7 @@ struct LayerMajor8kPipe::Impl {
             (void) cudaEventRecord(h2d_t0[ring], copy_stream);
         }
 
-        // Coalesce contiguous host runs per plane into minimal PCIe DMA transfers!
+        // Coalesce contiguous (1D) or constant-stride layer-major (2D) host runs per plane into minimal PCIe DMA transfers!
         std::size_t copied_bytes = 0u;
         for (int r = 0; r < kNumWeightPlanes; ++r) {
             const std::size_t pb = desc.per_bytes[r];
@@ -845,6 +845,28 @@ struct LayerMajor8kPipe::Impl {
                     else break;
                 }
                 void* dst = d_ring_vram[ring] + off[r] + static_cast<std::size_t>(j) * pb;
+                if (run == 1 && !copy_fn && j + 1 < cnt) {
+                    const int e1 = cold_ids[static_cast<std::size_t>(beg + j + 1)];
+                    const auto* src1 = static_cast<const std::uint8_t*>(hplane[e1]);
+                    const std::ptrdiff_t spitch = (src1 != nullptr) ? (src1 - src0) : 0;
+                    if (spitch > static_cast<std::ptrdiff_t>(pb)) {
+                        int run2d = 2;
+                        while (j + run2d < cnt) {
+                            const int en = cold_ids[static_cast<std::size_t>(beg + j + run2d)];
+                            const auto* srcn = static_cast<const std::uint8_t*>(hplane[en]);
+                            if (srcn == src0 + static_cast<std::ptrdiff_t>(run2d) * spitch) ++run2d;
+                            else break;
+                        }
+                        if (cudaMemcpy2DAsync(dst, pb, src0, static_cast<std::size_t>(spitch),
+                                              pb, static_cast<std::size_t>(run2d),
+                                              cudaMemcpyHostToDevice, copy_stream) != cudaSuccess) {
+                            return false;
+                        }
+                        copied_bytes += static_cast<std::size_t>(run2d) * pb;
+                        j += run2d;
+                        continue;
+                    }
+                }
                 const std::size_t rb = static_cast<std::size_t>(run) * pb;
                 if (copy_fn) {
                     if (!copy_fn(dst, src0, rb, copy_stream)) return false;
@@ -1116,10 +1138,14 @@ bool LayerMajor8kPipe::execute_layer_moe(const LayerExpertDesc& cur_layer,
     }
 
     int pass_idx = 0;
+    // When all cold experts fit in a single slab (num_slabs == 1), merge the in-place TierPool resident
+    // experts directly into Slab 0's per-expert pointer table so fused_moe_v2 runs ONCE for all 512 experts
+    // (halving MoE activation quantize/sort/launch overhead with 0 B extra D2D and 0 B extra H2D!).
+    const bool merge_res_with_slab0 = (num_slabs == 1 && n_res > 0);
 
     // Pass 2.0: In-place TierPool resident experts (0 bytes copied!) across ALL S sub-batches.
     // Runs on compute_stream IMMEDIATELY while Cold Slab 0/1 finishes any remaining PCIe bytes!
-    if (n_res > 0) {
+    if (n_res > 0 && !merge_res_with_slab0) {
         std::fill(m.h_mask.begin(), m.h_mask.begin() + E, -1);
         for (int e : m.tmp_res_ids) {
             m.h_gate[static_cast<std::size_t>(e)] = cur_layer.tier_planes[0][e];
@@ -1226,6 +1252,16 @@ bool LayerMajor8kPipe::execute_layer_moe(const LayerExpertDesc& cur_layer,
         if (admit_fn && sm.n_experts > 0) {
             admit_fn(cur_layer.layer_id, sm.expert_ids.data(), sm.n_experts,
                      m.h_gate.data(), m.h_up.data(), m.h_down.data(), m.compute_stream);
+        }
+
+        if (merge_res_with_slab0 && s == 0) {
+            for (int e : m.tmp_res_ids) {
+                m.h_gate[static_cast<std::size_t>(e)] = cur_layer.tier_planes[0][e];
+                m.h_up[static_cast<std::size_t>(e)]   = cur_layer.tier_planes[1][e];
+                m.h_down[static_cast<std::size_t>(e)] = cur_layer.tier_planes[2][e];
+                m.h_mask[static_cast<std::size_t>(e)] = e;
+                ++active_in_slab;
+            }
         }
 
         // Execute ALL S sub-batches against this SAME VRAM-resident cold slab (1x PCIe transfer for all 8K tokens!).

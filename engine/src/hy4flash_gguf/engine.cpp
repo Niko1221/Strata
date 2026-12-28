@@ -30,6 +30,8 @@
 #include "strata/hy4flash_gguf/pascal_dp4a_moe.hpp"
 #include "strata/hy4flash_gguf/pascal_sm61_decode_mla.hpp"
 #include "strata/hy4flash_gguf/pascal_sm60_hfma2.hpp"
+#include "strata/hy4flash_gguf/layer_major_8k_pipe.hpp"
+#include "strata/hy4flash_gguf/selective_dense_pp.hpp"
 #endif
 #include "strata/hy4flash_gguf/sampler.hpp"
 #include "strata/core/conversation_memory.hpp"
@@ -693,6 +695,27 @@ int run_dfly_cli(const char* path, const Geometry& g, const char* pack, const st
                 (unsigned long long) sp1d.mla_partial_launches,
                 (unsigned long long) sp0.gemm_launches, (unsigned long long) sp0.fp16_cublas_launches,
                 (unsigned long long) sp0.mmvq_launches, (unsigned long long) sp0.mla_partial_launches);
+            const auto l8s = lm8k::layer_major_8k_stats();
+            const auto sds = selective_dense_pp::stats();
+            std::fprintf(stderr,
+                "HY4_FLASH_PP_TURBO_DISPATCH lm8k_pipes=%llu lm8k_layers=%llu lm8k_toks=%llu "
+                "lm8k_res=%llu lm8k_cold=%llu lm8k_slabs=%llu lm8k_ov=%llu lm8k_xlpf=%llu lm8k_sbreuse=%llu "
+                "lm8k_h2d_mib=%llu lm8k_saved_h2d_mib=%llu lm8k_avoided_d2d_mib=%llu "
+                "sel_fast=%llu sel_exact=%llu sel_sm120_lt=%llu sel_sm120_nat=%llu sel_sm89_fp8=%llu "
+                "sel_sm86_i8=%llu sel_sm86_w8blk=%llu sel_gb10_blk=%llu sel_act_q=%llu sel_act_reuse=%llu "
+                "unabsorbed_swa=%llu\n",
+                (unsigned long long) l8s.pipes_initialized, (unsigned long long) l8s.layers_executed,
+                (unsigned long long) l8s.tokens_processed, (unsigned long long) l8s.resident_experts_bound,
+                (unsigned long long) l8s.cold_experts_streamed, (unsigned long long) l8s.cold_slabs_launched,
+                (unsigned long long) l8s.attn_overlapped_slabs, (unsigned long long) l8s.cross_layer_prefetches,
+                (unsigned long long) l8s.subbatch_reuses, (unsigned long long) (l8s.bytes_h2d_actual >> 20),
+                (unsigned long long) (l8s.bytes_h2d_saved_1pass >> 20), (unsigned long long) (l8s.bytes_d2d_avoided >> 20),
+                (unsigned long long) sds.classified_fast_calls, (unsigned long long) sds.classified_exact_calls,
+                (unsigned long long) sds.sm120_mxfp8_lt_calls, (unsigned long long) sds.sm120_mxfp8_native_calls,
+                (unsigned long long) sds.sm89_fp8_calls, (unsigned long long) sds.sm86_block32_i8_calls,
+                (unsigned long long) sds.sm86_w8a8_blocked, (unsigned long long) sds.gb10_blocked,
+                (unsigned long long) sds.act_quant_calls, (unsigned long long) sds.act_quant_reused,
+                (unsigned long long) sds.unabsorbed_swa_calls);
 #endif
         }
         if (!fo.expert_stats_out_path.empty()) {
@@ -3237,6 +3260,27 @@ int run_impl(int argc, char** argv) {
                 (unsigned long long) sp1d.mla_partial_launches,
                 (unsigned long long) sp0.gemm_launches, (unsigned long long) sp0.fp16_cublas_launches,
                 (unsigned long long) sp0.mmvq_launches, (unsigned long long) sp0.mla_partial_launches);
+            const auto l8s = lm8k::layer_major_8k_stats();
+            const auto sds = selective_dense_pp::stats();
+            std::fprintf(stderr,
+                "HY4_FLASH_PP_TURBO_DISPATCH lm8k_pipes=%llu lm8k_layers=%llu lm8k_toks=%llu "
+                "lm8k_res=%llu lm8k_cold=%llu lm8k_slabs=%llu lm8k_ov=%llu lm8k_xlpf=%llu lm8k_sbreuse=%llu "
+                "lm8k_h2d_mib=%llu lm8k_saved_h2d_mib=%llu lm8k_avoided_d2d_mib=%llu "
+                "sel_fast=%llu sel_exact=%llu sel_sm120_lt=%llu sel_sm120_nat=%llu sel_sm89_fp8=%llu "
+                "sel_sm86_i8=%llu sel_sm86_w8blk=%llu sel_gb10_blk=%llu sel_act_q=%llu sel_act_reuse=%llu "
+                "unabsorbed_swa=%llu\n",
+                (unsigned long long) l8s.pipes_initialized, (unsigned long long) l8s.layers_executed,
+                (unsigned long long) l8s.tokens_processed, (unsigned long long) l8s.resident_experts_bound,
+                (unsigned long long) l8s.cold_experts_streamed, (unsigned long long) l8s.cold_slabs_launched,
+                (unsigned long long) l8s.attn_overlapped_slabs, (unsigned long long) l8s.cross_layer_prefetches,
+                (unsigned long long) l8s.subbatch_reuses, (unsigned long long) (l8s.bytes_h2d_actual >> 20),
+                (unsigned long long) (l8s.bytes_h2d_saved_1pass >> 20), (unsigned long long) (l8s.bytes_d2d_avoided >> 20),
+                (unsigned long long) sds.classified_fast_calls, (unsigned long long) sds.classified_exact_calls,
+                (unsigned long long) sds.sm120_mxfp8_lt_calls, (unsigned long long) sds.sm120_mxfp8_native_calls,
+                (unsigned long long) sds.sm89_fp8_calls, (unsigned long long) sds.sm86_block32_i8_calls,
+                (unsigned long long) sds.sm86_w8a8_blocked, (unsigned long long) sds.gb10_blocked,
+                (unsigned long long) sds.act_quant_calls, (unsigned long long) sds.act_quant_reused,
+                (unsigned long long) sds.unabsorbed_swa_calls);
 #endif
         }
         if (!fo.expert_stats_out_path.empty()) {
