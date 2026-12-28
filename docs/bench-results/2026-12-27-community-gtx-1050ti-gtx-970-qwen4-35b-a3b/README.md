@@ -18,12 +18,18 @@ both are worth knowing before anyone else tries a Maxwell + Pascal pair:
    warm, 0.7% of the routed experts read remotely). Peer mode pays differently: the primary waits for the peer's result rows through
    host memory once per layer window, which is the whole -10% in decode.
 
-Headline, the configuration in `run-config.json` in this folder (a layer split; **43.0% of the 10,240 expert pairs resident across two
-4 GB cards**): **cold prefill 128.2 tok/s, decode 19.32 tok/s cold and 22.32 tok/s warm** on a 1415-token prompt, both cards at
+Headline, the configuration in `run-config-2026-12-27.json` in this folder (a layer split; **43.0% of the 10,240 expert pairs resident
+across two 4 GB cards**): **cold prefill 128.2 tok/s, decode 19.32 tok/s cold and 22.32 tok/s warm** on a 1415-token prompt, both cards at
 99-100% device utilisation while decoding (2478 expert slots on the 1050 Ti and 1924 on the 970; 3875 MiB and 3713 MiB held). The same
 box on the plain single-card configuration measured 142.5 / 15.60 / 17.63, the storage-only tier 176.4 / 18.06 / 20.02, and llama.cpp
 (the previous best here) 137 / 13.7. If your workload is prompt-heavy rather than chat-shaped, take the peer row instead: **183.2
 prefill** with the same setup.
+
+A second pass, below, measured the two settings that table held fixed: the size of the chunk the prompt is cut into, and the layer split.
+Both were set badly on this box. The box now serves `run-config.json`, which differs from the configuration above by two flags,
+`--prefill 1024 --layer-split 24`. Re-measured in the second pass's own harness with the same prompts, against the settings above, the
+chunk is worth **+33% prefill and -25% time to first token** and the split **+17% prefill and +7-10% warm decode**. Nothing else about
+the box, the model or the build changed.
 
 ## Hardware and software
 
@@ -55,7 +61,7 @@ prefill** with the same setup.
   ```
 
   The binary carries 62 sm_52 and 62 sm_61 cubins (`cuobjdump --list-elf strata`), 264,888,912 bytes.
-- Server: `terminal/serve/server.py --engine strata --config run-config.json --host 0.0.0.0 --port 8001`, Python 3.13 with
+- Server: `terminal/serve/server.py --engine strata --config run-config-2026-12-27.json --host 0.0.0.0 --port 8001`, Python 3.13 with
   `terminal/requirements.txt` plus `python3-tqdm python3-pil python3-psutil python3-zstandard`.
 - Everything else on the box was idle during the runs; the model files and the n-gram table are on a SATA SSD, and Linux keeps about
   9.4 GiB of the expert arena pinned in RAM (`expert arena: cudaHostRegister PORTABLE ok`, `loaded 9.39 GiB at 0.49 GiB/s`).
@@ -133,7 +139,8 @@ all (`program/generate.cpp:3844`).
   `--native SHARD1`, `--prefill CHUNK` and `--spec T` with `T >= 2` (`program/generate.cpp:6996-7002`). Peer mode and the remote tiers
   need `--expert-profile` plus `--expert-cache`. `--expert-cache auto` sizes the primary tier **after** the second card's tier is
   placed, which is what makes the two-card configuration below fit at all.
-- Served configuration (`run-config.json`), the best decode measured here. The two-card part is written with the front end's own keys -
+- Configuration served on 2026-12-27 (`run-config-2026-12-27.json`), the best decode measured in that pass. The two-card part is
+  written with the front end's own keys -
   `"gpu": [0, 1]` and `"layer_split": "20"` - rather than as engine arguments: that is what makes the front end pass `--layer-split`
   itself and set the device order (`terminal/serve/server.py:4851-4852`, `:5232-5234`), and it is also what makes the Monitor sample
   both cards, because `svc.gpu_indices = gpu_list(cfg)` covers a layer split (`terminal/serve/server.py:12550`, issue #112). The engine
@@ -203,7 +210,7 @@ explains the decode numbers.
 
 Warm decode reproduced to 0.1% (22.11 vs 22.13) and 1.2% (19.78 vs 20.02). Cold decode moves with prefill, because the cold path pays
 the prompt path too. The layer split wins decode by 2.3 tok/s and loses 27% of cold prefill (128.2 vs 176.4, i.e. 11.0 s vs 8.0 s
-TTFT on 1415 tokens); on this box I would rather have the decode, and `run-config.json` is the layer split. If your prompts are long
+TTFT on 1415 tokens); on this box I would rather have the decode, and `run-config-2026-12-27.json` is the layer split. If your prompts are long
 and the replies short, serve the storage-tier row instead - it is one flag set apart.
 
 ### Reading the table
@@ -278,7 +285,7 @@ row with the per-card PCIe generation and width.
 
 ### The served path through `serve/server.py`
 
-The configuration above is what this box serves now on :8001. Through the HTTP front end: `31*8` answers `248`; a 3451-token prompt
+The configuration above is what this box served on :8001 on 2026-12-27; it changed the next day (see [the second pass](#second-pass-2026-12-28-the-prompt-chunk-and-the-layer-split)). Through the HTTP front end: `31*8` answers `248`; a 3451-token prompt
 from an empty prompt cache took 28.6 s for 64 tokens (~128 tok/s prefill, matching the direct measurement) and the same turn again
 returned `cached_tokens: 3447` with **20.6 tok/s decode** and `decode expert cache hit rate: 91.0% (27958 hits / 30734 lookups); 626
 more read by the GPU over PCIe or from another GPU (2.0% of all 31360 routed)`; `nvidia-smi` during that request showed both cards at
@@ -290,6 +297,186 @@ the device order (see above) and
 strips a stale `--vram-reserve` to `--vram-reserve-mib`; it otherwise passes the arguments through unchanged. It prints
 `[strata] Drafting: MTP` for this architecture without passing `--mtp`, which is correct - there is no draft dir in the arguments - but
 worth knowing, since MTP does not fit here (below).
+
+## Second pass (2026-12-28): the prompt chunk and the layer split
+
+I came back to the served configuration to vary two things the table above held fixed: the size of the chunk the prompt is cut into
+(`--prefill`) and the layer split itself. Both were set badly on this box, and each is worth double digits. What the box serves now is
+two flags different from the configuration above: `--prefill 1024 --layer-split 24`.
+
+### Method, and why these numbers are not comparable to the table above
+
+Different prompt shape, different repetition count, different statistics. Three prompts - **27 tokens, 55 tokens, and a 2916-token
+prompt** (the same fill-the-context-with-the-model's-own-prose shape, longer), each repeated three times per engine start, and **two
+independent engine starts per arm**, arms alternating between starts. Repetition 0 of a start is the cold one (empty prompt cache); the
+figures called *warm* are the median of the two later repetitions of that same start - the prompt-cache replays - and prefill is the
+median of those two warm 2916-token repetitions. A table cell with two numbers is one per engine start; a single number is the median of
+that arm's two starts. Every repetition of every start is published in `measurements.json` under the groups named `2p-…`, so each cell can
+be recomputed. Same binary as above (`build-q4-fat/strata`: main `464a7bde8` plus the sm_52 header fix from #12033), same box, same model
+files.
+
+Prefill is read only from the 2916-token prompt. For the 27- and 55-token prompts the engine's `prompt N tok/s` line is first-token
+latency divided through a tiny prompt: 27-37 tok/s, and it tracks how fast the arm answers, not how fast it prefills. It is not a
+prefill number and it is not tabulated as one.
+
+**Noise floor.** The configuration I serve now was measured again as the control of three separate batches, **six engine starts in all**:
+long-prompt prefill spans 219.7-221.3 tok/s (0.73 %), warm short-prompt decode 20.95-21.12 (0.81 %), warm arithmetic 22.27-22.45
+(0.81 %), warm long-prompt decode 18.49-18.70 (1.14 %), cold time to first token 13.18-13.27 s (0.68 %). During a run the cards peak at
+49-58 °C and `swap` stays under 130 MB, so nothing there is throttling or paging. The bar I used: **+3 % warm decode or +2 % prefill,
+reproduced in every start**. Anything smaller than that I call a null, and two starts is the minimum I report a configuration on; the two
+changes I did accept are +33 % and +17 % prefill and +6.6 % / +10 % decode, which is a different order of magnitude than the spread
+above.
+
+### The chunk the prompt is cut into: `--prefill 512` was 33 % off
+
+The engine's own chunk header states a threshold
+([`engine/include/strata/core/nv_chunk.hpp`](../../../engine/include/strata/core/nv_chunk.hpp)): *"every chunk of 1,024 tokens or more
+streams all the experts the card does not hold"* - and a run prints its value (`prefill_cap=…, stream_all_min=1024`). `--prefill 512`, which is what the low-VRAM
+rules advise for a card this small, sits **below that threshold**, so on this box the served configuration never took the batched
+expert-streaming path at all. Same configuration, only the chunk changed, two engine starts each:
+
+| chunk (`--layer-split 20`) | prefill tok/s @ 2916 tok (start 0 / 1) | cold TTFT | warm decode short / arith / long (start 0, then start 1) |
+| --- | ---: | ---: | --- |
+| 512 (served on 2026-12-27) | 141.05 / 141.8 | 20.68 / 20.52 s | 19.96 / 20.63 / 17.76, 19.89 / 20.55 / 17.57 |
+| **1024** | **188.45 / 189.05 (+33.6% / +33.3%)** | **15.46 / 15.41 s (-25.2% / -24.9%)** | 19.67 / 20.39 / 18.46, 19.67 / 20.17 / 18.37 |
+
+Short-prompt and arithmetic decode move by -1.1 % to -1.8 %, which is inside the noise floor above; long-prompt decode goes up 3.9 % and
+4.6 %. Prefill is up a third and the two starts agree to 0.3 %.
+
+A bigger chunk is not free, and the optimum is not at the top. On the split I serve (24), one batch, the three chunk sizes measured
+side by side, two engine starts each (each cell the median of that arm's two starts, as above):
+
+| chunk (`--layer-split 24`) | prefill tok/s @ 2916 tok | cold TTFT | warm decode short / arith / long |
+| --- | ---: | ---: | --- |
+| **1024** (serving now) | 220.6 | 13.22 s | 21.01 / 22.35 / 18.64 |
+| 2048 | 180.8 (-18.0%) | 16.13 s (+22%) | 21.22 / 21.94 / **19.45 (+4.3%)** |
+| 4096 | 164.6 (-25.4%) | 17.72 s (+34%) | 21.10 / 21.79 / **19.38 (+4.0%)** |
+
+The same configuration measured in the two other batches gave prefill 219.8 / 220.95 and 221.2 / 220.4 in those starts, so the 1024 row
+above is the middle of three batches, not the best of them.
+
+The chunk has an optimum in the middle, and on this pair it sits exactly at `stream_all_min`: 512 never takes the batched path and loses
+a third of prefill; 2048 and 4096 lose 18 % and 25 % of prefill (22 % and 34 % more time to the first token) while gaining about 4 % of
+decode after a long prompt. A workload that prefills once and then generates a great deal may prefer 2048; a chat box does not, and that
+trade is the only reason to leave 1024.
+
+What the logs show, and no more than that: `expert_slots=4222` in all three arms, so the loss is **not** the expert cache shrinking -
+the prompt path's loan comes out of the KV cache slots (1010 at 1024, 1327 at 2048, 1939 at 4096, `0.86 / 1.13 / 1.66 GiB`). Why a
+wider chunk prefills slower here is **unconfirmed**; the obvious reading is that a wider chunk routes a wider union of experts across
+the link at once, which is the cost the same header measured on an A6000 layer split at 20K and 32K. It is why I stop at 1024 rather
+than pushing the flag up.
+
+**Not bit-identical, and the difference is repeatable.** The 512-chunk arm and the 1024-chunk arm answer the 2916-token prompt
+differently, and each is self-consistent: across the two cold starts the 512 arm gave the same three answers twice (md5 `d644ddb9` /
+`4e4b39d7` / `4e4b39d7`), the 1024 arm likewise (`184e00de` / `4685865d` / `285ba940`). Neither answer is wrong - the prompt asks for
+a list and for what the notes leave out - but the 512-chunk arm answered only the second half in 6 of 6 repetitions, and the 1024-chunk
+arm produced the list (stations 0-75, reference = 13n) in 6 of 6. Reading it as a quality difference would be a stretch: the same
+question changes its answer with the layer split too (table below). What it does mean is that **a chunk change is a behaviour change**,
+and it should not be made silently. The `answer_md5` of every 2916-token repetition is in `measurements.json`, so the hashes above can be
+recomputed from the published runs.
+
+What the two `auto` starts add: `auto` chose the same split every time (layers 0-22, twice, and once in an earlier batch), but its answers
+were *not* reproducible from start to start, while every arm I gave a fixed `--layer-split` to gave the same answer for the same
+repetition index in both of its starts. I have no measured explanation for that; it is another reason to write the number down instead of
+asking the engine to pick one. Two other switches were output-identical to their control, which is worth recording: `STRATA_Q8_INPLACE=1
+STRATA_Q8_SM60_EXACT=1` and `STRATA_SCORES_THREAD=1` reproduced the control's three answer hashes exactly, and so did
+`STRATA_DENSE_F32=1` against its own `--prefill 2048` arm.
+The header itself explains why this box was never given the larger chunk: *"Turing (7.5) and Pascal (6.x) are not measured and
+keep 8192"* (`engine/include/strata/core/nv_chunk.hpp:11`), and the reason a layer split keeps the old ceiling is measured on other
+hardware in the same comment - four cards of an A6000 box, a layer split, 89% of the experts resident, read a 20K prompt **27-30% and a
+32K prompt 17-19% slower** with larger chunks. On this pair, in the range I measured (512 → 1024 → 2048 → 4096 tokens), the direction
+is the opposite and the gain is large. Different model, different cards, three orders of magnitude apart in prompt length - I am not
+contradicting that measurement, I am adding the one the header says is missing. The related advice path is `low_vram_rules.hpp:144-152`
+(#10531): on a tight card the tool may tell the user to lower `--max-context` / `--prefill` rather than raise the reserve. Fair enough
+as VRAM advice, but it has a side effect nobody documented: dropping `--prefill` below `stream_all_min` is what cost this box a third of
+its prefill. That the batched path is what accounts for the gain is **unconfirmed static analysis**; the numbers above are what I
+measured.
+
+### The layer split: `auto` beats my hand-picked 20, and the curve is flat until 26
+
+The table above picked `--layer-split 20` by hand. `auto` is a **VRAM decision, not a speed decision**, and it prints the manual
+equivalent it settled on:
+
+```
+short of GPU memory: CUDA0 has 3.82 GiB free and a layer split card needs about 5.85 GiB beside a full copy of the dense weights (1.89 GiB): the split is chosen from what each card has free (--layer-split 23) and every card loads only the dense weights of its own layers
+```
+
+On this box that is layers 0-22 on the 1050 Ti. Two starts each, all arms at `--prefill 1024` (warm decode medians, long-prompt
+prefill, expert slots as the engine sizes them):
+
+| layers on the 1050 Ti | short decode | arith decode | long prefill | long TTFT | long decode | expert slots (of 10240) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0-19 (served on 12-27) | 19.70 / 19.64 | 20.30 / 20.21 | 188.3 / 188.75 | 15.5 s | 18.39 / 18.48 | 4402 (43.0%) |
+| 0-21 | 20.74 | 21.51 | 204.9 | 14.2 s | 18.75 | 4303 |
+| 0-22 = **`--layer-split auto`** | 20.76 / 20.72 (+5.4% / +5.5%) | 21.45 / 21.65 (+5.7% / +7.1%) | **210.9 / 211.1 (+12.0% / +11.8%)** | 13.8 / 13.85 s | 18.98 / 19.19 | 4265 (41.6%) |
+| 0-23 = **`--layer-split 24`** (serving now) | 21.00 / 20.95 (+6.6% / +6.7%) | 22.31 / 22.40 (+9.9% / +10.8%) | 219.8 / 220.95 (+16.7% / +17.1%) | 13.27 / 13.19 s | 18.49 / 18.66 | 4222 (41.2%) |
+| 0-25 | 20.88 | 21.51 | **224.7** | 12.95 s | 18.87 | 4140 (40.4%) |
+| 0-27 | 20.29 | 21.55 | 218.8 | 13.33 s | 17.79 | 4033 (39.4%) |
+| 0-29 | 19.33 | 20.36 | 214.9 | 13.55 s | 17.62 | 3927 (38.3%) |
+
+Rows with two numbers are two independent engine starts; single-number rows are one start each (enough to map the curve, not enough to
+quote a difference between them). What the curve says: **moving layers onto the 1050 Ti costs expert slots on it (4402 → 4222) and
+buys prefill** (188 → 225), because fewer layers have their experts streamed across the PCIe2 x4 link to the 970. It is flat-topped
+between 24 and 26 and falls off after that: at 28 and 30 the 1050 Ti is loaded with so much dense weight that decode drops with it.
+I serve 24 rather than 26: decode is the number a chat box lives on, 24 is the point measured twice, and 26 buys prefill with ~150
+more slots. The 970 as the first card (`--gpu 1,0`, which `docs/MULTI_GPU.md:57` would suggest for the faster card being Main) lost on
+long-prompt decode, 17.07 against 18.94, and is not what I serve.
+
+### Switches that did nothing on this pair
+
+All measured on the configuration I serve (`--prefill 1024 --layer-split 24`), two independent engine starts per arm, each cell the median
+of its two starts. The control row is the same configuration in the same batch; its own spread between its two starts is 0.4 % on prefill
+and 0.7 % on decode (and 0.7-1.1 % across the six control starts of all three batches, above), so the rows below are nulls measured
+against a measured floor, not untested switches.
+
+| switch | what it is | long prefill | warm decode short / arith / long |
+| --- | --- | ---: | --- |
+| (control, chunk 1024) | - | 220.6 | 21.01 / 22.35 / 18.64 |
+| `STRATA_SCORES_THREAD=1` | thread-pinned QSA scorer; [#12059](https://github.com/Niko1221/Strata/issues/12059) asks for measurements | 220.4 (-0.1%) | 20.98 / 22.37 / 18.59 |
+| `STRATA_Q8_INPLACE=1 STRATA_Q8_SM60_EXACT=1` | the exact Q8 path on sm_61; [#12067](https://github.com/Niko1221/Strata/issues/12067) | 220.8 (+0.1%) | 21.08 / 22.52 / 18.68 |
+| `STRATA_DENSE_F32=1` at `--prefill 2048` | the fp32 dense GEMM path of PR #11408 | 183.7 (**+1.6%** over the same chunk - under my +2% gate) | 21.20 / 22.04 / 19.45 |
+
+Three things worth recording about them:
+
+- **The thread scorer cannot be confirmed from the log on CUDA.** `runtime_config.hpp:92` maps the variable to `p.selector.thread`, and
+  the CUDA branch (`engine/src/kernels/cuda/qsa_select.cu:4313`) is gated only on `active_blocks > 0` and prints nothing; the trace
+  flag `STRATA_SCORES_THREAD_TRACE` lives in the HIP branch. So "it engaged" here is **unconfirmed static analysis** - what I actually
+  measured is that setting it changes nothing at 2916 tokens. That is consistent with #12059's +14.6% being a ~121K-token result, which
+  this box cannot reach: 271 MiB free on the primary and 369 MiB on the 970 cap the context near 3K tokens, and an 8000-token prompt is
+  refused outright.
+- **`STRATA_DENSE_F32` at `--prefill 512` is a provable no-op, and measuring it there would have been a false null.** The shape table
+  in `engine/src/prefill/gemm.cu:1406-1419` gates the fp32 dense path on token count: for this model's `K=2048, N=8192` it needs T >=
+  2048. So at the chunk 512 it looked dead; at chunk 2048, where the code says it may run, it is worth +1.6% prefill - real but under
+  my gate, and one batch of two starts is not enough to claim it. The proper way to settle it is the unit path of PR #11408
+  (`gemm_f32_parity`), which needs `STRATA_BUILD_TESTS=ON`; that build is in progress.
+- **The Q8 exact path is free but pointless here**: bit-for-bit the same speed as the control, so on a GTX 1050 Ti it costs nothing and
+  gains nothing. If it exists to protect accuracy, this box cannot see the difference in throughput.
+
+### The served path with the new configuration
+
+The same box through the HTTP front end, for completeness: `--prefill 1024 --layer-split 24`, `--port 8001`. One thing to know if you
+start `terminal/serve/server.py` yourself: **it takes the port from `--port`, not from the `"port"` key of the run config** - that key is
+read by `terminal/setup.py`, which turns it into the `--port` argument (`terminal/serve/server.py:11904`). `/health` answers
+`"loaded": true` once the engine has finished loading its weights and its expert arena (how long that takes depends on the page cache).
+
+Through `/v1/chat/completions` with `"stream": true`, `temperature: 0`, 64 generated tokens:
+
+- `What is 31*8?` answers `248`.
+- A **3753-token** prompt (the same ridge-notes shape, longer than the direct-engine one because the front end's chat template and the
+  reasoning block add tokens): **time to first token 16.03 s, so 234.2 tok/s prefill**, then 64 tokens in 3.18 s = **19.8 tok/s decode**.
+- The same text again: `prompt_tokens_details.cached_tokens = 3749`, TTFT 0.16 s, **21.6 tok/s decode**. The engine's own counters for
+  that session read `decode expert cache hit rate: 93.3% (18964 hits / 20326 lookups)` and `95.0% (19529 hits / 20555 lookups)`.
+- That session's engine log is published as `engine-logs/serve-split-4222.log.gz`: it shows the front end's own argv
+  (`--prefill 1024 --spec 2 --layer-split 24`), `layer split: layers 0-23 (CUDA0), 24-39 (CUDA1)`, the slots the prompt path borrows
+  from the expert cache (`the prompt path borrows 1010 CUDA0 cache slots (0.86 GiB)`, `CUDA1 prompt path borrows 851 of its 2112
+  slots`), and those hit rates.
+- A slightly longer variant of the same prompt was refused with HTTP 400 (the front end refuses rather than truncates; see below).
+
+Two cautions about those two numbers. They are **not the same series** as the 220.6 tok/s in the table above: 3753 tokens through the
+front end is a different prompt than 2916 tokens through the engine's line protocol, and the 2026-12-27 served-path figure divided the
+*total* request time through the prompt instead of using TTFT, which is why it read 128 tok/s for a similar request. And a script must
+read `delta.reasoning_content`, not `delta.content`: this model spends the whole budget thinking, so `content` stayed empty while
+`completion_tokens_details.reasoning_tokens` counted all 64. `usage` in the final SSE chunk carries the token counts and the cache hit.
 
 ## Correctness and limitations
 
@@ -325,9 +512,10 @@ worth knowing, since MTP does not fit here (below).
 
 | File | What |
 | --- | --- |
-| `measurements.json` | every arm: arguments, planned slots and VRAM, cold prefill, cold and warm decode, TTFT, engine version |
-| `run-config.json` | the served configuration, as used with `terminal/serve/server.py --engine strata --config …` |
-| `engine-logs/` | the engine log of every arm, plus `serve-split-4402.log.gz` (the served run above, through `serve/server.py`), `rebuild-nosat.log.gz` (the whole-project `52;61` build failing on the six files) and `rebuild-full.log.gz` (the same build clean after the header), and the sm_61-only binary failing on the 970. 22 files, gzip, 85 KB total |
+| `measurements.json` | every arm: arguments, planned slots and VRAM, cold prefill, cold and warm decode, TTFT, engine version. The groups named `2p-…` are the second pass, with every repetition of every engine start and the answer hashes of the long prompt |
+| `run-config.json` | the configuration the box serves now (2026-12-28), as used with `terminal/serve/server.py --engine strata --config … --port 8001` |
+| `run-config-2026-12-27.json` | the configuration the first-pass tables were measured on, kept as history |
+| `engine-logs/` | the engine log of every arm (`q4-…` in the first pass, `2p-…` in the second), plus `serve-split-4402.log.gz` and `serve-split-4222.log.gz` (the two served runs above, through `serve/server.py`), `rebuild-nosat.log.gz` (the whole-project `52;61` build failing on the six files) and `rebuild-full.log.gz` (the same build clean after the header), and the sm_61-only binary failing on the 970. 54 files, gzip, 380 KB total |
 
 Paths in `run-config.json` and the logs are relative to the folder that holds the model files and the checkout (`models/`,
 `strata/`, `engine-logs/`); the home folder and user name are removed. `measurements.json` keeps the same form.
