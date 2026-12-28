@@ -8095,6 +8095,26 @@ class Service:
                     ban_ids = self._think_ban_ids()
                     think_eos_retries = 0           # #5839/#9245: reactive 1-token banned steps used in this request
                     ban_next_one = False            # next pass runs 1 token with stop_ids banned, then resumes unbiased
+                    # A request that continues the thinking block (continue_final_message: the last assistant message
+                    # carries reasoning_content and the prompt ends inside the thinking) can close the block with the
+                    # think-end token as its very first token.  Banning it for the whole budget would make every such
+                    # step think the full budget, so the ban covers only the first min(budget, CONTINUE_MIN_THINK)
+                    # thinking tokens: the hold (HOLD_KEY) stops that pass there, and the next pass runs unbanned so
+                    # the model ends its thinking by itself (or the budget's wrap-up does).  Requests without a
+                    # thinking budget never meet this condition.
+                    CONTINUE_MIN_THINK = 256
+                    think_ban_id = None
+                    think_ban_tokens = 0
+                    if (thinking and budget is not None and not raw and not self.inkling
+                            and isinstance(sampling, dict) and sampling.get("continue_final_message") is True
+                            and (getattr(self.engine, "info", None) or {}).get("logit_bias") == 1
+                            and hold_end is not None):
+                        _te = self.tok.encode(self.think_end, parse_special=True)
+                        if len(_te) == 1:
+                            think_ban_id = _te[0]
+                            think_ban_tokens = min(int(budget), CONTINUE_MIN_THINK)
+                            print(f"[strata] continue_final_message: think-end token {think_ban_id} banned for the first "
+                                  f"{think_ban_tokens} thinking tokens, budget {budget}", flush=True)
                     for ev in opening:
                         yield "event", ev
                     pass_n = 0      # (the passes of this request sent so far)
@@ -8103,10 +8123,18 @@ class Service:
                         segments_before = len(segments)     # (#879: a pass sent again leaves no segment)
                         was_banned_step = ban_next_one
                         ban_next_one = False
+                        # the ban holds only while the parser is still inside the thinking: the model may end its turn
+                        # with the stop token instead of the think end while the ban is on, then the close retry
+                        # injects it and the parser is in content — the next pass must not be treated as thinking
+                        # still (its short hold + ban would cut the answer every think_ban_tokens tokens).
+                        think_banned = (think_ban_id is not None and budget is not None and thought < think_ban_tokens
+                                        and (parser.state == "reasoning" or getattr(parser, "reasoning_now", False)))
                         held = hold_end is not None and budget is not None and not was_banned_step
                         if held:   # the reasoning tokens left before the budget (at least one: a cut not yet clean)
                             pass_sampling = {k: v for k, v in (sampling or {}).items() if k != HOLD_KEY}   # (a copy: the hold is this pass's own)
-                            pass_sampling[HOLD_KEY] = (max(1, int(budget) + (landing[1] if landing else 0) - thought),
+                            # while the think-end ban is on, the hold stops the pass at think_ban_tokens; the pass
+                            # after it continues unbanned (the engine reuses the prefix it already read).
+                            pass_sampling[HOLD_KEY] = (max(1, (think_ban_tokens if think_banned else int(budget) + (landing[1] if landing else 0)) - thought),
                                                        int(hold_end))   # (soft landing: the grace's end)
                         elif sampling and HOLD_KEY in sampling:   # (never a client's: strip it from a copy)
                             pass_sampling = {k: v for k, v in sampling.items() if k != HOLD_KEY}
@@ -8121,6 +8149,12 @@ class Service:
                             merged_bias = bias_api.normalize((pass_sampling or {}).get("logit_bias"))
                             for tid in ban_ids:
                                 merged_bias[tid] = -100.0
+                            pass_sampling = {**(pass_sampling or {}), "logit_bias": merged_bias}
+                        # only the first think_ban_tokens thinking tokens are protected: after the hold pass the model
+                        # samples the think-end token freely again (and the budget wraps it up).
+                        if think_banned:
+                            merged_bias = bias_api.normalize((pass_sampling or {}).get("logit_bias"))
+                            merged_bias[think_ban_id] = -100.0
                             pass_sampling = {**(pass_sampling or {}), "logit_bias": merged_bias}
                         pass_n += 1
                         pass_max = 1 if was_banned_step else (max_new - n)
