@@ -15,7 +15,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <set>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "sy_common.h"
@@ -29,6 +31,7 @@
 #include "sy_l0_copy_engine.hpp"
 #include "sy_model.h"
 #include "sy_mtp42.h"
+#include "sy_serve.h"
 #include "sy_xe2_esimd.hpp"
 #include "sy_xe2_mla.hpp"
 #include "hy4_session_g3g4.h"
@@ -521,10 +524,12 @@ static void test_m1_m3_policies() {
     const size_t b60 = static_cast<size_t>(22.80 * 1073741824.0);  // 24 GB B60 real Level Zero size
     const size_t a770 = static_cast<size_t>(15.20 * 1073741824.0);
     const size_t b580 = static_cast<size_t>(11.60 * 1073741824.0);
-    CHECK(default_kv_host_above_for_vram(b70) == 131072, "M3: B70 31.16 GiB keeps 128K KV in VRAM");
-    CHECK(default_kv_host_above_for_vram(b60) == 131072, "M3: B60 22.80 GiB keeps 128K KV in VRAM");
-    CHECK(default_kv_host_above_for_vram(a770) == 24000, "M3: A770 15.20 GiB spills KV > 24K to host");
-    CHECK(default_kv_host_above_for_vram(b580) == 24000, "M3: B580 11.60 GiB spills KV > 24K to host");
+    CHECK(default_kv_host_above_for_vram(b70) >= 131072, "M3+I12: B70 31.16 GiB keeps >=128K KV in VRAM");
+    CHECK(default_kv_host_above_for_vram(b60) >= 131072, "M3+I12: B60 22.80 GiB keeps >=128K KV in VRAM");
+    CHECK(default_kv_host_above_for_vram(a770) > 24000 && default_kv_host_above_for_vram(a770) < default_kv_host_above_for_vram(b60),
+          "M3+I12: A770 15.20 GiB uses size-based KV threshold");
+    CHECK(default_kv_host_above_for_vram(b580) > 24000 && default_kv_host_above_for_vram(b580) < 131072,
+          "M3+I12: B580 11.60 GiB uses size-based FP16 KV threshold (<128K)");
     CHECK(default_chunk_for_vram(b70) == 4096, "M3: B70 chunk=4096");
     CHECK(default_chunk_for_vram(b60) == 4096, "M3: B60 chunk=4096");
     CHECK(default_chunk_for_vram(a770) == 4096, "M3: A770 chunk=4096");
@@ -1934,6 +1939,389 @@ static void test_wave_b_v2_wiring() {
     printf("[PASS] Wave-B V2 wiring (ARCH-12 + ExpertMask + route-prior + Q1_0/Q3_K/mixed raw moe_decode_raw_v2 0-ULP M1==M8)\n");
 }
 
+static void test_w0123_review_remediation() {
+    namespace fs = std::filesystem;
+
+    // 1. [F13 + I6] Explicit --draft off / none never auto-discovers DFly, and --draft auto never reserves dead blk.42 MTP!
+    {
+        const fs::path td = fs::temp_directory_path() / "strata_hy41_sycl_f13_i6_test";
+        std::error_code ec;
+        fs::remove_all(td, ec);
+        fs::create_directories(td, ec);
+        {
+            std::ofstream(td / "Hy4.1-flash-GSQ-RCO-IQ2_XXS.gguf") << "GGUF";
+            std::ofstream(td / "dfly-Hy4.1-flash-Q8_0.gguf") << "GGUF";
+        }
+        const std::string model_p = (td / "Hy4.1-flash-GSQ-RCO-IQ2_XXS.gguf").string();
+        const std::string dfly_p = (td / "dfly-Hy4.1-flash-Q8_0.gguf").string();
+
+        const DraftResolution r_off = resolve_draft_selection("off", dfly_p, model_p, true, true, 4096);
+        CHECK(r_off.draft_off && !r_off.want_dfly && !r_off.want_mtp && !r_off.auto_discovered && r_off.resolved_dfly21.empty() && r_off.error.empty(),
+              "F13: --draft off disables DFly even when --draft-model and sibling dfly exist");
+
+        const DraftResolution r_none = resolve_draft_selection("none", "", model_p, true, false, 4096);
+        CHECK(r_none.draft_off && !r_none.want_dfly && !r_none.want_mtp && !r_none.auto_discovered && r_none.error.empty(),
+              "F13: --draft none disables DFly and never auto-discovers");
+
+        const DraftResolution r_auto = resolve_draft_selection("auto", "", model_p, true, false, 4096);
+        CHECK(!r_auto.draft_off && r_auto.want_dfly && !r_auto.want_mtp && r_auto.auto_discovered && !r_auto.resolved_dfly21.empty(),
+              "F13+I6: --draft auto discovers sibling dfly-Hy4.1-flash-Q8_0.gguf with want_mtp=false");
+
+        fs::remove(td / "dfly-Hy4.1-flash-Q8_0.gguf", ec);
+        const DraftResolution r_auto_nodfly = resolve_draft_selection("auto", "", model_p, true, false, 4096);
+        CHECK(!r_auto_nodfly.want_dfly && !r_auto_nodfly.want_mtp && r_auto_nodfly.error.empty(),
+              "I6: --draft auto without DFly never reserves dead blk.42 MTP");
+
+        const DraftResolution r_mtp = resolve_draft_selection("mtp", "", model_p, true, false, 4096);
+        CHECK(!r_mtp.error.empty() && !r_mtp.want_mtp, "I6: --draft mtp returns clean error instead of wasting VRAM");
+        fs::remove_all(td, ec);
+    }
+
+    // 2. [I4] Card 0 / Peer 2-card expert storage layout alignment
+    {
+        const CardExpertLayoutPlan single = plan_card_expert_layout(true, false, true, true, false);
+        CHECK(single.card0_raw_v2 && !single.card0_xe2_packed && single.layouts_aligned,
+              "I4: single Xe2 card uses raw_v2");
+        const CardExpertLayoutPlan dual = plan_card_expert_layout(true, true, true, true, true);
+        CHECK(!dual.card0_raw_v2 && dual.card0_xe2_packed && dual.peer_xe2_packed && dual.layouts_aligned,
+              "I4: multi-GPU aligns Card 0 to Xe2-packed matching peer layout (never raw_v2)");
+    }
+
+    // 3. [I7] Short-chat (< 2,048) GraphKey pruning eliminates ~44 redundant Q8_0 captures
+    {
+        std::set<std::tuple<int, int, int>> q8_keys, q4_keys, fp16_keys;
+        for (int p0 = 0; p0 < 2048; ++p0) {
+            MlaAttnArgs a{};
+            a.M = 4; a.NH = 32; a.p0 = p0; a.mode = MLA_CAUSAL; a.kmax = 2048; a.cache_slots = 8192;
+            int tk = -1, s = -1, tps = -1;
+            make_graph_key_mla_fields(KV_Q8_0, true, a, true, tk, s, tps);
+            CHECK(tk == 0 && tps == 0, "I7: Q8_0 strips unused FP16 TK & tps from GraphKey");
+            q8_keys.insert({tk, s, tps});
+            make_graph_key_mla_fields(KV_Q4_0, true, a, true, tk, s, tps);
+            CHECK(tk == 0 && s == 0 && tps == 0, "I7: Q4_0 strips all FP16 split fields from GraphKey");
+            q4_keys.insert({tk, s, tps});
+            make_graph_key_mla_fields(KV_FP16, true, a, true, tk, s, tps);
+            fp16_keys.insert({tk, s, tps});
+        }
+        CHECK(q8_keys.size() <= 2, "I7: short-chat (<2048) Q8_0 has <= 2 GraphKeys (not ~44!)");
+        CHECK(q4_keys.size() == 1, "I7: short-chat (<2048) Q4_0 has 1 GraphKey");
+        CHECK(fp16_keys.size() > 10, "I7: FP16 retains exact per-TK GraphKey behavior");
+    }
+
+    // 4. [I11] CPU miss row-split planner & 0-ULP bit-exact row-split vs whole-expert parity
+    {
+        CHECK(choose_cpu_miss_row_splits(1, 14, 1536, 1536) == 8, "I11: ng=1 splits by 8");
+        CHECK(choose_cpu_miss_row_splits(4, 14, 1536, 1536) == 6, "I11: ng=4 splits by 6");
+        CHECK(choose_cpu_miss_row_splits(10, 14, 1536, 1536) == 3, "I11: ng=10 splits by 3");
+        CHECK(choose_cpu_miss_row_splits(28, 14, 1536, 1536) == 1, "I11: ng>=2*nth keeps whole-expert");
+        constexpr int D = 512, F = 512;
+        std::vector<float> hx(D);
+        for (int i = 0; i < D; ++i) hx[i] = std::sin(0.031f * i) * 0.7f;
+        const int fmts[4][3] = {
+            {FMT_GGUF_IQ2_XXS, FMT_GGUF_IQ2_XXS, FMT_GGUF_IQ2_XXS},
+            {FMT_GGUF_Q3_K, FMT_GGUF_Q3_K, FMT_GGUF_Q3_K},
+            {FMT_GGUF_Q4_K, FMT_GGUF_Q4_K, FMT_GGUF_Q4_K},
+            {FMT_GGUF_Q1_0, FMT_GGUF_IQ2_XS, FMT_GGUF_IQ3_XXS},
+        };
+        for (int fc = 0; fc < 4; ++fc) {
+            auto wg = make_test_gguf_matrix(fmts[fc][0], F, D, 4100u + fc, false);
+            auto wu = make_test_gguf_matrix(fmts[fc][1], F, D, 4200u + fc, false);
+            auto wd = make_test_gguf_matrix(fmts[fc][2], D, F, 4300u + fc, false);
+            std::vector<float> ref_mix(D, 0.0f), ref_fv2(D, 0.0f);
+            CHECK(gguf_cpu_expert_eval_mixed(fmts[fc][0], fmts[fc][1], fmts[fc][2],
+                                             wg.data(), wu.data(), wd.data(), hx.data(), ref_mix.data(), D, F, 10.0f),
+                  "I11: strata::quant reference eval");
+            CHECK(gguf_cpu_expert_eval_row_split(fmts[fc][0], fmts[fc][1], fmts[fc][2],
+                                                 wg.data(), wu.data(), wd.data(), hx.data(), ref_fv2.data(), D, F, 1, 10.0f),
+                  "I11: whole-expert fused_v2 ref eval");
+            CHECK(vec_cosine(ref_fv2, ref_mix) > 0.999, "I11: fused_v2 vs strata::quant cosine > 0.999");
+            for (int sp : {2, 4, 8}) {
+                std::vector<float> got(D, 0.0f);
+                CHECK(gguf_cpu_expert_eval_row_split(fmts[fc][0], fmts[fc][1], fmts[fc][2],
+                                                     wg.data(), wu.data(), wd.data(), hx.data(), got.data(), D, F, sp, 10.0f),
+                      "I11: row-split eval");
+                float max_abs = 0.0f;
+                for (int i = 0; i < D; ++i) max_abs = std::max(max_abs, std::fabs(ref_fv2[i] - got[i]));
+                CHECK(max_abs == 0.0f, "I11: row-split matches whole-expert fused_v2 0-ULP bit-exact");
+            }
+        }
+    }
+
+    // 5. [I12] 21 GiB Arc Pro B60 floor & size-based sparse KV host-offload
+    {
+        constexpr size_t kB60 = static_cast<size_t>(22.8 * 1073741824.0);
+        constexpr size_t kB580 = static_cast<size_t>(11.6 * 1073741824.0);
+        CHECK(kVram24GbFloorBytes == (21ull << 30), "I12: 21 GiB floor constant");
+        CHECK(!default_vision_cpu_for_vram(kB60), "I12: 22.8 GiB B60 defaults vision to GPU");
+        CHECK(default_vision_cpu_for_vram(kB580), "I12: 11.6 GiB B580 defaults vision to CPU");
+        const int b60_q8 = default_kv_host_above_for_vram(kB60, KV_Q8_0, 12);
+        const int b580_q8 = default_kv_host_above_for_vram(kB580, KV_Q8_0, 12);
+        CHECK(b60_q8 >= 131072, "I12: B60 Q8_0 kv_host_above >= 128K");
+        CHECK(b580_q8 > 24000, "I12: B580 size-based Q8_0 kv_host_above > hardcoded 24,000");
+        CHECK(!should_use_host_sparse_kv(kB60, 6ull << 30, 131072, KV_Q8_0, 12, b60_q8, -1),
+              "I12: B60 keeps 128K Q8_0 KV in VRAM");
+        CHECK(should_use_host_sparse_kv(kB580, static_cast<size_t>(9.4 * 1073741824.0), 32768, KV_Q8_0, 12, b580_q8, -1),
+              "I12: tight VRAM migrates sparse KV to Host RAM by real byte budget");
+    }
+
+    // 6. [I13] Exact full-vocab sampling (>64 cap lifted) + parse_gen top_k handling
+    {
+        GenReq r0{}, r200{};
+        std::string perr;
+        CHECK(parse_gen("GEN 16 temperature=0.8 top_k=0 1,2,3", r0, perr) && r0.s.top_k == 0,
+              "I13: parse_gen preserves top_k=0 (full vocab)");
+        CHECK(parse_gen("GEN 16 temperature=0.8 top_k=200 1,2,3", r200, perr) && r200.s.top_k == 200,
+              "I13: parse_gen preserves top_k=200 (no clamp at 64)");
+
+        constexpr int V = 256;
+        std::vector<float> lg(V, 0.0f);
+        for (int i = 0; i < V; ++i) lg[i] = (i < 120) ? 1.0f : -10.0f;  // 120 equally likely tokens (> 64!)
+        SampleOpts so{};
+        so.temperature = 1.0f;
+        so.top_k = 0;
+        so.top_p = 1.0f;
+        SparseDist d_full;
+        compute_dist_full(lg.data(), V, so, {}, d_full);
+        double p100 = 0.0;
+        for (const auto& kv : d_full) if (kv.first == 100) p100 = kv.second;
+        CHECK(p100 > 0.007 && p100 < 0.010, "I13: full-vocab top_k=0 gives token 100 exact ~1/120 probability");
+
+        so.top_k = 110;
+        SparseDist d_k110;
+        compute_dist_full(lg.data(), V, so, {}, d_k110);
+        CHECK((int)d_k110.size() == 110, "I13: top_k=110 keeps all 110 tokens (not truncated to 64)");
+
+        std::vector<int32_t> cids(128);
+        std::vector<float> csc(128, 1.0f);
+        for (int i = 0; i < 128; ++i) cids[i] = i;
+        so.top_k = 0;
+        SparseDist d_cand;
+        compute_dist_cand(cids.data(), csc.data(), 128, so, {}, d_cand);
+        CHECK((int)d_cand.size() == 128, "I13: compute_dist_cand keeps >64 candidates when top_k=0");
+    }
+
+    // 7. [I14] Vision 512-tok prefill slicing scoped strictly to chunks with uncached images
+    {
+        std::vector<hy4::ImageSpan> spans = {{100, 128, 0, 8, 16}};
+        CHECK(prefill_chunk_for_position(0, 4096, 4096, true, spans) == 512,
+              "I14: chunk overlapping uncached image uses 512");
+        CHECK(prefill_chunk_for_position(512, 4096, 4096, true, spans) == 4096,
+              "I14: text chunk after image span restores 4096");
+        CHECK(prefill_chunk_for_position(0, 4096, 4096, false, spans) == 4096,
+              "I14: subsequent pure-text turn restores 4096");
+    }
+
+    // 8. [I15 + I16] Non-Xe2 Alchemist banner & Explicit OOM ERR line formatting
+    {
+        v3::IntelSkuProfileV3 a770{};
+        a770.sku = v3::IntelSkuV3::Alchemist;
+        a770.sku_name = "Arc A770";
+        a770.arch_tag = "acm_g10";
+        a770.is_xe2_plus = false;
+        a770.vram_bytes = 16ull << 30;
+        const std::string ban_a770 = format_non_xe2_telemetry_banner(a770);
+        CHECK(!ban_a770.empty() && ban_a770.find("Arc A770") != std::string::npos && ban_a770.find("portable") != std::string::npos,
+              "I15: non-Xe2 A770 emits clear fallback telemetry banner");
+
+        v3::IntelSkuProfileV3 b70{};
+        b70.sku = v3::IntelSkuV3::ArcProB70;
+        b70.sku_name = "Arc Pro B70";
+        b70.arch_tag = "bmg_g31";
+        b70.is_xe2_plus = true;
+        b70.vram_bytes = 32ull << 30;
+        CHECK(format_non_xe2_telemetry_banner(b70).empty(), "I15: Xe2 B70 emits no fallback banner");
+
+        const std::string oom_msg = format_oom_err_line("device", 512ull << 20, 28ull << 30, 31ull << 30, "test_oom");
+        CHECK(oom_msg.rfind("ERR oom:", 0) == 0 && oom_msg.find("512.00 MiB") != std::string::npos && oom_msg.find("test_oom") != std::string::npos,
+              "I16: format_oom_err_line emits clear ERR oom: message");
+    }
+
+    // 9. [I17] Host finite_logits_full + Live GPU argmax_row / argmax_rows NaN & Inf guards
+    {
+        std::vector<float> lg(4096, 0.25f);
+        lg[1337] = 9.5f;
+        CHECK(finite_logits_full(lg.data(), 4096), "I17: finite_logits_full true on finite row");
+        lg[1] = std::numeric_limits<float>::quiet_NaN();
+        CHECK(!finite_logits_full(lg.data(), 4096), "I17: finite_logits_full catches NaN at index 1 (non-97-multiple)");
+        lg[1] = 0.25f;
+        lg[4095] = std::numeric_limits<float>::infinity();
+        CHECK(!finite_logits_full(lg.data(), 4096), "I17: finite_logits_full catches +Inf at index V-1");
+
+        bool has_gpu = false;
+        try { (void)Q(); has_gpu = true; } catch (...) { has_gpu = false; }
+        if (has_gpu) {
+            lg[4095] = 0.25f;
+            float* d_lg = dalloc<float>(2 * 4096);
+            int32_t* d_out = dalloc<int32_t>(2);
+            h2d(d_lg, lg.data(), 4096 * sizeof(float));
+            lg[1] = std::numeric_limits<float>::quiet_NaN();
+            h2d(d_lg + 4096, lg.data(), 4096 * sizeof(float));
+
+            argmax_row(d_lg, 4096, d_out);
+            argmax_row(d_lg + 4096, 4096, d_out + 1);
+            int32_t res[2] = {-99, -99};
+            d2h(res, d_out, 2 * sizeof(int32_t));
+            wait();
+            CHECK(res[0] == 1337, "I17: GPU argmax_row exact argmax on finite row");
+            CHECK(res[1] == -1, "I17: GPU argmax_row returns -1 sentinel on NaN logit");
+
+            argmax_rows(d_lg, 4096, d_out, 2);
+            d2h(res, d_out, 2 * sizeof(int32_t));
+            wait();
+            CHECK(res[0] == 1337 && res[1] == -1, "I17: GPU argmax_rows returns exact argmax + -1 sentinel on NaN");
+
+            lg[1] = 0.25f;
+            lg[4095] = -std::numeric_limits<float>::infinity();
+            h2d(d_lg + 4096, lg.data(), 4096 * sizeof(float));
+            argmax_row(d_lg + 4096, 4096, d_out + 1);
+            d2h(res + 1, d_out + 1, sizeof(int32_t));
+            wait();
+            CHECK(res[1] == -1, "I17: GPU argmax_row returns -1 sentinel on -Inf logit");
+            dfree(d_lg); dfree(d_out);
+        }
+    }
+
+    // 10. [I2 + I10 + I17 SSD] Live GPU SyGgufExperts VRAM<->RAM eviction preservation + prefill warmup + SSD I/O error surfacing
+    bool has_gpu = false;
+    try { (void)Q(); has_gpu = true; } catch (...) { has_gpu = false; }
+    if (has_gpu) {
+        constexpr int SD = 256, SF = 256, SNE = 64;
+        const int fmt = FMT_GGUF_Q3_K;
+        const size_t gb = static_cast<size_t>(SF) * gguf_row_bytes(fmt, SD);
+        const size_t ub = gb, db = static_cast<size_t>(SD) * gguf_row_bytes(fmt, SF);
+        std::vector<std::vector<uint8_t>> eg(SNE), eu(SNE), ed(SNE);
+        for (int e = 0; e < SNE; ++e) {
+            eg[e] = make_test_gguf_matrix(fmt, SF, SD, 51000u + e, false);
+            eu[e] = make_test_gguf_matrix(fmt, SF, SD, 52000u + e, false);
+            ed[e] = make_test_gguf_matrix(fmt, SD, SF, 53000u + e, false);
+        }
+        const std::string bank_path = "hy4_sycl_w0123_i2_i10_bank.bin";
+        const uint64_t g_off = 0, u_off = static_cast<uint64_t>(SNE) * gb, d_off = u_off + static_cast<uint64_t>(SNE) * ub;
+        {
+            FILE* f = std::fopen(bank_path.c_str(), "wb");
+            CHECK(f != nullptr, "I2+I10: open synthetic bank");
+            for (int e = 0; e < SNE; ++e) std::fwrite(eg[e].data(), 1, gb, f);
+            for (int e = 0; e < SNE; ++e) std::fwrite(eu[e].data(), 1, ub, f);
+            for (int e = 0; e < SNE; ++e) std::fwrite(ed[e].data(), 1, db, f);
+            std::fclose(f);
+        }
+        GgufModelInfo minfo{};
+        minfo.shard1_path = bank_path;
+        minfo.swiglu_clamp = 10.0f;
+        minfo.quant_label = "Q3_K";
+        GgufExpertLayerDesc ld{};
+        ld.layer_id = 1;
+        ld.gate_fmt = fmt; ld.up_fmt = fmt; ld.dn_fmt = fmt; ld.gu_fmt = fmt;
+        ld.gate_off = g_off; ld.up_off = u_off; ld.down_off = d_off;
+        ld.gate_exp_bytes = gb; ld.up_exp_bytes = ub; ld.down_exp_bytes = db;
+        ld.n_experts = SNE; ld.dim = SD; ld.ff = SF;
+        minfo.expert_layers.push_back(ld);
+
+        const size_t one_raw = ((gb + 63) & ~size_t(63)) + ((ub + 63) & ~size_t(63)) + ((db + 63) & ~size_t(63));
+        const double vram_gb = static_cast<double>(32ull * one_raw + 1024ull) / 1073741824.0;
+        const double ram_gb = static_cast<double>(16ull * one_raw + 1024ull) / 1073741824.0;
+        SyGgufExperts pool;
+        std::string err;
+        CHECK(pool.init(minfo, 4, vram_gb, ram_gb, 0, 0, err), "I2+I10: SyGgufExperts init (32 VRAM, 16 RAM, 16 SSD)");
+        const int init_ram = pool.ram_experts();
+        CHECK(pool.vram_slots() >= 30 && pool.vram_slots() < 40 && init_ram >= 12 && pool.ssd_experts() > 0,
+              "I2+I10: 3-tier split (VRAM + RAM + SSD)");
+
+        // Prefill routing heavily hitting RAM experts (34..45) -> triggers I10 warmup swaps + I2 VRAM->RAM preservation!
+        constexpr int TP = 32;
+        std::vector<float> hz(TP * SD, 0.25f), hzo(TP * SD, 0.0f);
+        std::vector<int32_t> hidx(TP * 16);
+        std::vector<float> hw(TP * 16, 1.0f / 16.0f);
+        for (int t = 0; t < TP; ++t) {
+            for (int k = 0; k < 10; ++k) hidx[t * 16 + k] = 34 + k;
+            for (int k = 10; k < 16; ++k) hidx[t * 16 + k] = k - 10;
+        }
+        float* dz = dalloc<float>(TP * SD);
+        float* dzo = dalloc<float>(TP * SD);
+        h2d(dz, hz.data(), hz.size() * sizeof(float));
+        pool.run_layer(0, TP, dz, hz.data(), hidx.data(), hw.data(), dzo, hzo.data());
+        pool.seed_prefill_heat();
+        CHECK(pool.stats().prefill_warmup_swaps > 0, "I10: seed_prefill_heat executed warmup swaps");
+        CHECK(pool.stats().vram_evicts_to_ram > 0, "I2: evicted VRAM experts were preserved in RAM slots");
+        CHECK(pool.ram_experts() == init_ram, "I2: RAM expert count preserved 1:1 after VRAM<->RAM swap");
+
+        // Now run decode hitting ALL originally-VRAM experts (0..31) -> NONE should fall back to SSD
+        // AND numerical output MUST match exact CPU oracle (proving I2 D2H->RAM + H2D->VRAM has ZERO byte corruption!).
+        const uint64_t ssd_before = pool.stats().cpu_ssd_hits;
+        for (int e0 = 0; e0 < 32; e0 += 16) {
+            std::vector<float> ref_dec(SD, 0.0f), ye(SD, 0.0f);
+            for (int k = 0; k < 16; ++k) {
+                hidx[k] = e0 + k;
+                hw[k] = 1.0f / 16.0f;
+                gguf_cpu_expert_eval_mixed(fmt, fmt, fmt, eg[e0 + k].data(), eu[e0 + k].data(), ed[e0 + k].data(),
+                                           hz.data(), ye.data(), SD, SF, 10.0f);
+                for (int j = 0; j < SD; ++j) ref_dec[j] += ye[j] * hw[k];
+            }
+            pool.run_layer(0, 1, dz, hz.data(), hidx.data(), hw.data(), dzo, hzo.data());
+            std::vector<float> got_dec(SD, 0.0f);
+            d2h(got_dec.data(), dzo, SD * sizeof(float));
+            wait();
+            CHECK(vec_cosine(got_dec, ref_dec) > 0.998, "I2+I10: evicted-to-RAM & promoted-to-VRAM experts match CPU oracle (0 corruption!)");
+        }
+        CHECK(pool.stats().cpu_ssd_hits == ssd_before, "I2: evicted VRAM experts hit RAM with ZERO SSD fallback!");
+        // Also check the newly promoted VRAM experts (34..43 + 20..25, all 16 distinct!) match exact distinct CPU oracle!
+        {
+            std::vector<float> ref_p(SD, 0.0f), ye(SD, 0.0f);
+            for (int k = 0; k < 16; ++k) {
+                const int e = (k < 10) ? (34 + k) : (20 + (k - 10));
+                hidx[k] = e;
+                hw[k] = 1.0f / 16.0f;
+                gguf_cpu_expert_eval_mixed(fmt, fmt, fmt, eg[e].data(), eu[e].data(), ed[e].data(),
+                                           hz.data(), ye.data(), SD, SF, 10.0f);
+                for (int j = 0; j < SD; ++j) ref_p[j] += ye[j] * hw[k];
+            }
+            pool.run_layer(0, 1, dz, hz.data(), hidx.data(), hw.data(), dzo, hzo.data());
+            std::vector<float> got_p(SD, 0.0f);
+            d2h(got_p.data(), dzo, SD * sizeof(float));
+            wait();
+            const double cp = vec_cosine(got_p, ref_p);
+            CHECK(cp > 0.998, "I10: newly promoted VRAM experts match distinct CPU oracle");
+        }
+        // Small miss batch (4 distinct RAM misses + 12 distinct VRAM hits with nth=4 -> ng < 2*nth) exercises I11 row-split!
+        {
+            for (int k = 0; k < 10; ++k) { hidx[k] = 34 + k; hw[k] = 1.0f / 16.0f; }
+            hidx[10] = 0; hw[10] = 1.0f / 16.0f;
+            hidx[11] = 1; hw[11] = 1.0f / 16.0f;
+            for (int k = 12; k < 16; ++k) { hidx[k] = 44 + (k - 12); hw[k] = 1.0f / 16.0f; }
+            pool.run_layer(0, 1, dz, hz.data(), hidx.data(), hw.data(), dzo, hzo.data());
+            CHECK(pool.stats().cpu_row_split_dispatches > 0 && pool.stats().cpu_row_split_chunks > 0,
+                  "I11: row-split CPU execution active on small decode miss batch");
+        }
+
+        // Truncated bank test for I17 SSD read error surfacing
+        {
+            const std::string trunc_path = "hy4_sycl_w0123_i17_trunc.bin";
+            FILE* f = std::fopen(trunc_path.c_str(), "wb");
+            CHECK(f != nullptr, "I17: open truncated bank");
+            // Write only first 50 experts of gate (truncate well before down_off of SSD experts!)
+            for (int e = 0; e < 50; ++e) std::fwrite(eg[e].data(), 1, gb, f);
+            std::fclose(f);
+            GgufModelInfo tinfo{};
+            tinfo.shard1_path = trunc_path;
+            tinfo.swiglu_clamp = minfo.swiglu_clamp;
+            tinfo.quant_label = minfo.quant_label;
+            tinfo.expert_layers = minfo.expert_layers;
+            SyGgufExperts tpool;
+            std::string terr;
+            CHECK(tpool.init(tinfo, 2, 0.0, 0.0, 0, 0, terr), "I17: init SSD-only pool on truncated file");
+            for (int k = 0; k < 16; ++k) { hidx[k] = 48 + k; hw[k] = 1.0f / 16.0f; }
+            tpool.run_layer(0, 1, dz, hz.data(), hidx.data(), hw.data(), dzo, hzo.data());
+            CHECK(tpool.has_io_error() && tpool.stats().ssd_read_errors > 0 && !tpool.last_io_error().empty(),
+                  "I17: truncated SSD expert read surfaces explicit I/O error instead of silent garbage");
+            std::remove(trunc_path.c_str());
+        }
+        dfree(dz); dfree(dzo);
+        std::remove(bank_path.c_str());
+    }
+
+    printf("[PASS] W0123 full review remediation unit tests (F13, I2, I4, I6, I7, I10, I11, I12, I13, I14, I15, I16, I17)\n");
+}
+
 int main() {
     test_sha256();
     test_fp8_e4m3();
@@ -1962,6 +2350,7 @@ int main() {
     test_engram_multiformat_and_discovery();
     test_dfly21_compact_schema_and_bf16();
     test_wave_b_v2_wiring();
+    test_w0123_review_remediation();
     if (g_fail == 0) {
         printf("ALL HY4.1 SYCL UNIT TESTS PASSED!\n");
         return 0;

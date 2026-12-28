@@ -381,8 +381,10 @@ inline const v3::IntelSkuProfileV3& sku_profile() {
     return p;
 }
 
-// M3 + B1.4: SKU-aware VRAM-tier defaults respecting real Level Zero reported global_mem_size
+// M3 + B1.4 + I12: SKU-aware VRAM-tier defaults respecting real Level Zero reported global_mem_size
 // (32 GB Arc Pro B70 reports ~31.16 GiB; 24 GB Arc Pro B60 reports ~22.8-23.5 GiB; 12 GB Arc B580 reports ~11.6 GiB).
+inline constexpr size_t kVram24GbFloorBytes = 21ull << 30;  // 24 GB Arc Pro B60 reports ~22.8-23.5 GiB (< 24 GiB)
+
 inline int default_chunk_for_vram(size_t global_mem) {
     if (global_mem == dev_caps().global_mem) {
         const auto& sp = sku_profile();
@@ -390,11 +392,43 @@ inline int default_chunk_for_vram(size_t global_mem) {
     }
     return global_mem >= (15ull << 30) ? 4096 : 2048;
 }
-inline int default_kv_host_above_for_vram(size_t global_mem) {
-    return global_mem >= (21ull << 30) ? 131072 : 24000;
+// I12: Size-based sparse KV host-offload threshold (slot bytes: FP16=1152 B, Q8_0=672 B, Q4_0=416 B).
+inline size_t sparse_kv_slot_bytes_approx(int kv_fmt) noexcept {
+    if (kv_fmt == 1 /*KV_Q8_0*/) return 16u * 34u + 64u * 2u;  // 672 B
+    if (kv_fmt == 2 /*KV_Q4_0*/) return 16u * 18u + 64u * 2u;  // 416 B
+    return 576u * 2u;                                           // 1152 B (FP16)
+}
+inline int default_kv_host_above_for_vram(size_t global_mem, int kv_fmt = 0, int n_sparse_layers = 12) {
+    if (global_mem == 0 || n_sparse_layers <= 0) return 24000;
+    const size_t bytes_per_tok = static_cast<size_t>(n_sparse_layers) * sparse_kv_slot_bytes_approx(kv_fmt);
+    if (bytes_per_tok == 0) return 24000;
+    // >= 21 GiB (24 GB B60 / 32 GB B70): keep up to 18% of VRAM in sparse KV (262K Q8_0 / 131K+ FP16).
+    // < 21 GiB (12 GB B580 / 16 GB A770): size by 12% of VRAM instead of hardcoded 24,000 tokens.
+    const double kv_frac = (global_mem >= kVram24GbFloorBytes) ? 0.18 : 0.12;
+    const size_t budget_bytes = static_cast<size_t>(static_cast<double>(global_mem) * kv_frac);
+    const int fit_toks = static_cast<int>(std::min<size_t>(budget_bytes / bytes_per_tok, 1048576ull));
+    const int floor_toks = (global_mem >= kVram24GbFloorBytes) ? 131072 : 24000;
+    return std::max(floor_toks, (fit_toks / 4096) * 4096);
+}
+// I12: Real available-VRAM size check deciding whether full sparse KV should migrate to Host RAM.
+inline bool should_use_host_sparse_kv(size_t global_mem, size_t vram_allocated_bytes,
+                                      int max_ctx, int kv_fmt, int n_sparse_layers,
+                                      int kv_host_above, int kv_host_above_cli) noexcept {
+    if (kv_host_above_cli >= 0) return max_ctx > kv_host_above_cli;
+    if (global_mem == 0 || n_sparse_layers <= 0 || max_ctx <= 0) return max_ctx > kv_host_above;
+    const size_t slots = static_cast<size_t>(((max_ctx + 8 + 15) / 16) * 16);
+    const size_t kv_bytes = static_cast<size_t>(n_sparse_layers) * slots * sparse_kv_slot_bytes_approx(kv_fmt);
+    const size_t min_free_reserve = (global_mem >= kVram24GbFloorBytes) ? (2560ull << 20) : (2048ull << 20);
+    const size_t avail_vram = (global_mem > vram_allocated_bytes + min_free_reserve)
+                                  ? (global_mem - vram_allocated_bytes - min_free_reserve)
+                                  : 0ull;
+    const double max_kv_frac = (global_mem >= kVram24GbFloorBytes) ? 0.20 : 0.15;
+    const size_t frac_cap = static_cast<size_t>(static_cast<double>(global_mem) * max_kv_frac);
+    const size_t limit_bytes = std::min(avail_vram, frac_cap);
+    return kv_bytes > limit_bytes;
 }
 inline bool default_vision_cpu_for_vram(size_t global_mem) {
-    return global_mem < (21ull << 30);
+    return global_mem < kVram24GbFloorBytes;
 }
 // A1: Match HIP's < 36 GiB threshold so 32 GB Arc Pro B70 & 24 GB Arc Pro B60 free +5.5 GiB VRAM for hot experts
 // AND move dense BF16 trunk GEMMs onto 0 B-spill Xe2 packed Q8_0 16x32 XMX DPAS!
@@ -405,21 +439,89 @@ inline bool default_keep_emb_host_for_vram(size_t global_mem) {
     return global_mem < (36ull << 30);
 }
 
-inline size_t& dev_bytes_allocated() { static size_t b = 0; return b; }  // running total of dalloc bytes (the free-memory query of the driver reports the whole card)
-template <class T> inline T* dalloc(size_t n) {
-    T* p = sycl::malloc_device<T>(n ? n : 1, Q());
-    dev_bytes_allocated() += (n ? n : 1) * sizeof(T);
-    if (!p) {
-        fprintf(stderr, "dalloc: out of device memory (%zu bytes)\n", n * sizeof(T));
-        exit(3);
+// I15: Clear diagnostic telemetry banner when running on Alchemist (Arc A770/A750) or non-Xe2 portable fallback.
+inline std::string format_non_xe2_telemetry_banner(const v3::IntelSkuProfileV3& sp) {
+    if (sp.is_xe2_plus) return {};
+    char buf[384];
+    std::snprintf(buf, sizeof buf,
+                  "[hy4-sycl] NOTE: %s (%s, %.2f GiB VRAM) is running on the portable SG32 fallback path "
+                  "(non-Xe2; Battlemage Xe2 ESIMD XMX DPAS fast paths are inactive; performance is slower than Arc B580/B60/B70)",
+                  sp.sku_name ? sp.sku_name : "Intel GPU",
+                  sp.arch_tag ? sp.arch_tag : "generic",
+                  static_cast<double>(sp.vram_bytes) / 1073741824.0);
+    return std::string(buf);
+}
+inline void print_non_xe2_telemetry_if_needed() {
+    const std::string msg = format_non_xe2_telemetry_banner(sku_profile());
+    if (!msg.empty()) {
+        std::fprintf(stderr, "%s\n", msg.c_str());
+        std::fflush(stderr);
     }
+}
+
+inline size_t& dev_bytes_allocated() { static size_t b = 0; return b; }  // running total of dalloc bytes (the free-memory query of the driver reports the whole card)
+
+// I16: Explicit OOM ERR formatter & reporter (prints ERR oom: to BOTH stdout & stderr before exit so Strata Serve detects OOM immediately!).
+inline std::string format_oom_err_line(const char* kind, size_t req_bytes,
+                                       size_t alloc_bytes, size_t total_vram_bytes,
+                                       const char* detail = nullptr) {
+    char buf[512];
+    if (detail && detail[0] != '\0') {
+        std::snprintf(buf, sizeof buf,
+                      "ERR oom: out of %s memory requesting %.2f MiB (%zu bytes; device allocated %.2f / %.2f GiB): %s",
+                      kind ? kind : "device",
+                      static_cast<double>(req_bytes) / 1048576.0, req_bytes,
+                      static_cast<double>(alloc_bytes) / 1073741824.0,
+                      static_cast<double>(total_vram_bytes) / 1073741824.0,
+                      detail);
+    } else {
+        std::snprintf(buf, sizeof buf,
+                      "ERR oom: out of %s memory requesting %.2f MiB (%zu bytes; device allocated %.2f / %.2f GiB)",
+                      kind ? kind : "device",
+                      static_cast<double>(req_bytes) / 1048576.0, req_bytes,
+                      static_cast<double>(alloc_bytes) / 1073741824.0,
+                      static_cast<double>(total_vram_bytes) / 1073741824.0);
+    }
+    return std::string(buf);
+}
+
+[[noreturn]] inline void report_oom_and_exit(const char* kind, size_t req_bytes, const char* detail = nullptr) {
+    size_t tot_vram = 0;
+    try { tot_vram = dev_caps().global_mem; } catch (...) {}
+    const std::string msg = format_oom_err_line(kind, req_bytes, dev_bytes_allocated(), tot_vram, detail);
+    std::fprintf(stdout, "%s\n", msg.c_str());
+    std::fprintf(stderr, "%s\n", msg.c_str());
+    std::fflush(stdout);
+    std::fflush(stderr);
+    _exit(3);
+}
+
+template <class T> inline T* dalloc(size_t n) {
+    const size_t cnt = n ? n : 1;
+    const size_t bytes = cnt * sizeof(T);
+    T* p = nullptr;
+    try {
+        p = sycl::malloc_device<T>(cnt, Q());
+    } catch (const std::exception& e) {
+        report_oom_and_exit("device", bytes, e.what());
+    }
+    if (!p) {
+        report_oom_and_exit("device", bytes, "malloc_device returned nullptr");
+    }
+    dev_bytes_allocated() += bytes;
     return p;
 }
 template <class T> inline T* halloc(size_t n) {  // pinned host memory
-    T* p = sycl::malloc_host<T>(n ? n : 1, Q());
+    const size_t cnt = n ? n : 1;
+    const size_t bytes = cnt * sizeof(T);
+    T* p = nullptr;
+    try {
+        p = sycl::malloc_host<T>(cnt, Q());
+    } catch (const std::exception& e) {
+        report_oom_and_exit("host", bytes, e.what());
+    }
     if (!p) {
-        fprintf(stderr, "halloc: out of host memory (%zu bytes)\n", n * sizeof(T));
-        exit(3);
+        report_oom_and_exit("host", bytes, "malloc_host returned nullptr");
     }
     return p;
 }

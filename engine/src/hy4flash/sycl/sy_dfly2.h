@@ -25,7 +25,7 @@ namespace hy4s {
 struct SampleOpts {
     float temperature = 0.f;  // 0 = greedy
     float top_p = 1.f;
-    int top_k = 64;
+    int top_k = 0;            // I13: 0 = disabled (full vocab); > 0 = exact top-k with NO hard 64 truncation!
     float min_p = 0.f;
     float rep = 1.f, freq = 0.f, pres = 0.f;
     int last_n = 64;
@@ -36,10 +36,21 @@ struct SampleOpts {
 
 using SparseDist = std::vector<std::pair<int32_t, double>>;
 
-// Exact normalized probability distribution from a full logits row [V] under SampleOpts + history penalties.
-// Matches sy_serve's sample_host bit-for-bit: penalties -> top-k (<=64) -> temp softmax -> min_p -> top_p -> renorm.
+// I17: Full-vocab NaN/Inf scan (checks every single logit in [0, V), zero stride gaps!).
+inline bool finite_logits_full(const float* lg, int V) noexcept {
+    if (!lg || V <= 0) return false;
+    for (int i = 0; i < V; ++i) {
+        if (!std::isfinite(lg[i])) return false;
+    }
+    return true;
+}
+
+// I13: Exact normalized probability distribution from a full logits row [V] under SampleOpts + history penalties.
+// Lifts the legacy 64-token hard truncation cleanly: supports top_k=0 (full vocab), arbitrary top_k (e.g. 100..V),
+// exact temperature softmax, min_p, top_p, and renormalization! Shared by BOTH plain & SpecInfer sampled decoding!
 inline void compute_dist_full(const float* lg_in, int V, const SampleOpts& s, const std::vector<int32_t>& hist, SparseDist& out) {
     out.clear();
+    if (!lg_in || V <= 0) return;
     std::unordered_map<int32_t, int> count;
     if (s.penalties() && s.last_n > 0) {
         size_t from = hist.size() > (size_t)s.last_n ? hist.size() - (size_t)s.last_n : 0;
@@ -56,33 +67,123 @@ inline void compute_dist_full(const float* lg_in, int V, const SampleOpts& s, co
         }
         return x;
     };
-    const int K = std::min(std::max(1, s.top_k), 64);
-    std::pair<float, int> top[65];
-    int ntop = 0;
-    for (int i = 0; i < V; ++i) {
-        const float v = adj(i);
-        if (ntop < K || v > top[ntop - 1].first) {
-            int pos = ntop < K ? ntop++ : K - 1;
-            while (pos > 0 && (v > top[pos - 1].first || (v == top[pos - 1].first && i < top[pos - 1].second))) {
-                top[pos] = top[pos - 1];
-                --pos;
-            }
-            top[pos] = {v, i};
-        }
-    }
-    if (ntop == 0) return;
+
     if (s.greedy()) {
-        out.push_back({top[0].second, 1.0});
+        float best_v = -3.0e38f;
+        int best_i = 0;
+        for (int i = 0; i < V; ++i) {
+            const float v = adj(i);
+            if (v > best_v) { best_v = v; best_i = i; }
+        }
+        out.push_back({best_i, 1.0});
         return;
     }
-    double p[64];
-    const double mx = top[0].first;
+
+    const int eff_k = (s.top_k > 0 && s.top_k < V) ? s.top_k : V;
+    const double inv_t = 1.0 / (double)s.temperature;
+    std::vector<std::pair<float, int32_t>> cand;
+
+    if (eff_k < V) {
+        cand.resize((size_t)V);
+        for (int i = 0; i < V; ++i) cand[i] = {adj(i), (int32_t)i};
+        auto cmp = [](const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) {
+            return a.first > b.first || (a.first == b.first && a.second < b.second);
+        };
+        std::nth_element(cand.begin(), cand.begin() + eff_k, cand.end(), cmp);
+        cand.resize((size_t)eff_k);
+        std::sort(cand.begin(), cand.end(), cmp);
+    } else {
+        // Full-vocab exact path (top_k == 0 or top_k >= V):
+        // Pass 1: find exact max logit mx & exact softmax partition sum across ALL V tokens!
+        float mx_f = -3.0e38f;
+        for (int i = 0; i < V; ++i) {
+            const float v = adj(i);
+            if (v > mx_f) mx_f = v;
+        }
+        const double mx = (double)mx_f;
+        const bool need_sort = (s.top_p < 1.f);
+        const double min_p_cut = (s.min_p > 0.f) ? (mx + (double)s.temperature * std::log((double)s.min_p)) : -1e30;
+        // Fast exact no-sort path when min_p == 0 and top_p >= 1.0!
+        if (!need_sort && s.min_p <= 0.f) {
+            std::vector<double> probs((size_t)V);
+            double sum = 0.0;
+            for (int i = 0; i < V; ++i) {
+                const double w = std::exp(((double)adj(i) - mx) * inv_t);
+                probs[i] = w;
+                sum += w;
+            }
+            const double inv_sum = sum > 0.0 ? (1.0 / sum) : 0.0;
+            // Prune only exact-zero / sub-1e-15 numerical dust so SparseDist stays fast while 100% exact!
+            out.reserve(std::min(V, 4096));
+            double z = 0.0;
+            for (int i = 0; i < V; ++i) {
+                const double p = probs[i] * inv_sum;
+                if (p > 1e-15) {
+                    out.push_back({(int32_t)i, p});
+                    z += p;
+                }
+            }
+            if (out.empty()) { out.push_back({0, 1.0}); return; }
+            if (z > 0.0) for (auto& kv : out) kv.second /= z;
+            return;
+        }
+        // min_p and/or top_p active on full vocab: compute exact partition sum over ALL V tokens,
+        // prune tokens strictly below min_p (or < 1e-12 relative weight when top_p < 1), then sort survivors!
+        double sum_all = 0.0;
+        const double keep_cut = (s.min_p > 0.f) ? min_p_cut : (mx + (double)s.temperature * std::log(1e-12));
+        cand.reserve(std::min(V, 4096));
+        for (int i = 0; i < V; ++i) {
+            const float v = adj(i);
+            sum_all += std::exp(((double)v - mx) * inv_t);
+            if ((double)v >= keep_cut) cand.push_back({v, (int32_t)i});
+        }
+        if (cand.empty()) {
+            // Fallback: include argmax
+            for (int i = 0; i < V; ++i) {
+                if (adj(i) == mx_f) { cand.push_back({mx_f, (int32_t)i}); break; }
+            }
+        }
+        auto cmp = [](const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) {
+            return a.first > b.first || (a.first == b.first && a.second < b.second);
+        };
+        std::sort(cand.begin(), cand.end(), cmp);
+        const int n = (int)cand.size();
+        std::vector<double> p((size_t)n);
+        const double inv_sum = sum_all > 0.0 ? (1.0 / sum_all) : 0.0;
+        for (int i = 0; i < n; ++i) p[i] = std::exp(((double)cand[i].first - mx) * inv_t) * inv_sum;
+        int keep = n;
+        if (s.min_p > 0.f) {
+            const double thr = (double)s.min_p * p[0];
+            keep = 1;
+            while (keep < n && p[keep] >= thr) ++keep;
+        }
+        if (s.top_p < 1.f) {
+            double c = 0.0;
+            int k2 = 0;
+            while (k2 < keep) {
+                c += p[k2++];
+                if (c >= (double)s.top_p) break;
+            }
+            keep = std::max(1, k2);
+        }
+        double z = 0.0;
+        for (int i = 0; i < keep; ++i) z += p[i];
+        out.reserve((size_t)keep);
+        for (int i = 0; i < keep; ++i) out.push_back({cand[i].second, z > 0.0 ? (p[i] / z) : (1.0 / keep)});
+        return;
+    }
+
+    const int ntop = (int)cand.size();
+    if (ntop == 0) return;
+    std::vector<double> p((size_t)ntop);
+    const double mx = (double)cand[0].first;
     double sum = 0.0;
     for (int i = 0; i < ntop; ++i) {
-        p[i] = std::exp(((double)top[i].first - mx) / (double)s.temperature);
+        p[i] = std::exp(((double)cand[i].first - mx) * inv_t);
         sum += p[i];
     }
-    for (int i = 0; i < ntop; ++i) p[i] /= sum;
+    const double inv_sum = sum > 0.0 ? (1.0 / sum) : 0.0;
+    for (int i = 0; i < ntop; ++i) p[i] *= inv_sum;
     int keep = ntop;
     if (s.min_p > 0.f) {
         const double thr = (double)s.min_p * p[0];
@@ -100,11 +201,11 @@ inline void compute_dist_full(const float* lg_in, int V, const SampleOpts& s, co
     }
     double z = 0.0;
     for (int i = 0; i < keep; ++i) z += p[i];
-    out.reserve(keep);
-    for (int i = 0; i < keep; ++i) out.push_back({top[i].second, p[i] / z});
+    out.reserve((size_t)keep);
+    for (int i = 0; i < keep; ++i) out.push_back({cand[i].second, z > 0.0 ? (p[i] / z) : (1.0 / keep)});
 }
 
-// Normalized draft distribution over a reduced candidate subset (ids[0..N-1], scores[0..N-1]).
+// I13: Normalized draft distribution over a reduced candidate subset (ids[0..N-1], scores[0..N-1]) with NO hard 64 cap!
 inline void compute_dist_cand(const int32_t* ids, const float* scores, int N, const SampleOpts& s, const std::vector<int32_t>& hist, SparseDist& out) {
     out.clear();
     if (N <= 0) return;
@@ -113,7 +214,7 @@ inline void compute_dist_cand(const int32_t* ids, const float* scores, int N, co
         size_t from = hist.size() > (size_t)s.last_n ? hist.size() - (size_t)s.last_n : 0;
         for (size_t i = from; i < hist.size(); ++i) ++count[hist[i]];
     }
-    const int K = std::min(std::min(std::max(1, s.top_k), 64), N);
+    const int K = (s.top_k > 0) ? std::min(s.top_k, N) : N;
     std::vector<std::pair<float, int32_t>> cand((size_t)N);
     for (int i = 0; i < N; ++i) {
         float x = scores[i];
@@ -127,20 +228,22 @@ inline void compute_dist_cand(const int32_t* ids, const float* scores, int N, co
         }
         cand[i] = {x, id};
     }
-    std::partial_sort(cand.begin(), cand.begin() + K, cand.end(),
-                      [](const auto& a, const auto& b) { return a.first > b.first || (a.first == b.first && a.second < b.second); });
+    auto cmp = [](const auto& a, const auto& b) { return a.first > b.first || (a.first == b.first && a.second < b.second); };
+    if (K < N) std::partial_sort(cand.begin(), cand.begin() + K, cand.end(), cmp);
+    else std::sort(cand.begin(), cand.end(), cmp);
     if (s.greedy()) {
         out.push_back({cand[0].second, 1.0});
         return;
     }
-    double p[64];
-    const double mx = cand[0].first;
+    std::vector<double> p((size_t)K);
+    const double mx = (double)cand[0].first;
     double sum = 0.0;
     for (int i = 0; i < K; ++i) {
         p[i] = std::exp(((double)cand[i].first - mx) / (double)s.temperature);
         sum += p[i];
     }
-    for (int i = 0; i < K; ++i) p[i] /= sum;
+    const double inv_sum = sum > 0.0 ? (1.0 / sum) : 0.0;
+    for (int i = 0; i < K; ++i) p[i] *= inv_sum;
     int keep = K;
     if (s.min_p > 0.f) {
         const double thr = (double)s.min_p * p[0];
@@ -158,8 +261,8 @@ inline void compute_dist_cand(const int32_t* ids, const float* scores, int N, co
     }
     double z = 0.0;
     for (int i = 0; i < keep; ++i) z += p[i];
-    out.reserve(keep);
-    for (int i = 0; i < keep; ++i) out.push_back({cand[i].second, p[i] / z});
+    out.reserve((size_t)keep);
+    for (int i = 0; i < keep; ++i) out.push_back({cand[i].second, z > 0.0 ? (p[i] / z) : (1.0 / keep)});
 }
 
 inline int32_t sample_from_dist(const SparseDist& dist, std::mt19937_64& rng) {
@@ -369,6 +472,7 @@ inline void dfly_lists_impl(const int32_t* dkeys_base, const int32_t* dnkc_base,
         if (tid == 0) dnk[j] = n + j + 1;
     });
 }
+// I17: Batched row argmax with zero-cost full-vocab NaN/Inf detection (sets out[row] = -1 on any non-finite logit!)
 inline void argmax_rows(const float* logits, int V, int32_t* out, int rows) {
     Q().parallel_for(NR(rows, 1024), [=](sycl::nd_item<1> it) REQD_SG32 {
         float* sv = lmem<float, 32>(it);
@@ -377,8 +481,13 @@ inline void argmax_rows(const float* logits, int V, int32_t* out, int rows) {
         const float* lg = logits + (size_t)it.get_group(0) * V;
         float bv = -3.0e38f;
         int bi = 0;
-        for (int i = tid; i < V; i += 1024)
-            if (lg[i] > bv) { bv = lg[i]; bi = i; }
+        int bad = 0;
+        for (int i = tid; i < V; i += 1024) {
+            const float v = lg[i];
+            if (!sycl::isfinite(v)) bad = 1;
+            else if (v > bv) { bv = v; bi = i; }
+        }
+        const int any_bad = sycl::reduce_over_group(it.get_group(), bad, sycl::bit_or<int>());
         for (int o = 16; o > 0; o >>= 1) {
             const float ov = shfl_xor(it, bv, o);
             const int oi = shfl_xor(it, bi, o);
@@ -387,6 +496,10 @@ inline void argmax_rows(const float* logits, int V, int32_t* out, int rows) {
         if ((tid & 31) == 0) { sv[tid >> 5] = bv; si[tid >> 5] = bi; }
         sycl::group_barrier(it.get_group());
         if (tid == 0) {
+            if (any_bad != 0) {
+                out[it.get_group(0)] = -1;
+                return;
+            }
             float b2 = sv[0];
             int i2 = si[0];
             for (int q = 1; q < 32; ++q)
@@ -604,6 +717,7 @@ struct DFly2 {
     long n_draft = 0;
     long n_chain_evals = 0;
     long n_early_exits = 0;
+    uint64_t graph_captures = 0;  // I5: Track DFly command_graph captures so Spec excludes them from timing!
     turbo_v3::DflySlimStatsV3 slim_stats{};
 
 #if HY4S_HAS_GRAPH
@@ -1164,13 +1278,16 @@ struct DFly2 {
             dk.kv_tier = (r.kv_resident_on && r.kv_using_res) ? 1 : 0;
             size_t max_ws = 0;
             for (int d = 0; d < 5; ++d) {
-                if (r.cap_list[d]) dk.list_mask |= (1 << d);
+                const bool ul = r.cap_list[d] && (!is_v21 || turbo_v3::dfly_split_kv_engaged_v3(a));
+                if (ul) dk.list_mask |= (1 << d);
                 MlaAttnArgs ma;
                 ma.M = B; ma.NH = 32; ma.p0 = a; ma.cache_slots = r.slots_sparse;
-                if (r.cap_list[d]) { ma.mode = MLA_LIST; ma.kmax = lstride; }
+                if (ul) { ma.mode = MLA_LIST; ma.kmax = lstride; }
                 else ma.mode = MLA_CAUSAL;
-                mla_choose_splits(ma, dk.TK[d], dk.S[d], dk.tps[d]);
-                max_ws = std::max(max_ws, mla_workspace_bytes(ma));
+                // I7: Strip unused FP16 split fields when kv_fmt != KV_FP16!
+                make_graph_key_mla_fields(r.kv_fmt, xe2::esimd_enabled(), ma, g_mla_batch_invariant != 0,
+                                          dk.TK[d], dk.S[d], dk.tps[d]);
+                if (r.kv_fmt == KV_FP16) max_ws = std::max(max_ws, mla_workspace_bytes(ma));
                 if (r.kv_fmt == KV_Q8_0 && xe2::esimd_enabled()) {
                     MlaAttnArgs m1 = ma; m1.M = 1;
                     const int sp = std::max(mla_v2::mla_q8_choose_splits(ma), mla_v2::mla_q8_choose_splits(m1));
@@ -1190,6 +1307,7 @@ struct DFly2 {
                     draft_backbone_body(a, row, K, r.d_step, dk.TK, dk.S, dk.tps);
                     cg.end_recording(Q());
                     dgraphs_.push_back(DraftGraphEntry{dk, std::make_unique<ExecGraph>(cg.finalize())});
+                    ++graph_captures;
                     eg = dgraphs_.back().exec.get();
                 } catch (const sycl::exception& e) {
                     fprintf(stderr, "[dfly2-graph] capture failed (%s), eager fallback\n", e.what());
@@ -1315,8 +1433,10 @@ struct DFly2 {
             float conf;
             float reach;
             SparseDist qdist;
+            int sibling_rank = 0;  // 0 = primary (q1), 1 = secondary alt (q2 = q1 | != y1)
         };
         std::vector<Cand> frontier;
+        std::vector<Cand> deferred_alt;  // I13: Hold secondary candidate y2 until primary y1 is committed to tree!
         std::vector<float> full_lg;
         std::vector<int32_t> branch_hist;
         auto expand = [&](int u) {
@@ -1344,13 +1464,13 @@ struct DFly2 {
                     }
                 }
                 const float r1 = (float)(r_u * p_acc);
-                frontier.push_back({u, d_next, id1, cf, r1, {}});
+                frontier.push_back({u, d_next, id1, cf, r1, {}, 0});
                 if (enable_tree && id2 >= 0 && id2 != id1) {
                     const double gap = std::max(0.0, (double)(s1 - s2));
                     const double ratio2 = std::exp(-gap);
-                    const double p2 = std::min(1.0 - p_acc, p_acc * ratio2 * 0.85);
+                    const double p2 = std::min({1.0 - p_acc, p_acc * ratio2 * 0.85, p_acc * 0.99});
                     if (p2 > 0.05) {
-                        frontier.push_back({u, d_next, id2, (float)std::clamp(p2, 0.01, 0.95), (float)(r_u * p2), {}});
+                        deferred_alt.push_back({u, d_next, id2, (float)std::clamp(p2, 0.01, 0.95), (float)(r_u * p2), {}, 1});
                     }
                 }
             } else {
@@ -1369,7 +1489,7 @@ struct DFly2 {
                 if (q1.empty()) return;
                 const int32_t y1 = sample_from_dist(q1, *rng);
                 const float r1 = (float)(r_u * p_acc);
-                frontier.push_back({u, d_next, y1, cf, r1, q1});
+                frontier.push_back({u, d_next, y1, cf, r1, q1, 0});
                 if (enable_tree && q1.size() >= 2) {
                     SparseDist q2;
                     double z2 = 0.0;
@@ -1380,9 +1500,11 @@ struct DFly2 {
                         for (const auto& kv : q1)
                             if (kv.first != y1) q2.push_back({kv.first, kv.second / z2});
                         const int32_t y2 = sample_from_dist(q2, *rng);
-                        const double p2 = std::min(1.0 - p_acc, z2 * 0.75);
+                        // I13: Cap p2 < p_acc AND defer y2 until y1 is added to tree so y1 (q1) is ALWAYS
+                        // verified strictly BEFORE y2 (q2 = q1 | != y1) in SpecInfer sequential rejection!
+                        const double p2 = std::min({1.0 - p_acc, z2 * 0.75, p_acc * 0.99});
                         if (p2 > 0.05) {
-                            frontier.push_back({u, d_next, y2, (float)std::clamp(p2, 0.01, 0.95), (float)(r_u * p2), std::move(q2)});
+                            deferred_alt.push_back({u, d_next, y2, (float)std::clamp(p2, 0.01, 0.95), (float)(r_u * p2), std::move(q2), 1});
                         }
                     }
                 }
@@ -1408,6 +1530,17 @@ struct DFly2 {
             node_conf[idx] = chosen.conf;
             node_reach[idx] = chosen.reach;
             if (node_qdist) node_qdist->push_back(std::move(chosen.qdist));
+            // I13: Unlock deferred sibling y2 ONLY AFTER its primary sibling y1 is committed to tree!
+            if (chosen.sibling_rank == 0 && !deferred_alt.empty()) {
+                for (auto it = deferred_alt.begin(); it != deferred_alt.end(); ) {
+                    if (it->parent == chosen.parent && it->depth == chosen.depth) {
+                        frontier.push_back(std::move(*it));
+                        it = deferred_alt.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+            }
             if (tree.M < max_nodes && chosen.depth < K && (early_cut <= 0.f || chosen.reach >= early_cut)) {
                 expand(idx);
             }
@@ -1438,13 +1571,15 @@ struct DFly2 {
             dk.kv_tier = (r.kv_resident_on && r.kv_using_res) ? 1 : 0;
             size_t max_ws = 0;
             for (int d = 0; d < 5; ++d) {
-                if (r.cap_list[d]) dk.list_mask |= (1 << d);
+                const bool ul = r.cap_list[d] && (!is_v21 || turbo_v3::dfly_split_kv_engaged_v3(a));
+                if (ul) dk.list_mask |= (1 << d);
                 MlaAttnArgs ma;
                 ma.M = B; ma.NH = 32; ma.p0 = a; ma.cache_slots = r.slots_sparse;
-                if (r.cap_list[d]) { ma.mode = MLA_LIST; ma.kmax = lstride; }
+                if (ul) { ma.mode = MLA_LIST; ma.kmax = lstride; }
                 else ma.mode = MLA_CAUSAL;
-                mla_choose_splits(ma, dk.TK[d], dk.S[d], dk.tps[d]);
-                max_ws = std::max(max_ws, mla_workspace_bytes(ma));
+                make_graph_key_mla_fields(r.kv_fmt, xe2::esimd_enabled(), ma, g_mla_batch_invariant != 0,
+                                          dk.TK[d], dk.S[d], dk.tps[d]);
+                if (r.kv_fmt == KV_FP16) max_ws = std::max(max_ws, mla_workspace_bytes(ma));
                 if (r.kv_fmt == KV_Q8_0 && xe2::esimd_enabled()) {
                     MlaAttnArgs m1 = ma; m1.M = 1;
                     const int sp = std::max(mla_v2::mla_q8_choose_splits(ma), mla_v2::mla_q8_choose_splits(m1));
@@ -1464,6 +1599,7 @@ struct DFly2 {
                     draft_body(a, row, K, r.d_step, dk.TK, dk.S, dk.tps);
                     cg.end_recording(Q());
                     dgraphs_.push_back(DraftGraphEntry{dk, std::make_unique<ExecGraph>(cg.finalize())});
+                    ++graph_captures;
                     eg = dgraphs_.back().exec.get();
                 } catch (const sycl::exception& e) {
                     fprintf(stderr, "[dfly2-graph] capture failed (%s), eager fallback\n", e.what());

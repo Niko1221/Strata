@@ -62,7 +62,7 @@ static int export_tokenizer(const std::string& file, const std::string& dir) {
 // `strata-hy4 --info [FILE.{strata,gguf}]`: one line of key=value facts, no GPU needed.
 static int print_info(const std::string& file) {
     if (file.empty()) {
-        printf("arch=hy4flash engine=hy4-serve-sycl-0 backend=sycl formats=gguf,strata drafter=dfly2.1,dfly2,mtp42 spec_tree=1 spec_prob=1 lcp_resume=1 kv=fp16,q8_0,q4_0 images=1 version=%s\n", STRATA_VERSION_STR);
+        printf("arch=hy4flash engine=hy4-serve-sycl-0 backend=sycl formats=gguf,strata drafter=dfly2.1,dfly2 spec_tree=1 spec_prob=1 lcp_resume=1 kv=fp16,q8_0,q4_0 images=1 version=%s\n", STRATA_VERSION_STR);
         return 0;
     }
     if (is_gguf_file(file)) {
@@ -88,9 +88,8 @@ static int print_info(const std::string& file) {
                 fprintf(stderr, "gguf info: %s\n", err.c_str());
                 return 1;
             }
-            printf("arch=hy4flash format=gguf quant=%s layers=%d hidden=%d vocab=%d experts=%d eos=%d drafter=%s images=1 backend=sycl\n",
-                   gi.quant_label.c_str(), m.c.n_layers, m.c.hidden, m.c.vocab, m.c.n_experts, m.c.eos,
-                   gi.has_blk42_mtp ? "dfly2.1,mtp42" : "dfly2.1");
+            printf("arch=hy4flash format=gguf quant=%s layers=%d hidden=%d vocab=%d experts=%d eos=%d drafter=dfly2.1 images=1 backend=sycl\n",
+                   gi.quant_label.c_str(), m.c.n_layers, m.c.hidden, m.c.vocab, m.c.n_experts, m.c.eos);
             return 0;
         } catch (const std::exception& e) {
             fprintf(stderr, "open: %s\n", e.what());
@@ -291,7 +290,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-index") no_index = true;
         else if (a == "--prof") prof = true;
         else if (a == "--prof2") prof2 = true;
-        else if (a == "--draft") draft = nxt();  // off | dfly2 | dfly21 | mtp | auto
+        else if (a == "--draft" || a == "--drafting") draft = nxt();  // off | dfly2 | dfly21 | auto (F13)
         else if (a == "--spec-k" || a == "--draft-max" || a == "--draft-tokens") { scfg.K = atoi(nxt().c_str()); spec_k_explicit = true; }
         else if (a == "--spec-fixed") scfg.adaptive = false;
         else if (a == "--spec-cut") scfg.cut = (float)atof(nxt().c_str());
@@ -399,7 +398,7 @@ int main(int argc, char** argv) {
         so.index_topk = index_topk;
         so.threads = threads;
         so.gx_mb = gx_mb;
-        so.kv_host_above = kv_host_above >= 0 ? kv_host_above : default_kv_host_above_for_vram(dev_caps().global_mem);
+        so.kv_host_above = kv_host_above >= 0 ? kv_host_above : default_kv_host_above_for_vram(dev_caps().global_mem, kv_fmt);
         so.kv_host_above_cli = kv_host_above;
         so.kv_resident = kv_resident_arg;
         so.kv_fmt = kv_fmt;
@@ -440,6 +439,7 @@ int main(int argc, char** argv) {
         fprintf(stderr, "[gpu] %s, %.2f GiB (runtime: %s, sg8=%d sg16=%d xmx8=%d xmx16=%d graph=%d onemkl=%d)\n",
                 caps.name.c_str(), caps.global_mem / 1073741824.0, caps.platform.c_str(),
                 (int)caps.has_sg8, (int)caps.has_sg16, (int)caps.has_xmx_sg8, (int)caps.has_xmx_sg16, (int)caps.has_graph, (int)onemkl_enabled());
+        print_non_xe2_telemetry_if_needed();  // I15: clear Alchemist/A770 fallback banner
         SyModel g;
         std::string err;
         if (!g.load(model, err)) {
@@ -459,9 +459,14 @@ int main(int argc, char** argv) {
         const int T0 = (int)tok.size();
         if (max_ctx <= 0) max_ctx = std::max(T0 + gen + 16, 131072);
         const int Tc = chunk > 0 ? chunk : default_chunk_for_vram(caps.global_mem);
-        std::string resolved_dfly21 = draft_model;
-        if (g.is_gguf && resolved_dfly21.empty()) resolved_dfly21 = discover_dfly21_gguf(model);
-        const bool spec_mode = (draft == "dfly2" || draft == "dfly21" || (draft == "auto" && (!resolved_dfly21.empty() || (!g.is_gguf && manifest_has_drafter(g.man))))) && gen > 0;
+        // F13: Strictly honor `--draft off`: NEVER auto-discover a sibling DFly2.1 GGUF when draft == "off"!
+        const DraftResolution dres = resolve_draft_selection(draft, draft_model, model, g.is_gguf, !g.is_gguf && manifest_has_drafter(g.man), Tc);
+        if (!dres.error.empty()) {
+            fprintf(stderr, "ERR %s\n", dres.error.c_str());
+            return 2;
+        }
+        const std::string& resolved_dfly21 = dres.resolved_dfly21;
+        const bool spec_mode = dres.want_dfly && gen > 0;
         hy4::CpuExperts ucx;
         SyVramExpertCache vcache;
         SyPeerExperts peers;
@@ -481,8 +486,9 @@ int main(int argc, char** argv) {
             r.kv_fmt = KV_Q8_0;
         }
         r.route_prior_lambda = route_prior;
-        r.kv_host_above = kv_host_above >= 0 ? kv_host_above : default_kv_host_above_for_vram(caps.global_mem);
-        if (kv_host_above < 0 && r.kv_fmt == KV_Q8_0 && caps.global_mem >= (24ull << 30)) {
+        r.kv_host_above = kv_host_above >= 0 ? kv_host_above : default_kv_host_above_for_vram(caps.global_mem, r.kv_fmt);
+        // I12: Use consistent 21 GiB threshold so 24 GB Arc Pro B60 (~22.8-23.5 GiB) keeps 128K-262K Q8_0 KV in VRAM!
+        if (kv_host_above < 0 && r.kv_fmt == KV_Q8_0 && caps.global_mem >= kVram24GbFloorBytes) {
             r.kv_host_above = std::max(r.kv_host_above, 262144);
         }
         r.kv_host_above_cli = kv_host_above;
@@ -544,6 +550,7 @@ int main(int argc, char** argv) {
         print_hy4_v2_active_features(g, r, spec_mode ? (df.is_v21 ? "dfly2.1" : "dfly2") : "off", spec_mode ? scfg.K : 0);
         print_hy4_v3_active_features(g, r, spec_mode ? (df.is_v21 ? "dfly2.1" : "dfly2") : "off", spec_mode ? scfg.K : 0, false);
         print_hy4_pp_turbo_active_features(g, r);
+        print_hy4_w0123_active_features(r, spec_mode ? (df.is_v21 ? "dfly2.1" : "dfly2") : "off");
         (void)warm;
         if (load_only) return 0;
         // Start Chunk 0 Engram NVMe fetch upfront when using chunk-major prefill (Layer-Major runs its own async Engram loader!)
@@ -808,6 +815,10 @@ int main(int argc, char** argv) {
                 int32_t nx = 0;
                 d2h(&nx, r.d_argmax, 4);
                 wait();
+                if (nx < 0) {
+                    fprintf(stderr, "ERR nonfinite logits at decode step %d\n", s);
+                    return 1;
+                }
                 if (std::getenv("HY4S_LOGSUM")) {  // analysis: FNV-1a hash of the exact bits of every decode step's logits (run-to-run determinism: compare two runs step by step)
                     std::vector<float> lrow(V);
                     d2h(lrow.data(), r.logits, (size_t)V * 4);
@@ -875,10 +886,12 @@ int main(int argc, char** argv) {
         if (r.gguf_exp && r.gguf_exp->active()) {
             const auto& gs = r.gguf_exp->stats();
             const uint64_t tot = gs.vram_hits + gs.cpu_ram_hits + gs.cpu_ssd_hits;
-            fprintf(stderr, "[gguf-experts] vram %llu (%.1f%%) ram %llu (prepack %llu) ssd %llu (%.2f GB) pingpong %llu promotions %llu gpu %.2f s cpu %.2f s\n",
+            fprintf(stderr, "[gguf-experts] vram %llu (%.1f%%) ram %llu (prepack %llu, evict2ram %llu) ssd %llu (%.2f GB) warmup %llu pingpong %llu promotions %llu gpu %.2f s cpu %.2f s\n",
                     (unsigned long long)gs.vram_hits, tot ? 100.0 * gs.vram_hits / tot : 0.0,
                     (unsigned long long)gs.cpu_ram_hits, (unsigned long long)gs.ram_prepack_hits,
+                    (unsigned long long)gs.vram_evicts_to_ram,
                     (unsigned long long)gs.cpu_ssd_hits, gs.ssd_bytes / 1e9,
+                    (unsigned long long)gs.prefill_warmup_swaps,
                     (unsigned long long)gs.pingpong_waves, (unsigned long long)gs.promotions,
                     gs.gpu_seconds, gs.cpu_seconds);
         }
@@ -894,6 +907,11 @@ int main(int argc, char** argv) {
         print_hy4_v2_dispatch_stats(r);
         print_hy4_v3_dispatch_stats(r);
         print_hy4_pp_turbo_dispatch_stats(r);
+        print_hy4_w0123_dispatch_stats(r);
+    } catch (const std::bad_alloc& e) {
+        fprintf(stdout, "ERR oom: %s\n", e.what());
+        fprintf(stderr, "ERR oom: %s\n", e.what());
+        return 3;
     } catch (const sycl::exception& e) {
         fprintf(stderr, "SYCL exception: %s\n", e.what());
         return 4;

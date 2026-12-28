@@ -252,10 +252,20 @@ int mla_q8_choose_splits(const MlaAttnArgs& a) {
     if (a.mode == MLA_WINDOW) est_keys = std::min(est_keys, a.window);
     else if (a.mode == MLA_LIST) est_keys = a.kmax > 0 ? a.kmax : 2048;
     if (est_keys <= 256 || base_wgs >= 64) return 1;
-    // Arc Pro B70 has 32 Xe2 cores -> target >= 64..128 WGs to saturate memory BW on decode/verify!
-    int want = std::max(1, 64 / std::max(1, base_wgs));
-    int max_by_keys = std::max(1, est_keys / 128);
-    int s = std::min({want, max_by_keys, 16});
+    // I7: Coarse split buckets prevent redundant short-chat (<2048) command_graph re-captures
+    // while keeping steady-state SWA (4 splits) and >=2K Sparse MLA_LIST (16 splits) identical!
+    const int want = std::max(1, 64 / std::max(1, base_wgs));
+    int s = 1;
+    if (a.mode == MLA_WINDOW) {
+        s = 4;  // Single transition at est_keys == 257; constant 4 splits thereafter.
+    } else if (a.mode == MLA_LIST) {
+        const int max_by_keys = std::max(1, est_keys / 128);
+        s = std::min({want, max_by_keys, 16});
+    } else {
+        // MLA_CAUSAL: coarse buckets {1 (<=256), 4 (257..2048), 16 (>2048)} -> at most 1 transition in 0..2047!
+        s = (est_keys <= 2048) ? 4 : 16;
+    }
+    s = std::min({s, want, 16});
     return std::max(1, s);
 }
 

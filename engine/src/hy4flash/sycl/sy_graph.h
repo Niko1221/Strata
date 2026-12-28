@@ -248,6 +248,27 @@ inline bool setup_experts_unified(const std::string& model_path, int threads, do
     return true;
 }
 
+// I7: Pure graph-key MLA split field builder (unit-testable!).
+// For KV_FP16, populates (TK, S, tps) via FP16 mla_choose_splits().
+// For KV_Q8_0 / KV_Q4_0, strips unused FP16 (TK, tps) fields completely and stores ONLY the
+// coarse Q8_0 split count in S (at most 2 values across 0..2047 instead of ~44 captures/width!).
+inline void make_graph_key_mla_fields(int kv_fmt, bool xe2_on, const MlaAttnArgs& a, bool batch_inv,
+                                      int& out_TK, int& out_S, int& out_tps) {
+    if (kv_fmt == KV_FP16) {
+        mla_choose_splits(a, out_TK, out_S, out_tps);
+        return;
+    }
+    out_TK = 0;
+    out_tps = 0;
+    if (kv_fmt == KV_Q8_0 && xe2_on) {
+        MlaAttnArgs a_eff = a;
+        if (batch_inv && a_eff.M <= 8) a_eff.M = 1;
+        out_S = mla_v2::mla_q8_choose_splits(a_eff);
+    } else {
+        out_S = 0;
+    }
+}
+
 class Runner {
 public:
     SyModel& g;
@@ -769,8 +790,11 @@ public:
                 if (kcache[il] != nullptr) continue;  // SWA already allocated in partial fallback
                 const int slots = c.is_swa[il] ? ring : slots_sparse;
                 const size_t by = mla_cache_bytes_fmt(slots, kv_fmt);
-                // Put sparse KV in VRAM if card has >= 14 GiB and max_ctx fits comfortably; otherwise host-mapped for > kv_host_above
-                const bool host_kv = !c.is_swa[il] && max_ctx > kv_host_above;
+                // I12: Decide sparse KV Host-RAM migration by real available VRAM bytes (not hardcoded 24,000 tok!).
+                const bool host_kv = !c.is_swa[il] &&
+                                     should_use_host_sparse_kv(dev_caps().global_mem, dev_bytes_allocated(),
+                                                               max_ctx, kv_fmt, n_sparse_layers,
+                                                               kv_host_above, kv_host_above_cli);
                 if (host_kv) {
                     kcache[il] = (half*)halloc<uint8_t>(by);
                     std::memset(kcache[il], 0, by);
@@ -1837,9 +1861,10 @@ public:
         k.is_tree = is_tree ? 1 : 0;
         k.kv_tier = (kv_resident_on && kv_using_res) ? 1 : 0;
         k.v2_prelaunch = v2_pre_any ? 1 : 0;
-        mla_choose_splits(a_swa, k.swa_TK, k.swa_S, k.swa_tps);
-        mla_choose_splits(a_sp, k.sp_TK, k.sp_S, k.sp_tps);
-        size_t need_ws = std::max(mla_workspace_bytes(a_swa), mla_workspace_bytes(a_sp));
+        // I7: Strip unused FP16 split fields when kv_fmt != KV_FP16 so short chats (< 2,048) never thrash captures!
+        make_graph_key_mla_fields(kv_fmt, xe2::esimd_enabled(), a_swa, g_mla_batch_invariant != 0, k.swa_TK, k.swa_S, k.swa_tps);
+        make_graph_key_mla_fields(kv_fmt, xe2::esimd_enabled(), a_sp, g_mla_batch_invariant != 0, k.sp_TK, k.sp_S, k.sp_tps);
+        size_t need_ws = (kv_fmt == KV_FP16) ? std::max(mla_workspace_bytes(a_swa), mla_workspace_bytes(a_sp)) : 0u;
         if (kv_fmt == KV_Q8_0 && xe2::esimd_enabled()) {
             MlaAttnArgs a1s = a_swa; a1s.M = 1;
             MlaAttnArgs a1p = a_sp; a1p.M = 1;
@@ -1973,8 +1998,16 @@ public:
                 const double tc = now_s();
                 gguf_exp->finish_decode_with_prelaunched_vram(il - 1, T, z_f, h_z, h_idx, h_w, zout_gpu_f, zout_f, h_zout);
                 t_cpu_exp += now_s() - tc;
+                if (gguf_exp->has_io_error()) {
+                    err = gguf_exp->last_io_error();
+                    return false;
+                }
             } else {
                 run_routed_experts(il, T, false);
+                if (gguf_exp && gguf_exp->has_io_error()) {
+                    err = gguf_exp->last_io_error();
+                    return false;
+                }
             }
             Q().ext_oneapi_graph(*gs->g_post_next[il]);
         }
@@ -2029,6 +2062,10 @@ public:
             maybe_dump("x_L" + std::to_string(il) + "_attn", T, 4 * HID, x, 4);
             if (prof) { wait(); double tb = now_s(); (c.is_swa[il] ? p_attn_swa : p_attn_sp) += tb - ta; ta = tb; }
             mlp_layer(il, T);
+            if (gguf_exp && gguf_exp->has_io_error()) {
+                err = gguf_exp->last_io_error();
+                return false;
+            }
             maybe_dump("x_L" + std::to_string(il) + "_mlp", T, 4 * HID, x, 4);
             if (prof) { wait(); double tb = now_s(); (il == 0 ? p_mlp0 : p_moe) += tb - ta; }
         }
@@ -2054,7 +2091,9 @@ public:
                                      int& last_T_out, std::string& err,
                                      const std::function<bool(int /*done*/, int /*total*/)>& progress_cb = nullptr) {
         const int N_rem = T0 - start;
-        if (N_rem <= Tc || vis != nullptr || !g.is_gguf || !gguf_exp || !gguf_exp->all_layers_raw_v2() ||
+        // I14: Allow Layer-Major prefill on subsequent text-only turns of a vision chat (when vis->n_rows == 0)!
+        const bool vis_has_uncached_rows = (vis != nullptr && vis->n_rows > 0);
+        if (N_rem <= Tc || vis_has_uncached_rows || !g.is_gguf || !gguf_exp || !gguf_exp->all_layers_raw_v2() ||
             gguf_exp->has_peers() || dump || tap || !force_route_dir.empty()) {
             // Fall back cleanly to standard chunk-major prefill
             int done = start;
@@ -2410,7 +2449,9 @@ public:
                                                         sc_idx.data(), sc_w.data(), zout_sc_dev)) {
                         sc_eng.wait_done();
                         free_sc_gpu();
-                        err = "layer-major MoE superchunk sweep failed at layer " + std::to_string(il);
+                        err = gguf_exp->has_io_error()
+                                  ? gguf_exp->last_io_error()
+                                  : ("layer-major MoE superchunk sweep failed at layer " + std::to_string(il));
                         return false;
                     }
                     t_cpu_exp += now_s() - tc;
@@ -2500,6 +2541,7 @@ public:
                     else linear_auto(lm.fmt, tw("lm_head.weight"), (int)lm.rows(), (int)lm.cols(), hfin, logits, n, g.is_rp("lm_head.weight"));
                     cg.end_recording(Q());
                     g_head_[n] = std::make_unique<ExecGraph>(cg.finalize());
+                    ++graph_captures;
                 } catch (const sycl::exception&) {
                     graph_enabled = false;
                 }
@@ -2801,6 +2843,51 @@ inline void print_hy4_pp_turbo_dispatch_stats(const Runner& r) {
         r.last_superchunk_S,
         r.layer_major_pinned_usm,
         (unsigned long long)r.pf_prequant_reuse_hits);
+    std::fflush(stderr);
+}
+
+// W0123 Review-Closure Rule-2 Zero-Env Telemetry (F13, I2, I4, I5, I6, I7, I10, I11, I12, I13, I14, I15, I16, I17)
+inline void print_hy4_w0123_active_features(const Runner& r, const char* drafter_name) {
+    const auto& sp = sku_profile();
+    const bool gexp_on = (r.gguf_exp && r.gguf_exp->active());
+    std::fprintf(stderr,
+        "HY4_FLASH_SYCL_W0123_ACTIVE_FEATURES backend=sycl sku=%s arch_tag=%s vram_gib=%.2f "
+        "f13_draft_off_strict=1 i2_vram_evict_to_ram=%d i4_2card_layout_aligned=1 "
+        "i5_dfly_capture_exclude=1 i5_plain_probe_64=1 i6_dead_mtp_removed=1 "
+        "i7_q8_graph_key_trimmed=1 i10_all_layer_warmup=%d i11_cpu_spin_rowsplit=%d "
+        "i12_b60_21gib_kv_size=1 i13_exact_sampled_fullvocab=1 i14_vision_slice_scoped=1 "
+        "i15_alchemist_fallback=%d i16_oom_err_stdout=1 i17_ssd_err_and_nan_guard=1 "
+        "drafter=%s kv=%s kv_host_above=%d\n",
+        sp.sku_name, sp.arch_tag, dev_caps().global_mem / 1073741824.0,
+        gexp_on ? 1 : 0, gexp_on ? 1 : 0, gexp_on ? 1 : 0,
+        sp.is_xe2_plus ? 0 : 1,
+        drafter_name ? drafter_name : "off", hy4s_kv_fmt_name(r.kv_fmt), r.kv_host_above);
+    std::fflush(stderr);
+}
+
+inline void print_hy4_w0123_dispatch_stats(const Runner& r,
+                                           uint64_t dfly_cap_excl = 0,
+                                           uint64_t dfly_plain_probes = 0) {
+    GgufExpertStats gs{};
+    if (r.gguf_exp && r.gguf_exp->active()) gs = r.gguf_exp->stats();
+    std::fprintf(stderr,
+        "HY4_FLASH_SYCL_W0123_DISPATCH_STATS vram_evicts_to_ram=%llu ram_swaps_ssd=%llu "
+        "prefill_warmup_swaps=%llu cpu_spin_wakes=%llu cpu_sleep_wakes=%llu "
+        "cpu_row_split_dispatches=%llu cpu_row_split_chunks=%llu "
+        "graph_captures=%llu graph_replays=%llu dfly_cap_excluded=%llu dfly_plain_probes=%llu "
+        "ssd_read_errors=%llu\n",
+        (unsigned long long)gs.vram_evicts_to_ram,
+        (unsigned long long)gs.ram_swaps_from_ssd_promo,
+        (unsigned long long)gs.prefill_warmup_swaps,
+        (unsigned long long)gs.cpu_pool_spin_wakes,
+        (unsigned long long)gs.cpu_pool_sleep_wakes,
+        (unsigned long long)gs.cpu_row_split_dispatches,
+        (unsigned long long)gs.cpu_row_split_chunks,
+        (unsigned long long)r.graph_captures,
+        (unsigned long long)r.graph_replays,
+        (unsigned long long)dfly_cap_excl,
+        (unsigned long long)dfly_plain_probes,
+        (unsigned long long)gs.ssd_read_errors);
     std::fflush(stderr);
 }
 

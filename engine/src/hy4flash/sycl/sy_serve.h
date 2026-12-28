@@ -206,7 +206,8 @@ inline bool parse_gen(const std::string& line, GenReq& r, std::string& err) {
         double d = atof(val.c_str());
         if (key == "temperature") r.s.temperature = (float)d;
         else if (key == "top_p") r.s.top_p = (float)d;
-        else if (key == "top_k") { const int tk = (int)d; r.s.top_k = (tk <= 0) ? 64 : std::max(1, std::min(64, tk)); }
+        // I13: Lift hardcoded top-64 truncation! top_k <= 0 means disabled (full vocab); top_k > 0 is honored verbatim.
+        else if (key == "top_k") { const int tk = (int)d; r.s.top_k = (tk <= 0) ? 0 : tk; }
         else if (key == "min_p") r.s.min_p = (float)d;
         else if (key == "penalty_repeat") r.s.rep = (float)d;
         else if (key == "penalty_freq") r.s.freq = (float)d;
@@ -239,61 +240,31 @@ inline bool parse_gen(const std::string& line, GenReq& r, std::string& err) {
     return true;
 }
 
-// sampling on the host from the fp32 logits of the last position: penalties, top-k candidates (<= 64), temperature softmax, min_p, top_p, draw
-inline int sample_host(float* lg, int V, const SampleOpts& s, const std::vector<int32_t>& hist, std::mt19937_64& rng) {
-    if (s.penalties() && s.last_n > 0) {
-        size_t from = hist.size() > (size_t)s.last_n ? hist.size() - (size_t)s.last_n : 0;
-        std::unordered_map<int32_t, int> count;
-        for (size_t i = from; i < hist.size(); ++i) ++count[hist[i]];
-        for (auto& kv : count) {
-            if (kv.first < 0 || kv.first >= V) continue;
-            float& x = lg[kv.first];
-            if (s.rep != 1.f) x = x > 0 ? x / s.rep : x * s.rep;
-            x -= (float)kv.second * s.freq + (s.pres != 0.f ? s.pres : 0.f);
-        }
-    }
-    int K = std::min(std::max(1, s.top_k), 64);
-    std::vector<int> idx(V);
-    std::iota(idx.begin(), idx.end(), 0);
-    std::partial_sort(idx.begin(), idx.begin() + K, idx.end(), [&](int a, int b) { return lg[a] > lg[b] || (lg[a] == lg[b] && a < b); });
-    if (s.greedy()) return idx[0];
-    std::vector<double> p(K);
-    double mx = lg[idx[0]], sum = 0;
-    for (int i = 0; i < K; ++i) {
-        p[i] = std::exp((lg[idx[i]] - mx) / s.temperature);
-        sum += p[i];
-    }
-    for (auto& x : p) x /= sum;
-    int keep = K;
-    if (s.min_p > 0.f) {
-        double thr = s.min_p * p[0];
-        keep = 1;
-        while (keep < K && p[keep] >= thr) ++keep;
-    }
-    if (s.top_p < 1.f) {
-        double c = 0;
-        int k2 = 0;
-        while (k2 < keep) {
-            c += p[k2++];
-            if (c >= s.top_p) break;
-        }
-        keep = std::max(1, k2);
-    }
-    double z = 0;
-    for (int i = 0; i < keep; ++i) z += p[i];
-    std::uniform_real_distribution<double> u(0.0, z);
-    double r = u(rng), c = 0;
-    for (int i = 0; i < keep; ++i) {
-        c += p[i];
-        if (r <= c) return idx[i];
-    }
-    return idx[keep - 1];
+// I13: Exact host sampling sharing single-source-of-truth compute_dist_full (supports full-vocab top_k=0 and arbitrary top_k!).
+inline int sample_host(const float* lg, int V, const SampleOpts& s, const std::vector<int32_t>& hist, std::mt19937_64& rng) {
+    SparseDist dist;
+    compute_dist_full(lg, V, s, hist, dist);
+    return sample_from_dist(dist, rng);
 }
 
+// I17: Exact full-vocab finite check (checks EVERY logit in [0, V), zero stride-97 blind spots!).
 inline bool finite_row(const float* lg, int V) {
-    for (int i = 0; i < V; i += 97)
-        if (!std::isfinite(lg[i])) return false;
-    return true;
+    return finite_logits_full(lg, V);
+}
+
+// I14: Decide prefill slice width for `[done, T0)`: restrict 512-tok slicing STRICTLY to chunks
+// containing uncached image tokens (NOT subsequent pure-text turns or text chunks after an image!).
+inline int prefill_chunk_for_position(int done, int T0, int base_tc,
+                                      bool has_uncached_images,
+                                      const std::vector<hy4::ImageSpan>& spans) noexcept {
+    if (!has_uncached_images) return base_tc;
+    const int end_full = std::min(T0, done + base_tc);
+    for (const auto& sp : spans) {
+        if (sp.start < end_full && (sp.start + sp.n) > done) {
+            return std::min(base_tc, 512);
+        }
+    }
+    return base_tc;
 }
 
 inline bool manifest_has_drafter(const hy4::Manifest& m) {
@@ -306,6 +277,7 @@ inline int hy4s_serve_main(const ServeOpts& o) {
         auto dev = Q().get_device();
         fprintf(stderr, "[gpu] %s, %.2f GiB (runtime: %s)\n", dev.get_info<sycl::info::device::name>().c_str(), dev.get_info<sycl::info::device::global_mem_size>() / 1073741824.0,
                 dev.get_platform().get_info<sycl::info::platform::name>().c_str());
+        print_non_xe2_telemetry_if_needed();  // I15: clear Alchemist/A770 fallback banner
         SyModel g;
         std::string err;
         const double t_load0 = now_s();
@@ -313,46 +285,36 @@ inline int hy4s_serve_main(const ServeOpts& o) {
             proto("ERR cannot load %s: %s", o.model.c_str(), err.c_str());
             return 1;
         }
+        // F13 + I6: Strictly honor `--draft off` (never auto-discover DFly!) and never reserve dead `sy_mtp42`!
         const bool has_strata_dfly2 = !g.is_gguf && manifest_has_drafter(g.man);
-        std::string resolved_dfly21 = o.draft_model;
-        if (g.is_gguf && resolved_dfly21.empty()) resolved_dfly21 = discover_dfly21_gguf(o.model);
+        const DraftResolution dres = resolve_draft_selection(o.draft, o.draft_model, o.model, g.is_gguf, has_strata_dfly2, o.chunk);
+        if (!dres.error.empty()) {
+            proto("ERR %s", dres.error.c_str());
+            return 2;
+        }
+        const std::string& resolved_dfly21 = dres.resolved_dfly21;
         const bool has_dfly21 = g.is_gguf && !resolved_dfly21.empty();
-        const bool has_mtp42 = g.is_gguf && g.gguf.has_blk42_mtp;
-        if ((o.draft == "dfly2" && !has_strata_dfly2 && !has_dfly21) ||
-            (o.draft == "dfly21" && !has_dfly21)) {
-            proto("ERR --draft %s: drafter weights not found (pass --draft-model Hy4.1-flash-DFly2.1-Q8_0.gguf)", o.draft.c_str());
-            return 2;
-        }
-        if (o.draft == "mtp" && !has_mtp42) {
-            proto("ERR --draft mtp: model has no built-in blk.42 MTP layer");
-            return 2;
-        }
-        const bool want_dfly = (o.draft != "off" && o.draft != "mtp") && (has_dfly21 || has_strata_dfly2) && o.chunk >= 8;
-        const bool want_mtp = (o.draft == "mtp" || (o.draft == "auto" && !want_dfly && has_mtp42)) && o.chunk >= 2;
-        if ((o.draft == "dfly2" || o.draft == "dfly21") && o.chunk < 8) {
-            proto("ERR --draft %s needs --chunk >= 8", o.draft.c_str());
-            return 2;
-        }
+        const bool want_dfly = dres.want_dfly;
         const int max_ctx = o.max_ctx;
         hy4::CpuExperts ucx;
         SyVramExpertCache vcache;
         SyPeerExperts peers;
         SyGgufExperts gexp;
-        Runner r(g, ucx, max_ctx, std::max(o.chunk, 1), want_dfly ? 8 : (want_mtp ? 2 : 1));
+        Runner r(g, ucx, max_ctx, std::max(o.chunk, 1), want_dfly ? 8 : 1);
         r.index_topk = o.index_topk;
         r.index_on = o.no_index ? 0 : 1;
-        r.kv_host_above = o.kv_host_above;
-        r.kv_host_above_cli = o.kv_host_above_cli;
-        r.kv_resident_req = o.kv_resident;
         r.kv_fmt = o.kv_fmt;
         // Zero-env default: enable Tiled ESIMD Q8_0 MLA KV on Xe2 < 36 GiB GGUF unless user explicitly pinned --kv / STRATA_HY4_FLASH_KV!
         if (!o.kv_explicit && g.is_gguf && dev_caps().is_xe2_plus && dev_caps().global_mem < (36ull << 30)) {
             r.kv_fmt = KV_Q8_0;
         }
-        // Q8_0 KV is ~0.58x FP16 bytes (1.07 GB at 132K!): keep 128K-132K Q8_0 KV in 608 GB/s GDDR6 VRAM on >= 24 GiB GPUs!
-        if (o.kv_host_above_cli < 0 && r.kv_fmt == KV_Q8_0 && dev_caps().global_mem >= (24ull << 30)) {
+        // I12: Size-based default_kv_host_above_for_vram using finalized kv_fmt and consistent 21 GiB threshold (fixes 24 GB B60!).
+        r.kv_host_above = (o.kv_host_above_cli >= 0) ? o.kv_host_above : default_kv_host_above_for_vram(dev_caps().global_mem, r.kv_fmt);
+        if (o.kv_host_above_cli < 0 && r.kv_fmt == KV_Q8_0 && dev_caps().global_mem >= kVram24GbFloorBytes) {
             r.kv_host_above = std::max(r.kv_host_above, 262144);
         }
+        r.kv_host_above_cli = o.kv_host_above_cli;
+        r.kv_resident_req = o.kv_resident;
         r.route_prior_lambda = o.route_prior;
         r.expert_act = 1;
         if (!r.init(o.no_engram ? std::string("__NONE__") : o.engram, err)) {
@@ -371,20 +333,12 @@ inline int hy4s_serve_main(const ServeOpts& o) {
                     (long long)emask.total_experts(), emask.masked_fraction() * 100.0);
         }
         DFly2 df(r);
-        SyMtp42 mtp42(r);
         bool use_spec = false;
-        bool use_mtp = false;
         if (want_dfly) {
             const bool ok_df = has_dfly21 ? df.init_gguf(resolved_dfly21, err) : df.init(err);
             if (ok_df) use_spec = true;
             else if (o.draft == "dfly2" || o.draft == "dfly21") {
                 proto("ERR --draft %s: %s", o.draft.c_str(), err.c_str());
-                return 2;
-            }
-        } else if (want_mtp) {
-            if (mtp42.init(err, true)) use_mtp = true;
-            else if (o.draft == "mtp") {
-                proto("ERR --draft mtp: %s", err.c_str());
                 return 2;
             }
         }
@@ -481,12 +435,13 @@ inline int hy4s_serve_main(const ServeOpts& o) {
         std::string base = o.model;
         size_t sl = base.find_last_of("/\\");
         if (sl != std::string::npos) base = base.substr(sl + 1);
-        const char* drafter_name = use_spec ? (df.is_v21 ? "dfly2.1" : "dfly2") : (use_mtp ? "mtp42" : "off");
-        const int draft_win = use_spec ? eff_k : (use_mtp ? 1 : 0);
+        const char* drafter_name = use_spec ? (df.is_v21 ? "dfly2.1" : "dfly2") : "off";
+        const int draft_win = use_spec ? eff_k : 0;
         print_hy4_active_features(g, r, drafter_name, draft_win);
         print_hy4_v2_active_features(g, r, drafter_name, draft_win);
         print_hy4_v3_active_features(g, r, drafter_name, draft_win, cc.on);
         print_hy4_pp_turbo_active_features(g, r);
+        print_hy4_w0123_active_features(r, drafter_name);
         proto("INFO engine=hy4-serve-sycl-0 arch=hy4flash backend=sycl format=%s model=%s layers=%d vocab=%d chunk=%d session_reuse=%d session_3tier_spill=%d drafter=%s draft_window=%d images=%d kv_resident=%d g3_exact_reply=%d g4_image_reuse=1",
               g.is_gguf ? "gguf" : "strata", base.c_str(), r.c.n_layers, V,
               r.Tc, reuse ? 1 : 0, cc.ssd_on ? 1 : 0, drafter_name, draft_win, images_ok ? 1 : 0,
@@ -690,7 +645,10 @@ inline int hy4s_serve_main(const ServeOpts& o) {
             const double t0 = has_images ? t_req : now_s();  // the prompt time of a picture request includes the picture encoding
             int done = start;
             bool cancelled = false, failed = false;
-            const bool use_layer_major = (!has_images && (T0 - start) > r.Tc && g.is_gguf &&
+            // I14: Restrict 512-tok slicing & Layer-Major exclusion STRICTLY to turns with uncached images!
+            // Subsequent pure-text turns in a chat containing earlier cached images run at full r.Tc / Layer-Major!
+            const bool has_uncached_images = has_images && vctx.n_rows > 0;
+            const bool use_layer_major = (!has_uncached_images && (T0 - start) > r.Tc && g.is_gguf &&
                                           gexp.active() && gexp.all_layers_raw_v2() && !gexp.has_peers());
             if (use_layer_major) {
                 int last_T = 0;
@@ -701,7 +659,6 @@ inline int hy4s_serve_main(const ServeOpts& o) {
                     if (last) {
                         r.head(last_T, last_T - 1);
                         if (use_spec) df.snap_h(0);
-                        else if (use_mtp) mtp42.snap_h(0);
                         wait();
                     }
                     const double ms = (now_s() - t0) * 1000.0;
@@ -719,12 +676,16 @@ inline int hy4s_serve_main(const ServeOpts& o) {
                     failed = true;
                 }
             } else {
-                // C6 (#521): Cap vision prefill sub-chunk at <= 512 tokens/slice to prevent multi-image peak VRAM OOM!
-                const int eff_chunk = has_images ? std::min(r.Tc, 512) : r.Tc;
-                r.prefetch_engram(tok.data(), done, std::min(eff_chunk, T0 - done));
+                // C6 (#521) + I14: Cap vision prefill sub-chunk at <= 512 tokens/slice ONLY on chunks overlapping uncached images!
+                const int first_chunk = prefill_chunk_for_position(done, T0, r.Tc, has_uncached_images, req_spans);
+                r.prefetch_engram(tok.data(), done, std::min(first_chunk, T0 - done));
                 while (done < T0) {
+                    const int eff_chunk = prefill_chunk_for_position(done, T0, r.Tc, has_uncached_images, req_spans);
                     const int T = std::min(eff_chunk, T0 - done);
-                    if (done + T < T0) r.prefetch_engram(tok.data(), done + T, std::min(eff_chunk, T0 - (done + T)));
+                    if (done + T < T0) {
+                        const int next_chunk = prefill_chunk_for_position(done + T, T0, r.Tc, has_uncached_images, req_spans);
+                        r.prefetch_engram(tok.data(), done + T, std::min(next_chunk, T0 - (done + T)));
+                    }
                     if (!r.forward_chunk(tok.data(), done, T, err)) {
                         failed = true;
                         break;
@@ -734,7 +695,6 @@ inline int hy4s_serve_main(const ServeOpts& o) {
                     if (last) {
                         r.head(T, T - 1);
                         if (use_spec) df.snap_h(0);
-                        else if (use_mtp) mtp42.snap_h(0);
                     }
                     if (r.gguf_engram_ready) r.gguf_eng.advance_carry(tok.data(), done);
                     wait();
@@ -795,7 +755,12 @@ inline int hy4s_serve_main(const ServeOpts& o) {
                     proto("ERR spec: %s", e2.c_str());
                     return 1;
                 }
-                finish = fin == "stop" ? "stop" : fin == "cancel" ? "cancel" : "length";
+                if (fin == "nonfinite") {
+                    nonfinite = true;
+                    finish = "nonfinite";
+                } else {
+                    finish = fin == "stop" ? "stop" : fin == "cancel" ? "cancel" : "length";
+                }
             }
             while (!spec_path && made < limit) {
                 int next = 0;
@@ -804,6 +769,11 @@ inline int hy4s_serve_main(const ServeOpts& o) {
                     int32_t nx = 0;
                     d2h(&nx, r.d_argmax, 4);
                     wait();
+                    // I17: Full-path NaN/Inf guard in plain greedy decode (argmax_row returns -1 on any NaN/Inf)!
+                    if (nx < 0) {
+                        nonfinite = true;
+                        break;
+                    }
                     next = nx;
                 } else {
                     d2h(hl.data(), r.logits, (size_t)V * 4);
@@ -864,6 +834,19 @@ inline int hy4s_serve_main(const ServeOpts& o) {
             print_hy4_v2_dispatch_stats(r);
             print_hy4_v3_dispatch_stats(r);
             print_hy4_pp_turbo_dispatch_stats(r);
+            print_hy4_w0123_dispatch_stats(r,
+                                           spec ? static_cast<uint64_t>(spec->S.capture_steps_excluded) : 0ull,
+                                           spec ? static_cast<uint64_t>(spec->S.periodic_plain_probes) : 0ull);
+            if (gexp.active()) {
+                const auto& gs = gexp.stats();
+                const uint64_t tot = gs.vram_hits + gs.cpu_ram_hits + gs.cpu_ssd_hits;
+                fprintf(stderr, "[gguf-experts] vram %llu (%.1f%%) ram %llu (evict2ram %llu) ssd %llu (%.2f GB) warmup %llu promotions %llu gpu %.2f s cpu %.2f s\n",
+                        (unsigned long long)gs.vram_hits, tot ? 100.0 * gs.vram_hits / tot : 0.0,
+                        (unsigned long long)gs.cpu_ram_hits, (unsigned long long)gs.vram_evicts_to_ram,
+                        (unsigned long long)gs.cpu_ssd_hits, gs.ssd_bytes / 1e9,
+                        (unsigned long long)gs.prefill_warmup_swaps, (unsigned long long)gs.promotions,
+                        gs.gpu_seconds, gs.cpu_seconds);
+            }
             fprintf(stderr, "%s\n", cc.stats_line().c_str());
             {
                 const auto mv = xe2_v2::get_moe_v2_stats();
@@ -906,10 +889,22 @@ inline int hy4s_serve_main(const ServeOpts& o) {
         print_hy4_v2_dispatch_stats(r);
         print_hy4_v3_dispatch_stats(r);
         print_hy4_pp_turbo_dispatch_stats(r);
+        print_hy4_w0123_dispatch_stats(r,
+                                       spec ? static_cast<uint64_t>(spec->S.capture_steps_excluded) : 0ull,
+                                       spec ? static_cast<uint64_t>(spec->S.periodic_plain_probes) : 0ull);
         fprintf(stderr, "%s\n", cc.stats_line().c_str());
         hy4s_exit_fast(0);
+    } catch (const std::bad_alloc& e) {
+        proto("ERR oom: %s", e.what());
+        fprintf(stderr, "ERR oom: %s\n", e.what());
+        return 3;
     } catch (const sycl::exception& e) {
         proto("ERR sycl: %s", e.what());
+        fprintf(stderr, "ERR sycl: %s\n", e.what());
+        return 1;
+    } catch (const std::exception& e) {
+        proto("ERR %s", e.what());
+        fprintf(stderr, "ERR %s\n", e.what());
         return 1;
     }
 }

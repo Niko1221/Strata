@@ -41,6 +41,14 @@ struct GgufExpertStats {
     uint64_t async_promo_queued = 0;
     uint64_t async_promo_landed = 0;
     uint64_t prefill_heat_seeded = 0;
+    uint64_t prefill_warmup_swaps = 0;
+    uint64_t vram_evicts_to_ram = 0;
+    uint64_t ram_swaps_from_ssd_promo = 0;
+    uint64_t cpu_pool_spin_wakes = 0;
+    uint64_t cpu_pool_sleep_wakes = 0;
+    uint64_t cpu_row_split_dispatches = 0;
+    uint64_t cpu_row_split_chunks = 0;
+    uint64_t ssd_read_errors = 0;
     uint64_t layer_major_sweeps = 0;
     uint64_t fused_gu_cpu_experts = 0;
     uint64_t fused_gu_cpu_tokens = 0;
@@ -149,6 +157,11 @@ public:
     // Opt-in --expert-stats-out: export non-decayed lifetime expert routing counts as JSON.
     bool write_expert_stats(const std::string& path, std::string& err) const;
 
+    // I17: SSD read error surfacing (never silently feed corrupt weights!)
+    bool has_io_error() const;
+    std::string last_io_error() const;
+    void clear_io_error();
+
     const GgufExpertStats& stats() const;
     void reset_stats();
 
@@ -157,11 +170,63 @@ private:
     std::unique_ptr<Impl> im_;
 };
 
+// I4: Pure Card 0 / Peer Card expert storage layout planner guaranteeing storage == dispatch layout!
+struct CardExpertLayoutPlan {
+    bool card0_raw_v2 = false;
+    bool card0_xe2_packed = false;
+    bool peer_xe2_packed = false;
+    bool layouts_aligned = true;
+};
+
+inline CardExpertLayoutPlan plan_card_expert_layout(bool card0_use_xe2, bool has_peers,
+                                                    bool raw_v2_supported, bool xe2_packable,
+                                                    bool peer_use_xe2 = false) noexcept {
+    CardExpertLayoutPlan p{};
+    if (!has_peers) {
+        p.card0_raw_v2 = card0_use_xe2 && raw_v2_supported;
+        p.card0_xe2_packed = card0_use_xe2 && !p.card0_raw_v2 && xe2_packable;
+        p.peer_xe2_packed = false;
+        p.layouts_aligned = true;
+    } else {
+        // Multi-GPU path dispatches Stage-1 Xe2-packed grouped prefill & decode waves on Card 0 + Peer(s).
+        // Align Card 0 to Xe2-packed (never raw_v2!) so Card 0 storage matches multi-GPU dispatch 100%.
+        p.card0_raw_v2 = false;
+        p.card0_xe2_packed = card0_use_xe2 && xe2_packable;
+        p.peer_xe2_packed = peer_use_xe2 && xe2_packable;
+        p.layouts_aligned = !p.card0_raw_v2;
+    }
+    return p;
+}
+
+// I11: Choose clean row-split factor dividing ff/32 and dim/32 evenly when unique miss experts < 2 * nthreads.
+inline int choose_cpu_miss_row_splits(int n_unique_experts, int n_threads, int ff, int dim) noexcept {
+    if (n_threads <= 1 || n_unique_experts <= 0 || n_unique_experts >= n_threads * 2) return 1;
+    if ((ff & 31) != 0 || (dim & 31) != 0) return 1;
+    const int ff_blk = ff / 32;
+    const int dim_blk = dim / 32;
+    const int want = std::max(2, (n_threads * 2 + n_unique_experts - 1) / n_unique_experts);
+    constexpr int kCands[5] = {8, 6, 4, 3, 2};
+    for (int s : kCands) {
+        if (s <= want && (ff_blk % s) == 0 && (dim_blk % s) == 0) return s;
+    }
+    for (int i = 4; i >= 0; --i) {
+        const int s = kCands[i];
+        if ((ff_blk % s) == 0 && (dim_blk % s) == 0) return s;
+    }
+    return 1;
+}
+
 // Direct single-expert / multi-token cleanroom CPU dot-product helpers (also exposed for unit tests & hy4s_cpuexp).
 bool gguf_cpu_expert_eval_mixed(int gate_fmt, int up_fmt, int dn_fmt,
                                 const uint8_t* gate_w, const uint8_t* up_w, const uint8_t* down_w,
                                 const float* x_in, float* y_out,
                                 int dim, int ff, float swiglu_clamp = 10.0f);
+
+// I11: Row-split fused CPU expert evaluation helper (also exposed for 0-ULP unit testing against whole-expert!).
+bool gguf_cpu_expert_eval_row_split(int gate_fmt, int up_fmt, int dn_fmt,
+                                    const uint8_t* gate_w, const uint8_t* up_w, const uint8_t* down_w,
+                                    const float* x_in, float* y_out,
+                                    int dim, int ff, int splits, float swiglu_clamp = 10.0f);
 
 bool gguf_cpu_expert_eval(int gu_fmt, int dn_fmt,
                           const uint8_t* gate_w, const uint8_t* up_w, const uint8_t* down_w,
