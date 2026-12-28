@@ -416,13 +416,39 @@ def download(location: str, partial: Path, *, size: int, sha256: str,
     new byte. There is no total time cap. `what` names the file in the messages ("the engine 0.1.59")."""
     partial = Path(partial)
     partial.parent.mkdir(parents=True, exist_ok=True)
+    pieces = partial.with_name(partial.name + ".chunks")
     have = partial.stat().st_size if partial.exists() else 0
     if have > size:
         partial.unlink()
+        _drop_pieces(partial)
         have = 0
-    if have < size and _parallel(location, partial, size, progress, cancel, what or "the download"):
+    if have < size and not pieces.exists() and kind_of(location) in ("http", "https"):
+        # #10926: reuse a verified file from the local Hugging Face Hub cache without hitting the network.
+        from strata_control import discovery as _disc
+        cached = _disc.find_in_hf_cache(location, expected_size=size, expected_sha256=sha256,
+                                        hash_fn=lambda p, _s: sha256_file(p))
+        if cached is not None:
+            try:
+                with cached.open("rb") as src:
+                    _copy(src, partial, "wb", 0, size, progress, cancel)
+                _drop_pieces(partial)
+                have = partial.stat().st_size if partial.exists() else 0
+            except OSError:
+                partial.unlink(missing_ok=True)
+                _drop_pieces(partial)
+                have = 0
+    # #11170: an interrupted parallel ranged download can already have reached EOF (have == size) while
+    # earlier chunks are still missing in `<partial>.chunks`. Always resume parallel pieces while `.chunks` exists.
+    need_bytes = have < size or pieces.exists()
+    if need_bytes and _parallel(location, partial, size, progress, cancel, what or "the download"):
         have = size
-    elif have < size:
+    elif need_bytes:
+        if pieces.exists():
+            # Parallel resume was declined (e.g. STRATA_DL_CONNECTIONS=1 or ranges lost) while `.chunks` still
+            # marks holes in `partial`: a single-stream resume at `have` would keep the gap, so restart cleanly.
+            partial.unlink(missing_ok=True)
+            _drop_pieces(partial)
+            have = 0
         what = what or "the download"
         clock = netpolicy.StallClock()
         first = True

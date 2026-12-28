@@ -186,6 +186,51 @@ class ThinkEndQuotes(unittest.TestCase):
         for step in (1, 7, 100000):
             self.assertEqual(split(text, step), {"reasoning": "plan `" + END + "<tool_call>", "content": ""}, step)
 
+    def test_fenced_code_block_right_after_think_end_never_swallowed_0238(self):
+        """All 4 repro cases from BUG-QWEN4-THINKING-MODE-SWITCH.md: thinking -> fenced code block must close reasoning."""
+        f3 = "`" * 3
+        code = f3 + "python\ndef f(): pass\n" + f3
+        # Case 1: stray odd backtick on prior thinking line + </think> + newline + ```python
+        self.check("Note: check `foo\n" + END + "\n" + code, "Note: check `foo\n", code)
+        # Case 2a: space before closing backtick + </think>```python
+        self.check("Use `foo `" + END + code, "Use `foo `", code)
+        # Case 2b: double-backtick inline code + </think>```python (and prose)
+        self.check("Use `` `foo` ``" + END + code, "Use `` `foo` ``", code)
+        self.check("Use `` `foo` ``" + END + "Answer.", "Use `` `foo` ``", "Answer.")
+        # Case 3: unclosed code fence in thinking + inline backtick ending in ':' + </think>```python
+        self.check(f3 + "python\n# note `a:`" + END + code, f3 + "python\n# note `a:`", code)
+        # Case 4: unclosed quote before </think> followed by ```python code fence
+        self.check('Output: "' + END + code, 'Output: "', code)
+        for text, reasoning, content in (
+            ("Note: check `foo\n" + END + "\n" + code, "Note: check `foo\n", code),
+            ("Use `foo `" + END + code, "Use `foo `", code),
+            ("Use `` `foo` ``" + END + code, "Use `` `foo` ``", code),
+            (f3 + "python\n# note `a:`" + END + code, f3 + "python\n# note `a:`", code),
+            ('Output: "' + END + code, 'Output: "', code),
+        ):
+            with self.subTest(case=text[:25]):
+                self.check_every_split(text, reasoning, content)
+
+    def test_qwen4_special_think_end_token_fast_path_0238(self):
+        """Dedicated special </think> token (Qwen4 248069) closes reasoning immediately via feed_token(is_special=True),
+        while non-special literal quoted text tokens still stay inside reasoning."""
+        p = OutputParser(thinking=True)
+        ev = []
+        # Literal quoted </think> emitted as ordinary text (is_special=False): stays in reasoning
+        ev += p.feed_token('Quote: "', is_special=False)
+        ev += p.feed_token(END, is_special=False)
+        ev += p.feed_token('" and draft `foo', is_special=False)
+        self.assertEqual(p.state, "reasoning")
+        # Real Qwen4 special token 248069 (is_special=True): closes reasoning even right after ` or "
+        ev += p.feed_token(END, is_special=True)
+        self.assertEqual(p.state, "content")
+        ev += p.feed_token("```python\nprint(1)\n```", is_special=False)
+        ev += p.finish()
+        reasoning = "".join(e.text for e in ev if e.kind == "reasoning")
+        content = "".join(e.text for e in ev if e.kind == "content")
+        self.assertEqual(reasoning, 'Quote: "' + END + '" and draft `foo')
+        self.assertEqual(content, "```python\nprint(1)\n```")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,4 +1,4 @@
-"""AngelSlim's Hy4-Flash GGUF builds in the Models catalog, the install plan and the setup branch (strata_control/hy4_gguf.py)."""
+"""AngelSlim's Hy4.1-Flash GGUF builds in the Models catalog, the install plan and the setup branch (strata_control/hy4_gguf.py)."""
 from __future__ import annotations
 
 import os
@@ -20,48 +20,83 @@ from strata_control import hy4_flash, hy4_gguf  # noqa: E402
 
 NV = {"index": 0, "name": "NVIDIA GeForce RTX 5090", "vram_gb": 32.0, "usable": True, "vendor": "nvidia"}
 AMD = {"index": 0, "name": "AMD Radeon RX 9070", "vram_gb": 16.0, "usable": True, "vendor": "amd"}
+INTEL = {"index": 0, "name": "Intel Arc B580", "vram_gb": 12.0, "usable": True, "vendor": "intel"}
+MAC = {"index": 0, "name": "Apple M4 Max", "vram_gb": 0.0, "unified_gb": 128.0, "usable": True, "vendor": "apple"}
 
 
 class Data(unittest.TestCase):
     def test_the_pins_are_the_repositorys(self):
-        self.assertEqual(hy4_gguf.REPO, "AngelSlim/Hy4-flash-GGUF")
+        self.assertEqual(hy4_gguf.REPO, "AngelSlim/Hy4.1-flash-GGUF")
+        self.assertEqual(hy4_gguf.REVISION, "6e4532ba75ed34cb38480222dc72836f37a4693e")
         self.assertTrue(re.fullmatch(r"[0-9a-f]{40}", hy4_gguf.REVISION))
+        self.assertEqual(hy4_gguf.COMPANION_REPO, "strata-engine/Hy4.1-Flash-Strata")
+        self.assertEqual(hy4_gguf.COMPANION_REVISION, "6b6d5cd2c49537889a02722ad0efda13324aa856")
+        self.assertTrue(re.fullmatch(r"[0-9a-f]{40}", hy4_gguf.COMPANION_REVISION))
         for name, (size, sha) in hy4_gguf.FILES.items():
             self.assertTrue(re.fullmatch(r"[0-9a-f]{64}", sha), name)
             self.assertGreater(size, 10**9, name)
-        self.assertEqual(hy4_gguf.files_of("Q4_K_M_MTP_Q8_0"), ["Hy4-flash-Q4_K_M_MTP_Q8_0-00001-of-00002.gguf",
-                                                                  "Hy4-flash-Q4_K_M_MTP_Q8_0-00002-of-00002.gguf", "mmproj-Hy4-flash-bf16.gguf"])
-        self.assertEqual(hy4_gguf.files_of("Q4_K_M_MTP_Q8_0_Prune25", vision=False), ["Hy4-flash-Q4_K_M_MTP_Q8_0_Prune25-00001-of-00002.gguf",
-                                                                                       "Hy4-flash-Q4_K_M_MTP_Q8_0_Prune25-00002-of-00002.gguf"])
-        self.assertTrue(all(n in hy4_gguf.FILES for b in hy4_gguf.ORDER for n in hy4_gguf.files_of(b)))
-        self.assertEqual(hy4_gguf.url_of("mmproj-Hy4-flash-bf16.gguf"), f"https://huggingface.co/AngelSlim/Hy4-flash-GGUF/resolve/{hy4_gguf.REVISION}/mmproj-Hy4-flash-bf16.gguf")
+        self.assertEqual(hy4_gguf.files_of("IQ2_CH"), [
+            "Hy4.1-flash-IQ2_CH-00001-of-00002.gguf",
+            "Hy4.1-flash-IQ2_CH-00002-of-00002.gguf",
+            hy4_gguf.DFLY_FILE,
+            hy4_gguf.VISION_FILE,
+        ])
+        self.assertEqual(hy4_gguf.files_of("IQ2_AH"), [
+            "Hy4.1-flash-IQ2_AH-00001-of-00002.gguf",
+            "Hy4.1-flash-IQ2_AH-00002-of-00002.gguf",
+            hy4_gguf.DFLY_FILE,
+            hy4_gguf.VISION_FILE,
+        ])
+        self.assertEqual(hy4_gguf.files_of("Q4_K_M", vision=False), [
+            "Hy4.1-flash-Q4_K_M-00001-of-00002.gguf",
+            "Hy4.1-flash-Q4_K_M-00002-of-00002.gguf",
+            hy4_gguf.DFLY_FILE,
+        ])
+        self.assertEqual(hy4_gguf.files_of("Q4_K_M", vision=False, dfly=False), [
+            "Hy4.1-flash-Q4_K_M-00001-of-00002.gguf",
+            "Hy4.1-flash-Q4_K_M-00002-of-00002.gguf",
+        ])
+        self.assertTrue(all(n in hy4_gguf.pins() for b in hy4_gguf.ORDER for n in hy4_gguf.files_of(b)))
+        # All 3 live builds share the exact same Hy4.1 Shard-2 SHA-256
+        for b in hy4_gguf.ORDER:
+            s2 = hy4_gguf.second_shard_name(b)
+            self.assertEqual(hy4_gguf.FILES[s2], (hy4_gguf.SHARD2_BYTES, hy4_gguf.SHARD2_SHA256))
+        self.assertEqual(
+            hy4_gguf.url_of("Hy4.1-flash-IQ2_CH-00001-of-00002.gguf"),
+            f"https://huggingface.co/AngelSlim/Hy4.1-flash-GGUF/resolve/{hy4_gguf.REVISION}/Hy4.1-flash-IQ2_CH-00001-of-00002.gguf",
+        )
+        for comp in (hy4_gguf.DFLY_FILE, hy4_gguf.VISION_FILE):
+            self.assertEqual(
+                hy4_gguf.url_of(comp),
+                f"https://huggingface.co/{hy4_gguf.COMPANION_REPO}/resolve/{hy4_gguf.COMPANION_REVISION}/{comp}",
+            )
 
     def test_sizes_and_the_default(self):
-        self.assertEqual(hy4_gguf.ORDER[0], hy4_gguf.DEFAULT_BUILD, "Q4_K_M_MTP_Q8_0 is the default")
-        self.assertEqual(hy4_gguf.download_gb("Q4_K_M_MTP_Q8_0"), 165.9)
-        self.assertEqual(hy4_gguf.download_gb("Q4_K_M_MTP_Q8_0_Prune25"), 142.5)
-        self.assertEqual(hy4_gguf.download_gb("Q4_K_M_MTP_Q8_0", vision=False), 164.8)
+        self.assertEqual(hy4_gguf.ORDER, ("IQ2_CH", "IQ2_AH", "Q4_K_M"))
+        self.assertEqual(hy4_gguf.DEFAULT_BUILD, "IQ2_CH")
+        comp_bytes = hy4_gguf.DFLY_BYTES + hy4_gguf.VISION_BYTES
+        self.assertEqual(hy4_gguf.download_gb("IQ2_CH"), round((62_736_392_224 + 63_360_616_128 + comp_bytes) / 1e9, 1))
+        self.assertEqual(hy4_gguf.download_gb("IQ2_AH"), round((71_635_656_736 + 63_360_616_128 + comp_bytes) / 1e9, 1))
+        self.assertEqual(hy4_gguf.download_gb("Q4_K_M"), round((104_986_517_536 + 63_360_616_128 + comp_bytes) / 1e9, 1))
         self.assertEqual(hy4_gguf.DEFAULT_CONTEXT, 131072)
-        self.assertEqual(hy4_gguf.canonical("q4_k_m_mtp_q8_0_prune25"), "Q4_K_M_MTP_Q8_0_Prune25")
+        self.assertEqual(hy4_gguf.canonical("iq2_ch"), "IQ2_CH")
+        self.assertEqual(hy4_gguf.canonical("iq2_ah"), "IQ2_AH")
+        self.assertEqual(hy4_gguf.canonical("q4_k_m"), "Q4_K_M")
         self.assertIsNone(hy4_gguf.canonical("SQ-64"))
-        self.assertIsNone(hy4_gguf.canonical("Q4_K_M"))
+        self.assertIsNone(hy4_gguf.canonical("Q3_K"))  # pending until AngelSlim uploads shard 1
 
-    def test_the_ram_words(self):
-        full, less = hy4_gguf.DEFAULT_BUILD, hy4_gguf.LESS_RAM_BUILD
-        self.assertEqual(hy4_gguf.fit_words(full, 192)["level"], "ok")
-        self.assertEqual(hy4_gguf.fit_words(full, 128)["level"], "ok")
-        self.assertEqual(hy4_gguf.fit_words(full, None)["level"], "unknown")
-        tight = hy4_gguf.fit_words(full, 100)
-        self.assertEqual((tight["level"], tight["suggest"]), ("tight", less))
-        self.assertIn("about 128 GB", tight["text"])
-        self.assertIn(less, tight["text"])
-        very = hy4_gguf.fit_words(full, 64)
-        self.assertEqual((very["level"], very["suggest"]), ("tight", None))
-        self.assertEqual(hy4_gguf.fit_words(less, 96)["level"], "ok")
-        self.assertEqual(hy4_gguf.fit_words(less, 64)["level"], "tight")
-        self.assertEqual(hy4_gguf.recommend(192), full)
-        self.assertEqual(hy4_gguf.recommend(100), less)
-        self.assertEqual(hy4_gguf.recommend(64), full)
+    def test_the_ram_words_and_recommendations(self):
+        self.assertEqual(hy4_gguf.fit_words("Q4_K_M", 192)["level"], "ok")
+        self.assertEqual(hy4_gguf.fit_words("Q4_K_M", 128)["level"], "ok")
+        self.assertEqual(hy4_gguf.fit_words("Q4_K_M", None)["level"], "unknown")
+        tight = hy4_gguf.fit_words("Q4_K_M", 64)
+        self.assertEqual((tight["level"], tight["suggest"]), ("tight", "IQ2_CH"))
+        self.assertEqual(hy4_gguf.fit_words("IQ2_CH", 64)["level"], "ok")
+        self.assertEqual(hy4_gguf.fit_words("IQ2_AH", 96)["level"], "ok")
+        self.assertEqual(hy4_gguf.recommend(192, 32), "Q4_K_M")
+        self.assertEqual(hy4_gguf.recommend(128, 32), "Q4_K_M")
+        self.assertEqual(hy4_gguf.recommend(96, None, unified=True), "IQ2_AH")
+        self.assertEqual(hy4_gguf.recommend(64, 16), "IQ2_CH")
 
     def test_local_files_need_the_exact_size_and_no_part_file(self):
         with tempfile.TemporaryDirectory() as d:
@@ -69,7 +104,7 @@ class Data(unittest.TestCase):
             name = hy4_gguf.VISION_FILE
             (folder / name).write_bytes(b"short")
             self.assertEqual(hy4_gguf.local_files(folder), {})
-            with mock.patch.dict(hy4_gguf.FILES, {name: (5, "0" * 64)}):
+            with mock.patch.dict(hy4_gguf.COMPANION_FILES, {name: (5, "0" * 64)}):
                 self.assertEqual(list(hy4_gguf.local_files(folder)), [name])
                 (folder / (name + ".part")).write_bytes(b"x")
                 self.assertEqual(hy4_gguf.local_files(folder), {})
@@ -79,25 +114,28 @@ class Setup(unittest.TestCase):
     def test_the_family_table_and_the_pins(self):
         models = setup.HY4_FAMILIES["hy4-flash"]["models"]
         self.assertEqual([b for b in models if models[b]["format"] == "gguf"], list(hy4_gguf.ORDER))
-        self.assertEqual(models["Q4_K_M_MTP_Q8_0"]["ram_gb"], 128)
-        self.assertEqual(models["Q4_K_M_MTP_Q8_0_Prune25"]["ram_gb"], 96)
+        self.assertEqual([b for b in models if models[b]["format"] == "strata"], [])  # no public .strata quants for Hy4.1
+        self.assertEqual(models["IQ2_CH"]["ram_gb"], 64)
+        self.assertEqual(models["IQ2_AH"]["ram_gb"], 80)
+        self.assertEqual(models["Q4_K_M"]["ram_gb"], 128)
         self.assertEqual(setup.REPO_PINS[hy4_gguf.REPO], hy4_gguf.pins())
-        self.assertEqual(setup.sizes_of_family(setup.HY4_FAMILIES["hy4-flash"]).keys() >= set(hy4_gguf.ORDER), True)
+        self.assertEqual(setup.REPO_PINS[hy4_gguf.COMPANION_REPO], hy4_gguf.COMPANION_FILES)
+        self.assertEqual(setup.HF_REVISIONS[hy4_gguf.COMPANION_REPO], hy4_gguf.COMPANION_REVISION)
+        self.assertTrue(setup.sizes_of_family(setup.HY4_FAMILIES["hy4-flash"]).keys() >= set(hy4_gguf.ORDER))
 
     def test_the_run_config_of_a_gguf_install_is_read_back_as_its_size(self):
         with tempfile.TemporaryDirectory() as d:
-            cfg = Path(d) / "strata-hy4-flash-q4_k_m_mtp_q8_0_prune25.json"
+            cfg = Path(d) / "strata-hy4-flash-iq2_ah.json"
             cfg.write_text('{"arch": "hy4-flash", "args": ["--native", "x.gguf", "--context", "131072", "--vision-shard", "m.gguf"], "port": 18500}', encoding="utf-8")
             got = setup.choices_from_config(cfg)
-        self.assertEqual((got["family"], got["model"], got["context"], got["vision"]), ("hy4-flash", "Q4_K_M_MTP_Q8_0_Prune25", 131072, "yes"))
+        self.assertEqual((got["family"], got["model"], got["context"], got["vision"]), ("hy4-flash", "IQ2_AH", 131072, "yes"))
 
-    def test_setup_refuses_a_gguf_build_without_an_nvidia_card_before_anything_is_fetched(self):
-        a = types.SimpleNamespace(model="Q4_K_M_MTP_Q8_0", vision=None, gguf_dir=None, models_dir=None, backend=None, gpus=None, context=None)
+    def test_setup_refuses_a_gguf_build_without_any_usable_gpu_before_fetching(self):
+        a = types.SimpleNamespace(model="IQ2_CH", vision=None, gguf_dir=None, models_dir=None, backend=None, gpus=None, context=None)
         with mock.patch.object(setup, "download", side_effect=AssertionError("nothing is downloaded")), mock.patch.object(setup, "fail", side_effect=SystemExit(2)) as failed:
             with self.assertRaises(SystemExit):
-                setup.install_hy4_flash(a, "hy4-flash", {"index": 0, "name": "AMD", "vram_gb": 16}, True, [], None, [], 18500, 192.0, None)
-        self.assertIn("NVIDIA", failed.call_args.args[0])
-        self.assertIn("no usable NVIDIA GPU", failed.call_args.args[0])
+                setup.install_hy4_flash(a, "hy4-flash", None, False, [], None, [], 18500, 128.0, None)
+        self.assertIn("no usable GPU", failed.call_args.args[0])
 
 
 class Catalog(unittest.TestCase):
@@ -111,37 +149,36 @@ class Catalog(unittest.TestCase):
         fams = {f["family"]: f for f in self.s.model_table(hw)}
         if "hy4-flash" not in fams:
             return {}
-        return {x["model"]: x for x in fams["hy4-flash"]["sizes"] if x.get("format") == "gguf"}      # the `.strata` builds follow their own rule (sources and files here)
+        return {x["model"]: x for x in fams["hy4-flash"]["sizes"] if x.get("format") == "gguf"}
 
-    def test_nvidia_gets_both_builds_with_download_size_and_ram_words(self):
-        by = self.rows({"ram_gb": 192.0, "gpus": [NV]})
-        self.assertEqual(list(by), ["Q4_K_M_MTP_Q8_0", "Q4_K_M_MTP_Q8_0_Prune25"])
-        full, less = by["Q4_K_M_MTP_Q8_0"], by["Q4_K_M_MTP_Q8_0_Prune25"]
-        self.assertEqual((full["format"], full["gpu_vendor"], full["download_gb"], full["id"]), ("gguf", "nvidia", 165.9, "hy4-flash-q4_k_m_mtp_q8_0"))
-        self.assertEqual((less["format"], less["download_gb"], less["id"]), ("gguf", 142.5, "hy4-flash-q4_k_m_mtp_q8_0_prune25"))
-        self.assertTrue(full["images"] and less["images"])
-        self.assertEqual((full["on_this_pc"], full["hy4"]["recommended"], less["hy4"]["recommended"]), ("fits", True, False))
-        self.assertEqual(full["hy4"]["context"], 131072)
+    def test_all_four_gpu_vendors_get_all_three_hy41_builds(self):
+        for hw in (
+            {"ram_gb": 192.0, "gpus": [NV]},
+            {"ram_gb": 192.0, "gpus": [AMD]},
+            {"ram_gb": 192.0, "gpus": [INTEL]},
+            {"ram_gb": 128.0, "gpus": [MAC], "mac": {"chip": "Apple M4 Max", "macos": "15.4", "unified_gb": 128.0}},
+        ):
+            by = self.rows(hw)
+            self.assertEqual(list(by), ["IQ2_CH", "IQ2_AH", "Q4_K_M"], hw)
+            self.assertEqual(by["IQ2_CH"]["id"], "hy4-flash-iq2_ch")
+            self.assertEqual(by["IQ2_AH"]["id"], "hy4-flash-iq2_ah")
+            self.assertEqual(by["Q4_K_M"]["id"], "hy4-flash-q4_k_m")
+            self.assertEqual(by["IQ2_CH"]["hy4"]["context"], 131072)
+            self.assertTrue(by["IQ2_CH"]["images"])
 
-    def test_a_pc_with_less_ram_is_warned_and_pointed_at_the_less_ram_build(self):
-        by = self.rows({"ram_gb": 100.0, "gpus": [NV]})
-        self.assertEqual(by["Q4_K_M_MTP_Q8_0"]["on_this_pc"], "may run slower")
-        self.assertEqual(by["Q4_K_M_MTP_Q8_0"]["hy4"]["fit"]["suggest"], "Q4_K_M_MTP_Q8_0_Prune25")
-        self.assertEqual((by["Q4_K_M_MTP_Q8_0_Prune25"]["on_this_pc"], by["Q4_K_M_MTP_Q8_0_Prune25"]["hy4"]["recommended"]), ("fits", True))
-        by64 = self.rows({"ram_gb": 64.0, "gpus": [NV]})
-        self.assertEqual({k: v["on_this_pc"] for k, v in by64.items()}, {"Q4_K_M_MTP_Q8_0": "may run slower", "Q4_K_M_MTP_Q8_0_Prune25": "may run slower"})
+    def test_a_pc_with_64_gb_ram_recommends_iq2_ch_and_warns_on_q4_k_m(self):
+        by = self.rows({"ram_gb": 64.0, "gpus": [{"index": 0, "name": "NVIDIA RTX 4060", "vram_gb": 8.0, "usable": True, "vendor": "nvidia"}]})
+        self.assertEqual(by["IQ2_CH"]["on_this_pc"], "fits")
+        self.assertTrue(by["IQ2_CH"]["hy4"]["recommended"])
+        self.assertEqual(by["Q4_K_M"]["on_this_pc"], "may run slower")
+        self.assertEqual(by["Q4_K_M"]["hy4"]["fit"]["suggest"], "IQ2_CH")
 
-    def test_other_makes_and_the_mac_get_no_gguf_build(self):
-        self.assertEqual(self.rows({"ram_gb": 192.0, "gpus": [AMD]}), {})
-        self.assertEqual(self.rows({"ram_gb": 192.0, "gpus": [{**AMD, "vendor": "intel"}]}), {})
+    def test_no_gpu_gets_no_gguf_build_unless_installed(self):
         self.assertEqual(self.rows({"ram_gb": 192.0, "gpus": []}), {})
-        self.assertEqual(self.rows({"ram_gb": 192.0, "gpus": [NV], "engine_vendor": "amd"}), {})
-
-    def test_an_installed_gguf_build_stays_listed_off_nvidia(self):
-        with mock.patch.object(self.s, "configs", return_value=[Path("strata-hy4-flash-q4_k_m_mtp_q8_0.json")]):
-            by = self.rows({"ram_gb": 192.0, "gpus": [AMD]})
-        self.assertEqual(list(by), ["Q4_K_M_MTP_Q8_0"])
-        self.assertTrue(by["Q4_K_M_MTP_Q8_0"]["installed"])
+        with mock.patch.object(self.s, "configs", return_value=[Path("strata-hy4-flash-iq2_ch.json")]):
+            by = self.rows({"ram_gb": 192.0, "gpus": []})
+        self.assertEqual(list(by), ["IQ2_CH"])
+        self.assertTrue(by["IQ2_CH"]["installed"])
 
 
 class Plan(unittest.TestCase):
@@ -156,31 +193,36 @@ class Plan(unittest.TestCase):
     HW = {"ram_gb": 192.0, "gpus": [NV], "os": "Windows"}
 
     def test_no_context_asked_leaves_the_engines_own_fit_and_images_are_on(self):
-        plan, args = self.plan("Q4_K_M_MTP_Q8_0", self.HW)
+        plan, args = self.plan("IQ2_CH", self.HW)
         self.assertNotIn("--context", args)
-        self.assertEqual(args[:6], ["--yes", "--no-start", "--family", "hy4-flash", "--model", "Q4_K_M_MTP_Q8_0"])
+        self.assertEqual(args[:6], ["--yes", "--no-start", "--family", "hy4-flash", "--model", "IQ2_CH"])
         self.assertEqual(plan["images"], "yes")
-        self.assertEqual(plan["download_gb"], 165.9)
+        self.assertEqual(plan["download_gb"], hy4_gguf.download_gb("IQ2_CH"))
 
     def test_choices_reach_setup(self):
-        _plan, args = self.plan("Q4_K_M_MTP_Q8_0_Prune25", self.HW, context=65536, kv="fp16", drafter="mtp", mtp="on", vision="no")
+        _plan, args = self.plan("Q4_K_M", self.HW, context=65536, kv="fp16", drafter="mtp", mtp="on", vision="no")
         self.assertEqual(args[args.index("--context") + 1], "65536")
         self.assertEqual(args[args.index("--kv") + 1], "fp16")
         self.assertEqual(args[args.index("--drafter") + 1], "mtp")
         self.assertEqual(args[args.index("--mtp") + 1], "on")
         self.assertEqual(args[args.index("--vision") + 1], "no")
 
-    def test_expected_files_are_the_shards_and_the_reader(self):
-        out = M.expected_files(setup, "hy4-flash", "Q4_K_M_MTP_Q8_0", Path("/models"), True)
-        self.assertEqual([(Path(x["path"]).name, x["role"]) for x in out], [("Hy4-flash-Q4_K_M_MTP_Q8_0-00001-of-00002.gguf", "model"),
-                                                                              ("Hy4-flash-Q4_K_M_MTP_Q8_0-00002-of-00002.gguf", "model"),
-                                                                              ("mmproj-Hy4-flash-bf16.gguf", "vision")])
-        self.assertEqual(out[0]["bytes"], 101_480_367_104)
+    def test_expected_files_are_the_two_hy41_shards_and_companions(self):
+        out = M.expected_files(setup, "hy4-flash", "IQ2_CH", Path("/models"), True)
+        self.assertEqual([(Path(x["path"]).name, x["role"]) for x in out], [
+            ("Hy4.1-flash-IQ2_CH-00001-of-00002.gguf", "model"),
+            ("Hy4.1-flash-IQ2_CH-00002-of-00002.gguf", "model"),
+            (hy4_gguf.DFLY_FILE, "model"),
+            (hy4_gguf.VISION_FILE, "vision"),
+        ])
+        self.assertEqual(out[0]["bytes"], 62_736_392_224)
+        self.assertEqual(out[1]["bytes"], 63_360_616_128)
+        self.assertEqual(out[2]["bytes"], hy4_gguf.DFLY_BYTES)
+        self.assertEqual(out[3]["bytes"], hy4_gguf.VISION_BYTES)
 
 
 class MtpSwitch(unittest.TestCase):
-    """A Hy4-Flash GGUF config has `--mtp --draft-tokens 3`: --mtp is a switch there, not a folder (found by the real-model run, 2026-12-02: models list said a part named
-    "--draft-tokens" was missing)."""
+    """A Hy4.1-Flash GGUF config has `--mtp --draft-tokens 3`: --mtp is a switch there, not a folder."""
 
     CFG = {"arch": "hy4-flash", "exe": "component:strata-engine",
            "args": ["--native", "/nowhere/m-00001-of-00002.gguf", "--pack", "/nowhere/pack", "--context", "131072", "--mtp", "--draft-tokens", "3"]}
@@ -189,8 +231,8 @@ class MtpSwitch(unittest.TestCase):
         from strata_control import discovery
         fp = discovery.footprint(self.CFG)
         self.assertIsNone(fp.mtp)
-        self.assertEqual(discovery.footprint({"args": ["--pack", "p", "--mtp", "/m/mtp"]}).mtp, Path("/m/mtp"))       # a Flash-Next --mtp folder is still one
-        self.assertIsNone(discovery.footprint({"args": ["--mtp", "2"]}).mtp)                                           # Qwen3.6's draft depth, as before
+        self.assertEqual(discovery.footprint({"args": ["--pack", "p", "--mtp", "/m/mtp"]}).mtp, Path("/m/mtp"))
+        self.assertIsNone(discovery.footprint({"args": ["--mtp", "2"]}).mtp)
 
     def test_the_doctor_checks_no_draft_folder(self):
         from strata_control import doctor
@@ -210,19 +252,19 @@ class MtpSwitch(unittest.TestCase):
 
 class AppConfig(unittest.TestCase):
     def test_effort_position_end_is_not_sent_to_the_hy4_gguf_engine(self):
-        """The app's Load writes effort_position "end" for every model; the Strata engine knows --tail-role-token, but its Hy4-Flash GGUF engine has no trailing effort turn."""
         from serve import server
         with tempfile.TemporaryDirectory() as d:
             exe = Path(d) / "strata"
             exe.write_bytes(b"\0--tail-role-token\0")
             tok = types.SimpleNamespace(encode=lambda text, parse_special=False: [7])
-            self.assertEqual(server.effort_end_args({"effort_position": "end"}, str(exe), tok), ["--tail-role-token", "7"])        # a Qwen config: as before
+            self.assertEqual(server.effort_end_args({"effort_position": "end"}, str(exe), tok), ["--tail-role-token", "7"])
             self.assertIsNone(server.effort_end_args({"effort_position": "end", "arch": "hy4-flash"}, str(exe), tok))
 
 
 class EngineWords(unittest.TestCase):
-    def test_the_installed_engine_without_the_marker_is_named_in_the_setup_refusal(self):
-        self.assertIn("CUDA 13", hy4_flash.NO_GGUF_CUDA12)
+    def test_cuda12_is_no_longer_refused_with_stale_cuda13_message(self):
+        self.assertFalse(hy4_flash.cuda12_without_gguf())
+        self.assertFalse(hasattr(hy4_flash, "NO_GGUF_CUDA12"))
 
 
 if __name__ == "__main__":

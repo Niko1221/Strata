@@ -29,6 +29,16 @@ inline bool hip_vmm_enabled_for_arch(const char* gcn_arch, bool linux_host, cons
     return hip_vmm_enabled(gcn_arch, linux_host, false, env);
 }
 
+/// #7884 / #10938: on Linux HIP (ROCm 7.x), unmapping grown elastic K/V chunks and remapping them back into
+/// the expert cache (`hipMemUnmap` -> `hipMemMap` into `xcache`) triggers AMDGPU UTCL2 page faults on the next
+/// SDMA or shader write.  Match `q4lite`'s `STRATA_Q4_ELASTIC_KEEP` rule: keep grown K/V chunks mapped by default
+/// on Linux HIP (bounded by the longest context served), with `STRATA_Q4_ELASTIC_KEEP=0` restoring hand-back.
+inline bool hip_kv_trim_keep_mapped(bool is_hip, bool is_windows, const char* keep_env) noexcept {
+    if (!is_hip || is_windows) return false;
+    if (keep_env != nullptr && keep_env[0] == '0') return false;
+    return true;
+}
+
 /// A physical chunk: the driver's allocation handle (CUmemGenericAllocationHandle); 0 = none.
 using VmmChunk = unsigned long long;
 

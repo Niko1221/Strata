@@ -1,7 +1,10 @@
 #include "strata/core/conversation_memory.hpp"
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <optional>
 #include <sstream>
@@ -224,6 +227,40 @@ int main() {
     check(GlobalMemoryStatusEx(&physical) != 0, "Windows physical-memory API is available");
     check(available.has_value() && *available <= physical.ullTotalPhys,
           "Windows provider returns a known, physically bounded sample");
+#endif
+#if defined(__linux__)
+    {
+        namespace fs = std::filesystem;
+        const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+        const fs::path tmp = fs::temp_directory_path() / ("strata-conv-mem-cg-" + std::to_string(stamp));
+        const fs::path sys_cg = tmp / "sys_cg";
+        const fs::path colab_cg = tmp / "colab_cg";
+        fs::create_directories(sys_cg);
+        fs::create_directories(colab_cg);
+        std::ofstream(tmp / "meminfo") << "MemTotal: 134217728 kB\nMemAvailable: 104857600 kB\n";
+        std::ofstream(tmp / "cgroup") << "0::/../../jupyter-children\n";
+        std::ofstream(colab_cg / "memory.max") << std::to_string(GiB(48)) << "\n";
+        std::ofstream(colab_cg / "memory.current") << std::to_string(GiB(16)) << "\n";
+        std::ofstream(colab_cg / "memory.stat")
+            << "inactive_file " << std::to_string(GiB(4)) << "\nfile_dirty 0\nfile_writeback 0\n";
+        MemoryProbePaths paths;
+        paths.meminfo = (tmp / "meminfo").string();
+        paths.self_cgroup = (tmp / "cgroup").string();
+        paths.cgroup_root = sys_cg.string();
+        paths.zfs_arcstats = (tmp / "no_arcstats").string();
+        paths.self_status = (tmp / "no_status").string();
+        check(!sample_host_memory(paths, 0).has_value() ||
+                  sample_host_memory(paths, 0)->source == MemorySource::meminfo,
+              "Colab escaping cgroup without mountinfo falls back to meminfo");
+        std::ofstream(tmp / "mountinfo")
+            << "1069 1068 0:27 / " << sys_cg.generic_string() << " ro - cgroup2 cgroup rw\n"
+            << "1080 1074 0:27 /../../jupyter-children " << colab_cg.generic_string() << " ro - cgroup2 cgroup2 rw\n";
+        const auto reading = sample_host_memory(paths, 0);
+        check(reading.has_value() && reading->source == MemorySource::cgroup && reading->limit == GiB(48),
+              "Colab escaping cgroup resolves limit via cgroup2 mountinfo");
+        std::error_code ignored;
+        fs::remove_all(tmp, ignored);
+    }
 #endif
     std::printf("conversation_memory_test: %d checks passed\n", checks);
 }

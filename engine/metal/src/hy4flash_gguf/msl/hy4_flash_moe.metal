@@ -234,8 +234,9 @@ kernel void hy4_flash_moe_combine_latent(device const float* ye [[buffer(0)]], d
                            kernel decltype(hy4_flash_moe_down<F, L, R, S>) hy4_flash_moe_down<F, L, R, S>;
 #define HY4_FLASH_GU(F, L, R, S) HY4_FLASH_GU_(F, L, R, S)
 #define HY4_FLASH_DN(F, L, R, S) HY4_FLASH_DN_(F, L, R, S)
-HY4_FLASH_GU(T_Q4_K, 8, 1, 4) HY4_FLASH_GU(T_Q3_K, 8, 1, 4) HY4_FLASH_GU(T_IQ2_XXS, 8, 1, 4)
+HY4_FLASH_GU(T_Q4_K, 8, 1, 4) HY4_FLASH_GU(T_Q3_K, 8, 1, 4) HY4_FLASH_GU(T_IQ2_XXS, 8, 1, 4) HY4_FLASH_GU(T_IQ3_XXS, 8, 1, 4)
 HY4_FLASH_DN(T_Q4_K, 8, 2, 4) HY4_FLASH_DN(T_Q4_K, 8, 1, 4) HY4_FLASH_DN(T_Q6_K, 8, 1, 4)
+HY4_FLASH_DN(T_IQ3_XXS, 8, 2, 4) HY4_FLASH_DN(T_IQ3_XXS, 8, 1, 4)
 // the MTP block's experts: BF16 gate / up / down, read from the raw f32 plane like every raw format
 HY4_FLASH_GU(T_BF16, 8, 1, 4) HY4_FLASH_DN(T_BF16, 8, 1, 4)
 // and the same block with HY4_FLASH_MTP_QUANT=q8_0 (mtp.cpp): Q8_0 gate / up / down, raw plane as well

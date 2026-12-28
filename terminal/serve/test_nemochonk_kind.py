@@ -148,9 +148,32 @@ class KindTest(unittest.TestCase):
         from serve.server import StrataEngine
         # a greedy request (no temperature key) carries it, a sampled one does not; no other engine is ever sent it
         self.assertEqual(StrataEngine.sampling_keys({"min_p": 0.005, "strata_predict": [5, 6, 7]}, nemochonk=True), " min_p=0.005 predict=5,6,7")
-        self.assertEqual(StrataEngine.sampling_keys({"temperature": 1.0, "min_p": 0.005, "strata_predict": [5, 6, 7]}, nemochonk=True), " temperature=1.0 min_p=0.005")
+        self.assertEqual(StrataEngine.sampling_keys({"temperature": 1.0, "min_p": 0.005, "seed": 77, "strata_predict": [5, 6, 7]}, nemochonk=True), " temperature=1.0 min_p=0.005 seed=77")
+        sampled_keys = StrataEngine.sampling_keys({"temperature": 1.0, "min_p": 0.005, "strata_predict": [5, 6, 7]}, nemochonk=True)
+        self.assertNotIn("predict=", sampled_keys)
+        self.assertIn(" seed=", sampled_keys)
         self.assertNotIn("predict", StrataEngine.sampling_keys({"strata_predict": [5, "x"]}, nemochonk=True))
         self.assertNotIn("predict", StrataEngine.sampling_keys({"strata_predict": [5]}, ling32=True))
+
+    def test_sampled_nemochonk_gets_fresh_random_seed_when_omitted(self):
+        from serve.server import StrataEngine
+        # Greedy requests (temperature omitted or 0) stay untouched (no random seed added).
+        self.assertNotIn("seed=", StrataEngine.sampling_keys({}, nemochonk=True))
+        self.assertNotIn("seed=", StrataEngine.sampling_keys({"temperature": 0}, nemochonk=True))
+        self.assertNotIn("seed=", StrataEngine.sampling_keys({"temperature": 0.0}, nemochonk=True))
+        # Explicit positive seed is preserved verbatim (both greedy and sampled).
+        self.assertEqual(StrataEngine.sampling_keys({"temperature": 0.8, "seed": 12345}, nemochonk=True), " temperature=0.8 seed=12345")
+        self.assertEqual(StrataEngine.sampling_keys({"temperature": 0, "seed": 12345}, nemochonk=True), " seed=12345")
+        # Sampled requests with omitted, 0, or -1 seed receive a fresh positive 31-bit random seed.
+        seen = set()
+        for req in ({"temperature": 1.0}, {"temperature": 0.7, "seed": None}, {"temperature": 1.0, "seed": 0}, {"temperature": 1.0, "seed": -1}):
+            toks = dict(tok.split("=", 1) for tok in StrataEngine.sampling_keys(req, nemochonk=True).split())
+            self.assertIn("seed", toks)
+            sv = int(toks["seed"])
+            self.assertGreaterEqual(sv, 1)
+            self.assertLess(sv, 0x7fffffff)
+            seen.add(sv)
+        self.assertGreaterEqual(len(seen), 3)
 
     def test_done_line_with_stopped_is_a_cancel(self):
         from serve import server
@@ -354,6 +377,83 @@ class DraftingDefaultNote(unittest.TestCase):
             got = K.engine_args(cfg, exe="C:/engine/strata-nemochonk.exe", announce=False)
         vram_gib = float(got[got.index("--vram-gib") + 1])
         self.assertGreater(vram_gib, 28.0, f"expected R9700 32 GB cap, not 16 GB RX 9070 XT cap: {got}")
+
+    def test_dmtp5_kept_for_tesla_pg500_v100_via_compute_cap(self):
+        """#10613: nvidia-smi reports V100 SXM2 as 'Tesla PG500-216'; compute_cap 7.0 classifies it as Volta."""
+        from unittest import mock
+        from strata_control import tune_machine
+        smi_line = "0, Tesla PG500-216, 32768, 128, 580.196.07, 7.0\n"
+        with mock.patch.object(tune_machine.shutil, "which", return_value="/usr/bin/nvidia-smi"), \
+                mock.patch.object(tune_machine, "_run", return_value=smi_line), \
+                mock.patch.object(K, "_card_gib", return_value=31.7), \
+                mock.patch.object(K, "_ram_now", return_value=(0.0, 0.0)):
+            cards = tune_machine.gpus()
+            self.assertEqual(cards[0]["compute_cap"], "7.0")
+            lead = K._lead_card({"gpu": [0]}, amd=False)
+            self.assertEqual(lead["compute_cap"], "7.0")
+            got = K.engine_args({"args": list(self.PACK_ARGS), "nemochonk_dmtp5": "C:/m/D.strata"}, announce=False)
+            self.assertIn("--dmtp5", got)
+
+    def test_dmtp5_kept_for_linux_amd_kfd_gfx_and_skips_igpu(self):
+        """#10538 / #10614: Linux AMD without product_name reads KFD gfx arch, skips iGPU beside dGPU, and never strips --dmtp5 on unreadable generic names."""
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+        from strata_control import tune_machine
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # KFD node 0 = CPU, node 1 = Ryzen iGPU (512 MiB, gfx1036), node 2 = RX 7800 XT (16 GiB, gfx1101, no product_name)
+            for idx, props in (
+                (0, "cpu_cores_count 12\nsimd_count 0\ngfx_target_version 0\n"),
+                (1, "cpu_cores_count 0\nsimd_count 8\ngfx_target_version 100306\ndrm_render_minor 128\n"),
+                (2, "cpu_cores_count 0\nsimd_count 120\ngfx_target_version 110001\ndrm_render_minor 129\n"),
+            ):
+                p = root / f"class/kfd/kfd/topology/nodes/{idx}/properties"
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(props, encoding="utf-8")
+            for minor, total_mb in ((128, 512), (129, 16384)):
+                dev = root / f"class/drm/renderD{minor}/device"
+                dev.mkdir(parents=True, exist_ok=True)
+                (dev / "mem_info_vram_total").write_text(str(total_mb * 1024 * 1024), encoding="utf-8")
+                (dev / "mem_info_vram_used").write_text(str(64 * 1024 * 1024), encoding="utf-8")
+            found = tune_machine._linux_amd_gpus(root, ids_paths=())
+            self.assertEqual(len(found), 1)
+            self.assertEqual(found[0]["index"], 0)
+            self.assertEqual(found[0]["name"], "AMD GPU 0")
+            self.assertEqual(found[0]["gfx"], "gfx1101")
+            # Lead card carries gfx1101 -> rdna3 -> keeps --dmtp5
+            with mock.patch.object(tune_machine, "gpus", return_value=found), \
+                    mock.patch.object(K, "_card_gib", return_value=15.9), \
+                    mock.patch.object(K, "_ram_now", return_value=(0.0, 0.0)):
+                got = K.engine_args({"args": list(self.PACK_ARGS), "backend": "hip", "nemochonk_dmtp5": "/m/D.strata"}, announce=False)
+                self.assertIn("--dmtp5", got)
+
+            # RDNA4 gfx1201 with generic name keeps --dmtp5
+            rdna4 = [{"vendor": "amd", "index": 0, "name": "AMD GPU 0", "gfx": "gfx1201", "arch": "gfx1201", "vram_total_mib": 16384}]
+            with mock.patch.object(tune_machine, "gpus", return_value=rdna4), \
+                    mock.patch.object(K, "_card_gib", return_value=15.9), \
+                    mock.patch.object(K, "_ram_now", return_value=(0.0, 0.0)):
+                got4 = K.engine_args({"args": list(self.PACK_ARGS), "backend": "hip", "nemochonk_dmtp5": "/m/D.strata"}, announce=False)
+                self.assertIn("--dmtp5", got4)
+
+            # Unreadable generic name with NO gfx falls back to letting the engine decide (keeps --dmtp5)
+            unreadable = [{"vendor": "amd", "index": 0, "name": "AMD GPU 0", "vram_total_mib": 16384}]
+            with mock.patch.object(tune_machine, "gpus", return_value=unreadable), \
+                    mock.patch("serve.server.hip_gpu_archs", return_value=None), \
+                    mock.patch.object(K, "_card_gib", return_value=15.9), \
+                    mock.patch.object(K, "_ram_now", return_value=(0.0, 0.0)):
+                self.assertIsNone(K._lead_card({"gpu": [0], "backend": "hip"}, amd=True))
+                got_u = K.engine_args({"args": list(self.PACK_ARGS), "backend": "hip", "nemochonk_dmtp5": "/m/D.strata"}, announce=False)
+                self.assertIn("--dmtp5", got_u)
+
+            # Identified RDNA2 gfx1030 still drops --dmtp5
+            rdna2 = [{"vendor": "amd", "index": 0, "name": "AMD GPU 0", "gfx": "gfx1030", "arch": "gfx1030", "vram_total_mib": 16384}]
+            with mock.patch.object(tune_machine, "gpus", return_value=rdna2), \
+                    mock.patch.object(K, "_card_gib", return_value=15.9), \
+                    mock.patch.object(K, "_ram_now", return_value=(0.0, 0.0)), \
+                    mock.patch("builtins.print"):
+                got2 = K.engine_args({"args": list(self.PACK_ARGS), "backend": "hip", "nemochonk_dmtp5": "/m/D.strata"}, announce=False)
+                self.assertNotIn("--dmtp5", got2)
 
 
 if __name__ == "__main__":

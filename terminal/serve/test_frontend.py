@@ -556,3 +556,123 @@ class BakedPreserveThinking(unittest.TestCase):
         template = ChatTemplate(Path(__file__).with_name("chat_template.jinja"))
         self.assertEqual(template.source, source)
         self.assertNotIn("preserve_thinking is defined and preserve_thinking is true", template.source)
+
+
+class InvisibleToolNameNormalization(unittest.TestCase):
+    """#10785: model-emitted tool names containing Unicode format (Cf) characters resolve unambiguously."""
+
+    def _run(self, tools, raw_name, *, content_val="hi\u200bthere", stream=True, chunk_size=None):
+        from serve.frontend import CALL_END, CALL_START, OutputParser
+        raw = (
+            f"{CALL_START}\n<function={raw_name}>\n"
+            f"<parameter=path>\n/tmp/x\n</parameter>\n"
+            f"<parameter=content>\n{content_val}\n</parameter>\n"
+            f"</function>\n{CALL_END}"
+        )
+        p = OutputParser(thinking=False, tools=tools, stream_tools=stream, declared_only=True)
+        evs = []
+        if chunk_size is None:
+            evs += p.feed(raw)
+        else:
+            for i in range(0, len(raw), chunk_size):
+                evs += p.feed(raw[i:i + chunk_size])
+        evs += p.finish("stop")
+        calls = [e.call for e in evs if e.kind == "tool_call"]
+        text = "".join(e.text for e in evs if e.kind == "content")
+        return calls, p.unread, text, raw
+
+    def test_invisible_chars_in_alias_and_declared_name_resolve(self):
+        tool = {"name": "write", "parameters": {"type": "object",
+                "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
+                "required": ["path", "content"]}}
+        for name in ("write", "tools.write", "tools write", "tools\u200bwrite", "tools.\u200bwrite",
+                     "wri\u200bte", "\ufeffwrite", "tools\u2060write"):
+            for size in (None, 3):
+                with self.subTest(name=repr(name), size=size):
+                    calls, unread, text, _ = self._run([tool], name, chunk_size=size)
+                    self.assertEqual([c.name for c in calls], ["write"])
+                    self.assertEqual(unread, 0)
+                    self.assertEqual(text, "")
+                    # Invisible characters inside parameter values are never altered.
+                    self.assertEqual(calls[0].arguments["content"], "hi\u200bthere")
+
+    def test_ambiguous_invisible_separator_collisions_are_rejected(self):
+        t1 = {"name": "foo.bar", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}}}
+        t2 = {"name": "foo_bar", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}}}
+        calls, unread, text, raw = self._run([t1, t2], "foo\u200bbar")
+        self.assertEqual(calls, [])
+        self.assertEqual(unread, 1)
+        self.assertEqual(text, raw)
+
+        t3 = {"name": "foobar", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}}}
+        calls, unread, text, raw = self._run([t1, t3], "foo\u200bbar")
+        self.assertEqual(calls, [])
+        self.assertEqual(unread, 1)
+        self.assertEqual(text, raw)
+
+    def test_exact_declared_name_beats_alias_when_invisible_char_stripped(self):
+        t_exact = {"name": "tools.write", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}}}
+        t_bare = {"name": "write", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}}}
+        calls, unread, _, _ = self._run([t_exact, t_bare], "tools.\u200bwrite")
+        self.assertEqual([c.name for c in calls], ["tools.write"])
+        self.assertEqual(unread, 0)
+
+    def test_plain_content_invisible_chars_unchanged(self):
+        from serve.frontend import OutputParser
+        tool = {"name": "write", "parameters": {"type": "object", "properties": {"x": {"type": "string"}}}}
+        p = OutputParser(thinking=False, tools=[tool], stream_tools=True, declared_only=True)
+        evs = p.feed("hello\u200bworld") + p.finish("stop")
+        self.assertEqual("".join(e.text for e in evs if e.kind == "content"), "hello\u200bworld")
+
+    def test_muse_parser_preserves_string_parameter_type_on_invisible_name(self):
+        from serve.frontend import MuseOutputParser
+        tool = {"name": "write", "parameters": {"type": "object", "properties": {"x": {"type": "string"}}}}
+        p = MuseOutputParser(declared_only=True, tools=[tool])
+        raw = (
+            ' to=wr\u200bite<|message|><atem:function_calls>\n'
+            '<atem:invoke name="wr\u200bite">\n'
+            '<atem:parameter name="x">{"k": 1}</atem:parameter>\n'
+            '</atem:invoke>\n</atem:function_calls><|eom|>'
+        )
+        evs = p.feed(raw) + p.finish("stop")
+        calls = [e.call for e in evs if e.kind == "tool_call"]
+        self.assertEqual([(c.name, c.arguments) for c in calls], [("write", {"x": '{"k": 1}'})])
+
+
+class PromptClosedThinking(unittest.TestCase):
+    def service(self, suffix):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "chat_template.jinja"
+            path.write_text("{{ messages[0].content }}<|im_start|>assistant\n" + suffix, encoding="utf-8")
+            template = ChatTemplate(path)
+        tok = ByteTokenizer()
+        return Service(MockEngine(tok, "Hello", max_context=4096), tok, template)
+
+    messages = [{"role": "user", "content": "hi"}]
+
+    def test_preclosed_prompt_emits_answer(self):
+        svc = self.service("<think>\n\n</think>\n\n")
+        _, thinking, _ = svc.prepare(self.messages, None, {}, 64)
+        parser = svc.parser_cls(thinking=thinking)
+        events = parser.feed("Hello") + parser.finish()
+        self.assertEqual([(e.kind, e.text) for e in events], [("content", "Hello")])
+
+    def test_open_prompt_keeps_thinking(self):
+        svc = self.service("<think>\n")
+        self.assertTrue(svc.prepare(self.messages, None, {}, 64)[1])
+
+    def test_forced_call_follows_closed_prompt(self):
+        svc = self.service("<think></think>\n")
+        ids, thinking, _ = svc.prepare(self.messages, None, {}, 64, force="<tool_call>")
+        self.assertFalse(thinking)
+        self.assertTrue(svc.tok.decode(ids).endswith("<tool_call>"))
+
+    def test_json_template_without_thinking_markers(self):
+        from serve.frontend import JsonOutputParser
+        svc = self.service('{% if tools %}<tool_call>{"name":"example"}</tool_call>{% endif %}')
+        self.assertIs(svc.parser_cls, JsonOutputParser)
+        self.assertFalse(svc.prepare(self.messages, None, {}, 64)[1])
+
+    def test_trailing_whitespace_is_independent_of_token_count(self):
+        svc = self.service("<think></think>" + " " * 32)
+        self.assertFalse(svc.prepare(self.messages, None, {}, 64)[1])

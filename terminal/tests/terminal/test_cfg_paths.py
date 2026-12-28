@@ -270,17 +270,14 @@ class StaleConfigPaths(UpdaterCase):
         self.assertTrue(runtime.start("one", wait=60)["ok"])
         self.assertNotIn("0.1.44", self.without_output_path(b), "the Models page reads the other profiles' configs too")
 
-    def test_a_deepseek_config_is_left_exactly_as_it_was(self):
-        """This Strata runs no DeepSeek model (strata_control/retired.py): neither the repair nor a start writes its config, which may still
-        serve the Strata it came from; the start says why it stops."""
+    def test_a_deepseek_config_is_repaired_since_0239_unretirement(self):
+        """Since 0.2.39 un-retired DeepSeek-V4.1-Flash-1214, stale versioned paths in a DeepSeek config are repaired cleanly."""
         path = self.deepseek_config("ds")
         self.two_updates()
-        before = Path(path).read_bytes()
-        self.assertEqual(cfg_paths.repair([path]), ([], []))
-        with self.assertRaises(profiles.ProfileError) as caught:
-            runtime.start("ds", wait=1, die_with_pid=os.getpid())
-        self.assertIn("is a DeepSeek model. This version of Strata no longer runs DeepSeek models, so it was not started.", str(caught.exception))
-        self.assertEqual(Path(path).read_bytes(), before)
+        fixed, missing = cfg_paths.repair([path])
+        self.assertEqual(missing, [])
+        self.assertEqual(len(fixed), 1)
+        self.assertNotIn("0.1.44", Path(path).read_text(encoding="utf-8"))
 
     # ------------------------------------------------------------------ a file that is nowhere
 

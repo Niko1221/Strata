@@ -247,7 +247,9 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         if pw_val and pw_val.isdigit() and int(pw_val) > 0 and "--threads" not in args:
             args += ["--threads", pw_val]
     args = _vision_args(args, exe, cfg, announce)
-    return _mtp_args(args, exe, cfg, announce)
+    args = _mtp_args(args, exe, cfg, announce)
+    # #11095 / #11110: shape engines do not accept --prompt-cache-spread.
+    return [a for a in args if a != "--prompt-cache-spread"]
 
 
 def ready_window(cfg: dict | None) -> float | None:

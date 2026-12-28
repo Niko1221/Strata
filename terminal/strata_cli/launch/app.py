@@ -261,7 +261,8 @@ class Ctx:
         s = self.settings
         out = [n.line() for n in S.check_access(s)]
         out += [n.line() for n in S.check_parallel(s, vram_gb=self.computer.main_vram_gb or None, ram_gb=self.computer.ram_gb, vendor=self.computer.engine_vendor)]
-        out += [n.line() for n in S.check_nemochonk(s, vram_gb=self.computer.main_vram_gb or None, ram_gb=self.computer.ram_gb, vendor=self.computer.engine_vendor, cards=self.computer.gpus)]
+        out += [n.line() for n in S.check_nemochonk(s, vram_gb=self.computer.main_vram_gb or None, ram_gb=self.computer.ram_gb, unified=S._cards_unified(self.computer.gpus, self.computer.engine_vendor), vendor=self.computer.engine_vendor, cards=self.computer.gpus)]
+        out += [n.line() for n in S.check_glimmer(s, vram_gb=self.computer.main_vram_gb or None, ram_gb=self.computer.ram_gb, vendor=self.computer.engine_vendor, cards=self.computer.gpus)]
         out += [n.line() for n in S.check_ling32(s, vram_gb=self.computer.main_vram_gb or None, ram_gb=self.computer.ram_gb, vendor=self.computer.engine_vendor, cards=self.computer.gpus)]
         out += [n.line() for n in S.check_qwen4(s, vram_gb=self.computer.main_vram_gb or None, ram_gb=self.computer.ram_gb, vendor=self.computer.engine_vendor, cards=self.computer.usable_gpus)]
         out += [n.line() for n in S.check_context(s)]

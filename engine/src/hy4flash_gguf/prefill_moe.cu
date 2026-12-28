@@ -4,6 +4,8 @@
 #include "pgemm/prompt_gemm.hpp"
 #include "own/host_alloc.hpp"
 
+#include <cublas_v2.h>
+#include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -185,10 +187,36 @@ struct MoeCtx {
     PlanStorage plan;
     std::unique_ptr<MMQ::Context> mctx;
     int32_t* pinned = nullptr;
+    cublasHandle_t cublas = nullptr;
+    cudaStream_t cublas_stream = nullptr;
     ~MoeCtx() {
+        if (cublas != nullptr) cublasDestroy(cublas);
         if (pinned != nullptr) cudaFreeHost(pinned);
     }
 };
+
+__global__ __launch_bounds__(kBlock) void f32_to_bf16_k(const float* __restrict__ src,
+                                                        __nv_bfloat16* __restrict__ dst,
+                                                        long long n) {
+    for (long long i = blockIdx.x * (long long) blockDim.x + threadIdx.x; i < n;
+         i += (long long) gridDim.x * blockDim.x) {
+        dst[i] = __float2bfloat16_rn(src[i]);
+    }
+}
+
+bool grouped_bf16_usable(int ggml_type, int n_tok) {
+    if (ggml_type != 30 || n_tok <= kMoeBatchMin) return false;
+    static const int maj = [] {
+        int dev = 0, m = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&m, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
+            cudaGetLastError();
+            return 0;
+        }
+        return m;
+    }();
+    return maj >= 8;
+}
 
 std::unique_ptr<MoeCtx>& ctx_slot() {
     static thread_local std::unique_ptr<MoeCtx> c;
@@ -242,11 +270,9 @@ std::int64_t tile_opt_rows(std::int64_t total_rows, int n_expert, std::int64_t m
     } else if (mode == 1) {
         want = (total_rows + n_expert - 1) / n_expert;
     } else {
-        // Round the tile estimate to a supported size in the range 32–128.
-        want = (8 * total_rows + 3 * n_expert - 1) / (3 * n_expert);
-        want = (want + 7) & ~(std::int64_t) 7;
-        if (want < 32) want = 32;
-        if (want > 128) want = 128;
+        // Match the tile width to the average active rows per expert so small chunks avoid
+        // wasted BN=64 MMA work (using 64x16 / 64x32) and large chunks unlock 128x128.
+        want = (total_rows + n_expert - 1) / n_expert;
     }
     if (want < 8) want = 8;
     return want < max_rows ? want : 0;
@@ -656,6 +682,7 @@ bool grouped_enabled() {
 
 bool grouped_mmq_usable(int ggml_type, int n_out, int n_tok) {
     if (!grouped_enabled() || n_tok <= kMoeBatchMin) return false;
+    if (grouped_bf16_usable(ggml_type, n_tok)) return n_out > 0;
     if (!MMQ::built()) { say_once("the per-head products: this build has no prompt GEMM"); return false; }
     if (!MMQ::supported(ggml_type)) {
         static int said = 0;
@@ -676,10 +703,15 @@ bool grouped_mmq_usable(int ggml_type, int n_out, int n_tok) {
 
 std::size_t grouped_mmq_scratch_bytes(int ggml_type, int n_in, int n_group, int n_tok) {
     if (n_in <= 0 || n_group <= 0 || n_tok <= 0) return 0;
+    if (!grouped_enabled() || n_tok <= kMoeBatchMin) return 0;
+    if (grouped_bf16_usable(ggml_type, n_tok)) {
+        const std::size_t elems = (std::size_t) n_group * (std::size_t) n_tok * (std::size_t) n_in;
+        return align16(elems * sizeof(__nv_bfloat16)) + 128;
+    }
     // `n_out` is not known here, so the sizing checks what IS - the switch, the token count, the build and
     // the type - and a shape whose tile does not fit is refused at the launch, which then costs only the
     // scratch. Sizing on `grouped_mmq_usable` would need n_out and would make the two disagree.
-    if (!grouped_enabled() || n_tok <= kMoeBatchMin || !MMQ::built()) return 0;
+    if (!MMQ::built()) return 0;
     if (!MMQ::supported(ggml_type)) {
         // Report an unsupported projection when routing diagnostics are enabled.
         static int said = 0;
@@ -708,6 +740,28 @@ bool grouped_product_mmq(const void* w, int ggml_type, std::size_t head_stride, 
     if (mc == nullptr) return false;
 
     const auto st = static_cast<cudaStream_t>(stream);
+    if (grouped_bf16_usable(ggml_type, n_tok)) {
+        if (head_stride != (std::size_t) n_in * (std::size_t) n_out * sizeof(__nv_bfloat16)) return false;
+        if (mc->cublas == nullptr && cublasCreate(&mc->cublas) != CUBLAS_STATUS_SUCCESS) return false;
+        if (mc->cublas_stream != st) {
+            if (cublasSetStream(mc->cublas, st) != CUBLAS_STATUS_SUCCESS) return false;
+            mc->cublas_stream = st;
+        }
+        const long long total_x = (long long) n_group * n_tok * n_in;
+        auto* x_bf16 = static_cast<__nv_bfloat16*>(scratch);
+        f32_to_bf16_k<<<grid_for(total_x), kBlock, 0, st>>>(x, x_bf16, total_x);
+        const float alpha = 1.f, beta = 0.f;
+        const cublasStatus_t cst = cublasGemmStridedBatchedEx(
+            mc->cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+            n_out, n_tok, n_in,
+            &alpha,
+            w, CUDA_R_16BF, n_in, (long long) n_in * n_out,
+            x_bf16, CUDA_R_16BF, n_in, (long long) n_in * n_tok,
+            &beta,
+            y, CUDA_R_32F, n_out, (long long) n_out * n_tok,
+            n_group, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        return cst == CUBLAS_STATUS_SUCCESS && cudaGetLastError() == cudaSuccess;
+    }
     const std::size_t rows = (std::size_t) n_group * (std::size_t) n_tok;
     char* p = static_cast<char*>(scratch);
     const auto take = [&p](std::size_t bytes) {

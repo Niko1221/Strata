@@ -175,7 +175,7 @@ void host_topk_256x8(const float logits[256], int32_t out_ids[8], float out_weig
         if (lane < 8) {
             const float diff = FAST_MATH ? model_cuda_ftz(sel_logit[lane] - top0_logit)
                                          : (sel_logit[lane] - top0_logit);
-            w_raw[lane] = FAST_MATH ? model_cuda_fast_expf(diff) : std::expf(diff);
+            w_raw[lane] = FAST_MATH ? model_cuda_fast_expf(diff) : std::exp(diff);
         } else {
             w_raw[lane] = 0.0f;
         }

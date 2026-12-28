@@ -42,7 +42,7 @@ bool dfly_context_from_capture(const DflyCapture& cap, int row, const std::array
 class DflyDrafter {
 public:
     static constexpr int kLayers = 5;
-    static constexpr int kMaxK = 5;   ///< the scratch is sized for the anchor and these candidates
+    static constexpr int kMaxK = 7;   ///< DFly2.1 block_size=8 (anchor + up to 7 draft candidates; also supports DFly2.0 k<=5)
 
     DflyDrafter();
     ~DflyDrafter();
@@ -86,6 +86,7 @@ public:
     bool bound() const;
     const std::array<int, 5>& target_layers() const;   ///< as bound (reversed under the negative control)
     int max_drafts() const;
+    int schema_version() const;
     int mask_id() const;
     int vocab() const;
     std::size_t weight_bytes() const;

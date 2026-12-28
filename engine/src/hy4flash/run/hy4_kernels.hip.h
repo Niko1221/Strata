@@ -611,11 +611,45 @@ __global__ void k_engram_rows(const uint8_t* __restrict__ raw, const float* __re
     for (int j = 0; j < 3; ++j) r[(size_t)t * 1536 + c * 96 + lane + 32 * j] = __float2half(v[j] * inv * lnw[c * 96 + lane + 32 * j] * vm);
 }
 
+// ---- Exact torch.float8_e4m3fn -> FP32 device decode for GGUF Shard-2 Engram F8_E4M3(43) ----
+__device__ __forceinline__ float fp8_e4m3fn_to_f32_dev(uint8_t b) {
+    const uint32_t s = (uint32_t)(b & 0x80u) << 24;
+    const uint32_t e = (b >> 3) & 0x0Fu;
+    const uint32_t m = b & 0x07u;
+    if (e == 0u) {
+        if (m == 0u) return __uint_as_float(s);
+        const float v = (float)m * 0.001953125f;  // (m / 8.0) * 2^-6 = m * 2^-9
+        return s ? -v : v;
+    }
+    if (e == 15u && m == 7u) return 0.0f;  // NaN guard
+    const uint32_t f32 = s | ((e + 120u) << 23) | (m << 20);
+    return __uint_as_float(f32);
+}
+
+// ---- GGUF Shard-2 Engram: raw rows [T][16][96 B] (F8_E4M3) -> normed rows r[T][1536] fp16 ----
+__global__ void k_engram_rows_fp8(const uint8_t* __restrict__ raw, const float* __restrict__ lnw /*[16][96]*/, const uint8_t* __restrict__ valid /*[T][16]*/,
+                                  __half* __restrict__ r) {
+    const int t = blockIdx.x, c = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const uint8_t* row = raw + ((size_t)t * 16 + c) * 96;
+    float v[3];
+    float ss = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        v[j] = fp8_e4m3fn_to_f32_dev(row[lane + 32 * j]);
+        ss += v[j] * v[j];
+    }
+    for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor(ss, o);
+    const float inv = rsqrtf(ss / 96.0f + 1.1920929e-7f);
+    const float vm = valid[(size_t)t * 16 + c] ? 1.0f : 0.0f;
+#pragma unroll
+    for (int j = 0; j < 3; ++j) r[(size_t)t * 1536 + c * 96 + lane + 32 * j] = __float2half(v[j] * inv * lnw[c * 96 + lane + 32 * j] * vm);
+}
+
 // ---- Engram apply: kv [T][5][3072] fp32 (without bias; bias added here), x [T][4][3072].
 // block per (token, stream j): dot = sum(rms(x)*rms(key)*nk*nq)/sqrt(3072); gate = sigmoid(copysign(sqrt(max(|dot|,1e-6)),dot));
 // x += rms(value)*pre_gamma * (gate + hc_scale[j]) * any_valid
 __global__ void k_engram_apply(float* __restrict__ x, const float* __restrict__ kv /*[5][T][3072]*/, const float* __restrict__ kvb /*[5][3072]*/, const float* __restrict__ egate /*[4][3072]=nk*nq*/,
-                               const float* __restrict__ pre_gamma, const float* __restrict__ hcs /*[4][3072]*/, const uint8_t* __restrict__ valid, int T) {
+                               const float* __restrict__ pre_gamma, const float* __restrict__ hcs /*[4][3072]*/, const uint8_t* __restrict__ valid, int T, float kq_eps = 1.1920929e-7f) {
     __shared__ float sh[32];
     int t = blockIdx.x, j = blockIdx.y;
     const float EPS = 1.1920929e-7f;
@@ -628,7 +662,7 @@ __global__ void k_engram_apply(float* __restrict__ x, const float* __restrict__ 
         sx += a * a; sk += k * k; sv += v * v;
     }
     sx = block_sum(sx, sh); sk = block_sum(sk, sh); sv = block_sum(sv, sh);
-    float xi = rsqrtf(sx / HID + EPS), ki = rsqrtf(sk / HID + EPS), vi = rsqrtf(sv / HID + EPS);
+    float xi = rsqrtf(sx / HID + kq_eps), ki = rsqrtf(sk / HID + kq_eps), vi = rsqrtf(sv / HID + EPS);
     float dot = 0;
     for (int d = threadIdx.x; d < HID; d += blockDim.x) {
         float a = xs[d], k = key[d] + kvb[j * HID + d];
