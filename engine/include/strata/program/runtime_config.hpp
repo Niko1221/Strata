@@ -127,7 +127,7 @@ public:
         if(auto list=lookup("STRATA_DRAFT_PROPOSERS"))s.proposers=list;
         s.counts=flag("STRATA_DRAFT_COUNTS");
         const int planner=number("STRATA_BATCH_WINDOW_PLANNER").value_or(0);
-        if (planner<0 || planner>1) malformed=true;
+        if (planner<0 || planner>2) malformed=true;
         const auto quality=p.prepared.exact() ? execution::Quality::bitwise : execution::Quality::bounded_drift;
         if(malformed || !p.valid(quality,width,facts,fixed_chunk))return {};
         return p;

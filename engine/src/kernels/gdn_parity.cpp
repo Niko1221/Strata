@@ -858,6 +858,153 @@ int main(int argc, char** argv) {
         bad += w_bad;
     }
 
+    // ================= 8. q4_lite conv+L2 and conv+ab multi-token parity (T=1..32, bitwise vs fused_gdn_*) =================
+    {
+        cudaStream_t cst = nullptr;
+        check(cudaStreamCreate(&cst), "cstr");
+        const int h_k_c = 16, h_v_c = 32, n_embd_c = 2048;
+        const int qk_c = S * h_k_c, C_c = 2 * qk_c + S * h_v_c;
+        const float eps_c = 1e-6f;
+        auto bf16_of_c = [](float f) {
+            uint32_t u;
+            std::memcpy(&u, &f, 4);
+            return (uint16_t) (u >> 16);
+        };
+        std::vector<float> hist0((size_t) C_c * 3), cw((size_t) C_c * 4), dt_c((size_t) h_v_c), ssm_a_c((size_t) h_v_c);
+        for (auto& v : hist0) v = gauss(rng) * 0.25f;
+        for (auto& v : cw) v = gauss(rng) * 0.25f;
+        for (auto& v : dt_c) v = gauss(rng);
+        for (auto& v : ssm_a_c) v = -(0.1f + (float) (rng() % 100) / 50.0f);
+        std::vector<uint16_t> wa_c((size_t) h_v_c * n_embd_c), wb_c((size_t) h_v_c * n_embd_c);
+        for (auto& w : wa_c) w = bf16_of_c(gauss(rng) * 0.05f);
+        for (auto& w : wb_c) w = bf16_of_c(gauss(rng) * 0.05f);
+
+        float *d_cw = nullptr, *d_dt = nullptr, *d_sa = nullptr;
+        uint16_t *d_wa = nullptr, *d_wb = nullptr;
+        check(cudaMalloc(&d_cw, cw.size() * 4), "c_cw");
+        check(cudaMalloc(&d_dt, dt_c.size() * 4), "c_dt");
+        check(cudaMalloc(&d_sa, ssm_a_c.size() * 4), "c_sa");
+        check(cudaMalloc(&d_wa, wa_c.size() * 2), "c_wa");
+        check(cudaMalloc(&d_wb, wb_c.size() * 2), "c_wb");
+        check(cudaMemcpy(d_cw, cw.data(), cw.size() * 4, cudaMemcpyHostToDevice), "ucw");
+        check(cudaMemcpy(d_dt, dt_c.data(), dt_c.size() * 4, cudaMemcpyHostToDevice), "udt");
+        check(cudaMemcpy(d_sa, ssm_a_c.data(), ssm_a_c.size() * 4, cudaMemcpyHostToDevice), "usa");
+        check(cudaMemcpy(d_wa, wa_c.data(), wa_c.size() * 2, cudaMemcpyHostToDevice), "uwa");
+        check(cudaMemcpy(d_wb, wb_c.data(), wb_c.size() * 2, cudaMemcpyHostToDevice), "uwb");
+
+        const int ts_c[] = {1, 2, 4, 8, 16, 32};
+        int c_bad = 0, c_n = 0;
+        for (int T : ts_c) {
+            if (T > strata::kernels::kVerifyMaxT) continue;
+            std::vector<float> qkv((size_t) T * C_c), x((size_t) T * n_embd_c);
+            for (auto& v : qkv) v = gauss(rng) * 0.25f;
+            for (auto& v : x) v = gauss(rng) * 0.25f;
+            float *d_hist = nullptr, *d_hist_r = nullptr, *d_qkv = nullptr, *d_x = nullptr;
+            float *d_h = nullptr, *d_hr = nullptr, *d_g = nullptr, *d_gr = nullptr, *d_b = nullptr, *d_br = nullptr;
+            check(cudaMalloc(&d_hist, hist0.size() * 4), "chist");
+            check(cudaMalloc(&d_hist_r, hist0.size() * 4), "chistr");
+            check(cudaMalloc(&d_qkv, qkv.size() * 4), "cqkv");
+            check(cudaMalloc(&d_x, x.size() * 4), "cx");
+            check(cudaMalloc(&d_h, (size_t) T * C_c * 4), "ch");
+            check(cudaMalloc(&d_hr, (size_t) T * C_c * 4), "chr");
+            check(cudaMalloc(&d_g, (size_t) T * h_v_c * 4), "cg");
+            check(cudaMalloc(&d_gr, (size_t) T * h_v_c * 4), "cgr");
+            check(cudaMalloc(&d_b, (size_t) T * h_v_c * 4), "cb");
+            check(cudaMalloc(&d_br, (size_t) T * h_v_c * 4), "cbr");
+            check(cudaMemcpy(d_qkv, qkv.data(), qkv.size() * 4, cudaMemcpyHostToDevice), "ucq");
+            check(cudaMemcpy(d_x, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "ucx");
+
+            // Reference: per-token fused_gdn_conv_l2 + fused_gdn_ab
+            check(cudaMemcpy(d_hist_r, hist0.data(), hist0.size() * 4, cudaMemcpyHostToDevice), "uchr");
+            for (int t = 0; t < T; ++t) {
+                strata::kernels::fused_gdn_conv_l2(d_hist_r, d_qkv + (size_t) t * C_c, d_cw,
+                                                   d_hr + (size_t) t * C_c, C_c, 2 * h_k_c, eps_c, cst);
+                strata::kernels::fused_gdn_ab(d_x + (size_t) t * n_embd_c, d_wa, d_wb, d_dt, d_sa,
+                                              d_gr + (size_t) t * h_v_c, d_br + (size_t) t * h_v_c,
+                                              n_embd_c, h_v_c, cst);
+            }
+            check(cudaStreamSynchronize(cst), "crefsync");
+            std::vector<float> hr((size_t) T * C_c), gr((size_t) T * h_v_c), br((size_t) T * h_v_c), hist_r(hist0.size());
+            check(cudaMemcpy(hr.data(), d_hr, hr.size() * 4, cudaMemcpyDeviceToHost), "rdhr");
+            check(cudaMemcpy(gr.data(), d_gr, gr.size() * 4, cudaMemcpyDeviceToHost), "rdgr");
+            check(cudaMemcpy(br.data(), d_br, br.size() * 4, cudaMemcpyDeviceToHost), "rdbr");
+            check(cudaMemcpy(hist_r.data(), d_hist_r, hist_r.size() * 4, cudaMemcpyDeviceToHost), "rdhistr");
+
+            // Candidate A: gdn_conv_l2_multi (t_begin=0, commit=(T==1)), then t_begin>0 with prefix poison
+            {
+                check(cudaMemcpy(d_hist, hist0.data(), hist0.size() * 4, cudaMemcpyHostToDevice), "uch0");
+                check(cudaMemsetAsync(d_h, 0x5a, (size_t) T * C_c * 4, cst), "cpoish");
+                const bool do_commit = (T == 1);
+                strata::kernels::gdn_conv_l2_multi(d_hist, d_qkv, d_cw, d_h, C_c, 2 * h_k_c, eps_c, T, cst, 0, do_commit);
+                check(cudaStreamSynchronize(cst), "cm0sync");
+                std::vector<float> h((size_t) T * C_c), hist_got(hist0.size());
+                check(cudaMemcpy(h.data(), d_h, h.size() * 4, cudaMemcpyDeviceToHost), "rdh0");
+                check(cudaMemcpy(hist_got.data(), d_hist, hist_got.size() * 4, cudaMemcpyDeviceToHost), "rdhist0");
+                const std::vector<float>& want_hist = do_commit ? hist_r : hist0;
+                const bool ok = (std::memcmp(h.data(), hr.data(), h.size() * 4) == 0) &&
+                                (std::memcmp(hist_got.data(), want_hist.data(), hist_got.size() * 4) == 0);
+                ++c_n;
+                if (!ok) {
+                    std::printf("    *** gdn_conv_l2_multi T=%d commit=%d differs (memcmp) ***\n", T, (int) do_commit);
+                    ++c_bad;
+                }
+            }
+            if (T > 1) {
+                const int tb = T / 2;
+                check(cudaMemcpy(d_hist, hist0.data(), hist0.size() * 4, cudaMemcpyHostToDevice), "uchtb");
+                check(cudaMemsetAsync(d_h, 0x5a, (size_t) T * C_c * 4, cst), "cpoishtb");
+                strata::kernels::gdn_conv_l2_multi(d_hist, d_qkv, d_cw, d_h, C_c, 2 * h_k_c, eps_c, T - tb, cst, tb, false);
+                check(cudaStreamSynchronize(cst), "cmtbsync");
+                std::vector<uint8_t> hbytes((size_t) T * C_c * 4), hrbytes((size_t) T * C_c * 4);
+                check(cudaMemcpy(hbytes.data(), d_h, hbytes.size(), cudaMemcpyDeviceToHost), "rdhtb");
+                std::memcpy(hrbytes.data(), hr.data(), hrbytes.size());
+                bool ok = true;
+                for (size_t i = 0; i < (size_t) tb * C_c * 4; ++i)
+                    if (hbytes[i] != 0x5a) { ok = false; break; }
+                if (ok && std::memcmp(hbytes.data() + (size_t) tb * C_c * 4,
+                                      hrbytes.data() + (size_t) tb * C_c * 4,
+                                      (size_t) (T - tb) * C_c * 4) != 0) ok = false;
+                ++c_n;
+                if (!ok) {
+                    std::printf("    *** gdn_conv_l2_multi T=%d tb=%d prefix-poison/tail differs ***\n", T, tb);
+                    ++c_bad;
+                }
+            }
+
+            // Candidate B: gdn_conv_ab_multi (combined conv+L2+ab)
+            {
+                check(cudaMemcpy(d_hist, hist0.data(), hist0.size() * 4, cudaMemcpyHostToDevice), "uchab");
+                check(cudaMemsetAsync(d_h, 0x5a, (size_t) T * C_c * 4, cst), "cpoishab");
+                check(cudaMemsetAsync(d_g, 0x5a, (size_t) T * h_v_c * 4, cst), "cpoisgab");
+                check(cudaMemsetAsync(d_b, 0x5a, (size_t) T * h_v_c * 4, cst), "cpoisbab");
+                strata::kernels::gdn_conv_ab_multi(d_hist, d_qkv, d_cw, d_h, C_c, 2 * h_k_c, eps_c, T, 0, false,
+                                                   d_x, d_wa, d_wb, d_dt, d_sa, d_g, d_b, n_embd_c, h_v_c, cst);
+                check(cudaStreamSynchronize(cst), "cmabsync");
+                std::vector<float> h((size_t) T * C_c), g((size_t) T * h_v_c), b((size_t) T * h_v_c), hist_got(hist0.size());
+                check(cudaMemcpy(h.data(), d_h, h.size() * 4, cudaMemcpyDeviceToHost), "rdhab");
+                check(cudaMemcpy(g.data(), d_g, g.size() * 4, cudaMemcpyDeviceToHost), "rdgab");
+                check(cudaMemcpy(b.data(), d_b, b.size() * 4, cudaMemcpyDeviceToHost), "rdbab");
+                check(cudaMemcpy(hist_got.data(), d_hist, hist_got.size() * 4, cudaMemcpyDeviceToHost), "rdhistab");
+                const bool ok = (std::memcmp(h.data(), hr.data(), h.size() * 4) == 0) &&
+                                (std::memcmp(g.data(), gr.data(), g.size() * 4) == 0) &&
+                                (std::memcmp(b.data(), br.data(), b.size() * 4) == 0) &&
+                                (std::memcmp(hist_got.data(), hist0.data(), hist_got.size() * 4) == 0);
+                ++c_n;
+                if (!ok) {
+                    std::printf("    *** gdn_conv_ab_multi T=%d differs from fused_gdn_conv_l2+fused_gdn_ab (memcmp) ***\n", T);
+                    ++c_bad;
+                }
+            }
+
+            cudaFree(d_hist); cudaFree(d_hist_r); cudaFree(d_qkv); cudaFree(d_x);
+            cudaFree(d_h); cudaFree(d_hr); cudaFree(d_g); cudaFree(d_gr); cudaFree(d_b); cudaFree(d_br);
+        }
+        cudaFree(d_cw); cudaFree(d_dt); cudaFree(d_sa); cudaFree(d_wa); cudaFree(d_wb);
+        check(cudaStreamDestroy(cst), "cstrd");
+        std::printf("  %-42s %s (%d cases)\n", "gdn_conv_l2/ab_multi q4_lite T=1..32", c_bad ? "*** NO ***" : "bitwise", c_n);
+        bad += c_bad;
+    }
+
     std::printf("\ngdn: %d failures\n", bad);
     if (bad) return 1;
     if (selftest) std::printf("gdn_parity OK\n");

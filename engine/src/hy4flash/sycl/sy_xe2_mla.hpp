@@ -16,7 +16,11 @@
 #include <vector>
 
 #include "sy_common.h"
+#include "sy_esimd_mla_q8.dp.hpp"
+#include "sy_gguf_portable.h"
 #include "sy_mla.h"
+#include "sy_xe2_esimd.hpp"
+#include "sy_xe2_mla_xmx_v3.dp.hpp"
 
 namespace hy4s {
 
@@ -124,6 +128,11 @@ inline void mla_write_kv_quant(int kv_fmt, const float* kv_a, const float* norm_
         else        mla_write_kv(kv_a, norm_w, reinterpret_cast<half*>(cache), 0, M, p0_host, ring, theta, eps, tp_host);
         return;
     }
+    if (kv_fmt == KV_Q8_0 && xe2::esimd_enabled()) {
+        if (mla_v2::mla_write_kv_q8_esimd_v2(Q(), kv_a, norm_w, cache, M, p0_host, d_step, use_dfly_a, ring, theta, eps, tp_host)) {
+            return;
+        }
+    }
     const size_t sb = mla_slot_bytes(kv_fmt);
     Q().submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> sh(32, h);
@@ -208,6 +217,17 @@ inline void mla_attend_quant(int kv_fmt, const half* qa, const uint8_t* cache, c
         }
         return;
     }
+    if (kv_fmt == KV_Q8_0 && xe2::esimd_enabled()) {
+        int forced_splits = 0;
+        if (g_mla_batch_invariant != 0 && a.M <= 8) {
+            MlaAttnArgs a1 = a;
+            a1.M = 1;
+            forced_splits = mla_v2::mla_q8_choose_splits(a1);
+        }
+        if (mla_v2::mla_attend_q8_esimd_v2(Q(), qa, cache, sinks, ctx, a, d_step, use_dfly_a, ws, ws_bytes, forced_splits)) {
+            return;
+        }
+    }
     const size_t sb = mla_slot_bytes(kv_fmt);
     const size_t rope_off = (kv_fmt == KV_Q8_0) ? (16 * 34) : (16 * 18);
     // 1 WG (256 threads = 8 SG32) per (token, head) -> streaming online softmax over compressed Q8_0/Q4_0 latent slots!
@@ -290,13 +310,13 @@ inline void mla_attend_quant(int kv_fmt, const half* qa, const uint8_t* cache, c
 // -----------------------------------------------------------------------------
 // Direct GGUF MLA Absorb (attn_k_b) & V-Up + Gate (attn_v_b) for Decode/Verify
 // Zero persistent FP16 wk_b / wv_b VRAM needed! Works on Xe2 AND Alchemist!
-//   W_kb: GGUF [192, 512, NH] -> rows are (h*512 + c), 192 elements per row (Q8_0 / BF16 / F16 / F32)
-//   W_vb: GGUF [512, 256, NH] -> rows are (h*256 + v), 512 elements per row (Q8_0 / BF16 / F16 / F32)
+//   W_kb: GGUF [192, 512, NH] -> rows are (h*512 + c), 192 elements per row (Q8_0 / IQ4_NL / BF16 / F16 / F32)
+//   W_vb: GGUF [512, 256, NH] -> rows are (h*256 + v), 512 elements per row (ALL 17 GGUF formats incl. IQ4_XS / Q4_K / Q5_K!)
 // -----------------------------------------------------------------------------
 template <int FMT>
 inline void mla_prep_q_gguf_t(const uint8_t* W_kb, const float* q_b, half* qa,
                               int M, int NH, int p0_host, const StepParams* d_step, bool use_dfly_a,
-                              float theta, TreePos tp_host) {
+                              float theta, TreePos tp_host, gguf_kern::PortableTables tbl) {
     const size_t rb = gguf_row_bytes(FMT, MLA_NOPE);
     Q().submit([&](sycl::handler& h) {
         h.parallel_for(sycl::nd_range<2>(sycl::range<2>(NH, (MLA_KV_LORA / 8) * 256), sycl::range<2>(1, 256)),
@@ -312,26 +332,7 @@ inline void mla_prep_q_gguf_t(const uint8_t* W_kb, const float* q_b, half* qa,
 
             for (int t = 0; t < M; ++t) {
                 const float* qn = q_b + (static_cast<size_t>(t) * NH + hh) * MLA_QHEAD;
-                float acc = 0.0f;
-                if constexpr (FMT == FMT_GGUF_Q8_0) {
-                    for (int b = 0; b < 6; ++b) {
-                        const uint8_t* blk = row + static_cast<size_t>(b) * 34;
-                        const float d = h2f_bits(ld16(blk));
-                        acc += (d * static_cast<float>(static_cast<int8_t>(blk[2 + lane]))) * qn[b * 32 + lane];
-                    }
-                } else if constexpr (FMT == FMT_GGUF_BF16) {
-                    const uint16_t* wb = reinterpret_cast<const uint16_t*>(row);
-                    for (int k = lane; k < MLA_NOPE; k += 32) {
-                        const float wv = sycl::bit_cast<float>(static_cast<uint32_t>(wb[k]) << 16);
-                        acc += wv * qn[k];
-                    }
-                } else if constexpr (FMT == FMT_GGUF_F16) {
-                    const half* wh = reinterpret_cast<const half*>(row);
-                    for (int k = lane; k < MLA_NOPE; k += 32) acc += static_cast<float>(wh[k]) * qn[k];
-                } else {
-                    const float* wf = reinterpret_cast<const float*>(row);
-                    for (int k = lane; k < MLA_NOPE; k += 32) acc += wf[k] * qn[k];
-                }
+                const float acc = gguf_kern::dot_row_sg32_lane<FMT>(row, MLA_NOPE, qn, lane, tbl);
                 const float sum = sg_sum(it, acc);
                 if (lane == 0) {
                     qa[(static_cast<size_t>(t) * NH + hh) * MLA_ROW + c] = static_cast<half>(sum);
@@ -355,17 +356,24 @@ inline void mla_prep_q_gguf_t(const uint8_t* W_kb, const float* q_b, half* qa,
 inline void mla_prep_q_gguf(int fmt, const void* W_kb_v, const float* q_b, half* qa,
                             int M, int NH, int p0_host, const StepParams* d_step, bool use_dfly_a,
                             float theta, TreePos tp_host = {}) {
+    // B2.1: Batched per-head GRF128 0-spill Xe2 XMX DPAS + fused RoPE (loads attn_k_b ONCE across T=1..8!).
+    if (xe2::esimd_enabled() &&
+        mla_v3::mla_prep_q_xmx_v3(Q(), fmt, W_kb_v, q_b, qa, M, NH, p0_host, d_step, use_dfly_a, theta, tp_host)) {
+        return;
+    }
     const uint8_t* W_kb = static_cast<const uint8_t*>(W_kb_v);
-    if (fmt == FMT_GGUF_Q8_0)      mla_prep_q_gguf_t<FMT_GGUF_Q8_0>(W_kb, q_b, qa, M, NH, p0_host, d_step, use_dfly_a, theta, tp_host);
-    else if (fmt == FMT_GGUF_BF16) mla_prep_q_gguf_t<FMT_GGUF_BF16>(W_kb, q_b, qa, M, NH, p0_host, d_step, use_dfly_a, theta, tp_host);
-    else if (fmt == FMT_GGUF_F16)  mla_prep_q_gguf_t<FMT_GGUF_F16>(W_kb, q_b, qa, M, NH, p0_host, d_step, use_dfly_a, theta, tp_host);
-    else                           mla_prep_q_gguf_t<FMT_GGUF_F32>(W_kb, q_b, qa, M, NH, p0_host, d_step, use_dfly_a, theta, tp_host);
+    const gguf_kern::PortableTables tbl = gguf_kern::make_portable_tables(gguf_dev_tables(Q()));
+    if (fmt == FMT_GGUF_Q8_0)        mla_prep_q_gguf_t<FMT_GGUF_Q8_0>(W_kb, q_b, qa, M, NH, p0_host, d_step, use_dfly_a, theta, tp_host, tbl);
+    else if (fmt == FMT_GGUF_IQ4_NL) mla_prep_q_gguf_t<FMT_GGUF_IQ4_NL>(W_kb, q_b, qa, M, NH, p0_host, d_step, use_dfly_a, theta, tp_host, tbl);
+    else if (fmt == FMT_GGUF_BF16)   mla_prep_q_gguf_t<FMT_GGUF_BF16>(W_kb, q_b, qa, M, NH, p0_host, d_step, use_dfly_a, theta, tp_host, tbl);
+    else if (fmt == FMT_GGUF_F16)    mla_prep_q_gguf_t<FMT_GGUF_F16>(W_kb, q_b, qa, M, NH, p0_host, d_step, use_dfly_a, theta, tp_host, tbl);
+    else                             mla_prep_q_gguf_t<FMT_GGUF_F32>(W_kb, q_b, qa, M, NH, p0_host, d_step, use_dfly_a, theta, tp_host, tbl);
 }
 
-inline void mla_vup_gguf(int fmt, const void* W_vb_v, const half* ctx, const float* gate,
-                         half* o, int M, int NH) {
-    const uint8_t* W_vb = static_cast<const uint8_t*>(W_vb_v);
-    const size_t rb = gguf_row_bytes(fmt, MLA_KV_LORA);
+template <int FMT>
+inline void mla_vup_gguf_t(const uint8_t* W_vb, const half* ctx, const float* gate,
+                           half* o, int M, int NH, gguf_kern::PortableTables tbl) {
+    const size_t rb = gguf_row_bytes(FMT, MLA_KV_LORA);
     Q().submit([&](sycl::handler& h) {
         h.parallel_for(sycl::nd_range<2>(sycl::range<2>(NH, (MLA_VHEAD / 8) * 256), sycl::range<2>(1, 256)),
                        [=](sycl::nd_item<2> it) REQD_SG32 {
@@ -378,27 +386,7 @@ inline void mla_vup_gguf(int fmt, const void* W_vb_v, const half* ctx, const flo
 
             for (int t = 0; t < M; ++t) {
                 const half* cp = ctx + (static_cast<size_t>(t) * NH + hh) * MLA_KV_LORA;
-                float acc = 0.0f;
-                if (fmt == FMT_GGUF_Q8_0) {
-                    // 512 = 16 Q8_0 blocks of 32
-                    for (int b = 0; b < 16; ++b) {
-                        const uint8_t* blk = row + static_cast<size_t>(b) * 34;
-                        const float d = h2f_bits(ld16(blk));
-                        acc += (d * static_cast<float>(static_cast<int8_t>(blk[2 + lane]))) * static_cast<float>(cp[b * 32 + lane]);
-                    }
-                } else if (fmt == FMT_GGUF_BF16) {
-                    const uint16_t* wb = reinterpret_cast<const uint16_t*>(row);
-                    for (int k = lane; k < MLA_KV_LORA; k += 32) {
-                        const float wv = sycl::bit_cast<float>(static_cast<uint32_t>(wb[k]) << 16);
-                        acc += wv * static_cast<float>(cp[k]);
-                    }
-                } else if (fmt == FMT_GGUF_F16) {
-                    const half* wh = reinterpret_cast<const half*>(row);
-                    for (int k = lane; k < MLA_KV_LORA; k += 32) acc += static_cast<float>(wh[k]) * static_cast<float>(cp[k]);
-                } else {
-                    const float* wf = reinterpret_cast<const float*>(row);
-                    for (int k = lane; k < MLA_KV_LORA; k += 32) acc += wf[k] * static_cast<float>(cp[k]);
-                }
+                const float acc = gguf_kern::dot_row_sg32_lane<FMT>(row, MLA_KV_LORA, cp, lane, tbl);
                 const float sum = sg_sum(it, acc);
                 if (lane == 0) {
                     const size_t oidx = (static_cast<size_t>(t) * NH + hh) * MLA_VHEAD + v;
@@ -408,6 +396,23 @@ inline void mla_vup_gguf(int fmt, const void* W_vb_v, const half* ctx, const flo
             }
         });
     });
+}
+
+inline void mla_vup_gguf(int fmt, const void* W_vb_v, const half* ctx, const float* gate,
+                         half* o, int M, int NH) {
+    // B2.1: Batched per-head GRF128 0-spill Xe2 XMX DPAS + fused sigmoid gate (loads attn_v_b ONCE across T=1..8!).
+    if (xe2::esimd_enabled() &&
+        mla_v3::mla_vup_xmx_v3(Q(), fmt, W_vb_v, ctx, gate, o, M, NH)) {
+        return;
+    }
+    const uint8_t* W_vb = static_cast<const uint8_t*>(W_vb_v);
+    const gguf_kern::PortableTables tbl = gguf_kern::make_portable_tables(gguf_dev_tables(Q()));
+    if (!gguf_kern::dispatch_all_gguf_fmts(fmt, [&](auto tag) {
+            mla_vup_gguf_t<decltype(tag)::value>(W_vb, ctx, gate, o, M, NH, tbl);
+        })) {
+        std::fprintf(stderr, "mla_vup_gguf: unsupported fmt %d\n", fmt);
+        std::abort();
+    }
 }
 
 }  // namespace hy4s

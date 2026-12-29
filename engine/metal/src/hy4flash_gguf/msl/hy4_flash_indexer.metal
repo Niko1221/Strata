@@ -151,6 +151,9 @@ struct Hy4FlashScoreArgs {
 };
 
 // grid (n_pool, n_tok), threads HY4_FLASH_TG
+#if !defined(HY4_FLASH_FP_CONTRACT)
+#pragma METAL fp contract(off)
+#endif
 kernel void hy4_flash_indexer_score(device const float* iq [[buffer(0)]], device const half* pooled [[buffer(1)]],
                               device const float* wgt [[buffer(2)]], device const int* pos [[buffer(3)]],
                               device float* score [[buffer(4)]], constant Hy4FlashScoreArgs& a [[buffer(5)]],
@@ -174,6 +177,9 @@ kernel void hy4_flash_indexer_score(device const float* iq [[buffer(0)]], device
         score[(ulong)tgp.y * a.s_stride + tgp.x] = pool_end <= pos[tgp.y] ? t : -INFINITY;
     }
 }
+#if !defined(HY4_FLASH_FP_CONTRACT) && !defined(HY4_STRICT_FP_DUMP)
+#pragma METAL fp contract(fast)
+#endif
 
 // ---- the selection -------------------------------------------------------------------------------------------------
 // The threshold K is the cap-th largest order-preserving uint key of the scores, and the pools are emitted in

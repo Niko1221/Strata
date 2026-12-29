@@ -1,5 +1,5 @@
 // Pressure compaction on a window the fixed part of an agent chat (system prompt + tools, about 10.5K tokens) nearly fills.
-// At a 16K window compaction starts at 10,036 tokens, below that fixed part: every step started a compaction (a summary request that reads the
+// At a 16K window compaction started at 10,036 tokens (11,776 now), below that fixed part: every step started a compaction (a summary request that reads the
 // conversation, then a rewritten history the engine reads again from the start). A range whose summary cannot bring the conversation under the
 // limit is left alone. The scripted compaction service stands in for the Harness's.
 import test from 'node:test';
@@ -22,15 +22,15 @@ function scripted({ total, nodes, provider = 'strata-local', model = 'inkling', 
 }
 
 test('the limits the profile writes: 16K starts below the fixed part, 32K and 128K leave room', () => {
-  assert.equal(limitOf(16384), 10036);
-  assert.equal(limitOf(32768), 20071);
+  assert.equal(limitOf(16384), 11776);
+  assert.equal(limitOf(32768), 23593);
   assert.equal(limitOf(131072), 86016);
 });
 
 test('pressure compaction is left alone when the fixed part (instructions and tools) alone reaches the limit', async () => {
   const limits = { 'strata-local': { inkling: limitOf(16384) } };
-  // 12,000 tokens in all: 1,500 in the conversation, 10,500 of instructions and tools (the limit is 10,036)
-  const s = scripted({ total: () => 12000, nodes: [{ seq: 1, tokens: 600 }, { seq: 2, tokens: 900 }] });
+  // 13,500 tokens in all: 1,500 in the conversation, 12,000 of instructions and tools (the limit is 11,776)
+  const s = scripted({ total: () => 13500, nodes: [{ seq: 1, tokens: 600 }, { seq: 2, tokens: 900 }] });
   guardPressureCompaction(s.compaction, s.meter, () => {}, limits);
   assert.equal(await s.compact('pressure'), null);
   assert.equal(await s.compact('pressure'), null, 'and the next step does not start another one');
