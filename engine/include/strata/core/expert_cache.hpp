@@ -161,6 +161,11 @@ public:
     /// sweep) and a placeholder policy would set the hit rate that everything downstream is then sized against.
     int32_t admit(int64_t layer, int64_t expert);
 
+    /// Publish a whole residency table after its slot copies have completed (deterministic request-scoped tier).
+    void set_residency(const std::vector<int32_t>& res) {
+        if (res.size() == residency_.size()) residency_ = res;
+    }
+
     /// Publish a same-layer replacement after its slot copy has completed.
     void replace(int64_t layer, int32_t old_expert, int32_t new_expert) {
         auto& old = residency_[(size_t) layer * n_expert_ + old_expert];

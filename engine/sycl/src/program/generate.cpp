@@ -1480,6 +1480,15 @@ bool adapt_nowait() {
     return v;
 }
 
+/// STRATA_ADAPT_REQUEST_SCOPED=1 (opt-in, --serve, single GPU, non-pipelined): the adaptive tier swaps experts
+/// once at each request boundary from that request's own router counts plus the static profile's prior, then freezes
+/// residency for the whole request.  Identical prompts on identical state therefore compute on identical expert
+/// placement, so greedy answers are bit-exact run to run instead of depending on when a mid-request swap lands.
+bool adapt_request_scoped() {
+    static const bool v = [] { const char* e = std::getenv("STRATA_ADAPT_REQUEST_SCOPED"); return e && e[0] == '1'; }();
+    return v;
+}
+
 /// #463 without the stall: a verify window takes the adaptive tier's previous swaps only once they are this many windows
 /// old, and then waits for their copies (which have landed by then).  The window that first computes a swapped-in expert on
 /// the GPU depends only on the window count, as with #463's wait, so the answers are as reproducible.  Default 1 = #463 and
@@ -7251,6 +7260,7 @@ int main(int argc, char **argv) try {
     int32_t* d_hit_count = nullptr;
     strata::core::TokenHits thits;
     const bool graph_hits = hit_fn != nullptr && !profile.empty() && !o.no_pool;
+    std::vector<int32_t> canonical_host_res;
     if (graph_hits && !o.no_capture && !o.no_token_graph && layer_dump == nullptr && half_dump == nullptr) {
         host_res.assign((size_t) (g.n_layers * g.n_expert), strata::core::kNotResident);
         int64_t resident = 0;
@@ -7261,6 +7271,10 @@ int main(int argc, char **argv) try {
                 host_res[(size_t) (l * g.n_expert + e)] = slot;
                 if (slot != strata::core::kNotResident) ++resident;
             }
+        // request-scoped mode restores this canonical profile placement at every request boundary so the adaptive
+        // tier never carries residency state across requests
+        if (adapt_request_scoped()) canonical_host_res = host_res;
+
         if (DPCT_CHECK_ERROR(
                 d_res = sycl::malloc_device<int32_t>(
                     host_res.size(), dpct::get_in_order_queue())) != 0 ||
@@ -8004,6 +8018,21 @@ int main(int argc, char **argv) try {
                         : remote_opt ? "not with --remote-expert-opt"
                         : nullptr;
         if (why != nullptr) adapt_async_off(why);
+    }
+    if (adapt_request_scoped()) {
+        const char* why = !o.serve ? "it needs --serve"
+                        : o.batch > 0 ? "not with --batch slots"
+                        : o.pipeline_windows > 0 ? "not with --pipeline-windows"
+                        : multi_gpu || !split_devs.empty() ? "only on one GPU"
+                        : peer.valid() || remote_opt ? "not with a peer or remote expert tier"
+                        : o.adapt_every <= 0 || o.adapt_swaps <= 0 ? "the adaptive tier is off"
+                        : nullptr;
+        if (why != nullptr) {
+            std::fprintf(stderr, "strata generate: STRATA_ADAPT_REQUEST_SCOPED=1 refused: %s\n", why);
+            return 1;
+        }
+        if (o.adapt_async) adapt_async_off("STRATA_ADAPT_REQUEST_SCOPED=1 uses the blocking tier");
+        std::fprintf(stderr, "strata generate: deterministic adaptive tier: swaps once per request, frozen during generation\n");
     }
     if (o.resident_cpu_experts) {
         int64_t lend_from = -1;
@@ -9839,6 +9868,43 @@ int main(int argc, char **argv) try {
           std::exit(1);
         }
         };
+
+        // Restore the exact canonical profile residency (expert -> slot mapping) before a request reads its
+        // prompt.  Only slots that the previous request's swaps changed are copied back; this makes the starting
+        // state of every request a pure function of the static profile, with no cross-request swap state.
+        auto restore_canonical = [&]() -> bool {
+            if (canonical_host_res.empty() || host_res == canonical_host_res) return true;
+            bool main_live = false;
+            int64_t restored = 0;
+            for (size_t i = 0; i < canonical_host_res.size(); ++i) {
+                if (canonical_host_res[i] < 0 || host_res[i] == canonical_host_res[i]) continue;
+                const int64_t l = (int64_t) (i / (size_t) g.n_expert);
+                const int32_t e = (int32_t) (i % (size_t) g.n_expert);
+                const uint8_t* b = srcp->blob(l, e);
+                if (b == nullptr || adapt_copy_h2d(xcache.device_slot(canonical_host_res[i]), b,
+#if defined(STRATA_HAVE_Q4S)
+                                                  (size_t) strata::kernels::cpu::expert_layout().blob_bytes(l, e),
+#else
+                                                  (size_t) strata::kernels::cpu::expert_layout().blob_bytes(l),
+#endif
+                                                  adapt_stream) != 0) {
+                    std::fprintf(stderr, "strata serve: request-scoped canonical restore failed (layer %lld expert %d slot %d)\n",
+                                 (long long) l, (int) e, (int) canonical_host_res[i]);
+                    return false;
+                }
+                main_live = true;
+                ++restored;
+            }
+            if (restored > 0) {
+                adapt_ev->wait_and_throw();
+                host_res = canonical_host_res;
+                xcache.set_residency(canonical_host_res);   // keep the cache's own slot->expert map in sync
+                res_upload();
+                std::fprintf(stderr, "strata serve: request-scoped adaptive restored %lld canonical slots\n", (long long) restored);
+            }
+            (void) main_live;
+            return true;
+        };
         auto apply_pending = [&](bool wait) {
             try {
         if (peer.valid()) peer.apply_pending(wait);
@@ -10169,7 +10235,7 @@ int main(int argc, char **argv) try {
         std::vector<AHome> ahomes;   // [0] = CUDA0's cache, [k] = layer split stage k's
         std::unique_ptr<JobThread> ajob;
         const int64_t a_cap = std::min<int64_t>(o.adapt_swaps, 96);   // as the blocking tier's exchange buffers
-        if (o.adapt_async && !drive.d.usage.empty() && src.complement_ready() && src.exchange_capacity() >= 2 * a_cap) {
+        if (o.adapt_async && !adapt_request_scoped() && !drive.d.usage.empty() && src.complement_ready() && src.exchange_capacity() >= 2 * a_cap) {
             ahomes.push_back({&xcache, adapt_stream, adapt_ev, 0, false});
             for (auto& st : stages) ahomes.push_back({&st->cache, st->adapt_stream, st->adapt_ev, st->dev, false});
             ajob = std::make_unique<JobThread>();
@@ -12001,6 +12067,14 @@ int main(int argc, char **argv) try {
                 std::printf("ERR expected: GEN <max_new> <id,id,...> or GENI <max_new> <file> <id,id,...>\n");
                 continue;
             }
+            if (adapt_request_scoped()) {
+                apply_pending(true);
+                if (!restore_canonical()) {
+                    std::printf("ERR request-scoped adaptive canonical restore failed\n");
+                    return 1;
+                }
+                std::fill(drive.d.usage.begin(), drive.d.usage.end(), 0.0f);
+            }
             char* endp = nullptr;
             const long long max_new = std::strtoll(line.c_str() + (geni ? 5 : 4), &endp, 10);
             // optional sampling keys between max_new and the ids: temperature=F, top_p=F, top_k=N, min_p=F,
@@ -13267,6 +13341,34 @@ int main(int argc, char **argv) try {
             const double prompt_ms = std::chrono::duration<double, std::milli>(Clock::now() - r0).count();
             std::printf("REUSED %lld\n", (long long) resume);   // the prompt is read; the first window comes next
             std::fflush(stdout);
+            if (adapt_request_scoped() && !drive.d.usage.empty()) {
+                apply_pending(true);
+                const size_t na = drive.d.usage.size();
+                std::vector<float> usnap = drive.d.usage;   // this request's prompt routing only
+                std::fill(drive.d.usage.begin(), drive.d.usage.end(), 0.0f);
+                double total = 0;
+                for (float v : usnap) total += (double) v;
+                // deterministic static-profile prior (same shape as save_profile, no cross-request heat)
+                const double lam = 2.0;
+                double prior_entries = 800000.0;
+                if (const char* pe = std::getenv("STRATA_PROFILE_PRIOR_ENTRIES")) prior_entries = std::max(0.0, std::atof(pe));
+                for (size_t r = 0; r < profile_loaded.size(); ++r) {
+                    const auto [l, e] = profile_loaded[r];
+                    if (l < 0 || l >= g.n_layers || e < 0 || e >= g.n_expert) continue;
+                    const double x = (double) r / (double) na;
+                    usnap[(size_t) (l * g.n_expert + e)] +=
+                        (float) (prior_entries * lam * std::exp(-lam * x) / (1.0 - std::exp(-lam)) / (double) na);
+                }
+                const int64_t ex0 = src.exchanges();
+                if (!adapt(usnap)) {
+                    std::printf("ERR request-scoped adaptive exchange failed\n");
+                    return 1;
+                }
+                apply_pending(true);   // land this request's swaps before its first verify window
+                std::fprintf(stderr, "strata serve: request-scoped adaptive: %.0f routed prompt entries, %lld prompt exchanges\n",
+                             total, (long long) (src.exchanges() - ex0));
+                std::fflush(stderr);
+            }
             // the verify windows: the first holds the last prompt token alone
             int64_t p = n - 1;
             int32_t x = (int32_t) ids[(size_t) (n - 1)];
@@ -13632,7 +13734,7 @@ int main(int argc, char **argv) try {
                     if (pl_adapt_thr.joinable()) return true;   // still adapting
                     pl_apply();
                     if (!drive.d.usage.empty() && o.adapt_every > 0 && (rounds % o.adapt_every) == 0 && pending.empty() &&
-                        !exch_wait) {
+                        !exch_wait && !adapt_request_scoped()) {
                         auto usnap = snapshot_usage();
                         pl_adapt_done = false;
                         pl_adapt_thr = std::thread([&, u = std::move(usnap)] { pl_adapt_ok = adapt(u); pl_adapt_done = true; });
@@ -14374,7 +14476,8 @@ int main(int argc, char **argv) try {
                 strata::workload_trace::Scope commit_trace("decode.commit_emit", nullptr, T);
                 std::thread adapt_thr;   // the adaptive tier beside the commit and the draft (as in generate)
                 bool adapt_ok = true;
-                if (!drive.d.usage.empty() && !ajob && pending.empty() && ((rounds + 1) % o.adapt_every) == 0) {
+                if (!drive.d.usage.empty() && !ajob && pending.empty() && ((rounds + 1) % o.adapt_every) == 0 &&
+                    !adapt_request_scoped()) {
                     auto usnap = snapshot_usage();
                     if (sycl_mirror_adapt()) adapt_ok = adapt(usnap);
                     else adapt_thr = std::thread([&, u = std::move(usnap)] { adapt_ok = adapt(u); });
@@ -14695,6 +14798,12 @@ int main(int argc, char **argv) try {
                 std::snprintf(chain_txt, sizeof(chain_txt), " %lld %lld %lld %lld %lld", (long long) chain_ok,
                               (long long) chain_drafts, (long long) sfx_ok, (long long) sfx_drafts, (long long) dec_windows);
             if (yielded_at >= 0) std::printf("YIELDED %d %lld\n", yielded_slot, (long long) yielded_at);
+            if (adapt_request_scoped() && !canonical_host_res.empty()) {
+                int64_t d_done = 0;
+                for (size_t i = 0; i < canonical_host_res.size(); ++i)
+                    if (canonical_host_res[i] >= 0 && host_res[i] != canonical_host_res[i]) ++d_done;
+                std::fprintf(stderr, "strata serve: request-scoped DONE diffs=%lld pending=%zu\n", (long long) d_done, pending.size());
+            }
             std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld %lld %lld %.1f %lld %lld%s\n",
                         (long long) produced_n,
                         (long long) n, prompt_ms, decode_ms, finish, (long long) draft_accepted, (long long) draft_offered,
@@ -15849,7 +15958,7 @@ int main(int argc, char **argv) try {
             // GPU commits and drafts; it touches only the residency tables, which nothing reads until the next window
             std::thread adapt_thr;
             bool adapt_ok = true;
-            if (!drive.d.usage.empty() && pending.empty() && ((rounds + 1) % o.adapt_every) == 0) {
+            if (!drive.d.usage.empty() && pending.empty() && ((rounds + 1) % o.adapt_every) == 0 && !adapt_request_scoped()) {
                 std::vector<float> usnap = drive.d.usage;
                 for (float& v : drive.d.usage) v *= o.adapt_decay;
                 adapt_thr = std::thread([&, u = std::move(usnap)] { adapt_ok = adapt(u); });
