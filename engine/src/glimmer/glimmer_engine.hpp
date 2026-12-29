@@ -211,6 +211,13 @@ public:
                      bool& out_done, double& out_prompt_ms, int& out_reused_tokens,
                      std::string& out_err);
 
+#if !defined(STRATA_GLIMMER_HIP) && !defined(STRATA_GLIMMER_SYCL) && !defined(__APPLE__)
+    bool batch_admit(int slot, const std::vector<int32_t>& prompt_ids, int max_tokens,
+                     const SampleOptions& opts, int32_t& out_first_token,
+                     bool& out_done, double& out_prompt_ms, int& out_reused_tokens,
+                     std::string& out_err, bool reuse_prefix);
+#endif
+
     // Run ONE single-stream batched decode step across all currently active slots (1..64) using bucketed CUDA Graphs.
     // Appends emitted token / finish status per active slot into out_steps.
     bool batch_step(std::vector<BatchSlotStep>& out_steps);

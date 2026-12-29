@@ -1431,6 +1431,7 @@ struct BatchSlotRuntime {
     std::vector<int32_t> pen_hist;
     std::vector<int32_t> all_tokens; // prompt + generated tokens held in this slot
     int64_t swa_oldest = 0;          // earliest token still intact in this slot's SWA ring
+    uint64_t last_used = 0;
 };
 
 } // namespace
@@ -1508,6 +1509,7 @@ struct GlimmerEngine::Impl {
     SharedKvPageCore kv_pool;
     TieredKvTracker tiered_kv;
     uint64_t batch_fence = 1;
+    uint64_t batch_use_seq = 0;
     std::vector<BatchSlotRuntime> batch_slots_state;
     PinnedBuf<int32_t> h_slot_ids;
     PinnedBuf<int32_t> h_slot_pos;
@@ -8238,6 +8240,63 @@ struct GlimmerEngine::Impl {
                                            cudaMemcpyHostToDevice, w.stream));
     }
 
+    int match_paged_slot_prefix(int s, const std::vector<int32_t>& prompt_ids, int max_share_lim,
+                                int64_t& out_swa_oldest) const noexcept {
+        out_swa_oldest = 0;
+        if (s < 0 || s >= parallel_slots || max_share_lim <= 0) return 0;
+        const auto& st = batch_slots_state[static_cast<size_t>(s)];
+        const bool use_solo = (s == 0 && !kv_corrupted && !cached_prompt.empty());
+        const std::vector<int32_t>& tok_hist = use_solo ? cached_prompt : st.all_tokens;
+        const int kv_len = use_solo
+                               ? std::min(kv_valid_end, static_cast<int>(cached_prompt.size()))
+                               : std::min(st.pos, static_cast<int>(st.all_tokens.size()));
+        const int64_t swa_old = use_solo ? target_swa_oldest : st.swa_oldest;
+        if (kv_len <= 0 || tok_hist.empty()) return 0;
+        const int cand_lim = std::min(max_share_lim, kv_len);
+        int m = 0;
+        while (m < cand_lim && tok_hist[static_cast<size_t>(m)] == prompt_ids[static_cast<size_t>(m)]) ++m;
+        if (m <= 0) return 0;
+        if (batch_swa_cap > 0 && swa_old > 0) {
+            const int64_t earliest_target = (target_sw_win > 0)
+                ? std::max<int64_t>(0, static_cast<int64_t>(m) + 1 - static_cast<int64_t>(target_sw_win))
+                : 0;
+            if (earliest_target < swa_old) return 0;
+        }
+        const int64_t need_pages = (static_cast<int64_t>(m) + 63) / 64;
+        if (kv_pool.active_pages[static_cast<size_t>(s)] < need_pages) return 0;
+        out_swa_oldest = swa_old;
+        return m;
+    }
+
+    void note_solo_slot0_cached() {
+        if (!paged_batch_active || batch_slots_state.empty()) return;
+        auto& st0 = batch_slots_state[0];
+        st0.all_tokens.clear();
+        st0.pos = 0;
+        st0.swa_oldest = 0;
+        st0.last_used = ++batch_use_seq;
+    }
+
+    bool unpin_sole_radix_pages(int slot, int64_t pos0, int64_t n_tokens) {
+        if (n_tokens <= 0 || slot < 0 || slot >= parallel_slots || pos0 < 0) return false;
+        const int64_t p0 = pos0 / kv_pool.page_size;
+        const int64_t p1 = (pos0 + n_tokens - 1) / kv_pool.page_size;
+        if (p1 >= kv_pool.max_pages_per_slot) return false;
+        int32_t* pt = kv_pool.slot_pt(slot);
+        bool unpinned = false;
+        for (int64_t p = p0; p <= p1; ++p) {
+            const int32_t phys = pt[p];
+            if (phys < 0 || static_cast<size_t>(phys) >= kv_pool.refcount.size() ||
+                !kv_pool.phys_cached[static_cast<size_t>(phys)] ||
+                kv_pool.refcount[static_cast<size_t>(phys)] != 2u) continue;
+            kv_pool.phys_cached[static_cast<size_t>(phys)] = 0u;
+            kv_pool.radix_map.erase(kv_pool.phys_key[static_cast<size_t>(phys)]);
+            kv_pool.drop_phys_ref(phys, 0);
+            unpinned = true;
+        }
+        return unpinned;
+    }
+
     bool prepare_slot_pages(int slot, int64_t pos0, int64_t n_tokens, std::string& err) {
         KvPrepareResult prep = kv_pool.prepare_write(slot, pos0, n_tokens, batch_fence);
         if (!prep.ok) {
@@ -8248,12 +8307,39 @@ struct GlimmerEngine::Impl {
             const int64_t need = kv_pool.estimate_write_pages(slot, pos0, n_tokens);
             if (need > 0) kv_pool.evict_idle_cached(need, 0);
             prep = kv_pool.prepare_write(slot, pos0, n_tokens, batch_fence);
-            if (!prep.ok && slot != 0 && !batch_slots_state.empty() &&
-                !batch_slots_state[0].active && kv_pool.active_pages[0] > 0) {
-                // Reclaim idle cached solo slot-0 pages so batch admission never OOMs (#11186).
-                release_solo_paged_slot0();
-                invalidate_cache();
+            if (!prep.ok && unpin_sole_radix_pages(slot, pos0, n_tokens)) {
                 prep = kv_pool.prepare_write(slot, pos0, n_tokens, batch_fence);
+            }
+            if (!prep.ok) {
+                std::vector<KvSlotCandidate> idle_cands;
+                for (int s = 0; s < parallel_slots; ++s) {
+                    if (s == slot) continue;
+                    const auto& cand = batch_slots_state[static_cast<size_t>(s)];
+                    if (cand.active || kv_pool.active_pages[static_cast<size_t>(s)] <= 0) continue;
+                    const bool has_cache = (s == 0 && !kv_corrupted && !cached_prompt.empty()) || !cand.all_tokens.empty();
+                    idle_cands.push_back({s, false, has_cache, false, cand.last_used,
+                                          kv_pool.active_pages[static_cast<size_t>(s)], 0, 0});
+                }
+                for (int victim : SharedKvPageCore::pick_idle_evict_order(idle_cands)) {
+                    if (victim == 0) {
+                        release_solo_paged_slot0();
+                        invalidate_cache();
+                    } else {
+                        kv_pool.release_from(victim, 0, batch_fence);
+                        GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+                        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[0].stream));
+                        kv_pool.complete_release(batch_fence);
+                        auto& vst = batch_slots_state[static_cast<size_t>(victim)];
+                        vst.all_tokens.clear();
+                        vst.pos = 0;
+                        vst.swa_oldest = 0;
+                        vst.last_used = 0;
+                    }
+                    if (need > 0) kv_pool.evict_idle_cached(need, 0);
+                    unpin_sole_radix_pages(slot, pos0, n_tokens);
+                    prep = kv_pool.prepare_write(slot, pos0, n_tokens, batch_fence);
+                    if (prep.ok) break;
+                }
             }
             if (!prep.ok) {
                 err = prep.err;
@@ -8655,6 +8741,7 @@ struct GlimmerEngine::Impl {
             batch_slots_state[0].pos = 0;
             batch_slots_state[0].swa_oldest = 0;
             batch_slots_state[0].active = false;
+            batch_slots_state[0].last_used = 0;
         }
         kv_valid_end = 0;
         target_swa_oldest = 0;
@@ -8692,18 +8779,20 @@ struct GlimmerEngine::Impl {
             st.swa_oldest = 0;
             st.pos = 0;
             st.generated = 0;
+            st.last_used = 0;
         } else {
             invalidate_cache();
             st.all_tokens.clear();
             st.pos = 0;
             st.generated = 0;
+            st.last_used = 0;
         }
     }
 
     bool batch_admit_impl(int slot, const std::vector<int32_t>& prompt_ids, int max_tokens,
                           const SampleOptions& opts, int32_t& out_first_token,
                           bool& out_done, double& out_prompt_ms, int& out_reused_tokens,
-                          std::string& out_err) {
+                          std::string& out_err, bool reuse_prefix = true) {
         out_first_token = 0;
         out_done = false;
         out_prompt_ms = 0.0;
@@ -8737,7 +8826,6 @@ struct GlimmerEngine::Impl {
         const double t0 = now_sec();
         auto& st = batch_slots_state[static_cast<size_t>(slot)];
         if (st.active) batch_cancel_impl(slot);
-        if (slot == 0) invalidate_cache();
 
         // Solo C1 fallback when paged_batch_active == false (parallel_slots == 1).
         if (!paged_batch_active) {
@@ -8799,38 +8887,47 @@ struct GlimmerEngine::Impl {
 
         int reused = 0;
         int best_src_slot = -1;
-        // Search active/retained slots for longest prefix with BOTH valid global pages and intact SWA ring.
+        int64_t src_swa_oldest = 0;
+        // Search active/retained slots (including self and solo slot 0) for longest valid prefix.
         const int max_share_lim = n_prompt - 1; // Always run at least the final prompt token to emit exact logits.
-        for (int s = 0; s < parallel_slots; ++s) {
-            if (s == slot) continue;
-            const auto& cand = batch_slots_state[static_cast<size_t>(s)];
-            const int cand_kv_len = std::min(cand.pos, static_cast<int>(cand.all_tokens.size()));
-            if (cand_kv_len <= 0) continue;
-            const int cand_lim = std::min(max_share_lim, cand_kv_len);
-            if (cand_lim <= reused) continue;
-            // Verify source SWA ring still holds [0..cand_lim-1] un-evicted (safe for exact SWA attention!).
-            if (cand.swa_oldest > 0) continue;
-            int m = 0;
-            while (m < cand_lim && cand.all_tokens[static_cast<size_t>(m)] == prompt_ids[static_cast<size_t>(m)]) ++m;
-            if (m <= reused || m > batch_swa_cap) continue;
-            // Verify source slot has mapped global pages for the matched prefix.
-            const int64_t need_pages = (m + 63) / 64;
-            if (kv_pool.active_pages[static_cast<size_t>(s)] < need_pages) continue;
-            reused = m;
-            best_src_slot = s;
+        if (reuse_prefix) {
+            for (int s = 0; s < parallel_slots; ++s) {
+                int64_t cand_swa_old = 0;
+                const int m = match_paged_slot_prefix(s, prompt_ids, max_share_lim, cand_swa_old);
+                if (m > reused || (m > 0 && m == reused && s == slot)) {
+                    reused = m;
+                    best_src_slot = s;
+                    src_swa_oldest = cand_swa_old;
+                }
+            }
         }
+        if (slot == 0) invalidate_cache();
+        st.all_tokens.clear();
+        st.pos = 0;
+        st.swa_oldest = 0;
+        st.last_used = 0;
 
         if (reused > 0 && best_src_slot >= 0) {
-            int64_t shared_pages = 0;
-            std::string share_err;
-            if (kv_pool.share_prefix(best_src_slot, slot, reused, shared_pages, share_err, batch_fence)) {
-                upload_slot_page_table_range(slot, 0, shared_pages - 1);
-                if (best_src_slot != slot) {
-                    copy_slot_swa_prefix(best_src_slot, slot, reused);
+            if (best_src_slot == slot) {
+                const int64_t keep_pages = (static_cast<int64_t>(reused) + 63) / 64;
+                if (kv_pool.active_pages[static_cast<size_t>(slot)] > keep_pages) {
+                    kv_pool.release_from(slot, keep_pages, batch_fence);
+                    GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+                    GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[0].stream));
+                    kv_pool.complete_release(batch_fence);
                 }
                 out_reused_tokens = reused;
             } else {
-                reused = 0;
+                int64_t shared_pages = 0;
+                std::string share_err;
+                if (kv_pool.share_prefix(best_src_slot, slot, reused, shared_pages, share_err, batch_fence)) {
+                    upload_slot_page_table_range(slot, 0, shared_pages - 1);
+                    copy_slot_swa_prefix(best_src_slot, slot, reused);
+                    out_reused_tokens = reused;
+                } else {
+                    reused = 0;
+                    src_swa_oldest = 0;
+                }
             }
         }
         if (reused == 0) {
@@ -8856,6 +8953,7 @@ struct GlimmerEngine::Impl {
                 st.pos = 0;
                 st.swa_oldest = 0;
                 st.active = false;
+                st.last_used = 0;
                 return false;
             }
         }
@@ -8870,6 +8968,7 @@ struct GlimmerEngine::Impl {
                 st.pos = 0;
                 st.swa_oldest = 0;
                 st.active = false;
+                st.last_used = 0;
                 return false;
             }
         }
@@ -8895,7 +8994,11 @@ struct GlimmerEngine::Impl {
         }
 
         st.all_tokens = prompt_ids;
-        st.swa_oldest = std::max<int64_t>(0, static_cast<int64_t>(n_prompt) - batch_swa_cap);
+        st.swa_oldest = std::max(src_swa_oldest,
+                                 std::max<int64_t>(0, static_cast<int64_t>(n_prompt) - batch_swa_cap));
+        st.pos = n_prompt;
+        st.generated = 1;
+        st.last_used = ++batch_use_seq;
         out_first_token = tok;
         out_prompt_ms = (now_sec() - t0) * 1000.0;
 
@@ -8903,19 +9006,13 @@ struct GlimmerEngine::Impl {
         out_done = hit_eos || (max_tokens <= 1) || (n_prompt >= max_ctx);
         if (!out_done) {
             st.active = true;
-            st.pos = n_prompt;
-            st.generated = 1;
             st.max_tokens = max_tokens;
             st.last_token = tok;
             st.decode_start_s = now_sec();
             st.all_tokens.push_back(tok);
         } else {
             st.active = false;
-            kv_pool.release_from(slot, 0, batch_fence);
-            GLIMMER_CUDA_CHECK(cudaSetDevice(0));
-            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[0].stream));
-            kv_pool.complete_release(batch_fence);
-            st.all_tokens.clear();
+            st.pen_hist.clear();
         }
         return true;
     }
@@ -9153,7 +9250,7 @@ struct GlimmerEngine::Impl {
             }
         }
 
-        // 4. Advance slot state, emit BatchSlotStep, and defer-release finished slots.
+        // 4. Advance slot state, emit BatchSlotStep, and retain finished slots.
         const uint64_t prev_fence = batch_fence++;
         kv_pool.complete_release(prev_fence);
 
@@ -9181,8 +9278,7 @@ struct GlimmerEngine::Impl {
                 step.finished = true;
                 step.finish_reason = hit_eos ? "stop" : "length";
                 st.active = false;
-                kv_pool.release_from(s, 0, batch_fence);
-                st.all_tokens.clear();
+                st.last_used = ++batch_use_seq;
                 st.pen_hist.clear();
             }
             out_steps.push_back(std::move(step));
@@ -9206,7 +9302,9 @@ struct GlimmerEngine::Impl {
 
         // Clear any leftover active slots.
         for (int s = 0; s < parallel_slots; ++s) {
-            if (batch_slots_state[static_cast<size_t>(s)].active) batch_cancel_impl(s);
+            const auto& st = batch_slots_state[static_cast<size_t>(s)];
+            if (st.active || !st.all_tokens.empty() ||
+                (paged_batch_active && kv_pool.active_pages[static_cast<size_t>(s)] > 0)) batch_cancel_impl(s);
         }
 
         out_generations.resize(static_cast<size_t>(C));
@@ -9307,6 +9405,15 @@ const std::string& GlimmerEngine::mmproj_path() const { return impl_->mmproj_pat
 
 void GlimmerEngine::invalidate_cache() {
     impl_->invalidate_cache();
+    if (!impl_->paged_batch_active) return;
+    for (auto& st : impl_->batch_slots_state) {
+        if (st.active) continue;
+        st.all_tokens.clear();
+        st.pos = 0;
+        st.swa_oldest = 0;
+        st.generated = 0;
+        st.last_used = 0;
+    }
 }
 
 int GlimmerEngine::match_cached_prefix(const std::vector<int32_t>& expanded_ids, bool reuse_prefix,
@@ -9686,6 +9793,7 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
     const bool greedy_fast = (opts.temperature <= 0.0f && !pen_on);
     impl_->ensure_kv_mapped(start_pos + n_prompt + max_tokens + (use_dflash ? impl_->model.df_cfg.block_size : 0));
 
+    Impl::CacheInvalidateGuard inv_guard(impl_.get());
     int cached = 0;
     if (pos0_override < 0 && reuse_prefix) {
         cached = match_target_prefix_ids(
@@ -9714,6 +9822,49 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
                 }
             } else if (cached == 0 && !impl_->kv_corrupted && !impl_->cached_prompt.empty() && impl_->kv_valid_end > 0) {
                 impl_->park_live_solo_slot();
+            }
+        }
+        if (impl_->paged_batch_active) {
+            if (cached > 0 && impl_->kv_pool.active_pages[0] < (static_cast<int64_t>(cached) + 63) / 64) cached = 0;
+            int best_src = 0;
+            int best_m = cached;
+            int64_t best_swa_old = impl_->target_swa_oldest;
+            const int max_share_lim = n_prompt - 1;
+            for (int s = 0; s < impl_->parallel_slots; ++s) {
+                if (s == 0 && !impl_->kv_corrupted && !impl_->cached_prompt.empty()) continue;
+                int64_t swa_old = 0;
+                const int m = impl_->match_paged_slot_prefix(s, prompt_ids, max_share_lim, swa_old);
+                if (m > best_m) {
+                    best_m = m;
+                    best_src = s;
+                    best_swa_old = swa_old;
+                }
+            }
+            if (best_m > 0 && (best_src != 0 || cached == 0)) {
+                impl_->batch_slots_state[0].all_tokens.clear();
+                impl_->batch_slots_state[0].pos = 0;
+                impl_->batch_slots_state[0].swa_oldest = 0;
+                impl_->batch_slots_state[0].last_used = 0;
+                bool adopted = true;
+                if (best_src != 0) {
+                    int64_t shared_pages = 0;
+                    std::string share_err;
+                    adopted = impl_->kv_pool.share_prefix(
+                        best_src, 0, best_m, shared_pages, share_err, impl_->batch_fence);
+                }
+                if (adopted) {
+                    if (best_src != 0) {
+                        const int64_t shared_pages = (static_cast<int64_t>(best_m) + 63) / 64;
+                        impl_->upload_slot_page_table_range(0, 0, shared_pages - 1);
+                        impl_->copy_slot_swa_prefix(best_src, 0, best_m);
+                    }
+                    impl_->target_swa_oldest = best_swa_old;
+                    impl_->kv_valid_end = best_m;
+                    impl_->kv_corrupted = false;
+                    impl_->draft_kv_oldest = best_m;
+                    impl_->draft_kv_valid_from = best_m;
+                    cached = best_m;
+                }
             }
         }
     }
@@ -9749,8 +9900,6 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
     stats.cached_tokens = cached;
     const double t_setup_done = now_sec();
     stats.setup_s = t_setup_done - t_start;
-
-    Impl::CacheInvalidateGuard inv_guard(impl_.get());
 
     // Prefill remaining prompt tokens in chunks of kMaxChunk (always computing logits only on final token!).
     const bool prof = impl_->prof_rounds;
@@ -9923,9 +10072,11 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
         if (cache_prefix_override != nullptr) {
             impl_->cached_prompt = *cache_prefix_override;
             impl_->kv_valid_end = static_cast<int>(impl_->cached_prompt.size());
+            impl_->note_solo_slot0_cached();
         } else if (pos0_override < 0) {
             impl_->cached_prompt = prompt_ids;
             impl_->kv_valid_end = static_cast<int>(impl_->cached_prompt.size());
+            impl_->note_solo_slot0_cached();
         } else {
             impl_->release_solo_paged_slot0();
             impl_->cached_prompt.clear();
@@ -10424,10 +10575,12 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
         impl_->cached_prompt = *cache_prefix_override;
         impl_->cached_prompt.insert(impl_->cached_prompt.end(), generated.begin(), generated.end() - 1);
         impl_->kv_valid_end = static_cast<int>(impl_->cached_prompt.size());
+        impl_->note_solo_slot0_cached();
     } else if (pos0_override < 0) {
         impl_->cached_prompt = prompt_ids;
         impl_->cached_prompt.insert(impl_->cached_prompt.end(), generated.begin(), generated.end() - 1);
         impl_->kv_valid_end = static_cast<int>(impl_->cached_prompt.size());
+        impl_->note_solo_slot0_cached();
     } else {
         impl_->release_solo_paged_slot0();
         impl_->cached_prompt.clear();
@@ -10445,7 +10598,15 @@ bool GlimmerEngine::batch_admit(int slot, const std::vector<int32_t>& prompt_ids
                                 bool& out_done, double& out_prompt_ms, int& out_reused_tokens,
                                 std::string& out_err) {
     return impl_->batch_admit_impl(slot, prompt_ids, max_tokens, opts,
-                                   out_first_token, out_done, out_prompt_ms, out_reused_tokens, out_err);
+                                   out_first_token, out_done, out_prompt_ms, out_reused_tokens, out_err, true);
+}
+
+bool GlimmerEngine::batch_admit(int slot, const std::vector<int32_t>& prompt_ids, int max_tokens,
+                                const SampleOptions& opts, int32_t& out_first_token,
+                                bool& out_done, double& out_prompt_ms, int& out_reused_tokens,
+                                std::string& out_err, bool reuse_prefix) {
+    return impl_->batch_admit_impl(slot, prompt_ids, max_tokens, opts,
+                                   out_first_token, out_done, out_prompt_ms, out_reused_tokens, out_err, reuse_prefix);
 }
 
 bool GlimmerEngine::batch_step(std::vector<BatchSlotStep>& out_steps) {
