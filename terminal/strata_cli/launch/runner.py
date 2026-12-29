@@ -403,14 +403,20 @@ def apply_nemochonk_choices(cfg: dict, args: list, s: S.LaunchSettings) -> dict:
             del args[at:at + (2 if takes_value and at + 1 < len(args) and not args[at + 1].startswith("--") else 1)]
 
     mtp_choice = S.nemochonk_mtp_choice(s)
-    if str(cfg.get("backend") or "").lower() == "metal":      # the Mac engine takes `--model PACK --ctx N [--spec-pack DMTP5] [--kv-resident N] [--kv-grow|--no-kv-grow]` (nemochonk_fit.METAL_ENGINE_FLAGS)
+    if str(cfg.get("backend") or "").lower() == "metal":      # the Mac engine takes `--model PACK --ctx N [--spec-pack DMTP5] [--vision PACK] [--kv-resident N] [--kv-grow|--no-kv-grow]` (nemochonk_fit.METAL_ENGINE_FLAGS)
         mf = NFIT.METAL_ENGINE_FLAGS
         if s.context:
             put(mf["ctx"], str(max(NFIT.MIN_CONTEXT, min(int(s.context), NF.MAX_CONTEXT))))
         for gone in ("--mtp", "--mtp-depth", "--mtp-dir", "--mtp-gguf", "--mmproj", "--elastic", "--kv", "--gpus", "--gpu-ids", "--promote", "--dmtp5"):
             drop(gone)
-        for key in (NF.VISION_CONFIG_KEY, NF.VISION_DEVICE_KEY, NF.VISION_RAM_KEY):
-            cfg.pop(key, None)
+        if s.vision in ("off", "no"):
+            drop(mf["vision"])
+            drop(mf["vision_mode"])
+            for key in (NF.VISION_CONFIG_KEY, NF.VISION_DEVICE_KEY, NF.VISION_RAM_KEY):
+                cfg.pop(key, None)
+        elif s.vision in ("on", "yes", "cpu", "gpu"):
+            cfg[NF.VISION_DEVICE_KEY] = "cpu"
+            cfg[NF.VISION_RAM_KEY] = round(NF.gib_of(NF.VISION_FILE), 2)
         if getattr(s, "kv_resident", None) is not None:
             put(mf["kv_resident"], str(int(s.kv_resident)))
             cfg["kv_resident"] = int(s.kv_resident)
@@ -2109,13 +2115,14 @@ class Runner:
             images = bool(row.images) if row is not None else False
             s.vision = ("on" if images else "off") if self.is_native_strata_family() else self.catalog.picture_default(images)
         if self.is_nemochonk() and self.nemochonk_on_mac():
-            s.vision = "off"                                                # the frozen Mac engine reads no pictures: "pictures are not on the Mac yet"
+            if s.vision in ("on", "yes", "gpu"):
+                s.vision = "cpu"                                            # the Mac engine runs Pixtral vision on CPU in unified RAM (#12287)
         elif self.is_nemochonk() and s.vision in ("on", "yes"):
             s.vision = self.nemochonk_vision_device()                      # the owner rule: a card under 24 GB reads pictures on the processor, 24 GB or more (and a unified-memory PC) on the card
         return s.vision
 
     def nemochonk_on_mac(self) -> bool:
-        """This start is on an Apple Silicon Mac (the Metal engine: serve's --serve protocol only, no pictures, no drafting)."""
+        """This start is on an Apple Silicon Mac (the Metal engine: serve's --serve protocol, CPU Pixtral vision, DMTP-5 drafting)."""
         try:
             return bool(self.catalog.is_mac())
         except Exception:                                                   # noqa: BLE001

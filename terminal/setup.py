@@ -18487,8 +18487,6 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
     vram_gib, ram_gib, _unified = hy4_pc(gpu, ram)
     ram_avail = nemochonk_ram_available_gib(ram_gib)
     vision = getattr(a, "vision", None) not in ("no", "none")
-    if backend == "metal":                              # the Mac engine reads no pictures: no Vision shard, no picture keys.  It drafts with the DMTP5 shard (on by default: DEFAULT_DMTP5_METAL; --mtp off leaves it out)
-        vision = False
     folder = nemochonk_folder(a)
     _gsq_short = {
         "iq3_s": "GSQ-RCO-IQ3_S",

@@ -336,14 +336,18 @@ class DraftingDefaultNote(unittest.TestCase):
         got_ua, _ = self.args(ua_cfg, self.RTX5090, 31.4)
         self.assertEqual(got_ua[got_ua.index("--vision") + 1], "C:/m/V.strata")
         self.assertEqual(got_ua[got_ua.index("--vision-mode") + 1], "gpu")
-        # Metal strips --vision / --vision-mode without crashing, and forwards kv_resident & kv_grow to nc_engine.mm
+        # Metal forwards --vision from nemochonk_vision (#12287) and forwards kv_resident & kv_grow to nc_engine.mm
         metal_cfg = {"args": [*self.PACK_ARGS, "--vision", "C:/m/V.strata", "--vision-mode", "gpu"], "backend": "metal", "nemochonk_vision": "C:/m/V.strata",
                      "kv_resident": 0, "kv_grow": False}
         got_m = K.engine_args(metal_cfg, announce=False)
-        self.assertNotIn("--vision", got_m)
+        self.assertEqual(got_m[got_m.index("--vision") + 1], "C:/m/V.strata")
         self.assertNotIn("--vision-mode", got_m)
         self.assertEqual(got_m[got_m.index("--kv-resident") + 1], "0")
         self.assertIn("--no-kv-grow", got_m)
+        # Metal with no nemochonk_vision strips any stale --vision / --vision-mode cleanly
+        got_m_off = K.engine_args({"args": [*self.PACK_ARGS, "--vision", "C:/m/V.strata", "--vision-mode", "gpu"], "backend": "metal"}, announce=False)
+        self.assertNotIn("--vision", got_m_off)
+        self.assertNotIn("--vision-mode", got_m_off)
         got_m2 = K.engine_args({"args": list(self.PACK_ARGS), "backend": "metal", "kv_resident": 16384, "kv_grow": True}, announce=False)
         self.assertEqual(got_m2[got_m2.index("--kv-resident") + 1], "16384")
         self.assertIn("--kv-grow", got_m2)
