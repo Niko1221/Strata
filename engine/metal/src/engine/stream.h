@@ -43,7 +43,7 @@ public:
     ~ExpertStream();
     // On when STRATA_METAL_STREAM=1, or (unset / auto) when the GGUF's experts do not fit in the GPU working set
     // with room to spare.  =0: never (the whole GGUF wrapped).
-    static bool wanted(const gguf::File& f, const mtl::Context& cx);
+    static bool wanted(const gguf::File& f, const mtl::Context& cx, int64_t max_cells = 0);
     // The GGUF's descriptor alone (F_NOCACHE, no read-ahead), without the per-layer expert table.  `load_dense`
     // needs only the descriptor, and a model whose first block has no routed experts (hy4-flash's leading dense
     // block) cannot pass open(); open() calls this first, so the Qwen path is unchanged.

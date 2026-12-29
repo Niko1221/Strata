@@ -606,7 +606,7 @@ private:
     struct Fq8Entry { size_t q_off = 0, s_off = 0; };
     mtl::Buffer FQ8_;
     std::map<std::string, Fq8Entry> fq8_;
-    void fq8_init();
+    void fq8_init(bool for_batch = false);
     int cur_inj_ = 0;
     // state
     std::vector<mtl::Buffer> gst_, ghist_[2], kq_, vq_, ksc_, vsc_, tail_, dead_, pooled_;
@@ -1431,12 +1431,21 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
         }
     }
 #if defined(STRATA_Q4_LITE)
-    stream_ = sx_stream_ ? false : ExpertStream::wanted(f_, *cx_);
+    stream_ = sx_stream_ ? false : ExpertStream::wanted(f_, *cx_, max_cells);
+    {
+        std::vector<int> exp_types;
+        exp_types.reserve((size_t) G_NL);
+        for (int l = 0; l < G_NL; ++l) {
+            if (const gguf::Tensor* g = f_.find("blk." + std::to_string(l) + ".ffn_gate_exps.weight"))
+                exp_types.push_back((int) g->type);
+        }
+        g_f16_auto = !sx_on_ && f16_auto_for_dtypes(f_.path, exp_types, stream_, m5_layout());
+    }
 #else
     stream_ = ExpertStream::wanted(f_, *cx_);
-#endif
     // STRATA_METAL_F16 unset: per-generation auto policy (M5: IQ3_S/Q2_0 resident + IQ4_XS streamed; M1-M4: K builds + IQ3_XXS too).
     g_f16_auto = !sx_on_ && f16_auto_for(f_.path, stream_, m5_layout());
+#endif
     if (stream_) {
         // the model does not fit: the dense weights are read into memory below, the experts stream from the SSD
         st_ = std::make_unique<ExpertStream>();
@@ -1955,12 +1964,22 @@ void Window::vhead_init() {
                  ty, (long long) n_vocab_, N, (vh_hi_.bytes + vh_d_.bytes + vh_rho_.bytes + vh_wnorm_.bytes) / 1048576.0, now_ms() - t0);
 }
 
-void Window::fq8_init() {
-    if (!kqp_metal_on_ || stream_ || f16_enc_) return;
+void Window::fq8_init(bool for_batch) {
+    (void) for_batch;
+    if (!kqp_metal_on_ || stream_ || f16_enc_ || !fq8_.empty()) return;
     const char* ef = std::getenv("STRATA_METAL_FQ8");
     if (ef && std::string(ef) == "0") return;
     if (const char* e = std::getenv("STRATA_METAL_MMA_DENSE"); e && std::string(e) == "0") return;
     const bool force_on = ef && std::string(ef) == "1";
+#if defined(STRATA_Q4_LITE)
+    // F16: on single-chat M1-M4 with FP16 decode active, decode windows use f16_enc_=true and never read FQ8_,
+    // wasting ~1.9 GB of unified memory. Defer FQ8 initialization until --batch activates multi-chat slots.
+    if (!force_on && !for_batch && !m5_layout() && metal_f16()) {
+        std::fprintf(stderr, "strata metal: deferring FQ8 dense repack (~1.9 GB saved in single-chat M1-M4 FP16 mode; "
+                             "STRATA_METAL_FQ8=1 forces eager init)\n");
+        return;
+    }
+#endif
 
     const double t0 = now_ms();
     auto up256 = [](size_t x) -> size_t { return (x + 255u) & ~size_t(255u); };
@@ -4155,6 +4174,9 @@ bool Window::slots_init(const std::vector<strata::core::SessionState*>& slots, s
     if (!sets_.empty()) return true;   // (asked once)
     if (cx_ == nullptr) { err = "metal window: slots before the window is up"; return false; }
     if (lp_) { err = "metal window: --loop-adapter does not run batch slots (--batch) yet"; return false; }
+#if defined(STRATA_Q4_LITE)
+    if (fq8_.empty()) fq8_init(true);
+#endif
     if (mrope_on() && bigs_ok_) mropeBig_ = cx_->alloc(st_mrope_ * (1 + (size_t) std::max(0, g_slot_cap)));
     std::vector<std::unique_ptr<SeqSet>> v;
     v.push_back(std::make_unique<SeqSet>());
