@@ -6207,6 +6207,10 @@ class Service:
         self.config_output_cap = None                 # the config's "max_tokens": the cap a request that asks for none gets, and /v1/models' limit.output
         self.keep_awake = None                        # #1727 (opt-in): serve.keepawake.KeepAwake, the config's "prevent_sleep"
         self.fifo = threading.Lock()
+        # opt-in (STRATA_ADMIT_SHORT_FIRST): the single turn's waiters are ordered short-first, so the queue_cv and
+        # queue_waiters below exist only when that setting is on; unset or 0 keeps the plain fifo wait exactly as before
+        self.queue_cv = threading.Condition(threading.Lock())
+        self.queue_waiters = []                       # [prompt_tokens, arrival, order key]: the single turn's waiters
         self.slot_save_path = None                    # --slot-save-path: /slots/0?action=save|restore (off when None)
         self.embeddings = threading.local()           # the current request's image embeddings file (GENI)
         self.api_key = ""                              # when set, /v1/* needs it (Bearer or x-api-key)
@@ -6562,6 +6566,17 @@ class Service:
             yield
         finally:
             self.fifo.release()
+
+    def _single_queue_next(self):
+        """STRATA_ADMIT_SHORT_FIRST orders the single turn's waiters too (the caller holds queue_cv): a prompt of at
+        most STRATA_ADMIT_SHORT_FIRST tokens goes before longer ones, arrival order within each group; a longer one
+        that has waited STRATA_ADMIT_MAX_WAIT_S counts as short, so it is never held back for good."""
+        now = time.monotonic()
+        def rank(entry):
+            short = entry[0] <= ADMIT_SHORT_FIRST or now - entry[1] >= ADMIT_MAX_WAIT_S
+            return (0 if short else 1, entry[1])
+        ordered = sorted(self.queue_waiters, key=rank)
+        return ordered[0] if ordered else None
 
     def begin_drain(self) -> int:
         """Stop new inference admission and return the number of owned calls to drain."""
@@ -9107,24 +9122,52 @@ class Service:
                 # #1619: a request waiting for the single turn sends a keep-alive every QUEUE_BEAT_S, so a client with
                 # a stream idle timeout does not abort a healthy queued request (and its retry read the prompt again);
                 # a client that left while queued gives its place up instead of taking the turn only to cancel there
+                def release_single_turn():
+                    self.fifo.release()
+                    with self.queue_cv:                       # the turn is free: let the waiters re-rank
+                        self.queue_cv.notify_all()
+
                 got = False
-                while not got:
-                    if cancel.is_set():
-                        raise QueueCancelled("the client disconnected while waiting for the engine")
-                    left = deadline - time.monotonic() if deadline is not None else QUEUE_BEAT_S
-                    if left <= 0:
-                        raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
-                    got = self.fifo.acquire(timeout=min(QUEUE_BEAT_S, left))
-                    if got:
+                waiter = None
+                try:
+                    while not got:
                         if cancel.is_set():
-                            self.fifo.release()
                             raise QueueCancelled("the client disconnected while waiting for the engine")
-                        if deadline is not None and time.monotonic() >= deadline:
-                            self.fifo.release()
+                        left = deadline - time.monotonic() if deadline is not None else QUEUE_BEAT_S
+                        if left <= 0:
                             raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
-                        turn.callback(self.fifo.release)
-                    else:
-                        yield "ping", None
+                        if ADMIT_SHORT_FIRST > 0:
+                            # opt-in (#4341): the waiters for the single turn are ordered short-first, the request
+                            # holding the turn is never interrupted; unset or 0 keeps the plain fifo wait above
+                            with self.queue_cv:
+                                if waiter is None:
+                                    waiter = [len(ids), time.monotonic(), 0]
+                                    self.queue_waiters.append(waiter)
+                                    self.queue_cv.notify_all()
+                                if self._single_queue_next() is waiter:
+                                    got = self.fifo.acquire(blocking=False)
+                                    if got:
+                                        self.queue_waiters.remove(waiter)
+                                if not got:
+                                    self.queue_cv.wait(timeout=min(QUEUE_BEAT_S, left))
+                        else:
+                            got = self.fifo.acquire(timeout=min(QUEUE_BEAT_S, left))
+                        if got:
+                            if cancel.is_set():
+                                self.fifo.release()
+                                raise QueueCancelled("the client disconnected while waiting for the engine")
+                            if deadline is not None and time.monotonic() >= deadline:
+                                self.fifo.release()
+                                raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+                            turn.callback(release_single_turn)
+                        else:
+                            yield "ping", None
+                finally:
+                    if waiter is not None:
+                        with self.queue_cv:
+                            if waiter in self.queue_waiters:
+                                self.queue_waiters.remove(waiter)
+                                self.queue_cv.notify_all()
             with turn:
                 try:
                     with self.status_lock:
