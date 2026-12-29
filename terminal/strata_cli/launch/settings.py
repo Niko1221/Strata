@@ -223,6 +223,7 @@ class LaunchSettings:
     api_key: str | None = None                 # never shown whole; stored only in the private preset file
     no_key: bool = False                       # served beyond this computer without a key, on purpose (--no-api-key); a warning, never a refusal
     extra: dict[str, str] = field(default_factory=dict)    # Advanced: --set key=value (flags and STRATA_* variables)
+    set_keys: tuple[str, ...] = ()    # the keys --set and the Advanced screen supplied: the launch checks them against the engine's own flag list, so a name it does not have is warned and dropped instead of becoming an engine flag
     # filled in by the run, kept in the preset
     tuned_preset: str | None = None            # id of the tuning preset the tuner saved
     tuned_at: str | None = None
@@ -251,6 +252,10 @@ class LaunchSettings:
             clean["extra"] = {str(k): str(v) for k, v in clean["extra"].items()}
         else:
             clean.pop("extra", None)
+        if isinstance(clean.get("set_keys"), (list, tuple)):               # a preset saved through JSON carries a list; the field is a tuple
+            clean["set_keys"] = tuple(str(k) for k in clean["set_keys"])
+        else:
+            clean.pop("set_keys", None)
         if clean.get("family") == "hy4next":
             clean["family"] = "hy4-flash"
             overrides = clean.get("extra", {})
@@ -944,6 +949,35 @@ def settings_from_pairs(pairs: list[str]) -> dict[str, str]:
         k, v = split_setting(p)
         out[k] = v
     return out
+
+
+def unknown_set_flag_note(key: str, engine_flags: list[str]) -> str:
+    """The sentence for a `--set` name the engine's own list does not have: what happened to the setting and, when the list has one,
+    the closest name it does (the same suggestion params.check_name makes for the Advanced screen)."""
+    near = closest(key, list(engine_flags))
+    return (f"This engine does not list {key}, so --set {key[2:]} was dropped and the launch continues without it."
+            + (f" Did you mean {near}?" if near else ""))
+
+
+def split_set_flags(extra: dict[str, str], set_keys: tuple[str, ...], engine_flags: list[str] | None,
+                    server_options: frozenset[str] = frozenset()) -> tuple[dict[str, str], list[str]]:
+    """The Advanced entries this launch applies, checked against the engine's own flag list (the read `strata tune` uses,
+    params.flag_list): a name the engine does not list is never fabricated into an engine flag — it is dropped here and named in
+    the warning the caller says, the documented "unknown names get a warning, not a refusal" (`strata launch --set`). Only the
+    names --set and the Advanced screen supplied are checked (set_keys): Strata's own flags for the family are not the person's
+    to mistype, and server options and STRATA_* environment names are not engine flags. `engine_flags` None (the engine's list
+    cannot be read here): nothing is checked and everything passes — the engine's own "unknown argument" error stays the backstop."""
+    if not set_keys or not engine_flags:
+        return dict(extra), []
+    surface = set(engine_flags)
+    kept: dict[str, str] = {}
+    notes: list[str] = []
+    for key, value in extra.items():
+        if key in set_keys and key.startswith("--") and key not in surface and key not in server_options:
+            notes.append(unknown_set_flag_note(key, engine_flags))
+        else:
+            kept[key] = value
+    return kept, notes
 
 
 #: Options whose value is a WORD the engine reads (on, off, auto, none): the word goes through as typed (none since DeepSeek's --dspark left, #3959).
