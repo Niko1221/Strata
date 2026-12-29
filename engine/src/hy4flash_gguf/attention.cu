@@ -26,6 +26,7 @@
 #include "own/expert_mask_ops.cuh"
 #include "own/verify_dedup_v2.cuh"
 #include "own/sm120_backend.hpp"
+#include "own/sm120_v3_backend.hpp"
 #include "strata/kernels/mla_latent_attn.hpp"
 #include "strata/kernels/pdl.hpp"
 #include "strata/kernels/verify_kernels.hpp"
@@ -4129,8 +4130,26 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
         capture_probe(stream, "map_slots_k");
     }
     // Map each token's selected experts to slots even when all experts are resident.
+    bool sm120_v3_done = false;
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+    if (resident && !asynchronous && !fetched && trace == nullptr &&
+        n_tok >= 1 && n_tok <= 8 && k <= 16 &&
+        own::sm120_v3_xl_enabled() &&
+        own::sm120_v3_moe_supported(w.gate_exps_type, w.up_exps_type, w.down_exps_type)) {
+        sm120_v3_done = own::sm120_v3_moe_run(
+            w.gate_exps_type, w.up_exps_type, w.down_exps_type,
+            w.resident->gate, w.resident->gate_stride,
+            w.resident->up, w.resident->up_stride,
+            w.resident->down, w.resident->down_stride,
+            routed_in, slots, rw, latent,
+            expert_dim, expert_ff, k, n_tok, swiglu_clamp, stream);
+        if (sm120_v3_done && early_shared) {
+            shared_expert(stream, q8_sh);
+        }
+    }
+#endif
     bool window_striped = false;
-    if (resident && want_resident_window && k == kWindowTopK &&
+    if (!sm120_v3_done && resident && want_resident_window && k == kWindowTopK &&
         w.gate_exps_type == w.up_exps_type) {
         static const bool vdedup_on = [] {
             const char* e = std::getenv("STRATA_HY4_FLASH_VERIFY_DEDUP_V2");
@@ -4430,7 +4449,7 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
     if (window_striped)
         own::moe_combine_multi(parts, rw, nullptr, latent, expert_dim, k, n_tok, stream);
     capture_probe(stream, "the stripes decision / combine");
-    if (!staged_batched && !window_striped) {
+    if (!staged_batched && !window_striped && !sm120_v3_done) {
     const std::size_t q8_col = own::act_size(expert_ff, 1);
     if (window) {
         // Batch all token/expert pairs for exact window verification.

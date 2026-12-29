@@ -63,6 +63,7 @@ namespace { struct OffloadNvtx { explicit OffloadNvtx(const char*){} }; }
 #include "own/peer_experts.cuh"
 #include "own/peer_tier.hpp"
 #include "own/sm120_backend.hpp"
+#include "own/sm120_v3_backend.hpp"
 #include "own/dense_packed_hc_v2.cuh"
 #if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
 #include "strata/hy4flash_gguf/layer_major_8k_pipe.hpp"
@@ -14369,6 +14370,7 @@ bool forward_prefill(const std::string& gguf_path, const Geometry& g, const std:
                      const ForwardOptions& opt) {
     own::prepare_decode_mv_device();
     own::sm120_prepare_device();
+    own::sm120_v3_prepare_device();
     struct MatMode {
         bool previous=mat_decode_equivalent();
         ~MatMode(){mat_set_decode_equivalent(previous);}

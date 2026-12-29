@@ -1,0 +1,60 @@
+#pragma once
+// Cleanroom isolated Blackwell Wave-3 (sm120_v3 / xl_sm120.cuh) IQ2_CH / IQ2 / IQ3 / IQ4_XS MoE backend.
+// Strictly excludes ODR-incompatible two_cards/ headers (deferred to v0.2.48) and lives in isolated
+// namespace `strata::cuda::sm120_v3` so Wave-2 `sm120/` and Wave-3 `sm120_v3/` never collide.
+//
+// Copyright (c) 2026 Niko1221 and the Strata contributors, SPDX-License-Identifier: MIT.
+
+#include <cstddef>
+#include <cstdint>
+
+namespace strata::hy4_flash::own {
+
+struct Sm120V3Stats {
+    std::uint64_t xl_moe_calls = 0;
+    std::uint64_t xl_moe_tokens = 0;
+};
+
+#if defined(STRATA_HY4_FLASH_HAVE_SM120) && STRATA_HY4_FLASH_HAVE_SM120
+
+/// True when `STRATA_HY4_FLASH_SM120_V3_XL` is enabled (default ON = 1 on Blackwell sm_120a).
+bool sm120_v3_xl_enabled() noexcept;
+
+/// True when all three expert quant types are supported by Wave-3 `xl_sm120.cuh`
+/// (IQ2_XXS=16, IQ2_XS=17, IQ2_S=22, IQ3_XXS=18, IQ3_S=21, IQ4_XS=23).
+bool sm120_v3_moe_supported(int gate_type, int up_type, int down_type) noexcept;
+
+/// Pre-allocate codebooks & graph-capturable scratch (< 10 MiB) on the active Blackwell device
+/// BEFORE CUDA graph capture begins. Safe no-op on non-Blackwell GPUs.
+bool sm120_v3_prepare_device();
+
+/// Execute routed MoE Gate + Up + Clamped SwiGLU + Down + Weighted Combine for `n_tok = 1..8`
+/// directly on raw GGUF expert planes (0 weight repack, 100% CUDA Graph capturable, ActQ16 main path).
+bool sm120_v3_moe_run(int gate_type, int up_type, int down_type,
+                      const void* gate_base, std::size_t gate_stride,
+                      const void* up_base, std::size_t up_stride,
+                      const void* down_base, std::size_t down_stride,
+                      const float* routed_in,
+                      const std::int32_t* slot_ids,
+                      const float* rw,
+                      float* latent_out,
+                      int dim, int ff, int top_k, int n_tok,
+                      float swiglu_clamp, void* stream);
+
+Sm120V3Stats sm120_v3_stats() noexcept;
+void sm120_v3_stats_reset() noexcept;
+
+#else
+
+inline bool sm120_v3_xl_enabled() noexcept { return false; }
+inline bool sm120_v3_moe_supported(int, int, int) noexcept { return false; }
+inline bool sm120_v3_prepare_device() { return false; }
+inline bool sm120_v3_moe_run(int, int, int, const void*, std::size_t, const void*, std::size_t,
+                             const void*, std::size_t, const float*, const std::int32_t*,
+                             const float*, float*, int, int, int, int, float, void*) { return false; }
+inline Sm120V3Stats sm120_v3_stats() noexcept { return {}; }
+inline void sm120_v3_stats_reset() noexcept {}
+
+#endif
+
+}  // namespace strata::hy4_flash::own
