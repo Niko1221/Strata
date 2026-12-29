@@ -948,6 +948,13 @@ bool launch_colw2_hip(int code, const ExpDesc* tab, const uint8_t* const* colw2_
 void set_iq_dedup(bool on) { iqexp::g_iq_dedup_default = on ? 1 : 0; }
 void prealloc_verify_scratch() { (void)iqexp::ensure_vbuf(); }
 #endif
+bool reserve_expert_verify() {
+#if defined(STRATA_USE_HIP)
+    return true;
+#else
+    return iqexp::ensure_vbuf() != nullptr;
+#endif
+}
 
 // Dedicated cleanroom GSQ-RCO IQ* / Q4_K / Q8_0 FP32 fallback (used only when sc.aq == nullptr or NCX_IQ_FP32=1)
 __global__ void k_expert_iq_w1(const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ pl,
