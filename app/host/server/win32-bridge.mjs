@@ -20,7 +20,7 @@ export function hasWin32Bridge(env = process.env) {
 /**
  * Call a `/shell/*` Win32 bridge route asynchronously. Resolves parsed JSON or null when unavailable.
  */
-export async function win32BridgeRequest(path, { method = 'GET', body, timeoutMs = 15_000, env = process.env, fetcher = fetch } = {}) {
+export async function win32BridgeRequest(path, { method = 'GET', body, timeoutMs = 15_000, env = process.env, fetcher = fetch, onTimeout } = {}) {
   const cfg = win32BridgeConfig(env);
   if (!cfg) return null;
   const controller = typeof AbortController === 'function' && timeoutMs > 0 ? new AbortController() : null;
@@ -36,7 +36,8 @@ export async function win32BridgeRequest(path, { method = 'GET', body, timeoutMs
     const res = await fetcher(`${cfg.url}${path}`, init);
     if (!res?.ok) return null;
     return await res.json();
-  } catch {
+  } catch (err) {
+    if (controller?.signal.aborted || err?.name === 'AbortError') onTimeout?.();
     return null;
   } finally {
     if (timer) clearTimeout(timer);

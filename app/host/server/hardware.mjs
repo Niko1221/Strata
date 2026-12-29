@@ -53,7 +53,14 @@ export async function detect({ force = false, patient = false } = {}) {
   // os.freemem() ignores reclaimable pages, which reads as "0 GB free" on macOS.
   const freeGb = forced?.freeGb ?? (await availableMemoryGb(platform)) ?? os.freemem() / 1024 ** 3;
 
-  const winHw = platform === 'win32' ? await win32BridgeRequest('/shell/win32/hardware', { timeoutMs: patient ? 10_000 : 5000 }) : null;
+  const winHw = platform === 'win32'
+    ? await win32BridgeRequest('/shell/win32/hardware', {
+        timeoutMs: patient ? 10_000 : 5000,
+        onTimeout: () => { late.cpu = true; late.gpus = true; },
+      })
+    : null;
+  if (winHw?.cpuTimedOut) late.cpu = true;
+  if (winHw?.gpusTimedOut) late.gpus = true;
   let [cpu, gpus] = await Promise.all([detectCpu(platform, asker('cpu'), winHw), forced?.gpus ?? detectGpus(platform, totalGb, asker('gpus'), winHw)]);
   // No answer in time is not an answer: a card is not gone, and the known processor stays.
   if (late.gpus && cached?.gpus.length >= gpus.length) gpus = cached.gpus;

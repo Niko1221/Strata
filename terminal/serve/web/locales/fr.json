@@ -14,7 +14,7 @@
   "caller.col": "Appelant",
   "caller.cwd": "Espace de travail",
   "caller.endpoint": "Point de terminaison",
-  "caller.filtered": "Filtré : {label}",
+  "caller.filtered": "Filtré\u00a0: {label}",
   "caller.generating": "Génération",
   "caller.lan": "LAN",
   "caller.lastCompleted": "Dernier terminé",

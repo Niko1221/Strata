@@ -836,15 +836,6 @@ export function MonitorScreen({ popout = false }: { popout?: boolean } = {}) {
             ]}
             onChange={setView}
           />
-          <Btn
-            icon="bench"
-            aria-haspopup="dialog"
-            disabled={!!benchmarkDisabledReason}
-            title={benchmarkDisabledReason || undefined}
-            onClick={openMonitorBenchmark}
-          >
-            {tr('Benchmark')}
-          </Btn>
           {!popout && (
             <Btn
               icon="expand"
@@ -857,6 +848,15 @@ export function MonitorScreen({ popout = false }: { popout?: boolean } = {}) {
               {tr('Pop out')}
             </Btn>
           )}
+          <Btn
+            icon="bench"
+            aria-haspopup="dialog"
+            disabled={!!benchmarkDisabledReason}
+            title={benchmarkDisabledReason || undefined}
+            onClick={openMonitorBenchmark}
+          >
+            {tr('Benchmark')}
+          </Btn>
           <Btn variant="primary" icon="image" aria-haspopup="dialog" onClick={() => share()}>
             {tr('Share snapshot')}
           </Btn>

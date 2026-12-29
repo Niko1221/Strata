@@ -14,7 +14,8 @@ export function documentsFromRegistry({ env = process.env, account = () => userI
       if (acct && win32.resolve(env.USERPROFILE).toLowerCase() !== win32.resolve(acct).toLowerCase()) return null;
     }
     const value = /^\s*Personal\s+REG_(?:EXPAND_)?SZ\s+(.+?)\s*$/m.exec(String(run() ?? ''))?.[1];
-    if (!value) return null;
+    // reg.exe outputs OEM codepage bytes rather than UTF-8; reject non-ASCII so callers fall back to native Win32 SHGetKnownFolderPath.
+    if (!value || /[^\x20-\x7E]/.test(value)) return null;
     const expanded = value.replace(/%([^%]+)%/g, (all, name) => env[name] ?? env[name.toUpperCase()] ?? all);
     return !expanded.includes('%') && win32.isAbsolute(expanded) && (!exists || exists(expanded)) ? expanded : null;
   } catch { return null; }
