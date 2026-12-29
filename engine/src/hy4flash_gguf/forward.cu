@@ -13123,7 +13123,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                                 sel = nullptr;
                                 n_sel = 0;
                             }
-                        } else if (nt >= 2 && nt <= 8 && pq_merged && max_sel > 0 &&
+                        } else if (nt >= 2 && nt <= 8 && (pq_merged || opt.cache->ssd_spill) && max_sel > 0 &&
                                    n_sel <= KvCache::kGatherCap && n_sel * nt <= opt.cache->gather_cap) {
                             const void* g_lat = nullptr;
                             const void* g_pe = nullptr;
@@ -13142,7 +13142,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                                 block_n_kv = g_stride;
                                 block_kv_stride = g_stride;
                                 block_d_n_kv = nullptr;
-                                pq_use.n_kv = const_cast<int32_t*>(g_pq_n_kv);
+                                if (pq_merged) pq_use.n_kv = const_cast<int32_t*>(g_pq_n_kv);
                             }
                         }
                     }
@@ -13211,7 +13211,60 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                 mla_absorb(pj.q, kb.p, kb.type, qk_head, nope, kv_lora, n_head, nt, absorbed.as<float>(), a_sc.p,
                            stream);
             }
-            if (pq_merged) {
+            const bool e12_ssd_prefill_chunked =
+                !pq_merged && !per_query && nt > 8 && opt.cache != nullptr && opt.cache->ssd_spill &&
+                !swa_ring && sel != nullptr && n_sel > 0 && n_sel <= KvCache::kGatherCap &&
+                (base_pos + nt) > opt.cache->ssd_ram_cells;
+            if (e12_ssd_prefill_chunked) {
+                // E12: When cold KV overflows the compact host RAM ring to SSD during long prefill (nt > 8),
+                // stream sub-batches of up to 8 tokens through kv_cache_3zone_gather_batch so mla_attention
+                // reads ONLY top-512 selected DSA pages from VRAM/SSD with zero OOB reads & exact parity!
+                const std::size_t sub_abs_bytes = (std::size_t) kv_lora * 8u * (std::size_t) n_head * sizeof(float);
+                Buf sub_abs(sub_abs_bytes);
+                if (!sub_abs.p) {
+                    err = "forward_prefill: E12 SSD prefill sub-batch scratch allocation failed";
+                    return false;
+                }
+                for (int t0 = 0; t0 < nt; t0 += 8) {
+                    const int sub_nt = std::min(8, nt - t0);
+                    const std::size_t width_b = (std::size_t) sub_nt * (std::size_t) kv_lora * sizeof(float);
+                    const std::size_t spitch_b = (std::size_t) nt * (std::size_t) kv_lora * sizeof(float);
+                    if (cudaMemcpy2DAsync(sub_abs.p, width_b,
+                                          absorbed.as<float>() + (std::size_t) t0 * kv_lora, spitch_b,
+                                          width_b, (std::size_t) n_head, cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
+                        err = "forward_prefill: E12 SSD prefill absorbed slice copy failed";
+                        return false;
+                    }
+                    const void* g_lat = nullptr;
+                    const void* g_pe = nullptr;
+                    const int32_t* g_pos = nullptr;
+                    const int32_t* g_sel_local = nullptr;
+                    const int32_t* g_pq_n_kv = nullptr;
+                    int g_n_kv = 0;
+                    bool g_ok = false;
+                    if (sub_nt == 1) {
+                        g_ok = kv_cache_3zone_gather(*opt.cache, il, sel + (std::size_t) t0 * n_sel, n_sel,
+                                                     base_pos + t0 + 1, g_lat, g_pe, g_pos, g_n_kv, stream, -1);
+                    } else {
+                        g_ok = kv_cache_3zone_gather_batch(*opt.cache, il, sel + (std::size_t) t0 * n_sel, n_sel,
+                                                           sub_nt, base_pos + t0 + sub_nt, -1,
+                                                           g_lat, g_pe, g_pos, g_sel_local, g_pq_n_kv, g_n_kv, stream);
+                    }
+                    if (!g_ok) {
+                        err = "forward_prefill: E12 SSD prefill 3-zone gather failed at block " + std::to_string(il);
+                        return false;
+                    }
+                    mla_attention(sub_abs.as<float>(),
+                                  pj.q_pe + (std::size_t) t0 * n_head * n_rot,
+                                  g_lat, g_pe, keys_format, sinks.as<float>(), vb.p, vb.type,
+                                  kv_lora, n_rot, v_head, n_head, sub_nt, g_n_kv,
+                                  d_pos.as<int32_t>() + t0, g_pos, window, 1.0f / std::sqrt((float) qk_head),
+                                  kqv.as<float>() + (std::size_t) t0 * n_head * v_head,
+                                  at_sc.p, stream, g_n_kv, nullptr,
+                                  sub_nt == 1 ? nullptr : g_sel_local, sub_nt == 1 ? 0 : n_sel, max_sel,
+                                  nullptr, nullptr, sub_nt > 1);
+                }
+            } else if (pq_merged) {
                 // Every query's own count comes from pq_use; n_kv is the largest of them.
                 mla_attention(absorbed.as<float>(), pj.q_pe, keys, keys_pe, keys_format, sinks.as<float>(), vb.p,
                               vb.type, kv_lora, n_rot, v_head, n_head, nt,
@@ -13235,7 +13288,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                 mla_attention(absorbed.as<float>(), pj.q_pe, keys, keys_pe, keys_format, sinks.as<float>(), vb.p, vb.type, kv_lora,
                               n_rot, v_head, n_head, nt, block_n_kv, d_pos.as<int32_t>(), kv_pos, window,
                               1.0f / std::sqrt((float) qk_head), kqv.as<float>(), at_sc.p, stream, block_kv_stride,
-                              block_d_n_kv, sel, n_sel, max_sel, nullptr, sm120_q8_ptr);
+                              block_d_n_kv, sel, n_sel, max_sel, nullptr, sm120_q8_ptr, sel_is_slots);
             }
         }
         if (swa_staged && !kv_cache_swa_commit_prefill(*opt.cache, il, base_pos, nt, err, stream))

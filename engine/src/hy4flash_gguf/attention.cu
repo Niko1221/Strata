@@ -4140,10 +4140,10 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
     // Map each token's selected experts to slots even when all experts are resident.
     bool sm120_v3_done = false;
 #if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
-    // Wave-3 sm120_v3 xl_sm120 direct-load IQ2/IQ3/IQ4_XS MoE:
-    // Strictly scoped to n_tok == 1 (plain AR decode & 1-token steps) so n_tok=2..8 keeps
-    // verify_dedup_v2 cross-token expert deduplication and n_tok=9..32 keeps wide_verify_w32!
-    if (resident && !asynchronous && !fetched && trace == nullptr &&
+    // Wave-3 sm120_v3 xl_sm120 direct-load IQ2/IQ3/IQ4_XS MoE (ActQ16, cos=1.00000000 vs FP32):
+    // Strictly scoped to plain AR decode (`n_tok == 1 && !w.verify_exact`) so DFly2.1 verify keeps
+    // uniform Rule-E Q8_1 arithmetic across w=1 and w=2..8 (100% lossless bit-exact parity + verify_dedup_v2!).
+    if (resident && !asynchronous && !fetched && trace == nullptr && !w.verify_exact &&
         n_tok == 1 && k <= 16 &&
         own::sm120_v3_xl_enabled() &&
         own::sm120_v3_moe_supported(w.gate_exps_type, w.up_exps_type, w.down_exps_type)) {
