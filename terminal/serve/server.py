@@ -5585,7 +5585,11 @@ def ordered_gpus(cfg: dict, scores=None, vrams=None, archs=None) -> list[int]:
     if len(gl) < 2 or cfg.get("gpu_order") == "as_given" or gpu_roles_active(cfg):
         return gl
     args = cfg.get("args") or []
-    if "--peer-device" in args or "--layer-split" in args or layer_split_value(cfg) != "auto":
+    # #12341: Main-first peer engines (Qwen3.6 `--peer-device`, Hy4.1-Flash `--hy4-peer-device` / `arch="hy4-flash"`)
+    # run the primary trunk on ordinal 0 and the peer on ordinal 1 — NEVER apply the layer-split "faster card last"
+    # reversal, which put a smaller secondary card (e.g. RTX 4080 16 GB) as primary ahead of an RTX 5090 32 GB.
+    if ("--peer-device" in args or "--hy4-peer-device" in args or cfg.get("arch") == "hy4-flash"
+            or "--layer-split" in args or layer_split_value(cfg) != "auto"):
         return gl
     hip = cfg.get("backend") == "hip"
     if cfg.get("backend") == "sycl" and scores is None:

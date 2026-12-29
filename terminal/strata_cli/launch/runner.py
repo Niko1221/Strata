@@ -1963,7 +1963,8 @@ class Runner:
 
     def is_native_strata_family(self) -> bool:
         """A custom native engine family (Hy4-Flash, Inkling-2-Mini, Ling-3.2-Air, NemoChonk, Qwen4-35B-A3B, or Muse-Glimmer 1.5)."""
-        return self.is_hy4() or self.is_inkling() or self.is_ling32() or self.is_nemochonk() or self.is_qwen4() or self.is_glimmer()
+        return (self.is_hy4() or S.is_hy4_gguf_local(self.s) or self.is_inkling() or self.is_ling32()
+                or self.is_nemochonk() or self.is_qwen4() or self.is_glimmer())
 
     def model_title(self) -> str | None:
         """The chosen model's title ("Q4 Lite Shape"), which the lines about its engine name instead of the geometry's name; None when the table has none."""

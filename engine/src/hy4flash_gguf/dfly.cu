@@ -2311,7 +2311,12 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
         enqueue_head_and_lc(use_shortlist, /*reuse_lc_h_acc=*/false);
     };
 
-    const bool want_graph = dfly_draft_graph_on() && pq_ok;
+    // #12333: PeerExpertTier::lm_head_prefill() crosses CUDA devices/streams and cannot execute
+    // inside cudaStreamBeginCapture(ThreadLocal). Skip DraftGraph capture only when enqueue_body
+    // itself invokes peer_lm->lm_head_prefill (full-vocab non-shortlist body); prompt-shortlist
+    // and local-shortlist paths remain 100% CUDA-graph captured.
+    const bool uses_peer_lm_in_body = (tw.peer_lm != nullptr) && (!has_lc || !can_shortlist);
+    const bool want_graph = dfly_draft_graph_on() && pq_ok && !uses_peer_lm_in_body;
     const int s_idx = can_shortlist ? 1 : 0;
     if (want_graph) {
         DraftGraph& dg = graphs[k][ctx.engaged ? 1 : 0][s_idx];

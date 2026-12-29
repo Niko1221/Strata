@@ -356,23 +356,30 @@ def available_vram_gib(card: dict) -> float:
         eff_cap = max(capacity, unified_gb * 0.75) if unified_gb > 0 else capacity
         return max(0.0, eff_cap - 0.62)
     available = max(0.0, capacity - 0.62)
+    own_strata_gb = 0.0
+    try:
+        raw_own = card.get("own_strata_vram_gb")
+        if raw_own is not None and not isinstance(raw_own, bool):
+            own_strata_gb = max(0.0, float(raw_own))
+    except (TypeError, ValueError):
+        own_strata_gb = 0.0
     vendor = str(card.get("vendor") or "").strip().lower()
     if vendor == "intel":
         measured_free = _intel_free_vram_gib(card)
-        return min(available, measured_free) if measured_free is not None else available
+        return min(available, measured_free + own_strata_gb) if measured_free is not None else available
     if vendor == "amd":
         reported = _card_reported_free_vram_gib(card)
         if reported is not None:
-            return min(available, reported)
+            return min(available, reported + own_strata_gb)
         drm_free = _drm_free_vram_gib("0x1002", int(card.get("index") or 0))
-        return min(available, drm_free) if drm_free is not None else available
+        return min(available, drm_free + own_strata_gb) if drm_free is not None else available
     if not card.get("driver"):
         return available
     try:
         measured = subprocess.check_output(
             ["nvidia-smi", "-i", str(card["index"]), "--query-gpu=memory.free",
              "--format=csv,noheader,nounits"], text=True, stderr=subprocess.DEVNULL, timeout=3)
-        return min(available, int(measured.strip()) / 1024)
+        return min(available, int(measured.strip()) / 1024 + own_strata_gb)
     except (OSError, ValueError, subprocess.SubprocessError):
         return available
 
@@ -534,8 +541,18 @@ def defaults(s, computer, src: Path | None = None):
         raise ValueError("hy4-flash --draft-tokens must be 1..7")
     if s.kv not in (None, *KV_FORMATS):
         raise ValueError("hy4-flash keeps its latent KV cache as int8 (Q8_0) or fp16; use --kv int8 or --kv fp16.")
-    if s.tune != "skip" or s.split_engine not in (None, "off") or s.gpu_roles:
-        raise ValueError("hy4-flash does not use the Qwen tuner or GPU roles; use --gpu N --tune skip --split-engine off.")
+    # #12341: Accept `--gpu-roles` cleanly by converting Main-first roles (`main` + optional `helper`) into
+    # `s.gpus = [main, helper]`, and treat default `--split-engine auto` as a harmless no-op (only explicit
+    # `--split-engine on` or non-skip `--tune` is rejected).
+    if s.gpu_roles:
+        main_ids = [int(k) for k, r in s.gpu_roles.items() if str(r).lower() == "main"]
+        helper_ids = [int(k) for k, r in s.gpu_roles.items() if str(r).lower() == "helper"]
+        if len(main_ids) != 1 or len(helper_ids) > 1:
+            raise ValueError("hy4-flash --gpu-roles requires one main GPU and at most one helper GPU (e.g. 0=main,1=helper).")
+        s.gpus = main_ids + helper_ids
+        s.gpu_roles = None
+    if s.tune != "skip" or s.split_engine not in (None, "auto", "off"):
+        raise ValueError("hy4-flash does not use the Qwen tuner or split-engine; use --gpu N (or --gpu N,M) --tune skip --split-engine off.")
     if s.gpus and len(s.gpus) > 2:
         raise ValueError("hy4-flash supports one GPU or two NVIDIA/AMD GPUs (primary + peer); specify --gpu N or --gpu N,M.")
     if s.gpus and len(set(s.gpus)) != len(s.gpus):

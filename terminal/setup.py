@@ -16292,8 +16292,21 @@ def install_hy4_flash_gguf(a, family, model, gpu, hip, amd, cuda_tk, multi, port
     if not gpu or (not unified and not float(gpu.get("vram_gb") or 0)):
         fail(hy4_gguf.ENGINE_NOTE + " This computer has no usable GPU.", "pick another model, or use a computer with a supported GPU")
     multi = () if isinstance(multi, bool) or multi is None else multi
-    if len(multi) >= 2 or (getattr(a, "gpus", None) and len(str(a.gpus).split(",")) > 1):
-        warn("Hy4.1-Flash GGUF uses one card by default: the first one is used")
+    multi_cards = _multi_gpu_cards(multi, gpu, hip, amd) if not unified else []
+    selected_gpus = [int(gpu.get("index") or 0)]
+    if len(multi_cards) >= 2:
+        main_idx = int(gpu.get("index") or 0)
+        peers = [int(c.get("index") or 0) for c in multi_cards if int(c.get("index") or 0) != main_idx]
+        if peers:
+            selected_gpus = [main_idx, peers[0]]
+            if len(multi_cards) > 2:
+                warn("Hy4.1-Flash GGUF uses up to two GPUs (primary + peer): using the main card and first helper")
+            else:
+                ok(f"GPUs: primary GPU {selected_gpus[0]} + peer GPU {selected_gpus[1]} (peer expert/dense tier)")
+    elif getattr(a, "gpus", None) and len(str(a.gpus).split(",")) > 1:
+        parsed_g = [int(x.strip()) for x in str(a.gpus).split(",") if x.strip().isdigit()]
+        if len(parsed_g) >= 2:
+            selected_gpus = parsed_g[:2]
     vision_req = a.vision not in ("no", "none")
     own = bool(getattr(a, "gguf_dir", None))
     folder = hy4_folder(a)
@@ -16366,7 +16379,26 @@ def install_hy4_flash_gguf(a, family, model, gpu, hip, amd, cuda_tk, multi, port
     vision_active = vision_req and (vision_local is not None)
     vmode = a.vision if getattr(a, "vision", None) in ("cpu", "gpu") else hy4_gguf.default_vision_mode(vram_total, unified=unified)
     dfly_local = hy4_gguf.find_local_dfly(folder, exclude=first, prefer=hy4_gguf.dfly_file_of(model))
-    vendor = "apple" if sys.platform == "darwin" else ("amd" if (hip or amd) else ("intel" if getattr(a, "backend", None) == "sycl" else str(gpu.get("vendor") or "nvidia")))
+    # #12308: Derive vendor strictly from the SELECTED GPU + `hip` (never from `bool(amd)`, which is truthy
+    # on any Linux machine with an unused Ryzen Radeon iGPU alongside NVIDIA RTX 5090/5080 cards!).
+    def _hy4_card_vendor(g: dict) -> str:
+        if sys.platform == "darwin":
+            return "apple"
+        if getattr(a, "backend", None) == "sycl":
+            return "intel"
+        explicit = str(g.get("vendor") or "").strip().lower()
+        if explicit in ("nvidia", "amd", "intel", "apple"):
+            return explicit
+        gname = str(g.get("name") or "").lower()
+        if "nvidia" in gname or "geforce" in gname or "rtx" in gname or "gtx" in gname or "quadro" in gname or "tesla" in gname:
+            return "nvidia"
+        if hip or "radeon" in gname or "amd" in gname or "instinct" in gname:
+            return "amd"
+        if "intel" in gname or "arc" in gname:
+            return "intel"
+        return "nvidia"
+
+    vendor = _hy4_card_vendor(gpu)
     s = LS.LaunchSettings(family="hy4-flash", model=model, model_path=str(first),
                           engram_path=str(engram_local) if engram_local is not None else None,
                           pack_path=str(pack), data_dir=str(data),
@@ -16374,17 +16406,31 @@ def install_hy4_flash_gguf(a, family, model, gpu, hip, amd, cuda_tk, multi, port
                           vision=(vmode if vision_active else "off"),
                           kv=a.kv if getattr(a, "kv", None) in hy4_gguf.KV_CHOICES else None,
                           dfly_model=str(dfly_local) if dfly_local and getattr(a, "drafter", None) != "off" and getattr(a, "mtp", None) != "off" else None,
-                          gpus=[int(gpu.get("index") or 0)], engine_path=str(engine_program))
+                          gpus=selected_gpus, engine_path=str(engine_program))
     if getattr(a, "kv", None) and s.kv is None:
         warn(f"--kv {a.kv} is not a Hy4-Flash format (int8 or fp16): the engine's default is used")
     if getattr(a, "mtp", None) == "off" or getattr(a, "drafter", None) == "off":
         s.mtp, s.drafting, s.dfly_model = "off", "off", None
     elif getattr(a, "mtp", None) == "on" or getattr(a, "drafter", None) == "mtp":
         s.mtp, s.drafting = "on", "mtp"
-    card = {"vendor": vendor, "index": int(gpu.get("index") or 0), "name": gpu_name(gpu), "vram_gb": vram_total,
-            "driver": True, "uma": unified, **({"unified_gb": ram_total} if unified else {})}
+    usable_cards: list[dict] = []
+    seen_idx: set[int] = set()
+    for cg in ([gpu] + list(multi_cards)):
+        cidx = int(cg.get("index") or 0)
+        if cidx in seen_idx:
+            continue
+        seen_idx.add(cidx)
+        c_vram = float(cg.get("vram_gb") or 0)
+        c_dict = {"vendor": _hy4_card_vendor(cg), "index": cidx, "name": gpu_name(cg), "vram_gb": c_vram,
+                  "driver": True, "uma": unified, **({"unified_gb": ram_total} if unified else {})}
+        if cg.get("own_strata_vram_gb"):
+            c_dict["own_strata_vram_gb"] = float(cg["own_strata_vram_gb"])
+        usable_cards.append(c_dict)
+    # If --gpus named a peer index not in multi_cards, keep single-card fallback cleanly if absent.
+    if len(s.gpus) == 2 and not any(c["index"] == s.gpus[1] for c in usable_cards):
+        s.gpus = [s.gpus[0]]
     try:
-        hy4_flash.defaults(s, types.SimpleNamespace(usable_gpus=[card], engine_vendor=vendor), ROOT)
+        hy4_flash.defaults(s, types.SimpleNamespace(usable_gpus=usable_cards, engine_vendor=vendor), ROOT)
         cfg = hy4_flash.config(s, ROOT)
     except ValueError as e:
         fail(str(e))
