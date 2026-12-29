@@ -4617,7 +4617,10 @@ class MuseOutputParser(JsonOutputParser):
         super().__init__(thinking=False, tools=tools, stream_tools=stream_tools, recover=True,
                          declared_only=declared_only, deferred=deferred, parse_tools=parse_tools)
         from serve import muse_dialect
-        self._dialect = muse_dialect.MuseDialect(tools if parse_tools else None, parse_tools=parse_tools)
+        self._dialect = muse_dialect.MuseDialect(tools if parse_tools else None, parse_tools=parse_tools,
+                                                 stream_args=stream_tools and parse_tools,
+                                                 aliases=self.aliases if parse_tools else None)
+        self._reset_live()
         self.wrap_up = muse_dialect.WRAP_UP                 # close to=self and open to=user at the budget
         self.wrap_up_short = muse_dialect.WRAP_UP_SHORT
         self.wrap_up_for_force = muse_dialect.EOM           # a forced call opens its own recipient instead of to=user
@@ -4646,31 +4649,110 @@ class MuseOutputParser(JsonOutputParser):
     def clean(self) -> bool:
         """A safe place to close the reasoning channel: nothing held, and either between channels or inside
         `to=self` with no partial tag/value waiting."""
-        return super().clean and not self._dialect.buf and self._dialect.state in ("lead", "reasoning")
+        return super().clean and self._live_call is None and not self._dialect.buf and self._dialect.state in ("lead", "reasoning")
 
     @property
     def force_open(self) -> bool:
         """A forced call opens here: any channel boundary, the answer channel included (the base parser's own state
         stays "content", so `clean` alone never allows it there).  Never in the middle of a call."""
-        return super().clean and not self._dialect.buf and self._dialect.state in ("lead", "reasoning", "content")
+        return super().clean and self._live_call is None and not self._dialect.buf and self._dialect.state in ("lead", "reasoning", "content")
 
-    def _dispatch(self, chunks: list[tuple[str, str]]) -> list[Event]:
+    def _reset_live(self) -> None:
+        self._live_call: ToolCall | None = None
+        self._live_in_code = self._live_skip = False
+        self._live_first, self._live_emitted = True, set()
+
+    def _flush_buf(self, out: list[Event]) -> None:
+        if self.state == "content" and (self.buf or self._held):
+            out.append(Event("content", self._track(self.buf + self._held)))
+            self.buf = self._held = ""
+
+    def _buf_in_code(self) -> bool:
+        snap = self._snap()
+        if self.state == "content" and (self.buf or self._held):
+            self._track(self.buf + self._held)
+        in_code = self._in_code()
+        self._restore(snap)
+        return in_code
+
+    def _open_live_call(self, raw_name: str, out: list[Event]) -> None:
+        raw_name = raw_name.strip()
+        name, in_code = self.aliases.get(raw_name, raw_name), self._buf_in_code()
+        self._reset_live()
+        self._live_in_code = in_code
+        if self.state == "content" and not in_code and "<" not in raw_name and (self._callable(raw_name) or self._callable(name)):
+            if (pending := self.buf + self._held).strip():
+                out.append(Event("content", self._track(pending.rstrip("\n"))))
+            self.buf, self._held, self._live_call = "", "", ToolCall(name=name, arguments={})
+            out.extend((Event("tool_start", call=self._live_call), Event("tool_args", "{", call=self._live_call)))
+
+    def _stream_live_str(self, kind: str, chunk, out: list[Event]) -> None:
+        if self._live_call is None:
+            return
+        if kind == "call_str_start":
+            self._live_skip = bool(self.display_filter and self.display_filter.is_display_field(chunk))
+            if not self._live_skip:
+                out.append(Event("tool_args", ("" if self._live_first else ",") + json.dumps(chunk, ensure_ascii=False) + ':"', call=self._live_call))
+                self._live_first = False
+                self._live_emitted.add(chunk)
+            return
+        if self._live_skip:
+            self._live_skip = kind != "call_str_end"
+            return
+        if tail := (json.dumps(chunk, ensure_ascii=False)[1:-1] if kind == "call_str_chunk" else '"'):
+            out.append(Event("tool_args", tail, call=self._live_call))
+
+    def _finish_live_call(self, calls: list[str], raw_block: str, streamed: dict[str, str], out: list[Event]) -> None:
+        in_code, first, live, emitted = self._live_in_code, self._live_first, self._live_call, self._live_emitted
+        self._reset_live()
+        if live is None:
+            if self.state == "content" and (in_code or self._buf_in_code()):
+                self._flush_buf(out)
+                out.append(Event("content", self._track(raw_block)))
+            else:
+                for c in calls:
+                    out.extend(super().feed(c))
+            return
+        self.scall = live
+        body = calls[0].strip().removeprefix(CALL_START).removesuffix(CALL_END)
+        ev = self._finish_call(body)[0]
+        if ev.kind == "tool_call" and emitted <= ev.call.arguments.keys():
+            tail = "".join(("" if first and not i else ",") + json.dumps(k, ensure_ascii=False) + ":" + safe_json_dumps(v, ensure_ascii=False)
+                           for i, (k, v) in enumerate((k, v) for k, v in ev.call.arguments.items() if k not in emitted or streamed[k] != v))
+            out.extend((Event("tool_args", tail + "}", call=live), ev))
+        for extra in calls[1:]:
+            out.extend(super().feed(extra))
+
+    def _dispatch(self, chunks: list[tuple[str, object]]) -> list[Event]:
         out: list[Event] = []
         saw = False
         for kind, chunk in chunks:
+            if kind not in ("reasoning", "literal", "boundary"):
+                saw = True
             if kind == "reasoning":
                 out.append(Event("reasoning", chunk))
             elif kind == "literal":
-                if self.state == "content" and self.buf:
-                    out.append(Event("content", self._track(self.buf)))
-                    self.buf = ""
+                self._flush_buf(out)
                 out.append(Event("content", chunk))                  # rejected/quoted/fenced block: bypass recover=True
             elif kind == "boundary":
+                self._reset_live()
                 self._reset_track()                                  # clear markdown fence state at EOM/EOT
+            elif kind == "call_open":
+                self._open_live_call(str(chunk), out)
+            elif kind in ("call_str_start", "call_str_chunk", "call_str_end"):
+                self._stream_live_str(kind, chunk, out)
+            elif kind == "call_done":
+                calls, raw_block, streamed = chunk
+                self._finish_live_call(calls, raw_block, streamed, out)
+            elif kind == "call_abort":
+                in_code, live = self._live_in_code, self._live_call
+                self._reset_live()
+                if live is None and chunk:
+                    self._flush_buf(out)
+                    out.append(Event("content", self._track(chunk) if in_code else chunk))
             else:
-                saw = True
                 out.extend(super().feed(chunk))
-        if not saw:
+        if not saw and self._live_call is None:
             out.extend(super().feed(""))                             # a held call / tag of the base parser is looked at on every feed
         return out
 

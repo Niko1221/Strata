@@ -962,5 +962,177 @@ class UnclosedTagBoundaryTest(unittest.TestCase):
         self.assertEqual(D.WRAP_UP_SHORT, "<|eom|> to=user<|message|>")
 
 
+def _tool(name: str, props: dict, required: tuple = ()) -> dict:
+    p = {"type": "object", "properties": {k: (v if isinstance(v, dict) else {"type": v}) for k, v in props.items()}}
+    return {"name": name, "parameters": {**p, **({"required": list(required)} if required else {})}}
+
+
+class _FakeService:
+    engine = None
+    def __init__(self, events, finish="stop"):
+        self._events, self.done_meta = events, {"finish": finish, "completion_tokens": 5, "prompt_tokens": 3}
+    def model_for(self, req): return "muse"
+    def run(self, *args, **kwargs):
+        yield from (("event", ev) for ev in self._events)
+        yield ("done", self.done_meta)
+
+
+class StreamToolArgsTest(unittest.TestCase):
+    WRITE_TOOL = _tool("write", {"path": "string", "content": "string", "overwrite": "boolean",
+                                 "line": "integer", "note": ["string", "null"]}, ("path", "content"))
+    F_TOOL = _tool("f", {"n": "integer", "flag": "boolean", "x": "string",
+                         "title": "string", "path": "string", "opt": ["string", "null"]}, ("n",))
+
+    def _run(self, text, tools, step, *, finish_reason="stop", display_filter=None):
+        p = MuseOutputParser(tools=tools, declared_only=True, stream_tools=True)
+        p.display_filter = display_filter
+        events, early = [], []
+        for i in range(0, len(text), step):
+            evs = p.feed(text[i:i + step])
+            events.extend(evs)
+            if i + step < len(text) - 30:
+                early.extend(evs)
+        return events + p.finish(finish_reason), early, p
+
+    def _endpoints(self, evs, tools, finish="stop"):
+        from serve.server import anthropic_events, openai_chunks
+        svc = _FakeService(evs, finish=finish)
+        oai = [c for c in openai_chunks(svc, {}, [1, 2, 3], False, tools, 64, None) if c is not None]
+        anth = [it for it in anthropic_events(svc, {}, [1, 2, 3], False, tools, 64, None) if it is not None]
+        return svc, oai, anth
+
+    def test_streamed_atem_emits_live_tool_args_across_endpoints(self):
+        from serve.responses import Assembler
+        from serve.server_parts.openai_api import openai_collect
+        html = ("<!DOCTYPE html>\n" + "".join(f'<p>bird {i}: "q" \\ </atem:invoke> </tool_call> \U0001f426</p>\n' for i in range(8))
+                + "<p>end </atem:parameter> ok</p>")
+        invoke = (f'<atem:invoke name="write"><atem:parameter name="path">birds.html</atem:parameter>{"p" * 80}'
+                  f'<atem:parameter name="content">{html}</atem:parameter><atem:parameter name="overwrite">true</atem:parameter>'
+                  '<atem:parameter name="line">42</atem:parameter><atem:parameter name="note">null</atem:parameter></atem:invoke>')
+        want = {"path": "birds.html", "content": html, "overwrite": True, "line": 42, "note": None}
+        wrapped = f" to=write{MSG}<atem:function_calls>\n{invoke}\n</atem:function_calls><|eot|>"
+        for label, stream in (("wrapped", wrapped), ("bare", f" to=write{MSG}{invoke}<|eot|>")):
+            for step in (1, 7, 19, len(stream)):
+                with self.subTest(label=label, step=step):
+                    evs, early, _ = self._run(stream, [self.WRITE_TOOL], step)
+                    if step < len(stream):
+                        self.assertTrue(any(e.kind == "tool_start" for e in early))
+                        self.assertGreater(sum(1 for e in early if e.kind == "tool_args"), 5)
+                    starts, calls = [e for e in evs if e.kind == "tool_start"], [e.call for e in evs if e.kind == "tool_call"]
+                    self.assertEqual((len(starts), len(calls), calls[0].id, calls[0].name, calls[0].arguments),
+                                     (1, 1, starts[0].call.id, "write", want))
+                    pairs = json.loads("".join(e.text for e in evs if e.kind == "tool_args"), object_pairs_hook=list)
+                    self.assertEqual((len(pairs), dict(pairs)), (len(want), want))
+        evs, _, _ = self._run(wrapped, [self.WRITE_TOOL], 17)
+        svc, oai, anth = self._endpoints(evs, [self.WRITE_TOOL])
+        oai_deltas = [tc["function"]["arguments"] for c in oai for tc in c["choices"][0]["delta"].get("tool_calls", ()) if tc.get("function", {}).get("arguments")]
+        anth_json = "".join(e["delta"]["partial_json"] for n, e in anth if n == "content_block_delta" and e["delta"]["type"] == "input_json_delta")
+        asm = Assembler({}, "muse", 3, {}, False)
+        resp_deltas = [e["delta"] for e in asm.start() + [r for ev in evs for r in asm.feed(ev)] + asm.finish(svc.done_meta)
+                       if e["type"] == "response.function_call_arguments.delta"]
+        self.assertGreater(min(len(oai_deltas), len(resp_deltas)), 5)
+        self.assertEqual((json.loads("".join(oai_deltas)), oai[-1]["choices"][0]["finish_reason"],
+                          json.loads(openai_collect(iter(oai))["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"]),
+                          json.loads(anth_json), anth[-2][1]["delta"]["stop_reason"], json.loads("".join(resp_deltas))),
+                         (want, "tool_calls", want, want, "tool_use", want))
+        _, early_u, _ = self._run(f"<function=u><parameter=x>{'a' * 160}</parameter></function>", [_tool("u", {"x": {}})], 10)
+        self.assertGreater(sum(1 for e in early_u if e.kind == "tool_args"), 5)
+
+    def test_cut_calls_recovery_and_divergent_overrides(self):
+        from serve.server_parts.anthropic_api import anthropic_collect
+        from serve.server_parts.openai_api import openai_collect
+        cut_atem = f' to=write{MSG}<atem:function_calls><atem:invoke name="write"><atem:parameter name="path">a.html</atem:parameter><atem:parameter name="content"><html>cut'
+        omitted = "<function=f><parameter=x>bad</parameter><arguments>{}</arguments></function>"
+        no_close = "<tool_call>\n<function=f>\n<parameter=x>\ncomplete\n</parameter>\n</function>"
+        for raw, tools, fin, steps in (
+            (cut_atem, [self.WRITE_TOOL], "length", (1, 5, len(cut_atem))),
+            ("<atem:function_calls><function=f><parameter=x>a</parameter></function><function=f><|eom|>", [self.F_TOOL], "stop", (1, 5, 90)),
+            (omitted, [self.F_TOOL], "stop", (1, 5)),
+            (no_close, [self.F_TOOL], "length", (1, 5, len(no_close))),
+        ):
+            for step in steps:
+                with self.subTest(raw=raw[:36], step=step):
+                    evs, _, _ = self._run(raw, tools, step, finish_reason=fin)
+                    self.assertEqual([e for e in evs if e.kind == "tool_call"], [])
+                    if step < len(raw) and raw != no_close:
+                        self.assertTrue(any(e.kind == "tool_start" for e in evs))
+        for raw, tools, fin in ((cut_atem, [self.WRITE_TOOL], "length"), (omitted, [self.F_TOOL], "stop")):
+            _, oai, anth = self._endpoints(self._run(raw, tools, 5, finish_reason=fin)[0], tools, finish=fin)
+            self.assertFalse([b for b in anthropic_collect(iter(anth))["content"] if b.get("type") == "tool_use"])
+            self.assertNotIn("tool_calls", openai_collect(iter(oai))["choices"][0]["message"])
+        for raw, want in ((no_close, {"x": "complete"}), ("<tool_call>\n<function=f>\n<parameter=x>\nline1\n<parameter=title>\nhi\n</tool_call>", {"x": "line1", "title": "hi"})):
+            for step in (1, len(raw)):
+                self.assertEqual([e.call.arguments for e in self._run(raw, [self.F_TOOL], step)[0] if e.kind == "tool_call"], [want])
+        self.assertEqual([e for e in self._run("Example: <tool_call> followed by <function=f></function>", [self.F_TOOL], 1)[0] if e.kind == "tool_call"], [])
+        two_om = f'<atem:function_calls>{omitted}<atem:invoke name="g"><atem:parameter name="y">ok</atem:parameter></atem:invoke></atem:function_calls>'
+        self.assertEqual([(e.call.name, e.call.arguments) for e in self._run(two_om, [self.F_TOOL, _tool("g", {"y": "string"})], 5)[0] if e.kind == "tool_call"], [("g", {"y": "ok"})])
+
+    def test_coercion_overrides_duplicates_and_aliases(self):
+        exec_tool, g_tool = _tool("exec_command", {"cmd": "string", "timeout": "integer"}), _tool("g", {"n": "integer", "y": "string"})
+        run_cmds = _tool("run_commands", {"commands": {"type": "array", "items": {"type": "string"}}}, ("commands",))
+        for raw, tools, want, expect_missing in (
+            ("\n<function=f><parameter=x>a</parameter><parameter=n>null</parameter></function>", [self.F_TOOL], {"x": "a"}, ["n"]),
+            ("<function=f><parameter=x>one</parameter>,<parameter=x>two</parameter><parameter=opt>null    text</parameter><parameter=flag>True</parameter><parameter=n>4</parameter></function>",
+             [self.F_TOOL], {"x": "two", "opt": "null    text", "flag": True, "n": 4}, []),
+            ('<atem:function_calls><atem:invoke name="f"><atem:parameter name="x">a</atem:parameter><arguments>{"x":"over","n":2}</arguments></atem:invoke></atem:function_calls>', [self.F_TOOL], {"x": "over", "n": 2}, []),
+            ("<function=exec><parameter=cmd>true</parameter><parameter=timeout>30</parameter></function>", [exec_tool], {"cmd": "true", "timeout": 30}, []),
+            ('<atem:invoke name="run_commands"><atem:parameter name="command">ls -la</atem:parameter></atem:invoke>', [run_cmds], {"commands": ["ls -la"]}, []),
+            ("<function=run_commands=command><parameter=command>ls -la</parameter></function>", [run_cmds], {"commands": ["ls -la"]}, []),
+            ("<function=u><parameter=x>123456</parameter></function>", [_tool("u", {"x": ["integer", "boolean"]})], {"x": 123456}, []),
+        ):
+            for step in (1, 5, len(raw)):
+                with self.subTest(raw=raw[:40], step=step):
+                    evs, _, p = self._run(raw, tools, step)
+                    raw_j = "".join(e.text for e in evs if e.kind == "tool_args")
+                    self.assertEqual(([e.call.arguments for e in evs if e.kind == "tool_call"],
+                                      [m["missing"] for m in p.missing_required], json.loads(raw_j)),
+                                     ([want], [expect_missing] if expect_missing else [], want))
+                    if "123456" in raw:
+                        self.assertEqual(len(json.loads(raw_j, object_pairs_hook=list)), 1)
+                    if raw.startswith("\n"):
+                        self.assertEqual("".join(e.text for e in evs if e.kind == "content"), "")
+        parallel = "<atem:function_calls><function=f><parameter=x>a</parameter></function><function=g><parameter=n>2</parameter><parameter=y>data</parameter></function></atem:function_calls>"
+        for step in (1, 5, len(parallel)):
+            evs, _, _ = self._run(parallel, [self.F_TOOL, g_tool], step)
+            calls = [e.call for e in evs if e.kind == "tool_call"]
+            self.assertEqual(([(c.name, c.arguments) for c in calls],
+                              json.loads("".join(e.text for e in evs if e.kind == "tool_args" and e.call.id == calls[0].id))),
+                             ([("f", {"x": "a"}), ("g", {"n": 2, "y": "data"})], {"x": "a"}))
+
+    def test_markdown_fences_display_filter_and_parser_guards(self):
+        from serve.server_parts.anthropic_api import anthropic_collect
+        from serve.server_parts.opencc_filter import ToolArgDisplayFilter
+        class _OpenCC:
+            def convert(self, text): return text.replace("\u6c49", "\u6f22")
+            def close(self): return None
+        indented = f" to=user{MSG}Intro:\n\n    <function=f></function>\n    <function=g><parameter=x>demo</parameter></function>"
+        fenced = f" to=user{MSG}~~~xml\n<tool_call><function=f><parameter=x>b</parameter>\n</function></tool_call>\n~~~<|eot|>"
+        for md, tools in ((fenced, [self.F_TOOL]), (indented, [_tool("f", {}), _tool("g", {"x": "string"})])):
+            want_md = md.split(MSG, 1)[-1].replace("<|eot|>", "")
+            for step in (1, 5, len(md)):
+                evs, _, _ = self._run(md, tools, step)
+                self.assertEqual(([e for e in evs if e.kind.startswith("tool_")], "".join(e.text for e in evs if e.kind == "content")), ([], want_md))
+        bad_open = '<atem:function_calls><function=f><atem:parameter name="x"<|eom|> to=self<|message|>SECRET'
+        for step in (1, 5, len(bad_open)):
+            evs, _, _ = self._run(bad_open, [self.F_TOOL], step)
+            self.assertEqual(("".join(e.text for e in evs if e.kind == "reasoning"), [e for e in evs if e.kind.startswith("tool_")]), ("SECRET", []))
+        filt = ToolArgDisplayFilter(_OpenCC())
+        for cc_call, want_cc in (
+            ("<function=f><parameter=title>\u6c49</parameter><parameter=path>\u6c49</parameter></function>", {"title": "\u6f22", "path": "\u6c49"}),
+            ("<function=f><parameter=title>go to https://host/\u6c49</parameter></function>", {"title": "go to https://host/\u6c49"}),
+        ):
+            for step in (1, 7, len(cc_call)):
+                evs, _, _ = self._run(cc_call, [self.F_TOOL], step, display_filter=filt)
+                pairs = json.loads("".join(e.text for e in evs if e.kind == "tool_args"), object_pairs_hook=list)
+                self.assertEqual(([e.call.arguments for e in evs if e.kind == "tool_call"], len(pairs), dict(pairs)), ([want_cc], len(want_cc), want_cc))
+        _, _, anth_cut = self._endpoints(self._run("<function=f><parameter=title>abc", [self.F_TOOL], 1, finish_reason="length", display_filter=filt)[0], [self.F_TOOL], finish="length")
+        self.assertFalse([b for b in anthropic_collect(iter(anth_cut))["content"] if b.get("type") == "tool_use"])
+        p = MuseOutputParser(tools=[self.WRITE_TOOL], declared_only=True, stream_tools=True)
+        p.feed(f' to=user{MSG}<atem:function_calls><atem:invoke name="write"><atem:parameter name="content">hi')
+        self.assertFalse(p.force_open or p.clean)
+        p.feed("</atem:parameter></atem:invoke></atem:function_calls>")
+        self.assertTrue(p.force_open)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -359,9 +359,14 @@ def calls_in(block: str, types_or_is_string=None) -> list[str]:
     `<function=F`, `<function name=F`) takes the text up to the next opener, so whichever spelling of parameters follows is
     read by `_params` (JSON in `<arguments>`, or `<parameter=K`, or `<atem:parameter name=K`).  An invocation without its
     matching closing tag is rejected and never emitted."""
+    return _scan_calls(block, types_or_is_string)[0]
+
+
+def _scan_calls(block: str, types_or_is_string=None, target_pos: int | None = None) -> tuple[list[str], bool]:
     is_string = types_or_is_string if callable(types_or_is_string) else None
     types = None if is_string is not None else types_or_is_string
     out: list[str] = []
+    first_ok = False
     spans = [(a, b) for a, b, _, _, _ in _scan(block)]       # an opener inside a value is the value's text
     inside = lambda i: any(a <= i < b for a, b in spans)
     ms = [m for m in _OPENS.finditer(block) if not inside(m.start())]
@@ -401,27 +406,30 @@ def calls_in(block: str, types_or_is_string=None) -> list[str]:
         if not has_param and body_inner.strip():
             continue                                          # #11237: plain-text body with no parameter or <arguments> block is prose XML, not a tool call
         params = _params(body_inner, _lookup_tool_types(types, name.strip()), is_string=is_string, tool_name=name.strip())
+        if not out and m.start() == target_pos:
+            first_ok = True
         out.append(call_text(name, json.dumps(params, ensure_ascii=False)))
-    return out
+    return out, first_ok
 
 
 calls_of = calls_xml = calls_in
 
 
-def _earliest(buf: str, tags: tuple[str, ...]) -> tuple[int, str | None]:
+def _earliest(buf: str, tags: tuple[str, ...], start: int = 0, end: int | None = None) -> tuple[int, str | None]:
     best, which = -1, None
     for t in tags:
-        i = buf.find(t)
+        i = buf.find(t, start, end)
         if i >= 0 and (best < 0 or i < best):
             best, which = i, t
     return best, which
 
 
-def _hold(buf: str, tags: tuple[str, ...]) -> int:
-    """The index where a proper prefix of one of `tags` starts at the end of `buf` (-1: none): that tail waits for more text."""
+def _hold(buf: str, tags: tuple[str, ...], start: int = 0, end: int | None = None) -> int:
+    """The index where a proper prefix of one of `tags` starts at the end of `buf[start:end]` (-1: none): that tail waits for more text."""
+    end = len(buf) if end is None else end
     longest = max(len(t) for t in tags)
-    for i in range(max(0, len(buf) - longest + 1), len(buf)):
-        tail = buf[i:]
+    for i in range(max(start, end - longest + 1), end):
+        tail = buf[i:end]
         if any(t.startswith(tail) and t != tail for t in tags):
             return i
     return -1
@@ -440,6 +448,140 @@ def _hold_opener(buf: str) -> int:
 
 
 _hold_bare = _hold_opener
+_P_LIMIT_MAX = 22
+
+
+class _ArgTap:
+    def __init__(self, dialect: "MuseDialect", start: int):
+        self.dialect = dialect
+        self.pos = self.close_from = start
+        self.phase, self.open_pos, self.name = "find_open", -1, ""
+        self.closes, self.announced = _CLOSES_ATEM, False
+        self.streamed: dict[str, str] = {}
+        self._reset_param()
+
+    def _reset_param(self) -> None:
+        self.p_name: str | None = None
+        self.p_close = self.p_mode = self.p_held_close = self.p_first = ""
+        self.p_held_at = self.p_held_scan = -1
+        self.p_parts: list[str] = []
+        self.p_tlen = self.p_ws = 0
+
+    def _open_live(self, out: list, key: str, initial: str = "") -> None:
+        if not self.announced:
+            self.announced = True
+            out.append(("call_open", self.name))
+        out.append(("call_str_start", key))
+        if initial:
+            out.append(("call_str_chunk", initial))
+
+    def _feed_param(self, out: list, chunk: str) -> None:
+        if not chunk or self.p_mode == "skip":
+            return
+        self.p_parts.append(chunk)
+        if self.p_mode == "str":
+            out.append(("call_str_chunk", chunk))
+            return
+        body = chunk if self.p_first else chunk.lstrip()
+        if not body:
+            return
+        if not self.p_first:
+            self.p_first = body[0]
+            if self.p_mode == "maybe" and self.p_first in ("[", "{"):
+                self.p_mode = "skip"
+                return
+        r = body.rstrip()
+        self.p_tlen, self.p_ws = ((self.p_tlen, self.p_ws + len(body)) if not r
+                                  else (self.p_tlen + self.p_ws + len(r), len(body) - len(r)))
+        if self.p_tlen > 5:
+            self.p_mode = "str"
+            self._open_live(out, self.p_name, "".join(self.p_parts))
+
+    def _close_param(self, out: list, next_pos: int) -> None:
+        if self.p_mode == "str":
+            out.append(("call_str_end", None))
+            self.streamed[self.p_name] = "".join(self.p_parts)
+        self._reset_param()
+        self.pos = next_pos
+        self.phase = "between"
+
+    def _step_open(self, buf: str, limit: int) -> bool:
+        m, pm = _OPENS.search(buf, self.pos, limit), _P_OPEN.search(buf, self.pos, limit)
+        lt = -1 if m is not None else buf.rfind("<", self.pos, limit)
+        end = m.start() if m is not None else (lt if lt >= 0 else limit)
+        if ((pm is not None and (m is None or pm.start() < m.start())) or buf[self.pos:end].strip()
+                or (lt >= 0 and _hold_opener(buf[lt:limit]) < 0)):
+            self.phase = "done"
+            return False
+        if m is None:
+            self.pos = end
+            return False
+        self.open_pos, self.pos = m.start(), m.end()
+        self.name = next(g for g in m.groups() if g).strip()
+        self.closes = _CLOSES_ATEM if m.group(1) is not None else _CLOSES_FUNC
+        self.phase = "between"
+        return True
+
+    def _step_between(self, buf: str, limit: int, out: list, final: bool) -> bool:
+        pm, nm = _P_OPEN.search(buf, self.pos, limit), _OPENS.search(buf, self.pos, limit)
+        close_at, _ = _earliest(buf, self.closes, self.pos, limit)
+        stop = min((p for p in (close_at, nm.start() if nm else -1) if p >= 0), default=-1)
+        if stop >= 0 and (pm is None or stop < pm.start()):
+            self.phase = "done"
+            return False
+        if pm is None:
+            if not final:
+                self.pos = lt if (lt := buf.rfind("<", self.pos, limit)) >= 0 else limit
+            return False
+        self.pos = pm.end()
+        pname = next((g for g in pm.groups() if g), None)
+        if pname is None:
+            self.phase = "done"
+            return False
+        self.p_name, self.phase = pname, "param"
+        self.p_close = "</atem:parameter>" if pm.group(1) is not None else "</parameter>"
+        self.p_mode = self.dialect._param_mode(self.name, pname)
+        if self.p_mode == "str":
+            self._open_live(out, pname)
+        return True
+
+    def _step_param(self, buf: str, limit: int, out: list, final: bool) -> bool:
+        scan = max(self.pos, self.p_held_scan) if self.p_held_close else self.pos
+        close_at = buf.find(self.p_close, scan, limit)
+        if self.p_held_close:
+            lim = _P_LIMIT.search(buf, scan, limit)
+            if lim is not None and (final or lim.end() < limit or lim.group(0) not in ("<parameter", "<atem:parameter")):
+                if close_at < 0 or lim.start() < close_at:
+                    self._close_param(out, self.p_held_at)
+                    return True
+        if close_at < 0:
+            if final:
+                if self.p_held_close:
+                    self._close_param(out, limit)
+                return False
+            if self.p_held_close:
+                self.p_held_scan = max(self.pos, limit - _P_LIMIT_MAX)
+                return False
+            end = limit if (cut := _hold(buf, (self.p_close, EOM, EOT), self.pos, limit)) < 0 else cut
+            if end > self.pos:
+                self._feed_param(out, buf[self.pos:end])
+                self.pos = end
+            return False
+        lit = self.p_held_close
+        self.p_held_close = self.p_close
+        if lit or close_at > self.pos:
+            self._feed_param(out, lit + buf[self.pos:close_at])
+        self.pos = close_at + len(self.p_close)
+        self.p_held_at = self.p_held_scan = self.pos
+        return True
+
+    def advance(self, buf: str, limit: int, out: list, *, final: bool = False) -> None:
+        while self.phase != "done":
+            moved = (self._step_open(buf, limit) if self.phase == "find_open" else
+                     self._step_between(buf, limit, out, final) if self.phase == "between" else
+                     self._step_param(buf, limit, out, final))
+            if not moved:
+                return
 
 
 def _header_ok(b: str) -> bool:
@@ -450,13 +592,32 @@ def _header_ok(b: str) -> bool:
     return h == "" or "to=".startswith(h) or h.startswith("to=") or "assistant".startswith(h) or h.startswith("assistant")
 
 
+class _AliasTypes(dict):
+    def __init__(self, base, aliases):
+        super().__init__(base)
+        self._aliases = aliases
+
+    def __contains__(self, k):
+        return super().__contains__(k) or (isinstance(k, str) and super().__contains__(self._aliases.get(k, k)))
+
+    def __getitem__(self, k):
+        return super().__getitem__(k) if super().__contains__(k) else super().__getitem__(self._aliases.get(k, k))
+
+
 class MuseDialect:
     """Stateful: one per reply."""
 
-    def __init__(self, tools=None, *, parse_tools: bool = True):
+    def __init__(self, tools=None, *, parse_tools: bool = True, stream_args: bool = False, aliases=None):
         self.is_string = tools if callable(tools) else None
-        self.types = {} if callable(tools) else tool_types(tools)
+        base_types = {} if callable(tools) else tool_types(tools)
+        self._aliases = aliases
+        self.types = _AliasTypes(base_types, aliases) if aliases and base_types else base_types
+        self._non_str = ({fn["name"].strip(): {k for k, v in ((fn.get("parameters") or {}).get("properties") or {}).items()
+                                               if (ks := _declared_types(v)) and "string" not in ks}
+                          for t in (tools or ()) if isinstance(fn := (t.get("function") if isinstance(t, dict) and "function" in t else t), dict)
+                          and isinstance(fn.get("name"), str)} if not callable(tools) else {})
         self.parse_tools = parse_tools
+        self.stream_args = stream_args and parse_tools
         self.state = "lead"          # lead | reasoning | content | tool | end
         self.buf = ""
         self.recipient = ""
@@ -468,6 +629,7 @@ class MuseDialect:
         self._prev_char = "\n"
         self._pending_calls_close = False
         self._pending_ws = ""
+        self._tap: _ArgTap | None = None
 
     def _reset_content_state(self) -> None:
         self._in_fence = False
@@ -490,21 +652,21 @@ class MuseDialect:
     def in_reasoning(self) -> bool:
         return self.state == "reasoning"
 
-    def feed_events(self, text: str = "", final: bool = False, reason=None) -> list[tuple[str, str]]:
-        """Stream events: ('reasoning'|'content'|'literal'|'boundary', text).
+    def feed_events(self, text: str = "", final: bool = False, reason=None) -> list[tuple[str, object]]:
+        """Stream events: ('reasoning'|'content'|'literal'|'boundary'|'call_*', payload).
         'literal' blocks bypass frontend tool-call recovery; 'boundary' signals EOM/EOT."""
         self.buf += text
-        out: list[tuple[str, str]] = []
+        out: list[tuple[str, object]] = []
         while self._step(out, final=final):
             pass
         if final:
             self._flush(out)
-        return [(k, t) for k, t in out if t or k == "boundary"]
+        return [(k, t) for k, t in out if t or k in ("boundary", "call_abort", "call_str_end")]
 
-    def feed_channels(self, text: str = "", final: bool = False, reason=None) -> list[tuple[str, str]]:
+    def feed_channels(self, text: str = "", final: bool = False, reason=None) -> list[tuple[str, object]]:
         return [("content" if k == "literal" else k, t)
                 for k, t in self.feed_events(text, final=final, reason=reason)
-                if k != "boundary" and t]
+                if k != "boundary" and (t or k in ("call_abort", "call_str_end"))]
 
     # ------------------------------------------------------------------ the stream
     def _pass(self, out: list, kind: str, tags: tuple[str, ...]) -> bool:
@@ -652,29 +814,75 @@ class MuseDialect:
         self.state = "content"
         return True
 
+    def _param_mode(self, tool_name: str, pname: str) -> str:
+        name = tool_name.strip()
+        if self._aliases is not None:
+            name = self._aliases.get(name, name)
+        if self.is_string is not None:
+            return "str" if self.is_string(name, pname) else ("maybe" if pname != "arguments" else "skip")
+        schema = _lookup_tool_types(self.types, name)
+        if schema and (pname not in schema or pname in (self._non_str.get(name) or ())):
+            return "skip"
+        want = schema.get(pname) if schema else None
+        return ("str" if want == "string" else "maybe_str") if want in ("string", "nullable string") else (
+            "maybe" if (want is None and pname != "arguments") else "skip")
+
+    def _tap_advance(self, out: list, start: int, limit: int) -> None:
+        if self._tap is None:
+            self._tap = _ArgTap(self, start)
+        self._tap.advance(self.buf, limit, out, final=False)
+
+    def _finish_block(self, out: list, block: str) -> None:
+        tap, self._tap = self._tap, None
+        self._prev_char, self._at_line_start = ">", False
+        if tap is None or not tap.announced:
+            calls = calls_in(block, self._call_type_arg())
+            if calls:
+                out.append(("call_done", (calls, block, {})))
+            else:
+                self._emit_content(out, block, kind="literal")
+            return
+        tap.advance(block, len(block), out, final=True)
+        calls, first_ok = _scan_calls(block, self._call_type_arg(), target_pos=tap.open_pos)
+        if not first_ok or not calls:
+            out.append(("call_abort", "" if calls else block))
+            if calls:
+                out.append(("call_done", (calls, block, {})))
+            return
+        if tap.phase == "param" and tap.p_mode == "str":
+            tap._close_param(out, len(block))
+        out.append(("call_done", (calls, block, tap.streamed)))
+
     def _block_end(self, close: str, start: int = 0) -> int:
         """`close`'s first index at or after `start` that is not inside a parameter or `<arguments>` value."""
-        spans = [(a, b) for a, b, _, _, _ in _scan(self.buf)]
-        j = self.buf.find(close, start)
-        while j >= 0 and any(a <= j < b for a, b in spans):
-            j = self.buf.find(close, j + 1)
-        return j
+        return self._block_end_any(start, (close,))[0]
 
     def _block_end_any(self, open_len: int, closes: tuple[str, ...]) -> tuple[int, str | None]:
         """Earliest close tag in `closes` after `open_len` that is not inside a parameter value."""
+        cur = max(open_len, self._tap.close_from) if self._tap is not None else open_len
+        if not any(self.buf.find(c, cur) >= 0 for c in closes):
+            if self._tap is not None:
+                self._tap.close_from = max(cur, len(self.buf) - max(len(c) for c in closes) + 1)
+            return -1, None
         spans = [(a, b) for a, b, _, _, _ in _scan(self.buf)]
         best, which = -1, None
         for c in closes:
-            j = self.buf.find(c, open_len)
+            j = self.buf.find(c, cur)
             while j >= 0 and any(a <= j < b for a, b in spans):
                 j = self.buf.find(c, j + 1)
             if j >= 0 and (best < 0 or j < best):
                 best, which = j, c
+        if best < 0 and self._tap is not None:
+            self._tap.close_from = max(cur, len(self.buf) - max(len(c) for c in closes) + 1)
         return best, which
 
     def _boundary_out(self, out: list, upto: int, tag: str) -> None:
         """Release `buf[:upto]` at a channel boundary (an unclosed call block is literal text), then the boundary."""
-        if upto:
+        tap = self._tap
+        self._tap = None
+        if tap is not None and tap.announced:
+            out.append(("call_abort", self.buf[:upto]))
+        elif upto:
             self._emit_content(out, self.buf[:upto], kind="literal")
         self.buf = self.buf[upto + len(tag):]
         self.state = "lead" if tag == EOM else "end"
@@ -732,13 +940,18 @@ class MuseDialect:
             self.buf = self.buf[i:]
             return True
         j = self._block_end(CALLS_CLOSE, len(CALLS_OPEN))
-        if j < 0:
+        if j < 0 or (k >= 0 and tag == EOM and k < j):
             if k >= 0 and tag == EOM:                          # unclosed wrapper ended at channel boundary
                 self._boundary_out(out, k, tag)
                 return True
+            if self.stream_args:
+                self._tap_advance(out, len(CALLS_OPEN), k if tag is not None else len(self.buf))
             return False                                       # half-written: waits (through EOT too: finish() flushes it)
         body = self.buf[:j + len(CALLS_CLOSE)]
         self.buf = self.buf[j + len(CALLS_CLOSE):]
+        if self.stream_args:
+            self._finish_block(out, body)
+            return True
         calls = calls_in(body, self._call_type_arg())
         for c in calls:
             self._emit_content(out, c)
@@ -758,13 +971,10 @@ class MuseDialect:
         k, tag = _earliest(self.buf, (EOM, EOT))
         if j < 0 or (tag is not None and k < j):
             if tag is None:
+                if self.stream_args:
+                    self._tap_advance(out, 0, len(self.buf))
                 return False                                # a bare call runs to its close or channel's end
-            block = self.buf[:k]
-            self.buf = self.buf[k + len(tag):]
-            self.state = "lead" if tag == EOM else "end"
-            self._reset_content_state()
-            self._emit_content(out, block, kind="literal")  # incomplete invocation: bypass frontend recovery
-            out.append(("boundary", ""))
+            self._boundary_out(out, k, tag)
             return True
         end = j + len(close_tag)
         block = self.buf[:end]
@@ -772,6 +982,9 @@ class MuseDialect:
         if m.group(1) is None and close_tag == "</atem:invoke>":
             self._pending_calls_close = True
             self._pending_ws = ""
+        if self.stream_args:
+            self._finish_block(out, block)
+            return True
         calls = calls_in(block, self._call_type_arg())
         for c in calls:
             self._emit_content(out, c)
@@ -1017,13 +1230,20 @@ class MuseDialect:
         k, btag = _earliest(self.buf, (EOM, EOT))
         if k >= 0 and (j < 0 or k < j):
             if btag == EOT and j < 0:
+                if self.stream_args and tag == CALLS_OPEN:
+                    self._tap_advance(out, len(tag), k)
                 return False      # the turn ends mid-call: the text waits for finish(), never leaks its end token
             self._boundary_out(out, k, btag)
             return True
         if j < 0:
+            if self.stream_args and tag == CALLS_OPEN:
+                self._tap_advance(out, len(tag), len(self.buf))
             return False                                     # half-written: it waits for the rest
         block = self.buf[:j + len(close)]
         self.buf = self.buf[j + len(close):]
+        if self.stream_args:
+            self._finish_block(out, block)
+            return True
         calls = calls_in(block, self._call_type_arg())
         for c in calls:
             self._emit_content(out, c)
@@ -1032,6 +1252,8 @@ class MuseDialect:
         return True
 
     def _flush(self, out: list) -> None:
+        tap = self._tap
+        self._tap = None
         if self._pending_ws:
             self._emit_content(out, self._pending_ws)
             self._pending_ws = ""
@@ -1042,7 +1264,9 @@ class MuseDialect:
             return
         text = self.buf.replace(EOT, "").replace(EOM, "")    # the turn's and the channel's end tokens are never text
         self.buf = ""
-        if text:
+        if tap is not None and tap.announced:
+            out.append(("call_abort", text))
+        elif text:
             if self.state == "reasoning":
                 out.append(("reasoning", text))
             elif self._in_fence or self._in_inline_ticks or self._in_quote or self._in_blockquote:
