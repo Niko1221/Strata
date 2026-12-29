@@ -1451,7 +1451,12 @@ bool Verifier::init(const WeightTable &wt, const ModelGeometry &g,
     if (strata::kernels::qwen4_xe2_w3_kvpack_enabled(cs_) && g.n_qsa_layers() > 0 &&
         strata::kernels::rope_scaling().type == strata::kernels::RopeScalingType::None) {
         const auto& rs = strata::kernels::rope_scaling();
+#ifdef STRATA_Q4_LITE
+        const int64_t kv_cells = ss.qsa_states.empty() ? 0 : ss.qsa_states[ss.qsa_primary()].max_cells;
+        const int max_ctx = (int) std::max<int64_t>(262144LL, std::max<int64_t>((int64_t) rs.orig_ctx, kv_cells));
+#else
         const int max_ctx = (int) std::max<double>(262144.0, rs.orig_ctx);
+#endif
         strata::kernels::qwen4_xe2_w3_prewarm_kvpack((int) g.n_rot, rs.freq_base, max_ctx, cs_);
     }
     if (strata::kernels::qwen4_xe2_w3_l0_replay_enabled(cs_)) {

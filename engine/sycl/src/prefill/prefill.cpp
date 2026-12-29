@@ -4104,11 +4104,30 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
           std::exit(1);
         }
         };
+#if !defined(_WIN32) && defined(STRATA_Q4_LITE)
+        // F24 / #12321: Linux xe CCS driver resets long uninterrupted command batches (preempt_timeout_us /
+        // job_timeout_ms -> UR_RESULT_ERROR_DEVICE_LOST) during sustained Qwen4 prefill on Battlemage (e.g.
+        // Arc Pro B70). Drain the in-order queue every N layers (default 4 for T >= 1024; 0 disables) so each
+        // CCS submission completes well inside the kernel watchdog budget.
+        static const int xe_sync_layers_env = [] {
+            const char* v = std::getenv("STRATA_SYCL_XE_PREFILL_SYNC_LAYERS");
+            return (v != nullptr && v[0] != '\0') ? std::atoi(v) : -1;
+        }();
+        const int xe_sync_layers =
+            (xe_sync_layers_env >= 0)
+                ? xe_sync_layers_env
+                : ((T >= 1024 && strata::intel_gpu_gen(m.cs->get_device()) == strata::IntelGpuGen::Battlemage) ? 4 : 0);
+#endif
         for (int64_t l = LB; l < LE; ++l) {
             core::progress_beat();   // the serve watchdog: a prompt chunk of 8192 tokens is still moving
             workload_trace::ContextGuard layer_context(p0, T, l);
             workload_trace::Scope layer_trace("prefill.layer", cs, T);
             if (l > LB) pf_step("reading the prompt (batched, step sync): the experts and the rest of layer", l - 1);
+#if !defined(_WIN32) && defined(STRATA_Q4_LITE)
+            if (xe_sync_layers > 0 && l > LB && ((l - LB) % xe_sync_layers) == 0) {
+                m.cs->wait();
+            }
+#endif
             core::progress_at("reading the prompt (batched): layer", l, p0);   // #251: a stall names layer and chunk
             const core::LayerView v(*m.wt, l);
             if (l == std::max<int64_t>(LB, 1) && !ple_land()) return false;   // the PLE rows, read from layer 1 on
@@ -7642,6 +7661,13 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
             host_sync_ms += std::chrono::duration<double, std::milli>(toc2 - toc).count();
             host_chunk_ms += ms_since(toc2);
         }
+#if !defined(_WIN32) && defined(STRATA_Q4_LITE)
+        else if (xe_sync_layers > 0) {
+            // Drain chunk end when on_chunk/on_stage_chunk are unset so multi-chunk prompts never stack
+            // unbounded CCS ring work across chunks on Linux xe.
+            m.cs->wait();
+        }
+#endif
     }
     // Do not drain the successor here. This is the overlap: an intermediate
     // stage can return while later GPUs are still processing the previous chunk.
