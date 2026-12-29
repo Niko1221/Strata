@@ -2104,6 +2104,8 @@ void dot_iq1_m_q8_K_x4_avx2(int n, float out[4], const void* STRATA_RESTRICT w_b
     }
 }
 
+// Multi-token contract for all dot_*_mt_avx2 kernels:
+//   fills out[t][i] = dot(row r0 + i, acts[t]) * scale for t in [0, nt) and i in [0, r1 - r0).
 void dot_iq1_m_q8_K_mt_avx2(int n, const void* w_base, size_t row_bytes, const void* const* acts, int nt,
                             float* const* out, int r0, int r1, float scale) {
     assert(n % QK_K == 0);
@@ -2175,7 +2177,7 @@ const DotKernel kTable[] = {
     ENTRY_OPT(Q5_K, Q8_K, q5_K_q8_K),
     ENTRY_OPT(Q6_K, Q8_K, q6_K_q8_K),
     ENTRY_OPT(IQ1_S, Q8_K, iq1_s_q8_K),
-    ENTRY_OPT(IQ1_M, Q8_K, iq1_m_q8_K),
+    ENTRY(IQ1_M, Q8_K, iq1_m_q8_K),   // keep plain single-row kernel (iq1_m_q8_K_opt regresses 0.68x on Skylake-X AVX2; _mt_avx2 keeps +1.43x multi-row win)
     ENTRY_OPT(IQ2_XXS, Q8_K, iq2_xxs_q8_K),
     ENTRY_OPT(IQ2_XS, Q8_K, iq2_xs_q8_K),
     ENTRY(IQ2_S, Q8_K, iq2_s_q8_K),
@@ -2193,7 +2195,7 @@ const DotX4Kernel kX4Table[] = {
     ENTRY_X4(Q4_K, Q8_K, q4_K_q8_K),
     ENTRY_X4(Q6_K, Q8_K, q6_K_q8_K),
     ENTRY_X4(IQ1_S, Q8_K, iq1_s_q8_K),
-    ENTRY_X4(IQ1_M, Q8_K, iq1_m_q8_K),
+    // IQ1_M x4 omitted: per-call q4 prep regresses 0.78x on Skylake-X AVX2; multi-row callers use ENTRY_MT (+1.43x).
     ENTRY_X4(IQ2_XXS, Q8_K, iq2_xxs_q8_K),
     ENTRY_X4(IQ2_XS, Q8_K, iq2_xs_q8_K),
     ENTRY_X4(IQ3_XXS, Q8_K, iq3_xxs_q8_K),
