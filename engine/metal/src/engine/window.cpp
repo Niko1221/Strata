@@ -2629,7 +2629,22 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
             if (dn_e && !dq2) { dl = dn_o[0]; dr = dn_o[1]; ds_ = dn_o[2]; }
         }
         const bool mq6 = f16_enc_ && !stream_ && tg_.type == ref::Q6_K && td.type == ref::Q6_K && !had_gu(l) && !had_dn(l);
+#if defined(STRATA_Q4_LITE)
+        static const bool moe16_stream_en = [] {
+            const char* e = std::getenv("STRATA_METAL_MOE16_STREAM");
+            return e && std::atoi(e) != 0;
+        }();
+        const bool miq_gu_ok = (gl == 32 || gl == 16) && (gr == 1 || gr == 2) && gs == 4;
+        const bool miq_dn_ok = dq2 || (td.type == ref::IQ4_NL && (dl == 4 || dl == 8) && (dr == 1 || dr == 2) && ds_ == 4);
+        const bool miq = f16_enc_ && stream_ && moe16_stream_en && !had_gu(l) && !had_dn(l) &&
+                         (tg_.type == ref::IQ2_XXS || tg_.type == ref::IQ2_XS || tg_.type == ref::IQ2_S ||
+                          tg_.type == ref::IQ3_XXS || tg_.type == ref::IQ3_S) &&
+                         miq_gu_ok && miq_dn_ok;
+        const bool m16 = (f16_enc_ && !stream_ && tg_.type == ref::Q2_0 && dq2 && !had_gu(l) && !had_dn(l)) || mq6 || miq;
+#else
+        constexpr bool miq = false;
         const bool m16 = (f16_enc_ && !stream_ && tg_.type == ref::Q2_0 && dq2 && !had_gu(l) && !had_dn(l)) || mq6;
+#endif
         const bool kqp_dn_k = td.type == ref::Q2_K || td.type == ref::Q3_K || td.type == ref::Q4_K || td.type == ref::Q5_K || td.type == ref::Q6_K;
         static const bool kqp_hprep_en = [] {
             const char* e = std::getenv("STRATA_KQP_METAL_HPREP");
@@ -2738,13 +2753,13 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         mtl::Constants ac = stream_ ? mtl::Constants().b(20, true) : mtl::Constants();
         ac.b(23, ct);
         const std::string ak = std::string(stream_ ? "#arena" : "") + (ct ? "#ct" : "");
-        g.p = m16 ? P(lib_, gun, {}, gun) : P(lib_, gun, ac, gun + ak);
+        g.p = (m16 && !stream_) ? P(lib_, gun, {}, gun) : P(lib_, gun, ac, gun + ak);
         const bool hg = had_gu(l), hd = had_dn(l);
         if (hg) had_rows(ds, lib_, "d:", XF_.b, 0, XR_, 0, ntok, N, hsx_.handle ? &hsx_ : nullptr, false);
         g.args = {mtl::Arg::B(EW, ebase), hg ? mtl::Arg::B(XR_) : mtl::Arg::B(XF_.b, XF_.plane_bytes() * xkind(tg_.type)), mtl::Arg::B(h_),
                   mtl::Arg::B(plan_), mtl::Arg::V(a), mtl::Arg::B(XF_.b, XF_.plane_bytes() * 4)};
-        if (m16) {   // Q2_0: half plane x * 4^-(i % 4); Q6_K: raw half plane 0; h also as half
-            g.args[1] = mtl::Arg::B(XF_.b, XF_.x16_bytes() + (mq6 ? 0 : (size_t) 2 * MAXT * N));
+        if (m16) {   // Q2_0: half plane x * 4^-(i % 4); Q6_K / IQ2 / IQ3: raw half plane 0; h also as half
+            g.args[1] = mtl::Arg::B(XF_.b, XF_.x16_bytes() + ((mq6 || miq) ? 0 : (size_t) 2 * MAXT * N));
             g.args.push_back(mtl::Arg::B(h16_));
         }
         if (stream_)
@@ -2781,7 +2796,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
             push(ds, hp);
         }
         mtl::Dispatch dd;
-        dd.p = m16 ? P(lib_, dnn, {}, dnn) : P(lib_, dnn, ac, dnn + ak);
+        dd.p = (m16 && !stream_) ? P(lib_, dnn, {}, dnn) : P(lib_, dnn, ac, dnn + ak);
         dd.args = {mtl::Arg::B(EW, ebase), mtl::Arg::B(use_hprep ? hprep_ : h_), mtl::Arg::B(ye_),
                    mtl::Arg::B(plan_), mtl::Arg::V(a), mtl::Arg::B(use_hprep ? hs16_ : h_)};
         if (m16) dd.args = {mtl::Arg::B(EW, ebase), mtl::Arg::B(h16_), mtl::Arg::B(ye_), mtl::Arg::B(plan_), mtl::Arg::V(a)};
