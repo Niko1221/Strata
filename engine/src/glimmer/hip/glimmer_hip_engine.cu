@@ -1860,7 +1860,7 @@ struct GlimmerEngine::Impl {
                     w.paged_global_v[static_cast<size_t>(g)] = w.alloc<uint8_t>(pool_layer_bytes);
                 }
                 const std::string resolved_spill_dir = resolve_default_kv_spill_dir(
-                    opts.kv_spill_dir, host_ram.total_bytes, plan.global_kv_ssd_tier2_bytes);
+                    opts.kv_spill_dir, host_ram.total_physical_bytes, plan.global_kv_ssd_tier2_bytes);
                 tiered_kv.configure(
                     static_cast<uint64_t>(total_phys_pages) * bytes_per_page_all,
                     plan.global_kv_ram_tier1_bytes,
@@ -1869,7 +1869,7 @@ struct GlimmerEngine::Impl {
             } else {
                 if (d == 0) {
                     const std::string resolved_spill_dir = resolve_default_kv_spill_dir(
-                        opts.kv_spill_dir, host_ram.total_bytes, plan.global_kv_ssd_tier2_bytes);
+                        opts.kv_spill_dir, host_ram.total_physical_bytes, plan.global_kv_ssd_tier2_bytes);
                     tiered_kv.configure(
                         plan.global_kv_vram_bytes,
                         plan.global_kv_ram_tier1_bytes,

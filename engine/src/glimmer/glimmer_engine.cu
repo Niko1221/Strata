@@ -3203,7 +3203,7 @@ struct GlimmerEngine::Impl {
                     }
                 }
                 const std::string resolved_spill_dir = resolve_default_kv_spill_dir(
-                    opts.kv_spill_dir, host_ram.total_bytes, plan.global_kv_ssd_tier2_bytes);
+                    opts.kv_spill_dir, host_ram.total_physical_bytes, plan.global_kv_ssd_tier2_bytes);
                 tiered_kv.configure(
                     static_cast<uint64_t>(total_phys_pages) * static_cast<uint64_t>(res_global) * bytes_per_page_1layer,
                     static_cast<uint64_t>(total_phys_pages) * static_cast<uint64_t>(n_global_layers - res_global) * bytes_per_page_1layer,
@@ -3212,7 +3212,7 @@ struct GlimmerEngine::Impl {
             } else {
                 if (d == 0) {
                     const std::string resolved_spill_dir = resolve_default_kv_spill_dir(
-                        opts.kv_spill_dir, host_ram.total_bytes, plan.global_kv_ssd_tier2_bytes);
+                        opts.kv_spill_dir, host_ram.total_physical_bytes, plan.global_kv_ssd_tier2_bytes);
                     tiered_kv.configure(
                         plan.global_kv_vram_bytes,
                         plan.global_kv_ram_tier1_bytes,
