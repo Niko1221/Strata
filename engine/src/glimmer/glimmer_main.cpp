@@ -31,9 +31,6 @@ namespace {
 
 using namespace strata::glimmer;
 
-#ifndef GLIMMER_VERSION
-#define GLIMMER_VERSION "0.1.90"
-#endif
 static constexpr const char* kStrataGlimmerVersion = GLIMMER_VERSION;
 
 static SampleOptions to_sample_options(const WireSampleOptions& w) noexcept {
@@ -59,9 +56,16 @@ public:
         std::thread([lines] { lines->read(); }).detach();
         return lines;
     }
-    bool next(std::string& out) {
+    bool next(std::string& out, int idle_s, const std::function<bool()>& idle) {
         std::unique_lock<std::mutex> lk(m_);
-        cv_.wait(lk, [this] { return !q_.empty() || eof_ || quit_seen_; });
+        auto ready = [this] { return !q_.empty() || eof_ || quit_seen_; };
+        while (idle_s > 0 && idle && !cv_.wait_for(lk, std::chrono::seconds(idle_s), ready)) {
+            lk.unlock();
+            const bool more = idle();
+            lk.lock();
+            if (!more) break;
+        }
+        cv_.wait(lk, ready);
         if (q_.empty()) return false;
         out = std::move(q_.front());
         q_.pop_front();
@@ -344,7 +348,7 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
     std::vector<ServeBatchSlot> slots(static_cast<size_t>(n_slots));
 
     std::printf("INFO engine=%s arch=muse-glimmer backend=cuda gpus=%d vocab=%d batch_slots=%d "
-                "kv_global=%s kv_swa=%s mtp=%d images=%d prefix_cache=1\n",
+                "kv_global=%s kv_swa=%s mtp=%d images=%d prefix_cache=1 conversation_cache_mib=%d conversation_cache_slots=%d\n",
                 kStrataGlimmerVersion,
                 gpus,
                 cfg.vocab_size,
@@ -352,7 +356,8 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                 ri.global_kv_name.empty() ? "auto" : ri.global_kv_name.c_str(),
                 ri.swa_kv_name.empty() ? "auto" : ri.swa_kv_name.c_str(),
                 ri.dflash_loaded ? 1 : 0,
-                engine.has_mmproj() ? 1 : 0);
+                engine.has_mmproj() ? 1 : 0,
+                ri.conversation_cache_mib, ri.conversation_cache_slots);
     std::printf("READY %d stop\n", capacity);
     std::fflush(stdout);
 
@@ -412,7 +417,7 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                 continue;
             }
         } else {
-            if (!in->next(line)) return 0;
+            if (!in->next(line, ri.spill_idle_s, ri.spill_idle)) return 0;
         }
 
         if (line.empty()) continue;
@@ -1532,6 +1537,7 @@ void print_usage() {
               << "                 [--draft-k 4|7|8|15] [--prefill-fp8 auto|0|1]\n"
               << "                 [--vision-mode auto|cpu|gpu] [--mmproj-ram 0|1]\n"
               << "                 [--kv-spill-dir DIR] [--fast-exp2] [--no-tc16]\n"
+              << "                 " << GlimmerEngineOptions::cache_usage << "\n"
               << "                 [--profile-ops] [--profile]\n"
               << "                 [--ids CSV_OR_FILE] [--max-tokens N] [--temp T]\n"
               << "                 [--jobs JOBS.jsonl --jobs-out DIR]\n"
@@ -1560,6 +1566,7 @@ int main(int argc, char** argv) {
         }
 
         GlimmerEngineOptions opts;
+        bool ram_given = false;
         int max_tokens = 128;
         std::string ids_arg;
         SampleOptions cli_opts;
@@ -1598,6 +1605,11 @@ int main(int argc, char** argv) {
                 }
             } else if (a == "--kv-spill-dir" && i + 1 < argc) {
                 opts.kv_spill_dir = argv[++i];
+            } else if (a == "--conversation-spill-persist") {
+                opts.conversation_spill_persist = true;
+            } else if (i + 1 < argc && opts.parse_cache_option(a, argv[i + 1])) {
+                if (a == "--conversation-cache-mib") ram_given = true;
+                ++i;
             } else if (a == "--gpus" && i + 1 < argc) {
                 opts.gpus = std::stoi(argv[++i]);
             } else if ((a == "--capacity" || a == "--ctx" || a == "--max-context") && i + 1 < argc) {
@@ -1753,7 +1765,14 @@ int main(int argc, char** argv) {
             }
         }
 
+        opts.resolve_spill_dir(opts.target_gguf);
+        if (serve_line_proto && opts.use_spill() && !ram_given) opts.conversation_cache_mib = -1;
+        opts.validate_cache_options();
         GlimmerEngine engine(opts);
+        if (opts.conversation_cache_mib > 0 && engine.runtime_info().conversation_cache_mib == 0) {
+            std::cerr << "[glimmer] --conversation-cache-mib is not used: it needs the CUDA engine on one card, "
+                         "without --elastic and with --parallel 1\n";
+        }
         for (int d = 0; d < opts.gpus; ++d) {
             std::fprintf(stderr, "rank %d device bytes %zu (%.2f GiB)\n",
                          d, engine.device_bytes(d), engine.device_bytes(d) / (1024.0 * 1024.0 * 1024.0));
