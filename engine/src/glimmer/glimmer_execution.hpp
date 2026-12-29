@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strata/execution/engine_builder.hpp"
+#include <algorithm>
 
 namespace strata::glimmer {
 
