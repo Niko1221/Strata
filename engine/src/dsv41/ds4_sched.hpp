@@ -262,14 +262,13 @@ struct RunawayDetector {
     static constexpr int kWays = 4;
     static constexpr int kEntries = kSets * kWays;   // 128 entries
     static constexpr int kBloomWords = 32;           // 2048 bits (256 B) for short-prompt fallback
-    static constexpr uint16_t kCheckedMask = 0x8000u;
-    static constexpr uint16_t kCountMask = 0x7FFFu;
+    static constexpr uint32_t kCheckedMask = 0x80000000u;
+    static constexpr uint32_t kCountMask = 0x7FFFFFFFu;
 
     struct Entry {
         uint32_t tag_lo = 0;
         uint32_t tag_hi = 0;
-        uint16_t count_flags = 0;   // bit 15: exact prompt_cnt checked; bits 0..14: output count
-        uint16_t prompt_cnt = 0;    // cached prompt multiplicity for this 16-gram
+        uint32_t count_flags = 0;   // output count until checked, then matches remaining until trigger
     };
 
     std::array<Entry, kEntries> table{};
@@ -331,7 +330,7 @@ struct RunawayDetector {
                ((prompt_bloom[b2 >> 6] >> (b2 & 63u)) & 1ULL) != 0ULL;
     }
 
-    static uint16_t count_exact_in_prompt(const int32_t (&win)[kWin],
+    static uint32_t count_exact_in_prompt(const int32_t (&win)[kWin],
                                           const int32_t* prompt_ids,
                                           size_t prompt_len) {
         if (prompt_ids == nullptr || prompt_len < static_cast<size_t>(kWin)) return 0;
@@ -345,10 +344,10 @@ struct RunawayDetector {
             }
             if (std::memcmp(prompt_ids + i, win, sizeof(win)) == 0) {
                 ++hits;
-                if (hits >= 65535u) return 65535u;
+                if (hits == kCountMask) return kCountMask;
             }
         }
-        return static_cast<uint16_t>(hits);
+        return hits;
     }
 
     void reset() {
@@ -400,12 +399,12 @@ struct RunawayDetector {
         int hit = -1;
         int empty_way = -1;
         int min_way = 0;
-        uint16_t min_cnt = 0xFFFFu;
+        uint32_t min_cnt = UINT32_MAX;
         const uint8_t start_w = static_cast<uint8_t>(rr[set_idx] & (kWays - 1));
         for (int k = 0; k < kWays; ++k) {
             const int w = (start_w + k) & (kWays - 1);
             const Entry& e = table[base + static_cast<size_t>(w)];
-            const uint16_t c = static_cast<uint16_t>(e.count_flags & kCountMask);
+            const uint32_t c = (e.count_flags & kCheckedMask) ? max_reps : e.count_flags;
             if (c == 0) {
                 if (empty_way < 0) empty_way = w;
                 continue;
@@ -428,36 +427,30 @@ struct RunawayDetector {
             e.tag_lo = tlo;
             e.tag_hi = thi;
             e.count_flags = 1u;
-            e.prompt_cnt = 0u;
             return false;
         }
 
         Entry& e = table[base + static_cast<size_t>(idx_w)];
-        uint16_t c = static_cast<uint16_t>(e.count_flags & kCountMask);
-        if (c < kCountMask) ++c;
-        e.count_flags = static_cast<uint16_t>((e.count_flags & kCheckedMask) | c);
+        if (e.count_flags & kCheckedMask) {
+            // One more output occurrence uses one remaining prompt exemption.
+            if (--e.count_flags != kCheckedMask) return false;
+        } else {
+            if (e.count_flags < kCountMask) ++e.count_flags;
+            if (e.count_flags < max_reps) return false;
 
-        if (c < max_reps) return false;
-
-        // Threshold reached: apply prompt-copy exemption (exact scan once per window when
-        // prompt_ids is available; fallback to short-prompt bloom otherwise).
-        if (prompt_ids != nullptr && prompt_len >= static_cast<size_t>(kWin)) {
-            if ((e.count_flags & kCheckedMask) == 0) {
+            // Apply the exact prompt exemption once and count down the remaining matches.
+            if (prompt_ids != nullptr && prompt_len >= static_cast<size_t>(kWin)) {
                 int32_t win[kWin];
                 extract_window(win);
-                e.prompt_cnt = count_exact_in_prompt(win, prompt_ids, prompt_len);
-                e.count_flags = static_cast<uint16_t>(e.count_flags | kCheckedMask);
+                const uint32_t prompt_count = count_exact_in_prompt(win, prompt_ids, prompt_len);
+                const uint32_t excess = e.count_flags - max_reps;
+                if (prompt_count > excess) {
+                    e.count_flags = kCheckedMask | (prompt_count - excess);
+                    return false;
+                }
+            } else if (bloom_active && bloom_contains(h)) {
+                return false;
             }
-            const uint32_t excess = (c > e.prompt_cnt) ? static_cast<uint32_t>(c - e.prompt_cnt) : 0u;
-            if (excess >= static_cast<uint32_t>(max_reps)) {
-                triggered = 1;
-                return true;
-            }
-            return false;
-        }
-
-        if (bloom_active && bloom_contains(h)) {
-            return false;
         }
         triggered = 1;
         return true;
