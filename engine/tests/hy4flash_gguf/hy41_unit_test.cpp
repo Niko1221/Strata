@@ -198,20 +198,10 @@ int main(int argc, char** argv) {
         ExecutionRequest req{};
         req.backend = Backend::cuda;
         const auto plan = [&] { return strata::hy4_flash::serve_execution(state, req); };
-        check(plan().decode_rows == 1, "one active serial session");
-        req.sequences = 2;
-        check(!plan(), "conversation snapshots are not parallel sessions");
-        req.sequences = 1;
-        req.required.vision = VisionMode::exclusive;
-        check(!plan(), "missing image shard");
-        state.vision_shard = "vision";
-        check(bool(plan()), "exclusive image turn");
-        req.required.vision = VisionMode::disabled;
         req.drafter = DrafterKind::dfly2;
         req.draft_tokens = 1;
         state.enable_suffix = true;
-        check(!plan(), "warmup dropped the explicit drafter even though suffix is enabled");
-        strata::hy4_flash::DflyRuntime runtime{};
+        strata::hy4_flash::DflyRuntime runtime;
         state.dfly = &runtime;
         check(!plan(), "suffix cannot replace dfly");
         const std::string file = "draft";
@@ -219,11 +209,6 @@ int main(int argc, char** argv) {
         check(bool(plan()), "dfly selected after warmup");
         req.draft_tokens = state.dfly_k_max + 1;
         check(!plan(), "requested window exceeds the loaded draft limit");
-        req.draft_tokens = 1;
-        state.dfly = nullptr;
-        state.dfly_model = nullptr;
-        req.drafter = DrafterKind::mtp;
-        check(!plan(), "MTP requires a loaded sidecar");
     }
 
     struct Case { int type; int elems; std::size_t bytes; const char* name; };

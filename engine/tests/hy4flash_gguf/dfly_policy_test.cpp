@@ -1,5 +1,6 @@
 // tests/hy4flash_gguf/dfly_policy_test.cpp - the confidence-gated Dfly window, host only (no device, no model).
 #include "strata/hy4flash_gguf/dfly_policy.hpp"
+#include "strata/hy4flash_gguf/serve_execution.hpp"
 #include "strata/hy4flash_gguf/suffix_drafter.hpp"
 
 #include <cmath>
@@ -21,6 +22,28 @@ void check(bool ok, const char* what) {
 
 int main() {
     using namespace strata::hy4_flash;
+
+    {
+        ServeState state{};
+        strata::execution::ExecutionRequest req{};
+        req.backend = strata::execution::Backend::cuda;
+        const auto plan = [&] { return serve_execution(state, req); };
+        check(plan().decode_rows == 1, "one active serial session");
+        req.sequences = 2;
+        check(!plan(), "conversation snapshots are not parallel sessions");
+        req.sequences = 1;
+        req.required.vision = strata::execution::VisionMode::exclusive;
+        check(!plan(), "missing image shard");
+        state.vision_shard = "vision";
+        check(bool(plan()), "exclusive image turn");
+        req.required.vision = strata::execution::VisionMode::disabled;
+        req.drafter = strata::execution::DrafterKind::dfly2;
+        req.draft_tokens = 1;
+        state.enable_suffix = true;
+        check(!plan(), "warmup dropped the explicit drafter even though suffix is enabled");
+        req.drafter = strata::execution::DrafterKind::mtp;
+        check(!plan(), "MTP requires a loaded sidecar");
+    }
 
     // --draft-window's names.
     {
