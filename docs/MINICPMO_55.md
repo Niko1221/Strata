@@ -109,10 +109,14 @@ python3 terminal/tools/minicpmo.py --engine "$exe" --model "$model" \
 ```
 
 The draft uses the last 8,192 positions, the target embedding and five layers of target features.
-Only proposals use compressed projections and vocabulary screening. Every emitted token must
+It uses a low-bit copy of the output head to shortlist vocabulary entries, then rescores
+them with the target head and the draft's transition scores. The target verifier always
+scores the full vocabulary with the original GGUF weights. Every emitted token must
 match the target's greedy choice at its position. On a mismatch the engine discards the
 unaccepted rows and returns the target's choice. `--spec` accepts 2 through 8, counting the
 anchor. The default with DSpark is 6. The engine can use fewer rows when confidence is low.
+Both `--chunk` and `--ctx` must be at least 8 with DSpark. When a recent suffix repeats,
+the engine can propose a continuation from the same request and verify it in the same way.
 
 Audio requests use the target alone, even when an image is included. The next text or image
 request can use DSpark again. Without `--dspark` no draft file or draft memory is needed.
@@ -162,14 +166,18 @@ print(response.json()["choices"][0]["message"]["content"])
 ```
 
 The server takes inline data only. It accepts `stream: true` for text output. Run one greedy request at a
-time. Each request starts with fresh model state. There is no draft model, prompt cache, speech synthesis,
-video or full-duplex conversation in this target.
+time. Each request starts with fresh model state. This target has no cross-request prompt cache,
+speech synthesis, video or full-duplex conversation.
 
 ## Context and memory
 
 All 10,240 routed experts stay on the GPU. The default `--ctx 8192` includes both input and generated
 tokens. Use `--ctx 33792` for 32,768 input tokens and up to 1,024 output tokens. Encoded media rows
-also count toward the context. The tested range ends at 32K input.
+also count toward the context. The performance tests cover up to 32K input.
+
+With `--ctx 33792` and `--chunk 32768`, the text engine allocates 27,970 MiB on the
+B70. DSpark adds 850 MiB. Allow space for the runtime, scratch buffers and any media encoders.
+If the model does not fit, reduce the chunk size or load only the encoders you need.
 
 `--chunk 4096` is the default. With TLA the engine can group up to 32,768 input rows for the experts and
 keeps dense projections and recurrent state updates in 1,024-row panels. A final partial panel

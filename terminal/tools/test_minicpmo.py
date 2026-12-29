@@ -11,6 +11,7 @@ import unittest
 from unittest import mock
 import wave
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 try:
@@ -182,6 +183,21 @@ class SpeculationConfigTests(unittest.TestCase):
             data = json.loads((config / "minicpmo.json").read_text(encoding="utf-8"))
             self.assertEqual(data["args"][-4:], ["--dspark", str(companion.resolve()), "--spec", "4"])
             run.assert_called_once_with([data["exe"], *data["args"], "--check"], check=True)
+
+    def test_server_preserves_minicpmo_draft_and_media(self):
+        from serve import server
+
+        args = ["--model", "model.gguf", "--dspark", "model.safetensors", "--spec", "6",
+                "--vision", "vision.gguf", "--audio", "audio.gguf"]
+        cfg = {"arch": "minicpmo55", "backend": "sycl", "exe": "strata-minicpmo", "args": list(args)}
+        server._autocorrect_shape_config(cfg)
+        self.assertEqual(cfg["arch"], "minicpmo55")
+        self.assertEqual(server.engine_args(cfg, announce=False), args)
+
+        # Keep automatic detection for generic configs with the same flag.
+        generic = {"exe": "strata", "args": args[:4]}
+        server._autocorrect_shape_config(generic)
+        self.assertEqual(generic["arch"], server.inkling_kind.ARCH)
 
     def test_window_requires_a_companion(self):
         import minicpmo

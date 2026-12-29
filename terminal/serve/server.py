@@ -12845,6 +12845,10 @@ def _autocorrect_shape_config(cfg: dict) -> None:
     shape-engine `.strata`/`.gguf` file while `arch` / `exe` were left as the generic `strata-engine`."""
     if not isinstance(cfg, dict):
         return
+    # MiniCPM-o also accepts --dspark. Its explicit configuration must
+    # keep both its own draft and the optional image and audio encoders.
+    if cfg.get("arch") == "minicpmo55":
+        return
     if not cfg.get("arch") and muse_kind.is_muse(cfg):
         cfg["arch"] = muse_kind.ARCH
     if not cfg.get("arch") and dsv41_kind.is_dsv41(cfg):
