@@ -1552,6 +1552,10 @@ static bool launch_dsa_indexer_topk_filtered_impl(
 #endif
 }
 
+#if defined(STRATA_USE_HIP)
+#include "ncx_hip_dsa_wmma.cuh"
+#endif
+
 static bool launch_dsa_indexer_scores_fast_impl(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
                                                 const __nv_bfloat16* idx_k_cache, float* scores,
                                                 int pos_start, int T, int idx_heads, int idx_dim, int sm_ver, cudaStream_t st) {
@@ -1576,6 +1580,20 @@ static bool launch_dsa_indexer_scores_fast_impl(const __nv_bfloat16* q_idx, cons
     }
 #else
     (void)sm_ver;
+    static const int dsa_wmma = std::getenv("NCX_DSA_WMMA") ? std::atoi(std::getenv("NCX_DSA_WMMA")) : 1;
+    if (dsa_wmma != 0 && dsa_hip_arch_gen() == 12 && idx_dim == 128 && idx_heads <= 8) {
+        const int max_kv = pos_start + T;
+        const float w_scale = 1.0f / sqrtf((float)(idx_dim * idx_heads));
+        if (T >= 32) {
+            dim3 grid((T + 63) / 64, (max_kv + 63) / 64);
+            k_dsa_indexer_scores_gfx12<<<grid, 128, 0, st>>>(q_idx, w_idx, idx_k_cache, scores, pos_start, T, max_kv, idx_heads, w_scale);
+            return true;
+        } else if (T >= 1 && idx_heads == 8) {
+            dim3 grid((max_kv + 127) / 128, (T + 1) / 2);
+            k_dsa_indexer_scores_smallt_gfx12<<<grid, 128, 0, st>>>(q_idx, w_idx, idx_k_cache, scores, pos_start, T, max_kv, w_scale);
+            return true;
+        }
+    }
     if (dsa_hip_arch_gen() >= 11 && T >= 16 && idx_dim == 128 && idx_heads <= 8) {
         const int max_kv = pos_start + T;
         const float w_scale = 1.0f / sqrtf((float)(idx_dim * idx_heads));
@@ -1607,6 +1625,16 @@ static bool launch_mqa_prefill_whole_row_impl(const __nv_bfloat16* q, const __nv
     }
 #else
     (void)sm_ver;
+    static const int dsa_wmma = std::getenv("NCX_DSA_WMMA") ? std::atoi(std::getenv("NCX_DSA_WMMA")) : 1;
+    if (dsa_wmma != 0 && dsa_hip_arch_gen() == 12) {
+        if (sparse_idx != nullptr) {
+            k_mqa_prefill_tc_w4_gfx12<true><<<T, 128, 0, st>>>(q, k_cache, v_cache, sparse_idx, topk, out, pos_start, n_heads, T);
+            return true;
+        } else {
+            k_mqa_prefill_tc_w4_gfx12<false><<<T, 128, 0, st>>>(q, k_cache, v_cache, nullptr, 0, out, pos_start, n_heads, T);
+            return true;
+        }
+    }
     static const bool mqa_wmma = !std::getenv("NCX_MQA_WMMA") || std::atoi(std::getenv("NCX_MQA_WMMA")) != 0;
     if (mqa_wmma && dsa_hip_arch_gen() >= 11) {
         if (sparse_idx != nullptr) {
