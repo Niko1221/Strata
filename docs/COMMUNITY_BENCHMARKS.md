@@ -20,6 +20,8 @@ and their limits. Report what you actually measured and label estimates separate
 
 ## Community reports
 
+- [2026-12-29: AMD Radeon RX 6800 XT 16 GB (gfx1030), Ryzen 7 9700X, 60 GiB RAM, Linux (NixOS)](bench-results/2026-12-29-community-rx-6800xt-qwen4-35b-a3b-balanced/README.md):
+  source build of v0.2.45 (`233fe3b3d`, engine 0.1.97, HIP `q4_lite`), `Qwen4-35B-A3B` Balanced native pack at 131,072-token context through `tools/strata_bench.py --long` against the tuned daily server (`--prefill 8192`, `--kv k8v4`, in-place Q8 packing: 4,281 expert slots, 32,768 KV cells resident): 4K/16K/32K fresh prefill 1,594/1,700/1,708 tok/s, agent decode 80.9 tok/s, agent cache hit 69.5 %; two chat requests failed (a verify copy-stream error and a 301 s silence with engine restart), disclosed in the report.
 - [2026-12-06: AMD Radeon RX 7900 XTX 24 GB (gfx1100), Windows 11, 32 GB RAM](bench-results/2026-12-06-community-rx-7900-xtx-32gb-ram-qwen4-ud-q4-k-xl/README.md):
   official Strata desktop `0.2.28` (`strata-q4-lite` `0.1.75.1`, `windows-x86_64-hip-rdna3`), `Qwen4-35B-A3B` `UD-Q4_K_XL` (reported in #8330 by `@icocoon`; `--ram-keep-gib 4` restores the full lend region on 32 GB RAM).
 - [2026-12-06: NVIDIA RTX 5070 12 GB, Ryzen 7 9700X, 126 GB RAM, Windows 11](bench-results/2026-12-06-community-rtx-5070-12gb-qwen4-ultra-loop/README.md):
