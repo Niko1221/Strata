@@ -197,6 +197,28 @@ __global__ void k_bf16_to_f32(const bf16* __restrict__ a, float* __restrict__ b,
 
 inline unsigned grid_for(size_t cnt) { return (unsigned)std::min<size_t>((cnt + 255) / 256, 65535 * 4); }
 
+// Issue #12046: Windows WDDM (and WSL2) enforce a 2s TDR timeout on long un-yielded GPU command queues;
+// syncing after each of the 30 Pixtral vision layers yields cleanly (~10-50 ms/layer) with zero overhead on native Linux.
+bool ncxv_need_layer_sync() {
+#if defined(_WIN32)
+    return true;
+#elif defined(__linux__)
+    static const bool is_wsl = []() {
+        FILE* f = std::fopen("/proc/version", "rb");
+        if (!f) return false;
+        char buf[512] = {};
+        const size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
+        std::fclose(f);
+        buf[n] = '\0';
+        return std::strstr(buf, "Microsoft") != nullptr || std::strstr(buf, "microsoft") != nullptr ||
+               std::strstr(buf, "WSL") != nullptr;
+    }();
+    return is_wsl;
+#else
+    return false;
+#endif
+}
+
 double now_ms() {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
@@ -497,6 +519,7 @@ struct GpuVision {
         const float scale = 1.0f / std::sqrt(128.0f), one = 1.f, zero = 0.f;
         const unsigned g_nd = grid_for((size_t)n * D), g_nf = grid_for((size_t)n * FF);
         const cudaDataType_t dt = DT<T>::v;
+        const bool layer_sync = ncxv_need_layer_sync();
         for (const Layer& L : layers) {
             if (cancel_fn && cancel_fn()) {
                 (void)cudaStreamSynchronize(st);
@@ -528,6 +551,7 @@ struct GpuVision {
             k_swiglu<T><<<g_nf, 256, 0, st>>>(a, b, (size_t)n * FF);
             if (!qlinear<T>(L.w2, a, n, q, err)) return false;
             k_add<T><<<g_nd, 256, 0, st>>>(hid, q, (size_t)n * D);
+            if (layer_sync) VCK(cudaStreamSynchronize(st));
         }
         VCK(cudaGetLastError());
         VCK(cudaStreamSynchronize(st));
@@ -567,6 +591,9 @@ void GpuVision::ncxv_f32_to_bf16(const float* a, bf16* b, size_t cnt) { k_f32_to
 // ------------------------------------------------------------------------------------------------
 struct NcxVisionImpl {
     bool gpu = false;
+    bool ondemand_gpu = false;
+    bool warm_keep = false;
+    size_t est_weight_bytes = 0;
     std::string pack_path;
     std::unique_ptr<GpuVision> g;
     std::unique_ptr<ncxv::CpuVision> c;
@@ -574,6 +601,94 @@ struct NcxVisionImpl {
 
 NcxVision::NcxVision() {}
 NcxVision::~NcxVision() {}
+
+bool NcxVision::prepare_ondemand(const std::string& vision_pack, bool allow_gpu, std::string& err) {
+    err.clear();
+    impl.reset(new NcxVisionImpl());
+    impl->pack_path = vision_pack;
+    ncx::Pack pk;
+    if (!pk.open(vision_pack, err)) {
+        impl.reset();
+        return false;
+    }
+    if (!pk.find("vision_encoder.patch_conv.weight")) {
+        err = "not a Vision pack (no vision_encoder.patch_conv.weight): " + vision_pack;
+        impl.reset();
+        return false;
+    }
+    size_t wb = 0;
+    for (const auto& t : pk.tensors) wb += (size_t)((t.bytes + 255u) & ~uint64_t{255});
+    // Include GpuVision decode scratch (~48 MiB for 6144x2048 f32) + cuBLAS workspace headroom.
+    impl->est_weight_bytes = wb + (64ull << 20);
+    impl->gpu = allow_gpu;
+    impl->ondemand_gpu = allow_gpu;
+    impl->warm_keep = false;
+    return true;
+}
+
+bool NcxVision::ensure_gpu_loaded(std::string& err) {
+    err.clear();
+    if (!impl || impl->pack_path.empty()) {
+        err = "vision encoder not prepared";
+        return false;
+    }
+    if (impl->g) return true;
+    ncx::Pack pk;
+    if (!pk.open(impl->pack_path, err)) return false;
+    auto g = std::make_unique<GpuVision>();
+    g->dev = cuda_device;
+    g->fp32 = fp32_activations;
+    g->tf32 = allow_tf32;
+    if (!g->load(pk, err)) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    impl->est_weight_bytes = g->weight_bytes;
+    impl->g = std::move(g);
+    impl->gpu = true;
+    return true;
+}
+
+void NcxVision::unload_gpu() {
+    if (impl && impl->g) {
+        impl->g.reset();
+        (void)cudaGetLastError();
+    }
+}
+
+bool NcxVision::encode_cpu_fallback(const float* chw, int h, int w, std::vector<uint16_t>& out, int& grid_h, int& grid_w,
+                                    std::string& err, const std::function<bool()>& cancel_fn) {
+    err.clear();
+    if (!impl || impl->pack_path.empty()) {
+        err = "vision encoder not prepared";
+        return false;
+    }
+    if (h <= 0 || w <= 0 || h % 28 || w % 28) {
+        err = "image size must be a positive multiple of 28 (got " + std::to_string(h) + "x" + std::to_string(w) + ")";
+        return false;
+    }
+    grid_h = h / 28, grid_w = w / 28;
+    if (!impl->c) {
+        ncx::Pack pk;
+        if (!pk.open(impl->pack_path, err)) return false;
+        auto cpu = std::make_unique<ncxv::CpuVision>();
+        cpu->threads = threads;
+        cpu->cap_70_default = true;
+        cpu->round_bf16 = !fp32_activations;
+        if (!cpu->load(pk, err)) return false;
+        impl->c = std::move(cpu);
+    }
+    return impl->c->encode(chw, h, w, out, last_ms, err, cancel_fn);
+}
+
+bool NcxVision::is_ondemand_gpu() const { return impl && impl->ondemand_gpu; }
+bool NcxVision::is_warm_keep() const { return impl && impl->warm_keep; }
+void NcxVision::set_warm_keep(bool w) { if (impl) impl->warm_keep = w; }
+size_t NcxVision::estimated_weight_bytes() const {
+    if (!impl) return 0;
+    if (impl->g) return impl->g->weight_bytes;
+    return impl->est_weight_bytes;
+}
 
 bool NcxVision::load(const std::string& vision_pack, bool use_gpu, std::string& err) {
     err.clear();
@@ -586,6 +701,8 @@ bool NcxVision::load(const std::string& vision_pack, bool use_gpu, std::string& 
         return false;
     }
     impl->gpu = use_gpu;
+    impl->ondemand_gpu = false;
+    impl->warm_keep = use_gpu;
     if (use_gpu) {
         impl->g.reset(new GpuVision());
         impl->g->dev = cuda_device;
@@ -596,9 +713,11 @@ bool NcxVision::load(const std::string& vision_pack, bool use_gpu, std::string& 
             impl.reset();
             return false;
         }
+        impl->est_weight_bytes = impl->g->weight_bytes;
     } else {
         impl->c.reset(new ncxv::CpuVision());
         impl->c->threads = threads;
+        impl->c->cap_70_default = true;
         impl->c->round_bf16 = !fp32_activations;
         if (!impl->c->load(pk, err)) {
             impl.reset();
@@ -625,50 +744,52 @@ bool NcxVision::encode(const float* chw, int h, int w, std::vector<uint16_t>& ou
     }
     grid_h = h / 28, grid_w = w / 28;
     if (!impl->gpu) {
+        if (!impl->c) return encode_cpu_fallback(chw, h, w, out, grid_h, grid_w, err, cancel_fn);
         return impl->c->encode(chw, h, w, out, last_ms, err, cancel_fn);
+    }
+    if (!impl->g) {
+        if (!ensure_gpu_loaded(err)) {
+            (void)cudaGetLastError();
+            const bool no_cpu_fb = std::getenv("NCX_VISION_NO_CPU_FALLBACK") && std::atoi(std::getenv("NCX_VISION_NO_CPU_FALLBACK")) != 0;
+            if (!no_cpu_fb && err.find("out of memory") != std::string::npos) {
+                std::fprintf(stderr, "[ncx] GPU vision weight load OOM (%s); falling back to CPU vision (70%% cap) for %dx%d\n", err.c_str(), w, h);
+                std::string cerr;
+                if (encode_cpu_fallback(chw, h, w, out, grid_h, grid_w, cerr, cancel_fn)) { err.clear(); return true; }
+                err = cerr;
+            }
+            return false;
+        }
     }
     if (impl->g->encode(chw, h, w, out, last_ms, err, cancel_fn)) return true;
     (void)cudaGetLastError();  // Issue #11586: never leave a sticky CUDA/HIP error after vision failure
     if (err == "cancelled") return false;
-    // Issue #11378: automatic CPU fallback if GPU vision OOMs on a large image (disable via NCX_VISION_NO_CPU_FALLBACK=1)
+    // Issue #11378: automatic CPU fallback (70% thread cap) if GPU vision OOMs on a large image (disable via NCX_VISION_NO_CPU_FALLBACK=1)
     const bool no_cpu_fb = std::getenv("NCX_VISION_NO_CPU_FALLBACK") && std::atoi(std::getenv("NCX_VISION_NO_CPU_FALLBACK")) != 0;
     if (!no_cpu_fb && err.find("out of memory") != std::string::npos && !impl->pack_path.empty()) {
         impl->g->release_act();
-        std::fprintf(stderr, "[ncx] GPU vision OOM (%s); falling back to CPU vision for %dx%d\n", err.c_str(), w, h);
-        if (!impl->c) {
-            ncx::Pack pk;
-            std::string cerr;
-            if (pk.open(impl->pack_path, cerr)) {
-                auto cpu = std::make_unique<ncxv::CpuVision>();
-                cpu->threads = threads;
-                cpu->round_bf16 = !fp32_activations;
-                if (cpu->load(pk, cerr)) impl->c = std::move(cpu);
-            }
+        std::fprintf(stderr, "[ncx] GPU vision OOM (%s); falling back to CPU vision (70%% cap) for %dx%d\n", err.c_str(), w, h);
+        std::string cerr;
+        if (encode_cpu_fallback(chw, h, w, out, grid_h, grid_w, cerr, cancel_fn)) {
+            err.clear();
+            return true;
         }
-        if (impl->c) {
-            std::string cerr;
-            if (impl->c->encode(chw, h, w, out, last_ms, cerr, cancel_fn)) {
-                err.clear();
-                return true;
-            }
-            err = cerr;
-        }
+        err = cerr;
     }
     return false;
 }
 
 size_t NcxVision::vram_bytes() const {
-    if (!impl || !impl->gpu) return 0;
+    if (!impl || !impl->gpu || !impl->g) return 0;
     return impl->g->weight_bytes + impl->g->act_bytes;
 }
 size_t NcxVision::ram_bytes() const {
-    if (!impl) return 0;
-    return impl->gpu ? 0 : impl->c->ram_bytes();
+    if (!impl || !impl->c) return 0;
+    return impl->c->ram_bytes();
 }
 bool NcxVision::on_gpu() const { return impl && impl->gpu; }
 size_t NcxVision::scratch_bytes_for(int h, int w) const {
-    if (!impl || !impl->gpu || !impl->g) return 0;
-    return impl->g->scratch_bytes_for(h, w);
+    if (!impl || !impl->gpu) return 0;
+    return GpuVision::estimate_act_bytes(h, w, fp32_activations ? sizeof(float) : sizeof(bf16));
 }
 size_t NcxVision::scratch_bytes_held() const {
     if (!impl || !impl->gpu || !impl->g) return 0;
@@ -696,13 +817,12 @@ bool ncx_vision_pick_gpu(const std::string& mode, int dev, std::string* why) {
         return false;
     }
     const double gib = (double)pr.totalGlobalMem / (1024.0 * 1024.0 * 1024.0);
-    const bool g = pr.integrated || gib >= 22.0;
     if (why) {
-        char b[160];
-        std::snprintf(b, sizeof b, "%s %.1f GiB%s -> %s", pr.name, gib, pr.integrated ? " (integrated/UMA)" : "", g ? "gpu" : "cpu");
+        char b[192];
+        std::snprintf(b, sizeof b, "%s %.1f GiB%s -> gpu (dynamic elastic)", pr.name, gib, pr.integrated ? " (integrated/UMA)" : "");
         *why = b;
     }
-    return g;
+    return true;
 }
 
 void ncx_vision_image_tokens(int grid_h, int grid_w, std::vector<int>& ids, std::vector<int>& emb_row) {

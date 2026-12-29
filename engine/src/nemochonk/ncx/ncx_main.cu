@@ -538,6 +538,22 @@ struct Engine {
         if (d_hip_colw2_ptrs) { (void)cudaFree(d_hip_colw2_ptrs); d_hip_colw2_ptrs = nullptr; }
 #endif
         if (arch_ready) (void)cudaDeviceSynchronize();
+        // Issue #11745: explicitly unregister pinned host vectors and release pinned host allocations before destruction.
+        if (h_lat_registered && !h_lat.empty()) {
+            (void)cudaHostUnregister(h_lat.data());
+            h_lat_registered = false;
+        }
+        if (h_ycpu_registered && !h_ycpu.empty()) {
+            (void)cudaHostUnregister(h_ycpu.data());
+            h_ycpu_registered = false;
+        }
+        if (h_ycpu_m) { (void)cudaFreeHost(h_ycpu_m); h_ycpu_m = nullptr; d_ycpu_m = nullptr; }
+        if (h_cpidx_m) { (void)cudaFreeHost(h_cpidx_m); h_cpidx_m = nullptr; d_cpidx_m = nullptr; }
+        if (h_emb_raw) { (void)cudaFreeHost(h_emb_raw); h_emb_raw = nullptr; }
+        if (tier.h_pin) { (void)cudaFreeHost(tier.h_pin); tier.h_pin = nullptr; tier.d_pin_dev = nullptr; }
+        for (uint8_t* pa : tier.pin_arenas) { if (pa) (void)cudaFreeHost(pa); }
+        tier.pin_arenas.clear();
+        if (tier.h_stage) { (void)cudaFreeHost(tier.h_stage); tier.h_stage = nullptr; }
     }
     ncx::Pack pack;
     ncx::Pack* P = &pack;  // pack the up_* loaders read from (swapped to the DMTP5 pack while it loads)
@@ -1007,8 +1023,9 @@ struct Engine {
     size_t planned_bytes = 0, used_scratch = 0;
     double plan_total_gib = 0;
     double mtp_gib_plan = 0;     // DMTP-5 block weights + its caches (sp-draft): counted in the plan so the pool leaves room for --dmtp5
-    double vision_gib_plan = 0;  // Vision pack VRAM counted in the plan when the encoder runs on the GPU (>= 22 GiB budget)
-    bool vision_loaded_gpu = false;  // true once vision weights + cuBLAS handle are already resident on GPU before e.load()
+    double vision_gib_plan = 0;  // Vision pack VRAM counted in the plan (0 for Universal Dynamic Elastic GPU vision)
+    bool vision_loaded_gpu = false;  // true when GPU vision is warm-kept in surplus VRAM
+    bool vision_ondemand_gpu = false;  // true when Dynamic Elastic GPU vision loads on demand and immediately unloads after encoding
     bool vision_loaded_cpu = false;  // true when CPU vision encoder is loaded; preserves extra host RAM headroom (#10739)
     bool pp_aliasing = false;        // true during pp_begin() arena sizing/carving (T > 8, shortcut_overlap & pp.early are always false)
     bool keep_homeless = false;      // avoid evicting VRAM-only (HOME_PACK) experts while RAM-backed victims exist (#10665)
@@ -1099,14 +1116,38 @@ struct Engine {
     bool ensure_kv_for(int tokens);
     void shrink_hot_pool_for_kv(size_t want_free, const char* reason = "KV growth");
     void restore_hot_pool_after_kv(size_t target_bytes = 0);
+    struct VisionElasticScope {
+        Engine& e;
+        NcxVision& vis;
+        size_t prev_mapped = 0;
+        bool borrowed = false;
+        bool entered = false;
+        VisionElasticScope(Engine& eng, NcxVision& v) : e(eng), vis(v) {}
+        ~VisionElasticScope() { release(); }
+        void release() {
+            if (!entered) return;
+            entered = false;
+            if (vis.is_ondemand_gpu() && !vis.is_warm_keep()) {
+                vis.unload_gpu();
+            } else {
+                vis.release_scratch();
+            }
+            if (borrowed) {
+                e.restore_hot_pool_after_kv(prev_mapped);
+                borrowed = false;
+            }
+        }
+    };
     bool encode_image_elastic(NcxVision& vis, const float* chw, int h, int w, std::vector<uint16_t>& out, int& gh, int& gw,
-                              std::string& err, const std::function<bool()>& cancel_fn = {});
+                              std::string& err, const std::function<bool()>& cancel_fn = {}, VisionElasticScope* batch_scope = nullptr);
     int cpu_threads = -1, cpu_admit = 3;
     double link_gbs = 0;  // measured pinned H2D bandwidth at load (CPU-expert policy, nc-vast)
     double cpu_calib_ratio = std::getenv("NCX_CPU_CALIB_RATIO") ? std::atof(std::getenv("NCX_CPU_CALIB_RATIO")) : 1.0;
     bool cpu_calib = false;  // sp-itl: fast link, CPU experts kept only if the timed CPU path beats the copy path
     std::vector<uint16_t> h_lat;
     std::vector<float> h_zf, h_ycpu;
+    bool h_lat_registered = false;
+    bool h_ycpu_registered = false;
     float* d_ycpu = nullptr;
     float* h_ycpu_m = nullptr;   // sp-moe: mapped pinned CPU-expert output / pair index of decode steps (T <= 6), read by the scatter kernel in place
     float* d_ycpu_m = nullptr;
@@ -3534,14 +3575,17 @@ void Engine::setup_experts() {
     // physical handles directly into KvArena via take_chunk() / give_chunk() (--kv-grow) with zero driver churn.
 #if defined(STRATA_USE_HIP)
     const size_t pool_chunk_hint = 64ull << 20;
+    const bool want_pool_vmm = kv_elastic;
 #else
     const size_t pool_chunk_hint = 16ull << 20;
+    const bool want_pool_vmm = kv_elastic || vision_ondemand_gpu;
 #endif
-    const size_t kv_fine_tail = kv_elastic ? std::min<size_t>(pool_bytes, kv_arena.reserved_bytes() + ((size_t)128 << 20)) : 0;
+    const size_t vis_fine_tail = vision_ondemand_gpu ? (size_t)(3072ull << 20) : 0;
+    const size_t kv_fine_tail = std::min<size_t>(pool_bytes, std::max(kv_elastic ? (kv_arena.reserved_bytes() + ((size_t)128 << 20)) : (size_t)0, vis_fine_tail));
     for (int attempt = 0; attempt < 8; ++attempt) {
         const int neq = (int)std::min<size_t>(total_experts, pool_bytes / tier.slot_bytes);
         if (neq < MIN_POOL_SLOTS) { std::fprintf(stderr, "[ncx] VRAM budget too small for the expert pool (%d slots; minimum %d)\n", neq, MIN_POOL_SLOTS); std::exit(6); }
-        if (kv_elastic && pool_arena.init(0, pool_bytes, pool_chunk_hint, std::min(pool_bytes, kv_fine_tail))) {
+        if (want_pool_vmm && pool_arena.init(0, pool_bytes, pool_chunk_hint, std::min(pool_bytes, kv_fine_tail))) {
             pool_elastic = true;
             tier.d_pool = pool_arena.base();
             pool_bytes = pool_arena.mapped_bytes();
@@ -3766,8 +3810,9 @@ void Engine::setup_experts() {
             h_zf.assign(cpu_t * LAT, 0.f);
             h_ycpu.assign(cpu_t * TOPK * LAT, 0.f);
             // P13 (#11142): pin h_lat and h_ycpu on BOTH CUDA and HIP so async D2H/H2D never stalls the host thread.
-            (void)cudaHostRegister(h_lat.data(), h_lat.size() * 2, cudaHostRegisterPortable);
-            (void)cudaHostRegister(h_ycpu.data(), h_ycpu.size() * 4, cudaHostRegisterPortable);
+            h_lat_registered = (cudaHostRegister(h_lat.data(), h_lat.size() * 2, cudaHostRegisterPortable) == cudaSuccess);
+            h_ycpu_registered = (cudaHostRegister(h_ycpu.data(), h_ycpu.size() * 4, cudaHostRegisterPortable) == cudaSuccess);
+            if (!h_lat_registered || !h_ycpu_registered) (void)cudaGetLastError();
             d_ycpu = dalloc<float>(cpu_t * TOPK * LAT);
             d_cpidx = dalloc<int>(cpu_t * TOPK);
             if (cpu_mapped) {
@@ -4487,56 +4532,89 @@ void Engine::restore_hot_pool_after_kv(size_t target_bytes) {
 }
 
 bool Engine::encode_image_elastic(NcxVision& vis, const float* chw, int h, int w, std::vector<uint16_t>& out, int& gh, int& gw,
-                                  std::string& err, const std::function<bool()>& cancel_fn) {
-    if (!vis.on_gpu() || !pool_elastic || pp_on) {
+                                  std::string& err, const std::function<bool()>& cancel_fn, VisionElasticScope* batch_scope) {
+    if (!vis.on_gpu()) {
         return vis.encode(chw, h, w, out, gh, gw, err, cancel_fn);
     }
-    const size_t need = vis.scratch_bytes_for(h, w);
-    const size_t held = vis.scratch_bytes_held();
-    const size_t margin = 128ull << 20;
-    const size_t prev_mapped = pool_arena.mapped_bytes();
-    bool borrowed = false;
+    VisionElasticScope local_scope(*this, vis);
+    VisionElasticScope& sc = batch_scope ? *batch_scope : local_scope;
+    const bool ondemand = vis.is_ondemand_gpu() && !vis.is_warm_keep();
+    if (!sc.entered) {
+        sc.entered = true;
+        sc.prev_mapped = pool_elastic ? pool_arena.mapped_bytes() : 0;
+        sc.borrowed = false;
+    }
 
-    auto cleanup = [&]() {
-        vis.release_scratch();
-        if (borrowed) {
-            restore_hot_pool_after_kv(prev_mapped);
-            borrowed = false;
-        }
-    };
+    const size_t est_w = (ondemand && vis.vram_bytes() == 0) ? vis.estimated_weight_bytes() : 0;
+    const size_t need_act = vis.scratch_bytes_for(h, w);
+    const size_t held_act = vis.scratch_bytes_held();
+    const size_t margin = ondemand ? (256ull << 20) : (128ull << 20);
+    const size_t need_extra = est_w + (need_act > held_act ? (need_act - held_act) : 0);
 
-    if (need > held) {
-        if (held > 0) vis.release_scratch();
+    if (need_extra > 0) {
+        if (held_act > 0 && need_act > held_act) vis.release_scratch();
         size_t fb = 0, tb = 0;
         ncx_mem_info(&fb, &tb);
-        if (fb < need + margin) {
-            shrink_hot_pool_for_kv(need + margin - fb, "GPU vision");
-            borrowed = (pool_arena.mapped_bytes() < prev_mapped);
+        if (fb < need_extra + margin && pool_elastic && !pp_on) {
+            shrink_hot_pool_for_kv(need_extra + margin - fb, ondemand ? "Dynamic Elastic GPU vision" : "GPU vision");
+            if (pool_arena.mapped_bytes() < sc.prev_mapped) sc.borrowed = true;
+        }
+    }
+
+    if (ondemand && vis.vram_bytes() == 0) {
+        if (!vis.ensure_gpu_loaded(err)) {
+            const bool oom = err.find("out of memory") != std::string::npos;
+            if (oom && pool_elastic && !pp_on) {
+                size_t fb = 0, tb = 0;
+                ncx_mem_info(&fb, &tb);
+                const size_t want_w = vis.estimated_weight_bytes() + (512ull << 20);
+                const size_t before = pool_arena.mapped_bytes();
+                shrink_hot_pool_for_kv(fb < want_w ? (want_w - fb) : (512ull << 20), "Dynamic Elastic GPU vision weights retry");
+                if (pool_arena.mapped_bytes() < sc.prev_mapped) sc.borrowed = true;
+                if (pool_arena.mapped_bytes() < before) {
+                    err.clear();
+                    (void)vis.ensure_gpu_loaded(err);
+                }
+            }
+            if (vis.vram_bytes() == 0) {
+                const bool no_cpu_fb = std::getenv("NCX_VISION_NO_CPU_FALLBACK") && std::atoi(std::getenv("NCX_VISION_NO_CPU_FALLBACK")) != 0;
+                vis.unload_gpu();
+                if (sc.borrowed) {
+                    restore_hot_pool_after_kv(sc.prev_mapped);
+                    sc.borrowed = false;
+                }
+                if (!no_cpu_fb) {
+                    std::fprintf(stderr, "[ncx] Dynamic Elastic GPU vision could not fit (%s); using CPU fallback (70%% cap) for %dx%d\n",
+                                 err.c_str(), w, h);
+                    std::string cerr;
+                    const bool ok = vis.encode_cpu_fallback(chw, h, w, out, gh, gw, cerr, cancel_fn);
+                    if (!ok) err = cerr;
+                    else err.clear();
+                    return ok;
+                }
+                return false;
+            }
         }
     }
 
     if (vis.encode(chw, h, w, out, gh, gw, err, cancel_fn)) {
-        cleanup();
         return true;
     }
 
-    if (err != "cancelled" && err.find("out of memory") != std::string::npos) {
+    if (err != "cancelled" && err.find("out of memory") != std::string::npos && pool_elastic && !pp_on) {
         vis.release_scratch();
         size_t fb = 0, tb = 0;
         ncx_mem_info(&fb, &tb);
-        const size_t extra = (need > 0 ? need : (512ull << 20)) + (256ull << 20);
+        const size_t extra = (need_act > 0 ? need_act : (512ull << 20)) + (256ull << 20);
         const size_t want = fb < extra ? (extra - fb) : (256ull << 20);
         const size_t before_retry = pool_arena.mapped_bytes();
-        shrink_hot_pool_for_kv(want, "GPU vision retry");
-        if (pool_arena.mapped_bytes() < prev_mapped) borrowed = true;
+        shrink_hot_pool_for_kv(want, "Dynamic Elastic GPU vision retry");
+        if (pool_arena.mapped_bytes() < sc.prev_mapped) sc.borrowed = true;
         if (pool_arena.mapped_bytes() < before_retry) {
             err.clear();
-            const bool ok = vis.encode(chw, h, w, out, gh, gw, err, cancel_fn);
-            cleanup();
-            return ok;
+            if (vis.encode(chw, h, w, out, gh, gw, err, cancel_fn)) return true;
         }
     }
-    cleanup();
     return false;
 }
 
@@ -7736,32 +7814,35 @@ int main(int argc, char** argv) {
     NcxVision vision_enc;
     double vision_load_s = 0;
     {
-        // owner rule: the vision encoder runs on the CPU below 24 GB of VRAM (22 GiB cut: a 24 GB card reports ~23.5 GiB), on the GPU above
-        size_t fb = 0, tb = 0;
+        // Universal ALL-GPU Dynamic Elastic Vision (v0.2.47+):
+        // Trunk + Drafter + Hot Experts get 100% of VRAM first (0.00 GiB reserved for Vision -> fixes #12150).
+        // When --vision-mode is auto/gpu, prepare the pack with 0 idle VRAM and decide Warm-Keep vs on-demand
+        // elastic GPU after e.load() + load_dmtp() finish. --vision-mode cpu loads CPU vision capped at 70% threads.
         CK(cudaSetDevice(0));
-        cudaMemGetInfo(&fb, &tb);
-        const double budget = (vram_cap > 0 ? std::min(vram_cap, tb / 1073741824.0) : tb / 1073741824.0);
-        vision_gpu = vision_mode == "gpu" || (vision_mode == "auto" && budget >= 22.0);
+        vision_gpu = ncx_vision_pick_gpu(vision_mode, 0, nullptr);
         if (!vision_pack.empty() && (cmd == "serve" || cmd == "image")) {
-            // PR #10403: load vision before e.load() so setup_experts() sizes the pool against its real GPU footprint.
             std::string verr;
-            size_t vf0 = 0, vt0 = 0, vf1 = 0, vt1 = 0;
-            ncx_mem_info(&vf0, &vt0);
-            const double tl = now_s();
-            if (!vision_enc.load(vision_pack, vision_gpu, verr)) { std::fprintf(stderr, "vision load: %s\n", verr.c_str()); return 1; }
-            vision_load_s = now_s() - tl;
-            ncx_mem_info(&vf1, &vt1);
-            if (vision_enc.on_gpu()) {
-                e.vision_loaded_gpu = true;
-                const size_t vused = std::max(vf0 > vf1 ? vf0 - vf1 : (size_t)0, vision_enc.vram_bytes());
-                e.vision_gib_plan = (double)vused / 1073741824.0;
+            if (vision_gpu) {
+                if (!vision_enc.prepare_ondemand(vision_pack, true, verr)) {
+                    std::fprintf(stderr, "vision prepare: %s\n", verr.c_str());
+                    return 1;
+                }
+                e.vision_ondemand_gpu = true;
+                e.vision_loaded_gpu = false;
+                e.vision_gib_plan = 0.0;
             } else {
+                const double tl = now_s();
+                if (!vision_enc.load(vision_pack, false, verr)) {
+                    std::fprintf(stderr, "vision load: %s\n", verr.c_str());
+                    return 1;
+                }
+                vision_load_s = now_s() - tl;
                 e.vision_loaded_cpu = true;
+                e.vision_gib_plan = 0.0;
+                if (cmd == "serve")
+                    std::fprintf(stderr, "[ncx] vision encoder on CPU (70%% cap): VRAM 0.00 GiB, RAM %.2f GiB (%.1fs)\n",
+                                 vision_enc.ram_bytes() / 1073741824.0, vision_load_s);
             }
-            if (cmd == "serve")
-                std::fprintf(stderr, "[ncx] vision encoder on %s: VRAM %.2f GiB, RAM %.2f GiB (%.1fs)\n", vision_enc.on_gpu() ? "GPU" : "CPU", vision_enc.vram_bytes() / 1073741824.0, vision_enc.ram_bytes() / 1073741824.0, vision_load_s);
-        } else if (!vision_pack.empty() && vision_gpu) {
-            e.vision_gib_plan = 1.9;
         }
     }
     if (!dmtp_path.empty()) {
@@ -7787,6 +7868,28 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "[ncx] WARNING: drafter failed to load (%s); continuing without speculative drafting\n", dmtp_path.c_str());
         e.mtp.loaded = false;
         e.mtp.pack.close();
+    }
+    if (!vision_pack.empty() && vision_enc.is_ondemand_gpu() && (cmd == "serve" || cmd == "image")) {
+        size_t fb_v = 0, tb_v = 0;
+        ncx_mem_info(&fb_v, &tb_v);
+        const size_t warm_thresh = vision_enc.estimated_weight_bytes() + (1ull << 30);
+        // Auto Warm-Keep ONLY when 100% of experts already fit in VRAM AND >= ViT + 1 GiB remains free.
+        if (e.tier.full && fb_v >= warm_thresh) {
+            std::string verr;
+            const double tl = now_s();
+            if (vision_enc.ensure_gpu_loaded(verr)) {
+                vision_load_s = now_s() - tl;
+                vision_enc.set_warm_keep(true);
+                e.vision_loaded_gpu = true;
+                std::fprintf(stderr, "[ncx] vision encoder: GPU Warm-Keep (100%% experts resident, %.2f GiB free; VRAM %.2f GiB, %.1fs)\n",
+                             fb_v / 1073741824.0, vision_enc.vram_bytes() / 1073741824.0, vision_load_s);
+            } else {
+                std::fprintf(stderr, "[ncx] vision encoder: Dynamic Elastic GPU on-demand (Warm-Keep skipped: %s; 0.00 GiB idle VRAM)\n", verr.c_str());
+            }
+        } else {
+            std::fprintf(stderr, "[ncx] vision encoder: Dynamic Elastic GPU on-demand (0.00 GiB idle VRAM, %.2f GiB free, pool_elastic=%d; CPU fallback cap 70%%)\n",
+                         fb_v / 1073741824.0, e.pool_elastic ? 1 : 0);
+        }
     }
     if (cmd == "serve") {
         // greedy requests are decoded speculatively (draft from the request's predicted output and the history) when expected hit mass in VRAM reaches 40% (below that the CPU experts matter more and are kept); --spec 0|1 overrides.

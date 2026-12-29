@@ -518,9 +518,9 @@ def drafting_hold_gib(vision_on_gpu: bool = False) -> float:
 
 # ---- the memory the person's "Computer use" choice keeps free (owner rule 2026-12-19 03:40, the same rule as Qwen4: qwen4_family.RAM_RESERVE_* / VRAM_RESERVE_WORK_MIB) ----
 #: "Full performance" (the default): ALL video memory goes to experts (the engine keeps its own small driver margin, ENGINE_VRAM_MARGIN_GIB), the rest of the experts are pinned in RAM and the system keeps
-#: RAM_RESERVE_SYSTEM_MIB.  "Leave room for my work": a fifth of the RAM stays free (RAM_KEEP_MIN_GIB to RAM_KEEP_MAX_GIB, as the app's ramKeepGib in native-resources.mjs) and NO video memory is held back
-#: (VRAM_RESERVE_WORK_MIB = 0).  Video memory is held back ONLY by the person's own "GPU memory for other apps" number (`vram_reserve_mib`).  The person's own RAM reserve (STRATA_RAM_KEEP_GIB) wins over
-#: both profiles.  app/host/server/nemochonk.mjs mirrors the numbers (the host test parses this file and pins them).
+#: RAM_RESERVE_SYSTEM_MIB.  "Leave room for my work": a fifth of the RAM stays free (RAM_KEEP_MIN_GIB to RAM_KEEP_MAX_GIB, as the app's ramKeepGib in native-resources.mjs) and display GPUs hold back
+#: VRAM_RESERVE_WORK_MIB (1536 MiB on <=16 GB, VRAM_RESERVE_WORK_LARGE_MIB = 1024 MiB above 16 GB).  An explicit "GPU memory for other apps" number (`vram_reserve_mib`) or RAM reserve (STRATA_RAM_KEEP_GIB)
+#: wins over both profiles.  app/host/server/nemochonk.mjs mirrors the numbers (the host test parses this file and pins them).
 RAM_RESERVE_SYSTEM_MIB = 2048
 RAM_RESERVE_WORK_FRACTION = 0.2
 RAM_KEEP_MIN_GIB = 5

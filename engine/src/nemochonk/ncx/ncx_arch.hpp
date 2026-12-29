@@ -51,6 +51,8 @@ struct ArchInfo {
     int dev = 0, sm = 0, sm_count = 0;
     size_t l2_bytes = 0, vram_bytes = 0;
     std::string name;
+    std::string pci_bus_id;
+    std::string uuid;
     bool integrated = false;
     ArchClass cls = ArchClass::UNKNOWN;
 };
@@ -135,6 +137,33 @@ inline bool detect_arch(int dev, ArchInfo& a) {
     a.vram_bytes = p.totalGlobalMem;
     a.name = p.name;
     a.integrated = p.integrated != 0;
+    {
+        char bdf[32];
+        std::snprintf(bdf, sizeof(bdf), "%04x:%02x:%02x.0", p.pciDomainID, p.pciBusID, p.pciDeviceID);
+        a.pci_bus_id = bdf;
+    }
+#if !defined(STRATA_USE_HIP) && defined(CUDART_VERSION) && (CUDART_VERSION >= 10000)
+    {
+        const unsigned char* u = reinterpret_cast<const unsigned char*>(p.uuid.bytes);
+        char ub[64];
+        std::snprintf(ub, sizeof(ub), "GPU-%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+                      u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7],
+                      u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15]);
+        a.uuid = ub;
+    }
+#elif defined(STRATA_USE_HIP) && defined(HIP_VERSION_MAJOR) && (HIP_VERSION_MAJOR >= 5)
+    {
+        hipUUID hu{};
+        if (hipDeviceGetUuid(&hu, dev) == hipSuccess) {
+            const unsigned char* u = reinterpret_cast<const unsigned char*>(hu.bytes);
+            char ub[64];
+            std::snprintf(ub, sizeof(ub), "GPU-%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+                          u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7],
+                          u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15]);
+            a.uuid = ub;
+        }
+    }
+#endif
     a.cls = classify_arch(a.sm, a.sm_count, a.integrated);
 #if defined(STRATA_USE_HIP)
     // AMD: HIP reports gfx1201 as compute capability 12.0 and gfx1100 as 11.0, which the NVIDIA classes above would claim: classify by the gfx name
@@ -422,11 +451,28 @@ inline void arch_vram_rules(ArchConfig& k, const ArchInfo& a, double vram_cap_gi
             // #11641: RX 9060 XT (16 GB gfx1201) runs in POOL mode (<50% experts resident): tighten scratch_max to 64
             // (saves ~156 MiB / +78 hot slots) and keep cpu_off_on_fast_link=true (native gfx1201 A/B: 82.6 vs 48.7 tok/s
             // on fast PCIe; slow <18 GB/s links still calibrate CPU experts automatically).
-            if (gib <= 16.5) { k.default_tmax = 1024; k.scratch_max = 64; }
+            // #11278: Windows WDDM discrete <=16 GB AMD GPUs need ~0.85 GiB DWM/compositor reserve to prevent shared-RAM thrash.
+            if (gib <= 16.5) {
+                k.default_tmax = 1024;
+                k.scratch_max = 64;
+#if defined(STRATA_USE_HIP) && defined(_WIN32)
+                if (!a.integrated && k.reserve_gib < 0.85) k.reserve_gib = 0.85;
+#endif
+            }
             if (gib >= 22.0) k.spec_sampled = true;
             break;
-        case ArchClass::RDNA3: if (gib <= 12.5) k.default_tmax = 1024; break;
-        case ArchClass::RDNA2: if (gib <= 8.5) k.default_tmax = 1024; break;
+        case ArchClass::RDNA3:
+            if (gib <= 12.5) k.default_tmax = 1024;
+#if defined(STRATA_USE_HIP) && defined(_WIN32)
+            if (!a.integrated && gib <= 16.5 && k.reserve_gib < 0.85) k.reserve_gib = 0.85;
+#endif
+            break;
+        case ArchClass::RDNA2:
+            if (gib <= 8.5) k.default_tmax = 1024;
+#if defined(STRATA_USE_HIP) && defined(_WIN32)
+            if (!a.integrated && gib <= 16.5 && k.reserve_gib < 0.85) k.reserve_gib = 0.85;
+#endif
+            break;
         default: break;
     }
 }
@@ -484,9 +530,11 @@ inline void arch_apply_env(ArchConfig& k) {
 
 inline void arch_print(const ArchInfo& a, const ArchConfig& k) {
     std::fprintf(stderr,
-                 "[ncx] ARCH %s: sm_%d, %d SMs, L2 %.0f MiB, VRAM %.1f GiB (%s) -> class %s, table: %s%s | w1 rows/warp %d, w2 passes %d, graphs %s (T<=%d), "
+                 "[ncx] ARCH dev%d %s [pci=%s%s%s]: sm_%d, %d SMs, L2 %.0f MiB, VRAM %.1f GiB (%s) -> class %s, table: %s%s | w1 rows/warp %d, w2 passes %d, graphs %s (T<=%d), "
                  "scratch 1/%d [%d..%d] slots, reserve %.3f GiB, drafting default %s, tmax %d, experts %s\n",
-                 a.name.c_str(), a.sm, a.sm_count, a.l2_bytes / 1048576.0, a.vram_bytes / 1073741824.0, a.integrated ? "UMA" : "discrete", arch_class_name(a.cls),
+                 a.dev, a.name.c_str(), a.pci_bus_id.empty() ? "?" : a.pci_bus_id.c_str(),
+                 a.uuid.empty() ? "" : " uuid=", a.uuid.empty() ? "" : a.uuid.c_str(),
+                 a.sm, a.sm_count, a.l2_bytes / 1048576.0, a.vram_bytes / 1073741824.0, a.integrated ? "UMA" : "discrete", arch_class_name(a.cls),
                  k.source, k.measured ? "" : " [UNMEASURED COPY]", k.w1_rows_per_warp, k.w2_passes, k.graphs ? "on" : "off", k.graph_max_t, k.scratch_div,
                  k.scratch_min, k.scratch_max, k.reserve_gib, (k.drafting_default_on || k.spec_mtp) ? "on" : "off", k.default_tmax,
                  k.expert_i8 >= 2 ? "int8 dp4a, 16-bit activations" : (k.expert_i8 == 1 ? "int8 dp4a, int8 activations" : (k.expert_int8 ? "int8 (nc-cuda path)" : "float")));

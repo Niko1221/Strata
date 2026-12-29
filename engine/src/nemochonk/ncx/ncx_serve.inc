@@ -877,71 +877,75 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             size_t total_new = 0;
             bool bad = false;
             bool cancelled_img = false;
-            for (size_t k = img_skip; k < image_paths.size(); ++k) {
-                if (stop_req()) { cancelled_img = true; break; }
-                // Check in-engine encoded embedding cache first (#11394)
-                bool cache_hit = false;
-                if (req_img_h[k] != 0 && req_img_b[k] != 0) {
-                    for (auto& ce : img_emb_cache) {
-                        if (ce.hash == req_img_h[k] && ce.bytes == req_img_b[k]) {
-                            ce.used = ++img_emb_clock;
-                            total_new += (size_t)ce.n_tokens;
-                            all.insert(all.end(), ce.emb.begin(), ce.emb.end());
-                            new_live_imgs.push_back(NcxImgSig{req_img_h[k], req_img_b[k], ce.n_tokens});
-                            cache_hit = true;
-                            break;
+            {
+                Engine::VisionElasticScope vscope(e, *vis);
+                for (size_t k = img_skip; k < image_paths.size(); ++k) {
+                    if (stop_req()) { cancelled_img = true; break; }
+                    // Check in-engine encoded embedding cache first (#11394)
+                    bool cache_hit = false;
+                    if (req_img_h[k] != 0 && req_img_b[k] != 0) {
+                        for (auto& ce : img_emb_cache) {
+                            if (ce.hash == req_img_h[k] && ce.bytes == req_img_b[k]) {
+                                ce.used = ++img_emb_clock;
+                                total_new += (size_t)ce.n_tokens;
+                                all.insert(all.end(), ce.emb.begin(), ce.emb.end());
+                                new_live_imgs.push_back(NcxImgSig{req_img_h[k], req_img_b[k], ce.n_tokens});
+                                cache_hit = true;
+                                break;
+                            }
                         }
                     }
-                }
-                if (cache_hit) continue;
-                std::vector<float> chw;
-                int ih = 0, iw = 0, gh = 0, gw = 0;
-                std::string verr;
-                std::vector<uint16_t> emb;
-                try {
-                    if (!ncx_load_image_rgb(image_paths[k], 0, 0, chw, &ih, &iw)) {
-                        std::printf("ERR image_failed cannot_load_image\n");
+                    if (cache_hit) continue;
+                    std::vector<float> chw;
+                    int ih = 0, iw = 0, gh = 0, gw = 0;
+                    std::string verr;
+                    std::vector<uint16_t> emb;
+                    try {
+                        if (!ncx_load_image_rgb(image_paths[k], 0, 0, chw, &ih, &iw)) {
+                            std::printf("ERR image_failed cannot_load_image\n");
+                            bad = true;
+                            break;
+                        }
+                        if (!e.encode_image_elastic(*vis, chw.data(), ih, iw, emb, gh, gw, verr, stop_req, &vscope)) {
+                            (void)cudaGetLastError();  // Issue #11586: clear sticky CUDA/HIP error
+                            if (verr == "cancelled" || stop_req()) {
+                                cancelled_img = true;
+                                break;
+                            }
+                            std::printf("ERR image_failed %s\n", verr.c_str());
+                            bad = true;
+                            break;
+                        }
+                    } catch (const std::bad_alloc&) {
+                        (void)cudaGetLastError();
+                        std::printf("ERR image_failed out_of_memory\n");
+                        bad = true;
+                        break;
+                    } catch (const std::exception& ex) {
+                        (void)cudaGetLastError();
+                        std::printf("ERR image_failed %s\n", ex.what());
                         bad = true;
                         break;
                     }
-                    if (!e.encode_image_elastic(*vis, chw.data(), ih, iw, emb, gh, gw, verr, stop_req)) {
-                        (void)cudaGetLastError();  // Issue #11586: clear sticky CUDA/HIP error
-                        if (verr == "cancelled" || stop_req()) {
-                            cancelled_img = true;
-                            break;
+                    const int nt = gh * gw;
+                    total_new += (size_t)nt;
+                    all.insert(all.end(), emb.begin(), emb.end());
+                    new_live_imgs.push_back(NcxImgSig{req_img_h[k], req_img_b[k], nt});
+                    // Insert into LRU image embedding cache if valid file signature and within budget
+                    const size_t eb = emb.size() * sizeof(uint16_t);
+                    if (req_img_h[k] != 0 && req_img_b[k] != 0 && eb <= IMG_EMB_CACHE_MAX_BYTES) {
+                        while (img_emb_cache.size() >= IMG_EMB_CACHE_MAX_ITEMS || img_emb_cache_bytes + eb > IMG_EMB_CACHE_MAX_BYTES) {
+                            size_t vic = 0;
+                            for (size_t ci = 1; ci < img_emb_cache.size(); ++ci)
+                                if (img_emb_cache[ci].used < img_emb_cache[vic].used) vic = ci;
+                            img_emb_cache_bytes -= img_emb_cache[vic].emb.size() * sizeof(uint16_t);
+                            img_emb_cache.erase(img_emb_cache.begin() + (long)vic);
                         }
-                        std::printf("ERR image_failed %s\n", verr.c_str());
-                        bad = true;
-                        break;
+                        img_emb_cache.push_back(NcxImgEmbEntry{req_img_h[k], req_img_b[k], ++img_emb_clock, nt, std::move(emb)});
+                        img_emb_cache_bytes += eb;
                     }
-                } catch (const std::bad_alloc&) {
-                    (void)cudaGetLastError();
-                    std::printf("ERR image_failed out_of_memory\n");
-                    bad = true;
-                    break;
-                } catch (const std::exception& ex) {
-                    (void)cudaGetLastError();
-                    std::printf("ERR image_failed %s\n", ex.what());
-                    bad = true;
-                    break;
                 }
-                const int nt = gh * gw;
-                total_new += (size_t)nt;
-                all.insert(all.end(), emb.begin(), emb.end());
-                new_live_imgs.push_back(NcxImgSig{req_img_h[k], req_img_b[k], nt});
-                // Insert into LRU image embedding cache if valid file signature and within budget
-                const size_t eb = emb.size() * sizeof(uint16_t);
-                if (req_img_h[k] != 0 && req_img_b[k] != 0 && eb <= IMG_EMB_CACHE_MAX_BYTES) {
-                    while (img_emb_cache.size() >= IMG_EMB_CACHE_MAX_ITEMS || img_emb_cache_bytes + eb > IMG_EMB_CACHE_MAX_BYTES) {
-                        size_t vic = 0;
-                        for (size_t ci = 1; ci < img_emb_cache.size(); ++ci)
-                            if (img_emb_cache[ci].used < img_emb_cache[vic].used) vic = ci;
-                        img_emb_cache_bytes -= img_emb_cache[vic].emb.size() * sizeof(uint16_t);
-                        img_emb_cache.erase(img_emb_cache.begin() + (long)vic);
-                    }
-                    img_emb_cache.push_back(NcxImgEmbEntry{req_img_h[k], req_img_b[k], ++img_emb_clock, nt, std::move(emb)});
-                    img_emb_cache_bytes += eb;
-                }
+                vscope.release();
             }
             if (cancelled_img) {
                 (void)cudaGetLastError();
