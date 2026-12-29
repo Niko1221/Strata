@@ -36,6 +36,7 @@
 #include <condition_variable>
 #include <deque>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <random>
@@ -1264,6 +1265,38 @@ struct Engine {
         CK(cudaMemcpyAsync(d_cpidx, h_cpidx_pin, v.size() * 4, cudaMemcpyHostToDevice, st));
     }
 
+    size_t dense_staged = 0, dense_fallback = 0, dense_peak = 0;
+    void upload_dense(void* dst, const ncx::Tensor& t) {
+#if defined(__linux__) && !defined(STRATA_USE_HIP) && defined(NCX_GGUF_DENSE_STAGE) && NCX_GGUF_DENSE_STAGE
+        if (P == &pack && pack.is_gguf && !pack.sec1buf && t.synth_idx < 0 && t.bytes >= (1u << 20)) {
+            if (!pack.map || t.off > pack.size || t.bytes > pack.size - t.off) {
+                std::fprintf(stderr, "[ncx] invalid GGUF dense tensor span\n");
+                std::exit(3);
+            }
+            const size_t cap = std::min<size_t>(t.bytes, 8u << 20);
+            std::unique_ptr<uint8_t[]> buf(new (std::nothrow) uint8_t[cap]);
+            if (buf) dense_peak = std::max(dense_peak, cap);
+            size_t pos = 0;
+            while (pos < t.bytes) {
+                const size_t n = std::min<size_t>(cap, t.bytes - pos);
+                auto* out = static_cast<uint8_t*>(dst) + pos;
+                if (!buf || !pack.pread_all(buf.get(), t.off + pos, n)) {
+                    // Discard any partial read. The original mapping owns the entire remaining suffix.
+                    CK(cudaMemcpy(out, pack.map + t.off + pos, t.bytes - pos, cudaMemcpyHostToDevice));
+                    dense_fallback += t.bytes - pos;
+                    return;
+                }
+                // Synchronous API with a pageable source. No queued copy retains the caller's buffer.
+                CK(cudaMemcpy(out, buf.get(), n, cudaMemcpyHostToDevice));
+                dense_staged += n;
+                pos += n;
+            }
+            return;
+        }
+#endif
+        CK(cudaMemcpy(dst, P->ptr(t), t.bytes, cudaMemcpyHostToDevice));
+    }
+
     void ensure_stage(size_t n) {
         if (n <= stage_cap) return;
         if (d_stage) CK(cudaFree(d_stage));
@@ -1289,7 +1322,7 @@ struct Engine {
             CK(cudaMemcpy(d, tmp.data(), tmp.size() * 2, cudaMemcpyHostToDevice));
         } else {
             ensure_stage(t->bytes);
-            CK(cudaMemcpy(d_stage, src, t->bytes, cudaMemcpyHostToDevice));
+            upload_dense(d_stage, *t);
             ncx::launch_decode_bf16(t->code, d_stage, (int)N, (int)K, t->fwht, d_e8p, d, st);
             CK(cudaStreamSynchronize(st));
         }
@@ -1357,13 +1390,13 @@ struct Engine {
                 w.code = r4c;
                 w.raw = dalloc<uint8_t>(nsb * 144u, &bytes_trunk);
                 ensure_stage(t->bytes);
-                CK(cudaMemcpy(d_stage, P->ptr(*t), (size_t)t->bytes, cudaMemcpyHostToDevice));
+                upload_dense(d_stage, *t);
                 ncx::launch_repack_iq_to_r4(t->code, d_stage, w.raw, nsb, st);
                 CK(cudaStreamSynchronize(st));
             } else {
                 w.code = t->code;
                 w.raw = dalloc<uint8_t>((size_t)t->bytes, &bytes_trunk);
-                CK(cudaMemcpy(w.raw, P->ptr(*t), (size_t)t->bytes, cudaMemcpyHostToDevice));
+                upload_dense(w.raw, *t);
             }
 #endif
             if (name.find("layers.") == 0 || name == "output.weight")
@@ -2435,6 +2468,9 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
         std::fprintf(stderr, "moe layer count mismatch: found %d, manifest says %d\n", moe_slot, (int)pack.moe_ids.size());
         return false;
     }
+    if (dense_staged || dense_fallback)
+        std::fprintf(stderr, "[ncx] dense upload: staged=%zu fallback=%zu peak_scratch=%zu bytes\n",
+                     dense_staged, dense_fallback, dense_peak);
     pack.release_sec1();
     double t1 = now_s();
     std::fprintf(stderr, "[ncx] trunk uploaded: %.2f GiB in %.1fs\n", bytes_trunk / 1073741824.0, t1 - t0);
