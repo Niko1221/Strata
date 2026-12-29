@@ -1779,6 +1779,9 @@ struct Options {
     /// draft, so its decode is bound by the window length.  Each window size is a graph of its own (~20-35 MiB of
     /// VRAM), so only --lookup-sizes get one past the MTP's sizes; a size whose graph finds no VRAM is dropped.
     int lookup_max_t = -1;
+#ifdef STRATA_Q4_LITE
+    bool lookup_max_t_given = false;
+#endif
     /// --lookup-sizes A,B,.. : the lookup window sizes above the MTP's (default with --lookup-max-t N: MTP+1, MTP+2, N)
     std::string lookup_sizes;
     /// --mtp-hnorm stream (opt-in): the draft layer's pre_fc_norm_hidden normalizes each hyper-connection stream on
@@ -2193,6 +2196,13 @@ LookupMask lookup_size_mask(const Options& o) {
         } else {
             for (int t : {s_mtp + 1, s_mtp + 2, o.spec})
                 if (t <= o.spec && t < 128) m.set(t);
+#ifdef STRATA_Q4_LITE
+            // E9: wide lossless suffix-copy verify populates ladder {12, 16, 24, 32} up to o.spec
+            if (o.lookup_max_t > 12) {
+                for (int t : {12, 16, 24, 32})
+                    if (t <= o.spec && t < 128) m.set(t);
+            }
+#endif
             const int raw_max_t = sfx_raw_max_t_from_env();
             if (raw_max_t > 0 && raw_max_t <= o.spec && raw_max_t < 128) m.set(raw_max_t);
         }
@@ -5087,7 +5097,12 @@ int main(int argc, char** argv) {
         if (!parsed) {
         if (a == "--suffix-draft") { o.suffix_draft = std::max(0, std::atoi(next("--suffix-draft"))); o.suffix_draft_set = true; }
         else if (a == "--mtp-max-t") { o.mtp_max_t = std::max(0, std::atoi(next("--mtp-max-t"))); o.mtp_max_t_set = true; }
-        else if (a == "--lookup-max-t") o.lookup_max_t = std::max(0, std::atoi(next("--lookup-max-t")));
+        else if (a == "--lookup-max-t") {
+            o.lookup_max_t = std::max(0, std::atoi(next("--lookup-max-t")));
+#ifdef STRATA_Q4_LITE
+            o.lookup_max_t_given = true;
+#endif
+        }
         else if (a == "--lookup-sizes") o.lookup_sizes = next("--lookup-sizes");
         else if (a == "--lookup-chain") o.lookup_chain = std::clamp(std::atoi(next("--lookup-chain")), 0, 7);
         else if (a == "--lookup-chain-min") o.lookup_chain_min = std::max(3, std::atoi(next("--lookup-chain-min")));
@@ -6499,6 +6514,9 @@ int main(int argc, char** argv) {
 #endif
 #if defined(STRATA_GPU_METAL)
         ld.metal_build = !strata::core::kqp_metal_enabled() || strata::kernels::kVerifyMaxT < 12;
+#endif
+#ifdef STRATA_Q4_LITE
+        ld.max_verify_long_t = (int) strata::kernels::kVerifyLongT;
 #endif
         o.lookup_max_t = strata::core::default_lookup_max_t(ld);
     }
@@ -10446,6 +10464,32 @@ int main(int argc, char** argv) {
         if (re_env != nullptr && re_env[0] != '\0')
             ki.host_ceiling.os_reserve_bytes = (uint64_t) ((std::max)(0.0, std::atof(re_env)) * 1073741824.0);
 
+#if defined(STRATA_Q4_LITE) && defined(__linux__)
+        // E12: active cold-KV SSD spill tier when host RAM is tight (<=16-24 GB RAM hosts).
+        std::string e12_ssd_dir;
+        {
+            const char* ssd_env = ::strata::program::RuntimeConfig::value("STRATA_KV_SSD_SPILL");
+            const bool ssd_off = (ssd_env != nullptr && ssd_env[0] == '0' && ssd_env[1] == '\0');
+            const bool ssd_force = (ssd_env != nullptr && ssd_env[0] == '1' && ssd_env[1] == '\0');
+            if (!ssd_off) {
+                std::error_code dir_ec;
+                std::filesystem::path spill_p = !o.conversation_spill_dir.empty()
+                    ? std::filesystem::path(o.conversation_spill_dir)
+                    : std::filesystem::temp_directory_path(dir_ec);
+                if (!dir_ec && !spill_p.empty()) {
+                    std::filesystem::create_directories(spill_p, dir_ec);
+                    const auto sp = std::filesystem::space(spill_p, dir_ec);
+                    if (!dir_ec && sp.available > 0) {
+                        e12_ssd_dir = spill_p.string();
+                        ki.ssd_kv_spill_supported = true;
+                        ki.ssd_kv_spill_force = ssd_force;
+                        ki.ssd_spill_free_bytes = static_cast<uint64_t>(sp.available);
+                    }
+                }
+            }
+        }
+#endif
+
         // Price batch slots with slim sharing when auto slot_slim will be active (exact match to slot allocation below).
         const char* slim_env_pre = ::strata::program::RuntimeConfig::value("STRATA_SLOT_SLIM");
         const bool bds_env_pre = strata::program::batch_direct_slot::env_enabled(
@@ -10474,6 +10518,15 @@ int main(int argc, char** argv) {
             strata::core::qsa_set_kv_resident(o.kv_resident);
             if (kplan.disable_kv_grow) o.kv_grow = false;
             if (kplan.enable_lazy_host) strata::core::qsa_set_kv_host_lazy(true);
+#if defined(STRATA_Q4_LITE) && defined(__linux__)
+            if (kplan.enable_ssd_kv_spill && !e12_ssd_dir.empty()) {
+                strata::core::qsa_set_kv_host_lazy(true);
+                strata::core::qsa_set_kv_host_ssd_dir(e12_ssd_dir);
+                std::fprintf(stderr, "strata generate: E12 active cold-KV SSD spill enabled (dir=%s, %.2f GiB disk free, %.2f GiB cold KV max; STRATA_KV_SSD_SPILL=0 disables)\n",
+                             e12_ssd_dir.c_str(), (double) ki.ssd_spill_free_bytes / 1073741824.0,
+                             (double) kplan.host_kv_full_bytes / 1073741824.0);
+            }
+#endif
             if (kplan.lifted_explicit) {
                 std::fprintf(stderr, "strata generate: auto KV-spill: lifted --kv-resident %lld -> %lld "
                                      "cells so batched QSA stream_opt stays active\n",
@@ -19148,6 +19201,26 @@ int main(int argc, char** argv) {
                 kvg_top = std::max<int64_t>(0, xcache.slots() - min_pf_slots);
         }
         kvg_start(kvg_top);
+#ifdef STRATA_Q4_LITE
+        // E9: wide lossless suffix-copy verify (24-32 tok) falls back cleanly to 12 when >25% of experts spill off-GPU.
+        if (o.lookup_max_t > 12 && !o.lookup_max_t_given && g.n_layers > 0 && g.n_expert > 0) {
+            const int64_t total_exp_e9 = g.n_layers * g.n_expert;
+            const int64_t res_exp_e9 = (int64_t) xcache.slots() + (peer.valid() ? (int64_t) peer.resident() : int64_t{0});
+            if (res_exp_e9 < (total_exp_e9 * 3) / 4) {
+                const int prev_lmt = o.lookup_max_t;
+                o.lookup_max_t = 12;
+                if (!o.bw_deep_spec && o.spec > 12) o.spec = std::max(12, o.mtp_max_t > 0 ? o.mtp_max_t : 8);
+                std::fprintf(stderr, "strata generate: E9 wide-lookup fallback: clamping auto --lookup-max-t %d -> 12 "
+                                     "(resident experts %lld/%lld < 75%%)\n",
+                             prev_lmt, (long long) res_exp_e9, (long long) total_exp_e9);
+            } else {
+                std::fprintf(stderr, "strata generate: E9 wide lossless suffix-copy verify active "
+                                     "(--lookup-max-t %d, kVerifyLongT=%d, resident experts %lld/%lld)\n",
+                             o.lookup_max_t, (int) strata::kernels::kVerifyLongT,
+                             (long long) res_exp_e9, (long long) total_exp_e9);
+            }
+        }
+#endif
         // the penalty-history buffer: one row per verify-window row (`penalty_rows`), each the last
         // `penalty_last_n` tokens that row's pick follows, -1 padded in front.  Allocated once at the cap for
         // the widest window; a request without penalties gets a null buffer and takes the byte-for-byte
@@ -30361,9 +30434,28 @@ int main(int argc, char** argv) {
                 // here it refused every first restore after a start (the adopted SSD tier's included).
                 sampled = false;
 #endif
+#if defined(STRATA_Q4_LITE) && defined(_WIN32) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+                // #8817: On Windows WDDM CUDA, skip conversation-cache restore if any card has < 256 MiB free so
+                // post-restore verify graph capture does not starve WDDM into nvlddmkm Event 153 TDR.
+                bool wddm_tight_restore = false;
+                if (sampled) {
+                    for (size_t k = 0; k < restore_free.size(); ++k) {
+                        if (restore_free[k] < (256ULL << 20)) {
+                            wddm_tight_restore = true;
+                            tight = (int) k;
+                            break;
+                        }
+                    }
+                }
+                if (sampled &&
+                    (wddm_tight_restore ||
+                     !strata::program::conv_cache::restore_fits(restore_free.data(), restore_ready.data(), restore_free.size(),
+                                                                strata::program::conv_cache::kRestoreFirstUseMib << 20))) {
+#else
                 if (sampled &&
                     !strata::program::conv_cache::restore_fits(restore_free.data(), restore_ready.data(), restore_free.size(),
                                                                strata::program::conv_cache::kRestoreFirstUseMib << 20)) {
+#endif
                     for (size_t k = 0; k < restore_free.size(); ++k)
                         if (!restore_ready[k] && restore_free[k] < (strata::program::conv_cache::kRestoreFirstUseMib << 20)) tight = (int) k;
                     std::fprintf(stderr, "strata serve: conversation cache: skip restore (%s has %lld MiB free and no copy stream "
@@ -33358,7 +33450,12 @@ int main(int argc, char** argv) {
                 // chunks as off; the writers' rows never depend on the read) and off where the read lends expert slots.
                 // STRATA_PIPED_CONCURRENT (above) and STRATA_BATCH_CONCURRENT_READ win when they are on.
                 static const int64_t py_tokens = strata::program::prefill_yield::tokens_setting(
-                    o.prefill_yield_tokens, ::strata::program::RuntimeConfig::value("STRATA_PREFILL_YIELD_TOKENS"), ::strata::program::RuntimeConfig::value("STRATA_Q4_ARCH"));
+                    o.prefill_yield_tokens, ::strata::program::RuntimeConfig::value("STRATA_PREFILL_YIELD_TOKENS"),
+                    ::strata::program::RuntimeConfig::value("STRATA_Q4_ARCH")
+#ifdef STRATA_Q4_LITE
+                    , true
+#endif
+                );
                 if (py_tokens > 0) {
                     namespace pyr = strata::program::prefill_yield;
                     static const bool py_exact = pyr::exact_setting(::strata::program::RuntimeConfig::value("STRATA_PREFILL_YIELD_TOKENS_EXACT"));

@@ -9407,6 +9407,29 @@ bool Verifier::instantiate_evicting(cudaGraphExec_t& ex, cudaGraph_t graph, cons
     // capture() reads as "captured" when it is not null)
     capture_oom_ = false;
     graphs_made_counter().fetch_add(1, std::memory_order_relaxed);
+#if defined(STRATA_Q4_LITE) && defined(_WIN32) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+    // #8817: On Windows WDDM CUDA, instantiating a new verify graph when < 192 MiB VRAM remains can push WDDM
+    // into page-out / nvlddmkm Event 153 TDR. Proactively evict older LRU graphs to keep safe WDDM headroom.
+    {
+        size_t fb_inst = 0, tb_inst = 0;
+        constexpr size_t kWddmGraphFloor = 192ULL << 20;
+        if (cudaMemGetInfo(&fb_inst, &tb_inst) == cudaSuccess && fb_inst < kWddmGraphFloor) {
+            bool ev = true;
+            while (ev && fb_inst < kWddmGraphFloor) {
+                if (!evict_batch_graph(key, ev, err, keep_single)) return false;
+                if (!ev && keep_t > 0) {
+                    if (!evict_window_graph(keep_t, ev, err)) return false;
+                }
+                if (ev && cudaMemGetInfo(&fb_inst, &tb_inst) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    break;
+                }
+            }
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
+#endif
     cudaGraphExec_t got = nullptr;
     cudaError_t ie = cudaGraphInstantiate(&got, graph, flags);
     // Never evict a working graph to instantiate the optional split top-k graph.
