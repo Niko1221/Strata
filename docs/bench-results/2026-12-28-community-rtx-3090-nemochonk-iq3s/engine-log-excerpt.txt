@@ -1,0 +1,26 @@
+== stock, first start ==
+[strata] 2026-12-28 19:26:40 engine started: ENGINE_STOCK\strata-nemochonk.exe --serve --model MODELS\NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf --ctx 1048576 --spec 1 --vram-reserve-mib 384 --vram-gib 0 --tmax 1024 --dmtp5 MODELS\NemoChonk-Nano-95B-A7B-DMTP5.strata --vision MODELS\NemoChonk-Nano-95B-A7B-Vision.strata --vision-mode cpu --ram-gib 33.16
+[ncx] ARCH NVIDIA GeForce RTX 3090: sm_86, 82 SMs, L2 6 MiB, VRAM 24.0 GiB (discrete) -> class Ampere, table: RTX 3090 sm_86 (82 SMs, 6 MiB L2, PCIe4 x16) nc-sm86 12-18 | w1 rows/warp 2, w2 passes 2, graphs on (T<=8), scratch 1/8 [16..128] slots, reserve 0.375 GiB, drafting default on, tmax 2048, experts int8 dp4a, int8 activations
+[ncx] PLAN: context 0.78 + trunk 2.45 + state 0.04 (kv_max 10.00 elastic) + scratch 0.80 + experts 18.05 (pool 7169) = 23.19 GiB of budget 23.57 GiB
+[ncx] host link 13.4 GB/s (pinned H2D): CPU experts off (off at >= 18 GB/s)
+[ncx] experts: POOL 7467 exact-size hot slots + 128 scratch x 2.58 MiB (17.40 GiB VRAM, elastic VMM), pinned RAM 33.16 GiB, pageable RAM 0.00 GiB, seeded 7467 hot experts in 52.9s
+[ncx] READY: trunk 2.68 GiB + experts 17.40 GiB (pool) + state 0.03 GiB; GPU used 22.55 GiB of 24.00 GiB (plan 23.19 GiB, delta -659 MiB); load 54.7s
+[ncx] DMTP-5 loaded: 512/512 experts (939.0 MiB, top_k=10, rmode=0), 2b proxy 32768+512 (30.5 MiB), INT8 KV ring W=8192 (4.1 MiB), zero-history gdp_commit (32 GDP layers, 9.0 MiB), total delta 1106.0 MiB (1.080 GiB) in 0.8s
+[ncx] serve: speculative decode on (experts in VRAM 52%, expected hit mass 88%)
+
+== combined, first start ==
+[strata] 2026-12-28 19:28:48 engine started: ENGINE_COMBINED\strata-nemochonk.exe --serve --model MODELS\NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf --ctx 1048576 --spec 1 --vram-reserve-mib 384 --vram-gib 0 --tmax 1024 --dmtp5 MODELS\NemoChonk-Nano-95B-A7B-DMTP5.strata --vision MODELS\NemoChonk-Nano-95B-A7B-Vision.strata --vision-mode cpu --ram-gib 33.16
+[ncx] ARCH NVIDIA GeForce RTX 3090: sm_86, 82 SMs, L2 6 MiB, VRAM 24.0 GiB (discrete) -> class Ampere, table: RTX 3090 sm_86 (82 SMs, 6 MiB L2, PCIe4 x16) nc-sm86 12-18 | w1 rows/warp 2, w2 passes 2, graphs on (T<=8), scratch 1/8 [16..16] slots, reserve 0.375 GiB, drafting default on, tmax 2048, experts int8 dp4a, int8 activations
+[ncx] PLAN: context 0.78 + trunk 2.45 + state 0.04 (kv_max 10.00 elastic) + scratch 0.80 + experts 18.05 (pool 7169) = 23.19 GiB of budget 23.57 GiB
+[ncx] host link 13.4 GB/s (pinned H2D): CPU experts explicit (16 threads)
+[ncx] CPU experts: 16 threads (avx2), misses of decode steps are computed in place from RAM; promotion after 3 misses
+[ncx] experts: POOL 7699 exact-size hot slots + 16 scratch x 2.58 MiB (17.66 GiB VRAM, elastic VMM), pinned RAM 33.16 GiB, pageable RAM 0.00 GiB, seeded 7699 hot experts in 52.8s
+[ncx] READY: trunk 2.45 GiB + experts 17.66 GiB (pool) + state 0.03 GiB; GPU used 22.55 GiB of 24.00 GiB (plan 23.19 GiB, delta -659 MiB); load 54.7s
+[ncx] DMTP-5 loaded: 512/512 experts (939.0 MiB, top_k=10, rmode=0), 2b proxy 32768+512 (30.5 MiB), INT8 KV ring W=8192 (4.1 MiB), zero-history gdp_commit (32 GDP layers, 9.0 MiB), total delta 1106.0 MiB (1.080 GiB) in 1.5s
+[ncx] serve: speculative decode on (experts in VRAM 54%, expected hit mass 89%)
+[c2] written tokens run as 29 graphs, 682 kernels (attention on every row), captured in 136 ms, 6.0 MiB of VRAM
+[c2] windows of 2 tokens run as 29 graphs, 810 kernels (attention on every row), captured in 6 ms, 10.0 MiB of VRAM
+[c2] windows of 4 tokens run as 29 graphs, 821 kernels (attention on every row), captured in 7 ms, 8.0 MiB of VRAM
+[c2] windows of 3 tokens run as 29 graphs, 821 kernels (attention on every row), captured in 5 ms, 10.0 MiB of VRAM
+[c2] written tokens run as 29 graphs, 722 kernels (attention on the best rows), captured in 4 ms, 6.0 MiB of VRAM
+
