@@ -64,6 +64,65 @@ ExecutionContract make_bitwise_contract(Backend backend = Backend::cpu, bool res
 } // namespace
 
 int main() {
+    // With an explicit route, scheduling must resolve against the same
+    // acceptance, memory, admission and evidence policies as verification.
+    {
+        auto c = make_bitwise_contract();
+        auto s = make_valid_scheduler();
+        s.budget.verifier_rows = 3;
+        c.features.emplace().cancel = true;
+        CHECK(!EngineBuilder{}.with_contract(c).with_scheduler(s).build());
+
+        ExecutionCapabilities caps{};
+        caps.max_sequences = caps.max_decode_rows = 4;
+        caps.features.private_state = caps.features.cancel = true;
+        caps.quality = Quality::bitwise;
+        caps.kv = memory::KvFormat::Fp16;
+        const auto build = [&] {
+            return EngineBuilder{}.with_capabilities(caps).with_contract(c).with_scheduler(s).build();
+        };
+        CHECK(build().error == BuildError::unsupported_execution);
+        caps.split_windows = true;
+        auto split = build();
+        CHECK(split && split.plan.execution.split());
+        CHECK(split.plan.execution.sequences == 4 && split.plan.execution.decode_rows == 3);
+        caps.max_decode_rows = 2;
+        CHECK(build().plan.execution.decode_rows == 2);
+        caps.features.cancel = false;
+        CHECK(!build());
+        caps.features.cancel = true;
+        caps.kv = memory::KvFormat::Bf16;
+        CHECK(!build());
+        caps.kv = memory::KvFormat::Fp16;
+        caps.quality = Quality::unchecked;
+        CHECK(!build());
+        caps.quality = Quality::bitwise;
+        c.evidence_required = EvidenceKind::none;
+        CHECK(build().error == BuildError::evidence_missing);
+        c.evidence_required = EvidenceKind::bitwise_parity;
+        s.admission.allow_clone = true;
+        s.admission.block = 256;
+        CHECK(build().error == BuildError::unsupported_execution);
+        caps.features.shared_prefix = true;
+        CHECK(build());
+        s.drafter.kind = DrafterKind::mtp;
+        s.drafter.max_draft_tokens = 1;
+        CHECK(!build());
+        caps.draft = {DrafterKind::mtp, 1, true, false};
+        CHECK(build());
+    }
+
+    // The compiled window must fit the actual verifier, including for callers
+    // that have not yet supplied a per-route capability declaration.
+    {
+        auto c = make_bitwise_contract();
+        auto s = make_valid_scheduler();
+        s.budget.verifier_rows = 3;
+        auto legacy = EngineBuilder{}.with_contract(c).with_scheduler(s).build();
+        CHECK(legacy && legacy.plan.verification.rows == 3);
+        CHECK(legacy.plan.effective_window_rows == 3);
+    }
+
     // Missing inputs rejected cleanly.
     {
         EngineBuilder empty;

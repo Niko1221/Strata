@@ -79,9 +79,12 @@ std::vector<LayerWeightFact> make_layers(bool nvfp4_w4a4_ready) {
 CompiledEngine make_engine(const backends::ProviderContract& provider,
                            const std::vector<LayerWeightFact>& layers,
                            Slice<SettingKV> settings,
-                           bool fp4_tc_runnable = true) {
+                           bool fp4_tc_runnable = true,
+                           int verifier_rows = 24,
+                           std::optional<execution::ExecutionCapabilities> capabilities = {}) {
     EngineSpec spec{};
     spec.settings = settings;
+    spec.capabilities = capabilities;
     spec.provider = &provider;
     spec.model = models::qwen4::kDescriptor;
     spec.layers = {layers.data(), layers.size()};
@@ -111,7 +114,7 @@ CompiledEngine make_engine(const backends::ProviderContract& provider,
     spec.scheduler.memory_policy.total_slots = 1024;
     spec.scheduler.prepared.kv = memory::KvFormat::Fp16;
     spec.scheduler.backend_caps = {provider.backend, 32, 8, true, true, 16};
-    spec.scheduler.budget = {24, 8ull << 30, 1ull << 30};
+    spec.scheduler.budget = {verifier_rows, 8ull << 30, 1ull << 30};
     spec.scheduler.prefill.depth = 16;
     spec.scheduler.reported_device_code = provider.profile.hardware_code;
 
@@ -142,6 +145,23 @@ ChunkDispatchRequest base_req(const CompiledEngine* eng) {
     r.allow_fp4_row_scale = true;
     r.allow_fp4_wide_batch = true;
     return r;
+}
+
+void test_compiled_window_budget() {
+    const auto provider = cuda_contract(120, 170);
+    const auto layers = make_layers(false);
+    execution::ExecutionCapabilities caps{};
+    caps.backend = Backend::cuda;
+    caps.max_sequences = caps.max_decode_rows = 4;
+    caps.features.private_state = true;
+    caps.kv = memory::KvFormat::Fp16;
+    caps.quality = execution::Quality::bitwise;
+    CHECK(!make_engine(provider, layers, {}, true, 3, caps).ok());
+    caps.split_windows = true;
+    const auto engine = make_engine(provider, layers, {}, true, 3, caps);
+    CHECK(engine.ok() && engine.plan.execution.split());
+    CHECK(prepare_decode_window(engine, {3}).valid);
+    CHECK(!prepare_decode_window(engine, {4}).valid);
 }
 
 void test_gdn_double_stage_capability_thresholds() {
@@ -342,6 +362,7 @@ void test_sm100_w4a4_defense_in_depth_and_invalid_inputs() {
 } // namespace
 
 int main() {
+    test_compiled_window_budget();
     test_gdn_double_stage_capability_thresholds();
     test_qsa_unified_dispatch_no_shadowing();
     test_all_exec_modes_and_dense_fp4_and_batch_width();

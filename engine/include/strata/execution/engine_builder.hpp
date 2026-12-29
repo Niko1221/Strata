@@ -13,6 +13,7 @@
 
 #include "strata/backends/provider.hpp"
 #include "strata/execution/capabilities.hpp"
+#include "strata/execution/execution_capabilities.hpp"
 #include "strata/execution/numerical_contract.hpp"
 #include "strata/execution/plan.hpp"
 #include "strata/execution/runtime_policy.hpp"
@@ -58,6 +59,7 @@ struct ExecutionContract {
     AcceptancePolicy acceptance{};
     EvidenceKind evidence_required = EvidenceKind::none;
     BoundedDrift drift_limits{};
+    std::optional<ExecutionFeatures> features;
 
     constexpr bool evidence_satisfied() const noexcept {
         switch (numerical.quality) {
@@ -86,7 +88,7 @@ struct ExecutionContract {
 };
 
 struct DrafterPolicy {
-    enum class Kind : std::uint8_t { none, mtp, dfly2, dspark, dmtp, suffix, external };
+    using Kind = DrafterKind;
     Kind kind = Kind::none;
     int max_draft_tokens = 0;
     SpecPolicy spec{};
@@ -164,6 +166,7 @@ enum class BuildError : std::uint8_t {
     model_geometry_mismatch,
     backend_unsupported_nvfp4,
     sensitive_tensor_nvfp4,
+    unsupported_execution,
 };
 
 struct BuiltExecutionPlan {
@@ -177,6 +180,7 @@ struct BuiltExecutionPlan {
     int moe_max_active_groups = 0;
     models::FamilyId family = models::FamilyId::unknown;
     Nvfp4ExecutionPlan nvfp4{};
+    ExecutionSchedule execution{};
 };
 
 struct BuildResult {
@@ -190,6 +194,18 @@ struct BuildResult {
 
 class EngineBuilder {
 public:
+    EngineBuilder& with_capabilities(const ExecutionCapabilities& caps) noexcept {
+        capabilities_ = caps;
+        return *this;
+    }
+
+    // Engines with a native verifier can resolve the schedule alone. No
+    // kernel, memory placement or numerical evidence is inferred here.
+    ExecutionSchedule build_schedule(const ExecutionRequest& request, int available_rows) const noexcept {
+        if (!capabilities_) return {0, 0, "missing execution capabilities"};
+        return resolve_execution(*capabilities_, request, available_rows);
+    }
+
     EngineBuilder& with_contract(ExecutionContract contract) noexcept {
         contract_ = contract;
         has_contract_ = true;
@@ -413,6 +429,23 @@ public:
             return {BuildError::verification_unavailable, "backend cannot execute requested verification plan", {}};
         }
 
+        ExecutionSchedule execution{};
+        if (capabilities_) {
+            ExecutionRequest req{};
+            req.backend = config_.backend_caps.backend;
+            req.sequences = contract_.acceptance.max_slots;
+            req.required = contract_.features.value_or(ExecutionFeatures{});
+            req.required.shared_prefix |= config_.admission.allow_clone;
+            req.kv = policy.kv_format();
+            req.drafter = config_.drafter.kind;
+            req.draft_tokens = config_.drafter.max_draft_tokens;
+            req.quality = contract_.numerical.quality;
+            execution = build_schedule(req, verification.rows);
+            if (!execution) return {BuildError::unsupported_execution, execution.error, {}};
+        } else if (contract_.features) {
+            return {BuildError::unsupported_execution, "missing execution capabilities", {}};
+        }
+
         std::uint64_t allocatable = 0;
         if (config_.has_device_caps) {
             const DeviceCapabilities dev(config_.backend_caps.backend, config_.reported_device_code,
@@ -423,7 +456,8 @@ public:
         BuiltExecutionPlan built{};
         built.verification = verification;
         built.runtime_policy = std::move(policy);
-        built.effective_window_rows = effective_rows;
+        built.effective_window_rows = verification.rows;
+        built.execution = execution;
         built.allocatable_bytes = allocatable;
         built.backend = config_.backend_caps.backend;
         built.evidence = contract_.evidence_required;
@@ -435,6 +469,7 @@ public:
     }
 
 private:
+    std::optional<ExecutionCapabilities> capabilities_;
     ExecutionContract contract_{};
     SchedulerConfig config_{};
     operations::MoEBlockDesc moe_{};
