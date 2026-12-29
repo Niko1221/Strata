@@ -24,6 +24,8 @@ public:
     NativeHead& operator=(const NativeHead&) = delete;
 
     bool load(const std::vector<std::string>& shards, int64_t n_in, int64_t n_out, std::string& err, int peer_device = -1);
+    /// The VRAM `load` takes for the head's weights and their packed Q6_K copy, read from the index: nothing is allocated.
+    static bool vram_bytes_for(const std::vector<std::string>& shards, uint64_t& out, std::string& err);
     void unload();
     /// Moves the loaded weights from VRAM to mapped pinned host memory (a card too short for it: every logits row then reads them over PCIe).  False: not loaded, already
     /// on the host, or a repacked layout that stays in VRAM.

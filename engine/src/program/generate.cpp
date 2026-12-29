@@ -8595,9 +8595,22 @@ int main(int argc, char** argv) {
                    (i == 0 ? 0 : (int64_t) carve_bytes(lb, le));
         };
         std::vector<double> layer_ms((size_t) ns);
+#if defined(STRATA_USE_HIP) && !defined(_WIN32)
+        // The cache sizing pays for two things this search used to leave out: the 512 MiB the first card keeps for what is allocated after
+        // its cache (#10791, below) and, with the drafter on that card, the head, which stays on the last one.
+        const int64_t first_late = !strata::qwen_defaults_026() && spill_discrete_gpu() ? int64_t{512} << 20 : 0;
+        uint64_t last_head = 0;
+        if ((mtp_first || df2_first) && !o.native_head_gguf.empty() && !strata::core::NativeHead::vram_bytes_for(o.native_head_shards, last_head, err)) {
+            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            return 1;
+        }
+#endif
         for (int i = 0; i < ns; ++i) {
             const int dev = i == 0 ? 0 : stages[(size_t) i - 1]->dev;
             cap[(size_t) i] = stage_room(i == 0 ? -1 : dev, i > 0, (mtp_first || df2_first) ? i == 0 : i + 1 == ns, true);
+#if defined(STRATA_USE_HIP) && !defined(_WIN32)
+            cap[(size_t) i] = std::max<int64_t>(cap[(size_t) i] - (i == 0 ? first_late : i + 1 == ns ? (int64_t) last_head : 0), 0);
+#endif
             int sms = 0, khz = 0;
             cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
             if (cudaDeviceGetAttribute(&khz, cudaDevAttrClockRate, dev) != cudaSuccess || khz <= 0) khz = 1800000;

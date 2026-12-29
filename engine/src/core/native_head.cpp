@@ -125,6 +125,25 @@ void NativeHead::unload() {
     device_ = -1;
 }
 
+bool NativeHead::vram_bytes_for(const std::vector<std::string>& shards, uint64_t& out, std::string& err) {
+    try {
+        const strata::GgufModel model(shards);
+        const strata::TensorInfo* tensor = model.find("output.weight");
+        if (!tensor || !strata::kernels::native_mmvq_supported((int) tensor->type) || tensor->shape.size() != 2) {
+            err = "native head: expected a natively supported output.weight";
+            return false;
+        }
+        const int n_in = (int) tensor->shape[0], n_out = (int) tensor->shape[1];
+        out = strata::kernels::native_mmvq_weight_bytes((int) tensor->type, n_in, n_out);
+        if (tensor->type == 14 && strata::kernels::native_q6_k_packed_enabled())
+            out += strata::kernels::native_q6_k_packed_bytes(n_in, n_out);
+        return true;
+    } catch (const std::exception& error) {
+        err = std::string("native head: ") + error.what();
+        return false;
+    }
+}
+
 bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int64_t n_out, std::string& err,
                       int peer_device) {
     if (loaded()) { err = "native head is already loaded"; return false; }
