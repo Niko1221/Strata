@@ -1908,6 +1908,7 @@ struct Model::Impl {
     // rc_off + slot] = the fill's gen) once its copies are; a tick's table entries go in one launch a device (tab_set,
     // from rc_upd: mapped, [2 x kRcUpd])
     int recent_n = std::max(0, (int) env_f("DS4_RECENT", 0.0f));
+    bool recent_from_land = false;   // true when recent_n was enabled solely for DS4_STREAM/DS4_LAND (#11365)
     const int recent_fills = std::max(1, (int) env_f("DS4_RECENT_FILLS", 2.0f));
     const int recent_need = std::max(1, (int) env_f("DS4_RECENT_NEED", 2.0f));
     const int recent_win = std::max(1, (int) env_f("DS4_RECENT_WIN", 8.0f));
@@ -3352,12 +3353,15 @@ struct Model::Impl {
                          tp_rec.indexer_scores_mb, tp_rec.recent_slots, c_inflight, tp_rec.cache_threads,
                          tp_rec.dspark_hot_experts, (int) tp_rec.suffix_lookahead);
         }
+        const bool tp_wants_recent = tp_rec.active && tp_rec.force_recent && o.expert_cache;
+        const bool land_wants_recent = chunk > 0 && pk.gguf && ln_land && !lane_env_off();
         const float def_recent =
-            (chunk > 0 && pk.gguf && ((ln_land && !lane_env_off()) || (tp_rec.active && tp_rec.force_recent && o.expert_cache)))
+            (chunk > 0 && pk.gguf && ((ln_land && !lane_env_off()) || tp_wants_recent))
                 ? (tp_rec.active ? (float) tp_rec.recent_slots
                                  : (devs.size() == 1 && gpu_expert_share() < 0.25 ? 8.0f : (float) tp_rec.recent_slots))
                 : 0.0f;
         recent_n = std::max(0, (int) env_f("DS4_RECENT", def_recent));
+        recent_from_land = land_wants_recent && !tp_wants_recent && std::getenv("DS4_RECENT") == nullptr && recent_n > 0;
         if (chunk > 0) {
             chunk = std::min(kMaxChunk, std::max(dc != nullptr ? 16 : 256, chunk / 16 * 16));
             eg_cap = (size_t) chunk;
@@ -4213,6 +4217,9 @@ struct Model::Impl {
             c_accd.resize((size_t) NH * S * DQ * (E / NH));
             c_yd.resize(S * E);
         }
+        // #11365: When DS4_STREAM=1 is opted in on a first run, probe CPU-RAM vs PCIe H2D before
+        // reserving streaming staging VRAM or shrinking hot VRAM expert slots for recent_n.
+        probe_stream_before_place();
         // the experts: VRAM slots in what each device has left (after the PCIe lane's staging slots), the rest on the host
         if (!lane_alloc(err)) return false;
         if (!place_experts(err)) return false;
@@ -7280,9 +7287,168 @@ struct Model::Impl {
                          w >= 0 ? (w ? ", DS4_STREAM_WIN=1" : ", DS4_STREAM_WIN=0") : "",
                          d >= 0 ? (d ? ", DS4_LAND=1" : ", DS4_LAND=0") : "");
     }
+    // #11365: Lightweight CPU-RAM vs PCIe H2D bandwidth pre-probe before lane_alloc()/place_experts().
+    // Avoids reserving PCIe staging VRAM or shrinking hot VRAM experts when PCIe transfer alone
+    // is clearly slower than host RAM streaming on the first DS4_STREAM=1 run.
+    void probe_stream_before_place() {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+        if (!pk.gguf || !ln_one || !one_auto || lane_env_off() || std::getenv("DS4_STREAM_FORCE") != nullptr) return;
+        const Layer* probe_l = nullptr;
+        for (const Layer& l : L)
+            if (lane_layer_ok(l) && l.dev == 0 && l.blob > 0 && l.n_exp > 0) { probe_l = &l; break; }
+        if (probe_l == nullptr || devs.empty()) return;
+        const size_t bytes = align256(probe_l->blob);
+        Dev& d = devs[0];
+        if (cudaSetDevice(d.id) != cudaSuccess) { cudaGetLastError(); return; }
+        void *h_buf = nullptr, *d_buf = nullptr;
+        if (cudaHostAlloc(&h_buf, bytes, cudaHostAllocPortable) != cudaSuccess ||
+            cudaMalloc(&d_buf, bytes) != cudaSuccess) {
+            if (h_buf) cudaFreeHost(h_buf);
+            if (d_buf) cudaFree(d_buf);
+            cudaGetLastError();
+            return;
+        }
+        std::memset(h_buf, 0x5A, bytes);
+        // Measure PCIe H2D latency for 1 expert blob (2 warmup + 5 timed, median)
+        for (int i = 0; i < 2; ++i) cudaMemcpyAsync(d_buf, h_buf, bytes, cudaMemcpyHostToDevice, d.st);
+        cudaStreamSynchronize(d.st);
+        double pcie_t[5] = {};
+        for (int i = 0; i < 5; ++i) {
+            const double a = now_ms();
+            cudaMemcpyAsync(d_buf, h_buf, bytes, cudaMemcpyHostToDevice, d.st);
+            cudaStreamSynchronize(d.st);
+            pcie_t[i] = now_ms() - a;
+        }
+        std::sort(pcie_t, pcie_t + 5);
+        const double pcie_ms = pcie_t[2];
+        // Measure host RAM read bandwidth for 1 expert blob across physical cores on node 0
+        const int nth = std::max(1, (int) std::min<size_t>(cores.empty() ? 1u : cores[0].size(), 16u));
+        std::vector<uint64_t> sinks((size_t) nth, 0);
+        auto ram_pass = [&]() {
+            std::vector<std::thread> ts;
+            ts.reserve((size_t) nth);
+            const uint64_t* base = (const uint64_t*) h_buf;
+            const size_t n64 = bytes / 8;
+            for (int t = 0; t < nth; ++t) {
+                ts.emplace_back([&, t]() {
+                    const size_t i0 = (size_t) t * n64 / (size_t) nth;
+                    const size_t i1 = (size_t) (t + 1) * n64 / (size_t) nth;
+                    uint64_t acc = 0;
+                    for (size_t i = i0; i < i1; i += 8) acc ^= base[i];
+                    sinks[(size_t) t] = acc;
+                });
+            }
+            for (auto& th : ts) th.join();
+        };
+        ram_pass();
+        double ram_t[5] = {};
+        for (int i = 0; i < 5; ++i) {
+            const double a = now_ms();
+            ram_pass();
+            ram_t[i] = now_ms() - a;
+        }
+        std::sort(ram_t, ram_t + 5);
+        const double ram_ms = ram_t[2];
+        cudaFree(d_buf);
+        cudaFreeHost(h_buf);
+        cudaGetLastError();
+        if (strata::ds4::stream_preprobe_loses(pcie_ms, ram_ms, probe_l->k_exp)) {
+            ln_one = false;
+            one_auto = false;
+            if (env_tri("DS4_STREAM_WIN") < 0) ln_win = false;
+            if (env_tri("DS4_LAND") < 0) ln_land = false;
+            if (recent_from_land) {
+                recent_n = 0;
+                recent_from_land = false;
+            }
+            gg::iq_cpu_iq1s_rows(false);
+            std::fprintf(stderr,
+                         "ds4: PCIe pre-probe: 1 expert H2D %.3f ms vs host RAM read %.3f ms x %d picks -> disabling "
+                         "DS4_STREAM before expert placement so 100%% of VRAM stays in hot experts (#11365)\n",
+                         pcie_ms, ram_ms, probe_l->k_exp);
+        }
+#endif
+    }
+
+    // #11365: When full lane_setup() disables streaming on a first run, immediately reclaim any
+    // reserved recent_n landing slots back into hot VRAM experts so zero VRAM slots sit idle.
+    void reclaim_recent_slots_to_vram() {
+        if (!recent_from_land || !pk.gguf) return;
+        size_t maxb = 0;
+        for (const Layer& l : L)
+            if (l.rc_n > 0) maxb = std::max(maxb, l.blob);
+        if (maxb == 0) return;
+        uint8_t *stage = nullptr, *stage2 = nullptr;
+        if (cudaHostAlloc((void**) &stage, maxb, cudaHostAllocPortable) != cudaSuccess ||
+            cudaHostAlloc((void**) &stage2, maxb, cudaHostAllocPortable) != cudaSuccess) {
+            if (stage) cudaFreeHost(stage);
+            if (stage2) cudaFreeHost(stage2);
+            cudaGetLastError();
+            return;
+        }
+        int total_reclaimed = 0;
+        for (Layer& l : L) {
+            if (l.rc_n <= 0 || l.mtp) continue;
+            std::vector<int> cand;
+            cand.reserve((size_t) l.n_exp);
+            for (int e = 0; e < l.n_exp; ++e)
+                if (l.slot[(size_t) e] < 0 && l.peer_dev[(size_t) e] < 0) cand.push_back(e);
+            std::stable_sort(cand.begin(), cand.end(), [&](int a, int b) { return l.heat[(size_t) a] > l.heat[(size_t) b]; });
+            const int take = std::min<int>(l.rc_n, (int) cand.size());
+            int filled = 0;
+            for (int i = 0; i < take; ++i) {
+                const int e = cand[(size_t) i];
+                const int vslot = l.rc_base + i;
+                if (!read_mx(l, e, stage)) break;
+                bool ok = true;
+                for (int m = 0; m < l.nm && ok; ++m) {
+                    const Layer& x = member(l, m);
+                    cudaSetDevice(devs[(size_t) x.dev].id);
+                    if (l.nm > 1) blob_to_half(l, stage, m, stage2);
+                    ok = cudaMemcpy(sat(l, x, vslot, unit(l)), l.nm > 1 ? stage2 : stage,
+                                    unit(l), cudaMemcpyHostToDevice) == cudaSuccess;
+                }
+                if (!ok) { cudaGetLastError(); break; }
+                l.slot[(size_t) e] = vslot;
+                if (l.nm == 1) set_vm(l, e, vslot);
+                ++filled;
+            }
+            if (filled > 0) {
+                for (int m = 0; m < l.nm; ++m) {
+                    Layer& x = member(l, m);
+                    std::vector<unsigned long long> tab((size_t) l.n_exp, 0ull);
+                    for (int e = 0; e < l.n_exp; ++e)
+                        if (l.slot[(size_t) e] >= 0)
+                            tab[(size_t) e] = (unsigned long long) sat(l, x, l.slot[(size_t) e], unit(x));
+                    cudaSetDevice(devs[(size_t) x.dev].id);
+                    cudaMemcpy(x.vram_tab, tab.data(), tab.size() * 8, cudaMemcpyHostToDevice);
+                }
+                l.n_vram += filled;
+                l.rc_base += filled;
+                l.rc_n -= filled;
+                if (l.rc_n == 0) {
+                    l.rc_exp.clear();
+                    l.rc_fill.clear();
+                    l.rc_land.clear();
+                }
+                total_reclaimed += filled;
+            }
+        }
+        cudaFreeHost(stage);
+        cudaFreeHost(stage2);
+        cudaGetLastError();
+        if (total_reclaimed > 0) {
+            recent_n = 0;
+            recent_from_land = false;
+            std::fprintf(stderr,
+                         "ds4: reclaimed %d unused streaming landing slots into hot VRAM experts (#11365)\n",
+                         total_reclaimed);
+        }
+    }
+
     // after the PCIe lane's timing (lane_setup): the one-GPU path on by default stays on only if some layer streams
-    // CPU-lane experts; else v1.1.27's path for the run - the copies' pins given back (the VRAM it placed experts
-    // around stays as placed until the next start, which the times file then starts on v1.1.27's path)
+    // CPU-lane experts; else v1.1.27's path for the run - the copies' pins given back and unused recent landing slots
+    // immediately refilled with hot VRAM experts (#11365)
     void one_gpu_plan() {
         if (!one_auto) return;
         bool streams = false;
@@ -7299,6 +7465,7 @@ struct Model::Impl {
         if (env_tri("DS4_STREAM_WIN") < 0) ln_win = false;
         if (env_tri("DS4_LAND") < 0) ln_land = false;
         gg::iq_cpu_iq1s_rows(false);
+        reclaim_recent_slots_to_vram();
         double gb = 0;
         if (ln_zc && env_tri("DS4_STREAM_ZC") < 0) {   // (nothing pulls them: the RAM unlocked again)
             for (size_t c = 0; c < zc_chunk.size() && c < ram_chunks.size(); ++c)
