@@ -48,8 +48,6 @@ for (const scheme of ['light', 'dark']) {
   const problems = []; page.on('pageerror', e => problems.push(e.message));
   await page.goto(`${base}/#/chat`);
   await page.waitForTimeout(2000);
-  const skip = page.getByText('Go straight to the app');
-  if (await skip.count()) { await skip.click(); await page.waitForTimeout(600); }
   await page.getByRole('button', { name: 'New chat' }).first().click();
   await page.waitForTimeout(600);
   await page.getByRole('button', { name: /Choose model/ }).first().click();

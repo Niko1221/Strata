@@ -19,7 +19,7 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(1, str(HERE.parent))
 import setup  # noqa: E402
 import strata_mcp as M  # noqa: E402
-from strata_control import hy4_family, hy4_fit  # noqa: E402
+from strata_control import hy4_family, hy4_fit, hy4_gguf  # noqa: E402
 
 
 def tiny_files(names=("Hy4-Flash-SQ-64.strata", hy4_family.ENGRAM_FILE)) -> tuple:
@@ -38,7 +38,7 @@ class Table(unittest.TestCase):
         legacy = list(fam.get("legacy_models", {}))
         self.assertEqual(set(legacy), set(hy4_fit.BUILDS))
         self.assertEqual([b for b in fam["models"] if fam["models"][b]["format"] == "strata"], [])
-        self.assertEqual([b for b in fam["models"] if fam["models"][b]["format"] == "gguf"], ["IQ2_CH", "IQ2_AH", "Q4_K_M"])
+        self.assertEqual([b for b in fam["models"] if fam["models"][b]["format"] == "gguf"], list(hy4_gguf.ORDER))
         self.assertEqual(fam["arch"], "hy4flash")
         self.assertEqual(fam["tag"], "hy4-flash-")
         for b in legacy:
@@ -509,7 +509,7 @@ class MacHy4Flash(unittest.TestCase):
             rows_32 = s.model_table(self._mac_hw(32.0))
             fam_32 = next(f for f in rows_32 if f["family"] == "hy4-flash")
             by_32 = {x["model"]: x for x in fam_32["sizes"]}
-            self.assertEqual([k for k in by_32 if by_32[k].get("format") == "gguf"], ["IQ2_CH", "IQ2_AH", "Q4_K_M"])
+            self.assertEqual([k for k in by_32 if by_32[k].get("format") == "gguf"], list(hy4_gguf.ORDER))
             self.assertEqual([k for k in by_32 if by_32[k].get("format") != "gguf"], ["SQ-64", "SQ-96", "SQ-128"])
             self.assertTrue(fam_32["images"])
             self.assertTrue(by_32["IQ2_CH"]["hy4"]["unified"])
@@ -656,7 +656,7 @@ class MacHy4Flash(unittest.TestCase):
     def test_interactive_install_hy4_flash_offers_gguf_builds_not_legacy_strata(self):
         from strata_control import hy4_gguf
         lines = setup.hy4_gguf_menu_lines(12.0, 64.0, False)
-        self.assertEqual([b for b, _ in lines], ["IQ2_CH", "IQ2_AH", "Q4_K_M"])
+        self.assertEqual([b for b, _ in lines], list(hy4_gguf.ORDER))
         self.assertEqual([b for b, t in lines if "(recommended)" in t], ["IQ2_CH"])
         ns = mock.Mock(model=None, context=None, vision="auto", drafter=None, mtp=None, yes=True)
         with mock.patch.object(hy4_family, "sources", return_value=[]), \

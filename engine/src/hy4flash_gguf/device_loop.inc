@@ -65,16 +65,17 @@ bool forward_device_loop(DenseResidency& dense,KvCache& cache,const Geometry& g,
     const std::function<bool()>& cancel,const std::function<void(int32_t)>& emit,DeviceLoopState& result,std::string& error) {
 #if CUDART_VERSION >= 13000 && defined(STRATA_HY4_FLASH_GPU_SAMPLER)
     const int T=draft_tokens+1,base=cache.len;
-    if(!dense.work||T<2||T>8||g.idx_kpool!=4||g.engram_ngram_size!=3||remaining<T||remaining>8192)return false;
+    if(!dense.work||!dense.file||dense.file->no_engram||T<2||T>8||g.idx_kpool!=4||g.engram_ngram_size!=3||remaining<T||remaining>8192)return false;
     auto& w=*dense.work;auto& gg=dense.file->gg;
     if(!w.idx||w.window_generation!=w.sc.generation||!w.slices.drain_window()||!w.slices.drain_async())return false;
-    for(int c=0;c<4;++c)if(!w.window_graph[T][c].source)return false;
+    if(!w.window_graph[T].source)return false;
     if(!mtp.loop_ready(T,w.idx_engaged))return false;
     // The last request may have ended with a T1/T2/T3 tail. Replaying a T4
     // target graph while the service still plans that tail deadlocks on phase B.
     if(!w.slices.prepare_window(gg,T,g.expert_dim,g.expert_ff,g.swiglu_clamp))return false;
     const auto* te=gg.info("token_embd.weight");if(!te||te->type!=8)return false;
-    const auto* table=gg.info("per_layer_token_embd.weight");if(!table||table->type!=43)return false;
+    const auto* table=gg.info("per_layer_token_embd.weight");
+    if(!table||!engram_encoding_supported(table->type)||engram_encoding_row_bytes(table->type,g.engram_head_dim)<=0)return false;
     const int max_base=w.idx_engaged?cache.max_tokens:std::min(cache.max_tokens,g.idx_top_k-g.idx_kpool);
     if(base+T>max_base)return false;
     auto ck=[](cudaError_t e){if(e!=cudaSuccess)throw std::runtime_error(std::string("hy4-flash device loop: ")+cudaGetErrorString(e));};
@@ -91,8 +92,8 @@ bool forward_device_loop(DenseResidency& dense,KvCache& cache,const Geometry& g,
         const size_t row_count=(size_t)nb*T*cols*dim,valid_count=(size_t)nb*T*cols;
         ck(cudaHostAlloc((void**)&r.pinned,(row_count+valid_count)*4,strata::hy4_flash::own::host_alloc_flags(cudaHostAllocDefault)));
         result={base,remaining,history.back(),0,0,0,0,0,0};
-        ck(cudaMemcpy(state.p,&result,sizeof result,cudaMemcpyHostToDevice));
-        ck(cudaMemcpy(hist.p,history.data(),history.size()*4,cudaMemcpyHostToDevice));
+        ck(cudaMemcpyAsync(state.p,&result,sizeof result,cudaMemcpyHostToDevice,r.stream));
+        ck(cudaMemcpyAsync(hist.p,history.data(),history.size()*4,cudaMemcpyHostToDevice,r.stream));
         int embedding_type=0;const void* embedding=forward_weight(dense,"token_embd.weight",embedding_type);
         ck(cudaGraphCreate(&r.graph,0));
         cudaGraphConditionalHandle repeat;ck(cudaGraphConditionalHandleCreate(&repeat,r.graph,1,cudaGraphCondAssignDefault));
@@ -112,7 +113,7 @@ bool forward_device_loop(DenseResidency& dense,KvCache& cache,const Geometry& g,
         ck(cudaStreamGetCaptureInfo(r.body,&status,nullptr,nullptr,&deps,&edges,&count));
         cudaGraphNodeParams sw{};sw.type=cudaGraphNodeTypeConditional;sw.conditional.handle=carry;sw.conditional.type=cudaGraphCondTypeSwitch;sw.conditional.size=4;
         cudaGraphNode_t choose;ck(cudaGraphAddNode(&choose,body_graph,deps,edges,count,&sw));
-        for(int c=0;c<4;++c){cudaGraphNode_t target;ck(cudaGraphAddChildGraphNode(&target,sw.conditional.phGraph_out[c],nullptr,0,w.window_graph[T][c].source));}
+        for(int c=0;c<4;++c){cudaGraphNode_t target;ck(cudaGraphAddChildGraphNode(&target,sw.conditional.phGraph_out[c],nullptr,0,w.window_graph[T].source));}
         ck(cudaStreamUpdateCaptureDependencies(r.body,&choose,nullptr,1,cudaStreamSetCaptureDependencies));
         loop_hidden_k<<<(T*g.hidden_dim+255)/256,256,0,r.body>>>(static_cast<DeviceLoopState*>(state.p),static_cast<float*>(w.window_hidden.p),hidden,g.hidden_dim,T);
         const auto* v=sampler.record_loop(static_cast<float*>(w.sc.buf[Scratch::kLogits].p),g.vocab_size,T,static_cast<int*>(tokens.p),static_cast<int*>(hist.p),static_cast<DeviceLoopState*>(state.p),r.body);
@@ -144,8 +145,14 @@ bool forward_device_loop(DenseResidency& dense,KvCache& cache,const Geometry& g,
                     if(!engram_row_ids(hp,r.host->token,pos,r.host->previous,nullptr,T,ids,valid,error))throw std::runtime_error(error);
                     auto* rows=r.pinned+(size_t)il*T*cols*dim;auto* val=r.pinned+row_count+(size_t)il*T*cols;
                     std::copy(valid.begin(),valid.end(),val);
-                    for(int j=0;j<T*cols;++j){const auto* raw=static_cast<const uint8_t*>(gg.at(gg.data_start()+table->offset+(uint64_t)ids[j]*dim,dim));
-                        if(!raw)throw std::runtime_error("loop Engram mapping unavailable");dequant_f8_e4m3_row(raw,dim,rows+j*dim);}
+                    const size_t engram_rb=size_t(engram_encoding_row_bytes(table->type,dim));
+                    for(int j=0;j<T*cols;++j){const auto* raw=static_cast<const uint8_t*>(gg.at(gg.data_start()+table->offset+(uint64_t)ids[j]*engram_rb,engram_rb));
+                        if(!raw)throw std::runtime_error("loop Engram mapping unavailable");
+                        if(table->type==43)dequant_f8_e4m3_row(raw,dim,rows+j*dim);
+                        else if(table->type==30)dequant_bf16_row(raw,dim,rows+j*dim);
+                        else if(table->type==1)dequant_f16_row(raw,dim,rows+j*dim);
+                        else if(table->type==20)dequant_iq4_nl_row(raw,dim,rows+j*dim);
+                        else dequant_q8_0_row(raw,dim,rows+j*dim);}
                     ck(cudaMemcpyAsync(w.async_engram_rows[il].p,rows,(size_t)T*cols*dim*4,cudaMemcpyHostToDevice,r.copy));
                     ck(cudaMemcpyAsync(w.async_engram_valid[il].p,val,(size_t)T*cols*4,cudaMemcpyHostToDevice,r.copy));
                 }

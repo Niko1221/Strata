@@ -23,8 +23,12 @@ const base = { title: 'Open downloads', prompt: 'open my downloads folder', freq
 test('a task carries the mode it was created with: plan by default, manual and bypass on request, nothing else', () => {
   assert.deepEqual(TASK_MODES, ['plan', 'manual', 'bypass']);
   assert.equal(validateTask(base).mode, 'plan');
+  assert.equal(validateTask(base).enabled, false);
   assert.equal(validateTask({ ...base, mode: 'bypass' }).mode, 'bypass');
   assert.throws(() => validateTask({ ...base, mode: 'auto' }), /what this task may do/);
+  for (const bad of [{ title: 5 }, { prompt: {} }, { at: ['12:00'] }, { weekday: false }, { timeZone: ['UTC'] }]) {
+    assert.throws(() => validateTask({ ...base, ...bad }));
+  }
 });
 
 test('the result lists what it did in plain words and says exactly what needed a yes', () => {
@@ -37,10 +41,17 @@ test('the result lists what it did in plain words and says exactly what needed a
   assert.match(report.text, /- List the files \(Get-ChildItem\)/);
   assert.match(report.text, /Could not do this by itself: Run a command that may change things: open the folder/);
   assert.match(report.attention, /needed a yes, which nobody could give while it ran by itself/);
-  assert.match(report.attention, /Nothing was changed/);
+  assert.doesNotMatch(report.text, /Nothing was changed|let it make changes/);
   assert.equal(taskReport({ text: '', cards: [] }).text, 'The task ran and had nothing to report.');
   assert.equal(taskReport({ text: 'ok', cards: [] }).attention, null);
   assert.match(cardLine({ state: 'error', effect: 'Opens a web page.', preview: 'https://x' }), /It did not work/);
+});
+
+test('a reply that broke off and was said again stands once in the result of a task', async () => {
+  const agent = { stop: async () => {}, forget() {}, runTurn: async ({ onFrame }) => {
+    for (const f of [{ type: 'start', model: 'm', mode: 'plan' }, { type: 'delta', text: 'First. ' }, { type: 'delta', text: 'The half' }, { type: 'resync', replace: true, content: 'First. ' }, { type: 'delta', text: 'The whole answer.' }, { type: 'done' }]) onFrame(f);
+  } };
+  assert.equal((await createAgentTaskRunner({ agent, workspace: '.', choice: () => ({ instanceId: 'i' }) })({ id: 'x', prompt: 'hi' })).text, 'First. The whole answer.');
 });
 
 test('a task scheduled two minutes ahead runs when its minute comes (fake clock), is reported through notify, and the schedule moves on', async () => {
@@ -53,7 +64,7 @@ test('a task scheduled two minutes ahead runs when its minute comes (fake clock)
     notify: task => notified.push({ title: task.title, status: task.status, attention: task.attention }),
     run: async () => ({ text: 'Opened.', attention: null, demo: false }),
   });
-  const task = service.put({ ...base, at, mode: 'bypass' });
+  const task = service.put({ ...base, at, mode: 'bypass', enabled: true });
   assert.equal(task.nextRunAt, `2026-10-16T${at}:00.000Z`);
   service.tick(); await new Promise(r => setTimeout(r, 20));
   assert.equal(notified.length, 0, 'not yet');
@@ -63,6 +74,19 @@ test('a task scheduled two minutes ahead runs when its minute comes (fake clock)
   assert.equal(service.list()[0].output, 'Opened.');
   assert.equal(service.list()[0].nextRunAt, nextRun({ ...base, at }, clock), 'tomorrow, not again now');
   service.close();
+});
+
+test('tasks that are due together run one after the other; "Run now" does not wait', async t => {
+  let clock = Date.parse('2026-10-16T08:59:00Z'), most = 0; const open = new Map();
+  const service = createTaskService({ read: () => [], write() {}, now: () => clock, run: task => new Promise(end => { open.set(task.title, () => { open.delete(task.title); end({ text: 'ok' }); }); most = Math.max(most, open.size); }) });
+  t.after(() => service.close());
+  for (const title of ['A', 'B', 'C', 'D']) service.put({ ...base, title, enabled: true });
+  clock = Date.parse('2026-10-16T09:00:05Z');
+  for (let i = 0; i < 4; i++) { service.tick(); service.tick(); assert.equal(open.size, 1, 'after a look at the clock'); [...open.values()][0](); await new Promise(r => setImmediate(r)); }
+  service.tick();
+  assert.deepEqual([service.list().map(x => x.status), most, open.size], [['done', 'done', 'done', 'done'], 1, 0]);
+  for (const x of service.list().slice(0, 2)) void service.execute(x.id);
+  assert.equal(open.size, 2); for (const end of open.values()) end();
 });
 
 async function rig(t, { slots = 2 } = {}) {
@@ -103,6 +127,12 @@ test('every run of a task starts a session of its own, and a model that is not r
   assert.ok(r.worker.requests.length > first);
   const none = createAgentTaskRunner({ agent: r.agent, workspace: r.ws, choice: () => null });
   assert.equal(await none({ id: 'x', prompt: 'hi' }), null);
+});
+
+test('a task that asks something goes on at once without an answer, and its result names the question', { skip }, async (t) => {
+  const r = await rig(t);
+  const out = await r.runner({ id: 'ask', prompt: 'SCRIPT:ask', mode: 'bypass' }, AbortSignal.timeout(10_000));
+  assert.match(out.text, /^Tool finished\. Result: .*Nobody can answer/); assert.match(out.text, /- Asks you a question\. \(Which colour\?\)/);
 });
 
 test('Stop on the task ends its agent run', { skip }, async (t) => {

@@ -24,8 +24,12 @@ class Resolve(unittest.TestCase):
             self.assertEqual(self.cat.resolve(b, None), ("nemochonk", b))
 
     def test_the_community_sizes_of_a_file_the_person_has(self):
+        gsq_short = {"iq3_s": "GSQ-RCO-IQ3_S", "iq3_xxs": "GSQ-RCO-IQ3_XXS", "iq2_s": "GSQ-RCO-IQ2_S",
+                     "iq2_xs": "GSQ-RCO-IQ2_XS", "iq2_xxs": "GSQ-RCO-IQ2_XXS"}
         for s in F.COMMUNITY_SIZES:
-            self.assertEqual(self.cat.resolve(s.lower(), "nemochonk"), ("nemochonk", s))
+            # e88329f1a8: bare GSQ-RCO short names resolve to canonical GSQ-RCO-* IDs.
+            want = gsq_short.get(s.lower(), s)
+            self.assertEqual(self.cat.resolve(s.lower(), "nemochonk"), ("nemochonk", want))
         self.assertEqual(self.cat.resolve("bf16-mxfp4", "nemochonk"), ("nemochonk", "BF16-MXFP4"))
 
     def test_an_unknown_size_is_still_an_error_with_the_offered_ones(self):

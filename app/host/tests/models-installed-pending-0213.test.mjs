@@ -26,9 +26,14 @@ test('the list is pending only while the engine answered and the installed list 
 
 test('the Models page waits on it for the download size, Tune model and the primary button, and uses the existing Checking label', () => {
   const src = readFileSync(here('../src/components/NativeModels.tsx'), 'utf8');
-  assert.match(src, /listPending = installedListPending\(native\)/);
+  assert.match(src, /!native \|\| \(listPending && !inventoryFailed\) \? <ModelsLoading retry=\{retryInventory\}/);
+  const feedback = readFileSync(here('../src/components/ModelFeedback.tsx'), 'utf8');
+  assert.match(feedback, /label = tr\('Checking installed models…'\)/);
+  assert.match(feedback, /role="status">\{label\}/);
+  assert.match(src, /native\?\.error && <ModelsReadError/, 'an inventory failure has its own recovery state');
   assert.match(src, /!loadedSelected && !listPending && !installed\?\.ready && selectedSize\?\.download_gb/);
   assert.match(src, /<Btn icon="gauge" disabled=\{listPending \|\|/);
-  assert.match(src, /<Btn variant="primary" icon="models" disabled=\{pending \|\| listPending \|\|/);
-  assert.match(src, /tr\(pending \|\| listPending \? 'Checking…' : installed\?\.ready \? \(installed\.settings_epoch\?\.refresh \? 'Prepare again & load' : 'Load model'\) : 'Download & load'\)/);
+  assert.match(src, /<Btn variant="primary" icon=\{directLoad \? 'play' : 'download'\} disabled=\{pending \|\| listPending \|\|/);
+  assert.match(src, /const actionLabel = listPending \|\| \(pending && !directLoad\) \? tr\('Checking…'\) : pending \? tr\('Loading…'\)/);
+  assert.match(src, /listPending = installedListPending\(native\)/);
 });

@@ -30,6 +30,16 @@ inline bool iq2_xxs_enabled() {
     return enabled;
 }
 
+/// Q2_K, Q3_K, and Q2_0 gate/up INT8 DPAS decoders (U2). Default ON on Battlemage;
+/// STRATA_SYCL_KQ_I8=0 disables them for A/B comparison against the grouped FP16 path.
+inline bool kq_i8_enabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("STRATA_SYCL_KQ_I8");
+        return value == nullptr || value[0] == '\0' || value[0] != '0';
+    }();
+    return enabled;
+}
+
 /// Per group: the experts' row counts and where their (8-row padded) tiles start.
 struct Layout {
     int n = 0;

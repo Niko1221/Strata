@@ -159,6 +159,37 @@ def compare_fingerprint(prev, cand, declared=None) -> dict:
     return {"verdict": FAIL, "note": "greedy output differs from the previous release (%s -> %s)" % (prev, cand)}
 
 
+def compare_manifest(prev_m, cand_m, declared=None) -> dict:
+    """N4 start-record regression gate: fail (unless declared) if expert slots drop >1%, VRAM taken grows >64 MiB,
+    or table switches / drafter / window widths regress between releases."""
+    if not isinstance(prev_m, dict) or not isinstance(cand_m, dict):
+        return {"verdict": SKIP, "issues": []}
+    pb, cb = prev_m.get("budgets") or {}, cand_m.get("budgets") or {}
+    pe, ce = prev_m.get("engine") or {}, cand_m.get("engine") or {}
+    issues = []
+    ps, cs = pb.get("expert_slots_all"), cb.get("expert_slots_all")
+    if isinstance(ps, (int, float)) and isinstance(cs, (int, float)) and ps > 0:
+        if cs < ps * 0.99:
+            issues.append("expert_slots_all dropped %d -> %d (%.1f%%)" % (ps, cs, 100.0 * (cs - ps) / ps))
+    pm, cm = pb.get("vram_free_before_cache_mib"), cb.get("vram_free_before_cache_mib")
+    if isinstance(pm, (int, float)) and isinstance(cm, (int, float)) and pm > 0 and cm > 0:
+        if pm - cm > 64:
+            issues.append("vram_free_before_cache_mib dropped %d -> %d MiB (-%d MiB > 64 MiB)" % (pm, cm, pm - cm))
+    for k in ("verify_max_t", "window_max_t", "lookup_window"):
+        pv, cv = pb.get(k), cb.get(k)
+        if pv is not None and cv is not None and cv != pv:
+            issues.append("%s changed %s -> %s" % (k, pv, cv))
+    for k in ("real_drafter", "table_switches", "spec_window"):
+        pv, cv = pe.get(k), ce.get(k)
+        if pv is not None and cv is not None and cv != pv:
+            issues.append("%s changed %r -> %r" % (k, pv, cv))
+    if not issues:
+        return {"verdict": PASS, "issues": []}
+    if declared:
+        return {"verdict": PASS, "issues": issues, "note": "manifest changed, declared: " + declared}
+    return {"verdict": FAIL, "issues": issues}
+
+
 def declared_for(declared: dict, cid: str):
     """declared_changes.json: {"<glob on the cell id>": "reason"}; the first match wins."""
     import fnmatch
@@ -225,6 +256,14 @@ def judge(result: dict, prev: dict = None, declared=None, tolerance: float = SPE
             row["reasons"].append("fingerprint: " + fp["note"])
         elif fp["verdict"] == PASS and fp["note"] != "identical":
             row["notes"].append(fp["note"])
+        mf = compare_manifest(prev.get("manifest"), result.get("manifest"), declared_for(declared, cid))
+        row["manifest_vs_prev"] = mf
+        if mf["verdict"] == FAIL:
+            verdict = FAIL
+            for iss in mf["issues"]:
+                row["reasons"].append("manifest: " + iss)
+        elif mf.get("note"):
+            row["notes"].append(mf["note"])
     elif _step(result, "launch").get("status") == PASS:
         row["notes"].append("no previous-release result: speed and fingerprint not compared")
     row["verdict"] = verdict
