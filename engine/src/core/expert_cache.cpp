@@ -534,6 +534,9 @@ int64_t ExpertCache::slots_after_shrink(int64_t keep_bytes) const {
 
 #if defined(STRATA_Q4_LITE)
 bool ExpertCache::should_use_banked_slabs() const {
+    if (const char* e = std::getenv("STRATA_EXPERT_CACHE_BANKED")) {
+        if (std::atoi(e) != 0) return true;
+    }
 #if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
     // On HIP (Windows WDDM & Linux ROCm 7.x RDNA2/3/4), BankedSlabs avoids hipMemUnmap UTCL2 page faults (#7884/#10938)
     // and WDDM VMM corruption while still supporting instant tail shrink/regrow for Elastic Vision.
