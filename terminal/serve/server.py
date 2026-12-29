@@ -9233,6 +9233,7 @@ def model_reasoning_metadata(svc: Service) -> dict | None:
         "supports_reasoning": True,
         "capabilities": {"reasoning": True, "reasoning_efforts": list(efforts)},
         "supported_parameters": parameters,
+        "reasoning": {"supported_efforts": list(efforts), "default_effort": default},
         "meta": {"llamaswap": {"reasoning": {"supported": True, "efforts": list(efforts), "default": default}}},
     }
 

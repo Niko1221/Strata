@@ -9237,6 +9237,7 @@ class OpenAIModelReasoningMetadata(unittest.TestCase):
     def test_generic_qwen_metadata_on_list_and_retrieve(self):
         efforts = ["none", "low", "medium", "high"]
         reasoning = {"supported": True, "efforts": efforts, "default": "high"}
+        top_level = {"supported_efforts": efforts, "default_effort": "high"}
         for path in ("/v1/models", "/models"):
             data = self.get(path)["data"]
             self.assertEqual([m["id"] for m in data], [self.svc.model, "qwen"])
@@ -9244,6 +9245,7 @@ class OpenAIModelReasoningMetadata(unittest.TestCase):
                 with self.subTest(path=path, id=m["id"]):
                     self.assertIs(m["supports_reasoning"], True)
                     self.assertEqual(m["capabilities"], {"reasoning": True, "reasoning_efforts": efforts})
+                    self.assertEqual(m["reasoning"], top_level)
                     self.assertEqual(m["meta"]["llamaswap"]["reasoning"], reasoning)
                     self.assertEqual(m["supported_parameters"], ["reasoning", "reasoning_effort", "tools"])
         for path in ("/v1/models/qwen", "/models/qwen", f"/v1/models/{self.svc.model}", f"/models/{self.svc.model}"):
@@ -9251,6 +9253,7 @@ class OpenAIModelReasoningMetadata(unittest.TestCase):
                 m = self.get(path)
                 self.assertIs(m["supports_reasoning"], True)
                 self.assertEqual(m["capabilities"], {"reasoning": True, "reasoning_efforts": efforts})
+                self.assertEqual(m["reasoning"], top_level)
                 self.assertEqual(m["meta"]["llamaswap"]["reasoning"], reasoning)
 
     def test_image_model_entry_has_no_reasoning_metadata(self):
@@ -9261,7 +9264,7 @@ class OpenAIModelReasoningMetadata(unittest.TestCase):
         finally:
             self.svc.images = old
         image = next(m for m in data if m["id"] == "strata-image")
-        for key in ("supports_reasoning", "capabilities", "supported_parameters"):
+        for key in ("supports_reasoning", "capabilities", "supported_parameters", "reasoning"):
             self.assertNotIn(key, image)
         self.assertNotIn("reasoning", image.get("meta", {}).get("llamaswap", {}))
 
@@ -9278,7 +9281,7 @@ class OpenAIModelReasoningMetadata(unittest.TestCase):
             finally:
                 httpd.shutdown()
                 httpd.server_close()
-        for key in ("supports_reasoning", "capabilities", "supported_parameters"):
+        for key in ("supports_reasoning", "capabilities", "supported_parameters", "reasoning"):
             self.assertNotIn(key, m)
         self.assertNotIn("reasoning", m["meta"]["llamaswap"])
 
@@ -9299,6 +9302,7 @@ class OpenAIModelReasoningMetadata(unittest.TestCase):
         self.assertIs(m["supports_reasoning"], True)
         # enable_thinking-only template: every "on" level renders the same, so it publishes none / high only (#7539 review item 2)
         self.assertEqual(m["capabilities"], {"reasoning": True, "reasoning_efforts": ["none", "high"]})
+        self.assertEqual(m["reasoning"], {"supported_efforts": ["none", "high"], "default_effort": "high"})
         self.assertEqual(m["supported_parameters"], ["reasoning", "reasoning_effort"])
 
     def test_configured_effort_becomes_the_published_default(self):
@@ -9306,7 +9310,10 @@ class OpenAIModelReasoningMetadata(unittest.TestCase):
         # so a config or shared Chat reasoning_effort replaces the family default — mapped through the family's
         # own kwargs, and only when the mapped level is one the model publishes.
         def published_default():
-            return self.get("/v1/models")["data"][0]["meta"]["llamaswap"]["reasoning"]["default"]
+            m = self.get("/v1/models")["data"][0]
+            self.assertEqual(m["reasoning"]["supported_efforts"], ["none", "low", "medium", "high"])
+            self.assertEqual(m["reasoning"]["default_effort"], m["meta"]["llamaswap"]["reasoning"]["default"])
+            return m["reasoning"]["default_effort"]
 
         self.assertEqual(published_default(), "high")            # no config: the family default
         self.svc.config_effort = "medium"
@@ -9374,6 +9381,8 @@ class OpenAIModelReasoningFamilies(unittest.TestCase):
                         self.assertIs(m["supports_reasoning"], True)
                         self.assertEqual(m["capabilities"]["reasoning"], True)
                         self.assertEqual(m["capabilities"]["reasoning_efforts"], efforts)
+                        self.assertEqual(m["reasoning"],
+                                         {"supported_efforts": efforts, "default_effort": default})
                         self.assertEqual(m["meta"]["llamaswap"]["reasoning"],
                                          {"supported": True, "efforts": efforts, "default": default})
                         self.assertIn("reasoning", m["supported_parameters"])
@@ -9388,11 +9397,13 @@ class OpenAIModelReasoningFamilies(unittest.TestCase):
         old_nemo = nemochonk_dialect.default_effort()
         try:
             ling32_dialect.set_default("on")
-            self.assertEqual(self.metadata_for("ling32", "tests/data/ling32/chat_template.jinja")
-                             ["meta"]["llamaswap"]["reasoning"]["default"], "high")
+            m = self.metadata_for("ling32", "tests/data/ling32/chat_template.jinja")
+            self.assertEqual(m["reasoning"]["default_effort"], "high")
+            self.assertEqual(m["meta"]["llamaswap"]["reasoning"]["default"], "high")
             nemochonk_dialect.set_default("off")
-            self.assertEqual(self.metadata_for("nemochonk", "tests/data/nemochonk/chat_template.jinja")
-                             ["meta"]["llamaswap"]["reasoning"]["default"], "none")
+            m = self.metadata_for("nemochonk", "tests/data/nemochonk/chat_template.jinja")
+            self.assertEqual(m["reasoning"]["default_effort"], "none")
+            self.assertEqual(m["meta"]["llamaswap"]["reasoning"]["default"], "none")
         finally:
             ling32_dialect.set_default("on" if old_ling else "off")
             nemochonk_dialect.set_default(old_nemo)
@@ -9414,7 +9425,7 @@ class OpenAIModelReasoningFamilies(unittest.TestCase):
                         httpd.shutdown()
                         httpd.server_close()
                     with self.subTest(family=family):
-                        for key in ("supports_reasoning", "capabilities", "supported_parameters"):
+                        for key in ("supports_reasoning", "capabilities", "supported_parameters", "reasoning"):
                             self.assertNotIn(key, m)
                         self.assertNotIn("reasoning", m["meta"]["llamaswap"])
             finally:
@@ -9424,11 +9435,14 @@ class OpenAIModelReasoningFamilies(unittest.TestCase):
         # #7539 review: hy4 runs "xhigh" at max, so a config of xhigh publishes default max — the level a
         # request without an effort actually gets — not the family default high.
         m = self.metadata_for("hy4", "tests/data/hy4/chat_template.jinja", effort="xhigh")
+        self.assertEqual(m["reasoning"],
+                         {"supported_efforts": ["none", "high", "max"], "default_effort": "max"})
         self.assertEqual(m["meta"]["llamaswap"]["reasoning"],
                          {"supported": True, "efforts": ["none", "high", "max"], "default": "max"})
         # ... and a configured "none" pulls the family default down: hy4's off is a published level, and "none"
         # is not the family default (high), so this proves the override really took.
         m = self.metadata_for("hy4", "tests/data/hy4/chat_template.jinja", effort="none")
+        self.assertEqual(m["reasoning"]["default_effort"], "none")
         self.assertEqual(m["meta"]["llamaswap"]["reasoning"]["default"], "none")
 
     def test_unlisted_family_with_a_reasoning_template_gets_generic_metadata(self):
@@ -9436,6 +9450,8 @@ class OpenAIModelReasoningFamilies(unittest.TestCase):
         # path runs the default (Qwen) effort table for it — instead of publishing nothing or crashing.
         m = self.metadata_for("unlisted", "serve/chat_template.jinja")
         self.assertEqual(m["capabilities"], {"reasoning": True, "reasoning_efforts": ["none", "low", "medium", "high"]})
+        self.assertEqual(m["reasoning"],
+                         {"supported_efforts": ["none", "low", "medium", "high"], "default_effort": "high"})
         self.assertEqual(m["meta"]["llamaswap"]["reasoning"],
                          {"supported": True, "efforts": ["none", "low", "medium", "high"], "default": "high"})
 
@@ -9446,6 +9462,8 @@ class OpenAIModelReasoningFamilies(unittest.TestCase):
             with self.subTest(template=rel):
                 m = self.metadata_for(None, rel)
                 self.assertEqual(m["capabilities"]["reasoning_efforts"], ["none", "low", "medium", "high"])
+                self.assertEqual(m["reasoning"],
+                                 {"supported_efforts": ["none", "low", "medium", "high"], "default_effort": "high"})
                 self.assertEqual(m["meta"]["llamaswap"]["reasoning"]["default"], "high")
 
     def test_ling32_configured_effort_follows_the_thinking_setting(self):
@@ -9458,9 +9476,11 @@ class OpenAIModelReasoningFamilies(unittest.TestCase):
             ling32_dialect.set_default("off")
             for effort in ("low", "medium", "high", "max"):
                 m = self.metadata_for("ling32", "tests/data/ling32/chat_template.jinja", effort=effort)
+                self.assertEqual(m["reasoning"]["default_effort"], "high", effort)
                 self.assertEqual(m["meta"]["llamaswap"]["reasoning"]["default"], "high", effort)
             ling32_dialect.set_default("on")
             m = self.metadata_for("ling32", "tests/data/ling32/chat_template.jinja", effort="none")
+            self.assertEqual(m["reasoning"]["default_effort"], "none")
             self.assertEqual(m["meta"]["llamaswap"]["reasoning"]["default"], "none")
         finally:
             ling32_dialect.set_default("on" if old else "off")
