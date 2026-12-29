@@ -133,6 +133,22 @@ int main() {
     if (devices >= 2) race(g, "same size, two cards", 0, 2, 1, 2);
     else std::puts("two-card case skipped: one card");
     conversation_checkpoint_test_hook(nullptr);
+    {
+        Session a(g, 0, 2, 37);
+        const std::vector<int32_t> ids{1, 2, 3};
+        const std::vector<ConversationImageKey> images;
+        const std::vector<ConversationCheckpoint> checkpoints;
+        const ConversationView view{ids, images, checkpoints, false};
+        SavedConversation image;
+        std::string error;
+        bool failed = true;
+        check(conversation_snapshot_save(image, view, a.ss, g, nullptr, error,
+                                         {}, nullptr, nullptr, nullptr, &failed),
+              "capture a split stage for spill");
+        check(!failed && !image.live_pending && !image.pending,
+              "the stage is complete before handing it to a writer");
+        check(image.live.gdn == a.want, "the writer receives the stage's own running state");
+    }
     std::printf("conversation_ckpt_race_test: %d checks, %d failed\n", checks, failures);
     return failures == 0 ? 0 : 1;
 }

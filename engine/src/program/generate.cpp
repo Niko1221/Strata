@@ -21319,11 +21319,19 @@ int main(int argc, char** argv) {
                     }
                     checks.erase(checks.begin() + (std::ptrdiff_t) w, checks.end());
                 }
+                bool copy_failed = false;
+                bool* const stage_result = n_st && spill.enabled() ? &copy_failed : nullptr;
+                auto skip_failed_copy = [&] {
+                    if (!copy_failed || !checkpoint_failure_is_survivable()) return false;
+                    std::fprintf(stderr, "strata serve: conversation cache: skipping split park (%s)\n", err.c_str());
+                    err.clear();
+                    return true;
+                };
                 const bool saved = strata::core::conversation_snapshot_save(image, view, src.session, g, draft0, err,
                         std::move(reuse), &reused_bytes, storage.empty() ? nullptr : &storage,
-                        moved.empty() ? nullptr : &moved);
+                        moved.empty() ? nullptr : &moved, stage_result);
                 for (ConvCheckpoint& c : storage) ckpt_pool.give(std::move(c));
-                if (!saved) return false;
+                if (!saved) return skip_failed_copy();
                 pool_topup();   // what the park took (and what moved out) is allocated again, in the background
                 for (size_t k = 0; k < n_st; ++k) {   // the later stages (the last one with the draft layer's K/V)
                     auto& st = stages[k];
@@ -21336,8 +21344,8 @@ int main(int argc, char** argv) {
 #endif
                     strata::core::SavedConversation part;
                     if (!strata::core::conversation_snapshot_save(part, view_k, *src.stage_sessions[k], g, draft_of(k), err,
-                            std::move(stage_reuse[k]), &reused_bytes))
-                        return false;
+                            std::move(stage_reuse[k]), &reused_bytes, nullptr, nullptr, stage_result))
+                        return skip_failed_copy();
                     image.stage_images.push_back(std::move(part));
                 }
 #if defined(STRATA_HAVE_DFLASH2)

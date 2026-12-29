@@ -323,7 +323,7 @@ namespace {
 // conversation_checkpoint_save; `staged` (STRATA_CKPT_ASYNC): the GDN bytes land in `c.gdn` on the background thread
 // after this returns (conversation_checkpoint_join waits for them)
 bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const ModelGeometry& g, std::string& error,
-                     bool& staged) {
+                     bool& staged, bool* stage_copy_failed = nullptr) {
     staged = false;
     const auto j0 = std::chrono::steady_clock::now();
     conversation_checkpoint_join(nullptr);   // (the staging buffer is reused)
@@ -414,6 +414,12 @@ bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const Mo
                 return e;
             });
             staged = true;
+            // The next stage can consume this one-shot result when it takes the staging buffer.
+            // Finish under the same lock as the launch, while the result still belongs to us.
+            if (stage_copy_failed && !join_locked(a, dst)) {
+                *stage_copy_failed = true;
+                return fail(error, "split snapshot running-state copy failed");
+            }
         }
     }
     if (!staged && !copy(c.gdn.data(), ss.gdn_state, c.gdn.size(), error)) return false;
@@ -633,7 +639,9 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
                                 const QsaState* draft, std::string& error,
                                 ConversationKvReuse reuse, size_t* reused_bytes,
                                 std::vector<ConversationCheckpoint>* storage,
-                                std::vector<ConversationCheckpoint>* moved) {
+                                std::vector<ConversationCheckpoint>* moved,
+                                bool* stage_copy_failed) {
+    if (stage_copy_failed) *stage_copy_failed = false;
     static const bool ptr = std::getenv("STRATA_PARK_TRACE") != nullptr;
     auto now = [] { return std::chrono::steady_clock::now(); };
     auto ms = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) {
@@ -681,11 +689,11 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
     // their replacement would join the copy just launched
     for (auto& k : captured.kv) k.pending.reset();
     bool live_staged = false;
-    const bool live_saved = checkpoint_save(captured.live, ss, g, error, live_staged);
+    const bool live_saved = checkpoint_save(captured.live, ss, g, error, live_staged, stage_copy_failed);
     // STRATA_CKPT_ASYNC: the running state lands in live.gdn after the save returns; the image waits for that copy
     // before the vector is freed (an eviction within the copy's ~70 ms), as `pending` does for the K/V.  The join is
     // selective: a no-op once the copy has landed or another checkpoint's is in flight.
-    if (live_staged)
+    if (live_staged && !stage_copy_failed)
         captured.live_pending = std::shared_ptr<void>(new char, [dst = (const void*) captured.live.gdn.data()](void* p) {
             conversation_checkpoint_join(dst);
             delete (char*) p;
@@ -752,7 +760,7 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
     if (draft && !conversation_kv_save(captured.kv.back(), *draft, g, upto, false, error,
                                        std::max<int64_t>(0, unchanged - 1), reused_bytes)) return false;
     abandon.on = false;
-    if (staged && !conversation_park_async_launch(error)) return false;
+    if (staged && !conversation_park_async_launch(error, stage_copy_failed)) return false;
     if (staged) {
         // STRATA_PARK_VRAM_MIB: the image's slot goes with the image, after the copy that reads it; each K/V layer
         // carries a token of its own too (the layers outlive the image when they are retained for the next park, and
@@ -765,7 +773,8 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
                 delete (char*) p;
             });
         };
-        captured.pending = token();
+        // A completed split stage has no outstanding copy. Its layers still own their VRAM slot.
+        if (!stage_copy_failed) captured.pending = token();
         if (slot != 0)
             for (auto& k : captured.kv) k.pending = token();
     }

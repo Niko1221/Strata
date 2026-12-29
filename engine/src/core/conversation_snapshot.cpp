@@ -1583,7 +1583,7 @@ void conversation_park_async_abandon() {
     if (a.slot != nullptr) { vram_kv_release(*a.slot); a.slot = nullptr; a.slot_tag = 0; }   // (STRATA_PARK_VRAM_MIB)
 }
 
-bool conversation_park_async_launch(std::string& error) {
+bool conversation_park_async_launch(std::string& error, bool* stage_copy_failed) {
     ParkAsync& a = park_async();
     if (!a.active) return true;
     a.active = false;
@@ -1636,6 +1636,16 @@ bool conversation_park_async_launch(std::string& error) {
         for (cudaEvent_t d : done) if (d) (void) cudaEventDestroy(d);
         return e;
     });
+    // A split writer must see this result before the next stage or a token deleter can take it.
+    if (stage_copy_failed) {
+        const auto result = a.pending.get();
+        if (result != cudaSuccess) {
+            *stage_copy_failed = true;
+            conversation_park_slot_release(a.slot_tag);
+            error = std::string("split snapshot K/V copy failed: ") + cudaGetErrorString(result);
+            return false;
+        }
+    }
     return true;
 }
 
