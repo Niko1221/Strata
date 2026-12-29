@@ -2143,7 +2143,7 @@ void allreduce(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned
 // ================================================================ moe_win_group
 namespace strata::dsv41k::glmf {
 
-void moe_win_group(const MoeWin& w, cudaStream_t s) {
+void moe_win_group(const MoeWin& w, cudaStream_t s, bool /*parallel*/) {
     auto& q = strata::ds4::sycl_rt::queue_from_stream(s);
     q.single_task([=]() {
         constexpr int kWinEnt = kMaxWinTokens * 8;

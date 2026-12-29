@@ -1866,7 +1866,7 @@ void moe_down(const x3::MoeArgs& a, const float* h, const float* sh_out, float* 
                     a.cpu_flag, sh_out, out, static_cast<size_t>(a.n_embd), 1, a.k, a.n_embd);
 }
 
-bool win_experts(const x3::WinArgs& a, cudaStream_t s) {
+bool win_experts(const x3::WinArgs& a, cudaStream_t s, int /*tune*/) {
     if (a.T < 1 || a.T > kMaxEnt || !a.h || !a.part || !a.out) return false;
     Scratch* sc = get_scratch(s);
     if (!sc) return false;

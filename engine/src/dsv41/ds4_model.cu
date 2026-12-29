@@ -21,6 +21,12 @@
 #include "ds4_engram_io.hpp"
 #include "ds4_direct_gguf.hpp"
 
+// The TP4 decode kernels live in ds4_kernels.cu. SYCL and Metal share this host
+// code but provide their own kernels and must keep the generic paths.
+#if defined(__linux__) && (defined(__CUDACC__) || defined(STRATA_USE_HIP))
+#define DS4_HAS_TP4_DECODE 1
+#endif
+
 #include "ds4_gguf.cuh"
 #include "ds4_iq.cuh"
 #include "ds4_gguf_cpu.hpp"
@@ -4274,7 +4280,7 @@ struct Model::Impl {
                 workers.push_back(std::make_unique<Worker>());
                 workers.back()->start();
             }
-#ifdef __linux__
+#ifdef DS4_HAS_TP4_DECODE
         if (comm_mode == 6 && g.hc == 4 && g.dim == 5120 && g.vocab == 129280 &&
             !std::getenv("DS4_AR_F16") && !dump_s && !dump_l && par) {
             resident4 = peer_devs.empty() && !trace_f && ahead_mode == 0 &&
@@ -14320,11 +14326,13 @@ struct Model::Impl {
             xfer_put(x, flag(mi), seq, d.xcnt, d.st);
             return true;
         }
+#ifdef DS4_HAS_TP4_DECODE
         if ((decode_mask & 8) && nm == 4 && vn == Vmax && 4*vn == V && vn % 4 == 0) {
             gather_head4(d.logits, stage(1), flag(1), rows, vn, seq, d.st);
             set_flag(G.lg_ack + (size_t) slot * 32, seq, d.st);
             return true;
         }
+#endif
         for (int m = 1; m < nm; ++m) {
             int m0 = 0, mn = 0;
             head_cols(nm, m, m0, mn);
@@ -14983,15 +14991,16 @@ struct Model::Impl {
         const int nm = L0.nm;
         const int D = g.dim, H = g.hc, HD = g.hd, NHL = l.ahn, HQ = NHL * HD, OG = l.ogn, FF = l.ffn;
         const ArGroup& ag = groups[(size_t) L0.grp].ar;
-        const bool fusion = (decode_mask & 1) && nm == 4 && T <= 6 && ag.tuned && ag.slots >= 2;
         const bool paired = (decode_mask & 4) && wp.async;
         auto reduce_post = [&](float* values, const float* post, const float* comb) {
-            if (fusion) {
+#ifdef DS4_HAS_TP4_DECODE
+            if ((decode_mask & 1) && nm == 4 && T <= 6 && ag.tuned && ag.slots >= 2) {
                 fused_post4(values, d.h, post, comb, d.h2, T, ag, mi, ++d.ar_seq, (decode_mask & 16) != 0, s);
-            } else {
-                if (nm > 1) allreduce(values, T * D, ag, mi, ++d.ar_seq, d.xcnt, s);
-                hc_post(values, d.h, post, comb, D, H, T, d.h2, s);
+                return;
             }
+#endif
+            if (nm > 1) allreduce(values, T * D, ag, mi, ++d.ar_seq, d.xcnt, s);
+            hc_post(values, d.h, post, comb, D, H, T, d.h2, s);
         };
         const float* freqs = l.ratio ? d.freqs_comp : d.freqs_win;
         if (ds4_dbg("DS4_DBG_SLOTS") && l.il < 2 && l.lay.fmt == gg::kFmtMXFP4) {   // DBG: a resident expert's bytes against its file's
@@ -15078,11 +15087,13 @@ struct Model::Impl {
         hc_mix_split(d.h, l.hca_fn, H * D, (2 + H) * H, T, g.eps, d.mix, l.hca_scale, l.hca_base, H,
                      g.sinkhorn, g.hc_eps, d.a_pre, d.a_post, d.a_comb, s);
 #else
+#ifdef DS4_HAS_TP4_DECODE
         if (paired) {
             hc_mix(d.h, l.hca_fn, H * D, (2 + H) * H, T, g.eps, d.mix, s);
             split_norm4(d.h, d.pre, l.attn_norm, T, g.eps, d.x, d.mix, l.hca_scale, l.hca_base,
                         g.sinkhorn, g.hc_eps, d.a_pre, d.a_post, d.a_comb, s);
         } else
+#endif
         hc_mix_split(d.h, l.hca_fn, H * D, (2 + H) * H, T, g.eps, d.mix, d.hccnt, l.hca_scale, l.hca_base, H, g.sinkhorn, g.hc_eps,
                      d.a_pre, d.a_post, d.a_comb, s);
 #endif
@@ -15157,11 +15168,13 @@ struct Model::Impl {
             hc_mix_split(d.h, l.hcf_fn, H * D, (2 + H) * H, T, g.eps, d.mix, l.hcf_scale, l.hcf_base, H,
                          g.sinkhorn, g.hc_eps, d.f_pre, d.f_post, d.f_comb, s);
 #else
+#ifdef DS4_HAS_TP4_DECODE
             if (paired) {
                 hc_mix(d.h, l.hcf_fn, H * D, (2 + H) * H, T, g.eps, d.mix, s);
                 split_norm4(d.h, d.a_pre, l.ffn_norm, T, g.eps, d.x, d.mix, l.hcf_scale, l.hcf_base,
                             g.sinkhorn, g.hc_eps, d.pre, d.f_post, d.f_comb, s);
             } else
+#endif
             hc_mix_split(d.h, l.hcf_fn, H * D, (2 + H) * H, T, g.eps, d.mix, d.hccnt, l.hcf_scale, l.hcf_base, H, g.sinkhorn, g.hc_eps,
                          d.f_pre, d.f_post, d.f_comb, s);
 #endif
