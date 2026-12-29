@@ -738,7 +738,8 @@ int run(int argc, char** argv) {
         // ---- G3: canonicalize re-tokenized assistant replies BEFORE prefix matching -----------------
         if (g3_env_on && rq.preserve_reply && g3_vocab.ready()) {
             int replaced_toks = 0;
-            const int splices = reply_ledger.canonicalize(seq, key_ids, g3_vocab, (int32_t) vocab, &replaced_toks);
+            const size_t max_prompt = context > 1 ? (size_t) (context - 1) : 0u;
+            const int splices = reply_ledger.canonicalize(seq, key_ids, g3_vocab, (int32_t) vocab, &replaced_toks, max_prompt);
             if (splices > 0) {
                 std::fprintf(stderr, "strata hy4_flash: [g3] preserved exact reply tokens (%d span(s), %d re-tokenized tokens canonicalized)\n",
                              splices, replaced_toks);
@@ -760,11 +761,17 @@ int run(int argc, char** argv) {
             }
         }
 
-        if ((int) seq.size() + rq.max_new > context) {
-            say_err("the prompt and its " + std::to_string(rq.max_new) + " new tokens need " +
-                    std::to_string(seq.size() + (size_t) rq.max_new) + " of " + std::to_string(context) +
+        if ((int) seq.size() >= context) {
+            say_err("the prompt needs " + std::to_string(seq.size()) + " of " + std::to_string(context) +
                     " context positions");
             continue;
+        }
+        const int max_room_after_canon = context - (int) seq.size();
+        if (rq.max_new > max_room_after_canon) {
+            std::fprintf(stderr,
+                         "strata hy4_flash: [g3] clamped max_new %d -> %d after canonicalize (prompt=%zu ctx=%d)\n",
+                         rq.max_new, max_room_after_canon, seq.size(), context);
+            rq.max_new = max_room_after_canon;
         }
 
         // Build prompt SessionImageSpan descriptors for G4 / X11 vision persistence across RAM & SSD tiers.

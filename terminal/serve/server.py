@@ -8467,6 +8467,12 @@ class Service:
                     raise EngineStarting("the engine is starting (a minute or two); try again shortly")
             eff_prompt_len = len(ids) + extra_img_tokens
             room = ctx - CTX_SLACK - eff_prompt_len
+            hy4_canon_pad = (
+                min(max(64, eff_prompt_len // 20), max(0, room - 1))
+                if (self.fit_max_tokens and (self.family == "hy4-flash" or getattr(self.engine, "hy4_engine", False)))
+                else 0
+            )
+            eff_fit_room = max(1, room - hy4_canon_pad) if room >= 1 else room
             if max_new is None or max_new <= 0 or (self.fit_max_tokens and room < 1):
                 if room < 1:
                     # A prompt refused for the context is not kept (#567): the client cannot resend it unchanged.  The
@@ -8475,8 +8481,8 @@ class Service:
                     raise ContextOverflow("request exceeds the context window: "
                                           f"prompt ({eff_prompt_len} tokens) leaves no room to answer in the context "
                                           f"({ctx}); requests are never truncated", prompt=eff_prompt_len, context=ctx)
-                max_new = room
-            elif max_new > room:
+                max_new = eff_fit_room
+            elif max_new > eff_fit_room:
                 floor = fit_floor(ctx)
                 req_floor = req.get("strata_min_completion_tokens") if isinstance(req, dict) else None
                 if isinstance(req_floor, int) and not isinstance(req_floor, bool) and req_floor > 0:
@@ -8492,16 +8498,19 @@ class Service:
                                           f"requests. Shorten the conversation, or send max_tokens {max(0, room)} or less",
                                           prompt=eff_prompt_len, context=ctx, max_new=max_new, min_room=floor)
                 if not self.fit_max_tokens:
-                    self.forget_prompt(encoded_ids)
-                    raise ContextOverflow("request exceeds the context window: "
-                                          f"prompt ({eff_prompt_len} tokens) + max tokens ({max_new}) exceeds the context "
-                                          f"({ctx}); requests are never truncated. Send a smaller "
-                                          f"max_tokens (at most {max(0, room)} here), or add \"fit_max_tokens\": true to the "
-                                          "model's strata-<model>.json to shorten it to the room left (#545)",
-                                          prompt=eff_prompt_len, context=ctx, max_new=max_new)
-                print(f"[strata] max_tokens {max_new} shortened to {max(1, room)}: the prompt ({eff_prompt_len} tokens) leaves that much "
-                      f"of the context ({ctx}); \"fit_max_tokens\": false answers 400 instead", flush=True)
-                max_new = max(1, room)          # a shorter completion beats a 400 (the default)
+                    if max_new > room:
+                        self.forget_prompt(encoded_ids)
+                        raise ContextOverflow("request exceeds the context window: "
+                                              f"prompt ({eff_prompt_len} tokens) + max tokens ({max_new}) exceeds the context "
+                                              f"({ctx}); requests are never truncated. Send a smaller "
+                                              f"max_tokens (at most {max(0, room)} here), or add \"fit_max_tokens\": true to the "
+                                              "model's strata-<model>.json to shorten it to the room left (#545)",
+                                              prompt=eff_prompt_len, context=ctx, max_new=max_new)
+                else:
+                    clamped = max(1, eff_fit_room)
+                    print(f"[strata] max_tokens {max_new} shortened to {clamped}: the prompt ({eff_prompt_len} tokens) leaves that much "
+                          f"of the context ({ctx}); \"fit_max_tokens\": false answers 400 instead", flush=True)
+                    max_new = clamped          # a shorter completion beats a 400 (the default)
             if images:
                 # The request's images in one file for GENI (~10 MB a picture), written once nothing above refuses the
                 # request: one refused after it (the engine starting, no room) left it in the vision directory for good,
@@ -9186,6 +9195,7 @@ class Service:
                         yield "event", ev
                     pass_n = 0      # (the passes of this request sent so far)
                     draft_downgraded = False
+                    hy4_clamp_retried = False
                     if hasattr(self, "record_warmup_prompt"):
                         self.record_warmup_prompt(ids)
                     while True:
@@ -9225,6 +9235,7 @@ class Service:
                         note = False                    # the landing note is due (reasoning_soft_landing)
                         nonfinite = False               # #879: the engine ended this pass on non-finite logits
                         draft_retry = False             # A15: first draft failed (non-GPU-fatal): retry this chat without drafts
+                        hy4_clamp_retry = False         # Hy4 canonicalize expansion exceeded reserved positions before first token
                         think_stall_resume = False      # #11578: Qwen4+MTP thinking stream stall guard -> downgrade to spec=0 and continue
                         think_quiet_since = None
                         opens = False                   # the thinking is over: write the forced call's opening
@@ -9387,9 +9398,34 @@ class Service:
                                 finish = "error"
                                 raise EngineDied(f"draft step failed: {e}") from e
                         except ValueError as e:             # the engine's ERR line (it may have ended after it)
-                            finish = "error"
-                            print(f"[strata] the engine reported an error: {e}", flush=True)
-                            raise
+                            msg = str(e)
+                            m_need = re.search(r"need\s+(\d+)\s+of\s+(\d+)\s+context positions", msg)
+                            is_hy4_pos_err = (
+                                m_need is not None
+                                or re.search(r"exceeds the \d+ reserved positions", msg) is not None
+                            )
+                            if (self.fit_max_tokens and not hy4_clamp_retried and n == 0 and not cancel.is_set()
+                                    and is_hy4_pos_err and pass_max > 1):
+                                hy4_clamp_retried = True
+                                if m_need:
+                                    excess = max(1, int(m_need.group(1)) - int(m_need.group(2)))
+                                    new_max = max(1, pass_max - excess - 64)
+                                else:
+                                    trim = max(64, int(len(prompt) * 0.05), pass_max // 8)
+                                    new_max = max(1, pass_max - trim)
+                                if new_max < pass_max:
+                                    max_new = new_max
+                                    hy4_clamp_retry = True
+                                    del segments[segments_before:]
+                                    print(f"[strata] retrying with max_tokens={new_max} after engine reserved-positions check: {msg}", flush=True)
+                                else:
+                                    finish = "error"
+                                    print(f"[strata] the engine reported an error: {e}", flush=True)
+                                    raise
+                            else:
+                                finish = "error"
+                                print(f"[strata] the engine reported an error: {e}", flush=True)
+                                raise
                         except GeneratorExit:               # the client went away: an engine that never acknowledges
                             leaving = True                  # the STOP below is ended, but no error replaces this
                             raise
@@ -9424,6 +9460,8 @@ class Service:
                             finish = "length"
                             continue
                         if draft_retry and not cancel.is_set():
+                            continue
+                        if hy4_clamp_retry and not cancel.is_set():
                             continue
                         if nonfinite and not cancel.is_set():
                             # #879: the engine emitted none of the poisoned window's tokens and reads its next prompt

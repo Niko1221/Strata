@@ -1648,6 +1648,32 @@ int main(int argc, char** argv) {
         check(max_diff_d8 <= 1e-5f, "D8: multi-token (nt=4) fused_gu SIMD matches scalar");
     }
 
+    // DFly reserved-positions max_new clamp: Hy4ReplyLedger::canonicalize() budget guard
+    {
+        using namespace strata::hy4_flash;
+        Hy4VocabTable vt;
+        // Token 0="a", 1="b", 2="ab", 3="X", 4="Y"
+        vt.pieces = {"a", "b", "ab", "X", "Y"};
+        vt.is_special.assign(vt.pieces.size(), 0);
+        vt.build_reverse_map();
+        Hy4ReplyLedger ledger;
+        const std::vector<int32_t> prompt1 = {3, 3};
+        // Original generated reply expanded into 2 tokens [0, 1] ("a", "b"), whereas client re-tokenized as 1 token [2] ("ab").
+        const std::vector<int32_t> reply1 = {0, 1};
+        ledger.record(prompt1, reply1, {}, vt);
+        // Case 1: max_prompt_tokens allows growth (4 -> 5 tokens <= 5) -> splice succeeds.
+        std::vector<int32_t> next_ok = {3, 3, 2, 4};
+        int rep = 0;
+        const int sp_ok = ledger.canonicalize(next_ok, vt, {}, &rep, /*max_prompt_tokens=*/5);
+        check(sp_ok == 1 && next_ok.size() == 5 && next_ok[2] == 0 && next_ok[3] == 1,
+              "ReplyLedger: canonicalize splices within max_prompt_tokens");
+        // Case 2: max_prompt_tokens == 4 -> splice would grow 4 -> 5 > 4, so it MUST be skipped!
+        std::vector<int32_t> next_tight = {3, 3, 2, 4};
+        const int sp_skip = ledger.canonicalize(next_tight, vt, {}, &rep, /*max_prompt_tokens=*/4);
+        check(sp_skip == 0 && next_tight.size() == 4 && next_tight[2] == 2,
+              "ReplyLedger: canonicalize skips splice that would exceed max_prompt_tokens");
+    }
+
     if (fails == 0) {
         std::printf("hy41_unit_test: PASS (15 own_rows + Q1_0 + IQ4_NL + F8_E4M3/BF16/F16 Engram + AsyncSsd-192B + per-arch tuning + 16 pgemm/dense_gemm + elastic VMM + kv-resident + Y2 + S9 + G5 + V4/V5 + X2/X3 + sm120)\n");
         return 0;

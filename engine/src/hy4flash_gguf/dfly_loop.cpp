@@ -220,9 +220,16 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
         return DflyFinish::error;
     }
     rt.trusted = true;
-    if (N + req.max_new > cache.max_tokens) {
+    if (N >= cache.max_tokens) {
         err = "dfly: prompt + max_new exceeds the " + std::to_string(cache.max_tokens) + " reserved positions";
         return DflyFinish::error;
+    }
+    int eff_max_new = req.max_new;
+    if (N + eff_max_new > cache.max_tokens) {
+        const int clamped = cache.max_tokens - N;
+        std::fprintf(stderr, "HY4_FLASH_DFLY clamped max_new %d -> %d to fit %d reserved positions (prompt=%d)\n",
+                     eff_max_new, clamped, cache.max_tokens, N);
+        eff_max_new = clamped;
     }
     const int64_t vocab = g.vocab_size;
     const auto is_stop = [&](int32_t t) {
@@ -371,7 +378,7 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
     produced.push_back(xa);
     if (req.emit && !req.emit(xa, first_row)) return DflyFinish::cancel;
     if (is_stop(xa)) return DflyFinish::stop;
-    if ((int) produced.size() >= req.max_new) return DflyFinish::length;
+    if ((int) produced.size() >= eff_max_new) return DflyFinish::length;
     if (have_dfly && !rt.drafter.bound()) {
         std::string berr;
         if (!rt.drafter.bind(dense, cache, berr)) {
@@ -515,7 +522,7 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
         if (cache.len != a || (int) history.size() != a + 1 || (have_dfly && !need_dfly_resync && ctx.source_pos != a - 1))
             return fail("dfly: internal state out of step at " + std::to_string(a));
         const auto t_round = std::chrono::steady_clock::now();
-        const int remaining = req.max_new - (int) produced.size();
+        const int remaining = eff_max_new - (int) produced.size();
         const int eff_max = (offload_verify && req.window == DflyWindow::fixed) ? std::min(hw_k_cap, backoff_cap) : hw_k_cap;
         int cap = std::min(eff_max, remaining - 1);
         // C3: Trigger one quick 2-step plain AR timing probe on ANY card (including full-resident!)
@@ -770,7 +777,7 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
                     ++m;
                     if (match) { ++cr; ++r; }
                     if (is_stop(y)) { fin = DflyFinish::stop; finished = true; all_matched = false; break; }
-                    if ((int) produced.size() + m >= req.max_new) { fin = DflyFinish::length; finished = true; all_matched = false; break; }
+                    if ((int) produced.size() + m >= eff_max_new) { fin = DflyFinish::length; finished = true; all_matched = false; break; }
                     if (!match) { all_matched = false; break; }
                 }
                 if (is_wide_chunk && cr > 0) own::wide_verify_w32_record_accepted((std::uint64_t) cr);
@@ -802,7 +809,7 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
                             ++m;
                             if (match) { ++cr; ++r; }
                             if (is_stop(y)) { fin = DflyFinish::stop; finished = true; all_matched = false; break; }
-                            if ((int) produced.size() + m >= req.max_new) { fin = DflyFinish::length; finished = true; all_matched = false; break; }
+                            if ((int) produced.size() + m >= eff_max_new) { fin = DflyFinish::length; finished = true; all_matched = false; break; }
                             if (!match) { all_matched = false; break; }
                         }
                         if (!finished && hv.nonfinite) {
@@ -833,7 +840,7 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
                     ++m;
                     if (match) { ++cr; ++r; }
                     if (is_stop((int32_t) y)) { fin = DflyFinish::stop; finished = true; all_matched = false; break; }
-                    if ((int) produced.size() + m >= req.max_new) { fin = DflyFinish::length; finished = true; all_matched = false; break; }
+                    if ((int) produced.size() + m >= eff_max_new) { fin = DflyFinish::length; finished = true; all_matched = false; break; }
                     if (!match) { all_matched = false; break; }
                 }
                 if (is_wide_chunk && cr > 0) own::wide_verify_w32_record_accepted((std::uint64_t) cr);
