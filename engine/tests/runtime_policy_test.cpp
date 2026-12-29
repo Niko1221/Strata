@@ -14,19 +14,22 @@ static void check_snapshots() {
                   {"STRATA_DRAFT_PROPOSERS", "record"}, {"UNRELATED", "ignored"}});
     C second(nullptr, {{"HIP_VISIBLE_DEVICES", "0"}, {"STRATA_QSA_ROWS", "0"}});
     gpu[sizeof("HIP_VISIBLE_DEVICES=") - 1] = '3';
-    assert(std::string_view(first.get("HIP_VISIBLE_DEVICES")) == "2,1");
-    assert(!first.get("UNRELATED") && !*first.get("STRATA_DRAFT_PROPOSERS"));
+    const char* visible = first.get("HIP_VISIBLE_DEVICES");
+    assert(visible && std::string_view(visible) == "2,1");
+    assert(!first.get("UNRELATED") && first.get("STRATA_DRAFT_PROPOSERS") && !*first.get("STRATA_DRAFT_PROPOSERS"));
+    const char* late = nullptr;
     const strata::memory::Placement facts{false, false, true, false, false, 64, 1, 64};
     {
         C::Lease owner(first), denied(second);
         assert(owner && !denied);
         C::set_default("STRATA_QUEUE_START", "1");
-        assert(!first.get("STRATA_QUEUE_START"));
+        late = C::value("STRATA_QUEUE_START");
+        assert(late && !first.get("STRATA_QUEUE_START"));
 
         std::thread other([&] {
             const auto policy = second.resolve(16, facts, {16}, 64);
             assert(policy && !policy->selector.rows && !policy->memory.queue_start);
-            assert(std::string_view(C::value("STRATA_QUEUE_START")) == "1");
+            assert(C::value("STRATA_QUEUE_START") == late);
         });
         const auto policy = first.resolve(16, facts, {16}, 64);
         assert(policy && policy->selector.rows && !policy->memory.queue_start);
@@ -34,7 +37,9 @@ static void check_snapshots() {
     }
     C::Lease next(second);
     assert(next && !C::value("STRATA_QUEUE_START"));
-    assert(std::string_view(C::value("HIP_VISIBLE_DEVICES")) == "0");
+    assert(std::string_view(late) == "1");
+    const char* rebound = C::value("HIP_VISIBLE_DEVICES");
+    assert(rebound && std::string_view(rebound) == "0");
 }
 
 static void check_builder_matrix() {

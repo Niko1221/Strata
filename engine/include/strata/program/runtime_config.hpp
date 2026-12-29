@@ -3,7 +3,6 @@
 #include "strata/spec/window_rule.hpp"
 #include "strata/prefill/routed_stream.hpp"
 #include "strata/kernels/e12_decode_contract.hpp"
-#include <atomic>
 #include <map>
 #include <initializer_list>
 #include <string>
@@ -24,13 +23,11 @@ class RuntimeConfig {
     using Settings = std::map<std::string, std::string, std::less<>>;
     Settings values_;
 
-    // Only legacy readers see late defaults. Their binding lives until the
-    // serving workers have joined. An owning copy keeps the snapshot separate.
-    struct LegacySettings {
-        Settings values;
-        std::mutex mutex;
-    };
-    inline static std::atomic<LegacySettings*> bound_{nullptr};
+    // Late defaults are visible only to legacy readers. Keep returned strings
+    // alive for the lifetime of their owner, including across lease teardown.
+    mutable Settings legacy_defaults_;
+    inline static std::mutex binding_mutex_;
+    inline static const RuntimeConfig* bound_ = nullptr;
     static bool tracked(std::string_view k){
         return k.starts_with("STRATA_") || k=="CUDA_LAUNCH_BLOCKING" ||
                k=="HIP_VISIBLE_DEVICES" || k=="ROCR_VISIBLE_DEVICES" || k=="CUDA_VISIBLE_DEVICES" ||
@@ -154,34 +151,39 @@ public:
         return RuntimeConfig(env, defaults);
     }
     class Lease {
-        LegacySettings legacy_;
-        bool installed=false;
+        bool installed = false;
     public:
-        explicit Lease(const RuntimeConfig& cfg) : legacy_{cfg.values_, {}} {
-            LegacySettings* none=nullptr;
-            installed=bound_.compare_exchange_strong(none,&legacy_);
+        explicit Lease(const RuntimeConfig& cfg) {
+            std::lock_guard<std::mutex> lock(binding_mutex_);
+            if (!bound_) {
+                bound_ = &cfg;
+                installed = true;
+            }
         }
         Lease(const RuntimeConfig&&)=delete;
         Lease(const Lease&)=delete;
         Lease& operator=(const Lease&)=delete;
-        ~Lease(){if(installed)bound_.store(nullptr);}
+        ~Lease() {
+            if (installed) {
+                std::lock_guard<std::mutex> lock(binding_mutex_);
+                bound_ = nullptr;
+            }
+        }
         explicit operator bool() const noexcept {return installed;}
     };
     const char* get(const char* name) const { return lookup(name); }
     static const char* value(const char* name) {
         if (!name || !*name) return nullptr;
-        auto* cfg = bound_.load();
-        if (!cfg) return std::getenv(name);
-        std::lock_guard<std::mutex> lock(cfg->mutex);
-        const auto it = cfg->values.find(name);
-        return it == cfg->values.end() ? nullptr : it->second.c_str();
+        std::lock_guard<std::mutex> lock(binding_mutex_);
+        if (!bound_) return std::getenv(name);
+        if (const char* explicit_value = bound_->lookup(name)) return explicit_value;
+        const auto it = bound_->legacy_defaults_.find(name);
+        return it == bound_->legacy_defaults_.end() ? nullptr : it->second.c_str();
     }
     static void set_default(const char* key,const char* val) {
         if (!key || !val || !tracked(key)) return;
-        if (auto* cfg = bound_.load()) {
-            std::lock_guard<std::mutex> lock(cfg->mutex);
-            cfg->values.emplace(key, val);
-        }
+        std::lock_guard<std::mutex> lock(binding_mutex_);
+        if (bound_ && !bound_->lookup(key)) bound_->legacy_defaults_.emplace(key, val);
     }
 };
 }
