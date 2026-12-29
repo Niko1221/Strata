@@ -1055,7 +1055,7 @@ Verifier::~Verifier() {
     if (tap_file_) std::fclose(tap_file_);
 #if !defined(STRATA_GPU_METAL)   // (on Metal tap_dev_ is the window's unified-memory buffer, not an allocation of this object)
     if (tap_dev_) cudaFree(tap_dev_);
-    if (xtap_dev_) cudaFree(xtap_dev_);
+    if (xtap_dev_) (void) cudaFree(xtap_dev_);
 #endif
     if (tap_scratch_) cudaFree(tap_scratch_);
     if (h_tap_) cudaFreeHost(h_tap_);
@@ -1866,15 +1866,14 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         ExpertLog log;
         log.n_layers = (int) g.n_layers; log.n_experts = (int) g.n_expert; log.topk = (int) K; log.max_rows = (int) T;
         if (expert_tap_open(log)) {
-            const size_t nx = (size_t) g.n_layers * (size_t) T * (size_t) K;
-            if (cudaMalloc((void**) &xtap_dev_, nx * 4) == cudaSuccess) {
-                cudaMemset(xtap_dev_, 0xff, nx * 4);   // -1: no id yet
-                xtap_host_.assign(nx, -1);
+            const size_t nx = (size_t) g.n_layers * (size_t) T * (size_t) K; int32_t* d = nullptr;
+            if (cudaMalloc((void**) &d, nx * 4) == cudaSuccess && cudaMemset(d, 0xff, nx * 4) == cudaSuccess) {   // -1: no id yet
+                xtap_dev_ = d; xtap_host_.assign(nx, -1);
                 xtap_rows_ = (int) T; xtap_k_ = (int) K;
                 log.ids = xtap_host_.data();
-            } else {
-                xtap_dev_ = nullptr;
-                cudaGetLastError();
+            } else {   // no buffer, or one that could not be set: freed, and log.ids stays null (expert_tap_start's tap-off path)
+                if (d != nullptr) (void) cudaFree(d);
+                (void) cudaGetLastError();
             }
             expert_tap_start(log);
         }
@@ -5935,7 +5934,7 @@ void Verifier::expert_tap_fetch(int rows, int64_t pos) {
     if (rows < 1 || rows > xtap_rows_ || cs_ == nullptr) return;
     if (cudaMemcpyAsync(xtap_host_.data(), xtap_dev_, xtap_host_.size() * 4, cudaMemcpyDeviceToHost, cs_) != cudaSuccess ||
         cudaStreamSynchronize(cs_) != cudaSuccess) {
-        cudaGetLastError();
+        (void) cudaGetLastError();
         return;
     }
     xtap_.publish(xtap_host_.data(), rows, pos);
