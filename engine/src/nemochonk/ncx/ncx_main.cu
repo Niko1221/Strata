@@ -7503,6 +7503,10 @@ int main(int argc, char** argv) {
     if (kv_grow_cli < 0) {
         if (const char* kg = std::getenv("NCX_KV_GROW")) kv_grow_cli = std::atoi(kg) != 0 ? 1 : 0;
     }
+    if (use_engine_builder && (spec_arg > 0 || !dmtp_path.empty() || !vision_pack.empty())) {
+        std::fprintf(stderr, "ncx: --engine-builder requires text without drafting or vision\n");
+        return 2;
+    }
     if (use_engine_builder && (slots < 2 || !kv_arg_set || kv_arg != NcKvType::BF16)) {
         std::fprintf(stderr, "ncx: --engine-builder needs --parallel 2 to 4 and --kv bf16\n");
         return 2;
