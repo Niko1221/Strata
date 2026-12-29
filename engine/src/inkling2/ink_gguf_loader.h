@@ -847,11 +847,11 @@ struct GgufAdapter {
                               "model.llm.attn_res.mlp_queries." + std::to_string(il), {D})) return false;
 
             if (c.num_passes > 1 && il >= c.core_start && il < c.core_end) {
-                static const char* mods[4]      = {"attn", "k", "v", "mlp"};
-                static const char* ggml_mods[4] = {"q_ctrl", "k_ctrl", "v_ctrl", "ffn_ctrl"};
-                const bool use_ggml_ctrl = (model->find(b + "loop_q_ctrl_down.weight") != nullptr);
+                static const char* mods[4]             = {"attn", "k", "v", "mlp"};
+                static const char* controller_names[4] = {"q_ctrl", "k_ctrl", "v_ctrl", "ffn_ctrl"};
+                const bool has_named_controllers = (model->find(b + "loop_q_ctrl_down.weight") != nullptr);
                 for (int mi = 0; mi < 4; ++mi) {
-                    const std::string gp = b + "loop_" + (use_ggml_ctrl ? ggml_mods[mi] : mods[mi]) + "_";
+                    const std::string gp = b + "loop_" + (has_named_controllers ? controller_names[mi] : mods[mi]) + "_";
                     const std::string cp = p + "controllers." + mods[mi] + ".";
                     if (!copy_vec_f32(gp + "down.weight",   cp + "down_weight",   {c.gate_rank, 2 * D})) return false;
                     if (!copy_vec_f32(gp + "gain.weight",   cp + "gain_weight",   {D, c.gate_rank})) return false;
