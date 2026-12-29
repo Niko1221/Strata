@@ -21,6 +21,9 @@
 #include "prompt_v6_types.h"
 #include "ple_conv_kw.h"
 #include "stream.h"
+#if defined(STRATA_Q4_LITE)
+#include "sx_stream.h"
+#endif
 #include "geo.h"
 #include "msl_libs.h"
 #include "loop_vhead.h"
@@ -619,6 +622,10 @@ private:
     // Qwen4-35B-A3B .strata (GGUF key qwen4exp.strata_experts): the dense half is in the GGUF (tools: strata_to_gguf.py), the routed experts are read
     // from the owner's file by q4m_moe.metal (per-expert S_K codes 1..8, FWHT-128 convention); sx_on_ replaces the window's expert dispatches
     bool sx_on_ = false;
+#if defined(STRATA_Q4_LITE)
+    bool sx_stream_ = false;
+    std::unique_ptr<strata_metal::SxStream> sx_st_;
+#endif
     bool rot_ = false;   // qwen4exp.dense_rot: the dense weights are in the .strata's rotated domain (W H128 on K); every prepared activation they read is FWHT-128 rotated (q4m_act_rot)
     int lsx_ = -1;
     int lmm_ = -1;   // q4m_mm.metal (the prompt chunk's .strata expert GEMMs), compiled with sk_codes.metal and q4m_moe.metal
@@ -1044,6 +1051,12 @@ public:
         }
         if (run_cut_l_ && (size_t) s < run_cut_l_->size()) s = (*run_cut_l_)[(size_t) s];   // (looped: the cut's physical layer)
 #if defined(STRATA_Q4_LITE)
+        if (sx_stream_) {
+            sx_st_->ensure_layer(s, cut_ids_ ? cut_ids_ : ids_.as<int32_t>(), seg_T_ * TOPK, sxd_.as<strata_metal::SxDescH>());
+            return;
+        }
+#endif
+#if defined(STRATA_Q4_LITE)
         if (tail_r > 0) {
             const int32_t* ids = ids_.as<int32_t>();
             const int ne = seg_T_ * TOPK;
@@ -1281,7 +1294,11 @@ static constexpr int NEXP_SX = 256;   // routed experts per layer of Qwen4-35B-A
 // The routed experts of a Qwen4 .strata file: the header's section table (no zstd: the manifest is not needed), the expert directory
 // (Section 3, 32-byte entries, [layer * n_expert + expert]) as the descriptor table of q4m_moe.metal, Section 4 mapped and wrapped.
 bool Window::sx_open(const std::string& path, int layers, mtl::Buffer& b4, mtl::Buffer& bd, void*& map, size_t& len, std::string& err, uint64_t dense_bytes) {
+#if defined(STRATA_Q4_LITE)
+    using SxDescH = strata_metal::SxDescH;
+#else
     struct SxDescH { uint64_t ptr; int32_t gu, dn, dn_off, body; };
+#endif
     std::FILE* fp = std::fopen(path.c_str(), "rb");
     if (!fp) { err = "metal window: cannot open the .strata experts file " + path; return false; }
     uint8_t hdr[4096];
@@ -1317,6 +1334,23 @@ bool Window::sx_open(const std::string& path, int layers, mtl::Buffer& b4, mtl::
         if ((size_t) bb > max_expert) max_expert = (size_t) bb;
     }
     if (fo[4] % 16384 || bl[4] % 16384) { err = "metal window: Section 4 of " + path + " is not 16 KiB aligned"; return false; }
+#if defined(STRATA_Q4_LITE)
+    // #11766 (F23): on tight-RAM Macs (e.g. 16 GB) where Section 4 + dense weights exceed Metal working set,
+    // stream .strata experts through a bounded hot-expert LRU arena instead of failing or OOMing.
+    if (layers == G_NL && strata_metal::SxStream::wanted((size_t) bl[4], (size_t) dense_bytes, *cx_)) {
+        bd = cx_->alloc(want * sizeof(SxDescH));
+        b4 = cx_->alloc(64);
+        sx_st_ = std::make_unique<strata_metal::SxStream>();
+        if (!sx_st_->init(*cx_, path, fo[4], bl[4], layers, NEXP_SX, d, (size_t) dense_bytes, bd.as<SxDescH>(), err)) {
+            sx_st_.reset();
+            return false;
+        }
+        sx_stream_ = true;
+        map = nullptr;
+        len = (size_t) bl[4];
+        return true;
+    }
+#endif
     // #8352 / Q4-10: a .strata pack currently maps all of Section 4 into GPU memory; fail upfront with a clear
     // memory message rather than crashing inside Metal with kIOGPUCommandBufferCallbackErrorOutOfMemory on 16 GB Macs.
     const uint64_t rws_lim = metal_working_set_bytes(*cx_);
@@ -1396,7 +1430,11 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
             rot_ = true;
         }
     }
+#if defined(STRATA_Q4_LITE)
+    stream_ = sx_stream_ ? false : ExpertStream::wanted(f_, *cx_);
+#else
     stream_ = ExpertStream::wanted(f_, *cx_);
+#endif
     // STRATA_METAL_F16 unset: per-generation auto policy (M5: IQ3_S/Q2_0 resident + IQ4_XS streamed; M1-M4: K builds + IQ3_XXS too).
     g_f16_auto = !sx_on_ && f16_auto_for(f_.path, stream_, m5_layout());
     if (stream_) {
@@ -2607,6 +2645,12 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         r.args = {mtl::Arg::B(logits_), mtl::Arg::B(ids_), mtl::Arg::B(wts_), mtl::Arg::B(plan_), mtl::Arg::V(a)};
         r.tg[0] = 512;
         push(ds, r);
+#if defined(STRATA_Q4_LITE)
+        if (sx_stream_ && cuts_) {
+            cuts_->push_back((int) ds.size());
+            if (cut_l_) cut_l_->push_back(l);
+        }
+#endif
         {
             GlueArgs ga{NFF, MAXT, N, TOPK};
             mtl::Dispatch d;
@@ -3158,9 +3202,15 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
 #endif
     cw.split_moe = use_split;
     build_split_moe_ = use_split;
+#if defined(STRATA_Q4_LITE)
+    cuts_ = (stream_ || sx_stream_) ? &cw.cuts : nullptr;
+    waits_ = use_split ? &cw.waits : nullptr;
+    cut_l_ = ((stream_ && (lp_ || use_split)) || (sx_stream_ && lp_)) ? &cw.cut_l : nullptr;
+#else
     cuts_ = stream_ ? &cw.cuts : nullptr;
     waits_ = use_split ? &cw.waits : nullptr;
     cut_l_ = stream_ && (lp_ || use_split) ? &cw.cut_l : nullptr;
+#endif
     cut_gx_gu_ = use_split ? &cw.cut_gx_gu : nullptr;
     cut_gx_dn_ = use_split ? &cw.cut_gx_dn : nullptr;
     std::vector<mtl::Dispatch>& ds = cw.ds;
@@ -3446,7 +3496,11 @@ bool Window::commit_slot_prefixes(const int* keep, std::string& err) {
 }
 
 double Window::run_ds(Cached& c) {
+#if defined(STRATA_Q4_LITE)
+    if (!stream_ && !sx_stream_) return cx_->run_graph(c.ds);
+#else
     if (!stream_) return cx_->run_graph(c.ds);
+#endif
     run_cut_l_ = c.cut_l.empty() ? nullptr : &c.cut_l;
     run_split_moe_ = c.split_moe;
     run_cut_gx_gu_ = c.split_moe ? &c.cut_gx_gu : nullptr;
@@ -3913,6 +3967,9 @@ void Window::stepprof(const std::vector<mtl::Dispatch>& ds, int Tn) {
 }
 
 Window::~Window() {
+#if defined(STRATA_Q4_LITE)
+    if (sx_st_) sx_st_->report(stderr);
+#endif
     df2_free();
     if (logpos_) std::fclose(logpos_);
     print_prof();
