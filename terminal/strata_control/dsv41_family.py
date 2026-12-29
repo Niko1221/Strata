@@ -92,6 +92,8 @@ DENSE_TRUNK_GIB = 5.8
 
 # ---- Companions: Engram (3-format auto-select), DSpark-3 MoE drafter, Vision mmproj ----
 ENGRAM_IQ4_FILE = "DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf"
+# Local-sidecar / custom-mirror filename only: not hosted on ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF
+# (public HF repo hosts ENGRAM_IQ4_FILE only; urls_for(ENGRAM_Q8_FILE) returns [] without src / STRATA_DSV41_SOURCE).
 ENGRAM_Q8_FILE = "DeepSeek-V4.1-Flash-1214-Engram-Q8_0.gguf"
 ENGRAM_SAFETENSORS_SHARDS = (
     "model-00047-of-00048.safetensors",
@@ -125,7 +127,9 @@ DSPARK_TRUNK_GIB = 1.18
 MMPROJ_FILE = "mmproj-DeepSeek-V4.1-Flash-1214-Q8_0.gguf"
 MMPROJ_BF16_FILE = "mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf"
 VISION_BYTES = 518_043_616
+VISION_SHA256 = "56150486a6f469ffc780d11fe75a2f6b506e632889c1b46176823ba7bcf3091d"
 VISION_BF16_BYTES = 972_208_096
+VISION_BF16_SHA256 = "2ea2e7ba633ce29279d184392314874258cf34fb6d7f9be4572e2cc2e6f82cde"
 MMPROJ_FILES = (
     MMPROJ_FILE,
     "mmproj-Q8_0.gguf",
@@ -543,6 +547,10 @@ def urls_for(filename: str, src: str | None = None) -> list[str]:
     override = source_override()
     if override:
         return [f"{override.rstrip('/')}/{filename}"]
+    if filename == ENGRAM_Q8_FILE:
+        # Q8_0 Engram GGUF is supported for local sidecars (`engram_sidecar`) and explicit mirrors
+        # (`src` / `STRATA_DSV41_SOURCE`), but is not hosted on the public GSQ-RCO HF repository.
+        return []
     if filename in ENGRAM_BF16_SHARDS:
         return [f"{hf_base(official_repo(), official_revision())}/{filename}"]
     return [f"{hf_base(gsq_repo(), gsq_revision())}/{filename}"]
@@ -558,7 +566,8 @@ def sources(build: str) -> list[str]:
 
 
 def companion_url(filename: str) -> str:
-    return urls_for(filename)[0]
+    urls = urls_for(filename)
+    return urls[0] if urls else ""
 
 
 def files_of(build: str, *, vision: bool = True, dspark: bool = True, engram: str | None = "iq4_nl") -> list[str]:

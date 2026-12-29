@@ -137,9 +137,9 @@ inline int choose_window_with_cum_tau(const WindowRuleIn& in, float cum_tau) {
 inline int choose_window(const WindowRuleIn& in) {
     const float env_conf = mtp_conf_tau_env();
     const float env_stoch = mtp_stoch_tau_env();
+    const float active = mtp_round_cum_tau();
     float cum_tau = 0.0f;
-    if (env_conf > 0.0f || env_stoch > 0.0f) {
-        const float active = mtp_round_cum_tau();
+    if (env_conf > 0.0f || env_stoch > 0.0f || active > 0.0f) {
         cum_tau = active >= 0.0f ? active : env_conf;
     }
     return choose_window_with_cum_tau(in, cum_tau);

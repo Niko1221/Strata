@@ -1,3 +1,4 @@
+// Acquisition scenarios use the separate explicit preparation operation. Ordinary Load is covered by local-launch tests.
 /**
  * Load with "Read pictures" on and the picture files not on this computer (the owner's bug, 11-01): the Load fetches only those files and loads.
  * It must not run the installer (no checking of the model files, no second pack, no second draft layer), must keep the model's pack, draft layer and data folder
@@ -81,7 +82,12 @@ function fixture({ layout = 'own', vision = null, arch = undefined, onFetch = nu
     { id: 'iq3_s', model: 'Compact', download_gb: 24, ram_needed_gb: 22, about: 'compact', on_this_pc: 'fits', installed: true, images: q4.images !== false, experimental: false, qwen4: { backend: q4.backend ?? 'cuda' } }] } : { family: 'qwen', title: 'Qwen3.8-Flash-Next', about: 'x', images: true, experimental: false, sizes: [
     { id: 'iq3_s', model: 'IQ3_S', download_gb: 75.8, ram_needed_gb: 60, about: 'high quality', on_this_pc: 'fits', installed: true, images: true, experimental: false }] }],
     contexts: [8192, 32768], recommendation: { family: 'qwen', model: 'IQ3_S', context: 32768 }, context_note: '' };
-  const hardware = { ram_gb: 63, cpu: { name: 'cpu', cores: 12 }, engine_vendor: 'nvidia', gpus: [{ index: 0, name: 'NVIDIA GeForce RTX 5070', vendor: 'nvidia', vram_gb: 11.9, arch: 120, usable: true }] };
+  // The HIP reader case exercises a compatible AMD host. A CUDA host with
+  // a HIP-only catalog entry is rejected before the picture check.
+  const amd = q4?.backend === 'hip';
+  const hardware = { ram_gb: 63, cpu: { name: 'cpu', cores: 12 }, engine_vendor: amd ? 'amd' : 'nvidia',
+    gpus: [amd ? {index: 0, name: 'AMD Radeon RX 7900 XT', vendor: 'amd', vram_gb: 20, arch: 'gfx1100', usable: true}
+      : { index: 0, name: 'NVIDIA GeForce RTX 5070', vendor: 'nvidia', vram_gb: 11.9, arch: 120, usable: true }] };
   const spawnProcess = (command, argv) => {
     if (!String(argv[0]).endsWith('strata_mcp.py')) throw new Error('no process but the installer may be started in packaged mode: ' + command + ' ' + argv.join(' '));
     const child = new EventEmitter(); child.stdout = new EventEmitter(); child.stderr = new EventEmitter(); child.exitCode = null;
@@ -106,11 +112,32 @@ function fixture({ layout = 'own', vision = null, arch = undefined, onFetch = nu
     hardwareProbe: () => [{ index: 0, vram_gb: 11.9 }] });
   const fetches = () => calls.filter(c => c[0] === 'picturesFetch').map(c => c[1]);
   const installs = () => rpc.filter(p => p.name === 'strata_install');
-  return { native, calls, saved, rpc, fetches, installs, root, install, data, home, modelsDir, dataFolder, modelFolder, gguf, pack, mtp, mmproj, configPath, args, settingsFile,
+  return { native, control, calls, saved, rpc, fetches, installs, root, install, data, home, modelsDir, dataFolder, modelFolder, gguf, pack, mtp, mmproj, configPath, args, settingsFile,
     config: () => JSON.parse(readFileSync(configPath, 'utf8')), settings: () => readFileSync(settingsFile, 'utf8'),
     cleanup: () => { if (earlier === undefined) delete process.env.STRATA_INSTALL_DIR; else process.env.STRATA_INSTALL_DIR = earlier; rmSync(root, { recursive: true, force: true }); } };
 }
-const loadOp = (f, args) => f.native.operation('load', { model: 'iq3_s', ...args });
+const loadOp = (f, args) => f.native.operation(args?.localOnly ? 'load' : 'prepare-load', { model: 'iq3_s', ...args });
+
+test('Chat Load uses local files only, including when an optional reader or draft layer is missing or outdated', async () => {
+  for (const q4 of [null, {backend:'cuda', images:true}]) {
+    const f = fixture({q4});
+    try {
+      const fetched = [];
+      f.control.draftingPlan = async () => q4 ? {mtp_repair:true, mtp_needed:true, mtp_gb:1.2} : {needed:true, gb:1};
+      f.control.draftingFetch = async () => fetched.push('draftingFetch');
+      f.control.draftRefreshNeeded = async () => true;
+      f.control.draftRefresh = async () => fetched.push('draftRefresh');
+      await f.native.refresh(true);
+      const job = await finish(f.native, loadOp(f, { localOnly:true, confirmedUnloads:[], vision:'yes', downloadDrafter:true }).id);
+      assert.equal(job.state, 'done', job.error);
+      assert.equal(f.native.state().instances.length, 1);
+      assert.equal(f.fetches().length, 0);
+      assert.equal(f.installs().length, 0);
+      assert.deepEqual(fetched, []);
+      if (q4) assert.ok(f.saved.at(-1).args.includes('--vision'), 'existing local picture reader still works');
+    } finally { await f.native.close(); f.cleanup(); }
+  }
+});
 
 test('own folder: the host knows the model\'s real data folder from its run config, not from the app\'s models folder', async () => {
   const f = fixture();
@@ -135,8 +162,8 @@ test('own folder: Load with Read pictures on downloads only the picture files in
     const configBefore = f.config();
     const job = await finish(f.native, loadOp(f, { vision: 'yes' }).id);
     assert.equal(job.state, 'done', job.error);
-    assert.equal(job.kind, 'load');
-    assert.deepEqual(f.native.state().jobs.map(j => j.kind), ['load'], 'no install job');
+    assert.equal(job.kind, 'prepare-load');
+    assert.deepEqual(f.native.state().jobs.map(j => j.kind), ['prepare-load'], 'no install job');
     assert.equal(f.installs().length, 0, 'the installer was not asked to do anything: no re-check, no second pack, no second draft layer');
     const [asked] = f.fetches();
     assert.equal(f.fetches().length, 1);
@@ -209,7 +236,7 @@ test('no internet: the model loads without pictures, says so in one short line, 
     assert.equal(f.saved[0].vision, undefined, 'started without the picture reader');
     assert.equal(f.installs().length, 0);
     assert.deepEqual(f.config(), JSON.parse(configBefore), 'the run config says what it said: Read pictures stays on for the next Load');
-    assert.deepEqual(f.native.state().jobs.map(j => j.kind), ['load']);
+    assert.deepEqual(f.native.state().jobs.map(j => j.kind), ['prepare-load']);
   } finally { await f.native.close(); f.cleanup(); }
 });
 
@@ -382,7 +409,7 @@ test('a model that is not installed yet still goes to the person\'s chosen folde
 
 const read = rel => readFileSync(new URL(rel, import.meta.url), 'utf8');
 
-test('the Models page sends a plain Load, not the installer, when the only gap is the picture files', async () => {
+test('the Models page separates missing picture acquisition from local launch', async () => {
   const { build } = await import('esbuild');
   const built = await build({ stdin: { contents: "export * from './src/lib/native-catalog';", resolveDir: process.cwd() }, bundle: true, write: false, format: 'esm', platform: 'node', loader: { '.json': 'json' } });
   const { fetchesPictures, PICTURE_FETCH_FAMILIES } = await import(`data:text/javascript;base64,${Buffer.from(built.outputFiles[0].text).toString('base64')}`);
@@ -395,10 +422,10 @@ test('the Models page sends a plain Load, not the installer, when the only gap i
   const screen = read('../src/components/NativeModels.tsx');
   assert.match(screen, /const picturesByLoad = fetchesPictures\(selectedSize, native\?\.packaged\)/);
   assert.match(screen, /picturesByLoad, isLingSelected, isQ4Selected, q4Own/, 'the page hands the picture-by-Load fact to the load-or-prepare decision (W1-14: src/lib/load-decision.ts)');
-  assert.match(read('../src/lib/load-decision.ts'), /\(!c\.imagesOffered \|\| c\.vision === 'no' \|\| \(!!installed\.images && installed\.images !== 'off'\) \|\| \(c\.picturesByLoad && !c\.isQ4Selected\)\)/, 'the shortcut to a plain Load: the Load fetches the picture files itself for every family but Qwen4, whose config needs its picture setting prepared (defect D)');
+  assert.match(read('../src/lib/load-decision.ts'), /installed\.visionPrepared === true && c\.picturesByLoad && !c\.isQ4Selected/);
   assert.match(screen, /loadedSelected\?\.picturesNote \? <p className="small muted native-vision-note" role="status">/, 'a failed picture download keeps one clear line under the checkbox');
-  assert.doesNotMatch(screen, /Download picture-reading files|Picture reading needs a few more files/, 'GUI-FB2 item 1: no button and no offer sentence: Load model does it');
-  assert.doesNotMatch(screen, /kind: 'pictures'/, 'the page no longer posts the picture-only step');
+  assert.match(screen, /!picturesNeeded && !draftNeeded/, 'a missing reader prevents an implicit picture download on Load');
+  assert.match(screen, /kind: feature === 'vision' \? 'pictures' : 'drafter'/, 'the confirmed add-on is a separate job');
   assert.match(screen, /job\.kind === 'pictures'\) \{[\s\S]*Load the model again to read pictures\./, 'a model that is loaded without pictures is told to load again');
   // the host side of the same promise: the install path no longer takes its data folder from the app's models folder for an installed model
   const host = read('../server/native-control.mjs');
@@ -479,12 +506,14 @@ test('download source: Automatic until chosen; the choice is written where Contr
   try {
     const file = join(join(f.settingsFile, '..'), 'download-source.json');
     assert.equal(existsSync(file), false);
-    assert.deepEqual(f.native.downloadSource(), { source: 'auto', choices: ['auto', 'huggingface', 'modelscope'] });
+    assert.deepEqual(f.native.downloadSource(), { source: 'auto', choices: ['auto', 'huggingface', 'modelscope', 'hf-mirror'], updateFeed: '' });
     assert.equal(f.native.saveDownloadSource('modelscope').source, 'modelscope');
     assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), { download_source: 'modelscope' });
     assert.equal(f.native.downloadSource().source, 'modelscope');
     assert.equal(f.native.saveDownloadSource('HF').source, 'huggingface');
-    assert.throws(() => f.native.saveDownloadSource('mirror'), /Choose Automatic, Hugging Face or ModelScope/);
+    assert.equal(f.native.saveDownloadSource('mirror').source, 'hf-mirror');
+    assert.equal(f.native.saveDownloadSource('HF').source, 'huggingface');
+    assert.throws(() => f.native.saveDownloadSource('other-mirror'), /Choose Automatic, Hugging Face, ModelScope, or HF Mirror/);
     assert.equal(f.native.downloadSource().source, 'huggingface', 'a refused word changes nothing');
     writeFileSync(file, '{ not json');
     assert.equal(f.native.downloadSource().source, 'auto', 'an unreadable file is Automatic, as Control reads it');

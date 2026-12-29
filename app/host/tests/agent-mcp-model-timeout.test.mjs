@@ -30,7 +30,7 @@ test('the host hands the model\'s setting to the agent', () => {
   // a checkout with CRLF line ends (Git for Windows' default, GitHub's Windows runner) must read the same as one with LF
   const lf = rel => readFileSync(new URL(rel, import.meta.url), 'utf8').replace(/\r\n/g, '\n');
   const index = lf('../server/index.mjs');
-  assert.match(index, /mcpServers: i\.mcpServers,\n[^\n]*\n\s*mcpTimeoutS: i\.mcpTimeoutS \?\? null,/);
+  assert.match(index, /mcpServers: i\.mcpServers,\n\s*mcpTimeoutS: i\.mcpTimeoutS \?\? null,/);
   const control = lf('../server/native-control.mjs');
   assert.match(control, /mcpServers:cfg\.mcp_servers\?\?cfg\.mcpServers\?\?\{\},mcpTimeoutS:cfg\.mcp_timeout_s\?\?null,/);
 });

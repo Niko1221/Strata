@@ -81,33 +81,36 @@ int main() {
                  "STRATA_PF_FUSED_KQ", "STRATA_HC_Q8", "STRATA_PREFILL_CPU_SHARE_NT", "STRATA_PREFILL_NVFP4",
                  "STRATA_KQP_CUDA", "STRATA_KQP_CUDA_FAST", "STRATA_HC_BF16TC", "STRATA_K256_CPASYNC",
                  "STRATA_PF_GEMM_W8A8", "STRATA_PA_I8_TR", "STRATA_DQ_FAST", "STRATA_NV8211",
+                 "STRATA_HC_Q8_FAST", "STRATA_MMVQ_WIDE_EXACT",
                  "STRATA_Q4_D_PDL", "STRATA_SMALL_UNR", "STRATA_VHEAD_BITPLANE",
                  "STRATA_GRAPH_PRIO", "STRATA_LFUSE_PAIR", "STRATA_BATCH_SIDE_MIXER", "STRATA_BATCH_QSA_STREAM_OPT",
                  "STRATA_BATCH_SLOT_RUNS", "STRATA_DF_PLE",
                  "STRATA_PF_MXFP8", "STRATA_PF_MXFP8_MOE", "STRATA_PF_MXFP8_IQD", "STRATA_PF_R16",
                  "STRATA_PF_FUSE_INJECT", "STRATA_PF_MXFP8_HCDOWN", "STRATA_PF_DM16", "STRATA_PF_FUSE_COMBINE_WRITE",
-                 "STRATA_DF_PDL"}) {
+                 "STRATA_DF_PDL", "STRATA_PF_OWN_CHUNK",
+                 "STRATA_HC_BF16TC_PDL", "STRATA_HC_BF16TC_NG", "STRATA_HC_BF16TC_SM120", "STRATA_PF_GDN_PIPE", "STRATA_PF_PRUNE_39",
+                 "STRATA_PF_GDN_DOUBLE_STAGE", "STRATA_SPEC_COST", "STRATA_MTP_2TIER_VOCAB"}) {
             unset(k);
         }
     };
 
 #ifdef STRATA_Q4_OPT
-    constexpr size_t kSm120Base = 27;      // 20 base + Q4_D_PDL + SMALL_UNR + 5 nv8211_main_card_flag defaults
-    constexpr size_t kSm120BigExtra = 9;   // 9 BW_BIG MXFP8/PDL entries on > 16 GiB / BW_BIG
-    constexpr size_t kSm121Base = 19;      // 17 base + Q4_D_PDL + SMALL_UNR
+    constexpr size_t kSm120Base = 31;      // 24 base (+HC_Q8_FAST=2, MMVQ_WIDE_EXACT=1, SPEC_COST=1, MTP_2TIER_VOCAB=1) + Q4_D_PDL + SMALL_UNR + 5 nv8211_main_card_flag defaults
+    constexpr size_t kSm120BigExtra = 15;  // 9 BW_BIG MXFP8/PDL entries + STRATA_PF_OWN_CHUNK + 4 #11014 winners + STRATA_HC_BF16TC_SM120 on > 16 GiB / BW_BIG (cudart=0)
+    constexpr size_t kSm121Base = 21;      // 19 base (incl. U5/R5: PF_FUSED_KQD, I8_TM) + Q4_D_PDL + SMALL_UNR
 #else
-    constexpr size_t kSm120Base = 20;
-    constexpr size_t kSm120BigExtra = 9;   // 9 BW_BIG MXFP8/PDL entries on > 16 GiB / BW_BIG
-    constexpr size_t kSm121Base = 17;
+    constexpr size_t kSm120Base = 24;
+    constexpr size_t kSm120BigExtra = 15;  // 9 BW_BIG MXFP8/PDL entries + STRATA_PF_OWN_CHUNK + 4 #11014 winners + STRATA_HC_BF16TC_SM120 on > 16 GiB / BW_BIG (cudart=0)
+    constexpr size_t kSm121Base = 19;
 #endif
-    // the table: the sm_120 entries (kSm120Base), + ADAPT_FETCH for <= 16 GiB or + VERIFY_DEVICE_HITS + VHEAD_BITPLANE (>= 22 GiB) + kSm120BigExtra for > 16 GiB
+    // the table: the sm_120 entries (kSm120Base), + ADAPT_FETCH for <= 16 GiB or + VERIFY_DEVICE_HITS + kSm120BigExtra for > 16 GiB
     {
         const auto t = nv_default_env(12, 0, false, 12 * GiB);
         CHECK(t.size() == kSm120Base + 1 && has(t, "STRATA_ADAPT_FETCH", "2") && has(t, "STRATA_HC_UPMIX", "1") && has(t, "STRATA_EXP_MODE", "8"));
         CHECK(nv_default_env(12, 0, false, 16 * GiB).size() == kSm120Base + 1);
-        CHECK(nv_default_env(12, 0, false, 32 * GiB).size() == kSm120Base + kSm120BigExtra + 2 &&
+        CHECK(nv_default_env(12, 0, false, 32 * GiB).size() == kSm120Base + kSm120BigExtra + 1 &&
               has(nv_default_env(12, 0, false, 32 * GiB), "STRATA_VERIFY_DEVICE_HITS", "1") &&
-              has(nv_default_env(12, 0, false, 32 * GiB), "STRATA_VHEAD_BITPLANE", "1") &&
+              lacks(nv_default_env(12, 0, false, 32 * GiB), "STRATA_VHEAD_BITPLANE") &&
               lacks(nv_default_env(12, 0, false, 32 * GiB), "STRATA_ADAPT_FETCH"));
         CHECK(nv_default_env(12, 0, false, 0).size() == kSm120Base);      // no memory given: the base sm_120 table
         CHECK(nv_default_env(12, 0, false).size() == kSm120Base);
@@ -143,11 +146,11 @@ int main() {
         CHECK(v != nullptr && std::string(v) == "2");
         CHECK(adapt_fetch_is_default());
     }
-    {   // a card over 16 GiB (>= 22 GiB): base + kSm120BigExtra + VERIFY_DEVICE_HITS + VHEAD_BITPLANE, ADAPT_FETCH stays unset, the flag is false
+    {   // a card over 16 GiB: base + kSm120BigExtra + VERIFY_DEVICE_HITS, ADAPT_FETCH stays unset, the flag is false
         unset_sm120();
         const auto set = apply_nv_defaults(12, 0, 32 * GiB);
-        CHECK(!in(set, "STRATA_ADAPT_FETCH") && in(set, "STRATA_VERIFY_DEVICE_HITS") && in(set, "STRATA_VHEAD_BITPLANE") &&
-              set.size() == kSm120Base + kSm120BigExtra + 2);
+        CHECK(!in(set, "STRATA_ADAPT_FETCH") && in(set, "STRATA_VERIFY_DEVICE_HITS") && !in(set, "STRATA_VHEAD_BITPLANE") &&
+              set.size() == kSm120Base + kSm120BigExtra + 1);
         CHECK(val("STRATA_ADAPT_FETCH") == nullptr);
         CHECK(!adapt_fetch_is_default());
     }
@@ -187,15 +190,15 @@ int main() {
     {   // sm_120 CUDA 13.0+ enables STRATA_DF_PLE=1 unless user set it
         unset_sm120();
         const auto s128 = apply_nv_defaults(12, 0, 32 * GiB, 12080);
-        CHECK(!in(s128, "STRATA_DF_PLE") && s128.size() == kSm120Base + kSm120BigExtra + 2 && val("STRATA_DF_PLE") == nullptr);
+        CHECK(!in(s128, "STRATA_DF_PLE") && s128.size() == kSm120Base + kSm120BigExtra + 1 && val("STRATA_DF_PLE") == nullptr);
         unset_sm120();
         const auto s130 = apply_nv_defaults(12, 0, 32 * GiB, 13000);
-        CHECK(in(s130, "STRATA_DF_PLE") && s130.size() == kSm120Base + kSm120BigExtra + 3 && val("STRATA_DF_PLE") != nullptr &&
+        CHECK(in(s130, "STRATA_DF_PLE") && in(s130, "STRATA_PF_GDN_DOUBLE_STAGE") && s130.size() == kSm120Base + kSm120BigExtra + 3 && val("STRATA_DF_PLE") != nullptr &&
               std::string(val("STRATA_DF_PLE")) == "1");
         unset_sm120();
         put("STRATA_DF_PLE", "0");
         const auto s_user = apply_nv_defaults(12, 0, 32 * GiB, 13000);
-        CHECK(!in(s_user, "STRATA_DF_PLE") && s_user.size() == kSm120Base + kSm120BigExtra + 2 && val("STRATA_DF_PLE") != nullptr &&
+        CHECK(!in(s_user, "STRATA_DF_PLE") && in(s_user, "STRATA_PF_GDN_DOUBLE_STAGE") && s_user.size() == kSm120Base + kSm120BigExtra + 2 && val("STRATA_DF_PLE") != nullptr &&
               std::string(val("STRATA_DF_PLE")) == "0");
     }
     unset_sm120();

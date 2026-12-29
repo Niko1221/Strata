@@ -42,6 +42,9 @@ struct SyModel {
     uint64_t trunk_bytes = 0, dev_bytes_total = 0, host_bytes_total = 0;
     double t_load = 0;
     bool use_rp = true;
+    bool trunk_q8_on = false;
+    bool keep_emb_host_on = false;
+    size_t n_q8_compressed = 0;
 
     const uint8_t* tw(const std::string& name) const {
         auto it = ptr.find(name);
@@ -122,9 +125,18 @@ struct SyModel {
         for (auto& x : th) x.join();
     }
 
-    // Strict PR #50903 exclusion check: NEVER quantize lm_head, token_embd, router gate/bias, hc_*, sinks, or key_compressor!
+    // Strict PR #50903 + ARCH-21 selective precision guard:
+    // Keep sensitive projections (lm_head, token_embd, blk.0, q_a, indexer.*, attn_k_b/v_b, router gate/bias,
+    // hc_*, sinks, Engram scalar/vector norms) in exact BF16/FP16/FP32 -> Golden-36 KLD <= 0.005,
+    // while routing large non-sensitive dense matrices (attn_gate, o_proj, shexp, q_b, kv_a, routed_down/up)
+    // onto 64x128 PANEL_N=8 INT8 XMX DPAS!
     static bool is_trunk_q8_excluded(const std::string& cname) {
         if (cname == "lm_head.weight" || cname == "model.embed_tokens.weight") return true;
+        if (cname.rfind("model.layers.0.", 0) == 0) return true;
+        if (cname.find(".q_a_proj.") != std::string::npos) return true;
+        if (cname.find(".compressed_indexer.") != std::string::npos) return true;
+        if (cname.find(".attn_k_b.") != std::string::npos) return true;
+        if (cname.find(".attn_v_b.") != std::string::npos) return true;
         if (cname.find(".gate.weight") != std::string::npos) return true;
         if (cname.find("e_score_correction_bias") != std::string::npos) return true;
         if (cname.find("hc_") != std::string::npos) return true;
@@ -132,12 +144,18 @@ struct SyModel {
         if (cname.find("key_value_projection") != std::string::npos) return true;
         if (cname.find("key_gate_projection") != std::string::npos) return true;
         if (cname.find("intra_group_ape") != std::string::npos) return true;
+        if (cname.find("engram_lookup_norm") != std::string::npos) return true;
+        if (cname.find("engram_kv_b") != std::string::npos) return true;
+        if (cname.find("engram_gate") != std::string::npos) return true;
+        if (cname.find("engram_pre_gamma") != std::string::npos) return true;
         return false;
     }
 
     // Load native GGUF (AngelSlim/Hy4.1-flash-GGUF Shard 1) into < 4 GiB VRAM slabs.
-    // On tight discrete GPUs (< 20 GiB VRAM, e.g. Arc B580 12 GB / A770 16 GB), automatically compresses
-    // non-FP32-critical BF16 dense trunk matrices to Q8_0 (~10.0 GiB -> ~4.8 GiB), freeing +5.2 GiB for hot experts!
+    // On discrete GPUs (< 36 GiB VRAM, incl. Arc Pro B70 32 GB, B60 24 GB, A770 16 GB, B580 12 GB),
+    // automatically compresses non-FP32-critical BF16 dense trunk matrices to Q8_0 (~10.4 GiB -> ~4.8 GiB)
+    // and keeps embed_tokens in pinned host USM, freeing +5.5 GiB VRAM for hot experts AND moving every dense
+    // trunk projection onto 0 B-spill Xe2 packed Q8_0 16x32 XMX DPAS!
     bool load_gguf(const std::string& model_path, std::string& err, size_t slab_mb = 1400) {
         path = model_path;
         is_gguf = true;
@@ -153,11 +171,16 @@ struct SyModel {
         if (!parse_gguf_hy41_geometry(*gguf.gf, man, gguf, err)) return false;
 
         const bool use_xe2 = xe2::esimd_enabled();
-        const bool keep_emb_host = (dev_caps().global_mem < (20ull << 30));
-        bool compress_trunk_q8 = (dev_caps().global_mem < (20ull << 30));
+        bool keep_emb_host = default_keep_emb_host_for_vram(dev_caps().global_mem);
+        if (const char* env_emb = std::getenv("HY4S_KEEP_EMB_HOST")) {
+            keep_emb_host = (env_emb[0] != '0');
+        }
+        bool compress_trunk_q8 = default_trunk_q8_for_vram(dev_caps().global_mem);
         if (const char* env_q8 = std::getenv("HY4S_TRUNK_Q8")) {
             compress_trunk_q8 = (env_q8[0] != '0');
         }
+        keep_emb_host_on = keep_emb_host;
+        trunk_q8_on = compress_trunk_q8;
 
         struct Item {
             std::string canonical;
@@ -198,6 +221,11 @@ struct SyModel {
             }
             const bool is_emb = (cname == "model.embed_tokens.weight");
             const bool is_kvb = (cname.find("attn_k_b") != std::string::npos || cname.find("attn_v_b") != std::string::npos);
+            const bool is_engram_vec = (cname.find("engram_lookup_norm") != std::string::npos ||
+                                        cname.find("engram_kv_b") != std::string::npos ||
+                                        cname.find("engram_gate") != std::string::npos ||
+                                        cname.find("engram_pre_gamma") != std::string::npos ||
+                                        cname.find("engram_hc_scale") != std::string::npos);
             it.on_host = is_emb && keep_emb_host;
             it.quant_bf16_to_q8 = compress_trunk_q8 && !it.on_host && (it.src_fmt == FMT_GGUF_BF16) &&
                                   (t.shape.size() == 2 || t.shape.size() == 3) && (it.cols % 32 == 0) &&
@@ -207,7 +235,7 @@ struct SyModel {
                                  ? (static_cast<uint64_t>(it.rows) * gguf_row_bytes(FMT_GGUF_Q8_0, it.cols))
                                  : it.raw_bytes;
             if (it.quant_bf16_to_q8) ++n_q8_compressed;
-            it.pack_xe2 = !it.on_host && !is_emb && !is_kvb && t.shape.size() == 2 && use_xe2 &&
+            it.pack_xe2 = !it.on_host && !is_emb && !is_kvb && !is_engram_vec && t.shape.size() == 2 && use_xe2 &&
                           xe2::pack_supported(it.fmt, it.cols);
             const uint64_t db = it.pack_xe2 ? xe2::packed_bytes(it.fmt, it.rows, it.cols) : it.stage_bytes;
             it.dev_bytes = it.on_host ? 0 : ((db + 255ull) & ~255ull);
@@ -287,6 +315,7 @@ struct SyModel {
             dev_bytes_total += sz;
         }
         if (pack_buf) sycl::free(pack_buf, Q());
+        this->n_q8_compressed = n_q8_compressed;
         // Release the 60+ GiB Shard-1 mmap right after trunk upload so Windows/Linux working set
         // stays free for the Tier-3 RAM expert pool (SyGgufExperts uses direct positional I/O via saved offsets)!
         gguf.gf.reset();

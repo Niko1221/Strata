@@ -42,7 +42,8 @@ void quantize_act_native(const float* x, int64_t rows, int64_t cols, void* xa, v
 /// rows of `group`.  `dm` 16-byte aligned (gfx12 stores float4; checked there - the prompt path's buffers are 256-aligned
 /// through Alloc's 256-byte takes from a 256-aligned cache slot or cudaMalloc).
 void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n, const void* scratch, const void* xa,
-                    const int32_t* src, void* ha, float* dm, void* stream);
+                    const int32_t* src, void* ha, float* dm, void* stream,
+                    bool want_dm16 = false, bool* dm16_out = nullptr);
 /// gfx11 F16 kernels: the next experts_native calls may write the down rows as FP16 (2,560 halves a row, saturated at +-65504) instead of FP32 when the
 /// down runs on an F16 kernel; dm_f16_used() says which form the last call wrote (false on every other path), for moe_combine16.
 void want_dm_f16(bool on);
@@ -81,6 +82,7 @@ bool native_wide();
 int staged_blob_fallbacks();
 /// experts_native() of a WideBatch, on the NT = 256 kernels or the warp-specialized kernel; only when native_wide().
 void experts_native(const WideBatch& b, const NativeGeom& g, int n_expert, int64_t n, const void* scratch, const void* xa,
-                    const int32_t* src, void* ha, float* dm, void* stream);
+                    const int32_t* src, void* ha, float* dm, void* stream,
+                    bool want_dm16 = false, bool* dm16_out = nullptr);
 
 }  // namespace strata::prefill::fused

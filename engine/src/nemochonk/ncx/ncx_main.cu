@@ -18,9 +18,11 @@
 #include "ncx_cpu_expert.hpp"
 #include "ncx_kernels.hpp"
 #include "ncx_kvarena.hpp"
+#include "ncx_kv_stream.hpp"
 #include "ncx_pack.hpp"
 #include "ncx_elastic_hip.hpp"
 #include "ncx_peer.hpp"
+#include "ncx_sm120.hpp"
 #include "ncx_vision.hpp"
 #include "nc_pdl.cuh"
 
@@ -321,7 +323,10 @@ struct Dsa {
     bf16 *wk = nullptr, *wv = nullptr, *idx_wk = nullptr, *idx_wq_b = nullptr, *idx_wp = nullptr;
     bf16 *qn_w = nullptr, *qn_b = nullptr, *kn_w = nullptr, *kn_b = nullptr;
     void *kc = nullptr, *vc = nullptr;
+    void *ks = nullptr, *vs = nullptr;     // Task 18/18c: planar Q8_0 (fp16) or FP8 (f32) scales
     bf16 *ikc = nullptr;
+    void *ikc_f16 = nullptr;               // Task 18: fp16 indexer key cache for sm120 exact FP16 top-k indexer
+    ncx::KvStreamLayer kv_stream;  // populated when --kv-resident streamed host-pinned DSA KV is active
 };
 struct Layer {
     int lid = 0, mixer = 0 /*0 none,1 gdp,2 dsa*/, ffn = 0 /*0 none,1 dense,2 moe*/, moe_slot = -1;
@@ -438,6 +443,7 @@ static bool parse_kv_type_str(const char* v, NcKvType& out) {
     if (std::strcmp(v, "bf16") == 0 || std::strcmp(v, "BF16") == 0) { out = NcKvType::BF16; return true; }
     if (std::strcmp(v, "q8") == 0 || std::strcmp(v, "q8_0") == 0 || std::strcmp(v, "Q8_0") == 0) { out = NcKvType::Q8_0; return true; }
     if (std::strcmp(v, "q4") == 0 || std::strcmp(v, "q4_0") == 0 || std::strcmp(v, "Q4_0") == 0) { out = NcKvType::Q4_0; return true; }
+    if (std::strcmp(v, "fp8") == 0 || std::strcmp(v, "FP8") == 0 || std::strcmp(v, "e4m3") == 0) { out = NcKvType::FP8; return true; }
     return false;
 }
 static NcKvType parse_kv_type() {
@@ -446,12 +452,18 @@ static NcKvType parse_kv_type() {
     if (parse_kv_type_str(v, out)) return out;
     return NcKvType::BF16;
 }
-static bool want_elastic_kv_budget(double budget_gib, int ctx) {
+static bool want_elastic_kv_budget(double budget_gib, int ctx, bool integrated = false) {
 #if defined(STRATA_USE_HIP)
-    (void)budget_gib; (void)ctx;
-    const char* ek = std::getenv("NCX_ELASTIC_KV");
-    return ek != nullptr && std::atoi(ek) != 0;
+    (void)budget_gib; (void)ctx; (void)integrated;
+    // On HIP (Windows TheRock aliases VMM BOs; Linux ROCm AMDKFD fails to reclaim VRAM on hipMemUnmap/hipMemRelease,
+    // leaks ~48 MiB per reset(), hits hipMemCreate OOM at 64K/128K even after trimming 3.69 GiB from PoolArena,
+    // and faults with hipErrorIllegalAddress on reset/remap in ident2), keep OOTB on plain upfront hipMalloc KV
+    // (+ auto --kv-resident streamed host KV at large contexts: 8 GB @ 128K+, 12 GB @ 256K+, 16-24 GB @ 512K+).
+    // Explicit opt-in remains available via --kv-grow or NCX_ELASTIC_KV=2.
+    if (const char* ek = std::getenv("NCX_ELASTIC_KV")) return std::atoi(ek) >= 2;
+    return false;
 #else
+    (void)integrated;
     if (const char* ek = std::getenv("NCX_ELASTIC_KV")) return std::atoi(ek) != 0;
     // Auto-enable CUDA VMM elastic KV on <=24.5 GiB cards (8-24 GB pool cards) OR whenever ctx > 131072
     // so startup never burns 2.5-10 GiB of VRAM for empty KV rows at 256K/512K/1M.
@@ -469,8 +481,36 @@ struct Engine {
         if (st2) (void)cudaStreamSynchronize(st2);
         if (st3) (void)cudaStreamSynchronize(st3);
         if (st) (void)cudaStreamSynchronize(st);
+        if (sm120_ready && (sm120_kv_planar || sm120_planar_kv_store_hits > 0 || sm120_planar_kv_attn_hits > 0)) {
+            std::fprintf(stderr, "[ncx-sm120] DISPATCH_SUMMARY planar_kv_store=%llu planar_kv_attn=%llu\n",
+                         (unsigned long long)sm120_planar_kv_store_hits,
+                         (unsigned long long)sm120_planar_kv_attn_hits);
+        }
+        if (sm120_overlap_on) {
+            ncx::sm120::overlap_destroy();
+            sm120_overlap_on = false;
+        }
+        if (kv_stream_on) {
+            release_tmp_kv_mirror();
+            uint64_t tot_h = 0, tot_m = 0;
+            for (const auto& l : L) {
+                if (l.mixer != 2 || !l.dsa.kv_stream.hot_cache_ready) continue;
+                uint64_t h = 0, m = 0;
+                l.dsa.kv_stream.read_hot_stats(h, m);
+                tot_h += h;
+                tot_m += m;
+            }
+            if (tot_h + tot_m > 0) {
+                std::fprintf(stderr, "[kv] hot-page VRAM cache stats: %llu hits, %llu misses (%.2f%% VRAM hit rate)\n",
+                             (unsigned long long)tot_h, (unsigned long long)tot_m,
+                             100.0 * (double)tot_h / (double)(tot_h + tot_m));
+            }
+        }
 #if defined(STRATA_USE_HIP)
         ncx::hip_iq_dump_w2_zstat();
+        for (uint8_t* p : d_hip_colw2_layers) { if (p) (void)cudaFree(p); }
+        d_hip_colw2_layers.clear();
+        if (d_hip_colw2_ptrs) { (void)cudaFree(d_hip_colw2_ptrs); d_hip_colw2_ptrs = nullptr; }
 #endif
         if (arch_ready) (void)cudaDeviceSynchronize();
     }
@@ -479,10 +519,17 @@ struct Engine {
     int max_ctx = 8192, Tmax = 512;
     bool tmax_explicit = false;
     size_t idx_topk_scratch_words = 0;
-    ncx::KvArena kv_arena;      // elastic KV (auto on <=24.5 GiB or ctx > 131072 or NCX_ELASTIC_KV=1): mapped as the context grows, unmapped by reset()
+    ncx::KvArena kv_arena;      // elastic KV (--kv-grow; auto on <=24.5 GiB or ctx > 131072 or NCX_ELASTIC_KV=1): mapped as the context grows, unmapped by reset()
     ncx::PoolArena pool_arena;  // VMM backing for tier.d_pool when kv_elastic is on: unmaps tail hot slots to feed long-ctx KV growth
     bool kv_elastic = false;
     bool pool_elastic = false;
+    int kv_resident_arg = -1;   // --kv-resident <cells>: -1=auto, 0=off, >0=VRAM resident cells
+    int kv_grow_arg = -1;       // --kv-grow / --no-kv-grow: -1=auto, 0=off, 1=force on
+    bool kv_stream_on = false;  // true when --kv-resident streamed host-pinned DSA KV is active
+    int kv_resident_cells = 0;  // compact VRAM resident cell count when kv_stream_on is true
+    bool kv_host_dma = false;   // bulk stream-ordered prompt DMA unstage (CUDA default ON, HIP opt-in via NCX_KV_HOST_DMA=1)
+    size_t kv_stream_host_bytes = 0;
+    ncx::KvStreamStage kv_stage;
     NcKvType kv_type = parse_kv_type();
     bool kv_pinned = (std::getenv("NCX_KV_TYPE") != nullptr && std::getenv("NCX_KV_TYPE")[0] != '\0');
     const char* kv_source = (std::getenv("NCX_KV_TYPE") != nullptr && std::getenv("NCX_KV_TYPE")[0] != '\0') ? "from NCX_KV_TYPE" : "default";
@@ -508,6 +555,114 @@ struct Engine {
     bool r4_extra_active = false;
     std::vector<ncx::ExpDesc> h_tab_raw;
     ncx::ExpDesc* d_exp = nullptr;  // [n_moe * 512]
+    bool sm120_ready = false;       // Blackwell sm_120a Wave-2 TU initialized
+    bool sm120_iq_on = false;       // Blackwell sm_120a Wave-2 IQ routed experts (NCX_SM120_IQ=0|1)
+    bool sm120_zs_on = false;       // P24 / Task 19 surplus-VRAM column-ordered lossless W2 zero-skip (NCX_W2_COLSKIP=0|1)
+    bool sm120_overlap_on = false;  // Task 15 (P16): OverlappedMoe async PCIe H2D overlap for Blackwell POOL+pinned-RAM
+    bool sm120_overlap_dirty = false;
+    bool sm120_kv_planar = false;   // Task 18/18c: Blackwell planar Q8_0 + opt-in FP8 sparse-idx DSA attention
+    bool sm120_idx_on = false;      // Task 18: Blackwell exact FP16 top-k indexer (indexer_sm120.cuh)
+    bool sm120_iq_single_on = false;// Task 13e: Blackwell single-matrix IQ trunk GEMV/GEMM (iq_single_sm120.cuh)
+    bool sm120_prefill_on = false;  // Task 14b: Blackwell INT8 tensor-core quantized prefill GEMM (prefill_sm120.cuh)
+    uint64_t sm120_planar_kv_store_hits = 0;
+    uint64_t sm120_planar_kv_attn_hits = 0;
+    std::vector<uint8_t> sm120_layer_ok;
+    std::vector<uint8_t> sm120_zs_layer;
+    const uint8_t** d_sm120_w1_ptrs = nullptr;
+    const uint8_t** d_sm120_w2_ptrs = nullptr;
+    std::vector<uint8_t*> d_sm120_zs_layers;
+    bool ensure_kv_host_for(int tokens, bool fatal = true) {
+        if (!kv_stream_on) return true;
+        const int need = std::min(max_ctx, tokens);
+        bool need_grow = false;
+        for (const auto& l : L) {
+            if (l.mixer == 2 && l.dsa.kv_stream.lazy_host &&
+                (need > l.dsa.kv_stream.pinned_cells || l.dsa.kv_stream.flush_pending_)) {
+                need_grow = true;
+                break;
+            }
+        }
+        if (!need_grow) return true;
+        // Drain all GPU streams before calling mprotect() + cudaHostRegister() on the active KV VA range:
+        // registering new chunks while in-flight GPU kernels/DMA touch earlier chunks of the same VMA can
+        // deadlock inside the driver MMU/VA lock (futex_wait_queue_me at 0% GPU on Linux NVIDIA drivers).
+        if (st) CK(cudaStreamSynchronize(st));
+        if (st2) CK(cudaStreamSynchronize(st2));
+        if (st3) CK(cudaStreamSynchronize(st3));
+        if (stc) CK(cudaStreamSynchronize(stc));
+        bool grew = false;
+        bool need_flush = false;
+        size_t total_pinned = 0;
+        for (auto& l : L) {
+            if (l.mixer != 2 || !l.dsa.kv_stream.lazy_host) continue;
+            const int before = l.dsa.kv_stream.pinned_cells;
+            if (need > before || l.dsa.kv_stream.flush_pending_) {
+                if (!l.dsa.kv_stream.ensure_host_pinned(need, /*verify_uva=*/false, &need_flush)) {
+                    std::fprintf(stderr, "[kv] lazy host KV pin failed at %d tokens\n", need);
+                    if (fatal) std::exit(5);
+                    return false;
+                }
+                if (l.dsa.kv_stream.pinned_cells > before) grew = true;
+            }
+            total_pinned += l.dsa.kv_stream.pinned_host_bytes();
+        }
+        if (need_flush) {
+            if (!ncx::kv_hip_flush_tlb()) {
+                std::fprintf(stderr, "[kv] lazy host KV GPU TLB flush failed at %d tokens\n", need);
+                if (fatal) std::exit(5);
+                return false;
+            }
+            for (auto& l : L) {
+                if (l.mixer == 2 && l.dsa.kv_stream.lazy_host) l.dsa.kv_stream.mark_flushed();
+            }
+        }
+        if (grew) {
+            kv_stream_host_bytes = total_pinned;
+            std::fprintf(stderr, "[kv] lazy host KV grew to %d cells (pinned host RAM %.2f GiB)\n",
+                         need, total_pinned / 1073741824.0);
+        }
+        return true;
+    }
+    void refresh_sm120_overlap_tables() {
+        if (!sm120_overlap_on) return;
+        const size_t total_experts = pack.experts.size();
+        std::vector<const uint8_t*> res_ptrs(total_experts, nullptr);
+        std::vector<const uint8_t*> host_ptrs(total_experts, nullptr);
+        for (size_t g = 0; g < total_experts; ++g) {
+            const int r = tier.res[g];
+            if (r >= 0 && r < tier.nhot_active) res_ptrs[g] = tier.d_pool + tier.slot_off[(size_t)r];
+            if (!tier.pin_off.empty() && tier.pin_off[g] >= 0 && tier.h_pin) host_ptrs[g] = tier.h_pin + tier.pin_off[g];
+        }
+        (void)ncx::sm120::overlap_update_tables(res_ptrs.data(), host_ptrs.data(), st);
+        sm120_overlap_dirty = false;
+    }
+#if defined(STRATA_USE_HIP)
+    bool hip_colw2_on = false;      // P24 surplus-VRAM column-ordered lossless W2 zero-skip (NCX_W2_COLSKIP=0|1)
+    std::vector<uint8_t> hip_colw2_layer_on;
+    std::vector<uint8_t*> d_hip_colw2_layers;  // split per-layer hipMalloc (~804-828 MiB each, never >1 GiB)
+    const uint8_t** d_hip_colw2_ptrs = nullptr;
+    size_t hip_colw2_bytes = 0;
+    const uint8_t* const* hip_colw2_layer_ptrs(int ms) const {
+        if (!hip_colw2_on || !d_hip_colw2_ptrs || ms < 0 ||
+            (size_t)ms >= hip_colw2_layer_on.size() || !hip_colw2_layer_on[(size_t)ms])
+            return nullptr;
+        return d_hip_colw2_ptrs + (size_t)ms * NEXP;
+    }
+    void evict_hip_colw2() {
+        if (!hip_colw2_on) return;
+        CK(cudaStreamSynchronize(st));
+        if (st2) CK(cudaStreamSynchronize(st2));
+        for (uint8_t*& p : d_hip_colw2_layers) { if (p) { (void)cudaFree(p); p = nullptr; } }
+        d_hip_colw2_layers.clear();
+        if (d_hip_colw2_ptrs) { (void)cudaFree(d_hip_colw2_ptrs); d_hip_colw2_ptrs = nullptr; }
+        std::fill(hip_colw2_layer_on.begin(), hip_colw2_layer_on.end(), 0);
+        bytes_experts = (bytes_experts >= hip_colw2_bytes) ? (bytes_experts - hip_colw2_bytes) : 0;
+        const double freed_gib = hip_colw2_bytes / 1073741824.0;
+        hip_colw2_bytes = 0;
+        hip_colw2_on = false;
+        std::fprintf(stderr, "[kv] evicted HIP P24 col-W2 cache (freed %.2f GiB VRAM; fell back to row-major W2)\n", freed_gib);
+    }
+#endif
     void evict_r4_extra() {
         if (!r4_extra_active || !d_r4_extra) return;
         CK(cudaStreamSynchronize(st));
@@ -553,7 +708,8 @@ struct Engine {
     // sp-moe: per MoE layer table of the experts resident in the pool (base == nullptr: not resident). The decode kernels skip the pairs of absent experts, so the resident
     // experts of a layer are launched right after the router, BEFORE the host has the ids: the host round trip (D2H ids, classify, table / pair copies) is only on the path of the misses.
     ncx::ExpDesc* d_tab_all = nullptr;
-    bool spec_on = std::getenv("NCX_SPEC_TAIL") != nullptr && std::atoi(std::getenv("NCX_SPEC_TAIL")) != 0;  // opt-in: queued-ahead routed tail (md5-identical, no measurable gain on a 5090: best runs 233.9 with and without, the step is GPU-throughput bound once the mixer and the experts overlap)
+    bool spec_on = std::getenv("NCX_SPEC_TAIL") != nullptr && std::atoi(std::getenv("NCX_SPEC_TAIL")) != 0;  // P16: auto-engaged on near-resident pools (>=85%) unless NCX_SPEC_TAIL=0
+    bool spec_env_set = std::getenv("NCX_SPEC_TAIL") != nullptr;
     // sp-moe: NCX_TL=1 timeline of the mixer / routed chains of a decode layer (GPU events: fork, mixer end on the 2nd stream, routed end, layer end)
     bool tl_on = std::getenv("NCX_TL") != nullptr;
     std::vector<cudaEvent_t> tl_ev;
@@ -629,6 +785,73 @@ struct Engine {
     }
     ncx::ExpDesc* d_pp_res_tab = nullptr;
     ncx::ExpDesc* d_pp_stg_tabs = nullptr;
+    uint8_t* d_pp_r4_stg = nullptr;         // P19: reusable R4 staging buffer inside borrowed arena (unpack once per super-batch round)
+    ncx::ExpDesc* d_pp_r4_tabs = nullptr;   // P19: prebuilt R4 ExpDesc tables for staged groups [n_stg * NEXP]
+    size_t pp_r4_cap_slots = 0;
+    // Single-layer VRAM mirror for --kv-resident streamed-KV prefill (borrowed inside pp_begin arena, 0 permanent VRAM).
+    // Eliminates ~80 GB/layer of uncached zero-copy PCIe reads during long-context prefill when kv_stream_on is active.
+    void* d_pp_kv_k = nullptr;
+    void* d_pp_kv_v = nullptr;
+    bf16* d_pp_kv_ik = nullptr;
+    int pp_kv_mirror_cells = 0;
+    int pp_kv_ik_cells = 0;
+    void* dsa_mir_kc = nullptr;
+    void* dsa_mir_vc = nullptr;
+    bf16* dsa_mir_ikc = nullptr;
+    // Transient on-demand 1-layer VRAM mirror for FULL-mode or non-super-batch prefill under --kv-resident
+    // (freed immediately on T <= 8 decode, reset(), or destructor; avoids zero-copy PCIe / cp.async.cg on sysmem).
+    void* d_tmp_kv_k = nullptr;
+    void* d_tmp_kv_v = nullptr;
+    bf16* d_tmp_kv_ik = nullptr;
+    int tmp_kv_cells = 0;
+    int tmp_kv_ik_cells = 0;
+    void release_tmp_kv_mirror() {
+        if (d_tmp_kv_k) { (void)cudaFree(d_tmp_kv_k); d_tmp_kv_k = nullptr; }
+        if (d_tmp_kv_v) { (void)cudaFree(d_tmp_kv_v); d_tmp_kv_v = nullptr; }
+        if (d_tmp_kv_ik) { (void)cudaFree(d_tmp_kv_ik); d_tmp_kv_ik = nullptr; }
+        tmp_kv_cells = 0;
+        tmp_kv_ik_cells = 0;
+    }
+    void ensure_tmp_kv_mirror(int need_cells, size_t kv_rb, bool want_kv, bool want_ik) {
+        if (need_cells <= 0) return;
+        const int target = std::min(max_ctx, std::max(need_cells, (need_cells + 32767) & ~32767));
+        const bool need_grow_kv = want_kv && (!d_tmp_kv_k || !d_tmp_kv_v || need_cells > tmp_kv_cells);
+        const bool need_grow_ik = want_ik && (!d_tmp_kv_ik || need_cells > tmp_kv_ik_cells);
+        if (!need_grow_kv && !need_grow_ik) return;
+        CK(cudaStreamSynchronize(st));
+        if (need_grow_kv) {
+            if (d_tmp_kv_k) { (void)cudaFree(d_tmp_kv_k); d_tmp_kv_k = nullptr; }
+            if (d_tmp_kv_v) { (void)cudaFree(d_tmp_kv_v); d_tmp_kv_v = nullptr; }
+            tmp_kv_cells = 0;
+        }
+        if (need_grow_ik) {
+            if (d_tmp_kv_ik) { (void)cudaFree(d_tmp_kv_ik); d_tmp_kv_ik = nullptr; }
+            tmp_kv_ik_cells = 0;
+        }
+        size_t fb = 0, tb = 0;
+        ncx_mem_info(&fb, &tb);
+        const size_t guard = 256ull << 20;
+        const size_t ik_b = (size_t)target * (size_t)IDX_HD * 2u;
+        const size_t kv_b = (size_t)target * kv_rb;
+        if (need_grow_ik && fb > guard + ik_b) {
+            if (cudaMalloc(&d_tmp_kv_ik, ik_b) == cudaSuccess) {
+                tmp_kv_ik_cells = target;
+                fb = (fb > ik_b) ? (fb - ik_b) : 0;
+            } else {
+                (void)cudaGetLastError();
+                d_tmp_kv_ik = nullptr;
+            }
+        }
+        if (need_grow_kv && fb > guard + 2u * kv_b) {
+            if (cudaMalloc(&d_tmp_kv_k, kv_b) == cudaSuccess && cudaMalloc(&d_tmp_kv_v, kv_b) == cudaSuccess) {
+                tmp_kv_cells = target;
+            } else {
+                (void)cudaGetLastError();
+                if (d_tmp_kv_k) { (void)cudaFree(d_tmp_kv_k); d_tmp_kv_k = nullptr; }
+                if (d_tmp_kv_v) { (void)cudaFree(d_tmp_kv_v); d_tmp_kv_v = nullptr; }
+            }
+        }
+    }
     std::vector<PPStgGroup> pp_stg_groups;
     std::vector<int> pp_layer_g0, pp_layer_gn;
     struct SuperChunk {
@@ -804,6 +1027,7 @@ struct Engine {
     bool use_graph = std::getenv("NCX_NO_GRAPH") == nullptr;
     bool use_fused = std::getenv("NCX_NO_FUSED") == nullptr;
     bool use_pp = false;  // sp-pp-trunk: INT8 tensor-core prefill GEMM for the S8_K trunk (M >= 9 rows); NCX_PP_TRUNK=0 = the dequant + cuBLAS path
+    bool iq_pp_int8 = false;  // P18: direct INT8 prompt GEMM for GGUF IQ* shared trunk projections (NCX_IQ_PP_INT8=0|1)
     bool use_pp_dp4a = false, pp_dp4a_x16 = true;
     bool dp4a_ready(int M, int K) const {
         return use_pp_dp4a && M >= 32 && K % 128 == 0 && d_wscratch != nullptr &&
@@ -981,8 +1205,16 @@ struct Engine {
         if (!elastic_kv) return;
         // the attention / indexer kernels read whole split-KV tiles past the last valid position (masked): map a margin of rows (4096-row rounding + 8192), never past the reserved range
         const int upto_m = std::min(max_ctx, ((upto + 4095) / 4096) * 4096 + 8192);
+        bool need_flush = false;
         for (size_t i = 0; i < ekv.size(); ++i) {
-            if (!ekv[i].ensure(std::min((size_t)upto_m * ekv_bpt[i], ekv[i].reserved_bytes()))) { std::fprintf(stderr, "elastic KV: cannot map memory for %d tokens\n", upto_m); std::exit(2); }
+            if (!ekv[i].ensure(std::min((size_t)upto_m * ekv_bpt[i], ekv[i].reserved_bytes()), &need_flush)) { std::fprintf(stderr, "elastic KV: cannot map memory for %d tokens\n", upto_m); std::exit(2); }
+        }
+        if (need_flush) {
+            if (!ncx::ElasticBuf::flush_tlb()) {
+                std::fprintf(stderr, "elastic KV: cannot flush GPU TLB after remap for %d tokens\n", upto_m);
+                std::exit(2);
+            }
+            for (auto& b : ekv) b.mark_flushed();
         }
         size_t tot = 0;
         for (auto& b : ekv) tot += b.mapped_bytes();
@@ -1114,7 +1346,9 @@ struct Engine {
             const double eff_vram_gib = (vram_cap_gib > 0.0)
                 ? std::min((double)arch.vram_bytes / 1073741824.0, vram_cap_gib)
                 : (double)arch.vram_bytes / 1073741824.0;
-            const bool auto_r4_off = !arch.integrated && eff_vram_gib <= 16.5 && is_iq2_xxs_build();
+            const bool keep_raw_sm120 = (sm120_iq_single_on && ncx::sm120::supports_iq_code(t->code)) ||
+                                        (sm120_prefill_on && ncx::sm120::supports_prefill_code(t->code));
+            const bool auto_r4_off = (!arch.integrated && eff_vram_gib <= 16.5 && is_iq2_xxs_build()) || keep_raw_sm120;
             const bool r4_trunk = r4e ? (std::atoi(r4e) != 0) : !auto_r4_off;
             const uint8_t r4c = r4_trunk ? ncx::r4_code_for(t->code) : 0;
             w.fwht = false;
@@ -1228,6 +1462,35 @@ struct Engine {
 #endif
     }
     void bf16_linear(const bf16* x, const bf16* w, bf16* y, int M, int N, int K) {
+#if defined(STRATA_USE_HIP)
+        static const bool hip_f16_bf = !(std::getenv("NCX_F16_TRUNK") && std::atoi(std::getenv("NCX_F16_TRUNK")) == 0);
+        if (hip_f16_bf && arch.cls == ncx::ArchClass::RDNA2 && M > 8 && M <= Tcap && xs.h && (K & 7) == 0 && (size_t)N * (size_t)K <= wscratch_elems) {
+            if (!d_wscratch) d_wscratch = dalloc<bf16>(std::max<size_t>(wscratch_elems, (size_t)N * (size_t)K));
+            const size_t h_cap = (size_t)Tcap * TOPK * IDIM;
+            const size_t a16_off = ((((size_t)M * (size_t)K + 1u) / 2u) + 15u) & ~(size_t)15u;
+            if (a16_off < h_cap) {
+                __half* a16 = reinterpret_cast<__half*>(xs.h);
+                __half* c16 = reinterpret_cast<__half*>(xs.h + a16_off);
+                const size_t c16_cap = (h_cap - a16_off) * 2u;
+                __half* w16 = reinterpret_cast<__half*>(d_wscratch);
+                ncx::launch_bf16_to_h(w, w16, (size_t)N * (size_t)K, st);
+                ncx::launch_bf16_to_h(x, a16, (size_t)M * (size_t)K, st);
+                cublasSetStream(cb, st);
+                const float one = 1.0f, zero = 0.0f;
+                const int nsl = (int)std::min<size_t>((size_t)N, (c16_cap / (size_t)M) & ~(size_t)7);
+                if (nsl > 0) {
+                    for (int n0 = 0; n0 < N; n0 += nsl) {
+                        const int nn = std::min(nsl, N - n0);
+                        const cublasStatus_t s = cublasGemmEx(cb, CUBLAS_OP_T, CUBLAS_OP_N, nn, M, K, &one, w16 + (size_t)n0 * K, CUDA_R_16F, K, a16, CUDA_R_16F, K, &zero,
+                                                              c16, CUDA_R_16F, nn, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                        if (s != CUBLAS_STATUS_SUCCESS) { std::fprintf(stderr, "[ncx] fp16 bf16_linear GEMM failed (%d)\n", (int)s); std::exit(2); }
+                        ncx::launch_slice_out_h_bf16(c16, M, nn, N, n0, y, st);
+                    }
+                    return;
+                }
+            }
+        }
+#endif
         bf16* sc = bf16_f32_scratch(w, M, N, K, true);
         nc_bf16_linear(cb, x, w, y, M, N, K, st, sc ? sc : trunk_f32_scratch(N, K, M));
     }
@@ -1243,8 +1506,30 @@ struct Engine {
     size_t c32_elems = 0;
     bool trunk_f16(const QLin& w, const bf16* x, int M, bf16* yb, float* yf, void* wscr) {
 #if defined(STRATA_USE_HIP)
-        (void)w; (void)x; (void)M; (void)yb; (void)yf; (void)wscr;
-        return false;
+        static const bool hip_f16_on = !(std::getenv("NCX_F16_TRUNK") && std::atoi(std::getenv("NCX_F16_TRUNK")) == 0);
+        if (!hip_f16_on || arch.cls != ncx::ArchClass::RDNA2 || !w.is_iq() || !xs.h || !wscr || M <= 8 || M > Tcap || (w.K & 7)) return false;
+        const size_t h_cap = (size_t)Tcap * TOPK * IDIM;
+        const size_t a16_off = ((((size_t)M * (size_t)w.K + 1u) / 2u) + 15u) & ~(size_t)15u;
+        if (a16_off >= h_cap) return false;
+        __half* a16 = reinterpret_cast<__half*>(xs.h);
+        __half* c16 = reinterpret_cast<__half*>(xs.h + a16_off);
+        const size_t c16_cap = (h_cap - a16_off) * 2u;
+        __half* w16 = reinterpret_cast<__half*>(wscr);
+        ncx::launch_decode_iq_h(w.code, w.raw, w.N, w.K, w16, st);
+        ncx::launch_bf16_to_h(x, a16, (size_t)M * w.K, st);
+        cublasSetStream(cb, st);
+        const float one = 1.0f, zero = 0.0f;
+        const int nsl = (int)std::min<size_t>((size_t)w.N, (c16_cap / (size_t)M) & ~(size_t)7);
+        if (nsl <= 0) return false;
+        for (int n0 = 0; n0 < w.N; n0 += nsl) {
+            const int nn = std::min(nsl, w.N - n0);
+            const cublasStatus_t s = cublasGemmEx(cb, CUBLAS_OP_T, CUBLAS_OP_N, nn, M, w.K, &one, w16 + (size_t)n0 * w.K, CUDA_R_16F, w.K, a16, CUDA_R_16F, w.K, &zero,
+                                                  c16, CUDA_R_16F, nn, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            if (s != CUBLAS_STATUS_SUCCESS) { std::fprintf(stderr, "[ncx] fp16 trunk GEMM failed (%d)\n", (int)s); std::exit(2); }
+            if (yb) ncx::launch_slice_out_h_bf16(c16, M, nn, w.N, n0, yb, st);
+            else ncx::launch_slice_out_h_f32(c16, M, nn, w.N, n0, yf, st);
+        }
+        return true;
 #else
         __half* a16 = xs.a ? reinterpret_cast<__half*>(xs.a) : d_a16;
         float* c32 = xs.h ? xs.h : d_c32;
@@ -1284,11 +1569,44 @@ struct Engine {
         }
         return true;
     }
+    // P18: direct INT8 prompt GEMM for GGUF IQ* shared trunk projections (eliminates BF16 dequant + cuBLAS/hipBLAS detour).
+    // Uses existing d_wscratch (1.0625 * N * K bytes <= 2 * N * K bytes of BF16 scratch -> 0 extra VRAM).
+    bool qlin_iq_int8(const QLin& w, const bf16* x, int M, bool act, bf16* y) {
+        if (!iq_pp_int8 || M < 64 || (w.K % 256) != 0 || (w.N % 128) != 0) return false;
+#if defined(STRATA_USE_HIP)
+        if (!d_wscratch) d_wscratch = dalloc<bf16>(std::max<size_t>(wscratch_elems, (size_t)w.N * w.K));
+        int8_t* wq = reinterpret_cast<int8_t*>(d_wscratch);
+        const size_t sc_off = (((size_t)w.N * (size_t)w.K) + 255u) & ~size_t{255};
+        float* wsc = reinterpret_cast<float*>(wq + sc_off);
+        ncx::launch_decode_iq_to_q8_64(w.code, w.raw, w.N, w.K, wq, wsc, st);
+        if (act) return ncx::launch_gemm_q8_wmma_act_bf16(wq, wsc, x, M, w.N, w.K, false, CLAMP, y, st);
+        return ncx::launch_gemm_q8_wmma_bf16(wq, wsc, x, M, w.N, w.K, false, y, st);
+#else
+        if (!use_pp) return false;
+        const int step = ncx::pp_trunk_ready(M, w.K) ? M : ncx::pp_trunk_tile_rows(M, w.K);
+        if (step <= 0) return false;
+        if (!d_wscratch) d_wscratch = dalloc<bf16>(std::max<size_t>(wscratch_elems, (size_t)w.N * w.K));
+        int8_t* wq = reinterpret_cast<int8_t*>(d_wscratch);
+        const size_t sc_off = (((size_t)w.N * (size_t)w.K) + 255u) & ~size_t{255};
+        float* wsc = reinterpret_cast<float*>(wq + sc_off);
+        ncx::launch_decode_iq_to_q8_64(w.code, w.raw, w.N, w.K, wq, wsc, st);
+        ncx::launch_pp_gemm_bf16(wq, wsc, x, M, w.N, w.K, false, act, CLAMP, y, st);
+        return true;
+#endif
+    }
     // y[M,N] (bf16) = W x[M,K]
     void qlin(const QLin& w, const bf16* x, int M, bf16* y) {
         if (w.bf) { bf16_linear(x, w.bf, y, M, w.N, w.K); return; }
         if (w.is_iq()) {
-            if (M <= 8) { ncx::launch_gemv_iq_bf16(w.code, w.raw, x, M, w.N, w.K, false, CLAMP, y, st); return; }
+            if (M <= 8) {
+                if (sm120_iq_single_on && (M == 1 || M == 4 || M == 8) &&
+                    ncx::sm120::launch_iq_single_bf16(w.code, w.raw, x, M, w.N, w.K, false, CLAMP, y, st)) return;
+                ncx::launch_gemv_iq_bf16(w.code, w.raw, x, M, w.N, w.K, false, CLAMP, y, st);
+                return;
+            }
+            if (sm120_prefill_on && M >= 16 &&
+                ncx::sm120::launch_prefill_dense_bf16(w.code, w.raw, x, M, w.N, w.K, false, CLAMP, y, st)) return;
+            if (qlin_iq_int8(w, x, M, false, y)) return;
             if (!d_wscratch) d_wscratch = dalloc<bf16>(std::max<size_t>(wscratch_elems, (size_t)w.N * w.K));
             if (trunk_f16(w, x, M, y, nullptr, d_wscratch)) return;
             ncx::launch_decode_bf16(w.code, w.raw, w.N, w.K, false, nullptr, d_wscratch, st);
@@ -1332,7 +1650,15 @@ struct Engine {
     // y = W relu2(x): the activation of the shared / dense expert middle layer fused into the GEMV when possible
     void qlin_act(const QLin& w, bf16* x, int M, bf16* y) {
         if (w.is_iq()) {
-            if (M <= 8) { ncx::launch_gemv_iq_bf16(w.code, w.raw, x, M, w.N, w.K, true, CLAMP, y, st); return; }
+            if (M <= 8) {
+                if (sm120_iq_single_on && (M == 1 || M == 4 || M == 8) &&
+                    ncx::sm120::launch_iq_single_bf16(w.code, w.raw, x, M, w.N, w.K, true, CLAMP, y, st)) return;
+                ncx::launch_gemv_iq_bf16(w.code, w.raw, x, M, w.N, w.K, true, CLAMP, y, st);
+                return;
+            }
+            if (sm120_prefill_on && M >= 16 &&
+                ncx::sm120::launch_prefill_dense_bf16(w.code, w.raw, x, M, w.N, w.K, true, CLAMP, y, st)) return;
+            if (qlin_iq_int8(w, x, M, true, y)) return;
             nc_clamped_relu2_inplace(x, (int64_t)M * w.K, CLAMP, st);
             qlin(w, x, M, y);
             return;
@@ -1579,15 +1905,21 @@ struct Engine {
         if (want_hist) state += (double)gdp_history_bytes((size_t)ngdp);  // zero-history compact ver_fused for single-launch gdp_commit_kernel
         state += ngdp * ((double)(DQ + DK + DV) * 3 * 2 + (double)GDP_HEADS * GDP_V * GDP_QK * 4);
         const size_t kv_rb = nc_kv_row_bytes(ATT_HD, kv_type);
-        const double kv_full_bytes = ndsa * (double)max_ctx * (double)(2 * kv_rb + (size_t)IDX_HD * 2);
-#if defined(STRATA_USE_HIP)
-        const bool elastic_plan = elastic_kv;
-#else
-        const bool elastic_plan = kv_elastic || want_elastic_kv_budget(budget, max_ctx);
-#endif
+        const size_t kv_scale_extra = (kv_type == NcKvType::FP8) ? (2u * sizeof(float)) : 0u;
+        const size_t idx_f16_extra = sm120_idx_on ? ((size_t)IDX_HD * 2u) : 0u;
+        const double kv_full_bytes = ndsa * (double)max_ctx * (double)(2 * kv_rb + kv_scale_extra + (size_t)IDX_HD * 2 + idx_f16_extra);
+        const bool elastic_plan = kv_elastic || (kv_grow_arg > 0) ||
+                                  (kv_grow_arg != 0 && !kv_stream_on && want_elastic_kv_budget(budget, max_ctx, arch_ready && arch.integrated));
         p.elastic_kv = elastic_plan;
         p.kv_max = kv_full_bytes / GIB;
-        if (!elastic_plan) state += kv_full_bytes;  // elastic KV is mapped as the context grows (and trades tail hot pool slots if needed)
+        if (kv_stream_on) {
+            // Only the compact VRAM resident cells + tiny one-layer staging pool (if kv_host_dma) live in VRAM!
+            const double res_kv_bytes = (double)ndsa * (double)kv_resident_cells * (2.0 * (double)kv_rb + (double)IDX_HD * 2.0);
+            const double stg_bytes = kv_host_dma ? ((double)std::max(Tmax, pp_max) * (2.0 * (double)kv_rb + (double)IDX_HD * 2.0)) : 0.0;
+            state += res_kv_bytes + stg_bytes;
+        } else if (!elastic_plan) {
+            state += kv_full_bytes;  // elastic KV is mapped as the context grows (and trades tail hot pool slots if needed)
+        }
         const double T = Tmax;
         double sc = 0;
         sc += T * R * H * 4 + T * 4;
@@ -1649,6 +1981,7 @@ struct Engine {
         if (!cpool || (cpu_max_pinned <= 0 && cpu_max_pageable <= 0)) return false;
         const char* cpu_env = std::getenv("NCX_CPU_EXPERTS");
         if (cpu_threads > 0 || (cpu_env && std::atoi(cpu_env) > 0)) return true;
+        if (cpu_max_pinned > 0 && cpu_max_pageable > 0 && tier.pageable_bytes > 0) return true;
         const double link_cut = acfg.cpu_off_link_gbs > 0.f ? (double)acfg.cpu_off_link_gbs : 18.0;
         return link_gbs > 0.0 && link_gbs < link_cut;
     }
@@ -1745,25 +2078,67 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     std::string err;
     CK(cudaSetDevice(0));
 #if !defined(STRATA_USE_HIP)
+    sm120_ready = ncx::sm120::init(0);
+#endif
     {
         size_t fb_init = 0, tb_init = 0;
         ncx_mem_info(&fb_init, &tb_init);
         const double eff_budget_gib = vram_cap_gib > 0 ? std::min(vram_cap_gib, tb_init / 1073741824.0) : tb_init / 1073741824.0;
-        if (want_elastic_kv_budget(eff_budget_gib, ctx)) {
+        int is_uma = 0;
+        (void)cudaDeviceGetAttribute(&is_uma, cudaDevAttrIntegrated, 0);
+        if (kv_resident_arg < 0) {
+            if (const char* kr = std::getenv("NCX_KV_RESIDENT")) kv_resident_arg = std::atoi(kr);
+        }
+        if (kv_grow_arg < 0) {
+            if (const char* kg = std::getenv("NCX_KV_GROW")) kv_grow_arg = std::atoi(kg) != 0 ? 1 : 0;
+        }
+        if (kv_type == NcKvType::FP8 && !sm120_ready) {
+            std::fprintf(stderr, "[ncx] --kv fp8 requires Blackwell sm_120a; falling back to Q8_0 KV\n");
+            kv_type = NcKvType::Q8_0;
+        }
+        const uint64_t host_pin_cap = ncx::kv_host_pin_ceiling_bytes();
+        const size_t kv_rb_init = nc_kv_row_bytes(ATT_HD, kv_type);
+        const ncx::KvStreamDecision ksd = ncx::kv_stream_plan(eff_budget_gib, ctx, kv_rb_init, 8, is_uma != 0, host_pin_cap,
+                                                              kv_resident_arg, kv_grow_arg);
+        if (ksd.enabled) {
+            if (kv_type == NcKvType::FP8) {
+                std::fprintf(stderr, "[ncx] --kv fp8 is not combined with --kv-resident host streaming; falling back to Q8_0 KV\n");
+                kv_type = NcKvType::Q8_0;
+            }
+            kv_stream_on = true;
+            kv_resident_cells = ksd.resident_cells;
+#if defined(STRATA_USE_HIP)
+            kv_host_dma = ncx::kv_host_dma_on(std::getenv("NCX_KV_HOST_DMA"), /*backend_default=*/false);
+#else
+            kv_host_dma = ncx::kv_host_dma_on(std::getenv("NCX_KV_HOST_DMA"), /*backend_default=*/true);
+#endif
+            std::fprintf(stderr,
+                         "[ncx] streamed DSA KV ON (%s): full %d cells in pinned host RAM (%.2f GiB max, lazy=%s, pin cap %.2f GiB) + "
+                         "%d VRAM hot-page cells (%.1f MiB), bulk prompt DMA %s, kv=%s\n",
+                         ksd.reason, ctx, ksd.full_host_bytes / 1073741824.0,
+                         ncx::kv_host_lazy_on() ? "ON" : "off", host_pin_cap / 1073741824.0,
+                         kv_resident_cells, ksd.vram_res_bytes / 1048576.0, kv_host_dma ? "ON" : "off",
+                         nc_kv_type_name(kv_type));
+        } else if (kv_grow_arg > 0 || (kv_grow_arg != 0 && want_elastic_kv_budget(eff_budget_gib, ctx, is_uma != 0))) {
             kv_elastic = kv_arena.init(0, (size_t)ctx);
-            std::fprintf(stderr, "[ncx] elastic KV %s (granule %.1f MiB, ctx=%d, kv=%s%s%s)\n",
-                         kv_elastic ? "ON" : "unavailable: CUDA VMM not supported here, using a fixed allocation",
+            std::fprintf(stderr, "[ncx] elastic KV (--kv-grow) %s (granule %.1f MiB, ctx=%d, kv=%s%s%s)\n",
+                         kv_elastic ? "ON" : "unavailable: VMM not supported here, using a fixed allocation",
                          kv_arena.granule() / 1048576.0, ctx, nc_kv_type_name(kv_type),
                          kv_pinned ? " " : "", kv_pinned ? kv_source : "");
         } else if (kv_type != NcKvType::BF16 || kv_pinned) {
             std::fprintf(stderr, "[ncx] KV cache type: %s (%s)\n", nc_kv_type_name(kv_type), kv_source);
         }
+        if (sm120_ready) {
+            const char* kv120 = std::getenv("NCX_SM120_KV");
+            const char* idx120 = std::getenv("NCX_SM120_IDX");
+            const char* sg120 = std::getenv("NCX_SM120_IQ_SINGLE");
+            const char* pf120 = std::getenv("NCX_SM120_PREFILL");
+            sm120_kv_planar = !kv_stream_on && (kv_type == NcKvType::FP8 || (kv_type == NcKvType::Q8_0 && (!kv120 || std::atoi(kv120) != 0)));
+            sm120_idx_on = !kv_stream_on && (idx120 && std::atoi(idx120) != 0);
+            sm120_iq_single_on = (sg120 && std::atoi(sg120) != 0);
+            sm120_prefill_on = (pf120 && std::atoi(pf120) != 0);
+        }
     }
-#else
-    if (kv_type != NcKvType::BF16 || kv_pinned) {
-        std::fprintf(stderr, "[ncx] KV cache type: %s (%s)\n", nc_kv_type_name(kv_type), kv_source);
-    }
-#endif
     if (!pack.open(path, err)) {
         std::fprintf(stderr, "open %s: %s\n", path.c_str(), err.c_str());
         return false;
@@ -1803,18 +2178,8 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
             overlap_in_graphs = std::getenv("NCX_OVERLAP_GRAPH") ? std::atoi(std::getenv("NCX_OVERLAP_GRAPH")) != 0 : acfg.shortcut_overlap;
             ncpdl::g_on = (arch.sm >= 90 && !(std::getenv("NCX_PDL") && std::atoi(std::getenv("NCX_PDL")) == 0)) ? 1 : 0; }
 #if defined(STRATA_USE_HIP)
-        {
-            const char* ek = std::getenv("NCX_ELASTIC_KV");
-            const int ek_val = ek ? std::atoi(ek) : 0;
-            // Never probe HIP VMM on integrated UMA (e.g., Strix Halo) or Windows WDDM unless explicitly forced with NCX_ELASTIC_KV=2.
-#if defined(_WIN32)
-            const bool allow_vmm_probe = (ek_val >= 2);
-#else
-            const bool allow_vmm_probe = (ek_val >= 2) || (ek_val == 1 && !arch.integrated);
-#endif
-            elastic_kv = allow_vmm_probe && ncx::ElasticBuf::supported(0);
-            std::fprintf(stderr, "[ncx] KV cache: %s\n", elastic_kv ? "elastic (hipMemAddressReserve + 2 MiB chunks mapped as the context grows)" : "plain allocation");
-        }
+        // Unified HIP VMM now routes through kv_arena / pool_arena (--kv-grow); legacy ekv stays off.
+        elastic_kv = false;
 #endif
         const double plan_base_gib = std::min((double)tb0, (double)fb0 + 0.78 * 1073741824.0) / 1073741824.0;
         Plan p = plan(plan_base_gib, vram_cap_gib);
@@ -1856,6 +2221,24 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
                 std::fprintf(stderr, "[ncx] context %dK: clamping prefill chunk Tmax %d -> 256 to preserve expert pool headroom\n", max_ctx / 1024, Tmax);
                 Tmax = 256;
                 p = plan(plan_base_gib, vram_cap_gib);
+            }
+        }
+        if (sm120_ready) {
+            // Recompute sm120_kv_planar AFTER tight-VRAM auto-stepdown may have switched kv_type (BF16 -> Q8_0 -> Q4_0),
+            // BEFORE KV allocation, so Blackwell planar Q8_0 KV activates automatically with 0 env vars (P0-2 fix).
+            const char* kv120 = std::getenv("NCX_SM120_KV");
+            sm120_kv_planar = !kv_stream_on && (kv_type == NcKvType::FP8 || (kv_type == NcKvType::Q8_0 && (!kv120 || std::atoi(kv120) != 0)));
+            std::fprintf(stderr, "[ncx-sm120] ACTIVE_FEATURES arch=sm_120 planar_kv=%s(%s) idx_fp16=%s iq_single=%s prefill=%s\n",
+                         sm120_kv_planar ? "ON" : "off", nc_kv_type_name(kv_type),
+                         sm120_idx_on ? "ON" : "off",
+                         sm120_iq_single_on ? "ON" : "off",
+                         sm120_prefill_on ? "ON" : "off");
+            if (sm120_kv_planar || sm120_idx_on || sm120_iq_single_on || sm120_prefill_on) {
+                std::fprintf(stderr, "[ncx-sm120] Wave-2 ops: planar_kv=%s(%s) idx_fp16=%s iq_single=%s prefill=%s\n",
+                             sm120_kv_planar ? "ON" : "off", nc_kv_type_name(kv_type),
+                             sm120_idx_on ? "ON" : "off",
+                             sm120_iq_single_on ? "ON" : "off",
+                             sm120_prefill_on ? "ON" : "off");
             }
         }
         plan_total_gib = p.total;
@@ -1966,15 +2349,61 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
                 d.kn_b = up_bf16(p + "attention.indexer.k_norm.bias", 1, IDX_HD);
                 d.idx_wp = up_bf16(p + "attention.indexer.weights_proj.weight", IDX_HEADS, H);
                 const size_t kv_rb = nc_kv_row_bytes(ATT_HD, kv_type);
-                if (kv_elastic) {
-                    d.kc = kv_arena.add(kv_rb);
-                    d.vc = kv_arena.add(kv_rb);
+                const bool use_planar = sm120_kv_planar && (kv_type == NcKvType::Q8_0 || kv_type == NcKvType::FP8);
+                const size_t planar_code_bpt = ATT_HD;  // 256 bytes/tok (int8 or fp8)
+                const size_t planar_scale_bpt = (kv_type == NcKvType::FP8) ? sizeof(float) : (size_t)(ATT_HD / 32) * 2u;  // 4 or 16 B/tok
+                if (kv_stream_on) {
+                    if (!d.kv_stream.init(max_ctx, kv_resident_cells, kv_rb, &bytes_state, &kv_stream_host_bytes)) {
+                        // Graceful non-fatal fallback if host pinning fails mid-load
+                        std::fprintf(stderr, "[ncx] streamed DSA KV: host pin allocation failed; falling back to VRAM KV\n");
+                        for (auto& prev_l : L) if (prev_l.mixer == 2) prev_l.dsa.kv_stream.release();
+                        kv_stream_on = false;
+                        kv_resident_cells = 0;
+                        kv_stream_host_bytes = 0;
+                        kv_stage.release();
+                        for (auto& prev_l : L) {
+                            if (prev_l.mixer == 2) {
+                                prev_l.dsa.kc = kv_alloc_bytes((size_t)max_ctx * kv_rb, kv_rb, &bytes_state);
+                                prev_l.dsa.vc = kv_alloc_bytes((size_t)max_ctx * kv_rb, kv_rb, &bytes_state);
+                                prev_l.dsa.ikc = kv_alloc((size_t)max_ctx * IDX_HD, IDX_HD, &bytes_state);
+                            }
+                        }
+                        d.kc = kv_alloc_bytes((size_t)max_ctx * kv_rb, kv_rb, &bytes_state);
+                        d.vc = kv_alloc_bytes((size_t)max_ctx * kv_rb, kv_rb, &bytes_state);
+                        d.ikc = kv_alloc((size_t)max_ctx * IDX_HD, IDX_HD, &bytes_state);
+                    } else {
+                        d.kc = d.kv_stream.d_kc_host;
+                        d.vc = d.kv_stream.d_vc_host;
+                        d.ikc = (bf16*)d.kv_stream.d_ikc_host;
+                    }
+                } else if (kv_elastic) {
+                    if (use_planar) {
+                        d.kc = kv_arena.add(planar_code_bpt);
+                        d.vc = kv_arena.add(planar_code_bpt);
+                        d.ks = kv_arena.add(planar_scale_bpt);
+                        d.vs = kv_arena.add(planar_scale_bpt);
+                    } else {
+                        d.kc = kv_arena.add(kv_rb);
+                        d.vc = kv_arena.add(kv_rb);
+                    }
                     d.ikc = (bf16*)kv_arena.add((size_t)IDX_HD * 2);
-                    if (!d.kc || !d.vc || !d.ikc) { std::fprintf(stderr, "elastic KV: address reservation failed\n"); return false; }
+                    if (sm120_idx_on) d.ikc_f16 = kv_arena.add((size_t)IDX_HD * 2);
+                    if (!d.kc || !d.vc || !d.ikc || (use_planar && (!d.ks || !d.vs)) || (sm120_idx_on && !d.ikc_f16)) {
+                        std::fprintf(stderr, "elastic KV: address reservation failed\n");
+                        return false;
+                    }
                 } else {
-                    d.kc = kv_alloc_bytes((size_t)max_ctx * kv_rb, kv_rb, &bytes_state);
-                    d.vc = kv_alloc_bytes((size_t)max_ctx * kv_rb, kv_rb, &bytes_state);
+                    if (use_planar) {
+                        d.kc = kv_alloc_bytes((size_t)max_ctx * planar_code_bpt, planar_code_bpt, &bytes_state);
+                        d.vc = kv_alloc_bytes((size_t)max_ctx * planar_code_bpt, planar_code_bpt, &bytes_state);
+                        d.ks = kv_alloc_bytes((size_t)max_ctx * planar_scale_bpt, planar_scale_bpt, &bytes_state);
+                        d.vs = kv_alloc_bytes((size_t)max_ctx * planar_scale_bpt, planar_scale_bpt, &bytes_state);
+                    } else {
+                        d.kc = kv_alloc_bytes((size_t)max_ctx * kv_rb, kv_rb, &bytes_state);
+                        d.vc = kv_alloc_bytes((size_t)max_ctx * kv_rb, kv_rb, &bytes_state);
+                    }
                     d.ikc = kv_alloc((size_t)max_ctx * IDX_HD, IDX_HD, &bytes_state);
+                    if (sm120_idx_on) d.ikc_f16 = kv_alloc_bytes((size_t)max_ctx * IDX_HD * 2, (size_t)IDX_HD * 2, &bytes_state);
                 }
             }
         }
@@ -2065,6 +2494,14 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
         std::fprintf(stderr, "ncx: gdp halo alloc failed\n");
         std::abort();
     }
+    if (kv_stream_on && kv_host_dma) {
+        const int stg_rows = std::max(Tmax, pp_max > 0 ? pp_max : Tmax);
+        if (!kv_stage.init(stg_rows, nc_kv_row_bytes(ATT_HD, kv_type), &bytes_state)) {
+            std::fprintf(stderr, "[ncx] streamed DSA KV: VRAM staging pool alloc failed; falling back to direct mapped stores\n");
+            kv_host_dma = false;
+        }
+    }
+    ncx::prealloc_verify_scratch();
     idx_scores_elems = (size_t)std::min(Tmax, idx_tile()) * (size_t)max_ctx;
     d_idx_scores = dalloc<float>(idx_scores_elems);
     idx_topk_scratch_words = std::max<size_t>((size_t)2052 + (size_t)max_ctx, (size_t)8 * (2048 + 8 + 2 * 256));
@@ -2088,11 +2525,26 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     {
         const char* ppe = std::getenv("NCX_PP_TRUNK");
         const char* ppx = std::getenv("NCX_PP_X16");
-        if (!pack.is_gguf && !use_pp_dp4a && Tmax >= 16 && !(ppe && std::atoi(ppe) == 0)) use_pp = ncx::pp_trunk_init(Tmax, 12288, ppx ? std::atoi(ppx) : acfg.pp_x16);
+        const char* iqppe = std::getenv("NCX_IQ_PP_INT8");
+        if (pack.is_gguf) {
+            iq_pp_int8 = iqppe ? (std::atoi(iqppe) != 0) : (arch.sm >= 80);
+            if (iq_pp_int8 && !use_pp_dp4a && Tmax >= 16 && !(ppe && std::atoi(ppe) == 0))
+                use_pp = ncx::pp_trunk_init(Tmax, 12288, ppx ? std::atoi(ppx) : acfg.pp_x16);
+        } else if (!use_pp_dp4a && Tmax >= 16 && !(ppe && std::atoi(ppe) == 0)) {
+            use_pp = ncx::pp_trunk_init(Tmax, 12288, ppx ? std::atoi(ppx) : acfg.pp_x16);
+        }
     }
     // On sm_75+ with use_pp && pp_tile active, every S8_K prefill GEMM (M >= 9) runs directly from int8 weights without dequant scratch (saves ~109 MiB VRAM).
-    if (Tmax > 8 && (use_pp_dp4a || bf16_f32_stream != nullptr || !use_pp || !pp_tile || f16tc)) d_wscratch = dalloc<bf16>(wscratch_elems);
+    if (Tmax > 8 && (use_pp_dp4a || bf16_f32_stream != nullptr || !use_pp || !pp_tile || f16tc || pack.is_gguf)) d_wscratch = dalloc<bf16>(wscratch_elems);
 #else
+    {
+        const char* iqppe = std::getenv("NCX_IQ_PP_INT8");
+        if (pack.is_gguf) {
+            // Live RX 7900 XT (gfx1100) A/B: native rocBLAS/WMMA BF16 prefill beats Q8_0 WMMA by +0.8% and avoids 108 MiB d_wscratch;
+            // keep P18 INT8 prompt GEMM default ON on CUDA (sm >= 80, +3.2% measured on Blackwell) and opt-in via NCX_IQ_PP_INT8=1 on HIP.
+            iq_pp_int8 = iqppe ? (std::atoi(iqppe) != 0) : false;
+        }
+    }
     // On HIP with native WMMA/fdot2 trunk GEMM active, prefill GEMMs never use d_wscratch (saves ~108 MiB VRAM; lazy fallback in qlin() remains).
     if (Tmax > 8 && !acfg.wmma_gemm) d_wscratch = dalloc<bf16>(wscratch_elems);
     ncx::hip_iq_init_act_buf();
@@ -2336,21 +2788,9 @@ void Engine::setup_experts() {
     const double vision_res = vision_loaded_gpu ? 0.0 : vision_gib_plan;
     const size_t post_alloc_reserve = (size_t)((vision_res + mtp_gib_plan) * 1073741824.0) + history_reserve;
     size_t reserve = (size_t)(base_reserve_gib * 1073741824.0) + post_alloc_reserve;
-    size_t ekv_hold = 0;
-#if defined(STRATA_USE_HIP)
-    // When HIP elastic KV is active, reserve room for KV growth so the expert pool never steals 100% of VRAM and OOMs kv_ensure().
-    if (elastic_kv && !ekv.empty()) {
-        size_t ekv_res = 0;
-        for (const auto& b : ekv) ekv_res += b.reserved_bytes();
-        const size_t free_est = std::min(budget_total > used_now ? budget_total - used_now : 0, fb);
-        const size_t max_ekv_hold = free_est > reserve + (512ull << 20) ? (free_est - reserve - (512ull << 20)) : 0;
-        ekv_hold = std::min(ekv_res, max_ekv_hold);
-        reserve += ekv_hold;
-    }
-#endif
-    // Issues #10420, #10435, #10660: when --vram-gib was explicitly supplied, budget_total already reflects the user's
-    // --vram-reserve-mib (do not subtract base_reserve_gib a second time from budget_total); live fb still enforces reserve.
-    const size_t budget_reserve = (vram_cap_gib > 0) ? (post_alloc_reserve + ekv_hold) : reserve;
+    // Issues #10420, #10435, #10660, #11641: when --vram-gib was explicitly supplied, budget_total already reflects the user's
+    // --vram-reserve-mib; unified VMM PoolArena <-> KvArena handles KV growth dynamically without static ekv_hold subtraction.
+    const size_t budget_reserve = (vram_cap_gib > 0) ? post_alloc_reserve : reserve;
     const size_t avail_budget = budget_total > used_now + budget_reserve ? budget_total - used_now - budget_reserve : 0;
     const size_t avail_free = fb > reserve ? fb - reserve : 0;
     const size_t avail = std::min(avail_budget, avail_free);
@@ -2473,6 +2913,65 @@ void Engine::setup_experts() {
             } else {
                 d_sec4 = dalloc<uint8_t>((size_t)total_alloc, &bytes_experts);
             }
+            // P24 (HIP): Surplus-VRAM per-layer split column-ordered W2 zero-skip (RDNA4 / RDNA3.5 / RDNA3).
+            // Never allocates a monolithic slab (>1 GiB) and never evicts a single expert; respects WDDM / AMDGPU ttm.pages_limit.
+            const char* col_env_s = std::getenv("NCX_W2_COLSKIP");
+            const bool col_default_arch = (arch.cls == ncx::ArchClass::RDNA4 ||
+                                           arch.cls == ncx::ArchClass::RDNA35 ||
+                                           arch.cls == ncx::ArchClass::RDNA3);
+            const bool want_colw2 = col_env_s ? (std::atoi(col_env_s) != 0) : col_default_arch;
+            int col_layers_ok = 0;
+            std::vector<size_t> col_exp_bytes((size_t)n_moe, 0);
+            hip_colw2_layer_on.assign((size_t)n_moe, 0);
+            d_hip_colw2_layers.assign((size_t)n_moe, nullptr);
+            if (want_colw2 && r4_sides_cnt == 0) {
+                size_t fb_now = 0, tb_now = 0;
+                ncx_mem_info(&fb_now, &tb_now);
+                const size_t col_guard = arch.integrated ? (3ull << 30) : (1536ull << 20);
+                const size_t avail_left = (avail > total_alloc + col_guard) ? (avail - total_alloc - col_guard) : 0;
+                const size_t fb_left = (fb_now > col_guard + post_alloc_reserve) ? (fb_now - col_guard - post_alloc_reserve) : 0;
+                size_t col_budget = std::min(avail_left, fb_left);
+                int max_col_layers = n_moe;
+                if (const char* lim = std::getenv("NCX_W2_COLSKIP_LAYERS")) {
+                    const int v = std::atoi(lim);
+                    if (v >= 0) max_col_layers = std::min(max_col_layers, v);
+                }
+                std::vector<int> layer_ord((size_t)n_moe);
+                std::iota(layer_ord.begin(), layer_ord.end(), 0);
+                std::stable_sort(layer_ord.begin(), layer_ord.end(), [&](int a, int b) {
+                    const float wa = layer_slot_weight(a), wb = layer_slot_weight(b);
+                    return (wa != wb) ? (wa > wb) : (a < b);
+                });
+                size_t col_used = 0;
+                for (int ms : layer_ord) {
+                    if (col_layers_ok >= max_col_layers) break;
+                    const int c2 = pack.experts[(size_t)ms * NEXP].c2;
+                    const size_t eb = ncx::hip_colw2_expert_bytes(c2);
+                    if (eb == 0) continue;
+                    bool same = true;
+                    for (int e = 1; e < NEXP; ++e) {
+                        if (pack.experts[(size_t)ms * NEXP + (size_t)e].c2 != c2) { same = false; break; }
+                    }
+                    if (!same) continue;
+                    const size_t lb = eb * (size_t)NEXP;
+                    if (col_used + lb > col_budget) continue;
+                    uint8_t* pl = nullptr;
+                    if (cudaMalloc(&pl, lb) != cudaSuccess) {
+                        (void)cudaGetLastError();
+                        break;
+                    }
+                    d_hip_colw2_layers[(size_t)ms] = pl;
+                    hip_colw2_layer_on[(size_t)ms] = 1;
+                    col_exp_bytes[(size_t)ms] = eb;
+                    col_used += lb;
+                    ++col_layers_ok;
+                }
+                if (col_layers_ok > 0) {
+                    hip_colw2_bytes = col_used;
+                    bytes_experts += col_used;
+                    planned_bytes += col_used;
+                }
+            }
             const int NT = 4;
             std::vector<std::thread> th;
             std::atomic<size_t> next{0};
@@ -2489,6 +2988,7 @@ void Engine::setup_experts() {
                         const size_t i = next.fetch_add(1);
                         if (i >= total_experts) break;
                         const int ms = (int)(i / NEXP);
+                        const int ex = (int)(i % NEXP);
                         const auto& x = pack.experts[i];
                         if (!pack.pread_expert(x, hb)) { std::fprintf(stderr, "gguf expert read failed\n"); std::exit(8); }
                         uint8_t* dst = d_sec4 + dst_off[i];
@@ -2503,6 +3003,11 @@ void Engine::setup_experts() {
                             ncx::launch_repack_iq_to_r4_hip(x.c2, d_tmp + x.w2off, dst + tab[i].w2off, (768LL * 4096LL) >> 8, s2);
                         } else {
                             CK(cudaMemcpyAsync(dst + tab[i].w2off, hb + x.w2off, x.w2_raw_bytes, cudaMemcpyHostToDevice, s2));
+                            if (hip_colw2_layer_on[(size_t)ms] && d_hip_colw2_layers[(size_t)ms]) {
+                                ncx::launch_repack_iq_to_colw2_hip(
+                                    x.c2, dst + tab[i].w2off,
+                                    d_hip_colw2_layers[(size_t)ms] + (size_t)ex * col_exp_bytes[(size_t)ms], s2);
+                            }
                         }
                         CK(cudaStreamSynchronize(s2));
                     }
@@ -2514,6 +3019,20 @@ void Engine::setup_experts() {
             for (size_t i = 0; i < total_experts; ++i) tab[i].base = d_sec4 + dst_off[i];
             d_exp = dalloc<ncx::ExpDesc>(tab.size());
             CK(cudaMemcpy(d_exp, tab.data(), tab.size() * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice));
+            if (col_layers_ok > 0) {
+                std::vector<const uint8_t*> h_col_ptrs(total_experts, nullptr);
+                for (int ms = 0; ms < n_moe; ++ms) {
+                    if (!hip_colw2_layer_on[(size_t)ms]) continue;
+                    for (int ex = 0; ex < NEXP; ++ex)
+                        h_col_ptrs[(size_t)ms * NEXP + (size_t)ex] =
+                            d_hip_colw2_layers[(size_t)ms] + (size_t)ex * col_exp_bytes[(size_t)ms];
+                }
+                d_hip_colw2_ptrs = dalloc<const uint8_t*>(total_experts);
+                CK(cudaMemcpy(d_hip_colw2_ptrs, h_col_ptrs.data(), total_experts * sizeof(const uint8_t*), cudaMemcpyHostToDevice));
+                hip_colw2_on = true;
+                std::fprintf(stderr, "[ncx] hip-colw2: %d/%d MoE layers (split per-layer, +%.2f GiB VRAM) enabled (P24 zero-skip)\n",
+                             col_layers_ok, n_moe, hip_colw2_bytes / 1073741824.0);
+            }
             if (r4_sides_cnt > 0)
                 std::fprintf(stderr, "[ncx] experts: FULL + HIP lossless R4 repack (%d/%d MoE sides, +%.2f GiB) = %.2f GiB in VRAM, %.1fs\n",
                              r4_sides_cnt, n_moe * 2, r4_extra_bytes / 1073741824.0, bytes_experts / 1073741824.0, now_s() - t0);
@@ -2524,6 +3043,42 @@ void Engine::setup_experts() {
 #else
         if (pack.is_gguf) {
             static const bool r4_exp_env = !std::getenv("NCX_R4_EXPERTS") || std::atoi(std::getenv("NCX_R4_EXPERTS")) != 0;
+            // Blackwell sm_120a Wave-2 IQ routed experts + Task 19 (P24) surplus-VRAM column-ordered W2 zero-skip.
+            // Live RTX PRO 6000 Blackwell A/B proved sm120a + Task 19 W2 zero-skip beats 100% R4 (+3.0%),
+            // whereas sm120a WITHOUT zero-skip loses to BF16-native nc_kernels (-5.8% IQ3_S, -11.8% IQ2_XXS);
+            // therefore OOTB engages sm120a strictly when surplus VRAM fits Task 19 W2 zero-skip (override: NCX_SM120_IQ=1|0).
+            const char* sm120_env_s = std::getenv("NCX_SM120_IQ");
+            const bool sm120_forced = sm120_env_s && std::atoi(sm120_env_s) != 0;
+            const bool sm120_disabled = sm120_env_s && std::atoi(sm120_env_s) == 0;
+            static const int zs_env = std::getenv("NCX_W2_COLSKIP") ? std::atoi(std::getenv("NCX_W2_COLSKIP")) : 1;
+            const size_t n_moe_l_chk = pack.moe_ids.size();
+            std::vector<uint8_t> sm120_l_ok(n_moe_l_chk, 0);
+            int sm120_n_ok = 0;
+            uint64_t zs_est_bytes = 0;
+            int zs_est_layers = 0;
+            bool sm120_ready = false;
+            if (!sm120_disabled && arch.sm >= 120 && n_moe_l_chk > 0 && ncx::sm120::init(0)) {
+                for (size_t ms = 0; ms < n_moe_l_chk; ++ms) {
+                    const int c1 = pack.experts[ms * NEXP].c1;
+                    const int c2 = pack.experts[ms * NEXP].c2;
+                    if (!ncx::sm120::supports_iq_code(c1) || !ncx::sm120::supports_iq_code(c2)) continue;
+                    bool same = true;
+                    for (int e = 1; e < NEXP; ++e) {
+                        if (pack.experts[ms * NEXP + (size_t)e].c1 != c1 ||
+                            pack.experts[ms * NEXP + (size_t)e].c2 != c2) { same = false; break; }
+                    }
+                    if (same) {
+                        sm120_l_ok[ms] = 1;
+                        ++sm120_n_ok;
+                        if (zs_env != 0) {
+                            const size_t sb = ncx::sm120::zeroskip_w2_bytes(c2);
+                            if (sb > 0) { zs_est_bytes += (uint64_t)sb * (uint64_t)NEXP; ++zs_est_layers; }
+                        }
+                    }
+                }
+                const bool zs_fits = (zs_env != 0 && zs_est_layers > 0 && n4 + zs_est_bytes + (4ull << 30) <= avail);
+                sm120_ready = (sm120_n_ok > 0) && (sm120_forced || zs_fits);
+            }
             constexpr uint64_t R4_MAT_BYTES = (uint64_t)(IDIM * LAT / 256) * 144ull;  // 12288 * 144 = 1,769,472 B
             uint64_t r4_total = 0;
             bool any_r4 = false;
@@ -2539,7 +3094,9 @@ void Engine::setup_experts() {
                 r4_w2off[i] = b1;
                 r4_total += (uint64_t)b1 + (uint64_t)b2;
             }
-            const bool full_r4 = r4_exp_env && any_r4 && (r4_total + (2ull << 30) <= avail);
+            // Prefer sm120a Wave-2 + Task 19 zero-skip when all layers are sm120-capable (or when 100% R4 doesn't fit, e.g. 32 GB RTX 5090).
+            const bool sm120_all_layers = sm120_ready && ((size_t)sm120_n_ok == n_moe_l_chk);
+            const bool full_r4 = !sm120_all_layers && r4_exp_env && any_r4 && (r4_total + (2ull << 30) <= avail);
             if (full_r4) {
                 planned_bytes = used_now + r4_total;
                 d_sec4 = dalloc<uint8_t>((size_t)r4_total, &bytes_experts);
@@ -2589,22 +3146,68 @@ void Engine::setup_experts() {
             }
             planned_bytes = used_now + n4;
             d_sec4 = dalloc<uint8_t>((size_t)n4, &bytes_experts);
-            // Pack all GGUF experts sequentially into d_sec4 using 4 parallel threads + pinned staging
+            // Pack all GGUF experts sequentially into d_sec4 using parallel threads + pinned staging.
+            // If Blackwell sm_120a + surplus VRAM fits P24/Task 19 column-ordered W2 zero-skip, allocate per-MoE-layer
+            // split buffers (< 1 GiB each, safe under Windows WDDM 36 GB cap) and repack W2 in parallel during load!
             std::vector<uint64_t> dst_off(total_experts, 0);
             uint64_t cur = 0;
             for (size_t i = 0; i < total_experts; ++i) {
                 dst_off[i] = cur;
                 cur += pack.experts[i].bytes;
             }
-            const int NT = 4;
+            bool use_zs = false;
+            const size_t n_moe_l = pack.moe_ids.size();
+            std::vector<size_t> zs_stride(n_moe_l, 0);
+            std::vector<uint8_t> zs_l_ok(n_moe_l, 0);
+            uint64_t zs_total_bytes = 0;
+            int zs_layers_cnt = 0;
+            if (sm120_ready && zs_env != 0 && n_moe_l > 0) {
+                for (size_t ms = 0; ms < n_moe_l; ++ms) {
+                    if (!sm120_l_ok[ms]) continue;
+                    const int c2 = pack.experts[ms * NEXP].c2;
+                    const size_t sb = ncx::sm120::zeroskip_w2_bytes(c2);
+                    if (sb == 0) continue;
+                    zs_stride[ms] = sb;
+                    zs_l_ok[ms] = 1;
+                    zs_total_bytes += (uint64_t)sb * (uint64_t)NEXP;
+                    ++zs_layers_cnt;
+                }
+                if (zs_layers_cnt > 0 && n4 + zs_total_bytes + (4ull << 30) <= avail) {
+                    d_sm120_zs_layers.assign(n_moe_l, nullptr);
+                    bool alloc_ok = true;
+                    for (size_t ms = 0; ms < n_moe_l; ++ms) {
+                        if (!zs_l_ok[ms]) continue;
+                        if (cudaMalloc(&d_sm120_zs_layers[ms], zs_stride[ms] * (size_t)NEXP) != cudaSuccess) {
+                            (void)cudaGetLastError();
+                            alloc_ok = false;
+                            break;
+                        }
+                    }
+                    if (alloc_ok) {
+                        use_zs = true;
+                        bytes_experts += (size_t)zs_total_bytes;
+                    } else {
+                        for (auto*& p : d_sm120_zs_layers) { if (p) { cudaFree(p); p = nullptr; } }
+                        d_sm120_zs_layers.clear();
+                        std::fill(zs_l_ok.begin(), zs_l_ok.end(), 0);
+                    }
+                } else {
+                    std::fill(zs_l_ok.begin(), zs_l_ok.end(), 0);
+                }
+            }
+            const int NT = use_zs ? 8 : 4;
+            size_t max_zs_sb = 0;
+            for (size_t sb : zs_stride) if (sb > max_zs_sb) max_zs_sb = sb;
             std::vector<std::thread> th;
             std::atomic<size_t> next{0};
             for (int t = 0; t < NT; ++t)
                 th.emplace_back([&]() {
                     CK(cudaSetDevice(0));
                     uint8_t* hb = nullptr;
+                    uint8_t* zs_hb = nullptr;
                     cudaStream_t s2;
                     CK(cudaMallocHost(&hb, (size_t)max_slab));
+                    if (use_zs && max_zs_sb > 0) CK(cudaMallocHost(&zs_hb, max_zs_sb));
                     CK(cudaStreamCreateWithFlags(&s2, cudaStreamNonBlocking));
                     while (true) {
                         const size_t i = next.fetch_add(1);
@@ -2612,14 +3215,51 @@ void Engine::setup_experts() {
                         const auto& x = pack.experts[i];
                         if (!pack.pread_expert(x, hb)) { std::fprintf(stderr, "gguf expert read failed\n"); std::exit(8); }
                         CK(cudaMemcpyAsync(d_sec4 + dst_off[i], hb, x.bytes, cudaMemcpyHostToDevice, s2));
+                        if (use_zs) {
+                            const size_t ms = i / (size_t)NEXP;
+                            const size_t e  = i % (size_t)NEXP;
+                            if (zs_l_ok[ms]) {
+                                if (!ncx::sm120::zeroskip_repack_w2(x.c2, hb + x.w2off, zs_hb)) {
+                                    std::fprintf(stderr, "zeroskip_repack_w2 failed\n");
+                                    std::exit(8);
+                                }
+                                CK(cudaMemcpyAsync(d_sm120_zs_layers[ms] + e * zs_stride[ms], zs_hb, zs_stride[ms], cudaMemcpyHostToDevice, s2));
+                            }
+                        }
                         CK(cudaStreamSynchronize(s2));
                     }
                     CK(cudaStreamDestroy(s2));
+                    if (zs_hb) CK(cudaFreeHost(zs_hb));
                     CK(cudaFreeHost(hb));
                 });
             for (auto& x : th) x.join();
             for (size_t i = 0; i < total_experts; ++i) tab[i].base = d_sec4 + dst_off[i];
             h_tab_raw = tab;
+            if (sm120_ready) {
+                std::vector<const uint8_t*> h_w1(total_experts), h_w2(total_experts);
+                for (size_t i = 0; i < total_experts; ++i) {
+                    const size_t ms = i / (size_t)NEXP;
+                    const size_t e  = i % (size_t)NEXP;
+                    h_w1[i] = d_sec4 + dst_off[i];
+                    h_w2[i] = (use_zs && zs_l_ok[ms]) ? (d_sm120_zs_layers[ms] + e * zs_stride[ms]) : (d_sec4 + dst_off[i] + pack.experts[i].w2off);
+                }
+                d_sm120_w1_ptrs = dalloc<const uint8_t*>(total_experts);
+                d_sm120_w2_ptrs = dalloc<const uint8_t*>(total_experts);
+                CK(cudaMemcpy(d_sm120_w1_ptrs, h_w1.data(), total_experts * sizeof(const uint8_t*), cudaMemcpyHostToDevice));
+                CK(cudaMemcpy(d_sm120_w2_ptrs, h_w2.data(), total_experts * sizeof(const uint8_t*), cudaMemcpyHostToDevice));
+                sm120_iq_on = true;
+                sm120_zs_on = use_zs;
+                sm120_layer_ok = std::move(sm120_l_ok);
+                sm120_zs_layer = std::move(zs_l_ok);
+                d_exp = dalloc<ncx::ExpDesc>(tab.size());
+                CK(cudaMemcpy(d_exp, tab.data(), tab.size() * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice));
+                ncx::set_iq_dedup(false);
+                std::fprintf(stderr, "[ncx] experts: FULL + sm120a Wave-2 PDL (%d/%zu layers)%s, %.2f GiB in VRAM, %.1fs\n",
+                             sm120_n_ok, n_moe_l,
+                             use_zs ? " + Task19 W2 zero-skip (split allocs)" : "",
+                             bytes_experts / 1073741824.0, now_s() - t0);
+                return;
+            }
             // Surplus-VRAM partial evictable R4 cache (e.g. 48 GB cards): repack hottest IQ1-IQ3 experts
             size_t r4_repacked_n = 0;
             if (r4_exp_env && any_r4 && avail > n4 + (2ull << 30)) {
@@ -2708,6 +3348,50 @@ void Engine::setup_experts() {
     // Exact-size packing: the hot slots are as large as the slab of the expert seeded into them (the pack mixes slab sizes from
     // 1680 to 3264 KiB), the scratch slots used by prefill batches stay uniform at the largest size.
     size_t pool_bytes = avail & ~(size_t)16383;
+#if defined(STRATA_USE_HIP)
+    // Explicit override (NCX_W2_COLSKIP=1) in POOL mode: strictly OPT-IN (OOTB never evicts hot experts!).
+    // Allocates per-layer split col-W2 buffers for A/B & parity verification on cards where the model runs in POOL mode.
+    std::vector<size_t> pool_col_exp_bytes;
+    int pool_col_layers_ok = 0;
+    if (pack.is_gguf && !peer) {
+        const char* col_env_s = std::getenv("NCX_W2_COLSKIP");
+        if (col_env_s && std::atoi(col_env_s) > 0) {
+            const int n_moe = (int)pack.moe_ids.size();
+            const int req_layers = std::getenv("NCX_W2_COLSKIP_LAYERS")
+                ? std::max(0, std::atoi(std::getenv("NCX_W2_COLSKIP_LAYERS")))
+                : 4;
+            const size_t max_col_budget = pool_bytes / 2;  // keep >= 50% of VRAM for the hot expert pool
+            hip_colw2_layer_on.assign((size_t)n_moe, 0);
+            d_hip_colw2_layers.assign((size_t)n_moe, nullptr);
+            pool_col_exp_bytes.assign((size_t)n_moe, 0);
+            size_t col_used = 0;
+            for (int ms = 0; ms < n_moe && pool_col_layers_ok < req_layers; ++ms) {
+                const int c2 = pack.experts[(size_t)ms * NEXP].c2;
+                const size_t eb = ncx::hip_colw2_expert_bytes(c2);
+                if (eb == 0) continue;
+                bool same = true;
+                for (int e = 1; e < NEXP; ++e) {
+                    if (pack.experts[(size_t)ms * NEXP + (size_t)e].c2 != c2) { same = false; break; }
+                }
+                if (!same) continue;
+                const size_t lb = eb * (size_t)NEXP;
+                if (col_used + lb > max_col_budget) break;
+                uint8_t* pl = nullptr;
+                if (cudaMalloc(&pl, lb) != cudaSuccess) { (void)cudaGetLastError(); break; }
+                d_hip_colw2_layers[(size_t)ms] = pl;
+                hip_colw2_layer_on[(size_t)ms] = 1;
+                pool_col_exp_bytes[(size_t)ms] = eb;
+                col_used += lb;
+                ++pool_col_layers_ok;
+            }
+            if (pool_col_layers_ok > 0) {
+                hip_colw2_bytes = col_used;
+                bytes_experts += col_used;
+                pool_bytes = (pool_bytes > col_used ? (pool_bytes - col_used) : 0) & ~(size_t)16383;
+            }
+        }
+    }
+#endif
     std::vector<int> order(total_experts);
     std::iota(order.begin(), order.end(), 0);
     // Traffic-density + layer-priority sorting (p_hit * layer_slot_weight / slab_bytes): packs more expected hits per byte of VRAM, pinned RAM, and pageable RAM.
@@ -2747,21 +3431,45 @@ void Engine::setup_experts() {
     // One filtered order drives slot sizing, RAM pinning, calibration and seeding in --peer-pool mode.
     if (peer) order.erase(std::remove_if(order.begin(), order.end(), [&](int g) { return peer_own1[(size_t)g] != 0; }), order.end());
     // Graceful OOM backoff (Issue #10435): if desktop compositor / driver fragmentation rejects the full pool allocation, step down cleanly instead of exiting.
-    // When elastic KV is active, back the pool with CUDA VMM (PoolArena) so tail hot slots can be unmapped dynamically to feed 128K-512K-1M KV growth without OOM.
+    // When elastic KV is active, back the pool with VMM (PoolArena) with a fine 2 MiB upper tail so tail hot slots can transfer
+    // physical handles directly into KvArena via take_chunk() / give_chunk() (--kv-grow) with zero driver churn.
+#if defined(STRATA_USE_HIP)
+    const size_t pool_chunk_hint = 64ull << 20;
+#else
+    const size_t pool_chunk_hint = 16ull << 20;
+#endif
+    const size_t kv_fine_tail = kv_elastic ? std::min<size_t>(pool_bytes, kv_arena.reserved_bytes() + ((size_t)128 << 20)) : 0;
     for (int attempt = 0; attempt < 8; ++attempt) {
         const int neq = (int)std::min<size_t>(total_experts, pool_bytes / tier.slot_bytes);
         if (neq < MIN_POOL_SLOTS) { std::fprintf(stderr, "[ncx] VRAM budget too small for the expert pool (%d slots; minimum %d)\n", neq, MIN_POOL_SLOTS); std::exit(6); }
-        if (kv_elastic && pool_arena.init(0, pool_bytes)) {
+        if (kv_elastic && pool_arena.init(0, pool_bytes, pool_chunk_hint, std::min(pool_bytes, kv_fine_tail))) {
             pool_elastic = true;
             tier.d_pool = pool_arena.base();
             pool_bytes = pool_arena.mapped_bytes();
             bytes_experts += pool_bytes;
             break;
         }
+        // If PoolArena VMM failed while kv_elastic is ON, the static cudaMalloc/hipMalloc fallback cannot shrink or
+        // lend chunks at runtime — hold the full elastic KV growth budget + headroom so ensure_kv_for() never OOMs!
+        size_t static_bytes = pool_bytes;
+        if (kv_elastic) {
+            const size_t kv_hold = kv_arena.reserved_bytes() + (256ull << 20);
+            const size_t min_bytes = (size_t)MIN_POOL_SLOTS * tier.slot_bytes;
+            if (static_bytes > kv_hold + min_bytes) {
+                static_bytes = (static_bytes - kv_hold) & ~(size_t)16383;
+            } else if (static_bytes > min_bytes) {
+                static_bytes = min_bytes & ~(size_t)16383;
+            }
+        }
         uint8_t* p = nullptr;
-        if (cudaMalloc(&p, pool_bytes) == cudaSuccess) {
+        if (cudaMalloc(&p, static_bytes) == cudaSuccess) {
             tier.d_pool = p;
+            pool_bytes = static_bytes;
             bytes_experts += pool_bytes;
+            if (kv_elastic) {
+                std::fprintf(stderr, "[ncx] elastic pool VMM unavailable; using static pool %.2f GiB (reserved %.2f GiB headroom for elastic KV)\n",
+                             pool_bytes / 1073741824.0, (kv_arena.reserved_bytes() + (256ull << 20)) / 1073741824.0);
+            }
             break;
         }
         (void)cudaGetLastError();
@@ -3012,22 +3720,28 @@ void Engine::setup_experts() {
                 const double win_pin_cap = avail_gib >= 36.0 ? 22.0 : 14.0;
                 if (ram_budget_gib > win_pin_cap) ram_budget_gib = win_pin_cap;
             }
-#elif defined(STRATA_USE_HIP)
-            // Linux AMDGPU/TTM limits total pinned GTT pages via /sys/module/ttm/parameters/pages_limit (4 KiB pages).
-            // Cap auto pinned RAM to 85% of that limit so hipHostMalloc never stalls on Linux AMD hosts (overflow uses pageable RAM).
-            {
-                std::ifstream tf("/sys/module/ttm/parameters/pages_limit");
-                uint64_t pages = 0;
-                if (tf >> pages && pages > 0 && pages < (1ull << 48)) {
-                    const double ttm_cap_gib = 0.85 * (double)pages * 4096.0 / 1073741824.0;
-                    if (ram_budget_gib > ttm_cap_gib) {
-                        std::fprintf(stderr, "[ncx] Linux HIP TTM pages_limit: capping auto pinned RAM %.2f -> %.2f GiB\n", ram_budget_gib, ttm_cap_gib);
-                        ram_budget_gib = ttm_cap_gib;
-                    }
-                }
-            }
 #endif
         }
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+        // Linux AMDGPU/TTM limits total pinned GTT/userptr pages via /sys/module/ttm/parameters/pages_limit (4 KiB pages).
+        // Enforce 85% ceiling (reserving full streamed-KV host headroom when kv_stream_on) for both auto and explicit
+        // --ram-gib so pinned experts + lazy host KV never oversubscribe TTM (#12264); overflow stays in pageable RAM.
+        if (ram_budget_gib > 0.0) {
+            std::ifstream tf("/sys/module/ttm/parameters/pages_limit");
+            uint64_t pages = 0;
+            if (tf >> pages && pages > 0 && pages < (1ull << 48)) {
+                const double kv_headroom_gib = kv_stream_on
+                    ? (8.0 * (double)max_ctx * (2.0 * (double)nc_kv_row_bytes(ATT_HD, kv_type) + 256.0) / 1073741824.0)
+                    : 0.0;
+                const double ttm_cap_gib = std::max(0.0, 0.85 * (double)pages * 4096.0 / 1073741824.0 - kv_headroom_gib);
+                if (ram_budget_gib > ttm_cap_gib) {
+                    std::fprintf(stderr, "[ncx] Linux HIP TTM pages_limit: capping pinned RAM %.2f -> %.2f GiB (kv headroom %.2f GiB; overflow -> pageable RAM)\n",
+                                 ram_budget_gib, ttm_cap_gib, kv_headroom_gib);
+                    ram_budget_gib = ttm_cap_gib;
+                }
+            }
+        }
+#endif
         uint64_t budget = (uint64_t)(ram_budget_gib * 1073741824.0);
         if (budget > 0) {
             // Back off cleanly if cudaHostAlloc / cudaMallocHost fails at the initial budget (e.g. OS pin ceiling / RLIMIT_MEMLOCK).
@@ -3062,19 +3776,28 @@ void Engine::setup_experts() {
             if (!pin) {
                 std::fprintf(stderr, "[ncx] pinned RAM tier: unavailable; experts remain on pageable/PACK\n");
             } else {
+                // P27: sort disk reads by ascending file offset so NVMe/SSD read-ahead streams sequentially
+                std::sort(pinned.begin(), pinned.end(), [&](int a, int b) {
+                    return pack.experts[(size_t)a].off < pack.experts[(size_t)b].off;
+                });
                 std::atomic<bool> read_ok{true};
-                const int nth = 16;
+                std::atomic<size_t> next_idx{0};
+                const int nth = (int)std::min<size_t>(16, pinned.size());
                 std::vector<std::thread> th;
-                th.reserve(nth);
+                th.reserve((size_t)nth);
                 for (int t = 0; t < nth; ++t)
-                    th.emplace_back([&, t]() {
-                        for (size_t i = (size_t)t; i < pinned.size(); i += nth) {
-                            if (!read_ok.load(std::memory_order_relaxed)) break;
-                            const int g = pinned[i];
-                            const ncx::Expert& x = pack.experts[(size_t)g];
-                            if (!pack.pread_expert(x, pin + offsets[(size_t)g])) {
-                                read_ok.store(false, std::memory_order_relaxed);
-                                break;
+                    th.emplace_back([&]() {
+                        while (read_ok.load(std::memory_order_relaxed)) {
+                            const size_t i0 = next_idx.fetch_add(8, std::memory_order_relaxed);
+                            if (i0 >= pinned.size()) break;
+                            const size_t i1 = std::min(i0 + 8, pinned.size());
+                            for (size_t i = i0; i < i1; ++i) {
+                                const int g = pinned[i];
+                                const ncx::Expert& x = pack.experts[(size_t)g];
+                                if (!pack.pread_expert(x, pin + offsets[(size_t)g])) {
+                                    read_ok.store(false, std::memory_order_relaxed);
+                                    return;
+                                }
                             }
                         }
                     });
@@ -3144,19 +3867,28 @@ void Engine::setup_experts() {
                     if (off > 0) {
                         std::vector<uint8_t> data;
                         data.resize((size_t)off);
+                        // P27: sort disk reads by ascending file offset for sequential NVMe/SSD streaming
+                        std::sort(pageable.begin(), pageable.end(), [&](int a, int b) {
+                            return pack.experts[(size_t)a].off < pack.experts[(size_t)b].off;
+                        });
                         std::atomic<bool> read_ok{true};
+                        std::atomic<size_t> next_idx{0};
                         const int nth = (int)std::min<size_t>(16, pageable.size());
                         std::vector<std::thread> th;
                         th.reserve((size_t)nth);
                         for (int t = 0; t < nth; ++t)
-                            th.emplace_back([&, t]() {
-                                for (size_t i = (size_t)t; i < pageable.size(); i += (size_t)nth) {
-                                    if (!read_ok.load(std::memory_order_relaxed)) break;
-                                    const int g = pageable[i];
-                                    const ncx::Expert& x = pack.experts[(size_t)g];
-                                    if (!pack.pread_expert(x, data.data() + offsets[(size_t)g])) {
-                                        read_ok.store(false, std::memory_order_relaxed);
-                                        break;
+                            th.emplace_back([&]() {
+                                while (read_ok.load(std::memory_order_relaxed)) {
+                                    const size_t i0 = next_idx.fetch_add(8, std::memory_order_relaxed);
+                                    if (i0 >= pageable.size()) break;
+                                    const size_t i1 = std::min(i0 + 8, pageable.size());
+                                    for (size_t i = i0; i < i1; ++i) {
+                                        const int g = pageable[i];
+                                        const ncx::Expert& x = pack.experts[(size_t)g];
+                                        if (!pack.pread_expert(x, data.data() + offsets[(size_t)g])) {
+                                            read_ok.store(false, std::memory_order_relaxed);
+                                            return;
+                                        }
                                     }
                                 }
                             });
@@ -3192,7 +3924,8 @@ void Engine::setup_experts() {
                 for (size_t i = 0; i < zt.size(); ++i) zt[i] = 0.01f * (float)((int)(i % 37) - 18);
                 std::vector<double> ts3, ts1;
                 double bytes = 0;
-                for (int rep = 0; rep < 24; ++rep) {
+                // Issue #11546: 12 warmup reps + 20 timed reps using 25th-percentile (robust to Windows scheduler spikes).
+                for (int rep = 0; rep < 32; ++rep) {
                     std::vector<ncx::NcxCpuExpertJob> js;
                     bytes = 0;
                     for (int k = 0; k < NJ; ++k) {
@@ -3215,12 +3948,12 @@ void Engine::setup_experts() {
                     const double t01 = now_s();
                     cpool->run(js.data(), 1);
                     const double dt1 = now_s() - t01;
-                    if (rep >= 8) { ts3.push_back(dt3); ts1.push_back(dt1); }
+                    if (rep >= 12) { ts3.push_back(dt3); ts1.push_back(dt1); }
                 }
                 std::sort(ts3.begin(), ts3.end());
                 std::sort(ts1.begin(), ts1.end());
-                const double t_cpu3 = ts3[ts3.size() / 2];
-                const double t_cpu1 = ts1[ts1.size() / 2];
+                const double t_cpu3 = ts3[ts3.size() / 4];
+                const double t_cpu1 = ts1[ts1.size() / 4];
                 const double t_copy3 = bytes / (link_gbs * 1e9);
                 const bool fast_cpu = t_cpu3 <= cpu_calib_ratio * t_copy3;
                 cpu_max_pageable = 4;
@@ -3272,6 +4005,52 @@ void Engine::setup_experts() {
     if (tier.clock <= (uint64_t)n_seed + 1) tier.clock = (uint64_t)n_seed + 2;
     vlru.rebuild(tier.nhot_active, tier.slot_cap, tier.slot_g, tier.last);
     CK(cudaStreamSynchronize(st));
+#if defined(STRATA_USE_HIP)
+    if (pool_col_layers_ok > 0) {
+        const int n_moe = (int)pack.moe_ids.size();
+        uint8_t* hb = nullptr;
+        uint8_t* d_tmp = nullptr;
+        CK(cudaMallocHost(&hb, (size_t)max_slab));
+        CK(cudaMalloc(&d_tmp, (size_t)max_slab));
+        std::vector<const uint8_t*> h_col_ptrs(total_experts, nullptr);
+        for (int ms = 0; ms < n_moe; ++ms) {
+            if (!hip_colw2_layer_on[(size_t)ms]) continue;
+            const size_t eb = pool_col_exp_bytes[(size_t)ms];
+            for (int ex = 0; ex < NEXP; ++ex) {
+                const int g = ms * NEXP + ex;
+                const auto& x = pack.experts[(size_t)g];
+                const uint8_t* w2_dev = nullptr;
+                if (tier.res[(size_t)g] >= 0) {
+                    w2_dev = tier.d_pool + tier.slot_off[(size_t)tier.res[(size_t)g]] + x.w2off;
+                } else {
+                    if (!tier.pin_off.empty() && tier.pin_off[(size_t)g] >= 0) {
+                        CK(cudaMemcpyAsync(d_tmp, tier.h_pin + tier.pin_off[(size_t)g] + x.w2off, x.w2_raw_bytes, cudaMemcpyHostToDevice, st));
+                    } else if (!tier.pageable_off.empty() && tier.pageable_off[(size_t)g] >= 0) {
+                        std::memcpy(hb, tier.h_pageable.data() + tier.pageable_off[(size_t)g] + x.w2off, x.w2_raw_bytes);
+                        CK(cudaMemcpyAsync(d_tmp, hb, x.w2_raw_bytes, cudaMemcpyHostToDevice, st));
+                    } else {
+                        if (!pack.pread_expert(x, hb)) { std::fprintf(stderr, "colw2 pool expert read failed\n"); std::exit(8); }
+                        CK(cudaMemcpyAsync(d_tmp, hb + x.w2off, x.w2_raw_bytes, cudaMemcpyHostToDevice, st));
+                    }
+                    w2_dev = d_tmp;
+                }
+                uint8_t* dst_col = d_hip_colw2_layers[(size_t)ms] + (size_t)ex * eb;
+                ncx::launch_repack_iq_to_colw2_hip(x.c2, w2_dev, dst_col, st);
+                if (w2_dev == d_tmp || (ex & 31) == 31) CK(cudaStreamSynchronize(st));
+                h_col_ptrs[(size_t)g] = dst_col;
+            }
+        }
+        CK(cudaStreamSynchronize(st));
+        CK(cudaFree(d_tmp));
+        CK(cudaFreeHost(hb));
+        d_hip_colw2_ptrs = dalloc<const uint8_t*>(total_experts);
+        CK(cudaMemcpy(d_hip_colw2_ptrs, h_col_ptrs.data(), total_experts * sizeof(const uint8_t*), cudaMemcpyHostToDevice));
+        hip_colw2_on = true;
+        planned_bytes += hip_colw2_bytes;
+        std::fprintf(stderr, "[ncx] hip-colw2 (pool opt-in): %d/%d MoE layers (split per-layer, +%.2f GiB VRAM) enabled\n",
+                     pool_col_layers_ok, n_moe, hip_colw2_bytes / 1073741824.0);
+    }
+#endif
     tier.ssd_reads = 0;
     tier.fetch_bytes = 0;
     const size_t n_moe_layers = total_experts / NEXP;
@@ -3321,6 +4100,70 @@ void Engine::setup_experts() {
                      pool_bytes / 1073741824.0, tier.nhot, tier.nscratch, pool_elastic ? ", elastic VMM" : "", tier.pin_bytes / 1073741824.0, tier.pageable_bytes / 1073741824.0);
         return;
     }
+#if !defined(STRATA_USE_HIP)
+    // Task 15 (P16): Blackwell sm_120a OverlappedMoe async PCIe H2D overlap for POOL + mapped pinned-RAM builds.
+    // Requires 100% of non-resident experts to live in mapped pinned RAM and uniform per-layer IQ2/IQ3 formats.
+    {
+        const char* ov_env = std::getenv("NCX_SM120_OVERLAP");
+        const bool ov_req = ov_env ? (std::atoi(ov_env) != 0) : false;  // gated until A/B live proof on bwsmall
+        if (ov_req && sm120_ready && pack.is_gguf && !tier.direct_pin && tier.h_pin != nullptr &&
+            tier.d_pin_dev != nullptr && !tier.pin_off.empty()) {
+            const int n_moe = (int)pack.moe_ids.size();
+            std::vector<int> lc1((size_t)n_moe, -1), lc2((size_t)n_moe, -1);
+            std::vector<uint32_t> lw2((size_t)n_moe, 0);
+            std::vector<const float*> lbias((size_t)n_moe, nullptr);
+            for (const auto& ly : L) {
+                if (ly.ffn == 2 && ly.moe_slot >= 0 && ly.moe_slot < n_moe) lbias[(size_t)ly.moe_slot] = ly.router_bias;
+            }
+            int n_ov_layers = 0;
+            for (int ms = 0; ms < n_moe; ++ms) {
+                const auto& x0 = pack.experts[(size_t)ms * NEXP];
+                if (!ncx::sm120::supports_iq_code(x0.c1) || !ncx::sm120::supports_iq_code(x0.c2)) continue;
+                bool uniform = true;
+                for (int e = 1; e < NEXP; ++e) {
+                    const auto& xe = pack.experts[(size_t)ms * NEXP + (size_t)e];
+                    if (xe.c1 != x0.c1 || xe.c2 != x0.c2 || xe.w2off != x0.w2off) { uniform = false; break; }
+                }
+                if (!uniform) continue;
+                lc1[(size_t)ms] = x0.c1;
+                lc2[(size_t)ms] = x0.c2;
+                lw2[(size_t)ms] = x0.w2off;
+                ++n_ov_layers;
+            }
+            size_t n_unpinned_miss = 0, n_vram = 0, n_ov_tot = 0;
+            std::vector<const uint8_t*> res_ptrs(total_experts, nullptr);
+            std::vector<const uint8_t*> host_ptrs(total_experts, nullptr);
+            for (size_t g = 0; g < total_experts && n_ov_layers > 0; ++g) {
+                const int ms = (int)(g / NEXP);
+                if (lc1[(size_t)ms] < 0) continue;
+                ++n_ov_tot;
+                const int r = tier.res[g];
+                if (r >= 0 && r < tier.nhot_active) {
+                    res_ptrs[g] = tier.d_pool + tier.slot_off[(size_t)r];
+                    ++n_vram;
+                }
+                if (tier.pin_off[g] >= 0) {
+                    host_ptrs[g] = tier.h_pin + tier.pin_off[g];
+                } else if (res_ptrs[g] == nullptr) {
+                    ++n_unpinned_miss;
+                }
+            }
+            if (n_ov_layers > 0 && n_unpinned_miss == 0) {
+                const double miss_frac = 1.0 - (double)n_vram / (double)std::max<size_t>(1, n_ov_tot);
+                const double exp_misses = std::max(0.25, miss_frac * (double)TOPK);
+                if (ncx::sm120::overlap_init(n_moe, lc1.data(), lc2.data(), lw2.data(),
+                                             res_ptrs.data(), host_ptrs.data(), lbias.data(),
+                                             tier.h_pin, (size_t)tier.pin_bytes, exp_misses, st)) {
+                    sm120_overlap_on = true;
+                    sm120_overlap_dirty = false;
+                }
+            } else if (ov_env && std::atoi(ov_env) != 0) {
+                std::fprintf(stderr, "[ncx-sm120] Task 15 OverlappedMoe skipped (ov_layers=%d/%d, unpinned_misses=%zu)\n",
+                             n_ov_layers, n_moe, n_unpinned_miss);
+            }
+        }
+    }
+#endif
     std::fprintf(stderr, "[ncx] experts: POOL %d exact-size hot slots + %d scratch x %.2f MiB (%.2f GiB VRAM%s), pinned RAM %.2f GiB, pageable RAM %.2f GiB, seeded %d hot experts in %.1fs\n", tier.nhot, tier.nscratch,
                  tier.slot_bytes / 1048576.0, pool_bytes / 1073741824.0, pool_elastic ? ", elastic VMM" : "", tier.pin_bytes / 1073741824.0, tier.pageable_bytes / 1073741824.0, std::min(hot_slots, (int)order.size()),
                  now_s() - t0);
@@ -3393,31 +4236,113 @@ void Engine::restore_hot_pool_after_kv() {
 
 bool Engine::ensure_kv_for(int tokens) {
     if (!kv_elastic) return true;
-    const size_t need_kv = kv_arena.bytes_needed((size_t)tokens);
+    // Small margin covers split-KV / indexer tile alignment past the last valid position without overshooting max_ctx.
+    const size_t eff_tokens = (size_t)std::min(max_ctx, tokens + 256);
+    const size_t need_kv = kv_arena.bytes_needed(eff_tokens);
     if (need_kv > 0) {
+#if defined(STRATA_USE_HIP)
+        const size_t margin = 256ull << 20;  // AMDKFD VMM page-table + BO headroom
+#else
         const size_t margin = 128ull << 20;
+#endif
+        const bool force_borrow = std::getenv("NCX_KV_GROW_FORCE_BORROW") != nullptr &&
+                                  std::atoi(std::getenv("NCX_KV_GROW_FORCE_BORROW")) != 0;
         size_t fb = 0, tb = 0;
         ncx_mem_info(&fb, &tb);
         if (fb < need_kv + margin && r4_extra_active) {
             evict_r4_extra();
             ncx_mem_info(&fb, &tb);
         }
-        if (fb < need_kv + margin && pool_elastic && !pp_on) {
-            shrink_hot_pool_for_kv(need_kv + margin - fb);
+#if defined(STRATA_USE_HIP)
+        if (fb < need_kv + margin && hip_colw2_on) {
+            evict_hip_colw2();
+            ncx_mem_info(&fb, &tb);
         }
-        if (!kv_arena.ensure((size_t)tokens)) {
-            if (r4_extra_active) {
-                evict_r4_extra();
-                if (kv_arena.ensure((size_t)tokens)) goto kv_ok_done;
+#endif
+        const int old_nhot = tier.nhot_active;
+        const size_t gran = pool_elastic ? pool_arena.granule() : 0;
+        const size_t scratch_end = (size_t)tier.nscratch * tier.slot_bytes;
+        const size_t before_borrowed = kv_arena.borrowed_chunks();
+        // When PoolArena uses uniform coarse chunks (e.g. HIP 64 MiB BOs) and cannot hand off 2 MiB handles directly,
+        // proactively trim tail chunks before kv_arena.ensure_with() so hipMemCreate/cuMemCreate never hits mid-loop OOM.
+        if (pool_elastic && !pp_on && !pool_arena.can_take_chunk(scratch_end) && fb < need_kv + margin) {
+            const size_t deficit = (need_kv + margin) - fb + pool_arena.chunk_size();
+            shrink_hot_pool_for_kv(deficit);
+            ncx_mem_info(&fb, &tb);
+        }
+        bool streams_synced = false;
+        size_t fb_rem = fb;
+        auto take_from_pool = [&]() -> ncx::KvArena::Handle {
+            if (!pool_elastic || pp_on || gran == 0) return ncx::KvArena::Handle{};
+            if (!force_borrow && fb_rem >= gran + margin) {
+                fb_rem -= gran;
+                return ncx::KvArena::Handle{};
             }
-            if (pool_elastic && !pp_on) {
-                shrink_hot_pool_for_kv(need_kv + (256ull << 20));
-                if (!kv_arena.ensure((size_t)tokens)) return false;
-            } else {
-                return false;
+            if (!pool_arena.can_take_chunk(scratch_end)) return ncx::KvArena::Handle{};
+            const size_t cur_mapped = pool_arena.mapped_bytes();
+            if (cur_mapped < scratch_end + gran) return ncx::KvArena::Handle{};
+            if (!streams_synced) {
+                CK(cudaStreamSynchronize(st));
+                if (st2) CK(cudaStreamSynchronize(st2));
+                if (st3) CK(cudaStreamSynchronize(st3));
+                if (stc) CK(cudaStreamSynchronize(stc));
+                std::fill(promo_pending.begin(), promo_pending.end(), 0);
+                streams_synced = true;
+            }
+            const size_t new_mapped = cur_mapped - gran;
+            // Evict any tail hot slots whose byte span extends into the chunk about to transfer.
+            int nh = tier.nhot_active;
+            while (nh > 0 && tier.slot_off[(size_t)nh - 1] + tier.slot_cap[(size_t)nh - 1] > new_mapped) {
+                --nh;
+                const int g = tier.slot_g[(size_t)nh];
+                if (g >= 0) {
+                    tier.res[(size_t)g] = -1;
+                    tier.slot_g[(size_t)nh] = -1;
+                    tier.last[(size_t)nh] = 0;
+                    tab_dirty[(size_t)(g / NEXP)] = 1;
+                }
+            }
+            tier.nhot_active = nh;
+            return pool_arena.take_chunk(scratch_end);
+        };
+
+        bool ok = kv_arena.ensure_with(eff_tokens, take_from_pool);
+        if (!ok && r4_extra_active) {
+            evict_r4_extra();
+            ok = kv_arena.ensure_with(eff_tokens, take_from_pool);
+        }
+        if (!ok && pool_elastic && !pp_on) {
+            // If fine tail chunks were exhausted or free VRAM dropped mid-ensure, force-borrow remaining chunks or trim coarse tail.
+            fb_rem = 0;
+            if (pool_arena.can_take_chunk(scratch_end)) {
+                ok = kv_arena.ensure_with(eff_tokens, take_from_pool);
+            }
+            if (!ok) {
+                const size_t rem_need = kv_arena.bytes_needed(eff_tokens);
+                shrink_hot_pool_for_kv(rem_need + (256ull << 20) + pool_arena.chunk_size());
+                ok = kv_arena.ensure(eff_tokens);
+            }
+            if (!ok) {
+                const size_t rem_need = kv_arena.bytes_needed(eff_tokens);
+                shrink_hot_pool_for_kv(rem_need + (512ull << 20) + pool_arena.chunk_size());
+                ok = kv_arena.ensure(eff_tokens);
             }
         }
-    kv_ok_done:;
+        const size_t borrowed_now = kv_arena.borrowed_chunks() - before_borrowed;
+        if (borrowed_now > 0 || tier.nhot_active != old_nhot) {
+            vlru.rebuild(tier.nhot_active, tier.slot_cap, tier.slot_g, tier.last);
+            if (d_tab_all) {
+                for (size_t sl = 0; sl < tab_dirty.size(); ++sl)
+                    if (tab_dirty[sl]) tab_flush((int)sl);
+                CK(cudaStreamSynchronize(st));
+            }
+            if (sm120_overlap_on) refresh_sm120_overlap_tables();
+            if (borrowed_now > 0) {
+                std::fprintf(stderr, "[kv] elastic pool borrow: %zu chunks (%.1f MiB), hot slots %d -> %d (zero driver churn)\n",
+                             borrowed_now, (double)(borrowed_now * gran) / 1048576.0, old_nhot, tier.nhot_active);
+            }
+        }
+        if (!ok) return false;
     }
     const size_t m = kv_arena.mapped_bytes();
     if (m >= kv_logged + (128ull << 20) || (kv_logged == 0 && m > 0)) {
@@ -3486,6 +4411,33 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
     const size_t per_tok_lm = (size_t)R * H * 4 + (size_t)LAT * 2 + (size_t)LAT * 8 + (size_t)TOPK * 4 + (size_t)TOPK * 4;
     const size_t zacc_s1_need = (size_t)T * LAT * 8 + 256;
 
+    // When --kv-resident streamed host KV is active and prefill exceeds res_cells, reserve a reusable 1-layer VRAM
+    // mirror (K + V + idx_k, or idx_k alone if very tight) inside the prefill arena BEFORE sizing super_T so BOTH
+    // super-batch prefill AND single-chunk HIP/CUDA serve prefill run DSA indexer + MQA 100% from VRAM!
+    size_t kv_mir_need = 0;
+    int kv_mir_plan_cells = 0;
+    int kv_ik_plan_cells = 0;
+    if (kv_stream_on) {
+        const int target_cells = std::min(max_ctx, pos + n_tokens);
+        if (target_cells > kv_resident_cells) {
+            const size_t kv_rb = nc_kv_row_bytes(ATT_HD, kv_type);
+            const size_t k_b = ((size_t)target_cells * kv_rb + 255u) & ~size_t{255};
+            const size_t ik_b = ((size_t)target_cells * (size_t)IDX_HD * 2u + 255u) & ~size_t{255};
+            const size_t full_1l = 2u * k_b + ik_b + 768u;
+            const size_t min_base = row_need + extra + ((allow_super && lm_env) ? (tab_need + zacc_s1_need) : 0u);
+            const size_t max_tot = (size_t)(frac * (double)hot_span);
+            const size_t mir_cap = (size_t)(0.25 * (double)hot_span);
+            if (full_1l <= mir_cap && min_base + full_1l <= max_tot) {
+                kv_mir_need = full_1l;
+                kv_mir_plan_cells = target_cells;
+                kv_ik_plan_cells = target_cells;
+            } else if (ik_b + 256u <= mir_cap && min_base + ik_b + 256u <= max_tot) {
+                kv_mir_need = ik_b + 256u;
+                kv_ik_plan_cells = target_cells;
+            }
+        }
+    }
+
     int super_T = T;
     if (allow_super && lm_env && n_tokens > T) {
         const double hot_gib = (double)hot_span / 1073741824.0;
@@ -3497,13 +4449,13 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
         int cand = std::min(n_tokens, default_cap);
         while (cand > T) {
             const size_t lm_bytes = (size_t)cand * per_tok_lm + 4096;
-            if (row_need + extra + tab_need + lm_bytes <= max_borrow) { super_T = cand; break; }
+            if (row_need + extra + tab_need + kv_mir_need + lm_bytes <= max_borrow) { super_T = cand; break; }
             cand = std::max(T, ((cand / T) - 1) * T);
         }
     }
     const bool use_multi = (super_T > T);
     const size_t lm_need = use_multi ? ((size_t)super_T * per_tok_lm + 4096) : (allow_super && lm_env ? zacc_s1_need : 0);
-    const size_t need = row_need + extra + (allow_super && lm_env ? tab_need : 0) + lm_need;
+    const size_t need = row_need + extra + (allow_super && lm_env ? tab_need : 0) + lm_need + kv_mir_need;
 
     int k = tier.nhot_active - 1;
     while (k > 0 && hot_end - ((tier.slot_off[(size_t)k] + 255) & ~(size_t)255) < need) --k;
@@ -3549,11 +4501,33 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
     pp_layer_gn.assign(n_moe, 0);
     d_pp_res_tab = nullptr;
     d_pp_stg_tabs = nullptr;
+    d_pp_r4_stg = nullptr;
+    d_pp_r4_tabs = nullptr;
+    pp_r4_cap_slots = 0;
+    d_pp_kv_k = nullptr;
+    d_pp_kv_v = nullptr;
+    d_pp_kv_ik = nullptr;
+    pp_kv_mirror_cells = 0;
+    pp_kv_ik_cells = 0;
+    dsa_mir_kc = nullptr;
+    dsa_mir_vc = nullptr;
+    dsa_mir_ikc = nullptr;
     d_lm_streams = nullptr;
     d_lm_latent = nullptr;
     d_lm_zacc = nullptr;
     d_lm_ids = nullptr;
     d_lm_wts = nullptr;
+    if (kv_mir_plan_cells > 0) {
+        const size_t kv_rb = nc_kv_row_bytes(ATT_HD, kv_type);
+        d_pp_kv_k = dalloc<uint8_t>((size_t)kv_mir_plan_cells * kv_rb);
+        d_pp_kv_v = dalloc<uint8_t>((size_t)kv_mir_plan_cells * kv_rb);
+        d_pp_kv_ik = dalloc<bf16>((size_t)kv_ik_plan_cells * IDX_HD);
+        pp_kv_mirror_cells = kv_mir_plan_cells;
+        pp_kv_ik_cells = kv_ik_plan_cells;
+    } else if (kv_ik_plan_cells > 0) {
+        d_pp_kv_ik = dalloc<bf16>((size_t)kv_ik_plan_cells * IDX_HD);
+        pp_kv_ik_cells = kv_ik_plan_cells;
+    }
     if (allow_super && lm_env) {
         // Allocate static ExpDesc tables + layer-major buffers inside the same borrowed arena
         d_pp_res_tab = dalloc<ncx::ExpDesc>(n_moe * NEXP);
@@ -3623,6 +4597,54 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
                 }
             }
             CK(cudaMemcpy(d_pp_stg_tabs, h_stg.data(), h_stg.size() * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice));
+#if !defined(STRATA_USE_HIP)
+            // P19: unpack each staged raw IQ expert ONCE to R4 per super-batch round when S >= 2 and spare arena slack fits!
+            static const int r4_pp_env = std::getenv("NCX_PP_UNPACK_R4") ? std::atoi(std::getenv("NCX_PP_UNPACK_R4")) : 1;
+            if (r4_pp_env != 0 && pack.is_gguf && use_multi && n_stg > 0) {
+                constexpr size_t R4_MAT_B = (size_t)(IDIM * LAT / 256) * 144u;
+                constexpr size_t R4_SLAB_B = 2u * R4_MAT_B;
+                size_t max_grp = 0;
+                bool any_raw_iq = false;
+                for (const auto& grp : pp_stg_groups) {
+                    if (grp.gs.size() > max_grp) max_grp = grp.gs.size();
+                    if (!any_raw_iq) {
+                        for (int g : grp.gs) {
+                            const auto& dm = h_tab_meta[(size_t)g];
+                            if (ncx::r4_code_for(dm.c1) || ncx::r4_code_for(dm.c2)) { any_raw_iq = true; break; }
+                        }
+                    }
+                }
+                const size_t r4_stg_bytes = max_grp * R4_SLAB_B;
+                const size_t r4_tab_bytes = n_stg * NEXP * sizeof(ncx::ExpDesc);
+                const size_t spare = (arena_cap > arena_used + 512u) ? (arena_cap - arena_used - 512u) : 0u;
+                if (any_raw_iq && max_grp > 0 && r4_stg_bytes + r4_tab_bytes <= spare) {
+                    d_pp_r4_stg = dalloc<uint8_t>(r4_stg_bytes);
+                    d_pp_r4_tabs = dalloc<ncx::ExpDesc>(n_stg * NEXP);
+                    pp_r4_cap_slots = max_grp;
+                    std::vector<ncx::ExpDesc> h_r4(n_stg * NEXP, ncx::ExpDesc{nullptr, 0, 0, 0, 0});
+                    for (size_t gi = 0; gi < n_stg; ++gi) {
+                        const PPStgGroup& grp = pp_stg_groups[gi];
+                        for (size_t j = 0; j < grp.gs.size(); ++j) {
+                            const int g = grp.gs[j];
+                            const int e = g % NEXP;
+                            ncx::ExpDesc d = h_tab_meta[(size_t)g];
+                            const uint8_t rc1 = ncx::r4_code_for(d.c1);
+                            const uint8_t rc2 = ncx::r4_code_for(d.c2);
+                            if (rc1 || rc2) {
+                                d.base = d_pp_r4_stg + j * R4_SLAB_B;
+                                d.w2off = (uint32_t)R4_MAT_B;
+                                if (rc1) d.c1 = rc1;
+                                if (rc2) d.c2 = rc2;
+                            } else {
+                                d.base = tier.d_pool + tier.slot_off[(size_t)grp.slots[j]];
+                            }
+                            h_r4[gi * NEXP + (size_t)e] = d;
+                        }
+                    }
+                    CK(cudaMemcpy(d_pp_r4_tabs, h_r4.data(), h_r4.size() * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice));
+                }
+            }
+#endif
         }
     }
     dmode = 0;
@@ -3643,6 +4665,12 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
                  100.0 * (double)(hot_end - start) / (double)std::max<size_t>(1, hot_span), n_stg, 1e3 * (now_s() - t0));
     std::fprintf(stderr, "[pp-pool] + %d staging slots (%.2f GiB), scratch region now %d slots (%d/half)\n",
                  std::max(0, stage_n), (double)extra / 1073741824.0, tier.nscratch, pf_half);
+    if (pp_kv_mirror_cells > 0 || pp_kv_ik_cells > 0) {
+        std::fprintf(stderr, "[pp-pool] + 1-layer streamed-KV VRAM mirror (%s, %d cells, %.1f MiB)\n",
+                     pp_kv_mirror_cells > 0 ? "K+V+idx" : "idx-only",
+                     pp_kv_mirror_cells > 0 ? pp_kv_mirror_cells : pp_kv_ik_cells,
+                     kv_mir_need / 1048576.0);
+    }
     return T;
 }
 
@@ -3659,6 +4687,17 @@ void Engine::pp_end() {
     d_arena = nullptr;
     d_pp_res_tab = nullptr;
     d_pp_stg_tabs = nullptr;
+    d_pp_r4_stg = nullptr;
+    d_pp_r4_tabs = nullptr;
+    pp_r4_cap_slots = 0;
+    d_pp_kv_k = nullptr;
+    d_pp_kv_v = nullptr;
+    d_pp_kv_ik = nullptr;
+    pp_kv_mirror_cells = 0;
+    pp_kv_ik_cells = 0;
+    dsa_mir_kc = nullptr;
+    dsa_mir_vc = nullptr;
+    dsa_mir_ikc = nullptr;
     d_lm_streams = nullptr;
     d_lm_latent = nullptr;
     d_lm_zacc = nullptr;
@@ -3714,6 +4753,7 @@ void Engine::pp_end() {
                  pf_gib, pf_s, pf_s > 0 ? pf_gib / pf_s : 0.0, pf_s > 0 ? pf_gib * 1.073741824 / pf_s : 0.0, (long)tier.misses - pp_miss0);
     pp_ev.clear();
     vlru.rebuild(tier.nhot_active, tier.slot_cap, tier.slot_g, tier.last);
+    if (sm120_overlap_on) sm120_overlap_dirty = true;
 }
 
 bool Engine::ensure_stage() {
@@ -3869,6 +4909,7 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
     if (kv_elastic) {
         if (!ensure_kv_for(pos + M_tot)) { std::fprintf(stderr, "elastic KV: out of memory growing to %d tokens\n", pos + M_tot); std::exit(5); }
     }
+    if (kv_stream_on) ensure_kv_host_for(pos + M_tot);
     kv_ensure(pos + M_tot);
 
     // Map chunk index -> ckpt_blobs index for borders that request GDP checkpoint capture inside the layer loop.
@@ -3928,6 +4969,45 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
         CK(cudaMemcpyAsync(b + (size_t)(DQ + DK) * 6, l.gdp.v_conv, (size_t)DV * 6, cudaMemcpyDeviceToHost, st));
         CK(cudaMemcpyAsync(b + (size_t)(DQ + DK + DV) * 6, l.gdp.ssm, (size_t)GDP_HEADS * GDP_V * GDP_QK * 4, cudaMemcpyDeviceToHost, st));
     };
+    auto begin_dsa_mirror = [&](Layer& ly) -> bool {
+        dsa_mir_kc = nullptr;
+        dsa_mir_vc = nullptr;
+        dsa_mir_ikc = nullptr;
+        if (ly.mixer != 2 || !kv_stream_on || !ly.dsa.kv_stream.h_kc) return false;
+        const int end_cells = pos + M_tot;
+        if (!ly.dsa.kv_stream.hot_cache_engaged && end_cells <= ly.dsa.kv_stream.res_cells) return false;
+        const bool use_kv = (d_pp_kv_k != nullptr && d_pp_kv_v != nullptr && end_cells <= pp_kv_mirror_cells);
+        const bool use_ik = (d_pp_kv_ik != nullptr && end_cells <= pp_kv_ik_cells);
+        if (!use_kv && !use_ik) return false;
+        if (pos > 0) {
+            ly.dsa.kv_stream.copy_host_to_dev(0, pos, use_kv ? d_pp_kv_k : nullptr, use_kv ? d_pp_kv_v : nullptr,
+                                              use_ik ? d_pp_kv_ik : nullptr, st);
+        }
+        dsa_mir_kc = use_kv ? d_pp_kv_k : nullptr;
+        dsa_mir_vc = use_kv ? d_pp_kv_v : nullptr;
+        dsa_mir_ikc = use_ik ? d_pp_kv_ik : nullptr;
+        return true;
+    };
+    auto end_dsa_mirror = [&](Layer& ly) {
+        if (!dsa_mir_kc && !dsa_mir_ikc) return;
+        const size_t kv_rb = ly.dsa.kv_stream.kv_rb;
+        const uint8_t* src_k = dsa_mir_kc ? (static_cast<const uint8_t*>(dsa_mir_kc) + (size_t)pos * kv_rb) : nullptr;
+        const uint8_t* src_v = dsa_mir_vc ? (static_cast<const uint8_t*>(dsa_mir_vc) + (size_t)pos * kv_rb) : nullptr;
+        const uint8_t* src_ik = dsa_mir_ikc ? (reinterpret_cast<const uint8_t*>(dsa_mir_ikc) + (size_t)pos * 256u) : nullptr;
+        ly.dsa.kv_stream.copy_dev_to_host(pos, M_tot, src_k, src_v, src_ik, st);
+        if (!ly.dsa.kv_stream.hot_cache_engaged && pos < ly.dsa.kv_stream.res_cells) {
+            const int rT = std::min(M_tot, ly.dsa.kv_stream.res_cells - pos);
+            const size_t off_k = (size_t)pos * kv_rb;
+            const size_t off_ik = (size_t)pos * 256u;
+            if (src_k) CK(cudaMemcpyAsync(static_cast<uint8_t*>(ly.dsa.kv_stream.d_res_kc) + off_k, src_k, (size_t)rT * kv_rb, cudaMemcpyDeviceToDevice, st));
+            if (src_v) CK(cudaMemcpyAsync(static_cast<uint8_t*>(ly.dsa.kv_stream.d_res_vc) + off_k, src_v, (size_t)rT * kv_rb, cudaMemcpyDeviceToDevice, st));
+            if (src_ik) CK(cudaMemcpyAsync(static_cast<uint8_t*>(ly.dsa.kv_stream.d_res_ikc) + off_ik, src_ik, (size_t)rT * 256u, cudaMemcpyDeviceToDevice, st));
+            ly.dsa.kv_stream.prefix_written = std::min(ly.dsa.kv_stream.res_cells, std::max(ly.dsa.kv_stream.prefix_written, pos + M_tot));
+        }
+        dsa_mir_kc = nullptr;
+        dsa_mir_vc = nullptr;
+        dsa_mir_ikc = nullptr;
+    };
     for (int li = 0; li < nl; ++li) {
         if (layer_cb && li >= 2) {
             CK(cudaEventSynchronize(ev_super_ly[(li - 2) & 1]));
@@ -3935,12 +5015,15 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
                 CK(cudaStreamSynchronize(st));
                 CK(cudaStreamSynchronize(stc));
                 d_streams = saved_streams;
+                dsa_mir_kc = dsa_mir_vc = nullptr;
+                dsa_mir_ikc = nullptr;
                 if (n_stg > 0) pp_super_had_prev = true;
                 return false;
             }
         }
         Layer& l = L[(size_t)li];
         if (l.ffn != 2) {
+            const bool did_mir = begin_dsa_mirror(l);
             for (int c = 0; c < S; ++c) {
                 const int off = chunks[(size_t)c].off;
                 const int Tc = chunks[(size_t)c].len;
@@ -3962,11 +5045,13 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
                     qlin_write(l.d_w2, d_dense_inter, Tc, false, l.f_write, l.f_ret, d_ffn_out, nullptr);
                 }
             }
+            if (did_mir) end_dsa_mirror(l);
             if (l.mixer == 1) ++gdp_idx;
             if (layer_cb) CK(cudaEventRecord(ev_super_ly[li & 1], st));
             continue;
         }
         // MoE layer: B1 = router + down + mixer for all S chunks in exact sequential order
+        const bool did_mir = begin_dsa_mirror(l);
         for (int c = 0; c < S; ++c) {
             const int off = chunks[(size_t)c].off;
             const int Tc = chunks[(size_t)c].len;
@@ -3986,6 +5071,7 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
                 qlin_write(l.mixer == 1 ? l.gdp.wo : l.dsa.wo, (bf16*)(l.mixer == 1 ? d_gdp_onorm : d_dsa_o), Tc, false, l.a_write, l.a_ret, d_mixer, nullptr);
             }
         }
+        if (did_mir) end_dsa_mirror(l);
         if (l.mixer == 1) ++gdp_idx;
         pmark("super_mix");
         // B2 = routed experts: resident first, then each off-card staging group ONCE across all S chunks!
@@ -4013,11 +5099,32 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
         const int gn = pp_layer_gn[(size_t)l.moe_slot];
         size_t off_cnt = 0;
         for (int gi = g0; gi < g0 + gn; ++gi) {
-            off_cnt += pp_stg_groups[(size_t)gi].gs.size();
+            const PPStgGroup& grp = pp_stg_groups[(size_t)gi];
+            off_cnt += grp.gs.size();
             while (next_stg <= gi) issue_stg();
-            const int h = pp_stg_groups[(size_t)gi].half;
+            const int h = grp.half;
             CK(cudaStreamWaitEvent(st, ev_cp[h], 0));
             const ncx::ExpDesc* d_tab_g = d_pp_stg_tabs + (size_t)gi * NEXP;
+#if !defined(STRATA_USE_HIP)
+            if (d_pp_r4_stg && d_pp_r4_tabs && S >= 2 && grp.gs.size() <= pp_r4_cap_slots) {
+                constexpr size_t R4_MAT_B = (size_t)(IDIM * LAT / 256) * 144u;
+                constexpr size_t R4_SLAB_B = 2u * R4_MAT_B;
+                for (size_t j = 0; j < grp.gs.size(); ++j) {
+                    const int g = grp.gs[j];
+                    const ncx::ExpDesc& dm = h_tab_meta[(size_t)g];
+                    const uint8_t rc1 = ncx::r4_code_for(dm.c1);
+                    const uint8_t rc2 = ncx::r4_code_for(dm.c2);
+                    if (!rc1 && !rc2) continue;
+                    const uint8_t* src = tier.d_pool + tier.slot_off[(size_t)grp.slots[j]];
+                    uint8_t* dst = d_pp_r4_stg + j * R4_SLAB_B;
+                    if (rc1) ncx::launch_repack_iq_to_r4(dm.c1, src, dst, (int64_t)(IDIM * LAT / 256), st);
+                    else CK(cudaMemcpyAsync(dst, src, dm.w2off, cudaMemcpyDeviceToDevice, st));
+                    if (rc2) ncx::launch_repack_iq_to_r4(dm.c2, src + dm.w2off, dst + R4_MAT_B, (int64_t)(IDIM * LAT / 256), st);
+                    else CK(cudaMemcpyAsync(dst + R4_MAT_B, src + dm.w2off, pack.experts[(size_t)g].bytes - dm.w2off, cudaMemcpyDeviceToDevice, st));
+                }
+                d_tab_g = d_pp_r4_tabs + (size_t)gi * NEXP;
+            }
+#endif
             for (int c = 0; c < S; ++c) {
                 const int off = chunks[(size_t)c].off;
                 const int Tc = chunks[(size_t)c].len;
@@ -4071,6 +5178,7 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
 
 void Engine::prefill_prompt(const int* ids, int n_tokens, int tmax, bool want_last_logits) {
     tmax = ncx::clamp_prefill_tmax(tmax, Tmax);
+    if (kv_stream_on) ensure_kv_host_for(pos + n_tokens);
     const int ppc = pp_begin(n_tokens, tmax, /*allow_super=*/true);
     if (pp_on && pp_lm_on) {
         const int step_cap = std::max(pp_T, pp_super_T);
@@ -4414,7 +5522,7 @@ void Engine::pool_group(const std::vector<int>& experts, const std::vector<std::
 #if defined(STRATA_USE_HIP)
     if (pack.is_gguf) {
         const auto& dm = h_tab_meta[(size_t)base_g];
-        ncx::set_gguf_iq_layer_codes(dm.c1, dm.c2);
+        ncx::set_gguf_iq_layer_codes(dm.c1, dm.c2, hip_colw2_layer_ptrs(base_g / NEXP));
     }
 #endif
     ncx::set_expert_rows(T);
@@ -4477,7 +5585,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
 #if defined(STRATA_USE_HIP)
             if (pack.is_gguf) {
                 const auto& dm = h_tab_meta[(size_t)l.moe_slot * NEXP];
-                ncx::set_gguf_iq_layer_codes(dm.c1, dm.c2);
+                ncx::set_gguf_iq_layer_codes(dm.c1, dm.c2, hip_colw2_layer_ptrs(l.moe_slot));
             }
 #endif
             ncx::set_expert_rows(T);
@@ -4494,6 +5602,34 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
     }
     const double ht_b = prof ? now_s() : 0;
     const int base_g = l.moe_slot * NEXP;
+    // P16 fast path: on phase 5 (spec_tail), if every routed expert is already resident in VRAM and pp.early already ran them,
+    // return immediately without scanning/rebuilding by_e or touching missing/cpu_list!
+    if (phase == 5 && pp.early && !peer) {
+        bool any_miss = false;
+        for (int p = 0; p < P; ++p) {
+            if (tier.res[(size_t)(base_g + h_ids[p])] < 0) { any_miss = true; break; }
+        }
+        if (!any_miss) {
+            if (decode_like && (pool_heat || async_promo)) {
+                if (l.moe_slot == 0) {
+                    heat_rows += T;
+                    if (heat_rows >= 64) { for (float& h : tier.heat) h *= 0.75f; heat_rows = 0; }
+                }
+                for (int p = 0; p < P; ++p) {
+                    const int g = base_g + h_ids[p];
+                    tier.heat[(size_t)g] += 1.0f;
+                    const int rs = tier.res[(size_t)g];
+                    tier.last[(size_t)rs] = tier.clock++;
+                    vlru.touch(rs, g);
+                    ++tier.hits;
+                }
+            } else {
+                tier.hits += (size_t)P;
+            }
+            pp.redo = false;
+            return;
+        }
+    }
     // pairs per expert
     std::vector<std::vector<int>>& by_e = pp.by_e;  // persistent: only the experts touched by the previous layer are cleared
     if (by_e.empty()) by_e.resize(NEXP);
@@ -4659,6 +5795,12 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         // while CPU-computed misses run in parallel and hot CPU misses promote asynchronously in the background on stc.
         std::vector<char> protect((size_t)tier.nslots, 0);
         for (int e : resident) protect[(size_t)tier.res[(size_t)(base_g + e)]] = 1;
+        if (sm120_overlap_on) {
+            for (int ps = 0; ps < tier.nhot_active; ++ps) {
+                const int pg = tier.slot_g[(size_t)ps];
+                if (pg >= 0 && ncx::sm120::overlap_supports_layer(pg / NEXP)) protect[(size_t)ps] = 1;
+            }
+        }
         pp.grp.clear();
         pp.tmp_scratch.clear();
         for (size_t mi = 0; mi < missing.size(); ) {
@@ -4777,6 +5919,12 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         // mixer) and the miss kernels wait for them by event. The slots of this layer's resident experts are protected (their kernels read them concurrently).
         const bool cc = hot && pp.early && miss_stc;
         if (cc) for (int e : resident) protect[(size_t)tier.res[(size_t)(base_g + e)]] = 1;
+        if (hot && sm120_overlap_on) {
+            for (int ps = 0; ps < tier.nhot_active; ++ps) {
+                const int pg = tier.slot_g[(size_t)ps];
+                if (pg >= 0 && ncx::sm120::overlap_supports_layer(pg / NEXP)) protect[(size_t)ps] = 1;
+            }
+        }
         const int cap = hot ? tier.nhot_active : tier.nscratch;
         while (i < missing.size() && (int)grp.size() < cap) {
             const int e = missing[i++];
@@ -4891,20 +6039,66 @@ void Engine::reset() {
             CK(cudaMemsetAsync(l.gdp.k_conv, 0, (size_t)DK * 3 * 2, st));
             CK(cudaMemsetAsync(l.gdp.v_conv, 0, (size_t)DV * 3 * 2, st));
             CK(cudaMemsetAsync(l.gdp.ssm, 0, (size_t)GDP_HEADS * GDP_V * GDP_QK * 4, st));
+        } else if (l.mixer == 2 && kv_stream_on && l.dsa.kv_stream.h_kc) {
+            l.dsa.kv_stream.reset_hot_cache(st);
         }
     }
     CK(cudaStreamSynchronize(st));
+    if (st2) CK(cudaStreamSynchronize(st2));
+    if (st3) CK(cudaStreamSynchronize(st3));
+    if (kv_stream_on) {
+        release_tmp_kv_mirror();
+        size_t freed_host = 0, pinned_now = 0;
+        for (auto& l : L) {
+            if (l.mixer != 2 || !l.dsa.kv_stream.h_kc) continue;
+            freed_host += l.dsa.kv_stream.reset_host_tail();
+            pinned_now += l.dsa.kv_stream.pinned_host_bytes();
+        }
+        kv_stream_host_bytes = pinned_now;
+        if (freed_host > 0) {
+            std::fprintf(stderr, "[kv] reset: unpinned %.2f MiB lazy host KV tail (pinned now %.2f MiB)\n",
+                         freed_host / 1048576.0, pinned_now / 1048576.0);
+        }
+    }
     kv_trim();
     if (kv_elastic) {  // the context is empty again: give the KV memory back and restore any trimmed hot-pool chunks
         const size_t before = kv_arena.mapped_bytes();
-        kv_arena.shrink(0);
+        const size_t ret_before = kv_arena.returned_chunks();
+        if (pool_elastic && tier.nhot_active < tier.nhot && pool_arena.chunk_size() == pool_arena.granule()) {
+            kv_arena.shrink_with(0, [&](auto h) { return pool_arena.give_chunk(h); });
+        } else {
+            kv_arena.shrink(0);
+        }
+#if defined(STRATA_USE_HIP)
+        if (before > 0 && kv_arena.rotate_vas()) {
+            const bool use_planar = sm120_kv_planar && (kv_type == NcKvType::Q8_0 || kv_type == NcKvType::FP8);
+            size_t ridx = 0;
+            for (auto& ly : L) {
+                if (ly.mixer != 2) continue;
+                Dsa& d = ly.dsa;
+                d.kc = kv_arena.region_va(ridx++);
+                d.vc = kv_arena.region_va(ridx++);
+                if (use_planar) {
+                    d.ks = kv_arena.region_va(ridx++);
+                    d.vs = kv_arena.region_va(ridx++);
+                }
+                d.ikc = (bf16*)kv_arena.region_va(ridx++);
+                if (sm120_idx_on) d.ikc_f16 = kv_arena.region_va(ridx++);
+            }
+            // Invalidate any captured hipGraphs that may have baked old KV pointers.
+            for (auto& g : seg_graphs) (void)cudaGraphExecDestroy(g.second);
+            seg_graphs.clear();
+        }
+#endif
+        const size_t ret_now = kv_arena.returned_chunks() - ret_before;
         kv_logged = 0;
         restore_hot_pool_after_kv();
+        if (sm120_overlap_on) refresh_sm120_overlap_tables();
         if (before > 0) {
             size_t fb = 0, tb = 0;
             ncx_mem_info(&fb, &tb);
-            std::fprintf(stderr, "[kv] reset: unmapped %.3f GiB (mapped now %.3f GiB); device used %.2f GiB\n", before / 1073741824.0,
-                         kv_arena.mapped_bytes() / 1073741824.0, (tb - fb) / 1073741824.0);
+            std::fprintf(stderr, "[kv] reset: unmapped %.3f GiB (mapped now %.3f GiB, returned %zu chunks to pool); device used %.2f GiB\n",
+                         before / 1073741824.0, kv_arena.mapped_bytes() / 1073741824.0, ret_now, (tb - fb) / 1073741824.0);
         }
     }
 }
@@ -4914,8 +6108,9 @@ void Engine::run_gdp(Layer& l, int T, bool skip_wo) {
     pmark("g_pre");
     auto run_in = [&](bf16* dst) {
         if (g.split_in) {
-            static const bool gdp6_on = !std::getenv("NCX_HIP_GDP6") || std::atoi(std::getenv("NCX_HIP_GDP6")) != 0;
-            if (gdp6_on && T <= 8 && g.w_in_parts[0].is_iq() && g.w_in_parts[1].is_iq() && g.w_in_parts[2].is_iq() &&
+            static const bool gdp6_on = (!std::getenv("NCX_HIP_GDP6") || std::atoi(std::getenv("NCX_HIP_GDP6")) != 0) &&
+                                        (!std::getenv("NCX_HIP_IQ") || std::atoi(std::getenv("NCX_HIP_IQ")) != 0);
+            if (gdp6_on && !(sm120_iq_single_on && (T == 1 || T == 4 || T == 8)) && T <= 8 && g.w_in_parts[0].is_iq() && g.w_in_parts[1].is_iq() && g.w_in_parts[2].is_iq() &&
                 g.w_in_parts[3].is_iq() && g.w_in_parts[4].bf && g.w_in_parts[5].bf) {
                 const int codes[4] = {g.w_in_parts[0].code, g.w_in_parts[1].code, g.w_in_parts[2].code, g.w_in_parts[3].code};
                 const uint8_t* raws[4] = {g.w_in_parts[0].raw, g.w_in_parts[1].raw, g.w_in_parts[2].raw, g.w_in_parts[3].raw};
@@ -5033,57 +6228,268 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
     bf16_linear(d_normed, d.wk, d_dsa_k, T, ATT_HD, H);
     bf16_linear(d_normed, d.wv, d_dsa_v, T, ATT_HD, H);
     bf16_linear(d_normed, d.idx_wk, d_idx_k, T, IDX_HD, H);
-    nc_kv_cache_append(d_dsa_k, d_dsa_v, d.kc, d.vc, p0, T, ATT_HD, st, kv_type);
     nc_layernorm_bf16(d_idx_k, d.kn_w, d.kn_b, d_idx_kn, T, IDX_HD, DSA_EPS, st);
-    nc_idx_k_cache_append(d_idx_kn, d.ikc, p0, T, IDX_HD, st);
+    void* eff_kc = d.kc;
+    void* eff_vc = d.vc;
+    bf16* eff_ikc = d.ikc;
+    const bool use_planar = sm120_kv_planar && d.ks != nullptr && d.vs != nullptr;
+    if (use_planar) {
+        if (kv_type == NcKvType::FP8) {
+            ncx::sm120::kv_store_fp8_planar(d_dsa_k, d_dsa_v, (uint8_t*)d.kc, (float*)d.ks,
+                                            (uint8_t*)d.vc, (float*)d.vs, p0, T, st);
+        } else {
+            ncx::sm120::kv_store_q8_planar(d_dsa_k, d_dsa_v, (int8_t*)d.kc, d.ks,
+                                           (int8_t*)d.vc, d.vs, p0, T, st);
+        }
+        ++sm120_planar_kv_store_hits;
+        nc_idx_k_cache_append(d_idx_kn, d.ikc, p0, T, IDX_HD, st);
+        if (sm120_idx_on && d.ikc_f16) ncx::sm120::idx_append_fp16(d_idx_kn, d.ikc_f16, p0, T, st);
+    } else if (kv_stream_on && d.kv_stream.h_kc) {
+        // When T > 8 exceeds res_cells outside prefill_super_chunks (e.g., FULL mode or HIP/CUDA single-chunk prefill),
+        // stage this DSA layer into a 1-layer VRAM mirror (reusing pp_begin's borrowed d_pp_kv_* when available, else
+        // transient d_tmp_kv_*) so indexer + MQA run 100% in VRAM with zero zero-copy PCIe / cp.async.cg over host memory.
+        void* local_mir_kc = nullptr;
+        void* local_mir_vc = nullptr;
+        bf16* local_mir_ikc = nullptr;
+        if (T > 8 && (!dsa_mir_kc || !dsa_mir_ikc) && (d.kv_stream.hot_cache_engaged || p0 + T > d.kv_stream.res_cells)) {
+            const int end_cells = p0 + T;
+            const bool pp_kv_ok = (!dsa_mir_kc && d_pp_kv_k != nullptr && d_pp_kv_v != nullptr && end_cells <= pp_kv_mirror_cells);
+            const bool pp_ik_ok = (!dsa_mir_ikc && d_pp_kv_ik != nullptr && end_cells <= pp_kv_ik_cells);
+            if (!pp_kv_ok || !pp_ik_ok) {
+                ensure_tmp_kv_mirror(end_cells, d.kv_stream.kv_rb, !dsa_mir_kc && !pp_kv_ok, !dsa_mir_ikc && !pp_ik_ok);
+            }
+            void* mk = pp_kv_ok ? d_pp_kv_k : ((!dsa_mir_kc && d_tmp_kv_k != nullptr && d_tmp_kv_v != nullptr && end_cells <= tmp_kv_cells) ? d_tmp_kv_k : nullptr);
+            void* mv = pp_kv_ok ? d_pp_kv_v : (mk ? d_tmp_kv_v : nullptr);
+            bf16* mik = pp_ik_ok ? d_pp_kv_ik : ((!dsa_mir_ikc && d_tmp_kv_ik != nullptr && end_cells <= tmp_kv_ik_cells) ? d_tmp_kv_ik : nullptr);
+            if ((mk || mik) && p0 > 0) {
+                d.kv_stream.copy_host_to_dev(0, p0, mk, mv, mik, st);
+            }
+            if (mk && mv) { local_mir_kc = mk; local_mir_vc = mv; }
+            if (mik) { local_mir_ikc = mik; }
+        }
+        if (dsa_mir_kc && dsa_mir_vc) {
+            // Fast 1-layer VRAM mirror active in prefill_super_chunks: append directly to VRAM (flushed in one bulk D2H at layer end).
+            nc_kv_cache_append(d_dsa_k, d_dsa_v, dsa_mir_kc, dsa_mir_vc, p0, T, ATT_HD, st, kv_type);
+            eff_kc = dsa_mir_kc;
+            eff_vc = dsa_mir_vc;
+        } else if (local_mir_kc && local_mir_vc) {
+            nc_kv_cache_append(d_dsa_k, d_dsa_v, local_mir_kc, local_mir_vc, p0, T, ATT_HD, st, kv_type);
+            const size_t off_k = (size_t)p0 * d.kv_stream.kv_rb;
+            const uint8_t* sk = static_cast<const uint8_t*>(local_mir_kc) + off_k;
+            const uint8_t* sv = static_cast<const uint8_t*>(local_mir_vc) + off_k;
+            d.kv_stream.copy_dev_to_host(p0, T, sk, sv, nullptr, st);
+            if (!d.kv_stream.hot_cache_engaged && p0 < d.kv_stream.res_cells) {
+                const int rT = std::min(T, d.kv_stream.res_cells - p0);
+                const size_t rkb = (size_t)rT * d.kv_stream.kv_rb;
+                cudaMemcpyAsync(static_cast<uint8_t*>(d.kv_stream.d_res_kc) + off_k, sk, rkb, cudaMemcpyDeviceToDevice, st);
+                cudaMemcpyAsync(static_cast<uint8_t*>(d.kv_stream.d_res_vc) + off_k, sv, rkb, cudaMemcpyDeviceToDevice, st);
+            }
+            eff_kc = local_mir_kc;
+            eff_vc = local_mir_vc;
+        } else if (kv_host_dma && kv_stage.valid() && T > 1 && T <= kv_stage.cap_rows) {
+            // Fast VRAM staging append + stream-ordered bulk DMA unstage to pinned host RAM (kv_host_dma)
+            nc_kv_cache_append(d_dsa_k, d_dsa_v, kv_stage.d_kc, kv_stage.d_vc, 0, T, ATT_HD, st, kv_type);
+            d.kv_stream.copy_dev_to_host(p0, T, kv_stage.d_kc, kv_stage.d_vc, nullptr, st);
+            if (!d.kv_stream.hot_cache_engaged && p0 < d.kv_stream.res_cells) {
+                const int rT = std::min(T, d.kv_stream.res_cells - p0);
+                const size_t off_k = (size_t)p0 * kv_stage.kv_rb;
+                const size_t rkb = (size_t)rT * kv_stage.kv_rb;
+                cudaMemcpyAsync(static_cast<uint8_t*>(d.kv_stream.d_res_kc) + off_k, kv_stage.d_kc, rkb, cudaMemcpyDeviceToDevice, st);
+                cudaMemcpyAsync(static_cast<uint8_t*>(d.kv_stream.d_res_vc) + off_k, kv_stage.d_vc, rkb, cudaMemcpyDeviceToDevice, st);
+            }
+        } else if (T > 1 && !d.kv_stream.hot_cache_engaged && p0 + T <= d.kv_stream.res_cells) {
+            // Prefix-mode multi-token append: write once to VRAM resident cache and bulk-DMA to pinned host RAM
+            // instead of issuing redundant uncached zero-copy PCIe kernel stores (#12264).
+            nc_kv_cache_append(d_dsa_k, d_dsa_v, d.kv_stream.d_res_kc, d.kv_stream.d_res_vc, p0, T, ATT_HD, st, kv_type);
+            const size_t off_k = (size_t)p0 * d.kv_stream.kv_rb;
+            const uint8_t* sk = static_cast<const uint8_t*>(d.kv_stream.d_res_kc) + off_k;
+            const uint8_t* sv = static_cast<const uint8_t*>(d.kv_stream.d_res_vc) + off_k;
+            d.kv_stream.copy_dev_to_host(p0, T, sk, sv, nullptr, st);
+        } else {
+            nc_kv_cache_append(d_dsa_k, d_dsa_v, d.kc, d.vc, p0, T, ATT_HD, st, kv_type);
+            if (!d.kv_stream.hot_cache_engaged && p0 < d.kv_stream.res_cells) {
+                const int rT = std::min(T, d.kv_stream.res_cells - p0);
+                nc_kv_cache_append(d_dsa_k, d_dsa_v, d.kv_stream.d_res_kc, d.kv_stream.d_res_vc, p0, rT, ATT_HD, st, kv_type);
+            }
+        }
+        if (dsa_mir_ikc) {
+            nc_idx_k_cache_append(d_idx_kn, dsa_mir_ikc, p0, T, IDX_HD, st);
+            eff_ikc = dsa_mir_ikc;
+        } else if (local_mir_ikc) {
+            nc_idx_k_cache_append(d_idx_kn, local_mir_ikc, p0, T, IDX_HD, st);
+            const size_t off_ik = (size_t)p0 * 256u;
+            const uint8_t* sik = reinterpret_cast<const uint8_t*>(local_mir_ikc) + off_ik;
+            d.kv_stream.copy_dev_to_host(p0, T, nullptr, nullptr, sik, st);
+            if (!d.kv_stream.hot_cache_engaged && p0 < d.kv_stream.res_cells) {
+                const int rT = std::min(T, d.kv_stream.res_cells - p0);
+                cudaMemcpyAsync(static_cast<uint8_t*>(d.kv_stream.d_res_ikc) + off_ik, sik, (size_t)rT * 256u, cudaMemcpyDeviceToDevice, st);
+            }
+            eff_ikc = local_mir_ikc;
+        } else if (kv_host_dma && kv_stage.valid() && T > 1 && T <= kv_stage.cap_rows) {
+            nc_idx_k_cache_append(d_idx_kn, (bf16*)kv_stage.d_ikc, 0, T, IDX_HD, st);
+            d.kv_stream.copy_dev_to_host(p0, T, nullptr, nullptr, kv_stage.d_ikc, st);
+            if (!d.kv_stream.hot_cache_engaged && p0 < d.kv_stream.res_cells) {
+                const int rT = std::min(T, d.kv_stream.res_cells - p0);
+                const size_t off_ik = (size_t)p0 * 256u;
+                cudaMemcpyAsync(static_cast<uint8_t*>(d.kv_stream.d_res_ikc) + off_ik, kv_stage.d_ikc, (size_t)rT * 256u, cudaMemcpyDeviceToDevice, st);
+            }
+        } else if (T > 1 && !d.kv_stream.hot_cache_engaged && p0 + T <= d.kv_stream.res_cells) {
+            nc_idx_k_cache_append(d_idx_kn, (bf16*)d.kv_stream.d_res_ikc, p0, T, IDX_HD, st);
+            const size_t off_ik = (size_t)p0 * 256u;
+            const uint8_t* sik = static_cast<const uint8_t*>(d.kv_stream.d_res_ikc) + off_ik;
+            d.kv_stream.copy_dev_to_host(p0, T, nullptr, nullptr, sik, st);
+        } else {
+            nc_idx_k_cache_append(d_idx_kn, d.ikc, p0, T, IDX_HD, st);
+            if (!d.kv_stream.hot_cache_engaged && p0 < d.kv_stream.res_cells) {
+                const int rT = std::min(T, d.kv_stream.res_cells - p0);
+                nc_idx_k_cache_append(d_idx_kn, (bf16*)d.kv_stream.d_res_ikc, p0, rT, IDX_HD, st);
+            }
+        }
+        if (!dsa_mir_kc && !d.kv_stream.hot_cache_engaged && p0 < d.kv_stream.res_cells) {
+            d.kv_stream.prefix_written = std::min(d.kv_stream.res_cells, std::max(d.kv_stream.prefix_written, p0 + T));
+        }
+        // Serve short chats (<= kv_resident_cells) 100% out of VRAM resident cache with zero PCIe traffic!
+        if (!dsa_mir_kc && !local_mir_kc && !d.kv_stream.hot_cache_engaged && p0 + T <= d.kv_stream.res_cells) {
+            eff_kc = d.kv_stream.d_res_kc;
+            eff_vc = d.kv_stream.d_res_vc;
+        }
+        if (!dsa_mir_ikc && !local_mir_ikc && !d.kv_stream.hot_cache_engaged && p0 + T <= d.kv_stream.res_cells) {
+            eff_ikc = (bf16*)d.kv_stream.d_res_ikc;
+        }
+    } else {
+        nc_kv_cache_append(d_dsa_k, d_dsa_v, d.kc, d.vc, p0, T, ATT_HD, st, kv_type);
+        nc_idx_k_cache_append(d_idx_kn, d.ikc, p0, T, IDX_HD, st);
+        if (sm120_idx_on && d.ikc_f16) ncx::sm120::idx_append_fp16(d_idx_kn, d.ikc_f16, p0, T, st);
+    }
     const int32_t* sparse = nullptr;
     if (p0 + T > DSA_TOPK) {
         bf16_linear(d_normed, d.idx_wp, d_idx_w, T, IDX_HEADS, H);
         nc_layernorm_bf16(d_normed, d.qn_w, d.qn_b, d_idx_qin, T, H, DSA_EPS, st);
         bf16_linear(d_idx_qin, d.idx_wq_b, d_idx_q, T, IDX_HEADS * IDX_HD, H);
-        static const bool topk_fast = !std::getenv("NCX_TOPK_FAST") || std::atoi(std::getenv("NCX_TOPK_FAST")) != 0;
-        const bool det_topk = topk_fast || (p0 + T <= 8192);
-        const int base_tile = idx_tile();
-        int dyn_tile = base_tile;
-        if (idx_scores_elems > 0 && p0 + T > 0) {
-            const size_t fit = idx_scores_elems / (size_t)(p0 + T);
-            dyn_tile = std::max(base_tile, (int)std::min<size_t>((size_t)T, fit));
-            if (dyn_tile > base_tile && dyn_tile >= 32) dyn_tile = std::max(base_tile, dyn_tile & ~31);
-        }
-        static const bool idx_fast = !std::getenv("NCX_IDX_FAST") || std::atoi(std::getenv("NCX_IDX_FAST")) != 0;
-        const int smv = nc_device_sm_version(0);
-        for (int t0 = 0; t0 < T; t0 += dyn_tile) {
-            const int tc = std::min(dyn_tile, T - t0);
-            const bool did_fast_idx = det_topk && idx_fast &&
-                ncx::launch_dsa_indexer_scores_fast(d_idx_q + (size_t)t0 * IDX_HEADS * IDX_HD, d_idx_w + (size_t)t0 * IDX_HEADS,
-                                                    d.ikc, d_idx_scores, p0 + t0, tc, IDX_HEADS, IDX_HD, smv, st);
-            if (!did_fast_idx) {
-                nc_dsa_indexer_topk(d_idx_q + (size_t)t0 * IDX_HEADS * IDX_HD, d_idx_w + (size_t)t0 * IDX_HEADS, d.ikc, d_idx_scores,
-                                    d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, IDX_HEADS, IDX_HD, DSA_TOPK, st, d_idx_topk_scratch,
-                                    smv >= 80, det_topk);
+        const bool did_sm120_idx = sm120_idx_on && d.ikc_f16 != nullptr && (T == 1 || T == 4 || T == 8) &&
+                                   ncx::sm120::index_topk_fp16(d_idx_q, d_idx_w, d.ikc_f16, p0, T, DSA_TOPK, max_ctx, d_idx_topk, st);
+        if (!did_sm120_idx) {
+            static const bool topk_fast = !std::getenv("NCX_TOPK_FAST") || std::atoi(std::getenv("NCX_TOPK_FAST")) != 0;
+            const bool det_topk = topk_fast || (p0 + T <= 8192);
+            const int base_tile = idx_tile();
+            int dyn_tile = base_tile;
+            if (idx_scores_elems > 0 && p0 + T > 0) {
+                const size_t fit = idx_scores_elems / (size_t)(p0 + T);
+                dyn_tile = std::max(base_tile, (int)std::min<size_t>((size_t)T, fit));
+                if (dyn_tile > base_tile && dyn_tile >= 32) dyn_tile = std::max(base_tile, dyn_tile & ~31);
             }
-            if (det_topk) {
-                if (topk_fast && T <= 8 && ncx::launch_topk_par(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK,
-                                                                d_idx_topk_scratch, idx_topk_scratch_words, st)) {}
-                else if (topk_fast) ncx::launch_topk_det_fast(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK, st);
-                else ncx::launch_topk_det(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK, st);
+            static const bool idx_fast = !std::getenv("NCX_IDX_FAST") || std::atoi(std::getenv("NCX_IDX_FAST")) != 0;
+            const int smv = nc_device_sm_version(0);
+            const bool eff_ikc_is_host = kv_stream_on && (eff_ikc == d.ikc);
+            for (int t0 = 0; t0 < T; t0 += dyn_tile) {
+                const int tc = std::min(dyn_tile, T - t0);
+                if (det_topk && idx_fast && tc >= 16 && p0 + t0 + tc >= 65536 &&
+                    ncx::launch_dsa_indexer_topk_filtered(d_idx_q + (size_t)t0 * IDX_HEADS * IDX_HD, d_idx_w + (size_t)t0 * IDX_HEADS,
+                                                          eff_ikc, d_idx_scores, idx_scores_elems,
+                                                          d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, IDX_HEADS, IDX_HD, DSA_TOPK, st)) {
+                    continue;
+                }
+                // Never issue cp.async.cg.shared.global (k_dsa_indexer_scores_fast, tc >= 32) against host-mapped sysmem;
+                // T <= 8 uses k_dsa_indexer_scores_window with plain coalesced loads (safe on host memory).
+                const bool did_fast_idx = det_topk && idx_fast && !(eff_ikc_is_host && tc > 8) &&
+                    ncx::launch_dsa_indexer_scores_fast(d_idx_q + (size_t)t0 * IDX_HEADS * IDX_HD, d_idx_w + (size_t)t0 * IDX_HEADS,
+                                                        eff_ikc, d_idx_scores, p0 + t0, tc, IDX_HEADS, IDX_HD, smv, st);
+                if (!did_fast_idx) {
+                    nc_dsa_indexer_topk(d_idx_q + (size_t)t0 * IDX_HEADS * IDX_HD, d_idx_w + (size_t)t0 * IDX_HEADS, eff_ikc, d_idx_scores,
+                                        d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, IDX_HEADS, IDX_HD, DSA_TOPK, st, d_idx_topk_scratch,
+                                        !eff_ikc_is_host && smv >= 80, det_topk);
+                }
+                if (det_topk) {
+                    if (topk_fast && T <= 8 && ncx::launch_topk_par(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK,
+                                                                    d_idx_topk_scratch, idx_topk_scratch_words, st)) {}
+                    else if (topk_fast) ncx::launch_topk_det_fast(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK, st);
+                    else ncx::launch_topk_det(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK, st);
+                }
             }
+            if (!det_topk) ncx::launch_sort_topk_rows(d_idx_topk, T, DSA_TOPK, st);
         }
-        if (!det_topk) ncx::launch_sort_topk_rows(d_idx_topk, T, DSA_TOPK, st);
         sparse = d_idx_topk;
     }
     pmark("dsa_idx");
     if (sub_cb) { sub_cb("dsa_q", d_dsa_q, (size_t)T * ATT_HEADS * ATT_HD * 2); sub_cb("idx_scoresW", d_idx_w, (size_t)T * IDX_HEADS * 2); if (sparse) { sub_cb("idx_topk", d_idx_topk, (size_t)T * DSA_TOPK * 4); } }
+
+    // Hot-selected-page VRAM cache/ring for --kv-resident when context exceeds res_cells (and no 1-layer VRAM mirror is active):
+    // keeps active DSA top-2048 pages cached in VRAM d_res_kc/d_res_vc with zero host syncs & bit-exact parity.
+    static const bool kv_hot_on = !std::getenv("NCX_KV_HOT_CACHE") || std::atoi(std::getenv("NCX_KV_HOT_CACHE")) != 0;
+    const int32_t* eff_sparse = sparse;
+    const bool eff_kv_is_host_pre = kv_stream_on && (eff_kc == d.kc || eff_vc == d.vc);
+    const bool need_host_mqa_hot = !use_planar && kv_stream_on && kv_hot_on && eff_kv_is_host_pre && d.kv_stream.hot_cache_ready &&
+                                   sparse != nullptr && (d.kv_stream.hot_cache_engaged || p0 + T > d.kv_stream.res_cells);
+    if (need_host_mqa_hot && T <= 8) {
+        if (!d.kv_stream.hot_cache_engaged) {
+            if (d.kv_stream.prefix_written > 0) {
+                ncx::launch_kv_hot_init_prefix(d.kv_stream.d_tok_to_slot, d.kv_stream.d_slot_tok,
+                                               d.kv_stream.prefix_written, st);
+            }
+            d.kv_stream.hot_cache_engaged = true;
+        }
+        ncx::launch_kv_hot_fetch(sparse, d.kv_stream.d_remapped_topk, T * DSA_TOPK,
+                                 d.kc, d.vc, d.kv_stream.d_res_kc, d.kv_stream.d_res_vc, d.kv_stream.kv_rb,
+                                 d.kv_stream.d_tok_to_slot, d.kv_stream.d_slot_tok, d.kv_stream.d_slot_epoch,
+                                 d.kv_stream.d_miss_tok, d.kv_stream.d_miss_slot, d.kv_stream.d_hot_meta,
+                                 d.kv_stream.res_cells, ncx::kKvHotSinkSlots, st);
+        eff_kc = d.kv_stream.d_res_kc;
+        eff_vc = d.kv_stream.d_res_vc;
+        eff_sparse = d.kv_stream.d_remapped_topk;
+    }
+
+    const bool eff_kv_is_host = kv_stream_on && (eff_kc == d.kc || eff_vc == d.vc);
     static const bool mqa_wr = !std::getenv("NCX_MQA_WR") || std::atoi(std::getenv("NCX_MQA_WR")) != 0;
-    if (!(mqa_wr && kv_type == NcKvType::BF16 && T > 8 && ncx::launch_mqa_prefill_whole_row(d_dsa_q, (const bf16*)d.kc, (const bf16*)d.vc, sparse, DSA_TOPK, d_dsa_o, p0, T, ATT_HEADS, nc_device_sm_version(0), st))) {
+    if (use_planar) {
+        const bool ok_p = (kv_type == NcKvType::FP8)
+            ? ncx::sm120::kv_attention_fp8_planar(d_dsa_q, (const uint8_t*)d.kc, (const uint8_t*)d.vc,
+                                                  (const float*)d.ks, (const float*)d.vs,
+                                                  max_ctx, eff_sparse, DSA_TOPK, p0, T, d_dsa_o, st)
+            : ncx::sm120::kv_attention_q8_planar(d_dsa_q, (const int8_t*)d.kc, (const int8_t*)d.vc,
+                                                 d.ks, d.vs,
+                                                 max_ctx, eff_sparse, DSA_TOPK, p0, T, d_dsa_o, st);
+        if (!ok_p) {
+            std::fprintf(stderr, "[ncx-sm120] FATAL: planar %s DSA attention failed (p0=%d T=%d)\n",
+                         nc_kv_type_name(kv_type), p0, T);
+            std::exit(2);
+        }
+        ++sm120_planar_kv_attn_hits;
+    } else if (need_host_mqa_hot && T > 8) {
+        // Fallback when 1-layer VRAM mirror did not fit (e.g., 1M ctx on 8 GB):
+        // micro-batch through VRAM hot-page cache so adjacent prefill tokens share cached KV pages instead of
+        // repeating 2 MB/token of uncached zero-copy PCIe reads!
+        if (!d.kv_stream.hot_cache_engaged) {
+            if (d.kv_stream.prefix_written > 0) {
+                ncx::launch_kv_hot_init_prefix(d.kv_stream.d_tok_to_slot, d.kv_stream.d_slot_tok,
+                                               d.kv_stream.prefix_written, st);
+            }
+            d.kv_stream.hot_cache_engaged = true;
+        }
+        const int ring_avail = std::max(DSA_TOPK, d.kv_stream.res_cells - ncx::kKvHotSinkSlots);
+        const int sub_T = std::min(8, std::max(1, ring_avail / DSA_TOPK - 1));
+        const bool sm80 = nc_device_sm_version(0) >= 80;
+        for (int t0 = 0; t0 < T; t0 += sub_T) {
+            const int tb = std::min(sub_T, T - t0);
+            ncx::launch_kv_hot_fetch(sparse + (size_t)t0 * DSA_TOPK, d.kv_stream.d_remapped_topk, tb * DSA_TOPK,
+                                     d.kc, d.vc, d.kv_stream.d_res_kc, d.kv_stream.d_res_vc, d.kv_stream.kv_rb,
+                                     d.kv_stream.d_tok_to_slot, d.kv_stream.d_slot_tok, d.kv_stream.d_slot_epoch,
+                                     d.kv_stream.d_miss_tok, d.kv_stream.d_miss_slot, d.kv_stream.d_hot_meta,
+                                     d.kv_stream.res_cells, ncx::kKvHotSinkSlots, st);
+            nc_mqa_attention(d_dsa_q + (size_t)t0 * ATT_HEADS * ATT_HD,
+                             d.kv_stream.d_res_kc, d.kv_stream.d_res_vc,
+                             d.kv_stream.d_remapped_topk, DSA_TOPK,
+                             d_dsa_o + (size_t)t0 * ATT_HEADS * ATT_HD,
+                             d_split_o, d_split_ml, p0 + t0, tb, ATT_HEADS, ATT_HD, st, nullptr, kv_type, sm80);
+        }
+    } else if (!(mqa_wr && !eff_kv_is_host && kv_type == NcKvType::BF16 && T > 8 && ncx::launch_mqa_prefill_whole_row(d_dsa_q, (const bf16*)eff_kc, (const bf16*)eff_vc, eff_sparse, DSA_TOPK, d_dsa_o, p0, T, ATT_HEADS, nc_device_sm_version(0), st))) {
         const size_t need_split_slots = (T <= 8) ? (size_t)T * 32 : ((T <= 16 && p0 + T >= 512) ? (size_t)T * 4 : (size_t)T);
         if (!d_split_o || !d_split_ml || need_split_slots > split_slots_cap) {
             std::fprintf(stderr, "[ncx] FATAL: MQA fallback split scratch insufficient (T=%d, p0=%d, pp_on=%d, need=%zu, cap=%zu, ptrs=%p/%p)\n",
                          T, p0, pp_on ? 1 : 0, need_split_slots, split_slots_cap, (void*)d_split_o, (void*)d_split_ml);
             std::exit(2);
         }
-        nc_mqa_attention(d_dsa_q, d.kc, d.vc, sparse, DSA_TOPK, d_dsa_o, d_split_o, d_split_ml, p0, T, ATT_HEADS, ATT_HD, st, nullptr,
-                         kv_type, nc_device_sm_version(0) >= 80);
+        nc_mqa_attention(d_dsa_q, eff_kc, eff_vc, eff_sparse, DSA_TOPK, d_dsa_o, d_split_o, d_split_ml, p0, T, ATT_HEADS, ATT_HD, st, nullptr,
+                         kv_type, !eff_kv_is_host && nc_device_sm_version(0) >= 80);
     }
     pmark("dsa_mqa");
     if (sub_cb) sub_cb("dsa_o", d_dsa_o, (size_t)T * ATT_HEADS * ATT_HD * 2);
@@ -5093,6 +6499,10 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
 
 void Engine::forward(const int* ids, int T) {
     if (pp_on && T <= 8) pp_end();  // decode steps / verify windows run on the captured graphs of the small scratch
+    if (T <= 8 && (d_tmp_kv_k || d_tmp_kv_ik)) {
+        CK(cudaStreamSynchronize(st));
+        release_tmp_kv_mirror();
+    }
     ++promo_gen;
     if (T > (pp_on ? Tcap : Tmax) || pos + T > max_ctx) { std::fprintf(stderr, "forward: T=%d pos=%d exceeds limits (pp_on=%d Tcap=%d Tmax=%d max_ctx=%d)\n", T, pos, pp_on ? 1 : 0, Tcap, Tmax, max_ctx); std::fflush(stderr); std::exit(4); }
     const double th_fwd0 = now_s();
@@ -5102,6 +6512,7 @@ void Engine::forward(const int* ids, int T) {
     if (kv_elastic) {
         if (!ensure_kv_for(pos + T)) { std::fprintf(stderr, "elastic KV: out of memory growing to %d tokens\n", pos + T); std::exit(5); }
     }
+    if (kv_stream_on) ensure_kv_host_for(pos + T);
     pmark("start");
     kv_ensure(pos + T);
     if (peer) peer->begin_token(T, CLAMP);  // direct mode: the peer card runs the whole step as one graph, handshakes by mailbox
@@ -5188,6 +6599,13 @@ void Engine::forward(const int* ids, int T) {
         }
     };
     const bool direct_pin_ok = tier.direct_pin && T <= 8 && !pp_on && !peer && taps_dir.empty() && !sub_cb;
+    const bool sm120_overlap_ok = sm120_overlap_on && T == 1 && !tier.full && !direct_pin_ok && !pp_on && !peer &&
+                                  taps_dir.empty() && !sub_cb && ncx::sm120::overlap_healthy();
+    if (sm120_overlap_ok) {
+        bool need_refresh = sm120_overlap_dirty;
+        for (char d : tab_dirty) if (d) { need_refresh = true; break; }
+        if (need_refresh) refresh_sm120_overlap_tables();
+    }
     auto run_layer = [&](Layer& l) {
         hts(0);
         sh_early_done = false;
@@ -5195,9 +6613,12 @@ void Engine::forward(const int* ids, int T) {
         ffn_in_ready = false;
         // nc-fastmtp: the routed experts read the PRE-mixer residual (ShortcutMoE), so a decode window runs the mixer on a second stream
         // beside the router / host id round trip / experts / up projection (BW-big entry of the arch table; NCX_OVERLAP=0 turns it off)
-        const bool ov = l.ffn == 2 && l.mixer && acfg.shortcut_overlap && st2 && T <= 8 && !prof && !sub_cb && !peer && ((!tier.full && !direct_pin_ok) || overlap_in_graphs);
-        const bool defer_pool = l.ffn == 2 && !tier.full && !direct_pin_ok && pool_overlap && !ov && (T <= 8 || (pp_defer && pp_cls_ok("NCX_PP_DEFER") && (std::getenv("NCX_PP_DEFER") || (double)arch.vram_bytes >= 7.5 * 1073741824.0))) && taps_dir.empty() && !sub_cb && !peer;
-        const bool spec_tail = spec_on && ov && !tier.full && !direct_pin_ok && early_on && d_tab_all && taps_dir.empty();
+        const bool ov = l.ffn == 2 && l.mixer && acfg.shortcut_overlap && st2 && T <= 8 && !prof && !sub_cb && !peer && ((!tier.full && !direct_pin_ok && !sm120_overlap_ok) || overlap_in_graphs);
+        const bool defer_pool = l.ffn == 2 && !tier.full && !direct_pin_ok && !sm120_overlap_ok && pool_overlap && !ov && (T <= 8 || (pp_defer && pp_cls_ok("NCX_PP_DEFER") && (std::getenv("NCX_PP_DEFER") || (double)arch.vram_bytes >= 7.5 * 1073741824.0))) && taps_dir.empty() && !sub_cb && !peer;
+        const bool near_res_p16 = !tier.full && !direct_pin_ok && !sm120_overlap_ok && tier.nhot_active > 0 && !pack.experts.empty() &&
+                                  ((double)tier.nhot_active / (double)pack.experts.size() >= 0.98);
+        const bool spec_active = spec_env_set ? spec_on : near_res_p16;
+        const bool spec_tail = spec_active && ov && !tier.full && !direct_pin_ok && !sm120_overlap_ok && early_on && d_tab_all && taps_dir.empty();
         const bool fuse_mix_ffn = use_wstep && l.mixer != 0 && ((ov && sh_early_on) || (!ov && (l.ffn == 1 || l.ffn == 2)));
         // sp-trunk: L2 warm-up of the next layer's weights on a side stream (decode only), joined at the end of this layer
         const bool pfw = use_pf && T == 1 && !prof && !sub_cb && !peer;
@@ -5255,6 +6676,7 @@ void Engine::forward(const int* ids, int T) {
         // shortcut-MoE routed branch reads the PRE-mixer residual
         bool fr = false, dpar = false;
         if (l.ffn == 2) {
+            const bool layer_ov = sm120_overlap_ok && ncx::sm120::overlap_supports_layer(l.moe_slot);
             pmark("pre");
             fr = fuse_decode_ok(T) && !(dbgp & 16);
             if (fr) {  // wide read + norm + router GEMV + down GEMV in one launch (T == 1)
@@ -5273,7 +6695,7 @@ void Engine::forward(const int* ids, int T) {
                         std::swap(st, st2);
                     }
                 }
-                nc_moe_router_topk(d_router, l.router_bias, d_topk_ids, d_topk_wts, T, NEXP, TOPK, ROUTED_SCALE, true, st);
+                if (!layer_ov) nc_moe_router_topk(d_router, l.router_bias, d_topk_ids, d_topk_wts, T, NEXP, TOPK, ROUTED_SCALE, true, st);
             } else {
             if (use_wstep) {
                 if (l.mixer != 0) {
@@ -5308,7 +6730,7 @@ void Engine::forward(const int* ids, int T) {
             }
             if (!(dbgp & 16)) {
             bf16_linear(d_shortcut, l.gate, d_router, T, NEXP, H);
-            nc_moe_router_topk(d_router, l.router_bias, d_topk_ids, d_topk_wts, T, NEXP, TOPK, ROUTED_SCALE, true, st);
+            if (!layer_ov) nc_moe_router_topk(d_router, l.router_bias, d_topk_ids, d_topk_wts, T, NEXP, TOPK, ROUTED_SCALE, true, st);
             }
             }
             pmark("moe_router");
@@ -5316,20 +6738,39 @@ void Engine::forward(const int* ids, int T) {
             if (dpar) CK(cudaStreamWaitEvent(st, ev_db, 0));
             else if (!fr && !(dbgp & 16)) bf16_linear(d_shortcut, l.down, d_latent, T, LAT, H);
             if (peer) {
-                peer->dispatch(l.moe_slot, T, d_topk_ids, d_latent, CLAMP, st);  // GPU1 starts now, finish() below joins it
+                peer->dispatch(l.moe_slot, T, d_topk_ids, d_topk_wts, d_latent, CLAMP, st);  // GPU1 starts now, finish() below joins it
                 if (!tier.full) run_moe_pool(l, T);
                 else peer->run_local(l.moe_slot, T, d_topk_ids, d_latent, CLAMP, d_e8p, xs, st);
+            } else if (layer_ov) {
+                if (!ncx::sm120::overlap_launch_layer(l.moe_slot, d_router, d_latent, d_zroute, st)) {
+                    std::fprintf(stderr, "[ncx-sm120] OverlappedMoe launch failed on layer %d; falling back to pool path\n", l.moe_slot);
+                    nc_moe_router_topk(d_router, l.router_bias, d_topk_ids, d_topk_wts, T, NEXP, TOPK, ROUTED_SCALE, true, st);
+                    run_moe_pool(l, T);
+                }
             } else if (tier.full || direct_pin_ok) {
                 static const int dbg_skip = std::getenv("NCX_DBG_SKIP") ? std::atoi(std::getenv("NCX_DBG_SKIP")) : 0;  // timing probes only (wrong tokens): 1 = no routed experts, 2 = no LM head
                 if (!(dbg_skip & 1)) {
 #if defined(STRATA_USE_HIP)
                 if (pack.is_gguf) {
                     const auto& dm = h_tab_meta[(size_t)l.moe_slot * NEXP];
-                    ncx::set_gguf_iq_layer_codes(dm.c1, dm.c2);
+                    ncx::set_gguf_iq_layer_codes(dm.c1, dm.c2, hip_colw2_layer_ptrs(l.moe_slot));
                 }
 #endif
-                ncx::launch_routed_experts(d_exp + (size_t)l.moe_slot * NEXP, d_topk_ids, d_topk_wts, d_latent, T, TOPK, CLAMP, d_e8p, xs,
-                                           d_zroute, st);
+                bool ran_sm120 = false;
+                if (tier.full && sm120_iq_on && T <= 8 && d_sm120_w1_ptrs && d_sm120_w2_ptrs &&
+                    (size_t)l.moe_slot < sm120_layer_ok.size() && sm120_layer_ok[(size_t)l.moe_slot]) {
+                    const auto& dm = h_tab_meta[(size_t)l.moe_slot * NEXP];
+                    const bool layer_zs = sm120_zs_on && (size_t)l.moe_slot < sm120_zs_layer.size() && sm120_zs_layer[(size_t)l.moe_slot];
+                    ran_sm120 = ncx::sm120::launch_routed_experts(
+                        dm.c1, dm.c2,
+                        d_sm120_w1_ptrs + (size_t)l.moe_slot * NEXP,
+                        d_sm120_w2_ptrs + (size_t)l.moe_slot * NEXP,
+                        layer_zs, d_topk_ids, d_topk_wts, d_latent, T, d_zroute, st);
+                }
+                if (!ran_sm120) {
+                    ncx::launch_routed_experts(d_exp + (size_t)l.moe_slot * NEXP, d_topk_ids, d_topk_wts, d_latent, T, TOPK, CLAMP, d_e8p, xs,
+                                               d_zroute, st);
+                }
                 }
             } else if (defer_pool) {
                 run_moe_pool(l, T, 1);
@@ -5432,15 +6873,20 @@ void Engine::forward(const int* ids, int T) {
         if (ov) tl(l, 3);
         if (pfw) pf_pending = true;
     };
-    // T <= graph_max_t decode in FULL or direct-mapped pinned RAM mode: position-independent runs of layers (everything
-    // except DSA layers, whose kernels take KV position) are captured once as graphs and replayed with one launch per run.
-    const bool graphs = use_graph && acfg.graphs && T <= acfg.graph_max_t && (tier.full || direct_pin_ok) && (!peer || peer->use_direct(T)) && taps_dir.empty() && !prof;
+    // T <= graph_max_t decode in FULL, direct-mapped pinned RAM, or Task 15 OverlappedMoe mode: position-independent runs
+    // of layers (everything except DSA layers, whose kernels take KV position) are captured once as graphs and replayed.
+    const bool graphs = use_graph && acfg.graphs && T <= acfg.graph_max_t && (tier.full || direct_pin_ok || sm120_overlap_ok) && (!peer || peer->use_direct(T)) && taps_dir.empty() && !prof;
+    auto layer_graph_ok = [&](const Layer& ly) -> bool {
+        if (ly.mixer == 2) return false;
+        if (tier.full || direct_pin_ok) return true;
+        return sm120_overlap_ok && (ly.ffn != 2 || ncx::sm120::overlap_supports_layer(ly.moe_slot));
+    };
     const int nl = (int)L.size();
     for (int i = 0; i < nl;) {
-        if (graphs && L[(size_t)i].mixer != 2) {
+        if (graphs && layer_graph_ok(L[(size_t)i])) {
             int j = i;
-            while (j < nl && L[(size_t)j].mixer != 2) ++j;
-            const uint64_t key = ((uint64_t)i * 1000 + (uint64_t)j) * 64 + (uint64_t)T * 2 + (record_hist ? 1u : 0u);
+            while (j < nl && layer_graph_ok(L[(size_t)j])) ++j;
+            const uint64_t key = (((uint64_t)i * 1000 + (uint64_t)j) * 64 + (uint64_t)T * 2 + (record_hist ? 1u : 0u)) | (sm120_overlap_ok ? (1ull << 61) : 0ull);
             cudaGraphExec_t ge = nullptr;
             for (auto& g : seg_graphs) if (g.first == key) ge = g.second;
             if (!ge) {
@@ -5453,6 +6899,7 @@ void Engine::forward(const int* ids, int T) {
                 CK(cudaGraphDestroy(gr));
                 seg_graphs.emplace_back(key, ge);
             }
+            if (sm120_overlap_ok) ncx::sm120::overlap_wake_all();
             CK(cudaGraphLaunch(ge, st));
             if (use_wstep) pw = pending_after(L[(size_t)(j - 1)]);
             bi += j - i;
@@ -5799,6 +7246,7 @@ int main(int argc, char** argv) {
     NcKvType kv_arg = NcKvType::BF16;
     int gpus_arg = -1;
     int gen = 0, max_prompts = 1 << 30, ctx = 8192, tmax = -1, first = 0;
+    int kv_resident_cli = -1, kv_grow_cli = -1;
     bool tmax_arg_set = false;
     double vram_cap = 0, ram_gib_arg = -1, plan_total = 0, vram_cap1 = 0, peer_share0_arg = -1;
     int peer_dev_arg = -1;
@@ -5843,6 +7291,9 @@ int main(int argc, char** argv) {
         else if (a == "--max-prompts") max_prompts = std::atoi(nx().c_str());
         else if (a == "--first-prompt") first = std::atoi(nx().c_str());
         else if (a == "--ctx") ctx = std::atoi(nx().c_str());
+        else if (a == "--kv-resident") kv_resident_cli = std::atoi(nx().c_str());
+        else if (a == "--kv-grow") kv_grow_cli = 1;
+        else if (a == "--no-kv-grow") kv_grow_cli = 0;
         else if (a == "--tmax") { tmax = std::atoi(nx().c_str()); tmax_arg_set = true; }
         else if (a == "--vram-gib") vram_cap = std::atof(nx().c_str());
         else if (a == "--gpu-total-gib") plan_total = std::atof(nx().c_str());
@@ -5914,6 +7365,8 @@ int main(int argc, char** argv) {
         return 0;
     }
     Engine e;
+    e.kv_resident_arg = kv_resident_cli;
+    e.kv_grow_arg = kv_grow_cli;
     if (kv_arg_set) {
         e.kv_type = kv_arg;
         e.kv_pinned = true;
@@ -6100,6 +7553,167 @@ int main(int argc, char** argv) {
     if (cmd == "tprof") return cmd_tprof(e, prompts, gen > 0 ? gen : 1);
     if (cmd == "ident2") return cmd_ident2(e, prompts, first, gen > 0 ? gen : 60);
     if (cmd == "spec2") return cmd_spec2(e, prompts, first, max_prompts, gen > 0 ? gen : 128, predict_arg, no_mtp_arg, no_look_arg, no_pred_arg);
+#if defined(STRATA_USE_HIP)
+    if (cmd == "colw2bench") {
+        // Real-weight HIP P24 column-ordered W2 zero-skip kernel A/B & bit-exact parity benchmark.
+        // Tests every unique (c1, c2) GGUF MoE layer on T=1, 2, 4, 8 with realistic ~87.5% sparse W1 activations.
+        if (!e.pack.is_gguf) { std::fprintf(stderr, "colw2bench requires a GGUF model\n"); return 1; }
+        std::vector<int> uniq_layers;
+        std::vector<std::pair<int, int>> seen;
+        const int n_moe = (int)e.pack.moe_ids.size();
+        for (int ms = 0; ms < n_moe; ++ms) {
+            const auto& x0 = e.pack.expert(ms, 0);
+            if (ncx::hip_colw2_expert_bytes(x0.c2) == 0) continue;
+            std::pair<int, int> key{x0.c1, x0.c2};
+            if (std::find(seen.begin(), seen.end(), key) == seen.end()) {
+                seen.push_back(key);
+                uniq_layers.push_back(ms);
+            }
+        }
+        std::printf("COLW2BENCH model=%s arch=%s unique_layer_types=%zu\n", e.pack.path.c_str(), e.arch.name.c_str(), uniq_layers.size());
+        for (int ms : uniq_layers) {
+            const auto& x0 = e.pack.expert(ms, 0);
+            const size_t col_eb = ncx::hip_colw2_expert_bytes(x0.c2);
+            const int NUSE = 256;  // 256 distinct experts (~320-410 MB > L3 cache!) for cold-VRAM timing
+            size_t raw_tot = 0;
+            std::vector<size_t> offs(NUSE);
+            for (int ex = 0; ex < NUSE; ++ex) {
+                offs[ex] = raw_tot;
+                raw_tot += (e.pack.expert(ms, ex).bytes + 255u) & ~size_t{255};
+            }
+            uint8_t* d_raw = nullptr;
+            uint8_t* d_col = nullptr;
+            ncx::ExpDesc* d_tab = nullptr;
+            const uint8_t** d_cptrs = nullptr;
+            CK(cudaMalloc(&d_raw, raw_tot));
+            CK(cudaMalloc(&d_col, (size_t)NUSE * col_eb));
+            CK(cudaMalloc(&d_tab, (size_t)NEXP * sizeof(ncx::ExpDesc)));
+            CK(cudaMalloc(&d_cptrs, (size_t)NEXP * sizeof(const uint8_t*)));
+            std::vector<ncx::ExpDesc> h_tab((size_t)NEXP, ncx::ExpDesc{nullptr, 0, 0, 0, 0});
+            std::vector<const uint8_t*> h_cptrs((size_t)NEXP, nullptr);
+            std::vector<uint8_t> hb;
+            for (int ex = 0; ex < NUSE; ++ex) {
+                const auto& x = e.pack.expert(ms, ex);
+                hb.resize(x.bytes);
+                if (!e.pack.pread_expert(x, hb.data())) { std::fprintf(stderr, "colw2bench read failed\n"); return 1; }
+                CK(cudaMemcpy(d_raw + offs[ex], hb.data(), x.bytes, cudaMemcpyHostToDevice));
+                h_tab[ex] = e.h_tab_meta[(size_t)ms * NEXP + (size_t)ex];
+                h_tab[ex].base = d_raw + offs[ex];
+                h_cptrs[ex] = d_col + (size_t)ex * col_eb;
+                ncx::launch_repack_iq_to_colw2_hip(x.c2, d_raw + offs[ex] + x.w2off, d_col + (size_t)ex * col_eb, e.st);
+            }
+            CK(cudaMemcpy(d_tab, h_tab.data(), (size_t)NEXP * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(d_cptrs, h_cptrs.data(), (size_t)NEXP * sizeof(const uint8_t*), cudaMemcpyHostToDevice));
+            CK(cudaStreamSynchronize(e.st));
+
+            // Prepare realistic 87.5% sparse NemoChonk W1 outputs (matching measured 87.5%-88.0% ReLU^2 zeros)
+            // and rotate expert IDs across 256 experts so timing measures true VRAM bandwidth (not L2/L3 cache!).
+            std::vector<float> y_t1_col(10 * 768, 0.0f);
+            for (int Tk : {1, 2, 4, 8}) {
+                const int np = Tk * TOPK;
+                const int NROT = 32;  // 32 rotating ID sets cycling through all 256 experts
+                int32_t* d_rot_ids = nullptr;
+                CK(cudaMalloc(&d_rot_ids, (size_t)NROT * (size_t)np * 4));
+                std::vector<int32_t> h_rot((size_t)NROT * (size_t)np);
+                for (int r = 0; r < NROT; ++r)
+                    for (int i = 0; i < np; ++i) h_rot[(size_t)r * np + i] = (r * 37 + i * 3) % NUSE;
+                CK(cudaMemcpy(d_rot_ids, h_rot.data(), h_rot.size() * 4, cudaMemcpyHostToDevice));
+
+                std::vector<bf16> z((size_t)Tk * LAT);
+                for (int t = 0; t < Tk; ++t)
+                    for (int k = 0; k < LAT; ++k) {
+                        uint16_t b = f2bf(0.25f * std::sin(0.37f * (float)k + 0.13f * (float)t));
+                        std::memcpy(&z[(size_t)t * LAT + k], &b, 2);
+                    }
+                CK(cudaMemcpy(e.d_latent, z.data(), z.size() * 2, cudaMemcpyHostToDevice));
+                ncx::set_expert_rows(Tk);
+                ncx::launch_expert_prep(e.d_latent, Tk, e.xs, e.st);
+
+                // Run real W1 (fills xs.h with quantized ReLU^2 activations), then mask to exact 87.5% independent Bernoulli sparsity!
+                ncx::g_expert_mode = 1;
+                ncx::set_gguf_iq_layer_codes(x0.c1, x0.c2, nullptr);
+                ncx::launch_expert_pairs(d_tab, d_rot_ids, nullptr, np, TOPK, CLAMP, e.d_e8p, e.xs, e.st);
+                CK(cudaStreamSynchronize(e.st));
+
+                std::vector<float> h_hbuf((size_t)np * 4096);
+                CK(cudaMemcpy(h_hbuf.data(), e.xs.h, h_hbuf.size() * 4, cudaMemcpyDeviceToHost));
+                size_t zcnt = 0, tot = (size_t)np * 4096;
+                for (int p = 0; p < np; ++p) {
+                    int8_t* aq = reinterpret_cast<int8_t*>(h_hbuf.data() + (size_t)p * 4096);
+                    uint32_t rng = 0x9E3779B9u ^ static_cast<uint32_t>(p * 2654435761u + ms * 17u);
+                    for (int k = 0; k < 4096; ++k) {
+                        rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+                        if ((rng & 7u) != 0u) aq[k] = 0;  // exact 87.5% independent zero mask (1.00x clustering ratio!)
+                        else if (aq[k] == 0) aq[k] = static_cast<int8_t>(1 + (rng >> 25));
+                        if (aq[k] == 0) ++zcnt;
+                    }
+                }
+                CK(cudaMemcpy(e.xs.h, h_hbuf.data(), h_hbuf.size() * 4, cudaMemcpyHostToDevice));
+                const double zpct = 100.0 * (double)zcnt / (double)tot;
+
+                // Parity check: dense W2 vs colw2 W2 on exact same xs.h
+                ncx::g_expert_mode = 2;
+                std::vector<float> y_dense((size_t)np * 768), y_col((size_t)np * 768);
+                ncx::set_gguf_iq_layer_codes(x0.c1, x0.c2, nullptr);
+                ncx::launch_expert_pairs(d_tab, d_rot_ids, nullptr, np, TOPK, CLAMP, e.d_e8p, e.xs, e.st);
+                CK(cudaStreamSynchronize(e.st));
+                CK(cudaMemcpy(y_dense.data(), e.xs.y, y_dense.size() * 4, cudaMemcpyDeviceToHost));
+
+                ncx::set_gguf_iq_layer_codes(x0.c1, x0.c2, d_cptrs);
+                ncx::launch_expert_pairs(d_tab, d_rot_ids, nullptr, np, TOPK, CLAMP, e.d_e8p, e.xs, e.st);
+                CK(cudaStreamSynchronize(e.st));
+                CK(cudaMemcpy(y_col.data(), e.xs.y, y_col.size() * 4, cudaMemcpyDeviceToHost));
+
+                double max_abs = 0.0, nd = 0.0, nr = 0.0;
+                for (size_t i = 0; i < y_dense.size(); ++i) {
+                    const double d = std::fabs((double)y_dense[i] - (double)y_col[i]);
+                    if (d > max_abs) max_abs = d;
+                    nd += d * d;
+                    nr += (double)y_dense[i] * (double)y_dense[i];
+                }
+                const double rel_l2 = std::sqrt(nd / std::max(1e-30, nr));
+                double t1_t4_diff = 0.0;
+                if (Tk == 1) y_t1_col.assign(y_col.begin(), y_col.begin() + 10 * 768);
+                else if (Tk == 4) {
+                    for (size_t i = 0; i < 10 * 768; ++i)
+                        t1_t4_diff = std::max(t1_t4_diff, std::fabs((double)y_t1_col[i] - (double)y_col[i]));
+                }
+
+                // Cold-VRAM rotating benchmark (64 iterations cycling across 256 experts > 320 MB!)
+                cudaEvent_t a, b;
+                CK(cudaEventCreate(&a)); CK(cudaEventCreate(&b));
+                const int it = 64;
+                ncx::set_gguf_iq_layer_codes(x0.c1, x0.c2, nullptr);
+                for (int w = 0; w < 8; ++w) ncx::launch_expert_pairs(d_tab, d_rot_ids + (size_t)(w % NROT) * np, nullptr, np, TOPK, CLAMP, e.d_e8p, e.xs, e.st);
+                CK(cudaEventRecord(a, e.st));
+                for (int w = 0; w < it; ++w) ncx::launch_expert_pairs(d_tab, d_rot_ids + (size_t)(w % NROT) * np, nullptr, np, TOPK, CLAMP, e.d_e8p, e.xs, e.st);
+                CK(cudaEventRecord(b, e.st));
+                CK(cudaEventSynchronize(b));
+                float ms_dense = 0; CK(cudaEventElapsedTime(&ms_dense, a, b));
+
+                ncx::set_gguf_iq_layer_codes(x0.c1, x0.c2, d_cptrs);
+                for (int w = 0; w < 8; ++w) ncx::launch_expert_pairs(d_tab, d_rot_ids + (size_t)(w % NROT) * np, nullptr, np, TOPK, CLAMP, e.d_e8p, e.xs, e.st);
+                CK(cudaEventRecord(a, e.st));
+                for (int w = 0; w < it; ++w) ncx::launch_expert_pairs(d_tab, d_rot_ids + (size_t)(w % NROT) * np, nullptr, np, TOPK, CLAMP, e.d_e8p, e.xs, e.st);
+                CK(cudaEventRecord(b, e.st));
+                CK(cudaEventSynchronize(b));
+                float ms_col = 0; CK(cudaEventElapsedTime(&ms_col, a, b));
+                CK(cudaEventDestroy(a)); CK(cudaEventDestroy(b));
+                CK(cudaFree(d_rot_ids));
+                ncx::g_expert_mode = 0;
+
+                const double us_d = 1000.0 * ms_dense / it;
+                const double us_c = 1000.0 * ms_col / it;
+                std::printf("  layer=%2d c1=%2d c2=%2d T=%d zeros=%.1f%% | dense=%.1f us colw2=%.1f us (%.2fx, save %.2f ms/28L) | vs_dense max=%.2e relL2=%.2e%s\n",
+                            ms, (int)x0.c1, (int)x0.c2, Tk, zpct, us_d, us_c, us_d / std::max(1e-3, us_c),
+                            (us_d - us_c) * 28.0 / 1000.0, max_abs, rel_l2,
+                            Tk == 4 ? (t1_t4_diff == 0.0 ? " | T1==T4 EXACT(0)" : " | T1!=T4 DRIFT!") : "");
+            }
+            CK(cudaFree(d_raw)); CK(cudaFree(d_col)); CK(cudaFree(d_tab)); CK(cudaFree(d_cptrs));
+        }
+        return 0;
+    }
+#endif
     if (cmd == "kbench") {
         // kbench: time launch_expert_pairs for T tokens x 10 experts of one codec pair class (all layers' slabs are resident in FULL mode)
         if (!e.tier.full) {

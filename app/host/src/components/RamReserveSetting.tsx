@@ -1,3 +1,5 @@
+import { useSettingLoad } from './SettingLoad';
+import { useSettingsDraft } from '../lib/settings-drafts';
 import { useEffect, useState } from 'react';
 import { api } from '../lib/client';
 import { tr } from '../lib/i18n';
@@ -12,6 +14,7 @@ export function RamReserveSetting() {
     const [pending, setPending] = useState(false);
     const [error, setError] = useState('');
     const [notice, setNotice] = useState(false);
+    const { attempt, setFailed, error: loadError } = useSettingLoad();
     useEffect(() => {
         let active = true;
         api.get<{ gib: number | null }>('/api/native/ram-reserve').then(({ gib }) => {
@@ -19,12 +22,14 @@ export function RamReserveSetting() {
             setSaved(gib);
             setChoice(gib === null ? 'auto' : presets.includes(gib) ? String(gib) : 'custom');
             if (gib !== null) setCustom(String(gib));
-        }).catch(e => { if (active) setError(e.message); });
+        }).catch(() => { if (active) setFailed(true); });
         return () => { active = false; };
-    }, []);
+    }, [attempt, setFailed]);
 
     const gib = choice === 'auto' ? null : Number(choice === 'custom' ? custom : choice);
     const valid = gib === null || (Number.isSafeInteger(gib) && gib > 0);
+    useSettingsDraft(saved !== undefined && saved !== gib, pending, !!error);
+    if (loadError) return loadError;
     async function save() {
         if (!valid || saved === undefined || pending) return;
         setError('');
@@ -41,20 +46,21 @@ export function RamReserveSetting() {
     }
 
     return <div className="stack stack--sm">
+        {saved === undefined && <span className="xs muted" role="status">{tr('Loading…')}</span>}
         {saved !== undefined && <form className="stack stack--sm" onSubmit={e => { e.preventDefault(); void save(); }}>
-            <Select ariaLabel={tr("RAM to keep free (GiB) (experimental)")} value={choice} options={[
+            <Select disabled={pending} ariaLabel={tr("RAM to keep free (GiB) (experimental)")} value={choice} options={[
                     { value: 'auto', label: tr("Automatic") },
                     ...presets.map(n => ({ value: String(n), label: String(n) + ' GiB' })),
                     { value: 'custom', label: tr("Custom") },
             ]} onChange={value => { setChoice(value); setNotice(false); }}/>
             {choice === 'custom' && <label className="input-field">
                 <span>{tr("Custom RAM reserve (GiB)")}</span>
-                <input className="st-input" type="number" min={1} step={1} required value={custom}
+                <input className="st-input" type="number" disabled={pending} min={1} step={1} required value={custom}
                     onChange={e => { setCustom(e.target.value); setNotice(false); }}/>
             </label>}
             <div className="row">
                 <Btn type="submit" size="sm" disabled={pending || !valid || gib === saved}>{tr("Save")}</Btn>
-                {notice && <span className="small muted" role="status">{tr("Saved")}</span>}
+                {notice && <span className="small muted" role="status">{tr("Saved for next model load")}</span>}
             </div>
         </form>}
         {error && <p className="small" role="alert">{tr(error)}</p>}
