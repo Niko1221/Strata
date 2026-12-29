@@ -50,6 +50,8 @@ struct NcxVision {
     bool encode(const float* rgb_chw_normalized, int h, int w, std::vector<uint16_t>& out_bf16, int& grid_h, int& grid_w,
                 std::string& err, const std::function<bool()>& cancel_fn = {});
     void release_scratch();
+    size_t scratch_bytes_for(int h, int w) const;  // GPU activation scratch needed for h x w (0 on CPU or invalid size)
+    size_t scratch_bytes_held() const;             // GPU activation scratch currently allocated
     size_t vram_bytes() const;  // weights + scratch held on the GPU
     size_t ram_bytes() const;   // weights + scratch held in host RAM
     bool on_gpu() const;

@@ -904,7 +904,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                         bad = true;
                         break;
                     }
-                    if (!vis->encode(chw.data(), ih, iw, emb, gh, gw, verr, stop_req)) {
+                    if (!e.encode_image_elastic(*vis, chw.data(), ih, iw, emb, gh, gw, verr, stop_req)) {
                         (void)cudaGetLastError();  // Issue #11586: clear sticky CUDA/HIP error
                         if (verr == "cancelled" || stop_req()) {
                             cancelled_img = true;

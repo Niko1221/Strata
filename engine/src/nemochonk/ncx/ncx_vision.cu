@@ -350,6 +350,40 @@ struct GpuVision {
         return gemm<T>(w, m.N, m.K, X, M, ldx, Y, err);
     }
 
+    static size_t estimate_act_bytes(int h, int w, size_t E) {
+        if (h <= 0 || w <= 0 || h % 28 || w % 28) return 0;
+        const int hp = h / 14, wp = w / 14, n = hp * wp, D = 2048, FF = 6144;
+        const int gh = hp / 2, gw = wp / 2, nt = gh * gw;
+        constexpr size_t SP_MAX = 640ull << 20;
+        const size_t nn = (size_t)n * (size_t)n;
+        int hc = (int)std::max<size_t>(1, std::min<size_t>(16, SP_MAX / (nn * (4 + E))));
+        while (16 % hc) --hc;
+        const int rc = hc > 1 ? n : (int)std::min<size_t>((size_t)n, std::max<size_t>(256, SP_MAX / ((size_t)n * (4 + E)) / 256 * 256));
+        const size_t sn = (size_t)n * (size_t)rc;
+        size_t off = 0;
+        auto take = [&](size_t b) {
+            size_t o = off;
+            off += (b + 255) / 256 * 256;
+            return o;
+        };
+        const size_t nd = (size_t)n * D * E, nf = (size_t)n * FF * E;
+        (void)take((size_t)3 * h * w * 4); (void)take((size_t)n * 588 * E); (void)take(nd); (void)take(nd); (void)take(nd);
+        const size_t shared = off;
+        (void)take(nd); (void)take(nd); (void)take(nd); (void)take(sn * (size_t)hc * 4); (void)take(sn * (size_t)hc * E);
+        const size_t attn_end = off;
+        off = shared;
+        (void)take(nf); (void)take(nf);
+        const size_t ffn_end = off;
+        off = shared;
+        (void)take((size_t)nt * 4 * D * E); (void)take((size_t)nt * D * E); (void)take((size_t)nt * 3072 * E);
+        (void)take((size_t)nt * 3072 * E); (void)take((size_t)nt * 3072 * 2);
+        return std::max(off, std::max(attn_end, ffn_end));
+    }
+
+    size_t scratch_bytes_for(int h, int w) const {
+        return estimate_act_bytes(h, w, fp32 ? sizeof(float) : sizeof(bf16));
+    }
+
     void release_act() {
         if (act) {
             (void)cudaSetDevice(dev);
@@ -632,6 +666,14 @@ size_t NcxVision::ram_bytes() const {
     return impl->gpu ? 0 : impl->c->ram_bytes();
 }
 bool NcxVision::on_gpu() const { return impl && impl->gpu; }
+size_t NcxVision::scratch_bytes_for(int h, int w) const {
+    if (!impl || !impl->gpu || !impl->g) return 0;
+    return impl->g->scratch_bytes_for(h, w);
+}
+size_t NcxVision::scratch_bytes_held() const {
+    if (!impl || !impl->gpu || !impl->g) return 0;
+    return impl->g->act_bytes;
+}
 
 bool ncx_vision_pick_gpu(const std::string& mode, int dev, std::string* why) {
     if (mode == "cpu") {
