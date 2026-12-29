@@ -173,6 +173,15 @@ struct ThreadAffinity {
 ThreadAffinity pin_current_thread(int core);
 void restore_thread_affinity(const ThreadAffinity& previous);
 
+/// Plan 3 R1: true when pinning engine service threads (async_loop, cpu_loop, window_loop, window_cpu_loop,
+/// peer_loop) is safe and enabled. Checks STRATA_HY4_FLASH_PIN_THREADS (explicit 0/1 override) and
+/// automatically disables pinning inside Linux cgroup CPU-quota containers where pinning hurts scheduling.
+bool should_pin_service_threads();
+
+/// Plan 3 R1: distinct reserved logical core for service thread slot 0..4 (async, cpu, window, window_cpu, peer),
+/// or -1 when pinning is disabled or the machine has too few logical CPUs.
+int service_thread_core(int slot);
+
 /// STRATA_NUMA_SPLIT's decision for a pool (see `ExpertPool`'s NodeSync).  `1` splits on the real NUMA nodes of
 /// the pinned threads (Linux, exactly 2 nodes); `test` splits by thread index (thread j -> slice j % 2) with no real
 /// node, for the parity test.
@@ -295,10 +304,17 @@ public:
 
 private:
     int phase_tasks(int64_t rows) const;
+    int phase_tasks_mult(int64_t rows, int mult) const;
     int tasks_ = 0;
+    int gu_task_mult_ = 3;      ///< Plan 3 R6: gate/up task multiplier (default 3x; STRATA_HY4_FLASH_CPU_GU_MULT overrides)
+    int down_task_mult_ = 3;    ///< Plan 3 R6: down task multiplier (default 3x; STRATA_HY4_FLASH_CPU_DOWN_MULT overrides)
+    int merged_native_mode_ = -1; ///< Plan 3 R6: -1=auto (nb>=4), 0=off, 1=always on (STRATA_HY4_FLASH_CPU_MERGED_PHASE)
     void worker(int id);
     void drain(int id, ExpertScratch& scratch, uint32_t epoch);
+    void drain_merged_native(int id, uint32_t epoch);
     void run_phase(int mode, int n_tasks);
+    void run_merged_native(int nb);
+    int claim_word(std::atomic<uint64_t>& word, uint32_t epoch);
     /// Claim the next job of batch `epoch`, or -1 (that batch is exhausted, or it is not the current one).
     int claim(uint32_t epoch);
     /// Publish the batch whose description the caller has just written: reset `done`, then `head`, then the epoch.
@@ -347,6 +363,18 @@ private:
     std::atomic<int64_t> hstate_ms_{0};
     alignas(64) std::atomic<uint64_t> head_{0};   // epoch << 32 | njobs << 16 | next index (issue #29)
     alignas(64) std::atomic<uint32_t> done_{0};
+    // Plan 3 R6: single-batch merged native dispatch (mode 7): gate/up -> parallel quant -> down with zero mid-park.
+    alignas(64) std::atomic<uint64_t> merge_q_head_{0};
+    alignas(64) std::atomic<uint32_t> merge_q_done_{0};
+    alignas(64) std::atomic<uint64_t> merge_down_head_{0};
+    alignas(64) std::atomic<uint32_t> merge_down_done_{0};
+    int merge_nb_ = 0;
+    int merge_gu_tasks_ = 0;
+    int merge_q_total_ = 0;
+    int merge_down_tasks_ = 0;
+    int64_t merge_gu_rows_ = 0;
+    int64_t merge_down_rows_ = 0;
+    int merge_q_map_[kMaxSplitMulti * MAXT][2] = {};
     alignas(64) std::atomic<uint32_t> parked_{0};
     alignas(64) std::atomic<uint32_t> epoch_{0};
     alignas(64) std::atomic<bool> stop_{false};

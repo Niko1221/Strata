@@ -6,6 +6,7 @@
 // Header-only (one translation unit per program).
 #pragma once
 #include "hy4_gpu.h"
+#include "hy4_gguf_quant.hip.h"
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -280,6 +281,7 @@ inline void linear_f32(hipStream_t s, const float* W, int N, int K, const float*
 
 // Row gather + dequant: out[t][:] = fp32 row ids[t] of W [N,K]
 inline void embed_rows(hipStream_t s, int fmt, const void* W, int N, int K, const int32_t* ids, float* out, int T) {
+    if (is_gguf_fmt(fmt)) { gq::embed_rows_gguf(s, fmt, W, K, ids, out, T); return; }
     dim3 grid(T), block(256);
     const uint8_t* w = (const uint8_t*)W;
     switch (fmt) {

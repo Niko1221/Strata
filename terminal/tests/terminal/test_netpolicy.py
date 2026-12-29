@@ -2,6 +2,7 @@
 that answers and then trickles bytes, a server that answers normally. Timings are scaled down (limits under a second); the rule's own
 numbers are checked as constants. The slow real-time trickle test (bytes every 20-50 s for more than 5 minutes) runs with
 STRATA_SLOW_NET_TESTS=1."""
+import http.client
 import http.server
 import os
 import re
@@ -388,7 +389,7 @@ class TunnelReuse(Base):
             url = "https://origin.example.com/f"; reason = "OK"; status = 200
             def read(self, *a):
                 return b"body"
-        class FakeConn:
+        class FakeConn(http.client.HTTPSConnection):
             def __init__(self, host=None, timeout=None, **k):
                 self.sock = None
                 self.timeout = timeout
@@ -438,7 +439,7 @@ class TunnelReuse(Base):
             def read(self, *a):
                 return b"body"
 
-        class FakeConn:
+        class FakeConn(http.client.HTTPSConnection):
             def __init__(self, host=None, timeout=None, **k):
                 self.host = host
                 self.sock = None
@@ -499,8 +500,8 @@ class TunnelReuse(Base):
             def read(self, *a):
                 return b"body"
 
-        def make_conn(label):
-            class FakeConn:
+        def make_conn(base, label):
+            class FakeConn(base):
                 def __init__(self, host=None, timeout=None, **k):
                     created.append((label, host))
                     self.sock = object()
@@ -520,11 +521,11 @@ class TunnelReuse(Base):
             mixin._debuglevel = 0
             r_http = urllib.request.Request("http://example.com:8080/a")
             r_http.timeout = 10.0
-            mixin.do_open(make_conn("http"), r_http).close()
+            mixin.do_open(make_conn(http.client.HTTPConnection, "http"), r_http).close()
 
             r_https = urllib.request.Request("https://example.com:8080/b")
             r_https.timeout = 10.0
-            mixin.do_open(make_conn("https"), r_https).close()
+            mixin.do_open(make_conn(http.client.HTTPSConnection, "https"), r_https).close()
 
             self.assertEqual(created, [("http", "example.com:8080"), ("https", "example.com:8080")])
         finally:

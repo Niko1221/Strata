@@ -76,14 +76,19 @@ class MetadataAndReleaseGate(unittest.TestCase):
     def test_released_official_ista_daslab_sources_and_overrides(self):
         self.assertTrue(F.GSQRCO_RELEASED)
         self.assertEqual(F.GSQRCO_SOURCE_BASE, "")
+        self.assertEqual(F.GSQRCO_REVISION, "e91443894077fb5c48c426c242fe05e277bf9137")
         data = json.loads(F.SOURCES_FILE.read_text(encoding="utf-8"))
         self.assertIs(data["gsqrco_released"], True)
-        self.assertEqual(len(data["gsqrco_sources"]), 1)
-        self.assertIn("ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF/resolve/113bcf6123acaa456a3cba0e9427f029387358e4", data["gsqrco_sources"][0]["base"])
+        self.assertEqual(len(data["gsqrco_sources"]), 3)
+        self.assertIn("ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF/resolve/e91443894077fb5c48c426c242fe05e277bf9137", data["gsqrco_sources"][0]["base"])
+        self.assertIn("ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF/resolve/main", data["gsqrco_sources"][1]["base"])
+        self.assertIn("modelscope.cn/models/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF/resolve/master", data["gsqrco_sources"][2]["base"])
         self.assertTrue(F.gsqrco_released())
         srcs = F.gsqrco_sources(env={})
-        self.assertEqual(len(srcs), 1)
+        self.assertEqual(len(srcs), 3)
         self.assertEqual(srcs[0]["site"], "huggingface.co")
+        self.assertEqual(srcs[1]["site"], "huggingface.co")
+        self.assertEqual(srcs[2]["site"], "modelscope.cn")
         self.assertTrue(F.gsqrco_shown(env={}))
         self.assertEqual(F.offered_builds(env={}), F.ALL_BUILDS)
         for gsq_b in F.GSQRCO_BUILDS:
@@ -164,7 +169,7 @@ class FitAndNcxFlags(unittest.TestCase):
         self.assertEqual(a[a.index("--ctx") + 1], str(F.DEFAULT_CONTEXT))
         self.assertEqual(a[a.index("--dmtp5") + 1], "/m/D.strata")
         self.assertEqual(a[a.index("--vision") + 1], "/m/V.strata")
-        self.assertEqual(a[a.index("--vision-mode") + 1], "cpu")
+        self.assertEqual(a[a.index("--vision-mode") + 1], "gpu")
         for pr_only in ("--gpus", "--gpu-ids", "--promote", "--mtp", "--mtp-depth", "--mmproj", "--kv", "--elastic"):
             self.assertNotIn(pr_only, a)
 
@@ -186,15 +191,15 @@ class FitAndNcxFlags(unittest.TestCase):
         self.assertNotIn("--promote", cfg["args"])
 
     def test_gsqrco_vision_device_policy_and_overrides(self):
-        # <=32 GB discrete -> cpu (0 VRAM, prevents pool-mode GPU vision activation OOM); >=40 GB workstation & UMA -> gpu
-        for gb, want in ((8, "cpu"), (12, "cpu"), (16, "cpu"), (20, "cpu"), (24, "cpu"), (32, "cpu"), (39.6, "gpu"), (40, "gpu"), (48, "gpu"), (96, "gpu")):
+        # <23 GiB discrete -> cpu (0 VRAM); >=24 GB (>=23 GiB w/ slack) & UMA -> gpu (aligned with App & standing rule)
+        for gb, want in ((8, "cpu"), (12, "cpu"), (16, "cpu"), (20, "cpu"), (22, "cpu"), (23.6, "gpu"), (24, "gpu"), (32, "gpu"), (40, "gpu"), (48, "gpu"), (96, "gpu")):
             for b in F.GSQRCO_BUILDS:
                 self.assertEqual(N.vision_device(None, gb, False, env={}, build=b), want, (b, gb))
                 self.assertEqual(N.plan(b, [gb], 64.0)["vision_device"], want, (b, gb))
         self.assertEqual(N.plan("GSQ-RCO-IQ2_S", [], 128.0, unified=True)["vision_device"], "gpu")
         # User override always wins
         self.assertEqual(N.plan("GSQ-RCO-IQ2_S", [16], 64.0, vision_device_choice="gpu")["vision_device"], "gpu")
-        self.assertEqual(N.plan("GSQ-RCO-IQ2_S", [32], 64.0, vision_device_choice="gpu")["vision_device"], "gpu")
+        self.assertEqual(N.plan("GSQ-RCO-IQ2_S", [32], 64.0, vision_device_choice="cpu")["vision_device"], "cpu")
         self.assertEqual(N.plan("GSQ-RCO-IQ2_S", [48], 64.0, vision_device_choice="cpu")["vision_device"], "cpu")
 
     def test_gsq_compact_trunk_and_32gb_residency(self):

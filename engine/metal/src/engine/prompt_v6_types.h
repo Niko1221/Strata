@@ -15,7 +15,7 @@ namespace strata::metal_engine {
 
 inline bool v6_gu_type(int t) {
     return t == ref::Q2_K || t == ref::Q3_K || t == ref::Q4_K || t == ref::Q5_K || t == ref::Q6_K || t == ref::Q8_0 || t == ref::IQ3_XXS || t == ref::IQ2_S ||
-           t == ref::IQ4_XS || t == ref::IQ3_S || t == ref::IQ2_XS || t == ref::IQ2_XXS || t == ref::NVFP4 || t == ref::Q2_0;
+           t == ref::IQ4_XS || t == ref::IQ3_S || t == ref::IQ2_XS || t == ref::IQ2_XXS || t == ref::IQ1_M || t == ref::NVFP4 || t == ref::Q2_0;
 }
 
 inline bool v6_dn_type(int t) {   // (the last seven: Q4-KQ, UD downs at widths divisible by 256)

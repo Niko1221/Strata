@@ -21,6 +21,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <condition_variable>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -61,6 +62,8 @@ struct TopkArgs {
 struct AttnArgs {
     uint32_t n_head, d_qk, d_v, kv_stride, q_stride, o_stride, sel_stride, sc_stride, window;
     float kq_scale;
+    uint32_t kv_ring;
+    int32_t kv_base;
 };
 struct ArgmaxArgs {
     uint32_t n, stride;
@@ -296,6 +299,7 @@ struct Mtp::Impl {
     // the quantized copies: the block's dense matrices and the MTP head; the experts come from a file
     mtl::Buffer qdense, qhead;
     int quant = 30;         // the experts' and dense matrices' type: 30 = as in the GGUF, 8 = Q8_0
+    int exp_type[3] = {30, 30, 30};
     int head_type = 30;     // the MTP head: 30 = the trunk's output.weight itself, 8 = a Q8_0 copy
     std::string quantize();
     static constexpr uint64_t kQ8Header = 4096;
@@ -465,13 +469,14 @@ std::string Mtp::Impl::open(Model& mm, mtl::Context& c, int lib_, int chunk) {
     p_add = cx->pipeline(lib, "hy4_flash_add_f32");
     p_gate_mul = cx->pipeline(lib, "hy4_flash_gate_mul");
 
-    // the experts: BF16 gate / up / down, one slot holding all three
+    // the experts: BF16 (with optional Q8_0 derived cache) or native quantized types (GSQ-RCO trunks)
     const ExpertSlices& es = m->experts[(size_t) s.expert_ordinal];
-    for (int k = 0; k < 3; ++k)
-        if (es.type[k] != 30) return "the MTP block's experts are not BF16, which is what this implementation reads";
-    moe = MoeF32(*cx, lib, quant, quant, (uint32_t) latent, (uint32_t) eff);
+    const bool exps_bf16 = (es.type[0] == 30 && es.type[1] == 30 && es.type[2] == 30);
+    const bool use_q8_file = exps_bf16 && quant == 8;
+    for (int k = 0; k < 3; ++k) exp_type[k] = use_q8_file ? 8 : es.type[k];
+    moe = MoeF32(*cx, lib, exp_type[0], exp_type[1], exp_type[2], (uint32_t) latent, (uint32_t) eff);
     std::string expert_file = m->shard1_path;
-    if (quant == 8) {
+    if (use_q8_file) {
         // Q8_0 experts from a derived file, [all gates][all ups][all downs] like the GGUF (expert_file_q8)
         std::string err;
         expert_file = expert_file_q8(err);
@@ -480,8 +485,8 @@ std::string Mtp::Impl::open(Model& mm, mtl::Context& c, int lib_, int chunk) {
     uint64_t at = 0;
     for (int k = 0; k < 3; ++k) {
         sl_off[k] = at;
-        sl_bytes[k] = quant == 8 ? q8_matrix_bytes(k) : es.stride[k];
-        file_off[k] = quant == 8 ? kQ8Header + (uint64_t) k * (uint64_t) n_experts * sl_bytes[k] : es.off[k];
+        sl_bytes[k] = use_q8_file ? q8_matrix_bytes(k) : es.stride[k];
+        file_off[k] = use_q8_file ? kQ8Header + (uint64_t) k * (uint64_t) n_experts * sl_bytes[k] : es.off[k];
         at += (sl_bytes[k] + 16383) / 16384 * 16384;
     }
     slot_bytes = at;
@@ -544,8 +549,8 @@ std::string Mtp::Impl::open(Model& mm, mtl::Context& c, int lib_, int chunk) {
     ids = cx->alloc(4 * (size_t) topk);
     rw = f32((size_t) topk);
     rdown = f32((size_t) latent);
-    xp = f32(16);
-    hp = f32(16);
+    xp = f32(moe.gu_prep() ? moe.xp_floats(1) : 16);
+    hp = f32(moe.d_prep() ? moe.hp_floats((uint32_t) topk) : 16);
     hbuf = f32((size_t) topk * eff);
     ye = f32((size_t) topk * latent);
     mlat = f32((size_t) latent);
@@ -633,14 +638,19 @@ std::string Mtp::Impl::quantize() {
     }
     if (head_type == 8) {
         const gguf::Tensor* o = t[OUT];
-        if (o->type != 30) return "MTP: output.weight is not BF16, HY4_FLASH_MTP_HEAD=q8_0 expects it";
-        const uint32_t n_in = (uint32_t) o->shape[0];
-        qhead = cx->alloc((size_t) (rows_of(o) * hy4q::row_bytes(8, (int) n_in)));
-        bf16_to_q8((const uint16_t*) ((const uint8_t*) m->dense.ptr + o->offset), rows_of(o), n_in, qhead.as<uint8_t>(),
-                   threads);
-        wr[OUT] = WRef{&qhead, 0, 8};
-        std::fprintf(stderr, "strata_hy4_flash_metal: MTP head = a Q8_0 copy of output.weight (%.1f MB); the trunk's head is unchanged\n",
-                     qhead.bytes / 1e6);
+        if (o->type != 30) {
+            // Non-BF16 output.weight (e.g. GSQ-RCO IQ3_S/IQ4_XS/Q3_K/Q4_K): reuse trunk's head directly.
+            head_type = o->type;
+            wr[OUT] = WRef{&m->dense, o->offset, o->type};
+        } else {
+            const uint32_t n_in = (uint32_t) o->shape[0];
+            qhead = cx->alloc((size_t) (rows_of(o) * hy4q::row_bytes(8, (int) n_in)));
+            bf16_to_q8((const uint16_t*) ((const uint8_t*) m->dense.ptr + o->offset), rows_of(o), n_in, qhead.as<uint8_t>(),
+                       threads);
+            wr[OUT] = WRef{&qhead, 0, 8};
+            std::fprintf(stderr, "strata_hy4_flash_metal: MTP head = a Q8_0 copy of output.weight (%.1f MB); the trunk's head is unchanged\n",
+                         qhead.bytes / 1e6);
+        }
     }
     return {};
 }
@@ -885,7 +895,9 @@ void Mtp::Impl::encode_full_a(std::vector<mtl::Dispatch>& ds, int q, int r) {
                    (uint32_t) kSelCap,
                    (uint32_t) kSelCap,
                    0u,
-                   1.0f / std::sqrt((float) qk)};
+                   1.0f / std::sqrt((float) qk),
+                   0u,
+                   0};
         append_attn(ds, attn_sel,
                     {mtl::Arg::B(Q), mtl::Arg::B(kv), W(SINKS), mtl::Arg::B(sel), mtl::Arg::B(nsel),
                      mtl::Arg::B(pos1), mtl::Arg::B(sc), mtl::Arg::B(attn_o), mtl::Arg::V(a)},
@@ -963,8 +975,8 @@ void Mtp::Impl::encode_full_b1(std::vector<mtl::Dispatch>& ds, int r) {
     ma.down_off = sl_off[2];
     ma.gu_stride = slot_bytes;
     ma.d_stride = slot_bytes;
-    ma.gu_row = (uint32_t) hy4q::row_bytes(quant, latent);
-    ma.d_row = (uint32_t) hy4q::row_bytes(quant, eff);
+    ma.gu_row = (uint32_t) hy4q::row_bytes(exp_type[0], latent);
+    ma.d_row = (uint32_t) hy4q::row_bytes(exp_type[2], eff);
     ma.n_latent = (uint32_t) latent;
     ma.n_ff = (uint32_t) eff;
     ma.n_tok = 1;
@@ -976,7 +988,13 @@ void Mtp::Impl::encode_full_b1(std::vector<mtl::Dispatch>& ds, int r) {
     ma.off_ew = 3 * (uint32_t) topk + 1;
     ma.off_tokent = 4 * (uint32_t) topk + 1;
     ma.limit = clamp;
-    moe.append(ds, ma, pool, plan, rdown, 0, xp, hbuf, hp, ye, mlat, 0);
+    if (moe.split_gu()) {
+        MoeArgs ma_up = ma;
+        ma_up.gu_row = (uint32_t) hy4q::row_bytes(exp_type[1], latent);
+        moe.append_split(ds, ma, ma_up, pool, plan, rdown, 0, xp, hbuf, hp, ye, mlat, 0);
+    } else {
+        moe.append(ds, ma, pool, plan, rdown, 0, xp, hbuf, hp, ye, mlat, 0);
+    }
     gvs(RUP).append(ds, *wr[RUP].buf, wr[RUP].off, mlat, (uint32_t) latent, upo, un, 0, 1);
     {
         ElemArgs a{un, un, un, un};
@@ -1253,7 +1271,8 @@ MtpProbe mtp_probe_from_env() {
 }
 
 std::string speculative_greedy(Forward& fw, Mtp& mtp, std::vector<int32_t>& seq, int gen, int k, int context,
-                               MtpProbe probe, const std::function<void(int32_t)>& emit) {
+                               MtpProbe probe, const std::function<void(int32_t)>& emit,
+                               const std::function<bool()>& should_stop) {
     MtpStats& st = mtp.stats();
     const int vocab = fw.vocab();
     if (st.accept_hist.size() < (size_t) k + 1) st.accept_hist.assign((size_t) k + 1, 0);
@@ -1270,6 +1289,7 @@ std::string speculative_greedy(Forward& fw, Mtp& mtp, std::vector<int32_t>& seq,
         if (y < 0 || y >= vocab)
             return std::string(Forward::kNonfinite) + ": the head's argmax returned " + std::to_string(y);
         push(y);
+        if (should_stop && should_stop()) return {};
     }
     std::vector<int32_t> tmp, drafts, verify;
     // HY4_FLASH_MTP_DUMP=DIR: every round's first draft row (true token, trunk h) as (q, draft) + its s, and at the end
@@ -1278,7 +1298,7 @@ std::string speculative_greedy(Forward& fw, Mtp& mtp, std::vector<int32_t>& seq,
     std::vector<int32_t> dump_rows, dump_chain;
     std::vector<float> dump_s, dump_chain_h;
     const size_t nh = (size_t) (mtp.hidden(1) - mtp.hidden(0));
-    while (made < gen && (int) seq.size() < context) {
+    while (made < gen && (int) seq.size() < context && !(should_stop && should_stop())) {
         const int L = (int) seq.size() - 1;   // the trunk has run [0, L); seq[L] is the token to run next
         int kk = std::min({k, gen - made - 1, context - (int) seq.size() - 1, Forward::kMaxWindow - 1});
         kk = std::max(kk, 0);
@@ -1325,6 +1345,8 @@ std::string speculative_greedy(Forward& fw, Mtp& mtp, std::vector<int32_t>& seq,
             if (v < 0 || v >= vocab)
                 return std::string(Forward::kNonfinite) + ": the head's argmax returned " + std::to_string(v);
         int acc = probe == MtpProbe::accept_all ? kk : accept_prefix(drafts.data(), verify.data(), kk);
+        // Restore any overwritten SWA ring slots for rejected draft positions >= L + acc + 1.
+        if (acc < kk) fw.rollback_swa(L + acc + 1);
         // ---- commit: the trunk's h of positions L .. L + acc become hidden(L + 1 .. L + acc + 1)
         const double tc = mtl::now_s();
         mtp.set_hidden(L + 1, acc + 1, fw.result_norm());
@@ -1332,8 +1354,11 @@ std::string speculative_greedy(Forward& fw, Mtp& mtp, std::vector<int32_t>& seq,
         st.offered += (uint64_t) kk;
         st.accepted += (uint64_t) acc;
         if ((size_t) acc < st.accept_hist.size()) st.accept_hist[(size_t) acc]++;
-        for (int j = 0; j < acc && made < gen; ++j) push(drafts[(size_t) j]);
-        if (made < gen) push(verify[(size_t) acc]);
+        for (int j = 0; j < acc && made < gen; ++j) {
+            push(drafts[(size_t) j]);
+            if (should_stop && should_stop()) break;
+        }
+        if (made < gen && !(should_stop && should_stop())) push(verify[(size_t) acc]);
         st.commit_ms += (mtl::now_s() - tc) * 1e3;
     }
     if (dump_dir != nullptr) {

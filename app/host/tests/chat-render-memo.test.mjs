@@ -14,19 +14,23 @@ test('the message row is a memoised component', () => {
 });
 
 test('the list passes handlers whose identity never changes', () => {
-  assert.match(chat, /const messageHandlers = useMemo\(\(\) => \(\{[\s\S]*?\}\), \[\]\)/);
+  assert.match(chat, /const messageHandlers = useMemo\(\(\) => Object\.fromEntries\([^;]*latestHandlers\.current[^;]*\) as typeof handlers, \[\]\);/);
   for (const name of ['onEditPrompt', 'onPreview', 'onOpenTimeSkip', 'onOpenLink'])
-    assert.match(chat, new RegExp(`${name}=\{messageHandlers\.${name}\}`), name);
-  assert.doesNotMatch(chat, /onEditPrompt=\{editPrompt\}/);
+    assert.match(chat, new RegExp(`const handlers = \\{[^;]*\\b${name}: `), name);
+  assert.match(chat, /<Message key=[\s\S]{0,700}?\{\.\.\.messageHandlers\}\/>/);
+  assert.doesNotMatch(chat, /onEditPrompt=\{editPrompt\}|<Message [^/]*\{\.\.\.handlers\}/);
 });
 
 const store = readFileSync(resolve(import.meta.dirname, '../src/lib/store.ts'), 'utf8');
 
 test('streamed text and reasoning are applied in groups, and everything else applies what is waiting first', () => {
   assert.match(store, /const queueText = \(kind: 'reasoning' \| 'delta', text: string\)/);
-  assert.match(store, /waitingTimer \?\?= setTimeout\(flushWaiting, 90\)/);
+  assert.match(store, /const interval = foreground \? \(prose \? 48 : 90\) : 180/);
+  assert.match(store, /waitingTimer \?\?= setTimeout\(flushWaiting, Math.max\(0, interval - \(performance.now\(\) - lastPaint\)\)\)/);
   // the order of frames the person sees is the order written: a frame of any other kind flushes first
-  assert.match(store, /if \(type === 'delta' \|\| type === 'reasoning'\) \{ queueText\(type, String\(frame\.text \?\? ''\)\); return; \}\s*flushWaiting\(\);/);
+  const handler = store.slice(store.indexOf("if (type === 'delta' || type === 'reasoning') {"));
+  assert.match(handler, /^if [^{]+\{\s*if \(typeof frame\.text !== 'string'\) throw/);
+  assert.match(handler, /queueText\(type, frame\.text\);\s*return;\s*\}\s*flushWaiting\(\);/);
   // a failure or the end of the turn never leaves text behind
   assert.match(store, /\} catch \(err\) \{\s*flushWaiting\(\);/);
   assert.match(store, /\} finally \{\s*flushWaiting\(\);/);

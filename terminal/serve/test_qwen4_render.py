@@ -110,6 +110,51 @@ class ServiceHooks(Qwen4Family):
         svc.family = None
         return svc
 
+    def test_tail_keeps_one_level_after_the_same_tool_history(self):
+        svc = self.service()
+        svc.family, svc.effort_end = "qwen4", True
+        messages = [{"role": "system", "content": "Handle orders."}, {"role": "user", "content": "R" * 8200}]
+        tools = [{"type": "function", "function": {"name": "search", "parameters": {"type": "object", "properties": {}}}}]
+        for tools_arg in (None, tools):
+            reference = self.ct.render(messages, tools=tools_arg, add_generation_prompt=False)
+            head = "<|im_start|>system\nReasoning effort is set to high."
+            history = (reference.replace(head + "\n\n", "<|im_start|>system\n", 1) if tools_arg else
+                       reference.removeprefix(head + "<|im_end|>\n"))
+            for level in D.EFFORTS:
+                with self.subTest(level=level, tools=bool(tools_arg)):
+                    kw = D.effort_kwargs(level)
+                    prompt = svc.render_prompt(messages, tools_arg, kw)
+                    if level == "off":
+                        self.assertEqual(prompt, self.ct.render(messages, tools=tools_arg, **kw))
+                    else:
+                        directive = f"<|im_start|>system\nReasoning effort is set to {level}.<|im_end|>\n"
+                        self.assertEqual(prompt, history + directive + "<|im_start|>assistant\n<think>")
+
+    def test_tail_leaves_other_prompts_byte_identical(self):
+        svc = self.service()
+        svc.family = "qwen4"
+        long = [{"role": "user", "content": "Reference. " * 900}]
+        image = {"role": "user", "content": [{"type": "image", "image": "a.png"}]}
+        for messages, enabled in ((long, False), (USER, True), (long + [image], True),
+                                  (long + [{"role": "assistant", "content": "Continue me"}], True)):
+            svc.effort_end = enabled
+            for level in D.EFFORTS:
+                kw = D.effort_kwargs(level)
+                self.assertEqual(svc.render_prompt(messages, None, kw), self.ct.render(messages, **kw))
+
+    def test_short_pinned_head_uses_the_full_prompts_header_choice(self):
+        svc = self.service()
+        svc.family, svc.effort_end, svc.inkling = "qwen4", True, False
+        svc.tok, svc.literals = server.ByteTokenizer(), ()
+        first = {"role": "system", "content": "Answer in digits."}
+        for n in (10, 8500):
+            messages = [first, {"role": "user", "content": "a" * n}]
+            kw = D.effort_kwargs("low")
+            prompt = svc.render_prompt(messages, None, kw)
+            ids = svc.tok.encode(prompt, parse_special=True)
+            pin = svc.resolve_prefix({"messages": 1}, messages, None, kw, ids)
+            self.assertEqual(svc.tok.decode(ids[:pin["tokens"]]), prompt.split("<|im_start|>user")[0])
+
     def test_render_prompt_goes_through_the_dialect_for_the_family(self):
         svc = self.service()
         svc.set_family("qwen4")

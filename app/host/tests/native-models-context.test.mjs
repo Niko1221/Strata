@@ -24,7 +24,7 @@ test('ready models carry their window as context_length and meta.n_ctx; an unkno
   assert.ok(!('context_length' in unknown) && !('n_ctx' in unknown.meta), 'never reported as 0');
 });
 
-test('the host\'s /v1/models answers with these entries', () => {
+test('the host\'s /v1/models uses verified instances for these entries', () => {
   const src = readFileSync(new URL('../server/index.mjs', import.meta.url), 'utf8');
-  assert.match(src, /if\(path==='\/v1\/models'&&method==='GET'\)return json\(res,200,\{object:'list',data:nativeModelEntries\(native\.state\(\)\.instances\)\}\);/);
+  assert.match(src, /if\(path==='\/v1\/models'&&method==='GET'\)return json\(res,200,\{object:'list',data:nativeModelEntries\(native\.readyInstances\(\)\)\}\);/);
 });
