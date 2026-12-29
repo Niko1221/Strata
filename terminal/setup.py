@@ -925,10 +925,12 @@ HF_REVISIONS[hy4_gguf.COMPANION_REPO] = hy4_gguf.COMPANION_REVISION  # Strata's 
 HF_REVISIONS[glimmer_family.GSQ_REPO] = glimmer_family.GSQ_REVISION
 HF_REVISIONS[glimmer_family.UNSLOTH_REPO] = glimmer_family.UNSLOTH_REVISION
 HF_REVISIONS[glimmer_family.COMPANION_REPO] = glimmer_family.COMPANION_REVISION
+HF_REVISIONS[glimmer_family.ORA_REPO] = glimmer_family.ORA_REVISION
 HF_REVISIONS[glimmer_family.KUJIRACHAN_GSQ_REPO] = glimmer_family.KUJIRACHAN_GSQ_REVISION
 HF_REVISIONS[glimmer_family.KUJIRACHAN_UNSLOTH_REPO] = glimmer_family.KUJIRACHAN_UNSLOTH_REVISION
 MS_UNAVAILABLE_REPOS.update({
     hy4_gguf.GSQ_RCO_REPO,                                       # www.modelscope.cn only holds README/metadata for ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF
+    glimmer_family.ORA_REPO,
     glimmer_family.KUJIRACHAN_GSQ_REPO,
     glimmer_family.KUJIRACHAN_UNSLOTH_REPO,
 })
@@ -1104,6 +1106,7 @@ REPO_PINS = {
     glimmer_family.GSQ_REPO: glimmer_family.GSQ_FILES,
     glimmer_family.UNSLOTH_REPO: glimmer_family.UNSLOTH_FILES,
     glimmer_family.COMPANION_REPO: glimmer_family.META_FILES,
+    glimmer_family.ORA_REPO: glimmer_family.ORA_FILES,
     glimmer_family.KUJIRACHAN_GSQ_REPO: glimmer_family.KUJIRACHAN_GSQ_FILES,
     glimmer_family.KUJIRACHAN_UNSLOTH_REPO: glimmer_family.KUJIRACHAN_UNSLOTH_FILES,
 }

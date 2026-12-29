@@ -19,6 +19,7 @@ export const GLIMMER_ORDER = [
   'GSQ-RCO-IQ2_XS', 'GSQ-RCO-IQ2_S', 'GSQ-RCO-IQ3_XXS', 'GSQ-RCO-IQ3_S',
   'NVFP4', 'UD-Q4_K_XL', 'UD-IQ4_XS', 'UD-Q5_K_XL', 'UD-Q6_K_XL', 'Q8_0', 'BF16',
   'INT4-Q4_K',
+  'ORA-3.1BPW', 'ORA-2.5BPW',
   'GSQ-RCO-CHIPS-IQ2_XS', 'GSQ-RCO-CHIPS-IQ2_S', 'GSQ-RCO-CHIPS-IQ3_XXS', 'GSQ-RCO-CHIPS-IQ3_S',
   'CHIPS-NVFP4', 'CHIPS-UD-Q4_K_XL', 'CHIPS-UD-IQ4_XS', 'CHIPS-UD-Q5_K_XL', 'CHIPS-UD-Q6_K_XL', 'CHIPS-Q8_0', 'CHIPS-BF16',
 ] as const;
@@ -58,14 +59,15 @@ export function glimmerPicturesDevice(
 }
 
 export function glimmerRank(model: string, offered?: boolean): number {
-  if (offered === false) return 35;
+  if (offered === false) return 38;
   const i = GLIMMER_ORDER.indexOf(String(model).toUpperCase() as typeof GLIMMER_ORDER[number]);
   if (i >= 0) return i;
-  if (/^GSQ-RCO-CHIPS-/i.test(model)) return 16;
-  if (/^CHIPS-/i.test(model)) return 24;
+  if (/^ORA-/i.test(model)) return 14;
+  if (/^GSQ-RCO-CHIPS-/i.test(model)) return 18;
+  if (/^CHIPS-/i.test(model)) return 26;
   if (/^GSQ-RCO-/i.test(model)) return 4;
   if (/^(?:UD-|NVFP4|Q8_0|BF16)/i.test(model)) return 11;
-  return 28;
+  return 30;
 }
 
 export function orderGlimmerSizes<T extends { model: string; offered?: boolean; installed?: boolean; custom?: boolean }>(sizes: T[]): T[] {
@@ -74,6 +76,7 @@ export function orderGlimmerSizes<T extends { model: string; offered?: boolean; 
 }
 
 export function glimmerVersionLabel(model: string): string {
+  if (/^Ora-/i.test(model)) return `Ora Computing · ${model.replace(/^Ora-/i, '')}`;
   if (/^GSQ-RCO-CHiPS-/i.test(model)) return `Kujirachan CHiPS · GSQ-RCO ${model.replace(/^GSQ-RCO-CHiPS-/i, '')}`;
   if (/^CHiPS-/i.test(model)) return `Kujirachan CHiPS · ${model.replace(/^CHiPS-/i, '')}`;
   if (/^GSQ-RCO-/i.test(model)) return `GSQ-RCO · ${model.replace(/^GSQ-RCO-/i, '')}`;

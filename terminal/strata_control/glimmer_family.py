@@ -1,6 +1,6 @@
 """Meta Muse-Glimmer 1.5 30B (`strata-glimmer`) family metadata, quant catalog, and source helpers.
 
-Ordering policy: ISTA-DASLab (GSQ-RCO) -> Unsloth -> Meta official INT4-Q4_K -> Kujirachan CHiPS-Abliterated (GSQ-RCO & Unsloth).
+Ordering policy: ISTA-DASLab (GSQ-RCO) -> Unsloth -> Meta official INT4-Q4_K -> Ora Computing -> Kujirachan CHiPS-Abliterated (GSQ-RCO & Unsloth).
 Single-line release flip: update `GSQ_REPO` (and `terminal/data/glimmer-sources.json`).
 """
 
@@ -18,7 +18,7 @@ SHAPE = "glimmer"
 COMPONENT = "strata-glimmer"
 EXE = "strata-glimmer.exe" if os.name == "nt" else "strata-glimmer"
 TITLE = "Meta Muse-Glimmer 1.5 30B"
-BY = "Meta Superintelligence Labs (GSQ-RCO, Unsloth, Meta official, and Kujirachan CHiPS-Abliterated GGUF packs)"
+BY = "Meta Superintelligence Labs (GSQ-RCO, Unsloth, Meta official, Ora Computing, and Kujirachan CHiPS-Abliterated GGUF packs)"
 ORIGINAL_REPO = "meta-models/Muse-Glimmer-1.5-30B"
 
 # ---- Single-place HF repo configuration ----
@@ -28,6 +28,8 @@ UNSLOTH_REPO = "unsloth/Muse-Glimmer-1.5-30B-GGUF"
 UNSLOTH_REVISION = "3fd47b689ebdc2e160b537717cae869a85e1811a"
 COMPANION_REPO = "meta-models/Muse-Glimmer-1.5-30B-GGUF"
 COMPANION_REVISION = "916bf4e6737f6e99751310a7d4c569f21da516aa"
+ORA_REPO = "oracomputing/Muse-Glimmer-1.5-30B-Ora-GGUF"
+ORA_REVISION = "a3a81973fb4231246bbf498d35529167044295cf"
 KUJIRACHAN_GSQ_REPO = "Kujirachan/Muse-Glimmer-1.5-30B-GSQ-RCO-CHiPS-Abliterated-GGUF"
 KUJIRACHAN_GSQ_REVISION = "9e3e604a7b647394e010210f46a21a3c8cc1be33"
 KUJIRACHAN_UNSLOTH_REPO = "Kujirachan/Muse-Glimmer-1.5-30B-CHiPS-Abliterated-GGUF"
@@ -131,6 +133,11 @@ BUILD_ALIASES = {
     "Q4_K_M": "UD-Q4_K_XL",
     "UD-Q8_K_XL": "Q8_0",
     "Q8_K_XL": "Q8_0",
+    "3.1": "Ora-3.1bpw",
+    "3.1BPW": "Ora-3.1bpw",
+    "ORA-3.1": "Ora-3.1bpw",
+    "2.5BPW": "Ora-2.5bpw",
+    "ORA-2.5": "Ora-2.5bpw",
 }
 
 # ---- Meta official target + legacy Meta companions ----
@@ -142,6 +149,19 @@ META_FILES = {
     "mmproj-Muse-Glimmer-1.5-30B-INT4.gguf": (1_664_293_760, "7b7ccaf0d05732d42c6c41add16616086cffdf426c7c55b9460db82429da2827"),
 }
 META_FILE_BYTES = {k: v[0] for k, v in META_FILES.items()}
+
+# ---- Ora Computing calibrated low-bit GGUFs (oracomputing/Muse-Glimmer-1.5-30B-Ora-GGUF) ----
+ORA_BUILDS = ("Ora-3.1bpw", "Ora-2.5bpw")
+ORA_FILENAMES = {
+    "Ora-3.1bpw": "Muse-Glimmer-1.5-30B-Ora-3.1bpw.gguf",
+    "Ora-2.5bpw": "Muse-Glimmer-1.5-30B-Ora-2.5bpw.gguf",
+}
+#: Exact byte sizes and LFS SHA-256 digests from oracomputing/Muse-Glimmer-1.5-30B-Ora-GGUF @ ORA_REVISION.
+ORA_FILES = {
+    "Muse-Glimmer-1.5-30B-Ora-3.1bpw.gguf": (10_740_545_472, "96dafa5e967489dd0b4fdecd9a1854588f6b667bcc1e86de1534bd3ca9e63c52"),
+    "Muse-Glimmer-1.5-30B-Ora-2.5bpw.gguf": (8_878_616_000, "491b53f91011af31548a3857d96a7a54147b9c4d5191e0c2a1237671b41457ed"),
+}
+ORA_FILE_BYTES = {k: v[0] for k, v in ORA_FILES.items()}
 
 # ---- Kujirachan CHiPS-Abliterated GSQ-RCO 4-pack (Kujirachan/Muse-Glimmer-1.5-30B-GSQ-RCO-CHiPS-Abliterated-GGUF) ----
 KUJIRACHAN_GSQ_BUILDS = (
@@ -251,18 +271,19 @@ MMPROJ_FILES = (
     "mmproj-Muse-Glimmer-1.5-30B-Q4_K_M.gguf",
 )
 
-#: Ordered catalog: ISTA-DASLab GSQ-RCO -> Unsloth -> Meta official -> Kujirachan CHiPS-Abliterated (GSQ-RCO & Unsloth)
-BUILDS = GSQ_BUILDS + UNSLOTH_PRIMARY_BUILDS + META_BUILDS + KUJIRACHAN_GSQ_BUILDS + KUJIRACHAN_UNSLOTH_PRIMARY_BUILDS
-ALL_BUILDS = GSQ_BUILDS + UNSLOTH_BUILDS + META_BUILDS + KUJIRACHAN_GSQ_BUILDS + KUJIRACHAN_UNSLOTH_BUILDS
+#: Ordered catalog: ISTA-DASLab GSQ-RCO -> Unsloth -> Meta official -> Ora Computing -> Kujirachan CHiPS-Abliterated (GSQ-RCO & Unsloth)
+BUILDS = GSQ_BUILDS + UNSLOTH_PRIMARY_BUILDS + META_BUILDS + ORA_BUILDS + KUJIRACHAN_GSQ_BUILDS + KUJIRACHAN_UNSLOTH_PRIMARY_BUILDS
+ALL_BUILDS = GSQ_BUILDS + UNSLOTH_BUILDS + META_BUILDS + ORA_BUILDS + KUJIRACHAN_GSQ_BUILDS + KUJIRACHAN_UNSLOTH_BUILDS
 EXTENDED_BUILDS = UNSLOTH_EXTENDED_BUILDS + KUJIRACHAN_UNSLOTH_EXTENDED_BUILDS
 DEFAULT_BUILD = "GSQ-RCO-IQ3_S"
 
-MODEL_FILES = {**GSQ_FILENAMES, **UNSLOTH_FILENAMES, **META_FILENAMES, **KUJIRACHAN_GSQ_FILENAMES, **KUJIRACHAN_UNSLOTH_FILENAMES}
-FILE_PINS = {**GSQ_FILES, **UNSLOTH_FILES, **META_FILES, **KUJIRACHAN_GSQ_FILES, **KUJIRACHAN_UNSLOTH_FILES}
+MODEL_FILES = {**GSQ_FILENAMES, **UNSLOTH_FILENAMES, **META_FILENAMES, **ORA_FILENAMES, **KUJIRACHAN_GSQ_FILENAMES, **KUJIRACHAN_UNSLOTH_FILENAMES}
+FILE_PINS = {**GSQ_FILES, **UNSLOTH_FILES, **META_FILES, **ORA_FILES, **KUJIRACHAN_GSQ_FILES, **KUJIRACHAN_UNSLOTH_FILES}
 FILE_BYTES = {
     **{k: v[0] for k, v in GSQ_FILES.items()},
     **UNSLOTH_FILE_BYTES,
     **META_FILE_BYTES,
+    **ORA_FILE_BYTES,
     **KUJIRACHAN_FILE_BYTES,
 }
 
@@ -279,6 +300,8 @@ BUILD_ABOUT = {
     "Q8_0": "Unsloth Q8_0 (27.58 GiB): 8-bit reference-tier quant for 32 GB+ / UMA systems",
     "BF16": "Unsloth BF16 (51.90 GiB): full bfloat16 weights for 64-128 GB UMA / multi-GPU rigs",
     "INT4-Q4_K": "Meta official QAD INT4-Q4_K (14.61 GiB): official Meta quantized GGUF release",
+    "Ora-3.1bpw": "Ora Computing 3.1 bpw (10.00 GiB, 100.1% avg benchmark retention): mixed-precision calibrated GGUF for 12-16 GB cards with DFlash-2; shares DFlash-2 & Vision",
+    "Ora-2.5bpw": "Ora Computing 2.5 bpw v2 (8.27 GiB, 98.9% avg benchmark retention): ultra-compact calibrated GGUF for 10-16 GB cards with DFlash-2; shares DFlash-2 & Vision",
     "GSQ-RCO-CHiPS-IQ2_XS": "Kujirachan CHiPS-Abliterated GSQ-RCO IQ2_XS (2.50 bpw, 10.23 GiB): abliterated GSQ-RCO build (12/731 tensors edited, same size); shares DFlash-2 & Vision",
     "GSQ-RCO-CHiPS-IQ2_S": "Kujirachan CHiPS-Abliterated GSQ-RCO IQ2_S (2.75 bpw, 10.99 GiB): abliterated GSQ-RCO build (13/731 tensors edited, 0 loops); shares DFlash-2 & Vision",
     "GSQ-RCO-CHiPS-IQ3_XXS": "Kujirachan CHiPS-Abliterated GSQ-RCO IQ3_XXS (3.00 bpw, 11.76 GiB): recommended abliterated GSQ-RCO build for 16 GB cards (0 loops); shares DFlash-2 & Vision",
@@ -303,6 +326,7 @@ BUILD_CREDIT = {
     **{b: "GSQ + RCO by IST Austria DASLab, Apache-2.0" for b in GSQ_BUILDS},
     **{b: "Unsloth Dynamic quantization, Apache-2.0" for b in UNSLOTH_BUILDS},
     "INT4-Q4_K": "Meta official GGUF, Apache-2.0",
+    **{b: "Calibrated low-bit quantization by Ora Computing, Apache-2.0" for b in ORA_BUILDS},
     **{b: "CHiPS-Abliterated by Kujirachan (GSQ-RCO by IST Austria DASLab), Apache-2.0" for b in KUJIRACHAN_GSQ_BUILDS},
     **{b: "CHiPS-Abliterated by Kujirachan (Unsloth GGUF base), Apache-2.0" for b in KUJIRACHAN_UNSLOTH_BUILDS},
 }
@@ -525,6 +549,8 @@ def urls_for(filename: str, src: str | None = None) -> list[str]:
         return [f"{override.rstrip('/')}/{filename}"]
     if filename in GSQ_FILES:
         return [f"{hf_base(gsq_repo(), gsq_revision())}/{filename}"]
+    if filename in ORA_FILES or filename in ORA_FILENAMES.values():
+        return [f"{hf_base(ora_repo(), ora_revision())}/{filename}"]
     if filename in KUJIRACHAN_GSQ_FILES or filename in KUJIRACHAN_GSQ_FILENAMES.values():
         return [f"{hf_base(kujirachan_gsq_repo(), kujirachan_gsq_revision())}/{filename}"]
     if filename in KUJIRACHAN_UNSLOTH_FILES or filename in KUJIRACHAN_UNSLOTH_FILENAMES.values():
@@ -555,6 +581,8 @@ def build_repo(build: str) -> tuple[str, str, str]:
     b = resolve_build(build) or build
     if b in GSQ_FILENAMES:
         return gsq_repo(), gsq_revision(), GSQ_FILENAMES[b]
+    if b in ORA_FILENAMES:
+        return ora_repo(), ora_revision(), ORA_FILENAMES[b]
     if b in KUJIRACHAN_GSQ_FILENAMES:
         return kujirachan_gsq_repo(), kujirachan_gsq_revision(), KUJIRACHAN_GSQ_FILENAMES[b]
     if b in KUJIRACHAN_UNSLOTH_FILENAMES:
@@ -580,6 +608,8 @@ def sources_doc() -> dict:
             "released": False,
             "gsq_repo": GSQ_REPO,
             "gsq_revision": GSQ_REVISION,
+            "ora_repo": ORA_REPO,
+            "ora_revision": ORA_REVISION,
             "kujirachan_gsq_repo": KUJIRACHAN_GSQ_REPO,
             "kujirachan_gsq_revision": KUJIRACHAN_GSQ_REVISION,
             "kujirachan_unsloth_repo": KUJIRACHAN_UNSLOTH_REPO,
@@ -597,6 +627,18 @@ def gsq_revision() -> str:
     doc = sources_doc()
     rev = str(doc.get("gsq_revision") or "").strip()
     return rev or GSQ_REVISION
+
+
+def ora_repo() -> str:
+    doc = sources_doc()
+    repo = str(doc.get("ora_repo") or "").strip()
+    return repo or ORA_REPO
+
+
+def ora_revision() -> str:
+    doc = sources_doc()
+    rev = str(doc.get("ora_revision") or "").strip()
+    return rev or ORA_REVISION
 
 
 def kujirachan_gsq_repo() -> str:

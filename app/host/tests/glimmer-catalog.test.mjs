@@ -12,6 +12,10 @@ import {
   GLIMMER_GSQ_BUILDS,
   GLIMMER_GSQ_FILES,
   GLIMMER_UNSLOTH_BUILDS,
+  GLIMMER_ORA_REPO,
+  GLIMMER_ORA_REVISION,
+  GLIMMER_ORA_BUILDS,
+  GLIMMER_ORA_FILES,
   GLIMMER_KUJIRACHAN_GSQ_REPO,
   GLIMMER_KUJIRACHAN_GSQ_REVISION,
   GLIMMER_KUJIRACHAN_GSQ_BUILDS,
@@ -197,6 +201,29 @@ test('Kujirachan CHiPS-Abliterated Glimmer GSQ-RCO and Unsloth repos mirror Pyth
     );
   }
   for (const b of [...GLIMMER_KUJIRACHAN_GSQ_BUILDS, ...GLIMMER_KUJIRACHAN_UNSLOTH_BUILDS]) {
+    assert.ok(GLIMMER_MODELS.includes(b), `missing ${b} in GLIMMER_MODELS`);
+    assert.ok(tsCat.includes(`'${b.toUpperCase()}'`), `missing ${b.toUpperCase()} in GLIMMER_ORDER`);
+    assert.equal(looksLikeStrataModelId(`glimmer-${b.toLowerCase()}`), true);
+  }
+});
+
+test('Ora Computing Glimmer repo mirrors Python pins and download URLs', () => {
+  const pyFam = readFileSync(resolve(REPO, 'terminal/strata_control/glimmer_family.py'), 'utf8');
+  const tsCat = readFileSync(resolve(REPO, 'app/host/src/lib/glimmer-catalog.ts'), 'utf8');
+
+  assert.equal(GLIMMER_ORA_REPO, 'oracomputing/Muse-Glimmer-1.5-30B-Ora-GGUF');
+  assert.equal(GLIMMER_ORA_REVISION, 'a3a81973fb4231246bbf498d35529167044295cf');
+  assert.deepEqual(GLIMMER_ORA_BUILDS, ['Ora-3.1bpw', 'Ora-2.5bpw']);
+
+  for (const [fname, pin] of Object.entries(GLIMMER_ORA_FILES)) {
+    assert.ok(pyFam.includes(fname), `missing ${fname} in glimmer_family.py`);
+    assert.ok(pyFam.includes(pin.sha256), `missing sha256 for ${fname} in glimmer_family.py`);
+    assert.equal(
+      glimmerDownloadUrl(fname),
+      `https://huggingface.co/${GLIMMER_ORA_REPO}/resolve/${GLIMMER_ORA_REVISION}/${fname}`,
+    );
+  }
+  for (const b of GLIMMER_ORA_BUILDS) {
     assert.ok(GLIMMER_MODELS.includes(b), `missing ${b} in GLIMMER_MODELS`);
     assert.ok(tsCat.includes(`'${b.toUpperCase()}'`), `missing ${b.toUpperCase()} in GLIMMER_ORDER`);
     assert.equal(looksLikeStrataModelId(`glimmer-${b.toLowerCase()}`), true);
