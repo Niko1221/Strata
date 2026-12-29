@@ -1750,14 +1750,18 @@ catch (sycl::exception const &exc) {
   std::exit(1);
 }
 
-void MtpDrafter::kv_restore(int64_t upto) {
+bool MtpDrafter::kv_restore(int64_t upto, std::string& err) try {
     const OnDevice on_device(device_);
-    if (st_.kv_mode != 2 || upto <= 0) return;
+    if (st_.kv_mode != 2 || upto <= 0) return true;
     // the ring's blocks below `upto`, from the host copy: a checkpoint resume may have left later cells in them
     const strata::kernels::QsaShapes s = shapes_of(*g_);
     const int64_t b1 = (upto + s.page_size - 1) / s.page_size, b0 = std::max<int64_t>(0, b1 - st_.n_slots);
     strata::kernels::kv_ring_restore(qsa_attn_pools(st_), st_.host, qsa_kv_format(st_), b0, b1, st_.n_slots, s, cs_);
-    cs_->wait();
+    cs_->wait_and_throw();
+    return true;
+} catch (sycl::exception const& e) {
+    err = std::string("mtp: restoring the K/V ring: ") + e.what();
+    return false;
 }
 
 bool MtpDrafter::prepare_prefill(std::string &err) try {

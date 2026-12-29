@@ -93180,6 +93180,55 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_SPILL_FRONTEND_SHA256",
+   "backends": [
+    "cuda-hip",
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 18742,
+     "backend": "cuda-hip",
+     "fn": "value"
+    },
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 18786,
+     "backend": "cuda-hip",
+     "fn": "value"
+    },
+    {
+     "file": "engine/sycl/src/program/generate.cpp",
+     "line": 9197,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/program/generate.cpp",
+     "line": 9233,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MULTI_GPU.md:153"
+   ],
+   "status": "default",
+   "owner": "program",
+   "note": "The server binds split snapshots to the tokenizer, template and picture processing. A missing or invalid digest disables only split spill.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_SPILL_OFF",
    "backends": [
     "cuda-hip"

@@ -2688,15 +2688,18 @@ bool MtpDrafter::capture_cond_chain(int T, int max_steps, bool coupled, int tier
     return false;
 }
 
-void MtpDrafter::kv_restore(int64_t upto) {
+bool MtpDrafter::kv_restore(int64_t upto, std::string& err) {
     const OnDevice on_device(device_);
-    drain_pending_const();
-    if (st_.kv_mode != 2 || upto <= 0) return;
+    if (!drain_pending(err)) return false;
+    if (st_.kv_mode != 2 || upto <= 0) return true;
     // the ring's blocks below `upto`, from the host copy: a checkpoint resume may have left later cells in them
     const strata::kernels::QsaShapes s = shapes_of(*g_);
     const int64_t b1 = (upto + s.page_size - 1) / s.page_size, b0 = std::max<int64_t>(0, b1 - st_.n_slots);
     strata::kernels::kv_ring_restore(qsa_attn_pools(st_), st_.host, qsa_kv_format(st_), b0, b1, st_.n_slots, s, cs_);
-    cudaStreamSynchronize(cs_);
+    const auto status = cudaStreamSynchronize(cs_);
+    if (status == cudaSuccess) return true;
+    err = std::string("mtp: restoring the K/V ring: ") + cudaGetErrorString(status);
+    return false;
 }
 
 bool MtpDrafter::prepare_prefill(std::string& err) {
