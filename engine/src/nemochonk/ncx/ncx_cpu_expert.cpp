@@ -244,9 +244,10 @@ struct NcxCpuExpertPool::Impl {
     std::unique_ptr<std::atomic<int>[]> p1_left;   // per job
     int p1_cap = 0;
 
-    // int8 activation mode (S2_E8P / S3_K kernels that take QAct)
+    // int8 activation mode (S2_E8P / S3_K / MXFP4 kernels that take QAct)
     RowsDotQFn qdot = nullptr;
     bool use_q = false;
+    bool allow_avxvnni = true;
     uint8_t s3perm[64] = {};     // S3_K activation order of the active int8 kernels
     struct QBuf {
         std::vector<int8_t> qn, qs, qm;
@@ -498,11 +499,11 @@ bool NcxCpuExpertPool::force_isa(const char* name) {
     }
 #if defined(NCX_CPUX_HAVE_X86)
     else if (!std::strcmp(name, "avx2") && cpu_has("avx2")) {
-        I.dot = rows_dot_avx2; I.dotm = rows_dot_m_avx2; I.iq_dot = rows_dot_iq_avx2; I.iq_dotm = rows_dot_iq_m_avx2; I.iq_quant = quantize_q8k_avx2_buf; I.iq_qdot = rows_dot_iq_q8k_avx2; I.post = post128_avx2; I.isa_name = "avx2";
+        I.dot = rows_dot_avx2; I.dotm = rows_dot_m_avx2; I.iq_dot = rows_dot_iq_avx2; I.iq_dotm = rows_dot_iq_m_avx2; I.iq_quant = quantize_q8k_avx2_buf; I.iq_qdot = rows_dot_iq_q8k_avx2; I.post = post128_avx2; I.isa_name = "avx2"; I.allow_avxvnni = false;
     }
 #if defined(NCX_CPUX_HAVE_AVXVNNI)
     else if (!std::strcmp(name, "avxvnni") && cpu_has("avxvnni")) {
-        I.dot = rows_dot_avx2; I.dotm = rows_dot_m_avx2; I.iq_dot = rows_dot_iq_avxvnni; I.iq_dotm = rows_dot_iq_m_avxvnni; I.iq_quant = quantize_q8k_avx2_buf; I.iq_qdot = rows_dot_iq_q8k_avxvnni; I.post = post128_avx2; I.isa_name = "avxvnni";
+        I.dot = rows_dot_avx2; I.dotm = rows_dot_m_avx2; I.iq_dot = rows_dot_iq_avxvnni; I.iq_dotm = rows_dot_iq_m_avxvnni; I.iq_quant = quantize_q8k_avx2_buf; I.iq_qdot = rows_dot_iq_q8k_avxvnni; I.post = post128_avx2; I.isa_name = "avxvnni"; I.allow_avxvnni = true;
     }
 #endif
     else if (!std::strcmp(name, "avx512") && cpu_has("avx512")) {
@@ -527,7 +528,14 @@ bool NcxCpuExpertPool::set_int8(bool on) {
         for (int p = 0; p < 64; ++p) I.s3perm[p] = (uint8_t)s3_perm_elem(p);
         I.use_q = true;
     } else if (on && I.dot == rows_dot_avx2) {
-        I.qdot = rows_dot_q_avx2;
+#if defined(NCX_CPUX_HAVE_AVXVNNI)
+        if (I.allow_avxvnni && cpu_has("avxvnni")) {
+            I.qdot = rows_dot_q_avxvnni;
+        } else
+#endif
+        {
+            I.qdot = rows_dot_q_avx2;
+        }
         for (int p = 0; p < 64; ++p) I.s3perm[p] = (uint8_t)s3_perm_elem_avx2(p);
         I.use_q = true;
     }

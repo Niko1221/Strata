@@ -125,6 +125,10 @@ void rows_dot_q_avx512vnni(const Tables& T, int code, const uint8_t* base, int r
                            const float* x, const QAct& q, float* out);
 void rows_dot_q_avx2(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows,
                      const float* x, const QAct& q, float* out);
+#if defined(NCX_CPUX_HAVE_AVXVNNI)
+void rows_dot_q_avxvnni(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows,
+                        const float* x, const QAct& q, float* out);
+#endif
 void rows_dot_avx2(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows, const float* x,
                    float* out);
 void rows_dot_avx512(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows, const float* x,
