@@ -539,7 +539,13 @@ int main() {
             t.join();
             check(w.wait_idle_until(std::chrono::steady_clock::now() + 5s), "wait_idle_until returns true once drained");
             check(third_in.load() && w.idle(), "the queue drains");
+            held = 0;
+            w.for_each_held([&](const int&) { ++held; });
+            check(held == 3, "the idle writer still holds all three completions, including the failed write");
             auto done = w.take_done();
+            held = 0;
+            w.for_each_held([&](const int&) { ++held; });
+            check(held == 0, "take_done transfers the held images to the caller");
             check(done.size() == 3 && done[0].item == 1 && done[0].serial == 10 && done[1].item == 2 && done[1].serial == 20 &&
                   done[2].item == 3 && done[2].serial == 0, "written in order, each handed back with its serial (0: failed)");
             check(order == std::vector<int>({1, 2, 3}) && w.take_done().empty(), "handed back once");
