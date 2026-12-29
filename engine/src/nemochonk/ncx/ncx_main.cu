@@ -5027,8 +5027,8 @@ bool Engine::ensure_kv_for(int tokens) {
             // The KV and the margin must fit; the rest of the headroom is only taken while at least half of the hot slots stay.
             const size_t must = need_kv + margin > fb ? need_kv + margin - fb : 0;
             const size_t want = need_kv + kv_headroom - fb;
-            const size_t half = tier.slot_off[(size_t)(tier.nhot / 2)];
-            const size_t spare = pool_arena.mapped_bytes() > half ? pool_arena.mapped_bytes() - half : 0;
+            const size_t last = (size_t)((tier.nhot + 1) / 2 - 1);  // last protected slot
+            const size_t spare = pool_arena.trimmable(tier.slot_off[last] + tier.slot_cap[last]);
             const size_t take = std::max(must, std::min(want, spare));
             if (take > 0) {
                 shrink_hot_pool_for_kv(take);
