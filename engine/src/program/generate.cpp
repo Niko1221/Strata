@@ -9052,6 +9052,30 @@ int main(int argc, char** argv) {
         if (kqp_spill_on && !strata::core::kqp_profile_is_uniform(profile, g.n_layers, g.n_expert)) {
             kqp_spill_calibrated_strp = true;
         }
+#ifdef STRATA_Q4_LITE
+        // L7: automatically upgrade uniform 40x256 Qwen4 expert profiles to the calibrated STRP ranking
+        // (`qwen4_strp_ranks.bin`) with 0 env vars unless STRATA_NO_STRP_PROFILE=1 opts out.
+        const bool strp_auto_ok = [] {
+            const char* v = ::strata::program::RuntimeConfig::value("STRATA_NO_STRP_PROFILE");
+            return v == nullptr || v[0] == '\0' || v[0] == '0';
+        }();
+        if ((kqp_spill_on || strp_auto_ok) && strata::core::kqp_profile_is_uniform(profile, g.n_layers, g.n_expert) &&
+            g.n_layers == 40 && g.n_expert == 256) {
+            const std::string strp_path = strata::core::kqp_find_strp_profile(o.expert_profile, o.pack, argc > 0 && argv[0] ? argv[0] : "");
+            if (!strp_path.empty()) {
+                std::vector<std::pair<int32_t, int32_t>> cal;
+                int64_t cslots = 0;
+                std::string cerr;
+                if (strata::core::read_expert_profile(strp_path, g.n_layers, g.n_expert, cal, cslots, cerr) && !cal.empty()) {
+                    profile.swap(cal);
+                    pslots = cslots;
+                    kqp_spill_calibrated_strp = true;
+                    std::fprintf(stderr, "strata generate: L7: upgraded uniform expert profile -> calibrated STRP (%s)\n",
+                                 strp_path.c_str());
+                }
+            }
+        }
+#else
         if (kqp_spill_on && strata::core::kqp_profile_is_uniform(profile, g.n_layers, g.n_expert) &&
             g.n_layers == 40 && g.n_expert == 256) {
             const std::string strp_path = strata::core::kqp_find_strp_profile(o.expert_profile, o.pack, argc > 0 && argv[0] ? argv[0] : "");
@@ -9068,6 +9092,7 @@ int main(int argc, char** argv) {
                 }
             }
         }
+#endif
         // An explicit number truncates the ranked list ("what would 2,000 slots give" without rebuilding the
         // file).  `--expert-cache 0` used to take the count the profile was built for; the profile now ranks
         // every pair (issue #46: a card that holds more than the old 8,000 used to stop there), so it means auto.

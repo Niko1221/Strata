@@ -279,6 +279,10 @@ def main() -> int:
         for arch in archs:
             for src_tbl in sorted(roc_dir.glob(f"{arch}-rocblas-*.txt")):
                 shutil.copy2(src_tbl, stage / ht.TABLE_DIR / src_tbl.name)
+    # Stage calibrated Qwen4 STRP expert profile next to strata.exe (L7: zero-env auto-discovery).
+    strp_src = ROOT / "data" / "qwen4_strp_ranks.bin"
+    if strp_src.is_file():
+        shutil.copy2(strp_src, stage / strp_src.name)
     z = a.out / ASSET
     z.unlink(missing_ok=True)
     with zipfile.ZipFile(z, "w", zipfile.ZIP_DEFLATED, compresslevel=9, strict_timestamps=False) as f:
