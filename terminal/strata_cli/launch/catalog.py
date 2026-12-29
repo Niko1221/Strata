@@ -731,13 +731,15 @@ class Catalog:
                     pass
             return total_b / 1e9
 
-        families = _all_families(self) if base is not None and rows else None
+        families = None                                    # read at the first row that needs its folder
         for r in rows:
             if r.installed or r.verdict in (NO, DISK) or (own is not None and (r.family, r.model) == tuple(own)):
                 continue
             got = 0.0
             if base is not None:
                 try:
+                    if families is None:
+                        families = _all_families(self)
                     folder = self.model_folder(base, r.family, r.model, families)
                     if r.family == "hy4-flash":
                         from strata_control import hy4_family, hy4_gguf

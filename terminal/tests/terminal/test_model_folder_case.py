@@ -74,6 +74,13 @@ class ModelFolderCase(unittest.TestCase):
         self.assertEqual(tables.call_count, 1)
         self.assertEqual([r.verdict for r in rows], ["disk"] * 3)
 
+    def test_the_disk_check_does_not_read_the_model_tables_when_everything_is_installed(self):
+        rows = [ModelRow("qwen", "", m, m, "", 80.0, 0, 0, 0, "fits", "", False, False, True) for m in ("IQ3_S", "IQ4_S")]
+        with mock.patch.object(self.cat, "tables", wraps=self.cat.tables) as tables:
+            Catalog.apply_disk(self.cat, rows, {"disk_free_gb": 1.0})
+        self.assertEqual(tables.call_count, 0)
+        self.assertEqual([r.verdict for r in rows], ["fits"] * 2)
+
     def test_a_folder_that_differs_only_in_case_is_found(self):
         (self.data / "models" / "Iq3_S").mkdir(parents=True)
         self.assertEqual(self.cat.model_folder(self.data, "qwen", "IQ3_S").name, "Iq3_S")
