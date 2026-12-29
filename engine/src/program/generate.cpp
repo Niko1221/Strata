@@ -5212,11 +5212,11 @@ int main(int argc, char** argv) {
         else if (a == "--mongrel-kv-hmac-key") o.mongrelkv.hmac_key = next("--mongrel-kv-hmac-key");
         else if (a == "--mongrel-kv-hmac-key-file") {
             const std::string p = next("--mongrel-kv-hmac-key-file");
-            std::ifstream kf(p, std::ios::binary);
-            if (!kf) { std::fprintf(stderr, "strata generate: cannot open --mongrel-kv-hmac-key-file '%s'\n", p.c_str()); return 2; }
-            std::string raw((std::istreambuf_iterator<char>(kf)), std::istreambuf_iterator<char>());
-            while (!raw.empty() && (raw.back() == '\n' || raw.back() == '\r')) raw.pop_back();
-            if (raw.empty()) { std::fprintf(stderr, "strata generate: --mongrel-kv-hmac-key-file '%s' is empty\n", p.c_str()); return 2; }
+            std::string raw, kf_err;
+            if (strata::core::mongrelkv_read_hmac_key_file(p, raw, kf_err) != strata::core::MongrelKvStatus::Ok) {
+                std::fprintf(stderr, "strata generate: %s\n", kf_err.c_str());
+                return 2;
+            }
             o.mongrelkv.hmac_key = std::move(raw);
         }
         else if (a == "--mongrel-kv-require-hmac") o.mongrelkv.require_hmac = true;

@@ -731,12 +731,16 @@ class TestStrataMongrelKVServer(unittest.TestCase):
                 {"thinking": True},
                 {"reasoning": {"effort": "medium"}},
                 {"reasoning": {"max_tokens": 256}},
+                {"reasoning": {}},
                 {"reasoning_effort": "low"},
+                {"effort": "high"},
+                {"effort_name": "medium"},
                 {"output_config": {"effort": "high"}},
                 {"reasoning_budget_tokens": 2048},
                 {"thinking_token_budget": 1024},
                 {"thinking_budget": 512},
                 {"thinking_budget_tokens": 256},
+                {"max_thinking_tokens": 64},
                 {"reasoning_max_tokens": 128},
                 {"preserve_thinking": True},
             ):
@@ -746,6 +750,28 @@ class TestStrataMongrelKVServer(unittest.TestCase):
                         req_bad, policy=pol, store=None, model_arch="qwen4exp", family="qwen4", is_mock=False,
                     )
                 self.assertEqual(cm.exception.code, "security_violation", f"bad code for {bypass}")
+
+            # PR-review regression: load_hmac_key_file enforces O_NOFOLLOW, S_ISREG, 0600, <= 4096 B.
+            k_ok = root / "hmac_ok.key"
+            k_ok.write_bytes(b"supersecret\n")
+            os.chmod(k_ok, 0o600)
+            self.assertEqual(mk_srv.load_hmac_key_file(k_ok), b"supersecret")
+
+            k_644 = root / "hmac_644.key"
+            k_644.write_bytes(b"supersecret")
+            os.chmod(k_644, 0o644)
+            with self.assertRaises(mk_srv.MongrelKVRequestError):
+                mk_srv.load_hmac_key_file(k_644)
+
+            k_sym = root / "hmac_sym.key"
+            os.symlink(k_ok, k_sym)
+            with self.assertRaises(mk_srv.MongrelKVRequestError):
+                mk_srv.load_hmac_key_file(k_sym)
+
+            k_fifo = root / "hmac_fifo.key"
+            os.mkfifo(k_fifo, 0o600)
+            with self.assertRaises(mk_srv.MongrelKVRequestError):
+                mk_srv.load_hmac_key_file(k_fifo)
 
 
 if __name__ == "__main__":

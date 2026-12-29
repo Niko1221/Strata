@@ -13517,7 +13517,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     if a.mongrel_kv_hmac_key is not None:
         mk_hmac = a.mongrel_kv_hmac_key.encode("utf-8")
     elif a.mongrel_kv_hmac_key_file:
-        mk_hmac = Path(a.mongrel_kv_hmac_key_file).read_bytes().strip()
+        try:
+            mk_hmac = mongrelkv_srv.load_hmac_key_file(a.mongrel_kv_hmac_key_file)
+        except mongrelkv_srv.MongrelKVRequestError as exc:
+            raise SystemExit(f"[strata] MongrelKV HMAC key file error: {exc}") from None
     elif isinstance(cfg.get("mongrel_kv_hmac_key"), str) and cfg["mongrel_kv_hmac_key"]:
         mk_hmac = cfg["mongrel_kv_hmac_key"].encode("utf-8")
     mk_dirs = tuple(a.enable_mongrel_kv_dir or cfg.get("mongrel_kv_dirs") or ())
