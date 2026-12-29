@@ -9132,6 +9132,17 @@ def nemochonk_off_cleaner(a, drafting_on: bool):
     return clean
 
 
+def nemochonk_saved_off(cfg_path: Path, adopted: Path | None) -> bool:
+    """Whether the run config this setup run replaces (this folder's, else the earlier install's of the same name) has the Draft layer Off."""
+    path = cfg_path if cfg_path.is_file() else adopted
+    if path is None or path.name != cfg_path.name:
+        return False
+    try:
+        return draft_layer.is_off(json.loads(path.read_text(encoding="utf-8-sig")))
+    except (OSError, ValueError):
+        return False
+
+
 def carry_profile_args(old: dict, cfg: dict) -> list[str]:
     """#775: a learned expert profile the user wired in by hand (--expert-profile <their file>, --expert-profile-save
     <file>) survives a setup run: setup writes the shipped profile, which a measured one of their own beats (2.5-3.1x at
@@ -18512,6 +18523,8 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
         fail(f"no NemoChonk model file was found in {a.gguf_dir}", "name the .strata, .gguf file or the folder of the original model files")
     ok(f"size: {model}" + ("" if (a.model or local is not None) else "   (chosen for this PC; --model GSQ-RCO-IQ3_S / GSQ-RCO-IQ2_XXS / Ultra / Compact names one)"))
     tag = run_tag(a, family, fam, model)
+    if getattr(a, "mtp", None) is None and nemochonk_saved_off(home() / f"strata-{tag.lower()}.json", adopted):
+        a.mtp = "off"                                  # an Off kept from an earlier run (only `--mtp on` clears it): the plan and the arguments leave the drafter out too
     ctx = a.context or nemochonk_family.DEFAULT_CONTEXT
     if not a.context:
         ctxs = nemochonk_family.CONTEXTS
