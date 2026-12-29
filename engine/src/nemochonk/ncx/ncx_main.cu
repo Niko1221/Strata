@@ -6393,7 +6393,11 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
     const bool eff_kv_is_host_pre = kv_stream_on && (eff_kc == d.kc || eff_vc == d.vc);
     const bool need_host_mqa_hot = !use_planar && kv_stream_on && kv_hot_on && eff_kv_is_host_pre && d.kv_stream.hot_cache_ready &&
                                    sparse != nullptr && (d.kv_stream.hot_cache_engaged || p0 + T > d.kv_stream.res_cells);
-    if (need_host_mqa_hot && T <= 8) {
+    const int hot_eff_sink = ncx::kKvHotSinkSlots < d.kv_stream.res_cells ? ncx::kKvHotSinkSlots : 0;
+    const int hot_ring_avail = need_host_mqa_hot ? std::max(DSA_TOPK, d.kv_stream.res_cells - hot_eff_sink) : 0;
+    const int hot_max_t = need_host_mqa_hot ? std::min(8, std::max(1, hot_ring_avail / DSA_TOPK)) : 0;
+    const bool hot_fits_one = need_host_mqa_hot && T <= hot_max_t;
+    if (hot_fits_one) {
         if (!d.kv_stream.hot_cache_engaged) {
             if (d.kv_stream.prefix_written > 0) {
                 ncx::launch_kv_hot_init_prefix(d.kv_stream.d_tok_to_slot, d.kv_stream.d_slot_tok,
@@ -6427,10 +6431,8 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
             std::exit(2);
         }
         ++sm120_planar_kv_attn_hits;
-    } else if (need_host_mqa_hot && T > 8) {
-        // Fallback when 1-layer VRAM mirror did not fit (e.g., 1M ctx on 8 GB):
-        // micro-batch through VRAM hot-page cache so adjacent prefill tokens share cached KV pages instead of
-        // repeating 2 MB/token of uncached zero-copy PCIe reads!
+    } else if (need_host_mqa_hot && !hot_fits_one) {
+        // Sub-batch through VRAM hot-page cache whenever T exceeds ring capacity (verify windows at small --kv-resident or T>8 prefill fallback)
         if (!d.kv_stream.hot_cache_engaged) {
             if (d.kv_stream.prefix_written > 0) {
                 ncx::launch_kv_hot_init_prefix(d.kv_stream.d_tok_to_slot, d.kv_stream.d_slot_tok,
@@ -6438,8 +6440,7 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
             }
             d.kv_stream.hot_cache_engaged = true;
         }
-        const int ring_avail = std::max(DSA_TOPK, d.kv_stream.res_cells - ncx::kKvHotSinkSlots);
-        const int sub_T = std::min(8, std::max(1, ring_avail / DSA_TOPK - 1));
+        const int sub_T = hot_max_t;
         const bool sm80 = nc_device_sm_version(0) >= 80;
         for (int t0 = 0; t0 < T; t0 += sub_T) {
             const int tb = std::min(sub_T, T - t0);

@@ -2698,7 +2698,7 @@ __global__ void k_kv_hot_plan(const int32_t* __restrict__ topk_in,
         } else {
             const int32_t s = tok_to_slot[tok];
             if (s >= 0) {
-                slot_epoch[s] = ep;
+                atomicExch(&slot_epoch[s], ep);
                 topk_out[i] = s;
                 ++local_hits;
             } else {
