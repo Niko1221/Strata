@@ -14074,6 +14074,13 @@ int main(int argc, char** argv) {
         int failed = 0;
         int zero_reads = 0;
         bool tried_chunked_vmm = false;
+#ifdef STRATA_Q4_LITE
+        const int orig_expert_cache = o.expert_cache;
+        const std::vector<int64_t> orig_sized_slots = sized_slots;
+        const int64_t orig_cache_bytes = cache_bytes();
+        int shrink_steps = 0;
+        bool regrew_once = false;
+#endif
         for (int attempt = 0;; ++attempt) {
             bool ok = false;
             if (fake_fails > 0) {
@@ -14105,12 +14112,25 @@ int main(int argc, char** argv) {
                     continue;
                 }
 #endif
+#ifdef STRATA_Q4_LITE
+                // F14: step down by 1/16 for the first 16 OOM tries, then quarter-step (3/4) down to the
+                // working floor instead of giving up at ~35.6% of the initial estimate.
+                const int64_t cur_cb = cache_bytes();
+                const int64_t next_cb = failed < 16 ? (cur_cb * 15 / 16) : (cur_cb * 3 / 4);
+                if (auto_cache && failed < 32 && next_cb < cur_cb && shrink_to(next_cb)) {
+                    ++failed;
+                    std::fprintf(stderr, "strata generate: %s%s; trying a smaller expert cache (%s step %d): %d slots\n",
+                                 err.c_str(), commit, failed <= 16 ? "15/16" : "3/4", failed, o.expert_cache);
+                    continue;
+                }
+#else
                 if (auto_cache && failed < 16 && shrink_to(cache_bytes() * 15 / 16)) {
                     ++failed;
                     std::fprintf(stderr, "strata generate: %s%s; trying a smaller expert cache: %d slots\n", err.c_str(),
                                  commit, o.expert_cache);
                     continue;
                 }
+#endif
                 std::fprintf(stderr, "strata generate: %s\n", err.c_str());
 #if defined(_WIN32)
                 std::fprintf(stderr, "strata generate: on Windows the graphics card's memory also needs room in the page "
@@ -14124,6 +14144,22 @@ int main(int argc, char** argv) {
             cudaDeviceSynchronize();
             size_t free_b = 0, total_b = 0;
             free_b = strata::core::device_free_bytes(); (void) total_b;
+#ifdef STRATA_Q4_LITE
+            // F19 (#11906/#12159): retry transient <16 MiB free VRAM reads (WDDM / driver hiccups) with
+            // backoff before shrinking the expert cache.
+            if (free_b < ((size_t) 16 << 20)) {
+                static constexpr int kBackoffMs[3] = {50, 100, 200};
+                for (int r = 0; r < 3 && free_b < ((size_t) 16 << 20); ++r) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(kBackoffMs[r]));
+                    cudaDeviceSynchronize();
+                    free_b = strata::core::device_free_bytes();
+                }
+                if (free_b >= ((size_t) 16 << 20)) {
+                    std::fprintf(stderr, "strata generate: transient low-VRAM read recovered to %lld MiB free after retry\n",
+                                 (long long) (free_b >> 20));
+                }
+            }
+#endif
             // #6128: include mtp_bind, owned prefill buffers, and unpriced late allocations (cuBLAS, verify, graph
             // capture) in `want` so shrinking stops ONLY when post-load free VRAM stays >= vram_reserve_mib!
             int64_t eff_reserve_mib = o.vram_reserve_mib;
@@ -14134,7 +14170,30 @@ int main(int argc, char** argv) {
             g_cache_free_after_write_mib.store((int64_t) (free_b >> 20));
             g_cache_priced_bound_mib.store((pipe_first + post_cache_extra_b - post_cache_late_b) >> 20);
             g_cache_priced_late_mib.store(post_cache_late_b >> 20);
+#ifdef STRATA_Q4_LITE
+            if ((int64_t) free_b >= want - slack) {
+                // F19 (#11906): if earlier transient shrink overshot and free VRAM rebounded > 512 MiB above
+                // `want`, regrow the expert cache once so gigabytes of usable VRAM are not left idle.
+                if (shrink_steps > 0 && !regrew_once && (int64_t) free_b > want + (512ll << 20) &&
+                    xcache.bytes() < orig_cache_bytes) {
+                    const int64_t surplus = (int64_t) free_b - want - (128ll << 20);
+                    const int64_t target_b = std::min<int64_t>(orig_cache_bytes, xcache.bytes() + surplus);
+                    if (target_b > xcache.bytes() + (256ll << 20)) {
+                        regrew_once = true;
+                        std::fprintf(stderr, "strata generate: %lld MiB free after shrink (surplus %lld MiB above %lld MiB want); "
+                                             "regrowing expert cache to reclaim idle VRAM\n",
+                                     (long long) (free_b >> 20), (long long) (surplus >> 20), (long long) (want >> 20));
+                        xcache.close();
+                        o.expert_cache = orig_expert_cache;
+                        sized_slots = orig_sized_slots;
+                        if (shrink_to(target_b)) continue;
+                    }
+                }
+                break;
+            }
+#else
             if ((int64_t) free_b >= want - slack) break;
+#endif
             // short by (want - free); a figure of 0 only says "at least": the first two such reads give back 1 GiB
             // each (under WDDM the free figure read before the allocation runs ~0.7 GiB high), later ones a quarter
             int64_t give = want - (int64_t) free_b + (64ll << 20);
@@ -14166,6 +14225,9 @@ int main(int argc, char** argv) {
                                  "shrinking the expert cache\n", (long long) (free_b >> 20), (long long) (want >> 20),
                          (long long) eff_reserve_mib, (long long) ((pipe_first + post_cache_extra_b) >> 20));
             xcache.close();
+#ifdef STRATA_Q4_LITE
+            ++shrink_steps;
+#endif
             if (!shrink_to(keep_bytes)) break;
         }
         if (failed > 0 && o.expert_cache > 0)
@@ -30519,7 +30581,11 @@ int main(int argc, char** argv) {
             if (side_req_inplace_on && stages.empty() && o.batch == 0 && o.prompt_cache > 0 &&
                 req_imgs.empty() && live_imgs.empty() && live_ok && (int64_t) live.size() >= 4096 &&
                 !from_live && resume == 0 && !incoming && !borrow && slot_source < 0 && !ss.shared_kv &&
+#ifdef STRATA_Q4_LITE
+                max_new > 0 && n + max_new <= 4096 - 32 && want_cvec == cvec_cached
+#else
                 n < 4096 && want_cvec == cvec_cached
+#endif
 #ifdef STRATA_WITH_LOOP
                 && want_loop_key == loop_key_cached
 #endif

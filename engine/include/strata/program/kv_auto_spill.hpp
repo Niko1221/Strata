@@ -217,9 +217,17 @@ inline AutoKvSpillResult plan_auto_kv_spill(const AutoKvSpillInput& in,
         r.reason = "disabled";
         return r;
     }
+#ifdef STRATA_Q4_LITE
+    // F5: allow universal auto KV-spill alongside --vram-elastic so trunk + chosen drafter stay pinned
+    // first, remaining VRAM fills 100% with hot experts, and elastic vision/KV resize cleanly.
+    if (in.n_kv_sessions < 1 || !in.auto_cache || in.shared_kv_pool_active ||
+        in.slot_kv_elastic_active ||
+        in.n_qsa_layers <= 0 || in.total_experts <= 0 || in.avg_expert_blob == 0) {
+#else
     if (in.n_kv_sessions < 1 || !in.auto_cache || in.shared_kv_pool_active ||
         in.slot_kv_elastic_active || in.vram_elastic ||
         in.n_qsa_layers <= 0 || in.total_experts <= 0 || in.avg_expert_blob == 0) {
+#endif
         r.reason = "ineligible";
         return r;
     }

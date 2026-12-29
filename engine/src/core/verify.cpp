@@ -1521,6 +1521,9 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     }
 #endif
     if (!ok) { err = "verify: mapped staging allocation failed " + strata::core::pin_exhausted_hint(); return false; }
+#if defined(STRATA_Q4_LITE) && !defined(STRATA_GPU_METAL)
+    h_null_hits_ = strata::kernels::native_expert_null_hits_mapped(device_);
+#endif
     if (h_mk_stall_ != nullptr) *h_mk_stall_ = 0u;
     if (g_megakernel() && mk_counters_ == nullptr) mk_counters_ = strata::kernels::mk_counters_alloc();
     // DFlash2 taps: set_taps (the drafter) or STRATA_TAP_FILE (the research dump); off, and nothing is allocated or captured, otherwise
@@ -7572,6 +7575,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     for (int t = 0; t < T; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
     if (tap_file_ != nullptr && !batch_rec_) tap_write(T, tokens, pos0);
     note_nonfinite(T, nullptr);
+#if defined(STRATA_Q4_LITE) && !defined(STRATA_GPU_METAL)
+    if (!check_null_expert_hits(T, pos0, err)) return false;
+#endif
     // STRATA_LOGITS_DUMP=<path> (debug tap, off by default): the window's logits as the sampler saw them, written
     // AFTER the window (the stream is synchronised above and the graph capture is over, so a plain copy is legal -
     // the same place STRATA_DBG_NAN copies from).  One record is
@@ -9704,6 +9710,9 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
         if (!sample_rows(S, err)) return false;
         for (int t = 0; t < S; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
         note_nonfinite(S, last_pos_b_);
+#if defined(STRATA_Q4_LITE) && !defined(STRATA_GPU_METAL)
+        if (!check_null_expert_hits(S, last_pos_b_[0], err)) return false;
+#endif
         progress_at("decode");
         progress_beat();
         return true;
@@ -9781,6 +9790,9 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     if (!sample_rows(S, err)) return false;
     for (int t = 0; t < S; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
     note_nonfinite(S, last_pos_b_);
+#if defined(STRATA_Q4_LITE) && !defined(STRATA_GPU_METAL)
+    if (!check_null_expert_hits(S, last_pos_b_[0], err)) return false;
+#endif
     progress_at("decode");
     progress_beat();
     return true;
@@ -10361,6 +10373,9 @@ int Verifier::batch_poll(PoolMultiFn pool, void* user, std::string& err) {
         for (int t = 0; t < S; ++t) b_out_[t] = ((volatile int32_t*) h_out_)[t];
         note_nonfinite(S, last_pos_b_);
     }
+#if defined(STRATA_Q4_LITE) && !defined(STRATA_GPU_METAL)
+    if (!check_null_expert_hits(S, last_pos_b_[0], err)) { b_running_ = false; return -1; }
+#endif
     ++windows;
     b_running_ = false;
     progress_beat();
@@ -10447,6 +10462,29 @@ void Verifier::note_nonfinite(int T, const int64_t* pos_b) {
         if (nf_rows_[t]) nf_row_ = t;
     if (nf_row_ >= 0) nf_pos_ = pos_b != nullptr ? pos_b[nf_row_] : last_pos0_ + nf_row_;
 }
+
+#ifdef STRATA_Q4_LITE
+bool Verifier::check_null_expert_hits(int T, int64_t pos0, std::string& err) {
+#if defined(STRATA_GPU_METAL)
+    (void) T; (void) pos0; (void) err;
+    return true;
+#else
+    if (h_null_hits_ == nullptr) return true;
+    const uint32_t hits = h_null_hits_[0];
+    if (hits == 0u) return true;
+    h_null_hits_[0] = 0u;
+    const uint32_t sym_hits = strata::kernels::native_expert_null_hits_take();
+    const uint32_t total_hits = sym_hits > hits ? sym_hits : hits;
+    std::fprintf(stderr, "strata verify ERR (F3): decode null-expert pointer guard tripped %u time(s) in window "
+                         "(T=%d, pos0=%lld, layers=[%lld..%lld), gpu=%d) — refusing silent zero output\n",
+                 total_hits, T, (long long) pos0, (long long) lb_, (long long) le_, device_);
+    err = "verify: null expert pointer encountered (" + std::to_string(total_hits) + " hit(s) at pos " +
+          std::to_string(pos0) + ", T=" + std::to_string(T) + ", layers [" + std::to_string(lb_) + "," +
+          std::to_string(le_) + "))";
+    return false;
+#endif
+}
+#endif
 
 void Verifier::ensure_full_logits(int T, bool sync) const {
 #if defined(STRATA_GPU_METAL)
@@ -10819,6 +10857,9 @@ bool Verifier::pl_finish(int32_t* out, std::string& err) {
     if (out != nullptr)
         for (int t = 0; t < T; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
     note_nonfinite(T, nullptr);
+#if defined(STRATA_Q4_LITE) && !defined(STRATA_GPU_METAL)
+    if (!check_null_expert_hits(T, last_pos0_, err)) return false;
+#endif
     progress_beat();
     return true;
 }
