@@ -21,10 +21,8 @@
  *
  * Requires the dev server.
  */
+import { preparePage, visit, screens } from './ui-fixture.mjs';
 import { chromium } from 'playwright-core';
-import { existsSync } from 'node:fs';
-import { join } from 'node:path';
-import { homedir } from 'node:os';
 import { requireChromium } from './browser.mjs';
 
 const BASE = process.env.STRATA_URL ?? 'http://localhost:5199';
@@ -156,25 +154,14 @@ const SURVEY = ({ largeArea, minThickness, ceiling }) => {
   return { bright: [...seen.values()], nested: [...new Map(nested.map((n) => [n.inner + n.outer, n])).values()] };
 };
 
-const routes = ['launch', 'chat', 'models', 'serving', 'monitor', 'tuning', 'workspace', 'skills', 'settings'];
+const routes = Object.keys(screens);
+await preparePage(page, 'dark');
 let failures = 0;
 
 console.log(`dark-mode surface budget — large fills (≥ ${LARGE_AREA}px²) under ${CEILING}, and no glass inside glass\n`);
 
 for (const route of routes) {
-  await page.goto(`${BASE}/#/${route}`, { waitUntil: 'domcontentloaded' });
-  await page.waitForTimeout(1100);
-  const theme = await page.evaluate(() => document.documentElement.dataset.theme);
-  if (theme !== 'dark') {
-    const direct = await page.$('button[title="Dark mode"], button[title="Switch to dark mode"]');
-    if (direct) {
-      await direct.click();
-    } else {
-      await page.click('button.nav__more');
-      await page.click('button[role="menuitem"]:has-text("Dark mode")');
-    }
-    await page.waitForTimeout(450);
-  }
+  await visit(page, BASE, route, 'dark');
   const { bright, nested } = await page.evaluate(SURVEY, {
     largeArea: LARGE_AREA,
     minThickness: MIN_THICKNESS,

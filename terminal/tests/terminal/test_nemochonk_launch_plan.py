@@ -125,7 +125,7 @@ class Vision(unittest.TestCase):
         self.assertNotIn(F.VISION_DEVICE_KEY, off)
 
     def test_the_rule_by_computer(self):
-        for gb, unified, want in ((8, False, "cpu"), (12, False, "cpu"), (16, False, "cpu"), (20, False, "cpu"), (24, False, "cpu"), (32, False, "cpu"), (48, False, "gpu"), (96, False, "gpu"), (0, True, "gpu")):
+        for gb, unified, want in ((8, False, "cpu"), (12, False, "cpu"), (16, False, "cpu"), (20, False, "cpu"), (22, False, "cpu"), (24, False, "gpu"), (32, False, "gpu"), (48, False, "gpu"), (96, False, "gpu"), (0, True, "gpu")):
             r = runner_for("nemochonk")
             comp = mock.Mock(main_vram_gb=gb, usable_gpus=[{"vram_gb": gb, "unified_gb": 64.0 if unified else None}], gpus=[])
             r._catalog = mock.Mock()
@@ -221,11 +221,11 @@ class AdoptAndModelFiles(unittest.TestCase):
         self.assertEqual(value(a, "--ctx"), "65536")
         self.assertEqual(value(a, "--dmtp5"), str(self.dir / F.DMTP5_FILE))
         self.assertEqual(value(a, "--vision"), str(self.dir / F.VISION_FILE))
-        self.assertEqual(value(a, "--vision-mode"), "cpu")                    # 24 GB discrete card: Vision defaults to CPU (<40 GB policy)
+        self.assertEqual(value(a, "--vision-mode"), "gpu")                    # 24 GB discrete card: Vision defaults to GPU (unified >=24 GB policy)
         for bad in ("--mtp", "--mmproj", "--gpus", "--promote", "--elastic"):
             self.assertNotIn(bad, a)
         self.assertEqual(cfg[F.DMTP5_CONFIG_KEY], str(self.dir / F.DMTP5_FILE))
-        self.assertEqual((cfg[F.VISION_DEVICE_KEY], cfg[F.VISION_RAM_KEY]), ("cpu", 1.62))      # 24 GB discrete card: CPU vision (1.62 GiB RAM)
+        self.assertEqual((cfg[F.VISION_DEVICE_KEY], cfg[F.VISION_RAM_KEY]), ("gpu", 0.0))      # 24 GB discrete card: GPU vision (0 GiB RAM)
         self.assertEqual(cfg["tokenizer"], str(self.dir / F.SERVE_TOKENIZER_DIR))          # serve reads (and writes) its own folder; the download folder tokenizer/ keeps the Hugging Face files
         self.assertEqual(cfg["backend"], "cuda")
 

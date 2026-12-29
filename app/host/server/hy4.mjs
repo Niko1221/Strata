@@ -1,14 +1,33 @@
 /**
- * Tencent Hy4.1-Flash (AngelSlim/Hy4.1-flash-GGUF) and legacy local Hy4.0 `.strata` fallback:
- *  - AngelSlim Hy4.1-Flash GGUF builds (`IQ2_CH`, `IQ2_AH`, `Q4_K_M`, arch `hy4-flash`) across CUDA, HIP, Metal, and SYCL;
+ * Tencent Hy4.1-Flash (ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF, AngelSlim/Hy4.1-flash-GGUF, Xylolabs/Hy4.1-flash-GGUF)
+ * and legacy local Hy4.0 `.strata` fallback:
+ *  - Official Hy4.1-Flash GGUF builds (arch `hy4-flash`) across CUDA, HIP, Metal, and SYCL;
  *  - Read-only legacy Hy4.0 `.strata` packs (`SQ-64`, `SQ-96`, `SQ-128`, arch `hy4flash`) on `strata-hy4`.
  * Neither takes Flash-Next-only options (`--vram-reserve-mib`, `--pool-workers`, `--resident-budget-gib`, `--batch`, `--spec`).
  */
 export const HY4_ARCH = 'hy4flash';
 export const HY4_GGUF_ARCH = 'hy4-flash';
 export const HY4_FAMILY = 'hy4-flash';
-/** Published AngelSlim Hy4.1-Flash GGUF builds (terminal/strata_control/hy4_gguf.py). */
-export const HY4_GGUF_MODELS = ['IQ2_CH', 'IQ2_AH', 'Q4_K_M'];
+/** Official public ISTA-DASLab GSQ-RCO Hy4.1-Flash GGUF metadata (Q8 DFly & Q8 Vision ONLY — never BF16 DFly). */
+export const HY4_GSQ_RCO_REPO = 'ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF';
+export const HY4_GSQ_RCO_REVISION = 'd889a8ef40bc02a08db0719920607c095de81541';
+export const HY4_GSQ_RCO_ENGRAM_FILE = 'Hy4.1-flash-Engram-BF16.gguf';
+export const HY4_GSQ_RCO_ENGRAM_BYTES = 126_721_232_160;
+export const HY4_GSQ_RCO_DFLY_FILE = 'dfly-Hy4.1-flash-Q8_0.gguf';
+export const HY4_GSQ_RCO_DFLY_BYTES = 910_535_456;
+export const HY4_DFLY_FILE = 'Hy4.1-flash-DFly2.1-Q8_0.gguf';
+export const HY4_DFLY_BYTES = 907_787_200;
+export const HY4_VISION_FILE = 'mmproj-Hy4.1-flash-Q8_0.gguf';
+export const HY4_VISION_BYTES = 784_523_840;
+export const HY4_VISION_LEGACY_FILE = 'mmproj-Hy4.1-flash-bf16.gguf';
+export const HY4_GSQ_RCO_MODELS = ['GSQ-RCO-IQ2_XXS', 'GSQ-RCO-IQ2_S', 'GSQ-RCO-Q2_K_XL', 'GSQ-RCO-Q3_K_S'];
+export const HY4_GSQ_RCO_ALIASES = ['GSQ-RCO-2.25', 'GSQ-RCO-2.75', 'GSQ-RCO-3.0', 'GSQ-RCO-3.5', 'GSQ-RCO-Q3_K_XXS', 'GSQ-RCO-Q3_K'];
+/** Published ISTA-DASLab GSQ-RCO, AngelSlim, and Xylolabs Hy4.1-Flash GGUF builds (terminal/strata_control/hy4_gguf.py). */
+export const HY4_GGUF_MODELS = [
+  ...HY4_GSQ_RCO_MODELS,
+  'IQ2_CH', 'IQ2_AH', 'Q4_K_M',
+  'IQ2_M', 'IQ3_XXS', 'IQ3_S', 'IQ4_XS',
+];
 /** Legacy Hy4.0 GGUF builds kept for read-only recognition of older local run configs. */
 export const HY4_GGUF_LEGACY_MODELS = ['Q4_K_M_MTP_Q8_0', 'Q4_K_M_MTP_Q8_0_Prune25'];
 /** 30x512 SWA ring KV cache footprint at 128K context (GiB): 1.70 GiB FP16 / 0.99 GiB Q8_0 (down from 5.91 GiB). */
@@ -21,14 +40,47 @@ export const HY4_MAX_CONTEXT = 1048576;
 export const HY4_DEFAULT_PARALLEL = 1;
 export const HY4_PARALLEL_CHOICES = [1, 2, 4, 8];
 export const HY4_DRAFTERS = ['dfly2.1', 'mtp', 'off'];
-/** Official Hy4.1-Flash chat_template.jinja strictly accepts ONLY 'high' and 'no_think' (never 'none'/'low'/'medium'). */
-export const HY41_EFFORTS = ['no_think', 'high'];
+/** Official `tencent/Hy4.1-flash` / `ISTA-DASLab` GSQ-RCO / `Xylolabs` template accepts exactly 2 levels (`no_think`, `high`). */
+export const HY41_OFFICIAL_EFFORTS = ['no_think', 'high'];
+/** `AngelSlim/Hy4.1-flash-GGUF` template accepts 4 levels (`no_think`, `low`, `high`, `max`). */
+export const HY41_EFFORTS = ['no_think', 'low', 'high', 'max'];
 export const HY4_EFFORTS = ['no_think', 'high', 'max'];
-/** Clamp any UI/client reasoning_effort into valid Hy4.1-Flash template values ('high' | 'no_think'). */
-export function hy4NormalizeEffort(value, allowMax = false) {
+/** True for Hy4.1-Flash builds carrying the official 2-level `tencent/Hy4.1-flash` template (ISTA-DASLab GSQ-RCO and Xylolabs). */
+export function isHy41TwoLevelModel(id) {
+  const s = String(id ?? '').trim();
+  if (!s) return false;
+  return /gsq[-_]?rco/i.test(s) || /(?:^|[-_])(?:iq2_m|iq3_xxs|iq3_s|iq4_xs)$/i.test(s);
+}
+/** True when a running Hy4.1-Flash instance exposes only the official 2-level template (`['no_think', 'high']`).
+ *  Prefers the live server's advertised `reasoning_efforts` (parsed from the actual GGUF template) and falls back to model ID. */
+export function isHy41TwoLevelInstance(inst) {
+  const live = Array.isArray(inst?.reasoningEfforts)
+    ? inst.reasoningEfforts
+    : Array.isArray(inst?.metrics?.engine?.reasoning_efforts)
+      ? inst.metrics.engine.reasoning_efforts
+      : null;
+  if (live && live.length > 0) {
+    return !live.includes('low') && !live.includes('max');
+  }
+  return isHy41TwoLevelModel(inst?.model ?? inst?.apiModelId ?? inst?.modelId);
+}
+/** Map a composer/API thinking level into the wire `reasoning_effort` for a Hy4.1-Flash local instance. */
+export function hy41EffortWord(thinking, inst = null) {
+  const k = String(thinking ?? 'high').trim().toLowerCase();
+  if (k === 'off' || k === 'none' || k === 'no_think' || k === 'disabled' || k === 'false') return 'none';
+  if (isHy41TwoLevelInstance(inst)) return 'high';
+  if (k === 'low') return 'low';
+  if (k === 'max' || k === 'xhigh' || k === 'maximum') return 'max';
+  return 'high';
+}
+/** Normalize any UI/client reasoning_effort into valid Hy4.1-Flash / Hy4-Flash template values ('no_think' | 'low' | 'high' | 'max'). */
+export function hy4NormalizeEffort(value, opts = true) {
+  const allowMax = typeof opts === 'boolean' ? opts : opts?.allowMax !== false;
+  const allowLow = typeof opts === 'boolean' ? true : opts?.allowLow !== false;
   if (value === false) return 'no_think';
   const k = String(value ?? 'high').trim().toLowerCase();
   if (k === 'none' || k === 'off' || k === 'no_think' || k === 'disabled' || k === 'false') return 'no_think';
+  if (k === 'low' && allowLow) return 'low';
   if ((k === 'max' || k === 'xhigh' || k === 'maximum') && allowMax) return 'max';
   return 'high';
 }
@@ -36,10 +88,15 @@ export const HY4_VISION_MODES = ['auto', 'cpu', 'gpu'];
 /** Current Hy4.1-Flash auto-tuning schema version for stale auto-default migration (pilot). */
 export const HY4_TUNING_VERSION = 'hy41-v1';
 const HY4_AUTO_FLAGS = new Set(['--context', '--expert-vram', '--vision-mode', '--draft', '--draft-model', '--draft-max', '--mtp', '--draft-tokens', '--resident-experts', '--prefill-chunk']);
+export const isHy4ModelId = id => /^hy4(?:\.1)?-flash/i.test(String(id ?? ''));
+export const isHy41ModelId = id => /^hy4\.1-flash/i.test(String(id ?? ''));
 export const isHy4Gguf = config => config?.arch === HY4_GGUF_ARCH;
 export const isHy4 = config => config?.arch === HY4_ARCH || isHy4Gguf(config) || /(^|[\\/:])strata-hy4(\.exe)?$/i.test(String(config?.exe ?? ''));
 export const isHy4Family = family => family === HY4_FAMILY;
-export const isHy4GgufModel = model => [...HY4_GGUF_MODELS, ...HY4_GGUF_LEGACY_MODELS].some(m => m.toLowerCase() === String(model ?? '').toLowerCase());
+export const isHy4GgufModel = model => {
+  const norm = String(model ?? '').replace(/^hy4(?:\.1)?-flash[-_]/i, '').toLowerCase();
+  return [...HY4_GGUF_MODELS, ...HY4_GSQ_RCO_ALIASES, ...HY4_GGUF_LEGACY_MODELS].some(m => m.toLowerCase() === norm);
+};
 /** Return the picture reader file from a Hy4-Flash run config's args: `--vision <shard.strata>` (legacy `.strata`) or `--vision-shard <mmproj.gguf>` (Hy4.1 GGUF), or null if absent. */
 export function hy4VisionShard(config) {
   if (!isHy4(config) || !Array.isArray(config?.args)) return null;
@@ -71,7 +128,7 @@ export function withoutHy4Vision(args) {
 /** A Hy4.1-Flash GGUF start without its speculative drafter: DFly2.1 (`--draft dfly2.1`, `--draft-model F`, `--draft-max N`) or built-in MTP (`--mtp`, `--draft-tokens N`). */
 export function withoutHy4GgufDrafting(args) {
   const list = (Array.isArray(args) ? args : []).map(String), out = [];
-  const takes = new Set(['--draft-tokens', '--draft', '--draft-model', '--draft-max']);
+  const takes = new Set(['--draft-tokens', '--draft', '--draft-model', '--draft-max', '--draft-window']);
   for (let i = 0; i < list.length; i++) {
     const a = list[i];
     if (a === '--mtp') continue;

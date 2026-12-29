@@ -186,6 +186,28 @@ class ParallelServiceYield(tp.FakeEngineCase):
         finally:
             e.gen, e.slot_q, e.slot_busy, e.slot_held, e.slot_claims, e.slot_releasing = old
 
+    def test_prefill_yield_limit(self):
+        from serve.server import prefill_yield_limit
+
+        for value, expected in ((None, 2), ("", 2), ("typo", 2), ("-1", 2), ("0", 0), ("5", 5)):
+            with self.subTest(value=value):
+                self.assertEqual(prefill_yield_limit(value), expected)
+
+    def test_prefill_stops_giving_way_at_the_configured_limit(self):
+        self.start(2)
+        default = self.engine.YIELDS_MAX
+        # Keep a shorter waiter eligible at every boundary without relying on HTTP thread timing.
+        for limit, expected in ((default, 2), (0, 0), (4, 4)):
+            with self.subTest(limit=limit):
+                before = self.log.read_text().splitlines() if self.log.exists() else []
+                with mock.patch.object(self.engine, "YIELDS_MAX", limit), \
+                        mock.patch.object(self.engine, "_shorter_waiting", return_value=True):
+                    reply = self.chat("long " * 200)
+                self.assertEqual(reply["choices"][0]["message"]["content"], "ok, done.")
+                log = self.log.read_text().splitlines()[len(before):]
+                self.assertEqual(sum(x.startswith("YIELD ") for x in log), expected, log)
+                self.assertFalse(any(self.engine.slot_busy))
+
     def test_a_long_prompt_gives_way_to_a_short_one(self):
         """#656: a long solo prompt read gives way at a chunk boundary; the short request is answered first, then the
         long one goes on (in the slot its part waited in) and is answered too."""

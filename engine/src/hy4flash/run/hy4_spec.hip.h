@@ -76,19 +76,23 @@ public:
         HCK(hipHostMalloc((void**)&h_arg, 64, hipHostMallocDefault));
         if (cfg.exact) {
 #if !HY4_CUDA && HY4_MMA
-            // #6614: On RDNA4 (gfx1200/gfx1201), forcing GEMV up to M=16 kicks DFly2 M=5..8 verify windows off Wave32 WMMA onto scalar GEMV!
-            // Keep M=5..8 on Wave32 WMMA unless --spec-check or HY4_SPEC_FORCE_GEMV=1 explicitly requests GEMV invariance.
+            // #6614: On RDNA4 (gfx1200/gfx1201) .strata, M=5..8 uses Wave32 WMMA unless --spec-check / HY4_SPEC_FORCE_GEMV=1;
+            // on RDNA4 GGUF (A4), keep moe_dec_max_m=8 so M=5..8 DFly2.1 verify stays on fast exact k_moe_*_gguf_dec<8> (0 WMMA fallback).
             const bool force_gemv = cfg.check || (getenv("HY4_SPEC_FORCE_GEMV") && atoi(getenv("HY4_SPEC_FORCE_GEMV")) != 0);
             if (!skd::is_gfx12_device() || force_gemv) {
                 skd::moe_dec_max_m() = 16;
                 skd::lin_gemv_max_m() = 16;
+            } else if (r.g.is_gguf) {
+                skd::moe_dec_max_m() = 8;
+                skd::lin_gemv_max_m() = 8;
             }
 #else
             skd::moe_dec_max_m() = 16;
             skd::lin_gemv_max_m() = 16;
 #endif
         }
-        if (cfg.K <= 0) cfg.K = r.hyb ? 3 : 5;
+        // #636: Unlock K=7 for DFly2.1 on RAM-resident discrete GPUs & UMA (keep K=3 when experts spill to SSD).
+        if (cfg.K <= 0) cfg.K = (d.is_v21 && !r.has_cold) ? 7 : (r.hyb ? 3 : 5);
         const int max_k = d.is_v21 ? DFLY_KMAX : 5;
         if (cfg.K > max_k) cfg.K = max_k;
         if (cfg.K < 1) cfg.K = 1;
@@ -198,6 +202,14 @@ public:
 
     int sample_host_row0(const SampleOpts* samp, const std::vector<int32_t>& hist, std::mt19937_64* rng) {
         if (!samp || (samp->greedy() && !samp->penalties())) return argmax_host_row0();
+        const int K = std::min(std::max(1, samp->top_k), 64);
+        int32_t pen_ids[256], pen_cnt[256];
+        const int n_pen = build_penalty_table(*samp, hist, 256, pen_ids, pen_cnt);
+        if (n_pen >= 0 && r.fetch_logits_topk_gpu(1, K, r.logits, V, n_pen, pen_ids, pen_cnt, samp->rep, samp->freq, samp->pres)) {
+            SparseDist dist;
+            compute_dist_from_topk(r.h_topk_ids, r.h_topk_vals, K, *samp, dist);
+            return sample_from_dist(dist, *rng);
+        }
         if ((int)h_vlogits.size() < V) h_vlogits.resize((size_t)V);
         HCK(hipMemcpy(h_vlogits.data(), r.logits, (size_t)V * 4, hipMemcpyDeviceToHost));
         SparseDist dist;
@@ -262,6 +274,7 @@ public:
         };
         int x = sample_host_row0(samp, tok, rng);
         if (limit <= 0 || !push_emit(x)) { made_out = made; return fwd; }
+        d.sam_reset_and_ingest(tok.data(), (int)tok.size());
         auto pcal_fn = [this](float c) { return pcal(c); };
         for (;;) {
             const int a = (int)tok.size() - 1;
@@ -281,6 +294,7 @@ public:
                 ++S.plain_iters;
                 fwd = a + 1;
                 if (!push_emit(nx)) break;
+                d.sam_ingest_host(&tok.back(), 1);
                 continue;
             }
             // draft (Tree-8 + Early-Exit + Probabilistic-aware)
@@ -353,6 +367,7 @@ public:
                 S.t_spec_total += (now_s() - ti0) * 1000.0;
                 ++S.spec_iters;
                 if (!push_emit(nx)) break;
+                d.sam_ingest_host(&tok.back(), 1);
                 continue;
             }
             bool is_branched = false;
@@ -372,6 +387,7 @@ public:
             } else {
                 if (!r.forward_chunk(tok.data(), a, T, err, &tr)) { r.vcache_frozen = chk_fr_was; finish = "error"; break; }
             }
+            const bool was_cg_cap = r.cg_last_captured;
             r.head(T, 0);
             int path[9] = {};
             int n = 0;
@@ -399,16 +415,45 @@ public:
                 nxt = h_arg[u];
             } else {
                 ++S.prob_iters;
-                if ((int)h_vlogits.size() < T * V) h_vlogits.resize((size_t)T * V);
-                HCK(hipMemcpyAsync(h_vlogits.data(), r.logits, (size_t)T * V * 4, hipMemcpyDeviceToHost, r.st));
-                HCK(hipStreamSynchronize(r.st));
+                // A8: Exact GPU Top-K (K <= 64) target verify: 516 B/row D2H instead of 483 KB/row!
+                const int K_samp = std::min(std::max(1, samp->top_k), 64);
+                std::vector<int32_t> base_hist;
+                int32_t pen_ids[256], pen_cnt[256];
+                int32_t extra_ids[64] = {}, extra_n[8] = {};
+                int n_pen = 0;
+                if (samp->penalties() && samp->last_n > 0) {
+                    base_hist.assign(tok.begin(), tok.begin() + (size_t)a + 1);
+                    n_pen = build_penalty_table(*samp, base_hist, 256, pen_ids, pen_cnt);
+                    if (n_pen >= 0) {
+                        for (int node = 1; node < T; ++node) {
+                            int chain[8], nc = 0;
+                            for (int cur = node; cur > 0 && nc < 8; cur = tr.parent[cur]) chain[nc++] = tr.tok[cur];
+                            extra_n[node] = nc;
+                            for (int k = 0; k < nc; ++k) extra_ids[node * 8 + k] = chain[nc - 1 - k];
+                        }
+                    }
+                }
+                const bool gpu_topk_ok = (n_pen >= 0) &&
+                    r.fetch_logits_topk_gpu(T, K_samp, r.logits, V, n_pen, pen_ids, pen_cnt, samp->rep, samp->freq, samp->pres,
+                                            (n_pen > 0 || samp->penalties()) ? extra_ids : nullptr,
+                                            (n_pen > 0 || samp->penalties()) ? extra_n : nullptr);
+                if (!gpu_topk_ok) {
+                    if ((int)h_vlogits.size() < T * V) h_vlogits.resize((size_t)T * V);
+                    HCK(hipMemcpyAsync(h_vlogits.data(), r.logits, (size_t)T * V * 4, hipMemcpyDeviceToHost, r.st));
+                    HCK(hipStreamSynchronize(r.st));
+                }
                 tver_ms = (now_s() - tv0) * 1000.0;
-                std::vector<int32_t> cur_hist(tok.begin(), tok.begin() + (size_t)a + 1);
+                std::vector<int32_t> cur_hist;
+                if (!gpu_topk_ok) cur_hist.assign(tok.begin(), tok.begin() + (size_t)a + 1);
                 std::uniform_real_distribution<double> u01(0.0, 1.0);
                 path[0] = 0;
+                auto build_row_dist = [&](int row_u, SparseDist& out_d) {
+                    if (gpu_topk_ok) compute_dist_from_topk(r.h_topk_ids + (size_t)row_u * 64, r.h_topk_vals + (size_t)row_u * 64, K_samp, *samp, out_d);
+                    else compute_dist_full(h_vlogits.data() + (size_t)row_u * V, V, *samp, cur_hist, out_d);
+                };
                 for (;;) {
                     SparseDist p_res;
-                    compute_dist_full(h_vlogits.data() + (size_t)u * V, V, *samp, cur_hist, p_res);
+                    build_row_dist(u, p_res);
                     int hit = -1;
                     for (int c = u + 1; c < T; ++c) {
                         if (tr.parent[c] != u) continue;
@@ -429,7 +474,7 @@ public:
                         if (z > 1e-15) {
                             for (auto& kv : p_res) kv.second /= z;
                         } else {
-                            compute_dist_full(h_vlogits.data() + (size_t)u * V, V, *samp, cur_hist, p_res);
+                            build_row_dist(u, p_res);
                         }
                     }
                     if (hit < 0) {
@@ -439,7 +484,7 @@ public:
                     ++n;
                     path[n] = hit;
                     if (hit != n) ++S.tree_branch_hits;
-                    cur_hist.push_back(tr.tok[hit]);
+                    if (!gpu_topk_ok) cur_hist.push_back(tr.tok[hit]);
                     u = hit;
                 }
             }
@@ -492,26 +537,30 @@ public:
                 cy[b] += accepted_primary ? 1.0 : 0.0;
                 if (cn[b] > 200) { cn[b] *= 0.5; cy[b] *= 0.5; }
             }
-            const double alpha = (tv_cnt[T] < 4 || S.spec_iters < 16) ? 0.5 : 0.3;
-            tv[T] = tv[T] > 0 ? (1.0 - alpha) * tv[T] + alpha * tver_ms : tver_ms;
-            tv_step[T] = S.spec_iters;
-            ++tv_cnt[T];
+            // #636: Never let a one-time HIP/CUDA Graph capture spike poison tv[T] or backoff win!
+            if (!was_cg_cap) {
+                const double alpha = (tv_cnt[T] < 4 || S.spec_iters < 16) ? 0.5 : 0.3;
+                tv[T] = tv[T] > 0 ? (1.0 - alpha) * tv[T] + alpha * tver_ms : tver_ms;
+                tv_step[T] = S.spec_iters;
+                ++tv_cnt[T];
+            }
             S.t_verify += tver_ms;
             S.verified_slots += Kp;
             S.accepted += n;
             ++S.hist[std::min(n, 8)];
             ++S.spec_iters;
-            if (cfg.debug) fprintf(stderr, "[spec] a=%d T=%d branched=%d n=%d draft %.1f ms verify %.1f ms conf %.2f %.2f %.2f\n", a, T, (int)is_branched, n, tdraft, tver_ms,
+            if (cfg.debug) fprintf(stderr, "[spec] a=%d T=%d branched=%d n=%d draft %.1f ms verify %.1f ms cg_cap=%d conf %.2f %.2f %.2f\n", a, T, (int)is_branched, n, tdraft, tver_ms, (int)was_cg_cap,
                                    T > 1 ? node_conf[1] : 0.f, T > 2 ? node_conf[2] : 0.f, T > 3 ? node_conf[3] : 0.f);
             tok.resize((size_t)a + 1);
             fwd = a + 1 + n;
             bool alive = true;
             for (int i = 1; i <= n && alive; ++i) alive = push_emit(tr.tok[path[i]]);
             if (alive) alive = push_emit(nxt);
+            if (alive && (int)tok.size() > a + 1) d.sam_ingest_host(tok.data() + a + 1, (int)tok.size() - (a + 1));
             fwd = std::min(fwd, (int)tok.size());
             const double itms = (now_s() - ti0) * 1000.0;
             S.t_spec_total += itms;
-            note_iter(itms, n + 1, true);
+            if (!was_cg_cap) note_iter(itms, n + 1, true);
             if (!alive) break;
         }
         made_out = made;

@@ -466,7 +466,7 @@ pub fn write_startup_failure(dir: &Path, detail: &str, log_path: Option<&Path>) 
 
 /// The message box (Windows). Elsewhere the text goes to the terminal only.
 #[cfg(windows)]
-fn show_error(text: &str) {
+pub(crate) fn show_error(text: &str) {
     use std::os::windows::ffi::OsStrExt;
     #[link(name = "user32")]
     extern "system" {
@@ -483,7 +483,7 @@ fn show_error(text: &str) {
 }
 
 #[cfg(not(windows))]
-fn show_error(text: &str) {
+pub(crate) fn show_error(text: &str) {
     eprintln!("[strata] {text}");
 }
 
@@ -502,7 +502,7 @@ fn report_failure(detail: &str) {
     if run.dialog && !REPORTED.swap(true, Ordering::SeqCst) {
         let short: String = detail.chars().take(400).collect();
         let place = saved.or_else(|| run.log.path.clone()).map(|p| p.display().to_string()).unwrap_or_else(|| dir.display().to_string());
-        show_error(&format!("Strata could not start.\n\n{}\n\nWhat happened: {short}\n\nA log was saved here, please send it to us:\n{place}", plain_reason(detail)));
+        show_error(&format!("Strata could not start. Run Strata with --recovery-status to check the retained installer.\n\n{}\n\nWhat happened: {short}\n\nA log was saved here, please send it to us:\n{place}", plain_reason(detail)));
     }
 }
 

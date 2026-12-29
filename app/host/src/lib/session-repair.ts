@@ -16,6 +16,16 @@ export function repairSession(session: Session): Session {
   const messages = (Array.isArray(raw.messages) ? raw.messages : []).filter(isObject).map((message, i) => {
     const m = message as Record<string, unknown>;
     const fixed: Record<string, unknown> = { ...m, id: typeof m.id === 'string' ? m.id : `m${i}`, role: typeof m.role === 'string' ? m.role : 'assistant', content: text(m.content), at: text(m.at) };
+    if (m.attachments !== undefined) {
+      // A malformed index must not hide the original text or break file search.
+      const files = Array.isArray(m.attachments) ? m.attachments : [];
+      if (!files.length || !files.every(f => isObject(f) && text(f.id) && text(f.name) && (f.kind === 'pdf' || f.kind === 'text'))) {
+        delete fixed.attachments;
+        delete fixed.promptOffset;
+      }
+    }
+    if (m.promptOffset !== undefined && (typeof m.promptOffset !== 'number' || !Number.isSafeInteger(m.promptOffset) ||
+        m.promptOffset < 0 || m.promptOffset > text(m.content).length)) delete fixed.promptOffset;
     if (m.model !== undefined && typeof m.model !== 'string') delete fixed.model;
     if (m.reasoning !== undefined && typeof m.reasoning !== 'string') delete fixed.reasoning;
     return fixed;
@@ -28,6 +38,8 @@ export function repairSession(session: Session): Session {
     updatedAt,
     workspace: text(raw.workspace),
     messages,
+    ...(raw.waitingInputs === undefined ? {} : { waitingInputs: Array.isArray(raw.waitingInputs)
+      ? session.waitingInputs?.filter(item => item && text(item.id) && text(item.text)) : undefined }),
     ...(isObject(raw.preferences) || raw.preferences === undefined ? {} : { preferences: undefined }),
   };
 }

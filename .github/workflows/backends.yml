@@ -42,13 +42,16 @@ on:
       - tools/packaging/build_hip_linux.sh
       - tools/packaging/build_sycl_linux.sh
   workflow_dispatch:
+  schedule:
+    # N2: nightly full q4_lite compile coverage across all 6 backend/card configurations (including MI50).
+    - cron: '0 3 * * *'
 
 permissions:
   contents: read
 
 concurrency:
-  group: backends-${{ github.ref }}
-  cancel-in-progress: true
+  group: backends-${{ github.ref }}-${{ github.event_name == 'push' && github.sha || 'pr' }}
+  cancel-in-progress: ${{ github.event_name != 'push' || github.ref != 'refs/heads/main' }}
 
 env:
   CCACHE_DIR: ${{ github.workspace }}/.ccache
@@ -192,3 +195,184 @@ jobs:
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
       - name: Build and link strata
         run: cmake --build build-metal --target strata
+
+  q4-lite-cuda:
+    name: Q4-Lite CUDA ${{ matrix.cuda }} (W=128)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    container: nvidia/cuda:${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { cuda: '12.9', image: '12.9.1-devel-ubuntu24.04', archs: '60-real;61-real;70-real;75-real;80-real;86-real;89-real;120-real', sm60: 'ON' }
+          - { cuda: '13.0', image: '13.0.2-devel-ubuntu24.04', archs: '75-real;86-real;89-real;120-real', sm60: 'OFF' }
+    steps:
+      - name: Tools
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ca-certificates cmake ninja-build ccache python3
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-q4lite-cuda${{ matrix.cuda }}-${{ hashFiles('engine/CMakeLists.txt', 'engine/src/**', 'engine/include/**', 'engine/cmake/**') }}
+          restore-keys: ccache-q4lite-cuda${{ matrix.cuda }}-
+      - name: Configure q4_lite (W=128)
+        run: |
+          cmake -S engine --preset cuda-compile -B build \
+            -DSTRATA_GEOMETRY=q4_lite -DSTRATA_WINDOW_MAX_T=128 \
+            -DSTRATA_BUILD_TESTS=ON \
+            "-DCMAKE_CUDA_ARCHITECTURES=${{ matrix.archs }}" -DSTRATA_EXPERIMENTAL_SM60=${{ matrix.sm60 }} \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
+      - name: Build strata + gr_parity
+        run: cmake --build build --target strata gr_parity -j "$(nproc)"
+      - name: Verify CLI metadata (no GPU required)
+        run: |
+          test "$(./build/strata --geometry)" = "q4_lite"
+          ./build/strata --expert-support >/dev/null
+          ./build/strata --build-info | python3 -c "import json,sys; d=json.load(sys.stdin); assert d.get('verify_max_t', 0) >= 128, d"
+
+  q4-lite-hip:
+    name: Q4-Lite HIP ${{ matrix.label }} (W=${{ matrix.width }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    container: rocm/dev-ubuntu-24.04:7.2.4-complete
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { label: 'RDNA4 (RX 9060/9070/R9700)', archs: 'gfx1200;gfx1201', width: '64', key: 'rdna4' }
+          - { label: 'RDNA2/3/3.5 (RX 6000/7000/Strix Halo)', archs: 'gfx1030;gfx1031;gfx1032;gfx1100;gfx1101;gfx1102;gfx1151', width: '16', key: 'rdna23' }
+    steps:
+      - name: Tools
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ca-certificates cmake ninja-build ccache python3
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-q4lite-hip-${{ matrix.key }}-${{ hashFiles('engine/CMakeLists.txt', 'engine/src/**', 'engine/include/**', 'engine/cmake/**') }}
+          restore-keys: ccache-q4lite-hip-${{ matrix.key }}-
+      - name: Configure q4_lite HIP
+        run: |
+          cmake -S engine --preset hip-compile -B build \
+            -DSTRATA_GEOMETRY=q4_lite -DSTRATA_WINDOW_MAX_T=${{ matrix.width }} \
+            -DSTRATA_BUILD_TESTS=ON \
+            "-DCMAKE_HIP_ARCHITECTURES=${{ matrix.archs }}" \
+            -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ -DCMAKE_HIP_COMPILER_ROCM_ROOT=/opt/rocm -DCMAKE_PREFIX_PATH=/opt/rocm \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_HIP_COMPILER_LAUNCHER=ccache
+      - name: Build strata + gr_parity
+        run: cmake --build build --target strata gr_parity -j "$(nproc)"
+      - name: Verify CLI metadata (no GPU required)
+        run: |
+          test "$(./build/strata --geometry)" = "q4_lite"
+          ./build/strata --expert-support >/dev/null
+          ./build/strata --build-info | python3 -c "import json,sys; d=json.load(sys.stdin); assert d.get('verify_max_t', 0) >= ${{ matrix.width }}, d"
+
+  q4-lite-hip-mi50:
+    name: Q4-Lite HIP MI50 (gfx906, W=16)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    container: rocm/dev-ubuntu-24.04:7.2.4-complete
+    steps:
+      - name: Tools
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ca-certificates cmake ninja-build ccache python3
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-q4lite-mi50-${{ hashFiles('engine/CMakeLists.txt', 'engine/src/**', 'engine/include/**', 'engine/cmake/**') }}
+          restore-keys: ccache-q4lite-mi50-
+      - name: Configure q4_lite MI50 (gfx906)
+        run: |
+          cmake -S engine -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DSTRATA_GEOMETRY=q4_lite -DSTRATA_WINDOW_MAX_T=16 \
+            -DSTRATA_HIP_GFX906=ON -DSTRATA_ENABLE_CUDA=ON -DSTRATA_ENABLE_HIP=OFF \
+            -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_Q6K_EXPERTS=ON -DSTRATA_BUILD_TESTS=OFF \
+            -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ -DCMAKE_HIP_COMPILER_ROCM_ROOT=/opt/rocm -DCMAKE_PREFIX_PATH=/opt/rocm \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_HIP_COMPILER_LAUNCHER=ccache
+      - name: Build strata (MI50)
+        run: cmake --build build --target strata -j "$(nproc)"
+      - name: Verify CLI metadata (no GPU required)
+        run: |
+          test "$(./build/strata --geometry)" = "q4_lite"
+          ./build/strata --expert-support >/dev/null
+          ./build/strata --build-info >/dev/null
+
+  q4-lite-sycl:
+    name: Q4-Lite SYCL oneAPI 2026.1 (W=128)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    container: ubuntu:24.04
+    steps:
+      - name: Tools and oneAPI 2026.1
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ca-certificates cmake ninja-build ccache wget gpg python3
+          wget -qO- https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB | gpg --dearmor -o /usr/share/keyrings/oneapi-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/oneapi-archive-keyring.gpg] https://apt.repos.intel.com/oneapi all main" > /etc/apt/sources.list.d/oneAPI.list
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            intel-oneapi-compiler-dpcpp-cpp-2026.1=2026.1.1-325 intel-oneapi-mkl-devel-2026.1=2026.1.0-236
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-q4lite-sycl-${{ hashFiles('engine/CMakeLists.txt', 'engine/src/**', 'engine/include/**', 'engine/sycl/**') }}
+          restore-keys: ccache-q4lite-sycl-
+      - name: Configure and build q4_lite SYCL (W=128)
+        shell: bash
+        run: |
+          . /opt/intel/oneapi/setvars.sh --force >/dev/null
+          cmake -S engine/sycl -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icpx \
+            -DSTRATA_GEOMETRY=q4_lite -DSTRATA_WINDOW_MAX_T=128 \
+            -DSTRATA_SYCL_PARITY=OFF -DSTRATA_SYCL_IQ_DECODE_FAST=ON \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake --build build --target strata -j "$(nproc)"
+          test "$(./build/strata --geometry)" = "q4_lite"
+          ./build/strata --build-info >/dev/null
+
+  q4-lite-metal:
+    name: Q4-Lite Metal (W=64)
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      METAL_CPP_URL: https://developer.apple.com/metal/cpp/files/metal-cpp_26.zip
+      METAL_CPP_SHA256: 4df3c078b9aadcb516212e9cb03004cbc5ce9a3e9c068fa3144d021db585a3a4
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Tools
+        run: brew install ninja ccache
+      - name: metal-cpp
+        run: |
+          curl -fsSL "$METAL_CPP_URL" -o metal-cpp.zip
+          echo "$METAL_CPP_SHA256  metal-cpp.zip" | shasum -a 256 -c -
+          unzip -q metal-cpp.zip -d _mcpp
+      - uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-q4lite-metal-${{ hashFiles('engine/CMakeLists.txt', 'engine/src/**', 'engine/include/**', 'engine/metal/**') }}
+          restore-keys: ccache-q4lite-metal-
+      - name: Configure and build q4_lite Metal
+        run: |
+          cmake -S engine/metal -B build-metal -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DSTRATA_GEOMETRY=q4_lite -DSTRATA_WINDOW_MAX_T=64 \
+            -DMETAL_CPP_DIR="$PWD/_mcpp/metal-cpp" \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake --build build-metal --target strata
+          test "$(./build-metal/strata --geometry)" = "q4_lite"
+          ./build-metal/strata --build-info >/dev/null

@@ -1345,6 +1345,21 @@ kernel void nc_embed(device const uchar* W [[buffer(0)]], device const int* ids 
     }
 }
 
+// #11505: Patch encoded Pixtral vision embeddings (f32 [n_patch, 3072]) into wide-residual stream Sa [T, 3, 3072].
+kernel void nc_embed_patch_img(device const float* src [[buffer(0)]], device const uint* rows [[buffer(1)]],
+                               device float* st [[buffer(2)]],
+                               uint k [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    const uint row = rows[k];
+    device const float* s = src + ulong(k) * 3072u;
+    device float* o = st + ulong(row) * 9216u;
+    for (uint e = tid; e < 3072u; e += 384u) {
+        const float v = s[e];
+        o[e] = v;
+        o[3072u + e] = v;
+        o[6144u + e] = v;
+    }
+}
+
 // ----------------------------------------------------------------------------------------------
 // GDP (Gated DeltaProduct, P = 3)
 // ----------------------------------------------------------------------------------------------

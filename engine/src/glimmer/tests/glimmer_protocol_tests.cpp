@@ -3,6 +3,7 @@
 // planning/clamping, and SWA/DFlash rollback prefix reuse (#11186, #10996).
 
 #include "glimmer_protocol.hpp"
+#include "glimmer_slot_cache.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -186,6 +187,24 @@ void test_dflash_rollback_and_swa_ring_policy() {
     run_turn(5000, 8800, 8, kPrefix); // ends at 23,008 -> target_swa_oldest=16,864 > earliest_target(18,000)=15,953
     run_turn(200,  8900, 8, 0);       // target SWA truly evicted -> safe miss 0
 
+    // #11615 3-task A -> B -> C rollback with 4096 SWA ring and 2-slot host-RAM SWA checkpoint:
+    {
+        constexpr int kRing4k = 4096;
+        SwaCheckpointRange ckpt0{18500, 18500 - (kTargetSw + 1024)}; // [15428..18500)
+        const int64_t ring_oldest = 24300 - kRing4k;
+        auto pA = make_prompt(6300, 1000);
+        auto pB = make_prompt(500, 2000);
+        auto pC = make_prompt(500, 3000);
+        CHECK(match_target_prefix_ids(pA, pB, true, nullptr, kTargetSw, kRing4k, ring_oldest) == 0,
+              "live 4K ring alone must reject 6300-token rollback");
+        const int rawB = match_target_prefix_raw(pA, pB, true, nullptr);
+        CHECK(rawB == kPrefix && ckpt0.covers(rawB, kTargetSw),
+              "Task B must hit 18,000 via host SWA checkpoint");
+        const int rawC = match_target_prefix_raw(pA, pC, true, nullptr);
+        CHECK(rawC == kPrefix && ckpt0.covers(rawC, kTargetSw),
+              "Task C must still hit 18,000 via retained base SWA checkpoint");
+    }
+
     // Continuation validation checks
     CHECK(validate_explicit_continuation(100, 120, 1000, true, 100, 2048, 4096, 0) != nullptr,
           "corrupted KV must reject pos0 > 0");
@@ -197,6 +216,90 @@ void test_dflash_rollback_and_swa_ring_policy() {
     std::printf("[PASS] test_dflash_rollback_and_swa_ring_policy\n");
 }
 
+void test_host_slot_cache() {
+    auto make_entry = [](std::vector<int32_t> toks, int swa_old, size_t payload_bytes, uint8_t tag, bool hm = false) {
+        ParkedSlotEntry e{};
+        e.tokens = std::move(toks);
+        e.key = ParkedSlotKey{0, 0, 2048, hm, false, 13, 39, 32768, 2};
+        e.kv_len = static_cast<int>(e.tokens.size());
+        e.swa_oldest = swa_old;
+        e.swa_rows = e.kv_len - swa_old;
+        e.global_row_bytes = 512;
+        e.swa_row_bytes = 512;
+        const size_t q = payload_bytes / 4u;
+        e.global_k.assign(q, tag);
+        e.global_v.assign(q, static_cast<uint8_t>(tag ^ 0x5Au));
+        e.swa_k.assign(q, static_cast<uint8_t>(tag + 1u));
+        e.swa_v.assign(payload_bytes - 3u * q, static_cast<uint8_t>(tag + 2u));
+        return e;
+    };
+
+    // 1. Disabled cache (budget 0) ignores park & returns miss.
+    {
+        HostSlotCache sc(0);
+        CHECK(!sc.enabled(), "budget 0 must disable slot cache");
+        CHECK(!sc.park(make_entry({1, 2, 3, 4}, 0, 1024, 0x11)), "disabled cache rejects park");
+        int m = 0;
+        ParkedSlotKey k{0, 0, 2048, false, false, 13, 39, 32768, 2};
+        CHECK(sc.find_best_match({1, 2, 3, 4, 5}, k, 2048, &m) == nullptr && m == 0, "disabled cache returns miss");
+    }
+
+    // 2. Multi-chat A/B parking, bit-exact restore lookup, LRU eviction, prefix upgrade dedup, and SWA guard.
+    {
+        HostSlotCache sc(10000); // 10,000 bytes budget
+        CHECK(sc.enabled(), "positive budget enables slot cache");
+        const ParkedSlotKey k{0, 0, 2048, false, false, 13, 39, 32768, 2};
+
+        std::vector<int32_t> chatA = {10, 20, 30, 40, 50};
+        std::vector<int32_t> chatB = {99, 98, 97, 96, 95};
+        std::vector<int32_t> chatC = {77, 78, 79, 80, 81};
+
+        CHECK(sc.park(make_entry(chatA, 0, 4000, 0xAA)), "park Chat A");
+        CHECK(sc.park(make_entry(chatB, 0, 4000, 0xBB)), "park Chat B");
+        CHECK(sc.entry_count() == 2 && sc.used_bytes() == 8000, "2 entries using 8000 B");
+
+        // Touch Chat A via find_best_match -> Chat A becomes MRU, Chat B becomes LRU!
+        int matched = 0;
+        std::vector<int32_t> chatA_turn2 = {10, 20, 30, 40, 50, 60, 70};
+        const auto* hitA = sc.find_best_match(chatA_turn2, k, 2048, &matched);
+        CHECK(hitA != nullptr && matched == 5 && hitA->global_k[0] == 0xAA, "Chat A hit exact 5 tokens + payload");
+
+        // Park Chat C (4000 B) -> must evict LRU (Chat B), NOT Chat A!
+        CHECK(sc.park(make_entry(chatC, 0, 4000, 0xCC)), "park Chat C triggers LRU eviction");
+        CHECK(sc.entry_count() == 2 && sc.used_bytes() == 8000 && sc.stats().evictions == 1, "evicted 1 LRU entry");
+        CHECK(sc.find_best_match({99, 98, 97, 96, 95, 94}, k, 2048, &matched) == nullptr, "Chat B was evicted");
+        CHECK(sc.find_best_match(chatA_turn2, k, 2048, &matched) != nullptr && matched == 5, "Chat A survived LRU eviction");
+
+        // Prefix-upgrade dedup: parking Chat A Turn 2 replaces Chat A Turn 1 in place (no duplicate bytes!).
+        CHECK(sc.park(make_entry(chatA_turn2, 0, 4400, 0xAD)), "park Chat A Turn 2 replaces Turn 1");
+        CHECK(sc.entry_count() == 2 && sc.used_bytes() == 8400, "prefix upgrade deduped Turn 1");
+        const auto* hitA2 = sc.find_best_match({10, 20, 30, 40, 50, 60, 70, 80}, k, 2048, &matched);
+        CHECK(hitA2 != nullptr && matched == 7 && hitA2->global_k[0] == 0xAD, "Chat A Turn 2 restored with 7 tokens");
+
+        // SWA coverage guard: entry whose swa_oldest > max(0, matched + 1 - sw_win) must be rejected!
+        std::vector<int32_t> long_toks(5000, 1);
+        HostSlotCache sc2(20000);
+        CHECK(sc2.park(make_entry(long_toks, 4000, 4000, 0xEE)), "park entry with swa_oldest=4000");
+        std::vector<int32_t> probe_short(3000, 1);
+        probe_short.push_back(2); // diverges at 3000 -> earliest needed = 3000+1-2048 = 953 < 4000 -> MUST REJECT!
+        CHECK(sc2.find_best_match(probe_short, k, 2048, &matched) == nullptr && matched == 0,
+              "SWA coverage guard rejects uncovered rollback");
+        std::vector<int32_t> probe_ok(4999, 1);
+        probe_ok.push_back(2); // diverges at 4999 -> earliest needed = 2952 < 4000 -> wait 4000 > 2952 still rejects!
+        CHECK(sc2.find_best_match(probe_ok, k, 2048, &matched) == nullptr, "swa_oldest=4000 cannot cover 4999-2048");
+        HostSlotCache sc3(20000);
+        CHECK(sc3.park(make_entry(long_toks, 2900, 4000, 0xEF)), "park entry with swa_oldest=2900");
+        CHECK(sc3.find_best_match(probe_ok, k, 2048, &matched) != nullptr && matched == 4999,
+              "swa_oldest=2900 covers matched=4999 with sw_win=2048");
+
+        // Key mismatch guard (head-major vs token-major must not cross-hit).
+        const ParkedSlotKey k_hm{0, 0, 2048, true, false, 13, 39, 32768, 2};
+        CHECK(sc3.find_best_match(probe_ok, k_hm, 2048, &matched) == nullptr,
+              "key mismatch rejects incompatible KV layout");
+    }
+    std::printf("[PASS] test_host_slot_cache\n");
+}
+
 } // namespace
 
 int main() {
@@ -204,6 +307,7 @@ int main() {
     test_image_hash_and_bf16();
     test_multimodal_plan_and_prefix_reuse();
     test_dflash_rollback_and_swa_ring_policy();
+    test_host_slot_cache();
     if (g_fails > 0) {
         std::fprintf(stderr, "glimmer_protocol_tests FAILED (%d failures)\n", g_fails);
         return 1;
