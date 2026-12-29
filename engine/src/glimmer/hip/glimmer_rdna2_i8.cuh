@@ -10,7 +10,16 @@ using hip_wmma::detail::Q81Block;
 template <int Q> __device__ __forceinline__ void expand(const uint8_t* b, int i, int (&v)[8], float& d0, float& d1) {
     using namespace hip_wmma::detail;
     const float d = lds_f16(b);
-    if constexpr (Q == 11) { // Q3_K: low two bits and inverted sign plane
+    if constexpr (Q == 12) { // Q4_K: two adjacent groups share each packed byte.
+        const auto* scales = b + 4;
+        const int sc = i < 4 ? scales[i] & 63 : (scales[i + 4] & 15) | ((scales[i - 4] >> 6) << 4);
+        const int mn = i < 4 ? scales[i + 4] & 63 : (scales[i + 4] >> 4) | ((scales[i] >> 6) << 4);
+        d0 = d * sc;
+        d1 = -lds_f16(b + 2) * mn;
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+            v[j] = (lds_u32_a4(b + 16 + 32 * (i / 2) + 4 * j) >> (4 * (i % 2))) & 0x0f0f0f0fu;
+    } else if constexpr (Q == 11) { // Q3_K: low two bits and inverted sign plane
         float scale[2];
 #pragma unroll
         for (int j = 0; j < 2; ++j) {
@@ -105,19 +114,20 @@ template <int Q> __device__ __forceinline__ void expand(const uint8_t* b, int i,
     }
 }
 
-// 16 x 16 lanes, each with a register tile of eight tokens by four rows.
+// 16 x 8 lanes, each with a register tile of eight tokens by four rows.
 // The reduction runs over complete 64-element slabs. K is a multiple of
 // 256. Clamp only the loads of the last token tile, mask its stores.
 template <int Q>
-__global__ void __launch_bounds__(256) project_i8(const uint8_t* __restrict__ w, const Q81Block* __restrict__ x,
+__global__ void __launch_bounds__(128) project_i8(const uint8_t* __restrict__ w, const Q81Block* __restrict__ x,
                                                   float* __restrict__ y, int K, int N, int T) {
     constexpr int BS = hip_wmma::detail::Quant256Traits<Q>::kBlockBytes;
     constexpr int L = (Q == 11 || Q == 17 || Q == 22 || Q == 51) ? 2 : 1;
     constexpr int D = 8 / L;
-    __shared__ int sw[2][8][64], sx[2][8][128];
-    __shared__ float dw[2][L][64], dx[2][128];
+    __shared__ int sw[2][8][64], sx[2][8][64];
+    __shared__ float dw[2][Q == 12 ? 2 : L][64], dx[2][64];
+    __shared__ float sums[2][Q == 12 ? 64 : 1];
     const int tid = threadIdx.x, n = tid % 16, t = tid / 16;
-    const int n0 = 64 * blockIdx.x, t0 = 128 * blockIdx.y;
+    const int n0 = 64 * blockIdx.x, t0 = 64 * blockIdx.y;
     const int row = tid / 2, halfk = tid % 2;
     const int token = min(t0 + row, T - 1);
     float acc[8][4] = {};
@@ -125,23 +135,21 @@ __global__ void __launch_bounds__(256) project_i8(const uint8_t* __restrict__ w,
         const Q81Block a = x[static_cast<size_t>(token) * (K / 32) + k / 32 + halfk];
         int v[8];
         float d0, d1;
-        if (row < 64) {
-            const uint8_t* b = w + (static_cast<size_t>(n0 + row) * (K / 256) + k / 256) * BS;
-            expand<Q>(b, (k / 32) % 8 + halfk, v, d0, d1);
-        }
+        const uint8_t* b = w + (static_cast<size_t>(n0 + row) * (K / 256) + k / 256) * BS;
+        expand<Q>(b, (k / 32) % 8 + halfk, v, d0, d1);
         __syncthreads();
-        if (row < 64) {
 #pragma unroll
-            for (int i = 0; i < 8; ++i)
-                sw[halfk][i][row] = v[i];
-            dw[halfk][0][row] = d0;
-            if constexpr (L == 2)
-                dw[halfk][1][row] = d1;
-        }
+        for (int i = 0; i < 8; ++i)
+            sw[halfk][i][row] = v[i];
+        dw[halfk][0][row] = d0;
+        if constexpr (L == 2 || Q == 12)
+            dw[halfk][1][row] = d1;
 #pragma unroll
         for (int i = 0; i < 8; ++i)
             sx[halfk][i][row] = reinterpret_cast<const int*>(a.qs)[i];
         dx[halfk][row] = __half2float(__low2half(a.ds));
+        if constexpr (Q == 12)
+            sums[halfk][row] = __half2float(__high2half(a.ds));
         __syncthreads();
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
@@ -155,7 +163,7 @@ __global__ void __launch_bounds__(256) project_i8(const uint8_t* __restrict__ w,
                         wreg[j][i] = sw[h][l * D + i][n + 16 * j];
 #pragma unroll
                 for (int m = 0; m < 8; ++m) {
-                    const int u = t + 16 * m;
+                    const int u = t + 8 * m;
 #pragma unroll
                     for (int j = 0; j < 4; ++j) {
                         int dot = 0;
@@ -163,6 +171,8 @@ __global__ void __launch_bounds__(256) project_i8(const uint8_t* __restrict__ w,
                         for (int i = 0; i < D; ++i)
                             dot = hip_dev::dp4a(wreg[j][i], sx[h][l * D + i][u], dot);
                         acc[m][j] = fmaf(static_cast<float>(dot), dx[h][u] * dw[h][l][n + 16 * j], acc[m][j]);
+                        if constexpr (Q == 12)
+                            acc[m][j] = fmaf(sums[h][u], dw[h][1][n + 16 * j], acc[m][j]);
                     }
                 }
             }
@@ -170,7 +180,7 @@ __global__ void __launch_bounds__(256) project_i8(const uint8_t* __restrict__ w,
     }
 #pragma unroll
     for (int m = 0; m < 8; ++m) {
-        const int u = t0 + t + 16 * m;
+        const int u = t0 + t + 8 * m;
         if (u < T) {
 #pragma unroll
             for (int j = 0; j < 4; ++j)
@@ -186,13 +196,14 @@ inline bool supported(int q, int K, int N) {
            K % 256 == 0 && N % 64 == 0;
 }
 inline void launch(int q, const void* w, const void* x, float* y, int K, int N, int T, hipStream_t stream) {
-    const dim3 grid(N / 64, (T + 127) / 128);
+    const dim3 grid(N / 64, (T + 63) / 64);
 #define DISPATCH_IQ(Q)                                                                                                 \
     case Q:                                                                                                            \
         project_i8<Q>                                                                                                  \
-            <<<grid, 256, 0, stream>>>(static_cast<const uint8_t*>(w), static_cast<const Q81Block*>(x), y, K, N, T);   \
+            <<<grid, 128, 0, stream>>>(static_cast<const uint8_t*>(w), static_cast<const Q81Block*>(x), y, K, N, T);   \
         break
     switch (q) {
+        DISPATCH_IQ(12);
         DISPATCH_IQ(11);
         DISPATCH_IQ(23);
         DISPATCH_IQ(51);

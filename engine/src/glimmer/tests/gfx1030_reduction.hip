@@ -24,13 +24,14 @@ int main() {
         input[i] = (int((i < k ? rng : extra)() % 65536) - 32768) / 65536.f;
 
     float *x = nullptr, *y = nullptr;
-    uint8_t *weights = nullptr, *q = nullptr;
+    uint8_t *weights = nullptr, *q = nullptr, *repacked = nullptr;
     __half* dequant = nullptr;
     std::vector<uint8_t> packed(max_tokens * k / 32 * 36);
     CHECK(hipMalloc(&x, input.size() * sizeof(float)) == hipSuccess);
     CHECK(hipMalloc(&y, result.size() * sizeof(float)) == hipSuccess);
     CHECK(hipMalloc(&q, packed.size()) == hipSuccess);
     CHECK(hipMalloc(&weights, rows * (k / 256) * 144) == hipSuccess);
+    CHECK(hipMalloc(&repacked, rows * (k / 256) * 144) == hipSuccess);
     CHECK(hipMalloc(&dequant, rows * k * sizeof(__half)) == hipSuccess);
 
     CHECK(hipMemcpy(x, input.data(), input.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess);
@@ -46,8 +47,8 @@ int main() {
 
     bool ok = true;
     std::vector<__half> dense(rows * k);
-    for (int type : {18, 12}) { // IQ3_XXS and Q4_K
-        const int stride = type == 18 ? 98 : 144;
+    for (int type : {18, 12, 21, 22}) { // IQ3_XXS, Q4_K, IQ3_S and IQ2_S
+        const int stride = type == 18 ? 98 : type == 21 ? 110 : type == 22 ? 82 : 144;
         std::vector<uint8_t> data(rows * (k / 256) * stride);
         for (auto& b : data) b = static_cast<uint8_t>(rng());
         for (size_t i = 0; i < data.size(); i += stride) {
@@ -82,20 +83,28 @@ int main() {
         // An odd row count tests the last block. Compare both exact widths
         // and their tails to the original three-column dispatch.
         constexpr int n = rows - 3;
-        for (int tokens : {4, 5, 20, 21}) {
-            const size_t bytes = size_t(n) * tokens * sizeof(float);
-            std::vector<float> reference(size_t(n) * tokens);
-            CHECK(glimmer_gemv_q8_1(type, weights, q, y, k, n, tokens, nullptr, false));
-            CHECK(hipMemcpy(reference.data(), y, bytes, hipMemcpyDeviceToHost) == hipSuccess);
-            CHECK(hipMemset(y, 0xff, result.size() * sizeof(float)) == hipSuccess);
-            CHECK(glimmer_gemv_q8_1(type, weights, q, y, k, n, tokens, nullptr, true));
-            CHECK(hipMemcpy(result.data(), y, bytes + sizeof(float), hipMemcpyDeviceToHost) == hipSuccess);
-            CHECK(std::memcmp(reference.data(), result.data(), bytes) == 0);
-            CHECK(std::isnan(result[n * tokens]));
-            std::printf("type=%d n=%d tokens=%d wide parity passed\n", type, n, tokens);
+        const int dst = glimmer_repack_target_qtype(type);
+        if (dst)
+            CHECK(glimmer_repack_iq_gpu(type, weights, dst, repacked, k, rows, nullptr));
+        for (int fmt : {type, dst}) {
+            if (!fmt) continue;
+            const auto* ptr = fmt == type ? weights : repacked;
+            for (int tokens : {4, 5, 16, 20, 21}) {
+                const size_t bytes = size_t(n) * tokens * sizeof(float);
+                std::vector<float> reference(size_t(n) * tokens);
+                CHECK(glimmer_gemv_q8_1(fmt, ptr, q, y, k, n, tokens, nullptr, false));
+                CHECK(hipMemcpy(reference.data(), y, bytes, hipMemcpyDeviceToHost) == hipSuccess);
+                CHECK(hipMemset(y, 0xff, result.size() * sizeof(float)) == hipSuccess);
+                CHECK(glimmer_gemv_q8_1(fmt, ptr, q, y, k, n, tokens, nullptr, true));
+                CHECK(hipMemcpy(result.data(), y, bytes + sizeof(float), hipMemcpyDeviceToHost) == hipSuccess);
+                CHECK(std::memcmp(reference.data(), result.data(), bytes) == 0);
+                CHECK(std::isnan(result[n * tokens]));
+                std::printf("type=%d n=%d tokens=%d wide parity passed\n", fmt, n, tokens);
+            }
         }
     }
     CHECK(hipFree(dequant) == hipSuccess);
+    CHECK(hipFree(repacked) == hipSuccess);
     CHECK(hipFree(weights) == hipSuccess);
     CHECK(hipFree(q) == hipSuccess);
     CHECK(hipFree(y) == hipSuccess);

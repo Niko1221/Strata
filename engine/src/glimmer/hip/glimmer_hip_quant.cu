@@ -3883,7 +3883,19 @@ void launch_wide_dp4a(const uint8_t* w, const Q81Block* x, float* y,
     } else if (n <= 1024 && k >= 1024) {
         launch_wide_split<QT, WIDTH, 4>(w, x, y, t, n, k, stream);
     } else {
-        constexpr int rows = WIDTH == 5 ? 2 : 1;
+        // A complete 16-token DFlash block can share Q8 activations
+        // across two Q4_K rows and fold the token bounds at compile time.
+        if constexpr (WIDTH == 16 && QT == NcQuantType::Q4_K) {
+            if (t == 16) {
+                pdl::launch(k_glimmer_gemv_q8_1<QT, 16, 2, 4, false, true>,
+                            dim3((n + 7) / 8), dim3(128), 0, stream, w, x, y, 16, n, k);
+                return;
+            }
+        }
+        // Tune activation reuse for each weight decoder's register cost.
+        constexpr int rows = WIDTH != 5 ? 1 :
+            (QT == NcQuantType::RP_Q3 || QT == NcQuantType::IQ3_XXS) ? 4 :
+            (QT == NcQuantType::RP_Q4_IQ3S || QT == NcQuantType::IQ3_S) ? 3 : 2;
         constexpr int block_rows = 4 * rows;
         // The five-column bucket covers exactly four or five tokens. Make
         // the live count constant inside the dot loop, including a tail

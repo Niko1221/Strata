@@ -55,6 +55,38 @@ static void projections(std::mt19937& rng) {
         std::memcpy(&scale, block, 2);
         act[i] = double(__half2float(scale)) * static_cast<int8_t>(block[4 + i % 32]);
     }
+    // Q4_K is reserved for the DFlash projection. Compare to the direct
+    // kernel, including the asymmetric correction from the Q8_1 block sum.
+    {
+        std::vector<uint8_t> data(N * (K / 256) * 144);
+        for (auto& v : data)
+            v = rng() % 256;
+        for (size_t i = 0; i < data.size(); i += 144) {
+            data[i] = data[i + 2] = 0;
+            data[i + 1] = 0x18;
+            data[i + 3] = 0x1c;
+        }
+        w.upload(data);
+        std::vector<float> ref(T * N);
+        for (int rows : {65, 128, 131}) {
+            CHECK(glimmer_gemv_q8_1(12, w.ptr, q.ptr, actual.ptr, K, N, rows, nullptr, false));
+            actual.read(ref);
+            CHECK(hipMemset(actual.ptr, 0xff, T * N * sizeof(float)) == hipSuccess);
+            rdna2::prompt::launch(12, w.ptr, q.ptr, actual.ptr, K, N, rows, 0);
+            CHECK(hipGetLastError() == hipSuccess);
+            actual.read(a);
+            double diff = 0, norm = 0;
+            for (int i = 0; i < rows * N; ++i) {
+                const double delta = double(a[i]) - ref[i];
+                diff += delta * delta;
+                norm += double(ref[i]) * ref[i];
+            }
+            CHECK(norm > 0 && diff / norm < 1e-10);
+            for (int i = rows * N; i < T * N; ++i)
+                CHECK(std::isnan(a[i]));
+            std::printf("Q4_K T%d relative L2 %.6g\n", rows, std::sqrt(diff / norm));
+        }
+    }
     // Use power-of-two scales so the original dequantized weights fit exactly in FP16.
     for (auto [qt, bs] :
          std::vector<std::pair<int, int>>{{11, 110}, {16, 66}, {17, 74}, {18, 98}, {21, 110}, {22, 82}, {23, 136}}) {
