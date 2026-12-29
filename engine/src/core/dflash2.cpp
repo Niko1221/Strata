@@ -883,8 +883,11 @@ bool Dflash2Drafter::bind_raw(EmbedFn embed, const void* head_w, int head_type, 
     }
     if ((n_dvocab_ + kernels::kDf2TopBlocks - 1) / kernels::kDf2TopBlocks > 4096) { err = "dflash2: the head has too many rows for the top-k"; return false; }
     const size_t logits_rows = r9700_q4_draft_active() ? (size_t) (2 * kDrafts) : (size_t) kDrafts;
-    if (!logits_ && cudaMalloc((void**) &logits_, logits_rows * (size_t) n_dvocab_ * 4) != cudaSuccess) { err = "dflash2: the draft logits do not fit"; return false; }
-    vram_ += (uint64_t) kDrafts * (uint64_t) n_dvocab_ * 4;
+    if (!logits_) {
+        const size_t logits_bytes = logits_rows * (size_t) n_dvocab_ * sizeof(*logits_);
+        if (cudaMalloc((void**) &logits_, logits_bytes) != cudaSuccess) { err = "dflash2: the draft logits do not fit"; return false; }
+        vram_ += logits_bytes;
+    }
     if (df2_head_tc_v2_on() && head_type_ == GGML_Q8_0) {
         kernels::native_q8_0_tc_exact_v2_prepare(cs_);
         std::fprintf(stderr, "strata dflash2: STRATA_DF2_HEAD_TC_V2=1 active (0-ULP q8_0_tc_exact_v2 draft head over %lld tokens)\n",
