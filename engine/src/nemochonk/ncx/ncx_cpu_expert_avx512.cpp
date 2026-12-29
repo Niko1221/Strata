@@ -138,6 +138,10 @@ void rows_dot_avx512(const Tables& T, int code, const uint8_t* base, int rows, i
         }
         return;
     }
+    if (code >= 32 && code <= 40 && (K & 255) == 0 && K <= 8192) {
+        rows_dot_iq_avx512(code, base, K, r0, nrows, x, out);
+        return;
+    }
     rows_dot_avx2(T, code, base, rows, K, r0, nrows, x, out);
 }
 
@@ -335,6 +339,10 @@ void rows_m_dispatch(const Tables& T, int code, const uint8_t* base, int rows, i
 
 void rows_dot_m_avx512(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows,
                        const float* const* xs, int M, float* const* outs) {
+    if (code >= 32 && code <= 40 && (K & 255) == 0 && K <= 8192) {
+        rows_dot_iq_m_avx512(code, base, K, r0, nrows, xs, M, outs);
+        return;
+    }
     const bool ok = (code == DC_MX && (K & 63) == 0 && K <= 8192) || ((code == DC_E8P || code == DC_S3) && (K & 255) == 0);
     if (!ok) {
         for (int m = 0; m < M; ++m) rows_dot_avx512(T, code, base, rows, K, r0, nrows, xs[m], outs[m]);

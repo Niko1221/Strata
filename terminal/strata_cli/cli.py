@@ -362,6 +362,8 @@ def parser() -> argparse.ArgumentParser:
     bench_run.add_argument("--telemetry-credential-env", default=None)
     bench_run.add_argument("--output", choices=("human", "json"), default="human")
     standard = bench_run.add_argument_group("standard suite (docs/BENCHMARK_PROTOCOL.md)")
+    standard.add_argument("--engine", choices=("strata", "other"), default="strata",
+                          help="N10: 'strata' (default) uses engine timings; 'other' measures any OpenAI-compatible server using client wall-clock timing")
     standard.add_argument("--optional-concurrency", action="store_true",
                           help="also run the optional stage: four short requests released together, three rounds")
     standard.add_argument("--no-start", action="store_true",
@@ -1500,7 +1502,8 @@ def _bench_standard(a: argparse.Namespace, machine: bool) -> int:
             doc, out_dir = bench_standard.run(target, out, out_root=out_root, optional_concurrency=a.optional_concurrency,
                                               declared=declared, plan=plan, engine_log=engine_log, command=command, log=log,
                                               engine_run_log=(run_log, log_start) if proc is not None else None,
-                                              started_engine=proc is not None, hash_model=not a.skip_model_hash, profile=a.profile)
+                                              started_engine=proc is not None, hash_model=not a.skip_model_hash, profile=a.profile,
+                                              engine_mode=getattr(a, "engine", "strata"))
     finally:
         stop_problem = bench_standard.stop_engine(proc)
         if not isinstance(stop_problem, str):
@@ -1984,7 +1987,18 @@ def _tune_run(a: argparse.Namespace, *, store_root: Path) -> int:
             expect=a.api_expect, port=a.api_port, boot_timeout_s=a.boot_timeout,
             request_timeout_s=a.request_timeout)
     else:
-        measure = tune_engine.make_measure(engine, workload=workload)
+        base_args: list[str] = []
+        base_cwd: Path | None = None
+        base_env: dict[str, str] | None = None
+        if a.config:
+            # #10608: resolve the run config's model flags and environment so protocol mode boots the configured model.
+            from serve import server as _serve
+            cfg = json.loads(Path(a.config).read_text(encoding="utf-8"))
+            base_args = _serve.engine_args(cfg, str(engine), announce=False)
+            base_cwd = Path(cfg["cwd"]) if cfg.get("cwd") else None
+            base_env = _serve.child_env(cfg)
+        measure = tune_engine.make_measure(engine, workload=workload, cwd=base_cwd,
+                                           base_args=base_args, env=base_env)
 
     if a.output != "json":
         searched = ", ".join(d["id"] for d in plan.dimensions) or "(nothing)"
@@ -2021,7 +2035,7 @@ def _tune_run(a: argparse.Namespace, *, store_root: Path) -> int:
     else:
         print(f"  trials    {ran} of {plan.max_trials}")
     for f in rep.get("failures") or []:
-        print(f"  failed    #{f['index']} {f['status']}: {f['reason'][:90]}")
+        print(f"  failed    #{f['index']} {f['status']}: {f['reason']}")
     if rep.get("drift") and rep.get("drift_material"):
         d = rep["drift"]
         print(f"  drift     baseline {d['first']:.1f} -> {d['last']:.1f} "

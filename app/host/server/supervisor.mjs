@@ -1,15 +1,12 @@
 /**
- * Engine supervisor (what is left of it): the engine status the Monitor and the engine page read, its log ring buffer, the parser of the
- * engine's Prometheus metrics, and the translation of the tuning configuration into flags for the command preview.
+ * Engine supervisor (what is left of it): the engine status the Monitor and the engine page read, and the translation of the tuning configuration into flags for the command preview.
  *
  * It starts nothing: the llama.cpp `llama-server` it used to find and start is gone (see start() below). Models run on the Strata engine.
  */
 import { CONTEXT_TOKENS } from './catalog.mjs';
 
-const LOG_LIMIT = 400;
-
 const state = {
-  status: 'stopped', // stopped | starting | running | stopping | error
+  status: 'stopped', // stopped | error
   binary: null,
   binarySource: null,
   pid: null,
@@ -34,15 +31,6 @@ const state = {
     sampledAt: null,
   },
 };
-
-let child = null;
-let pollTimer = null;
-let hubRef = null;
-let mcpAt=0,mcpStatus=null,mcpPending=false;
-
-export function init(hub) {
-  hubRef = hub;
-}
 
 /* --------------------------------------------------------------- arguments --- */
 
@@ -75,7 +63,8 @@ export function buildArgs({ modelPath, config, hardware, port = state.port }) {
 
   // GPU offload — on unified memory "all layers" is the right default.
   const split = String(params.get('gpu.layers') ?? 'Automatic');
-  const ngl = split === 'CPU only' ? 0 : split === 'Quarter' ? Math.max(1, Math.round(Number(config.layerCount ?? 48) / 4)) : split === 'Half' ? Math.max(1, Math.round(Number(config.layerCount ?? 48) / 2)) : 999;
+  if (split === 'CPU only') throw new Error('Local inference requires a GPU. Enable GPU layers.');
+  const ngl = split === 'Quarter' ? Math.max(1, Math.round(Number(config.layerCount ?? 48) / 4)) : split === 'Half' ? Math.max(1, Math.round(Number(config.layerCount ?? 48) / 2)) : 999;
   args.push('-ngl', String(ngl));
 
   const threads = num('perf.threads', Math.max(4, (hardware?.cpu?.cores ?? 8) - 2));
@@ -111,22 +100,7 @@ export function buildArgs({ modelPath, config, hardware, port = state.port }) {
   return args;
 }
 
-export function describeCommand() {
-  return [state.binary, ...state.args].filter(Boolean).join(' ');
-}
-
 /* ---------------------------------------------------------------- lifecycle --- */
-
-function log(stream, line) {
-  const entry = { at: new Date().toISOString(), stream, line };
-  state.logs.push(entry);
-  if (state.logs.length > LOG_LIMIT) state.logs.shift();
-  hubRef?.send('engine-log', entry);
-}
-
-export function logs(limit = 200) {
-  return state.logs.slice(-limit);
-}
 
 /**
  * The app host starts no inference process of its own: models run on the Strata engine (native control). This used to look for a llama.cpp
@@ -136,36 +110,11 @@ export function logs(limit = 200) {
 export async function start() {
   state.status = 'error';
   state.error = 'Strata runs models on its own engine only.';
-  hubRef?.send('engine-status', status());
   throw new Error(state.error);
 }
 
 export async function stop() {
-  if (!child) {
-    state.status = 'stopped';
-    state.pid = null;
-    stopPolling();
-    hubRef?.send('engine-status', status());
-    return status();
-  }
-  state.status = 'stopping';
-  hubRef?.send('engine-status', status());
-  const proc = child;
-  proc.kill('SIGTERM');
-  const exited = await Promise.race([
-    new Promise((r) => proc.once('exit', () => r(true))),
-    new Promise((r) => setTimeout(() => r(false), 4000)),
-  ]);
-  if (!exited) {
-    log('supervisor', 'engine ignored SIGTERM — killing');
-    proc.kill('SIGKILL');
-  }
-  child = null;
   state.status = 'stopped';
-  state.pid = null;
-  state.startedAt = null;
-  stopPolling();
-  hubRef?.send('engine-status', status());
   return status();
 }
 
@@ -175,76 +124,13 @@ export async function restart(opts) {
   return start(opts);
 }
 
-/* ------------------------------------------------------------------ metrics --- */
-
-function startPolling() {
-  stopPolling();
-  pollTimer = setInterval(() => void pollMetrics(), 1000);
-  pollTimer.unref?.();
-  void pollMetrics();
-}
-
-function stopPolling() {
-  if (pollTimer) clearInterval(pollTimer);
-  pollTimer = null;
-}
-
-function parsePrometheus(text) {
-  const out = {};
-  for (const line of text.split('\n')) {
-    if (!line || line.startsWith('#')) continue;
-    const match = /^([a-zA-Z0-9_:]+)(\{[^}]*\})?\s+([0-9.eE+-]+)$/.exec(line.trim());
-    if (!match) continue;
-    out[match[1]] = Number(match[3]);
-  }
-  return out;
-}
-
-/** Original Strata serves JSON; llama.cpp serves Prometheus. Preserve the original dashboard facts. */
-export function parseEngineMetrics(text) {
-  if(text.trim().startsWith('{')) {
-    const dashboard=JSON.parse(text);
-    if(!dashboard.engine||!dashboard.live)throw new Error('Unrecognized engine metrics');
-    const live=dashboard.live;
-    return {source:'engine',dashboard,promptTokens:live.prompt_tokens??0,predictedTokens:live.generated??0,promptTps:live.prefill_tok_s_mean??0,outputTps:live.tok_s??0,kvUsage:0,kvTokens:0,requestsProcessing:live.running??(['reading','generating'].includes(live.state)?1:0),requestsDeferred:live.queued??0};
-  }
-  const m=parsePrometheus(text);
-  if(!Object.keys(m).some(key=>/prompt_tokens|tokens_predicted|predicted_tokens|kv_cache|requests_processing/.test(key)))throw new Error('Unrecognized engine metrics');
-  const p=name=>m[`llamacpp:${name}`]??m[name]??0;
-  return {source:'engine',promptTokens:p('prompt_tokens_total'),predictedTokens:p('tokens_predicted_total'),promptTps:p('prompt_tokens_seconds'),outputTps:p('predicted_tokens_seconds'),kvUsage:p('kv_cache_usage_ratio'),kvTokens:p('kv_cache_tokens'),requestsProcessing:p('requests_processing'),requestsDeferred:p('requests_deferred')};
-}
-
-export async function pollMetrics() {
-  if (state.status !== 'running') return state.metrics;
-  try {
-    const res = await fetch(`http://127.0.0.1:${state.port}/metrics${state.metrics.dashboard?'?requests=all':''}`, {
-      signal: AbortSignal.timeout(1500),
-      headers: state.apiKey ? { authorization: `Bearer ${state.apiKey}` } : undefined,
-    });
-    if (!res.ok) throw new Error(String(res.status));
-    state.metrics = { ...parseEngineMetrics(await res.text()), sampledAt: new Date().toISOString() };
-    if(state.metrics.dashboard) {
-      state.metrics.dashboard.mcp=mcpStatus;
-      if(!mcpPending&&Date.now()-mcpAt>10000) {
-        mcpPending=true;mcpAt=Date.now();
-        void fetch(`http://127.0.0.1:${state.port}/mcp`,{signal:AbortSignal.timeout(1500),headers:state.apiKey?{authorization:`Bearer ${state.apiKey}`}:undefined})
-          .then(async response=>{mcpStatus=response.ok?await response.json():null;})
-          .catch(()=>{mcpStatus=null;}).finally(()=>{mcpPending=false;});
-      }
-    }
-  } catch {
-    state.metrics = { ...state.metrics, source: 'unavailable', sampledAt: new Date().toISOString() };
-  }
-  return state.metrics;
-}
-
 /* ------------------------------------------------------------------- status --- */
 
 export function status() {
   const binary = state.binary ? { path: state.binary, source: state.binarySource } : null;
   return {
     status: state.status,
-    running: state.status === 'running',
+    running: false,
     binary,
     pid: state.pid,
     port: state.port,
@@ -257,12 +143,4 @@ export function status() {
     metrics: state.metrics,
     logCount: state.logs.length,
   };
-}
-
-export function currentPort() {
-  return state.port;
-}
-
-export function isRunning() {
-  return state.status === 'running';
 }

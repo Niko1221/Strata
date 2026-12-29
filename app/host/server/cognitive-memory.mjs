@@ -3,16 +3,24 @@
  *
  * Backed by Node's built-in `node:sqlite` (WAL + FTS5 BM25) with 256-dim L2-normalized Int8
  * semantic feature-hashed embeddings, Reciprocal Rank Fusion (RRF), file-citation staleness
- * verification, deduplication, and post-turn procedural/episodic auto-consolidation.
+ * verification, deduplication, and explicitly approved workspace rules.
  */
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { isDamaged, setAsideRows } from './agent/request-receipts.mjs';
+import { untilWritable } from './atomic-file.mjs';
 
 const VECTOR_DIM = 256;
 const RRF_K = 60;
 const MAX_MEMORIES_PER_SCOPE = 500;
+/** Of one rule in the first message of a chat, so that the others have room: its share, but never less than the first number. */
+const ENTRY = [240, 900];
+const TITLE_LIMIT = 160;
+// Old 'auto' and 'tool' rows predate consent. Keep them available for local review
+// only. They must never compete for model recall, even through lexical search.
+const confirmed = row => row.source === 'user' || row.source === 'approved-tool';
 const VALID_SCOPES = new Set(['workspace', 'global']);
 const VALID_KINDS = new Set(['convention', 'architecture', 'decision', 'bugfix', 'preference', 'fact']);
 
@@ -36,9 +44,18 @@ SYNONYM_CONCEPTS.forEach((group, idx) => {
 });
 
 export function normalizeWorkspaceKey(workspacePath) {
-  if (!workspacePath || typeof workspacePath !== 'string' || !workspacePath.trim()) return '';
-  const resolved = resolve(workspacePath.trim()).replace(/\\/g, '/').replace(/\/+$/, '');
-  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  if (typeof workspacePath !== 'string' || !workspacePath) return '';
+  // POSIX treats backslashes and trailing spaces as literal filename bytes.
+  const path = resolve(workspacePath);
+  return process.platform === 'win32' ? path.replace(/\\/g, '/').toLowerCase() : path;
+}
+
+// Older stores used a lossy index key. It is a lookup hint only. Check the
+// stored path as well, even for replacement, capacity and bulk removal.
+const sameWorkspace = 'workspace_key IN (?, ?) AND workspace_path_key(workspace_path) = ?';
+function workspaceKeys(key) {
+  const legacy = key.trim().replace(/\\/g, '/').replace(/\/+$/, '');
+  return [key, legacy, key];
 }
 
 function tokenize(text) {
@@ -120,7 +137,7 @@ export function cosineInt8(a, b) {
 }
 
 function toFtsQuery(query) {
-  const terms = [...new Set(tokenize(query).map(t => t.replace(/[^a-z0-9_]/gi, '')).filter(t => t.length >= 2))].slice(0, 16);
+  const terms = [...new Set(tokenize(query).filter(t => t.length >= 2))].slice(0, 16);
   if (!terms.length) return '';
   return terms.map(t => `"${t}"*`).join(' OR ');
 }
@@ -167,16 +184,41 @@ function verifyCitations(citedFiles, workspacePath) {
   return { stale: staleFiles.length > 0, staleFiles };
 }
 
+/**
+ * Renders a cognitive-memory store result (remember()) into the tool text the model receives:
+ * action, memory identity, and one line per truncated field. Facts only — behavioral
+ * guidance lives in AGENTS.md, not in this message.
+ */
+export function memoryToolResult(out) {
+  const truncationNotice = (out.discarded || []).map(t =>
+    `Memory ${t.field} exceeded char limit (${t.limit}), ${t.dropped} chars dropped.`).join('\n');
+  return { text: `${out.action === 'updated' ? 'Updated' : 'Saved'} memory [${out.memory.id}] (${out.memory.kind}, ${out.memory.scope}): ${out.memory.title}${truncationNotice ? `\n${truncationNotice}` : ''}` };
+}
+
 export function createCognitiveMemoryStore({ dataDir }) {
   const memoryDir = join(dataDir, 'memory');
   const dbPath = join(memoryDir, 'cognitive.db');
   let db = null;
   let stmts = null;
 
-  function ensureDb() {
-    if (db && stmts) return stmts;
+  const ensureDb = () => stmts ?? open();
+  /** Damaged notes, or a damaged search table beside whole ones, would refuse every note for ever: the notes that can still be read go into a new file. */
+  const mending = work => (...args) => {
+    try { return work(...args); } catch (e) { if (!stmts) close(); if (!isDamaged(e) && !/^invalid fts5/.test(e.message)) throw e; }
+    close();
+    const rows = setAsideRows(dbPath, 'memories'), { stmtInsertFts } = open();
+    for (const row of rows) try {
+      db.prepare(`INSERT INTO memories(${Object.keys(row)}) VALUES (${Object.keys(row).map(() => '?')})`).run(...Object.values(row));
+      stmtInsertFts.run(row.id, row.title, row.content, JSON.parse(row.tags_json).join(' '), row.kind);
+    } catch { /* a damaged row */ }
+    return work(...args);
+  };
+
+  function open() {
     mkdirSync(memoryDir, { recursive: true });
+    untilWritable(dbPath);
     db = new DatabaseSync(dbPath);
+    db.function('workspace_path_key', normalizeWorkspaceKey);
     db.exec(`
       PRAGMA journal_mode = WAL;
       PRAGMA synchronous = NORMAL;
@@ -221,15 +263,13 @@ export function createCognitiveMemoryStore({ dataDir }) {
       stmtById: db.prepare(`SELECT * FROM memories WHERE id = ?`),
       stmtCandidates: db.prepare(`
         SELECT * FROM memories
-        WHERE scope = 'global' OR (scope = 'workspace' AND workspace_key = ?)
+        WHERE (scope = 'global' AND workspace_key = '' AND workspace_path = '')
+           OR (scope = 'workspace' AND workspace_path <> '' AND ${sameWorkspace})
         ORDER BY updated_at DESC
       `),
-      stmtAll: db.prepare(`SELECT * FROM memories ORDER BY updated_at DESC LIMIT ?`),
       stmtBumpUse: db.prepare(`UPDATE memories SET use_count = use_count + 1 WHERE id = ?`),
       stmtScopeRows: db.prepare(`
-        SELECT id, source, use_count, updated_at FROM memories
-        WHERE scope = ? AND workspace_key = ?
-        ORDER BY CASE WHEN source = 'auto' THEN 0 ELSE 1 END ASC, use_count ASC, updated_at ASC
+        SELECT id, updated_at FROM memories WHERE scope = ? AND ${sameWorkspace}
       `),
     };
     return stmts;
@@ -255,40 +295,44 @@ export function createCognitiveMemoryStore({ dataDir }) {
       stale: check.stale,
       staleFiles: check.staleFiles,
       source: row.source,
+      confirmed: confirmed(row),
       useCount: row.use_count,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     };
   }
 
-  function enforceCap(scope, wsKey) {
-    const { stmtScopeRows, stmtDelete, stmtDeleteFts } = ensureDb();
-    const rows = stmtScopeRows.all(scope, wsKey);
-    if (rows.length <= MAX_MEMORIES_PER_SCOPE) return;
-    const excess = rows.length - MAX_MEMORIES_PER_SCOPE;
-    for (let i = 0; i < excess; i++) {
-      stmtDelete.run(rows[i].id);
-      stmtDeleteFts.run(rows[i].id);
+  function write(action) {
+    ensureDb();
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = action();
+      db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      try { db.exec('ROLLBACK'); } catch { /* SQLite has ended it already, as it does for a damaged file: the first error counts */ }
+      throw error;
     }
   }
 
-  function remember({
-    title,
-    content,
-    kind = 'fact',
-    scope = 'workspace',
-    workspacePath = '',
-    tags = [],
-    citedFiles = [],
-    source = 'tool',
+  function remember(options) {
+    if (!confirmed(options)) throw new Error('Review and approve this rule before saving it.');
+    return write(() => save(options));
+  }
+
+  function save({
+    title, content, kind = 'fact', scope = 'workspace', workspacePath = '',
+    tags = [], citedFiles = [], source, replaceId, expectedUpdate,
   }) {
-    const cleanContent = String(content ?? '').trim().slice(0, 4000);
-    if (!cleanContent) throw new Error('Memory content cannot be empty.');
-    const { stmtCandidates, stmtUpdate, stmtDeleteFts, stmtInsertFts, stmtById, stmtInsert } = ensureDb();
-    const cleanTitle = String(title ?? cleanContent.split(/\r?\n/)[0] ?? 'Note').trim().slice(0, 160) || 'Note';
-    const normScope = VALID_SCOPES.has(scope) ? scope : (workspacePath ? 'workspace' : 'global');
-    const wsKey = normScope === 'workspace' ? normalizeWorkspaceKey(workspacePath) : '';
-    const finalScope = normScope === 'workspace' && !wsKey ? 'global' : normScope;
+    const cleanContent = String(content ?? '').trim();
+    if (!cleanContent || cleanContent.length > 4000) throw new Error('Use 1 to 4,000 characters for this rule.');
+    const { stmtScopeRows, stmtUpdate, stmtDeleteFts, stmtInsertFts, stmtById, stmtInsert } = ensureDb();
+    const rawTitle = String(title ?? cleanContent.split(/\r?\n/)[0] ?? 'Note').trim();
+    const cleanTitle = rawTitle.slice(0, TITLE_LIMIT) || 'Note';
+    const discarded = title != null && rawTitle.length > TITLE_LIMIT ? [{ field: 'title', limit: TITLE_LIMIT, dropped: rawTitle.length - TITLE_LIMIT }] : [];
+    const wsKey = scope === 'workspace' ? normalizeWorkspaceKey(workspacePath) : '';
+    if (!VALID_SCOPES.has(scope) || (scope === 'workspace' && !wsKey) || (scope === 'global' && source !== 'user'))
+      throw new Error('Choose a valid scope for this rule.');
     const normKind = VALID_KINDS.has(kind) ? kind : 'fact';
     const cleanTags = Array.isArray(tags) ? [...new Set(tags.map(t => String(t ?? '').trim().slice(0, 48)).filter(Boolean))].slice(0, 12) : [];
     const citations = Array.isArray(citedFiles)
@@ -298,34 +342,30 @@ export function createCognitiveMemoryStore({ dataDir }) {
     const combinedText = `${cleanTitle}\n${cleanContent}\n${cleanTags.join(' ')}`;
     const vec = embedTextInt8(combinedText);
     const vecBuf = Buffer.from(vec.buffer, vec.byteOffset, vec.byteLength);
+    // Never let a similar rule, a matching title or an unreviewed candidate
+    // change an existing note. Updates target the exact version the person saw.
+    const existing = stmtScopeRows.all(scope, ...workspaceKeys(wsKey));
+    if (replaceId) {
+      const prior = existing.find(row => row.id === replaceId);
+      if (!prior || prior.updated_at !== expectedUpdate || source !== 'user')
+        throw new Error('This rule changed. Reopen the workspace rules and review it again.');
+      const now = new Date(Math.max(Date.now(), Date.parse(prior.updated_at) + 1)).toISOString();
+      stmtUpdate.run(normKind, cleanTitle, cleanContent, JSON.stringify(cleanTags), JSON.stringify(citations), source, vecBuf, now, prior.id);
+      stmtDeleteFts.run(prior.id);
+      stmtInsertFts.run(prior.id, cleanTitle, cleanContent, cleanTags.join(' '), normKind);
+      return { action: 'updated', memory: hydrateRow(stmtById.get(prior.id), workspacePath), ...(discarded.length ? { discarded } : {}) };
+    }
+    const identical = db.prepare(`SELECT * FROM memories WHERE scope = ? AND ${sameWorkspace} AND content = ?`)
+      .all(scope, ...workspaceKeys(wsKey), cleanContent).find(confirmed);
+    if (identical) return { action: 'unchanged', memory: hydrateRow(identical, workspacePath) };
+    if (existing.length >= MAX_MEMORIES_PER_SCOPE) throw new Error('Remove an old rule before saving another.');
     const now = new Date().toISOString();
-
-    // Deduplicate identical title or near-identical vector in the same scope+workspace
-    const existing = stmtCandidates.all(wsKey).filter(r => r.scope === finalScope && r.workspace_key === wsKey);
-    let duplicate = null;
-    for (const row of existing) {
-      if (row.title.toLowerCase() === cleanTitle.toLowerCase()) { duplicate = row; break; }
-      const rowVec = new Int8Array(row.embedding.buffer, row.embedding.byteOffset, Math.min(VECTOR_DIM, row.embedding.byteLength));
-      if (row.content.trim().toLowerCase() === cleanContent.toLowerCase() || (rowVec.length === VECTOR_DIM && cosineInt8(vec, rowVec) >= 0.94)) {
-        duplicate = row;
-        break;
-      }
-    }
-
-    if (duplicate) {
-      const mergedSource = duplicate.source === 'user' || source === 'user' ? 'user' : source === 'tool' ? 'tool' : duplicate.source;
-      stmtUpdate.run(normKind, cleanTitle, cleanContent, JSON.stringify(cleanTags), JSON.stringify(citations), mergedSource, vecBuf, now, duplicate.id);
-      stmtDeleteFts.run(duplicate.id);
-      stmtInsertFts.run(duplicate.id, cleanTitle, cleanContent, cleanTags.join(' '), normKind);
-      return { action: 'updated', memory: hydrateRow(stmtById.get(duplicate.id), workspacePath) };
-    }
-
     const id = `mem_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
     stmtInsert.run(
       id,
-      finalScope,
+      scope,
       wsKey,
-      finalScope === 'workspace' ? String(workspacePath ?? '').trim() : '',
+      scope === 'workspace' ? resolve(workspacePath) : '',
       normKind,
       cleanTitle,
       cleanContent,
@@ -337,8 +377,7 @@ export function createCognitiveMemoryStore({ dataDir }) {
       now,
     );
     stmtInsertFts.run(id, cleanTitle, cleanContent, cleanTags.join(' '), normKind);
-    enforceCap(finalScope, wsKey);
-    return { action: 'created', memory: hydrateRow(stmtById.get(id), workspacePath) };
+    return { action: 'created', memory: hydrateRow(stmtById.get(id), workspacePath), ...(discarded.length ? { discarded } : {}) };
   }
 
   function recall({ query = '', workspacePath = '', kind = null, limit = 6, touch = true } = {}) {
@@ -346,7 +385,7 @@ export function createCognitiveMemoryStore({ dataDir }) {
     const { stmtCandidates, stmtBumpUse } = ensureDb();
     const wsKey = normalizeWorkspaceKey(workspacePath);
     const maxOut = Math.max(1, Math.min(25, Number(limit) || 6));
-    const candidates = stmtCandidates.all(wsKey).filter(r => !kind || r.kind === kind);
+    const candidates = stmtCandidates.all(...workspaceKeys(wsKey)).filter(r => confirmed(r) && (!kind || r.kind === kind));
     if (!candidates.length) return [];
 
     const trimmedQuery = String(query ?? '').trim();
@@ -414,33 +453,30 @@ export function createCognitiveMemoryStore({ dataDir }) {
     return selected;
   }
 
-  function list({ workspacePath = '', includeAllWorkspaces = false, limit = 50 } = {}) {
+  function list({ workspacePath = '', review = false, limit = 50 } = {}) {
     if (!hasDb()) return [];
-    const { stmtAll, stmtCandidates } = ensureDb();
-    const cap = Math.max(1, Math.min(200, Number(limit) || 50));
-    if (includeAllWorkspaces) return stmtAll.all(cap).map(r => hydrateRow(r, workspacePath));
-    const wsKey = normalizeWorkspaceKey(workspacePath);
-    return stmtCandidates.all(wsKey).slice(0, cap).map(r => hydrateRow(r, workspacePath));
+    const { stmtCandidates } = ensureDb();
+    const cap = Math.max(1, Math.min(review ? MAX_MEMORIES_PER_SCOPE * 2 : 50, Number(limit) || 50));
+    return stmtCandidates.all(...workspaceKeys(normalizeWorkspaceKey(workspacePath)))
+      .filter(row => review || confirmed(row)).slice(0, cap).map(r => hydrateRow(r, workspacePath));
   }
 
-  function forget({ id = null, query = null, workspacePath = '' } = {}) {
-    if (!hasDb()) return { removed: 0, ids: [] };
-    const { stmtById, stmtDelete, stmtDeleteFts } = ensureDb();
-    if (id) {
-      const existing = stmtById.get(String(id));
-      if (!existing) return { removed: 0, ids: [] };
-      stmtDelete.run(existing.id);
-      stmtDeleteFts.run(existing.id);
-      return { removed: 1, ids: [existing.id] };
-    }
-    if (query && String(query).trim()) {
-      const hits = recall({ query, workspacePath, limit: 1, touch: false });
-      if (!hits.length) return { removed: 0, ids: [] };
-      stmtDelete.run(hits[0].id);
-      stmtDeleteFts.run(hits[0].id);
-      return { removed: 1, ids: [hits[0].id] };
-    }
-    return { removed: 0, ids: [] };
+  function forget({ id, workspacePath = '', scope = 'workspace', expectedUpdate, expectedContent } = {}) {
+    const none = { removed: 0, ids: [] };
+    if (!hasDb() || !id || !VALID_SCOPES.has(scope)) return none;
+    const wsKey = scope === 'workspace' ? normalizeWorkspaceKey(workspacePath) : '';
+    if (scope === 'workspace' && !wsKey) return none;
+    return write(() => {
+      const { stmtDelete, stmtDeleteFts } = ensureDb();
+      const row = db.prepare(`SELECT * FROM memories WHERE id = ? AND scope = ? AND ${sameWorkspace}`)
+        .get(String(id), scope, ...workspaceKeys(wsKey));
+      if (!row ||
+          (expectedUpdate !== undefined && expectedUpdate !== row.updated_at) ||
+          (expectedContent !== undefined && (!confirmed(row) || expectedContent !== row.content))) return none;
+      stmtDelete.run(row.id);
+      stmtDeleteFts.run(row.id);
+      return { removed: 1, ids: [row.id] };
+    });
   }
 
   /**
@@ -466,96 +502,35 @@ export function createCognitiveMemoryStore({ dataDir }) {
     const used = [];
     for (const m of merged) {
       const staleTag = m.stale ? ` [Verify: ${m.staleFiles.join(', ')}]` : '';
-      const entry = `- (${m.kind}) ${m.title}: ${m.content.replace(/\s+/g, ' ').trim()}${staleTag}`;
-      if (lines.join('\n').length + entry.length + 1 > maxChars) break;
+      const title = m.content.startsWith(m.title) ? '' : m.title + ': ';
+      let entry = `- (${m.kind}) ${title}${m.content.replace(/\s+/g, ' ').trim()}${staleTag}`;
+      const room = Math.min(maxChars - lines.join('\n').length - 1, Math.min(ENTRY[1], Math.max(ENTRY[0], Math.floor((maxChars - lines[0].length) / merged.length) - 1))), rest = ' … [memory_recall gives the whole rule]';
+      if (room < 160 && entry.length > room) continue;
+      if (entry.length > room) entry = entry.slice(0, room - rest.length).toWellFormed() + rest;
       lines.push(entry);
-      used.push({ id: m.id, title: m.title, kind: m.kind, stale: m.stale });
+      used.push({ id: m.id, scope: m.scope, source: m.source, updatedAt: m.updatedAt, stale: m.stale });
     }
     if (!used.length) return { block: '', memories: [] };
     return { block: lines.join('\n'), memories: used };
   }
 
-  /**
-   * Asynchronous post-turn procedural & episodic auto-consolidator:
-   *  1. Captures explicit durable conventions/preferences stated by the user even when the model didn't call `memory_remember`.
-   *  2. Captures verified multi-step bugfix/RSI resolutions (e.g. failed check -> edit -> green check) with file citations.
-   */
-  function consolidateTurn({ userMessage = '', assistantAnswer = '', tools = [], workspacePath = '' } = {}) {
-    const saved = [];
-    const msg = String(userMessage ?? '').trim();
-    if (msg && msg.length <= 2000 && !msg.startsWith('SCRIPT:')) {
-      const conventionPatterns = [
-        /(?:remember(?:\s+(?:our|this|the))?\s+(?:project\s+)?convention|project\s+convention|naming\s+convention|coding\s+rule)\s*[:\-–]?\s*([^\r\n]{8,280})/i,
-        /\b(?:from now on|in this (?:repo|project|workspace),?\s+always|all\s+[a-z0-9_-]+\s+(?:codes?|names?|files?|functions?)\s+must\s+(?:start|end|use)\b)([^\r\n]{4,240})/i,
-      ];
-      for (const re of conventionPatterns) {
-        const m = re.exec(msg);
-        if (m) {
-          const ruleText = m[0].replace(/^remember\s+(?:that\s+)?/i, '').trim().slice(0, 320);
-          const alreadyCalledMemory = Array.isArray(tools) && tools.some(t => String(t?.name ?? '').includes('memory_remember'));
-          if (!alreadyCalledMemory && ruleText.length >= 12) {
-            const title = ruleText.slice(0, 72).replace(/[.:;,\s]+$/, '');
-            const res = remember({
-              title,
-              content: ruleText,
-              kind: 'convention',
-              scope: workspacePath ? 'workspace' : 'global',
-              workspacePath,
-              source: 'auto',
-            });
-            saved.push(res.memory);
-          }
-          break;
-        }
-      }
-    }
-
-    // Episodic RSI / bugfix consolidation: if the turn modified files AND ran shell verification cleanly after >= 4 tool steps
-    if (Array.isArray(tools) && tools.length >= 4 && workspacePath) {
-      const editedFiles = [...new Set(
-        tools
-          .filter(t => (t?.name === 'edit' || t?.name === 'write') && t?.state === 'done' && t?.preview)
-          .map(t => String(t.preview).trim())
-          .filter(Boolean),
-      )];
-      const ranShellOk = tools.some(t => (t?.name === 'pwsh' || t?.name === 'bash') && t?.state === 'done');
-      const answerSummary = String(assistantAnswer ?? '').trim();
-      if (editedFiles.length > 0 && ranShellOk && answerSummary.length >= 24 && /(?:fixed|pass|resolved|added|updated|verified)/i.test(answerSummary)) {
-        const firstSentence = answerSummary.replace(/\s+/g, ' ').slice(0, 260);
-        const res = remember({
-          title: `Updated ${editedFiles.slice(0, 2).join(', ')}`,
-          content: firstSentence,
-          kind: 'bugfix',
-          scope: 'workspace',
-          workspacePath,
-          citedFiles: editedFiles.slice(0, 6),
-          source: 'auto',
-        });
-        saved.push(res.memory);
-      }
-    }
-    return saved;
-  }
+  // Compatibility with older callers. Conversation text, attachments, tool
+  // outputs and answers never constitute permission to create durable rules.
+  function consolidateTurn() { return []; }
 
   function forgetWorkspace(workspacePath) {
     if (!hasDb()) return { removed: 0 };
     const wsKey = normalizeWorkspaceKey(workspacePath);
     if (!wsKey) return { removed: 0 };
-    const { stmtDelete, stmtDeleteFts } = ensureDb();
-    const rows = db.prepare(`SELECT id FROM memories WHERE scope = 'workspace' AND workspace_key = ?`).all(wsKey);
-    if (!rows.length) return { removed: 0 };
-    db.exec('BEGIN');
-    try {
+    return write(() => {
+      const { stmtDelete, stmtDeleteFts, stmtScopeRows } = ensureDb();
+      const rows = stmtScopeRows.all('workspace', ...workspaceKeys(wsKey));
       for (const row of rows) {
         stmtDelete.run(row.id);
         stmtDeleteFts.run(row.id);
       }
-      db.exec('COMMIT');
-    } catch (err) {
-      try { db.exec('ROLLBACK'); } catch { /* ignore */ }
-      throw err;
-    }
-    return { removed: rows.length };
+      return { removed: rows.length };
+    });
   }
 
   function close() {
@@ -564,5 +539,5 @@ export function createCognitiveMemoryStore({ dataDir }) {
     stmts = null;
   }
 
-  return { remember, recall, list, forget, forgetWorkspace, recallForFirstTurn, consolidateTurn, close, dbPath };
+  return { remember: mending(remember), recall: mending(recall), list: mending(list), forget: mending(forget), forgetWorkspace: mending(forgetWorkspace), recallForFirstTurn: mending(recallForFirstTurn), consolidateTurn: mending(consolidateTurn), close, dbPath };
 }

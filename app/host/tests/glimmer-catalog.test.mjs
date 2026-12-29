@@ -12,6 +12,14 @@ import {
   GLIMMER_GSQ_BUILDS,
   GLIMMER_GSQ_FILES,
   GLIMMER_UNSLOTH_BUILDS,
+  GLIMMER_KUJIRACHAN_GSQ_REPO,
+  GLIMMER_KUJIRACHAN_GSQ_REVISION,
+  GLIMMER_KUJIRACHAN_GSQ_BUILDS,
+  GLIMMER_KUJIRACHAN_GSQ_FILES,
+  GLIMMER_KUJIRACHAN_UNSLOTH_REPO,
+  GLIMMER_KUJIRACHAN_UNSLOTH_REVISION,
+  GLIMMER_KUJIRACHAN_UNSLOTH_BUILDS,
+  GLIMMER_KUJIRACHAN_UNSLOTH_FILES,
   GLIMMER_MODELS,
   GLIMMER_DFLASH_FILE,
   GLIMMER_VISION_FILE,
@@ -159,4 +167,38 @@ test('Glimmer effort mapping, native-strata helpers, model IDs, and run-config v
     null,
   );
   assert.equal(refused, 'No Metal engine yet.');
+});
+
+test('Kujirachan CHiPS-Abliterated Glimmer GSQ-RCO and Unsloth repos mirror Python pins and download URLs', () => {
+  const pyFam = readFileSync(resolve(REPO, 'terminal/strata_control/glimmer_family.py'), 'utf8');
+  const tsCat = readFileSync(resolve(REPO, 'app/host/src/lib/glimmer-catalog.ts'), 'utf8');
+
+  assert.equal(GLIMMER_KUJIRACHAN_GSQ_REPO, 'Kujirachan/Muse-Glimmer-1.5-30B-GSQ-RCO-CHiPS-Abliterated-GGUF');
+  assert.equal(GLIMMER_KUJIRACHAN_GSQ_REVISION, '9e3e604a7b647394e010210f46a21a3c8cc1be33');
+  assert.equal(GLIMMER_KUJIRACHAN_UNSLOTH_REPO, 'Kujirachan/Muse-Glimmer-1.5-30B-CHiPS-Abliterated-GGUF');
+  assert.equal(GLIMMER_KUJIRACHAN_UNSLOTH_REVISION, 'aabba3b4719fd57174013a62edaf77c0accb6708');
+  assert.deepEqual(GLIMMER_KUJIRACHAN_GSQ_BUILDS, ['GSQ-RCO-CHiPS-IQ2_XS', 'GSQ-RCO-CHiPS-IQ2_S', 'GSQ-RCO-CHiPS-IQ3_XXS', 'GSQ-RCO-CHiPS-IQ3_S']);
+  assert.deepEqual(GLIMMER_KUJIRACHAN_UNSLOTH_BUILDS, ['CHiPS-NVFP4', 'CHiPS-UD-Q4_K_XL', 'CHiPS-UD-IQ4_XS', 'CHiPS-UD-Q5_K_XL', 'CHiPS-UD-Q6_K_XL', 'CHiPS-Q8_0', 'CHiPS-BF16']);
+
+  for (const [fname, pin] of Object.entries(GLIMMER_KUJIRACHAN_GSQ_FILES)) {
+    assert.ok(pyFam.includes(fname), `missing ${fname} in glimmer_family.py`);
+    assert.ok(pyFam.includes(pin.sha256), `missing sha256 for ${fname} in glimmer_family.py`);
+    assert.equal(
+      glimmerDownloadUrl(fname),
+      `https://huggingface.co/${GLIMMER_KUJIRACHAN_GSQ_REPO}/resolve/${GLIMMER_KUJIRACHAN_GSQ_REVISION}/${fname}`,
+    );
+  }
+  for (const [fname, pin] of Object.entries(GLIMMER_KUJIRACHAN_UNSLOTH_FILES)) {
+    assert.ok(pyFam.includes(fname), `missing ${fname} in glimmer_family.py`);
+    assert.ok(pyFam.includes(pin.sha256), `missing sha256 for ${fname} in glimmer_family.py`);
+    assert.equal(
+      glimmerDownloadUrl(fname),
+      `https://huggingface.co/${GLIMMER_KUJIRACHAN_UNSLOTH_REPO}/resolve/${GLIMMER_KUJIRACHAN_UNSLOTH_REVISION}/${fname}`,
+    );
+  }
+  for (const b of [...GLIMMER_KUJIRACHAN_GSQ_BUILDS, ...GLIMMER_KUJIRACHAN_UNSLOTH_BUILDS]) {
+    assert.ok(GLIMMER_MODELS.includes(b), `missing ${b} in GLIMMER_MODELS`);
+    assert.ok(tsCat.includes(`'${b.toUpperCase()}'`), `missing ${b.toUpperCase()} in GLIMMER_ORDER`);
+    assert.equal(looksLikeStrataModelId(`glimmer-${b.toLowerCase()}`), true);
+  }
 });

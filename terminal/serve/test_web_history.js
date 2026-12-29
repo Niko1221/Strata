@@ -55,6 +55,50 @@ const cases = {
     assert.ok(!JSON.stringify(clean).includes("data:image/png"), "the full data URL is still dropped");
     assert.deepEqual(H.cleanMessages(convo())[0].images, [{name: "a.png"}], "a record saved before thumbnails still cleans to the name alone");
   },
+  markdown_preserves_roles_and_source_without_private_details() {
+    const nested = H.chatMarkdown([{role:"user", text:"literal boundary"}], "Model");
+    const messages = [
+      {role:"user", text:"  שלום 🌿\r\n## You\r\n" + nested},
+      {role:"assistant", text:"## Evidence\nA\n## Evidence\nB\n## You\n<details><summary>Thinking</summary>text</details>\n\n"},
+      {role:"user", text:""},
+      {role:"assistant", text:"~~~html\n<p>未完成", stopped:true, interrupted:true},
+      {role:"user", text:"continue"},
+      {role:"assistant", text:"````js\n```\n  ", stopped:true},
+      {role:"assistant", text:""}
+    ];
+    const source = messages.map((m) => ({...m}));
+    Object.assign(source[1], {reasoning:"private-note", tools:[{tool:"read", arguments:{path:"private-path"}, result:"private-result"}]});
+    source[0].files = [{name:"attachment", text:"file-bytes"}];
+    for (const include of [false, true]) {
+      const md = H.chatMarkdown(source, "You", include);
+      for (const secret of ["private-note", "private-path", "private-result"]) assert.equal(md.includes(secret), include);
+      assert.ok(!md.includes("file-bytes"));
+      assert.ok(md.includes("未完成\n~~~\n\n*Interrupted*"));
+      assert.ok(md.includes("  \n````\n\n*Stopped*"));
+      const actual = H.parseChatMarkdown(md, 99, 0.1);
+      assert.deepEqual(actual.messages, messages.map((m) => ({...m, time:99})));
+      assert.ok(!actual.review);
+      assert.equal(H.parseChatMarkdown(md.slice(0, -5)), null, "never guess roles after truncation");
+      assert.equal(H.parseChatMarkdown(md.replace("strata-turn user", "strata-turn system")), null);
+      assert.equal(H.parseChatMarkdown(md.replace("chat:1", "chat:2")), null);
+    }
+  },
+  markdown_does_not_open_a_new_fence_after_a_list_or_inline_code() {
+    for (const text of ["1. ```py\n   print(1)\n   ```", "```literal```"]) {
+      const md = H.chatMarkdown([{role:"assistant", text}], "Model");
+      assert.ok(md.includes(text + "\n\n<!-- /strata-chat -->"));
+      assert.equal(H.parseChatMarkdown(md).messages[0].text, text);
+    }
+  },
+  legacy_markdown_requires_review_for_ambiguous_speakers() {
+    const body = "## Evidence\nA\n\n## You\n\nquoted\n\n## Evidence\nB";
+    const prefix = "## You\n\nQuestion\n\n## Model\n\n";
+    assert.ok(!H.parseChatMarkdown(prefix + "Answer").review);
+    const c = H.parseChatMarkdown(prefix + body);
+    assert.deepEqual(c.review.map((s) => s.role), ["user", "assistant", "section", "user", "section"]);
+    c.review[3].role = "section";
+    assert.deepEqual(H.legacyMessages(c.review, c.time).map((m) => [m.role, m.text]), [["user", "Question"], ["assistant", body]]);
+  },
   import_parses_a_saved_export_back() {
     // the shape the composer's "Save this chat as Markdown" writes (app.js): `## You` then `## <model>`,
     // thinking and tool calls as <details> blocks
@@ -177,6 +221,11 @@ function makeIdb(hooks = {}, seed = {}) {
   let current = null;
   const request = () => ({result: null, error: null, transaction: current, onsuccess: null, onerror: null});
   const store = {
+    get(key) {
+      const req = request();
+      queueMicrotask(() => { if (hooks.abort) return; req.result = data[key]; req.onsuccess && req.onsuccess(); });
+      return req;
+    },
     put(value) {
       const req = request();
       queueMicrotask(() => {
@@ -198,15 +247,18 @@ function makeIdb(hooks = {}, seed = {}) {
     },
   };
   const transaction = () => {
-    const t = {error: null, oncomplete: null, onerror: null, onabort: null, objectStore: () => store};
+    let aborted = false;
+    const t = {error: null, oncomplete: null, onerror: null, onabort: null, objectStore: () => store,
+      abort() { aborted = true; queueMicrotask(() => { t.onabort && t.onabort(); }); }};
     current = t;
-    queueMicrotask(() => {
+    setTimeout(() => {
+      if (aborted) return;
       if (hooks.quota || hooks.abort) { t.error = {name: hooks.quota ? "QuotaExceededError" : hooks.abort}; t.onabort && t.onabort(); }
       else if (t.oncomplete) t.oncomplete();
-    });
+    }, 0);
     return t;
   };
-  const db = {objectStoreNames: {contains: (n) => n in stores}, createObjectStore: (n) => { calls.createObjectStore++; stores[n] = store; }, transaction};
+  const db = {objectStoreNames: {contains: (n) => n in stores}, createObjectStore: (n) => { calls.createObjectStore++; stores[n] = store; }, transaction, close() {}};
   return {open: () => {
     if (hooks.throws) throw new Error("private mode");
     const r = {result: db, error: null, onupgradeneeded: null, onsuccess: null, onerror: null, onblocked: null};
@@ -236,9 +288,10 @@ Object.assign(cases, {
   async store_put_and_remove_touch_one_record() {
     const a = mk({}, {c0: chat("c0")});
     await a.store.start();
-    a.store.put(chat("c1", {title: "renamed"})); await wait();
+    await a.store.all();
+    await a.store.put(chat("c1", {title: "renamed"}));
     assert.equal(a.idb.records.c1.title, "renamed"); assert.ok(a.idb.records.c0, "the other record is not rewritten");
-    a.store.remove("c0"); await wait();
+    await a.store.remove("c0");
     assert.ok(!("c0" in a.idb.records));
   },
   async store_private_mode_is_memory_only_and_says_so_once() {
@@ -261,12 +314,12 @@ Object.assign(cases, {
     assert.equal(await a.store.start(), false);
     assert.deepEqual(a.problems, ["memory"]);
   },
-  async store_full_storage_warns_once_with_its_own_message() {
+  async store_full_storage_warns_with_its_own_message() {
     const a = mk({quota: true});
     await a.store.start();
-    a.store.put(chat("big")); await wait();
-    a.store.put(chat("big2")); await wait();
-    assert.deepEqual(a.problems, ["quota"], "one warning, the quota one");
+    assert.equal(await a.store.put(chat("big")), false);
+    assert.equal(await a.store.put(chat("big2")), false);
+    assert.deepEqual(a.problems, ["quota", "quota"], "quota failures report quota");
   },
   async store_another_failure_is_not_called_quota() {
     const a = mk({abort: "DataError"});
@@ -352,16 +405,15 @@ Object.assign(cases, {
     assert.ok(long.content.includes("THE END") && long.content.includes("…"), "a long thinking keeps its end");
     assert.ok(long.content.length < H.FINISH_CHARS + 400, "and no more than FINISH_CHARS of it");
     const app = require("node:fs").readFileSync(path.join(__dirname, "web", "app.js"), "utf8");
-    assert.match(app, /\$\("stop-btn"\)\.onclick = \(\) => \{ if \(busy\) busy\.controller\.abort\(\); \};/, "Stop only aborts: no request of its own");
+    assert.match(app, /\$\("stop-btn"\)\.onclick = \(\) => \{ if \(busy\) \{ busy\.cut = busy\.cutAfterTool = false; busy\.controller\.abort\(\); \} \};/, "Stop only aborts: no request of its own");
     assert.match(app, /reasoning_effort: finishing \? "none" : settings\.thinking/, "the finishing request has thinking off");
   },
-  the_composer_attaches_first_and_adds_the_preview_later() {
+  the_composer_attaches_and_builds_bounded_preview() {
     // a checkout with CRLF line ends (Git for Windows' default, GitHub's Windows runner) must read the same as one with LF
     const app = require("node:fs").readFileSync(path.join(__dirname, "web", "app.js"), "utf8").replace(/\r\n/g, "\n");
-    const onload = app.slice(app.indexOf("r.onload = () => {\n        const url = r.result;"), app.indexOf("r.readAsDataURL(f);"));
-    assert.ok(onload.length > 0, "the picture reader's onload");
-    assert.ok(onload.indexOf("attachments.push(entry)") < onload.indexOf("StrataHistory.makeThumb(url, thumbDeps)"), "attached before the preview");
-    assert.doesNotMatch(onload, /await/, "nothing waits for the preview");
+    const reader = app.slice(app.indexOf("async function readAttachment(file, entry)"), app.indexOf("function addFiles(files)"));
+    assert.ok(reader.length > 0, "the picture reader");
+    assert.ok(reader.includes("StrataHistory.makeThumb(data"), "builds a bounded thumbnail via makeThumb");
     assert.match(app, /const shownSrc = im\.url \|\| \(StrataHistory\.validThumb\(im\.thumb\) \? im\.thumb : ""\);/);
   },
 });

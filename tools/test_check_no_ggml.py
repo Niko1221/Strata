@@ -53,6 +53,14 @@ class Binaries(unittest.TestCase):
         r = self.bin(p)
         self.assertEqual(r.returncode, 0, r.stdout)
 
+    def test_gcc11_rodata_cst16_adjacent_tokenizer_ggml_literal_passes(self):
+        # GCC 11 -O3 packs 16-byte XMM string literals back-to-back without NUL separators in .rodata.cst16.
+        p = self.write("cst16", b"muse-glimmer.logtokenizer.ggml.b\0prefixtokenizer.ggml.tokens\0")
+        self.assertEqual(self.bin(p).returncode, 0)
+        # Unknown non-metadata suffix or forbidden runtime symbols must still be rejected.
+        bad = self.write("cst16_bad", b"muse-glimmer.logtokenizer.ggml.zzz\0")
+        self.assertEqual(self.bin(bad).returncode, 1)
+
     def test_a_message_that_names_the_reference_is_listed_but_no_hit(self):
         p = self.write("msg", b"built without llama.cpp's MMQ prompt kernels\0ggml-cpu (older-CPU build)\0GGML\0_ZN6strata14ggml_type_nameEj\0")
         r = self.bin(p)

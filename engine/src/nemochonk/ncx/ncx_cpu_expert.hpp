@@ -14,13 +14,14 @@
 namespace ncx {
 
 struct NcxCpuExpertJob {
-    const uint8_t* slab;  // w1 at +0, w2 at +w2off
+    const uint8_t* slab;  // w1 at +0, w2 at +w2off (or w2_ptr when non-null)
     uint32_t w2off;
     uint8_t c1, c2;
     uint16_t flags;       // EFFECTIVE flags: bit0 w1 FWHT128-rotated, bit1 w2 rotated (MXFP4 sides already cleared)
     const float* z;       // [768] plain latent
     const float* zh;      // [768] H-transformed copy, may be null (then computed here)
     float* y;             // [768] out (not scaled by the router weight)
+    const uint8_t* w2_ptr = nullptr;
 };
 
 class NcxCpuExpertPool {

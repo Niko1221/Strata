@@ -1,11 +1,18 @@
-import type { Hardware } from './types';
+import { sharesMemory, vendorName } from '../../server/model-devices.mjs';
+import type { GpuInfo } from './types';
+import type { NativeState } from './native';
+
+type NativeGpu = NonNullable<NativeState['hardware']>['gpus'][number];
+type InventoryGpu = Pick<GpuInfo, 'name' | 'vramGb' | 'unified'> & { backend?: string; vendor?: string };
 
 /** Inventory total only. Placement and fit continue to use separate budgets. */
-export function memoryInventory(hardware: Hardware) {
+export function memoryInventory(hardware: { memory: { totalGb: number }; accelerator?: { unified: boolean }; gpus: InventoryGpu[] }) {
   const ram = hardware.memory.totalGb;
-  const dedicated = hardware.gpus.filter(g => !g.unified && g.backend !== 'cpu');
+  const graphics = hardware.gpus.filter(g => g.backend !== 'cpu');
+  const dedicated = graphics.filter(g => !sharesMemory(g));
   const vram = dedicated.reduce((sum, gpu) => sum + Math.max(0, gpu.vramGb || 0), 0);
-  return { ram, vram, total: ram + vram, shared: hardware.accelerator.unified && !vram };
+  const shared = !vram && (dedicated.length < graphics.length || hardware.accelerator?.unified === true);
+  return { ram, vram, total: ram + vram, shared };
 }
 
 /**
@@ -19,26 +26,44 @@ export function listedGpus<T extends { vramGb: number; unified?: boolean }>(gpus
 }
 
 /**
- * The engine's size for each card the host reports with no dedicated memory (an old Windows probe read 0 for AMD cards, #3727).
- * Each engine card is used once: same name first (a "7900 XT" never takes the "7900 XTX" figure while the XT is listed), then a name
- * that contains the other, then the same position when both lists have the same length. A card left without a match stays at 0.
- * Returns one figure per host card (the host's own figure where it had one).
+ * Either probe may be the only one that recognises an iGPU. Match every card once,
+ * even those with known sizes, before filling gaps from Control (#3727). A shared
+ * address space is already in RAM, regardless of either probe's reported VRAM.
  */
-export function engineVramForHostCards(host: { name: string; vramGb: number; unified?: boolean }[], engine: { name: string; vram_gb: number }[]): number[] {
-  const norm = (value: string) => value.toLowerCase().replace(/[^a-z0-9]/g, '');
-  const out = host.map(g => (g.unified || g.vramGb > 0 ? g.vramGb : 0));
-  const need = host.map((g, i) => (g.unified || g.vramGb > 0 ? -1 : i)).filter(i => i >= 0);
-  const used = new Set<number>();
-  const take = (i: number, k: number) => { used.add(k); out[i] = Math.max(0, engine[k].vram_gb || 0); need.splice(need.indexOf(i), 1); };
-  const rules: ((a: string, b: string) => boolean)[] = [(a, b) => a === b, (a, b) => !!a && !!b && (a.includes(b) || b.includes(a))];
+export function inventoryCards(hostGpus: GpuInfo[], nativeGpus: NativeGpu[]) {
+  const host = hostGpus.filter(g => g.backend !== 'cpu');
+  const engine = nativeGpus.filter(g => vendorName(g.vendor) !== 'cpu' && !/^cpu( only)?$/i.test(g.name));
+  if (!host.length) return listedGpus(engine.map((g, i) => {
+    const unified = sharesMemory(g);
+    return { id: `native-${i}`, name: g.name, unified, vramGb: unified ? 0 : g.vram_gb };
+  }));
+  const norm = (value: string) => value.toLowerCase().replace(/\(tm\)|\(r\)|[^a-z0-9]/g, '');
+  const matches = new Map<GpuInfo, NativeGpu>();
+  const remaining = new Set(engine);
+  const rules: ((a: string, b: string, g: NativeGpu) => boolean)[] = [
+    (a, b) => a === b,
+    (a, b) => !!a && !!b && (a.includes(b) || b.includes(a)),
+    (a, b, g) => /^(amd)?radeongraphics$/.test(a) && b.includes('radeon') && sharesMemory(g),
+  ];
   for (const same of rules) {
-    for (const i of [...need]) {
-      const k = engine.findIndex((e, n) => !used.has(n) && same(norm(e.name), norm(host[i].name)));
-      if (k >= 0) take(i, k);
+    for (const card of host) {
+      if (matches.has(card)) continue;
+      const match = engine.find(g => remaining.has(g) && same(norm(card.name), norm(g.name), g));
+      if (match) { matches.set(card, match); remaining.delete(match); }
     }
   }
-  if (engine.length === host.length) for (const i of [...need]) if (!used.has(i)) take(i, i);
-  return out;
+  return listedGpus(host.map((g, i) => {
+    let match = matches.get(g);
+    if (!match && host.length === engine.length) {
+      const fallback = remaining.size === 1 ? [...remaining][0] : engine[i];
+      if (remaining.has(fallback) && (!g.vendor || g.vendor === 'unknown' || !fallback.vendor || vendorName(fallback.vendor) === g.vendor)) {
+        match = fallback;
+        remaining.delete(fallback);
+      }
+    }
+    const unified = sharesMemory(g) || sharesMemory(match);
+    return { id: g.id ?? String(i), name: g.name, unified, vramGb: unified ? 0 : g.vramGb > 0 ? g.vramGb : match?.vram_gb ?? 0 };
+  }));
 }
 
 export function memoryReading(used:number,total:number){const safeTotal=Number.isFinite(total)?Math.max(0,total):0;const safeUsed=Number.isFinite(used)?Math.max(0,used):0;return {used:Math.min(safeUsed,safeTotal),total:safeTotal,free:Math.max(0,safeTotal-safeUsed),over:Math.max(0,safeUsed-safeTotal)};}

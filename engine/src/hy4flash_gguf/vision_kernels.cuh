@@ -14,6 +14,15 @@ template <class T> __global__ void as_half(const T* src, __half* dst, int size) 
         dst[i] = __float2half(static_cast<float>(src[i]));
 }
 
+// Portable BF16 (raw uint16) -> FP16 conversion that compiles cleanly on sm_61..sm_121.
+__global__ void bf16_u16_to_half(const uint16_t* src, __half* dst, int size) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < size) {
+        const unsigned bits = static_cast<unsigned>(src[i]) << 16;
+        dst[i] = __float2half(__uint_as_float(bits));
+    }
+}
+
 __global__ void patchify(const unsigned char* rgb, __half* patches, int width) {
     int p = blockIdx.x, stride = width / 16;
     for (int j = threadIdx.x; j < 768; j += blockDim.x) {

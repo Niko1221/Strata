@@ -465,7 +465,7 @@ inline void router_topk_sg(const float* logits, const float* bias, int32_t* idx,
     });
 }
 
-// ---- argmax over logits [V] (one row) -> token id; 1 group of 1024
+// ---- argmax over logits [V] (one row) -> token id (or -1 if ANY logit is NaN/Inf, I17); 1 group of 1024
 inline void argmax_row(const float* logits, int V, int32_t* out) {
     Q().parallel_for(NR(1, 1024), [=](sycl::nd_item<1> it) REQD_SG32 {
         float* sv = lmem<float, 32>(it);
@@ -473,8 +473,13 @@ inline void argmax_row(const float* logits, int V, int32_t* out) {
         const int tid = (int)it.get_local_id(0);
         float bv = -3.0e38f;
         int bi = 0;
-        for (int i = tid; i < V; i += 1024)
-            if (logits[i] > bv) { bv = logits[i]; bi = i; }
+        int bad = 0;
+        for (int i = tid; i < V; i += 1024) {
+            const float v = logits[i];
+            if (!sycl::isfinite(v)) bad = 1;
+            else if (v > bv) { bv = v; bi = i; }
+        }
+        const int any_bad = sycl::reduce_over_group(it.get_group(), bad, sycl::bit_or<int>());
         for (int o = 16; o > 0; o >>= 1) {
             const float ov = shfl_xor(it, bv, o);
             const int oi = shfl_xor(it, bi, o);
@@ -483,6 +488,10 @@ inline void argmax_row(const float* logits, int V, int32_t* out) {
         if ((tid & 31) == 0) { sv[tid >> 5] = bv; si[tid >> 5] = bi; }
         sycl::group_barrier(it.get_group());
         if (tid == 0) {
+            if (any_bad != 0) {
+                *out = -1;
+                return;
+            }
             float b2 = sv[0];
             int i2 = si[0];
             for (int q = 1; q < 32; ++q)

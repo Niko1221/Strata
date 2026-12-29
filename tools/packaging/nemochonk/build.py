@@ -74,9 +74,9 @@ HIP_VARIANTS = {"rx9070": "gfx1200;gfx1201", "rx7900": "gfx1100;gfx1101;gfx1102"
 HIP_DIR = "hip"
 SYCL_TARGETS = "spir64,intel_gpu_bmg_g31"
 #: the SYCL engine that is shipped: nc-sycl's own CMake project (engine/src/nemochonk/sycl/ncsy, target ncsy, OUTPUT_NAME strata-nemochonk, --version / --info / --serve), built ahead of time
-#: for Battlemage only (no SPIR-V image: its XMX joint_matrix and sub-group-16 kernels are proved on the Arc Pro B70 alone), so the manifest says bmg-g31, Control's word for an AOT-only build
+#: for Battlemage (Arc Pro B70 bmg-g31 + Arc B580 bmg-g21, #11668), so the manifest advertises both bmg-g31 and bmg-g21
 NCSY_DIR = ("sycl", "ncsy")
-NCSY_TARGETS = "intel_gpu_bmg_g31"
+NCSY_TARGETS = "intel_gpu_bmg_g31,intel_gpu_bmg_g21"
 #: the release's rule for the AMD cards (docs/AMD_HIP.md): only the archs of the list are compiled; the CMake default of the engine is the same list
 
 
@@ -151,11 +151,11 @@ def archs_without_kernels(rocm: Path, archs) -> list[str]:
 
 def engine_source(backend: str, src: Path, dialect: str | None, platform: str = "") -> tuple[Path, str | None]:
     """The CMake source folder and dialect of each backend's shipped engine:
-      cuda / hip / cpu - engine/src/nemochonk (the ncx runtime or the pack's strata-nemochonk, by cmake_dialect / cmake_target);
-      hip on Linux     - engine/src/nemochonk/hip (dialect "hip", target ncx) when the tree has it;
-      sycl             - engine/src/nemochonk/sycl/ncsy (dialect "ncsy", target ncsy) when the tree has it; the pack's NEMOCHONK_SYCL build otherwise (never shipped: its SYCL files are not
-                         the forward pass nc-sycl checked);
-      metal            - no CMake (engine/src/nemochonk/pack/metal/build_mac.sh).
+      cuda / cpu           - engine/src/nemochonk (the ncx runtime or the pack's strata-nemochonk, by cmake_dialect / cmake_target);
+      hip (Linux/Windows)  - engine/src/nemochonk/hip (dialect "hip", target ncx) when the tree has it;
+      sycl                 - engine/src/nemochonk/sycl/ncsy (dialect "ncsy", target ncsy) when the tree has it; the pack's NEMOCHONK_SYCL build otherwise (never shipped: its SYCL files are not
+                             the forward pass nc-sycl checked);
+      metal                - no CMake (engine/src/nemochonk/pack/metal/build_mac.sh).
     An explicit --dialect pack / pr keeps the old meaning (the root CMake) for every backend."""
     if backend == "sycl" and dialect in (None, "ncsy"):
         ncsy = ncsy_source(src)
@@ -164,11 +164,25 @@ def engine_source(backend: str, src: Path, dialect: str | None, platform: str = 
         if dialect == "ncsy":
             raise SystemExit(f"--dialect ncsy: no nc-sycl engine in {Path(src).joinpath(*NCSY_DIR)} (CMakeLists.txt with add_executable(ncsy ...))")
     if backend == "hip" and dialect in (None, "hip"):
-        if platform.startswith("linux") and has_option(Path(src) / HIP_DIR, "add_executable(ncx "):
+        if platform.startswith(("linux", "windows")) and has_option(Path(src) / HIP_DIR, "add_executable(ncx "):
             return Path(src) / HIP_DIR, "hip"
         if dialect == "hip":
-            raise SystemExit(f"--dialect hip: Linux only, and it needs {Path(src) / HIP_DIR} (CMakeLists.txt with add_executable(ncx ...))")
+            raise SystemExit(f"--dialect hip: Linux/Windows only, and it needs {Path(src) / HIP_DIR} (CMakeLists.txt with add_executable(ncx ...))")
     return src, dialect
+
+
+def ncsy_cmake_targets(targets: str) -> str:
+    """Normalize target names for icpx -fsycl-targets=: accept short forms (bmg-g31, bmg-g21) as well as intel_gpu_bmg_g31, intel_gpu_bmg_g21, and spir64."""
+    out = []
+    for t in targets.replace(";", ",").split(","):
+        t = t.strip()
+        if not t:
+            continue
+        if t != "spir64" and not t.startswith("intel_gpu_"):
+            t = "intel_gpu_" + t.replace("-", "_")
+        if t not in out:
+            out.append(t)
+    return ",".join(out)
 
 
 def ncsy_arch_words(targets: str) -> list[str]:
@@ -338,7 +352,7 @@ def make_plan(*, backend: str, platform: str | None = None, variant: str | None 
         cfg += [f"-DNC_HIP_ARCH={cmake_archs}"] if dialect == "hip" else ["-DNEMOCHONK_HIP=ON", f"-DNEMOCHONK_HIP_ARCH={cmake_archs}", f"-DCMAKE_HIP_ARCHITECTURES={cmake_archs}"]   # the engine CMake reads CMAKE_HIP_ARCHITECTURES (default gfx1100 only); the manifest names these same archs
         toolkit = "rocm"
     elif backend == "sycl" and dialect == "ncsy":
-        cmake_archs = sycl_targets or NCSY_TARGETS
+        cmake_archs = ncsy_cmake_targets(sycl_targets) if sycl_targets else NCSY_TARGETS
         manifest_archs = ncsy_arch_words(cmake_archs)
         cfg += ["-DCMAKE_C_COMPILER=icx", "-DCMAKE_CXX_COMPILER=" + ("icx" if platform.startswith("windows") else "icpx"), f"-DNCSY_TARGETS={cmake_archs}", f"-DNCSY_VERSION={ver}",
                 "-DNCSY_WITH_PACK_KERNELS=OFF"]       # the pack's own sycl/nemochonk_sy_*.cpp: only for `--spills` (not the forward pass), and the release tree (ncx root) does not have them
@@ -379,6 +393,8 @@ def make_plan(*, backend: str, platform: str | None = None, variant: str | None 
         package_cmd += ["--tree"]
     build_json = {"version": ver, "source": "tools/packaging/nemochonk/build.py", "backend": backend, "variant": variant, "shape": SHAPE, "platform": platform, "archs": cmake_archs,
                   "manifest_archs": manifest_archs, "build_id": build_id, "model_family": MODEL_FAMILY, "toolkit": toolkit, "ptx_mxf4": bool(ptx_mxf4), "cmake_dialect": dialect, "commit": commit}
+    if platform.startswith("windows") and backend == "hip":
+        build_json["lib_dirs"] = ["rocm/bin"]
     return Plan(version=ver, platform=platform, backend=backend, variant=variant, program=exe, build_dir=str(build), out=str(outdir), configure=cfg, build=build_cmd,
                 package=package_cmd, manifest_archs=manifest_archs, cmake_archs=cmake_archs, min_driver=({"nvidia": MIN_DRIVER[variant]} if backend == "cuda" else {}),
                 build_id=build_id, commit=commit, target=target, built=built, source_dir=str(src), build_json=build_json, notes=notes, spark=spark, dialect=dialect, version_line_prefix=f"{PROGRAM} {ver}")
@@ -429,6 +445,88 @@ def find_exe(build: Path, name: str) -> Path | None:
     return None
 
 
+def stage_windows_hip_rocm(stage: Path, rocm: Path, archs: list[str], exe: Path) -> None:
+    """Stage Windows HIP DLLs and kernel data matching terminal/tools/hip/package_windows.py (#11488).
+
+    rocblas.dll and libhipblaslt.dll look up ../.kpack/blas_lib_@GFXARCH@.kpack relative to rocm/bin/,
+    so flattening them into the package root causes hipErrorInvalidKernelFile (218).
+    """
+    rbin = rocm / "bin"
+    if not rbin.is_dir():
+        raise SystemExit(f"build.py: missing ROCm bin folder: {rbin}")
+    out_bin = stage / "rocm" / "bin"
+    out_bin.mkdir(parents=True, exist_ok=True)
+    rocm_dlls = {p.name.lower(): p for p in rbin.glob("*.dll")}
+    objdump = shutil.which("llvm-objdump") or shutil.which("objdump") or ""
+    if not objdump:
+        for cand in (rocm / "lib" / "llvm" / "bin" / "llvm-objdump.exe", rocm / "llvm" / "bin" / "llvm-objdump.exe", rocm / "bin" / "llvm-objdump.exe"):
+            if cand.is_file():
+                objdump = str(cand)
+                break
+    sys.path.insert(0, str(REPO / "terminal" / "tools" / "hip"))
+    from dll_closure import dll_closure  # noqa: E402
+    dynamic = ("amd_comgr.dll", "amd_comgr0700.dll", "rocm_kpack.dll", "rocblas.dll", "libhipblaslt.dll", "hipblaslt.dll", "hipblas.dll")
+    need: set[str] = {d for d in dynamic if d in rocm_dlls}
+    if objdump:
+        import_re = re.compile(r"DLL Name:\s+(\S+)", re.IGNORECASE)
+        todo = [exe, *(rocm_dlls[d] for d in list(need))]
+        seen_paths: set[str] = set()
+        while todo:
+            f = todo.pop()
+            key = str(f).lower()
+            if key in seen_paths or not f.is_file():
+                continue
+            seen_paths.add(key)
+            out = subprocess.run([objdump, "-p", str(f)], capture_output=True, text=True, errors="replace").stdout
+            for m in import_re.finditer(out):
+                low = m.group(1).lower()
+                if low in rocm_dlls and low not in need:
+                    need.add(low)
+                    todo.append(rocm_dlls[low])
+    else:
+        need.update(rocm_dlls.keys())
+    for d in sorted(need):
+        shutil.copy2(rocm_dlls[d], out_bin / rocm_dlls[d].name)
+    # Place HIP runtime + its PE closure beside the exe too so it beats System32's amdhip64_7.dll.
+    roots = sorted(f.name for pat in ("amdhip64_*.dll", "amd_comgr*.dll") for f in out_bin.glob(pat))
+    if roots:
+        for name in dll_closure(out_bin, roots):
+            shutil.copy2(out_bin / name, stage / name)
+    # rocBLAS and hipBLASLt kernel libraries filtered to the requested gfx arches.
+    rb_src = rbin / "rocblas" / "library"
+    if rb_src.is_dir():
+        rb_dst = out_bin / "rocblas" / "library"
+        rb_dst.mkdir(parents=True, exist_ok=True)
+        for f in rb_src.iterdir():
+            m = re.search(r"gfx[0-9a-f]+", f.name)
+            if m is None or m.group() in archs:
+                if f.is_dir():
+                    shutil.copytree(f, rb_dst / f.name, dirs_exist_ok=True)
+                else:
+                    shutil.copy2(f, rb_dst / f.name)
+    lt_src = rbin / "hipblaslt" / "library"
+    if lt_src.is_dir():
+        lt_dst = out_bin / "hipblaslt" / "library"
+        for f in lt_src.iterdir():
+            if f.is_dir():
+                if f.name in archs:
+                    shutil.copytree(f, lt_dst / f.name, dirs_exist_ok=True)
+            else:
+                m = re.search(r"gfx[0-9a-f]+", f.name)
+                if m is None or m.group() in archs:
+                    lt_dst.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(f, lt_dst / f.name)
+    # .kpack archives at rocm/.kpack so rocm/bin/rocblas.dll resolves ../.kpack correctly.
+    kpack_src = rocm / ".kpack"
+    if kpack_src.is_dir():
+        kp_dst = stage / "rocm" / ".kpack"
+        kp_dst.mkdir(parents=True, exist_ok=True)
+        for arch in archs:
+            matches = sorted(kpack_src.glob(f"blas_lib*_{arch}.kpack")) or sorted(kpack_src.glob(f"*_{arch}.kpack"))
+            for f in matches:
+                shutil.copy2(f, kp_dst / f.name)
+
+
 def stage_files(plan: Plan, stage: Path, exe: Path) -> None:
     shutil.copy2(exe, stage / plan["program"])
     (stage / "BUILD.json").write_text(json.dumps(plan["build_json"]) + "\n", encoding="utf-8")
@@ -442,13 +540,24 @@ def version_line(stage: Path, plan: Plan) -> str:
     env = dict(os.environ)
     if os.name != "nt":
         env["LD_LIBRARY_PATH"] = str(stage) + os.pathsep + env.get("LD_LIBRARY_PATH", "")
+    elif (stage / "rocm" / "bin").is_dir():
+        env["PATH"] = str(stage / "rocm" / "bin") + os.pathsep + env.get("PATH", "")
     out = subprocess.run([str(stage / plan["program"]), "--version"], capture_output=True, text=True, timeout=60, env=env, cwd=stage)
     return (out.stdout.strip().splitlines() or [""])[0]
 
 
 def execute(plan: Plan, args) -> int:
-    check_toolkit(plan, args)
     plat, backend = plan["platform"], plan["backend"]
+    if backend == "sycl" and not plat.startswith("windows"):
+        oneapi = Path(args.oneapi or "/opt/intel/oneapi")
+        if not shutil.which("icpx"):
+            got = subprocess.run(["bash", "-c", f'. "{oneapi}/setvars.sh" >/dev/null 2>&1 && env'], capture_output=True, text=True)
+            if got.returncode != 0:
+                raise SystemExit(f"build.py: {oneapi}/setvars.sh not found or failed")
+            os.environ.update(dict(line.split("=", 1) for line in got.stdout.splitlines() if "=" in line))
+        if not shutil.which("patchelf"):
+            raise SystemExit("build.py: patchelf is not on PATH (a SYCL package gets RUNPATH $ORIGIN on every ELF file)")
+    check_toolkit(plan, args)
     vcvars = args.vcvars or None
     if plat.startswith("windows") and backend == "sycl":
         setvars = Path(args.oneapi) / "setvars.bat"
@@ -469,26 +578,30 @@ def execute(plan: Plan, args) -> int:
             os.environ[key] = str(rocm)
         prefix = rocm.as_posix()
         if plan["dialect"] == "hip":          # AMD's clang for the host code too (g++ cannot compile ROCm 7.10's hip_bf16.h); the TheRock wheels need the device library path
-            if not shutil.which("patchelf"):
-                raise SystemExit("build.py: patchelf is not on PATH (a Linux HIP package gets RUNPATH $ORIGIN on every bundled library)")
-            missing = archs_without_kernels(rocm, plan["manifest_archs"])
-            if missing:
-                raise SystemExit(f"build.py: {rocm} has no rocBLAS kernels for {', '.join(missing)}: use the ROCm wheels of this card family")
             os.environ.setdefault("HIP_PLATFORM", "amd")      # the wheels' hip-config.cmake stops without it
-            clang = rocm / "llvm" / "bin"
-            plan["configure"] += [f"-DCMAKE_C_COMPILER={clang}/clang", f"-DCMAKE_CXX_COMPILER={clang}/clang++", f"-DCMAKE_HIP_COMPILER={clang}/clang++", f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={rocm}",
-                                  f"-DCMAKE_HIP_FLAGS=--rocm-path={rocm} --rocm-device-lib-path={rocm}/lib/llvm/amdgcn/bitcode"]
-            if (rocm / "lib" / "rocm_sysdeps").is_dir():
-                prefix += f";{prefix}/lib/rocm_sysdeps"
+            if plat.startswith("linux"):
+                if not shutil.which("patchelf"):
+                    raise SystemExit("build.py: patchelf is not on PATH (a Linux HIP package gets RUNPATH $ORIGIN on every bundled library)")
+                missing = archs_without_kernels(rocm, plan["manifest_archs"])
+                if missing:
+                    raise SystemExit(f"build.py: {rocm} has no rocBLAS kernels for {', '.join(missing)}: use the ROCm wheels of this card family")
+                clang = rocm / "llvm" / "bin"
+                plan["configure"] += [f"-DCMAKE_C_COMPILER={clang}/clang", f"-DCMAKE_CXX_COMPILER={clang}/clang++", f"-DCMAKE_HIP_COMPILER={clang}/clang++", f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={rocm}",
+                                      f"-DCMAKE_HIP_FLAGS=--rocm-path={rocm} --rocm-device-lib-path={rocm}/lib/llvm/amdgcn/bitcode"]
+                if (rocm / "lib" / "rocm_sysdeps").is_dir():
+                    prefix += f";{prefix}/lib/rocm_sysdeps"
+            elif plat.startswith("windows"):
+                clang_dir = next((d for d in (rocm / "lib" / "llvm" / "bin", rocm / "llvm" / "bin", rocm / "bin") if (d / "clang++.exe").is_file()), rocm / "lib" / "llvm" / "bin")
+                os.environ["PATH"] = str(rocm / "bin") + os.pathsep + str(clang_dir) + os.pathsep + os.environ.get("PATH", "")
+                bitcode = rocm / "lib" / "llvm" / "amdgcn" / "bitcode"
+                plan["configure"] += [
+                    f"-DCMAKE_C_COMPILER={(clang_dir / 'clang.exe').as_posix()}",
+                    f"-DCMAKE_CXX_COMPILER={(clang_dir / 'clang++.exe').as_posix()}",
+                    f"-DCMAKE_HIP_COMPILER={(clang_dir / 'clang++.exe').as_posix()}",
+                    f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={rocm.as_posix()}",
+                    f"-DCMAKE_HIP_FLAGS=--rocm-path={rocm.as_posix()} --rocm-device-lib-path={bitcode.as_posix()}",
+                ]
         plan["configure"] += [f"-DCMAKE_PREFIX_PATH={prefix}"]
-    if backend == "sycl" and not plat.startswith("windows"):
-        oneapi = Path(args.oneapi or "/opt/intel/oneapi")
-        got = subprocess.run(["bash", "-c", f'. "{oneapi}/setvars.sh" >/dev/null 2>&1 && env'], capture_output=True, text=True)
-        if got.returncode != 0:
-            raise SystemExit(f"build.py: {oneapi}/setvars.sh not found or failed")
-        os.environ.update(dict(line.split("=", 1) for line in got.stdout.splitlines() if "=" in line))
-        if not shutil.which("patchelf"):
-            raise SystemExit("build.py: patchelf is not on PATH (a SYCL package gets RUNPATH $ORIGIN on every ELF file)")
     build = Path(plan["build_dir"])
     out = Path(plan["out"])
     if backend == "metal":
@@ -535,6 +648,9 @@ def execute(plan: Plan, args) -> int:
                 for f in [stage / plan["program"], *stage.glob("*.so"), *stage.glob("*.so.*")]:
                     if f.is_file() and not f.is_symlink():
                         sh(["patchelf", "--set-rpath", "$ORIGIN", str(f)])
+        elif plat.startswith("windows") and backend == "hip":
+            arch_list = list(plan["manifest_archs"])
+            stage_windows_hip_rocm(stage, rocm, arch_list, stage / plan["program"])
         first = version_line(stage, plan)
         words = first.split()
         if len(words) < 2 or words[0] != PROGRAM or words[1] != plan["version"]:
@@ -549,7 +665,7 @@ def execute(plan: Plan, args) -> int:
                 root = os.environ["CUDA_PATH"]
                 search += ["--search", str(Path(root) / "bin"), "--search", str(Path(root) / "bin" / "x64")]
             elif backend == "hip":
-                search += ["--search", str(Path(os.environ["ROCM_PATH"]) / "bin")]
+                pass  # #11488: ROCm DLLs, kernel libraries, and .kpack are already staged under rocm/bin/ and rocm/.kpack/
             elif backend == "sycl":
                 sbin = Path(args.oneapi) / "compiler" / "latest" / "bin"
                 for pattern in ("ur_*.dll", "umf*.dll"):

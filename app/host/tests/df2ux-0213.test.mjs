@@ -1,3 +1,4 @@
+// Acquisition scenarios use the separate explicit preparation operation. Ordinary Load is covered by local-launch tests.
 /**
  * 0.2.13: the app fetches the tuned DFlash2 drafter on every path where Auto resolves to it (a plain load, a restart of the stopped models, a tuning run), like the Models screen
  * own Load does, with the 12 hour rule (--throttle); a drafter the person named or saved wins; the plan and the Settings hint carry the size of the drafter that is really fetched.
@@ -7,7 +8,7 @@ import './helpers/isolate-profile.mjs';   // a test run never writes the owner's
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createNativeControl } from '../server/native-control.mjs';
@@ -87,7 +88,7 @@ function fixture({ fetchResult = { ok: true, event: 'result', pack: 'C:/d/dflash
     cleanup: () => { if (earlier === undefined) delete process.env.STRATA_INSTALL_DIR; else process.env.STRATA_INSTALL_DIR = earlier; rmSync(root, { recursive: true, force: true }); } };
 }
 const finish = async (native, id) => { for (let i = 0; i < 1500; i++) { const job = native.state().jobs.find(j => j.id === id); if (job.state !== 'running') return job; await new Promise(r => setTimeout(r, 10)); } throw new Error('job did not finish'); };
-const load = (f, args = {}) => f.native.operation('load', { model: 'ud_q4_k_xl', downloadDrafter: true, ...args });
+const load = (f, args = {}) => f.native.operation('prepare-load', { model: 'ud_q4_k_xl', downloadDrafter: true, ...args });
 
 /** The split engine's answer: the layer config with the split's engine and a lane count (Control's split_config, in miniature), written where the host asked. */
 const splitAnswer = (options) => {
@@ -104,7 +105,7 @@ const TUNED_PLAN = { ok: true, split: false, choice: 'dflash2', drafter: 'dflash
 const READY_PLAN = { ...TUNED_PLAN, needed: false, tuned_needed: false, gb: 0 };
 const planAfterFetch = (_o, state) => (state.fetchCalls.length ? READY_PLAN : TUNED_PLAN);
 
-test('a plain load fetches the tuned drafter with the 12 hour rule, then plans again', async () => {
+test('explicit preparation fetches the tuned drafter with the 12 hour rule, then plans again', async () => {
   const f = fixture({ plan: planAfterFetch });
   try {
     await f.native.refresh(true);
@@ -121,7 +122,7 @@ test('a plain load fetches the tuned drafter with the 12 hour rule, then plans a
 const STOCK_PLAN = { ...TUNED_PLAN, tuned_needed: false, tuned: false, gb: 1.2, drafter_gb: 1.2 };
 const stockAfterFetch = (_o, state) => (state.fetchCalls.length ? { ...STOCK_PLAN, needed: false, gb: 0 } : STOCK_PLAN);
 
-test('a plain load fetches the standard DFlash2 drafter too when that is what Auto runs', async () => {
+test('explicit preparation fetches the standard DFlash2 drafter too when that is what Auto runs', async () => {
   const f = fixture({ plan: stockAfterFetch });
   try {
     await f.native.refresh(true);
@@ -133,7 +134,7 @@ test('a plain load fetches the standard DFlash2 drafter too when that is what Au
   } finally { await f.native.close(); f.cleanup(); }
 });
 
-test('a plain load fetches nothing when Auto needs no download', async () => {
+test('explicit preparation fetches nothing when Auto needs no download', async () => {
   const f = fixture({ plan: () => ({ ...STOCK_PLAN, needed: false, gb: 0 }) });
   try {
     await f.native.refresh(true);
@@ -143,7 +144,7 @@ test('a plain load fetches nothing when Auto needs no download', async () => {
   } finally { await f.native.close(); f.cleanup(); }
 });
 
-test('the Models screen own Load keeps its un-throttled fetch and does not fetch twice', async () => {
+test('explicit drafter preparation keeps its un-throttled fetch and does not fetch twice', async () => {
   const f = fixture({ plan: planAfterFetch });
   try {
     await f.native.refresh(true);
@@ -248,14 +249,32 @@ test('control passes the model, the family and --throttle to Control and not --m
   assert.deepEqual(calls[2], ['drafting', 'fetch', '--config', 'C:/w/c.json', '--mode', 'auto', '--if-needed', '--throttle', '--output', 'jsonl']);
 });
 
-test('#7918: a restart of the stopped models and a tuning run go through the one helper, which fetches nothing; a plain load only with downloadDrafter', async () => {
+test('#7918: a restart of the stopped models and a tuning run fetch nothing; a plain load only with downloadDrafter', async () => {
   const { readFileSync: read } = await import('node:fs');
   const source = read(new URL('../server/native-control.mjs', import.meta.url), 'utf8');
   const restart = source.slice(source.indexOf('async function restartStopped'), source.indexOf('function dismissRestart'));
-  assert.match(restart, /await autoDrafterFor\(job,instance\.model,[^)]*\);[\s\S]*await control\.start\(instance\.profile/, 'before the engine starts again');
+  assert.match(restart, /await control\.start\(instance\.profile/, 'the engine starts again');
   const tune = source.slice(source.indexOf('async function autotune'), source.indexOf('function operation'));
-  assert.match(tune, /await autoDrafterFor\(job,args\.model,/);
-  assert.match(source, /async function autoDrafterFor\(job,model,after\)\{\s*return false;/, 'the helper fetches nothing');
+  assert.match(tune, /autotuner\.start\(job,/);
+  for (const part of [restart, tune]) assert.doesNotMatch(part, /draftingFetch|fetchAutoDrafter|prepareDrafter|installMtpLayer/, 'fetches nothing');
   assert.match(source, /if\(args\.downloadDrafter===true&&args\.values\?\.drafting===undefined&&drafts\?\.needed===true\)\{const got=await fetchAutoDrafter\(/, 'a plain load: only when asked');
   assert.match(source, /!autoChoice\(readJson\(configFile\)\.drafting\)\)return false/, 'a saved choice wins');
+});
+
+
+test('Chat checks the draft files on the drive selected for this transfer', async () => {
+  const f = fixture({ plan: TUNED_PLAN });
+  try {
+    await f.native.refresh(true);
+    const target = join(realpathSync(f.root), 'Strata-alternate');
+    mkdirSync(target);
+    const result = await f.native.plan({ family: 'qwen', model: 'UD-Q4_K_XL',
+      chatDownload: true, drafting: 'auto', data_dir: target });
+    assert.equal(result.review.directory, target);
+    assert.equal(result.drafting.gb, 0.34);
+    const checks = f.state.planCalls.filter(c => c.model === 'UD-Q4_K_XL');
+    assert.ok(checks.length > 0);
+    assert.ok(checks.every(c => c.dataDir === target));
+    assert.equal(f.state.installs, 0);
+  } finally { await f.native.close(); f.cleanup(); }
 });
