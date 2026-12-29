@@ -480,6 +480,7 @@ def memory_args(args: list[str], cfg: dict, mine: list[str], *, environ=None, ex
 
 
 ENGINE_FLAGS_GGUF_RESERVE = "--vram-reserve-gb"
+PARALLEL_MAX = 8
 
 
 def _peer_pool_args(args: list[str], cfg: dict) -> list[str]:
@@ -527,6 +528,11 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     out = memory_args(args, cfg, [str(a) for a in mine], exe=exe)
     # #11095 / #11110: shape engines do not accept --prompt-cache-spread.
     out = [a for a in out if a != "--prompt-cache-spread"]
+    # --parallel <n>: concurrent multi-slot serving on SYCL (READY ... multi=<n>, GEN rid=<id>, 1..8 slots)
+    par = cfg.get("parallel")
+    if isinstance(par, int) and not isinstance(par, bool) and par > 1 and "--parallel" not in out:
+        if str(cfg.get("backend") or "").lower() == "sycl":
+            out = [*out, "--parallel", str(min(par, PARALLEL_MAX))]
     if announce:
         note = drafting_default_note(cfg, out, exe=exe)
         if note:

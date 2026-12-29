@@ -32,9 +32,32 @@ static int prefer_l0_gpu_selector(const sycl::device& d) {
     return 100;
 }
 
+std::vector<sycl::device> Engine::enumerate_l0_gpus() {
+    std::vector<sycl::device> l0, other;
+    for (const auto& plat : sycl::platform::get_platforms()) {
+        const bool is_l0 = (plat.get_backend() == sycl::backend::ext_oneapi_level_zero);
+        for (const auto& d : plat.get_devices()) {
+            if (!d.is_gpu()) continue;
+            if (is_l0) l0.push_back(d);
+            else other.push_back(d);
+        }
+    }
+    return !l0.empty() ? l0 : other;
+}
+
 Engine::Engine()
     : q(prefer_l0_gpu_selector, make_qprops()),
       qc(q.get_context(), q.get_device(), make_qprops()),
+      tgraphs(std::make_unique<TrunkGraphs>()) {
+    trunk_graph_on = std::getenv("NCSY_NO_TRUNK_GRAPH") == nullptr;
+}
+
+Engine::Engine(const sycl::device& dev, int dev_idx_, int layer_begin_, int layer_end_)
+    : q(sycl::context(dev), dev, make_qprops()),
+      dev_idx(dev_idx_),
+      layer_begin(layer_begin_),
+      layer_end(layer_end_),
+      qc(q.get_context(), dev, make_qprops()),
       tgraphs(std::make_unique<TrunkGraphs>()) {
     trunk_graph_on = std::getenv("NCSY_NO_TRUNK_GRAPH") == nullptr;
 }
@@ -137,6 +160,11 @@ void Engine::gguf_stage_expert_host(int ei, uint8_t* dst) const {
 
 void Engine::load(const Opts& op) {
     o = op;
+    dev_idx = op.dev_idx;
+    if (op.layer_begin != 0 || op.layer_end >= 0) {
+        layer_begin = op.layer_begin;
+        layer_end = op.layer_end;
+    }
     CH = o.chunk;
     // Open pack via ncx::Pack when --idx is not given (supports both .strata v3.1 and GGUF GSQ-RCO!)
     if (o.idx.empty()) {
@@ -439,8 +467,15 @@ void Engine::load(const Opts& op) {
 
     // Honest VRAM-aware chunk auto-sizing before state+scratch allocation so 512K fits 12 GB B580 and 1M fits 32 GB B70!
     {
+        int owned_dsa = 0;
+        for (size_t bi = 0; bi < lids.size(); ++bi) {
+            if (!owns_layer_idx(static_cast<int>(bi))) continue;
+            const int lid = lids[bi];
+            if (has("layers." + std::to_string(lid) + ".attention.wq.weight") && !is_gdp_layer(lid)) ++owned_dsa;
+        }
+        const int eff_par = std::max(1, std::min(o.parallel, kMaxParallel));
         const int kv_init_cells = kv_stream_on ? kv_resident_cells : (kv_grow_on ? kv_grow_init_cells : o.max_ctx);
-        const double kv_gib = static_cast<double>(n_dsa) * static_cast<double>(kv_init_cells) * (256 + 256 + 128) * 2.0 / 1073741824.0;
+        const double kv_gib = static_cast<double>(eff_par) * static_cast<double>(owned_dsa) * static_cast<double>(kv_init_cells) * (256 + 256 + 128) * 2.0 / 1073741824.0;
         const double fg0 = (o.vram_gib > 0) ? std::min(free_gib(), o.vram_gib - tracked_bytes / 1073741824.0) : free_gib();
         const double avail_after_kv = fg0 - kv_gib - o.reserve_gib;
         while (CH > 128 && (0.38 + 0.62 * (CH / 1024.0)) > std::max(0.55, avail_after_kv - 0.25)) {
@@ -580,6 +615,7 @@ void Engine::load(const Opts& op) {
         for (auto& e : ents) if (e.flags != 3) uniform_flags = false;
     }
     std::fprintf(stderr, "[ncsy] expert flags uniform (%s): %d\n", is_gguf ? "GGUF unrotated" : "FWHT on w1 and w2", uniform_flags ? 1 : 0);
+    if (o.parallel > 1) alloc_extra_slots();
     double fg = free_gib();
     double budget = fg > 0 ? fg - o.reserve_gib : 20.0;
     if (o.pool_gib >= 0) budget = std::min(budget, o.pool_gib);
@@ -711,6 +747,18 @@ void Engine::load(const Opts& op) {
         std::vector<int> vram_list;
         vram_list.reserve(ents.size());
         for (int i : order) {
+            if (layer_end >= 0) {
+                const int slot = i / 512;
+                bool owned = true;
+                if (slot >= 0 && slot < static_cast<int>(moe_lids.size())) {
+                    const int mlid = moe_lids[slot];
+                    owned = false;
+                    for (size_t bi = 0; bi < lids.size(); ++bi) {
+                        if (lids[bi] == mlid) { owned = owns_layer_idx(static_cast<int>(bi)); break; }
+                    }
+                }
+                if (!owned) continue;
+            }
             const size_t bb = gpu_slab_bytes(i);
             const size_t abb = (bb + 15) & ~static_cast<size_t>(15);
             uint8_t* dst = nullptr;
@@ -861,6 +909,18 @@ void Engine::load(const Opts& op) {
             std::vector<std::pair<uint8_t*, int>> todo;
             for (; ord_pos < order.size(); ++ord_pos) {
                 const int i = order[ord_pos];
+                if (layer_end >= 0) {
+                    const int slot = i / 512;
+                    bool owned = true;
+                    if (slot >= 0 && slot < static_cast<int>(moe_lids.size())) {
+                        const int mlid = moe_lids[slot];
+                        owned = false;
+                        for (size_t bi = 0; bi < lids.size(); ++bi) {
+                            if (lids[bi] == mlid) { owned = owns_layer_idx(static_cast<int>(bi)); break; }
+                        }
+                    }
+                    if (!owned) continue;
+                }
                 const size_t bb = std::max<size_t>(ents[i].body_bytes, gpu_slab_bytes(i));
                 const size_t abb = (bb + 15) & ~static_cast<size_t>(15);
                 if (ram_bytes + abb > bud) break;
@@ -1095,7 +1155,9 @@ void Engine::load(const Opts& op) {
 
 void Engine::alloc_state() {
     int gi = 0, di = 0;
-    for (int lid : lids) {
+    for (size_t bi = 0; bi < lids.size(); ++bi) {
+        if (!owns_layer_idx(static_cast<int>(bi))) continue;
+        const int lid = lids[bi];
         const std::string pf = "layers." + std::to_string(lid) + ".";
         if (is_gdp_layer(lid)) gdp_idx[lid] = gi++;
         else if (has(pf + "attention.wq.weight")) dsa_idx[lid] = di++;
@@ -1160,6 +1222,17 @@ void Engine::alloc_state() {
         }
         kv_vram_bytes = static_cast<size_t>(di) * static_cast<size_t>(init_c) * kKvLayerRowBytes;
     }
+    slots.clear();
+    SlotState s0;
+    s0.past = 0;
+    s0.gdp_S = gdp_S;
+    s0.gdp_prev = gdp_prev;
+    s0.kc = kc;
+    s0.vc = vc;
+    s0.ikc = ikc;
+    slots.push_back(std::move(s0));
+    num_slots = 1;
+    bound_slot = 0;
     const size_t C = CH;
     st_a = dalloc<float>(C * 3 * D); st_b = dalloc<float>(C * 3 * D); st_m = dalloc<float>(C * 3 * D);
     xa = dalloc<float>(C * D); xb = dalloc<float>(C * D); xt = dalloc<float>(C * 4096);
@@ -1218,6 +1291,7 @@ void Engine::reset() {
     complete_active_promos();
     pending_promos.clear();
     past = 0;
+    if (!slots.empty()) slots[static_cast<size_t>(bound_slot)].past = 0;
     kv_stream_high = 0;
     mtp.reset_ring(0);
     for (auto p : gdp_S) q.memset(p, 0, 24 * 64 * 128 * 4);
@@ -1232,6 +1306,97 @@ void Engine::reset() {
     for (int r = 0; r < kPfring; ++r) pf_ring_used[r] = false;
     pf_bank_used[0] = pf_bank_used[1] = false;
     pf_early_active = false;
+}
+
+void Engine::alloc_extra_slots() {
+    const int want = std::max(1, std::min(o.parallel, kMaxParallel));
+    if (want <= 1 || slots.empty()) return;
+    // Trunk SYCL command graphs bake slot-0 GDP device pointers; disable when >1 slot is active.
+    trunk_graph_on = false;
+    const size_t gi = slots[0].gdp_S.size();
+    const size_t di = slots[0].kc.size();
+    const size_t gdp_bytes = gi * (24ull * 64ull * 128ull + 3ull * 16896ull) * sizeof(float);
+    const size_t kv_bytes = di * static_cast<size_t>(o.max_ctx) * (256ull + 256ull + 128ull) * sizeof(uint16_t);
+    const size_t per_slot_bytes = gdp_bytes + kv_bytes;
+    const double per_slot_gib = static_cast<double>(per_slot_bytes) / 1073741824.0;
+    const size_t tracked0 = tracked_bytes;
+    int built = 1;
+    for (int s = 1; s < want; ++s) {
+        double fg = free_gib();
+        double avail = fg - o.reserve_gib - 0.25;
+        if (o.vram_gib > 0.0) avail = std::min(avail, o.vram_gib - tracked_bytes / 1073741824.0 - 0.25);
+        if (per_slot_gib > avail) {
+            std::fprintf(stderr, "[ncsy] --parallel %d: slot %d needs %.2f GiB (avail %.2f GiB); clamping to %d slot(s)\n",
+                         want, s, per_slot_gib, std::max(0.0, avail), built);
+            break;
+        }
+        SlotState st;
+        st.past = 0;
+        const size_t tracked_before = tracked_bytes;
+        try {
+            st.gdp_S.reserve(gi);
+            st.gdp_prev.reserve(gi);
+            for (size_t i = 0; i < gi; ++i) {
+                st.gdp_S.push_back(dalloc<float>(24 * 64 * 128));
+                st.gdp_prev.push_back(dalloc<float>(3 * 16896));
+            }
+            st.kc.reserve(di);
+            st.vc.reserve(di);
+            st.ikc.reserve(di);
+            for (size_t i = 0; i < di; ++i) {
+                st.kc.push_back(dalloc<uint16_t>(static_cast<size_t>(o.max_ctx) * 256));
+                st.vc.push_back(dalloc<uint16_t>(static_cast<size_t>(o.max_ctx) * 256));
+                st.ikc.push_back(dalloc<uint16_t>(static_cast<size_t>(o.max_ctx) * 128));
+            }
+            for (auto p : st.gdp_S) q.memset(p, 0, 24 * 64 * 128 * 4);
+            for (auto p : st.gdp_prev) q.memset(p, 0, 3 * 16896 * 4);
+            q.wait();
+            slots.push_back(std::move(st));
+            ++built;
+        } catch (const std::exception& ex) {
+            for (auto p : st.gdp_S) sycl::free(p, q);
+            for (auto p : st.gdp_prev) sycl::free(p, q);
+            for (auto p : st.kc) sycl::free(p, q);
+            for (auto p : st.vc) sycl::free(p, q);
+            for (auto p : st.ikc) sycl::free(p, q);
+            tracked_bytes = tracked_before;
+            std::fprintf(stderr, "[ncsy] --parallel %d: slot %d alloc failed (%s); clamping to %d slot(s)\n",
+                         want, s, ex.what(), built);
+            break;
+        }
+    }
+    num_slots = built;
+    const double extra_gib = static_cast<double>(tracked_bytes - tracked0) / 1073741824.0;
+    std::fprintf(stderr, "[ncsy] --parallel %d: %d/%d conversation slot(s) ready (%.2f GiB/slot, %.2f GiB extra VRAM)\n",
+                 want, num_slots, want, per_slot_gib, extra_gib);
+    if (num_slots < want) {
+        std::fprintf(stderr, "[ncsy] --parallel %d: reduce --ctx to fit more concurrent slots\n", want);
+    }
+}
+
+void Engine::bind_slot(int s) {
+    if (slots.empty() || s < 0 || s >= static_cast<int>(slots.size())) return;
+    if (bound_slot >= 0 && bound_slot < static_cast<int>(slots.size())) {
+        slots[static_cast<size_t>(bound_slot)].past = past;
+    }
+    bound_slot = s;
+    const SlotState& st = slots[static_cast<size_t>(s)];
+    past = st.past;
+    gdp_S = st.gdp_S;
+    gdp_prev = st.gdp_prev;
+    kc = st.kc;
+    vc = st.vc;
+    ikc = st.ikc;
+}
+
+void Engine::reset_slot(int s) {
+    if (slots.empty() || s < 0 || s >= static_cast<int>(slots.size())) return;
+    SlotState& st = slots[static_cast<size_t>(s)];
+    st.past = 0;
+    if (s == bound_slot) past = 0;
+    for (auto p : st.gdp_S) q.memset(p, 0, 24 * 64 * 128 * 4);
+    for (auto p : st.gdp_prev) q.memset(p, 0, 3 * 16896 * 4);
+    q.wait();
 }
 
 bool Engine::trim_one_expert_chunk() {
@@ -1868,19 +2033,40 @@ void Engine::gdp_layer(int lid, int Tn) {
     static const int abl = std::getenv("NCSY_ABL") ? std::atoi(std::getenv("NCSY_ABL")) : 0;  // timing experiments only (wrong output)
     if (!(Tn == 1 && (abl & 16))) {
         const Tensor& wc = T(pf + "w_conv1d.weight");
-        const bool rec = record_hist && mtp.loaded && Tn <= MtpState::HIST_SLOTS;
-        if (rec) {
-            if (wc.code == C_F32) gdp_conv_hist_f32(q, proj, 18528, gdp_prev[gi], mtp.gdp_prev_hist[gi], reinterpret_cast<const float*>(wc.dev), co, Tn, 16896);
-            else gdp_conv_hist(q, proj, 18528, gdp_prev[gi], mtp.gdp_prev_hist[gi], reinterpret_cast<const uint16_t*>(wc.dev), co, Tn, 16896);
-            gdp_prep(q, co, proj, 18528, reinterpret_cast<const float*>(T(pf + "decay.A_log").dev), reinterpret_cast<const float*>(T(pf + "decay.dt_bias").dev), qn, kn, beta, decay, Tn);
-            gdp_scan_hist_esimd(q, gdp_S[gi], mtp.gdp_S_hist[gi], qn, kn, co, beta, decay, gout, Tn);
-        } else {
-            if (wc.code == C_F32) gdp_conv_f32(q, proj, 18528, gdp_prev[gi], reinterpret_cast<const float*>(wc.dev), co, Tn, 16896);
-            else gdp_conv(q, proj, 18528, gdp_prev[gi], reinterpret_cast<const uint16_t*>(wc.dev), co, Tn, 16896);
+        if (multi_slots != nullptr) {
+            for (int b = 0; b < Tn; ++b) {
+                const int s = multi_slots[b];
+                if (wc.code == C_F32) gdp_conv_f32(q, proj + static_cast<size_t>(b) * 18528, 18528, slots[static_cast<size_t>(s)].gdp_prev[gi], reinterpret_cast<const float*>(wc.dev), co + static_cast<size_t>(b) * 16896, 1, 16896);
+                else gdp_conv(q, proj + static_cast<size_t>(b) * 18528, 18528, slots[static_cast<size_t>(s)].gdp_prev[gi], reinterpret_cast<const uint16_t*>(wc.dev), co + static_cast<size_t>(b) * 16896, 1, 16896);
+            }
             gdp_prep(q, co, proj, 18528, reinterpret_cast<const float*>(T(pf + "decay.A_log").dev), reinterpret_cast<const float*>(T(pf + "decay.dt_bias").dev), qn, kn, beta, decay, Tn);
             tick("gdp_conv_prep", tt); tt = now_s();
-            gdp_scan_esimd(q, gdp_S[gi], qn, kn, co, beta, decay, gout, Tn);
+            for (int b = 0; b < Tn; ++b) {
+                const int s = multi_slots[b];
+                gdp_scan_esimd(q, slots[static_cast<size_t>(s)].gdp_S[gi],
+                               qn + static_cast<size_t>(b) * 24 * 128,
+                               kn + static_cast<size_t>(b) * 72 * 128,
+                               co + static_cast<size_t>(b) * 16896,
+                               beta + static_cast<size_t>(b) * 72,
+                               decay + static_cast<size_t>(b) * 24,
+                               gout + static_cast<size_t>(b) * 24 * 64, 1);
+            }
             tick("gdp_scan", tt); tt = now_s();
+        } else {
+            const bool rec = record_hist && mtp.loaded && Tn <= MtpState::HIST_SLOTS;
+            if (rec) {
+                if (wc.code == C_F32) gdp_conv_hist_f32(q, proj, 18528, gdp_prev[gi], mtp.gdp_prev_hist[gi], reinterpret_cast<const float*>(wc.dev), co, Tn, 16896);
+                else gdp_conv_hist(q, proj, 18528, gdp_prev[gi], mtp.gdp_prev_hist[gi], reinterpret_cast<const uint16_t*>(wc.dev), co, Tn, 16896);
+                gdp_prep(q, co, proj, 18528, reinterpret_cast<const float*>(T(pf + "decay.A_log").dev), reinterpret_cast<const float*>(T(pf + "decay.dt_bias").dev), qn, kn, beta, decay, Tn);
+                gdp_scan_hist_esimd(q, gdp_S[gi], mtp.gdp_S_hist[gi], qn, kn, co, beta, decay, gout, Tn);
+            } else {
+                if (wc.code == C_F32) gdp_conv_f32(q, proj, 18528, gdp_prev[gi], reinterpret_cast<const float*>(wc.dev), co, Tn, 16896);
+                else gdp_conv(q, proj, 18528, gdp_prev[gi], reinterpret_cast<const uint16_t*>(wc.dev), co, Tn, 16896);
+                gdp_prep(q, co, proj, 18528, reinterpret_cast<const float*>(T(pf + "decay.A_log").dev), reinterpret_cast<const float*>(T(pf + "decay.dt_bias").dev), qn, kn, beta, decay, Tn);
+                tick("gdp_conv_prep", tt); tt = now_s();
+                gdp_scan_esimd(q, gdp_S[gi], qn, kn, co, beta, decay, gout, Tn);
+                tick("gdp_scan", tt); tt = now_s();
+            }
         }
         gdp_post(q, gout, proj, 18528, reinterpret_cast<const float*>(T(pf + "o_norm.weight").dev), gu, Tn);
     }
@@ -1967,6 +2153,50 @@ void Engine::dsa_layer(int lid, int Tn) {
     }
     layernorm_rows(q, ikr, reinterpret_cast<const float*>(T(pf + "indexer.k_norm.weight").dev), reinterpret_cast<const float*>(T(pf + "indexer.k_norm.bias").dev),
                    ik_tmp, Tn, 128, 1e-6f);
+    if (multi_slots != nullptr) {
+        bool any_sparse = false;
+        for (int b = 0; b < Tn; ++b) {
+            const SlotState& st = slots[static_cast<size_t>(multi_slots[b])];
+            const size_t sp = static_cast<size_t>(st.past);
+            f32_to_bf16(q, kd_tmp + static_cast<size_t>(b) * 256, st.kc[di] + sp * 256, 256);
+            f32_to_bf16(q, vd_tmp + static_cast<size_t>(b) * 256, st.vc[di] + sp * 256, 256);
+            f32_to_bf16(q, ik_tmp + static_cast<size_t>(b) * 128, st.ikc[di] + sp * 128, 128);
+            if (st.past + 1 > 2048) any_sparse = true;
+        }
+        tick("dsa_qkv", tt); tt = now_s();
+        if (any_sparse) {
+            layernorm_rows(q, xa, reinterpret_cast<const float*>(T(pf + "indexer.q_input_norm.weight").dev), reinterpret_cast<const float*>(T(pf + "indexer.q_input_norm.bias").dev), qin, Tn, D, 1e-6f);
+            { const Tensor& t = T(pf + "indexer.wq_b.weight"); mm(t.code, t.dev, t.rows, t.cols, qin, qi, Tn); }
+            { const Tensor& t = T(pf + "indexer.weights_proj.weight"); mm(t.code, t.dev, t.rows, t.cols, xa, wi, Tn); }
+            scale_inplace(q, wi, static_cast<size_t>(Tn) * 4, 0.04419417382415922f);  // 512^-0.5
+            for (int b = 0; b < Tn; ++b) {
+                const SlotState& st = slots[static_cast<size_t>(multi_slots[b])];
+                if (st.past + 1 > 2048) {
+                    dsa_scores(q, qi + static_cast<size_t>(b) * 512, wi + static_cast<size_t>(b) * 4,
+                               st.ikc[di], scores, static_cast<size_t>(o.max_ctx), 1, st.past);
+                    dsa_topk(q, scores, static_cast<size_t>(o.max_ctx), sel_d + static_cast<size_t>(b) * 2048,
+                             1, st.past, 2048, &topk_sc);
+                }
+            }
+        }
+        tick("dsa_indexer", tt); tt = now_s();
+        static const bool old_dsa = std::getenv("NCSY_OLD_DSA") != nullptr;
+        for (int b = 0; b < Tn; ++b) {
+            const SlotState& st = slots[static_cast<size_t>(multi_slots[b])];
+            const int32_t* sel_b = (st.past + 1 > 2048) ? (sel_d + static_cast<size_t>(b) * 2048) : nullptr;
+            if (!old_dsa) {
+                dsa_attn_decode2(q, qd + static_cast<size_t>(b) * 4096, st.kc[di], st.vc[di], sel_b, 2048,
+                                 ato + static_cast<size_t>(b) * 4096, st.past, dsc, dpart);
+            } else {
+                dsa_attn_decode(q, qd + static_cast<size_t>(b) * 4096, st.kc[di], st.vc[di], sel_b, 2048,
+                                ato + static_cast<size_t>(b) * 4096, st.past, dpart);
+            }
+        }
+        tick("dsa_attn", tt); tt = now_s();
+        GEMV_T(pf + "wo.weight", ato, um, Tn);
+        tick("dsa_wo", tt);
+        return;
+    }
     if (!kv_stream_on) {
         uint16_t* Kp = kc[di] + static_cast<size_t>(past) * 256;
         uint16_t* Vp = vc[di] + static_cast<size_t>(past) * 256;
@@ -2530,6 +2760,7 @@ void Engine::prefill_chunk(const int32_t* ids, int n, bool want_logits, int nlog
         if (trace) trace_state(*this, lids[bi], n, "block");
     }
     past += n;
+    if (!slots.empty()) slots[static_cast<size_t>(bound_slot)].past = past;
     if (kv_stream_on && past > kv_stream_high) kv_stream_high = past;
     if (n <= 8) launch_pending_promos();  // async PCIe promotions overlap completely with lm_head!
     if (all_cb) {
@@ -2580,6 +2811,125 @@ void Engine::forward_prompt_mtp(const int32_t* ids, int n) {
     mtp_begin_request(*this, ids, n);
     if (borrowed) pp_borrow_end();
     else q.wait();
+}
+
+void Engine::forward_stage0(const int32_t* ids, int n, float* host_cur_out) {
+    cur = st_a;
+    alt = st_b;
+    st_m = st_m_base;
+    gather_embed(ids, n, emb);
+    spread3(q, emb, cur, n, D);
+    const int end_bi = (layer_end < 0) ? static_cast<int>(lids.size()) : std::min(layer_end, static_cast<int>(lids.size()));
+    for (int bi = layer_begin; bi < end_bi; ++bi) {
+        run_block(bi, n, past);
+    }
+    past += n;
+    if (!slots.empty()) slots[static_cast<size_t>(bound_slot)].past = past;
+    q.memcpy(host_cur_out, cur, static_cast<size_t>(n) * 3 * D * sizeof(float)).wait();
+}
+
+void Engine::forward_stage1(const float* host_cur_in, int n, std::vector<float>* out, int nlog, bool want_logits) {
+    cur = st_a;
+    alt = st_b;
+    st_m = st_m_base;
+    q.memcpy(cur, host_cur_in, static_cast<size_t>(n) * 3 * D * sizeof(float));
+    const int end_bi = (layer_end < 0) ? static_cast<int>(lids.size()) : std::min(layer_end, static_cast<int>(lids.size()));
+    for (int bi = layer_begin; bi < end_bi; ++bi) {
+        run_block(bi, n, past);
+    }
+    past += n;
+    if (!slots.empty()) slots[static_cast<size_t>(bound_slot)].past = past;
+    if (n <= 8) launch_pending_promos();
+    if (want_logits) {
+        run_readout_logits(n, std::min(nlog, std::min(n, 64)));
+    }
+    if (out) {
+        out->resize(static_cast<size_t>(std::min(nlog, 64)) * V);
+        q.memcpy(out->data(), logits, out->size() * 4).wait();
+    } else if (n > 8) {
+        q.wait();
+    }
+}
+
+void Engine::forward_multi(const int* slot_ids, const int32_t* ids, int B) {
+    if (B <= 0) return;
+    struct Guard {
+        Engine& e;
+        ~Guard() { e.multi_slots = nullptr; e.multi_B = 0; }
+    } guard{*this};
+    multi_slots = slot_ids;
+    multi_B = B;
+    complete_active_promos();
+    ++cache_tick;
+    cur = st_a;
+    alt = st_b;
+    st_m = st_m_base;
+    gather_embed(ids, B, emb);
+    spread3(q, emb, cur, B, D);
+    for (size_t bi = 0; bi < lids.size(); ++bi) {
+        run_block(static_cast<int>(bi), B, 0);
+    }
+    for (int b = 0; b < B; ++b) {
+        const int s = slot_ids[b];
+        slots[static_cast<size_t>(s)].past += 1;
+        if (s == bound_slot) past = slots[static_cast<size_t>(s)].past;
+    }
+    launch_pending_promos();
+    run_readout_logits(B, B);
+}
+
+void Engine::forward_stage0_multi(const int* slot_ids, const int32_t* ids, int B, float* host_cur_out) {
+    if (B <= 0) return;
+    struct Guard {
+        Engine& e;
+        ~Guard() { e.multi_slots = nullptr; e.multi_B = 0; }
+    } guard{*this};
+    multi_slots = slot_ids;
+    multi_B = B;
+    complete_active_promos();
+    ++cache_tick;
+    cur = st_a;
+    alt = st_b;
+    st_m = st_m_base;
+    gather_embed(ids, B, emb);
+    spread3(q, emb, cur, B, D);
+    const int end_bi = (layer_end < 0) ? static_cast<int>(lids.size()) : std::min(layer_end, static_cast<int>(lids.size()));
+    for (int bi = layer_begin; bi < end_bi; ++bi) {
+        run_block(bi, B, 0);
+    }
+    for (int b = 0; b < B; ++b) {
+        const int s = slot_ids[b];
+        slots[static_cast<size_t>(s)].past += 1;
+        if (s == bound_slot) past = slots[static_cast<size_t>(s)].past;
+    }
+    q.memcpy(host_cur_out, cur, static_cast<size_t>(B) * 3 * D * sizeof(float)).wait();
+}
+
+void Engine::forward_stage1_multi(const int* slot_ids, const float* host_cur_in, int B) {
+    if (B <= 0) return;
+    struct Guard {
+        Engine& e;
+        ~Guard() { e.multi_slots = nullptr; e.multi_B = 0; }
+    } guard{*this};
+    multi_slots = slot_ids;
+    multi_B = B;
+    complete_active_promos();
+    ++cache_tick;
+    cur = st_a;
+    alt = st_b;
+    st_m = st_m_base;
+    q.memcpy(cur, host_cur_in, static_cast<size_t>(B) * 3 * D * sizeof(float));
+    const int end_bi = (layer_end < 0) ? static_cast<int>(lids.size()) : std::min(layer_end, static_cast<int>(lids.size()));
+    for (int bi = layer_begin; bi < end_bi; ++bi) {
+        run_block(bi, B, 0);
+    }
+    for (int b = 0; b < B; ++b) {
+        const int s = slot_ids[b];
+        slots[static_cast<size_t>(s)].past += 1;
+        if (s == bound_slot) past = slots[static_cast<size_t>(s)].past;
+    }
+    launch_pending_promos();
+    run_readout_logits(B, B);
 }
 
 void Engine::forward(const int32_t* ids, int n, std::vector<float>* out, int nlog) {

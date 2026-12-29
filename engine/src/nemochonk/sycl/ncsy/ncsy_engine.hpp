@@ -140,6 +140,10 @@ struct Opts {
     bool spec = false;            // speculative decoding with Fast Partial-MTP (auto-enabled when --dmtp5 is given unless --spec 0)
     int mtp_depth = 0;            // chained MTP depth 1..3 (0 = default 3)
     float dcut = -1.f;            // confidence threshold for chaining depth 2..3 (<0 = default 0.45)
+    int dev_idx = 0;              // Level Zero GPU index (single-GPU or pipeline stage)
+    int layer_begin = 0;          // inclusive block index owned by this Engine stage
+    int layer_end = -1;           // exclusive block index (-1 = all blocks)
+    int parallel = 1;             // concurrent conversation slots (1..8, --parallel N)
     int kv_resident = -1;         // --kv-resident <cells>: -1=auto, 0=off, >0=VRAM resident hot window (floor 4096)
     int kv_grow = -1;             // --kv-grow (1) / --no-kv-grow (0) / auto (-1): elastic growable VRAM DSA KV
 };
@@ -211,7 +215,14 @@ struct Pool {
 
 class Engine {
 public:
+    static std::vector<sycl::device> enumerate_l0_gpus();
     sycl::queue q;
+    int dev_idx = 0;
+    int layer_begin = 0;
+    int layer_end = -1;
+    bool owns_layer_idx(int bi) const {
+        return bi >= layer_begin && (layer_end < 0 || bi < layer_end);
+    }
     Opts o;
     MappedFile mf;
     std::unique_ptr<ncx::Pack> gpack;   // kept alive for GGUF (owns mmap + synth_bufs + split expert pread)
@@ -443,10 +454,22 @@ public:
     void moe_early_finish(int lid, int Tn);
 
     // state
+    static constexpr int kMaxParallel = 8;
+    struct SlotState {
+        int past = 0;
+        std::vector<float*> gdp_S;
+        std::vector<float*> gdp_prev;
+        std::vector<uint16_t*> kc, vc, ikc;
+    };
     int past = 0;
     std::vector<float*> gdp_S, gdp_prev;
     std::vector<uint16_t*> kc, vc, ikc;  // BF16 per DSA layer (10 KiB/tok -> 5 GiB @ 512K, 10 GiB @ 1M)
     std::unordered_map<int, int> gdp_idx, dsa_idx;
+    std::vector<SlotState> slots;        // per-conversation state (slots[0] aliases default buffers)
+    int num_slots = 1;
+    int bound_slot = 0;
+    const int* multi_slots = nullptr;    // non-null during batched multi-slot decode (1 token per slot)
+    int multi_B = 0;
 
     // Streamed host-pinned DSA KV (--kv-resident) & elastic growable VRAM KV (--kv-grow)
     bool kv_stream_on = false;
@@ -509,6 +532,7 @@ public:
         return sycl::property_list{sycl::property::queue::in_order(), sycl::ext::intel::property::queue::immediate_command_list()};
     }
     Engine();
+    Engine(const sycl::device& dev, int dev_idx, int layer_begin, int layer_end);
     ~Engine();
 
     template <class T>
@@ -568,9 +592,17 @@ public:
 
     void load(const Opts& op);
     void alloc_state();
+    void alloc_extra_slots();
     void reset();
+    void bind_slot(int s);
+    void reset_slot(int s);
     // returns logits of the last `nlog` positions (host, [nlog][V]) when out != nullptr
     void forward(const int32_t* ids, int n, std::vector<float>* out, int nlog);
+    void forward_stage0(const int32_t* ids, int n, float* host_cur_out);
+    void forward_stage1(const float* host_cur_in, int n, std::vector<float>* out, int nlog, bool want_logits = true);
+    void forward_multi(const int* slot_ids, const int32_t* ids, int B);
+    void forward_stage0_multi(const int* slot_ids, const int32_t* ids, int B, float* host_cur_out);
+    void forward_stage1_multi(const int* slot_ids, const float* host_cur_in, int B);
     void forward_prompt_mtp(const int32_t* ids, int n);  // prefill prompt + populate MTP 8K KV ring tail + 512 context arena
     int32_t next_token_greedy();  // argmax of the last logits row (device)
     int32_t next_token_greedy_from(const float* l) const {
