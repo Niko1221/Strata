@@ -18,7 +18,8 @@
 // HY4_FLASH_FP_CONTRACT exists for one caller only: hy4_contract_test compiles this same library with "fast" and
 // compares a dense GEMV bitwise, which is how the claim "the pragma reaches units.metal" is checked instead of
 // asserted.  Production never defines it.
-#ifndef HY4_FLASH_FP_CONTRACT
-#define HY4_FLASH_FP_CONTRACT "METAL fp contract(off)"
-#endif
+#if defined(HY4_FLASH_FP_CONTRACT)
 _Pragma(HY4_FLASH_FP_CONTRACT)
+#elif defined(HY4_STRICT_FP_DUMP)
+#pragma METAL fp contract(off)
+#endif

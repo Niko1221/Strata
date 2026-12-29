@@ -56,4 +56,10 @@ console.log('HOME_PROBE_EXECUTED');
   assert.equal(existsSync(join(owner, '.strata', 'child-write')), false);
   assert.equal(readFileSync(personalSkill, 'utf8'), 'Personal skill fixture; never part of the test profile.');
   assert.equal(readFileSync(personalState, 'utf8'), '{"personalFixture":true}');
+  // Without the Harness the agent's tests are skipped: the run says so, and fails where a complete run is asked for.
+  const again = more => spawnSync(process.execPath, [runner], { env: { ...env, STRATA_HARNESS_DIR: '', STRATA_REQUIRE_HARNESS: '', ...more }, encoding: 'utf8', windowsHide: true, timeout: 20_000 });
+  const without = again({}), wanted = again({ STRATA_REQUIRE_HARNESS: '1' }), staged = again({ STRATA_REQUIRE_HARNESS: '1', STRATA_HARNESS_DIR: dir });
+  assert.equal(without.status, 0); assert.match(without.stderr, /Skipped: every test that needs the Harness/);
+  assert.equal(wanted.status, 1); assert.match(wanted.stderr, /Skipped: every test that needs the Harness/);
+  assert.equal(staged.status, 0); assert.doesNotMatch(staged.stderr, /Skipped/);
 });
