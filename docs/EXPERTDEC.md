@@ -37,6 +37,17 @@ enables it, since in an RTX 2080 Ti 131k decode the `Q2_0` down with EXPDEC was 
 kernel although the micro-bench alone had it at 0.78x). The `IQ4_NL` down projection remains opt-in (`STRATA_EXPDEC_D20=1`)
 on all architectures.
 
+On HIP, a decode call that strides (`grid_groups` < the cap: the experts of one token or verify window) keeps layout
+0, so it runs EXPDEC where EXPDEC covers the format. Two opt-in switches change that (#10584):
+
+- `STRATA_HIP_EXP_STRIDED8=1` runs such a call as a full call over the cap, so it takes the card's layout (mode 8 under
+  `STRATA_RDNA23`), and keeps the down the strided call takes by default (EXPDEC's where EXPDEC covers the down format, else
+  mode 8's own, bitwise the plain down). Mode 8's gate/up is bitwise the plain gate/up, so **the output is the default's, bit
+  for bit, over a whole run**. With it on, mode 8's gate/up of the IQ formats at n_embd 2048 copies its inputs and codebooks 16
+  bytes at a time (the same bits);
+- `STRATA_HIP_EXP8_EXPDEC_DOWN=1` gives EXPDEC's down also to the genuine full calls (verify windows, the prompt), where the default
+  is mode 8's own down. Faster per full call, but **not the default output**: the two downs sum in another order.
+
 The first time `STRATA_EXPDEC=1` meets a (role, format) the engine writes one line, e.g.
 `strata expdec: CUDA1 gate/up type 21: expdec_gu_kernel R 1 MINB 4, 16 rows per block, grid 80 x 10 (cap 10 groups), captured into a graph`
 (or `... not covered: the default kernel runs`).

@@ -212,58 +212,60 @@ static uint32_t rd32(const uint8_t* p) { uint32_t v; std::memcpy(&v, p, 4); retu
 static uint16_t rd16(const uint8_t* p) { uint16_t v; std::memcpy(&v, p, 2); return v; }
 
 #if defined(_WIN32)
-// Windows: ReadFile with an explicit offset (OVERLAPPED on a synchronous handle), VirtualAlloc for the anonymous Section 1 buffer,
-// CreateFileMapping / MapViewOfFile for the read-only view of the pack.
-// Windows runs the reads of a synchronous handle one at a time, whatever the number of threads. win_raw is overlapped, so the
-// threads that load the experts read at the same time, and unbuffered, so the file does not fill the system cache. (After #10871.)
-struct RawReader {
-    static constexpr uint64_t CH = 4ull << 20;
-    HANDLE ev = ::CreateEventA(nullptr, TRUE, FALSE, nullptr);
-    uint8_t* buf = (uint8_t*)::VirtualAlloc(nullptr, (SIZE_T)(CH + 4096), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    ~RawReader() {
-        if (buf) ::VirtualFree(buf, 0, MEM_RELEASE);
-        if (ev) ::CloseHandle(ev);
-    }
-    // off, n and d are aligned to 4096
-    bool read(HANDLE h, uint8_t* d, uint64_t off, uint64_t n, uint64_t size) {
-        while (n > 0) {
-            OVERLAPPED ov = {};
-            ov.Offset = (DWORD)(off & 0xFFFFFFFFull);
-            ov.OffsetHigh = (DWORD)(off >> 32);
-            ov.hEvent = ev;
-            DWORD got = 0;
-            if (!::ReadFile(h, d, (DWORD)n, nullptr, &ov) && ::GetLastError() != ERROR_IO_PENDING) return false;
-            if (!::GetOverlappedResult(h, &ov, &got, TRUE) || got == 0) return false;
-            if (off + got >= size) return true;  // the last sector of the file
-            if (got % 4096 != 0) return false;
-            d += got; off += got; n -= got;
-        }
-        return true;
-    }
-};
-bool Pack::pread_all(void* dst, uint64_t off, uint64_t n) const {
+// P27 Windows parallel multi-handle reader: calling ReadFile concurrently on a single synchronous HANDLE
+// serializes inside the NT kernel file-object lock. Acquire an exclusive HANDLE per reader thread from
+// Pack::win_pool (opened with FILE_FLAG_SEQUENTIAL_SCAN) and return it on exit.
+static bool win_pread_handle(HANDLE hf, void* dst, uint64_t off, uint64_t n) {
     uint8_t* d = (uint8_t*)dst;
-    if (win_raw != nullptr && n > 0 && off + n <= size) {
-        static thread_local RawReader raw;
-        while (raw.buf && raw.ev && n > 0) {
-            const uint64_t lead = off % 4096, take = std::min<uint64_t>(n, RawReader::CH - lead), span = (lead + take + 4095) & ~4095ull;
-            if (!raw.read((HANDLE)win_raw, raw.buf, off - lead, span, size)) break;  // the cached path below reads the rest
-            std::memcpy(d, raw.buf + lead, (size_t)take);
-            d += take; off += take; n -= take;
-        }
-    }
     while (n > 0) {
         const DWORD want = (DWORD)std::min<uint64_t>(n, 1ull << 30);
         OVERLAPPED ov = {};
         ov.Offset = (DWORD)(off & 0xFFFFFFFFull);
         ov.OffsetHigh = (DWORD)(off >> 32);
         DWORD got = 0;
-        if (!::ReadFile((HANDLE)win_file, d, want, &got, &ov) || got == 0) return false;
+        if (!::ReadFile(hf, d, want, &got, &ov) || got == 0) return false;
         d += got;
         off += got;
         n -= got;
     }
     return true;
+}
+
+struct WinHandleLease {
+    const Pack* p;
+    HANDLE hf = INVALID_HANDLE_VALUE;
+    bool owned = false;
+    explicit WinHandleLease(const Pack* pack) : p(pack) {
+        {
+            std::lock_guard<std::mutex> lk(p->win_pool_mu);
+            if (!p->win_pool.empty()) {
+                hf = (HANDLE)p->win_pool.back();
+                p->win_pool.pop_back();
+                owned = true;
+                return;
+            }
+        }
+        HANDLE h = ::CreateFileA(p->path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                 OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        if (h != INVALID_HANDLE_VALUE) {
+            hf = h;
+            owned = true;
+        } else {
+            hf = (HANDLE)p->win_file;
+            owned = false;
+        }
+    }
+    ~WinHandleLease() {
+        if (owned && hf != INVALID_HANDLE_VALUE) {
+            std::lock_guard<std::mutex> lk(p->win_pool_mu);
+            p->win_pool.push_back((void*)hf);
+        }
+    }
+};
+
+bool Pack::pread_all(void* dst, uint64_t off, uint64_t n) const {
+    WinHandleLease lease(this);
+    return win_pread_handle(lease.hf, dst, off, n);
 }
 static void* anon_alloc(uint64_t n) { return ::VirtualAlloc(nullptr, (SIZE_T)n, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE); }
 static void anon_free(void* p, uint64_t) { if (p) ::VirtualFree(p, 0, MEM_RELEASE); }
@@ -287,6 +289,17 @@ bool Pack::pread_all(void* dst, uint64_t off, uint64_t n) const {
 #endif
 
 bool Pack::pread_expert(const Expert& x, void* dst) const {
+#if defined(_WIN32)
+    WinHandleLease lease(this);
+    if (!is_gguf) return win_pread_handle(lease.hf, dst, x.off, x.bytes);
+    uint8_t* d = (uint8_t*)dst;
+    if (!win_pread_handle(lease.hf, d, x.off, x.w1_raw_bytes)) return false;
+    if (x.w2off > x.w1_raw_bytes) std::memset(d + x.w1_raw_bytes, 0, x.w2off - x.w1_raw_bytes);
+    if (!win_pread_handle(lease.hf, d + x.w2off, x.w2_file_off, x.w2_raw_bytes)) return false;
+    const uint32_t tail = x.w2off + x.w2_raw_bytes;
+    if (x.bytes > tail) std::memset(d + tail, 0, x.bytes - tail);
+    return true;
+#else
     if (!is_gguf) return pread_all(dst, x.off, x.bytes);
     uint8_t* d = (uint8_t*)dst;
     if (!pread_all(d, x.off, x.w1_raw_bytes)) return false;
@@ -295,6 +308,7 @@ bool Pack::pread_expert(const Expert& x, void* dst) const {
     const uint32_t tail = x.w2off + x.w2_raw_bytes;
     if (x.bytes > tail) std::memset(d + tail, 0, x.bytes - tail);
     return true;
+#endif
 }
 
 bool Pack::read_sec1(std::string& err, int threads) {
@@ -331,12 +345,15 @@ void Pack::close() {
     synth_bufs.clear();
     is_gguf = false;
 #if defined(_WIN32)
+    {
+        std::lock_guard<std::mutex> lk(win_pool_mu);
+        for (void* h : win_pool) if (h) ::CloseHandle((HANDLE)h);
+        win_pool.clear();
+    }
     if (map) ::UnmapViewOfFile(map);
     map = nullptr;
     if (win_map) ::CloseHandle((HANDLE)win_map);
     win_map = nullptr;
-    if (win_raw) ::CloseHandle((HANDLE)win_raw);
-    win_raw = nullptr;
     if (win_file) ::CloseHandle((HANDLE)win_file);
     win_file = nullptr;
 #else
@@ -358,9 +375,6 @@ bool Pack::open(const std::string& p, std::string& err) {
     LARGE_INTEGER li;
     if (!::GetFileSizeEx(hf, &li)) { err = "stat failed"; return false; }
     size = (uint64_t)li.QuadPart;
-    HANDLE hr = ::CreateFileA(p.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
-                              FILE_ATTRIBUTE_NORMAL | FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED, nullptr);
-    if (hr != INVALID_HANDLE_VALUE) win_raw = hr;  // without it, pread_all uses win_file for everything
     HANDLE hm = ::CreateFileMappingA(hf, nullptr, PAGE_READONLY, 0, 0, nullptr);
     if (hm == nullptr) { err = "CreateFileMapping failed"; return false; }
     win_map = hm;
@@ -376,7 +390,11 @@ bool Pack::open(const std::string& p, std::string& err) {
     void* m = mmap(nullptr, size, PROT_READ, MAP_SHARED, fd, 0);
     if (m == MAP_FAILED) { err = "mmap failed"; return false; }
     map = (const uint8_t*)m;
+#if defined(POSIX_FADV_SEQUENTIAL)
     posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+#elif defined(F_RDAHEAD)
+    (void)fcntl(fd, F_RDAHEAD, 1);
+#endif
 #endif
     if (size >= 32 && std::memcmp(map, "GGUF", 4) == 0) {
         return open_gguf(err);
@@ -638,7 +656,12 @@ bool Pack::open_gguf(std::string& err) {
     const uint64_t data_start = ((pos + alignment - 1) / alignment) * alignment;
     for (auto& t : raws) {
         t.off = data_start + t.rel_off;
-        if (t.code == 0) { err = "unsupported gguf dtype " + std::to_string(t.gtype) + " for " + t.name; return false; }
+        if (t.code == 0) {
+            err = "unsupported gguf dtype " + std::to_string(t.gtype) + " for " + t.name +
+                  " (accepted GGUF dtypes: F32, BF16, Q8_0, Q4_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS; "
+                  "use official GSQ-RCO IQ GGUFs or .strata Ultra/Compact packs)";
+            return false;
+        }
         uint64_t cols = t.dims.empty() ? 1 : t.dims[0];
         uint64_t rows = 1;
         for (size_t d = 1; d < t.dims.size(); ++d) rows *= t.dims[d];

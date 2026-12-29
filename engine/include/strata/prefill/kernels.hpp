@@ -119,6 +119,8 @@ bool gr_combine_f32_write_norm_rs_r16_inject_xnfp8(uint16_t* R16, const float* D
 void gr_write_cvec_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* v_l,
                            const float* s_l, const int* on, int mode, const float* w_norm_next, float eps, float* rs,
                            uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo = nullptr, int64_t ldx = 0, bool f16img = false);
+/// STRATA_GFX906_HC_INJECT (gfx906 opt-in): four-column HC inject projection Y[T, 4] = X[T, 8192] . W[4, 8192]^T.
+bool gr_inject4(const uint16_t* xn16, int64_t ldx, const uint16_t* w_inj, float* y, int64_t T, void* stream);
 /// lo16[t, k] = bf16(silu(lo[t, k] / hc))
 void gr_silu(const float* lo, uint16_t* lo16, int64_t T, void* stream, uint16_t* lo16_lo = nullptr);
 /// The BF16-weight GEMMs' activation image (gr_* kernels, to_bf16) in FP16 instead of BF16, on the current device.
@@ -277,14 +279,14 @@ void df2_tap_rows_bf16(const uint16_t* src_bf16, float* dst, int64_t dst_stride,
 void df2_tap_rows_strided_bf16(const uint16_t* src_bf16, float* dst, int64_t dst_stride, int64_t N, int n_rows,
                                int64_t row_stride, void* stream);
 
-/// R9700 (gfx1201, STRATA_R9700_Q4=1): shared-KV Q_BLK=8 block-union WMMA QSA prompt attention (INT8 KV -> BF16 gated out).
+/// R9700 (gfx1201, STRATA_R9700_Q4=1): shared-KV Q_BLK=8 block-union WMMA QSA prompt attention (INT8 KV -> FP16 or BF16 gated out).
 bool qsa_prompt_attn_q8_r9700(const float* q, const strata::kernels::QsaAttnPools& pools, const int32_t* ids,
                               const int32_t* steps, int64_t cap, const strata::kernels::QsaShapes& s,
                               const float* qf, uint16_t* o16, int64_t ld16, int64_t n_q, int64_t max_kv,
-                              void* scratch_attn, void* stream);
+                              void* scratch_attn, void* stream, bool* out_bf16 = nullptr);
 bool qsa_prompt_attn_q4_r9700(const float* q, const strata::kernels::QsaAttnPools& pools, const int32_t* ids,
                               const int32_t* steps, int64_t cap, const strata::kernels::QsaShapes& s,
                               const float* qf, uint16_t* o16, int64_t ld16, int64_t n_q, int64_t max_kv,
-                              void* scratch_attn, void* stream);
+                              void* scratch_attn, void* stream, bool* out_bf16 = nullptr);
 
 }  // namespace strata::prefill

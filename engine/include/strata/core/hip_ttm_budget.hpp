@@ -48,6 +48,22 @@ inline uint64_t hip_linux_read_ttm_pages_limit() noexcept {
     }
     return 0;
 }
+
+/// Read Linux /proc/meminfo MemAvailable in bytes (0 if unavailable).
+inline uint64_t hip_linux_read_mem_available_bytes() noexcept {
+    if (std::FILE* mf = std::fopen("/proc/meminfo", "r")) {
+        char line[256];
+        unsigned long long kb = 0;
+        while (std::fgets(line, sizeof line, mf)) {
+            if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) {
+                std::fclose(mf);
+                return static_cast<uint64_t>(kb) * 1024ull;
+            }
+        }
+        std::fclose(mf);
+    }
+    return 0;
+}
 #endif
 
 }  // namespace strata::core

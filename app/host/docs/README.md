@@ -20,7 +20,7 @@ This replaces the 14 October 2026 native-engine handover (kept in [history](../.
 | `src/lib/native.ts` | Shared native state and polling. |
 | `src/components/NativeModels.tsx` | Model setup, device assignment, version management and load. |
 | `src/components/NativeSettings.tsx`, `NativeMcpEditor.tsx` | Per-model parameters, JSON and tool-server configuration. |
-| `src/components/NativeMonitor.tsx` | Rates per instance, per-instance detail and host measurements. |
+| `src/screens/Monitor.tsx`, `src/lib/native-monitor.ts` | Rates per instance, per-instance detail and host measurements. |
 
 Contracts that still hold:
 

@@ -356,6 +356,9 @@ class GGUFWriter(GGUFValueAdders):
     def write_tensors_to_file(self, *, progress: bool = False) -> None:
         self.write_ti_data_to_file()
         self._pad(self.fout.tell())
+        total_bytes = sum(t.nbytes for t in self.tensors.values()) if progress else 0
+        written_bytes = 0
+        next_mark = 1 << 30
         for name, t in self.tensors.items():
             if t.tensor is None or t.tensor.nbytes != t.nbytes:
                 raise ValueError(f"tensor {name!r} has no data or the wrong size")
@@ -365,6 +368,12 @@ class GGUFWriter(GGUFValueAdders):
                 raise ValueError(f"tensor {name!r} wrote {self.fout.tell() - start} bytes, expected {t.nbytes}")
             self._pad(t.nbytes)
             t.tensor = None
+            if progress:
+                written_bytes += t.nbytes
+                if written_bytes >= next_mark or written_bytes == total_bytes:
+                    print(f"  writing model: {written_bytes / 1e9:.1f} / {total_bytes / 1e9:.1f} GB", flush=True)
+                    while next_mark <= written_bytes:
+                        next_mark += 1 << 30
         self.state = "weights"
 
     def flush(self) -> None:

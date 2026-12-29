@@ -42,15 +42,17 @@ class FatalGpuRestart(unittest.TestCase):
             self.note(svc)
         self.assertEqual(len(svc._fatal_gpu_times), 1)
 
-    def test_three_fatal_deaths_in_ten_minutes_stop_the_restarts_and_say_so(self):
+    def test_four_fatal_deaths_in_ten_minutes_stop_the_restarts_and_say_so(self):
         svc = self.make(1)
         self.note(svc)
         svc.engine.proc.pid = 2
         self.note(svc)
         svc.engine.proc.pid = 3
+        self.note(svc)
+        svc.engine.proc.pid = 4
         with self.assertRaises(S.EngineDied) as cm:
             self.note(svc)
-        self.assertIn("3 times in 10 minutes", str(cm.exception))
+        self.assertIn("4 times in 10 minutes", str(cm.exception))
         self.assertIn("not started again", str(cm.exception))
         with self.assertRaises(S.EngineDied):          # the same dead engine asked again: still refused
             self.note(svc)

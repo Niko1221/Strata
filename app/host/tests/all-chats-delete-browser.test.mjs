@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { createServer as createViteServer } from 'vite';
 import { chromium } from 'playwright-core';
 
-test('the All chats dialog deletes any chat it lists', {skip: !process.env.STRATA_TEST_CHROME && 'set STRATA_TEST_CHROME to run browser test'}, async t => {
+test('the chat search moves any chat it lists to the trash, and Restore brings it back', {skip: !process.env.STRATA_TEST_CHROME && 'set STRATA_TEST_CHROME to run browser test'}, async t => {
   const vite = await createViteServer({
     root: fileURLToPath(new URL('..', import.meta.url)),
     server: {middlewareMode: true, hmr: false, proxy: {}},
@@ -22,33 +22,34 @@ test('the All chats dialog deletes any chat it lists', {skip: !process.env.STRAT
   t.after(() => browser.close());
   const page = await browser.newPage({viewport: {width: 1400, height: 900}});
   page.setDefaultTimeout(7500);
-  await page.route('**/api/**', route => new URL(route.request().url()).pathname === '/api/workspaces'
-    ? route.fulfill({json: {id: 'root', name: 'Work', path: ''}}) : route.fulfill({status: 404, json: {}}));
-  await page.addInitScript(() => localStorage.setItem('strata.sessions.v1', JSON.stringify(Array.from({length: 25}, (_, i) => ({
-    id: `s${i}`, title: `Chat ${i}`, createdAt: '2026-12-01T00:00:00.000Z', updatedAt: new Date(Date.UTC(2026, 11, 25 - i)).toISOString(), messages: [], workspace: '', tokensIn: 0, tokensOut: 0,
-  })))));
+  const chats = Array.from({length: 25}, (_, i) => ({ id: `s${i}`, title: `Chat ${i}`, createdAt: '2026-12-01T00:00:00.000Z', updatedAt: new Date(Date.UTC(2026, 11, 25 - i)).toISOString(), messages: [], workspace: '', tokensIn: 0, tokensOut: 0 }));
+  const trashed = [];
+  await page.route('**/api/**', route => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === '/api/workspaces') return route.fulfill({json: {id: 'root', name: 'Work', path: ''}});
+    if (path !== '/api/chats/trash') return route.fulfill({status: 404, json: {}});
+    const {sessionId, restore} = route.request().postDataJSON(); trashed.push(sessionId + (restore ? ' back' : ' away'));
+    return route.fulfill({json: {rev: 1 + trashed.length, trashedAt: restore ? null : new Date().toISOString()}});
+  });
+  await page.addInitScript(rows => localStorage.setItem('strata.sessions.v1', JSON.stringify(rows)), chats);
   await page.goto(`http://127.0.0.1:${server.address().port}/tests/fixtures/all-chats.html`, {timeout: 60000});   // the first load compiles the app
 
   await page.getByRole('button', {name: 'View all chats'}).click();
-  const all = page.getByRole('dialog', {name: 'All chats'}), confirm = page.getByRole('dialog', {name: 'Delete this chat?'});
-  const remove = all.getByRole('button', {name: 'Delete Chat 24', exact: true});
-  assert.equal(await remove.count(), 1, 'an older chat has a delete button');
+  const all = page.getByRole('dialog', {name: 'Search chats'}), rows = all.locator('.recent-chat'), remove = all.getByRole('button', {name: 'Move to Trash', exact: true});
+  await all.getByText('25 chats', {exact: true}).waitFor();
   assert.equal(await page.locator('button button').count(), 0);
 
-  // Escape closes the question only, and the keyboard goes back to the row it came from.
-  await remove.press('Enter');
-  await confirm.getByRole('button', {name: 'Keep chat'}).waitFor();
-  await page.waitForFunction(() => document.activeElement?.closest('[role="dialog"]')?.textContent.includes('Delete this chat?'));
-  await page.keyboard.press('Escape');
-  await confirm.waitFor({state: 'detached'});
-  assert.equal(await remove.evaluate(el => el === document.activeElement), true);
-
-  // A real click, so it fails if the question were behind the list.
+  // An old chat, found by its name. The words stay in the box and the keyboard in it.
+  const box = all.locator('input[type=search]'); await box.fill('Chat 24'); await page.waitForFunction(() => document.querySelectorAll('.recent-chat').length === 1);
   await remove.click();
-  await confirm.getByRole('button', {name: 'Delete chat', exact: true}).click();
-  await remove.waitFor({state: 'detached'});
-  assert.equal(await all.locator('.recent-chat').count(), 24, 'only that chat is gone and the list stays open');
-  assert.equal(await page.locator('output').textContent(), 's0', 'the open chat was deleted, so the newest one is open');
+  await page.waitForFunction(() => !document.querySelector('.recent-chat'));
+  assert.deepEqual(trashed, ['s24 away']); assert.equal(await box.evaluate(el => el === document.activeElement), true);
+  await box.fill(''); await all.getByText('24 chats', {exact: true}).waitFor(); assert.ok(await rows.count() > 1);
+  assert.notEqual(await page.locator('output').textContent(), 's24', 'the open chat was the one');
+  await all.getByRole('button', {name: 'Trash', exact: true}).click(); await all.getByText('1 chat', {exact: true}).waitFor();
+  await all.getByRole('button', {name: 'Restore', exact: true}).click(); await all.getByText('Trash is empty').waitFor();
+  await all.getByRole('button', {name: 'All', exact: true}).click(); await all.getByText('25 chats', {exact: true}).waitFor();
+  assert.deepEqual(trashed, ['s24 away', 's24 back']);
   await page.keyboard.press('Escape');
   await all.waitFor({state: 'detached'});
 });

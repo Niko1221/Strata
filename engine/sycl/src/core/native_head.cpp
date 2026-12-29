@@ -23,7 +23,8 @@ NativeHead::~NativeHead() {
 }
 
 bool NativeHead::load(const std::vector<std::string> &shards, int64_t n_in,
-                      int64_t n_out, std::string &err, int peer_device) try {
+                      int64_t n_out, std::string &err, int peer_device,
+                      bool defer_packed) try {
     (void) peer_device;
     if (loaded()) { err = "native head is already loaded"; return false; }
     if (n_in <= 0 || n_out <= 0 || n_in > INT_MAX || n_out > INT_MAX || n_in % 256) {
@@ -52,37 +53,29 @@ bool NativeHead::load(const std::vector<std::string> &shards, int64_t n_in,
         }
         void* weights = nullptr;
         void* scratch = nullptr;
-        dpct::err0 status =
-            DPCT_CHECK_ERROR(weights = (void *)strata::malloc_device_guarded(
-                                 bytes, dpct::get_in_order_queue()));
-        if (status == 0)
-            status = DPCT_CHECK_ERROR(
-                scratch = (void *)strata::malloc_device_guarded(
-                    strata::kernels::native_q8_1_bytes((int)n_in, 1),
-                    dpct::get_in_order_queue()));
-        strata::platform::advise_willneed(gguf.tensor_data(*tensor), bytes);
-        if (status == 0)
-            status = DPCT_CHECK_ERROR(
-                dpct::get_in_order_queue()
-                    .memcpy(weights, gguf.tensor_data(*tensor), bytes)
-                    .wait());
-        /*
-        DPCT1000: Error handling if-stmt was detected but could not be
-        rewritten.
-        */
-        if (status != 0) {
+        std::string upload_err;
+        try {
+            weights = (void*) strata::malloc_device_guarded(bytes, dpct::get_in_order_queue(), "native head weights");
+            if (!weights) upload_err = "VRAM allocation returned null";
+            if (upload_err.empty()) {
+                scratch = (void*) strata::malloc_device_guarded(
+                    strata::kernels::native_q8_1_bytes((int) n_in, 1), dpct::get_in_order_queue(), "native head scratch");
+                if (!scratch) upload_err = "scratch VRAM allocation returned null";
+            }
+            if (upload_err.empty()) {
+                strata::platform::advise_willneed(gguf.tensor_data(*tensor), bytes);
+                dpct::get_in_order_queue().memcpy(weights, gguf.tensor_data(*tensor), bytes).wait();
+            }
+        } catch (const std::exception& ex) {
+            upload_err = ex.what();
+        }
+        if (!upload_err.empty()) {
             if (scratch) sycl::free(scratch, dpct::get_in_order_queue());
-            if (weights) sycl::free(weights, dpct::get_in_order_queue());
-            /*
-            DPCT1009: SYCL reports errors using exceptions and does not use
-            error codes. Please replace the "get_error_string_dummy(...)" with a
-            real error-handling function.
-            */
-            /*
-            DPCT1001: The statement could not be removed.
-            */
-            err = std::string("native head upload: ") +
-                  dpct::get_error_string_dummy(status);
+            if (weights) {
+                strata::device_alloc_unregister(weights);
+                sycl::free(weights, dpct::get_in_order_queue());
+            }
+            err = "native head upload (" + std::to_string(bytes >> 20) + " MiB): " + upload_err;
             return false;
         }
         weights_ = weights;
@@ -91,8 +84,14 @@ bool NativeHead::load(const std::vector<std::string> &shards, int64_t n_in,
         n_in_ = (int) n_in;
         n_out_ = (int) n_out;
         type_ = (int) tensor->type;
-        if (type_ == 14 && strata::kernels::native_q6_k_packed_enabled())   // STRATA_Q6_PACKED=1
-            strata::kernels::native_q6_k_pack(weights_, n_in_, n_out_, "output head");
+        deferred_q6_pack_ = false;
+        if (type_ == 14 && strata::kernels::native_q6_k_packed_enabled()) {   // STRATA_Q6_PACKED=1
+            if (defer_packed && host_ == nullptr) {
+                deferred_q6_pack_ = true;
+            } else {
+                strata::kernels::native_q6_k_pack(weights_, n_in_, n_out_, "output head");
+            }
+        }
         if (type_ == 14 && !strata::kernels::native_q6_k_packed_enabled() && strata::kernels::native_q6_k_planar_enabled())   // STRATA_Q6_PLANAR: stored as planes (same bytes)
             weights_ = strata::kernels::native_q6_k_planar_adopt(weights_, n_in_, n_out_, "output head");
         return true;
@@ -105,6 +104,15 @@ catch (sycl::exception const &exc) {
   std::cerr << exc.what() << "Exception caught at file:" << __FILE__
             << ", line:" << __LINE__ << std::endl;
   std::exit(1);
+}
+
+void NativeHead::materialize_packed_decode(bool all_experts_resident, uint64_t reserve_bytes) {
+    (void) reserve_bytes;
+    if (!deferred_q6_pack_) return;
+    deferred_q6_pack_ = false;
+    if (weights_ == nullptr || host_ != nullptr || type_ != 14 ||
+        !strata::kernels::native_q6_k_packed_enabled() || !all_experts_resident) return;
+    strata::kernels::native_q6_k_pack(weights_, n_in_, n_out_, "output head");
 }
 
 bool NativeHead::run(const float *mixed, float *logits, void *stream,
@@ -211,71 +219,72 @@ bool NativeEmbed::load(const std::vector<std::string> &shards, int64_t n_embd,
         size_t free_b = 0, total_b = 0;
         const bool want_vram = strata::core::kCompiledGeometry.n_embd != 2560 &&
             (dpct::get_current_device().get_memory_info(free_b, total_b), free_b > bytes_ + (4ULL << 30));
-        if (want_vram || DPCT_CHECK_ERROR(host_ = (void *)sycl::malloc_host(
-                                 bytes_, dpct::get_in_order_queue())) != 0) {
-            // Under WSL2 the driver's pinned/mapped host budget (~1 GiB) can be spent by the GPU contexts
-            // themselves (three cards). The table is only gathered from, so keep it in the current device's VRAM
-            // instead: it costs its size there and reads faster than over PCIe.
-            /*
-            DPCT1026: The call to cudaGetLastError was removed because this
-            functionality is redundant in SYCL.
-            */
-            host_ = nullptr;
-            void* d = nullptr;
-            if (DPCT_CHECK_ERROR(d = (void *)strata::malloc_device_guarded(
-                                     bytes_, dpct::get_in_order_queue())) !=
-                    0 ||
-                /*
-                DPCT1114: cudaMemcpy is migrated to asynchronization memcpy,
-                assuming in the original code the source host memory is pageable
-                memory. If the memory is not pageable, call wait() on event
-                return by memcpy API to ensure synchronization behavior.
-                */
-                DPCT_CHECK_ERROR(dpct::get_in_order_queue().memcpy(
-                    d, gguf.tensor_data(*t), bytes_).wait()) != 0) {
-                if (d) sycl::free(d, dpct::get_in_order_queue());
-                /*
-                DPCT1026: The call to cudaGetLastError was removed because
-                this functionality is redundant in SYCL.
-                */
-                err = "native embedding: cannot pin " +
-                      std::to_string(bytes_ >> 20) +
-                      " MiB, nor place it in VRAM";
-                return false;
-            }
-            std::fprintf(stderr, "strata: native embedding: %s (%llu MiB in VRAM)\n",
-                         want_vram ? "placed directly in VRAM" : "cannot pin, kept in VRAM instead",
-                         (unsigned long long) (bytes_ >> 20));
-            dev_ = d;
-        } else {
-            std::memcpy(host_, gguf.tensor_data(*t), bytes_);
-            void* d = nullptr;
-#if defined(STRATA_USE_HIP)
-            // #325: the Windows HIP stack can refuse the device alias of a mapped allocation (and, when it gives
-            // one, it is the host address itself - unified addressing; kernels read it correctly there, a
-            // device-to-device copy into it does not land: tests/hip/mapped_alias). The table is only gathered from,
-            // so without an alias it goes into VRAM like the unpinnable case above, instead of failing the start.
-            if (cudaHostGetDevicePointer(&d, host_, 0) != cudaSuccess || d == nullptr) {
-                cudaGetLastError();
-                d = nullptr;
-                if (cudaMalloc(&d, bytes_) != cudaSuccess ||
-                    cudaMemcpy(d, gguf.tensor_data(*t), bytes_, cudaMemcpyHostToDevice) != cudaSuccess) {
-                    if (d) cudaFree(d);
-                    cudaGetLastError();
-                    err = "native embedding: no device alias for the mapped table, and no VRAM to copy it into";
+        auto try_pin_host = [&](std::string& why) -> bool {
+            void* h = nullptr;
+            try {
+                h = (void*) sycl::malloc_host(bytes_, dpct::get_in_order_queue());
+                if (!h) {
+                    why = "sycl::malloc_host returned null";
                     return false;
                 }
-                cudaFreeHost(host_);   // the destructor frees dev_ when host_ is null
-                host_ = nullptr;
-                std::fprintf(stderr, "strata: native embedding: no device alias for the mapped table, kept in VRAM\n");
-            }
-#else
-            if (DPCT_CHECK_ERROR(d = (void *)host_) != 0) {
-                err = "native embedding: no device alias for the mapped table";
+            } catch (const std::exception& ex) {
+                why = ex.what();
                 return false;
             }
-#endif
+            std::memcpy(h, gguf.tensor_data(*t), bytes_);
+            host_ = h;
+            dev_ = h;
+            return true;
+        };
+        auto try_place_vram = [&](std::string& why) -> bool {
+            void* d = nullptr;
+            try {
+                d = (void*) strata::malloc_device_guarded(bytes_, dpct::get_in_order_queue(), "native embedding");
+                if (!d) {
+                    why = "VRAM allocation returned null";
+                    return false;
+                }
+            } catch (const std::exception& ex) {
+                why = std::string("VRAM allocation: ") + ex.what();
+                return false;
+            }
+            try {
+                dpct::get_in_order_queue().memcpy(d, gguf.tensor_data(*t), bytes_).wait();
+            } catch (const std::exception& ex) {
+                strata::device_alloc_unregister(d);
+                sycl::free(d, dpct::get_in_order_queue());
+                why = std::string("VRAM copy: ") + ex.what();
+                return false;
+            }
             dev_ = d;
+            return true;
+        };
+        // #11614 (Q4-13): record only the placement paths actually attempted and include the SYCL/L0 runtime error.
+        if (want_vram) {
+            std::string vram_err, host_err;
+            if (try_place_vram(vram_err)) {
+                std::fprintf(stderr, "strata: native embedding: placed directly in VRAM (%llu MiB in VRAM)\n",
+                             (unsigned long long) (bytes_ >> 20));
+            } else if (try_pin_host(host_err)) {
+                std::fprintf(stderr, "strata: native embedding: VRAM placement failed (%s), kept in pinned host memory (%llu MiB)\n",
+                             vram_err.c_str(), (unsigned long long) (bytes_ >> 20));
+            } else {
+                err = "native embedding: failed to place " + std::to_string(bytes_ >> 20) +
+                      " MiB in VRAM (" + vram_err + "); pinned host fallback also failed (" + host_err + ")";
+                return false;
+            }
+        } else {
+            std::string host_err, vram_err;
+            if (try_pin_host(host_err)) {
+                // placed in pinned host memory; dev_ == host_ on SYCL unified host USM
+            } else if (try_place_vram(vram_err)) {
+                std::fprintf(stderr, "strata: native embedding: cannot pin (%s), kept in VRAM instead (%llu MiB in VRAM)\n",
+                             host_err.c_str(), (unsigned long long) (bytes_ >> 20));
+            } else {
+                err = "native embedding: failed to pin " + std::to_string(bytes_ >> 20) +
+                      " MiB in host memory (" + host_err + "); VRAM fallback also failed (" + vram_err + ")";
+                return false;
+            }
         }
         type_ = (int) t->type;
         n_embd_ = n_embd;

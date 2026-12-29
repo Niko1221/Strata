@@ -14,7 +14,12 @@
 namespace {
 namespace i8 = strata::prefill::i8;
 constexpr int dim = 2048, hidden = 512, experts = 256, top = 8;
-constexpr int q4k = 12, iq4xs = 23;
+constexpr int q2k = 10, q3k = 11, q4k = 12, iq4xs = 23, q2_0 = 42;
+
+int type_block_vals(int t) { return t == q2_0 ? 64 : 256; }
+int type_block_bytes(int t) {
+    return t == q2k ? 84 : t == q3k ? 110 : t == q4k ? 144 : t == iq4xs ? 136 : 18;
+}
 
 struct Buffers {
     sycl::queue& queue;
@@ -38,8 +43,9 @@ struct Buffers {
 
 bool compare(sycl::queue& q, int tokens, int gate, int down) {
     const int rows = tokens * top;
-    const int up = dim * hidden / 256 * (gate == q4k ? 144 : 136);
-    const int stride = 2 * up + dim * hidden / 256 * (down == q4k ? 144 : 136);
+    const int up = (dim / type_block_vals(gate)) * type_block_bytes(gate) * hidden;
+    const int dn_bytes = (hidden / type_block_vals(down)) * type_block_bytes(down) * dim;
+    const int stride = 2 * up + dn_bytes;
     Buffers mem{q, {}};
     std::minstd_rand random(193 + tokens * 3 + gate + down);
     constexpr int blobs = 7;
@@ -47,13 +53,17 @@ bool compare(sycl::queue& q, int tokens, int gate, int down) {
     for (auto& v : bytes) v = uint8_t(random());
     for (int b = 0; b < blobs; ++b) {
         for (int m = 0; m < 3; ++m) {
-            const bool k = (m == 2 ? down : gate) == q4k;
+            const int t = (m == 2 ? down : gate);
+            const int bb = type_block_bytes(t), bv = type_block_vals(t);
+            const int nblks = (dim * hidden) / bv;
             auto* base = bytes.data() + b * stride + m * up;
-            for (int i = 0; i < dim * hidden / 256; ++i) {
-                auto* block = base + i * (k ? 144 : 136);
-                const uint16_t d = sycl::bit_cast<uint16_t>(sycl::half((k ? 0.00008f : 0.00002f) * (1 + random() % 3)));
-                std::memcpy(block, &d, sizeof(d));
-                if (k) std::memcpy(block + 2, &d, sizeof(d));
+            for (int i = 0; i < nblks; ++i) {
+                auto* block = base + i * bb;
+                const uint16_t d = sycl::bit_cast<uint16_t>(sycl::half((t == q4k || t == q2k ? 0.00008f : 0.00002f) * (1 + random() % 3)));
+                if (t == q2k) { std::memcpy(block + 80, &d, 2); std::memcpy(block + 82, &d, 2); }
+                else if (t == q3k) { std::memcpy(block + 108, &d, 2); }
+                else if (t == q4k) { std::memcpy(block, &d, 2); std::memcpy(block + 2, &d, 2); }
+                else { std::memcpy(block, &d, 2); }
             }
         }
     }
@@ -88,8 +98,12 @@ bool compare(sycl::queue& q, int tokens, int gate, int down) {
         float check;
         q.memcpy(&check, gu, sizeof(check));
         q.memcpy(result.data(), output, result.size() * sizeof(float)).wait_and_throw();
-        // The fused path must skip writing the FP32 gate/up scratch.
-        return (check == -23456.f) == (fuse && rows / experts > 32);
+        // The fused path (IQ4_XS, Q4_K, Q2_0 at MT=8) must skip writing the FP32 gate/up scratch;
+        // Q2_K and Q3_K intentionally stay on the 0-spill MT<=4 non-fused path.
+        const bool expect_fused = fuse && rows / experts > 32 &&
+            (gate == iq4xs || gate == q4k || gate == q2_0) &&
+            (down == iq4xs || down == q4k || down == q2_0);
+        return (check == -23456.f) == expect_fused;
     };
     if (!run(false, expected)) return false;
     // Invalidate the internal hidden workspace before testing the fused path.
@@ -118,8 +132,8 @@ int main() {
         return 77;
     }
     if (!compare(q, 1024, iq4xs, iq4xs)) return 1;
-    for (int gate : {iq4xs, q4k})
-        for (int down : {iq4xs, q4k})
+    for (int gate : {iq4xs, q4k, q3k, q2k, q2_0})
+        for (int down : {iq4xs, q4k, q3k, q2k, q2_0})
             if (!compare(q, 1056, gate, down) || !compare(q, 4095, gate, down)) return 1;
     return 0;
 }
