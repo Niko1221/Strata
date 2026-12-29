@@ -108,9 +108,11 @@ def _read_args(raw: str, cut: bool, extra_brace: int | None = None) -> str | Non
         try:
             json.loads(fixed)
         except (ValueError, RecursionError):
-            return None
-        LOGGER.warning("NemoChonk: removed an extra brace between array objects in the arguments of a tool call")
-        return fixed
+            # A missing ] between nested objects can look like a stray }. Try the original input below.
+            pass
+        else:
+            LOGGER.warning("NemoChonk: removed an extra brace between array objects in the arguments of a tool call")
+            return fixed
     raw = fixed = raw.strip()
     while True:
         try:
@@ -158,7 +160,7 @@ def _incomplete_escape_tail(s: str) -> int:
 class NemochonkDialect:
     """Stateful: one per reply."""
 
-    def __init__(self, *, max_args_chars: int = MAX_ARGS_CHARS, stream_args: bool = False):
+    def __init__(self, *, max_args_chars: int = MAX_ARGS_CHARS, stream_args: bool = False, parse_tools: bool = True):
         self.state = "text"          # text | think | name | args | args_object | array
         self.buf = ""
         self.name = ""
@@ -166,6 +168,7 @@ class NemochonkDialect:
         self._cut = False            # the reply was cut off (max_tokens, cancel): the model did not end it
         self.max_args_chars = max_args_chars
         self.stream_args = stream_args
+        self.parse_tools = parse_tools
         self._call_text = ""         # what the open call has consumed so far, as written (returned as text when it turns out to be no call)
         self._s_raw = ""             # JSON object buffer
         self._s_open: list[str] = []  # the brackets still open
@@ -218,7 +221,8 @@ class NemochonkDialect:
     def _step(self, out: list, final: bool) -> bool:
         s = self.state
         if s == "text":
-            i, tag = _earliest(self.buf, (THINK, CALLS))
+            search_tags = (THINK, CALLS) if self.parse_tools else (THINK,)
+            i, tag = _earliest(self.buf, search_tags)
             if tag is None:
                 stray = self.buf.find(THINK_END)
                 if stray >= 0:                                       # a stray [/THINK] outside a thinking block: dropped
@@ -226,7 +230,8 @@ class NemochonkDialect:
                         out.append(("content", self.buf[:stray]))
                     self.buf = self.buf[stray + len(THINK_END):]
                     return True
-                return self._hold_or_pass((THINK, CALLS, THINK_END), "content", out, final)
+                hold_tags = (THINK, CALLS, THINK_END) if self.parse_tools else (THINK, THINK_END)
+                return self._hold_or_pass(hold_tags, "content", out, final)
             stray = self.buf.find(THINK_END)
             if 0 <= stray < i:
                 out.append(("content", self.buf[:stray]))

@@ -138,6 +138,12 @@ class DialectTest(unittest.TestCase):
             for calls, text in self.each_way(todo + after):
                 self.assertEqual((calls, text.strip()), ([fixed, *more], ""), after)
 
+    def test_a_missing_inner_array_close_is_not_an_extra_brace(self):
+        raw = '{"phases":[{"items":[{"x":1}},{"items":[]}]}'
+        fixed = whole("todo", '{"phases":[{"items":[{"x":1}]},{"items":[]}]}')
+        for calls, text in self.each_way("[TOOL_CALLS]todo[ARGS]" + raw):
+            self.assertEqual((calls, text), ([fixed], ""))
+
     def test_one_extra_brace_between_objects_in_an_array_is_removed(self):
         raw = '{"tasks":[{"note":"}},{ \\u263a"}} \n , {"subject":"b"}]}'
         fixed = whole("todo", raw.replace('"}} \n', '"} \n'))
@@ -283,8 +289,9 @@ class TemplateTest(unittest.TestCase):
         frontend.use_family(None)
 
     def test_caps(self):
+        # #11656: nemochonk-chat_template.jinja always renders [THINK] and ignores preserve_thinking=False.
         self.assertEqual(self.t.caps, {"supports_tools": True, "supports_tool_calls": True, "supports_system_role": True, "supports_parallel_tool_calls": True,
-                                       "supports_preserve_reasoning": True})
+                                       "supports_preserve_reasoning": False})
 
     def test_effort_levels_and_the_default(self):
         msgs = [{"role": "user", "content": "hi"}]

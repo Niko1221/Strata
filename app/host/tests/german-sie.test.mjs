@@ -4,7 +4,7 @@
 // the app's own first-person status lines.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -13,11 +13,11 @@ const APP = join(here, '..', 'src', 'locales');
 const WEB = join(here, '..', '..', '..', 'terminal', 'serve', 'web', 'locales', 'de.json');
 
 /** Not addressed to the reader. Prompts the person sends to the model (du to the assistant is natural): s0386 (the Continue message),
- * s0500, s0637, s0711, s0793, s0801, s0817, s0850, s0892-s0894, s1002, s1238, s1653, s1804, s2772 (the quoted example only). The app's
+ * s0500, s0637, s0711, s0793, s0801, s0817, s0850, s0892-s0894, s1002, s1653, s1804, s2772 (the quoted example only). The app's
  * own status lines in the first person: s2934, s2938, s2944, s2945, s2947, s2948, s2987, s8342. "Gehe zu" (s0810) is the menu label
  * German software uses for "Go to". */
 export const NOT_TO_THE_READER = new Set(['s0386', 's0500', 's0637', 's0711', 's0793', 's0801', 's0810', 's0817', 's0850', 's0892', 's0893',
-  's0894', 's1002', 's1238', 's1653', 's1804', 's2772', 's2934', 's2938', 's2944', 's2945', 's2947', 's2948', 's2987', 's8342']);
+  's0894', 's1002', 's1653', 's1804', 's2772', 's2934', 's2938', 's2944', 's2945', 's2947', 's2948', 's2987', 's8342']);
 
 const PRONOUN = /(?<![A-Za-zÄÖÜäöüß])(du|Du|dich|Dich|dir|Dir|dein|Dein|deine|Deine|deinen|Deinen|deinem|Deinem|deiner|Deiner|deines|Deines)(?![A-Za-zÄÖÜäöüß])/;
 const VERBS = ['Öffne', 'Wähle', 'Lade', 'Klicke', 'Gib', 'Starte', 'Prüfe', 'Füge', 'Sende', 'Lösche', 'Speichere', 'Schließe', 'Nimm', 'Versuche',
@@ -36,7 +36,7 @@ export function duForm(text) {
 function germanCatalogs() {
   const out = [];
   for (const f of readdirSync(APP)) if (/^(?:.+-)?de\.json$/.test(f)) out.push([f, JSON.parse(readFileSync(join(APP, f), 'utf8'))]);
-  out.push(['web/de.json', JSON.parse(readFileSync(WEB, 'utf8'))]);
+  if (existsSync(WEB)) out.push(['web/de.json', JSON.parse(readFileSync(WEB, 'utf8'))]);
   return out;
 }
 

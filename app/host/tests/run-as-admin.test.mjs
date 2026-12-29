@@ -105,7 +105,7 @@ test('No at the Windows prompt adds one line to the reply, in the person\'s lang
   };
   const out = run(`${REFUSED} Do not try again unless the person asks for it.`);
   const line = out.find(f => f.type === 'delta');
-  assert.deepEqual({ own: line.own, key: line.key, text: line.text }, { own: true, key: 'Administrator rights were refused at the Windows prompt.', text: '\n\nAdministrator rights were refused at the Windows prompt.' });
+  assert.deepEqual({ own: line.own, key: line.key, text: line.text }, { own: true, key: 'Administrator rights were refused at the Windows prompt.', text: '\n\nAdministrator rights were refused at the Windows prompt.\n\n' });
   assert.equal(run('Ran as administrator, but the command reported errors (exit code 1).').some(f => f.type === 'delta'), false);
   const en = JSON.parse(readFileSync(new URL('../src/locales/en.json', import.meta.url), 'utf8'));
   assert.ok(Object.values(en).includes(line.key), 'the line has a catalog key, so it is translated');

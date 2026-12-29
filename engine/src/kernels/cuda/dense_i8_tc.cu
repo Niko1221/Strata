@@ -7528,7 +7528,7 @@ bool dense_i8_tc_q8_multi_mmvq(
         const char* e = std::getenv("STRATA_DENSE_I8_TC_MIN_T");
         return (e != nullptr && e[0] != '\0') ? std::max(1, std::atoi(e)) : 9;
     }();
-    const int lo_t = strata::core::kqp_cuda_active() ? 9 : 17;
+    constexpr int lo_t = 17;
     if (T < lo_t || T > 64 || T < min_t || n_in <= 0 || (n_in % 256) != 0 || x_q8_1 == nullptr) return false;
     if (w0 == nullptr || y0 == nullptr || n_out0 <= 0 || w1 == nullptr || y1 == nullptr || n_out1 <= 0) return false;
     const bool has2 = (w2 != nullptr);

@@ -433,6 +433,37 @@ def convert_qwen4_selector(data_dir: str | Path, *, progress: Progress | None = 
         return None
 
 
+def _drafter_file_urls(base_url: str | None, default_hf_base: str, name: str) -> list[str]:
+    """Candidate URLs for one pinned DFlash2 source file: explicit `base_url` as-is; otherwise defer to download_source mirror ordering."""
+    if base_url is not None:
+        return [base_url + name]
+    canonical = default_hf_base + name
+    try:
+        from tools import download_source as _ds
+        return _ds.picture_urls([canonical])
+    except Exception:                                    # noqa: BLE001
+        return [canonical]
+
+
+def _download_drafter_file(urls: list[str], partial: Path, *, size: int, sha: str, cancel, progress) -> None:
+    """Download one pinned DFlash2 file from the first mirror in `urls` that succeeds and passes SHA-256 verification."""
+    last_exc: Exception | None = None
+    for url in urls:
+        try:
+            transfer.download(url, partial, size=size, sha256=sha, cancel=cancel, what="the DFlash2 drafter", progress=progress)
+            return
+        except transfer.Cancelled:
+            raise
+        except (transfer.Unreachable, transfer.ChecksumMismatch, transfer.TransferError) as exc:
+            last_exc = exc
+    if isinstance(last_exc, transfer.Unreachable):
+        raise DraftingError(str(last_exc)) from None
+    if isinstance(last_exc, transfer.ChecksumMismatch):
+        raise DraftingError("The downloaded DFlash2 file did not pass the safety check, so it was deleted. Try again; if it keeps "
+                            "happening, use MTP for now.") from None
+    raise DraftingError(f"The DFlash2 download did not finish: {last_exc}. Try again; it continues where it stopped.") from None
+
+
 def ensure_qwen4(data_dir: str | Path, *, progress: Progress | None = None, cancel: threading.Event | None = None,
                  base_url: str | None = None, files=None, engine: str | os.PathLike[str] | None = None,
                  vram_mib: float | None = None, backend: str | None = None, archs=None) -> Path:
@@ -452,10 +483,13 @@ def ensure_qwen4(data_dir: str | Path, *, progress: Progress | None = None, canc
     spec = tuple(files if files is not None else drafting.QWEN4_FILES)
     snaps = _hub_snapshots(drafting.QWEN4_REPO, drafting.QWEN4_REVISION) if files is None else []
     have = _present([src, *snaps], spec)
-    if len(have) < len(spec) and not online(base_url or drafting.qwen4_base_url()):
-        offline = OfflineError("There is no internet connection, so the DFlash2 drafter can't be downloaded now.")
-        offline.files_note = offline_files_note(data_dir, engine_reads_q4=wants_selq4, qwen4=True)
-        raise offline
+    hf_base = drafting.qwen4_base_url()
+    if len(have) < len(spec):
+        probe_urls = [base_url] if base_url is not None else _drafter_file_urls(None, hf_base, spec[0][0])
+        if not any(online(u) for u in probe_urls):
+            offline = OfflineError("There is no internet connection, so the DFlash2 drafter can't be downloaded now.")
+            offline.files_note = offline_files_note(data_dir, engine_reads_q4=wants_selq4, qwen4=True)
+            raise offline
     src.mkdir(parents=True, exist_ok=True)
     total = sum(size for _n, size, _h in spec)
     done_before = 0
@@ -463,16 +497,10 @@ def ensure_qwen4(data_dir: str | Path, *, progress: Progress | None = None, canc
         if name not in have:
             base = done_before
             partial = src / (name + ".part")
-            try:
-                transfer.download((base_url or drafting.qwen4_base_url()) + name, partial, size=size, sha256=sha, cancel=cancel, what="the DFlash2 drafter",
-                                  progress=lambda d, _s, base=base: report("Downloading the DFlash2 drafter…", base + d, total))
-            except transfer.Unreachable as exc:
-                raise DraftingError(str(exc)) from None
-            except transfer.ChecksumMismatch:
-                raise DraftingError("The downloaded DFlash2 file did not pass the safety check, so it was deleted. Try again; if it keeps "
-                                    "happening, use MTP for now.") from None
-            except transfer.TransferError as exc:
-                raise DraftingError(f"The DFlash2 download did not finish: {exc}. Try again; it continues where it stopped.") from None
+            _download_drafter_file(
+                _drafter_file_urls(base_url, hf_base, name), partial, size=size, sha=sha, cancel=cancel,
+                progress=lambda d, _s, base=base: report("Downloading the DFlash2 drafter…", base + d, total),
+            )
             os.replace(partial, src / name)
             have[name] = src / name
         done_before += size
@@ -558,10 +586,13 @@ def ensure(data_dir: str | Path, *, progress: Progress | None = None, cancel: th
     src = folder / "src"
     spec = tuple(files if files is not None else drafting.FILES)
     have = _present([src, *(_hub_snapshots() if files is None else [])], spec)       # already here and checked: used where it is, never fetched again
-    if len(have) < len(spec) and not online(base_url or drafting.base_url()):
-        offline = OfflineError("There is no internet connection, so the DFlash2 drafter can't be downloaded now.")
-        offline.files_note = offline_files_note(data_dir)
-        raise offline
+    hf_base = drafting.base_url()
+    if len(have) < len(spec):
+        probe_urls = [base_url] if base_url is not None else _drafter_file_urls(None, hf_base, spec[0][0])
+        if not any(online(u) for u in probe_urls):
+            offline = OfflineError("There is no internet connection, so the DFlash2 drafter can't be downloaded now.")
+            offline.files_note = offline_files_note(data_dir)
+            raise offline
     src.mkdir(parents=True, exist_ok=True)
     total = sum(size for _n, size, _h in spec)
     done_before = 0
@@ -569,16 +600,10 @@ def ensure(data_dir: str | Path, *, progress: Progress | None = None, cancel: th
         if name not in have:
             base = done_before
             partial = src / (name + ".part")
-            try:
-                transfer.download((base_url or drafting.base_url()) + name, partial, size=size, sha256=sha, cancel=cancel, what="the DFlash2 drafter",
-                                  progress=lambda d, _s, base=base: report("Downloading the DFlash2 drafter…", base + d, total))
-            except transfer.Unreachable as exc:
-                raise DraftingError(str(exc)) from None  # the network rule's sentence: the host, what to check, what still works
-            except transfer.ChecksumMismatch:
-                raise DraftingError("The downloaded DFlash2 file did not pass the safety check, so it was deleted. Try again; if it keeps "
-                                    "happening, use MTP for now.") from None
-            except transfer.TransferError as exc:
-                raise DraftingError(f"The DFlash2 download did not finish: {exc}. Try again; it continues where it stopped.") from None
+            _download_drafter_file(
+                _drafter_file_urls(base_url, hf_base, name), partial, size=size, sha=sha, cancel=cancel,
+                progress=lambda d, _s, base=base: report("Downloading the DFlash2 drafter…", base + d, total),
+            )
             os.replace(partial, src / name)
             have[name] = src / name
         done_before += size

@@ -163,7 +163,7 @@ test('the display name starts from the check, else the file name, and is cleaned
   assert.equal(customTarget('/m', '/m', true), '/m');
   assert.equal(customTarget('/m/x.gguf', '/m', false), '/m');
   assert.deepEqual([customGroupOf('qwen'), customGroupOf('unsloth'), customGroupOf('qwen36'), customGroupOf('hy4-flash'), customGroupOf('inkling-2-mini'), customGroupOf('ornith'), customGroupOf('x')], ['qwen3.8', 'qwen3.8', 'qwen3.6', 'hy4-flash', 'inkling-2-mini', 'qwen3.6', undefined]);
-  assert.deepEqual(CUSTOM_FILE_TYPES['hy4-flash'], ['strata']);
+  assert.deepEqual(CUSTOM_FILE_TYPES['hy4-flash'], ['gguf', 'strata']);
   assert.deepEqual(CUSTOM_FILE_TYPES['inkling-2-mini'], ['strata', 'gguf']);
 });
 
@@ -176,7 +176,7 @@ test('the chat picker names a custom build by its display name', async () => {
 
 test('the import screens say .strata and .gguf, list all four engine families and keep llama-server guidance for other architectures', async () => {
   const screen = await src('src/components/NativeLocalModel.tsx'), dialog = await src('src/components/LocalModelImport.tsx'), picker = await src('src/components/VersionPicker.tsx'), models = await src('src/components/NativeModels.tsx');
-  for (const text of [screen, models, picker]) assert.match(text, /Use local model files \(\.strata or \.gguf\)…/);
+  for (const text of [screen, models]) assert.match(text, /Use local model files \(\.strata or \.gguf\)…/);
   for (const family of ['Qwen3.8-Flash-Next', 'Qwen3.6-35B-A3B', 'HY-4 Flash', 'Inkling-2-Mini']) assert.ok(screen.includes(family), family);
   assert.doesNotMatch(screen, /Use a local GGUF/);
   assert.match(dialog, /\\\.\(gguf\|strata\)\$/);

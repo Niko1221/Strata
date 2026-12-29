@@ -1,5 +1,8 @@
 #pragma once
 #include "strata/hy4flash_gguf/vision.hpp"
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+#include "strata/hy4flash_gguf/indexer_hmma_legacy.hpp"
+#endif
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -42,6 +45,12 @@ struct IndexerCache {
     std::vector<void*> verify_vg;
     int verify_capacity = 0, verify_base = -1, verify_tokens = 0;
     std::vector<int32_t> ids;   ///< layer index by block id, -1 when the block has no indexer
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+    /// Phase B (46-6): Volta (sm_70) & Turing (sm_75) bounding-envelope + L2 norm cache per sparse layer.
+    std::vector<void*> legacy_env_buf;
+    std::vector<own::IndexerEnvelopeLegacy> legacy_env;
+    bool legacy_hmma_enabled = false;
+#endif
 
     ~IndexerCache();
     IndexerCache() = default;
@@ -89,8 +98,19 @@ void indexer_select(IndexerCache& c, int layer, const IndexerWeights& w, const I
 bool indexer_restore_window(IndexerCache& c, const std::vector<void*>& windows, int win_start, int end_pos,
                             int new_len, std::string& err);
 
+/// C5: Single-kernel async batched restore of all sparse layers' carry + device counters (zero device_sync!).
+bool indexer_restore_window_async(IndexerCache& c, const std::vector<void*>& windows, int win_start, int end_pos,
+                                  int new_len, void* stream, std::string& err);
+
 /// Zero the device pair and the host mirror unconditionally. Unlike `indexer_cache_rewind(0)`, never
 /// returns early because the host already says 0.
 bool indexer_force_reset(IndexerCache& c, std::string& err);
+
+struct IndexerStats {
+    uint64_t fast_select_hits = 0;
+    uint64_t tc_score_hits = 0;
+    uint64_t fast_pool1_hits = 0;
+};
+IndexerStats indexer_stats();
 
 }  // namespace strata::hy4_flash
