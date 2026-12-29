@@ -2079,14 +2079,18 @@ inline void launch_w2_one(const ExpDesc* tab, const int* ids, const int* pl, int
 
 template <int CODE>
 inline void launch_w1_dedup_one(const ExpDesc* tab, int np, const __nv_bfloat16* z, int K10, float cs, float* hbuf, cudaStream_t st) {
+    hipdedup::VerifyScratch* vs = hipdedup::current_scratch();
+    if (!vs) return;
     k_expert_iq_w1_dedup_hip<CODE><<<dim3(4096 / 128, np), 256, 0, st>>>(
-        tab, hipdedup::g_vs.it_exp, hipdedup::g_vs.it_cnt, hipdedup::g_vs.it_p, hipdedup::g_vs.n_it, z, K10, cs, hbuf);
+        tab, vs->it_exp, vs->it_cnt, vs->it_p, vs->n_it, z, K10, cs, hbuf);
 }
 
 template <int CODE>
 inline void launch_w2_dedup_one(const ExpDesc* tab, int np, const float* hbuf, float* y, cudaStream_t st) {
+    hipdedup::VerifyScratch* vs = hipdedup::current_scratch();
+    if (!vs) return;
     k_expert_iq_w2_dedup_hip<CODE><<<dim3(768 / 16, np), 256, 0, st>>>(
-        tab, hipdedup::g_vs.it_exp, hipdedup::g_vs.it_cnt, hipdedup::g_vs.it_p, hipdedup::g_vs.n_it, hbuf, y);
+        tab, vs->it_exp, vs->it_cnt, vs->it_p, vs->n_it, hbuf, y);
 }
 
 template <int CODE>
@@ -2306,9 +2310,10 @@ inline bool try_launch_expert_pairs_iq_hip(
     // Default ON on RDNA2 (gen == 10), OFF on RDNA3/3.5/4 (override via NCX_HIP_IQ_DEDUP=0|1).
     static const int dedup_env = std::getenv("NCX_HIP_IQ_DEDUP") ? std::atoi(std::getenv("NCX_HIP_IQ_DEDUP")) : -1;
     const bool use_dedup = (dedup_env >= 0) ? (dedup_env != 0) : (hip_grouped_arch_gen() == 10);
-    if (use_dedup && cur_T >= 2 && cur_T <= 8 && np >= 2 && np <= hipdedup::MAX_VP && hipdedup::ensure_scratch()) {
+    hipdedup::VerifyScratch* vs = hipdedup::ensure_scratch();
+    if (use_dedup && cur_T >= 2 && cur_T <= 8 && np >= 2 && np <= hipdedup::MAX_VP && vs) {
         hipdedup::k_group_verify_hip<<<1, 128, 0, st>>>(
-            d_ids, d_pairs, np, hipdedup::g_vs.it_exp, hipdedup::g_vs.it_cnt, hipdedup::g_vs.it_p, hipdedup::g_vs.n_it);
+            d_ids, d_pairs, np, vs->it_exp, vs->it_cnt, vs->it_p, vs->n_it);
         if (mode != 2) {
             NCX_HIPIQ_SWITCH_ALL(c1, launch_w1_dedup_one, tab, np, sc.z, K10, clamp_scale, sc.h, st);
         }

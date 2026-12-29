@@ -18656,14 +18656,24 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
     cfg["sampling"] = {k: nemochonk_family.SAMPLING_DEFAULTS[k] for k in ("temperature", "top_p", "min_p")}
     if isinstance(getattr(a, "_roles", None), dict):
         from strata_control import gpu_roles as GR
-        rcards = getattr(a, "_roles_cards", None) or [gpu]
-        cfg.update(GR.mirror(GR.parse_saved(a._roles) or a._roles, rcards))
+        # A command-line --gpu-roles has no _roles_cards.  Keep every AMD card so the named Off cards survive the mirror too;
+        # cards only contains the cards that are on, and [gpu] would collapse an explicit two-card choice to its Main card.
+        rcards = getattr(a, "_roles_cards", None) or (amd if hip and isinstance(amd, list) else cards or [gpu])
+        roles = GR.parse_saved(a._roles) or a._roles
+        if not getattr(a, "_roles_cards", None) and hip and isinstance(amd, list):
+            roles = {int(c["index"]): roles.get(int(c["index"]), "off") for c in rcards}
+        cfg.update(GR.mirror(roles, rcards))
         cfg["gpus_asked"] = True
     elif "--peer-device" in args and len(cards) >= 2:
         pi = args.index("--peer-device") + 1
-        peer_idx = int(args[pi])
-        lead_idx = next((int(c["index"]) for c in cards if int(c["index"]) != peer_idx), int(gpu.get("index", 0)))
-        cfg["gpu"] = [lead_idx, peer_idx]
+        if backend in ("hip", "rocm") and "--peer-pool" in args:
+            # HIP's --peer-device 1 is a logical ordinal in HIP_VISIBLE_DEVICES, not physical GPU 1.  Keep the
+            # planner's physical order: --gpus 1,3 and --gpus 3,1 must not both be saved as [3, 1].
+            cfg["gpu"] = [int(c["index"]) for c in cards]
+        else:
+            peer_idx = int(args[pi])
+            lead_idx = next((int(c["index"]) for c in cards if int(c["index"]) != peer_idx), int(gpu.get("index", 0)))
+            cfg["gpu"] = [lead_idx, peer_idx]
         cfg["gpus_asked"] = True
         # #10732: serve exposes only cfg["gpu"] with lead first; ncx interprets --peer-device as a visible CUDA ordinal (1),
         # even for non-contiguous physical indices like [0, 2].

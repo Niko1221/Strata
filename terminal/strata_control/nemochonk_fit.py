@@ -172,7 +172,7 @@ def asymmetric_pair(gpus: list[dict]) -> dict | None:
 #: ncx plans the tiers, the KV and the experts by itself and ignores unknown flags silently, so NOTHING else is written (no --tier / --kv / --promote / --elastic / --gpus / --mtp* / --mmproj);
 #: `--prefix-cache 1` is its default and is left out.  The PR #10138 engine (ENGINE_FLAGS above) loads community GGUF / safetensors models; a pack never gets its flags.
 PACK_ENGINE_FLAGS = {"model": "--model", "ctx": "--ctx", "vision": "--vision", "vision_mode": "--vision-mode", "dmtp5": "--dmtp5", "peer_device": "--peer-device", "peer_auto": "--peer-auto",
-                     "vram_gib": "--vram-gib", "vram_gib1": "--vram-gib1", "ram_gib": "--ram-gib", "cpu_experts": "--cpu-experts", "prefix_cache": "--prefix-cache",
+                     "peer_pool": "--peer-pool", "vram_gib": "--vram-gib", "vram_gib1": "--vram-gib1", "ram_gib": "--ram-gib", "cpu_experts": "--cpu-experts", "prefix_cache": "--prefix-cache",
                      "kv_resident": "--kv-resident", "kv_grow": "--kv-grow", "no_kv_grow": "--no-kv-grow"}
 #: both sets, keyed by the kind of model file the start is for
 ENGINE_FLAGS_BY_KIND = {"gguf": ENGINE_FLAGS, "pack": PACK_ENGINE_FLAGS}
@@ -208,7 +208,7 @@ def engine_flags(model_path=None, kind: str | None = None) -> dict:
     return ENGINE_FLAGS_BY_KIND[k]
 
 
-def pack_args(ctx: int, *, vision_path=None, vision_device: str | None = None, dmtp5_path=None, peer_device=None, vram_gib=None, vram_gib1=None, ram_gib=None, cpu_experts=None,
+def pack_args(ctx: int, *, vision_path=None, vision_device: str | None = None, dmtp5_path=None, peer_device=None, peer_pool: bool = False, vram_gib=None, vram_gib1=None, ram_gib=None, cpu_experts=None,
               kv_resident: int | None = None, kv_grow: bool | None = None) -> list[str]:
     """The arguments of a pack start (PACK_ENGINE_FLAGS), in this order; each optional one only when it is given."""
     f = PACK_ENGINE_FLAGS
@@ -221,6 +221,8 @@ def pack_args(ctx: int, *, vision_path=None, vision_device: str | None = None, d
         a += [f["dmtp5"], str(dmtp5_path)]
     if peer_device is not None:
         a += [f["peer_device"], str(int(peer_device))]
+    if peer_pool:
+        a += [f["peer_pool"]]
     if vram_gib:
         a += [f["vram_gib"], f"{float(vram_gib):g}"]
     if vram_gib1:
@@ -702,7 +704,7 @@ def launch_plan(build: str, gpus: list[dict], ram_gib: float, *, backend: str = 
                 kv_resident: int | None = None, kv_grow: bool | None = None) -> dict:
     """The whole plan of a start: our placement words and numbers (`plan`) with the engine arguments of a pack start (`pack_args`: ncx's flags, PACK_ENGINE_FLAGS).  `gpus`: dicts with index,
     vram_gb, compute_cap ... (empty for a unified-memory PC or no card).  The DMTP5 / Vision paths are written only when they are given (a file that is not there is no flag).
-    Keys of `plan`, plus args, mode (single_gpu | peer_direct | split_pipeline), note, ram_needed_gb, ram_ok."""
+    Keys of `plan`, plus args, mode (single_gpu | peer_direct | split_pipeline | peer_pool), note, ram_needed_gb, ram_ok."""
     if backend == "metal":                               # a Mac: `--ctx N [--spec-pack DMTP5]` (METAL_ENGINE_FLAGS); no pictures, one pool; drafting on by default when the shard is there
         want = dmtp5_wanted_metal(dmtp5)
         p = plan(build, [], ram_gib, ctx=ctx, vision=False, dmtp5="on" if want else "off", kv=kv, tier=tier, unified=True, mac=True, disk_free_gib=disk_free_gib, backend="metal")
@@ -718,21 +720,31 @@ def launch_plan(build: str, gpus: list[dict], ram_gib: float, *, backend: str = 
     if len(chosen_gpus) > MAX_GPUS:
         chosen_gpus = sorted(chosen_gpus, key=_vram_gib, reverse=True)[:MAX_GPUS]
     asym = asymmetric_pair(chosen_gpus)
-    # ncx --peer-device (ncx_peer_engine.inc) is CUDA-only. With PEER-POOL fallback (#11405), two 20 GB+ cards (sum >= 36 GiB)
+    backend_l = str(backend or "cuda").lower()
+    # ncx --peer-device (ncx_peer_engine.inc) on CUDA: with PEER-POOL fallback (#11405), two 20 GB+ cards (sum >= 36 GiB)
     # split NemoChonk Ultra/Compact across both cards (full VRAM tier or hybrid pool+RAM tier) instead of leaving half of VRAM unused;
     # smaller pairs (e.g. 2x12 GB RTX 3060) stay on single-GPU pool+RAM (#10329).
+    # On HIP the peer route is the host-staged pool instead: --peer-device 1 --peer-pool (ncx_peer.cu). The device number is a
+    # logical index into the visible devices (serve sets HIP_VISIBLE_DEVICES from ordered_gpus), so 1 is the second
+    # card in config order, whatever its system index. Peer-pool keeps a pool + pinned RAM on the lead card and a resident expert
+    # shard on the peer card, so it needs no "vram" tier: two 20 GiB cards plus RAM hold Ultra's 42.2 GiB expert pack.
     total_pair_gib = sum(_vram_gib(g) for g in chosen_gpus[:2])
     use_peer = (
-        str(backend or "cuda").lower() == "cuda"
+        backend_l == "cuda"
         and len(chosen_gpus) >= 2
         and (p["tier"] == "vram" or (p["tier"] == "hybrid" and total_pair_gib >= 36.0))
     )
+    use_peer_pool = backend_l in ("hip", "rocm") and len(chosen_gpus) >= 2 and not unified
     peer = None
     peer_gpu = None
     if use_peer:
         peer = asym["peer"] if asym else int(chosen_gpus[1].get("index", 1))
         peer_gpu = next((g for g in chosen_gpus if int(g.get("index", -1)) == peer), chosen_gpus[1])
         lead_gpu = next((g for g in chosen_gpus if g is not peer_gpu), chosen_gpus[0])
+    elif use_peer_pool:
+        peer = 1
+        peer_gpu = chosen_gpus[1]
+        lead_gpu = chosen_gpus[0]
     elif len(chosen_gpus) >= 2 and not unified:
         lead_gpu = next((g for g in chosen_gpus if asym and int(g.get("index", -1)) == asym["primary"]), None) or max(chosen_gpus, key=_vram_gib)
         chosen_gpus = [lead_gpu]
@@ -741,8 +753,8 @@ def launch_plan(build: str, gpus: list[dict], ram_gib: float, *, backend: str = 
                  vision_device_choice=vision_device_choice, profile=profile, ram_reserve_gib=ram_reserve_gib, ram_available_gib=ram_available_gib, vram_reserve_gib=reserve_gib, card=lead_gpu,
                  kv_resident=kv_resident, kv_grow=kv_grow)
         p["warnings"] = list(p["warnings"]) + [
-            "Multi-GPU peer mode is CUDA-only; using the lead card with RAM offload instead."
-            if str(backend or "cuda").lower() != "cuda" else
+            "Multi-GPU peer-pool needs two cards; using the lead card with RAM offload instead."
+            if backend_l in ("hip", "rocm") else
             "Multi-GPU peer mode requires both cards to hold all experts or >= 36 GiB combined VRAM; using the lead card with RAM offload instead."
         ]
     else:
@@ -764,12 +776,12 @@ def launch_plan(build: str, gpus: list[dict], ram_gib: float, *, backend: str = 
     cap1 = F.vram_cap_gib(peer_gib, vram_reserve_mib) if peer is not None and peer_gib > 0 else None
     ram_arg = ram_budget_gib or (p["ram_budget_gib"] if cards and not unified else None)
     args = pack_args(p["ctx"], vision_path=vision_path if show_vision else None, vision_device=p["vision_device"] if show_vision else None, dmtp5_path=dmtp5_path if use_dmtp5 else None,
-                     peer_device=peer, vram_gib=vram_budget_gib, cpu_experts=cpu_threads,
+                     peer_device=peer, peer_pool=use_peer_pool, vram_gib=vram_budget_gib, cpu_experts=cpu_threads,
                      kv_resident=p.get("kv_resident"), kv_grow=kv_grow)
     # the run config carries no RAM figure of its own: serve makes `--ram-gib` (and the person's `--vram-gib`) at EVERY start from the RAM that is free then (serve/nemochonk_kind.memory_args); these are the
     # flags a start on this PC would add now (the plan and `strata launch --plan` show them)
     memory_args = [x for pair in ((f["vram_gib"], f"{cap:g}") if cap and not vram_budget_gib else (), (f["vram_gib1"], f"{cap1:g}") if cap1 else (), (f["ram_gib"], f"{float(ram_arg):g}") if ram_arg is not None else ()) for x in pair]
-    out = {**p, "args": args, "memory_args": memory_args, "mode": pn["mode"], "note": pn["note"], "ram_needed_gb": pn["ram_needed_gb"], "ram_ok": pn["ram_ok"], "dmtp5": use_dmtp5, "mtp": use_dmtp5, "promote": promote}
+    out = {**p, "args": args, "memory_args": memory_args, "mode": "peer_pool" if use_peer_pool else pn["mode"], "note": pn["note"], "ram_needed_gb": pn["ram_needed_gb"], "ram_ok": pn["ram_ok"], "dmtp5": use_dmtp5, "mtp": use_dmtp5, "promote": promote}
     out["dmtp5_planned"] = p["dmtp5"]                 # the plan wanted the drafter; `dmtp5` says whether the shard is there to write the flag for
     out["engine"] = "ncx"
     return out
