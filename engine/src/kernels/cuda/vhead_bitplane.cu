@@ -524,8 +524,10 @@ __global__ void __launch_bounds__(128) vhead_stage1_tc_kernel(
     const int tig = lane & 3;
     const int nb32 = n_in >> 5;
     const int n_tiles = (n_out + 15) >> 4;
-    const int tile = (int) blockIdx.x * WARPS + warp;
-    if (tile >= n_tiles) return;
+    // Even warps without an output tile must load their share of the activation
+    // rows. Give them valid weight addresses until the last block barrier.
+    const int warp_tile = (int) blockIdx.x * WARPS + warp;
+    const int tile = min(warp_tile, n_tiles - 1);
 
     __shared__ alignas(16) int8_t s_xq[MAX_T * 256];
     __shared__ float s_dx[MAX_T * 8];
@@ -632,6 +634,8 @@ __global__ void __launch_bounds__(128) vhead_stage1_tc_kernel(
         }
         __syncthreads();
     }
+
+    if (warp_tile >= n_tiles) return;
 
     // Load 8 fp16 per-group residual norms in a single 16B coalesced transaction per row!
     float r0_g[kRhoGroups], r1_g[kRhoGroups];
