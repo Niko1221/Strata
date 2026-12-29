@@ -1589,28 +1589,35 @@ struct GlimmerEngine::Impl {
             const bool is_uma_w = (prop.integrated != 0) || hip_compat::gcn_is_rdna35(prop.gcnArchName);
             w.arch_class = classify_hip_arch(prop.gcnArchName, is_uma_w);
             w.is_uma = (prop.integrated != 0);
+            const bool is_linux_rdna2 =
+#if defined(__linux__)
+                (prop.warpSize == 32 && std::strncmp(prop.gcnArchName, "gfx103", 6) == 0);
+#else
+                false;
+#endif
             const char* fast = std::getenv("GLIMMER_RDNA2_PREFILL");
-            w.rdna2_prefill = fast && std::strcmp(fast, "1") == 0 && prop.warpSize == 32 &&
-                              std::strncmp(prop.gcnArchName, "gfx1030", 7) == 0 &&
-                              (prop.gcnArchName[7] == 0 || prop.gcnArchName[7] == ':');
-            // Keep the entire gfx1030 path opt-in, including verification.
+            const bool rdna2_opt_out = (fast && (std::strcmp(fast, "0") == 0 || std::strcmp(fast, "off") == 0));
+            const bool rdna2_opt_in = (fast && std::strcmp(fast, "1") == 0);
+            w.rdna2_prefill = (is_linux_rdna2 && !rdna2_opt_out) ||
+                              (rdna2_opt_in && prop.warpSize == 32 && std::strncmp(prop.gcnArchName, "gfx103", 6) == 0);
             if (w.rdna2_prefill && model.df_cfg.enabled && model.num_gpus == 1 && parallel_slots == 1 &&
                 model.selector_on_host && (draft_offer_k == 4 || draft_offer_k == 8)) {
                 short_host_rows = draft_offer_k;
             }
-            if (const char* taps = std::getenv("GLIMMER_FAST_TAPS");
-                w.rdna2_prefill && taps && std::strcmp(taps, "1") == 0 && model.num_gpus == 1 &&
+            const char* taps = std::getenv("GLIMMER_FAST_TAPS");
+            const bool taps_opt_out = (taps && (std::strcmp(taps, "0") == 0 || std::strcmp(taps, "off") == 0));
+            if (w.rdna2_prefill && !taps_opt_out && model.num_gpus == 1 &&
                 model.df_cfg.enabled && model.df_fc.qtype == 12 && model.df_fc.n_in % 256 == 0 &&
                 model.df_fc.n_out % 64 == 0) {
                 fast_draft_taps = true;
-                std::fprintf(stderr, "[glimmer] gfx1030: tiled Q4_K DFlash prefill\n");
+                std::fprintf(stderr, "[glimmer] rdna2 (%s): tiled Q4_K DFlash prefill active\n", prop.gcnArchName);
             }
             if (w.rdna2_prefill) {
-                std::fprintf(stderr, "[glimmer] GLIMMER_RDNA2_PREFILL: device %d (%s) uses tiled INT8 prompt projections\n", d, prop.gcnArchName);
-                std::fprintf(stderr, "[glimmer] gfx1030: wide DP4A for T<=64 on device %d\n", d);
+                std::fprintf(stderr, "[glimmer] GLIMMER_RDNA2_PREFILL: device %d (%s) uses tiled INT8 prompt projections (default-ON)\n", d, prop.gcnArchName);
+                std::fprintf(stderr, "[glimmer] rdna2 (%s): wide DP4A for T<=64 on device %d\n", prop.gcnArchName, d);
             }
             if (short_host_rows) {
-                std::fprintf(stderr, "[glimmer] gfx1030: short host draft rows=%d\n", short_host_rows);
+                std::fprintf(stderr, "[glimmer] rdna2 (%s): short host draft rows=%d\n", prop.gcnArchName, short_host_rows);
             }
 
             GLIMMER_CUDA_CHECK(cudaStreamCreateWithFlags(&w.stream, cudaStreamNonBlocking));

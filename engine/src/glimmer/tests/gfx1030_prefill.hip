@@ -194,7 +194,7 @@ static void attention(std::mt19937& rng) {
 int main() {
     hipDeviceProp_t prop{};
     CHECK(hipGetDeviceProperties(&prop, 0) == hipSuccess);
-    if (std::strncmp(prop.gcnArchName, "gfx1030", 7) != 0)
+    if (std::strncmp(prop.gcnArchName, "gfx103", 6) != 0)
         return 77;
     std::mt19937 rng(391);
     projections(rng);
