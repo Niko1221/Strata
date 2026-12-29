@@ -8,6 +8,7 @@
 
 #include "strata/kernels/q8_tc_exact_w32_contract.hpp"
 #include "strata/program/batch_window_planner.hpp"
+#include "strata/program/serve_execution.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1073,6 +1074,24 @@ void test_w32_ptx_0ulp_simulator() {
 }  // namespace
 
 int main() {
+    {
+        using strata::program::serve_execution;
+        using strata::execution::Kernel;
+        strata::execution::BuiltExecutionPlan plan{};
+        plan.verification = {Kernel::slot_rows, 16};
+        const auto waves = serve_execution(plan, 64, 64, 8, true);
+        expect(waves && waves.decode_rows == 8 && waves.split(), "64 live slots in 8-row groups");
+        expect(!serve_execution(plan, 64, 64, 8, false), "no eligible split route");
+        expect(!serve_execution(plan, 4, 3, 16, true), "memory fit lost a session");
+        expect(!serve_execution(plan, 4, 1, 16, false), "batch fell back to serial");
+        expect(!serve_execution(plan, 65, 65, 8, true), "compiled slot limit");
+        expect(serve_execution(plan, 32, 32, 32, true).decode_rows == 16, "verifier cap");
+        plan.verification = {Kernel::gen, 8};
+        expect(!serve_execution(plan, 2, 2, 8, false), "no private rows");
+        expect(bool(serve_execution(plan, 1, 1, 8, false)), "solo");
+        plan.runtime_policy.memory.kv = strata::memory::KvFormat::Bf16;
+        expect(!serve_execution(plan, 1, 1, 8, false), "prepared and allocated KV disagree");
+    }
     test_env_and_caps();
     test_epoch_window_planner();
     test_w32_contract_and_smem();
