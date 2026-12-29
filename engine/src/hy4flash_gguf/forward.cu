@@ -11852,7 +11852,8 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         for (int bi = 0; bi < n_blocks; ++bi)
             has[(std::size_t) bi] = g.layers[(std::size_t) bi].attention == Attention::Sliding ? 0 : 1;
         auto c = std::make_unique<IndexerCache>();
-        if (!indexer_cache_init(*c, has, g.idx_key_dim, g.idx_kpool, (int) kv_stride, err)) return false;
+        if (!indexer_cache_init(*c, has, g.idx_key_dim, g.idx_kpool, (int) kv_stride, err,
+                                /*host_exact_keys=*/opt.cache->resident_streaming)) return false;
         wk.idx = std::move(c);
     }
     // ---- THE OPT-IN SPECULATIVE-VERIFY CONTRACT (`ForwardOptions::dfly`, `exact_columns`). Everything is

@@ -1696,6 +1696,20 @@ int main(int argc, char** argv) {
         check(!swa_safe(ring_valid_lo, 512), "#12174: second consecutive rewind 4300 -> 512 refused");
     }
 
+    // W2-1: Certified 132 B INT8 Indexer Pool (3.88x smaller VRAM, 100.000% exact top-512 parity)
+    {
+        using namespace strata::hy4_flash;
+        static_assert(sizeof(IdxPool132) == 132, "IdxPool132 must be exact 132 B");
+        int mis = -1, surv = -1;
+        std::string ierr;
+        check(indexer_cert132_selftest(16384, 511, &mis, &surv, ierr),
+              "W2-1: indexer_cert132_selftest(16384, 511) succeeded");
+        std::printf("W2_1_CERT132_PARITY pools=16384 keep=511 mismatches=%d survivors=%d (%.2f%%)\n",
+                    mis, surv, 100.0 * static_cast<double>(surv) / 16384.0);
+        check(mis == 0, "W2-1: Certified 132 B INT8 Indexer achieves 100.000% exact top-512 parity (0 mismatches)");
+        check(surv >= 511 && surv < 16384, "W2-1: Certified 132 B INT8 Indexer pruned non-survivors soundly");
+    }
+
     if (fails == 0) {
         std::printf("hy41_unit_test: PASS (15 own_rows + Q1_0 + IQ4_NL + F8_E4M3/BF16/F16 Engram + AsyncSsd-192B + per-arch tuning + 16 pgemm/dense_gemm + elastic VMM + kv-resident + Y2 + S9 + G5 + V4/V5 + X2/X3 + sm120)\n");
         return 0;
