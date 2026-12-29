@@ -3090,10 +3090,25 @@ class OutputParser:
                     return None                              # wait for a 3rd char so a ``` code fence opener is never taken for a closing single backtick
                 return after_s.startswith("`") and not after_s.startswith("```")
             return False
-        if before == '"' and head.count('"') % 2 == 0:
+        # Count unescaped delimiters (handling consecutive backslashes like \\" vs \").
+        def _count_unescaped(text: str, ch: str) -> int:
+            total = 0
+            bs = 0
+            for c in text:
+                if c == "\\":
+                    bs += 1
+                    continue
+                if c == ch and bs % 2 == 0:
+                    total += 1
+                bs = 0
+            return total
+
+        if before == '"' and _count_unescaped(head, '"') % 2 == 0:
             # the double quote before the tag pairs with an earlier one on this line, so it closes a quotation: the tag
             # is not inside one.  A candidate the model weighs often ends in a space (`pick "thanks. "` + tag + answer),
-            # which the after-a-space test below reads as an opening quote, keeping the answer as reasoning.
+            # which the after-a-space test below reads as an opening quote, keeping the answer as reasoning.  The count is
+            # the unescaped one (an escaped `\"` inside an earlier string on the line must not pair the tag's quote, as in
+            # `prefix = "a\"b"; x=r"` + tag: that tag is inside the r"..." literal and stays reasoning).
             return False
         # #5605: a quote that CLOSES a sentence ("... said "Reply with the number only."" + tag + answer) is not the opening of a quotation the tag
         # is in: a quote right after a non-space character (a full stop, a letter) closes one.  A quote after a space, a bracket, an `=` or at the
@@ -3112,19 +3127,6 @@ class OutputParser:
             return False                                     # a fenced code block right after </think> is the answer, never a closing inline/string quote
         run = len(head) - len(head.rstrip(before))
         prev = head[-run - 1:-run] if len(head) > run else ""
-        # Count unescaped delimiters (handling consecutive backslashes like \\" vs \").
-        def _count_unescaped(text: str, ch: str) -> int:
-            total = 0
-            bs = 0
-            for c in text:
-                if c == "\\":
-                    bs += 1
-                    continue
-                if c == ch and bs % 2 == 0:
-                    total += 1
-                bs = 0
-            return total
-
         *done, last = head.split("\n")
         fence, ticks = self.fence, self.ticks
         for line in done:                            # lines not yet tracked: the fence and the open span as _track will find them
