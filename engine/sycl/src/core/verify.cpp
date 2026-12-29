@@ -661,6 +661,10 @@ Verifier::~Verifier() {
         vhead_bp_.reset();
         if (slot_hist_d_ != nullptr && cs_) { try { sycl::free(slot_hist_d_, *cs_); } catch (...) {} slot_hist_d_ = nullptr; }
         if (slot_hist_h_ != nullptr && cs_) { try { sycl::free(slot_hist_h_, *cs_); } catch (...) {} slot_hist_h_ = nullptr; }
+#ifdef STRATA_Q4_LITE
+        if (hand_in_local_ != nullptr && cs_) { try { strata::host_free_polled(hand_in_local_, *cs_); } catch (...) {} hand_in_local_ = nullptr; }
+        if (hand_out_local_ != nullptr && cs_) { try { strata::host_free_polled(hand_out_local_, *cs_); } catch (...) {} hand_out_local_ = nullptr; }
+#endif
         if (sh_cs_) sh_cs_->wait();
         for (auto& e : exec_)
             if (e) delete (e);
@@ -1075,6 +1079,28 @@ bool Verifier::init(const WeightTable &wt, const ModelGeometry &g,
               mapped(64, (void**) &h_wrec_, (void**) &m_wrec_) &&
               mapped(T * K * N * 4, (void**) &h_ymiss_, (void**) &m_ymiss_);
     if (!ok) { err = "verify: mapped staging allocation failed"; return false; }
+#ifdef STRATA_Q4_LITE
+    // On SYCL/Level Zero each dpct device has its own sycl::context, so a hand-off buffer allocated with
+    // sycl::malloc_host on another GPU's context is not mapped into this GPU's page table (copy_from_mapped
+    // kernels read zeros). Allocate a per-context pinned staging buffer and memcpy on the host at stage edges.
+    {
+        const sycl::context cur_ctx = dpct::get_in_order_queue().get_context();
+        const size_t hand_bytes = (size_t) strata::kernels::kVerifyMaxT * (size_t) Verifier::handoff_floats(g) * sizeof(float);
+        void* dummy_d = nullptr;
+        if (lb_ > 0 && hand_in_ != nullptr && sycl::get_pointer_type(hand_in_, cur_ctx) == sycl::usm::alloc::unknown) {
+            if (!mapped(hand_bytes, (void**) &hand_in_local_, &dummy_d)) {
+                err = "verify: per-stage handoff_in allocation failed";
+                return false;
+            }
+        }
+        if (le_ < g.n_layers && hand_out_ != nullptr && sycl::get_pointer_type(hand_out_, cur_ctx) == sycl::usm::alloc::unknown) {
+            if (!mapped(hand_bytes, (void**) &hand_out_local_, &dummy_d)) {
+                err = "verify: per-stage handoff_out allocation failed";
+                return false;
+            }
+        }
+    }
+#endif
     // DFlash2 taps (set_taps): off, and nothing is allocated or recorded, otherwise
     if (!tap_req_.empty() && lb_ == 0 && le_ == g.n_layers) {
         const auto style = tap_block_ ? strata::core::tap_plan::Style::BlockInput : strata::core::tap_plan::Style::Output;
@@ -1549,7 +1575,11 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
     // residual, pending write and inject (see set_stage)
     const int64_t HB = Verifier::handoff_floats(g);
     if (lb_ > 0) {
+#ifdef STRATA_Q4_LITE
+        const float* hin = (hand_in_local_ != nullptr ? hand_in_local_ : hand_in_) + (size_t) hrow0 * HB;   // the group's rows: [R][bo][inj] contiguous
+#else
         const float* hin = hand_in_ + (size_t) hrow0 * HB;   // the group's rows: [R][bo][inj] contiguous
+#endif
         copy_from_mapped(R_, hin, (int64_t) T * HC * N, cs);
         copy_from_mapped(bo_, hin + (size_t) T * HC * N, (int64_t) T * N, cs);
         copy_from_mapped(inj2_, hin + (size_t) T * (HC + 1) * N, (int64_t) T * HC, cs);
@@ -2776,7 +2806,11 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
             if (l + 1 < le_ && !pre(l + 1, grp)) return false;
         }
     if (le_ < g.n_layers) {   // a layer split's earlier stage: hand the residual on, no head
+#ifdef STRATA_Q4_LITE
+        float* hout = (hand_out_local_ != nullptr ? hand_out_local_ : hand_out_) + (size_t) hrow0 * HB;
+#else
         float* hout = hand_out_ + (size_t) hrow0 * HB;
+#endif
         copy_from_mapped(hout, R_, (int64_t) T * HC * N, cs);
         copy_from_mapped(hout + (size_t) T * HC * N, bo_, (int64_t) T * N, cs);
         copy_from_mapped(hout + (size_t) T * (HC + 1) * N, inj2_, (int64_t) T * HC, cs);
@@ -3507,6 +3541,22 @@ void Verifier::accumulate_profile(const unsigned long long* stamps) {
     ++prof_windows_;
 }
 
+#ifdef STRATA_Q4_LITE
+void Verifier::sync_handoff_in(int hrow0, int n_rows) const {
+    if (hand_in_local_ == nullptr || hand_in_ == nullptr || n_rows <= 0) return;
+    const size_t HB = (size_t) Verifier::handoff_floats(*g_);
+    std::memcpy(hand_in_local_ + (size_t) hrow0 * HB, hand_in_ + (size_t) hrow0 * HB,
+                (size_t) n_rows * HB * sizeof(float));
+}
+
+void Verifier::sync_handoff_out(int hrow0, int n_rows) const {
+    if (hand_out_local_ == nullptr || hand_out_ == nullptr || n_rows <= 0) return;
+    const size_t HB = (size_t) Verifier::handoff_floats(*g_);
+    std::memcpy(hand_out_ + (size_t) hrow0 * HB, hand_out_local_ + (size_t) hrow0 * HB,
+                (size_t) n_rows * HB * sizeof(float));
+}
+#endif
+
 bool Verifier::run(int T, const int32_t *tokens, int64_t pos0, PoolMultiFn pool,
                    void *user, int32_t *out, std::string &err) try {
     using namespace strata::kernels;
@@ -3531,6 +3581,9 @@ bool Verifier::run(int T, const int32_t *tokens, int64_t pos0, PoolMultiFn pool,
     const Clock::time_point t0 = Clock::now();
     if (!staged_) stage_inputs(T, tokens, pos0);
     staged_ = false;
+#ifdef STRATA_Q4_LITE
+    sync_handoff_in(0, T);
+#endif
     const bool do_ple = ss.ple.ready() && ple_stage();
     uint32_t ple_rows[kVerifyMaxT * PLE_N_HEADS];
     if (do_ple) {
@@ -4077,6 +4130,9 @@ bool Verifier::run(int T, const int32_t *tokens, int64_t pos0, PoolMultiFn pool,
     // the POSITION it samples, not to how the text was cut into windows, so a seed replays the same text whatever
     // the drafts were. Exact: a rejected row's draw is discarded, and no kept decision depends on a reused draw.
     if (le_ < g.n_layers) {   // a layer split's earlier stage: the hand-off is written (synced above)
+#ifdef STRATA_Q4_LITE
+        sync_handoff_out(0, T);
+#endif
         ++windows;
         return next_ == nullptr || next_->run(T, tokens, pos0, pool, next_user_, out, err);
     }
@@ -5084,6 +5140,9 @@ bool Verifier::run_slot_rows(const int *rows, int S, const int32_t *tokens,
     const ModelGeometry& g = *g_;
     prof_S_ = S;
     if (!stage_batch(rows, S, 0, tokens, pos, err)) return false;
+#ifdef STRATA_Q4_LITE
+    sync_handoff_in(0, S);
+#endif
     dpct::err0 le = 0;
     if (b70_indirect_batch_) {
         const int key = (last_bucket_ << 1) | (ar_on() ? 0 : 1);
@@ -5149,7 +5208,12 @@ bool Verifier::run_slot_rows(const int *rows, int S, const int32_t *tokens,
         if (ep_on() && !ep_check(err)) return false;
         if (prof_on_) collect_profile();
         ++windows;
-        if (le_ < g.n_layers) return next_ == nullptr || next_->run_slot_rows(rows, S, tokens, pos, pool, next_user_, out, err);
+        if (le_ < g.n_layers) {
+#ifdef STRATA_Q4_LITE
+            sync_handoff_out(0, S);
+#endif
+            return next_ == nullptr || next_->run_slot_rows(rows, S, tokens, pos, pool, next_user_, out, err);
+        }
         if (!sample_rows(S, err)) return false;
         for (int t = 0; t < S; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
         progress_at("decode");
@@ -5236,7 +5300,12 @@ bool Verifier::run_slot_rows(const int *rows, int S, const int32_t *tokens,
     if (wait_failed(pos[0], S, 1, false, err)) return false;   // #5160
     if (prof_on_) collect_profile();
     ++windows;
-    if (le_ < g.n_layers) return next_ == nullptr || next_->run_slot_rows(rows, S, tokens, pos, pool, next_user_, out, err);
+    if (le_ < g.n_layers) {
+#ifdef STRATA_Q4_LITE
+        sync_handoff_out(0, S);
+#endif
+        return next_ == nullptr || next_->run_slot_rows(rows, S, tokens, pos, pool, next_user_, out, err);
+    }
     if (!sample_rows(S, err)) return false;
     for (int t = 0; t < S; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
     progress_at("decode");
@@ -5515,6 +5584,11 @@ bool Verifier::batch_launch(int base, int S, const int32_t *tokens,
     int rows[strata::kernels::kVerifyMaxT] = {};
     for (int t = 0; t < S && t < strata::kernels::kVerifyMaxT; ++t) rows[t] = base + t;
     if (!stage_batch(rows, S, base, tokens, pos, err)) return false;
+#ifdef STRATA_Q4_LITE
+    sync_handoff_in(base, S);
+    b_hbase_ = base;
+    b_hrows_ = S;
+#endif
     if (ep_on()) ep_q_->ext_oneapi_graph(*ep_exec_bm_[bkey(rows, S, base)]);   // the peer's half first, as run()
     dpct::err0 le = DPCT_CHECK_ERROR(
         (cs_)->ext_oneapi_graph(*exec_bm_[bkey(rows, S, base)]));
@@ -5673,6 +5747,9 @@ int Verifier::batch_poll(PoolMultiFn pool, void *user, std::string &err) try {
         if (!sample_rows(S, err)) { b_running_ = false; return -1; }
         for (int t = 0; t < S; ++t) b_out_[t] = ((volatile int32_t*) h_out_)[t];
     }
+#ifdef STRATA_Q4_LITE
+    if (!last_stage()) sync_handoff_out(b_hbase_, b_hrows_);
+#endif
     ++windows;
     b_running_ = false;
     progress_beat();
@@ -5826,6 +5903,9 @@ bool Verifier::pl_launch(int T, const int32_t *tokens, int64_t pos0,
         staged = pl_prev_[0] == ss.ple_prev[0] && pl_prev_[1] == ss.ple_prev[1];
     pl_prestaged_ = false;
     if (!staged) pl_stage(T, tokens, pos0, ss.ple_prev);
+#ifdef STRATA_Q4_LITE
+    sync_handoff_in(0, T);
+#endif
     const int G = groups_[T] > 0 ? groups_[T] : 1;
     fl_T_ = T;
     fl_k_ = 0;
@@ -6050,7 +6130,11 @@ bool Verifier::pl_finish(int32_t *out, std::string &err) try {
     if (fl_prof_) accumulate_profile(prof_pin_);
     ++windows;
     trace_ev("DONE (pipelined)", -1, -1, (int64_t) (now_ms() - fl_launch_ms_));
+#ifdef STRATA_Q4_LITE
+    if (le_ < g.n_layers) { sync_handoff_out(0, fl_T_); return true; }   // an earlier stage: the hand-off is written
+#else
     if (le_ < g.n_layers) return true;   // an earlier stage: the hand-off is written
+#endif
     const int T = fl_T_;
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
     if (vhead_bp_ && vhead_bp_->ready() && std::getenv("STRATA_LOGITS_DUMP") == nullptr && std::getenv("STRATA_DBG_NAN") == nullptr) {
