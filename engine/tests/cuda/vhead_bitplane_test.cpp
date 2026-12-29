@@ -63,7 +63,7 @@ void check_stage2(cudaGraph_t graph, const char* name, unsigned rows, unsigned b
 }
 #endif
 
-void test_type(int ggml_type, const char* name, int n_in, int n_out, bool bench, unsigned single_blocks) {
+void test_type(int ggml_type, const char* name, int n_in, int n_out, bool bench) {
     const size_t w_bytes = strata::kernels::native_mmvq_weight_bytes(ggml_type, n_in, n_out);
     std::mt19937 rng(ggml_type == 8 ? 202601u : 202602u);
     std::vector<uint8_t> h_w(w_bytes);
@@ -281,9 +281,11 @@ void test_type(int ggml_type, const char* name, int n_in, int n_out, bool bench,
         }
         ck(cudaStreamEndCapture(s, &graph), "bp cap end");
 #if CUDART_VERSION >= 12030
-        check_stage2(graph, name, GT, GT == 1 ? single_blocks : 32u);
-#else
-        (void) single_blocks;
+        const char* flag = std::getenv("STRATA_VHEAD_Q6_WIDE");
+        const bool wide = GT == 1 && ggml_type == 14 && flag && std::strcmp(flag, "1") == 0;
+        // Only the 16,384-row fixture fits in fewer than 512 blocks.
+        const unsigned wide_blocks = n_out == 16384 ? 256u : 512u;
+        check_stage2(graph, name, GT, wide ? wide_blocks : 32u);
 #endif
         ck(cudaGraphInstantiate(&exec, graph, 0), "bp graph inst");
         ck(cudaGraphDestroy(graph), "bp graph dest");
@@ -333,16 +335,14 @@ int main(int argc, char** argv) {
         return 77;
     }
     const bool full = argc > 1 && std::strcmp(argv[1], "--bench") == 0;
-    const int n_out = full ? 248320 : 16384;
-    const char* flag = std::getenv("STRATA_VHEAD_Q6_WIDE");
-    const bool wide = flag && std::strcmp(flag, "1") == 0;
 #if CUDART_VERSION < 12030
     std::printf("  stage 2 grid inspection requires CUDA 12.3+, checking parity only\n");
 #endif
-    test_type(8, "Q8_0", 2560, n_out, full, 32u);
-    test_type(14, "Q6_K", 2560, n_out, full, wide ? (full ? 512u : 256u) : 32u);
     // Four more tiles than 512 blocks can cover in one pass (four warps per block).
-    if (!full) test_type(14, "Q6_K", 2048, 32832, false, wide ? 512u : 32u);
+    if (!full) test_type(14, "Q6_K", 2048, 32832, false);
+    const int n_out = full ? 248320 : 16384;
+    test_type(8, "Q8_0", 2560, n_out, full);
+    test_type(14, "Q6_K", 2560, n_out, full);
     std::printf("vhead_bitplane_test: ok\n");
     return 0;
 }
