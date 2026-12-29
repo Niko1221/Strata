@@ -961,6 +961,90 @@ class UnclosedTagBoundaryTest(unittest.TestCase):
         self.assertEqual(D.WRAP_UP, "<|eom|><|start|>assistant to=user<|message|>")
         self.assertEqual(D.WRAP_UP_SHORT, "<|eom|> to=user<|message|>")
 
+    def test_unclosed_atem_declared_string_call_recovers_only_on_natural_stop(self):
+        """Muse-Glimmer may emit <|eot|>/<|eom|> right after finishing a large string/freeform ATEM parameter
+        (such as Codex `functions.exec` / `apply_patch`) without closing `</atem:parameter></atem:invoke></atem:function_calls>`.
+        Recover on natural stop/EOM for declared tools, never on length truncation, fences, or undeclared tools."""
+        tools = [{"name": "functions.exec", "parameters": {"type": "object", "properties": {"input": {"type": "string"}}}}]
+        payload = 'await tools.apply_patch(String.raw`*** Begin Patch\n*** Add File: a.html\n+<p>hi</p>\n*** End Patch`)'
+        raw_eot = (
+            ' to=user' + MSG + 'Creating the file.'
+            '<atem:function_calls>\n'
+            '<atem:invoke name="functions.exec">\n'
+            f'<atem:parameter name="input">{payload}'
+        )
+
+        # Natural stop across streaming chunk sizes -> clean tool_call, zero leaked XML
+        for step in (1, 5, 17, len(raw_eot)):
+            with self.subTest(case="stop", step=step):
+                p = MuseOutputParser(tools=tools)
+                ev = []
+                for i in range(0, len(raw_eot), step):
+                    ev += p.feed(raw_eot[i:i + step])
+                ev += p.finish("stop")
+                content = "".join(e.text for e in ev if e.kind == "content")
+                self.assertEqual(content, "Creating the file.")
+                calls = [(e.call.name, e.call.arguments) for e in ev if e.kind == "tool_call"]
+                self.assertEqual(calls, [("functions.exec", {"input": payload})])
+
+        # Length truncation -> MUST NOT execute a half-written call
+        p_len = MuseOutputParser(tools=tools)
+        ev_len = p_len.feed(raw_eot) + p_len.finish("length")
+        self.assertEqual([e.call for e in ev_len if e.kind == "tool_call"], [])
+
+        # Natural <|eom|> boundary -> recovers cleanly
+        for step in (1, 13, len(raw_eot) + 16):
+            with self.subTest(case="eom", step=step):
+                text = raw_eot + "<|eom|><|eot|>"
+                p = MuseOutputParser(tools=tools)
+                ev = []
+                for i in range(0, len(text), step):
+                    ev += p.feed(text[i:i + step])
+                ev += p.finish("stop")
+                self.assertEqual("".join(e.text for e in ev if e.kind == "content"), "Creating the file.")
+                self.assertEqual([(e.call.name, e.call.arguments) for e in ev if e.kind == "tool_call"],
+                                 [("functions.exec", {"input": payload})])
+
+        # Bare unclosed <atem:invoke> on natural stop -> recovers cleanly
+        bare = ' to=user' + MSG + 'Run:\n<atem:invoke name="functions.exec"><atem:parameter name="input">echo 1'
+        p_bare = MuseOutputParser(tools=tools)
+        ev_bare = p_bare.feed(bare) + p_bare.finish("stop")
+        self.assertEqual([(e.call.name, e.call.arguments) for e in ev_bare if e.kind == "tool_call"],
+                         [("functions.exec", {"input": "echo 1"})])
+
+        # Already-closed </atem:parameter> missing only </atem:invoke></atem:function_calls>
+        closed_param = raw_eot + "</atem:parameter>"
+        p_cp = MuseOutputParser(tools=tools)
+        ev_cp = p_cp.feed(closed_param) + p_cp.finish("stop")
+        self.assertEqual([(e.call.name, e.call.arguments) for e in ev_cp if e.kind == "tool_call"],
+                         [("functions.exec", {"input": payload})])
+
+        # Negative guards: fenced code block, undeclared tool, and untyped (tools=None) must NOT execute
+        fenced = ' to=user' + MSG + '```xml\n<atem:function_calls><atem:invoke name="functions.exec"><atem:parameter name="input">echo 1'
+        p_f = MuseOutputParser(tools=tools)
+        self.assertEqual([e.call for e in (p_f.feed(fenced) + p_f.finish("stop")) if e.kind == "tool_call"], [])
+
+        undecl = ' to=user' + MSG + '<atem:function_calls><atem:invoke name="unknown_tool"><atem:parameter name="input">abc'
+        p_u = MuseOutputParser(tools=tools)
+        self.assertEqual([e.call for e in (p_u.feed(undecl) + p_u.finish("stop")) if e.kind == "tool_call"], [])
+
+        p_none = MuseOutputParser(tools=None)
+        self.assertEqual([e.call for e in (p_none.feed(raw_eot) + p_none.finish("stop")) if e.kind == "tool_call"], [])
+
+    def test_unclosed_atem_json_parameter_preserves_value_11397(self):
+        """#11397 follow-up: unclosed trailing JSON parameter must not be dropped by _params()."""
+        tools = [{"name": "search", "parameters": {"type": "object", "properties": {"filter": {"type": "object"}}}}]
+        raw = ' to=search' + MSG + '<atem:function_calls><atem:invoke name="search"><atem:parameter name="filter">{"q":"pelican"}'
+        for step in (1, 7, len(raw)):
+            with self.subTest(step=step):
+                p = MuseOutputParser(tools=tools)
+                ev = []
+                for i in range(0, len(raw), step):
+                    ev += p.feed(raw[i:i + step])
+                ev += p.finish("stop")
+                self.assertEqual([(e.call.name, e.call.arguments) for e in ev if e.kind == "tool_call"],
+                                 [("search", {"filter": {"q": "pelican"}})])
+
 
 if __name__ == "__main__":
     unittest.main()

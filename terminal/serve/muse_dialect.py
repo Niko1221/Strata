@@ -303,8 +303,8 @@ def _scan(text: str):
         pos = j + len(close)          # an opener inside a value was consumed with it
 
 
-def _params(inner: str, types: dict | None = None, *, is_string=None, tool_name: str = "") -> dict:
-    scanned = [s for s in _scan(inner) if s[4]]
+def _params(inner: str, types: dict | None = None, *, is_string=None, tool_name: str = "", allow_unclosed: bool = False) -> dict:
+    scanned = [s for s in _scan(inner) if s[4] or allow_unclosed]
     for _, _, name, value, _ in scanned:
         if name is None:                                     # a JSON arguments block
             try:
@@ -354,7 +354,7 @@ def _lookup_tool_types(types: dict | None, name: str) -> dict | None:
     return matched[0] if len(matched) == 1 else None
 
 
-def calls_in(block: str, types_or_is_string=None) -> list[str]:
+def calls_in(block: str, types_or_is_string=None, *, allow_unclosed: bool = False) -> list[str]:
     """Every call the block spells, in order, as the XML call texts OutputParser reads. Each opener (`<atem:invoke`,
     `<function=F`, `<function name=F`) takes the text up to the next opener, so whichever spelling of parameters follows is
     read by `_params` (JSON in `<arguments>`, or `<parameter=K`, or `<atem:parameter name=K`).  An invocation without its
@@ -378,29 +378,42 @@ def calls_in(block: str, types_or_is_string=None) -> list[str]:
                 j = inner.find(c, j + 1)
             if j >= 0 and (close_pos < 0 or j < close_pos):
                 close_pos = j
+        recovered_unclosed = False
         if close_pos < 0:
             # #11397: Muse-Glimmer sometimes stops right after complete JSON of the last ATEM parameter without closing tags.
-            # Recover ONLY when at least one parameter exists and the trailing JSON value closes cleanly at end-of-block.
+            # On natural EOT/EOM (allow_unclosed=True), it can also omit closing tags after a finished declared string/freeform
+            # parameter (e.g. Codex `functions.exec` / `apply_patch`) or after an already-closed `</atem:parameter>`.
             tail_inner = inner.strip()
-            if m.group(1) is not None and inner_scanned and tail_inner.endswith(("}", "]")):
-                last_s, _last_e, _last_k, last_v, last_closed = inner_scanned[-1]
-                if not last_closed:
+            if m.group(1) is not None and inner_scanned:
+                last_s, _last_e, last_k, last_v, last_closed = inner_scanned[-1]
+                tool_schema = _lookup_tool_types(types, name.strip())
+                if last_closed:
+                    if tail_inner.endswith(("}", "]")) or (allow_unclosed and tool_schema is not None and not inner[_last_e:].strip()):
+                        close_pos = len(inner)
+                else:
                     cand_val = last_v.strip()
-                    if cand_val.startswith(("{", "[")):
+                    if tail_inner.endswith(("}", "]")) and cand_val.startswith(("{", "[")):
                         try:
                             json.loads(cand_val)
                             close_pos = len(inner)
+                            recovered_unclosed = True
                         except ValueError:
                             pass
-                else:
-                    close_pos = len(inner)
+                    if close_pos < 0 and allow_unclosed and last_k is not None and cand_val:
+                        param_is_str = (
+                            (is_string(name.strip(), last_k) if is_string is not None else False)
+                            or (_declares(tool_schema, last_k) in ("string", "nullable string"))
+                        )
+                        if param_is_str:
+                            close_pos = len(inner)
+                            recovered_unclosed = True
         if close_pos < 0:
             continue                                          # incomplete invocation: text, never a call
         body_inner = inner[:close_pos]
-        has_param = any((closed and b <= close_pos) or (close_pos == len(inner) and b <= close_pos) for _, b, _, _, closed in inner_scanned)
+        has_param = any((closed and b <= close_pos) or (recovered_unclosed and b <= close_pos) for _, b, _, _, closed in inner_scanned)
         if not has_param and body_inner.strip():
             continue                                          # #11237: plain-text body with no parameter or <arguments> block is prose XML, not a tool call
-        params = _params(body_inner, _lookup_tool_types(types, name.strip()), is_string=is_string, tool_name=name.strip())
+        params = _params(body_inner, _lookup_tool_types(types, name.strip()), is_string=is_string, tool_name=name.strip(), allow_unclosed=recovered_unclosed)
         out.append(call_text(name, json.dumps(params, ensure_ascii=False)))
     return out
 
@@ -498,7 +511,7 @@ class MuseDialect:
         while self._step(out, final=final):
             pass
         if final:
-            self._flush(out)
+            self._flush(out, reason=reason)
         return [(k, t) for k, t in out if t or k == "boundary"]
 
     def feed_channels(self, text: str = "", final: bool = False, reason=None) -> list[tuple[str, str]]:
@@ -672,10 +685,24 @@ class MuseDialect:
                 best, which = j, c
         return best, which
 
+    def _recover_unclosed_atem(self, out: list, block: str) -> bool:
+        """On natural <|eom|>/<|eot|> end, recover a declared ATEM call whose closing tags were omitted."""
+        stripped = block.lstrip()
+        if not self.parse_tools or not (stripped.startswith(CALLS_OPEN) or _OPENS.match(stripped) is not None):
+            return False
+        calls = calls_in(block, self._call_type_arg(), allow_unclosed=True)
+        if not calls:
+            return False
+        for c in calls:
+            self._emit_content(out, c)
+        return True
+
     def _boundary_out(self, out: list, upto: int, tag: str) -> None:
-        """Release `buf[:upto]` at a channel boundary (an unclosed call block is literal text), then the boundary."""
+        """Release `buf[:upto]` at a channel boundary (recovering a completed ATEM call on EOM/EOT if declared), then the boundary."""
         if upto:
-            self._emit_content(out, self.buf[:upto], kind="literal")
+            block = self.buf[:upto]
+            if not self._recover_unclosed_atem(out, block):
+                self._emit_content(out, block, kind="literal")
         self.buf = self.buf[upto + len(tag):]
         self.state = "lead" if tag == EOM else "end"
         self._reset_content_state()
@@ -763,7 +790,8 @@ class MuseDialect:
             self.buf = self.buf[k + len(tag):]
             self.state = "lead" if tag == EOM else "end"
             self._reset_content_state()
-            self._emit_content(out, block, kind="literal")  # incomplete invocation: bypass frontend recovery
+            if not self._recover_unclosed_atem(out, block):
+                self._emit_content(out, block, kind="literal")  # incomplete invocation: bypass frontend recovery
             out.append(("boundary", ""))
             return True
         end = j + len(close_tag)
@@ -1031,7 +1059,7 @@ class MuseDialect:
             self._emit_content(out, block, kind="literal")   # rejected block: bypass frontend recovery
         return True
 
-    def _flush(self, out: list) -> None:
+    def _flush(self, out: list, reason=None) -> None:
         if self._pending_ws:
             self._emit_content(out, self._pending_ws)
             self._pending_ws = ""
@@ -1047,6 +1075,8 @@ class MuseDialect:
                 out.append(("reasoning", text))
             elif self._in_fence or self._in_inline_ticks or self._in_quote or self._in_blockquote:
                 self._emit_content(out, text, kind="literal")
+            elif reason == "stop" and self._recover_unclosed_atem(out, text):
+                pass
             else:
                 self._emit_content(out, text)
         self.state = "end"
