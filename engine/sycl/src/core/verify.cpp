@@ -1525,6 +1525,14 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
     const int G = (split_ && T >= 2 && !batch_rec_) ? 2 : 1;   // a batch window is one group
     const bool self_commit = T == 1 && !batch_rec_ && !g_qfuse() && one_token_self_commit() &&
                               !self_commit_off_;   // see Verifier::commit
+#ifdef STRATA_Q4_LITE
+    // Single-row GDN commits quantize 4,096 channels with Wave-2.
+    // Its FP32 division and reduction differ from the fused subgroup
+    // quantizer. Keep the greedy order for every verification width.
+    const bool wave2_gdn = !batch_rec_ && !g_qfuse() && one_token_self_commit() && !self_commit_off_ &&
+                           qwen4_bmg::resident() && strata::kqp_b70::enabled(cs->get_device()) &&
+                           b70_wave2_enabled();
+#endif
     static const bool dec_batch = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
     // SYCL port, STRATA_VERIFY_EAGER=1: the window runs on the queue instead of as a graph, and each stage stamp is
     // a host-side wait + clock (there is no %globaltimer here), so the existing stage profiler reports ms per stage.
@@ -1940,7 +1948,11 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                 } else {
                     const bool qwen4_gdn_q8 =
                         (qwen4_bmg::dense_gdn() || qwen4_bmg::a770_gdn16(cs->get_device())) && !g_qfuse();
+#ifdef STRATA_Q4_LITE
+                    if (qwen4_gdn_q8 && !self_commit && !wave2_gdn && tb == 0)
+#else
                     if (qwen4_gdn_q8 && !self_commit && tb == 0)
+#endif
                         quantized_gdn_output = gdn_try_qwen4_readonly_norm(
                             state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS,
                             y_, (int) HK, (int) HV, te, cs, xq_);
@@ -1951,8 +1963,15 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                 }
                 }
                 stamp(l, 6, grp);
-                if (!quantized_gdn_output && !g_qfuse())
+                if (!quantized_gdn_output && !g_qfuse()) {
+#ifdef STRATA_Q4_LITE
+                    const float* residual = y_ + size_t(tb) * ZV;
+                    if (!wave2_gdn || !b70_esimd_quantize_q8_1(residual, xq_, int(ZV) * n, cs))
+                        native_quantize_q8_1(residual, xq_, int(ZV), n, cs);
+#else
                     native_quantize_q8_1(y_ + (size_t) tb * ZV, xq_, (int) ZV, n, cs);
+#endif
+                }
                 native_mmvq(wout->native_type, wout->native_data, xq_, bo_ + tb * N, (int) ZV, (int) N, n, cs);
             } else {
                 // ======================= QSA =======================
