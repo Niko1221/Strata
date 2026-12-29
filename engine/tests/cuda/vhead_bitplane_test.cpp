@@ -29,7 +29,41 @@ void ck(cudaError_t e, const char* w) {
     }
 }
 
-void test_type(int ggml_type, const char* name, int n_in, int n_out, bool bench) {
+#if CUDART_VERSION >= 12030  // cudaFuncGetName
+// Both grids must return the same tokens. Check the captured launch as well
+// so an ignored opt-in (or a change to the default) fails the test.
+void check_stage2(cudaGraph_t graph, const char* name, unsigned rows, unsigned blocks) {
+    size_t count = 0;
+    ck(cudaGraphGetNodes(graph, nullptr, &count), "graph size");
+    std::vector<cudaGraphNode_t> nodes(count);
+    ck(cudaGraphGetNodes(graph, nodes.data(), &count), "graph nodes");
+    int found = 0;
+    for (cudaGraphNode_t node : nodes) {
+        cudaGraphNodeType type;
+        ck(cudaGraphNodeGetType(node, &type), "node type");
+        if (type != cudaGraphNodeTypeKernel) continue;
+        cudaKernelNodeParams params{};
+        ck(cudaGraphKernelNodeGetParams(node, &params), "kernel params");
+        const char* fn = nullptr;
+        ck(cudaFuncGetName(&fn, params.func), "kernel name");
+        if (!fn || !std::strstr(fn, "vhead_stage2_tiles_kernel")) continue;
+        ++found;
+        const dim3 grid = params.gridDim;
+        if (grid.x != blocks || grid.y != rows || grid.z != 1) {
+            std::fprintf(stderr, "FAIL %s stage 2: grid=(%u,%u,%u), expected=(%u,%u,1)\n",
+                         name, grid.x, grid.y, grid.z, blocks, rows);
+            std::exit(1);
+        }
+    }
+    if (found != 1) {
+        std::fprintf(stderr, "FAIL %s T=%u: expected one stage 2 launch, found %d\n", name, rows, found);
+        std::exit(1);
+    }
+    std::printf("  %s T=%u: stage 2 grid=(%u,%u,1) OK\n", name, rows, blocks, rows);
+}
+#endif
+
+void test_type(int ggml_type, const char* name, int n_in, int n_out, bool bench, unsigned single_blocks) {
     const size_t w_bytes = strata::kernels::native_mmvq_weight_bytes(ggml_type, n_in, n_out);
     std::mt19937 rng(ggml_type == 8 ? 202601u : 202602u);
     std::vector<uint8_t> h_w(w_bytes);
@@ -74,7 +108,8 @@ void test_type(int ggml_type, const char* name, int n_in, int n_out, bool bench)
     // in fast parity mode leave 25% of tokens completely unplanted to exercise the overflow fallback too!
     for (int t = 0; t < 16; ++t) {
         if (!bench && (t % 4 == 3)) continue;
-        const int target = (t * 7919 + 137) % n_out;
+        // Make single-token parity depend on the last tile in the fast tests.
+        const int target = !bench && t == 0 ? n_out - 1 : (t * 7919 + 137) % n_out;
         if (ggml_type == 8) {
             const int nb = n_in / 32;
             for (int b = 0; b < nb; ++b) {
@@ -169,6 +204,10 @@ void test_type(int ggml_type, const char* name, int n_in, int n_out, bool bench)
             }
             ref_tok[t] = br;
         }
+        if (!bench && T == 1 && ref_tok[0] != n_out - 1) {
+            std::fprintf(stderr, "FAIL %s: last-tile fixture did not win the reference argmax\n", name);
+            std::exit(1);
+        }
 
         if (!strata::kernels::vhead_bitplane_argmax(bh, d_xq, T, d_out, s)) {
             std::fprintf(stderr, "vhead_bitplane_test: launch failed for %s T=%d\n", name, T);
@@ -241,6 +280,11 @@ void test_type(int ggml_type, const char* name, int n_in, int n_out, bool bench)
             std::exit(1);
         }
         ck(cudaStreamEndCapture(s, &graph), "bp cap end");
+#if CUDART_VERSION >= 12030
+        check_stage2(graph, name, GT, GT == 1 ? single_blocks : 32u);
+#else
+        (void) single_blocks;
+#endif
         ck(cudaGraphInstantiate(&exec, graph, 0), "bp graph inst");
         ck(cudaGraphDestroy(graph), "bp graph dest");
 
@@ -269,6 +313,7 @@ void test_type(int ggml_type, const char* name, int n_in, int n_out, bool bench)
                 }
             }
         }
+        std::printf("  %s T=%d: two graph replays matched native argmax\n", name, GT);
         ck(cudaGraphExecDestroy(exec), "bp exec dest");
         ck(cudaFree(d_xq_replay), "free xq_replay");
     }
@@ -289,8 +334,15 @@ int main(int argc, char** argv) {
     }
     const bool full = argc > 1 && std::strcmp(argv[1], "--bench") == 0;
     const int n_out = full ? 248320 : 16384;
-    test_type(8, "Q8_0", 2560, n_out, full);
-    test_type(14, "Q6_K", 2560, n_out, full);
+    const char* flag = std::getenv("STRATA_VHEAD_Q6_WIDE");
+    const bool wide = flag && std::strcmp(flag, "1") == 0;
+#if CUDART_VERSION < 12030
+    std::printf("  stage 2 grid inspection requires CUDA 12.3+, checking parity only\n");
+#endif
+    test_type(8, "Q8_0", 2560, n_out, full, 32u);
+    test_type(14, "Q6_K", 2560, n_out, full, wide ? (full ? 512u : 256u) : 32u);
+    // Four more tiles than 512 blocks can cover in one pass (four warps per block).
+    if (!full) test_type(14, "Q6_K", 2048, 32832, false, wide ? 512u : 32u);
     std::printf("vhead_bitplane_test: ok\n");
     return 0;
 }
