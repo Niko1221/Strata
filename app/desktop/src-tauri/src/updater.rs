@@ -790,6 +790,17 @@ fn open_helper_window_on_main_thread(app: &AppHandle, host_port: u16, session: &
         .map_err(|_| "the helper window did not open on the UI thread in time".to_string())?
 }
 
+fn open_monitor_window_on_main_thread(app: &AppHandle, host_port: u16) -> Result<(), String> {
+    let (sent, received) = mpsc::sync_channel(1);
+    let app_for_main = app.clone();
+    app.run_on_main_thread(move || {
+        let result = crate::open_monitor_window(&app_for_main, host_port);
+        let _ = sent.send(result);
+    }).map_err(|e| format!("could not schedule the monitor window: {e}"))?;
+    received.recv_timeout(Duration::from_secs(5))
+        .map_err(|_| "the monitor window did not open on the UI thread in time".to_string())?
+}
+
 /// Parse an allowed window-chrome command from `/shell/window?action=...`.
 pub(crate) fn parse_window_action(raw: &str) -> Option<&'static str> {
     match raw.trim() {
@@ -994,6 +1005,12 @@ fn handle(
             match open_helper_window_on_main_thread(app, host_port, &session, &helper, &name) {
                 Ok(()) => respond(&mut stream, "200 OK", &serde_json::json!({ "opened": true })),
                 Err(e) => respond(&mut stream, "400 Bad Request", &serde_json::json!({ "error": e })),
+            }
+        }
+        ("POST", p) if p == "/shell/monitor-window" || p.starts_with("/shell/monitor-window?") => {
+            match open_monitor_window_on_main_thread(app, host_port) {
+                Ok(()) => respond(&mut stream, "200 OK", &serde_json::json!({ "opened": true })),
+                Err(e) => respond(&mut stream, "500 Internal Server Error", &serde_json::json!({ "opened": false, "error": e })),
             }
         }
         ("POST", p) if p.starts_with("/shell/title") => {

@@ -252,6 +252,7 @@ async function shellState() {
     port: PORT, defaultPort: DEFAULT_PORT,
     pinnedPort: saved.port || null, minimizeToTray: saved.tray,
     autoStart: saved.autoStart === true,
+    startMinimized: saved.startMinimized === true,
     windowDrawing: saved.windowDrawing ?? 'auto',
     ...(saved.windowDrawingFallback ? { windowDrawingFallback: true } : {}),
     portNotice: parsePortNotice(process.env.STRATA_PORT_NOTICE),
@@ -2877,6 +2878,7 @@ async function api(req, res, path, method, url) {
     const result = await appUi.windowAction(typeof b.action === 'string' ? b.action : '');
     return json(res, result.status ?? 200, result);
   }
+  if (is('POST', '/api/shell/monitor-window')) return answer(() => appUi.openMonitorWindow(), 502);
   /* The mode holds from the next tool call on, goal and helpers included (setMode). */
   if (is('POST', '/api/chat/mode')) {
     const b = await readBody(req);

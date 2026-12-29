@@ -90,6 +90,28 @@ fn open_helper_window(app: &tauri::AppHandle, port: u16, session_id: &str, helpe
     Ok(())
 }
 
+/// Opens a reusable floating native window showing live Monitor metrics (#12338).
+fn open_monitor_window(app: &tauri::AppHandle, port: u16) -> Result<(), String> {
+    const LABEL: &str = "monitor";
+    if let Some(window) = app.get_webview_window(LABEL) {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+        return Ok(());
+    }
+    let mut url: tauri::Url = format!("http://127.0.0.1:{port}/").parse().map_err(|_| "The monitor window address is invalid.")?;
+    url.query_pairs_mut().append_pair("monitorWindow", "1");
+    let token = app.try_state::<WindowToken>().map(|t| t.0.clone()).unwrap_or_default();
+    WebviewWindowBuilder::new(app, LABEL, WebviewUrl::External(url))
+        .initialization_script(window_token_script(port, &token))
+        .title("Strata Monitor")
+        .inner_size(560.0, 680.0)
+        .min_inner_size(380.0, 420.0)
+        .build()
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 /// The kill-on-close Job Object that holds everything this app starts (Windows). Its only handle is this process's,
 /// which the system closes however the process ends; closing the last handle ends every process in the job.
 #[cfg(windows)]
@@ -1297,11 +1319,17 @@ fn run_embedded() {
                 }
             };
             let shell_token = handle.state::<ShutdownToken>().0.lock().map(|t| t.clone().unwrap_or_default()).unwrap_or_default();
-            if let Err(e) = open_window(app, port, &shell_token) {
+            let prefs = shell::read_prefs();
+            let cli_args: Vec<String> = std::env::args().collect();
+            let start_min = shell::start_minimized_requested(&cli_args, &prefs);
+            if let Err(e) = open_window(app, port, &shell_token, start_min) {
                 kill_host(&handle);
                 desktoplog::startup_failed(&format!("the Strata window could not be opened: {e}"))
             }
             tray::setup(app.handle(), port);
+            if start_min {
+                shell::apply_start_minimized(app.handle(), prefs.minimize);
+            }
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -1352,10 +1380,11 @@ fn devtools_wanted(value: Option<&str>) -> bool {
 
 /// The one window, on the host's own origin so the page and its API share an origin exactly as the browser build does.
 #[cfg_attr(windows, allow(unused_variables))]
-fn open_window(app: &tauri::App, port: u16, shell_token: &str) -> Result<(), Box<dyn std::error::Error>> {
+fn open_window(app: &tauri::App, port: u16, shell_token: &str, start_minimized: bool) -> Result<(), Box<dyn std::error::Error>> {
     let origin = format!("http://127.0.0.1:{port}");
     let url = origin.parse().expect("a valid loopback URL");
     let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url)).title("Strata").inner_size(1440.0, 920.0).min_inner_size(900.0, 600.0)
+        .visible(!start_minimized)
         .devtools(devtools_wanted(std::env::var("STRATA_DEVTOOLS").ok().as_deref()))
         .initialization_script(window_token_script(port, &app.try_state::<WindowToken>().map(|t| t.0.clone()).unwrap_or_default()));
     // Integrated custom top window chrome on Windows (borderless with native shadow/Aero Snap) and macOS (overlay traffic lights);
@@ -1701,8 +1730,13 @@ fn run_window_process() -> ! {
                     eprintln!("[strata] the app updater could not be registered with the host: {e}");
                 }
             }
-            open_window(app, port, &token)?;
+            let prefs = shell::read_prefs();
+            let start_min = prefs.start_minimized || std::env::var("STRATA_START_MINIMIZED").ok().as_deref() == Some("1");
+            open_window(app, port, &token, start_min)?;
             tray::setup(app.handle(), port);
+            if start_min {
+                shell::apply_start_minimized(app.handle(), prefs.minimize);
+            }
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -1710,6 +1744,11 @@ fn run_window_process() -> ! {
             if window.label() == "main" && matches!(event, tauri::WindowEvent::Focused(true)) {
                 if let Some(webview) = window.app_handle().get_webview_window("main") {
                     let _ = webview.eval(WINDOW_FOCUS_SCRIPT);
+                }
+            }
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() == "main" && shell::read_prefs().tray && tray::hide(window.app_handle()) {
+                    api.prevent_close();
                 }
             }
             if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
