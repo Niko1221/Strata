@@ -329,15 +329,25 @@ def plan_nemochonk(
 
 
 #: The flags the Metal engine really parses (nc/metal nc_engine.mm main()): --model PACK, --ctx N, --serve (serve puts it first), --spec-pack DMTP5,
-#: --kv-resident N, --kv-grow, --no-kv-grow, and the developer ones (--eos, --no-mps, --no-mpp, --no-pipe, --metallib FILE).
+#: --vision VISION, --vision-mode cpu|gpu, --no-vision, --kv-resident N, --kv-grow, --no-kv-grow, and developer flags.
 METAL_ENGINE_FLAGS = {
     "model": "--model", "ctx": "--ctx", "eos": "--eos", "metallib": "--metallib", "dmtp5": "--spec-pack",
+    "vision": "--vision", "vision_mode": "--vision-mode", "no_vision": "--no-vision",
     "kv_resident": "--kv-resident", "kv_grow": "--kv-grow", "no_kv_grow": "--no-kv-grow",
 }
 
 
-def metal_args(ctx: int, dmtp5_path=None) -> list[str]:
-    return [METAL_ENGINE_FLAGS["ctx"], str(int(ctx))] + ([METAL_ENGINE_FLAGS["dmtp5"], str(dmtp5_path)] if dmtp5_path else [])
+def metal_args(ctx: int, dmtp5_path=None, vision_path=None, vision_mode: str | None = None, *, no_vision: bool = False) -> list[str]:
+    out = [METAL_ENGINE_FLAGS["ctx"], str(int(ctx))]
+    if dmtp5_path:
+        out += [METAL_ENGINE_FLAGS["dmtp5"], str(dmtp5_path)]
+    if vision_path:
+        out += [METAL_ENGINE_FLAGS["vision"], str(vision_path)]
+        if vision_mode in ("cpu", "gpu"):
+            out += [METAL_ENGINE_FLAGS["vision_mode"], vision_mode]
+    elif no_vision:
+        out.append(METAL_ENGINE_FLAGS["no_vision"])
+    return out
 
 
 def dmtp5_wanted_metal(choice) -> bool:
@@ -504,8 +514,8 @@ def plan(build: str, cards, ram_gib: float, *, ctx: int = F.DEFAULT_CONTEXT, slo
     if build not in F.ALL_MODEL_FILES:
         raise KeyError(build)
     tier = tier_flag(tier)
-    if backend == "metal":                              # the Mac engine: one pool, no pictures, the engine's own KV (nothing to choose); drafting ON unless said off (DEFAULT_DMTP5_METAL)
-        unified, mac, vision, dmtp5 = True, True, False, ("on" if dmtp5_wanted_metal(dmtp5) else "off")
+    if backend == "metal":                              # the Mac engine: one pool, supports --vision (#11505, #12287); drafting ON unless said off (DEFAULT_DMTP5_METAL)
+        unified, mac, dmtp5 = True, True, ("on" if dmtp5_wanted_metal(dmtp5) else "off")
     if kv not in F.KV_FORMATS:
         kv = F.DEFAULT_KV
     slots = max(1, min(int(slots or 1), F.PARALLEL_MAX))
@@ -643,7 +653,7 @@ def plan(build: str, cards, ram_gib: float, *, ctx: int = F.DEFAULT_CONTEXT, slo
             "tier": chosen, "tier_mode": MODE_OF[chosen], "tier_flag": tier, "ctx": want_ctx, "kv": kv, "slots": slots, "elastic": elastic,
             "kv_resident": kv_res_explicit, "kv_resident_auto": kv_res_auto, "kv_grow": kv_grow,
             "dmtp5": use_dmtp5, "dmtp5_refused": refused, "vram_hold_gib": round(hold, 2), "vision": bool(vision), "vision_device": vdev if vision else None, "vision_ram_gib": round(vision_ram, 2),
-            "vision_words": (F.METAL_NO_PICTURES_WORDS if backend == "metal" else vision_words(vdev, bool(vision))), "backend": backend, "vram_use_gib": round(vram_use, 2), "ram_use_gib": round(ram_use, 2), "ssd_gib": round(ssd, 2), "experts_gib": round(experts, 2),
+            "vision_words": vision_words(vdev, bool(vision)), "backend": backend, "vram_use_gib": round(vram_use, 2), "ram_use_gib": round(ram_use, 2), "ssd_gib": round(ssd, 2), "experts_gib": round(experts, 2),
             "profile": profile, "ram_reserve_gib": round(keep, 2), "ram_free_gib": round(free_ram, 2),
             "ram_budget_gib": F.pinned_ram_gib(experts, ram, ram_available_gib, profile=profile, user_reserve_gib=ram_reserve_gib, extra_gib=vision_ram + embd_ram) if not unified else 0.0,
             "experts_vram_gib": round(exp_vram, 2), "experts_ram_gib": round(exp_ram, 2), "resident_pct": round(resident_pct, 1), "fits": fits, "need_more_gib": round(need_more, 2),
@@ -703,11 +713,13 @@ def launch_plan(build: str, gpus: list[dict], ram_gib: float, *, backend: str = 
     """The whole plan of a start: our placement words and numbers (`plan`) with the engine arguments of a pack start (`pack_args`: ncx's flags, PACK_ENGINE_FLAGS).  `gpus`: dicts with index,
     vram_gb, compute_cap ... (empty for a unified-memory PC or no card).  The DMTP5 / Vision paths are written only when they are given (a file that is not there is no flag).
     Keys of `plan`, plus args, mode (single_gpu | peer_direct | split_pipeline), note, ram_needed_gb, ram_ok."""
-    if backend == "metal":                               # a Mac: `--ctx N [--spec-pack DMTP5]` (METAL_ENGINE_FLAGS); no pictures, one pool; drafting on by default when the shard is there
+    if backend == "metal":                               # a Mac: `--ctx N [--spec-pack DMTP5] [--vision VISION]`, one pool; drafting & vision on by default when shards are there (#11505, #12287)
         want = dmtp5_wanted_metal(dmtp5)
-        p = plan(build, [], ram_gib, ctx=ctx, vision=False, dmtp5="on" if want else "off", kv=kv, tier=tier, unified=True, mac=True, disk_free_gib=disk_free_gib, backend="metal")
+        p = plan(build, [], ram_gib, ctx=ctx, vision=vision, vision_device_choice=vision_device_choice, dmtp5="on" if want else "off", kv=kv, tier=tier, unified=True, mac=True, disk_free_gib=disk_free_gib, backend="metal")
         use = bool(want and dmtp5_path)
-        return {**p, "args": metal_args(p["ctx"], dmtp5_path if use else None), "mode": "metal_unified", "note": "Apple Silicon: one memory pool, Metal engine (serve line protocol)",
+        use_vis = bool(vision and vision_path)
+        vmode = p.get("vision_device") if use_vis and vision_device_choice in ("cpu", "gpu") else None
+        return {**p, "args": metal_args(p["ctx"], dmtp5_path if use else None, vision_path if use_vis else None, vmode), "mode": "metal_unified", "note": "Apple Silicon: one memory pool, Metal engine (serve line protocol)",
                 "ram_needed_gb": round(p["vram_use_gib"], 1), "ram_ok": float(ram_gib or 0) >= p["vram_use_gib"] * 0.9, "dmtp5": use, "dmtp5_planned": want, "mtp": use, "promote": 0}
     cards = [] if unified else [_vram_gib(g) for g in (gpus or [])]
     reserve_gib = (float(vram_reserve_mib) / 1024.0) if vram_reserve_mib not in (None, "") and float(vram_reserve_mib) > 0 else None          # the person's "GPU memory for other apps"

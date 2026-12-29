@@ -253,12 +253,10 @@ TIER_ABOUT = {"auto": "Strata chooses from your video memory, RAM and disk", "vr
 KV_FORMATS = ("bf16", "q8_0", "q4_0")        # what strata-nemochonk --kv takes (PR #10138 engine, nc_main.cpp); the pack ABI's fp8 / k8v4 are not parsed by it
 DEFAULT_KV = "bf16"
 BACKENDS = ("cuda", "hip", "metal", "sycl")
-#: The Metal engine (nc/metal 0048114509, frozen): its own program `strata-nemochonk-metal` (`--version` says "strata-nemochonk-metal <version>", which shape_engine's check accepts: it starts with
-#: strata-nemochonk), the kernel library nc_kernels.metallib beside it.  It speaks serve's `--serve` line protocol only (INFO ... backend=metal, READY <ctx> stop, GEN / STOP / QUIT; no HTTP --port), reads
-#: NO pictures (no --mmproj, no image= key), has no logprobs; one memory pool (a Mac's unified memory).  Since sp/metal (12-19) its --serve drafts with the DMTP5 shard when it is given
-#: `--spec-pack DMTP5.strata` (greedy, the answer is the plain answer; it backs off to plain decoding when drafting loses).  Its flags: nemochonk_fit.METAL_ENGINE_FLAGS.
+#: The Metal engine (`strata-nemochonk-metal`): speaks serve's `--serve` line protocol (INFO ... backend=metal, READY <ctx> stop hold, GEN / STOP / QUIT; no HTTP --port),
+#: supports DMTP5 drafting (`--spec-pack DMTP5.strata`) and Pixtral vision (`--vision Vision.strata`, `#11505` / `#12287`). Its flags: nemochonk_fit.METAL_ENGINE_FLAGS.
 METAL_EXE = "strata-nemochonk-metal"
-METAL_NO_PICTURES_WORDS = "pictures are not on the Mac yet"
+METAL_NO_PICTURES_WORDS = "pictures are not on the Mac yet"  # legacy constant retained for backwards imports; Metal supports --vision (#11505, #12287)
 METAL_NO_DRAFTING_WORDS = "drafting is off (--mtp on turns it on; it needs the 1 GiB DMTP5 file)"
 METAL_DRAFTING_WORDS = "drafting (DMTP5) is on: the 1 GiB DMTP5 file drafts, the answers stay the same (--mtp off turns it off)"
 #: THE switch (coordinator, 2026-12-18): which engine backends this release SHIPS a package for, per platform row of the feed.  Control, the launcher, setup, the model table (strata_mcp.py) and the app's fit

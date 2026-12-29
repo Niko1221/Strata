@@ -221,11 +221,12 @@ class ServeWithTheNcxEngine(unittest.TestCase):
         self.assertNotIn(IMG, got[0])                                             # the typed [IMG] is text
 
 
-    def test_expands_in_serve_covers_ncx_and_ncsy(self):
+    def test_expands_in_serve_covers_ncx_ncsy_and_metal(self):
         self.assertTrue(NI.expands_in_serve({"engine": "ncx-serve-0"}))
         self.assertTrue(NI.expands_in_serve({"engine": "ncsy-serve-0"}))
+        self.assertTrue(NI.expands_in_serve({"engine": "strata-nemochonk-serve-0", "backend": "metal"}))
         self.assertFalse(NI.expands_in_serve({"engine": "strata-nemochonk-serve-0"}))
-        self.assertFalse(NI.expands_in_serve({"engine": "strata-nemochonk-metal"}))
+        self.assertFalse(NI.expands_in_serve({"engine": "strata-nemochonk-serve-0", "backend": "cuda"}))
         self.assertFalse(NI.expands_in_serve(None))
 
     def test_responses_function_call_output_images_emit_img_placeholders(self):

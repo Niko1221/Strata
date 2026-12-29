@@ -403,14 +403,26 @@ def apply_nemochonk_choices(cfg: dict, args: list, s: S.LaunchSettings) -> dict:
             del args[at:at + (2 if takes_value and at + 1 < len(args) and not args[at + 1].startswith("--") else 1)]
 
     mtp_choice = S.nemochonk_mtp_choice(s)
-    if str(cfg.get("backend") or "").lower() == "metal":      # the Mac engine takes `--model PACK --ctx N [--spec-pack DMTP5] [--kv-resident N] [--kv-grow|--no-kv-grow]` (nemochonk_fit.METAL_ENGINE_FLAGS)
+    if str(cfg.get("backend") or "").lower() == "metal":      # the Mac engine takes `--model PACK --ctx N [--spec-pack DMTP5] [--vision VISION] [--kv-resident N] [--kv-grow|--no-kv-grow]`
         mf = NFIT.METAL_ENGINE_FLAGS
         if s.context:
             put(mf["ctx"], str(max(NFIT.MIN_CONTEXT, min(int(s.context), NF.MAX_CONTEXT))))
         for gone in ("--mtp", "--mtp-depth", "--mtp-dir", "--mtp-gguf", "--mmproj", "--elastic", "--kv", "--gpus", "--gpu-ids", "--promote", "--dmtp5"):
             drop(gone)
-        for key in (NF.VISION_CONFIG_KEY, NF.VISION_DEVICE_KEY, NF.VISION_RAM_KEY):
-            cfg.pop(key, None)
+        if s.vision == "off":
+            drop(mf["vision"])
+            drop(mf["vision_mode"])
+            for key in (NF.VISION_CONFIG_KEY, NF.VISION_DEVICE_KEY, NF.VISION_RAM_KEY):
+                cfg.pop(key, None)
+            if mf["no_vision"] not in args:
+                args.append(mf["no_vision"])
+        elif s.vision in ("cpu", "gpu"):
+            args[:] = [a for a in args if a != mf["no_vision"]]
+            cfg[NF.VISION_DEVICE_KEY] = s.vision
+            if cfg.get(NF.VISION_CONFIG_KEY):
+                put(mf["vision_mode"], s.vision)
+        elif s.vision in ("on", "yes"):
+            args[:] = [a for a in args if a != mf["no_vision"]]
         if getattr(s, "kv_resident", None) is not None:
             put(mf["kv_resident"], str(int(s.kv_resident)))
             cfg["kv_resident"] = int(s.kv_resident)
@@ -2101,9 +2113,7 @@ class Runner:
             row = pick_row(self.catalog.rows(), s)
             images = bool(row.images) if row is not None else False
             s.vision = ("on" if images else "off") if self.is_native_strata_family() else self.catalog.picture_default(images)
-        if self.is_nemochonk() and self.nemochonk_on_mac():
-            s.vision = "off"                                                # the frozen Mac engine reads no pictures: "pictures are not on the Mac yet"
-        elif self.is_nemochonk() and s.vision in ("on", "yes"):
+        if self.is_nemochonk() and s.vision in ("on", "yes"):
             s.vision = self.nemochonk_vision_device()                      # the owner rule: a card under 24 GB reads pictures on the processor, 24 GB or more (and a unified-memory PC) on the card
         return s.vision
 
