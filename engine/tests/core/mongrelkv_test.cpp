@@ -1159,6 +1159,110 @@ void test_mhsp_saved_conversation_and_strata_cache_isolation(const fs::path& con
     ++g_passed;
 }
 
+void test_pr_review_security_regressions(const fs::path& conf) {
+    const fs::path tmp = make_temp_dir("strata_mk_pr_review");
+    struct Cleanup { fs::path p; ~Cleanup() { std::error_code ec; fs::remove_all(p, ec); } } clean{tmp};
+
+    // 1. mongrelkv_read_hmac_key_file enforces O_NOFOLLOW, S_ISREG, 0600, and 4096 B ceiling.
+    const fs::path key_ok = tmp / "hmac_ok.key";
+    write_raw_file(key_ok, "secret\n", 7u);
+    ::chmod(key_ok.c_str(), 0600);
+    std::string out_key, err;
+    T_CHECK_MSG(mongrelkv_read_hmac_key_file(key_ok.string(), out_key, err) == MongrelKvStatus::Ok, err);
+    T_CHECK(out_key == "secret");
+
+    const fs::path key_644 = tmp / "hmac_644.key";
+    write_raw_file(key_644, "secret", 6u);
+    ::chmod(key_644.c_str(), 0644);
+    T_CHECK(mongrelkv_read_hmac_key_file(key_644.string(), out_key, err) == MongrelKvStatus::SecurityViolation);
+
+    const fs::path key_sym = tmp / "hmac_sym.key";
+    fs::create_symlink(key_ok, key_sym);
+    T_CHECK(mongrelkv_read_hmac_key_file(key_sym.string(), out_key, err) == MongrelKvStatus::SecurityViolation);
+
+    const fs::path key_fifo = tmp / "hmac_fifo.key";
+    T_CHECK(::mkfifo(key_fifo.c_str(), 0600) == 0);
+    T_CHECK(mongrelkv_read_hmac_key_file(key_fifo.string(), out_key, err) == MongrelKvStatus::SecurityViolation);
+
+    // 2. Hybrid MHSP envelope<->manifest cross-check in mongrelkv_load_and_verify.
+    const fs::path allow = tmp / "allow";
+    fs::create_directories(allow);
+    const auto mhsp = read_raw_file(conf / "positive" / "mhsp_v1.mhsp");
+    mk_mhsp_page_t mp{};
+    T_CHECK(mk_mhsp_decode(mhsp.data(), mhsp.size(), &mp) == MK_OK);
+    char m_hex[65], t_hex[65], a_hex[65], p_hex[65];
+    mk_hex_encode(mp.envelope.model_fingerprint, MK_SHA256_BYTES, m_hex);
+    mk_hex_encode(mp.envelope.tokenizer_fingerprint, MK_SHA256_BYTES, t_hex);
+    mk_hex_encode(mp.envelope.adapter_fingerprint, MK_SHA256_BYTES, a_hex);
+    mk_hex_encode(mp.envelope.prefix_token_sha256, MK_SHA256_BYTES, p_hex);
+    const uint32_t n_pos = mp.envelope.n_pos;
+    const uint32_t tmax = mp.envelope.tmax;
+    mk_mhsp_page_free(&mp);
+
+    const std::string raw_txt = "mhsp hybrid provenance raw bytes";
+    uint8_t raw_sha[MK_SHA256_BYTES], comb_sha[MK_SHA256_BYTES];
+    mk_sha256(reinterpret_cast<const uint8_t*>(raw_txt.data()), raw_txt.size(), raw_sha);
+    mk_combined_page_checksum(reinterpret_cast<const uint8_t*>(raw_txt.data()), raw_txt.size(),
+                              mhsp.data(), mhsp.size(), comb_sha);
+    char raw_hex[65], comb_hex[65];
+    mk_hex_encode(raw_sha, MK_SHA256_BYTES, raw_hex);
+    mk_hex_encode(comb_sha, MK_SHA256_BYTES, comb_hex);
+
+    auto write_hybrid_case = [&](const std::string& stem, uint32_t mf_npos, const char* fam,
+                                 const char* mf_model, int mf_origin) {
+        write_raw_file(allow / (stem + ".mhsp"), mhsp.data(), mhsp.size());
+        write_raw_file(allow / (stem + ".raw"), raw_txt.data(), raw_txt.size());
+        const std::string mf =
+            std::string("{\"memory_id\":1,\"revision_id\":1,\"parent_id\":null,\"lineage_id\":1,") +
+            "\"principal_scope\":[1,1],\"policy_generation\":1,\"transaction_generation\":1," +
+            "\"valid_from_ts\":0,\"valid_to_ts\":0," +
+            "\"content_hash\":\"" + raw_hex + "\"," +
+            "\"source_byte_ranges\":[],\"tokenizer_fingerprint\":\"" + t_hex + "\"," +
+            "\"token_ids\":[],\"byte_token_map\":[],\"embedder_fingerprint\":\"\"," +
+            "\"representation_kind\":\"qwen4_hybrid_state\"," +
+            "\"model_fingerprint\":\"" + mf_model + "\"," +
+            "\"adapter_fingerprint\":\"" + a_hex + "\"," +
+            "\"layer_set\":[],\"shape\":[],\"dtype\":\"fp32\",\"quantization\":\"none\"," +
+            "\"position_contract\":\"prefix_only\",\"payload_reference\":\"" + stem + ".mhsp\"," +
+            "\"checksum\":\"" + comb_hex + "\"," +
+            "\"manifest_schema\":1,\"prefix_token_sha256\":\"" + p_hex + "\"," +
+            "\"n_pos\":" + std::to_string(mf_npos) +
+            ",\"tmax\":" + std::to_string(tmax) +
+            ",\"enable_thinking\":false,\"family\":\"" + fam + "\"" +
+            (mf_origin != 0 ? ",\"captured_token_origin\":" + std::to_string(mf_origin) : "") +
+            "}";
+        write_raw_file(allow / (stem + ".manifest.json"), mf.data(), mf.size());
+    };
+
+    MongrelKvPolicy pol;
+    pol.allowed_dirs = {allow.string()};
+    MongrelKvLoadRequest req;
+    MongrelKvLoadedPage loaded;
+
+    write_hybrid_case("good_h", n_pos, "qwen4", m_hex, 0);
+    req.page_path = "good_h.mhsp";
+    T_CHECK_MSG(mongrelkv_load_and_verify(pol, req, loaded, err) == MongrelKvStatus::Ok, err);
+
+    write_hybrid_case("bad_npos", n_pos + 17u, "qwen4", m_hex, 0);
+    req.page_path = "bad_npos.mhsp";
+    T_CHECK(mongrelkv_load_and_verify(pol, req, loaded, err) == MongrelKvStatus::SecurityViolation);
+
+    write_hybrid_case("bad_fam", n_pos, "cascade", m_hex, 0);
+    req.page_path = "bad_fam.mhsp";
+    T_CHECK(mongrelkv_load_and_verify(pol, req, loaded, err) == MongrelKvStatus::SecurityViolation);
+
+    std::string wrong_m = m_hex;
+    wrong_m[0] = (wrong_m[0] == 'a') ? 'b' : 'a';
+    write_hybrid_case("bad_fp", n_pos, "qwen4", wrong_m.c_str(), 0);
+    req.page_path = "bad_fp.mhsp";
+    T_CHECK(mongrelkv_load_and_verify(pol, req, loaded, err) == MongrelKvStatus::SecurityViolation);
+
+    write_hybrid_case("bad_origin", n_pos, "qwen4", m_hex, 8);
+    req.page_path = "bad_origin.mhsp";
+    T_CHECK(mongrelkv_load_and_verify(pol, req, loaded, err) == MongrelKvStatus::SecurityViolation);
+    ++g_passed;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1176,6 +1280,7 @@ int main(int argc, char** argv) {
     test_security_and_filesystem(conf);
     test_sparse_mkkv_empty_swa_and_glimmer_isolation(conf);
     test_mhsp_saved_conversation_and_strata_cache_isolation(conf);
+    test_pr_review_security_regressions(conf);
 
     std::printf("Strata MongrelKV tests: %s (%d groups passed, %d failed)\n",
                 g_failed == 0 ? "PASS" : "FAIL", g_passed, g_failed);

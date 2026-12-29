@@ -108,6 +108,11 @@ MongrelKvStatus mongrelkv_apply_model_dir_base_fingerprint(const std::string& mo
                                                            MongrelKvPolicy& policy,
                                                            std::string& err);
 
+// Load an HMAC verification key from a 0600 regular file with O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC.
+MongrelKvStatus mongrelkv_read_hmac_key_file(const std::string& path,
+                                             std::string& out_key,
+                                             std::string& err);
+
 // Base64 decoder for `--serve` GEN `mongrel_kv_b64=...` payloads (bounded before allocation).
 bool mongrelkv_base64_decode(const std::string& b64, size_t max_bytes,
                              std::vector<uint8_t>& out, std::string& err);

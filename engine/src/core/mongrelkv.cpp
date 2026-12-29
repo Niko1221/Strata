@@ -25,7 +25,9 @@
 #include <vector>
 
 #if defined(__unix__) || defined(__APPLE__)
+#include <fcntl.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 namespace strata::core {
@@ -872,6 +874,104 @@ MongrelKvStatus mongrelkv_apply_model_dir_base_fingerprint(const std::string& mo
     return MongrelKvStatus::Ok;
 }
 
+MongrelKvStatus mongrelkv_read_hmac_key_file(const std::string& path,
+                                             std::string& out_key,
+                                             std::string& err) {
+    out_key.clear();
+    err.clear();
+    if (path.empty() || has_embedded_nul(path)) {
+        err = "--mongrel-kv-hmac-key-file path must be non-empty";
+        return MongrelKvStatus::SecurityViolation;
+    }
+    constexpr size_t kMaxHmacKeyBytes = 4096u;
+#if defined(__unix__) || defined(__APPLE__)
+    int flags = O_RDONLY;
+#ifdef O_NOFOLLOW
+    flags |= O_NOFOLLOW;
+#endif
+#ifdef O_NONBLOCK
+    flags |= O_NONBLOCK;
+#endif
+#ifdef O_CLOEXEC
+    flags |= O_CLOEXEC;
+#endif
+    const int fd = ::open(path.c_str(), flags);
+    if (fd < 0) {
+        err = "cannot safely open --mongrel-kv-hmac-key-file '" + path + "' (" + std::strerror(errno) + ")";
+        return MongrelKvStatus::SecurityViolation;
+    }
+    struct stat st{};
+    if (::fstat(fd, &st) != 0) {
+        const int e = errno;
+        ::close(fd);
+        err = "cannot fstat --mongrel-kv-hmac-key-file '" + path + "' (" + std::strerror(e) + ")";
+        return MongrelKvStatus::SecurityViolation;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        ::close(fd);
+        err = "--mongrel-kv-hmac-key-file must be a regular file";
+        return MongrelKvStatus::SecurityViolation;
+    }
+    if ((st.st_mode & 0077) != 0) {
+        ::close(fd);
+        err = "--mongrel-kv-hmac-key-file must have owner-only permissions (0600)";
+        return MongrelKvStatus::SecurityViolation;
+    }
+    if (st.st_size <= 0 || static_cast<uint64_t>(st.st_size) > kMaxHmacKeyBytes) {
+        ::close(fd);
+        err = "--mongrel-kv-hmac-key-file is empty or exceeds 4096 bytes";
+        return MongrelKvStatus::SecurityViolation;
+    }
+    std::string raw;
+    raw.reserve(static_cast<size_t>(st.st_size));
+    char buf[1024];
+    for (;;) {
+        const ssize_t n = ::read(fd, buf, sizeof(buf));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            const int e = errno;
+            ::close(fd);
+            err = std::string("read failed on --mongrel-kv-hmac-key-file (") + std::strerror(e) + ")";
+            return MongrelKvStatus::IoError;
+        }
+        if (n == 0) break;
+        if (raw.size() + static_cast<size_t>(n) > kMaxHmacKeyBytes) {
+            ::close(fd);
+            err = "--mongrel-kv-hmac-key-file exceeds 4096 bytes";
+            return MongrelKvStatus::SecurityViolation;
+        }
+        raw.append(buf, static_cast<size_t>(n));
+    }
+    ::close(fd);
+#else
+    FILE* fp = std::fopen(path.c_str(), "rb");
+    if (!fp) {
+        err = "cannot open --mongrel-kv-hmac-key-file '" + path + "'";
+        return MongrelKvStatus::SecurityViolation;
+    }
+    std::string raw;
+    char buf[1024];
+    for (;;) {
+        const size_t n = std::fread(buf, 1, sizeof(buf), fp);
+        if (n == 0) break;
+        if (raw.size() + n > kMaxHmacKeyBytes) {
+            std::fclose(fp);
+            err = "--mongrel-kv-hmac-key-file exceeds 4096 bytes";
+            return MongrelKvStatus::SecurityViolation;
+        }
+        raw.append(buf, n);
+    }
+    std::fclose(fp);
+#endif
+    while (!raw.empty() && (raw.back() == '\n' || raw.back() == '\r')) raw.pop_back();
+    if (raw.empty()) {
+        err = "--mongrel-kv-hmac-key-file is empty";
+        return MongrelKvStatus::SecurityViolation;
+    }
+    out_key = std::move(raw);
+    return MongrelKvStatus::Ok;
+}
+
 uint64_t mongrelkv_isolation_tag(const std::string& isolation_salt) noexcept {
     if (isolation_salt.empty()) return 0;
     uint8_t digest[MK_SHA256_BYTES];
@@ -1018,9 +1118,10 @@ MongrelKvStatus mongrelkv_load_and_verify(const MongrelKvPolicy& policy,
     bool has_obs_origin = false;
     uint32_t obs_origin = 0;
     std::string manifest_model_fp;
+    JsonVal mobj;
+    const bool hmac_active = policy.require_hmac || !policy.hmac_key.empty();
 
     if (has_manifest) {
-        JsonVal mobj;
         if (!parse_json_object(manifest_bytes.data(), manifest_bytes.size(), mobj)) {
             err = "malformed sidecar manifest JSON or duplicate JSON keys";
             return MongrelKvStatus::SecurityViolation;
@@ -1047,7 +1148,6 @@ MongrelKvStatus mongrelkv_load_and_verify(const MongrelKvPolicy& policy,
             obs_origin = static_cast<uint32_t>(cto->ival);
         }
         // RFC 2104 HMAC-SHA256 verification via canonical mongrelkv.h verifier.
-        const bool hmac_active = policy.require_hmac || !policy.hmac_key.empty();
         if (hmac_active) {
             if (policy.hmac_key.empty()) {
                 err = "empty HMAC key rejected fail closed";
@@ -1192,7 +1292,8 @@ MongrelKvStatus mongrelkv_load_and_verify(const MongrelKvPolicy& policy,
         return MongrelKvStatus::InvalidRequest;
     }
 
-    // Spec/SECURITY.md section 2.3: Hybrid manifests (MHSP/CHSP) MUST have captured_token_origin == None or 0.
+    // Spec/SECURITY.md section 2.3: Hybrid manifests (MHSP/CHSP) MUST have captured_token_origin == None or 0,
+    // and binary hybrid envelope fields MUST match both policy expectations and any declared sidecar manifest fields.
     if (fmt == MongrelKvFormat::Mhsp || fmt == MongrelKvFormat::Chsp) {
         if (obs_origin != 0u) {
             err = "hybrid manifest captured_token_origin must be absent, null, or 0";
@@ -1201,6 +1302,108 @@ MongrelKvStatus mongrelkv_load_and_verify(const MongrelKvPolicy& policy,
         if (req.pos_offset != 0) {
             err = "hybrid pages require pos_offset == 0";
             return MongrelKvStatus::InvalidRequest;
+        }
+        mk_hybrid_envelope_t hyb_env{};
+        const mk_status_t est = mk_hybrid_envelope_decode(page_bytes.data(), page_bytes.size(), &hyb_env);
+        if (est != MK_OK) {
+            err = std::string("hybrid envelope decode failed: ") + mk_status_str(est);
+            return map_mk_status(est);
+        }
+        auto check_env_fp = [&](const std::string& want_hex, const uint8_t got[MK_FINGERPRINT_BYTES],
+                                const char* label) -> bool {
+            if (want_hex.empty()) return true;
+            std::string norm;
+            if (!check_hex64_str(want_hex, norm)) {
+                err = std::string("invalid ") + label + " hex digest";
+                return false;
+            }
+            uint8_t want_b[MK_FINGERPRINT_BYTES];
+            if (mk_hex_decode_32(norm.c_str(), want_b) != MK_OK ||
+                !mk_ct_eq(got, want_b, MK_FINGERPRINT_BYTES)) {
+                err = std::string("hybrid envelope ") + label + " mismatch";
+                return false;
+            }
+            return true;
+        };
+        if (!check_env_fp(policy.expected_model_fingerprint, hyb_env.model_fingerprint, "model_fingerprint") ||
+            !check_env_fp(policy.expected_tokenizer_fingerprint, hyb_env.tokenizer_fingerprint, "tokenizer_fingerprint") ||
+            !check_env_fp(policy.expected_adapter_fingerprint, hyb_env.adapter_fingerprint, "adapter_fingerprint")) {
+            return MongrelKvStatus::SecurityViolation;
+        }
+        if (has_manifest) {
+            if (const JsonVal* jn = mobj.get("n_pos"); jn && jn->kind != JsonVal::Kind::Null) {
+                if (jn->kind != JsonVal::Kind::Number || !jn->is_int || jn->ival < 0 ||
+                    static_cast<uint64_t>(jn->ival) != hyb_env.n_pos) {
+                    err = "hybrid manifest n_pos does not match binary envelope";
+                    return MongrelKvStatus::SecurityViolation;
+                }
+            }
+            if (const JsonVal* jt = mobj.get("tmax"); jt && jt->kind != JsonVal::Kind::Null) {
+                if (jt->kind != JsonVal::Kind::Number || !jt->is_int || jt->ival < 0 ||
+                    static_cast<uint64_t>(jt->ival) != hyb_env.tmax) {
+                    err = "hybrid manifest tmax does not match binary envelope";
+                    return MongrelKvStatus::SecurityViolation;
+                }
+            }
+            if (const JsonVal* jf = mobj.get("family"); jf && jf->kind != JsonVal::Kind::Null) {
+                const char* exp_fam = (fmt == MongrelKvFormat::Mhsp) ? "qwen4" : "cascade";
+                if (jf->kind != JsonVal::Kind::String || jf->sval != exp_fam) {
+                    err = "hybrid manifest family does not match binary envelope";
+                    return MongrelKvStatus::SecurityViolation;
+                }
+            }
+            if (const JsonVal* jr = mobj.get("representation_kind");
+                jr && jr->kind == JsonVal::Kind::String && !jr->sval.empty()) {
+                const char* exp_rep = (fmt == MongrelKvFormat::Mhsp) ? "qwen4_hybrid_state" : "cascade_hybrid_state";
+                if (jr->sval != exp_rep) {
+                    err = "hybrid manifest representation_kind does not match binary envelope";
+                    return MongrelKvStatus::SecurityViolation;
+                }
+            }
+            auto check_mf_fp = [&](const char* key, const uint8_t env_fp[MK_FINGERPRINT_BYTES],
+                                   bool allow_empty) -> bool {
+                const JsonVal* jv = mobj.get(key);
+                if (!jv || jv->kind == JsonVal::Kind::Null) return true;
+                if (jv->kind != JsonVal::Kind::String) {
+                    err = std::string("hybrid manifest ") + key + " must be a string";
+                    return false;
+                }
+                if (allow_empty && jv->sval.empty()) return true;
+                return check_env_fp(jv->sval, env_fp, key);
+            };
+            if (!check_mf_fp("model_fingerprint", hyb_env.model_fingerprint, true) ||
+                !check_mf_fp("tokenizer_fingerprint", hyb_env.tokenizer_fingerprint, true) ||
+                !check_mf_fp("adapter_fingerprint", hyb_env.adapter_fingerprint, true) ||
+                !check_mf_fp("prefix_token_sha256", hyb_env.prefix_token_sha256, false)) {
+                return MongrelKvStatus::SecurityViolation;
+            }
+            // When the manifest is a full canonical MemoryPageManifest (or HMAC is active),
+            // also run canonical mk_verify_manifest_bundle(..., is_hybrid_page = 1).
+            if (hmac_active || mobj.get("memory_id") != nullptr) {
+                mk_bundle_policy_t bpol{};
+                bpol.is_hybrid_page = 1;
+                if (!policy.expected_model_fingerprint.empty()) {
+                    bpol.expected_model_fingerprint = policy.expected_model_fingerprint.c_str();
+                }
+                if (!policy.expected_tokenizer_fingerprint.empty()) {
+                    bpol.expected_tokenizer_fingerprint = policy.expected_tokenizer_fingerprint.c_str();
+                }
+                if (!policy.expected_adapter_fingerprint.empty()) {
+                    bpol.expected_adapter_fingerprint = policy.expected_adapter_fingerprint.c_str();
+                }
+                mk_manifest_t mf{};
+                const mk_status_t bst = mk_verify_manifest_bundle(
+                    page_bytes.data(), page_bytes.size(),
+                    manifest_bytes.data(), manifest_bytes.size(),
+                    has_raw_sidecar ? raw_sidecar_bytes.data() : nullptr,
+                    has_raw_sidecar ? raw_sidecar_bytes.size() : 0u,
+                    has_raw_sidecar ? 1 : 0, &bpol, &mf);
+                mk_manifest_free(&mf);
+                if (bst != MK_OK) {
+                    err = std::string("hybrid manifest/envelope bundle cross-check failed: ") + mk_status_str(bst);
+                    return MongrelKvStatus::SecurityViolation;
+                }
+            }
         }
     } else if (fmt == MongrelKvFormat::Mkkv) {
         const int64_t delta_pos = req.pos_offset - static_cast<int64_t>(obs_origin);

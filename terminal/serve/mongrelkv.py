@@ -31,6 +31,7 @@ from typing import Any
 
 MAX_PAGE_BYTES = 256 * 1024 * 1024
 MAX_MANIFEST_BYTES = 4 * 1024 * 1024
+MAX_HMAC_KEY_FILE_BYTES = 4096
 DEFAULT_STORE_BYTES = 512 * 1024 * 1024
 DEFAULT_STORE_ENTRIES = 256
 
@@ -106,6 +107,7 @@ _THINKING_BUDGET_KEYS = (
     "thinking_token_budget",
     "thinking_budget",
     "thinking_budget_tokens",
+    "max_thinking_tokens",
     "reasoning_max_tokens",
 )
 
@@ -355,6 +357,59 @@ def _read_confined_single_dir(base_dir: str, req_path: str, max_bytes: int) -> b
             os.close(leaf_fd)
         if dir_fd >= 0:
             os.close(dir_fd)
+
+
+def load_hmac_key_file(path: str | Path) -> bytes:
+    """Load an HMAC verification key from a 0600 regular file using O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC."""
+    key_path = str(path).strip()
+    if not key_path or "\x00" in key_path:
+        raise MongrelKVRequestError("--mongrel-kv-hmac-key-file path must be non-empty", code="security_violation")
+    flags = os.O_RDONLY
+    for flag_name in ("O_NOFOLLOW", "O_NONBLOCK", "O_CLOEXEC"):
+        flags |= getattr(os, flag_name, 0)
+    try:
+        fd = os.open(key_path, flags)
+    except OSError as exc:
+        raise MongrelKVRequestError(
+            f"failed to open --mongrel-kv-hmac-key-file {key_path!r} safely: {exc}",
+            code="security_violation",
+        ) from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise MongrelKVRequestError(
+                f"--mongrel-kv-hmac-key-file must be a regular file: {key_path!r}",
+                code="security_violation",
+            )
+        if (st.st_mode & 0o077) != 0:
+            raise MongrelKVRequestError(
+                f"--mongrel-kv-hmac-key-file {key_path!r} must have owner-only permissions (0600)",
+                code="security_violation",
+            )
+        if st.st_size > MAX_HMAC_KEY_FILE_BYTES:
+            raise MongrelKVRequestError(
+                f"--mongrel-kv-hmac-key-file {key_path!r} exceeds {MAX_HMAC_KEY_FILE_BYTES} bytes",
+                code="security_violation",
+            )
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, MAX_HMAC_KEY_FILE_BYTES + 1 - total)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_HMAC_KEY_FILE_BYTES:
+                raise MongrelKVRequestError(
+                    f"--mongrel-kv-hmac-key-file {key_path!r} exceeds {MAX_HMAC_KEY_FILE_BYTES} bytes",
+                    code="security_violation",
+                )
+            chunks.append(chunk)
+    finally:
+        os.close(fd)
+    key = b"".join(chunks).rstrip(b"\r\n")
+    if not key:
+        raise MongrelKVRequestError(f"--mongrel-kv-hmac-key-file {key_path!r} is empty", code="security_violation")
+    return key
 
 
 def _strip_ext(path: str) -> str:
@@ -958,7 +1013,7 @@ def _enforce_no_thinking_request(req: Mapping[str, Any]) -> None:
 
     if "reasoning" in req and req["reasoning"] is not None:
         rsn = req["reasoning"]
-        if not isinstance(rsn, Mapping):
+        if not isinstance(rsn, Mapping) or not rsn:
             raise MongrelKVRequestError(
                 f"reasoning={rsn!r} is incompatible with MongrelKV prefilled pages", code="security_violation"
             )
@@ -973,8 +1028,9 @@ def _enforce_no_thinking_request(req: Mapping[str, Any]) -> None:
                         code="security_violation",
                     )
 
-    if "reasoning_effort" in req:
-        _check_effort_disabled(req["reasoning_effort"], "reasoning_effort")
+    for ek in ("reasoning_effort", "effort", "effort_name"):
+        if ek in req:
+            _check_effort_disabled(req[ek], ek)
 
     oc = req.get("output_config")
     if isinstance(oc, Mapping) and "effort" in oc:
