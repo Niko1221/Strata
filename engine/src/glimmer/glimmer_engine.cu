@@ -6283,6 +6283,11 @@ struct GlimmerEngine::Impl {
                 return;
             }
         }
+        if (!tree_verify_kv_fallback_allowed(active_tree_verify, lkv)) {
+            throw std::runtime_error(
+                "DFlash-2 tree verify requires TC split-K attention for quantized KV mode " +
+                std::string(kv_mode_name(lkv)));
+        }
 
         switch (lkv) {
             case KvMode::Q8_0: {
@@ -6527,7 +6532,7 @@ struct GlimmerEngine::Impl {
                             w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, attn_scale);
                     }
                 } else if (do_split) {
-                    if (w.volta_split70_ok && T >= 1 && T <= kMaxDraft) {
+                    if (w.volta_split70_ok && !active_tree_verify && T >= 1 && T <= kMaxDraft) {
                         const dim3 g1_v70(static_cast<unsigned>((T + 7) / 8),
                                           static_cast<unsigned>(cfg.n_kv),
                                           static_cast<unsigned>(splits));

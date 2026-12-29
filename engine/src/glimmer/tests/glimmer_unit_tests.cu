@@ -6232,6 +6232,28 @@ static void test_tree_nongreedy_e2e_parity(const TempDir& tmp) {
     std::printf("[PASS] test_tree_nongreedy_e2e_parity (ze exact, non-ze graphed GPU, penalized GPU)\n");
 }
 
+// ============================================================================
+// Test 32: Fail-closed guard when quantized-KV tree verify misses TC split-K
+// ============================================================================
+static void test_tree_verify_kv_fallback_fail_closed() {
+    CHECK_TRUE(tree_verify_kv_fallback_allowed(true, KvMode::Fp16),
+               "FP16 fallback must remain allowed during tree verify");
+    for (KvMode qmode : {KvMode::Q8_0, KvMode::Q5_0, KvMode::Q4_0, KvMode::Q4_1, KvMode::NvFp4}) {
+        CHECK_TRUE(!tree_verify_kv_fallback_allowed(true, qmode),
+                   "Quantized KV fallback must fail closed during tree verify");
+        CHECK_TRUE(tree_verify_kv_fallback_allowed(false, qmode),
+                   "Non-tree quantized KV fallback must remain allowed");
+    }
+    CHECK_TRUE(tree_verify_kv_fallback_allowed(false, KvMode::Fp16),
+               "Non-tree FP16 fallback must remain allowed");
+    // Confirm the guard trigger condition: unsupported arch / null buffers return false from launch_gqa16_splitk_tc.
+    CHECK_TRUE(!fatc::launch_gqa16_splitk_tc(
+                   fatc::kKvQ8_0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                   16, 32, 2, 128, 0, 128, true, 1.0f, 8, 7, 0),
+               "launch_gqa16_splitk_tc must return false on unsupported arch / null inputs");
+    std::printf("[PASS] test_tree_verify_kv_fallback_fail_closed\n");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -6302,6 +6324,7 @@ int main(int argc, char** argv) {
         run_if("test_fast_lattice_tree16_parity", [&]() { test_fast_lattice_tree16_parity(); });
         run_if("test_tree_ze_exp_race_exactness", [&]() { test_tree_ze_exp_race_exactness(); });
         run_if("test_tree_nongreedy_e2e_parity", [&]() { test_tree_nongreedy_e2e_parity(tmp); });
+        run_if("test_tree_verify_kv_fallback_fail_closed", [&]() { test_tree_verify_kv_fallback_fail_closed(); });
 
         if (!filter.empty() && ran == 0) {
             std::fprintf(stderr, "[glimmer_unit_tests] no tests matched --filter '%s'\n", filter.c_str());

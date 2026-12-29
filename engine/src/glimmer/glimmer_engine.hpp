@@ -52,6 +52,12 @@ enum class KvMode {
     NvFp4 = 5   // Meta QAD-native Blackwell FP4 global KV (1x16 E2M1+E4M3, 288 B/layer/tok)
 };
 
+// Only the FP16 fallback attention kernels accept DFlash-2 tree ancestor masks.
+// Quantized KV modes must run through fatc::launch_gqa16_splitk_tc or fail closed.
+inline constexpr bool tree_verify_kv_fallback_allowed(bool active_tree_verify, KvMode mode) noexcept {
+    return !active_tree_verify || mode == KvMode::Fp16;
+}
+
 enum class VisionDeviceMode {
     Auto = 0,   // CPU (0 VRAM) on < 23.5 GiB discrete; lazy GPU (120s unload) on >= 23.5 GiB / UMA
     Cpu = 1,
