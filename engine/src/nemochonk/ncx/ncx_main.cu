@@ -3788,8 +3788,14 @@ void Engine::setup_experts() {
 #if defined(STRATA_USE_HIP) && defined(__linux__)
         // Linux AMDGPU/TTM limits total pinned GTT/userptr pages via /sys/module/ttm/parameters/pages_limit (4 KiB pages).
         // Enforce 85% ceiling (reserving full streamed-KV host headroom when kv_stream_on) for both auto and explicit
-        // --ram-gib so pinned experts + lazy host KV never oversubscribe TTM (#12264); overflow stays in pageable RAM.
-        if (ram_budget_gib > 0.0) {
+        // --ram-gib so pinned experts + lazy host KV never oversubscribe TTM (#12264, #11606); overflow stays in pageable RAM.
+        const char* no_ttm_env = std::getenv("NCX_NO_TTM_CAP");
+        const bool no_ttm_cap = no_ttm_env != nullptr && no_ttm_env[0] != '\0' &&
+            std::strcmp(no_ttm_env, "0") != 0 &&
+            std::strcmp(no_ttm_env, "false") != 0 &&
+            std::strcmp(no_ttm_env, "FALSE") != 0 &&
+            std::strcmp(no_ttm_env, "False") != 0;
+        if (ram_budget_gib > 0.0 && !no_ttm_cap) {
             std::ifstream tf("/sys/module/ttm/parameters/pages_limit");
             uint64_t pages = 0;
             if (tf >> pages && pages > 0 && pages < (1ull << 48)) {
