@@ -72,7 +72,9 @@ int main() {
         std::string err;
         strata::prefill::rocblas_tuning::Table ok;
         CHECK(ok.load(path, t.arch, t.version, err));
-        CHECK(ok.rows().size() == (std::string(t.arch) == "gfx1031" ? 104u : 112u));
+        // 5.8.0 gained 143 rows for the 2048-wide Qwen4 shapes in 366b12b29
+        const std::size_t want = std::string(t.arch) == "gfx1031" ? 104u : std::string(t.version) == "5.8.0." ? 255u : 112u;
+        CHECK(ok.rows().size() == want);
         strata::prefill::rocblas_tuning::Table other_version, other_arch;
         CHECK(!other_version.load(path, t.arch, "5.6.0.8d1ae90e", err));   // a non-matching rocBLAS build just does not load
         CHECK(!other_arch.load(path, "gfx1032", t.version, err));
