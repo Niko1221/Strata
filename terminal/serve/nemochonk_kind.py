@@ -556,9 +556,9 @@ def parse_stat(line: str) -> dict:
 
 def head_lora_keys(req: dict, count: int) -> str:
     """Serialize only loaded IDs as a dense scale vector. Missing IDs are off."""
-    if 'lora' not in req:
+    items = req.get('lora')
+    if items is None or items == []:
         return ''
-    items = req['lora']
     if not isinstance(items, list) or len(items) > count or not 0 < count <= 8:
         raise ValueError('lora requires a list of loaded adapters')
     scales = [0.] * count

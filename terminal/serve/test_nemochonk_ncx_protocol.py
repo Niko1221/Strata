@@ -81,13 +81,27 @@ class ContextMemoryError(unittest.TestCase):
 
 
 class HeadLoRATest(unittest.TestCase):
+    def test_empty_selection_matches_omitting_lora(self):
+        engine = object.__new__(server.StrataEngine)
+        engine.nemochonk_engine = True
+        req = {"temperature": 0.5, "seed": 42, "top_k": 20}
+        for count in (0, 2):
+            engine.head_loras = count
+            options = dict(nemochonk=True, head_loras=count)
+            expected = engine.sampling_keys(req, **options)
+            for value in (None, []):
+                with self.subTest(count=count, value=value):
+                    empty = dict(req, lora=value)
+                    nemochonk_kind.refuse(engine, empty)
+                    self.assertEqual(engine.sampling_keys(empty, **options), expected)
+
     def test_scales_apply_to_just_one_request(self):
         keys = server.StrataEngine.sampling_keys
         options = dict(nemochonk=True, head_loras=2)
         first = {"lora": [{"id": 1, "scale": 0.5}, {"id": 0, "scale": 1}]}
         self.assertIn(" head_lora=1.0,0.5", keys(first, **options))
         self.assertIn(" head_lora=0.0,0.5", keys({"lora": first["lora"][:1]}, **options))
-        self.assertIn(" head_lora=0.0,0.0", keys({"lora": []}, **options))
+        self.assertNotIn("head_lora", keys({"lora": []}, **options))
         self.assertNotIn("head_lora", keys({}, **options))
 
     def test_refuse_bad_selections_before_generation(self):
@@ -98,7 +112,7 @@ class HeadLoRATest(unittest.TestCase):
             nemochonk_kind.refuse(engine, {"lora": [item]})
         engine.head_loras = 2
         nemochonk_kind.refuse(engine, {"lora": [item]})
-        for bad in (None, "path", [item, item], [dict(item, id=True)], [dict(item, id=2)],
+        for bad in (False, 0, "", {}, "path", [item, item], [dict(item, id=True)], [dict(item, id=2)],
                     [dict(item, id=-1)], [dict(item, path="file")], [{}]):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 nemochonk_kind.refuse(engine, {"lora": bad})
