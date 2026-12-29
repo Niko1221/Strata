@@ -162,6 +162,13 @@ void test_compiled_window_budget() {
     CHECK(engine.ok() && engine.plan.execution.split());
     CHECK(prepare_decode_window(engine, {3}).valid);
     CHECK(!prepare_decode_window(engine, {4}).valid);
+
+    caps.max_decode_rows = 2;
+    const auto narrow = make_engine(provider, layers, {}, true, 3, caps);
+    CHECK(narrow.ok() && narrow.plan.verification.rows == 3);
+    CHECK(narrow.plan.effective_window_rows == 2);
+    CHECK(prepare_decode_window(narrow, {2}).valid);
+    CHECK(!prepare_decode_window(narrow, {3}).valid);
 }
 
 void test_gdn_double_stage_capability_thresholds() {
