@@ -185,7 +185,7 @@ def main() -> None:
         copy(entries, f"web/{name}", PUBLIC / name)
     prepare_manifest(entries)
     (BRAND / "source-manifest.json").write_text(json.dumps({
-        "source_root": str(MASTERS),
+        "source_root": "../" + MASTERS.name,
         "preparation": "scripts/prepare-brand-assets.py",
         "font": str(FONT.relative_to(APP)),
         "font_sha256": digest(FONT),

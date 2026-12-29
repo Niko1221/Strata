@@ -5,6 +5,7 @@
 #pragma once
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -110,8 +111,10 @@ struct Pack {
     const uint8_t* map = nullptr;
     uint64_t size = 0;
     int fd = -1;
-    void* win_file = nullptr;  // Windows: file HANDLE and mapping HANDLE (unused on POSIX)
+    void* win_file = nullptr;  // Windows: primary file HANDLE and mapping HANDLE (unused on POSIX)
     void* win_map = nullptr;
+    mutable std::mutex win_pool_mu;         // P27: per-thread exclusive Windows read HANDLE pool
+    mutable std::vector<void*> win_pool;    // eliminates NT synchronous file-object lock contention across reader threads
     uint16_t profile = 0;
     uint64_t sec_off[6] = {}, sec_len[6] = {};
     std::string manifest_text;

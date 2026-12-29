@@ -10,6 +10,7 @@
 
 import { randomUUID } from 'node:crypto';
 import { basename } from 'node:path';
+import { wholeSigns } from './agent/plugins/strata-stream-repair.mjs';
 import {
   VISUAL_BROWSER_TOOLS,
   executeVisualBrowserTool,
@@ -59,15 +60,14 @@ async function streamOpenAiStep({
     method: 'POST',
     headers,
     signal,
-    body: JSON.stringify({
+    body: wholeSigns(JSON.stringify({
       model: modelId,
       messages,
-      tools,
-      tool_choice: 'auto',
+      ...(tools ? { tools, tool_choice: 'auto' } : {}),
       stream: true,
       stream_options: { include_usage: true },
       ...extra,
-    }),
+    })),
   });
   if (!response.ok) {
     const errText = await response.text().catch(() => '');
@@ -206,16 +206,19 @@ export async function runVisualBrowserTurn({
 
   const tools = openAiToolsSpec();
 
-  for (let step = 0; step < MAX_STEPS; step++) {
+  for (let step = 0; step <= MAX_STEPS; step++) {
+    const closing = step === MAX_STEPS;
+    if (closing) messages.push({ role: 'user', content: 'You used all browser steps of this message. Answer now with what you have seen, and say what is still open.' });
     signal?.throwIfAborted?.();
     onFrame({ type: 'status', phase: 'thinking', text: step === 0 ? 'Thinking…' : 'Reviewing browser view…' });
 
+    endpoint.assertCurrent?.();
     const turn = await streamOpenAiStep({
       baseUrl: endpoint.baseUrl,
       apiKey: endpoint.apiKey,
       modelId: endpoint.modelId,
       messages,
-      tools,
+      tools: closing ? null : tools,
       extra: endpoint.extra ?? {},
       signal,
       fetcher,
@@ -237,7 +240,8 @@ export async function runVisualBrowserTurn({
       onFrame({ type: 'stats', tokensOut: totalTokensOut || undefined, tps: lastTps ?? undefined, promptTps: lastPromptTps ?? undefined });
     }
 
-    if (!turn.toolCalls.length) {
+    if (closing || !turn.toolCalls.length) {
+      if (closing && !turn.content.trim()) onFrame({ type: 'notice', code: 'browser-steps', message: `Stopped after ${MAX_STEPS} browser steps. Send a message to go on.` });
       break;
     }
 

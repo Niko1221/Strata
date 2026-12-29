@@ -22,6 +22,24 @@ export const APP_UPDATER_NOT_READY = 'The app updater is not ready yet. Try agai
 export const APP_CHECK_FAILED = "Strata couldn't check for a new version of the app itself. Try again later.";
 /** A Control update was installed. The host keeps running the Control it started with until it starts again (it only switches without a restart on the first-run card), so say how to get the new one. */
 export const CONTROL_UPDATED = 'Strata is updated. The new version is used the next time Strata starts: quit Strata completely (also from the tray icon, if it runs there), then open it again.';
+/** Control was updated, but an engine update is still downloading in this combined update job. */
+export const CONTROL_UPDATED_DOWNLOADING_ENGINE = 'Control updated · downloading engine…';
+/** Control was updated, while an engine update is still waiting separately and has not finished yet (#12098). */
+export const CONTROL_UPDATED_ENGINE_PENDING = 'Control updated. Engine update is still pending — install it in Models → Engines to finish.';
+/** Both Control and the engine finished updating together. */
+export const CONTROL_AND_ENGINE_UPDATED = 'Strata and the engine are updated and ready.';
+
+/** Build a truthful error message when Control succeeded in a two-step update and the engine step failed (#12098). */
+export function partialEngineUpdateError(error) {
+  const plain = plainUpdateError(error, 'engine');
+  const message = `Control was updated, but the engine update didn't finish: ${plain.headline} Press Update engine in Settings to retry just the engine.`;
+  return Object.assign(new Error(message), {
+    details: plain.details,
+    code: error?.code ?? 'engine_update_failed',
+    controlUpdated: true,
+    failedComponent: 'engine',
+  });
+}
 
 /** True when the failure looks like a computer with no internet (no DNS, no route, refused), not a slow or broken server. */
 export function looksOffline(error) {

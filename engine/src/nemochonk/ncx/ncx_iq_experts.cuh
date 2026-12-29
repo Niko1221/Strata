@@ -19,12 +19,18 @@ struct VerifyBuf {
 };
 static VerifyBuf g_vb[16];
 
-inline VerifyBuf* ensure_vbuf() {
+inline VerifyBuf* ensure_vbuf(cudaStream_t st = nullptr) {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) return nullptr;
     dev &= 15;
     VerifyBuf& v = g_vb[dev];
     if (v.ready) return &v;
+    if (st != nullptr) {
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(st, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) {
+            return nullptr;
+        }
+    }
     if (cudaMalloc(&v.it_exp, MAX_VP * sizeof(int)) != cudaSuccess ||
         cudaMalloc(&v.it_cnt, MAX_VP * sizeof(int)) != cudaSuccess ||
         cudaMalloc(&v.it_p,   MAX_VP * 4 * sizeof(int)) != cudaSuccess ||
@@ -780,7 +786,8 @@ __global__ void __launch_bounds__(256) k_iq_tc_w1(
 
     float* sh = reinterpret_cast<float*>(sm1);  // [8][128] = 4096 B
     const int rA = warp * 16 + g, rB = rA + 8;
-    #pragma unroll 1
+    // Unrolled: a run-time n would index acc[n] dynamically, which keeps all of acc in local memory (STACK) for the MMA loop above as well.
+    #pragma unroll
     for (int n = 0; n < NT; ++n) {
         if (n * 8 >= cnt) break;
         __syncthreads();
@@ -1208,7 +1215,7 @@ inline void launch_iq_experts(
     static const int dedup_env = std::getenv("NCX_IQ_DEDUP") ? std::atoi(std::getenv("NCX_IQ_DEDUP")) : -1;
     const bool dedup_on = (dedup_env >= 0) ? (dedup_env != 0) : (g_iq_dedup_default != 0);
     if (dedup_on && g_cur_T >= 2 && g_cur_T <= 8 && np >= 2 && np <= MAX_VP) {
-        if (VerifyBuf* vb = ensure_vbuf()) {
+        if (VerifyBuf* vb = ensure_vbuf(st)) {
             k_group_verify_iq<<<1, 128, 0, st>>>(tab, d_ids, d_pairs, np, vb->it_exp, vb->it_cnt, vb->it_p, vb->n_it);
             if (g_expert_mode != 2) {
                 k_iq_w1_dedup<<<dim3(4096 / 64, np), 256, 0, st>>>(tab, vb->it_exp, vb->it_cnt, vb->it_p, vb->n_it, sc.z, K10, clamp_scale, sc.aq);

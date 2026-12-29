@@ -54,9 +54,9 @@ test('a scheduled run keeps the files the agent made, and a later failed run doe
   const saved = service.put({ title: 'T', prompt: 'p', frequency: 'daily', at: '08:00', timeZone: 'UTC' });
   await service.execute(saved.id);
   assert.deepEqual(service.list()[0].files, [{ name: 'report.md', path: '/w/report.md' }]);
-  frames.length = 0; frames.push({ type: 'error', message: 'boom' });
+  frames.length = 0; frames.push({ type: 'delta', text: 'Half of the list is checked.' }, { type: 'error', message: 'boom' });
   await service.execute(saved.id);
-  assert.equal(service.list()[0].status, 'error'); assert.deepEqual(service.list()[0].files, []);
+  assert.equal(service.list()[0].status, 'error'); assert.deepEqual(service.list()[0].files, []); assert.match(service.list()[0].output, /^Half of the list is checked\./, 'what it said before the error stays');
 });
 
 test('a long run keeps the first steps, shortened, and says how many more', () => {

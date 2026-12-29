@@ -756,10 +756,12 @@ def run_cell(spec: dict, out_root: Path) -> dict:
     grid_dir = Path(os.path.expanduser(spec["grid_dir"]))
     home = grid_dir / ("home-" + label)
     home.mkdir(parents=True, exist_ok=True)
+    manifest_path = out_dir / (cid + ".manifest.json")
     env = {k: v for k, v in os.environ.items() if not k.startswith("STRATA_") and k not in ("LD_LIBRARY_PATH",)}
     env.update({"HOME": str(home), "XDG_STATE_HOME": str(home / ".local" / "state"), "XDG_DATA_HOME": str(home / ".local" / "share"),
                 "XDG_CONFIG_HOME": str(home / ".config"), "XDG_CACHE_HOME": str(home / ".cache"),
                 "STRATA_DATA_DIR": str(home / ".local" / "share" / "strata"), "STRATA_BIN_DIR": str(home / ".local" / "bin"),
+                "STRATA_MANIFEST": str(manifest_path),
                 "PYTHONUNBUFFERED": "1", "NO_COLOR": "1"})
     env.update({k: str(v) for k, v in (spec.get("env") or {}).items()})
     feed_server = None
@@ -902,6 +904,11 @@ def run_cell(spec: dict, out_root: Path) -> dict:
             res["engine_facts"] = engine_facts(elog, api)
         except Exception as e:  # noqa: BLE001
             res["engine_facts"] = {"error": str(e)}
+        if manifest_path.is_file():
+            try:
+                res["manifest"] = json.loads(manifest_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as e:
+                res["manifest_error"] = str(e)
         if profile.get("usage_suite"):
             import usage_suite
             ur = usage_suite.run_suite("http://127.0.0.1:%d" % port, api.model, None, profile.get("usage_cases"), long=profile.get("usage_long", "30000,60000"),

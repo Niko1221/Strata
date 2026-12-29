@@ -1,10 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { copyTree } from '../server/copy-tree.mjs';
+import { instead } from './helpers/timeskip-box.mjs';
 
 // #8466: a recursive fs.cpSync of a path with a non-Latin character ends the Node 24.12 of the app with a native fast-fail on Windows (the host dies with no message when a skill
 // from a Chinese-named folder is added). copyTree does the same copy with readdir / mkdir / copyFile.
@@ -39,6 +40,28 @@ test('force overwrites by default and keeps a file that is there when force is o
     copyTree(join(dir, 'src'), join(dir, 'filtered'), { filter: s => !s.endsWith('node_modules') });
     assert.ok(!existsSync(join(dir, 'filtered', 'node_modules')), 'the filtered entry and what is under it are left out');
     assert.equal(readFileSync(join(dir, 'filtered', 'keep', 'k.txt'), 'utf8'), 'k');
+  } finally { rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); }
+});
+
+test('without the right to make links the content is copied, and a link to a folder above, round in a circle or to nowhere is no trap', () => {
+  const dir = scratch(), src = join(dir, 'src'), to = (target, name) => symlinkSync(join(dir, target), join(dir, name), 'junction');
+  try {
+    put(join(src, 'a.txt'), 'a'); put(join(dir, 'one', '1.txt'), '1'); put(join(dir, 'two', '2.txt'), '2');
+    to('src', 'src/self'); to('one', 'src/one'); to('two', 'one/two'); to('one', 'two/one'); to('nowhere', 'src/dead');
+    instead('symlinkSync', () => { throw Object.assign(new Error('EPERM'), { code: 'EPERM' }); }, () => copyTree(src, join(dir, 'dst')));
+    assert.deepEqual(readdirSync(join(dir, 'dst'), { recursive: true }).map(n => n.replaceAll('\\', '/')).sort(), ['a.txt', 'one', 'one/1.txt', 'one/two', 'one/two/2.txt']);
+  } finally { rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); }
+});
+
+test('a copy that stands apart leaves out what is too big behind a link to outside, each link by itself, and names it', () => {
+  const dir = scratch(), src = join(dir, 'src'), to = (target, name) => symlinkSync(join(dir, target), join(dir, name), 'junction');
+  try {
+    put(join(src, 'own.bin'), 'x'.repeat(300_000)); put(join(dir, 'models', 'sub', 'm.gguf'), 'x'.repeat(300_000)); put(join(dir, 'small', 's.txt'), 's'); put(join(dir, 'many', 'f0'), 'f'); for (let i = 1; i < 5; i++) put(join(dir, 'many', 'f' + i), 'f');
+    to('models', 'src/models'); to('small', 'src/small'); to('small', 'src/small2'); to('many', 'src/many');
+    assert.deepEqual(copyTree(src, join(dir, 'dst'), { apart: true, room: 200_000 }), ['many', 'models']);
+    assert.deepEqual(readdirSync(join(dir, 'dst')).sort(), ['own.bin', 'small', 'small2']); assert.ok(existsSync(join(dir, 'models', 'sub', 'm.gguf')));
+    // The folder itself is opened through a link: that is no link out of it.
+    to('src', 'door'); assert.deepEqual(copyTree(join(dir, 'door'), join(dir, 'dst2'), { apart: true, room: 200_000 }), ['many', 'models']); assert.deepEqual(readdirSync(join(dir, 'dst2')).sort(), ['own.bin', 'small', 'small2']);
   } finally { rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); }
 });
 
