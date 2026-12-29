@@ -25,6 +25,9 @@
 #include "strata/sycl_queue.hpp"
 #include <sycl/sycl.hpp>
 #include <sycl/ext/intel/esimd.hpp>
+#if defined(STRATA_FN_QSA_12)
+#include <sycl/ext/intel/experimental/esimd/math.hpp>
+#endif
 #include <sycl/ext/intel/experimental/esimd/memory.hpp>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 #include <dpct/dpct.hpp>
@@ -50,17 +53,18 @@ SYCL_ESIMD_FUNCTION inline simd<int, 128> dpas8(simd<int, 128> acc, simd<int, 12
     return xmx::dpas<8, 8, int, int, int, int, xmx::dpas_argument_type::s8, xmx::dpas_argument_type::s8>(acc, b, a);
 }
 
-// row index of 32 selected cells (selection positions c_first ...), as the page table maps them; positions past n take `fallback`
-SYCL_ESIMD_FUNCTION inline simd<int, 32> cell_rows(const int32_t* idsb, const int32_t* pt, int c_first, int n, int kvh, int nkv,
+// row index of selected cells (selection positions c_first ...), as the page table maps them; positions past n take `fallback`
+template<int Count = 32>
+SYCL_ESIMD_FUNCTION inline simd<int, Count> cell_rows(const int32_t* idsb, const int32_t* pt, int c_first, int n, int kvh, int nkv,
                                                    int pshift, int pmask, int fallback) {
-    simd<uint32_t, 32> lane(0, 1);
-    simd<int, 32> pos = simd<int, 32>(c_first) + simd<int, 32>(lane);
-    simd_mask<32> ok = pos < n;
-    simd<int, 32> cell = gather<int, 32>(idsb, lane * 4u, ok, simd<int, 32>(0));
-    simd<uint32_t, 32> poff = simd<uint32_t, 32>(cell >> pshift) * 4u;
-    simd<int, 32> page = gather<int, 32>(pt, poff, ok, simd<int, 32>(0));
-    simd<int, 32> rows = ((page * nkv + kvh) << pshift) + (cell & pmask);
-    rows.merge(simd<int, 32>(fallback), !ok);
+    simd<uint32_t, Count> lane(0, 1);
+    simd<int, Count> pos = simd<int, Count>(c_first) + simd<int, Count>(lane);
+    simd_mask<Count> ok = pos < n;
+    simd<int, Count> cell = gather<int, Count>(idsb, lane * 4u, ok, simd<int, Count>(0));
+    simd<uint32_t, Count> poff = simd<uint32_t, Count>(cell >> pshift) * 4u;
+    simd<int, Count> page = gather<int, Count>(pt, poff, ok, simd<int, Count>(0));
+    simd<int, Count> rows = ((page * nkv + kvh) << pshift) + (cell & pmask);
+    rows.merge(simd<int, Count>(fallback), !ok);
     return rows;
 }
 
@@ -102,6 +106,268 @@ struct Args {
     float scale_log2;
     int dbg;
 };
+
+#if defined(STRATA_FN_QSA_12)
+// Twelve heads per KV head. Put the selected cells in the 16 DPAS columns
+// and evaluate the heads as 8 + 4 rows, sharing both K and V gathers.
+namespace fn12 {
+using F12 = simd<float, G>;
+using F16 = simd<float, 16>;
+using Acc = simd<float, G * 16>;
+using IAcc = simd<int, G * 16>;
+using I128 = simd<int, 128>;
+using Query = simd<int, G * 8>;
+// Retain the stock two-level dot order and the fixed 128-cell denominator.
+constexpr int kLevels = 2;
+constexpr float kRadix = 254.f;
+constexpr int kScoreOffset = G * HD * kLevels;
+constexpr int kScoreBytes = G * 16 * sizeof(float);
+constexpr int kQueryBytes = G * 32;
+SYCL_ESIMD_FUNCTION inline IAcc dot(IAcc acc, I128 b, Query a) {
+    constexpr auto type = xmx::dpas_argument_type::s8;
+    const I128 hi = acc.select<128, 1>(0);
+    const simd<int, 64> lo = acc.select<64, 1>(128);
+    const simd<int, 64> first = a.select<64, 1>(0);
+    const simd<int, 32> last = a.select<32, 1>(64);
+    acc.select<128, 1>(0) = dpas8(hi, b, first);
+    acc.select<64, 1>(128) = xmx::dpas<8, 4, int, int, int, int, type, type>(lo, b, last);
+    return acc;
+}
+SYCL_ESIMD_FUNCTION inline void store_scores(int tile, Acc values) {
+    unsigned base = kScoreOffset + tile * kScoreBytes;
+    slm_block_store<float, 128>(base, values.select<128, 1>(0));
+    slm_block_store<float, 64>(base + 512, values.select<64, 1>(128));
+}
+SYCL_ESIMD_FUNCTION inline Acc load_scores(int tile) {
+    Acc s;
+    const unsigned base = kScoreOffset + tile * kScoreBytes;
+    s.select<128, 1>(0) = slm_block_load<float, 128>(base);
+    s.select<64, 1>(128) = slm_block_load<float, 64>(base + 512);
+    return s;
+}
+SYCL_ESIMD_FUNCTION inline F12 init_q(const float* q, int lane, float scale) {
+#pragma unroll
+    for (int j = 0; j < 3; j++) {
+        const int head = 3 * lane + j;
+        auto x = block_load<float, 256>(q + head * 256);
+        float hi = hmax<float>(abs(x));
+        float inv = hi > 0 ? 127.f / hi : 0.f;
+        simd<int8_t, 256> r[kLevels];
+        split_lv<256, kLevels>(x * inv, r);
+#pragma unroll
+        for (int l = 0; l < kLevels; ++l) {
+            auto words = r[l].bit_cast_view<int>();
+#pragma unroll
+            for (int k = 0; k < 8; ++k)
+                slm_block_store<int, 8>(((k * kLevels + l) * G + head) * 32, words.template select<8, 1>(k * 8));
+        }
+        slm_block_store<float, 1>(kScoreOffset + head * 4, simd<float, 1>(hi * (1.f / 127.f)));
+    }
+    barrier();
+    F12 sc;
+    sc.select<8, 1>(0) = slm_block_load<float, 8>(kScoreOffset);
+    sc.select<4, 1>(8) = slm_block_load<float, 4>(kScoreOffset + 32);
+    sc *= scale / kRadix;
+    barrier();
+    return sc;
+}
+template <int N>
+SYCL_ESIMD_FUNCTION inline simd<float, N> selected_scales(const uint16_t* base, simd<uint32_t, N> rows, int group) {
+    auto s = gather<uint16_t, N>(base, rows * 8u + group * 2u);
+    return convert<float>(simd<sycl::half, N>(s.template bit_cast_view<sycl::half>()));
+}
+
+// V is stored row-major per cell. Interleave four adjacent selected
+// cells in each word of the right DPAS operand.
+SYCL_ESIMD_FUNCTION inline I128 selected_values(simd<uint32_t, 128> v) {
+    I128 b;
+#pragma unroll
+    for (int c = 0; c < 16; ++c) {
+        simd<uint8_t, 32> u = v.bit_cast_view<uint8_t>().select<32, 4>(128 * (c / 4) + c % 4);
+        b.select<8, 16>(c) = u.bit_cast_view<int>();
+    }
+    return b;
+}
+
+SYCL_ESIMD_FUNCTION inline void qk16(const Args& a, const int32_t* ids, int head, int valid, int fallback, int start,
+                                     F12 scale, int dst) {
+    if (start >= valid) {
+        store_scores(dst, Acc(-INFINITY));
+        return;
+    }
+    const simd<uint32_t, 16> rows = cell_rows<16>(ids + start, a.pt, start, valid, head, 2, 2, 3, fallback);
+    auto packed = gather<uint32_t, 32, 2>(reinterpret_cast<const uint32_t*>(a.ks), rows * 8u);
+    Acc s = 0;
+#pragma unroll 1
+    for (int g = 0; g < 4; ++g) {
+        simd<uint16_t, 16> bits = packed.bit_cast_view<uint16_t>().select<16, 2>(32 * (g / 2) + g % 2);
+        F16 ks = convert<float>(simd<sycl::half, 16>(bits.bit_cast_view<sycl::half>()));
+        IAcc acc[kLevels] = {0, 0};
+#pragma unroll
+        for (int u = 0; u < 2; ++u) {
+            const int off = 2 * g + u;
+            I128 b = gather<int, 128, 8>(reinterpret_cast<const int*>(a.kq), rows * 256u + off * 32u);
+#pragma unroll
+            for (int l = 0; l < kLevels; l++) {
+                Query query;
+                int addr = (off * kLevels + l) * kQueryBytes;
+                query.select<64, 1>(0) = slm_block_load<int, 64>(addr);
+                query.select<32, 1>(64) = slm_block_load<int, 32>(addr + 256);
+                acc[l] = dot(acc[l], b, query);
+            }
+        }
+        IAcc iz = acc[0] * 254 + acc[1];
+        Acc z = iz;
+#pragma unroll
+        for (int i = 0; i < G; i++) s.select<16, 1>(16 * i) += z.select<16, 1>(16 * i) * ks;
+    }
+    const simd_mask<16> invalid = simd<int, 16>(start, 1) >= valid;
+#pragma unroll
+    for (int i = 0; i < G; i++) {
+        F16 f = s.select<16, 1>(16 * i) * float(scale[i]);
+        f.merge(-INFINITY, invalid);
+        s.select<16, 1>(16 * i) = f;
+    }
+    store_scores(dst, s);
+}
+// V has one scale per cell and 64 output channels. Each of the four
+// workers folds its scales into the probabilities for its own channels.
+SYCL_ESIMD_FUNCTION inline void pv32(const Args& a, const int32_t* ids, int head, int valid, int fallback, int start,
+                                     int lane, int st, F12 m, F12& step, Acc* O, F12 factor) {
+    if (start >= valid) return;
+    const simd<uint32_t, 32> rows = cell_rows<32>(ids + start, a.pt, start, valid, head, 2, 2, 3, fallback);
+    auto vs = selected_scales<32>(a.vs, rows, lane);
+    vs.merge(0.f, simd<int, 32>(start, 1) >= valid);
+    Acc low_scores = load_scores(st * 2), high_scores = load_scores(st * 2 + 1);
+    F12 scale;
+    simd<int8_t, G * 32> prob[kLevels];
+    // Keep the running denominator in selector order across all 128 cells.
+    // Processing four heads at a time keeps the output live in registers.
+    constexpr int tile = 4;
+#pragma unroll
+    for (int hi = 0; hi < G; hi += tile) {
+        simd<float, tile * 32> weighted;
+        simd<float, tile> peak;
+#pragma unroll
+        for (int j = 0; j < tile; ++j) {
+            const int h = hi + j;
+            simd<float, 32> v;
+            v.select<16, 1>(0) = low_scores.select<16, 1>(16 * h);
+            v.select<16, 1>(16) = high_scores.select<16, 1>(16 * h);
+            weighted.select<32, 1>(j * 32) = exp2(v - float(m[h]));
+        }
+        simd<float, tile> total = step.select<tile, 1>(hi);
+#pragma unroll
+        for (int c = 0; c < 32; ++c) total += weighted.select<tile, 32>(c);
+        step.select<tile, 1>(hi) = total;
+#pragma unroll
+        for (int j = 0; j < tile; ++j) {
+            simd<float, 32> v = weighted.select<32, 1>(j * 32);
+            v *= vs;
+            peak[j] = hmax<float>(v);
+            weighted.select<32, 1>(j * 32) = v;
+        }
+        scale.select<tile, 1>(hi) = peak * (1.f / (127.f * kRadix));
+        const auto live = peak > 0.f;
+        peak.merge(1.f, !live);
+        simd<float, tile> inv = 127.f / peak;
+        inv.merge(0.f, !live);
+#pragma unroll
+        for (int j = 0; j < tile; ++j) weighted.select<32, 1>(32 * j) *= float(inv[j]);
+        simd<int8_t, tile * 32> values[kLevels];
+        split_lv<tile * 32, kLevels>(weighted, values);
+#pragma unroll
+        for (int l = 0; l < kLevels; ++l) prob[l].select<tile * 32, 1>(hi * 32) = values[l];
+    }
+    // Eight dwords per selected cell feed two 16-column products.
+    simd<uint32_t, 256> raw;
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+        if (!(j & 1))
+            raw = gather<uint32_t, 256, 8>(reinterpret_cast<const uint32_t*>(a.vq), rows * 256u + lane * 64u + j * 16u);
+        const auto b = selected_values(simd<uint32_t, 128>(raw.select<128, 1>(128 * (j & 1))));
+        IAcc high = dot(0, b, Query(prob[0].bit_cast_view<int>()));
+        IAcc mid = dot(0, b, Query(prob[1].bit_cast_view<int>()));
+        // The reference rounds the high product before adding the low dot.
+        // Prevent FMA contraction even above 2^25. The product fits in int32
+        // (32 * 127 * 127 * 254), so conversion gives that same rounding.
+        Acc f = convert<float>(high * 254);
+        f += convert<float>(mid);
+#pragma unroll
+        for (int i = 0; i < G; i++) {
+            auto slot = O[j].select<16, 1>(i * 16);
+            F16 product = f.select<16, 1>(i * 16);
+            F16 scale_i = float(scale[i]);
+            // At the first 32-cell step the reference BMG binary rounds the
+            // dot contribution for channels 0..47 and the carry for 48..63.
+            // Pin the FMA operand order so moving the loop preserves both.
+            if (st == 0 && j != 3) {
+                F16 value = product * scale_i;
+                slot = sycl::ext::intel::experimental::esimd::fma(F16(slot), F16(float(factor[i])), value);
+            } else {
+                F16 prev = slot;
+                if (st == 0) prev *= float(factor[i]);
+                slot = sycl::ext::intel::experimental::esimd::fma(product, scale_i, prev);
+            }
+        }
+    }
+}
+// Four workers share one online softmax and output twelve query heads.
+// Launch the longest prefixes first to balance the final work-groups.
+struct TagFnQsa12;
+void launch(sycl::queue& q, const Args& a, int rows) {
+    static_assert(G == 12 && HD == 256 && SS == 128);
+    kprof::kp(&q, __FILE__, "attention", __LINE__)->submit([&](sycl::handler& h) {
+        h.parallel_for<TagFnQsa12>(
+            sycl::nd_range<1>(size_t(rows) * 2 * NTH, NTH), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+                slm_init<kScoreOffset + SS * G * sizeof(float)>();
+                const int id = it.get_group(0), head = id % 2, qi = rows - 1 - id / 2, lane = it.get_local_id(0);
+                const size_t offset = (size_t(qi) * 2 + head) * G * HD;
+                const auto* ids = a.ids + size_t(qi) * a.cap;
+                const int limit = a.steps[size_t(qi) * kStepCount + kStepWidth];
+                const int cell = limit > 0 ? ids[0] : 0;
+                const int fallback = limit > 0 ? ((a.pt[cell >> 2] * 2 + head) << 2) + (cell & 3) : 0;
+                F12 cscale = init_q(a.q + offset, lane, a.scale_log2);
+                Acc out[4] = {0, 0, 0, 0};
+                F12 old = -INFINITY, ls = 0.f;
+                for (int start = 0; start < limit; start += 128) {
+                    F12 peak = old;
+#pragma unroll 1
+                    for (int j = 0; j < 2; j++)
+                        qk16(a, ids, head, limit, fallback, start + lane * 32 + j * 16, cscale, lane * 2 + j);
+                    barrier();
+#pragma unroll
+                    for (int h = 0; h < G / 4; ++h) {
+                        simd<float, 64> v = slm_block_load<float, 64>(kScoreOffset + h * 256);
+#pragma unroll
+                        for (int j = 1; j < 8; j++)
+                            v = max(v, slm_block_load<float, 64>(kScoreOffset + j * kScoreBytes + h * 256));
+#pragma unroll
+                        for (int j = 0; j < 4; ++j)
+                            peak[h * 4 + j] = max(float(peak[h * 4 + j]), hmax<float>(F16(v.select<16, 1>(j * 16))));
+                    }
+                    auto factor = exp2(old - peak);
+                    F12 step = 0.f;
+#pragma unroll 1
+                    for (int st = 0; st < 4; st++)
+                        pv32(a, ids, head, limit, fallback, start + st * 32, lane, st, peak, step, out, factor);
+                    ls = sycl::ext::intel::experimental::esimd::fma(ls, F12(factor), step);
+                    old = peak;
+                    barrier();
+                }
+#pragma unroll
+                for (int i = 0; i < G; i++) {
+                    const float inv = ls[i] > 0.f ? 1.f / float(ls[i]) : 0.f;
+                    simd<float, 64> row;
+#pragma unroll
+                    for (int j = 0; j < 4; j++) row.select<16, 1>(16 * j) = out[j].select<16, 1>(16 * i) * inv;
+                    block_store<float, 64>(a.attn + offset + i * HD + lane * 64, row);
+                }
+            });
+    });
+}
+} // namespace fn12
+#endif
 
 // ---- Q.K for one tile of 8 cells: S[cell][head] -> local memory (rows = cells, lanes = heads)
 //      FAST: the 8 cells are two runs of four consecutive pool rows (the indexer selects blocks of four cells): 2D block loads
@@ -423,6 +689,16 @@ bool qsa_prompt_attn_esimd(const float* q, const QsaAttnPools& pools, const int3
     Args a{q, pools.k_q, pools.k_scale, pools.v_q, pools.v_scale, pools.page_table, ids, steps, attn,
            (int) s.n_head_kv, (int) cap, sh, (int) (ps - 1), 1.4426950408889634f / std::sqrt((float) HD),
            std::getenv("STRATA_ESIMD_DBG") != nullptr ? std::atoi(std::getenv("STRATA_ESIMD_DBG")) : 0};
+#if defined(STRATA_FN_QSA_12)
+    const bool paired = lv == 2 && !a.dbg && ps == 4 && a.nkv == 2 &&
+                        ((reinterpret_cast<uintptr_t>(a.ks) | reinterpret_cast<uintptr_t>(a.kq) |
+                          reinterpret_cast<uintptr_t>(a.vq)) & 3u) == 0 &&
+                        !strata::intel_gpu_xe3(st->get_device());
+    if (paired) {
+        static const bool noted = (std::fprintf(stderr, "strata: Flash-Next ESIMD prompt attention uses 8+4 heads\n"), true);
+        (void) noted;
+    }
+#endif
     for (int64_t q0 = 0; q0 < n_q; q0 += 65535) {
         const int64_t nb = n_q - q0 < 65535 ? n_q - q0 : 65535;
         Args b = a;
@@ -430,6 +706,12 @@ bool qsa_prompt_attn_esimd(const float* q, const QsaAttnPools& pools, const int3
         b.ids = ids + q0 * cap;
         b.steps = steps + q0 * kStepCount;
         b.attn = attn + q0 * s.n_head * HD;
+#if defined(STRATA_FN_QSA_12)
+        if (paired) {
+            fn12::launch(*st, b, int(nb));
+            continue;
+        }
+#endif
         if (lv == 3) launch<3, 3>(*st, b, nb);
         else if (lv == 32) launch<3, 2>(*st, b, nb);
         else if (lv == 23) launch<2, 3>(*st, b, nb);
