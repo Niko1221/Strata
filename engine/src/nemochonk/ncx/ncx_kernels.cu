@@ -798,6 +798,23 @@ __global__ void k_expert_combine(const float* __restrict__ y, const float* __res
     }
 }
 
+#if defined(STRATA_USE_HIP)
+__global__ void k_expert_combine_hip_3x(const float* __restrict__ y, const float* __restrict__ wts, int K10,
+                                        __nv_bfloat16* __restrict__ out) {
+    const int t = blockIdx.y;
+    const int j = blockIdx.x * 256 + threadIdx.x;
+    if (j >= 768) return;
+    float acc = 0.f;
+    #pragma unroll
+    for (int k = 0; k < 10; ++k) {
+        if (k >= K10) break;
+        const float w = wts[t * K10 + k];
+        if (w != 0.f) acc = fmaf(y[((size_t)t * K10 + k) * 768 + j], w, acc);
+    }
+    out[(size_t)t * 768 + j] = __float2bfloat16_rn(acc);
+}
+#endif
+
 __global__ void k_expert_combine_f64(const float* __restrict__ y, const float* __restrict__ wts, int K10,
                                      __nv_bfloat16* __restrict__ out) {
     const int t = blockIdx.x;
@@ -1126,7 +1143,7 @@ void launch_expert_combine(const float* y, const float* wts, int T, int K10, __n
     if (T > 8) k_expert_combine_f64<<<T, 256, 0, st>>>(y, wts, K10, z_out);
     else       k_expert_combine<<<T, 256, 0, st>>>(y, wts, K10, z_out);
 #else
-    k_expert_combine<<<T, 256, 0, st>>>(y, wts, K10, z_out);
+    k_expert_combine_hip_3x<<<dim3(3, T), 256, 0, st>>>(y, wts, K10, z_out);
 #endif
     if (g_probe) g_probe("x_combine");
 }
