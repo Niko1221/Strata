@@ -965,6 +965,12 @@ struct Engine {
                || arch.cls == ncx::ArchClass::VOLTA || arch.cls == ncx::ArchClass::RDNA4 || arch.cls == ncx::ArchClass::RDNA3 || arch.cls == ncx::ArchClass::RDNA2;
     }
     int idx_tile() const {
+        // NCX_IDX_TILE=N: override the score-row tile (defaults: 8 @ >=512k ctx, 16 @ >=256k, else IDX_TILE).
+        static const int ov = []() {
+            const char* e = std::getenv("NCX_IDX_TILE");
+            return e ? std::atoi(e) : 0;
+        }();
+        if (ov > 0) return ov;
         if (max_ctx >= 524288) return 8;
         if (max_ctx >= 262144) return 16;
         return IDX_TILE;
@@ -6623,8 +6629,15 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
                 if (det_topk) {
                     if (topk_fast && T <= 8 && ncx::launch_topk_par(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK,
                                                                     d_idx_topk_scratch, idx_topk_scratch_words, st)) {}
-                    else if (topk_fast) ncx::launch_topk_det_fast(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK, st);
-                    else ncx::launch_topk_det(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK, st);
+                    else if (topk_fast) {
+                        static const bool topk_mb = std::getenv("NCX_TOPK_MB") && std::atoi(std::getenv("NCX_TOPK_MB")) != 0;
+                        const bool mb_ok = topk_mb && tc <= 4 && (p0 + t0) >= DSA_TOPK &&
+                            ncx::launch_topk_det_fast_mb(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK, st);
+                        if (!mb_ok) ncx::launch_topk_det_fast(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK, st);
+                    } else {
+                        ncx::launch_topk_det(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK, st);
+                    }
+                    pmark("dsa_topk");
                 }
             }
             if (!det_topk) ncx::launch_sort_topk_rows(d_idx_topk, T, DSA_TOPK, st);
