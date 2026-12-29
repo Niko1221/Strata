@@ -1147,6 +1147,9 @@ def carry_settings(cfg: dict, prev: dict | None, effort_asked: bool = False, bas
         if key == "lazy_load" and prev[key] and cfg.get("vision"):
             continue                                         # lazy loading is text-only; the page itself refuses it for a picture model
         cfg[key] = prev[key]
+    # #11947: a hand-edited server setting with no Settings-view control.
+    if isinstance(prev.get("think_eos_ban"), bool):
+        cfg["think_eos_ban"] = prev["think_eos_ban"]
     if not effort_asked and not effort_moved(prev, base):    # this launch says nothing about the thinking level: the one the last start ran with stays (unless the installed config's level was changed since, #8146)
         for key in EFFORT_KEYS:
             if key in prev and not untouched_default(key):
