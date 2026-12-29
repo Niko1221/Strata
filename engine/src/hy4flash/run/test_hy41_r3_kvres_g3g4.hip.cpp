@@ -115,7 +115,17 @@ static void test_kv_resident_planner() {
     auto d_cap_exp = plan_kv_resident(11.6, 131072, false, 12, false, cap_1g, 4096, false);
     CHECK(!d_cap_exp.enabled, "tight host pin ceiling blocks explicit --kv-resident");
 
-    printf("  [PASS] 12-case --kv-resident planner matrix verified (128K FP16=%.2f GiB, Q8=%.2f GiB)\n",
+    // Prefill arena pin budget deducts prior pinned host allocations (--kv-resident + host embed_tokens)
+    // so total pinned host RAM never exceeds WDDM's 50% shared-memory cap or Linux TTM ceilings.
+    const size_t raw_win64 = (size_t)(0.45 * 61.6 * 1073741824.0);
+    const size_t kv_256k_q8 = (size_t)hy4_sparse_kv_bytes(262144, true, 12);
+    const size_t embed_pin = 740ull * 1000 * 1000;
+    const size_t rem_256k = hy4_remaining_pin_budget(raw_win64, kv_256k_q8 + embed_pin);
+    CHECK(rem_256k == raw_win64 - (kv_256k_q8 + embed_pin), "remaining pin budget subtracts --kv-resident + embed_tokens");
+    CHECK(rem_256k + kv_256k_q8 + embed_pin <= raw_win64, "combined pinned host RAM stays within raw budget");
+    CHECK(hy4_remaining_pin_budget(raw_win64, raw_win64 + 1024) == 0, "remaining pin budget clamps to 0 without underflow");
+
+    printf("  [PASS] 15-case --kv-resident planner & pin-budget matrix verified (128K FP16=%.2f GiB, Q8=%.2f GiB)\n",
            hy4_sparse_kv_bytes(131072, false, 12) / 1073741824.0,
            hy4_sparse_kv_bytes(131072, true, 12) / 1073741824.0);
 }

@@ -192,6 +192,13 @@ inline KvResidentDecision plan_kv_resident(double eff_vram_gib, int max_ctx, boo
     return d;
 }
 
+/// Subtract already-pinned host allocations (e.g. --kv-resident full-context KV, host-mapped
+/// embed_tokens, tier-1 host experts) from a host-pinning budget so subsequent hipHostRegister
+/// chunks stay within Windows WDDM's 50% shared-memory cap and Linux TTM/cgroup ceilings.
+inline size_t hy4_remaining_pin_budget(size_t raw_budget, size_t prior_pinned) {
+    return (raw_budget > prior_pinned) ? (raw_budget - prior_pinned) : 0;
+}
+
 #if defined(__HIPCC__) || defined(__CUDACC__)
 
 // HIP/CUDA-graph-safe coalesced row mirror between VRAM resident cache and device-mapped pinned host cache.
