@@ -593,6 +593,38 @@ class DraftingFlagAlias(unittest.TestCase):
         self.assertNotIn("does not fit", texts)
         self.assertNotIn("SSD", texts)
         self.assertTrue(S._cards_unified(strix, "amd"))
+
+    def test_keep_saved_off_does_not_drop_nemochonk_dmtp5_on_placeholder_off(self):
+        """#12332: placeholder 'drafting': 'off' beside nemochonk_dmtp5 / --dmtp5 must not disable DMTP-5 on recreate."""
+        import json
+        with tempfile.TemporaryDirectory() as td:
+            ldir = Path(td) / "launch"
+            ldir.mkdir()
+            cat = mock.Mock()
+            cat.tag_of.return_value = "nemochonk-ultra"
+            cat.installed_config.return_value = None  # install config gone / recreated
+            r = runner_for("nemochonk", model="Ultra")
+            r._catalog = cat
+            # Legacy launch config written with placeholder "drafting": "off" while DMTP-5 was active
+            (ldir / f"{r.name}.json").write_text(json.dumps({
+                "arch": "nemochonk", "drafting": "off",
+                "args": ["--model", PACK, "--ctx", "131072", "--dmtp5", DM],
+                F.DMTP5_CONFIG_KEY: DM,
+            }), encoding="utf-8")
+            with mock.patch.object(R, "launch_dir", return_value=ldir):
+                r.keep_saved_off()
+            self.assertIsNone(r.s.drafting)
+
+            # Explicit off (no drafter shard/flag) is still preserved
+            r2 = runner_for("nemochonk", model="Ultra")
+            r2._catalog = cat
+            (ldir / f"{r2.name}.json").write_text(json.dumps({
+                "arch": "nemochonk", "drafting": "off", "mtp": False,
+                "args": ["--model", PACK, "--ctx", "131072"],
+            }), encoding="utf-8")
+            with mock.patch.object(R, "launch_dir", return_value=ldir):
+                r2.keep_saved_off()
+            self.assertEqual(r2.s.drafting, "off")
         # Discrete card beside an iGPU is not treated as UMA
         mixed = [
             {"index": 0, "name": "Ryzen iGPU", "vendor": "amd", "vram_gb": 0.5, "integrated": True, "usable": False},

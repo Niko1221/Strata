@@ -4735,6 +4735,13 @@ class Runner:
             prev = read_config(launch_dir(create=False) / f"{self.name}.json")
             if not isinstance(prev, dict) or drafting.normalize(prev.get("drafting")) != "off":
                 return
+            if self.is_nemochonk():
+                # #12332: older setup.py wrote placeholder "drafting": "off" even when DMTP-5 was configured.
+                # Never treat that placeholder as a user opt-out if prev actually carried DMTP-5.
+                from strata_control import nemochonk_family as NF
+                prev_args = prev.get("args") or ()
+                if prev.get(NF.DMTP5_CONFIG_KEY) or "--dmtp5" in prev_args or "--spec-pack" in prev_args:
+                    return
             path = self.catalog.installed_config(self.catalog.tag_of(s.family, s.model, getattr(s, "custom_id", None)))
             if path is not None and read_config(path).get("drafting") is not None:
                 return

@@ -18637,7 +18637,10 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
     args = ["--model", str(path), *plan["args"]]
     serve_tok = nemochonk_family.serve_tokenizer_dir(pack_tok, data_dir=home()) if (pack and pack_tok.name == nemochonk_family.TOKENIZER_DIR) else pack_tok      # a pack: serve converts into its own writable folder (falls back to data_dir if model folder is :ro, #10337)
     cfg = {"exe": engine_exe(eng), "args": args, "cwd": str(ROOT), "tokenizer": str(serve_tok), "model_name": nemochonk_family.model_key(model) if pack else nemochonk_family.TAG + model.lower(), "arch": fam["arch"],
-           "log": str(home() / f"strata-{tag.lower()}.log"), "lib_dirs": lib_dirs, "port": port, "drafting": "off", "family": family}
+           "log": str(home() / f"strata-{tag.lower()}.log"), "lib_dirs": lib_dirs, "port": port, "family": family}
+    # #12332: never write placeholder "drafting": "off" when DMTP-5 is enabled (keep_saved_off would later read it as an explicit opt-out).
+    if dmtp5_path is None and getattr(a, "mtp", None) == "off":
+        cfg["drafting"] = "off"
     if backend != "cuda":
         cfg["backend"] = backend
     if vis_path is not None:
