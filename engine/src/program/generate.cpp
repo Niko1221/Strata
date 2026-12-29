@@ -26466,7 +26466,7 @@ int main(int argc, char** argv) {
             for (int t = 0; t < A; ++t) {
                 const int b = active[t];
                 BSlot& sl = bs[(size_t) b];
-                ++sl.rounds;
+                if (!sl.rd_on) ++sl.rounds;   // The read ends with the admission token, not a decode round.
                 bool nf = false;   // #879: a row of this slot held non-finite logits: the slot ends, nothing emitted
                 for (int r = first[t]; r < first[t] + ((batch_mtp || any_multi_row || metal_spec_batch) ? nrow[t] : 1); ++r) nf = nf || ver.nonfinite_in(r);
                 if (nf) {
@@ -26543,7 +26543,9 @@ int main(int argc, char** argv) {
                         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
                         char read_time[48] = {};
                         if (sl.rd_ms > 0.0) std::snprintf(read_time, sizeof read_time, " read=%.1f", sl.rd_ms);
-                        std::printf("BDONE %d %lld %s %.1f%s%s\n", b, (long long) sl.produced, fin, ms, read_time, strata::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc).c_str());
+                        std::printf("BDONE %d %lld %s %.1f%s%s%s\n", b, (long long) sl.produced, fin, ms, read_time,
+                                    strata::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc).c_str(),
+                                    bdone_telemetry_text(sl).c_str());
                         sl.active = false;
                         sl.draft_ready = false;
                         sl.n_drafts = 0;
@@ -26650,13 +26652,10 @@ int main(int argc, char** argv) {
                             sl.active = sl.rd_on = false;
                             sl.cached = o.prompt_cache > 0 && !sl.tainted;
                             if (sl.cached) sl.cached_tick = ++slot_cache_clock;
-                            // the same line as the batch window's BDONE and the pipelined read's cancel: the slot's own
-                            // time, and the read's time when it has one
-                            const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
-                            char read_time[48] = {};
-                            if (sl.rd_ms > 0.0) std::snprintf(read_time, sizeof read_time, " read=%.1f", sl.rd_ms);
-                            std::printf("BDONE %d %lld cancel %.1f%s%s\n", b, (long long) sl.produced, ms, read_time,
-                                        strata::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc).c_str());
+                            // Cancellation during the prompt: no decoding or drafting took place.
+                            const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.rd_t0).count();
+                            std::printf("BDONE %d %lld cancel 0.0 read=%.1f%s\n", b, (long long) sl.produced, ms,
+                                        bdone_telemetry_text(sl).c_str());
                         }
                     } else if (try_fused_mtp) {
                         pending_mtp.push_back({b, first[t], keep[b], nrow[t]});
@@ -29695,6 +29694,9 @@ int main(int argc, char** argv) {
                     sl.p = rd_from;
                     sl.max_new = admit_max_new;
                     sl.t0 = Clock::now();
+                    sl.cache_hits0 = drive.d.cache_hits;
+                    sl.cache_look0 = drive.d.cache_hits + drive.d.cache_admitted + drive.d.cache_refused;
+                    sl.copies_declined0 = drive.d.cache_refused;
                     sl.rd.reserve((size_t) (n - rd_from - 1));
                     for (int64_t i = rd_from + 1; i < n; ++i) sl.rd.push_back((int32_t) ids[(size_t) i]);
                     sl.rd_on = true;

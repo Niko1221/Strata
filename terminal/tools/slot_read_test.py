@@ -141,6 +141,9 @@ def run(a, cfg, tok, mode, log_path):
                         raise RuntimeError(f"turn {t + 1} slot {i}: expected a timed slot read, got {end!r}")
                     if len(got[i]) != 1 or " drafts=" in end:
                         raise RuntimeError(f"turn {t + 1} slot {i}: expected one token and no drafts, got {end!r}")
+                    fields = dict(token.split("=", 1) for token in end.split()[5:] if "=" in token)
+                    if fields.get("drafter") != "mtp" or fields.get("rounds") != "0":
+                        raise RuntimeError(f"turn {t + 1} slot {i}: expected MTP telemetry with no decode rounds, got {end!r}")
             print(f"  {mode} turn {t + 1}: prompts {[len(p) for p in prompts]} tokens, {[len(got[i]) for i in (0, 1)]} "
                   f"generated in {time.time() - t0:.3f} s | {done.get(0, '')[:44]} | {done.get(1, '')[:44]}", flush=True)
             turns.append([got[0], got[1]])
