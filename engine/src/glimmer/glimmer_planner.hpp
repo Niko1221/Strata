@@ -512,19 +512,18 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
         fixed_no_swa_scratch + sum_ffn + estimate_prefill_scratch_bytes(plan.prefill_chunk) > total_usable_vram) {
         plan.prefill_chunk = 128;
     }
-    plan.swa_ring_tokens = kGlimmerSwaWindow + plan.prefill_chunk;
-    if (req.effective_chunk > 0) {
-        // The paged path writes a smaller tile than the prefill workspace.
-        const int ctx = std::max(64, req.requested_ctx);
+    const int ctx = std::max(64, req.requested_ctx);
+    if (req.effective_chunk > 0)
         plan.prefill_chunk = std::min(ctx, std::clamp(req.effective_chunk, 64, 8192));
-        int write = plan.prefill_chunk;
-        if (plan.parallel > 1) write = std::min(write, plan.parallel >= 16 ? 64 : 256);
-        plan.swa_rollback = req.reserve_rollback && plan.parallel <= 4 &&
-                            plan.prefill_chunk >= 256 && std::min(ctx, req.swa_window) >= 256;
+    plan.swa_rollback = req.reserve_rollback && plan.parallel <= 4 &&
+                        plan.prefill_chunk >= 256 && std::min(ctx, req.swa_window) >= 256;
+    // Use the same geometry for format selection, candidate chunks and final placement.
+    const auto ring_tokens = [&](int chunk) {
+        int write = plan.parallel == 1 ? chunk : std::min(chunk, plan.parallel >= 16 ? 64 : 256);
         if (plan.swa_rollback) write = std::max(write, 2048);
-        plan.swa_ring_tokens = req.swa_window > 0 && req.swa_window < ctx - write
-                                   ? req.swa_window + write : ctx;
-    }
+        return req.swa_window > 0 && req.swa_window < ctx - write ? req.swa_window + write : ctx;
+    };
+    plan.swa_ring_tokens = ring_tokens(plan.prefill_chunk);
     const uint64_t swa_fp16_bytes = estimate_swa_kv_bytes(plan.swa_ring_tokens, plan.parallel, GlimmerKvFormat::Fp16);
     const uint64_t base_scratch_bytes = estimate_prefill_scratch_bytes(plan.prefill_chunk);
     const uint64_t need_with_fp16_swa = fixed_no_swa_scratch + sum_ffn + swa_fp16_bytes + base_scratch_bytes;
@@ -586,7 +585,7 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
                 (cand == 1024) ? (2560ull * kMiB) :
                 (cand == 512)  ? (1024ull * kMiB) : 0ull;
             if (base_headroom < min_headroom) continue;
-            const uint64_t cand_swa = estimate_swa_kv_bytes(kGlimmerSwaWindow + cand, 1, plan.swa_kv_format);
+            const uint64_t cand_swa = estimate_swa_kv_bytes(ring_tokens(cand), 1, plan.swa_kv_format);
             const uint64_t cand_scratch = estimate_prefill_scratch_bytes(cand);
             const uint64_t cand_need = fixed_no_swa_scratch + cand_swa + cand_scratch +
                                        sum_ffn + plan.global_kv_total_bytes;
@@ -596,7 +595,7 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
             }
         }
         plan.prefill_chunk = chosen_chunk;
-        plan.swa_ring_tokens = kGlimmerSwaWindow + plan.prefill_chunk;
+        plan.swa_ring_tokens = ring_tokens(plan.prefill_chunk);
         plan.swa_kv_bytes = estimate_swa_kv_bytes(plan.swa_ring_tokens, plan.parallel, plan.swa_kv_format);
         fixed_vram = fixed_no_swa_scratch + plan.swa_kv_bytes +
                      estimate_prefill_scratch_bytes(plan.prefill_chunk);
@@ -862,8 +861,8 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
 // Keep the selected formats fixed while charging the actual chunk and ring.
 // Optional rollback history must not force an otherwise avoidable FFN spill.
 inline GlimmerPlacementPlan plan_glimmer_buffers(GlimmerPlacementRequest req, int chunk,
-                                                   GlimmerKvFormat global, GlimmerKvFormat swa,
-                                                   bool rollback) {
+                                                 GlimmerKvFormat global, GlimmerKvFormat swa,
+                                                 bool rollback) {
     req.effective_chunk = chunk;
     req.kv_override = global;
     req.swa_kv_override = swa;

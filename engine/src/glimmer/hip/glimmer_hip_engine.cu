@@ -1280,7 +1280,7 @@ struct GlimmerEngine::Impl {
         kMaxChunk = std::min(kMaxChunk, std::max(64, max_ctx));
         if (kMaxChunk < parallel_slots) kMaxChunk = std::max(64, batch_bucket(parallel_slots));
         plan = plan_glimmer_buffers(preq, kMaxChunk, kv_mode_to_planner_fmt(global_kv_mode),
-                                    kv_mode_to_planner_fmt(swa_kv_mode), true);
+                                    kv_mode_to_planner_fmt(swa_kv_mode), opts.cpu_ffn_groups <= 0);
 
         // Suffix Lookahead policy (default ON standalone & chained unless explicitly disabled).
         if (opts.suffix_mode == 0) {

@@ -41,6 +41,21 @@ int main() {
         return plan_glimmer_buffers(req, 256, GlimmerKvFormat::Q4_1, GlimmerKvFormat::Fp16, true);
     };
     assert(buffers().swa_rollback && buffers().swa_ring_tokens == 4096);
+    // Find a budget where the optional history alone would force a spill.
+    bool crossed = false;
+    for (int mib = 18000; mib <= 26000 && !crossed; mib += 32) {
+        req.vram_bytes[0] = mib * kMiB;
+        auto extra = req;
+        extra.kv_override = GlimmerKvFormat::Q4_1;
+        extra.effective_chunk = 256;
+        extra.reserve_rollback = true;
+        const auto compact = buffers();
+        if (plan_glimmer_placement(extra).total_cpu_ffn_bytes && !compact.total_cpu_ffn_bytes) {
+            assert(!compact.swa_rollback && compact.swa_ring_tokens == 2304);
+            crossed = true;
+        }
+    }
+    assert(crossed);
     req.vram_bytes[0] = 12ull * kGiB;
     const auto tight = buffers();
     assert(tight.total_cpu_ffn_bytes > 0 && !tight.swa_rollback && tight.swa_ring_tokens == 2304);
@@ -48,10 +63,12 @@ int main() {
     assert(buffers().swa_ring_tokens == 1280);
     for (int window : {0, 32768, INT_MAX}) {
         req.swa_window = window;
+        assert(plan_glimmer_placement(req).swa_ring_tokens == 32768);
         assert(buffers().swa_ring_tokens == 32768);
     }
     req.requested_ctx = 512;
     req.swa_window = 2048;
+    assert(plan_glimmer_placement(req).swa_ring_tokens == 512);
     assert(buffers().swa_ring_tokens == 512);
     std::puts("Glimmer SWA placement passed");
 }
