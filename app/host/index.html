@@ -28,7 +28,26 @@
     <link rel="manifest" href="/site.webmanifest" />
   </head>
   <body>
-    <div id="root"></div>
+    <style>
+      #opening { position:fixed;inset:0;display:grid;place-content:center;justify-items:center;gap:14px;
+        background:#f9fafb;color:#47515b;font:14px/1.5 system-ui,sans-serif; }
+      [data-theme="dark"] #opening { background:#0e1113;color:#b9c3cb }
+      #opening a { color:inherit;text-underline-offset:4px;padding:8px; }
+    </style>
+    <div id="root">
+      <div id="opening" role="status">
+        <span>Opening Strata…</span>
+        <a id="open-retry" href="./" hidden>Reload window</a>
+      </div>
+    </div>
+    <script>
+      // Works even if a module failed before the app could install its boundary.
+      performance.mark('strata-document');
+      const retry = document.getElementById('open-retry');
+      retry.href = location.href;
+      retry.onclick = event => { event.preventDefault(); location.reload(); };
+      setTimeout(() => { if (retry.isConnected) retry.hidden = false; }, 5000);
+    </script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

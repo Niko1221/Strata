@@ -155,6 +155,56 @@ class Recipe(unittest.TestCase):
             self.assertEqual(targets.sycl_platforms(), ("linux-x86_64",))                      # one word flips the Windows combination
         self.assertEqual(targets.BACKEND_MATRIX["sycl"], ("linux-x86_64", "windows-x86_64"))
 
+    def test_u2_and_u6_packaging_pins_and_platform_targets(self):
+        from strata_cli.launch import catalog as C
+        from strata_control import intel_app
+        from serve import qwen4_card_env
+
+        sycl_text = self.SCRIPT.read_text(encoding="utf-8")
+        self.assertIn("87f6850680a580654b9ea2c80dbc01aeb36ad231", sycl_text)
+        self.assertIn("bmg-g21,bmg-g31", sycl_text)
+        self.assertIn("-DSTRATA_SYCL_TLA_EXPERT_GU=ON", sycl_text)
+        self.assertIn("portable|alchemist|igpu", sycl_text)
+
+        # U6: Battlemage prefers card-specific AOT package over generic intel-arc JIT at equal version
+        bmg_pkg = feedmod._engine_package(entry(LINUX, "sycl", "bmg", ("bmg-g21", "bmg-g31"), "0.1.96"))
+        jit_pkg = feedmod._engine_package(entry(LINUX, "sycl", "", ("intel-arc",), "0.1.96"))
+        best_b70, _ = feedmod.select_engine([jit_pkg, bmg_pkg], {"platform": LINUX, "backend": "sycl", "intel_archs": ["bmg-g31"]})
+        self.assertEqual(best_b70.variant, "bmg")
+        best_a770, _ = feedmod.select_engine([jit_pkg, bmg_pkg], {"platform": LINUX, "backend": "sycl", "intel_archs": ["acm-g10"]})
+        self.assertEqual(best_a770.variant, "")
+
+        # U6: A750E (0x56be) and Xe3 (0xb086) arch classification + Xe3 STRATA_PREFILL_MMQ=0
+        self.assertEqual(intel_app.intel_arch_of("0x56be"), "acm-g10")
+        self.assertEqual(intel_app.intel_arch_of("0xb086"), "xe3-ptl")
+        xe3_env = qwen4_card_env.safe_card_env({"backend": "sycl"}, existing_env={}, platform="linux", archs=["xe3-ptl"])
+        self.assertEqual(xe3_env.get("STRATA_PREFILL_MMQ"), "0")
+
+        # U6: Intel iGPU detection (separate from discrete intel_arc_cards)
+        with tempfile.TemporaryDirectory() as d:
+            dev = Path(d) / "card0" / "device"
+            dev.mkdir(parents=True)
+            (dev / "vendor").write_text("0x8086\n")
+            (dev / "device").write_text("0x64a0\n")
+            meminfo = Path(d) / "meminfo"
+            meminfo.write_text("MemTotal:       33554432 kB\n")
+            igpus = C.intel_igpu_cards(d, str(meminfo))
+            self.assertEqual(len(igpus), 1)
+            self.assertTrue(igpus[0]["uma"])
+            self.assertIn("140V", igpus[0]["name"])
+            self.assertEqual(C.intel_arc_cards(d), [])
+
+        # U6: Linux Radeon iGPU (780M/890M/860M) and Jetson AGX Thor (sm_110) build scripts
+        hip_text = (ROOT.parent / "tools" / "packaging" / "build_hip_linux.sh").read_text(encoding="utf-8")
+        self.assertIn("gfx1103;gfx1150;gfx1152", hip_text)
+        self.assertNotIn("\r", hip_text)
+        spark_text = (ROOT.parent / "engine" / "spark" / "build_engine.sh").read_text(encoding="utf-8")
+        aarch64_text = (ROOT.parent / "tools" / "packaging" / "build_cuda_linux_aarch64.sh").read_text(encoding="utf-8")
+        self.assertIn("110;121", spark_text)
+        self.assertIn("--arch sm_110", aarch64_text)
+        self.assertNotIn("\r", spark_text)
+        self.assertNotIn("\r", aarch64_text)
+
 
 if __name__ == "__main__":
     unittest.main()

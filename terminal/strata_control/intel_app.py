@@ -99,7 +99,8 @@ QWEN4_SYCL_WINDOWS_ARCHS = ("bmg-g31", "bmg-g21")
 #: route_here gates the offer; QWEN4_SYCL_WINDOWS_ARCHS).
 INTEL_DEVICE_ARCH = {0xe223: "bmg-g31", 0xe222: "bmg-g31",
                      0xe20b: "bmg-g21", 0xe20c: "bmg-g21", 0xe212: "bmg-g21", 0xe221: "bmg-g21", 0xe211: "bmg-g21",
-                     0x56a0: "acm-g10", 0x56a1: "acm-g10", 0x56a2: "acm-g10", 0x5690: "acm-g10", 0x56a5: "acm-g11", 0x56a6: "acm-g11"}
+                     0x56a0: "acm-g10", 0x56a1: "acm-g10", 0x56a2: "acm-g10", 0x5690: "acm-g10", 0x56be: "acm-g10",
+                     0x56a5: "acm-g11", 0x56a6: "acm-g11"}
 
 # Skylake GT2 display IDs, including the HD 530. The current Intel Linux compute runtime starts at Gen12.
 LINUX_SKYLAKE_GT2_IDS = {"0x1912", "0x1916", "0x191a", "0x191b", "0x191d", "0x191e"}
@@ -117,6 +118,8 @@ def intel_arch_of(device) -> str:
         return "bmg-g21"                                       # an unknown Battlemage id: not the G31 the package is built for
     if 0x5690 <= did <= 0x56c1:
         return "acm-g10"
+    if 0xb080 <= did <= 0xb08f:
+        return "xe3-ptl"
     return "intel-other"
 
 
@@ -227,6 +230,14 @@ def windows_arc_cards(adapters=None) -> list[dict]:
         return cards
     except Exception:                                          # noqa: BLE001 - a probe that fails lists nothing
         return []
+
+
+def igpu_cards(root: str = "/sys/class/drm", platform: str | None = None) -> list[dict]:
+    """Supported Intel Xe/Xe2/Xe3 integrated GPUs on Linux (U6), empty on non-Linux."""
+    if not str(platform or sys.platform).startswith("linux"):
+        return []
+    from strata_cli.launch.catalog import intel_igpu_cards
+    return intel_igpu_cards(root)
 
 
 def arc_cards(root: str = "/sys/class/drm", platform: str | None = None) -> list[dict]:

@@ -22,8 +22,14 @@ public:
     NativeDense& operator=(const NativeDense&) = delete;
     /// With layer_hi >= 0, only the `blk.<l>.` matrices with layer_lo <= l < layer_hi are uploaded (a layer
     /// split's stage holds its own layers' projections, not the whole model's); the others keep data == nullptr.
+    /// With defer_packed == true (A13 / #11588), duplicate packed decode copies (Q8_0/Q6_K/Q4_K/Q5_K/IQ4_XS) are
+    /// deferred until materialize_packed_decode() runs after the expert cache is sized.
     bool load(const std::vector<std::string>& shards, WeightTable& table, std::string& err,
-              bool include_ple_key = false, int64_t layer_lo = 0, int64_t layer_hi = -1);
+              bool include_ple_key = false, int64_t layer_lo = 0, int64_t layer_hi = -1,
+              bool defer_packed = false);
+    /// A13 (#11588): materialize deferred duplicate packed decode matrices only when all experts fit in VRAM
+    /// (with reserve headroom). Best-effort: never fails startup if an allocation is declined.
+    void materialize_packed_decode(bool all_experts_resident, uint64_t reserve_bytes);
     /// Frees the uploaded matrices and the scratch, so `load` can run again.  The WeightRefs that pointed at them
     /// must not be used afterwards (the caller reloads their table too).
     void release();
@@ -55,7 +61,8 @@ public:
     /// user set, also 0, is kept).  Returns whether it set it.  Must run before the first read of the switch (`hc_q8_requested`).
     static bool apply_hc_q8_default(const std::vector<std::string>& shards);
     static bool hc_q8_requested();
-    static bool add_hc_skip(const std::string& pack_dir, std::set<std::string>& skip);
+    static bool add_hc_skip(const std::string& pack_dir, std::set<std::string>& skip,
+                            const std::vector<std::string>* shards = nullptr);
     /// A projection's bf16 values for a path that has no Q8 kernel (the prompt path's GEMMs, the single-token read): the
     /// resident copy, or - when the row was skipped - the Q8_0 copy dequantized into a per-stream scratch (`slot` 0 / 1:
     /// two matrices alive at once).  nullptr if there is neither.
@@ -70,9 +77,17 @@ public:
     size_t tensor_count() const { return tensor_count_; }
 
 private:
+    struct DeferredPack {
+        WeightRef* ref = nullptr;
+        int type = 0;
+        std::string name;
+        std::string shard;
+        uint64_t bytes = 0;
+    };
     std::vector<void*> weights_;
     std::vector<const void*> packed_keys_;   // GGUF-layout pointers registered with STRATA_Q8_PACKED=1
     std::vector<const void*> hc_soa_keys_;   // HC Q8_0 pointers repacked in-place with STRATA_HC_SOA128=1
+    std::vector<DeferredPack> deferred_packs_;
     void* scratch_ = nullptr;
     uint64_t bytes_ = 0;
     size_t tensor_count_ = 0;

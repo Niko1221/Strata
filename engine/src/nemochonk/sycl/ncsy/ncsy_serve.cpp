@@ -95,6 +95,7 @@ void ckpt_restore(Engine& e, const Ckpt& c) {
     }
     e.q.wait();
     e.past = static_cast<int>(c.toks.size());
+    if (e.kv_stream_on) e.kv_stream_rewind(e.past);
 }
 
 size_t lcp(const std::vector<int>& a, const std::vector<int>& b, size_t lim) {
@@ -297,8 +298,8 @@ int run_serve(Engine& e, const ServeOpts& so) {
     const int V = e.V;
     const int tmax = e.CH;
     const bool serve_mtp = e.mtp.loaded && e.o.spec;
-    std::printf("INFO engine=ncsy-serve-0 arch=nemochonk backend=sycl gpus=1 blocks=44 vocab=%d chunk=%d vram_experts=%d/%d expert_slots=%d experts=%d expert_cache_mib=%d mtp=%d images=0 prefix_cache=%d\n",
-                V, tmax, e.n_resident, static_cast<int>(e.ents.size()), e.n_resident, static_cast<int>(e.ents.size()), static_cast<int>((e.ram_bytes + e.page_bytes) >> 20), serve_mtp ? 1 : 0, so.prefix_cache ? 1 : 0);
+    std::printf("INFO engine=ncsy-serve-0 arch=nemochonk backend=sycl gpus=1 blocks=44 vocab=%d chunk=%d vram_experts=%d/%d expert_slots=%d experts=%d expert_cache_mib=%d mtp=%d images=0 prefix_cache=%d kv_resident=%d kv_grow=%d\n",
+                V, tmax, e.n_resident, static_cast<int>(e.ents.size()), e.n_resident, static_cast<int>(e.ents.size()), static_cast<int>((e.ram_bytes + e.page_bytes) >> 20), serve_mtp ? 1 : 0, so.prefix_cache ? 1 : 0, e.kv_stream_on ? e.kv_resident_cells : 0, e.kv_grow_on ? 1 : 0);
     std::printf("READY %d stop\n", e.o.max_ctx);
     std::fflush(stdout);
 
@@ -428,6 +429,14 @@ int run_serve(Engine& e, const ServeOpts& so) {
 
             // ---- prefill ----
             const int n = static_cast<int>(ids.size());
+            if (!e.kv_ensure_capacity(n)) {
+                e.reset();
+                live.clear();
+                cks.clear();
+                std::printf("ERR kv_oom\n");
+                std::fflush(stdout);
+                continue;
+            }
             static const bool allow_spec_sampled = !std::getenv("NCSY_SPEC_SAMPLED") || std::atoi(std::getenv("NCSY_SPEC_SAMPLED")) != 0;
             const bool use_spec_req = serve_mtp && (temp <= 0.f || allow_spec_sampled);
             bool mtp_have_prev = false;
@@ -521,6 +530,7 @@ int run_serve(Engine& e, const ServeOpts& so) {
                 }
                 while (!stop && gen_cnt < limit) {
                     if (stop_req()) { finish = "stopped"; break; }
+                    if (!e.kv_ensure_capacity(std::min(e.o.max_ctx, e.past + MtpState::HIST_SLOTS))) { finish = "length"; break; }
                     const int budget = limit - gen_cnt;
                     mtp_spec_cycle(e, next, budget, em, stop, prep_fn, samp_fn);
                     for (int32_t tk : em) {
@@ -540,6 +550,7 @@ int run_serve(Engine& e, const ServeOpts& so) {
                     ++gen_cnt;
                     if (next == 2) { finish = "stop"; break; }
                     if (gen_cnt >= max_new || e.past + 1 >= e.o.max_ctx) { finish = "length"; break; }
+                    if (!e.kv_ensure_capacity(e.past + 1)) { finish = "length"; break; }
                     e.forward(&next, 1, nullptr, 1);
                     live.push_back(next);
                     next = pick();
@@ -562,6 +573,7 @@ int run_serve(Engine& e, const ServeOpts& so) {
         std::fflush(stderr);
         std::_Exit(1);
     }
+    e.xe2.print_dispatch_stats();
     std::fflush(stdout);
     std::fflush(stderr);
     std::_Exit(0);  // the reader thread may sit in getline: leave without destructors

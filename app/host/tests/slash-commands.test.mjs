@@ -46,9 +46,12 @@ test('the slash menu lists /time-skip, /goal and /loop with plain descriptions, 
 test('the store sends /loop to the loop and /time-skip to a real job when a local model is ready', async () => {
   const store = await readFile('src/lib/store.ts', 'utf8');
   assert.match(store, /parseLoop\(text\.trim\(\)\)/);
-  assert.match(store, /startTimeSkipReal\(demoPrompt\)/);
-  assert.match(store, /nativeState\(\)\?\.instances\.some\(i => i\.status === 'ready'\)/);
-  assert.match(store, /!m\.timeSkipId && !m\.local/, 'notes from the app and trial turns are not sent back to the model');
+  assert.match(store, /const why = noModelNotice\(engine, \{ remote, libraryLoaded: demoPrompt === null &&/, 'time-skip checks the selected native or API model, ignoring legacy library entries');
+  assert.match(store, /if \(demoPrompt && !why\) \{ accepted\(\); void startTimeSkipReal\(demoPrompt, /);
+  const { noModelNotice } = await import('../src/lib/no-model.ts');
+  const instances = [{ id: 'ready', status: 'ready' }, { id: 'stale', status: 'ready', phase: 'unavailable' }];
+  assert.equal(noModelNotice({ instances, defaultId: 'ready' }), null);
+  assert.ok(noModelNotice({ instances, defaultId: 'stale' }), 'a ready sibling must not substitute for the selected instance');
 });
 
 test('the new slash-command, Time-skip and Tools words are translated in every language, with their slots', async () => {

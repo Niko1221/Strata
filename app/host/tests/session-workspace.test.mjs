@@ -15,3 +15,9 @@ test('a chat with an unknown or no workspace changes nothing', () => {
   assert.equal(workspaceIdForSession(workspaces, { workspace: 'E:\gone' }), null);
   assert.equal(workspaceIdForSession(workspaces, undefined), null);
 });
+
+test('a reused folder belongs to the current workspace even if an old alias comes first', () => {
+  const folders = [{id:'old', path:'/new', aliases:['/project']}, {id:'current',path:'/project'}];
+  assert.equal(workspaceIdForSession(folders, { workspace:'/project' }), 'current');
+  assert.equal(workspaceIdForSession(folders, { workspace:'/removed' }), null);
+});

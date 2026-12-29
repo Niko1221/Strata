@@ -90,6 +90,16 @@ test('larger eligible histories use bounded batches and keep their original orde
   assert.deepEqual(ids, ids.toSorted((a, b) => a - b));
 });
 
+test('a summary that a model wrote stays whole through all later selections, or the model writes the next one', async t => {
+  const { config } = await server(t), checkpoint = (...texts) => ({ role: 'user', source: { kind: 'compact-checkpoint' }, content: ['FRAMING\n\n<compacted-summary>', ...texts, '</compacted-summary>'].map(text => ({ type: 'text', text })) });
+  const summary = n => '## Files\n' + Array.from({ length: n }, (_, i) => `- src/part${i}.js: FINDING-${i} the function part${i}() loses the last row, line ${i * 7 + 12}.`).join('\n'), kept = text => new Set(text.match(/FINDING-\d+ /g)).size;
+  const work = k => Array.from({ length: 10 }, (_, i) => message('tool', `const a${i} = ${k}; // error\n`.repeat(200)));
+  let text = summary(24); const sizes = [];
+  for (let k = 0; k < 4; k++) { const result = await optimizeContext(config, { maxTokens: 4096, messages: [checkpoint(text), message('user', 'Go on.'), ...work(k), instructions] }); text = result.text; assert.equal(kept(text), 24, `selection ${k + 1}: ${result.reason}`); sizes.push(text.length); assert.doesNotMatch(text, /FRAMING/); }
+  assert.ok(text.includes(JSON.stringify(summary(24))), 'word for word, quoted once'); assert.ok(sizes[3] < 8192, sizes.join());
+  assert.equal((await optimizeContext(config, { maxTokens: 4096, messages: [checkpoint(summary(160)), message('user', 'Go on.'), ...work(0), instructions] })).reason, 'protected-history-budget');
+});
+
 test('an exact match survives a missed model selection and remains quoted data', async t => {
   const { config } = await server(t, (body, res) => {
     const { excerpts } = JSON.parse(body.messages[1].content);

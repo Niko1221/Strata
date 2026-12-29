@@ -564,9 +564,37 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
     mtp = Path(data_dir) / "mtp" / "rt"
     args = ["--pack", str(pack), "--native", str(shards[0])]
     if family != "unsloth" and not feed and (len(shards) > 1 or family == "gyro"):            # Gyro's one file holds the n-gram table too
-        # Swift's n-gram table is in shard 1 (with layers 0-12), as setup.py finds it by tensor name; the last shard made the
-        # engine stop with "per_layer_token_embd.weight is not in ...". The other two-file sets keep it in shard 2.
-        args += ["--ple-gguf", str(shards[0] if family == "swift" else shards[-1])]      # (Unsloth's 3-6 shards: the engine finds the n-gram table by its tensor name, as setup.py writes the config; it is shard 2, 3 or the last one by set)
+        # Resolve the PLE table by tensor name (per_layer_token_embd.weight), including a sibling PLE-only GGUF for -noPLE Gyro files (#11486),
+        # falling back to shard 1 for Swift or the last shard for other two-file sets when headers cannot be inspected.
+        ple = None
+        try:
+            tools = str(Path(src) / "tools")
+            if tools not in sys.path:
+                sys.path.insert(0, tools)
+            from gguf_reader import GGUFFile as _GGUFFile
+        except Exception:
+            _GGUFFile = None
+        if _GGUFFile is not None:
+            for s in shards:
+                try:
+                    if any(t.name == "per_layer_token_embd.weight" for t in _GGUFFile(s).tensors):
+                        ple = s
+                        break
+                except Exception:
+                    continue
+            if ple is None and family == "gyro":
+                for candidate in sorted(Path(shards[0]).parent.glob("*.gguf")):
+                    if candidate in shards:
+                        continue
+                    try:
+                        if any(t.name == "per_layer_token_embd.weight" for t in _GGUFFile(candidate).tensors):
+                            ple = candidate
+                            break
+                    except Exception:
+                        continue
+        if ple is None:
+            ple = shards[0] if family == "swift" else shards[-1]
+        args += ["--ple-gguf", str(ple)]      # (Unsloth's 3-6 shards: the engine finds the n-gram table by its tensor name, as setup.py writes the config; it is shard 2, 3 or the last one by set)
     if backend == "metal":
         # a Mac: the Metal defaults metal/setup_mac.py writes for a model that streams from the SSD (one token per step, no draft layer, the GGUF mapped in place)
         args += ["--expert-profile", str(profile), "--expert-cache", "64", "--prefill", "auto", "--spec", "2", "--suffix-draft", "0",
