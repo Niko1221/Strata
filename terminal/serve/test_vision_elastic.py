@@ -335,6 +335,7 @@ class OnDemandReader(unittest.TestCase):
         v = self.vision(d)
         png = bytes([0x89]) + b"PNG" + bytes([13, 10, 26, 10]) + b"rest"
         v.dir = d
+        (d / "x.sve").write_bytes(b"SVE")                      # #9271: cached file must exist on disk
         v.cache["k"] = (d / "x.sve", 3)
         import hashlib
         v.cache[hashlib.sha256(png).hexdigest()[:32]] = (d / "x.sve", 3)

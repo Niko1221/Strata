@@ -312,6 +312,8 @@ void qsa_set_kv_resident(int64_t cells);
 /// chunks the expert cache gives up) and `qsa_kv_elastic_shrink` hands them back.  The addresses never move, so the
 /// captured graphs stay valid.  Set before sizing and initializing the session and the drafter.
 void qsa_set_kv_elastic(bool enabled, int64_t init_cells);
+/// Release all elastic VMM KV pools explicitly before main() exits so static destruction never touches a torn-down driver (#11285).
+void qsa_release_elastic_pools();
 bool qsa_kv_elastic();
 /// Cells every elastic state can hold now (INT64_MAX when none is elastic).
 int64_t qsa_kv_elastic_cells();

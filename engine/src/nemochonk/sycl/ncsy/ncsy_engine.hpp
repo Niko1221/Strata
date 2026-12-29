@@ -6,6 +6,8 @@
 // =============================================================================
 #include "ncsy_kernels.hpp"
 #include "ncsy_iq_esimd.hpp"
+#include "ncsy_xe2.hpp"
+#include "ncsy_kv_stream.hpp"
 #include "ncsy_xmx.hpp"
 #include "ncsy_xmx_i8.hpp"
 #include "ncsy_cpu_moe.hpp"
@@ -62,6 +64,7 @@ inline int code_of(const std::string& f) {
     if (f == "BF16") return C_BF16;
     if (f == "F32") return C_F32;
     if (f == "U8") return 21;
+    if (f == "IQ1_S") return C_IQ1_S;
     if (f == "IQ1_M") return C_IQ1_M;
     if (f == "IQ2_XXS") return C_IQ2_XXS;
     if (f == "IQ2_XS") return C_IQ2_XS;
@@ -137,6 +140,8 @@ struct Opts {
     bool spec = false;            // speculative decoding with Fast Partial-MTP (auto-enabled when --dmtp5 is given unless --spec 0)
     int mtp_depth = 0;            // chained MTP depth 1..3 (0 = default 3)
     float dcut = -1.f;            // confidence threshold for chaining depth 2..3 (<0 = default 0.45)
+    int kv_resident = -1;         // --kv-resident <cells>: -1=auto, 0=off, >0=VRAM resident hot window (floor 4096)
+    int kv_grow = -1;             // --kv-grow (1) / --no-kv-grow (0) / auto (-1): elastic growable VRAM DSA KV
 };
 
 struct Prof {
@@ -214,9 +219,11 @@ public:
     bool has_e8p = false;
     bool exp_host_soa = false;          // true when GGUF Tier-1 pinned exp_host slabs are pre-transposed to SOA-16
     IqTables iq_tbl{};                  // 33 KB device USM GGUF IQ* codebook tables
-    Q81Blk* iq_qraw = nullptr;          // quantized activations for ESIMD IQ* dense + MoE
-    Q81Tile8* iq_qt8 = nullptr;         // 8-row XMX tiles for ESIMD IQ* dense (M >= 2)
-    Q81Tile8Split* iq_qsp8 = nullptr;   // split-16 4-row XMX tiles for IQ1_M / IQ2_XS / IQ2_S / R4_*_16
+    Xe2State xe2{};                     // Wave-3 Intel Arc Pro B70/B580 ESIMD adapters (strictly A/B-gated)
+    Q81Blk* iq_qraw = nullptr;          // quantized activations for ESIMD IQ* decode/verify MoE
+    Q81Tile8* iq_qt8 = nullptr;         // 8-row XMX tiles for ESIMD IQ* dense + bucketed prefill MoE (aliases iq_qraw arena)
+    Q81Tile8Split* iq_qsp8 = nullptr;   // unused (in-register in_halves DPAS)
+    size_t iq_moe_qt8_cap = 0;          // max Q81Tile8 entries in shared iq_moe_qt8 scratch arena
     std::vector<int> layer_w1_code;     // per MoE slot [0..27]: GPU device codec (C_SOA_* or C_R4_*)
     std::vector<int> layer_w2_code;
     std::vector<uint32_t> layer_w2_off; // per MoE slot [0..27]: GPU device w2 offset
@@ -255,12 +262,27 @@ public:
     bool pf_early_active = false;
     float *y1 = nullptr, *xall = nullptr;
     sycl::half *xh = nullptr, *xall_h = nullptr, *y1_h = nullptr;
-    // matrix product Y[M][N] = X[M][K] . W[N][K]^T: ESIMD Xe2 INT8 XMX for GGUF IQ*/R4, XMX (int8/fp16 DPAS) for .strata prefill, vectorized GEMV for .strata decode
+    // matrix product Y[M][N] = X[M][K] . W[N][K]^T: Wave-3 Xe2 IQX/IQA, Wave-2 ESIMD Xe2 INT8 XMX, XMX (int8/fp16 DPAS), vectorized GEMV
     void mm(int code, const uint8_t* W, int N, int K, const float* X, float* Y, int M) {
+        if (is_xe2_iq(code)) {
+            if (xe2.iq_gemm(q, code, W, X, Y, M, N, K)) return;
+            throw std::runtime_error("xe2 iq_gemm failed for code " + std::to_string(code));
+        }
         if (is_r4_soa(code) || is_native_soa(code)) {
-            iq_quant_x(q, X, M, K, iq_qraw, (M >= 2) ? iq_qt8 : nullptr, (M >= 2) ? iq_qsp8 : nullptr);
-            if (iq_esimd_dense(q, code, W, N, K, M, iq_qraw, (M >= 2) ? iq_qt8 : nullptr, (M >= 2) ? iq_qsp8 : nullptr, Y, iq_tbl)) return;
+            if (M == 1) {
+                iq_quant_x(q, X, 1, K, iq_qraw, nullptr, nullptr);
+                if (iq_esimd_dense(q, code, W, N, K, 1, iq_qraw, nullptr, nullptr, Y, iq_tbl)) return;
+            } else {
+                iq_quant_x(q, X, M, K, nullptr, iq_qt8, nullptr);
+                if (iq_esimd_dense(q, code, W, N, K, M, nullptr, iq_qt8, nullptr, Y, iq_tbl)) return;
+            }
             throw std::runtime_error("iq_esimd_dense failed for code " + std::to_string(code));
+        }
+        if (code == C_F32 && N >= 1 && (K & 63) == 0) {
+            if (f32_esimd_dense(q, reinterpret_cast<const float*>(W), N, K, M, X, Y)) return;
+        }
+        if (code == C_BF16 && N >= 1 && (K & 63) == 0) {
+            if (bf16_esimd_dense(q, reinterpret_cast<const uint16_t*>(W), N, K, M, X, Y)) return;
         }
         if (M >= 32 && !no_xmx && N % 16 == 0 && K % 32 == 0 && code != C_F32 && code != C_S2K) {
             if ((code == C_S8R || code == C_S4R) && i8pf && xq8 && K % 64 == 0 && K <= 12288) {
@@ -334,6 +356,21 @@ public:
     uint64_t cache_tick = 1;
     bool dyn_cache = true;
     long n_promotions = 0;
+    struct SavedVramSlot {
+        uint32_t cls_key = 0;
+        int slot_idx = -1;
+        size_t off = 0;
+        int orig_owner = -1;
+    };
+    struct ExpPoolChunk {
+        uint8_t* ptr = nullptr;
+        size_t bytes = 0;
+        bool trimmed = false;
+        std::vector<SavedVramSlot> saved_slots;
+    };
+    std::vector<ExpPoolChunk> exp_pool_chunks;
+    bool trim_one_expert_chunk();
+    void restore_trimmed_expert_chunks();
     uint32_t slab_class(int i) const {
         const uint32_t bb = is_gguf ? layer_gpu_bytes[static_cast<size_t>(i / 512)] : ents[static_cast<size_t>(i)].body_bytes;
         return static_cast<uint32_t>((bb + 15u) & ~15u);
@@ -411,6 +448,32 @@ public:
     std::vector<uint16_t*> kc, vc, ikc;  // BF16 per DSA layer (10 KiB/tok -> 5 GiB @ 512K, 10 GiB @ 1M)
     std::unordered_map<int, int> gdp_idx, dsa_idx;
 
+    // Streamed host-pinned DSA KV (--kv-resident) & elastic growable VRAM KV (--kv-grow)
+    bool kv_stream_on = false;
+    bool kv_host_dma = true;
+    bool kv_host_lazy = true;
+    int kv_resident_cells = 0;
+    int kv_stream_high = 0;
+    uint64_t kv_host_pin_cap = 0;
+    size_t kv_stream_host_bytes = 0;
+    size_t kv_stream_vram_bytes = 0;
+    std::vector<KvStreamLayer> kv_stream;
+    KvStreamStage kv_stage;
+
+    bool kv_grow_on = false;
+    bool kv_grow_paused_async = false;
+    bool kv_grow_prev_cpu_moe = false;
+    int kv_cap_cells = 0;
+    int kv_grow_init_cells = kKvGrowMinCells;
+    size_t kv_vram_bytes = 0;
+    std::vector<int> kv_k_cap, kv_v_cap, kv_ik_cap;
+
+    bool kv_ensure_capacity(int need_cells);
+    bool kv_stream_ensure_host(int need_cells);
+    bool kv_grow_ensure(int need_cells);
+    void kv_grow_shrink_reset();
+    void kv_stream_rewind(int new_past);
+
     // Fast Partial-MTP (DMTP-5) state & unrotated final hidden buffer
     MtpState mtp;
     bool record_hist = false;
@@ -425,6 +488,7 @@ public:
     // activation buffers
     int CH = 1024;
     int scores_rows = 1;
+    TopkScratch topk_sc{};
     float *qin, *qi, *wi, *scores, *dpart, *dsc;
     float *kd_tmp = nullptr, *vd_tmp = nullptr, *ik_tmp = nullptr;
     float *st_a, *st_b, *st_m, *st_m_base = nullptr, *xa, *xb, *xt, *proj, *co, *qn, *kn, *beta, *decay, *gout, *gu, *qd, *ikr, *ato, *glog, *wts, *zin, *eo, *zr, *zn, *ur, *us, *um, *uf, *hbuf, *xin, *obuf, *emb, *hfin, *logits;
@@ -449,13 +513,28 @@ public:
 
     template <class T>
     T* dalloc(size_t n) {
-        void* p = sycl::malloc_device(n * sizeof(T), q);
-        if (!p) throw std::runtime_error("device allocation failed (" + std::to_string(n * sizeof(T) / 1048576) + " MiB)");
-        tracked_bytes += n * sizeof(T);
+        const size_t bytes = n * sizeof(T);
+        void* p = bytes > 0 ? sycl::aligned_alloc_device(64, bytes, q) : sycl::malloc_device(64, q);
+        if (!p) throw std::runtime_error("device allocation failed (" + std::to_string(bytes / 1048576) + " MiB)");
+        tracked_bytes += bytes;
         return static_cast<T*>(p);
     }
 
-    size_t tracked_bytes = 0;  // device bytes allocated through dalloc
+    // 1-launch Wave-3 fused F32 router (when NCSY_XE2_ROUTER=1) or standard 2-launch gate + moe_route
+    void route_moe(const std::string& pf, const float* x_in, int Tn) {
+        const Tensor& tg = T(pf + "gate.weight");
+        const float* bias_d = reinterpret_cast<const float*>(T(pf + "router_biases").dev);
+        if (xe2.router_on && tg.code == C_F32 && !tg.fwht &&
+            xe2.fused_router_f32(q, reinterpret_cast<const float*>(tg.dev), x_in, bias_d, glog, idx_d, wts,
+                                 Tn, tg.rows, tg.cols, 10, 3.16f)) {
+            return;
+        }
+        mm(tg.code, tg.dev, tg.rows, tg.cols, x_in, glog, Tn);
+        moe_route(q, glog, bias_d, idx_d, wts, Tn, 3.16f);
+    }
+
+    size_t tracked_bytes = 0;   // device bytes allocated through dalloc
+    size_t vram_cap_bytes = 0;  // physical VRAM cap (o.vram_gib or global_mem - reserve) enforced by kv-grow trim/restore
     double free_gib() {
         double by_count = q.get_device().get_info<sycl::info::device::global_mem_size>() / 1073741824.0 - tracked_bytes / 1073741824.0 - 0.3;
         try {

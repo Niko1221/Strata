@@ -43,7 +43,7 @@ class Hosts(unittest.TestCase):
         self.stack.enter_context(mock.patch.object(setup, "_NEMO_SAID", set()))
         env = {k: v for k, v in os.environ.items() if k not in ("STRATA_SOURCE", "MODELSCOPE_ENDPOINT", F.SOURCE_ENV, "HF_TOKEN", "HUGGING_FACE_HUB_TOKEN")}
         self.stack.enter_context(mock.patch.dict(os.environ, env, clear=True))
-        self.stack.enter_context(mock.patch.object(F, "sources", lambda env=None, cfg=None, shipped=None: [dict(s) for s in self.listed]))
+        self.stack.enter_context(mock.patch.object(F, "sources", lambda env=None, cfg=None, shipped=None, **kw: [dict(s) for s in self.listed]))
         self.listed = list(SHIPPED)
         self.measured = []
         self.paces = {}
@@ -166,6 +166,18 @@ class Hosts(unittest.TestCase):
         self.assertEqual([c[0].split("/")[2] for c in calls], ["huggingface.co", "www.modelscope.ai"])
         self.assertIsNone(calls[1][1]["switch_below"])
         self.assertIn("continuing from www.modelscope.ai", self.out.getvalue())
+
+    def test_gsqrco_preserves_pinned_rev_then_main_and_honors_modelscope(self):
+        """#11894: duplicate huggingface.co site entries (pinned rev + main fallback) stay grouped in order alongside modelscope.cn."""
+        gsq_name = F.GSQRCO_MODEL_FILES["GSQ-RCO-IQ3_S"]
+        self.paces = {"huggingface.co": 50e6, "www.modelscope.cn": 120e6}
+        srcs, mirrors, _sw = setup.nemochonk_source_plan(gsq_name)
+        bases = [s["base"] for s in srcs]
+        self.assertEqual(len(bases), 3)
+        self.assertIn("modelscope.cn/models/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF", bases[0])
+        self.assertIn("/resolve/e91443894077fb5c48c426c242fe05e277bf9137", bases[1])
+        self.assertIn("/resolve/main", bases[2])
+        self.assertEqual(len(mirrors), 3)
 
 
 if __name__ == "__main__":

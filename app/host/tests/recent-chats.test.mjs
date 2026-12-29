@@ -45,3 +45,14 @@ test('sidebar includes an older current chat plus the latest five, with stable a
   sessions[7].archived = true;
   assert.equal(recentChats(sessions, '7').some(s => s.id === '7'), false);
 });
+
+test('bounded chat slots match stable activity order with ties, archives and an older active chat', () => {
+  const sessions = Array.from({ length: 500 }, (_, i) => ({
+    id: String(i), archived: i % 11 === 0, updatedAt: new Date(1700000000000 + (i * 13) % 37).toISOString(),
+  }));
+  const ordered = sessions.filter(s => !s.archived).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  for (const active of [null, 'missing', '0', '1', '499', ...ordered.slice(0, 7).map(s => s.id)]) {
+    const latest = new Set(ordered.filter(s => s.id !== active).slice(0, 5));
+    assert.deepEqual(recentChats(sessions, active), ordered.filter(s => s.id === active || latest.has(s)));
+  }
+});

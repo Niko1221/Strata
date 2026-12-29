@@ -11,7 +11,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[3]
 CMAKE = REPO / "engine" / "src" / "hy4flash" / "run" / "CMakeLists.txt"
-HAND_BUILDS = [REPO / ".github" / "workflows" / "intel-runner.yml", REPO / "tools" / "hy4" / "build_hy4_hip_linux.sh", REPO / "engine" / "src" / "hy4flash" / "sycl" / "build_hy4_sycl.sh"]
+HAND_BUILDS = [REPO / ".github" / "workflows" / "intel-runner.yml", REPO / "tools" / "hy4" / "build_hy4_hip_linux.sh", REPO / "engine" / "src" / "hy4flash" / "sycl" / "CMakeLists.txt"]
 # the two that carry the engine-side files (reader, codecs) are compiled by their own lines; what matters is the hy4flash/run host sources
 HOST_SOURCES_OF_THE_TARGET = re.compile(r"add_executable\(strata-hy4 ([^)]*)\)", re.S)
 
@@ -39,8 +39,8 @@ class Hy4HandBuildLines(unittest.TestCase):
     def test_the_k512_object_is_linked_not_only_compiled(self):
         for path in HAND_BUILDS:
             text = path.read_text(encoding="utf-8")
-            if path.suffix == ".sh" and path.name == "build_hy4_hip_linux.sh":
-                self.assertIn("hy4_cpu_k512.cpp", text)             # its loop compiles every listed file into objs[] that the link line takes
+            if path.name in ("build_hy4_hip_linux.sh", "CMakeLists.txt"):
+                self.assertIn("hy4_cpu_k512.cpp", text)             # loop or CMake static library compiles & links every listed file
             else:
                 self.assertGreaterEqual(text.count("hy4_cpu_k512.o"), 2, f"{path.name}: the object is made but never listed for the link")
 

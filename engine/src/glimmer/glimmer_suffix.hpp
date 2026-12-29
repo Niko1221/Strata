@@ -907,12 +907,12 @@ struct SuffixProposal {
 
     bool has_draft() const noexcept { return width >= 2 && static_cast<int>(ids.size()) == width; }
     bool can_wide32() const noexcept {
-        return (matched_ctx_len >= 4 && cont_len >= 20) ||
-               ((from_cursor || matched_ctx_len >= 5) && cont_len >= 14);
+        return (matched_ctx_len >= 4 && cont_len >= 22) ||
+               ((from_cursor || matched_ctx_len >= 5) && cont_len >= 18);
     }
     bool can_wide64() const noexcept {
-        return (matched_ctx_len >= 4 && cont_len >= 40) ||
-               ((from_cursor || matched_ctx_len >= 5) && cont_len >= 28);
+        return (matched_ctx_len >= 4 && cont_len >= 42) ||
+               ((from_cursor || matched_ctx_len >= 5) && cont_len >= 36);
     }
     explicit operator bool() const noexcept { return has_draft(); }
 };
@@ -931,12 +931,12 @@ struct SuffixPeekResult {
         return draft_len >= 1 && static_cast<int>(draft_tokens.size()) == draft_len;
     }
     bool can_wide32() const noexcept {
-        return (matched_ctx_len >= 4 && draft_len >= 20) ||
-               ((from_cursor || matched_ctx_len >= 5) && draft_len >= 14);
+        return (matched_ctx_len >= 4 && draft_len >= 22) ||
+               ((from_cursor || matched_ctx_len >= 5) && draft_len >= 18);
     }
     bool can_wide64() const noexcept {
-        return (matched_ctx_len >= 4 && draft_len >= 40) ||
-               ((from_cursor || matched_ctx_len >= 5) && draft_len >= 28);
+        return (matched_ctx_len >= 4 && draft_len >= 42) ||
+               ((from_cursor || matched_ctx_len >= 5) && draft_len >= 36);
     }
     explicit operator bool() const noexcept { return has_draft(); }
 };
