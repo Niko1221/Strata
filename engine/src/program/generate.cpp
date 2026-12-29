@@ -11073,6 +11073,24 @@ int main(int argc, char** argv) {
             if (slot_kv_can_borrow) strata::core::ExpertCache::set_vmm(true);
         }
     }
+#ifdef STRATA_Q4_LITE
+    // May a short arena be read from the file instead (#4846, at the arena's load below), and with what headroom: the slots' RAM check asks too.
+    const bool ram_fallback_ok = strata::core::arena_ram_fallback_allowed(
+        ::strata::program::RuntimeConfig::value("STRATA_ARENA_RAM_FALLBACK"), o.ple_io_explicit && o.ple_io == "ram", !o.shared_expert_arena.empty());
+    // The RAM-copy fallback leaves max(--ram-keep-gib, the safety headroom: 8 GiB on Windows, where the page trim of the copy needs the
+    // room, 4 GiB elsewhere) free; STRATA_RESIDENT_HEADROOM_GIB, when set, decides instead.  ple_residency.hpp.
+#if defined(_WIN32)
+    constexpr bool kWindowsHost = true;
+#else
+    constexpr bool kWindowsHost = false;
+#endif
+    const uint64_t ram_fallback_headroom = [&] {
+        std::optional<uint64_t> env_headroom;
+        if (const char* v = ::strata::program::RuntimeConfig::value("STRATA_RESIDENT_HEADROOM_GIB"); v != nullptr && std::atof(v) >= 0.0)
+            env_headroom = (uint64_t) (std::atof(v) * 1073741824.0);
+        return strata::core::fallback_headroom(env_headroom, o.ram_keep, strata::core::fallback_safety_headroom(kWindowsHost));
+    }();
+#endif
     if (o.batch > 0) {
         bslot_ss.resize(1 + stages.size());
         bslot_bufs.resize(1 + stages.size());
@@ -11112,6 +11130,38 @@ int main(int argc, char** argv) {
                 // (the arena holds every expert once: each layer's blobs at that layer's size)
                 const strata::kernels::cpu::ExpertLayout& xl = strata::kernels::cpu::expert_layout();
                 uint64_t later = 0;
+#ifdef STRATA_Q4_LITE
+                bool arena_loads = !o.mmap_experts && o.shared_expert_arena.empty();
+#if !defined(_WIN32)
+                if (const char* am = std::getenv("STRATA_ARENA_MMAP"); am != nullptr && am[0] == '1') arena_loads = false;
+#endif
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+                if (kWindowsHost || strata::core::halo_q4_active()) arena_loads = false;
+#endif
+#if defined(STRATA_HAVE_Q4S)
+                if (xl.sk) {
+                    later = xl.total;
+                    arena_loads = false;
+                } else {
+                    for (int64_t l = 0; l < g.n_layers; ++l)
+                        later += (uint64_t) g.n_expert * (!xl.native || (size_t) l < xl.bytes.size() ? xl.blob_bytes(l) : xl.max_blob);
+                }
+#else
+                for (int64_t l = 0; l < g.n_layers; ++l)
+                    later += (uint64_t) g.n_expert * (!xl.native || (size_t) l < xl.bytes.size() ? xl.blob_bytes(l) : xl.max_blob);
+#endif
+                const uint64_t arena_bytes = later + (uint64_t) xl.max_blob;
+                if (ram_fallback_ok && hm.cgroup_limit < strata::core::arena_hard_limit_need(arena_bytes, o.ram_keep, ram_fallback_headroom, true))
+                    arena_loads = false;
+                const uint64_t arena_need = !arena_loads ? UINT64_MAX
+                    : ram_fallback_ok ? strata::core::arena_need_with_keep(arena_bytes, o.ram_keep) : 0;
+                const bool cache_on = o.prompt_cache > 0 && o.conversation_cache_mib > 0 && o.conversation_cache_slots != 0;
+                const uint64_t cache = cache_on ? (uint64_t) o.conversation_cache_mib << 20 : 0;
+                const uint64_t base = (uint64_t) (reserve_gib * 1073741824.0);
+                const uint64_t avail = (uint64_t) hm.available;
+                later = strata::program::batch_direct_slot::slot_ram_later_bytes(avail, later, cache, base, arena_need);
+                const uint64_t reserve = later + base;
+#else
 #if defined(STRATA_HAVE_Q4S)
                 if (xl.sk) {
                     later = xl.total;
@@ -11127,6 +11177,7 @@ int main(int argc, char** argv) {
                 const uint64_t base = (uint64_t) (reserve_gib * 1073741824.0);
                 const uint64_t avail = (uint64_t) hm.available;
                 const uint64_t reserve = avail >= later + base ? later + base : base;
+#endif
                 int ram_fit = avail > reserve ? (int) std::min<uint64_t>((avail - reserve) / slot_host, (uint64_t) o.batch) : 0;
                 if (ram_fit < o.batch && !stages.empty() && ram_fit > (int) stages.size() + 1)
                     ram_fit -= ram_fit % ((int) stages.size() + 1);
@@ -12379,10 +12430,13 @@ int main(int argc, char** argv) {
     // by now: the PLE table's lock, priced against it, was just given back).  A hand-set `--ple-io ram` and a shared arena file are kept
     // as asked (warn only), STRATA_ARENA_RAM_FALLBACK=0 is the old behaviour.  Two passes at most; the second only after the first chose
     // the file, and if the file cannot be opened the arena is tried again the old way (a start never ends in a refusal for this).
+#ifndef STRATA_Q4_LITE
     const bool ram_fallback_ok = strata::core::arena_ram_fallback_allowed(
         ::strata::program::RuntimeConfig::value("STRATA_ARENA_RAM_FALLBACK"), o.ple_io_explicit && o.ple_io == "ram", !o.shared_expert_arena.empty());
+#endif
     bool ram_fallback_taken = false, ram_fallback_failed = false, ram_fallback_resident = false;
     const bool ram_fallback_resident_off = [] { const char* v = ::strata::program::RuntimeConfig::value("STRATA_ARENA_FALLBACK_RESIDENT"); return v != nullptr && v[0] == '0'; }();
+#ifndef STRATA_Q4_LITE
     // The RAM-copy fallback leaves max(--ram-keep-gib, the safety headroom: 8 GiB on Windows, where the page trim of the copy needs the
     // room, 4 GiB elsewhere) free; STRATA_RESIDENT_HEADROOM_GIB, when set, decides instead.  ple_residency.hpp.
 #if defined(_WIN32)
@@ -12396,6 +12450,7 @@ int main(int argc, char** argv) {
             env_headroom = (uint64_t) (std::atof(v) * 1073741824.0);
         return strata::core::fallback_headroom(env_headroom, o.ram_keep, strata::core::fallback_safety_headroom(kWindowsHost));
     }();
+#endif
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
     bool linux_gfx1151_carveout = false;
     if (!o.mmap_experts && !multi_gpu && !profile.empty() &&
