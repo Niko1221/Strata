@@ -3736,7 +3736,7 @@ class StrataEngine:
                 self._dsv41_next_rid = rid
             rid_map = self._dsv41_rids
             rid_map[rid] = slot
-            line = f"{int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), head_loras=getattr(self, "head_loras", 0), nemochonk=getattr(self, 'nemochonk_engine', False), muse=getattr(self, 'muse_engine', False), split=getattr(self, 'split_engine', False))} rid={rid}"
+            line = f"{int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), head_loras=getattr(self, 'head_loras', 0), nemochonk=getattr(self, 'nemochonk_engine', False), muse=getattr(self, 'muse_engine', False), split=getattr(self, 'split_engine', False))} rid={rid}"
             if embeddings:
                 head = f"GENI {line} {embeddings}"
             else:
@@ -3928,8 +3928,8 @@ class StrataEngine:
         self.lp_lines = LPLines(cancel)
         carry = NO_LINE                  # a line read for a token's LP line, held until it is used
         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
-        head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), head_loras=getattr(self, "head_loras", 0), nemochonk=getattr(self, 'nemochonk_engine', False), muse=getattr(self, 'muse_engine', False), split=getattr(self, 'split_engine', False))} {embeddings}" if embeddings else \
-            f"GEN {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), head_loras=getattr(self, "head_loras", 0), nemochonk=getattr(self, 'nemochonk_engine', False), muse=getattr(self, 'muse_engine', False), split=getattr(self, 'split_engine', False))}"
+        head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), head_loras=getattr(self, 'head_loras', 0), nemochonk=getattr(self, 'nemochonk_engine', False), muse=getattr(self, 'muse_engine', False), split=getattr(self, 'split_engine', False))} {embeddings}" if embeddings else \
+            f"GEN {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), head_loras=getattr(self, 'head_loras', 0), nemochonk=getattr(self, 'nemochonk_engine', False), muse=getattr(self, 'muse_engine', False), split=getattr(self, 'split_engine', False))}"
         if prefill_only:                                 # split serving (serve/split.py): read the prompt, make no token
             if embeddings or int(max_new) != 0:
                 raise ValueError("prefill_only is a text prompt and max_new 0")
