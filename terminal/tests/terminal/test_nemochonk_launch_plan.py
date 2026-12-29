@@ -365,6 +365,21 @@ class DraftingDefaultAtLaunch(unittest.TestCase):
             with patch:
                 self.assertEqual(r.nemochonk_dmtp5_default(base), want, gpus[0]["name"])
 
+    def test_the_card_this_start_runs_on_decides(self):
+        """Two cards of one make: the drafting default and "drafts here" follow the card this start runs on (--gpu, else the installed config's "gpu"), not the biggest card of the
+        computer.  An RX 7900 XTX drafts by default with the HIP engine, an RX 6900 XT does not draft."""
+        xtx = {"index": 0, "name": "AMD Radeon RX 7900 XTX", "arch": "gfx1100", "vram_gb": 24.0}
+        r6900 = {"index": 1, "name": "AMD Radeon RX 6900 XT", "arch": "gfx1030", "vram_gb": 16.0}
+        for kw, base, want in (({}, {"backend": "hip"}, True), ({"gpus": [0]}, {"backend": "hip"}, True), ({"gpus": [1]}, {"backend": "hip"}, False),
+                               ({}, {"backend": "hip", "gpu": 1}, False), ({}, {"backend": "hip", "gpu": [0]}, True), ({"gpus": [0]}, {"backend": "hip", "gpu": 1}, True),
+                               ({"gpus": [1, 0]}, {"backend": "hip"}, True), ({}, {"backend": "hip", "gpu": [1, 0]}, True)):          # both cards, named or saved: the biggest of them, whichever is listed first
+            with self.subTest(kw=kw, base=base):
+                r, patch = self.runner_on([xtx, r6900], "amd")
+                r.s.gpus = kw.get("gpus")
+                with patch:
+                    self.assertIs(r.nemochonk_dmtp5_default(base), want)
+                    self.assertIs(r.nemochonk_drafts_here(base), want)
+
     def test_mtp_on_is_refused_where_the_card_does_not_draft(self):
         r, patch = self.runner_on([{"name": "NVIDIA GeForce RTX 2080 Ti", "arch": "75", "vram_gb": 11.0}], mtp="on")
         with patch:
