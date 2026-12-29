@@ -119,7 +119,7 @@ void usage() {
                  "           [--gpus 0,1,...] [--gpu-mode split|peer] [--max-context N] [--reserve-mib N]\n"
                  "           [--vram-experts F] [--cpu-threads N] [--expert-profile FILE|none] [--profile-readonly] [--ssd-cache GB] [--ssd-policy lru|lfu|lfulru] [--no-expert-cache] [--verbose]\n"
                  "           [--tp N] [--threads on|off] [--prefill-chunk N] [--dspark-gguf FILE.gguf] [--dspark-block N] [--dspark-conf F] [--experts N|auto]\n"
-                 "           [--vision on|off] [--vision-mode auto|cpu|gpu] [--vision-resident (--serve: keep the picture tower on the card; default: in RAM between pictures)] [--mmap-experts on|off|auto] [--decode-graphs on|off] [--parallel N (--serve: N conversations at once)]\n"
+                 "           [--vision on|off] [--vision-mode auto|cpu|gpu] [--vision-resident (--serve: keep the picture tower on the card; default: in RAM between pictures)] [--mmap-experts on|off|auto] [--decode-graphs on|off] [--parallel N (--serve: N conversations at once)] [--engine-builder (strict --serve capacity)]\n"
                  "           (--ids I,J,... [--images FILE] [--n N] [--dump-logits FILE] | --serve\n"
                  "           | --encode-image FILE.rgb --size WxH --dump-image OUT\n"
                  "           | --pack-info)\n");
@@ -634,11 +634,12 @@ bool parse_gen(const std::string& line, Req& r, bool geni) {
     return !r.ids.empty() && (!geni || !r.file.empty());
 }
 
-int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float conf_min, const std::string& pack) {
+int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float conf_min, const std::string& pack,
+          int nseq, int decode_rows) {
     std::vector<int> eos = parse_ids(eos_list);
     for (const std::string& l : m.info_lines()) std::printf("%s\n", l.c_str());
-    if (m.seq_count() > 1)   // (--parallel: n conversations at once, GEN rid=<id>)
-        std::printf("READY %lld stop multi=%d\n", (long long) m.max_context(), m.seq_count());
+    if (nseq > 1)   // (--parallel: n conversations at once, GEN rid=<id>)
+        std::printf("READY %lld stop multi=%d\n", (long long) m.max_context(), nseq);
     else
         std::printf("READY %lld stop\n", (long long) m.max_context());
     std::fflush(stdout);
@@ -1476,7 +1477,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         prompt_end(P);
         return true;
     };
-    const bool multi = m.seq_count() > 1;
+    const bool multi = nseq > 1;
     while (!multi) {   // one conversation: a request at a time
         settle_start();   // (nothing in flight: this is the idle)
         const bool have_line = in.next(line);
@@ -1646,7 +1647,6 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             std::vector<int> got;             // a round's tokens still to write, the last first
             strata::ds4::sched::RunawayDetector runaway;   // stack-resident <= 2 KiB loop guard
         };
-        const int nseq = m.seq_count();
         std::vector<long long> seq_rid((size_t) nseq, -1);   // the request in each conversation (-1: idle)
         std::vector<uint64_t> seq_used((size_t) nseq, 0);    // (the least recently used goes first)
         std::vector<std::vector<Pic>> held_of((size_t) nseq);   // the pictures each one holds (`held`: the bound one's)
@@ -1805,8 +1805,8 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 nospec_need.reserve(iso_part.nospec_idx.size());
                 for (int idx : iso_part.spec_idx) spec_need.push_back(need[(size_t) idx]);
                 for (int idx : iso_part.nospec_idx) nospec_need.push_back(need[(size_t) idx]);
-                for (size_t b0 = 0; b0 < nospec_need.size(); b0 += (size_t) vmax_all) {
-                    const size_t b1 = std::min(nospec_need.size(), b0 + (size_t) vmax_all);
+                for (size_t b0 = 0; b0 < nospec_need.size(); b0 += (size_t) decode_rows) {
+                    const size_t b1 = std::min(nospec_need.size(), b0 + (size_t) decode_rows);
                     const int bsz = (int) (b1 - b0);
                     if (bsz == 1) {
                         Act& a = *nospec_need[b0];
@@ -1878,7 +1878,10 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             // and drafts through the model at once (step_multi_spec) and each its verdict (verify_multi).  No drafts
             // this round: a token of each
             const std::vector<Act*> need_all = std::move(need);
-            const int slice_max = (split_mixed_verify && vmax_all >= 2) ? std::max(1, vmax_all / 2) : vmax_all;
+            // A conversation uses one decode row. Its drafts can still use the
+            // rest of the verifier, including when only two requests are live.
+            const int slice_max = (split_mixed_verify && vmax_all >= 2)
+                                    ? std::min(decode_rows, vmax_all / 2) : decode_rows;
             for (size_t b0 = 0; b0 < need_all.size(); b0 += (size_t) slice_max) {
             const size_t b1 = std::min(need_all.size(), b0 + (size_t) slice_max);
             if (b1 - b0 == 1) {
@@ -2820,6 +2823,7 @@ int main(int argc, char** argv) {
     dspark_cli.spec = spec;
     float temp = 0.0f;   // the CLI's sampling (0: greedy)
     unsigned long long cli_seed = 1;
+    bool engine_builder = false;
     bool serve_mode = false, multi_check = false, vision_resident = false, vision_lazy_asked = false;   // (--vision-lazy: the default now, still accepted)
     bool pack_info_mode = false;
     std::string images, enc_rgb, enc_out;
@@ -2919,9 +2923,10 @@ int main(int argc, char** argv) {
         else if (a == "--profile-run") prof_ids = val("--profile-run");
         else if (a == "--spec-eval") spec_ids = val("--spec-eval");
         else if (a == "--serve") serve_mode = true;
+        else if (a == "--engine-builder") engine_builder = true;
         else if (a == "--parallel") {   // (--serve: conversations at once)
             o.seqs = std::atoi(val("--parallel").c_str());
-            if (o.seqs < 1 || o.seqs > 8) {
+            if (o.seqs < 1 || o.seqs > strata::ds4::sched::max_conversations) {
                 std::fprintf(stderr, "--parallel takes 1 to 8\n");
                 return 2;
             }
@@ -2942,6 +2947,10 @@ int main(int argc, char** argv) {
     o.dspark = dspark_cli.dspark;
     o.dspark_auto = dspark_cli.dspark_auto;
     spec = dspark_cli.spec;
+    if (engine_builder && !serve_mode) {
+        std::fprintf(stderr, "--engine-builder needs --serve\n");
+        return 2;
+    }
     if (pack_info_mode) {   // the pack's description only: no device, no weights, no lock
         if (o.pack.empty()) {
             usage();
@@ -2976,7 +2985,33 @@ int main(int argc, char** argv) {
     }
     if (!o.vision_only) std::fprintf(stderr, "%s", m.describe().c_str());
     if (const char* idle = std::getenv("DS4_TEST_IDLE_MS")) std::this_thread::sleep_for(std::chrono::milliseconds(std::atoi(idle)));   // (tests: a person typing)
-    if (serve_mode) return serve(m, eos, spec, o.dspark_conf, o.pack);
+    if (serve_mode) {
+        const int verifier_rows = m.verify_max();
+        int conversations = m.seq_count();
+        int decode_rows = std::max(1, verifier_rows);
+        if (engine_builder) {
+#if defined(STRATA_METAL)
+            constexpr auto backend = strata::execution::Backend::metal;
+#elif defined(STRATA_USE_HIP)
+            constexpr auto backend = strata::execution::Backend::hip;
+#elif defined(DS4_BACKEND_SYCL)
+            constexpr auto backend = strata::execution::Backend::sycl;
+#else
+            constexpr auto backend = strata::execution::Backend::cuda;
+#endif
+            const auto plan = strata::ds4::sched::serve_schedule(backend, o.seqs, conversations, verifier_rows);
+            if (!plan) {
+                std::fprintf(stderr, "ds4: EngineBuilder rejected --parallel %d (loaded %d, verifier %d): %s\n",
+                             o.seqs, conversations, verifier_rows, plan.error);
+                return 2;
+            }
+            conversations = plan.sequences;
+            decode_rows = plan.decode_rows;
+            std::fprintf(stderr, "ds4: EngineBuilder: %d conversations, %d decode rows, %d verifier rows\n",
+                         conversations, decode_rows, verifier_rows);
+        }
+        return serve(m, eos, spec, o.dspark_conf, o.pack, conversations, decode_rows);
+    }
     const int window_given = window;
     if (window == 0) window = 16;   // (the scoring / profiling runs; the plain run below takes the model's feed unit)
     if (!prof_ids.empty()) return profile_run(m, prof_ids, window);

@@ -285,9 +285,31 @@ void test_runaway_detector() {
     }
 }
 
+static void test_serve_schedule() {
+    using strata::ds4::sched::serve_schedule;
+    using strata::execution::Backend;
+    for (auto backend : {Backend::cuda, Backend::hip, Backend::metal, Backend::sycl}) {
+        CHECK(!serve_schedule(backend, 4, 1, 8), "a load-time clamp cannot satisfy --parallel 4");
+        CHECK(!serve_schedule(backend, 4, 3, 8), "partially allocated state");
+        CHECK(!serve_schedule(backend, 9, 9, 8), "protocol limit");
+        CHECK(!serve_schedule(backend, 2, 2, 0), "missing verifier");
+        const auto one = serve_schedule(backend, 1, 1, 8);
+        CHECK(one && one.decode_rows == 1 && !one.split(), "a wide verifier does not add requests");
+        for (int n = 2; n <= 8; ++n) {
+            for (int width = 1; width <= 8; ++width) {
+                const auto plan = serve_schedule(backend, n, n, width);
+                CHECK(plan && plan.sequences == n, "all IDs stay live across windows");
+                CHECK(plan.decode_rows == std::min(n, width), "bound each step");
+                CHECK(plan.split() == (n > width), "split only when needed");
+            }
+        }
+    }
+}
+
 }   // namespace
 
 int main() {
+    test_serve_schedule();
     test_prefill_decode_interleave();
     test_mixed_spec_isolation();
     test_runaway_detector();

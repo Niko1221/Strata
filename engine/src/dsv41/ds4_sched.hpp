@@ -2,6 +2,8 @@
 // and stack-resident runaway repetition loop guard for strata-dsv41.
 #pragma once
 
+#include "strata/execution/engine_builder.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -11,6 +13,30 @@
 #include <vector>
 
 namespace strata::ds4::sched {
+
+// The request-ID protocol can advance several groups in one scheduler tick.
+// The loaded model can hold fewer sequences than requested after a memory
+// limit or tight-VRAM adjustment. A strict request must fail before READY.
+inline constexpr int max_conversations = 8;
+
+inline execution::ExecutionSchedule serve_schedule(execution::Backend backend, int requested,
+                                                    int loaded, int verify_rows) {
+    execution::ExecutionCapabilities caps{};
+    caps.backend = backend;
+    caps.max_sequences = (std::min)(loaded, max_conversations);
+    caps.max_decode_rows = verify_rows;
+    caps.split_windows = true;
+    caps.features.private_state = true;
+    caps.features.cancel = true;
+    caps.features.sampling = true;
+
+    execution::ExecutionRequest req{};
+    req.backend = backend;
+    req.sequences = requested;
+    req.required.cancel = requested > 1;
+    req.required.sampling = true;
+    return execution::EngineBuilder{}.with_capabilities(caps).build_schedule(req, verify_rows);
+}
 
 inline int env_int(const char* name, int dflt) {
     const char* v = std::getenv(name);
