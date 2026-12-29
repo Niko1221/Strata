@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strata/execution/engine_builder.hpp"
+#include <algorithm>
 #include "strata/kernels/window_limits.hpp"
 
 namespace strata::program {
