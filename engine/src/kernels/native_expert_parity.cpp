@@ -903,6 +903,121 @@ int check_load(const char* pack, const char* gguf) {
     return failures;
 }
 
+// #11418: 256K-token iq_embed_rows regression test (multi-slice grid.y > 65535, >2 GiB 64-bit output offsets,
+// negative token id guard, and HIP/CUDA stream-capture graph launch after iq_embed_prewarm_hip()).
+int check_embed_256k(cudaStream_t s) {
+    constexpr int64_t kRows = 256;
+    constexpr int64_t kEmbd = 2048;   // Qwen4 embedding width: 262144 * 2048 * 4 = 2.0 GiB (overflows signed 32-bit int!)
+    constexpr int64_t kToks = 262144; // 4 slices of kMaxGridY=65535 + tail
+    const int types[2] = {(int) GGML_TYPE_Q8_0, (int) GGML_TYPE_IQ4_NL};
+    const char* tnames[2] = {"Q8_0", "IQ4_NL"};
+    int failures = 0;
+
+    std::vector<int32_t> h_toks((size_t) kToks);
+    for (int64_t i = 0; i < kToks; ++i) h_toks[(size_t) i] = (int32_t) ((i * 131 + 7) % kRows);
+    // Negative-token sentinel at slice boundaries to verify bounds guard does not wrap or fault.
+    const int64_t neg_idx[2] = {65535, 262142};
+    h_toks[(size_t) neg_idx[0]] = -1;
+    h_toks[(size_t) neg_idx[1]] = -1;
+    const int64_t check_idx[] = {0, 1, 65534, 65535, 65536, 131069, 131070, 196604, 196605, 262141, 262142, 262143};
+
+    int32_t* d_toks = nullptr;
+    float* d_out = nullptr;
+    if (cudaMalloc((void**) &d_toks, (size_t) kToks * sizeof(int32_t)) != cudaSuccess ||
+        cudaMalloc((void**) &d_out, (size_t) kToks * (size_t) kEmbd * sizeof(float)) != cudaSuccess) {
+        std::printf("embed-256k: FAIL cudaMalloc (%s)\n", cudaGetErrorString(cudaGetLastError()));
+        if (d_toks) cudaFree(d_toks);
+        if (d_out) cudaFree(d_out);
+        return 1;
+    }
+    cudaMemcpy(d_toks, h_toks.data(), (size_t) kToks * sizeof(int32_t), cudaMemcpyHostToDevice);
+
+    std::mt19937 rng(0x11418u);
+    std::normal_distribution<float> nd(0.0f, 0.5f);
+    std::vector<float> src_f32((size_t) kRows * (size_t) kEmbd);
+    for (auto& v : src_f32) v = nd(rng);
+
+    for (int ti = 0; ti < 2; ++ti) {
+        const int ty = types[ti];
+        const size_t row_bytes = strata::kernels::iq_row_bytes(ty, kEmbd);
+        const auto* traits = ggml_get_type_traits((ggml_type) ty);
+        std::vector<uint8_t> h_tab((size_t) kRows * row_bytes);
+        std::vector<float> ref_f32((size_t) kRows * (size_t) kEmbd);
+        for (int64_t r = 0; r < kRows; ++r) {
+            traits->from_float_ref(src_f32.data() + (size_t) r * kEmbd, h_tab.data() + (size_t) r * row_bytes, kEmbd);
+            traits->to_float(h_tab.data() + (size_t) r * row_bytes, ref_f32.data() + (size_t) r * kEmbd, kEmbd);
+        }
+        void* d_tab = nullptr;
+        if (cudaMalloc(&d_tab, h_tab.size()) != cudaSuccess) {
+            std::printf("embed-256k %s: FAIL cudaMalloc table\n", tnames[ti]);
+            ++failures;
+            continue;
+        }
+        cudaMemcpy(d_tab, h_tab.data(), h_tab.size(), cudaMemcpyHostToDevice);
+        // Poison the two negative-token output rows with a known sentinel value.
+        const float kSentinel = -12345.5f;
+        std::vector<float> sent((size_t) kEmbd, kSentinel);
+        for (int64_t idx : neg_idx) {
+            cudaMemcpy(d_out + (size_t) idx * (size_t) kEmbd, sent.data(), (size_t) kEmbd * sizeof(float), cudaMemcpyHostToDevice);
+        }
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(__HIPCC__)
+        strata::kernels::iq_embed_prewarm_hip();
+#endif
+        strata::kernels::iq_embed_rows(ty, d_tab, row_bytes, d_toks, kToks, kEmbd, d_out, s);
+        const cudaError_t se = cudaStreamSynchronize(s);
+        int tfail = (se != cudaSuccess) ? 1 : 0;
+        std::vector<float> row_got((size_t) kEmbd);
+        for (int64_t idx : check_idx) {
+            cudaMemcpy(row_got.data(), d_out + (size_t) idx * (size_t) kEmbd, (size_t) kEmbd * sizeof(float), cudaMemcpyDeviceToHost);
+            const int32_t tok = h_toks[(size_t) idx];
+            if (tok < 0) {
+                if (std::memcmp(row_got.data(), sent.data(), (size_t) kEmbd * sizeof(float)) != 0) {
+                    std::printf("  FAIL %s neg-token row %lld overwritten\n", tnames[ti], (long long) idx);
+                    ++tfail;
+                }
+            } else {
+                const float* want = ref_f32.data() + (size_t) tok * (size_t) kEmbd;
+                if (ty == (int) GGML_TYPE_Q8_0) {
+                    if (std::memcmp(row_got.data(), want, (size_t) kEmbd * sizeof(float)) != 0) {
+                        std::printf("  FAIL %s row %lld (tok %d) mismatch\n", tnames[ti], (long long) idx, tok);
+                        ++tfail;
+                    }
+                } else {
+                    const double err = rel(row_got, std::vector<float>(want, want + kEmbd));
+                    if (!(err < 1e-6)) {
+                        std::printf("  FAIL %s row %lld (tok %d) rel %.3e\n", tnames[ti], (long long) idx, tok, err);
+                        ++tfail;
+                    }
+                }
+            }
+        }
+        // Also test 1-token captured graph path (exact #11418 startup window warm-up capture sequence).
+        cudaGraph_t g = nullptr;
+        cudaGraphExec_t gx = nullptr;
+        bool cap_ok = (cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal) == cudaSuccess);
+        if (cap_ok) {
+            strata::kernels::iq_embed_rows(ty, d_tab, row_bytes, d_toks, 1, kEmbd, d_out, s);
+            cap_ok = (cudaStreamEndCapture(s, &g) == cudaSuccess) &&
+                     (cudaGraphInstantiate(&gx, g, nullptr, nullptr, 0) == cudaSuccess) &&
+                     (cudaGraphLaunch(gx, s) == cudaSuccess) &&
+                     (cudaStreamSynchronize(s) == cudaSuccess);
+        }
+        if (gx) cudaGraphExecDestroy(gx);
+        if (g) cudaGraphDestroy(g);
+        if (!cap_ok) {
+            std::printf("  FAIL %s captured 1-token iq_embed_rows graph\n", tnames[ti]);
+            ++tfail;
+        }
+        std::printf("embed-256k %-6s (n_tok=%lld, n_embd=%lld, 4 slices + neg guard + capture): %s\n",
+                    tnames[ti], (long long) kToks, (long long) kEmbd, tfail ? "FAIL" : "ok");
+        failures += tfail;
+        cudaFree(d_tab);
+    }
+    cudaFree(d_toks);
+    cudaFree(d_out);
+    return failures;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -919,6 +1034,7 @@ int main(int argc, char** argv) {
                              "       native_expert_parity --synthetic-hadamard GU/DOWN ...   (the same, Hadamard-folded: APR)\n"
                              "       native_expert_parity --q5_1-min\n"
                              "       native_expert_parity --bf16-embd\n"
+                             "       native_expert_parity --embed-256k                      (#11418 256K iq_embed_rows + capture check)\n"
                              "       native_expert_parity --load-check <pack> <model.gguf>  (start-up checks, no GPU load)\n"
                              "       native_expert_parity --gguf-embd <model.gguf> [rows]   (token_embd rows vs to_float)\n"
                              "       native_expert_parity --gguf-ple <model.gguf> [tokens]  (PLE rows via PleTable vs to_float)\n");
@@ -947,6 +1063,8 @@ int main(int argc, char** argv) {
         failures += check_q5_1_min(s);
     } else if (mode == "--bf16-embd") {
         failures += check_bf16_embd(s);
+    } else if (mode == "--embed-256k") {
+        failures += check_embed_256k(s);
     } else if (mode == "--synthetic" || mode == "--synthetic-hadamard") {
         // --synthetic-hadamard: the same with the layer Hadamard-folded (APR, prism.hadamard): random signs, block 128
         const bool had = mode == "--synthetic-hadamard";

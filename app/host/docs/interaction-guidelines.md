@@ -107,7 +107,7 @@ that is being appended to on every token would fight the SSE updates.
   the extremes; the off-scale audit enforces that no literal colour sneaks in.
 - `prefers-contrast: more` raises muted text and strengthens hairlines.
 
-## 10. Liquid Glass: capsules, concentricity, and one hard rule
+## 10. Liquid Glass and control shapes
 
 Apple's Liquid Glass has three principles — **Hierarchy, Harmony, Consistency** —
 and one rule that overrides enthusiasm:
@@ -121,11 +121,14 @@ material are exactly six, all control-layer: `.main__head`, `.focusbar`,
 media container has one. `npm run luminance` walks every route and fails if a
 material is ever found inside another material.
 
-- **Capsules are for controls; the kit's 8/14/20/24 scale is for surfaces.** A
-  button, field, nav row or menu item is something you press or type into and is
-  a capsule; a card, drawer, modal or toast is something content sits on and
-  stays a rounded rectangle. Capsule-on-a-surface reads as a chip floating in a
-  box. `npm run audit` fails if a control is not a capsule.
+- **Control shapes follow their purpose.** Use `--st-r-control` (10px) for buttons,
+  fields and segmented groups. Use `--st-r-item` (8px) for the items inside them,
+  menu options and navigation rows. Keep icon buttons, switches and progress tracks
+  round. `npm run audit` checks the shared base styles.
+- **Give each state one clear cue.** Use a neutral fill for selection and a visible
+  `--st-focus` outline for keyboard navigation. Reserve green for the brand, activity,
+  confirmation and meaningful data series. A checked switch can show its state on
+  its own. Use plain text for counts and static metadata.
 - **Concentric corners.** A rounded element inside a padded rounded parent takes
   the parent's radius minus the gap, floored at zero (`--st-r-nested`), so the
   two curves share a centre instead of merely nesting.
@@ -185,50 +188,33 @@ token is what collapses to `none` under reduced transparency, so gating cannot b
 forgotten. `prefers-reduced-transparency` and the manual override in Settings
 both produce a flat surface with **identical geometry**.
 
-## 12. A large bright fill is what fatigues
+## 12. Color and visual weight
 
-Brightness is a function of *area*, not just colour. A 2px progress bar at full
-saturation is fine; the same green filling a 9,700px² button is glare.
+Keep large surfaces, ordinary controls and chat bubbles neutral in both themes.
+A live dot and a status label are enough for a running model. Leave true progress
+bars and the generation series green. Capacity is a quantity, so use neutral
+tracks and reserve amber for a warning threshold.
 
-In dark mode, large accent-filled surfaces — the primary button and the reader's
-own message bubble — are therefore a **tinted material** rather than a solid
-fill, with the accent showing as light through the surface:
+Use `npm run contrast` to check text and keyboard focus against the rendered
+surface. `npm run luminance` checks large dark surfaces and material nesting.
 
-| | Luminance | vs page | Label |
-| --- | --- | --- | --- |
-| solid fill (before) | **0.496** | 9.86:1 | 7.70:1 |
-| tinted, at rest | **0.055** | 1.90:1 | 5.73:1 |
-| tinted, hover | 0.079 | 2.33:1 | 4.67:1 |
+## 13. Navigation
 
-Thin accent strokes — progress bars, gauge arcs, toggles, dots, sparklines —
-keep the bright accent in both themes. Light mode keeps the solid fill: 2.5:1
-against its background is gentle, and solid reads as confident on white.
-
-`npm run luminance` fails the build if any surface over 4,000px² exceeds
-luminance 0.15 in dark mode.
-
-## 13. Navigation makes the hierarchy obvious
-
-Drawn from the harness this app is modelled on, and written for someone who finds
-computers daunting: **every row says what it does, and configuration lives one
-level down.**
-
-- The collapse control gets its own row under the logo. Wedged beside the
-  wordmark it read as a peer of the brand rather than a window control.
-- One obvious action at the top — **New session** — in the accent material.
-- Daily destinations are flat rows. Configuration (Models, Engine tuning,
-  Settings) lives behind **… More**, so eight rows became three and a menu.
-- **Workspaces group conversations by the folder they belong to**, which is the
-  mental model a person already has. Search filters them; the folder-plus opens
-  the *system* folder chooser, because asking someone to type an absolute path is
-  not a real option.
-- The footer holds what is live: the engine chip, Monitor, Serving.
+- The button beside the wordmark hides the entire sidebar. Keep the reopen
+  control reachable with a keyboard on every screen.
+- Keep **New chat** prominent with a single neutral button surface.
+- Use one quiet fill for the selected chat or destination. Keep the brand mark
+  and unread dots distinct from selection.
+- Workspaces group chats by folder. Search highlights the matched words and
+  provides a separate keyboard selection cue. When an exact text range cannot
+  be highlighted, identify the matching message instead.
+- Keep System, Light and Dark together in **Settings → Appearance**.
 
 ## 14. Controls own their own popups
 
 A native `<select>` popup is drawn by the operating system — on macOS a dark
 system menu with a blue highlight that shares nothing with the rest of the app.
-`Select` replaces it with a real listbox: capsule trigger, glass popup rendered
+`Select` replaces it with a real listbox: rounded trigger, glass popup rendered
 through a **portal** so it can never become glass-inside-glass, full keyboard
 support (↑/↓, Home/End, Enter, Escape, typeahead), `aria-activedescendant`
 tracking, and focus returned to the trigger on close.

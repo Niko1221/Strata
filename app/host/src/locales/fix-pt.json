@@ -73,5 +73,9 @@
   "fxec1": "Há um motor mais recente para este computador. Seus modelos e configurações permanecem como estão.",
   "fxec2": "Descarregue primeiro os modelos em execução.",
   "fx86": "Resumir as mensagens antigas para a conversa ficar mais rápida e voltar a ter espaço",
-  "fx87": "O modo Somente chat não resume mensagens anteriores. Inicie um novo chat ou mude para um modo de assistente."
+  "fx87": "O modo Somente chat não resume mensagens anteriores. Inicie um novo chat ou mude para um modo de assistente.",
+  "fx88": "Renderização da janela",
+  "fx89": "Placa de vídeo",
+  "fx90": "Processador",
+  "fx91": "Como a janela do aplicativo é desenhada. Automático escolhe a opção mais segura para este computador. Aplica-se na próxima vez que o Strata iniciar."
 }

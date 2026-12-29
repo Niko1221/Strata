@@ -41,8 +41,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: snapshot-${{ github.ref }}
-  cancel-in-progress: true
+  group: snapshot-${{ github.ref }}-${{ github.event_name == 'push' && github.sha || 'pr' }}
+  cancel-in-progress: ${{ github.event_name != 'push' || github.ref != 'refs/heads/main' }}
 
 jobs:
   snapshot:

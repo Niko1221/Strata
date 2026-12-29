@@ -1,0 +1,31 @@
+.dialog-surface.model-help {
+    max-width:min(460px,calc(100vw - 24px));
+}
+.model-help .dialog-body { display:grid; grid-template-columns:minmax(0,1fr); gap:16px; overflow-wrap:anywhere; }
+.model-help .dialog-body p { margin:0; }
+.model-help .dialog-body small { display:block; margin-top:5px; }
+.model-help-link {
+    display:flex; align-items:center; gap:12px; width:100%; min-height:44px;
+    padding:10px 12px; border-radius:var(--st-r-md,10px); text-align:start;
+    color:var(--st-ink); background:transparent; border:0; font:inherit; cursor:pointer;
+}
+.model-help-link:hover { background:var(--st-fill-hover); }
+.model-help-link:focus-visible { outline:2px solid currentColor; outline-offset:1px; }
+.model-help-link svg { color:var(--st-ink-muted); flex-shrink:0; }
+.model-help-link svg:last-child { margin-inline-start:auto; transform:rotate(-90deg); }
+[dir=rtl] .model-help-link svg:last-child { transform:rotate(90deg); }
+.engine-offer { margin:0; display:grid; }
+.engine-offer > div {
+    padding:10px 0; border-top:1px solid var(--st-line);
+    display:flex; justify-content:space-between; align-items:baseline; gap:12px;
+}
+.engine-offer dt { color:var(--st-ink-muted); }
+.engine-offer dd { margin:0; text-align:end; font-weight:500; font-variant-numeric:tabular-nums; }
+.model-help details pre { white-space:pre-wrap; overflow-wrap:anywhere; }
+.model-help-memory ul { padding:0; margin:12px 0 0; color:var(--st-ink-muted); font-size:var(--st-fs-sm); }
+.model-help-memory li { display:flex; align-items:baseline; gap:12px; justify-content:space-between; }
+.model-help-memory li strong { flex:none; }
+.model-help .dialog-actions { flex-wrap:wrap; }
+.model-help .dialog-actions .st-btn,
+.engine-review .dialog-body .st-btn { white-space:normal; height:auto; min-height:36px; max-width:100%; }
+.engine-review .dialog-body .st-btn { display:flex; text-align:start; }
