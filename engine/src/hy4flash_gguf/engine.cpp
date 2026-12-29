@@ -1,5 +1,6 @@
 // hy4-flash model loading, inference and verification benchmarks.
 #include "strata/hy4flash_gguf/arch_tuning.hpp"
+#include "strata/hy4flash_gguf/serve_execution.hpp"
 #include "strata/hy4flash_gguf/engram_io.hpp"
 #include "strata/hy4flash_gguf/host_memory.hpp"
 #include "strata/hy4flash_gguf/engine.hpp"
@@ -1037,6 +1038,23 @@ int run_impl(int argc, char** argv) {
 #else
     setenv("CUDA_MODULE_LOADING", "LAZY", 0);
 #endif
+    const bool strict_serve = has_flag(argc, argv, "--engine-builder");
+    execution::ExecutionRequest requested{};
+    if (strict_serve) {
+        if (!g_serving) {
+            std::fprintf(stderr, "hy4_flash: --engine-builder requires --serve\n");
+            return 2;
+        }
+        requested.backend = execution::Backend::cuda;
+        if (has_flag(argc, argv, "--parallel")) {
+            const char* n = flag_value(argc, argv, "--parallel");
+            if (!n || std::strcmp(n, "1") != 0) {
+                std::fprintf(stderr, "hy4_flash: EngineBuilder requires --parallel 1 for serial serve\n");
+                return 2;
+            }
+        }
+        if (has_flag(argc, argv, "--vision-shard")) requested.required.vision = execution::VisionMode::exclusive;
+    }
     const char* path = model_path(argc, argv);
     if (path == nullptr) {
         std::fprintf(stderr, "hy4_flash: no --model / --native; this path is only reached with one\n");
@@ -2648,6 +2666,16 @@ int run_impl(int argc, char** argv) {
             std::fprintf(stderr, "hy4-flash --session-cache-slots requires a nonnegative integer\n");
             return 2;
         }
+        // Remember the explicit selection before load and warmup can drop a drafter.
+        if (strict_serve) {
+            if (ss.mtp) {
+                requested.drafter = execution::DrafterKind::mtp;
+                requested.draft_tokens = ss.draft_tokens;
+            } else if (draft_kind && draft_max > 0) {
+                requested.drafter = draft_has_dfly ? execution::DrafterKind::dfly2 : execution::DrafterKind::suffix;
+                requested.draft_tokens = draft_max_explicit ? draft_max : 1;
+            }
+        }
         ss.enable_suffix = draft_enable_suffix;
         // The drafter is read and checked here, before READY.
         // C8: If drafter init/load fails, log a clear warning and fall back to plain decode instead
@@ -2850,6 +2878,14 @@ int run_impl(int argc, char** argv) {
 #endif
                 ef_on("STRATA_HY4_FLASH_SUFFIX_DRAFT", true) ? 1 : 0,
                 dfly_window_name(draft_window), rp_feat.c_str());
+        }
+        if (strict_serve) {
+            const auto plan = serve_execution(ss, requested);
+            if (!plan) {
+                std::fprintf(stderr, "hy4_flash: EngineBuilder: %s\n", plan.error);
+                return 2;
+            }
+            std::fprintf(stderr, "hy4_flash: EngineBuilder: %d session, %d decode row\n", plan.sequences, plan.decode_rows);
         }
         return serve_loop(ss);
     }

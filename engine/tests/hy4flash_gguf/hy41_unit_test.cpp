@@ -1,10 +1,12 @@
 // Standalone unit test for Hy4.1-flash support in Strata (own_rows + Engram FP8/BF16/F16/IQ4_NL + 16-format pgemm/dense_gemm + per-arch tuning).
 #include "strata/hy4flash_gguf/arch_tuning.hpp"
+#include "strata/hy4flash_gguf/serve_execution.hpp"
 #include "strata/hy4flash_gguf/cpu/own_rows.hpp"
 #include "strata/hy4flash_gguf/cpu/pool.hpp"
 #include "cpu/fused_gu_cpu.hpp"
 #include "strata/hy4flash_gguf/reply_ledger.hpp"
 #include "strata/hy4flash_gguf/dfly.hpp"
+#include "strata/hy4flash_gguf/dfly_loop.hpp"
 #include "strata/hy4flash_gguf/engram_io.hpp"
 #include "strata/hy4flash_gguf/expert_heat.hpp"
 #include "strata/hy4flash_gguf/fp8.hpp"
@@ -189,6 +191,40 @@ int main(int argc, char** argv) {
             ++fails;
         }
     };
+
+    {
+        using namespace strata::execution;
+        strata::hy4_flash::ServeState state{};
+        ExecutionRequest req{};
+        req.backend = Backend::cuda;
+        const auto plan = [&] { return strata::hy4_flash::serve_execution(state, req); };
+        check(plan().decode_rows == 1, "one active serial session");
+        req.sequences = 2;
+        check(!plan(), "conversation snapshots are not parallel sessions");
+        req.sequences = 1;
+        req.required.vision = VisionMode::exclusive;
+        check(!plan(), "missing image shard");
+        state.vision_shard = "vision";
+        check(bool(plan()), "exclusive image turn");
+        req.required.vision = VisionMode::disabled;
+        req.drafter = DrafterKind::dfly2;
+        req.draft_tokens = 1;
+        state.enable_suffix = true;
+        check(!plan(), "warmup dropped the explicit drafter even though suffix is enabled");
+        strata::hy4_flash::DflyRuntime runtime{};
+        state.dfly = &runtime;
+        check(!plan(), "suffix cannot replace dfly");
+        const std::string file = "draft";
+        state.dfly_model = &file;
+        check(bool(plan()), "dfly selected after warmup");
+        req.draft_tokens = state.dfly_k_max + 1;
+        check(!plan(), "requested window exceeds the loaded draft limit");
+        req.draft_tokens = 1;
+        state.dfly = nullptr;
+        state.dfly_model = nullptr;
+        req.drafter = DrafterKind::mtp;
+        check(!plan(), "MTP requires a loaded sidecar");
+    }
 
     struct Case { int type; int elems; std::size_t bytes; const char* name; };
     const Case cases[] = {
