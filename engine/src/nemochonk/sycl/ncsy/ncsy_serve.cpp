@@ -721,6 +721,8 @@ int run_serve(Engine& e, const ServeOpts& so) {
             }
 
             // ---- decode ----
+            const long c_h = e.n_hit, c_m = e.n_miss, c_p = e.n_promotions, c_c = e.n_cpu_jobs, c_s = e.n_staged;
+            const uint64_t c_t = e.cache_tick;
             auto pick = [&]() -> int {
                 if (temp <= 0.f) return e.next_token_greedy();
                 return gsampler.sample_one(e, temp, top_p, min_p, top_k, rng);
@@ -781,6 +783,14 @@ int run_serve(Engine& e, const ServeOpts& so) {
             const double tg_ms = (now_s() - tg0) * 1000.0;
             add_ckpt(use_spec_req);  // end of generation (covers the prompt and every token fed back)
             e.fold_counters();
+            static const bool cache_stats = std::getenv("NCSY_CACHE_STATS") != nullptr;
+            if (cache_stats) {
+                const long dh = e.n_hit - c_h, dm = e.n_miss - c_m;
+                const double np = static_cast<double>(std::max<uint64_t>(1, e.cache_tick - c_t));
+                std::fprintf(stderr, "[ncsy] [cache] decode %d tokens in %.0f ms, %.0f passes (%.2f ms, %.2f tokens each): hit rate %.4f, per pass %.1f slabs copied, %.1f on the CPU, %.2f swapped\n",
+                             gen_cnt, tg_ms, np, tg_ms / np, gen_cnt / np, dh + dm > 0 ? static_cast<double>(dh) / static_cast<double>(dh + dm) : 0.0,
+                             (e.n_staged - c_s) / np, (e.n_cpu_jobs - c_c) / np, (e.n_promotions - c_p) / np);
+            }
             std::printf("DONE %d %d %.2f %.2f %s %llu %llu %d %llu %llu 0 0\n", gen_cnt, n, pp_ms, tg_ms, finish,
                         use_spec_req ? static_cast<unsigned long long>(e.mtp.accepted) : 0ull,
                         use_spec_req ? static_cast<unsigned long long>(e.mtp.drafted) : 0ull,

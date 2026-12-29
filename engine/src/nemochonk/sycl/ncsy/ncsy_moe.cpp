@@ -198,6 +198,7 @@ void Engine::moe_early_finish(int lid, int Tn) {
             job.x_rot = em.z_rot[t];
             job.out = eo_cpu + static_cast<size_t>(m) * 768;
         }
+        n_cpu_jobs += nm_cpu;
         cpu_moe->submit(em.jobs, nm_cpu);
     }
 
@@ -321,6 +322,7 @@ void Engine::moe_early_finish(int lid, int Tn) {
                     ++n_unique_ovf;
                 }
             }
+            n_staged += n_unique_ovf;
             if (n_unique_ovf <= 32) {
                 bank = vbank_idx;
                 vbank_idx ^= 1;
@@ -741,7 +743,8 @@ void Engine::moe_layer(int lid, int Tn) {
             if (exp_cnt[e] == 0) continue;
             const int ei = slot * 512 + e;
             if (exp_dev[ei]) { res.push_back(e); touch_vram_expert(ei); }
-            else { mis.push_back(e); if (Tn <= 8) record_miss_expert(ei); }
+            else { mis.push_back(e); if (Tn <= 8) record_miss_expert(ei); else heat_add(ei, 1.0); }
+            heat_add(ei, static_cast<double>(exp_cnt[e]) - 1.0);
         }
         std::stable_sort(mis.begin(), mis.end(), [&](int a, int b) {
             const int ea = slot * 512 + a, eb = slot * 512 + b;

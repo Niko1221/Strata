@@ -397,6 +397,38 @@ public:
     void launch_pending_promos();
     void complete_active_promos();
 
+    // Adaptive expert cache (#11874, NCSY_ADAPTIVE_CACHE=0 restores the hits/tail policy above): every routed expert collects a
+    // decaying use count ("heat", half-life in tokens) seeded from the pack prior. After each decode pass the hottest
+    // missed experts replace colder resident ones; after a prompt one bulk exchange fits VRAM to what the prompt used.
+    bool adaptive_cache = true;
+    double heat_half = 2048.0;           // half-life in tokens (NCSY_HEAT_HALF)
+    int promo_step = 8;                  // swaps per decode pass, <= kPromoPin (NCSY_PROMO_STEP)
+    int promo_bulk = 512;                // swaps after a prompt (NCSY_PROMO_BULK)
+    std::vector<double> exp_heat;        // scaled by heat_gain, so an unused entry needs no update
+    double heat_gain = 1.0;              // weight of a use now: 2^(tokens / heat_half), renormalised before it overflows
+    double heat_time = 0.0;              // tokens since the last renormalisation
+    std::vector<int> miss_list;          // distinct experts missed in this pass
+    std::vector<uint8_t> miss_seen;
+    bool bulk_due = false;               // a prompt chunk ran since the last bulk exchange
+    static constexpr int kPromoPin = 16;
+    uint8_t* promo_pin[kPromoPin] = {};  // staging of candidates without a device-layout pinned copy
+    // Exchange (native packs): the victim is copied out into a spare pinned slab and the promoted expert's slab becomes the
+    // next spare, so the RAM tier does not grow. A GGUF expert has another layout in VRAM and needs its RAM copy instead.
+    std::unordered_map<uint32_t, std::vector<uint8_t*>> spare_slabs;  // per size class
+    bool backed(int i) const { return exp_host[static_cast<size_t>(i)] != nullptr || exp_page[static_cast<size_t>(i)] != nullptr; }
+    long n_bulk = 0, n_cpu_jobs = 0, n_staged = 0;
+    bool adaptive_on() const { return adaptive_cache && dyn_cache && !async_ok && !exp_heat.empty(); }
+    void heat_init();
+    void heat_advance(int tokens);
+    void heat_add(int i, double uses) { if (!exp_heat.empty()) exp_heat[static_cast<size_t>(i)] += uses * heat_gain; }
+    struct Swap { int cand; int slot_idx; uint32_t cls_key; double gain; };
+    void pick_swaps(std::vector<int>& cands, size_t max_n, bool idle, std::vector<Swap>& out);
+    sycl::event start_swap(const Swap& s, uint8_t* staged);
+    std::vector<uint8_t> moved;      // experts that changed place (NCSY_CACHE_VERIFY)
+    void verify_cache();             // compares every moved expert with the pack, byte by byte
+    std::vector<std::pair<uint32_t, uint8_t*>> swapped_out;  // slabs of promoted experts, spare again when their copy is done
+    void bulk_exchange();
+
     // Concurrent CPU miss compute + ring-buffered pinned host staging (zero q.wait() across verify/decode layers!)
     CpuMoePool* cpu_moe = nullptr;
     bool cpu_moe_on = true;

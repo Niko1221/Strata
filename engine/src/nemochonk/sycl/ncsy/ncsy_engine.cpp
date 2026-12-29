@@ -584,6 +584,10 @@ void Engine::load(const Opts& op) {
     ed_upd_h = halloc<ExpDev>(8);
     cpu_moe = new CpuMoePool(has_e8p ? tens.at("sq.e8p_tables").host : nullptr);
     dyn_cache = std::getenv("NCSY_NO_DYN_CACHE") == nullptr;
+    if (const char* e = std::getenv("NCSY_ADAPTIVE_CACHE")) adaptive_cache = std::atoi(e) != 0;
+    if (const char* e = std::getenv("NCSY_HEAT_HALF")) heat_half = std::max(16.0, std::atof(e));
+    if (const char* e = std::getenv("NCSY_PROMO_STEP")) promo_step = std::max(0, std::min(static_cast<int>(kPromoPin), std::atoi(e)));
+    if (const char* e = std::getenv("NCSY_PROMO_BULK")) promo_bulk = std::max(0, std::atoi(e));
     if (!o.dmtp5.empty()) {
         bool mtp_ok = false;
         std::string mtp_err;
@@ -1017,12 +1021,23 @@ void Engine::load(const Opts& op) {
             check_read_fail("pageable");
             n_page = static_cast<int>(todo.size());
         }
-        if (pp_arena && pp_arena_bytes > 0) {
+        const bool shadow_all = is_gguf && adaptive_cache && dyn_cache && n_resident < static_cast<int>(ents.size());
+        if ((pp_arena && pp_arena_bytes > 0) || shadow_all) {
             const uint8_t* lo = pp_arena;
             const uint8_t* hi = pp_arena + pp_arena_bytes;
             std::vector<int> tail_exps;
             for (size_t i = 0; i < ents.size(); ++i) {
                 if (exp_dev[i] >= lo && exp_dev[i] < hi && !exp_host[i] && !exp_page[i]) tail_exps.push_back(static_cast<int>(i));
+            }
+            const size_t n_tail = tail_exps.size();
+            if (shadow_all) {
+                // GGUF: the adaptive cache may only evict experts that keep a RAM copy, so back the rest of VRAM too, coldest
+                // first, as far as the pinned budget goes.
+                std::vector<int> rest;
+                for (size_t i = 0; i < ents.size(); ++i)
+                    if (exp_dev[i] && !(exp_dev[i] >= lo && exp_dev[i] < hi) && !exp_host[i] && !exp_page[i]) rest.push_back(static_cast<int>(i));
+                std::stable_sort(rest.begin(), rest.end(), [&](int a, int b) { return density_cmp(b, a); });
+                tail_exps.insert(tail_exps.end(), rest.begin(), rest.end());
             }
             const size_t pin_bud = (pinned_budget > 0.1) ? static_cast<size_t>(pinned_budget * 1073741824.0) : 0;
             const size_t pg_bud = (page_budget > 0.1) ? static_cast<size_t>(page_budget * 1073741824.0) : 0;
@@ -1057,12 +1072,12 @@ void Engine::load(const Opts& op) {
                 check_read_fail("pinned shadow");
                 sh_pin = static_cast<int>(todo.size());
             }
-            if (pg_bud > page_bytes && tpos < tail_exps.size()) {
+            if (pg_bud > page_bytes && tpos < n_tail) {
                 const size_t chunk_sz = 64u << 20;
                 uint8_t* cur = nullptr;
                 size_t used = 0, cap = 0;
                 std::vector<std::pair<uint8_t*, int>> todo;
-                for (; tpos < tail_exps.size(); ++tpos) {
+                for (; tpos < n_tail; ++tpos) {
                     const int i = tail_exps[tpos];
                     const size_t bb = std::max<size_t>(ents[i].body_bytes, gpu_slab_bytes(i));
                     const size_t abb = (bb + 15) & ~static_cast<size_t>(15);
@@ -1090,11 +1105,12 @@ void Engine::load(const Opts& op) {
                 sh_pg = static_cast<int>(todo.size());
             }
             if (!tail_exps.empty()) {
-                std::fprintf(stderr, "[ncsy] [pp-pool] shadow-backed %d/%zu tail experts (%.2f GiB pinned, %.2f GiB pageable)\n",
+                std::fprintf(stderr, "[ncsy] [pp-pool] shadow-backed %d/%zu resident experts (%.2f GiB pinned, %.2f GiB pageable)\n",
                              sh_pin + sh_pg, tail_exps.size(), sh_pin_bytes / 1073741824.0, sh_pg_bytes / 1073741824.0);
             }
         }
     }
+    heat_init();
     const int n_file = static_cast<int>(ents.size()) - n_resident - n_ram - n_page;
 #if !defined(_WIN32)
     // Issue #12329: drop clean mmap page cache after VRAM + RAM expert tiers are populated so containers do not OOM.
@@ -2445,9 +2461,18 @@ void Engine::touch_vram_expert(int i) {
     VramSlot& s = it->second[static_cast<size_t>(si)];
     s.last_use = cache_tick;
     if (s.hits < 65535u) ++s.hits;
+    heat_add(i, 1.0);
 }
 
 void Engine::record_miss_expert(int i) {
+    if (adaptive_on()) {
+        heat_add(i, 1.0);
+        if (exp_dev[i] == nullptr && !exp_in_promo[i] && !miss_seen[static_cast<size_t>(i)]) {
+            miss_seen[static_cast<size_t>(i)] = 1;
+            miss_list.push_back(i);
+        }
+        return;
+    }
     if (!dyn_cache || exp_dev[i] != nullptr || exp_in_promo[i]) return;
     ++exp_miss_cnt[i];
     // Promote after 2 misses (strong temporal locality during generation) when the size class has VRAM slots
@@ -2461,7 +2486,184 @@ void Engine::record_miss_expert(int i) {
     }
 }
 
+void Engine::heat_init() {
+    if (!adaptive_cache || !dyn_cache || ents.empty() || n_resident == 0 || n_resident == static_cast<int>(ents.size())) return;
+    exp_heat.assign(ents.size(), 0.0);
+    miss_seen.assign(ents.size(), 0);
+    moved.assign(ents.size(), 0);
+    // Seed: the steady-state heat of an expert that is routed with its prior probability (10 of 512 per token and layer).
+    const double steady = heat_half / 0.6931471805599453;
+    for (size_t l = 0; l * 512 < ents.size(); ++l) {
+        const size_t b = l * 512, e = std::min(ents.size(), b + 512);
+        double sum = 0.0;
+        for (size_t i = b; i < e && i < prior.size(); ++i) sum += std::max(0.f, prior[i]);
+        for (size_t i = b; i < e; ++i)
+            exp_heat[i] = steady * (sum > 0.0 ? 10.0 * std::max(0.f, prior[i]) / sum : 10.0 / 512.0);
+    }
+    for (auto& p : promo_pin) p = halloc<uint8_t>(scratch_bytes);
+    if (!is_gguf)
+        for (const auto& kv : vram_classes)
+            for (int k = 0; k < kPromoPin; ++k)
+                if (auto* p = static_cast<uint8_t*>(sycl::malloc_host(kv.first, q))) spare_slabs[kv.first].push_back(p);
+    std::fprintf(stderr, "[ncsy] adaptive expert cache: on (half-life %.0f tokens, %d swaps per pass, %d after a prompt)\n",
+                 heat_half, promo_step, promo_bulk);
+}
+
+void Engine::heat_advance(int tokens) {
+    if (exp_heat.empty()) return;
+    heat_time += tokens;
+    if (heat_time > 512.0 * heat_half) {
+        const double k = std::exp2(-heat_time / heat_half);
+        for (double& h : exp_heat) h *= k;
+        heat_time = 0.0;
+    }
+    heat_gain = std::exp2(heat_time / heat_half);
+}
+
+// Pair the hottest candidates with the coldest resident experts of the same slab size. `idle`: no kernel is in flight,
+// so an expert used in the last pass may go as well. A victim keeps its RAM copy or trades places with the candidate.
+void Engine::pick_swaps(std::vector<int>& cands, size_t max_n, bool idle, std::vector<Swap>& out) {
+    out.clear();
+    if (cands.empty() || max_n == 0) return;
+    const size_t keep = std::min(cands.size(), max_n * 2);
+    std::partial_sort(cands.begin(), cands.begin() + static_cast<std::ptrdiff_t>(keep), cands.end(),
+                      [&](int a, int b) { return exp_heat[a] != exp_heat[b] ? exp_heat[a] > exp_heat[b] : a < b; });
+    cands.resize(keep);
+    std::unordered_map<uint32_t, std::vector<int>> by_class;
+    for (int c : cands) by_class[slab_class(c)].push_back(c);
+    std::vector<std::pair<double, int>> vic;
+    for (auto& kv : by_class) {
+        auto it = vram_classes.find(kv.first);
+        if (it == vram_classes.end()) continue;
+        const auto& vec = it->second;
+        vic.clear();
+        for (size_t s = 0; s < vec.size(); ++s) {
+            const int o = vec[s].owner;
+            if (!vec[s].ptr || o < 0 || (is_gguf && !backed(o))) continue;
+            if (!idle && vec[s].last_use + 1 >= cache_tick) continue;
+            vic.push_back({exp_heat[o], static_cast<int>(s)});
+        }
+        const size_t n = std::min(vic.size(), kv.second.size());
+        std::partial_sort(vic.begin(), vic.begin() + static_cast<std::ptrdiff_t>(n), vic.end());
+        for (size_t k = 0; k < n; ++k) {
+            const double hc = exp_heat[kv.second[k]], hv = vic[k].first;
+            if (hc <= 1.2 * hv + 2.0 * heat_gain) break;  // a swap costs one slab copy: it must save more than that
+            // an exchange needs the pinned slab of the candidate; without one only a backed victim can go
+            if (!backed(vec[static_cast<size_t>(vic[k].second)].owner) &&
+                (!exp_host[kv.second[k]] || spare_slabs[kv.first].size() < static_cast<size_t>(kPromoPin))) continue;
+            out.push_back(Swap{kv.second[k], vic[k].second, kv.first, hc - hv});
+        }
+    }
+    std::sort(out.begin(), out.end(), [](const Swap& a, const Swap& b) { return a.gain != b.gain ? a.gain > b.gain : a.cand < b.cand; });
+    if (out.size() > max_n) out.resize(max_n);
+}
+
+sycl::event Engine::start_swap(const Swap& s, uint8_t* staged) {
+    VramSlot& vs = vram_classes.at(s.cls_key)[static_cast<size_t>(s.slot_idx)];
+    if (!vs.ptr || vs.owner < 0) return qc.ext_oneapi_submit_barrier();
+    const int victim = vs.owner;
+    exp_dev[victim] = nullptr;
+    exp_slot_idx[victim] = -1;
+    exp_miss_cnt[victim] = 0;
+    vs.owner = -1;
+    exp_in_promo[s.cand] = 1;
+    moved[static_cast<size_t>(victim)] = moved[static_cast<size_t>(s.cand)] = 1;
+    const size_t bb = is_gguf ? static_cast<size_t>(layer_gpu_bytes[static_cast<size_t>(s.cand / 512)]) : static_cast<size_t>(ents[s.cand].body_bytes);
+    uint8_t* out = nullptr;
+    if (!backed(victim)) {
+        auto& sp = spare_slabs.at(s.cls_key);
+        out = sp.back();
+        sp.pop_back();
+        qc.memcpy(out, vs.ptr, static_cast<size_t>(ents[victim].body_bytes));  // qc is in-order: read out before the overwrite
+    }
+    sycl::event ev = qc.memcpy(vs.ptr, staged ? staged : exp_host[s.cand], bb);
+    if (out) {
+        exp_host[victim] = out;
+        swapped_out.push_back({s.cls_key, exp_host[s.cand]});  // free once the copies are done (complete_active_promos)
+        exp_host[s.cand] = nullptr;
+    }
+    active_promos.push_back(ActivePromo{s.cand, victim, s.cls_key, s.slot_idx, ev});
+    return ev;
+}
+
+void Engine::verify_cache() {
+    if (is_gguf || moved.empty()) return;
+    complete_active_promos();
+    q.wait();
+    qc.wait();
+    size_t n = 0, bad = 0, lost = 0;
+    for (size_t i = 0; i < ents.size(); ++i) {
+        if (!moved[i]) continue;
+        ++n;
+        const uint8_t* want = sec4 + ents[i].body_off;
+        const size_t bb = ents[i].body_bytes;
+        if (!exp_dev[i] && !backed(static_cast<int>(i))) ++lost;
+        if (exp_host[i] && std::memcmp(exp_host[i], want, bb) != 0) ++bad;
+        if (exp_dev[i]) {
+            qc.memcpy(promo_pin[0], exp_dev[i], bb).wait();
+            if (std::memcmp(promo_pin[0], want, bb) != 0) ++bad;
+        }
+    }
+    std::fprintf(stderr, "[ncsy] [cache] verify: %zu moved experts, %zu wrong copies, %zu without a copy\n", n, bad, lost);
+}
+
+void Engine::bulk_exchange() {
+    bulk_due = false;
+    if (!adaptive_on() || promo_bulk <= 0) return;
+    const double t0 = now_s();
+    complete_active_promos();
+    std::vector<int> cands;
+    for (size_t i = 0; i < ents.size(); ++i) if (!exp_dev[i]) cands.push_back(static_cast<int>(i));
+    std::vector<Swap> sw;
+    pick_swaps(cands, static_cast<size_t>(promo_bulk), true, sw);
+    if (sw.empty()) return;
+    q.wait();
+    qc.wait();
+    auto direct = [&](int i) { return exp_host[i] != nullptr && (!is_gguf || exp_host_soa); };
+    for (size_t b = 0; b < sw.size(); b += kPromoPin) {
+        const int n = static_cast<int>(std::min<size_t>(kPromoPin, sw.size() - b));
+        bool any = false;
+        for (int k = 0; k < n; ++k) any = any || !direct(sw[b + static_cast<size_t>(k)].cand);
+        if (any) {
+            pool->run(n, [&](int k) {
+                const int c = sw[b + static_cast<size_t>(k)].cand;
+                if (direct(c)) return;
+                if (is_gguf) gguf_stage_expert_host(c, promo_pin[k]);
+                else std::memcpy(promo_pin[k], expert_host_ptr(c), ents[c].body_bytes);
+            });
+        }
+        for (int k = 0; k < n; ++k) {
+            const Swap& s = sw[b + static_cast<size_t>(k)];
+            start_swap(s, direct(s.cand) ? nullptr : promo_pin[k]);
+        }
+        complete_active_promos();  // gives the spare slabs back for the next batch
+    }
+    n_bulk += static_cast<long>(sw.size());
+    complete_active_promos();
+    static const bool stats = std::getenv("NCSY_CACHE_STATS") != nullptr;
+    if (stats) std::fprintf(stderr, "[ncsy] [cache] bulk exchange: %zu experts in %.0f ms\n", sw.size(), (now_s() - t0) * 1000.0);
+}
+
 void Engine::launch_pending_promos() {
+    if (adaptive_on()) {
+        if (miss_list.empty()) return;
+        for (int c : miss_list) miss_seen[static_cast<size_t>(c)] = 0;
+        std::vector<Swap> sw;
+        // while a prompt borrows expert memory its slots are buffers, not experts
+        if (active_promos.empty() && !pp_borrowed) pick_swaps(miss_list, static_cast<size_t>(promo_step), false, sw);
+        miss_list.clear();
+        for (size_t k = 0; k < sw.size(); ++k) {
+            const int c = sw[k].cand;
+            uint8_t* staged = nullptr;
+            if (!exp_host[c] || (is_gguf && !exp_host_soa)) {
+                staged = promo_pin[k];
+                if (is_gguf) gguf_stage_expert_host(c, staged);
+                else std::memcpy(staged, expert_host_ptr(c), ents[c].body_bytes);
+            }
+            start_swap(sw[k], staged);
+        }
+        return;
+    }
     if (pending_promos.empty()) return;
     int pslot = 0;
     for (const PromoReq& req : pending_promos) {
@@ -2561,6 +2763,8 @@ void Engine::complete_active_promos() {
         }
     }
     active_promos.clear();
+    for (const auto& p : swapped_out) spare_slabs[p.first].push_back(p.second);
+    swapped_out.clear();
 }
 
 void Engine::run_block(int bi, int Tn, int) {
@@ -2797,6 +3001,9 @@ bool Engine::prefill_chunk_graphed(const int32_t* ids, int n) {
 
 void Engine::prefill_chunk(const int32_t* ids, int n, bool want_logits, int nlog) {
     complete_active_promos();
+    if (n > 8) bulk_due = true;
+    else if (bulk_due && !pp_borrowed) bulk_exchange();
+    heat_advance(n);
     if (kv_stream_on && past < kv_stream_high) kv_stream_rewind(past);
     if (!kv_ensure_capacity(past + n)) {
         throw std::runtime_error("KV capacity growth failed (need " + std::to_string(past + n) + " cells, ctx=" + std::to_string(o.max_ctx) + ")");

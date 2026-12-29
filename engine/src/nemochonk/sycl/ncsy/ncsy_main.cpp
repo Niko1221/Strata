@@ -1412,6 +1412,7 @@ int main(int argc, char** argv) {
                 std::fflush(stdout);
             }
         }
+        if (std::getenv("NCSY_CACHE_VERIFY")) E.verify_cache();
         if (bench_prefill > 0) {
             std::vector<int32_t> ids(bench_prefill);
             for (int i = 0; i < bench_prefill; ++i) ids[i] = 1000 + (i * 7919) % 50000;
