@@ -42,8 +42,10 @@ test('the page and the host name the same GSQ-RCO builds, and no other list in a
   const listed = /export const QWEN4_GGUF_BUILDS = \[([^\]]*)\]/.exec(ts)[1].match(/'[^']+'/g).map(s => s.slice(1, -1));
   assert.deepEqual(listed, [...QWEN4_GGUF_BUILDS], 'src/lib/qwen4.ts and server/qwen4.mjs list the same builds in the same order');
   const server = readFileSync(new URL('../server/qwen4.mjs', import.meta.url), 'utf8');
-  for (const re of [/\^qwen4-35b-a3b-\(([^)]*)\)\$/, /trunk40-\(([^)]*)\)\\\.gguf\$/]) {
-    const names = re.exec(server)[1].toLowerCase().split('|');
-    for (const build of GSQ) assert.ok(names.includes(build.toLowerCase()), `${re} lists ${build}`);
+  assert.match(server, /qwen4AnyGgufBuildOf\(suffix\)/, 'model_name resolution delegates dynamically to qwen4AnyGgufBuildOf');
+  assert.match(server, /qwen4AnyGgufBuildOf\(trunk\[1\]\)/, 'trunk40-*.gguf resolution delegates dynamically to qwen4AnyGgufBuildOf');
+  for (const build of QWEN4_GGUF_BUILDS) {
+    assert.equal(qwen4BuildOfConfig({ model_name: `qwen4-35b-a3b-${build.toLowerCase()}` }), build, `model_name resolves ${build}`);
+    assert.equal(qwen4BuildOfConfig({ args: ['--native', `C:/m/trunk40-${build}.gguf`] }), build, `trunk40 resolves ${build}`);
   }
 });

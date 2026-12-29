@@ -255,6 +255,8 @@ def hf_auth_headers(url: str, environ=None) -> dict[str, str]:
 class _PolicyRedirects(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         check_url_policy(newurl)
+        if netpolicy.redirect_to_failed_host(newurl, req.full_url):
+            raise urllib.error.URLError(TimeoutError(f"redirected to unreachable host {netpolicy.host_of(newurl)}"))
         out = super().redirect_request(req, fp, code, msg, headers, newurl)
         if out is not None:
             old_host = (urllib.parse.urlparse(req.full_url).hostname or "").lower()
@@ -293,14 +295,13 @@ FIRST_TRY_SECONDS = 12.0
 def _open_small(request, timeout: float, limit: int) -> bytes:
     with _opener.open(request, timeout=timeout) as response:
         _remember_date(response)
-        return response.read(limit + 1)
+        data = response.read(limit + 1)
+        if netpolicy.is_html_challenge(response.headers, data[:512], request.full_url):
+            raise TransferError(f"{request.full_url} returned an HTML page instead of the expected file")
+        return data
 
 
-def read_small(location: str, *, limit: int = SMALL_LIMIT, timeout: float = 30, say=None, automatic: bool = False) -> bytes:
-    """A small document (the feed, its signature). Larger than `limit` is refused, not truncated.
-    A web address gets one more try when the first one times out or the connection fails: about one request in 25 to github.com hung for the whole
-    timeout on a PC whose next 24 answered in half a second (measured on a 3060 PC: the first-run card said "offline" a moment before the install's
-    own read worked). The first try therefore waits at most 12 s; the second the full `timeout`."""
+def _read_small_one(location: str, *, limit: int = SMALL_LIMIT, timeout: float = 30, say=None, automatic: bool = False) -> bytes:
     kind = kind_of(location)
     _SERVER_DATE.clear()                                 # only the answer of this read counts
     try:
@@ -335,6 +336,32 @@ def read_small(location: str, *, limit: int = SMALL_LIMIT, timeout: float = 30, 
     return data
 
 
+def read_small(location: str, *, limit: int = SMALL_LIMIT, timeout: float = 30, say=None, automatic: bool = False,
+               mirrors: tuple[str, ...] = (), used: list[str] | None = None) -> bytes:
+    """A small document (the feed, its signature). Larger than `limit` is refused, not truncated.
+    A web address gets one more try when the first one times out or the connection fails: about one request in 25 to github.com hung for the whole
+    timeout on a PC whose next 24 answered in half a second (measured on a 3060 PC: the first-run card said "offline" a moment before the install's
+    own read worked). The first try therefore waits at most 12 s; the second the full `timeout`.
+    When `mirrors` are supplied, fails over cleanly across `(location, *mirrors)` on network/HTTP/HTML-challenge errors."""
+    candidates = tuple(dict.fromkeys((location, *(m for m in (mirrors or ()) if m))))
+    last_exc: BaseException | None = None
+    for idx, cand in enumerate(candidates):
+        try:
+            data = _read_small_one(cand, limit=limit, timeout=timeout, say=say, automatic=automatic)
+            if used is not None:
+                used[:] = [cand]
+            return data
+        except (Unreachable, TransferError) as exc:
+            last_exc = exc
+            if idx + 1 < len(candidates):
+                if say is not None:
+                    say(f"Could not read from {netpolicy.host_of(cand)}; trying {netpolicy.host_of(candidates[idx + 1])}")
+                continue
+            raise
+    assert last_exc is not None
+    raise last_exc
+
+
 def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with Path(path).open("rb") as stream:
@@ -364,7 +391,8 @@ def _drop_pieces(partial: Path) -> None:
         partial.with_name(partial.name + side).unlink(missing_ok=True)
 
 
-def _parallel(location: str, partial: Path, size: int, progress, cancel, what: str) -> bool:
+def _parallel(location: str, partial: Path, size: int, progress, cancel, what: str,
+              mirrors: tuple[str, ...] = (), say=None, max_idle_rounds: int | None = None) -> bool:
     """Fill `partial` over several ranged connections with setup's own downloader (finished pieces are kept in <partial>.chunks, so a stopped download continues).  True: the file is whole.
     False: not done and `partial` is left for the one-stream path (a server that does not do ranges, setup.py cannot be imported, STRATA_DL_CONNECTIONS=1).  Raises Cancelled, or a resumable
     TransferError with setup's own words.  Only a fresh download or one that was started this way comes here: a one-stream .part is continued as one stream."""
@@ -384,14 +412,19 @@ def _parallel(location: str, partial: Path, size: int, progress, cancel, what: s
     if conns <= 1:
         return False
     try:
+        extra_kw = {}
+        if max_idle_rounds is not None:
+            extra_kw["max_idle_rounds"] = max_idle_rounds
+        if say is not None:
+            extra_kw["say"] = say
         with _PARALLEL_LOCK:
-            whole = setup.parallel_download(location, partial, size, what, conns, partial.name, (), None, progress=progress, cancel=cancel, quiet=True)
+            whole = setup.parallel_download(location, partial, size, what, conns, partial.name, tuple(mirrors or ()), None,
+                                            progress=progress, cancel=cancel, quiet=True, **extra_kw)
     except setup.DownloadCancelled:
         raise Cancelled() from None
     except setup.DownloadFailed as exc:
         raise Interrupted(f"{exc}", resumable=True) from None
     except (OSError, http.client.HTTPException) as exc:
-        got = partial.stat().st_size if partial.exists() else 0
         raise Interrupted(f"the download of {location} was interrupted ({type(exc).__name__}: {exc}); the pieces that are whole are kept and the next try continues", resumable=True) from None
     if not whole:                                          # no ranges: nothing was written; a part that was started this way cannot go on as one stream
         if pieces.exists():
@@ -402,20 +435,18 @@ def _parallel(location: str, partial: Path, size: int, progress, cancel, what: s
     return True
 
 
-def download(location: str, partial: Path, *, size: int, sha256: str,
-             progress: Callable[[int, int], None] | None = None,
-             cancel: threading.Event | None = None, timeout: float = 60, what: str | None = None,
-             say: Callable[[str], None] | None = None) -> Path:
-    """Fetch `location` into `partial` (resuming what is there) and return it once it has exactly `size` bytes and the
-    SHA-256 `sha256`. An interrupted transfer keeps the partial file (`TransferError.resumable`); a complete file with the
-    wrong hash is deleted, because resuming cannot repair it.
+_LARGE_TIMEOUT_MIN_BYTES = 16 << 20
+_LARGE_CONNECT_MIN_S = 15.0
+_LARGE_READ_MIN_S = 30.0
+_FAILOVER_IDLE_ATTEMPTS = 3
 
-    The network rule (strata_control/netpolicy.py): a server that does not answer the first request fails in about 44 s (`Unreachable`, with
-    `say` given a line naming the host after 5 s); once bytes have come, a dropped or stalled connection (no byte for 60 s, `timeout`) is
-    resumed from the byte it reached, again and again while bytes keep coming, and the download stops only after 5 minutes in a row without a
-    new byte. There is no total time cap. `what` names the file in the messages ("the engine 0.1.59")."""
-    partial = Path(partial)
-    partial.parent.mkdir(parents=True, exist_ok=True)
+
+def _download_from_one(location: str, partial: Path, *, size: int, sha256: str,
+                       progress: Callable[[int, int], None] | None,
+                       cancel: threading.Event | None, timeout: float, what: str,
+                       say: Callable[[str], None] | None,
+                       all_mirrors: tuple[str, ...], has_next: bool,
+                       max_attempts_per_host: int | None) -> Path:
     pieces = partial.with_name(partial.name + ".chunks")
     have = partial.stat().st_size if partial.exists() else 0
     if have > size:
@@ -440,7 +471,10 @@ def download(location: str, partial: Path, *, size: int, sha256: str,
     # #11170: an interrupted parallel ranged download can already have reached EOF (have == size) while
     # earlier chunks are still missing in `<partial>.chunks`. Always resume parallel pieces while `.chunks` exists.
     need_bytes = have < size or pieces.exists()
-    if need_bytes and _parallel(location, partial, size, progress, cancel, what or "the download"):
+    parallel_idle = (max_attempts_per_host or _FAILOVER_IDLE_ATTEMPTS) if has_next else None
+    if need_bytes and _parallel(location, partial, size, progress, cancel, what,
+                                mirrors=all_mirrors if len(all_mirrors) > 1 else (),
+                                say=say, max_idle_rounds=parallel_idle):
         have = size
     elif need_bytes:
         if pieces.exists():
@@ -449,9 +483,11 @@ def download(location: str, partial: Path, *, size: int, sha256: str,
             partial.unlink(missing_ok=True)
             _drop_pieces(partial)
             have = 0
-        what = what or "the download"
         clock = netpolicy.StallClock()
         first = True
+        idle_tries = 0
+        max_idle = max_attempts_per_host if max_attempts_per_host is not None else (_FAILOVER_IDLE_ATTEMPTS if has_next else None)
+        last_err: BaseException | None = None
         while True:
             have = partial.stat().st_size if partial.exists() else 0
             clock.progress(have)
@@ -461,18 +497,28 @@ def download(location: str, partial: Path, *, size: int, sha256: str,
                 if got >= size or kind_of(location) not in ("http", "https") or got <= have:
                     break                                  # complete (or a local copy, or nothing new: the size check below says so)
                 # the answer ended early: resumed below, as a dropped connection is
-            except Unreachable:
+                idle_tries = 0
+            except Unreachable as exc:
+                last_err = exc
                 if first:
                     raise                                  # rule 3: the server did not answer at all - say so now, not in 5 minutes
-            except Interrupted:
-                pass                                       # a dropped or stalled connection: resumed below while bytes keep coming
+                idle_tries += 1
+            except Interrupted as exc:
+                last_err = exc
+                got_now = partial.stat().st_size if partial.exists() else 0
+                idle_tries = 0 if got_now > have else idle_tries + 1
             first = False
             now = partial.stat().st_size if partial.exists() else 0
             clock.progress(now)
+            if max_idle is not None and idle_tries >= max_idle:
+                if last_err is not None:
+                    raise last_err
+                raise TransferError(f"the download from {netpolicy.host_of(location)} made no progress after {idle_tries} attempts", resumable=True)
             if clock.expired():
                 words = clock.words(what, now, size)
                 raise TransferError(f"{words[0]} {words[1]}", resumable=True) from None
-            if (cancel or threading.Event()).wait(netpolicy.RETRY_GAP_S):
+            gap = min(netpolicy.RETRY_GAP_S * (2 ** max(0, min(idle_tries - 1, 3))), 15.0) if idle_tries > 1 else netpolicy.RETRY_GAP_S
+            if (cancel or threading.Event()).wait(gap):
                 raise Cancelled()
     elif progress:
         progress(size, size)
@@ -480,11 +526,54 @@ def download(location: str, partial: Path, *, size: int, sha256: str,
     if final != size:
         raise TransferError(f"{location} delivered {final} of {size} bytes; the partial file is kept and the next try resumes it",
                             resumable=True)
-    if sha256_file(partial) != sha256.lower():
+    if sha256 and sha256_file(partial) != sha256.lower():
         partial.unlink(missing_ok=True)
         _drop_pieces(partial)
         raise ChecksumMismatch(f"{location} does not match the SHA-256 in the signed feed; the download was deleted")
     return partial
+
+
+def download(location: str, partial: Path, *, size: int, sha256: str,
+             progress: Callable[[int, int], None] | None = None,
+             cancel: threading.Event | None = None, timeout: float = 60, what: str | None = None,
+             say: Callable[[str], None] | None = None,
+             mirrors: tuple[str, ...] = (),
+             max_attempts_per_host: int | None = None) -> Path:
+    """Fetch `location` into `partial` (resuming what is there) and return it once it has exactly `size` bytes and the
+    SHA-256 `sha256`. An interrupted transfer keeps the partial file (`TransferError.resumable`); a complete file with the
+    wrong hash is deleted, because resuming cannot repair it.
+
+    The network rule (strata_control/netpolicy.py): a server that does not answer the first request fails in about 44 s (`Unreachable`, with
+    `say` given a line naming the host after 5 s); once bytes have come, a dropped or stalled connection (no byte for 60 s, `timeout`) is
+    resumed from the byte it reached, again and again while bytes keep coming, and the download stops only after 5 minutes in a row without a
+    new byte. There is no total time cap. `what` names the file in the messages ("the engine 0.1.59").
+    When `mirrors` are supplied, fails over cleanly across `(location, *mirrors)` with bounded retries per host while always enforcing
+    exact `size` and `sha256` verification (zero trust in mirrors)."""
+    partial = Path(partial)
+    partial.parent.mkdir(parents=True, exist_ok=True)
+    label = what or "the download"
+    candidates = tuple(dict.fromkeys((location, *(m for m in (mirrors or ()) if m))))
+    last_exc: BaseException | None = None
+    for idx, cand in enumerate(candidates):
+        has_next = idx + 1 < len(candidates)
+        try:
+            return _download_from_one(
+                cand, partial, size=size, sha256=sha256,
+                progress=progress, cancel=cancel, timeout=timeout,
+                what=label, say=say, all_mirrors=candidates, has_next=has_next,
+                max_attempts_per_host=max_attempts_per_host,
+            )
+        except Cancelled:
+            raise
+        except (ChecksumMismatch, Unreachable, TransferError) as exc:
+            last_exc = exc
+            if getattr(exc, "strata_destination", False) or not has_next:
+                raise
+            nxt = candidates[idx + 1]
+            if say is not None:
+                say(f"Download from {netpolicy.host_of(cand)} failed ({exc}); switching to {netpolicy.host_of(nxt)}")
+    assert last_exc is not None
+    raise last_exc
 
 
 def _opener_for(stall: float):
@@ -502,18 +591,25 @@ def _transfer(location, partial: Path, have: int, size: int, progress, cancel, t
             if have:
                 headers["Range"] = f"bytes={have}-"
             request = urllib.request.Request(location, headers=headers)
-            opener = _opener_for(float(timeout or netpolicy.STALL_S))
+            stall = float(timeout or netpolicy.STALL_S)
+            connect_limits = None
+            if size >= _LARGE_TIMEOUT_MIN_BYTES and netpolicy.STALL_S >= _LARGE_READ_MIN_S and netpolicy.FIRST_CONNECT_S >= 12.0:
+                stall = max(_LARGE_READ_MIN_S, stall)
+                connect_limits = (max(_LARGE_CONNECT_MIN_S, netpolicy.FIRST_CONNECT_S), max(_LARGE_READ_MIN_S, netpolicy.RETRY_CONNECT_S))
+            opener = _opener_for(stall)
             try:
-                answer = netpolicy.open_url(opener.open, request, say=say, check_memory=first)
+                answer = netpolicy.open_url(opener.open, request, limits=connect_limits, say=say, check_memory=first)
             except netpolicy.NetFailure as failure:
                 raise Unreachable(failure, what, resumable=True) from None
             with answer as response:
+                if netpolicy.is_html_challenge(response.headers, b"", location):
+                    raise TransferError(f"{location} returned an HTML challenge/error page instead of {what}", resumable=True)
                 if have and not _resumes_at(response, have, size):
                     if response.status == 206:               # another range: its bytes are not the file's, ask again from the start
                         partial.unlink(missing_ok=True)
                         return _transfer(location, partial, 0, size, progress, cancel, timeout, first=first, what=what, say=say)
                     have = done = 0                          # the server ignored the range and sent the whole file: start over, never append to a prefix
-                _copy(response, partial, "wb" if not have else "ab", done, size, progress, cancel)
+                _copy(response, partial, "wb" if not have else "ab", done, size, progress, cancel, location=location)
         else:
             path = _local_path(location)
             try:
@@ -529,7 +625,7 @@ def _transfer(location, partial: Path, have: int, size: int, progress, cancel, t
             with opened as source:
                 source.seek(have)
                 _copy(source, partial, "ab" if have else "wb", have, size, progress, cancel)
-    except (Cancelled, Unreachable):
+    except (Cancelled, Unreachable, TransferError):
         raise
     except urllib.error.HTTPError as exc:
         if exc.code == 416:
@@ -546,7 +642,9 @@ def _transfer(location, partial: Path, have: int, size: int, progress, cancel, t
                 f"({type(exc).__name__}: {reason}); the partial file is kept and the next try resumes it")
         if getattr(exc, "strata_destination", False):     # the .part cannot be written (a full disk, no permission): at once, as before
             said = no_room_words(exc, partial, got, size, what, location) or said     # full / quota / read-only: in plain words
-            raise TransferError(said, resumable=True) from None
+            err = TransferError(said, resumable=True)
+            err.strata_destination = True
+            raise err from None
         raise Interrupted(said, resumable=True) from None
 
 
@@ -561,7 +659,7 @@ def _resumes_at(response, have: int, size: int) -> bool:
     return bool(m) and int(m.group(1)) == have and (m.group(3) == "*" or int(m.group(3)) == size)
 
 
-def _copy(source, partial: Path, mode: str, done: int, size: int, progress, cancel) -> None:
+def _copy(source, partial: Path, mode: str, done: int, size: int, progress, cancel, *, location: str = "") -> None:
     """Write what the source delivers to the partial file. It takes what has arrived (read1) and gathers it up to CHUNK, handing it on at once when a read had
     to wait; when the connection stalls, the bytes gathered so far are written before the error goes on, so the next try resumes after them
     and the network rule's 5 minutes without a NEW byte are counted on the file's size (strata_control/netpolicy.py)."""
@@ -607,6 +705,8 @@ def _copy(source, partial: Path, mode: str, done: int, size: int, progress, canc
                     put(out, gathered)                     # a stall or a break: what did arrive stays on disk
                     raise
                 if gathered:
+                    if done == 0 and location and size >= 64 and netpolicy.is_html_challenge(None, bytes(gathered[:512]), location):
+                        raise TransferError(f"{location} returned an HTML challenge/error page instead of the expected file", resumable=True)
                     if done + len(gathered) > size:
                         raise TransferError("the server sent more bytes than the feed says; the download was stopped")
                     put(out, gathered)

@@ -7,7 +7,7 @@ import { readFileSync } from 'node:fs';
 const read = name => JSON.parse(readFileSync(new URL(`../src/locales/${name}.json`, import.meta.url), 'utf8'));
 const en = read('en');
 const he = read('he');
-const KEYS = ['s1611', 's2185', 's2187', 's2196', 's2209', 's2210', 's2222', 's2226', 's2306', 's2346', 's2356', 's2367'];
+const KEYS = ['s1611', 's2185', 's2187', 's2196', 's2209', 's2210', 's2222', 's2226', 's2306', 's2346', 's2356'];   // s2367 went with the command "Restart engine"
 
 test('these Hebrew labels are not the English text', () => {
   for (const key of KEYS) {

@@ -256,9 +256,7 @@ private:
     dpct::experimental::command_graph_exec_ptr prefill_dev_exec_[strata::kernels::kWindowMaxT + 1] = {};
     int32_t* pf_dev_ = nullptr;   ///< E-4: a prompt's rows' token / step / position records, uploaded at once
     int64_t pf_cap_ = 0;          ///< its capacity in ints
-    dpct::queue_ptr side_ =
-        &dpct::get_in_order_queue(); // the shared expert's branch of the draft
-                                     // graphs (CUDA)
+    dpct::queue_ptr side_ = nullptr; // load() creates it when needed; never the device default queue (~MtpDrafter destroys it, #11285)
     dpct::event_ptr sh_fork_ = nullptr, sh_join_ = nullptr;
     dpct::experimental::command_graph_exec_ptr round_exec_[strata::kernels::kWindowMaxT + 1] = {};
 

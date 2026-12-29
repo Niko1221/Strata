@@ -9,6 +9,12 @@
 // Build: HIP files are compiled with `-x hip`; CUDA with `nvcc -x cu` (sources keep their .hip.cpp names).
 #pragma once
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#endif
+
 // HY4_COLD_API: 1 when hy4_cpu_experts has set_cold_experts (SSD-backed cold experts)
 #ifndef HY4_COLD_API
 #define HY4_COLD_API 1
@@ -75,6 +81,9 @@
 #define hipDeviceGetPCIBusId cudaDeviceGetPCIBusId
 #define hipHostMallocMapped cudaHostAllocMapped
 #define hipHostRegister cudaHostRegister
+#define hipHostRegisterDefault cudaHostRegisterDefault
+#define hipGetDevice cudaGetDevice
+#define hipMemcpyDefault cudaMemcpyDefault
 #define hipGetLastError cudaGetLastError
 #define hipHostUnregister cudaHostUnregister
 #define hipStreamWaitEvent cudaStreamWaitEvent
@@ -99,6 +108,9 @@ inline const char* gpu_arch(const cudaDeviceProp& p) {
     return b;
 }
 inline bool hy4_is_rdna2() { return false; }
+inline bool hy4_no_wmma(int = -1) { return !HY4_MMA; }
+inline bool hy4_has_wmma(int = -1) { return HY4_MMA != 0; }
+inline bool hy4_is_gfx12(int = -1) { return false; }
 __device__ __forceinline__ void hy4_sync_lds() { __syncthreads(); }
 }  // namespace hy4
 namespace hy4 {
@@ -361,10 +373,23 @@ __device__ __forceinline__ const void* shfl_ptr(const void* p, int src) {
 #else
 #define HY4_DEV_WMMA 0
 #endif
-#if defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx1034__) || defined(__gfx1035__) || defined(__gfx1036__) || defined(__gfx906__) || defined(__gfx908__) || defined(__gfx90a__)
+#if defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx1034__) || defined(__gfx1035__) || defined(__gfx1036__) || \
+    defined(__gfx906__) || defined(__gfx908__) || defined(__gfx90a__) || defined(__gfx940__) || defined(__gfx941__) || defined(__gfx942__)
 #define HY4_HAVE_SDOT4 1
 #else
 #define HY4_HAVE_SDOT4 0
+#endif
+// Hardware v_dot2_f32_f16 (fdot2): supported on gfx906 (MI50 / Radeon VII), CDNA (gfx908/90a/94x), RDNA1.5 (gfx1011/1012), RDNA2/3/3.5/4.
+// Excluded on gfx900 (Vega 56/64) and gfx1010 (RX 5700 XT), which use the exact FP32 FMA fallback below.
+#if defined(__gfx906__) || defined(__gfx908__) || defined(__gfx90a__) || defined(__gfx940__) || defined(__gfx941__) || defined(__gfx942__) || \
+    defined(__gfx1011__) || defined(__gfx1012__) || \
+    defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx1034__) || defined(__gfx1035__) || defined(__gfx1036__) || \
+    defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__) || \
+    defined(__gfx1200__) || defined(__gfx1201__)
+#define HY4_HAVE_FDOT2 1
+#else
+#define HY4_HAVE_FDOT2 0
 #endif
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -386,7 +411,9 @@ inline hipError_t hy4_hip_host_malloc_wddm(void** ptr, size_t size, unsigned int
 #define hipHostMalloc(p, n, f) ::hy4::hy4_hip_host_malloc_wddm((p), (n), (f))
 #endif
 
+#include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 namespace hy4 {
 inline const char* gpu_arch(const hipDeviceProp_t& p) { return p.gcnArchName; }
@@ -397,21 +424,105 @@ __device__ __forceinline__ void hy4_sync_lds() {
     __syncthreads();
 #endif
 }
-inline bool hy4_is_rdna2() {
+
+// Per-device hardware capability bitmask (L4 PR #7351 + L5 MI50/Radeon VII/Vega/CDNA/RDNA1/RDNA2/3/3.5/4):
+// Selects WMMA vs non-WMMA kernels strictly by what EACH card supports (never conflating gfx906/gfx900/gfx908/gfx90a
+// with WMMA-capable gfx11/gfx12, and never caching only device 0 on mixed multi-GPU pairs!).
+struct HipDeviceCaps {
+    bool has_wmma_g12 = false;  // RDNA4 (gfx12xx)
+    bool has_wmma_g11 = false;  // RDNA3 / RDNA3.5 (gfx11xx)
+    bool has_wmma = false;      // has_wmma_g12 || has_wmma_g11 (and !HY4_FORCE_NO_WMMA)
+    bool has_sdot4 = false;     // v_dot4_i32_i8 / v_dot4_i32_iu8 (gfx906, gfx908, gfx90a, gfx94x, gfx103x, gfx11xx, gfx12xx)
+    bool has_fdot2 = false;     // v_dot2_f32_f16 (all of has_sdot4 + gfx1011/gfx1012; false on gfx900/gfx1010)
+    bool is_gfx9 = false;       // Wave64 GCN/Vega/MI50/Radeon VII/CDNA (gfx9xx)
+    bool is_rdna2 = false;      // RDNA2 (gfx103x)
+    int warp_size = 32;         // 64 on gfx9xx, 32 on gfx10xx/gfx11xx/gfx12xx
+};
+
+inline HipDeviceCaps hy4_parse_arch_caps(const char* arch, int warp_size, bool force_no_wmma = false) {
+    HipDeviceCaps c;
+    const char* n = arch ? arch : "";
+    const bool is_g12  = std::strncmp(n, "gfx12", 5) == 0;
+    const bool is_g11  = std::strncmp(n, "gfx11", 5) == 0;
+    const bool is_r2   = std::strncmp(n, "gfx103", 6) == 0;
+    const bool is_g101 = std::strncmp(n, "gfx101", 6) == 0;
+    const bool is_g9   = std::strncmp(n, "gfx9", 4) == 0;
+    const bool is_g900 = std::strncmp(n, "gfx900", 6) == 0 || std::strncmp(n, "gfx902", 6) == 0 || std::strncmp(n, "gfx904", 6) == 0;
+    const bool is_g9_dot = is_g9 && !is_g900;  // gfx906 (MI50 / Radeon VII), gfx908, gfx90a, gfx94x
+    const bool is_g101_fdot2 = std::strncmp(n, "gfx1011", 7) == 0 || std::strncmp(n, "gfx1012", 7) == 0;
+    c.has_wmma_g12 = is_g12 && !force_no_wmma;
+    c.has_wmma_g11 = is_g11 && !force_no_wmma;
 #if HY4_RDNA2
-    return true;
-#else
-    static int cached = -1;
-    if (cached < 0) {
-        hipDeviceProp_t dp{};
-        if (hipGetDeviceProperties(&dp, 0) == hipSuccess)
-            cached = (std::strncmp(dp.gcnArchName, "gfx10", 5) == 0) ? 1 : 0;
-        else
-            cached = 0;
-    }
-    return cached != 0;
+    c.has_wmma_g12 = false;
+    c.has_wmma_g11 = false;
 #endif
+    c.has_wmma  = (HY4_MMA != 0) && (c.has_wmma_g12 || c.has_wmma_g11);
+    c.has_sdot4 = is_g12 || is_g11 || is_r2 || is_g9_dot;
+    c.has_fdot2 = c.has_sdot4 || is_g101_fdot2;
+    c.is_gfx9   = is_g9;
+    c.is_rdna2  = is_r2;
+    c.warp_size = (is_g9 || warp_size == 64) ? 64 : 32;
+    return c;
 }
+
+inline HipDeviceCaps hy4_device_caps(int dev = -1) {
+    enum : uint32_t {
+        CAP_VALID    = 1u << 0,
+        CAP_WMMA_G12 = 1u << 1,
+        CAP_WMMA_G11 = 1u << 2,
+        CAP_SDOT4    = 1u << 3,
+        CAP_FDOT2    = 1u << 4,
+        CAP_GFX9     = 1u << 5,
+        CAP_RDNA2    = 1u << 6,
+        CAP_WAVE64   = 1u << 7,
+    };
+    static std::atomic<uint32_t> cached[64] = {};
+    if (dev < 0) {
+        if (hipGetDevice(&dev) != hipSuccess) dev = 0;
+    }
+    if (dev < 0 || dev >= 64) dev = 0;
+    uint32_t bits = cached[dev].load(std::memory_order_relaxed);
+    if ((bits & CAP_VALID) == 0u) {
+        bits = CAP_VALID;
+        hipDeviceProp_t dp{};
+        if (hipGetDeviceProperties(&dp, dev) == hipSuccess) {
+            const HipDeviceCaps p = hy4_parse_arch_caps(dp.gcnArchName, dp.warpSize, false);
+            if (p.has_wmma_g12) bits |= CAP_WMMA_G12;
+            if (p.has_wmma_g11) bits |= CAP_WMMA_G11;
+            if (p.has_sdot4)    bits |= CAP_SDOT4;
+            if (p.has_fdot2)    bits |= CAP_FDOT2;
+            if (p.is_gfx9)      bits |= CAP_GFX9;
+            if (p.is_rdna2)     bits |= CAP_RDNA2;
+            if (p.warp_size == 64) bits |= CAP_WAVE64;
+        }
+        cached[dev].store(bits, std::memory_order_relaxed);
+    }
+    static const bool force_no_wmma = [] {
+        const char* e = std::getenv("HY4_FORCE_NO_WMMA");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    HipDeviceCaps c;
+    c.has_wmma_g12 = (bits & CAP_WMMA_G12) != 0u && !force_no_wmma;
+    c.has_wmma_g11 = (bits & CAP_WMMA_G11) != 0u && !force_no_wmma;
+#if HY4_RDNA2
+    c.has_wmma_g12 = false;
+    c.has_wmma_g11 = false;
+#endif
+    c.has_wmma  = (HY4_MMA != 0) && (c.has_wmma_g12 || c.has_wmma_g11);
+    c.has_sdot4 = (bits & CAP_SDOT4) != 0u;
+    c.has_fdot2 = (bits & CAP_FDOT2) != 0u;
+    c.is_gfx9   = (bits & CAP_GFX9) != 0u;
+    c.is_rdna2  = (bits & CAP_RDNA2) != 0u;
+    c.warp_size = (bits & CAP_WAVE64) ? 64 : 32;
+    return c;
+}
+
+inline bool hy4_has_wmma(int dev = -1) { return hy4_device_caps(dev).has_wmma; }
+inline bool hy4_no_wmma(int dev = -1) { return !hy4_device_caps(dev).has_wmma; }
+inline bool hy4_is_gfx12(int dev = -1) { return hy4_device_caps(dev).has_wmma_g12; }
+// Backwards-compatible name: true on ANY non-WMMA AMD GPU (RDNA2 gfx103x, RDNA1 gfx101x, MI50 / Radeon VII gfx906, Vega gfx900, CDNA gfx908/90a),
+// evaluated per active device so mixed WMMA + non-WMMA --gpus pairs select the right kernels on each card (PR #7351 + L5).
+inline bool hy4_is_rdna2() { return hy4_no_wmma(); }
 typedef _Float16 hv2 __attribute__((ext_vector_type(2)));
 __device__ __forceinline__ uint32_t h2_sub(uint32_t a, uint32_t b) { return __builtin_bit_cast(uint32_t, __builtin_bit_cast(hv2, a) - __builtin_bit_cast(hv2, b)); }
 __device__ __forceinline__ uint32_t h2_mul(uint32_t a, uint32_t b) { return __builtin_bit_cast(uint32_t, __builtin_bit_cast(hv2, a) * __builtin_bit_cast(hv2, b)); }
@@ -419,7 +530,15 @@ __device__ __forceinline__ uint32_t h2_splat(float f) {
     const hv2 h = {(_Float16)f, (_Float16)f};
     return __builtin_bit_cast(uint32_t, h);
 }
-__device__ __forceinline__ float h2_dot_f32(uint32_t a, uint32_t b, float c) { return __builtin_amdgcn_fdot2(__builtin_bit_cast(hv2, a), __builtin_bit_cast(hv2, b), c, false); }
+__device__ __forceinline__ float h2_dot_f32(uint32_t a, uint32_t b, float c) {
+#if HY4_HAVE_FDOT2
+    return __builtin_amdgcn_fdot2(__builtin_bit_cast(hv2, a), __builtin_bit_cast(hv2, b), c, false);
+#else
+    const hv2 ha = __builtin_bit_cast(hv2, a);
+    const hv2 hb = __builtin_bit_cast(hv2, b);
+    return fmaf((float)ha[1], (float)hb[1], fmaf((float)ha[0], (float)hb[0], c));
+#endif
+}
 __device__ __forceinline__ int sdot4_i32(int a, int b, int c) {
 #if HY4_HAVE_SDOT4
     return __builtin_amdgcn_sdot4(a, b, c, false);

@@ -866,8 +866,8 @@ class RocmSplitLayout(unittest.TestCase):
         usr = self.prefix(base / "usr")
         with self.env(PATH=str(usr / "bin")):
             root, dirs = setup.rocm_root(["gfx1100"])
-        self.assertEqual(root, usr)
-        self.assertEqual(dirs, [str(usr / "lib64")])
+        self.assertEqual(root.resolve(), usr.resolve())
+        self.assertEqual([Path(d).resolve() for d in dirs], [(usr / "lib64").resolve()])
 
     def test_debian_multiarch_library_folder(self):
         """A Debian ROCm keeps the libraries in lib/x86_64-linux-gnu, not in lib/."""

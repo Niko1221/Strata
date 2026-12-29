@@ -11,6 +11,10 @@ constexpr int kWindowStage = 32;
 constexpr int kWindowBatches = (kWindowEntries + kWindowStage - 1) / kWindowStage;
 struct alignas(64) WindowMailbox {
     volatile uint32_t request=0, plan_ready=0, done=0, error=0;
+    /// Rewrite #4: GPU-authored all-hit fast epoch; when fast_epoch == request, GPU skips host plan/DMA waits.
+    volatile uint32_t fast_epoch=0;
+    /// C10: GPU-authored partial-hit Tier-0 epoch; when tier0_dev_epoch == request, GPU runs ph=0 Tier-0 hits immediately without waiting on plan_ready!
+    volatile uint32_t tier0_dev_epoch=0;
     volatile uint32_t ready[kWindowBatches]={}, consumed[kWindowBatches]={};
     volatile uint32_t cpu_input_ready=0, cpu_ready=0;
     /// Device clock cycles THIS LAYER's kernels spent stalled: [0] on the staged PCIe experts, [1] on the
@@ -31,6 +35,18 @@ struct WindowExperts {
     const float* cpu_parts=nullptr;
     void* scratch=nullptr;
     int tokens=0;
+    // Plan 3 T3: optional second group half (B) for staggered dual-group verify.
+    WindowMailbox* mailbox_b=nullptr;
+    int32_t* index_b=nullptr;
+    float* cpu_input_b=nullptr;
+    const float* cpu_parts_b=nullptr;
+    int stagger_mid=0;   ///< 0 = single group (default), >0 = group A is [0..stagger_mid), group B is [stagger_mid..tokens)
+    // Rewrite #4 + #520: device-side resident slot map for this layer (Region 0 permanent_alloc slots only).
+    const int32_t* device_slot_of=nullptr;
+    int n_expert=0;
+    int permanent_slots=0;
+    unsigned long long* fast_counter=nullptr; ///< device counter for Rewrite #4 all-hit mailbox skips
+    unsigned long long* tier0_counter=nullptr; ///< device counter for C10 zero-doorbell partial-hit Tier-0 layers
 };
 
 // CPU context for draft experts placed in host RAM.
