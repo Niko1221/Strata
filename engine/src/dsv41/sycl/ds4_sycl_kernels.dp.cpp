@@ -4,6 +4,8 @@
 // Zero ggml / zero llama.cpp / zero MMQ / zero MITNC-1.0.
 
 #include "ds4_sycl_backend.hpp"
+#include "ds4_sycl_q10_esimd.hpp"
+#include "ds4_sycl_rt.hpp"
 
 #include <sycl/sycl.hpp>
 #if __has_include(<sycl/ext/intel/experimental/grf_size_properties.hpp>)
@@ -621,6 +623,13 @@ bool SyclBackend::gemv_q8(int qtype, const uint8_t* d_w, const int8_t* d_xq, con
     const uint32_t sgs = static_cast<uint32_t>((qtype == mv::kQtQ1_0) ? impl_->tuning.q10_sgs_per_wg
                                                                       : impl_->tuning.gemv_sgs_per_wg);
     auto t0 = std::chrono::steady_clock::now();
+    if (qtype == mv::kQtQ1_0 &&
+        sycl_q10::q10_mv_esimd(impl_->q, sycl_rt::current_device(), d_w, rb, d_xq, d_xd,
+                               d_y, N, nullptr, 1.0f, static_cast<int>(N), static_cast<int>(K), static_cast<int>(T))) {
+        impl_->q.wait();
+        if (elapsed_ms) *elapsed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        return true;
+    }
     switch (qtype) {
         case mv::kQtQ1_0:    launch_gemv_sycl<mv::kQtQ1_0>(impl_->q, sgs, d_w, d_xq, d_xd, d_y, impl_->d_iq, N, K, T, rb); break;
         case mv::kQtMXFP4:   launch_gemv_sycl<mv::kQtMXFP4>(impl_->q, sgs, d_w, d_xq, d_xd, d_y, impl_->d_iq, N, K, T, rb); break;
@@ -649,6 +658,13 @@ bool SyclBackend::moe_gate_up_q8(int qtype, const uint8_t* d_w1, const uint8_t* 
     const uint32_t sgs = static_cast<uint32_t>((qtype == mv::kQtQ1_0) ? impl_->tuning.q10_sgs_per_wg
                                                                       : impl_->tuning.gemv_sgs_per_wg);
     auto t0 = std::chrono::steady_clock::now();
+    if (qtype == mv::kQtQ1_0 &&
+        sycl_q10::q10_single_gu_esimd(impl_->q, sycl_rt::current_device(), d_w1, d_w3, rb, d_xq, d_xd, d_hid,
+                                      static_cast<int>(FF), static_cast<int>(D), static_cast<int>(T), limit)) {
+        impl_->q.wait();
+        if (elapsed_ms) *elapsed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        return true;
+    }
     switch (qtype) {
         case mv::kQtQ1_0:    launch_gate_up_sycl<mv::kQtQ1_0>(impl_->q, sgs, d_w1, d_w3, d_xq, d_xd, d_hid, impl_->d_iq, FF, D, T, rb, limit); break;
         case mv::kQtMXFP4:   launch_gate_up_sycl<mv::kQtMXFP4>(impl_->q, sgs, d_w1, d_w3, d_xq, d_xd, d_hid, impl_->d_iq, FF, D, T, rb, limit); break;

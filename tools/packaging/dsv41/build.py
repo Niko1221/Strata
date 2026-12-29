@@ -395,8 +395,17 @@ def version_line(stage: Path, plan: Plan) -> str:
 
 
 def execute(plan: Plan, args) -> int:
-    check_toolkit(plan, args)
     plat, backend = plan["platform"], plan["backend"]
+    if backend == "sycl" and not plat.startswith("windows"):
+        oneapi = Path(args.oneapi or "/opt/intel/oneapi")
+        if not shutil.which("icpx"):
+            got = subprocess.run(["bash", "-c", f'. "{oneapi}/setvars.sh" >/dev/null 2>&1 && env'], capture_output=True, text=True)
+            if got.returncode != 0:
+                raise SystemExit(f"build.py: {oneapi}/setvars.sh not found or failed")
+            os.environ.update(dict(line.split("=", 1) for line in got.stdout.splitlines() if "=" in line))
+        if not shutil.which("patchelf"):
+            raise SystemExit("build.py: patchelf is not on PATH (a SYCL package gets RUNPATH $ORIGIN on every ELF file)")
+    check_toolkit(plan, args)
     vcvars = args.vcvars or None
     if plat.startswith("windows") and backend == "sycl":
         setvars = Path(args.oneapi) / "setvars.bat"
@@ -455,6 +464,10 @@ def execute(plan: Plan, args) -> int:
             if backend == "sycl":
                 cmd += ["--also", "libur_adapter_level_zero*.so*", "--also", "libur_adapter_opencl*.so*", "--bundle-system", "libz.so.1"]
             sh(cmd)
+            if backend == "sycl":
+                for f in [stage / plan["program"], *stage.glob("*.so"), *stage.glob("*.so.*")]:
+                    if f.is_file() and not f.is_symlink():
+                        sh(["patchelf", "--set-rpath", "$ORIGIN", str(f)])
         elif plat.startswith("windows") and backend == "sycl":
             sbin = Path(args.oneapi) / "compiler" / "latest" / "bin"
             for pattern in ("ur_*.dll", "umf*.dll"):

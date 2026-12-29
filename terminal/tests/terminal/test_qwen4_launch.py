@@ -359,6 +359,75 @@ class LoopAdapterSetup(unittest.TestCase):
             with mock.patch.object(F, "find_file", return_value=None):
                 self.assertTrue(R.qwen4_loop_adapter_missing(pack, ask))       # adapter missing: setup fetches it
 
+    @mock.patch.dict(F.LOOP_READY, ALL_READY)
+    def test_installed_plan_counts_the_missing_loop_adapter(self):
+        # The report on #10047: a saved config without Loop, requesting --loop on. The plan (download_plan) must count the
+        # missing Loop file, and reuse a properly-sized adapter already beside the model (the cache check counts here too).
+        with tempfile.TemporaryDirectory() as td:
+            model = Path(td) / "Qwen4-35B-A3B-Compact.strata"
+            model.write_bytes(b"x")
+            cfg = {"model_name": "qwen4-35b-a3b-compact", "args": ["--native", str(model)], "backend": "cuda"}
+            cfg_path = Path(td) / "run.json"
+            cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+            cat = mock.Mock()
+            cat.data_dir.return_value = td
+            cat.model_folder.return_value = Path(td) / "models" / FAM
+            cat.rows.return_value = []
+            cat.installed_config.return_value = cfg_path
+            cat.tag_of.return_value = "qwen4-35b-a3b/Compact"
+            missing = modelstate.assess(cat, FAM, "Compact", vision="off", data_dir=td, rows=[], mtp="off", loop="on", backend="cuda")
+            self.assertIn("loop", [p.kind for p in missing.parts])            # adapter absent: the plan counts it
+            (Path(td) / F.LOOP_FILE).write_bytes(b"x" * F.size_of(F.LOOP_FILE))  # a properly-sized adapter beside the model
+            cached = modelstate.assess(cat, FAM, "Compact", vision="off", data_dir=td, rows=[], mtp="off", loop="on", backend="cuda")
+            self.assertNotIn("loop", [p.kind for p in cached.parts])           # adapter present: reused, not counted
+
+
+class PictureReader(unittest.TestCase):
+    """#11143: `--vision gpu|cpu` was sent to setup as "yes", and an installed CPU reader counted as "already installed with these choices" for `--vision gpu`."""
+
+    def test_setup_is_told_the_reader_that_was_asked_for(self):
+        for vision, want in (("gpu", "gpu"), ("cpu", "cpu"), ("on", "yes"), ("off", "no")):
+            self.assertEqual(runner_for(FAM, vision=vision).vision_word(), want, vision)
+        for family in ("hy4-flash", "inkling-2-mini"):                                 # their setup is still told "yes"
+            self.assertEqual(runner_for(family, vision="gpu").vision_word(), "yes", family)
+
+    def setup_runs(self, asked, *, gpu, backend=None, build="Balanced"):
+        """Does a launch with `--vision asked` run setup over an installed `build` whose reader is on the GPU (`gpu`) or the CPU?  The word setup gets, or None."""
+        from strata_cli.launch.catalog import Catalog
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            model, ple, mmproj = root / "model.gguf", root / "ple.gguf", root / "mmproj.gguf"
+            for f in (model, ple, mmproj):
+                f.touch()
+            tag = F.model_key(build)
+            cfg = {**BASE, "exe": "component:strata-q4-lite", "model_name": tag, "args": ["--native", str(model), "--ple-gguf", str(ple), "--max-context", "32768", "--kv", "int8", "--vision"],
+                   "vision": {"exe": "strata-vision", "mmproj": str(mmproj), "gpu": gpu}, **({"backend": backend} if backend else {})}
+            path = root / f"strata-{tag}.json"
+            path.write_text(json.dumps(cfg), encoding="utf-8")
+            cat = Catalog(src=Path(__file__).resolve().parents[2], root=root, hardware={"gpus": []})
+            cat.rows = lambda: []
+            r = R.Runner(S.LaunchSettings(family=FAM, model=build, context=32768, vision=asked, mtp="off"), catalog=cat)
+            r.intel_chosen = lambda: False
+            with mock.patch.object(r, "_spawn", side_effect=InterruptedError) as spawn:
+                try:
+                    self.assertEqual(r.ensure_model(), path)
+                except InterruptedError:
+                    return value(spawn.call_args.args[0], "--vision")
+            return None
+
+    def test_asking_for_the_gpu_reader_over_an_installed_cpu_one_runs_setup_once(self):
+        for build in ("Balanced", "UD-Q4_K_XL"):                                       # a .strata tier and a GGUF build
+            with self.subTest(build=build):
+                self.assertEqual(self.setup_runs("gpu", gpu=False, build=build), "gpu")
+                self.assertIsNone(self.setup_runs("gpu", gpu=True, build=build))       # what setup wrote: the next launch starts right away
+                self.assertIsNone(self.setup_runs("on", gpu=False, build=build))
+                self.assertIsNone(self.setup_runs("cpu", gpu=True, build=build))       # derive_config reads on the CPU for this launch
+
+    def test_a_card_whose_setup_may_keep_the_cpu_reader_does_not_run_setup_at_every_launch(self):
+        for backend in ("hip", "sycl"):
+            for build in ("Balanced", "UD-Q4_K_XL"):
+                self.assertIsNone(self.setup_runs("gpu", gpu=False, backend=backend, build=build), (backend, build))
+
 
 class Sidecars(unittest.TestCase):
     """The MTP sidecar and the Loop file are run config keys (serve makes the engine flags at the start), never kept in the arguments; Loop is off unless asked."""

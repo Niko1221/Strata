@@ -43,8 +43,9 @@ test('the names of the app are the names of the Python family module', () => {
   assert.equal(py('DMTP5_FILE'), NEMOCHONK_DMTP5_FILE);
   assert.equal(py('VISION_FILE'), NEMOCHONK_VISION_FILE);
   assert.equal(py('COMPONENT'), 'strata-nemochonk');
-  assert.match(python, /BUILDS = \("Ultra", "Compact"\)/);
-  assert.deepEqual(NEMOCHONK_MODELS, ['Ultra', 'Compact']);
+  assert.match(python, /OFFICIAL_BUILDS = \("Ultra", "Compact"\)/);
+  assert.match(python, /CHIPS_BUILDS = \("CHiPS-Ultra", "CHiPS-Compact"\)/);
+  assert.deepEqual(NEMOCHONK_MODELS, ['Ultra', 'Compact', 'CHiPS-Ultra', 'CHiPS-Compact']);
   assert.match(python, /DEFAULT_CONTEXT = 131_072/);
   assert.equal(NEMOCHONK_DEFAULT_CONTEXT, 131072);
   assert.match(python, /CONTEXTS = \(4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576\)/);

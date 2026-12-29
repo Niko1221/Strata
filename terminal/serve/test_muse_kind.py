@@ -239,6 +239,84 @@ class ServeParityTest(unittest.TestCase):
         finally:
             tempfile.mkstemp = orig_mkstemp
 
+    def test_prompt_cache_spread_stripped_for_saved_glimmer_configs(self):
+        """#10827: strata-glimmer rejects --prompt-cache-spread in --serve mode; strip it from saved configs and omit it on launch."""
+        from strata_cli.launch import runner as R, settings as S
+        from strata_control import tune_knobs
+
+        cfg = {
+            "arch": "muse-glimmer",
+            "args": ["--model", "Muse-Glimmer.gguf", "--ctx", "131072", "--prompt-cache-spread"],
+        }
+        got = K.engine_args(cfg)
+        self.assertNotIn("--prompt-cache-spread", got)
+        self.assertEqual(got, ["--model", "Muse-Glimmer.gguf", "--ctx", "131072"])
+
+        glimmer_base = {
+            "exe": "component:strata-glimmer",
+            "arch": "muse-glimmer",
+            "args": ["--model", "Muse-Glimmer-1.5-30B.gguf", "--ctx", "131072"],
+        }
+        derived = R.derive_config(glimmer_base, S.LaunchSettings(family="glimmer"), bool_flags=tune_knobs.BOOL_FLAGS)
+        self.assertNotIn("--prompt-cache-spread", derived["args"])
+
+        # Non-Glimmer Flash-Next configs still keep the #6469 default.
+        qwen_base = {
+            "exe": "component:strata-engine",
+            "arch": "qwen3.5",
+            "args": ["--native", "qwen.gguf", "--max-context", "32768"],
+        }
+        qwen_derived = R.derive_config(qwen_base, S.LaunchSettings(), bool_flags=tune_knobs.BOOL_FLAGS)
+        self.assertIn("--prompt-cache-spread", qwen_derived["args"])
+
+    def test_encode_path_handles_spaces_and_percent_signs(self):
+        # #11021: glimmer_main.cpp splits GEN/BGEN on whitespace and percent-decodes image=.
+        from serve import glimmer_kind
+        samples = [
+            (r"C:\Users\John Smith\AppData\Local\Temp\strata_muse_img_1.png",
+             r"C:\Users\John%20Smith\AppData\Local\Temp\strata_muse_img_1.png"),
+            ("/tmp/my dir/100%20done.png", "/tmp/my%20dir/100%2520done.png"),
+            ("/tmp/plain.png", "/tmp/plain.png"),
+        ]
+        for raw, expected in samples:
+            self.assertEqual(K.encode_path(raw), expected)
+            self.assertEqual(glimmer_kind.encode_path(raw), expected)
+            self.assertNotIn(" ", K.encode_path(raw))
+
+    def test_write_images_in_space_temp_dir_encodes_cleanly(self):
+        import os
+        import tempfile
+        from urllib.parse import unquote
+        with tempfile.TemporaryDirectory(prefix="strata John Smith ") as td:
+            old_tmp = os.environ.get("TMP")
+            old_temp = os.environ.get("TEMP")
+            old_tmpdir = tempfile.tempdir
+            os.environ["TMP"] = td
+            os.environ["TEMP"] = td
+            tempfile.tempdir = td
+            paths = []
+            try:
+                paths = K.write_images([b"img-bytes"], lambda s: s, None)
+                self.assertEqual(len(paths), 1)
+                self.assertIn("John Smith", paths[0])
+                enc = K.encode_path(paths[0])
+                self.assertNotIn(" ", enc)
+                self.assertEqual(unquote(enc), paths[0])
+            finally:
+                for p in paths:
+                    try:
+                        os.unlink(p)
+                    except OSError:
+                        pass
+                tempfile.tempdir = old_tmpdir
+                if old_tmp is None:
+                    os.environ.pop("TMP", None)
+                else:
+                    os.environ["TMP"] = old_tmp
+                if old_temp is None:
+                    os.environ.pop("TEMP", None)
+                else:
+                    os.environ["TEMP"] = old_temp
 
 if __name__ == "__main__":
     unittest.main()

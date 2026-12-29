@@ -280,6 +280,71 @@ void rows_iq_std_m_avx512(const uint8_t* base, int nsb, int r0, int nrows, const
     }
 }
 
+// IQ1_S AVX-512 (64 weights / iter)
+template <int M>
+void rows_iq1s_m_avx512(const uint8_t* base, int nsb, int r0, int nrows, const Q8KBlk* const* qx, float* const* outs) {
+    const size_t rowb = static_cast<size_t>(nsb) * 50u;
+    const __m512i one8 = _mm512_set1_epi8(1);
+    const __m512i zero = _mm512_setzero_si512();
+    for (int i = 0; i < nrows; ++i) {
+        const uint8_t* rowp = base + static_cast<size_t>(r0 + i) * rowb;
+        __m512 accf[M];
+        float bacc[M];
+        for (int m = 0; m < M; ++m) { accf[m] = _mm512_setzero_ps(); bacc[m] = 0.0f; }
+        for (int s = 0; s < nsb; ++s) {
+            uint8_t any_nz = 0;
+            for (int m = 0; m < M; ++m) any_nz |= qx[m][s].nz64;
+            if (!any_nz) continue;
+            const uint8_t* sb = rowp + static_cast<size_t>(s) * 50u;
+            _mm_prefetch(reinterpret_cast<const char*>(sb + 2048), _MM_HINT_T0);
+            const float dx = h2f_512(iq_u16(sb)) * 0.125f;
+            const uint8_t* qs = sb + 2;
+            const uint8_t* qh = sb + 34;
+            __m512i acci[M];
+            int32_t bias[M];
+            for (int m = 0; m < M; ++m) { acci[m] = zero; bias[m] = 0; }
+            for (int j = 0; j < 4; ++j) {
+                const uint8_t bit = static_cast<uint8_t>(1u << j);
+                if (!(any_nz & bit)) continue;
+                const uint16_t hw0 = iq_u16(qh + (2 * j + 0) * 2);
+                const uint16_t hw1 = iq_u16(qh + (2 * j + 1) * 2);
+                const int s0 = 2 * static_cast<int>((hw0 >> 12) & 7u) + 1;
+                const int s1 = 2 * static_cast<int>((hw1 >> 12) & 7u) + 1;
+                const uint8_t* q = qs + j * 8;
+                const __m512i gv = _mm512_add_epi8(
+                    _mm512_set_epi64(
+                        static_cast<long long>(iqtab::iq1s_grid[q[7] | (((static_cast<uint32_t>(hw1) >> 9) & 7u) << 8)]),
+                        static_cast<long long>(iqtab::iq1s_grid[q[6] | (((static_cast<uint32_t>(hw1) >> 6) & 7u) << 8)]),
+                        static_cast<long long>(iqtab::iq1s_grid[q[5] | (((static_cast<uint32_t>(hw1) >> 3) & 7u) << 8)]),
+                        static_cast<long long>(iqtab::iq1s_grid[q[4] | ((static_cast<uint32_t>(hw1) & 7u) << 8)]),
+                        static_cast<long long>(iqtab::iq1s_grid[q[3] | (((static_cast<uint32_t>(hw0) >> 9) & 7u) << 8)]),
+                        static_cast<long long>(iqtab::iq1s_grid[q[2] | (((static_cast<uint32_t>(hw0) >> 6) & 7u) << 8)]),
+                        static_cast<long long>(iqtab::iq1s_grid[q[1] | (((static_cast<uint32_t>(hw0) >> 3) & 7u) << 8)]),
+                        static_cast<long long>(iqtab::iq1s_grid[q[0] | ((static_cast<uint32_t>(hw0) & 7u) << 8)])),
+                    one8);
+                const __m512i sc = scales4_512(s0 * 8, s0 * 8, s1 * 8, s1 * 8);
+                const int cb0 = s0 * ((hw0 & 0x8000u) ? 9 : 7);
+                const int cb1 = s1 * ((hw1 & 0x8000u) ? 9 : 7);
+                for (int m = 0; m < M; ++m) {
+                    if (!(qx[m][s].nz64 & bit)) continue;
+                    const __m512i xv = _mm512_load_si512(reinterpret_cast<const void*>(qx[m][s].qs + j * 64));
+                    acci[m] = _mm512_add_epi32(acci[m], _mm512_madd_epi16(_mm512_maddubs_epi16(gv, xv), sc));
+                    const int16_t* bs = qx[m][s].bsums8 + j * 8;
+                    bias[m] += cb0 * (bs[0] + bs[1] + bs[2] + bs[3]) +
+                               cb1 * (bs[4] + bs[5] + bs[6] + bs[7]);
+                }
+            }
+            for (int m = 0; m < M; ++m) {
+                if (!qx[m][s].nz64) continue;
+                const float scf = dx * qx[m][s].d;
+                accf[m] = _mm512_fmadd_ps(_mm512_set1_ps(scf), _mm512_cvtepi32_ps(acci[m]), accf[m]);
+                bacc[m] += scf * static_cast<float>(bias[m]);
+            }
+        }
+        for (int m = 0; m < M; ++m) outs[m][i] = _mm512_reduce_add_ps(accf[m]) - bacc[m];
+    }
+}
+
 // IQ1_M AVX-512 (64 weights / iter)
 template <int M>
 void rows_iq1m_m_avx512(const uint8_t* base, int nsb, int r0, int nrows, const Q8KBlk* const* qx, float* const* outs) {
@@ -453,6 +518,7 @@ void rows_q80_m_avx512(const uint8_t* base, int nsb, int r0, int nrows, const Q8
 template <int M>
 void dispatch_iq_m_avx512(int code, const uint8_t* base, int nsb, int r0, int nrows, const Q8KBlk* const* qx, float* const* outs) {
     switch (code) {
+        case DC_IQ1_S:   rows_iq1s_m_avx512<M>(base, nsb, r0, nrows, qx, outs); break;
         case DC_IQ1_M:   rows_iq1m_m_avx512<M>(base, nsb, r0, nrows, qx, outs); break;
         case DC_IQ2_XXS: rows_iq_std_m_avx512<DC_IQ2_XXS, M>(base, nsb, r0, nrows, qx, outs); break;
         case DC_IQ2_XS:  rows_iq_std_m_avx512<DC_IQ2_XS, M>(base, nsb, r0, nrows, qx, outs); break;

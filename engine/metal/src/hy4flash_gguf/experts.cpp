@@ -13,6 +13,9 @@
 #include <functional>
 #include <string>
 #include <vector>
+#ifdef __APPLE__
+#include <sys/mman.h>
+#endif
 
 namespace strata::hy4_flash {
 
@@ -42,15 +45,38 @@ bool env_off(const char* name) {
 
 }  // namespace
 
-ArenaPlan plan_arena(const Model& m, const mtl::Context& cx) {
+void advise_reusable(void* ptr, size_t bytes) {
+#if defined(__APPLE__) && defined(MADV_FREE_REUSABLE)
+    if (ptr == nullptr || bytes < 16384) return;
+    const uintptr_t lo = ((uintptr_t) ptr + 16383u) & ~(uintptr_t) 16383u;
+    const uintptr_t hi = ((uintptr_t) ptr + bytes) & ~(uintptr_t) 16383u;
+    if (hi > lo) ::madvise((void*) lo, (size_t) (hi - lo), MADV_FREE_REUSABLE);
+#else
+    (void) ptr;
+    (void) bytes;
+#endif
+}
+
+ArenaPlan plan_arena(const Model& m, const mtl::Context& cx, double vram_reserve_mib) {
     ArenaPlan p;
     p.phys = metal_engine::sys_phys();
     p.working_set = (double) cx.recommended_working_set();
     const ProcMem pm = metal_engine::proc_mem();
 
+    // #11259: keep WindowServer headroom on <= 64 GB Macs (default 2048 MiB on < 64 GB, 0 on >= 64 GB),
+    // overridable via --vram-reserve-mib or STRATA_METAL_VRAM_RESERVE_MIB.
+    if (vram_reserve_mib < 0.0) {
+        if (const char* e = std::getenv("STRATA_METAL_VRAM_RESERVE_MIB"); e != nullptr && *e != '\0')
+            vram_reserve_mib = std::max(0.0, std::atof(e));
+        else
+            vram_reserve_mib = (p.phys < 60.0 * kGB) ? 2048.0 : 0.0;
+    }
+    p.gpu_reserve = std::max(0.0, vram_reserve_mib) * (1024.0 * 1024.0);
+
     ArenaMem am;
     am.phys = p.phys;
     am.working_set = p.working_set;
+    am.gpu_reserve = p.gpu_reserve;
     am.allocated = (double) cx.allocated();
     am.proc_footprint = pm.footprint;
     am.filecache_min = metal_engine::sys_filecache_min();
@@ -58,15 +84,7 @@ ArenaPlan plan_arena(const Model& m, const mtl::Context& cx) {
     p.base = metal_engine::footprint_base(am);
     p.default_cap = metal_engine::footprint_cap(am);
 
-    // The three hard limits.  The DEFAULT rule is deliberately not one of them: its `leave` is
-    // max(arena_keep, 40% of the RAM, the file-cache floor + 12 GB), and the file-cache part of that does not
-    // apply to this engine - it reads dense, experts and the Engram table with F_NOCACHE / O_DIRECT preads, so
-    // nothing of its own is ever in the file cache.  What is left to macOS here is `arena_keep` (7 GB, or 15% of
-    // the RAM when that is more) plus the n-gram row cache's reserve.
-    p.gpu_room = p.working_set - p.base - kGpuMargin;
-    // What macOS can give NOW, not what the machine has: `phys` ignores every other process, and a run started
-    // beside one that holds 20 GB would plan an arena that cannot exist.  This is the same `ram` term
-    // `arena_budget()` uses, and `arena_shrink` re-checks it just before the arena is committed.
+    p.gpu_room = metal_engine::working_set_cap(am) - p.base - kGpuMargin;
     p.avail = am.available;
     p.ram_room = am.available - metal_engine::arena_keep(am) - metal_engine::arena_ple_reserve(am);
     p.expert_total = 0;
@@ -74,11 +92,17 @@ ArenaPlan plan_arena(const Model& m, const mtl::Context& cx) {
         p.expert_total += (double) m.stream.expert_bytes(o) * (double) m.stream.n_experts();
 
     const double hard = std::min({p.gpu_room, p.ram_room, p.expert_total});
-    p.arena = std::min(hard, kArenaObservedGB * kGB);
+    // On > 72 GB Macs (96/128/192+ GB M-series), let footprint_cap govern so full IQ2_CH/IQ2_AH expert banks stay
+    // resident without swapping; on <= 64 GB Macs keep the observed-safe 28 GB ceiling.
+    const double big_cap =
+        (p.phys > 72.0 * kGB) ? std::max(kArenaObservedGB * kGB, p.default_cap - p.base - metal_engine::arena_ple_reserve(am))
+                              : kArenaObservedGB * kGB;
+    p.arena = std::min(hard, big_cap);
     p.bound = p.arena == p.gpu_room ? "the GPU working set"
               : p.arena == p.ram_room ? "the RAM macOS would be left without"
               : p.arena == p.expert_total ? "the experts themselves (a bigger arena would hold nothing more)"
-                                          : "the largest value observed to pass (experts.h kArenaObservedGB)";
+                                          : (p.phys > 72.0 * kGB ? "the safe footprint cap"
+                                                                 : "the largest value observed to pass (experts.h kArenaObservedGB)");
     if (const double g = env_gb("STRATA_METAL_ARENA_GB", -1); g >= 0) {
         p.arena = g * kGB;
         p.from_env = true;
@@ -154,6 +178,7 @@ std::string make_arena(Model& m, mtl::Context& cx, const ArenaPlan& p, const std
     ArenaMem am;
     am.phys = p.phys;
     am.working_set = p.working_set;
+    am.gpu_reserve = p.gpu_reserve;
     am.allocated = (double) cx.allocated();
     am.proc_footprint = metal_engine::proc_mem().footprint;
     am.filecache_min = metal_engine::sys_filecache_min();
@@ -175,7 +200,7 @@ std::string make_arena(Model& m, mtl::Context& cx, const ArenaPlan& p, const std
                                 minimal ? std::function<uint64_t()>() : recheck,
                                 [&](uint64_t step) {
                                     return metal_engine::arena_grow(am, metal_engine::sys_avail(am.available),
-                                                                    (double) step);
+                                                                    (double) step, (double) m.stream.arena_unfilled());
                                 }))
             break;
         if (m.stream.shrink_to() == 0 || tries == 4) return err;

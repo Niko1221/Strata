@@ -14,10 +14,13 @@
 
 namespace strata::hy4_flash::pgemm {
 
-/// The weight type ids are the GGUF ones: Q8_0 = 8, Q4_K = 12, Q6_K = 14.
+/// The weight type ids are the GGUF ones: Q8_0 = 8, Q3_K = 11, Q4_K = 12, Q6_K = 14, IQ2_XXS = 16, IQ3_XXS = 18.
 constexpr int kTypeQ8_0 = 8;
+constexpr int kTypeQ3_K = 11;
 constexpr int kTypeQ4_K = 12;
 constexpr int kTypeQ6_K = 14;
+constexpr int kTypeIQ2_XXS = 16;
+constexpr int kTypeIQ3_XXS = 18;
 
 /// This build has the prompt-GEMM path.
 bool built();

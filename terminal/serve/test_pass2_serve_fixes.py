@@ -142,7 +142,7 @@ class TestHy4AndInklingEffortAndWebUI6680(unittest.TestCase):
         self.assertIn('data-v="max"', html)
 
         src = (WEB / "app.js").read_text(encoding="utf-8")
-        start = src.index("let health =")
+        start = src.index("const unknownModel =")
         end = src.index("// the texts that depend", start)
         helper_js = src[start:end]
         shared_start = src.index("function sharedDefaults")

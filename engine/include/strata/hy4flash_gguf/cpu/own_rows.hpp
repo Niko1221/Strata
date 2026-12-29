@@ -32,7 +32,7 @@
 namespace strata::hy4_flash::cpu::own_rows {
 
 /// GGUF type ids of the weight formats the Hy4 experts use.
-inline constexpr int kTypeQ8_0 = 8, kTypeQ4_K = 12, kTypeQ6_K = 14;
+inline constexpr int kTypeQ8_0 = 8, kTypeQ3_K = 11, kTypeQ4_K = 12, kTypeQ6_K = 14, kTypeIQ2_XXS = 16, kTypeIQ3_XXS = 18;
 /// Tokens (activation rows) one kernel call shares a weight row between; more are handled in chunks of this many.
 inline constexpr int kMaxTokens = 8;
 
@@ -42,11 +42,11 @@ int block_elems(int type);
 std::size_t block_bytes(int type);
 std::size_t row_bytes(int type, std::int64_t k);
 
-enum class Tier { Scalar = 0, Avx2 = 1, Vnni = 2 };
+enum class Tier { Scalar = 0, Avx2 = 1, Vnni = 2, Neon = 3 };
 
 /// out[t][r] = (weight row r) . (activation row act[t]) for r in [r0, r1), t in [0, nt).  `w` is the first row of the
-/// matrix, row r starts at w + r * row_bytes.  `k` is a multiple of 256 (Q4_K, Q6_K) or 32 (Q8_0).  `act[t]` points at
-/// k/32 ActBlocks.  Any `nt` >= 1.
+/// matrix, row r starts at w + r * row_bytes.  `k` is a multiple of 256 (Q3_K, Q4_K, Q6_K, IQ2_XXS, IQ3_XXS) or 32 (Q8_0).
+/// `act[t]` points at k/32 ActBlocks.  Any `nt` >= 1.
 using DotRowsFn = void (*)(const std::uint8_t* w, std::size_t row_bytes, std::int64_t k, const void* const* act, int nt,
                            int r0, int r1, float* const* out);
 /// Rule E: k floats (a multiple of 32) -> k/32 ActBlocks at `out`.
@@ -56,25 +56,37 @@ struct Kernels {
     Tier tier;
     const char* name;
     QuantFn quant;
-    DotRowsFn q4k, q6k, q8_0;
-    DotRowsFn for_type(int type) const { return type == kTypeQ4_K ? q4k : type == kTypeQ6_K ? q6k : q8_0; }
+    DotRowsFn q4k, q6k, q8_0, q3k, iq2_xxs, iq3_xxs;
+    DotRowsFn for_type(int type) const {
+        switch (type) {
+            case kTypeQ3_K: return q3k;
+            case kTypeQ4_K: return q4k;
+            case kTypeQ6_K: return q6k;
+            case kTypeIQ2_XXS: return iq2_xxs;
+            case kTypeIQ3_XXS: return iq3_xxs;
+            default: return q8_0;
+        }
+    }
 };
 
 /// Whether this CPU (and OS) can run the tier and this build contains it.
 bool available(Tier tier);
 /// The exact tier; throws std::runtime_error when it is not available.
 const Kernels& kernels(Tier tier);
-/// The fastest available tier, or the one STRATA_HY4_FLASH_CPU_TIER names (scalar | avx2 | vnni) when it is available.
+/// The fastest available tier, or the one STRATA_HY4_FLASH_CPU_TIER names (scalar | avx2 | vnni | neon) when available.
 const Kernels& best();
 
 /// binary16 -> binary32, exact (subnormals included).
 float half_to_float(std::uint16_t h);
 
-// Tier entry points (own_rows.cpp, own_rows_avx2.cpp, own_rows_vnni.cpp); tests may call them directly.
+// Tier entry points (own_rows.cpp, own_rows_avx2.cpp, own_rows_vnni.cpp, own_rows_neon.cpp); tests may call them directly.
 const Kernels& scalar_kernels();
 #if defined(STRATA_OWN_ROWS_X86)   // set by cmake/hy4_flash_gguf.cmake for x86-64 builds
 const Kernels& avx2_kernels();
 const Kernels& vnni_kernels();
+#endif
+#if defined(STRATA_OWN_ROWS_ARM64)   // set by cmake/hy4_flash_gguf.cmake for aarch64 builds (e.g. DGX Spark GB10)
+const Kernels& neon_kernels();
 #endif
 
 }  // namespace strata::hy4_flash::cpu::own_rows
