@@ -37,11 +37,11 @@ test('the English line of a turn is the sentence the host wrote', async () => {
 test('the line is said in the language of the moment and holds no word of the host\'s English in any language', async () => {
   for (const l of LANGS) {
     await setTranslationLanguage(l);
-    for (const line of ['Read a file', 'Ran a command, edited a file', 'Ran 2 commands, read 3 files, edited a file', 'Searched a search, looked up 2 web pages', 'Used 2 tools']) {
+    for (const line of ['Read a file', 'Ran a command, edited a file', 'Ran 2 commands, read 3 files, edited a file', 'Searched a search, looked up 2 web pages', 'Used 2 tools', 'Read a file, 1 failed', '3 failed']) {
       const said = groupSentence(line);
       assert.notEqual(said, line, `${l}: "${line}" is still English`);
       assert.ok(!/\{\d+\}/.test(said), `${l}: raw slot in ${said}`);
-      assert.ok(!/\b(Ran|Read|Edited|Searched|Looked up|Started|Used)\b/.test(said), `${l}: English verb left in ${said}`);
+      assert.ok(!/\b(Ran|Read|Edited|Searched|Looked up|Started|Used|failed)\b/.test(said), `${l}: English verb left in ${said}`);
     }
   }
 });

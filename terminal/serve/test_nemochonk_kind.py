@@ -148,9 +148,32 @@ class KindTest(unittest.TestCase):
         from serve.server import StrataEngine
         # a greedy request (no temperature key) carries it, a sampled one does not; no other engine is ever sent it
         self.assertEqual(StrataEngine.sampling_keys({"min_p": 0.005, "strata_predict": [5, 6, 7]}, nemochonk=True), " min_p=0.005 predict=5,6,7")
-        self.assertEqual(StrataEngine.sampling_keys({"temperature": 1.0, "min_p": 0.005, "strata_predict": [5, 6, 7]}, nemochonk=True), " temperature=1.0 min_p=0.005")
+        self.assertEqual(StrataEngine.sampling_keys({"temperature": 1.0, "min_p": 0.005, "seed": 77, "strata_predict": [5, 6, 7]}, nemochonk=True), " temperature=1.0 min_p=0.005 seed=77")
+        sampled_keys = StrataEngine.sampling_keys({"temperature": 1.0, "min_p": 0.005, "strata_predict": [5, 6, 7]}, nemochonk=True)
+        self.assertNotIn("predict=", sampled_keys)
+        self.assertIn(" seed=", sampled_keys)
         self.assertNotIn("predict", StrataEngine.sampling_keys({"strata_predict": [5, "x"]}, nemochonk=True))
         self.assertNotIn("predict", StrataEngine.sampling_keys({"strata_predict": [5]}, ling32=True))
+
+    def test_sampled_nemochonk_gets_fresh_random_seed_when_omitted(self):
+        from serve.server import StrataEngine
+        # Greedy requests (temperature omitted or 0) stay untouched (no random seed added).
+        self.assertNotIn("seed=", StrataEngine.sampling_keys({}, nemochonk=True))
+        self.assertNotIn("seed=", StrataEngine.sampling_keys({"temperature": 0}, nemochonk=True))
+        self.assertNotIn("seed=", StrataEngine.sampling_keys({"temperature": 0.0}, nemochonk=True))
+        # Explicit positive seed is preserved verbatim (both greedy and sampled).
+        self.assertEqual(StrataEngine.sampling_keys({"temperature": 0.8, "seed": 12345}, nemochonk=True), " temperature=0.8 seed=12345")
+        self.assertEqual(StrataEngine.sampling_keys({"temperature": 0, "seed": 12345}, nemochonk=True), " seed=12345")
+        # Sampled requests with omitted, 0, or -1 seed receive a fresh positive 31-bit random seed.
+        seen = set()
+        for req in ({"temperature": 1.0}, {"temperature": 0.7, "seed": None}, {"temperature": 1.0, "seed": 0}, {"temperature": 1.0, "seed": -1}):
+            toks = dict(tok.split("=", 1) for tok in StrataEngine.sampling_keys(req, nemochonk=True).split())
+            self.assertIn("seed", toks)
+            sv = int(toks["seed"])
+            self.assertGreaterEqual(sv, 1)
+            self.assertLess(sv, 0x7fffffff)
+            seen.add(sv)
+        self.assertGreaterEqual(len(seen), 3)
 
     def test_done_line_with_stopped_is_a_cancel(self):
         from serve import server
@@ -313,11 +336,41 @@ class DraftingDefaultNote(unittest.TestCase):
         got_ua, _ = self.args(ua_cfg, self.RTX5090, 31.4)
         self.assertEqual(got_ua[got_ua.index("--vision") + 1], "C:/m/V.strata")
         self.assertEqual(got_ua[got_ua.index("--vision-mode") + 1], "gpu")
-        # Metal strips --vision / --vision-mode without crashing
-        metal_cfg = {"args": [*self.PACK_ARGS, "--vision", "C:/m/V.strata", "--vision-mode", "gpu"], "backend": "metal", "nemochonk_vision": "C:/m/V.strata"}
+        # Metal strips --vision / --vision-mode without crashing, and forwards kv_resident & kv_grow to nc_engine.mm
+        metal_cfg = {"args": [*self.PACK_ARGS, "--vision", "C:/m/V.strata", "--vision-mode", "gpu"], "backend": "metal", "nemochonk_vision": "C:/m/V.strata",
+                     "kv_resident": 0, "kv_grow": False}
         got_m = K.engine_args(metal_cfg, announce=False)
         self.assertNotIn("--vision", got_m)
         self.assertNotIn("--vision-mode", got_m)
+        self.assertEqual(got_m[got_m.index("--kv-resident") + 1], "0")
+        self.assertIn("--no-kv-grow", got_m)
+        got_m2 = K.engine_args({"args": list(self.PACK_ARGS), "backend": "metal", "kv_resident": 16384, "kv_grow": True}, announce=False)
+        self.assertEqual(got_m2[got_m2.index("--kv-resident") + 1], "16384")
+        self.assertIn("--kv-grow", got_m2)
+
+    def test_nemochonk_template_preserve_reasoning_cap_uses_self_template(self):
+        """#105 P2-1: frontend.py:298 must call self.template.render (not self.tpl.render) so caps detects preserve_thinking."""
+        import tempfile
+        from pathlib import Path
+        from serve import frontend
+        tpl_src = (
+            "[MODEL_SETTINGS]{{ reasoning_effort | default('high') }}[/MODEL_SETTINGS]"
+            "{% if tools %}[AVAILABLE_TOOLS]{{ tools }}[/AVAILABLE_TOOLS]{% endif %}"
+            "{% for m in messages %}"
+            "{% if m.role == 'assistant' %}"
+            "{% if m.reasoning_content and (preserve_thinking is not defined or preserve_thinking) %}[THINK]{{ m.reasoning_content }}[/THINK]{% endif %}"
+            "{% if m.tool_calls %}{% for tc in m.tool_calls %}[TOOL_CALLS]{{ tc.function.name }}[ARGS]{{ tc.function.arguments | tojson }}{% endfor %}{% endif %}"
+            "{{ m.content }}"
+            "{% elif m.role == 'tool' %}[TOOL_RESULTS]{{ m.content }}[/TOOL_RESULTS]"
+            "{% else %}[INST]{{ m.content }}[/INST]{% endif %}"
+            "{% endfor %}"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "nemo.jinja"
+            p.write_text(tpl_src, encoding="utf-8")
+            ct = frontend.ChatTemplate(p)
+            self.assertTrue(ct._is_nemochonk)
+            self.assertTrue(ct.caps["supports_preserve_reasoning"])
 
     def test_layer_split_of_is_always_false_for_nemochonk(self):
         from serve.server_parts.engines import layer_split_of

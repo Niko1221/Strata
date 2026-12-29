@@ -154,6 +154,19 @@ class FamilyFetch(FetchCase):
             self.assertEqual(self.run_cli("verify", "--repo", repo.replace("master", "main"))[0], 0)
             self.assertEqual(self.run_cli("verify", "--repo", repo)[0], M.BAD)
 
+    def test_verify_without_family_reads_inventory_repo_for_qwen4(self):
+        # #8821: `mtp_fetch.py verify --out DIR` without --family/--repo inspects mtp-inventory.json's repo URL.
+        with mock.patch.object(M, "SHA256_QWEN4", HASHES), \
+                mock.patch.object(M, "SHA256", {"mtp.a": hashlib.sha256(B).hexdigest()}):
+            self.run_cli("fetch", "--family", "qwen4")
+            self.assertEqual(self.run_cli("verify")[0], 0)
+            p = self.out / "tensors" / "mtp.a.bin"
+            data = bytearray(p.read_bytes())
+            data[0] ^= 0xFF
+            p.write_bytes(bytes(data))
+            (self.out / "tensors" / "verified.json").unlink(missing_ok=True)
+            self.assertEqual(self.run_cli("verify")[0], M.BAD)
+
 
 class FallbackFetch(FetchCase):
     def run_fetch(self, *args):

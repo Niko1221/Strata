@@ -99,6 +99,7 @@ public:
             host[i].gu_code = e.gu_code;
             host[i].dn_code = e.dn_code;
             host[i].pad = e.tier != 0;
+            host[i].up_code = e.up_code;
         }
         ExpertDev* experts = nullptr;
         __half* z = nullptr;

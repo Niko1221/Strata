@@ -248,7 +248,7 @@ class VisionCacheLifetime(unittest.TestCase):
                 if case == "encode":
                     pipe.fail_at = 66
                 elif case == "markers":
-                    stack.enter_context(mock.patch.object(svc, "encode_prompt", return_value=[42]))
+                    stack.enter_context(mock.patch.object(svc, "_encode_prompt", return_value=([42], False)))
                 elif case == "starting":
                     svc.engine.max_context, svc.engine.starting = 0, True
                     error = server.EngineStarting

@@ -7,6 +7,7 @@ import { tr } from './i18n';
  * show something that stopped being true.
  */
 export interface StatusFrame {
+  requestId?: string;
   seq: number;
   phase: string;
   code: string;
@@ -26,27 +27,38 @@ const emit = () => listeners.forEach(fn => fn());
 export function applyStatusFrame(sessionId: string, raw: Record<string, unknown>, now = Date.now()): boolean {
   const seq = Number(raw.seq);
   const phase = String(raw.phase ?? '');
-  const current = frames.get(sessionId);
+  const requestId = typeof raw.requestId === 'string' ? raw.requestId : undefined;
+  const current = statusOf(sessionId, requestId);
+  const local = raw.type !== 'status' && raw.inferred === true;
   if (Number.isFinite(seq) && current && seq < current.seq) return false;
   if (phase === 'idle' || !phase) { const had = frames.delete(sessionId); if (had) emit(); return had; }
   frames.set(sessionId, {
-    seq: Number.isFinite(seq) ? seq : (current?.seq ?? 0) + 1,
+    requestId,
+    seq: Number.isFinite(seq) ? seq : (current?.seq ?? 0) + (local ? 0 : 1),
     phase, code: String(raw.code ?? phase), text: String(raw.text ?? ''),
     args: raw.args && typeof raw.args === 'object' ? raw.args as Record<string, unknown> : undefined,
     tokens: typeof raw.tokens === 'number' ? raw.tokens : undefined,
-    elapsedMs: Number(raw.elapsedMs) || 0, receivedAt: now,
+    elapsedMs: Number(raw.elapsedMs) || 0,
+    receivedAt: current && phase === current.phase && current.code === (raw.code ?? phase) &&
+      current.args?.target === (raw.args as StatusFrame['args'])?.target && current.tokens === raw.tokens &&
+      current.args?.bytes === (raw.args as StatusFrame['args'])?.bytes ? current.receivedAt : now,
   });
   emit();
   return true;
 }
 
-export function clearStatus(sessionId: string) { if (frames.delete(sessionId)) emit(); }
-export const statusOf = (sessionId: string | null | undefined): StatusFrame | null => (sessionId ? frames.get(sessionId) ?? null : null);
+export function clearStatus(sessionId: string, requestId?: string) {
+  if (statusOf(sessionId, requestId) && frames.delete(sessionId)) emit();
+}
+export function statusOf(sessionId: string | null | undefined, requestId?: string): StatusFrame | null {
+  const frame = sessionId ? frames.get(sessionId) : undefined;
+  return frame && (!requestId || requestId === frame.requestId) ? frame : null;
+}
 
-export function useLiveStatus(sessionId: string | null | undefined): StatusFrame | null {
+export function useLiveStatus(sessionId: string | null | undefined, requestId?: string): StatusFrame | null {
   return useSyncExternalStore(
     fn => { listeners.add(fn); return () => { listeners.delete(fn); }; },
-    () => statusOf(sessionId),
+    () => statusOf(sessionId, requestId),
     () => null,
   );
 }

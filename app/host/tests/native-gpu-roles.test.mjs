@@ -1,4 +1,4 @@
-/** GPU roles in the host: a load writes the roles and the legacy mirror (Main last), a file that names roles keeps them, every card Off is allowed. */
+/** GPU roles in the host: a load writes the roles and the legacy mirror (Main last), a file that names roles keeps them, a usable GPU is required. */
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
@@ -29,17 +29,70 @@ test('roles chosen in the screen: Helpers first, Main LAST, Off left out, and "g
   } finally { await f.cleanup(); }
 });
 
-test('every card Off is allowed: no card in the list, "gpu_none" says it was meant', async () => {
+test('an all-off selection is refused before launch', async () => {
   const f = nativeFixture();
   try {
     await f.control.refresh(true);
     const done = await load(f, { gpuRoles: { 0: 'off', 1: 'off' } });
-    assert.equal(done.state, 'done', done.error);
-    const cfg = written(f, done);
-    assert.deepEqual(cfg.gpu, []);
-    assert.equal(cfg.gpu_none, true);
+    assert.equal(done.state, 'error');
+    assert.match(done.error, /one Main/);
+    assert.equal(f.control.state().instances.length, 0);
   } finally { await f.cleanup(); }
 });
+
+test('a usable Strix Point iGPU starts a model even with zero dedicated VRAM', async () => {
+  const f = nativeFixture();
+  try {
+    f.setHardware({ ram_gb: 96, engine_vendor: 'amd', gpus: [{
+      index: 0, name: 'AMD Radeon 890M', vendor: 'amd', arch: 'gfx1150',
+      usable: true, integrated: true, uma: true, dedicated_gb: 0, vram_gb: 0,
+    }] });
+    await f.control.refresh(true);
+    const result = await load(f, { gpuRoles: { 0: 'main' } });
+    assert.equal(result.state, 'done', result.error);
+    assert.equal(written(f, result).gpu, 0);
+    assert.deepEqual(f.control.resolveInstance(result.result.instanceId).gpus, [0]);
+  } finally { await f.cleanup(); }
+});
+
+const gpu0 = { index: 0, name: 'NVIDIA RTX 4090', bus: '0000:01:00.0', vram_gb: 24, usable: true };
+const gpu1 = { index: 1, name: 'NVIDIA RTX 3090', vram_gb: 24, usable: true };
+const blocked = [
+  { reason: 'no GPU', gpus: [] },
+  { reason: 'legacy all-off selection', saved: { gpu: [] } },
+  { reason: 'empty legacy GPU field', saved: { gpu: '1,' } },
+  { reason: 'CPU placeholder', gpus: [{ index: 0, vendor: 'cpu', name: 'CPU', usable: true }] },
+  { reason: 'unknown GPU', args: { gpuRoles: { 4: 'main' } } },
+  { reason: 'disabled helper', gpus: [gpu0, { ...gpu1, usable: false }], args: { gpuRoles: { 0: 'main', 1: 'helper' } } },
+  { reason: 'replaced GPU', saved: { gpu_cards: { 0: 'RTX 3090|0000:01:00.0' } } },
+  { reason: 'GPU on a different bus', saved: { gpu_cards: { 0: 'RTX 4090|0000:02:00.0' } } },
+  { reason: 'wrong number of split points', args: { gpus: [0, 1], layerSplit: '12,24' } },
+  { reason: 'tuning with a stale GPU', saved: { gpu_cards: { 0: 'RTX 3090' } }, tune: true },
+];
+for (const { reason, gpus = [gpu0, gpu1], args, saved, tune } of blocked) {
+  test(`${reason} leaves the running engine and target config untouched`, async () => {
+    const f = nativeFixture();
+    try {
+      await f.control.refresh(true);
+      const current = await load(f, { model: 'iq3_s' });
+      assert.equal(current.state, 'done', current.error);
+      const launches = () => f.calls.filter(c => c.args[0]?.endsWith('server.py')).length;
+      assert.equal(launches(), 1);
+      f.setHardware({ ram_gb: 128, gpus });
+      const path = join(f.repo, 'strata-iq2_xs.json');
+      if (saved) writeFileSync(path, JSON.stringify({ ...JSON.parse(readFileSync(path, 'utf8')), ...saved }));
+      const before = readFileSync(path, 'utf8');
+      const job = tune ? f.control.operation('tune', { model: 'iq2_xs', profile: 'performance', calibrate: false })
+        : f.control.operation('load', { model: 'iq2_xs', ...args });
+      const result = await finishJob(f.control, job.id);
+      assert.equal(result.state, 'error');
+      assert.match(result.error, /graphics card|GPU|layer split/i);
+      assert.equal(launches(), 1);
+      assert.deepEqual(f.control.state().instances.map(i => i.id), [current.result.instanceId]);
+      assert.equal(readFileSync(path, 'utf8'), before);
+    } finally { await f.cleanup(); }
+  });
+}
 
 test('a settings file that names roles keeps them when the screen only suggests cards; a plain card list replaces them', async () => {
   const f = nativeFixture();
@@ -81,7 +134,7 @@ test('"Tune this model" keeps a two-card role map exactly as the person set it, 
     await f.control.refresh(true);
     const path = join(f.repo, 'strata-iq2_xs.json');
     const config = JSON.parse(readFileSync(path, 'utf8'));
-    Object.assign(config, { gpu: [0, 1], gpu_order: 'as_given', gpu_roles: { 0: 'helper', 1: 'main' }, gpu_cards: { 0: 'GTX 1080', 1: 'GTX 1080' } });
+    Object.assign(config, { gpu: [0, 1], gpu_order: 'as_given', gpu_roles: { 0: 'helper', 1: 'main' }, gpu_cards: { 0: 'RTX 4090', 1: 'RTX 3090' } });
     writeFileSync(path, JSON.stringify(config));
     await f.control.refresh(true);
     const tuned = await finishJob(f.control, f.control.operation('tune', { model: 'iq2_xs', profile: 'performance', calibrate: false }).id);

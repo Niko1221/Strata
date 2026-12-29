@@ -132,6 +132,36 @@ class Parallel(unittest.TestCase):
             self.assertEqual(Path(got).stat().st_size, len(data))
         self.assertLess(peak, len(data) // 3, f"peak {peak:,} bytes for a {len(data):,} byte file")
 
+    def test_resume_fills_interior_gap_even_when_last_chunk_reached_eof(self):
+        """#11170: if an interrupted parallel download already wrote the final chunk (size == final) while an earlier
+        chunk is missing in .chunks, resume must fetch the missing chunk instead of hashing the gapped file."""
+        self.partial.parent.mkdir(parents=True, exist_ok=True)
+        # Write full-length file with chunk #1 zeroed out (simulating last chunk done, chunk #1 missing)
+        corrupted = bytearray(base.DATA)
+        gap_start, gap_end = base.CHUNK, min(2 * base.CHUNK, len(base.DATA))
+        corrupted[gap_start:gap_end] = b"\x00" * (gap_end - gap_start)
+        self.partial.write_bytes(bytes(corrupted))
+        n_chunks = (len(base.DATA) + base.CHUNK - 1) // base.CHUNK
+        done_chunks = {i for i in range(n_chunks) if i != 1}
+        setup._save_pieces(self.partial, len(base.DATA), done_chunks)
+        with base.Server() as srv:
+            got = self.go(srv)
+            self.assertEqual(Path(got).read_bytes(), base.DATA)
+            self.assertEqual(base.asked(srv), [1], "only the missing interior chunk is fetched")
+        self.assertEqual(self.siblings(), ["package.part"])
+
+    def test_single_connection_resume_restarts_gapped_parallel_partial(self):
+        """#11170: if STRATA_DL_CONNECTIONS=1 is set after a gapped parallel download, restart cleanly from byte 0."""
+        self.partial.parent.mkdir(parents=True, exist_ok=True)
+        corrupted = bytearray(base.DATA)
+        corrupted[base.CHUNK:2 * base.CHUNK] = b"\x00" * base.CHUNK
+        self.partial.write_bytes(bytes(corrupted))
+        setup._save_pieces(self.partial, len(base.DATA), {0})
+        with base.Server() as srv, mock.patch.dict(os.environ, {"STRATA_DL_CONNECTIONS": "1"}):
+            got = self.go(srv)
+            self.assertEqual(Path(got).read_bytes(), base.DATA)
+        self.assertEqual(self.siblings(), ["package.part"])
+
 
 if __name__ == "__main__":
     unittest.main()
