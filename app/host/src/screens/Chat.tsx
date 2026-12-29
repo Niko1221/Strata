@@ -74,6 +74,7 @@ import { Btn, Dialog, Icon, IconBtn, ErrorNotice, type IconName } from '../compo
 import { composerCap, scrollBehavior } from '../lib/responsive';
 import { relTime, cx, duration, tokens, tps } from '../lib/format';
 import { chosenRemote, hasModelToChat, modelBlocksSend, remoteReadiness, showNoModelHint } from '../lib/composer-model';
+import { restoreChatComposerFocus } from '../lib/composer-focus';
 import { addQuote, branchFrom, branchLimit, changeTrash, clearQuotes, clearUnavailableSelection, continueLast, createSubagentExample, ensureSessionLoaded, flushSessions, forgetWaitingInput, getState, go, markRead, newSession, parkMessage, parkedHere, plainError, pushToast, refreshModelProviders, rememberReceipt, removeQuote, resumeNewDraft, retryChatHistory, retryLast, reviewChat, rewindTo, selectSession, sendMessage, setPreviewPanelClosed, setPreviewTabClosed, setSettingsSection, steerMessage, stopStreaming, stopTimeSkip, takeParked, useStore } from '../lib/store';
 import { CopyBtn } from '../components/CopyBtn';
 import { FOLLOW_SLACK, KEYS_UP, PILL_DISTANCE, distanceFromBottom, followAfterScroll, wheelLeavesBottom } from '../lib/follow-scroll';
@@ -657,12 +658,38 @@ export function ChatScreen() {
     useEffect(() => {
         if (!blank || modelSheet || opening || !connected || document.hidden) return;
         const frame = requestAnimationFrame(() => {
-            if (document.activeElement !== document.body || document.hidden || !textarea.current || getState().navOpen || getState().paletteOpen) return;
+            const activeEl = document.activeElement;
+            const onBodyOrNewChat = !activeEl || activeEl === document.body || !!activeEl.closest?.('.nav-new');
+            if (!onBodyOrNewChat || document.hidden || !textarea.current || getState().navOpen || getState().paletteOpen || getState().shortcutsOpen) return;
             if (readyForChat) textarea.current.focus({ preventScroll: true });
             else textarea.current.closest('.composerwrap')?.querySelector<HTMLElement>('#chat-invitation')?.focus({ preventScroll: true });
         });
         return () => cancelAnimationFrame(frame);
     }, [blank, modelSheet, opening, connected, readyForChat, session?.id]);
+    // Restore focus to the chat composer when the window regains focus (e.g., Alt+Tab on Windows WebView2)
+    // so typing Space never lands on the sidebar "New chat" button (#12255).
+    useEffect(() => {
+        if (modelSheet || opening) return;
+        let frame = 0;
+        const scheduleRestore = () => {
+            if (document.hidden || getState().navOpen || getState().paletteOpen || getState().shortcutsOpen) return;
+            cancelAnimationFrame(frame);
+            frame = requestAnimationFrame(() => {
+                if (document.hidden || getState().navOpen || getState().paletteOpen || getState().shortcutsOpen) return;
+                restoreChatComposerFocus(document);
+            });
+        };
+        const onVisibility = () => { if (!document.hidden) scheduleRestore(); };
+        window.addEventListener('focus', scheduleRestore);
+        window.addEventListener('strata:window-focus', scheduleRestore);
+        document.addEventListener('visibilitychange', onVisibility);
+        return () => {
+            cancelAnimationFrame(frame);
+            window.removeEventListener('focus', scheduleRestore);
+            window.removeEventListener('strata:window-focus', scheduleRestore);
+            document.removeEventListener('visibilitychange', onVisibility);
+        };
+    }, [modelSheet, opening]);
     const stillAnswering = () => pushToast('info', tr('The assistant is still answering'), tr('Send your message when it has finished.'));
     const submit = useCallback((rawDraft: string, actions: ComposerHandle, attachments?: ComposerAttachment[], accepted?: () => void): unknown => {
         // A question waits above the composer: the keyboard goes there.
