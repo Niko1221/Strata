@@ -5683,11 +5683,19 @@ struct DenseResidency::Open {
 
 /// What a pass needs that is neither a weight nor the file: its device scratch and its expert fetcher.
 /// Held across calls for the same reason as everything else here - allocating it per token was the cost.
+struct alignas(64) EngramMailbox {
+    volatile uint32_t expected = 0, error = 0, ready[EngramRows::kMaxPrioritySlots] = {};
+};
 struct DenseResidency::Work {
     bool async_primed=false;
     bool single_phase=false;
     std::vector<Buf> async_engram_rows,async_engram_valid;
-    std::vector<std::size_t> async_engram_rows_cap,async_engram_valid_cap;
+    std::vector<std::size_t> async_engram_rows_cap,async_engram_valid_cap,async_engram_h_rows_cap,async_engram_h_valid_cap;
+    std::vector<float*> async_engram_h_rows,async_engram_h_valid,async_engram_d_rows_mapped,async_engram_d_valid_mapped;
+    EngramMailbox* engram_mb_host = nullptr; EngramMailbox* engram_mb_dev = nullptr;
+    uint32_t engram_mb_epoch = 0;
+    std::array<std::vector<uint8_t>, EngramRows::kMaxPrioritySlots> engram_slot_raw{};
+    bool window_engram_mb_active = false, token_engram_mb_active = false;
     Scratch sc;
     ExpertSlices slices;
     std::unique_ptr<PeerExpertTier> peer;
@@ -5820,6 +5828,10 @@ struct DenseResidency::Work {
             if (g != nullptr) cudaGraphExecDestroy(g);
         if (pos_pin != nullptr) cudaFreeHost(pos_pin);
         if (meta_pin != nullptr) cudaFreeHost(meta_pin);
+        if (engram) { engram->close(); engram.reset(); }
+        if (engram_mb_host) { cudaFreeHost(engram_mb_host); engram_mb_host = nullptr; engram_mb_dev = nullptr; }
+        for (float* p : async_engram_h_rows) if (p) cudaFreeHost(p);
+        for (float* p : async_engram_h_valid) if (p) cudaFreeHost(p);
     }
 };
 
@@ -7575,6 +7587,45 @@ __global__ void fill_stagger_nkv_k(int32_t* __restrict__ d_nkv, const int32_t* _
         const int v = d_pos[i] + 1;
         d_nkv[i] = v < cap ? v : cap;
     }
+}
+static inline void dequant_engram_row_by_type(int type, const uint8_t* src, int head_dim, float* dst) {
+    if (type == 43) dequant_f8_e4m3_row(src, head_dim, dst);
+    else if (type == 30) dequant_bf16_row(src, head_dim, dst);
+    else if (type == 1) dequant_f16_row(src, head_dim, dst);
+    else if (type == 20) dequant_iq4_nl_row(src, head_dim, dst);
+    else dequant_q8_0_row(src, head_dim, dst);
+}
+__device__ __forceinline__ uint32_t engram_ld_sys_acq(const volatile uint32_t* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    uint32_t v; asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory"); return v;
+#else
+    return *p;
+#endif
+}
+template <typename V> __device__ __forceinline__ V engram_ld_cv(const void* p) {
+#if defined(__CUDA_ARCH__)
+    return __ldcv(static_cast<const V*>(p));
+#else
+    return *static_cast<const volatile V*>(p);
+#endif
+}
+__global__ void engram_wait_stage_k(const EngramMailbox* __restrict__ mb, int slot,
+                                    const float* __restrict__ hr, float* __restrict__ dr, int nr,
+                                    const float* __restrict__ hv, float* __restrict__ dv, int nv) {
+    __shared__ uint32_t s_err;
+    if (threadIdx.x == 0) {
+        const uint32_t want = engram_ld_sys_acq(&mb->expected); uint32_t e = 0u;
+        while (engram_ld_sys_acq(&mb->ready[slot]) < want && (e = engram_ld_sys_acq(&mb->error)) == 0u) STRATA_HY4_NAP(128);
+        s_err = e;
+    }
+    __syncthreads();
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 700
+    __threadfence_system();
+#endif
+    if (s_err) return;
+    if ((nr & 3) == 0) for (int i = threadIdx.x; i < (nr >> 2); i += blockDim.x) reinterpret_cast<float4*>(dr)[i] = engram_ld_cv<float4>(hr + (i << 2));
+    else for (int i = threadIdx.x; i < nr; i += blockDim.x) dr[i] = engram_ld_cv<float>(hr + i);
+    for (int i = threadIdx.x; i < nv; i += blockDim.x) dv[i] = engram_ld_cv<float>(hv + i);
 }
 
 static bool lm_carve_gpu0_mmq_scratch(Scratch& sc_pool, void*& out_ptr, std::size_t& out_bytes) {
@@ -11478,7 +11529,8 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         }
         embed_tokens(te.p, te.type, tokens.data(), n_embd, hc, nt, state.as<float>(), sc.p, stream);
         if (opt.picture) opt.picture->embed(state.as<float>(), base_pos, nt, stream);
-        cudaStreamSynchronize(stream);
+        if (opt.picture || g_layer_major || nt > kWindowTokens || !(async_option || verify_prepare))
+            cudaStreamSynchronize(stream);
     }
 
     // ---- the Engram token map & rows, for the blocks that have a table (skipped when --no-engram is set)
@@ -11487,18 +11539,19 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     const TensorInfo* table = nullptr;
     int row_bytes = 0;
     const auto dequant_engram_row = [&](const uint8_t* src, float* dst) {
-        if (table->type == 43) dequant_f8_e4m3_row(src, head_dim, dst);
-        else if (table->type == 30) dequant_bf16_row(src, head_dim, dst);
-        else if (table->type == 1) dequant_f16_row(src, head_dim, dst);
-        else if (table->type == 20) dequant_iq4_nl_row(src, head_dim, dst);
-        else dequant_q8_0_row(src, head_dim, dst);
+        dequant_engram_row_by_type(table->type, src, head_dim, dst);
     };
     std::vector<std::vector<float>> engram_rows((std::size_t) n_blocks);
     std::vector<std::vector<float>> engram_valid((std::size_t) n_blocks);
     std::array<std::vector<uint8_t>, EngramRows::kMaxPrioritySlots> engram_async_raw{};
     std::array<int, EngramRows::kMaxPrioritySlots> engram_slot_block{{-1, -1, -1, -1}};
     std::vector<int> engram_block_slot((std::size_t) n_blocks, -1);
-    bool engram_deferred_wait = false;
+    bool engram_deferred_wait = false, engram_mailbox_active = false;
+    int engram_n_slots = 0;
+    struct EngramMbGuard {
+        EngramMailbox* mb = nullptr; EngramRows* r = nullptr; cudaStream_t s = nullptr; bool active = false, ok = false;
+        ~EngramMbGuard() { if (active && !ok) { if (mb) mb->error = 1u; std::atomic_thread_fence(std::memory_order_release); if (r) r->cancel_all(); if (s) cudaStreamSynchronize(s); if (r) r->drain_worker(); } }
+    } engram_mb_guard{nullptr, nullptr, stream, false, false};
 
     if (use_engram) {
     std::vector<int32_t> own_tmap;
@@ -11652,7 +11705,71 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                 }
             }
             if (wk.engram && wk.engram->is_open()) {
-                if (io_mode == EngramIo::AsyncSsd && n_slots > 0 && n_slots <= EngramRows::kMaxPrioritySlots) {
+                const bool mb_want = io_mode == EngramIo::AsyncSsd && !g_layer_major && (async_option || verify_prepare) &&
+                    nt >= 1 && nt <= kWindowTokens && n_slots > 0 && n_slots <= EngramRows::kMaxPrioritySlots && !opt.picture && !pt;
+                auto ensure_mapped = [](float*& hp, float*& dp, std::size_t& cap, std::size_t need) {
+                    if (dp && cap >= need) return true;
+                    if (hp) cudaFreeHost(hp);
+                    hp = nullptr; dp = nullptr; cap = 0;
+                    void *h = nullptr, *d = nullptr;
+                    if (cudaHostAlloc(&h, need, own::host_alloc_flags(cudaHostAllocMapped)) == cudaSuccess &&
+                        cudaHostGetDevicePointer(&d, h, 0) == cudaSuccess) { hp = (float*) h; dp = (float*) d; cap = need; return true; }
+                    if (h) cudaFreeHost(h);
+                    cudaGetLastError(); return false;
+                };
+                if (mb_want && !wk.engram_mb_host) {
+                    void *h = nullptr, *d = nullptr;
+                    if (cudaHostAlloc(&h, sizeof(EngramMailbox), own::host_alloc_flags(cudaHostAllocMapped)) == cudaSuccess &&
+                        cudaHostGetDevicePointer(&d, h, 0) == cudaSuccess) { wk.engram_mb_host = new (h) EngramMailbox{}; wk.engram_mb_dev = (EngramMailbox*) d; }
+                    else { if (h) cudaFreeHost(h); cudaGetLastError(); }
+                }
+                if (mb_want && wk.engram_mb_host && wk.engram_mb_dev) {
+                    if (wk.async_engram_rows.size() != (std::size_t) n_blocks) {
+                        wk.async_engram_rows.resize(n_blocks); wk.async_engram_valid.resize(n_blocks);
+                        wk.async_engram_rows_cap.resize(n_blocks, 0); wk.async_engram_valid_cap.resize(n_blocks, 0);
+                        wk.async_engram_h_rows.resize(n_blocks, nullptr); wk.async_engram_h_valid.resize(n_blocks, nullptr);
+                        wk.async_engram_h_rows_cap.resize(n_blocks, 0); wk.async_engram_h_valid_cap.resize(n_blocks, 0);
+                    }
+                    wk.async_engram_d_rows_mapped.resize(n_blocks, nullptr); wk.async_engram_d_valid_mapped.resize(n_blocks, nullptr);
+                    const std::size_t rb_max = (std::size_t) kWindowTokens * columns * head_dim * 4, vb_max = (std::size_t) kWindowTokens * columns * 4;
+                    bool ok_bufs = true;
+                    for (int s = 0; s < n_slots && ok_bufs; ++s) {
+                        const int il = engram_slot_block[(std::size_t) s];
+                        if (wk.async_engram_rows_cap[il] < rb_max || wk.async_engram_valid_cap[il] < vb_max ||
+                            !wk.async_engram_d_rows_mapped[il] || wk.async_engram_h_rows_cap[il] < rb_max ||
+                            !wk.async_engram_d_valid_mapped[il] || wk.async_engram_h_valid_cap[il] < vb_max) {
+                            wk.invalidate_token_graph(); wk.invalidate_window_graphs(); wk.invalidate_verify_graphs();
+                            for (auto& graph : wk.attn_graph) if (graph) { cudaGraphExecDestroy(graph); graph = nullptr; }
+                        }
+                        if (wk.async_engram_rows_cap[il] < rb_max) { wk.async_engram_rows[il] = Buf(rb_max); wk.async_engram_rows_cap[il] = wk.async_engram_rows[il].p ? rb_max : 0; }
+                        if (wk.async_engram_valid_cap[il] < vb_max) { wk.async_engram_valid[il] = Buf(vb_max); wk.async_engram_valid_cap[il] = wk.async_engram_valid[il].p ? vb_max : 0; }
+                        ok_bufs = wk.async_engram_rows[il].p && wk.async_engram_valid[il].p &&
+                            ensure_mapped(wk.async_engram_h_rows[il], wk.async_engram_d_rows_mapped[il], wk.async_engram_h_rows_cap[il], rb_max) &&
+                            ensure_mapped(wk.async_engram_h_valid[il], wk.async_engram_d_valid_mapped[il], wk.async_engram_h_valid_cap[il], vb_max);
+                    }
+                    if (ok_bufs) {
+                        if (++wk.engram_mb_epoch == 0u) { wk.engram_mb_epoch = 1u; for (auto& rdy : wk.engram_mb_host->ready) rdy = 0u; }
+                        const uint32_t ep = wk.engram_mb_epoch; wk.engram_mb_host->error = 0u;
+                        std::atomic_thread_fence(std::memory_order_release); wk.engram_mb_host->expected = ep;
+                        engram_mb_guard.mb = wk.engram_mb_host; engram_mb_guard.r = wk.engram.get(); engram_mb_guard.active = true; engram_mb_guard.ok = false; engram_n_slots = n_slots;
+                        for (int s = 0; s < n_slots; ++s) {
+                            const int il = engram_slot_block[(std::size_t) s], cb_t = table->type, cb_d = head_dim, cb_rb = row_bytes;
+                            const auto& sids = slot_ids[(std::size_t) s]; const std::size_t cb_n = sids.size();
+                            float* cb_dst = wk.async_engram_h_rows[(std::size_t) il];
+                            if (!engram_valid[(std::size_t) il].empty()) std::memcpy(wk.async_engram_h_valid[(std::size_t) il], engram_valid[(std::size_t) il].data(), engram_valid[(std::size_t) il].size() * 4);
+                            wk.engram_slot_raw[(std::size_t) s].resize(cb_n * (std::size_t) cb_rb);
+                            std::string e;
+                            if (!wk.engram->prefetch_layer_signal(s, sids.data(), cb_n, wk.engram_slot_raw[(std::size_t) s].data(),
+                                    [cb_t, cb_d, cb_rb, cb_n, cb_dst](const uint8_t* rawp) { for (std::size_t i = 0; i < cb_n; ++i) dequant_engram_row_by_type(cb_t, rawp + i * (std::size_t) cb_rb, cb_d, cb_dst + i * (std::size_t) cb_d); },
+                                    &wk.engram_mb_host->ready[(std::size_t) s], &wk.engram_mb_host->error, ep, e)) {
+                                err = "forward_prefill: async Engram mailbox prefetch failed: " + e; return false;
+                            }
+                        }
+                        engram_mailbox_active = true; read = true;
+                    }
+                }
+                if (read) {
+                } else if (io_mode == EngramIo::AsyncSsd && n_slots > 0 && n_slots <= EngramRows::kMaxPrioritySlots) {
                     // Submit deterministic async reads in consumption priority order (1 -> 11 -> 21 -> 31).
                     for (int s = 0; s < n_slots; ++s) {
                         const auto& sids = slot_ids[(std::size_t) s];
@@ -11768,7 +11885,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
 
     // Upload all four Engram inputs before any GPU expert wait can execute. Each table owns a
     // stable buffer: no default-stream pageable memcpy occurs between asynchronous MoE graphs.
-    if(use_engram && (async_option || verify_prepare)) {
+    if(use_engram && (async_option || verify_prepare) && !engram_mailbox_active) {
         if(!wk.slices.drain_async()){err="async Engram upload drain";return false;}
         if(wk.async_engram_rows.size()!=(std::size_t)n_blocks) {
             wk.async_engram_rows.resize(n_blocks);wk.async_engram_valid.resize(n_blocks);
@@ -12157,6 +12274,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         const bool changed = wk.token_scratch_generation != sc_pool.generation ||
                              wk.token_kv_stride != kv_stride || wk.token_kv_format != kv_format(*opt.cache) ||
                              wk.token_vhead_active != (use_vhead_pass ? 1 : 0) ||
+                             wk.token_engram_mb_active != engram_mailbox_active ||
                              wk.token_kv != opt.cache->kv_cmpr || wk.token_pe != opt.cache->k_pe;
         if (changed) {
             wk.invalidate_token_graph();
@@ -12164,6 +12282,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             wk.token_kv_stride = kv_stride;
             wk.token_kv_format = kv_format(*opt.cache);
             wk.token_vhead_active = use_vhead_pass ? 1 : 0;
+            wk.token_engram_mb_active = engram_mailbox_active;
             wk.token_kv = opt.cache->kv_cmpr;
             wk.token_pe = opt.cache->k_pe;
         }
@@ -12191,19 +12310,22 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                 w_dfly_addr.insert(w_dfly_addr.end(), v.begin(), v.end());
             for (const auto& b : wk.async_engram_rows) w_dfly_addr.push_back(b.p);
             for (const auto& b : wk.async_engram_valid) w_dfly_addr.push_back(b.p);
+            w_dfly_addr.push_back(wk.engram_mb_dev);
+            for (const float* p : wk.async_engram_d_rows_mapped) w_dfly_addr.push_back(p);
+            for (const float* p : wk.async_engram_d_valid_mapped) w_dfly_addr.push_back(p);
             w_dfly_shape = {kv_stride, kv_format(*opt.cache), opt.dfly->capacity_rows,
                             opt.dfly->sel_cap, opt.dfly->n_embd, opt.dfly->key_dim, opt.dfly->kpool};
             w_dfly_shape.insert(w_dfly_shape.end(), opt.dfly->sel_blocks.begin(), opt.dfly->sel_blocks.end());
         }
         if(wk.window_generation!=sc_pool.generation || wk.window_kv_stride!=kv_stride ||
            wk.window_kv_format!=kv_format(*opt.cache) || wk.window_stagger_mid!=wk.slices.window_exec.stagger_mid ||
-           wk.window_vhead_active!=(use_vhead_pass?1:0) ||
+           wk.window_vhead_active!=(use_vhead_pass?1:0) || wk.window_engram_mb_active!=engram_mailbox_active ||
            wk.window_kv!=opt.cache->kv_cmpr || wk.window_pe!=opt.cache->k_pe ||
            wk.window_dfly_addresses!=w_dfly_addr || wk.window_dfly_shape!=w_dfly_shape) {
             wk.invalidate_window_graphs();wk.window_generation=sc_pool.generation;
             wk.window_kv_format=kv_format(*opt.cache);
             wk.window_stagger_mid=wk.slices.window_exec.stagger_mid;
-            wk.window_vhead_active=use_vhead_pass?1:0;
+            wk.window_vhead_active=use_vhead_pass?1:0; wk.window_engram_mb_active=engram_mailbox_active;
             wk.window_kv_stride=kv_stride;wk.window_kv=opt.cache->kv_cmpr;wk.window_pe=opt.cache->k_pe;
             wk.window_dfly_addresses=std::move(w_dfly_addr);wk.window_dfly_shape=std::move(w_dfly_shape);
         }
@@ -12235,9 +12357,12 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             addresses.insert(addresses.end(), v.begin(), v.end());
         for (const auto& b : wk.async_engram_rows) addresses.push_back(b.p);
         for (const auto& b : wk.async_engram_valid) addresses.push_back(b.p);
+        addresses.push_back(wk.engram_mb_dev);
+        for (const float* p : wk.async_engram_d_rows_mapped) addresses.push_back(p);
+        for (const float* p : wk.async_engram_d_valid_mapped) addresses.push_back(p);
         std::vector<int> shape{kv_stride, kv_format(*opt.cache), opt.dfly->capacity_rows,
                               opt.dfly->sel_cap, opt.dfly->n_embd, opt.dfly->key_dim, opt.dfly->kpool,
-                              use_vhead_pass ? 1 : 0, opt.rope_delta, opt.picture != nullptr ? 1 : 0};
+                              use_vhead_pass ? 1 : 0, engram_mailbox_active ? 1 : 0, opt.rope_delta, opt.picture != nullptr ? 1 : 0};
         shape.insert(shape.end(), opt.dfly->sel_blocks.begin(), opt.dfly->sel_blocks.end());
         if (addresses != wk.verify_addresses || shape != wk.verify_shape ||
             wk.verify_scratch_generation != sc_pool.generation) {
@@ -12422,7 +12547,12 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         // --- Engram first, where the reference puts it: it writes into the streams BEFORE the attention
         // pre-mix reads them, so a table block's input is engram(previous l_out).
         if (use_engram && spec.engram_table >= 0) {
-            if (engram_deferred_wait && wk.engram && engram_block_slot[(std::size_t) il] >= 0) {
+            if (engram_mailbox_active && engram_block_slot[(std::size_t) il] >= 0) {
+                engram_wait_stage_k<<<1, 256, 0, stream>>>(
+                    wk.engram_mb_dev, engram_block_slot[(std::size_t) il],
+                    wk.async_engram_d_rows_mapped[(std::size_t) il], wk.async_engram_rows[(std::size_t) il].as<float>(), head_dim * columns * nt,
+                    wk.async_engram_d_valid_mapped[(std::size_t) il], wk.async_engram_valid[(std::size_t) il].as<float>(), columns * nt);
+            } else if (engram_deferred_wait && wk.engram && engram_block_slot[(std::size_t) il] >= 0) {
                 const int s = engram_block_slot[(std::size_t) il];
                 std::string e;
                 if (!wk.engram->wait_layer(s, e)) {
@@ -14270,6 +14400,12 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     } else if (cudaStreamSynchronize(stream) != cudaSuccess || cudaGetLastError() != cudaSuccess) {
         err = "forward_prefill: the pass did not complete on the device";
         return false;
+    }
+    if (engram_mailbox_active) {
+        std::string ee; bool eng_ok = (wk.engram_mb_host->error == 0u);
+        for (int s = 0; s < engram_n_slots; ++s) { std::string se; if (!wk.engram->wait_layer(s, se)) { eng_ok = false; if (ee.empty()) ee = se; } }
+        engram_mb_guard.ok = true;
+        if (!eng_ok) { err = "forward_prefill: async Engram mailbox failed" + (ee.empty() ? std::string() : (": " + ee)); logits_out.clear(); return false; }
     }
     if (!g_layer_major && slices.auto_pring) {
         // P10: Keep prefill ring open between turns when ample VRAM (>= 1.5 GiB) remains free!

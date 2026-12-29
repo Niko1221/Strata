@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 
 namespace strata::ngram {
@@ -62,11 +63,22 @@ public:
     /// `out` must remain valid until `wait_layer(slot, err)` returns or `cancel_all()` is called.
     bool prefetch_layer(int slot, const int64_t* ids, std::size_t n, uint8_t* out, std::string& err);
 
+    /// Like prefetch_layer(), plus after raw bytes land in `out`, invokes `on_ready(out)` on the
+    /// I/O worker thread (e.g. dequant to pinned mapped memory), issues a release fence, and stores
+    /// `*ready_flag = ready_epoch` (or `*error_flag = 1` on I/O failure).
+    bool prefetch_layer_signal(int slot, const int64_t* ids, std::size_t n, uint8_t* out,
+                               std::function<void(const uint8_t*)> on_ready,
+                               volatile uint32_t* ready_flag, volatile uint32_t* error_flag,
+                               uint32_t ready_epoch, std::string& err);
+
     /// Block until the prefetched layer `slot` has completed into its destination buffer.
     bool wait_layer(int slot, std::string& err);
 
     /// Cancel any in-flight prefetch tickets cleanly (e.g. on speculative draft rewind).
     void cancel_all();
+
+    /// Block until the async I/O worker thread is idle (no queued or executing ticket/callback).
+    void drain_worker();
 
     /// Plan 3 S7: share SsdExpertStore's DirectIoQueue when SSD store is active so Engram
     /// reads and expert misses share one NVMe queue instead of fighting on two readers.

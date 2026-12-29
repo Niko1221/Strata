@@ -437,6 +437,27 @@ __device__ __forceinline__ void pack_lut4(uint32_t qw, const int8_t* lut, int& l
         (static_cast<uint32_t>(static_cast<uint8_t>(__ldg(lut + (b3 >> 4)))) << 24));
 }
 
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+// Exact packed int8x4 constants for kvalues_iq4nl (zero __ldg LUT latency, cuts IQ4_XS live regs 199-211 -> 90-122).
+__device__ __forceinline__ int iq4nl_nibble_prmt(uint32_t nib4) {
+    const uint32_t t0 = nib4 & 0x07070707u;
+    const uint32_t p = (t0 | (t0 >> 4)) & 0x00FF00FFu;
+    const uint32_t sel = p | (p >> 8);
+    const uint32_t lo = __byte_perm(0xbfad9881u, 0xf6eaddcfu, sel);
+    const uint32_t hi = __byte_perm(0x26190d01u, 0x71594535u, sel);
+    const uint32_t m = ((nib4 >> 3) & 0x01010101u) * 0xFFu;
+    return static_cast<int>((lo & ~m) | (hi & m));
+}
+__device__ __forceinline__ void pack_lut4_iq4nl(uint32_t qw, int& lo_out, int& hi_out) {
+    lo_out = iq4nl_nibble_prmt(qw & 0x0F0F0F0Fu);
+    hi_out = iq4nl_nibble_prmt((qw >> 4) & 0x0F0F0F0Fu);
+}
+#else
+__device__ __forceinline__ void pack_lut4_iq4nl(uint32_t qw, int& lo_out, int& hi_out) {
+    pack_lut4(qw, kvalues_iq4nl, lo_out, hi_out);
+}
+#endif
+
 /// Load a 17-byte MXFP4 block at arbitrary 1-byte alignment using aligned __ldg loads strictly within `[blk, blk + 16]`.
 __device__ __forceinline__ void ld_mxfp4_blk(const char* blk, unsigned& e, uint32_t (&q)[4]) {
     const unsigned off = static_cast<unsigned>(reinterpret_cast<std::uintptr_t>(blk) & 3u);
@@ -731,30 +752,23 @@ __device__ __forceinline__ void row_iq4_xs(const char* const (&wr)[S], int nb, c
         const size_t blk_i = static_cast<size_t>(8 * sb + ib);
         const char* x_blk = xb + blk_i * 32;
         const size_t d_off = static_cast<size_t>(n_in) + blk_i * 4;
-        float dl[S];
-        uint32_t q[S][4];
-#pragma unroll
-        for (int s = 0; s < S; ++s) {
-            const char* blk = wr[s] + static_cast<size_t>(sb) * 136;
-            const uint32_t hdr0 = ld_u32(blk);
-            const uint32_t scl = ld_u32(blk + 4);
-            const unsigned ls = ((scl >> (4 * ib)) & 0x0Fu) | ((((hdr0 >> 16) >> (2 * ib)) & 3u) << 4);
-            dl[s] = __fmul_rn(h2f(hdr0 & 0xFFFFu), static_cast<float>(static_cast<int>(ls) - 32));
-            const char* qp = blk + 8 + 16 * ib;
-#pragma unroll
-            for (int j = 0; j < 4; ++j) q[s][j] = ld_u32(qp + 4 * j);
-        }
         if constexpr (NC == 1) {
             const int4 xa0 = ld_i32x4(x_blk);
             const int4 xa1 = ld_i32x4(x_blk + 16);
             const float da = ld_f32(xb + d_off);
 #pragma unroll
             for (int s = 0; s < S; ++s) {
+                const char* blk = wr[s] + static_cast<size_t>(sb) * 136;
+                const uint32_t hdr0 = ld_u32(blk);
+                const uint32_t scl = ld_u32(blk + 4);
+                const unsigned ls = ((scl >> (4 * ib)) & 0x0Fu) | ((((hdr0 >> 16) >> (2 * ib)) & 3u) << 4);
+                const float dl = __fmul_rn(h2f(hdr0 & 0xFFFFu), static_cast<float>(static_cast<int>(ls) - 32));
+                const char* qp = blk + 8 + 16 * ib;
                 int w0, w1, w2, w3, w4, w5, w6, w7;
-                pack_lut4(q[s][0], kvalues_iq4nl, w0, w4);
-                pack_lut4(q[s][1], kvalues_iq4nl, w1, w5);
-                pack_lut4(q[s][2], kvalues_iq4nl, w2, w6);
-                pack_lut4(q[s][3], kvalues_iq4nl, w3, w7);
+                pack_lut4_iq4nl(ld_u32(qp), w0, w4);
+                pack_lut4_iq4nl(ld_u32(qp + 4), w1, w5);
+                pack_lut4_iq4nl(ld_u32(qp + 8), w2, w6);
+                pack_lut4_iq4nl(ld_u32(qp + 12), w3, w7);
                 int isum = dp4a_s8(w0, xa0.x, 0);
                 isum = dp4a_s8(w1, xa0.y, isum);
                 isum = dp4a_s8(w2, xa0.z, isum);
@@ -763,14 +777,53 @@ __device__ __forceinline__ void row_iq4_xs(const char* const (&wr)[S], int nb, c
                 isum = dp4a_s8(w5, xa1.y, isum);
                 isum = dp4a_s8(w6, xa1.z, isum);
                 isum = dp4a_s8(w7, xa1.w, isum);
-                acc[s][0] = __fmaf_rn(static_cast<float>(isum), __fmul_rn(dl[s], da), acc[s][0]);
+                acc[s][0] = __fmaf_rn(static_cast<float>(isum), __fmul_rn(dl, da), acc[s][0]);
+            }
+        } else if constexpr (S > 2 || NC <= 4) {
+#pragma unroll
+            for (int s = 0; s < S; ++s) {
+                const char* blk = wr[s] + static_cast<size_t>(sb) * 136;
+                const uint32_t hdr0 = ld_u32(blk);
+                const uint32_t scl = ld_u32(blk + 4);
+                const unsigned ls = ((scl >> (4 * ib)) & 0x0Fu) | ((((hdr0 >> 16) >> (2 * ib)) & 3u) << 4);
+                const float dl = __fmul_rn(h2f(hdr0 & 0xFFFFu), static_cast<float>(static_cast<int>(ls) - 32));
+                const char* qp = blk + 8 + 16 * ib;
+                int wp[8];
+                pack_lut4_iq4nl(ld_u32(qp), wp[0], wp[4]);
+                pack_lut4_iq4nl(ld_u32(qp + 4), wp[1], wp[5]);
+                pack_lut4_iq4nl(ld_u32(qp + 8), wp[2], wp[6]);
+                pack_lut4_iq4nl(ld_u32(qp + 12), wp[3], wp[7]);
+#pragma unroll
+                for (int c = 0; c < NC; ++c) {
+                    if (c < nc) {
+                        const int4 xa0 = ld_i32x4(x_blk + c * cs);
+                        const int4 xa1 = ld_i32x4(x_blk + c * cs + 16);
+                        const float da = ld_f32(xb + c * cs + d_off);
+                        int isum = dp4a_s8(wp[0], xa0.x, 0);
+                        isum = dp4a_s8(wp[1], xa0.y, isum);
+                        isum = dp4a_s8(wp[2], xa0.z, isum);
+                        isum = dp4a_s8(wp[3], xa0.w, isum);
+                        isum = dp4a_s8(wp[4], xa1.x, isum);
+                        isum = dp4a_s8(wp[5], xa1.y, isum);
+                        isum = dp4a_s8(wp[6], xa1.z, isum);
+                        isum = dp4a_s8(wp[7], xa1.w, isum);
+                        acc[s][c] = __fmaf_rn(static_cast<float>(isum), __fmul_rn(dl, da), acc[s][c]);
+                    }
+                }
             }
         } else {
+            float dl[S];
             int wp[S][8];
 #pragma unroll
             for (int s = 0; s < S; ++s) {
+                const char* blk = wr[s] + static_cast<size_t>(sb) * 136;
+                const uint32_t hdr0 = ld_u32(blk);
+                const uint32_t scl = ld_u32(blk + 4);
+                const unsigned ls = ((scl >> (4 * ib)) & 0x0Fu) | ((((hdr0 >> 16) >> (2 * ib)) & 3u) << 4);
+                dl[s] = __fmul_rn(h2f(hdr0 & 0xFFFFu), static_cast<float>(static_cast<int>(ls) - 32));
+                const char* qp = blk + 8 + 16 * ib;
 #pragma unroll
-                for (int j = 0; j < 4; ++j) pack_lut4(q[s][j], kvalues_iq4nl, wp[s][j], wp[s][j + 4]);
+                for (int j = 0; j < 4; ++j) pack_lut4_iq4nl(ld_u32(qp + 4 * j), wp[s][j], wp[s][j + 4]);
             }
 #pragma unroll
             for (int c = 0; c < NC; ++c) {
