@@ -240,6 +240,38 @@ class Install(unittest.TestCase):
                     self.assertNotIn("mtp", cfg)                                   # `--mtp on` clears the Off
                     self.assertIn(F.DMTP5_CONFIG_KEY, cfg)
 
+    def test_a_setup_run_without_the_switch_keeps_the_drafter_off(self):
+        # the Off was kept as "mtp": false, but the drafter was written beside it (the key and --dmtp5 FILE), so the engine loaded it again
+        card = {"index": 0, "name": "NVIDIA GeForce RTX 5090", "vram_gb": 31.4, "arch": "120"}
+        with tempfile.TemporaryDirectory(prefix="strata-nemo-inst-") as td:
+            home_dir = Path(td)
+            folder = home_dir / "models" / F.FAMILY
+            (folder / "tokenizer").mkdir(parents=True)
+            for n in (F.MODEL_FILES["Compact"], F.VISION_FILE, F.DMTP5_FILE):
+                with open(folder / n, "wb") as f:
+                    sparse_sized(f, F.FILES[n][0])
+            for n in F.TOKENIZER_NEEDED:
+                (folder / "tokenizer" / n).write_text("{}", encoding="utf-8")
+            written = home_dir / "strata-nemochonk-compact.json"
+
+            def setup_run(mtp):
+                a = ns(models_dir=str(home_dir / "models"), model="Compact", context=65536, mtp=mtp)
+                with mock.patch.object(strata_setup, "verify_sha256"), mock.patch.object(strata_setup, "done", return_value=True):
+                    self.assertEqual(self.run_install(a, card, 64.0, home_dir), 0, mtp)
+                return json.loads(written.read_text(encoding="utf-8"))
+
+            self.assertIn("--dmtp5", setup_run(None)["args"])                      # a fresh install drafts on this card
+            off = setup_run("off")
+            again = setup_run(None)
+            self.assertNotIn("--dmtp5", again["args"])
+            self.assertNotIn(F.DMTP5_CONFIG_KEY, again)
+            self.assertIs(again.get("mtp"), False)
+            self.assertEqual(again["args"], off["args"], "the memory plan is the one without the drafter")
+            on = setup_run("on")
+            self.assertIn("--dmtp5", on["args"])
+            self.assertNotIn("mtp", on)
+            self.assertIn("--dmtp5", setup_run(None)["args"])                      # and On stays on
+
     def test_the_default_downloads_the_shard_on_a_big_card(self):
         nv = {"index": 0, "name": "NVIDIA GeForce RTX 5090", "vram_gb": 31.4, "arch": "120"}
         with tempfile.TemporaryDirectory(prefix="strata-nemo-inst-") as td:
