@@ -6192,6 +6192,8 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
         nc_idx_k_cache_append(d_idx_kn, d.ikc, p0, T, IDX_HD, st);
         if (sm120_idx_on && d.ikc_f16) ncx::sm120::idx_append_fp16(d_idx_kn, d.ikc_f16, p0, T, st);
     } else if (kv_stream_on && d.kv_stream.h_kc) {
+        if (d.kv_stream.hot_cache_engaged && d.kv_stream.hot_cache_ready)
+            ncx::launch_kv_hot_forget(d.kv_stream.d_tok_to_slot, d.kv_stream.d_slot_tok, p0, T, st);
         // When T > 8 exceeds res_cells outside prefill_super_chunks (e.g., FULL mode or HIP/CUDA single-chunk prefill),
         // stage this DSA layer into a 1-layer VRAM mirror (reusing pp_begin's borrowed d_pp_kv_* when available, else
         // transient d_tmp_kv_*) so indexer + MQA run 100% in VRAM with zero zero-copy PCIe / cp.async.cg over host memory.

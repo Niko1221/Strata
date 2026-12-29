@@ -2667,6 +2667,16 @@ __global__ void k_kv_hot_init_prefix(int32_t* __restrict__ tok_to_slot, int32_t*
     }
 }
 
+// Rows [p0, p0 + n) are being rewritten (a decode window writes over the drafts the last one rejected): forget their VRAM copies.
+__global__ void k_kv_hot_forget(int32_t* __restrict__ tok_to_slot, int32_t* __restrict__ slot_tok, int p0, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int32_t s = tok_to_slot[p0 + i];
+    if (s < 0) return;
+    slot_tok[s] = -1;
+    tok_to_slot[p0 + i] = -1;
+}
+
 __global__ void k_kv_hot_plan(const int32_t* __restrict__ topk_in,
                               int32_t* __restrict__ topk_out,
                               int n_indices,
@@ -2790,6 +2800,11 @@ __global__ void k_kv_hot_copy(const void* __restrict__ d_kc_host,
 void launch_kv_hot_init_prefix(int32_t* d_tok_to_slot, int32_t* d_slot_tok, int n_prefix, cudaStream_t st) {
     if (n_prefix <= 0) return;
     k_kv_hot_init_prefix<<<(n_prefix + 255) / 256, 256, 0, st>>>(d_tok_to_slot, d_slot_tok, n_prefix);
+}
+
+void launch_kv_hot_forget(int32_t* d_tok_to_slot, int32_t* d_slot_tok, int p0, int n, cudaStream_t st) {
+    if (n <= 0) return;
+    k_kv_hot_forget<<<(n + 255) / 256, 256, 0, st>>>(d_tok_to_slot, d_slot_tok, p0, n);
 }
 
 void launch_kv_hot_fetch(const int32_t* d_topk_in, int32_t* d_topk_out, int n_indices,
