@@ -485,6 +485,10 @@ int main() {
     {   // the cost rule, with l620's measured speeds (a 236 MB image written in 120 ms, read back in 220 ms; 5 prompt tokens per ms)
         SpillCost c;
         check(c.reread_tokens_per_ms == 2.0 && c.round_trip_ms(2000000) == 4.0, "the defaults: 2 tokens per ms, 1 GB/s each way");
+        constexpr uint64_t bytes = 250000000;
+        check(c.round_trip_ms(bytes) == 500.0 && c.threshold_ms(bytes) == 625.0, "the spill threshold includes the margin");
+        check(!c.worth(1100, bytes) && !c.worth(1250, bytes) && c.worth(1252, bytes),
+              "a 550 ms reread exceeds the raw round trip but only a reread above 625 ms warrants a spill");
         for (int i = 0; i < 40; ++i) {
             c.saw_prompt(8000, 1600.0);
             c.saw_write(236000000, 120.0);
