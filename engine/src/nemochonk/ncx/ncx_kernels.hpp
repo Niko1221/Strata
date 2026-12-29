@@ -276,6 +276,9 @@ void launch_pack_6_bf16(const __nv_bfloat16* a0, int n0, const __nv_bfloat16* a1
                         const __nv_bfloat16* a4, int n4, const __nv_bfloat16* a5, int n5,
                         __nv_bfloat16* dst, int T, cudaStream_t st);
 
+void launch_biased_router_topk(const float* router_logits, const float* router_biases, const ExpDesc* tab_layer,
+                               const uint8_t* peer_own_layer, float cache_bias, int32_t* topk_ids, float* topk_weights,
+                               int T, int E, int K, float routed_scale, cudaStream_t st);
 // Hot-selected-page VRAM cache/ring for --kv-resident (zero host sync, bit-exact)
 struct KvHotCacheMeta;
 void launch_kv_hot_init_prefix(int32_t* d_tok_to_slot, int32_t* d_slot_tok, int n_prefix, cudaStream_t st);
