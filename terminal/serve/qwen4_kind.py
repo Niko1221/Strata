@@ -464,8 +464,9 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
                 vocab = drafting.shipped_vocab(choice) if isinstance(choice, str) and choice in drafting.VOCAB_FILES else None
                 if vocab is not None and vocab.is_file():                           # the shipped subset the config names
                     args += ["--mtp-draft-vocab", str(vocab)]
-                elif "--mtp-q4" in args and args[args.index("--mtp-q4") + 1] in ("head", "all"):
-                    vocab = drafting.vocab_path(args)                               # the subset the Q4_0 head reads: the same resolution a DFlash2 start uses
+                elif ("--mtp-q4" in args and args[args.index("--mtp-q4") + 1] in ("head", "all")
+                      or gguf and be == "cuda" and not (Path(str(mtp)) / drafting.VOCAB_NAME).is_file()):       # #9005: setup's mtp-rt holds no subset, and without one every draft step scores all 248,320 rows (measured on NVIDIA only)
+                    vocab = drafting.vocab_path(args)                               # the subset the draft head reads: the same resolution a DFlash2 start uses
                     if vocab is not None:
                         args += ["--mtp-draft-vocab", str(vocab)]
             from serve import kqp_default

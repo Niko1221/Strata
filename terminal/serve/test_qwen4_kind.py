@@ -162,12 +162,35 @@ class Sidecars(unittest.TestCase):
             args = server.engine_args(cfg, EXE, announce=False)
         self.assertEqual(args.count("--mtp-draft-vocab"), 1)
         self.assertTrue(args[args.index("--mtp-draft-vocab") + 1].endswith("draft_vocab_en.bin"))
-        cfg[F.MTP_DRAFT_VOCAB_CONFIG_KEY] = "bogus"                   # not a shipped subset name: no subset from the config, and no --mtp-q4 to resolve one for
+        cfg[F.MTP_DRAFT_VOCAB_CONFIG_KEY] = "bogus"                   # not a shipped subset name: the default subset, as with no name (#9005)
         cfg[F.MTP_Q4_CONFIG_KEY] = "bogus"
         cfg["args"] = ["--native", "C:/m/trunk40.gguf", "--spec", "2", "--max-context", "32768"]
         with with_info({"arch": "x", "images": "1", "mtp": "1"}):
             args = server.engine_args(cfg, EXE, announce=False)
-        self.assertNotIn("--mtp-draft-vocab", args)
+        self.assertTrue(args[args.index("--mtp-draft-vocab") + 1].endswith("draft_vocab.bin"))
+
+    def test_a_gguf_drafter_folder_without_a_subset_gets_the_shipped_one(self):
+        # #9005: setup's mtp-rt has no draft_vocab.bin, and without one the draft head scores the whole vocabulary at every step
+        from strata_control import drafting
+        rt = self.td / "mtp-rt"
+        rt.mkdir()
+        (rt / "dense.bin").touch()
+        cfg = self.cfg(**{F.MTP_CONFIG_KEY: str(rt), F.MTP_MODE_KEY: "on", "drafting": "off", "model_name": "qwen4-35b-a3b-ud-q4_k_xl"})
+        cfg["args"] = ["--native", "C:/m/trunk40.gguf", "--spec", "2", "--max-context", "32768"]
+
+        def start(**extra):
+            with with_info({"arch": "x", "images": "1", "mtp": "1"}):
+                return server.engine_args({**cfg, **extra}, EXE, announce=False)
+
+        args = start()
+        self.assertEqual(args.count("--mtp-draft-vocab"), 1)
+        self.assertEqual(args[args.index("--mtp-draft-vocab") + 1], str(drafting.shipped_vocab()))
+        for backend in ("hip", "sycl", "metal"):                                                # measured on NVIDIA only; the Metal engine has no such flag
+            with self.subTest(backend=backend):
+                self.assertNotIn("--mtp-draft-vocab", start(backend=backend))
+        self.assertNotIn("--mtp-draft-vocab", start(**{F.MTP_MODE_KEY: "off"}))                 # no drafter, no subset
+        (rt / "draft_vocab.bin").write_bytes(b"\1\0\0\0")
+        self.assertNotIn("--mtp-draft-vocab", start())                                          # the folder's own subset is what the engine reads by itself
 
     def test_spec_override_in_args_is_announced_when_derived_value_wins(self):
         # #10626: when args has --spec 2 and top-level qwen4_mtp_spec derives --spec 3, announce both values instead of dropping silently.
