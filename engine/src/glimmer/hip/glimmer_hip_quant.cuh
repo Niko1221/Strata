@@ -14,7 +14,7 @@ void glimmer_quantize_q8_1(const float* x_f32, void* x_q8_1, int K, int T, cudaS
 
 // Direct Q8_1 Wave32 DP4A GEMV for T=1..8 (and arbitrary T via tiling), supporting all 22 quantized GGUF types.
 bool glimmer_gemv_q8_1(int qtype, const void* W, const void* X_q8_1, float* Y_f32,
-                       int K, int N, int T, cudaStream_t stream);
+                       int K, int N, int T, cudaStream_t stream, bool wide = false);
 
 // Fused heterogeneous FFN SwiGLU GEMV: Y_act = SiLU(X * W_gate^T) * (X * W_up^T).
 bool glimmer_gemv_ffn_swiglu_q8_1(int qtype_gate, const void* W_gate,
