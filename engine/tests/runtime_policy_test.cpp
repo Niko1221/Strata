@@ -1,11 +1,88 @@
 #include "strata/program/runtime_config.hpp"
+#include "strata/execution/engine_builder.hpp"
 #include "strata/program/batch_window_planner.hpp"
 #include "strata/spec/draft_adapter.hpp"
 #include <cassert>
 #include <random>
 #include <vector>
 #include <thread>
+static void check_snapshots() {
+    using C = strata::program::RuntimeConfig;
+    char gpu[] = "HIP_VISIBLE_DEVICES=2,1", empty[] = "STRATA_DRAFT_PROPOSERS=";
+    char* env[] = {gpu, empty, nullptr};
+    C first(env, {{"HIP_VISIBLE_DEVICES", "4"}, {"STRATA_QSA_ROWS", "1"},
+                  {"STRATA_DRAFT_PROPOSERS", "record"}, {"UNRELATED", "ignored"}});
+    C second(nullptr, {{"HIP_VISIBLE_DEVICES", "0"}, {"STRATA_QSA_ROWS", "0"}});
+    gpu[sizeof("HIP_VISIBLE_DEVICES=") - 1] = '3';
+    assert(std::string_view(first.get("HIP_VISIBLE_DEVICES")) == "2,1");
+    assert(!first.get("UNRELATED") && !*first.get("STRATA_DRAFT_PROPOSERS"));
+    const strata::memory::Placement facts{false, false, true, false, false, 64, 1, 64};
+    {
+        C::Lease owner(first), denied(second);
+        assert(owner && !denied);
+        C::set_default("STRATA_QUEUE_START", "1");
+        assert(!first.get("STRATA_QUEUE_START"));
+
+        std::thread other([&] {
+            const auto policy = second.resolve(16, facts, {16}, 64);
+            assert(policy && !policy->selector.rows && !policy->memory.queue_start);
+            assert(std::string_view(C::value("STRATA_QUEUE_START")) == "1");
+        });
+        const auto policy = first.resolve(16, facts, {16}, 64);
+        assert(policy && policy->selector.rows && !policy->memory.queue_start);
+        other.join();
+    }
+    C::Lease next(second);
+    assert(next && !C::value("STRATA_QUEUE_START"));
+    assert(std::string_view(C::value("HIP_VISIBLE_DEVICES")) == "0");
+}
+
+static void check_builder_matrix() {
+    using namespace strata;
+    using namespace strata::execution;
+    const memory::Placement facts{false, false, true, false, false, 64, 1, 64};
+    // Cross policy parsing with independently varying slot, row and memory limits.
+    int cases = 0, accepted = 0;
+    for (const int depth : {-1, 0, 1, 16, 256}) {
+        const auto text = std::to_string(depth);
+        program::RuntimeConfig config(nullptr, {{"STRATA_PREFILL_ROUTED_STREAM_DEPTH", text}});
+        for (int rows = 0; rows < 10; ++rows) for (int slots = 1; slots <= 10; ++slots) {
+            for (int available = 0; available < 8; ++available) for (int reserve = 0; reserve < 5; ++reserve) {
+                ++cases;
+                const auto policy = config.resolve(16, facts, {16}, 64, 256);
+                assert(bool(policy) == (depth > 0));
+                if (!policy) continue;
+                ExecutionContract contract{};
+                contract.numerical = NumericalContract::stock(Backend::cpu, true);
+                contract.evidence_required = EvidenceKind::bitwise_parity;
+                contract.acceptance.max_slots = slots;
+                contract.acceptance.indexed_slots = true;
+                contract.acceptance.fixed_chunk = 256;
+                SchedulerConfig cfg{};
+                cfg.placement_facts = facts;
+                cfg.memory_policy = policy->memory;
+                cfg.prepared = policy->prepared;
+                cfg.prefill = policy->prefill;
+                cfg.admission = policy->admission;
+                cfg.backend_caps = {Backend::cpu, 8, 6, true, true, 16};
+                cfg.budget = {rows, uint64_t(available), uint64_t(reserve)};
+                const auto result = EngineBuilder{}.with_contract(contract).with_scheduler(cfg).build();
+                assert(result.ok() == (rows > 0 && slots <= 6 && reserve <= available));
+                if (result) {
+                    ++accepted;
+                    assert(result.plan.verification.rows == (std::min)(8, rows));
+                    assert(result.plan.runtime_policy.prefill.depth == depth);
+                }
+            }
+        }
+    }
+    assert(cases == 20000 && accepted == 3 * 9 * 6 * 30);
+    std::printf("RuntimeConfig and EngineBuilder: %d cases, %d accepted\n", cases, accepted);
+}
+
 int main() {
+    check_snapshots();
+    check_builder_matrix();
     using namespace strata;
     using C=program::RuntimeConfig;
     char dense[]="STRATA_DENSE_I8_TC=0", stream[]="STRATA_PREFILL_ROUTED_STREAM_DEPTH=16", queue[]="STRATA_QUEUE_START=1";

@@ -5,6 +5,9 @@
 #include "strata/kernels/e12_decode_contract.hpp"
 #include <atomic>
 #include <map>
+#include <initializer_list>
+#include <string>
+#include <utility>
 #include <mutex>
 #include <cstdio>
 #include <cstdlib>
@@ -18,34 +21,42 @@
 #endif
 namespace strata::program {
 class RuntimeConfig {
-    mutable std::mutex mu_;
-    mutable std::map<std::string,std::string,std::less<>> values_;
-    inline static std::atomic<const RuntimeConfig*> bound_{nullptr};
+    using Settings = std::map<std::string, std::string, std::less<>>;
+    Settings values_;
+
+    // Only legacy readers see late defaults. Their binding lives until the
+    // serving workers have joined. An owning copy keeps the snapshot separate.
+    struct LegacySettings {
+        Settings values;
+        std::mutex mutex;
+    };
+    inline static std::atomic<LegacySettings*> bound_{nullptr};
     static bool tracked(std::string_view k){
         return k.starts_with("STRATA_") || k=="CUDA_LAUNCH_BLOCKING" ||
+               k=="HIP_VISIBLE_DEVICES" || k=="ROCR_VISIBLE_DEVICES" || k=="CUDA_VISIBLE_DEVICES" ||
                k=="DEBUG_HIP_DYNAMIC_QUEUES" || k=="GPU_MAX_HW_QUEUES" ||
                k=="GPU_PINNED_MIN_XFER_SIZE";
     }
     const char* lookup(const char* name) const {
         if(!name || !*name)return nullptr;
-        std::lock_guard<std::mutex> lock(mu_);
         auto it=values_.find(name);
         return it==values_.end()?nullptr:it->second.c_str();
     }
-    void insert_default(const char* key,const char* val) const {
-        if(!key || !*key || !val || !tracked(key))return;
-        std::lock_guard<std::mutex> lock(mu_);
-        values_.emplace(key,val);
-    }
 public:
-    explicit RuntimeConfig(char* const* settings) {
+    using Defaults = std::initializer_list<std::pair<std::string_view, std::string_view>>;
+    explicit RuntimeConfig(char* const* settings, Defaults defaults = {}) {
         for(auto e=settings;e && *e;++e){
             std::string_view full(*e);
             const auto pos=full.find('=');
             if(pos!=full.npos && tracked(full.substr(0,pos)))
                 values_.emplace(std::string(full.substr(0,pos)),std::string(full.substr(pos+1)));
         }
+        for (const auto& [key, value] : defaults)
+            if (tracked(key)) values_.emplace(key, value);
     }
+    RuntimeConfig(const RuntimeConfig&) = delete;
+    RuntimeConfig& operator=(const RuntimeConfig&) = delete;
+
     std::optional<execution::RuntimePolicy> resolve(int width,const memory::Placement& facts,
               execution::ProjectionQualification qualification,int64_t block,int64_t fixed_chunk=0,
               std::optional<operations::PreparedPrefill> prepared={}) const {
@@ -132,7 +143,7 @@ public:
         if(malformed || !p.valid(quality,width,facts,fixed_chunk))return {};
         return p;
     }
-    static RuntimeConfig snapshot() {
+    static RuntimeConfig snapshot(Defaults defaults = {}) {
 #if defined(__APPLE__)
         auto env=*_NSGetEnviron();
 #elif defined(_WIN32)
@@ -140,14 +151,15 @@ public:
 #else
         auto env=::environ;
 #endif
-        return RuntimeConfig(env);
+        return RuntimeConfig(env, defaults);
     }
     class Lease {
+        LegacySettings legacy_;
         bool installed=false;
     public:
-        explicit Lease(const RuntimeConfig& cfg) {
-            const RuntimeConfig* none=nullptr;
-            installed=bound_.compare_exchange_strong(none,&cfg);
+        explicit Lease(const RuntimeConfig& cfg) : legacy_{cfg.values_, {}} {
+            LegacySettings* none=nullptr;
+            installed=bound_.compare_exchange_strong(none,&legacy_);
         }
         Lease(const RuntimeConfig&&)=delete;
         Lease(const Lease&)=delete;
@@ -157,12 +169,19 @@ public:
     };
     const char* get(const char* name) const { return lookup(name); }
     static const char* value(const char* name) {
-        auto cfg=bound_.load();
-        return cfg?cfg->lookup(name):std::getenv(name);
+        if (!name || !*name) return nullptr;
+        auto* cfg = bound_.load();
+        if (!cfg) return std::getenv(name);
+        std::lock_guard<std::mutex> lock(cfg->mutex);
+        const auto it = cfg->values.find(name);
+        return it == cfg->values.end() ? nullptr : it->second.c_str();
     }
     static void set_default(const char* key,const char* val) {
-        if(!key || !*key || !val)return;
-        if(auto cfg=bound_.load())cfg->insert_default(key,val);
+        if (!key || !val || !tracked(key)) return;
+        if (auto* cfg = bound_.load()) {
+            std::lock_guard<std::mutex> lock(cfg->mutex);
+            cfg->values.emplace(key, val);
+        }
     }
 };
 }
