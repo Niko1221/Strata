@@ -104,7 +104,7 @@ __global__ void __launch_bounds__(256) k_pp_xq(const __nv_bfloat16* __restrict__
 
 // ---- GEMM (128x128x64, kGrpM=8 CTA L2 swizzle): y[M,N] (bf16) = (planes x) . (q * sc)^T ----
 template <bool X16, int PP_STAGES>
-__global__ void __launch_bounds__(PP_THREADS, 1)
+__global__ void __launch_bounds__(PP_THREADS, PP_STAGES == 1 ? 2 : 1)
     k_pp_gemm(const int8_t* __restrict__ ah, const int8_t* __restrict__ al, const float* __restrict__ xs, const int8_t* __restrict__ wq,
               const float* __restrict__ wsc, int M, int N, int K, __nv_bfloat16* __restrict__ y) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
@@ -163,23 +163,31 @@ __global__ void __launch_bounds__(PP_THREADS, 1)
             #pragma unroll
             for (int e = 0; e < 4; ++e) acc[i][j][e] = 0.f;
 
-    #pragma unroll
-    for (int s = 0; s < PP_STAGES - 1; ++s) {
-        if (s < KB) load_stage(s, s);
-        cp_commit();
+    if constexpr (PP_STAGES > 1) {
+        #pragma unroll
+        for (int s = 0; s < PP_STAGES - 1; ++s) {
+            if (s < KB) load_stage(s, s);
+            cp_commit();
+        }
     }
 
     const int lr = lane & 7, lmi = lane >> 3;
     for (int kb = 0; kb < KB; ++kb) {
-        cp_wait<PP_STAGES - 2>();
-        __syncthreads();
-        {
-            const int nk = kb + PP_STAGES - 1;
-            if (nk < KB) load_stage(nk % PP_STAGES, nk);
-            cp_commit();
+        if constexpr (PP_STAGES == 1) {
+            load_stage(0, kb);
+            __syncthreads();
+        } else {
+            cp_wait<PP_STAGES - 2>();
+            __syncthreads();
+            {
+                const int nk = kb + PP_STAGES - 1;
+                if (nk < KB) load_stage(nk % PP_STAGES, nk);
+                cp_commit();
+            }
         }
-        const uint32_t sb = sbase0 + (kb % PP_STAGES) * STAGE_BYTES;
-        const float* sxs = reinterpret_cast<const float*>(pp_smem + (kb % PP_STAGES) * STAGE_BYTES + (NA + 1) * PP_TILE);
+        const int stg = (PP_STAGES == 1) ? 0 : (kb % PP_STAGES);
+        const uint32_t sb = sbase0 + stg * STAGE_BYTES;
+        const float* sxs = reinterpret_cast<const float*>(pp_smem + stg * STAGE_BYTES + (NA + 1) * PP_TILE);
         const float* sws = sxs + 128;
 
         int t[4][4][4];
@@ -241,8 +249,9 @@ __global__ void __launch_bounds__(PP_THREADS, 1)
                 acc[i][j][3] = fmaf(pp_i2f<X16>(t[i][j][3]), s1 * swc[j][1], acc[i][j][3]);
             }
         }
+        if constexpr (PP_STAGES == 1) __syncthreads();
     }
-    cp_wait<0>();
+    if constexpr (PP_STAGES > 1) cp_wait<0>();
 
     #pragma unroll
     for (int i = 0; i < 4; ++i)
@@ -501,7 +510,7 @@ static void pp_gemm_launch(const int8_t* q, const float* sc, int M, int N, int K
     const bool use_sm86 = (sm86_env >= 0) ? (sm86_env != 0) : (g_pp_major == 8 && g_pp_minor < 9);
     if (use_sm86) pp_gemm_launch_sm86<X16>(q, sc, M, N, K, y, st);
     else if (g_pp_major >= 8) pp_gemm_launch_ns<X16, 3>(q, sc, M, N, K, y, st);
-    else pp_gemm_launch_ns<X16, 2>(q, sc, M, N, K, y, st);  // Turing: 64 KB of shared memory per block at most
+    else pp_gemm_launch_ns<X16, 1>(q, sc, M, N, K, y, st);  // Turing sm_75: no cp.async -> NS=1 halves SMEM (25 KiB X16 / 17 KiB X8) for 2x occupancy
 }
 
 void launch_pp_gemm_bf16(const int8_t* q, const float* sc, const __nv_bfloat16* x, int M, int N, int K, bool fwht, bool act, float cs,
