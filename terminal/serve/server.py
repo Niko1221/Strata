@@ -609,10 +609,12 @@ def cautious_env_for_arch(archs: list[str] | tuple[str, ...] | None, stage: int 
     return out
 
 
-def strip_draft_args(args: list[str]) -> list[str]:
-    """A15: remove drafting flags (`--mtp`, `--draft`, `--dflash2`, `--spec`, `--suffix-draft`, `--lookup-max-t`) for safe restart."""
+def strip_draft_args(args: list[str], *, hy4_flash: bool = False) -> list[str]:
+    """A15: disable drafting for a cautious restart using the engine's own flags."""
     out: list[str] = []
     drop_val = {"--mtp", "--mtp-auto", "--draft", "--dflash2", "--spec", "--spec-min-p", "--suffix-draft", "--lookup-max-t"}
+    if hy4_flash:
+        drop_val.update({"--draft-model", "--draft-max", "--draft-window", "--draft-tokens"})
     raw = [str(a) for a in (args or ())]
     i = 0
     while i < len(raw):
@@ -621,7 +623,8 @@ def strip_draft_args(args: list[str]) -> list[str]:
             continue
         out.append(raw[i])
         i += 1
-    out += ["--spec", "1", "--suffix-draft", "0", "--lookup-max-t", "0"]
+    # Hy4 rejects an orphaned DFly model and can rediscover it unless explicitly disabled.
+    out += ["--draft", "off"] if hy4_flash else ["--spec", "1", "--suffix-draft", "0", "--lookup-max-t", "0"]
     return out
 
 
@@ -7082,7 +7085,7 @@ class Service:
         drop_drafts = (not cautious_env) or (deaths_24h >= 3)
         parts = list(spawn)
         if drop_drafts and isinstance(parts[1], list):
-            parts[1] = strip_draft_args(parts[1])
+            parts[1] = strip_draft_args(parts[1], hy4_flash=getattr(self, "family", None) == "hy4-flash")
         if cautious_env:
             if len(parts) > 3 and isinstance(parts[3], dict):
                 parts[3] = {**parts[3], **cautious_env}
