@@ -1042,6 +1042,23 @@ int run_impl(int argc, char** argv) {
         std::fprintf(stderr, "hy4_flash: no --model / --native; this path is only reached with one\n");
         return 2;
     }
+    // #12158: Detect legacy `.strata` packs immediately with an actionable message instead of `not a GGUF file (bad magic)`.
+    {
+        std::ifstream probe(path, std::ios::binary);
+        char magic[8] = {};
+        const std::string pstr(path);
+        const bool ext_strata = pstr.size() >= 7 && pstr.compare(pstr.size() - 7, 7, ".strata") == 0;
+        const bool magic_strata = probe.read(magic, 8) && std::memcmp(magic, "STRATA\0\x01", 8) == 0;
+        if (magic_strata || ext_strata) {
+            std::fprintf(stderr,
+                         "hy4_flash: %s is a legacy Hy4-Flash .strata pack, not a GGUF file; "
+                         "this binary (`strata-hy4-gguf`) runs Hy4.1-Flash GGUF files. "
+                         "Run `.strata` SQ packs with the `.strata`-capable `strata-hy4` binary, "
+                         "or switch to a Hy4.1-Flash GGUF build.\n",
+                         path);
+            return 2;
+        }
+    }
 
     // --hy4-device N / STRATA_HY4_FLASH_DEVICE: run on that CUDA device (the guard makes it current for the whole call and puts the old one back).
     // Not given: no cudaSetDevice at all, the engine runs on the process default exactly as before. --hy4-peer-device N /

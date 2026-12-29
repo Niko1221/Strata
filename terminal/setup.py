@@ -16346,8 +16346,11 @@ def install_hy4_flash_gguf(a, family, model, gpu, hip, amd, cuda_tk, multi, port
     llama, eng, meta, lib_dirs, gpu, _vision = engine_step(a, gpu, hip, amd, cuda_tk, "none")
     if meta.get("component") == "missing":
         fail("no Strata Hy4.1-Flash engine is installed yet", "update the engine (the app: Settings, Engine; the Terminal: strata update), then set this model up again")
+    hy4_gguf_exe_name = "strata-hy4-gguf.exe" if os.name == "nt" else "strata-hy4-gguf"
     hy4_exe_name = "strata-hy4.exe" if os.name == "nt" else "strata-hy4"
-    engine_program = Path(eng) / hy4_exe_name
+    engine_program = Path(eng) / hy4_gguf_exe_name
+    if not engine_program.is_file():
+        engine_program = Path(eng) / hy4_exe_name
     if not engine_program.is_file():
         engine_program = Path(eng) / EXE
     why = hy4_flash.gguf_refusal(engine_program) if engine_program.is_file() else None

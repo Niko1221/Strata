@@ -795,21 +795,47 @@ def _metal_defaults(s, src: Path | None) -> None:
 
 def _source_builds(src: Path) -> list[Path]:
     """The engine programs a source checkout may hold (the names carry .exe on Windows, and a Visual Studio build sits in Release/)."""
-    names = ("strata-hy4.exe", "strata-hy4", "strata-hy4-sycl.exe", "strata-hy4-sycl", "strata.exe", "strata") if os.name == "nt" else ("strata-hy4", "strata-hy4-sycl", "strata")
+    # #12158: Prefer `strata-hy4-gguf` when both legacy SQ (`strata-hy4`) and GGUF-native (`strata-hy4-gguf`)
+    # targets exist side-by-side in the same build tree or component directory.
+    names = (
+        ("strata-hy4-gguf.exe", "strata-hy4-gguf", "strata-hy4.exe", "strata-hy4",
+         "strata-hy4-sycl.exe", "strata-hy4-sycl", "strata.exe", "strata")
+        if os.name == "nt"
+        else ("strata-hy4-gguf", "strata-hy4", "strata-hy4-sycl", "strata")
+    )
     folders = (src.parent / "engine/build", src.parent / "build", src / "build", src / "build/Release",
                src.parent / "engine/build/Release", src / "build-4090", src / "build-local-h20")
     return [folder / name for folder in folders for name in names]
 
 
+def gguf_sibling_of(exe: Path | str | None) -> Path | None:
+    """#12158: Given a `strata-hy4[.exe]` binary in a dual-target package/build, return the sibling
+    `strata-hy4-gguf[.exe]` if `exe` lacks GGUF support and the sibling exists with GGUF support."""
+    if not exe:
+        return None
+    p = Path(exe)
+    if not p.is_file():
+        return None
+    if "gguf" in runtime_capabilities(str(p)):
+        return None
+    sib_names = ("strata-hy4-gguf.exe", "strata-hy4-gguf") if os.name == "nt" else ("strata-hy4-gguf",)
+    for name in sib_names:
+        cand = p.with_name(name)
+        if cand.is_file() and os.access(cand, os.X_OK) and "gguf" in runtime_capabilities(str(cand)):
+            return cand.resolve()
+    return None
+
+
 def installed_engine() -> Path | None:
     """The installed Hy4.1-Flash engine program for this computer: prefers the dedicated `strata-hy4` shape engine
-    component (`shape_engine.HY4_SHAPE`) when installed, falling back to `strata-engine` (`strata.exe`/`strata`)
-    for local/unified builds. Never downloads."""
+    component (`shape_engine.HY4_SHAPE`, picking its `strata-hy4-gguf` sibling in dual SQ+GGUF packages) when
+    installed, falling back to `strata-engine` (`strata.exe`/`strata`) for local/unified builds. Never downloads."""
     try:
         from strata_control import shape_engine as se
         exe = se.find(se.HY4_SHAPE).exe
         if exe.is_file():
-            return exe
+            sib = gguf_sibling_of(exe)
+            return sib if sib is not None else exe
     except Exception:                                    # noqa: BLE001 - fall back to main engine component
         pass
     try:
