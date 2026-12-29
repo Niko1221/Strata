@@ -273,6 +273,122 @@ void test_4tier_host_ram_wddm_ttm_and_uma_guards() {
         CHECK(!res.auto_enabled);
         CHECK(std::strcmp(res.reason, "disabled") == 0);
     }
+    // 6. Explicit --kv-resident 0 (kv_resident_given=true, asked_kv_resident=0) disables auto KV-spill:
+    {
+        for (const int batch : {0, 16}) {
+            auto in = make_q4_case(batch ? 24 : 8, 262144, batch, 64, 96, 12, false, true);
+            in.asked_kv_resident = 0;
+            in.kv_resident_given = true;
+            auto res = kas::plan_auto_kv_spill(in, [&](int64_t w) { return mock_q4lite_total_sessions(262144, w, batch); });
+            CHECK(!res.auto_enabled);
+            CHECK(!res.lifted_explicit);
+            CHECK(res.chosen_kv_resident == 0);
+            CHECK(std::strcmp(res.reason, "explicit_off") == 0);
+        }
+    }
+}
+
+void test_10908_and_11275_unified_ram_rule() {
+    // Unified rule (#10908 + #11275 / Q4-74):
+    // 1. 32 GB laptop (#10908): 15.0 GiB experts, 18.4..19.0 GiB free -> experts fit alone,
+    //    so KV gets avail - experts - 2 GiB = 1.4..2.0 GiB (easily keeping its 0.70 GiB KV,
+    //    and strictly monotonic non-decreasing with no cliff across experts + os_res!).
+    {
+        kas::HostKvCeilingInput h{};
+        h.host_mem_known = true;
+        h.total_phys_ram = 31ull * GiB;   // 30.6 GiB usable on a 32 GB laptop
+        h.later_host_bytes = 15ull * GiB;
+        h.is_windows = false;
+
+        uint64_t prev = 0;
+        for (uint64_t mib = 15 * 1024; mib <= 28 * 1024; mib += 128) {
+            h.avail_host_ram = mib * MiB;
+            const uint64_t cur = kas::compute_host_kv_pin_ceiling(h);
+            CHECK(cur >= prev);
+            prev = cur;
+        }
+        h.avail_host_ram = 18ull * GiB + 410ull * MiB;   // 18.4 GiB
+        const uint64_t cap_184 = kas::compute_host_kv_pin_ceiling(h);
+        h.avail_host_ram = 19ull * GiB;                  // 19.0 GiB
+        const uint64_t cap_190 = kas::compute_host_kv_pin_ceiling(h);
+        CHECK(cap_184 >= 1400ull * MiB && cap_184 < 1500ull * MiB);   // ~1.4 GiB >= 0.70 GiB KV
+        CHECK(cap_190 == 2ull * GiB);                                 // 19 - 15 - 2 = 2.0 GiB
+        CHECK(cap_190 >= cap_184);
+
+        // End-to-end across +0.6 GiB step at 19.8 -> 20.4 GiB with 16 GiB experts: KV streaming stays ON!
+        auto in_lo = make_q4_case(8, 131072, 0, 19, 32, 16, false, false);
+        in_lo.host_ceiling.avail_host_ram = 19ull * GiB + 819ull * MiB;   // 19.8 GiB -> 1.8 GiB cap (>= 1.29 GiB 128K KV)
+        auto in_hi = in_lo;
+        in_hi.host_ceiling.avail_host_ram = 20ull * GiB + 410ull * MiB;   // 20.4 GiB -> 2.4 GiB cap
+        const auto res_lo = kas::plan_auto_kv_spill(in_lo, [&](int64_t w) { return mock_q4lite_total_sessions(131072, w, 0); });
+        const auto res_hi = kas::plan_auto_kv_spill(in_hi, [&](int64_t w) { return mock_q4lite_total_sessions(131072, w, 0); });
+        CHECK(res_lo.auto_enabled && res_hi.auto_enabled);
+        CHECK(res_hi.chosen_kv_resident == res_lo.chosen_kv_resident);
+        CHECK(res_hi.chosen_expert_slots == res_lo.chosen_expert_slots);
+    }
+
+    // 2. 48 GB RAM PC (#11275): 39.97 GiB full expert arena, ~41-44 GiB available RAM, 3.09 GiB KV demand.
+    //    Old max(full_cap, spill_cap) gave 40% share (~14.8 GiB) and evicted the full expert arena (-30% decode)!
+    //    Unified rule sees experts fit alone (±1 GiB) and limits KV to avail - experts - 2 GiB (< 3.09 GiB),
+    //    protecting 100% RAM expert residency until >= ~45.1 GiB is genuinely free.
+    {
+        kas::HostKvCeilingInput h{};
+        h.host_mem_known = true;
+        h.total_phys_ram = 48ull * GiB;
+        h.later_host_bytes = 39ull * GiB + 993ull * MiB;  // 39.97 GiB
+        h.is_windows = false;
+        const uint64_t kv_need_11275 = 3ull * GiB + 92ull * MiB;  // 3.09 GiB
+
+        // Within ±1 GiB tolerance below experts (39.2 GiB free): still treated as experts-fit-alone -> 0 GiB KV cap!
+        h.avail_host_ram = 39ull * GiB + 205ull * MiB;
+        CHECK(kas::compute_host_kv_pin_ceiling(h) == 0);
+
+        // 43 GiB free: 43 - 39.97 - 2 = 1.03 GiB < 3.09 GiB -> refuses 3.09 GiB KV, experts stay in RAM!
+        h.avail_host_ram = 43ull * GiB;
+        const uint64_t cap_43 = kas::compute_host_kv_pin_ceiling(h);
+        CHECK(cap_43 < kv_need_11275);
+        CHECK(cap_43 > 1000ull * MiB && cap_43 < 1100ull * MiB);
+
+        // 45.5 GiB free: 45.5 - 39.97 - 2 = 3.53 GiB >= 3.09 GiB -> both full experts and KV fit cleanly!
+        h.avail_host_ram = 45ull * GiB + 512ull * MiB;
+        CHECK(kas::compute_host_kv_pin_ceiling(h) >= kv_need_11275);
+
+        // End-to-end 48 GB PC (non-lazy e.g. Windows / eager 256K C1 ~2.58 GiB KV on 16 GB GPU with 40 GiB experts, 43 GiB free):
+        // 43 - 40 - 2 = 1.0 GiB < 2.58 GiB -> keeps full KV in VRAM (host_ram_insufficient) instead of evicting experts!
+        auto in48 = make_q4_case(16, 262144, 0, 43, 48, 40, false, false);
+        const auto res48 = kas::plan_auto_kv_spill(in48, [&](int64_t w) { return mock_q4lite_total_sessions(262144, w, 0); });
+        CHECK(!res48.auto_enabled);
+        CHECK(std::strcmp(res48.reason, "host_ram_insufficient") == 0);
+    }
+
+    // 3. 32 GB RAM PC when experts do NOT fit alone (e.g. Ultra 28 GiB on 32 GB host, 22 GiB free):
+    //    22 + 1 = 23 < 28 -> 40% share cap applies -> min(22 - 6, 40% * (22 - 4)) = 7.2 GiB -> allows KV spill!
+    {
+        kas::HostKvCeilingInput h{};
+        h.host_mem_known = true;
+        h.total_phys_ram = 32ull * GiB;
+        h.avail_host_ram = 22ull * GiB;
+        h.later_host_bytes = 28ull * GiB;
+        const uint64_t cap = kas::compute_host_kv_pin_ceiling(h);
+        CHECK(cap == (18ull * GiB) * 2ull / 5ull);  // 7.2 GiB
+    }
+
+    // 4. 64 GB and 96 GB RAM PCs: ample room beside full experts -> allows full KV spill (C1 512K & C8/C16)!
+    {
+        kas::HostKvCeilingInput h64{};
+        h64.host_mem_known = true;
+        h64.total_phys_ram = 64ull * GiB;
+        h64.avail_host_ram = 52ull * GiB;
+        h64.later_host_bytes = 21ull * GiB;  // Balanced
+        CHECK(kas::compute_host_kv_pin_ceiling(h64) == 29ull * GiB);  // 52 - 21 - 2
+
+        kas::HostKvCeilingInput h96{};
+        h96.host_mem_known = true;
+        h96.total_phys_ram = 96ull * GiB;
+        h96.avail_host_ram = 80ull * GiB;
+        h96.later_host_bytes = 40ull * GiB;  // UD-Q8_K_XL
+        CHECK(kas::compute_host_kv_pin_ceiling(h96) == 38ull * GiB);  // 80 - 40 - 2
+    }
 }
 
 }  // namespace
@@ -282,6 +398,7 @@ int main() {
     test_24gb_32gb_c8_c16_c32_and_512k_1m();
     test_dflash2_stream_opt_floor();
     test_4tier_host_ram_wddm_ttm_and_uma_guards();
+    test_10908_and_11275_unified_ram_rule();
     std::printf("kv_auto_spill_test: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

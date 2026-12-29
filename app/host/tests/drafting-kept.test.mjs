@@ -10,20 +10,22 @@ const source = readFileSync(fileURLToPath(new URL('../server/native-control.mjs'
 
 test('the Load saves the Drafting choice before the engine starts', () => {
   const load = source.slice(source.indexOf('async function loadEngine'), source.indexOf('const fingerprint=createHash'));
-  assert.match(load, /await prepareDrafter\(job,args,cfg,configFile,drafts,\{noSplit\}\)/);
-  const prepare = source.slice(source.indexOf('async function prepareDrafter'), source.indexOf('function rememberSetting'));
+  assert.match(load, /const preparing=prepareDrafter\(job,args,cfg,configFile,drafts,\{noSplit\}\);[\s\S]*?await preparing;/);
+  const prepare = source.slice(source.indexOf('function rememberDrafting'), source.indexOf('function rememberSetting'));
+  assert.match(prepare, /async function prepareDrafter\([^\n]*\n\s*if\(args\.onceWithout==='drafting'\)return;\n\s*try\{rememberDrafting\(args,cfg,configFile\);\}/, 'the first thing, before anything is awaited');
   assert.match(prepare, /rememberSetting\(configFile,'drafting',asked===null\|\|asked==='auto'\?null:asked\)/);
 });
 
 test('the run-config write at ready starts from the file as it is now, so the saved choice is kept', () => {
   const at = source.indexOf("instance.status='ready';instance.phase='idle';await noteDrafting(job,instance,key);");
   assert.ok(at > 0, 'the ready branch of loadEngine');
-  const ready = source.slice(at, source.indexOf('emit();ensurePoll();', at));
-  assert.match(ready, /writeModelConfig\(record\(args\.model\)\.path,\{\.\.\.savedNow\(record\(args\.model\)\.path,config\),/,
+  assert.match(source.slice(at, at + 400), /await noteContext\(job,instance,key\);const unsaved=keepChoices\(instance\);emit\(\);ensurePoll\(\);/);
+  const ready = source.slice(source.indexOf('const keepChoices='), source.indexOf("if(matching?.status==='ready'"));
+  assert.match(ready, /writeModelConfig\(configFile,\{\.\.\.savedNow\(configFile,config\),/,
     'the write at ready reads the run config again (it holds the Drafting choice the Load saved)');
-  assert.doesNotMatch(ready, /writeModelConfig\(record\(args\.model\)\.path,\{\.\.\.config,/, 'not the copy read before the choice was saved');
+  assert.doesNotMatch(ready, /writeModelConfig\(configFile,\{\.\.\.config,/, 'not the copy read before the choice was saved');
   const helper = source.slice(source.indexOf('function savedNow('), source.indexOf('function writeModelConfig('));
-  assert.match(helper, /checkedSettingsConfig\(readFileSync\(path,'utf8'\)\)/);
+  assert.match(helper, /const text=savedText\(path\);try\{return checkedSettingsConfig\(text\);\}/); assert.match(source, /savedText=path=>\{try\{return retryLocked\(\(\)=>readFileSync\(path,'utf8'\)\)/);
   assert.match(helper, /catch\{return fallback;\}/);
 });
 
@@ -38,7 +40,7 @@ test('after an app restart the Models screen shows the saved Drafting choice: th
 test('both Drafting controls outlive the Models page, like the applied settings signature', () => {
   const screen = readFileSync(new URL('../src/components/NativeModels.tsx', import.meta.url), 'utf8');
   assert.match(screen, /\[drafting, setDrafting\] = useKept\('models\.drafting', 'auto'\)/);
-  assert.match(screen, /\[lingMtp, setLingMtp\] = useKept\('models\.lingMtp', 'auto'\)/, 'Qwen4 and Ling use the MTP control');
+  assert.match(screen, /\[preferredLayer, setLingMtp\] = useKept\('models\.lingMtp', 'auto'\)/, 'Qwen4 and Ling use the MTP control');
 });
 
 test('#8350 Loop (Qwen4) and the Ling expert skip outlive the Models page too', () => {

@@ -17,7 +17,7 @@ const entry = `
   export { polishEnglishActivity } from './src/components/Deliverables';
   export { activeStatusWords } from './src/lib/live-status';
   export { lastReasoningLine } from './src/lib/reasoning';
-  export { splitExpiredArchivedSessions, ARCHIVED_CHAT_RETENTION_MS } from './src/lib/store';
+  export { expiredTrash, TRASH_RETENTION_MS } from './src/lib/store';
   export { setTranslationLanguage } from './src/lib/i18n';
 `;
 const built = await build({
@@ -33,7 +33,7 @@ const built = await build({
 });
 const tmp = mkdtempSync(join(tmpdir(), 'strata-live-ux-test-'));
 writeFileSync(join(tmp, 'mod.mjs'), built.outputFiles[0].text);
-const { compactDirLabel, polishEnglishActivity, activeStatusWords, lastReasoningLine, splitExpiredArchivedSessions, ARCHIVED_CHAT_RETENTION_MS, setTranslationLanguage } =
+const { compactDirLabel, polishEnglishActivity, activeStatusWords, lastReasoningLine, expiredTrash, TRASH_RETENTION_MS, setTranslationLanguage } =
   await import(pathToFileURL(join(tmp, 'mod.mjs')).href);
 rmSync(tmp, { recursive: true, force: true });
 
@@ -117,7 +117,7 @@ test('activeStatusWords stays truthful before answer text arrives and avoids pas
   assert.equal(activeStatusWords(waitingFrame, 0, { completedStages: 3, enginePhase: 'idle' }), 'Generating next step…');
 });
 
-test('UI source contracts: deduplicated deliverables, sticky mode, protected model picker, right-docked scroll pill, and remaining-free PC bar', () => {
+test('UI source contracts: deduplicated deliverables, per-chat mode, protected model picker, right-docked scroll pill, and remaining-free PC bar', () => {
   const chatSrc = readFileSync(join(root, 'src/screens/Chat.tsx'), 'utf8');
   assert.doesNotMatch(chatSrc, /<EditedFiles\b/, 'Chat.tsx no longer renders a duplicate EditedFiles block below FileCards');
 
@@ -126,7 +126,8 @@ test('UI source contracts: deduplicated deliverables, sticky mode, protected mod
   assert.match(deliverablesSrc, /pinnedFrameRef/);
 
   const composerSrc = readFileSync(join(root, 'src/components/ComposerControls.tsx'), 'utf8');
-  assert.match(composerSrc, /setChatDefaults\(\{ mode: option\.value \}\)/);
+  assert.doesNotMatch(composerSrc, /setChatDefaults\(/, 'Only Settings may change permission defaults');
+  assert.match(composerSrc, /setChatPreferences\(.*mode: option\.value/);
 
   const toolbarSrc = readFileSync(join(root, 'src/components/ChatToolbar.tsx'), 'utf8');
   assert.match(toolbarSrc, /className="chat-folder-pill"/);
@@ -142,30 +143,31 @@ test('UI source contracts: deduplicated deliverables, sticky mode, protected mod
   assert.match(liquidCss, /\.st-toasts \{\s*top: 72px;/);
 });
 
-test('Tasks Board and Schedule use info hover popovers without model banner, search includes archived chats, archived chats expire after 7 days, and Chat modes use unboxed duotone icons', () => {
+test('Tasks Board and Schedule use keyboard-accessible info popovers without model banner, search includes archived chats, only Trash expires after 7 days, and Chat modes use unboxed duotone icons', () => {
   const tasksSrc = readFileSync(join(root, 'src/screens/Tasks.tsx'), 'utf8');
   assert.doesNotMatch(tasksSrc, /Tasks run on a model loaded on this computer\. Load one in Models\./);
   assert.match(tasksSrc, /function TasksInfoPopover\(/);
-  assert.match(tasksSrc, /view === 'board' \? <TasksInfoPopover label=\{tr\("How the board works"\)\}/);
-  assert.match(tasksSrc, /: <TasksInfoPopover label=\{tr\("How scheduled tasks work"\)\}/);
-
+  assert.match(tasksSrc, /aria-haspopup="dialog"/);
+  assert.match(tasksSrc, /<TasksInfoPopover\s+label=\{tr\('How the board works'\)\}/);
+  assert.match(tasksSrc, /<TasksInfoPopover\s+label=\{tr\('How scheduled tasks work'\)\}/);
   const boardSrc = readFileSync(join(root, 'src/components/TaskBoard.tsx'), 'utf8');
-  assert.doesNotMatch(boardSrc, /className="upnext"/, 'Board tab leaves upcoming scheduled runs to Schedule tab');
+  assert.match(boardSrc, /tr\('Up next'\)/, 'Board previews the next scheduled runs');
 
   const sidebarSrc = readFileSync(join(root, 'src/app/Sidebar.tsx'), 'utf8');
   assert.doesNotMatch(sidebarSrc, /Include archived chats/, 'Search modal includes archived chats by default without checkbox');
-  assert.match(sidebarSrc, /allMatching\.map\(/);
+  assert.match(sidebarSrc, /allMatching\.slice\(0, list\.end\)\.map\(/);
+  assert.match(sidebarSrc, /list\.more\(allMatching\.length\)/, 'all matching chats remain reachable');
 
   const now = Date.parse('2026-12-10T12:00:00Z');
   const base = { title: 't', createdAt: '2026-11-01T00:00:00Z', updatedAt: '2026-11-01T00:00:00Z', messages: [], workspace: 'w', tokensIn: 0, tokensOut: 0 };
-  const { kept, expired } = splitExpiredArchivedSessions([
+  const expired = expiredTrash([
     { ...base, id: 'active-old', archived: false },
-    { ...base, id: 'archived-recent', archived: true, archivedAt: new Date(now - ARCHIVED_CHAT_RETENTION_MS + 60_000).toISOString() },
-    { ...base, id: 'archived-expired', archived: true, archivedAt: new Date(now - ARCHIVED_CHAT_RETENTION_MS - 1_000).toISOString() },
-    { ...base, id: 'archived-live', archived: true, archivedAt: new Date(now - ARCHIVED_CHAT_RETENTION_MS - 50_000).toISOString() },
-  ], now, new Set(['archived-live']));
-  assert.deepEqual(kept.map(s => s.id), ['active-old', 'archived-recent', 'archived-live']);
-  assert.deepEqual(expired.map(s => s.id), ['archived-expired']);
+    { ...base, id: 'archived', archived: true, archivedAt: new Date(0).toISOString() },
+    { ...base, id: 'recent', trashedAt: new Date(now - TRASH_RETENTION_MS + 60_000).toISOString() },
+    { ...base, id: 'expired', trashedAt: new Date(now - TRASH_RETENTION_MS - 1_000).toISOString() },
+    { ...base, id: 'live', trashedAt: new Date(now - TRASH_RETENTION_MS - 50_000).toISOString() },
+  ], now, new Set(['live']));
+  assert.deepEqual(expired.map(s => s.id), ['expired']);
 
   const duoSrc = readFileSync(join(root, 'src/components/ModeDuotoneIcon.tsx'), 'utf8');
   assert.match(duoSrc, /mode-duo--chat/);

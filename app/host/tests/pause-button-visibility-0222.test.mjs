@@ -46,7 +46,7 @@ test('the sidebar update card renders the button only while an update waits or t
   assert.match(sidebar, /<SidebarUpdateCard collapsed=\{collapsed\}\/>/);
   assert.doesNotMatch(bar, /'Pause for update'/, 'moved out of top-right chat header into sidebar');
   assert.match(card, /const updateWaiting = useStrataUpdateWaiting\(\);/);
-  assert.match(card, /if \(!paused && !updateWaiting && !runningJob && !starting\) return null;/);
+  assert.match(card, /if \(!paused && !updateWaiting && !runningJob && !stage\) return null;/);
   assert.match(card, /tr\(isResumeOnly \? 'Resume agents' : 'Update available'\)/);
 });
 

@@ -611,9 +611,65 @@ DIE_WITH_MISSES = 3         # consecutive looks, a second apart, at a process th
 STATUS_RPC_TIMEOUT = 10.0   # seconds one status question may take; a busy owner is asked again until the start's wait is over (#5177)
 VERIFY_BUDGET = 180.0       # seconds an engine that says it is up may take to answer its first token, whatever is left of the load wait (#5177 #5059)
 STOP_KILL_GRACE = 8.0       # seconds past shutdown_timeout the host waits for its server to end before it kills the tree (Host._stop_child)
+STOP_KILL_GRACE_WSL2 = 15.0 # #11044: extra teardown grace on WSL2 where GPU/pinned-RAM release can take up to 60 s
+SHUTDOWN_TIMEOUT_DEFAULT = 30.0
+SHUTDOWN_TIMEOUT_WSL2 = 60.0
 STOP_REAP_WAIT = 10.0       # seconds it then waits for the killed tree to be gone
 STOP_SETTLE = 12.0          # seconds a server that ended with a non-zero code is given to let go of its port before the stop is called failed (R3: rc=1, down seconds later)
 MAX_START_WAIT = 1800     # seconds a start may wait for the model: a 250 GB set on a slow disk needs more than 10 minutes (#3949)
+
+
+def _is_wsl2(env=None) -> bool:
+    """True under Linux WSL2 (#11044)."""
+    if not sys.platform.startswith("linux"):
+        return False
+    src = os.environ if env is None else env
+    if src.get("WSL_DISTRO_NAME") or src.get("WSL_INTEROP"):
+        return True
+    try:
+        return "microsoft" in Path("/proc/version").read_text(encoding="utf-8", errors="ignore").lower()
+    except OSError:
+        return False
+
+
+def default_shutdown_timeout_s(env=None) -> float:
+    """Default host shutdown_timeout (#11044): STRATA_SHUTDOWN_TIMEOUT_S -> 60 s on WSL2 -> 30 s."""
+    src = os.environ if env is None else env
+    raw = str(src.get("STRATA_SHUTDOWN_TIMEOUT_S", "") or "").strip()
+    if raw:
+        try:
+            v = float(raw)
+            if v > 0:
+                return v
+        except ValueError:
+            pass
+    return SHUTDOWN_TIMEOUT_WSL2 if _is_wsl2(src) else SHUTDOWN_TIMEOUT_DEFAULT
+
+
+def stop_kill_grace_s(env=None) -> float:
+    """Extra grace past shutdown_timeout before killing the server tree (#11044)."""
+    src = os.environ if env is None else env
+    raw = str(src.get("STRATA_STOP_KILL_GRACE_S", "") or "").strip()
+    if raw:
+        try:
+            v = float(raw)
+            if v >= 0:
+                return v
+        except ValueError:
+            pass
+    if STOP_KILL_GRACE != 8.0:
+        return float(STOP_KILL_GRACE)
+    return STOP_KILL_GRACE_WSL2 if _is_wsl2(src) else float(STOP_KILL_GRACE)
+
+
+def effective_stop_wait_s(shutdown_timeout: float, env=None) -> float:
+    """Total wait before Host._stop_child kills the server tree (#11044).
+    On WSL2, raises the legacy 30 + 8 = 38 s default to at least 75 s (above the 60 s engine quit wait)."""
+    grace = stop_kill_grace_s(env)
+    base = float(shutdown_timeout)
+    if _is_wsl2(env) and base == SHUTDOWN_TIMEOUT_DEFAULT and STOP_KILL_GRACE == 8.0:
+        base = max(base, default_shutdown_timeout_s(env))
+    return base + grace
 
 
 #: #5400: words in a failed start that say the model did not fit (a refusal of this PC, not a broken engine): no fallback to the previous engine.
@@ -621,7 +677,7 @@ _NO_ROOM = re.compile(r"out of memory|not enough (?:free |graphics |gpu |video )
                       r"hipErrorOutOfMemory|cannot allocate memory|MemoryError|address already in use|port .* (?:in use|busy)", re.I)
 
 
-def start(name: str, *, wait: float = 300, shutdown_timeout: float = 30,
+def start(name: str, *, wait: float = 300, shutdown_timeout: float | None = None,
           expected_profile_revision: str | None = None,
           expected_source_sha256: str | None = None,
           die_with_pid: int | None = None, on_status=None) -> dict:
@@ -629,6 +685,8 @@ def start(name: str, *, wait: float = 300, shutdown_timeout: float = 30,
     (memory was short then) is proven by this start: ready clears that; a failure of the engine itself goes back to the previous engine and starts
     once more, within the same wait. Never a loop: one switch back, and only for that engine."""
     began = time.monotonic()
+    if shutdown_timeout is None:
+        shutdown_timeout = default_shutdown_timeout_s()
     kw = dict(shutdown_timeout=shutdown_timeout, expected_profile_revision=expected_profile_revision,
               expected_source_sha256=expected_source_sha256, die_with_pid=die_with_pid, on_status=on_status)
     try:
@@ -1229,7 +1287,7 @@ class Host:
         else:
             child.send_signal(signal.SIGTERM)
         try:
-            code = child.wait(timeout=self.shutdown_timeout + STOP_KILL_GRACE)
+            code = child.wait(timeout=effective_stop_wait_s(self.shutdown_timeout))
         except subprocess.TimeoutExpired:
             self._kill_child_tree()
             try:

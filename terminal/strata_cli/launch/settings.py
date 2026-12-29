@@ -149,7 +149,8 @@ def is_hy4_gguf(s) -> bool:
     if s.family != "hy4-flash":
         return False
     from strata_control import hy4_gguf
-    gguf_model = bool(s.model and (hy4_gguf.is_build(s.model) or hy4_gguf.is_pending_build(s.model) or hy4_gguf.is_legacy_build(s.model)))
+    gguf_model = bool(s.model and (hy4_gguf.is_build(s.model) or hy4_gguf.is_pending_build(s.model)
+                                   or hy4_gguf.is_legacy_build(s.model) or hy4_gguf.is_gsq_rco_build(s.model)))
     if s.model_path:
         path = Path(s.model_path).expanduser()
         if path.is_dir():
@@ -166,6 +167,14 @@ def is_hy4_gguf_local(s) -> bool:
     return is_hy4_gguf(s) and bool(s.model_path or s.engine_path or s.pack_path)
 
 
+def tuning_applies(family: str | None, model: str | None) -> bool:
+    """Whether launch can run the tuner for this model choice (matches Runner.is_native_strata_family)."""
+    if family == "qwen4-35b-a3b":
+        from strata_control import qwen4_family
+        return qwen4_family.is_gguf_build(model)
+    return family not in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "nemochonk", "glimmer", "muse-glimmer", "deepseek41", "deepseek-v4.1-flash")
+
+
 @dataclass
 class LaunchSettings:
     """Every choice of `strata launch`. `None` means "the recommendation for this computer"."""
@@ -178,8 +187,11 @@ class LaunchSettings:
     custom_label: str | None = None            # the display name the person gave that build (--custom-label); setup writes it into the run config
     engine_path: str | None = None           # hy4-flash source build, kept in saved launch presets
     pack_path: str | None = None
+    engram_path: str | None = None            # hy4-flash separate Engram GGUF (e.g. GSQ-RCO ngram.gguf)
     expert_vram: float | None = None           # hy4-flash resident expert budget, GiB
     resident_experts: bool = False             # split hy4-flash trunk experts across GPU and RAM
+    kv_resident: int | None = None             # --kv-resident N: resident KV cells in VRAM (0=off, >0=cells; Qwen4, NemoChonk, Hy4.1)
+    kv_grow: bool | None = None                # --kv-grow / --no-kv-grow: elastic VMM KV cache growth (Qwen4, NemoChonk)
     dfly_model: str | None = None             # external hy4-flash draft GGUF
     draft_tokens: int | None = None            # hy4-flash speculative tokens per verify window (1..7)
     data_dir: str | None = None                # where model files are stored (None: the Strata default)
@@ -188,6 +200,7 @@ class LaunchSettings:
     context: int | None = None
     kv: str | None = None                      # None = int8 above 8K, as setup
     vision: str | None = None                  # None = the default (on when the model can read pictures and the engine has the reader), off | on | gpu | cpu
+    vision_tokens: int | None = None           # explicit budget for a separate picture reader
     parallel: int | None = None                # None = fit to the card
     drafting: str | None = None                # None = Auto (recommended): the table in strata_control/drafting.py; mtp | dflash2 | off choose one. Saved in the launch config
     draft_vocab: str | None = None              # setup's token subset for the MTP/DFlash2 draft head
@@ -224,6 +237,8 @@ class LaunchSettings:
 
     def to_dict(self, *, with_key: bool = True) -> dict[str, Any]:
         d = {"schema": SCHEMA, **asdict(self)}
+        if self.vision_tokens is None:
+            d.pop("vision_tokens")
         if not with_key:
             d["api_key"] = "set" if self.api_key else None
         return d
@@ -987,14 +1002,24 @@ def flags_text(s: LaunchSettings, *, preset: str | None = None) -> str:
             value = getattr(s, key)
             if value is not None:
                 parts.append(f'--{key.replace("_", "-")} "{value}"')
+        if s.engram_path:
+            parts.append(f'--engram "{s.engram_path}"')
         if s.resident_experts:
             parts.append("--resident-experts")
+        if s.kv_resident is not None:
+            parts.append(f"--kv-resident {s.kv_resident}")
+        if s.kv_grow is True:
+            parts.append("--kv-grow")
+        elif s.kv_grow is False:
+            parts.append("--no-kv-grow")
         if s.context:
             parts.append(f"--context {context_label(s.context).lower()}")
         if s.kv:
             parts.append(f"--kv {s.kv}")
         if s.vision:
             parts.append(f"--vision {s.vision}")
+        if s.vision_tokens is not None:
+            parts.append(f"--vision-tokens {s.vision_tokens}")
         if s.parallel:
             parts.append(f"--parallel {s.parallel}")
         if s.mtp:

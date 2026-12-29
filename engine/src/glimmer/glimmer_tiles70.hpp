@@ -26,11 +26,15 @@ enum Kind : int { kNone = 0, kIQ3S, kIQ3XXS, kIQ2S, kIQ2XS, kIQ2XXS, kQ3K, kQ2K,
 // True only when device `dev` is sm_70 AND the loaded CUDA module contains compiled sm_70 device code.
 bool has_sm70_device_code(int dev);
 
-// Pre-initialize and ref-count lookup tables on device `dev` before CUDA graph capture.
-// Safe no-op on non-Volta devices or builds without compiled sm_70 device code.
-void init_device_tables(int dev);
+// Worst-case deterministic split-K partial scratch float count for T <= max_T (splits > 1).
+size_t split_scratch_floats_needed(int max_T, int target_blocks = kDefaultTargetBlocks,
+                                   int warps_in = kDefaultWarps) noexcept;
 
-// Decrement ref-count and free lookup tables on device `dev` once no engine uses them.
+// Pre-initialize and ref-count lookup tables and deterministic split-K scratch on device `dev`
+// before CUDA graph capture. Safe no-op on non-Volta devices or builds without compiled sm_70 code.
+void init_device_tables(int dev, size_t min_split_floats = 0);
+
+// Decrement ref-count and free lookup tables and split-K scratch on device `dev` once no engine uses them.
 void release_device_tables(int dev);
 
 // The tile format of a GGUF type, kNone when it has none, the shape does not fit (n_in % 256, n_out % 16),

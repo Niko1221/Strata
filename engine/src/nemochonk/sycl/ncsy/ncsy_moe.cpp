@@ -59,8 +59,7 @@ void Engine::moe_early_start(int lid, int Tn) {
     int slot = 0;
     for (size_t i = 0; i < moe_lids.size(); ++i) if (moe_lids[i] == lid) slot = static_cast<int>(i);
     const double t0 = now_s();
-    { const Tensor& t = T(pf + "gate.weight"); mm(t.code, t.dev, t.rows, t.cols, xsc, glog, Tn); }
-    moe_route(q, glog, reinterpret_cast<const float*>(T(pf + "router_biases").dev), idx_d, wts, Tn, 3.16f);
+    route_moe(pf, xsc, Tn);
     { const Tensor& t = T(pf + "routed_expert_down_proj.weight"); mm(t.code, t.dev, t.rows, t.cols, xsc, zin, Tn); }
     if (Tn == 1 || (Tn >= 7 && n_resident + n_ram < 4096)) {
         q.memcpy(idx_h, idx_d, static_cast<size_t>(Tn) * 10 * sizeof(int32_t));
@@ -383,9 +382,16 @@ void Engine::moe_early_finish(int lid, int Tn) {
 
     t0 = now_s();
     const float* rnw = has(pf + "routed_expert_norm.weight") ? reinterpret_cast<const float*>(T(pf + "routed_expert_norm.weight").dev) : nullptr;
-    if (Tn == 1) moe_combine_rms1(q, eo, wts, zr, rnw, zn, 1e-5f);
-    else { moe_combine(q, eo, wts, zr, Tn); rms_rows(q, zr, rnw, zn, Tn, 768, 1e-5f); }
-    { const Tensor& t = T(pf + "routed_expert_up_proj.weight"); mm(t.code, t.dev, t.rows, t.cols, zn, ur, Tn); }
+    const Tensor& tup = T(pf + "routed_expert_up_proj.weight");
+    if (xe2.norm3_on && is_xe2_iq(tup.code) && Tn > 1) {
+        moe_combine(q, eo, wts, zr, Tn);
+        xe2.norm3_rms_q8k(q, zr, rnw, nullptr, Tn, 768, 1e-5f);
+        xe2.iq_gemm_prequant(q, tup.code, tup.dev, ur, Tn, tup.rows, tup.cols);
+    } else {
+        if (Tn == 1) moe_combine_rms1(q, eo, wts, zr, rnw, zn, 1e-5f);
+        else { moe_combine(q, eo, wts, zr, Tn); rms_rows(q, zr, rnw, zn, Tn, 768, 1e-5f); }
+        mm(tup.code, tup.dev, tup.rows, tup.cols, zn, ur, Tn);
+    }
     add_out(q, uf, ur, us, static_cast<size_t>(Tn) * D);
     tick("moe_shared", t0);
 }
@@ -416,8 +422,7 @@ void Engine::moe_layer(int lid, int Tn) {
         shared_done = true;
         ev_pf_route.wait();
     } else {
-        { const Tensor& t = T(pf + "gate.weight"); mm(t.code, t.dev, t.rows, t.cols, xa, glog, Tn); }
-        moe_route(q, glog, reinterpret_cast<const float*>(T(pf + "router_biases").dev), idx_d, wts, Tn, 3.16f);
+        route_moe(pf, xa, Tn);
         { const Tensor& t = T(pf + "routed_expert_down_proj.weight"); mm(t.code, t.dev, t.rows, t.cols, xa, zin, Tn); }
         if (!dasync && !vasync) q.memcpy(idx_h, idx_d, static_cast<size_t>(Tn) * 10 * sizeof(int32_t)).wait();
         tick("moe_route", t0);
@@ -896,10 +901,17 @@ void Engine::moe_layer(int lid, int Tn) {
     t0 = now_s();
     {
         const float* rnw = has(pf + "routed_expert_norm.weight") ? reinterpret_cast<const float*>(T(pf + "routed_expert_norm.weight").dev) : nullptr;
-        if (Tn == 1) moe_combine_rms1(q, eo, wts, zr, rnw, zn, 1e-5f);
-        else { moe_combine(q, eo, wts, zr, Tn); rms_rows(q, zr, rnw, zn, Tn, 768, 1e-5f); }
+        const Tensor& tup = T(pf + "routed_expert_up_proj.weight");
+        if (xe2.norm3_on && is_xe2_iq(tup.code) && Tn > 1) {
+            moe_combine(q, eo, wts, zr, Tn);
+            xe2.norm3_rms_q8k(q, zr, rnw, nullptr, Tn, 768, 1e-5f);
+            xe2.iq_gemm_prequant(q, tup.code, tup.dev, ur, Tn, tup.rows, tup.cols);
+        } else {
+            if (Tn == 1) moe_combine_rms1(q, eo, wts, zr, rnw, zn, 1e-5f);
+            else { moe_combine(q, eo, wts, zr, Tn); rms_rows(q, zr, rnw, zn, Tn, 768, 1e-5f); }
+            mm(tup.code, tup.dev, tup.rows, tup.cols, zn, ur, Tn);
+        }
     }
-    { const Tensor& t = T(pf + "routed_expert_up_proj.weight"); mm(t.code, t.dev, t.rows, t.cols, zn, ur, Tn); }
     if (!shared_done) shared_expert();
     add_out(q, uf, ur, us, static_cast<size_t>(Tn) * D);
     tick("moe_shared", t0);

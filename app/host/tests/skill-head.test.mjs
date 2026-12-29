@@ -59,6 +59,14 @@ test('a message no skill picks, and a disabled skill, add nothing', () => {
   assert.deepEqual(historyWithSkills(skills, [{ role: 'assistant', content: 'review' }], 'w'), [{ role: 'assistant', content: 'review' }]);
 });
 
+test('a trigger counts as a word of its own, not as a part of another word', () => {
+  const named = (id, trigger) => ({ id, name: 'Zz', enabled: true, triggers: [trigger], body: id }), list = [named('commit', 'commit'), named('minutes', '会議録')];
+  const picked = message => selectSkills(list, message, 'w').map(s => s.id).join();
+  for (const other of ['Write a letter to the planning committee', 'What is commitment?', 'committing now', 'noncommit']) assert.equal(picked(other), '', other);
+  for (const meant of ['write the commit', 'COMMIT.', '(commit)', 'two commits', 'the committee, then commit']) assert.equal(picked(meant), 'commit', meant);
+  assert.equal(picked('この会議録を作って'), 'minutes', 'a script without spaces has no borders');
+});
+
 test('no plain chat path of the host puts skill instructions in the system prompt', () => {
   const src = readFileSync(new URL('../server/index.mjs', import.meta.url), 'utf8');
   assert.equal((src.match(/skillInstructions\(/g) ?? []).length, 0);

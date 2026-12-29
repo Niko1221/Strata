@@ -45,6 +45,7 @@ typedef __nv_bfloat16 bf16;
     do {                                                                                                 \
         cudaError_t e_ = (x);                                                                            \
         if (e_ != cudaSuccess) {                                                                         \
+            (void)cudaGetLastError();                                                                    \
             err = std::string("CUDA: ") + cudaGetErrorString(e_) + " at " + #x;                          \
             return false;                                                                                \
         }                                                                                                \
@@ -349,38 +350,81 @@ struct GpuVision {
         return gemm<T>(w, m.N, m.K, X, M, ldx, Y, err);
     }
 
-    bool encode(const float* chw, int h, int w, std::vector<uint16_t>& out, double ms[4], std::string& err) {
-        return fp32 ? encode_t<float>(chw, h, w, out, ms, err) : encode_t<bf16>(chw, h, w, out, ms, err);
+    void release_act() {
+        if (act) {
+            (void)cudaSetDevice(dev);
+            (void)cudaFree(act);
+            act = nullptr;
+            act_bytes = 0;
+            (void)cudaGetLastError();
+        }
+    }
+
+    bool encode(const float* chw, int h, int w, std::vector<uint16_t>& out, double ms[4], std::string& err,
+                const std::function<bool()>& cancel_fn = {}) {
+        if (fp32) {
+            if (encode_t<float>(chw, h, w, out, ms, err, cancel_fn)) return true;
+            if (err == "cancelled") return false;
+            // Issue #11378 / #11586: if fp32 activations OOM on tight VRAM, clear sticky error and retry bf16 (~50% VRAM).
+            if (err.find("out of memory") != std::string::npos) {
+                (void)cudaGetLastError();
+                release_act();
+                std::fprintf(stderr, "[ncx] GPU vision fp32 OOM for %dx%d; retrying bf16 activations\n", w, h);
+                std::string err_bf;
+                if (encode_t<bf16>(chw, h, w, out, ms, err_bf, cancel_fn)) return true;
+                err = err_bf;
+            }
+            return false;
+        }
+        return encode_t<bf16>(chw, h, w, out, ms, err, cancel_fn);
     }
 
     template <typename T>
-    bool encode_t(const float* chw, int h, int w, std::vector<uint16_t>& out, double ms[4], std::string& err) {
+    bool encode_t(const float* chw, int h, int w, std::vector<uint16_t>& out, double ms[4], std::string& err,
+                  const std::function<bool()>& cancel_fn = {}) {
         VCK(cudaSetDevice(dev));
         const int hp = h / 14, wp = w / 14, n = hp * wp, D = 2048, FF = 6144;
         const int gh = hp / 2, gw = wp / 2, nt = gh * gw;
         const float eps = 1e-5f;
         const size_t E = sizeof(T);
-        // attention score chunk: heads per pass so that S (fp32) + P stay under ~1 GiB
+        // attention score chunk: heads per pass so that S (fp32) + P stay under ~1 GiB (and shrink down to 1 head on OOM)
         const size_t nn = (size_t)n * n;
         int hc = (int)std::max<size_t>(1, std::min<size_t>(16, (size_t)(1ull << 30) / (nn * (4 + E))));
         while (16 % hc) --hc;
-        size_t off = 0;
-        auto take = [&](size_t b) {
-            size_t o = off;
-            off += (b + 255) / 256 * 256;
-            return o;
-        };
+        size_t off = 0, o_img = 0, o_pt = 0, o_hid = 0, o_xn = 0, o_q = 0, o_k = 0, o_v = 0, o_ao = 0, o_a = 0, o_b = 0,
+               o_s = 0, o_p = 0, o_unf = 0, o_mg = 0, o_ai = 0, o_yo = 0, o_ob = 0;
         const size_t nd = (size_t)n * D * E, nf = (size_t)n * FF * E;
-        const size_t o_img = take((size_t)3 * h * w * 4), o_pt = take((size_t)n * 588 * E), o_hid = take(nd), o_xn = take(nd),
-                     o_q = take(nd), o_k = take(nd), o_v = take(nd), o_ao = take(nd), o_a = take(nf), o_b = take(nf),
-                     o_s = take(nn * hc * 4), o_p = take(nn * hc * E), o_unf = take((size_t)nt * 4 * D * E),
-                     o_mg = take((size_t)nt * D * E), o_ai = take((size_t)nt * 3072 * E), o_yo = take((size_t)nt * 3072 * E),
-                     o_ob = take((size_t)nt * 3072 * 2);
+        auto compute_layout = [&](int cur_hc) {
+            off = 0;
+            auto take = [&](size_t b) {
+                size_t o = off;
+                off += (b + 255) / 256 * 256;
+                return o;
+            };
+            o_img = take((size_t)3 * h * w * 4); o_pt = take((size_t)n * 588 * E); o_hid = take(nd); o_xn = take(nd);
+            o_q = take(nd); o_k = take(nd); o_v = take(nd); o_ao = take(nd); o_a = take(nf); o_b = take(nf);
+            o_s = take(nn * cur_hc * 4); o_p = take(nn * cur_hc * E); o_unf = take((size_t)nt * 4 * D * E);
+            o_mg = take((size_t)nt * D * E); o_ai = take((size_t)nt * 3072 * E); o_yo = take((size_t)nt * 3072 * E);
+            o_ob = take((size_t)nt * 3072 * 2);
+        };
+        compute_layout(hc);
         if (off > act_bytes) {
             if (act) cudaFree(act);
             act = nullptr;
             act_bytes = 0;
-            VCK(cudaMalloc(&act, off));
+            cudaError_t me = cudaMalloc(&act, off);
+            while (me == cudaErrorMemoryAllocation && hc > 1) {
+                (void)cudaGetLastError();
+                hc /= 2;
+                while (hc > 1 && (16 % hc)) --hc;
+                compute_layout(hc);
+                me = cudaMalloc(&act, off);
+            }
+            if (me != cudaSuccess) {
+                (void)cudaGetLastError();
+                err = std::string("CUDA: ") + cudaGetErrorString(me) + " at cudaMalloc(&act, off)";
+                return false;
+            }
             act_bytes = off;
         }
         uint8_t* base = (uint8_t*)act;
@@ -403,6 +447,12 @@ struct GpuVision {
         const unsigned g_nd = grid_for((size_t)n * D), g_nf = grid_for((size_t)n * FF);
         const cudaDataType_t dt = DT<T>::v;
         for (const Layer& L : layers) {
+            if (cancel_fn && cancel_fn()) {
+                (void)cudaStreamSynchronize(st);
+                (void)cudaGetLastError();
+                err = "cancelled";
+                return false;
+            }
             k_rmsnorm<T><<<n, 256, 0, st>>>(hid, L.attn_norm, D, eps, xn);
             if (!qlinear<T>(L.wq, xn, n, q, err) || !qlinear<T>(L.wk, xn, n, k, err) || !qlinear<T>(L.wv, xn, n, v, err)) return false;
             k_rope<T><<<(n * 1024 + 255) / 256, 256, 0, st>>>(q, n, wp, d_fr);
@@ -462,6 +512,7 @@ void GpuVision::ncxv_f32_to_bf16(const float* a, bf16* b, size_t cnt) { k_f32_to
 // ------------------------------------------------------------------------------------------------
 struct NcxVisionImpl {
     bool gpu = false;
+    std::string pack_path;
     std::unique_ptr<GpuVision> g;
     std::unique_ptr<ncxv::CpuVision> c;
 };
@@ -472,6 +523,7 @@ NcxVision::~NcxVision() {}
 bool NcxVision::load(const std::string& vision_pack, bool use_gpu, std::string& err) {
     err.clear();
     impl.reset(new NcxVisionImpl());
+    impl->pack_path = vision_pack;
     ncx::Pack pk;
     if (!pk.open(vision_pack, err)) return false;
     if (!pk.find("vision_encoder.patch_conv.weight")) {
@@ -485,6 +537,7 @@ bool NcxVision::load(const std::string& vision_pack, bool use_gpu, std::string& 
         impl->g->fp32 = fp32_activations;
         impl->g->tf32 = allow_tf32;
         if (!impl->g->load(pk, err)) {
+            (void)cudaGetLastError();
             impl.reset();
             return false;
         }
@@ -500,7 +553,12 @@ bool NcxVision::load(const std::string& vision_pack, bool use_gpu, std::string& 
     return true;
 }
 
-bool NcxVision::encode(const float* chw, int h, int w, std::vector<uint16_t>& out, int& grid_h, int& grid_w, std::string& err) {
+void NcxVision::release_scratch() {
+    if (impl && impl->g) impl->g->release_act();
+}
+
+bool NcxVision::encode(const float* chw, int h, int w, std::vector<uint16_t>& out, int& grid_h, int& grid_w, std::string& err,
+                       const std::function<bool()>& cancel_fn) {
     err.clear();
     if (!impl) {
         err = "vision encoder not loaded";
@@ -511,7 +569,37 @@ bool NcxVision::encode(const float* chw, int h, int w, std::vector<uint16_t>& ou
         return false;
     }
     grid_h = h / 28, grid_w = w / 28;
-    return impl->gpu ? impl->g->encode(chw, h, w, out, last_ms, err) : impl->c->encode(chw, h, w, out, last_ms, err);
+    if (!impl->gpu) {
+        return impl->c->encode(chw, h, w, out, last_ms, err, cancel_fn);
+    }
+    if (impl->g->encode(chw, h, w, out, last_ms, err, cancel_fn)) return true;
+    (void)cudaGetLastError();  // Issue #11586: never leave a sticky CUDA/HIP error after vision failure
+    if (err == "cancelled") return false;
+    // Issue #11378: automatic CPU fallback if GPU vision OOMs on a large image (disable via NCX_VISION_NO_CPU_FALLBACK=1)
+    const bool no_cpu_fb = std::getenv("NCX_VISION_NO_CPU_FALLBACK") && std::atoi(std::getenv("NCX_VISION_NO_CPU_FALLBACK")) != 0;
+    if (!no_cpu_fb && err.find("out of memory") != std::string::npos && !impl->pack_path.empty()) {
+        impl->g->release_act();
+        std::fprintf(stderr, "[ncx] GPU vision OOM (%s); falling back to CPU vision for %dx%d\n", err.c_str(), w, h);
+        if (!impl->c) {
+            ncx::Pack pk;
+            std::string cerr;
+            if (pk.open(impl->pack_path, cerr)) {
+                auto cpu = std::make_unique<ncxv::CpuVision>();
+                cpu->threads = threads;
+                cpu->round_bf16 = !fp32_activations;
+                if (cpu->load(pk, cerr)) impl->c = std::move(cpu);
+            }
+        }
+        if (impl->c) {
+            std::string cerr;
+            if (impl->c->encode(chw, h, w, out, last_ms, cerr, cancel_fn)) {
+                err.clear();
+                return true;
+            }
+            err = cerr;
+        }
+    }
+    return false;
 }
 
 size_t NcxVision::vram_bytes() const {

@@ -48,10 +48,38 @@ void test_linux_iommu_strict_classification() {
     CHECK(!cmdline_has_iommu_pt("iommu=force iommu=strict"));
 }
 
+void test_11669_pascal_non_p2p_guard() {
+    using strata::core::detail::p2p_device_pair_allowed;
+
+    // #11669: Pascal sm_61 (P106-090 / GTX 10xx) without native hardware atomics MUST fall back
+    // to host-staged copies even when cudaDeviceCanAccessPeer reports bidirectional support.
+    CHECK(!p2p_device_pair_allowed(6, 1, 6, 1, true, true, false, true, nullptr));
+    CHECK(!p2p_device_pair_allowed(6, 1, 8, 6, true, true, false, true, nullptr));
+    CHECK(!p2p_device_pair_allowed(8, 6, 6, 1, true, true, false, true, nullptr));
+
+    // Explicit user override STRATA_PEER_NO_P2P=0 enables P2P ONLY when bidirectional peer access exists.
+    CHECK(p2p_device_pair_allowed(6, 1, 6, 1, true, true, false, true, "0"));
+    CHECK(!p2p_device_pair_allowed(6, 1, 6, 1, false, true, false, true, "0"));
+    CHECK(!p2p_device_pair_allowed(6, 1, 6, 1, true, false, false, true, "0"));
+
+    // Explicit STRATA_PEER_NO_P2P=1 forces host-staged fallback on every card, including NVLink.
+    CHECK(!p2p_device_pair_allowed(8, 0, 8, 0, true, true, true, true, "1"));
+
+    // Hardware P2P / NVLink (native_atomic=true) is allowed on GP100 (sm_60) & Ampere/Hopper/Blackwell.
+    CHECK(p2p_device_pair_allowed(6, 0, 6, 0, true, true, true, false, nullptr));
+    CHECK(p2p_device_pair_allowed(8, 0, 8, 0, true, true, true, false, nullptr));
+
+    // Non-Pascal PCIe pairs follow topology safety when native_atomic=false.
+    CHECK(p2p_device_pair_allowed(8, 6, 8, 6, true, true, false, true, nullptr));
+    CHECK(!p2p_device_pair_allowed(8, 6, 8, 6, true, true, false, false, nullptr));
+    CHECK(!p2p_device_pair_allowed(8, 6, 8, 6, false, true, false, true, nullptr));
+}
+
 }  // namespace
 
 int main() {
     test_linux_iommu_strict_classification();
+    test_11669_pascal_non_p2p_guard();
     if (g_fail) {
         std::fprintf(stderr, "p2p_safe_test: %d passed, %d FAILED\n", g_pass, g_fail);
         return 1;
