@@ -81,6 +81,16 @@ class Which(unittest.TestCase):
         self.assertNotIn("error", [n.level for n in S.check_parallel(
             s, vram_gb=24, vendor="nvidia", cards=[card, dict(card, index=1)])])
 
+    def test_concurrent_slots_require_growing_gpu_kv(self):
+        from strata_control import nemochonk_fit as fit
+        for options in (dict(kv_grow=False), dict(kv_resident=16384)):
+            s = S.LaunchSettings(family="nemochonk", parallel=2, **options)
+            notes = S.check_parallel(s, vram_gb=12, vendor="nvidia")
+            self.assertTrue(any(n.level == "error" and "KV" in n.text for n in notes))
+        p = fit.plan("Ultra", [12], 96, slots=2, ctx=131072)
+        self.assertIsNone(p["kv_resident_auto"])
+        self.assertTrue(p["elastic"])
+
     def test_concurrent_drafting_and_explicit_cache_format(self):
         from strata_control import nemochonk_fit as fit
         r = runner_for("nemochonk", parallel=4, mtp="on")

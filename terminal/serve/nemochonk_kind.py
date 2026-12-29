@@ -459,7 +459,7 @@ def memory_args(args: list[str], cfg: dict, mine: list[str], *, environ=None, ex
                 second = nemochonk_family.vram_cap_gib(sec_gib, sec_reserve)
                 if second:
                     args = [*args, "--vram-gib1", f"{second:g}"]
-    if ("--kv-resident" not in args and "--kv-grow" not in args
+    if (single and "--kv-resident" not in args and "--kv-grow" not in args
             and cfg.get("kv_resident") != 0 and not _amd_apu(cfg) and not cfg.get("unified")):
         try:
             ctx_val = int(_flag_value(args, "--ctx") or nemochonk_family.DEFAULT_CONTEXT)
@@ -539,6 +539,8 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
                 or multi or len(_gpu_indices(cfg)) != 1 or cfg.get("gpu") == []
                 or cfg.get("unified") or cfg.get("unified_gb") or cfg.get("uma")):
             raise ValueError("NemoChonk --parallel needs an ncx pack on one NVIDIA GPU")
+        if "--no-kv-grow" in args or int(_flag_value(args, "--kv-resident") or 0) > 0:
+            raise ValueError("NemoChonk --parallel requires growing GPU KV. Remove --no-kv-grow and --kv-resident or use one request.")
         args.extend(["--parallel", str(slots)])
         # Reserve memory for the active contexts only. Leave the saved drafter choice intact.
         args = _drop(_drop(args, "--dmtp5"), "--spec")

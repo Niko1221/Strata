@@ -558,6 +558,9 @@ def check_parallel(s: LaunchSettings, *, vram_gb: float | None, fitted: int | No
         if int(s.parallel) > cap:
             out.append(Notice("error", f"This NemoChonk setup supports up to {cap} concurrent requests.",
                               "Use 2 to 4 only with an ncx pack on one NVIDIA GPU."))
+        elif int(s.parallel) > 1 and (s.kv_grow is False or (s.kv_resident or 0) > 0):
+            out.append(Notice("error", "Concurrent NemoChonk requests need growing GPU KV.",
+                              "Remove --no-kv-grow and --kv-resident or use one request."))
         elif int(s.parallel) > 1:
             out.append(Notice("warn", "Concurrent NemoChonk requests turn off drafting and conversation parking.",
                               "Each request has its own context. Image requests run alone."))

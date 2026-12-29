@@ -402,6 +402,15 @@ class Launch(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "between 1 and 4"):
             nemochonk_kind.engine_args({"args": model + ["--batch", "two"]}, announce=False)
 
+    def test_parallel_keeps_one_growing_gpu_cache_per_slot(self):
+        cfg = {"args": ["--model", "Ultra.strata", "--ctx", "131072"], "backend": "cuda"}
+        with mock.patch.object(nemochonk_kind, "_card_gib", return_value=12.0):
+            self.assertIn("--kv-resident", nemochonk_kind.engine_args(cfg, announce=False))
+            self.assertNotIn("--kv-resident", nemochonk_kind.engine_args(dict(cfg, parallel=2), announce=False))
+        for flags in (["--no-kv-grow"], ["--kv-resident", "16384"]):
+            with self.subTest(flags=flags), self.assertRaisesRegex(ValueError, "growing GPU KV"):
+                nemochonk_kind.engine_args(dict(cfg, parallel=2, user_args=flags), announce=False)
+
     def test_concurrent_vision_has_no_speculative_history_reserve(self):
         cfg = {"args": ["--model", "Ultra.strata"], "backend": "cuda",
                "nemochonk_vision": "Vision.strata", "nemochonk_vision_device": "gpu"}

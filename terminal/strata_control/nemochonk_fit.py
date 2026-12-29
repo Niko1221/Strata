@@ -567,7 +567,7 @@ def plan(build: str, cards, ram_gib: float, *, ctx: int = F.DEFAULT_CONTEXT, slo
             use_dmtp5 = False                     # no room for the drafter's extra KV layer: it is left out (unless the person asked for it)
             fixed = fixed_gib(slots, False, card_gib, build=build)
     kv_res_explicit = max(0, int(kv_resident)) if kv_resident is not None else None
-    kv_res_auto = auto_kv_resident_cells(card_gib if discrete else None, want_ctx, unified=unified, kv_grow=kv_grow, backend=backend, explicit=kv_resident)
+    kv_res_auto = None if slots > 1 else auto_kv_resident_cells(card_gib if discrete else None, want_ctx, unified=unified, kv_grow=kv_grow, backend=backend, explicit=kv_resident)
     elastic_limit = 32.5 if is_gsq else 24.5
     elastic = bool(discrete and kv_grow is not False and not (kv_res_explicit is not None and kv_res_explicit > 0)
                    and str(backend or "cuda").lower() == "cuda" and want_ctx > ELASTIC_KV_INIT_CTX

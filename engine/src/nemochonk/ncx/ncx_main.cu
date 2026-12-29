@@ -2107,20 +2107,6 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
         const double eff_budget_gib = vram_cap_gib > 0 ? std::min(vram_cap_gib, tb_init / 1073741824.0) : tb_init / 1073741824.0;
         int is_uma = 0;
         (void)cudaDeviceGetAttribute(&is_uma, cudaDevAttrIntegrated, 0);
-        if (kv_resident_arg < 0) {
-            if (const char* kr = std::getenv("NCX_KV_RESIDENT")) kv_resident_arg = std::atoi(kr);
-        }
-        if (kv_grow_arg < 0) {
-            if (const char* kg = std::getenv("NCX_KV_GROW")) kv_grow_arg = std::atoi(kg) != 0 ? 1 : 0;
-        }
-        if (batch_slots > 1) {
-            // Host streaming has a single page table. Each parallel sequence needs its own VMM arena.
-            if (kv_resident_arg > 0 || kv_grow_arg == 0) {
-                std::fprintf(stderr, "ncx: --parallel requires --kv-grow and cannot use --kv-resident > 0\n");
-                return false;
-            }
-            kv_grow_arg = 1;
-        }
         if (kv_type == NcKvType::FP8 && !sm120_ready) {
             std::fprintf(stderr, "[ncx] --kv fp8 requires Blackwell sm_120a; falling back to Q8_0 KV\n");
             kv_type = NcKvType::Q8_0;
@@ -7477,6 +7463,12 @@ int main(int argc, char** argv) {
         tmax = 512;
         if (cudaSetDevice(0) == cudaSuccess && ncx::detect_arch(0, ai0)) { ncx::ArchConfig ac0 = ncx::arch_table(ai0.cls); ncx::arch_vram_rules(ac0, ai0, vram_cap); ncx::arch_apply_env(ac0); tmax = ac0.default_tmax; const double eff_v = vram_cap > 0 ? std::min((double)ai0.vram_bytes / 1073741824.0, vram_cap) : (double)ai0.vram_bytes / 1073741824.0; if (!std::getenv("NCX_TMAX") && eff_v < 10.0) tmax = std::min(tmax, 512); }  // a big prefill chunk costs scratch VRAM: cards under 10 GiB keep 512 at most (nc-vast: 5080 15.5 GiB prefill 402 -> 430 tok/s at 1024, decode unchanged)
     }
+    if (kv_resident_cli < 0) {
+        if (const char* kr = std::getenv("NCX_KV_RESIDENT")) kv_resident_cli = std::atoi(kr);
+    }
+    if (kv_grow_cli < 0) {
+        if (const char* kg = std::getenv("NCX_KV_GROW")) kv_grow_cli = std::atoi(kg) != 0 ? 1 : 0;
+    }
     // Text batches can borrow larger scratch. Exclusive image GEN cannot,
     // so keep its original chunk boundaries for vision-enabled launches.
     if (slots > 1 && vision_pack.empty() && !tmax_arg_set && !std::getenv("NCX_TMAX"))
@@ -7490,6 +7482,12 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "ncx: --parallel needs single-GPU serve or plan, with ctx and tmax >= slots\n");
             return 2;
         }
+        // Host streaming has a single page table. Each parallel sequence needs its own VMM arena.
+        if (kv_resident_cli > 0 || kv_grow_cli == 0) {
+            std::fprintf(stderr, "ncx: --parallel requires --kv-grow and cannot use --kv-resident > 0\n");
+            return 2;
+        }
+        kv_grow_cli = 1;
         std::fprintf(stderr, "[ncx] %d request slots, drafting off%s\n", slots,
                      conv_cache_mib_arg > 0 ? "" : ", conversation parking off");
         dmtp_path.clear();
@@ -7504,6 +7502,7 @@ int main(int argc, char** argv) {
         if (!pe.pack.open(model, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
         pe.max_ctx = ctx;
         pe.batch_slots = slots;
+        pe.kv_grow_arg = kv_grow_cli;
         if (kv_arg_set) pe.kv_type = kv_arg;
         pe.Tmax = tmax;
         pe.want_golden = (taps == "golden");

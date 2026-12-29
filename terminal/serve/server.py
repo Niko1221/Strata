@@ -3125,6 +3125,7 @@ class StrataEngine:
             cancel._strata_exclusive_image = True
         # ncx can yield to an inexpensive next turn even when the rendered history is long.
         waiting_prompt = prompt if ncx and not exclusive_images and not embeddings else None
+        coalesce = COALESCE_PREFILL > 1 and not ncx and not embeddings and not getattr(self, "muse_engine", False)
         admission_prompt = waiting_prompt if ncx else (None if embeddings or getattr(self, "muse_engine", False) else prompt)
         ok = yield from self._take_control(cancel, len(prompt), new=True, arrival=arrival, prompt=admission_prompt)
         if not ok:
@@ -3195,7 +3196,7 @@ class StrataEngine:
                     solo = alone and left > 1 and not embeddings and self._inkling_route(prompt) == 0
                 else:
                     solo = alone and left > 1 and not (not embeddings and self._turn_in_slot(prompt))
-                if solo and not has_muse_images and getattr(self, "muse_engine", False) and self.batch > 1:
+                if solo and not exclusive_images and getattr(self, "muse_engine", False) and self.batch > 1:
                     # PR #11650: Muse burst grace — concurrent arrivals encode prompts a few ms apart.
                     if self._get_encode_pending() <= 0:
                         time.sleep(0.05)

@@ -12,6 +12,8 @@ strata launch --family nemochonk --model Ultra --parallel 4
 ```
 
 Each slot has its own context and sampling state. Allow more GPU memory for longer contexts.
+Concurrent requests grow their key and value cache on the GPU. Use one request if you need
+`--no-kv-grow` or a positive `--kv-resident` setting.
 When a read crosses a 4,096-token checkpoint while other replies are decoding, active replies
 normally advance between chunks of up to 512 tokens. Solo reads with no other active decoder
 can borrow space from the expert cache to advance in checkpoint windows of up to 4,096 tokens,
