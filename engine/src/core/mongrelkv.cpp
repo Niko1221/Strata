@@ -2186,10 +2186,19 @@ MongrelKvStatus mongrelkv_mhsp_to_saved_conversation(const uint8_t* wire,
 
     uint32_t seen_gdn = 0;
     uint32_t seen_qsa = 0;
+    std::vector<uint8_t> seen_layer(geom.n_layers, 0u);
+    bool seen_mtp = false;
+    bool have_mtp_kv = false;
+    ConversationKv staged_mtp_kv;
 
     for (size_t ri = 0; ri < mp.n_layer_rows; ++ri) {
         const mk_mhsp_layer_t& lr = mp.layers[ri];
         if (lr.row.layer_type == MK_MHSP_LAYER_TYPE_GDN) {
+            if (lr.row.layer_id >= geom.n_layers || seen_layer[lr.row.layer_id]) {
+                err = "MHSP GDN layer_id out of range or duplicated";
+                return MongrelKvStatus::InvalidRequest;
+            }
+            seen_layer[lr.row.layer_id] = 1u;
             if (seen_gdn >= geom.n_gdn) {
                 err = "MHSP has more GDN layers than Strata HybridGeometry";
                 return MongrelKvStatus::UnsupportedArchitecture;
@@ -2246,6 +2255,11 @@ MongrelKvStatus mongrelkv_mhsp_to_saved_conversation(const uint8_t* wire,
             }
             ++seen_gdn;
         } else if (lr.row.layer_type == MK_MHSP_LAYER_TYPE_QSA) {
+            if (lr.row.layer_id >= geom.n_layers || seen_layer[lr.row.layer_id]) {
+                err = "MHSP QSA layer_id out of range or duplicated";
+                return MongrelKvStatus::InvalidRequest;
+            }
+            seen_layer[lr.row.layer_id] = 1u;
             if (seen_qsa >= geom.n_qsa) {
                 err = "MHSP has more QSA/attention layers than Strata HybridGeometry";
                 return MongrelKvStatus::UnsupportedArchitecture;
@@ -2321,6 +2335,11 @@ MongrelKvStatus mongrelkv_mhsp_to_saved_conversation(const uint8_t* wire,
             staged.kv.push_back(std::move(ckv));
             ++seen_qsa;
         } else if (lr.row.layer_type == MK_MHSP_LAYER_TYPE_MTP) {
+            if (seen_mtp || lr.row.layer_id != geom.n_layers) {
+                err = "MHSP MTP layer_id invalid or duplicated";
+                return MongrelKvStatus::InvalidRequest;
+            }
+            seen_mtp = true;
             if (!opts.has_mtp) {
                 meta.has_mtp_layer = true;
                 if (lr.k_bytes && lr.v_bytes && lr.kv_bytes_len > 0) {
@@ -2328,19 +2347,28 @@ MongrelKvStatus mongrelkv_mhsp_to_saved_conversation(const uint8_t* wire,
                     meta.mtp_v_bytes.assign(lr.v_bytes, lr.v_bytes + lr.kv_bytes_len);
                 }
             } else {
+                if ((lr.row.presence & MK_MHSP_PRESENCE_KV) == 0 || !lr.k_bytes || !lr.v_bytes) {
+                    err = "MHSP MTP layer missing K/V payload";
+                    return MongrelKvStatus::InvalidRequest;
+                }
                 meta.has_mtp_layer = true;
-                ConversationKv dkv;
-                const auto kv_st = pack_kv_to_strata_paged(lr.k_bytes, lr.v_bytes, lr.kv_bytes_len, dkv);
+                const auto kv_st = pack_kv_to_strata_paged(lr.k_bytes, lr.v_bytes, lr.kv_bytes_len, staged_mtp_kv);
                 if (kv_st != MongrelKvStatus::Ok) return kv_st;
-                dkv.pooled_rows = 0;
-                staged.kv.push_back(std::move(dkv));
+                staged_mtp_kv.pooled_rows = 0;
+                have_mtp_kv = true;
             }
+        } else {
+            err = "MHSP contains unsupported layer_type";
+            return MongrelKvStatus::InvalidRequest;
         }
     }
 
     if (seen_gdn != geom.n_gdn || seen_qsa != geom.n_qsa) {
         err = "MHSP layer counts do not match Strata HybridGeometry";
         return MongrelKvStatus::UnsupportedArchitecture;
+    }
+    if (have_mtp_kv) {
+        staged.kv.push_back(std::move(staged_mtp_kv));
     }
 
     // Pack GDN bytes.
