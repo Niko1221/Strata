@@ -871,7 +871,7 @@ __global__ void __launch_bounds__(32) vhead_eval_seed_kernel(
     }
 }
 
-// ---- Stage 2 Multi-CTA Exact Tile Refinement (grid = (32, T), 4 warps/CTA = 128 warps/token) ----
+// ---- Stage 2 Multi-CTA Exact Tile Refinement (4 warps/CTA, grid-stride tile scan) ----
 template <int TYPE>
 __global__ void __launch_bounds__(128) vhead_stage2_tiles_kernel(
     const uint8_t* __restrict__ raw_w, const Q81Block* __restrict__ xq, int n_in, int n_out, int n_tiles,
@@ -1207,7 +1207,19 @@ bool vhead_bitplane_argmax(BitplaneHeadHandle* h, const void* x_q8_1, int T, int
     }
 #endif
 
-    const dim3 grid_s2(32u, (unsigned) T);
+    dim3 grid_s2(32u, (unsigned) T);
+#if !defined(__HIPCC__)
+    // With one token the 32-block grid leaves most SMs idle on large GPUs.
+    // Each warp still evaluates whole tiles in order. Only their assignment
+    // changes, and the packed integer max preserves the row tie-break.
+    if (T == 1 && is_q6k) {
+        static const bool wide = [] {
+            const char* v = std::getenv("STRATA_VHEAD_Q6_WIDE");
+            return v && std::strcmp(v, "1") == 0;
+        }();
+        if (wide) grid_s2.x = std::min(512u, grid_s1);
+    }
+#endif
     if (h->type == kTypeQ6_K) {
         vhead_eval_seed_kernel<kTypeQ6_K><<<(unsigned) T, 32, 0, s>>>(
             reinterpret_cast<const uint8_t*>(h->raw_w), xq, h->n_in, h->n_out, h->d_seed_best, h->d_max_lo, h->d_best);

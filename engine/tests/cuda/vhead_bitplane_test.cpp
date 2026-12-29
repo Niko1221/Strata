@@ -229,8 +229,7 @@ void test_type(int ggml_type, const char* name, int n_in, int n_out, bool bench)
 
     // Multi-round CUDA graph replay check: replaying a captured vhead_bitplane_argmax graph with fresh inputs
     // on Round 2+ must track the new inputs and fresh materialized logits (regression guard for per-T bitplane state).
-    {
-        constexpr int GT = 4;
+    for (int GT : {1, 4}) {
         const size_t qrow_bytes = strata::kernels::native_q8_1_bytes(n_in, 1);
         void* d_xq_replay = nullptr;
         ck(cudaMalloc(&d_xq_replay, (size_t) GT * qrow_bytes), "malloc xq_replay");
@@ -245,7 +244,7 @@ void test_type(int ggml_type, const char* name, int n_in, int n_out, bool bench)
         ck(cudaGraphInstantiate(&exec, graph, 0), "bp graph inst");
         ck(cudaGraphDestroy(graph), "bp graph dest");
 
-        // Two distinct rounds with disjoint activation slices (rows 0..3, then rows 4..7)
+        // Two distinct rounds with disjoint activation slices of GT rows each.
         for (int round = 0; round < 2; ++round) {
             const int base_t = round * GT;
             strata::kernels::native_quantize_q8_1(d_x + (size_t) base_t * (size_t) n_in, d_xq_replay, n_in, GT, s);
