@@ -9896,6 +9896,7 @@ int main(int argc, char **argv) try {
                 ++restored;
             }
             if (restored > 0) {
+                dpct::sync_barrier(adapt_ev, adapt_stream);   // record the restore copies before waiting
                 adapt_ev->wait_and_throw();
                 host_res = canonical_host_res;
                 xcache.set_residency(canonical_host_res);   // keep the cache's own slot->expert map in sync
