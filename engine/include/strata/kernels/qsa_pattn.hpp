@@ -37,6 +37,13 @@ bool qsa_pattn_batch(const float* q, const QsaAttnPools& pools, const int32_t* i
                      const QsaShapes& s, float* scratch, uint64_t scratch_floats, float* attn, int64_t n_q,
                      void* stream);
 
+/// #10133: qsa_pattn_batch with fused gate_attn epilogue (attn_h = fp16(attn * sigmoid(q_full_gate))),
+/// eliminating FP32 m.attn DRAM writes & reads (bit-exact with qsa_pattn_batch + gate_attn).
+bool qsa_pattn_batch_gated(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                           int64_t cap, const QsaShapes& s, float* scratch, uint64_t scratch_floats,
+                           const float* q_full, bool qf_f16, uint16_t* attn_h, int64_t ld16, int64_t n_q,
+                           void* stream);
+
 /// The same without the compute-capability test, for src/kernels/qsa_pattn_parity.cpp (it runs the kernels on any card
 /// to compare them with the decode kernels' output). False in a build without the sm_6x kernels.
 bool qsa_pattn_batch_any_arch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,

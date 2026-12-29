@@ -22,21 +22,21 @@ export function planMemory(experience: Experience, hardware: Hardware | null, us
   if (!experience.memory || !hardware) return null;
   const m = experience.memory;
   const unified = hardware.accelerator.unified;
-  const cpuOnly = hardware.accelerator.backend === 'cpu' || experience.config.placement === 'CPU only';
+  if (hardware.accelerator.backend === 'cpu' || experience.config.placement === 'CPU only') return null;
   const reserve = Math.min(hardware.memory.totalGb, use === 'shared' ? Math.max(4, hardware.memory.totalGb * .25) : Math.max(2, hardware.memory.totalGb * .125));
   const ramBudget = Math.max(0, hardware.memory.totalGb - reserve);
-  const devices = unified || cpuOnly ? [] : hardware.gpus.filter(g => !g.unified && g.backend !== 'cpu').map(g => ({
+  const devices = unified ? [] : hardware.gpus.filter(g => !g.unified && g.backend !== 'cpu').map(g => ({
     name: g.name,
     budget: Math.max(0, g.vramGb - (use === 'shared' ? Math.max(1, g.vramGb * .1) : Math.max(.5, g.vramGb * .05))),
   }));
   const gpuBudget = devices.reduce((sum, g) => sum + g.budget, 0);
   // Explicit partial offload needs layer sizes, which this catalog does not expose.
-  if (!unified && !cpuOnly && !['Automatic', 'All layers'].includes(experience.config.placement)) return null;
+  if (!unified && !['Automatic', 'All layers'].includes(experience.config.placement)) return null;
   const budget = ramBudget + gpuBudget;
   const context = m.cache * Math.max(1, parallel);
   const total = m.weights + context + m.runtime;
   const fixed = context + m.runtime;
-  const cacheFits = fixed <= (unified || cpuOnly ? ramBudget : gpuBudget || ramBudget);
+  const cacheFits = fixed <= (unified ? ramBudget : gpuBudget || ramBudget);
   const ssd = cacheFits && allowSpill ? Math.min(m.weights, Math.max(0, total - budget)) : 0;
   const gpu = Math.min(gpuBudget, total - ssd);
   const ram = Math.min(ramBudget, Math.max(0, total - ssd - gpu));

@@ -169,7 +169,7 @@ test('multi-GPU config keys and NativeModels UI omit layer_split for expert-para
   const models = readFileSync(new URL('../src/components/NativeModels.tsx', import.meta.url), 'utf8');
   const nc = readFileSync(new URL('../server/native-control.mjs', import.meta.url), 'utf8');
   assert.match(models, /cardsGpus\.length > 1 && !isHy4Selected/);
-  assert.match(models, /!isHy4Selected \? \{ layerSplit:/);
+  assert.match(models, /splitValue = expert && !isHy4Selected && cardsGpus\.length > 1/);
   assert.match(nc, /isNativeStrata\(cfg\)/);
   const checked = checkRunConfig(JSON.stringify({
     exe: 'component:strata-inkling',

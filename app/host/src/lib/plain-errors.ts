@@ -25,6 +25,8 @@ const RULES: Rule[] = [
   // [DRAFT] translations: these sentences stay English in every language (no locale key yet) until the owner has read the wording list; then
   // the next step and the two templated sentences get keys in the nine bundles.
   { kind: 'deepseek-retired', match: /(\S.*? is a DeepSeek model\. This version of Strata no longer runs DeepSeek models, so it was not started\.(?: Its files are still on this computer: .+? in .+?\. Nothing was changed or deleted\.)?)/, message: m => m[1], next: 'Choose a Qwen model to run instead. If you no longer need the DeepSeek files, you can delete that folder to free the space.' },
+  // The server does not start its crashing engine again for ten minutes (serve/server.py, native-control.mjs). The reason it quotes ("out of memory") is about an answer, not about a start.
+  { kind: 'engine-held', match: /(?:stopped|fatal error) \d+ times in \d+ minutes|engine stopped several times, so it is not started/i, message: 'The engine stopped several times, so it is not started again for now.', next: 'Unload the model and load it again, or send your message again in ten minutes. If the engine stops again, open Details to see why.' },
   // The engine stopped while it was answering, and strata serve restarts it on the next request (EngineDied, a fatal ERR line such as a
   // verify timeout): its texts said 'timed out' or carried an exit code, so the rules below took them for a download without internet
   // or a crash at start (coordinator's review of 11-16; wording approved then). Ahead of those rules; the engine's line stays under Details.
@@ -34,7 +36,7 @@ const RULES: Rule[] = [
   // A chat error that is an engine's own line no rule knows (see chatFailure): its own sentence, matched again when ErrorNotice reads it.
   { kind: 'engine-error-answering', match: /^The model ran into a problem while answering\.$/, message: ENGINE_PROBLEM, next: ENGINE_PROBLEM_NEXT },
   // The host names the files it could not find (#3478). The sentence with the names is a template in every language: tr() fills it.
-  { kind: 'model-files-missing', match: /Some model files are missing: (.+?)\. Use Download/i, message: m => `These model files are missing: ${m[1]}.`, next: 'Press Download & load again to fetch them. Files that are already there are kept. If the same files are listed again, open Details and share them when you ask for help.' },
+  { kind: 'model-files-missing', match: /Some model files are missing: (.+?)\. Open the model/i, message: m => `These model files are missing: ${m[1]}.`, next: 'Open the model in Models and load it there to fetch them. Files that are already there are kept. If the same files are listed again, open Details and share them when you ask for help.' },
   { kind: 'tunnel-own-running', match: /Strata’s tunnel for this address is already running \(PID/i, message: 'Strata’s tunnel for this address is already running.', next: 'Stop it first, or use it as it is, then connect again here.' },
   { kind: 'gpu-shared', match: /GPU \d+ is already used by .*, so this model did not fit there/i, message: 'Another model on the same graphics card left no room for this one.', next: 'Load it on a different GPU, or unload the other model first.' },
   { kind: 'gpu-no-code', match: /none of this computer.s graphics cards has code in this Strata engine|not an architecture this Strata engine was compiled for/i, message: 'This Strata engine has no code for the graphics card it tried to use.', next: 'Pick another card under Run on, or open Details to see which cards were found and what the engine is built for.' },
@@ -43,6 +45,7 @@ const RULES: Rule[] = [
   // #10210: the engine refuses a model whose word table (the PLE shard, e.g. a custom GGUF quantized as Q4_1) is in a format it cannot read: it said so in its log, the person saw only a failed load.
   { kind: 'ple-format', match: /per_layer_token_embd\.weight (?:is|has type) [A-Za-z0-9_]+/i, message: 'This model’s word-table shard (per_layer_token_embd.weight) is stored in a format the engine cannot read.', next: 'Open Details to see the format and the ones the engine accepts, then use a shard of the model in one of those formats for that table (the official shard works).' },
   { kind: 'engine-too-old', match: /needs a newer engine: .* needs engine/i, message: 'This model needs a newer engine.', next: 'Update the engine (Settings, About), then try again.' },
+  { kind: 'settings-file', match: /settings file for this model has a mistake, so nothing/i, message: 'Your settings file has a mistake, so the model will not start until it is fixed.', next: 'Open the settings file under Expert settings, fix the line shown under Details, then load the model again.' },
   { kind: 'settings-file', match: /settings file for this model has a mistake/i, message: 'Your settings file has a mistake, so the model was not started.', next: 'Open the settings file under Expert settings, fix the line shown under Details, then load the model again.' },
   { kind: 'connector-missing', match: /connector \(cloudflared\) is not installed/i, message: 'Strata could not find Cloudflare’s connector (cloudflared) on this computer.', next: 'Install cloudflared (with your package manager, or from Cloudflare’s website), then press Retry setup. Strata finds it on your PATH and in the usual places.' },
   { kind: 'connector-old', match: /cloudflared at .* is version .* too old/i, message: 'The Cloudflare connector on this computer is too old.', next: 'Update cloudflared to a newer version, then press Retry setup.' },
@@ -118,6 +121,8 @@ function unwrapErrorPayload(text: string): string {
  */
 export function chatFailure(raw: string | null | undefined): PlainFailure {
   const f = plainFailure(raw);
+  // A chat transport failure has no download to resume.
+  if (f.kind === 'network') return { kind: 'model-network', message: 'The model server did not respond.', detail: f.detail };
   if (f.kind !== 'plain') return f;
   const text = unwrapErrorPayload(String(raw ?? '').trim());
   return /^(?:(?:HTTP\s+)?5\d\d\b:?\s*)?[a-z]/.test(text) ? { kind: 'engine-error-answering', message: ENGINE_PROBLEM, next: ENGINE_PROBLEM_NEXT, detail: text } : f;

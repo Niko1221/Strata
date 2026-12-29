@@ -666,11 +666,13 @@ static double now_ms() {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-bool CpuVision::encode(const float* chw, int h, int w, std::vector<uint16_t>& out, double ms[4], std::string& err) {
+bool CpuVision::encode(const float* chw, int h, int w, std::vector<uint16_t>& out, double ms[4], std::string& err,
+                       const std::function<bool()>& cancel_fn) {
     if (h <= 0 || w <= 0 || h % 28 || w % 28) {
         err = "image size must be a positive multiple of 28";
         return false;
     }
+    if (cancel_fn && cancel_fn()) { err = "cancelled"; return false; }
     Pool& P = *pool;
     const double t0 = now_ms();
     const int hp = h / 14, wp = w / 14, n = hp * wp;
@@ -731,6 +733,7 @@ bool CpuVision::encode(const float* chw, int h, int w, std::vector<uint16_t>& ou
     };
     const double t1 = now_ms();
     for (const Layer& L : layers) {
+        if (cancel_fn && cancel_fn()) { err = "cancelled"; return false; }
         rmsnorm_rows(P, hid.data(), L.attn_norm.data(), n, D, eps, xn.data(), rb);
         cpu_linear(P, L.wq, xn.data(), n, D, q.data(), xs);
         cpu_linear(P, L.wk, xn.data(), n, D, k.data(), xs);
@@ -763,6 +766,7 @@ bool CpuVision::encode(const float* chw, int h, int w, std::vector<uint16_t>& ou
         add_round(hid.data(), q.data(), (size_t)n * D);
     }
     const double t2 = now_ms();
+    if (cancel_fn && cancel_fn()) { err = "cancelled"; return false; }
     // ---- pre_mm norm, 2x2 unfold (channel-major: c*4 + ky*2 + kx), merger, adapter
     rmsnorm_rows(P, hid.data(), pre_mm.data(), n, D, eps, xn.data(), rb);
     const int gh = hp / 2, gw = wp / 2, nt = gh * gw;
