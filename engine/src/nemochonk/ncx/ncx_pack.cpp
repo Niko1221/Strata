@@ -264,6 +264,9 @@ struct WinHandleLease {
 };
 
 bool Pack::pread_all(void* dst, uint64_t off, uint64_t n) const {
+    for (size_t i = parts.size(); i-- > 0;) {
+        if (off >= parts[i].base) return win_pread_handle((HANDLE)parts[i].win_file, dst, off - parts[i].base, n);
+    }
     WinHandleLease lease(this);
     return win_pread_handle(lease.hf, dst, off, n);
 }
@@ -277,8 +280,10 @@ static void* anon_alloc(uint64_t n) {
 static void anon_free(void* p, uint64_t n) { if (p) munmap(p, (size_t)n); }
 bool Pack::pread_all(void* dst, uint64_t off, uint64_t n) const {
     uint8_t* d = (uint8_t*)dst;
+    int f = fd;
+    for (size_t i = parts.size(); i-- > 0;) if (off >= parts[i].base) { f = parts[i].fd; off -= parts[i].base; break; }
     while (n > 0) {
-        ssize_t r = ::pread(fd, d, (size_t)std::min<uint64_t>(n, 1ull << 30), (off_t)off);
+        ssize_t r = ::pread(f, d, (size_t)std::min<uint64_t>(n, 1ull << 30), (off_t)off);
         if (r <= 0) return false;
         d += r;
         off += (uint64_t)r;
@@ -305,19 +310,29 @@ static void mxfp4_blocks_to_planes(const uint8_t* src, size_t n_blocks, uint8_t*
 
 bool Pack::pread_expert(const Expert& x, void* dst) const {
 #if defined(_WIN32)
-    WinHandleLease lease(this);
-    if (!is_gguf) return win_pread_handle(lease.hf, dst, x.off, x.bytes);
+    if (!is_gguf) {
+        WinHandleLease lease(this);
+        return win_pread_handle(lease.hf, dst, x.off, x.bytes);
+    }
     uint8_t* d = (uint8_t*)dst;
-    if (!win_pread_handle(lease.hf, d, x.off, x.w1_raw_bytes)) return false;
+    if (mx_blocks || gguf_kind == GGUF_MTP) {  // MXFP4 as 17-byte GGUF blocks -> nibble plane + scale plane (lossless)
+        std::vector<uint8_t> raw(std::max(x.w1_raw_bytes, x.w2_raw_bytes));
+        if (!pread_all(raw.data(), x.off, x.w1_raw_bytes)) return false;
+        mxfp4_blocks_to_planes(raw.data(), x.w1_raw_bytes / 17, d);
+        if (!pread_all(raw.data(), x.w2_file_off, x.w2_raw_bytes)) return false;
+        mxfp4_blocks_to_planes(raw.data(), x.w2_raw_bytes / 17, d + x.w2off);
+    } else {
+        if (!pread_all(d, x.off, x.w1_raw_bytes)) return false;
+        if (!pread_all(d + x.w2off, x.w2_file_off, x.w2_raw_bytes)) return false;
+    }
     if (x.w2off > x.w1_raw_bytes) std::memset(d + x.w1_raw_bytes, 0, x.w2off - x.w1_raw_bytes);
-    if (!win_pread_handle(lease.hf, d + x.w2off, x.w2_file_off, x.w2_raw_bytes)) return false;
     const uint32_t tail = x.w2off + x.w2_raw_bytes;
     if (x.bytes > tail) std::memset(d + tail, 0, x.bytes - tail);
     return true;
 #else
     if (!is_gguf) return pread_all(dst, x.off, x.bytes);
     uint8_t* d = (uint8_t*)dst;
-    if (gguf_kind == GGUF_MTP) {  // MXFP4 as 17-byte GGUF blocks -> nibble plane + scale plane (lossless)
+    if (mx_blocks || gguf_kind == GGUF_MTP) {  // MXFP4 as 17-byte GGUF blocks -> nibble plane + scale plane (lossless)
         std::vector<uint8_t> raw(std::max(x.w1_raw_bytes, x.w2_raw_bytes));
         if (!pread_all(raw.data(), x.off, x.w1_raw_bytes)) return false;
         mxfp4_blocks_to_planes(raw.data(), x.w1_raw_bytes / 17, d);
@@ -336,6 +351,30 @@ bool Pack::pread_expert(const Expert& x, void* dst) const {
 
 bool Pack::pread_experts_batch(const std::vector<int>& ids, uint8_t* base, const std::vector<int64_t>& offsets) const {
     if (ids.empty()) return true;
+    // MXFP4 GGUFs require 17-byte block->plane repacking and split GGUFs span multiple files;
+    // route those through parallel pread_expert() rather than single-file raw O_DIRECT spans.
+    if (is_gguf && (mx_blocks || gguf_kind == GGUF_MTP || !parts.empty())) {
+        std::atomic<size_t> next_id{0};
+        std::atomic<bool> ok{true};
+        const int nth = (int)std::min<size_t>(8, ids.size());
+        std::vector<std::thread> th;
+        th.reserve((size_t)nth);
+        for (int t = 0; t < nth; ++t) {
+            th.emplace_back([&]() {
+                while (ok.load(std::memory_order_relaxed)) {
+                    const size_t i = next_id.fetch_add(1, std::memory_order_relaxed);
+                    if (i >= ids.size()) break;
+                    const int g = ids[i];
+                    if (!pread_expert(experts[(size_t)g], base + offsets[(size_t)g])) {
+                        ok.store(false, std::memory_order_relaxed);
+                        break;
+                    }
+                }
+            });
+        }
+        for (auto& x : th) x.join();
+        return ok.load();
+    }
     struct Span {
         uint64_t off;
         uint32_t len;
@@ -482,6 +521,18 @@ void Pack::close() {
     synth_bufs.clear();
     is_gguf = false;
     gguf_kind = GGUF_MODEL;
+    mx_blocks = false;
+    for (Part& p : parts) {
+#if defined(_WIN32)
+        if (p.map) ::UnmapViewOfFile(p.map);
+        if (p.win_map) ::CloseHandle((HANDLE)p.win_map);
+        if (p.win_file) ::CloseHandle((HANDLE)p.win_file);
+#else
+        if (p.map) munmap((void*)p.map, p.size);
+        if (p.fd >= 0) ::close(p.fd);
+#endif
+    }
+    parts.clear();
 #if defined(_WIN32)
     {
         std::lock_guard<std::mutex> lk(win_pool_mu);
@@ -500,6 +551,35 @@ void Pack::close() {
     if (fd >= 0) ::close(fd);
     fd = -1;
 #endif
+}
+
+// one more file of a split .gguf; on failure close() releases what was opened
+bool Pack::open_part(const std::string& p, uint64_t base, std::string& err) {
+    parts.emplace_back();
+    Part& q = parts.back();
+    q.base = base;
+#if defined(_WIN32)
+    HANDLE hf = ::CreateFileA(p.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                              FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    LARGE_INTEGER li;
+    if (hf == INVALID_HANDLE_VALUE) { err = "cannot open " + p; return false; }
+    q.win_file = hf;
+    if (!::GetFileSizeEx(hf, &li)) { err = "stat failed: " + p; return false; }
+    q.size = (uint64_t)li.QuadPart;
+    q.win_map = ::CreateFileMappingA(hf, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    if (q.win_map) q.map = (const uint8_t*)::MapViewOfFile((HANDLE)q.win_map, FILE_MAP_READ, 0, 0, 0);
+#else
+    q.fd = ::open(p.c_str(), O_RDONLY);
+    struct stat sb;
+    if (q.fd < 0) { err = "cannot open " + p; return false; }
+    if (fstat(q.fd, &sb) != 0) { err = "stat failed: " + p; return false; }
+    q.size = (uint64_t)sb.st_size;
+    void* m = mmap(nullptr, q.size, PROT_READ, MAP_SHARED, q.fd, 0);
+    if (m != MAP_FAILED) q.map = (const uint8_t*)m;
+#endif
+    if (!q.map) { err = "cannot map " + p; return false; }
+    if (q.size < 32 || std::memcmp(q.map, "GGUF", 4) != 0) { err = "not a .gguf file: " + p; return false; }
+    return true;
 }
 
 bool Pack::open(const std::string& p, std::string& err) {
@@ -781,16 +861,18 @@ static void encode_s8k(const float* w, uint8_t* out) {
 bool Pack::open_gguf(std::string& err) {
     is_gguf = true;
     uint64_t pos = 0;
+    const uint8_t* fm = map;         // the file being parsed (a split model has several)
+    uint64_t fsize = size, fbase = 0;
     auto need = [&](uint64_t n) -> bool {
-        if (pos + n > size) { err = "gguf truncated"; return false; }
+        if (pos + n > fsize) { err = "gguf truncated"; return false; }
         return true;
     };
-    auto r32 = [&](uint32_t& out) -> bool { if (!need(4)) return false; out = rd32(map + pos); pos += 4; return true; };
-    auto r64 = [&](uint64_t& out) -> bool { if (!need(8)) return false; out = rd64(map + pos); pos += 8; return true; };
+    auto r32 = [&](uint32_t& out) -> bool { if (!need(4)) return false; out = rd32(fm + pos); pos += 4; return true; };
+    auto r64 = [&](uint64_t& out) -> bool { if (!need(8)) return false; out = rd64(fm + pos); pos += 8; return true; };
     auto rstr = [&](std::string& out) -> bool {
         uint64_t len = 0;
         if (!r64(len) || !need(len)) return false;
-        out.assign(reinterpret_cast<const char*>(map + pos), (size_t)len);
+        out.assign(reinterpret_cast<const char*>(fm + pos), (size_t)len);
         pos += len;
         return true;
     };
@@ -815,61 +897,100 @@ bool Pack::open_gguf(std::string& err) {
         }
     };
 
-    pos = 4;  // past "GGUF"
-    uint32_t ver = 0;
-    uint64_t ntens = 0, nkv = 0;
-    if (!r32(ver) || !r64(ntens) || !r64(nkv)) return false;
-    if (ver != 2 && ver != 3) { err = "unsupported gguf version " + std::to_string(ver); return false; }
-
-    uint64_t alignment = 32;
-    int n_blocks = 40;
-    n_experts = 512;
-    std::string arch, projector;
-    for (uint64_t i = 0; i < nkv; ++i) {
-        std::string k;
-        uint32_t vt = 0;
-        if (!rstr(k) || !r32(vt)) return false;
-        if (k == "general.architecture" && vt == 8) { if (!rstr(arch)) return false; continue; }
-        if (k == "clip.projector_type" && vt == 8) { if (!rstr(projector)) return false; continue; }
-        if (k == "general.alignment" && (vt == 4 || vt == 5)) { uint32_t v = 0; if (!r32(v)) return false; if (v) alignment = v; continue; }
-        if (k == "nemochonk.block_count" && (vt == 4 || vt == 5)) { uint32_t v = 0; if (!r32(v)) return false; n_blocks = (int)v; continue; }
-        if (k == "nemochonk.expert_count" && (vt == 4 || vt == 5)) { uint32_t v = 0; if (!r32(v)) return false; n_experts = (int)v; continue; }
-        if (!skip_val(vt)) return false;
-    }
-    if (arch == "clip") {
-        if (projector != "pixtral") { err = "mmproj gguf: projector type '" + projector + "' is not pixtral"; return false; }
-        gguf_kind = GGUF_VISION;
-    } else if (arch != "nemochonk") { err = "gguf general.architecture is not nemochonk (got '" + arch + "')"; return false; }
-
     struct RawT {
         std::string name;
         std::vector<uint64_t> dims;
         uint32_t gtype = 0;
         int code = 0;
-        uint64_t rel_off = 0;
-        uint64_t off = 0;
+        uint64_t off = 0, end = 0;  // global offset; end of the file that holds it
         uint64_t bytes = 0;
     };
-    std::vector<RawT> raws((size_t)ntens);
+    std::vector<RawT> raws;
     std::unordered_map<std::string, int> rmap;
-    rmap.reserve((size_t)ntens * 2);
-    for (uint64_t i = 0; i < ntens; ++i) {
-        RawT& t = raws[(size_t)i];
-        uint32_t nd = 0;
-        if (!rstr(t.name) || !r32(nd)) return false;
-        t.dims.resize(nd);
-        for (uint32_t d = 0; d < nd; ++d) if (!r64(t.dims[d])) return false;
-        if (!r32(t.gtype) || !r64(t.rel_off)) return false;
-        t.code = gguf_type_to_ncx_code(t.gtype);
-        rmap[t.name] = (int)i;
+    int n_blocks = 40;
+    uint32_t split_no = 0, split_count = 1;
+    n_experts = 512;
+    std::string arch, projector;
+    auto parse_file = [&]() -> bool {
+        pos = 4;  // past "GGUF"
+        uint32_t ver = 0;
+        uint64_t ntens = 0, nkv = 0, alignment = 32;
+        if (!r32(ver) || !r64(ntens) || !r64(nkv)) return false;
+        if (ver != 2 && ver != 3) { err = "unsupported gguf version " + std::to_string(ver); return false; }
+        for (uint64_t i = 0; i < nkv; ++i) {
+            std::string k;
+            uint32_t vt = 0;
+            if (!rstr(k) || !r32(vt)) return false;
+            if (k == "general.architecture" && vt == 8) { if (!rstr(arch)) return false; continue; }
+            if (k == "clip.projector_type" && vt == 8) { if (!rstr(projector)) return false; continue; }
+            if ((k == "split.no" || k == "split.count") && vt == 2) {
+                if (!need(2)) return false;
+                (k == "split.no" ? split_no : split_count) = rd16(fm + pos);
+                pos += 2;
+                continue;
+            }
+            if (k == "general.alignment" && (vt == 4 || vt == 5)) { uint32_t v = 0; if (!r32(v)) return false; if (v) alignment = v; continue; }
+            if (k == "nemochonk.block_count" && (vt == 4 || vt == 5)) { uint32_t v = 0; if (!r32(v)) return false; n_blocks = (int)v; continue; }
+            if (k == "nemochonk.expert_count" && (vt == 4 || vt == 5)) { uint32_t v = 0; if (!r32(v)) return false; n_experts = (int)v; continue; }
+            if (!skip_val(vt)) return false;
+        }
+        const size_t first = raws.size();
+        for (uint64_t i = 0; i < ntens; ++i) {
+            RawT t;
+            uint32_t nd = 0;
+            if (!rstr(t.name) || !r32(nd) || !need((uint64_t)nd * 8)) return false;
+            t.dims.resize(nd);
+            for (uint32_t d = 0; d < nd; ++d) if (!r64(t.dims[d])) return false;
+            while (t.dims.size() > 1 && t.dims.back() == 1) t.dims.pop_back();  // some writers pad every tensor to 4 dimensions
+            if (!r32(t.gtype) || !r64(t.off)) return false;
+            t.code = gguf_type_to_ncx_code(t.gtype);
+            rmap[t.name] = (int)raws.size();
+            raws.push_back(std::move(t));
+        }
+        const uint64_t data_start = ((pos + alignment - 1) / alignment) * alignment;
+        for (size_t i = first; i < raws.size(); ++i) {
+            raws[i].off += fbase + data_start;
+            raws[i].end = fbase + fsize;
+        }
+        return true;
+    };
+    if (!parse_file()) return false;
+    if (split_no != 0) { err = "this is file " + std::to_string(split_no + 1) + " of a split model: give the first one (-00001-of-...)"; return false; }
+    if (arch == "clip") {
+        if (projector != "pixtral") { err = "mmproj gguf: projector type '" + projector + "' is not pixtral"; return false; }
+        gguf_kind = GGUF_VISION;
+    } else if (arch != "nemochonk") { err = "gguf general.architecture is not nemochonk (got '" + arch + "')"; return false; }
+    if (split_count > 1) {
+        char tail[40];
+        std::snprintf(tail, sizeof tail, "-00001-of-%05u.gguf", split_count);
+        const size_t tl = std::strlen(tail);
+        if (path.size() <= tl || path.compare(path.size() - tl, tl, tail) != 0) { err = "a split model's first file must end in " + std::string(tail); return false; }
+        const std::string stem = path.substr(0, path.size() - tl), arch0 = arch;
+        const uint32_t count = split_count;
+        for (uint32_t k = 1; k < count; ++k) {
+            std::snprintf(tail, sizeof tail, "-%05u-of-%05u.gguf", k + 1, count);
+            const uint64_t base = fbase + fsize;
+            if (!open_part(stem + tail, base, err)) return false;
+            fm = parts.back().map;
+            fsize = parts.back().size;
+            fbase = base;
+            if (!parse_file()) return false;
+            if (split_no != k || split_count != count) { err = stem + tail + " does not belong to this split model"; return false; }
+        }
+        arch = arch0;
     }
-    const uint64_t data_start = ((pos + alignment - 1) / alignment) * alignment;
     // a draft-layer file: the last block is the MTP block and the model's own first block is not there
     const std::string mtp_bp = "blk." + std::to_string(n_blocks - 1) + ".";
     if (gguf_kind == GGUF_MODEL && rmap.count(mtp_bp + "nextn.eh_proj.weight") && !rmap.count("blk.0.attn_norm.weight")) gguf_kind = GGUF_MTP;
+    {  // MXFP4 experts: all of them or none (a layer runs either on the IQ kernels or on the MXFP4 ones)
+        size_t mx = 0, ex = 0;
+        for (const auto& t : raws)
+            if (t.name.find("_exps.weight") != std::string::npos) { ++ex; mx += t.gtype == 39; }
+        if (mx != 0 && mx != ex) { err = "unsupported gguf: MXFP4 experts mixed with other types (" + std::to_string(mx) + " of " + std::to_string(ex) + " tensors)"; return false; }
+        mx_blocks = mx != 0;
+    }
     for (auto& t : raws) {
-        t.off = data_start + t.rel_off;
-        if (gguf_kind == GGUF_MTP && t.gtype == 39) t.code = C_MXFP4;
+        if (t.gtype == 39 && (gguf_kind == GGUF_MTP || (mx_blocks && t.name.find("_exps.weight") != std::string::npos))) t.code = C_MXFP4;
         if (t.code == 0) {
             err = "unsupported gguf dtype " + std::to_string(t.gtype) + " for " + t.name +
                   " (accepted GGUF dtypes: F32, BF16, Q8_0, Q4_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, MXFP4; "
@@ -880,7 +1001,7 @@ bool Pack::open_gguf(std::string& err) {
         uint64_t rows = 1;
         for (size_t d = 1; d < t.dims.size(); ++d) rows *= t.dims[d];
         t.bytes = matrix_bytes(t.code, rows, cols);
-        if (t.off + t.bytes > size) { err = "gguf tensor " + t.name + " exceeds file size"; return false; }
+        if (t.off + t.bytes > t.end) { err = "gguf tensor " + t.name + " exceeds file size"; return false; }
     }
 
     auto find_raw = [&](const std::string& n) -> const RawT* {
@@ -919,7 +1040,7 @@ bool Pack::open_gguf(std::string& err) {
     auto add_hc_mix_diag = [&](const std::string& dst_name, const RawT* r) -> bool {
         if (!r || r->code != C_F32 || r->bytes < 36) { err = "bad hc_mix tensor for " + dst_name; return false; }
         std::vector<uint8_t> buf(12);
-        const float* m = reinterpret_cast<const float*>(map + r->off);
+        const float* m = reinterpret_cast<const float*>(at(r->off));
         float d3[3] = {m[0], m[4], m[8]};
         std::memcpy(buf.data(), d3, 12);
         add_synth(dst_name, C_F32, {3}, std::move(buf));
@@ -933,7 +1054,7 @@ bool Pack::open_gguf(std::string& err) {
         if (rows != (uint64_t)(H_heads * n_hh * D_per)) { err = "unexpected GDP rows in " + r->name; return false; }
         const size_t rb = (size_t)matrix_bytes(r->code, 1, cols);
         std::vector<uint8_t> buf((size_t)rows * rb);
-        const uint8_t* src = map + r->off;
+        const uint8_t* src = at(r->off);
         for (int h = 0; h < H_heads; ++h) {
             for (int hh = 0; hh < n_hh; ++hh) {
                 const size_t src_row0 = (size_t)(hh * H_heads + h) * (size_t)D_per;
@@ -1105,7 +1226,7 @@ bool Pack::open_gguf(std::string& err) {
                 // GDP block: convert neg_exp_a -> A_log, permute K/V/beta/conv1d from [3, 24, D] -> [24, 3, D]
                 if (sa->code != C_F32 || sa->bytes != 24 * 4) { err = "bad ssm_a in " + bp; return false; }
                 std::vector<uint8_t> alog_buf(24 * 4);
-                const float* saf = reinterpret_cast<const float*>(map + sa->off);
+                const float* saf = reinterpret_cast<const float*>(at(sa->off));
                 float* alf = reinterpret_cast<float*>(alog_buf.data());
                 for (int h = 0; h < 24; ++h) alf[h] = (saf[h] < 0.0f) ? std::log(-saf[h]) : saf[h];
                 add_synth(lp + "attention.decay.A_log", C_F32, {24}, std::move(alog_buf));
@@ -1116,7 +1237,7 @@ bool Pack::open_gguf(std::string& err) {
                 const RawT* cv = find_raw(bp + "ssm_conv1d.weight");
                 if (!cv || cv->code != C_F32 || cv->bytes != 16896ull * 4 * 4) { err = "bad ssm_conv1d in " + bp; return false; }
                 std::vector<uint8_t> cv_buf(cv->bytes);
-                const uint8_t* cvs = map + cv->off;
+                const uint8_t* cvs = at(cv->off);
                 constexpr size_t cv_rb = 16;  // 4 x float32
                 std::memcpy(cv_buf.data(), cvs, 3072 * cv_rb);
                 for (int h = 0; h < 24; ++h) {
@@ -1208,8 +1329,8 @@ bool Pack::open_gguf(std::string& err) {
         }
         used_strata_prior = true;
     }
-    std::fprintf(stderr, "[ncx] GGUF opened: %d blocks (%zu MoE x %d experts = %.2f GiB packed experts, routing prior: %s)\n",
-                 n_blocks, moe_ids.size(), n_experts, sec_len[4] / 1073741824.0,
+    std::fprintf(stderr, "[ncx] GGUF opened: %d blocks (%zu MoE x %d experts = %.2f GiB packed experts%s, %zu file(s), routing prior: %s)\n",
+                 n_blocks, moe_ids.size(), n_experts, sec_len[4] / 1073741824.0, mx_blocks ? ", MXFP4" : "", parts.size() + 1,
                  used_strata_prior ? "Strata 28x512" : "uniform fallback");
     return true;
 }
