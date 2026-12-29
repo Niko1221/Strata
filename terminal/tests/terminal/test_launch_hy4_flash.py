@@ -595,7 +595,7 @@ def test_reap25_selects_depth_after_placement(available, requested, explicit, ex
 def test_48g_4090_uses_three_drafts_with_cpu_windows_and_respects_explicit_width():
     c = computer()
     c.gpus[0].update(name="NVIDIA GeForce RTX 4090", vram_gb=48)
-    caps = {"sample", "draft", "window", "conditional", "window_cpu"}
+    caps = {"gguf", "sample", "draft", "window", "conditional", "window_cpu"}
     with mock.patch.object(hy4_flash, "runtime_capabilities", return_value=caps), \
          mock.patch.object(hy4_flash, "mtp_model_layout", return_value=(True, 512)):
         for cap, explicit, expected in (("0", None, 1), ("0", 3, 3), ("8", None, 3), ("8", 1, 1), (None, None, 3)):
@@ -789,7 +789,7 @@ def test_fixed_allocation_expert_budget_fills_measured_4090_tiers(vram_gb, mtp, 
 def test_any_cuda_card_mtp_enables_cpu_windows(name, vram_gb):
     c = computer()
     c.gpus[0].update(name=name, vram_gb=vram_gb)
-    caps = {"sample", "draft", "window", "conditional", "window_cpu"}
+    caps = {"gguf", "sample", "draft", "window", "conditional", "window_cpu"}
     s = S.LaunchSettings(family="hy4-flash", mtp="on", model_path="fixture", expert_vram=9, gpus=[0])
     with mock.patch.object(hy4_flash, "runtime_capabilities", return_value=caps), \
          mock.patch.object(hy4_flash, "mtp_model_layout", return_value=(True, 512)):
