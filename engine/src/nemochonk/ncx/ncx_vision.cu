@@ -536,9 +536,9 @@ bool NcxVision::prepare_lazy(const std::string& vision_pack, bool use_gpu, std::
         return false;
     }
     size_t tot_w = 0, max_elems = 0;
-    for (const auto& kv : pk.tensors) {
-        tot_w += kv.second.bytes;
-        max_elems = std::max(max_elems, kv.second.numel());
+    for (const auto& t : pk.tensors) {
+        tot_w += (size_t)t.bytes;
+        max_elems = std::max<size_t>(max_elems, (size_t)t.numel());
     }
     impl->est_weight_bytes = tot_w + max_elems * (fp32_activations ? 4u : 2u) + (128ull << 20);
     impl->gpu = use_gpu;

@@ -639,6 +639,10 @@ public:
     std::string profile_by_t_report();
     /// STRATA_ROUTE_STATS=1: per window size, the routed experts per layer: distinct, and new per row (not in the rows before it). Resets.
     std::string route_stats_report();
+#if defined(STRATA_Q4_LITE)
+    /// Re-upload device slot offsets and invalidate captured graphs after BankedSlabs shrink/grow changes slab pointers.
+    void refresh_slot_offsets(const uint64_t* slot_off, int64_t n_slots);
+#endif
 
 private:
     const GreenPartition* green_ = nullptr;
@@ -826,10 +830,6 @@ private:
     bool solo_layer_ar_active_ = false;   ///< layer_ar_.active at solo graph capture
     uint64_t solo_layer_ar_mask_ = 0;     ///< layer_ar_.mask at solo graph capture
     void invalidate_solo_graphs();        ///< destroy cached solo graphs when layer_ar_ schedule changes
-#if defined(STRATA_Q4_LITE)
-    /// Re-upload device slot offsets and invalidate captured graphs after BankedSlabs shrink/grow changes slab pointers.
-    void refresh_slot_offsets(const uint64_t* slot_off, int64_t n_slots);
-#endif
     bool device_pcie_fill_solo_ = false;  ///< STRATA_DEVICE_PCIE_FILL=1 solo mode enabled
     bool device_pcie_fill_batch_ = false; ///< STRATA_BATCH_U70=1 batch mode enabled
     uint32_t* h_plan_err_ = nullptr; uint32_t* m_plan_err_ = nullptr;   // set by resident_plan on a -1 (all-resident graph)
