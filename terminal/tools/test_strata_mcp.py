@@ -338,6 +338,12 @@ class Validation(FakeRoot):
         self.assertEqual(res["summary"], "Stopped. What came in is kept.")
         self.strata.save_state("install-stopped", {"job": "another job"})                                         # a Stop of an earlier job does not rename this one
         self.assertEqual(self.strata.install_job()["result"], "ended unexpectedly (no exit code recorded)")
+        # Completed install must never say "the last install installed"
+        self.strata.save_state("install-result", {"job": "j1", "exit_code": 0})
+        res, err = self.call("strata_install", {})
+        self.assertFalse(err, res)
+        self.assertEqual(res["summary"], "Install finished.")
+        self.assertNotIn("install installed", res["summary"])
 
     def test_install_arguments(self):
         self.assertRejected("strata_install", {"model": "Q9_X"}, "model must be one of")

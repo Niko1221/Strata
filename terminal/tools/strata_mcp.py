@@ -3965,7 +3965,13 @@ class Tools:
             given = [x for x in (family, model, context, vision, kv, gpu, gpus, gpu_roles, backend, low_ram, port, data_dir)
                      if x is not None]
             if job and not given and not confirm:
-                return {"summary": ("Stopped. What came in is kept." if job["result"] == "stopped" else f"the last install {job['result']}" + (f": {job['error']}" if job.get("error") else "")),
+                if job["result"] == "stopped":
+                    summary = "Stopped. What came in is kept."
+                elif job["result"] == "installed":
+                    summary = "Install finished."
+                else:
+                    summary = f"the last install {job['result']}" + (f": {job['error']}" if job.get("error") else "")
+                return {"summary": summary,
                         "install": job,
                         "next": "strata_start" if job.get("exit_code") == 0 else
                                 "fix the problem above and call strata_install again with confirm=true (finished "
