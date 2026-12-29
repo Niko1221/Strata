@@ -344,6 +344,7 @@ struct Layer {
     bf16* gate = nullptr;
     float* router_bias = nullptr;
     bf16 *down = nullptr, *up = nullptr, *latent_norm = nullptr;
+    QLin down_q, up_q;
     QLin sh_w1, sh_w2;
 };
 
@@ -2468,8 +2469,19 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
                 l.sc_norm = up_bf16(p + "shortcut_moe_pre_norm.weight", 1, H);
                 l.gate = up_bf16(p + "gate.weight", NEXP, H);
                 l.router_bias = up_f32(p + "router_biases", NEXP);
-                l.down = up_bf16(p + "routed_expert_down_proj.weight", LAT, H);
-                l.up = up_bf16(p + "routed_expert_up_proj.weight", H, LAT);
+#if defined(STRATA_USE_HIP)
+                static const bool latent_q8 = !std::getenv("NCX_LATENT_Q8") || std::atoi(std::getenv("NCX_LATENT_Q8")) != 0;
+                if (pack.is_gguf && latent_q8) {
+                    l.down_q = up_q(p + "routed_expert_down_proj.weight", LAT, H);
+                    l.up_q = up_q(p + "routed_expert_up_proj.weight", H, LAT);
+                    if (!l.down_q.is_iq()) l.down = l.down_q.bf;
+                    if (!l.up_q.is_iq()) l.up = l.up_q.bf;
+                } else
+#endif
+                {
+                    l.down = up_bf16(p + "routed_expert_down_proj.weight", LAT, H);
+                    l.up = up_bf16(p + "routed_expert_up_proj.weight", H, LAT);
+                }
                 l.latent_norm = tensor(p + "routed_expert_norm.weight") ? up_bf16(p + "routed_expert_norm.weight", 1, LAT) : ones768;
                 l.sh_w1 = up_q(p + "shared_experts.w1.weight", IDIM, H);
                 l.sh_w2 = up_q(p + "shared_experts.w2.weight", H, IDIM);
@@ -2494,8 +2506,10 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
             if (l.ffn == 2) {
                 addq(l.sh_w1); addq(l.sh_w2);
                 l.pf.emplace_back(l.gate, (size_t)NEXP * H * 2);
-                l.pf.emplace_back(l.down, (size_t)LAT * H * 2);
-                l.pf.emplace_back(l.up, (size_t)H * LAT * 2);
+                if (l.down_q.is_iq()) addq(l.down_q);
+                else l.pf.emplace_back(l.down, (size_t)LAT * H * 2);
+                if (l.up_q.is_iq()) addq(l.up_q);
+                else l.pf.emplace_back(l.up, (size_t)H * LAT * 2);
             }
         }
         L.push_back(l);
@@ -5121,7 +5135,8 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
             nc_wide_read_rmsnorm(d_streams, l.sc_read, l.sc_norm, d_shortcut, Tc, H, R, EPS, st, pack.is_gguf, nullptr);
             nc_bf16_linear_f32(cb, d_shortcut, l.gate, d_router, Tc, NEXP, H, st);
             nc_moe_router_topk(d_router, l.router_bias, d_lm_ids + (size_t)off * TOPK, d_lm_wts + (size_t)off * TOPK, Tc, NEXP, TOPK, ROUTED_SCALE, true, st);
-            nc_bf16_linear(cb, d_shortcut, l.down, d_lm_latent + (size_t)off * LAT, Tc, LAT, H, st);
+            if (l.down_q.is_iq()) qlin(l.down_q, d_shortcut, Tc, d_lm_latent + (size_t)off * LAT);
+            else nc_bf16_linear(cb, d_shortcut, l.down, d_lm_latent + (size_t)off * LAT, Tc, LAT, H, st);
             if (l.mixer) {
                 nc_wide_read_rmsnorm(d_streams, l.a_read, l.attn_norm, d_normed, Tc, H, R, EPS, st, pack.is_gguf, nullptr);
                 if (l.mixer == 1) {
@@ -5208,7 +5223,8 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
             d_streams = d_lm_streams + (size_t)off * R * H;
             ncx::launch_f64_to_bf16(d_lm_zacc + (size_t)off * LAT, d_zroute, (size_t)Tc * LAT, st);
             nc_rmsnorm_bf16(d_zroute, l.latent_norm, d_znorm, Tc, LAT, EPS, st);
-            nc_bf16_linear(cb, d_znorm, l.up, d_routed_out, Tc, H, LAT, st);
+            if (l.up_q.is_iq()) qlin(l.up_q, d_znorm, Tc, d_routed_out);
+            else nc_bf16_linear(cb, d_znorm, l.up, d_routed_out, Tc, H, LAT, st);
             nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, Tc, H, R, EPS, st, pack.is_gguf, nullptr);
             qlin(l.sh_w1, d_ffn_in, Tc, d_shared_inter);
             qlin_act(l.sh_w2, d_shared_inter, Tc, d_shared_out);
@@ -6653,10 +6669,11 @@ void Engine::forward(const int* ids, int T) {
         tl_rec[li] = 1;
     };
     auto moe_tail = [&](Layer& l, bool fr_) {
-        if (fr_) nc_rmsnorm_up_fused(d_zroute, l.latent_norm, l.up, d_routed_out, H, EPS, st);
+        if (fr_ && l.up) nc_rmsnorm_up_fused(d_zroute, l.latent_norm, l.up, d_routed_out, H, EPS, st);
         else if (!(dbgp & 16)) {
             nc_rmsnorm_bf16(d_zroute, l.latent_norm, d_znorm, T, LAT, EPS, st);
-            bf16_linear(d_znorm, l.up, d_routed_out, T, H, LAT);
+            if (l.up_q.is_iq()) qlin(l.up_q, d_znorm, T, d_routed_out);
+            else bf16_linear(d_znorm, l.up, d_routed_out, T, H, LAT);
         }
     };
     const bool direct_pin_ok = tier.direct_pin && T <= 8 && !pp_on && !peer && taps_dir.empty() && !sub_cb;
@@ -6740,7 +6757,7 @@ void Engine::forward(const int* ids, int T) {
             const bool layer_ov = sm120_overlap_ok && ncx::sm120::overlap_supports_layer(l.moe_slot);
             pmark("pre");
             fr = fuse_decode_ok(T) && !(dbgp & 16);
-            if (fr) {  // wide read + norm + router GEMV + down GEMV in one launch (T == 1)
+            if (fr && l.down) {  // wide read + norm + router GEMV + down GEMV in one launch (T == 1)
                 if (ov) { CK(cudaEventRecord(ev_fork, st)); tl(l, 0); }
                 nc_route_down_fused(d_streams, l.sc_read, l.sc_norm, l.gate, l.down, d_router, d_latent, NEXP, LAT, EPS, st);
                 if (ov) {
@@ -6773,7 +6790,8 @@ void Engine::forward(const int* ids, int T) {
                 CK(cudaEventRecord(ev_da, st));
                 std::swap(st, st3);
                 CK(cudaStreamWaitEvent(st, ev_da, 0));
-                bf16_linear(d_shortcut, l.down, d_latent, T, LAT, H);
+                if (l.down_q.is_iq()) qlin(l.down_q, d_shortcut, T, d_latent);
+                else bf16_linear(d_shortcut, l.down, d_latent, T, LAT, H);
                 CK(cudaEventRecord(ev_db, st));
                 std::swap(st, st3);
             }
@@ -6797,7 +6815,10 @@ void Engine::forward(const int* ids, int T) {
             pmark("moe_router");
             if (sub_cb) { sub_cb("shortcut", d_shortcut, (size_t)T * H * 2); sub_cb("router_f32", d_router, (size_t)T * NEXP * 4); sub_cb("topk_ids", d_topk_ids, (size_t)T * TOPK * 4); sub_cb("topk_wts", d_topk_wts, (size_t)T * TOPK * 4); }
             if (dpar) CK(cudaStreamWaitEvent(st, ev_db, 0));
-            else if (!fr && !(dbgp & 16)) bf16_linear(d_shortcut, l.down, d_latent, T, LAT, H);
+            else if (!fr && !(dbgp & 16)) {
+                if (l.down_q.is_iq()) qlin(l.down_q, d_shortcut, T, d_latent);
+                else bf16_linear(d_shortcut, l.down, d_latent, T, LAT, H);
+            }
             if (peer) {
                 peer->dispatch(l.moe_slot, T, d_topk_ids, d_topk_wts, d_latent, CLAMP, st);  // GPU1 starts now, finish() below joins it
                 if (!tier.full) run_moe_pool(l, T);
@@ -6907,13 +6928,15 @@ void Engine::forward(const int* ids, int T) {
                 hts(5);
                 pmark("moe_experts");
                 nc_rmsnorm_bf16(d_zroute, l.latent_norm, d_znorm, T, LAT, EPS, st);
-                bf16_linear(d_znorm, l.up, d_routed_out, T, H, LAT);
+                if (l.up_q.is_iq()) qlin(l.up_q, d_znorm, T, d_routed_out);
+                else bf16_linear(d_znorm, l.up, d_routed_out, T, H, LAT);
                 pmark("moe_norm_up");
             }
             if (peer) {
                 peer->finish(l.moe_slot, T, d_topk_ids, d_topk_wts, xs, d_zroute, st);
                 nc_rmsnorm_bf16(d_zroute, l.latent_norm, d_znorm, T, LAT, EPS, st);
-                bf16_linear(d_znorm, l.up, d_routed_out, T, H, LAT);
+                if (l.up_q.is_iq()) qlin(l.up_q, d_znorm, T, d_routed_out);
+                else bf16_linear(d_znorm, l.up, d_routed_out, T, H, LAT);
                 if (sub_cb && peer_pool) {
                     sub_cb("latent", d_latent, (size_t)T * LAT * 2);
                     sub_cb("zroute", d_zroute, (size_t)T * LAT * 2);
@@ -6989,7 +7012,8 @@ void Engine::forward(const int* ids, int T) {
                 }
                 bf16_linear(d_shortcut, dl.gate, d_router, T, NEXP, H);
                 nc_moe_router_topk(d_router, dl.router_bias, d_topk_ids, d_topk_wts, T, NEXP, TOPK, ROUTED_SCALE, true, st);
-                bf16_linear(d_shortcut, dl.down, d_latent, T, LAT, H);
+                if (dl.down_q.is_iq()) qlin(dl.down_q, d_shortcut, T, d_latent);
+                else bf16_linear(d_shortcut, dl.down, d_latent, T, LAT, H);
                 static const int dbg_skip = std::getenv("NCX_DBG_SKIP") ? std::atoi(std::getenv("NCX_DBG_SKIP")) : 0;
                 if (!(dbg_skip & 1)) {
                     if (pack.is_gguf) {
