@@ -485,6 +485,51 @@ class DraftingDefaultNote(unittest.TestCase):
                 got2 = K.engine_args({"args": list(self.PACK_ARGS), "backend": "hip", "nemochonk_dmtp5": "/m/D.strata"}, announce=False)
                 self.assertNotIn("--dmtp5", got2)
 
+    def test_tool_choice_none_omits_tools_from_prompt_on_nemochonk(self):
+        """#12326: NemoChonk has no logit_bias ban for [TOOL_CALLS], so tool_choice='none' omits tools from the prompt."""
+        import json as _json
+        import urllib.request
+        from serve import server as S
+        from serve.test_logit_bias import RecordingBiasEngine, SpecialTokTokenizer
+
+        tok = SpecialTokTokenizer({"[TOOL_CALLS]": 5})
+        eng = RecordingBiasEngine(tok)
+        eng.nemochonk_engine = True
+        svc = S.Service(eng, tok, S.ChatTemplate(Path(__file__).parent / "chat_template.jinja"))
+        seen_tools: list = []
+        orig_prepare = svc.prepare
+
+        def spy_prepare(messages, tools, *a, **kw):
+            seen_tools.append(tools)
+            return orig_prepare(messages, tools, *a, **kw)
+
+        svc.prepare = spy_prepare
+        httpd = S.serve(svc, port=0)
+        base = f"http://127.0.0.1:{httpd.server_address[1]}"
+        tool = [{"type": "function", "function": {"name": "wetter", "description": "weather",
+                                                  "parameters": {"type": "object", "properties": {"stadt": {"type": "string"}}}}}]
+        try:
+            for path, body in (
+                ("/v1/chat/completions", {"model": "m", "max_tokens": 8, "tool_choice": "none",
+                                          "messages": [{"role": "user", "content": "hi"}], "tools": tool}),
+                ("/v1/messages", {"model": "m", "max_tokens": 8, "tool_choice": {"type": "none"},
+                                  "messages": [{"role": "user", "content": "hi"}],
+                                  "tools": [{"name": "wetter", "description": "weather",
+                                             "input_schema": {"type": "object", "properties": {"stadt": {"type": "string"}}}}]}),
+                ("/v1/responses", {"model": "m", "input": "hi", "max_output_tokens": 8, "tool_choice": "none",
+                                   "tools": [{"type": "function", "name": "wetter",
+                                              "parameters": {"type": "object", "properties": {"stadt": {"type": "string"}}}}]}),
+            ):
+                seen_tools.clear()
+                req = urllib.request.Request(base + path, data=_json.dumps(body).encode(),
+                                             headers={"Content-Type": "application/json"})
+                with urllib.request.urlopen(req, timeout=30) as r:
+                    self.assertEqual(r.status, 200)
+                self.assertEqual(seen_tools, [None], f"{path} must omit tools from prompt when tool_choice=none on NemoChonk")
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
