@@ -854,7 +854,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     wr.ne0 = (int64_t) tensor.shape[0];
                     wr.ne1 = (int64_t) tensor.shape[1];
                     wr.elements = wr.ne0 * wr.ne1;
-                    wr.kind = "BF16";
+                    wr.kind = WeightKind::Bf16InF32;
                     wr.code_bits = 0;
                     table.table_[tensor.name] = wr;
                     if (data) weights_.push_back(data.release());
@@ -882,7 +882,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                         wr.ne0 = (int64_t) tensor.shape[0];
                         wr.ne1 = (int64_t) tensor.shape[1];
                         wr.elements = wr.ne0 * wr.ne1;
-                        wr.kind = tensor.type == 30 ? "BF16" : "NATIVE";
+                        wr.kind = tensor.type == 30 ? WeightKind::Bf16InF32 : WeightKind::Verbatim;
                         wr.code_bits = tensor.type == 30 ? 0 : 8;
                         found = table.table_.emplace(tensor.name, wr).first;
                     } else
