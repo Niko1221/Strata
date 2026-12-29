@@ -2084,6 +2084,7 @@ static bool launch_dsa_indexer_scores_fast_impl(const __nv_bfloat16* q_idx, cons
 }
 
 static void launch_topk_det_fast_impl(const float* scores, int stride, int32_t* topk_out, int pos_start, int T, int topk, cudaStream_t st) {
+#if !defined(STRATA_USE_HIP)
     // NCX_TOPK_NT=512|1024: wider single-block kernel (more warps of MLP per row; helps PREFILL,
     // where the multi-block grid-barrier kernel cannot run because T=2048 rows cannot co-reside).
     static const int nt = []() {
@@ -2098,6 +2099,7 @@ static void launch_topk_det_fast_impl(const float* scores, int stride, int32_t* 
         k_topk_det_fast_nt<1024><<<T, 1024, 0, st>>>(scores, stride, topk_out, pos_start, topk);
         return;
     }
+#endif
     k_topk_det_fast<<<T, 256, 0, st>>>(scores, stride, topk_out, pos_start, topk);
 }
 
