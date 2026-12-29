@@ -11,12 +11,15 @@ void Engine::make_mixer() {
     for (int i = 0; i < Layers; ++i) {
         auto& s = state[i];
         if (model.layers[i].attention()) {
-            s.keys = memory.alloc<Half>(size_t(ctx) * KVHeads * Dim);
-            s.values = memory.alloc<Half>(size_t(ctx) * KVHeads * Dim);
+            const int pitch = cache_pitch(ctx);
+            s.keys = memory.alloc<Half>(size_t(pitch) * KVHeads * Dim);
+            q.memset(s.keys, 0, size_t(pitch) * KVHeads * Dim * sizeof(Half));
+            s.values = memory.alloc<Half>(size_t(pitch) * KVHeads * Dim);
         } else {
             s.mixer = memory.alloc<uint8_t>(xe2::gdn_state_bytes(mixer_shape));
         }
     }
+    static_assert(Draft::MaxStep <= xe2::kGdnMaxStep);
     w.gdbytes = xe2::gdn_work_bytes(mixer_shape, std::min(DenseRows, chunk));
     w.gdwork = memory.alloc<uint8_t>(w.gdbytes);
 }
@@ -24,6 +27,7 @@ void Engine::make_mixer() {
 void Engine::reset() {
     position = 0;
     for (auto& s : state) {
+        s.packed = false;
         if (s.mixer) {
             xe2::GdnCursor cursor{};
             xe2::gdn_reset(q, mixer_shape, s.mixer, cursor);

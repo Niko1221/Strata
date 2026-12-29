@@ -1,6 +1,7 @@
 // No download. Exercise the causal panel boundary, a partial decode split,
 // non-text RoPE, and both GGUF expert tile sizes including odd tails.
 #include "engine.hpp"
+#include "strata/kernels/native_mmvq.hpp"
 #include "strata/sycl_queue.hpp"
 #ifdef STRATA_MINICPMO_TLA
 #include "panels.hpp"
@@ -13,6 +14,7 @@
 
 namespace {
 using namespace strata::minicpmo;
+namespace k = strata::kernels;
 
 struct Test {
     sycl::queue& q;
@@ -29,8 +31,116 @@ struct Test {
         return p;
     }
 
+    // Exercise equal, odd and even expert runs with reversed output ranks.
+    // Compare to the generic kernels on the original GGUF representation.
+    void routed(int type, int rows) {
+        const int m = rows * Routes;
+        auto l = k::native_expert_layout(12, type, Width, Hidden);
+        const size_t bytes = l.bytes;
+        std::vector<uint8_t> source(bytes * Routes);
+        for (auto& v : source) v = random();
+        auto half = [&](size_t off, float scale) {
+            Half h = float(int(random() % 4000) - 2000) * scale;
+            std::memcpy(source.data() + off, &h, 2);
+        };
+        for (int i = 0; i < Routes; i++) {
+            size_t k = 0;
+            for (; k < (type == 12 ? bytes : l.down_off); k += 144) {
+                half(i * bytes + k, 1.5e-7f);
+                half(i * bytes + k + 2, 1.7e-6f);
+            }
+            for (; k < bytes; k += 210) half(i * bytes + k + 208, 6.e-9f);
+        }
+        std::vector<uint8_t> packed(source);
+        if (type == 14)
+            for (int i = 0; i < Routes; i++)
+                pack_down(packed.data() + bytes * i + l.down_off, source.data() + bytes * i + l.down_off);
+        auto* raw = put(source);
+        auto* cooked = put(packed);
+        std::vector<int> starts(m + 1), tokens(m), rank(m);
+        std::vector<unsigned long long> p0(m), p1(m);
+        int ng = 0;
+        for (int i = 0; i < m;) {
+            int take = std::min(m - i, ng % (rows) + 1);
+            starts[ng] = i;
+            p0[ng] = reinterpret_cast<unsigned long long>(raw + (ng % Routes) * bytes);
+            p1[ng] = reinterpret_cast<unsigned long long>(cooked + (ng % Routes) * bytes);
+            ++ng;
+            for (int j = 0; j < take; j++) {
+                tokens[i] = i % rows;
+                rank[i] = m - 1 - i;
+                ++i;
+            }
+        }
+        starts[ng] = m;
+        std::vector<float> x(rows * Width);
+        for (auto& v : x) v = float(int(random() % 10001) - 5000) / 955.3f;
+        auto *g0 = put(p0), *g1 = put(p1);
+        auto *begin = put(starts), *count = put(std::vector<int>{ng, 0}), *tok = put(tokens), *dest = put(rank);
+        auto* input = arena.alloc<uint8_t>(rows * Width * 36 / 32);
+        auto* norm = put(x);
+        k::quantize_q8_1_rows(norm, rows, Width, input, &q);
+        size_t scratch = k::native_expert_scratch_bytes(m, Hidden);
+        auto *tmp = arena.alloc<uint8_t>(scratch), *tmp1 = arena.alloc<uint8_t>(scratch);
+        auto *y0 = arena.alloc<float>(m * Width), *y1 = arena.alloc<float>(m * Width);
+        auto* pack = arena.alloc<Half>(rows * 8 * Width);
+
+        q.memset(y0, 0x55, m * Width * 4);
+        q.memset(y1, 0x84, m * Width * 4);
+        k::native_expert_grouped(l, g0, begin, count, dest, tok, m, m, input, tmp, y0, &q);
+        expert_rows(q, type == 14, g1, begin, count, dest, tok, norm, tmp1, pack, y1, rows);
+        equal(y0, y1, m * Width);
+        std::printf("Q4_K gate/up with Q%d_K down matches at rows=%d (%d expert groups)\n", type == 14 ? 6 : 4, rows,
+                    ng);
+    }
+
+    void equal(const float* ref, const float* test, int n) {
+        std::vector<float> a(n), b(n);
+        q.memcpy(a.data(), ref, n * 4);
+        q.memcpy(b.data(), test, n * 4).wait_and_throw();
+        if (std::memcmp(a.data(), b.data(), n * 4) ||
+            std::any_of(a.begin(), a.end(), [](float x) { return !std::isfinite(x); }))
+            throw std::runtime_error("MiniCPM-o decode mismatch");
+    }
+
+    void dense(int type, int cols) {
+        constexpr int rows = 8, out = 520;
+        const int size = type == 14 ? 210 : 144;
+        std::vector<uint8_t> source(out * cols / 256 * size);
+        for (auto& x : source) x = uint8_t(random());
+        for (size_t i = 0; i < source.size(); i += size) {
+            const Half d(sample() * .0005f), m(sample() * .0002f);
+            if (type == 14)
+                std::memcpy(source.data() + i + 208, &d, 2);
+            else {
+                std::memcpy(source.data() + i, &d, 2);
+                std::memcpy(source.data() + i + 2, &m, 2);
+            }
+        }
+        auto *ref = put(source), *w = put(source);
+        if (type == 14) pack_q6_rows(q, w, out);
+        Matrix weight{w, nullptr, type, cols, out};
+        std::vector<float> input(rows * cols);
+        for (auto& x : input) x = sample();
+        auto* act = arena.alloc<uint8_t>(k::native_q8_1_bytes(cols, rows));
+        k::quantize_q8_1_rows(put(input), rows, cols, act, &q);
+        auto* x = arena.alloc<float>(rows * out);
+        auto* y = arena.alloc<float>(rows * out);
+        for (int n = 1; n <= rows; n++) {
+            q.memset(x, 0x34, n * out * 4);
+            q.memset(y, 0xe1, n * out * 4);
+            if (type == 14)
+                k::native_q6_k_mmvq(ref, act, x, cols, out, n, &q);
+            else
+                k::native_q4_k_mmvq(ref, act, x, cols, out, n, &q);
+            dense_rows(q, weight, act, y, n);
+            equal(x, y, n * out);
+        }
+        std::printf("Q%d_K projections match at K=%d and rows 1..8\n", type == 14 ? 6 : 4, cols);
+    }
+
     void gqa(int rows, int begin) {
-        const int cap = begin + rows + 5;
+        const int cap = (begin + rows + 5 + 127) & ~127;
         std::vector<float> query(rows * QHeads * Dim * 2), key(rows * KVHeads * Dim), value(key.size());
         std::vector<float> qnorm(Dim), knorm(Dim), out(rows * QHeads * Dim);
         std::vector<Position> position;
@@ -55,10 +165,23 @@ struct Test {
         w.z = arena.alloc<float>(out.size());
         w.mix = arena.alloc<float>(out.size());
         w.input = arena.alloc<Half>(out.size());
-        w.partial = arena.alloc<float>(size_t(rows) * QHeads * ((cap + 127) / 128) * (Dim + 2));
+        w.partial = arena.alloc<float>(size_t(rows) * QHeads * ((cap + KeyTile - 1) / KeyTile) * (Dim + 2));
         attention(q, w, l, s, rows, begin, cap);
         q.memcpy(out.data(), w.mix, out.size() * sizeof(float)).wait_and_throw();
 
+        if (rows > 1 && rows <= Draft::MaxStep) {
+            auto* single = arena.alloc<float>(rows * StateWidth);
+            for (int r = 0; r < rows; r++) {
+                decode_heads(q, w.qkv + 2 * r * StateWidth, w.z + r * StateWidth, s.keys, s.values,
+                             single + r * StateWidth, w.partial, 1, begin + r, cap, false);
+            }
+            equal(w.mix, single, rows * StateWidth);
+            if (begin >= LongKeys) {
+                prepare_keys(q, s, begin, cap);
+                attention(q, w, l, s, rows, begin, cap);
+                equal(w.mix, single, rows * StateWidth);
+            }
+        }
         using HeadVector = std::array<double, Dim>;
         auto rotate = [](const float* v, const std::vector<float>& norm, Position pos) {
             HeadVector h{};
@@ -164,7 +287,15 @@ struct Test {
             if (a != b) throw std::runtime_error("Packed expert output mismatch");
         };
         equal(mid, rows * Hidden * 2, [](auto& q, const auto& p) { gate_qwen4_k(q, p, 12); }, gate_up);
-        equal(out, rows * Width * 4, [](auto& q, const auto& p) { down_qwen4_k(q, p, 14); }, down_q6);
+        std::vector<uint8_t> compact(d);
+        pack_down(compact.data(), data.data() + 2 * gu);
+        auto* packed = put(compact);
+        for (auto& e : experts) e.down = packed;
+        DeviceBatch down = plan;
+        down.experts = put(experts);
+        equal(
+            out, rows * Width * 4, [](auto& q, const auto& p) { down_qwen4_k(q, p, 14); },
+            [down](auto& q, const auto&) { down_q6(q, down); });
         std::printf("Q4_K gate/up and Q6_K down match, rows=%zu tile=%d\n", rows, tile);
     }
 #endif
@@ -176,8 +307,19 @@ int main() try {
     for (auto& dev : sycl::device::get_devices(sycl::info::device_type::gpu)) {
         if (intel_gpu_gen(dev) != IntelGpuGen::Battlemage || intel_gpu_xe3(dev)) continue;
         sycl::queue q(dev, sycl::property::queue::in_order{});
+        for (int type : {12, 14}) {
+            Test(q).dense(type, Width);
+            for (int rows : {1, 3, 8}) Test(q).routed(type, rows);
+        }
+        Test(q).dense(12, StateWidth);
         Test(q).gqa(1, 0);
         Test(q).gqa(1, 128);
+        Test(q).gqa(1, 32768);
+        Test(q).gqa(6, 8190);
+        Test(q).gqa(4, 32767);
+        Test(q).gqa(3, 8192);
+        Test(q).gqa(256, 0);
+        Test(q).gqa(256, 256);
         Test(q).gqa(8, 126);
         Test(q).gqa(9, 127);
         Test(q).gqa(257, 15);

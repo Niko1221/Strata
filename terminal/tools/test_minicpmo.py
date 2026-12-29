@@ -165,5 +165,36 @@ class MediaTests(unittest.TestCase):
             output.unlink()
 
 
+class SpeculationConfigTests(unittest.TestCase):
+    def test_config_checks_and_saves_the_same_draft(self):
+        import json
+        import minicpmo
+
+        with tempfile.TemporaryDirectory() as root:
+            config = Path(root) / "config"
+            companion = Path(root) / "model.safetensors"
+            companion.touch()
+            argv = ["minicpmo.py", "--engine", sys.executable, "--model", "model.gguf",
+                    "--dspark", str(companion), "--spec", "4", "--write-config", str(config)]
+            with mock.patch.object(sys, "argv", argv), mock.patch.object(minicpmo, "check_file"), \
+                    mock.patch.object(minicpmo, "extract_dir"), mock.patch.object(minicpmo.subprocess, "run") as run:
+                self.assertEqual(minicpmo.main(), 0)
+            data = json.loads((config / "minicpmo.json").read_text(encoding="utf-8"))
+            self.assertEqual(data["args"][-4:], ["--dspark", str(companion.resolve()), "--spec", "4"])
+            run.assert_called_once_with([data["exe"], *data["args"], "--check"], check=True)
+
+    def test_window_requires_a_companion(self):
+        import minicpmo
+
+        argv = ["minicpmo.py", "--engine", sys.executable, "--model", "model.gguf",
+                "--spec", "4", "--prompt", "Hello"]
+        with mock.patch.object(sys, "argv", argv), mock.patch.object(sys, "stderr", io.StringIO()) as err:
+            with self.assertRaises(SystemExit) as status:
+                minicpmo.main()
+            self.assertEqual(status.exception.code, 2)
+            self.assertIn("--spec requires --dspark", err.getvalue())
+
+
+
 if __name__ == "__main__":
     unittest.main()

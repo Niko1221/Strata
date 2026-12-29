@@ -1,6 +1,7 @@
 // Token-ID runner for the OpenBMB MiniCPM-o 5.5 GGUF. Greedy, one request at
 // a time. The prompt, continuation and logits options match the q36 oracle.
 #include "engine.hpp"
+#include "strata/spec/suffix_drafter.hpp"
 
 #include <charconv>
 #include <chrono>
@@ -34,7 +35,8 @@ std::vector<int32_t> parse_ids(std::string_view s) {
     }
 }
 struct Options {
-    std::string model, dump, vision, audio, media, dump_media;
+    std::string model, dump, vision, audio, media, dump_media, draft;
+    int width = 0;
     std::vector<int32_t> prompt, force;
     int ctx = 8192, chunk = 4096, n = 64;
     bool serve = false, inspect = false, ignore_eos = false;
@@ -51,20 +53,70 @@ void generate(Engine& e, const Options& opt, const std::vector<int32_t>& ids, in
     const char* reason = "length";
     if (!opt.serve) std::printf("gen:");
     int emitted = 0;
+    std::unique_ptr<strata::spec::SuffixDrafter> lookup;
+    auto is_end = [&](int id) {
+        return !opt.ignore_eos && opt.force.empty() && (id == 248046 || id == 248044 || id == 248101);
+    };
+    int copies = 0;
+    int32_t result[Draft::MaxStep], candidates[Draft::MaxStep];
+    int ready = 0, next = 0, cycles = 0, proposed = 0, accepted = 0;
+    double proposal_ms = 0, verify_ms = 0;
     for (;;) {
         if (opt.serve) {
             std::printf("T %d\n", token);
             std::fflush(stdout);
         } else std::printf(" %d", token);
         ++emitted;
-        if (!opt.ignore_eos && opt.force.empty() && (token == 248046 || token == 248044 || token == 248101)) {
+        if (is_end(token)) {
             reason = "eos";
             break;
         }
         if (emitted == n) break;
-        token = e.step(size_t(emitted) <= opt.force.size() ? opt.force[emitted - 1] : token, dump);
+        if (e.drafting()) {
+            if (!lookup) {
+                lookup = std::make_unique<strata::spec::SuffixDrafter>(8, 64, e.context() + 4096);
+                for (int id : ids) lookup->append(id);
+            }
+            lookup->append(token);
+            if (next == ready) {
+                int rows = std::min(n - emitted, opt.width);
+                auto t0 = Clock::now();
+                e.commit_pending();
+                candidates[0] = token;
+                // A matching suffix can propose a continuation without a
+                // draft pass. Both sources are always verified by the target.
+                if (rows > 1) {
+                    const int repeated = lookup->propose(rows - 1, candidates + 1);
+                    if (repeated) {
+                        rows = 1 + repeated;
+                        ++copies;
+                    } else
+                        rows = e.propose(token, candidates, rows);
+                }
+                proposal_ms += ms(t0);
+                t0 = Clock::now();
+                e.window(candidates, rows, result);
+                next = 0;
+                ready = 1;
+                // The last prediction is a bonus token (or the first mismatch).
+                // Commit target states only for its input and accepted predecessors.
+                while (ready < rows && result[ready - 1] == candidates[ready] && !is_end(result[ready - 1])) ++ready;
+                e.rewind(rows - ready);
+                verify_ms += ms(t0);
+                ++cycles;
+                proposed += rows - 1;
+                accepted += ready - 1;
+            }
+            token = result[next++];
+        } else {
+            token = e.step(size_t(emitted) <= opt.force.size() ? opt.force[emitted - 1] : token, dump);
+        }
     }
     const double decode = ms(first);
+    if (copies) std::fprintf(stderr, "DSpark lookup %d\n", copies);
+    if (cycles)
+        std::fprintf(stderr, "DSpark cycles %d proposed %d accepted %d draft %.5f verify %.5f ms\n", cycles, proposed,
+                     accepted, proposal_ms / cycles, verify_ms / cycles);
     if (opt.serve)
         std::printf("DONE %d %zu %.3f %.3f %s 0 0 0 0 0 0 0 0.0 %zu 0\n", emitted, ids.size(),
                     prefill, decode, reason, ids.size());
@@ -96,11 +148,11 @@ void serve(Engine& e, const Options& opts) {
     }
 }
 void usage() {
-    std::fprintf(stderr,
-        "strata-minicpmo --model FILE [--ctx N] [--chunk N] [--ignore-eos]\n"
-        "    [--vision FILE] [--audio FILE] [--media FILE] [--dump-embeddings FILE]\n"
-        "    (--check | --serve | --tokens IDS [--n N] [--force IDS] [--dump-full-logits FILE])\n"
-        "    Use --tokens - to read a single comma-separated line from stdin.\n");
+    std::fprintf(stderr, "strata-minicpmo --model FILE [--ctx N] [--chunk N] [--ignore-eos]\n"
+                         "    [--dspark FILE [--spec 2..8]]\n"
+                         "    [--vision FILE] [--audio FILE] [--media FILE] [--dump-embeddings FILE]\n"
+                         "    (--check | --serve | --tokens IDS [--n N] [--force IDS] [--dump-full-logits FILE])\n"
+                         "    Use --tokens - to read a single comma-separated line from stdin.\n");
 }
 } // namespace
 
@@ -115,12 +167,17 @@ int main(int argc, char** argv) try {
         if (a == "--help") { usage(); return 0; }
         if (a == "--families") { std::puts("minicpmo55"); return 0; }
         if (a == "--model") o.model = value();
+        else if (a == "--dspark")
+            o.draft = value();
+        else if (a == "--spec")
+            o.width = number(value(), 2, Draft::MaxStep);
         else if (a == "--vision") o.vision = value();
         else if (a == "--audio") o.audio = value();
         else if (a == "--media") o.media = value();
         else if (a == "--dump-embeddings") o.dump_media = value();
         else if (a == "--ctx") o.ctx = number(value(), 2, MaxContext);
-        else if (a == "--chunk") o.chunk = number(value(), 1, 4096);
+        else if (a == "--chunk")
+            o.chunk = number(value(), 1, 32768);
         else if (a == "--n") o.n = number(value(), 1, MaxContext);
         else if (a == "--tokens") {
             std::string input(value());
@@ -135,6 +192,10 @@ int main(int argc, char** argv) try {
         else if (a == "--dump-full-logits") o.dump = value();
         else throw std::invalid_argument("Unknown option " + std::string(a));
     }
+    if (o.width && o.draft.empty()) throw std::invalid_argument("--spec requires --dspark");
+    if (!o.draft.empty() && (!o.dump.empty() || !o.force.empty()))
+        throw std::invalid_argument("--dspark is only available for greedy generation");
+    if (o.width == 0) o.width = 6;
     if (o.model.empty() || o.serve + o.inspect + !o.prompt.empty() != 1 ||
         (!o.dump_media.empty() && o.media.empty()) ||
         ((o.serve || o.inspect) && (!o.force.empty() || !o.dump.empty() || !o.media.empty()))) {
@@ -144,10 +205,15 @@ int main(int argc, char** argv) try {
     if (!o.force.empty()) o.n = int(o.force.size()) + 1;
     if (o.inspect) {
         check_model(o.model);
+        if (!o.draft.empty()) Draft::check(o.draft);
         std::printf("MiniCPM-o 5.5 Q4_K_M: %d layers, %d tokens, %d experts per layer\n", Layers, Vocab, Experts);
         return 0;
     }
     Engine engine(o.model, o.ctx, std::min(o.chunk, o.ctx));
+    if (!o.draft.empty()) {
+        engine.set_draft(o.draft);
+        std::fprintf(stderr, "DSpark verification limit %d rows (anchor included)\n", o.width);
+    }
     if (!o.vision.empty() || !o.audio.empty()) engine.set_encoders(o.vision, o.audio);
     if (o.serve) {
         serve(engine, o);

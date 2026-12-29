@@ -20,11 +20,43 @@ hf download openbmb/MiniCPM-o-5_5-gguf \
     --local-dir "$MODEL_DIR"
 ```
 
+To use speculative decoding for text and images, also download the matching
+[VL-only DSpark model](https://huggingface.co/openbmb/MiniCPM-o-5_5-VL-only-DSpark/tree/efff87e91521f08351929323db606f89cfd15f85).
+The audio encoder is independent of this companion.
+
+```sh
+hf download openbmb/MiniCPM-o-5_5-VL-only-DSpark model.safetensors \
+    --revision efff87e91521f08351929323db606f89cfd15f85 \
+    --local-dir "$MODEL_DIR/dspark"
+export draft="$MODEL_DIR/dspark/model.safetensors"
+```
+
 ## Build on Linux
 
 Run from the source root with oneAPI, oneMKL, Level Zero, Ninja, and CMake on the path.
 The tested compiler was icpx 2026.1.1. The grouped expert kernels use the
 [Intel SYCL TLA headers](https://github.com/intel/sycl-tla/tree/87f6850680a580654b9ea2c80dbc01aeb36ad231).
+
+The faster prompt path uses oneDNN Graph built with the same SYCL toolchain.
+To build without this path, skip the oneDNN commands and omit `-Ddnnl_DIR=...` below.
+The engine then uses oneMKL for prompt attention.
+
+```sh
+git clone https://github.com/uxlfoundation/oneDNN.git oneDNN
+git -C oneDNN checkout 8b092fef54c694593f31626d756cd8f3340966c8
+export DNNL_ROOT="$PWD/dnnl-local"
+cmake -S oneDNN -B build-dnnl -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icpx \
+    -DONEDNN_GPU_RUNTIME=SYCL -DONEDNN_CPU_RUNTIME=NONE -DONEDNN_BUILD_GRAPH=ON \
+    -DONEDNN_ENABLE_PRIMITIVE_GPU_ISA=XE2 -DONEDNN_ENABLE_WORKLOAD=INFERENCE \
+    -DONEDNN_BUILD_TESTS=OFF -DONEDNN_BUILD_EXAMPLES=OFF -DONEDNN_BUILD_DOC=OFF \
+    -DONEDNN_WERROR=OFF -DCMAKE_INSTALL_PREFIX="$DNNL_ROOT"
+cmake --build build-dnnl --parallel 8
+cmake --install build-dnnl
+export LD_LIBRARY_PATH="$DNNL_ROOT/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+```
+
+Keep the same `LD_LIBRARY_PATH` when serving so the engine loads the tested oneDNN 3.15 library.
 
 ```sh
 git clone https://github.com/intel/sycl-tla.git sycl-tla
@@ -35,7 +67,7 @@ cmake -S engine/sycl -B build-mco -G Ninja \
     -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_Q6K_EXPERTS=ON -DSTRATA_WINDOW_MAX_T=16 \
     -DSTRATA_SYCL_PARITY=ON -DSTRATA_SYCL_NO_ONEMKL=OFF \
     -DSTRATA_SYCL_TLA_EXPERT_GU=ON -DSTRATA_SYCL_TLA_DIR="$PWD/sycl-tla" \
-    -DSTRATA_SYCL_TLA_ATTN=OFF
+    -DSTRATA_SYCL_TLA_ATTN=OFF -Ddnnl_DIR="$DNNL_ROOT/lib/cmake/dnnl"
 cmake --build build-mco --parallel 8 --target strata-minicpmo minicpmo_parity
 ctest --test-dir build-mco -R '^minicpmo_parity$' --output-on-failure
 ```
@@ -65,9 +97,30 @@ The default includes up to nine detail crops. Inputs can be JPEG, PNG, WebP or B
 PCM WAV, 8 to 192 kHz and up to 30 seconds per clip. Use at least nine 10 ms frames.
 For more than one independent question, repeat `--prompt`.
 
+### Long prompts and speculative decoding
+
+On a 32 GB B70, this example uses a larger workspace and up to six verification rows.
+Omit `--dspark` and `--spec` to run the target alone.
+
+```sh
+python3 terminal/tools/minicpmo.py --engine "$exe" --model "$model" \
+    --ctx 33792 --chunk 32768 --dspark "$draft" --spec 6 --n 128 \
+    --prompt 'Write a Python function that merges two sorted lists.'
+```
+
+The draft uses the last 8,192 positions, the target embedding and five layers of target features.
+Only proposals use compressed projections and vocabulary screening. Every emitted token must
+match the target's greedy choice at its position. On a mismatch the engine discards the
+unaccepted rows and returns the target's choice. `--spec` accepts 2 through 8, counting the
+anchor. The default with DSpark is 6. The engine can use fewer rows when confidence is low.
+
+Audio requests use the target alone, even when an image is included. The next text or image
+request can use DSpark again. Without `--dspark` no draft file or draft memory is needed.
+
 ## Chat Completions
 
 Write a separate configuration. Include only the encoders the service should load.
+To enable speculative decoding, add `--dspark "$draft"` to the configuration command.
 
 ```sh
 config="$PWD/mco-config"
@@ -118,7 +171,9 @@ All 10,240 routed experts stay on the GPU. The default `--ctx 8192` includes bot
 tokens. Use `--ctx 33792` for 32,768 input tokens and up to 1,024 output tokens. Encoded media rows
 also count toward the context. The tested range ends at 32K input.
 
-`--chunk 4096` is the default. The engine batches up to 4,096 input rows for the experts and
+`--chunk 4096` is the default. With TLA the engine can group up to 32,768 input rows for the experts and
 keeps dense projections and recurrent state updates in 1,024-row panels. A final partial panel
 runs separately. Use `--chunk 1024` to reduce the prefill workspace. Chunks smaller than 1,024
-can change output tokens.
+can change output tokens. Switching the attention implementation can also change rounding
+and greedy replies. Compare speculative output against greedy output from the same build and
+prompt configuration.

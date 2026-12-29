@@ -4,9 +4,41 @@
 #include <limits>
 
 namespace strata::minicpmo {
-static_assert(QHeads % KVHeads == 0 && Dim == 256 && KeyTile == 128);
+static_assert(QHeads % KVHeads == 0 && Dim == 256 && KeyTile == 64);
+
+// After prompt SDPA, each work-group owns a disjoint 16-by-256
+// rectangle. Transpose pairs of halfs in place so DPAS can read a
+// complete key panel with ordinary aligned block loads.
+void prepare_keys(sycl::queue& q, State& state, int length, int pitch) {
+    if (state.packed || pitch % 128 || length < 1 || length > pitch)
+        throw std::invalid_argument("MiniCPM-o: invalid key panel");
+    int tiles = (length + 15) / 16;
+    auto* base = reinterpret_cast<uint32_t*>(state.keys);
+    q.submit([&](sycl::handler& h) {
+        constexpr int pairs = Dim / 2;
+        sycl::local_accessor<uint32_t, 1> scratch(16 * (pairs + 1), h);
+        h.parallel_for(sycl::nd_range<1>(size_t(tiles) * KVHeads * 256, 256), [=](sycl::nd_item<1> it) {
+            const int group = int(it.get_group(0)), lane = int(it.get_local_linear_id());
+            auto* p = base + (group / tiles * pitch + group % tiles * 16) * pairs;
+#pragma unroll
+            for (int r = 0; r < 16; r += 2)
+                scratch[(r + lane / pairs) * (pairs + 1) + lane % pairs] = p[r * pairs + lane];
+            it.barrier(sycl::access::fence_space::local_space);
+#pragma unroll
+            for (int c = 0; c < pairs; c += 16) p[c * 16 + lane] = scratch[(lane % 16) * (pairs + 1) + lane / 16 + c];
+        });
+    });
+    state.packed = true;
+}
 
 void attention(sycl::queue& q, Workspace& w, const Layer& l, State& s, int rows, int begin, int capacity) {
+#ifdef STRATA_MINICPMO_SDPA
+    const bool fused = rows >= 256 && rows % 256 == 0 && begin % 256 == 0;
+#else
+    constexpr bool fused = false;
+#endif
+    const bool tiled = s.packed;
+    if (tiled && rows > 8) throw std::logic_error("MiniCPM-o: panel after packed decode");
     const auto* query = w.qkv;
     const auto* key = w.keys;
     const auto* value = w.values;
@@ -42,14 +74,17 @@ void attention(sycl::queue& q, Workspace& w, const Layer& l, State& s, int rows,
             if (is_q) {
                 if (rows > 8) {
                     constexpr int repeat = QHeads / KVHeads;
-                    const int h = (head / repeat * rows + row) * repeat + head % repeat;
+                    const int h = fused ? head * rows + row : (head / repeat * rows + row) * repeat + head % repeat;
                     packed[h * Dim + d] = Half(y);
                 } else {
                     qf[qi + d] = y;
                 }
             } else {
                 const int at = (k * capacity + begin + row) * Dim + d;
-                kc[at] = Half(y);
+                const int slot = begin + row;
+                const int dest =
+                    tiled ? (k * capacity + slot / 16 * 16) * Dim + (d / 2) * 32 + slot % 16 * 2 + d % 2 : at;
+                kc[dest] = Half(y);
                 vc[at] = Half(value[ki + d]);
             }
         });
@@ -63,6 +98,19 @@ void attention(sycl::queue& q, Workspace& w, const Layer& l, State& s, int rows,
         using T = oneapi::mkl::transpose;
         using oneapi::mkl::blas::column_major::gemm;
         constexpr int repeat = QHeads / KVHeads;
+#ifdef STRATA_MINICPMO_SDPA
+        if (fused) {
+            prompt_attention(q, w, s, rows, begin, capacity);
+            const auto* heads = reinterpret_cast<const Half*>(qf);
+            q.parallel_for(sycl::range<1>(size_t(rows) * QHeads * Dim), [=](sycl::id<1> idx) {
+                const int i = int(idx[0]), row = i / (QHeads * Dim);
+                const int head = i / Dim % QHeads;
+                const float g = query[(2 * (i / Dim) + 1) * Dim + i % Dim];
+                out[i] = float(heads[(head * rows + row) * Dim + i % Dim]) / (1.f + sycl::exp(-g));
+            });
+            return;
+        }
+#endif
         for (int offset = 0; offset < rows; offset += AttnRows) {
             const int count = std::min(AttnRows, rows - offset);
             const int keys = begin + offset + count;
@@ -101,112 +149,6 @@ void attention(sycl::queue& q, Workspace& w, const Layer& l, State& s, int rows,
         return;
     }
 
-    // Decode. One work-group loads a KV panel for the eight heads that
-    // share it. Preserve the reduction order within each query.
-    constexpr int repeat = QHeads / KVHeads, stride = Dim + 2;
-    const int splits = (begin + rows + KeyTile - 1) / KeyTile;
-    q.submit([&](sycl::handler& h) {
-        sycl::local_accessor<float, 1> scores(repeat * KeyTile, h);
-        sycl::local_accessor<float, 1> queries(repeat * Dim, h);
-        h.parallel_for(sycl::nd_range<1>(size_t(rows) * KVHeads * splits * Dim, Dim),
-                [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
-            const int group = int(it.get_group(0));
-            const int first = group % splits * KeyTile;
-            const int kv_line = group / splits;
-            const int end = sycl::min(KeyTile, begin + kv_line / KVHeads + 1 - first);
-            if (end <= 0) return;
-            const int base = (kv_line % KVHeads * capacity + first) * Dim;
-            auto sg = it.get_sub_group();
-            const int lane = int(sg.get_local_linear_id()), warp = int(sg.get_group_linear_id());
-            const int d = int(it.get_local_linear_id());
-            const int group0 = kv_line * repeat * splits + group % splits;
-            float acc[repeat]{};
-#pragma unroll
-            for (int r = 0; r < repeat; ++r) {
-                queries[r * Dim + d] = qf[(kv_line * repeat + r) * Dim + d];
-            }
-            it.barrier(sycl::access::fence_space::local_space);
-            for (int k = warp; k < end; k += Dim / 16) {
-                float dot[repeat]{};
-#pragma unroll
-                for (int u = 0; u < Dim / 16; ++u) {
-                    const int j = u * 16 + lane;
-                    const float v = float(kc[base + k * Dim + j]);
-#pragma unroll
-                    for (int r = 0; r < repeat; ++r)
-                        dot[r] = sycl::fma(queries[r * Dim + j], v, dot[r]);
-                }
-#pragma unroll
-                for (int r = 0; r < repeat; ++r) {
-                    const float a = sycl::reduce_over_group(sg, dot[r], sycl::plus<float>()) * (1.f / 16);
-                    if (lane == 0) scores[k * repeat + r] = a;
-                }
-            }
-            it.barrier(sycl::access::fence_space::local_space);
-            // One subgroup handles one head. Each of its first eight lanes
-            // owns a 16-key subtotal, preserving the two-stage SIMD16 sum.
-            // Reuse the query scratch for the two values needed by the merge.
-            if (warp < repeat) {
-                const int r = warp;
-                static_assert(KeyTile % 16 == 0 && KeyTile <= 16 * 16 && repeat <= Dim / 16);
-                constexpr int strips = KeyTile / 16;
-                float row[strips];
-                float m = -std::numeric_limits<float>::infinity();
-#pragma unroll
-                for (int i = 0; i < strips; ++i) {
-                    const int k = i * 16 + lane;
-                    row[i] = k < end ? scores[k * repeat + r] : -std::numeric_limits<float>::infinity();
-                    m = sycl::fmax(m, row[i]);
-                }
-                m = sycl::reduce_over_group(sg, m, sycl::maximum<float>());
-                float term = 0.f;
-#pragma unroll
-                for (int i = 0; i < strips; ++i) {
-                    const int k = i * 16 + lane;
-                    const float v = sycl::exp(row[i] - m);
-                    if (k < end) scores[k * repeat + r] = v;
-                    const float a = sycl::reduce_over_group(sg, v, sycl::plus<float>());
-                    if (lane == i) term = a;
-                }
-                const float sum = sycl::reduce_over_group(sg, term, sycl::plus<float>());
-                if (lane == 0) {
-                    queries[r] = m;
-                    queries[repeat + r] = sum;
-                }
-            }
-            it.barrier(sycl::access::fence_space::local_space);
-#pragma unroll 16
-            for (int k = 0; k < end; ++k) {
-                const float v = float(vc[base + k * Dim + d]);
-#pragma unroll
-                for (int r = 0; r < repeat; ++r)
-                    acc[r] = sycl::fma(scores[k * repeat + r], v, acc[r]);
-            }
-#pragma unroll
-            for (int r = 0; r < repeat; ++r) {
-                auto* part = parts + size_t(group0 + r * splits) * stride;
-                part[d] = acc[r];
-                if (d == 0) {
-                    part[Dim] = queries[r];
-                    part[Dim + 1] = queries[repeat + r];
-                }
-            }
-        });
-    });
-    q.parallel_for(sycl::nd_range<1>(size_t(rows) * QHeads * Dim, Dim), [=](sycl::nd_item<1> it) {
-        const int line = int(it.get_group(0)), d = int(it.get_local_linear_id());
-        const int tiles = (begin + line / QHeads) / KeyTile + 1;
-        const auto* p = parts + size_t(line) * splits * stride;
-        float mx = p[Dim];
-        for (int i = 1; i < tiles; ++i) mx = sycl::fmax(mx, p[i * stride + Dim]);
-        float num = 0, denom = 0;
-        for (int i = 0; i < tiles; ++i) {
-            const float f = sycl::exp(p[i * stride + Dim] - mx);
-            num += f * p[i * stride + d];
-            denom += f * p[i * stride + Dim + 1];
-        }
-        const float g = query[(2 * line + 1) * Dim + d];
-        out[line * Dim + d] = (num / denom) / (1.f + sycl::exp(-g));
-    });
+    decode_heads(q, query, qf, kc, vc, out, parts, rows, begin, capacity, tiled);
 }
 } // namespace strata::minicpmo

@@ -74,6 +74,8 @@ def main() -> int:
     parser.add_argument("--ctx", type=int, default=8192)
     parser.add_argument("--chunk", type=int, default=4096)
     parser.add_argument("--n", type=int, default=128, help="Maximum new tokens")
+    parser.add_argument("--dspark", type=Path, help="Official VL-only DSpark safetensors for text and images")
+    parser.add_argument("--spec", type=int, choices=range(2, 9), help="Maximum verification rows with DSpark")
     parser.add_argument("--system", default="")
     parser.add_argument("--image", type=Path, action="append", default=[], help="Image to prepend to each prompt")
     parser.add_argument("--audio", type=Path, action="append", default=[], help="PCM WAV, up to 30 seconds per clip")
@@ -89,6 +91,12 @@ def main() -> int:
     if not exe:
         parser.error(f"Cannot find {opt.engine}. Pass --engine with the path to the SYCL build.")
     args = [str(Path(exe).resolve()), "--model", str(opt.model.resolve()), "--ctx", str(opt.ctx), "--chunk", str(opt.chunk)]
+    if opt.spec is not None and opt.dspark is None:
+        parser.error("--spec requires --dspark")
+    if opt.dspark is not None:
+        args.extend(["--dspark", str(opt.dspark.resolve(strict=True))])
+        if opt.spec is not None:
+            args.extend(["--spec", str(opt.spec)])
     source = check_file(opt.model)
     if opt.write_config:
         if opt.image or opt.audio:

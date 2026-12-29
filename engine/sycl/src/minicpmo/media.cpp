@@ -164,6 +164,7 @@ Media Encoders::encode(const std::string& path, const std::vector<int32_t>& ids,
         const auto [kind, first, h, w] = desc;
         require(kind >= 1 && kind <= 3 && first > previous && first < int(ids.size()), "invalid span");
         const bool audio = kind == 3;
+        batch.has_audio |= audio;
         auto* tower = audio ? impl->audio.get() : impl->image.get();
         require(tower != nullptr, "missing encoder");
         if (audio)

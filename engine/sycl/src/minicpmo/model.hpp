@@ -6,6 +6,7 @@
 #include <sycl/sycl.hpp>
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -72,6 +73,18 @@ struct Model {
     Matrix head;
 };
 
+// Q6_K has two 210-byte blocks in a 512-wide output row. Keep both
+// 208-byte payloads together, then place the two half scales for each
+// channel in a separate array, one pair per channel.
+inline void pack_down(uint8_t* dst, const uint8_t* src) {
+    static_assert(Hidden == 512);
+    for (int i = 0; i < 2 * Width; ++i) {
+        std::memcpy(dst + i * 208, src + i * 210, 208);
+        std::memcpy(dst + 2 * Width * 208 + 2 * i, src + i * 210 + 208, 2);
+    }
+}
+
+void pack_q6_rows(sycl::queue&, uint8_t*, int);
 void check_model(const std::string& path);
 void load_model(const std::string& path, Model& model, Memory& mem, sycl::queue& q);
 } // namespace strata::minicpmo

@@ -15,8 +15,8 @@ constexpr int MaxGroups = 256;
 
 Engine::Engine(const std::string& path, int context, int chunk_size)
     : q(sycl::gpu_selector_v, sycl::property::queue::in_order{}), memory(q), ctx(context), chunk(chunk_size) {
-    if (ctx < 2 || ctx > MaxContext || chunk < 1 || chunk > 4096 || chunk > ctx)
-        throw std::invalid_argument("Expected 2..262144 context cells and 1..min(ctx,4096) chunk rows");
+    if (ctx < 2 || ctx > MaxContext || chunk < 1 || chunk > 32768 || chunk > ctx)
+        throw std::invalid_argument("Expected 2..262144 context cells and 1..min(ctx,32768) chunk rows");
     const auto device = q.get_device();
     if (intel_gpu_gen(device) != IntelGpuGen::Battlemage || intel_gpu_xe3(device) ||
         !device.has(sycl::aspect::usm_device_allocations) || !device.has(sycl::aspect::fp16))
@@ -34,31 +34,36 @@ Engine::Engine(const std::string& path, int context, int chunk_size)
     auto values = [&](size_t size) { return memory.alloc<float>(size * rows); };
     w.x = values(Width);
     w.h = values(Width);
-    w.temp = values(Width);
-    w.qkv = values(Channels);
-    w.z = values(StateWidth);
+    // The queue is in-order. By the time the expert results are
+    // produced, the attention or recurrent projections have been consumed.
+    static_assert(Channels + 2 * StateWidth == Top * Width);
+    w.parts = w.qkv = memory.alloc<float>(entries * Width);
+    w.z = w.qkv + rows * Channels;
+    w.mix = w.z + rows * StateWidth;
+    w.temp = w.qkv;
     w.keys = values(KVHeads * Dim);
     w.values = values(KVHeads * Dim);
-    w.mix = values(StateWidth);
     w.ab = values(ValueHeads * 2);
     w.scores = values(Experts + 1);
     w.weights = values(Routes);
-    w.gate = values(Hidden);
-    w.up = values(Hidden);
-    w.shared = values(Width);
-    w.logits = memory.alloc<float>(Vocab);
-    w.maxima = memory.alloc<int32_t>(MaxGroups);
-    w.next = memory.alloc<int32_t>(1);
+    // Attention has consumed these before shared gate/up. The last
+    // expert down consumes w.hidden before the shared result is stored.
+    static_assert(Hidden == KVHeads * Dim && Top * Hidden * sizeof(Half) == Width * sizeof(float));
+    w.gate = w.keys;
+    w.up = w.values;
+    w.logits = memory.alloc<float>(Draft::MaxStep * Vocab);
+    w.maxima = memory.alloc<int32_t>(Draft::MaxStep * MaxGroups);
+    w.next = memory.alloc<int32_t>(Draft::MaxStep);
     w.input = memory.alloc<Half>(rows * StateWidth);
-    w.sorted = memory.alloc<Half>(rows * Top * Width);
     w.hidden = memory.alloc<Half>(rows * Top * Hidden);
-    w.activation = memory.alloc<uint8_t>(k::native_q8_1_bytes(StateWidth, chunk));
-    w.scratch = memory.alloc<uint8_t>(k::native_expert_scratch_bytes(small * Routes, Hidden));
+    w.shared = reinterpret_cast<float*>(w.hidden);
+    w.activation = memory.alloc<uint8_t>(k::native_q8_1_bytes(StateWidth, std::min(chunk, Draft::MaxStep)));
+    w.scratch = memory.alloc<uint8_t>(small * Routes * Hidden * 2 * sizeof(float));
     w.plan = memory.alloc<uint8_t>(PlanBytes);
     w.count = memory.alloc<int64_t>(1);
     q.fill(w.count, int64_t(0), 1);
     w.blobs = memory.alloc<unsigned long long>(small * Routes);
-    w.groups = memory.alloc<int32_t>(1);
+    w.groups = memory.alloc<int32_t>(2);
     w.tokens = memory.alloc<int32_t>(rows);
     w.positions = memory.alloc<Position>(rows);
     w.indices = memory.alloc<int32_t>(entries);
@@ -68,9 +73,9 @@ Engine::Engine(const std::string& path, int context, int chunk_size)
     const int splits = (ctx + KeyTile - 1) / KeyTile;
     const size_t step_size = size_t(std::min(chunk, 8)) * QHeads * splits * (Dim + 2);
     const size_t prob_size = size_t(std::min(chunk, AttnRows)) * (QHeads / KVHeads) * ((ctx + 31) & ~31);
-    // Attention completes before the routed expert projection on the same
-    // in-order queue. Both can reuse the larger of their two workspaces.
-    w.parts = w.partial = memory.alloc<float>(std::max({step_size, prob_size + prob_size / 2, entries * Width}));
+    // Sorting starts after attention has finished with its partials.
+    w.partial = memory.alloc<float>(std::max({step_size, prob_size + prob_size / 2, rows * Top * Width / 2}));
+    w.sorted = reinterpret_cast<Half*>(w.partial);
     make_mixer();
     q.wait_and_throw();
     std::fprintf(stderr, "MiniCPM-o: %zu MiB allocated, %d GPU experts, FP16 KV, Xe2 GDN\n",
@@ -79,6 +84,7 @@ Engine::Engine(const std::string& path, int context, int chunk_size)
 
 void Engine::rms(const float* src, const float* skip, const float* weight, int rows, float* out) {
     auto* residual = w.x;
+    auto* packed = w.input;
     constexpr int lanes = 256;
     q.parallel_for(sycl::nd_range<1>{size_t(rows) * lanes, lanes}, [=](sycl::nd_item<1> it) {
         const int base = int(it.get_group(0)) * Width + int(it.get_local_linear_id());
@@ -96,7 +102,9 @@ void Engine::rms(const float* src, const float* skip, const float* weight, int r
 #pragma unroll
         for (int i = 0; i < Width / lanes; ++i) {
             const int j = base + i * lanes;
-            out[j] = tmp[i] * s * weight[j % Width];
+            const float val = tmp[i] * s * weight[j % Width];
+            out[j] = val;
+            if (rows > 8) packed[j] = Half(val);
         }
     });
 }
@@ -105,7 +113,12 @@ void Engine::rms(const float* src, const float* skip, const float* weight, int r
 // panels, retain the original GGUF codes and expand the dense weights once.
 void Engine::prepare(const float* src, int n, int cols) {
     if (n <= 8) {
-        k::native_quantize_q8_1(src, w.activation, cols, n, &q);
+        // The native quantizer switches to ESIMD at 4,096 elements.
+        // Match the one-row path at every verification width.
+        if (cols == Width && n > 1)
+            k::quantize_q8_1_rows(src, n, Width, w.activation, &q);
+        else
+            k::native_quantize_q8_1(src, w.activation, cols, n, &q);
     } else {
         auto* half = w.input;
         q.parallel_for(sycl::range<1>(size_t(n) * cols), [=](sycl::id<1> i) { half[i] = Half(src[i]); });
@@ -118,10 +131,8 @@ void Engine::project(const Matrix& m, int n, float* out) {
             blas::gemm(q, Op::trans, Op::nontrans, m.out, std::min(n - i, DenseRows), m.in, 1.f,
                        m.panel, m.in, w.input + i * m.in, m.in, 0.f, out + i * m.out, m.out);
         }
-    } else if (m.type == 12) {
-        k::native_q4_k_mmvq(m.raw, w.activation, out, m.in, m.out, n, &q);
     } else {
-        k::native_q6_k_mmvq(m.raw, w.activation, out, m.in, m.out, n, &q);
+        dense_rows(q, m, w.activation, out, n);
     }
 }
 
@@ -150,7 +161,7 @@ void Engine::project_f32(const float* x, const float* weight, float* out, int n,
     });
 }
 
-void Engine::forward(const int32_t* ids, const Position* pos, int n, bool last, const Media* media) {
+void Engine::forward(const int32_t* ids, const Position* pos, int n, int output_rows, const Media* media) {
     if (n <= 0 || n > chunk || n > ctx - position) throw std::out_of_range("Invalid prompt range");
     q.memcpy(w.tokens, ids, size_t(n) * sizeof(int32_t));
     q.memcpy(w.positions, pos, size_t(n) * sizeof(Position));
@@ -166,15 +177,20 @@ void Engine::forward(const int32_t* ids, const Position* pos, int n, bool last, 
                          size_t(hi - lo) * Width * sizeof(float));
         }
     }
+#ifdef STRATA_MINICPMO_TLA
+    const bool grouped = n >= PanelRows;
+#else
+    constexpr bool grouped = false;
+#endif
     for (int i = 0; i < Layers; ++i) {
         const auto& l = model.layers[i];
-        rms(w.x, nullptr, l.pre, n, w.h);
-        prepare(w.h, n, Width);
+        if (!grouped || i == 0) rms(w.x, nullptr, l.pre, n, w.h);
+        if (n <= 8) prepare(w.h, n, Width);
         project(l.qkv, n, w.qkv);
         if (l.attention()) {
             project(l.k, n, w.keys);
             project(l.v, n, w.values);
-            attention(q, w, l, state[i], n, position, ctx);
+            attention(q, w, l, state[i], n, position, cache_pitch(ctx));
         } else {
             project(l.z, n, w.z);
             project_f32(w.h, l.ab, w.ab, n, 2 * ValueHeads);
@@ -184,45 +200,105 @@ void Engine::forward(const int32_t* ids, const Position* pos, int n, bool last, 
         project(l.projection, n, w.temp);
         rms(w.x, w.temp, l.post, n, w.h);
         project_f32(w.h, l.router, w.scores, n, Experts + 1);
-        experts(l, n);
+        experts(l, n, grouped && i + 1 < Layers ? model.layers[i + 1].pre : nullptr);
+        if (use_draft) draft->tap(i, w.x, n, position);
     }
-    if (last) {
-        rms(w.x + (n - 1) * Width, nullptr, model.norm, 1, w.h);
-        prepare(w.h, 1, Width);
-        project(model.head, 1, w.logits);
+    if (output_rows) {
+        rms(w.x + (n - output_rows) * Width, nullptr, model.norm, output_rows, w.h);
+        prepare(w.h, output_rows, Width);
+        project(model.head, output_rows, w.logits);
     }
     position += n;
 }
 
 int Engine::predict(FILE* dump) {
+    int32_t token;
+    select(&token, 1, dump);
+    return token;
+}
+
+void Engine::select(int32_t* predictions, int rows, FILE* dump) {
     const auto* logits = w.logits;
     auto* indices = w.maxima;
     auto* dst = w.next;
-    auto stage = [=](sycl::nd_item<1> it, bool finish) {
+    auto stage = [=](sycl::nd_item<2> it, bool finish) {
+        const int row = int(it.get_global_id(0));
+        const auto* values = logits + row * Vocab;
         int answer = Vocab;
         float score = -std::numeric_limits<float>::infinity();
         const int size = finish ? MaxGroups : Vocab;
-        for (int i = int(it.get_global_linear_id()); i < size; i += int(it.get_global_range(0))) {
-            const int id = finish ? indices[i] : i;
-            if (id < Vocab && logits[id] > score) { answer = id; score = logits[id]; }
+        for (int i = int(it.get_global_id(1)); i < size; i += int(it.get_global_range(1))) {
+            const int id = finish ? indices[row * MaxGroups + i] : i;
+            if (id < Vocab && values[id] > score) {
+                answer = id;
+                score = values[id];
+            }
         }
         const auto group = it.get_group();
         const float best = sycl::reduce_over_group(group, score, sycl::maximum<float>());
         const int id = sycl::reduce_over_group(group, score == best ? answer : Vocab, sycl::minimum<int>());
-        if (it.get_local_linear_id() == 0) (finish ? dst : indices)[it.get_group(0)] = id;
+        if (it.get_local_linear_id() == 0) {
+            if (finish)
+                dst[row] = id;
+            else
+                indices[row * MaxGroups + it.get_group(1)] = id;
+        }
     };
-    q.parallel_for(sycl::nd_range<1>(MaxGroups * 256, 256), [=](sycl::nd_item<1> it) { stage(it, false); });
-    q.parallel_for(sycl::nd_range<1>(256, 256), [=](sycl::nd_item<1> it) { stage(it, true); });
-    int token;
-    q.memcpy(&token, dst, sizeof(token)).wait_and_throw();
-    if (token >= Vocab) throw std::runtime_error("No valid logit");
+    q.parallel_for(sycl::nd_range<2>({size_t(rows), MaxGroups * 256}, {1, 256}),
+                   [=](sycl::nd_item<2> it) { stage(it, false); });
+    q.parallel_for(sycl::nd_range<2>({size_t(rows), 256}, {1, 256}), [=](sycl::nd_item<2> it) { stage(it, true); });
+    q.memcpy(predictions, dst, sizeof(int32_t) * rows).wait_and_throw();
+    for (int r = 0; r < rows; ++r)
+        if (predictions[r] >= Vocab) throw std::runtime_error("No valid logit");
     if (dump) {
-        std::vector<float> row(Vocab);
-        q.memcpy(row.data(), logits, row.size() * sizeof(float)).wait_and_throw();
-        if (std::fwrite(row.data(), sizeof(float), row.size(), dump) != row.size())
+        std::vector<float> batch(size_t(rows) * Vocab);
+        q.memcpy(batch.data(), logits, batch.size() * sizeof(float)).wait_and_throw();
+        if (std::fwrite(batch.data(), sizeof(float), batch.size(), dump) != batch.size())
             throw std::runtime_error("Cannot write logits");
     }
-    return token;
+}
+
+void Engine::window(const int32_t* ids, int n, int32_t* predictions) {
+    if (!use_draft || n < 1 || n > Draft::MaxStep)
+        throw std::invalid_argument("Expected a 1..8 token verification window");
+    Position pos[Draft::MaxStep];
+    for (int i = 0; i < n; ++i) {
+        if (ids[i] < 0 || ids[i] >= Vocab) throw std::invalid_argument("Token outside vocabulary");
+        const int p = next_rope + i;
+        pos[i] = {p, p, p};
+    }
+    forward(ids, pos, n, n);
+    pending = n;
+    next_rope += n;
+    select(predictions, n, nullptr);
+}
+
+// Attention will overwrite rejected K/V cells. Recurrent layers keep
+// the pending convolution and update rows in a ring until a later fold.
+void Engine::rewind(int n) {
+    if (n < 0 || n > pending) throw std::logic_error("Invalid rejection count");
+    if (!n) return;
+    pending -= n;
+    position -= n;
+    next_rope -= n;
+    for (auto& s : state) {
+        if (!s.mixer) continue;
+        if (s.pos - s.base < n) throw std::logic_error("Committed a rejected mixer row");
+        s.pos -= n;
+    }
+}
+
+void Engine::set_draft(const std::string& path) {
+    draft = std::make_unique<Draft>(q, model, path, ctx, chunk);
+}
+
+void Engine::commit_pending() {
+    if (pending) draft->commit(position - pending, pending);
+    pending = 0;
+}
+
+int Engine::propose(int token, int32_t* ids, int limit) {
+    return draft->propose(token, ids, position, limit);
 }
 
 void Engine::set_encoders(const std::string& image, const std::string& sound) {
@@ -255,6 +331,10 @@ int Engine::prefill(const std::vector<int32_t>& ids, FILE* dump, const std::stri
     }
     next_rope = batch.positions.back().t;
     reset();
+    pending = 0;
+    use_draft = draft && !batch.has_audio;
+    if (draft && batch.has_audio) std::fprintf(stderr, "MiniCPM-o: audio request uses target-only greedy decoding\n");
+    if (use_draft) draft->prompt(int(ids.size()));
     while (position < int(ids.size())) {
         int n = std::min(chunk, int(ids.size()) - position);
         // Keep the final partial panel separate, including the short-step
@@ -262,7 +342,11 @@ int Engine::prefill(const std::vector<int32_t>& ids, FILE* dump, const std::stri
         if (n > DenseRows) n -= n % DenseRows;
         forward(ids.data() + position, batch.positions.data() + position, n,
                 position + n == int(ids.size()), &batch);
+        if (use_draft) draft->commit(position - n, n);
     }
+    if (position >= LongKeys)
+        for (auto& st : state)
+            if (st.keys) prepare_keys(q, st, position, cache_pitch(ctx));
     return predict(dump);
 }
 

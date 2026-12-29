@@ -13,6 +13,7 @@ struct RowBlock {
 };
 
 struct Media {
+    bool has_audio = false;
     std::vector<Position> positions; // includes the position of the first generated token
     std::vector<RowBlock> embeddings;
 };

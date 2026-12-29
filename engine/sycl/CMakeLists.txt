@@ -634,15 +634,29 @@ message(STATUS "Strata SYCL: Battlemage TLA routed experts: ${_expert_tla_enable
 
 # Separate GGUF and protocol, like strata-q36. No change to the installed engine or its model routing.
 if(_xe2_w3_enabled AND STRATA_NATIVE_EXPERTS AND STRATA_Q6K_EXPERTS AND NOT STRATA_SYCL_NO_ONEMKL)
-  add_library(strata_minicpmo_ops STATIC EXCLUDE_FROM_ALL src/minicpmo/attention.cpp)
+  add_library(strata_minicpmo_ops STATIC EXCLUDE_FROM_ALL
+    src/minicpmo/attention.cpp src/minicpmo/decode.cpp
+    src/minicpmo/short.cpp src/minicpmo/dense.cpp)
   target_link_libraries(strata_minicpmo_ops PUBLIC strata_prefill)
+
+  # The Graph build is optional. Keep all installed engines independent of oneDNN.
+  if(dnnl_DIR)
+    find_package(dnnl 3.15 CONFIG REQUIRED)
+    if(NOT DNNL_GPU_RUNTIME STREQUAL "SYCL")
+      message(FATAL_ERROR "MiniCPM-o needs a SYCL GPU build of oneDNN for fused prompt attention")
+    endif()
+    target_sources(strata_minicpmo_ops PRIVATE src/minicpmo/sdpa.cpp)
+    target_compile_definitions(strata_minicpmo_ops PUBLIC STRATA_MINICPMO_SDPA=1)
+    target_link_libraries(strata_minicpmo_ops PRIVATE DNNL::dnnl)
+  endif()
   if(_expert_tla_enabled)
     target_sources(strata_minicpmo_ops PRIVATE src/minicpmo/panels.cpp)
     target_compile_definitions(strata_minicpmo_ops PUBLIC STRATA_MINICPMO_TLA=1)
   endif()
   add_executable(strata-minicpmo EXCLUDE_FROM_ALL
     src/minicpmo/main.cpp src/minicpmo/model.cpp src/minicpmo/engine.cpp
-    src/minicpmo/gdn.cpp src/minicpmo/moe.cpp src/minicpmo/media.cpp src/minicpmo/encoder.cpp)
+    src/minicpmo/gdn.cpp src/minicpmo/moe.cpp src/minicpmo/draft.cpp
+    src/minicpmo/media.cpp src/minicpmo/encoder.cpp)
   target_link_libraries(strata-minicpmo PRIVATE strata_minicpmo_ops strata_spec)
 endif()
 

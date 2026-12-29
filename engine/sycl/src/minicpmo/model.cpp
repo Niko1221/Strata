@@ -39,7 +39,7 @@ class Loader {
         q->memcpy(p, t.data, t.bytes);
         return p;
     }
-    const uint8_t* raw(const Tensor& t) {
+    uint8_t* raw(const Tensor& t) {
         if (!q) return nullptr;
         auto* p = mem->alloc<uint8_t>(t.bytes);
         q->memcpy(p, t.data, t.bytes);
@@ -48,12 +48,16 @@ class Loader {
     Matrix matrix(const std::string& name, int in, int out, int type = -1, uint8_t* slot = nullptr) {
         auto t = get(name, {uint64_t(in), uint64_t(out)}, type);
         if (slot) q->memcpy(slot, t.data, t.bytes);
-        Matrix m{slot ? slot : raw(t), nullptr, t.type, in, out};
+        auto* storage = slot ? slot : raw(t);
+        Matrix m{storage, nullptr, t.type, in, out};
         if (q && out != Vocab) {
             const size_t n = size_t(in) * out;
             auto* p = mem->alloc<Half>(n);
             k::iq_dequant_f16(m.type, m.raw, n, reinterpret_cast<uint16_t*>(p), q);
             m.panel = p;
+        }
+        if (q && m.type == Q6K && in == Width) {
+            pack_q6_rows(*q, storage, out);
         }
         return m;
     }
@@ -120,16 +124,24 @@ class Loader {
         q->memcpy(routing + Experts * Width, shared.data, shared.bytes);
         l.router = routing;
 
-        // Use the native expert layout for prefill and decode. Slot 256
-        // participates in the same GEMVs but uses its own sigmoid weight.
+        // Slot 256 has a separate sigmoid weight. Its FP16 prefill
+        // panel was expanded from GGUF before the Q6_K layout change.
         packing.resize(stride * Experts);
         for (int e = 0; e < Experts; ++e) {
             uint8_t* dst = packing.data() + stride * e;
             std::memcpy(dst, gate.data + gu * e, gu);
             std::memcpy(dst + gu, up.data + gu * e, gu);
-            std::memcpy(dst + 2 * gu, down.data + d * e, d);
+            if (down.type == Q6K)
+                pack_down(dst + 2 * gu, down.data + d * e);
+            else
+                std::memcpy(dst + 2 * gu, down.data + d * e, d);
         }
         q->memcpy(base, packing.data(), packing.size()).wait_and_throw();
+        if (down.type == Q6K) {
+            const auto raw_shared = get(b + "ffn_down_shexp.weight", {Hidden, Width}, Q6K);
+            pack_down(packing.data(), raw_shared.data);
+            q->memcpy(slot + 2 * gu, packing.data(), d).wait_and_throw();
+        }
         l.experts = base;
     }
 

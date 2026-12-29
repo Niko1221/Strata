@@ -1,10 +1,12 @@
 #pragma once
 
 #include "media.hpp"
+#include "draft.hpp"
 #include <cstdio>
+#include <memory>
 
 namespace strata::minicpmo {
-constexpr int AttnRows = 256, KeyTile = 128, PanelRows = 64;
+constexpr int AttnRows = 256, KeyTile = 64, PanelRows = 64;
 // Let a large group of expert rows share the same weights without changing
 // the projection shapes and GDN state boundaries of a 1,024-row prompt.
 constexpr int DenseRows = 1024;
@@ -12,11 +14,16 @@ constexpr size_t PlanBytes = 128 * 1024;
 
 struct State {
     int pos = 0, base = 0;
+    bool packed = false;
     uint8_t* mixer = nullptr;
     Half *keys = nullptr, *values = nullptr;
 };
 
+struct PromptAttention;
 struct Workspace {
+#ifdef STRATA_MINICPMO_SDPA
+    std::shared_ptr<PromptAttention> prompt;
+#endif
     int32_t *tokens, *indices, *slots, *entry, *starts, *groups;
     unsigned long long* blobs;
     float *x, *h, *temp, *qkv, *z, *keys, *values, *mix, *ab;
@@ -31,14 +38,35 @@ struct Workspace {
     size_t gdbytes;
 };
 
+#ifdef STRATA_MINICPMO_SDPA
+void prompt_attention(sycl::queue& q, Workspace& w, State& s, int rows, int begin, int capacity);
+#endif
+
+// Long-context decode consumes transposed blocks of 16 keys.
+constexpr int LongKeys = 8192;
+inline constexpr int cache_pitch(int ctx) {
+    return (ctx + 127) & ~127;
+}
+void prepare_keys(sycl::queue& q, State& state, int length, int pitch);
+void decode_heads(sycl::queue& q, const float* query, const float* norm, const Half* k, const Half* v, float* out,
+                  float* tmp, int rows, int begin, int capacity, bool packed);
 // KV cache addresses use absolute prompt positions. Only rotary embeddings
 // use the media-aware (time, height, width) canvas.
 void attention(sycl::queue& q, Workspace& w, const Layer& l, State& s, int rows, int begin, int capacity);
+
+void expert_rows(sycl::queue& q, bool six, const unsigned long long* ptr, const int* starts, const int* count,
+                 const int* slots, const int* tokens, const float* activation, uint8_t* scratch, Half* workspace,
+                 float* out, int rows);
+void dense_rows(sycl::queue&, const Matrix&, const uint8_t*, float*, int);
 
 class Engine {
     sycl::queue q;
     Memory memory;
     Model model;
+    std::unique_ptr<Draft> draft;
+    bool use_draft = false;
+    // Verified, accepted rows waiting to supply features for the next draft.
+    int pending = 0;
     std::unique_ptr<Encoders> encoders;
     State state[Layers]{};
     Workspace w{};
@@ -49,11 +77,13 @@ class Engine {
     void project(const Matrix& m, int n, float* out);
     void prepare(const float* src, int n, int k);
     void project_f32(const float* a, const float* b, float* out, int n, int cols);
-    void experts(const Layer& layer, int n);
+    void experts(const Layer& layer, int n, const float* next);
     void rms(const float* src, const float* skip, const float* weight, int n, float* out);
-    void forward(const int32_t* ids, const Position* pos, int n, bool last, const Media* media = nullptr);
+    void forward(const int32_t* ids, const Position* pos, int n, int output_rows, const Media* media = nullptr);
     int predict(FILE* logits);
-public:
+    void select(int32_t* predictions, int rows, FILE* logits);
+
+  public:
     Engine(const std::string& file, int context, int chunk_size);
     Engine(const Engine&) = delete;
     Engine& operator=(const Engine&) = delete;
@@ -62,6 +92,12 @@ public:
     int prefill(const std::vector<int32_t>& ids, FILE* logits, const std::string& media,
                 const std::string& dump_media);
     int step(int32_t token, FILE* logits = nullptr);
+    void window(const int32_t* ids, int n, int32_t* predictions);
+    void rewind(int n);
+    void set_draft(const std::string& path);
+    void commit_pending();
+    int propose(int token, int32_t* ids, int limit);
+    bool drafting() const { return use_draft; }
     int context() const { return ctx; }
 };
 
