@@ -72,7 +72,7 @@ inline void parallel_for_rows(int rows, int nthreads, Fn&& fn) {
     for (auto& x : th) x.join();
 }
 
-enum WeightDtype : int { WT_F32 = 0, WT_F16 = 1, WT_BF16 = 2 };
+enum WeightDtype : int { WT_F32 = 0, WT_F16 = 1, WT_BF16 = 2, WT_Q8_0 = 3 };
 
 struct TensorView {
     const uint8_t* data = nullptr;
@@ -98,6 +98,20 @@ inline void matmul_cpu(const float* X, const TensorView& W, const float* bias,
                 } else if (W.dtype == WT_F16) {
                     const uint16_t* wr = reinterpret_cast<const uint16_t*>(W.data) + static_cast<size_t>(n) * K;
                     for (int k = 0; k < K; ++k) acc += xr[k] * fp16_to_f32(wr[k]);
+                } else if (W.dtype == WT_Q8_0) {
+                    const size_t row_bytes = static_cast<size_t>(K / 32) * 34u;
+                    const uint8_t* row = W.data + static_cast<size_t>(n) * row_bytes;
+                    const int nblocks = K / 32;
+                    for (int b = 0; b < nblocks; ++b) {
+                        const uint8_t* blk = row + static_cast<size_t>(b) * 34u;
+                        const uint16_t dh = static_cast<uint16_t>(blk[0] | (static_cast<uint16_t>(blk[1]) << 8));
+                        const float d = fp16_to_f32(dh);
+                        const int8_t* qs = reinterpret_cast<const int8_t*>(blk + 2);
+                        const float* xb = xr + b * 32;
+                        float bsum = 0.0f;
+                        for (int j = 0; j < 32; ++j) bsum += xb[j] * static_cast<float>(qs[j]);
+                        acc += d * bsum;
+                    }
                 } else {
                     const float* wr = reinterpret_cast<const float*>(W.data) + static_cast<size_t>(n) * K;
                     for (int k = 0; k < K; ++k) acc += xr[k] * wr[k];
@@ -209,6 +223,7 @@ struct CpuVisionEncoder {
                 if (t.type == 0u) v.dtype = WT_F32;
                 else if (t.type == 30u) v.dtype = WT_BF16;
                 else if (t.type == 1u) v.dtype = WT_F16;
+                else if (t.type == 8u) v.dtype = WT_Q8_0;
                 else { err = "unsupported mmproj tensor dtype for " + t.name; return false; }
                 v.elems = 1;
                 for (auto d : t.shape) v.elems *= static_cast<size_t>(d);

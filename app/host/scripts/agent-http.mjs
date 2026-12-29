@@ -56,7 +56,7 @@ async function stream(body, { quiet = false, path = '/api/chat/stream', onFrame 
         else if (f.type === 'agent-tool') {
           out = `tool ${f.tool.state} ${f.tool.verb} ${f.tool.target ?? ''}${f.tool.state === 'proposed' ? `  [asks: ${f.tool.effect}]` : ''}`;
           // ANSWER=approve|deny answers every card that asks (the card is the real Approve/Deny card of Manual mode)
-          if (f.tool.state === 'proposed' && process.env.ANSWER) void j('/api/chat/approval', { sessionId: body.sessionId, toolId: f.tool.id, decision: process.env.APPROVE_MATCH && new RegExp(process.env.APPROVE_MATCH, 'i').test(`${f.tool.target} ${f.tool.effect}`) ? 'approve' : process.env.ANSWER }).then(() => console.log(`${stamp()}  -> ${process.env.ANSWER} ${f.tool.id}`), e => console.log(`${stamp()}  answer failed: ${e.message}`));
+          if (f.tool.state === 'proposed' && process.env.ANSWER && command !== 'modeswitch') void j('/api/chat/approval', { sessionId: body.sessionId, toolId: f.tool.id, approvalKey: f.tool.approvalKey, decision: process.env.APPROVE_MATCH && new RegExp(process.env.APPROVE_MATCH, 'i').test(`${f.tool.target} ${f.tool.effect}`) ? 'approve' : process.env.ANSWER }).then(() => console.log(`${stamp()}  -> ${process.env.ANSWER} ${f.tool.id}`), e => console.log(`${stamp()}  answer failed: ${e.message}`));
         }
         else if (f.type === 'plan') out = `PLAN ${f.event} ${f.plan.state} "${f.plan.title}" steps=${f.plan.steps.map(x => x.state[0] + ':' + x.text.slice(0, 40)).join(' | ')}`;
         else if (f.type === 'plan-step') out = `PLAN-STEP ${f.line}${f.summary ? ' | summary: ' + f.summary : ''}`;
@@ -162,19 +162,24 @@ if (command === 'connect') {
   await run;
   console.log(`${stamp()}  -- final plan`, JSON.stringify((await j(`/api/plan?sessionId=${chat}`)).plan?.steps.map(x => x.state + ':' + x.text.slice(0, 30))));
 } else if (command === 'modeswitch') {
-  // Manual run that needs several approvals; after the first card the chat is switched to Bypass: no further card may ask.
+  // Bypass applies to future calls. Deny a refreshed pending proposal unless explicitly instructed to approve.
   const [message] = rest;
   const chat = process.env.CHAT ?? `ms-${Date.now()}`;
   const common = { sessionId: chat, mode: 'manual', remoteModel: await model(), workspaceId: process.env.WORKSPACE_ID };
-  let asked = 0, switched = false;
+  const asked = new Set();
+  let switching, requestId;
   const frames = await stream({ ...common, message }, { onFrame: async f => {
-    if (f.type === 'agent-tool' && f.tool.state === 'proposed') {
-      asked++;
-      if (!switched) { switched = true; console.log(`${stamp()}  -- switching to Bypass`, JSON.stringify(await j('/api/chat/mode', { sessionId: chat, mode: 'bypass' }))); }
-    }
+    if (f.type === 'start') requestId = f.requestId;
+    if (f.type !== 'agent-tool' || f.tool.state !== 'proposed') return;
+    const refreshed = asked.has(f.tool.id);
+    asked.add(f.tool.id);
+    switching ??= j('/api/chat/mode', { sessionId: chat, requestId, mode: 'bypass' });
+    await switching;
+    if (refreshed) await j('/api/chat/approval', { sessionId: chat, requestId, toolId: f.tool.id,
+      approvalKey: f.tool.approvalKey, decision: process.env.ANSWER === 'approve' ? 'approve' : 'deny' });
   } });
   const done = frames.filter(f => f.type === 'agent-tool' && f.tool.state === 'done').length;
-  console.log(`${stamp()}  RESULT cards that asked=${asked} (expected 1), tools done=${done}`);
+  console.log(`${stamp()}  RESULT cards that asked=${asked.size} (expected 1), tools done=${done}`);
 } else if (command === 'long') {
   // Fill the context with long pastes so the Harness has to compact, then ask about the first one: long <rounds> <chars>
   const [rounds = '6', chars = '16000'] = rest;

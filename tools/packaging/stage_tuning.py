@@ -25,7 +25,7 @@ sys.path.insert(0, str(ROOT))
 from strata_control import hipblaslt_tuning as ht  # noqa: E402
 
 
-def stage(stage_dir: Path, archs: list[str], version: int | None, tables: Path, expect: list[str]) -> list[str]:
+def stage(stage_dir: Path, archs: list[str], version: int | None, tables: Path, expect: list[str], expect_qwen4: bool = False) -> list[str]:
     if version is None:
         raise SystemExit("cannot read the hipBLASLt version of this ROCm tree (include/hipblaslt/hipblaslt-version.h): "
                          "an AMD package must record hipblaslt_version")
@@ -40,6 +40,12 @@ def stage(stage_dir: Path, archs: list[str], version: int | None, tables: Path, 
     bad = [a for a in expect if a in left]
     if bad:
         raise SystemExit(f"required tables are missing for {', '.join(bad)} at hipBLASLt {version}")
+    for fname in copied:
+        total, q4 = ht.count_tuning_rows(stage_dir / ht.TABLE_DIR / fname)
+        if total <= 0:
+            raise SystemExit(f"tuning/{fname}: 0 rows staged (packaging gate)")
+        if expect_qwen4 and q4 <= 0:
+            raise SystemExit(f"tuning/{fname}: 0 Qwen4 (2048-wide) rows staged (packaging gate)")
     return copied
 
 
@@ -51,10 +57,11 @@ def main(argv=None) -> int:
     ap.add_argument("--version", type=int, help="the hipBLASLt version number (100500), instead of --rocm")
     ap.add_argument("--tables", type=Path, default=ROOT / "tools" / "hip")
     ap.add_argument("--expect", default="", help="architectures that must have a table (an error when one is missing)")
+    ap.add_argument("--expect-qwen4", action="store_true", help="fail if any staged table has 0 Qwen4 2048-wide rows")
     a = ap.parse_args(argv)
     archs = [x for x in re.split(r"[;, ]+", a.archs) if x]
     version = a.version if a.version else ht.version_from_header(a.rocm) if a.rocm else None
-    copied = stage(a.stage, archs, version, a.tables, [x for x in re.split(r"[;, ]+", a.expect) if x])
+    copied = stage(a.stage, archs, version, a.tables, [x for x in re.split(r"[;, ]+", a.expect) if x], expect_qwen4=a.expect_qwen4)
     print(f"hipBLASLt {version}: " + (", ".join(copied) if copied else "no tuning tables in this package"))
     return 0
 

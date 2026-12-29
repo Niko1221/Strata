@@ -1,0 +1,93 @@
+/* Keep folder and file actions with their labels when the settings pane shrinks. */
+.settings-scroll .storage-section { min-width: 0; }
+.settings-dialog .storage-section .field__label {
+  margin: 0;
+  color: var(--st-ink-muted);
+  font-size: 15px;
+  font-weight: 500;
+}
+.storage-section .storage-directory {
+  padding: var(--ui-gap) var(--settings-row-inset);
+  border: none;
+  display: grid;
+  gap: var(--st-s-3);
+  grid-template-columns: minmax(0, 1fr);
+}
+.storage-section .storage-directory > :is(p,.st-btn,.models-free) { margin: 0; }
+.storage-section .storage-directory > .st-btn { justify-self: start; }
+.storage-section .storage-directory__heading > div { flex: 1 1 210px; min-width: 0; }
+.storage-section .storage-directory__path,.storage-section .storage-model__name code {
+  display: block;
+  background: none;
+  margin: 3px 0 0;
+  padding: 0;
+  color: var(--st-ink-muted);
+  font: inherit;
+  font-size: var(--st-fs-sm);
+  user-select: text;
+  overflow-wrap: anywhere;
+}
+.storage-blocker,.storage-impact {
+  display: flex;
+  gap: var(--st-s-2);
+  align-items: center;
+  overflow-wrap: anywhere;
+}
+.storage-blocker { flex-wrap: wrap; justify-content: space-between; }
+.storage-impact .st-icon { color: var(--st-ink-muted); flex-shrink: 0; }
+.storage-identity,.settings-editor .models-notice,.settings-editor .models-choice { min-width: 0; overflow-wrap: anywhere; }
+.settings-editor .models-choice { grid-template-columns: auto minmax(0,1fr); }
+.settings-editor .models-choices { min-width: 0; }
+.settings-editor .models-choice:has(:focus-visible) { outline: 2px solid var(--st-focus); outline-offset: 2px; }
+.settings-dialog .storage-section > .field {
+  display: grid;
+  grid-template-columns: minmax(0,1fr);
+  gap: var(--st-s-2);
+  padding: 0;
+  background: transparent;
+}
+.storage-section .field__main { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--st-s-2); }
+.storage-section .field__main .field__hint { margin: 0; font-variant-numeric: tabular-nums; }
+.storage-section .storage-models { margin: 0; padding: 0; }
+.settings-scroll .storage-section .storage-model {
+  display: flex;
+  flex-wrap: wrap;
+  padding: var(--ui-gap) var(--settings-row-inset);
+  gap: var(--st-s-3);
+  border-color: var(--ui-rule);
+  contain-intrinsic-block-size: auto 72px;
+}
+.settings-scroll .storage-section .storage-model__name {
+  display: grid;
+  grid-template-columns: minmax(0,1fr);
+  flex: 1 1 196px;
+  min-width: 0;
+  gap: 3px;
+  line-height: 1.4;
+}
+.storage-section .storage-model__name small { font-size: var(--st-fs-sm); font-variant-numeric: tabular-nums; color: var(--st-ink-muted); }
+.storage-section .storage-model__name code { margin-top: 0; }
+.storage-section .storage-model__name strong { white-space: normal; font-size: 16px; font-weight: 500; }
+.storage-section .storage-model .st-btn { flex: none; max-width: 100%; }
+.storage-section .storage-model:focus-within { outline: 2px solid var(--st-line); outline-offset: -2px; }
+.settings-scroll .settings-versions { padding: 0 var(--settings-row-inset); }
+.settings-versions .settings-version { gap: var(--st-s-3); padding-block: var(--ui-gap); border-color: var(--ui-rule); }
+.settings-versions .settings-version strong { font-size: 15px; font-weight: 500; }
+.settings-versions .settings-version small,.settings-versions .settings-version__label,
+.settings-versions .settings-update-inline { font-size: var(--st-fs-sm); }
+.settings-versions .settings-version__label {
+  display: inline-flex;
+  gap: var(--st-s-1);
+  align-items: center;
+  font-variant-numeric: tabular-nums;
+}
+.settings-version[data-update=current] .settings-version__label { color: var(--st-ink-muted); }
+.settings-versions .settings-update-actions { align-items: center; padding-block: var(--st-s-3); justify-content: space-between; }
+.settings-versions .settings-update-inline { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.settings-versions .settings-update-inline:empty { display: none; }
+.settings-editor .storage-directory__path { margin: 0; }
+@container (max-width: 440px) {
+  .settings-versions .settings-version { flex-wrap: wrap; }
+  .settings-versions .settings-version > span:nth-child(2) { flex: 1 1 calc(100% - 48px); }
+  .settings-versions .settings-version > :last-child { margin-inline-start: 32px; }
+}

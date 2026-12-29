@@ -375,26 +375,26 @@ class DraftingDefault(unittest.TestCase):
             self.assertNotIn("--dmtp5", off["args"])
 
     def test_a_drafting_card_gets_the_shard_the_flag_and_a_lower_budget(self):
-        # Default on 32 GB RTX 5090: vision defaults to CPU (<40 GB policy), so only Fast Partial-MTP (0.35 GiB) is held back
+        # Default on 32 GB RTX 5090: vision defaults to GPU (unified >=24 GB policy), so Fast Partial-MTP (0.35 GiB) + GPU Vision (1.9 GiB) is held back
         out = N.launch_plan("Compact", [RTX5090], 128.0, dmtp5_path="/m/D.strata", vision_path="/m/V.strata")
         a = out["args"]
         self.assertEqual(a[a.index("--dmtp5") + 1], "/m/D.strata")
         self.assertTrue(out["dmtp5"] and out["dmtp5_planned"])
-        self.assertEqual(out["vision_device"], "cpu")
-        self.assertAlmostEqual(out["vram_hold_gib"], 0.35, places=2)                # Fast Partial-MTP (0.35 GiB) with CPU vision
+        self.assertEqual(out["vision_device"], "gpu")
+        self.assertAlmostEqual(out["vram_hold_gib"], 0.35 + 1.9, places=2)
         m = out["memory_args"]
-        self.assertAlmostEqual(float(m[m.index("--vram-gib") + 1]), round(31.4 - 0.35, 2), places=2)
-        # User explicitly moving Vision to GPU on 32 GB RTX 5090 keeps 0.35 + 1.9 GiB hold
-        gpu_vis = N.launch_plan("Compact", [RTX5090], 128.0, dmtp5_path="/m/D.strata", vision_path="/m/V.strata", vision_device_choice="gpu")
-        self.assertEqual(gpu_vis["vision_device"], "gpu")
-        self.assertAlmostEqual(gpu_vis["vram_hold_gib"], 0.35 + 1.9, places=2)
-        self.assertAlmostEqual(float(gpu_vis["memory_args"][gpu_vis["memory_args"].index("--vram-gib") + 1]), round(31.4 - 2.25, 2), places=2)
+        self.assertAlmostEqual(float(m[m.index("--vram-gib") + 1]), round(31.4 - 2.25, 2), places=2)
+        # User explicitly moving Vision to CPU on 32 GB RTX 5090 holds back only Fast Partial-MTP (0.35 GiB)
+        cpu_vis = N.launch_plan("Compact", [RTX5090], 128.0, dmtp5_path="/m/D.strata", vision_path="/m/V.strata", vision_device_choice="cpu")
+        self.assertEqual(cpu_vis["vision_device"], "cpu")
+        self.assertAlmostEqual(cpu_vis["vram_hold_gib"], 0.35, places=2)
+        self.assertAlmostEqual(float(cpu_vis["memory_args"][cpu_vis["memory_args"].index("--vram-gib") + 1]), round(31.4 - 0.35, 2), places=2)
         plain_gpu = N.launch_plan("Compact", [RTX5090], 128.0, dmtp5="off", vision_path="/m/V.strata", vision_device_choice="gpu")
-        m = plain_gpu["memory_args"]                                                # no drafter, explicit GPU pictures, 40 % resident: picture room kept
+        m = plain_gpu["memory_args"]                                                # no drafter, GPU pictures, 40 % resident: picture room kept
         self.assertAlmostEqual(float(m[m.index("--vram-gib") + 1]), round(31.4 - 1.9, 2), places=2)
         self.assertAlmostEqual(plain_gpu["vram_hold_gib"], 1.9, places=2)
-        plain = N.launch_plan("Compact", [RTX5090], 128.0, dmtp5="off", vision_path="/m/V.strata")
-        self.assertNotIn("--vram-gib", plain["memory_args"])                        # default CPU pictures + plain: ALL the card
+        plain = N.launch_plan("Compact", [RTX5090], 128.0, dmtp5="off", vision_path="/m/V.strata", vision_device_choice="cpu")
+        self.assertNotIn("--vram-gib", plain["memory_args"])                        # CPU pictures + plain: ALL the card
         # 96 GB PRO 6000 defaults Vision to GPU
         pro = N.launch_plan("Ultra", [PRO6000], 128.0, dmtp5_path="/m/D.strata", vision_path="/m/V.strata")
         self.assertEqual(pro["vision_device"], "gpu")
@@ -452,13 +452,13 @@ class LaunchPlan(unittest.TestCase):
     def test_a_start_on_a_24gb_card(self):
         out = N.launch_plan("Ultra", [{**card(0, 24, "12.0"), "name": "NVIDIA GeForce RTX 5090"}], 64.0, dmtp5="on", dmtp5_path="/m/D.strata", vision_path="/m/V.strata")
         a = out["args"]
-        self.assertEqual(a, ["--ctx", str(F.DEFAULT_CONTEXT), "--vision", "/m/V.strata", "--vision-mode", "cpu", "--dmtp5", "/m/D.strata"])
+        self.assertEqual(a, ["--ctx", str(F.DEFAULT_CONTEXT), "--vision", "/m/V.strata", "--vision-mode", "gpu", "--dmtp5", "/m/D.strata"])
         self.assertEqual(out["mode"], "single_gpu")
         self.assertTrue(out["dmtp5"])
         self.assertEqual(out["engine"], "ncx")
-        # User can override Vision to GPU anytime on 20 GB+ cards
-        gpu_out = N.launch_plan("Ultra", [{**card(0, 24, "12.0"), "name": "NVIDIA GeForce RTX 5090"}], 64.0, dmtp5="on", dmtp5_path="/m/D.strata", vision_path="/m/V.strata", vision_device_choice="gpu")
-        self.assertEqual(gpu_out["args"][gpu_out["args"].index("--vision-mode") + 1], "gpu")
+        # User can override Vision to CPU anytime on 24 GB+ cards
+        cpu_out = N.launch_plan("Ultra", [{**card(0, 24, "12.0"), "name": "NVIDIA GeForce RTX 5090"}], 64.0, dmtp5="on", dmtp5_path="/m/D.strata", vision_path="/m/V.strata", vision_device_choice="cpu")
+        self.assertEqual(cpu_out["args"][cpu_out["args"].index("--vision-mode") + 1], "cpu")
 
     def test_q8_kv_and_a_96gb_card(self):
         out = N.launch_plan("Compact", [{**card(0, 96, "12.0"), "name": "NVIDIA RTX PRO 6000 Blackwell"}], 128.0, kv="q8_0", dmtp5="on", dmtp5_path="/m/D.strata")
@@ -486,10 +486,12 @@ class LaunchPlan(unittest.TestCase):
         peer_ok = N.launch_plan("Compact", two_24, 64.0, backend="cuda")
         self.assertEqual(peer_ok["tier"], "vram")
         self.assertIn("--peer-device", peer_ok["args"])
-        # 2x24 GB Ultra does NOT hold 100 % of Ultra's 42.2 GiB experts -> no --peer-device
+        # #11405: 2x RTX 3080 20 GB (40 GB) and 2x24 GB (48 GB) split Ultra via --peer-device (PEER-POOL fallback on EP-2 OOM)
+        two_3080_20 = [card(0, 20), card(1, 20)]
+        ultra_20 = N.launch_plan("Ultra", two_3080_20, 64.0, backend="cuda")
+        self.assertIn("--peer-device", ultra_20["args"])
         ultra_24 = N.launch_plan("Ultra", two_24, 64.0, backend="cuda")
-        self.assertNotIn("--peer-device", ultra_24["args"])
-        self.assertEqual(ultra_24["mode"], "single_gpu")
+        self.assertIn("--peer-device", ultra_24["args"])
         # 2x24 GB HIP Compact: peer mode is CUDA-only -> no --peer-device
         hip_24 = N.launch_plan("Compact", two_24, 64.0, backend="hip")
         self.assertNotIn("--peer-device", hip_24["args"])
@@ -497,11 +499,11 @@ class LaunchPlan(unittest.TestCase):
 
 
 class VisionDevice(unittest.TestCase):
-    """0.2.36 Vision policy: discrete cards under 40 GB (8/12/16/20/24/32 GB) default the Pixtral Vision encoder (1.62 GiB) to CPU (saving ~2 GiB VRAM for hot experts);
-    unified-memory PCs (Strix Halo, Mac, DGX Spark) and 40-96 GB workstation cards default to GPU; the person's override (--vision/--vision-mode or STRATA_NEMOCHONK_VISION_DEVICE) always wins."""
+    """Unified Vision policy: discrete cards under 24 GB (with 1 GiB slack -> <23 GiB: 8/12/16/20/22 GB) default the Pixtral Vision encoder (1.62 GiB) to CPU (0 VRAM);
+    unified-memory PCs (Strix Halo, Mac, DGX Spark) and >=24 GB cards (23.6/24/32/48/96 GB) default to GPU; the person's override (--vision/--vision-mode or STRATA_NEMOCHONK_VISION_DEVICE) always wins."""
 
     def test_the_rule_by_card_size(self):
-        for gb, device in ((8, "cpu"), (10, "cpu"), (12, "cpu"), (16, "cpu"), (20, "cpu"), (23.6, "cpu"), (24, "cpu"), (32, "cpu"), (39.5, "gpu"), (48, "gpu"), (96, "gpu")):
+        for gb, device in ((8, "cpu"), (10, "cpu"), (12, "cpu"), (16, "cpu"), (20, "cpu"), (22, "cpu"), (23.6, "gpu"), (24, "gpu"), (32, "gpu"), (39.5, "gpu"), (48, "gpu"), (96, "gpu")):
             self.assertEqual(N.vision_device(None, gb, False, env={}), device, gb)
             self.assertEqual(N.plan("Compact", [gb], 64, vision_device_choice=None)["vision_device"], device, gb)
 
@@ -519,8 +521,8 @@ class VisionDevice(unittest.TestCase):
         self.assertAlmostEqual(cpu["vision_ram_gib"], 1.62, places=2)
         self.assertIn("processor", cpu["vision_words"])
         self.assertIn("1.62 GiB of RAM", cpu["vision_words"])
-        cpu32 = N.plan("Ultra", [32], 64)
-        self.assertEqual((cpu32["vision_device"], cpu32["vision_ram_gib"]), ("cpu", 1.62))
+        cpu20 = N.plan("Ultra", [20], 64)
+        self.assertEqual((cpu20["vision_device"], cpu20["vision_ram_gib"]), ("cpu", 1.62))
         gpu = N.plan("Ultra", [48], 64)
         self.assertEqual((gpu["vision_device"], gpu["vision_ram_gib"]), ("gpu", 0.0))
         self.assertIn("on the card", gpu["vision_words"])

@@ -50,8 +50,9 @@ export function createRuntimeModels({hardware, library, requests=()=>[], changed
   let defaultId = null, revision = 0;
   const publish = () => { revision++; changed(state()); };
   function devices(ids) {
-    if (!Array.isArray(ids) || new Set(ids).size!==ids.length || ids.some(id=>!hardware().gpus.some(g=>deviceId(g)===id))) throw new Error('Choose detected GPUs, or CPU only.');
-    return hardware().gpus.filter(g=>ids.includes(deviceId(g))).map(deviceId);
+    const detected = hardware().gpus.filter(g => g.usable !== false && g.backend !== 'cpu' && g.vendor !== 'cpu' && !g.software);
+    if (!Array.isArray(ids) || !ids.length || new Set(ids).size!==ids.length || ids.some(id=>!detected.some(g=>deviceId(g)===id))) throw new Error('Choose at least one detected GPU.');
+    return detected.filter(g=>ids.includes(deviceId(g))).map(deviceId);
   }
   function prepare(body) {
     const model = library().variants.find(v=>v.id===body.variantId);
@@ -59,11 +60,8 @@ export function createRuntimeModels({hardware, library, requests=()=>[], changed
     const gpuIds = devices(body.gpuIds);
     const config = structuredClone(body.config);
     if (!config?.beginner || !Array.isArray(config.expert)) throw new Error('A validated engine configuration is required.');
-    if (gpuIds.length===0) {
-      const layers=config.expert.find(p=>p.id==='gpu.layers');
-      if(layers)layers.value='CPU only'; else config.expert.push({id:'gpu.layers',value:'CPU only'});
-    } else if(config.expert.find(p=>p.id==='gpu.layers')?.value==='CPU only') throw new Error('Choose CPU only as the execution device, or enable GPU layers.');
-    if(!real && gpuIds.length && !['Automatic','All layers',undefined].includes(config.expert.find(p=>p.id==='gpu.layers')?.value))throw new Error('Partial GPU layer placement needs a verified allocation plan. Choose Automatic, All layers, or CPU only.');
+    if(config.expert.some(p=>p.id==='gpu.layers' && p.value==='CPU only')) throw new Error('Local inference requires a GPU. Enable GPU layers.');
+    if(!real && gpuIds.length && !['Automatic','All layers',undefined].includes(config.expert.find(p=>p.id==='gpu.layers')?.value))throw new Error('Partial GPU layer placement needs a verified allocation plan. Choose Automatic or All layers.');
     const memory = modelReservation(model,config,hardware(),gpuIds,!real);
     return {variantId:model.id,family:model.family,name:model.name,quant:model.quant,gpuIds,config,memory};
   }
@@ -86,9 +84,9 @@ export function createRuntimeModels({hardware, library, requests=()=>[], changed
     if (!variantId) { if(real){records.clear();queues.clear();defaultId=null;} return; }
     const existing=[...records.values()].find(i=>i.variantId===variantId);
     if(real) { for(const i of records.values())if(i.variantId!==variantId){records.delete(i.id);queues.delete(i.id);} }
-    if(existing){if(real)try{const prepared=prepare({variantId,config,gpuIds:config.expert?.find(p=>p.id==='gpu.layers')?.value==='CPU only'?[]:hardware().gpus.map(deviceId)});Object.assign(existing,prepared,{context:{...existing.context,maxTokens:prepared.memory.context}});}catch{}defaultId=existing.id;return;}
+    if(existing){if(real)try{const prepared=prepare({variantId,config,gpuIds:hardware().gpus.map(deviceId)});Object.assign(existing,prepared,{context:{...existing.context,maxTokens:prepared.memory.context}});}catch{}defaultId=existing.id;return;}
     const model=library().variants.find(v=>v.id===variantId);if(!model)return;
-    const ids=real&&config.expert?.find(p=>p.id==='gpu.layers')?.value==='CPU only'?[]:hardware().gpus.map(deviceId);
+    const ids=hardware().gpus.map(deviceId);
     try { const prepared=prepare({variantId,config,gpuIds:ids});const row=add(prepared,variantId);defaultId=row.id; }
     catch { /* A legacy configuration may be invalid; never fabricate a ready instance. */ }
   }

@@ -151,33 +151,72 @@ BOUNDS: dict[str, dict[str, Any]] = {
     "--prefill": {"choices": ("auto", "auto:16384", "auto:32768", 2048, 4096)},
 }
 
-#: The never-pick list (4.5), as rows: ``flag`` (or ``env``), a condition on the machine, the value test and the reason
-#: in plain words. ``when`` names facts from `condition_holds`; empty = always.
+#: The never-pick list (4.5), as rows: ``flag`` (or ``env``), a condition on the machine, the value test, ``kind``
+#: ("fault" = crashes / hangs / OOM / wrong output that engine defaults MUST NEVER set; "tuner_rule" = speed/quality
+#: guardrail for the tuner only, N3), and the reason in plain words. ``when`` names facts from `condition_holds`; empty = always.
 NEVER: tuple[dict[str, Any], ...] = (
-    {"env": "STRATA_SH_STREAM", "when": ("gfx12",), "reason": "it halves decode speed on this graphics card"},
-    {"env": "STRATA_SH_STREAM", "when": ("windows_amd_kv_stream",), "reason": "with KV streaming on Windows it made the engine fail on the first request on one RX 6000 PC (#3895)"},
-    {"env": "STRATA_RDNA2_SGEMM", "value": "all", "when": ("gfx12",), "reason": "it makes long prompts five times slower"},
-    {"env": "STRATA_SELECT_SIMT", "reason": "its gain is below the 3% margin"},
-    {"env": "STRATA_HIP_WMMA", "reason": "it changes the numbers (a quality setting)"},
-    {"flag": "--pool-affinity", "when": ("hybrid_cpu",), "values": ("auto", "p-cores"),
+    {"env": "STRATA_SH_STREAM", "when": ("gfx12",), "kind": "tuner_rule", "reason": "it halves decode speed on this graphics card"},
+    {"env": "STRATA_SH_STREAM", "when": ("windows_amd_kv_stream",), "kind": "fault", "reason": "with KV streaming on Windows it made the engine fail on the first request on one RX 6000 PC (#3895)"},
+    {"env": "STRATA_RDNA2_SGEMM", "value": "all", "when": ("gfx12",), "kind": "tuner_rule", "reason": "it makes long prompts five times slower"},
+    {"env": "STRATA_SELECT_SIMT", "kind": "tuner_rule", "reason": "its gain is below the 3% margin"},
+    {"env": "STRATA_HIP_WMMA", "kind": "tuner_rule", "reason": "it changes the numbers (a quality setting)"},
+    {"flag": "--pool-affinity", "when": ("hybrid_cpu",), "values": ("auto", "p-cores"), "kind": "tuner_rule",
      "reason": "it made answers 47% slower on a CPU with performance and efficiency cores"},
-    {"flag": "--pool-workers", "test": "above_engine_default", "reason": "more helper threads than the engine chose made it 36% slower"},
-    {"flag": "--ple-io", "values": ("ram", "mmap"), "when": ("ram_bound",),
+    {"flag": "--pool-workers", "test": "above_engine_default", "kind": "tuner_rule", "reason": "more helper threads than the engine chose made it 36% slower"},
+    {"flag": "--ple-io", "values": ("ram", "mmap"), "when": ("ram_bound",), "kind": "tuner_rule",
      "reason": "it needs the table in memory, which this PC does not have to spare (-61% speed)"},
-    {"flag": "--adapt-every", "test": "at_least", "limit": 100000, "reason": "turning the expert re-balancing off cost 3% to 44%"},
-    {"flag": "--kv-resident", "test": "kv_resident", "reason": "below the context it made answers 22% to 34% slower (and changes them) except at 128K, where only 49152 and 65536 were measured as flat or better"},
-    {"flag": "--pcie-frac", "test": "at_least", "limit": 0.75, "when": ("pcie_bound",),
+    {"flag": "--adapt-every", "test": "at_least", "limit": 100000, "kind": "tuner_rule", "reason": "turning the expert re-balancing off cost 3% to 44%"},
+    {"flag": "--kv-resident", "test": "kv_resident", "kind": "tuner_rule", "reason": "below the context it made answers 22% to 34% slower (and changes them) except at 128K, where only 49152 and 65536 were measured as flat or better"},
+    {"flag": "--pcie-frac", "test": "at_least", "limit": 0.75, "when": ("pcie_bound",), "kind": "tuner_rule",
      "reason": "a high PCIe share made answers 14% to 37% slower"},
-    {"flag": "--prefill", "test": "fixed_below_auto", "reason": "smaller prompt chunks made long prompts 11% to 75% slower"},
-    {"flag": "--expert-vram", "test": "without_prefill", "families": ("qwen36",),
+    {"flag": "--prefill", "test": "fixed_below_auto", "kind": "tuner_rule", "reason": "smaller prompt chunks made long prompts 11% to 75% slower"},
+    {"flag": "--expert-vram", "test": "without_prefill", "families": ("qwen36",), "kind": "tuner_rule",
      "reason": "without a matching prompt chunk it made prompts 44% slower"},
-    {"flag": "--spec", "test": "at_least", "limit": 6, "reason": "wider speculative windows were 4% to 16% slower"},
-    {"flag": "--spec", "test": "at_most", "limit": 2, "families": ("flash-next",), "reason": "a 2-token window was 4% to 11% slower"},
-    {"flag": "--lookup-chain", "reason": "it was 3% to 8.5% slower"},
-    {"flag": "--vram-reserve-mib", "when": ("vram_le_8g",), "reason": "this card cannot start with a reserve"},
-    {"flag": "--expert-cache", "test": "zero_or_small", "reason": "turning the GPU expert cache off or very small costs speed"},
-    {"flag": "--mtp", "test": "mtp_extreme", "families": ("qwen36",), "reason": "that draft window was 10% to 28% slower"},
+    {"flag": "--spec", "test": "at_least", "limit": 6, "kind": "tuner_rule", "reason": "wider speculative windows were 4% to 16% slower"},
+    {"flag": "--spec", "test": "at_most", "limit": 2, "families": ("flash-next",), "kind": "tuner_rule", "reason": "a 2-token window was 4% to 11% slower"},
+    {"flag": "--lookup-chain", "kind": "tuner_rule", "reason": "it was 3% to 8.5% slower"},
+    {"flag": "--vram-reserve-mib", "when": ("vram_le_8g",), "kind": "fault", "reason": "this card cannot start with a reserve"},
+    {"flag": "--expert-cache", "test": "zero_or_small", "kind": "tuner_rule", "reason": "turning the GPU expert cache off or very small costs speed"},
+    {"flag": "--mtp", "test": "mtp_extreme", "families": ("qwen36",), "kind": "tuner_rule", "reason": "that draft window was 10% to 28% slower"},
 )
+
+
+def fault_rows() -> tuple[dict[str, Any], ...]:
+    """N3: rows of NEVER marked as hard faults (engine defaults must NEVER trigger these)."""
+    return tuple(r for r in NEVER if r.get("kind") == "fault")
+
+
+def tuner_rule_rows() -> tuple[dict[str, Any], ...]:
+    """N3: rows of NEVER marked as tuner-only performance/quality rules."""
+    return tuple(r for r in NEVER if r.get("kind") == "tuner_rule")
+
+
+def check_env_against_faults(env: dict[str, str | None], ctx: "Context", *, windows: bool | None = None) -> list[str]:
+    """N3: check a proposed default env table against all `kind == 'fault'` rows in NEVER.
+    Unlike `check_setting`, `windows` can be passed explicitly for cross-OS CPU snapshot tests."""
+    is_win = (sys.platform == "win32") if windows is None else bool(windows)
+    problems: list[str] = []
+    for rule in fault_rows():
+        if "env" not in rule:
+            continue
+        fams = rule.get("families")
+        if fams and ctx.family not in fams:
+            continue
+        ok = True
+        for w in rule.get("when", ()):
+            if w == "windows_amd_kv_stream":
+                cond = ctx.backend == "hip" and is_win and "--kv-resident" in ctx.base_args
+            else:
+                cond = condition_holds(w, ctx)
+            if not cond:
+                ok = False
+                break
+        if not ok:
+            continue
+        val = env.get(rule["env"])
+        if val not in (None, "", "0") and ("value" not in rule or val == rule["value"]):
+            problems.append(f"{rule['env']}: {rule['reason']}")
+    return problems
 
 #: Which flags change answers by themselves, for the notice on a preset (3.4).
 ANSWER_OF_FLAG: dict[str, str] = {
@@ -211,6 +250,7 @@ class Context:
     facts: dict[str, Any] = field(default_factory=dict)    # parsed from the base run's engine log
     engine_flags: Sequence[str] | None = None
     base_args: list[str] = field(default_factory=list)
+    hip_arches_mixed: bool = False        # the HIP probe lists architectures, without a selected GPU mapping
 
 
 def condition_holds(name: str, ctx: Context) -> bool:
@@ -474,6 +514,12 @@ def plan_arms(ctx: Context, *, mode: str = "quick", history_bad: set[str] | None
             if all(_current(ctx.base_args, f) == _norm(v) for f, v in args.items()) and not arm.env:
                 skip("already the current setting")
                 continue
+            if (arm.id == "kv_resident_64k" and ctx.backend == "hip" and not ctx.hip_arches_mixed
+                    and not condition_holds("discrete_gpu", ctx)):
+                current_cap = _as_number(_current(ctx.base_args, "--kv-resident"))
+                if current_cap is None or current_cap <= 0 or current_cap > args["--kv-resident"]:
+                    skip("this would keep fewer conversation tokens in shared memory")
+                    continue
             sig = signature(args, arm.env)
             if history_bad and (sig in history_bad or arm.id in history_bad):
                 skip("did not start on this PC before")
