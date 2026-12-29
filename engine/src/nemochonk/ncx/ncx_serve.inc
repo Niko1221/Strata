@@ -328,7 +328,7 @@ static bool ncx_park_restore(Engine& e, const NcxParkedConv& p, const NcxCkpt& c
         if (e.kv_stream_on && l.dsa.kv_stream.d_res_kc) {
             const int rpc = std::min(pc, l.dsa.kv_stream.res_cells);
             const size_t rkc_b = (size_t)rpc * kv_rb;
-            const size_t rikc_b = (size_t)rpc * IDX_HD * 2;
+            const size_t rikc_b = (size_t)std::min(pc, l.dsa.kv_stream.idx_cells) * IDX_HD * 2;
             CK(cudaMemcpyAsync(l.dsa.kv_stream.d_res_kc, b, rkc_b, cudaMemcpyHostToDevice, e.st));
             CK(cudaMemcpyAsync(l.dsa.kv_stream.d_res_vc, b + saved_kc_b, rkc_b, cudaMemcpyHostToDevice, e.st));
             CK(cudaMemcpyAsync(l.dsa.kv_stream.d_res_ikc, b + saved_kc_b + saved_vc_b, rikc_b, cudaMemcpyHostToDevice, e.st));
