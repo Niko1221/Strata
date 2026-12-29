@@ -2813,7 +2813,11 @@ class StrataEngine:
                                            stop_when=None if has_muse_images else others,
                                            on_quiet=None if has_muse_images else give_way,
                                            want_lp=want_lp, lines_q=lines_q, on_progress=solo_progress,
-                                           mask_answer=(lambda ln: self._mask_reply(c, ln)) if c is not None else None):
+                                           # the kwarg goes only with a masked leg: tests (muse_vision) stub
+                                           # _control with the old signature, and an unmasked request must
+                                           # call it exactly as main does
+                                           **({"mask_answer": (lambda ln: self._mask_reply(c, ln))}
+                                              if c is not None else {})):
                         while pending:
                             t = pending.pop(0)
                             out.append(t)
