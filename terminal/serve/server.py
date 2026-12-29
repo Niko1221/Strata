@@ -5688,6 +5688,7 @@ class Service:
             self.stop_ids = set(self.stop_ids) | nemochonk_kind.end_ids(tokenizer)
             self.literals = literal_tags(list(getattr(tokenizer, "control_tokens", ())) + nemochonk_kind.literal_tags(tokenizer))
         self.muse = getattr(engine, "muse_engine", False) is True      # the Muse Glimmer engine: <|eot|> ends a turn; its tagged texts stay text in a message
+        self.glimmer_image_max_side = 0
         if self.muse:
             self.stop_ids = set(self.stop_ids) | muse_kind.end_ids(tokenizer)
             if isinstance(engine, StrataEngine):
@@ -7335,7 +7336,9 @@ class Service:
                     pass
 
             def picture(data, _cap=ink_cap if self.inkling else 0):     # #7043: the CPU picture reader gets a bounded picture
-                data = muse_kind.normalize_image(data) if getattr(self, "muse", False) else Vision.normalize(data)
+                if getattr(self, "muse", False):
+                    return muse_kind.normalize_image(data, max_side=self.glimmer_image_max_side)
+                data = Vision.normalize(data)
                 if _cap:
                     data, note = inkling_kind.cap_picture(data, _cap)
                     if note:
@@ -12322,6 +12325,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             print(f"[strata] NemoChonk-Nano-95B-A7B: reasoning effort is {nemochonk_kind.default_effort(cfg)} for requests that name none; sampling temperature 1.0, top_p 1.0, min_p 0.005 unless the request says", flush=True)
         elif svc.muse:
             svc._force_text = muse_dialect.force_text
+            try:
+                svc.glimmer_image_max_side = muse_kind.cpu_image_max_side(cfg)
+            except ValueError as e:
+                raise SystemExit(f"[strata] config {e}")
         elif svc.dsv41 or dsv41_kind.is_dsv41(cfg):
             svc.set_family("deepseek41")
             if svc.vision is None:

@@ -127,6 +127,18 @@ _MAX_IMAGE_SIDE = 8192
 _MAX_IMAGE_PIXELS = 16_000_000
 
 
+def cpu_image_max_side(cfg: dict) -> int:
+    """Only an explicit CPU reader on the native Glimmer image path uses this limit."""
+    limit = cfg.get("glimmer_image_max_side", 0)
+    if type(limit) is not int or not 0 <= limit <= _MAX_IMAGE_SIDE:
+        raise ValueError(f"glimmer_image_max_side must be an integer from 0 to {_MAX_IMAGE_SIDE}")
+    if not limit or uses_muse_reader(cfg.get("exe")) or not cfg.get("args"):
+        return 0
+    args = engine_args(cfg)
+    modes = [value for flag, value in zip(args, args[1:]) if flag == "--vision-mode"]
+    return limit if "--mmproj" in args and modes and modes[-1].lower() == "cpu" else 0
+
+
 def _header_dims(data: bytes) -> tuple[int, int] | None:
     """Parse (width, height) from PNG, JPEG, or BMP headers without Pillow."""
     if len(data) >= 24 and data[:8] == b"\x89PNG\r\n\x1a\n" and data[12:16] == b"IHDR":
@@ -210,15 +222,17 @@ def _bmp_bpp(raw: bytes) -> int | None:
     return struct.unpack_from("<H", raw, 28)[0]
 
 
-def _check_dims_limit(dims: tuple[int, int] | None) -> None:
+def _check_dims_limit(dims: tuple[int, int] | None, *, without_pillow_limit: int = 0) -> None:
     if dims is None:
         raise ValueError("could not determine image dimensions")
     w, h = dims
     if w <= 0 or h <= 0 or max(w, h) > _MAX_IMAGE_SIDE or w * h > _MAX_IMAGE_PIXELS:
         raise ValueError("image exceeds Muse Glimmer limits (8192 px per side, 16 MP)")
+    if without_pillow_limit and max(w, h) > without_pillow_limit:
+        raise ValueError("install Pillow to resize images above glimmer_image_max_side")
 
 
-def normalize_image(data: bytes) -> bytes:
+def normalize_image(data: bytes, *, max_side: int = 0) -> bytes:
     """Validate and decode an image for Glimmer's native stbi_load decoder (PNG/JPEG/BMP only, no GIF/animated)."""
     if not isinstance(data, (bytes, bytearray)) or not data:
         raise ValueError("empty or invalid image")
@@ -233,12 +247,12 @@ def normalize_image(data: bytes) -> bytes:
                 raise ValueError("truncated PNG image")
             if _is_animated_png(raw):
                 raise ValueError("Muse Glimmer requires a still image")
-            _check_dims_limit(_header_dims(raw))
+            _check_dims_limit(_header_dims(raw), without_pillow_limit=max_side)
             return raw
         if raw[:3] == b"\xff\xd8\xff":
             if not raw.rstrip().endswith(b"\xff\xd9"):
                 raise ValueError("truncated JPEG image")
-            _check_dims_limit(_header_dims(raw))
+            _check_dims_limit(_header_dims(raw), without_pillow_limit=max_side)
             return raw
         if raw[:2] == b"BM" and len(raw) >= 54:
             declared = struct.unpack_from("<I", raw, 2)[0]
@@ -246,7 +260,7 @@ def normalize_image(data: bytes) -> bytes:
                 raise ValueError("truncated BMP image")
             if _bmp_compression(raw) != 0:
                 raise ValueError("compressed BMP requires pillow for conversion to PNG")
-            _check_dims_limit(_header_dims(raw))
+            _check_dims_limit(_header_dims(raw), without_pillow_limit=max_side)
             return raw
         raise ValueError("unsupported image format for Muse Glimmer (install pillow for conversion)") from None
     try:
@@ -262,7 +276,8 @@ def normalize_image(data: bytes) -> bytes:
             bmp_unsupported = fmt == "BMP" and (
                 _bmp_compression(raw) != 0 or _bmp_bpp(raw) not in (24, 32)
             )
-            if fmt in ("PNG", "JPEG", "BMP") and not exif_rot and not bmp_unsupported:
+            resize = max_side and max(im.size) > max_side
+            if not resize and fmt in ("PNG", "JPEG", "BMP") and not exif_rot and not bmp_unsupported:
                 return raw
             out_im = ImageOps.exif_transpose(im)
             if out_im.mode in ("RGBA", "LA", "P") and "transparency" in out_im.info or out_im.mode in ("RGBA", "LA"):
@@ -272,6 +287,8 @@ def normalize_image(data: bytes) -> bytes:
                 out_im = bg
             elif out_im.mode != "RGB":
                 out_im = out_im.convert("RGB")
+            if resize:
+                out_im.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
             buf = io.BytesIO()
             out_im.save(buf, format="PNG")
             return buf.getvalue()

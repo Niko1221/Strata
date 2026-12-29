@@ -69,6 +69,35 @@ class MuseGlimmerServingVision(unittest.TestCase):
         Image.new("RGB", (w, h), "blue").save(buf, "PNG")
         return buf.getvalue()
 
+    def test_cpu_picture_cap_follows_effective_glimmer_mode(self):
+        from serve import muse_kind
+        cfg = {"exe": "component:strata-glimmer", "args": ["--mmproj", "vision.gguf", "--vision-mode", "cpu"]}
+        limit = muse_kind.cpu_image_max_side
+        self.assertEqual(limit(cfg), 0)
+        cfg["glimmer_image_max_side"] = 672
+        self.assertEqual(limit(cfg), 672)
+        self.assertEqual(limit(dict(cfg, glimmer_image_max_side=0)), 0)
+        self.assertEqual(limit(dict(cfg, exe="component:strata-muse")), 0)
+        self.assertEqual(limit(dict(cfg, ui_vision_enabled=False)), 0)
+        self.assertEqual(limit(dict(cfg, args=["--mmproj", "vision.gguf"])), 0)
+        for mode in ("gpu", "auto"):
+            self.assertEqual(limit(dict(cfg, user_args=["--vision-mode", mode])), 0)
+        for bad in (True, -1, 0.5, "672", None, 8193):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "glimmer_image_max_side"):
+                limit(dict(cfg, glimmer_image_max_side=bad))
+
+    def test_cpu_picture_cap_preserves_shape_and_checks_the_original(self):
+        from serve import muse_kind
+        large = self._png_bytes(700, 1200)
+        small = self._png_bytes(672, 392)
+        self.assertEqual(muse_kind.normalize_image(large), large)
+        self.assertEqual(muse_kind.normalize_image(small, max_side=672), small)
+        limited = muse_kind.normalize_image(large, max_side=672)
+        self.assertEqual(muse_kind._header_dims(limited), (392, 672))
+        for invalid in (large[:-12], self._png_bytes(8193, 1)):
+            with self.assertRaises(ValueError):
+                muse_kind.normalize_image(invalid, max_side=672)
+
     def test_normalize_image_rejects_gif_and_truncated_png(self):
         from serve import muse_kind
         gif = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\xff\xff\xff\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;"
@@ -147,11 +176,9 @@ class MuseGlimmerServingVision(unittest.TestCase):
             self.assertEqual(max_new, 64)
             svc.drop_embeddings()
 
-    def test_default_image_budget_accounts_for_projected_rows(self):
+    def test_image_budget_accounts_for_the_picture_sent_to_glimmer(self):
         import base64
-        from serve import server
-        png = self._png_bytes(16, 16)
-        src = f"data:image/png;base64,{base64.b64encode(png).decode()}"
+        from serve import muse_kind, server
         class _Eng:
             muse_engine = True
             max_context = 4096
@@ -163,14 +190,24 @@ class MuseGlimmerServingVision(unittest.TestCase):
             source = ""
         svc = server.Service(_Eng(), _Tok(), _Tpl(), model_name="muse-glimmer")
         svc._encode_prompt = lambda messages, tools, kwargs: ([1, vision.PATCH, 2], False)
-        ids, _, max_new = svc.prepare(
-            [{"role": "user", "content": [{"type": "image", "source": src}]}],
-            None, {}, max_new=None,
-        )
-        # 3 tokens + (64 projected rows + 2 boundaries - 1 placeholder) = 68 positions; slack 8 -> room 4020
-        self.assertEqual(len(ids), 3)
-        self.assertEqual(max_new, 4096 - server.CTX_SLACK - 68)
-        svc.drop_embeddings()
+        for size, cap, expected, rows in (
+            ((16, 16), 0, (16, 16), 64),
+            ((1200, 700), 672, (672, 392), 576),
+        ):
+            with self.subTest(size=size, cap=cap):
+                src = "data:image/png;base64," + base64.b64encode(self._png_bytes(*size)).decode()
+                svc.glimmer_image_max_side = cap
+                try:
+                    ids, _, max_new = svc.prepare(
+                        [{"role": "user", "content": [{"type": "image", "source": src}]}],
+                        None, {}, max_new=None,
+                    )
+                    self.assertEqual(muse_kind._image_dims(svc.embeddings.hy4[0]), expected)
+                    self.assertEqual(len(ids), 3)
+                    # The server budgets a square upper bound plus two boundaries in place of one placeholder.
+                    self.assertEqual(max_new, 4096 - server.CTX_SLACK - (3 + rows + 1))
+                finally:
+                    svc.drop_embeddings()
 
     def test_muse_image_request_runs_exclusive_solo_gen_in_batch_mode(self):
         import queue
@@ -328,5 +365,8 @@ class MuseGlimmerServingVision(unittest.TestCase):
             with self.assertRaises(ValueError):
                 muse_kind.normalize_image(good_png[:-12])
             self.assertEqual(muse_kind.normalize_image(good_png), good_png)
+            self.assertEqual(muse_kind.normalize_image(good_png, max_side=16), good_png)
+            with self.assertRaisesRegex(ValueError, "Pillow"):
+                muse_kind.normalize_image(good_png, max_side=8)
         finally:
             builtins.__import__ = real_import
