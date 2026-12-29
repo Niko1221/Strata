@@ -7767,6 +7767,19 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 scores, (uint64_t) m.sel_batch * (uint64_t) m.max_blocks * sizeof(float), prep_blk);
                             if (lsa_done) lsa_pooled_ready = true;
                         }
+#elif defined(STRATA_Q4_LITE) && !defined(STRATA_GPU_METAL)
+                        static const bool cuda_h16_sel = [] {
+                            const char* v = std::getenv("STRATA_QSA_SELECT_H16");
+                            return v && v[0] && v[0] != '0';
+                        }();
+                        if (!tp_call && !old_sel && cuda_h16_sel && active >= 1024) {
+                            const int64_t prep_blk = lsa_pooled_ready ? -1 : layer_active_max;
+                            lsa_done = strata::kernels::qsa_block_select_lsa(
+                                sel_pooled, st.idx_dead, m.q_idx + t0 * kIdxQW, steps0, nb, m.max_blocks, m.cap, s,
+                                m.sel_ids + t0 * m.cap, m.cs, active,
+                                scores, (uint64_t) m.sel_batch * (uint64_t) m.max_blocks * sizeof(float), prep_blk);
+                            if (lsa_done) lsa_pooled_ready = true;
+                        }
 #endif
                             if (!lsa_done && !tp_call && (old_sel || !strata::kernels::qsa_block_scores_tc(sel_pooled, st.idx_dead, m.q_idx + t0 * kIdxQW,
                                                                                  steps0, nb, score_stride, s, scores,
