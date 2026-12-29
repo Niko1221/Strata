@@ -920,7 +920,8 @@ class GgufBuild(unittest.TestCase):
             self.assertEqual(qwen4_family.gguf_files_of(True, build=b)[0], name)
         self.assertEqual(len({qwen4_family.gguf_trunk_view(b) for b in qwen4_family.GGUF_BUILDS}), 30)
         self.assertEqual(qwen4_family.gguf_trunk_view("UD-Q4_K_XL"), qwen4_family.GGUF_TRUNK_VIEW)          # an earlier install is still found
-        self.assertEqual(qwen4_fit.GGUF_QUANT_NAMES, qwen4_family.GGUF_BUILDS)
+        self.assertEqual(qwen4_fit.GGUF_QUANT_NAMES[:len(qwen4_family.GGUF_BUILDS)], qwen4_family.GGUF_BUILDS)
+        self.assertEqual(set(qwen4_fit.GGUF_QUANT_NAMES), set(qwen4_family.GGUF_QUANTS))
         for b in qwen4_family.GGUF_BUILDS:                                                                  # the same engine argv for every quant: only the trunk's name differs
             a = qwen4_family.gguf_engine_args(f"/f/{b}.gguf", "/f/s2.gguf", pack="/p", profile="/f/prof", ctx=65536)
             self.assertEqual([x for x in a if x != f"/f/{b}.gguf"], [x for x in qwen4_family.gguf_engine_args("/f/x.gguf", "/f/s2.gguf", pack="/p", profile="/f/prof", ctx=65536) if x != "/f/x.gguf"])

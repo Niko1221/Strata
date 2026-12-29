@@ -609,19 +609,84 @@ def cautious_env_for_arch(archs: list[str] | tuple[str, ...] | None, stage: int 
     return out
 
 
-def strip_draft_args(args: list[str]) -> list[str]:
-    """A15: remove drafting flags (`--mtp`, `--draft`, `--dflash2`, `--spec`, `--suffix-draft`, `--lookup-max-t`) for safe restart."""
-    out: list[str] = []
-    drop_val = {"--mtp", "--mtp-auto", "--draft", "--dflash2", "--spec", "--spec-min-p", "--suffix-draft", "--lookup-max-t"}
+def _spawn_env_index(parts) -> int:
+    """Index of the `env` dict inside a `StrataEngine.spawn` tuple `(exe, args, cwd, log, env, lazy, cpus)`.
+    Returns 4 for real 7-tuples (and any tuple of length >= 5), or 3 for legacy 4-tuple mocks `(exe, args, cwd, env)`."""
+    if len(parts) > 4:
+        return 4
+    if len(parts) == 4 and isinstance(parts[3], dict):
+        return 3
+    return -1
+
+
+def _launcher_gpu_archs(cfg: dict | None) -> list[str]:
+    """F1: resolve real GPU architecture strings (`gfx1201`, `sm_120`, etc.) from the launcher/hardware probe so
+    `_apply_cautious_fallback()` and death logs always know the card architecture even when the engine prints no INFO arch."""
+    if not isinstance(cfg, dict):
+        return []
+    be = str(cfg.get("backend") or "cuda").strip().lower()
+    found: list[str] = []
+    try:
+        if be == "hip":
+            linux_archs = qwen4_kind.engine_card_archs(cfg)
+            if linux_archs:
+                found = [str(a).strip().lower() for a in linux_archs if str(a).strip()]
+        if not found:
+            _b, hw_archs = drafting.hardware_of_config(cfg)
+            if hw_archs:
+                found = [str(a).strip().lower() for a in hw_archs if str(a).strip()]
+        if not found and be == "hip":
+            hip_a = engine_component.hip_archs_present()
+            if hip_a:
+                found = [str(a).strip().lower() for a in hip_a if str(a).strip()]
+    except Exception:  # noqa: BLE001 - best-effort hardware arch lookup
+        return []
+    return list(dict.fromkeys(found))
+
+
+def strip_draft_args(args: list[str], *, exe: str | None = None, backend: str | None = None) -> list[str]:
+    """A15/F1 (#12317/#12337): remove drafting flags for safe cautious restart, tailored to each engine's CLI contract.
+
+    - Main engine (`strata` / `strata-q4-lite`): strips MTP/DFlash2/lookup flags and passes `--spec 2 --suffix-draft 0`
+      (NEVER `--spec 1`, which native IQ packs and `--serve` reject with exit 2; NEVER `--lookup-max-t`, which Arc rejects).
+    - Hy4.1-Flash (`strata-hy4` / `--engram`): strips `--draft`, `--draft-model`, `--draft-max`, and passes `--draft off`.
+    - Other dedicated engines (`ling32`, `nemochonk`, `muse`, `dsv41`, `inkling`): strips draft flags and appends no unknown flags.
+    """
     raw = [str(a) for a in (args or ())]
+    drop_bool = {"--batch-mtp", "--spec-adaptive"}
+    drop_val = {
+        "--mtp", "--mtp-auto", "--mtp-q4", "--mtp-hnorm", "--mtp-draft-vocab",
+        "--draft", "--draft-model", "--draft-max", "--dflash2", "--draft-conf", "--draft-fallback",
+        "--draft-costs", "--draft-costs-key",
+        "--spec", "--spec-min-p", "--spec-long-ctx",
+        "--suffix-draft", "--lookup-max-t", "--lookup-chain",
+    }
+    out: list[str] = []
     i = 0
     while i < len(raw):
-        if raw[i] in drop_val:
+        tok = raw[i]
+        if tok in drop_bool:
+            i += 1
+            continue
+        if tok in drop_val:
             i += 2 if i + 1 < len(raw) and not raw[i + 1].startswith("--") else 1
             continue
-        out.append(raw[i])
+        out.append(tok)
         i += 1
-    out += ["--spec", "1", "--suffix-draft", "0", "--lookup-max-t", "0"]
+    is_hy4 = bool((exe and hy4_kind.is_hy4_exe(exe)) or "--engram" in raw)
+    if is_hy4:
+        out += ["--draft", "off"]
+        return out
+    is_other_engine = bool(exe and (
+        ling32_kind.is_ling32_exe(exe)
+        or nemochonk_kind.is_nemochonk_exe(exe)
+        or muse_kind.is_muse_exe(exe)
+        or dsv41_kind.is_dsv41_exe(exe)
+        or inkling_kind.is_inkling_exe(exe)
+    ))
+    if is_other_engine:
+        return out
+    out += ["--spec", "2", "--suffix-draft", "0"]
     return out
 
 
@@ -7041,11 +7106,13 @@ class Service:
         info = getattr(eng, "info", None) or {}
         last_log = self._engine_last_words() if hasattr(self, "_engine_last_words") else str(getattr(eng, "last_err", "") or "")
         spawn = getattr(eng, "spawn", None)
-        env_map = spawn[3] if isinstance(spawn, tuple) and len(spawn) > 3 and isinstance(spawn[3], dict) else {}
+        env_idx = _spawn_env_index(spawn) if isinstance(spawn, tuple) else -1
+        env_map = spawn[env_idx] if env_idx >= 0 and isinstance(spawn[env_idx], dict) else {}
         switches = " ".join(f"{k}={v}" for k, v in sorted(env_map.items()) if k.startswith("STRATA_"))[:240]
+        launcher_archs = getattr(self, "_launcher_archs", None) or ()
         record = {
             "engine": info.get("version") or getattr(eng, "exe", None) or "unknown",
-            "card": info.get("gpu") or info.get("arch") or getattr(self, "backend", None) or "unknown",
+            "card": info.get("gpu") or info.get("arch") or (launcher_archs[0] if launcher_archs else None) or getattr(self, "backend", None) or "unknown",
             "driver": info.get("driver") or "unknown",
             "file": getattr(eng, "model_path", None) or "unknown",
             "exit_code": code,
@@ -7065,7 +7132,7 @@ class Service:
         return len(times)
 
     def _apply_cautious_fallback(self, deaths_24h: int, *, archs=None) -> dict | None:
-        """A15: on 2nd death in 24h, switch spawn env/args to per-arch cautious preset (or no-drafts if card has no preset);
+        """A15/F1: on 2nd death in 24h, switch spawn env/args to per-arch cautious preset (or no-drafts if card has no preset);
         on 3rd+ death, escalate to stage 2 preset AND disable drafts."""
         if deaths_24h < 2:
             return None
@@ -7075,19 +7142,19 @@ class Service:
             return None
         if archs is None:
             info = getattr(eng, "info", None) or {}
-            a = info.get("arch") or info.get("archs") or ()
+            a = info.get("arch") or info.get("archs") or getattr(self, "_launcher_archs", None) or ()
             archs = [a] if isinstance(a, str) else list(a or ())
         stage = 1 if deaths_24h == 2 else 2
         cautious_env = cautious_env_for_arch(archs, stage=stage)
         drop_drafts = (not cautious_env) or (deaths_24h >= 3)
         parts = list(spawn)
         if drop_drafts and isinstance(parts[1], list):
-            parts[1] = strip_draft_args(parts[1])
+            parts[1] = strip_draft_args(parts[1], exe=str(parts[0]) if parts[0] else None, backend=getattr(self, "backend", None))
         if cautious_env:
-            if len(parts) > 3 and isinstance(parts[3], dict):
-                parts[3] = {**parts[3], **cautious_env}
-            elif len(parts) > 3:
-                parts[3] = dict(cautious_env)
+            env_idx = _spawn_env_index(parts)
+            if env_idx >= 0:
+                base_env = parts[env_idx] if isinstance(parts[env_idx], dict) else {}
+                parts[env_idx] = {**base_env, **cautious_env}
         eng.spawn = tuple(parts)
         state = {"level": stage, "deaths_24h": deaths_24h, "env": dict(cautious_env), "no_drafts": bool(drop_drafts)}
         self.cautious_state = state
@@ -7133,8 +7200,9 @@ class Service:
             if isinstance(spawn, tuple) and len(spawn) >= 1:
                 parts = list(spawn)
                 parts[0] = old_exe
-                if len(parts) > 3 and isinstance(parts[3], dict):
-                    parts[3] = _env_after_rollback(parts[3], res.get("from_folder"), Path(old_exe).parent)
+                env_idx = _spawn_env_index(parts)
+                if env_idx >= 0 and isinstance(parts[env_idx], dict):
+                    parts[env_idx] = _env_after_rollback(parts[env_idx], res.get("from_folder"), Path(old_exe).parent)
                 eng.spawn = tuple(parts)
             if hasattr(eng, "exe"):
                 eng.exe = old_exe
@@ -13768,6 +13836,12 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         svc.model_arch = cfg.get("arch") or "qwen4exp"
         svc._engine_shape = _shape_of_config(getattr(engine, "_rolled_back_cfg", cfg), getattr(engine, "exe", exe))
         svc._component_exe_ref = cfg.get("_component_exe_ref")
+        _l_archs = _launcher_gpu_archs(cfg)
+        if _l_archs:
+            svc._launcher_archs = list(_l_archs)
+            if isinstance(getattr(engine, "info", None), dict):
+                engine.info.setdefault("archs", list(_l_archs))
+                engine.info.setdefault("arch", _l_archs[0])
         svc.set_family("hy4-flash" if svc.model_arch == "hy4-flash" else "hy4" if svc.hy4 else "inkling2" if svc.inkling else "ling32" if svc.ling32 else "nemochonk" if svc.nemochonk
                        else "muse" if svc.muse else "qwen4" if (qwen4_kind.is_qwen4(cfg) or getattr(svc.template, "_is_qwen4", False)) else None)
         if svc.hy4 and svc.family != "hy4-flash":

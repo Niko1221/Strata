@@ -749,20 +749,48 @@ def with_windows_vram_rule(cfg: dict, args: list, *, windows: bool | None = None
     return out
 
 
+LINUX_TIGHT_RAM_MAX_GIB = 18.0   # F27 (#12172): 16 GB RAM Linux hosts (often with no swap) get OOM-killed if an 11+ GiB anonymous expert arena is allocated.
+LINUX_TIGHT_RAM_KEEP_GIB = 4
+
+
 def ram_keep_for(cfg: dict, args: list, *, ram_gib: float | None = None, windows: bool | None = None, discrete: bool | None = None) -> int:
     """The GiB of RAM this start asks the engine to keep free: the person's own STRATA_RAM_KEEP_GIB (the run config's env, then the environment: a number above 0, or 0 for none), else the Windows rule
-    (qwen4_family.ram_keep_gib of the PC's RAM); 0 when the person sized the RAM by hand (a RAM mode in the arguments), off the Windows GGUF start, or when the RAM cannot be read."""
-    if not memory_guard_on(cfg, windows=windows, discrete=discrete):
-        return 0
+    (qwen4_family.ram_keep_gib of the PC's RAM), or LINUX_TIGHT_RAM_KEEP_GIB on tight-RAM (<= 18 GiB) Linux discrete GGUF hosts (#12172, F27); 0 when the person sized the RAM by hand (a RAM mode in the arguments),
+    or when the RAM cannot be read."""
     from strata_control import qwen4_family
     if any(f in [str(a) for a in args or []] for f in qwen4_family.RAM_OWN_FLAGS):
         return 0
+    guard = memory_guard_on(cfg, windows=windows, discrete=discrete)
+    win = _is_windows() if windows is None else windows
+    tight_linux = False
+    if not guard:
+        if win or not isinstance(cfg, dict) or _guard_off(cfg) or not _is_gguf_program(cfg):
+            return 0
+        if discrete is False:
+            return 0
+        if ram_gib is None:
+            try:
+                from strata_control import conversation_cache_size
+                ram_gib = conversation_cache_size.host_ram_mib()[0] / 1024.0
+            except Exception:  # noqa: BLE001
+                return 0
+        if not ram_gib or float(ram_gib) <= 0.0 or float(ram_gib) > LINUX_TIGHT_RAM_MAX_GIB:
+            return 0
+        if discrete is None:
+            if sys.platform.startswith("linux") and str(cfg.get("backend") or "cuda").lower() == "hip":
+                if not _linux_hip_discrete_cards(cfg):
+                    return 0
+            elif not windows_discrete_card(cfg):
+                return 0
+        tight_linux = True
     own = (cfg.get("env") or {}).get(qwen4_family.RAM_KEEP_ENV, os.environ.get(qwen4_family.RAM_KEEP_ENV))
     if own is not None and str(own).strip() != "":
         try:
             return max(0, int(float(own)))
         except ValueError:
             return 0
+    if tight_linux:
+        return LINUX_TIGHT_RAM_KEEP_GIB
     if ram_gib is None:
         from strata_control import conversation_cache_size
         ram_gib = conversation_cache_size.host_ram_mib()[0] / 1024.0

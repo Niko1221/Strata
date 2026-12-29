@@ -14595,10 +14595,14 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
         # C4 (#11305/#10943): reuse / hard-link an existing pinned PLE table already on disk across model folders
         # so we never store a second 10.7-21.4 GB copy.
         _ple_want_name = files[ple_role][0].rsplit("/", 1)[-1]
+        _ple_want_size = int(files[ple_role][1] or 0) or None
+        _ple_want_kind = qwen4_family.gguf_ple_kind(model) if ple_role == "shard2" else qwen4_family.PLE_CHOICE_KIND.get(ple_choice)
         _ple_target = folder / _ple_want_name
         if not own and not qwen4_gguf_have(a, _ple_target, files[ple_role][1]):
             _ple_search = [folder, qwen4_strata_folder(a), data0 / "models" / qwen4_family.FAMILY]
-            _reused_ple = qwen4_family.find_reusable_ple_table(_ple_search, preferred_name=_ple_want_name)
+            _reused_ple = qwen4_family.find_reusable_ple_table(
+                _ple_search, preferred_kind=_ple_want_kind, preferred_name=_ple_want_name, want_size=_ple_want_size
+            )
             if _reused_ple is not None and _reused_ple.resolve() != _ple_target.resolve():
                 _linked = qwen4_family.link_or_use_ple(_reused_ple, _ple_target)
                 ok(f"reusing shared PLE table {_reused_ple.name} ({'hard-linked' if _linked == _ple_target else 'in-place'}, 0 extra GB)")
@@ -14725,8 +14729,8 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
                 asked_vis != "cpu"
                 and (
                     asked_vis == "gpu"
-                    or (saved_vision is not None and saved_vision.get("gpu") is True)
-                    or (saved_vision is None and (unified or _vis_vram >= 24.0))
+                    or (asked_vis is None and saved_vision is not None and saved_vision.get("gpu") is True)
+                    or ((asked_vis in ("on", "auto") or (asked_vis is None and saved_vision is None)) and (unified or _vis_vram >= 24.0))
                 )
             )
         _asked_vt = getattr(a, "vision_tokens", None)
@@ -15906,8 +15910,8 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
             tier_lines = [f"{r['build']:9s} {qwen4_family.BUILD_ABOUT[r['build']]}; download {r['download_gb']:.0f} GB   <- {qwen4_fit.MODE_WORDS[r['mode']]}"
                           + ("   (recommended)" if r["recommended"] else "") + (f"   {qwen4_family.INTEL_TIER_NOTE}" if backend == "sycl" else "") for r in menu_rows]
             gguf_menu = [g for g in qwen4_family.GGUF_BUILDS if not qwen4_family.gsq_hidden(g, backend)]          # (a GSQ-RCO build only where the engine holds its types)
-            gguf_lines = [f"{g:9s} {qwen4_family.build_about(g, backend)}; download about {qwen4_gguf_download_gb(build=g):.0f} GB" + ("   (recommended)" if backend == "sycl" and g == rec["build"] else "")
-                          for g in gguf_menu]                                           # Unsloth's and ISTA-DASLab's quants are offered, never recommended (except on Intel Arc, where UD-Q4_K_XL is)
+            gguf_lines = [f"{g:9s} {qwen4_family.build_about(g, backend)}; download about {qwen4_gguf_download_gb(build=g):.0f} GB" + ("   (recommended)" if g == rec["build"] else "")
+                          for g in gguf_menu]                                           # Unsloth's and ISTA-DASLab's quants are offered, never recommended (except on Intel Arc, or 16 GB Mac F23)
             menu = (gguf_menu + tier_menu) if backend == "sycl" else (tier_menu + gguf_menu)          # Intel Arc: the UD builds first, the tiers after as options
             lines = (gguf_lines + tier_lines) if backend == "sycl" else (tier_lines + gguf_lines)
             for i, line in enumerate(lines, 1):
