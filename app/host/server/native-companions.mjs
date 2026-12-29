@@ -61,7 +61,9 @@ export function applyCompanionOptions(cfg, word, hardware, repo) {
     }
   }
   delete cfg.ling_mtp;
-  if (cfg.mtp === false || cfg.drafting === 'off') {
+  // Setup writes "drafting": "off" into every Muse-Glimmer config, with or without the drafter (#12263).
+  // Its Off is "mtp": false; only DeepSeek-V4.1 also saves Off as the drafting word.
+  if (cfg.mtp === false || (e === dsv41 && cfg.drafting === 'off')) {
     delete cfg[e.draft];
     cfg.args = setFlag(cfg.args, e.flag, null);
     if (e === dsv41) cfg.args = setFlag(cfg.args, '--dspark', 'off');

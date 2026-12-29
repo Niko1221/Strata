@@ -86,6 +86,38 @@ for (const [arch, fileKey, draftKey, draftFlag, slots] of [
   });
 }
 
+// #12263: setup writes "drafting": "off" into every Muse-Glimmer config, also when it installed the drafter.
+for (const [name, saved, args, drafted] of [
+  ['Auto', {}, {values:{ling_mtp:'auto'}}, true],
+  ['DFlash2', {}, {values:{ling_mtp:'on'}}, true],
+  ['no choice passed', {}, {}, true],
+  ['Off', {}, {values:{ling_mtp:'off'}}, false],
+  ['a saved Off', {mtp:false}, {}, false],
+  ['one load without drafting', {mtp:true}, {localOnly:true, onceWithout:'drafting', values:{ling_mtp:'on'}}, false],
+]) {
+  test('muse-glimmer with the config setup writes: ' + name + (drafted ? ' keeps' : ' leaves out') + ' the drafter', async t => {
+    const f = nativeFixture();
+    t.after(f.cleanup);
+    const model = 'glimmer-gsq-rco-iq3_xxs', size = 'GSQ-RCO-IQ3_XXS';
+    const path = join(f.repo, 'strata-' + model + '.json');
+    const main = join(f.repo, 'main.gguf'), draft = join(f.repo, 'draft.gguf');
+    for (const file of [main, draft]) writeFileSync(file, 'fixture');
+    f.catalog.families.push({family:'glimmer', title:'Muse-Glimmer', images:true, sizes:[{id:model, model:size, images:true, installed:true}]});
+    f.installed.models.push({model, config:'strata-' + model + '.json', model_name:model, context:32768, ready:true});
+    writeFileSync(path, JSON.stringify({
+      model, arch:'muse-glimmer', family:'glimmer', exe:'component:strata-glimmer', drafting:'off', glimmer_draft:draft,
+      args:['--model', main, '--ctx', '32768', '--draft', draft], ...saved,
+    }));
+    await f.control.refresh(true);
+    const job = await finishJob(f.control, f.control.operation('load', {model, vision:'no', ...args}).id);
+    assert.equal(job.state, 'done', job.error);
+    const launch = JSON.parse(readFileSync(f.control.resolveInstance(job.result.instanceId).configPath, 'utf8'));
+    assert.equal(launch.args.includes('--draft'), drafted);
+    assert.equal(launch.args.includes(draft), drafted);
+    if (name === 'one load without drafting') assert.equal(JSON.parse(readFileSync(path, 'utf8')).mtp, true);
+  });
+}
+
 test('standalone settings and device eligibility remain specific to each family', () => {
   assert.deepEqual(validateNativeSettings({parallel:64}, {arch:'muse-glimmer'}), {parallel:64});
   assert.throws(() => validateNativeSettings({parallel:64}, {arch:'deepseek41'}));

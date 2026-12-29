@@ -1673,7 +1673,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
       !(missing==='drafting'&&(['off','dflash2'].includes(args.values?.drafting)||['off','dflash2'].includes(args.values?.q4_mtp))))throw new Error(entry.readiness.reason);
    args={...args,downloadDrafter:false,localOnly:true};
    if(args.onceWithout==='vision')args={...args,vision:'no',visionUnavailable:true};
-   if(args.onceWithout==='drafting')args={...args,values:{...args.values,drafting:'off',...(isQwen4(config)?{q4_mtp:'off'}:{})}};
+   if(args.onceWithout==='drafting')args={...args,values:{...args.values,drafting:'off',...(isQwen4(config)?{q4_mtp:'off'}:{}),...(companionEngine(config)?{ling_mtp:'off'}:{})}};
   }
   if(packaged&&!isNativeStrata(config)&&!snapshot.engine?.usable)throw new Error(ENGINE_NOT_RECOGNISED+(snapshot.engine?.notice?' '+snapshot.engine.notice:''));
   if(!entry.ready){const error=missingFilesError(args.model,entry.missing);append(args.model,error.details[0]);throw error;}
