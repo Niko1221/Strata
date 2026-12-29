@@ -2261,6 +2261,8 @@ class Runner:
             args += ["--ple", str(s.ple)]                    # setup's PLE table choice (q4 | q8); nothing said: the fit rule (strata_control/qwen4_fit.py)
         if self.is_qwen4() and s.loop:
             args += ["--loop", str(s.loop)]                  # setup's Loop choice (on fetches the 0.15 GB file; off is the default)
+        if getattr(s, "engram_quant", None) and fam == "hy4-flash":
+            args += ["--engram-quant", str(s.engram_quant)]  # Hy4.1 GSQ-RCO Engram precision choice (bf16 | iq4_nl)
         if mtp_word in ("on", "off") and (fam in modelstate.HELPER_FAMILIES or self.is_ling32() or self.is_qwen4() or self.is_nemochonk() or self.is_glimmer()):
             args += ["--mtp", mtp_word]                      # round 8, N3: "--mtp off" never reached setup, which then fetched the 5.2 GB draft layer (NemoChonk 0.2.35.1: the 1 GiB DMTP5 shard, on by default on big cards)
         if self.is_glimmer() and s.effort:
