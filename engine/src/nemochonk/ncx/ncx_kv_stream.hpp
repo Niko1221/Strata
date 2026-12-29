@@ -256,6 +256,7 @@ struct KvStreamLayer {
     size_t va_ikc_bytes = 0;
     int max_ctx = 0;
     int res_cells = 0;
+    int idx_cells = 0;  // rows of d_res_ikc: res_cells, or the whole context when idx_vram_on()
     int pinned_cells = 0;
     int base_pinned_cells = 0;
     int prefix_written = 0;
@@ -276,6 +277,19 @@ struct KvStreamLayer {
         int cells_end;
     };
     std::vector<LazyChunk> lazy_chunks;
+
+    /// The DSA indexer reads every index row at each step, so past res_cells a host index is read whole over PCIe.
+    /// Keeping all indexer keys (256 B/cell/layer) in VRAM eliminates host PCIe indexer scans while K/V rows stay streamed.
+    /// Default ON unless NCX_KV_IDX_VRAM=0 (zero-env promotion of #12312).
+    static bool idx_vram_on() {
+        static const bool on = !std::getenv("NCX_KV_IDX_VRAM") || std::atoi(std::getenv("NCX_KV_IDX_VRAM")) != 0;
+        return on;
+    }
+    /// How many of the index rows [p0, p0 + T) also go to d_res_ikc.
+    int idx_rows_to_vram(int p0, int T) const {
+        if (idx_cells <= res_cells && hot_cache_engaged) return 0;
+        return std::max(0, std::min(T, idx_cells - p0));
+    }
 
     static size_t page_align(size_t n) {
         const size_t pg = 4096u;
@@ -553,6 +567,7 @@ struct KvStreamLayer {
         release();
         max_ctx = ctx;
         res_cells = resident_cells;
+        idx_cells = idx_vram_on() ? ctx : resident_cells;
         kv_rb = kv_row_bytes;
         const size_t kc_b = (size_t)ctx * kv_rb;
         const size_t ikc_b = (size_t)ctx * 256u;
@@ -579,13 +594,27 @@ struct KvStreamLayer {
         }
 
         const size_t r_kc_b = (size_t)res_cells * kv_rb;
-        const size_t r_ikc_b = (size_t)res_cells * 256u;
+        size_t r_ikc_b = (size_t)idx_cells * 256u;
         if (cudaMalloc(&d_res_kc, r_kc_b) != cudaSuccess ||
-            cudaMalloc(&d_res_vc, r_kc_b) != cudaSuccess ||
-            cudaMalloc(&d_res_ikc, r_ikc_b) != cudaSuccess) {
+            cudaMalloc(&d_res_vc, r_kc_b) != cudaSuccess) {
             (void)cudaGetLastError();
             release();
             return false;
+        }
+        if (cudaMalloc(&d_res_ikc, r_ikc_b) != cudaSuccess) {
+            (void)cudaGetLastError();
+            if (idx_cells > res_cells) {
+                idx_cells = res_cells;
+                r_ikc_b = (size_t)idx_cells * 256u;
+                if (cudaMalloc(&d_res_ikc, r_ikc_b) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    release();
+                    return false;
+                }
+            } else {
+                release();
+                return false;
+            }
         }
         size_t hot_meta_bytes = 0;
         const size_t tts_b = (size_t)ctx * sizeof(int32_t);
@@ -681,7 +710,7 @@ struct KvStreamLayer {
         if (d_res_vc) { cudaFree(d_res_vc); d_res_vc = nullptr; }
         if (d_res_ikc) { cudaFree(d_res_ikc); d_res_ikc = nullptr; }
         release_host_only();
-        max_ctx = res_cells = prefix_written = 0;
+        max_ctx = res_cells = idx_cells = prefix_written = 0;
         kv_rb = 0;
     }
 };
@@ -721,13 +750,12 @@ struct KvStreamStage {
         if (!dst.hot_cache_engaged && p0 < dst.res_cells) {
             const int rT = std::min(T, dst.res_cells - p0);
             const size_t off_k = (size_t)p0 * kv_rb;
-            const size_t off_ik = (size_t)p0 * 256u;
             const size_t rkb = (size_t)rT * kv_rb;
-            const size_t rikb = (size_t)rT * 256u;
             cudaMemcpyAsync(static_cast<uint8_t*>(dst.d_res_kc) + off_k, d_kc, rkb, cudaMemcpyDeviceToDevice, st);
             cudaMemcpyAsync(static_cast<uint8_t*>(dst.d_res_vc) + off_k, d_vc, rkb, cudaMemcpyDeviceToDevice, st);
-            cudaMemcpyAsync(static_cast<uint8_t*>(dst.d_res_ikc) + off_ik, d_ikc, rikb, cudaMemcpyDeviceToDevice, st);
         }
+        if (const int iT = dst.idx_rows_to_vram(p0, T); iT > 0)
+            cudaMemcpyAsync(static_cast<uint8_t*>(dst.d_res_ikc) + (size_t)p0 * 256u, d_ikc, (size_t)iT * 256u, cudaMemcpyDeviceToDevice, st);
     }
 
     void release() {

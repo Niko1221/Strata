@@ -1923,7 +1923,8 @@ struct Engine {
         p.kv_max = kv_full_bytes / GIB;
         if (kv_stream_on) {
             // Only the compact VRAM resident cells + tiny one-layer staging pool (if kv_host_dma) live in VRAM!
-            const double res_kv_bytes = (double)ndsa * (double)kv_resident_cells * (2.0 * (double)kv_rb + (double)IDX_HD * 2.0);
+            const double res_kv_bytes = (double)ndsa * ((double)kv_resident_cells * 2.0 * (double)kv_rb +
+                                                         (double)(ncx::KvStreamLayer::idx_vram_on() ? max_ctx : kv_resident_cells) * (double)IDX_HD * 2.0);
             const double stg_bytes = kv_host_dma ? ((double)std::max(Tmax, pp_max) * (2.0 * (double)kv_rb + (double)IDX_HD * 2.0)) : 0.0;
             state += res_kv_bytes + stg_bytes;
         } else if (!elastic_plan) {
@@ -2128,6 +2129,8 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
                          ncx::kv_host_lazy_on() ? "ON" : "off", host_pin_cap / 1073741824.0,
                          kv_resident_cells, ksd.vram_res_bytes / 1048576.0, kv_host_dma ? "ON" : "off",
                          nc_kv_type_name(kv_type));
+            if (ncx::KvStreamLayer::idx_vram_on())
+                std::fprintf(stderr, "[ncx] streamed DSA KV: indexer keys of all %d cells in VRAM (%.1f MiB)\n", ctx, 8.0 * ctx * 256.0 / 1048576.0);
         } else if (kv_grow_arg > 0 || (kv_grow_arg != 0 && want_elastic_kv_budget(eff_budget_gib, ctx, is_uma != 0))) {
             kv_elastic = kv_arena.init(0, (size_t)ctx);
             std::fprintf(stderr, "[ncx] elastic KV (--kv-grow) %s (granule %.1f MiB, ctx=%d, kv=%s%s%s)\n",
@@ -5010,12 +5013,12 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
         if (!ly.dsa.kv_stream.hot_cache_engaged && pos < ly.dsa.kv_stream.res_cells) {
             const int rT = std::min(M_tot, ly.dsa.kv_stream.res_cells - pos);
             const size_t off_k = (size_t)pos * kv_rb;
-            const size_t off_ik = (size_t)pos * 256u;
             if (src_k) CK(cudaMemcpyAsync(static_cast<uint8_t*>(ly.dsa.kv_stream.d_res_kc) + off_k, src_k, (size_t)rT * kv_rb, cudaMemcpyDeviceToDevice, st));
             if (src_v) CK(cudaMemcpyAsync(static_cast<uint8_t*>(ly.dsa.kv_stream.d_res_vc) + off_k, src_v, (size_t)rT * kv_rb, cudaMemcpyDeviceToDevice, st));
-            if (src_ik) CK(cudaMemcpyAsync(static_cast<uint8_t*>(ly.dsa.kv_stream.d_res_ikc) + off_ik, src_ik, (size_t)rT * 256u, cudaMemcpyDeviceToDevice, st));
             ly.dsa.kv_stream.prefix_written = std::min(ly.dsa.kv_stream.res_cells, std::max(ly.dsa.kv_stream.prefix_written, pos + M_tot));
         }
+        if (const int iT = ly.dsa.kv_stream.idx_rows_to_vram(pos, M_tot); src_ik && iT > 0)
+            CK(cudaMemcpyAsync(static_cast<uint8_t*>(ly.dsa.kv_stream.d_res_ikc) + (size_t)pos * 256u, src_ik, (size_t)iT * 256u, cudaMemcpyDeviceToDevice, st));
         dsa_mir_kc = nullptr;
         dsa_mir_vc = nullptr;
         dsa_mir_ikc = nullptr;
@@ -6334,28 +6337,25 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
             const size_t off_ik = (size_t)p0 * 256u;
             const uint8_t* sik = reinterpret_cast<const uint8_t*>(local_mir_ikc) + off_ik;
             d.kv_stream.copy_dev_to_host(p0, T, nullptr, nullptr, sik, st);
-            if (!d.kv_stream.hot_cache_engaged && p0 < d.kv_stream.res_cells) {
-                const int rT = std::min(T, d.kv_stream.res_cells - p0);
+            if (const int rT = d.kv_stream.idx_rows_to_vram(p0, T); rT > 0) {
                 cudaMemcpyAsync(static_cast<uint8_t*>(d.kv_stream.d_res_ikc) + off_ik, sik, (size_t)rT * 256u, cudaMemcpyDeviceToDevice, st);
             }
             eff_ikc = local_mir_ikc;
         } else if (kv_host_dma && kv_stage.valid() && T > 1 && T <= kv_stage.cap_rows) {
             nc_idx_k_cache_append(d_idx_kn, (bf16*)kv_stage.d_ikc, 0, T, IDX_HD, st);
             d.kv_stream.copy_dev_to_host(p0, T, nullptr, nullptr, kv_stage.d_ikc, st);
-            if (!d.kv_stream.hot_cache_engaged && p0 < d.kv_stream.res_cells) {
-                const int rT = std::min(T, d.kv_stream.res_cells - p0);
+            if (const int rT = d.kv_stream.idx_rows_to_vram(p0, T); rT > 0) {
                 const size_t off_ik = (size_t)p0 * 256u;
                 cudaMemcpyAsync(static_cast<uint8_t*>(d.kv_stream.d_res_ikc) + off_ik, kv_stage.d_ikc, (size_t)rT * 256u, cudaMemcpyDeviceToDevice, st);
             }
-        } else if (T > 1 && !d.kv_stream.hot_cache_engaged && p0 + T <= d.kv_stream.res_cells) {
+        } else if (T > 1 && d.kv_stream.idx_rows_to_vram(p0, T) == T) {
             nc_idx_k_cache_append(d_idx_kn, (bf16*)d.kv_stream.d_res_ikc, p0, T, IDX_HD, st);
             const size_t off_ik = (size_t)p0 * 256u;
             const uint8_t* sik = static_cast<const uint8_t*>(d.kv_stream.d_res_ikc) + off_ik;
             d.kv_stream.copy_dev_to_host(p0, T, nullptr, nullptr, sik, st);
         } else {
             nc_idx_k_cache_append(d_idx_kn, d.ikc, p0, T, IDX_HD, st);
-            if (!d.kv_stream.hot_cache_engaged && p0 < d.kv_stream.res_cells) {
-                const int rT = std::min(T, d.kv_stream.res_cells - p0);
+            if (const int rT = d.kv_stream.idx_rows_to_vram(p0, T); rT > 0) {
                 nc_idx_k_cache_append(d_idx_kn, (bf16*)d.kv_stream.d_res_ikc, p0, rT, IDX_HD, st);
             }
         }
@@ -6367,7 +6367,7 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
             eff_kc = d.kv_stream.d_res_kc;
             eff_vc = d.kv_stream.d_res_vc;
         }
-        if (!dsa_mir_ikc && !local_mir_ikc && !d.kv_stream.hot_cache_engaged && p0 + T <= d.kv_stream.res_cells) {
+        if (!dsa_mir_ikc && !local_mir_ikc && d.kv_stream.idx_rows_to_vram(0, p0 + T) == p0 + T) {
             eff_ikc = (bf16*)d.kv_stream.d_res_ikc;
         }
     } else {
