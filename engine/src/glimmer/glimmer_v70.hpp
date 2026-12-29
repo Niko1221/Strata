@@ -23,6 +23,16 @@ constexpr int kDefaultTargetBlocks = 240;
 // (prevents forward-compat PTX builds from launching empty no-op WMMA bodies).
 bool has_sm70_device_code(int dev);
 
+// Worst-case deterministic split-K partial scratch float count for T <= max_T (splits > 1).
+size_t split_scratch_floats_needed(int max_T, int target_blocks = kDefaultTargetBlocks) noexcept;
+
+// Pre-initialize and ref-count deterministic split-K scratch on device `dev` before CUDA graph capture.
+// Safe no-op on non-Volta devices or builds without compiled sm_70 device code.
+void init_device_scratch(int dev, size_t min_floats = 0);
+
+// Decrement ref-count and free deterministic split-K scratch on device `dev` once no engine uses it.
+void release_device_scratch(int dev);
+
 // Shape and device check (sm_70 with compiled sm_70 code, n_in % 256 == 0, n_out % 16 == 0).
 bool pack_supported(int dev, int ggml_type, int n_in, int n_out, bool enabled = true);
 
@@ -34,11 +44,11 @@ void to_f16_perm(const float* x, __half* dst, int total, cudaStream_t s);
 
 // y_i[c * n_i + row] = W_i x_c for 1..4 packed matrices that share x (x: to_f16_perm, [T][n_in]), T = 1..16.
 void q4k_block(int nseg, const void* const* w, float* const* y, const int* n_out, const __half* x, int n_in, int T,
-               cudaStream_t s, int target_blocks = kDefaultTargetBlocks);
+               cudaStream_t s, int target_blocks = kDefaultTargetBlocks, int dev = -1);
 
 // The same for T >= 17, up to 128 columns a pass over the weights. Beats q4k_dequant_f16 + cuBLAS for short prompts.
 void q4k_wide(int nseg, const void* const* w, float* const* y, const int* n_out, const __half* x, int n_in, int T,
-              cudaStream_t s, int target_blocks = kDefaultTargetBlocks);
+              cudaStream_t s, int target_blocks = kDefaultTargetBlocks, int dev = -1);
 
 // y_i = W_i x for 1..4 packed matrices that share one q8_1 input.
 void q4k_vec(int nseg, const void* const* w, float* const* y, const int* n_out, const void* x_q8_1, int n_in,

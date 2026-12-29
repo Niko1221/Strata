@@ -1,7 +1,8 @@
 import type { Hardware, MonitorState, RuntimeModel, RuntimeModels, ServeRequest } from './types';
 import { gpuId } from './monitor-hardware';
+import { aggregatePhase, latestCompleted, phaseLabel } from './monitor-activity';
 export function deviceLabel(ids:string[],hardware:Hardware|null){
-  if(!ids.length)return 'CPU only';
+  if(!ids.length)return 'GPU unavailable';
   return ids.map(id=>{const index=hardware?.gpus.findIndex(g=>gpuId(g)===id)??-1;return index>=0?`GPU ${index+1}`:'GPU unavailable';}).join(' + ');
 }
 export function scopedMonitor(live:MonitorState|null,runtime:RuntimeModels|null,id:string,requests:ServeRequest[]):MonitorState|null{
@@ -9,18 +10,24 @@ export function scopedMonitor(live:MonitorState|null,runtime:RuntimeModels|null,
   const selected=runtime.instances.find(i=>i.id===id);
   const entries=selected?[selected]:runtime.instances;
   const ids=new Set(entries.map(i=>i.id));
-  const log=selected?requests.filter(r=>r.instanceId===selected.id):requests;
-  if(runtime.mode==='real')return {...live,requests:log};
-  const current=entries.find(i=>['generating','thinking'].includes(i.phase))??entries.find(i=>i.phase==='reading');
+  // The original single-engine log predates instance IDs.
+  const original=runtime.mode==='real' && runtime.instances.length===1 && !requests.length;
+  const source=original ? (live.requests??[]).map(r=>({...r,instanceId:r.instanceId??runtime.instances[0].id})) : requests;
+  const latestByModel=latestCompleted(source);
+  const log=selected?source.filter(r=>r.instanceId===selected.id):source;
+  if(runtime.mode==='real')return {...live,requests:log,latestByModel};
   const done=log.filter(r=>r.state==='done');
-  const phase=current?.phase??'idle';
+  const running=log.filter(r=>ids.has(r.instanceId??'')&&r.state==='generating').length;
+  const observed=aggregatePhase(entries);
+  const phase=observed==='idle'&&running?'generating':observed;
+  const active=['generating','thinking','reading'].includes(phase);
   const instance=selected??(entries.length===1?entries[0]:undefined);
   const prompt=instance?.prompt??{done:0,total:0,pct:0};
   const count=(key:'tokensIn'|'tokensOut')=>done.reduce((n,r)=>n+(r[key]??0),0);
-  return {...live,variantId:instance?.variantId??null,phase,phaseLabel:current?`${current.family} · ${phase==='reading'?'Reading':'Generating'}`:'Waiting for a request',prompt,generation:{done:null,total:null},outputTps:0,promptTps:0,
-    queue:{running:requests.filter(r=>ids.has(r.instanceId??'')&&r.state==='generating').length,waiting:requests.filter(r=>ids.has(r.instanceId??'')&&r.state==='queued').length},
+  return {...live,variantId:instance?.variantId??null,phase,phaseLabel:phaseLabel[phase],latestByModel,prompt,generation:{done:null,total:null},outputTps:NaN,promptTps:NaN,
+    queue:{running,waiting:log.filter(r=>ids.has(r.instanceId??'')&&r.state==='queued').length},
     context:instance?.context??{usedTokens:0,maxTokens:0,pct:0},
-    telemetry:{thermals:'unavailable',memory:'unavailable',...live.telemetry,throughput:current?'unavailable':done.length?'demo':'unavailable',context:instance&&instance.context.usedTokens>0?'demo':'unavailable'},
+    telemetry:{thermals:'unavailable',memory:'unavailable',...live.telemetry,throughput:active?'unavailable':done.length?'demo':'unavailable',context:instance&&instance.context.usedTokens>0?'demo':'unavailable'},
     expertCache:{used:0,total:0,source:'unavailable'},conversationCache:undefined,
     history:live.history.map(s=>({...s,outputTps:null,promptTps:null})),requests:log,
     totals:{...live.totals,tokensIn:count('tokensIn'),tokensOut:count('tokensOut'),requests:done.length,cachedTokens:0,uncachedTokens:count('tokensIn'),promptMs:undefined,decodeMs:undefined,avgTps:0}

@@ -118,24 +118,70 @@
     return {...newChat(now, rnd), title, parent: {id: chat.id, title: chatTitle(chat)}, messages: copy};
   }
 
-  // Bring a saved chat back (the other half of the composer's "Save this chat as Markdown"): the export's
-  // `## You` / `## <model>` headings become messages (app.js, the export button - one heading per turn).
-  //
-  // Two things in a saved file look like a turn and are not:
-  //   - a heading inside a fenced block is code (C's `##` token paste, a quoted outline in a sample);
-  //   - a heading the text itself carries, like the `## Summary` most answers start a section with, is a section of
-  //     that turn. So the answer's heading is the name the file repeats (the model name, written on every answer and
-  //     on nothing else); a `## ` line that is neither `You` nor that name stays in the text.
-  // If the name ties with headings inside a question (a one-question file), the careful reading finds no answer at all;
-  // then the file is read the simple way, every `## ` line a turn, which is no worse than before. Residual shape,
-  // stated plainly: a question that itself starts a line with `## You` is still read as a new turn - the export
-  // writes no marker that tells the two apart.
-  //
-  // Thinking and tool calls were exported as <details> blocks, which carry nothing the store keeps (it keeps
-  // attachments' names only), so they are dropped - but only the export's own two kinds, named in their <summary>.
-  // A message may hold a <details> of its own (an HTML sample in a fence, an answer explaining the tag) and that is
-  // content, not a trace. No timestamps in the file: the whole chat takes the time it came back. Returns the chat, or
-  // null when the file holds no turns.
+  // Lengths in UTF-16 code units let Markdown stay readable and verbatim, even if a
+  // message contains an entire exported chat. Never scan message text for delimiters.
+  const CHAT_HEADER = "<!-- strata-chat:1 -->\n\n";
+  const CHAT_END = "<!-- /strata-chat -->\n";
+  const TURN_HEADER = /<!-- strata-turn (user|assistant) (\d+) (\d+) ([01]) ([01]) -->\n/y;
+  function displayTail(text, stopped, interrupted) {
+    let open = null, indent = "";
+    for (const line of text.split(/\r\n?|\n/)) {
+      if (!open) {
+        const marker = line.match(/^ {0,3}(?:[-*+]|\d{1,9}[.)])[ \t]+/);
+        indent = marker ? " ".repeat(marker[0].length) : "";
+        open = fenceOf(line.slice(indent.length));
+      } else if (closesFence(line.slice(line.startsWith(indent) ? indent.length : 0), open)) open = null;
+    }
+    // Close unfinished code for Markdown readers only. The source length excludes this tail.
+    return (open ? "\n" + indent + open : "") +
+      (interrupted ? "\n\n*Interrupted*" : stopped ? "\n\n*Stopped*" : "") + "\n\n";
+  }
+  function traceBlock(label, value) {
+    const safe = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    return `<details><summary>${safe(label)}</summary>\n\n<pre>${safe(value)}</pre>\n\n</details>\n\n`;
+  }
+  function chatMarkdown(messages, model, includeDetails = false) {
+    const name = String(model || "Assistant").replace(/[\r\n]+/g, " ");
+    const turns = messages.map((m) => {
+      const text = m.text || "";
+      let prefix = `## ${m.role === "user" ? "You" : name}\n\n`;
+      if (includeDetails) {
+        if (m.reasoning) prefix += traceBlock("Thinking", m.reasoning);
+        for (const t of m.tools || []) {
+          const label = `Tool ${t.server ? t.server + " / " : ""}${t.tool || t.name}`;
+          prefix += traceBlock(label, JSON.stringify(t.arguments || {}, null, 2) +
+            (t.result == null ? "" : "\n\n" + t.result));
+        }
+      }
+      return `<!-- strata-turn ${m.role} ${prefix.length} ${text.length} ${+!!m.stopped} ${+!!m.interrupted} -->\n` +
+        prefix + text + displayTail(text, m.stopped, m.interrupted);
+    });
+    return CHAT_HEADER + turns.join("") + CHAT_END;
+  }
+  function readChat(text, now, rnd) {
+    if (!text.startsWith(CHAT_HEADER)) return null;
+    const chat = newChat(now, rnd);
+    let at = CHAT_HEADER.length;
+    while (!text.startsWith(CHAT_END, at)) {
+      TURN_HEADER.lastIndex = at;
+      const match = TURN_HEADER.exec(text);
+      if (!match) return null;
+      const [, role, prefix, length, stopped, interrupted] = match;
+      at = TURN_HEADER.lastIndex + Number(prefix);
+      const m = {role, text: text.slice(at, at + Number(length)), time: now};
+      if (stopped === "1") m.stopped = true;
+      if (interrupted === "1") m.interrupted = true;
+      at += Number(length);
+      const tail = displayTail(m.text, m.stopped, m.interrupted);
+      if (!text.startsWith(tail, at)) return null;
+      at += tail.length;
+      chat.messages.push(m);
+    }
+    return chat.messages.length && at + CHAT_END.length === text.length ? chat : null;
+  }
+
+  // Legacy downloads have no turn markers. Keep the candidate headings around
+  // until the user can check which ones were actually part of a message.
   const headingOf = (line) => { const h = line.match(/^## (.+)$/); return h ? h[1].trim() : null; };
   // the two blocks the export writes for itself (app.js, "Save this chat as Markdown")
   const EXPORTED_BLOCK = /^<details>\s*<summary>(?:Thinking|Tool\b[^<]*)<\/summary>/;
@@ -160,52 +206,57 @@
     }
     return kept;
   }
-  const fenceOf = (line) => { const f = line.match(/^ {0,3}(`{3,}|~{3,})/); return f ? f[1] : null; };
+  const fenceOf = (line) => {
+    const f = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+    return f && (f[1][0] === "~" || !f[2].includes("`")) ? f[1] : null;
+  };
   const closesFence = (line, open) => {
     const m = line.match(/^ {0,3}(`{3,}|~{3,})[ \t]*$/);
     return !!m && m[1][0] === open[0] && m[1].length >= open.length;
   };
-  function parseChatMarkdown(text, now = Date.now(), rnd = Math.random()) {
-    // Remove traces before looking for turns. A quoted "## You" in thinking must never become a user's message.
-    const lines = dropExportedBlocks(String(text || "").replace(/\r\n?/g, "\n"));
-    // the name on the answers: the heading the file repeats most (a tie keeps the one that comes first)
-    const counts = new Map();
-    let open = null;
-    for (const line of lines) {
-      const f = fenceOf(line);
-      if (open) { if (f && closesFence(line, open)) open = null; continue; }
-      if (f) { open = f; continue; }
-      const name = headingOf(line);
-      if (name && name !== "You") counts.set(name, (counts.get(name) || 0) + 1);
+  function legacyMessages(sections, now) {
+    const messages = [];
+    for (const {role, heading, body} of sections) {
+      if (role === "section") messages.at(-1).text += "\n" + heading + "\n" + body;
+      else messages.push({role, text: body, time: now});
     }
-    let model = null, most = 0;
-    for (const [name, n] of counts) if (n > most) { model = name; most = n; }
-
-    const read = (isTurnHeading) => {
-      const messages = [];
-      let role = null, body = [], fence = null;
-      const flush = () => {
-        const t = body.join("\n").trim();
-        if (role && t) messages.push({role, text: t, time: now});
-        body = [];
-      };
-      for (const line of lines) {
-        const f = fenceOf(line);
-        if (fence) { body.push(line); if (f && closesFence(line, fence)) fence = null; continue; }
-        if (f) { fence = f; body.push(line); continue; }
+    for (const m of messages) m.text = m.text.trim();
+    return messages.filter((m) => m.text);
+  }
+  function parseChatMarkdown(text, now = Date.now(), rnd = Math.random()) {
+    text = String(text || "").replace(/^\uFEFF/, "");
+    // A damaged or unsupported framed file must never fall back to guessing speakers.
+    if (text.startsWith("<!-- strata-chat:")) return readChat(text, now, rnd);
+    if (text.includes("<!-- strata-turn ") || text.includes(CHAT_END)) return null;
+    const lines = dropExportedBlocks(text.replace(/\r\n?/g, "\n"));
+    const sections = [];
+    let fence = null, model = null, ambiguous = false;
+    for (const line of lines) {
+      if (fence) {
+        if (closesFence(line, fence)) fence = null;
+      } else {
+        fence = fenceOf(line);
         const name = headingOf(line);
-        if (name && isTurnHeading(name)) { flush(); role = name === "You" ? "user" : "assistant"; continue; }
-        body.push(line);
+        if (name) {
+          if (name !== "You" && !model) model = name;
+          const role = name === "You" ? "user" : name === model ? "assistant" : "section";
+          if (role !== (sections.length % 2 ? "assistant" : "user")) ambiguous = true;
+          sections.push({role, heading: line, lines: []});
+          continue;
+        }
       }
-      flush();
-      return messages;
-    };
-
-    const named = read((name) => name === "You" || (model !== null && name === model));
-    const whole = named.some((m) => m.role === "assistant") && named.some((m) => m.role === "user");
-    const messages = whole ? named : read(() => true);
+      if (sections.length) sections.at(-1).lines.push(line);
+    }
+    for (const s of sections) {
+      s.body = s.lines.join("\n");
+      delete s.lines;
+      if (!s.body.trim()) ambiguous = true;
+    }
+    const messages = legacyMessages(sections, now);
     if (!messages.length) return null;
-    return {...newChat(now, rnd), messages};
+    const chat = {...newChat(now, rnd), messages};
+    if (ambiguous || fence || sections.length > 2) chat.review = sections;
+    return chat;
   }
 
   // #5508: Stop stays a plain stop. A reply Stop left with thinking and no answer can be finished on request: the last reply of the
@@ -225,7 +276,7 @@
   }
 
   const api = {TITLE_MAX, newChat, chatTitle, cleanMessages, cleanChat, groupKey, filterChats, lostAttachments, draftOf, rewind,
-               regenerate, editAnswer, branch, THUMB_MAX_CHARS, validThumb, makeThumb, parseChatMarkdown, FINISH_CHARS, canFinishFromThinking, finishTurn};
+               regenerate, editAnswer, branch, THUMB_MAX_CHARS, validThumb, makeThumb, chatMarkdown, parseChatMarkdown, legacyMessages, FINISH_CHARS, canFinishFromThinking, finishTurn};
   root.StrataHistory = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;
 })(typeof globalThis !== "undefined" ? globalThis : this);
