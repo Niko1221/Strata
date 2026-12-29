@@ -1,0 +1,55 @@
+/* Keep long user paths and imported names inside the scrollable page. */
+.model-import.native-model-layout {
+  grid-template-columns: minmax(0, 1fr) minmax(225px, 30%);
+  align-items: start;
+  gap: var(--ui-gap);
+}
+.model-import :is(.stack, .st-card, .input-field, input) { min-width: 0; }
+.model-import .st-card {
+  overflow-wrap: anywhere;
+  border-radius: var(--ui-radius);
+  border-color: var(--ui-rule);
+  background: var(--ui-field);
+}
+.model-import .st-card h2 { font-size: var(--st-fs-base); font-weight: var(--st-fw-medium); }
+.model-import .native-choice > p { font: var(--st-fs-md)/1.55 var(--ui-reading); }
+.model-import .native-choice { display: grid; gap: 14px; grid-template-columns: minmax(0, 1fr); }
+.model-import .native-choice > :is(h2, p, .input-field, .native-model-actions, .native-settings-actions) { margin: 0; }
+.model-import .native-choice .st-input { width: 100%; }
+.model-import :is(.native-model-actions,.native-settings-actions) { flex-wrap: wrap; gap: 8px; }
+.model-import :is(.native-model-actions,.native-settings-actions) .st-btn { height: auto; min-height: 36px; white-space: normal; }
+.model-import .files-list { font-size: var(--st-fs-sm); gap: 0; }
+.model-import .files-list li { padding: 10px 0; border-top: 1px solid var(--ui-rule); }
+.model-import .files-list__state { color: var(--st-ink-muted); }
+.model-import-hardware h2 { display: flex; align-items: center; gap: 9px; }
+.model-import-hardware p { margin: 6px 0 0; font-size: var(--st-fs-sm); }
+.import-engine-note {
+  display: flex; align-items: flex-start; gap: 10px;
+  padding: 10px 13px;
+  border-radius: var(--ui-radius);
+  border: 1px solid color-mix(in srgb, var(--st-accent) 26%, var(--ui-rule));
+  background: color-mix(in srgb, var(--st-accent) 6%, var(--ui-soft));
+  font-size: 13px; line-height: 1.45; color: var(--st-ink);
+}
+.import-engine-note .st-icon { color: var(--st-accent); flex-shrink: 0; margin-top: 2px; }
+.import-done-card {
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 14px;
+  padding: 16px 18px;
+  border-color: color-mix(in srgb, var(--st-accent) 36%, var(--ui-rule));
+  background: color-mix(in srgb, var(--st-accent) 6%, var(--ui-field));
+}
+.import-done-card__copy { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.import-done-card__copy strong { display: block; font-size: 15px; line-height: 1.3; color: var(--st-ink); }
+.import-done-card__copy p { margin: 2px 0 0; }
+.import-done-card__icon {
+  display: inline-grid; place-items: center; flex-shrink: 0;
+  width: 34px; height: 34px; border-radius: 999px;
+  color: var(--st-accent);
+  background: color-mix(in srgb, var(--st-accent) 14%, var(--ui-field));
+}
+@media (max-width: 980px) {
+  .model-import.native-model-layout { grid-template-columns: minmax(0, 1fr); }
+  .model-import.native-model-layout > aside { display: block; position: static; }
+  .model-import .files-list li { grid-template-columns: 18px minmax(0, 1fr) auto; gap: 4px 10px; }
+  .model-import :is(.files-list__name, .files-list__state) { grid-column: 2 / -1; }
+}

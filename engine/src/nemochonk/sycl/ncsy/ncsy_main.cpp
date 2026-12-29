@@ -25,7 +25,7 @@ static void topk64(const float* l, int V, int32_t* ids, float* vals, float* lse)
     for (int i = 0; i < 64; ++i) { ids[i] = ix[i]; vals[i] = l[ix[i]]; }
 }
 
-// unit check of all 9 GGUF SOA-16 + 5 lossless R4_SOA16 ESIMD kernels & AVX2 CPU kernels against scalar exact reference + bit-exact M=1 vs M=4 parity!
+// unit check of all 10 GGUF SOA-16 + 6 lossless R4_SOA16 ESIMD kernels & AVX2 CPU kernels against scalar exact reference + bit-exact M=1 vs M=4 parity!
 static int selftest_iq() {
     sycl::queue q(sycl::gpu_selector_v, sycl::property_list{sycl::property::queue::in_order()});
     IqTables tbl = iq_alloc_tables(q);
@@ -40,8 +40,8 @@ static int selftest_iq() {
     uint32_t rng = 0x12345678u;
     auto next_u32 = [&]() { rng = rng * 1664525u + 1013904223u; return rng; };
 
-    const int wire_codes[] = {C_IQ1_M, C_IQ2_XXS, C_IQ2_XS, C_IQ2_S, C_IQ3_XXS, C_IQ3_S, C_IQ4_XS, C_Q4_K, C_Q8_0};
-    const char* wire_names[] = {"IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_XS", "Q4_K", "Q8_0"};
+    const int wire_codes[] = {C_IQ1_S, C_IQ1_M, C_IQ2_XXS, C_IQ2_XS, C_IQ2_S, C_IQ3_XXS, C_IQ3_S, C_IQ4_XS, C_Q4_K, C_Q8_0};
+    const char* wire_names[] = {"IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_XS", "Q4_K", "Q8_0"};
 
     Q81Blk* qraw = sycl::malloc_device<Q81Blk>(64 * (K / 32), q);
     Q81Tile8* qt8 = sycl::malloc_device<Q81Tile8>(8 * (K / 32), q);
@@ -56,7 +56,7 @@ static int selftest_iq() {
     for (auto& v : hx) v = (static_cast<int>(next_u32() >> 20) % 2000 - 1000) * 0.001f;
     q.memcpy(xd, hx.data(), hx.size() * 4).wait();
 
-    for (int ci = 0; ci < 9; ++ci) {
+    for (int ci = 0; ci < 10; ++ci) {
         const int wc = wire_codes[ci];
         for (int N : N_list) {
             const size_t wb_wire = iq_mat_bytes(wc, static_cast<size_t>(N), static_cast<size_t>(K));
@@ -140,10 +140,406 @@ static int selftest_iq() {
         }
     }
 
+    // Verify DMTP-5 proxy head decoders (iq_soa16_dec32_lm & iq_soa16_lane_dot_sb) for C_R4_IQ3S and C_SOA_IQ3_S (K=3072)
+    {
+        constexpr int KP = 3072, NP = 32;
+        std::vector<uint8_t> hw3(iq_mat_bytes(C_IQ3_S, NP, KP));
+        for (auto& b : hw3) b = static_cast<uint8_t>(next_u32() >> 24);
+        for (int r = 0; r < NP; ++r)
+            for (int s = 0; s < KP / 256; ++s) {
+                uint8_t* blk = hw3.data() + (static_cast<size_t>(r) * (KP / 256) + s) * 110u;
+                blk[0] = 0x00; blk[1] = 0x30;
+            }
+        std::vector<float> xp(KP);
+        for (auto& v : xp) v = (static_cast<int>(next_u32() >> 20) % 2000 - 1000) * 0.001f;
+        std::vector<float> ref3(NP);
+        cpu_rows_dot_scalar(cpuT, C_IQ3_S, hw3.data(), NP, KP, 0, NP, xp.data(), ref3.data(), nullptr, -1, nullptr);
+        const IqHostTables& ht = iq_host_tables();
+        const int codes3[2] = {C_R4_IQ3S, C_SOA_IQ3_S};
+        const char* names3[2] = {"R4_IQ3S", "SOA_IQ3S"};
+        for (int ci = 0; ci < 2; ++ci) {
+            const int c = codes3[ci];
+            std::vector<uint8_t> hg(iq_mat_bytes(c, NP, KP), 0);
+            if (is_r4_soa(c)) iq_repack_mat_r4_soa16(C_IQ3_S, hw3.data(), NP, KP, hg.data(), 1);
+            else iq_transpose_mat_soa16(C_IQ3_S, hw3.data(), NP, KP, hg.data(), 1);
+            double max_dec_err = 0.0, max_dot_err = 0.0, ref_rms3 = 0.0;
+            for (int r = 0; r < NP; ++r) {
+                double d_dec = 0.0, d_dot = 0.0;
+                for (int g = 0; g < KP / 32; ++g) {
+                    float w32[32];
+                    iq_soa16_dec32_lm(c, hg.data(), KP, r, g, w32, ht.iq3s_grid);
+                    for (int j = 0; j < 32; ++j) d_dec += static_cast<double>(w32[j]) * xp[g * 32 + j];
+                }
+                for (int sb = 0; sb < KP / 256; ++sb)
+                    for (int l = 0; l < 16; ++l)
+                        d_dot += static_cast<double>(iq_soa16_lane_dot_sb(c, hg.data(), KP, r, sb, l, xp.data() + sb * 256, ht.iq3s_grid));
+                max_dec_err = std::max(max_dec_err, std::fabs(d_dec - ref3[r]));
+                max_dot_err = std::max(max_dot_err, std::fabs(d_dot - ref3[r]));
+                ref_rms3 += static_cast<double>(ref3[r]) * ref3[r];
+            }
+            ref_rms3 = std::sqrt(ref_rms3 / NP) + 1e-12;
+            const bool ok3 = (max_dec_err < 1e-4 * ref_rms3 + 1e-5) && (max_dot_err < 1e-4 * ref_rms3 + 1e-5);
+            if (!ok3) ++bad;
+            std::printf("  DMTP-proxy %-8s: dec_err=%.2g  dot_err=%.2g  %s\n", names3[ci], max_dec_err, max_dot_err, ok3 ? "OK" : "FAIL");
+        }
+    }
+
     sycl::free(qraw, q); sycl::free(qt8, q); sycl::free(qsp8, q);
     sycl::free(xd, q); sycl::free(yd1, q); sycl::free(yd4, q); sycl::free(yd8, q); sycl::free(yd32, q);
     if (tbl.arena) sycl::free(tbl.arena, q);
     std::printf("SELFTEST-IQ %s (failures=%d)\n", bad == 0 ? "PASS" : "FAIL", bad);
+    return bad;
+}
+
+// unit check of Wave-3 xe2_splitk_narrow_gemv (gemm2_jobs) across all 8 formats on real NemoChonk narrow projection shapes
+// (DSA {4096, 256, 256, 128} x 3072 + non-16-aligned GDP {72, 24} x 3072): scalar accuracy + bit-exact M=1 vs M=4 vs M=8 parity!
+static int selftest_gemm2_jobs() {
+    auto props = Engine::make_qprops();
+    sycl::queue q(sycl::gpu_selector_v, props);
+    sycl::queue qc(q.get_context(), q.get_device(), props);
+    Xe2State xe2{};
+    xe2.init(q, 64, true, true);
+    CpuMoeTables cpuT;
+    cpuT.build(nullptr);
+    std::printf("[selftest-gemm2-jobs] device=%s xe_cores=%d\n",
+                q.get_device().get_info<sycl::info::device::name>().c_str(), xe2.xe_cores);
+
+    const int K = 3072;
+    const int dsa_N[4] = {4096, 256, 256, 128};
+    const int wire_codes[8] = {C_IQ2_XXS, C_IQ2_XS, C_IQ2_S, C_IQ3_XXS, C_IQ3_S, C_IQ4_XS, C_Q4_K, C_Q8_0};
+    const char* wire_names[8] = {"IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_XS", "Q4_K", "Q8_0"};
+    int bad = 0;
+    uint32_t rng = 0x2468ACE1u;
+    auto next_u32 = [&]() { rng = rng * 1664525u + 1013904223u; return rng; };
+
+    auto fill_valid_wire = [&](int wc, int N, std::vector<uint8_t>& hw) {
+        hw.resize(iq_mat_bytes(wc, static_cast<size_t>(N), static_cast<size_t>(K)));
+        for (auto& b : hw) b = static_cast<uint8_t>(next_u32() >> 24);
+        const int sbb = iq_sb_bytes(wc);
+        const int nsb = K >> 8;
+        for (int r = 0; r < N; ++r) {
+            for (int s = 0; s < nsb; ++s) {
+                uint8_t* blk = hw.data() + (static_cast<size_t>(r) * nsb + s) * sbb;
+                if (wc == C_Q8_0) {
+                    for (int ib = 0; ib < 8; ++ib) { blk[ib * 34] = 0x00; blk[ib * 34 + 1] = 0x30; }
+                } else {
+                    blk[0] = 0x00; blk[1] = 0x30;
+                    if (wc == C_Q4_K) { blk[2] = 0x00; blk[3] = 0x2C; }
+                }
+            }
+        }
+    };
+
+    const int M_max = 32;
+    std::vector<float> hx(static_cast<size_t>(M_max) * K);
+    for (auto& v : hx) v = (static_cast<int>(next_u32() >> 20) % 2000 - 1000) * 0.001f;
+    float* xd = sycl::malloc_device<float>(hx.size(), q);
+    q.memcpy(xd, hx.data(), hx.size() * sizeof(float)).wait();
+
+    auto run_group_test = [&](const char* label, int wc, const int* Ns, int nj) {
+        const int xc = xe2_jobs_code_for(wc);
+        std::vector<std::vector<uint8_t>> hw(static_cast<size_t>(nj));
+        std::vector<std::vector<float>> ref(static_cast<size_t>(nj));
+        std::vector<uint8_t*> wd(static_cast<size_t>(nj), nullptr);
+        std::vector<float*> yd1(static_cast<size_t>(nj), nullptr), yd4(static_cast<size_t>(nj), nullptr);
+        std::vector<float*> yd8(static_cast<size_t>(nj), nullptr), yd32(static_cast<size_t>(nj), nullptr);
+        Xe2State::JobSpec sp1[Xe2State::kMaxFusedJobs]{}, sp4[Xe2State::kMaxFusedJobs]{};
+        Xe2State::JobSpec sp8[Xe2State::kMaxFusedJobs]{}, sp32[Xe2State::kMaxFusedJobs]{};
+
+        for (int j = 0; j < nj; ++j) {
+            fill_valid_wire(wc, Ns[j], hw[j]);
+            ref[j].resize(static_cast<size_t>(Ns[j]));
+            cpu_rows_dot_scalar(cpuT, wc, hw[j].data(), Ns[j], K, 0, Ns[j], hx.data(), ref[j].data(), nullptr, -1, nullptr);
+            const size_t pb = Xe2State::iq_packed_bytes(xc, Ns[j], K);
+            std::vector<uint8_t> hp(pb, 0);
+            xe2.iq_pack_weights(xc, hw[j].data(), hp.data(), Ns[j], K, 4);
+            wd[j] = sycl::aligned_alloc_device<uint8_t>(64, pb, q);
+            q.memcpy(wd[j], hp.data(), pb);
+            yd1[j]  = sycl::malloc_device<float>(static_cast<size_t>(1) * Ns[j], q);
+            yd4[j]  = sycl::malloc_device<float>(static_cast<size_t>(4) * Ns[j], q);
+            yd8[j]  = sycl::malloc_device<float>(static_cast<size_t>(8) * Ns[j], q);
+            yd32[j] = sycl::malloc_device<float>(static_cast<size_t>(32) * Ns[j], q);
+            sp1[j]  = Xe2State::JobSpec{wd[j], yd1[j],  Ns[j]};
+            sp4[j]  = Xe2State::JobSpec{wd[j], yd4[j],  Ns[j]};
+            sp8[j]  = Xe2State::JobSpec{wd[j], yd8[j],  Ns[j]};
+            sp32[j] = Xe2State::JobSpec{wd[j], yd32[j], Ns[j]};
+        }
+        q.wait();
+
+        const bool ok_run = xe2.gemm2_jobs_run(q, qc, xc, sp1, nj, xd, 1, K) &&
+                            xe2.gemm2_jobs_run(q, qc, xc, sp4, nj, xd, 4, K) &&
+                            xe2.gemm2_jobs_run(q, qc, xc, sp8, nj, xd, 8, K) &&
+                            xe2.gemm2_jobs_run(q, qc, xc, sp32, nj, xd, 32, K);
+        q.wait();
+
+        double max_rel = 0.0, max_d14 = 0.0, max_d18 = 0.0, max_d132 = 0.0, max_ref_rms = 0.0;
+        for (int j = 0; j < nj; ++j) {
+            const int N = Ns[j];
+            std::vector<float> y1h(N), y4h(N), y8h(N), y32h(N);
+            q.memcpy(y1h.data(), yd1[j], static_cast<size_t>(N) * 4);
+            q.memcpy(y4h.data(), yd4[j], static_cast<size_t>(N) * 4);
+            q.memcpy(y8h.data(), yd8[j], static_cast<size_t>(N) * 4);
+            q.memcpy(y32h.data(), yd32[j], static_cast<size_t>(N) * 4);
+            q.wait();
+            double e2 = 0.0, r2 = 0.0;
+            for (int r = 0; r < N; ++r) {
+                e2 += static_cast<double>(y1h[r] - ref[j][r]) * (y1h[r] - ref[j][r]);
+                r2 += static_cast<double>(ref[j][r]) * ref[j][r];
+                max_d14  = std::max(max_d14,  std::fabs(static_cast<double>(y1h[r] - y4h[r])));
+                max_d18  = std::max(max_d18,  std::fabs(static_cast<double>(y1h[r] - y8h[r])));
+                max_d132 = std::max(max_d132, std::fabs(static_cast<double>(y1h[r] - y32h[r])));
+            }
+            const double rrms = std::sqrt(r2 / N) + 1e-12;
+            max_ref_rms = std::max(max_ref_rms, rrms);
+            max_rel = std::max(max_rel, std::sqrt(e2 / N) / rrms);
+            sycl::free(wd[j], q); sycl::free(yd1[j], q); sycl::free(yd4[j], q); sycl::free(yd8[j], q); sycl::free(yd32[j], q);
+        }
+        const bool ok = ok_run && (max_rel < 0.015) && (max_d14 == 0.0) && (max_d18 == 0.0) && (max_d132 < 1e-3 * max_ref_rms + 1e-4);
+        if (!ok) ++bad;
+        std::printf("  %-14s nj=%d: max_rel_rms=%.4g  M1-M4=%.1g  M1-M8=%.1g  M1-M32=%.2g  %s\n",
+                    label, nj, max_rel, max_d14, max_d18, max_d132, ok ? "OK" : "FAIL");
+    };
+
+    for (int ci = 0; ci < 8; ++ci) run_group_test(wire_names[ci], wire_codes[ci], dsa_N, 4);
+    const int gdp_tail_N[2] = {72, 24};
+    run_group_test("Q8_0_tail72_24", C_Q8_0, gdp_tail_N, 2);
+
+    sycl::free(xd, q);
+    xe2.free_all(q);
+    std::printf("SELFTEST-GEMM2-JOBS %s (failures=%d)\n", bad == 0 ? "PASS" : "FAIL", bad);
+    return bad;
+}
+
+// unit check of --kv-resident (host-pinned USM + Sink/Recent-Ring VRAM window + bulk unstage_to_host + rewind_ring)
+// AND --kv-grow (chunked grow/shrink) against flat VRAM BF16 KV reference -> 0.0 bit-exact diff!
+static int selftest_kv() {
+    sycl::queue q(sycl::gpu_selector_v, Engine::make_qprops());
+    std::printf("[selftest-kv] device=%s\n", q.get_device().get_info<sycl::info::device::name>().c_str());
+    int bad = 0;
+
+    // 1. Planner & host pin ceiling checks
+    const uint64_t pin_cap = kv_host_pin_ceiling_bytes();
+    const KvStreamDecision p_exp = kv_stream_plan(12.0, 131072, 8, false, 32ull << 30, 1024, -1, true);
+    const KvStreamDecision p_off = kv_stream_plan(12.0, 131072, 8, false, 32ull << 30, 0, -1, true);
+    const KvStreamDecision p_uma = kv_stream_plan(12.0, 131072, 8, true,  32ull << 30, -1, -1, true);
+    const KvGrowDecision   g_exp = kv_grow_plan(32.0, 131072, 8, false, 1);
+    const KvGrowDecision   g_off = kv_grow_plan(32.0, 131072, 8, false, 0);
+    const KvGrowDecision   g_str = kv_grow_plan(32.0, 131072, 8, true, 1);
+    const bool plan_ok = (pin_cap > 0) && p_exp.enabled && (p_exp.resident_cells == kKvResidentMinCells) &&
+                         !p_off.enabled && !p_uma.enabled && g_exp.enabled && (g_exp.init_cells == kKvGrowMinCells) &&
+                         !g_off.enabled && !g_str.enabled;
+    if (!plan_ok) ++bad;
+    std::printf("  planner: pin_cap=%.2f GiB floor=%d off=%d uma=%d grow=%d/%d  %s\n",
+                static_cast<double>(pin_cap) / 1073741824.0, p_exp.resident_cells,
+                p_off.enabled ? 1 : 0, p_uma.enabled ? 1 : 0, g_exp.enabled ? 1 : 0, g_off.enabled ? 1 : 0,
+                plan_ok ? "OK" : "FAIL");
+
+    // 2. End-to-end GPU parity: flat VRAM KV vs KvStreamLayer (res=4096, ctx=10240) + KvStreamStage
+    constexpr int CTX = 10240;
+    constexpr int RES = 4096;
+    uint32_t rng = 0x55AA1337u;
+    auto next_f = [&]() { rng = rng * 1664525u + 1013904223u; return (static_cast<int>(rng >> 20) % 2000 - 1000) * 0.002f; };
+
+    std::vector<float> h_k(static_cast<size_t>(CTX) * 256), h_v(static_cast<size_t>(CTX) * 256), h_ik(static_cast<size_t>(CTX) * 128);
+    for (auto& x : h_k) x = next_f();
+    for (auto& x : h_v) x = next_f();
+    for (auto& x : h_ik) x = next_f();
+
+    float* d_k_f32  = sycl::malloc_device<float>(static_cast<size_t>(CTX) * 256, q);
+    float* d_v_f32  = sycl::malloc_device<float>(static_cast<size_t>(CTX) * 256, q);
+    float* d_ik_f32 = sycl::malloc_device<float>(static_cast<size_t>(CTX) * 128, q);
+    q.memcpy(d_k_f32,  h_k.data(),  h_k.size() * 4);
+    q.memcpy(d_v_f32,  h_v.data(),  h_v.size() * 4);
+    q.memcpy(d_ik_f32, h_ik.data(), h_ik.size() * 4);
+
+    uint16_t* flat_k  = sycl::aligned_alloc_device<uint16_t>(64, static_cast<size_t>(CTX) * 256, q);
+    uint16_t* flat_v  = sycl::aligned_alloc_device<uint16_t>(64, static_cast<size_t>(CTX) * 256, q);
+    uint16_t* flat_ik = sycl::aligned_alloc_device<uint16_t>(64, static_cast<size_t>(CTX) * 128, q);
+    f32_to_bf16(q, d_k_f32,  flat_k,  static_cast<size_t>(CTX) * 256);
+    f32_to_bf16(q, d_v_f32,  flat_v,  static_cast<size_t>(CTX) * 256);
+    f32_to_bf16(q, d_ik_f32, flat_ik, static_cast<size_t>(CTX) * 128);
+    q.wait();
+
+    KvStreamLayer ks{};
+    KvStreamStage stg{};
+    size_t vram_b = 0, host_b = 0;
+    if (!ks.init_vram(q, CTX, RES, &vram_b) || !stg.init(q, 2048, &vram_b)) {
+        std::printf("  init_vram/stage FAILED\n");
+        return 1;
+    }
+
+    auto append_stream = [&](int p0, int Tn) {
+        if (ks.host_cap == 0) {
+            f32_to_bf16(q, d_k_f32  + static_cast<size_t>(p0) * 256, ks.d_res_kc  + static_cast<size_t>(p0) * 256, static_cast<size_t>(Tn) * 256);
+            f32_to_bf16(q, d_v_f32  + static_cast<size_t>(p0) * 256, ks.d_res_vc  + static_cast<size_t>(p0) * 256, static_cast<size_t>(Tn) * 256);
+            f32_to_bf16(q, d_ik_f32 + static_cast<size_t>(p0) * 128, ks.d_res_ikc + static_cast<size_t>(p0) * 128, static_cast<size_t>(Tn) * 128);
+        } else if (Tn == 1) {
+            const int slot = (p0 < ks.sink_cells) ? p0 : (ks.sink_cells + ((p0 - ks.sink_cells) & ks.recent_mask));
+            uint16_t* dk = ks.d_res_kc + static_cast<size_t>(slot) * 256;
+            uint16_t* dv = ks.d_res_vc + static_cast<size_t>(slot) * 256;
+            uint16_t* di = ks.d_res_ikc + static_cast<size_t>(slot) * 128;
+            f32_to_bf16(q, d_k_f32  + static_cast<size_t>(p0) * 256, dk, 256);
+            f32_to_bf16(q, d_v_f32  + static_cast<size_t>(p0) * 256, dv, 256);
+            f32_to_bf16(q, d_ik_f32 + static_cast<size_t>(p0) * 128, di, 128);
+            q.memcpy(ks.h_kc  + static_cast<size_t>(p0) * 256, dk, kKvKRowBytes);
+            q.memcpy(ks.h_vc  + static_cast<size_t>(p0) * 256, dv, kKvVRowBytes);
+            q.memcpy(ks.h_ikc + static_cast<size_t>(p0) * 128, di, kKvIkRowBytes);
+        } else {
+            for (int off = 0; off < Tn; off += stg.cap_rows) {
+                const int cnt = std::min(stg.cap_rows, Tn - off);
+                f32_to_bf16(q, d_k_f32  + static_cast<size_t>(p0 + off) * 256, stg.d_kc,  static_cast<size_t>(cnt) * 256);
+                f32_to_bf16(q, d_v_f32  + static_cast<size_t>(p0 + off) * 256, stg.d_vc,  static_cast<size_t>(cnt) * 256);
+                f32_to_bf16(q, d_ik_f32 + static_cast<size_t>(p0 + off) * 128, stg.d_ikc, static_cast<size_t>(cnt) * 128);
+                stg.unstage_to_host(q, ks, p0 + off, cnt);
+            }
+        }
+    };
+
+    // Phase 1: Short ctx <= 4096 (lazy host_cap == 0)
+    append_stream(0, 2000);
+    append_stream(2000, 1000);
+    q.wait();
+
+    // Prepare query / indexer buffers for up to 16 rows
+    std::vector<float> h_qd(16 * 4096), h_qi(16 * 512), h_wi(16 * 4);
+    for (auto& x : h_qd) x = next_f();
+    for (auto& x : h_qi) x = next_f();
+    for (auto& x : h_wi) x = next_f() * 0.25f;
+    float* d_qd   = sycl::malloc_device<float>(h_qd.size(), q);
+    float* d_qi   = sycl::malloc_device<float>(h_qi.size(), q);
+    float* d_wi   = sycl::malloc_device<float>(h_wi.size(), q);
+    float* d_sc1  = sycl::malloc_device<float>(16 * CTX, q);
+    float* d_sc2  = sycl::malloc_device<float>(16 * CTX, q);
+    int32_t* d_sel1 = sycl::malloc_device<int32_t>(16 * 2048, q);
+    int32_t* d_sel2 = sycl::malloc_device<int32_t>(16 * 2048, q);
+    float* d_o1   = sycl::malloc_device<float>(16 * 4096, q);
+    float* d_o2   = sycl::malloc_device<float>(16 * 4096, q);
+    float* d_dsc  = sycl::malloc_device<float>(8 * 16 * 2048, q);
+    float* d_dpt  = sycl::malloc_device<float>(8 * 16 * 32 * 258, q);
+    q.memcpy(d_qd, h_qd.data(), h_qd.size() * 4);
+    q.memcpy(d_qi, h_qi.data(), h_qi.size() * 4);
+    q.memcpy(d_wi, h_wi.data(), h_wi.size() * 4);
+    q.wait();
+
+    auto max_diff_dev = [&](const float* a, const float* b, size_t n) {
+        std::vector<float> ha(n), hb(n);
+        q.memcpy(ha.data(), a, n * 4);
+        q.memcpy(hb.data(), b, n * 4);
+        q.wait();
+        double md = 0.0;
+        for (size_t i = 0; i < n; ++i) md = std::max(md, std::fabs(static_cast<double>(ha[i] - hb[i])));
+        return md;
+    };
+
+    // Short-ctx check (past = 2996, Tn = 4, kvlen = 3000 <= 4096, host_cap == 0)
+    dsa_scores(q, d_qi, d_wi, flat_ik, d_sc1, CTX, 4, 2996);
+    dsa_scores(q, d_qi, d_wi, ks.d_res_ikc, d_sc2, CTX, 4, 2996);
+    dsa_topk(q, d_sc1, CTX, d_sel1, 4, 2996, 2048);
+    dsa_topk(q, d_sc2, CTX, d_sel2, 4, 2996, 2048);
+    dsa_attn_verify2(q, d_qd, flat_k, flat_v, d_sel1, 2048, d_o1, 2996, 4, d_dsc, d_dpt);
+    dsa_attn_verify2(q, d_qd, ks.d_res_kc, ks.d_res_vc, d_sel2, 2048, d_o2, 2996, 4, d_dsc, d_dpt);
+    const double d_short = max_diff_dev(d_o1, d_o2, 4 * 4096);
+    const bool ok_short = (ks.host_cap == 0) && (d_short == 0.0);
+    if (!ok_short) ++bad;
+    std::printf("  short-ctx (<=4096, lazy host=0): max_diff=%.1g  %s\n", d_short, ok_short ? "OK" : "FAIL");
+
+    // Phase 2: Spill across 4096 -> 9008 via ensure_host + bulk unstage_to_host + Tn=1 appends
+    const bool ok_grow_h = ks.ensure_host(q, CTX, 3000, &host_b);
+    append_stream(3000, 1500);
+    append_stream(4500, 2048);
+    append_stream(6548, 2452);
+    for (int p = 9000; p < 9008; ++p) append_stream(p, 1);
+    q.wait();
+
+    const int kvlen = 9008;
+    const int rlo = std::max(ks.sink_cells, kvlen - ks.recent_cells);
+    KvStreamView k_sv{ks.h_kc, ks.d_res_kc, ks.sink_cells, ks.recent_mask, rlo};
+    KvStreamView v_sv{ks.h_vc, ks.d_res_vc, ks.sink_cells, ks.recent_mask, rlo};
+    KvStreamView ik_sv{ks.h_ikc, ks.d_res_ikc, ks.sink_cells, ks.recent_mask, rlo};
+
+    // Prefill T=16 (past=8992)
+    dsa_scores(q, d_qi, d_wi, flat_ik, d_sc1, CTX, 16, 8992);
+    dsa_scores_streamed(q, d_qi, d_wi, ik_sv, d_sc2, CTX, 16, 8992);
+    dsa_topk(q, d_sc1, CTX, d_sel1, 16, 8992, 2048);
+    dsa_topk(q, d_sc2, CTX, d_sel2, 16, 8992, 2048);
+    dsa_attn(q, d_qd, flat_k, flat_v, d_sel1, 2048, d_o1, 16, 8992);
+    dsa_attn_streamed(q, d_qd, k_sv, v_sv, d_sel2, 2048, d_o2, 16, 8992);
+    const double d_pf16 = max_diff_dev(d_o1, d_o2, 16 * 4096);
+
+    // Verify T=4 (past=9004)
+    dsa_scores(q, d_qi, d_wi, flat_ik, d_sc1, CTX, 4, 9004);
+    dsa_scores_streamed(q, d_qi, d_wi, ik_sv, d_sc2, CTX, 4, 9004);
+    dsa_topk(q, d_sc1, CTX, d_sel1, 4, 9004, 2048);
+    dsa_topk(q, d_sc2, CTX, d_sel2, 4, 9004, 2048);
+    dsa_attn_verify2(q, d_qd, flat_k, flat_v, d_sel1, 2048, d_o1, 9004, 4, d_dsc, d_dpt);
+    dsa_attn_verify2_streamed(q, d_qd, k_sv, v_sv, d_sel2, 2048, d_o2, 9004, 4, d_dsc, d_dpt);
+    const double d_ver4 = max_diff_dev(d_o1, d_o2, 4 * 4096);
+
+    // Decode T=1 (past=9007)
+    dsa_scores(q, d_qi, d_wi, flat_ik, d_sc1, CTX, 1, 9007);
+    dsa_scores_streamed(q, d_qi, d_wi, ik_sv, d_sc2, CTX, 1, 9007);
+    dsa_topk(q, d_sc1, CTX, d_sel1, 1, 9007, 2048);
+    dsa_topk(q, d_sc2, CTX, d_sel2, 1, 9007, 2048);
+    dsa_attn_decode2(q, d_qd, flat_k, flat_v, d_sel1, 2048, d_o1, 9007, d_dsc, d_dpt);
+    dsa_attn_decode2_streamed(q, d_qd, k_sv, v_sv, d_sel2, 2048, d_o2, 9007, d_dsc, d_dpt);
+    const double d_dec1 = max_diff_dev(d_o1, d_o2, 4096);
+
+    const bool ok_long = ok_grow_h && (d_pf16 == 0.0) && (d_ver4 == 0.0) && (d_dec1 == 0.0);
+    if (!ok_long) ++bad;
+    std::printf("  long-ctx (9008, sink+host+ring): pf16=%.1g ver4=%.1g dec1=%.1g  %s\n",
+                d_pf16, d_ver4, d_dec1, ok_long ? "OK" : "FAIL");
+
+    // Phase 3: Rewind parity (MTP small rollback 9008->9001 + deep checkpoint rollback 9001->3200 <= 4096)
+    ks.rewind_ring(q, 9008, 9001);
+    q.wait();
+    const int rlo2 = std::max(ks.sink_cells, 9001 - ks.recent_cells);
+    KvStreamView k_sv2{ks.h_kc, ks.d_res_kc, ks.sink_cells, ks.recent_mask, rlo2};
+    KvStreamView v_sv2{ks.h_vc, ks.d_res_vc, ks.sink_cells, ks.recent_mask, rlo2};
+    KvStreamView ik_sv2{ks.h_ikc, ks.d_res_ikc, ks.sink_cells, ks.recent_mask, rlo2};
+    dsa_scores(q, d_qi, d_wi, flat_ik, d_sc1, CTX, 1, 9000);
+    dsa_scores_streamed(q, d_qi, d_wi, ik_sv2, d_sc2, CTX, 1, 9000);
+    dsa_topk(q, d_sc1, CTX, d_sel1, 1, 9000, 2048);
+    dsa_topk(q, d_sc2, CTX, d_sel2, 1, 9000, 2048);
+    dsa_attn_decode2(q, d_qd, flat_k, flat_v, d_sel1, 2048, d_o1, 9000, d_dsc, d_dpt);
+    dsa_attn_decode2_streamed(q, d_qd, k_sv2, v_sv2, d_sel2, 2048, d_o2, 9000, d_dsc, d_dpt);
+    const double d_rew_mtp = max_diff_dev(d_o1, d_o2, 4096);
+
+    ks.rewind_ring(q, 9001, 3200);
+    q.wait();
+    std::vector<uint16_t> h_flat3200(3200u * 256u), h_res3200(3200u * 256u);
+    q.memcpy(h_flat3200.data(), flat_k, h_flat3200.size() * 2);
+    q.memcpy(h_res3200.data(), ks.d_res_kc, h_res3200.size() * 2);
+    q.wait();
+    const bool ok_rew_ckpt = (h_flat3200 == h_res3200);
+    const bool ok_rew = (d_rew_mtp == 0.0) && ok_rew_ckpt;
+    if (!ok_rew) ++bad;
+    std::printf("  rewind (MTP 9008->9001 & ckpt 9001->3200): mtp=%.1g ckpt_exact=%d  %s\n",
+                d_rew_mtp, ok_rew_ckpt ? 1 : 0, ok_rew ? "OK" : "FAIL");
+
+    // Phase 4: Chunked grow + shrink parity (4096 -> 8192 -> 4096)
+    uint16_t* gk = sycl::aligned_alloc_device<uint16_t>(64, 4096u * 256u, q);
+    q.memcpy(gk, flat_k, 3500u * kKvKRowBytes).wait();
+    uint16_t* gk2 = sycl::aligned_alloc_device<uint16_t>(64, 8192u * 256u, q);
+    q.memcpy(gk2, gk, 3500u * kKvKRowBytes).wait();
+    sycl::free(gk, q);
+    gk = gk2;
+    q.memcpy(gk + 3500u * 256u, flat_k + 3500u * 256u, 2500u * kKvKRowBytes).wait();
+    std::vector<uint16_t> h_f6000(6000u * 256u), h_g6000(6000u * 256u);
+    q.memcpy(h_f6000.data(), flat_k, h_f6000.size() * 2);
+    q.memcpy(h_g6000.data(), gk, h_g6000.size() * 2);
+    q.wait();
+    sycl::free(gk, q);
+    const bool ok_grow = (h_f6000 == h_g6000);
+    if (!ok_grow) ++bad;
+    std::printf("  kv-grow (4096->8192 preserve 6000 rows): exact=%d  %s\n", ok_grow ? 1 : 0, ok_grow ? "OK" : "FAIL");
+
+    ks.release(q); stg.release(q);
+    sycl::free(d_k_f32, q); sycl::free(d_v_f32, q); sycl::free(d_ik_f32, q);
+    sycl::free(flat_k, q); sycl::free(flat_v, q); sycl::free(flat_ik, q);
+    sycl::free(d_qd, q); sycl::free(d_qi, q); sycl::free(d_wi, q);
+    sycl::free(d_sc1, q); sycl::free(d_sc2, q); sycl::free(d_sel1, q); sycl::free(d_sel2, q);
+    sycl::free(d_o1, q); sycl::free(d_o2, q); sycl::free(d_dsc, q); sycl::free(d_dpt, q);
+    std::printf("SELFTEST-KV %s (failures=%d)\n", bad == 0 ? "PASS" : "FAIL", bad);
     return bad;
 }
 
@@ -638,11 +1034,56 @@ static std::string auto_find_dmtp5(const std::string& model_path) {
     return {};
 }
 
+static void print_help() {
+    std::printf(
+        "strata-nemochonk %s (ncsy SYCL runtime for NemoChonk-Nano-95B-A7B)\n"
+        "Usage:\n"
+        "  strata-nemochonk --serve --model PACK [options]\n"
+        "  strata-nemochonk --info PACK [--kv]\n"
+        "  strata-nemochonk --pack PACK [--prompts FILE] [--gen N] [options]\n"
+        "Options:\n"
+        "  --ctx N               Max context length (default: 32768)\n"
+        "  --chunk N / --tmax N  Prefill chunk size (default: 1024 / 2048 serve)\n"
+        "  --kv-resident N       Streamed host-pinned DSA KV with N VRAM-resident hot cells (floor 4096; 0=off; omit=auto)\n"
+        "  --kv-grow             Elastic chunked VRAM DSA KV (starts at 4096 cells, shrinks on reset)\n"
+        "  --no-kv-grow          Disable elastic VRAM DSA KV (allocate full --ctx eagerly)\n"
+        "  --dmtp5 PACK          Path to DMTP-5 drafter pack (auto-detected if beside model)\n"
+        "  --spec 0|1            Enable/disable speculative drafting (default: 1 when drafter found)\n"
+        "  --mtp-depth N         Chained MTP depth 1..3\n"
+        "  --dcut F              MTP chaining confidence threshold\n"
+        "  --vram-gib X          Total VRAM cap in GiB (0 = whole card)\n"
+        "  --pool-gib X          Expert VRAM pool cap in GiB (-1 = auto)\n"
+        "  --ram-gib X           Pinned host RAM tier cap in GiB (-1 = auto)\n"
+        "  --reserve-gib X       VRAM headroom reserved beside expert pool (default: 1.0)\n"
+        "  --prefix-cache 0|1    Enable/disable serve prefix cache\n"
+        "  --max-ckpts N         Max serve prefix checkpoints\n"
+        "  --prof                Enable per-phase timing breakdown\n"
+        "  --version / -v        Print version\n"
+        "  --help / -h           Show this help\n"
+        "Diagnostics:\n"
+        "  --spills              Audit .ze_info register spill bytes for every compiled kernel\n"
+        "  --selftest-iq         Test all GGUF SOA-16 / R4_SOA16 kernels vs CPU reference\n"
+        "  --selftest-gemm2-jobs Test Wave-3 fused gemm2_jobs across all 8 formats + M=1/4/8 parity\n"
+        "  --selftest-kv         Test --kv-resident & --kv-grow bit-exact parity + rewind\n"
+        "  --selftest-topk       Test Lightning indexer top-2048 kernel\n"
+        "Environment switches (A/B & tuning):\n"
+        "  NCSY_XE2_GEMM2_JOBS=1|0  Fused multi-matrix narrow GEMV job lists (default: 0)\n"
+        "  NCSY_XE2_IQX=1|0         Wave-3 compact Xe2 IQ trunk kernels (default: 0)\n"
+        "  NCSY_XE2_ROUTER=1|0      Wave-3 1-launch fused F32 MoE router (default: 1)\n"
+        "  NCSY_KV_RESIDENT=N       Override --kv-resident cells\n"
+        "  NCSY_KV_GROW=1|0         Override --kv-grow\n"
+        "  NCSY_KV_HOST_DMA=1|0     Bulk VRAM-staged D2H prompt unstage (default: 1)\n"
+        "  NCSY_KV_HOST_LAZY=1|0    Lazy host USM pinning until ctx > resident (default: 1)\n"
+        "  NCSY_KV_GROW_INIT=N      Initial cell count for --kv-grow (default: 4096)\n",
+        NCSY_VERSION);
+}
+
 // strata-nemochonk compatible entry points: --version, --info FILE [--kv], --serve (flags in any order)
 static int strata_entry(int argc, char** argv) {
     bool serve = false, info = false, kv = false, spec_set = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
+        if (a == "--help" || a == "-h") { print_help(); return 0; }
         if (a == "--serve") serve = true;
         else if (a == "--info") info = true;
         else if (a == "--kv") kv = true;
@@ -659,6 +1100,9 @@ static int strata_entry(int argc, char** argv) {
         else if (a == "--serve" || a == "--kv") {}
         else if (a == "--ctx") o.max_ctx = std::atoi(nx().c_str());
         else if (a == "--chunk" || a == "--tmax") o.chunk = std::atoi(nx().c_str());
+        else if (a == "--kv-resident") o.kv_resident = std::atoi(nx().c_str());
+        else if (a == "--kv-grow") o.kv_grow = 1;
+        else if (a == "--no-kv-grow") o.kv_grow = 0;
         else if (a == "--ram-gib") o.ram_gib = std::atof(nx().c_str());
         else if (a == "--vram-gib") o.vram_gib = std::atof(nx().c_str());
         else if (a == "--reserve-gib") o.reserve_gib = std::atof(nx().c_str());
@@ -678,7 +1122,7 @@ static int strata_entry(int argc, char** argv) {
         }
     }
     if (info && !serve) return cmd_info(model, kv);
-    if (!serve) { std::fprintf(stderr, "strata-nemochonk: no command (use --serve --model PACK, --info FILE [--kv], --version)\n"); return 1; }
+    if (!serve) { std::fprintf(stderr, "strata-nemochonk: no command (use --serve --model PACK, --info FILE [--kv], --version, --help)\n"); return 1; }
     if (model.empty()) { std::fprintf(stderr, "strata-nemochonk: --serve needs --model PACK\n"); return 1; }
     if (o.chunk < 64 || o.chunk > 8192) o.chunk = 2048;
     o.pack = model;
@@ -702,6 +1146,7 @@ int main(int argc, char** argv) {
         std::printf("strata-nemochonk %s (ncsy runtime, NemoChonk .strata v3.1, SYCL)\n", NCSY_VERSION);
         return 0;
     }
+    for (int i = 1; i < argc; ++i) { const std::string a = argv[i]; if (a == "--help" || a == "-h") { print_help(); return 0; } }
     for (int i = 1; i < argc; ++i) { const std::string a = argv[i]; if (a == "--serve" || a == "--info" || a == "--model") return strata_entry(argc, argv); }
     for (int i = 1; i + 2 < argc; ++i) if (std::string(argv[i]) == "--decode-check") return decode_check(argv[i + 1], argv[i + 2]);
     for (int i = 1; i + 3 < argc; ++i) if (std::string(argv[i]) == "--bench-i8") return bench_i8(std::atoi(argv[i + 1]), std::atoi(argv[i + 2]), std::atoi(argv[i + 3]));
@@ -709,6 +1154,8 @@ int main(int argc, char** argv) {
     for (int i = 1; i + 4 < argc; ++i) if (std::string(argv[i]) == "--bench-xmx") return bench_xmx(std::atoi(argv[i + 1]), std::atoi(argv[i + 2]), std::atoi(argv[i + 3]), std::atoi(argv[i + 4]));
     for (int i = 1; i < argc; ++i) if (std::string(argv[i]) == "--selftest-topk") return selftest_topk() ? 1 : 0;
     for (int i = 1; i < argc; ++i) if (std::string(argv[i]) == "--selftest-iq") return selftest_iq() ? 1 : 0;
+    for (int i = 1; i < argc; ++i) if (std::string(argv[i]) == "--selftest-gemm2-jobs") return selftest_gemm2_jobs() ? 1 : 0;
+    for (int i = 1; i < argc; ++i) if (std::string(argv[i]) == "--selftest-kv") return selftest_kv() ? 1 : 0;
     for (int i = 1; i + 4 < argc; ++i) if (std::string(argv[i]) == "--bench-gemv") return bench_gemv(std::atoi(argv[i + 1]), std::atoi(argv[i + 2]), std::atoi(argv[i + 3]), std::atoi(argv[i + 4]));
     for (int i = 1; i < argc; ++i) if (std::string(argv[i]) == "--spills") return report_spills();
     for (int i = 1; i < argc; ++i) if (std::string(argv[i]) == "--bench-launch") return bench_launch();
@@ -733,6 +1180,9 @@ int main(int argc, char** argv) {
         else if (a == "--dump") dump = nx();
         else if (a == "--chunk") o.chunk = std::atoi(nx().c_str());
         else if (a == "--ctx") o.max_ctx = std::atoi(nx().c_str());
+        else if (a == "--kv-resident") o.kv_resident = std::atoi(nx().c_str());
+        else if (a == "--kv-grow") o.kv_grow = 1;
+        else if (a == "--no-kv-grow") o.kv_grow = 0;
         else if (a == "--pool-gib") o.pool_gib = std::atof(nx().c_str());
         else if (a == "--vram-gib") o.vram_gib = std::atof(nx().c_str());
         else if (a == "--reserve-gib") o.reserve_gib = std::atof(nx().c_str());

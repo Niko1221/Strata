@@ -44,8 +44,12 @@ END_TEXTS = ("</s>",)
 #: the model ids a client may ask for (the run config's model_name is the build's: nemochonk-ultra / nemochonk-compact / nemochonk-gsq-2.75 / 3.0 / 3.25; the long spellings are the model card's)
 MODEL_IDS = (
     "nemochonk", "nemochonk-ultra", "nemochonk-compact",
+    "nemochonk-chips-ultra", "nemochonk-chips-compact",
+    "nemochonk-gsq-rco-iq3_s", "nemochonk-gsq-rco-iq3_xxs", "nemochonk-gsq-rco-iq2_s", "nemochonk-gsq-rco-iq2_xs", "nemochonk-gsq-rco-iq2_xxs",
     "nemochonk-gsq-2.75", "nemochonk-gsq-3.0", "nemochonk-gsq-3.25",
     "nemochonk-nano-95b-a7b", "nemochonk-nano-95b-a7b-ultra", "nemochonk-nano-95b-a7b-compact",
+    "nemochonk-nano-95b-a7b-chips-ultra", "nemochonk-nano-95b-a7b-chips-compact",
+    "nemochonk-nano-95b-a7b-gsq-rco-iq3_s", "nemochonk-nano-95b-a7b-gsq-rco-iq3_xxs", "nemochonk-nano-95b-a7b-gsq-rco-iq2_s", "nemochonk-nano-95b-a7b-gsq-rco-iq2_xs", "nemochonk-nano-95b-a7b-gsq-rco-iq2_xxs",
     "nemochonk-nano-95b-a7b-gsq-rco-2.75", "nemochonk-nano-95b-a7b-gsq-rco-3.0", "nemochonk-nano-95b-a7b-gsq-rco-3.25",
     "nemochonk-nano-95b-a7b-preview",
 )
@@ -189,19 +193,34 @@ def _pack_keys(args: list[str], cfg: dict, mine: list[str]) -> list[str]:
             args = _drop(_drop(args, "--dmtp5"), "--spec-pack")
             if isinstance(drafter, str) and drafter:
                 args = [*args, "--spec-pack", drafter]
-        return _drop(_drop(args, "--vision"), "--vision-mode")
-    if "--dmtp5" not in mine:
-        args = _drop(args, "--dmtp5")
-        if isinstance(drafter, str) and drafter:
-            args = [*args, "--dmtp5", drafter]
-    shard = cfg.get("nemochonk_vision")
-    if "--vision" not in mine:
-        args = _drop(args, "--vision")
-        if "--vision-mode" not in mine:
-            args = _drop(args, "--vision-mode")
-        if isinstance(shard, str) and shard:
-            device = _vision_device_cfg(cfg)
-            args = [*args, "--vision", shard, *(["--vision-mode", device] if ("--vision-mode" not in mine and device in ("cpu", "gpu")) else [])]
+        args = _drop(_drop(args, "--vision"), "--vision-mode")
+    else:
+        if "--dmtp5" not in mine:
+            args = _drop(args, "--dmtp5")
+            if isinstance(drafter, str) and drafter:
+                args = [*args, "--dmtp5", drafter]
+        shard = cfg.get("nemochonk_vision")
+        if "--vision" not in mine:
+            args = _drop(args, "--vision")
+            if "--vision-mode" not in mine:
+                args = _drop(args, "--vision-mode")
+            if isinstance(shard, str) and shard:
+                device = _vision_device_cfg(cfg)
+                args = [*args, "--vision", shard, *(["--vision-mode", device] if ("--vision-mode" not in mine and device in ("cpu", "gpu")) else [])]
+    if "--kv-resident" not in mine and cfg.get("kv_resident") is not None:
+        args = _drop(args, "--kv-resident")
+        try:
+            kr = int(cfg["kv_resident"])
+            if kr >= 0:
+                args = [*args, "--kv-resident", str(kr)]
+        except (TypeError, ValueError):
+            pass
+    if "--kv-grow" not in mine and "--no-kv-grow" not in mine and cfg.get("kv_grow") is not None:
+        args = [a for a in args if a not in ("--kv-grow", "--no-kv-grow")]
+        if cfg.get("kv_grow") is True:
+            args = [*args, "--kv-grow"]
+        elif cfg.get("kv_grow") is False:
+            args = [*args, "--no-kv-grow"]
     return args
 
 
@@ -432,6 +451,22 @@ def memory_args(args: list[str], cfg: dict, mine: list[str], *, environ=None, ex
                 second = nemochonk_family.vram_cap_gib(sec_gib, sec_reserve)
                 if second:
                     args = [*args, "--vram-gib1", f"{second:g}"]
+    if ("--kv-resident" not in args and "--kv-grow" not in args
+            and cfg.get("kv_resident") != 0 and not _amd_apu(cfg) and not cfg.get("unified")):
+        try:
+            ctx_val = int(_flag_value(args, "--ctx") or nemochonk_family.DEFAULT_CONTEXT)
+        except ValueError:
+            ctx_val = nemochonk_family.DEFAULT_CONTEXT
+        if ctx_val >= 131072:
+            cards = _gpu_indices(cfg)
+            lead_gib = _card_gib(cards[0], amd, hip_names=hip_names) if hip_names is not None else _card_gib(cards[0], amd)
+            if lead_gib:
+                from strata_control import nemochonk_fit
+                auto_kr = nemochonk_fit.auto_kv_resident_cells(lead_gib, ctx_val, unified=False,
+                                                               kv_grow=True if "--kv-grow" in args else None,
+                                                               backend=str(cfg.get("backend") or "cuda").lower())
+                if auto_kr is not None and auto_kr > 0:
+                    args = [*args, "--kv-resident", str(auto_kr)]
     return args
 
 
@@ -464,6 +499,8 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         if pw_val and pw_val.isdigit() and int(pw_val) > 0 and "--cpu-threads" not in args:
             args += ["--cpu-threads", pw_val]
     out = memory_args(_pack_keys(args, cfg, [str(a) for a in mine]), cfg, [str(a) for a in mine], exe=exe)
+    # #11095 / #11110: shape engines do not accept --prompt-cache-spread.
+    out = [a for a in out if a != "--prompt-cache-spread"]
     if announce:
         note = drafting_default_note(cfg, out, exe=exe)
         if note:

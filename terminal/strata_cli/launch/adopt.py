@@ -307,24 +307,25 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
         return cfg, []
     if family == "nemochonk":
         from strata_control import nemochonk_family, nemochonk_fit
+        resolved_model = nemochonk_family.resolve_build(model) or model
         shards = model_files(model_dir, family, family_def)
         if not shards:
-            cand = Path(model_dir) / nemochonk_family.build_file(model if model in nemochonk_family.BUILDS else nemochonk_family.DEFAULT_BUILD)
+            cand = Path(model_dir) / nemochonk_family.build_file(resolved_model if resolved_model in nemochonk_family.ALL_BUILDS else nemochonk_family.DEFAULT_BUILD)
             if cand.is_file():
                 shards = [cand]
         if not shards:
-            return None, [f"the NemoChonk-Nano-95B-A7B .strata file is not in {model_dir}"]
+            return None, [f"the NemoChonk-Nano-95B-A7B model file is not in {model_dir}"]
         native = shards[0]
-        if native.suffix.lower() == ".gguf":
-            return None, [nemochonk_family.GGUF_UNSUPPORTED_WORDS]
-        tag = (pack_name or (nemochonk_family.TAG + model)).lower()
+        if native.suffix.lower() == ".gguf" and not nemochonk_family.is_gsqrco_path(native):
+            return None, [nemochonk_family.gguf_unsupported_words(native)]
+        tag = (pack_name or (nemochonk_family.TAG + resolved_model)).lower()
         tokenizer = (nemochonk_family.tokenizer_dir_of(native) or nemochonk_family.tokenizer_dir_of(Path(data_dir) / "models" / nemochonk_family.FAMILY / "x")      # beside the pack, else Strata's own copy (setup fetches it there for a pack in the person's folder)
                      or (Path(data_dir) / "packs" / tag / "tokenizer"))
-        if native.suffix.lower() == ".strata" and not (tokenizer / "tokenizer.json").is_file():
+        if nemochonk_family.is_ncx_model_path(native) and not (tokenizer / "tokenizer.json").is_file():
             problems.append(f"the tokenizer {tokenizer} is missing")
         if problems:
             return None, problems
-        build = nemochonk_family.build_of_file(native) or (model if model in nemochonk_family.BUILDS else nemochonk_family.DEFAULT_BUILD)
+        build = nemochonk_family.build_of_file(native) or (resolved_model if resolved_model in nemochonk_family.ALL_BUILDS else nemochonk_family.DEFAULT_BUILD)
         dm = nemochonk_family.companion_of(native, nemochonk_family.DMTP5_FILE) or nemochonk_family.companion_of(Path(data_dir) / "models" / nemochonk_family.FAMILY / "x", nemochonk_family.DMTP5_FILE)
         vis = nemochonk_family.companion_of(native, nemochonk_family.VISION_FILE) or nemochonk_family.companion_of(Path(data_dir) / "models" / nemochonk_family.FAMILY / "x", nemochonk_family.VISION_FILE)
         gpus = [{"index": 0, "vram_gb": float(vram_gb or 0.0)}] if vram_gb else []
@@ -332,7 +333,7 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
         word = str(drafting or "").strip().lower()
         pl = nemochonk_fit.launch_plan(build, gpus, float(ram_gb or 64.0), backend="metal" if mac else "cuda", ctx=context, kv=kv if kv in nemochonk_family.KV_FORMATS else nemochonk_family.DEFAULT_KV, vision=vis is not None,
                                        dmtp5=("on" if word in ("on", "mtp") else "off" if (word == "off" or not mac) else None), dmtp5_path=dm, vision_path=vis)
-        serve_tok = nemochonk_family.serve_tokenizer_dir(tokenizer, data_dir=data_dir) if (native.suffix.lower() == ".strata" and tokenizer.name == nemochonk_family.TOKENIZER_DIR) else tokenizer
+        serve_tok = nemochonk_family.serve_tokenizer_dir(tokenizer, data_dir=data_dir) if (nemochonk_family.is_ncx_model_path(native) and tokenizer.name == nemochonk_family.TOKENIZER_DIR) else tokenizer
         cfg = {"exe": f"component:{nemochonk_family.COMPONENT}", "args": ["--model", str(native), *pl["args"]], "cwd": str(src), "tokenizer": str(serve_tok),
                "model_name": model_name, "arch": nemochonk_family.ARCH, "log": str(log), "lib_dirs": [], "port": 8080, "drafting": "off", "family": nemochonk_family.FAMILY}
         if mac:
@@ -563,9 +564,37 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
     mtp = Path(data_dir) / "mtp" / "rt"
     args = ["--pack", str(pack), "--native", str(shards[0])]
     if family != "unsloth" and not feed and (len(shards) > 1 or family == "gyro"):            # Gyro's one file holds the n-gram table too
-        # Swift's n-gram table is in shard 1 (with layers 0-12), as setup.py finds it by tensor name; the last shard made the
-        # engine stop with "per_layer_token_embd.weight is not in ...". The other two-file sets keep it in shard 2.
-        args += ["--ple-gguf", str(shards[0] if family == "swift" else shards[-1])]      # (Unsloth's 3-6 shards: the engine finds the n-gram table by its tensor name, as setup.py writes the config; it is shard 2, 3 or the last one by set)
+        # Resolve the PLE table by tensor name (per_layer_token_embd.weight), including a sibling PLE-only GGUF for -noPLE Gyro files (#11486),
+        # falling back to shard 1 for Swift or the last shard for other two-file sets when headers cannot be inspected.
+        ple = None
+        try:
+            tools = str(Path(src) / "tools")
+            if tools not in sys.path:
+                sys.path.insert(0, tools)
+            from gguf_reader import GGUFFile as _GGUFFile
+        except Exception:
+            _GGUFFile = None
+        if _GGUFFile is not None:
+            for s in shards:
+                try:
+                    if any(t.name == "per_layer_token_embd.weight" for t in _GGUFFile(s).tensors):
+                        ple = s
+                        break
+                except Exception:
+                    continue
+            if ple is None and family == "gyro":
+                for candidate in sorted(Path(shards[0]).parent.glob("*.gguf")):
+                    if candidate in shards:
+                        continue
+                    try:
+                        if any(t.name == "per_layer_token_embd.weight" for t in _GGUFFile(candidate).tensors):
+                            ple = candidate
+                            break
+                    except Exception:
+                        continue
+        if ple is None:
+            ple = shards[0] if family == "swift" else shards[-1]
+        args += ["--ple-gguf", str(ple)]      # (Unsloth's 3-6 shards: the engine finds the n-gram table by its tensor name, as setup.py writes the config; it is shard 2, 3 or the last one by set)
     if backend == "metal":
         # a Mac: the Metal defaults metal/setup_mac.py writes for a model that streams from the SSD (one token per step, no draft layer, the GGUF mapped in place)
         args += ["--expert-profile", str(profile), "--expert-cache", "64", "--prefill", "auto", "--spec", "2", "--suffix-draft", "0",

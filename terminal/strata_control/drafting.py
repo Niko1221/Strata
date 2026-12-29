@@ -39,6 +39,7 @@ import re
 import struct
 import sys
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -145,7 +146,7 @@ def sycl_arch_of_pci(driver: str, devid: str) -> str:
         return "intel_igpu"
     if driver == "xe" and 0xE200 <= n <= 0xE2FF:
         return "arc_b"
-    if driver == "i915" and 0x5690 <= n <= 0x56AF:
+    if driver == "i915" and (0x5690 <= n <= 0x56AF or n == 0x56BE):
         return "arc_a"
     if driver == "i915" and 0x56B0 <= n <= 0x56BF:
         return "arc_a_pro"
@@ -1493,47 +1494,63 @@ def merged_args(cfg: dict[str, Any]) -> list[str]:
     return args
 
 
-def slots_draft_nothing(args: list[Any], slots: int | float | None = 0) -> bool:
+def merged_env(cfg: dict[str, Any] | None) -> dict[str, str]:
+    """The process environment with the config's ``env`` map over it, as ``server.child_env`` builds it for the engine."""
+    env = dict(os.environ)
+    raw = cfg.get("env") if isinstance(cfg, dict) else None
+    if isinstance(raw, dict):
+        for k, v in raw.items():
+            env[str(k)] = str(v)
+    return env
+
+
+def _env_value(env: Mapping[str, Any] | None, name: str, default: str = "") -> str:
+    src = os.environ if env is None else env
+    val = src.get(name)
+    return default if val is None else str(val)
+
+
+def slots_draft_nothing(args: list[Any], slots: int | float | None = 0, env: Mapping[str, Any] | None = None) -> bool:
     """Do this start's request slots draft nothing? Yes for 2 or more requests at once with no ``--batch-mtp`` (and no ``STRATA_BATCH_MTP``, no ``--pipeline-windows``) in the arguments:
     the engine runs the slots with one token per request and step, and only a single request drafts. (Called for a start that runs the MTP layer: the slots' own DFlash2 drafts are
     ``slot_drafts_run``; with ``--batch-mtp`` the slots carry MTP drafts and the usual line stays.)"""
     items = [str(a) for a in args or []]
     if request_count(items, slots) < 2 or "--batch-mtp" in items or "--pipeline-windows" in items:
         return False
-    return os.environ.get("STRATA_BATCH_MTP", "0") in ("", "0")
+    return _env_value(env, "STRATA_BATCH_MTP", "0") in ("", "0")
 
 
-def batch_mtp_dropped(args: list[Any], slots: int | float | None = 0, stages: int = 1) -> bool:
+def batch_mtp_dropped(args: list[Any], slots: int | float | None = 0, stages: int = 1, env: Mapping[str, Any] | None = None) -> bool:
     """Will the engine run this start's request slots with NO drafts although ``--batch-mtp`` is in the arguments? Yes on a layer split (``stages``: the cards of the split) of
     2 or more requests when the slots are pipelined in groups: without a group count the engine pipelines by default (the most groups, at most one per stage, that divide the
     slots: batch_groups.hpp ``auto_groups``) and switches ``--batch-mtp`` off (``resolve``: ``mtp_dropped``); with a group count above 1 (or ``auto``) the pipelined groups
     carry no slot drafts either. Not when the groups would be 1 (``--batch-groups 1``, or the slots do not divide), with ``STRATA_BATCH_MTP_SERIAL`` or ``--adapt-async 1`` (the
     serial windows draft), or with ``STRATA_PIPED_MTP`` (the opt-in drafts in the pipelined groups: not claimed here). The single request still drafts (NONE_IN_SLOTS)."""
     items = [str(a) for a in args or []]
-    if "--batch-mtp" not in items and os.environ.get("STRATA_BATCH_MTP", "0") in ("", "0"):
+    if "--batch-mtp" not in items and _env_value(env, "STRATA_BATCH_MTP", "0") in ("", "0"):
         return False
     n = request_count(items, slots)
     if stages < 2 or n < 2 or "--pipeline-windows" in items:
         return False
-    if os.environ.get("STRATA_PIPED_MTP", "") not in ("", "0"):
+    if _env_value(env, "STRATA_PIPED_MTP") not in ("", "0"):
         return False
     given = _flag_value(items, "--batch-groups")
     if given is not None:
         return given.strip().lower() != "1"
     if max([d for d in range(2, min(stages, n) + 1) if n % d == 0] or [1]) < 2:
         return False
-    if os.environ.get("STRATA_BATCH_MTP_SERIAL", "0") not in ("", "0") or _flag_value(items, "--adapt-async") == "1":
+    if _env_value(env, "STRATA_BATCH_MTP_SERIAL", "0") not in ("", "0") or _flag_value(items, "--adapt-async") == "1":
         return False
     return True
 
 
-def slot_drafts_run(args: list[Any], slots: int | float | None = 0, split: bool = False) -> bool:
+def slot_drafts_run(args: list[Any], slots: int | float | None = 0, split: bool = False, env: Mapping[str, Any] | None = None) -> bool:
     """Does a DFlash2 start draft in its request slots too (``--draft dflash2 --batch N``, a drafter per slot)? Yes for 2 or more requests at once, unless ``STRATA_BATCH_DF2=0`` (the way back,
     as the engine reads it), a layer split (``split`` or ``--layer-split``: its slots draft only where they run as one group, not decided here) or ``--pipeline-windows``."""
     items = [str(a) for a in args or []]
     if split or request_count(items, slots) < 2 or "--layer-split" in items or "--pipeline-windows" in items:
         return False
-    return os.environ.get("STRATA_BATCH_DF2", "") != "0"
+    return _env_value(env, "STRATA_BATCH_DF2") != "0"
 
 
 def mtp_line(reason: str) -> str:
@@ -1764,7 +1781,7 @@ def request_count(args: list[Any], slots: int | float | None = 0) -> int:
 
 
 def slot_drafts_by_default(mode: Any, *, backend: str | None, archs: Any = None, vram_mib: float | None = None, args: list[Any] | None = None, slots: int | float | None = 0,
-                           split: bool = False, drafter_here: bool = True) -> bool:
+                           split: bool = False, drafter_here: bool = True, env: Mapping[str, Any] | None = None) -> bool:
     """Does Auto start the request slots with DFlash2 slot drafts (``--draft dflash2 --draft-model <pack> --batch N``, one drafter per slot, no MTP layer loaded) instead of the MTP
     and slots with no drafts? Yes when ALL of these hold, the class that was measured and nothing else: the choice is Auto; the start serves 2 requests at once (SLOT_DRAFT_REQUESTS);
     one CUDA card of the large-VRAM Blackwell class holding every expert (big_blackwell: sm_120, at least 48 GB, the first CONF_STEPS step; None for several cards and for the Spark's
@@ -1777,7 +1794,7 @@ def slot_drafts_by_default(mode: Any, *, backend: str | None, archs: Any = None,
     items = [str(a) for a in args or []]
     if any(a in items for a in ("--layer-split", "--batch-mtp", "--pipeline-windows")):
         return False
-    if os.environ.get("STRATA_BATCH_MTP", "0") not in ("", "0") or os.environ.get("STRATA_BATCH_DF2", "") == "0":
+    if _env_value(env, "STRATA_BATCH_MTP", "0") not in ("", "0") or _env_value(env, "STRATA_BATCH_DF2") == "0":
         return False
     if request_count(items, slots) not in SLOT_DRAFT_REQUESTS:
         return False
@@ -2221,6 +2238,34 @@ def intel_plain(backend: str | None, model_name: str | None) -> bool:
                 and INTEL_PLAIN_PACKS.match(str(model_name or "").strip().lower()))
 
 
+def qwen4_r9700_win_split_blocks_df2(backend: str | None, archs: Any, args: list[Any] | None = None, *,
+                                     split: bool = False, platform: str | None = None) -> bool:
+    """#10020: Dual-R9700 (gfx1201) under Windows with DFlash2 + --layer-split crashes on the first request,
+    while MTP works. Check --layer-split in args (or split=True), never card count (idle cards appear in archs)."""
+    plat = _host_platform() if platform is None else platform
+    if not str(plat or "").lower().startswith("win"):
+        return False
+    if str(backend or "").strip().lower() != "hip":
+        return False
+    items = [str(a) for a in (args or ())]
+    if not (split or "--layer-split" in items):
+        return False
+    cards = [archs] if isinstance(archs, str) else list(archs or ())
+    return any(str(a).strip().lower() == "gfx1201" for a in cards)
+
+
+def qwen4_sycl_auto_dflash2(backend: str | None, archs: Any = None, *, engine: str | os.PathLike[str] | None = None) -> bool:
+    """U1 (Intel Arc Battlemage): Auto enables DFlash2 for single-chat Qwen4 starts (-30% to -36% latency resident, +87% under spill, 100% lossless).
+    Explicit non-Battlemage Intel archs (Alchemist acm-*/arc_a, Skylake, Xe3) stay on MTP/plain."""
+    if str(backend or "").strip().lower() != "sycl":
+        return False
+    cards = [archs] if isinstance(archs, str) else list(archs or ())
+    low = [str(c).strip().lower() for c in cards if str(c).strip()]
+    if low and any(a.startswith(("acm-", "arc_a", "skl-", "xe3", "ptl")) for a in low):
+        return False
+    return bool(ENGINE_SERVES_DFLASH2 and qwen4_arch_ok(backend, archs) and engine_reads_qwen4_dflash2(engine))
+
+
 def choice_of(mode: Any, *, model_name: str | None = None, family: str | None = None, backend: str | None = None, archs: Any = None,
               args: list[Any] | None = None, vram_mib: float | None = None, canonical: bool | None = None,
               pack: str | Path | None = None, engine: str | os.PathLike[str] | None = None) -> str:
@@ -2236,8 +2281,12 @@ def choice_of(mode: Any, *, model_name: str | None = None, family: str | None = 
     if asked == "mtp":
         return "mtp"
     if pack is None and is_qwen4_model(model_name, family, args=args):
+        if asked == "auto" and qwen4_sycl_auto_dflash2(backend, archs, engine=engine):
+            return "dflash2"
         if asked != "dflash2":
             return "off" if asked == "auto" and qwen4_auto_plain(backend, model_name, vram_mib) else "mtp"
+        if qwen4_r9700_win_split_blocks_df2(backend, archs, args):
+            return "mtp"
         return "dflash2" if (ENGINE_SERVES_DFLASH2 and qwen4_arch_ok(backend, archs)
                              and engine_reads_qwen4_dflash2(engine)) else "mtp"
     if asked == "auto" and intel_plain(backend, model_name):
@@ -2277,11 +2326,16 @@ def decide(mode: Any, *, klass: str = "other", model_name: str | None = None, fa
         if asked in ("mtp", "dflash2") and qwen4_sycl_nofit(backend, model_name, vram_mib, asked):
             return Decision(asked, "off", QWEN4_SYCL_NOFIT)       # Intel Arc: the build does not fit the card with that drafter: plain + lookup, and the person is told
         if asked != "dflash2":
+            if asked == "auto" and qwen4_sycl_auto_dflash2(backend, archs, engine=engine) and not blocked and vocab_here and qwen4_pack_ready(data_dir, engine):
+                q4_pack = qwen4_pack_path(data_dir, engine, vram_mib=vram_mib, backend=backend, archs=archs)
+                return Decision(asked, "dflash2", flags=engine_flags(q4_pack, tap=tap or QWEN4_TAP, engine=engine))
             if asked == "auto" and qwen4_auto_plain(backend, model_name, vram_mib):
                 return Decision(asked, "off", qwen4_plain_note(backend, model_name, vram_mib))
             return Decision(asked, "mtp") if have_mtp else Decision(asked, "off", NONE_HERE)
         if not qwen4_arch_ok(backend, archs):
             return Decision(asked, "mtp", NOT_THIS_CARD) if have_mtp else Decision(asked, "off", NONE_HERE)
+        if qwen4_r9700_win_split_blocks_df2(backend, archs, args):
+            return Decision(asked, "mtp", NOT_HERE) if have_mtp else Decision(asked, "off", NONE_HERE)
         if not (ENGINE_SERVES_DFLASH2 and engine_reads_qwen4_dflash2(engine)):
             return Decision(asked, "mtp", NOT_SERVED) if have_mtp else Decision(asked, "off", NONE_HERE)
         reason = NOT_HERE if (blocked or not vocab_here) else NOT_DOWNLOADED if not qwen4_pack_ready(data_dir, engine) else ""
@@ -2541,6 +2595,9 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
         return Decision("dflash2", "dflash2")
     mine = cfg.get("user_args") or []
     q4_mode = q4_lite_draft_mode(cfg, family, slots=slots)
+    if q4_mode == "dflash2" and custom_pack(cfg) is not None and not _flag_value(mine, "--draft-model"):
+        # #10841: a previous launch can leave --draft-model in args; validate the config's own pack below, as on first start.
+        q4_mode = None
     if q4_mode is not None:
         from . import user_args
         args = user_args.merge(args, cfg.get("user_args"))
@@ -2574,9 +2631,10 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
                 cfg["args"] = strip_draft_flags(args)
                 reason = NOT_THIS_CARD if not arch_ok else NOT_SERVED if not engine_reads_qwen4_dflash2(engine) else NOT_HERE
                 return Decision("dflash2", "mtp", reason)
-        if backend not in ("cuda", "sycl") or form == FORM_NONE:   # the backends serve/qwen4_kind.py also allows: the SYCL engine runs the Qwen4 drafter
+        hip_ok = backend == "hip" and qwen4_hip_df2_window(archs) is not None
+        if (backend not in ("cuda", "sycl") and not hip_ok) or form == FORM_NONE:   # CUDA, SYCL, and supported Radeon classes (QWEN4_HIP_DF2_CLASSES)
             cfg["args"] = strip_draft_flags(args)
-            return Decision("dflash2", "mtp", NOT_THIS_CARD if backend not in ("cuda", "sycl") else NOT_SERVED)
+            return Decision("dflash2", "mtp", NOT_THIS_CARD if (backend not in ("cuda", "sycl") and not hip_ok) else NOT_SERVED)
         pack = _flag_value(args, "--draft-model")
         head = (cfg.get("env") or {}).get("STRATA_DF2_HEAD", os.getenv("STRATA_DF2_HEAD", ""))
         vocab = None
@@ -2600,23 +2658,37 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
         asked = normalize(cfg.get("drafting"))
         if asked == "off" or cfg.get("mtp") is False:            # no drafter for this model (its draft layer is off, or a feed model whose entry says drafter: none): say so, start none
             # "mtp": false: the server's own draft-layer step takes the layer out (and says so); "drafting": "off" alone: taken out here
-            cfg["args"] = strip_draft_flags(args) if cfg.get("mtp") is False else strip_mtp_flags(strip_draft_flags(args))
-            return Decision(asked, "off")
+            if cfg.get("mtp") is False:
+                cfg["args"] = strip_draft_flags(args)
+                note = '"mtp": false in the config; remove it to use DFlash2' if asked == "dflash2" else ""
+                return Decision(asked, "off", note)
+            no_draft = strip_draft_flags(args)
+            stripped = strip_mtp_flags(no_draft)
+            cfg["args"] = stripped
+            # #7970/#8009: name stripped MTP options when no Qwen4 draft-layer sidecar key is active to re-add them
+            note = ""
+            if len(stripped) != len(no_draft) and not cfg.get("qwen4_mtp"):
+                dropped = [tok for tok in no_draft if tok.startswith("--") and tok not in stripped]
+                if dropped:
+                    note = f'drafting is off; dropped {", ".join(dict.fromkeys(dropped))}'
+            return Decision(asked, "off", note)
         if asked in ("mtp", "dflash2") and is_qwen4_model(name, family, args=args, cfg=cfg) and qwen4_sycl_nofit(backend, name, vram_mib, asked):
             cfg["mtp"] = False                                    # Intel Arc: the build does not fit the card with the drafter the person named: plain + lookup, never a drafter that changes the answers
             cfg["args"] = strip_mtp_flags(strip_draft_flags(args))
             return Decision(asked, "off", QWEN4_SYCL_NOFIT)
-        if asked == "dflash2" and is_qwen4_model(name, family, args=args, cfg=cfg):
+        if (asked == "dflash2" or (asked == "auto" and qwen4_sycl_auto_dflash2(backend, archs, engine=engine))) and is_qwen4_model(name, family, args=args, cfg=cfg):
             data = Path(data_dir) if data_dir else (data_dir_of(args) or default_data_dir())
             form = engine_form(engine)
             vocab = vocab_path(args, data)
             if form == FORM_DIR and vocab is not None and vocab.name != VOCAB_NAME:
                 vocab = None
             clean_args = strip_draft_flags(args)
-            blocked_q4 = blocked_by(clean_args, split=split, slots=slots, named=True, backend=backend) or form == FORM_NONE
+            blocked_q4 = (blocked_by(clean_args, split=split, slots=slots, named=asked == "dflash2", backend=backend)
+                          or qwen4_r9700_win_split_blocks_df2(backend, archs, clean_args, split=split)
+                          or form == FORM_NONE)
             q4_mtp_here = True if cfg.get("qwen4_mtp") else mtp_ready(args)
             tap = custom_tap(cfg) or _flag_value(mine, "--draft-tap") or QWEN4_TAP
-            decision = decide("dflash2", model_name=name, family=family, data_dir=data, backend=backend, archs=archs,
+            decision = decide(asked, model_name=name, family=family, data_dir=data, backend=backend, archs=archs,
                               mtp_here=q4_mtp_here, blocked=blocked_q4, vocab_here=vocab is not None,
                               args=strip_mtp_flags(clean_args), vram_mib=vram_mib, tap=tap, engine=engine)
             if decision.drafter == "dflash2" and data is not None:
@@ -2630,17 +2702,23 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
                 conf_val = qwen4_conf_for(backend, archs, vram_mib, held)
                 win_val = qwen4_window_for(backend, archs, vram_mib, held)
                 flags[flags.index("--draft-conf") + 1] = kept_conf if kept_conf is not None else f"{conf_val:g}"
-                flags[flags.index("--spec") + 1] = str(win_val)
-                if _flag_value(mine, "--spec") is None:
+                kept_spec = _flag_value(mine, "--spec")
+                if kept_spec is None:
+                    flags[flags.index("--spec") + 1] = str(win_val)
                     base = _without_flag(base, "--spec")
-                else:
+                elif _flag_value(base, "--spec") == kept_spec:
                     i = flags.index("--spec")
                     del flags[i:i + 2]
+                else:
+                    # #11127: apply the user's --spec pin even when base has no --spec (or a stale one).
+                    base = _without_flag(base, "--spec")
+                    flags[flags.index("--spec") + 1] = kept_spec
                 cfg["args"] = base + flags
                 return decision
             cfg["args"] = clean_args
             if decision.drafter == "off":
                 cfg["mtp"] = False
+                cfg["args"] = strip_mtp_flags(clean_args)
             return decision
         if asked == "dflash2":
             cfg["args"] = strip_draft_flags(args)
@@ -2662,13 +2740,15 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
     if cfg.get("mtp") is False and normalize(mode) == "auto":
         mode = "off"                                          # "Draft layer (MTP)" turned off by the person, and no drafter chosen since: no drafter
     tap = custom_tap(cfg) or (_flag_value(mine, "--draft-tap") or None)     # which tensor of each target layer the pack reads (block-input for a Qwen4-style checkpoint)
+    env = merged_env(cfg)
     slot_drafts = slot_drafts_by_default(mode, backend=backend, archs=archs, vram_mib=vram_mib, args=args, slots=slots, split=split,
-                                         drafter_here=vocab is not None and form != FORM_NONE and (pack_ready(None, named_pack) if named_pack is not None else drafter_ready(data_dir, name, backend)))
+                                         drafter_here=vocab is not None and form != FORM_NONE and (pack_ready(None, named_pack) if named_pack is not None else drafter_ready(data_dir, name, backend)),
+                                         env=env)
     decision = decide(mode, model_name=name, family=family, data_dir=data_dir, backend=backend, archs=archs,
                       mtp_here=mtp_here, blocked=blocked_by(strip_draft_flags(args), split=split, slots=slots, named=normalize(mode) == "dflash2", backend=backend, slot_drafts=slot_drafts) or form == FORM_NONE,
                       vocab_here=vocab is not None, args=strip_mtp_flags(strip_draft_flags(args)), vram_mib=vram_mib,
-                      slots_none=slots_draft_nothing(args, slots), pack=named_pack, tap=tap,     # request slots with no --batch-mtp draft nothing: say that, not "DFlash2 isn't available in this mode" (MTP slot drafts keep that line)
-                      mtp_dropped=batch_mtp_dropped(args, slots, stages))                # --batch-mtp on a layer split with pipelined groups: the engine drops it, same line
+                      slots_none=slots_draft_nothing(args, slots, env=env), pack=named_pack, tap=tap,     # request slots with no --batch-mtp draft nothing: say that, not "DFlash2 isn't available in this mode" (MTP slot drafts keep that line)
+                      mtp_dropped=batch_mtp_dropped(args, slots, stages, env=env))                # --batch-mtp on a layer split with pipelined groups: the engine drops it, same line
     pack = None
     fallback_tuned = False                                    # the tuned pack stands in for a missing stock pack (#5810): the stock pack's conf, not the tuned pack's measured one
     if decision.drafter == "dflash2":
@@ -2683,8 +2763,14 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
         if named_pack is None and Path(pack) != tuned_path(data_dir, tuned_variant(backend, name)) and not pack_ready(data_dir):         # (only the tuned pack is here and this engine cannot read it: no drafter file for it)
             decision = Decision(decision.asked, "mtp", NOT_DOWNLOADED) if mtp_here is not False else Decision(decision.asked, "off", NONE_HERE)
     if decision.drafter == "off":
-        cfg["args"] = strip_mtp_flags(strip_draft_flags(args))
+        no_draft = strip_draft_flags(args)
+        stripped = strip_mtp_flags(no_draft)
+        cfg["args"] = stripped
         cfg["mtp"] = False
+        if not decision.note and normalize(cfg.get("drafting")) == "off" and len(stripped) != len(no_draft) and not cfg.get("qwen4_mtp"):
+            dropped = [tok for tok in no_draft if tok.startswith("--") and tok not in stripped]
+            if dropped:
+                decision = Decision(decision.asked, "off", f'drafting is off; dropped {", ".join(dict.fromkeys(dropped))}')
     elif decision.drafter == "mtp":
         cfg["args"] = strip_draft_flags(args)
         if cfg.get("drafting") is not None and normalize(cfg.get("drafting")) != "off" and cfg.get("mtp") is False:
@@ -2697,15 +2783,24 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
         kept_conf = _flag_value(mine, "--draft-conf")
         tuned_conf = tuned_conf_for(backend, name) if Path(pack) == tuned_path(data_dir, tuned_variant(backend, name)) and not fallback_tuned else None     # Metal: the conf the tuned pack was measured with; CUDA / HIP: None, the backend's own conf stays
         held = slots_of(base, vram_mib)
+        q4_custom = is_qwen4_model(name, family, args=args, cfg=cfg)
         tuned_here = Path(pack) == tuned_path(data_dir, tuned_variant(backend, name)) and not fallback_tuned
         card_conf = big_blackwell_conf_for(backend, name, archs, vram_mib, held) if tuned_here else None      # large-VRAM Blackwell, IQ3_S, tuned pack: the measured 0.55; Strix keeps 0.35 and only widens the window
-        flags[flags.index("--draft-conf") + 1] = kept_conf if kept_conf is not None else f"{tuned_conf if tuned_conf is not None else card_conf if card_conf is not None else conf_for(backend, held):g}"
-        flags[flags.index("--spec") + 1] = str(window_for(backend, archs, vram_mib, held))
-        if _flag_value(mine, "--spec") is None:
+        default_conf = qwen4_conf_for(backend, archs, vram_mib, held) if q4_custom else (tuned_conf if tuned_conf is not None else card_conf if card_conf is not None else conf_for(backend, held))
+        flags[flags.index("--draft-conf") + 1] = kept_conf if kept_conf is not None else f"{default_conf:g}"
+        kept_spec = _flag_value(mine, "--spec")
+        if kept_spec is None:
+            # #10841: Qwen4 custom packs use Qwen4 window caps (e.g., max 5 on RX 7000 / Strix Halo where 6+ diverges)
+            default_win = qwen4_window_for(backend, archs, vram_mib, held) if q4_custom else window_for(backend, archs, vram_mib, held)
+            flags[flags.index("--spec") + 1] = str(default_win)
             base = _without_flag(base, "--spec")              # the DFlash2 window; the person's own --spec stays
-        else:
+        elif _flag_value(base, "--spec") == kept_spec:
             i = flags.index("--spec")
             del flags[i:i + 2]
+        else:
+            # #11127: apply the user's --spec pin even when base has no --spec (or a stale one).
+            base = _without_flag(base, "--spec")
+            flags[flags.index("--spec") + 1] = kept_spec
         cfg["args"] = base + flags
     return decision
 
@@ -2785,7 +2880,7 @@ def take_note() -> str:
 
 def engine_info(args: list[Any], log_text: str = "", note: str = "") -> dict[str, str]:
     """The facts of one engine start for /metrics and the apps: ``drafting`` (mtp | dflash2 | dspark | off) and ``drafting_note`` (plain words, or ""): the one drafter this
-    start loads (``--draft dflash2`` without ``--mtp``, ``--draft dspark``, ``--mtp`` without ``--draft``), and why it is not the one asked for. The engine's own log wins over the choice."""
+    start loads (``--draft dflash2`` without ``--mtp``, Glimmer's ``--draft FILE.gguf``, ``--draft dspark``, ``--mtp`` without ``--draft``), and why it is not the one asked for. The engine's own log wins over the choice."""
     items = [str(a) for a in args]
     if ("--draft", "dfly") in zip(items, items[1:]):
         disabled = ("--draft-max", "0") in zip(items, items[1:])
@@ -2794,7 +2889,8 @@ def engine_info(args: list[Any], log_text: str = "", note: str = "") -> dict[str
     asked_dspark = any(items[i] == "--draft" and i + 1 < len(items) and items[i + 1] == "dspark" for i in range(len(items)))
     fell_back = fallback_note(log_text) if asked_dflash2 else ""
     drafter = "mtp" if "--mtp" in items else "off"
-    if asked_dflash2 and not fell_back:
+    glimmer_file = any(flag == "--draft" and value.lower().endswith(".gguf") for flag, value in zip(items, items[1:]))   # Glimmer names its DFlash-2 file here; a file it cannot load ends the start
+    if glimmer_file or (asked_dflash2 and not fell_back):
         drafter = "dflash2"
     elif asked_dspark and "Skipping DSpark drafter" not in str(log_text or ""):
         drafter = "dspark"

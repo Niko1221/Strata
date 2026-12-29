@@ -206,6 +206,13 @@ def check(folder: Path, *, run: bool = True, fixture: Path | None = None, notes:
             problems.append(f"notice: licenses/{lib_notices.INTEL_NOTICE} is missing from the SYCL package")
     if component.platform.startswith("macos") and not list(folder.glob("*.metal")):
         problems.append("a macOS package holds the *.metal kernel sources beside the program: none found")
+    if component.platform.startswith("windows") and component.backend == "hip":
+        # #11488: rocblas.dll/libhipblaslt.dll resolve ../.kpack from rocm/bin/; never flatten them into package root.
+        for flat in ("rocblas.dll", "libhipblaslt.dll"):
+            if (folder / flat).is_file():
+                problems.append(f"Windows HIP package must keep {flat} under rocm/bin/, not package root (#11488)")
+        if (folder / "rocm" / "bin" / "rocblas.dll").is_file() and not (folder / "rocm" / ".kpack").is_dir():
+            problems.append("Windows HIP package has rocm/bin/rocblas.dll without rocm/.kpack/ (#11488)")
     problems += build_id_problems(folder, component)
     if not run:
         problems += version_problems(folder, component, None, source_version())
@@ -213,6 +220,12 @@ def check(folder: Path, *, run: bool = True, fixture: Path | None = None, notes:
         env = dict(os.environ)
         if os.name != "nt":
             env["LD_LIBRARY_PATH"] = str(folder) + os.pathsep + env.get("LD_LIBRARY_PATH", "")
+        else:
+            lib_dirs = ec.package_lib_dirs(folder)
+            rocm_bin = folder / "rocm" / "bin"
+            if rocm_bin.is_dir() and str(rocm_bin) not in lib_dirs:
+                lib_dirs.append(str(rocm_bin))
+            env["PATH"] = os.pathsep.join(lib_dirs + ([env["PATH"]] if env.get("PATH") else []))
 
         def call(*argv, timeout=120):
             return subprocess.run([str(exe), *argv], capture_output=True, text=True, timeout=timeout, env=env, cwd=folder, errors="replace")

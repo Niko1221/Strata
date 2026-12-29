@@ -24,9 +24,10 @@
 struct Hy4FlashEngramRowArgs {
     uint dim;        // engram_head_dim (96)
     uint columns;    // engram_heads (16)
-    uint row_bytes;  // bytes of one table row in the file (96 for F8_E4M3)
+    uint row_bytes;  // bytes of one table row in the file (96 F8_E4M3, 192 BF16/F16, 54 IQ4_NL, 102 Q8_0, 384 F32)
     uint out_stride; // floats between tokens of the output (columns * dim)
     float eps;
+    uint row_type;   // GGUF type id (43 F8_E4M3, 30 BF16, 20 IQ4_NL, 8 Q8_0, 1 F16, 0 F32)
 };
 
 // E4M3, the OCP FN variant (tmp/tests/hy4_flash/pyref/dequant.py _fp8_e4m3_table, which is bitwise the reference's decoder).
@@ -37,6 +38,37 @@ static inline float hy4_flash_f8_e4m3(uchar b) {
     if (e == 0xF && m == 7) return NAN;
     if (e == 0) return s * (float(m) / 8.0f) * 0.015625f;            // 2^-6
     return s * (1.0f + float(m) / 8.0f) * exp2(float(int(e) - 7));
+}
+
+static inline float hy4_flash_engram_elem(device const uchar* src, uint d, uint row_type) {
+    if (row_type == 43u) {  // F8_E4M3 (96 B/row)
+        return hy4_flash_f8_e4m3(src[d]);
+    }
+    if (row_type == 30u) {  // BF16 (192 B/row)
+        const uint bits = uint(src[2u * d]) | (uint(src[2u * d + 1u]) << 8);
+        return as_type<float>(bits << 16);
+    }
+    if (row_type == 20u) {  // IQ4_NL (18 B/32 elems = 54 B/row)
+        const uint blk = d >> 5;
+        const uint j = d & 31u;
+        device const uchar* b = src + blk * 18u;
+        const float sc = float(as_type<half>(ushort(uint(b[0]) | (uint(b[1]) << 8))));
+        const uchar q = b[2u + (j & 15u)];
+        const uint nib = (j < 16u) ? (q & 15u) : (q >> 4);
+        return sc * float(HY4_IQ4NL_VALUES[nib]);
+    }
+    if (row_type == 8u) {   // Q8_0 (34 B/32 elems = 102 B/row)
+        const uint blk = d >> 5;
+        const uint j = d & 31u;
+        device const uchar* b = src + blk * 34u;
+        const float sc = float(as_type<half>(ushort(uint(b[0]) | (uint(b[1]) << 8))));
+        return sc * float(as_type<char>(b[2u + j]));
+    }
+    if (row_type == 1u) {   // F16 (192 B/row)
+        return float(as_type<half>(ushort(uint(src[2u * d]) | (uint(src[2u * d + 1u]) << 8))));
+    }
+    // F32 (384 B/row)
+    return *(device const float*)(src + 4u * d);
 }
 
 // grid (columns * n_tok), threads HY4_FLASH_TG.  `rows` is token major: row (t, c) at (t * columns + c) * row_bytes.
@@ -51,7 +83,7 @@ kernel void hy4_flash_engram_rows(device const uchar* rows [[buffer(0)]], device
     device const uchar* src = rows + (ulong)r * a.row_bytes;
     float ss = 0.0f;
     for (uint d = tid; d < a.dim; d += HY4_FLASH_TG) {
-        const float v = hy4_flash_f8_e4m3(src[d]);
+        const float v = hy4_flash_engram_elem(src, d, a.row_type);
         ss += v * v;
     }
     const float scale = precise::rsqrt(hy4_flash_tg_sum(ss, part, sg, lane) / float(a.dim) + a.eps);
@@ -59,7 +91,7 @@ kernel void hy4_flash_engram_rows(device const uchar* rows [[buffer(0)]], device
     device float* o = y + (ulong)t * a.out_stride + (ulong)c * a.dim;
     device const float* w = wnorm + (ulong)c * a.dim;
     for (uint d = tid; d < a.dim; d += HY4_FLASH_TG)
-        o[d] = hy4_flash_f8_e4m3(src[d]) * scale * w[d] * keep;
+        o[d] = hy4_flash_engram_elem(src, d, a.row_type) * scale * w[d] * keep;
 }
 
 struct Hy4FlashEngramArgs {

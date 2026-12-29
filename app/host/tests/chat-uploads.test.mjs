@@ -25,6 +25,10 @@ test('pictures and files arrive as multipart, a data address or raw bytes; pictu
     assert.equal(out[0].kind, 'image'); assert.match(out[0].url, /^\/api\/chat\/upload\/[0-9a-f-]{36}$/);
     assert.equal(out[1].kind, 'file'); assert.ok(existsSync(join(proj, '.strata', 'attachments', 'notes.md'))); assert.deepEqual(att.list('c1'), [out[1].path]);
     assert.equal(readFileSync(out[1].path, 'utf8'), '# hi\r\nthere', 'the bytes are kept exactly');
+    const staged = up.accept('c1', { stage: true, name: 'draft.pdf', body: Buffer.from('%PDF-1.4'), contentType: 'application/pdf' });
+    assert.equal(staged[0].staged, true);
+    assert.ok(existsSync(staged[0].path));
+    assert.deepEqual(att.take('c1'), [out[1].path], 'staging a PDF does not queue it for an unrelated turn');
     const j = up.accept('c1', { body: Buffer.from(JSON.stringify({ name: 'p.png', dataUrl: 'data:image/png;base64,' + PNG.toString('base64') })), contentType: 'application/json' });
     assert.equal(j[0].kind, 'image');
     const raw = up.accept('c1', { body: PNG, contentType: 'image/png', name: 'x.png' });

@@ -46,7 +46,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Callable, Iterable
+from typing import Any, Callable, Iterable
 
 FIRST_CONNECT_S = 12.0      # first try: measured, one github.com request in 25 hung while the next answered in 0.5 s
 RETRY_CONNECT_S = 30.0      # the one retry
@@ -103,6 +103,46 @@ def host_of(url: str) -> str:
         return (urllib.parse.urlsplit(url).hostname or "").lower() or url
     except ValueError:
         return url
+
+
+_HTML_EXTS = (".html", ".htm", ".xhtml")
+_HTML_SNIFF = (b"<!doctype html", b"<html", b"<head", b"<!doctype")
+
+
+def is_html_challenge(headers, first_bytes: bytes = b"", url: str = "") -> bool:
+    """True when an HTTP response for a non-HTML file is actually an HTML error/challenge/captive-portal page
+    (e.g. a proxy block page, CDN login interstitial, or mirror 200 HTML page)."""
+    path = urllib.parse.urlsplit(url).path.lower() if url else ""
+    if path.endswith(_HTML_EXTS):
+        return False
+    ct = ""
+    if headers is not None:
+        try:
+            ct = str(headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        except Exception:                                        # noqa: BLE001
+            ct = ""
+    if ct in ("text/html", "application/xhtml+xml"):
+        return True
+    if first_bytes:
+        head = first_bytes.lstrip(b"\xef\xbb\xbf \t\r\n")[:64].lower()
+        if any(head.startswith(prefix) for prefix in _HTML_SNIFF):
+            return True
+    return False
+
+
+def redirect_to_failed_host(newurl: str, oldurl: str, memory: "HostMemory | None" = None) -> bool:
+    """True when `newurl` redirects onto a DIFFERENT host that already failed recently in `memory`
+    (prevents mirrors from silently redirecting back to a blocked/unreachable primary host)."""
+    try:
+        old_netloc = (urllib.parse.urlsplit(str(oldurl)).netloc or "").lower()
+        new_netloc = (urllib.parse.urlsplit(str(newurl)).netloc or "").lower()
+    except ValueError:
+        return False
+    if not new_netloc or new_netloc == old_netloc:
+        return False
+    mem = HOSTS if memory is None else memory
+    new_host = host_of(newurl)
+    return mem.failed_recently(new_netloc) or (bool(new_host) and mem.failed_recently(new_host))
 
 
 # ------------------------------------------------------------------------------------------------ what went wrong
@@ -398,15 +438,194 @@ class BoundedHTTPSConnection(_Bounded, http.client.HTTPSConnection):
         self._bounded_init()
 
 
+# -------------------------------------------------------------------------------- connection reuse
+# urllib's HTTPHandler.do_open hard-codes ``Connection: close`` and closes the socket after every
+# response, so a parallel download pays a full TCP+TLS handshake per range request. On a high-RTT
+# link (proxy / VPN) that handshake dominated the transfer: with 16 threads over a 152 ms-RTT link
+# a 637 MB download ran at ~1.1 MB/s, while keeping the connection alive lifted it to ~9.2 MB/s
+# (curl reaches ~10.8). On a low-RTT link the handshake is cheap, so reuse is inert there -- this
+# is a latency-adaptive optimisation, not a bug fix. The mixin keeps one HTTP/1.1 connection per
+# thread per host and hands it back to the pool when a response is fully read, closing it only when
+# a request was aborted mid-body or the socket went stale. netpolicy's deadline/stall model is
+# preserved: new connections still get the connect deadline from ``timeout`` (BoundedHTTPSConnection
+# .connect), and every response still switches the read timeout to ``stall`` (getresponse).
+
+_reuse_local = threading.local()
+
+
+def _reuse_pool() -> dict:
+    pool = getattr(_reuse_local, "conns", None)
+    if pool is None:
+        pool = _reuse_local.conns = {}
+    return pool
+
+
+class _ReuseResponse:
+    """Wraps the HTTPResponse so that closing it releases the connection to the pool (keep-alive)
+    instead of tearing the socket down. A response that was not read to the end (an aborted run)
+    closes the connection instead, because leftover bytes would corrupt the next request on it."""
+
+    def __init__(self, resp, conn, pool_key, pool):
+        self._resp = resp
+        self._conn = conn
+        self._key = pool_key
+        self._pool = pool
+        self._released = False
+
+    def read(self, amt=None):
+        return self._resp.read() if amt is None else self._resp.read(amt)
+
+    def read1(self, amt=-1):
+        return self._resp.read1(amt)
+
+    def geturl(self):
+        return self._resp.url
+
+    def __getattr__(self, name):
+        return getattr(self._resp, name)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+    def close(self):
+        if self._released:
+            return
+        self._released = True
+        # Only reuse the connection when the response body is already completely read (or is a
+        # small HTTP error body). Never drain an unfinished/aborted download stream (e.g. a
+        # crawling worker dropped by transfer.py's end-game watchdog), or close() would block
+        # waiting for the slow server instead of tearing down the socket immediately.
+        finished = False
+        try:
+            isclosed = getattr(self._resp, "isclosed", None)
+            if isclosed is None:
+                self._resp.read()
+                finished = True
+            else:
+                finished = bool(isclosed()) or (
+                    not getattr(self._resp, "chunked", False) and getattr(self._resp, "length", None) == 0
+                )
+                if not finished and getattr(self._resp, "status", 200) >= 400:
+                    rem = getattr(self._resp, "length", None)
+                    if isinstance(rem, int) and 0 <= rem <= 65536:
+                        self._resp.read()
+                        finished = True
+                elif finished and not isclosed():
+                    self._resp.read()
+        except Exception:
+            finished = False
+        if finished and getattr(self._conn, "sock", None) is not None and not getattr(self._resp, "will_close", False):
+            self._pool[self._key] = self._conn
+        else:
+            self._pool.pop(self._key, None)
+            try:
+                self._resp.close()
+            except Exception:
+                pass
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+
+
+def _tunnel_target(tunnel_host: str, default_port: int) -> tuple[str, int]:
+    """Normalize a urllib ``_tunnel_host`` (``host``, ``host:port``, or ``[ipv6]:port``) to ``(host, port)``."""
+    raw = str(tunnel_host).strip()
+    if raw.startswith("["):
+        end = raw.find("]")
+        if end != -1:
+            host = raw[1:end].lower()
+            rest = raw[end + 1:]
+            if rest.startswith(":") and rest[1:].isdigit():
+                return (host, int(rest[1:]))
+            return (host, default_port)
+    elif raw.count(":") == 1:
+        host, port_s = raw.rsplit(":", 1)
+        if port_s.isdigit():
+            return (host.lower(), int(port_s))
+    return (raw.lower(), default_port)
+
+
+class _ReuseMixin:
+    """do_open that reuses a per-thread connection keyed by proxy/host and CONNECT tunnel target
+    rather than opening one per request and closing it after the response (urllib's default)."""
+
+    def do_open(self, http_class, req, **http_conn_args) -> Any:
+        host = req.host
+        if not host:
+            raise urllib.error.URLError("no host given")
+        pool = _reuse_pool()
+        headers = dict(req.unredirected_hdrs)
+        headers.update(req.headers)
+        headers = {name.title(): val for name, val in headers.items()}
+        tunnel = None
+        scheme = "https" if issubclass(http_class, http.client.HTTPSConnection) else "http"
+        proxy_auth_val = None
+        if req._tunnel_host:
+            tunnel = (req._tunnel_host, {})
+            proxy_auth = "Proxy-Authorization"
+            if proxy_auth in headers:
+                proxy_auth_val = headers[proxy_auth]
+                tunnel[1][proxy_auth] = proxy_auth_val
+                del headers[proxy_auth]
+        if tunnel is not None:
+            default_port = 443 if scheme == "https" else 80
+            thost, tport = _tunnel_target(tunnel[0], default_port)
+            # Key by (scheme, proxy_addr, target_host, target_port, proxy_auth) so distinct HTTPS hosts
+            # behind one HTTP CONNECT proxy never share a tunnel socket (#11494, #11510, #11589, #11626).
+            pool_key = (scheme, host.lower(), thost, tport, proxy_auth_val)
+        else:
+            pool_key = (scheme, host.lower(), None, None, None)
+
+        conn = pool.get(pool_key)
+        if conn is None:
+            conn = http_class(host, timeout=req.timeout, **http_conn_args)
+            conn.set_debuglevel(self._debuglevel)
+            pool[pool_key] = conn
+        else:
+            conn.timeout = req.timeout
+            if conn.sock is not None:                       # bound send + header wait like a connect phase
+                try:
+                    conn.sock.settimeout(req.timeout if req.timeout else None)
+                except Exception:
+                    pass
+        # set_tunnel only on a connection whose socket is not yet established: a reused,
+        # already-connected socket already carries its tunnel, and HTTPSConnection.set_tunnel
+        # raises RuntimeError("Can't set up tunnel for established connection") on one.
+        if tunnel is not None and conn.sock is None:
+            conn.set_tunnel(tunnel[0], headers=tunnel[1])
+        try:
+            conn.request(req.get_method(), req.selector, req.data, headers,
+                         encode_chunked=req.has_header("Transfer-encoding"))
+            resp = conn.getresponse()
+        except (OSError, http.client.HTTPException) as exc:
+            # A reused socket may have gone stale (the server closed it). Drop it so the next attempt
+            # opens a fresh connection, and let netpolicy's own retry (its urlopen) drive the retry:
+            # an extra retry here would double-count against netpolicy's connection budget.
+            pool.pop(pool_key, None)
+            try:
+                conn.close()
+            except Exception:
+                pass
+            raise urllib.error.URLError(exc) from exc
+        resp.url = req.get_full_url()
+        resp.msg = resp.reason
+        return _ReuseResponse(resp, conn, pool_key, pool)
+
+
 def _handlers(stall: float):
     http_cls = type("StallHTTPConnection", (BoundedHTTPConnection,), {"stall": stall})
     https_cls = type("StallHTTPSConnection", (BoundedHTTPSConnection,), {"stall": stall})
 
-    class Http(urllib.request.HTTPHandler):
+    class Http(_ReuseMixin, urllib.request.HTTPHandler):
         def http_open(self, req):
             return self.do_open(http_cls, req)
 
-    class Https(urllib.request.HTTPSHandler):
+    class Https(_ReuseMixin, urllib.request.HTTPSHandler):
         def https_open(self, req):
             kw = {"context": self._context}
             if sys.version_info < (3, 12) and hasattr(self, "_check_hostname"):
@@ -415,10 +634,25 @@ def _handlers(stall: float):
     return Http, Https
 
 
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Reject redirects onto a different host that is already known-unreachable in HOSTS."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if redirect_to_failed_host(newurl, req.full_url):
+            raise urllib.error.URLError(TimeoutError(f"redirected to unreachable host {host_of(newurl)}"))
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def build_opener(*handlers, stall: float | None = None) -> urllib.request.OpenerDirector:
     """urllib.request.build_opener with the bounded connection classes. `timeout` given to .open() is the connection-phase limit."""
     http_h, https_h = _handlers(STALL_S if stall is None else stall)
-    return urllib.request.build_opener(http_h, https_h, *handlers)
+    has_redirect = any(
+        isinstance(h, urllib.request.HTTPRedirectHandler)
+        or (isinstance(h, type) and issubclass(h, urllib.request.HTTPRedirectHandler))
+        for h in handlers
+    )
+    extra = handlers if has_redirect else (_SafeRedirectHandler, *handlers)
+    return urllib.request.build_opener(http_h, https_h, *extra)
 
 
 _OPENER: urllib.request.OpenerDirector | None = None

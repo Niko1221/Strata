@@ -186,6 +186,10 @@ endif()
 add_library(strata_dsv41_sycl STATIC
   "${CMAKE_CURRENT_SOURCE_DIR}/ds4_sycl_rt.dp.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/ds4_sycl_xmx.dp.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/ds4_sycl_q10_esimd.dp.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/ds4_sycl_w2_esimd.dp.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/ds4_sycl_w3_esimd.dp.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/xe2_w3/xe2_replay.dp.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/ds4_sycl_kernels.dp.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/ds4_sycl_engine.dp.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/ds4_sycl_gguf.dp.cpp"
@@ -260,4 +264,13 @@ if(STRATA_BUILD_TESTS AND EXISTS "${_ds4_engine_root}/tests/dsv41/ds4_sycl_test.
   target_link_options(ds4_sycl_test PRIVATE ${_ds4_sycl_link})
   set_target_properties(ds4_sycl_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
   add_test(NAME ds4_sycl_test COMMAND ds4_sycl_test)
+endif()
+
+if(STRATA_BUILD_TESTS AND EXISTS "${_ds4_engine_root}/tests/dsv41/ds4_sycl_w3_test.dp.cpp")
+  add_executable(ds4_sycl_w3_test "${_ds4_engine_root}/tests/dsv41/ds4_sycl_w3_test.dp.cpp")
+  target_link_libraries(ds4_sycl_w3_test PRIVATE strata_dsv41_sycl strata_dsv41_sycl_host)
+  target_compile_options(ds4_sycl_w3_test PRIVATE ${_ds4_sycl_compile} ${_ds4_sycl_fp} -Wno-deprecated-declarations)
+  target_link_options(ds4_sycl_w3_test PRIVATE ${_ds4_sycl_link})
+  set_target_properties(ds4_sycl_w3_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+  add_test(NAME ds4_sycl_w3_test COMMAND ds4_sycl_w3_test)
 endif()

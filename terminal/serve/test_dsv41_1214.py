@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import json
 import sys
 import tempfile
 import unittest
@@ -118,6 +119,32 @@ class Official1214TemplateAndDsml(unittest.TestCase):
         self.assertEqual(calls[1].name, "get_time")
         self.assertEqual(calls[1].arguments, {"tz": "CET"})
 
+    def test_dsml_string_flag_is_local_to_each_call(self):
+        props = {"id": {"type": ["string", "integer"]}}
+        tools = [{"name": "lookup", "parameters": {"type": "object", "properties": props}}]
+        # The same tool accepts both a string key and a row number. A chunk can span both calls.
+        for values in (["123", 123], [123, "123"]):
+            calls = [{"function": {"name": "lookup", "arguments": {"id": value}}} for value in values]
+            rendered = self.tpl.render([{"role": "user", "content": "Look up both"},
+                                        {"role": "assistant", "content": "", "tool_calls": calls}])
+            end = "</｜DSML｜ calls>"
+            text = rendered[rendered.index("<｜DSML｜ calls>"):rendered.index(end) + len(end)]
+            expected = [{"id": value} for value in values]
+            for chunk in (1, 7, len(text)):
+                for stream in (False, True):
+                    with self.subTest(values=values, chunk=chunk, stream=stream):
+                        parser = dsml.DsmlOutputParser(thinking=False, tools=tools, stream_tools=stream, recover=True)
+                        events = []
+                        for i in range(0, len(text), chunk):
+                            events.extend(parser.feed(text[i:i + chunk]))
+                        events.extend(parser.finish("stop"))
+                        parsed = [e.call for e in events if e.kind == "tool_call"]
+                        self.assertEqual([call.arguments for call in parsed], expected)
+                        if stream:
+                            for call in parsed:
+                                args = "".join(e.text for e in events if e.kind == "tool_args" and e.call.id == call.id)
+                                self.assertEqual(json.loads(args), call.arguments)
+
 
 class Dsv41SamplingKindAndVision(unittest.TestCase):
     def test_official_sampling_defaults(self):
@@ -164,6 +191,32 @@ class Dsv41SamplingKindAndVision(unittest.TestCase):
             self.assertNotIn("--mmproj", off_argv)
             self.assertIn("--vision", off_argv)
             self.assertIsNone(ds_pictures.DsPictures.from_config({**cfg, "ui_vision_enabled": False, "args": off_argv}))
+
+    def test_dsv41_shared_settings_accepts_max_xhigh_and_integer_effort(self):
+        """#93 P1-3: DeepSeek-V4.1 official reasoning_effort='max' (plus xhigh->max and int 1..100) never fails startup or POST /settings."""
+        from serve.server_parts.http_api import clean_shared_defaults, load_shared_settings
+        from serve import server as S
+
+        self.assertEqual(clean_shared_defaults({"reasoning_effort": "max"}, dsv41=True), {"reasoning_effort": "max"})
+        self.assertEqual(clean_shared_defaults({"reasoning_effort": "xhigh"}, dsv41=True), {"reasoning_effort": "max"})
+        self.assertEqual(clean_shared_defaults({"reasoning_effort": 50}, dsv41=True), {"reasoning_effort": 50})
+        self.assertEqual(clean_shared_defaults({"reasoning_effort": "off"}, dsv41=True), {"reasoning_effort": "none"})
+        with self.assertRaises(ValueError):
+            clean_shared_defaults({"reasoning_effort": 0}, dsv41=True)
+        with self.assertRaises(ValueError):
+            clean_shared_defaults({"reasoning_effort": 101}, dsv41=True)
+        with tempfile.TemporaryDirectory() as d:
+            sp = Path(d) / "dsv41.shared-settings.json"
+            sp.write_text(json.dumps({"reasoning_effort": "max", "temperature": 1.0}), encoding="utf-8")
+            self.assertEqual(load_shared_settings(sp, dsv41=True), {"reasoning_effort": "max", "temperature": 1.0})
+
+        svc = S.Service.__new__(S.Service)
+        svc.hy4 = False
+        svc.dsv41 = True
+        svc.family = "deepseek41"
+        svc.shared_path = None
+        self.assertEqual(svc.set_shared({"reasoning_effort": "max"}), {"reasoning_effort": "max"})
+        self.assertEqual(svc.set_shared({"reasoning_effort": 75}), {"reasoning_effort": 75})
 
 
 if __name__ == "__main__":

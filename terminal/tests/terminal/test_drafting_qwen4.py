@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import tempfile
@@ -569,6 +570,54 @@ class Qwen4MetalDflash2Tests(unittest.TestCase):
             # Master "mtp": False still disables all drafting
             self.assertNotIn("--draft", argv_g_off)
 
+            # #8954: honest start log when "mtp": False blocks DFlash2
+            with (
+                mock.patch.object(drafting, "hardware_for", return_value=("cuda", ["sm_120"])),
+                mock.patch.object(qwen4_family, "card_vram_gib", return_value=24.0),
+                mock.patch.object(server, "drafting_vram_mib", return_value=24576.0),
+                mock.patch("sys.stdout", new_callable=io.StringIO) as log,
+            ):
+                server.engine_args({**cfg_gguf, "mtp": False}, str(gguf_exe), announce=True)
+            self.assertIn('"mtp": false in the config', log.getvalue())
+
+
+class Qwen4Dflash2LogTests(unittest.TestCase):
+    def test_start_reports_the_selected_window(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(drafting, "hardware_for", return_value=("cuda", ["sm_120"])),
+            mock.patch.object(server, "drafting_vram_mib", return_value=16384.0),
+            mock.patch.object(qwen4_family, "card_vram_gib", return_value=16.0),
+        ):
+            root = Path(tmp)
+            exe = _write_fake_gguf_exe(root)
+            _seed_qwen4_selq4_pack(root)
+            name = "qwen4-35b-a3b-ud-q4_k_xl"
+            pack = root / "packs" / name
+            pack.mkdir(parents=True)
+            trunk = root / "model.gguf"
+            trunk.write_bytes(b"stub")
+            args = ["--native", str(trunk), "--pack", str(pack), "--spec", "2"]
+            for user_args, expected in [([], "6"), (["--spec", "4"], "4")]:
+                with self.subTest(user_args=user_args), mock.patch("sys.stdout", new_callable=io.StringIO) as log:
+                    cfg = {"exe": str(exe), "arch": qwen4_family.ARCH, "model_name": name, "drafting": "dflash2",
+                           "args": args.copy(), "args_written": args.copy(), "qwen4_mtp_spec": 3, "user_args": user_args}
+                    quiet = server.engine_args(cfg, str(exe), announce=False)
+                    self.assertEqual(log.getvalue(), "")
+                    argv = server.engine_args(cfg, str(exe), announce=True)
+                    self.assertEqual(argv, quiet)
+                    self.assertEqual(drafting._flag_value(argv, "--draft"), "dflash2")
+                    self.assertEqual(drafting._flag_value(argv, "--spec"), expected)
+                    self.assertRegex(log.getvalue(), rf"drafting: DFlash2 alone .*--spec {expected}\b")
+
+    def test_drafting_off_reports_dropped_mtp_options(self) -> None:
+        cfg = {"model_name": "qwen3.8-flash-next-iq3_s", "drafting": "off",
+               "args": ["--native", "x.gguf", "--spec-min-p", "0.2", "--mtp-q4", "head"]}
+        decision = drafting.apply(cfg, backend="cuda", archs=["sm_120"])
+        self.assertEqual(decision.drafter, "off")
+        self.assertIn("--spec-min-p", decision.note)
+        self.assertIn("--mtp-q4", decision.note)
+
 
 class Qwen4Dflash2ApplyBackendTests(unittest.TestCase):
     def test_apply_keeps_dflash2_on_sycl_like_cuda(self) -> None:
@@ -578,7 +627,8 @@ class Qwen4Dflash2ApplyBackendTests(unittest.TestCase):
             data_dir = root / "data"
             pack = _seed_qwen4_selq4_pack(data_dir)
             exe = _write_fake_gguf_exe(root, with_qwen4_df2=True)
-            for backend, archs, drafter in (("cuda", ["sm_120"], "dflash2"), ("sycl", ["8086"], "dflash2"), ("hip", ["gfx1151"], "mtp")):
+            for backend, archs, drafter in (("cuda", ["sm_120"], "dflash2"), ("sycl", ["8086"], "dflash2"),
+                                            ("hip", ["gfx1151"], "dflash2"), ("hip", ["gfx906"], "mtp")):
                 cfg = {"exe": str(exe), "model_name": "qwen4-35b-a3b-sycl-iq3xxs", "drafting": "dflash2",
                        "args": ["--native", "x.gguf", "--draft", "dflash2", "--draft-model", str(pack), "--draft-tap", "block-input"]}
                 d = drafting.apply(cfg, data_dir=data_dir, backend=backend, archs=archs, engine=exe)

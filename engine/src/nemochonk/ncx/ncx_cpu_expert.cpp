@@ -26,14 +26,21 @@
 #endif
 
 namespace ncx {
-// sp-itl: bounded spin -> yield -> short sleeps. The pool's waits (phase-1 -> phase-2 of a unit, the caller waiting for the last item) used to spin on
+// sp-itl: bounded spin -> yield -> short sleeps (POSIX). The pool's waits (phase-1 -> phase-2 of a unit, the caller waiting for the last item) used to spin on
 // _mm_pause forever: when other processes use the cores the thread that owns the awaited item can be descheduled while 15 spinners burn the cores
 // (near-livelock seen on boxia). Uncontended waits last a few microseconds and never leave the first stage.
+// On Windows (#11072), sleep_for(30 us) rounds up to the ~10-15.6 ms system clock tick and stalls CPU-expert decode nearly 2x: spin briefly, then yield without
+// entering the OS timer sleep so ready workers run immediately without multi-millisecond stalls.
 static inline void wait_backoff(unsigned& n) {
     ++n;
+#if defined(_WIN32)
+    if (n < 4096) NCX_CPU_PAUSE();
+    else std::this_thread::yield();
+#else
     if (n < 256) NCX_CPU_PAUSE();
     else if (n < 1024) std::this_thread::yield();
     else std::this_thread::sleep_for(std::chrono::microseconds(30));
+#endif
 }
 }  // namespace ncx
 

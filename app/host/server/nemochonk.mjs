@@ -1,3 +1,4 @@
+import { engineCards, sharesMemory } from './model-devices.mjs';
 /**
  * Mistral 5 NemoChonk-Nano-95B-A7B (95.2B total, 6.7B active; Strata's own Ultra and Compact `.strata` packs) runs on its own engine program, strata-nemochonk (component
  * "strata-nemochonk", shape `nemochonk`), with the engine arch `nemochonk`. It is the fifth native `.strata` family (native-strata.mjs asks for all five at once). The names
@@ -12,21 +13,41 @@
  */
 export const NEMOCHONK_ARCH = 'nemochonk';
 export const NEMOCHONK_FAMILY = 'nemochonk';
-/** The two builds (nemochonk_family.BUILDS). */
-export const NEMOCHONK_MODELS = ['Ultra', 'Compact'];
-/** GSQ-RCO GGUF builds (unified ncx runtime; mirrors terminal/strata_control/nemochonk_family.py GSQRCO_*). */
-export const NEMOCHONK_GSQRCO_MODELS = Object.freeze(['GSQ-2.75', 'GSQ-3.0', 'GSQ-3.25']);
-export const NEMOCHONK_ALL_MODELS = Object.freeze([...NEMOCHONK_MODELS, ...NEMOCHONK_GSQRCO_MODELS]);
-export const NEMOCHONK_GSQRCO_RELEASED = false;
+/** The official builds (nemochonk_family.OFFICIAL_BUILDS) and Kujirachan CHiPS-Abliterated .strata packs (nemochonk_family.CHIPS_BUILDS). */
+export const NEMOCHONK_OFFICIAL_MODELS = Object.freeze(['Ultra', 'Compact']);
+export const NEMOCHONK_CHIPS_MODELS = Object.freeze(['CHiPS-Ultra', 'CHiPS-Compact']);
+export const NEMOCHONK_MODELS = ['Ultra', 'Compact', 'CHiPS-Ultra', 'CHiPS-Compact'];
+export const NEMOCHONK_CHIPS_FILES = Object.freeze({
+  'CHiPS-Ultra': 'NemoChonk-Nano-95B-A7B-CHiPS-Abliterated-Ultra.strata',
+  'CHiPS-Compact': 'NemoChonk-Nano-95B-A7B-CHiPS-Abliterated-Compact.strata',
+});
+export const NEMOCHONK_CHIPS_SIZES = Object.freeze({
+  'CHiPS-Ultra': 50_699_124_736,
+  'CHiPS-Compact': 38_153_666_560,
+});
+/** Official ISTA-DASLab GSQ-RCO GGUF builds (unified ncx runtime; mirrors terminal/strata_control/nemochonk_family.py GSQRCO_*). */
+export const NEMOCHONK_GSQRCO_MODELS = Object.freeze([
+  'GSQ-RCO-IQ3_S',
+  'GSQ-RCO-IQ3_XXS',
+  'GSQ-RCO-IQ2_S',
+  'GSQ-RCO-IQ2_XS',
+  'GSQ-RCO-IQ2_XXS',
+]);
+export const NEMOCHONK_ALL_MODELS = Object.freeze([...NEMOCHONK_GSQRCO_MODELS, ...NEMOCHONK_MODELS]);
+export const NEMOCHONK_GSQRCO_RELEASED = true;
 export const NEMOCHONK_GSQRCO_FILES = Object.freeze({
-  'GSQ-2.75': 'NemoChonk-Nano-95B-A7B-GSQ-RCO-2.75.gguf',
-  'GSQ-3.0': 'NemoChonk-Nano-95B-A7B-GSQ-RCO-3.0.gguf',
-  'GSQ-3.25': 'NemoChonk-Nano-95B-A7B-GSQ-RCO-3.25.gguf',
+  'GSQ-RCO-IQ3_S': 'NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf',
+  'GSQ-RCO-IQ3_XXS': 'NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_XXS.gguf',
+  'GSQ-RCO-IQ2_S': 'NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_S.gguf',
+  'GSQ-RCO-IQ2_XS': 'NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XS.gguf',
+  'GSQ-RCO-IQ2_XXS': 'NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XXS.gguf',
 });
 export const NEMOCHONK_GSQRCO_SIZES = Object.freeze({
-  'GSQ-2.75': 34_051_706_368,
-  'GSQ-3.0': 37_009_231_360,
-  'GSQ-3.25': 39_965_122_048,
+  'GSQ-RCO-IQ3_S': 39_965_122_144,
+  'GSQ-RCO-IQ3_XXS': 37_009_231_456,
+  'GSQ-RCO-IQ2_S': 34_051_706_464,
+  'GSQ-RCO-IQ2_XS': 31_086_095_968,
+  'GSQ-RCO-IQ2_XXS': 28_141_301_344,
 });
 /** True when `path` names one of the GSQ-RCO GGUF builds that run on the unified ncx runtime (not a companion or legacy community GGUF). */
 export const isNemochonkGsqrcoPath = path => {
@@ -99,9 +120,13 @@ export const NEMOCHONK_VISION_DEVICES = Object.freeze(['cpu', 'gpu']);
 export const NEMOCHONK_VISION_GIB = 1.62;
 export const NEMOCHONK_VISION_GPU_MIN_GB = 24;
 const REPORTED_SLACK_GB = 1.0;      // a "24 GB" card reports a little under 24
-export const isUnifiedCard = card => !!card && (card.uma === true || Number(card.unified_gb) > 0 || String(card.vendor ?? '').toLowerCase() === 'apple');
+export const isUnifiedCard = sharesMemory;
 /** The biggest usable card of a hardware report (the one the picture reader would run on). */
-export const nemochonkPicturesCard = hardware => [...(hardware?.gpus ?? [])].filter(g => g && g.usable !== false).sort((a, b) => (Number(b.vram_gb) || 0) - (Number(a.vram_gb) || 0))[0] ?? null;
+export function nemochonkPicturesCard(hardware, config) {
+  const cards = engineCards(hardware?.gpus?.map((g,index) => ({ index, ...g })), hardware?.engine_vendor).filter(g => g.usable !== false);
+  const main = Array.isArray(config?.gpu) ? config.gpu.at(-1) : config?.gpu;
+  return cards.find(g => g.index === main) ?? cards.sort((a,b) => b.vram_gb - a.vram_gb)[0] ?? null;
+}
 /** "cpu" or "gpu": the choice (cpu / gpu) wins; Automatic (anything else): unified memory or a card of 24 GB or more reads on the card, the rest on the processor. */
 export function nemochonkVisionDevice(card, choice) {
   if (choice === 'cpu' || choice === 'gpu') return choice;
@@ -131,7 +156,7 @@ export const nemochonkIsPack = config => {
 export const nemochonkPictureArgs = (config, file, device) => nemochonkIsPack(config) ? ['--vision', String(file), ...(device === 'cpu' || device === 'gpu' ? ['--vision-mode', device] : [])] : ['--mmproj', String(file)];
 /**
  * What a start with pictures on says about them, kept consistent: a pack names its reader as `--vision FILE --vision-mode D` (an older Strata wrote `--mmproj FILE`, which ncx does not read: it
- * becomes `--vision FILE`), a GGUF keeps `--mmproj`; the run config keys nemochonk_vision (the shard) and nemochonk_vision_device (cpu | gpu: the saved word, else the 24 GB rule for `card`) say the same,
+ * becomes `--vision FILE`), a GGUF keeps `--mmproj`; the run config keys nemochonk_vision (the shard) and nemochonk_vision_device (cpu | gpu: the saved word, else the 40 GB rule for `card`) say the same,
  * as serve rebuilds the flags from them. Returns the keys to set on the config ({args, nemochonk_vision, nemochonk_vision_device}); {} when there is no shard.
  */
 export function nemochonkVisionSync(config, card) {

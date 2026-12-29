@@ -111,7 +111,7 @@ def audit_shared_kv_pool_sources(generate_src: str, *, require_all_sites: bool =
         ),
         (
             "pmtp_bdone",
-            r'BDONE %d %lld %s %.1f%s%s\\n", blk\.b,[^\n]*\n\s*sl\.active = false;',
+            r'BDONE %d %lld %s %.1f(?:%s)+\\n", blk\.b,[^;]*;\s*\n\s*sl\.active = false;',
             0,
             12,
             True,

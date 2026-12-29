@@ -19,11 +19,18 @@ export function resolveDrafter(choice: string | null | undefined, family: string
   return split === true && c !== 'dflash2' ? 'mtp' : 'dflash2';
 }
 
-/** What was measured on this kind of card (Control's words): tested = faster on some text and slower on others, slower = slower on every prompt. */
-export interface Dflash2Support { level: 'tested' | 'slower' | 'untested'; line: string }
-
 /** The choices for a model, or null when there is nothing to choose (no dropdown). The Coder has the dropdown too (owner 2026-12-15, 0.2.32: "Auto = DFlash2 + menu"):
  * its Auto is Control's (strata_control/drafting.py AUTO_DFLASH2_NAMED: DFlash2 on the cards it was measured faster on, the MTP elsewhere), and DFlash2 can be chosen by name. */
 export function draftingChoices(family: string | null | undefined, dflash2Served: boolean | null | undefined): string[] | null {
   return (DRAFTING_FAMILIES.includes(String(family)) || DFLASH2_NAMED_FAMILIES.includes(String(family))) && dflash2Served === true ? ['auto', 'mtp', 'dflash2', 'off'] : null;
+}
+
+/** Order the engine's validated inventory without capping the number of methods.
+ * A previously saved selection stays visible if compatibility changes. The
+ * picker marks it unavailable until the person chooses a replacement. */
+export function inventoryChoices(fallback: string[] | null, rows: {id:string}[] | undefined, saved: string) {
+  if (!fallback || !rows?.length) return fallback;
+  const methods = new Set(rows.map(row => row.id).filter(id => id && id !== 'off' && id !== 'auto'));
+  if (saved && saved !== 'auto' && saved !== 'off') methods.add(saved);
+  return ['auto', ...methods, 'off'];
 }

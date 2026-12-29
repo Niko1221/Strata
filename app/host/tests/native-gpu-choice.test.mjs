@@ -3,14 +3,51 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
-import { build, transform } from 'esbuild';
+import { build } from 'esbuild';
+import { loadGpuLib } from './helpers/load-gpu-lib.mjs';
 import { nativeFixture, finishJob } from './helpers/native-fixture.mjs';
 
-const fit = await transform(await readFile(new URL('../src/lib/native-fit.ts', import.meta.url), 'utf8'), { loader: 'ts', format: 'esm' });
-const { runCards } = await import(`data:text/javascript;base64,${Buffer.from(fit.code).toString('base64')}`);
+const { runCards, cardRoomGb, sharesMemory } = await loadGpuLib('native-fit');
 const native = await build({ entryPoints: ['src/lib/native.ts'], bundle: true, platform: 'node', format: 'esm', write: false, alias: { react: fileURLToPath(new URL('./helpers/react-stub.mjs', import.meta.url)) }, logLevel: 'silent' });
 
 const card = (index, name, vram, extra = {}) => ({ index, name, vram_gb: vram, usable: true, ...extra });
+
+test('Strix Point is an eligible GPU with shared memory, even without the UMA flag', () => {
+  for (const gpu of [
+    card(0, 'AMD Radeon 880M', 8, { vendor: 'amd' }),
+    card(0, '890M', 24, { vendor: 'amd' }),
+    card(0, 'AMD Radeon(TM) 890M Graphics', 24, { vendor: 'amd' }),
+    card(0, 'Radeon Graphics', 0, { arch: 'gfx1150', vendor: 'amd' }),
+  ]) {
+    assert.equal(sharesMemory(gpu), true);
+    assert.deepEqual(runCards([gpu], 'amd'), [gpu]);
+    assert.equal(cardRoomGb([gpu]), 0);
+    assert.equal(cardRoomGb([{ ...gpu, dedicated_gb: 2 }]), 2);
+    assert.deepEqual(runCards([{ ...gpu, usable: false }], 'amd'), []);
+  }
+  assert.equal(cardRoomGb([card(0, 'Apple M4', 16, { unified_gb: 16 })]), 0);
+  assert.equal(cardRoomGb([card(0, 'Intel Graphics', 16, { integrated: true })]), 0);
+  assert.equal(cardRoomGb([card(0, 'NVIDIA GeForce GTX 880M', 8)]), 8);
+  assert.equal(cardRoomGb([card(0, 'RTX', 24, { usable: false })]), 0);
+});
+
+test('automatic vendor choice and a CUDA engine both use NVIDIA GPU 0 once', () => {
+  const amd = card(0, 'RX 7900', 24, { vendor: 'amd' });
+  const nvidia = card(0, 'RTX 3070', 8, { vendor: 'nvidia' });
+  assert.deepEqual(runCards([amd, nvidia]), [nvidia]);
+  assert.deepEqual(runCards([amd, nvidia], 'cuda'), [nvidia]);
+  assert.deepEqual(runCards([amd, nvidia], 'hip'), [amd]);
+  assert.deepEqual(runCards([amd, { ...nvidia, usable: false }]), [amd]);
+  assert.deepEqual(runCards([amd, { ...nvidia, usable: false }], 'cuda'), []);
+});
+
+test('a CPU fallback or software renderer never enables local inference', () => {
+  const software = card(0, 'Microsoft Basic Render Driver', 8);
+  const cpu = card(1, 'Processor', 64, { vendor: 'cpu' });
+  const fallback = card(2, 'Adapter', 24, { backend: 'cpu' });
+  assert.deepEqual(runCards([software, cpu, fallback]), []);
+  assert.deepEqual(runCards([card(0, 'Unknown', 64)], 'cpu'), []);
+});
 
 test('#3195: the cards to choose from are the ones the engine drives; the other make and the iGPU are not listed', () => {
   // two RTX 3090 and an AMD chip that the report numbers 0 again (the same number as the first 3090)

@@ -1,0 +1,376 @@
+{
+  "schema_version": 2,
+  "description": "Exact verified production matrix shapes, KV/MLA/GQA/GDP head layouts, and quantization profiles extracted directly from Strata engine source trees for Wave-2 Blackwell (sm_120a) kernel engineering and table generation. Zero silent distant-shape fallback.",
+  "source_repos": {
+    "hy41_flash": "engine/src/hy4flash_gguf/geometry.cpp + AngelSlim/Hy4.1-flash-GGUF + tencent/Hy4.1-flash config.json",
+    "nemochonk_95b": "engine/src/nemochonk/nc_config.hpp + engine/src/nemochonk/nc_engine.cu + GSQ-RCO GGUF inventory",
+    "qwen4_35b_a3b": "engine/include/strata/q4lite/q4_manifest.hpp + engine/src/q4lite/q4_model.hpp",
+    "deepseek_v41_flash": "engine/src/dsv41/ds4_direct_gguf.cpp + engine/src/dsv41/ds4_model.cu + engine/src/dsv41/ds4_attn_split.cuh"
+  },
+  "batch_buckets": {
+    "decode": [1],
+    "spec_verify": [4, 8],
+    "spec_verify_wide": [16],
+    "prefill": [128, 512, 2048, 4096]
+  },
+  "quant_formats": {
+    "IQ2_XXS": { "gguf_type": 16, "block_values": 256, "block_bytes": 66, "bpw": 2.0625, "used_by": ["hy41_flash", "nemochonk_95b", "deepseek_v41_flash"] },
+    "IQ2_XS":  { "gguf_type": 17, "block_values": 256, "block_bytes": 74, "bpw": 2.3125, "used_by": ["nemochonk_95b", "deepseek_v41_flash"] },
+    "IQ2_S":   { "gguf_type": 22, "block_values": 256, "block_bytes": 82, "bpw": 2.5625, "used_by": ["nemochonk_95b", "qwen4_35b_a3b", "deepseek_v41_flash"] },
+    "IQ3_XXS": { "gguf_type": 18, "block_values": 256, "block_bytes": 98, "bpw": 3.0625, "used_by": ["hy41_flash", "nemochonk_95b", "deepseek_v41_flash"] },
+    "IQ3_S":   { "gguf_type": 21, "block_values": 256, "block_bytes": 110, "bpw": 3.4375, "used_by": ["nemochonk_95b", "qwen4_35b_a3b"] },
+    "IQ4_XS":  { "gguf_type": 23, "block_values": 256, "block_bytes": 136, "bpw": 4.25, "used_by": ["nemochonk_95b"] },
+    "Q4_K":    { "gguf_type": 12, "block_values": 256, "block_bytes": 144, "bpw": 4.5, "used_by": ["hy41_flash", "nemochonk_95b", "qwen4_35b_a3b", "deepseek_v41_flash"] },
+    "Q4_0":    { "gguf_type": 2,  "block_values": 32,  "block_bytes": 18,  "bpw": 4.5, "used_by": ["qwen4_35b_a3b_kv", "baseline_compat"] },
+    "Q6_K":    { "gguf_type": 14, "block_values": 256, "block_bytes": 210, "bpw": 6.5625, "used_by": ["hy41_flash", "deepseek_v41_flash"] },
+    "Q8_0":    { "gguf_type": 8,  "block_values": 32,  "block_bytes": 34,  "bpw": 8.5, "used_by": ["hy41_flash", "nemochonk_95b", "qwen4_35b_a3b", "deepseek_v41_flash"] },
+    "BF16":    { "gguf_type": 30, "block_values": 1,   "block_bytes": 2,   "bpw": 16.0, "used_by": ["hy41_flash", "nemochonk_95b", "qwen4_35b_a3b", "deepseek_v41_flash"] },
+    "FP8":     { "gguf_type": 43, "block_values": 1,   "block_bytes": 1,   "bpw": 8.0, "notes": "FP8 E4M3 (KV cache, Engram, MXFP8 weights)", "used_by": ["hy41_flash", "nemochonk_95b", "qwen4_35b_a3b", "deepseek_v41_flash"] },
+    "MXFP4":   { "gguf_type": 39, "block_values": 32,  "block_bytes": 17,  "bpw": 4.25, "used_by": ["nemochonk_95b", "deepseek_v41_flash_dspark"] },
+    "IQ2_CH":  { "composite_tier": true, "model": "hy41_flash", "routed_gate_up": "IQ2_XXS", "routed_down": "IQ3_XXS", "trunk": "BF16/Q8_0", "engram": "FP8" },
+    "IQ2_AH":  { "composite_tier": true, "model": "hy41_flash", "routed_gate_up": "IQ2_XXS", "routed_down": "Q4_K", "trunk": "BF16/Q8_0", "engram": "FP8" }
+  },
+  "models": {
+    "hy41_flash": {
+      "display_name": "Hy4.1-Flash (hy_v4_flash)",
+      "engine": "hy4flash_gguf",
+      "architecture": {
+        "hidden_size": 3072,
+        "num_hidden_layers": 42,
+        "leading_dense_layers": 1,
+        "num_moe_layers": 41,
+        "num_mtp_layers": 1,
+        "vocab_size": 120832,
+        "max_position_embeddings": 1048576,
+        "hc_mult": 4,
+        "rms_norm_eps": 1e-5,
+        "dense_ffn_intermediate": 13824,
+        "n_routed_experts": 512,
+        "num_experts_per_tok": 16,
+        "n_shared_experts": 1,
+        "expert_latent_dim": 1536,
+        "expert_ffn_dim": 1536,
+        "activation": "clamped_swiglu",
+        "swiglu_limit": 10.0,
+        "router_gating": "sigmoid_bias_norm"
+      },
+      "attention": {
+        "type": "hybrid_gated_mla",
+        "sparse_layers": [0, 1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41],
+        "num_sparse_layers": 12,
+        "num_swa_layers": 30,
+        "sparse_num_heads": 32,
+        "swa_num_heads": 64,
+        "num_kv_heads": 1,
+        "sliding_window": 512,
+        "q_lora_rank": 1024,
+        "kv_lora_rank": 512,
+        "qk_nope_head_dim": 192,
+        "qk_rope_head_dim": 64,
+        "qk_head_dim": 256,
+        "v_head_dim": 256,
+        "kv_a_width": 576,
+        "kv_cache_formats": ["FP16", "Q8_0", "FP8"]
+      },
+      "indexer": {
+        "type": "compressed_dsa_indexer",
+        "index_n_heads": 16,
+        "index_head_dim": 128,
+        "compress_ratio": 4,
+        "group_topk": 512,
+        "candidate_topk": 2048,
+        "index_topk": 2048
+      },
+      "engram": {
+        "layers": [1, 11, 21, 31],
+        "ngram_size": 3,
+        "heads_per_ngram": 8,
+        "head_dim": 96,
+        "format": "FP8"
+      },
+      "drafter": {
+        "name": "DFly2.1",
+        "num_layers": 5,
+        "block_size": 8,
+        "mlp_intermediate": 9216,
+        "logit_correction_rank": 128,
+        "logit_correction_slots": 7
+      },
+      "quant_profiles": ["IQ2_CH", "IQ2_AH", "Q4_K_M", "Q8_0", "BF16"],
+      "gemm_shapes": [
+        { "op": "moe_routed_gate",       "n": 1536,   "k": 1536,  "experts": 512, "topk": 16, "quants": ["IQ2_XXS", "Q4_K", "BF16"] },
+        { "op": "moe_routed_up",         "n": 1536,   "k": 1536,  "experts": 512, "topk": 16, "quants": ["IQ2_XXS", "Q4_K", "BF16"] },
+        { "op": "moe_routed_gate_up",    "n": 3072,   "k": 1536,  "experts": 512, "topk": 16, "quants": ["IQ2_XXS", "Q4_K", "BF16"] },
+        { "op": "moe_routed_down",       "n": 1536,   "k": 1536,  "experts": 512, "topk": 16, "quants": ["IQ3_XXS", "Q4_K", "Q6_K", "BF16"] },
+        { "op": "moe_latent_down",       "n": 1536,   "k": 3072,  "quants": ["BF16", "Q8_0"] },
+        { "op": "moe_latent_up",         "n": 3072,   "k": 1536,  "quants": ["BF16", "Q8_0"] },
+        { "op": "moe_shared_gate_up",    "n": 3072,   "k": 3072,  "quants": ["BF16", "Q8_0"] },
+        { "op": "moe_shared_down",       "n": 3072,   "k": 1536,  "quants": ["BF16", "Q8_0"] },
+        { "op": "moe_router",            "n": 512,    "k": 3072,  "quants": ["BF16", "F32"] },
+        { "op": "dense_ffn_gate_up",     "n": 13824,  "k": 3072,  "quants": ["BF16", "Q8_0"] },
+        { "op": "dense_ffn_down",        "n": 3072,   "k": 13824, "quants": ["BF16", "Q8_0"] },
+        { "op": "attn_q_a",              "n": 1024,   "k": 3072,  "quants": ["BF16", "Q8_0"] },
+        { "op": "attn_q_b_sparse",       "n": 8192,   "k": 1024,  "quants": ["BF16", "Q8_0"] },
+        { "op": "attn_q_b_swa",          "n": 16384,  "k": 1024,  "quants": ["BF16", "Q8_0"] },
+        { "op": "attn_kv_a_mqa",         "n": 576,    "k": 3072,  "quants": ["BF16", "Q8_0"] },
+        { "op": "attn_gate_sparse",      "n": 8192,   "k": 3072,  "quants": ["Q8_0", "BF16"] },
+        { "op": "attn_gate_swa",         "n": 16384,  "k": 3072,  "quants": ["Q8_0", "BF16"] },
+        { "op": "attn_o_sparse",         "n": 3072,   "k": 8192,  "quants": ["Q8_0", "BF16"] },
+        { "op": "attn_o_swa",            "n": 3072,   "k": 16384, "quants": ["Q8_0", "BF16"] },
+        { "op": "indexer_q_b",           "n": 2048,   "k": 1024,  "quants": ["BF16", "Q8_0"] },
+        { "op": "engram_kv",             "n": 15360,  "k": 1536,  "quants": ["BF16", "Q8_0"] },
+        { "op": "dfly21_mlp_gate_up",    "n": 9216,   "k": 3072,  "quants": ["BF16", "Q8_0"] },
+        { "op": "dfly21_mlp_down",       "n": 3072,   "k": 9216,  "quants": ["BF16", "Q8_0"] },
+        { "op": "lm_head",               "n": 120832, "k": 3072,  "quants": ["BF16", "Q8_0"] }
+      ]
+    },
+    "nemochonk_95b": {
+      "display_name": "NemoChonk-Nano-95B-A7B (Mistral Large 5 Nano)",
+      "engine": "nemochonk",
+      "architecture": {
+        "hidden_size": 3072,
+        "num_blocks": 40,
+        "num_sublayers": 72,
+        "num_gdp_blocks": 32,
+        "num_dsa_blocks": 8,
+        "num_dense_ffn_blocks": 4,
+        "num_moe_blocks": 28,
+        "vocab_size": 262144,
+        "max_position_embeddings": 1048576,
+        "num_residuals": 3,
+        "rms_norm_eps": 1e-5,
+        "dense_ffn_intermediate": 12288,
+        "n_routed_experts": 512,
+        "num_experts_per_tok": 10,
+        "num_experts_per_tok_alt_bench": [8, 10],
+        "n_shared_experts": 1,
+        "expert_latent_dim": 768,
+        "expert_ffn_dim": 4096,
+        "activation": "clamped_relu_squared",
+        "clamp_scale": 16.0,
+        "w2_zero_sparsity_expected": "85-88%",
+        "router_gating": "sigmoid_bias"
+      },
+      "attention": {
+        "dsa_mqa": {
+          "blocks": [3, 7, 12, 17, 22, 27, 32, 36],
+          "num_heads": 16,
+          "num_kv_heads": 1,
+          "gqa_ratio": 16,
+          "head_dim": 256,
+          "nope": true,
+          "kv_cache_formats": ["FP16", "Q8_0", "FP8"]
+        },
+        "gdp_linear": {
+          "num_blocks": 32,
+          "qk_heads": 24,
+          "v_heads": 24,
+          "qk_head_dim": 128,
+          "v_head_dim": 64,
+          "num_householder": 3,
+          "conv_kernel": 4,
+          "q_dim": 3072,
+          "k_dim": 9216,
+          "v_dim": 4608,
+          "o_dim": 1536,
+          "conv_dim": 16896
+        }
+      },
+      "indexer": {
+        "type": "dsa_lightning_indexer",
+        "dsa_n_heads": 4,
+        "dsa_head_dim": 128,
+        "dsa_topk": 2048
+      },
+      "quant_profiles": ["GSQ-RCO-2.75", "GSQ-RCO-3.0", "GSQ-RCO-3.25", "MXFP4"],
+      "gemm_shapes": [
+        { "op": "moe_routed_w1",         "n": 4096,   "k": 768,   "experts": 512, "topk": 10, "quants": ["IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "MXFP4"] },
+        { "op": "moe_routed_w2",         "n": 768,    "k": 4096,  "experts": 512, "topk": 10, "sparse_zeros": 0.86, "quants": ["IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "MXFP4"] },
+        { "op": "moe_latent_down",       "n": 768,    "k": 3072,  "quants": ["Q8_0", "BF16"] },
+        { "op": "moe_latent_up",         "n": 3072,   "k": 768,   "quants": ["Q8_0", "BF16"] },
+        { "op": "moe_shared_w1",         "n": 4096,   "k": 3072,  "quants": ["IQ4_XS", "Q4_K", "Q8_0", "BF16"] },
+        { "op": "moe_shared_w2",         "n": 3072,   "k": 4096,  "sparse_zeros": 0.86, "quants": ["IQ4_XS", "Q4_K", "Q8_0", "BF16"] },
+        { "op": "moe_router",            "n": 512,    "k": 3072,  "quants": ["F32", "BF16"] },
+        { "op": "dense_ffn_w1",          "n": 12288,  "k": 3072,  "quants": ["Q8_0", "Q4_K", "BF16"] },
+        { "op": "dense_ffn_w2",          "n": 3072,   "k": 12288, "sparse_zeros": 0.86, "quants": ["Q8_0", "Q4_K", "BF16"] },
+        { "op": "dsa_attn_q",            "n": 4096,   "k": 3072,  "quants": ["Q8_0", "Q4_K", "BF16"] },
+        { "op": "dsa_attn_kv",           "n": 256,    "k": 3072,  "quants": ["BF16", "Q8_0"] },
+        { "op": "dsa_attn_o",            "n": 3072,   "k": 4096,  "quants": ["Q8_0", "Q4_K", "BF16"] },
+        { "op": "gdp_q",                 "n": 3072,   "k": 3072,  "quants": ["IQ2_S", "IQ3_S", "Q4_K", "Q8_0"] },
+        { "op": "gdp_k",                 "n": 9216,   "k": 3072,  "quants": ["IQ2_S", "IQ3_S", "Q4_K", "Q8_0"] },
+        { "op": "gdp_v",                 "n": 4608,   "k": 3072,  "quants": ["IQ2_S", "IQ3_S", "Q4_K", "Q8_0"] },
+        { "op": "gdp_o",                 "n": 3072,   "k": 1536,  "quants": ["Q4_K", "Q8_0", "BF16"] },
+        { "op": "lm_head",               "n": 262144, "k": 3072,  "quants": ["IQ4_XS", "Q4_K", "Q8_0"] }
+      ]
+    },
+    "qwen4_35b_a3b": {
+      "display_name": "Qwen4-35B-A3B (qwen4_moe)",
+      "engine": "q4lite",
+      "architecture": {
+        "hidden_size": 2048,
+        "num_hidden_layers": 40,
+        "num_gdn_layers": 30,
+        "num_qsa_attn_layers": 10,
+        "vocab_size": 248320,
+        "hc_mult": 4,
+        "hc_rank": 256,
+        "rms_norm_eps": 1e-6,
+        "n_routed_experts": 256,
+        "num_experts_per_tok": 8,
+        "n_shared_experts": 1,
+        "expert_ffn_dim": 512,
+        "shared_ffn_dim": 512,
+        "activation": "swiglu"
+      },
+      "attention": {
+        "qsa_full": {
+          "num_layers": 10,
+          "num_heads": 16,
+          "num_kv_heads": 2,
+          "gqa_ratio": 8,
+          "head_dim": 256,
+          "rope_dim": 64,
+          "kv_cache_formats": ["FP16", "Q8_0", "FP8", "Q4_0"]
+        },
+        "gdn_linear": {
+          "num_layers": 30,
+          "k_heads": 16,
+          "v_heads": 32,
+          "k_head_dim": 128,
+          "v_head_dim": 128,
+          "conv_kernel": 4,
+          "key_dim": 2048,
+          "val_dim": 4096,
+          "conv_dim": 8192
+        }
+      },
+      "indexer": {
+        "type": "qsa_block_indexer",
+        "ix_heads": 4,
+        "ix_kv_heads": 1,
+        "ix_dim": 128,
+        "ix_budget": 2048,
+        "ix_group": 4
+      },
+      "quant_profiles": ["Compact (S2/S4/S6/S8_K)", "Balanced", "Ultra", "IQ2_S/IQ3_S/Q4_K"],
+      "gemm_shapes": [
+        { "op": "moe_routed_gate_up",    "n": 1024,   "k": 2048,  "experts": 256, "topk": 8, "quants": ["IQ2_S", "IQ3_S", "Q4_K", "Q8_0"] },
+        { "op": "moe_routed_down",       "n": 2048,   "k": 512,   "experts": 256, "topk": 8, "quants": ["IQ2_S", "IQ3_S", "Q4_K", "Q8_0"] },
+        { "op": "moe_shared_gate_up",    "n": 1024,   "k": 2048,  "quants": ["Q8_0", "BF16"] },
+        { "op": "moe_shared_down",       "n": 2048,   "k": 512,   "quants": ["Q8_0", "BF16"] },
+        { "op": "gdn_in_proj_qkv",       "n": 8192,   "k": 2048,  "quants": ["Q4_K", "Q8_0", "BF16"] },
+        { "op": "gdn_in_proj_z",         "n": 4096,   "k": 2048,  "quants": ["Q4_K", "Q8_0", "BF16"] },
+        { "op": "gdn_out_proj",          "n": 2048,   "k": 4096,  "quants": ["Q8_0", "BF16"] },
+        { "op": "qsa_attn_q_gated",      "n": 8192,   "k": 2048,  "quants": ["Q8_0", "BF16"] },
+        { "op": "qsa_attn_kv",           "n": 512,    "k": 2048,  "quants": ["Q8_0", "BF16"] },
+        { "op": "qsa_attn_o",            "n": 2048,   "k": 4096,  "quants": ["Q8_0", "BF16"] },
+        { "op": "hc_down",               "n": 256,    "k": 8192,  "quants": ["Q8_0", "BF16"] },
+        { "op": "hc_up",                 "n": 8192,   "k": 256,   "quants": ["Q8_0", "BF16"] },
+        { "op": "lm_head",               "n": 248320, "k": 2048,  "quants": ["Q8_0", "Q4_K"] }
+      ]
+    },
+    "deepseek_v41_flash": {
+      "display_name": "DeepSeek-V4.1-Flash-1214 (dsv41)",
+      "engine": "dsv41",
+      "architecture": {
+        "hidden_size": 5120,
+        "num_hidden_layers": 40,
+        "num_mtp_layers": 3,
+        "vocab_size": 129280,
+        "max_position_embeddings": 1048576,
+        "hc_mult": 4,
+        "hc_sinkhorn_iters": 20,
+        "rms_norm_eps": 1e-6,
+        "n_routed_experts": 384,
+        "num_experts_per_tok": 6,
+        "num_experts_per_tok_tight_vram": 5,
+        "n_shared_experts": 1,
+        "expert_ffn_dim": 2304,
+        "activation": "clamped_swiglu",
+        "swiglu_limit": 10.0,
+        "router_gating": "sqrt_softplus_bias"
+      },
+      "attention": {
+        "type": "compressed_mqa_mla",
+        "num_heads": 64,
+        "num_kv_heads": 1,
+        "head_dim": 512,
+        "qk_rope_head_dim": 64,
+        "q_lora_rank": 1280,
+        "o_lora_rank": 1024,
+        "o_groups": 8,
+        "sliding_window": 128,
+        "kv_cache_formats": ["BF16_win_FP4_comp", "FP16", "FP8"]
+      },
+      "indexer": {
+        "type": "dsv41_sparse_indexer",
+        "index_n_heads": 32,
+        "index_head_dim": 128,
+        "index_topk": 512,
+        "candidate_topk_blocks": 2048,
+        "candidate_block_size": 8
+      },
+      "drafter": {
+        "name": "DSpark-3",
+        "num_layers": 3,
+        "n_routed_experts": 128,
+        "num_experts_per_tok": 3,
+        "quant": "MXFP4"
+      },
+      "quant_profiles": ["GSQ-RCO-IQ1_S", "GSQ-RCO-IQ1_M", "GSQ-RCO-IQ2_XXS", "GSQ-RCO-IQ2_S", "Q4_K/Q5_K/Q6_K/Q8_0"],
+      "gemm_shapes": [
+        { "op": "moe_routed_gate",       "n": 2304,   "k": 5120,  "experts": 384, "topk": 6, "quants": ["IQ2_XXS", "IQ2_S", "IQ3_S", "Q4_K", "MXFP4"] },
+        { "op": "moe_routed_up",         "n": 2304,   "k": 5120,  "experts": 384, "topk": 6, "quants": ["IQ2_XXS", "IQ2_S", "IQ3_S", "Q4_K", "MXFP4"] },
+        { "op": "moe_routed_gate_up",    "n": 4608,   "k": 5120,  "experts": 384, "topk": 6, "quants": ["IQ2_XXS", "IQ2_S", "IQ3_S", "Q4_K", "MXFP4"] },
+        { "op": "moe_routed_down",       "n": 5120,   "k": 2304,  "experts": 384, "topk": 6, "quants": ["IQ2_XXS", "IQ2_S", "IQ3_S", "Q4_K", "MXFP4"] },
+        { "op": "moe_router",            "n": 384,    "k": 5120,  "quants": ["BF16", "F32"] },
+        { "op": "attn_wq_a",             "n": 1280,   "k": 5120,  "quants": ["Q8_0", "Q6_K", "BF16"] },
+        { "op": "attn_wq_b",             "n": 32768,  "k": 1280,  "quants": ["Q8_0", "Q6_K", "BF16"] },
+        { "op": "attn_wkv",              "n": 512,    "k": 5120,  "quants": ["Q8_0", "BF16"] },
+        { "op": "attn_wo_a_grouped",     "n": 1024,   "k": 4096,  "groups": 8, "quants": ["Q8_0", "Q6_K", "BF16"] },
+        { "op": "attn_wo_b",             "n": 5120,   "k": 8192,  "quants": ["Q8_0", "Q6_K", "BF16"] },
+        { "op": "lm_head",               "n": 129280, "k": 5120,  "quants": ["Q6_K", "Q8_0", "BF16"] }
+      ]
+    }
+  },
+  "canonical_wave2_sweep_shapes": {
+    "iq_decode_verify_exact": [
+      { "model": "hy41_flash",         "op": "moe_routed_gate_up", "n": 3072,  "k": 1536, "quants": ["IQ2_XXS", "IQ2_S", "IQ3_XXS", "IQ3_S"] },
+      { "model": "hy41_flash",         "op": "moe_routed_down",    "n": 1536,  "k": 1536, "quants": ["IQ3_XXS", "IQ3_S", "IQ2_S", "Q4_K"] },
+      { "model": "nemochonk_95b",      "op": "moe_routed_w1",      "n": 4096,  "k": 768,  "quants": ["IQ2_XXS", "IQ2_S", "IQ3_XXS", "IQ3_S"] },
+      { "model": "nemochonk_95b",      "op": "moe_routed_w2",      "n": 768,   "k": 4096, "quants": ["IQ2_XXS", "IQ2_S", "IQ3_XXS", "IQ3_S"] },
+      { "model": "deepseek_v41_flash", "op": "moe_routed_gate_up", "n": 2304,  "k": 5120, "quants": ["IQ2_XXS", "IQ2_S", "IQ3_S"] },
+      { "model": "deepseek_v41_flash", "op": "moe_routed_down",    "n": 5120,  "k": 2304, "quants": ["IQ2_XXS", "IQ2_S", "IQ3_S"] },
+      { "model": "qwen4_35b_a3b",      "op": "moe_routed_gate_up", "n": 1024,  "k": 2048, "quants": ["IQ2_S", "IQ3_S", "Q4_K"] },
+      { "model": "qwen4_35b_a3b",      "op": "moe_routed_down",    "n": 2048,  "k": 512,  "quants": ["IQ2_S", "IQ3_S", "Q4_K"] }
+    ],
+    "q4k_high_bw_exact": [
+      { "model": "hy41_flash",         "op": "moe_routed_down",    "n": 1536,  "k": 1536,  "quants": ["Q4_K", "Q4_0"] },
+      { "model": "hy41_flash",         "op": "moe_routed_gate_up", "n": 3072,  "k": 1536,  "quants": ["Q4_K", "Q4_0"] },
+      { "model": "nemochonk_95b",      "op": "dense_ffn_w1",       "n": 12288, "k": 3072,  "quants": ["Q4_K", "Q4_0"] },
+      { "model": "nemochonk_95b",      "op": "dense_ffn_w2",       "n": 3072,  "k": 12288, "quants": ["Q4_K", "Q4_0"] },
+      { "model": "nemochonk_95b",      "op": "moe_shared_w1",      "n": 4096,  "k": 3072,  "quants": ["Q4_K", "Q4_0"] },
+      { "model": "nemochonk_95b",      "op": "moe_shared_w2",      "n": 3072,  "k": 4096,  "quants": ["Q4_K", "Q4_0"] },
+      { "model": "deepseek_v41_flash", "op": "moe_routed_gate",    "n": 2304,  "k": 5120,  "quants": ["Q4_K", "Q4_0"] },
+      { "model": "deepseek_v41_flash", "op": "moe_routed_down",    "n": 5120,  "k": 2304,  "quants": ["Q4_K", "Q4_0"] },
+      { "model": "qwen4_35b_a3b",      "op": "gdn_in_proj_qkv",    "n": 8192,  "k": 2048,  "quants": ["Q4_K", "Q4_0"] }
+    ],
+    "w2_activation_sparsity_exact": [
+      { "model": "nemochonk_95b",      "op": "moe_routed_w2",      "n": 768,   "k": 4096,  "zero_frac": [0.0, 0.75, 0.85, 0.88], "quants": ["IQ2_XXS", "IQ2_S", "IQ3_S", "Q4_K", "Q8_0"] },
+      { "model": "nemochonk_95b",      "op": "moe_shared_w2",      "n": 3072,  "k": 4096,  "zero_frac": [0.0, 0.75, 0.85, 0.88], "quants": ["Q4_K", "Q8_0"] },
+      { "model": "nemochonk_95b",      "op": "dense_ffn_w2",       "n": 3072,  "k": 12288, "zero_frac": [0.0, 0.75, 0.85, 0.88], "quants": ["Q4_K", "Q8_0"] },
+      { "model": "hy41_flash",         "op": "moe_routed_down",    "n": 1536,  "k": 1536,  "zero_frac": [0.0, 0.50, 0.75, 0.85], "quants": ["IQ3_XXS", "Q4_K"] },
+      { "model": "deepseek_v41_flash", "op": "moe_routed_down",    "n": 5120,  "k": 2304,  "zero_frac": [0.0, 0.50, 0.75, 0.85], "quants": ["IQ2_S", "IQ3_S", "Q4_K"] }
+    ],
+    "attention_kv_and_indexer_exact": [
+      { "model": "hy41_flash",         "kind": "mla_sparse",  "heads": 32,  "kv_heads": 1, "d_latent": 512, "d_rope": 64,  "ctx": [32768, 131072, 262144, 1048576], "m": [1, 4, 8], "kv_fmts": ["FP8", "FP16", "Q8_0"] },
+      { "model": "hy41_flash",         "kind": "mla_swa",     "heads": 64,  "kv_heads": 1, "d_latent": 512, "d_rope": 64,  "ctx": [512],                             "m": [1, 4, 8], "kv_fmts": ["FP8", "FP16"] },
+      { "model": "deepseek_v41_flash", "kind": "mla_mqa",     "heads": 64,  "kv_heads": 1, "d_latent": 512, "d_rope": 64,  "ctx": [32768, 131072, 262144, 1048576], "m": [1, 4, 8], "kv_fmts": ["FP8", "FP16"] },
+      { "model": "nemochonk_95b",      "kind": "gqa_mqa_16x", "heads": 16,  "kv_heads": 1, "head_dim": 256, "d_rope": 0,   "ctx": [32768, 131072, 262144, 1048576], "m": [1, 4, 8], "kv_fmts": ["FP8", "FP16", "Q8_0"] },
+      { "model": "qwen4_35b_a3b",      "kind": "gqa_8x",      "heads": 16,  "kv_heads": 2, "head_dim": 256, "d_rope": 64,  "ctx": [32768, 131072, 262144],          "m": [1, 4, 8], "kv_fmts": ["FP8", "FP16", "Q8_0"] },
+      { "model": "hy41_flash",         "kind": "indexer",     "ix_heads": 16, "ix_dim": 128, "topk": 2048, "group": 4, "ctx": [131072, 262144, 1048576] },
+      { "model": "nemochonk_95b",      "kind": "indexer",     "ix_heads": 4,  "ix_dim": 128, "topk": 2048, "group": 1, "ctx": [131072, 262144, 1048576] },
+      { "model": "deepseek_v41_flash", "kind": "indexer",     "ix_heads": 32, "ix_dim": 128, "topk": 512,  "group": 8, "ctx": [131072, 262144, 1048576] }
+    ]
+  }
+}
