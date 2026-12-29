@@ -1914,7 +1914,10 @@ struct ExpertSlices {
         int landing_hand = 0;
         int g0 = 0;          ///< this pool's first slot in the GLOBAL slot id space (key_of/used/claimed)
         int n = 0;           ///< slots in this pool
+        static constexpr int kMaxSpares = 4;
         size_t ram_spare = 0; // empty pinned host slot for a direct GPU eviction in this pool
+        size_t ram_spares[kMaxSpares]{}; // up to 4 disjoint spare slots for wave-batched full-duplex swaps
+        int n_spares = 1;
         int next_free = 0;   ///< compulsory-miss fill, pool-local
         int hand = 0;        ///< CLOCK hand, pool-local
         int hot_hand = 0;    ///< bounded frequency candidate cursor, pool-local
@@ -1947,6 +1950,7 @@ struct ExpertSlices {
     uint64_t exchanges = 0;
     cudaStream_t plane_streams[2]{};
     cudaEvent_t planes_ready{};
+    cudaEvent_t planes_done[2]{};
 
     static bool direct_swap_enabled() {
         static const bool on = [] {
@@ -2543,57 +2547,240 @@ struct ExpertSlices {
 
     // Reuse the group's copy stream and one spare RAM slot per quantization layout.
     // The first victim lands in the spare, then each upload frees its source for
+    struct CopyBatch {
+        std::vector<void*> dsts;
+        std::vector<const void*> srcs;
+        std::vector<std::size_t> sizes;
+        void clear() { dsts.clear(); srcs.clear(); sizes.clear(); }
+        void push(void* d, const void* s, std::size_t n) {
+            if (n == 0) return;
+            dsts.push_back(d); srcs.push_back(s); sizes.push_back(n);
+        }
+        void push_ram(const ExpertSlices& self, void* dst, const void* src, std::size_t bytes, cudaMemcpyKind kind) {
+            if (self.registered_ram_ranges.empty()) { push(dst, src, bytes); return; }
+            auto* to = static_cast<char*>(dst);
+            const auto* from = static_cast<const char*>(src);
+            while (bytes) {
+                const void* hp = (kind == cudaMemcpyHostToDevice) ? static_cast<const void*>(from) : static_cast<const void*>(to);
+                const std::size_t n = self.ram_copy_span(hp, bytes);
+                push(to, from, n);
+                to += n; from += n; bytes -= n;
+            }
+        }
+        bool submit(cudaStream_t s) {
+            const std::size_t count = dsts.size();
+            if (count == 0) return true;
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12080 && !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+            if (count > 1 && s != nullptr) {
+                cudaMemcpyAttributes attr{};
+                attr.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
+                attr.flags = cudaMemcpyFlagPreferOverlapWithCompute;
+                std::size_t idx0 = 0;
+                const cudaError_t rc = cudaMemcpyBatchAsync(dsts.data(), srcs.data(), sizes.data(), count, &attr, &idx0, 1, s);
+                clear();
+                if (rc != cudaSuccess) {
+                    static std::atomic<bool> logged{false};
+                    if (!logged.exchange(true, std::memory_order_relaxed))
+                        std::fprintf(stderr, "HY4_FLASH_DMA_BATCH cudaMemcpyBatchAsync failed: %s\n", cudaGetErrorString(rc));
+                    return false;
+                }
+                return true;
+            }
+#endif
+            for (std::size_t i = 0; i < count; ++i) {
+                const cudaError_t rc = cudaMemcpyAsync(dsts[i], srcs[i], sizes[i], cudaMemcpyDefault, s);
+                if (rc != cudaSuccess) { clear(); return false; }
+            }
+            clear();
+            return true;
+        }
+    };
+
+    bool prepare_device_map_ops(CopyBatch& batch) {
+        if (!async_device_plan || (!async_map_dirty && async_dirty_mask == 0)) return true;
+        if (!async_device_slots || !async_map_pinned || async_map_count != slot_of.size()) return false;
+        if (async_map_dirty || n_expert <= 0) {
+            const std::size_t bytes = async_map_count * sizeof(int32_t);
+            std::memcpy(async_map_pinned, slot_of.data(), bytes);
+            batch.push(async_device_slots, async_map_pinned, bytes);
+            async_map_dirty = false;
+            async_dirty_mask = 0;
+            async_map_bytes += bytes; ++async_map_uploads;
+            return true;
+        }
+        uint64_t mask = async_dirty_mask;
+        const std::size_t row_bytes = (std::size_t)n_expert * sizeof(int32_t);
+        while (mask) {
+            int blk = 0;
+            while (((mask >> blk) & 1ULL) == 0) ++blk;
+            mask &= ~(1ULL << blk);
+            const std::size_t off = (std::size_t)blk * (std::size_t)n_expert;
+            if (off + (std::size_t)n_expert > async_map_count) continue;
+            std::memcpy(async_map_pinned + off, slot_of.data() + off, row_bytes);
+            batch.push(async_device_slots + off, async_map_pinned + off, row_bytes);
+            async_map_bytes += row_bytes; ++async_map_uploads;
+        }
+        async_dirty_mask = 0;
+        return true;
+    }
+
     // the next victim. Stream ordering protects the source even across layers.
     bool transfer_pinned_group(int layer,
-                               const size_t sizes[3], const std::vector<Miss>& missing) {
+                               const size_t sizes[3], const std::vector<Miss>& missing,
+                               bool flush_device_map = false) {
         auto& q = pools[pool_of[layer]];
-        size_t spare = q.ram_spare;
         const auto absent = core::detail::kNoCacheComplement;
         uint8_t* const ram = direct_ram_base();
         if (!ram) return false;
-        // Each expert plane owns disjoint RAM and VRAM bytes. Keep each plane's
-        // eviction/upload chain ordered, but let the PCIe copy engines overlap
-        // opposite directions on different planes, without adding a host slot.
-        const bool overlap = planes_ready && std::any_of(missing.begin(),missing.end(),
-            [](const Miss& m){return m.outgoing_key>=0;});
-        if (overlap) {
-            if (cudaEventRecord(planes_ready,copy)!=cudaSuccess) return false;
-            for (auto stream : plane_streams)
-                if (cudaStreamWaitEvent(stream,planes_ready,0)!=cudaSuccess) return false;
-        }
         for (const Miss& m : missing) {
             const int key = layer * n_expert + m.expert;
-            const auto incoming = ram_offset[key];
-            if (incoming == absent) return false;
-            const bool swap = m.outgoing_key >= 0;
-            if (swap && ram_offset[m.outgoing_key] != absent) return false;
-            size_t plane = 0;
-            for (int r = 0; r < 3; ++r) {
-                cudaStream_t dma = overlap && r ? plane_streams[r-1] : copy;
-                auto* gpu = static_cast<uint8_t*>(tier.p) + q.plane[r] + size_t(m.slot) * q.stride_r[r];
-                const void* src = ram + incoming + plane;
-                const std::size_t nb = q.bytes_r[r] ? q.bytes_r[r] : q.stride_r[r];
-                if (swap && copy_ram_async(ram + spare + plane, gpu, nb,
-                                           cudaMemcpyDeviceToHost, dma) != cudaSuccess) return false;
-                if (copy_ram_async(gpu, src, sizes[r], cudaMemcpyHostToDevice, dma) != cudaSuccess)
-                    return false;
-                plane += nb;
+            if (ram_offset[key] == absent) return false;
+            if (m.outgoing_key >= 0 && ram_offset[m.outgoing_key] != absent) return false;
+        }
+
+        const int wave_cap = std::max(1, std::min(q.n_spares, TierPool::kMaxSpares));
+        size_t cur_spares[TierPool::kMaxSpares]{};
+        for (int i = 0; i < wave_cap; ++i)
+            cur_spares[i] = (i == 0 && q.ram_spares[0] == 0) ? q.ram_spare : q.ram_spares[i];
+
+        static thread_local CopyBatch d2h_p01, h2d_p01, d2h_p2, h2d_p2, ns_b;
+        std::vector<const Miss*> swaps, noswaps;
+        swaps.reserve(missing.size());
+        noswaps.reserve(missing.size());
+        for (const Miss& m : missing) {
+            if (m.outgoing_key >= 0) swaps.push_back(&m);
+            else noswaps.push_back(&m);
+        }
+        struct SwapAssign { int outgoing_key; int incoming_key; size_t spare_off; };
+        std::vector<SwapAssign> assigns;
+        assigns.reserve(swaps.size());
+
+        auto next_wave_len = [&](std::size_t si) -> std::size_t {
+            std::size_t w = 1;
+            while (w < (std::size_t)wave_cap && si + w < swaps.size()) {
+                const Miss& cand = *swaps[si + w];
+                const auto cand_in = ram_offset[layer * n_expert + cand.expert];
+                bool collide = false;
+                for (std::size_t k = 0; k < w; ++k) {
+                    const Miss& prev = *swaps[si + k];
+                    if (prev.slot == cand.slot || ram_offset[layer * n_expert + prev.expert] == cand_in) {
+                        collide = true;
+                        break;
+                    }
+                }
+                if (collide) break;
+                ++w;
             }
-            if (swap) spare = incoming;
+            return w;
+        };
+
+        auto push_noswaps = [&](CopyBatch& b) {
+            for (const Miss* mp : noswaps) {
+                const auto incoming = ram_offset[layer * n_expert + mp->expert];
+                size_t plane = 0;
+                for (int r = 0; r < 3; ++r) {
+                    auto* gpu = static_cast<uint8_t*>(tier.p) + q.plane[r] + size_t(mp->slot) * q.stride_r[r];
+                    const std::size_t nb = q.bytes_r[r] ? q.bytes_r[r] : q.stride_r[r];
+                    b.push_ram(*this, gpu, ram + incoming + plane, sizes[r], cudaMemcpyHostToDevice);
+                    plane += nb;
+                }
+            }
+        };
+
+        const bool overlap2 = planes_ready && planes_done[0] && plane_streams[0] && !swaps.empty();
+        if (overlap2) {
+            // 2-stream wave-batched full-duplex DMA:
+            //   - plane_streams[0] kicks ALL noswaps H2D at t=0 concurrently with copy's first swap wave D2H.
+            //   - copy owns planes 0+1 across each wave of up to n_spares disjoint spares (folding device-map
+            //     upload into the final wave's H2D batch); plane_streams[0] owns plane 2 across each wave.
+            //   - Single event join onto copy -> 1 single cudaStreamSynchronize(copy).
+            if (cudaEventRecord(planes_ready, copy) != cudaSuccess) return false;
+            if (cudaStreamWaitEvent(plane_streams[0], planes_ready, 0) != cudaSuccess) return false;
+            if (!noswaps.empty()) {
+                ns_b.clear();
+                push_noswaps(ns_b);
+                if (!ns_b.submit(plane_streams[0])) return false;
+            }
+            for (std::size_t si = 0; si < swaps.size();) {
+                const std::size_t w_cnt = next_wave_len(si);
+                const bool last_wave = (si + w_cnt == swaps.size());
+                d2h_p01.clear(); h2d_p01.clear();
+                d2h_p2.clear();  h2d_p2.clear();
+                for (std::size_t i = 0; i < w_cnt; ++i) {
+                    const Miss& m = *swaps[si + i];
+                    const int in_key = layer * n_expert + m.expert;
+                    const auto incoming = ram_offset[in_key];
+                    const size_t sp = cur_spares[i];
+                    assigns.push_back({m.outgoing_key, in_key, sp});
+                    size_t plane = 0;
+                    for (int r = 0; r < 3; ++r) {
+                        auto* gpu = static_cast<uint8_t*>(tier.p) + q.plane[r] + size_t(m.slot) * q.stride_r[r];
+                        const std::size_t nb = q.bytes_r[r] ? q.bytes_r[r] : q.stride_r[r];
+                        if (r == 2) {
+                            d2h_p2.push_ram(*this, ram + sp + plane, gpu, nb, cudaMemcpyDeviceToHost);
+                            h2d_p2.push_ram(*this, gpu, ram + incoming + plane, sizes[r], cudaMemcpyHostToDevice);
+                        } else {
+                            d2h_p01.push_ram(*this, ram + sp + plane, gpu, nb, cudaMemcpyDeviceToHost);
+                            h2d_p01.push_ram(*this, gpu, ram + incoming + plane, sizes[r], cudaMemcpyHostToDevice);
+                        }
+                        plane += nb;
+                    }
+                    cur_spares[i] = incoming;
+                }
+                if (!d2h_p01.submit(copy)) return false;
+                if (last_wave && flush_device_map && !prepare_device_map_ops(h2d_p01)) return false;
+                if (!h2d_p01.submit(copy)) return false;
+                if (!d2h_p2.submit(plane_streams[0]) || !h2d_p2.submit(plane_streams[0])) return false;
+                si += w_cnt;
+            }
+            if (cudaEventRecord(planes_done[0], plane_streams[0]) != cudaSuccess) return false;
+            if (cudaStreamWaitEvent(copy, planes_done[0], 0) != cudaSuccess) return false;
+        } else if (swaps.empty()) {
+            ns_b.clear();
+            push_noswaps(ns_b);
+            if (flush_device_map && !prepare_device_map_ops(ns_b)) return false;
+            if (!ns_b.submit(copy)) return false;
+        } else {
+            // Single-stream wave-batched fallback when plane_streams[0] is unavailable.
+            for (std::size_t si = 0; si < swaps.size();) {
+                const std::size_t w_cnt = next_wave_len(si);
+                const bool last_wave = (si + w_cnt == swaps.size());
+                d2h_p01.clear(); h2d_p01.clear();
+                for (std::size_t i = 0; i < w_cnt; ++i) {
+                    const Miss& m = *swaps[si + i];
+                    const int in_key = layer * n_expert + m.expert;
+                    const auto incoming = ram_offset[in_key];
+                    const size_t sp = cur_spares[i];
+                    assigns.push_back({m.outgoing_key, in_key, sp});
+                    size_t plane = 0;
+                    for (int r = 0; r < 3; ++r) {
+                        auto* gpu = static_cast<uint8_t*>(tier.p) + q.plane[r] + size_t(m.slot) * q.stride_r[r];
+                        const std::size_t nb = q.bytes_r[r] ? q.bytes_r[r] : q.stride_r[r];
+                        d2h_p01.push_ram(*this, ram + sp + plane, gpu, nb, cudaMemcpyDeviceToHost);
+                        h2d_p01.push_ram(*this, gpu, ram + incoming + plane, sizes[r], cudaMemcpyHostToDevice);
+                        plane += nb;
+                    }
+                    cur_spares[i] = incoming;
+                }
+                if (!d2h_p01.submit(copy)) return false;
+                if (last_wave) {
+                    push_noswaps(h2d_p01);
+                    if (flush_device_map && !prepare_device_map_ops(h2d_p01)) return false;
+                }
+                if (!h2d_p01.submit(copy)) return false;
+                si += w_cnt;
+            }
         }
         if (cudaStreamSynchronize(copy) != cudaSuccess) return false;
-        if (overlap) for (auto stream : plane_streams)
-            if (cudaStreamSynchronize(stream)!=cudaSuccess) return false;
 
         // All workers that consume the owner map see the group only after DMA.
-        for (const Miss& m : missing) {
-            if (m.outgoing_key < 0) continue; // transient overflow does not change permanent ownership
-            auto& incoming = ram_offset[layer * n_expert + m.expert];
-            ram_offset[m.outgoing_key] = q.ram_spare;
-            q.ram_spare = incoming;
-            incoming = absent;
+        for (const SwapAssign& sa : assigns) {
+            ram_offset[sa.outgoing_key] = sa.spare_off;
+            ram_offset[sa.incoming_key] = absent;
             ++exchanges;
         }
+        for (int i = 0; i < wave_cap; ++i) q.ram_spares[i] = cur_spares[i];
+        q.ram_spare = q.ram_spares[0];
         h2d_bytes += missing.size() * (sizes[0] + sizes[1] + sizes[2]);
         n_fetch += (long) missing.size();
         return true;
@@ -2602,8 +2789,9 @@ struct ExpertSlices {
     // CPU-selected experts and protected GPU hits are disjoint from this list. The device
     // owner map is published by the caller only after the copy stream has completed.
     bool transfer_exclusive(int layer,
-                            const size_t sizes[3], const std::vector<Miss>& missing) {
-        if (direct_ram_base()) return transfer_pinned_group(layer, sizes, missing);
+                            const size_t sizes[3], const std::vector<Miss>& missing,
+                            bool flush_device_map = false) {
+        if (direct_ram_base()) return transfer_pinned_group(layer, sizes, missing, flush_device_map);
         const auto& q = pools[pool_of[layer]];
         for (const Miss& m : missing) {
             const int key = layer * n_expert + m.expert;
@@ -2629,6 +2817,7 @@ struct ExpertSlices {
             h2d_bytes += sizes[0] + sizes[1] + sizes[2];
             ++n_fetch;
         }
+        if (flush_device_map && !upload_device_map()) return false;
         return true;
     }
     /// Every (block, expert) of every routing block is in a slot, so no token needs a host decision at all
@@ -3007,7 +3196,7 @@ struct ExpertSlices {
 
     bool stage_async(AsyncLayer& a, const std::vector<Miss>& missing) {
         if (missing.empty()) return true;
-        if (exclusive) return transfer_exclusive(a.block, a.stride, missing);
+        if (exclusive) return transfer_exclusive(a.block, a.stride, missing, async_device_plan);
         if (ssd_active && ssd_store && ssd_store->active()) {
             // Plan 3 S2-SSD: stage GPU misses from Direct-IO SSD store + VRAM->RAM put-back on eviction.
             int eids[kWays];
@@ -3766,9 +3955,6 @@ struct ExpertSlices {
                 if (on_cpu && !submit_cpu(a, request, on_cpu, ids)) { async_fail(23, "CPU queue busy"); break; }
             }
             if(inject || (!fast && !stage_async(a,missing))){async_fail(4,inject?"injected supply abort":"staging or DMA failed");break;}
-            if(exclusive && async_device_plan && !missing.empty() && !upload_device_map()){
-                async_fail(13,"device residency map upload failed");break;
-            }
             if(!idle_miss_pub) flag_store(&a.host->miss_ready,request);
             const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(30);
             while(flag_load(&a.host->done)!=request && !async_stop.load() && !async_error()) {
@@ -4165,6 +4351,7 @@ if(cudaStreamCreateWithPriority(&copy,cudaStreamNonBlocking,hi_p)!=cudaSuccess)r
             cudaStreamDestroy(stream);
         }
         if (planes_ready) cudaEventDestroy(planes_ready);
+        for (auto ev : planes_done) if (ev) cudaEventDestroy(ev);
         if (pinned_ram) cudaFreeHost(pinned_ram);
         for (const auto& range : registered_ram_ranges)
             (void) cudaHostUnregister(reinterpret_cast<void*>(range.first));
@@ -5688,6 +5875,9 @@ struct DenseResidency::Work {
     bool single_phase=false;
     std::vector<Buf> async_engram_rows,async_engram_valid;
     std::vector<std::size_t> async_engram_rows_cap,async_engram_valid_cap;
+    std::vector<float*> async_engram_h_rows,async_engram_h_valid;
+    std::vector<std::size_t> async_engram_h_rows_cap,async_engram_h_valid_cap;
+    cudaEvent_t async_engram_h2d_done = nullptr;
     Scratch sc;
     ExpertSlices slices;
     std::unique_ptr<PeerExpertTier> peer;
@@ -5820,6 +6010,9 @@ struct DenseResidency::Work {
             if (g != nullptr) cudaGraphExecDestroy(g);
         if (pos_pin != nullptr) cudaFreeHost(pos_pin);
         if (meta_pin != nullptr) cudaFreeHost(meta_pin);
+        if (async_engram_h2d_done != nullptr) { cudaEventDestroy(async_engram_h2d_done); async_engram_h2d_done = nullptr; }
+        for (float* p : async_engram_h_rows) if (p) cudaFreeHost(p);
+        for (float* p : async_engram_h_valid) if (p) cudaFreeHost(p);
     }
 };
 
@@ -7204,10 +7397,16 @@ bool prepare_experts(const std::string& path, const Geometry& g, const ForwardOp
             return false;
         }
         if (spare_bytes) {
+            const int want_spares = (!have_mem || required + 3 * spare_bytes + safe_headroom <= memory.available)
+                ? ExpertSlices::TierPool::kMaxSpares : 1;
             size_t total = ram_bytes;
             for (int i = 0; i < s.n_pools; ++i) {
-                s.pools[i].ram_spare = total;
-                total += s.pools[i].slot_bytes;
+                for (int sp = 0; sp < want_spares; ++sp) {
+                    s.pools[i].ram_spares[sp] = total;
+                    total += s.pools[i].slot_bytes;
+                }
+                s.pools[i].ram_spare = s.pools[i].ram_spares[0];
+                s.pools[i].n_spares = want_spares;
             }
             const auto status = cudaHostAlloc((void**)&s.pinned_ram, total, strata::hy4_flash::own::host_alloc_flags(cudaHostAllocDefault));
             if (status == cudaSuccess) {
@@ -7223,14 +7422,23 @@ bool prepare_experts(const std::string& path, const Geometry& g, const ForwardOp
                         if (cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking)!=cudaSuccess) {
                             err="cannot create expert exchange stream";return false;
                         }
-                    if (cudaEventCreateWithFlags(&s.planes_ready,cudaEventDisableTiming)!=cudaSuccess) {
+                    if (cudaEventCreateWithFlags(&s.planes_ready,cudaEventDisableTiming)!=cudaSuccess ||
+                        cudaEventCreateWithFlags(&s.planes_done[0],cudaEventDisableTiming)!=cudaSuccess ||
+                        cudaEventCreateWithFlags(&s.planes_done[1],cudaEventDisableTiming)!=cudaSuccess) {
                         err="cannot create expert exchange event";return false;
                     }
-                    std::fprintf(stderr,"HY4_FLASH_RESIDENT exchange_plane_streams=3\n");
+                    std::fprintf(stderr,"HY4_FLASH_RESIDENT exchange_plane_streams=3 spares=%d\n", want_spares);
                 }
-                std::fprintf(stderr, "HY4_FLASH_RESIDENT transport=direct pinned_bytes=%zu spare_bytes=%zu\n",
-                             total, total - ram_bytes);
+                std::fprintf(stderr, "HY4_FLASH_RESIDENT transport=direct pinned_bytes=%zu spare_bytes=%zu spares=%d\n",
+                             total, total - ram_bytes, want_spares);
             } else {
+                size_t fb_total = ram_bytes;
+                for (int i = 0; i < s.n_pools; ++i) {
+                    s.pools[i].ram_spares[0] = s.pools[i].ram_spare = fb_total;
+                    for (int sp = 1; sp < ExpertSlices::TierPool::kMaxSpares; ++sp) s.pools[i].ram_spares[sp] = 0;
+                    s.pools[i].n_spares = 1;
+                    fb_total += s.pools[i].slot_bytes;
+                }
                 std::fprintf(stderr, "HY4_FLASH_RESIDENT host pin failed: %s; using pageable pool\n",
                              cudaGetErrorString(status));
                 cudaGetLastError();
@@ -11652,7 +11860,26 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                 }
             }
             if (wk.engram && wk.engram->is_open()) {
-                if (io_mode == EngramIo::AsyncSsd && n_slots > 0 && n_slots <= EngramRows::kMaxPrioritySlots) {
+                // Plan 3 S7: defer per-layer Engram waits (1->11->21->31) on plain/eager passes,
+                // but ALWAYS pre-wait and pre-upload before whole-pass CUDA graph capture or replay
+                // so no graph captures a cudaMemcpyAsync from stack-local engram_rows[il].data().
+                // On graph capture/replay, coalesce all 4 tables into a single worker-thread
+                // prefetch_layer(0)+wait_layer(0) burst so hFile/hIocp stays strictly single-threaded
+                // on worker_loop (avoids Windows IOCP cross-thread prefill stall).
+                const bool next_idx_engaged =
+                    wk.idx != nullptr && opt.cache != nullptr &&
+                    indexer_plan(g.idx_top_k, g.idx_kpool, g.idx_select_tail, base_pos, nt).engaged;
+                const bool idx_will_flip =
+                    wk.idx != nullptr && !g_layer_major && next_idx_engaged != wk.idx_engaged;
+                const bool will_use_graph = graphs_enabled() && wk.warm && !g_layer_major &&
+                    ((!idx_will_flip && async_option && (wk.token_graph != nullptr || wk.token_warm)) ||
+                     (verify_prepare && nt >= 1 && nt <= DflyDrafter::kMaxK + 1 &&
+                      (wk.verify_graphs[(std::size_t)(nt - 1) * 2 + (next_idx_engaged ? 1 : 0)].exec != nullptr ||
+                       wk.verify_graphs[(std::size_t)(nt - 1) * 2 + (next_idx_engaged ? 1 : 0)].warm)) ||
+                     (!idx_will_flip && opt.speculative && opt.decode_equivalent &&
+                      nt >= 1 && nt <= DflyDrafter::kMaxK + 1 &&
+                      (wk.window_graph[nt].exec != nullptr || wk.window_graph[nt].warm)));
+                if (io_mode == EngramIo::AsyncSsd && !will_use_graph && n_slots > 0 && n_slots <= EngramRows::kMaxPrioritySlots) {
                     // Submit deterministic async reads in consumption priority order (1 -> 11 -> 21 -> 31).
                     for (int s = 0; s < n_slots; ++s) {
                         const auto& sids = slot_ids[(std::size_t) s];
@@ -11664,42 +11891,21 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                             return false;
                         }
                     }
-                    // Plan 3 S7: defer per-layer Engram waits (1->11->21->31) on plain/eager passes,
-                    // but ALWAYS pre-wait and pre-upload before whole-pass CUDA graph capture or replay
-                    // so no graph captures a cudaMemcpyAsync from stack-local engram_rows[il].data().
-                    const bool next_idx_engaged =
-                        wk.idx != nullptr && opt.cache != nullptr &&
-                        indexer_plan(g.idx_top_k, g.idx_kpool, g.idx_select_tail, base_pos, nt).engaged;
-                    const bool idx_will_flip =
-                        wk.idx != nullptr && !g_layer_major && next_idx_engaged != wk.idx_engaged;
-                    const bool will_use_graph = graphs_enabled() && wk.warm && !g_layer_major &&
-                        ((!idx_will_flip && async_option && (wk.token_graph != nullptr || wk.token_warm)) ||
-                         (verify_prepare && nt >= 1 && nt <= DflyDrafter::kMaxK + 1 &&
-                          (wk.verify_graphs[(std::size_t)(nt - 1) * 2 + (next_idx_engaged ? 1 : 0)].exec != nullptr ||
-                           wk.verify_graphs[(std::size_t)(nt - 1) * 2 + (next_idx_engaged ? 1 : 0)].warm)) ||
-                         (!idx_will_flip && opt.speculative && opt.decode_equivalent &&
-                          nt >= 1 && nt <= DflyDrafter::kMaxK + 1 &&
-                          (wk.window_graph[nt].exec != nullptr || wk.window_graph[nt].warm)));
-                    if (!will_use_graph) {
-                        engram_deferred_wait = true;
-                        read = true;
-                    } else {
-                        for (int s = 0; s < n_slots; ++s) {
-                            std::string e;
-                            if (!wk.engram->wait_layer(s, e)) {
-                                err = "forward_prefill: async Engram wait failed: " + e;
-                                return false;
-                            }
-                            const int il = engram_slot_block[(std::size_t) s];
-                            const std::size_t n_rows_slot = slot_ids[(std::size_t) s].size();
-                            const uint8_t* rawp = engram_async_raw[(std::size_t) s].data();
-                            float* dst_base = engram_rows[(std::size_t) il].data();
-                            for (std::size_t ri = 0; ri < n_rows_slot; ++ri) {
-                                dequant_engram_row(rawp + ri * (std::size_t) row_bytes, dst_base + ri * (std::size_t) head_dim);
-                            }
-                        }
-                        read = true;
+                    engram_deferred_wait = true;
+                    read = true;
+                } else if (io_mode == EngramIo::AsyncSsd && will_use_graph && n_slots > 0) {
+                    std::vector<int64_t> want_ids(jobs.size());
+                    for (std::size_t i = 0; i < jobs.size(); ++i) want_ids[i] = jobs[i].id;
+                    wk.engram_raw.resize(jobs.size() * (std::size_t) row_bytes);
+                    std::string e;
+                    if (!wk.engram->prefetch_layer(0, want_ids.data(), want_ids.size(), wk.engram_raw.data(), e) ||
+                        !wk.engram->wait_layer(0, e)) {
+                        err = "forward_prefill: coalesced async Engram gather failed: " + e;
+                        return false;
                     }
+                    for (std::size_t i = 0; i < jobs.size(); ++i)
+                        dequant_job(i, wk.engram_raw.data() + i * (std::size_t) row_bytes);
+                    read = true;
                 } else {
                     std::vector<int64_t> want_ids(jobs.size());
                     for (std::size_t i = 0; i < jobs.size(); ++i) want_ids[i] = jobs[i].id;
@@ -11773,7 +11979,22 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         if(wk.async_engram_rows.size()!=(std::size_t)n_blocks) {
             wk.async_engram_rows.resize(n_blocks);wk.async_engram_valid.resize(n_blocks);
             wk.async_engram_rows_cap.resize(n_blocks);wk.async_engram_valid_cap.resize(n_blocks);
+            wk.async_engram_h_rows.resize(n_blocks,nullptr);wk.async_engram_h_valid.resize(n_blocks,nullptr);
+            wk.async_engram_h_rows_cap.resize(n_blocks,0);wk.async_engram_h_valid_cap.resize(n_blocks,0);
         }
+        // Strictly gate pinned Engram staging & batching to decode (nt <= kWindowTokens) so large prefill
+        // allocations never steal host RAM from HY4_FLASH_LM8K_PIPE or batch pageable prefill buffers.
+        const bool pin_engram = (nt <= kWindowTokens);
+        if(pin_engram && wk.async_engram_h2d_done!=nullptr) {
+            const cudaError_t qrc=cudaEventQuery(wk.async_engram_h2d_done);
+            if(qrc==cudaErrorNotReady && cudaEventSynchronize(wk.async_engram_h2d_done)!=cudaSuccess){
+                err="async Engram staging sync failed";return false;
+            } else if(qrc!=cudaSuccess && qrc!=cudaErrorNotReady) {
+                cudaGetLastError();
+            }
+        }
+        ExpertSlices::CopyBatch eng_batch;
+        bool used_pin=false;
         for(int ei=0;ei<n_blocks;++ei)if(!engram_rows[ei].empty()) {
             const std::size_t rb=engram_rows[ei].size()*sizeof(float),vb=engram_valid[ei].size()*sizeof(float);
             if(wk.async_engram_rows_cap[ei]<rb || wk.async_engram_valid_cap[ei]<vb) {
@@ -11785,11 +12006,57 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                 if(wk.async_engram_rows_cap[ei]<rb){wk.async_engram_rows[ei]=Buf(rb);wk.async_engram_rows_cap[ei]=rb;}
                 if(wk.async_engram_valid_cap[ei]<vb){wk.async_engram_valid[ei]=Buf(vb);wk.async_engram_valid_cap[ei]=vb;}
             }
-            if(!wk.async_engram_rows[ei].p || !wk.async_engram_valid[ei].p ||
-               (!engram_deferred_wait && cudaMemcpyAsync(wk.async_engram_rows[ei].p,engram_rows[ei].data(),rb,cudaMemcpyHostToDevice,stream)!=cudaSuccess) ||
-               cudaMemcpyAsync(wk.async_engram_valid[ei].p,engram_valid[ei].data(),vb,cudaMemcpyHostToDevice,stream)!=cudaSuccess){
-                err="async Engram preupload failed";return false;
+            if(!wk.async_engram_rows[ei].p || !wk.async_engram_valid[ei].p){
+                err="async Engram preupload alloc failed";return false;
             }
+            if(!pin_engram) {
+                if((!engram_deferred_wait && cudaMemcpyAsync(wk.async_engram_rows[ei].p,engram_rows[ei].data(),rb,cudaMemcpyHostToDevice,stream)!=cudaSuccess) ||
+                   cudaMemcpyAsync(wk.async_engram_valid[ei].p,engram_valid[ei].data(),vb,cudaMemcpyHostToDevice,stream)!=cudaSuccess){
+                    err="async Engram preupload failed";return false;
+                }
+                continue;
+            }
+            const void* src_r=engram_rows[ei].data();
+            const void* src_v=engram_valid[ei].data();
+            if(wk.async_engram_h_rows_cap[ei]<rb) {
+                if(wk.async_engram_h_rows[ei]) cudaFreeHost(wk.async_engram_h_rows[ei]);
+                wk.async_engram_h_rows[ei]=nullptr;wk.async_engram_h_rows_cap[ei]=0;
+                void* hp=nullptr;
+                if(cudaHostAlloc(&hp,rb,own::host_alloc_flags(cudaHostAllocDefault))==cudaSuccess){
+                    wk.async_engram_h_rows[ei]=static_cast<float*>(hp);
+                    wk.async_engram_h_rows_cap[ei]=rb;
+                } else cudaGetLastError();
+            }
+            if(wk.async_engram_h_valid_cap[ei]<vb) {
+                if(wk.async_engram_h_valid[ei]) cudaFreeHost(wk.async_engram_h_valid[ei]);
+                wk.async_engram_h_valid[ei]=nullptr;wk.async_engram_h_valid_cap[ei]=0;
+                void* hp=nullptr;
+                if(cudaHostAlloc(&hp,vb,own::host_alloc_flags(cudaHostAllocDefault))==cudaSuccess){
+                    wk.async_engram_h_valid[ei]=static_cast<float*>(hp);
+                    wk.async_engram_h_valid_cap[ei]=vb;
+                } else cudaGetLastError();
+            }
+            if(!engram_deferred_wait && wk.async_engram_h_rows[ei]){
+                std::memcpy(wk.async_engram_h_rows[ei],src_r,rb);
+                src_r=wk.async_engram_h_rows[ei];
+                used_pin=true;
+            }
+            if(wk.async_engram_h_valid[ei]){
+                std::memcpy(wk.async_engram_h_valid[ei],src_v,vb);
+                src_v=wk.async_engram_h_valid[ei];
+                used_pin=true;
+            }
+            if(!engram_deferred_wait) eng_batch.push(wk.async_engram_rows[ei].p,src_r,rb);
+            eng_batch.push(wk.async_engram_valid[ei].p,src_v,vb);
+        }
+        if(pin_engram && !eng_batch.submit(stream)){
+            err="async Engram preupload failed";return false;
+        }
+        if(used_pin) {
+            if(wk.async_engram_h2d_done==nullptr)
+                (void)cudaEventCreateWithFlags(&wk.async_engram_h2d_done,cudaEventDisableTiming);
+            if(wk.async_engram_h2d_done!=nullptr)
+                (void)cudaEventRecord(wk.async_engram_h2d_done,stream);
         }
     }
 
