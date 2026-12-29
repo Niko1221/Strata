@@ -95,6 +95,10 @@ public:
     void begin_layer(int l, int T, int topk, const int32_t* ids, const float* pred, const float* pred2 = nullptr);
     void finish_layer();
     bool pending(int l, int e) const;
+#if defined(STRATA_Q4_LITE)
+    // #12066: Fills is_miss[i] = true iff expert ids[i] at layer l is not resident or in-flight (opt-in STRATA_ROUTE_TAIL_SKIP).
+    void check_misses(int l, int n, const int32_t* ids, bool* is_miss);
+#endif
     // the smap value expert e of ordinal l has, or will have once its read completes (~0 when it has no slot)
     uint32_t slot_code_of(int l, int e) const {
         const int s = where_[(size_t) (l * 512 + e)];

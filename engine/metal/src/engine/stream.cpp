@@ -1000,6 +1000,16 @@ void ExpertStream::at_layer(int l, int T, int topk, const int32_t* ids, const fl
     finish_layer();
 }
 
+#if defined(STRATA_Q4_LITE)
+void ExpertStream::check_misses(int l, int n, const int32_t* ids, bool* is_miss) {
+    std::lock_guard<std::mutex> g(mu_);
+    for (int i = 0; i < n; ++i) {
+        const int e = ids[i];
+        is_miss[i] = (e >= 0 && e < NE && l >= 0 && l < nl_) ? (where_[(size_t) (l * NE + e)] < 0) : false;
+    }
+}
+#endif
+
 bool ExpertStream::pending(int l, int e) const {
     if (l != pend_l_) return false;
     const int s = where_[(size_t) (l * NE + e)];
