@@ -35361,7 +35361,7 @@ int main(int argc, char** argv) {
             static thread_local strata::core::R9700BigramSuffix srv_bigram;
             const bool srv_dink_on = (req_df2 || srv_mtp_tree) && strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_DF2_DINK", true) && !o.draft_conf_set;
 #ifdef STRATA_RTX30_CUDA
-            const bool srv_rtx30_ev_on = (srv_df2_cal_tree && !srv_dink_on && !o.draft_conf_set) ||
+            const bool srv_rtx30_ev_on = strata::spec::cal_tree16_server_ev_enabled(srv_df2_cal_tree, srv_dink_on, o.draft_conf_set, o.draft_conf) ||
                 ((req_df2 || use_mtp) &&
                  ((!o.draft_conf_set && strata::core::rtx30_q4_feature_fast("STRATA_RTX30_Q4_SPEC_EV", true)) ||
                   (strata::core::rtx30_q4_active() && ::strata::program::RuntimeConfig::value("STRATA_RTX30_Q4_SPEC_EV") != nullptr &&
@@ -36750,18 +36750,26 @@ int main(int argc, char** argv) {
 #ifdef STRATA_RTX30_CUDA
                         const double tree_draft_saved = sam_fast_skip_round ? (df2.sparse_kv_enabled() ? 1.48 : 1.05) : 0.0;
                         if (srv_rtx30_ev_on) srv_rtx30_ev.set_context(p);
-                        int T_tree = (!srv_rtx30_ev_on && o.draft_conf_set && o.draft_conf <= 0.0)
+                        int T_tree = 1;
+                        switch (strata::spec::select_tree16_width_policy(
+                            srv_df2_cal_tree, srv_rtx30_ev_on, o.draft_conf_set, o.draft_conf)) {
+                        case strata::spec::Tree16WidthPolicy::FullCap:
+                            T_tree = std::min(tree_cap, srv_tree16.T);
+                            break;
+                        case strata::spec::Tree16WidthPolicy::CalibratedEv:
+                            srv_used_tree16_ev = true;
+                            T_tree = choose_cal_tree16_T(srv_rtx30_ev, srv_tree16, tree_cap, tree_draft_saved);
+                            break;
+                        case strata::spec::Tree16WidthPolicy::LegacyRtx30Ev:
+                            T_tree = srv_rtx30_ev.choose_tree16_T(srv_tree16, tree_cap, tree_draft_saved);
+                            break;
+                        case strata::spec::Tree16WidthPolicy::Dinkelbach:
+                            T_tree = srv_dink.choose_tree16_T(srv_tree16, tree_cap, sam_fast_skip_round ? (df2.sparse_kv_enabled() ? 1.48 : 1.25) : 0.0);
+                            break;
+                        }
 #else  // not STRATA_RTX30_CUDA: the base text
                         int T_tree = (o.draft_conf_set && o.draft_conf <= 0.0)
-#endif  // STRATA_RTX30_CUDA
                             ? std::min(tree_cap, srv_tree16.T)
-#ifdef STRATA_RTX30_CUDA
-                            : (srv_df2_cal_tree && srv_rtx30_ev_on
-                                   ? (srv_used_tree16_ev = true, choose_cal_tree16_T(srv_rtx30_ev, srv_tree16, tree_cap, tree_draft_saved))
-                                   : srv_rtx30_ev_on
-                                         ? srv_rtx30_ev.choose_tree16_T(srv_tree16, tree_cap, tree_draft_saved)
-                                         : srv_dink.choose_tree16_T(srv_tree16, tree_cap, sam_fast_skip_round ? (df2.sparse_kv_enabled() ? 1.48 : 1.25) : 0.0));
-#else  // not STRATA_RTX30_CUDA: the base text
                             : srv_dink.choose_tree16_T(srv_tree16, tree_cap, sam_fast_skip_round ? (df2.sparse_kv_enabled() ? 1.48 : 1.25) : 0.0);
 #endif  // STRATA_RTX30_CUDA
                         if (T_tree >= 2 && (!srv_tree16.is_linear_prefix(T_tree) || T_tree - 1 > (int) drafts.size())) {
@@ -40903,7 +40911,9 @@ int main(int argc, char** argv) {
                 if (tree_cap >= 2) {
 #ifdef STRATA_RTX30_CUDA
                     cli_cal_ev.set_context(p);
-                    const int T_tree = (o.draft_conf_set && o.draft_conf <= 0.0)
+                    const int T_tree = (strata::spec::select_tree16_width_policy(
+                                            true, true, o.draft_conf_set, o.draft_conf) ==
+                                        strata::spec::Tree16WidthPolicy::FullCap)
                         ? tree_cap
                         : (cli_used_tree16_ev = true, choose_cal_tree16_T(cli_cal_ev, cur_tree16, tree_cap, 0.0));
 #else

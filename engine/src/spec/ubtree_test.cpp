@@ -464,8 +464,41 @@ int main() {
             // df = 8; critical p=0.001 threshold is 26.12
             check(chi2 < 26.12, "exp_race_joint: 200k-trial 2-token joint distribution passes chi2 (df=8)");
         }
+
+        // 12. Unified server/CLI Tree-16 width policy across --draft-conf modes
+        {
+            using P = strata::spec::Tree16WidthPolicy;
+            using strata::spec::cal_tree16_server_ev_enabled;
+            using strata::spec::select_tree16_width_policy;
+
+            // Calibrated Tree-16, --draft-conf omitted: server EV enabled, both server and CLI choose CalibratedEv.
+            check(cal_tree16_server_ev_enabled(true, false, false, 0.0), "width_policy: cal omitted enables server EV");
+            check(select_tree16_width_policy(true, true, false, 0.0) == P::CalibratedEv, "width_policy: cal omitted EV on -> CalibratedEv");
+            check(select_tree16_width_policy(true, true, false, 0.0) == select_tree16_width_policy(true, true, false, 0.0), "width_policy: cal omitted server == CLI");
+
+            // Calibrated Tree-16, --draft-conf 0.35 (server default from drafting.py): server EV enabled without STRATA_RTX30_Q4_SPEC_EV=1.
+            check(cal_tree16_server_ev_enabled(true, false, true, 0.35), "width_policy: cal conf=0.35 enables server EV");
+            check(select_tree16_width_policy(true, true, true, 0.35) == P::CalibratedEv, "width_policy: cal conf=0.35 EV on -> CalibratedEv");
+            check(select_tree16_width_policy(true, false, true, 0.35) == P::FullCap, "width_policy: cal conf=0.35 EV off -> FullCap");
+
+            // Calibrated Tree-16, explicit --draft-conf 0: always FullCap even when STRATA_RTX30_Q4_SPEC_EV=1 forces EV on.
+            check(!cal_tree16_server_ev_enabled(true, false, true, 0.0), "width_policy: cal conf=0 disables server EV");
+            check(select_tree16_width_policy(true, false, true, 0.0) == P::FullCap, "width_policy: cal conf=0 EV off -> FullCap");
+            check(select_tree16_width_policy(true, true, true, 0.0) == P::FullCap, "width_policy: cal conf=0 EV on -> FullCap");
+
+            // Calibrated Tree-16 with Dinkelbach active: cal_tree16_server_ev_enabled returns false.
+            check(!cal_tree16_server_ev_enabled(true, true, false, 0.0), "width_policy: cal dink_on disables server EV");
+            check(!cal_tree16_server_ev_enabled(true, true, true, 0.35), "width_policy: cal dink_on conf=0.35 disables server EV");
+
+            // Non-calibrated legacy paths preserved verbatim.
+            check(!cal_tree16_server_ev_enabled(false, false, false, 0.0), "width_policy: legacy never enables cal server EV");
+            check(select_tree16_width_policy(false, false, true, 0.35) == P::Dinkelbach, "width_policy: legacy EV off conf=0.35 -> Dinkelbach");
+            check(select_tree16_width_policy(false, false, true, 0.0) == P::FullCap, "width_policy: legacy EV off conf=0 -> FullCap");
+            check(select_tree16_width_policy(false, true, true, 0.0) == P::LegacyRtx30Ev, "width_policy: legacy EV on conf=0 -> LegacyRtx30Ev");
+            check(select_tree16_width_policy(false, true, true, 0.35) == P::LegacyRtx30Ev, "width_policy: legacy EV on conf=0.35 -> LegacyRtx30Ev");
+        }
     }
 
-    if (g_fail == 0) std::printf("ubtree_test: OK (1000/1000 exact DP + 5914/5914 DFS ops + regime gate + cal Tree-16 + 10k DFS + pen + chi2)\n");
+    if (g_fail == 0) std::printf("ubtree_test: OK (1000/1000 exact DP + 5914/5914 DFS ops + regime gate + cal Tree-16 + 10k DFS + pen + chi2 + width policy)\n");
     return g_fail ? 1 : 0;
 }

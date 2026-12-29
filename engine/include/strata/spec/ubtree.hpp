@@ -610,4 +610,45 @@ struct UbTreeRegimeGate {
     }
 };
 
+enum class Tree16WidthPolicy : uint8_t {
+    FullCap = 0,
+    CalibratedEv = 1,
+    LegacyRtx30Ev = 2,
+    Dinkelbach = 3,
+};
+
+/// Unified width-selection policy after TreePlan16 construction (shared by server and CLI).
+/// - When calibrated Tree-16 is active:
+///   * explicit --draft-conf <= 0 always disables adaptive pruning and uses FullCap
+///     (even when STRATA_RTX30_Q4_SPEC_EV=1 is also set);
+///   * omitted or positive --draft-conf (including strata_control/drafting.py's 0.35
+///     default) selects CalibratedEv (choose_cal_tree16_T) when rtx30_ev_on is true.
+/// - When calibrated Tree-16 is inactive, preserves legacy !rtx30_ev_on gating and
+///   LegacyRtx30Ev vs Dinkelbach dispatch.
+inline constexpr Tree16WidthPolicy select_tree16_width_policy(
+    bool cal_tree_active,
+    bool rtx30_ev_on,
+    bool draft_conf_set,
+    double draft_conf) {
+    const bool explicit_zero_conf = draft_conf_set && draft_conf <= 0.0;
+    if (cal_tree_active) {
+        if (explicit_zero_conf) return Tree16WidthPolicy::FullCap;
+        return rtx30_ev_on ? Tree16WidthPolicy::CalibratedEv : Tree16WidthPolicy::FullCap;
+    }
+    if (!rtx30_ev_on && explicit_zero_conf) return Tree16WidthPolicy::FullCap;
+    return rtx30_ev_on ? Tree16WidthPolicy::LegacyRtx30Ev : Tree16WidthPolicy::Dinkelbach;
+}
+
+/// Whether calibrated Tree-16 enables Rtx30SpecSelector EV tracking in server mode.
+/// True whenever calibrated Tree-16 is active, Dinkelbach is off, and explicit
+/// --draft-conf <= 0 is not forcing full cap (so positive --draft-conf such as 0.35
+/// reaches CalibratedEv without requiring STRATA_RTX30_Q4_SPEC_EV=1).
+inline constexpr bool cal_tree16_server_ev_enabled(
+    bool cal_tree_active,
+    bool dink_on,
+    bool draft_conf_set,
+    double draft_conf) {
+    return cal_tree_active && !dink_on && !(draft_conf_set && draft_conf <= 0.0);
+}
+
 }  // namespace strata::spec
