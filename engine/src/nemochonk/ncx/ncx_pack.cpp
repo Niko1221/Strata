@@ -504,7 +504,7 @@ bool Pack::read_sec1(std::string& err, int threads) {
         });
     for (auto& x : th) x.join();
     if (!ok) { anon_free(m, sec_len[1]); err = "Section 1 read failed"; return false; }
-#if !defined(_WIN32)
+#if !defined(_WIN32) && defined(POSIX_FADV_DONTNEED)
     if (fd >= 0 && sec_len[1] > 0) (void)::posix_fadvise(fd, (off_t)sec_off[1], (off_t)sec_len[1], POSIX_FADV_DONTNEED);
 #endif
     sec1buf = (uint8_t*)m;

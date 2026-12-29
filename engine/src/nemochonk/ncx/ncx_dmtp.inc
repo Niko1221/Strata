@@ -194,7 +194,7 @@ bool Engine::load_dmtp(const std::string& path) {
                 const size_t n = (size_t)std::min<uint64_t>(CH, n4 - o);
                 hb.resize(n);
                 if (!m.pack.pread_all(hb.data(), m.pack.sec_off[4] + o, n)) { std::fprintf(stderr, "dmtp5 expert read failed\n"); return false; }
-#if !defined(_WIN32)
+#if !defined(_WIN32) && defined(POSIX_FADV_DONTNEED)
                 if (m.pack.fd >= 0) (void)::posix_fadvise(m.pack.fd, (off_t)(m.pack.sec_off[4] + o), (off_t)n, POSIX_FADV_DONTNEED);
 #endif
                 CK(cudaMemcpy(m.d_sec4 + o, hb.data(), n, cudaMemcpyHostToDevice));
