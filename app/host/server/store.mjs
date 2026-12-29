@@ -1,7 +1,8 @@
 import './sandbox-start.mjs';    // before the state folder is chosen below
 import { migrateSetup } from './setup.mjs';
 /** Tiny persisted state for the host: one JSON file under STRATA_HOME. */
-import { accessSync, constants, mkdirSync, readFileSync, writeFileSync, existsSync, realpathSync, readdirSync, statSync, statfsSync, symlinkSync } from 'node:fs';
+import { accessSync, constants, mkdirSync, existsSync, realpathSync, readdirSync, statSync, statfsSync, symlinkSync } from 'node:fs';
+import { atStart, readJsonOrSetAside, replaceFile, saveOrKeep } from './atomic-file.mjs';
 import { alignModels, isDriveRoot, libraryFolderFromPick, makeFolder } from './model-folder.mjs';
 import { dirname, isAbsolute, join, parse, relative, resolve } from 'node:path';
 import { homedir } from 'node:os';
@@ -51,13 +52,15 @@ const DEFAULTS = {
 };
 
 function read() {
-  try {
-    if (!existsSync(STATE_FILE)) return structuredClone(DEFAULTS);
-    const parsed = JSON.parse(readFileSync(STATE_FILE, 'utf8'));
-    return { ...structuredClone(DEFAULTS), ...parsed, setup: migrateSetup(parsed.setup) };
-  } catch {
-    return structuredClone(DEFAULTS);
+  let parsed;
+  try { parsed = readJsonOrSetAside(STATE_FILE, console.error, { wait: atStart, valid: v => v !== null && typeof v === 'object' && !Array.isArray(v) }); }
+  catch (e) {
+    // Without its settings Strata would start as if it were new, and the next save would write over them.
+    console.error(`[strata] Strata cannot open its settings. Another program is using ${STATE_FILE} (${e.code ?? e.message}). Close that program or wait a moment, then start Strata again. Nothing was changed.`);
+    process.exit(1);
   }
+  if (!parsed) return structuredClone(DEFAULTS);
+  return { ...structuredClone(DEFAULTS), ...parsed, setup: migrateSetup(parsed.setup) };
 }
 
 let state = read();
@@ -137,7 +140,7 @@ export function changeModelsDirectory(directory) {
   const installedByDirectory = { ...state.installedByDirectory, [MODELS_DIR]: state.installed ?? {} };
   const updated = { ...state, modelsDir: next, installedByDirectory, installed: installedByDirectory[next] ?? {}, current: null, loaded: null };
   // Commit the preference before exposing it; a persistence error leaves the old library active.
-  writeFileSync(STATE_FILE, JSON.stringify(updated, null, 2));
+  replaceFile(STATE_FILE, JSON.stringify(updated, null, 2));
   state = updated; MODELS_DIR = next;
   return true;
 }
@@ -146,18 +149,19 @@ export function get() {
   return state;
 }
 
-export function save() {
-  try {
-    writeFileSync(STATE_FILE, JSON.stringify(state, null, 2));
-  } catch (err) {
-    console.error('[strata] could not persist state:', err.message);
-  }
-}
+export const save = () => saveOrKeep(STATE_FILE, () => JSON.stringify(state, null, 2));
 
 export function update(patch) {
   state = { ...state, ...patch };
   save();
   return state;
+}
+
+/** For operations that must roll back on disk errors, e.g. a skill with a workspace restriction. */
+export function updatePersisted(patch) {
+  const next = { ...state, ...patch };
+  replaceFile(STATE_FILE, JSON.stringify(next, null, 2));
+  state = next;
 }
 
 export function diskFreeGb(path = HOME) {

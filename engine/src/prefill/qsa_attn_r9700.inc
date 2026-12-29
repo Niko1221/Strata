@@ -184,6 +184,7 @@ struct SmemPaQ8Tight {
     uint8_t  sValid[PA_WCH];         //     16 B
 };
 
+template <bool OUT_BF16>
 __global__ void __launch_bounds__(256, 2)
 qsa_prompt_attn_q8_r9700_kernel(const float* __restrict__ q, strata::kernels::QsaAttnPools p,
                                 const int32_t* __restrict__ steps,
@@ -453,7 +454,8 @@ qsa_prompt_attn_q8_r9700_kernel(const float* __restrict__ q, strata::kernels::Qs
                 const int d = j * 16 + col;
                 const float v = acc[qt][j][i] * inv;
                 const float g_val = __ldg(gbase + d);
-                obase[d] = bf(v / (1.0f + __expf(-g_val)));
+                const float out_v = v / (1.0f + __expf(-g_val));
+                obase[d] = OUT_BF16 ? bf(out_v) : hf_sat(out_v);
             }
         }
     }
@@ -589,6 +591,7 @@ struct SmemPaQ4Tight {
 };
 
 // Kernel 4: 3-CTA/CU Shared-KV Q_BLK=4 WMMA QSA Prompt Attention (1 WMMA M-tile/warp -> ~110 VGPRs, PRIV=0).
+template <bool OUT_BF16>
 __global__ void __launch_bounds__(256, 3)
 qsa_prompt_attn_q4_r9700_kernel(const float* __restrict__ q, strata::kernels::QsaAttnPools p,
                                 const int32_t* __restrict__ steps,
@@ -850,7 +853,8 @@ qsa_prompt_attn_q4_r9700_kernel(const float* __restrict__ q, strata::kernels::Qs
                 const int d = j * 16 + col;
                 const float v = acc[j][i] * inv;
                 const float g_val = __ldg(gbase + d);
-                obase[d] = bf(v / (1.0f + __expf(-g_val)));
+                const float out_v = v / (1.0f + __expf(-g_val));
+                obase[d] = OUT_BF16 ? bf(out_v) : hf_sat(out_v);
             }
         }
     }
@@ -866,7 +870,7 @@ qsa_prompt_attn_q4_r9700_kernel(const float* __restrict__ q, strata::kernels::Qs
 bool qsa_prompt_attn_q8_r9700(const float* q, const strata::kernels::QsaAttnPools& pools, const int32_t* ids,
                               const int32_t* steps, int64_t cap, const strata::kernels::QsaShapes& s,
                               const float* qf, uint16_t* o16, int64_t ld16, int64_t n_q, int64_t max_kv,
-                              void* scratch_attn, void* stream) {
+                              void* scratch_attn, void* stream, bool* out_bf16) {
 #if defined(__HIPCC__)
     const int pa_q8_max_kv = strata::core::r9700_pf_sub_int("STRATA_R9700_Q4_PF_PA_Q8_MAXKV", 4096);
     if (n_q < 64 || max_kv <= 0 || max_kv > pa_q8_max_kv ||
@@ -887,13 +891,21 @@ bool qsa_prompt_attn_q8_r9700(const float* q, const strata::kernels::QsaAttnPool
     r9700_qsa_pa::qsa_union_q8_r9700_kernel<<<u_blks, 256, 0, st>>>(ids, steps, cap, n_q, n_grp, u_cnt, u_entries);
     const float scale_log2 = 1.4426950408889634f / sqrtf((float) r9700_qsa_pa::PA_HD);
     const dim3 grid((unsigned) n_grp, (unsigned) s.n_head_kv);
-    r9700_qsa_pa::qsa_prompt_attn_q8_r9700_kernel<<<grid, 256, 0, st>>>(
-        q, pools, steps, u_cnt, u_entries, (int) n_q, (int) s.n_head_kv, (int) s.page_size, scale_log2, qf, o16, ld16);
+    static const bool r97_pa_bf16 = strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_W16_BF16", false);
+    const bool do_bf16 = (out_bf16 != nullptr) && r97_pa_bf16;
+    if (do_bf16) {
+        r9700_qsa_pa::qsa_prompt_attn_q8_r9700_kernel<true><<<grid, 256, 0, st>>>(
+            q, pools, steps, u_cnt, u_entries, (int) n_q, (int) s.n_head_kv, (int) s.page_size, scale_log2, qf, o16, ld16);
+    } else {
+        r9700_qsa_pa::qsa_prompt_attn_q8_r9700_kernel<false><<<grid, 256, 0, st>>>(
+            q, pools, steps, u_cnt, u_entries, (int) n_q, (int) s.n_head_kv, (int) s.page_size, scale_log2, qf, o16, ld16);
+    }
+    if (out_bf16) *out_bf16 = do_bf16;
     check("qsa_prompt_attn_q8_r9700");
     return true;
 #else
     (void) q; (void) pools; (void) ids; (void) steps; (void) cap; (void) s;
-    (void) qf; (void) o16; (void) ld16; (void) n_q; (void) max_kv; (void) scratch_attn; (void) stream;
+    (void) qf; (void) o16; (void) ld16; (void) n_q; (void) max_kv; (void) scratch_attn; (void) stream; (void) out_bf16;
     return false;
 #endif
 }
@@ -902,7 +914,7 @@ bool qsa_prompt_attn_q8_r9700(const float* q, const strata::kernels::QsaAttnPool
 bool qsa_prompt_attn_q4_r9700(const float* q, const strata::kernels::QsaAttnPools& pools, const int32_t* ids,
                               const int32_t* steps, int64_t cap, const strata::kernels::QsaShapes& s,
                               const float* qf, uint16_t* o16, int64_t ld16, int64_t n_q, int64_t max_kv,
-                              void* scratch_attn, void* stream) {
+                              void* scratch_attn, void* stream, bool* out_bf16) {
 #if defined(__HIPCC__)
     const int pa_q4_max_kv = strata::core::r9700_pf_sub_int("STRATA_R9700_Q4_PF_PA_Q4_MAXKV", 4096);
     if (n_q < 64 || max_kv <= 0 || max_kv > pa_q4_max_kv ||
@@ -923,13 +935,21 @@ bool qsa_prompt_attn_q4_r9700(const float* q, const strata::kernels::QsaAttnPool
     r9700_qsa_pa::qsa_union_q4_r9700_kernel<<<u_blks, 256, 0, st>>>(ids, steps, cap, n_q, n_grp, u_cnt, u_entries);
     const float scale_log2 = 1.4426950408889634f / sqrtf((float) r9700_qsa_pa::PA_HD);
     const dim3 grid((unsigned) n_grp, (unsigned) s.n_head_kv);
-    r9700_qsa_pa::qsa_prompt_attn_q4_r9700_kernel<<<grid, 256, 0, st>>>(
-        q, pools, steps, u_cnt, u_entries, (int) n_q, (int) s.n_head_kv, (int) s.page_size, scale_log2, qf, o16, ld16);
+    static const bool r97_pa_bf16 = strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_W16_BF16", false);
+    const bool do_bf16 = (out_bf16 != nullptr) && r97_pa_bf16;
+    if (do_bf16) {
+        r9700_qsa_pa::qsa_prompt_attn_q4_r9700_kernel<true><<<grid, 256, 0, st>>>(
+            q, pools, steps, u_cnt, u_entries, (int) n_q, (int) s.n_head_kv, (int) s.page_size, scale_log2, qf, o16, ld16);
+    } else {
+        r9700_qsa_pa::qsa_prompt_attn_q4_r9700_kernel<false><<<grid, 256, 0, st>>>(
+            q, pools, steps, u_cnt, u_entries, (int) n_q, (int) s.n_head_kv, (int) s.page_size, scale_log2, qf, o16, ld16);
+    }
+    if (out_bf16) *out_bf16 = do_bf16;
     check("qsa_prompt_attn_q4_r9700");
     return true;
 #else
     (void) q; (void) pools; (void) ids; (void) steps; (void) cap; (void) s;
-    (void) qf; (void) o16; (void) ld16; (void) n_q; (void) max_kv; (void) scratch_attn; (void) stream;
+    (void) qf; (void) o16; (void) ld16; (void) n_q; (void) max_kv; (void) scratch_attn; (void) stream; (void) out_bf16;
     return false;
 #endif
 }

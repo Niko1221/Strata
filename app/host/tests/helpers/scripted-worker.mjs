@@ -40,7 +40,8 @@ import { createHash } from 'node:crypto';
 
 const delay = ms => new Promise(r => setTimeout(r, ms));
 
-export async function startScriptedWorker({ port = 0, chunkDelayMs = 40, model = 'scripted-model', serial = false, window = 0, charsPerToken = 0, noCount = false, echoChars = 120 } = {}) {
+export async function startScriptedWorker({ port = 0, chunkDelayMs = 40, model = 'scripted-model', serial = false, window = 0, charsPerToken = 0, noCount = false, echoChars = 120, usageFixture = null, cutSummaries = false, thinking = '', refuses = '' } = {}) {
+  // `thinking`: the model thinks this text before every echo. `refuses`: a request that holds this field is answered with 400, as strict servers do.
   // `echoChars`: how much of a tool result the answer "Tool finished. Result: ..." repeats (whitespace collapsed). The read tool's result starts with the file's
   // absolute path, so a test that needs something from further in the result must raise this above the longest temp path it may run under.
   // `window` + `charsPerToken` make it behave like the engine: every request's prompt is counted (its size over charsPerToken), the usage it
@@ -95,6 +96,7 @@ export async function startScriptedWorker({ port = 0, chunkDelayMs = 40, model =
       requests.at(-1).refused = counted;
       return json(400, { error: { type: 'invalid_request_error', message: `request exceeds the context window: prompt (${counted} tokens) leaves no room to answer in the context (${window}); requests are never truncated` } });
     }
+    if (refuses && refuses in body) { requests.at(-1).refusedField = true; return json(400, { error: { message: `Unrecognized request argument supplied: ${refuses}` } }); }
     const shellName = () => (body.tools ?? []).find(t => ['bash', 'pwsh'].includes(t.function?.name))?.function?.name ?? 'bash';
     const shellCommand = (file, value) => (shellName() === 'pwsh' ? `Add-Content -Path '${file}' -Value '${value}'` : `echo ${value} >> ${file}`);
     let closed = false;
@@ -103,10 +105,12 @@ export async function startScriptedWorker({ port = 0, chunkDelayMs = 40, model =
     res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
     const id = `chatcmpl-${requests.length}`;
     const send = (delta, finish = null, extra = {}) => res.write(`data: ${JSON.stringify({ id, object: 'chat.completion.chunk', created: 0, model: body.model, choices: [{ index: 0, delta, finish_reason: finish }], ...extra })}\n\n`);
+    // Optional OpenAI usage fields keyed by zero-based request number. Capture before asynchronous streaming.
+    const extraUsage = usageFixture?.[requests.length - 1];
     let promptTokens = counted || 100 + messages.length;
     const finish = (reason, tokens = 10, extra = {}) => {
       send({}, reason, extra);
-      res.write(`data: ${JSON.stringify({ id, object: 'chat.completion.chunk', created: 0, model: body.model, choices: [], usage: { prompt_tokens: promptTokens, completion_tokens: tokens, total_tokens: promptTokens + tokens } })}\n\n`);
+      res.write(`data: ${JSON.stringify({ id, object: 'chat.completion.chunk', created: 0, model: body.model, choices: [], usage: { prompt_tokens: promptTokens, completion_tokens: tokens, total_tokens: promptTokens + tokens, ...extraUsage } })}\n\n`);
       res.write('data: [DONE]\n\n'); res.end();
     };
     const toolCall = async (name, call) => {
@@ -252,15 +256,20 @@ export async function startScriptedWorker({ port = 0, chunkDelayMs = 40, model =
     }
     const [name, args] = [directive?.[1], (directive?.[2] ?? '').trim()];
     // The Harness's compaction request (its summarizer prompt asks for the person's evolving goals): answer with a short summary.
-    if (messages.some(m => /evolving goals/.test(text(m)))) { requests.at(-1).summary = true; return say(['Summary of the earlier conversation: the person asked for echoes of a word and got them.']); }
+    if (messages.some(m => /evolving goals/.test(text(m)))) { requests.at(-1).summary = true; if (cutSummaries) return finish('length'); return say([`Summary of the earlier conversation: the person asked for echoes of a word and got them, in ${requests.length} requests.`]); }
     // The Harness's session-title request carries the same user text but offers no tools.
     if (!(body.tools ?? []).length && messages.some(m => /concise title/i.test(text(m)))) return say(['Scripted title']);
     if (name === 'slow') {
       const n = parseInt(args, 10) || 400;
       return say(Array.from({ length: n }, (_, i) => `w${i} `));
     }
+    if (name === 'disconnect') {
+      send({ role: 'assistant', content: 'Keep this partial answer' });
+      await delay(chunkDelayMs);
+      return res.destroy();
+    }
     if (name === 'hang') { send({ role: 'assistant', content: '' }); return; }   // headers sent, then silence: a model server that went quiet
-    if (name === 'echo') return say([args]);
+    if (name === 'echo') { if (thinking) send({ role: 'assistant', content: '', reasoning_content: thinking }); return say([args]); }
     if (name === 'fill') return say(['routine output '.repeat(Math.min(1000, Number.parseInt(args, 10) || 1))]);
     if (name === 'retrywrite' || name === 'retryshell') {
       const [file, ...rest] = args.split(/\s+/);

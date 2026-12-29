@@ -275,10 +275,11 @@ class SharedKvErrRecoveryTest(unittest.TestCase):
 
         svc.ensure_loaded()
         svc.ensure_loaded()
+        svc.ensure_loaded()
         with self.assertRaises(server.EngineDied) as ctx:
             svc.ensure_loaded()
-        self.assertEqual(eng.restarts, 2)
-        self.assertIn("The engine stopped 3 times in 10 minutes", str(ctx.exception))
+        self.assertEqual(eng.restarts, 3)
+        self.assertIn("The engine stopped 4 times in 10 minutes", str(ctx.exception))
         self.assertIn("shared_kv_pool: out of physical pages", str(ctx.exception))
 
     def test_per_request_pool_oom_err_keeps_engine_and_active_slot_alive(self) -> None:

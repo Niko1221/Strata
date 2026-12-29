@@ -63,12 +63,15 @@ def main():
 
     hdr, base = safetensors_header(model / wmap[scale_name])
     t = hdr[scale_name]
-    if t["dtype"] != "BF16" or t["shape"] not in ([1], []):
+    if t["dtype"] not in ("BF16", "F32") or t["shape"] not in ([1], []):
         sys.exit("unexpected weight_scale: %s %s" % (t["dtype"], t["shape"]))
     with open(model / wmap[scale_name], "rb") as f:
         f.seek(base + t["data_offsets"][0])
-        (bits,) = struct.unpack("<H", f.read(2))
-    scale = struct.unpack("<f", struct.pack("<I", bits << 16))[0]
+        if t["dtype"] == "BF16":
+            (bits,) = struct.unpack("<H", f.read(2))
+            scale = struct.unpack("<f", struct.pack("<I", bits << 16))[0]
+        else:
+            (scale,) = struct.unpack("<f", f.read(4))
 
     parts, rows, dim = [], 0, None
     for k in range(len(shards)):

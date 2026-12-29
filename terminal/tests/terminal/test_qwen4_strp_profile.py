@@ -80,10 +80,21 @@ class Qwen4StrpProfileTests(unittest.TestCase):
         bundled = F.CALIBRATED_PROFILE_FILE.read_bytes()
         uniform = F._uniform_profile_bytes()
         with tempfile.TemporaryDirectory() as td:
-            # SYCL writes calibrated when absent (same as write_uniform_profile(backend="sycl"))
+            # SYCL writes calibrated when absent AND migrates stock uniform profile (U1 / #11100) while preserving custom profiles
             p_sycl = Path(td) / "sycl.bin"
             self.assertEqual(F.ensure_gguf_profile(p_sycl, backend="sycl"), "calibrated")
             self.assertEqual(p_sycl.read_bytes(), bundled)
+            p_sycl_uni = Path(td) / "sycl_uni.bin"
+            p_sycl_uni.write_bytes(uniform)
+            self.assertEqual(F.ensure_gguf_profile(p_sycl_uni, backend="sycl"), "migrated")
+            self.assertEqual(p_sycl_uni.read_bytes(), bundled)
+            self.assertEqual(F.ensure_gguf_profile(p_sycl_uni, backend="sycl"), "existing")
+            custom_sycl = bytearray(uniform)
+            custom_sycl[-1] ^= 0x5A
+            p_sycl_custom = Path(td) / "sycl_custom.bin"
+            p_sycl_custom.write_bytes(bytes(custom_sycl))
+            self.assertEqual(F.ensure_gguf_profile(p_sycl_custom, backend="sycl"), "existing")
+            self.assertEqual(p_sycl_custom.read_bytes(), bytes(custom_sycl))
 
             # HIP without STRATA_HALO_Q4 writes uniform and does NOT migrate an existing uniform file
             p_hip = Path(td) / "hip.bin"

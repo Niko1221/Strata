@@ -88,7 +88,8 @@ struct CpuVision {
     bool round_bf16 = true;  // round activations to bf16 where the reference stores bf16 (false: fp32 throughout)
     int attn_gemm_min_n = 1024;  // patches from which attention runs through the packed GEMM (env NCXV_ATTN_GEMM_MIN)
     bool load(const ncx::Pack& pk, std::string& err);
-    bool encode(const float* chw, int h, int w, std::vector<uint16_t>& out, double ms[4], std::string& err);
+    bool encode(const float* chw, int h, int w, std::vector<uint16_t>& out, double ms[4], std::string& err,
+                const std::function<bool()>& cancel_fn = {});
     size_t ram_bytes() const;
 
     std::unique_ptr<Pool> pool;

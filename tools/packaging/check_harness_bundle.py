@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Release gate: does an installer ship the pinned DeepSeek Harness, with every Strata patch? (0.2.25)
+"""Check that each installer ships the pinned Strata Harness and its upstream patches.
 
 0.2.23 and 0.2.24 shipped three different Harness bundles: the Windows installer carried a 2026-10-16 staging with commit null and one of the three
 patches, Linux a 2026-11-17 staging, macOS a fresh one. The Windows users' fixes #5964 (fs search) and #6014 (MCP session) never reached the Windows
@@ -10,8 +10,10 @@ installer. This reads the Harness BUNDLE.json out of what is actually shipped an
   * each patch's package, file and afterSha256 equal the pin's, and the bytes of that file inside the installer hash to afterSha256
     (BUNDLE.json is a record; the file is the fact)
   * the platform in BUNDLE.json is the platform of the installer (win32 for *.exe, linux for *.AppImage, darwin for *.dmg / Strata.app)
+  * the Strata metadata and every distributed Strata file match the pin, including the two compiled modules
+  * the browser server and Playwright packages have the pinned names and versions
 
-    python -I check_harness_bundle.py [--pin app/desktop/harness-pin.json] [--platform win32|linux|darwin] [--no-files] <installer or folder> [...]
+    python -I check_harness_bundle.py [--pin app/desktop/harness-pin.json] [--platform win32|linux|darwin] [--legacy-harness] [--no-files] <installer or folder> [...]
 
 A target is one of: a staged Harness folder (the folder that holds BUNDLE.json, or an app / install folder that holds harness/BUNDLE.json), a BUNDLE.json,
 a .tar.gz / .tgz / .tar / .zip (the Strata.app archive of the macOS build, a zipped install), a .AppImage (needs `unsquashfs` from squashfs-tools; Linux),
@@ -200,7 +202,7 @@ def expected_platform(target):
     return None
 
 
-def check_bundle(bundle, pin, platform=None):
+def check_bundle(bundle, pin, platform=None, legacy=False):
     """Problems of a parsed BUNDLE.json against the pin (a list of strings, empty = good)."""
     bad = []
     if bundle.get("component") != pin["component"]:
@@ -213,7 +215,13 @@ def check_bundle(bundle, pin, platform=None):
         bad.append("no builtAt")
     if platform and bundle.get("platform") != platform:
         bad.append(f"platform {bundle.get('platform')!r}, expected {platform}")
-    have = {p.get("id"): p for p in bundle.get("patches") or [] if isinstance(p, dict)}
+    patches = bundle.get("patches")
+    if not isinstance(patches, list):
+        bad.append("invalid patches")
+        patches = []
+    have = {p["id"]: p for p in patches if isinstance(p, dict) and isinstance(p.get("id"), str)}
+    if len(have) != len(patches):
+        bad.append("invalid or duplicate patch ids")
     for want in pin["patches"]:
         got = have.get(want["id"])
         if got is None:
@@ -224,20 +232,40 @@ def check_bundle(bundle, pin, platform=None):
                 bad.append(f"patch {want['id']}: {key} is {got.get(key)!r}, pinned {want[key]!r}")
     for extra in sorted(set(have) - {p["id"] for p in pin["patches"]}):
         bad.append(f"patch {extra} is not in the pin")
+    # Older upstream-only pins have no Strata section. A modern pin must
+    # positively identify Strata unless the caller chose the rollback build.
+    if legacy:
+        if "strata" in bundle:
+            bad.append("unexpected Strata layer in a legacy bundle")
+    elif "strata" in pin:
+        want = pin["strata"]
+        got = bundle.get("strata")
+        if not isinstance(got, dict):
+            bad.append("missing Strata Harness metadata")
+        else:
+            for key, expected in (("name", "strata-harness"), ("upstream", pin["commit"]),
+                                  ("version", want["version"]), ("protocol", want["protocol"]),
+                                  ("sessionFormat", want["sessionFormat"])):
+                if type(got.get(key)) is not type(expected) or got[key] != expected:
+                    bad.append(f"Strata Harness {key} differs from pin")
+            if not want.get("outputs") or got.get("sha256") != want["outputs"]:
+                bad.append("Strata Harness output hashes differ from pin")
     return bad
 
 
-def check_target(target, pin, platform=None, files=True):
+def check_target(target, pin, platform=None, files=True, legacy=False):
     """(problems, one-line description). Any failure to read is a problem."""
     try:
         src = Source(target)
         bundle = json.loads(src.read("BUNDLE.json").decode("utf-8"))
+        if not isinstance(bundle, dict):
+            raise Unreadable("BUNDLE.json must contain an object")
     except Unreadable as e:
         return [f"cannot read: {e}"], "unreadable"
     except (ValueError, tarfile.TarError, zipfile.BadZipFile) as e:
         return [f"cannot read: {e}"], "unreadable"
     hint = "darwin" if "Contents/Resources" in (src.root or "") else "linux" if "usr/lib/Strata" in (src.root or "") else None   # where the folder sits tells the OS
-    bad = check_bundle(bundle, pin, platform or expected_platform(target) or hint)
+    bad = check_bundle(bundle, pin, platform or expected_platform(target) or hint, legacy)
     if files:
         for want in pin["patches"]:
             try:
@@ -247,7 +275,31 @@ def check_target(target, pin, platform=None, files=True):
                 continue
             if digest != want["afterSha256"]:
                 bad.append(f"patched file {want['file']} hashes to {digest[:12]}, pinned {want['afterSha256'][:12]}")
-    what = f"{src.kind} {bundle.get('platform')} v{bundle.get('version')} commit {str(bundle.get('commit'))[:10]} built {bundle.get('builtAt')} patches {len(bundle.get('patches') or [])}"
+        if not legacy and "strata" in pin:
+            outputs = pin["strata"].get("outputs", {})
+            for name, expected in outputs.items():
+                try:
+                    data = src.read("strata/" + name)
+                    if hashlib.sha256(data).hexdigest() != expected:
+                        bad.append(f"Strata file {name} differs from pin")
+                    elif name == "package.json":
+                        spec = json.loads(data)
+                        if not isinstance(spec, dict) or bundle.get("strata") != dict(spec, sha256=outputs):
+                            bad.append("Strata metadata differs from its packaged manifest")
+                except (Unreadable, ValueError) as e:
+                    bad.append(f"Strata file {name}: {e}")
+        for name, version in pin.get("browser", {}).items():
+            try:
+                root = "node_modules/" + name + "/"
+                pkg = json.loads(src.read(root + "package.json"))
+                if not isinstance(pkg, dict) or pkg.get("name") != name or pkg.get("version") != version:
+                    bad.append(f"browser package {name} differs from pin")
+                if name == "@playwright/mcp" and not src.read(root + "cli.js"):
+                    bad.append("empty browser server entry")
+            except (Unreadable, ValueError) as e:
+                bad.append(f"browser package {name}: {e}")
+    count = len(bundle["patches"]) if isinstance(bundle.get("patches"), list) else 0
+    what = f"{src.kind} {bundle.get('platform')} v{bundle.get('version')} commit {str(bundle.get('commit'))[:10]} built {bundle.get('builtAt')} patches {count}"
     return bad, what
 
 
@@ -256,12 +308,13 @@ def main(argv=None):
     ap.add_argument("targets", nargs="+")
     ap.add_argument("--pin", default=str(DEFAULT_PIN))
     ap.add_argument("--platform", choices=("win32", "linux", "darwin"))
-    ap.add_argument("--no-files", action="store_true", help="trust BUNDLE.json: do not hash the patched files themselves")
+    ap.add_argument("--no-files", action="store_true", help="diagnostics only, check BUNDLE.json without inspecting installed files")
+    ap.add_argument("--legacy-harness", action="store_true", help="explicitly verify an upstream-only rollback without the Strata layer")
     args = ap.parse_args(argv)
     pin = json.loads(Path(args.pin).read_text(encoding="utf-8"))
     failed = 0
     for target in args.targets:
-        bad, what = check_target(target, pin, args.platform, not args.no_files)
+        bad, what = check_target(target, pin, args.platform, not args.no_files, args.legacy_harness)
         print(f"{'FAIL' if bad else 'ok  '} {target}: {what}")
         for b in bad:
             print(f"       - {b}")

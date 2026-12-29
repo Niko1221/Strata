@@ -85,9 +85,10 @@ inline bool nvfp4_layer_eligible(std::string_view tensor_name) noexcept {
     return !nvfp4_layer_is_sensitive(tensor_name);
 }
 
-/// Validates an NVFP4 tensor's runtime dispatch path from its GGUF type, hardware SM major/minor, and `<stem>.input_scale`.
+/// Validates an NVFP4 tensor's runtime dispatch path from its GGUF type, hardware SM major or compute capability
+/// (`sm_major_or_cc`: 12, 120, or 121 for RTX 50 / DGX Spark Blackwell), and `<stem>.input_scale`.
 inline Nvfp4Dispatch classify_nvfp4_tensor(int gguf_type,
-                                           int sm_major,
+                                           int sm_major_or_cc,
                                            bool has_input_scale,
                                            float input_scale_value = 1.0f) noexcept {
     if (gguf_type != static_cast<int>(Type::NVFP4)) {
@@ -97,7 +98,7 @@ inline Nvfp4Dispatch classify_nvfp4_tensor(int gguf_type,
         if (!std::isfinite(input_scale_value) || input_scale_value <= 0.0f) {
             return Nvfp4Dispatch::InvalidScale;
         }
-        if (sm_major >= 10) {   // sm_100 / sm_120 / sm_121 Blackwell block-scaled MMA
+        if (sm_major_or_cc == 12 || sm_major_or_cc == 120 || sm_major_or_cc == 121) {   // sm_120 / sm_121 Blackwell warp block-scaled MMA (not sm_100/sm_103)
             return Nvfp4Dispatch::CalibratedW4A4;
         }
     }

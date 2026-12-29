@@ -51,6 +51,16 @@ export function createDownloads({ control, newId = () => Math.random().toString(
       const n = Number(build);
       return need().downloadsAdd(cleanPath(path, 'folder or file'), { dest: dest ? cleanPath(dest) : null, optional: optional === true, build: Number.isInteger(n) && n > 0 && n < 50 ? n : 0 });
     },
+    source(id, source) {
+      if (!['auto', 'huggingface', 'modelscope'].includes(source)) throw new Error('Choose a download source.');
+      return need().downloadsAction('source', id, { source });
+    },
+    locate(id, { index, path, key, confirm }) {
+      if (!Number.isSafeInteger(index) || index < 0 || !/^[a-f0-9]{64}$/.test(key) ||
+          (confirm !== undefined && !/^[a-f0-9]{64}$/.test(confirm)))
+        throw new Error('Review the selected download file again.');
+      return need().downloadsLocate(id, index, cleanPath(path, 'file'), key, confirm);
+    },
     pause(id) { return need().downloadsAction('pause', id); },
     resume(id) { return need().downloadsAction('resume', id); },
     cancel(id, discard = false) { return need().downloadsAction('cancel', id, { discard: discard === true }); },
