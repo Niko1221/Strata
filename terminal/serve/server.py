@@ -70,6 +70,7 @@ from jinja2 import TemplateSyntaxError
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
+from serve.server_parts import head_lora
 from serve.server_parts.anthropic_api import (  # noqa: F401  (moved unchanged, file split)
     THINKING_SIGNATURE,
     anthropic_collect,
@@ -1398,7 +1399,9 @@ class StrataEngine:
                 self.max_context = int(f[1])
                 self.can_stop = "stop" in f[2:]
                 self.can_hold = "hold" in f[2:]
-                self.head_loras = next((int(t.split("=", 1)[1]) for t in f[2:] if t.startswith("head_loras=")), 0)
+                self.head_loras = head_lora.capacity(f[2:])
+                if self.head_loras is None and getattr(self, "nemochonk_engine", False):
+                    self.head_loras = 0  # older ncx must reject an explicit selection
                 self.can_hold_batch = "holdb" in f[2:]
                 for tok in f[2:]:
                     if tok.startswith("multi="):
@@ -2083,8 +2086,15 @@ class StrataEngine:
                 keys += " penalty_last_n=64"
         return keys
 
+    def _gen_keys(self, sampling):
+        return head_lora.keys(self, sampling) + self.sampling_keys(
+            sampling or {}, hy4=getattr(self, "hy4_engine", False),
+            inkling=getattr(self, "inkling_engine", False), ling32=getattr(self, "ling32_engine", False),
+            nemochonk=getattr(self, "nemochonk_engine", False), muse=getattr(self, "muse_engine", False),
+            split=getattr(self, "split_engine", False))
+
     @staticmethod
-    def sampling_keys(sampling: dict, *, head_loras: int = 0, hy4: bool = False, inkling: bool = False, ling32: bool = False, split: bool = False, nemochonk: bool = False, muse: bool = False) -> str:
+    def sampling_keys(sampling: dict, *, hy4: bool = False, inkling: bool = False, ling32: bool = False, split: bool = False, nemochonk: bool = False, muse: bool = False) -> str:
         if muse:
             keys = ""
             t = sampling.get("temperature")
@@ -2109,7 +2119,7 @@ class StrataEngine:
         if nemochonk:
             # NemoChonk-Nano-95B-A7B (serve/nemochonk_kind.py): the GEN keys it takes are temperature, top_p, top_k, min_p and seed (+ image=<path> per picture); the model's own sampling
             # is temperature 1.0, top_p 1.0, min_p 0.005 (the card's contract, applied by model_card_sampling), penalties are refused before this (nemochonk_kind.refuse)
-            keys = nemochonk_kind.head_lora_keys(sampling, head_loras)
+            keys = ""
             t = sampling.get("temperature")
             if isinstance(t, (int, float)) and float(t) > 0.0:
                 keys += f" temperature={float(t)!r}"
@@ -2992,13 +3002,7 @@ class StrataEngine:
         born = self.gen                                 # the engine process this request is sent to
         hold = (sampling or {}).get(HOLD_KEY)           # the thinking budget's hold (P2b): the reasoning tokens left when this pass starts, and </think>'s id
         has_muse_images = bool(getattr(self, "muse_engine", False) and (sampling or {}).get("strata_hy4_images"))
-        keys0 = self.sampling_keys({k: v for k, v in (sampling or {}).items() if k != HOLD_KEY},
-                                   hy4=getattr(self, "hy4_engine", False),
-                                   inkling=getattr(self, "inkling_engine", False),
-                                   ling32=getattr(self, "ling32_engine", False),
-                                   head_loras=getattr(self, "head_loras", 0), nemochonk=getattr(self, "nemochonk_engine", False),
-                                   muse=getattr(self, "muse_engine", False),
-                                   split=getattr(self, "split_engine", False))   # (the hold's key goes on per leg: leg_keys below)
+        keys0 = self._gen_keys({k: v for k, v in (sampling or {}).items() if k != HOLD_KEY})   # (the hold's key goes on per leg: leg_keys below)
         # logprobs: only an admission's token can have an LP line here (the slot's "BT" lines carry none), so the
         # server refuses these requests unless max_tokens is 1.  The lines go to the request itself, through its
         # cancel Event: several requests read control lines at once, and the engine's lp_lines is one attribute.
@@ -3736,7 +3740,7 @@ class StrataEngine:
                 self._dsv41_next_rid = rid
             rid_map = self._dsv41_rids
             rid_map[rid] = slot
-            line = f"{int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), head_loras=getattr(self, 'head_loras', 0), nemochonk=getattr(self, 'nemochonk_engine', False), muse=getattr(self, 'muse_engine', False), split=getattr(self, 'split_engine', False))} rid={rid}"
+            line = f"{int(max_new)}{self._gen_keys(sampling)} rid={rid}"
             if embeddings:
                 head = f"GENI {line} {embeddings}"
             else:
@@ -3928,8 +3932,8 @@ class StrataEngine:
         self.lp_lines = LPLines(cancel)
         carry = NO_LINE                  # a line read for a token's LP line, held until it is used
         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
-        head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), head_loras=getattr(self, 'head_loras', 0), nemochonk=getattr(self, 'nemochonk_engine', False), muse=getattr(self, 'muse_engine', False), split=getattr(self, 'split_engine', False))} {embeddings}" if embeddings else \
-            f"GEN {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), head_loras=getattr(self, 'head_loras', 0), nemochonk=getattr(self, 'nemochonk_engine', False), muse=getattr(self, 'muse_engine', False), split=getattr(self, 'split_engine', False))}"
+        head = f"GENI {int(max_new)}{self._gen_keys(sampling)} {embeddings}" if embeddings else \
+            f"GEN {int(max_new)}{self._gen_keys(sampling)}"
         if prefill_only:                                 # split serving (serve/split.py): read the prompt, make no token
             if embeddings or int(max_new) != 0:
                 raise ValueError("prefill_only is a text prompt and max_new 0")
@@ -6107,6 +6111,7 @@ def refuse_for_split(engine, req: dict) -> None:
     inkling_kind.refuse(engine, req)
     ling32_kind.refuse(engine, req)
     nemochonk_kind.refuse(engine, req)
+    head_lora.keys(engine, req)
     muse_kind.refuse(engine, req)
     dsv41_kind.refuse(engine, req)
     if not getattr(engine, "split_engine", False):

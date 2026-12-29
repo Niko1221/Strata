@@ -580,7 +580,9 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                 (int)e.pack.experts.size(), 0, e.mtp.loaded ? 1 : 0, vis ? 1 : 0, prefix_cache ? 1 : 0,
                 conv_on ? conv_cache_mib : 0, conv_on ? conv_cache_slots : 0);
     std::printf("READY %d stop hold", e.max_ctx);
-    if (!e.head_loras.empty()) std::printf(" head_loras=%zu", e.head_loras.size());
+#if !defined(STRATA_USE_HIP)
+    std::printf(" head_loras=%zu", e.head_loras.size());
+#endif
     std::printf("\n");
     std::fflush(stdout);
 
@@ -732,8 +734,11 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         bool prefill_only = false;
         std::vector<std::string> image_paths;
         std::string tok, csv, predcsv;
-        for (auto& l : e.head_loras) l.scale = 0;
-        bool seen_lora = false, bad_lora = false;
+        bool bad_lora = false;
+#if !defined(STRATA_USE_HIP)
+        e.head_choice = {};
+        bool seen_lora = false;
+#endif
         auto parse_hold = [](const std::string& val, int& out_n, int& out_id) -> bool {
             const size_t colon = val.find(':');
             if (colon == std::string::npos || colon == 0 || colon + 1 >= val.size()) return false;
@@ -771,14 +776,12 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             else if (k == "prefill") prefill_only = std::atoi(v.c_str()) != 0;
             else if (k == "image") image_paths.push_back(ncx_pct_decode(v));
             else if (k == "head_lora") {
-                if (seen_lora || e.head_loras.empty()) bad_lora = true;
+#if defined(STRATA_USE_HIP)
+                bad_lora = true;
+#else
+                if (seen_lora || !e.head_loras.select(v, e.head_choice)) bad_lora = true;
                 seen_lora = true;
-                std::istringstream scales(v);
-                for (auto& l : e.head_loras) {
-                    if (&l != &e.head_loras.front() && scales.get() != ',') bad_lora = true;
-                    if (!(scales >> l.scale) || !(l.scale >= 0 && l.scale <= 2)) bad_lora = true;
-                }
-                if (scales.peek() != EOF) bad_lora = true;
+#endif
             }
             else if (k == "predict") predcsv = v;  // nc-fastmtp: predicted output (token ids): a draft source of the verify loop
             else if (k == "hold") parse_hold(v, hold_n, hold_id);

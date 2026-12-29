@@ -81,44 +81,59 @@ class ContextMemoryError(unittest.TestCase):
 
 
 class HeadLoRATest(unittest.TestCase):
+    def test_legacy_and_future_engines(self):
+        engine = object.__new__(server.StrataEngine)
+        req = {"lora": [{"id": 0, "scale": 1}]}
+        engine.head_loras = server.head_lora.capacity(["stop"])
+        self.assertEqual(engine._gen_keys(req), engine._gen_keys({}))
+        engine.head_loras = server.head_lora.capacity(["stop", "head_loras=8"])
+        self.assertIn("head_lora=1.0,", engine._gen_keys(req))
+        for caps in (["head_loras=9"], ["head_loras=bad"], ["head_loras=1"] * 2):
+            engine.head_loras = server.head_lora.capacity(caps)
+            self.assertEqual(engine.head_loras, 0)
+            with self.assertRaises(ValueError):
+                engine._gen_keys(req)
+
     def test_empty_selection_matches_omitting_lora(self):
         engine = object.__new__(server.StrataEngine)
         engine.nemochonk_engine = True
         req = {"temperature": 0.5, "seed": 42, "top_k": 20}
         for count in (0, 2):
             engine.head_loras = count
-            options = dict(nemochonk=True, head_loras=count)
-            expected = engine.sampling_keys(req, **options)
+            expected = engine._gen_keys(req)
             for value in (None, []):
                 with self.subTest(count=count, value=value):
                     empty = dict(req, lora=value)
-                    nemochonk_kind.refuse(engine, empty)
-                    self.assertEqual(engine.sampling_keys(empty, **options), expected)
+                    server.refuse_for_split(engine, empty)
+                    self.assertEqual(engine._gen_keys(empty), expected)
 
     def test_scales_apply_to_just_one_request(self):
-        keys = server.StrataEngine.sampling_keys
-        options = dict(nemochonk=True, head_loras=2)
+        engine = object.__new__(server.StrataEngine)
+        engine.nemochonk_engine = True
+        engine.head_loras = 2
+        keys = engine._gen_keys
         first = {"lora": [{"id": 1, "scale": 0.5}, {"id": 0, "scale": 1}]}
-        self.assertIn(" head_lora=1.0,0.5", keys(first, **options))
-        self.assertIn(" head_lora=0.0,0.5", keys({"lora": first["lora"][:1]}, **options))
-        self.assertNotIn("head_lora", keys({"lora": []}, **options))
-        self.assertNotIn("head_lora", keys({}, **options))
+        self.assertIn(" head_lora=1.0,0.5", keys(first))
+        self.assertIn(" head_lora=0.0,0.5", keys({"lora": first["lora"][:1]}))
+        self.assertNotIn("head_lora", keys({"lora": []}))
+        self.assertNotIn("head_lora", keys({}))
 
     def test_refuse_bad_selections_before_generation(self):
         engine = object.__new__(server.StrataEngine)
         engine.nemochonk_engine = True
+        engine.head_loras = 0
         item = {"id": 0, "scale": 1}
-        with self.assertRaises(ValueError):  # no capability from the engine
-            nemochonk_kind.refuse(engine, {"lora": [item]})
+        with self.assertRaises(ValueError):  # no adapters were loaded
+            server.refuse_for_split(engine, {"lora": [item]})
         engine.head_loras = 2
-        nemochonk_kind.refuse(engine, {"lora": [item]})
+        server.refuse_for_split(engine, {"lora": [item]})
         for bad in (False, 0, "", {}, "path", [item, item], [dict(item, id=True)], [dict(item, id=2)],
                     [dict(item, id=-1)], [dict(item, path="file")], [{}]):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
-                nemochonk_kind.refuse(engine, {"lora": bad})
+                server.refuse_for_split(engine, {"lora": bad})
         for value in (-1, 3, False, "1", float("nan"), float("inf")):
             with self.subTest(value=value), self.assertRaises(ValueError):
-                nemochonk_kind.refuse(engine, {"lora": [dict(item, scale=value)]})
+                server.refuse_for_split(engine, {"lora": [dict(item, scale=value)]})
 
 
 if __name__ == "__main__":
