@@ -15,6 +15,7 @@
 #include "strata/core/serve_stop_bound.hpp"
 #include "ncx_arch.hpp"
 #include "ncx_prefill_clamp.hpp"
+#include "ncx_batch_plan.hpp"
 #include "ncx_cpu_expert.hpp"
 #include "ncx_kernels.hpp"
 #include "ncx_kvarena.hpp"
@@ -309,7 +310,11 @@ struct QLin {
     bool is_iq() const { return ncx::code_is_gguf_iq(code); }
 };
 
-constexpr int NCX_MAX_SLOTS = 4;
+constexpr int NCX_MAX_SLOTS = ncx::max_request_slots;
+constexpr auto& ncx_family = strata::models::nemochonk::kDescriptor;
+static_assert(ncx_family.moe.hidden_dim == H && ncx_family.moe.latent_dim == LAT && ncx_family.moe.intermediate_dim == IDIM &&
+              ncx_family.moe.num_experts == NEXP && ncx_family.moe.top_k == TOPK && ncx_family.num_residual_streams == R &&
+              ncx_family.vocab_size == VOCAB, "NCX dimensions must match the NemoChonk family descriptor");
 struct GdpState {
     bf16 *q_conv = nullptr, *k_conv = nullptr, *v_conv = nullptr;
     float* ssm = nullptr;
@@ -537,6 +542,7 @@ struct Engine {
     // Admission reads a sequence in prefill_slot. During a decode tick each row
     // belongs to a different sequence, even if its neighbours have just finished.
     int batch_slots = 1, prefill_slot = 0;
+    bool use_engine_builder = false;
     std::function<bool(int)> reclaim_idle;  // installed only during continuous serving
     bool batch_decode = false;
     int row_slot[NCX_MAX_SLOTS]{}, row_pos[NCX_MAX_SLOTS]{};
@@ -1887,6 +1893,32 @@ struct Engine {
     // Calibrated against the measured READY footprint on the PRO 6000 (see logs-nc-cuda/plan_vs_ready.txt).
     struct Plan { double ctx_gib = 0, trunk = 0, state = 0, kv_max = 0, scratch = 0, experts = 0, total = 0; bool full = true, elastic_kv = false; int nslots = 0; double budget = 0; };
     static constexpr int MIN_POOL_SLOTS = 8;
+    bool apply_batch_plan(const Plan& p, bool growing_kv) {
+        if (!use_engine_builder) return true;
+        if (pack.is_gguf || kv_type != NcKvType::BF16) {
+            std::fprintf(stderr, "ncx: --engine-builder requires a native pack and BF16 KV\n");
+            return false;
+        }
+        constexpr double gib = 1073741824.0;
+        if (!(p.budget > 0 && p.budget < static_cast<double>(SIZE_MAX) / gib && p.total >= 0 && p.total < static_cast<double>(SIZE_MAX) / gib)) {
+            std::fprintf(stderr, "ncx: invalid engine memory estimate\n");
+            return false;
+        }
+        const strata::execution::ExecutionBudget budget{Tmax, size_t(p.budget * gib), size_t(p.total * gib)};
+        const auto experts = static_cast<std::int64_t>(pack.experts.size());
+        const auto result = ncx::build_bf16_batch_plan(batch_slots, budget, p.full ? experts : p.nslots, experts, growing_kv);
+        if (!result) {
+            std::fprintf(stderr, "ncx: EngineBuilder rejected the batch plan (%s)\n", result.reason);
+            return false;
+        }
+        // This is the width used for allocation, the READY handshake and
+        // NcxBatch admission. The builder rejects partial decode windows.
+        batch_slots = result.plan.execution.decode_rows;
+        std::fprintf(stderr, "[ncx] EngineBuilder: %d indexed rows, BF16 KV, %s experts\n",
+                     batch_slots, result.plan.all_resident ? "resident" : "pooled");
+        return true;
+    }
+
     Plan plan(double total_gib, double cap_gib) const {
         Plan p;
         constexpr double GIB = 1073741824.0;
@@ -2262,6 +2294,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
                              sm120_prefill_on ? "ON" : "off");
             }
         }
+        if (!apply_batch_plan(p, kv_elastic)) return false;
         plan_total_gib = p.total;
         std::fprintf(stderr, "[ncx] PLAN: context %.2f + trunk %.2f + state %.2f (kv_max %.2f%s) + scratch %.2f + experts %.2f (%s%s) = %.2f GiB of budget %.2f GiB\n", p.ctx_gib, p.trunk,
                      p.state, p.kv_max, p.elastic_kv ? " elastic" : "", p.scratch, p.experts, p.full ? "full" : "pool ", p.full ? "" : std::to_string(p.nslots).c_str(), p.total, p.budget);
@@ -7312,7 +7345,7 @@ static int ncx_vmmtest() {
 #include "ncx_pptest.inc"
 
 int main(int argc, char** argv) {
-    if (argc < 2) { std::fprintf(stderr, "usage: ncx s5check|run|golden|dumptaps --model PACK ...\n"); return 1; }
+    if (argc < 2) { std::fprintf(stderr, "usage: ncx s5check|run|golden|dumptaps --model PACK ...\n       ncx --serve|--plan --model PACK [--parallel 2..4 --kv bf16 --engine-builder]\n"); return 1; }
     {   // host wake-up policy of the per-layer router sync (NCX_SCHED=auto|spin|yield|block; spin measured no faster on the 3090 box)
         const char* sv = std::getenv("NCX_SCHED");
         const std::string sm = sv ? sv : "auto";
@@ -7353,7 +7386,7 @@ int main(int argc, char** argv) {
     std::string model, ids_s, prompts, out, taps, teacher_dir, dmtp_path, vision_pack, vision_mode = "auto", image_path, ids_file, gpu_ids_arg;
     bool info_kv = false;
     bool vision_gpu = false;
-    bool kv_arg_set = false;
+    bool kv_arg_set = false, use_engine_builder = false;
     NcKvType kv_arg = NcKvType::BF16;
     int gpus_arg = -1, slots = 1;
     int gen = 0, max_prompts = 1 << 30, ctx = 8192, tmax = -1, first = 0;
@@ -7380,6 +7413,7 @@ int main(int argc, char** argv) {
                 info_kv = true;
             }
         }
+        else if (a == "--engine-builder") use_engine_builder = true;
         else if (a == "--parallel" || a == "--batch") {
             const auto n = nx();
             if (n.size() != 1 || n[0] < '1' || n[0] > '0' + NCX_MAX_SLOTS) {
@@ -7469,6 +7503,10 @@ int main(int argc, char** argv) {
     if (kv_grow_cli < 0) {
         if (const char* kg = std::getenv("NCX_KV_GROW")) kv_grow_cli = std::atoi(kg) != 0 ? 1 : 0;
     }
+    if (use_engine_builder && (slots < 2 || !kv_arg_set || kv_arg != NcKvType::BF16)) {
+        std::fprintf(stderr, "ncx: --engine-builder needs --parallel 2 to 4 and --kv bf16\n");
+        return 2;
+    }
     // Text batches can borrow larger scratch. Exclusive image GEN cannot,
     // so keep its original chunk boundaries for vision-enabled launches.
     if (slots > 1 && vision_pack.empty() && !tmax_arg_set && !std::getenv("NCX_TMAX"))
@@ -7502,6 +7540,7 @@ int main(int argc, char** argv) {
         if (!pe.pack.open(model, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
         pe.max_ctx = ctx;
         pe.batch_slots = slots;
+        pe.use_engine_builder = use_engine_builder;
         pe.kv_grow_arg = kv_grow_cli;
         if (kv_arg_set) pe.kv_type = kv_arg;
         pe.Tmax = tmax;
@@ -7513,6 +7552,7 @@ int main(int argc, char** argv) {
             pe.mtp_gib_plan = (hot_req > 0 && hot_req < NEXP) ? 0.36 : 1.07;  // excludes GDP rollback history (counted in want_hist)
         }
         Engine::Plan p = pe.plan(plan_total > 0 ? plan_total : 94.97, vram_cap);
+        if (!pe.apply_batch_plan(p, p.elastic_kv)) return 2;
         std::printf("{\"context_gib\":%.3f,\"trunk_gib\":%.3f,\"state_gib\":%.3f,\"kv_max_gib\":%.3f,\"kv_elastic\":%s,\"scratch_gib\":%.3f,\"experts_gib\":%.3f,\"expert_mode\":\"%s\",\"pool_slots\":%d,\"planned_start_vram_gib\":%.3f,\"budget_gib\":%.2f}\n",
                     p.ctx_gib, p.trunk, p.state, p.kv_max, p.elastic_kv ? "true" : "false", p.scratch, p.experts, p.full ? "full" : "pool", p.nslots, p.total, p.budget);
         return 0;
@@ -7521,6 +7561,7 @@ int main(int argc, char** argv) {
     e.kv_resident_arg = kv_resident_cli;
     e.kv_grow_arg = kv_grow_cli;
     e.batch_slots = slots;
+    e.use_engine_builder = use_engine_builder;
     // A replay captured for one slot would retain its recurrence pointers.
     if (slots > 1) e.use_graph = false;
     if (kv_arg_set) {

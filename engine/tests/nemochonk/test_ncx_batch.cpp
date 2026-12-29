@@ -2,6 +2,7 @@
 // advances only the sequence selected by its row. No GPU or pack is needed.
 #undef NDEBUG
 #include "strata/core/serve_stop_bound.hpp"
+#include "ncx_batch_plan.hpp"
 #include <atomic>
 #include <cassert>
 #include <cmath>
@@ -11,7 +12,7 @@
 #include <functional>
 #include <vector>
 
-constexpr int NCX_MAX_SLOTS = 4, VOCAB = 128;
+constexpr int NCX_MAX_SLOTS = ncx::max_request_slots, VOCAB = 128;
 static double clock_s = 0;
 static double now_s() { return clock_s; }
 
@@ -111,7 +112,43 @@ struct NcxBatchSampler {
 
 #include "ncx_batch.inc"
 
+static void test_builder_window() {
+    using namespace strata::execution;
+    constexpr auto& model = strata::models::nemochonk::kDescriptor;
+    constexpr int total_experts = model.moe.moe_layers * model.moe.num_experts;
+    const ExecutionBudget budget{512, 30ull << 30, 29ull << 30};
+    for (int n = 2; n <= NCX_MAX_SLOTS; ++n) {
+        const auto result = ncx::build_bf16_batch_plan(n, budget, 7600, total_experts, true);
+        assert(result && result.plan.family == strata::models::FamilyId::nemochonk_nano);
+        assert(result.plan.verification.kernel == Kernel::slot_rows);
+        assert(result.plan.verification.rows == n);
+        assert(result.plan.execution.sequences == n && result.plan.execution.decode_rows == n);
+        assert(!result.plan.execution.split());
+        assert(result.plan.runtime_policy.kv_format() == strata::memory::KvFormat::Bf16);
+        assert(!result.plan.all_resident);
+    }
+    assert(!ncx::build_bf16_batch_plan(2, budget, 1, 10, false));
+    ExecutionRequest req{};
+    req.backend = Backend::cuda;
+    req.sequences = 2;
+    const auto caps = ncx::batch_capabilities(true);
+    req.required.mixed_step = true;
+    assert(!resolve_execution(caps, req, 4));
+    req.required.mixed_step = false;
+    req.drafter = DrafterKind::dmtp;
+    req.draft_tokens = 1;
+    assert(!resolve_execution(caps, req, 4));
+    const auto whole = ncx::build_bf16_batch_plan(2, budget, total_experts, total_experts, true);
+    assert(whole && whole.plan.all_resident);
+    assert(!ncx::build_bf16_batch_plan(1, budget, 1, 10, true));
+    assert(!ncx::build_bf16_batch_plan(5, budget, 1, 10, true));
+    assert(!ncx::build_bf16_batch_plan(2, budget, 11, 10, true));
+    assert(ncx::build_bf16_batch_plan(4, {3, 10, 8}, 1, 10, true).error == BuildError::unsupported_execution);
+    assert(ncx::build_bf16_batch_plan(4, {4, 10, 11}, 1, 10, true).error == BuildError::budget_exhausted);
+}
+
 int main() {
+    test_builder_window();
     Engine e;
     std::vector<float> scratch;
     std::atomic<uint64_t> cancel[NCX_MAX_SLOTS]{}, stop{0};
