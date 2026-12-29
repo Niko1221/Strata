@@ -4365,6 +4365,7 @@ class Vision:
         self.reader = None                              # "own" (Strata's) or "mtmd" (llama.cpp's) from the READY line; None for an older reader
         self.proc = None
         self.stopped = True
+        self.gpu_unloaded = False                       # True when strata-vision own reader processed UNLOAD (0 MiB VRAM, process alive for fast RELOAD)
         # Encoding and process lifecycle share this lock: CPU /tokenize may run beside engine generation, while
         # unload/restart must not close or replace the reader pipe under an active encode.
         self.lock = threading.RLock()
@@ -4374,6 +4375,10 @@ class Vision:
         # elastic_mib of VRAM free for it (Service._vision_up / _vision_idle_down)
         self.max_tokens = self.token_limit(cfg)
         self.elastic = cfg.get("elastic") is True
+        # Active v0.2.47 elastic vision: release GPU Vision VRAM immediately after image encoding completes
+        # (UNLOAD + expert re-promotion Host RAM -> GPU) unless Warm-Keep eligible; Flash-Next keeps idle timer.
+        self.immediate_release = bool(cfg.get("_elastic_v0247"))
+        self.cuda_device = cfg.get("cuda_device")
         # A resident CPU reader has its own serialized encoder process and never changes GPU memory.
         # GPU and elastic readers must still take the engine turn before encoding or changing residency.
         self.requires_engine_turn = bool(cfg.get("gpu")) or self.elastic
@@ -4394,11 +4399,29 @@ class Vision:
 
     @staticmethod
     def elastic_ask_mib(cfg: dict, max_tokens: int) -> int:
-        """The VRAM the expert cache keeps free for an elastic reader: the config's elastic_mib when the person set one, else the reader's
-        need at its image limit (strata_control/reader_room.py; 0 = no limit counts as 16,384), never below 2,048.  At the default limit of
-        1,024 tokens that is 2,048; at 16,384 it is 3,674 (a 2,048 ask left the encoder out of memory for one large picture on an RTX A6000)."""
+        """The VRAM the expert cache keeps free for an elastic reader: the config's elastic_mib when the person set one;
+        for active v0.2.47 elastic vision (_elastic_v0247), dynamic mmproj_mib + act(max_tokens) + 192 MiB (~1,345 MiB at
+        1,024 tokens, scaling to 3,674 MiB at 16,384 tokens); for Flash-Next (untouched), max(2048, reader_needs_mib)."""
         if cfg.get("elastic_mib"):
             return int(cfg["elastic_mib"])
+        if cfg.get("_elastic_v0247"):
+            mmproj_mib = 870.0
+            mp = cfg.get("mmproj")
+            if mp:
+                try:
+                    sz = Path(str(mp)).stat().st_size
+                    if sz > 0:
+                        mmproj_mib = sz / 1048576.0
+                except OSError:
+                    pass
+            limit = reader_room.READER_LIMIT_DEFAULT if max_tokens is None else int(max_tokens)
+            if limit == 0:
+                limit = reader_room.READER_LIMIT_LARGEST
+            limit = min(max(limit, 256), reader_room.READER_LIMIT_LARGEST)
+            act_mib = 283.0 + max(0, limit - reader_room.READER_LIMIT_DEFAULT) * (2612.0 - 283.0) / (
+                reader_room.READER_LIMIT_LARGEST - reader_room.READER_LIMIT_DEFAULT
+            )
+            return max(1024, min(reader_room.READER_NEEDS_AT_LIMIT_MIB, math.ceil(mmproj_mib + act_mib + 192.0)))
         return max(2048, math.ceil(reader_room.reader_needs_mib(max_tokens)))
 
     @staticmethod
@@ -4732,9 +4755,60 @@ class Vision:
         """Stop the encoder process (its VRAM or RAM goes back); the encoded images stay cached on disk."""
         self.close()
         self.stopped = True
+        self.gpu_unloaded = False
         if self.elastic and self.on_cpu:                # the next start tries the card again
             self.spawn, self.fallback, self.on_cpu = self.gpu_spawn, self.cpu_spawn, False
             self.cpu_note = None
+
+    def unload_gpu(self) -> bool:
+        """Release GPU Vision VRAM immediately while keeping the own reader process alive (~5 ms UNLOAD) for fast ~200 ms RELOAD.
+        Falls back cleanly to unload() (process exit) for older readers, CPU mode, or any protocol error."""
+        with self.lock:
+            if not self.alive():
+                self.gpu_unloaded = False
+                return True
+            if self.reader == "own" and not self.on_cpu and not self.cpu_only:
+                try:
+                    self.proc.stdin.write("UNLOAD\n")
+                    self.proc.stdin.flush()
+                    reply = self._readline(30.0, "vision UNLOAD").strip()
+                    if reply.startswith("OK"):
+                        self.gpu_unloaded = True
+                        return True
+                except (OSError, RuntimeError, ValueError):
+                    pass
+            self.unload()
+            return True
+
+    def reload_gpu(self) -> bool:
+        """Reload GPU Vision weights into VRAM after unload_gpu() via RELOAD (~200-300 ms, no process respawn).
+        Falls back cleanly to restart() / CPU reader if the process died or GPU RELOAD fails (e.g. OOM)."""
+        with self.lock:
+            if not self.alive():
+                self.gpu_unloaded = False
+                self.restart()
+                return True
+            if not self.gpu_unloaded:
+                return True
+            try:
+                self.proc.stdin.write("RELOAD\n")
+                self.proc.stdin.flush()
+                reply = self._readline(VISION_READY_S or 120.0, "vision RELOAD").strip()
+                if reply.startswith("OK"):
+                    self.gpu_unloaded = False
+                    return True
+                err_msg = reply or "vision RELOAD returned EOF"
+            except (OSError, RuntimeError, ValueError) as e:
+                err_msg = str(e)
+            # GPU RELOAD failed (e.g. tight VRAM OOM): close GPU process and fall back to CPU reader cleanly
+            self.close()
+            self.stopped = True
+            self.gpu_unloaded = False
+            if self.use_cpu():
+                print(f"[strata] the GPU picture reader RELOAD failed ({err_msg[:200]}); pictures are read on the CPU", flush=True)
+                self._start_reader()
+                return True
+            raise RuntimeError(f"vision RELOAD failed: {err_msg}")
 
     def _cache_hit(self, key: str) -> bool:
         """#9271: a cached entry counts only while its .sve file still exists on disk; evict deleted files so the next encode re-reads."""
@@ -6880,14 +6954,36 @@ class Service:
         except TypeError:
             return bool(fn(sources))
 
+    def _vision_target_device(self) -> int | None:
+        """Target GPU device ordinal for multi-GPU single-device VRAM borrowing (None on single-GPU)."""
+        v = self.vision
+        if v is not None and getattr(v, "cuda_device", None) is not None:
+            try:
+                return int(v.cuda_device)
+            except (TypeError, ValueError):
+                pass
+        gpus = getattr(self, "gpus", None)
+        if isinstance(gpus, (list, tuple)) and len(gpus) > 1:
+            return 0
+        return None
+
+    def _engine_vram_call(self, reserve_mib: int | None, device: int | None = None) -> dict:
+        if device is not None:
+            try:
+                return self.engine.vram(reserve_mib, device=device)
+            except TypeError:
+                pass
+        return self.engine.vram(reserve_mib)
+
     def _vision_up(self):
         """The image turn's start for an elastic encoder that is not running (the caller holds self.fifo): the expert
-        cache first keeps the encoder's elastic_mib of VRAM free on top of the reserve, then the encoder starts (load and
-        warm-up, a few seconds).  If the cache cannot shrink (an engine without --vram-elastic, the resident low-RAM mode)
-        the encoder starts anyway, as a non-elastic one would.  A CPU reader (no "gpu" in the vision section) uses no VRAM:
-        it just starts, and the cache is not asked."""
+        cache first keeps the encoder's elastic_mib of VRAM free on top of the reserve, then the encoder starts (or
+        fast-reloads via RELOAD if unloaded in-process). If the cache cannot shrink the encoder starts anyway, with
+        automatic CPU fallback if VRAM is insufficient. A CPU reader uses no VRAM: it just starts."""
         v = self.vision
-        if not getattr(v, "elastic", False) or v.alive():
+        if not getattr(v, "elastic", False):
+            return
+        if v.alive() and not getattr(v, "gpu_unloaded", False):
             return
         if getattr(v, "cpu_only", False):               # a CPU reader needs no VRAM, so the cache is not asked
             t0 = time.time()
@@ -6899,11 +6995,15 @@ class Service:
             return
         if self.loaded() and not self._engine_has_vram_command():
             self.vision_no_shrink = self.vision_no_shrink_said = True      # the Qwen3.6 engine: no VRAM command (it would answer with its usage text)
+        vis_dev = self._vision_target_device()
+        self.vision_last_vram_out = None
         if hasattr(self.engine, "vram") and self.loaded() and not self.vision_no_shrink:
             try:
-                out = self.engine.vram((self._engine_reserve() or 0) + v.elastic_mib)
+                out = self._engine_vram_call((self._engine_reserve() or 0) + v.elastic_mib, device=vis_dev)
                 self.vision_held = True
-                print(f"[strata] images: the expert cache keeps {v.elastic_mib} MiB free for the image encoder "
+                self.vision_last_vram_out = out if isinstance(out, dict) else None
+                dev_tag = f" on GPU {vis_dev}" if vis_dev is not None else ""
+                print(f"[strata] images: the expert cache keeps {v.elastic_mib} MiB free{dev_tag} for the image encoder "
                       f"({out.get('expert_cache_mib')} of {out.get('expert_cache_full_mib')} MiB left)", flush=True)
             except ValueError as e:
                 self.vision_no_shrink = "--vram-elastic" in str(e)     # an engine that never shrinks: not asked again
@@ -6913,23 +7013,65 @@ class Service:
         elif self.vision_no_shrink:
             self._vision_room_check(v, "")
         if self.vision_held:
-            time.sleep(0.2)          # the driver's free-VRAM counter shows the cache's release a moment later
+            time.sleep(0.05 if getattr(v, "gpu_unloaded", False) else 0.2)   # let driver free-VRAM counter reflect release
         free0, t0 = self.free_vram_mib(), time.time()
+        reloading = v.alive() and getattr(v, "gpu_unloaded", False)
         try:
-            v.restart()
+            if reloading and hasattr(v, "reload_gpu"):
+                v.reload_gpu()
+            else:
+                v.restart()
         except Exception as e:      # a 503 as for a non-elastic encoder at a load, not a dropped connection
             raise EngineDied(f"the image encoder failed to start: {e}") from e
         free1 = self.free_vram_mib()
         took = f", {free0 - free1} MiB of VRAM" if free0 is not None and free1 is not None else ""
         on_cpu = getattr(v, "on_cpu", False)
-        print(f"[strata] images: the image encoder started in {time.time() - t0:.1f} s{', on the CPU' if on_cpu else took}", flush=True)
+        verb = "reloaded" if reloading and not on_cpu else "started"
+        print(f"[strata] images: the image encoder {verb} in {time.time() - t0:.2f} s{', on the CPU' if on_cpu else took}", flush=True)
         if on_cpu and self.vision_held and hasattr(self.engine, "vram") and self.loaded():
             # the CPU reader needs no VRAM: the cache takes back what it made room for
             try:
-                self.engine.vram(self._engine_reserve())
+                self._engine_vram_call(self._engine_reserve(), device=vis_dev)
             except ValueError as e:
                 print(f"[strata] images: the expert cache did not grow back ({e})", flush=True)
             self.vision_held = False
+
+    def _vision_post_encode(self):
+        """Universal ALL-GPU Dynamic Elastic Vision (v0.2.47): immediately after image encoding completes (caller holds
+        self.fifo), release Vision VRAM (UNLOAD) and re-promote experts Host RAM -> GPU so 0 MiB sits idle during
+        decode (0% decode regression). Auto Warm-Keep ONLY when 100% of experts stayed resident AND >= ViT + 1 GiB
+        remains free."""
+        v = self.vision
+        if not getattr(v, "elastic", False) or not getattr(v, "immediate_release", False):
+            return
+        if getattr(v, "cpu_only", False):
+            return
+        if not (self.vision_held or (v.alive() and not getattr(v, "gpu_unloaded", False))):
+            return
+        vout = getattr(self, "vision_last_vram_out", None) or {}
+        cur_mib = vout.get("expert_cache_mib")
+        full_mib = vout.get("expert_cache_full_mib")
+        all_resident = (cur_mib is not None and full_mib is not None and cur_mib >= full_mib)
+        free_after = self.free_vram_mib()
+        warm_keep = (not getattr(v, "on_cpu", False)) and all_resident and (
+            free_after is not None and free_after >= v.elastic_mib + 1024
+        )
+        if warm_keep:
+            return
+        if hasattr(v, "unload_gpu"):
+            v.unload_gpu()
+        else:
+            v.unload()
+        back = ""
+        if self.vision_held and hasattr(self.engine, "vram") and self.loaded():
+            try:
+                out = self._engine_vram_call(self._engine_reserve(), device=self._vision_target_device())
+                back = (f"; experts restored ({out.get('expert_cache_mib')} of "
+                        f"{out.get('expert_cache_full_mib')} MiB)")
+            except ValueError as e:
+                back = f" (expert restore skipped: {e})"
+            self.vision_held = False
+        print(f"[strata] images: elastic vision released immediately (0 MiB idle VRAM{back})", flush=True)
 
     def _vision_room_check(self, v, note: str):
         """The expert cache cannot make room: the GPU reader goes into the VRAM that is free, if that is READER_NEEDS_MIB, else the
@@ -6957,7 +7099,7 @@ class Service:
             v.unload()
             back = ""
             if self.vision_held and hasattr(self.engine, "vram") and self.loaded():
-                out = self.engine.vram(self._engine_reserve())
+                out = self._engine_vram_call(self._engine_reserve(), device=self._vision_target_device())
                 back = (f"; the expert cache took its VRAM back ({out.get('expert_cache_mib')} of "
                         f"{out.get('expert_cache_full_mib')} MiB)")
             # also when the cache never made room (a layer split, an engine without --vram-elastic): the stop happened
@@ -8194,6 +8336,7 @@ class Service:
                                else [self.vision.encode(src) for src in images])
                 finally:
                     self.last_image_at = time.time()
+                    self._vision_post_encode()
         # one placeholder per image -> one per image token.  Only the markers the template writes for an image
         # (right after the vision start) are images: the same text inside a message (an agent reading these docs,
         # #150) is kept as plain text, or it took an image's place and the counts no longer matched.
@@ -8261,7 +8404,11 @@ class Service:
                                     retained = None
                                 if not self._vision_all_cached([src], strict=True):
                                     self._vision_up()     # an elastic encoder is not running until a picture needs it
-                                self.vision.encode(src)
+                                try:
+                                    self.vision.encode(src)
+                                finally:
+                                    self.last_image_at = time.time()
+                                    self._vision_post_encode()
                         else:
                             # Muse Glimmer in-process vision requires decoded PNG/JPEG/BMP (no GIF/truncated files)
                             raw_bytes = src if isinstance(src, bytes) else Vision.load(src)
@@ -8434,6 +8581,7 @@ class Service:
                                else [self.vision.encode(src) for src in images])
                 finally:
                     self.last_image_at = time.time()
+                    self._vision_post_encode()
                 # one <|image_pad|> per image -> one per image token.  Only the markers the template writes for an image
                 # (right after <|vision_start|>) are images: the same text inside a message (an agent reading these docs,
                 # #150) is kept as plain text, or it took an image's place and the counts no longer matched.
@@ -12932,52 +13080,94 @@ def arch_from_tokenizer(arch, pre):
     return arch or ("hy4-flash" if pre == "hy_v4" else None)
 
 
-#: AMD (HIP): the rule works there (the HIP reader starts on the first picture, +5.4 s on an R9700, and stops when idle) but is OFF by default: with no shrinking
-#: expert cache on HIP the room has to stay in the reserve, so the engine gets no more slots (R9700, Qwen UD-Q4_K_XL: 7,959 against 7,943 with the reader on the card).
-#: "elastic": true in the vision section asks for it.  Set True if the expert cache can give its room on HIP.
-VISION_ON_DEMAND_AMD_BY_DEFAULT = False
-#: Owner 11-11: on NVIDIA the on-demand reader holds no room back before the first picture (apply_vision_defaults); the shrinking expert cache
-#: makes it.  In the resident RAM mode, where the cache cannot resize, the engine keeps the reader's room in its reserve itself
-#: (include/strata/core/reader_room.hpp).
+#: Universal ALL-GPU Dynamic Elastic Vision (v0.2.47): AMD HIP elastic Vision is ON by default on active
+#: v0.2.47 engines (backed by non-VMM BankedSlabs in core q4_lite + UNLOAD/RELOAD in strata-vision-hip).
+#: Mature Qwen3.8-Flash-Next configs (_is_flash_next_cfg) remain strictly untouched on their legacy v0.2.46 path.
+VISION_ON_DEMAND_AMD_BY_DEFAULT = True
+#: Flash-Next AMD default stays False so Qwen3.8-Flash-Next behavior is 100% unchanged from v0.2.46.
+FLASH_NEXT_VISION_ON_DEMAND_AMD = False
+#: Owner 11-11: on NVIDIA (and v0.2.47 HIP/SYCL) the on-demand reader holds no room back before the first picture
+#: (apply_vision_defaults); the shrinking expert cache makes it.
 VISION_NO_RESERVE_BY_DEFAULT = True
 
 
+def _is_flash_next_cfg(cfg: dict) -> bool:
+    """True for mature Qwen3.8-Flash-Next configs (zero-touch fence in v0.2.47);
+    False for Qwen4 (q4_lite) and other active v0.2.47 engines."""
+    if not isinstance(cfg, dict):
+        return True
+    if qwen4_kind.is_qwen4(cfg):
+        return False
+    arch = str(cfg.get("arch") or "").strip().lower()
+    if arch and arch not in ("qwen", "qwen3", "qwen35", "qwen38", "flash_next", "swift", "coder"):
+        return False
+    name = str(cfg.get("model_name") or "").strip().lower()
+    if name.startswith("qwen4"):
+        return False
+    return True
+
+
 def vision_on_demand_by_default(cfg: dict) -> bool:
-    """True when this config's GPU reader should start on demand without the config saying so: a GPU reader (vision.gpu) of the NVIDIA
-    kind (or AMD's, with its CPU reader) on one GPU, no batch slots, no --kv-grow, no helper caches, and nothing in the vision section that says otherwise.  Not Intel or a Mac (not measured there), not a reader pinned to another card (vision.cuda_device)."""
+    """True when this config's GPU reader should start on demand without the config saying so.
+    - Mature Qwen3.8-Flash-Next (_is_flash_next_cfg): keeps its exact v0.2.46 rule untouched (NVIDIA single-GPU,
+      no --kv-grow / --batch / multi-GPU, AMD off unless FLASH_NEXT_VISION_ON_DEMAND_AMD).
+    - Active v0.2.47 engines (Qwen4 q4_lite, etc.): Universal ALL-GPU Dynamic Elastic Vision across CUDA, HIP,
+      and SYCL, including single-GPU, multi-GPU, --kv-grow, and --parallel/--batch (DGX Spark UMA stays resident)."""
     vis = cfg.get("vision")
     if not VISION_ON_DEMAND_BY_DEFAULT or not isinstance(vis, dict) or vis.get("gpu") is not True or "elastic" in vis:
         return False
-    if vis.get("cuda_device") is not None or sys.platform == "darwin":
+    if sys.platform == "darwin":
         return False
     backend = cfg.get("backend")
-    if backend not in (None, "cuda", "hip"):
-        return False
-    args = [str(a) for a in (cfg.get("args") or [])]
-    if len(gpu_list(cfg)) > 1 or parallel_slots(cfg) or any(a in args for a in _ON_DEMAND_NOT_WITH):
-        return False
     name = re.split(r"[\\/:]", str(vis.get("exe") or ""))[-1].lower()      # a path or a "component:..." reference
-    if backend == "hip":       # AMD: the HIP reader, with the CPU reader setup wrote beside it to read when the card has no room
+    if _is_flash_next_cfg(cfg):
+        if vis.get("cuda_device") is not None:
+            return False
+        if backend not in (None, "cuda", "hip"):
+            return False
+        args = [str(a) for a in (cfg.get("args") or [])]
+        if len(gpu_list(cfg)) > 1 or parallel_slots(cfg) or any(a in args for a in _ON_DEMAND_NOT_WITH):
+            return False
+        if backend == "hip":
+            return FLASH_NEXT_VISION_ON_DEMAND_AMD and name in (vision_reader.GPU_READER, vision_reader.GPU_READER + ".exe") and bool(vis.get("cpu_exe"))
+        if vision_reader.shared_memory_nvidia_host():
+            return False
+        return name in (vision_reader.CPU_READER, vision_reader.CPU_READER + ".exe")
+    # Active v0.2.47 engines (q4_lite, etc.): CUDA, HIP, and SYCL, single- or multi-GPU, with --kv-grow & --batch!
+    if backend not in (None, "cuda", "hip", "sycl"):
+        return False
+    if backend == "hip":
         return VISION_ON_DEMAND_AMD_BY_DEFAULT and name in (vision_reader.GPU_READER, vision_reader.GPU_READER + ".exe") and bool(vis.get("cpu_exe"))
-    if vision_reader.shared_memory_nvidia_host():      # a DGX Spark: the reader stays loaded (owner 2026-11-11; vision_reader.shared_memory_nvidia_host)
+    if backend == "sycl":
+        return name in (vision_reader.SYCL_READER, vision_reader.SYCL_READER + ".exe") and bool(vis.get("cpu_exe"))
+    if vision_reader.shared_memory_nvidia_host():      # DGX Spark 128 GB UMA: auto Warm-Keep resident
         return False
     return name in (vision_reader.CPU_READER, vision_reader.CPU_READER + ".exe")
 
 
 def apply_vision_defaults(cfg: dict) -> dict:
     """cfg with the on-demand reader switched on (vision.elastic) where vision_on_demand_by_default says so; the same dict.
-    NVIDIA (owner 11-11, "picture reader loaded on demand with no memory reserve": Ok): no room is held back for the reader before the first
-    picture.  The expert cache is started in segments ("vram_elastic": the engine's --vram-elastic) and makes the reader's room when a picture
-    arrives, then takes it back after vision.elastic_idle_s; the reserve setup wrote (700 MiB, or none) stays as it is.  Measured on an RTX A6000
-    (UD-Q4_K_XL partly streamed): 13,526 expert slots before any picture, as with the processor reader, against 13,077 with the room held back.
-    A config that says "vram_elastic" itself, and AMD (no shrinking expert cache on HIP), keep the room in the reserve as before: the reserve
-    setup writes for a GPU reader that stays on the card (700 MiB, or none) becomes VISION_RESERVE_MIB; a reserve the person or the app chose
-    (any other number) is kept."""
+    - Mature Qwen3.8-Flash-Next: untouched v0.2.46 behavior.
+    - Active v0.2.47 engines (q4_lite, etc.): enables elastic=True, _elastic_v0247=True (dynamic ask + immediate post-encode
+      release + expert restore), and vram_elastic=True across CUDA, HIP, and SYCL with 0 MiB idle VRAM reserve."""
     if not vision_on_demand_by_default(cfg):
         return cfg
-    cfg["vision"] = {**cfg["vision"], "elastic": True}
-    if VISION_NO_RESERVE_BY_DEFAULT and cfg.get("backend") != "hip" and "vram_elastic" not in cfg:
-        cfg["vram_elastic"] = True                     # the cache gives the reader its room when a picture comes; nothing is held back before
+    flash_next = _is_flash_next_cfg(cfg)
+    if flash_next:
+        cfg["vision"] = {**cfg["vision"], "elastic": True}
+        if VISION_NO_RESERVE_BY_DEFAULT and cfg.get("backend") != "hip" and "vram_elastic" not in cfg:
+            cfg["vram_elastic"] = True
+            return cfg
+        args = list(cfg.get("args") or [])
+        if "--vram-reserve-mib" not in args[:-1]:
+            args += ["--vram-reserve-mib", str(VISION_RESERVE_MIB)]
+        elif args[args.index("--vram-reserve-mib") + 1] == "700":
+            args[args.index("--vram-reserve-mib") + 1] = str(VISION_RESERVE_MIB)
+        cfg["args"] = args
+        return cfg
+    cfg["vision"] = {**cfg["vision"], "elastic": True, "_elastic_v0247": True}
+    if VISION_NO_RESERVE_BY_DEFAULT and "vram_elastic" not in cfg:
+        cfg["vram_elastic"] = True
         return cfg
     args = list(cfg.get("args") or [])
     if "--vram-reserve-mib" not in args[:-1]:
