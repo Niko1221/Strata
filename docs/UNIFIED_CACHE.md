@@ -90,7 +90,7 @@ Use a private directory. Snapshots contain conversation data.
 
 ## Keeping conversations across restarts
 
-Use these engine arguments with single-GPU CUDA Glimmer
+Use these engine arguments with NCX (C++20) or single-GPU CUDA Glimmer
 in line-protocol serve mode. Choose a directory reserved for this model.
 
 ```sh
@@ -129,8 +129,9 @@ the RAM budget. It checks KV bytes before use. Reads retain persistent
 entries. The monitor reads the same SSD startup, write and read messages
 as Qwen.
 
-Glimmer matches expanded image IDs and clamps
-the prefix at image boundaries. Glimmer saves a conversation containing images
+Image matching belongs to each engine. NCX checks image hashes and sizes
+at checkpoint boundaries. Glimmer matches expanded image IDs and clamps
+the prefix at image boundaries. Both save a conversation containing images
 as a whole. An unrelated prompt containing the same picture can still
 need vision encoding. Glimmer's separate image cache is unchanged.
 
@@ -166,7 +167,8 @@ Named reads retain their entries and do not park a live session.
 
 The cache owns duplicate checks, ranking and the incoming handle during a
 swap. Backend callbacks run on the calling thread. The background writer
-never touches live state. See `glimmer_cache_adapter.cuh`.
+never touches live state. See `glimmer_cache_adapter.cuh` and
+`ncx_cache_adapter.cuh` for the two session registrations.
 
 ## Glimmer
 
@@ -198,6 +200,21 @@ draft state. Only Glimmer touches device memory.
    and p50/p95 turn latency on identical alternating conversations. Agree on
    performance thresholds before changing defaults. Roll back by selecting
    the existing facade implementation.
+
+## NemoChonk integration
+
+On C++20 builds keep prefix caching on and set a positive RAM budget,
+for example `--conversation-cache-mib 4096`. The slot count and minimum
+token count apply to RAM parking. A checkpoint wins when it matches
+more tokens than the live checkpoint and its pictures match.
+
+NCX writes DSA KV rows into a shared buffer or a mapped file.
+Persistent snapshots also include GDP checkpoints, image signatures,
+previous hidden state and the MTP ring. These count against the RAM
+budget when indexed. The selected buffer stays pinned through the GPU copy.
+
+Before changing defaults, compare text and image outputs, partial checkpoint
+hits and MTP wraparound against the original RAM path on hardware.
 
 ## Validation
 
