@@ -19,6 +19,28 @@
 
 namespace strata::kernels {
 
+struct Qwen4W3MoeLayerDesc {
+    int gu_type = -1;
+    int d_type = -1;
+    size_t up_off = 0;
+    size_t down_off = 0;
+};
+
+struct Qwen4W3GemmJob {
+    const uint8_t* w_raw = nullptr;
+    float* y_f32 = nullptr;
+    int N = 0;
+};
+
+struct Qwen4W3GdnLayerDesc {
+    const float* conv_w = nullptr;   // device [C][4] taps
+    const float* ssm_a = nullptr;    // device [Hv] negative rate (-exp(A_log))
+    const float* dt_bias = nullptr;  // device [Hv]
+    const float* norm_w = nullptr;   // device [Dv]
+};
+
+#ifdef STRATA_Q4_LITE
+
 bool qwen4_xe2_w3_compiled() noexcept;
 bool qwen4_xe2_w3_supported(void* stream) noexcept;
 
@@ -38,13 +60,6 @@ void qwen4_xe2_w3_print_dispatch_stats() noexcept;
 
 /// True if Wave-3 single-launch raw-GGUF grouped MoE handles this (gu_type, d_type) pair on Qwen4 shapes.
 bool qwen4_xe2_w3_moe_pair_supported(int gu_type, int d_type) noexcept;
-
-struct Qwen4W3MoeLayerDesc {
-    int gu_type = -1;
-    int d_type = -1;
-    size_t up_off = 0;
-    size_t down_off = 0;
-};
 
 /// Pre-allocate all Wave-3 MoE device tables, expert pointer tables, and workspace OUTSIDE graph capture.
 /// Safe to call repeatedly; returns true when ready for zero-allocation replay inside graph capture.
@@ -90,12 +105,6 @@ bool qwen4_xe2_w3_try_rmsnorm_q8_1(float* x_inout, const float* add0, const floa
                                    float* v_out, void* q8_1_out, int M, int K, float eps,
                                    void* stream) noexcept;
 
-struct Qwen4W3GemmJob {
-    const uint8_t* w_raw = nullptr;
-    float* y_f32 = nullptr;
-    int N = 0;
-};
-
 /// Batched narrow-N raw-GGUF GEMV (`y_i[M][N_i] = W_i * x[M][K]`) via `xe2::gemm2_jobs` (1 launch for all jobs).
 /// Graph-capture-safe: caches descriptor arrays on a dedicated setup queue so recording queues never block.
 bool qwen4_xe2_w3_try_gemm_jobs(int quant_type, const Qwen4W3GemmJob* jobs, int n_jobs,
@@ -115,13 +124,6 @@ bool qwen4_xe2_w3_try_kvpack_q(const float* q_in, int q_tok, int q_head, const f
 bool qwen4_xe2_w3_replay_supported(void* stream, bool may_change, std::string* why = nullptr) noexcept;
 
 // --- Wave-3 Gated DeltaNet (`xe2_gdn`) for Qwen4-35B-A3B (`Hk=16, Hv=32, Dv=128, gate_sigmoid=true, key_mod=true`) ---
-
-struct Qwen4W3GdnLayerDesc {
-    const float* conv_w = nullptr;   // device [C][4] taps
-    const float* ssm_a = nullptr;    // device [Hv] negative rate (-exp(A_log))
-    const float* dt_bias = nullptr;  // device [Hv]
-    const float* norm_w = nullptr;   // device [Dv]
-};
 
 /// Pre-allocate Wave-3 GDN decode state rings, transposed [4][C] taps, and positive gain = -ssm_a OUTSIDE graph capture.
 bool qwen4_xe2_w3_prewarm_gdn(int n_gdn_layers, int Hk, int Hv, int Dv, int max_t,
@@ -159,5 +161,62 @@ bool qwen4_xe2_w3_try_gdn_prefill(int gdn_idx, int Hk, int Hv, int Dv, int T,
                                   const float* conv_w, const float* dt_bias, const float* ssm_a,
                                   const float* norm_w, uint16_t* y_h, int ld_y, float eps,
                                   void* stream) noexcept;
+
+#else  // !STRATA_Q4_LITE — zero-touch inline no-ops for flash_next and all other geometries
+
+inline bool qwen4_xe2_w3_compiled() noexcept { return false; }
+inline bool qwen4_xe2_w3_supported(void*) noexcept { return false; }
+inline bool qwen4_xe2_w3_moe_enabled(void*) noexcept { return false; }
+inline bool qwen4_xe2_w3_gdn_enabled(void*) noexcept { return false; }
+inline bool qwen4_xe2_w3_gdn_decode_enabled(void*) noexcept { return false; }
+inline bool qwen4_xe2_w3_gdn_prefill_enabled(void*) noexcept { return false; }
+inline bool qwen4_xe2_w3_iq_dpas_enabled(void*) noexcept { return false; }
+inline bool qwen4_xe2_w3_gemm_jobs_enabled(void*) noexcept { return false; }
+inline bool qwen4_xe2_w3_rmsnorm_q81_enabled(void*) noexcept { return false; }
+inline bool qwen4_xe2_w3_kvpack_enabled(void*) noexcept { return false; }
+inline bool qwen4_xe2_w3_l0_replay_enabled(void*) noexcept { return false; }
+inline void qwen4_xe2_w3_print_startup_features(void*) noexcept {}
+inline void qwen4_xe2_w3_print_dispatch_stats() noexcept {}
+inline bool qwen4_xe2_w3_moe_pair_supported(int, int) noexcept { return false; }
+inline bool qwen4_xe2_w3_prewarm_moe(int, int, int, int, int, int, const Qwen4W3MoeLayerDesc*,
+                                     const int32_t*, const uint8_t*, const uint64_t*, int64_t,
+                                     void*) noexcept { return false; }
+inline void qwen4_xe2_w3_refresh_moe_slots(const int32_t*, const uint8_t*, const uint64_t*, int64_t,
+                                           void*) noexcept {}
+inline bool qwen4_xe2_w3_layer_ready(int, int, int, int, int, int, int, int, void*) noexcept { return false; }
+inline void qwen4_xe2_w3_release() noexcept {}
+inline bool qwen4_xe2_w3_try_moe_layer(int, int, int, int, int, int, int, int, const float*,
+                                       const float*, const float*, const float*, float*, void*,
+                                       void* = nullptr) noexcept { return false; }
+inline bool qwen4_xe2_w3_try_iq_gemm(int, const uint8_t*, const float*, float*, int, int, int,
+                                     void*) noexcept { return false; }
+inline bool qwen4_xe2_w3_try_iq_gemm_f16(int, const uint8_t*, const uint16_t*, float*, int, int, int,
+                                         void*) noexcept { return false; }
+inline bool qwen4_xe2_w3_try_rmsnorm_q8_1(float*, const float*, const float*, float*, void*, int, int, float,
+                                          void*) noexcept { return false; }
+inline bool qwen4_xe2_w3_try_gemm_jobs(int, const Qwen4W3GemmJob*, int, const float*, int, int,
+                                       void*) noexcept { return false; }
+inline bool qwen4_xe2_w3_prewarm_kvpack(int, double, int, void*) noexcept { return false; }
+inline bool qwen4_xe2_w3_try_kvpack_q(const float*, int, int, const float*, float*, int, int, int, int, float,
+                                      const int32_t*, void*) noexcept { return false; }
+inline bool qwen4_xe2_w3_replay_supported(void*, bool, std::string* why = nullptr) noexcept {
+    if (why) *why = "Wave-3/Wave-4 Xe2 kernels fenced to q4_lite";
+    return false;
+}
+inline bool qwen4_xe2_w3_prewarm_gdn(int, int, int, int, int, const Qwen4W3GdnLayerDesc*,
+                                     void*) noexcept { return false; }
+inline void qwen4_xe2_w3_gdn_ensure_synced(float*, int64_t, uint64_t, int64_t, void*) noexcept {}
+inline void qwen4_xe2_w3_gdn_note_commit(int64_t) noexcept {}
+inline void qwen4_xe2_w3_gdn_flush_to_flat(float*, int64_t, uint64_t, void*) noexcept {}
+inline void qwen4_xe2_w3_gdn_invalidate() noexcept {}
+inline bool qwen4_xe2_w3_try_gdn_decode(int, int, int, int, int, int, const float*, const uint16_t*,
+                                        const uint16_t*, const float*, const float*, float, bool, float*,
+                                        void*, void*) noexcept { return false; }
+inline bool qwen4_xe2_w3_gdn_commit_all(const int32_t*, void*) noexcept { return false; }
+inline bool qwen4_xe2_w3_try_gdn_prefill(int, int, int, int, int, float*, float*, const float*, const float*,
+                                         const float*, const float*, const float*, const float*, const float*,
+                                         uint16_t*, int, float, void*) noexcept { return false; }
+
+#endif  // STRATA_Q4_LITE
 
 }  // namespace strata::kernels
