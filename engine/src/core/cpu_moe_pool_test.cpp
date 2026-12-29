@@ -249,6 +249,27 @@ int main() {
         CHECK(pool.current_pcie_frac() < 1.0);
     }
 
+    // 12. PCIe 4.0 x8 / 3.0 x16 link (12.7 GB/s) + competitive CPU (10.3 GB/s, ratio 1.23 < 1.50)
+    //     -> keeps concurrent hybrid CPU+PCIe (~23 GB/s combined) instead of dropping to pure DMA
+    {
+        CpuMoeActivationInput in;
+        in.pool_frac = 0.261;
+        in.link_gbs = 12.7;
+        in.cpu_workers = 10;
+        auto plan = plan_cpu_moe_activation(in);
+        CpuMoeMissPool pool;
+        const double blob = 10.3e9 * 115e-6;
+        pool.configure(plan, 12.7, blob, /*batch_slots=*/0, /*staging_cap=*/16,
+                       /*discrete=*/true, /*defaults_026=*/false, /*k_rule_on=*/true, /*force_cpu_on=*/false);
+        double tc = 0.0, rate = 0.0;
+        bool dma_won = false;
+        for (int w = 1; w <= 12; ++w) {
+            (void) pool.on_window(w * 30 * 0.115, w * 30, pool.current_pcie_frac(), &tc, &rate, &dma_won, 1);
+        }
+        CHECK(!dma_won);
+        CHECK(pool.current_pcie_frac() >= 0.40 && pool.current_pcie_frac() <= 0.75);
+    }
+
     if (fails == 0) std::printf("cpu_moe_pool_test: ok\n");
     return fails == 0 ? 0 : 1;
 }

@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import json
 import sys
 import tempfile
 import unittest
@@ -117,6 +118,32 @@ class Official1214TemplateAndDsml(unittest.TestCase):
         self.assertEqual(calls[0].arguments, {"city": "Zagreb", "days": 3})
         self.assertEqual(calls[1].name, "get_time")
         self.assertEqual(calls[1].arguments, {"tz": "CET"})
+
+    def test_dsml_string_flag_is_local_to_each_call(self):
+        props = {"id": {"type": ["string", "integer"]}}
+        tools = [{"name": "lookup", "parameters": {"type": "object", "properties": props}}]
+        # The same tool accepts both a string key and a row number. A chunk can span both calls.
+        for values in (["123", 123], [123, "123"]):
+            calls = [{"function": {"name": "lookup", "arguments": {"id": value}}} for value in values]
+            rendered = self.tpl.render([{"role": "user", "content": "Look up both"},
+                                        {"role": "assistant", "content": "", "tool_calls": calls}])
+            end = "</｜DSML｜ calls>"
+            text = rendered[rendered.index("<｜DSML｜ calls>"):rendered.index(end) + len(end)]
+            expected = [{"id": value} for value in values]
+            for chunk in (1, 7, len(text)):
+                for stream in (False, True):
+                    with self.subTest(values=values, chunk=chunk, stream=stream):
+                        parser = dsml.DsmlOutputParser(thinking=False, tools=tools, stream_tools=stream, recover=True)
+                        events = []
+                        for i in range(0, len(text), chunk):
+                            events.extend(parser.feed(text[i:i + chunk]))
+                        events.extend(parser.finish("stop"))
+                        parsed = [e.call for e in events if e.kind == "tool_call"]
+                        self.assertEqual([call.arguments for call in parsed], expected)
+                        if stream:
+                            for call in parsed:
+                                args = "".join(e.text for e in events if e.kind == "tool_args" and e.call.id == call.id)
+                                self.assertEqual(json.loads(args), call.arguments)
 
 
 class Dsv41SamplingKindAndVision(unittest.TestCase):

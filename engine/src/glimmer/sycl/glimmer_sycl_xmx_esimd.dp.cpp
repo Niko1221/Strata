@@ -12,6 +12,9 @@
 //      exact NT=1/8/16 bit-exact parity, and 0 B AOT register spill.
 
 #include "glimmer_sycl_kernels.hpp"
+#include "glimmer_sycl_w2_prefill.hpp"
+#include "glimmer_sycl_w2_norm.hpp"
+#include "glimmer_sycl_w2_kv5.hpp"
 #include "glimmer_sycl_tables.hpp"
 #include "sycl_rt.hpp"
 
@@ -419,6 +422,7 @@ inline bool can_use_esimd_dense(sycl::queue& q, const void* W, int lda, const vo
 
 template <int QT>
 struct QtSbBytes { static constexpr uint32_t kBytes = 0; };
+template <> struct QtSbBytes<2>  { static constexpr uint32_t kBytes = 144; };
 template <> struct QtSbBytes<8>  { static constexpr uint32_t kBytes = 272; };
 template <> struct QtSbBytes<10> { static constexpr uint32_t kBytes = 84;  };
 template <> struct QtSbBytes<11> { static constexpr uint32_t kBytes = 110; };
@@ -444,6 +448,7 @@ template <> struct QtSbBytes<55> { static constexpr uint32_t kBytes = 104; }; //
 
 inline uint32_t soa16_sb_bytes(int qtype) noexcept {
     switch (qtype) {
+        case 2:  return 144u;
         case 8:  return 272u;
         case 10: return 84u;
         case 11: return 110u;
@@ -702,10 +707,12 @@ void launch_repack_iq_to_fast_typed(sycl::queue& q, const uint8_t* src_rows, uin
 //   mode 2 (Q3_K, Q6_K): d at +(sb_bytes-2) -> d[16] (32B), body at +0 -> [n_words, 16] u32.
 //   mode 3 (Q8_0): 8 sub-tiles of (d[16] + qs[8][16] u32) = 544 B each.
 //   mode 4 (Q2_0): 4 sub-tiles of (d[16] + qs[4][16] u32) = 288 B each.
+//   mode 5 (Q4_0): 8 sub-tiles of (d[16] + qs[4][16] u32) = 288 B each.
 void launch_repack_soa16_chunk(sycl::queue& q, int qtype, const uint8_t* src_rows,
                                uint8_t* dst_tiles, int n_tiles_chunk, int nsb) {
     const uint32_t sb_bytes = soa16_sb_bytes(qtype);
     const int mode =
+        (qtype == 2) ? 5 :
         (qtype == 8) ? 3 :
         (qtype == 42) ? 4 :
         (qtype == 11 || qtype == 14) ? 2 :
@@ -754,10 +761,20 @@ void launch_repack_soa16_chunk(sycl::queue& q, int qtype, const uint8_t* src_row
                     d32[w * 16u + static_cast<uint32_t>(r)] = rd_u32_le_dev(sb_p + 2u + w * 4u);
                 }
             }
-        } else { // mode == 4 (Q2_0)
+        } else if (mode == 4) { // mode == 4 (Q2_0)
             for (uint32_t b = 0; b < 4u; ++b) {
                 const uint8_t* sb_p = sblk + b * 18u;
                 uint8_t* dt_p = dtile + b * 288u;
+                reinterpret_cast<uint16_t*>(dt_p)[r] = rd_u16_le_dev(sb_p);
+                uint32_t* d32 = reinterpret_cast<uint32_t*>(dt_p + 32u);
+                for (uint32_t w = 0; w < 4u; ++w) {
+                    d32[w * 16u + static_cast<uint32_t>(r)] = rd_u32_le_dev(sb_p + 2u + w * 4u);
+                }
+            }
+        } else { // mode == 5 (Q4_0): 8 sub-tiles of (32B d[16] + 256B qs[4][16] u32) = 288 B each
+            for (uint32_t sub = 0; sub < 8u; ++sub) {
+                const uint8_t* sb_p = sblk + sub * 18u;
+                uint8_t* dt_p = dtile + sub * 288u;
                 reinterpret_cast<uint16_t*>(dt_p)[r] = rd_u16_le_dev(sb_p);
                 uint32_t* d32 = reinterpret_cast<uint32_t*>(dt_p + 32u);
                 for (uint32_t w = 0; w < 4u; ++w) {
@@ -775,7 +792,11 @@ void launch_repack_soa16_chunk(sycl::queue& q, int qtype, const uint8_t* src_row
 SYCL_ESIMD_FUNCTION ESIMD_INLINE es::simd<int, 128> dpas_s8(es::simd<uint32_t, 128> b, es::simd<int, 64> a) {
     es::simd<int, 128> bi = b.template bit_cast_view<int>();
     return xmx::dpas<8, 8, int, int, int, int, xmx::dpas_argument_type::s8, xmx::dpas_argument_type::s8>(
-        es::simd<int, 128>(0), bi, a);
+        es::simd<int, 128>(0x4B400000), bi, a);
+}
+
+SYCL_ESIMD_FUNCTION ESIMD_INLINE es::simd<float, 16> fma16(es::simd<float, 16> a, es::simd<float, 16> b, es::simd<float, 16> c) {
+    return es::simd<float, 16>(__builtin_elementwise_fma(a.data(), b.data(), c.data()));
 }
 
 SYCL_ESIMD_FUNCTION ESIMD_INLINE int32_t sum_i8_word(int32_t w) {
@@ -921,16 +942,18 @@ SYCL_ESIMD_FUNCTION ESIMD_INLINE void dpas_accum_soa16(
     int t_tile, int nb32, int kb32,
     es::simd<float, 16> acc[NT]) {
 
+    constexpr float kBias = 12582912.0f;
     if constexpr (NT == 1) {
         const uint8_t* xraw = reinterpret_cast<const uint8_t*>(X_raw + kb32);
-        es::simd<int, 8> xv = es::block_load<int, 8>(reinterpret_cast<const int*>(xraw + 4));
+        es::simd<int, 8> xv = w2::ld_cached<int, 8, 4>(xraw + 4);
         const float dx = static_cast<float>(*reinterpret_cast<const sycl::half*>(xraw));
         es::simd<int, 64> aw = 0;
         if constexpr (!kSplit16) {
             aw.template select<8, 1>(0) = xv;
             es::simd<int, 128> dots = dpas_s8(bw, aw);
-            es::simd<float, 16> di = dots.template select<16, 1>(0);
-            acc[0] += (dw0 * dx) * di;
+            es::simd<float, 16> df = dots.template select<16, 1>(0).template bit_cast_view<float>();
+            es::simd<float, 16> nb0 = dw0 * (-kBias);
+            acc[0] += fma16(df, dw0, nb0) * dx;
             if constexpr (kHasMin) {
                 if constexpr (!kSplitMin) {
                     const float xs = static_cast<float>(*reinterpret_cast<const sycl::half*>(xraw + 2));
@@ -945,9 +968,9 @@ SYCL_ESIMD_FUNCTION ESIMD_INLINE void dpas_accum_soa16(
             aw.template select<4, 1>(0) = xv.template select<4, 1>(0);
             aw.template select<4, 1>(12) = xv.template select<4, 1>(4);
             es::simd<int, 128> dots = dpas_s8(bw, aw);
-            es::simd<float, 16> d0 = dots.template select<16, 1>(0);
-            es::simd<float, 16> d1 = dots.template select<16, 1>(16);
-            es::simd<float, 16> part = dw0 * d0 + dw1 * d1;
+            es::simd<float, 16> d0 = dots.template select<16, 1>(0).template bit_cast_view<float>();
+            es::simd<float, 16> d1 = dots.template select<16, 1>(16).template bit_cast_view<float>();
+            es::simd<float, 16> part = fma16(d0, dw0, dw0 * (-kBias)) + fma16(d1, dw1, dw1 * (-kBias));
             acc[0] += dx * part;
             if constexpr (kHasMin && kSplitMin) {
                 const int32_t s0 = sum_i8_word(xv[0]) + sum_i8_word(xv[1]) + sum_i8_word(xv[2]) + sum_i8_word(xv[3]);
@@ -965,24 +988,25 @@ SYCL_ESIMD_FUNCTION ESIMD_INLINE void dpas_accum_soa16(
     } else {
         const size_t x_idx = static_cast<size_t>(t_tile) * static_cast<size_t>(nb32) + static_cast<size_t>(kb32);
         const Q81Tile16* xt = X_tiles + x_idx;
-        es::simd<float, NT> vd = es::block_load<float, NT>(xt->d);
+        es::simd<float, NT> vd = w2::ld_cached<float, NT, 4>(reinterpret_cast<const uint8_t*>(xt->d));
         if constexpr (!kSplit16) {
+            es::simd<float, 16> nb0 = dw0 * (-kBias);
             es::simd<float, NT> vs, vs1;
             if constexpr (kHasMin && !kSplitMin) {
-                vs = es::block_load<float, NT>(xt->s);
+                vs = w2::ld_cached<float, NT, 4>(reinterpret_cast<const uint8_t*>(xt->s));
             } else if constexpr (kHasMin && kSplitMin) {
-                vs  = es::block_load<float, NT>(xt->s0);
-                vs1 = es::block_load<float, NT>(xt->s1);
+                vs  = w2::ld_cached<float, NT, 4>(reinterpret_cast<const uint8_t*>(xt->s0));
+                vs1 = w2::ld_cached<float, NT, 4>(reinterpret_cast<const uint8_t*>(xt->s1));
             }
 #pragma unroll
             for (int tc = 0; tc < NT; tc += 8) {
-                es::simd<int, 64> aw = es::block_load<int, 64>(xt->qs + tc * 8);
+                es::simd<int, 64> aw = w2::ld_cached<int, 64, 4>(reinterpret_cast<const uint8_t*>(xt->qs + tc * 8));
                 es::simd<int, 128> dots = dpas_s8(bw, aw);
+                es::simd<float, 128> df = dots.template bit_cast_view<float>();
 #pragma unroll
                 for (int e = 0; e < 8; ++e) {
-                    es::simd<float, 16> di = dots.template select<16, 1>(e * 16);
                     const float dx = static_cast<float>(vd[tc + e]);
-                    acc[tc + e] += (dw0 * dx) * di;
+                    acc[tc + e] += fma16(df.template select<16, 1>(e * 16), dw0, nb0) * dx;
                     if constexpr (kHasMin && !kSplitMin) {
                         acc[tc + e] -= mn0 * static_cast<float>(vs[tc + e]);
                     } else if constexpr (kHasMin && kSplitMin) {
@@ -992,23 +1016,26 @@ SYCL_ESIMD_FUNCTION ESIMD_INLINE void dpas_accum_soa16(
             }
         } else {
             const Q81Tile16Split* xsp = X_split + x_idx;
+            es::simd<float, 16> nb0 = dw0 * (-kBias);
+            es::simd<float, 16> nb1 = dw1 * (-kBias);
             es::simd<float, NT> vs0, vs1;
             if constexpr (kHasMin && kSplitMin) {
-                vs0 = es::block_load<float, NT>(xt->s0);
-                vs1 = es::block_load<float, NT>(xt->s1);
+                vs0 = w2::ld_cached<float, NT, 4>(reinterpret_cast<const uint8_t*>(xt->s0));
+                vs1 = w2::ld_cached<float, NT, 4>(reinterpret_cast<const uint8_t*>(xt->s1));
             }
             constexpr int kQuads = NT >> 2;
 #pragma unroll
             for (int q = 0; q < kQuads; ++q) {
-                es::simd<int, 64> aw = es::block_load<int, 64>(xsp->qs + q * 64);
+                es::simd<int, 64> aw = w2::ld_cached<int, 64, 4>(reinterpret_cast<const uint8_t*>(xsp->qs + q * 64));
                 es::simd<int, 128> dots = dpas_s8(bw, aw);
+                es::simd<float, 128> df = dots.template bit_cast_view<float>();
 #pragma unroll
                 for (int e = 0; e < 4; ++e) {
                     const int idx = q * 4 + e;
                     const float dx = static_cast<float>(vd[idx]);
-                    es::simd<float, 16> d0 = dots.template select<16, 1>((2 * e + 0) * 16);
-                    es::simd<float, 16> d1 = dots.template select<16, 1>((2 * e + 1) * 16);
-                    es::simd<float, 16> part = dw0 * d0 + dw1 * d1;
+                    es::simd<float, 16> d0 = df.template select<16, 1>((2 * e + 0) * 16);
+                    es::simd<float, 16> d1 = df.template select<16, 1>((2 * e + 1) * 16);
+                    es::simd<float, 16> part = fma16(d0, dw0, nb0) + fma16(d1, dw1, nb1);
                     acc[idx] += dx * part;
                     if constexpr (kHasMin && kSplitMin) {
                         acc[idx] -= mn0 * static_cast<float>(vs0[idx]) + mn1 * static_cast<float>(vs1[idx]);
@@ -1029,7 +1056,22 @@ SYCL_ESIMD_FUNCTION ESIMD_INLINE void process_sb_soa16(
 
     const es::simd<float, 16> zf = 0.0f;
 
-    if constexpr (QT == 8) {
+    if constexpr (QT == 2) {
+        // Q4_0: 8 sub-tiles of (32B d[16] + 256B qs[4][16]) = 288 B
+        for (int sub = 0; sub < 8; ++sub) {
+            const uint8_t* sp = tile_u8 + sub * 288u;
+            es::simd<float, 16> dw = u16_vec_to_f32(es::block_load<uint16_t, 16>(reinterpret_cast<const uint16_t*>(sp)));
+            es::simd<uint32_t, 64> q64 = es::block_load<uint32_t, 64>(reinterpret_cast<const uint32_t*>(sp + 32u));
+            es::simd<uint32_t, 128> bw;
+            es::simd<uint32_t, 64> lo_u = q64 & 0x0F0F0F0Fu;
+            es::simd<uint32_t, 64> hi_u = (q64 >> 4) & 0x0F0F0F0Fu;
+            es::simd<int8_t, 256> lo_i = lo_u.template bit_cast_view<int8_t>() - static_cast<int8_t>(8);
+            es::simd<int8_t, 256> hi_i = hi_u.template bit_cast_view<int8_t>() - static_cast<int8_t>(8);
+            bw.template select<64, 1>(0)  = lo_i.template bit_cast_view<uint32_t>();
+            bw.template select<64, 1>(64) = hi_i.template bit_cast_view<uint32_t>();
+            dpas_accum_soa16<NT, false, false>(bw, dw, zf, zf, zf, X_raw, X_tiles, X_split, t_tile, nb32, sb * 8 + sub, acc);
+        }
+    } else if constexpr (QT == 8) {
         // Q8_0: 8 sub-tiles of (32B d[16] + 512B qs[8][16]) = 544 B
         for (int sub = 0; sub < 8; ++sub) {
             const uint8_t* sp = tile_u8 + sub * 544u;
@@ -1636,7 +1678,7 @@ void launch_xmx_soa16(sycl::queue& q, const uint8_t* W_soa16,
     //   - NT=16: 128 GRF for non-split compact formats (Q8_0, Q2_K, Q4_K, IQ4_XS, FastIQ 50/52/53/54),
     //            256 GRF for kSplit16 formats (Q3_K, Q6_K, FastIQ 51/55) for max ILP & software pipelining!
     //   - NT=32: 256 GRF (1-pass 32-token accumulators, 2-pass for T=64 keeps L1 hot & 2x WGs, 0 B spill)
-    constexpr bool kFast128Nt16 = (QT == 8 || QT == 10 || QT == 12 || QT == 23 ||
+    constexpr bool kFast128Nt16 = (QT == 2 || QT == 8 || QT == 10 || QT == 12 || QT == 23 ||
                                    QT == 50 || QT == 52 || QT == 53 || QT == 54 || QT == 55);
     constexpr bool kWideKFormat = (QT == 11 || QT == 13 || QT == 14);
     constexpr int kGrf = (NT == 1) ? 128
@@ -1835,7 +1877,21 @@ void launch_deq_bf16_esimd_typed(sycl::queue& q, const uint8_t* W_soa16, uint16_
                 : (dst_base_u32 + (t * 16u) * k_half + sb * 128u);
             const es::simd<float, 16> zf = 0.0f;
 
-            if constexpr (QT == 8) {
+            if constexpr (QT == 2) {
+                for (int sub = 0; sub < 8; ++sub) {
+                    const uint8_t* sp = tile_u8 + sub * 288u;
+                    es::simd<float, 16> dw = u16_vec_to_f32(es::block_load<uint16_t, 16>(reinterpret_cast<const uint16_t*>(sp)));
+                    es::simd<uint32_t, 64> q64 = es::block_load<uint32_t, 64>(reinterpret_cast<const uint32_t*>(sp + 32u));
+                    es::simd<uint32_t, 128> bw;
+                    es::simd<uint32_t, 64> lo_u = q64 & 0x0F0F0F0Fu;
+                    es::simd<uint32_t, 64> hi_u = (q64 >> 4) & 0x0F0F0F0Fu;
+                    es::simd<int8_t, 256> lo_i = lo_u.template bit_cast_view<int8_t>() - static_cast<int8_t>(8);
+                    es::simd<int8_t, 256> hi_i = hi_u.template bit_cast_view<int8_t>() - static_cast<int8_t>(8);
+                    bw.template select<64, 1>(0)  = lo_i.template bit_cast_view<uint32_t>();
+                    bw.template select<64, 1>(64) = hi_i.template bit_cast_view<uint32_t>();
+                    deq_block32_to_bf16_slm<kVnni, false, false>(bw, dw, zf, zf, zf, slm_base, r_off, out_sb_u32 + sub * kSubStride, k_half);
+                }
+            } else if constexpr (QT == 8) {
                 for (int sub = 0; sub < 8; ++sub) {
                     const uint8_t* sp = tile_u8 + sub * 544u;
                     es::simd<float, 16> dw = u16_vec_to_f32(es::block_load<uint16_t, 16>(reinterpret_cast<const uint16_t*>(sp)));
@@ -2493,6 +2549,7 @@ static bool dispatch_esimd_dequant_tile_bf16_soa16(sycl::queue& q, int qtype, co
     if (!W_soa16 || !dst_bf16 || (row0 & 15) != 0 || (tile_n & 15) != 0 || (K & 255) != 0) return false;
     const auto* wb = static_cast<const uint8_t*>(W_soa16);
     switch (qtype) {
+        case 2:  launch_deq_bf16_esimd_typed<2, kVnni>(q, wb, dst_bf16, row0, tile_n, K); return true;
         case 8:  launch_deq_bf16_esimd_typed<8, kVnni>(q, wb, dst_bf16, row0, tile_n, K); return true;
         case 10: launch_deq_bf16_esimd_typed<10, kVnni>(q, wb, dst_bf16, row0, tile_n, K); return true;
         case 11: launch_deq_bf16_esimd_typed<11, kVnni>(q, wb, dst_bf16, row0, tile_n, K); return true;
@@ -2661,6 +2718,7 @@ bool launch_esimd_xmx_q8_1_soa16(sycl::queue& q, int qtype, const void* W_soa16,
         return true;
 
     switch (qtype) {
+        DISPATCH_SOA16_NARROW_OR_WIDE(2)
         DISPATCH_SOA16_NARROW_OR_WIDE(8)
         DISPATCH_SOA16_NARROW_OR_WIDE(10)
         DISPATCH_SOA16_NARROW_OR_WIDE(11)
@@ -2693,6 +2751,94 @@ bool launch_esimd_xmx_q8_1(sycl::queue& q, int qtype, const void* W, const Q81Bl
                            float* Y_f32, int K, int N, int T, const sycl_rt::SyclIqTables& tbl) {
     (void)q; (void)qtype; (void)W; (void)X_q8_1; (void)Y_f32; (void)K; (void)N; (void)T; (void)tbl;
     return false;
+}
+
+size_t w2_q8k_act2_bytes(int M, int K) noexcept {
+    if (M <= 0 || K <= 0) return 0;
+    return w2::act2_q8k_bytes(M, K);
+}
+
+bool launch_w2_quantize_q8k(sycl::queue& q, const float* x_f32, void* act2_buf, size_t act2_cap_bytes,
+                            int M, int K) {
+    if (!w2::w2_prefill_enabled()) return false;
+    if (!sycl_rt::device_info(sycl_rt::current_device()).is_xe2_plus) return false;
+    if (!x_f32 || !act2_buf || M <= 0 || K <= 0 || (K % 256) != 0) return false;
+    if ((reinterpret_cast<uintptr_t>(act2_buf) & 63u) != 0u) return false;
+    if (w2::act2_q8k_bytes(M, K) > act2_cap_bytes) return false;
+    w2::launch_quant_act2_q8k(q, x_f32, static_cast<uint8_t*>(act2_buf), M, K);
+    return true;
+}
+
+bool launch_w2_kquant_prefill_soa16(sycl::queue& q, int qtype, const void* W_soa16, const void* act2_buf,
+                                    float* Y_f32, int M, int N, int K) {
+    if (!w2::w2_prefill_enabled()) return false;
+    if (!sycl_rt::device_info(sycl_rt::current_device()).is_xe2_plus) return false;
+    if (!W_soa16 || !act2_buf || !Y_f32 || M <= 0 || N <= 0 || K <= 0) return false;
+    if ((K % 256) != 0 || (N % 16) != 0) return false;
+    if ((reinterpret_cast<uintptr_t>(W_soa16) & 63u) != 0u ||
+        (reinterpret_cast<uintptr_t>(act2_buf) & 63u) != 0u) return false;
+    const int n_panels = N / 16;
+    const int rows_per_wg = (n_panels >= 64) ? 8 : ((n_panels >= 32) ? 4 : ((n_panels >= 16) ? 2 : 1));
+    const auto* wb = static_cast<const uint8_t*>(W_soa16);
+    const auto* ab = static_cast<const uint8_t*>(act2_buf);
+    switch (qtype) {
+        case 2:  w2::launch_extra_soa16_prefill_g<4, 2>(q, wb, ab, Y_f32, M, N, K, rows_per_wg); return true;
+        case 12: w2::launch_q45k_soa16_prefill_g<4, false>(q, wb, ab, Y_f32, M, N, K, rows_per_wg); return true;
+        case 13: w2::launch_q45k_soa16_prefill_g<4, true>(q, wb, ab, Y_f32, M, N, K, rows_per_wg); return true;
+        case 14: w2::launch_q6k_soa16_prefill_g<4>(q, wb, ab, Y_f32, M, N, K, rows_per_wg); return true;
+        case 23: w2::launch_extra_soa16_prefill_g<4, 23>(q, wb, ab, Y_f32, M, N, K, rows_per_wg); return true;
+        case 50: w2::launch_extra_soa16_prefill_g<4, 50>(q, wb, ab, Y_f32, M, N, K, rows_per_wg); return true;
+        case 51: w2::launch_extra_soa16_prefill_g<4, 51>(q, wb, ab, Y_f32, M, N, K, rows_per_wg); return true;
+        case 52: w2::launch_extra_soa16_prefill_g<4, 52>(q, wb, ab, Y_f32, M, N, K, rows_per_wg); return true;
+        case 53: w2::launch_extra_soa16_prefill_g<4, 53>(q, wb, ab, Y_f32, M, N, K, rows_per_wg); return true;
+        default: return false;
+    }
+}
+
+bool launch_w2_rmsnorm_q8_1(sycl::queue& q, const float* x, const float* w, float* y,
+                            Q81BlockRaw* y_q8, int T, int n_embd, float eps) {
+    return w2_norm::try_launch_rmsnorm_q8_1(q, x, w, y, y_q8, T, n_embd, eps);
+}
+
+bool launch_w2_residual_rmsnorm_q8_1(sycl::queue& q, float* res, const float* branch,
+                                     const float* post_w, const float* next_w, float* out_norm,
+                                     Q81BlockRaw* out_q8, int T, int n_embd, float post_eps, float pre_eps) {
+    return w2_norm::try_launch_residual_rmsnorm_q8_1(q, res, branch, post_w, next_w, out_norm, out_q8, T, n_embd, post_eps, pre_eps);
+}
+
+bool launch_w2_quantize_q8_1(sycl::queue& q, const float* x, Q81BlockRaw* y, int n_total) {
+    return w2_norm::try_launch_quantize_q8_1(q, x, y, n_total);
+}
+
+bool launch_w2_swiglu_quant_q8_1(sycl::queue& q, float* gate_io, const float* up,
+                                 Q81BlockRaw* y_q8, int n_total, bool write_f32) {
+    return w2_norm::try_launch_swiglu_quant_q8_1(q, gate_io, up, y_q8, n_total, write_f32);
+}
+
+bool launch_w2_attn_gate_quant_q8_1(sycl::queue& q, const float* attn_out, const float* gate,
+                                    Q81BlockRaw* y_q8, int n_total) {
+    return w2_norm::try_launch_attn_gate_quant_q8_1(q, attn_out, gate, y_q8, n_total);
+}
+
+bool w2_kv5_active() noexcept {
+    return w2_kv5::w2_kv5_enabled();
+}
+
+size_t w2_kv5_cache_bytes(int n_kv, int head_dim, int cap) noexcept {
+    return w2_kv5::kv5_cache_bytes(n_kv, head_dim, cap);
+}
+
+void launch_w2_kv5_append(sycl::queue& q, const float* k_buf, const float* v_buf, bool kv_stacked,
+                          void* cache_k, void* cache_v, int T, int n_kv, int head_dim, int cap, int pos0) {
+    w2_kv5::launch_kv5_append(q, k_buf, v_buf, kv_stacked,
+                              static_cast<uint8_t*>(cache_k), static_cast<uint8_t*>(cache_v),
+                              T, n_kv, head_dim, cap, pos0);
+}
+
+bool launch_w2_kv5_solo_attention(sycl::queue& q, const float* q_buf, const void* cache_k, const void* cache_v,
+                                  float* out, int pos0, int T, int n_head, int n_kv, int head_dim,
+                                  int sw_win, int cap, float scale) {
+    return w2_kv5::launch_kv5_solo_attention(q, q_buf, cache_k, cache_v, out, pos0, T, n_head, n_kv, head_dim, sw_win, cap, scale);
 }
 
 } // namespace strata::glimmer::sycl_kernels

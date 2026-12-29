@@ -9,12 +9,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { startScriptedWorker } from './helpers/scripted-worker.mjs';
 import { resolveHarness } from '../server/agent/harness-runtime.mjs';
+import { createAgentBridge } from '../server/agent/agent-bridge.mjs';
 
 const HARNESS = process.env.STRATA_HARNESS_DIR;
 const skip = !HARNESS || !resolveHarness({ env: process.env }).ok ? 'STRATA_HARNESS_DIR is not set to a built Harness' : false;
@@ -251,4 +252,53 @@ test('item 9: a chat that asks for no tools never runs one (agent:false and tool
     assert.equal(existsSync(join(s.ws, 'plain-never.txt')), false);
     assert.ok(s.worker.requests.length >= 1 && s.worker.requests.every(r => r.toolNames.length === 0), `${chatId}: the model was offered no tool`);
   }
+});
+
+test('forget(chatId) deletes the Harness session transcript dir, skips active turns, and blocks path traversal (#9536)', t => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'strata-forget-transcript-'));
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  const agentRoot = join(dataDir, 'agent');
+  const sessionsRoot = join(agentRoot, 'home', 'sessions');
+  const wsDir = join(sessionsRoot, 'ws-sanitized');
+  const victimDir = join(wsDir, 'session-11111111-2222-3333-4444-555555555555');
+  const siblingDir = join(wsDir, 'session-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee');
+  const activeDir = join(wsDir, 'session-99999999-8888-7777-6666-555555555555');
+  const outsideSentinel = join(agentRoot, 'home', 'session-escape');
+  for (const d of [victimDir, siblingDir, activeDir, outsideSentinel]) {
+    mkdirSync(d, { recursive: true });
+    writeFileSync(join(d, 'session.v4.jsonl.zstd'), 'transcript');
+  }
+  writeFileSync(join(agentRoot, 'sessions.json'), JSON.stringify({
+    'chat-delete': { sessionId: '11111111-2222-3333-4444-555555555555', cwd: '/tmp/ws' },
+    'chat-active': { sessionId: '99999999-8888-7777-6666-555555555555', cwd: '/tmp/ws' },
+    'chat-traversal': { sessionId: '../escape', cwd: '/tmp/ws' },
+    'chat-slash': { sessionId: 'a/b', cwd: '/tmp/ws' },
+  }));
+
+  const bridge = createAgentBridge({
+    dataDir,
+    localInstances: () => [],
+    connections: () => [],
+  });
+  t.after(() => bridge.close());
+
+  // Active turn must not be deleted
+  bridge._debug().chats.set('chat-active', { turn: { id: 'running' } });
+  bridge.forget('chat-active');
+  assert.equal(existsSync(activeDir), true);
+  assert.equal(bridge.sessionOf('chat-active'), '99999999-8888-7777-6666-555555555555');
+
+  // Normal forget deletes mapping AND transcript directory, preserving sibling
+  bridge.forget('chat-delete');
+  assert.equal(bridge.sessionOf('chat-delete'), null);
+  assert.equal(existsSync(victimDir), false);
+  assert.equal(existsSync(siblingDir), true);
+  const persisted = JSON.parse(readFileSync(join(agentRoot, 'sessions.json'), 'utf8'));
+  assert.equal('chat-delete' in persisted, false);
+
+  // Unknown chat and unsafe sessionIds are safe no-ops and never escape sessionsRoot
+  bridge.forget('chat-unknown');
+  bridge.forget('chat-traversal');
+  bridge.forget('chat-slash');
+  assert.equal(existsSync(outsideSentinel), true);
 });

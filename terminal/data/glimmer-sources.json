@@ -1,8 +1,12 @@
 {
- "note": "Release gate and download sources for Meta Muse-Glimmer 1.5 30B (strata-glimmer). Official public GSQ-RCO weights live at ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF.",
+ "note": "Release gate and download sources for Meta Muse-Glimmer 1.5 30B (strata-glimmer). Official public GSQ-RCO weights live at ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF; community CHiPS-Abliterated GGUF weights live at Kujirachan/Muse-Glimmer-1.5-30B-GSQ-RCO-CHiPS-Abliterated-GGUF and Kujirachan/Muse-Glimmer-1.5-30B-CHiPS-Abliterated-GGUF.",
  "released": true,
  "gsq_repo": "ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF",
  "gsq_revision": "50d3ef7c9a9df569ab7ada95cb9bd816bb9279e1",
+ "kujirachan_gsq_repo": "Kujirachan/Muse-Glimmer-1.5-30B-GSQ-RCO-CHiPS-Abliterated-GGUF",
+ "kujirachan_gsq_revision": "9e3e604a7b647394e010210f46a21a3c8cc1be33",
+ "kujirachan_unsloth_repo": "Kujirachan/Muse-Glimmer-1.5-30B-CHiPS-Abliterated-GGUF",
+ "kujirachan_unsloth_revision": "aabba3b4719fd57174013a62edaf77c0accb6708",
  "gsq_sources": [],
  "unsloth_sources": [],
  "meta_sources": []

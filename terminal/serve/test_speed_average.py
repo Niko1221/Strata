@@ -27,10 +27,12 @@ def function_source(text: str, name: str) -> str:
 
 
 def cards_block(text: str) -> str:
-    """The lines of renderMonitor that make the Decode and Prefill cards."""
-    start = text.index("  // the eight cards")
-    last_decode = next((line for line in text.splitlines() if line.startswith("  const lastDecode =")), "")
-    return last_decode + "\n" + text[start:text.index('  spark("sp-speed"', start)]
+    """prefillOf + monitorRates + the lines of renderMonitor that fill the Decode and Prefill cards."""
+    p_start = text.index("const prefillOf =")
+    p_end = text.index("function speedRange(", p_start)
+    rates = function_source(text, "monitorRates")
+    start = text.index("  const {speed, prefill, speedLabel, prefillLabel} = monitorRates")
+    return text[p_start:p_end] + "\n" + rates + "\n" + text[start:text.index('  spark("sp-speed"', start)]
 
 
 @unittest.skipUnless(NODE, "node is needed to run the page's own code")
@@ -38,10 +40,15 @@ class MonitorTab(unittest.TestCase):
     """serve/web/app.js: the two cards, run with stand-ins for the page's helpers."""
 
     def cards(self, live, last, totals):
-        block = cards_block((WEB / "app.js").read_text(encoding="utf-8"))
+        src = (WEB / "app.js").read_text(encoding="utf-8")
+        p_start = src.index("const prefillOf =")
+        p_end = src.index("function speedRange(", p_start)
+        rates = function_source(src, "monitorRates")
+        call_start = src.index("  const {speed, prefill, speedLabel, prefillLabel} = monitorRates")
+        call_block = src[call_start:src.index('  spark("sp-speed"', call_start)]
         script = ("const calls = []; const setMetric = (...a) => calls.push(a); const fmt = (n, d = 0) => Number(n).toFixed(d);\n"
-                  f"function run(live, last, totals) {{\n{block}\n}}\nrun({json.dumps(live)}, {json.dumps(last)}, {json.dumps(totals)});\nconsole.log(JSON.stringify(calls));")
-        script = script.replace("spark(", "(() => {})(")
+                  + src[p_start:p_end] + "\n" + rates + "\n"
+                  + f"function run(live, last, totals) {{\n{call_block}\n}}\nrun({json.dumps(live)}, {json.dumps(last)}, {json.dumps(totals)});\nconsole.log(JSON.stringify(calls));")
         calls = run_node(script)
         return {c[0]: (c[1], c[3]) for c in calls}
 
@@ -108,11 +115,11 @@ class MonitorPage(unittest.TestCase):
 
     def test_the_card_says_what_it_shows(self):
         html = (WEB / "monitor.html").read_text(encoding="utf-8")
-        self.assertIn("Average decode speed", html)
-        self.assertIn("Run average", html)
+        self.assertIn("Avg. decode", html)
+        self.assertIn("Tokens per second", html)
         self.assertNotIn("Last decode speed", html)
         js = (WEB / "monitor.js").read_text(encoding="utf-8")
-        self.assertIn('text("speed", speed(averageDecodeSpeed(records.filter(r => !active(r)))))', js)
+        self.assertIn('text("speed",speed(averageDecodeSpeed(finished)))', js)
 
 
 class AddedCodeIsDisplayOnly(unittest.TestCase):

@@ -17,6 +17,8 @@ def _stock_shortcut(script: Path, controls: Path):
     raw = script.read_bytes().decode('utf-8')
     lines = raw.splitlines()
     if script.suffix == '.bat':
+        if lines[1:2] == ['chcp 65001 >nul']:            # setup adds it for a non-ASCII path (#7230)
+            del lines[1]
         if (len(lines) != 5 or lines[0] != '@echo off' or lines[-1] != 'if errorlevel 1 pause'
                 or lines[1].lower() != f'title strata {script.stem[4:]}' or not lines[2].startswith('cd /d ')):
             return None

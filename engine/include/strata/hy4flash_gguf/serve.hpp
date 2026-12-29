@@ -6,6 +6,7 @@
 #include "strata/hy4flash_gguf/geometry.hpp"
 #include "strata/hy4flash_gguf/kv_cache.hpp"
 #include "strata/hy4flash_gguf/sampler.hpp"
+#include "strata/hy4flash_gguf/vision.hpp"
 
 #include <cstdint>
 #include <string>
@@ -23,6 +24,7 @@ struct ServeState {
     KvCache* cache = nullptr;
     ForwardOptions* fo = nullptr;          ///< the loop sets `history`, `want_logits` and `logits_last_only`
     std::string vision_shard;
+    VisionMode vision_mode = VisionMode::Auto;
     int max_context = 0;                   ///< the cache's reserved positions; a request past it gets ERR
     std::int64_t vocab = 0;
     SamplerConfig sampler;                 ///< the command line's, which a GEN line's keys may override

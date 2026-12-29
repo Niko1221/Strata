@@ -2,8 +2,11 @@
 #include "ncsy_serve.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <deque>
 #include <iostream>
 #include <memory>
@@ -12,6 +15,26 @@
 namespace ncsy {
 
 namespace {
+
+uint64_t ncsy_random_seed() {
+    static std::atomic<uint64_t> counter{0};
+    uint64_t x = 0;
+    try {
+        std::random_device rd;
+        x = (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
+    } catch (...) {
+        x = 0x9e3779b97f4a7c15ULL;
+    }
+    const uint64_t t = static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+    const uint64_t seq = counter.fetch_add(1, std::memory_order_relaxed) + 1;
+    x ^= t ^ (seq * 0x9e3779b97f4a7c15ULL);
+    x ^= x >> 30;
+    x *= 0xbf58476d1ce4e5b9ULL;
+    x ^= x >> 27;
+    x *= 0x94d049bb133111ebULL;
+    x ^= x >> 31;
+    return x;
+}
 
 struct Ckpt {
     std::vector<int> toks;      // tokens covered by the state (size == past)
@@ -81,29 +104,162 @@ size_t lcp(const std::vector<int>& a, const std::vector<int>& b, size_t lim) {
     return i;
 }
 
-// host sampler over the top candidates of one logits row (temperature, top_k, top_p, min_p)
-int sample(const std::vector<float>& lg, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng) {
+// host fallback sampler over one full logits row (temperature, top_k, top_p, min_p), deterministic lower-id-first tie breaking
+int sample_cpu(const float* lg, int V, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng) {
     const int NC = 512;
-    std::vector<int> idx(lg.size());
-    for (size_t i = 0; i < idx.size(); ++i) idx[i] = static_cast<int>(i);
-    std::partial_sort(idx.begin(), idx.begin() + NC, idx.end(), [&](int a, int b) { return lg[static_cast<size_t>(a)] > lg[static_cast<size_t>(b)]; });
-    int n = NC;
+    auto safe_lg = [&](int i) {
+        const float v = lg[static_cast<size_t>(i)];
+        return std::isfinite(v) ? v : -3.4e38f;
+    };
+    std::vector<int> idx(static_cast<size_t>(V));
+    for (int i = 0; i < V; ++i) idx[static_cast<size_t>(i)] = i;
+    const int n_sort = std::min(V, NC);
+    std::partial_sort(idx.begin(), idx.begin() + n_sort, idx.end(), [&](int a, int b) {
+        const float va = safe_lg(a), vb = safe_lg(b);
+        return va > vb || (va == vb && a < b);
+    });
+    int n = n_sort;
     if (top_k > 0) n = std::min(n, top_k);
-    std::vector<double> p(static_cast<size_t>(n));
-    const double mx = lg[static_cast<size_t>(idx[0])];
-    double sum = 0;
-    for (int i = 0; i < n; ++i) { p[static_cast<size_t>(i)] = std::exp((lg[static_cast<size_t>(idx[static_cast<size_t>(i)])] - mx) / temp); sum += p[static_cast<size_t>(i)]; }
-    for (auto& v : p) v /= sum;
+    double p[512];
+    const double mx = safe_lg(idx[0]);
+    double sum = 0.0;
+    for (int i = 0; i < n; ++i) {
+        p[i] = std::exp((safe_lg(idx[static_cast<size_t>(i)]) - mx) / temp);
+        sum += p[i];
+    }
+    if (!(sum > 0.0) || !std::isfinite(sum)) return idx[0];
+    for (int i = 0; i < n; ++i) p[i] /= sum;
     int keep = n;
-    if (min_p > 0) { for (int i = 0; i < n; ++i) if (p[static_cast<size_t>(i)] < min_p * p[0]) { keep = i; break; } }
-    if (top_p < 1.0f) { double c = 0; for (int i = 0; i < keep; ++i) { c += p[static_cast<size_t>(i)]; if (c >= top_p) { keep = i + 1; break; } } }
-    double tot = 0;
-    for (int i = 0; i < keep; ++i) tot += p[static_cast<size_t>(i)];
+    if (min_p > 0.f) { for (int i = 0; i < n; ++i) if (p[i] < static_cast<double>(min_p) * p[0]) { keep = i; break; } }
+    if (keep < 1) keep = 1;
+    if (top_p < 1.0f) { double c = 0.0; for (int i = 0; i < keep; ++i) { c += p[i]; if (c >= static_cast<double>(top_p)) { keep = i + 1; break; } } }
+    double tot = 0.0;
+    for (int i = 0; i < keep; ++i) tot += p[i];
+    if (!(tot > 0.0) || !std::isfinite(tot)) return idx[0];
     const double r = std::uniform_real_distribution<double>(0.0, tot)(rng);
-    double c = 0;
-    for (int i = 0; i < keep; ++i) { c += p[static_cast<size_t>(i)]; if (r <= c) return idx[static_cast<size_t>(i)]; }
+    double c = 0.0;
+    for (int i = 0; i < keep; ++i) { c += p[i]; if (r <= c) return idx[static_cast<size_t>(i)]; }
     return idx[0];
 }
+
+// host sampler over GPU-filtered candidates (deterministic lower-id-first tie breaking)
+int sample_cands(LogitCand* cands, int cnt, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng) {
+    const int NC = 512;
+    const int n_sort = std::min(cnt, (top_k > 0 ? std::min(NC, top_k) : NC));
+    auto cmp = [](const LogitCand& a, const LogitCand& b) {
+        return a.val > b.val || (a.val == b.val && a.id < b.id);
+    };
+    if (cnt > n_sort) std::partial_sort(cands, cands + n_sort, cands + cnt, cmp);
+    else std::sort(cands, cands + cnt, cmp);
+    const int n = n_sort;
+    double p[512];
+    const double mx = cands[0].val;
+    double sum = 0.0;
+    for (int i = 0; i < n; ++i) {
+        p[i] = std::exp((cands[i].val - mx) / temp);
+        sum += p[i];
+    }
+    if (!(sum > 0.0) || !std::isfinite(sum)) return cands[0].id;
+    for (int i = 0; i < n; ++i) p[i] /= sum;
+    int keep = n;
+    if (min_p > 0.f) { for (int i = 0; i < n; ++i) if (p[i] < static_cast<double>(min_p) * p[0]) { keep = i; break; } }
+    if (keep < 1) keep = 1;
+    if (top_p < 1.0f) { double c = 0.0; for (int i = 0; i < keep; ++i) { c += p[i]; if (c >= static_cast<double>(top_p)) { keep = i + 1; break; } } }
+    double tot = 0.0;
+    for (int i = 0; i < keep; ++i) tot += p[i];
+    if (!(tot > 0.0) || !std::isfinite(tot)) return cands[0].id;
+    const double r = std::uniform_real_distribution<double>(0.0, tot)(rng);
+    double c = 0.0;
+    for (int i = 0; i < keep; ++i) { c += p[i]; if (r <= c) return cands[i].id; }
+    return cands[0].id;
+}
+
+struct GpuSampler {
+    bool gpu_on = true;
+    bool ok = false;
+    int V = 0;
+    float* d_part_max = nullptr;
+    float* d_max = nullptr;
+    uint32_t* d_hist = nullptr;
+    float* d_cut = nullptr;
+    SamplePack* d_pack = nullptr;
+    LogitCand* d_ovf = nullptr;
+    SamplePack* h_pack = nullptr;   // pinned
+    LogitCand* h_ovf = nullptr;     // pinned [kSampleMaxCand]
+    float* h_row = nullptr;         // pinned [V] fallback staging buffer
+
+    void init(Engine& e) {
+        V = e.V;
+        gpu_on = !std::getenv("NCSY_GPU_SAMPLE") || std::atoi(std::getenv("NCSY_GPU_SAMPLE")) != 0;
+        try {
+            h_row = static_cast<float*>(sycl::malloc_host(static_cast<size_t>(V) * sizeof(float), e.q));
+            if (gpu_on) {
+                d_part_max = sycl::malloc_device<float>(static_cast<size_t>(kSampleMaxRows) * 32u, e.q);
+                d_max = sycl::malloc_device<float>(kSampleMaxRows, e.q);
+                d_hist = sycl::malloc_device<uint32_t>(static_cast<size_t>(kSampleMaxRows) * 256u, e.q);
+                d_cut = sycl::malloc_device<float>(kSampleMaxRows, e.q);
+                d_pack = sycl::malloc_device<SamplePack>(1, e.q);
+                d_ovf = sycl::malloc_device<LogitCand>(static_cast<size_t>(kSampleMaxRows) * kSampleMaxCand, e.q);
+                h_pack = static_cast<SamplePack*>(sycl::malloc_host(sizeof(SamplePack), e.q));
+                h_ovf = static_cast<LogitCand*>(sycl::malloc_host(static_cast<size_t>(kSampleMaxCand) * sizeof(LogitCand), e.q));
+                ok = d_part_max && d_max && d_hist && d_cut && d_pack && d_ovf && h_pack && h_ovf;
+            }
+        } catch (...) {
+            ok = false;
+        }
+    }
+
+    static float filter_offset(float temp, float top_p, float min_p) {
+        const float minp_off = (min_p > 0.f) ? (temp * std::log(min_p) - 1e-4f) : -1e30f;
+        return (top_p >= 1.0f && min_p > 0.f)
+            ? minp_off
+            : (min_p > 0.f ? std::min(minp_off, -16.0f * temp) : -16.0f * temp);
+    }
+
+    // Prepare GPU-filtered candidates for `rows` rows [0..rows-1] of e.logits in one batch + one sync.
+    bool prepare_batch(Engine& e, int rows, float temp, float top_p, float min_p, int top_k) {
+        if (!gpu_on || !ok || rows <= 0 || rows > kSampleMaxRows) return false;
+        const float offset = filter_offset(temp, top_p, min_p);
+        filter_logits_rows(e.q, e.logits, V, rows, offset, top_k, d_part_max, d_max, d_hist, d_cut, d_pack, d_ovf);
+        // Copy cnt[0..7] + head[0..rows-1][0..63] in ONE tiny D2H memcpy + ONE wait!
+        const size_t copy_bytes = offsetof(SamplePack, head) + static_cast<size_t>(rows) * sizeof(LogitCand) * kSampleHeadCand;
+        e.q.memcpy(h_pack, d_pack, copy_bytes).wait();
+        return true;
+    }
+
+    // Sample row `r` after prepare_batch(), falling back losslessly to pinned CPU row on overflow.
+    int sample_prepared_row(Engine& e, int r, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng) {
+        const int cnt = h_pack->cnt[r];
+        if (cnt > 0 && cnt <= kSampleHeadCand) {
+            return sample_cands(h_pack->head[r], cnt, temp, top_p, min_p, top_k, rng);
+        }
+        if (cnt > kSampleHeadCand && cnt <= kSampleMaxCand) {
+            std::memcpy(h_ovf, h_pack->head[r], static_cast<size_t>(kSampleHeadCand) * sizeof(LogitCand));
+            const int rem = cnt - kSampleHeadCand;
+            e.q.memcpy(h_ovf + kSampleHeadCand, d_ovf + static_cast<size_t>(r) * kSampleMaxCand + kSampleHeadCand,
+                       static_cast<size_t>(rem) * sizeof(LogitCand)).wait();
+            return sample_cands(h_ovf, cnt, temp, top_p, min_p, top_k, rng);
+        }
+        return sample_row_cpu(e, r, temp, top_p, min_p, top_k, rng);
+    }
+
+    int sample_row_cpu(Engine& e, int r, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng) {
+        if (h_row) {
+            e.q.memcpy(h_row, e.logits + static_cast<size_t>(r) * V, static_cast<size_t>(V) * sizeof(float)).wait();
+            return sample_cpu(h_row, V, temp, top_p, min_p, top_k, rng);
+        }
+        std::vector<float> tmp(static_cast<size_t>(V));
+        e.q.memcpy(tmp.data(), e.logits + static_cast<size_t>(r) * V, static_cast<size_t>(V) * sizeof(float)).wait();
+        return sample_cpu(tmp.data(), V, temp, top_p, min_p, top_k, rng);
+    }
+
+    int sample_one(Engine& e, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng) {
+        if (prepare_batch(e, 1, temp, top_p, min_p, top_k)) {
+            return sample_prepared_row(e, 0, temp, top_p, min_p, top_k, rng);
+        }
+        return sample_row_cpu(e, 0, temp, top_p, min_p, top_k, rng);
+    }
+};
 
 struct Queue {
     std::mutex mu;
@@ -150,7 +306,8 @@ int run_serve(Engine& e, const ServeOpts& so) {
     std::vector<int> live;  // tokens whose KV occupies positions [0, live.size())
     uint64_t clock = 0;
     e.reset();
-    std::vector<float> row(static_cast<size_t>(V));
+    GpuSampler gsampler;
+    gsampler.init(e);
     auto prune = [&]() {
         for (size_t i = 0; i < cks.size();) {
             if (lcp(cks[i].toks, live, cks[i].toks.size()) < cks[i].toks.size()) cks.erase(cks.begin() + static_cast<long>(i)); else ++i;
@@ -198,7 +355,8 @@ int run_serve(Engine& e, const ServeOpts& so) {
             int max_new = std::max(0, std::atoi(mn.c_str()));
             float temp = 0.f, top_p = 1.f, min_p = 0.005f;
             int top_k = 0;
-            uint64_t seed = 42;
+            uint64_t seed = 0;
+            bool has_seed = false;
             bool prefill_only = false, has_img = false;
             std::string tok, csv;
             while (iss >> tok) {
@@ -209,7 +367,11 @@ int run_serve(Engine& e, const ServeOpts& so) {
                 else if (k == "top_p") top_p = static_cast<float>(std::atof(v.c_str()));
                 else if (k == "min_p") min_p = static_cast<float>(std::atof(v.c_str()));
                 else if (k == "top_k") top_k = std::atoi(v.c_str());
-                else if (k == "seed") seed = static_cast<uint64_t>(std::strtoull(v.c_str(), nullptr, 10));
+                else if (k == "seed" && !v.empty()) {
+                    char* endp = nullptr;
+                    const unsigned long long uv = std::strtoull(v.c_str(), &endp, 10);
+                    if (endp != v.c_str() && *endp == '\0') { seed = static_cast<uint64_t>(uv); has_seed = true; }
+                }
                 else if (k == "prefill") prefill_only = std::atoi(v.c_str()) != 0;
                 else if (k == "image") has_img = true;
                 // predict= (a draft source of the verify loop in the CUDA engine) is ignored: this engine does not draft
@@ -235,7 +397,7 @@ int run_serve(Engine& e, const ServeOpts& so) {
             }
             if (has_img) { std::printf("ERR images_not_enabled\n"); std::fflush(stdout); continue; }
             if (static_cast<int>(ids.size()) >= e.o.max_ctx) { std::printf("ERR prompt_exceeds_ctx\n"); std::fflush(stdout); continue; }
-            std::mt19937_64 rng(seed);
+            std::mt19937_64 rng(has_seed ? seed : ncsy_random_seed());
             const long h0 = e.n_hit, m0 = e.n_miss;
 
             // ---- choose the checkpoint to resume from ----
@@ -266,7 +428,8 @@ int run_serve(Engine& e, const ServeOpts& so) {
 
             // ---- prefill ----
             const int n = static_cast<int>(ids.size());
-            const bool use_spec_req = serve_mtp && (temp <= 0.f);
+            static const bool allow_spec_sampled = !std::getenv("NCSY_SPEC_SAMPLED") || std::atoi(std::getenv("NCSY_SPEC_SAMPLED")) != 0;
+            const bool use_spec_req = serve_mtp && (temp <= 0.f || allow_spec_sampled);
             bool mtp_have_prev = false;
             if (use_spec_req) {
                 e.mtp.reset_stats();
@@ -327,8 +490,7 @@ int run_serve(Engine& e, const ServeOpts& so) {
             // ---- decode ----
             auto pick = [&]() -> int {
                 if (temp <= 0.f) return e.next_token_greedy();
-                e.q.memcpy(row.data(), e.logits, static_cast<size_t>(V) * 4).wait();
-                return sample(row, temp, top_p, min_p, top_k, rng);
+                return gsampler.sample_one(e, temp, top_p, min_p, top_k, rng);
             };
             int next = pick();
             int gen_cnt = 0;
@@ -345,10 +507,22 @@ int run_serve(Engine& e, const ServeOpts& so) {
                 // The first token already counts toward the remaining context.
                 // Let mtp_spec_cycle shorten the last window to fit (#10605).
                 const int limit = std::min(max_new, e.o.max_ctx - n);
+                std::function<void(int)> prep_fn;
+                std::function<int(int)> samp_fn;
+                if (temp > 0.f) {
+                    auto ok_flag = std::make_shared<bool>(false);
+                    prep_fn = [&, ok_flag](int rows) {
+                        *ok_flag = gsampler.prepare_batch(e, rows, temp, top_p, min_p, top_k);
+                    };
+                    samp_fn = [&, ok_flag](int r) -> int {
+                        if (*ok_flag) return gsampler.sample_prepared_row(e, r, temp, top_p, min_p, top_k, rng);
+                        return gsampler.sample_row_cpu(e, r, temp, top_p, min_p, top_k, rng);
+                    };
+                }
                 while (!stop && gen_cnt < limit) {
                     if (stop_req()) { finish = "stopped"; break; }
                     const int budget = limit - gen_cnt;
-                    mtp_spec_cycle(e, next, budget, em, stop);
+                    mtp_spec_cycle(e, next, budget, em, stop, prep_fn, samp_fn);
                     for (int32_t tk : em) {
                         live.push_back(next);
                         std::printf("T %d\n", tk);

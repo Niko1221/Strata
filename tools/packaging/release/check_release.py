@@ -183,10 +183,10 @@ def check(up: Path, plan: dict, pub=None, heads=False, src=None, win_folder=None
                 carried_n += 1
             elif e.version != ev and e.version != (plan.get("row_versions") or {}).get(e.url):           # INT-0178: a row that has its own version in this release (the Mac Metal engine 0.1.77 beside the Intel 0.1.78)
                 bad.append("%s: %s has version %s, the plan says %s" % (fname, e.url, e.version, ev))
-            if e.platform == "windows-x86_64" and e.backend == "sycl" and e.shape == "q4_lite" and "spir64" not in e.archs:
+            if e.platform in ("windows-x86_64", "linux-x86_64") and e.backend == "sycl" and e.shape == "q4_lite" and "spir64" not in e.archs and "intel-arc" not in e.archs:
                 missing_bmg = [a for a in ("bmg-g31", "bmg-g21") if a not in e.archs]
                 if missing_bmg:
-                    bad.append("%s: %s archs %s missing %s (Windows SYCL q4_lite must include bmg-g31 and bmg-g21)" % (fname, e.url, list(e.archs), ", ".join(missing_bmg)))
+                    bad.append("%s: %s archs %s missing %s (%s SYCL q4_lite must include bmg-g31 and bmg-g21)" % (fname, e.url, list(e.archs), ", ".join(missing_bmg), e.platform))
         for c in f.control:
             p = up / c.url
             entry_sha[c.url] = c.sha256

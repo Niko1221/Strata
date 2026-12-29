@@ -25,7 +25,7 @@ static void topk64(const float* l, int V, int32_t* ids, float* vals, float* lse)
     for (int i = 0; i < 64; ++i) { ids[i] = ix[i]; vals[i] = l[ix[i]]; }
 }
 
-// unit check of all 9 GGUF SOA-16 + 5 lossless R4_SOA16 ESIMD kernels & AVX2 CPU kernels against scalar exact reference + bit-exact M=1 vs M=4 parity!
+// unit check of all 10 GGUF SOA-16 + 6 lossless R4_SOA16 ESIMD kernels & AVX2 CPU kernels against scalar exact reference + bit-exact M=1 vs M=4 parity!
 static int selftest_iq() {
     sycl::queue q(sycl::gpu_selector_v, sycl::property_list{sycl::property::queue::in_order()});
     IqTables tbl = iq_alloc_tables(q);
@@ -40,8 +40,8 @@ static int selftest_iq() {
     uint32_t rng = 0x12345678u;
     auto next_u32 = [&]() { rng = rng * 1664525u + 1013904223u; return rng; };
 
-    const int wire_codes[] = {C_IQ1_M, C_IQ2_XXS, C_IQ2_XS, C_IQ2_S, C_IQ3_XXS, C_IQ3_S, C_IQ4_XS, C_Q4_K, C_Q8_0};
-    const char* wire_names[] = {"IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_XS", "Q4_K", "Q8_0"};
+    const int wire_codes[] = {C_IQ1_S, C_IQ1_M, C_IQ2_XXS, C_IQ2_XS, C_IQ2_S, C_IQ3_XXS, C_IQ3_S, C_IQ4_XS, C_Q4_K, C_Q8_0};
+    const char* wire_names[] = {"IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_XS", "Q4_K", "Q8_0"};
 
     Q81Blk* qraw = sycl::malloc_device<Q81Blk>(64 * (K / 32), q);
     Q81Tile8* qt8 = sycl::malloc_device<Q81Tile8>(8 * (K / 32), q);
@@ -56,7 +56,7 @@ static int selftest_iq() {
     for (auto& v : hx) v = (static_cast<int>(next_u32() >> 20) % 2000 - 1000) * 0.001f;
     q.memcpy(xd, hx.data(), hx.size() * 4).wait();
 
-    for (int ci = 0; ci < 9; ++ci) {
+    for (int ci = 0; ci < 10; ++ci) {
         const int wc = wire_codes[ci];
         for (int N : N_list) {
             const size_t wb_wire = iq_mat_bytes(wc, static_cast<size_t>(N), static_cast<size_t>(K));
@@ -137,6 +137,50 @@ static int selftest_iq() {
                 std::printf("  %-7s %-5s N=%2d: rel_rms=%.4g  M1-M4=%.1g  M1-M8=%.1g  M1-M32=%.2g  avx2_err=%.2g  %s\n",
                             wire_names[ci], tags[gi], N, rel_rms, d14, d18, d132, avx_err, ok ? "OK" : "FAIL");
             }
+        }
+    }
+
+    // Verify DMTP-5 proxy head decoders (iq_soa16_dec32_lm & iq_soa16_lane_dot_sb) for C_R4_IQ3S and C_SOA_IQ3_S (K=3072)
+    {
+        constexpr int KP = 3072, NP = 32;
+        std::vector<uint8_t> hw3(iq_mat_bytes(C_IQ3_S, NP, KP));
+        for (auto& b : hw3) b = static_cast<uint8_t>(next_u32() >> 24);
+        for (int r = 0; r < NP; ++r)
+            for (int s = 0; s < KP / 256; ++s) {
+                uint8_t* blk = hw3.data() + (static_cast<size_t>(r) * (KP / 256) + s) * 110u;
+                blk[0] = 0x00; blk[1] = 0x30;
+            }
+        std::vector<float> xp(KP);
+        for (auto& v : xp) v = (static_cast<int>(next_u32() >> 20) % 2000 - 1000) * 0.001f;
+        std::vector<float> ref3(NP);
+        cpu_rows_dot_scalar(cpuT, C_IQ3_S, hw3.data(), NP, KP, 0, NP, xp.data(), ref3.data(), nullptr, -1, nullptr);
+        const IqHostTables& ht = iq_host_tables();
+        const int codes3[2] = {C_R4_IQ3S, C_SOA_IQ3_S};
+        const char* names3[2] = {"R4_IQ3S", "SOA_IQ3S"};
+        for (int ci = 0; ci < 2; ++ci) {
+            const int c = codes3[ci];
+            std::vector<uint8_t> hg(iq_mat_bytes(c, NP, KP), 0);
+            if (is_r4_soa(c)) iq_repack_mat_r4_soa16(C_IQ3_S, hw3.data(), NP, KP, hg.data(), 1);
+            else iq_transpose_mat_soa16(C_IQ3_S, hw3.data(), NP, KP, hg.data(), 1);
+            double max_dec_err = 0.0, max_dot_err = 0.0, ref_rms3 = 0.0;
+            for (int r = 0; r < NP; ++r) {
+                double d_dec = 0.0, d_dot = 0.0;
+                for (int g = 0; g < KP / 32; ++g) {
+                    float w32[32];
+                    iq_soa16_dec32_lm(c, hg.data(), KP, r, g, w32, ht.iq3s_grid);
+                    for (int j = 0; j < 32; ++j) d_dec += static_cast<double>(w32[j]) * xp[g * 32 + j];
+                }
+                for (int sb = 0; sb < KP / 256; ++sb)
+                    for (int l = 0; l < 16; ++l)
+                        d_dot += static_cast<double>(iq_soa16_lane_dot_sb(c, hg.data(), KP, r, sb, l, xp.data() + sb * 256, ht.iq3s_grid));
+                max_dec_err = std::max(max_dec_err, std::fabs(d_dec - ref3[r]));
+                max_dot_err = std::max(max_dot_err, std::fabs(d_dot - ref3[r]));
+                ref_rms3 += static_cast<double>(ref3[r]) * ref3[r];
+            }
+            ref_rms3 = std::sqrt(ref_rms3 / NP) + 1e-12;
+            const bool ok3 = (max_dec_err < 1e-4 * ref_rms3 + 1e-5) && (max_dot_err < 1e-4 * ref_rms3 + 1e-5);
+            if (!ok3) ++bad;
+            std::printf("  DMTP-proxy %-8s: dec_err=%.2g  dot_err=%.2g  %s\n", names3[ci], max_dec_err, max_dot_err, ok3 ? "OK" : "FAIL");
         }
     }
 

@@ -5,6 +5,8 @@
 // Tuned for Intel Xe2 Battlemage (bmg-g31 Arc Pro B70 32 GiB / bmg-g21 B580) + portable spir64.
 
 #include "ds4_sycl_rt.hpp"
+#include "ds4_sycl_q10_esimd.hpp"
+#include "ds4_sycl_w2_esimd.hpp"
 #include "ds4_gguf.cuh"
 #include "ds4_iq.cuh"
 
@@ -730,6 +732,7 @@ Scratch* get_scratch(cudaStream_t s) {
 void q8_quant_sycl(const float* x, size_t ldx, int rows, int k, int8_t* qout, float* dout, cudaStream_t s) {
     if (rows <= 0 || k <= 0) return;
     auto& sq = sycl_rt::queue_from_stream(s);
+    if (sycl_w2::w2_q8_quant_esimd(sq, sycl_rt::device_from_stream(s), x, ldx, rows, k, qout, dout)) return;
     const int nb = k / 32;
     const size_t gx = static_cast<size_t>((nb + kWarps - 1) / kWarps) * kThreads;
     sq.parallel_for(sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(rows), gx), sycl::range<2>(1, kThreads)),
@@ -1732,19 +1735,63 @@ bool mv(const x3::MvJob* jobs, int n, cudaStream_t s) {
             b.xd = md;
         }
     }
+    const int dev = sycl_rt::device_from_stream(s);
     if (nj[0] > 0) {
-        if (max_c[0] <= 1) launch_bf16_mv<1>(sq, J[0], nj[0], max_n[0]);
-        else if (max_c[0] <= 4) launch_bf16_mv<4>(sq, J[0], nj[0], max_n[0]);
-        else launch_bf16_mv<16>(sq, J[0], nj[0], max_n[0]);
+        BfJobs rem{};
+        int rnj = 0, rmax_n = 0, rmax_c = 1;
+        for (int i = 0; i < nj[0]; ++i) {
+            const BfJob& b = J[0].j[i];
+            if (!sycl_w2::w2_bf16_mv_esimd(sq, dev, static_cast<const uint16_t*>(b.w), b.ld,
+                                           b.x, b.xcs, b.y, b.ycs, b.bias, b.alpha, b.n, b.k, b.ncol)) {
+                rem.j[rnj++] = b;
+                rmax_n = std::max(rmax_n, b.n);
+                rmax_c = std::max(rmax_c, b.ncol);
+            }
+        }
+        if (rnj > 0) {
+            if (rmax_c <= 1) launch_bf16_mv<1>(sq, rem, rnj, rmax_n);
+            else if (rmax_c <= 4) launch_bf16_mv<4>(sq, rem, rnj, rmax_n);
+            else launch_bf16_mv<16>(sq, rem, rnj, rmax_n);
+        }
     }
     if (nj[1] > 0) {
-        if (max_c[1] <= 1) launch_mx_mv<1>(sq, J[1], nj[1], max_n[1], tbl);
-        else launch_mx_mv<4>(sq, J[1], nj[1], max_n[1], tbl);
+        BfJobs rem{};
+        int rnj = 0, rmax_n = 0, rmax_c = 1;
+        for (int i = 0; i < nj[1]; ++i) {
+            const BfJob& b = J[1].j[i];
+            const int8_t* mq = nullptr;
+            const float* md = nullptr;
+            if (get_q8(b.x, b.ncol > 1 ? b.xcs : static_cast<size_t>(b.k), b.ncol, b.k, i, mq, md) &&
+                sycl_w2::w2_quant_mv_esimd(sq, dev, kTypeMXFP4, static_cast<const uint8_t*>(b.w), b.ld,
+                                           mq, md, b.y, b.ycs, b.bias, b.alpha, b.n, b.k, b.ncol)) {
+                continue;
+            }
+            rem.j[rnj++] = b;
+            rmax_n = std::max(rmax_n, b.n);
+            rmax_c = std::max(rmax_c, b.ncol);
+        }
+        if (rnj > 0) {
+            if (rmax_c <= 1) launch_mx_mv<1>(sq, rem, rnj, rmax_n, tbl);
+            else launch_mx_mv<4>(sq, rem, rnj, rmax_n, tbl);
+        }
     }
     if (nj[2] > 0) {
-        if (max_c[2] <= 1) launch_q8_mv<1>(sq, J[2], nj[2], max_n[2]);
-        else if (max_c[2] <= 4) launch_q8_mv<4>(sq, J[2], nj[2], max_n[2]);
-        else launch_q8_mv<16>(sq, J[2], nj[2], max_n[2]);
+        BfJobs rem{};
+        int rnj = 0, rmax_n = 0, rmax_c = 1;
+        for (int i = 0; i < nj[2]; ++i) {
+            const BfJob& b = J[2].j[i];
+            if (!sycl_w2::w2_quant_mv_esimd(sq, dev, 8, static_cast<const uint8_t*>(b.w), b.ld,
+                                            b.xq, b.xd, b.y, b.ycs, b.bias, b.alpha, b.n, b.k, b.ncol)) {
+                rem.j[rnj++] = b;
+                rmax_n = std::max(rmax_n, b.n);
+                rmax_c = std::max(rmax_c, b.ncol);
+            }
+        }
+        if (rnj > 0) {
+            if (rmax_c <= 1) launch_q8_mv<1>(sq, rem, rnj, rmax_n);
+            else if (rmax_c <= 4) launch_q8_mv<4>(sq, rem, rnj, rmax_n);
+            else launch_q8_mv<16>(sq, rem, rnj, rmax_n);
+        }
     }
     if (nij > 0 && !iq::mv(IJ, nij, s)) return false;
     return true;
@@ -1988,7 +2035,20 @@ const char* name(int t) {
 bool gate_up(const Args& a, int groups, int ne_max, cudaStream_t s) {
     if (groups <= 0) return true;
     auto& sq = sycl_rt::queue_from_stream(s);
-    const auto tbl = sycl_rt::iq_tables_of(sycl_rt::device_from_stream(s));
+    const int dev = sycl_rt::device_from_stream(s);
+    if (a.tg == kQ1_0 &&
+        sycl_q10::q10_moe_gu_esimd(sq, dev, a.plan_ptr, a.grp_ptr, a.grp_start, a.grp_ent, a.n_groups,
+                                   a.tr[0], a.tr[1], groups, ne_max, a.n_embd, a.n_ff, a.limit,
+                                   a.xq, a.xd, a.h)) {
+        return true;
+    }
+    if (a.tg == kTypeMXFP4 &&
+        sycl_w2::w2_mxfp4_moe_gu_esimd(sq, dev, a.plan_ptr, a.grp_ptr, a.grp_start, a.grp_ent, a.n_groups,
+                                       a.tr[0], a.tr[1], groups, ne_max, a.n_embd, a.n_ff, a.limit,
+                                       a.xq, a.xd, a.h)) {
+        return true;
+    }
+    const auto tbl = sycl_rt::iq_tables_of(dev);
     if (ne_max <= 1) {
 #define GU1(T) launch_quant_gu<T, 1>(sq, a, groups, tbl)
         DS4_SYCL_IQ_SWITCH(a.tg, GU1)
@@ -2004,7 +2064,20 @@ bool gate_up(const Args& a, int groups, int ne_max, cudaStream_t s) {
 bool down(const Args& a, int groups, int ne_max, cudaStream_t s) {
     if (groups <= 0) return true;
     auto& sq = sycl_rt::queue_from_stream(s);
-    const auto tbl = sycl_rt::iq_tables_of(sycl_rt::device_from_stream(s));
+    const int dev = sycl_rt::device_from_stream(s);
+    if (a.td == kQ1_0 &&
+        sycl_q10::q10_moe_dn_esimd(sq, dev, a.plan_ptr, a.grp_ptr, a.grp_start, a.grp_ent, a.n_groups,
+                                   a.tr[2], groups, ne_max, a.n_embd, a.n_ff,
+                                   a.hq, a.hd, a.part)) {
+        return true;
+    }
+    if (a.td == kTypeMXFP4 &&
+        sycl_w2::w2_mxfp4_moe_dn_esimd(sq, dev, a.plan_ptr, a.grp_ptr, a.grp_start, a.grp_ent, a.n_groups,
+                                       a.tr[2], groups, ne_max, a.n_embd, a.n_ff,
+                                       a.hq, a.hd, a.part)) {
+        return true;
+    }
+    const auto tbl = sycl_rt::iq_tables_of(dev);
     if (ne_max <= 1) {
 #define DN1(T) launch_quant_dn<T, 1>(sq, a, groups, tbl)
         DS4_SYCL_IQ_SWITCH(a.td, DN1)
@@ -2082,10 +2155,24 @@ void swiglu_f16(const float* gu, int ld, int n, int ff, float limit, uint16_t* h
 bool mv(const MvJob* jobs, int n, cudaStream_t s) {
     if (n <= 0 || n > x3::kMaxMvJobs) return false;
     auto& sq = sycl_rt::queue_from_stream(s);
-    const auto tbl = sycl_rt::iq_tables_of(sycl_rt::device_from_stream(s));
+    const int dev = sycl_rt::device_from_stream(s);
+    const auto tbl = sycl_rt::iq_tables_of(dev);
     bool done[x3::kMaxMvJobs] = {};
     for (int i = 0; i < n; ++i) {
         if (done[i]) continue;
+        if (jobs[i].type == kQ1_0 &&
+            sycl_q10::q10_mv_esimd(sq, dev, jobs[i].w, jobs[i].ld, jobs[i].xq, jobs[i].xd,
+                                   jobs[i].y, jobs[i].ycs, jobs[i].bias, jobs[i].alpha,
+                                   jobs[i].n, jobs[i].k, jobs[i].ncol)) {
+            done[i] = true;
+            continue;
+        }
+        if (sycl_w2::w2_quant_mv_esimd(sq, dev, jobs[i].type, jobs[i].w, jobs[i].ld, jobs[i].xq, jobs[i].xd,
+                                       jobs[i].y, jobs[i].ycs, jobs[i].bias, jobs[i].alpha,
+                                       jobs[i].n, jobs[i].k, jobs[i].ncol)) {
+            done[i] = true;
+            continue;
+        }
         const int ty = jobs[i].type;
         IqJobs batch{};
         int nb = 0, max_n = 0, max_c = 1;
@@ -2123,7 +2210,10 @@ bool dequant_rows(int type, const void* raw, size_t ld, int k, int n, uint16_t* 
 bool use_wmma_dense_gemm() { return false; }
 bool use_fp32_dense_gemm() { return false; }
 void f16_to_f32(const uint16_t*, int, float*, int, int, int, cudaStream_t) {}
-int default_fat_rows() { return 0; }
+int default_fat_rows() {
+    // On Xe2 Battlemage (Arc Pro B70 / B580), busy prefill experts run coalesced f16_rows + 181-TFLOPS XMX FP16 DPAS.
+    return sycl_rt::device_info(sycl_rt::current_device()).is_xe2_plus ? 32 : 0;
+}
 bool device_is_gb10() { return false; }
 bool gemm_f16_f32_wmma(const uint16_t*, int, const uint16_t*, int, float*, int, int, int, int, float, cudaStream_t) {
     return false;

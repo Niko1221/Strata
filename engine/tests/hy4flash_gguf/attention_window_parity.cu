@@ -151,6 +151,117 @@ void run(const char* name, int nope, int kr, int rot, int vh, int heads, int kt,
         }
     }
 }
+
+void test_f4_visible_window_scratch(const void* wv, int vt, cudaStream_t stream) {
+    using namespace strata::hy4_flash;
+    constexpr int kr = 512, rot = 64, vh = 128, heads = 64, swa_win = 512, swa_cap = 528, max_sel = 2052, n_sel = 2048;
+    // Verify F4 VRAM scratch savings at 4K / 32K / 128K across decode, verify, and chunked prefill.
+    for (int kv_stride : {4096, 32768, 131072}) {
+        const std::size_t old_pq8 = mla_attention_scratch_bytes(kr, vh, heads, 8, kv_stride, max_sel, true);
+        const std::size_t new_pq8_sparse = mla_attention_scratch_bytes(kr, vh, heads, 8, max_sel, max_sel, true);
+        const std::size_t new_pq8_swa = mla_attention_scratch_bytes(kr, vh, heads, 8, swa_cap, 0, true);
+        const std::size_t old_pf = mla_attention_scratch_bytes(kr, vh, heads, 512, kv_stride, max_sel, false);
+        const std::size_t new_pf_sparse = mla_attention_scratch_bytes(kr, vh, heads, 512, max_sel, max_sel, false);
+        const std::size_t new_pf_swa = mla_attention_scratch_bytes(kr, vh, heads, 512, swa_win + 512, 0, false);
+        std::printf("F4 scratch @ %d: pq8 full=%.1f MiB -> sparse=%.1f MiB / swa=%.1f MiB; pf512 full=%.1f MiB -> sparse=%.1f MiB / swa=%.1f MiB\n",
+                    kv_stride, old_pq8 / 1048576.0, new_pq8_sparse / 1048576.0, new_pq8_swa / 1048576.0,
+                    old_pf / 1048576.0, new_pf_sparse / 1048576.0, new_pf_swa / 1048576.0);
+        if (new_pq8_sparse > old_pq8 || new_pq8_swa > old_pq8 || new_pf_sparse > old_pf || new_pf_swa > old_pf)
+            throw std::runtime_error("F4 visible-window scratch exceeded full kv_stride scratch");
+        if (kv_stride == 131072 && !(new_pq8_sparse < old_pq8))
+            throw std::runtime_error("F4 expected strict scratch reduction at 128K");
+    }
+
+    // Exact bit-for-bit logit parity at 4K / 32K / 128K with visible-window scratch vs full kv_stride scratch.
+    Device dv(strata::hy4_flash::own::mmvq_weight_bytes(vt, kr, vh) * heads);
+    dv.put(wv, strata::hy4_flash::own::mmvq_weight_bytes(vt, kr, vh) * heads);
+    std::mt19937 rng(42026);
+    std::uniform_real_distribution<float> dist(-.5f, .5f);
+    std::vector<float> sinks(heads);
+    for (auto& v : sinks) v = dist(rng);
+    Device sink_d(heads * 4);
+    sink_d.put(sinks.data(), heads * 4);
+    const float scale = 1.f / std::sqrt(float(kr + rot));
+
+    for (int kv_stride : {4096, 32768, 131072}) {
+        // Fill sparse KV cache up to kv_stride with deterministic pattern (compact periodic fill).
+        std::vector<__half> keys(std::size_t(kv_stride) * kr), pe(std::size_t(kv_stride) * rot);
+        std::vector<int32_t> kp(kv_stride);
+        for (int j = 0; j < kv_stride; ++j) {
+            kp[j] = j;
+            const float v = std::sin(float(j) * 0.013f) * 0.4f;
+            const __half hv = __float2half(v);
+            for (int c = 0; c < kr; ++c) keys[std::size_t(j) * kr + c] = hv;
+            for (int c = 0; c < rot; ++c) pe[std::size_t(j) * rot + c] = hv;
+        }
+        Device keys_d(keys.size() * 2), pe_d(pe.size() * 2), kp_d(kp.size() * 4);
+        keys_d.put(keys.data(), keys.size() * 2);
+        pe_d.put(pe.data(), pe.size() * 2);
+        kp_d.put(kp.data(), kp.size() * 4);
+
+        const int nt = 4;
+        std::vector<float> qa(std::size_t(kr) * heads * nt), qp(std::size_t(rot) * heads * nt);
+        for (auto& v : qa) v = dist(rng);
+        for (auto& v : qp) v = dist(rng);
+        std::vector<int32_t> qpos(nt), sel(std::size_t(nt) * n_sel);
+        for (int t = 0; t < nt; ++t) {
+            qpos[t] = kv_stride - nt + t;
+            for (int j = 0; j < n_sel; ++j) sel[std::size_t(t) * n_sel + j] = int((long long) j * (qpos[t] + 1) / n_sel);
+        }
+        Device qa_d(qa.size() * 4), qp_d(qp.size() * 4), qpos_d(nt * 4), sel_d(sel.size() * 4);
+        qa_d.put(qa.data(), qa.size() * 4);
+        qp_d.put(qp.data(), qp.size() * 4);
+        qpos_d.put(qpos.data(), nt * 4);
+        sel_d.put(sel.data(), sel.size() * 4);
+
+        const std::size_t no = std::size_t(vh) * heads * nt;
+        Device out_compact(no * 4), out_full(no * 4);
+        // Sparse gathered attention: compact visible-window scratch (2052) vs full kv_stride scratch.
+        {
+            Device sc_compact(mla_attention_scratch_bytes(kr, vh, heads, nt, max_sel, max_sel));
+            Device sc_full(mla_attention_scratch_bytes(kr, vh, heads, nt, kv_stride, max_sel));
+            mla_attention(qa_d.as<float>(), qp_d.as<float>(), keys_d.p, pe_d.p, kKvF16,
+                          sink_d.as<float>(), dv.p, vt, kr, rot, vh, heads, nt, kv_stride,
+                          qpos_d.as<int32_t>(), kp_d.as<int32_t>(), 0, scale, out_compact.as<float>(),
+                          sc_compact.p, stream, kv_stride, nullptr, sel_d.as<int32_t>(), n_sel, max_sel);
+            mla_attention(qa_d.as<float>(), qp_d.as<float>(), keys_d.p, pe_d.p, kKvF16,
+                          sink_d.as<float>(), dv.p, vt, kr, rot, vh, heads, nt, kv_stride,
+                          qpos_d.as<int32_t>(), kp_d.as<int32_t>(), 0, scale, out_full.as<float>(),
+                          sc_full.p, stream, kv_stride, nullptr, sel_d.as<int32_t>(), n_sel, max_sel);
+            ck(cudaStreamSynchronize(stream));
+            std::vector<float> a(no), b(no);
+            ck(cudaMemcpy(a.data(), out_compact.p, no * 4, cudaMemcpyDeviceToHost));
+            ck(cudaMemcpy(b.data(), out_full.p, no * 4, cudaMemcpyDeviceToHost));
+            for (std::size_t i = 0; i < no; ++i) equal(a[i], b[i]);
+        }
+        // SWA ring attention: compact visible-window scratch (528) vs full kv_stride scratch.
+        {
+            std::vector<int32_t> rpos(swa_cap);
+            for (int j = 0; j < swa_cap; ++j) {
+                const int p = kv_stride - swa_cap + j;
+                rpos[p % swa_cap] = p;
+            }
+            Device rpos_d(swa_cap * 4);
+            rpos_d.put(rpos.data(), swa_cap * 4);
+            Device sc_compact(mla_attention_scratch_bytes(kr, vh, heads, nt, swa_cap, 0));
+            Device sc_full(mla_attention_scratch_bytes(kr, vh, heads, nt, kv_stride, 0));
+            mla_attention(qa_d.as<float>(), qp_d.as<float>(), keys_d.p, pe_d.p, kKvF16,
+                          sink_d.as<float>(), dv.p, vt, kr, rot, vh, heads, nt, swa_cap,
+                          qpos_d.as<int32_t>(), rpos_d.as<int32_t>(), swa_win, scale, out_compact.as<float>(),
+                          sc_compact.p, stream, swa_cap, nullptr, nullptr, 0, 0);
+            mla_attention(qa_d.as<float>(), qp_d.as<float>(), keys_d.p, pe_d.p, kKvF16,
+                          sink_d.as<float>(), dv.p, vt, kr, rot, vh, heads, nt, swa_cap,
+                          qpos_d.as<int32_t>(), rpos_d.as<int32_t>(), swa_win, scale, out_full.as<float>(),
+                          sc_full.p, stream, swa_cap, nullptr, nullptr, 0, 0);
+            ck(cudaStreamSynchronize(stream));
+            std::vector<float> a(no), b(no);
+            ck(cudaMemcpy(a.data(), out_compact.p, no * 4, cudaMemcpyDeviceToHost));
+            ck(cudaMemcpy(b.data(), out_full.p, no * 4, cudaMemcpyDeviceToHost));
+            for (std::size_t i = 0; i < no; ++i) equal(a[i], b[i]);
+        }
+        std::printf("PASS F4 exact logit parity @ kv_stride=%d (sparse=2048 + SWA=528)\n", kv_stride);
+    }
+}
 }
 int main() {
     int devices = 0; if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices) return 77;
@@ -173,6 +284,7 @@ int main() {
             strata::hy4_flash::kKvQ8);
         run("Q8_0/Q4_K", 512, 512, 64, 128, 64, 8, 12, qk.data(), wv.data(), stream);
         run("Q4_K/Q8_0", 512, 512, 64, 128, 64, 12, 8, wk.data(), qv.data(), stream);
+        test_f4_visible_window_scratch(wv.data(), 12, stream);
         if (const char* path = std::getenv("STRATA_HY4_FLASH_GGUF")) {
             strata::GgufFile gg(path);
             const auto* k = gg.find("blk.0.attn_k_b.weight");

@@ -580,8 +580,8 @@ class Catalog:
     def contexts_for(self, family: str | None, model: str | None = None) -> list[int]:
         """The context sizes to offer for this model: Hy4-Flash's own list (8K..128K), else the shared list."""
         if family == "hy4-flash":
-            from strata_control import hy4_family
-            return list(hy4_family.CONTEXTS)
+            from strata_control import hy4_gguf
+            return list(hy4_gguf.CONTEXTS)
         if family == "inkling-2-mini":
             from strata_control import inkling_family
             return list(inkling_family.CONTEXTS)
@@ -695,9 +695,13 @@ class Catalog:
                 try:
                     folder = self.model_folder(base, r.family, r.model)
                     if r.family == "hy4-flash":
-                        from strata_control import hy4_family
-                        got = sum(f.stat().st_size for f in folder.glob("*.strata")
-                                  if f.name in hy4_family.FILES) / 1e9
+                        from strata_control import hy4_family, hy4_gguf
+                        gguf_build = hy4_gguf.canonical(r.model)
+                        if gguf_build:
+                            got = sum(p.stat().st_size for p in hy4_gguf.local_files(folder, build=gguf_build).values()) / 1e9
+                        else:
+                            got = sum(f.stat().st_size for f in folder.glob("*.strata")
+                                      if f.name in hy4_family.FILES) / 1e9
                     elif r.family == "inkling-2-mini":
                         from strata_control import inkling_family
                         got = sum(f.stat().st_size for f in folder.glob("*.strata")
@@ -708,12 +712,15 @@ class Catalog:
                                   if f.name in ling32_family.FILES) / 1e9
                     elif r.family == "nemochonk":
                         from strata_control import nemochonk_family
-                        got = sum(f.stat().st_size for f in folder.glob("*.strata")
-                                  if f.name in nemochonk_family.FILES) / 1e9
+                        need_names = set(nemochonk_family.files_of(r.model, True, True)) if r.model in nemochonk_family.ALL_MODEL_FILES else set(nemochonk_family.ALL_FILES)
+                        got = sum(f.stat().st_size for f in folder.iterdir()
+                                  if f.is_file() and f.name in need_names) / 1e9
                     elif r.family == "glimmer":
                         from strata_control import glimmer_family
+                        resolved_g = glimmer_family.resolve_build(r.model)
+                        need_names = set(glimmer_family.files_of(resolved_g, True, True)) if resolved_g else set(glimmer_family.FILE_BYTES)
                         got = sum(f.stat().st_size for f in folder.glob("*.gguf")
-                                  if f.name in glimmer_family.FILE_BYTES) / 1e9
+                                  if f.name in need_names) / 1e9
                     elif r.family == "qwen4-35b-a3b":
                         from strata_control import qwen4_family
                         gguf_names = {v[0] for v in qwen4_family.gguf_files(r.model).values()}      # this quant's shard 1 and the shared files
@@ -744,13 +751,41 @@ class Catalog:
 
     def resolve(self, model: str, family: str | None = None) -> tuple[str, str]:
         """`iq3_xxs` or `IQ3_XXS` (and an optional family) -> (family, model); raises ValueError with the closest match."""
-        if family == "hy4-flash" and model.lower() == "q4_k_m":
-            return family, "Q4_K_M"
-        if family == "nemochonk":                       # a community file the person already has (setup's --model Q4_K_M / BF16-MXFP4 ... with --gguf-dir): the size names setup itself accepts
+        if family == "hy4-flash":
+            from strata_control import hy4_fit, hy4_gguf
+            hit = hy4_gguf.canonical(model)
+            if hit:
+                return family, hit
+            legacy = next((b for b in hy4_fit.BUILDS if b.lower() == model.lower()), None)
+            if legacy:
+                return family, legacy
+        if family is None:
+            from strata_control import hy4_fit
+            legacy = next((b for b in hy4_fit.BUILDS if b.lower() == model.lower()), None)
+            if legacy:
+                return "hy4-flash", legacy
+        if family == "nemochonk":                       # official GSQ-RCO shorthands & community sizes setup itself accepts
             from strata_control import nemochonk_family
+            resolved_n = nemochonk_family.resolve_build(model)
+            if resolved_n in nemochonk_family.ALL_BUILDS:
+                return family, resolved_n
+            gsq_short = {
+                "iq3_s": "GSQ-RCO-IQ3_S",
+                "iq3_xxs": "GSQ-RCO-IQ3_XXS",
+                "iq2_s": "GSQ-RCO-IQ2_S",
+                "iq2_xs": "GSQ-RCO-IQ2_XS",
+                "iq2_xxs": "GSQ-RCO-IQ2_XXS",
+            }.get(model.strip().lower())
+            if gsq_short:
+                return family, gsq_short
             own = next((n for n in nemochonk_family.COMMUNITY_SIZES if n.lower() == model.lower()), None)
             if own:
                 return family, own
+        if family == "glimmer":
+            from strata_control import glimmer_family
+            resolved_g = glimmer_family.resolve_build(model)
+            if resolved_g:
+                return family, resolved_g
         models, families, _ctx, _src = self.tables()
         all_families = _merge_families(self, families)
         names = list(dict.fromkeys([*models, *self.strata.own_size_names()]))
@@ -828,7 +863,7 @@ class Catalog:
         """The conversation memory for this many tokens, in GB (setup.py's UD_FIT_KV_BYTES: 13 attention layers; Hy4-Flash: hy4_fit)."""
         if family == "hy4-flash":
             from strata_control import hy4_fit
-            return tokens * hy4_fit.KV_GB_PER_TOKEN
+            return hy4_fit.swa_ring_kv_gib(tokens, kv or "fp16") * hy4_fit.GIB_TO_GB
         if family == "inkling-2-mini":
             from strata_control import inkling_fit
             return inkling_fit.kv_cache_gb(tokens)

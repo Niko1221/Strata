@@ -58,6 +58,9 @@ int main() {
     CHECK(!l3_pf_auto_default(nullptr, 12 * GiB, 13000, kTotal, 16));    // >= 50% VRAM resident: OFF
     CHECK(l3_pf_auto_default("1", 24 * GiB, 24000, kTotal, 4));          // explicit =1 wins
     CHECK(!l3_pf_auto_default("0", 12 * GiB, 2560, kTotal, 16));         // explicit =0 wins
+    CHECK(!l3_pf_auto_default(nullptr, 8 * GiB, 2670, kTotal, 9, true)); // hybrid P+E mixed pool: OFF (static slices stall P-cores)
+    CHECK(!l3_pf_auto_default(nullptr, 12 * GiB, 2560, kTotal, 15, true));
+    CHECK(l3_pf_auto_default("1", 8 * GiB, 2670, kTotal, 9, true));      // explicit =1 still overrides hybrid guard
 
     // 5. #6128/#5915 Windows WDDM discrete free-VRAM safety floor
     CHECK(is_wddm_discrete(true, false, false));

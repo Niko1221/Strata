@@ -107,6 +107,20 @@ class Numbers(unittest.TestCase):
         self.assertEqual(F.pinned_ram_gib(100.0, 64, 60, profile="performance", extra_gib=1.62), 56.38)
         self.assertEqual(F.pinned_ram_gib(100.0, 64, None, profile="performance"), 59.0)          # unknown free RAM: the total less an idle PC's use (3), less the reserve (2)
 
+    def test_pin_budget_covers_exact_pack_experts_without_using_reserve(self):
+        # #10948: exact Section 4 expert totals rounded up to 0.01 GiB when room allows (Ultra 42.22, Compact 30.72)
+        self.assertEqual(F.pinned_ram_gib(N.experts_gib("Ultra"), 128, 88, profile="performance"), 42.22)
+        self.assertEqual(F.pinned_ram_gib(N.experts_gib("Compact"), 128, 88, profile="performance"), 30.72)
+        self.assertGreaterEqual(42.22 * N.GIB, F.EXPERT_BYTES["Ultra"])
+        self.assertGreaterEqual(30.72 * N.GIB, F.EXPERT_BYTES["Compact"])
+        # When free RAM minus reserve is between exact GiB and the rounded-up hundredth, never eat into the reserve
+        self.assertEqual(F.pinned_ram_gib(N.experts_gib("Ultra"), 64, 44.215, profile="performance"), 42.21)
+        # Launch plan and serve agree on Ultra 42.22 / Compact 30.72
+        p_ultra = N.plan("Ultra", [16.0], 128.0, ram_available_gib=88.0, vision=False)
+        p_compact = N.plan("Compact", [16.0], 128.0, ram_available_gib=88.0, vision=False)
+        self.assertEqual(p_ultra["ram_budget_gib"], 42.22)
+        self.assertEqual(p_compact["ram_budget_gib"], 30.72)
+
     def test_the_video_memory_cap_is_only_the_persons(self):
         self.assertIsNone(F.vram_cap_gib(24.0, None))
         self.assertIsNone(F.vram_cap_gib(24.0, 0))
