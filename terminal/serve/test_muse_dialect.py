@@ -88,6 +88,20 @@ class DialectTest(unittest.TestCase):
         types = D.tool_types([{"name": "run", "parameters": {"properties": {"command": {"type": "string"}, "n": {"type": "integer"}}}}])
         self.assertEqual(types["run.run"], types["run"])
 
+    def test_a_doubled_name_takes_the_schema_of_the_tool_it_names(self):
+        def tool(name, kind):
+            return {"name": name, "parameters": {"type": "object", "properties": {"x": {"type": kind}}}}
+
+        plain, dotted = tool("run", "integer"), tool("run.run", "string")
+        text = (" to=run" + MSG + '<atem:function_calls><atem:invoke name="run.run"><atem:parameter name="x">007</atem:parameter>'
+                "</atem:invoke></atem:function_calls><|eot|>")
+        for tools, want in (([plain], ("run", {"x": 7})), ([plain, dotted], ("run.run", {"x": "007"})), ([dotted, plain], ("run.run", {"x": "007"}))):
+            for stream in (False, True):
+                with self.subTest(tools=[t["name"] for t in tools], stream=stream):
+                    p = MuseOutputParser(tools=tools, stream_tools=stream)
+                    ev = [e for i in range(0, len(text), 5) for e in p.feed(text[i:i + 5])] + p.finish()
+                    self.assertEqual([(e.call.name, e.call.arguments) for e in ev if e.kind == "tool_call"], [want])
+
     def test_a_plain_reply_without_a_header_is_content(self):
         self.assertEqual(chunks("Hello there."), [("content", "Hello there.")])
 
