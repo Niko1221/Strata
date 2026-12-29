@@ -14,6 +14,7 @@
 #   CONTEXT       32k, 64k, 128k, 256k or a number of tokens
 #   PARALLEL      requests answered at the same time, 1 to 8 (empty: fit to the card)
 #   VISION        off | on | gpu | cpu  (pictures; the picture reader file is downloaded with the model)
+#   VISION_TOKENS  maximum image tokens per picture when the picture reader is on (empty: use its existing budget)
 #   KV            int8 | q4_0 | k8v4 | fp16  (conversation memory format)
 #   DRAFTING      auto | mtp | dflash2 | off  (which drafter guesses ahead; auto uses one that is already in /data and never downloads at a start, mtp / dflash2 name it and fetch it once)
 #   LOOP          on | off  (Loop (2 steps), Qwen4-35B-A3B only; off unless asked; another family: ignored with one line)
@@ -25,6 +26,7 @@
 #   API_KEY / API_KEY_FILE   the key clients must send. The server listens on every address inside the container, and Strata does
 #                 not serve beyond loopback without a key, so one is always on: yours, or one made on the first start and kept in /data.
 #   PRESET        preset name in /data (default "docker"). Settings above are saved into it; with no settings given a saved preset is reused.
+#   ALLOW_ENGINE_UPDATE  1: allow fetching a newer engine from the update feed inside the container (default: 0, keeps the image's bundled engine)
 #   STRATA_SET    advanced engine settings, space separated KEY=VALUE (like `strata launch --set`)
 set -u
 
@@ -75,6 +77,35 @@ mkdir -p /data/state /data/home /data/install /data/Strata-data /run 2>/dev/null
 if ! grep -q " /data " /proc/self/mountinfo 2>/dev/null; then
   warn "/data is not a volume, so the model and your settings are lost when this container is removed. Add: -v strata-data:/data"
 fi
+
+# ---- A25 (#8839): containers keep the engine bundled in their image unless ALLOW_ENGINE_UPDATE=1 / STRATA_NO_AUTO_UPDATE=0.
+# Persist the container's engine version record in /data/state/engine-version.json so restarts and upgrades stay auditable.
+if [ "${ALLOW_ENGINE_UPDATE:-0}" = "1" ]; then
+  STRATA_NO_AUTO_UPDATE=0
+else
+  STRATA_NO_AUTO_UPDATE="${STRATA_NO_AUTO_UPDATE:-1}"
+fi
+export STRATA_NO_AUTO_UPDATE
+"$PYBIN" -c '
+import json, os, time
+from pathlib import Path
+st = Path(os.environ.get("XDG_STATE_HOME") or "/data/state") / "engine-version.json"
+st.parent.mkdir(parents=True, exist_ok=True)
+prev = {}
+try:
+    prev = json.loads(st.read_text(encoding="utf-8"))
+except (OSError, ValueError):
+    prev = {}
+rec = {
+    "image_version": os.environ.get("STRATA_IMAGE_VERSION") or "",
+    "engine_label": os.environ.get("STRATA_IMAGE_ENGINE_LABEL") or "",
+    "no_auto_update": os.environ.get("STRATA_NO_AUTO_UPDATE", "1") != "0",
+    "updated_at": int(time.time()),
+}
+if prev.get("pinned_engine"):
+    rec["pinned_engine"] = prev["pinned_engine"]
+st.write_text(json.dumps(rec, indent=2) + "\n", encoding="utf-8")
+' 2>/dev/null || true
 
 # ---- plain warnings (never refusals)
 cpuinfo="${STRATA_CPUINFO:-/proc/cpuinfo}"
@@ -224,6 +255,7 @@ if [ -n "${VISION:-}" ]; then
   esac
   set -- "$@" --vision "$v"; have=1
 fi
+[ -n "${VISION_TOKENS:-}" ] && { set -- "$@" --vision-tokens "$VISION_TOKENS"; have=1; }
 gpus="${GPUS:-${GPU:-}}"
 case "$gpus" in ""|all|ALL) ;; *)
   set -- "$@" --gpu "$gpus"; have=1
@@ -239,12 +271,47 @@ case "$gpus" in ""|all|ALL) ;; *)
     fi
   done ;;
 esac
-# GPU_ROLES=1=main,0=helper: a role for each card (main, helper or off; cards you do not name are off). `launch --gpu-roles` writes them into the
-# run settings at every start, so nothing saved has to be dropped.
+# GPU_ROLES=1=main,0=helper: a role for each card (main, helper or off; cards you do not name are off).
+# #8540: also drop stale saved run settings whose saved gpu_roles differ from the requested roles so a prior
+# helper/card ordering never sticks across restarts.
 roles=$(printf '%s' "${GPU_ROLES:-}" | tr -d ' ')
 if [ -n "$roles" ]; then
   case "$gpus" in ""|all|ALL) ;; *) die "Set GPU_ROLES or GPU / GPUS, not both." 2 ;; esac
   set -- "$@" --gpu-roles "$roles"; have=1
+  for c in /data/install/strata-*.json; do
+    [ -f "$c" ] || continue
+    mismatch=$("$PYBIN" -c '
+import json, sys
+want_raw = sys.argv[2]
+want = {}
+for part in want_raw.replace(";", ",").split(","):
+    part = part.strip()
+    if not part:
+        continue
+    sep = "=" if "=" in part else ":" if ":" in part else None
+    if sep:
+        k, v = (x.strip().lower() for x in part.split(sep, 1))
+        if k.isdigit():
+            want[k] = v
+try:
+    cfg = json.load(open(sys.argv[1], encoding="utf-8-sig"))
+except (OSError, ValueError):
+    sys.exit(0)
+cur = cfg.get("gpu_roles")
+if not isinstance(cur, dict):
+    print("missing")
+    sys.exit(0)
+cur_norm = {str(k): str(v).strip().lower() for k, v in cur.items()}
+for k, v in want.items():
+    if cur_norm.get(k) != v:
+        print(f"{k}:{cur_norm.get(k)}->{v}")
+        sys.exit(0)
+' "$c" "$roles" 2>/dev/null)
+    if [ -n "$mismatch" ]; then
+      say "The saved run settings $(basename "$c") have different GPU roles ($mismatch) than GPU_ROLES='$roles': making them again (model files are kept)."
+      rm -f "$c"
+    fi
+  done
 fi
 [ -n "${STRATA_SET:-}" ] && { for kv in $STRATA_SET; do set -- "$@" --set "$kv"; done; have=1; }
 [ -n "${DRAFTING:-}" ] && { set -- "$@" --drafting "$DRAFTING"; have=1; }

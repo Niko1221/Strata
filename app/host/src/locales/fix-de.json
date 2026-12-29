@@ -8,7 +8,7 @@
   "fx07": "Ziel behalten",
   "fx08": "Ziel entfernen",
   "fx09": "Der Assistent arbeitet nicht mehr darauf hin. Ihr Chat und Ihre Dateien bleiben unverändert.",
-  "fx10": "Dieses Modell kann Bilder lesen, aber die hier installierte Engine enthält den Bildleser noch nicht, deshalb ist „Bilder lesen“ aus. Aktualisieren Sie die Engine unter Einstellungen → Info, um es einzuschalten.",
+  "fx10": "Dieses Modell kann Bilder lesen, aber die hier installierte Engine enthält den Bildleser noch nicht, deshalb ist „Bilder lesen“ aus. Aktualisieren Sie die Engine unter Einstellungen → Über Strata, um es einzuschalten.",
   "fx11": "Zeigt die Werte Ihrer Abstimmung „{0}“.",
   "fx12": "Ihre Abstimmung „{0}“ setzt",
   "fx13": "war {0}",
@@ -73,5 +73,9 @@
   "fxec1": "Für diesen Computer gibt es eine neuere Engine. Ihre Modelle und Einstellungen bleiben unverändert.",
   "fxec2": "Beenden Sie zuerst Ihre laufenden Modelle.",
   "fx86": "Ältere Nachrichten zusammenfassen, damit die Unterhaltung wieder schneller ist und Platz hat",
-  "fx87": "Im Modus „Nur Chat“ werden ältere Nachrichten nicht zusammengefasst. Starten Sie einen neuen Chat oder wechseln Sie in einen Assistentenmodus."
+  "fx87": "Im Modus „Nur Chat“ werden ältere Nachrichten nicht zusammengefasst. Starten Sie einen neuen Chat oder wechseln Sie in einen Assistentenmodus.",
+  "fx88": "Fensterdarstellung",
+  "fx89": "Grafikkarte",
+  "fx90": "Prozessor",
+  "fx91": "Wie das App-Fenster gezeichnet wird. „Automatisch“ wählt die sicherste Option für diesen Computer. Gilt beim nächsten Start von Strata."
 }

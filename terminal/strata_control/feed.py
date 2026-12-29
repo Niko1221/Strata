@@ -299,9 +299,90 @@ class Feed:
     #: the engines of model shapes (feed member ``shape_engines``, EnginePackage with ``shape``): a separate component for each shape, fetched when a model of that shape is
     #: chosen (strata_control/shape_engine.py). Kept out of ``engine`` so that `strata update` never picks one as THE engine. Older Controls ignore the member.
     shape_engines: tuple[EnginePackage, ...] = ()
+    #: N8: signed list of withdrawn engine versions (feed member ``withdrawn``). Each entry is a dict with
+    #: {"version": str, "component": str, "shape": str, "reason": str}. Withdrawn versions are neither installed nor started.
+    withdrawn: tuple[dict, ...] = ()
+    #: Alternate mirror feed URLs tried alongside `source` (used to build automatic failover URLs for feed assets).
+    mirrors: tuple[str, ...] = ()
 
     def url(self, ref: str) -> str:
         return transfer.resolve_ref(transfer.base_of(self.source), ref)
+
+    def urls(self, ref: str) -> tuple[str, ...]:
+        """Primary asset URL followed by deduplicated mirror asset URLs (every mirror archive is still strictly verified
+        against the signed feed's exact size and SHA-256)."""
+        primary = self.url(ref)
+        out: list[str] = [primary]
+        try:
+            from tools import download_source as _ds
+        except Exception:                                     # noqa: BLE001
+            _ds = None
+        for m in self.mirrors:
+            if not m or m == self.source:
+                continue
+            cand: str | None = None
+            try:
+                if "://" not in ref:
+                    cand = transfer.resolve_ref(transfer.base_of(m), ref)
+                elif _ds is not None and transfer.kind_of(m) in ("http", "https"):
+                    cand = _ds.rewrite_update_url(primary, transfer.base_of(m))
+            except transfer.TransferError:
+                cand = None
+            if cand and cand not in out:
+                out.append(cand)
+        if _ds is not None and _ds._is_remote_http(self.source):
+            for base in _ds.update_mirror_bases():
+                rw = _ds.rewrite_update_url(primary, base)
+                if rw and rw not in out:
+                    try:
+                        transfer.check_url_policy(rw)
+                        out.append(rw)
+                    except transfer.TransferError:
+                        pass
+        return tuple(out)
+
+    def mirror_urls(self, ref: str) -> tuple[str, ...]:
+        """Mirror asset URLs for `ref`, excluding the primary URL."""
+        return self.urls(ref)[1:]
+
+
+def parse_withdrawn(raw) -> tuple[dict, ...]:
+    """N8: parse optional signed `withdrawn` member of strata-feed.json."""
+    if raw is None:
+        return ()
+    items = raw.get("versions") if isinstance(raw, dict) else raw
+    if not isinstance(items, list):
+        raise FeedError("the feed's withdrawn member must be a list or {\"versions\": [...]}")
+    out: list[dict] = []
+    for entry in items:
+        if not isinstance(entry, dict):
+            raise FeedError("an entry in the feed's withdrawn member is not an object")
+        version = _need(entry, "version", str, "withdrawn entry")
+        version_key(version)
+        shape = str(entry.get("shape") or "").strip()
+        comp = str(entry.get("component") or (shape_engine.component_id(shape) if shape else "")).strip()
+        reason = str(entry.get("reason") or "withdrawn by maintainer").strip()
+        out.append({"version": version, "component": comp, "shape": shape, "reason": reason})
+    return tuple(out)
+
+
+def withdrawn_reason(withdrawn, *, version: str, component: str = "", shape: str = "") -> str | None:
+    """N8: return the withdrawal reason if `(version, component/shape)` is in the signed withdrawn list, else None."""
+    if not withdrawn or not version:
+        return None
+    ver = str(version).strip()
+    comp = str(component or "").strip()
+    sh = str(shape or "").strip()
+    for entry in withdrawn:
+        if not isinstance(entry, dict):
+            continue
+        if str(entry.get("version") or "").strip() != ver:
+            continue
+        ec = str(entry.get("component") or "").strip()
+        es = str(entry.get("shape") or "").strip()
+        if (not ec and not es) or (comp and ec == comp) or (sh and es == sh):
+            return str(entry.get("reason") or "withdrawn in the signed feed")
+    return None
 
 
 # ---------------------------------------------------------------------------------------------- parsing
@@ -632,9 +713,11 @@ def parse(payload: bytes, *, source: str, key_id: str) -> Feed:
         if len({d.name for d in drafters}) != len(drafters):
             raise FeedError("the feed lists a drafter twice")
     models, models_dropped = _models_member(data.get("models"))
+    withdrawn = parse_withdrawn(data.get("withdrawn"))
     return Feed(sequence=sequence, channel=channel, generated_at=generated, expires_at=expires, app=app,
                 control=tuple(control), engine=tuple(engine), source=source, key_id=key_id, raw=payload,
-                skipped=tuple(skipped), drafters=tuple(drafters), models=tuple(models), models_dropped=tuple(models_dropped), shape_engines=tuple(shapes))
+                skipped=tuple(skipped), drafters=tuple(drafters), models=tuple(models), models_dropped=tuple(models_dropped),
+                shape_engines=tuple(shapes), withdrawn=withdrawn)
 
 
 def _expired_words(expires_at: str, now: dt.datetime, server_now: dt.datetime | None) -> str:
@@ -690,12 +773,7 @@ def feed_name(platform: str | None = None) -> str:
     return AARCH64_FEED_NAME if platform == "linux-aarch64" else FEED_NAME
 
 
-def fetch(source: str, trusted: dict[str, bytes], *, timeout: float = 30, say=None, automatic: bool = False, **guards) -> Feed:
-    """Read the feed and its signature from `source` (an https URL, a loopback http URL, a file URL or a folder/file path).  `automatic`: a read
-    nobody asked for by name (strata_control/netpolicy.py rule 4b: a host that refused within the last hours is not asked again)."""
-    if not trusted:
-        raise FeedError("this build trusts no update key (update_keys.json is empty and STRATA_UPDATE_TRUSTED_KEYS is not set), "
-                        "so no update can be verified; nothing was downloaded")
+def _normalize_feed_location(source: str) -> str:
     location = source
     if transfer.kind_of(source) == "path":
         path = transfer._local_path(source)
@@ -705,18 +783,71 @@ def fetch(source: str, trusted: dict[str, bytes], *, timeout: float = 30, say=No
                 location = str(path / FEED_NAME)                 # a local folder made for the common feed (a test feed, an offline copy)
     elif transfer.kind_of(source) in ("http", "https") and not source.rsplit("/", 1)[-1].endswith(".json"):
         location = source.rstrip("/") + "/" + feed_name()
-    try:
-        payload = transfer.read_small(location, timeout=timeout, say=say, automatic=automatic)
-        signature = transfer.read_small(location + SIGNATURE_SUFFIX, timeout=timeout, say=say, automatic=automatic)
-    except transfer.Unreachable as exc:
-        f = exc.failure                                  # the network rule (W7 and its two companions): the host, and that nothing installed is lost
-        key = {"offline": "update_offline", "again": "update_again"}.get(f.kind, "update_no_answer")
-        raise FeedUnreachable(netpolicy.WORDS[key].format(host=f.host, seconds=max(1, int(round(f.seconds)))), 6) from None
-    except transfer.TransferError as exc:
-        raise FeedError(f"the update feed could not be read: {exc}", 6) from None
-    guards.setdefault("server_now", transfer.server_date())
-    loaded = verify_and_parse(payload, signature, source=location, trusted=trusted, **guards)
-    return dataclasses.replace(loaded, signature=signature)          # always: the kept copy of the feed (feed_models.remember) serves the model list AND the engine plan of a PC that has no engine yet
+    return location
+
+
+def fetch(source: str, trusted: dict[str, bytes], *, timeout: float = 30, say=None, automatic: bool = False,
+          mirrors: tuple[str, ...] = (), **guards) -> Feed:
+    """Read the feed and its signature from `source` (an https URL, a loopback http URL, a file URL or a folder/file path),
+    automatically failing over across `mirrors` when unreachable or invalid while ALWAYS verifying the detached Ed25519
+    signature, channel, expiry, and monotonic sequence number (zero trust in mirrors).  `automatic`: a read nobody asked
+    for by name (strata_control/netpolicy.py rule 4b: a host that refused within the last hours is not asked again)."""
+    if not trusted:
+        raise FeedError("this build trusts no update key (update_keys.json is empty and STRATA_UPDATE_TRUSTED_KEYS is not set), "
+                        "so no update can be verified; nothing was downloaded")
+    raw_cands = tuple(dict.fromkeys((source, *(m for m in (mirrors or ()) if m))))
+    norm_cands: list[str] = []
+    for raw in raw_cands:
+        try:
+            loc = _normalize_feed_location(raw)
+        except transfer.TransferError as exc:
+            if len(raw_cands) == 1:
+                raise FeedError(f"the update feed could not be read: {exc}", 6) from None
+            continue
+        if loc not in norm_cands:
+            norm_cands.append(loc)
+    if not norm_cands:
+        raise FeedError("the update feed could not be read: no usable update source configured", 6)
+
+    last_err: FeedError | None = None
+    for idx, location in enumerate(norm_cands):
+        has_next = idx + 1 < len(norm_cands)
+        try:
+            payload = transfer.read_small(location, timeout=timeout, say=say, automatic=automatic)
+            signature = transfer.read_small(location + SIGNATURE_SUFFIX, timeout=timeout, say=say, automatic=automatic)
+        except transfer.Unreachable as exc:
+            f = exc.failure                                  # the network rule (W7 and its two companions): the host, and that nothing installed is lost
+            key = {"offline": "update_offline", "again": "update_again"}.get(f.kind, "update_no_answer")
+            err: FeedError = FeedUnreachable(netpolicy.WORDS[key].format(host=f.host, seconds=max(1, int(round(f.seconds)))), 6)
+            last_err = err
+            if has_next:
+                if say is not None:
+                    say(f"Update feed on {f.host} unreachable; trying {netpolicy.host_of(norm_cands[idx + 1])}")
+                continue
+            raise err from None
+        except transfer.TransferError as exc:
+            err = FeedError(f"the update feed could not be read: {exc}", 6)
+            last_err = err
+            if has_next:
+                if say is not None:
+                    say(f"Update feed on {netpolicy.host_of(location)} failed ({exc}); trying {netpolicy.host_of(norm_cands[idx + 1])}")
+                continue
+            raise err from None
+        call_guards = dict(guards)
+        call_guards.setdefault("server_now", transfer.server_date())
+        try:
+            loaded = verify_and_parse(payload, signature, source=location, trusted=trusted, **call_guards)
+        except FeedError as exc:
+            last_err = exc
+            if has_next:
+                if say is not None:
+                    say(f"Update feed on {netpolicy.host_of(location)} was refused ({exc}); trying {netpolicy.host_of(norm_cands[idx + 1])}")
+                continue
+            raise
+        other_mirrors = tuple(c for c in norm_cands if c != location)
+        return dataclasses.replace(loaded, signature=signature, mirrors=other_mirrors)          # always: the kept copy of the feed (feed_models.remember) serves the model list AND the engine plan of a PC that has no engine yet
+    assert last_err is not None
+    raise last_err
 
 
 # ---------------------------------------------------------------------------------------------- hardware and selection
@@ -807,10 +938,20 @@ def select_engine(packages, hardware: dict) -> tuple[EnginePackage | None, list[
         never does.  Only a tie-break after the version: the newest version still wins; among equal versions the build that runs on every card goes before the one that needs the newer driver."""
         return p.backend != "cuda" or not cards or all(ec.arch_covers(p.archs, [card]) for card in cards)
 
+    intel_here = [str(a) for a in (hardware.get("intel_archs") or ())]
+
+    def sycl_card_specific(p) -> bool:
+        """U6: at equal versions, prefer a SYCL package built specifically for this PC's Intel card (e.g. bmg-g21/bmg-g31 AOT + sycl-tla)
+        over the generic portable `intel-arc` JIT package."""
+        if p.backend != "sycl" or not intel_here:
+            return False
+        built = [a for a in p.archs if a.startswith(("bmg-", "acm-"))]
+        return bool(built) and any(a in built for a in intel_here)
+
     best = max(fitting, key=lambda p: (version_key(p.version), every_card(p), ec._version_key(p.min_driver.get("nvidia", "0")),
                                        ec.hip_covers_main(p.archs, hardware.get("gfx_main") or "") if p.backend == "hip" else 1,
                                        ec.hip_preference(p.archs) if p.backend == "hip" else 1,
-                                       ec.arch_native(p.archs, hardware.get("cuda_archs") or []) if p.backend == "cuda" else False))
+                                       ec.arch_native(p.archs, hardware.get("cuda_archs") or []) if p.backend == "cuda" else sycl_card_specific(p)))
     kept = str(hardware.get("installed_variant") or "")
     first = max(fitting, key=lambda p: (version_key(p.version), ec._version_key(p.min_driver.get("nvidia", "0"))))
     if best.backend == "cuda" and first.backend == "cuda" and first.variant != best.variant and version_key(first.version) == version_key(best.version) and not every_card(first):
