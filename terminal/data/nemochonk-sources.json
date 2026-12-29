@@ -13,6 +13,7 @@
  "gsqrco_released": true,
  "gsqrco_sources": [
   {"kind": "http", "site": "huggingface.co", "base": "https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF/resolve/e91443894077fb5c48c426c242fe05e277bf9137"},
-  {"kind": "http", "site": "huggingface.co", "base": "https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF/resolve/main"}
+  {"kind": "http", "site": "huggingface.co", "base": "https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF/resolve/main"},
+  {"kind": "http", "site": "modelscope.cn", "base": "https://www.modelscope.cn/models/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF/resolve/master"}
  ]
 }

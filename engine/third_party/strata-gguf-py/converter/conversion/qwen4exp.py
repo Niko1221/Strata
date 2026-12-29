@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from typing import Iterable, cast
 
 import torch
@@ -13,7 +14,12 @@ from .qwen import _LinearAttentionVReorderBase, _Qwen35MRopeMixin
 from .qwen3vl import Qwen3VLVisionModel
 
 
-@ModelBase.register("Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM")
+@ModelBase.register(
+    "Qwen4ExpForConditionalGeneration",
+    "Qwen4ExpForCausalLM",
+    "Qwen4MoeForConditionalGeneration",
+    "Qwen4MoeForCausalLM",
+)
 @ModelBase.example("Qwen/Qwen3.8-Flash-Next")
 class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
     """Qwen3.8-Flash-Next.
@@ -91,6 +97,52 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
             self._read_hash_constants("ple_embedding.ngram_heads_offsets"))
         self.gguf_writer.add_ple_head_vocab_sizes(
             self._read_hash_constants("ple_embedding.ngram_heads_vocab_sizes"))
+
+    def set_vocab(self):
+        orig_dir = self.dir_model
+        compat_dir = orig_dir / "tokenizer-compat"
+        use_compat = (
+            compat_dir.is_dir()
+            and not (orig_dir / "vocab.json").is_file()
+            and not (orig_dir / "tokenizer.json").is_file()
+        )
+        tok_dir = compat_dir if use_compat else orig_dir
+        try:
+            self.dir_model = tok_dir
+            tokens, toktypes, tokpre = self.get_vocab_base()
+        finally:
+            self.dir_model = orig_dir
+
+        ignore_merges = False
+        tok_json = tok_dir / "tokenizer.json"
+        if tok_json.is_file():
+            try:
+                ignore_merges = bool(
+                    json.loads(tok_json.read_text(encoding="utf-8")).get("model", {}).get("ignore_merges")
+                )
+            except Exception:
+                ignore_merges = False
+        archs = self.hparams.get("architectures") or []
+        is_qwen4_moe = (
+            any(str(a).startswith("Qwen4Moe") for a in archs)
+            or self.hparams.get("model_type") in ("qwen4_moe", "qwen4_moe_text")
+        )
+        if tokpre == "qwen35" and (ignore_merges or is_qwen4_moe):
+            tokpre = "qwen4"
+            for tid in range(len(tokens)):
+                if toktypes[tid] == gguf.TokenType.UNUSED and tokens[tid] == f"[PAD{tid}]" and tid >= 248077:
+                    tokens[tid] = f"<|reserved_token_{tid}|>"
+                    toktypes[tid] = gguf.TokenType.CONTROL
+
+        self.gguf_writer.add_tokenizer_model("gpt2")
+        self.gguf_writer.add_tokenizer_pre(tokpre)
+        self.gguf_writer.add_token_list(tokens)
+        self.gguf_writer.add_token_types(toktypes)
+
+        special_vocab = gguf.SpecialVocab(tok_dir, load_merges=True)
+        if use_compat:
+            special_vocab._try_load_from_config_json(orig_dir)
+        special_vocab.add_to_gguf(self.gguf_writer)
 
     def _image_token_id(self) -> int | None:
         img = self.hparams.get("image_token_id")
@@ -177,10 +229,19 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
 
             # a fresh lazy tensor every call, or to_eager() memoizes every shard
             eager = LazyTorchTensor.to_eager(self.model_tensors[name]())
-            return eager.to(torch.float32).contiguous().numpy()
+            arr = eager.to(torch.float32)
+            if getattr(self, "_ple_weight_scale", 1.0) != 1.0:
+                arr = arr * float(self._ple_weight_scale)
+            return arr.contiguous().numpy()
         return load
 
     def prepare_tensors(self):
+        self._ple_weight_scale = 1.0
+        for name, gen in self.model_tensors.items():
+            if name.endswith(".ngram_embedding.weight_scale"):
+                from .base import LazyTorchTensor
+                self._ple_weight_scale = float(LazyTorchTensor.to_eager(gen()).float().reshape(-1)[0])
+                break
         super().prepare_tensors()
         n_parts = self.hparams.get("split_ngram_parts", 0)
         if self._ple_shards and len(self._ple_shards) != n_parts:
@@ -189,7 +250,7 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
             )
 
 
-@ModelBase.register("Qwen4ExpForConditionalGeneration")
+@ModelBase.register("Qwen4ExpForConditionalGeneration", "Qwen4MoeForConditionalGeneration")
 @ModelBase.example("Qwen/Qwen3.8-Flash-Next")
 class Qwen4ExpVisionModel(Qwen3VLVisionModel):
     """The vision tower is an unmodified Qwen3-VL ViT."""

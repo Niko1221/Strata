@@ -17,6 +17,7 @@
 #include "strata/artifact/strata_layout.hpp"
 #include "strata/core/moe_wave_plan.hpp"
 #include "strata/core/ssd_stream_scheduler.hpp"
+#include "strata/io/direct_io_queue.hpp"
 #include "strata/platform/cgroup_mem.hpp"
 #include "strata/platform/direct_file.hpp"
 #include "strata/quant/sk_codecs.hpp"
@@ -264,8 +265,8 @@ HY4_POP_TARGET
 struct Rec {
     const uint8_t* body = nullptr;  // resident arena pointer (null for cold and GPU-owned experts)
     uint32_t dn_off = 0, body_bytes = 0;
-    uint8_t gu = 0, dn = 0;
-    uint32_t gu_sb = 0, dn_sb = 0;  // superblock bytes (S_K) or row bytes (GGUF)
+    uint8_t gu = 0, up = 0, dn = 0;
+    uint32_t gu_sb = 0, up_sb = 0, dn_sb = 0;  // superblock bytes (S_K) or row bytes (GGUF)
     bool cold = false;              // not in the arena: the body is read from the model file on demand (set_cold_experts)
     bool is_gguf = false;           // true when body stores GGUF [gate][up][down] without sq_xd_dn prefix
     uint64_t file_off = 0;          // absolute file offset of body (.strata) or gate tensor (GGUF)
@@ -1310,16 +1311,14 @@ struct ColdStore {
         int pin = 0;       // > 0: needed by the wave being computed / in flight
         int io_active = 0; // > 0: reader thread currently writing into this slot
     };
-#ifdef _WIN32
-    HANDLE h = INVALID_HANDLE_VALUE;
-#else
-    int fd = -1;
-#endif
+    strata::io::DirectIoFile dio_file;
+    std::unique_ptr<strata::io::DirectIoQueue> dio_queue;
     int io_mode = 0;  // 0 = direct (O_DIRECT / FILE_FLAG_NO_BUFFERING), 1 = buffered, 2 = buffered + POSIX_FADV_DONTNEED
     size_t slot_bytes = 0;
     size_t sector_align = 4096;
     int nslots = 0;
     uint8_t* mem = nullptr;
+    size_t mem_bytes = 0;
     std::mutex slot_mu;
     std::vector<Slot> slots;
     std::unordered_map<int64_t, int> where;
@@ -1335,54 +1334,34 @@ struct ColdStore {
     }
 
     bool read_chunk(uint64_t off, uint8_t* dst, size_t len) {
-        size_t got = 0;
-#ifdef _WIN32
-        HANDLE ev = CreateEventA(nullptr, TRUE, FALSE, nullptr);
+        if (len == 0) return true;
+        const uint64_t fsz = dio_file.file_size();
+        const uint64_t rlen = (off < fsz) ? std::min<uint64_t>((uint64_t)len, fsz - off) : 0ull;
         bool ok = true;
-        while (got < len) {
-            OVERLAPPED ov{};
-            const uint64_t o = off + got;
-            ov.Offset = (DWORD)(o & 0xFFFFFFFFu);
-            ov.OffsetHigh = (DWORD)(o >> 32);
-            ov.hEvent = ev;
-            if (ev) ResetEvent(ev);
-            const DWORD chunk = (DWORD)((len - got) > (1u << 30) ? (1u << 30) : (len - got));
-            DWORD n = 0;
-            if (!ReadFile(h, dst + got, chunk, &n, &ov)) {
-                const DWORD le = GetLastError();
-                if (le == ERROR_IO_PENDING) {
-                    if (!GetOverlappedResult(h, &ov, &n, TRUE)) {
-                        if (GetLastError() == ERROR_HANDLE_EOF) break;
-                        ok = false;
-                        break;
-                    }
-                } else if (le == ERROR_HANDLE_EOF) {
-                    break;
-                } else {
-                    ok = false;
-                    break;
-                }
+        if (rlen > 0) {
+            if (dio_queue) {
+                std::atomic<int> left{1};
+                std::atomic<bool> bad{false};
+                strata::io::DirectIoQueue::Job j{};
+                j.file = &dio_file;
+                j.off = off;
+                j.len = rlen;
+                j.dst = dst;
+                const bool aligned = (off & (strata::io::kDirectAlign - 1)) == 0 &&
+                                     ((reinterpret_cast<uintptr_t>(dst) & (strata::io::kDirectAlign - 1)) == 0) &&
+                                     (rlen & (strata::io::kDirectAlign - 1)) == 0;
+                j.exact = !(io_mode == 0 && dio_file.direct_ok() && aligned);
+                j.left = &left;
+                j.bad = &bad;
+                dio_queue->push(&j, 1, false);
+                while (left.load(std::memory_order_acquire) > 0) dio_queue->wait_any(1000);
+                ok = !bad.load(std::memory_order_acquire);
+            } else {
+                ok = dio_file.pread_buffered(dst, off, rlen, io_mode == 2);
             }
-            if (n == 0) break;
-            got += (size_t)n;
         }
-        if (ev) CloseHandle(ev);
         if (!ok) { err.store(true); return false; }
-        if (got < len) std::memset(dst + got, 0, len - got);
-#else
-        while (got < len) {
-            const ssize_t n = ::pread(fd, dst + got, len - got, (off_t)(off + got));
-            if (n < 0) {
-                if (errno == EINTR) continue;
-                err.store(true);
-                return false;
-            }
-            if (n == 0) break;
-            got += (size_t)n;
-        }
-        if (got < len) std::memset(dst + got, 0, len - got);
-        if (io_mode == 2) posix_fadvise(fd, (off_t)off, (off_t)len, POSIX_FADV_DONTNEED);
-#endif
+        if (rlen < len) std::memset(dst + rlen, 0, len - (size_t)rlen);
         const int64_t t = now_ns();
         int64_t prev = last_done_ns.load(std::memory_order_relaxed);
         while (prev < t && !last_done_ns.compare_exchange_weak(prev, t, std::memory_order_relaxed)) {}
@@ -1395,18 +1374,24 @@ struct ColdStore {
         io_mode = mode;
 #ifdef _WIN32
         if (mode == 2) io_mode = 0;
-        DWORD fl = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS | (io_mode == 0 ? FILE_FLAG_NO_BUFFERING : 0);
-        h = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, fl, nullptr);
-        if (h == INVALID_HANDLE_VALUE && io_mode == 0) {
-            std::fprintf(stderr, "[cpuexp] cold: FILE_FLAG_NO_BUFFERING open failed, using buffered overlapped reads\n");
-            io_mode = 1;
-            fl = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS;
-            h = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, fl, nullptr);
+#endif
+        if (!dio_file.open(path, io_mode == 0)) {
+            e = "cannot open " + path + " for cold reads";
+            return false;
         }
-        if (h == INVALID_HANDLE_VALUE) { e = "cannot open " + path + " for cold reads"; return false; }
-        {
+        if (io_mode == 0 && !dio_file.direct_ok()) {
+#ifdef _WIN32
+            std::fprintf(stderr, "[cpuexp] cold: DirectIoQueue unbuffered open unavailable, using buffered IOCP reads\n");
+            io_mode = 1;
+#else
+            std::fprintf(stderr, "[cpuexp] cold: DirectIoQueue O_DIRECT unavailable, using buffered reads + FADV_DONTNEED\n");
+            io_mode = 2;
+#endif
+        }
+#ifdef _WIN32
+        if (dio_file.direct_ok() && dio_file.direct_handle() != INVALID_HANDLE_VALUE) {
             FILE_STORAGE_INFO fsi{};
-            if (GetFileInformationByHandleEx(h, FileStorageInfo, &fsi, sizeof(fsi))) {
+            if (GetFileInformationByHandleEx(dio_file.direct_handle(), FileStorageInfo, &fsi, sizeof(fsi))) {
                 const size_t phys = fsi.PhysicalBytesPerSectorForPerformance ? (size_t)fsi.PhysicalBytesPerSectorForPerformance
                                                                              : (size_t)fsi.LogicalBytesPerSector;
                 sector_align = strata::platform::round_up_sector_alignment(phys);
@@ -1415,21 +1400,16 @@ struct ColdStore {
                 slot_bytes = (slot_bytes + sector_align - 1u) & ~(sector_align - 1u);
             }
         }
-        mem = (uint8_t*)VirtualAlloc(nullptr, slot_bytes * (size_t)nslots, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-        if (!mem) { CloseHandle(h); h = INVALID_HANDLE_VALUE; e = "cannot allocate the cold-expert cache"; return false; }
-#else
-        if (mode == 0) {
-            fd = ::open(path.c_str(), O_RDONLY | O_DIRECT);
-            if (fd < 0) {
-                std::fprintf(stderr, "[cpuexp] cold: O_DIRECT open failed, using buffered reads + FADV_DONTNEED\n");
-                io_mode = 2;
-            }
-        }
-        if (fd < 0) fd = ::open(path.c_str(), O_RDONLY);
-        if (fd < 0) { e = "cannot open " + path + " for cold reads"; return false; }
-        if (posix_memalign((void**)&mem, 4096, slot_bytes * (size_t)nslots) != 0) { mem = nullptr; e = "cannot allocate the cold-expert cache"; return false; }
-        std::memset(mem, 0, slot_bytes * (size_t)nslots);
 #endif
+        mem_bytes = slot_bytes * (size_t)nslots;
+        mem = static_cast<uint8_t*>(strata::io::alloc_aligned(mem_bytes));
+        if (!mem) {
+            dio_file.close();
+            e = "cannot allocate the cold-expert cache";
+            return false;
+        }
+        std::memset(mem, 0, mem_bytes);
+        dio_queue = std::make_unique<strata::io::DirectIoQueue>(std::max(1, nreaders));
         slots.assign(nslots, Slot());
         sched.start(
             std::max(1, nreaders), nslots,
@@ -1519,13 +1499,9 @@ struct ColdStore {
 
     ~ColdStore() {
         sched.stop();
-#ifdef _WIN32
-        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
-        if (mem) VirtualFree(mem, 0, MEM_RELEASE);
-#else
-        if (fd >= 0) ::close(fd);
-        free(mem);
-#endif
+        dio_queue.reset();
+        dio_file.close();
+        if (mem) strata::io::free_aligned(mem, mem_bytes);
     }
 };
 
@@ -1549,7 +1525,7 @@ struct CpuExperts::Impl {
     Job job;
     SpinBarrier bar;
     std::unique_ptr<TScratch[]> ts;
-    int spin_us = 300;
+    int spin_us = 20000;  // A6: keep pool threads warm between MoE layers (41x/tok), then sleep cleanly on cv_work.wait once idle
     // ---- scratch (grown in submit, never while a job runs)
     ABuf<BlockQ8_1_G64> tokq, h2q;  // library path: [Tc][24], [P][24]
     ABuf<ActRow> tokA, h2A;         // fast path:    [Tc],     [P]
@@ -1946,8 +1922,9 @@ bool CpuExperts::Impl::load_gguf(const std::string& gguf_path, int n_threads, co
         if (mask) res = layer < (int)mask->size() && e < (int)(*mask)[layer].size() && (*mask)[layer][e];
         if (!res) continue;
         const GgufExpertLoc& loc = locs[idx];
+        const uint8_t eff_up = loc.up_code ? loc.up_code : loc.gu_code;
         const size_t body_b = (size_t)loc.gate_bytes + (size_t)loc.up_bytes + (size_t)loc.down_bytes;
-        if (!is_gguf_cpu_code(loc.gu_code) || !is_gguf_cpu_code(loc.dn_code) || body_b == 0) {
+        if (!is_gguf_cpu_code(loc.gu_code) || !is_gguf_cpu_code(eff_up) || !is_gguf_cpu_code(loc.dn_code) || body_b == 0) {
             err = "unsupported GGUF expert quant code";
             return false;
         }
@@ -1963,8 +1940,25 @@ bool CpuExperts::Impl::load_gguf(const std::string& gguf_path, int n_threads, co
     for (size_t idx = 0; idx < locs.size(); ++idx)
         if (slot[idx] != ~0ull) load_list.push_back(idx);
 
+#ifndef _WIN32
+    auto read_self_vmswap_bytes = []() -> uint64_t {
+        FILE* fp = std::fopen("/proc/self/status", "r");
+        if (!fp) return 0;
+        char ln[128];
+        uint64_t kb = 0;
+        while (std::fgets(ln, sizeof ln, fp)) {
+            if (std::sscanf(ln, "VmSwap: %llu kB", (unsigned long long*)&kb) == 1) break;
+        }
+        std::fclose(fp);
+        return kb * 1024ull;
+    };
+    const uint64_t swap0 = read_self_vmswap_bytes();
+    const bool swap_guard = (!std::getenv("HY4_RAM_BUDGET_GB") && !std::getenv("STRATA_HY4_RAM_GB"));
+#endif
+    std::vector<uint8_t> loaded(load_list.size(), 0);
     std::atomic<size_t> next{0};
     std::atomic<bool> fail{false};
+    std::atomic<bool> swap_capped{false};
     const int nr = (int)std::min<size_t>(4, std::max<size_t>(1, load_list.size()));
     std::vector<CpuTarget> rpins;
     const char* numa_env = std::getenv("STRATA_NUMA_ARENA");
@@ -1975,9 +1969,20 @@ bool CpuExperts::Impl::load_gguf(const std::string& gguf_path, int n_threads, co
             if ((size_t)ti < rpins.size()) pin_current_thread(rpins[ti]);
             hy4::AlignedFile f;
             if (!f.open(gguf_path, false)) { fail.store(true); return; }
+            f.set_drop_cache(true);  // Linux: prevent 54-68 GB GGUF read from filling page cache and pushing CpuExperts arena to swap
             for (;;) {
                 const size_t k = next.fetch_add(1);
-                if (k >= load_list.size() || fail.load()) return;
+                if (k >= load_list.size() || fail.load() || swap_capped.load(std::memory_order_relaxed)) return;
+#ifndef _WIN32
+                // Detect hidden container/systemd-nspawn host cgroup caps the instant Linux begins swapping our arena!
+                if (swap_guard && ti == 0 && (k & 127u) == 127u) {
+                    const uint64_t sw = read_self_vmswap_bytes();
+                    if (sw > swap0 + (128ull << 20)) {
+                        swap_capped.store(true, std::memory_order_relaxed);
+                        return;
+                    }
+                }
+#endif
                 const size_t idx = load_list[k];
                 const GgufExpertLoc& loc = locs[idx];
                 uint8_t* dst = arena + slot[idx];
@@ -1987,11 +1992,53 @@ bool CpuExperts::Impl::load_gguf(const std::string& gguf_path, int n_threads, co
                     fail.store(true);
                     return;
                 }
+                loaded[k] = 1;
             }
         });
     }
     for (auto& t : rt) t.join();
     if (fail.load()) { err = "short read while loading GGUF expert bodies"; return false; }
+
+#ifndef _WIN32
+    if (swap_capped.load()) {
+        // Trim back ~2.0 GiB of loaded tail experts + release all untouched pages with MADV_DONTNEED so VmSwap returns to 0
+        // and the remaining unloaded experts fall back cleanly to fast NVMe tier-3 GPU streaming instead of swap thrashing!
+        size_t trim_bytes = 0, trimmed = 0;
+        const size_t kTrimHeadroom = (size_t)3328ull << 20;  // 3.25 GiB container/OS headroom so bounce + page cache stay at 0 swap
+        for (size_t k = load_list.size(); k > 0; --k) {
+            if (!loaded[k - 1]) continue;
+            const size_t idx = load_list[k - 1];
+            const GgufExpertLoc& loc = locs[idx];
+            const size_t sz = ((size_t)loc.gate_bytes + (size_t)loc.up_bytes + (size_t)loc.down_bytes + 4095u) & ~(size_t)4095u;
+            if (trim_bytes < kTrimHeadroom) {
+                loaded[k - 1] = 0;
+                trim_bytes += sz;
+                ++trimmed;
+            } else {
+                break;
+            }
+        }
+        size_t kept = 0, used_end = 0;
+        for (size_t k = 0; k < load_list.size(); ++k) {
+            const size_t idx = load_list[k];
+            const GgufExpertLoc& loc = locs[idx];
+            const size_t sz = ((size_t)loc.gate_bytes + (size_t)loc.up_bytes + (size_t)loc.down_bytes + 4095u) & ~(size_t)4095u;
+            if (loaded[k]) {
+                ++kept;
+                used_end = std::max(used_end, (size_t)slot[idx] + sz);
+            } else {
+                madvise(arena + slot[idx], sz, MADV_DONTNEED);
+                slot[idx] = ~0ull;
+            }
+        }
+        if (used_end < arena_size) madvise(arena + used_end, arena_size - used_end, MADV_DONTNEED);
+        const size_t spilled = load_list.size() - kept;
+        std::fprintf(stderr, "[cpuexp] container/OS swap pressure detected (VmSwap > 128 MiB): capped RAM residency at %zu/%zu experts (%.2f GB, trimmed %zu for headroom; %zu -> tier-3 NVMe)\n",
+                     kept, load_list.size(), used_end / 1e9, trimmed, spilled);
+        n_resident = kept;
+        arena_size = used_end;
+    }
+#endif
 
     for (size_t idx = 0; idx < locs.size(); ++idx) {
         if (slot[idx] == ~0ull) continue;
@@ -2000,9 +2047,12 @@ bool CpuExperts::Impl::load_gguf(const std::string& gguf_path, int n_threads, co
         r.body = arena + slot[idx];
         r.dn_off = loc.gate_bytes + loc.up_bytes;
         r.body_bytes = loc.gate_bytes + loc.up_bytes + loc.down_bytes;
+        const uint8_t eff_up = loc.up_code ? loc.up_code : loc.gu_code;
         r.gu = loc.gu_code;
+        r.up = eff_up;
         r.dn = loc.dn_code;
         r.gu_sb = (uint32_t)gguf_cpu_row_bytes(loc.gu_code, D);
+        r.up_sb = (uint32_t)gguf_cpu_row_bytes(eff_up, D);
         r.dn_sb = (uint32_t)gguf_cpu_row_bytes(loc.dn_code, D);
         r.is_gguf = true;
         r.file_off = loc.gate_off;
@@ -2464,15 +2514,17 @@ void CpuExperts::Impl::gu_unit(int tid, const Job& J, int a, int b) {
     const int p0 = act_o[a], m = act_n[a];
     const uint8_t* body = act_body[a];  // arena pointer or cold slot
     if (r.is_gguf) {
-        const size_t row_b = (size_t)r.gu_sb;
-        const uint8_t* wg = body + (size_t)b * RB * row_b;
-        const uint8_t* wu = body + (size_t)(D + b * RB) * row_b;
+        const size_t row_bg = (size_t)r.gu_sb;
+        const size_t row_bu = (size_t)(r.up_sb ? r.up_sb : r.gu_sb);
+        const uint8_t up_code = r.up ? r.up : r.gu;
+        const uint8_t* wg = body + (size_t)b * RB * row_bg;
+        const uint8_t* wu = body + (size_t)r.gate_bytes + (size_t)b * RB * row_bu;
         for (int g0 = 0; g0 < m; g0 += MGF) {
             const int mg = std::min(MGF, m - g0);
             const GgufActRow* xp[MGF];
             for (int i = 0; i < mg; ++i) xp[i] = tokG.p + (size_t)pair_tok[p0 + g0 + i];
             gguf_gemm_dispatch(kern, r.gu, wg, RB, xp, mg, S.tg.p);
-            gguf_gemm_dispatch(kern, r.gu, wu, RB, xp, mg, S.tu.p);
+            gguf_gemm_dispatch(kern, up_code, wu, RB, xp, mg, S.tu.p);
             for (int i = 0; i < mg; ++i) {
                 float h[RB];
                 const float* g = S.tg.p + i * RB;
@@ -2952,8 +3004,9 @@ bool CpuExperts::Impl::set_cold(const std::vector<std::vector<bool>>& cold, std:
             Rec& r = recs[idx];
             if (r.body) { err = "cold expert is also resident: layer " + std::to_string(layer) + " expert " + std::to_string(e); return false; }
             const GgufExpertLoc& loc = gguf_locs[idx];
+            const uint8_t eff_up = loc.up_code ? loc.up_code : loc.gu_code;
             const uint32_t body_b = loc.gate_bytes + loc.up_bytes + loc.down_bytes;
-            if (!is_gguf_cpu_code(loc.gu_code) || !is_gguf_cpu_code(loc.dn_code) || body_b == 0) {
+            if (!is_gguf_cpu_code(loc.gu_code) || !is_gguf_cpu_code(eff_up) || !is_gguf_cpu_code(loc.dn_code) || body_b == 0) {
                 err = "unsupported GGUF cold expert layout";
                 return false;
             }
@@ -2968,8 +3021,10 @@ bool CpuExperts::Impl::set_cold(const std::vector<std::vector<bool>>& cold, std:
             r.dn_off = loc.gate_bytes + loc.up_bytes;
             r.body_bytes = body_b;
             r.gu = loc.gu_code;
+            r.up = eff_up;
             r.dn = loc.dn_code;
             r.gu_sb = (uint32_t)gguf_cpu_row_bytes(loc.gu_code, D);
+            r.up_sb = (uint32_t)gguf_cpu_row_bytes(eff_up, D);
             r.dn_sb = (uint32_t)gguf_cpu_row_bytes(loc.dn_code, D);
             maxsz = std::max(maxsz, ((size_t)body_b + 4095u) & ~(size_t)4095u);
             ++n;
@@ -3354,6 +3409,7 @@ CpuExpertView CpuExperts::view(int layer, int e) const {
     v.body = r.body;
     v.dn_off = r.dn_off;
     v.gu_code = r.gu;
+    v.up_code = r.up ? r.up : r.gu;
     v.dn_code = r.dn;
     v.body_bytes = r.body_bytes;
     return v;

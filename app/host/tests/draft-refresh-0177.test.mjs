@@ -1,3 +1,4 @@
+// Acquisition scenarios use the separate explicit preparation operation. Ordinary Load is covered by local-launch tests.
 /**
  * 0.2.29: a Qwen4 model set up before 2026-12-07 holds Qwen's earlier draft layer. The app's Load makes it again once (Control: `strata drafting refresh`), after the engines this load replaces are stopped
  * and before the model starts, with its own progress line; whatever goes wrong leaves the earlier layer and the model loads. Control is a fake that records what the host asked it to do.
@@ -84,10 +85,10 @@ function fixture({ config = {}, needed = true, refresh = undefined, neededThrows
     names: () => calls.map(c => c[0]).filter(n => n !== 'stop'),      // (the host stops its own profile before every start)
     cleanup: () => { if (earlier === undefined) delete process.env.STRATA_INSTALL_DIR; else process.env.STRATA_INSTALL_DIR = earlier; rmSync(root, { recursive: true, force: true }); } };
 }
-// the Models screen's own Load: no downloadDrafter (the page never sends it), Auto
-const load = (f, args = {}) => f.native.operation('load', { model: 'qwen4-35b-a3b-ud-q4_k_xl', ...args });
+// A deliberate draft update can still be skipped without losing the installation.
+const load = (f, args = {}) => f.native.operation(args?.localOnly ? 'load' : 'prepare-load', { model: 'qwen4-35b-a3b-ud-q4_k_xl', ...args });
 
-test('refresh due: a plain Load updates the draft layer first (progress line with x of y GB), then starts the model with the new layer', async () => {
+test('refresh due: explicit preparation updates the draft layer first (progress line with x of y GB), then starts the model with the new layer', async () => {
   const f = fixture();
   try {
     await f.native.refresh(true);
@@ -99,6 +100,18 @@ test('refresh due: a plain Load updates the draft layer first (progress line wit
     assert.deepEqual(f.calls.find(c => c[0] === 'panel'), ['panel', SUMMARY, '0.44 of 1.72 GB'], 'the panel shows the line with the figures');
     assert.equal(readFileSync(join(f.mtp, 'dense.bin'), 'utf8'), 'NEW');
     assert.equal(job.drafterNote ?? null, null, 'nothing to apologise for');
+  } finally { await f.native.close(); f.cleanup(); }
+});
+
+test('a Chat load leaves an outdated but working local draft layer on disk until an explicit update', async () => {
+  const f = fixture();
+  try {
+    await f.native.refresh(true);
+    const before = readFileSync(join(f.mtp, 'dense.bin'), 'utf8');
+    const job = await finish(f.native, load(f, { localOnly:true }).id);
+    assert.equal(job.state, 'done', job.error);
+    assert.deepEqual(f.names().filter(n => n !== 'saveProfile'), ['start']);
+    assert.equal(readFileSync(join(f.mtp, 'dense.bin'), 'utf8'), before);
   } finally { await f.native.close(); f.cleanup(); }
 });
 
@@ -230,4 +243,114 @@ test('the .strata tiers and every other family are left to Control\'s own answer
     assert.equal(job.state, 'done', job.error);
     assert.ok(f.calls.some(c => c[0] === 'needed'), 'Control is asked, it knows the sidecar');
   } finally { await f.native.close(); f.cleanup(); }
+});
+
+test('local launch · repeat loads skip catalog, install, update and engine discovery, even when a refresh is due', async () => {
+  const f = fixture();
+  try {
+    await f.native.refresh(true);
+    const model = 'qwen4-35b-a3b-ud-q4_k_xl';
+    const expectedRevision = f.native.state().installed.models[0].readiness.revision;
+    assert.equal(expectedRevision.length, 64);
+    let list=0, engines=0;
+    const original=f.control.installedModels, engine=f.control.engine;
+    f.control.installedModels=(...args)=>{list++;return original(...args)};
+    f.control.engine=(...args)=>{engines++;return engine(...args)};
+    for(let i=0;i<3;i++){
+      const job = await finish(f.native,f.native.operation('load',{model,expectedRevision,downloadDrafter:true}).id);
+      assert.equal(job.state,'done',job.error);
+      await f.native.unload(job.result.instanceId);
+    }
+    assert.equal(list,0);
+    assert.equal(engines,0);
+    assert.deepEqual(f.names().filter(k=>k!=='saveProfile'),['start','start','start']);
+    writeFileSync(f.configPath,readFileSync(f.configPath,'utf8')+' ');
+    const changed = await finish(f.native,f.native.operation('load',{model,expectedRevision}).id);
+    assert.equal(changed.state,'error');
+    assert.match(changed.error,/changed/);
+    assert.equal(f.names().filter(k=>k==='start').length,3);
+  } finally {await f.native.close();f.cleanup();}
+});
+
+test('local launch · edits during drafter planning stop the launch before settings are persisted or the running engine stops', async()=>{
+  const f=fixture();
+  const model='qwen4-35b-a3b-ud-q4_k_xl';
+  try {
+    await f.native.refresh(true);
+    const start=await finish(f.native,f.native.operation('load',{model}).id);
+    assert.equal(start.state,'done',start.error);
+    const instance=f.native.state().instances[0];
+    const external=JSON.stringify({...JSON.parse(readFileSync(f.configPath,'utf8')),context:12345});
+    f.control.draftingPlan=async()=>{writeFileSync(f.configPath,external);return {needed:false};};
+    const job=await finish(f.native,f.native.operation('load',{model,values:{q4_mtp:'dflash2'},confirmedUnloads:[instance]}).id);
+    assert.equal(job.state,'error');
+    assert.match(job.error,/changed/);
+    assert.equal(readFileSync(f.configPath,'utf8'),external);
+    assert.equal(f.names().includes('stop'),false);
+    assert.equal(f.native.state().instances[0].id,instance.id);
+  } finally {await f.native.close();f.cleanup();}
+});
+
+test('local launch · missing MTP alone allows an explicit one-run opt out without changing the saved choice', async()=>{
+  const f=fixture({config:{drafting:'mtp'}});
+  const model='qwen4-35b-a3b-ud-q4_k_xl';
+  try{
+    const installed=f.control.installedModels;
+    f.control.installedModels=async()=>{
+      const list=await installed();
+      Object.assign(list.models[0],{component_status:'missing_or_invalid',missing:[{part:'mtp',file:'mtp-rt',status:'missing'}],issue_codes:['COMPONENT_MISSING']});
+      return list;
+    };
+    await f.native.refresh(true);
+    const {readiness}=f.native.state().installed.models[0];
+    assert.equal(readiness.missing,'drafting');
+    const args={model,expectedRevision:readiness.revision};
+    const blocked=await finish(f.native,f.native.operation('load',args).id);
+    assert.equal(blocked.state,'error');
+    const job=await finish(f.native,f.native.operation('load',{...args,onceWithout:'drafting'}).id);
+    assert.equal(job.state,'done',job.error);
+    assert.equal(JSON.parse(readFileSync(f.configPath,'utf8')).drafting,'mtp');
+    assert.equal(f.names().filter(k=>k==='start').length,1);
+  } finally {await f.native.close();f.cleanup();}
+});
+
+test('local launch · an occupied owner slot stays untouched and a successful start records lightweight milestones', async()=>{
+ const f=fixture(),model='qwen4-35b-a3b-ud-q4_k_xl';
+ try{
+  await f.native.refresh(true);
+  f.control.requireFreeSlot=async()=>{throw new Error('Already in use');};
+  const refused=await finish(f.native,f.native.operation('load',{model}).id);
+  assert.equal(refused.state,'error');
+  assert.match(refused.error,/Already in use/);
+  assert.equal(f.names().length,0);
+  f.control.requireFreeSlot=async()=>{};
+  const loaded=await finish(f.native,f.native.operation('load',{model}).id);
+  assert.equal(loaded.state,'done',loaded.error);
+  const keys=['lookupMs','filesMs','resourcesMs','plannedMs','startMs','readyMs'];
+  let prior=0;
+  for(const key of keys){
+   assert.ok(loaded.launch[key]>=prior,key);
+   prior=loaded.launch[key];
+  }
+  assert.ok(!f.names().includes('stop'));
+ }finally{await f.native.close();f.cleanup();}
+});
+
+test('local launch · repeated clicks coalesce and reopening an identical ready model needs no unload permission',async()=>{
+ const f=fixture(),model='qwen4-35b-a3b-ud-q4_k_xl';
+ try{
+  await f.native.refresh(true);
+  const load=()=>f.native.operation('load',{model,confirmedUnloads:[]});
+  const first=load();
+  assert.equal(load().id,first.id);
+  const ready=await finish(f.native,first.id);
+  const repeat=await finish(f.native,load().id);
+  assert.equal(repeat.state,'done',repeat.error);
+  assert.equal(repeat.result.instanceId,ready.result.instanceId);
+  assert.equal(f.names().filter(k=>k==='start').length,1);
+  assert.equal(f.names().includes('stop'),false);
+  const changed=await finish(f.native,f.native.operation('load',{model,confirmedUnloads:[],context:65536}).id);
+  assert.equal(changed.state,'error');
+  assert.equal(f.names().includes('stop'),false);
+ }finally{await f.native.close();f.cleanup();}
 });

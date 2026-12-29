@@ -3,6 +3,7 @@ import { tr } from '../lib/i18n';
 import type { PreviewArtifact } from '../lib/artifacts';
 import { setBrowserViewport, type BrowserViewState } from '../lib/browser-view';
 import { Dialog, Icon, IconBtn } from './ui';
+import '../styles/live-browser.css';
 
 function formatAddress(view: BrowserViewState): { icon: 'search' | 'file' | 'shield'; text: string } {
   const raw = view.displayUrl || view.url || '';
@@ -22,21 +23,27 @@ function formatAddress(view: BrowserViewState): { icon: 'search' | 'file' | 'shi
   }
 }
 
-export function LiveBrowserPanel({
-  view,
-  inline,
-  onOpenHtmlPreview,
-  onClose,
-}: {
+type Preset = 'desktop' | 'mobile';
+
+interface Props {
   view: BrowserViewState;
   inline: boolean;
   onOpenHtmlPreview: (artifact: PreviewArtifact) => void;
   onClose: () => void;
-}) {
+}
+
+export function LiveBrowserPanel(props: Props) {
+  // A chat owns its own decoded frame, controls and in-flight failure notice.
+  return <BrowserStage key={props.view.sessionId} {...props}/>;
+}
+
+function BrowserStage({ view, inline, onOpenHtmlPreview, onClose }: Props) {
   const stageRef = useRef<HTMLDivElement>(null);
   const [box, setBox] = useState({ width: 0, height: 0 });
   const [stepsOpen, setStepsOpen] = useState(false);
   const [switchingVp, setSwitchingVp] = useState(false);
+  const [failed, setFailed] = useState<Preset | null>(null);
+  const presets = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     const el = stageRef.current;
@@ -91,10 +98,6 @@ export function LiveBrowserPanel({
     duration: 520,
     arcSign: 1,
   });
-
-  useEffect(() => {
-    motionRef.current.ready = false;
-  }, [view.sessionId]);
 
   useEffect(() => {
     const el = cursorElRef.current;
@@ -158,12 +161,21 @@ export function LiveBrowserPanel({
   }, [cursorX, cursorY, view.cursor.visible, geometry.rw, geometry.rh]);
 
   const latestStep = view.steps.at(-1) ?? null;
+  const cursorLabel = view.cursor.label?.replace(/(?: ·)? @e\d+$/, '');
 
-  const switchPreset = async (preset: 'desktop' | 'mobile') => {
-    if (switchingVp || view.viewport.preset === preset) return;
+  const current = view.viewport.preset;
+  const label = (preset: Preset) => preset === 'desktop' ? tr('Desktop') : tr('Mobile');
+  const currentLabel = current === 'desktop' || current === 'mobile' ? label(current) : `${view.viewport.width} × ${view.viewport.height}`;
+  // The host may complete a viewport change even when its HTTP reply was lost.
+  useEffect(() => { setFailed(null); }, [current]);
+  const switchPreset = async (preset: Preset) => {
+    if (switchingVp || current === preset) return;
+    setFailed(null);
     setSwitchingVp(true);
     try {
       await setBrowserViewport(view.sessionId, preset);
+    } catch {
+      setFailed(preset);
     } finally {
       setSwitchingVp(false);
     }
@@ -191,27 +203,15 @@ export function LiveBrowserPanel({
           <span>{addr.text}</span>
         </div>
         <div className="vb-controls">
-          <div className="vb-vp-seg" role="group" aria-label={tr('Browser')}>
-            <button
-              type="button"
-              className="vb-vp-btn"
-              data-active={view.viewport.preset !== 'mobile' || undefined}
-              disabled={switchingVp}
-              onClick={() => void switchPreset('desktop')}
-              title={`${tr('Desktop')} (1280×800)`}
-            >
-              {tr('Desktop')}
-            </button>
-            <button
-              type="button"
-              className="vb-vp-btn"
-              data-active={view.viewport.preset === 'mobile' || undefined}
-              disabled={switchingVp}
-              onClick={() => void switchPreset('mobile')}
-              title={`${tr('Mobile')} (390×844)`}
-            >
-              {tr('Mobile')}
-            </button>
+          <div ref={presets} className="vb-vp-seg" role="group" aria-label={tr('Browser')} aria-busy={switchingVp}>
+            {(['desktop', 'mobile'] as const).map(preset => (
+              <button key={preset} type="button" className="vb-vp-btn" data-preset={preset}
+                data-active={current === preset || undefined} aria-pressed={current === preset}
+                aria-disabled={switchingVp} onClick={() => void switchPreset(preset)}
+                title={label(preset) + (preset === 'desktop' ? ' (1280×800)' : ' (390×844)')}>
+                {label(preset)}
+              </button>
+            ))}
           </div>
           {view.isLocalStage && view.stageHtml ? (
             <button type="button" className="vb-open-code" onClick={openInCodePreview} title={tr('Open in Preview')}>
@@ -223,6 +223,13 @@ export function LiveBrowserPanel({
         </div>
       </div>
 
+      {failed && failed !== current && <div className="vb-feedback">
+        <span role="status">{tr('Couldn’t switch to {0}. Still showing {1}.', [label(failed), currentLabel])}</span>
+        <button type="button" className="vb-vp-btn" onClick={() => {
+          presets.current?.querySelector<HTMLButtonElement>(`[data-preset="${failed}"]`)?.focus({ preventScroll: true });
+          void switchPreset(failed);
+        }}>{tr('Retry')}</button>
+      </div>}
       <div className="vb-stage" ref={stageRef}>
         <div
           className="vb-viewport"
@@ -270,9 +277,9 @@ export function LiveBrowserPanel({
                   strokeLinejoin="round"
                 />
               </svg>
-              {view.cursor.label ? (
+              {cursorLabel ? (
                 <span className="vb-cursor__tag" data-flip={flipTagLeft || undefined} data-flip-y={flipTagUp || undefined}>
-                  {view.cursor.label}
+                  {cursorLabel}
                 </span>
               ) : null}
             </div>
@@ -289,7 +296,7 @@ export function LiveBrowserPanel({
             onClick={() => setStepsOpen(v => !v)}
           >
             <Icon name="activity" size={13}/>
-            <span className="vb-footer__latest">{latestStep.label}</span>
+            <span className="vb-footer__latest">{tr(latestStep.label)}{latestStep.detail ? ` · ${latestStep.detail}` : null}</span>
             <span className="vb-footer__count">{view.steps.length}</span>
             <Icon name="chevron" size={13} className={stepsOpen ? 'vb-footer__chev is-open' : 'vb-footer__chev'}/>
           </button>
@@ -297,7 +304,7 @@ export function LiveBrowserPanel({
             <ol className="vb-steps" aria-label={tr('Recent steps')}>
               {view.steps.map(step => (
                 <li key={step.id} className="vb-steps__item">
-                  <span className="vb-steps__label">{step.label}</span>
+                  <span className="vb-steps__label">{tr(step.label)}</span>
                   {step.detail ? <span className="vb-steps__detail">{step.detail}</span> : null}
                 </li>
               ))}
