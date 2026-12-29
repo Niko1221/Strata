@@ -171,7 +171,7 @@ def asymmetric_pair(gpus: list[dict]) -> dict | None:
 #:   --model PACK --ctx N   [--vision VISIONPACK --vision-mode cpu|gpu]   [--dmtp5 FILE]   [--peer-device N]   [--vram-gib X] [--ram-gib Y] [--cpu-experts N]
 #: ncx plans the tiers, the KV and the experts by itself and ignores unknown flags silently, so NOTHING else is written (no --tier / --kv / --promote / --elastic / --gpus / --mtp* / --mmproj);
 #: `--prefix-cache 1` is its default and is left out.  The PR #10138 engine (ENGINE_FLAGS above) loads community GGUF / safetensors models; a pack never gets its flags.
-PACK_ENGINE_FLAGS = {"model": "--model", "ctx": "--ctx", "vision": "--vision", "vision_mode": "--vision-mode", "dmtp5": "--dmtp5", "peer_device": "--peer-device", "peer_auto": "--peer-auto",
+PACK_ENGINE_FLAGS = {"model": "--model", "ctx": "--ctx", "kv": "--kv", "vision": "--vision", "vision_mode": "--vision-mode", "dmtp5": "--dmtp5", "peer_device": "--peer-device", "peer_auto": "--peer-auto",
                      "peer_pool": "--peer-pool", "vram_gib": "--vram-gib", "vram_gib1": "--vram-gib1", "ram_gib": "--ram-gib", "cpu_experts": "--cpu-experts", "prefix_cache": "--prefix-cache",
                      "kv_resident": "--kv-resident", "kv_grow": "--kv-grow", "no_kv_grow": "--no-kv-grow"}
 #: both sets, keyed by the kind of model file the start is for
@@ -179,27 +179,34 @@ ENGINE_FLAGS_BY_KIND = {"gguf": ENGINE_FLAGS, "pack": PACK_ENGINE_FLAGS}
 
 
 def auto_kv_resident_cells(vram_gib: float | None, ctx: int, *, unified: bool = False, kv_grow: bool | None = None,
-                           backend: str = "cuda", explicit: int | None = None) -> int | None:
-    """Compute --kv-resident cells for NemoChonk ncx:
+                           backend: str = "cuda", explicit: int | None = None, kv: str | None = None) -> int | None:
+    """Compute --kv-resident cells for NemoChonk ncx using the SAME single source of truth as ncx_kv_stream.hpp:
     - Explicit value always wins (0 = off, >0 = resident cells).
     - Never overrides explicit --kv-grow or UMA/Metal.
-    - Auto-wires on tight discrete VRAM at 128K+ context (16384 on <=12.5 GiB, 32768 on <=16.5 GiB at >=128K
-      or <=24.5 GiB at >=256K). Returns None when full VRAM KV / elastic KV is preferred."""
+    - Engages OOTB only when full DSA KV (8 layers: K + V + 256 B BF16 indexer key) would consume >= 18% of
+      discrete VRAM (or >= 1.25 GiB on <= 8.5 GiB cards) at >= 128K context, choosing 8192 cells on <= 12.5 GiB
+      and 16384 cells above. Keeps 12-24 GB cards at 128K and 16-24 GB cards at 256K on full-VRAM / elastic VMM KV
+      (#12307, #12280, #12313)."""
     if explicit is not None:
         return max(0, int(explicit))
     if unified or kv_grow is True or str(backend or "").strip().lower() == "metal" or vram_gib is None:
         return None
     v = float(vram_gib)
     c = int(ctx or F.DEFAULT_CONTEXT)
-    if c < 131072:
+    if c < 131072 or v <= 0.0:
         return None
-    if v <= 12.5:
-        return min(c, 16384)
-    if v <= 16.5:
-        return min(c, 32768)
-    if c >= 262144 and v <= 24.5:
-        return min(c, 32768)
-    return None
+    kv_l = str(kv or "bf16").strip().lower()
+    row_tot = 4352 if kv_l in ("q4_0", "q4", "int4") else (
+        6144 if kv_l in ("fp8", "e4m3") else (
+            6400 if kv_l in ("q8_0", "q8", "int8") else 10240
+        )
+    )
+    full_kv_gib = (c * row_tot) / float(1 << 30)
+    vram_tight = (full_kv_gib >= 0.18 * v) or (v <= 8.5 and full_kv_gib >= 1.25)
+    if not vram_tight:
+        return None
+    cells = 8192 if v <= 12.5 else 16384
+    return min(c, cells) if cells < c else None
 
 
 def engine_flags(model_path=None, kind: str | None = None) -> dict:
@@ -209,10 +216,13 @@ def engine_flags(model_path=None, kind: str | None = None) -> dict:
 
 
 def pack_args(ctx: int, *, vision_path=None, vision_device: str | None = None, dmtp5_path=None, peer_device=None, peer_pool: bool = False, vram_gib=None, vram_gib1=None, ram_gib=None, cpu_experts=None,
-              kv_resident: int | None = None, kv_grow: bool | None = None) -> list[str]:
+              kv_resident: int | None = None, kv_grow: bool | None = None, kv: str | None = None) -> list[str]:
     """The arguments of a pack start (PACK_ENGINE_FLAGS), in this order; each optional one only when it is given."""
     f = PACK_ENGINE_FLAGS
     a = [f["ctx"], str(int(ctx))]
+    kv_norm = {"int8": "q8_0", "q8": "q8_0", "q8_0": "q8_0", "int4": "q4_0", "q4": "q4_0", "q4_0": "q4_0", "fp8": "fp8", "e4m3": "fp8"}.get(str(kv or "").strip().lower())
+    if kv_norm:
+        a += [f["kv"], kv_norm]
     if vision_path:
         a += [f["vision"], str(vision_path)]
         if vision_device in ("cpu", "gpu"):

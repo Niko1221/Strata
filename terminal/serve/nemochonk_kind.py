@@ -473,7 +473,8 @@ def memory_args(args: list[str], cfg: dict, mine: list[str], *, environ=None, ex
                 from strata_control import nemochonk_fit
                 auto_kr = nemochonk_fit.auto_kv_resident_cells(lead_gib, ctx_val, unified=False,
                                                                kv_grow=True if "--kv-grow" in args else None,
-                                                               backend=str(cfg.get("backend") or "cuda").lower())
+                                                               backend=str(cfg.get("backend") or "cuda").lower(),
+                                                               kv=_flag_value(args, "--kv"))
                 if auto_kr is not None and auto_kr > 0:
                     args = [*args, "--kv-resident", str(auto_kr)]
     return args

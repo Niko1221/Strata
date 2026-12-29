@@ -430,8 +430,15 @@ def apply_nemochonk_choices(cfg: dict, args: list, s: S.LaunchSettings) -> dict:
     model_arg = args[args.index("--model") + 1] if "--model" in args[:-1] else ""
     if str(model_arg).lower().endswith(".strata") or NF.is_gsqrco_path(model_arg):             # one of our packs or GSQ-RCO GGUFs: ncx's flags (nemochonk_fit.PACK_ENGINE_FLAGS); an earlier build's PR-engine flags go
         pf = NFIT.PACK_ENGINE_FLAGS
-        for gone in ("--mtp", "--mtp-depth", "--mtp-dir", "--mtp-gguf", "--mmproj", "--elastic", "--kv", "--gpus", "--gpu-ids", "--promote", "--cpu-threads"):
+        for gone in ("--mtp", "--mtp-depth", "--mtp-dir", "--mtp-gguf", "--mmproj", "--elastic", "--gpus", "--gpu-ids", "--promote", "--cpu-threads"):
             drop(gone)
+        if s.kv:
+            kv_raw = str(s.kv).strip().lower()
+            kv_norm = {"int8": "q8_0", "q8": "q8_0", "q8_0": "q8_0", "int4": "q4_0", "q4": "q4_0", "q4_0": "q4_0", "fp8": "fp8", "e4m3": "fp8"}.get(kv_raw)
+            if kv_norm:
+                put(pf["kv"], kv_norm)
+            elif kv_raw == "bf16":
+                drop(pf["kv"])
         if s.context:
             put(pf["ctx"], str(max(NFIT.MIN_CONTEXT, min(int(s.context), NF.MAX_CONTEXT))))
         if getattr(s, "kv_resident", None) is not None:

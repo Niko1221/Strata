@@ -500,6 +500,29 @@ class LaunchPlan(unittest.TestCase):
         self.assertEqual(hip_24["mode"], "peer_pool")
         self.assertEqual(len(hip_24["cards"]), 2)
 
+    def test_auto_kv_resident_unified_18pct_rule(self):
+        """#12307/#12280/#12313: serve and ncx_kv_stream.hpp share ONE 18% rule (8192 on <=12.5G, 16384 above)."""
+        # RTX 3090 24 GB @ 128K & 256K: OFF (recovers ~120 tok/s); @ 512K & 1M: 16384
+        self.assertIsNone(N.auto_kv_resident_cells(24.0, 131072))
+        self.assertIsNone(N.auto_kv_resident_cells(24.0, 262144))
+        self.assertEqual(N.auto_kv_resident_cells(24.0, 524288), 16384)
+        self.assertEqual(N.auto_kv_resident_cells(24.0, 1048576), 16384)
+        # RTX 5060 Ti 16 GB @ 128K & 256K: OFF (keeps elastic VMM + expert slots); @ 512K: 16384
+        self.assertIsNone(N.auto_kv_resident_cells(16.0, 131072))
+        self.assertIsNone(N.auto_kv_resident_cells(16.0, 262144))
+        self.assertEqual(N.auto_kv_resident_cells(16.0, 524288), 16384)
+        # 12 GB @ 128K: OFF; @ 256K: 8192; 8 GB @ 128K: 8192; 32 GB @ 512K: OFF, @ 1M: 16384
+        self.assertIsNone(N.auto_kv_resident_cells(12.0, 131072))
+        self.assertEqual(N.auto_kv_resident_cells(12.0, 262144), 8192)
+        self.assertEqual(N.auto_kv_resident_cells(8.0, 131072), 8192)
+        self.assertIsNone(N.auto_kv_resident_cells(32.0, 524288))
+        self.assertEqual(N.auto_kv_resident_cells(32.0, 1048576), 16384)
+        # Quantized KV (int8/q8_0) shrinks KV bytes so 12 GB @ 256K fits in VRAM without streaming
+        self.assertIsNone(N.auto_kv_resident_cells(12.0, 262144, kv="int8"))
+        # Explicit --kv-resident and --kv-grow still win
+        self.assertEqual(N.auto_kv_resident_cells(24.0, 524288, explicit=0), 0)
+        self.assertIsNone(N.auto_kv_resident_cells(16.0, 524288, kv_grow=True))
+
     def test_hip_peer_pool_ultra_two_20_gib_cards(self):
         # Ultra's 42.2 GiB expert pack fits no single 20 GiB card, but peer-pool holds a shard on the second card + pinned RAM.
         two_20 = [card(3, 20), card(1, 20)]

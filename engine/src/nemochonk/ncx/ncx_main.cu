@@ -464,8 +464,10 @@ private:
 static bool parse_kv_type_str(const char* v, NcKvType& out) {
     if (!v || !*v) return false;
     if (std::strcmp(v, "bf16") == 0 || std::strcmp(v, "BF16") == 0) { out = NcKvType::BF16; return true; }
-    if (std::strcmp(v, "q8") == 0 || std::strcmp(v, "q8_0") == 0 || std::strcmp(v, "Q8_0") == 0) { out = NcKvType::Q8_0; return true; }
-    if (std::strcmp(v, "q4") == 0 || std::strcmp(v, "q4_0") == 0 || std::strcmp(v, "Q4_0") == 0) { out = NcKvType::Q4_0; return true; }
+    if (std::strcmp(v, "q8") == 0 || std::strcmp(v, "q8_0") == 0 || std::strcmp(v, "Q8_0") == 0 ||
+        std::strcmp(v, "int8") == 0 || std::strcmp(v, "INT8") == 0) { out = NcKvType::Q8_0; return true; }
+    if (std::strcmp(v, "q4") == 0 || std::strcmp(v, "q4_0") == 0 || std::strcmp(v, "Q4_0") == 0 ||
+        std::strcmp(v, "int4") == 0 || std::strcmp(v, "INT4") == 0) { out = NcKvType::Q4_0; return true; }
     if (std::strcmp(v, "fp8") == 0 || std::strcmp(v, "FP8") == 0 || std::strcmp(v, "e4m3") == 0) { out = NcKvType::FP8; return true; }
     return false;
 }

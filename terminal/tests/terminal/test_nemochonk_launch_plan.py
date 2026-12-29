@@ -64,12 +64,17 @@ class Which(unittest.TestCase):
 
 
 class ApplyChoices(unittest.TestCase):
-    def test_a_pack_takes_the_context_and_no_pr_engine_flag(self):
+    def test_a_pack_takes_the_context_kv_and_no_pr_engine_flag(self):
         out = R.apply_choices(BASE, S.LaunchSettings(family="nemochonk", context=262144, kv="q8_0"))
         a = out["args"]
         self.assertEqual(value(a, "--ctx"), "262144")
-        for bad in ("--kv", "--elastic", "--promote", "--gpus", "--mtp", "--mmproj"):
-            self.assertNotIn(bad, a)                                       # ncx plans the KV and the tiers itself
+        self.assertEqual(value(a, "--kv"), "q8_0")                         # #12280: ncx parses --kv bf16|q8_0|fp8|q4_0
+        for bad in ("--elastic", "--promote", "--gpus", "--mtp", "--mmproj"):
+            self.assertNotIn(bad, a)
+        out_i8 = R.apply_choices(BASE, S.LaunchSettings(family="nemochonk", context=262144, kv="int8"))
+        self.assertEqual(value(out_i8["args"], "--kv"), "q8_0")            # #12280: int8 alias maps cleanly to q8_0
+        out_bf = R.apply_choices(out_i8, S.LaunchSettings(family="nemochonk", context=262144, kv="bf16"))
+        self.assertNotIn("--kv", out_bf["args"])                           # bf16 is ncx's default
         self.assertEqual(BASE["args"][BASE["args"].index("--ctx") + 1], "131072")      # the input is not touched
 
     def test_a_pack_config_of_an_earlier_build_loses_the_pr_engine_flags(self):
@@ -94,7 +99,8 @@ class ApplyChoices(unittest.TestCase):
     def test_a_flag_the_engine_does_not_parse_is_never_written(self):
         out = R.apply_choices(BASE, S.LaunchSettings(family="nemochonk", context=65536, kv="q4_0", tier="C", parallel=4, mtp="on"))
         a = out["args"]
-        for bad in ("--tier", "--max-running", "--kv-host", "--ep", "--max-context", "--tokenizer", "--script-filter", "--kv", "--mtp"):
+        self.assertEqual(value(a, "--kv"), "q4_0")
+        for bad in ("--tier", "--max-running", "--kv-host", "--ep", "--max-context", "--tokenizer", "--script-filter", "--mtp"):
             self.assertNotIn(bad, a)
         self.assertEqual(out["nemochonk_tier"], "nvme")                  # asked for: kept as a key, the engine has no flag for it yet
 
