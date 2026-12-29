@@ -34,6 +34,14 @@ def stage(stage_dir: Path, archs: list[str], version: int | None, tables: Path, 
     meta["hipblaslt_version"] = version
     info.write_text(json.dumps(meta, indent=1) + "\n", encoding="utf-8")
     copied = ht.stage_tables(stage_dir, archs, version, tables)
+    # L8: stage matching <arch>-rocblas-*.txt tables alongside hipBLASLt tables for zero-env auto-discovery in tuning/.
+    if tables.is_dir():
+        import shutil
+        tuning_dir = stage_dir / ht.TABLE_DIR
+        tuning_dir.mkdir(parents=True, exist_ok=True)
+        for arch in archs:
+            for src_tbl in sorted(tables.glob(f"{arch}-rocblas-*.txt")):
+                shutil.copy2(src_tbl, tuning_dir / src_tbl.name)
     left = ht.missing_report(archs, version, tables)
     for arch, have in left.items():
         print(f"no hipBLASLt table for {arch} with hipBLASLt {version} (the repo has: {', '.join(map(str, have)) or 'none'}): plain hipBLAS there")

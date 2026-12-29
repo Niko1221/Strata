@@ -915,8 +915,19 @@ struct RocBlasState {
 };
 
 std::unique_ptr<RocBlasState> create_rocblas_state(void* stream) {
+    std::string path_own;
     const char* path = std::getenv("STRATA_ROCBLAS_TUNING");
+#if defined(STRATA_Q4_LITE)
+    if (path && (std::strcmp(path, "0") == 0 || std::strcmp(path, "off") == 0)) return nullptr;
+    if (!path || !*path) {
+        // L8 (q4_lite): auto-discover packaged rocBLAS tuning tables in <engine_dir>/tuning/ with zero env vars.
+        path_own = own_tuning_dir();
+        if (path_own.empty()) return nullptr;
+        path = path_own.c_str();
+    }
+#else
     if (!path || !*path) return nullptr;
+#endif
     auto state = std::make_unique<RocBlasState>();
     if (rocblas_create_handle(&state->handle) != rocblas_status_success) {
         std::fprintf(stderr, "prefill gemm: rocBLAS handle creation failed; its default kernels run\n");
@@ -2754,8 +2765,10 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
             w16_budget_ = 6ll << 30;
             w16_reserve_ = 4ll << 30;
         }
+#if !defined(STRATA_Q4_LITE)
     } else if (w16_budget_ < 0) {
         w16_budget_ = 0;
+#endif
     }
 #endif
     // The FP16 weight kept on the device after its first dequant.  NOT bit-exact against the uncached sliced form on every
@@ -2836,9 +2849,19 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         for (const W16Entry& e : w16_)
             if (e.p == W_blocks && e.type == ggml_type && e.n == N && e.k == K && e.is_bf16 == want_bf16) { cw = e.d; break; }
         if (cw == nullptr && w16_used_ + bytes <= w16_budget_) {
-            const int64_t eff_w16_reserve = std::max<int64_t>(w16_reserve_, (int64_t) vram_reserve_bytes());
             size_t fb = 0, tb = 0;
-            if (cudaMemGetInfo(&fb, &tb) == cudaSuccess && fb > (size_t) bytes + (size_t) eff_w16_reserve &&
+            const bool got_mem = (cudaMemGetInfo(&fb, &tb) == cudaSuccess);
+#if defined(STRATA_Q4_LITE) && defined(__HIPCC__)
+            // 16 GB AMD cards: cap the built-in w16 floor at 1 GiB so --vram-reserve-mib governs headroom
+            // instead of a 3-4 GiB R9700 reserve starving the FP16 dense cache (#12248/#12285).
+            const int64_t base_w16_res = (got_mem && tb > 0 && tb <= (size_t(18) << 30))
+                                             ? std::min<int64_t>(w16_reserve_, 1ll << 30)
+                                             : w16_reserve_;
+            const int64_t eff_w16_reserve = std::max<int64_t>(base_w16_res, (int64_t) vram_reserve_bytes());
+#else
+            const int64_t eff_w16_reserve = std::max<int64_t>(w16_reserve_, (int64_t) vram_reserve_bytes());
+#endif
+            if (got_mem && fb > (size_t) bytes + (size_t) eff_w16_reserve &&
                 cudaMalloc((void**) &cw, (size_t) bytes) == cudaSuccess) {
                 strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, cw, stream_);
 #if defined(__HIPCC__)
@@ -3035,9 +3058,17 @@ bool Gemm::native_bf16_out(const uint16_t* X_bf16, int ggml_type, const void* W_
     if (cw == nullptr && w16_budget_ != 0) {
         const int64_t bytes = N * K * 2;
         if (w16_budget_ < 0 || w16_used_ + bytes <= w16_budget_) {
-            const int64_t eff_w16_reserve = std::max<int64_t>(w16_reserve_, (int64_t) vram_reserve_bytes());
             size_t fb = 0, tb = 0;
-            if (cudaMemGetInfo(&fb, &tb) == cudaSuccess && fb > (size_t) bytes + (size_t) eff_w16_reserve &&
+            const bool got_mem = (cudaMemGetInfo(&fb, &tb) == cudaSuccess);
+#if defined(STRATA_Q4_LITE) && defined(__HIPCC__)
+            const int64_t base_w16_res = (got_mem && tb > 0 && tb <= (size_t(18) << 30))
+                                             ? std::min<int64_t>(w16_reserve_, 1ll << 30)
+                                             : w16_reserve_;
+            const int64_t eff_w16_reserve = std::max<int64_t>(base_w16_res, (int64_t) vram_reserve_bytes());
+#else
+            const int64_t eff_w16_reserve = std::max<int64_t>(w16_reserve_, (int64_t) vram_reserve_bytes());
+#endif
+            if (got_mem && fb > (size_t) bytes + (size_t) eff_w16_reserve &&
                 cudaMalloc((void**) &cw, (size_t) bytes) == cudaSuccess) {
                 strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, cw, stream_);
                 const int64_t ne = N * K;

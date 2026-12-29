@@ -4170,7 +4170,8 @@ static double ple_direct_rows_per_s(strata::kernels::PleTable& t) {
 //   decode 2 to 3.6% and two expert slots, four normal ones did not even fix the starts.
 //   STRATA_HIP_QUEUE_PRIME unset: gfx1200 / gfx1201 on Linux only, "nn" (not when GPU_MAX_HW_QUEUES is 1 or 2, #3480); "0": off; any other string is a spec
 //   ('n' = a stream at the default priority, 'h' = at the highest) for experiments on other cards.
-static void prime_hw_queues() {
+static void prime_hw_queues(int argc, char** argv) {
+    (void) argc; (void) argv;
     const char* env = ::strata::program::RuntimeConfig::value("STRATA_HIP_QUEUE_PRIME");
     if (env != nullptr && std::strcmp(env, "0") == 0) return;
     const char* pv = ::strata::program::RuntimeConfig::value("STRATA_PRIMARY_DEVICE");
@@ -4182,6 +4183,24 @@ static void prime_hw_queues() {
 #if defined(_WIN32)
         return;
 #else
+#if defined(STRATA_Q4_LITE)
+        // F29 (#12038): on Linux gfx12 multi-GPU (--layer-split / >1 visible card) or concurrent multi-chat
+        // (--batch > 1 / --parallel > 1), pre-primed MES queues race with concurrent copy_i32 prefills (IMA).
+        bool multi_or_batch = (n_dev > 1);
+        for (int i = 1; !multi_or_batch && i < argc; ++i) {
+            if (std::strcmp(argv[i], "--layer-split") == 0) {
+                multi_or_batch = true;
+            } else if ((std::strcmp(argv[i], "--batch") == 0 || std::strcmp(argv[i], "--parallel") == 0) &&
+                       i + 1 < argc && std::atoi(argv[i + 1]) > 1) {
+                multi_or_batch = true;
+            }
+        }
+        if (multi_or_batch) {
+            std::fprintf(stderr, "strata generate: GPU queues not primed on multi-GPU or concurrent batch run (#12038; "
+                                 "STRATA_HIP_QUEUE_PRIME=nn forces priming)\n");
+            return;
+        }
+#endif
         cudaDeviceProp prop{};
         if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess || !strata::kernels::gfx_arch_is_gfx12(prop.gcnArchName)) {
             (void) cudaGetLastError();
@@ -4724,7 +4743,7 @@ int main(int argc, char** argv) {
 #endif
         }
     }
-    prime_hw_queues();
+    prime_hw_queues(argc, argv);
 #endif
     Options o;
     bool have_tokens = false;
