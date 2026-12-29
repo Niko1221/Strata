@@ -15,6 +15,7 @@
 #include "glimmer_hip_prompt_attn_rdna2.cuh"
 #include "glimmer_hip_quant.cuh"
 #include "glimmer_hip_wmma.cuh"
+#include "glimmer_rdna2_i8.cuh"
 #include "nc_elastic_hip.hpp"
 
 #include "../glimmer_cpu_ffn.hpp"
@@ -368,6 +369,7 @@ struct DeviceWorkspace {
     bool is_uma = false;
     bool has_wmma = false;
     GlimmerArchClass arch_class = GlimmerArchClass::Unknown;
+    bool rdna2_prefill = false;
     cudaStream_t stream = nullptr;
     CudaEventGuard ev_emb_h2d;
     CudaEventGuard ev_tok_h2d;
@@ -396,7 +398,7 @@ struct DeviceWorkspace {
     float* logits = nullptr;    // [max_logit_rows, V]
     int32_t* argmax_ids = nullptr; // [max_logit_rows]
     kernels::DraftCand* topk_part = nullptr; // 2-stage argmax & topk16 scratch
-    uint8_t* topk_part_cnt = nullptr;        // [15 * 16] valid candidate counts per topk16 split
+    uint8_t* topk_part_cnt = nullptr;        // [rows * splits] valid candidate counts
     int* d_pos = nullptr;       // [1] device position for CUDA Graph capture
 
     void* q8_1 = nullptr;       // shared activation scratch: Q8_1 / FP16 / BF16 / FP8
@@ -698,6 +700,9 @@ struct GlimmerEngine::Impl {
     bool use_suffix = true;
     bool use_ze_spec = false;
     int draft_offer_k = 15;
+    // Fixed before graph capture. Zero keeps the full 15-row selector.
+    int short_host_rows = 0;
+    bool fast_draft_taps = false;
     int tc16_bm_mode = 0;
     bool prof_ops = false;
     bool prof_rounds = false;
@@ -1033,7 +1038,17 @@ struct GlimmerEngine::Impl {
         if (will_use_nvfp4_lt(w, mat, T, is_batched_decode)) return false;
         if (will_use_mxfp8_lt(w, mat, T, is_batched_decode)) return false;
         if (will_use_fp4_tc(w, mat, T)) return false;
-        return (T <= 16) || (T <= 64 && (is_batched_decode || allow_tc16(w)));
+        return (T <= 16) || use_wide_dp4a(w, T) || (T <= 64 && (is_batched_decode || allow_tc16(w)));
+    }
+
+    // Wide DP4A covers verify and short tails. T>64 stays on the tiled INT8 prefill kernel.
+    static bool use_wide_dp4a(const DeviceWorkspace& w, int T) noexcept {
+        return w.rdna2_prefill && T <= 64;
+    }
+
+    static bool tiled_i8(const DeviceWorkspace& w, const GpuMatrix& m, int T, bool batched) {
+        return w.rdna2_prefill && !batched && T > 64 &&
+               rdna2::prompt::supported(m.qtype, m.n_in, m.n_out);
     }
 
     void wait_h_emb() {
@@ -1574,6 +1589,29 @@ struct GlimmerEngine::Impl {
             const bool is_uma_w = (prop.integrated != 0) || hip_compat::gcn_is_rdna35(prop.gcnArchName);
             w.arch_class = classify_hip_arch(prop.gcnArchName, is_uma_w);
             w.is_uma = (prop.integrated != 0);
+            const char* fast = std::getenv("GLIMMER_RDNA2_PREFILL");
+            w.rdna2_prefill = fast && std::strcmp(fast, "1") == 0 && prop.warpSize == 32 &&
+                              std::strncmp(prop.gcnArchName, "gfx1030", 7) == 0 &&
+                              (prop.gcnArchName[7] == 0 || prop.gcnArchName[7] == ':');
+            // Keep the entire gfx1030 path opt-in, including verification.
+            if (w.rdna2_prefill && model.df_cfg.enabled && model.num_gpus == 1 && parallel_slots == 1 &&
+                model.selector_on_host && (draft_offer_k == 4 || draft_offer_k == 8)) {
+                short_host_rows = draft_offer_k;
+            }
+            if (const char* taps = std::getenv("GLIMMER_FAST_TAPS");
+                w.rdna2_prefill && taps && std::strcmp(taps, "1") == 0 && model.num_gpus == 1 &&
+                model.df_cfg.enabled && model.df_fc.qtype == 12 && model.df_fc.n_in % 256 == 0 &&
+                model.df_fc.n_out % 64 == 0) {
+                fast_draft_taps = true;
+                std::fprintf(stderr, "[glimmer] gfx1030: tiled Q4_K DFlash prefill\n");
+            }
+            if (w.rdna2_prefill) {
+                std::fprintf(stderr, "[glimmer] GLIMMER_RDNA2_PREFILL: device %d (%s) uses tiled INT8 prompt projections\n", d, prop.gcnArchName);
+                std::fprintf(stderr, "[glimmer] gfx1030: wide DP4A for T<=64 on device %d\n", d);
+            }
+            if (short_host_rows) {
+                std::fprintf(stderr, "[glimmer] gfx1030: short host draft rows=%d\n", short_host_rows);
+            }
 
             GLIMMER_CUDA_CHECK(cudaStreamCreateWithFlags(&w.stream, cudaStreamNonBlocking));
             w.ev_emb_h2d.create(d, cudaEventDisableTiming);
@@ -1674,7 +1712,7 @@ struct GlimmerEngine::Impl {
             if (is_tail || is_draft) {
                 w.logits = w.alloc<float>(static_cast<size_t>(max_logit_rows) * static_cast<size_t>(cfg.vocab_size));
                 const size_t topk_elems = std::max<size_t>(
-                    15u * 16u * 16u,
+                    short_host_rows ? size_t(short_host_rows) * 32u * 16u : 15u * 16u * 16u,
                     static_cast<size_t>(max_arg_rows) * 32u);
                 w.topk_part = w.alloc<kernels::DraftCand>(topk_elems);
             }
@@ -1688,7 +1726,7 @@ struct GlimmerEngine::Impl {
                 }
             }
             if (is_draft) {
-                w.topk_part_cnt = w.alloc<uint8_t>(15u * 16u);
+                w.topk_part_cnt = w.alloc<uint8_t>(short_host_rows ? size_t(short_host_rows) * 32u : 15u * 16u);
                 const auto& dc = model.df_cfg;
                 w.taps     = w.alloc<float>(static_cast<size_t>(kMaxChunk) * 5u * static_cast<size_t>(H));
                 w.df_ctx   = w.branch; // aliases Arena B
@@ -2337,7 +2375,7 @@ struct GlimmerEngine::Impl {
                 w.q8_1_valid = true;
                 w.x_f16_fmt = ActBufFormat::Invalid;
             }
-            if (!glimmer_gemv_q8_1(qt, mat.d_ptr, w.q8_1, y_f32, K, N, T, w.stream)) {
+            if (!glimmer_gemv_q8_1(qt, mat.d_ptr, w.q8_1, y_f32, K, N, T, w.stream, w.rdna2_prefill)) {
                 throw std::runtime_error("glimmer_gemv_q8_1 failed for qtype=" + std::to_string(qt) +
                                          " K=" + std::to_string(K) + " N=" + std::to_string(N) + " T=" + std::to_string(T));
             }
@@ -2347,7 +2385,7 @@ struct GlimmerEngine::Impl {
 
         // 3. Quantized verify (T = 4..16), Wide-32/64 suffix, and batched decode (T = 4..64):
         //    Native AMD Wave32 INT8 WMMA (gfx12 RDNA4 & gfx11 RDNA3/3.5; Wave32 DP4A fallback on RDNA2).
-        if (T <= 16 || (T <= 64 && (is_batched_decode || allow_tc16(w)))) {
+        if (T <= 16 || use_wide_dp4a(w, T) || (T <= 64 && (is_batched_decode || allow_tc16(w)))) {
             if (!w.q8_1_valid) {
                 glimmer_quantize_q8_1(x_f32, w.q8_1, K, T, w.stream);
                 w.q8_1_valid = true;
@@ -2359,11 +2397,22 @@ struct GlimmerEngine::Impl {
                 maybe_apply_nvfp4_scale(w, mat, y_f32, T);
                 return;
             }
-            if (!glimmer_gemv_q8_1(qt, mat.d_ptr, w.q8_1, y_f32, K, N, T, w.stream)) {
+            if (!glimmer_gemv_q8_1(qt, mat.d_ptr, w.q8_1, y_f32, K, N, T, w.stream, w.rdna2_prefill)) {
                 throw std::runtime_error("glimmer_gemv_q8_1 fallback failed for qtype=" + std::to_string(qt) +
                                          " K=" + std::to_string(K) + " N=" + std::to_string(N) + " T=" + std::to_string(T));
             }
             maybe_apply_nvfp4_scale(w, mat, y_f32, T);
+            return;
+        }
+
+        if (tiled_i8(w, mat, T, is_batched_decode)) {
+            if (!w.q8_1_valid) {
+                glimmer_quantize_q8_1(x_f32, w.q8_1, K, T, w.stream);
+                w.q8_1_valid = true;
+                w.x_f16_fmt = ActBufFormat::Invalid;
+            }
+            rdna2::prompt::launch(qt, mat.d_ptr, w.q8_1, y_f32, K, N, T, w.stream);
+            GLIMMER_CUDA_CHECK(cudaGetLastError());
             return;
         }
 
@@ -2487,7 +2536,7 @@ struct GlimmerEngine::Impl {
                 const bool time_dn = prof_ops_active && ev_op0 && w.dev == 0 && T == prof_op_t_filter;
                 if (time_dn) cudaEventRecord(ev_op0.get(), w.stream);
                 if (!glimmer_gemv_q8_1(lw.wffn_down.qtype, lw.wffn_down.d_ptr,
-                                       w.ffn_q8_1, w.branch, ff_dim, H, T, w.stream)) {
+                                       w.ffn_q8_1, w.branch, ff_dim, H, T, w.stream, w.rdna2_prefill)) {
                     throw std::runtime_error("glimmer_gemv_q8_1 down failed on layer " + std::to_string(l));
                 }
                 if (time_dn) {
@@ -2524,7 +2573,8 @@ struct GlimmerEngine::Impl {
              std::atoi(std::getenv("GLIMMER_FUSE_Q8_EPI")) != 0);
         const bool can_fuse_dn = fuse_q8_epi_ffn &&
                                  ((ff_dim & 31) == 0) &&
-                                 will_use_q8_1_proj(w, lw.wffn_down, T, is_batched_decode);
+                                 (will_use_q8_1_proj(w, lw.wffn_down, T, is_batched_decode) ||
+                                  tiled_i8(w, lw.wffn_down, T, is_batched_decode));
         bool reuse_dn = false;
         project(w, lw.wffn_gate, w.x_norm, w.ffn_g, T, reuse_ffn_q8, is_batched_decode);
         project(w, lw.wffn_up, w.x_norm, w.ffn_u, T, true, is_batched_decode);
@@ -2801,6 +2851,25 @@ struct GlimmerEngine::Impl {
                 return;
         }
 
+        // Wave32 can keep the four query fragments per lane in registers. Preserve
+        // the existing K/V staging, causal and sliding-window masks and FP32 softmax.
+        if (w.rdna2_prefill && T > 64 && gqa16_std) {
+            const dim3 grid((T + 3) / 4, 2 * cfg.n_kv);
+            if (lkv == KvMode::Fp16) {
+                kernels::k_gqa_flash_prefill<true><<<grid, 256, 0, w.stream>>>(
+                    w.q, w.cache_k[l], w.cache_v[l], w.attn_out, w.d_pos, T,
+                    cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, attn_scale);
+                return;
+            }
+            if (lkv == KvMode::NvFp4) {
+                kernels::k_gqa_flash_prefill_qad<true, true><<<grid, 256, 0, w.stream>>>(
+                    w.q, reinterpret_cast<const uint8_t*>(w.cache_k8[l]),
+                    reinterpret_cast<const uint8_t*>(w.cache_v8[l]), w.attn_out, w.d_pos, T,
+                    cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, attn_scale);
+                return;
+            }
+        }
+
         switch (lkv) {
             case KvMode::Q8_0: {
                 if (enable_kv_flash_fp32 && T > 16 && gqa16_std) {
@@ -2932,7 +3001,7 @@ struct GlimmerEngine::Impl {
             case KvMode::Fp16:
             default: {
                 if (T > 16 && gqa16_std) {
-                    kernels::k_gqa_flash_prefill<<<dim3(static_cast<unsigned>((T + 3) / 4), static_cast<unsigned>(2 * cfg.n_kv)), 256, 0, w.stream>>>(
+                    kernels::k_gqa_flash_prefill<><<<dim3(static_cast<unsigned>((T + 3) / 4), static_cast<unsigned>(2 * cfg.n_kv)), 256, 0, w.stream>>>(
                         w.q, w.cache_k[l], w.cache_v[l], w.attn_out,
                         w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, attn_scale);
                 } else if (do_split) {
@@ -3631,12 +3700,20 @@ struct GlimmerEngine::Impl {
 
     // ---- DFlash-2 Tap Ingest & Proposal (with Fused Conv+Norm+Q8_1, Epilogue TopK16, & Host Selector) ----
 
-    void ingest_draft_taps_body(int T) {
+    void ingest_draft_taps_body(int T, int skip) {
         const auto& dc = model.df_cfg;
         auto& w = ws[model.draft_device];
         const int dcap = draft_kv_ring_cap;
 
-        project(w, model.df_fc, w.taps, w.df_ctx, T, false);
+        const auto& fc = model.df_fc;
+        const float* taps = w.taps + static_cast<size_t>(skip) * fc.n_in;
+        if (fast_draft_taps && T > 64) {
+            glimmer_quantize_q8_1(taps, w.q8_1, fc.n_in, T, w.stream);
+            rdna2::prompt::launch(12, fc.d_ptr, w.q8_1, w.df_ctx, fc.n_in, fc.n_out, T, w.stream);
+            GLIMMER_CUDA_CHECK(cudaGetLastError());
+        } else {
+            project(w, fc, taps, w.df_ctx, T, false);
+        }
         kernels::launch_rmsnorm(
             w.df_ctx, model.df_hidden_norm.d_ptr, w.df_ctx, T, dc.n_embd, dc.rms_eps, w.stream);
 
@@ -3652,13 +3729,13 @@ struct GlimmerEngine::Impl {
         }
     }
 
-    void ingest_draft_taps(int T, int df_pos0) {
+    void ingest_draft_taps(int T, int df_pos0, int skip = 0) {
         if (!model.df_cfg.enabled || T <= 0) return;
         auto& w = ws[model.draft_device];
         GLIMMER_CUDA_CHECK(cudaSetDevice(model.draft_device));
         kernels::k_set_int<<<1, 1, 0, w.stream>>>(w.d_pos, df_pos0);
         note_draft_kv_write(df_pos0, T);
-        ingest_draft_taps_body(T);
+        ingest_draft_taps_body(T, skip);
     }
 
     void target_verify16_body_gpu() {
@@ -3805,15 +3882,16 @@ struct GlimmerEngine::Impl {
             }
         }
 
-        // Score 15 rows against target LM head: fast 4-bit INT8 TC bit-plane Top-16 when available,
-        // else full LM head projection + fused logit epilogue topk16.
+        // Attention, taps and KV still use all 16 rows. Only the final
+        // projections and the left-to-right selector can drop the unused tail.
+        const int rows = short_host_rows ? short_host_rows : 15;
         const bool reuse_lm_q8 = !is_float_qtype(model.output_weight_draft.qtype) &&
                                  !model.output_weight_draft.nvfp4_prepacked && ((H & 31) == 0);
-        project(w, model.output_weight_draft, w.df_norm, w.logits, 15, reuse_lm_q8);
+        project(w, model.output_weight_draft, w.df_norm, w.logits, rows, reuse_lm_q8);
         kernels::launch_logits_epilogue_topk16(
             w.logits, w.topk_part, w.topk_part_cnt, w.df_cands, w.df_cand_cnt,
-            15, cfg.vocab_size, dc.logit_scale, dc.logit_softcap, w.stream);
-        project(w, model.df_sel_hidden, w.df_norm, w.df_gate, 15, false);
+            rows, cfg.vocab_size, dc.logit_scale, dc.logit_softcap, w.stream, short_host_rows != 0);
+        project(w, model.df_sel_hidden, w.df_norm, w.df_gate, rows, false);
         if (gpu_sel_in_graph) {
             kernels::launch_dflash_selector_chain15(
                 reinterpret_cast<const __nv_bfloat16*>(model.df_sel_pred.d_ptr),
@@ -3823,7 +3901,7 @@ struct GlimmerEngine::Impl {
         }
     }
 
-    std::vector<int32_t> draft_propose(int32_t anchor_id, int df_pos) {
+    std::vector<int32_t> draft_propose(int32_t anchor_id, int df_pos, bool need_q) {
         const auto& dc = model.df_cfg;
         const int M = dc.block_size; // 16
         const int H = dc.n_embd;
@@ -3867,38 +3945,44 @@ struct GlimmerEngine::Impl {
         }
 
         if (model.selector_on_host && host_selector.ready()) {
-            // Host-RAM rank-256 chain selector (~17 KiB D2H, ~1 KiB H2D, saves ~197.3 MiB VRAM!).
+            const int rows = short_host_rows ? short_host_rows : M - 1;
+            const size_t count = static_cast<size_t>(rows);
             GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-                h_df_cands.get(), w.df_cands, 15u * 16u * sizeof(kernels::DraftCand),
+                h_df_cands.get(), w.df_cands, count * 16u * sizeof(kernels::DraftCand),
                 cudaMemcpyDeviceToHost, w.stream));
             GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-                h_df_cand_cnt.get(), w.df_cand_cnt, 15u * sizeof(uint8_t),
+                h_df_cand_cnt.get(), w.df_cand_cnt, count * sizeof(uint8_t),
                 cudaMemcpyDeviceToHost, w.stream));
             GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-                h_df_gate.get(), w.df_gate, 15u * static_cast<size_t>(dc.selector_rank) * sizeof(float),
+                h_df_gate.get(), w.df_gate, count * static_cast<size_t>(dc.selector_rank) * sizeof(float),
                 cudaMemcpyDeviceToHost, w.stream));
             GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
 
-            host_selector.select_chain15(
+            host_selector.select_chain(
                 h_df_cands.get(), h_df_gate.get(),
-                h_df_ids_sel.get(), h_df_cand_q_sel.get(),
-                anchor_id, h_df_cand_cnt.get());
+                h_df_ids_sel.get(), (short_host_rows && !need_q) ? nullptr : h_df_cand_q_sel.get(),
+                anchor_id, h_df_cand_cnt.get(), rows);
+
+            // Greedy compares host IDs. Exp-race uploads its own verified
+            // prefix. Only rejection sampling consumes the proposal rows.
+            if (short_host_rows && !need_q)
+                return std::vector<int32_t>(h_df_ids_sel.get(), h_df_ids_sel.get() + count + 1);
 
             const int td = model.num_gpus - 1;
             auto& tw = ws[td];
             GLIMMER_CUDA_CHECK(cudaSetDevice(td));
             GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-                tw.df_ids, h_df_ids_sel.get(), static_cast<size_t>(M) * sizeof(int32_t),
+                tw.df_ids, h_df_ids_sel.get(), (count + 1) * sizeof(int32_t),
                 cudaMemcpyHostToDevice, tw.stream));
             GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-                tw.df_cand_q, h_df_cand_q_sel.get(), 15u * 16u * sizeof(float),
+                tw.df_cand_q, h_df_cand_q_sel.get(), count * 16u * sizeof(float),
                 cudaMemcpyHostToDevice, tw.stream));
             if (model.num_gpus == 2 && model.draft_device != td) {
                 GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-                    tw.df_cands, h_df_cands.get(), 15u * 16u * sizeof(kernels::DraftCand),
+                    tw.df_cands, h_df_cands.get(), count * 16u * sizeof(kernels::DraftCand),
                     cudaMemcpyHostToDevice, tw.stream));
             }
-            return std::vector<int32_t>(h_df_ids_sel.get(), h_df_ids_sel.get() + M);
+            return std::vector<int32_t>(h_df_ids_sel.get(), h_df_ids_sel.get() + count + 1);
         }
 
         // GPU-resident selector already executed inside draft_propose_body / graph_draft!
@@ -5296,7 +5380,13 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
             cudaStreamSynchronize(impl_->ws[impl_->model.num_gpus - 1].stream);
         }
         const double tp1 = prof ? now_sec() : 0.0;
-        if (need_taps) impl_->ingest_draft_taps(chunk, pos);
+        if (need_taps) {
+            // Drop only the prefix outside the draft window. The target
+            // keeps all its KV entries and still verifies every proposal.
+            const int skip = impl_->fast_draft_taps ? std::max(0, tap_start_pos - pos) : 0;
+            if (skip > 0) impl_->draft_kv_valid_from = std::max<int64_t>(impl_->draft_kv_valid_from, pos + skip);
+            impl_->ingest_draft_taps(chunk - skip, pos + skip, skip);
+        }
         if (prof && need_taps) {
             cudaSetDevice(impl_->model.draft_device);
             cudaStreamSynchronize(impl_->ws[impl_->model.draft_device].stream);
@@ -5547,7 +5637,7 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
                 }
             }
             if (!from_suffix) {
-                draft_ids = impl_->draft_propose(tok, pos);
+                draft_ids = impl_->draft_propose(tok, pos, opts.temperature > 0.0f && !impl_->use_ze_spec);
                 if (static_cast<int>(draft_ids.size()) > df_verify_w) {
                     draft_ids.resize(static_cast<size_t>(df_verify_w));
                 }
