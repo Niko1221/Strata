@@ -1050,6 +1050,7 @@ bool kv_cache_init_swa(KvCache& c, int n_blocks, int kv_lora, int n_rot, int max
 
 bool kv_cache_reset(KvCache& c, void* stream) {
     c.len = 0;
+    c.ring_valid_lo = 0;
     c.rb_base = -1;
     c.rb_count = 0;
     const auto st = static_cast<cudaStream_t>(stream);
@@ -1069,6 +1070,7 @@ bool kv_cache_reset(KvCache& c, void* stream) {
 bool kv_cache_swa_truncate(KvCache& c, int keep_len, void* stream) {
     c.rb_base = -1;
     c.rb_count = 0;
+    if (keep_len <= 0) c.ring_valid_lo = 0;
     if (!c.has_rings()) return true;
     const auto st = static_cast<cudaStream_t>(stream);
     for (int b = 0; b < c.n_blocks; ++b) {
@@ -1336,6 +1338,9 @@ bool kv_cache_append_dev(KvCache& c, int block, const int32_t* d_at, const float
     const auto st = static_cast<cudaStream_t>(stream);
     const long long both = (long long) (c.kv_lora + c.n_rot) * n_tok;
     const int ring_cap = c.block_is_ring(block) ? c.block_cap[(std::size_t) block] : 0;
+    if (ring_cap > 0 && at + n_tok > ring_cap) {
+        c.ring_valid_lo = std::max(c.ring_valid_lo, at + n_tok - ring_cap);
+    }
     int32_t* ring_pos = ring_cap > 0 ? c.ring_kv_pos[(std::size_t) block] : nullptr;
     const long long q_warps = (long long) c.kv_lora / 32 * n_tok + ((long long) c.n_rot * n_tok + 31) / 32;
     if (c.format == kKvQ8) {
@@ -1418,6 +1423,9 @@ bool kv_cache_append(KvCache& c, int block, int at, const float* kv_cmpr, const 
     const auto st = static_cast<cudaStream_t>(stream);
     const long long both = (long long) (c.kv_lora + c.n_rot) * n_tok;
     const int ring_cap = c.block_is_ring(block) ? c.block_cap[(std::size_t) block] : 0;
+    if (ring_cap > 0 && at + n_tok > ring_cap) {
+        c.ring_valid_lo = std::max(c.ring_valid_lo, at + n_tok - ring_cap);
+    }
     int32_t* ring_pos = ring_cap > 0 ? c.ring_kv_pos[(std::size_t) block] : nullptr;
     const long long q_warps = (long long) c.kv_lora / 32 * n_tok + ((long long) c.n_rot * n_tok + 31) / 32;
 

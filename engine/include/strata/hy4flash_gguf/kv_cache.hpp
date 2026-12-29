@@ -19,6 +19,7 @@ struct KvCache {
     int n_blocks = 0, kv_lora = 0, n_rot = 0, max_tokens = 0;
     int len = 0;                      ///< logical tokens appended so far
     int swa_window = 0;               ///< sliding window size when ring mode is active (512 for Hy4.1)
+    int ring_valid_lo = 0;            ///< #12174: monotonic surviving physical SWA ring floor across consecutive rewinds
     /// Storage format (KvFormat: kKvF32..kKvNvfp4).
     int format = 1;
     /// In F16/quantized mode rotary keys use half precision.

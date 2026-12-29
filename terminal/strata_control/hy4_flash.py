@@ -1261,8 +1261,9 @@ PREFILL_2048_EXTRA_GIB = 3.5
 
 
 def preferred_prefill_chunk(available_gib: float) -> int:
-    # Match the 32 and 48 GiB tiers, allowing for driver reservations.
-    if 31 <= available_gib <= 32.0625 or 47 <= available_gib <= 48.0625:
+    # #12199: Keep 2048-token chunk strictly for >= 47 GiB cards (48 GB 4090 / 96 GB PRO 6000);
+    # 31-32 GiB cards (RTX 5090 / 4080 SUPER) stay at 1024 to avoid rope_norm OOM under large contexts.
+    if 47 <= available_gib <= 48.0625 or available_gib >= 64:
         return 2048
     return 512 if available_gib <= 16 else 1024
 

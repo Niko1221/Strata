@@ -598,8 +598,9 @@ inline int hy4_serve_main(const ServeOpts& o) {
             const int n = ConvCache3Tier::common(key_tok.data(), fwd, key_ids);
             if (n == fwd && fwd < T0) start = clamp_prefix_for_images(fwd, req_spans, T0);
             else if (cc.rewind_on && n > 0) {
-                const int s_live = cc.start_for(n, fwd, T0);
-                const int s_ck = (cc.ck_pos > 0 && cc.ck_pos <= fwd) ? cc.start_for(n, cc.ck_pos, T0) : -1;
+                cc.note_written(fwd);
+                const int s_live = cc.start_for(n, fwd, T0, cc.live_ring_min);
+                const int s_ck = (cc.ck_pos > 0 && cc.ck_pos <= fwd) ? cc.start_for(n, cc.ck_pos, T0, cc.ck_ring_min) : -1;
                 if (s_live > 0 && s_live >= s_ck) start = clamp_prefix_for_images(s_live, req_spans, T0);
                 else if (s_ck > 0) {
                     start = clamp_prefix_for_images(s_ck, req_spans, T0);
@@ -634,7 +635,9 @@ inline int hy4_serve_main(const ServeOpts& o) {
         } else if (from_ck) {
             cc.restore_checkpoint(r);
         }
-        if (start == 0 || pk.valid()) cc.ck_pos = -1;
+        if (start == 0 || pk.valid()) {
+            cc.reset_live(pk.valid() ? std::max(0, start - cc.rewind_limit()) : 0);
+        }
         // G4 Vision setup AFTER `start` is chosen: encode ONLY pictures ending strictly after `start` (0 ms ViT when cached!),
         // while ALWAYS loading full 3D mRoPE `d_tab` & `pos.delta` so post-image text & decode positions remain 100% exact!
         if (has_images) {
@@ -741,6 +744,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
             const double ms = (now_s() - t0) * 1000.0;
             proto("PP %d %d %.0f %.1f", done, T0, ms, (done - start) / std::max(1e-9, ms / 1000.0));
             fwd = done;
+            cc.note_written(fwd);
             if (last && cc.rewind_on) cc.checkpoint(r, T0);
             if (!last && in.stop.load()) {
                 cancelled = true;

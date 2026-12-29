@@ -449,7 +449,7 @@ bool ConversationCache::capture_ring_checkpoint(const ServeState& s, int pos, co
         return false;
     if (s.cache->len < pos) return false;
     const int rcap = ring_capacity(*s.cache);
-    const int rmin = std::max(0, s.cache->len - rcap);
+    const int rmin = std::max(s.cache->ring_valid_lo, std::max(0, s.cache->len - rcap));
     if (!swa_can_reuse(*s.cache, rmin, s.cache->len, pos)) return false;
 
     const int group = std::max(1, s.g->idx_key_dim > 0 ? s.g->idx_kpool : 1);
@@ -524,7 +524,7 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
     const int last = int(prompt.size()) - 1; // replay last prompt token for logits
     const bool has_rings = s.cache->has_rings();
     const int rcap = has_rings ? ring_capacity(*s.cache) : 0;
-    const int live_ring_min = has_rings ? std::max(0, s.cache->len - rcap) : 0;
+    const int live_ring_min = has_rings ? std::max(s.cache->ring_valid_lo, std::max(0, s.cache->len - rcap)) : 0;
 
     int best = aligned(std::min(common, last));
     if (!swa_can_reuse(*s.cache, live_ring_min, available, best)) best = 0;
@@ -572,6 +572,7 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
                 src += r.bytes;
             }
             if (target < ck.pos && !kv_cache_swa_truncate(*s.cache, target, nullptr)) return false;
+            s.cache->ring_valid_lo = std::max(0, ck.ring_min_pos);
             set_position(*s.cache, target_idx, target);
             if (s.mtp) {
                 set_position(s.mtp->kv_cache(), &s.mtp->indexer_cache(), target);
@@ -781,7 +782,7 @@ bool ConversationCache::park_live_to_disk(const ServeState& s, float* hidden, co
     if (capture <= 0) return false;
     const bool has_rings = s.cache->has_rings();
     const int rcap = has_rings ? ring_capacity(*s.cache) : 0;
-    const int live_ring_min = has_rings ? std::max(0, s.cache->len - rcap) : 0;
+    const int live_ring_min = has_rings ? std::max(s.cache->ring_valid_lo, std::max(0, s.cache->len - rcap)) : 0;
     if (has_rings && !swa_can_reuse(*s.cache, live_ring_min, s.cache->len, capture)) return false;
 
     IndexerCache* target_idx = (s.fo && s.fo->dense) ? forward_indexer(*s.fo->dense) : nullptr;
@@ -826,7 +827,7 @@ bool ConversationCache::schedule_background_disk_save(const ServeState& s, float
     if (capture < bg_min_tokens_) return false;
     const bool has_rings = s.cache->has_rings();
     const int rcap = has_rings ? ring_capacity(*s.cache) : 0;
-    const int live_ring_min = has_rings ? std::max(0, s.cache->len - rcap) : 0;
+    const int live_ring_min = has_rings ? std::max(s.cache->ring_valid_lo, std::max(0, s.cache->len - rcap)) : 0;
     if (has_rings && !swa_can_reuse(*s.cache, live_ring_min, s.cache->len, capture)) return false;
 
     IndexerCache* target_idx = (s.fo && s.fo->dense) ? forward_indexer(*s.fo->dense) : nullptr;

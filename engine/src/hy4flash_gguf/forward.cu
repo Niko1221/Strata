@@ -4308,7 +4308,10 @@ if(cudaStreamCreateWithPriority(&copy,cudaStreamNonBlocking,hi_p)!=cudaSuccess)r
                 if (en < pools[p].overflow || en > full[(std::size_t) p]) { ok_exact = false; break; }
                 exact_total += (std::size_t) en * pools[p].slot_bytes;
             }
-            if (ok_exact && exact_total <= reserve_bytes) {
+            // #12199: When restoring into the existing arena `reuse`, compare against `std::max(reserve_bytes, reuse.n)`
+            // so rounding/clamping never discards an exact pool layout that already fits in `reuse`.
+            const std::size_t arena_cap = std::max(reserve_bytes, reuse.n);
+            if (ok_exact && exact_total <= arena_cap) {
                 for (int p = 0; p < n_pools; ++p) pools[p].n = (*exact_pools)[(std::size_t) p].n;
                 restored_exact = true;
             }
@@ -6315,7 +6318,8 @@ bool prefill_phase_transition(DenseResidency* res,const Geometry& g,const Forwar
             Buf arena=std::move(wk.slices.tier);
             wk.borrow_failed=true; // a failed refill must never submit logits on the next call
             wk.slices.~ExpertSlices();new (&wk.slices) ExpertSlices();
-            wk.slices.open_tier(phase ? (reserve - need) : std::min(opt.expert_vram_bytes, reserve),
+            const std::size_t restore_budget = (!phase && !wk.decode_pools.empty()) ? reserve : std::min(opt.expert_vram_bytes, reserve);
+            wk.slices.open_tier(phase ? (reserve - need) : restore_budget,
                                 n_blocks, experts, g.top_k, sizes, reserve, std::move(arena), 0,
                                 (!phase && !wk.decode_pools.empty()) ? &wk.decode_pools : nullptr);
             if(!phase && !wk.decode_pools.empty()){

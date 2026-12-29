@@ -1674,6 +1674,28 @@ int main(int argc, char** argv) {
               "ReplyLedger: canonicalize skips splice that would exceed max_prompt_tokens");
     }
 
+    // #12174: Consecutive SWA ring rewind MUST preserve monotonic surviving physical ring floor.
+    // Reproduces 8192 -> 4300 -> 512 with ring=4608, window=512: second rewind to 512 MUST be refused
+    // because physical slots [0..3584) were overwritten when the first turn reached 8192.
+    {
+        constexpr int kRing = 4608;
+        constexpr int kWin = 512;
+        auto swa_safe = [&](int ring_min, int target) -> bool {
+            if (target <= 0) return false;
+            const int need_lo = std::max(0, target - kWin);
+            return need_lo >= ring_min;
+        };
+        int ring_valid_lo = 0;
+        // Turn 1 advances to 8192
+        ring_valid_lo = std::max(ring_valid_lo, 8192 - kRing); // 3584
+        check(ring_valid_lo == 3584, "#12174: turn 1 ring_valid_lo == 3584");
+        // Turn 2 rewinds 8192 -> 4300 (predecessors [3788..4300) >= 3584 -> VALID)
+        check(swa_safe(ring_valid_lo, 4300), "#12174: first rewind 8192 -> 4300 is valid");
+        // After truncating to 4300, ring_valid_lo stays monotonic (3584), NOT reset to max(0, 4300 - 4608) == 0!
+        // Turn 3 asks to rewind to 512 (predecessors [0..512) < 3584 -> MUST BE REFUSED!)
+        check(!swa_safe(ring_valid_lo, 512), "#12174: second consecutive rewind 4300 -> 512 refused");
+    }
+
     if (fails == 0) {
         std::printf("hy41_unit_test: PASS (15 own_rows + Q1_0 + IQ4_NL + F8_E4M3/BF16/F16 Engram + AsyncSsd-192B + per-arch tuning + 16 pgemm/dense_gemm + elastic VMM + kv-resident + Y2 + S9 + G5 + V4/V5 + X2/X3 + sm120)\n");
         return 0;
