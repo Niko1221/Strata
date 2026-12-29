@@ -329,6 +329,10 @@ struct GlimmerPlacementRequest {
     bool has_vision = false;
     bool selective_cpu_split = false;  // when true, concentrate CPU FFN groups on fewer layers
     GlimmerArchClass arch_override = GlimmerArchClass::Unknown;
+    GlimmerKvFormat swa_kv_override = GlimmerKvFormat::Auto;
+    int swa_window = kGlimmerSwaWindow;
+    int effective_chunk = 0;  // 0 until the backend resolves CLI, environment and device limits
+    bool reserve_rollback = false;
 };
 
 struct GlimmerPlacementPlan {
@@ -357,6 +361,8 @@ struct GlimmerPlacementPlan {
     uint64_t global_kv_ssd_tier2_bytes = 0;
     int kv_resident_layers = kGlimmerGlobalLayers; // 0..13 global NoPE layers in VRAM; remainder in host-mapped RAM
     uint64_t pinned_kv_budget_bytes = 0;           // Max pinned host RAM for mapped global KV before pageable fallback
+
+    bool swa_rollback = false;
 
     // Optional subsystems.
     bool draft_enabled = true;
@@ -506,7 +512,19 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
         fixed_no_swa_scratch + sum_ffn + estimate_prefill_scratch_bytes(plan.prefill_chunk) > total_usable_vram) {
         plan.prefill_chunk = 128;
     }
-    plan.swa_ring_tokens = kGlimmerSwaWindow + plan.prefill_chunk; // base: 2304 (single) or 2064 (batch)
+    plan.swa_ring_tokens = kGlimmerSwaWindow + plan.prefill_chunk;
+    if (req.effective_chunk > 0) {
+        // The paged path writes a smaller tile than the prefill workspace.
+        const int ctx = std::max(64, req.requested_ctx);
+        plan.prefill_chunk = std::min(ctx, std::clamp(req.effective_chunk, 64, 8192));
+        int write = plan.prefill_chunk;
+        if (plan.parallel > 1) write = std::min(write, plan.parallel >= 16 ? 64 : 256);
+        plan.swa_rollback = req.reserve_rollback && plan.parallel <= 4 &&
+                            plan.prefill_chunk >= 256 && std::min(ctx, req.swa_window) >= 256;
+        if (plan.swa_rollback) write = std::max(write, 2048);
+        plan.swa_ring_tokens = req.swa_window > 0 && req.swa_window < ctx - write
+                                   ? req.swa_window + write : ctx;
+    }
     const uint64_t swa_fp16_bytes = estimate_swa_kv_bytes(plan.swa_ring_tokens, plan.parallel, GlimmerKvFormat::Fp16);
     const uint64_t base_scratch_bytes = estimate_prefill_scratch_bytes(plan.prefill_chunk);
     const uint64_t need_with_fp16_swa = fixed_no_swa_scratch + sum_ffn + swa_fp16_bytes + base_scratch_bytes;
@@ -516,7 +534,9 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
         (has_model_weights || (swa_fp16_bytes * 100ull <= total_usable_vram * 15ull));
     const bool use_swa_q8 = (plan.parallel > 32) ||
                             (plan.parallel > 1 && !fp16_swa_has_3gib_global_kv);
-    plan.swa_kv_format = use_swa_q8 ? GlimmerKvFormat::Q8_0 : GlimmerKvFormat::Fp16;
+    plan.swa_kv_format = req.swa_kv_override != GlimmerKvFormat::Auto
+                             ? req.swa_kv_override
+                             : (use_swa_q8 ? GlimmerKvFormat::Q8_0 : GlimmerKvFormat::Fp16);
     plan.swa_kv_bytes = estimate_swa_kv_bytes(plan.swa_ring_tokens, plan.parallel, plan.swa_kv_format);
     uint64_t fixed_vram = fixed_no_swa_scratch + plan.swa_kv_bytes + base_scratch_bytes;
 
@@ -546,7 +566,7 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
 
     // 8b. Dynamic single-sequence prefill chunk scaling based on real VRAM headroom.
     // Cuts weight dequant passes by 4x-8x on 16-128 GB GPUs while keeping 8-12 GB cards at chunk=256.
-    if (plan.parallel == 1) {
+    if (plan.parallel == 1 && req.effective_chunk <= 0) {
         const uint64_t base_need = fixed_vram + sum_ffn + plan.global_kv_total_bytes;
         const uint64_t base_headroom = (total_usable_vram > base_need) ? (total_usable_vram - base_need) : 0ull;
         constexpr int kCandidates[5] = {4096, 2048, 1024, 512, 256};
@@ -836,6 +856,23 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
                 " tile_deq_mib=" + std::to_string(plan.tile_deq_pool_bytes / kMiB) +
                 " layer_outer=" + (plan.use_layer_outer_prefill ? "1" : "0") +
                 " split=" + std::to_string(plan.split_layer);
+    return plan;
+}
+
+// Keep the selected formats fixed while charging the actual chunk and ring.
+// Optional rollback history must not force an otherwise avoidable FFN spill.
+inline GlimmerPlacementPlan plan_glimmer_buffers(GlimmerPlacementRequest req, int chunk,
+                                                   GlimmerKvFormat global, GlimmerKvFormat swa,
+                                                   bool rollback) {
+    req.effective_chunk = chunk;
+    req.kv_override = global;
+    req.swa_kv_override = swa;
+    req.reserve_rollback = rollback;
+    auto plan = plan_glimmer_placement(req);
+    if (plan.swa_rollback && plan.total_cpu_ffn_bytes > 0) {
+        req.reserve_rollback = false;
+        return plan_glimmer_placement(req);
+    }
     return plan;
 }
 

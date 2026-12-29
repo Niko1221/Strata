@@ -398,6 +398,7 @@ void prescan_gguf_for_planner(const std::string& target_gguf, const std::string&
                               GlimmerPlacementRequest& req, bool& out_selector_bf16_ok) {
     out_selector_bf16_ok = false;
     auto gm = GgufReader::open(target_gguf);
+    req.swa_window = gm.get_i32("muse-glimmer.attention.sliding_window", kGlimmerSwaWindow);
     const int n_layers = gm.get_i32("muse-glimmer.block_count", kGlimmerLayers);
     const int lim = std::min(n_layers, kGlimmerLayers);
     uint64_t total_active = 0;
@@ -696,6 +697,7 @@ struct GlimmerEngine::Impl {
         preq.requested_ctx = max_ctx;
         preq.requested_parallel = parallel_slots;
         preq.kv_override = kv_mode_to_planner_fmt(opts.kv_mode);
+        preq.swa_kv_override = kv_mode_to_planner_fmt(opts.swa_kv_mode);
         preq.draft_policy = opts.draft_gguf.empty() ? GlimmerDraftPolicy::Off : GlimmerDraftPolicy::On;
         preq.has_vision = !mmproj_path.empty();
         preq.vision_policy = (opts.vision_mode == VisionDeviceMode::Cpu) ? GlimmerVisionPolicy::Cpu
@@ -729,7 +731,7 @@ struct GlimmerEngine::Impl {
 
         bool selector_bf16_ok = false;
         prescan_gguf_for_planner(opts.target_gguf, opts.draft_gguf, preq, selector_bf16_ok);
-        const GlimmerPlacementPlan plan = plan_glimmer_placement(preq);
+        GlimmerPlacementPlan plan = plan_glimmer_placement(preq);
 
         // 2. Resolve runtime KV formats, chunk size, suffix, host selector, CPU FFN splits.
         if (opts.kv_mode != KvMode::Auto) {
@@ -741,11 +743,7 @@ struct GlimmerEngine::Impl {
         }
         global_kv_fmt = kv_mode_to_kernel_fmt(global_kv_mode);
 
-        if (opts.swa_kv_mode != KvMode::Auto) {
-            swa_kv_mode = opts.swa_kv_mode;
-        } else {
-            swa_kv_mode = planner_fmt_to_kv_mode(plan.swa_kv_format);
-        }
+        swa_kv_mode = planner_fmt_to_kv_mode(plan.swa_kv_format);
         swa_kv_fmt = kv_mode_to_kernel_fmt(swa_kv_mode);
 
         if (opts.prefill_chunk > 0) {
@@ -765,6 +763,8 @@ struct GlimmerEngine::Impl {
         }
         kMaxChunk = std::min(kMaxChunk, std::max(64, max_ctx));
         if (kMaxChunk < parallel_slots) kMaxChunk = std::max(64, batch_bucket(parallel_slots));
+        plan = plan_glimmer_buffers(preq, kMaxChunk, kv_mode_to_planner_fmt(global_kv_mode),
+                                    kv_mode_to_planner_fmt(swa_kv_mode), false);
 
         if (opts.suffix_mode == 0) {
             use_suffix = false;
@@ -867,9 +867,7 @@ struct GlimmerEngine::Impl {
         batch_slots_state.resize(static_cast<size_t>(parallel_slots));
         if (paged_batch_active) {
             batch_prefill_chunk = std::min(kMaxChunk, (parallel_slots >= 16) ? 64 : 256);
-            batch_swa_cap = (target_sw_win > 0 && target_sw_win + batch_prefill_chunk < max_ctx)
-                                ? (target_sw_win + batch_prefill_chunk)
-                                : max_ctx;
+            batch_swa_cap = plan.swa_ring_tokens;
             max_pages_per_slot = (max_ctx + 63) / 64;
         }
 
