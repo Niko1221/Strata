@@ -4,6 +4,7 @@
 // owns a share of the routed experts; GPU 1 owns the rest of them and holds nothing else. Per MoE layer the primary sends the
 // router ids and the latent [T,768] bf16 (1.5 KiB per row) to GPU 1, both cards compute only the pairs of the experts they own,
 // GPU 1 sends its pair rows back and the primary combines in the original k order (so the result is bit-identical to one GPU).
+// NCX_PEER_SUM=1 (opt-in): for prompt chunks GPU 1 returns one weighted sum per row instead of 10 pair rows (rounding differs).
 // The routed branch reads the PRE-mixer residual (shortcut MoE), so GPU 1's work overlaps the mixer and the shared expert of the
 // same layer on GPU 0.
 //
@@ -75,6 +76,7 @@ public:
     // be called once at the start of every forward() before the first dispatch(); it does nothing when use_direct(T) is false.
     bool use_direct(int T) const { return direct_ && T <= kDirectMaxT; }
     void begin_token(int T, float clamp);
+    bool use_sum(int T) const { return sum_ && T > kDirectMaxT; }
     static constexpr int kDirectMaxT = 8;
 
 private:
@@ -112,6 +114,8 @@ private:
     float* h_ret_ = nullptr;     // [T*10, 768]
     cudaEvent_t ev_in_ = nullptr, ev_out_ = nullptr, ev_yp_ = nullptr, ev_merge_ = nullptr;
     bool merge_recorded_ = false;
+    bool sum_ = false;
+    float *d_sum1_ = nullptr, *h_wts_ = nullptr;
     bool inited_ = false;
     size_t sz_ids_ = 0, sz_lat_ = 0, sz_y_ = 0;
 };
