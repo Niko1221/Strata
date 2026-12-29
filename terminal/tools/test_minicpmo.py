@@ -64,6 +64,14 @@ class MediaTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             mm.read_pcm(pcm(stereo, 100))
 
+    def test_mel_panels(self):
+        rng = np.random.default_rng(55)
+        filters = rng.random((80, 201), dtype=np.float32)
+        for frames in (9, 31, 32, 63, 64, 65, 95, 96, 127, 128, 129, 191, 192, 193, 3000):
+            with self.subTest(frames=frames):
+                power = rng.random((frames, 201), dtype=np.float32)
+                np.testing.assert_allclose(mm._mel_power(power, filters), power @ filters.T, rtol=3e-6)
+
     def test_clip_boundaries(self):
         for frames in [9, 10, 11, 313, 2999, 3000]:
             block = mm.speech(np.zeros(frames * 160, dtype=np.float32), np.zeros((80, 201), np.float32))

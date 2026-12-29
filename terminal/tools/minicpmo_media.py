@@ -134,6 +134,21 @@ def read_pcm(path: Path | BinaryIO) -> np.ndarray:
     return x
 
 
+def _mel_power(power: np.ndarray, filters: np.ndarray) -> np.ndarray:
+    # A full clip can start a large BLAS thread team for a small, narrow
+    # projection. Each frame is independent. Keep a short tail with the
+    # last panel so the library does not switch to a tiny matrix kernel.
+    tile = 64
+    end = (len(power) - tile // 2) // tile * tile
+    if end <= 0:
+        return power @ filters.T
+    out = np.empty((len(power), len(filters)), dtype=power.dtype)
+    frames = power[:end].reshape(-1, tile, power.shape[1])
+    np.matmul(frames, filters.T, out=out[:end].reshape(-1, tile, len(filters)))
+    np.matmul(power[end:], filters.T, out=out[end:])
+    return out
+
+
 def speech(x: np.ndarray, filters: np.ndarray) -> Block:
     """Whisper log-mel features. Pad before the centered STFT, then keep only the real frames."""
     frames = (len(x) + HOP - 1) // HOP
@@ -146,7 +161,7 @@ def speech(x: np.ndarray, filters: np.ndarray) -> Block:
     segments = np.lib.stride_tricks.sliding_window_view(np.pad(padded, (200, 200), mode="reflect"), 400)
     spectrum = np.fft.rfft(segments[::HOP][:-1] * window)
     power = np.square(np.abs(spectrum)).astype(np.float32)
-    log = np.log10(np.maximum(power @ filters.T, 1.e-10))
+    log = np.log10(np.maximum(_mel_power(power, filters), 1.e-10))
     features = (np.maximum(log, log.max() - 8) + 4) / 4
     return Block(SOUND, frames, 80, features[:frames])
 
