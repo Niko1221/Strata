@@ -1,6 +1,7 @@
 // strata-q36's one-session context check (GitHub #5715, include/strata/qwen35/context_fit.hpp): the reporter's RTX 5070 12 GB starts from its log,
 // a card where every expert fits, and a card too small for any sentence.  CPU only.
 #include "strata/qwen35/context_fit.hpp"
+#include "strata/qwen35/serve_plan.hpp"
 
 #include <cstdio>
 #include <string>
@@ -40,6 +41,23 @@ strata::qwen35::OneSessionInput rtx3060ti(size_t ctx, bool staging_counted) {
 }  // namespace
 
 int main() {
+    using strata::qwen35::serve_plan;
+    using strata::execution::Backend;
+    for (auto device : {Backend::cuda, Backend::hip}) {
+        for (int n = 1; n <= 8; ++n) {
+            const auto plan = serve_plan(device, n, false, 0, false);
+            check(plan && plan.decode_rows == n && !plan.split(), "one row for every session");
+        }
+        check(!serve_plan(device, 9, true, 0, false), "cannot slice this window");
+        check(!serve_plan(device, 2, false, 1, true), "MTP block missing");
+        check(!serve_plan(device, 2, true, 0, true), "MTP disabled");
+        check(!serve_plan(device, 1, true, 1, true), "batch MTP needs two sessions");
+        check(bool(serve_plan(device, 4, true, 3, false)), "solo MTP can coexist with plain batch decode");
+        check(!serve_plan(device, 4, true, 8, true), "invalid GEN depth in batch mode");
+        check(!serve_plan(device, 1, true, 8, false), "one row must verify the current token");
+        check(bool(serve_plan(device, 1, true, 7, false)), "seven proposals plus one current token");
+        check(bool(serve_plan(device, 8, true, 1, true)), "MTP may wait for a free row");
+    }
     using strata::qwen35::one_session_fit;
     using strata::qwen35::one_session_fit_line;
     // 32K ran on that card: no refusal

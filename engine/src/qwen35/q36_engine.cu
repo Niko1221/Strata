@@ -35,6 +35,7 @@
 #include "strata/prefill/mmq_ids_margin.hpp"
 #include "strata/prefill/moe_mmq.hpp"
 #include "strata/qwen35/context_fit.hpp"
+#include "strata/qwen35/serve_plan.hpp"
 #include "strata/qwen35/engine.hpp"
 #include "strata/qwen35/sampling.hpp"
 #include "strata/qwen35/expert_info.hpp"
@@ -1637,7 +1638,7 @@ struct Engine {
     std::vector<float*> conv, S, kc, vc;   // per layer; the MTP block's K / V at index n_layers: the CURRENT session's (select)
     std::vector<float*> ksc, vsc;          // --kv int8 / fp4 only: K / V scales per layer (else null)
     // verify windows (T <= kVerify): the GDN inputs of every row per layer, kept for the commit
-    static constexpr int kVerify = 8;
+    static constexpr int kVerify = strata::qwen35::verify_rows;
     std::vector<float*> v_qkv, v_hc, v_alpha, v_beta;
     // the MTP block (when loaded)
     float *mtp_cat = nullptr, *hmtp = nullptr, *logits_m = nullptr;
@@ -5343,6 +5344,7 @@ int strata::qwen35::run(int argc, char** argv) {
     double expert_vram = -1.0;
     bool warm = true;
     int expert_slots = 0, batch = 0, draft_vocab = -1;
+    bool engine_builder = false;
     bool serve_mode = false, graph = true, vision = false, batch_mtp = false;
     int kv_mode = KV_FP32;   // --kv: fp32 (the default), fp16, fp8 (int8) or fp4 (q4_0, rotated)
     for (int i = 1; i < argc; ++i) {
@@ -5359,6 +5361,7 @@ int strata::qwen35::run(int argc, char** argv) {
         else if (a == "--gpu") (void) next();   // applied by strata before the switch (CUDA/HIP_VISIBLE_DEVICES)
         else if (a == "--greedy") {}            // --tokens decodes greedily here anyway
         else if (a == "--serve") serve_mode = true;
+        else if (a == "--engine-builder") engine_builder = true;
         else if (a == "--max-context" || a == "--ctx") ctx = std::atoi(next().c_str());
         else if (a == "--chunk" || a == "--prefill") { const std::string v = next(); chunk = v == "auto" ? 0 : std::atoi(v.c_str()); }
         else if (a == "--tokens") tokens = next();
@@ -5412,7 +5415,7 @@ int strata::qwen35::run(int argc, char** argv) {
         } else {
             std::fprintf(stderr,
                          "usage: strata-q36 --model GGUF [--max-context 32768] [--chunk 512] [--no-graph]\n"
-                         "       (--serve | --tokens IDS [--n 64] [--force IDS] [--dump-full-logits F] | --bench-pp N "
+                         "       (--serve [--engine-builder] | --tokens IDS [--n 64] [--force IDS] [--dump-full-logits F] | --bench-pp N "
                          "--bench-tg N)\n");
             return 2;
         }
@@ -5453,6 +5456,10 @@ int strata::qwen35::run(int argc, char** argv) {
 #endif
         }
     }
+    if (engine_builder && (!serve_mode || batch < 0 || batch > Engine::kVerify)) {
+        std::fprintf(stderr, "strata-q36: --engine-builder needs --serve with at most %d sessions\n", Engine::kVerify);
+        return 2;
+    }
     if (mtp_d < 0 || mtp_d > 7) { std::fprintf(stderr, "strata-q36: --mtp takes 0 .. 7 drafts\n"); return 2; }
     if (chunk < 0 || chunk > 4096 || ctx < 256) { std::fprintf(stderr, "strata-q36: bad --chunk / --max-context\n"); return 2; }
     Model m;
@@ -5462,6 +5469,20 @@ int strata::qwen35::run(int argc, char** argv) {
     } catch (const std::exception& e) {
         std::fprintf(stderr, "strata-q36: %s\n", e.what());
         return 1;
+    }
+    if (engine_builder) {
+#if defined(__HIPCC__) || defined(STRATA_USE_HIP)
+        constexpr auto backend = strata::execution::Backend::hip;
+#else
+        constexpr auto backend = strata::execution::Backend::cuda;
+#endif
+        const auto plan = strata::qwen35::serve_plan(backend, std::max(1, batch), m.has_mtp, mtp_d, batch_mtp);
+        if (!plan) {
+            std::fprintf(stderr, "strata-q36: EngineBuilder: %s\n", plan.error);
+            return 2;
+        }
+        batch = plan.sequences;
+        std::fprintf(stderr, "strata-q36: EngineBuilder: %d sessions, %d decode rows\n", batch, plan.decode_rows);
     }
     Engine E;
     E.kv_mode = kv_mode;
