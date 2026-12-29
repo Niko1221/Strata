@@ -70,7 +70,7 @@ ConversationCheckpoint checkpoint(size_t tokens, uint8_t seed) {
     return c;
 }
 
-SavedConversation sample() {
+SavedConversation sample(bool compact = false) {
     SavedConversation s;
     for (size_t i = 0; i < s.geometry.size(); ++i) s.geometry[i] = int64_t(100 + i);
     s.layer_lo = 0; s.layer_hi = 48;
@@ -83,7 +83,7 @@ SavedConversation sample() {
         kv.format = 2 + layer; kv.cells = 1024; kv.heads = 2; kv.head_dim = 256;
         kv.page_size = 64; kv.pooled_rows = layer == 2 ? 0 : 9; kv.idx_dim = 128;
         // > 16 MiB so the buffer spans several segments
-        kv.k = pattern(layer == 0 ? (17u << 20) + 5 : 4096, uint8_t(layer));
+        kv.k = pattern(!compact && layer == 0 ? (17u << 20) + 5 : 4096, uint8_t(layer));
         kv.v = pattern(4096 + layer, uint8_t(layer + 10));
         kv.k_scale = pattern(layer == 1 ? 0 : 512, uint8_t(layer + 20));
         kv.v_scale = pattern(512, uint8_t(layer + 30));
@@ -154,7 +154,7 @@ int main() {
     const fs::path dir = fs::temp_directory_path() / ("strata-session-test-" + std::to_string(
         std::chrono::steady_clock::now().time_since_epoch().count()));
     fs::create_directories(dir);
-    const SessionFileIdentity id{0x1111222233334444ull, 0x5555666677778888ull};
+    SessionFileIdentity id{0x1111222233334444ull, 0x5555666677778888ull};
     const SavedConversation original = sample();
     const fs::path good = dir / "good.bin";
 
@@ -270,13 +270,159 @@ int main() {
         check(!session_file_read((dir / "absent.bin").string(), id, keep, b, error), "missing read fails");
         check(same(keep, original), "failed read does not modify the destination");
     }
-    // layer-split images are not written; no file appears
+    // A live checkpoint has to be split into independent images first.
     {
         SavedConversation split = sample();
         split.live.stage_parts.push_back(checkpoint(1, 9));
         const fs::path p = dir / "split.bin";
         check(!session_file_write(p.string(), split, id, written, error), "layer-split image refused");
         check(!fs::exists(p) && no_temp(dir), "refused write leaves no file");
+    }
+    {
+        SavedConversation a = sample(), b = sample();
+        a.geometry[1] = b.geometry[1] = 48;
+        a.layer_hi = b.layer_lo = 15;
+        a.kv.erase(a.kv.begin());
+        b.kv.erase(b.kv.begin());
+        b.live.gdn[0] ^= 1;
+        b.kv.back().k = pattern(312, 77);
+        a.stage_images.push_back(std::move(b));
+        const auto p = dir / "two.bin";
+        size_t n = 0;
+        check(!session_file_write(p.string(), a, id, n, error), "missing device architecture");
+        id.stage_arch = {"cuda:sm_86", "cuda:sm_120"};
+        check(session_file_write(p.string(), a, id, n, error), "write v2 dual");
+        auto raw = slurp(p);
+        check(raw.size() == n && raw.at(8) == 2, "v2 length and version");
+        SessionReadLimits l;
+        l.geometry = a.geometry;
+        l.layer_range = std::make_pair(0, 15);
+        l.stage_limits.emplace_back();
+        l.stage_limits[0].geometry = a.geometry;
+        l.stage_limits[0].layer_range = std::make_pair(15, 48);
+        SavedConversation out;
+        size_t rd = 0;
+        check(session_file_read(p.string(), id, out, rd, error, l) && rd == n && same(a, out) &&
+              out.stage_images.size() == 1 && same(a.stage_images[0], out.stage_images[0]), "both stages round trip");
+        check(rejects(p, id, "version") && rejects(good, id, "version", l), "no silent layout fallback");
+        auto drafting = l;
+        drafting.draft_width = 64;
+        check(rejects(p, id, "missing draft history", drafting), "drafting rejects plain split images");
+        auto reject = [&](const SessionReadLimits& limits, const char* label) {
+            std::string why;
+            check(!session_file_read(p.string(), id, out, rd, why, limits) && !why.empty() &&
+                  same(a, out) && out.stage_images.size() == 1 && same(a.stage_images[0], out.stage_images[0]), label);
+        };
+        auto wrong = l;
+        id.stage_arch[1] = "cuda:sm_86";
+        reject(l, "different second stage architecture");
+        id.stage_arch[1].clear();
+        reject(l, "missing second stage architecture");
+        id.stage_arch[1] = "cuda:sm_120";
+        wrong.stage_limits[0].max_kv_layers = 1;
+        reject(wrong, "second stage limit before allocation");
+        wrong = l;
+        wrong.stage_limits[0].layer_range = std::make_pair(16, 48);
+        reject(wrong, "wrong stage carve");
+        wrong = l;
+        wrong.max_file_bytes = n - 1;
+        reject(wrong, "multi-stage aggregate limit");
+        for (size_t pos : {size_t(64), size_t(72), size_t(87), n - 25, n - 17, n - 16}) {
+            raw.at(pos) ^= 1;
+            spit(p, raw);
+            reject(l, "stage count, order, length, data or checksum corruption");
+            raw[pos] ^= 1;
+        }
+        raw.resize(n / 2);
+        spit(p, raw);
+        reject(l, "missing second stage");
+        a.stage_images[0].live.ids[0] ^= 1;
+        check(!session_file_write(p.string(), a, id, n, error), "mismatched tokens refused");
+        a.stage_images[0].live.ids[0] ^= 1;
+        a.stage_images[0].layer_lo++;
+        check(!session_file_write(p.string(), a, id, n, error), "non-contiguous ranges refused");
+        a.stage_images[0].layer_lo--;
+        auto& d = a.draft_history;
+        d.width = 64;
+        d.positions = {97, 500, 998};
+        d.codes.assign(3 * 64, -31);
+        d.scales.assign(6, 0.125f);
+        check(session_file_write(p.string(), a, id, n, error) && n == session_file_size(a), "v2 with bounded draft log");
+        check(rejects(p, id, "draft history", l), "draft log rejected for runtime without draft support");
+        l.draft_width = 32;
+        check(rejects(p, id, "draft history", l), "draft log width mismatch");
+        l.draft_width = 64;
+        check(session_file_read(p.string(), id, out, rd, error, l) && rd == n &&
+              out.draft_history.positions == d.positions && out.draft_history.codes == d.codes &&
+              out.draft_history.scales == d.scales, "sparse draft history restored exactly");
+        raw = slurp(p);
+        raw.at(n-17) ^= 1;
+        spit(p, raw);
+        check(rejects(p, id, "checksum", l), "draft tail covered by payload checksum");
+        d.positions[1] = d.positions[0];
+        check(!session_file_write(p.string(), a, id, n, error), "duplicate draft position rejected");
+        d.positions[1] = 500;
+        d.scales.pop_back();
+        check(!session_file_write(p.string(), a, id, n, error), "incomplete scales rejected");
+    }
+    // More than two stages, including the format bound. A malformed count
+    // must never resize the destination from untrusted file metadata.
+    for (int count : {3, 64, 65}) {
+        SavedConversation root = sample(true);
+        root.geometry[1] = count;
+        root.layer_lo = 0;
+        root.layer_hi = 1;
+        SessionReadLimits limits;
+        limits.geometry = root.geometry;
+        limits.layer_range = std::make_pair(0, 1);
+        for (int i = 1; i < count; ++i) {
+            auto stage = sample(true);
+            stage.geometry = root.geometry;
+            stage.layer_lo = i;
+            stage.layer_hi = i + 1;
+            stage.live.gdn[0] ^= uint8_t(i);
+            root.stage_images.push_back(std::move(stage));
+            auto& lim = limits.stage_limits.emplace_back();
+            lim.geometry = root.geometry;
+            lim.layer_range = std::make_pair(i, i + 1);
+        }
+        const auto path = (dir / ("stages-" + std::to_string(count))).string();
+        id.stage_arch.assign(count, "hip:gfx1100");
+        const bool saved = session_file_write(path, root, id, written, error);
+        if (count > 64) {
+            check(!saved && !fs::exists(path), "excessive stages refused");
+            continue;
+        }
+        SavedConversation loaded;
+        size_t bytes = 0;
+        check(saved && session_file_read(path, id, loaded, bytes, error, limits) &&
+              bytes == written && same(root, loaded) && loaded.stage_images.size() == root.stage_images.size(),
+              "many stages round trip");
+        for (size_t i = 0; i < loaded.stage_images.size(); ++i)
+            check(same(root.stage_images.at(i), loaded.stage_images[i]), "per-stage payload retained");
+    }
+    id.stage_arch.clear();
+    {
+        SessionConfig c;
+        c.backend = "cuda";
+        c.kv_resident = 4096;
+        const std::string digest(64, 'b');
+        SessionFileIdentity a, b;
+        auto bind = [&](SessionFileIdentity& value, int first, const char* frontend, const char* last = "cuda:sm_86") {
+            return session_split_identity(value, c, {"cuda:sm_86", last}, {first, 48}, frontend, error);
+        };
+        check(!bind(a, 24, nullptr) && !bind(a, 24, "short") && !bind(a, 24, std::string(64, 'g').c_str()),
+              "missing or malformed frontend");
+        check(!bind(a, 24, digest.c_str(), "") && !bind(a, 48, digest.c_str()), "unknown device or empty stage");
+        check(bind(a, 24, digest.c_str()) && a.layout_family && bind(b, 15, digest.c_str()) &&
+              a.layout_family == b.layout_family && a.config != b.config, "cuts retained but isolated");
+        c.kv_resident++;
+        check(bind(b, 24, digest.c_str()) && a.layout_family == b.layout_family && a.config != b.config,
+              "resident drift retained but isolated");
+        c.kv_resident--;
+        check(bind(b, 24, digest.c_str(), "cuda:sm_120") && a.config != b.config, "architecture in exact identity");
+        check(bind(b, 24, std::string(64, 'c').c_str()) && a.layout_family != b.layout_family &&
+              a.config != b.config, "frontend drift is not layout drift");
     }
     // a write into a missing directory fails cleanly
     check(!session_file_write((dir / "nope" / "x.bin").string(), original, id, written, error),
@@ -286,7 +432,7 @@ int main() {
         const char a[] = "abcdefghijklmnopqrstuvwxyz0123456789", b[] = "bacdefghijklmnopqrstuvwxyz0123456789";
         check(session_hash64(a, sizeof a, 0) != session_hash64(b, sizeof b, 0), "hash sees swapped bytes");
         check(session_hash64(a, sizeof a, 0) != session_hash64(a, sizeof a, 1), "hash sees the seed");
-        SessionHasher h; h.update(a, 5); h.update(a + 5, sizeof a - 5);
+        SessionHasher h; h.update(a, 5); h.update(nullptr, 0); h.update(a + 5, sizeof a - 5);
         check(h.digest() == session_hash64(a, sizeof a, 0), "streaming hash equals one-shot hash");
     }
     // model fingerprint: changes with content at the head of a file and with the file list
