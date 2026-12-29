@@ -32,8 +32,8 @@ def stage_body(name):
 
 class Kit(unittest.TestCase):
     def test_shell_syntax(self):
-        if not BASH:
-            self.skipTest("no bash")
+        if not BASH or subprocess.run([BASH, "-c", "true"], capture_output=True).returncode != 0:
+            self.skipTest("no usable bash")
         for f in KIT.glob("*.sh"):
             r = subprocess.run([BASH, "-n", str(f)], capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, "%s: %s" % (f.name, r.stderr))

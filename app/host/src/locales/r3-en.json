@@ -4,5 +4,6 @@
  "r3_03": "This much context takes about {0} GB of graphics memory and leaves little room for the model on this card. Strata will try it; if it does not start, choose a shorter context.",
  "r3_04": "Working · {0}",
  "r3_05": "{0} chats working",
- "r3_06": "{0} lines"
+ "r3_06": "{0} lines",
+ "r3_pic": "The model server refused one or more pictures of this chat, so this answer was written without them."
 }

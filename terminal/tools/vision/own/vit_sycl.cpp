@@ -174,11 +174,55 @@ void k_softmax_rows(sycl::queue& q, uint16_t* S, int n, int ld, int rows) {
     });
 }
 
-void softmax_rows(sycl::queue& q, uint16_t* S, int n, int ld, int rows) {
+template <int T, int PER>
+void k_softmax_rows_sg16(sycl::queue& q, uint16_t* S, int n, int ld, int rows) {
+    q.parallel_for(sycl::nd_range<1>((size_t) rows * T, T), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+        uint16_t* s = S + it.get_group(0) * (size_t) ld;
+        const int lid = (int) it.get_local_id(0);
+        float v[PER];
+        float m = -FLT_MAX;
+#pragma unroll
+        for (int k = 0; k < PER; ++k) {
+            const int j = lid + k * T;
+            v[k] = j < n ? f16bits_to_f(s[j]) : -FLT_MAX;
+            m = sycl::fmax(m, v[k]);
+        }
+        m = sycl::reduce_over_group(it.get_group(), m, sycl::maximum<float>());
+        float sum = 0.0f;
+#pragma unroll
+        for (int k = 0; k < PER; ++k) {
+            const int j = lid + k * T;
+            v[k] = j < n ? sycl::exp(v[k] - m) : 0.0f;
+            sum += v[k];
+        }
+        sum = sycl::reduce_over_group(it.get_group(), sum, sycl::plus<float>());
+        const float inv = 1.0f / sum;
+#pragma unroll
+        for (int k = 0; k < PER; ++k) {
+            const int j = lid + k * T;
+            if (j < n) s[j] = f_to_f16bits(v[k] * inv);
+        }
+    });
+}
+
+bool softmax_wide_supported(const sycl::device& d) {
+    if (const char* e = std::getenv("STRATA_VIT_SOFTMAX_1024"); e != nullptr && e[0] != '\0')
+        return std::atoi(e) != 0;
+    try {
+        if (d.get_info<sycl::info::device::max_work_group_size>() < 1024) return false;
+        const auto sgs = d.get_info<sycl::info::device::sub_group_sizes>();
+        return std::find(sgs.begin(), sgs.end(), (size_t) 16) != sgs.end();
+    } catch (...) {
+        return false;
+    }
+}
+
+void softmax_rows(sycl::queue& q, uint16_t* S, int n, int ld, int rows, bool wide_sg16) {
     if (n <= 128) k_softmax_rows<64, 2>(q, S, n, ld, rows);
     else if (n <= 512) k_softmax_rows<64, 8>(q, S, n, ld, rows);
     else if (n <= 1024) k_softmax_rows<128, 8>(q, S, n, ld, rows);
     else if (n <= 4096) k_softmax_rows<256, 16>(q, S, n, ld, rows);
+    else if (wide_sg16 && n <= 16384) k_softmax_rows_sg16<1024, 16>(q, S, n, ld, rows);
     else k_softmax_rows<256, 64>(q, S, n, ld, rows);
 }
 
@@ -290,11 +334,13 @@ struct VitGpuImpl {
     uint16_t* d_S = nullptr;
     size_t sp_elems = 0;
     int kRows = 512;
-    // scores per attention chunk: 32M elements = 64 MB of F16 (CUDA: 8M).  oneMKL's batched products with an inner size of 72 need wide chunks to be fast
-    // on the Arc (RESULTS-OWN-3V.md 11.1); 64 MB keeps the reader at or below mtmd-SYCL's memory at 1,024 tokens.  STRATA_VIT_SCORES (M elements) overrides.
-    size_t kScoreElems = (size_t) 32 << 20;
+    // scores per attention chunk: 32M baseline (64 MB F16) on <= 12 GiB cards; 128M (256 MB) on >= 12 GiB discrete Intel
+    // GPUs (e.g. A770 16 GB, B70 32 GB) when VRAM allows (#11532: -20% encode time), with automatic fallback to 32M.
+    static constexpr size_t kFallbackScoreElems = (size_t) 32 << 20;
+    size_t kScoreElems = kFallbackScoreElems;
     size_t kScoreElemsLarge = (size_t) 256 << 20;   // above 16,384 patches: 256M scores (512 MB); A750, 16,384 tokens: 147.9 s at the 64-query floor, 118.3 s with 256M, 117.0 s with 512M
     bool scores_env = false;                        // STRATA_VIT_SCORES given: one size for every picture
+    bool wide_softmax_sg16 = false;
     bool round_out = false;
 
     ~VitGpuImpl() {
@@ -390,11 +436,14 @@ struct VitGpuImpl {
                   alloc(d_a, R * D, err, false) && alloc(d_f16, R * F, err, false) &&
                   alloc(d_q16, N * D, err, false) && alloc(d_k16, N * D, err, false) && alloc(d_v16, N * D, err, false);
         if (ok && !alloc(d_S, sp_elems, err, false)) {
-            // no room for the large chunk: the default chunk instead, slower, never an error
+            // #11532: no room for the requested/large chunk (including oversized STRATA_VIT_SCORES): fall back cleanly
+            // to the 32M baseline chunk instead of failing vision startup.
             ok = false;
-            if (budget != kScoreElems) {
+            const size_t fallback_elems = std::min<size_t>((size_t) g.heads * N * Np,
+                                                           std::max<size_t>(kFallbackScoreElems, (size_t) g.heads * Np * 64));
+            if (sp_elems > fallback_elems) {
                 err.clear();
-                sp_elems = std::min<size_t>((size_t) g.heads * N * Np, std::max<size_t>(kScoreElems, (size_t) g.heads * Np * 64));
+                sp_elems = fallback_elems;
                 ok = alloc(d_S, sp_elems, err, false);
             }
         }
@@ -467,6 +516,15 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
                 return false;
         }
         m.n_weight_allocs = m.allocs.size();
+        m.wide_softmax_sg16 = softmax_wide_supported(dev);
+        // #11532: on >= 12 GiB discrete Intel GPUs (A770 16 GB, B70 32 GB), use 128M score chunk by default
+        // (with automatic 32M OOM fallback in size_buffers) when STRATA_VIT_SCORES is not explicitly set.
+        try {
+            const uint64_t total_vram = dev.get_info<sycl::info::device::global_mem_size>();
+            const bool uma = dev.get_info<sycl::info::device::host_unified_memory>();
+            if (!uma && total_vram >= (12ull << 30)) m.kScoreElems = (size_t) 128 << 20;
+        } catch (...) {
+        }
         if (const char* e = std::getenv("STRATA_VIT_REF_ROUND")) m.round_out = std::atoi(e) != 0;
         if (const char* e = std::getenv("STRATA_VIT_ROWS")) { const int v = std::atoi(e); if (v >= 16) m.kRows = v; }
         if (const char* e = std::getenv("STRATA_VIT_SCORES")) { const int v = std::atoi(e); if (v >= 1) { m.kScoreElems = (size_t) v << 20; m.scores_env = true; } }
@@ -548,7 +606,7 @@ bool VitGpu::encode(const PreparedImage& img, std::vector<float>& rows, int& nx,
                 blas::gemm_batch(q, transpose::trans, transpose::nontrans, N, qc, HD, half(1.0f), (const half*) m.d_k16, D, HD, (const half*) (m.d_q16 + (size_t) q0 * D), D,
                                  HD, half(0.0f), (half*) m.d_S, Np, (int64_t) qc * Np, H);
                 stage(8);
-                if (N <= kSoftmaxThreads * kSoftmaxPer) softmax_rows(q, m.d_S, N, Np, H * qc);
+                if (N <= kSoftmaxThreads * kSoftmaxPer) softmax_rows(q, m.d_S, N, Np, H * qc, m.wide_softmax_sg16);
                 else k_softmax_rows_long(q, m.d_S, N, Np, H * qc);
                 stage(9);
                 blas::gemm_batch(q, transpose::nontrans, transpose::nontrans, HD, qc, N, 1.0f, (const half*) m.d_v16, D, HD, (const half*) m.d_S, Np, (int64_t) qc * Np, 0.0f,

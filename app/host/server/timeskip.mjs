@@ -19,7 +19,7 @@
  */
 import { spawn } from 'node:child_process';
 import { endTreeThenKill, ownGroup } from './process-tree.mjs';
-import { existsSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { timeSkipDir } from './platform-paths.mjs';
 
@@ -235,12 +235,13 @@ function rankOf(entry) {
   return 1;
 }
 
-export function diffRun(record) {
+/** `closed`: a file by this name is closed to the assistant (Settings -> Tools), so the run never had it and changed nothing there. */
+export function diffRun(record, closed = () => false) {
   // A kept checkpoint is the revision; when nothing was kept (the checks could not decide) the person looks at the last attempt.
   const { baseRoot, updatedRoot, useAttempt, last } = runRoots(record);
   if (!baseRoot || !updatedRoot) return { files: [], applyAttempt: null, more: 0 };
   const paths = [...new Set([...walkFiles(baseRoot), ...walkFiles(updatedRoot)])].sort();
-  const found = [];
+  let found = [];
   for (const path of paths) {
     const noise = isNoisePath(path);
     // Housekeeping is compared as bytes only (never read as text): a browser profile can hold thousands of files.
@@ -276,6 +277,7 @@ export function diffRun(record) {
     else entry.unreadable = true;
     found.push(entry);
   }
+  found = found.filter(entry => !closed(entry.path));
   // Only housekeeping changed (a cache, a browser profile): the assistant changed nothing the person asked about.
   if (found.length && found.every(e => e.noise)) return { files: [], applyAttempt: useAttempt ? (last?.index ?? null) : null, more: 0, housekeeping: found.length };
   found.sort((x, y) => rankOf(x) - rankOf(y) || (x.path < y.path ? -1 : x.path > y.path ? 1 : 0));
@@ -306,8 +308,11 @@ export function createTimeSkip({ repoRoot, python, pythonArgs = [], timeoutMs = 
   const live = new Map();
   /** id -> promise that settles when the job's process has ended. */
   const endedOf = new Map();
-  /** Runs the person stopped: their folders are deleted, so the answer to "what became of it" is kept here (until the host restarts). */
-  const stopped = new Set();
+  /** Runs the person stopped: their folders are deleted, so the answer to "what became of it" is kept here (until the host restarts).
+   * The mark beside a folder stays while another program holds the folder: the next start deletes it then. */
+  const stopped = new Set(), mark = id => join(stateDir(env), id + '.stopped');
+  const clear = id => { try { rmSync(join(stateDir(env), id), { recursive: true, force: true }); rmSync(mark(id), { force: true }); return true; } catch { return false; } };
+  try { for (const name of readdirSync(stateDir(env))) if (/^[0-9a-f]{8,64}\.stopped$/.test(name)) { const id = name.slice(0, -8); stopped.add(id); clear(id); } } catch { /* no runs yet */ }
   const withLive = summary => (summary && !TERMINAL.has(summary.phase) && !live.has(summary.id) ? { ...summary, phase: 'interrupted' } : summary);
 
   function runCli(args, { signal } = {}) {
@@ -378,7 +383,7 @@ export function createTimeSkip({ repoRoot, python, pythonArgs = [], timeoutMs = 
     stateDir: () => stateDir(env),
 
     /** Every recorded run, newest first. */
-    list: () => listRuns(stateDir(env)).map(withLive),
+    list: () => listRuns(stateDir(env)).filter(run => !stopped.has(run.id)).map(withLive),
 
     /** One run's durable record, or null. */
     status: (id) => {
@@ -416,12 +421,11 @@ export function createTimeSkip({ repoRoot, python, pythonArgs = [], timeoutMs = 
       const folder = join(stateDir(env), id);
       if (!live.has(id) && !existsSync(folder) && !stopped.has(id)) return false;
       stopped.add(id);
+      try { writeFileSync(mark(id), ''); } catch { /* without it only this host knows */ }
       const child = live.get(id);
       if (child) killTree(child);
       await Promise.race([endedOf.get(id) ?? Promise.resolve(), new Promise(r => setTimeout(r, 8000))]);
-      for (let i = 0; i < 6 && existsSync(folder); i++) {
-        try { rmSync(folder, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch { await new Promise(r => setTimeout(r, 400)); }
-      }
+      for (let i = 0; i < 6 && !clear(id); i++) await new Promise(r => setTimeout(r, 400));
       return true;
     },
 

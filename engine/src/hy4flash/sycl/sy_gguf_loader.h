@@ -32,7 +32,7 @@ inline bool is_gguf_file(const std::string& path) {
     return n == 4 && std::memcmp(magic, "GGUF", 4) == 0;
 }
 
-// Auto-discover companion Shard 2 (`*-00002-of-00002.gguf`) from Shard 1 (`*-00001-of-00002.gguf`) if --engram omitted.
+// Auto-discover companion Engram file (`*-00002-of-00002.gguf` or sibling `ngram.gguf`) from trunk GGUF if --engram omitted.
 inline std::string discover_gguf_shard2(const std::string& shard1_path) {
     const std::string needle = "-00001-of-00002.gguf";
     const size_t pos = shard1_path.rfind(needle);
@@ -40,9 +40,12 @@ inline std::string discover_gguf_shard2(const std::string& shard1_path) {
         std::string cand = shard1_path.substr(0, pos) + "-00002-of-00002.gguf";
         if (std::filesystem::exists(cand)) return cand;
     }
-    // Also check deduplicated shared Hy4.1 shard 2 in the same directory
+    // Check sibling un-numbered Engram table (GSQ-RCO `ngram.gguf`) and deduplicated shared Hy4.1 shard 2
     const std::filesystem::path dir = std::filesystem::path(shard1_path).parent_path();
     for (const char* name : {
+             "ngram.gguf",
+             "engram.gguf",
+             "Hy4.1-flash-ngram.gguf",
              "Hy4.1-flash-Engram-00002-of-00002.gguf",
              "Hy4.1-flash-IQ2_CH-00002-of-00002.gguf",
              "Hy4.1-flash-IQ2_AH-00002-of-00002.gguf",
@@ -52,6 +55,29 @@ inline std::string discover_gguf_shard2(const std::string& shard1_path) {
         if (std::filesystem::exists(p)) return p.string();
     }
     return {};
+}
+
+inline const char* gguf_fmt_name(int fmt) {
+    switch (fmt) {
+        case FMT_GGUF_F32:     return "F32";
+        case FMT_GGUF_F16:     return "F16";
+        case FMT_GGUF_Q8_0:    return "Q8_0";
+        case FMT_GGUF_Q1_0:    return "Q1_0";
+        case FMT_GGUF_Q2_K:    return "Q2_K";
+        case FMT_GGUF_Q3_K:    return "Q3_K";
+        case FMT_GGUF_Q4_K:    return "Q4_K";
+        case FMT_GGUF_Q5_K:    return "Q5_K";
+        case FMT_GGUF_Q6_K:    return "Q6_K";
+        case FMT_GGUF_IQ2_XXS: return "IQ2_XXS";
+        case FMT_GGUF_IQ2_XS:  return "IQ2_XS";
+        case FMT_GGUF_IQ2_S:   return "IQ2_S";
+        case FMT_GGUF_IQ3_XXS: return "IQ3_XXS";
+        case FMT_GGUF_IQ3_S:   return "IQ3_S";
+        case FMT_GGUF_IQ4_NL:  return "IQ4_NL";
+        case FMT_GGUF_IQ4_XS:  return "IQ4_XS";
+        case FMT_GGUF_BF16:    return "BF16";
+        default:               return "UNKNOWN";
+    }
 }
 
 // GGUF-specific Engram metadata parsed from Shard 1 `hy_v4_flash.ple.*` & `hy_v4_flash.engram.*` KV keys.
@@ -69,12 +95,15 @@ struct GgufEngramMeta {
     bool valid = false;
 };
 
-// Descriptor for one routed expert bank layer `blk.{L}.ffn_{gate,up,down}_exps.weight` in Shard 1.
+// Descriptor for one routed expert bank layer `blk.{L}.ffn_{gate,up,down}_exps.weight` in trunk GGUF.
+// Supports arbitrary per-layer mixed (gate_fmt, up_fmt, dn_fmt) quant assignments (e.g. GSQ-RCO packs).
 struct GgufExpertLayerDesc {
     int layer_id = 0;           // 1..41 (or 42 for MTP)
-    int gu_fmt = 0;             // FMT_GGUF_Q4_K / FMT_GGUF_IQ2_XXS / FMT_GGUF_Q3_K / FMT_GGUF_BF16
-    int dn_fmt = 0;             // FMT_GGUF_Q6_K / FMT_GGUF_Q4_K / FMT_GGUF_IQ3_XXS / FMT_GGUF_Q3_K / FMT_GGUF_BF16
-    uint64_t gate_off = 0;      // absolute file byte offset in Shard 1
+    int gate_fmt = 0;           // FMT_GGUF_* for ffn_gate_exps.weight
+    int up_fmt = 0;             // FMT_GGUF_* for ffn_up_exps.weight (may differ from gate_fmt!)
+    int dn_fmt = 0;             // FMT_GGUF_* for ffn_down_exps.weight
+    int gu_fmt = 0;             // legacy alias == gate_fmt
+    uint64_t gate_off = 0;      // absolute file byte offset in trunk GGUF
     uint64_t up_off = 0;
     uint64_t down_off = 0;
     size_t gate_exp_bytes = 0;  // bytes per single expert [1536, 1536]
@@ -210,7 +239,8 @@ inline bool parse_gguf_hy41_geometry(const strata::GgufFile& f, hy4::Manifest& m
 
     auto& c = man.c;
     const int block_count = static_cast<int>(get_u("hy_v4_flash.block_count", 43));
-    const int n_mtp = static_cast<int>(get_u("hy_v4_flash.nextn_predict_layers", 1));
+    const int default_mtp = (block_count > 42) ? (block_count - 42) : 0;
+    const int n_mtp = static_cast<int>(get_u("hy_v4_flash.nextn_predict_layers", static_cast<uint64_t>(default_mtp)));
     c.n_layers = block_count - n_mtp;  // 42 target layers
     c.hidden = static_cast<int>(get_u("hy_v4_flash.embedding_length", 3072));
     c.vocab = static_cast<int>(get_u("hy_v4_flash.vocab_size", 120832));
@@ -294,29 +324,38 @@ inline bool parse_gguf_hy41_geometry(const strata::GgufFile& f, hy4::Manifest& m
         }
         GgufExpertLayerDesc d;
         d.layer_id = il;
-        d.gu_fmt = gguf_type_to_fmt(static_cast<int>(tg->type));
+        d.gate_fmt = gguf_type_to_fmt(static_cast<int>(tg->type));
+        d.up_fmt = gguf_type_to_fmt(static_cast<int>(tu->type));
         d.dn_fmt = gguf_type_to_fmt(static_cast<int>(td->type));
+        d.gu_fmt = d.gate_fmt;
         d.gate_off = data_start + tg->offset;
         d.up_off = data_start + tu->offset;
         d.down_off = data_start + td->offset;
         d.dim = static_cast<int>(tg->shape.size() >= 1 ? tg->shape[0] : 1536);
         d.ff = static_cast<int>(tg->shape.size() >= 2 ? tg->shape[1] : 1536);
         d.n_experts = static_cast<int>(tg->shape.size() >= 3 ? tg->shape[2] : 512);
-        d.gate_exp_bytes = static_cast<size_t>(d.ff) * gguf_row_bytes(d.gu_fmt, d.dim);
-        d.up_exp_bytes = static_cast<size_t>(d.ff) * gguf_row_bytes(d.gu_fmt, d.dim);
+        d.gate_exp_bytes = static_cast<size_t>(d.ff) * gguf_row_bytes(d.gate_fmt, d.dim);
+        d.up_exp_bytes = static_cast<size_t>(d.ff) * gguf_row_bytes(d.up_fmt, d.dim);
         d.down_exp_bytes = static_cast<size_t>(d.dim) * gguf_row_bytes(d.dn_fmt, d.ff);
         info.expert_layers.push_back(d);
     }
 
     // Classify quant tier label for user-facing INFO/stderr logs
     if (!info.expert_layers.empty()) {
-        const int gu0 = info.expert_layers[0].gu_fmt;
-        const int dn0 = info.expert_layers[0].dn_fmt;
-        if (gu0 == FMT_GGUF_IQ2_XXS && dn0 == FMT_GGUF_IQ3_XXS) info.quant_label = "IQ2_CH";
-        else if (gu0 == FMT_GGUF_IQ2_XXS && dn0 == FMT_GGUF_Q4_K) info.quant_label = "IQ2_AH";
-        else if (gu0 == FMT_GGUF_Q4_K) info.quant_label = "Q4_K_M";
-        else if (gu0 == FMT_GGUF_Q3_K) info.quant_label = "Q3_K";
-        else info.quant_label = strata::gguf_type_name(static_cast<uint32_t>(fmt_to_gguf_type(gu0)));
+        const int g0 = info.expert_layers[0].gate_fmt;
+        const int u0 = info.expert_layers[0].up_fmt;
+        const int d0 = info.expert_layers[0].dn_fmt;
+        bool uniform = (g0 == u0);
+        for (const auto& el : info.expert_layers) {
+            if (el.gate_fmt != g0 || el.up_fmt != u0 || el.dn_fmt != d0) { uniform = false; break; }
+        }
+        if (!uniform) {
+            info.quant_label = std::string("MIXED(") + gguf_fmt_name(g0) + "/" + gguf_fmt_name(d0) + ")";
+        } else if (g0 == FMT_GGUF_IQ2_XXS && d0 == FMT_GGUF_IQ3_XXS) info.quant_label = "IQ2_CH";
+        else if (g0 == FMT_GGUF_IQ2_XXS && d0 == FMT_GGUF_Q4_K) info.quant_label = "IQ2_AH";
+        else if (g0 == FMT_GGUF_Q4_K) info.quant_label = "Q4_K_M";
+        else if (g0 == FMT_GGUF_Q3_K) info.quant_label = "Q3_K";
+        else info.quant_label = gguf_fmt_name(g0);
     }
 
     // Check blk.42 built-in MTP
@@ -328,16 +367,18 @@ inline bool parse_gguf_hy41_geometry(const strata::GgufFile& f, hy4::Manifest& m
             info.has_blk42_mtp = true;
             auto& d = info.blk42_experts;
             d.layer_id = 42;
-            d.gu_fmt = gguf_type_to_fmt(static_cast<int>(tg->type));
+            d.gate_fmt = gguf_type_to_fmt(static_cast<int>(tg->type));
+            d.up_fmt = gguf_type_to_fmt(static_cast<int>(tu->type));
             d.dn_fmt = gguf_type_to_fmt(static_cast<int>(td->type));
+            d.gu_fmt = d.gate_fmt;
             d.gate_off = data_start + tg->offset;
             d.up_off = data_start + tu->offset;
             d.down_off = data_start + td->offset;
             d.dim = static_cast<int>(tg->shape[0]);
             d.ff = static_cast<int>(tg->shape[1]);
             d.n_experts = static_cast<int>(tg->shape[2]);
-            d.gate_exp_bytes = static_cast<size_t>(d.ff) * gguf_row_bytes(d.gu_fmt, d.dim);
-            d.up_exp_bytes = static_cast<size_t>(d.ff) * gguf_row_bytes(d.gu_fmt, d.dim);
+            d.gate_exp_bytes = static_cast<size_t>(d.ff) * gguf_row_bytes(d.gate_fmt, d.dim);
+            d.up_exp_bytes = static_cast<size_t>(d.ff) * gguf_row_bytes(d.up_fmt, d.dim);
             d.down_exp_bytes = static_cast<size_t>(d.dim) * gguf_row_bytes(d.dn_fmt, d.ff);
         }
     }
@@ -434,10 +475,14 @@ inline std::string map_gguf_trunk_name(const std::string& gname) {
     return {};
 }
 
-// Compute exact byte size of a GGUF tensor given shape and type.
+// Compute exact byte size of a GGUF tensor given shape and type (supports Q1_0 type 41 & all cleanroom formats).
 inline uint64_t gguf_tensor_byte_size(const strata::TensorInfo& t) {
-    int elems = 0, bytes = 0;
-    if (!strata::block_geometry(t.type, elems, bytes) || elems <= 0) return 0;
+    const int fmt = gguf_type_to_fmt(static_cast<int>(t.type));
+    int elems = gguf_block_elems(fmt);
+    int bytes = gguf_block_bytes(fmt);
+    if (elems <= 0 || bytes <= 0) {
+        if (!strata::block_geometry(t.type, elems, bytes) || elems <= 0) return 0;
+    }
     uint64_t total = 1;
     for (uint64_t d : t.shape) total *= d;
     return (total / static_cast<uint64_t>(elems)) * static_cast<uint64_t>(bytes);
@@ -463,6 +508,236 @@ inline bool export_gguf_tokenizer(const std::string& gguf_path, const std::strin
         err = e.what();
         return false;
     }
+}
+
+// Canonicalize DFly2.1 GGUF v2 tensor names across both AngelSlim (`dfly_logit_correction_*`)
+// and compact GSQ-RCO (`dfly_correction_*` + `dfly_correction_scale.weight`) schemas.
+inline std::string canonical_dfly21_tensor_name(const std::string& name) {
+    if (name == "dfly_correction_hnorm.weight") return "dfly_logit_correction_hnorm.weight";
+    if (name == "dfly_correction_enorm.weight") return "dfly_logit_correction_enorm.weight";
+    if (name == "dfly_correction_gate.weight")  return "dfly_logit_correction_gate.weight";
+    if (name == "dfly_correction_up.weight")    return "dfly_logit_correction_up.weight";
+    if (name == "dfly_correction_down.weight")  return "dfly_logit_correction_down.weight";
+    if (name == "dfly_correction_out.weight")   return "dfly_logit_correction_out.weight";
+    if (name == "dfly_correction_scale.weight") return "dfly_logit_correction_slot_scale.weight";
+    return name;
+}
+
+struct Dfly21GgufMeta {
+    bool compact_v2 = false;
+    int schema_version = 2;
+    int block_size = 8;
+    int n_embd = 3072;
+    int dfly_ff = 9216;
+    int lc_rank = 128;
+    int lc_len = 3072;
+    int lc_slots = 7;
+    bool has_lc = true;
+    bool conf_with_lc = true;
+    bool sample_from_anchor = true;
+    int mask_id = 120009;
+    int target_layers[5] = {25, 29, 33, 37, 41};
+};
+
+// DFly2.1 v2 (`sample_from_anchor=true`) predicts draft slot j (1..K) from backbone hidden row Hf[j - 1];
+// legacy v1 (`sample_from_anchor=false`) predicts draft slot j (1..K) from Hf[j].
+inline constexpr size_t dfly_hidden_slot_index(int j, bool sample_from_anchor) {
+    return sample_from_anchor ? static_cast<size_t>(j - 1) : static_cast<size_t>(j);
+}
+
+// Parse & validate standalone DFly2.1 GGUF v2 metadata + tensor directory (AngelSlim v2 & compact GSQ-RCO v2).
+// Handles omitted shape-inferable metadata keys and ARR[I32]/ARR[U32]/ARR[I64]/ARR[U64] layer arrays.
+inline bool parse_dfly21_gguf_meta(const strata::GgufFile& gf, Dfly21GgufMeta& out, std::string& err) {
+    out = Dfly21GgufMeta{};
+    const auto* arch = gf.get("general.architecture");
+    if (!arch || arch->s != "hy_v4_next_dfly") {
+        err = "DFly2.1 GGUF general.architecture must be 'hy_v4_next_dfly'";
+        return false;
+    }
+    const auto is_int_type = [](strata::MetaType mt) {
+        return mt == strata::MetaType::U8 || mt == strata::MetaType::I8 ||
+               mt == strata::MetaType::U16 || mt == strata::MetaType::I16 ||
+               mt == strata::MetaType::U32 || mt == strata::MetaType::I32 ||
+               mt == strata::MetaType::U64 || mt == strata::MetaType::I64;
+    };
+    const auto is_signed_type = [](strata::MetaType mt) {
+        return mt == strata::MetaType::I8 || mt == strata::MetaType::I16 ||
+               mt == strata::MetaType::I32 || mt == strata::MetaType::I64;
+    };
+    const auto get_u_opt = [&](const char* k, uint64_t def, bool& bad) -> uint64_t {
+        const auto* v = gf.get(k);
+        if (!v) return def;
+        if (!is_int_type(v->type)) { bad = true; err = std::string("DFly2.1 GGUF key ") + k + " is not an integer"; return 0; }
+        if (is_signed_type(v->type) && static_cast<int64_t>(v->u) < 0) {
+            bad = true; err = std::string("DFly2.1 GGUF key ") + k + " is negative"; return 0;
+        }
+        return v->u;
+    };
+    const auto get_b_opt = [&](const char* k, bool def, bool& bad) -> bool {
+        const auto* v = gf.get(k);
+        if (!v) return def;
+        if (v->type != strata::MetaType::BOOL && !is_int_type(v->type)) {
+            bad = true; err = std::string("DFly2.1 GGUF key ") + k + " is not bool/int"; return false;
+        }
+        return v->u != 0;
+    };
+
+    bool bad = false;
+    const auto* sv = gf.get("hy_v4_next_dfly.schema_version");
+    if (!sv || !is_int_type(sv->type) || sv->u != 2) {
+        err = "DFly2.1 GGUF requires hy_v4_next_dfly.schema_version == 2";
+        return false;
+    }
+    out.schema_version = 2;
+
+    std::unordered_map<std::string, const strata::TensorInfo*> canon_map;
+    canon_map.reserve(gf.tensors().size() * 2 + 16);
+    for (const auto& t : gf.tensors()) {
+        canon_map[canonical_dfly21_tensor_name(t.name)] = &t;
+    }
+    out.compact_v2 = (gf.find("dfly_correction_out.weight") != nullptr &&
+                      gf.find("dfly_logit_correction_out.weight") == nullptr);
+
+    auto find_c = [&](const char* cname) -> const strata::TensorInfo* {
+        auto it = canon_map.find(cname);
+        return (it != canon_map.end()) ? it->second : nullptr;
+    };
+
+    // Validate target_kv_layers (and target_index_layers if present), supporting ARR[U32/I32/U64/I64]
+    auto read_layer_arr = [&](const char* k, int dst[5], bool required) -> bool {
+        const auto* v = gf.get(k);
+        if (!v) return !required;
+        if (v->type != strata::MetaType::ARRAY || !is_int_type(v->elem) || v->items.size() != 5) {
+            err = std::string("DFly2.1 GGUF ") + k + " must be a 5-element integer array";
+            return false;
+        }
+        for (int i = 0; i < 5; ++i) {
+            if (is_signed_type(v->elem) && static_cast<int64_t>(v->items[i].u) < 0) {
+                err = std::string("DFly2.1 GGUF ") + k + " contains a negative layer index";
+                return false;
+            }
+            dst[i] = static_cast<int>(v->items[i].u);
+        }
+        return true;
+    };
+    if (!read_layer_arr("hy_v4_next_dfly.target_kv_layers", out.target_layers, false)) return false;
+    int ix_layers[5] = {25, 29, 33, 37, 41};
+    if (gf.get("hy_v4_next_dfly.target_index_layers")) {
+        if (!read_layer_arr("hy_v4_next_dfly.target_index_layers", ix_layers, true)) return false;
+        for (int i = 0; i < 5; ++i) {
+            if (ix_layers[i] != out.target_layers[i]) {
+                err = "DFly2.1 GGUF target_index_layers differs from target_kv_layers";
+                return false;
+            }
+        }
+    }
+
+    // Infer shape-derivable metadata when omitted (compact GSQ-RCO dfly-Q8_0.gguf / dfly-BF16.gguf)
+    uint64_t infer_embd = 3072;
+    if (const auto* on_t = find_c("output_norm.weight"); on_t && !on_t->shape.empty()) infer_embd = on_t->shape[0];
+    out.n_embd = static_cast<int>(get_u_opt("hy_v4_next_dfly.embedding_length", infer_embd, bad));
+    if (bad) return false;
+
+    uint64_t infer_ff = 9216;
+    if (const auto* fg_t = find_c("blk.0.ffn_gate.weight"); fg_t && fg_t->shape.size() >= 2) infer_ff = fg_t->shape[1];
+    out.dfly_ff = static_cast<int>(get_u_opt("hy_v4_next_dfly.feed_forward_length", infer_ff, bad));
+    if (bad) return false;
+
+    uint64_t infer_rank = 128;
+    if (const auto* cd_t = find_c("dfly_logit_correction_down.weight"); cd_t && cd_t->shape.size() >= 2) infer_rank = cd_t->shape[1];
+    else if (const auto* co_t = find_c("dfly_logit_correction_out.weight"); co_t && !co_t->shape.empty()) infer_rank = co_t->shape[0];
+    out.lc_rank = static_cast<int>(get_u_opt("hy_v4_next_dfly.logit_correction_rank", infer_rank, bad));
+    if (bad) return false;
+    if (out.lc_rank <= 0 || out.lc_rank > 256 || (out.lc_rank % 32) != 0) {
+        err = "DFly2.1 GGUF logit_correction_rank must be a positive multiple of 32 (<= 256)";
+        return false;
+    }
+
+    uint64_t infer_corr = static_cast<uint64_t>(out.n_embd);
+    if (const auto* cg_t = find_c("dfly_logit_correction_gate.weight"); cg_t && cg_t->shape.size() >= 2) infer_corr = cg_t->shape[1];
+    out.lc_len = static_cast<int>(get_u_opt("hy_v4_next_dfly.logit_correction_length", infer_corr, bad));
+    if (bad) return false;
+
+    uint64_t infer_slots = 7;
+    if (const auto* sc_t = find_c("dfly_logit_correction_slot_scale.weight"); sc_t && !sc_t->shape.empty()) infer_slots = sc_t->shape[0];
+    out.lc_slots = static_cast<int>(get_u_opt("hy_v4_next_dfly.logit_correction_num_slots", infer_slots, bad));
+    if (bad || out.lc_slots < 1) {
+        if (!bad) err = "DFly2.1 GGUF logit_correction_num_slots must be >= 1";
+        return false;
+    }
+
+    out.block_size = static_cast<int>(get_u_opt("hy_v4_next_dfly.block_size", static_cast<uint64_t>(out.lc_slots + 1), bad));
+    if (bad || out.block_size < 2) {
+        if (!bad) err = "DFly2.1 GGUF block_size must be >= 2";
+        return false;
+    }
+
+    const bool infer_has_lc = (find_c("dfly_logit_correction_out.weight") != nullptr && out.lc_rank > 0);
+    out.has_lc = get_b_opt("hy_v4_next_dfly.has_logit_correction", infer_has_lc, bad);
+    if (bad || !out.has_lc) {
+        if (!bad) err = "DFly2.1 GGUF schema v2 requires logit_correction tensors";
+        return false;
+    }
+
+    bool infer_conf_lc = true;
+    if (const auto* cw_t = find_c("dfly_confidence.weight"); cw_t && !cw_t->shape.empty()) {
+        infer_conf_lc = (cw_t->shape[0] == static_cast<uint64_t>(out.n_embd + out.lc_rank));
+    }
+    out.conf_with_lc = get_b_opt("hy_v4_next_dfly.confidence_head_with_lc", infer_conf_lc, bad);
+    if (bad) return false;
+
+    out.sample_from_anchor = get_b_opt("hy_v4_next_dfly.sample_from_anchor", true, bad);
+    if (bad) return false;
+
+    out.mask_id = static_cast<int>(get_u_opt("tokenizer.ggml.mask_token_id", 120009, bad));
+    if (bad) return false;
+
+    // Validate all required canonical v2.1 tensors exist with supported F32 / Q8_0 / BF16 / F16 types
+    auto check_t = [&](const std::string& cname, bool is_mat) -> bool {
+        const auto* t = find_c(cname.c_str());
+        if (!t) { err = "DFly2.1 GGUF missing required tensor " + cname; return false; }
+        const int fmt = gguf_type_to_fmt(static_cast<int>(t->type));
+        if (!is_mat) {
+            if (fmt != FMT_GGUF_F32) {
+                err = "DFly2.1 GGUF 1D tensor " + t->name + " must be F32";
+                return false;
+            }
+        } else {
+            if (fmt != FMT_GGUF_Q8_0 && fmt != FMT_GGUF_BF16 && fmt != FMT_GGUF_F16 && fmt != FMT_GGUF_F32) {
+                err = "DFly2.1 GGUF matrix " + t->name + " has unsupported type " + std::string(t->type_name());
+                return false;
+            }
+        }
+        return true;
+    };
+    static const char* kBlockVecs[] = {
+        "attn_norm.weight", "attn_q_a_norm.weight", "attn_kv_a_norm.weight",
+        "attn_sinks.weight", "post_attention_norm.weight", "ffn_norm.weight"
+    };
+    static const char* kBlockMats[] = {
+        "attn_q_a.weight", "attn_q_b.weight", "attn_kv_a_mqa.weight",
+        "attn_k_b.weight", "attn_v_b.weight", "attn_gate.weight", "attn_output.weight",
+        "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"
+    };
+    for (int d = 0; d < 5; ++d) {
+        const std::string p = "blk." + std::to_string(d) + ".";
+        for (const char* v : kBlockVecs) if (!check_t(p + v, false)) return false;
+        for (const char* m : kBlockMats) if (!check_t(p + m, true)) return false;
+    }
+    static const char* kGlobVecs[] = {
+        "output_norm.weight", "dfly_fusion_enorm.weight", "dfly_fusion_hnorm.weight",
+        "dfly_fusion_gate.weight", "dfly_fusion_gate1.weight", "dfly_fusion_gate2.weight",
+        "dfly_logit_correction_hnorm.weight", "dfly_logit_correction_enorm.weight",
+        "dfly_logit_correction_slot_scale.weight", "dfly_confidence.weight", "dfly_confidence.bias"
+    };
+    static const char* kGlobMats[] = {
+        "dfly_fusion_eh.weight", "dfly_logit_correction_gate.weight",
+        "dfly_logit_correction_up.weight", "dfly_logit_correction_down.weight",
+        "dfly_logit_correction_out.weight"
+    };
+    for (const char* v : kGlobVecs) if (!check_t(v, false)) return false;
+    for (const char* m : kGlobMats) if (!check_t(m, true)) return false;
+    return true;
 }
 
 }  // namespace hy4s

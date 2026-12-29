@@ -104,6 +104,10 @@ if has pkg; then
   cp "$WORK/vision-out/strata-vision" "$STAGE/"                 # BEFORE package_engine.py: it takes strata-vision from --src
   cp engine/metal/kernels/*.metal "$STAGE/metal/kernels/"
   cp engine/metal/src/engine/msl/*.metal "$STAGE/metal/engine-msl/"
+  if [[ " ${STRATA_CMAKE_EXTRA:-} " == *"STRATA_BUILD_HY4_FLASH_METAL=ON"* ]]; then
+    mkdir -p "$STAGE/metal/kernels/hy4"
+    cp engine/metal/src/hy4flash_gguf/msl/*.metal "$STAGE/metal/kernels/hy4/"
+  fi
   cp "$QUANT" "$STAGE/metal/strata-quant-common.h"
   if [ -n "$SHAPE" ]; then
     cp engine/metal/src/engine/msl/ggml_grids.h "$STAGE/metal/engine-msl/"   # the shape's kernels read the IQ grids beside them

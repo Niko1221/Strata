@@ -30,7 +30,7 @@ bool PeerExperts::load_shards(const Pack&, const PeerPlan&, ExpDesc*&, std::stri
     return false;
 }
 void PeerExperts::combine_accum(int, int, const int32_t*, const float*, double*, bool, cudaStream_t) {}
-void PeerExperts::dispatch(int, int, const int32_t*, const __nv_bfloat16*, float, cudaStream_t) {}
+void PeerExperts::dispatch(int, int, const int32_t*, const float*, const __nv_bfloat16*, float, cudaStream_t) {}
 void PeerExperts::run_local(int, int, const int32_t*, const __nv_bfloat16*, float, const uint8_t*, ExpertScratch&, cudaStream_t) {}
 void PeerExperts::finish(int, int, const int32_t*, const float*, const ExpertScratch&, __nv_bfloat16*, cudaStream_t) {}
 

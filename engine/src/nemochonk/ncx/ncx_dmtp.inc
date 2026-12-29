@@ -55,8 +55,9 @@ bool Engine::load_dmtp(const std::string& path) {
     m.topk = std::getenv("NCX_MTP_TOPK") ? std::max(1, std::min(TOPK, std::atoi(std::getenv("NCX_MTP_TOPK"))))
                                          : ((m.hot_experts >= NEXP || m.router_mode == 1) ? TOPK : 6);
     {
-        int w_req = std::getenv("NCX_MTP_WINDOW") ? std::atoi(std::getenv("NCX_MTP_WINDOW"))
-                                                  : ((arch.vram_bytes >= (size_t)36 << 30) ? 16384 : 8192);
+        const int default_w = (kv_stream_on && budget_gib <= 16.5) ? 4096
+                              : ((arch.vram_bytes >= (size_t)36 << 30) ? 16384 : 8192);
+        int w_req = std::getenv("NCX_MTP_WINDOW") ? std::atoi(std::getenv("NCX_MTP_WINDOW")) : default_w;
         w_req = std::max(1024, std::min(32768, w_req));
         int wp2 = 1024;
         while ((wp2 << 1) <= w_req) wp2 <<= 1;

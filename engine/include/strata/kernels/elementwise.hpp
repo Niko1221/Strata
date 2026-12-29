@@ -19,6 +19,7 @@
 // output; a third copy would be two too many.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 namespace strata::kernels {

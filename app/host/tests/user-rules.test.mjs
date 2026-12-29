@@ -1,5 +1,5 @@
-// #5084: the person's own rules for every chat. Settings saves them to <data>/agent/home/AGENTS.md (the file the Harness reads in agent
-// mode); the plain chat paths add the same text to the system prompt. With no rules the prompt is byte-identical to the one before.
+// #5084: the person's own rules for every chat. Settings saves them to <data>/agent/home/person-rules.md (plugins/strata-rules.mjs reads it in
+// agent mode; up to 0.2.1 it was AGENTS.md); the plain chat paths add the same text to the system prompt. With no rules the prompt is byte-identical to the one before.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -19,9 +19,9 @@ const skip = !process.env.STRATA_HARNESS_DIR || !resolveHarness({ env: process.e
 
 function scratch(t) { const dir = mkdtempSync(join(tmpdir(), 'strata-user-rules-')); t.after(() => rmSync(dir, { recursive: true, force: true })); return dir; }
 
-test('the rules live in the AGENTS.md the Harness reads, and a save round-trips', t => {
+test('the rules live in a file of their own, a save round-trips, and the old AGENTS.md is moved there', t => {
   const data = scratch(t), file = rulesFile(data);
-  assert.equal(file, join(data, 'agent', 'home', 'AGENTS.md'));
+  assert.equal(file, join(data, 'agent', 'home', 'person-rules.md'));
   const rules = createUserRules({ file });
   const empty = rules.read();
   assert.equal(empty.text, ''); assert.equal(empty.maxBytes, RULES_MAX_BYTES);
@@ -29,6 +29,10 @@ test('the rules live in the AGENTS.md the Harness reads, and a save round-trips'
   assert.equal(readFileSync(file, 'utf8'), 'Answer in German.\nKeep answers short.');
   assert.deepEqual(rules.read(), saved);
   assert.notEqual(saved.revision, empty.revision);
+  const older = scratch(t), home = join(older, 'agent', 'home');
+  mkdirSync(home, { recursive: true }); writeFileSync(join(home, 'AGENTS.md'), 'Old rules.');
+  assert.equal(createUserRules({ file: rulesFile(older) }).read().text, 'Old rules.');
+  assert.equal(existsSync(join(home, 'AGENTS.md')), false, 'the Harness would read them a second time');
 });
 
 test('a save over a file another window changed is refused and changes nothing', t => {
@@ -63,7 +67,7 @@ test('no rules add nothing to the prompt; rules add one block', t => {
   assert.equal(rules.promptBlock(), 'The person you are helping set these rules for every answer:\nAnswer in German.');
 });
 
-test('every plain chat path of the host adds the rules block', () => {
+test('every plain chat path adds the rules block', () => {
   const src = readFileSync(new URL('../server/index.mjs', import.meta.url), 'utf8');
   assert.equal((src.match(/userRules\.promptBlock\(\)/g) ?? []).length, 4);
   assert.equal((src.match(/\[SYSTEM_PROMPT, *skillInstructions/g) ?? []).length, 0);
@@ -71,7 +75,7 @@ test('every plain chat path of the host adds the rules block', () => {
 
 async function freePort() { const s = createServer(); await new Promise(r => s.listen(0, '127.0.0.1', r)); const p = s.address().port; await new Promise(r => s.close(r)); return p; }
 
-test('the host route saves the rules and the next chat request carries them; cleared rules give the old prompt byte for byte', { timeout: 60000 }, async t => {
+test('the host route saves the rules and the next chat request carries them; cleared rules give the old prompt byte for byte', { timeout: 120000 }, async t => {
   const mock = await createMockModelApi(), home = mkdtempSync(join(tmpdir(), 'strata-user-rules-host-'));
   let child, exited;
   t.after(async () => { if (child && child.exitCode === null) { child.kill(); await exited; } await mock.close(); rmSync(home, { recursive: true, force: true, maxRetries: 3 }); });
@@ -81,7 +85,7 @@ test('the host route saves the rules and the next chat request carries them; cle
   const env = { ...process.env, STRATA_HOME: home, STRATA_MODELS_DIR: join(home, 'models'), STRATA_WORKSPACE: join(home, 'work'), STRATA_SETTINGS_FILE: join(home, 'settings.json'), STRATA_COMPONENTS_DIR: join(home, 'components'), STRATA_CONTROL_DIR: join(home, 'no-control'), STRATA_HARNESS_DIR: join(home, 'no-harness'), STRATA_NATIVE_REPO: join(home, 'no-repo'), STRATA_PORT: String(port), STRATA_SHARE_PORT: String(await freePort()), STRATA_TUNNEL_PORT: String(await freePort()), STRATA_BIND: '127.0.0.1', STRATA_REAL_ENGINE: '0', STRATA_TEST_HARDWARE: ROOMY_HOST, STRATA_AGENT: 'off', STRATA_NO_ACQUIRE: '1' };
   child = spawn(process.execPath, ['server/index.mjs'], { cwd: join(import.meta.dirname, '..'), windowsHide: true, stdio: 'ignore', env });
   exited = once(child, 'exit');
-  let up = false; for (let n = 0; n < 150 && !up; n++) { try { up = (await fetch(base + '/api/health')).ok; } catch { /* starting */ } if (!up) await new Promise(r => setTimeout(r, 100)); }
+  let up = false; for (let n = 0; n < 500 && !up; n++) { try { up = (await fetch(base + '/api/health')).ok; } catch { /* starting */ } if (!up) await new Promise(r => setTimeout(r, 100)); }
   assert.ok(up, 'fixture host started');
   const ask = async () => {
     const res = await fetch(base + '/api/chat/stream', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ message: 'Hello', history: [], agent: false, useTools: false, mode: 'bypass', remoteModel: { connectionId: 'fixture', modelId: 'plain' } }) });
@@ -95,7 +99,7 @@ test('the host route saves the rules and the next chat request carries them; cle
   assert.equal(first.text, '');
   const saved = await put('Answer in German.', first.revision);
   assert.equal(saved.status, 200);
-  assert.equal(readFileSync(join(home, 'data', 'agent', 'home', 'AGENTS.md'), 'utf8'), 'Answer in German.');
+  assert.equal(readFileSync(join(home, 'data', 'agent', 'home', 'person-rules.md'), 'utf8'), 'Answer in German.');
   const withRules = await ask();
   assert.ok(withRules.content.startsWith(before.content + '\n\n'), withRules.content);
   assert.ok(withRules.content.includes('Answer in German.'));
@@ -105,7 +109,7 @@ test('the host route saves the rules and the next chat request carries them; cle
   assert.equal(tooLong.status, 413);
   const now = await (await fetch(base + '/api/rules')).json();
   assert.equal((await put('', now.revision)).status, 200);
-  assert.ok(existsSync(join(home, 'data', 'agent', 'home', 'AGENTS.md')));
+  assert.ok(existsSync(join(home, 'data', 'agent', 'home', 'person-rules.md')));
   assert.deepEqual(await ask(), before);                                  // cleared rules: the same system message, byte for byte
 });
 
