@@ -11,6 +11,7 @@
 #endif
 
 #include <algorithm>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -967,7 +968,10 @@ inline void* anon_alloc(size_t bytes, int node, int nodes) {
     if (node >= 0 && nodes > 1) {
         unsigned long mask[4] = {0, 0, 0, 0};
         mask[node / 64] = 1ul << (node % 64);
-        syscall(SYS_mbind, m, bytes, 2 /* MPOL_BIND */, mask, 256, 0);
+        const long rc = syscall(SYS_mbind, m, bytes, 2 /* MPOL_BIND */, mask, 256, 0);
+        if (rc != 0)
+            std::fprintf(stderr, "ds4: mbind(MPOL_BIND, NUMA node %d, %zu bytes) failed: %s; memory stays first-touch\n",
+                         node, bytes, std::strerror(errno));
     }
     return m;
 #endif

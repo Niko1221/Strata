@@ -180,9 +180,12 @@ std::vector<int> cpu_list(const std::string& s) {   // "0-3,8,10-11"
 // each NUMA node's physical cores, each with its logical CPUs (the first one first) and efficiency class, in order -
 // only the CPUs this process may run on (its affinity: taskset, a container's cpuset), so no worker is pinned to a
 // CPU it cannot use
-std::vector<std::vector<os::Core>> node_threads() {
+std::vector<std::vector<os::Core>> node_threads(std::vector<int>* node_ids = nullptr) {
+    if (node_ids) node_ids->clear();
 #if defined(_WIN32)
     std::vector<std::vector<os::Core>> nodes = os::node_core_threads();
+    if (node_ids)
+        for (size_t i = 0; i < nodes.size(); ++i) node_ids->push_back((int) i);   // (same as the old index mapping)
 #else
     std::vector<std::vector<os::Core>> nodes;
 #if defined(__linux__)
@@ -198,7 +201,7 @@ std::vector<std::vector<os::Core>> node_threads() {
     const bool hybrid = !pcores.empty() && !read_file("/sys/devices/cpu_atom/cpus").empty();
     for (int n = 0; n < 64; ++n) {
         const std::string cl = read_file("/sys/devices/system/node/node" + std::to_string(n) + "/cpulist");
-        if (cl.empty()) break;
+        if (cl.empty()) continue;   // (node numbering can have gaps: node0, node8 - skip, not stop)
         std::vector<os::Core> cores;
         std::vector<int> seen;   // (each core once: by its first sibling)
         for (int c : cpu_list(cl)) {
@@ -215,13 +218,17 @@ std::vector<std::vector<os::Core>> node_threads() {
             core.eff = hybrid && std::find(pcores.begin(), pcores.end(), core.cpus[0]) != pcores.end() ? 1 : 0;
             cores.push_back(core);
         }
-        if (!cores.empty()) nodes.push_back(cores);
+        if (!cores.empty()) {
+            nodes.push_back(cores);
+            if (node_ids) node_ids->push_back(n);   // (the logical part index is not always the kernel's node id)
+        }
     }
 #endif
     if (nodes.empty()) {
         std::vector<os::Core> all;
         for (unsigned c = 0; c < std::max(1u, std::thread::hardware_concurrency() / 2); ++c) all.push_back({{(int) c}, 0});
         nodes.push_back(all);
+        if (node_ids) node_ids->push_back(0);
     }
     return nodes;
 }
@@ -1538,6 +1545,10 @@ struct Model::Impl {
     std::vector<std::unique_ptr<Pool>> pools;   // one per NUMA node, its workers on that node's cores
     std::vector<std::vector<int>> cores;        // each node's physical cores
     std::vector<std::vector<os::Core>> core_threads;   // ... each with its logical CPUs and efficiency class
+    std::vector<int> core_node_ids;              // kernel NUMA ids parallel to core_threads (e.g. 0, 8, not 0, 1)
+    int part_node(int part) const {
+        return part >= 0 && (size_t) part < core_node_ids.size() ? core_node_ids[(size_t) part] : part;
+    }
     std::string lane_name = "cores";            // the CPU lane's pools: which of lane_cfgs() (tune_lane picks one)
     std::string lane_report;                    // what tune_lane measured
     int NH = 1;                                 // the CPU lane's parts of an expert (the NUMA nodes)
@@ -2290,6 +2301,10 @@ struct Model::Impl {
             if (m.dev < 0 || (size_t) m.dev >= prof_pool.size()) continue;
             if (cudaSetDevice(m.dev) == cudaSuccess) (void) cudaEventDestroy(m.ev);
         }
+        for (const auto& kv : small_graphs) {
+            if (cudaSetDevice(kv.first.dev) == cudaSuccess) (void) cudaGraphExecDestroy(kv.second);
+        }
+        small_graphs.clear();
         for (Dev& d : devs) {
             cudaSetDevice(d.id);
             for (void* p : d.allocs) cudaFree(p);
@@ -4012,7 +4027,7 @@ struct Model::Impl {
             return false;
 #endif
         }();
-        core_threads = node_threads();
+        core_threads = node_threads(&core_node_ids);
         cores.clear();
         for (const auto& n : core_threads) {
             cores.emplace_back();
@@ -6306,10 +6321,11 @@ struct Model::Impl {
                 const int n_parts = n_host + (l.spare_vram >= 0 ? 1 : 0);   // (+ the cache's spare)
                 const size_t bytes = (size_t) n_parts * l.hl.bytes;
                 for (int X = 0; X < NH; ++X) {
-                    void* m = node_map(bytes, X, NH);
+                    const int node = part_node(X);
+                    void* m = node_map(bytes, node, NH);
                     if (m == nullptr) {
                         err = "host memory for layer " + std::to_string(l.il) + "'s " + std::to_string(n_host) +
-                              " CPU experts (" + std::to_string(bytes >> 20) + " MiB on node " + std::to_string(X) + ")";
+                              " CPU experts (" + std::to_string(bytes >> 20) + " MiB on node " + std::to_string(node) + ")";
                         return false;
                     }
                     host_maps.emplace_back(m, bytes);
@@ -6683,8 +6699,9 @@ struct Model::Impl {
             const bool huge = huge_arena;
             bool ok = true;
             for (int X = 0; X < NH && ok; ++X) {
+                const int node = part_node(X);
                 size_t got = bytes;
-                base[(size_t) X] = (uint8_t*) (huge ? os::huge_alloc(bytes, &got) : node_map(bytes, X, NH));
+                base[(size_t) X] = (uint8_t*) (huge ? os::huge_alloc(bytes, &got) : node_map(bytes, node, NH));
                 if (huge && base[(size_t) X] == nullptr) {   // no pool on this machine: the ordinary arena instead
                     static bool warned = false;
                     if (!warned) {
@@ -6694,7 +6711,7 @@ struct Model::Impl {
                     }
                     arena_all_huge = false;
                     got = bytes;
-                    base[(size_t) X] = (uint8_t*) node_map(bytes, X, NH);
+                    base[(size_t) X] = (uint8_t*) node_map(bytes, node, NH);
                 }
                 ok = base[(size_t) X] != nullptr;
                 if (ok) {
@@ -11763,6 +11780,155 @@ struct Model::Impl {
         }
         return true;
     }
+    // DS4_SMALL_GRAPHS: capture the position-independent attention chunks once per (device,
+    // layer, T, residual-buffer pair) and replay them with one cudaGraphLaunch instead of
+    // a sequence of individual launches.  The per-token position stays outside the graph.
+    struct SmallGraphKey {
+        int dev, layer, kind, T;
+        unsigned long long h, h2;
+        bool operator<(const SmallGraphKey& o) const {
+            if (dev != o.dev) return dev < o.dev;
+            if (layer != o.layer) return layer < o.layer;
+            if (kind != o.kind) return kind < o.kind;
+            if (T != o.T) return T < o.T;
+            if (h != o.h) return h < o.h;
+            return h2 < o.h2;
+        }
+    };
+    std::map<SmallGraphKey, cudaGraphExec_t> small_graphs;
+    std::mutex small_graph_mu;
+    static bool small_graphs_on(int kind = -1) {
+        static const int mask = [] {
+            const char* v = std::getenv("DS4_SMALL_GRAPHS");
+            return v != nullptr ? std::atoi(v) : 0;
+        }();
+        return kind < 0 ? mask != 0 : (mask & (1 << kind)) != 0;
+    }
+    static bool small_graph_debug() {
+        static const bool on = std::getenv("DS4_SMALL_GRAPHS_DEBUG") != nullptr;
+        return on;
+    }
+    static bool small_graph_check() {
+        static const bool on = std::getenv("DS4_SMALL_GRAPHS_CHECK") != nullptr;
+        return on;
+    }
+    template <class F>
+    bool run_small_graph(int kind, const Layer& l, Dev& d, int T, cudaStream_t s, std::string& err, F&& body) {
+        if (!small_graphs_on(kind)) return body();
+        SmallGraphKey key{d.id, l.il, kind, T, (unsigned long long) (uintptr_t) d.h,
+                          (unsigned long long) (uintptr_t) d.h2};
+        cudaGraphExec_t hit = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(small_graph_mu);
+            auto it = small_graphs.find(key);
+            if (it != small_graphs.end()) hit = it->second;
+        }
+        if (hit != nullptr) {   // launch/sync must run unlocked: another GPU's worker may need to enqueue a handoff
+            if (small_graph_debug())
+                std::fprintf(stderr, "ds4: SG replay begin kind %d layer %d dev %d T %d\n", kind, l.il, d.id, T);
+            const cudaError_t ce = cudaGraphLaunch(hit, s);
+            if (ce != cudaSuccess) {
+                err = std::string("small cudaGraphLaunch: ") + cudaGetErrorString(ce);
+                return false;
+            }
+            if (std::getenv("DS4_SMALL_GRAPHS_SYNC") != nullptr) {
+                const cudaError_t se = cudaStreamSynchronize(s);
+                if (se != cudaSuccess) {
+                    err = std::string("small cudaStreamSynchronize(replay): ") + cudaGetErrorString(se);
+                    return false;
+                }
+                if (small_graph_debug()) std::fprintf(stderr, "ds4: SG replay done kind %d layer %d\n", kind, l.il);
+            }
+            static std::atomic<long long> hits{0};
+            const long long n = hits.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (n == 1 || n % 4096 == 0)
+                std::fprintf(stderr, "ds4: SMALL_GRAPH replay %lld calls (kind %d layer %d T %d)\n", n, kind, l.il, T);
+            return true;
+        }
+        // A new shape is captured for the first time while other graph launches may still be in
+        // flight on this stream (and its GPU hand-offs may need other workers to enqueue theirs).
+        // Drained first, outside any lock: capture is then safe; steady-state hits above do not wait.
+        cudaError_t ce = cudaStreamSynchronize(s);
+        if (ce != cudaSuccess) {
+            err = std::string("small cudaStreamSynchronize(capture): ") + cudaGetErrorString(ce);
+            return false;
+        }
+        ce = cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal);
+        if (ce != cudaSuccess) {
+            err = std::string("small cudaStreamBeginCapture: ") + cudaGetErrorString(ce);
+            return false;
+        }
+        if (!body()) {
+            cudaGraph_t g = nullptr;
+            (void) cudaStreamEndCapture(s, &g);
+            if (g != nullptr) (void) cudaGraphDestroy(g);
+            return false;
+        }
+        cudaGraph_t g = nullptr;
+        ce = cudaStreamEndCapture(s, &g);
+        if (ce != cudaSuccess) {
+            err = std::string("small cudaStreamEndCapture: ") + cudaGetErrorString(ce);
+            return false;
+        }
+        cudaGraphExec_t ex = nullptr;
+        ce = cudaGraphInstantiate(&ex, g, nullptr, nullptr, 0);
+        size_t nodes = 0;
+        if (ce == cudaSuccess) (void) cudaGraphGetNodes(g, nullptr, &nodes);
+        (void) cudaGraphDestroy(g);
+        if (ce != cudaSuccess) {
+            err = std::string("small cudaGraphInstantiate: ") + cudaGetErrorString(ce);
+            return false;
+        }
+        ce = cudaGraphLaunch(ex, s);
+        if (ce != cudaSuccess) {
+            err = std::string("small cudaGraphLaunch(first): ") + cudaGetErrorString(ce);
+            (void) cudaGraphExecDestroy(ex);
+            return false;
+        }
+        if (std::getenv("DS4_SMALL_GRAPHS_SYNC") != nullptr) {
+            if (small_graph_debug())
+                std::fprintf(stderr, "ds4: SG first launch begin kind %d layer %d dev %d T %d\n", kind, l.il, d.id, T);
+            const cudaError_t se = cudaStreamSynchronize(s);
+            if (se != cudaSuccess) {
+                err = std::string("small cudaStreamSynchronize(first): ") + cudaGetErrorString(se);
+                (void) cudaGraphExecDestroy(ex);
+                return false;
+            }
+            if (small_graph_debug()) std::fprintf(stderr, "ds4: SG first launch done kind %d layer %d\n", kind, l.il);
+        }
+        {
+            std::lock_guard<std::mutex> lk(small_graph_mu);
+            small_graphs.emplace(key, ex);
+        }
+        static std::atomic<long long> captures{0};
+        const long long n = captures.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n == 1 || n % 256 == 0)
+            std::fprintf(stderr, "ds4: SMALL_GRAPH captured %lld graphs (kind %d layer %d dev %d T %d nodes %zu)\n",
+                         n, kind, l.il, d.id, T, nodes);
+        return true;
+    }
+    bool sg_snapshot(Dev& d, cudaStream_t s, const std::vector<std::pair<const void*, size_t>>& bufs,
+                     std::vector<uint8_t>& out) {
+        size_t total = 0;
+        for (const auto& p : bufs) total += p.second;
+        out.resize(total);
+        size_t off = 0;
+        for (const auto& p : bufs) {
+            if (p.second == 0) continue;
+            cudaError_t ce = cudaMemcpyAsync(out.data() + off, p.first, p.second, cudaMemcpyDeviceToHost, s);
+            if (ce != cudaSuccess) {
+                std::fprintf(stderr, "ds4: SMALL_GRAPH check memcpy: %s\n", cudaGetErrorString(ce));
+                return false;
+            }
+            off += p.second;
+        }
+        cudaError_t ce = cudaStreamSynchronize(s);
+        if (ce != cudaSuccess) {
+            std::fprintf(stderr, "ds4: SMALL_GRAPH check sync: %s\n", cudaGetErrorString(ce));
+            return false;
+        }
+        return true;
+    }
     bool mv_n(Dev& d, x3::MvJob* j, int n, std::string& err) {
         for (int a = 0; a < n; a += x3::kMaxMvJobs)
             if (!mv_any(j + a, std::min(x3::kMaxMvJobs, n - a), d.st)) {
@@ -15283,6 +15449,8 @@ struct Model::Impl {
         dump_sub(d, "h_in", l.il, p0, T, d.h, (size_t) T * H * D * 4);
         dump_sub(d, "ring_in", l.il, p0, T, l.win, (size_t) g.win * kv_row_bytes(kKvFp8, HD));
         // attention
+        const bool sg_attn = small_graphs_on() && nm == 1 && !l.mtp && wp.nrow == 0 && NHL > 0 && T <= kWin;
+        auto attention_proj = [&]() -> bool {
 #if defined(STRATA_METAL)
         hc_mix_split(d.h, l.hca_fn, H * D, (2 + H) * H, T, g.eps, d.mix, l.hca_scale, l.hca_base, H,
                      g.sinkhorn, g.hc_eps, d.a_pre, d.a_post, d.a_comb, s);
@@ -15325,6 +15493,36 @@ struct Model::Impl {
         dump_sub(d, "qr", l.il, p0, T, d.qr, (size_t) T * g.q_lora * 4);
         if (NHL > 0) {
             if (!mv(d, {job(l.wq_b, d.qr, d.q, T, g.q_lora, HQ)}, err)) return false;
+        }
+            return true;
+        };
+        if (sg_attn) {
+            if (!run_small_graph(0, l, d, T, s, err, attention_proj)) return false;
+            if (small_graph_check()) {
+                auto snap = [&](std::vector<uint8_t>& o) {
+                    std::vector<std::pair<const void*, size_t>> b = {
+                        {d.mix, (size_t) T * 32 * 4}, {d.a_pre, (size_t) T * 8 * 4},
+                        {d.a_post, (size_t) T * 8 * 4}, {d.a_comb, (size_t) T * 64 * 4},
+                        {d.pre, (size_t) T * 8 * 4}, {d.x, (size_t) T * D * 4},
+                        {d.qr, (size_t) T * g.q_lora * 4}, {d.kvr, (size_t) T * HD * 4},
+                        {d.q, (size_t) T * HQ * 4}};
+                    if (l.kv_src) b.push_back({d.ckr, (size_t) T * HD * 4});
+                    if (l.kv_src && l.ratio > 1) b.push_back({d.cgr, (size_t) T * HD * 4});
+                    return sg_snapshot(d, s, b, o);
+                };
+                std::vector<uint8_t> v0, v1;
+                if (!snap(v0) || !attention_proj() || !snap(v1)) return false;
+                static std::atomic<long long> checked{0}, diffs{0};
+                const bool bad = v0 != v1;
+                if (bad) ++diffs;
+                const long long n = ++checked;
+                if (bad || n == 1 || n % 256 == 0)
+                    std::fprintf(stderr, "ds4: SMALL_GRAPH check kind 0: %lld calls, %lld differed%s\n", n,
+                                 diffs.load(), bad ? " (buffers differ)" : "");
+                if (bad) { err = "SMALL_GRAPH check kind 0 differed"; return false; }
+            }
+        } else if (!attention_proj()) return false;
+        if (NHL > 0) {
 #if DS4_HAS_SM120_WAVE2
             sm120::invalidate_q8();
 #endif

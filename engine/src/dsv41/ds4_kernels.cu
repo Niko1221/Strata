@@ -2179,7 +2179,7 @@ int cdiv(int a, int b) { return (a + b - 1) / b; }
 namespace {
 
 // ---- the split-KV attention's scratch: a device allocation a (device, stream), made on first use and kept
-constexpr int kSplitG = 4, kSplitR = 40, kSplitCap = 24, kSplitMaxT = 5;
+constexpr int kSplitG = 4, kSplitR = 24, kSplitCap = 40, kSplitMaxT = 5;
 bool split_enabled() {
     static const bool on = [] {
         const char* e = std::getenv("DS4_ATTN_SPLIT");
