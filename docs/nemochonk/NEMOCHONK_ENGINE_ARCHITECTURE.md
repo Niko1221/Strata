@@ -102,3 +102,16 @@
    - Replicates the `~4.95 GiB` trunk and partitions all `3,584` (`28 × 128`) experts disjointly across `2` or `4` GPUs via `STRP` heat + byte 2-opt balancing (`< 1%` skew, `100%` VRAM residency with `0` PCIe misses for `Compact` on `2× 24 GB` and `Ultra` on `2× 32 GB` / `4× 16 GB`), sharding `SharedExpert` across ranks and exchanging `1,536 B/row` `BF16` `768`-dim latents (`4×` smaller than `3,072`-dim) with routing-bitmap skip and deterministic rank-order reduction (`EP-1 == EP-2 == EP-4`).
 2. **Root Build Integration & Zero-Day `.strata` Pack Verifier (`STRATA_BUILD_NEMOCHONK`, `--verify-pack`, `nemochonk_pack_audit.py`):**
    - Top-level `engine/CMakeLists.txt` (`STRATA_BUILD_NEMOCHONK=ON`) builds `strata-nemochonk` cleanly with zero external runtime dependencies beyond `zstd` and OS threads; `NemoChonkPackVerifier` and `tools/nemochonk_pack_audit.py` audit all 4 release profiles (`TieredCore`, `UnifiedCore`, `VisionShard`, `DrafterShard`), `16 KiB` alignments, Section-5 golden vectors, and streaming FIPS 180-4 SHA-256 digests.
+
+## Optional output LoRA in the ncx CUDA server
+
+Append `--head-lora /path/to/adapter.gguf` to the engine arguments, once per
+adapter (up to eight). Use a trusted NemoChonk GGUF with positive alpha and
+only `output.weight.lora_a` and `output.weight.lora_b` (F16/F32, rank 1–64).
+Each rank uses about 1 MiB on Nano. All adapters start disabled.
+
+In `/v1/chat/completions`, send e.g. `"lora": [{"id": 0, "scale": 1.0}]`.
+IDs follow load order from zero. Scales range from 0 to 2. An omitted ID,
+an empty list or a missing field leaves the corresponding adapters off.
+Each selected adapter adds `scale * alpha / rank * B(Ah)` to all target rows
+including speculative verification. The draft proxy and KV cache are unchanged.

@@ -11,6 +11,8 @@
 //   ncx golden  --model PACK --prompts prompts.json --out DIR [--max-prompts N]   teacher-forced top-64 + lse per position
 //   ncx dumptaps --model PACK --ids ... --taps DIR    streams after every block (first 24 tokens), float32
 #include "nc_kernels.cuh"
+#include "nc_gguf.hpp"
+#include <cfloat>
 #include "nc_sampling.hpp"
 #include "strata/core/serve_stop_bound.hpp"
 #include "ncx_arch.hpp"
@@ -481,6 +483,9 @@ struct Engine {
         if (st2) (void)cudaStreamSynchronize(st2);
         if (st3) (void)cudaStreamSynchronize(st3);
         if (st) (void)cudaStreamSynchronize(st);
+        for (auto& l : head_loras) { cudaFree(l.a); cudaFree(l.b); }
+        if (lora_input) cudaFree(lora_input);
+        if (lora_tmp) cudaFree(lora_tmp);
         if (sm120_ready && (sm120_kv_planar || sm120_planar_kv_store_hits > 0 || sm120_planar_kv_attn_hits > 0)) {
             std::fprintf(stderr, "[ncx-sm120] DISPATCH_SUMMARY planar_kv_store=%llu planar_kv_attn=%llu\n",
                          (unsigned long long)sm120_planar_kv_store_hits,
@@ -542,6 +547,14 @@ struct Engine {
     cublasHandle_t cb = nullptr;
     std::vector<Layer> L;
     QLin lm_head;
+
+    struct HeadLoRA {
+        int rank;
+        float gain, scale;
+        float *a, *b;
+    };
+    std::vector<HeadLoRA> head_loras;
+    float *lora_input = nullptr, *lora_tmp = nullptr;
     bf16 *final_norm = nullptr, *ones768 = nullptr;
     std::vector<uint8_t> emb_host;
     const ncx::Tensor* embed_t = nullptr;  // embedding rows are decoded on demand (host gather -> GPU decode)
@@ -1010,6 +1023,35 @@ struct Engine {
     bf16* d_final_h = nullptr;
     float* d_logits = nullptr;
     int logit_rows = 0;
+    std::vector<std::string> head_lora_paths;
+
+    bool load_head_lora(const std::string& path) {
+        NcGgufDir file;
+        std::string err;
+        if (!file.open(path, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return false; }
+        auto is = [&](const char* key, const char* value) {
+            auto m = file.get_meta(key);
+            return m && m->str == value;
+        };
+        const auto *a = file.find("output.weight.lora_a"), *b = file.find("output.weight.lora_b");
+        const auto* alpha = file.get_meta("adapter.lora.alpha");
+        if (!is("general.architecture", "nemochonk") || !is("general.type", "adapter") || !is("adapter.type", "lora") ||
+            !alpha || alpha->type != 6 || !(alpha->f64 > 0 && alpha->f64 <= FLT_MAX) ||
+            file.tensors().size() != 2 || !a || !b || a->gguf_type > 1 || b->gguf_type > 1 ||
+            a->dims.size() != 2 || b->dims.size() != 2 || a->dims[0] != H || b->dims[1] != VOCAB ||
+            a->dims[1] < 1 || a->dims[1] > 64 || a->dims[1] != b->dims[0]) return false;
+        const int rank = int(a->dims[1]);
+        auto upload = [&](const char* name) -> float* {
+            std::vector<float> w;
+            if (!file.read_tensor_f32(name, w, err)) return nullptr;
+            for (float x : w) if (!std::isfinite(x)) return nullptr;
+            auto* gpu = dalloc<float>(w.size());
+            CK(cudaMemcpy(gpu, w.data(), w.size() * sizeof(float), cudaMemcpyHostToDevice));
+            return gpu;
+        };
+        head_loras.push_back({rank, float(alpha->f64 / rank), 0, upload("output.weight.lora_a"), upload("output.weight.lora_b")});
+        return head_loras.back().a && head_loras.back().b;
+    }
 
     // ---- optional per-phase GPU timing (NCX_PROF=1): intervals between event marks attributed to the tag of the later mark
     bool use_graph = std::getenv("NCX_NO_GRAPH") == nullptr;
@@ -2461,6 +2503,13 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     d_idx_topk_scratch = dalloc<uint32_t>(idx_topk_scratch_words);
     logit_rows = want_golden ? std::min(Tmax, 128) : 8;
     d_logits = dalloc<float>((size_t)logit_rows * VOCAB);
+    if (!head_lora_paths.empty()) {
+        for (const auto& file : head_lora_paths) {
+            if (!load_head_lora(file)) { std::fprintf(stderr, "ncx: invalid output LoRA %s\n", file.c_str()); return false; }
+        }
+        lora_input = dalloc<float>(logit_rows * H);
+        lora_tmp = dalloc<float>(logit_rows * 64);
+    }
     d_xh = dalloc<float>((size_t)8 * 12288);
     wscratch_elems = std::max<size_t>(wscratch_elems, 1);
 #if !defined(STRATA_USE_HIP)
@@ -6987,6 +7036,23 @@ void Engine::logits(int row0, int n) {
     static const int dbg_skip = std::getenv("NCX_DBG_SKIP") ? std::atoi(std::getenv("NCX_DBG_SKIP")) : 0;
     if ((dbg_skip & 2) && n == 1) return;
     qlin_f32(lm_head, d_final_h + (size_t)row0 * H, n, d_logits);
+#if !defined(STRATA_USE_HIP)
+    // Target rows include speculative verification. The draft proxy stays unchanged.
+    bool converted = false;
+    for (const auto& l : head_loras) {
+        if (!l.scale) continue;
+        if (!converted) nc_bf16_to_f32(d_final_h + (size_t)row0 * H, lora_input, n * H, st);
+        converted = true;
+        const float one = 1, zero = 0, gain = l.scale * l.gain;
+        const int r = l.rank;
+        // GGUF stores the innermost dimension first. Compute tmp = A h, logits += gain B tmp.
+        if (cublasSgemm(cb, CUBLAS_OP_T, CUBLAS_OP_N, r, n, H, &one, l.a, H, lora_input, H, &zero, lora_tmp, r) != CUBLAS_STATUS_SUCCESS ||
+            cublasSgemm(cb, CUBLAS_OP_T, CUBLAS_OP_N, VOCAB, n, r, &gain, l.b, r, lora_tmp, r, &one, d_logits, VOCAB) != CUBLAS_STATUS_SUCCESS) {
+            std::fprintf(stderr, "ncx: output LoRA projection failed\n");
+            std::exit(2);
+        }
+    }
+#endif
 }
 
 #include "ncx_dmtp.inc"
@@ -7146,6 +7212,7 @@ int main(int argc, char** argv) {
     int cpu_experts_arg = -1, prefix_cache_arg = 1, max_ckpts_arg = 12;
     int conv_cache_mib_arg = -1, conv_cache_slots_arg = 12, conv_cache_min_tokens_arg = 1024;  // P09: -1 = auto (40% of free RAM up to 8 GiB, smaller on UMA); --conversation-cache-mib 0 disables
     std::string predict_arg;
+    std::vector<std::string> head_lora_paths;
     int spec_arg = -1;
     bool no_mtp_arg = false, no_look_arg = false, no_pred_arg = false;
     // strata-nemochonk compatible entry points: --version, --info FILE [--kv], --serve (flags in any order)
@@ -7219,6 +7286,19 @@ int main(int argc, char** argv) {
         else if (a == "--conversation-cache-min-tokens") conv_cache_min_tokens_arg = std::atoi(nx().c_str());
         else if (a == "--vision") vision_pack = nx();
         else if (a == "--vision-mode") vision_mode = nx();
+        else if (a == "--head-lora") {
+#if defined(STRATA_USE_HIP)
+            std::fprintf(stderr, "ncx: --head-lora requires CUDA\n");
+            return 2;
+#else
+            const auto path = nx();
+            if (cmd != "serve" || path.empty() || path.rfind("--", 0) == 0 || head_lora_paths.size() >= 8) {
+                std::fprintf(stderr, "ncx: --head-lora FILE requires --serve and accepts up to eight files\n");
+                return 2;
+            }
+            head_lora_paths.push_back(path);
+#endif
+        }
         else if (a == "--image") image_path = nx();
         else if (a == "--ids-file") ids_file = nx();
         else if (a == "--taps") taps = nx();
@@ -7300,6 +7380,7 @@ int main(int argc, char** argv) {
     }
     Engine e;
     e.kv_resident_arg = kv_resident_cli;
+    e.head_lora_paths = std::move(head_lora_paths);
     e.kv_grow_arg = kv_grow_cli;
     if (kv_arg_set) {
         e.kv_type = kv_arg;

@@ -554,6 +554,28 @@ def parse_stat(line: str) -> dict:
     return out
 
 
+def head_lora_keys(req: dict, count: int) -> str:
+    """Serialize only loaded IDs as a dense scale vector. Missing IDs are off."""
+    if 'lora' not in req:
+        return ''
+    items = req['lora']
+    if not isinstance(items, list) or len(items) > count or not 0 < count <= 8:
+        raise ValueError('lora requires a list of loaded adapters')
+    scales = [0.] * count
+    seen = set()
+    for item in items:
+        if not isinstance(item, dict) or set(item) != {'id', 'scale'}:
+            raise ValueError('lora entries must contain only id and scale')
+        index, value = item['id'], item['scale']
+        if type(index) is not int or not 0 <= index < count or index in seen:
+            raise ValueError('lora id must be loaded and unique')
+        if type(value) not in (int, float) or not 0 <= value <= 2:
+            raise ValueError('lora scale must be a number in [0, 2]')
+        seen.add(index)
+        scales[index] = float(value)
+    return ' head_lora=' + ','.join(map(str, scales))
+
+
 def refuse(engine, req: dict) -> None:
     """A request for something this engine cannot do is a 400 with the reason, never a silent difference in the answer.  min_p is supported."""
     if getattr(engine, "nemochonk_engine", False) is not True:
@@ -563,6 +585,7 @@ def refuse(engine, req: dict) -> None:
         raise ValueError(REFUSED["logprobs"])
     if not isinstance(req, dict):
         return
+    head_lora_keys(req, getattr(engine, "head_loras", 0))
     if req.get("logit_bias"):
         raise ValueError(REFUSED["logit_bias"])
     v = req.get("repetition_penalty")

@@ -80,5 +80,32 @@ class ContextMemoryError(unittest.TestCase):
         self.assertIsNone(eng.last_err)
 
 
+class HeadLoRATest(unittest.TestCase):
+    def test_scales_apply_to_just_one_request(self):
+        keys = server.StrataEngine.sampling_keys
+        options = dict(nemochonk=True, head_loras=2)
+        first = {"lora": [{"id": 1, "scale": 0.5}, {"id": 0, "scale": 1}]}
+        self.assertIn(" head_lora=1.0,0.5", keys(first, **options))
+        self.assertIn(" head_lora=0.0,0.5", keys({"lora": first["lora"][:1]}, **options))
+        self.assertIn(" head_lora=0.0,0.0", keys({"lora": []}, **options))
+        self.assertNotIn("head_lora", keys({}, **options))
+
+    def test_refuse_bad_selections_before_generation(self):
+        engine = object.__new__(server.StrataEngine)
+        engine.nemochonk_engine = True
+        item = {"id": 0, "scale": 1}
+        with self.assertRaises(ValueError):  # no capability from the engine
+            nemochonk_kind.refuse(engine, {"lora": [item]})
+        engine.head_loras = 2
+        nemochonk_kind.refuse(engine, {"lora": [item]})
+        for bad in (None, "path", [item, item], [dict(item, id=True)], [dict(item, id=2)],
+                    [dict(item, id=-1)], [dict(item, path="file")], [{}]):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                nemochonk_kind.refuse(engine, {"lora": bad})
+        for value in (-1, 3, False, "1", float("nan"), float("inf")):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                nemochonk_kind.refuse(engine, {"lora": [dict(item, scale=value)]})
+
+
 if __name__ == "__main__":
     unittest.main()
