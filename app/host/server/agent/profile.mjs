@@ -441,11 +441,17 @@ export function buildProfile({ guardLocal = false, goalEngine, efficiencyHook, w
     modelTimeoutS > 0 && s && typeof s === 'object' && (s.timeoutSec ?? s.timeout_s ?? s.timeout ?? s.toolCallTimeoutMs) == null ? { ...s, timeout_s: modelTimeoutS } : s]));
   const own = (kind, on, more) => on && tools.toolFile ? [serverRow(`strata-${kind}`, [CUSTOM_TOOLS_SCRIPT, kind, tools.toolFile], more)] : [];
   const hostRows = [...hostRow('strata-visual-browser', 'visual-browser-mcp.mjs', visualBrowser, env), ...hostRow('strata-memory', 'strata-memory-mcp.mjs', cognitiveMemory, env)];
+  const adminEnv = (() => {
+    if (!tools.runAsAdminEnabled || !process.env.STRATA_SHELL_BRIDGE || !process.env.STRATA_SHELL_TOKEN) return {};
+    env.STRATA_ADMIN_BRIDGE_URL = String(process.env.STRATA_SHELL_BRIDGE);
+    env.STRATA_ADMIN_BRIDGE_TOKEN = String(process.env.STRATA_SHELL_TOKEN);
+    return { env: { STRATA_SHELL_BRIDGE: fromEnv('STRATA_ADMIN_BRIDGE_URL'), STRATA_SHELL_TOKEN: fromEnv('STRATA_ADMIN_BRIDGE_TOKEN') } };
+  })();
   const ownRows = [...own('instructions', tools.hasInstructionTools), ...own('commands', tools.hasCommandTools, { toolCallTimeoutMs: 3_615_000 }),
     // Playwright's tool server on the person's own Chrome or Edge, in a separate empty profile.
     ...(tools.browserEnabled && tools.browserPath && tools.browserCli ? [serverRow('browser', ['--import', new URL('../safe-rm.mjs', import.meta.url).href, tools.browserCli, '--browser', 'chromium', '--isolated', ...(process.env.STRATA_BROWSER_HEADLESS === '1' ? ['--headless'] : []), '--executable-path', tools.browserPath])] : []),
     ...hostRows,
-    ...(tools.runAsAdminEnabled ? [serverRow('strata-admin', [ADMIN_TOOL_SCRIPT], { toolCallTimeoutMs: 135_000 })] : [])];
+    ...(tools.runAsAdminEnabled ? [serverRow('strata-admin', [ADMIN_TOOL_SCRIPT], { toolCallTimeoutMs: 135_000, ...adminEnv })] : [])];
   const mcp = mcpRows({ ...modelServers, ...(tools.servers ?? {}) }, mcpEnv, mcpSkipped, ownRows.map(r => r.id));
   Object.assign(env, mcpEnv);
   // A keyed search service only with its key, never a half-set-up one.

@@ -44,6 +44,7 @@ mod desktoplog;
 mod identity;
 mod recovery;
 mod shell;
+mod win32_bridge;
 // Plain std, built on every platform so its decisions are tested everywhere; only the Linux window process uses it.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod fontguard;
@@ -734,6 +735,7 @@ fn host_command(res: &Path, port: u16, shutdown_token: &str, window_token: &str)
     }
     apply_runtime_policy(&mut cmd, res);
     apply_host_proxy_env(&mut cmd);
+    apply_win32_startup_env(&mut cmd);
     hide_console(&mut cmd);
     if let Some(notice) = PORT_NOTICE.lock().unwrap().clone() {
         cmd.env("STRATA_PORT_NOTICE", notice);
@@ -884,6 +886,68 @@ fn packaged_resource_dir(exe: &Path) -> Option<PathBuf> {
         .into_iter()
         .find(|p| p.join("host").join("server").join("index.mjs").exists())
 }
+
+/// Parse `--stop-install-dir <dir>` (or `--stop-install-dir=<dir>`) for NSIS native process cleanup (#12270).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn stop_install_dir_arg(args: &[String]) -> Option<String> {
+    let mut iter = args.iter().skip(1);
+    while let Some(a) = iter.next() {
+        if a == "--stop-install-dir" {
+            return iter.next().cloned().filter(|v| !v.trim().is_empty());
+        }
+        if let Some(rest) = a.strip_prefix("--stop-install-dir=") {
+            if !rest.trim().is_empty() {
+                return Some(rest.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Parse optional `--self-pid <pid>` (or `--self-pid=<pid>`) paired with `--stop-install-dir`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn self_pid_arg(args: &[String]) -> Option<u32> {
+    let mut iter = args.iter().skip(1);
+    while let Some(a) = iter.next() {
+        if a == "--self-pid" {
+            return iter.next().and_then(|v| v.trim().parse::<u32>().ok());
+        }
+        if let Some(rest) = a.strip_prefix("--self-pid=") {
+            return rest.trim().parse::<u32>().ok();
+        }
+    }
+    None
+}
+
+/// Windows: export native Known Folders, OEM/ANSI codepages, and present display PCI vendor IDs so the App Host
+/// resolves them synchronously at boot with zero PowerShell spawns (#12270).
+#[cfg(windows)]
+fn apply_win32_startup_env(cmd: &mut Command) {
+    let kf = win32_bridge::known_folders();
+    if let Some(docs) = kf.documents {
+        cmd.env("STRATA_KNOWN_DOCUMENTS", docs);
+    }
+    if let Some(app_data) = kf.app_data {
+        cmd.env("STRATA_KNOWN_APPDATA", app_data);
+    }
+    if let Some(local_app_data) = kf.local_app_data {
+        cmd.env("STRATA_KNOWN_LOCALAPPDATA", local_app_data);
+    }
+    let (oem_cp, acp) = win32_bridge::codepages();
+    if oem_cp > 0 {
+        cmd.env("STRATA_WIN32_OEMCP", oem_cp.to_string());
+    }
+    if acp > 0 {
+        cmd.env("STRATA_WIN32_ACP", acp.to_string());
+    }
+    let vendors = win32_bridge::present_display_vendors();
+    if !vendors.is_empty() {
+        cmd.env("STRATA_WIN32_DISPLAY_VENDORS", vendors.join(","));
+    }
+}
+
+#[cfg(not(windows))]
+fn apply_win32_startup_env(_cmd: &mut Command) {}
 
 /// Parse `--self-test[=path]`; returns the report path when the flag is present.
 fn self_test_path(args: &[String]) -> Option<String> {
@@ -1125,6 +1189,12 @@ fn main() {
     // at the screen — the lesson from the Electron attempt, where a packaged app that never started
     // its host hung with no output at all.
     let args: Vec<String> = std::env::args().collect();
+    #[cfg(windows)]
+    if let Some(dir) = stop_install_dir_arg(&args) {
+        let self_pid = self_pid_arg(&args);
+        let _ = win32_bridge::stop_install_dir(&dir, self_pid);
+        std::process::exit(0);
+    }
     // Windows and macOS: the run log and the panic hook come first, before anything that can fail. A start that goes wrong then leaves a
     // log, a crash file and a message box instead of a process that is gone with 0xc0000409 and nothing else (Linux: supervisor.rs).
     #[cfg(not(target_os = "linux"))]
