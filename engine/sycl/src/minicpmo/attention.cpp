@@ -120,17 +120,17 @@ void attention(sycl::queue& q, Workspace& w, const Layer& l, State& s, int rows,
             const int lane = int(sg.get_local_linear_id()), warp = int(sg.get_group_linear_id());
             const int d = int(it.get_local_linear_id());
             const int group0 = kv_line * repeat * splits + group % splits;
-            float mx[repeat], sums[repeat], acc[repeat]{};
+            float acc[repeat]{};
 #pragma unroll
             for (int r = 0; r < repeat; ++r) {
-                mx[r] = -std::numeric_limits<float>::infinity();
                 queries[r * Dim + d] = qf[(kv_line * repeat + r) * Dim + d];
             }
             it.barrier(sycl::access::fence_space::local_space);
             for (int k = warp; k < end; k += Dim / 16) {
                 float dot[repeat]{};
 #pragma unroll
-                for (int j = lane; j < Dim; j += 16) {
+                for (int u = 0; u < Dim / 16; ++u) {
+                    const int j = u * 16 + lane;
                     const float v = float(kc[base + k * Dim + j]);
 #pragma unroll
                     for (int r = 0; r < repeat; ++r)
@@ -139,32 +139,56 @@ void attention(sycl::queue& q, Workspace& w, const Layer& l, State& s, int rows,
 #pragma unroll
                 for (int r = 0; r < repeat; ++r) {
                     const float a = sycl::reduce_over_group(sg, dot[r], sycl::plus<float>()) * (1.f / 16);
-                    if (lane == 0) scores[r * KeyTile + k] = a;
-                    mx[r] = sycl::fmax(mx[r], a);
+                    if (lane == 0) scores[k * repeat + r] = a;
                 }
             }
             it.barrier(sycl::access::fence_space::local_space);
+            // One subgroup handles one head. Each of its first eight lanes
+            // owns a 16-key subtotal, preserving the two-stage SIMD16 sum.
+            // Reuse the query scratch for the two values needed by the merge.
+            if (warp < repeat) {
+                const int r = warp;
+                static_assert(KeyTile % 16 == 0 && KeyTile <= 16 * 16 && repeat <= Dim / 16);
+                constexpr int strips = KeyTile / 16;
+                float row[strips];
+                float m = -std::numeric_limits<float>::infinity();
 #pragma unroll
-            for (int r = 0; r < repeat; ++r) {
-                mx[r] = sycl::reduce_over_group(it.get_group(), mx[r], sycl::maximum<float>());
-                float v = 0;
-                if (d < end) scores[r * KeyTile + d] = v = sycl::exp(scores[r * KeyTile + d] - mx[r]);
-                sums[r] = sycl::reduce_over_group(it.get_group(), v, sycl::plus<float>());
+                for (int i = 0; i < strips; ++i) {
+                    const int k = i * 16 + lane;
+                    row[i] = k < end ? scores[k * repeat + r] : -std::numeric_limits<float>::infinity();
+                    m = sycl::fmax(m, row[i]);
+                }
+                m = sycl::reduce_over_group(sg, m, sycl::maximum<float>());
+                float term = 0.f;
+#pragma unroll
+                for (int i = 0; i < strips; ++i) {
+                    const int k = i * 16 + lane;
+                    const float v = sycl::exp(row[i] - m);
+                    if (k < end) scores[k * repeat + r] = v;
+                    const float a = sycl::reduce_over_group(sg, v, sycl::plus<float>());
+                    if (lane == i) term = a;
+                }
+                const float sum = sycl::reduce_over_group(sg, term, sycl::plus<float>());
+                if (lane == 0) {
+                    queries[r] = m;
+                    queries[repeat + r] = sum;
+                }
             }
             it.barrier(sycl::access::fence_space::local_space);
+#pragma unroll 16
             for (int k = 0; k < end; ++k) {
                 const float v = float(vc[base + k * Dim + d]);
 #pragma unroll
                 for (int r = 0; r < repeat; ++r)
-                    acc[r] = sycl::fma(scores[r * KeyTile + k], v, acc[r]);
+                    acc[r] = sycl::fma(scores[k * repeat + r], v, acc[r]);
             }
 #pragma unroll
             for (int r = 0; r < repeat; ++r) {
                 auto* part = parts + size_t(group0 + r * splits) * stride;
                 part[d] = acc[r];
                 if (d == 0) {
-                    part[Dim] = mx[r];
-                    part[Dim + 1] = sums[r];
+                    part[Dim] = queries[r];
+                    part[Dim + 1] = queries[repeat + r];
                 }
             }
         });
