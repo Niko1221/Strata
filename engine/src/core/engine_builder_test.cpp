@@ -144,6 +144,16 @@ int main() {
         CHECK(ok_res.plan.verification.kernel == Kernel::gen);
         CHECK(ok_res.plan.verification.rows == 12);
 
+        cfg.prepared.contract.max_kld = 0.012;
+        CHECK(cfg.prepared.valid());
+        const auto looser = EngineBuilder{}.with_contract(drift).with_scheduler(cfg).build();
+        CHECK(!looser && looser.error == BuildError::invalid_runtime_policy);
+
+        cfg.prepared.contract.max_kld = 0.004;
+        const auto tighter = EngineBuilder{}.with_contract(drift).with_scheduler(cfg).build();
+        CHECK(tighter.ok());
+        CHECK(tighter.plan.runtime_policy.prepared.contract.max_kld == 0.004);
+
         drift.drift_limits.needle_recall = 0.99;
         const auto bad_recall = EngineBuilder{}.with_contract(drift).with_scheduler(cfg).build();
         CHECK(!bad_recall && bad_recall.error == BuildError::evidence_missing);
