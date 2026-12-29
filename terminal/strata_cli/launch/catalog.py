@@ -40,6 +40,11 @@ def _merge_families(cat: Any, families: dict) -> dict:
     return all_fams
 
 
+def _all_families(cat: Any) -> dict:
+    """Every family setup knows. Reading the tables looks for local model files of each family, so a loop reads them once and passes them on."""
+    return _merge_families(cat, cat.tables()[1])
+
+
 class CatalogUnavailable(RuntimeError):
     """The installer files (setup.py, tools/strata_mcp.py) are not there; the message is for the user."""
 
@@ -726,13 +731,14 @@ class Catalog:
                     pass
             return total_b / 1e9
 
+        families = _all_families(self) if base is not None and rows else None
         for r in rows:
             if r.installed or r.verdict in (NO, DISK) or (own is not None and (r.family, r.model) == tuple(own)):
                 continue
             got = 0.0
             if base is not None:
                 try:
-                    folder = self.model_folder(base, r.family, r.model)
+                    folder = self.model_folder(base, r.family, r.model, families)
                     if r.family == "hy4-flash":
                         from strata_control import hy4_family, hy4_gguf
                         gguf_build = hy4_gguf.canonical(r.model)
@@ -867,31 +873,29 @@ class Catalog:
         fam = _merge_families(self, self.tables()[1]).get(family) or {}
         return f"{fam.get('name', family)}-{model.lower()}"
 
-    def tag_of(self, family: str, model: str, custom_id: str | None = None) -> str:
+    def tag_of(self, family: str, model: str, custom_id: str | None = None, families: dict | None = None) -> str:
         if custom_id:                                      # a custom build has a run config of its own, never the official one's
             return str(custom_id).lower()
-        _m, families, _c, _s = self.tables()
-        all_families = _merge_families(self, families)
+        all_families = _all_families(self) if families is None else families
         return (all_families[family].get("tag", "") + model).lower()
 
-    def model_folder(self, base: Path, family: str, model: str) -> Path:
+    def model_folder(self, base: Path, family: str, model: str, families: dict | None = None) -> Path:
         """The folder a model's files are in under `base/models`. setup.py names it with the case kept (`models/IQ3_S`), the run-config tag is
         lower case (`iq3_s`): on a case-sensitive disk the two are different folders, so the one that exists wins, and a folder that differs
         only in case is found (#3996). When none exists yet it is setup's own name, because that is where the download will go."""
-        return self.model_folder_trace(base, family, model)["folder"]
+        return self.model_folder_trace(base, family, model, families)["folder"]
 
-    def model_folder_trace(self, base: Path, family: str, model: str) -> dict:
+    def model_folder_trace(self, base: Path, family: str, model: str, families: dict | None = None) -> dict:
         """model_folder's lookup with its steps (#4887, `strata models explain`): {"folder", "rule", "tried": [{"path", "rule", "exists"}]}. rule: "exact" (setup's
         spelling), "lower" (the run-config tag), "case" (a folder that differs only in letter case) or "fallback" (none is there: setup's spelling, where a download goes)."""
-        _m, families, _c, _s = self.tables()
-        all_families = _merge_families(self, families)
+        all_families = _all_families(self) if families is None else families
         models = Path(base) / "models"
         fam_meta = all_families.get(family, {})
         if any(fam_meta.get(k) for k in ("hy4", "inkling", "ling32", "qwen4", "dsv41", "glimmer", "nemochonk")) or family in ("deepseek41", "glimmer", "nemochonk"):
             fam_dir = models / family
             return {"folder": fam_dir, "rule": "exact" if fam_dir.is_dir() else "fallback", "tried": [{"path": fam_dir, "rule": "exact", "exists": fam_dir.is_dir()}]}
         own = models / (all_families[family].get("tag", "") + model)
-        lower = models / self.tag_of(family, model)
+        lower = models / self.tag_of(family, model, families=all_families)
         tried = []
         for candidate, rule in ((own, "exact"), (lower, "lower")):
             if any(t["path"] == candidate for t in tried):

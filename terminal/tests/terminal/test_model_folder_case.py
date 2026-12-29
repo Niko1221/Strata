@@ -15,7 +15,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from strata_cli.launch import modelstate  # noqa: E402
-from strata_cli.launch.catalog import Catalog  # noqa: E402
+from strata_cli.launch.catalog import Catalog, ModelRow  # noqa: E402
 
 _real_is_dir = Path.is_dir
 
@@ -66,6 +66,13 @@ class ModelFolderCase(unittest.TestCase):
     def test_a_lower_case_folder_is_found_too(self):
         (self.data / "models" / "iq3_s").mkdir(parents=True)
         self.assertEqual(self.cat.model_folder(self.data, "qwen", "IQ3_S").name, "iq3_s")
+
+    def test_the_disk_check_reads_the_model_tables_once_for_the_whole_list(self):
+        rows = [ModelRow("qwen", "", m, m, "", 80.0, 0, 0, 0, "fits", "", False, False, False) for m in ("IQ3_S", "IQ4_S", "IQ2_S")]
+        with mock.patch.object(self.cat, "tables", wraps=self.cat.tables) as tables:
+            Catalog.apply_disk(self.cat, rows, {"disk_free_gb": 1.0})
+        self.assertEqual(tables.call_count, 1)
+        self.assertEqual([r.verdict for r in rows], ["disk"] * 3)
 
     def test_a_folder_that_differs_only_in_case_is_found(self):
         (self.data / "models" / "Iq3_S").mkdir(parents=True)
