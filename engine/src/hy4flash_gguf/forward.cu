@@ -11658,15 +11658,23 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                             return false;
                         }
                     }
-                    // Plan 3 S7: defer per-layer Engram waits (1->11->21->31) both on plain passes AND on
-                    // eager async/verify passes (only pre-wait all 4 tables when a whole-token CUDA graph will replay!).
-                    const bool will_replay_graph = graphs_enabled() && wk.warm &&
-                        ((async_option && wk.token_graph != nullptr) ||
+                    // Plan 3 S7: defer per-layer Engram waits (1->11->21->31) on plain/eager passes,
+                    // but ALWAYS pre-wait and pre-upload before whole-pass CUDA graph capture or replay
+                    // so no graph captures a cudaMemcpyAsync from stack-local engram_rows[il].data().
+                    const bool next_idx_engaged =
+                        wk.idx != nullptr && opt.cache != nullptr &&
+                        indexer_plan(g.idx_top_k, g.idx_kpool, g.idx_select_tail, base_pos, nt).engaged;
+                    const bool idx_will_flip =
+                        wk.idx != nullptr && !g_layer_major && next_idx_engaged != wk.idx_engaged;
+                    const bool will_use_graph = graphs_enabled() && wk.warm && !g_layer_major &&
+                        ((!idx_will_flip && async_option && (wk.token_graph != nullptr || wk.token_warm)) ||
                          (verify_prepare && nt >= 1 && nt <= DflyDrafter::kMaxK + 1 &&
-                          wk.verify_graphs[(std::size_t)(nt - 1) * 2 + (wk.idx_engaged ? 1 : 0)].exec != nullptr) ||
-                         (opt.speculative && opt.decode_equivalent && nt >= 1 && nt <= DflyDrafter::kMaxK + 1 &&
-                          wk.window_graph[nt].exec != nullptr));
-                    if (!will_replay_graph) {
+                          (wk.verify_graphs[(std::size_t)(nt - 1) * 2 + (next_idx_engaged ? 1 : 0)].exec != nullptr ||
+                           wk.verify_graphs[(std::size_t)(nt - 1) * 2 + (next_idx_engaged ? 1 : 0)].warm)) ||
+                         (!idx_will_flip && opt.speculative && opt.decode_equivalent &&
+                          nt >= 1 && nt <= DflyDrafter::kMaxK + 1 &&
+                          (wk.window_graph[nt].exec != nullptr || wk.window_graph[nt].warm)));
+                    if (!will_use_graph) {
                         engram_deferred_wait = true;
                         read = true;
                     } else {
@@ -12235,7 +12243,8 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     const bool verify_replay = verify_entry && verify_entry->exec;
     const bool verify_capturing = verify_entry && verify_entry->warm && !verify_replay;
     const bool token_replay = (token_path && pass_graph != nullptr) || verify_replay;
-    const bool token_capturing = (token_path && pass_warm && !token_replay) || verify_capturing;
+    const bool engram_inline_h2d = use_engram && (engram_deferred_wait || (!async_option && !verify_prepare));
+    const bool token_capturing = !engram_inline_h2d && ((token_path && pass_warm && !token_replay) || verify_capturing);
     struct TokenCaptureGuard {
         cudaStream_t stream;
         bool active = false;
