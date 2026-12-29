@@ -18,7 +18,9 @@
 // gemv.metal, whose lane reduction is quant.metal's lane_sum<LPR>, and lane_sum<32> IS simd_sum - which the frozen
 // wide tile {32, 1, 8, 2} selects, so the 12288-wide iHC matvec and the LM head go through it.  There, stability
 // across window sizes is a property the T-invariance tests check on this device, not a specified order.
+#if defined(HY4_STRICT_FP_DUMP)
 #pragma METAL fp contract(off)
+#endif
 
 #define HY4_FLASH_TG 256                 // threads per thread group for the row kernels
 #define HY4_FLASH_TG_SG (HY4_FLASH_TG / 32)    // simdgroups in one of them

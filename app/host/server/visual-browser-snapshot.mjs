@@ -36,7 +36,7 @@ export const SNAPSHOT_EXPRESSION = `(() => {
     '[onclick]',
   ].join(',');
 
-  const landmarkSelector = 'h1, h2, h3, nav, header, main, section, article, form, footer, canvas, svg, img[alt]';
+  const landmarkSelector = '[role="dialog"], [role="alert"], [role="status"], dialog, h1, h2, h3, nav, header, main, section, article, form, footer, canvas, svg, img[alt]';
 
   const isVisible = (el) => {
     const style = window.getComputedStyle(el);
@@ -109,7 +109,11 @@ export const SNAPSHOT_EXPRESSION = `(() => {
       if (el.value) item.value = clean(el.value, 100);
       if ('placeholder' in el && el.placeholder) item.placeholder = clean(el.placeholder, 80);
     }
-    if ('disabled' in el && el.disabled) item.disabled = true;
+    if (el.matches(':disabled') || el.getAttribute('aria-disabled') === 'true') item.disabled = true;
+    for (const attr of ['checked', 'expanded', 'selected', 'pressed']) {
+      const value = el.getAttribute('aria-' + attr);
+      if (value === 'true' || value === 'false') item[attr] = value === 'true';
+    }
     if (el instanceof HTMLInputElement && (el.type === 'checkbox' || el.type === 'radio')) item.checked = el.checked;
     elements.push(item);
   };
@@ -149,11 +153,38 @@ export function resolveRefExpression(ref) {
     return {
       ref: '${cleanRef}',
       tag: el.tagName.toLowerCase(),
-      type: el.getAttribute('type') || '',
+      type: (el.getAttribute('type') || '').toLowerCase(),
       label,
       rect: { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) },
       center: { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) },
     };
+  })()`;
+}
+
+/** The start of a script that changes a field: `el` with the focus, or an answer when the page drew it again or holds it locked. A page may unlock a field when it gets the focus.
+ *  `again`: script for the field that may stand in for one that was drawn again. */
+export const fieldStart = (ref, again = 'null') => `const el = document.querySelector('[data-strata-ref="${ref}"]') ?? ${again};
+    if (!el) return { gone: true };
+    if ('value' in el) el.focus();
+    if (el.matches(':disabled') || el.readOnly) return { locked: true, value: el.value.slice(0, 100) };`;
+/** Fields that take no typed letters, each with an example of what they take. Their value is set as a whole. */
+export const VALUE_FIELDS = Object.freeze({ date: '2026-12-31', time: '08:30', 'datetime-local': '2026-12-31T08:30', month: '2026-12', week: '2026-W05', color: '#00ff00', range: '40', number: '12.5' });
+/** Set such a field and tell the page. A value the field refuses is not left there: the browser would keep an empty field, black, or the nearest number. */
+export function setValueExpression(ref, value) {
+  return `(() => {
+    ${fieldStart(ref)}
+    const want = ${JSON.stringify(value)}, old = el.value, set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+    set.call(el, want);
+    const now = el.value, done = el.type === 'range' ? want !== '' && Number(now) === Number(want)
+      : el.type === 'color' ? now !== '#000000' || /^(#000(000)?|black)$/i.test(want) : now !== '' || want === '';
+    if (!done) {
+      const [min, max] = el.type === 'range' ? [el.min || '0', el.max || '100'] : [el.min, el.max];
+      const like = [${JSON.stringify(VALUE_FIELDS)}[el.type], old, min, max, '0'].find(v => { set.call(el, v); return v && el.value === v && el.validity.valid; });   // an example this very field takes
+      set.call(el, old);
+      return { done, value: old, like, limits: (min ? ', not under ' + min : '') + (max ? ', not over ' + max : '') + (el.step && el.step !== 'any' ? ', in steps of ' + el.step : '') };
+    }
+    for (const name of ['input', 'change']) el.dispatchEvent(new Event(name, { bubbles: true }));
+    return { done, complaint: el.validationMessage };
   })()`;
 }
 
@@ -342,6 +373,9 @@ export function formatSnapshotForModel(snap, consoleErrors = []) {
         el.href ? `-> ${el.href}` : '',
         el.disabled ? '[disabled]' : '',
         el.checked === true ? '[checked]' : el.checked === false ? '[unchecked]' : '',
+        el.expanded === true ? '[expanded]' : el.expanded === false ? '[collapsed]' : '',
+        el.selected === true ? '[selected]' : el.selected === false ? '[unselected]' : '',
+        el.pressed === true ? '[pressed]' : el.pressed === false ? '[unpressed]' : '',
         `(${el.rect.x},${el.rect.y} ${el.rect.width}x${el.rect.height})`,
         !el.inViewport ? '[offscreen]' : '',
       ].filter(Boolean).join(' ');
@@ -352,6 +386,53 @@ export function formatSnapshotForModel(snap, consoleErrors = []) {
     lines.push('', 'Visible text excerpt:', snap.excerpt.slice(0, 2400));
   }
   return lines.join('\n');
+}
+
+/**
+ * A model can keep using unchanged refs only while the same document, viewport and
+ * element map survive. Navigation, renumbering and explicit snapshot requests
+ * always return a full observation. No DOM state is shared between sessions.
+ */
+export function actionObservation(session, snap, incremental = false) {
+  const prior = session.observation;
+  const full = () => {
+    session.observation = snap ? { snap, age: 0 } : null;
+    return formatSnapshotForModel(snap, session.consoleErrors);
+  };
+  if (!incremental || !snap || !prior || prior.age >= 4) return full();
+  const old = prior.snap;
+  if (snap.url !== old.url || snap.title !== old.title || snap.viewport.width !== old.viewport.width
+    || snap.viewport.height !== old.viewport.height || !Array.isArray(snap.elements) || !Array.isArray(old.elements)) return full();
+  // Snapshot refs are positional. Never report a replacement as a simple state change.
+  const changed = [];
+  for (const [i, el] of snap.elements.entries()) {
+    const before = old.elements[i];
+    if (el.ref !== 'e' + (i + 1)) return full();
+    if (before && ['ref', 'role', 'tag', 'name', 'href'].some(key => before[key] !== el[key])) return full();
+    if (!before || JSON.stringify(before) !== JSON.stringify(el)) changed.push(el);
+  }
+  if (changed.length > 12) return full();
+  const removed = old.elements.slice(snap.elements.length).map(el => '@' + el.ref);
+  const delta = {
+    ...snap,
+    elements: changed,
+    excerpt: snap.excerpt === old.excerpt ? '' : snap.excerpt,
+  };
+  const lines = [
+    'Page changes only. Use browser_snapshot for all current refs and text.',
+    ...(removed.length ? ['Removed refs: ' + removed.join(', ')] : []),
+    ...(snap.excerpt !== old.excerpt && !snap.excerpt ? ['Visible text cleared.'] : []),
+    formatSnapshotForModel(delta, session.consoleErrors),
+  ];
+  const text = lines.join('\n');
+  // On small pages or large changes a full response is simpler.
+  const complete = formatSnapshotForModel(snap, session.consoleErrors);
+  if (text.length + 128 >= complete.length) {
+    session.observation = { snap, age: 0 };
+    return complete;
+  }
+  session.observation = { snap, age: prior.age + 1 };
+  return text;
 }
 
 /** Format `DESIGN_AUDIT_EXPRESSION` output into actionable design feedback for the model. */
