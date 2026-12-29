@@ -589,6 +589,7 @@ struct Engine {
     bool kv_elastic = false;
     bool pool_elastic = false;
     bool force_pool_for_elastic_kv = false;  // FULL + elastic KV would overflow budget at full max_ctx -> use shrinkable VMM POOL
+    size_t kv_headroom = 128ull << 20;  // VRAM ensure_kv_for() keeps free when the KV grows (Windows: the load-time reserve, see setup_experts)
     int kv_resident_arg = -1;   // --kv-resident <cells>: -1=auto, 0=off, >0=VRAM resident cells
     int kv_grow_arg = -1;       // --kv-grow / --no-kv-grow: -1=auto, 0=off, 1=force on
     bool kv_stream_on = false;  // true when --kv-resident streamed host-pinned DSA KV is active
@@ -3123,6 +3124,11 @@ void Engine::setup_experts() {
         }
     }
 #endif
+#if defined(_WIN32)
+    // Keep the same reserve when the KV grows. Filling the card to the last 128 MiB lets WDDM move engine memory to system RAM without an
+    // error, and every kernel that touches it crawls (#11895).
+    if (!arch.integrated) kv_headroom = std::max(kv_headroom, (size_t)(base_reserve_gib * 1073741824.0));
+#endif
     const double vision_res = vision_loaded_gpu ? 0.0 : vision_gib_plan;
     const size_t post_alloc_reserve = (size_t)((vision_res + mtp_gib_plan) * 1073741824.0) + history_reserve;
     size_t reserve = (size_t)(base_reserve_gib * 1073741824.0) + post_alloc_reserve;
@@ -5017,6 +5023,18 @@ bool Engine::ensure_kv_for(int tokens) {
             ncx_mem_info(&fb, &tb);
         }
 #endif
+        if (fb < need_kv + kv_headroom && pool_elastic && !pp_on && tier.nhot > 0) {
+            // The KV and the margin must fit; the rest of the headroom is only taken while at least half of the hot slots stay.
+            const size_t must = need_kv + margin > fb ? need_kv + margin - fb : 0;
+            const size_t want = need_kv + kv_headroom - fb;
+            const size_t half = tier.slot_off[(size_t)(tier.nhot / 2)];
+            const size_t spare = pool_arena.mapped_bytes() > half ? pool_arena.mapped_bytes() - half : 0;
+            const size_t take = std::max(must, std::min(want, spare));
+            if (take > 0) {
+                shrink_hot_pool_for_kv(take);
+                ncx_mem_info(&fb, &tb);
+            }
+        }
         const int old_nhot = tier.nhot_active;
         const size_t gran = pool_elastic ? pool_arena.granule() : 0;
         const size_t scratch_end = (size_t)tier.nscratch * tier.slot_bytes;
@@ -5030,9 +5048,10 @@ bool Engine::ensure_kv_for(int tokens) {
         }
         bool streams_synced = false;
         size_t fb_rem = fb;
+        const size_t fresh_keep = std::max(margin, kv_headroom);  // free VRAM a fresh KV chunk must leave behind
         auto take_from_pool = [&]() -> ncx::KvArena::Handle {
             if (!pool_elastic || pp_on || gran == 0) return ncx::KvArena::Handle{};
-            if (!force_borrow && fb_rem >= gran + margin) {
+            if (!force_borrow && fb_rem >= gran + fresh_keep) {
                 fb_rem -= gran;
                 return ncx::KvArena::Handle{};
             }
