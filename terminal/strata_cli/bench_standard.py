@@ -60,12 +60,156 @@ PERFORMANCE_CASES = ("short", "prompt-4k", "prompt-16k")
 METRICS = (("prompt_tps", "tokens/s"), ("decode_tps", "tokens/s"), ("ttft_s", "s"),
            ("first_answer_s", "s"), ("total_s", "s"))
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
+#: N10: supported engine timing modes ("strata" uses engine timings; "other" uses client wall-clock for BOTH engines)
+#: and Qwen4 K/UD benchmark profiles with fair non-repeating prose/code long prompts.
+ENGINE_MODES = ("strata", "other")
+QWEN4_PROFILES = ("qwen4-q3_k", "qwen4-q4_k_s", "qwen4-ud-q4_k_xl", "qwen4-ud-iq4_xs")
+FAIR_COMPARE_DEFAULTS = {
+    "context_tokens": 65536,
+    "kv_cache": "q8_0",
+    "enable_thinking": False,
+    "temperature": 0.0,
+    "max_output_tokens": 512,
+    "abba_pairs": 3,
+    "starts_per_arm": 2,
+    "min_diff_pct": 5.0,
+}
+
+_FAIR_PROSE_PARAGRAPHS = (
+    "In an isolated coastal observatory overlooking the North Sea, archivists maintained barometric pressure logs across three centuries of winter storms. Each entry paired mercury column readings with wind bearings, swell height, and harbor visibility measured from the eastern jetty.",
+    "When railway engineers surveyed the Alpine tunnel alignment in 1882, they triangulated ridge elevations from brass theodolites mounted on granite piers. Thermal expansion in the steel measuring tapes required nightly recalibration against invar reference bars kept in a cellar vault.",
+    "Botanical illustrators accompanying Pacific hydrographic expeditions pressed specimens between linen blotters before sketching venation patterns under magnifying lenses. Salt spray frequently curled the rag paper, forcing crews to dry folios beside the galley stove after sunset.",
+    "Modern compiler backends schedule memory-bound sparse matrix operations by overlapping asynchronous tile prefetching with register-level dequantization. Balancing occupancy against shared-memory bank conflicts determines whether streaming throughput saturates device bandwidth.",
+    "Municipal water networks track nocturnal minimum flow across district metered areas to isolate subterranean pipe fractures before pressure drops reach residential valves. Acoustic correlators placed on hydrant stems localize leaks within two meters along cast-iron mains.",
+    "Deep-sea autonomous gliders adjust internal oil bladders by a few cubic centimeters to glide along sawtooth profiles between the thermocline and abyssal plains. Satellite uplinks at each surfacing transmit salinity, dissolved oxygen, and chlorophyll fluorescence traces.",
+    "Horologists restoring marine chronometers inspect bimetallic balance rims for microscopic hairlines introduced by decades of salt air and thermal cycling. Adjusting the timing screws by a quarter turn shifts daily drift by less than half a second across temperate voyages.",
+    "Distributed storage clusters separate metadata consensus from bulk block placement so erasure-coded stripes recover in parallel when a drive bay fails. Scrubbing daemons verify checksums during off-peak hours without stalling foreground read queues.",
+)
+
+_FAIR_CODE_SNIPPETS = (
+    "def merge_intervals(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:\n"
+    "    ordered = sorted(spans)\n"
+    "    merged: list[tuple[int, int]] = []\n"
+    "    for lo, hi in ordered:\n"
+    "        if not merged or lo > merged[-1][1]:\n"
+    "            merged.append((lo, hi))\n"
+    "        else:\n"
+    "            merged[-1] = (merged[-1][0], max(merged[-1][1], hi))\n"
+    "    return merged\n",
+    "class RingStats:\n"
+    "    def __init__(self, cap: int):\n"
+    "        self._buf = [0.0] * max(1, cap)\n"
+    "        self._idx = 0\n"
+    "        self._count = 0\n"
+    "    def add(self, value: float) -> None:\n"
+    "        self._buf[self._idx] = float(value)\n"
+    "        self._idx = (self._idx + 1) % len(self._buf)\n"
+    "        self._count = min(self._count + 1, len(self._buf))\n"
+    "    def mean(self) -> float:\n"
+    "        return sum(self._buf[:self._count]) / self._count if self._count else 0.0\n",
+)
+
+
+def generate_fair_long_prompt(target_tokens: int, *, kind: str = "prose", nonce: str | None = None) -> str:
+    """N10: build a non-repeating realistic prose or code prompt (~`target_tokens` tokens) with a unique random first line
+    so neither prompt-prefix caching nor repeating-token lookup drafts distort cross-engine comparisons."""
+    tag = nonce or uuid.uuid4().hex
+    header = f"[session-nonce:{tag} target:{int(target_tokens)} kind:{kind}]\n"
+    target_chars = max(256, int(target_tokens * 3.8))
+    chunks = [header]
+    total = len(header)
+    step = 0
+    if kind == "code":
+        while total < target_chars:
+            base = _FAIR_CODE_SNIPPETS[step % len(_FAIR_CODE_SNIPPETS)]
+            variant = base.replace("merge_intervals", f"merge_intervals_{step}").replace("RingStats", f"RingStats_{step}")
+            block = f"# module section {step + 1} (checksum_tag={tag[:8]}_{step:04d})\n{variant}\n"
+            chunks.append(block)
+            total += len(block)
+            step += 1
+        chunks.append("Summarize the algorithmic complexity and memory invariants of the modules above in concise bullet points.")
+    else:
+        while total < target_chars:
+            para = _FAIR_PROSE_PARAGRAPHS[step % len(_FAIR_PROSE_PARAGRAPHS)]
+            block = f"Record {step + 1:04d} (series {tag[:6]}-{step * 17 % 997:03d}): {para}\n\n"
+            chunks.append(block)
+            total += len(block)
+            step += 1
+        chunks.append("Identify three distinct engineering themes from the archival records above and state one concrete measurement from each.")
+    return "".join(chunks)
+
+
+def build_fair_comparison_specs(*, profile: str = "qwen4-q4_k_s", nonce: str | None = None,
+                                lengths: tuple[int, ...] = (4096, 16384, 32768)) -> list[dict]:
+    """N10: repeatable cross-engine prompt specifications (4K/16K/32K non-repeating prose + code, 512 tokens, temp 0,
+    thinking off, unique random first line per prompt) usable with both `--engine strata` and `--engine other`."""
+    base_nonce = nonce or uuid.uuid4().hex[:12]
+    specs: list[dict] = []
+    for tok_len in lengths:
+        for kind in ("prose", "code"):
+            cid = f"fair-{kind}-{tok_len // 1024}k"
+            prompt = generate_fair_long_prompt(tok_len, kind=kind, nonce=f"{base_nonce}-{cid}")
+            specs.append({
+                "id": cid, "phase": "performance", "case_id": cid, "repetition": 1,
+                "seed": 1, "max_output_tokens": FAIR_COMPARE_DEFAULTS["max_output_tokens"],
+                "concurrency": 1, "round": None, "target_input_tokens": tok_len,
+                "profile": profile,
+                "messages": [{"role": "user", "content": prompt}],
+                "sampling_override": {"temperature": 0.0, "enable_thinking": False},
+            })
+    return specs
 
 
 class CorpusError(ProfileError):
     pass
 
 
+_NON_QWEN_FAMILIES = (
+    ("nemochonk", "NemoChonk"),
+    ("inkling", "Inkling"),
+    ("ling-3.2", "Ling-3.2"),
+    ("ling32", "Ling-3.2"),
+    ("hy4", "Hy4-Flash"),
+    ("muse", "Muse"),
+    ("glimmer", "Muse"),
+)
+
+
+def _non_qwen_family(served_model: str | None, props: dict | None, plan: dict | None) -> str | None:
+    """#10520: identify non-Qwen families whose tokenizer counts the frozen protocol text differently from Qwen."""
+    cfg = (plan or {}).get("config") if isinstance(plan, dict) else None
+    hay = " ".join(str(x or "") for x in (
+        served_model,
+        (props or {}).get("model_path"),
+        (cfg or {}).get("arch") if isinstance(cfg, dict) else None,
+        (cfg or {}).get("model_name") if isinstance(cfg, dict) else None,
+    )).lower()
+    for needle, label in _NON_QWEN_FAMILIES:
+        if needle in hay:
+            return label
+    return None
+
+
+def _apply_family_length_tolerance(records: list[dict], extras: dict[str, dict], family: str | None) -> str | None:
+    """#10520: for non-Qwen families (e.g. NemoChonk Tekken v15), judge prompt length stability against the family's
+    own median per case_id instead of falsely marking the run nonconforming against Qwen's 4K/16K token targets."""
+    if not family:
+        return None
+    by_case: dict[str, list[int]] = {}
+    for r in records:
+        tok = (r.get("tokens") or {}).get("input_tokens")
+        if isinstance(tok, int) and tok > 0 and r.get("case_id"):
+            by_case.setdefault(r["case_id"], []).append(tok)
+    medians = {cid: statistics.median(vals) for cid, vals in by_case.items() if vals}
+    for r in records:
+        ex = extras.get(r["id"])
+        if not ex or not ex.get("length_outside_tolerance"):
+            continue
+        tok = (r.get("tokens") or {}).get("input_tokens")
+        med = medians.get(r.get("case_id") or "")
+        if isinstance(tok, int) and tok > 0 and med and abs(tok - med) <= LENGTH_TOLERANCE * med:
+            ex["length_outside_tolerance"] = False
+    return f"prompt token counts measured in {family} tokens (frozen protocol prompts are sized for Qwen)"
 def _now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -371,10 +515,13 @@ def _round(value: float | None) -> float | None:
     return None if value is None else round(value, 6)
 
 
-def record_of(spec: dict, raw: dict, meta: dict, why: facts.Why | None = None) -> tuple[dict, dict, dict]:
-    """-> (the report's request record, evidence for outputs.jsonl, extras for the report's `extensions`)."""
+def record_of(spec: dict, raw: dict, meta: dict, why: facts.Why | None = None, *, engine_mode: str = "strata") -> tuple[dict, dict, dict]:
+    """-> (the report's request record, evidence for outputs.jsonl, extras for the report's `extensions`).
+    N10: when `engine_mode == "other"`, BOTH prompt and decode speeds are computed strictly from the client's
+    monotonic wall clock (never engine-internal `timings`), so external OpenAI-compatible engines and Strata
+    are measured on the exact same clock."""
     usage = raw["usage"] if isinstance(raw.get("usage"), dict) else {}
-    timings = raw["timings"] if isinstance(raw.get("timings"), dict) else {}
+    timings = {} if engine_mode == "other" else (raw["timings"] if isinstance(raw.get("timings"), dict) else {})
     details = usage.get("prompt_tokens_details") if isinstance(usage.get("prompt_tokens_details"), dict) else {}
     error = raw["error"]
     finish = raw["finish_reason"]
@@ -391,38 +538,52 @@ def record_of(spec: dict, raw: dict, meta: dict, why: facts.Why | None = None) -
     events = raw["events"]
     first = events[0] if events else None
     answer = next((e for e in events if e[1] in ("answer", "tool_call")), None)
+    ttft_val = first[0] if first else None
+    total_val = round((raw["t_end"] - t0) / 1e9, 6)
 
     input_tokens, output_tokens = _count(usage.get("prompt_tokens")), _count(usage.get("completion_tokens"))
     cached, cached_source = _count(details.get("cached_tokens")), "usage.prompt_tokens_details.cached_tokens"
-    if cached is None:
+    if cached is None and engine_mode != "other":
         cached, cached_source = _count(timings.get("cache_n")), "timings.cache_n"
     read, read_source = _count(timings.get("prompt_n")), "timings.prompt_n"
     if read is None and input_tokens is not None and cached is not None and cached <= input_tokens:
         read, read_source = input_tokens - cached, "derived: usage.prompt_tokens - cached tokens"
-    prompt_s = _number(timings.get("prompt_ms"))
-    prompt_s = prompt_s / 1000 if prompt_s is not None else None
-    decode_s = _number(timings.get("predicted_ms"))
-    decode_s = decode_s / 1000 if decode_s is not None else None
-    rate, predicted_n = _number(timings.get("predicted_per_second")), _count(timings.get("predicted_n"))
-    decode_tokens, decode_source, note = None, None, None
-    if rate is not None and decode_s:
-        implied = round(rate * decode_s)
-        # the engine rounds its rate to 0.1 tokens/s, so the implied count is good to about 0.05 * decode_s tokens
-        if predicted_n is not None and abs(predicted_n - implied) <= 0.05 * decode_s + 1:
-            decode_tokens, decode_source = predicted_n, "timings.predicted_n (agrees with timings.predicted_per_second x predicted_ms)"
-        else:
-            decode_tokens = implied
-            decode_source = "derived: timings.predicted_per_second x timings.predicted_ms / 1000 (the count the engine's rate used)"
-            if predicted_n is not None:
-                note = (f"timings.predicted_n is {predicted_n} but the engine's decode rate and time imply {implied} tokens; "
-                        "the implied count is used because it is the one the rate was computed from")
-    elif predicted_n is not None:
-        decode_tokens, decode_source = predicted_n, "timings.predicted_n (no decode rate to check it against)"
-    if note is None and output_tokens is not None and decode_tokens is not None and output_tokens != decode_tokens:
-        note = (f"API usage.completion_tokens is {output_tokens}; the engine's decode count is {decode_tokens}. The engine count "
-                "feeds decode_tps; the API count feeds the concurrent aggregate")
-    prompt_tps = read / prompt_s if read and prompt_s else None
-    decode_tps = decode_tokens / decode_s if decode_tokens and decode_s else None
+    elif read is None and engine_mode == "other" and input_tokens is not None:
+        read, read_source = input_tokens, "usage.prompt_tokens (client-clock mode)"
+    if engine_mode == "other":
+        prompt_s = ttft_val if (ttft_val is not None and ttft_val > 0) else None
+        decode_s = (total_val - ttft_val) if (ttft_val is not None and total_val > ttft_val) else None
+        decode_tokens = output_tokens
+        decode_source = "usage.completion_tokens (client-clock mode)" if output_tokens is not None else None
+        note = "client wall-clock timing used (--engine other)"
+        prompt_tps = read / prompt_s if read and prompt_s else None
+        decode_tps = (max(0, decode_tokens - 1) / decode_s) if (decode_tokens and decode_tokens > 1 and decode_s) else (
+            decode_tokens / decode_s if decode_tokens and decode_s else None)
+    else:
+        prompt_s = _number(timings.get("prompt_ms"))
+        prompt_s = prompt_s / 1000 if prompt_s is not None else None
+        decode_s = _number(timings.get("predicted_ms"))
+        decode_s = decode_s / 1000 if decode_s is not None else None
+        rate, predicted_n = _number(timings.get("predicted_per_second")), _count(timings.get("predicted_n"))
+        decode_tokens, decode_source, note = None, None, None
+        if rate is not None and decode_s:
+            implied = round(rate * decode_s)
+            # the engine rounds its rate to 0.1 tokens/s, so the implied count is good to about 0.05 * decode_s tokens
+            if predicted_n is not None and abs(predicted_n - implied) <= 0.05 * decode_s + 1:
+                decode_tokens, decode_source = predicted_n, "timings.predicted_n (agrees with timings.predicted_per_second x predicted_ms)"
+            else:
+                decode_tokens = implied
+                decode_source = "derived: timings.predicted_per_second x timings.predicted_ms / 1000 (the count the engine's rate used)"
+                if predicted_n is not None:
+                    note = (f"timings.predicted_n is {predicted_n} but the engine's decode rate and time imply {implied} tokens; "
+                            "the implied count is used because it is the one the rate was computed from")
+        elif predicted_n is not None:
+            decode_tokens, decode_source = predicted_n, "timings.predicted_n (no decode rate to check it against)"
+        if note is None and output_tokens is not None and decode_tokens is not None and output_tokens != decode_tokens:
+            note = (f"API usage.completion_tokens is {output_tokens}; the engine's decode count is {decode_tokens}. The engine count "
+                    "feeds decode_tps; the API count feeds the concurrent aggregate")
+        prompt_tps = read / prompt_s if read and prompt_s else None
+        decode_tps = decode_tokens / decode_s if decode_tokens and decode_s else None
 
     text = "".join(raw["content"])
     calls = [raw["tool_calls"][k] for k in sorted(raw["tool_calls"], key=lambda k: (not isinstance(k, int), k))]
@@ -491,8 +652,9 @@ def skipped_record(spec: dict, reason: str) -> tuple[dict, dict, dict]:
 class Collector:
     """Runs the scheduled requests in order and keeps their records."""
 
-    def __init__(self, target: Target, corpus: Corpus, model: str | None, log, timeout_s: float):
+    def __init__(self, target: Target, corpus: Corpus, model: str | None, log, timeout_s: float, *, engine_mode: str = "strata"):
         self.target, self.corpus, self.model, self.log, self.timeout_s = target, corpus, model, log, timeout_s
+        self.engine_mode = engine_mode
         self.meta = {row["id"]: row for row in corpus.build["requests"]}
         self.results: dict[str, tuple[dict, dict, dict]] = {}
         self.abort: str | None = None
@@ -500,12 +662,14 @@ class Collector:
         self.total = sum(PLANNED[p] for p in ("warmup", "performance", "sanity"))
 
     def finish(self, spec: dict, raw: dict) -> dict:
-        result = record_of(spec, raw, self.meta[spec["id"]])
+        result = record_of(spec, raw, self.meta[spec["id"]], engine_mode=self.engine_mode)
         self.results[spec["id"]] = result
         return result[0]
 
     def alive(self) -> bool:
         health = self.target.get("/health", timeout=5)
+        if self.engine_mode == "other":
+            return bool(health) or bool(self.target.get("/v1/models", timeout=5))
         return bool(health and health.get("service") == "strata")
 
     def one(self, spec: dict) -> None:
@@ -835,9 +999,12 @@ def run(target: Target, out: Path | None, *, out_root: Path | None = None, optio
         corpus: Corpus | None = None, declared: dict | None = None, plan: dict | None = None,
         engine_log: Path | None = None, engine_run_log: tuple[Path | None, int] | None = None, command: str = "strata bench run --suite standard-v1",
         log=lambda message: None, timeout_s: float = REQUEST_TIMEOUT_S, started_engine: bool = False,
-        hash_model: bool = True, profile: str | None = None) -> tuple[dict, Path]:
+        hash_model: bool = True, profile: str | None = None, engine_mode: str = "strata") -> tuple[dict, Path]:
     """Run the protocol against `target` and write the report into the new directory `out` (or a new folder named
-    <date>-standard-<gpu>-<run id> under `out_root`). -> (the result, the folder)."""
+    <date>-standard-<gpu>-<run id> under `out_root`). -> (the result, the folder).
+    N10: `engine_mode='other'` enables client-side wall-clock timing against any OpenAI-compatible server."""
+    if engine_mode not in ENGINE_MODES:
+        raise ProfileError(f"--engine must be one of {', '.join(ENGINE_MODES)}", 2)
     declared = {"track": "custom", "track_notes": "no notes given by the operator", **(declared or {})}
     if declared["track"] not in ("default", "custom"):
         raise ProfileError("--track must be default or custom", 2)
@@ -847,14 +1014,25 @@ def run(target: Target, out: Path | None, *, out_root: Path | None = None, optio
     if out is None and out_root is None:
         raise ProfileError("benchmark needs an output directory", 2)
     health = target.get("/health", timeout=10)
-    if not health or health.get("service") != "strata":
-        raise ProfileError(no_server_text(target.root, profile), 5)
-    if health.get("loaded") is not True:
-        raise ProfileError("the server has no model loaded; the benchmark needs a loaded model", 5)
-    props = target.get("/props", timeout=15)
-    status = target.get("/v1/status", timeout=15) or {}
-    if props is None:
-        raise ProfileError("the server did not answer /props (an API key may be needed: STRATA_API_KEY)", 5)
+    if engine_mode == "other":
+        models_resp = target.get("/v1/models", timeout=10) or {}
+        if not health and not models_resp:
+            raise ProfileError(f"No OpenAI-compatible server answers at {target.root}.", 5)
+        props = target.get("/props", timeout=15) or {}
+        if not props.get("model_alias"):
+            mdata = models_resp.get("data") if isinstance(models_resp, dict) else None
+            if isinstance(mdata, list) and mdata and isinstance(mdata[0], dict) and mdata[0].get("id"):
+                props["model_alias"] = str(mdata[0]["id"])
+        status = target.get("/v1/status", timeout=10) or {}
+    else:
+        if not health or health.get("service") != "strata":
+            raise ProfileError(no_server_text(target.root, profile), 5)
+        if health.get("loaded") is not True:
+            raise ProfileError("the server has no model loaded; the benchmark needs a loaded model", 5)
+        props = target.get("/props", timeout=15)
+        status = target.get("/v1/status", timeout=15) or {}
+        if props is None:
+            raise ProfileError("the server did not answer /props (an API key may be needed: STRATA_API_KEY)", 5)
     redact = facts.redactor(target.key or "")
     why = facts.Why()
     reasons_nonconforming: list[str] = []
@@ -906,7 +1084,7 @@ def run(target: Target, out: Path | None, *, out_root: Path | None = None, optio
         out_root.mkdir(parents=True, exist_ok=True)
     _private_mkdir(out, parents=False, exist_ok=False)
     started_at = _now()
-    collector = Collector(target, corpus, served_model, log, timeout_s)
+    collector = Collector(target, corpus, served_model, log, timeout_s, engine_mode=engine_mode)
     by_phase = {p: [s for s in corpus.specs if s["phase"] == p] for p in PHASES}
     required_start = time.monotonic()
     interrupted = False
@@ -950,6 +1128,7 @@ def run(target: Target, out: Path | None, *, out_root: Path | None = None, optio
     records = [collector.results[s["id"]][0] for s in selected_specs]
     evidence = [collector.results[s["id"]][1] for s in selected_specs]
     extras = {s["id"]: collector.results[s["id"]][2] for s in selected_specs}
+    tokenizer_note = _apply_family_length_tolerance(records, extras, _non_qwen_family(served_model, props, plan))
 
     for r in records:
         if r["phase"] == "performance" and extras[r["id"]]["unexpected_payload_reuse"]:
@@ -1007,6 +1186,7 @@ def run(target: Target, out: Path | None, *, out_root: Path | None = None, optio
         "requests": records, "summaries": summaries, "concurrency_rounds": rounds if optional_concurrency else [],
         "quality": quality_of(records), "artifacts": artifacts, "missing": {},
         "extensions": {"suite": SUITE, "runner": "strata_cli.bench_standard",
+                       "engine_mode": engine_mode,
                        "status_reasons": reasons_nonconforming or (
                            [collector.abort] if collector.abort else []),
                        "started_engine": started_engine,
@@ -1014,7 +1194,8 @@ def run(target: Target, out: Path | None, *, out_root: Path | None = None, optio
                        "other_engine_options": other_options,
                        "request_checks": {rid: v for rid, v in extras.items()},
                        "optional_stage_skipped": skipped_optional,
-                       "api_key_sent": bool(target.key)}}
+                       "api_key_sent": bool(target.key),
+                       **({"tokenizer_note": tokenizer_note} if tokenizer_note else {})}}
     doc = facts.redact_document(doc, redact)      # results.json gets what the README and the other files get (#4484)
     if doc["run"]["optional_duration_s"] is None:
         why.add("/run/optional_duration_s", "the optional concurrency stage was not selected" if not optional_concurrency

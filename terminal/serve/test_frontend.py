@@ -379,6 +379,161 @@ class FencedJsonCallInWrapper(unittest.TestCase):
         self.assertEqual((calls, text), ([], raw))
 
 
+class ParseToolsOff(unittest.TestCase):
+    """#8649 / #7546: `parse_tools=False` (tool_choice "none" and post-max_rounds): every model family's parser
+    reads no call - openers stay the answer's text, nothing counts as declared - while thinking separation stays untouched."""
+    CALL = "<tool_call>\n<function=search>\n<parameter=q>\n2+2\n</parameter>\n</function>\n</tool_call>"
+    TOOLS = [{"name": "search", "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}}]
+
+    @staticmethod
+    def feed_all(parser, text, chunk=5):
+        events = []
+        for i in range(0, len(text), chunk):
+            events += parser.feed(text[i:i + chunk])
+        events += parser.finish("stop")
+        return events
+
+    def test_output_parser_reads_no_calls(self):
+        from serve.frontend import OutputParser, JsonOutputParser
+        for cls in (OutputParser, JsonOutputParser):
+            for extra in ({}, {"recover": True}, {"recover": True, "deferred": True, "declared_only": False}):
+                for thinking in (True, False):
+                    with self.subTest(cls=cls.__name__, extra=extra, thinking=thinking):
+                        p = cls(thinking=thinking, tools=self.TOOLS, stream_tools=True, parse_tools=False, **extra)
+                        self.assertEqual((p.schemas, p.aliases, p.deferred, p.recover, p.declared_only),
+                                         ({}, {}, False, False, True))
+                        text = ("I thought it over.\n</think>\n\n" if thinking else "") + "Here: " + self.CALL
+                        events = self.feed_all(p, text)
+                        self.assertEqual([e.kind for e in events if e.kind in ("tool_call", "tool_start", "tool_args")], [])
+                        if thinking:      # the thinking separation keeps working identically
+                            self.assertEqual("".join(e.text for e in events if e.kind == "reasoning"),
+                                             "I thought it over.\n")
+                        self.assertEqual("".join(e.text for e in events if e.kind == "content"), "Here: " + self.CALL)
+
+    def test_trailing_newlines_are_not_held(self):
+        """Without a call that could follow, the answer's trailing newlines go out with it (streamed equals whole)."""
+        from serve.frontend import OutputParser
+        held = OutputParser(thinking=False, tools=self.TOOLS, recover=True).feed("done\n\n")
+        self.assertEqual("".join(e.text for e in held if e.kind == "content"), "done")   # parsing: the newlines wait
+        p = OutputParser(thinking=False, tools=self.TOOLS, recover=True, parse_tools=False)
+        events = p.feed("done\n\n")
+        self.assertEqual("".join(e.text for e in events if e.kind == "content"), "done\n\n")
+        self.assertTrue(p.clean)
+
+    def test_tool_call_openers(self):
+        from serve.frontend import (CALL_START, OutputParser, JsonOutputParser, Hy4OutputParser,
+                                    Ling32OutputParser, NemochonkOutputParser, InklingOutputParser, MuseOutputParser)
+        from serve import dsml, hy4_dialect, hytk, inkling_dialect, ling32_dialect, muse_dialect, nemochonk_dialect
+        self.assertEqual(OutputParser.tool_call_openers(), (CALL_START,))
+        self.assertEqual(JsonOutputParser.tool_call_openers(), (CALL_START,))
+        self.assertEqual(Hy4OutputParser.tool_call_openers(), (*hy4_dialect.CALLS_TAGS, *hy4_dialect.CALL_TAGS))
+        self.assertEqual(Ling32OutputParser.tool_call_openers(), (ling32_dialect.CALL,))
+        self.assertEqual(NemochonkOutputParser.tool_call_openers(), (nemochonk_dialect.CALLS,))
+        self.assertEqual(InklingOutputParser.tool_call_openers(),
+                         (inkling_dialect.CONTENT_TOOL_JSON, inkling_dialect.CONTENT_TOOL_TEXT))
+        self.assertEqual(MuseOutputParser.tool_call_openers(), (muse_dialect.CALLS_OPEN, muse_dialect.TOOL_OPEN))
+        self.assertEqual(dsml.DsmlOutputParser.tool_call_openers(), (dsml.DSML,))
+        prev = hytk.HyOutputParser.markers
+        self.addCleanup(setattr, hytk.HyOutputParser, "markers", prev)
+        hytk.configure(":6124c78e")
+        self.assertEqual(hytk.HyOutputParser.tool_call_openers(),
+                         ("<tool_calls:6124c78e>", "<tool_call:6124c78e>"))
+
+    def test_all_model_family_parsers_suppress_tool_parsing(self):
+        """ALL-59: Qwen, NemoChonk, Muse-Glimmer, DeepSeek (DSML), Hy4, Ling32 and Inkling all suppress tool parsing
+        under `parse_tools=False` while keeping thinking/reasoning separation intact."""
+        from serve.frontend import (Hy4OutputParser, Ling32OutputParser, NemochonkOutputParser,
+                                    InklingOutputParser, MuseOutputParser)
+        from serve import dsml, hytk
+
+        # NemoChonk (stream_tools both False and True): reasoning separated, [TOOL_CALLS] stays verbatim text
+        for stream_tools in (False, True):
+            p = NemochonkOutputParser(thinking=True, tools=self.TOOLS, stream_tools=stream_tools,
+                                      recover=True, parse_tools=False)
+            raw = '[THINK]plan[/THINK]Answer: [TOOL_CALLS]search[ARGS]{"q": "2+2"}'
+            events = self.feed_all(p, raw, chunk=4)
+            self.assertEqual([e.kind for e in events if e.kind in ("tool_call", "tool_start", "tool_args")], [])
+            self.assertEqual("".join(e.text for e in events if e.kind == "reasoning"), "plan")
+            self.assertEqual("".join(e.text for e in events if e.kind == "content"),
+                             'Answer: [TOOL_CALLS]search[ARGS]{"q": "2+2"}')
+
+        # Muse-Glimmer: reasoning separated, tool channel + ATEM + <tool_call> stay plain text
+        for raw, expect_reason, expect_in_content in (
+            (' to=self<|message|>plan<|eom|> to=search<|message|><atem:function_calls>'
+             '<atem:invoke name="search"><atem:parameter name="q">2+2</atem:parameter></atem:invoke>'
+             '</atem:function_calls><|eot|>', "plan", '<atem:invoke name="search">'),
+            (' to=user<|message|>Here: <atem:function_calls><atem:invoke name="search">'
+             '<atem:parameter name="q">2+2</atem:parameter></atem:invoke></atem:function_calls><|eot|>',
+             "", "<atem:function_calls>"),
+            (' to=user<|message|>' + self.CALL + '<|eot|>', "", "<function=search>"),
+        ):
+            p = MuseOutputParser(thinking=True, tools=self.TOOLS, stream_tools=True, recover=True, parse_tools=False)
+            events = self.feed_all(p, raw, chunk=5)
+            self.assertEqual([e.kind for e in events if e.kind in ("tool_call", "tool_start", "tool_args")], [])
+            self.assertEqual("".join(e.text for e in events if e.kind == "reasoning"), expect_reason)
+            self.assertIn(expect_in_content, "".join(e.text for e in events if e.kind == "content"))
+
+        # DeepSeek-V4.1 (DSML): reasoning separated, DSML call stays verbatim text
+        p = dsml.DsmlOutputParser(thinking=True, tools=self.TOOLS, stream_tools=True, recover=True, parse_tools=False)
+        raw_dsml = ('plan\n</think>\n'
+                    '<｜DSML｜ calls>\n'
+                    '<｜DSML｜ invoke name="search">\n'
+                    '<｜DSML｜ parameter name="q" string="true">2+2</｜DSML｜ parameter>\n'
+                    '</｜DSML｜ invoke>\n'
+                    '</｜DSML｜ calls>')
+        events = self.feed_all(p, raw_dsml, chunk=5)
+        self.assertEqual([e.kind for e in events if e.kind in ("tool_call", "tool_start", "tool_args")], [])
+        self.assertEqual("".join(e.text for e in events if e.kind == "reasoning"), "plan\n")
+        content = "".join(e.text for e in events if e.kind == "content")
+        self.assertIn('<｜DSML｜ invoke name="search">', content)
+        self.assertIn("2+2", content)
+
+        # Hy4, Ling32, hytk, Inkling: verbatim tool markup preserved (NO Qwen XML rewrite), thinking preserved
+        p = Hy4OutputParser(thinking=True, tools=self.TOOLS, recover=True, parse_tools=False)
+        raw_hy4 = ("<tool_calls:opensource><tool_call:opensource>search<arg_key:opensource>q</arg_key:opensource>"
+                   "<arg_value:opensource>2+2</arg_value:opensource></tool_call:opensource></tool_calls:opensource>")
+        events = self.feed_all(p, "plan</think:opensource>" + raw_hy4)
+        self.assertEqual([e.kind for e in events if e.kind in ("tool_call", "tool_start", "tool_args")], [])
+        self.assertEqual("".join(e.text for e in events if e.kind == "reasoning"), "plan")
+        hy4_content = "".join(e.text for e in events if e.kind == "content")
+        self.assertEqual(hy4_content, raw_hy4)
+        self.assertNotIn("<function=search>", hy4_content)
+
+        p = Ling32OutputParser(thinking=True, tools=self.TOOLS, recover=True, parse_tools=False)
+        raw_ling = "<tool_call>search\n<arg_key>q</arg_key>\n<arg_value>2+2</arg_value>\n</tool_call>"
+        events = self.feed_all(p, "plan</think>\n" + raw_ling)
+        self.assertEqual([e.kind for e in events if e.kind in ("tool_call", "tool_start", "tool_args")], [])
+        self.assertEqual("".join(e.text for e in events if e.kind == "reasoning"), "plan")
+        ling_content = "".join(e.text for e in events if e.kind == "content")
+        self.assertEqual(ling_content, raw_ling)
+        self.assertNotIn("<function=search>", ling_content)
+
+        prev = hytk.HyOutputParser.markers
+        self.addCleanup(setattr, hytk.HyOutputParser, "markers", prev)
+        hytk.configure(":6124c78e")
+        p = hytk.HyOutputParser(thinking=True, tools=self.TOOLS, recover=True, parse_tools=False)
+        raw_hytk = ("<tool_calls:6124c78e><tool_call:6124c78e>search<arg_key:6124c78e>q</arg_key:6124c78e>"
+                    "<arg_value:6124c78e>2+2</arg_value:6124c78e></tool_call:6124c78e></tool_calls:6124c78e>")
+        events = self.feed_all(p, "plan</think:6124c78e>" + raw_hytk)
+        self.assertEqual([e.kind for e in events if e.kind in ("tool_call", "tool_start", "tool_args")], [])
+        self.assertEqual("".join(e.text for e in events if e.kind == "reasoning"), "plan")
+        hytk_content = "".join(e.text for e in events if e.kind == "content")
+        self.assertEqual(hytk_content, raw_hytk)
+        self.assertNotIn("<function=search>", hytk_content)
+
+        p = InklingOutputParser(tools=self.TOOLS, parse_tools=False)
+        raw_ink = ('<|message_model|><|content_thinking|>plan<|end_message|>'
+                   '<|message_model|>search<|content_invoke_tool_json|>{"name":"search","args":{"q":"2+2"}}'
+                   '<|end_message|><|content_model_end_sampling|>')
+        events = self.feed_all(p, raw_ink)
+        self.assertEqual([e.kind for e in events if e.kind in ("tool_call", "tool_start", "tool_args")], [])
+        self.assertEqual("".join(e.text for e in events if e.kind == "reasoning"), "plan")
+        ink_content = "".join(e.text for e in events if e.kind == "content")
+        self.assertIn("<|content_invoke_tool_json|>", ink_content)
+        self.assertIn('{"name":"search","args":{"q":"2+2"}}', ink_content)
+        self.assertNotIn("<tool_call>", ink_content)
+
+
 class EmptyConversation(unittest.TestCase):
     def test_no_message_is_an_error_a_message_is_not(self):
         with self.assertRaises(ValueError):
@@ -556,3 +711,123 @@ class BakedPreserveThinking(unittest.TestCase):
         template = ChatTemplate(Path(__file__).with_name("chat_template.jinja"))
         self.assertEqual(template.source, source)
         self.assertNotIn("preserve_thinking is defined and preserve_thinking is true", template.source)
+
+
+class InvisibleToolNameNormalization(unittest.TestCase):
+    """#10785: model-emitted tool names containing Unicode format (Cf) characters resolve unambiguously."""
+
+    def _run(self, tools, raw_name, *, content_val="hi\u200bthere", stream=True, chunk_size=None):
+        from serve.frontend import CALL_END, CALL_START, OutputParser
+        raw = (
+            f"{CALL_START}\n<function={raw_name}>\n"
+            f"<parameter=path>\n/tmp/x\n</parameter>\n"
+            f"<parameter=content>\n{content_val}\n</parameter>\n"
+            f"</function>\n{CALL_END}"
+        )
+        p = OutputParser(thinking=False, tools=tools, stream_tools=stream, declared_only=True)
+        evs = []
+        if chunk_size is None:
+            evs += p.feed(raw)
+        else:
+            for i in range(0, len(raw), chunk_size):
+                evs += p.feed(raw[i:i + chunk_size])
+        evs += p.finish("stop")
+        calls = [e.call for e in evs if e.kind == "tool_call"]
+        text = "".join(e.text for e in evs if e.kind == "content")
+        return calls, p.unread, text, raw
+
+    def test_invisible_chars_in_alias_and_declared_name_resolve(self):
+        tool = {"name": "write", "parameters": {"type": "object",
+                "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
+                "required": ["path", "content"]}}
+        for name in ("write", "tools.write", "tools write", "tools\u200bwrite", "tools.\u200bwrite",
+                     "wri\u200bte", "\ufeffwrite", "tools\u2060write"):
+            for size in (None, 3):
+                with self.subTest(name=repr(name), size=size):
+                    calls, unread, text, _ = self._run([tool], name, chunk_size=size)
+                    self.assertEqual([c.name for c in calls], ["write"])
+                    self.assertEqual(unread, 0)
+                    self.assertEqual(text, "")
+                    # Invisible characters inside parameter values are never altered.
+                    self.assertEqual(calls[0].arguments["content"], "hi\u200bthere")
+
+    def test_ambiguous_invisible_separator_collisions_are_rejected(self):
+        t1 = {"name": "foo.bar", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}}}
+        t2 = {"name": "foo_bar", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}}}
+        calls, unread, text, raw = self._run([t1, t2], "foo\u200bbar")
+        self.assertEqual(calls, [])
+        self.assertEqual(unread, 1)
+        self.assertEqual(text, raw)
+
+        t3 = {"name": "foobar", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}}}
+        calls, unread, text, raw = self._run([t1, t3], "foo\u200bbar")
+        self.assertEqual(calls, [])
+        self.assertEqual(unread, 1)
+        self.assertEqual(text, raw)
+
+    def test_exact_declared_name_beats_alias_when_invisible_char_stripped(self):
+        t_exact = {"name": "tools.write", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}}}
+        t_bare = {"name": "write", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}}}
+        calls, unread, _, _ = self._run([t_exact, t_bare], "tools.\u200bwrite")
+        self.assertEqual([c.name for c in calls], ["tools.write"])
+        self.assertEqual(unread, 0)
+
+    def test_plain_content_invisible_chars_unchanged(self):
+        from serve.frontend import OutputParser
+        tool = {"name": "write", "parameters": {"type": "object", "properties": {"x": {"type": "string"}}}}
+        p = OutputParser(thinking=False, tools=[tool], stream_tools=True, declared_only=True)
+        evs = p.feed("hello\u200bworld") + p.finish("stop")
+        self.assertEqual("".join(e.text for e in evs if e.kind == "content"), "hello\u200bworld")
+
+    def test_muse_parser_preserves_string_parameter_type_on_invisible_name(self):
+        from serve.frontend import MuseOutputParser
+        tool = {"name": "write", "parameters": {"type": "object", "properties": {"x": {"type": "string"}}}}
+        p = MuseOutputParser(declared_only=True, tools=[tool])
+        raw = (
+            ' to=wr\u200bite<|message|><atem:function_calls>\n'
+            '<atem:invoke name="wr\u200bite">\n'
+            '<atem:parameter name="x">{"k": 1}</atem:parameter>\n'
+            '</atem:invoke>\n</atem:function_calls><|eom|>'
+        )
+        evs = p.feed(raw) + p.finish("stop")
+        calls = [e.call for e in evs if e.kind == "tool_call"]
+        self.assertEqual([(c.name, c.arguments) for c in calls], [("write", {"x": '{"k": 1}'})])
+
+
+class PromptClosedThinking(unittest.TestCase):
+    def service(self, suffix):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "chat_template.jinja"
+            path.write_text("{{ messages[0].content }}<|im_start|>assistant\n" + suffix, encoding="utf-8")
+            template = ChatTemplate(path)
+        tok = ByteTokenizer()
+        return Service(MockEngine(tok, "Hello", max_context=4096), tok, template)
+
+    messages = [{"role": "user", "content": "hi"}]
+
+    def test_preclosed_prompt_emits_answer(self):
+        svc = self.service("<think>\n\n</think>\n\n")
+        _, thinking, _ = svc.prepare(self.messages, None, {}, 64)
+        parser = svc.parser_cls(thinking=thinking)
+        events = parser.feed("Hello") + parser.finish()
+        self.assertEqual([(e.kind, e.text) for e in events], [("content", "Hello")])
+
+    def test_open_prompt_keeps_thinking(self):
+        svc = self.service("<think>\n")
+        self.assertTrue(svc.prepare(self.messages, None, {}, 64)[1])
+
+    def test_forced_call_follows_closed_prompt(self):
+        svc = self.service("<think></think>\n")
+        ids, thinking, _ = svc.prepare(self.messages, None, {}, 64, force="<tool_call>")
+        self.assertFalse(thinking)
+        self.assertTrue(svc.tok.decode(ids).endswith("<tool_call>"))
+
+    def test_json_template_without_thinking_markers(self):
+        from serve.frontend import JsonOutputParser
+        svc = self.service('{% if tools %}<tool_call>{"name":"example"}</tool_call>{% endif %}')
+        self.assertIs(svc.parser_cls, JsonOutputParser)
+        self.assertFalse(svc.prepare(self.messages, None, {}, 64)[1])
+
+    def test_trailing_whitespace_is_independent_of_token_count(self):
+        svc = self.service("<think></think>" + " " * 32)
+        self.assertFalse(svc.prepare(self.messages, None, {}, 64)[1])

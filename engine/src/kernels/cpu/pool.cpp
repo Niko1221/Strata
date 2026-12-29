@@ -22,6 +22,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_map>
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -793,6 +794,14 @@ bool diag_pool_on() {
 // built and destroyed on one thread (generate's measure pools, then the main one), an atomic owner if that changes.
 NumaSplitPlan g_numa_plan;
 const ExpertPool* g_numa_owner = nullptr;
+#if defined(__linux__)
+// Per-pool initial Linux CPU affinity mask captured in ExpertPool::ExpertPool BEFORE the host thread
+// pins itself to one core (session.cpp:1050).  With lazy=true, start_workers() runs on that 1-core-pinned
+// host thread, so pthread_create inherits the 1-core mask.  Unpinned workers (core < 0, e.g. --pool-workers >
+// physical cores, or failed pins) restore this mask so they do not pile onto the host's single core (#10772, #10726).
+std::mutex g_pool_init_aff_mu;
+std::unordered_map<const ExpertPool*, std::vector<unsigned long>> g_pool_init_aff;
+#endif
 }  // namespace
 
 const NumaSplitPlan& active_numa_split() { return g_numa_plan; }
@@ -873,6 +882,15 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
     if (tasks < 0 || tasks > kMaxTasks) throw std::invalid_argument("expert pool tasks must be in 0..4096");
     pinned_ = pin;
     layout_ = logical_cpu_layout();   // now, before anything pins the caller (Linux reads the calling thread's allowed CPUs)
+#if defined(__linux__)
+    {
+        std::vector<unsigned long> init_mask;
+        if (detail::get_thread_affinity(init_mask) == 0 && !init_mask.empty()) {
+            std::lock_guard<std::mutex> lk(g_pool_init_aff_mu);
+            g_pool_init_aff[this] = std::move(init_mask);
+        }
+    }
+#endif
     const char* gov_env = std::getenv("STRATA_CPU_GOVERNOR");
     const bool cpu_gov = gov_env != nullptr && gov_env[0] != '\0' && std::strcmp(gov_env, "0") != 0;
     cpu_gov_ = cpu_gov;
@@ -1112,18 +1130,41 @@ void ExpertPool::start_workers() {
     threads_.reserve((size_t) n_);
     const bool pin = pinned_;
     const bool cpu_gov = cpu_gov_;
+#if defined(__linux__)
+    std::vector<unsigned long> init_mask;
+    {
+        std::lock_guard<std::mutex> lk(g_pool_init_aff_mu);
+        const auto it = g_pool_init_aff.find(this);
+        if (it != g_pool_init_aff.end()) init_mask = it->second;
+    }
+#endif
     for (int i = 0; i < n_; ++i) {
         const int core = pin ? (i < (int) topo_.worker_cores.size() ? topo_.worker_cores[(size_t) i] : -1) : -1;
+#if defined(__linux__)
+        threads_.emplace_back([this, i, core, cpu_gov, init_mask] {
+#else
         threads_.emplace_back([this, i, core, cpu_gov] {
+#endif
             strata::platform::name_this_thread("strata-pool", i);
 #if defined(_WIN32)
             if (cpu_gov) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
 #endif
             strata::aux_cpus::note_owned_thread();   // --aux-cpus never moves a worker
             // a failed pin only costs locality under the split: the worker keeps the slice it was given
-            if (!pin_this_thread(core, i) && core >= 0 && numa_n_ > 0)
-                std::fprintf(stderr, "strata cpu pool: NUMA split: worker %d not pinned to CPU %d, its slice's rows may "
-                                     "be read remotely\n", i, core);
+            if (core >= 0) {
+                if (!pin_this_thread(core, i)) {
+#if defined(__linux__)
+                    if (!init_mask.empty()) (void) detail::set_thread_affinity(init_mask);
+#endif
+                    if (numa_n_ > 0)
+                        std::fprintf(stderr, "strata cpu pool: NUMA split: worker %d not pinned to CPU %d, its slice's rows may "
+                                             "be read remotely\n", i, core);
+                }
+            } else {
+#if defined(__linux__)
+                if (!init_mask.empty()) (void) detail::set_thread_affinity(init_mask);
+#endif
+            }
             worker(i);
         });
     }
@@ -1173,6 +1214,12 @@ ExpertPool::~ExpertPool() {
         publish();
         for (auto& t : threads_) t.join();
     }
+#if defined(__linux__)
+    {
+        std::lock_guard<std::mutex> lk(g_pool_init_aff_mu);
+        g_pool_init_aff.erase(this);
+    }
+#endif
 }
 
 void ExpertPool::publish() {

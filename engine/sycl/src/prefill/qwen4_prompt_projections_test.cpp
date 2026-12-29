@@ -118,6 +118,30 @@ bool gates(Buffers& b) {
 }
 
 #ifndef STRATA_SYCL_NO_ONEMKL
+#ifdef STRATA_HAS_TLA_HC_UPMIX
+// Test every finite FP32 denominator >= 1 and the overflow case.
+bool reciprocal(Buffers& b) {
+    constexpr int values = 1 << 23, threads = 256, groups = values / threads;
+    auto* errors = b.get<uint32_t>(groups);
+    uint64_t total = 0;
+    for (uint32_t exponent = 127; exponent < 255; ++exponent) {
+        b.q.parallel_for(sycl::nd_range<1>{values, threads}, [=](sycl::nd_item<1> it) {
+            const float d = sycl::bit_cast<float>((exponent << 23) + uint32_t(it.get_global_id(0)));
+            const uint32_t error = hc_read_panels::gate_reciprocal(d) != 1.f / d;
+            const auto n = sycl::reduce_over_group(it.get_group(), error, sycl::plus<uint32_t>());
+            if (it.get_local_id(0) == 0) errors[it.get_group(0)] = n;
+        }).wait_and_throw();
+        for (int i = 0; i < groups; ++i) total += errors[i];
+    }
+    b.q.single_task([=] {
+        errors[0] = hc_read_panels::gate_reciprocal(std::numeric_limits<float>::infinity()) != 0.f;
+    }).wait_and_throw();
+    total += errors[0];
+    std::printf("HC gate reciprocal over all float denominators from one to infinity %s\n", total == 0 ? "PASS" : "FAIL");
+    return total == 0;
+}
+#endif
+
 bool upmix(Buffers& b, int rows) {
     constexpr int n = 2048, k = 256, d = 4 * n;
     const int count = rows * n;
@@ -170,6 +194,29 @@ bool upmix(Buffers& b, int rows) {
           std::equal(ref_h, ref_h + count, h);
     for (int i = count; i < count + n; ++i)
         ok &= y[i] == 55.f && bf[i] == 0xbeef && h[i] == 0xbeef;
+#ifdef STRATA_HAS_TLA_HC_UPMIX
+    if (rows >= 512 && !b.q.get_device().has(sycl::aspect::ext_oneapi_is_integrated_gpu)) {
+        std::fill_n(y, count, 55.f);
+        std::fill_n(bf, count, uint16_t{0xbeef});
+        std::fill_n(h, count, uint16_t{0xbeef});
+        strata::qwen4_bmg::resident_serving.store(true);
+        const bool ran =
+            !hc_read_panels::upmix_image(low + 1, up, normalized, y, bf, h, rows, &b.q) &&
+            !hc_read_panels::upmix_image(low, up + 1, normalized, y, bf, h, rows, &b.q) &&
+            !hc_read_panels::upmix_image(low, up, normalized + 1, y, bf, h, rows, &b.q) &&
+            !hc_read_panels::upmix_image(low, up, normalized, y + 1, bf, h, rows, &b.q) &&
+            !hc_read_panels::upmix_image(low, up, normalized, y, bf, h, 511, &b.q) &&
+            hc_read_panels::upmix_image(low, up, normalized, y, bf, h, rows, &b.q);
+        strata::qwen4_bmg::resident_serving.store(false);
+        if (!ran) return false;
+        b.q.wait_and_throw();
+        ok &= !std::memcmp(ref, y, count * sizeof(float)) && std::equal(ref_bf, ref_bf + count, bf) &&
+              std::equal(ref_h, ref_h + count, h);
+        for (int i = count; i < count + n; ++i)
+            ok &= y[i] == 55.f && bf[i] == 0xbeef && h[i] == 0xbeef;
+        std::printf("HC TLA normalized FP32/BF16/FP16, %d rows %s\n", rows, ok ? "PASS" : "FAIL");
+    }
+#endif
     std::printf("HC normalized BF16 reuse, %d rows %s\n", rows, ok ? "PASS" : "FAIL");
     return ok;
 }
@@ -231,7 +278,10 @@ int main() {
     if (!gates(b) || !routed_write(b, false) || !routed_write(b, true) ||
         !routed_write<true>(b, false) || !routed_write<true>(b, true)) return 1;
 #ifndef STRATA_SYCL_NO_ONEMKL
-    for (int n : {256, 257, 527, 1024, 2048, 4096}) {
+#ifdef STRATA_HAS_TLA_HC_UPMIX
+    if (!reciprocal(b)) return 1;
+#endif
+    for (int n : {256, 257, 527, 1024, 2048, 4095, 4096}) {
         Buffers test{q, {}};
         if (!upmix(test, n)) return 1;
     }

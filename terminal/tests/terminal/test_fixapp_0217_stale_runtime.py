@@ -60,6 +60,32 @@ class StaleRuntimeRecord(unittest.TestCase):
                 mock.patch.object(runtime, "_rpc", side_effect=AssertionError("asked a live owner")):
             self.assertIsNone(runtime.recover_lost("app-1"))
 
+    def test_host_lease_and_stale_recovery_open_state_rdwr_for_nfs_lock_ex(self):
+        """#10627: exclusive flock() on NFS (local_lock=none) requires O_RDWR rather than O_RDONLY."""
+        import os
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            state_path = Path(td) / "state.json"
+            state_path.write_text('{"token":"tok"}', encoding="utf-8")
+            seen_flags: list[int] = []
+            real_open = os.open
+
+            def spy_open(p, flags, *args, **kwargs):
+                if Path(p) == state_path:
+                    seen_flags.append(flags)
+                return real_open(p, flags, *args, **kwargs)
+
+            with mock.patch.object(runtime, "_paths", return_value=(state_path, Path(td) / "s.sock", Path(td) / "s.log")), \
+                    mock.patch.object(runtime, "_lock_file", return_value=False), \
+                    mock.patch.object(runtime.os, "open", side_effect=spy_open):
+                self.assertTrue(runtime._host_lease_active("p1"))
+                with mock.patch.object(runtime, "_read_state", return_value={"token": "tok"}):
+                    with self.assertRaises(runtime.ProfileError):
+                        runtime._recover_stale("p1", wait=0.1)
+            self.assertEqual(len(seen_flags), 2)
+            for fl in seen_flags:
+                self.assertTrue(fl & os.O_RDWR, f"expected O_RDWR in flags={fl:#x}")
+
 
 if __name__ == "__main__":
     unittest.main()

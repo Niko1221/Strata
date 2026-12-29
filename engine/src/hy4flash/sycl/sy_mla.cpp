@@ -11,7 +11,7 @@
 namespace hy4s {
 
 int g_mla_target_blocks = 56;
-int g_mla_batch_invariant = 0;
+int g_mla_batch_invariant = 1;
 
 namespace xm = sycl::ext::oneapi::experimental::matrix;
 

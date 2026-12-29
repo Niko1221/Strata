@@ -56,6 +56,25 @@ import argparse, json, math, os, random, signal, subprocess, sys, pathlib
 SCORER_DROP_VALUE = {"--draft", "--draft-model", "--draft-fallback", "--mtp-draft-vocab", "--spec", "--draft-conf", "--draft-cap", "--mtp", "--spec-min-p",
                      "--prompt-cache", "--max-context", "--prefill", "--short-read", "--prompt-cache-every", "--conversation-cache-mib", "--suffix-draft"}
 SCORER_DROP_FLAG = {"--serve", "--vision"}
+#: N6: the four K builds covered by contributor-runnable neutral gate texts, and NVIDIA >=22 GB bitplane safety (#9151).
+NEUTRAL_K_BUILDS = ("GSQ-RCO-Q3_K_XXS", "GSQ-RCO-Q3_K", "GSQ-RCO-Q3_K_XL", "GSQ-RCO-Q4_K_S")
+VHEAD_BITPLANE_SAFE_ENV = ("STRATA_VHEAD_BITPLANE", "0")
+
+
+def is_gate_pass(report: dict) -> bool:
+    """N6: strictly require verdict == 'PASS'; 'INCONCLUSIVE' is NEVER a pass."""
+    return isinstance(report, dict) and report.get("verdict") == "PASS"
+
+
+def build_neutral_prompts(build: str = "GSQ-RCO-Q4_K_S") -> list[dict]:
+    """N6: built-in neutral reference prompt specs (neither Strata arm wrote them) for the four K builds."""
+    topics = (
+        ("code", "Write a concise Python implementation of an LRU cache with O(1) get and put using a doubly linked list and dictionary, explaining edge cases for capacity 1."),
+        ("systems", "Compare page-cache writeback throttling under Linux cgroup v2 against direct I/O for sequential 16 MiB model shard reads on NVMe."),
+        ("numerics", "Derive the block quantization error bound for symmetric 4-bit group quantization with block size 32 and FP16 scales when weights follow a Laplace distribution."),
+        ("reasoning", "A distributed task queue has 3 workers with capacities 4, 6, and 10 jobs/min. Given 145 heterogeneous jobs arriving in bursts, determine the minimum completion time and bottleneck."),
+    )
+    return [{"id": f"neutral-{build.lower()}-{k}", "kind": k, "build": build, "prompt_text": text} for k, text in topics]
 
 
 def mem_available_gb():
@@ -471,7 +490,10 @@ def cmd_gate(a):
         raise SystemExit("gate: %s was not written by gen-neutral; the gate needs a neutral writer's text (an engine-written set measures the "
                          "distance from that engine: use score + check as a diagnostic, or --allow-engine-writer)" % a.set)
     os.makedirs(a.outdir, exist_ok=True)
-    arms = {"stockA": a.env or [], "stockB": a.env or [], "candA": (a.env or []) + a.cand_env, "candB": (a.env or []) + a.cand_env}
+    base_env = list(a.env or [])
+    if getattr(a, "vhead_safe", False) and not any(x.startswith("STRATA_VHEAD_BITPLANE=") for x in base_env):
+        base_env.append("STRATA_VHEAD_BITPLANE=0")
+    arms = {"stockA": base_env, "stockB": base_env, "candA": base_env + a.cand_env, "candB": base_env + a.cand_env}
     for name, env in arms.items():
         out = os.path.join(a.outdir, name + ".tsv")
         if os.path.exists(out) and os.path.exists(out + ".meta.json"):
@@ -480,7 +502,10 @@ def cmd_gate(a):
         cmd_score(argparse.Namespace(config=a.config, set=a.set, out=out, path=a.path, env=env, arg=a.arg, min_free_gb=a.min_free_gb))
     load = lambda n: load_arm(os.path.join(a.outdir, n + ".tsv"))
     r = gate_report([load("stockA"), load("stockB")], [load("candA"), load("candB")], a.delta)
+    r["passed"] = is_gate_pass(r)
     print(json.dumps(r, indent=1))
+    if r["verdict"] == "INCONCLUSIVE":
+        print("INCONCLUSIVE is NOT a pass: score more tokens or prompts.", file=sys.stderr)
     json.dump(r, open(os.path.join(a.outdir, "gate.json"), "w"), indent=1)
     return {"PASS": 0, "REJECT": 1, "INCONCLUSIVE": 2}[r["verdict"]]
 
@@ -512,6 +537,7 @@ def main():
     t.add_argument("--cand-env", action="append", required=True, help="the candidate's setting(s), K=V")
     t.add_argument("--env", action="append", help="settings of both arms"); t.add_argument("--arg", action="append")
     t.add_argument("--path", choices=["decode", "prompt"], default="decode"); t.add_argument("--delta", type=float)
+    t.add_argument("--vhead-safe", action="store_true", help="set STRATA_VHEAD_BITPLANE=0 (required on >=22 GB NVIDIA cards, #9151)")
     t.add_argument("--min-free-gb", type=int, default=20); t.add_argument("--allow-engine-writer", action="store_true")
     a = ap.parse_args()
     return {"gen": cmd_gen, "score": cmd_score, "check": cmd_check, "selftest": cmd_selftest, "cut": cmd_cut, "gen-neutral": cmd_gen_neutral,

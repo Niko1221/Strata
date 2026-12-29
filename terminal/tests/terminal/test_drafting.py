@@ -16,7 +16,7 @@ from unittest import mock
 
 from strata_cli.launch import settings as S
 from strata_cli.launch.runner import derive_config
-from strata_control import acquisition, drafting, drafting_fetch
+from strata_control import acquisition, drafting, drafting_fetch, glimmer_family, glimmer_fit
 from tests.terminal.launch_support import run_cli
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -785,6 +785,16 @@ class WhatTheEngineSaid(unittest.TestCase):
         self.assertEqual(drafting.engine_info(["--spec", "4"]), {"drafting": "off", "drafting_note": ""})
         self.assertEqual(drafting.engine_info(["--draft", "dfly", "--draft-max", "4"])["drafting"], "dfly")
         self.assertEqual(drafting.engine_info(["--draft", "dfly", "--draft-max", "0"])["drafting"], "off")
+
+    def test_glimmer_names_its_drafter_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            model, draft = Path(tmp) / "GSQ-RCO-IQ3_XXS.gguf", Path(tmp) / glimmer_family.DFLASH_FILE
+            model.touch()
+            draft.touch()
+            for wanted, drafter in ((True, "dflash2"), (False, "off")):
+                args = glimmer_fit.launch_plan(model, 16.0, 32.0, build="GSQ-RCO-IQ3_XXS", draft_path=draft, draft=wanted)
+                self.assertEqual("--draft" in args, wanted)
+                self.assertEqual(drafting.engine_info(args), {"drafting": drafter, "drafting_note": ""})
 
     def test_summary_line(self):
         self.assertEqual(drafting.summary_line(drafting.Decision("auto", "mtp")), "Drafting: MTP")

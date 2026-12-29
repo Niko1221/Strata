@@ -14,6 +14,19 @@ const { versionLess, engineSize, engineMake, modelsNeedingNewer } = await import
 
 const listing = { ok: true, families: [{ family: 'qwen', title: 'Qwen and other models', engines: [{ version: '0.1.55', folder: 'a', active: true }, { version: '0.1.54', folder: 'b' }] }], total_bytes: 2_000_000_000, serving: false };
 
+test('the engine list request gives Control time to finish and return its response', async () => {
+  const control = createControl({
+    control: { dir: '/c', python: '/p', cli: '/c/strata.py' }, env: {},
+    run: async (_args, { timeoutMs }) => {
+      const deadline = src('src/lib/engines.ts').match(/AbortSignal\.timeout\(([\d_]+)\)/);
+      assert.ok(deadline);
+      assert.ok(Number(deadline[1].replaceAll('_', '')) > timeoutMs);
+      return { code: 0, json: listing };
+    },
+  });
+  await control.engines();
+});
+
 test('the list: no Control (a source checkout) says so; otherwise it is Control\'s list; a failure is one plain sentence with the raw reason behind it', async () => {
   assert.deepEqual((await listEngines(null)).body, { available: false, families: [], total_bytes: 0 });
   const ok = await listEngines({ engines: async () => listing });
@@ -120,30 +133,29 @@ test('a switch to an older engine warns about the installed models that need a n
   assert.deepEqual(modelsNeedingNewer(native, { family: 'qwen', version: '0.1.46' }), []);
   assert.deepEqual(modelsNeedingNewer(null, { family: 'qwen', version: '0.1.1' }), []);
   const page = src('src/components/SettingsEngine.tsx');
-  assert.match(page, /disabled=\{pending \|\| running\}/, 'only a loaded model stops the button; the warning does not');
+  assert.match(page, /needNewer.length > 0/);
+  assert.match(page, /Switch when idle/);
 });
 
-test('the Engine tab lists and switches, and has no update; About has the update and no rollback', () => {
-  const engine = src('src/components/SettingsEngine.tsx');
-  assert.match(src('src/components/NativeOperations.tsx'), /<SettingsEngine \/>/, 'the Engine tab shows the list');
-  assert.match(engine, /Installed engines/);
-  assert.doesNotMatch(engine, /Check for updates|update-engine|fetchUpdateCheck/);
-  const ops = src('src/components/NativeOperations.tsx');
-  assert.doesNotMatch(ops, /Update component|Check for updates|Update engine\?|fetchUpdateCheck|update-engine/);
-  assert.match(ops, /View logs/, 'the logs stay on the Engine tab');
-  const about = src('src/components/SettingsUpdates.tsx');
-  assert.doesNotMatch(about, /Roll back|rollback|Restore previous engine|Previous engine available/i);
-  assert.match(about, /Check for updates/);
-  assert.match(about, /'update-engine'/);
-  assert.match(about, /'update-strata'/);
-});
-
-test('the engine in use has no Delete button; every other row has Use this (when it can run here) and Delete', () => {
+test('Models owns engine management, Settings links to it and keeps diagnostics', () => {
   const page = src('src/components/SettingsEngine.tsx');
-  assert.match(page, /engine\.active \? <span className="engine-row__state">\{tr\("In use"\)\}<\/span> : <>/);
-  assert.match(page, /engine\.can_use \? <Btn[\s\S]*?\{tr\("Use this"\)\}/);
-  assert.match(page, /disabled=\{busy \|\| !engine\.can_delete\}/);
-  assert.match(page, /run\('remove', del\)/);
+  assert.match(src('src/components/ModelTabs.tsx'), /'engines', 'engine'/);
+  assert.match(src('src/components/NativeModels.tsx'), /view === 'engines' \? <ModelEngines/);
+  for (const component of ['NativeOperations', 'SettingsUpdates']) {
+    const settings = src('src/components/' + component + '.tsx');
+    assert.match(settings, /navigate\('models', undefined, \{view: *'engines'/);
+    assert.doesNotMatch(settings, /<SettingsEngine|kind: 'update-engine'/);
+  }
+  assert.match(src('src/components/NativeOperations.tsx'), /View logs/);
+  for (const word of ['Versions', 'Keep this version', 'Use previous and keep', 'Follow updates', 'Stable', 'New']) assert.ok(page.includes(word));
+  assert.doesNotMatch(page, /tr\('(Current|Trial)'\)/);
+});
+
+test('only eligible, unprotected packages offer removal', () => {
+  const page = src('src/components/SettingsEngine.tsx');
+  assert.match(page, /!engine\.active && engine\.can_delete && \(basic \|\| \(enabled && !engine\.protected && !!engine\.identity\)\)/);
+  assert.match(page, /list\?\.policy_version === 1/);
+  assert.match(page, /engine\.can_use && \(basic \|\| \(enabled && !engine\.other_card && !!engine\.identity\)\)/);
 });
 
 test('the engine catalogs: same keys and placeholders in nine languages, none still English, none in another catalog, and every sentence of the host is in them', () => {

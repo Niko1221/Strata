@@ -30,6 +30,16 @@ inline bool iq2_xxs_enabled() {
     return enabled;
 }
 
+/// Q2_K, Q3_K, and Q2_0 gate/up INT8 DPAS decoders (U2). Default ON on Battlemage;
+/// STRATA_SYCL_KQ_I8=0 disables them for A/B comparison against the grouped FP16 path.
+inline bool kq_i8_enabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("STRATA_SYCL_KQ_I8");
+        return value == nullptr || value[0] == '\0' || value[0] != '0';
+    }();
+    return enabled;
+}
+
 /// Per group: the experts' row counts and where their (8-row padded) tiles start.
 struct Layout {
     int n = 0;
@@ -92,11 +102,12 @@ bool down(int d_type, const uint8_t* const* blob, size_t down_off, int n_embd, c
           const float* dh, float* Dm, void* stream);
 
 /// All-resident Battlemage GPU-grouped ESIMD INT8 DPAS projection across all experts in one pass
-/// (zero host syncs, zero CPU grouping, 1-shot token quantize, 1 GU launch + 1 SwiGLU launch + 1 Down launch).
+/// gu_f32 is scratch. With fuse enabled on supported Qwen4 layouts, the gate/up
+/// kernel writes the quantized SwiGLU result directly to the down input.
 bool device_project_all(int gu_type, int d_type,
                         const uint8_t* const* weights_dev, const int32_t* offsets_dev, const int32_t* tokens_dev,
                         int n_experts, int n_tokens, int n_entries,
                         size_t up_off, size_t down_off, int n_embd, int n_ff,
-                        const float* mixed_f32, float* gu_f32, float* dm_f32, void* stream);
+                        const float* mixed_f32, float* gu_f32, float* dm_f32, void* stream, bool fuse = false);
 
 }  // namespace strata::prefill::i8

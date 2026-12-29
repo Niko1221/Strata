@@ -12,7 +12,6 @@
  "gh11": "Plays a short sound when an answer or task that took a while is finished, or when Strata is in the background.",
  "gh12": "Play sound",
  "gh13": "Notify me when Strata needs an answer",
- "gh14": "In Manual mode, shows a desktop notification when the assistant waits for your approval and Strata is in the background.",
  "gh15": "Strata needs your answer",
  "gh16": "The assistant wants to use {0}. Open Strata to approve or deny.",
  "gh17": "a tool",

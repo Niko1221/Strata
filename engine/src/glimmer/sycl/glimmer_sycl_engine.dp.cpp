@@ -14,10 +14,18 @@
 #include "nc_image_ids.hpp"
 
 #include "glimmer_sycl_kernels.hpp"
+#include "glimmer_sycl_sampling.hpp"
 #include "glimmer_sycl_tables.hpp"
+#include "glimmer_sycl_w3.hpp"
 #include "sycl_rt.hpp"
 
 #include <sycl/sycl.hpp>
+#if __has_include(<sycl/ext/oneapi/experimental/graph.hpp>)
+#include <sycl/ext/oneapi/experimental/graph.hpp>
+#define GLIMMER_SYCL_HAS_GRAPH 1
+#else
+#define GLIMMER_SYCL_HAS_GRAPH 0
+#endif
 
 #include <algorithm>
 #include <array>
@@ -48,6 +56,7 @@ using sycl_kernels::KvCacheFmt;
 using sycl_kernels::Q81BlockRaw;
 using sycl_kernels::Q81Tile16;
 using sycl_kernels::Q81Tile16Split;
+using sycl_kernels::VerifyWindow;
 
 inline double now_sec() {
     using clk = std::chrono::steady_clock;
@@ -213,6 +222,10 @@ struct SyclDeviceWorkspace {
         operator bool() const noexcept { return v; }
     } q8_1_valid{false, &q8_1_tiles_valid};
     ActBufFormat x_f16_fmt = ActBufFormat::Invalid;
+    bool w2_q8k_valid = false;
+    const float* w2_q8k_src = nullptr;
+    int w2_q8k_t = 0;
+    int w2_q8k_k = 0;
 
     // Hybrid CPU+GPU FFN staging
     bool has_hybrid_ffn = false;
@@ -313,24 +326,8 @@ int32_t sample_from_logits(const float* logits, int vocab, const SampleOptions& 
         }
         return best;
     }
-    struct Cand { int id; float p; };
-    std::vector<Cand> cands;
-    cands.reserve(opts.top_k > 0 ? std::min(opts.top_k, vocab) : 256);
-
-    float max_l = logits[0];
-    for (int i = 1; i < vocab; ++i) max_l = std::max(max_l, logits[i]);
-
     const float inv_t = 1.0f / opts.temperature;
-    for (int i = 0; i < vocab; ++i) {
-        cands.push_back({i, (logits[i] - max_l) * inv_t});
-    }
-    if (opts.top_k > 0 && opts.top_k < vocab) {
-        std::nth_element(cands.begin(), cands.begin() + opts.top_k, cands.end(),
-                         [](const Cand& a, const Cand& b) { return a.p > b.p; });
-        cands.resize(static_cast<size_t>(opts.top_k));
-    }
-    std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) { return a.p > b.p; });
-
+    auto cands = sycl_sampling::select_logits(logits, vocab, opts.top_k, inv_t);
     double sum = 0.0;
     for (auto& c : cands) {
         c.p = std::exp(c.p);
@@ -370,19 +367,8 @@ int32_t sample_from_logits(const float* logits, int vocab, const SampleOptions& 
 // Compute filtered target probability vector on host (for lossless sampled speculative verification).
 void compute_filtered_probs(const float* logits, int vocab, const SampleOptions& opts, std::vector<float>& probs) {
     probs.assign(static_cast<size_t>(vocab), 0.0f);
-    float max_l = logits[0];
-    for (int i = 1; i < vocab; ++i) max_l = std::max(max_l, logits[i]);
     const float inv_t = 1.0f / std::max(1e-5f, opts.temperature);
-
-    struct Cand { int id; float p; };
-    std::vector<Cand> cands(static_cast<size_t>(vocab));
-    for (int i = 0; i < vocab; ++i) cands[static_cast<size_t>(i)] = {i, (logits[i] - max_l) * inv_t};
-    if (opts.top_k > 0 && opts.top_k < vocab) {
-        std::nth_element(cands.begin(), cands.begin() + opts.top_k, cands.end(),
-                         [](const Cand& a, const Cand& b) { return a.p > b.p; });
-        cands.resize(static_cast<size_t>(opts.top_k));
-    }
-    std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) { return a.p > b.p; });
+    auto cands = sycl_sampling::select_logits(logits, vocab, opts.top_k, inv_t);
     double sum = 0.0;
     for (auto& c : cands) { c.p = std::exp(c.p); sum += c.p; }
     const double inv_sum = 1.0 / std::max(sum, 1e-30);
@@ -498,6 +484,17 @@ struct GlimmerEngine::Impl {
     KvCacheFmt global_kv_fmt = KvCacheFmt::Fp16;
     KvCacheFmt swa_kv_fmt = KvCacheFmt::Fp16;
     bool elastic = false;
+    bool use_w2_kv5_global = false;
+    bool use_w3_kv4_global = false;
+    bool recording_graph = false;
+#if GLIMMER_SYCL_HAS_GRAPH
+    bool graph_disabled = false;
+    std::unique_ptr<sycl::ext::oneapi::experimental::command_graph<
+        sycl::ext::oneapi::experimental::graph_state::executable>> df_graph_exec;
+    std::unique_ptr<sycl::ext::oneapi::experimental::command_graph<
+        sycl::ext::oneapi::experimental::graph_state::executable>> t1_graph_exec;
+    int t1_graph_mode = -1;
+#endif
     int kv_init_tokens = 4096;
     int kv_mapped_tokens = 0;
     std::string mmproj_path;
@@ -564,6 +561,8 @@ struct GlimmerEngine::Impl {
     // Exact 2-stage Xe2 ESIMD bitplane LM head & load-time SOA-16 prepack registry
     sycl_kernels::SyclBitplaneHead bp_head;
     bool use_bitplane_head = false;
+    void* d_cloned_draft_lm = nullptr;
+    int cloned_draft_lm_dev = -1;
     std::unordered_set<const void*> repacked_ptrs_;
 
     SyclDeviceWorkspace ws[2];
@@ -647,6 +646,11 @@ struct GlimmerEngine::Impl {
             if (d_pen_rows) sycl::free(d_pen_rows, *ws[td].q);
             if (d_pen_ids)  sycl::free(d_pen_ids,  *ws[td].q);
             if (d_pen_cnts) sycl::free(d_pen_cnts, *ws[td].q);
+        }
+        if (d_cloned_draft_lm && cloned_draft_lm_dev >= 0 && ws[cloned_draft_lm_dev].q) {
+            try { ws[cloned_draft_lm_dev].q->wait(); } catch (...) {}
+            sycl::free(d_cloned_draft_lm, *ws[cloned_draft_lm_dev].q);
+            d_cloned_draft_lm = nullptr;
         }
         bp_head.reset();
     }
@@ -1053,12 +1057,22 @@ struct GlimmerEngine::Impl {
                 w.cache_v.assign(static_cast<size_t>(cfg.n_layers), nullptr);
                 w.vmm_k.resize(static_cast<size_t>(cfg.n_layers));
                 w.vmm_v.resize(static_cast<size_t>(cfg.n_layers));
+                if (d == 0) {
+                    use_w2_kv5_global = (!elastic && !paged_batch_active && global_kv_mode == KvMode::Q5_0 &&
+                                         cfg.head_dim == 128 && sycl_kernels::w2_kv5_active());
+                    use_w3_kv4_global = (!elastic && !paged_batch_active && global_kv_mode == KvMode::Q4_0 &&
+                                         cfg.head_dim == 128 && sycl_kernels::w3::kv4_active());
+                }
                 for (int l = 0; l < cfg.n_layers; ++l) {
                     if (model.layers[l].device != d) continue;
                     const bool is_local = (cfg.sw_pattern[l] != 0);
                     const int cap = is_local ? target_swa_alloc_cap : max_ctx;
                     const size_t rb = is_local ? swa_rb : global_rb;
-                    const size_t bytes = static_cast<size_t>(cap) * rb;
+                    const size_t bytes = (!is_local && use_w2_kv5_global)
+                        ? sycl_kernels::w2_kv5_cache_bytes(cfg.n_kv, cfg.head_dim, cap)
+                        : (!is_local && use_w3_kv4_global)
+                        ? sycl_kernels::w3::kv4_cache_bytes(cfg.n_kv, cfg.head_dim, cap)
+                        : (static_cast<size_t>(cap) * rb);
                     if (!is_local && elastic) {
                         const size_t init_b = static_cast<size_t>(kv_init_tokens) * rb;
                         if (w.vmm_k[static_cast<size_t>(l)].init(d, bytes, init_b) &&
@@ -1075,7 +1089,12 @@ struct GlimmerEngine::Impl {
                     }
                     w.cache_k[static_cast<size_t>(l)] = w.alloc<uint8_t>(bytes);
                     w.cache_v[static_cast<size_t>(l)] = w.alloc<uint8_t>(bytes);
+                    if (!is_local && (use_w2_kv5_global || use_w3_kv4_global)) {
+                        w.q->memset(w.cache_k[static_cast<size_t>(l)], 0, bytes);
+                        w.q->memset(w.cache_v[static_cast<size_t>(l)], 0, bytes);
+                    }
                 }
+                if (use_w2_kv5_global || use_w3_kv4_global) w.q->wait();
             }
         }
 
@@ -1259,6 +1278,31 @@ struct GlimmerEngine::Impl {
             try_repack(tail_dev, model.output_weight);
             if (model.df_cfg.enabled) {
                 const int dd = model.draft_device;
+                // When bp_head keeps model.output_weight in raw GGUF format for T=1 exact argmax,
+                // clone output_weight_draft into a dedicated SOA-16 buffer (if free VRAM allows) so
+                // DFlash-2 draft (T=15) and verify/raw lm_head (T>1) run on Xe2 XMX instead of scalar gemv_q8_1.
+                if (use_bitplane_head && model.output_weight_draft.d_ptr &&
+                    model.output_weight_draft.d_ptr == model.output_weight.d_ptr &&
+                    sycl_kernels::is_soa16_qtype(model.output_weight_draft.qtype) &&
+                    !sycl_kernels::is_fast_iq_qtype(model.output_weight_draft.qtype) &&
+                    (model.output_weight_draft.n_in % 256) == 0 && (model.output_weight_draft.n_out % 16) == 0) {
+                    size_t free_d = 0, total_d = 0;
+                    const size_t db = model.output_weight_draft.bytes;
+                    if (sycl_rt::query_vram(dd, free_d, total_d) && free_d > db + (512ull << 20)) {
+                        sycl_rt::set_current_device(dd);
+                        void* clone_ptr = sycl::aligned_alloc_device(256, db, *ws[dd].q);
+                        if (clone_ptr) {
+                            ws[dd].q->memcpy(clone_ptr, model.output_weight.d_ptr, db).wait();
+                            d_cloned_draft_lm = clone_ptr;
+                            cloned_draft_lm_dev = dd;
+                            model.output_weight_draft.d_ptr = clone_ptr;
+                            model.output_weight_draft.owns_mem = false;
+                            std::fprintf(stderr,
+                                         "[glimmer-sycl] Cloned shared output_weight_draft (%.1f MiB, qt=%d) for SOA-16 XMX\n",
+                                         static_cast<double>(db) / 1048576.0, model.output_weight_draft.qtype);
+                        }
+                    }
+                }
                 try_repack(dd, model.df_fc);
                 try_repack(dd, model.df_sel_hidden);
                 try_repack(dd, model.output_weight_draft);
@@ -1333,17 +1377,90 @@ struct GlimmerEngine::Impl {
         kv_mapped_tokens = clamped;
     }
 
+    bool can_tile_q4k_ffn(const GlimmerLayerWeights& lw) const {
+        return !paged_batch_active && !lw.host_ffn.active() && model.cfg.n_embd == 6656 &&
+               model.cfg.n_ff == 19968 &&
+               lw.wffn_gate.qtype == 12 && lw.wffn_up.qtype == 12 && lw.wffn_down.qtype == 12 &&
+               repacked_ptrs_.count(lw.wffn_gate.d_ptr) && repacked_ptrs_.count(lw.wffn_up.d_ptr) &&
+               repacked_ptrs_.count(lw.wffn_down.d_ptr) && sycl_rt::device_info(lw.device).is_bmg;
+    }
+
+    bool can_group_qkvg(const GlimmerLayerWeights& lw) const {
+        auto matches = [&](const GpuMatrix& mat, int n) {
+            return mat.qtype == 12 && mat.n_in == 6656 && mat.n_out == n &&
+                   repacked_ptrs_.count(mat.d_ptr) != 0;
+        };
+        return !paged_batch_active && matches(lw.wq, 4096) && matches(lw.wgate, 4096) &&
+               matches(lw.wk, 256) && matches(lw.wv, 256);
+    }
+
+    // Count logical projections even when one launch handles multiple
+    // matrices. Ordinary requests never wait for profiling.
+    double projection_start(SyclDeviceWorkspace& w, int T) const {
+        if (!prof_ops_active || w.dev != 0 || T != prof_op_t_filter || prof_op_cat < 0) return 0.0;
+        w.q->wait();
+        return now_sec();
+    }
+
+    void projection_end(SyclDeviceWorkspace& w, double start, int qt, size_t bytes, int count = 1) {
+        if (start == 0.0) return;
+        w.q->wait();
+        const double ms = (now_sec() - start) * 1000.0;
+        auto record = [&](auto& stats) {
+            stats.ms += ms;
+            stats.calls += count;
+            stats.bytes += static_cast<double>(bytes);
+        };
+        record(op_stats[prof_op_cat]);
+        if (qt >= 0 && qt < 64) record(qtype_stats[qt]);
+    }
+
+    // One-launch Wave-3 split-K narrow GEMV list (`xe2_splitk_narrow_gemv` / `gemm2_jobs`) for raw GGUF matrices
+    // sharing the same FP32 input activations (e.g. target QKV+Gate, target K+V, target Gate+Up, draft QKV/K+V).
+    bool try_project_raw_jobs(SyclDeviceWorkspace& w, const float* x_f32, int T, bool reuse_act,
+                              const GpuMatrix* const* mats, float* const* ys, int n_jobs) {
+        if (!x_f32 || T < 1 || T > 32 || n_jobs < 2 || n_jobs > 8) return false;
+        if (!sycl_kernels::w3::has_feature(sycl_kernels::w3::kW3Gemm2Jobs)) return false;
+        const int qt = mats[0]->qtype;
+        const int K = mats[0]->n_in;
+        if (!sycl_kernels::w3::supports_raw_qtype(qt) || K < 256 || (K & 255) != 0) return false;
+        const size_t act_b = sycl_kernels::w3::raw_act2_bytes(T, K);
+        if (act_b == 0u || act_b > w.tile_deq_bytes) return false;
+
+        sycl_kernels::w3::RawJobSpec specs[8];
+        size_t total_bytes = 0;
+        for (int i = 0; i < n_jobs; ++i) {
+            const GpuMatrix& m = *mats[i];
+            if (!m.d_ptr || !ys[i] || m.qtype != qt || m.n_in != K || m.n_out < 1) return false;
+            if (m.qtype == 40 && m.nvfp4_scale != 1.0f) return false;
+            if (repacked_ptrs_.count(m.d_ptr) > 0) return false;
+            specs[i] = {m.d_ptr, ys[i], m.n_out};
+            total_bytes += m.bytes;
+        }
+
+        const double t0 = projection_start(w, T);
+        bool act_ok = reuse_act && w.w2_q8k_valid && w.w2_q8k_src == x_f32 && w.w2_q8k_t == T && w.w2_q8k_k == K;
+        if (!act_ok) {
+            act_ok = sycl_kernels::w3::launch_raw_quantize_q8k(*w.q, x_f32, w.tile_deq_buf, w.tile_deq_bytes, T, K);
+            w.w2_q8k_valid = act_ok;
+            w.w2_q8k_src = act_ok ? x_f32 : nullptr;
+            w.w2_q8k_t = act_ok ? T : 0;
+            w.w2_q8k_k = act_ok ? K : 0;
+        }
+        if (!act_ok) return false;
+        if (!sycl_kernels::w3::launch_raw_gemm_jobs(*w.q, qt, w.tile_deq_buf, T, K, specs, n_jobs)) return false;
+        projection_end(w, t0, qt, total_bytes, n_jobs);
+        return true;
+    }
+
     // ---- Universal Linear Projection Dispatcher ----
     void project(SyclDeviceWorkspace& w, const GpuMatrix& mat, const float* x_f32, float* y_f32,
-                 int T, bool reuse_act) {
+                 int T, bool reuse_act, VerifyWindow verify = {}) {
         const int K = mat.n_in;
         const int N = mat.n_out;
         if (T <= 0 || K <= 0 || N <= 0) return;
 
-        const bool time_this = prof_ops_active && w.dev == 0 && T == prof_op_t_filter && prof_op_cat >= 0;
-        double t0 = 0.0;
-        if (time_this) { w.q->wait(); t0 = now_sec(); }
-
+        const double t0 = projection_start(w, T);
         const float alpha = (mat.qtype == 40) ? mat.nvfp4_scale : 1.0f;
 
         if (is_float_qtype(mat.qtype)) {
@@ -1369,20 +1486,46 @@ struct GlimmerEngine::Impl {
             }
         } else if (T <= 64 && (K & 31) == 0) {
             if (!reuse_act || !w.q8_1_valid) {
-                sycl_kernels::launch_quantize_q8_1(*w.q, x_f32, w.q8_1, T * K);
+                sycl_kernels::launch_quantize_q8_1(*w.q, x_f32, w.q8_1, T * K, verify);
                 w.q8_1_valid = true;
                 w.x_f16_fmt = ActBufFormat::Invalid;
             }
             bool dispatched = false;
-            if (repacked_ptrs_.count(mat.d_ptr) > 0) {
+            const bool is_soa_small = (repacked_ptrs_.count(mat.d_ptr) > 0);
+            if (!is_soa_small && alpha == 1.0f && (K & 255) == 0 &&
+                sycl_kernels::w3::supports_raw_qtype(mat.qtype) &&
+                sycl_kernels::w3::raw_act2_bytes(T, K) > 0 &&
+                sycl_kernels::w3::raw_act2_bytes(T, K) <= w.tile_deq_bytes) {
+                bool act_ok = reuse_act && w.w2_q8k_valid && w.w2_q8k_src == x_f32 && w.w2_q8k_t == T && w.w2_q8k_k == K;
+                if (!act_ok) {
+                    act_ok = sycl_kernels::w3::launch_raw_quantize_q8k(*w.q, x_f32, w.tile_deq_buf, w.tile_deq_bytes, T, K);
+                    w.w2_q8k_valid = act_ok;
+                    w.w2_q8k_src = act_ok ? x_f32 : nullptr;
+                    w.w2_q8k_t = act_ok ? T : 0;
+                    w.w2_q8k_k = act_ok ? K : 0;
+                }
+                if (act_ok && sycl_kernels::w3::launch_raw_gemm(*w.q, mat.qtype, mat.d_ptr, w.tile_deq_buf, y_f32, T, N, K)) {
+                    dispatched = true;
+                }
+            }
+            if (!dispatched && is_soa_small) {
                 if (T > 1 && (!w.q8_1_tiles_valid || w.q8_1_tiles_t != T || w.q8_1_tiles_k != K)) {
                     sycl_kernels::launch_pack_q8_1_tiles(*w.q, w.q8_1, w.q8_1_tiles, w.q8_1_split, T, K >> 5);
                     w.q8_1_tiles_valid = true;
                     w.q8_1_tiles_t = T;
                     w.q8_1_tiles_k = K;
                 }
-                dispatched = sycl_kernels::launch_esimd_xmx_q8_1_soa16(
-                    *w.q, mat.qtype, mat.d_ptr, w.q8_1, w.q8_1_tiles, w.q8_1_split, y_f32, K, N, T, w.iq_tbl);
+                // Draft projections and the target attention output also use
+                // full Q4_K tiles. Narrow K/V retains its 16-way split.
+                if (T == 16 && mat.qtype == 12 && !paged_batch_active &&
+                    ((K == 4096 && N == 6656) || (K == 6656 && (N == 1664 || N == 4096 || N == 19968)) ||
+                     (K == 19968 && N == 6656)) && sycl_rt::device_info(w.dev).is_bmg) {
+                    sycl_kernels::launch_bmg_q4k_linear16(*w.q, mat.d_ptr, w.q8_1_tiles, y_f32, K, N, w.iq_tbl);
+                    dispatched = true;
+                } else {
+                    dispatched = sycl_kernels::launch_esimd_xmx_q8_1_soa16(
+                        *w.q, mat.qtype, mat.d_ptr, w.q8_1, w.q8_1_tiles, w.q8_1_split, y_f32, K, N, T, w.iq_tbl);
+                }
             }
             if (!dispatched) {
                 if (!sycl_kernels::launch_gemv_q8_1(
@@ -1394,18 +1537,84 @@ struct GlimmerEngine::Impl {
                 sycl_kernels::launch_scale_f32(*w.q, y_f32, static_cast<int64_t>(T) * N, alpha);
             }
         } else {
-            // T > 64 (Prefill): tiled dequant to BF16 -> Xe2 ESIMD XMX dense GEMM (launch_esimd_fast)
+            // T > 64 (Prefill): Wave-2 native ESIMD INT8 XMX DPAS v2 directly on SOA-16 tiles (reuses tile_deq_buf for act2, +0 MiB VRAM!)
+            const bool is_soa = (repacked_ptrs_.count(mat.d_ptr) > 0);
+            const bool is_w2_qt = (mat.qtype == 2 || mat.qtype == 12 || mat.qtype == 13 || mat.qtype == 14 ||
+                                   mat.qtype == 23 || mat.qtype == 50 || mat.qtype == 51 || mat.qtype == 52 || mat.qtype == 53);
+            if (is_soa && is_w2_qt && alpha == 1.0f &&
+                (K % 256) == 0 && (N % 16) == 0 &&
+                sycl_kernels::w2_q8k_act2_bytes(T, K) > 0 &&
+                sycl_kernels::w2_q8k_act2_bytes(T, K) <= w.tile_deq_bytes) {
+                bool act_ok = reuse_act && w.w2_q8k_valid && w.w2_q8k_src == x_f32 && w.w2_q8k_t == T && w.w2_q8k_k == K;
+                if (!act_ok) {
+                    act_ok = sycl_kernels::launch_w2_quantize_q8k(*w.q, x_f32, w.tile_deq_buf, w.tile_deq_bytes, T, K);
+                    w.w2_q8k_valid = act_ok;
+                    w.w2_q8k_src = act_ok ? x_f32 : nullptr;
+                    w.w2_q8k_t = act_ok ? T : 0;
+                    w.w2_q8k_k = act_ok ? K : 0;
+                }
+                if (act_ok && sycl_kernels::launch_w2_kquant_prefill_soa16(*w.q, mat.qtype, mat.d_ptr, w.tile_deq_buf, y_f32, T, N, K)) {
+                    w.q8_1_valid = false;
+                    w.x_f16_fmt = ActBufFormat::Invalid;
+                    projection_end(w, t0, mat.qtype, mat.bytes);
+                    return;
+                }
+                w.w2_q8k_valid = false;
+            }
+            // Wave-3 shadow-VRAM-free raw GGUF DPAS prefill (IQ2/IQ3 iqx + RawQ4_K gemm2, 0 B spills!)
+            if (!is_soa && alpha == 1.0f && (K % 256) == 0 &&
+                sycl_kernels::w3::supports_raw_qtype(mat.qtype) &&
+                sycl_kernels::w3::raw_act2_bytes(T, K) > 0 &&
+                sycl_kernels::w3::raw_act2_bytes(T, K) <= w.tile_deq_bytes) {
+                bool act_ok = reuse_act && w.w2_q8k_valid && w.w2_q8k_src == x_f32 && w.w2_q8k_t == T && w.w2_q8k_k == K;
+                if (!act_ok) {
+                    act_ok = sycl_kernels::w3::launch_raw_quantize_q8k(*w.q, x_f32, w.tile_deq_buf, w.tile_deq_bytes, T, K);
+                    w.w2_q8k_valid = act_ok;
+                    w.w2_q8k_src = act_ok ? x_f32 : nullptr;
+                    w.w2_q8k_t = act_ok ? T : 0;
+                    w.w2_q8k_k = act_ok ? K : 0;
+                }
+                if (act_ok && sycl_kernels::w3::launch_raw_gemm(*w.q, mat.qtype, mat.d_ptr, w.tile_deq_buf, y_f32, T, N, K)) {
+                    w.q8_1_valid = false;
+                    w.x_f16_fmt = ActBufFormat::Invalid;
+                    projection_end(w, t0, mat.qtype, mat.bytes);
+                    return;
+                }
+                w.w2_q8k_valid = false;
+            }
+            // Fallback for other qtypes / non-Xe2: tiled dequant to BF16 -> Xe2 ESIMD XMX dense GEMM
+            w.w2_q8k_valid = false;
             if (!reuse_act || w.x_f16_fmt != ActBufFormat::Bf16) {
                 sycl_kernels::launch_f32_to_bf16(*w.q, x_f32, w.x_f16, static_cast<int64_t>(T) * K);
                 w.x_f16_fmt = ActBufFormat::Bf16;
                 w.q8_1_valid = false;
             }
-            const bool is_soa = (repacked_ptrs_.count(mat.d_ptr) > 0);
             const size_t row_bytes_bf16 = static_cast<size_t>(K) * sizeof(uint16_t);
             const size_t eff_tile_bytes = (K <= 8192) ? std::min<size_t>(w.tile_deq_bytes, 12ull * 1024ull * 1024ull)
                                                       : w.tile_deq_bytes;
             int tile_n = static_cast<int>(eff_tile_bytes / row_bytes_bf16);
             tile_n = std::max(16, (tile_n >= 128) ? (tile_n & ~127) : (tile_n & ~15));
+            // Short Q4_K chunks can dequantize more columns per launch. Keep the
+            // attention output projection at its original tile for intermediate lengths.
+            const bool bmg_q4 = T <= 1024 && is_soa && mat.qtype == 12 && sycl_rt::device_info(w.dev).is_bmg;
+            if (bmg_q4 && (K == 6656 || K == 4096) && N >= 1024 && (N & 127) == 0) {
+                int columns = 1024;
+                if (T <= 512) columns = 2048;
+                else if (T <= 640 || (K == 4096 && T <= 896)) columns = 1536;
+                if (w.tile_deq_bytes >= columns * row_bytes_bf16) tile_n = columns;
+            }
+            // After conversion the FP32 gate is dead. Its arena is separate
+            // from both the BF16 activations and the down-projection output.
+            auto* tile = w.tile_deq_buf;
+            if (bmg_q4 && K == 19968 && N == 6656 && x_f32 == w.ffn_act && y_f32 == w.branch) {
+                const int columns = T <= 384 ? 1664 : T <= 512 ? 1408 : T <= 640 ? 1152 : 1024;
+                const size_t bytes = static_cast<size_t>(kMaxChunk) * model.cfg.n_ff * sizeof(float);
+                if (bytes >= columns * row_bytes_bf16) {
+                    tile = reinterpret_cast<uint16_t*>(w.ffn_g);
+                    tile_n = columns;
+                }
+            }
+            const bool prefetch_x = bmg_q4 && (K == 6656 || K == 4096 || tile != w.tile_deq_buf);
             for (int row0 = 0; row0 < N; row0 += tile_n) {
                 const int cn = std::min(tile_n, N - row0);
                 // Fast zero-SLM, zero-transpose VNNI prefill path on Xe2+ for SOA-16 weights!
@@ -1414,40 +1623,30 @@ struct GlimmerEngine::Impl {
                                       ((reinterpret_cast<uintptr_t>(y_f32 + row0) & 63u) == 0u) &&
                                       ((N & 15) == 0);
                 if (use_vnni && sycl_kernels::launch_esimd_dequant_tile_bf16_vnni(
-                                    *w.q, mat.qtype, mat.d_ptr, w.tile_deq_buf, row0, cn, K, w.iq_tbl)) {
+                                    *w.q, mat.qtype, mat.d_ptr, tile, row0, cn, K, w.iq_tbl)) {
                     sycl_kernels::launch_xmx_dense_gemm_bf16_vnni(
-                        *w.q, w.tile_deq_buf, w.x_f16, K, y_f32 + row0, N, cn, T, K, alpha, 0.0f);
+                        *w.q, tile, w.x_f16, K, y_f32 + row0, N, cn, T, K, alpha, 0.0f, prefetch_x);
                 } else {
                     const bool ok_deq = is_soa
                         ? sycl_kernels::launch_dequant_tile_bf16_soa16(
-                              *w.q, mat.qtype, mat.d_ptr, w.tile_deq_buf, row0, cn, K, w.iq_tbl)
+                              *w.q, mat.qtype, mat.d_ptr, tile, row0, cn, K, w.iq_tbl)
                         : sycl_kernels::launch_dequant_tile_bf16(
-                              *w.q, mat.qtype, mat.d_ptr, w.tile_deq_buf, row0, cn, K, w.iq_tbl);
+                              *w.q, mat.qtype, mat.d_ptr, tile, row0, cn, K, w.iq_tbl);
                     if (!ok_deq) {
                         throw std::runtime_error("SYCL dequant_tile_bf16 unsupported qtype " + std::to_string(mat.qtype));
                     }
                     sycl_kernels::launch_xmx_dense_gemm_bf16(
-                        *w.q, w.tile_deq_buf, K, w.x_f16, K, y_f32 + row0, N, cn, T, K, alpha, 0.0f);
+                        *w.q, tile, K, w.x_f16, K, y_f32 + row0, N, cn, T, K, alpha, 0.0f);
                 }
             }
         }
 
-        if (time_this) {
-            w.q->wait();
-            const double ms = (now_sec() - t0) * 1000.0;
-            op_stats[prof_op_cat].ms += ms;
-            op_stats[prof_op_cat].calls += 1;
-            op_stats[prof_op_cat].bytes += static_cast<double>(mat.bytes);
-            if (mat.qtype >= 0 && mat.qtype < 64) {
-                qtype_stats[mat.qtype].ms += ms;
-                qtype_stats[mat.qtype].calls += 1;
-                qtype_stats[mat.qtype].bytes += static_cast<double>(mat.bytes);
-            }
-        }
+        projection_end(w, t0, mat.qtype, mat.bytes);
     }
 
     // ---- FFN Execution (GPU-only + Hybrid CPU+GPU Split for 12 GB B580) ----
-    void run_gpu_ffn_slice(SyclDeviceWorkspace& w, const GlimmerLayerWeights& lw, int T, int ff_dim) {
+    void run_gpu_ffn_slice(SyclDeviceWorkspace& w, const GlimmerLayerWeights& lw, int T, int ff_dim,
+                           VerifyWindow verify) {
         const int H = model.cfg.n_embd;
         prof_op_cat = 3;
 
@@ -1484,13 +1683,60 @@ struct GlimmerEngine::Impl {
             }
         }
 
-        const bool reuse_ffn_q8 = w.q8_1_valid;
-        project(w, lw.wffn_gate, w.x_norm, w.ffn_g, T, reuse_ffn_q8);
-        project(w, lw.wffn_up, w.x_norm, w.ffn_u, T, true);
+        if (T == 16 && can_tile_q4k_ffn(lw)) {
+            const double t0 = projection_start(w, T);
+            sycl_kernels::launch_bmg_q4k_pack16(*w.q, w.x_norm, nullptr, w.q8_1_tiles, verify);
+            sycl_kernels::launch_bmg_q4k_linear16(*w.q, lw.wffn_gate.d_ptr, w.q8_1_tiles, w.ffn_g, H, ff_dim, w.iq_tbl);
+            sycl_kernels::launch_bmg_q4k_linear16(*w.q, lw.wffn_up.d_ptr, w.q8_1_tiles, w.ffn_u, H, ff_dim, w.iq_tbl);
+            projection_end(w, t0, 12, lw.wffn_gate.bytes + lw.wffn_up.bytes, 2);
+            prof_op_cat = 4;
+            const double td = projection_start(w, T);
+            sycl_kernels::launch_bmg_q4k_pack16(*w.q, w.ffn_g, w.ffn_u, w.q8_1_tiles, verify);
+            sycl_kernels::launch_bmg_q4k_linear16(*w.q, lw.wffn_down.d_ptr, w.q8_1_tiles, w.branch, ff_dim, H, w.iq_tbl);
+            projection_end(w, td, 12, lw.wffn_down.bytes);
+            w.q8_1_valid = false;
+            w.x_f16_fmt = ActBufFormat::Invalid;
+            prof_op_cat = -1;
+            return;
+        }
+
+        // The shared activation allocation covers 5 * H BF16 values per
+        // row for DFlash. The input and hidden panels together need 4 * H.
+        if (T > 64 && T <= 1024 &&
+            w.x_f16_fmt == ActBufFormat::Bf16 && can_tile_q4k_ffn(lw)) {
+            auto* hidden = w.x_f16 + static_cast<size_t>(T) * H;
+            const double t0 = projection_start(w, T);
+            sycl_kernels::launch_bmg_q4k_gate_up(*w.q, lw.wffn_gate.d_ptr, lw.wffn_up.d_ptr,
+                w.x_f16, hidden, w.tile_deq_buf, w.ffn_g, T);
+            projection_end(w, t0, 12, lw.wffn_gate.bytes + lw.wffn_up.bytes, 2);
+            prof_op_cat = 4;
+            const double td = projection_start(w, T);
+            sycl_kernels::launch_bmg_q4k_down(*w.q, lw.wffn_down.d_ptr, hidden, w.tile_deq_buf, w.branch, T);
+            projection_end(w, td, 12, lw.wffn_down.bytes);
+            w.q8_1_valid = false;
+            w.x_f16_fmt = ActBufFormat::Invalid;
+            prof_op_cat = -1;
+            return;
+        }
+
+        const bool reuse_ffn_act = w.q8_1_valid || w.x_f16_fmt == ActBufFormat::Bf16;
+        const GpuMatrix* ffn_mats[2] = {&lw.wffn_gate, &lw.wffn_up};
+        float* ffn_ys[2] = {w.ffn_g, w.ffn_u};
+        if (!try_project_raw_jobs(w, w.x_norm, T, reuse_ffn_act, ffn_mats, ffn_ys, 2)) {
+            project(w, lw.wffn_gate, w.x_norm, w.ffn_g, T, reuse_ffn_act, verify);
+            project(w, lw.wffn_up, w.x_norm, w.ffn_u, T, true, verify);
+        }
 
         const bool can_fuse_dn = ((ff_dim & 31) == 0) && will_use_q8_1_proj(lw.wffn_down, T);
-        if (can_fuse_dn) {
-            sycl_kernels::launch_swiglu_quant_q8_1(*w.q, w.ffn_g, w.ffn_u, w.q8_1, T * ff_dim, false);
+        const bool down_bf16 = T > 64 && T <= 1024 && ff_dim == 19968 &&
+                               lw.wffn_down.qtype == 12 && sycl_rt::device_info(w.dev).is_bmg &&
+                               !sycl_kernels::w2_prefill_active();
+        if (down_bf16) {
+            sycl_kernels::launch_swiglu_bf16(*w.q, w.ffn_g, w.ffn_u, w.x_f16, T * ff_dim);
+            w.q8_1_valid = false;
+            w.x_f16_fmt = ActBufFormat::Bf16;
+        } else if (can_fuse_dn) {
+            sycl_kernels::launch_swiglu_quant_q8_1(*w.q, w.ffn_g, w.ffn_u, w.q8_1, T * ff_dim, false, verify);
             w.q8_1_valid = true;
             w.x_f16_fmt = ActBufFormat::Invalid;
         } else {
@@ -1499,27 +1745,41 @@ struct GlimmerEngine::Impl {
             w.x_f16_fmt = ActBufFormat::Invalid;
         }
         prof_op_cat = 4;
-        project(w, lw.wffn_down, w.ffn_act, w.branch, T, can_fuse_dn);
+        project(w, lw.wffn_down, w.ffn_act, w.branch, T, can_fuse_dn || down_bf16, verify);
         prof_op_cat = -1;
     }
 
     void run_ffn_and_post_norm(SyclDeviceWorkspace& w, int l, const GlimmerLayerWeights& lw,
-                               int T, const float* next_w, bool emit_next_q8) {
+                               int T, const float* next_w, bool emit_next_q8, VerifyWindow verify = {}) {
         const auto& cfg = model.cfg;
         const int H = cfg.n_embd;
 
         if (!lw.host_ffn.active()) {
-            run_gpu_ffn_slice(w, lw, T, cfg.n_ff);
-            if (emit_next_q8) {
+            run_gpu_ffn_slice(w, lw, T, cfg.n_ff, verify);
+            if (emit_next_q8 && T == 16 && l + 1 < cfg.n_layers && model.layers[l + 1].device == w.dev &&
+                sycl_rt::device_info(w.dev).is_bmg && can_group_qkvg(model.layers[l + 1])) {
+                sycl_kernels::launch_bmg_residual_f32_16(*w.q, w.res, w.branch, lw.post_ffw_norm.d_ptr,
+                    next_w, w.x_norm, cfg.post_norm_eps, cfg.rms_eps, verify);
+                w.q8_1_valid = false;
+                w.x_f16_fmt = ActBufFormat::Invalid;
+            } else if (emit_next_q8) {
                 sycl_kernels::launch_residual_rmsnorm_q8_1(
                     *w.q, w.res, w.branch, lw.post_ffw_norm.d_ptr, next_w, w.x_norm, w.q8_1,
-                    T, H, cfg.post_norm_eps, cfg.rms_eps);
+                    T, H, cfg.post_norm_eps, cfg.rms_eps, verify);
                 w.q8_1_valid = true;
                 w.x_f16_fmt = ActBufFormat::Invalid;
+            } else if (T > 64 && T <= 1024 && H == 6656 && sycl_rt::device_info(w.dev).is_bmg &&
+                       !sycl_kernels::w2_prefill_active() && l + 1 < cfg.n_layers &&
+                       model.layers[l + 1].device == w.dev && can_group_qkvg(model.layers[l + 1])) {
+                sycl_kernels::launch_bmg_residual_bf16_6656(
+                    *w.q, w.res, w.branch, lw.post_ffw_norm.d_ptr, next_w, w.x_f16, w.x_norm,
+                    T, cfg.post_norm_eps, cfg.rms_eps);
+                w.q8_1_valid = false;
+                w.x_f16_fmt = ActBufFormat::Bf16;
             } else {
                 sycl_kernels::launch_residual_rmsnorm(
                     *w.q, w.res, w.branch, lw.post_ffw_norm.d_ptr, next_w, w.x_norm,
-                    T, H, cfg.post_norm_eps, cfg.rms_eps);
+                    T, H, cfg.post_norm_eps, cfg.rms_eps, verify);
                 w.q8_1_valid = false;
                 w.x_f16_fmt = ActBufFormat::Invalid;
             }
@@ -1534,7 +1794,7 @@ struct GlimmerEngine::Impl {
         w.q->wait();
         sycl::event ev_d2h = w.copy_q->memcpy(w.h_ffn_x[slot].get(), w.x_norm, x_bytes);
         if (hf.gpu_ff > 0) {
-            run_gpu_ffn_slice(w, lw, T, hf.gpu_ff);
+            run_gpu_ffn_slice(w, lw, T, hf.gpu_ff, verify);
         }
         ev_d2h.wait();
 
@@ -1576,13 +1836,13 @@ struct GlimmerEngine::Impl {
         if (emit_next_q8) {
             sycl_kernels::launch_residual_rmsnorm_q8_1(
                 *w.q, w.res, branch_ptr, lw.post_ffw_norm.d_ptr, next_w, w.x_norm, w.q8_1,
-                T, H, cfg.post_norm_eps, cfg.rms_eps);
+                T, H, cfg.post_norm_eps, cfg.rms_eps, verify);
             w.q8_1_valid = true;
             w.x_f16_fmt = ActBufFormat::Invalid;
         } else {
             sycl_kernels::launch_residual_rmsnorm(
                 *w.q, w.res, branch_ptr, lw.post_ffw_norm.d_ptr, next_w, w.x_norm,
-                T, H, cfg.post_norm_eps, cfg.rms_eps);
+                T, H, cfg.post_norm_eps, cfg.rms_eps, verify);
             w.q8_1_valid = false;
             w.x_f16_fmt = ActBufFormat::Invalid;
         }
@@ -1607,6 +1867,7 @@ struct GlimmerEngine::Impl {
         const int H = cfg.n_embd;
         const bool all_rows = (logit_mode == LogitMode::AllRaw || logit_mode == LogitMode::AllGreedyArgmax);
         const int logit_rows = all_rows ? T : 1;
+        const VerifyWindow verify{all_rows && !is_batched_decode ? T : 0};
         const float* logit_x = w.x_norm + (all_rows ? 0 : static_cast<size_t>(T - 1) * static_cast<size_t>(H));
 
         if (use_bitplane_head && cfg.logit_scale > 0.0f &&
@@ -1614,7 +1875,7 @@ struct GlimmerEngine::Impl {
             int32_t* out_ids = is_batched_decode ? w.d_batch_argmax : w.argmax_ids;
             const bool have_q8 = (all_rows || T == 1) && w.q8_1_valid;
             if (!have_q8) {
-                sycl_kernels::launch_quantize_q8_1(*w.q, logit_x, w.q8_1, logit_rows * H);
+                sycl_kernels::launch_quantize_q8_1(*w.q, logit_x, w.q8_1, logit_rows * H, verify);
                 w.q8_1_valid = true;
                 w.x_f16_fmt = ActBufFormat::Invalid;
             }
@@ -1634,8 +1895,13 @@ struct GlimmerEngine::Impl {
         }
 
         const bool reuse_lm_q8 = (all_rows || T == 1) && w.q8_1_valid;
+        const bool use_soa_draft_lm = use_bitplane_head && model.df_cfg.enabled &&
+            model.draft_device == w.dev && model.output_weight_draft.d_ptr &&
+            model.output_weight_draft.d_ptr != model.output_weight.d_ptr &&
+            repacked_ptrs_.count(model.output_weight_draft.d_ptr) > 0;
+        const GpuMatrix& lm_mat = use_soa_draft_lm ? model.output_weight_draft : model.output_weight;
         prof_op_cat = 5;
-        project(w, model.output_weight, logit_x, w.logits, logit_rows, reuse_lm_q8);
+        project(w, lm_mat, logit_x, w.logits, logit_rows, reuse_lm_q8, verify);
         prof_op_cat = -1;
 
         if (logit_mode == LogitMode::LastGreedyArgmax || logit_mode == LogitMode::AllGreedyArgmax) {
@@ -1651,25 +1917,28 @@ struct GlimmerEngine::Impl {
     }
 
     // ---- Solo Forward Pass ----
-    void forward_target_body(int T, LogitMode logit_mode, bool capture_taps) {
+    void forward_target_body(int T, int pos0, LogitMode logit_mode, bool capture_taps) {
         const auto& cfg = model.cfg;
         const int H = cfg.n_embd;
         const int q_dim = cfg.n_head * cfg.head_dim;
         const int kv_dim = cfg.n_kv * cfg.head_dim;
         const float attn_scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
         const bool compute_logits = (logit_mode != LogitMode::None);
+        // Both DFlash and suffix verification request logits for every row.
+        const bool all_rows = logit_mode == LogitMode::AllRaw || logit_mode == LogitMode::AllGreedyArgmax;
+        const VerifyWindow verify{all_rows ? T : 0};
 
         sycl_rt::set_current_device(0);
         if (will_use_q8_1_proj(model.layers[0].wq, T)) {
             sycl_kernels::launch_rmsnorm_q8_1(
                 *ws[0].q, ws[0].res, model.layers[0].attn_norm.d_ptr, ws[0].x_norm, ws[0].q8_1,
-                T, H, cfg.rms_eps);
+                T, H, cfg.rms_eps, verify);
             ws[0].q8_1_valid = true;
             ws[0].x_f16_fmt = ActBufFormat::Invalid;
         } else {
             sycl_kernels::launch_rmsnorm(
                 *ws[0].q, ws[0].res, model.layers[0].attn_norm.d_ptr, ws[0].x_norm,
-                T, H, cfg.rms_eps);
+                T, H, cfg.rms_eps, verify);
             ws[0].q8_1_valid = false;
             ws[0].x_f16_fmt = ActBufFormat::Invalid;
         }
@@ -1687,12 +1956,12 @@ struct GlimmerEngine::Impl {
                 ws[1].q->memcpy(ws[1].res, h_stage_res.data(), bytes);
                 if (will_use_q8_1_proj(lw.wq, T)) {
                     sycl_kernels::launch_rmsnorm_q8_1(
-                        *ws[1].q, ws[1].res, lw.attn_norm.d_ptr, ws[1].x_norm, ws[1].q8_1, T, H, cfg.rms_eps);
+                        *ws[1].q, ws[1].res, lw.attn_norm.d_ptr, ws[1].x_norm, ws[1].q8_1, T, H, cfg.rms_eps, verify);
                     ws[1].q8_1_valid = true;
                     ws[1].x_f16_fmt = ActBufFormat::Invalid;
                 } else {
                     sycl_kernels::launch_rmsnorm(
-                        *ws[1].q, ws[1].res, lw.attn_norm.d_ptr, ws[1].x_norm, T, H, cfg.rms_eps);
+                        *ws[1].q, ws[1].res, lw.attn_norm.d_ptr, ws[1].x_norm, T, H, cfg.rms_eps, verify);
                     ws[1].q8_1_valid = false;
                     ws[1].x_f16_fmt = ActBufFormat::Invalid;
                 }
@@ -1704,7 +1973,7 @@ struct GlimmerEngine::Impl {
             const int sw_win = use_rope ? target_sw_win : 0;
             const int kv_cap = use_rope ? target_swa_ring_cap : 0;
             const KvCacheFmt lfmt = use_rope ? swa_kv_fmt : global_kv_fmt;
-            const bool kv_stacked = (lw.wkv.d_ptr != nullptr && lw.wkv.n_out == 2 * kv_dim && lw.wkv.n_out <= 1024);
+            bool kv_stacked = (lw.wkv.d_ptr != nullptr && lw.wkv.n_out == 2 * kv_dim && lw.wkv.n_out <= 1024);
 
             const bool last_layer = (l == cfg.n_layers - 1);
             const bool is_tap_layer = capture_taps && model.df_cfg.enabled &&
@@ -1712,60 +1981,183 @@ struct GlimmerEngine::Impl {
                                       (l + 1) == model.df_cfg.target_layers[tap_idx];
 
             if (last_layer && !compute_logits && !is_tap_layer) {
-                const bool reuse_q8 = w.q8_1_valid;
+                const bool reuse_act = w.q8_1_valid || w.x_f16_fmt == ActBufFormat::Bf16;
                 if (kv_stacked) {
-                    project(w, lw.wkv, w.x_norm, w.k_buf, T, reuse_q8);
+                    project(w, lw.wkv, w.x_norm, w.k_buf, T, reuse_act, verify);
                 } else {
-                    project(w, lw.wk, w.x_norm, w.k_buf, T, reuse_q8);
-                    project(w, lw.wv, w.x_norm, w.v_buf, T, true);
+                    project(w, lw.wk, w.x_norm, w.k_buf, T, reuse_act, verify);
+                    project(w, lw.wv, w.x_norm, w.v_buf, T, true, verify);
                 }
-                sycl_kernels::launch_qk_norm_rope_kv(
-                    *w.q, lfmt, nullptr, w.k_buf, w.v_buf, kv_stacked,
-                    lw.q_norm.d_ptr, lw.k_norm.d_ptr, w.cache_k[static_cast<size_t>(l)], w.cache_v[static_cast<size_t>(l)],
-                    w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim,
-                    cfg.rms_eps, cfg.rope_base, use_rope, kv_cap, true);
+                if (!use_rope && (use_w2_kv5_global || use_w3_kv4_global)) {
+                    if (!sycl_kernels::w3::launch_kvpack_global_nope(
+                            *w.q, use_w3_kv4_global, nullptr, w.k_buf, w.v_buf, kv_stacked,
+                            lw.q_norm.d_ptr, lw.k_norm.d_ptr, cfg.rms_eps,
+                            nullptr, w.cache_k[static_cast<size_t>(l)], w.cache_v[static_cast<size_t>(l)],
+                            T, cfg.n_head, cfg.n_kv, cfg.head_dim, max_ctx, pos0)) {
+                        sycl_kernels::launch_qk_norm_rope_only(
+                            *w.q, nullptr, w.k_buf, kv_stacked,
+                            lw.q_norm.d_ptr, lw.k_norm.d_ptr, w.d_pos, T,
+                            cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, false, true);
+                        if (use_w3_kv4_global) {
+                            sycl_kernels::w3::launch_kv4_append(
+                                *w.q, w.k_buf, w.v_buf, kv_stacked,
+                                w.cache_k[static_cast<size_t>(l)], w.cache_v[static_cast<size_t>(l)],
+                                T, cfg.n_kv, cfg.head_dim, max_ctx, pos0);
+                        } else {
+                            sycl_kernels::launch_w2_kv5_append(
+                                *w.q, w.k_buf, w.v_buf, kv_stacked,
+                                w.cache_k[static_cast<size_t>(l)], w.cache_v[static_cast<size_t>(l)],
+                                T, cfg.n_kv, cfg.head_dim, max_ctx, pos0);
+                        }
+                    }
+                } else {
+                    sycl_kernels::launch_qk_norm_rope_kv(
+                        *w.q, lfmt, nullptr, w.k_buf, w.v_buf, kv_stacked,
+                        lw.q_norm.d_ptr, lw.k_norm.d_ptr, w.cache_k[static_cast<size_t>(l)], w.cache_v[static_cast<size_t>(l)],
+                        w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim,
+                        cfg.rms_eps, cfg.rope_base, use_rope, kv_cap, true);
+                }
                 break;
             }
 
             prof_op_cat = 0;
-            const bool reuse_q8 = w.q8_1_valid;
+            const bool reuse_act = w.q8_1_valid || w.x_f16_fmt == ActBufFormat::Bf16;
             if (kv_stacked) {
-                project(w, lw.wq, w.x_norm, w.q_buf, T, reuse_q8);
-                project(w, lw.wkv, w.x_norm, w.k_buf, T, true);
-                project(w, lw.wgate, w.x_norm, w.attn_gate, T, true);
+                project(w, lw.wq, w.x_norm, w.q_buf, T, reuse_act, verify);
+                project(w, lw.wkv, w.x_norm, w.k_buf, T, true, verify);
+                project(w, lw.wgate, w.x_norm, w.attn_gate, T, true, verify);
+            } else if (T > 8 && T <= 16 && (w.q8_1_valid || T == 16) && sycl_rt::device_info(w.dev).is_bmg &&
+                       can_group_qkvg(lw)) {
+                const double t0 = projection_start(w, T);
+                if (T == 16 && !w.q8_1_valid) {
+                    sycl_kernels::launch_bmg_q4k_pack16(*w.q, w.x_norm, nullptr, w.q8_1_tiles, verify);
+                } else {
+                    sycl_kernels::launch_pack_q8_1_tiles(*w.q, w.q8_1, w.q8_1_tiles, w.q8_1_split, T, H / 32);
+                }
+                sycl_kernels::launch_bmg_q4k_qkvg(*w.q, lw.wq.d_ptr, lw.wk.d_ptr, lw.wv.d_ptr, lw.wgate.d_ptr,
+                    w.q8_1, w.q8_1_tiles, w.q8_1_split, w.q_buf, w.k_buf, w.v_buf, w.attn_gate, T);
+                projection_end(w, t0, 12, lw.wq.bytes + lw.wk.bytes + lw.wv.bytes + lw.wgate.bytes, 4);
             } else {
-                project(w, lw.wq, w.x_norm, w.q_buf, T, reuse_q8);
-                project(w, lw.wk, w.x_norm, w.k_buf, T, true);
-                project(w, lw.wv, w.x_norm, w.v_buf, T, true);
-                project(w, lw.wgate, w.x_norm, w.attn_gate, T, true);
+                const GpuMatrix* qkvg_mats[4] = {&lw.wq, &lw.wk, &lw.wv, &lw.wgate};
+                float* qkvg_ys[4] = {w.q_buf, w.k_buf, w.v_buf, w.attn_gate};
+                if (!try_project_raw_jobs(w, w.x_norm, T, reuse_act, qkvg_mats, qkvg_ys, 4)) {
+                    project(w, lw.wq, w.x_norm, w.q_buf, T, reuse_act, verify);
+                    const GpuMatrix* kv_mats[2] = {&lw.wk, &lw.wv};
+                    float* kv_ys[2] = {w.k_buf, w.v_buf};
+                    if (T > 64 && T <= 1024 && kv_dim == 256 && can_group_qkvg(lw) &&
+                        !sycl_kernels::w2_prefill_active() &&
+                        w.x_f16_fmt == ActBufFormat::Bf16 && sycl_rt::device_info(w.dev).is_bmg) {
+                        const double t0 = projection_start(w, T);
+                        sycl_kernels::launch_bmg_q4k_kv_prefill(*w.q, lw.wk.d_ptr, lw.wv.d_ptr, w.x_f16,
+                                                               w.tile_deq_buf, w.k_buf, T);
+                        projection_end(w, t0, 12, lw.wk.bytes + lw.wv.bytes, 2);
+                        kv_stacked = true;
+                    } else if (!try_project_raw_jobs(w, w.x_norm, T, true, kv_mats, kv_ys, 2)) {
+                        project(w, lw.wk, w.x_norm, w.k_buf, T, true, verify);
+                        project(w, lw.wv, w.x_norm, w.v_buf, T, true, verify);
+                    }
+                    project(w, lw.wgate, w.x_norm, w.attn_gate, T, true, verify);
+                }
             }
 
             const bool time_attn = prof_ops_active && w.dev == 0 && T == prof_op_t_filter;
             double ta0 = 0.0;
             if (time_attn) { w.q->wait(); ta0 = now_sec(); }
 
-            sycl_kernels::launch_qk_norm_rope_kv(
-                *w.q, lfmt, w.q_buf, w.k_buf, w.v_buf, kv_stacked,
-                lw.q_norm.d_ptr, lw.k_norm.d_ptr, w.cache_k[static_cast<size_t>(l)], w.cache_v[static_cast<size_t>(l)],
-                w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim,
-                cfg.rms_eps, cfg.rope_base, use_rope, kv_cap, true);
-
-            // Keep splits identical for T=1 and T=2..64 so plain decode, DF2, and Wide-32/64 Suffix verify are 100% bit-exact!
-            const int splits = (sw_win > 0 && sw_win <= 2048) ? 2 : kv_splits_t16;
+            const bool layer_w2_kv5 = (!use_rope && use_w2_kv5_global);
+            const bool layer_w3_kv4 = (!use_rope && use_w3_kv4_global);
+            const bool layer_w_kv = layer_w2_kv5 || layer_w3_kv4;
             const bool can_fuse_wo = ((q_dim & 31) == 0) && will_use_q8_1_proj(lw.wo, T);
-            const bool fuse_in_reduce = (T <= 64) && can_fuse_wo;
-            sycl_kernels::launch_solo_attention(
-                *w.q, lfmt, w.q_buf, w.cache_k[static_cast<size_t>(l)], w.cache_v[static_cast<size_t>(l)],
-                w.attn_out, w.kv_part_o, w.kv_part_m, w.kv_part_l, w.d_pos,
-                T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, attn_scale, splits,
-                fuse_in_reduce ? w.attn_gate : nullptr,
-                fuse_in_reduce ? w.q8_1 : nullptr);
+            const bool fuse_in_reduce = (T <= 64) && can_fuse_wo && !layer_w_kv;
+            Q81Tile16* tile_out = nullptr;
+
+            if (layer_w_kv) {
+                const float* q_attn = w.q_buf;
+                if (sycl_kernels::w3::launch_kvpack_global_nope(
+                        *w.q, layer_w3_kv4, w.q_buf, w.k_buf, w.v_buf, kv_stacked,
+                        lw.q_norm.d_ptr, lw.k_norm.d_ptr, cfg.rms_eps,
+                        w.branch, w.cache_k[static_cast<size_t>(l)], w.cache_v[static_cast<size_t>(l)],
+                        T, cfg.n_head, cfg.n_kv, cfg.head_dim, max_ctx, pos0)) {
+                    q_attn = w.branch;
+                } else {
+                    sycl_kernels::launch_qk_norm_rope_only(
+                        *w.q, w.q_buf, w.k_buf, kv_stacked,
+                        lw.q_norm.d_ptr, lw.k_norm.d_ptr, w.d_pos, T,
+                        cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, false, true);
+                    if (layer_w3_kv4) {
+                        sycl_kernels::w3::launch_kv4_append(
+                            *w.q, w.k_buf, w.v_buf, kv_stacked,
+                            w.cache_k[static_cast<size_t>(l)], w.cache_v[static_cast<size_t>(l)],
+                            T, cfg.n_kv, cfg.head_dim, max_ctx, pos0);
+                    } else {
+                        sycl_kernels::launch_w2_kv5_append(
+                            *w.q, w.k_buf, w.v_buf, kv_stacked,
+                            w.cache_k[static_cast<size_t>(l)], w.cache_v[static_cast<size_t>(l)],
+                            T, cfg.n_kv, cfg.head_dim, max_ctx, pos0);
+                    }
+                }
+                if (layer_w3_kv4) {
+                    if (!sycl_kernels::w3::launch_kv4_solo_attention(
+                            *w.q, q_attn, w.cache_k[static_cast<size_t>(l)], w.cache_v[static_cast<size_t>(l)],
+                            w.attn_out, pos0, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, max_ctx, attn_scale)) {
+                        throw std::runtime_error("SYCL packed Q4_0 attention could not launch");
+                    }
+                } else {
+                    if (!sycl_kernels::launch_w2_kv5_solo_attention(
+                            *w.q, q_attn, w.cache_k[static_cast<size_t>(l)], w.cache_v[static_cast<size_t>(l)],
+                            w.attn_out, pos0, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, max_ctx, attn_scale)) {
+                        throw std::runtime_error("SYCL packed Q5_0 attention could not launch");
+                    }
+                }
+            } else {
+                sycl_kernels::launch_qk_norm_rope_kv(
+                    *w.q, lfmt, w.q_buf, w.k_buf, w.v_buf, kv_stacked,
+                    lw.q_norm.d_ptr, lw.k_norm.d_ptr, w.cache_k[static_cast<size_t>(l)], w.cache_v[static_cast<size_t>(l)],
+                    w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim,
+                    cfg.rms_eps, cfg.rope_base, use_rope, kv_cap, true);
+
+                // Keep splits identical for T=1 and T=2..64 so plain decode, DF2, and Wide-32/64 Suffix verify are 100% bit-exact!
+                const int splits = (sw_win > 0 && sw_win <= 2048) ? 2 : kv_splits_t16;
+                // Decode can reuse the idle prefill workspace. The two FP32
+                // planes need 2 KiB per active position and at most 16 MiB.
+                float* stage = nullptr;
+                const int first = sw_win > 0 ? std::max(0, pos0 + 1 - sw_win) : 0;
+                const int length = pos0 + T - first;
+                if (!recording_graph && !paged_batch_active && T <= 64 && lfmt == KvCacheFmt::Fp16 && cfg.n_head == 32 &&
+                    cfg.n_kv == 2 && cfg.head_dim == 128 && sycl_rt::device_info(w.dev).is_bmg) {
+                    const bool window = sw_win == 2048 && splits == 2 && (T == 1 || T == 16);
+                    const bool global = sw_win == 0 && splits == 8 && T == 16;
+                    if ((window || global) && length >= 128 && length <= 8192 &&
+                        static_cast<size_t>(length) * 2 * kv_dim * sizeof(float) <= w.tile_deq_bytes) {
+                        // The staged KV planes replace any cached Wave-2 activation.
+                        stage = reinterpret_cast<float*>(w.tile_deq_buf);
+                        w.w2_q8k_valid = false;
+                    } else if (T * splits < 64 && length >= (sw_win > 0 ? 128 : 256) && length <= 16384) {
+                        sycl_kernels::launch_bmg_prefetch_kv(*w.q, w.cache_k[static_cast<size_t>(l)],
+                            w.cache_v[static_cast<size_t>(l)], first, pos0 + T, kv_cap);
+                    }
+                }
+                if (fuse_in_reduce && T == 16 && lfmt == KvCacheFmt::Fp16 && cfg.n_kv == 2 &&
+                    (splits == 2 || splits == 8) && !paged_batch_active &&
+                    cfg.n_head == 32 && cfg.head_dim == 128 && H == 6656 && lw.wo.qtype == 12 &&
+                    lw.wo.n_in == 4096 && lw.wo.n_out == H && repacked_ptrs_.count(lw.wo.d_ptr) &&
+                    sycl_rt::device_info(w.dev).is_bmg) {
+                    tile_out = w.q8_1_tiles;
+                }
+                sycl_kernels::launch_solo_attention(
+                    *w.q, lfmt, w.q_buf, w.cache_k[static_cast<size_t>(l)], w.cache_v[static_cast<size_t>(l)],
+                    w.attn_out, w.kv_part_o, w.kv_part_m, w.kv_part_l, w.d_pos,
+                    T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, attn_scale, splits,
+                    fuse_in_reduce ? w.attn_gate : nullptr,
+                    fuse_in_reduce ? w.q8_1 : nullptr, stage, first, length, tile_out);
+            }
 
             if (fuse_in_reduce) {
-                w.q8_1_valid = true;
+                // A direct tile has no matching row-major Q8_1 buffer.
+                w.q8_1_valid = tile_out == nullptr;
                 w.x_f16_fmt = ActBufFormat::Invalid;
             } else if (can_fuse_wo) {
-                sycl_kernels::launch_attn_gate_quant_q8_1(*w.q, w.attn_out, w.attn_gate, w.q8_1, T * q_dim);
+                sycl_kernels::launch_attn_gate_quant_q8_1(*w.q, w.attn_out, w.attn_gate, w.q8_1, T * q_dim, verify);
                 w.q8_1_valid = true;
                 w.x_f16_fmt = ActBufFormat::Invalid;
             } else {
@@ -1780,19 +2172,39 @@ struct GlimmerEngine::Impl {
             }
 
             prof_op_cat = 2;
-            project(w, lw.wo, w.attn_out, w.branch, T, can_fuse_wo);
+            if (tile_out) {
+                const double t0 = projection_start(w, T);
+                sycl_kernels::launch_bmg_q4k_linear16(
+                    *w.q, lw.wo.d_ptr, tile_out, w.branch, q_dim, H, w.iq_tbl);
+                projection_end(w, t0, 12, lw.wo.bytes);
+            } else {
+                project(w, lw.wo, w.attn_out, w.branch, T, can_fuse_wo, verify);
+            }
 
             const bool ffn_in_q8 = !lw.host_ffn.active() && will_use_q8_1_proj(lw.wffn_gate, T);
-            if (ffn_in_q8) {
+            if (ffn_in_q8 && T == 16 && can_tile_q4k_ffn(lw)) {
+                sycl_kernels::launch_bmg_residual_f32_16(*w.q, w.res, w.branch, lw.post_attn_norm.d_ptr,
+                    lw.ffn_norm.d_ptr, w.x_norm, cfg.post_norm_eps, cfg.rms_eps, verify);
+                w.q8_1_valid = false;
+                w.x_f16_fmt = ActBufFormat::Invalid;
+            } else if (ffn_in_q8) {
                 sycl_kernels::launch_residual_rmsnorm_q8_1(
                     *w.q, w.res, w.branch, lw.post_attn_norm.d_ptr, lw.ffn_norm.d_ptr, w.x_norm, w.q8_1,
-                    T, H, cfg.post_norm_eps, cfg.rms_eps);
+                    T, H, cfg.post_norm_eps, cfg.rms_eps, verify);
                 w.q8_1_valid = true;
                 w.x_f16_fmt = ActBufFormat::Invalid;
+            } else if (T > 64 && T <= 1024 && H == 6656 && sycl_rt::device_info(w.dev).is_bmg &&
+                       !sycl_kernels::w2_prefill_active() && !lw.host_ffn.active() &&
+                       lw.wffn_gate.qtype == 12 && lw.wffn_up.qtype == 12) {
+                sycl_kernels::launch_bmg_residual_bf16_6656(
+                    *w.q, w.res, w.branch, lw.post_attn_norm.d_ptr, lw.ffn_norm.d_ptr, w.x_f16, w.x_norm,
+                    T, cfg.post_norm_eps, cfg.rms_eps);
+                w.q8_1_valid = false;
+                w.x_f16_fmt = ActBufFormat::Bf16;
             } else {
                 sycl_kernels::launch_residual_rmsnorm(
                     *w.q, w.res, w.branch, lw.post_attn_norm.d_ptr, lw.ffn_norm.d_ptr, w.x_norm,
-                    T, H, cfg.post_norm_eps, cfg.rms_eps);
+                    T, H, cfg.post_norm_eps, cfg.rms_eps, verify);
                 w.q8_1_valid = false;
                 w.x_f16_fmt = ActBufFormat::Invalid;
             }
@@ -1802,7 +2214,7 @@ struct GlimmerEngine::Impl {
                                              : (cross ? lw.post_ffw_norm.d_ptr : model.layers[l + 1].attn_norm.d_ptr);
             const bool emit_next_q8 = last_layer ? next_lm_wants_q8_1(T, logit_mode)
                                                  : (!cross && will_use_q8_1_proj(model.layers[l + 1].wq, T));
-            run_ffn_and_post_norm(w, l, lw, T, next_w, emit_next_q8);
+            run_ffn_and_post_norm(w, l, lw, T, next_w, emit_next_q8, verify);
 
             if (is_tap_layer) {
                 auto& tw = ws[model.draft_device];
@@ -1847,7 +2259,43 @@ struct GlimmerEngine::Impl {
             sycl_kernels::launch_set_int(*ws[d].q, ws[d].d_pos, pos0);
         }
         note_target_kv_write(pos0, T);
-        forward_target_body(T, logit_mode, capture_taps);
+#if GLIMMER_SYCL_HAS_GRAPH
+        if (T == 1 && model.num_gpus == 1 && !has_cpu_ffn && !use_bitplane_head &&
+            !use_w2_kv5_global && !use_w3_kv4_global && !prof_ops_active && !capture_taps &&
+            (logit_mode == LogitMode::LastRaw || logit_mode == LogitMode::LastGreedyArgmax) &&
+            !graph_disabled && sycl_kernels::w3::has_feature(sycl_kernels::w3::kW3GraphT1)) {
+            const int mode_id = static_cast<int>(logit_mode);
+            try {
+                if (!t1_graph_exec || t1_graph_mode != mode_id) {
+                    namespace sg = sycl::ext::oneapi::experimental;
+                    ws[0].q8_1_valid = false;
+                    ws[0].q8_1_tiles_valid = false;
+                    ws[0].w2_q8k_valid = false;
+                    ws[0].x_f16_fmt = ActBufFormat::Invalid;
+                    sg::command_graph<sg::graph_state::modifiable> g(ws[0].q->get_context(), ws[0].q->get_device());
+                    recording_graph = true;
+                    g.begin_recording(*ws[0].q);
+                    forward_target_body(1, pos0, logit_mode, false);
+                    g.end_recording(*ws[0].q);
+                    recording_graph = false;
+                    t1_graph_exec = std::make_unique<sg::command_graph<sg::graph_state::executable>>(g.finalize());
+                    t1_graph_mode = mode_id;
+                }
+                ws[0].q->ext_oneapi_graph(*t1_graph_exec);
+                ws[0].q8_1_valid = false;
+                ws[0].q8_1_tiles_valid = false;
+                ws[0].w2_q8k_valid = false;
+                ws[0].x_f16_fmt = ActBufFormat::Invalid;
+                return;
+            } catch (const std::exception& ex) {
+                recording_graph = false;
+                t1_graph_exec.reset();
+                graph_disabled = true;
+                std::fprintf(stderr, "[glimmer] SYCL T=1 graph fallback to eager: %s\n", ex.what());
+            }
+        }
+#endif
+        forward_target_body(T, pos0, logit_mode, capture_taps);
     }
 
     void forward_target_embeddings(const float* emb_f32, int T, int pos0, LogitMode logit_mode, bool capture_taps) {
@@ -1865,7 +2313,43 @@ struct GlimmerEngine::Impl {
             sycl_kernels::launch_set_int(*ws[d].q, ws[d].d_pos, pos0);
         }
         note_target_kv_write(pos0, T);
-        forward_target_body(T, logit_mode, capture_taps);
+#if GLIMMER_SYCL_HAS_GRAPH
+        if (T == 1 && model.num_gpus == 1 && !has_cpu_ffn && !use_bitplane_head &&
+            !use_w2_kv5_global && !use_w3_kv4_global && !prof_ops_active && !capture_taps &&
+            (logit_mode == LogitMode::LastRaw || logit_mode == LogitMode::LastGreedyArgmax) &&
+            !graph_disabled && sycl_kernels::w3::has_feature(sycl_kernels::w3::kW3GraphT1)) {
+            const int mode_id = static_cast<int>(logit_mode);
+            try {
+                if (!t1_graph_exec || t1_graph_mode != mode_id) {
+                    namespace sg = sycl::ext::oneapi::experimental;
+                    ws[0].q8_1_valid = false;
+                    ws[0].q8_1_tiles_valid = false;
+                    ws[0].w2_q8k_valid = false;
+                    ws[0].x_f16_fmt = ActBufFormat::Invalid;
+                    sg::command_graph<sg::graph_state::modifiable> g(ws[0].q->get_context(), ws[0].q->get_device());
+                    recording_graph = true;
+                    g.begin_recording(*ws[0].q);
+                    forward_target_body(1, pos0, logit_mode, false);
+                    g.end_recording(*ws[0].q);
+                    recording_graph = false;
+                    t1_graph_exec = std::make_unique<sg::command_graph<sg::graph_state::executable>>(g.finalize());
+                    t1_graph_mode = mode_id;
+                }
+                ws[0].q->ext_oneapi_graph(*t1_graph_exec);
+                ws[0].q8_1_valid = false;
+                ws[0].q8_1_tiles_valid = false;
+                ws[0].w2_q8k_valid = false;
+                ws[0].x_f16_fmt = ActBufFormat::Invalid;
+                return;
+            } catch (const std::exception& ex) {
+                recording_graph = false;
+                t1_graph_exec.reset();
+                graph_disabled = true;
+                std::fprintf(stderr, "[glimmer] SYCL T=1 graph fallback to eager: %s\n", ex.what());
+            }
+        }
+#endif
+        forward_target_body(T, pos0, logit_mode, capture_taps);
     }
 
     // ---- DFlash-2 Tap Ingest & Proposal ----
@@ -1884,8 +2368,12 @@ struct GlimmerEngine::Impl {
 
         for (int l = 0; l < dc.n_layers; ++l) {
             const auto& dl = model.df_layers[static_cast<size_t>(l)];
-            project(w, dl.wk, w.df_ctx, w.k_buf, T, l > 0);
-            project(w, dl.wv, w.df_ctx, w.v_buf, T, true);
+            const GpuMatrix* dkv_mats[2] = {&dl.wk, &dl.wv};
+            float* dkv_ys[2] = {w.k_buf, w.v_buf};
+            if (!try_project_raw_jobs(w, w.df_ctx, T, l > 0, dkv_mats, dkv_ys, 2)) {
+                project(w, dl.wk, w.df_ctx, w.k_buf, T, l > 0);
+                project(w, dl.wv, w.df_ctx, w.v_buf, T, true);
+            }
             sycl_kernels::launch_qk_norm_rope_kv(
                 *w.q, KvCacheFmt::Fp16, nullptr, w.k_buf, w.v_buf, false,
                 dl.q_norm.d_ptr, dl.k_norm.d_ptr, w.df_cache_k[static_cast<size_t>(l)], w.df_cache_v[static_cast<size_t>(l)],
@@ -1916,80 +2404,134 @@ struct GlimmerEngine::Impl {
         sycl_kernels::launch_set_int(*w.q, w.df_d_kv_len, df_pos + M);
         note_draft_kv_write(df_pos, M);
 
-        sycl_kernels::launch_fill_mask_rows(*w.q, w.df_x, w.df_mask_emb, M, H);
-        sycl_kernels::launch_rmsnorm(*w.q, w.df_x, model.df_layers[0].attn_norm.d_ptr, w.df_norm, M, H, dc.rms_eps);
+        auto run_draft_body = [&]() {
+            sycl_kernels::launch_fill_mask_rows(*w.q, w.df_x, w.df_mask_emb, M, H);
+            sycl_kernels::launch_rmsnorm(*w.q, w.df_x, model.df_layers[0].attn_norm.d_ptr, w.df_norm, M, H, dc.rms_eps);
 
-        for (int l = 0; l < dc.n_layers; ++l) {
-            const auto& dl = model.df_layers[static_cast<size_t>(l)];
-            project(w, dl.attn_conv_proj, w.df_norm, w.df_delta, M, false);
-            const bool qkv_quant = !is_float_qtype(dl.wq.qtype) && !is_float_qtype(dl.wk.qtype) &&
-                                   !is_float_qtype(dl.wv.qtype) && ((H & 31) == 0);
-            sycl_kernels::launch_dflash_conv_q8_1(
-                *w.q, w.df_norm, w.df_delta, dl.attn_conv_base.d_ptr,
-                qkv_quant ? nullptr : w.df_prep,
-                qkv_quant ? w.q8_1 : nullptr, M, H, 0);
-            if (qkv_quant) { w.q8_1_valid = true; w.x_f16_fmt = ActBufFormat::Invalid; }
+            for (int l = 0; l < dc.n_layers; ++l) {
+                const auto& dl = model.df_layers[static_cast<size_t>(l)];
+                project(w, dl.attn_conv_proj, w.df_norm, w.df_delta, M, false);
+                const bool qkv_raw_jobs = sycl_kernels::w3::has_feature(sycl_kernels::w3::kW3Gemm2Jobs) &&
+                                          sycl_kernels::w3::supports_raw_qtype(dl.wq.qtype) &&
+                                          dl.wk.qtype == dl.wq.qtype && dl.wv.qtype == dl.wq.qtype &&
+                                          repacked_ptrs_.count(dl.wq.d_ptr) == 0 &&
+                                          repacked_ptrs_.count(dl.wk.d_ptr) == 0 &&
+                                          repacked_ptrs_.count(dl.wv.d_ptr) == 0 && ((H & 255) == 0);
+                const bool qkv_quant = !qkv_raw_jobs && !is_float_qtype(dl.wq.qtype) && !is_float_qtype(dl.wk.qtype) &&
+                                       !is_float_qtype(dl.wv.qtype) && ((H & 31) == 0);
+                sycl_kernels::launch_dflash_conv_q8_1(
+                    *w.q, w.df_norm, w.df_delta, dl.attn_conv_base.d_ptr,
+                    qkv_quant ? nullptr : w.df_prep,
+                    qkv_quant ? w.q8_1 : nullptr, M, H, 0);
+                if (qkv_quant) { w.q8_1_valid = true; w.x_f16_fmt = ActBufFormat::Invalid; }
 
-            project(w, dl.wq, w.df_prep, w.q_buf, M, qkv_quant);
-            project(w, dl.wk, w.df_prep, w.k_buf, M, true);
-            project(w, dl.wv, w.df_prep, w.v_buf, M, true);
+                const GpuMatrix* dqkv_mats[3] = {&dl.wq, &dl.wk, &dl.wv};
+                float* dqkv_ys[3] = {w.q_buf, w.k_buf, w.v_buf};
+                if (!qkv_raw_jobs || !try_project_raw_jobs(w, w.df_prep, M, false, dqkv_mats, dqkv_ys, 3)) {
+                    project(w, dl.wq, w.df_prep, w.q_buf, M, qkv_quant);
+                    project(w, dl.wk, w.df_prep, w.k_buf, M, true);
+                    project(w, dl.wv, w.df_prep, w.v_buf, M, true);
+                }
 
-            sycl_kernels::launch_qk_norm_rope_kv(
-                *w.q, KvCacheFmt::Fp16, w.q_buf, w.k_buf, w.v_buf, false,
-                dl.q_norm.d_ptr, dl.k_norm.d_ptr, w.df_cache_k[static_cast<size_t>(l)], w.df_cache_v[static_cast<size_t>(l)],
-                w.d_pos, M, dc.n_head, dc.n_kv, dc.head_dim,
-                dc.rms_eps, dc.rope_base, true, draft_kv_ring_cap, /*interleaved_rope=*/false);
+                sycl_kernels::launch_qk_norm_rope_kv(
+                    *w.q, KvCacheFmt::Fp16, w.q_buf, w.k_buf, w.v_buf, false,
+                    dl.q_norm.d_ptr, dl.k_norm.d_ptr, w.df_cache_k[static_cast<size_t>(l)], w.df_cache_v[static_cast<size_t>(l)],
+                    w.d_pos, M, dc.n_head, dc.n_kv, dc.head_dim,
+                    dc.rms_eps, dc.rope_base, true, draft_kv_ring_cap, /*interleaved_rope=*/false);
 
-            sycl_kernels::launch_dflash_attention_fp16(
-                *w.q, w.q_buf, w.df_cache_k[static_cast<size_t>(l)], w.df_cache_v[static_cast<size_t>(l)],
-                w.attn_out, w.kv_part_o, w.kv_part_m, w.kv_part_l, w.df_d_kv_len,
-                M, dc.n_head, dc.n_kv, dc.head_dim, draft_sw_win, draft_kv_ring_cap, attn_scale, 8);
+                sycl_kernels::launch_dflash_attention_fp16(
+                    *w.q, w.q_buf, w.df_cache_k[static_cast<size_t>(l)], w.df_cache_v[static_cast<size_t>(l)],
+                    w.attn_out, w.kv_part_o, w.kv_part_m, w.kv_part_l, w.df_d_kv_len,
+                    M, dc.n_head, dc.n_kv, dc.head_dim, draft_sw_win, draft_kv_ring_cap, attn_scale, 8);
 
-            project(w, dl.wo, w.attn_out, w.branch, M, false);
-            sycl_kernels::launch_dflash_conv_add_rmsnorm_q8_1(
-                *w.q, w.df_x, w.branch, w.df_delta, dl.attn_conv_base.d_ptr,
-                dl.ffn_norm.d_ptr, w.df_norm, nullptr, M, H, 1, dc.rms_eps, 0);
+                project(w, dl.wo, w.attn_out, w.branch, M, false);
+                sycl_kernels::launch_dflash_conv_add_rmsnorm_q8_1(
+                    *w.q, w.df_x, w.branch, w.df_delta, dl.attn_conv_base.d_ptr,
+                    dl.ffn_norm.d_ptr, w.df_norm, nullptr, M, H, 1, dc.rms_eps, 0);
 
-            project(w, dl.ffn_conv_proj, w.df_norm, w.df_delta, M, false);
-            const bool gu_quant = !is_float_qtype(dl.wffn_gate.qtype) && !is_float_qtype(dl.wffn_up.qtype) && ((H & 31) == 0);
-            sycl_kernels::launch_dflash_conv_q8_1(
-                *w.q, w.df_norm, w.df_delta, dl.ffn_conv_base.d_ptr,
-                gu_quant ? nullptr : w.df_prep,
-                gu_quant ? w.q8_1 : nullptr, M, H, 0);
-            if (gu_quant) { w.q8_1_valid = true; w.x_f16_fmt = ActBufFormat::Invalid; }
+                project(w, dl.ffn_conv_proj, w.df_norm, w.df_delta, M, false);
+                const bool gu_quant = !is_float_qtype(dl.wffn_gate.qtype) && !is_float_qtype(dl.wffn_up.qtype) && ((H & 31) == 0);
+                sycl_kernels::launch_dflash_conv_q8_1(
+                    *w.q, w.df_norm, w.df_delta, dl.ffn_conv_base.d_ptr,
+                    gu_quant ? nullptr : w.df_prep,
+                    gu_quant ? w.q8_1 : nullptr, M, H, 0);
+                if (gu_quant) { w.q8_1_valid = true; w.x_f16_fmt = ActBufFormat::Invalid; }
 
-            project(w, dl.wffn_gate, w.df_prep, w.ffn_g, M, gu_quant);
-            project(w, dl.wffn_up, w.df_prep, w.ffn_u, M, true);
+                project(w, dl.wffn_gate, w.df_prep, w.ffn_g, M, gu_quant);
+                project(w, dl.wffn_up, w.df_prep, w.ffn_u, M, true);
 
-            const bool dn_quant = !is_float_qtype(dl.wffn_down.qtype) && ((I & 31) == 0);
-            if (dn_quant) {
-                sycl_kernels::launch_swiglu_quant_q8_1(*w.q, w.ffn_g, w.ffn_u, w.q8_1, M * I, false);
-                w.q8_1_valid = true;
-                w.x_f16_fmt = ActBufFormat::Invalid;
-            } else {
-                sycl_kernels::launch_swiglu_inplace(*w.q, w.ffn_g, w.ffn_u, M * I);
-                w.q8_1_valid = false;
-                w.x_f16_fmt = ActBufFormat::Invalid;
+                const bool dn_quant = !is_float_qtype(dl.wffn_down.qtype) && ((I & 31) == 0);
+                if (dn_quant) {
+                    sycl_kernels::launch_swiglu_quant_q8_1(*w.q, w.ffn_g, w.ffn_u, w.q8_1, M * I, false);
+                    w.q8_1_valid = true;
+                    w.x_f16_fmt = ActBufFormat::Invalid;
+                } else {
+                    sycl_kernels::launch_swiglu_inplace(*w.q, w.ffn_g, w.ffn_u, M * I);
+                    w.q8_1_valid = false;
+                    w.x_f16_fmt = ActBufFormat::Invalid;
+                }
+                project(w, dl.wffn_down, w.ffn_act, w.branch, M, dn_quant);
+
+                const bool last_df = (l == dc.n_layers - 1);
+                const float* next_nw = last_df ? model.df_output_norm.d_ptr : model.df_layers[static_cast<size_t>(l + 1)].attn_norm.d_ptr;
+                const int norm_start = last_df ? 1 : 0;
+                const bool lm_q8 = last_df && !is_float_qtype(model.output_weight_draft.qtype) && ((H & 31) == 0);
+                sycl_kernels::launch_dflash_conv_add_rmsnorm_q8_1(
+                    *w.q, w.df_x, w.branch, w.df_delta, dl.ffn_conv_base.d_ptr,
+                    next_nw, w.df_norm, lm_q8 ? w.q8_1 : nullptr, M, H, 1, dc.rms_eps, norm_start);
+                if (lm_q8) { w.q8_1_valid = true; w.x_f16_fmt = ActBufFormat::Invalid; }
             }
-            project(w, dl.wffn_down, w.ffn_act, w.branch, M, dn_quant);
 
-            const bool last_df = (l == dc.n_layers - 1);
-            const float* next_nw = last_df ? model.df_output_norm.d_ptr : model.df_layers[static_cast<size_t>(l + 1)].attn_norm.d_ptr;
-            const int norm_start = last_df ? 1 : 0;
-            const bool lm_q8 = last_df && !is_float_qtype(model.output_weight_draft.qtype) && ((H & 31) == 0);
-            sycl_kernels::launch_dflash_conv_add_rmsnorm_q8_1(
-                *w.q, w.df_x, w.branch, w.df_delta, dl.ffn_conv_base.d_ptr,
-                next_nw, w.df_norm, lm_q8 ? w.q8_1 : nullptr, M, H, 1, dc.rms_eps, norm_start);
-            if (lm_q8) { w.q8_1_valid = true; w.x_f16_fmt = ActBufFormat::Invalid; }
+            const bool reuse_lm_q8 = !is_float_qtype(model.output_weight_draft.qtype) && ((H & 31) == 0);
+            project(w, model.output_weight_draft, w.df_norm, w.logits, 15, reuse_lm_q8);
+            sycl_kernels::launch_logits_epilogue_topk16(
+                *w.q, w.logits, w.topk_part, w.topk_part_cnt, w.df_cands, w.df_cand_cnt,
+                15, cfg.vocab_size, dc.logit_scale, dc.logit_softcap);
+
+            project(w, model.df_sel_hidden, w.df_norm, w.df_gate, 15, reuse_lm_q8);
+
+            if (!model.selector_on_host || !host_selector.ready()) {
+                sycl_kernels::launch_dflash_selector_chain15(
+                    *w.q, static_cast<const uint16_t*>(model.df_sel_pred.d_ptr),
+                    static_cast<const uint16_t*>(model.df_sel_succ.d_ptr),
+                    w.df_cands, w.df_gate, w.df_ids, w.df_cand_q, w.df_anchor,
+                    dc.selector_rank, cfg.vocab_size, w.df_cand_cnt);
+            }
+        };
+
+        bool ran_graph = false;
+#if GLIMMER_SYCL_HAS_GRAPH
+        if (!prof_ops_active && !graph_disabled &&
+            sycl_kernels::w3::has_feature(sycl_kernels::w3::kW3GraphDraft)) {
+            try {
+                if (!df_graph_exec) {
+                    namespace sg = sycl::ext::oneapi::experimental;
+                    w.q8_1_valid = false;
+                    w.q8_1_tiles_valid = false;
+                    w.w2_q8k_valid = false;
+                    w.x_f16_fmt = ActBufFormat::Invalid;
+                    sg::command_graph<sg::graph_state::modifiable> g(w.q->get_context(), w.q->get_device());
+                    g.begin_recording(*w.q);
+                    run_draft_body();
+                    g.end_recording(*w.q);
+                    df_graph_exec = std::make_unique<sg::command_graph<sg::graph_state::executable>>(g.finalize());
+                }
+                w.q->ext_oneapi_graph(*df_graph_exec);
+                w.q8_1_valid = false;
+                w.q8_1_tiles_valid = false;
+                w.w2_q8k_valid = false;
+                w.x_f16_fmt = ActBufFormat::Invalid;
+                ran_graph = true;
+            } catch (const std::exception& ex) {
+                df_graph_exec.reset();
+                graph_disabled = true;
+                std::fprintf(stderr, "[glimmer] SYCL DFlash graph fallback to eager: %s\n", ex.what());
+            }
         }
-
-        const bool reuse_lm_q8 = !is_float_qtype(model.output_weight_draft.qtype) && ((H & 31) == 0);
-        project(w, model.output_weight_draft, w.df_norm, w.logits, 15, reuse_lm_q8);
-        sycl_kernels::launch_logits_epilogue_topk16(
-            *w.q, w.logits, w.topk_part, w.topk_part_cnt, w.df_cands, w.df_cand_cnt,
-            15, cfg.vocab_size, dc.logit_scale, dc.logit_softcap);
-
-        project(w, model.df_sel_hidden, w.df_norm, w.df_gate, 15, reuse_lm_q8);
+#endif
+        if (!ran_graph) {
+            run_draft_body();
+        }
 
         if (model.selector_on_host && host_selector.ready()) {
             w.q->memcpy(h_df_cands.get(), w.df_cands, 15u * 16u * sizeof(DraftCand));
@@ -2002,12 +2544,6 @@ struct GlimmerEngine::Impl {
                 anchor_id, h_df_cand_cnt.get());
             return std::vector<int32_t>(h_df_ids_sel.get(), h_df_ids_sel.get() + M);
         }
-
-        sycl_kernels::launch_dflash_selector_chain15(
-            *w.q, static_cast<const uint16_t*>(model.df_sel_pred.d_ptr),
-            static_cast<const uint16_t*>(model.df_sel_succ.d_ptr),
-            w.df_cands, w.df_gate, w.df_ids, w.df_cand_q, w.df_anchor,
-            dc.selector_rank, cfg.vocab_size, w.df_cand_cnt);
 
         w.q->memcpy(h_out_ids.get(), w.df_ids, static_cast<size_t>(M) * sizeof(int32_t)).wait();
         return std::vector<int32_t>(h_out_ids.get(), h_out_ids.get() + M);
@@ -2181,6 +2717,9 @@ struct GlimmerEngine::Impl {
                             resid[static_cast<size_t>(cid)] = std::max(0.0f, resid[static_cast<size_t>(cid)] - cand_q[static_cast<size_t>(i * 16 + c)]);
                         }
                     }
+                } else if (from_suffix && dtok >= 0 && dtok < vocab) {
+                    // Deterministic suffix draft has q(dtok)=1, so residual max(0, p - q) zeroes dtok.
+                    resid[static_cast<size_t>(dtok)] = 0.0f;
                 }
                 for (float v : resid) res_sum += v;
                 if (res_sum > 1e-12) {
@@ -2856,7 +3395,8 @@ void GlimmerEngine::invalidate_cache() { impl_->invalidate_cache(); }
 
 bool GlimmerEngine::encode_and_ingest_image(const std::string& image_path, int pos0,
                                             int& out_tokens, std::string& err,
-                                            const std::function<bool(int done, int total)>& on_chunk) {
+                                            const std::function<bool(int done, int total)>& on_chunk,
+                                            const std::function<bool()>& should_cancel) {
     if (!impl_->vision || !impl_->vision->loaded()) { err = "no_mmproj"; return false; }
     if (impl_->kv_corrupted && pos0 > 0) {
         throw std::runtime_error("KV cache invalidated by previous cancellation; start from pos0=0");
@@ -2880,7 +3420,7 @@ bool GlimmerEngine::encode_and_ingest_image(const std::string& image_path, int p
         }
     }
     VisionImageResult res;
-    if (!impl_->vision->encode_image_file(image_path, res, err)) return false;
+    if (!impl_->vision->encode_image_file(image_path, res, err, should_cancel)) return false;
     if (res.proj_dim != impl_->model.cfg.n_embd) {
         err = "mmproj proj_dim mismatch";
         return false;

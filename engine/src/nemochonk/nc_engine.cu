@@ -285,6 +285,7 @@ struct GpuCtx {
     cudaStream_t stream = nullptr;
     cudaStream_t copy_stream = nullptr;
     cublasHandle_t cublas = nullptr;
+    void* d_cublas_ws = nullptr;
     std::vector<void*> allocs;
 
     // Reusable scratch for FP8/K-quant prefill dequant (sm_80+) OR Turing sm_75 FP16 TC prefill fallback
@@ -507,6 +508,7 @@ struct GpuCtx {
         if (ev_h2d_groups) { cudaEventDestroy(ev_h2d_groups); ev_h2d_groups = nullptr; }
         h2d_groups_pending = false;
         if (cublas) { cublasDestroy(cublas); cublas = nullptr; }
+        if (d_cublas_ws) { cudaFree(d_cublas_ws); d_cublas_ws = nullptr; }
         if (copy_stream) { cudaStreamDestroy(copy_stream); copy_stream = nullptr; }
         if (stream) { cudaStreamDestroy(stream); stream = nullptr; }
     }
@@ -803,13 +805,22 @@ struct NcEngine::Impl {
     }
 
     static bool map_dsa_to_tokens(GpuCtx& g, DsaCache& dc, const NcConfig& cfg, int tokens,
-                                  NcStats* stats, std::string& err) {
+                                  NcStats* stats, size_t reserve_bytes, std::string& err) {
         const uint64_t gran = dc.k_vmm.granularity();
         const size_t kv_row_b = nc_kv_row_bytes(cfg.head_dim, dc.kv_type);
         const int64_t ck = kv_chunks_for_bytes(tokens, kv_row_b, gran);
         const int64_t cv = kv_chunks_for_bytes(tokens, kv_row_b, gran);
         const int64_t ci = kv_chunks_for_bytes(tokens, (size_t)cfg.dsa_head_dim * sizeof(__nv_bfloat16), gran);
         auto take_fn = [&]() -> uint64_t {
+            // During runtime elastic KV growth (stats != nullptr), preserve --vram-reserve-gb headroom
+            // for cuBLAS / CUDA runtime by borrowing from elastic_exp_vmm BEFORE draining free VRAM to zero (#10711).
+            if (stats != nullptr && reserve_bytes > 0) {
+                size_t fb = 0, tb = 0;
+                if (cudaMemGetInfo(&fb, &tb) == cudaSuccess && fb < reserve_bytes + (size_t)gran) {
+                    uint64_t bh = borrow_expert_chunk(g, *stats);
+                    if (bh != 0) return bh;
+                }
+            }
             uint64_t h = nc_vmm_chunk_new(g.dev_id, gran);
             if (h != 0) return h;
             return stats ? borrow_expert_chunk(g, *stats) : 0;
@@ -847,7 +858,7 @@ struct NcEngine::Impl {
         dc.v_cache     = reinterpret_cast<void*>(dc.v_vmm.base());
         dc.idx_k_cache = reinterpret_cast<__nv_bfloat16*>(dc.idx_vmm.base());
         const int init_tok = std::min(opts.max_ctx, std::max(256, opts.kv_init_tokens));
-        if (!map_dsa_to_tokens(g, dc, cfg, init_tok, nullptr, err)) return false;
+        if (!map_dsa_to_tokens(g, dc, cfg, init_tok, nullptr, 0, err)) return false;
         g.elastic_dsas.push_back(&dc);
         g.kv_mapped_tokens = std::max(g.kv_mapped_tokens, init_tok);
         return true;
@@ -878,11 +889,12 @@ struct NcEngine::Impl {
         if (!opts.elastic) return true;
         const int step = std::max(1024, opts.kv_init_tokens);
         const int target = std::min(opts.max_ctx, ((need_tokens + step - 1) / step) * step);
+        const size_t reserve_bytes = std::max<size_t>(256ULL << 20, (size_t)(opts.vram_reserve_gib * 1024.0 * 1024.0 * 1024.0));
         for (auto& g : gpus) {
             if (g.elastic_dsas.empty() || target <= g.kv_mapped_tokens) continue;
             drain_elastic_gpu(g);
             for (DsaCache* dc : g.elastic_dsas) {
-                if (!map_dsa_to_tokens(g, *dc, cfg, target, &stats, err)) return false;
+                if (!map_dsa_to_tokens(g, *dc, cfg, target, &stats, reserve_bytes, err)) return false;
             }
             g.kv_mapped_tokens = target;
         }
@@ -3312,6 +3324,16 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         NC_CUDA_CHECK(cudaStreamCreateWithFlags(&g.copy_stream, cudaStreamNonBlocking));
         if (cublasCreate(&g.cublas) != CUBLAS_STATUS_SUCCESS) { err = "cublasCreate failed"; return false; }
         cublasSetMathMode(g.cublas, CUBLAS_DEFAULT_MATH);
+#if !defined(STRATA_USE_HIP)
+        // Reserve a fixed 32 MiB cuBLAS workspace up front so runtime elastic KV growth never causes
+        // on-demand cuBLAS workspace cudaMalloc failures for new prefill shapes (#10711).
+        if (cudaMalloc(&g.d_cublas_ws, 32u << 20) == cudaSuccess) {
+            cublasSetWorkspace(g.cublas, g.d_cublas_ws, 32u << 20);
+        } else {
+            cudaGetLastError();
+            g.d_cublas_ws = nullptr;
+        }
+#endif
         // h_promo_ring is allocated after MoE layer metadata is loaded (to match max per-layer m.eb.total())
     }
 
@@ -3506,7 +3528,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         if (!(g.d_idx_scores       = g.dev_alloc<float>(idx_tile_rows * (size_t)opts.max_ctx, err))) return false;
         if (!(g.d_idx_topk_scratch = g.dev_alloc<uint32_t>((size_t)2052 + (size_t)opts.max_ctx, err))) return false;
         if (!(g.d_idx_topk         = g.dev_alloc<int32_t>((size_t)Tmax * cfg_.dsa_topk, err))) return false;
-        const size_t max_split_slots = std::max<size_t>((size_t)Tmax, 64u);
+        const size_t max_split_slots = std::max<size_t>((size_t)Tmax, 256u);
         if (!(g.d_attn_split_o  = g.dev_alloc<float>(max_split_slots * cfg_.n_heads * cfg_.head_dim, err))) return false;
         if (!(g.d_attn_split_ml = g.dev_alloc<float>(max_split_slots * cfg_.n_heads * 2, err))) return false;
 
@@ -3823,43 +3845,53 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         bool enable_cold_stage = false;
         int cold_min_t = 32;
         if (Tmax >= 32 && nc_tc_ok(g.sm_version) && impl_->max_eb_total > 0 && !impl_->blocks.empty()) {
+            const int eff_cpu_thr = (opts.cpu_threads > 0) ? opts.cpu_threads : nc_auto_cpu_threads();
             if (pcie_cold_mode > 0) {
                 enable_cold_stage = true;
                 cold_min_t = 32;
+                std::fprintf(stderr, "[nc]   GPU %d cold-expert GPU prefill FORCED ON (STRATA_PCIE_COLD_PREFILL=%d, min_t=%d, CPU=%d thr)\n",
+                             g.dev_id, pcie_cold_mode, cold_min_t, eff_cpu_thr);
+            } else if (pcie_cold_mode == 0) {
+                std::fprintf(stderr, "[nc]   GPU %d cold-expert GPU prefill FORCED OFF (STRATA_PCIE_COLD_PREFILL=0, CPU=%d thr)\n",
+                             g.dev_id, eff_cpu_thr);
             } else if (pcie_cold_mode < 0 && opts.peer_device < 0) {
-                // Quick 2ms 16 MiB pinned H2D PCIe bandwidth probe: PCIe Gen4/5 x16 (>=22 GB/s) beats CPU AVX2;
-                // PCIe Gen3 / x8 (<22 GB/s) or Peer multi-GPU stays on 3-way CPU AVX2 with 0 MiB staging VRAM.
-                constexpr size_t PROBE_B = 16ULL << 20;
+                // Stabilized pinned H2D PCIe bandwidth probe (#11477): warmup + best of 5 x 32 MiB copies so transient
+                // scheduler/PCIe-power-state jitter does not flip cold-expert GPU prefill ON/OFF between starts.
+                constexpr size_t PROBE_B = 32ULL << 20;
+                constexpr int PROBE_REPS = 5;
                 void *h_pr = nullptr, *d_pr = nullptr;
                 if (cudaMallocHost(&h_pr, PROBE_B) == cudaSuccess && cudaMalloc(&d_pr, PROBE_B) == cudaSuccess) {
                     std::memset(h_pr, 0, PROBE_B);
                     cudaEvent_t pe0 = nullptr, pe1 = nullptr;
                     cudaEventCreate(&pe0);
                     cudaEventCreate(&pe1);
+                    // Warmup copy to wake PCIe link from L0s/L1 power saving
                     cudaMemcpyAsync(d_pr, h_pr, PROBE_B, cudaMemcpyHostToDevice, g.copy_stream);
-                    cudaEventRecord(pe0, g.copy_stream);
-                    cudaMemcpyAsync(d_pr, h_pr, PROBE_B, cudaMemcpyHostToDevice, g.copy_stream);
-                    cudaMemcpyAsync(d_pr, h_pr, PROBE_B, cudaMemcpyHostToDevice, g.copy_stream);
-                    cudaEventRecord(pe1, g.copy_stream);
-                    cudaEventSynchronize(pe1);
-                    float ms = 0.0f;
-                    cudaEventElapsedTime(&ms, pe0, pe1);
+                    (void)cudaStreamSynchronize(g.copy_stream);
+                    double best_gbps = 0.0;
+                    for (int rep = 0; rep < PROBE_REPS; ++rep) {
 #if defined(STRATA_USE_HIP)
-                    {
-                        // HIP events around async copies give 0 or absurd times on some Windows drivers: time the copies on the host clock instead
-                        // (warm copy first, then three timed 16 MiB copies, all synchronized).
-                        (void)cudaStreamSynchronize(g.copy_stream);
                         const auto t0 = std::chrono::steady_clock::now();
-                        for (int r = 0; r < 3; ++r) cudaMemcpyAsync(d_pr, h_pr, PROBE_B, cudaMemcpyHostToDevice, g.copy_stream);
+                        cudaMemcpyAsync(d_pr, h_pr, PROBE_B, cudaMemcpyHostToDevice, g.copy_stream);
                         (void)cudaStreamSynchronize(g.copy_stream);
-                        const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-                        ms = (float)(s * 1e3 * (2.0 / 3.0));   // the formula below counts 2 copies
-                    }
+                        const double ms_rep = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+#else
+                        cudaEventRecord(pe0, g.copy_stream);
+                        cudaMemcpyAsync(d_pr, h_pr, PROBE_B, cudaMemcpyHostToDevice, g.copy_stream);
+                        cudaEventRecord(pe1, g.copy_stream);
+                        cudaEventSynchronize(pe1);
+                        float ms_f = 0.0f;
+                        cudaEventElapsedTime(&ms_f, pe0, pe1);
+                        const double ms_rep = (double)ms_f;
 #endif
-                    const double gbps = (ms > 1e-3f) ? ((2.0 * (double)PROBE_B) / ((double)ms * 1e6)) : 0.0;
+                        if (ms_rep > 1e-3) {
+                            const double cur = (double)PROBE_B / (ms_rep * 1e6);
+                            if (cur > best_gbps) best_gbps = cur;
+                        }
+                    }
+                    const double gbps = best_gbps;
                     cudaEventDestroy(pe0);
                     cudaEventDestroy(pe1);
-                    const int eff_cpu_thr = (opts.cpu_threads > 0) ? opts.cpu_threads : nc_auto_cpu_threads();
                     if (gbps >= 36.0) {
                         enable_cold_stage = true;
                         cold_min_t = 32;
@@ -3867,8 +3899,8 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                         enable_cold_stage = true;
                         cold_min_t = 512;
                     }
-                    std::fprintf(stderr, "[nc]   GPU %d PCIe H2D probe: %.1f GB/s (CPU=%d thr) -> cold-expert GPU prefill %s\n",
-                                 g.dev_id, gbps, eff_cpu_thr, enable_cold_stage ? "ON" : "OFF (CPU AVX2)");
+                    std::fprintf(stderr, "[nc]   GPU %d PCIe H2D probe: %.1f GB/s (best of %dx32 MiB, CPU=%d thr) -> cold-expert GPU prefill %s\n",
+                                 g.dev_id, gbps, PROBE_REPS, eff_cpu_thr, enable_cold_stage ? "ON" : "OFF (CPU AVX2)");
                 }
                 if (d_pr) cudaFree(d_pr);
                 if (h_pr) cudaFreeHost(h_pr);
@@ -4736,23 +4768,26 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
     return true;
 }
 
-bool NcEngine::step_mtp_greedy(int last_token, int depth, std::vector<int>& out_tokens, std::string& err) {
-    return step_mtp_impl(last_token, depth, nullptr, nullptr, out_tokens, err);
+bool NcEngine::step_mtp_greedy(int last_token, int depth, std::vector<int>& out_tokens, std::string& err,
+                               int max_drafts) {
+    return step_mtp_impl(last_token, depth, nullptr, nullptr, out_tokens, err, max_drafts);
 }
 
 bool NcEngine::step_mtp_sample(int last_token, int depth, const NcSamplingParams& sp, std::mt19937_64& rng,
-                               std::vector<int>& out_tokens, std::string& err) {
-    return step_mtp_impl(last_token, depth, &sp, &rng, out_tokens, err);
+                               std::vector<int>& out_tokens, std::string& err, int max_drafts) {
+    return step_mtp_impl(last_token, depth, &sp, &rng, out_tokens, err, max_drafts);
 }
 
 // sp == nullptr: greedy verification (accept drafts while they equal the target argmax).
 // sp != nullptr: speculative sampling against the target distribution sp (nc_spec_verify_drafts).
 bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* sp, std::mt19937_64* rng,
-                             std::vector<int>& out_tokens, std::string& err) {
+                             std::vector<int>& out_tokens, std::string& err, int max_drafts) {
     out_tokens.clear();
-    depth = std::min(depth, std::min(5, std::max(0, opts_.max_ctx - cur_pos_ - 1))); // history holds up to 1 + 5 = 6 positions
-    const bool have_lookup = (impl_->suffix_drafter && opts_.lookup_min_match > 0 &&
-                              nc_max_verify_drafts(opts_.lookup_max_t, opts_.max_chunk) >= 1);
+    const int draft_cap = (max_drafts >= 0) ? std::min(5, max_drafts) : 5;
+    const int hard_cap = std::min(draft_cap, std::max(0, opts_.max_ctx - cur_pos_ - 1)); // history holds up to 1 + 5 = 6 positions
+    depth = std::min(depth, hard_cap);
+    const int lookup_cap = std::min(hard_cap, nc_max_verify_drafts(opts_.lookup_max_t, opts_.max_chunk));
+    const bool have_lookup = (impl_->suffix_drafter && opts_.lookup_min_match > 0 && lookup_cap >= 1);
     depth = nc_max_verify_drafts(depth, opts_.max_chunk);   // --chunk 1: 0, plain decode
     int req_depth = depth;
     if (opts_.mtp_adaptive && impl_->mtp.loaded && depth > 1) {
@@ -4789,7 +4824,7 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
     bool used_lookup = false;
     if (have_lookup) {
         impl_->sync_suffix_and_append(active_tokens_, last_token);
-        const int max_l = std::clamp(nc_max_verify_drafts(opts_.lookup_max_t, opts_.max_chunk), 1, 5);
+        const int max_l = std::clamp(lookup_cap, 1, 5);
         int32_t lbuf[5] = {};
         const int ln = impl_->suffix_drafter->propose(max_l, lbuf);
         const int min_accept_len = (impl_->mtp.loaded && depth >= 2) ? 2 : 1;

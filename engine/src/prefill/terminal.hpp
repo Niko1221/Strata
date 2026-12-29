@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include <cstdint>
 namespace strata::prefill {
 // A consumer bound applies only to this synchronous single-request call.
@@ -13,5 +14,12 @@ struct TerminalRead {
     ~TerminalRead(){ current=prior; }
     TerminalRead(const TerminalRead&)=delete;
     TerminalRead& operator=(const TerminalRead&)=delete;
+
+    static const TerminalRead* for_owner(const void* p) {
+        return (current != nullptr && current->owner == p) ? current : nullptr;
+    }
+    int64_t ignored_rows(int64_t p0, int64_t T) const {
+        return std::clamp<int64_t>(first - p0, 0, T);
+    }
 };
 }

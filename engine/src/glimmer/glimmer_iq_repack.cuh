@@ -1148,6 +1148,29 @@ inline bool launch_r4_tc(int mode, const void* weights, const void* x_q8_1, floa
     const auto* x = static_cast<const detail::Q81Block*>(x_q8_1);
     const int chunks = K >> 8;
 
+    // Arch-aware Split-K for high-SM saturation:
+    // - Ampere sm_86 (82 SMs): BM=64, SK=3 on N=6144..6656, K>=16384 -> 312 CTAs = 1.90 full waves at 2 CTAs/SM + 2x act reuse!
+    if (sm_major == 8 && sm_minor == 6 && T <= 16 && scratch != nullptr &&
+        N >= 6144 && N <= 6656 && (N & 3) == 0 && K >= 16384 && chunks >= 32) {
+        constexpr int sk = 3;
+        if (sk > 1 && static_cast<size_t>(sk) * static_cast<size_t>(T) * static_cast<size_t>(N) <= scratch_floats) {
+            const unsigned gx64 = static_cast<unsigned>((N + 63) / 64);
+            const unsigned usk = static_cast<unsigned>(sk);
+#define R4_LAUNCH_SK64(fn, M) do {     if (T <= 8) pdl::launch(fn<M, 4, 1, true>, dim3(gx64, 1, usk), dim3(256), 0, s, w, x, scratch, K, N, T, sk);     else        pdl::launch(fn<M, 4, 2, true>, dim3(gx64, 1, usk), dim3(256), 0, s, w, x, scratch, K, N, T, sk); } while (0)
+            switch (mode) {
+            case R4_IQ3S_32:   R4_LAUNCH_SK64(detail::k_r4_32_tc_3stage, R4_IQ3S_32);   break;
+            case R4_IQ3XXS_32: R4_LAUNCH_SK64(detail::k_r4_32_tc_3stage, R4_IQ3XXS_32); break;
+            case R4_IQ2_32:    R4_LAUNCH_SK64(detail::k_r4_32_tc_3stage, R4_IQ2_32);    break;
+            case R4_IQ1_32:    R4_LAUNCH_SK64(detail::k_r4_32_tc_3stage, R4_IQ1_32);    break;
+            case R4_IQ2_16:    R4_LAUNCH_SK64(detail::k_r4_16_tc_3stage, R4_IQ2_16);    break;
+            case R4_IQ1_16:    R4_LAUNCH_SK64(detail::k_r4_16_tc_3stage, R4_IQ1_16);    break;
+            }
+#undef R4_LAUNCH_SK64
+            const unsigned tot4 = static_cast<unsigned>(T * (N >> 2));
+            pdl::launch(detail::k_tc16_splitk_reduce_f4<0>, dim3((tot4 + 255u) / 256u), dim3(256), 0, s, scratch, y, N, T, sk);
+            return cudaGetLastError() == cudaSuccess;
+        }
+    }
     // Arch-aware Split-K for high-SM saturation (Blackwell BW_BIG 170 SMs, Ada 128 SMs, Ampere 82 SMs on narrow N)
     if (T <= 16 && scratch != nullptr && (N & 3) == 0 && chunks >= 16) {
         const int n_tiles16 = (N + 15) / 16;
@@ -1227,27 +1250,22 @@ inline bool launch_r4_ffn_gu_swiglu_q8_1(int mode, const void* wg, const void* w
     const auto* x = static_cast<const detail::Q81Block*>(x_q8_1);
     auto* y = static_cast<detail::Q81Block*>(y_q8_1);
     const unsigned gx = static_cast<unsigned>(N >> 5);
-    const unsigned gy8 = static_cast<unsigned>((T + 7) / 8);
     const unsigned gy16 = static_cast<unsigned>((T + 15) / 16);
 
-#define R4_LAUNCH_FUSED_NT1(M) do { \
-    pdl::launch(detail::k_r4_ffn_gu_swiglu_q8_1<M, 1>, dim3(gx, gy8), dim3(256), 0, s, wgp, wup, x, y, K, N, T); \
-} while (0)
 #define R4_LAUNCH_FUSED(M) do { \
     if (T <= 8) pdl::launch(detail::k_r4_ffn_gu_swiglu_q8_1<M, 1>, dim3(gx, 1),    dim3(256), 0, s, wgp, wup, x, y, K, N, T); \
     else        pdl::launch(detail::k_r4_ffn_gu_swiglu_q8_1<M, 2>, dim3(gx, gy16), dim3(256), 0, s, wgp, wup, x, y, K, N, T); \
 } while (0)
 
     switch (mode) {
-    case R4_IQ3S_32:   R4_LAUNCH_FUSED_NT1(R4_IQ3S_32);   break;
-    case R4_IQ3XXS_32: R4_LAUNCH_FUSED_NT1(R4_IQ3XXS_32); break;
+    case R4_IQ3S_32:   R4_LAUNCH_FUSED(R4_IQ3S_32);       break;
+    case R4_IQ3XXS_32: R4_LAUNCH_FUSED(R4_IQ3XXS_32);     break;
     case R4_IQ2_32:    R4_LAUNCH_FUSED(R4_IQ2_32);        break;
     case R4_IQ1_32:    R4_LAUNCH_FUSED(R4_IQ1_32);        break;
     case R4_IQ2_16:    R4_LAUNCH_FUSED(R4_IQ2_16);        break;
     case R4_IQ1_16:    R4_LAUNCH_FUSED(R4_IQ1_16);        break;
     default: return false;
     }
-#undef R4_LAUNCH_FUSED_NT1
 #undef R4_LAUNCH_FUSED
     return cudaGetLastError() == cudaSuccess;
 }

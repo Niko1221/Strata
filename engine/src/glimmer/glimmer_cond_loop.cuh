@@ -45,6 +45,21 @@ inline constexpr bool available() noexcept {
 #endif
 }
 
+// CUDA Graph Conditional Nodes and system-scope atomics require Volta (sm_70) or newer (#11022).
+inline bool device_supported(int device) noexcept {
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
+    int major = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    return major >= 7;
+#else
+    (void)device;
+    return false;
+#endif
+}
+
 // Verifies the draft KV ring invariant needed for fixed-T=16 Child Graph 3 tap ingest.
 inline bool draft_ring_cap_valid(int draft_kv_ring_cap, int draft_sw_win, int max_ctx) noexcept {
     if (draft_sw_win <= 0 || draft_kv_ring_cap <= 0 || draft_kv_ring_cap >= max_ctx) {
@@ -142,7 +157,7 @@ inline void host_store_release(volatile uint32_t* p, uint32_t v) noexcept {
 }
 
 __device__ __forceinline__ void dev_store_release_sys(volatile uint32_t* p, uint32_t v) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 600)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
     atomicExch_system(const_cast<uint32_t*>(p), v);
 #else
     __threadfence_system();
@@ -151,7 +166,7 @@ __device__ __forceinline__ void dev_store_release_sys(volatile uint32_t* p, uint
 }
 
 __device__ __forceinline__ uint32_t dev_load_acquire_sys(const volatile uint32_t* p) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 600)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
     return atomicAdd_system(const_cast<uint32_t*>(p), 0u);
 #else
     __threadfence_system();
@@ -275,7 +290,12 @@ __global__ void __launch_bounds__(32) k_cond_verify_and_publish(
             (next_rem >= min_rem) &&
             (next_prod < max_out) &&
             (next_pos + kBlockSize <= pos_limit);
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
         cudaGraphSetConditional(repeat_handle, keep_going ? 1u : 0u);
+#else
+        (void)repeat_handle;
+        (void)keep_going;
+#endif
     }
 }
 
@@ -365,6 +385,9 @@ public:
         cudaError_t ce = cudaSetDevice(b.device);
         if (ce != cudaSuccess) {
             return fail("CondLoopRunner::build: cudaSetDevice failed", ce);
+        }
+        if (!device_supported(b.device)) {
+            return fail("CondLoopRunner::build: requires compute capability >= 7.0 (Volta+)");
         }
         dev_ = b.device;
 
@@ -539,6 +562,9 @@ public:
         cudaError_t ce = cudaSetDevice(b.device);
         if (ce != cudaSuccess) {
             return fail("CondLoopRunner::build_from_capture: cudaSetDevice failed", ce);
+        }
+        if (!device_supported(b.device)) {
+            return fail("CondLoopRunner::build_from_capture: requires compute capability >= 7.0 (Volta+)");
         }
         dev_ = b.device;
 

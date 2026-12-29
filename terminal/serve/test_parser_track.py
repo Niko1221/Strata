@@ -169,6 +169,40 @@ class CodexExecAliasTests(unittest.TestCase):
                         self.assertEqual(calls, [])
                         self.assertEqual(content, source)
 
+    def test_equals_suffix_and_unique_underscore_prefix_aliases(self):
+        parameters = {"properties": {"cmd": {"type": "string"}}}
+        eq_block = ("<tool_call>\n<function=exec_command=cmd>\n"
+                    "<parameter=cmd>\nprintf hi\n</parameter>\n</function>\n</tool_call>")
+        prefix_block = ("<tool_call>\n<function=tool_search>\n"
+                        "<parameter=cmd>\nfind\n</parameter>\n</function>\n</tool_call>")
+        ambig_block = ("<tool_call>\n<function=write>\n"
+                       "<parameter=cmd>\ndata\n</parameter>\n</function>\n</tool_call>")
+        cases = (
+            (("exec_command",), eq_block, "exec_command", {"cmd": "printf hi"}),
+            (("exec_command", "exec_command=cmd"), eq_block, "exec_command=cmd", {"cmd": "printf hi"}),
+            (("view_image",), eq_block, None, None),
+            (("tool_search_tool",), prefix_block, "tool_search_tool", {"cmd": "find"}),
+            (("write_file", "write_stdin"), ambig_block, None, None),
+        )
+        for names, source, expected, args in cases:
+            for step in (1, 7, len(source)):
+                with self.subTest(names=names, expected=expected, step=step):
+                    tools = [{"name": name, "parameters": parameters} for name in names]
+                    parser = OutputParser(thinking=False, tools=tools, declared_only=True,
+                                          recover=True, stream_tools=True)
+                    events = []
+                    for start in range(0, len(source), step):
+                        events.extend(parser.feed(source[start:start + step]))
+                    events.extend(parser.finish())
+                    calls = [(event.call.name, event.call.arguments) for event in events if event.kind == "tool_call"]
+                    content = "".join(event.text for event in events if event.kind == "content")
+                    if expected:
+                        self.assertEqual(calls, [(expected, args)])
+                        self.assertEqual(content, "")
+                    else:
+                        self.assertEqual(calls, [])
+                        self.assertEqual(content, source)
+
 
 if __name__ == "__main__":
     unittest.main()

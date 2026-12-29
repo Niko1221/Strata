@@ -7,6 +7,7 @@
 #include "strata/core/layer.hpp"
 #include "strata/core/shared_kv_pool.hpp"
 #include "strata/core/native_head.hpp"
+#include "strata/core/native_dense.hpp"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/elementwise.hpp"
@@ -666,6 +667,7 @@ void qsa_set_kv_elastic(bool enabled, int64_t init_cells) {
     g_kv_elastic = enabled && strata::core::vmm_available();
     if (init_cells > 0) g_kv_elastic_init = init_cells;
 }
+void qsa_release_elastic_pools() { g_pools.clear(); }
 bool qsa_kv_elastic() { return g_kv_elastic; }
 int64_t qsa_kv_elastic_cells() {
     int64_t cells = std::numeric_limits<int64_t>::max();
@@ -1524,8 +1526,14 @@ bool lm_head_mix(const WeightTable& tables, const ModelGeometry& g, const BlockB
         return false;
     }
     const strata::kernels::GrShapes gs{g.n_embd, g.hc, g.hc_lr};
-    strata::kernels::gr_read(bb.R, (const float*) wn->data, (const uint16_t*) wd->data,
-                            (const uint16_t*) wu->data, nullptr, RMS_EPS, gs, bb.gr,
+    const uint16_t* wd_p = NativeDense::hc_bf16_view(*wd, stream, 0, 1);
+    const uint16_t* wu_p = NativeDense::hc_bf16_view(*wu, stream, 1, 1);
+    if (!wd_p || !wu_p) {
+        err = "lm_head: output_hc_down/up weight data is unavailable";
+        return false;
+    }
+    strata::kernels::gr_read(bb.R, (const float*) wn->data, wd_p,
+                            wu_p, nullptr, RMS_EPS, gs, bb.gr,
                             bb.mixed, bb.inject, stream);
     return true;
 }
@@ -1688,12 +1696,21 @@ st_begin(layer, 0, stream);
     if (fused) {
         strata::kernels::FusedGrArgs fa;
         fa.R = R; fa.R_out = R; fa.apply = pending_ffn; fa.bo_prev = bb.block_out; fa.inj_prev = bb.inject2;
-        fa.w_norm = (const float*) w_norm[0]->data; fa.w_down = (const uint16_t*) w_down[0]->data;
-        fa.w_up = (const uint16_t*) w_up[0]->data; fa.w_inject = (const uint16_t*) w_inject[0]->data;
+        fa.w_norm = (const float*) w_norm[0]->data;
+        fa.w_down = (const uint16_t*) w_down[0]->data;
+        fa.w_up = (const uint16_t*) w_up[0]->data;
+        fa.w_inject = (const uint16_t*) w_inject[0]->data;
+        fa.q8_down = (const uint8_t*) w_down[0]->hc_q8;
+        fa.q8_up = (const uint8_t*) w_up[0]->hc_q8;
+        fa.q8_inject = (const uint8_t*) w_inject[0]->hc_q8;
+        if (!fa.w_down && !fa.q8_down) fa.w_down = NativeDense::hc_bf16_view(*w_down[0], stream, 0, 1);
+        if (!fa.w_up && !fa.q8_up) fa.w_up = NativeDense::hc_bf16_view(*w_up[0], stream, 1, 1);
         fa.eps = RMS_EPS; fa.lo = bb.gr.lo; fa.rs = bb.gr_rs; fa.inject_out = bb.inject; fa.mixed = bb.mixed;
         strata::kernels::fused_gr_read(fa, stream);
     } else {
-    gr_read(R, (const float*) w_norm[0]->data, (const uint16_t*) w_down[0]->data,            (const uint16_t*) w_up[0]->data, (const uint16_t*) w_inject[0]->data, RMS_EPS, gs, bb.gr, bb.mixed,            bb.inject, stream);
+    gr_read(R, (const float*) w_norm[0]->data, NativeDense::hc_bf16_view(*w_down[0], stream, 0, 1),
+            NativeDense::hc_bf16_view(*w_up[0], stream, 1, 1), (const uint16_t*) w_inject[0]->data, RMS_EPS, gs, bb.gr, bb.mixed,
+            bb.inject, stream);
     }
     st_end(layer, 0, stream);    dump_half(bb, g, layer, bb.inject, 2 * g.n_embd, g.hc, stream);        }
     if (run1) {
@@ -1711,12 +1728,21 @@ st_begin(layer, 3, stream);
     if (fused) {
         strata::kernels::FusedGrArgs fa;
         fa.R = R; fa.R_out = R; fa.apply = true; fa.bo_prev = bb.block_out; fa.inj_prev = bb.inject;
-        fa.w_norm = (const float*) w_norm[1]->data; fa.w_down = (const uint16_t*) w_down[1]->data;
-        fa.w_up = (const uint16_t*) w_up[1]->data; fa.w_inject = (const uint16_t*) w_inject[1]->data;
+        fa.w_norm = (const float*) w_norm[1]->data;
+        fa.w_down = (const uint16_t*) w_down[1]->data;
+        fa.w_up = (const uint16_t*) w_up[1]->data;
+        fa.w_inject = (const uint16_t*) w_inject[1]->data;
+        fa.q8_down = (const uint8_t*) w_down[1]->hc_q8;
+        fa.q8_up = (const uint8_t*) w_up[1]->hc_q8;
+        fa.q8_inject = (const uint8_t*) w_inject[1]->hc_q8;
+        if (!fa.w_down && !fa.q8_down) fa.w_down = NativeDense::hc_bf16_view(*w_down[1], stream, 0, 1);
+        if (!fa.w_up && !fa.q8_up) fa.w_up = NativeDense::hc_bf16_view(*w_up[1], stream, 1, 1);
         fa.eps = RMS_EPS; fa.lo = bb.gr.lo; fa.rs = bb.gr_rs; fa.inject_out = bb.inject2; fa.mixed = bb.mixed;
         strata::kernels::fused_gr_read(fa, stream);
     } else {
-    gr_read(R, (const float*) w_norm[1]->data, (const uint16_t*) w_down[1]->data,            (const uint16_t*) w_up[1]->data, (const uint16_t*) w_inject[1]->data, RMS_EPS, gs, bb.gr, bb.mixed,            bb.inject, stream);
+    gr_read(R, (const float*) w_norm[1]->data, NativeDense::hc_bf16_view(*w_down[1], stream, 0, 1),
+            NativeDense::hc_bf16_view(*w_up[1], stream, 1, 1), (const uint16_t*) w_inject[1]->data, RMS_EPS, gs, bb.gr, bb.mixed,
+            bb.inject, stream);
     }
     st_end(layer, 3, stream);        }
     if (run4) {

@@ -80,6 +80,48 @@ int main() {
         check(saw6, "a stale wide size is tried again within a few hundred rounds");
     }
     {
+        // short requests first: the wide size's few rounds were cold (its graph captured, experts missed), then a long copy starts.
+        // Four sizes and rounds near an RTX 3090 Ti's: 4 rows 12 ms, 16 rows 45-60 ms cold and 17 ms warm.
+        auto run = [](bool retry, bool dear, int& wide, int& first) {
+            DraftPolicy p(16);
+            p.set_lookup_retry(retry);
+            p.set_sizes((1u << 1) | (1u << 2) | (1u << 3) | (1u << 4) | (1u << 16));
+            for (int i = 0; i < 60; ++i) p.observe(false, 4, 2, 0, 12.0);
+            for (const double ms : {60.0, 50.0, 45.0}) p.observe(true, 16, 15, 40, ms);
+            wide = 0, first = -1;
+            for (int i = 0; i < 280; ++i) {
+                const DraftPolicy::Pick k = p.choose(4, 15, 40);
+                if (k.t == 16) { ++wide; if (first < 0) first = i; }
+                p.observe(k.lookup, k.t, k.t - 1, 40, k.t == 16 ? (dear ? 90.0 : 17.0) : 12.0);
+            }
+        };
+        int wide = 0, first = 0;
+        run(true, false, wide, first);
+        check(first >= 0 && first <= 20 && wide > 250, "cold first rounds: the wide size is back within 20 rounds and stays");
+        run(false, false, wide, first);
+        check(wide == 0, "(without the retry it stays out for the whole copy)");
+        run(true, true, wide, first);
+        check(wide >= 1 && wide <= 5, "a size that really is dear: retried at doubling intervals only");
+        // a settled price and a size the MTP itself uses keep the 300 rounds: the early retry changes nothing for them
+        auto quiet = [](bool retry, bool mtp_size) {
+            DraftPolicy p(16);
+            p.set_lookup_retry(retry);
+            p.set_sizes((1u << 1) | (1u << 2) | (1u << 3) | (1u << 4) | (1u << 16));
+            for (int i = 0; i < 60; ++i) p.observe(false, 4, 2, 0, 12.0);
+            if (mtp_size) p.observe(false, 16, 15, 0, 90.0);
+            for (int i = 0; i < (mtp_size ? 3 : 40); ++i) p.observe(true, 16, 15, 40, 90.0);
+            int wide_n = 0;
+            for (int i = 0; i < 280; ++i) {
+                const DraftPolicy::Pick k = p.choose(4, 15, 40);
+                wide_n += k.t == 16;
+                p.observe(k.lookup, k.t, k.t - 1, 40, k.t == 16 ? 90.0 : 12.0);
+            }
+            return wide_n;
+        };
+        check(quiet(true, false) == quiet(false, false), "a settled price: no early retry");
+        check(quiet(true, true) == quiet(false, true), "a size the MTP uses: no early retry");
+    }
+    {
         // --lookup-chain: rows cheap (UMA-like) and the chain always accepted -> chained; rows dear or the chain
         // always rejected -> not
         auto cheap = [](int t) { return 40.0 + 2.0 * (t - 1); };
@@ -324,6 +366,26 @@ int main() {
         p.apply_costs(100);
         check(p.learner().rounds() == 3 && p.learner().samples(0, 4) == 2 && p.learner().samples(0, 2) == 1,
               "learning on: observe, observe_chain and held times are collected");
+    }
+    {
+        // reset_lookup_ema clears per-request lookup/chain acceptance EMAs without disturbing measured costs or MTP stats.
+        DraftPolicy p(8);
+        const double q_prior = p.lookup_rate(20);
+        const double c_prior = p.chain_rate(20);
+        for (int i = 0; i < 40; ++i) {
+            p.observe(true, 8, 0, 20, 7.0);
+            p.observe_chain(4, 4, 3, 20, 9.0);
+            p.observe(false, 4, 2, 0, 5.0);
+        }
+        const double cost8_before = p.cost_ms(8);
+        const double cost4_before = p.cost_ms(4);
+        check(p.lookup_rate(20) < q_prior * 0.5, "reset_lookup_ema: poisoned lookup rate drops sharply");
+        check(p.chain_rate(20) < c_prior * 0.5, "reset_lookup_ema: poisoned chain rate drops sharply");
+        p.reset_lookup_ema();
+        check(std::fabs(p.lookup_rate(20) - q_prior) < 1e-12, "reset_lookup_ema: lookup rate restores prior");
+        check(std::fabs(p.chain_rate(20) - c_prior) < 1e-12, "reset_lookup_ema: chain rate restores prior");
+        check(std::fabs(p.cost_ms(8) - cost8_before) < 1e-12 && std::fabs(p.cost_ms(4) - cost4_before) < 1e-12,
+              "reset_lookup_ema: measured round costs preserved");
     }
     {
         // The fixture of the Mac lane's fresh learning run (M5 Max, Q2_0, 30 requests of 256 tokens): sample counts and mean round ms per window size.

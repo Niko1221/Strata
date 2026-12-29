@@ -257,10 +257,14 @@ static int g_grouped_h_on = 0;  // arch table grouped_f16 / NCX_GROUPED_F16
 // true when the FP16 grouped path ran (same preconditions as launch_expert_pairs_grouped)
 static bool launch_expert_pairs_grouped_h(const ExpDesc* tab, const int* d_ids, const int* d_pairs, int np, int K10, float clamp_scale, const uint8_t* e8p,
                                           ExpertScratch& sc, cudaStream_t st) {
-    if (!g_grouped_h_on || g_cur_T < NCX_GROUPED_MIN_T || np < 1 || np > (1 << 20) || g_expert_mode != 0 || sc.a == nullptr) return false;
+    if (g_cur_T < NCX_GROUPED_MIN_T || np < 1 || np > (1 << 20) || g_expert_mode != 0 || sc.a == nullptr) return false;
     static GroupedScratchH scratch[16];
     static bool attrs[16] = {};
     const int dev = grouped_device();
+    const int dev_sm = grouped_device_sm(dev);
+    const bool peer_oldtc = g_grouped_on && !g_grouped_h_on && dev_sm >= 70 && dev_sm < 80;
+    if (!(g_grouped_h_on || peer_oldtc)) return false;
+    if (dev_sm < 70) return false;
     auto& g_gsh = scratch[dev];
     bool& g_grouped_h_attr = attrs[dev];
     if (!g_grouped_h_attr) {
@@ -286,6 +290,13 @@ static bool launch_expert_pairs_grouped_h(const ExpDesc* tab, const int* d_ids, 
         cudaFuncSetAttribute(k_expert_w2_h, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)oldtc::SMEM_TOTAL);
         g_grouped_h_attr = true;
     }
+    if (peer_oldtc) {
+        static bool said_peer[16] = {};
+        if (!said_peer[dev]) {
+            said_peer[dev] = true;
+            std::fprintf(stderr, "[ncx] grouped prefill experts active on GPU%d (FP16 wmma, sm_%d)\n", dev, dev_sm);
+        }
+    }
     const int* wl_e = g_gsh.wl;
     const int* wl_s = g_gsh.wl + g_gsh.cap2;
     const int* wl_c = g_gsh.wl + 2 * g_gsh.cap2;
@@ -293,7 +304,10 @@ static bool launch_expert_pairs_grouped_h(const ExpDesc* tab, const int* d_ids, 
     k_group_pairs_h<<<1, 1024, 0, st>>>(d_ids, d_pairs, np, g_gsh.order, g_gsh.wl, g_gsh.wl + g_gsh.cap2, g_gsh.wl + 2 * g_gsh.cap2, g_gsh.ng);
     k_expert_w1_h<<<dim3(4096 / oldtc::BROWS, need2), 128, oldtc::SMEM_TOTAL, st>>>(tab, g_gsh.order, wl_e, wl_s, wl_c, g_gsh.ng, sc.z, e8p, K10, sc.h);
     if (g_probe) g_probe("x_w1");
-    k_expert_act<<<dim3(4096 / 128, np), 128, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, sc.a);
+    for (int p0 = 0; p0 < np; p0 += 65535) {
+        const int chunk = std::min(65535, np - p0);
+        k_expert_act<<<dim3(4096 / 128, chunk), 128, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, sc.a, 0, p0);
+    }
     k_expert_w2_h<<<dim3(768 / oldtc::BROWS, need2), 128, oldtc::SMEM_TOTAL, st>>>(tab, g_gsh.order, wl_e, wl_s, wl_c, g_gsh.ng, sc.a, e8p, sc.y);
     if (g_probe) g_probe("x_w2");
     return true;

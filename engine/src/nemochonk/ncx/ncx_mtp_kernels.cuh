@@ -545,6 +545,17 @@ __global__ void __launch_bounds__(96) k_mtp_proxy_pack_rows(
             amax = fmaxf(amax, fabsf(v));
             norm2 = fmaf(v, v, norm2);
         }
+    } else if (is_gguf_iq_code(lm.code)) {
+        const size_t sbb = (size_t)iq_sb_bytes(lm.code);
+        const uint8_t* sb = lm.raw + ((size_t)tok * 12 + (size_t)(g >> 3)) * sbb;
+        const int t0 = (g & 7) * 32;
+        #pragma unroll
+        for (int l = 0; l < 32; ++l) {
+            const float v = iq_sb_dec_dev(lm.code, sb, t0 + l);
+            w[l] = v;
+            amax = fmaxf(amax, fabsf(v));
+            norm2 = fmaf(v, v, norm2);
+        }
     } else if (lm.bf) {
         const __nv_bfloat16* bp = lm.bf + (size_t)tok * 3072 + g * 32;
         #pragma unroll
@@ -970,6 +981,15 @@ __global__ void __launch_bounds__(512) k_mtp_proxy_rescore(
                     s = fmaf(e2m1_val(b1 >> 4), xv.w, s);
                 }
                 acc = fmaf(e, s, acc);
+            }
+        } else if (is_gguf_iq_code(lm.code)) {
+            const size_t sbb = (size_t)iq_sb_bytes(lm.code);
+            const uint8_t* rowp = lm.raw + (size_t)tok * 12 * sbb;
+            #pragma unroll
+            for (int sbi = 0; sbi < 12; ++sbi) {
+                float xv[8];
+                load_x8(sx + sbi * 256, lane, xv);
+                acc += iq_lane_dot_sb_f32(lm.code, rowp + (size_t)sbi * sbb, xv, lane);
             }
         } else if (lm.bf) {
             const __nv_bfloat16* br = lm.bf + (size_t)tok * 3072;

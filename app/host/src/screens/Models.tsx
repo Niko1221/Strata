@@ -11,7 +11,7 @@ import { contextTokens, estimate, execution } from '../lib/experience';
 import { planMemory } from '../lib/run-memory';
 import { useMedia } from '../lib/responsive';
 import { formatModelName, sizeGb } from '../lib/format';
-import { cancelInstall, go, installVariant, loadVariant, removeVariant, unloadModel, useStore, useLifecycle } from '../lib/store';
+import { cancelInstall, go, refreshHardware, installVariant, loadVariant, removeVariant, unloadModel, useStore, useLifecycle } from '../lib/store';
 export function ModelsScreen({ embedded = false, ...props }: {
     embedded?: boolean;
     contextOverride?: number;
@@ -57,7 +57,7 @@ function ModelLibraryScreen({ embedded = false, contextOverride, onChoose }: {
  </section>;
     const content = <><div className="stack stack--lg model-page"><ActionError />
  <section className="model-hero" aria-label={tr("Model family")}><span className="model-hero__icon"><Icon name={modelFamilyIcon(family)} size={24}/></span><div className="model-hero__body"><div className="model-family-selector"><Select ariaLabel={tr("Model family")} menuWidth={360} menuClassName="model-family-menu" optionIcon={modelFamilyIcon} value={family} valueSuffix={<span className="model-family-meta">{tr(running?.family === family ? `${running.quant} · ${sizeGb(running.diskGb)}` : `${versions.length} versions`)}</span>} options={families.map(f => ({ value: f, label: f }))} onChange={f => { setSelectedFamily(f); setSelected(''); setError(''); }}/></div></div></section>
- {tr(!hardware ? <div className="status-notice" role="status"><Icon name="info" size={18}/><div className="status-notice__body"><strong>{"Hardware has not been detected."}</strong><p className="small muted">{tr("Check this computer to see which versions fit.")}</p></div><Btn size="sm" variant="secondary" onClick={() => go('setup')}>{tr("Run guided setup")}</Btn></div> : null)}
+ {tr(!hardware ? <div className="status-notice" role="status"><Icon name="info" size={18}/><div className="status-notice__body"><strong>{"Hardware has not been detected."}</strong><p className="small muted">{tr("Check this computer to see which versions fit.")}</p></div><Btn size="sm" variant="secondary" disabled={pending} onClick={() => void act(refreshHardware)}>{tr(pending ? 'Checking…' : 'Check this computer')}</Btn></div> : null)}
  <div className="model-version-heading"><h2 className="h3">{tr("Choose a version")}</h2></div>
  {tr(!embedded && library.mode === 'real' && hardware && versions.every(v => versionFit(v, hardware, context).zone === 'too-big') ? <ErrorNotice message={`${context / 1024}K context exceeds the available model budget.`} next={tr("A shorter context may make room for a smaller version.")} action={tr("Review context")} onRetry={() => go('tuning')}/> : null)}
  <div className="model-version-layout"><VersionLadder versions={versions} hardware={hardware} context={context} selected={version.id} recommended={recommended?.id} onSelect={id => { setSelected(id); setError(''); }} selectedDetail={inlineDetails ? versionDetails : undefined} detailId="model-version-details" fitLabel={embedded ? planningLabel : undefined}/>{tr(inlineDetails ? null : versionDetails)}</div>

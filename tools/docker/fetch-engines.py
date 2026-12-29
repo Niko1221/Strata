@@ -35,6 +35,7 @@ FLAVORS = {
     "cuda12": ("cuda", "cuda12", "cuda"),
     "rocm-gfx120x": ("hip", "rx9070", "hip"),       # RX 9000, Radeon AI PRO R9700 (gfx1200 / gfx1201)
     "rocm-gfx110x": ("hip", "rx7900", "hip"),       # RX 7000 (gfx1100 / gfx1101 / gfx1102)
+    "rocm-gfx103x": ("hip", "rx6000", "hip"),       # RX 6000 (gfx1030 / gfx1031 / gfx1032) (#11484)
     "rocm-gfx1151": ("hip", "halo", "hip"),         # Strix Halo (gfx1151)
     "rocm-igpu": ("hip", "igpu", "hip"),            # Radeon 780M (gfx1103) & Strix Point 890M/880M (gfx1150)
     "sycl": ("sycl", None, "sycl"),                 # Intel Arc; only when the release has a Linux SYCL package
@@ -46,12 +47,24 @@ def log(message: str) -> None:
     print(message, file=sys.stderr, flush=True)
 
 
+def _pkg_rank(pkg: feedmod.EnginePackage, *, prefer_variant: str | None = None) -> tuple:
+    """Deterministic ranking key when multiple feed packages share a version (e.g. SYCL portable
+    JIT `variant=""` vs Battlemage AOT `variant="bmg"`): highest version wins first, then an exact
+    match to `prefer_variant` (defaulting to portable `""` when `prefer_variant` is None so universal
+    `:latest-sycl` images never silently pick Battlemage-only AOT over portable JIT depending on feed
+    ordering), then deterministic `(variant, build_id, url)`."""
+    ver = feedmod.version_key(pkg.version)
+    v = pkg.variant or ""
+    want = "" if prefer_variant is None else prefer_variant
+    return (ver, 1 if v == want else 0, 1 if v == "" else 0, v, pkg.build_id or "", pkg.url or "")
+
+
 def pick(feed: feedmod.Feed, flavor: str) -> feedmod.EnginePackage | None:
     backend, variant, _ = FLAVORS[flavor]
     found = [p for p in feed.engine if p.platform == PLATFORM and p.backend == backend and (variant is None or p.variant == variant)]
     if not found:
         return None
-    return max(found, key=lambda p: feedmod.version_key(p.version))
+    return max(found, key=lambda p: _pkg_rank(p, prefer_variant=variant))
 
 
 def pick_shape(feed: feedmod.Feed, shape: str, flavor: str, main_pkg: feedmod.EnginePackage | None = None) -> feedmod.EnginePackage | None:
@@ -62,14 +75,15 @@ def pick_shape(feed: feedmod.Feed, shape: str, flavor: str, main_pkg: feedmod.En
     if variant is not None:
         exact = [p for p in pool if p.variant == variant]
         if exact:
-            return max(exact, key=lambda p: feedmod.version_key(p.version))
+            return max(exact, key=lambda p: _pkg_rank(p, prefer_variant=variant))
         if main_pkg is not None and main_pkg.archs:
             want = set(main_pkg.archs)
             overlap = [p for p in pool if set(p.archs) & want]
             if overlap:
-                return max(overlap, key=lambda p: feedmod.version_key(p.version))
+                return max(overlap, key=lambda p: _pkg_rank(p, prefer_variant=variant))
         return None
-    return max(pool, key=lambda p: feedmod.version_key(p.version))
+    pref = (main_pkg.variant or "") if main_pkg is not None else ""
+    return max(pool, key=lambda p: _pkg_rank(p, prefer_variant=pref))
 
 
 def fetch_one(feed: feedmod.Feed, pkg: feedmod.EnginePackage, out: Path, trusted: dict, *, subdir: str = "") -> Path:
@@ -161,6 +175,7 @@ def main() -> int:
         q4_pkg = pick_shape(feed, "q4_lite", flavor, pkg)          # Qwen4-35B-A3B (strata-q4-lite: strata-q4-lite + strata + strata-vision), 0.2.26
         nc_pkg = pick_shape(feed, "nemochonk", flavor, pkg)        # NemoChonk-Nano-95B-A7B (strata-nemochonk), 0.2.36
         gl_pkg = pick_shape(feed, "glimmer", flavor, pkg)          # Muse-Glimmer 1.5 30B (strata-glimmer), 0.2.38
+        ds_pkg = pick_shape(feed, "dsv41", flavor, pkg)            # DeepSeek-V4.1-Flash-1214 (strata-dsv41), 0.2.39
         log(f"{flavor}: {pkg.label} ({pkg.url})")
         if hy4_pkg is not None:
             log(f"{flavor} [hy4]: {hy4_pkg.label} ({hy4_pkg.url})")
@@ -174,6 +189,8 @@ def main() -> int:
             log(f"{flavor} [nemochonk]: {nc_pkg.label} ({nc_pkg.url})")
         if gl_pkg is not None:
             log(f"{flavor} [glimmer]: {gl_pkg.label} ({gl_pkg.url})")
+        if ds_pkg is not None:
+            log(f"{flavor} [dsv41]: {ds_pkg.label} ({ds_pkg.url})")
         if a.list:
             print(f"{flavor}\t{FLAVORS[flavor][2]}\t{pkg.url}\t{pkg.size}\t{pkg.sha256}")
             continue
@@ -185,8 +202,9 @@ def main() -> int:
         q4_folder = fetch_one(feed, q4_pkg, a.out, trusted, subdir="shapes/q4_lite") if q4_pkg is not None else ""
         nc_folder = fetch_one(feed, nc_pkg, a.out, trusted, subdir="shapes/nemochonk") if nc_pkg is not None else ""
         gl_folder = fetch_one(feed, gl_pkg, a.out, trusted, subdir="shapes/glimmer") if gl_pkg is not None else ""
+        ds_folder = fetch_one(feed, ds_pkg, a.out, trusted, subdir="shapes/dsv41") if ds_pkg is not None else ""
         cols = [flavor, FLAVORS[flavor][2], str(folder)]
-        shape_cols = [hy4_folder, ink_folder, ling_folder, q4_folder, nc_folder, gl_folder]          # hy4, inkling2, ling32, q4_lite, nemochonk, glimmer: a line stops after the last one it has
+        shape_cols = [hy4_folder, ink_folder, ling_folder, q4_folder, nc_folder, gl_folder, ds_folder]          # hy4, inkling2, ling32, q4_lite, nemochonk, glimmer, dsv41: a line stops after the last one it has
         last = max((i for i, f in enumerate(shape_cols) if f), default=-1)
         cols.extend(str(f) for f in shape_cols[:last + 1])
         print("\t".join(cols), flush=True)
