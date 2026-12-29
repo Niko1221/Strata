@@ -456,7 +456,9 @@ public:
         BuiltExecutionPlan built{};
         built.verification = verification;
         built.runtime_policy = std::move(policy);
-        built.effective_window_rows = verification.rows;
+        // The decode adapter must honor a narrower route. Speculative
+        // verification keeps its own token-row budget in verification.rows.
+        built.effective_window_rows = capabilities_ ? execution.decode_rows : verification.rows;
         built.execution = execution;
         built.allocatable_bytes = allocatable;
         built.backend = config_.backend_caps.backend;
