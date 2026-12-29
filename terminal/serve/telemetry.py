@@ -682,40 +682,118 @@ def _dm_link_map():
     return _DM_LINK if _DM_LINK is not None else {}
 
 
+def _dm_link_native() -> dict:
+    """Native Win32 cfgmgr32.dll query for present Display adapters' PCIe link properties and upstream switch topology (#12270).
+    Returns {DEV_HEX_UPPER: (cur_speed, cur_width, max_speed, max_width, sw)} with zero PowerShell spawns."""
+    if os.name != "nt":
+        return {}
+
+    class _Guid(ctypes.Structure):
+        _fields_ = [("Data1", ctypes.c_ulong), ("Data2", ctypes.c_ushort), ("Data3", ctypes.c_ushort), ("Data4", ctypes.c_ubyte * 8)]
+
+    class _DevPropKey(ctypes.Structure):
+        _fields_ = [("fmtid", _Guid), ("pid", ctypes.c_ulong)]
+
+    def _key(d1, d2, d3, d4, pid):
+        k = _DevPropKey()
+        k.fmtid.Data1, k.fmtid.Data2, k.fmtid.Data3 = d1, d2, d3
+        for idx, b in enumerate(d4):
+            k.fmtid.Data4[idx] = b
+        k.pid = pid
+        return k
+
+    pci = (0x3AB22E31, 0x8264, 0x4B4E, (0x9A, 0xF5, 0xA8, 0xD2, 0xD8, 0xE3, 0x3E, 0x62))
+    k_parent = _key(0x4340A6C5, 0x93FA, 0x4706, (0x97, 0x2C, 0x7B, 0x64, 0x80, 0x08, 0xA5, 0xA7), 8)  # DEVPKEY_Device_Parent
+    k_type = _key(*pci, 1)    # DEVPKEY_PciDevice_DeviceType
+    k_cspd = _key(*pci, 9)    # DEVPKEY_PciDevice_CurrentLinkSpeed
+    k_cwid = _key(*pci, 10)   # DEVPKEY_PciDevice_CurrentLinkWidth
+    k_mspd = _key(*pci, 11)   # DEVPKEY_PciDevice_MaxLinkSpeed
+    k_mwid = _key(*pci, 12)   # DEVPKEY_PciDevice_MaxLinkWidth
+
+    cm = ctypes.WinDLL("cfgmgr32")
+    cm.CM_Get_Device_ID_List_SizeW.argtypes = [ctypes.POINTER(ctypes.c_ulong), ctypes.c_wchar_p, ctypes.c_ulong]
+    cm.CM_Get_Device_ID_List_SizeW.restype = ctypes.c_ulong
+    cm.CM_Get_Device_ID_ListW.argtypes = [ctypes.c_wchar_p, ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong]
+    cm.CM_Get_Device_ID_ListW.restype = ctypes.c_ulong
+    cm.CM_Locate_DevNodeW.argtypes = [ctypes.POINTER(ctypes.c_ulong), ctypes.c_wchar_p, ctypes.c_ulong]
+    cm.CM_Locate_DevNodeW.restype = ctypes.c_ulong
+    cm.CM_Get_DevNode_PropertyW.argtypes = [
+        ctypes.c_ulong, ctypes.POINTER(_DevPropKey), ctypes.POINTER(ctypes.c_ulong),
+        ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong), ctypes.c_ulong,
+    ]
+    cm.CM_Get_DevNode_PropertyW.restype = ctypes.c_ulong
+
+    cls_guid = "{4d36e968-e325-11ce-bfc1-08002be10318}"
+    flags = 0x200 | 0x100  # CM_GETIDLIST_FILTER_CLASS | CM_GETIDLIST_FILTER_PRESENT
+    raw = ""
+    for _ in range(2):
+        sz = ctypes.c_ulong(0)
+        if cm.CM_Get_Device_ID_List_SizeW(ctypes.byref(sz), cls_guid, flags) != 0 or sz.value == 0:
+            return {}
+        buf = ctypes.create_unicode_buffer(sz.value)
+        rc = cm.CM_Get_Device_ID_ListW(cls_guid, buf, sz.value, flags)
+        if rc == 0:
+            raw = ctypes.wstring_at(buf, sz.value)
+            break
+        if rc != 0x1A:
+            return {}
+
+    def _get_u32(dn, key):
+        pt, bsz, val = ctypes.c_ulong(0), ctypes.c_ulong(4), ctypes.c_uint32(0)
+        if cm.CM_Get_DevNode_PropertyW(dn, ctypes.byref(key), ctypes.byref(pt), ctypes.byref(val), ctypes.byref(bsz), 0) == 0 and pt.value == 7:
+            return int(val.value)
+        return None
+
+    def _get_str(dn, key):
+        pt, bsz = ctypes.c_ulong(0), ctypes.c_ulong(0)
+        cm.CM_Get_DevNode_PropertyW(dn, ctypes.byref(key), ctypes.byref(pt), None, ctypes.byref(bsz), 0)
+        if bsz.value <= 2:
+            return None
+        b = ctypes.create_string_buffer(bsz.value)
+        if cm.CM_Get_DevNode_PropertyW(dn, ctypes.byref(key), ctypes.byref(pt), b, ctypes.byref(bsz), 0) == 0:
+            return b.raw.decode("utf-16-le", errors="ignore").rstrip("\0")
+        return None
+
+    out = {}
+    for iid in (entry for entry in raw.split("\0") if entry):
+        match = re.search(r"DEV_([0-9A-Fa-f]{4})", iid)
+        if not match:
+            continue
+        dn = ctypes.c_ulong(0)
+        if cm.CM_Locate_DevNodeW(ctypes.byref(dn), iid, 0) != 0:
+            continue
+        vals = [_get_u32(dn, k) for k in (k_cspd, k_cwid, k_mspd, k_mwid)]
+        if any(v is None for v in vals):
+            continue
+        # DEVPKEY_PciDevice_DeviceType 10 = downstream, 9 = upstream switch port: GPU behind a switch on its own board
+        sw = 0
+        parent = _get_str(dn, k_parent)
+        if parent:
+            pdn = ctypes.c_ulong(0)
+            if cm.CM_Locate_DevNodeW(ctypes.byref(pdn), parent, 0) == 0:
+                tp = _get_u32(pdn, k_type)
+                grand = _get_str(pdn, k_parent)
+                tg = None
+                if grand:
+                    gdn = ctypes.c_ulong(0)
+                    if cm.CM_Locate_DevNodeW(ctypes.byref(gdn), grand, 0) == 0:
+                        tg = _get_u32(gdn, k_type)
+                if tp == 10 and tg == 9:
+                    sw = 1
+        out[match.group(1).upper()] = (vals[0], vals[1], vals[2], vals[3], sw)
+    return out
+
+
 def _dm_link_query():
-    """The Device Manager query behind _dm_link_map, in its own thread, with no console window (CREATE_NO_WINDOW)."""
+    """The Device Manager query behind _dm_link_map, via native cfgmgr32.dll ctypes (zero PowerShell)."""
     global _DM_LINK, _DM_LINK_RETRY, _DM_LINK_STARTED
-    ps = ("Get-PnpDevice -Class Display -ErrorAction SilentlyContinue | Where-Object { $_.Status -ne 'Not Connected' } | "
-          "ForEach-Object { $id = $_.InstanceId; if ($id -match 'DEV_([0-9A-Fa-f]{4})') { $dev = $matches[1] } else { return }; "
-          "$v = foreach ($k in 'CurrentLinkSpeed','CurrentLinkWidth','MaxLinkSpeed','MaxLinkWidth') { "
-          "(Get-PnpDeviceProperty -InstanceId $id -KeyName ('DEVPKEY_PciDevice_' + $k) -ErrorAction SilentlyContinue).Data }; "
-          # DEVPKEY_PciDevice_DeviceType 10 = downstream, 9 = upstream switch port: the GPU behind a switch on its own board
-          "$p = (Get-PnpDeviceProperty -InstanceId $id -KeyName DEVPKEY_Device_Parent -ErrorAction SilentlyContinue).Data; "
-          "$sw = 0; if ($p) { $g = (Get-PnpDeviceProperty -InstanceId $p -KeyName DEVPKEY_Device_Parent -ErrorAction SilentlyContinue).Data; "
-          "$tp = (Get-PnpDeviceProperty -InstanceId $p -KeyName DEVPKEY_PciDevice_DeviceType -ErrorAction SilentlyContinue).Data; "
-          "$tg = if ($g) { (Get-PnpDeviceProperty -InstanceId $g -KeyName DEVPKEY_PciDevice_DeviceType -ErrorAction SilentlyContinue).Data }; "
-          "if ($tp -eq 10 -and $tg -eq 9) { $sw = 1 } }; "
-          "Write-Output ('DEV_' + $dev + ' ' + ($v -join ' ') + ' ' + $sw) }")
     try:
-        done = subprocess.run(["powershell", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", ps], capture_output=True,
-                              text=True, timeout=20, stdin=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    except (OSError, subprocess.SubprocessError):
+        m = _dm_link_native()
+    except (OSError, AttributeError, ValueError):
         _DM_LINK_RETRY = time.monotonic() + 60
         _DM_LINK_STARTED = False
         return
-    m = {}
-    for line in (done.stdout or "").splitlines():
-        parts = line.split()
-        if len(parts) in (5, 6) and parts[0].startswith("DEV_"):
-            try:
-                m[parts[0][4:].upper()] = tuple(int(x) for x in parts[1:])
-            except ValueError:
-                continue
-    if not m and done.returncode != 0:
-        _DM_LINK_RETRY = time.monotonic() + 60
-        _DM_LINK_STARTED = False
-        return
-    _DM_LINK = m
+    _DM_LINK = {str(k).upper(): tuple(int(x) for x in v) for k, v in (m or {}).items()}
 
 
 def metal_working_set():

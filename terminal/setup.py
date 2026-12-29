@@ -2049,9 +2049,7 @@ def cpu_info():
     if WIN:
         pf = ctypes.windll.kernel32.IsProcessorFeaturePresent
         avx2 = bool(pf(40)) or _cpuid_avx2()      # PF_AVX2_INSTRUCTIONS_AVAILABLE, else the CPU itself (#159)
-        n = _win_cpu_name_registry()          # #7183: the registry (0 ms), not a PowerShell start (about 1 to 2 s)
-        if not n:
-            n = (out(["powershell", "-NoProfile", "-Command", "(Get-CimInstance Win32_Processor).Name"]) or "").strip()
+        n = _win_cpu_name_registry()          # #7183 / #12270: native winreg (0 ms, zero PowerShell)
         name = n or name
         avx512 = bool(pf(41)) and _cpuid_avx512_full()
     else:
@@ -6401,24 +6399,166 @@ class win_video_scope:
         return False
 
 
+def _win_video_rows_native() -> list[dict]:
+    """Native Win32 display adapter enumeration (cfgmgr32.dll + winreg + user32.dll EnumDisplayDevicesW/EnumDisplaySettingsW).
+    Returns [{"name", "pnp", "ram", "driver", "res"}, ...] with zero PowerShell spawns (#12270)."""
+    if not WIN:
+        return []
+    try:
+        import winreg
+        from ctypes import wintypes
+
+        class _DisplayDeviceW(ctypes.Structure):
+            _fields_ = [
+                ("cb", wintypes.DWORD),
+                ("DeviceName", wintypes.WCHAR * 32),
+                ("DeviceString", wintypes.WCHAR * 128),
+                ("StateFlags", wintypes.DWORD),
+                ("DeviceID", wintypes.WCHAR * 128),
+                ("DeviceKey", wintypes.WCHAR * 128),
+            ]
+
+        class _DevModeW(ctypes.Structure):
+            _fields_ = [
+                ("dmDeviceName", wintypes.WCHAR * 32),
+                ("dmSpecVersion", wintypes.WORD),
+                ("dmDriverVersion", wintypes.WORD),
+                ("dmSize", wintypes.WORD),
+                ("dmDriverExtra", wintypes.WORD),
+                ("dmFields", wintypes.DWORD),
+                ("_pos_x", ctypes.c_long), ("_pos_y", ctypes.c_long),
+                ("_orient", wintypes.DWORD), ("_fixed", wintypes.DWORD),
+                ("dmColor", ctypes.c_short), ("dmDuplex", ctypes.c_short),
+                ("dmYResolution", ctypes.c_short), ("dmTTOption", ctypes.c_short),
+                ("dmCollate", ctypes.c_short),
+                ("dmFormName", wintypes.WCHAR * 32),
+                ("dmLogPixels", wintypes.WORD),
+                ("dmBitsPerPel", wintypes.DWORD),
+                ("dmPelsWidth", wintypes.DWORD),
+                ("dmPelsHeight", wintypes.DWORD),
+                ("dmDisplayFlags", wintypes.DWORD),
+                ("dmDisplayFrequency", wintypes.DWORD),
+                ("dmICMMethod", wintypes.DWORD), ("dmICMIntent", wintypes.DWORD),
+                ("dmMediaType", wintypes.DWORD), ("dmDitherType", wintypes.DWORD),
+                ("dmReserved1", wintypes.DWORD), ("dmReserved2", wintypes.DWORD),
+                ("dmPanningWidth", wintypes.DWORD), ("dmPanningHeight", wintypes.DWORD),
+            ]
+
+        active_res_by_id: dict[str, int] = {}
+        active_res_by_name: dict[str, int] = {}
+        try:
+            u32 = ctypes.WinDLL("user32")
+            u32.EnumDisplayDevicesW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(_DisplayDeviceW), wintypes.DWORD]
+            u32.EnumDisplayDevicesW.restype = wintypes.BOOL
+            u32.EnumDisplaySettingsW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(_DevModeW)]
+            u32.EnumDisplaySettingsW.restype = wintypes.BOOL
+            i = 0
+            while True:
+                dd = _DisplayDeviceW()
+                dd.cb = ctypes.sizeof(dd)
+                if not u32.EnumDisplayDevicesW(None, i, ctypes.byref(dd), 0):
+                    break
+                i += 1
+                if dd.StateFlags & 0x1:  # DISPLAY_DEVICE_ACTIVE
+                    dm = _DevModeW()
+                    dm.dmSize = ctypes.sizeof(dm)
+                    width = int(dm.dmPelsWidth) if u32.EnumDisplaySettingsW(dd.DeviceName, 0xFFFFFFFF, ctypes.byref(dm)) else 0
+                    if width > 0:
+                        did = (dd.DeviceID or "").strip().upper()
+                        if did:
+                            active_res_by_id[did] = max(active_res_by_id.get(did, 0), width)
+                        dname = (dd.DeviceString or "").strip().lower()
+                        if dname:
+                            active_res_by_name[dname] = max(active_res_by_name.get(dname, 0), width)
+        except (OSError, AttributeError, ValueError):
+            pass
+
+        cm = ctypes.WinDLL("cfgmgr32")
+        cm.CM_Get_Device_ID_List_SizeW.argtypes = [ctypes.POINTER(ctypes.c_ulong), ctypes.c_wchar_p, ctypes.c_ulong]
+        cm.CM_Get_Device_ID_List_SizeW.restype = ctypes.c_ulong
+        cm.CM_Get_Device_ID_ListW.argtypes = [ctypes.c_wchar_p, ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong]
+        cm.CM_Get_Device_ID_ListW.restype = ctypes.c_ulong
+        cls_guid = "{4d36e968-e325-11ce-bfc1-08002be10318}"
+        flags = 0x200 | 0x100  # CM_GETIDLIST_FILTER_CLASS | CM_GETIDLIST_FILTER_PRESENT
+        raw = ""
+        for _ in range(2):
+            sz = ctypes.c_ulong(0)
+            if cm.CM_Get_Device_ID_List_SizeW(ctypes.byref(sz), cls_guid, flags) != 0 or sz.value == 0:
+                return []
+            buf = ctypes.create_unicode_buffer(sz.value)
+            rc = cm.CM_Get_Device_ID_ListW(cls_guid, buf, sz.value, flags)
+            if rc == 0:
+                raw = ctypes.wstring_at(buf, sz.value)
+                break
+            if rc != 0x1A:  # CR_BUFFER_SMALL
+                return []
+
+        rows: list[dict] = []
+        for iid in (entry for entry in raw.split("\0") if entry):
+            name, driver, ram, drv_key = "", "", 0, ""
+            try:
+                with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Enum\\" + iid) as ek:
+                    try:
+                        drv_key = str(winreg.QueryValueEx(ek, "Driver")[0] or "")
+                    except OSError:
+                        pass
+                    for vn in ("FriendlyName", "DeviceDesc"):
+                        try:
+                            val = str(winreg.QueryValueEx(ek, vn)[0] or "").strip()
+                            if val:
+                                name = val.rsplit(";", 1)[-1].strip()
+                                break
+                        except OSError:
+                            pass
+            except OSError:
+                pass
+            if drv_key:
+                try:
+                    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Class\\" + drv_key) as ck:
+                        try:
+                            desc = str(winreg.QueryValueEx(ck, "DriverDesc")[0] or "").strip()
+                            if desc:
+                                name = desc
+                        except OSError:
+                            pass
+                        try:
+                            driver = str(winreg.QueryValueEx(ck, "DriverVersion")[0] or "").strip()
+                        except OSError:
+                            pass
+                        for vn in ("HardwareInformation.qwMemorySize", "HardwareInformation.MemorySize"):
+                            try:
+                                val = winreg.QueryValueEx(ck, vn)[0]
+                                if isinstance(val, int) and val > 0:
+                                    ram = val
+                                    break
+                                if isinstance(val, (bytes, bytearray)) and len(val) in (4, 8):
+                                    parsed = int.from_bytes(val, "little")
+                                    if parsed > 0:
+                                        ram = parsed
+                                        break
+                            except OSError:
+                                pass
+                except OSError:
+                    pass
+            if not (name or iid):
+                continue
+            iu = iid.upper()
+            res = max((w for k, w in active_res_by_id.items() if k and (iu.startswith(k) or k.startswith(iu))), default=0)
+            if res == 0 and name:
+                res = active_res_by_name.get(name.lower(), 0)
+            rows.append({"name": name, "pnp": iid, "ram": ram, "driver": driver, "res": res})
+        return rows
+    except (ImportError, OSError, AttributeError, ValueError):
+        return []
+
+
 def win_video_rows() -> list[dict]:
-    """Every Windows display adapter, one dict each: name, pnp (PNPDeviceID), ram (AdapterRAM bytes, 0 = unknown), driver (DriverVersion) and
-    res (CurrentHorizontalResolution, 0 = no monitor on it).  One PowerShell start; inside a win_video_scope the answer is read once."""
+    """Every Windows display adapter, one dict each: name, pnp (PNPDeviceID), ram (VRAM bytes, 0 = unknown), driver (DriverVersion) and
+    res (CurrentHorizontalResolution, 0 = no monitor on it). Uses native Win32 APIs (zero PowerShell); inside a win_video_scope the answer is read once."""
     scope = getattr(_VIDEO_SCOPE, "rows", None)
     if scope is not None and "rows" in scope:
         return [dict(r) for r in scope["rows"]]
-    ps = ("[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "      # the pipe is read as UTF-8 (#4675)
-          "Get-CimInstance Win32_VideoController | ForEach-Object { $_.Name + '|' + $_.PNPDeviceID + '|' + "
-          "$_.AdapterRAM + '|' + $_.DriverVersion + '|' + $_.CurrentHorizontalResolution }")
-    text = out(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps])
-    rows = []
-    for line in (text or "").splitlines():
-        parts = [p.strip() for p in line.strip().split("|")]
-        if len(parts) < 2 or not (parts[0] or parts[1]):
-            continue
-        num = lambda k: int(parts[k]) if len(parts) > k and parts[k].isdigit() else 0           # noqa: E731
-        rows.append({"name": parts[0], "pnp": parts[1], "ram": num(2),
-                     "driver": parts[3] if len(parts) > 3 else "", "res": num(4)})
+    rows = _win_video_rows_native()
     if scope is not None:
         scope["rows"] = rows
     return [dict(r) for r in rows]

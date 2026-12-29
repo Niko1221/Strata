@@ -3295,16 +3295,13 @@ def _hardware_video_rows():
 def windows_desktop_adapters() -> list:
     """The PNPDeviceIDs of the Windows display adapters that have a desktop resolution (a monitor is attached to them)."""
     rows = _hardware_video_rows()
-    if rows is not None:
-        return [r["pnp"] for r in rows if r.get("pnp") and int(r.get("res") or 0) > 0]
-    out = []
-    for line in run_quiet(["powershell", "-NoProfile", "-NonInteractive", "-Command",
-                           "Get-CimInstance Win32_VideoController | ForEach-Object { $_.PNPDeviceID + '|' + $_.CurrentHorizontalResolution }"]
-                          ).splitlines():
-        pnp, _, res = line.strip().rpartition("|")
-        if pnp and res.strip().isdigit() and int(res) > 0:
-            out.append(pnp)
-    return out
+    if rows is None:
+        try:
+            import setup as _setup
+            rows = _setup.win_video_rows()
+        except Exception:
+            rows = []
+    return [r["pnp"] for r in rows if r.get("pnp") and int(r.get("res") or 0) > 0]
 
 
 def linux_drm_display_map(sysfs: str = "/sys") -> dict:
@@ -3460,16 +3457,13 @@ def mark_display(gpus: list, nvidia_active: dict, desktop_pnp: list, linux_drm: 
 
 def windows_video_controllers() -> list:
     rows = _hardware_video_rows()
-    if rows is not None:
-        return [{"name": r.get("name"), "driver": r.get("driver")} for r in rows if r.get("name")]
-    s = run_quiet(["powershell", "-NoProfile", "-NonInteractive", "-Command",
-                   "Get-CimInstance Win32_VideoController | Select-Object Name,DriverVersion | ConvertTo-Json -Compress"])
-    try:
-        d = json.loads(s) if s.strip() else []
-    except ValueError:
-        return []
-    d = [d] if isinstance(d, dict) else d
-    return [{"name": x.get("Name"), "driver": x.get("DriverVersion")} for x in d if isinstance(x, dict)]
+    if rows is None:
+        try:
+            import setup as _setup
+            rows = _setup.win_video_rows()
+        except Exception:
+            rows = []
+    return [{"name": r.get("name"), "driver": r.get("driver")} for r in rows if r.get("name")]
 
 
 KFD_SUPPORTED = ("gfx1100", "gfx1101", "gfx1102", "gfx1200", "gfx1201", "gfx1030", "gfx1031", "gfx1032", "gfx1151")   # gfx1032: the RX 6600 / 6650 XT, in the RX 6000 engine package since 0.2.16 (#5261)
