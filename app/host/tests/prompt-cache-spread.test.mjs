@@ -126,8 +126,8 @@ test('#6469 desktop packaged mode enables --prompt-cache-spread by default for F
 });
 
 test('#6469 Settings screen and host API expose Spread prompt cache checkpoints', () => {
-  assert.match(read('server/index.mjs'), /path==='\/api\/native\/prompt-cache-spread'&&method==='GET'/);
-  assert.match(read('server/index.mjs'), /path==='\/api\/native\/prompt-cache-spread'&&method==='POST'/);
+  assert.match(read('server/index.mjs'), /path==='\/api\/native\/prompt-cache-spread'&&method==='GET'\)/);
+  assert.match(read('server/index.mjs'), /path==='\/api\/native\/prompt-cache-spread'&&method==='POST'\)/);
   assert.match(read('src/screens/Settings.tsx'), /label: 'Spread prompt cache checkpoints'[\s\S]*?<PromptCacheSpreadSetting \/>/);
   assert.match(read('src/components/PromptCacheSpreadSetting.tsx'), /\/api\/native\/prompt-cache-spread/);
 });

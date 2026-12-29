@@ -21,7 +21,7 @@ const bundle = async entry => {
   const tmp = mkdtempSync(join(tmpdir(), 'strata-nemochonk-res-'));
   try { writeFileSync(join(tmp, 'mod.mjs'), out.outputFiles[0].text); return await import(pathToFileURL(join(tmp, 'mod.mjs')).href); } finally { rmSync(tmp, { recursive: true, force: true }); }
 };
-const src = path => readFileSync(join(root, path), 'utf8');
+const src = path => readFileSync(join(root, path), 'utf8').replaceAll('\r\n', '\n');
 const python = readFileSync(join(root, '..', '..', 'terminal', 'strata_control', 'nemochonk_family.py'), 'utf8');
 const cfg = (extra = {}) => ({ exe: 'component:strata-nemochonk', arch: 'nemochonk', args: ['--model', '/m/NemoChonk-Nano-95B-A7B-Ultra.strata', '--ctx', '131072'], ...extra });
 

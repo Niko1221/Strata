@@ -32,7 +32,9 @@ test('a finished answer with exactly one whole HTML page goes to the sidebar by 
 test('the code block has an icon preview button left of Copy, with an open state, and no text button', async () => {
   const md = await read('src/components/Markdown.tsx'), btn = await read('src/components/CodePreviewBtn.tsx');
   assert.ok(!/<Btn[^>]*>\{tr\("Open preview"\)/.test(md), 'no text button');
-  assert.ok(md.indexOf('<CodePreviewBtn') < md.indexOf('<CopyBtn'), 'preview first, copy after it');
+  assert.match(md, /const copy = <CopyBtn text=\{code\}/, 'copy preserves the unwrapped source');
+  const actions = md.match(/<span className="st-code__actions">([\s\S]*?)<\/span>/)?.[1];
+  assert.match(actions, /<CodePreviewBtn[\s\S]*?\{copy\}/, 'preview precedes copy in the visible toolbar');
   assert.match(btn, /aria-pressed=\{open\}/);
   assert.match(btn, /tr\(open \? 'Close preview' : 'Open preview'\)/);
   assert.match(liquid, /\.st-code \.st-btn--icon\[data-open\]/);

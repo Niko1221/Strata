@@ -96,7 +96,162 @@ class Base(unittest.TestCase):
             t.join(timeout=10)
 
 
+class Locate(Base):
+    def setUp(self):
+        import hashlib
+        super().setUp()
+        self.source = self.root / "自分の model.gguf"
+        self.source.write_bytes(b"right")
+        self.filespec = [{**f, "role": "shard" + str(i + 1), "sha256": hashlib.sha256(b"right").hexdigest()}
+                         for i, f in enumerate(self.files(5, 5))]
+        self.item = svc.add("missing", self.filespec)
+        self.ident = self.item["id"]
+        svc.pause(self.ident)
+        self.dest_file = Path(self.filespec[1]["to"])
+        self.key = svc.list_items()["items"][0]["files"][1]["locate_key"]
+
+    def locate(self, confirm=None):
+        return svc.locate(self.ident, 1, self.source, self.key, confirm)
+
+    def test_cli_reviews_and_attaches_only_the_requested_file(self):
+        import io
+        from contextlib import redirect_stdout
+        from strata_cli import cli
+        def locate(*extra):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                result = cli.main(["downloads", "locate", self.ident, "1", str(self.source), "--key", self.key, *extra, "--output", "json"])
+            self.assertEqual(result, 0)
+            return json.loads(buf.getvalue())
+        review = locate()["review"]
+        self.assertFalse(self.dest_file.exists())
+        result = locate("--confirm", review["key"])
+        self.assertEqual([f["state"] for f in result["item"]["files"]], ["queued", "done"])
+
+    def test_review_copy_resume_and_original_ownership(self):
+        review = self.locate()
+        self.assertEqual((review["role"], review["copy_bytes"]), ("shard2", 5))
+        self.assertEqual(Path(review["destination"]), self.dest_file.resolve())
+        self.assertFalse(self.dest_file.exists())
+        item = self.locate(review["key"])
+        self.assertEqual((item["state"], item["percent"]), ("paused", 50))
+        self.assertEqual(self.dest_file.read_bytes(), b"right")
+        self.assertTrue(provenance.is_user(self.source.resolve()))
+        self.assertTrue(provenance.is_downloaded(self.dest_file))
+        self.source.write_bytes(b"other")
+        self.assertEqual(self.dest_file.read_bytes(), b"right")
+        svc.resume(self.ident)
+        def remaining(item, spec):
+            self.assertEqual([f["role"] for f in json.loads(spec.read_text())["files"]], ["shard1"])
+            return self.child(item, spec)
+        with mock.patch.dict(os.environ, {"FAKE_NAP": "0.001"}):
+            self.assertEqual(svc.run_item(self.ident, child=remaining), "done")
+        self.assertEqual(self.source.read_bytes(), b"other")
+
+    def test_wrong_role_unknown_digest_stale_review_and_wrong_content(self):
+        with self.assertRaises(ValueError):
+            svc.locate(self.ident, 0, self.source, self.key)
+        review = self.locate()
+        self.source.write_bytes(b"wrong")
+        with self.assertRaisesRegex(ValueError, "changed"):
+            self.locate(review["key"])
+        with self.assertRaisesRegex(ValueError, "checksum"):
+            self.locate(self.locate()["key"])
+        self.assertEqual(list(self.dest.iterdir()), [])
+        self.assertNotIn("locating", svc._load()["items"][0])
+        svc._mutate(self.ident, lambda i: i["files"][1].update(sha256=None))
+        self.assertNotIn("locate_key", svc.list_items()["items"][0]["files"][1])
+        with self.assertRaises(ValueError):
+            self.locate()
+
+    def test_no_overwrite_and_no_claiming_an_existing_original_on_resume(self):
+        key = self.locate()["key"]
+        self.dest_file.write_bytes(b"right")
+        with self.assertRaisesRegex(ValueError, "already"):
+            self.locate(key)
+        self.source = self.dest_file
+        review = self.locate()
+        self.assertEqual(review["copy_bytes"], 0)
+        self.locate(review["key"])
+        self.dest_file.write_bytes(b"do not replace")
+        svc.resume(self.ident)
+        self.assertEqual(svc.run_item(self.ident, child=mock.Mock(side_effect=AssertionError("unexpected worker"))), "failed")
+        self.assertEqual(self.dest_file.read_bytes(), b"do not replace")
+        self.assertFalse(provenance.is_downloaded(self.dest_file))
+
+    def test_failed_job_claim_blocks_resume_clear_cancel_and_other_writers_until_verified(self):
+        svc._mutate(self.ident, lambda i: i.update(state="failed"))
+        review = self.locate()
+        original = svc.shutil.disk_usage
+        def verify_claim(path):
+            self.assertTrue(svc.list_items()["items"][0]["locating"])
+            self.assertEqual(svc.clear(), 0)
+            for operation in (svc.resume, svc.cancel):
+                with self.assertRaisesRegex(ValueError, "verification"):
+                    operation(self.ident)
+            with self.assertRaisesRegex(ValueError, "already"):
+                svc.add("conflict", self.filespec)
+            return original(path)
+        with mock.patch.object(svc.shutil, "disk_usage", side_effect=verify_claim):
+            self.locate(review["key"])
+        self.assertEqual(svc.list_items()["items"][0]["state"], "paused")
+
+    def test_failed_job_cannot_claim_a_new_jobs_destination(self):
+        svc._mutate(self.ident, lambda i: i.update(state="failed"))
+        review = self.locate()
+        svc.add("new", self.filespec)
+        with self.assertRaisesRegex(ValueError, "already"):
+            self.locate(review["key"])
+        self.assertFalse(self.dest_file.exists())
+
+    def test_completing_both_files_needs_no_worker_and_publishing_never_replaces(self):
+        review = self.locate()
+        def intervene(source, dest):
+            Path(dest).write_bytes(b"keep")
+            raise FileExistsError()
+        with mock.patch.object(svc.os, "link", side_effect=intervene), self.assertRaisesRegex(ValueError, "publish"):
+            self.locate(review["key"])
+        self.assertEqual(self.dest_file.read_bytes(), b"keep")
+        self.dest_file.unlink()
+        self.locate(self.locate()["key"])
+        key = svc.list_items()["items"][0]["files"][0]["locate_key"]
+        first = svc.locate(self.ident, 0, self.source, key)
+        done = svc.locate(self.ident, 0, self.source, key, first["key"])
+        self.assertEqual((done["state"], done["percent"]), ("done", 100))
+
+
 class Flow(Base):
+    def test_resume_and_discard_cannot_claim_another_jobs_target(self):
+        target = self.dest / "model.gguf"
+        parts = Path(str(target) + ".part")
+        files = [{"name": target.name, "to": str(target), "bytes": 12}]
+        old = svc.add("old", files)["id"]
+        svc.cancel(old)
+        new = svc.add("new", files)["id"]
+        parts.write_bytes(b"partial")
+        with self.assertRaisesRegex(ValueError, "already"):
+            svc.resume(old)
+        with self.assertRaisesRegex(ValueError, "already"):
+            svc.cancel(old, discard=True)
+        self.assertEqual(parts.read_bytes(), b"partial")
+        svc.cancel(new)
+        self.assertEqual(svc.resume(old)["state"], "queued")
+
+    def test_source_switch_requires_quiescent_identical_verified_files(self):
+        from strata_control import qwen4_family as q4
+        name, size, sha = q4.gguf_files(q4.GGUF_BUILD)["shard1"]
+        files = [{"name": name, "to": str(self.dest / name), "bytes": size, "role": "shard1", "sha256": sha}]
+        item = svc.add("Qwen", files, family=q4.FAMILY, model=q4.GGUF_BUILD)
+        with self.assertRaisesRegex(ValueError, "Pause"):
+            svc.change_source(item["id"], "modelscope")
+        svc.pause(item["id"])
+        with self.assertRaises(ValueError):
+            svc.change_source(item["id"], "anything")
+        svc.change_source(item["id"], "modelscope")
+        self.assertEqual(svc.resume(item["id"])["source"], "modelscope")
+        item["files"][0]["sha256"] = "0"*64
+        self.assertEqual(svc.sources_for(item), [])
+
     def test_one_item_runs_to_done_with_progress_speed_verify_and_the_ledger(self):
         item = svc.add("Qwen4 UD-Q4_K_XL", self.files(3_000_000, 1_000_000), start=False)
         self.assertEqual(item["state"], "queued")
@@ -190,6 +345,33 @@ class Flow(Base):
         self.assertEqual([i["title"] for i in svc.list_items()["items"]], ["later"])
         self.assertTrue((self.dest / "part-1.gguf").is_file())              # a file is never touched by clear
 
+    def test_active_count_excludes_paused_and_includes_verifying(self):
+        """ALL-14 (#9464): paused downloads are NOT active; queued, running, and verifying downloads ARE active."""
+        a = svc.add("paused-one", self.files(100), start=False)
+        svc.pause(a["id"])
+        listed = svc.list_items()
+        self.assertEqual(listed["items"][0]["state"], "paused")
+        self.assertEqual(listed["active"], 0)
+        self.assertFalse(svc.is_active(listed["items"][0]))
+
+        # Verifying item with a live worker counts as active
+        svc._mutate(a["id"], lambda i: i.update(state="verifying", phase="verifying"))
+        with mock.patch.object(svc, "_worker_alive", return_value=True):
+            listed = svc.list_items()
+        self.assertEqual(listed["items"][0]["state"], "verifying")
+        self.assertEqual(listed["active"], 1)
+        self.assertTrue(svc.is_active(listed["items"][0]))
+
+        # Running (both downloading and verifying phases) and queued count as active; finished states do not
+        for st, expect_active in (("running", 1), ("queued", 1), ("verifying", 1),
+                                  ("paused", 0), ("done", 0), ("failed", 0), ("cancelled", 0)):
+            with self.subTest(state=st):
+                svc._mutate(a["id"], lambda i, s=st: i.update(state=s))
+                with mock.patch.object(svc, "_worker_alive", return_value=True):
+                    listed = svc.list_items()
+                self.assertEqual(listed["active"], expect_active)
+                self.assertEqual(svc.is_active(listed["items"][0]), bool(expect_active))
+
 
 class FromScan(Base):
     def test_the_items_files_are_what_the_scan_says_is_missing_and_where(self):
@@ -199,6 +381,9 @@ class FromScan(Base):
         item = svc.add_from_scan(scan, 0, start=False)
         self.assertEqual([f["name"] for f in item["files"]], ["mmproj-BF16.gguf"])
         self.assertEqual(item["files"][0]["to"], str(self.dest / "mmproj-BF16.gguf"))
+        with self.assertRaisesRegex(ValueError, "already in Downloads"):
+            svc.add_from_scan(scan, 0, include_optional=True, start=False)
+        svc.cancel(item["id"])
         both = svc.add_from_scan(scan, 0, include_optional=True, start=False)
         self.assertEqual(len(both["files"]), 2)
         with self.assertRaises(ValueError):
@@ -307,6 +492,26 @@ class Events(unittest.TestCase):
         self.assertEqual(item["files"][0]["state"], "done")
         svc._summarize({**item, "state": "running"})
         self.assertFalse(svc._apply_event(item, {"event": "progress", "label": "something else", "done_bytes": 1, "total_bytes": 2}))
+
+
+class ResumeRevalidation(Base):
+    def test_a_replacement_with_the_same_length_and_old_finish_mark_is_never_promoted(self):
+        from strata_control import download_files, model_scan
+        import hashlib
+        fake = mock.Mock()
+        file = self.dest / "weights.gguf"
+        file.write_bytes(b"GGUF-NEW")
+        Path(str(file)+".done").write_text("sha256 " + hashlib.sha256(b"GGUF-OLD").hexdigest())
+        spec = self.root / "job.json"
+        spec.write_text(json.dumps({"files":[{"name":file.name, "to":str(file), "bytes":8,
+                                "sha256":hashlib.sha256(b"GGUF-OLD").hexdigest(), "skip":True}]}))
+        fake._hash_file.side_effect = lambda path,size: hashlib.sha256(path.read_bytes()).hexdigest()
+        with mock.patch.object(model_scan, "_load_setup", return_value=fake):
+            self.assertEqual(download_files.main(str(spec)),1)
+            self.assertEqual(file.read_bytes(),b"GGUF-NEW")
+            fake.download.assert_not_called()
+            file.write_bytes(b"GGUF-OLD")
+            self.assertEqual(download_files.main(str(spec)),0)
 
 
 if __name__ == "__main__":

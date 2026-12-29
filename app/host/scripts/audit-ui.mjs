@@ -116,8 +116,6 @@ const ELEVATION_ALLOWED = new Set([
   '.select__pop',
   '.menu',
   '.telepop',
-  '.setup__panel',
-  '.setupmodal__surface',
   '.st-tablewrap',
   '.st-toast--toned',
   // The jump-to-latest pill sits above a scrolling transcript, so it genuinely
@@ -139,12 +137,12 @@ const ELEVATION_ALLOWED = new Set([
   '.artifact-card', // compact deliverable card in chat
 ]);
 
-/**
- * Controls, which Liquid Glass specifies as capsules. A control is something you
- * press or type into; a surface is something content sits on, and those stay on
- * the kit's 8/14/20/24 scale.
- */
-const CAPSULE_CONTROLS = ['.st-btn', '.st-input', '.st-tab', '.navitem', '.navsession', '.slashmenu__item', '.treerow'];
+// Controls are rounded rectangles. Only compact icon buttons and switches stay fully round.
+const CONTROL_RADII = {
+  control: ['.st-btn', '.st-input', '.st-tabs', '.select__trigger'],
+  item: ['.st-tab', '.navitem', '.navsession', '.slashmenu__item', '.treerow'],
+  pill: ['.st-btn--icon', '.st-toggle'],
+};
 
 /** Literal colours that are deliberate and documented. */
 const DOCUMENTED_LITERALS = ['#05261b', '#12c68e', '#0a7a55'];
@@ -296,19 +294,19 @@ for (const file of ['tokens.css', 'components.css']) {
   if (!existsSync(join(KIT_COPY, file))) fail('kit', 0, `${file} is missing from src/styles/kit (restore it from git)`);
 }
 
-// Which selectors have been given the capsule radius. Checked across the whole
-// cascade: a control is a capsule wherever the rule that says so lives.
-const capsuled = new Set();
-{
-  const rules = allAppCss.replace(/\/\*[\s\S]*?\*\//g, '');
-  for (const [, sel, body] of rules.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
-    if (!/border-radius:\s*var\(--st-r-pill\)/.test(body)) continue;
-    for (const part of sel.split(',')) capsuled.add(part.trim());
+// Check the last base declaration in load order, including grouped rules.
+const radii = new Map();
+for (const [, selectors, body] of allAppCss.replace(/\/\*[\s\S]*?\*\//g, '').matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+  for (const [, radius] of body.matchAll(/(?:^|;)\s*border-radius:\s*([^;}]+)/g)) {
+    for (const selector of selectors.split(',')) radii.set(selector.trim(), radius.trim());
   }
 }
-for (const c of CAPSULE_CONTROLS) {
-  if (!capsuled.has(c)) {
-    fail('app.css', 0, `${c} is a control but not a capsule — Liquid Glass specifies capsule-shaped controls`);
+for (const [kind, selectors] of Object.entries(CONTROL_RADII)) {
+  const expected = 'var(--st-r-' + kind + ')';
+  for (const selector of selectors) {
+    if (radii.get(selector) !== expected) {
+      fail('app.css', 0, `${selector} should use ${expected}, found ${radii.get(selector) ?? 'no base radius'}`);
+    }
   }
 }
 
@@ -402,7 +400,7 @@ for (const name of referenced) {
   for (const file of [...readdirSync(join(ROOT, 'src'), { recursive: true })].filter((f) => /\.tsx?$/.test(String(f)))) {
     const full = join(ROOT, 'src', String(file));
     if (!statSync(full).isFile()) continue;
-    for (const m of readFileSync(full, 'utf8').matchAll(/setProperty\(\s*['"`](--st-[a-z0-9-]+)/g)) declared.add(m[1]);
+    for (const m of readFileSync(full, 'utf8').matchAll(/(?:setProperty|\bstyle)\(\s*['"`](--st-[a-z0-9-]+)/g)) declared.add(m[1]);
   }
   const used = new Map();
   for (const m of all.matchAll(/var\((--st-[a-z0-9-]+)/g)) {
@@ -423,7 +421,7 @@ for (const u of used) {
 }
 const SCALE = ['--st-t-micro', '--st-t-control', '--st-t-local', '--st-t-surface', '--st-t-choreo'];
 notes.push(`motion scale: ${SCALE.filter((t) => tokens.has(t)).length}/5 tokens declared, ${used.size} in use`);
-notes.push(`kit copy: in sync with ../ui`);
+notes.push(`kit copy: required stylesheets present`);
 
 /* ------------------------------------------------------------------ report -- */
 
@@ -431,10 +429,10 @@ const keyframes = (css.match(/@keyframes/g) ?? []).length;
 notes.push(`keyframes: ${keyframes} (was 23 before consolidation)`);
 notes.push(`materials: ${BLUR_ALLOWED.size} approved surfaces, all token-gated`);
 notes.push(`elevation: ${ELEVATION_ALLOWED.size} floating surfaces, ${(css.match(/var\(--st-sh-(card|bar|pop)\)/g) ?? []).length} shadow uses`);
-notes.push(`capsules: ${CAPSULE_CONTROLS.length}/${CAPSULE_CONTROLS.length} controls, surfaces untouched`);
+notes.push(`control geometry: ${Object.values(CONTROL_RADII).flat().length} base selectors checked`);
 notes.push(`icons: ${referenced.size} referenced, all present in a ${symbols.size}-symbol sprite`);
 notes.push(`dropdowns: no native <select> in src/`);
-notes.push(`classes: every class a component uses is defined in a stylesheet`);
+notes.push(`classes: checked static class names against stylesheets`);
 
 if (failures.length) {
   console.log(`ui audit: ${failures.length} failure(s)\n`);

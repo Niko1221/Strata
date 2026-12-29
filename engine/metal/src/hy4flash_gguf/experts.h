@@ -96,7 +96,8 @@ inline const double kArenaObservedGB = detect_arena_cap_gb();
 /// Decides the arena's size.  Reads the machine (sysctl, host_statistics64, task_info), allocates nothing.
 /// Call it AFTER `load_dense`, so `base` is the real resident footprint rather than a guess.
 /// `vram_reserve_mib < 0` uses the auto default (2048 MiB on < 64 GB Macs, 0 on >= 64 GB Macs).
-ArenaPlan plan_arena(const Model& m, const mtl::Context& cx, double vram_reserve_mib = -1.0);
+/// `min_slots` is the per-class slot floor passed to `make_arena()` (0 = exact class-rounded expert count).
+ArenaPlan plan_arena(const Model& m, const mtl::Context& cx, double vram_reserve_mib = -1.0, int min_slots = 0);
 
 /// Advises macOS (`MADV_FREE_REUSABLE`) that anonymous pages in `[ptr, ptr + bytes)` may be reclaimed without swap.
 void advise_reusable(void* ptr, size_t bytes);
