@@ -19,7 +19,6 @@ const cdp = await ctx.newCDPSession(page);
 await cdp.send('Performance.enable');
 await fetch(BASE + '/api/model-providers', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ kind: 'custom', provider: null, name: 'Mock model', baseUrl: 'http://127.0.0.1:18898/v1', protocol: 'openai-chat', apiKey: '', models: [{ id: 'mock-model', name: 'Mock model' }] }) });
 await page.goto(BASE + '/'); await page.waitForTimeout(1500);
-const skip = page.getByText('Go straight to the app'); await skip.waitFor({ timeout: 10000 }).catch(() => {}); if (await skip.count()) { await skip.click(); await page.waitForTimeout(800); }
 async function metrics(tag) {
   await cdp.send('HeapProfiler.collectGarbage').catch(() => {});
   const m = Object.fromEntries((await cdp.send('Performance.getMetrics')).metrics.map(x => [x.name, x.value]));

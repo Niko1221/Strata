@@ -2,9 +2,11 @@ import { tr } from '../lib/i18n';
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Btn, Icon, IconBtn } from './ui';
-import { getCommands, MOD } from '../lib/commands';
+import { APP_COMMANDS, commandBinding, MOD } from '../lib/commands';
 import { bindingKeys, useBindings } from '../lib/shortcut-bindings';
 import { createDictation, type DictationState, type RecognizerConstructor } from '../lib/dictation';
+const dictation = APP_COMMANDS.find(c => c.id === 'dictation');
+
 export function DictationControl({ draft, onDraft, sessionId, disabled }: {
     draft: string;
     onDraft: (text: string) => void;
@@ -24,7 +26,7 @@ export function DictationControl({ draft, onDraft, sessionId, disabled }: {
     }).SpeechRecognition ?? (window as unknown as {
         webkitSpeechRecognition?: RecognizerConstructor;
     }).webkitSpeechRecognition;
-    const binding = getCommands().find(c => c.id === 'dictation')?.binding ?? null;
+    const binding = dictation ? commandBinding(dictation) : null;
     const shortcut = bindingKeys(binding, MOD).map(k => MOD === '⌘' && k === 'Shift' ? '⇧' : MOD === '⌘' && k === 'Alt' ? '⌥' : k).join(MOD === '⌘' ? '' : '+');
     const ariaShortcut = binding ? [...(binding.mod ? [MOD === '⌘' ? 'Meta' : 'Control'] : []), ...(binding.alt ? ['Alt'] : []), ...(binding.shift ? ['Shift'] : []), binding.key.toUpperCase()].join('+') : undefined;
     const listening = ['starting', 'listening', 'speaking', 'finishing'].includes(state);

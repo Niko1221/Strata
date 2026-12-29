@@ -75,6 +75,7 @@ ARG ENGINE_LABEL=
 ENV DEBIAN_FRONTEND=noninteractive
 
 # system libraries the engine packages leave to the OS (SYSTEM-LIBS.txt), plus tini (PID 1: forwards docker stop, reaps children)
+# Q4-13: sycl images for oneAPI 2026.2.1+ packages require Ubuntu 26.04+ base (libze1 >= 1.34, intel-opencl-icd >= 26.44)
 RUN set -e; \
     pkgs="tini ca-certificates libgomp1 libatomic1 libnuma1 zlib1g"; \
     case "$FLAVOR" in \
@@ -115,6 +116,9 @@ ENV STRATA_COMPONENTS_DIR=/opt/strata/components \
     PORT=8080 \
     LANG=C.UTF-8 PYTHONUNBUFFERED=1 PYTHONNOUSERSITE=1 \
     STRATA_IN_DOCKER=1 \
+    STRATA_NO_AUTO_UPDATE=1 \
+    STRATA_IMAGE_VERSION=${STRATA_VERSION} \
+    STRATA_IMAGE_ENGINE_LABEL=${ENGINE_LABEL} \
     NVIDIA_VISIBLE_DEVICES=all NVIDIA_DRIVER_CAPABILITIES=compute,utility
 VOLUME ["/data"]
 EXPOSE 8080

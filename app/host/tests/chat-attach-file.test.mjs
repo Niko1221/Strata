@@ -14,7 +14,8 @@ test('a PDF is sent to the chat folder through the upload route and named back',
   const fake = async (url, init) => { seen = { url, init }; return { ok: true, json: async () => ({ files: [{ name: 'report-2.pdf', attached: true }] }) }; };
   const out = await uploadChatFile(new File(['%PDF-1.4'], 'report.pdf', { type: 'application/pdf' }), 's 1', fake);
   assert.equal(out.name, 'report-2.pdf');
-  assert.match(seen.url, /\/api\/chat\/upload\?sessionId=s%201&name=report\.pdf$/);
+  assert.match(seen.url, /\/api\/chat\/upload\?sessionId=s%201&name=report\.pdf&stage=1$/);
+  assert.equal(new URL(seen.url, 'http://localhost').searchParams.get('stage'), '1');
   assert.equal(seen.init.method, 'POST'); assert.equal(seen.init.headers['content-type'], 'application/pdf');
 });
 test('a refused upload says why', async () => {

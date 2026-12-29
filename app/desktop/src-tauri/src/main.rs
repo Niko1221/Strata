@@ -38,6 +38,8 @@ use std::time::{Duration, Instant};
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 
 mod updater;
+mod tray;
+mod update_recovery;
 mod desktoplog;
 mod identity;
 mod recovery;
@@ -76,7 +78,9 @@ fn open_helper_window(app: &tauri::AppHandle, port: u16, session_id: &str, helpe
         .append_pair("helperWindow", "1")
         .append_pair("sessionId", session_id)
         .append_pair("helperId", helper_id);
+    let token = app.try_state::<WindowToken>().map(|t| t.0.clone()).unwrap_or_default();
     WebviewWindowBuilder::new(app, label, WebviewUrl::External(url))
+        .initialization_script(window_token_script(port, &token))
         .title(title)
         .inner_size(680.0, 760.0)
         .min_inner_size(420.0, 360.0)
@@ -260,6 +264,18 @@ struct HostProcess(Mutex<Option<Child>>);
 #[cfg(not(target_os = "linux"))]
 struct HostPort(Mutex<Option<u16>>);
 
+/// The secret of this launch's windows: the host asks for it with every change (host server/request-guard.mjs), so a command that the assistant runs cannot
+/// steer the app through its port. Empty where an ordinary browser shows the page.
+struct WindowToken(String);
+
+/// Hands the secret to the page, on the app's own address only. The page of the host does not carry it.
+fn window_token_script(port: u16, token: &str) -> String {
+    if token.is_empty() || !token.chars().all(|c| c.is_ascii_hexdigit()) {
+        return String::new();
+    }
+    format!("try {{ if (location.origin === 'http://127.0.0.1:{port}' && window === window.top) Object.defineProperty(window, '__STRATA_WINDOW_TOKEN__', {{ value: '{token}' }}); }} catch (e) {{}}")
+}
+
 /// The secret that lets this shell (and nothing else) ask the host for a clean stop.
 #[cfg(not(target_os = "linux"))]
 struct ShutdownToken(Mutex<Option<String>>);
@@ -290,11 +306,36 @@ fn control_dir(res: &Path) -> Option<PathBuf> {
     }
 }
 
+/// File name of the bundled benchmark card renderer helper.
+const CARDS_EXE: &str = if cfg!(windows) { "strata-cards.exe" } else { "strata-cards" };
+
+/// Locate the offline benchmark card renderer (`strata-cards`) from bundled resources, next to this
+/// executable, or in a development checkout (`app/cards/target/release`).
+fn cards_binary(res: &Path) -> Option<PathBuf> {
+    let mut candidates = vec![
+        res.join("cards").join(CARDS_EXE),
+        res.join(CARDS_EXE),
+        res.join("..").join("..").join("cards").join("target").join("release").join(CARDS_EXE),
+    ];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join(CARDS_EXE));
+            candidates.push(dir.join("cards").join(CARDS_EXE));
+        }
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
 /// What every host start gets, packaged or self-test: acquiring is forbidden, Control is where the bundle put it.
 fn apply_runtime_policy(cmd: &mut Command, res: &Path) {
     cmd.env("STRATA_NO_ACQUIRE", "1");
     if let Some(dir) = control_dir(res) {
         cmd.env("STRATA_CONTROL_DIR", dir);
+    }
+    if std::env::var_os("STRATA_CARDS_BIN").is_none() {
+        if let Some(bin) = cards_binary(res) {
+            cmd.env("STRATA_CARDS_BIN", bin);
+        }
     }
 }
 
@@ -584,9 +625,68 @@ fn ureq_get(url: &str) -> Result<(String, String), String> {
     Ok((status, body))
 }
 
+/// Merge required loopback bypass entries (and any extra host patterns) into an existing `NO_PROXY` list without duplicates.
+/// Node 24's `NODE_USE_ENV_PROXY=1` proxies `127.0.0.1`/`localhost` unless they are listed in `NO_PROXY`, which would break
+/// local Engine and Tauri updater bridge calls whenever `HTTP_PROXY` is set.
+fn merge_no_proxy(existing: Option<&str>, extra: &[String]) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut push_unique = |item: &str| {
+        let s = item.trim();
+        if !s.is_empty() && !out.iter().any(|x| x.eq_ignore_ascii_case(s)) {
+            out.push(s.to_string());
+        }
+    };
+    if let Some(raw) = existing {
+        for part in raw.split([',', ';']) {
+            push_unique(part);
+        }
+    }
+    for required in ["127.0.0.1", "localhost", "::1"] {
+        push_unique(required);
+    }
+    for item in extra {
+        push_unique(item);
+    }
+    out.join(",")
+}
+
+/// Apply Node 24 environment proxy support (`NODE_USE_ENV_PROXY=1`, loopback `NO_PROXY`, and Windows system proxy fallback
+/// when no proxy env vars are set) so `fetch()` in `image-models.mjs` / `updates.mjs` honors proxies (#11589) while
+/// local `127.0.0.1` Engine and Tauri bridge traffic stays direct.
+fn apply_host_proxy_env(cmd: &mut Command) {
+    if std::env::var_os("NODE_USE_ENV_PROXY").is_none() {
+        cmd.env("NODE_USE_ENV_PROXY", "1");
+    }
+    let has_any_proxy_env = ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
+        .iter()
+        .any(|k| std::env::var(k).map(|v| !v.trim().is_empty()).unwrap_or(false));
+    let mut extra_no_proxy: Vec<String> = Vec::new();
+    if !has_any_proxy_env {
+        if let Some((https_p, http_p, bypass)) = updater::windows_system_proxy_for_env() {
+            if let Some(p) = https_p {
+                cmd.env("HTTPS_PROXY", p);
+            }
+            if let Some(p) = http_p {
+                cmd.env("HTTP_PROXY", p);
+            }
+            extra_no_proxy = bypass;
+        }
+    }
+    let existing_upper = std::env::var("NO_PROXY").ok();
+    let existing_lower = std::env::var("no_proxy").ok();
+    let merged = merge_no_proxy(
+        existing_upper.as_deref().or(existing_lower.as_deref()),
+        &extra_no_proxy,
+    );
+    cmd.env("NO_PROXY", &merged);
+    if existing_lower.is_some() {
+        cmd.env("no_proxy", &merged);
+    }
+}
+
 /// The App Host's command, ready to start: the bundled Node runs the host on `port`, serving the built UI, on 127.0.0.1 only.
 /// `shutdown_token` is the secret that lets the shell (and nothing else) ask the host for a clean stop.
-fn host_command(res: &Path, port: u16, shutdown_token: &str) -> Result<Command, String> {
+fn host_command(res: &Path, port: u16, shutdown_token: &str, window_token: &str) -> Result<Command, String> {
     let host_dir = if res.join("host").join("server").join("index.mjs").exists() {
         res.join("host")
     } else {
@@ -621,10 +721,15 @@ fn host_command(res: &Path, port: u16, shutdown_token: &str) -> Result<Command, 
         // the host listens on the loopback address only, whatever the caller's environment says
         .env("STRATA_BIND", "127.0.0.1")
         .env("STRATA_SHUTDOWN_TOKEN", shutdown_token)
+        .env_remove("STRATA_WINDOW_TOKEN")
         .stdin(Stdio::null())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
+    if !window_token.is_empty() {
+        cmd.env("STRATA_WINDOW_TOKEN", window_token);
+    }
     apply_runtime_policy(&mut cmd, res);
+    apply_host_proxy_env(&mut cmd);
     hide_console(&mut cmd);
     if let Some(notice) = PORT_NOTICE.lock().unwrap().clone() {
         cmd.env("STRATA_PORT_NOTICE", notice);
@@ -643,7 +748,8 @@ fn start_host(app: &tauri::AppHandle) -> Result<u16, String> {
     let res = resource_dir(app)?;
     let port = pick_stable_port()?;
     let token = random_token();
-    let mut cmd = host_command(&res, port, &token)?;
+    let window_token = random_token();
+    let mut cmd = host_command(&res, port, &token, &window_token)?;
     // #8819: the host's stdin is a pipe whose write end stays in this process (the Child below): the host ends when it is closed, which the system does however this
     // process ends (window closed, crash, killed in Task Manager, logoff). The probe of this process's id the host also runs (STRATA_EXIT_WITH_PARENT) cannot say that
     // when the id was given to another program, and a host the shell lost track of kept the port for every later start.
@@ -652,10 +758,13 @@ fn start_host(app: &tauri::AppHandle) -> Result<u16, String> {
     // the host, which opens it in the default browser (#5072, #4721). Without it the mode was null and the click called window.open,
     // which the app window ignores. The Linux shell sets the same variable in supervisor.rs.
     cmd.env("STRATA_UI_MODE", "window");
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    cmd.env("STRATA_CUSTOM_CHROME", "1");
     // The signed app updater (Tauri) is reached by the host through a token-protected loopback bridge.
     let bridge = updater::start(app, random_token(), port);
     updater::apply_env(&mut cmd, app, bridge.as_ref());
     *app.state::<ShutdownToken>().0.lock().unwrap() = Some(token);
+    app.manage(WindowToken(window_token));
 
     let node = node_binary(&res)?;
     // The host's lines go to the run log (a packaged Windows app has no console, so they were lost before).
@@ -1016,23 +1125,30 @@ fn main() {
     // log, a crash file and a message box instead of a process that is gone with 0xc0000409 and nothing else (Linux: supervisor.rs).
     #[cfg(not(target_os = "linux"))]
     desktoplog::init_startup(self_test_path(&args).is_none());
-    contain_app();
-    #[cfg(target_os = "linux")]
-    {
-        // WebKitGTK's DMA-BUF renderer shows a blank window on several NVIDIA + Wayland desktops (and some virtual GPUs); the plain
-        // renderer always works but paints on the CPU, which made typing and scrolling crawl on a 4K Radeon desktop (#5417). It
-        // is chosen only where it is needed (renderer_choice.rs). Anyone who set the variable themselves keeps their choice.
-        if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() && renderer_choice::disable_dmabuf_here(std::path::Path::new("/sys")) {
-            std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
-        }
+    if let Some(wanted) = args.iter().find_map(|a|a.strip_prefix("--restore-previous=")) {
+        let result=update_recovery::run(&desktoplog::data_dir().join("app-recovery"),env!("CARGO_PKG_VERSION"),wanted);
+        let message=result.as_ref().map(|_|"App-only recovery handed off. Reopen Strata and check the installed version.").unwrap_or_else(|e|e.as_str());
+        println!("{message}");
+        #[cfg(windows)]
+        desktoplog::show_error(message);
+        std::process::exit(if result.is_ok() {0} else {1});
     }
+    if args.iter().any(|a| a == "--recovery-status") {
+        let report = update_recovery::report(&desktoplog::data_dir().join("app-recovery"), env!("CARGO_PKG_VERSION"));
+        println!("{}", report);
+        #[cfg(windows)]
+        desktoplog::show_error(&report.to_string());
+        return;
+    }
+    contain_app();
     if let Some(path) = self_test_path(&args) {
         let code = run_self_test(&path);
         std::process::exit(code);
     }
 
     // Linux: this executable is two programs. The shell (no GTK, no WebKit) owns the host and survives a crash of the window; the
-    // window process (`--window-child`) only shows the page. See supervisor.rs.
+    // window process (`--window-child`) only shows the page. Keep WEBKIT_DISABLE_DMABUF_RENDERER untouched in the supervisor so it
+    // knows whether the user explicitly set it and can retry once with CPU drawing after an early GPU crash (#11733, #5245).
     #[cfg(target_os = "linux")]
     {
         let options = supervisor::parse_args(&args, std::env::var("STRATA_UI").ok().as_deref());
@@ -1043,6 +1159,12 @@ fn main() {
         if !supervisor::started_by_shell(std::env::var(supervisor::SHELL_PID_ENV).ok().as_deref(), std::os::unix::process::parent_id()) {
             std::process::exit(supervisor::restart_after_update());
         }
+        if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
+            let prefs = shell::read_prefs();
+            if renderer_choice::dmabuf_env_override_here(false, prefs.window_drawing, std::path::Path::new("/sys")) == Some(true) {
+                std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+            }
+        }
         run_window_process();
     }
     #[cfg(not(target_os = "linux"))]
@@ -1052,6 +1174,16 @@ fn main() {
 /// Windows and macOS: one process owns the host and the window.
 #[cfg(not(target_os = "linux"))]
 fn run_embedded() {
+    #[cfg(target_os = "windows")]
+    {
+        let prefs = shell::read_prefs();
+        if let Some(args) = renderer_choice::webview2_browser_args(
+            std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").ok().as_deref(),
+            prefs.window_drawing,
+        ) {
+            std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", args);
+        }
+    }
     let builder = tauri::Builder::default();
     // macOS: WKWebView ends the page's web content process under memory pressure and leaves a blank window; the page is loaded again (#5079).
     #[cfg(target_os = "macos")]
@@ -1095,21 +1227,24 @@ fn run_embedded() {
                 kill_host(&handle);
                 desktoplog::startup_failed(&format!("the Strata window could not be opened: {e}"))
             }
+            tray::setup(app.handle(), port);
             Ok(())
         })
         .on_window_event(|window, event| {
-            // "Minimise to tray" (Settings, off by default): closing the main window hides it and keeps Strata running in the tray; Quit in the
-            // tray menu ends it (#3477). If no tray could be made the window closes as before.
+            tray::window_event(window, event);
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            if window.label() == "main" && matches!(event, tauri::WindowEvent::Resized(_)) {
+                if let Some(webview) = window.app_handle().get_webview_window("main") {
+                    let maximized = webview.is_maximized().unwrap_or(false);
+                    let _ = webview.eval(&format!(
+                        "window.dispatchEvent(new CustomEvent('strata:window-state', {{ detail: {{ maximized: {} }} }}))",
+                        maximized
+                    ));
+                }
+            }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                if window.label() == "main" {
-                    let prefs = shell::read_prefs();
-                    if prefs.tray {
-                        api.prevent_close();
-                        shell::hide_to_tray(&window.app_handle().clone(), &prefs.language);
-                        if !shell::tray_exists(&window.app_handle().clone()) {
-                            let _ = window.destroy();
-                        }
-                    }
+                if window.label() == "main" && shell::read_prefs().tray && tray::hide(window.app_handle()) {
+                    api.prevent_close();
                 }
             }
             // Helper windows are independent reading surfaces. Closing one must
@@ -1122,6 +1257,8 @@ fn run_embedded() {
         .build(tauri::generate_context!())
         .unwrap_or_else(|e| desktoplog::startup_failed(&format!("the Strata application could not be built: {e}")))
         .run(|app, event| {
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen { .. } = event { shell::show_main(app); }
             if let tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit = event {
                 stop_host(app);
             }
@@ -1140,7 +1277,14 @@ fn open_window(app: &tauri::App, port: u16, shell_token: &str) -> Result<(), Box
     let origin = format!("http://127.0.0.1:{port}");
     let url = origin.parse().expect("a valid loopback URL");
     let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url)).title("Strata").inner_size(1440.0, 920.0).min_inner_size(900.0, 600.0)
-        .devtools(devtools_wanted(std::env::var("STRATA_DEVTOOLS").ok().as_deref()));
+        .devtools(devtools_wanted(std::env::var("STRATA_DEVTOOLS").ok().as_deref()))
+        .initialization_script(window_token_script(port, &app.try_state::<WindowToken>().map(|t| t.0.clone()).unwrap_or_default()));
+    // Integrated custom top window chrome on Windows (borderless with native shadow/Aero Snap) and macOS (overlay traffic lights);
+    // Linux keeps native window-manager decorations so Wayland/X11 window controls and menus stay predictable.
+    #[cfg(target_os = "windows")]
+    let builder = builder.decorations(false).shadow(true);
+    #[cfg(target_os = "macos")]
+    let builder = builder.title_bar_style(tauri::TitleBarStyle::Overlay).hidden_title(true);
     // Dropping pictures on the chat (QA report 1, item 4). Windows: the shell's own file-drop handler is off, because with it on the system hands
     // the dropped file to the shell and the page never sees it; with it off the page gets ordinary drag and drop events (app/host DropZone), as
     // in a browser. Linux and macOS: the page gets the drag events but WebKit gives it no files, so the handler stays on and the shell passes the
@@ -1156,7 +1300,11 @@ fn open_window(app: &tauri::App, port: u16, shell_token: &str) -> Result<(), Box
         "try { Object.defineProperty(Document.prototype, 'startViewTransition', { value: undefined, configurable: true, writable: true }); } catch (e) {}",
     );
     #[cfg_attr(windows, allow(unused_variables))]
-    let window = builder.build()?;
+    let window = builder.on_page_load(|_, load| {
+        if let Some(log) = desktoplog::run_log() {
+            log.line("shell", &format!("main document {:?}", load.event()));
+        }
+    }).build()?;
     #[cfg(not(windows))]
     {
         let target = window.clone();
@@ -1204,7 +1352,7 @@ fn on_renderer_failure(origin: String, failure: recovery::Failure, detail: Strin
     };
     match plan {
         recovery::Plan::Ignore => {}
-        recovery::Plan::Stop => say("the page's renderer failed again within two minutes of two recoveries; the window is left as it is (Reload in the page loads it again)"),
+        recovery::Plan::Stop => say("the renderer failed after two recoveries. Automatic recovery stopped. Choose Reload window in the tray or native menu"),
         recovery::Plan::Reload { attempt, url } => {
             say(&format!("loading the page again (recovery {attempt}): {url}"));
             std::thread::spawn(move || {
@@ -1376,6 +1524,22 @@ fn drop_script(files_json: &str) -> String {
 #[cfg(not(windows))]
 fn hand_over_drop(window: tauri::WebviewWindow, port: u16, token: String, paths: Vec<String>) {
     std::thread::spawn(move || {
+        // Keep multi-GB weights out of the attachment bridge. Only the local
+        // import screen receives this path. Its scan is read-only until review.
+        if let [path] = paths.as_slice() {
+            let file = std::path::Path::new(path);
+            let model = file.extension().and_then(|s| s.to_str())
+                .is_some_and(|s| s.eq_ignore_ascii_case("gguf") || s.eq_ignore_ascii_case("strata"));
+            if model || file.is_dir() {
+                let value = serde_json::json!(path);
+                let _ = window.eval(&format!(
+                    r#"if (location.origin === 'http://127.0.0.1:{port}' && ['#/models/local-import','#/models/local-builds','#/models/local'].includes(location.hash.split('?')[0])) {{
+                        window.dispatchEvent(new CustomEvent('strata:model-drop', {{detail: {value}}}));
+                    }}"#
+                ));
+                return;
+            }
+        }
         let body = serde_json::json!({ "paths": paths }).to_string();
         let answer = http_request_body(
             "POST",
@@ -1400,6 +1564,8 @@ fn hand_over_drop(window: tauri::WebviewWindow, port: u16, token: String, paths:
 fn run_window_process() -> ! {
     let port: u16 = std::env::var("STRATA_WINDOW_PORT").ok().and_then(|v| v.parse().ok()).unwrap_or(PREFERRED_PORT);
     let token = std::env::var("STRATA_SHUTDOWN_TOKEN").unwrap_or_default();
+    let window_token = std::env::var("STRATA_WINDOW_TOKEN").unwrap_or_default();
+    std::env::remove_var("STRATA_WINDOW_TOKEN");
     // A way to prove the safety net on a computer where the window works (tests only): this process dies the way a WebKit crash does.
     if std::env::var_os("STRATA_WINDOW_TEST_CRASH").is_some() {
         eprintln!("[strata] STRATA_WINDOW_TEST_CRASH is set: the window process aborts on purpose.");
@@ -1441,6 +1607,7 @@ fn run_window_process() -> ! {
         }))
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(WindowToken(window_token))
         .setup(move |app| {
             // The signed app updater (Tauri) is reached by the host through a token-protected loopback bridge; tell the host where it is.
             let bridge_token = random_token();
@@ -1455,9 +1622,12 @@ fn run_window_process() -> ! {
                     eprintln!("[strata] the app updater could not be registered with the host: {e}");
                 }
             }
-            open_window(app, port, &token)
+            open_window(app, port, &token)?;
+            tray::setup(app.handle(), port);
+            Ok(())
         })
         .on_window_event(|window, event| {
+            tray::window_event(window, event);
             if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
                 window.app_handle().exit(0);
             }
@@ -1630,6 +1800,15 @@ mod tests {
     }
 
     #[test]
+    fn the_window_secret_goes_to_the_apps_own_address_only() {
+        let script = window_token_script(47831, &"ab".repeat(32));
+        assert!(script.contains("location.origin === 'http://127.0.0.1:47831' && window === window.top"), "{script}");
+        assert!(script.contains(&"ab".repeat(32)));
+        assert_eq!(window_token_script(47831, ""), "");
+        assert_eq!(window_token_script(47831, "'); alert(1); ('"), "", "only what random_token makes goes into the script");
+    }
+
+    #[test]
     fn shutdown_tokens_are_long_and_different() {
         let (a, b) = (random_token(), random_token());
         assert_eq!(a.len(), 64);
@@ -1680,8 +1859,14 @@ mod tests {
         std::fs::write(res.join("node").join(NODE_EXE), b"").unwrap();
         // a caller's environment must not widen the bind address: the command sets it itself
         std::env::set_var("STRATA_BIND", "0.0.0.0");
-        let cmd = host_command(&res, 47831, "s3cret").expect("a host command");
+        std::env::set_var("STRATA_WINDOW_TOKEN", "of the caller");
+        let cmd = host_command(&res, 47831, "s3cret", "abc123").expect("a host command");
+        let browser = host_command(&res, 47831, "s3cret", "").expect("a host command for a browser");
         std::env::remove_var("STRATA_BIND");
+        std::env::remove_var("STRATA_WINDOW_TOKEN");
+        let window_token = |c: &Command| c.get_envs().find(|(k, _)| *k == "STRATA_WINDOW_TOKEN").map(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()));
+        assert_eq!(window_token(&cmd), Some(Some("abc123".into())));
+        assert_eq!(window_token(&browser), Some(None), "an ordinary browser is given no secret, and the caller's is not passed on");
         let env: std::collections::HashMap<String, String> = cmd
             .get_envs()
             .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
@@ -1691,10 +1876,22 @@ mod tests {
         assert_eq!(env.get("STRATA_SHUTDOWN_TOKEN").map(String::as_str), Some("s3cret"));
         assert_eq!(env.get("STRATA_PACKAGED").map(String::as_str), Some("1"));
         assert_eq!(env.get("STRATA_NO_ACQUIRE").map(String::as_str), Some("1"));
+        assert_eq!(env.get("NODE_USE_ENV_PROXY").map(String::as_str), Some("1"));
+        let no_proxy = env.get("NO_PROXY").map(String::as_str).unwrap_or("");
+        assert!(no_proxy.contains("127.0.0.1") && no_proxy.contains("localhost") && no_proxy.contains("::1"), "{no_proxy}");
         assert!(env.get("STRATA_DIST").unwrap().ends_with("dist"));
         // a layout without the built UI or the host is refused in plain words
-        assert!(host_command(&scratch("empty"), 1, "x").unwrap_err().contains("App Host entry is missing"));
+        assert!(host_command(&scratch("empty"), 1, "x", "").unwrap_err().contains("App Host entry is missing"));
         let _ = std::fs::remove_dir_all(&res);
+    }
+
+    #[test]
+    fn merge_no_proxy_preserves_existing_entries_and_adds_loopback() {
+        assert_eq!(
+            merge_no_proxy(Some(".corp.local,localhost"), &[".internal".to_string()]),
+            ".corp.local,localhost,127.0.0.1,::1,.internal"
+        );
+        assert_eq!(merge_no_proxy(None, &[]), "127.0.0.1,localhost,::1");
     }
 
     #[test]

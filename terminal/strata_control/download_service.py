@@ -18,10 +18,15 @@ phase ("downloading" | "verifying"), current, error, want ("pause" | "cancel" | 
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
+import re
+import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections import deque
@@ -29,7 +34,13 @@ from pathlib import Path
 from typing import Callable
 
 SCHEMA = 1
+ACTIVE_STATES = ("running", "queued", "verifying")
 FINISHED = ("done", "failed", "cancelled")
+
+
+def is_active(item: dict) -> bool:
+    """True while an item is actively doing or queued for work (running, queued, or verifying; never paused, #9464)."""
+    return item.get("state") in ACTIVE_STATES
 ETA_AFTER_S = 8.0                                     # seconds of speed samples before eta_s is given (the speed itself shows earlier)
 VERIFY_PREFIX = "Verifying "
 WIN = os.name == "nt"
@@ -178,6 +189,204 @@ def _file_entry(f: dict, dest: Path | None = None) -> dict:
             "state": "queued", "done_bytes": 0, "total_bytes": int(f.get("bytes") or 0), "phase": None, "verify_done": 0}
 
 
+def sources_for(item: dict) -> list[str]:
+    """Expose a job-wide switch only when every remaining file has the same
+    trusted mirrors. Never infer identity from a repo or file name alone."""
+    from strata_control import qwen4_family as q4
+    pending = [f for f in item["files"] if f["state"] != "done"]
+    if not pending or item.get("family") != q4.FAMILY:
+        return []
+    model = item.get("model")
+    for f in pending:
+        role = f.get("role")
+        if model in q4.GGUF_BUILDS:
+            pin = q4.gguf_files(model).get(role)
+            if not pin or q4.gguf_source(model, role)[0] != q4.GGUF_REPO:
+                return []
+        else:
+            name = f.get("name")
+            if name not in q4.FILES:
+                return []
+            pin = (name, q4.size_of(name), q4.sha256_of(name))
+        if not pin[1] or not pin[2] or (f.get("name"), f["bytes"], f.get("sha256")) != pin:
+            return []
+    return ["auto", "huggingface", "modelscope"]
+
+
+def change_source(item_id: str, source: str) -> dict:
+    def go(item):
+        if item["state"] not in ("paused", "failed") or item.get("child"):
+            raise ValueError("Pause this download before changing its source.")
+        if source not in sources_for(item):
+            raise ValueError("No matching verified mirror for these files.")
+        item["source"] = source
+    return _mutate(item_id, go)
+
+
+def _check_targets(data: dict, item: dict) -> None:
+    """Hold the queue lock until the claim (or discard) completes."""
+    def paths(job):
+        return {os.path.normcase(os.path.realpath(f["to"])) for f in job["files"]}
+    wanted = paths(item)
+    if len(wanted) != len(item["files"]):
+        raise ValueError("A download cannot write the same file twice.")
+    for old in data["items"]:
+        if old is item or (old["state"] in FINISHED and not old.get("locating")):
+            continue
+        if not wanted.isdisjoint(paths(old)):
+            raise ValueError("These files are already in Downloads. Resume the existing transfer.")
+
+
+def _stamp(s):
+    if not stat.S_ISREG(s.st_mode):
+        raise ValueError("Choose a regular file.")
+    return [s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns]
+
+
+def _file_stamp(path):
+    return _stamp(Path(path).lstat())
+
+
+def _still(handle, stamp):
+    """Is the open file the one that was reviewed, unchanged? On Windows the path gives the time a file was made and the open file the time it last
+    changed, under the same name (st_ctime), so that field says nothing there; identity, size and write time do."""
+    n = 4 if os.name == "nt" else 5
+    return _stamp(os.fstat(handle.fileno()))[:n] == stamp[:n]
+
+
+def _intact(f):
+    try:
+        return f["state"] == "done" and _file_stamp(f["to"]) == f.get("verified_stamp")
+    except (OSError, ValueError):
+        return False
+
+
+def _digest(fields):
+    return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
+
+
+def _locate_key(item, index, f):
+    if (item["state"] not in ("paused", "failed") or item.get("child") or not f.get("role")
+            or (f["state"] == "done" and not (f.get("located") and not _intact(f)))
+            or f["bytes"] <= 0 or not re.fullmatch("[0-9a-f]{64}", f.get("sha256") or "")
+            or not Path(f["to"]).is_absolute() or Path(f["to"]).name != f["name"]):
+        return None
+    return _digest([item["id"], item.get("created"), index, f["role"], f["to"], f["bytes"], f["sha256"]])
+
+
+def _locate_review(data, item_id, index, source, key, claim=None):
+    item = _find(data, item_id)
+    if not item or item.get("locating") != claim or type(index) is not int or not 0 <= index < len(item["files"]):
+        raise ValueError("This download changed. Check the list again.")
+    f = item["files"][index]
+    if not key or key != _locate_key(item, index, f):
+        raise ValueError("Choose an unfinished file with a known size and checksum in a paused or failed download.")
+    _check_targets(data, item)
+    dest = Path(f["to"])
+    if dest.is_symlink() or source.is_symlink() or not source.is_absolute():
+        raise ValueError("Choose the full path of a regular file.")
+    source = source.resolve(strict=True)
+    dest = dest.parent.resolve(strict=True) / dest.name
+    stamp = _file_stamp(source)
+    if stamp[2] != f["bytes"]:
+        raise ValueError("This file is the wrong size for the selected part.")
+    if dest != source and os.path.lexists(dest):
+        raise ValueError("A file already exists at the destination. Select it to verify it in place.")
+    directory = dest.parent.stat()
+    review = {"source": str(source), "destination": str(dest), "bytes": f["bytes"], "role": f["role"],
+              "copy_bytes": f["bytes"] if source != dest else 0}
+    review["key"] = _digest([review, key, stamp, directory.st_dev, directory.st_ino])
+    return item, f, review, stamp
+
+
+def locate(item_id, index, path, key, confirm=None):
+    """Review, then attach exactly one pinned file. Keep the queue lock short
+    while a process claim protects the job through a multi-GB copy and hash."""
+    from strata_control import provenance
+    source = Path(path)
+    claim = {"pid": os.getpid(), "token": _token(os.getpid()), "index": index, "id": os.urandom(16).hex()}
+    with _locked():
+        data = _load()
+        item, f, review, stamp = _locate_review(data, item_id, index, source, key)
+        if confirm is None:
+            return review
+        if confirm != review["key"]:
+            raise ValueError("The selected file or destination changed. Review it again.")
+        item["locating"] = claim
+        _save(data)
+    dest = Path(review["destination"])
+    temp = identity = None
+    try:
+        if review["copy_bytes"] and shutil.disk_usage(dest.parent).free < f["bytes"]:
+            raise ValueError("Not enough space for this copy.")
+        with contextlib.ExitStack() as stack:
+            inp = stack.enter_context(open(review["source"], "rb"))
+            if not _still(inp, stamp):
+                raise ValueError("The selected file changed. Check it again.")
+            output = None
+            if review["copy_bytes"]:
+                output = stack.enter_context(tempfile.NamedTemporaryFile(dir=dest.parent, prefix=".strata-locate-", delete=False))
+                temp = Path(output.name)
+                identity = os.fstat(output.fileno())
+            digest = hashlib.sha256()
+            remaining = f["bytes"]
+            while remaining:
+                block = inp.read(min(remaining, 4 << 20))
+                if not block:
+                    raise ValueError("The selected file changed. Check it again.")
+                digest.update(block)
+                if output:
+                    output.write(block)
+                remaining -= len(block)
+            if inp.read(1) or not _still(inp, stamp) or digest.hexdigest() != f["sha256"]:
+                raise ValueError("The checksum does not match the selected file. Choose the exact published version.")
+            if output:
+                output.flush()
+                os.fsync(output.fileno())
+                written = os.fstat(output.fileno())
+        with _locked():
+            data = _load()
+            item, f, checked, _ = _locate_review(data, item_id, index, source, key, claim)
+            if checked != review:
+                raise ValueError("The selected file or destination changed. Review it again.")
+            if temp:
+                current = temp.lstat()
+                if not os.path.samestat(current, written) or current.st_size != f["bytes"] or current.st_mtime_ns != written.st_mtime_ns:
+                    raise ValueError("The copy changed during verification.")
+                # Atomic no-replace publication. Never rename over a user's file.
+                try:
+                    os.link(temp, dest)
+                except OSError as exc:
+                    raise ValueError("Could not safely publish the copy. Place the file at the destination and verify it there.") from exc
+                temp.unlink()
+                temp = None
+            provenance.record_user(review["source"], what="Located model file")
+            if review["copy_bytes"]:
+                provenance.record_download(f["to"], what=item["title"])
+            elif f["to"] != review["source"]:
+                provenance.record_user(f["to"], what="Located model file")
+            f.update(state="done", done_bytes=f["bytes"], total_bytes=f["bytes"], verify_done=f["bytes"],
+                     verified_stamp=_file_stamp(dest), located=True)
+            item.pop("locating")
+            item.update(state="paused", phase=None, current=None, error=None, want=None, speed_bps=0, eta_s=None)
+            if all(_intact(other) for other in item["files"]):
+                item.update(state="done", ended=time.time())
+            _summarize(item)
+            _save(data)
+            return item
+    finally:
+        if temp and identity:
+            with contextlib.suppress(OSError):
+                if os.path.samestat(temp.lstat(), identity):
+                    temp.unlink()
+        with _locked():
+            data = _load()
+            item = _find(data, item_id)
+            if item and item.get("locating") == claim:
+                item.pop("locating")
+                _save(data)
+
+
 def add(title: str, files: list[dict], *, family: str | None = None, model: str | None = None, then: dict | None = None,
         owner_pid: int | None = None, start: bool = True) -> dict:
     """Queue a download of `files` ([{name, to, bytes, sha256?, key?}]). Files that are already whole at `to` are not fetched again."""
@@ -188,6 +397,7 @@ def add(title: str, files: list[dict], *, family: str | None = None, model: str 
         item = {"id": _new_id(data), "title": title, "state": "queued", "created": time.time(), "family": family, "model": model, "then": then,
                 "files": [_file_entry(f) for f in files], "done_bytes": 0, "total_bytes": sum(int(f.get("bytes") or 0) for f in files),
                 "speed_bps": 0, "eta_s": None, "percent": 0, "phase": None, "current": None, "error": None, "want": None}
+        _check_targets(data, item)
         data["items"].append(item)
         _save(data)
     if start:
@@ -232,13 +442,33 @@ def list_items() -> dict:
         worker = _worker_alive()
         changed = False
         for item in data["items"]:
+            claim = item.get("locating")
+            if claim and not alive(claim["pid"], claim.get("token")):
+                item.pop("locating")
+                changed = True
             if item["state"] in ("running", "verifying") and not worker:
                 item["state"], item["phase"], item["speed_bps"], item["eta_s"] = "paused", None, 0, None
+                child = item.get("child") or {}
+                if child.get("pid") and alive(child["pid"], child.get("token")):
+                    item["state"] = "running"
+                    continue
+                item.pop("child", None)
                 item["error"] = item.get("error") or "Interrupted. Resume to continue where it stopped."
                 changed = True
         if changed:
             _save(data)
-    active = [i for i in data["items"] if i["state"] in ("running", "queued", "paused")]
+    for item in data["items"]:
+        if item["state"] in ("paused", "failed"):
+            if item.get("locating"):
+                item["locating"] = True
+            for index, f in enumerate(item["files"]):
+                key = _locate_key(item, index, f)
+                if key:
+                    f["locate_key"] = key
+            choices = sources_for(item)
+            if choices:
+                item["sources"] = choices
+    active = [i for i in data["items"] if is_active(i)]
     return {"schema_version": SCHEMA, "items": data["items"], "active": len(active), "worker": worker}
 
 
@@ -250,13 +480,20 @@ def _worker_alive() -> bool:
     return alive(rec.get("pid"), rec.get("token"))
 
 
-def _mutate(item_id: str, fn: Callable[[dict], None]) -> dict:
+def _mutate(item_id: str, fn: Callable[[dict], None], *, claim=False, discard=False) -> dict:
     with _locked():
         data = _load()
         item = _find(data, item_id)
         if item is None:
             raise KeyError(item_id)
+        if item.get("locating"):
+            raise ValueError("Wait for file verification to finish.")
+        if claim and item["state"] in ("paused", "failed", "cancelled"):
+            _check_targets(data, item)
         fn(item)
+        if discard and item["state"] == "cancelled":
+            _check_targets(data, item)
+            _discard_parts(item)
         _save(data)
         return item
 
@@ -268,7 +505,8 @@ def pause(item_id: str) -> dict:
         elif item["state"] in ("running", "verifying"):
             item["want"] = "pause"
     item = _mutate(item_id, go)
-    _kill_child_of(item_id)
+    if item.get("want") == "pause":
+        _kill_child_of(item_id)
     return item
 
 
@@ -279,7 +517,7 @@ def resume(item_id: str, owner_pid: int | None = None) -> dict:
             for f in item["files"]:
                 if f["state"] != "done":
                     f["state"] = "queued"
-    item = _mutate(item_id, go)
+    item = _mutate(item_id, go, claim=True)
     ensure_worker(owner_pid)
     return item
 
@@ -292,10 +530,9 @@ def cancel(item_id: str, discard: bool = False) -> dict:
         elif item["state"] in ("running", "verifying"):
             item["want"] = "cancel"
         item["discard"] = bool(discard)
-    item = _mutate(item_id, go)
-    _kill_child_of(item_id)
-    if discard and item["state"] == "cancelled":
-        _discard_parts(item)
+    item = _mutate(item_id, go, discard=discard)
+    if item.get("want") == "cancel":
+        _kill_child_of(item_id)
     return item
 
 
@@ -303,7 +540,7 @@ def clear() -> int:
     """Take finished items (done, failed, cancelled) off the list. Files are never touched."""
     with _locked():
         data = _load()
-        keep = [i for i in data["items"] if i["state"] not in FINISHED]
+        keep = [i for i in data["items"] if i["state"] not in FINISHED or i.get("locating")]
         n = len(data["items"]) - len(keep)
         data["items"] = keep
         _save(data)
@@ -426,15 +663,21 @@ def run_item(item_id: str, *, child: Callable[[dict, Path], list] | None = None,
         item = _find(data, item_id)
         if item is None or item["state"] != "queued":
             return item["state"] if item else "gone"
+        if any(f.get("located") and not _intact(f) for f in item["files"]):
+            item.update(state="failed", error="A located file changed. Check the original files again.")
+            _save(data)
+            return "failed"
         item.update(state="running", error=None, want=None, started=item.get("started") or time.time())
         _save(data)
         spec = {"files": [{"name": f["name"], "to": f["to"], "bytes": f["bytes"], "sha256": f.get("sha256"), "key": f.get("key"), "role": f.get("role"),
-                           "skip": f["state"] == "done"} for f in item["files"]], "family": item.get("family"), "model": item.get("model")}
+                           "skip": f["state"] == "done"} for f in item["files"] if not f.get("located")], "family": item.get("family"), "model": item.get("model")}
     spec_file = folder() / f"{item_id}.job.json"
     spec_file.write_text(json.dumps(spec), encoding="utf-8")
     cmd = (child or child_command)(item, spec_file)
     from strata_control.childenv import quiet_crash_env
     env = quiet_crash_env(dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8"))
+    if item.get("source") in sources_for(item):
+        env["STRATA_SOURCE"] = item["source"]
     log = open(folder() / f"{item_id}.log", "ab")
     kw = dict(stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=log, env=env, close_fds=True)
     if WIN:
@@ -482,8 +725,10 @@ def run_item(item_id: str, *, child: Callable[[dict, Path], list] | None = None,
             _apply_event(state["item"], ev)
             if ev.get("event") == "file" and ev.get("state") == "done":
                 f = next((x for x in state["item"]["files"] if x["name"] == ev.get("name")), None)
-                if f and f["name"] not in recorded:
+                if f and not f.get("located") and f["name"] not in recorded:
                     recorded.add(f["name"])
+                    with contextlib.suppress(OSError, ValueError):
+                        f["verified_stamp"] = _file_stamp(f["to"])
                     provenance.record_download(f["to"], what=f"{state['item']['title']}")
             flush()
 
@@ -513,7 +758,7 @@ def run_item(item_id: str, *, child: Callable[[dict, Path], list] | None = None,
             cur["state"] = "cancelled"
         elif want == "pause":
             cur["state"] = "paused"
-        elif code == 0 and all(f["state"] == "done" for f in cur["files"]):
+        elif code == 0 and all(f["state"] == "done" and (not f.get("located") or _intact(f)) for f in cur["files"]):
             cur["state"], cur["error"] = "done", None
             cur["ended"] = time.time()
         else:
@@ -522,9 +767,10 @@ def run_item(item_id: str, *, child: Callable[[dict, Path], list] | None = None,
             cur["ended"] = time.time()
         _summarize(cur)
         final = cur["state"]
+        if want == "cancel" and cur.get("discard"):
+            _check_targets(data, cur)
+            _discard_parts(cur)
         _save(data)
-    if want == "cancel" and cur.get("discard"):
-        _discard_parts(cur)
     with contextlib.suppress(OSError):
         spec_file.unlink()
     return final
