@@ -272,6 +272,7 @@ static int run_iq_self_test(const std::vector<int>& thr, int iters, int seed) {
                 std::vector<float> yr2((size_t)NJ * L), yrv((size_t)NJ * L);
                 if (select_isa(pool, "avx2")) {
                     auto jr2 = make(yr2.data());
+                    for (auto& j : jr2) j.flags |= ncx::NCX_CPUX_FLAG_IMMUTABLE_W1;
                     pool.run(jr2.data(), NJ);  // populate W1_R4 cache
                     pool.run(jr2.data(), NJ);  // exercise cached W1_R4 path
                     std::vector<double> dy2(y2.begin(), y2.end());
@@ -285,11 +286,32 @@ static int run_iq_self_test(const std::vector<int>& thr, int iters, int seed) {
                 }
                 if (select_isa(pool, "avxvnni")) {
                     auto jrv = make(yrv.data());
+                    for (auto& j : jrv) j.flags |= ncx::NCX_CPUX_FLAG_IMMUTABLE_W1;
                     pool.run(jrv.data(), NJ);
                     size_t diff = 0;
                     for (size_t i = 0; i < yrv.size(); ++i) if (std::memcmp(&yrv[i], &yr2[i], 4) != 0) ++diff;
                     bool ok = (diff == 0);
                     std::printf("  %-8s M=%d W1_R4 avxvnni vs avx2 bit-exact: %zu / %zu differ %s\n", c.name, M, diff, yrv.size(), ok ? "PASS" : "FAIL");
+                    if (!ok) ++fails;
+                }
+                if (M == 1 && c.code == ncx::DC_IQ3_S && select_isa(pool, "avx2")) {
+                    // Verify mutable W1 buffer without NCX_CPUX_FLAG_IMMUTABLE_W1 bypasses R4 cache (no stale reuse)
+                    std::vector<uint8_t> mut_slab(slabs.begin(), slabs.begin() + stride);
+                    std::vector<float> ym1(L), ym2(L), ym2_ref(L);
+                    ncx::NcxCpuExpertJob jm{};
+                    jm.slab = mut_slab.data(); jm.w2off = (uint32_t)w1b; jm.c1 = (uint8_t)c.code; jm.c2 = (uint8_t)c.code;
+                    jm.flags = 0; jm.z = z.data(); jm.y = ym1.data();
+                    pool.run(&jm, 1);
+                    for (size_t k = 0; k < w1b; ++k) mut_slab[k] ^= 0x5Au;
+                    jm.y = ym2.data();
+                    pool.run(&jm, 1);
+                    pool.set_w1_r4(false);
+                    jm.y = ym2_ref.data();
+                    pool.run(&jm, 1);
+                    size_t sdiff = 0;
+                    for (int i = 0; i < L; ++i) if (std::memcmp(&ym2[i], &ym2_ref[i], 4) != 0) ++sdiff;
+                    bool ok = (sdiff == 0);
+                    std::printf("  %-8s W1_R4 mutable-slab bypass (no IMMUTABLE_W1 flag): %zu / %d differ %s\n", c.name, sdiff, L, ok ? "PASS" : "FAIL");
                     if (!ok) ++fails;
                 }
                 pool.set_w1_r4(false);

@@ -334,7 +334,7 @@ struct NcxCpuExpertPool::Impl {
         }
         const CpuR4Blk* r4_blks = (iq_hoist && iq_r4dot != nullptr && !u_w1_r4.empty()) ? u_w1_r4[(size_t)u] : nullptr;
         uint8_t r4_kind = r4_blks ? u_w1_kind[(size_t)u] : 0;
-        if (!r4_blks && iq_hoist && iq_r4dot != nullptr && iq_r4.enable_w1 && b == 0) {
+        if (!r4_blks && iq_hoist && iq_r4dot != nullptr && iq_r4.enable_w1 && (j0.flags & NCX_CPUX_FLAG_IMMUTABLE_W1) && b == 0) {
             uint8_t ktmp = 0;
             const CpuR4Blk* built = iq_r4.get_or_build_w1(j0.c1, j0.slab, W1_ROWS, W1_COLS / 256, ktmp);
             if (whole && built) { r4_blks = built; r4_kind = ktmp; }
@@ -630,7 +630,10 @@ void NcxCpuExpertPool::submit(const NcxCpuExpertJob* jobs, int n) {
         for (int j = 0; j < n; ++j) I.sortbuf[(size_t)j] = {jobs[j].slab, j};
         std::sort(I.sortbuf.begin(), I.sortbuf.end());
         for (int j = 0; j < n; ++j) {
-            const bool same = j > 0 && I.sortbuf[(size_t)j].first == I.sortbuf[(size_t)j - 1].first && I.ulen.back() < Impl::UMAX;
+            const bool same = j > 0 && I.sortbuf[(size_t)j].first == I.sortbuf[(size_t)j - 1].first &&
+                              ((jobs[I.sortbuf[(size_t)j].second].flags & NCX_CPUX_FLAG_IMMUTABLE_W1) ==
+                               (jobs[I.sortbuf[(size_t)j - 1].second].flags & NCX_CPUX_FLAG_IMMUTABLE_W1)) &&
+                              I.ulen.back() < Impl::UMAX;
             if (!same) { I.ustart.push_back(j); I.ulen.push_back(0); }
             I.mem.push_back(I.sortbuf[(size_t)j].second);
             ++I.ulen.back();
@@ -706,6 +709,7 @@ void NcxCpuExpertPool::submit(const NcxCpuExpertJob* jobs, int n) {
         if (I.iq_r4dot != nullptr && I.iq_r4.enable_w1) {
             for (int u = 0; u < nu; ++u) {
                 const NcxCpuExpertJob& j0 = jobs[I.mem[(size_t)I.ustart[(size_t)u]]];
+                if (!(j0.flags & NCX_CPUX_FLAG_IMMUTABLE_W1)) continue;
                 uint8_t k = 0;
                 I.u_w1_r4[(size_t)u] = I.iq_r4.find_w1(j0.slab, j0.c1, k);
                 I.u_w1_kind[(size_t)u] = k;
