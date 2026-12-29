@@ -452,6 +452,9 @@ struct MidSpliceResult {
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#ifdef DeviceCapabilities
+#undef DeviceCapabilities
+#endif
 #include <psapi.h>
 #include <tlhelp32.h>
 #include <dbghelp.h>
