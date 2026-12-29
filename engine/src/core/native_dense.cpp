@@ -281,7 +281,7 @@ bool q8_soa_sm120_wants_inplace(const strata::TensorInfo& tensor, int n_in, int 
     return false;
 #endif
 }
-// The arena needs a second slice only when decode keeps a separate packed copy.
+// A Q8_0 matrix takes a second slice (or allocation) only when decode keeps a separate packed copy.
 bool arena_packed_copy(const strata::TensorInfo& tensor, int n_in, int n_out) {
     return tensor.type == 8 && tensor.name != "blk.1.ple_key.weight" &&
            strata::kernels::native_q8_0_packed_enabled() &&
@@ -290,6 +290,17 @@ bool arena_packed_copy(const strata::TensorInfo& tensor, int n_in, int n_out) {
            !q8_soa_sm120_wants_inplace(tensor, n_in, n_out) &&
            strata::kernels::native_q8_0_packed_eligible(n_in, n_out);
 }
+#ifdef STRATA_Q4_LITE
+// The packed decode copy `load` makes of a Q6_K / Q4_K / Q5_K / IQ4_XS matrix, 0 for none. It is its own allocation, never in the arena.
+uint64_t packed_k_bytes(const strata::TensorInfo& tensor, int n_in, int n_out) {
+    if (tensor.name == "blk.1.ple_key.weight" || n_in % 256 != 0 || n_in < 1024 || n_out < 512) return 0;
+    if (tensor.type == 14 && strata::kernels::native_q6_k_packed_enabled())
+        return strata::kernels::native_q6_k_packed_bytes(n_in, n_out);
+    if ((tensor.type == 12 || tensor.type == 13 || tensor.type == 23) && strata::kernels::native_q45_k_packed_enabled())
+        return strata::kernels::native_q45_k_packed_bytes((int) tensor.type, n_in, n_out);
+    return 0;
+}
+#endif
 struct DeviceFree { void operator()(void* p) const { if (p) cudaFree(p); } };
 using DevicePtr = std::unique_ptr<void, DeviceFree>;
 struct Pending {
@@ -340,7 +351,11 @@ bool NativeDense::weight_bytes_for(const std::vector<std::string>& shards, Weigh
         auto price_matrix = [&](uint64_t sz) -> uint64_t {
             return arena_on ? dense_arena_align_up(sz) : alloc_bytes(sz);
         };
+#ifdef STRATA_Q4_LITE
+        uint64_t total = 0, separate = 0;   // separate: the packed copies outside the arena
+#else
         uint64_t total = 0;
+#endif
         auto in_stage = [&](const std::string& name) {   // a blk.<l>. tensor of layers [lb, le); the rest belongs to every stage
             if (name.rfind("blk.", 0) != 0) return true;
             const long l = std::strtol(name.c_str() + 4, nullptr, 10);
@@ -392,8 +407,14 @@ bool NativeDense::weight_bytes_for(const std::vector<std::string>& shards, Weigh
                 }
                 const auto bytes = strata::kernels::native_mmvq_weight_bytes(tensor.type, (int) ref.ne0, (int) ref.ne1);
                 total += price_matrix(bytes);
+#ifdef STRATA_Q4_LITE
+                if (arena_packed_copy(tensor, (int) ref.ne0, (int) ref.ne1))
+                    total += price_matrix(bytes);
+                separate += alloc_bytes(packed_k_bytes(tensor, (int) ref.ne0, (int) ref.ne1));
+#else
                 if (arena_on && arena_packed_copy(tensor, (int) ref.ne0, (int) ref.ne1))
                     total += price_matrix(bytes);
+#endif
             }
         }
 #if defined(STRATA_USE_HIP)
@@ -407,7 +428,11 @@ bool NativeDense::weight_bytes_for(const std::vector<std::string>& shards, Weigh
                     continue;
                 if (ref.ne0 % 32 == 0 && ref.elements == ref.ne0 * ref.ne1) total += price_matrix((uint64_t) ref.elements / 32 * 34);
             }
+#ifdef STRATA_Q4_LITE
+        out = (arena_on ? dense_arena_granule_bytes(total) : total) + separate;
+#else
         out = arena_on ? dense_arena_granule_bytes(total) : total;
+#endif
         return true;
     } catch (const std::exception& error) {
         err = std::string("native dense: ") + error.what();
@@ -484,6 +509,9 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         uint64_t total = 0, hc_q8_bytes = 0, allocated = 0, hc_q8_skipped_bytes = 0, hc_q8_skipped = 0;
         size_t hc_q8_count = 0;
         std::vector<uint64_t> per_layer;
+#ifdef STRATA_Q4_LITE
+        uint64_t separate = 0;            // the packed copies outside the arena
+#endif
         uint64_t split_count = 0, split_tensors = 0, split_listed_tensors = 0;
         std::set<uint64_t> split_numbers;
         bool have_architecture = false;
@@ -825,6 +853,12 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                         }
                     }
                 }
+#ifdef STRATA_Q4_LITE
+                if (const uint64_t copy = packed_ptr ? bytes : packed ? packed_k_bytes(tensor, (int) ref.ne0, (int) ref.ne1) : 0) {
+                    if (!packed_ptr || !arena_on) separate += alloc_bytes(copy);
+                    if (const int64_t layer = layer_of(tensor.name); layer >= 0) per_layer[(size_t) layer] += copy;
+                }
+#endif
                 if (strata::core::manifest::enabled()) {   // STRATA_MANIFEST: the dense formats as held, and the packed copies
                     strata::core::manifest::instance().tensors("dense", strata::gguf_type_name((uint32_t) tensor.type), 1, bytes);
                     if (packed_ptr) strata::core::manifest::instance().tensors("dense_packed_copy", "Q8_0", 1, bytes);
@@ -1036,7 +1070,11 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         bytes_ = total + hc_q8_bytes;
         tensor_count_ = pending.size() + hc_q8_count;
         layer_bytes_ = std::move(per_layer);
+#ifdef STRATA_Q4_LITE
+        allocated_ = allocated + separate;
+#else
         allocated_ = allocated;
+#endif
         if (hc_q8_skipped != 0 && strata::core::manifest::enabled())   // STRATA_MANIFEST: what the stage filter did not copy
             strata::core::manifest::instance().tensors("dense_hc_q8_out_of_stage_not_copied", "Q8_0", hc_q8_skipped, hc_q8_skipped_bytes);
         if (hc_q8_env())
