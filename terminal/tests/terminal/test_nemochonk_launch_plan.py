@@ -125,7 +125,7 @@ class Vision(unittest.TestCase):
         self.assertNotIn(F.VISION_DEVICE_KEY, off)
 
     def test_the_rule_by_computer(self):
-        for gb, unified, want in ((8, False, "cpu"), (12, False, "cpu"), (16, False, "cpu"), (20, False, "cpu"), (24, False, "cpu"), (32, False, "cpu"), (48, False, "gpu"), (96, False, "gpu"), (0, True, "gpu")):
+        for gb, unified, want in ((8, False, "cpu"), (12, False, "cpu"), (16, False, "cpu"), (20, False, "cpu"), (22, False, "cpu"), (24, False, "gpu"), (32, False, "gpu"), (48, False, "gpu"), (96, False, "gpu"), (0, True, "gpu")):
             r = runner_for("nemochonk")
             comp = mock.Mock(main_vram_gb=gb, usable_gpus=[{"vram_gb": gb, "unified_gb": 64.0 if unified else None}], gpus=[])
             r._catalog = mock.Mock()
@@ -221,11 +221,11 @@ class AdoptAndModelFiles(unittest.TestCase):
         self.assertEqual(value(a, "--ctx"), "65536")
         self.assertEqual(value(a, "--dmtp5"), str(self.dir / F.DMTP5_FILE))
         self.assertEqual(value(a, "--vision"), str(self.dir / F.VISION_FILE))
-        self.assertEqual(value(a, "--vision-mode"), "cpu")                    # 24 GB discrete card: Vision defaults to CPU (<40 GB policy)
+        self.assertEqual(value(a, "--vision-mode"), "gpu")                    # 24 GB discrete card: Vision defaults to GPU (unified >=24 GB policy)
         for bad in ("--mtp", "--mmproj", "--gpus", "--promote", "--elastic"):
             self.assertNotIn(bad, a)
         self.assertEqual(cfg[F.DMTP5_CONFIG_KEY], str(self.dir / F.DMTP5_FILE))
-        self.assertEqual((cfg[F.VISION_DEVICE_KEY], cfg[F.VISION_RAM_KEY]), ("cpu", 1.62))      # 24 GB discrete card: CPU vision (1.62 GiB RAM)
+        self.assertEqual((cfg[F.VISION_DEVICE_KEY], cfg[F.VISION_RAM_KEY]), ("gpu", 0.0))      # 24 GB discrete card: GPU vision (0 GiB RAM)
         self.assertEqual(cfg["tokenizer"], str(self.dir / F.SERVE_TOKENIZER_DIR))          # serve reads (and writes) its own folder; the download folder tokenizer/ keeps the Hugging Face files
         self.assertEqual(cfg["backend"], "cuda")
 
@@ -269,21 +269,21 @@ class CatalogRows(unittest.TestCase):
         table = S_.model_table(hw)
         fam = next(f for f in table if f["family"] == "nemochonk")
         sizes = {s["model"]: s for s in fam["sizes"]}
-        self.assertEqual(set(sizes), {"Ultra", "Compact", "CHiPS-Ultra", "CHiPS-Compact"})
+        self.assertEqual(set(sizes), set(F.offered_builds()))
         self.assertEqual(sizes["Compact"]["nemochonk"]["tier"], "C")                    # an 8 GB card with 32 GB of RAM: part of the experts is read from the SSD
-        self.assertTrue(sizes["Compact"]["nemochonk"]["recommended"])
+        self.assertTrue(sizes["GSQ-RCO-IQ2_XXS"]["nemochonk"]["recommended"])          # recommended GGUF on tight 8 GB + 32 GB RAM
         self.assertEqual(sizes["Compact"]["on_this_pc"], "may run slower")
         self.assertGreater(sizes["Ultra"]["download_gb"], sizes["Compact"]["download_gb"])
         big = S_.model_table({"ram_gb": 128.0, "gpus": [{"vendor": "nvidia", "name": "RTX PRO 6000", "vram_gb": 96.0, "usable": True, "arch": "120"}], "mac": False})
         sizes2 = {s["model"]: s for f in big if f["family"] == "nemochonk" for s in f["sizes"]}
         self.assertEqual(sizes2["Ultra"]["on_this_pc"], "fits")
         self.assertEqual(sizes2["Ultra"]["nemochonk"]["tier"], "A")
-        self.assertTrue(sizes2["Ultra"]["nemochonk"]["recommended"])
-        # Live ram_available_gb in hw drives Ultra vs Compact recommendation in strata_mcp.model_table
+        self.assertTrue(sizes2["GSQ-RCO-IQ3_S"]["nemochonk"]["recommended"])            # smartest recommended GGUF on 96 GB card
+        # Live ram_available_gb in hw drives recommendation in strata_mcp.model_table (GSQ-RCO-IQ3_S fits 24 GB + 32 GB live RAM; tight 16 GB live RAM drops to smaller GSQ-RCO)
         tight = S_.model_table({"ram_gb": 48.0, "ram_available_gb": 32.0,
                                 "gpus": [{"vendor": "nvidia", "name": "RTX 3090", "vram_gb": 24.0, "usable": True, "arch": "86"}], "mac": False})
         sizes3 = {s["model"]: s for f in tight if f["family"] == "nemochonk" for s in f["sizes"]}
-        self.assertTrue(sizes3["Compact"]["nemochonk"]["recommended"])
+        self.assertTrue(sizes3["GSQ-RCO-IQ3_S"]["nemochonk"]["recommended"])
         self.assertFalse(sizes3["Ultra"]["nemochonk"]["recommended"])
 
 

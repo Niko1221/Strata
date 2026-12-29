@@ -753,6 +753,32 @@ class WindowsSyclArchGate(unittest.TestCase):
             ok, _ = vpm.check_folder(str(good_pkg))
             self.assertEqual(ok, [])
 
+    def test_q4_lite_verify_max_t_gate_covers_linux_aarch64_cuda(self):
+        import tarfile
+        import types
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            def make_tar(name: str, bjson: dict) -> Path:
+                p = root / name
+                bj = root / (name + ".BUILD.json")
+                bj.write_text(json.dumps(bjson), encoding="utf-8")
+                with tarfile.open(p, "w:gz") as tf:
+                    tf.add(bj, arcname="BUILD.json")
+                return p
+
+            entry = types.SimpleNamespace(shape="q4_lite", platform="linux-aarch64", backend="cuda", url="strata-q4-lite-spark.tar.gz")
+            low_tar = make_tar("low.tar.gz", {"verify_max_t": 8, "kv_stream_chunk_guard": True})
+            bad_low = cr.q4_lite_build_info_problems("strata-feed-linux-aarch64.json", entry, low_tar)
+            self.assertTrue(any("verify_max_t=8 < 128" in m for m in bad_low), bad_low)
+
+            no_guard_tar = make_tar("noguard.tar.gz", {"verify_max_t": 128})
+            bad_guard = cr.q4_lite_build_info_problems("strata-feed-linux-aarch64.json", entry, no_guard_tar)
+            self.assertTrue(any("kv_stream_chunk_guard" in m for m in bad_guard), bad_guard)
+
+            good_tar = make_tar("good.tar.gz", {"verify_max_t": 128, "kv_stream_chunk_guard": True})
+            self.assertEqual(cr.q4_lite_build_info_problems("strata-feed-linux-aarch64.json", entry, good_tar), [])
+
 
 if __name__ == "__main__":
     unittest.main()

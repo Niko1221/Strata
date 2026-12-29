@@ -168,6 +168,62 @@
    "drafter": false,
    "tier": "full",
    "pins": "hy4/SQ-64"
+  },
+  "qwen4-q3k": {
+   "family": "qwen4",
+   "title": "Qwen4-35B-A3B GSQ-RCO Q3_K (ISTA-DASLab GGUF, 3.5 bpw)",
+   "gb": 27.6,
+   "drafter": true,
+   "pins": "qwen4/Q3_K",
+   "priority": 1,
+   "launch_args": [
+    "--family",
+    "qwen4-35b-a3b",
+    "--model",
+    "GSQ-RCO-Q3_K"
+   ]
+  },
+  "qwen4-q4ks": {
+   "family": "qwen4",
+   "title": "Qwen4-35B-A3B GSQ-RCO Q4_K_S (ISTA-DASLab GGUF, 4.5 bpw)",
+   "gb": 31.9,
+   "drafter": true,
+   "pins": "qwen4/Q4_K_S",
+   "priority": 1,
+   "launch_args": [
+    "--family",
+    "qwen4-35b-a3b",
+    "--model",
+    "GSQ-RCO-Q4_K_S"
+   ]
+  },
+  "qwen4-ud-q4kxl": {
+   "family": "qwen4",
+   "title": "Qwen4-35B-A3B Unsloth UD-Q4_K_XL (GGUF)",
+   "gb": 35.8,
+   "drafter": true,
+   "pins": "qwen4/UD-Q4_K_XL",
+   "priority": 2,
+   "launch_args": [
+    "--family",
+    "qwen4-35b-a3b",
+    "--model",
+    "UD-Q4_K_XL"
+   ]
+  },
+  "qwen4-iq3xxs": {
+   "family": "qwen4",
+   "title": "Qwen4-35B-A3B GSQ-RCO IQ3_XXS (ISTA-DASLab GGUF, 3.25 bpw)",
+   "gb": 26.5,
+   "drafter": true,
+   "pins": "qwen4/IQ3_XXS",
+   "priority": 2,
+   "launch_args": [
+    "--family",
+    "qwen4-35b-a3b",
+    "--model",
+    "GSQ-RCO-IQ3_XXS"
+   ]
   }
  },
  "boxes": {

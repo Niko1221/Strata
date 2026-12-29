@@ -1,7 +1,8 @@
 /** Strata's output-budget correction for the staged pi-ai copy. */
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { patchStagedFile } from './harness-patch.mjs';
 
 export const HARNESS_BUDGET_PATCH = Object.freeze({
   id: 'strata-pi-ai-context-safety-v2',
@@ -25,31 +26,7 @@ const newClamp = `const remaining = model.contextWindow - estimateContextTokens(
  * provenance entry; the caller records it when writing the bundle manifest.
  * A repeat application or any unknown package/source fails before writing.
  */
-export function patchStagedHarnessBudget(stagedRoot) {
-  const fail = message => { throw new Error(`Harness output-budget patch: ${message}`); };
-  const root = realpathSync(resolve(stagedRoot));
-  const packageDir = join(root, 'node_modules', '@earendil-works', 'pi-ai');
-  const target = join(root, HARNESS_BUDGET_PATCH.file);
-  let manifest, before;
-  try {
-    manifest = JSON.parse(readFileSync(join(packageDir, 'package.json'), 'utf8'));
-    // Flattening must have removed links; never write through a shared source file.
-    if (realpathSync(target) !== target || !lstatSync(target).isFile() || lstatSync(target).nlink !== 1)
-      fail('expected an unlinked staged module');
-    before = readFileSync(target);
-  } catch (error) {
-    fail(`cannot read a standalone staged pi-ai dependency (${error.message})`);
-  }
-  if (manifest?.name !== HARNESS_BUDGET_PATCH.package || manifest?.version !== HARNESS_BUDGET_PATCH.version)
-    fail('expected @earendil-works/pi-ai 1.1.0; review the patch before staging a different dependency');
-  if (sha256(before) !== HARNESS_BUDGET_PATCH.beforeSha256)
-    fail('unexpected simple-options.js SHA-256; review the dependency source before staging');
-  const source = before.toString('utf8');
-  if (source.split(oldClamp).length !== 2) fail('expected exactly one known context clamp');
-  const after = Buffer.from(source.replace(oldClamp, newClamp));
-  writeFileSync(target, after);
-  return { ...HARNESS_BUDGET_PATCH, afterSha256: sha256(after) };
-}
+export const patchStagedHarnessBudget = stagedRoot => patchStagedFile('output-budget', HARNESS_BUDGET_PATCH, [[oldClamp, newClamp]], stagedRoot);
 
 /** Verify the staged bytes before every desktop bundle, including a reused local stage. */
 export function prepareStagedHarnessBudget(stagedRoot) {

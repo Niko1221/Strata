@@ -24,7 +24,7 @@ class Switch(unittest.TestCase):
     def test_the_ship_set_is_cuda_on_windows_and_linux_the_spark_and_the_mac(self):
         self.assertEqual(set(F.SHIPPED_BACKENDS), {"windows-x86_64", "linux-x86_64", "linux-aarch64", "macos-arm64"})
         shipped = {(row, b) for row, bs in F.SHIPPED_BACKENDS.items() for b, on in bs.items() if on}
-        self.assertEqual(shipped, {("windows-x86_64", "cuda"), ("windows-x86_64", "hip"), ("windows-x86_64", "sycl"), ("linux-x86_64", "cuda"), ("linux-x86_64", "hip"),
+        self.assertEqual(shipped, {("windows-x86_64", "cuda"), ("windows-x86_64", "hip"), ("windows-x86_64", "sycl"), ("linux-x86_64", "cuda"), ("linux-x86_64", "hip"), ("linux-x86_64", "sycl"),
                                    ("linux-aarch64", "cuda"), ("macos-arm64", "metal")})
         for bs in F.SHIPPED_BACKENDS.values():
             self.assertEqual(set(bs), set(F.BACKENDS))
@@ -44,18 +44,19 @@ class Switch(unittest.TestCase):
         self.assertTrue(F.backend_shipped("hip", "win32", "AMD64", env))
         self.assertTrue(F.backend_shipped("sycl", "win32", "AMD64", env))
         self.assertTrue(F.backend_shipped("hip", "linux", "x86_64", env))
-        for plat, mach, backend in (("linux", "x86_64", "sycl"), ("linux", "aarch64", "hip"), ("linux", "aarch64", "sycl"), ("win32", "AMD64", "metal"), ("darwin", "arm64", "cuda"),
+        self.assertTrue(F.backend_shipped("sycl", "linux", "x86_64", env))
+        for plat, mach, backend in (("linux", "aarch64", "hip"), ("linux", "aarch64", "sycl"), ("win32", "AMD64", "metal"), ("darwin", "arm64", "cuda"),
                                     ("darwin", "arm64", "hip"), ("darwin", "arm64", "sycl")):
             self.assertFalse(F.backend_shipped(backend, plat, mach, env), (plat, backend))
         self.assertEqual(F.shipped_backends("win32", "AMD64", env), ("cuda", "hip", "sycl"))
-        self.assertEqual(F.shipped_backends("linux", "x86_64", env), ("cuda", "hip"))
+        self.assertEqual(F.shipped_backends("linux", "x86_64", env), ("cuda", "hip", "sycl"))
         self.assertEqual(F.shipped_backends("darwin", "arm64", env), ("metal",))
 
     def test_flipping_one_value_turns_a_backend_on(self):
-        with mock.patch.dict(F.SHIPPED_BACKENDS["linux-x86_64"], {"sycl": True}):
-            self.assertTrue(F.backend_shipped("sycl", "linux", "x86_64", {}))
-            self.assertEqual(F.shipped_backends("linux", "x86_64", {}), ("cuda", "hip", "sycl"))
-        self.assertFalse(F.backend_shipped("sycl", "linux", "x86_64", {}))
+        with mock.patch.dict(F.SHIPPED_BACKENDS["linux-aarch64"], {"hip": True}):
+            self.assertTrue(F.backend_shipped("hip", "linux", "aarch64", {}))
+            self.assertEqual(F.shipped_backends("linux", "aarch64", {}), ("cuda", "hip"))
+        self.assertFalse(F.backend_shipped("hip", "linux", "aarch64", {}))
 
     def test_an_older_macos_is_not_offered_the_metal_row(self):
         with mock.patch.object(F, "platform_key", return_value="macos-arm64"):
@@ -131,27 +132,29 @@ class Gate(unittest.TestCase):
 
 
 class IntelArc(unittest.TestCase):
-    """Intel Arc (the B70) is shipped on Windows only in 0.2.35 (the ncsy engine has --serve); every other row says the same sentence."""
+    """Intel Arc (the B70) ships on Windows and Linux x86_64 (P11); every other row says the same sentence."""
 
     def test_family(self):
         self.assertEqual(F.SYCL_LATER_WORDS, "Coming in a later version.")
         for row, backends in F.SHIPPED_BACKENDS.items():
-            self.assertEqual(backends["sycl"], row == "windows-x86_64", row)
+            self.assertEqual(backends["sycl"], row in ("windows-x86_64", "linux-x86_64"), row)
         self.assertTrue(F.backend_shipped("sycl", "win32", "AMD64", {}))
-        for plat, mach in (("linux", "x86_64"), ("linux", "aarch64"), ("darwin", "arm64")):
+        self.assertTrue(F.backend_shipped("sycl", "linux", "x86_64", {}))
+        for plat, mach in (("linux", "aarch64"), ("darwin", "arm64")):
             self.assertFalse(F.backend_shipped("sycl", plat, mach, {}), plat)
             self.assertEqual(F.not_shipped_words("sycl", plat, mach), "Coming in a later version.")
         self.assertIn("AMD", F.not_shipped_words("hip", "linux", "aarch64"))                 # the other backends keep their own wording
-        self.assertTrue(F.backend_shipped("sycl", "linux", "x86_64", {F.BACKENDS_ENV: "sycl"}))   # the developer's way in
+        self.assertTrue(F.backend_shipped("sycl", "linux", "aarch64", {F.BACKENDS_ENV: "sycl"}))   # the developer's way in
         self.assertFalse(F.backend_shipped("hip", "linux", "x86_64", {F.BACKENDS_ENV: "sycl"}))
 
     def test_the_ship_set_rows_exist_with_their_current_values(self):
         self.assertEqual(set(F.SHIPPED_BACKENDS), {"windows-x86_64", "linux-x86_64", "linux-aarch64", "macos-arm64"})
         self.assertEqual({(r, b) for r, bs in F.SHIPPED_BACKENDS.items() for b, on in bs.items() if on}, {("windows-x86_64", "cuda"), ("windows-x86_64", "hip"), ("windows-x86_64", "sycl"), ("linux-x86_64", "cuda"),
-                                                                                                      ("linux-x86_64", "hip"), ("linux-aarch64", "cuda"), ("macos-arm64", "metal")})
+                                                                                                      ("linux-x86_64", "hip"), ("linux-x86_64", "sycl"), ("linux-aarch64", "cuda"), ("macos-arm64", "metal")})
         self.assertFalse(hasattr(__import__("strata_control.intel_app", fromlist=["x"]), "NEMOCHONK_SYCL_WINDOWS_SHIPPED"))      # the Intel route switch is gone
 
-    @mock.patch.dict(F.SHIPPED_BACKENDS["windows-x86_64"], {"sycl": False})    # the closed Intel route is what these tests pin; Windows ships it now
+    @mock.patch.dict(F.SHIPPED_BACKENDS["linux-x86_64"], {"sycl": False})
+    @mock.patch.dict(F.SHIPPED_BACKENDS["windows-x86_64"], {"sycl": False})    # the closed Intel route is what these tests pin; Windows & Linux x86_64 ship it now
     def test_the_intel_route_is_closed_everywhere(self):
         from strata_control import intel_app
         for plat in ("linux", "win32", "darwin"):
@@ -161,7 +164,8 @@ class IntelArc(unittest.TestCase):
         with mock.patch.dict(os.environ, {F.BACKENDS_ENV: "sycl"}):
             self.assertTrue(intel_app.route_here("nemochonk", "linux"))
 
-    @mock.patch.dict(F.SHIPPED_BACKENDS["windows-x86_64"], {"sycl": False})    # the closed Intel route is what these tests pin; Windows ships it now
+    @mock.patch.dict(F.SHIPPED_BACKENDS["linux-x86_64"], {"sycl": False})
+    @mock.patch.dict(F.SHIPPED_BACKENDS["windows-x86_64"], {"sycl": False})    # the closed Intel route is what these tests pin; Windows & Linux x86_64 ship it now
     def test_setup_does_not_offer_it_and_refuses_with_the_sentence(self):
         with mock.patch.dict(os.environ, {F.SHOW_ENV: "1"}):
             os.environ.pop(F.BACKENDS_ENV, None)
@@ -173,12 +177,14 @@ class IntelArc(unittest.TestCase):
                                                    F.FAMILY, {"index": 0, "name": "Arc B580", "vram_gb": 12.0}, False, [], None, [], 8080, 32.0, None)
             self.assertEqual(said, ["Coming in a later version."])
 
-    @mock.patch.dict(F.SHIPPED_BACKENDS["windows-x86_64"], {"sycl": False})    # the closed Intel route is what these tests pin; Windows ships it now
+    @mock.patch.dict(F.SHIPPED_BACKENDS["linux-x86_64"], {"sycl": False})
+    @mock.patch.dict(F.SHIPPED_BACKENDS["windows-x86_64"], {"sycl": False})    # the closed Intel route is what these tests pin; Windows & Linux x86_64 ship it now
     def test_the_launcher_says_it_too(self):
         notes = S.check_nemochonk(S.LaunchSettings(family="nemochonk", model="Compact"), vram_gb=12.0, ram_gb=32.0, vendor="intel", cards=[])
         self.assertTrue(any(n.text == "Coming in a later version." for n in notes))
 
-    @mock.patch.dict(F.SHIPPED_BACKENDS["windows-x86_64"], {"sycl": False})    # the closed Intel route is what these tests pin; Windows ships it now
+    @mock.patch.dict(F.SHIPPED_BACKENDS["linux-x86_64"], {"sycl": False})
+    @mock.patch.dict(F.SHIPPED_BACKENDS["windows-x86_64"], {"sycl": False})    # the closed Intel route is what these tests pin; Windows & Linux x86_64 ship it now
     def test_the_model_row_is_not_offered_with_the_sentence(self):
         from tools import strata_mcp
         hw = {"ram_gb": 32.0, "gpus": [{"vendor": "intel", "name": "Intel Arc B580", "vram_gb": 12.0, "usable": True, "arch": "xe2"}], "mac": False}

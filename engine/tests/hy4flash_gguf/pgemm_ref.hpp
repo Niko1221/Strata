@@ -15,10 +15,10 @@
 
 namespace pgref {
 
-constexpr int kQ8_0 = 8, kQ4_K = 12, kQ6_K = 14;
+constexpr int kQ8_0 = 8, kQ4_K = 12, kQ6_K = 14, kQ1_0 = 41;
 
-inline int block_elems(int t) { return t == kQ8_0 ? 32 : 256; }
-inline int block_bytes(int t) { return t == kQ8_0 ? 34 : (t == kQ4_K ? 144 : 210); }
+inline int block_elems(int t) { return t == kQ8_0 ? 32 : (t == kQ1_0 ? 128 : 256); }
+inline int block_bytes(int t) { return t == kQ8_0 ? 34 : (t == kQ4_K ? 144 : (t == kQ1_0 ? 18 : 210)); }
 inline std::size_t row_bytes(int t, int64_t k) { return static_cast<std::size_t>(k / block_elems(t)) * block_bytes(t); }
 
 /// IEEE binary16 -> double, subnormals kept.
@@ -65,6 +65,9 @@ inline void dequant_block(int type, const uint8_t* b, double* y) {
     if (type == kQ8_0) {
         const double d = half_to_double(rd16(b));
         for (int i = 0; i < 32; ++i) y[i] = d * static_cast<int8_t>(b[2 + i]);
+    } else if (type == kQ1_0) {
+        const double d = half_to_double(rd16(b));
+        for (int i = 0; i < 128; ++i) y[i] = ((b[2 + (i >> 3)] >> (i & 7)) & 1u) ? d : -d;
     } else if (type == kQ4_K) {
         const double d = half_to_double(rd16(b)), dmin = half_to_double(rd16(b + 2));
         const uint8_t* sc = b + 4;
@@ -217,6 +220,12 @@ inline void random_block(Rng& r, int type, uint8_t* b, int style) {
         }
         if (style == 2)
             for (int i = 0; i < 32; ++i) b[2 + i] = static_cast<uint8_t>(static_cast<int8_t>(r.range(-127, 127)));
+    } else if (type == kQ1_0) {
+        wr16(b, dval(0));
+        if (style == 1) {
+            const uint8_t pat = (r.u() & 1) ? 0xff : 0x00;
+            for (int i = 0; i < 16; ++i) b[2 + i] = pat;
+        }
     } else if (type == kQ4_K) {
         wr16(b, dval(0));
         wr16(b + 2, style == 2 ? dval(1) : dval(1));

@@ -1,10 +1,10 @@
 # Unsloth's K-quants and Q8_0: formats, kernels and quality
 
-This page covers Unsloth's files of the model ([unsloth/Qwen3.8-Flash-Next-GGUF](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF),
+This page covers Unsloth's files of Qwen3.8-Flash-Next ([unsloth/Qwen3.8-Flash-Next-GGUF](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF),
 revision `38bb39e`; the repository's head `766911a` has the same files, byte for byte): what each file stores in
 each layer, which of Strata's kernels run those formats on each kind of hardware, and how close each file comes to
 the Q8_0 reference. Setup and the per-file details: [UD-Q4_K_XL](UNSLOTH_Q4.md), [UD-Q6_K_XL](UNSLOTH_Q6.md),
-[MODELS.md](MODELS.md).
+[MODELS.md](MODELS.md). For **Qwen4-35B-A3B** GGUF builds — including ISTA-DASLab's GSQ-RCO K builds (`Q3_K_XXS`, `Q3_K`, `Q3_K_XL`, `Q4_K_S`) and Unsloth's full `UD-*` / `Q8_0` catalog — see [QWEN4_35B.md](QWEN4_35B.md).
 
 ## What each file stores
 

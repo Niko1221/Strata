@@ -55,6 +55,50 @@ const cases = {
     assert.ok(!JSON.stringify(clean).includes("data:image/png"), "the full data URL is still dropped");
     assert.deepEqual(H.cleanMessages(convo())[0].images, [{name: "a.png"}], "a record saved before thumbnails still cleans to the name alone");
   },
+  markdown_preserves_roles_and_source_without_private_details() {
+    const nested = H.chatMarkdown([{role:"user", text:"literal boundary"}], "Model");
+    const messages = [
+      {role:"user", text:"  שלום 🌿\r\n## You\r\n" + nested},
+      {role:"assistant", text:"## Evidence\nA\n## Evidence\nB\n## You\n<details><summary>Thinking</summary>text</details>\n\n"},
+      {role:"user", text:""},
+      {role:"assistant", text:"~~~html\n<p>未完成", stopped:true, interrupted:true},
+      {role:"user", text:"continue"},
+      {role:"assistant", text:"````js\n```\n  ", stopped:true},
+      {role:"assistant", text:""}
+    ];
+    const source = messages.map((m) => ({...m}));
+    Object.assign(source[1], {reasoning:"private-note", tools:[{tool:"read", arguments:{path:"private-path"}, result:"private-result"}]});
+    source[0].files = [{name:"attachment", text:"file-bytes"}];
+    for (const include of [false, true]) {
+      const md = H.chatMarkdown(source, "You", include);
+      for (const secret of ["private-note", "private-path", "private-result"]) assert.equal(md.includes(secret), include);
+      assert.ok(!md.includes("file-bytes"));
+      assert.ok(md.includes("未完成\n~~~\n\n*Interrupted*"));
+      assert.ok(md.includes("  \n````\n\n*Stopped*"));
+      const actual = H.parseChatMarkdown(md, 99, 0.1);
+      assert.deepEqual(actual.messages, messages.map((m) => ({...m, time:99})));
+      assert.ok(!actual.review);
+      assert.equal(H.parseChatMarkdown(md.slice(0, -5)), null, "never guess roles after truncation");
+      assert.equal(H.parseChatMarkdown(md.replace("strata-turn user", "strata-turn system")), null);
+      assert.equal(H.parseChatMarkdown(md.replace("chat:1", "chat:2")), null);
+    }
+  },
+  markdown_does_not_open_a_new_fence_after_a_list_or_inline_code() {
+    for (const text of ["1. ```py\n   print(1)\n   ```", "```literal```"]) {
+      const md = H.chatMarkdown([{role:"assistant", text}], "Model");
+      assert.ok(md.includes(text + "\n\n<!-- /strata-chat -->"));
+      assert.equal(H.parseChatMarkdown(md).messages[0].text, text);
+    }
+  },
+  legacy_markdown_requires_review_for_ambiguous_speakers() {
+    const body = "## Evidence\nA\n\n## You\n\nquoted\n\n## Evidence\nB";
+    const prefix = "## You\n\nQuestion\n\n## Model\n\n";
+    assert.ok(!H.parseChatMarkdown(prefix + "Answer").review);
+    const c = H.parseChatMarkdown(prefix + body);
+    assert.deepEqual(c.review.map((s) => s.role), ["user", "assistant", "section", "user", "section"]);
+    c.review[3].role = "section";
+    assert.deepEqual(H.legacyMessages(c.review, c.time).map((m) => [m.role, m.text]), [["user", "Question"], ["assistant", body]]);
+  },
   import_parses_a_saved_export_back() {
     // the shape the composer's "Save this chat as Markdown" writes (app.js): `## You` then `## <model>`,
     // thinking and tool calls as <details> blocks

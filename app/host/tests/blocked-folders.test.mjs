@@ -4,11 +4,12 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { blockedForms, checkFolder } from '../server/agent/blocked-folders.mjs';
-import { BLOCKED_REASON, apply, blockedFolderIn, pathForm } from '../server/agent/plugins/strata-gate.mjs';
+import { blockedForms, checkFolder, shortName } from '../server/agent/blocked-folders.mjs';
+import { BLOCKED_REASON, blockedFolderIn, pathForm } from '../server/agent/closed-places.mjs';
+import { apply } from '../server/agent/plugins/strata-gate.mjs';
 import { createAgentTools } from '../server/agent/tools-settings.mjs';
 import { buildProfile } from '../server/agent/profile.mjs';
 import { TurnProjector } from '../server/agent/events.mjs';
@@ -34,6 +35,54 @@ test('the spellings that reach the same folder', () => {
   const [d] = win(['E:\\']);
   assert.deepEqual(d.forms.sort(), ['/mnt/e', 'e:']);
   assert.equal(pathForm('C:\\Work\\..\\Private\\.\\a.txt'), 'c:/private/a.txt');
+});
+
+test('the short name is asked from Windows once for a file or folder, and again when another one stands there', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'short-')), f = join(dir, 'saved keys.json'); t.after(() => rmSync(dir, { recursive: true, force: true })); let n = 0, answer = 'C:\\A\\SAVEDK~1.JSO';
+  const ask = () => shortName(f, () => (n++, { stdout: answer + '\r\n' }));
+  ask(); assert.equal(ask(), answer); assert.equal(n, 1, 'not there yet: asked once');
+  writeFileSync(f, '1'); ask(); assert.equal(ask(), answer); assert.equal(n, 2, 'made in between: asked again, once');
+  mkdirSync(join(dir, 'x')); renameSync(f, join(dir, 'x', 'old')); writeFileSync(f, '2'); answer = 'C:\\A\\SAVEDK~2.JSO'; assert.equal(ask(), answer, 'another file under the name'); assert.equal(n, 3);
+  answer = ''; const g = join(dir, 'x'); assert.equal(shortName(g, () => (n++, { stdout: '' })), null); shortName(g, () => (n++, { stdout: '' })); assert.equal(n, 5, 'no answer is not kept');
+});
+
+test('a folder on a share has no short name to ask for: no program is started for it', () => {
+  let n = 0; assert.equal(shortName('\\\\127.0.0.1\\files\\private', () => (n++, { stdout: '' })), null); assert.equal(n, 0);
+});
+
+test('Windows path checks and 8.3 short-name lookup block illegal characters and cmd.exe injection', t => {
+  for (const bad of ['D:\\Private") & echo PWNED', 'D:\\Private"&calc', '""D:\\Private""', 'D:\\Private*', 'D:\\Private<x>', 'D:\\Private|x', 'D:\\Private?', 'D:\\Private\n&calc', 'D:\\Private\r&calc', 'D:\\Private\0']) {
+    assert.ok(checkFolder(bad, 'win32').error, bad);
+    let n = 0;
+    assert.equal(shortName(bad, () => (n++, { stdout: 'D:\\PWNED\r\n' })), null, bad);
+    assert.equal(n, 0, 'cmd.exe must not be started for: ' + bad);
+  }
+  const seen = [];
+  assert.equal(shortName('D:\\Private%TEMP%', (cmd, argv, opts) => { seen.push({ cmd, argv, opts }); return { stdout: 'D:\\PRIVAT~1\r\n' }; }), 'D:\\PRIVAT~1');
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].cmd, 'cmd.exe');
+  assert.deepEqual(seen[0].argv, ['/d', '/c', 'for %I in ("%STRATA_SHORT_PATH%") do @echo %~sI']);
+  assert.equal(seen[0].opts.env.STRATA_SHORT_PATH, 'D:\\Private%TEMP%');
+  if (process.platform === 'win32') {
+    const dir = mkdtempSync(join(tmpdir(), 'strata-short-sec-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3 }));
+    const spaces = join(dir, 'Private Files'); mkdirSync(spaces);
+    const resolvedSpaces = shortName(spaces);
+    assert.ok(resolvedSpaces && /^[A-Za-z]:\\/.test(resolvedSpaces), `expected drive path, got ${resolvedSpaces}`);
+    const marker = join(dir, 'pwned.txt');
+    for (const payload of [`D:\\Private") & echo X > "${marker}"`, `D:\\Private"&echo X > "${marker}"`]) {
+      assert.equal(shortName(payload), null, payload);
+    }
+    assert.equal(existsSync(marker), false, 'injection payload must never create a file');
+    for (const tricky of ['100%', 'Private%TEMP%', 'a & echo PWNED', 'a)&echo PWNED']) {
+      const sub = join(dir, tricky);
+      mkdirSync(sub);
+      const out = shortName(sub);
+      assert.ok(out && /^[A-Za-z]:\\/.test(out), `expected drive path for ${tricky}, got ${out}`);
+      assert.notEqual(out, process.env.TEMP, `${tricky} must not expand %TEMP%`);
+      assert.notEqual(out.trim(), 'PWNED', `${tricky} must not execute echo`);
+    }
+  }
 });
 
 test('a call that names a blocked folder in any argument is found; near misses are not', () => {
@@ -103,5 +152,13 @@ test('the reply says which folder was blocked, once, in the person\'s language',
   const line = out.filter(f => f.type === 'delta');
   assert.equal(line.length, 1);
   assert.deepEqual({ key: line[0].key, values: line[0].values, text: line[0].text },
-    { key: 'Blocked: {0} is in your blocked folders (Settings → Tools).', values: ['D:\\Private Files'], text: '\n\nBlocked: D:\\Private Files is in your blocked folders (Settings → Tools).' });
+    { key: 'Blocked: {0} is in your blocked folders (Settings → Tools).', values: ['D:\\Private Files'], text: '\n\nBlocked: D:\\Private Files is in your blocked folders (Settings → Tools).\n\n' });
+});
+
+test('a folder blocked while a session runs is closed from its next call on, and stays closed while the settings file cannot be read', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'strata-blocknow-')), folder = join(dir, 'private'), settings = join(dir, 'custom-tools.json'); t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3 })); mkdirSync(folder);
+  let handler = null; apply({ on: (name, fn) => { if (name === 'tools/pre-execute') handler = fn; }, inject: () => {}, sessions: { get: () => null }, permissionPresets: { current: () => 'strata-bypass' }, approval: { overrideOf: () => null } }, { blocked: [], settings });
+  const read = async () => (await handler({ name: 'read', arguments: { file_path: join(folder, 'a.txt') }, agent: { session: { header: {}, append: () => {} } } }, async () => ({ kind: 'allow' }))).kind;
+  assert.equal(await read(), 'allow'); writeFileSync(settings, JSON.stringify({ blocked: blockedForms([folder]) })); assert.equal(await read(), 'deny');
+  writeFileSync(settings, '{"blocked": ['); assert.equal(await read(), 'deny', 'half written'); rmSync(settings); assert.equal(await read(), 'deny', 'gone for a moment');
 });

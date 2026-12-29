@@ -60,7 +60,7 @@ if(['make-it-yours','ready'].includes(process.env.STRATA_ONBOARDING_START)){
   stage('ready');setup.complete=true;
   if(process.env.STRATA_ONBOARDING_SCENARIO==='telemetry'){
    const series=(base,amplitude)=>Array.from({length:60},(_,i)=>Math.round((base+Math.sin(i/6)*amplitude)*100)/100);
-   native.instances[0].phase='generating';native.instances[0].metrics={time:Date.now()/1000,engine:{max_context:32768,expert_slots:64,experts:256,expert_cache_mib:8192},live:{state:'generating',running:1,queued:0,prompt_tokens:4096,generated:128,max_tokens:512,tok_s:24.8,prefill_tok_s_mean:642},requests:[{id:'fixture-request',time:Date.now()/1000-40,prompt_tokens:2048,reused:1024,output_tokens:360,decode_tok_s:24,duration_s:15,prompt_ms:1600}],totals:{requests:1,prompt_tokens:2048,reused:1024,output_tokens:360,prompt_ms:1600,decode_ms:15000},hardware:{cpu:34,ram_used:24*1024**3,ram_total:128*1024**3,gpu_util:78,gpu_mem_used:18*1024**3,gpu_mem_total:24*1024**3,gpu_temp:63,gpu_power:185,gpu_power_limit:450,gpu_pcie_gen:4,gpu_pcie_gen_max:4,gpu_pcie_width:16,gpu_pcie_rx_mb:240,disk_read_mb:180,disk_write_mb:12},history:{tok_s:series(24,3),prefill_tok_s_mean:series(640,85),gpu_util:series(78,9),gpu_mem_used:series(18*1024**3,0.3*1024**3),gpu_temp:series(62,2),gpu_power:series(185,18),gpu_pcie_rx_mb:series(240,40),cpu:series(34,7),ram_used:series(24*1024**3,0.3*1024**3),disk_read_mb:series(180,40)}};
+   native.instances[0].phase='generating';native.instances[0].metrics={simulated:true,time:Date.now()/1000,engine:{max_context:32768,expert_slots:64,experts:256,expert_cache_mib:8192},live:{state:'generating',running:1,queued:0,prompt_tokens:4096,generated:128,max_tokens:512,tok_s:24.8,prefill_tok_s_mean:642},requests:[{id:'fixture-request',time:Date.now()/1000-40,prompt_tokens:2048,reused:1024,output_tokens:360,decode_tok_s:24,duration_s:15,prompt_ms:1600}],totals:{requests:1,prompt_tokens:2048,reused:1024,output_tokens:360,prompt_ms:1600,decode_ms:15000},hardware:{cpu:34,ram_used:24*1024**3,ram_total:128*1024**3,gpu_util:78,gpu_mem_used:18*1024**3,gpu_mem_total:24*1024**3,gpu_temp:63,gpu_power:185,gpu_power_limit:450,gpu_pcie_gen:4,gpu_pcie_gen_max:4,gpu_pcie_width:16,gpu_pcie_rx_mb:240,disk_read_mb:180,disk_write_mb:12},history:{tok_s:series(24,3),prefill_tok_s_mean:series(640,85),gpu_util:series(78,9),gpu_mem_used:series(18*1024**3,0.3*1024**3),gpu_temp:series(62,2),gpu_power:series(185,18),gpu_pcie_rx_mb:series(240,40),cpu:series(34,7),ram_used:series(24*1024**3,0.3*1024**3),disk_read_mb:series(180,40)}};
   }
  }
 }
@@ -141,7 +141,8 @@ const server=http.createServer(async(req,res)=>{try{
  }
  if(path.startsWith('/api/')){
   if(req.method!=='GET')throw new Error('Production mutations are blocked by this fixture');
-  const response=await fetch(upstream+req.url),value=await response.json();
+  if(path==='/api/native/downloads')return json({items:[],active:0,worker:false});
+  const response=await fetch(upstream+req.url,{headers:{'x-strata-client':'ui'}}),value=await response.json();
   if(path==='/api/hardware')Object.assign(value,{gpus:native.hardware.gpus.map(g=>({index:g.index,id:`gpu-${g.index}`,vendor:'nvidia',name:g.name,vramGb:g.vram_gb,backend:'cuda',unified:false})),memory:{totalGb:128,usedGb:16,freeGb:112,pressure:'low'},accelerator:{backend:'cuda',unified:false,usableVramGb:native.hardware.gpus.reduce((sum,g)=>sum+g.vram_gb,0),label:'Fixture GPUs'}});
   if(path==='/api/models')value.loaded=null;
   if(path==='/api/runtime')Object.assign(value,{instances:[],defaultId:null});
