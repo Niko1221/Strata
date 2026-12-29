@@ -187,10 +187,9 @@ bool hc_post_rms_bf16_v2(const float* y, const float* norm_w, const std::uint16_
 bool hc_state_f32_to_bf16(const float* src_f32, std::uint16_t* dst_bf16, std::size_t n_elems, void* stream);
 bool hc_state_bf16_to_f32(const std::uint16_t* src_bf16, float* dst_f32, std::size_t n_elems, void* stream);
 
-/// W2-4: Single-CTA 512-Thread `hc_transition_k` Register Fusion (Attention->FFN transition).
-/// Fuses `hc_post_rms_v2` + `hc_pre_partial_v2` + `hc_pre_finish_norm_q8_v2` into 1 single launch
-/// per token, keeping all 4 residual streams hot in registers (eliminating 2 launches/layer and
-/// 48 KiB HBM reload per layer, using hardware `redux.sync.add` on sm_80+).
+/// W2-4: 32-CTA Parallel `hc_post_rms + hc_pre_partial` Register Fusion + `redux.sync.add` Finish.
+/// Fuses `hc_post_rms_v2` into the 32-CTA parallel `hc_ffn_fn` GEMV (eliminating the `hc_post_rms_v2`
+/// launch + 48 KiB HBM reload per layer while keeping full 32-SM parallelism on the 384 KiB `hc_ffn_fn`!).
 bool hc_transition_fused_v2(const float* y_attn, const float* post_attn_norm_w,
                             const float* residual_in, const float* post_attn_gates,
                             const void* ffn_hc_fn, int ffn_hc_fn_type,
@@ -198,6 +197,7 @@ bool hc_transition_fused_v2(const float* y_attn, const float* post_attn_norm_w,
                             const float* ffn_norm_w,
                             int hidden, int n_tok, int n_out,
                             float rms_eps, float hc_eps, float magnitude,
+                            void* scratch,
                             float* next_state_out, float* ffn_mixes_out,
                             float* ffn_post_out, float* ffn_reduced_out,
                             void* ffn_q8_out, void* stream);

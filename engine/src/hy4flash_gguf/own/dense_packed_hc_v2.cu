@@ -951,9 +951,10 @@ __global__ void __launch_bounds__(256) k_bf16_to_f32(const uint16_t* __restrict_
 }
 
 // ===============================================================================================================
-// 2B. W2-4: Single-CTA 512-Thread `k_hc_transition_512` Register Fusion (Attention->FFN transition)
-//     Keeps all 4 residual streams hot in registers across `hc_post_rms` -> `hc_ffn_fn` -> `hc_pre_reduce`
-//     -> `ffn_norm` -> Rule-E Q8_1 quant! Uses sm_80+ hardware `redux.sync.add` for int sum_q!
+// 2B. W2-4: 32-CTA Parallel `k_hc_post_pre_partial_32` Register Fusion (Attention->FFN transition)
+//     Each of 32 CTAs computes L2-broadcast `inv_y` over 12 KiB `y_attn`, updates its 1/32 slice of all
+//     4 streams in registers, writes `next_out` ONCE, and projects `ffn_hc_fn` in parallel across 32 SMs!
+//     Eliminates the `hc_post_rms_v2` launch & 48 KiB HBM reload per layer with ZERO single-SM bottleneck!
 // ===============================================================================================================
 __device__ __forceinline__ int warp_sum_s32(int v) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -966,101 +967,85 @@ __device__ __forceinline__ int warp_sum_s32(int v) {
 }
 
 template <bool BF16_FN>
-__global__ void __launch_bounds__(512, 2) k_hc_transition_512(
+__global__ void __launch_bounds__(128, 6) k_hc_post_pre_partial_32(
     const float* __restrict__ y_attn, const float* __restrict__ pan_w,
     const float* __restrict__ res_in, const float* __restrict__ post_attn,
-    const void* __restrict__ ffn_fn, const float* __restrict__ ffn_scale,
-    const float* __restrict__ ffn_base, const float* __restrict__ ffn_norm_w,
-    float* __restrict__ next_out, float* __restrict__ mixes_out,
-    float* __restrict__ ffn_post_out, float* __restrict__ ffn_red_out,
-    char* __restrict__ ffn_q8_out,
-    int hidden, int n_out, float rms_eps, float hc_eps, float magnitude,
-    std::size_t row_bytes, std::size_t dsz) {
-    constexpr int kMaxS = 8;  // supports hidden <= 4096 (512 threads * 8 = 4096; 6 for 3072)
-    __shared__ float s_wsum[16];
-    __shared__ float s_dot[16][9];
-    __shared__ float s_pre[4];
-
-    const int tok = static_cast<int>(blockIdx.x);
+    const void* __restrict__ ffn_fn, float* __restrict__ next_out,
+    float* __restrict__ partials, int hidden, int n_out, float rms_eps) {
+    __shared__ float sw[4][9];
+    const int bid = static_cast<int>(blockIdx.x);
+    const int tok = static_cast<int>(blockIdx.y);
     const int tid = static_cast<int>(threadIdx.x);
-    const int wid = tid >> 5;
     const int lane = tid & 31;
-    const int nblk = hidden >> 5;          // 96 for hidden=3072
+    const int wid = tid >> 5;
+    const int h4 = hidden >> 2;
     const int hc_width = hidden * 4;
 
-    y_attn += static_cast<std::int64_t>(tok) * hidden;
-    res_in += static_cast<std::int64_t>(tok) * hc_width;
-    post_attn += static_cast<std::int64_t>(tok) * 4;
-    next_out += static_cast<std::int64_t>(tok) * hc_width;
-    if (mixes_out) mixes_out += static_cast<std::int64_t>(tok) * n_out;
-    if (ffn_post_out) ffn_post_out += static_cast<std::int64_t>(tok) * 4;
-    ffn_red_out += static_cast<std::int64_t>(tok) * hidden;
-    if (ffn_q8_out) ffn_q8_out += static_cast<std::size_t>(tok) * row_bytes;
+    const float4* y4 = reinterpret_cast<const float4*>(y_attn + static_cast<std::int64_t>(tok) * hidden);
+    const float4* w4 = pan_w ? reinterpret_cast<const float4*>(pan_w) : nullptr;
+    const float4* res4 = reinterpret_cast<const float4*>(res_in + static_cast<std::int64_t>(tok) * hc_width);
+    float4* nxt4 = reinterpret_cast<float4*>(next_out + static_cast<std::int64_t>(tok) * hc_width);
+    partials += static_cast<std::int64_t>(tok) * kHcV2Splits * 9;
 
-    // ---- Phase 1: RMS norm of y_attn (warp-coalesced over 32-elem Q8 blocks!) ----
-    float yv[kMaxS];
+    // 1. Redundant L2-hot RMS norm of y_attn (12 KiB, 6 float4 loads/thread -> ~0.15 us!)
     float ssq_y = 0.0f;
-#pragma unroll
-    for (int s = 0; s < kMaxS; ++s) {
-        const int b = wid + s * 16;
-        if (b < nblk) {
-            const int c = (b << 5) + lane;
-            const float v = __ldg(y_attn + c);
-            yv[s] = v;
-            ssq_y = __fmaf_rn(v, v, ssq_y);
-        } else {
-            yv[s] = 0.0f;
-        }
+    for (int i = tid; i < h4; i += 128) {
+        const float4 v = __ldg(y4 + i);
+        ssq_y = __fmaf_rn(v.x, v.x, __fmaf_rn(v.y, v.y, __fmaf_rn(v.z, v.z, __fmaf_rn(v.w, v.w, ssq_y))));
     }
     ssq_y = butterfly_sum(ssq_y);
-    if (lane == 0) s_wsum[wid] = ssq_y;
+    if (lane == 0) sw[wid][0] = ssq_y;
     __syncthreads();
-    float tot_y = 0.0f;
-#pragma unroll
-    for (int i = 0; i < 16; ++i) tot_y = __fadd_rn(tot_y, s_wsum[i]);
+    const float tot_y = (sw[0][0] + sw[1][0]) + (sw[2][0] + sw[3][0]);
     const float inv_y = __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(__fdiv_rn(tot_y, static_cast<float>(hidden)), rms_eps)));
 
-    // ---- Phase 2: Update all 4 residual streams in registers, write next_out ONCE, and project ffn_hc_fn! ----
-    const float4 pa = __ldg(reinterpret_cast<const float4*>(post_attn));
-    float r0[kMaxS], r1[kMaxS], r2[kMaxS], r3[kMaxS];
+    // 2. Own 1/32 slice of hidden (h4 / 32 float4s): update 4 streams in registers, write next_out ONCE,
+    //    and immediately accumulate ssq_x + dot[0..7] against ffn_hc_fn across all 32 SMs in parallel!
+    const float4 pa = __ldg(reinterpret_cast<const float4*>(post_attn + static_cast<std::int64_t>(tok) * 4));
+    const float p_arr[4] = {pa.x, pa.y, pa.z, pa.w};
+    const int per_blk = (h4 + kHcV2Splits - 1) / kHcV2Splits;
+    const int i0 = bid * per_blk;
+    const int i1 = min(h4, i0 + per_blk);
+
     float ssq_x = 0.0f;
     float dot[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 
-    auto rd_fn = [&](int o, int col) -> float {
-        const std::int64_t idx = static_cast<std::int64_t>(o) * hc_width + col;
-        if constexpr (BF16_FN) {
-            return __uint_as_float(static_cast<uint32_t>(__ldg(static_cast<const uint16_t*>(ffn_fn) + idx)) << 16);
-        } else {
-            return __ldg(static_cast<const float*>(ffn_fn) + idx);
+    for (int i = i0 + tid; i < i1; i += 128) {
+        float4 yn = __ldg(y4 + i);
+        yn.x = __fmul_rn(yn.x, inv_y); yn.y = __fmul_rn(yn.y, inv_y);
+        yn.z = __fmul_rn(yn.z, inv_y); yn.w = __fmul_rn(yn.w, inv_y);
+        if (w4) {
+            const float4 nw = __ldg(w4 + i);
+            yn.x = __fmul_rn(yn.x, nw.x); yn.y = __fmul_rn(yn.y, nw.y);
+            yn.z = __fmul_rn(yn.z, nw.z); yn.w = __fmul_rn(yn.w, nw.w);
         }
-    };
-
-#pragma unroll 1
-    for (int s = 0; s < kMaxS; ++s) {
-        const int b = wid + s * 16;
-        if (b < nblk) {
-            const int c = (b << 5) + lane;
-            float yn = __fmul_rn(yv[s], inv_y);
-            if (pan_w) yn = __fmul_rn(yn, __ldg(pan_w + c));
-            const float v0 = __fmaf_rn(yn, pa.x, __ldg(res_in + c));
-            const float v1 = __fmaf_rn(yn, pa.y, __ldg(res_in + hidden + c));
-            const float v2 = __fmaf_rn(yn, pa.z, __ldg(res_in + 2 * hidden + c));
-            const float v3 = __fmaf_rn(yn, pa.w, __ldg(res_in + 3 * hidden + c));
-            r0[s] = v0; r1[s] = v1; r2[s] = v2; r3[s] = v3;
-            next_out[c] = v0;
-            next_out[hidden + c] = v1;
-            next_out[2 * hidden + c] = v2;
-            next_out[3 * hidden + c] = v3;
-            ssq_x = __fmaf_rn(v0, v0, __fmaf_rn(v1, v1, __fmaf_rn(v2, v2, __fmaf_rn(v3, v3, ssq_x))));
+#pragma unroll
+        for (int ih = 0; ih < 4; ++ih) {
+            const int col4 = ih * h4 + i;
+            const float4 r4 = __ldg(res4 + col4);
+            const float4 xv = make_float4(
+                __fmaf_rn(yn.x, p_arr[ih], r4.x),
+                __fmaf_rn(yn.y, p_arr[ih], r4.y),
+                __fmaf_rn(yn.z, p_arr[ih], r4.z),
+                __fmaf_rn(yn.w, p_arr[ih], r4.w));
+            nxt4[col4] = xv;
+            ssq_x = __fmaf_rn(xv.x, xv.x, __fmaf_rn(xv.y, xv.y, __fmaf_rn(xv.z, xv.z, __fmaf_rn(xv.w, xv.w, ssq_x))));
 #pragma unroll
             for (int o = 0; o < 8; ++o) {
                 if (o < n_out) {
-                    float d_acc = dot[o];
-                    d_acc = __fmaf_rn(rd_fn(o, c), v0, d_acc);
-                    d_acc = __fmaf_rn(rd_fn(o, hidden + c), v1, d_acc);
-                    d_acc = __fmaf_rn(rd_fn(o, 2 * hidden + c), v2, d_acc);
-                    d_acc = __fmaf_rn(rd_fn(o, 3 * hidden + c), v3, d_acc);
-                    dot[o] = d_acc;
+                    float4 wv;
+                    if constexpr (BF16_FN) {
+                        const uint2 raw = __ldg(reinterpret_cast<const uint2*>(
+                            static_cast<const uint16_t*>(ffn_fn) + static_cast<std::int64_t>(o) * hc_width) + col4);
+                        wv.x = __uint_as_float(raw.x << 16);
+                        wv.y = __uint_as_float(raw.x & 0xFFFF0000u);
+                        wv.z = __uint_as_float(raw.y << 16);
+                        wv.w = __uint_as_float(raw.y & 0xFFFF0000u);
+                    } else {
+                        wv = __ldg(reinterpret_cast<const float4*>(
+                            static_cast<const float*>(ffn_fn) + static_cast<std::int64_t>(o) * hc_width) + col4);
+                    }
+                    dot[o] = __fmaf_rn(wv.x, xv.x, __fmaf_rn(wv.y, xv.y, __fmaf_rn(wv.z, xv.z, __fmaf_rn(wv.w, xv.w, dot[o]))));
                 }
             }
         }
@@ -1070,84 +1055,13 @@ __global__ void __launch_bounds__(512, 2) k_hc_transition_512(
 #pragma unroll
     for (int o = 0; o < 8; ++o) dot[o] = butterfly_sum(dot[o]);
     if (lane == 0) {
-        s_dot[wid][8] = ssq_x;
+        sw[wid][8] = ssq_x;
 #pragma unroll
-        for (int o = 0; o < 8; ++o) s_dot[wid][o] = dot[o];
+        for (int o = 0; o < 8; ++o) sw[wid][o] = dot[o];
     }
     __syncthreads();
-
-    if (tid < 4) {
-        float tot_x = 0.0f, d_pre = 0.0f, d_post = 0.0f;
-#pragma unroll
-        for (int w = 0; w < 16; ++w) {
-            tot_x = __fadd_rn(tot_x, s_dot[w][8]);
-            d_pre = __fadd_rn(d_pre, s_dot[w][tid]);
-            if (n_out >= 8) d_post = __fadd_rn(d_post, s_dot[w][4 + tid]);
-        }
-        const float inv_x = __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(__fdiv_rn(tot_x, static_cast<float>(hc_width)), rms_eps)));
-        const float mpre = __fmul_rn(d_pre, inv_x);
-        if (mixes_out) mixes_out[tid] = mpre;
-        const float p = __fadd_rn(__fmul_rn(mpre, __ldg(ffn_scale + 0)), __ldg(ffn_base + tid));
-        s_pre[tid] = __fdividef(1.f, 1.f + __expf(-p)) + hc_eps;
-        if (ffn_post_out && n_out >= 8) {
-            const float mpost = __fmul_rn(d_post, inv_x);
-            if (mixes_out) mixes_out[4 + tid] = mpost;
-            const float q = __fadd_rn(__fmul_rn(mpost, __ldg(ffn_scale + 1)), __ldg(ffn_base + 4 + tid));
-            ffn_post_out[tid] = __fdividef(1.f, 1.f + __expf(-q)) * magnitude + hc_eps;
-        }
-    }
-    __syncthreads();
-
-    // ---- Phase 3: Reduce 4 register-resident streams -> FFN RMS norm -> Rule-E Q8_1 quant (0 HBM reload!) ----
-    const float p0 = s_pre[0], p1 = s_pre[1], p2 = s_pre[2], p3 = s_pre[3];
-    float red[kMaxS];
-    float ssq_r = 0.0f;
-#pragma unroll
-    for (int s = 0; s < kMaxS; ++s) {
-        const int b = wid + s * 16;
-        if (b < nblk) {
-            const float rv = __fmaf_rn(r0[s], p0, __fmaf_rn(r1[s], p1, __fmaf_rn(r2[s], p2, __fmul_rn(r3[s], p3))));
-            red[s] = rv;
-            ssq_r = __fmaf_rn(rv, rv, ssq_r);
-        } else {
-            red[s] = 0.0f;
-        }
-    }
-    ssq_r = butterfly_sum(ssq_r);
-    if (lane == 0) s_wsum[wid] = ssq_r;
-    __syncthreads();
-
-    float tot_r = 0.0f;
-#pragma unroll
-    for (int i = 0; i < 16; ++i) tot_r = __fadd_rn(tot_r, s_wsum[i]);
-    const float inv_r = __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(__fdiv_rn(tot_r, static_cast<float>(hidden)), rms_eps)));
-
-#pragma unroll
-    for (int s = 0; s < kMaxS; ++s) {
-        const int b = wid + s * 16;
-        if (b < nblk) {
-            const int c = (b << 5) + lane;
-            float v = __fmul_rn(red[s], inv_r);
-            if (ffn_norm_w) v = __fmul_rn(v, __ldg(ffn_norm_w + c));
-            ffn_red_out[c] = v;
-            if (ffn_q8_out) {
-                float amax = fabsf(v);
-#pragma unroll
-                for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, o));
-                const bool live = amax >= kActFlush;
-                const float id = live ? __fdiv_rn(127.0f, amax) : 0.0f;
-                float rf = round_half_away_dev(__fmul_rn(v, id));
-                rf = fminf(127.0f, fmaxf(-127.0f, rf));
-                const int qi = static_cast<int>(rf);
-                const int sum_q = warp_sum_s32(qi);
-                ffn_q8_out[c] = static_cast<char>(qi);
-                if (lane == 0) {
-                    const float d = live ? __fdiv_rn(amax, 127.0f) : 0.0f;
-                    reinterpret_cast<float*>(ffn_q8_out + hidden)[b] = d;
-                    reinterpret_cast<float*>(ffn_q8_out + hidden + dsz)[b] = __fmul_rn(d, static_cast<float>(sum_q));
-                }
-            }
-        }
+    if (tid < 9) {
+        partials[bid * 9 + tid] = sw[0][tid] + sw[1][tid] + sw[2][tid] + sw[3][tid];
     }
 }
 
@@ -1731,30 +1645,32 @@ bool hc_transition_fused_v2(const float* y_attn, const float* post_attn_norm_w,
                             const float* ffn_norm_w,
                             int hidden, int n_tok, int n_out,
                             float rms_eps, float hc_eps, float magnitude,
+                            void* scratch,
                             float* next_state_out, float* ffn_mixes_out,
                             float* ffn_post_out, float* ffn_reduced_out,
                             void* ffn_q8_out, void* stream) {
     if (!y_attn || !residual_in || !post_attn_gates || !ffn_hc_fn || !ffn_hc_scale ||
-        !ffn_hc_base || !next_state_out || !ffn_reduced_out || !stream) return false;
+        !ffn_hc_base || !scratch || !next_state_out || !ffn_reduced_out || !stream) return false;
     if ((ffn_hc_fn_type != kTypeF32 && ffn_hc_fn_type != kTypeBF16) ||
         n_tok < 1 || n_tok > 16 || (n_out != 4 && n_out != 8) ||
         hidden <= 0 || (hidden & 31) != 0 || hidden > 4096) return false;
     const auto st = static_cast<cudaStream_t>(stream);
     const std::size_t rb = act_row_size(hidden);
     const std::size_t dsz = row_dsz(hidden);
+    float* partials = static_cast<float*>(scratch);
     if (ffn_hc_fn_type == kTypeBF16) {
-        k_hc_transition_512<true><<<static_cast<unsigned>(n_tok), 512, 0, st>>>(
-            y_attn, post_attn_norm_w, residual_in, post_attn_gates,
-            ffn_hc_fn, ffn_hc_scale, ffn_hc_base, ffn_norm_w,
-            next_state_out, ffn_mixes_out, ffn_post_out, ffn_reduced_out,
-            static_cast<char*>(ffn_q8_out), hidden, n_out, rms_eps, hc_eps, magnitude, rb, dsz);
+        k_hc_post_pre_partial_32<true><<<dim3(kHcV2Splits, static_cast<unsigned>(n_tok)), 128, 0, st>>>(
+            y_attn, post_attn_norm_w, residual_in, post_attn_gates, ffn_hc_fn,
+            next_state_out, partials, hidden, n_out, rms_eps);
     } else {
-        k_hc_transition_512<false><<<static_cast<unsigned>(n_tok), 512, 0, st>>>(
-            y_attn, post_attn_norm_w, residual_in, post_attn_gates,
-            ffn_hc_fn, ffn_hc_scale, ffn_hc_base, ffn_norm_w,
-            next_state_out, ffn_mixes_out, ffn_post_out, ffn_reduced_out,
-            static_cast<char*>(ffn_q8_out), hidden, n_out, rms_eps, hc_eps, magnitude, rb, dsz);
+        k_hc_post_pre_partial_32<false><<<dim3(kHcV2Splits, static_cast<unsigned>(n_tok)), 128, 0, st>>>(
+            y_attn, post_attn_norm_w, residual_in, post_attn_gates, ffn_hc_fn,
+            next_state_out, partials, hidden, n_out, rms_eps);
     }
+    k_hc_pre_finish_norm_q8_v2<<<static_cast<unsigned>(n_tok), 512, 0, st>>>(
+        next_state_out, partials, ffn_hc_scale, ffn_hc_base, ffn_norm_w,
+        ffn_mixes_out, ffn_post_out, ffn_reduced_out, static_cast<char*>(ffn_q8_out),
+        hidden, n_out, rms_eps, hc_eps, magnitude, rb, dsz);
     if (cudaGetLastError() != cudaSuccess) return false;
     g_hc_transition_v2_calls.fetch_add(1, std::memory_order_relaxed);
     return true;

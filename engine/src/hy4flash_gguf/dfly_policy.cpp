@@ -144,10 +144,10 @@ void DflyConfidenceGate::set_sampling_temp(float temp) noexcept {
     const float clamped = (temp > 0.0f) ? temp : 0.0f;
     sampling_temp_ = clamped;
     if (clamped > 0.0f && !sampled_inited_) {
-        // W2-6: Conservative T>0 survival prior (0.85*T scaled) so online calibration converges quickly
-        // without over-predicting greedy acceptance or collapsing prematurely to kv=0.
+        // W2-6: Mild T>0 survival prior (0.85*T scaled) so online calibration adapts quickly
+        // without causing premature kv=0 stalls on sampled generation.
         const double t_eff = std::clamp(0.85 * static_cast<double>(clamped), 0.10, 1.50);
-        bias_sampled_ = -0.35 * t_eff;
+        bias_sampled_ = -0.12 * t_eff;
         sampled_inited_ = true;
     }
 }
@@ -155,10 +155,7 @@ void DflyConfidenceGate::set_sampling_temp(float temp) noexcept {
 double DflyConfidenceGate::p(int slot, float conf) const {
     const double x = std::clamp((double) conf, 1e-6, 1.0 - 1e-6);
     const double active_bias = (sampling_temp_ > 0.0f) ? bias_sampled_ : (in_think_ ? bias_think_ : bias_answer_);
-    const double slope = (sampling_temp_ > 0.0f)
-        ? (c_.a[(std::size_t) slot] / (1.0 + 0.15 * std::clamp(static_cast<double>(sampling_temp_), 0.0, 2.0)))
-        : c_.a[(std::size_t) slot];
-    const double z = slope * std::log(x / (1.0 - x)) + c_.b[(std::size_t) slot] + active_bias;
+    const double z = c_.a[(std::size_t) slot] * std::log(x / (1.0 - x)) + c_.b[(std::size_t) slot] + active_bias;
     return 1.0 / (1.0 + std::exp(-z));
 }
 
@@ -187,7 +184,7 @@ void DflyConfidenceGate::observe(const float* conf, int kv, int m, int r, double
     const int compared = std::min(kv, m);   // slot i was compared iff row i was picked
     const bool is_sampled = (sampling_temp_ > 0.0f);
     double& active_bias = is_sampled ? bias_sampled_ : (in_think_ ? bias_think_ : bias_answer_);
-    const double step_eta = is_sampled ? std::max(c_.eta, 0.15) : c_.eta;
+    const double step_eta = is_sampled ? std::max(c_.eta, 0.12) : c_.eta;
     for (int i = 0; i < compared; ++i) {
         const double y = i < r ? 1.0 : 0.0;
         active_bias = std::clamp(active_bias + step_eta * (y - p(i, conf[i])), -c_.bias_limit, c_.bias_limit);

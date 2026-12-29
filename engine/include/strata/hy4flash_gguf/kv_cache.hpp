@@ -36,7 +36,9 @@ struct KvCache {
     int res_l1_cells = 0;             ///< W2-2: Zone L1 circular recent-token VRAM ring [L0..L0+L1)
     bool ssd_spill = false;           ///< E12: DSA-indexed cold-KV SSD spill tier active (<=16-24 GB RAM)
     int ssd_ram_cells = 0;            ///< E12: compact pinned host RAM ring when `ssd_spill` is true
-    static constexpr int kGatherCap = 2080;         ///< W2-2: 2048 DSA selected + 32 verify/draft slots
+    static constexpr int kGatherCap = 2080;         ///< W2-2: 2048 DSA selected + 32 verify/draft slots (DFly slab cap)
+    static constexpr int kGatherBatchCap = 16384;   ///< W2-2: shared batch gather slab for nt=1..8 verify (0 overflow!)
+    static constexpr int kGatherHashSize = 32768;   ///< W2-2: L2-resident power-of-2 dedup hash table (256 KiB)
     static constexpr int kDflySlabLayers = 5;       ///< W2-2: 5 DFly2.1 shared sparse layers {25,29,33,37,41}
     static constexpr int kDflySlabBlocks[5] = {25, 29, 33, 37, 41};
     std::vector<void*> kv_cmpr;       ///< per block, authoritative device-accessible [kv_lora, block_cap[b]] in `format`
@@ -46,10 +48,16 @@ struct KvCache {
     std::vector<void*> res_kv_cmpr;   ///< compact VRAM resident window (L0 prefix + L1 ring) per sparse block
     std::vector<void*> res_k_pe;      ///< compact VRAM resident window (L0 prefix + L1 ring) per sparse block
     std::vector<int32_t*> res_l1_pos; ///< W2-2: per sparse block device [res_l1_cells] logical position tags for L1 ring
-    void* gather_lat = nullptr;       ///< W2-2: shared VRAM coalesced gather slab for non-DFly sparse layers
+    void* gather_lat = nullptr;       ///< W2-2: shared VRAM coalesced gather slab for sparse layers
     void* gather_pe = nullptr;
     int32_t* gather_pos = nullptr;
     int gather_cap = 0;
+    int32_t* gather_ht_key = nullptr;    ///< W2-2: device [kGatherHashSize] dedup hash keys
+    int32_t* gather_ht_val = nullptr;    ///< W2-2: device [kGatherHashSize] dedup hash slot indices
+    int32_t* gather_unique = nullptr;    ///< W2-2: device [kGatherBatchCap] unique logical positions
+    int32_t* gather_sel_local = nullptr; ///< W2-2: device [8 * kGatherCap] local slot indices in gather slab
+    int32_t* gather_n_unique = nullptr;  ///< W2-2: device [1] count of unique gathered rows
+    int32_t* gather_pq_n_kv = nullptr;   ///< W2-2: device [8] = {gather_cap, ...} for pq_merged gathered slab
     void* dfly_slab_lat[kDflySlabLayers] = {};      ///< W2-2: 6.8 MiB DFly-paired VRAM slabs (0 PCIe bytes for DFly2.1!)
     void* dfly_slab_pe[kDflySlabLayers] = {};
     int32_t* dfly_slab_pos[kDflySlabLayers] = {};
@@ -181,6 +189,14 @@ inline int kv_dfly_slab_index(int block) noexcept {
 bool kv_cache_3zone_gather(KvCache& c, int block, const int32_t* sel_slots, int n_sel, int active_len,
                            const void*& out_lat, const void*& out_pe, const int32_t*& out_pos, int& out_n_kv,
                            void* stream, int dfly_anchor_pos = -1);
+
+/// W2-2 + E12: Deduplicated batch 3-zone gather for `n_tok = 2..8` verify windows (zero host sync on
+/// pinned RAM; also refreshes the 6.8 MiB DFly VRAM slab for token `n_tok - 1` on layers {25,29,33,37,41}!).
+bool kv_cache_3zone_gather_batch(KvCache& c, int block, const int32_t* sel_slots, int n_sel, int n_tok,
+                                 int active_len, int dfly_anchor_pos,
+                                 const void*& out_lat, const void*& out_pe, const int32_t*& out_pos,
+                                 const int32_t*& out_sel_local, const int32_t*& out_pq_n_kv, int& out_stride,
+                                 void* stream);
 
 /// W2-2: Bind DFly2.1 directly to the 6.8 MiB VRAM slab for draft layer `dfly_idx` (0 PCIe bytes at 512K-1M!),
 /// appending the `w` newly projected draft KV rows from VRAM into slots [n_ctx .. n_ctx + w).

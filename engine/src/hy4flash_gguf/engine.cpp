@@ -34,6 +34,9 @@
 #include "strata/hy4flash_gguf/selective_dense_pp.hpp"
 #endif
 #include "strata/hy4flash_gguf/sampler.hpp"
+#if defined(STRATA_HY4_FLASH_GPU_SAMPLER) && STRATA_HY4_FLASH_GPU_SAMPLER
+#include "strata/hy4flash_gguf/gpu_sampler.hpp"
+#endif
 #include "strata/core/conversation_memory.hpp"
 #include "strata/hy4flash_gguf/serve.hpp"
 #include "strata/hy4flash_gguf/session_3tier.hpp"
@@ -544,6 +547,20 @@ int run_dfly_cli(const char* path, const Geometry& g, const char* pack, const st
     req.sampler = sc;
     req.draft_path = draft_model;
     req.emit_uses_logits = (dir != nullptr);
+#if defined(STRATA_HY4_FLASH_GPU_SAMPLER) && STRATA_HY4_FLASH_GPU_SAMPLER
+    // W2-6: For sampled T>0 DFly decode (without --logits-dir), run GpuSampler directly on device_logits
+    // (eliminating 3.86 MiB/round D2H logits copy + 6.5 ms/tok CPU std::sort(120832) while keeping exact
+    // host filter order and SplitMix64 RNG sequence!).
+    std::unique_ptr<GpuSampler> gpu_samp;
+    if (!sc.greedy() && dir == nullptr) {
+        gpu_samp = std::make_unique<GpuSampler>();
+        gpu_samp->configure(sc);
+        req.device_logits = true;
+        req.pick = [gs = gpu_samp.get(), vocab](const float* d_row, const std::vector<int32_t>& h) -> int64_t {
+            return static_cast<int64_t>(gs->pick(d_row, static_cast<int>(vocab), h));
+        };
+    }
+#endif
     req.emit = [&](int32_t, const float* row) {
         if (dir != nullptr) {
             char file[2048];

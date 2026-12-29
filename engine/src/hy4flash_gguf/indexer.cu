@@ -1647,7 +1647,7 @@ void indexer_select(IndexerCache& c, int layer, const IndexerWeights& w, const I
             iqr, wgt, static_cast<const float*>(c.pooled[(std::size_t) layer]),
             score, cert_surv_idx, cert_n_surv, c.max_pool, c.max_pool, n_tok);
         g_idx_cert132_hits.fetch_add(1, std::memory_order_relaxed);
-    } else if (use_bf16_tc_score && n_tok >= 16 && c.max_pool >= 4096 && !c.cert132_host_exact &&
+    } else if (use_bf16_tc_score && n_tok >= 16 && c.max_pool >= 4096 &&
                own::indexer_scores_bf16_tc_v2(iqr, wgt, (const float*) c.pooled[(std::size_t) layer],
                                               score, c.max_pool, n_tok, kp, cnt, c.max_pool, stream)) {
         g_idx_tc_score_hits.fetch_add(1, std::memory_order_relaxed);

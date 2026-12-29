@@ -222,6 +222,12 @@ void free_cache_buffers(KvCache& c) {
     if (c.gather_lat) cudaFree(c.gather_lat);
     if (c.gather_pe) cudaFree(c.gather_pe);
     if (c.gather_pos) cudaFree(c.gather_pos);
+    if (c.gather_ht_key) cudaFree(c.gather_ht_key);
+    if (c.gather_ht_val) cudaFree(c.gather_ht_val);
+    if (c.gather_unique) cudaFree(c.gather_unique);
+    if (c.gather_sel_local) cudaFree(c.gather_sel_local);
+    if (c.gather_n_unique) cudaFree(c.gather_n_unique);
+    if (c.gather_pq_n_kv) cudaFree(c.gather_pq_n_kv);
     for (int i = 0; i < KvCache::kDflySlabLayers; ++i) {
         if (c.dfly_slab_lat[i]) { cudaFree(c.dfly_slab_lat[i]); c.dfly_slab_lat[i] = nullptr; }
         if (c.dfly_slab_pe[i])  { cudaFree(c.dfly_slab_pe[i]);  c.dfly_slab_pe[i] = nullptr; }
@@ -258,6 +264,12 @@ void free_cache_buffers(KvCache& c) {
     c.gather_pe = nullptr;
     c.gather_pos = nullptr;
     c.gather_cap = 0;
+    c.gather_ht_key = nullptr;
+    c.gather_ht_val = nullptr;
+    c.gather_unique = nullptr;
+    c.gather_sel_local = nullptr;
+    c.gather_n_unique = nullptr;
+    c.gather_pq_n_kv = nullptr;
     c.res_stage_lat = nullptr;
     c.res_stage_pe = nullptr;
     c.res_stage_cap = 0;
@@ -796,6 +808,151 @@ __global__ void __launch_bounds__(128) kv_dfly_slab_append_tail_k(
     if (threadIdx.x == 0) dst_pos[out_i] = p;
 }
 
+/// W2-2: Clear L2-resident 32K dedup hash table + unique counter for batch 3-zone gather (`n_tok = 2..8`).
+__global__ void __launch_bounds__(256) kv_3zone_dedup_clear_k(int32_t* __restrict__ ht_key,
+                                                              int32_t* __restrict__ d_n_unique) {
+    const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (i < KvCache::kGatherHashSize) ht_key[i] = -1;
+    if (i == 0) d_n_unique[0] = 0;
+}
+
+/// W2-2: Insert unique valid logical positions from `sel[0..total_sel)` into the L2-resident hash table.
+__global__ void __launch_bounds__(256) kv_3zone_dedup_insert_k(
+    const int32_t* __restrict__ sel, int total_sel, int active_len,
+    int32_t* __restrict__ ht_key, int32_t* __restrict__ ht_val,
+    int32_t* __restrict__ unique_pos, int32_t* __restrict__ d_n_unique, int max_unique) {
+    const int x = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (x >= total_sel) return;
+    const int p = sel[x];
+    if (p < 0 || (active_len > 0 && p >= active_len)) return;
+    constexpr uint32_t kMask = static_cast<uint32_t>(KvCache::kGatherHashSize - 1);
+    uint32_t slot = (static_cast<uint32_t>(p) * 2654435761u) & kMask;
+    for (int probe = 0; probe < KvCache::kGatherHashSize; ++probe) {
+        const int32_t old = atomicCAS(&ht_key[slot], -1, p);
+        if (old == -1) {
+            const int u = atomicAdd(d_n_unique, 1);
+            if (u < max_unique) {
+                unique_pos[u] = p;
+                ht_val[slot] = u;
+            } else {
+                ht_val[slot] = -1;
+            }
+            return;
+        }
+        if (old == p) return;
+        slot = (slot + 1u) & kMask;
+    }
+}
+
+/// W2-2: Remap `sel[0..total_sel)` logical positions -> local gather slab indices `[0..n_unique)`.
+__global__ void __launch_bounds__(256) kv_3zone_dedup_remap_k(
+    const int32_t* __restrict__ sel, int total_sel, int active_len,
+    const int32_t* __restrict__ ht_key, const int32_t* __restrict__ ht_val,
+    int32_t* __restrict__ sel_local) {
+    const int x = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (x >= total_sel) return;
+    const int p = sel[x];
+    if (p < 0 || (active_len > 0 && p >= active_len)) {
+        sel_local[x] = -1;
+        return;
+    }
+    constexpr uint32_t kMask = static_cast<uint32_t>(KvCache::kGatherHashSize - 1);
+    uint32_t slot = (static_cast<uint32_t>(p) * 2654435761u) & kMask;
+    for (int probe = 0; probe < KvCache::kGatherHashSize; ++probe) {
+        const int32_t k = ht_key[slot];
+        if (k == p) {
+            sel_local[x] = ht_val[slot];
+            return;
+        }
+        if (k == -1) break;
+        slot = (slot + 1u) & kMask;
+    }
+    sel_local[x] = -1;
+}
+
+/// W2-2 + E12: Persistent coalesced uint4 3-Zone gather over deduplicated `unique_pos[0..*d_n_unique)`.
+__global__ void __launch_bounds__(128) kv_3zone_gather_unique_k(
+    const unsigned char* __restrict__ res_lat, const unsigned char* __restrict__ res_pe,
+    const int32_t* __restrict__ l1_pos,
+    const unsigned char* __restrict__ host_lat, const unsigned char* __restrict__ host_pe,
+    const unsigned char* __restrict__ ssd_lat, const unsigned char* __restrict__ ssd_pe,
+    const int32_t* __restrict__ ssd_map,
+    const int32_t* __restrict__ unique_pos, const int32_t* __restrict__ d_n_unique, int max_unique,
+    unsigned char* __restrict__ dst_lat, unsigned char* __restrict__ dst_pe,
+    int32_t* __restrict__ dst_pos,
+    std::size_t lat_rb, std::size_t pe_rb,
+    int l0_cells, int l1_cells, int host_ring_cap, int max_valid_pos) {
+    const int n_u = min(*d_n_unique, max_unique);
+    const std::size_t lat16 = lat_rb >> 4;
+    const std::size_t pe16 = pe_rb >> 4;
+    for (int i = static_cast<int>(blockIdx.x); i < n_u; i += static_cast<int>(gridDim.x)) {
+        const int p = unique_pos[i];
+        if (p < 0 || (max_valid_pos > 0 && p >= max_valid_pos)) {
+            if (threadIdx.x == 0) dst_pos[i] = KvCache::kInvalidPos;
+            continue;
+        }
+        const unsigned char* sl = nullptr;
+        const unsigned char* sp = nullptr;
+        if (p < l0_cells) {
+            sl = res_lat + static_cast<std::size_t>(p) * lat_rb;
+            sp = res_pe + static_cast<std::size_t>(p) * pe_rb;
+        } else if (l1_cells > 0 && l1_pos != nullptr) {
+            const int rslot = (p - l0_cells) % l1_cells;
+            if (l1_pos[rslot] == p) {
+                const std::size_t vslot = static_cast<std::size_t>(l0_cells + rslot);
+                sl = res_lat + vslot * lat_rb;
+                sp = res_pe + vslot * pe_rb;
+            }
+        }
+        if (sl == nullptr) {
+            const int sm = (ssd_map != nullptr) ? ssd_map[i] : -1;
+            if (sm >= 0 && ssd_lat != nullptr && ssd_pe != nullptr) {
+                sl = ssd_lat + static_cast<std::size_t>(sm) * lat_rb;
+                sp = ssd_pe + static_cast<std::size_t>(sm) * pe_rb;
+            } else {
+                const std::size_t hslot = (host_ring_cap > 0) ? static_cast<std::size_t>(p % host_ring_cap)
+                                                              : static_cast<std::size_t>(p);
+                sl = host_lat + hslot * lat_rb;
+                sp = host_pe + hslot * pe_rb;
+            }
+        }
+        unsigned char* dl = dst_lat + static_cast<std::size_t>(i) * lat_rb;
+        unsigned char* dp = dst_pe + static_cast<std::size_t>(i) * pe_rb;
+        for (std::size_t k = threadIdx.x; k < lat16; k += blockDim.x)
+            reinterpret_cast<uint4*>(dl)[k] = reinterpret_cast<const uint4*>(sl)[k];
+        for (std::size_t k = (lat16 << 4) + threadIdx.x; k < lat_rb; k += blockDim.x) dl[k] = sl[k];
+        for (std::size_t k = threadIdx.x; k < pe16; k += blockDim.x)
+            reinterpret_cast<uint4*>(dp)[k] = reinterpret_cast<const uint4*>(sp)[k];
+        for (std::size_t k = (pe16 << 4) + threadIdx.x; k < pe_rb; k += blockDim.x) dp[k] = sp[k];
+        if (threadIdx.x == 0) dst_pos[i] = p;
+    }
+}
+
+/// W2-2: Copy token `nt - 1`'s selected rows from VRAM gather slab -> 6.8 MiB DFly VRAM slab (0 PCIe bytes!).
+__global__ void __launch_bounds__(128) kv_3zone_copy_dfly_slab_k(
+    const unsigned char* __restrict__ src_lat, const unsigned char* __restrict__ src_pe,
+    const int32_t* __restrict__ src_pos, const int32_t* __restrict__ last_sel_local, int n_sel,
+    unsigned char* __restrict__ dst_lat, unsigned char* __restrict__ dst_pe,
+    int32_t* __restrict__ dst_pos, std::size_t lat_rb, std::size_t pe_rb) {
+    const int i = static_cast<int>(blockIdx.x);
+    if (i >= n_sel) return;
+    const int u = last_sel_local[i];
+    if (u < 0) {
+        if (threadIdx.x == 0) dst_pos[i] = KvCache::kInvalidPos;
+        return;
+    }
+    const unsigned char* sl = src_lat + static_cast<std::size_t>(u) * lat_rb;
+    const unsigned char* sp = src_pe + static_cast<std::size_t>(u) * pe_rb;
+    unsigned char* dl = dst_lat + static_cast<std::size_t>(i) * lat_rb;
+    unsigned char* dp = dst_pe + static_cast<std::size_t>(i) * pe_rb;
+    const std::size_t lat16 = lat_rb >> 4;
+    for (std::size_t k = threadIdx.x; k < lat16; k += blockDim.x)
+        reinterpret_cast<uint4*>(dl)[k] = reinterpret_cast<const uint4*>(sl)[k];
+    for (std::size_t k = (lat16 << 4) + threadIdx.x; k < lat_rb; k += blockDim.x) dl[k] = sl[k];
+    for (std::size_t k = threadIdx.x; k < pe_rb; k += blockDim.x) dp[k] = sp[k];
+    if (threadIdx.x == 0) dst_pos[i] = src_pos[u];
+}
+
 /// Copy `count` ring rows starting at logical position `start_pos` between ring and a linear buffer.
 /// dir == 0: ring[(start_pos + t) % cap] -> linear[dst_off + t]
 /// dir == 1: linear[dst_off + t] -> ring[(start_pos + t) % cap]
@@ -1153,13 +1310,13 @@ bool kv_cache_init_swa(KvCache& c, int n_blocks, int kv_lora, int n_rot, int max
             ssd_st->row_bytes = lat_rb + pe_rb;
             std::string serr;
             if (!ssd_st->open_file(ssd_dir, serr) ||
-                cudaHostAlloc(&ssd_st->fetch_host_lat, (std::size_t) KvCache::kGatherCap * lat_rb, hflags) != cudaSuccess ||
-                cudaHostAlloc(&ssd_st->fetch_host_pe, (std::size_t) KvCache::kGatherCap * pe_rb, hflags) != cudaSuccess ||
+                cudaHostAlloc(&ssd_st->fetch_host_lat, (std::size_t) KvCache::kGatherBatchCap * lat_rb, hflags) != cudaSuccess ||
+                cudaHostAlloc(&ssd_st->fetch_host_pe, (std::size_t) KvCache::kGatherBatchCap * pe_rb, hflags) != cudaSuccess ||
                 cudaHostGetDevicePointer(&ssd_st->fetch_dev_lat, ssd_st->fetch_host_lat, 0) != cudaSuccess ||
                 cudaHostGetDevicePointer(&ssd_st->fetch_dev_pe, ssd_st->fetch_host_pe, 0) != cudaSuccess ||
-                cudaMalloc(&ssd_st->fetch_slot_map, (std::size_t) KvCache::kGatherCap * sizeof(int32_t)) != cudaSuccess ||
-                cudaHostAlloc(&ssd_st->host_sel_buf, (std::size_t) KvCache::kGatherCap * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess ||
-                cudaHostAlloc(&ssd_st->host_map_buf, (std::size_t) KvCache::kGatherCap * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
+                cudaMalloc(&ssd_st->fetch_slot_map, (std::size_t) KvCache::kGatherBatchCap * sizeof(int32_t)) != cudaSuccess ||
+                cudaHostAlloc(&ssd_st->host_sel_buf, (std::size_t) KvCache::kGatherBatchCap * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess ||
+                cudaHostAlloc(&ssd_st->host_map_buf, (std::size_t) KvCache::kGatherBatchCap * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
                 (void) cudaGetLastError();
                 delete ssd_st;
                 ssd_st = nullptr;
@@ -1191,17 +1348,26 @@ bool kv_cache_init_swa(KvCache& c, int n_blocks, int kv_lora, int n_rot, int max
                 fill_i32_k<<<(l1_cells + 255) / 256, 256>>>(c.res_l1_pos[(std::size_t) b], l1_cells, KvCache::kInvalidPos);
             }
         }
-        // Allocate W2-2 shared coalesced gather slab + 5 persistent DFly-paired VRAM slabs (6.8 MiB Q8_0!).
+        // Allocate W2-2 shared coalesced batch gather slab (16384 slots, ~8.5 MiB Q8_0)
+        // + 5 persistent DFly-paired VRAM slabs (2080 slots each, 6.8 MiB Q8_0!).
         if (ok) {
-            const int gcap = KvCache::kGatherCap;
+            const int gcap = KvCache::kGatherBatchCap;
+            const int dcap = KvCache::kGatherCap;
             if (cudaMalloc(&c.gather_lat, (std::size_t) gcap * lat_rb) == cudaSuccess &&
                 cudaMalloc(&c.gather_pe, (std::size_t) gcap * pe_rb) == cudaSuccess &&
-                cudaMalloc(&c.gather_pos, (std::size_t) gcap * sizeof(int32_t)) == cudaSuccess) {
+                cudaMalloc(&c.gather_pos, (std::size_t) gcap * sizeof(int32_t)) == cudaSuccess &&
+                cudaMalloc(&c.gather_ht_key, (std::size_t) KvCache::kGatherHashSize * sizeof(int32_t)) == cudaSuccess &&
+                cudaMalloc(&c.gather_ht_val, (std::size_t) KvCache::kGatherHashSize * sizeof(int32_t)) == cudaSuccess &&
+                cudaMalloc(&c.gather_unique, (std::size_t) gcap * sizeof(int32_t)) == cudaSuccess &&
+                cudaMalloc(&c.gather_sel_local, (std::size_t) (8 * dcap) * sizeof(int32_t)) == cudaSuccess &&
+                cudaMalloc(&c.gather_n_unique, sizeof(int32_t)) == cudaSuccess &&
+                cudaMalloc(&c.gather_pq_n_kv, 8u * sizeof(int32_t)) == cudaSuccess) {
                 c.gather_cap = gcap;
+                fill_i32_k<<<1, 32>>>(c.gather_pq_n_kv, 8, gcap);
                 for (int di = 0; di < KvCache::kDflySlabLayers; ++di) {
-                    if (cudaMalloc(&c.dfly_slab_lat[di], (std::size_t) gcap * lat_rb) != cudaSuccess ||
-                        cudaMalloc(&c.dfly_slab_pe[di], (std::size_t) gcap * pe_rb) != cudaSuccess ||
-                        cudaMalloc(&c.dfly_slab_pos[di], (std::size_t) gcap * sizeof(int32_t)) != cudaSuccess) {
+                    if (cudaMalloc(&c.dfly_slab_lat[di], (std::size_t) dcap * lat_rb) != cudaSuccess ||
+                        cudaMalloc(&c.dfly_slab_pe[di], (std::size_t) dcap * pe_rb) != cudaSuccess ||
+                        cudaMalloc(&c.dfly_slab_pos[di], (std::size_t) dcap * sizeof(int32_t)) != cudaSuccess) {
                         (void) cudaGetLastError();
                         if (c.dfly_slab_lat[di]) { cudaFree(c.dfly_slab_lat[di]); c.dfly_slab_lat[di] = nullptr; }
                         if (c.dfly_slab_pe[di])  { cudaFree(c.dfly_slab_pe[di]);  c.dfly_slab_pe[di] = nullptr; }
@@ -1215,6 +1381,12 @@ bool kv_cache_init_swa(KvCache& c, int n_blocks, int kv_lora, int n_rot, int max
                 if (c.gather_lat) { cudaFree(c.gather_lat); c.gather_lat = nullptr; }
                 if (c.gather_pe)  { cudaFree(c.gather_pe);  c.gather_pe = nullptr; }
                 if (c.gather_pos) { cudaFree(c.gather_pos); c.gather_pos = nullptr; }
+                if (c.gather_ht_key) { cudaFree(c.gather_ht_key); c.gather_ht_key = nullptr; }
+                if (c.gather_ht_val) { cudaFree(c.gather_ht_val); c.gather_ht_val = nullptr; }
+                if (c.gather_unique) { cudaFree(c.gather_unique); c.gather_unique = nullptr; }
+                if (c.gather_sel_local) { cudaFree(c.gather_sel_local); c.gather_sel_local = nullptr; }
+                if (c.gather_n_unique) { cudaFree(c.gather_n_unique); c.gather_n_unique = nullptr; }
+                if (c.gather_pq_n_kv) { cudaFree(c.gather_pq_n_kv); c.gather_pq_n_kv = nullptr; }
             }
         }
         if (ok) {
@@ -1229,7 +1401,7 @@ bool kv_cache_init_swa(KvCache& c, int n_blocks, int kv_lora, int n_rot, int max
             const double host_mib = double(n_blocks - n_swa) * double(host_cells) * double(lat_rb + pe_rb) / 1048576.0;
             const double vram_mib = double(n_blocks - n_swa) * double(resident_cells) * double(lat_rb + pe_rb) / 1048576.0;
             const double dfly_slab_mib = (c.dfly_slab_lat[0] != nullptr)
-                ? (double(KvCache::kDflySlabLayers) * double(c.gather_cap) * double(lat_rb + pe_rb) / 1048576.0) : 0.0;
+                ? (double(KvCache::kDflySlabLayers) * double(KvCache::kGatherCap) * double(lat_rb + pe_rb) / 1048576.0) : 0.0;
             std::fprintf(stderr,
                          "HY4_FLASH_KV_RESIDENT enabled: %s, %d sparse blocks x %d max_pos in %s (%.1f MiB RAM) "
                          "+ 3-zone VRAM [L0=%d prefix + L1=%d ring = %.1f MiB, dfly_slab=%.2f MiB]%s\n",
@@ -1984,7 +2156,7 @@ bool kv_cache_3zone_gather(KvCache& c, int block, const int32_t* sel_slots, int 
         n_sel > c.gather_cap || c.gather_lat == nullptr) {
         return false;
     }
-    const int dfly_i = (dfly_anchor_pos >= 0) ? kv_dfly_slab_index(block) : -1;
+    const int dfly_i = (dfly_anchor_pos >= 0 && n_sel <= KvCache::kGatherCap) ? kv_dfly_slab_index(block) : -1;
     const bool use_dfly_slab = (dfly_i >= 0 && c.dfly_slab_lat[dfly_i] != nullptr);
     void* dst_lat = use_dfly_slab ? c.dfly_slab_lat[dfly_i] : c.gather_lat;
     void* dst_pe = use_dfly_slab ? c.dfly_slab_pe[dfly_i] : c.gather_pe;
@@ -2076,12 +2248,140 @@ bool kv_cache_3zone_gather(KvCache& c, int block, const int32_t* sel_slots, int 
     return true;
 }
 
+bool kv_cache_3zone_gather_batch(KvCache& c, int block, const int32_t* sel_slots, int n_sel, int n_tok,
+                                 int active_len, int dfly_anchor_pos,
+                                 const void*& out_lat, const void*& out_pe, const int32_t*& out_pos,
+                                 const int32_t*& out_sel_local, const int32_t*& out_pq_n_kv, int& out_stride,
+                                 void* stream) {
+    if (!c.resident_streaming || c.block_is_ring(block) || sel_slots == nullptr || n_sel <= 0 ||
+        n_tok < 2 || n_tok > 8 || n_sel > KvCache::kGatherCap ||
+        n_sel * n_tok > c.gather_cap || c.gather_lat == nullptr || c.gather_ht_key == nullptr) {
+        return false;
+    }
+    const int total_sel = n_sel * n_tok;
+    const std::size_t lat_rb = kv_cache_lat_row_bytes(c.kv_lora, c.format, c.n_rot);
+    const std::size_t pe_rb = kv_cache_pe_row_bytes(c.n_rot, c.format);
+    const auto st = static_cast<cudaStream_t>(stream);
+
+    // 1. Deduplicate sel[0..total_sel) into unique_pos[0..n_unique) + sel_local[0..total_sel) (zero host sync!).
+    kv_3zone_dedup_clear_k<<<(KvCache::kGatherHashSize + 255) / 256, 256, 0, st>>>(
+        c.gather_ht_key, c.gather_n_unique);
+    kv_3zone_dedup_insert_k<<<(total_sel + 255) / 256, 256, 0, st>>>(
+        sel_slots, total_sel, active_len, c.gather_ht_key, c.gather_ht_val,
+        c.gather_unique, c.gather_n_unique, c.gather_cap);
+    kv_3zone_dedup_remap_k<<<(total_sel + 255) / 256, 256, 0, st>>>(
+        sel_slots, total_sel, active_len, c.gather_ht_key, c.gather_ht_val, c.gather_sel_local);
+
+    const unsigned char* ssd_lat_dev = nullptr;
+    const unsigned char* ssd_pe_dev = nullptr;
+    const int32_t* ssd_map_dev = nullptr;
+    if (c.ssd_spill && c.ssd != nullptr && c.ssd->block_to_sparse[(std::size_t) block] >= 0) {
+        const int sp_i = c.ssd->block_to_sparse[(std::size_t) block];
+        int32_t h_n_u = 0;
+        if (cudaMemcpyAsync(&h_n_u, c.gather_n_unique, sizeof(int32_t), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+            cudaStreamSynchronize(st) != cudaSuccess) {
+            return false;
+        }
+        h_n_u = std::min(h_n_u, c.gather_cap);
+        if (h_n_u > 0) {
+            if (cudaMemcpyAsync(c.ssd->host_sel_buf, c.gather_unique, (std::size_t) h_n_u * sizeof(int32_t),
+                                cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+                cudaStreamSynchronize(st) != cudaSuccess) {
+                return false;
+            }
+            int fetched_rows = 0;
+            uint64_t pages_read = 0;
+            uint64_t bytes_read = 0;
+            const int ram_lo = std::max(0, active_len - c.ssd_ram_cells);
+            std::vector<unsigned char> page_buf(4u * c.ssd->row_bytes);
+            int i = 0;
+            while (i < h_n_u) {
+                const int p = c.ssd->host_sel_buf[i];
+                if (p < 0 || p >= active_len || p < c.res_l0_cells || p >= ram_lo) {
+                    c.ssd->host_map_buf[i++] = -1;
+                    continue;
+                }
+                int run = 1;
+                while (run < 4 && (i + run) < h_n_u && c.ssd->host_sel_buf[i + run] == p + run &&
+                       (p + run) < ram_lo && (p + run) < active_len) {
+                    ++run;
+                }
+                const std::size_t nbytes = static_cast<std::size_t>(run) * c.ssd->row_bytes;
+                if (!c.ssd->pread_at(c.ssd->row_offset(sp_i, p), page_buf.data(), nbytes)) return false;
+                ++pages_read;
+                bytes_read += nbytes;
+                for (int r = 0; r < run; ++r) {
+                    const int fslot = fetched_rows++;
+                    std::memcpy(static_cast<unsigned char*>(c.ssd->fetch_host_lat) + (std::size_t) fslot * lat_rb,
+                                page_buf.data() + (std::size_t) r * c.ssd->row_bytes, lat_rb);
+                    std::memcpy(static_cast<unsigned char*>(c.ssd->fetch_host_pe) + (std::size_t) fslot * pe_rb,
+                                page_buf.data() + (std::size_t) r * c.ssd->row_bytes + lat_rb, pe_rb);
+                    c.ssd->host_map_buf[i + r] = fslot;
+                }
+                i += run;
+            }
+            if (cudaMemcpyAsync(c.ssd->fetch_slot_map, c.ssd->host_map_buf, (std::size_t) h_n_u * sizeof(int32_t),
+                                cudaMemcpyHostToDevice, st) != cudaSuccess) {
+                return false;
+            }
+            if (pages_read > 0) {
+                g_kv_ssd_pages_fetched.fetch_add(pages_read, std::memory_order_relaxed);
+                g_kv_ssd_bytes_read.fetch_add(bytes_read, std::memory_order_relaxed);
+            }
+            ssd_lat_dev = static_cast<const unsigned char*>(c.ssd->fetch_dev_lat);
+            ssd_pe_dev = static_cast<const unsigned char*>(c.ssd->fetch_dev_pe);
+            ssd_map_dev = c.ssd->fetch_slot_map;
+        }
+    }
+
+    // 2. Coalesced uint4 3-zone gather of ONLY the deduplicated unique rows (1x PCIe transfer for all 32 heads x nt!).
+    kv_3zone_gather_unique_k<<<512u, 128u, 0, st>>>(
+        static_cast<const unsigned char*>(c.res_kv_cmpr[(std::size_t) block]),
+        static_cast<const unsigned char*>(c.res_k_pe[(std::size_t) block]),
+        c.res_l1_pos[(std::size_t) block],
+        static_cast<const unsigned char*>(c.kv_cmpr[(std::size_t) block]),
+        static_cast<const unsigned char*>(c.k_pe[(std::size_t) block]),
+        ssd_lat_dev, ssd_pe_dev, ssd_map_dev,
+        c.gather_unique, c.gather_n_unique, c.gather_cap,
+        static_cast<unsigned char*>(c.gather_lat),
+        static_cast<unsigned char*>(c.gather_pe),
+        c.gather_pos,
+        lat_rb, pe_rb, c.res_l0_cells, c.res_l1_cells,
+        c.ssd_spill ? c.ssd_ram_cells : 0, active_len);
+
+    // 3. Mirror token (n_tok - 1)'s selected rows into the 6.8 MiB DFly VRAM slab on layers {25,29,33,37,41}!
+    const int dfly_i = (dfly_anchor_pos >= 0) ? kv_dfly_slab_index(block) : -1;
+    if (dfly_i >= 0 && c.dfly_slab_lat[dfly_i] != nullptr) {
+        kv_3zone_copy_dfly_slab_k<<<(unsigned) n_sel, 128u, 0, st>>>(
+            static_cast<const unsigned char*>(c.gather_lat),
+            static_cast<const unsigned char*>(c.gather_pe),
+            c.gather_pos,
+            c.gather_sel_local + (std::size_t) (n_tok - 1) * n_sel, n_sel,
+            static_cast<unsigned char*>(c.dfly_slab_lat[dfly_i]),
+            static_cast<unsigned char*>(c.dfly_slab_pe[dfly_i]),
+            c.dfly_slab_pos[dfly_i],
+            lat_rb, pe_rb);
+        c.dfly_slab_n[dfly_i] = n_sel;
+        c.dfly_slab_anchor_pos[dfly_i] = dfly_anchor_pos;
+    }
+
+    if (cudaGetLastError() != cudaSuccess) return false;
+    g_kv3z_gather_calls.fetch_add(1, std::memory_order_relaxed);
+    out_lat = c.gather_lat;
+    out_pe = c.gather_pe;
+    out_pos = c.gather_pos;
+    out_sel_local = c.gather_sel_local;
+    out_pq_n_kv = c.gather_pq_n_kv;
+    out_stride = c.gather_cap;
+    return true;
+}
+
 bool kv_cache_dfly_slab_bind(KvCache& c, int block, int dfly_idx, int source_pos, int a, int w,
                              const int32_t* ctx_sel, int n_ctx,
                              const void*& out_lat, const void*& out_pe, const int32_t*& out_pos, int& out_n_kv,
                              void* stream) {
     if (!c.resident_streaming || dfly_idx < 0 || dfly_idx >= KvCache::kDflySlabLayers ||
-        c.dfly_slab_lat[dfly_idx] == nullptr || n_ctx <= 0 || n_ctx + w > c.gather_cap) {
+        c.dfly_slab_lat[dfly_idx] == nullptr || n_ctx <= 0 || n_ctx + w > KvCache::kGatherCap) {
         return false;
     }
     const auto st = static_cast<cudaStream_t>(stream);

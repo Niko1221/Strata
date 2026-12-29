@@ -2,6 +2,9 @@
 // Compiled exclusively for Blackwell `sm_120a` / `sm_121a` inside `strata_hy4_flash_sm120`.
 // Zero ODR overlap with Wave-2 `sm120/` (isolated namespace `strata::cuda::sm120_v3`).
 //
+// Uses ActQ81 (`dp4a`) + fused `xl::Activated<ActQ81, SwiGlu>` on Down (3 launches total for
+// Gate+Up+SwiGLU+Down+Combine with 0 weight repack and 0 intermediate quantized activation write!).
+//
 // Copyright (c) 2026 Niko1221 and the Strata contributors, SPDX-License-Identifier: MIT.
 
 #include "own/sm120_v3_backend.hpp"
@@ -48,13 +51,13 @@ struct V3DevState {
     v3::iq::Book iq_books[6]{};  // IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS
     v3::iqd::Book d_books[6]{};
 
-    // Graph-capturable pre-allocated scratch (< 10 MiB total!)
-    const std::uint8_t** d_gu_ptrs = nullptr;  // [256] interleaved [g0, u0, g1, u1, ...] OR split [g0..gN | u0..uN]
+    // Graph-capturable pre-allocated scratch (< 6 MiB total!)
+    const std::uint8_t** d_gu_ptrs = nullptr;  // [256]
     const std::uint8_t** d_dn_ptrs = nullptr;  // [128]
-    std::int16_t* d_x_q16 = nullptr;           // [8 * 4096]
+    std::int8_t* d_x_q8 = nullptr;             // [8 * 4096]
     v3::Q81Meta* d_x_meta = nullptr;           // [8 * 128]
     float* d_y_gu = nullptr;                   // [256 * 4096]
-    std::int16_t* d_h_q16 = nullptr;           // [128 * 4096]
+    std::int8_t* d_h_q8 = nullptr;             // [128 * 4096] (fallback when gate_type != up_type)
     v3::Q81Meta* d_h_meta = nullptr;           // [128 * 128]
     void* d_xl_work = nullptr;                 // xl::work_bytes(4096, 128) (~2.13 MiB, zeroed once!)
     std::size_t xl_work_bytes = 0;
@@ -109,7 +112,6 @@ V3DevState* get_v3_state() {
     if (cur == 1) return &st;
     if (cur == -1) return nullptr;
 
-    // Never allocate during stream capture!
     cudaStreamCaptureStatus cap{};
     if (cudaStreamIsCapturing(nullptr, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) {
         return nullptr;
@@ -140,7 +142,6 @@ V3DevState* get_v3_state() {
         return nullptr;
     }
 
-    // Register all 6 IQ codebooks directly from Strata's verified cleanroom quant tables.
     std::vector<std::uint8_t> m_iq2xxs(256 * 8), m_iq2xs(512 * 8), m_iq2s(1024 * 8);
     std::vector<std::uint8_t> m_iq3xxs(256 * 4), m_iq3s(512 * 4);
     for (int c = 0; c < 256; ++c)
@@ -172,10 +173,10 @@ V3DevState* get_v3_state() {
         st.xl_work_bytes = v3::xl::work_bytes(kMaxDim, kMaxEntries);
         ok = cudaMalloc(&st.d_gu_ptrs, static_cast<std::size_t>(kMaxGuEntries) * sizeof(const std::uint8_t*)) == cudaSuccess &&
              cudaMalloc(&st.d_dn_ptrs, static_cast<std::size_t>(kMaxEntries) * sizeof(const std::uint8_t*)) == cudaSuccess &&
-             cudaMalloc(&st.d_x_q16, static_cast<std::size_t>(kMaxTok) * kMaxDim * sizeof(std::int16_t)) == cudaSuccess &&
+             cudaMalloc(&st.d_x_q8, static_cast<std::size_t>(kMaxTok) * kMaxDim * sizeof(std::int8_t)) == cudaSuccess &&
              cudaMalloc(&st.d_x_meta, static_cast<std::size_t>(kMaxTok) * (kMaxDim / 32) * sizeof(v3::Q81Meta)) == cudaSuccess &&
              cudaMalloc(&st.d_y_gu, static_cast<std::size_t>(kMaxGuEntries) * kMaxFf * sizeof(float)) == cudaSuccess &&
-             cudaMalloc(&st.d_h_q16, static_cast<std::size_t>(kMaxEntries) * kMaxFf * sizeof(std::int16_t)) == cudaSuccess &&
+             cudaMalloc(&st.d_h_q8, static_cast<std::size_t>(kMaxEntries) * kMaxFf * sizeof(std::int8_t)) == cudaSuccess &&
              cudaMalloc(&st.d_h_meta, static_cast<std::size_t>(kMaxEntries) * (kMaxFf / 32) * sizeof(v3::Q81Meta)) == cudaSuccess &&
              cudaMalloc(&st.d_xl_work, st.xl_work_bytes) == cudaSuccess &&
              cudaMemset(st.d_xl_work, 0, st.xl_work_bytes) == cudaSuccess;
@@ -184,10 +185,10 @@ V3DevState* get_v3_state() {
     if (!ok) {
         if (st.d_gu_ptrs) { cudaFree(st.d_gu_ptrs); st.d_gu_ptrs = nullptr; }
         if (st.d_dn_ptrs) { cudaFree(st.d_dn_ptrs); st.d_dn_ptrs = nullptr; }
-        if (st.d_x_q16)   { cudaFree(st.d_x_q16);   st.d_x_q16 = nullptr; }
+        if (st.d_x_q8)    { cudaFree(st.d_x_q8);    st.d_x_q8 = nullptr; }
         if (st.d_x_meta)  { cudaFree(st.d_x_meta);  st.d_x_meta = nullptr; }
         if (st.d_y_gu)    { cudaFree(st.d_y_gu);    st.d_y_gu = nullptr; }
-        if (st.d_h_q16)   { cudaFree(st.d_h_q16);   st.d_h_q16 = nullptr; }
+        if (st.d_h_q8)    { cudaFree(st.d_h_q8);    st.d_h_q8 = nullptr; }
         if (st.d_h_meta)  { cudaFree(st.d_h_meta);  st.d_h_meta = nullptr; }
         if (st.d_xl_work) { cudaFree(st.d_xl_work); st.d_xl_work = nullptr; }
         for (int i = 0; i < 6; ++i) (void) v3::iq::release_book(&st.iq_books[i]);
@@ -199,7 +200,7 @@ V3DevState* get_v3_state() {
     static std::atomic<bool> announced{false};
     if (!announced.exchange(true)) {
         std::fprintf(stderr,
-                     "HY4_FLASH_SM120_V3_XL active: dev=%d sm=%d tier=%s vram=%dGB gb10=%d work_mib=%.2f\n",
+                     "HY4_FLASH_SM120_V3_XL active: dev=%d sm=%d tier=%s vram=%dGB gb10=%d act=q81_inline work_mib=%.2f\n",
                      dev, st.card.sm_count,
                      st.card.tier == v3::Tier::BW_BIG ? "BW_BIG"
                          : (st.card.tier == v3::Tier::BW_MID ? "BW_MID" : "BW_SMALL"),
@@ -210,23 +211,23 @@ V3DevState* get_v3_state() {
     return &st;
 }
 
-// Quantize FP32 `routed_in[n_tok, dim]` -> ActQ16 AND build expert weight pointer tables in 1 launch.
-__global__ void __launch_bounds__(256) v3_prep_moe_actq16_k(
-    const float* __restrict__ routed_in,
-    std::int16_t* __restrict__ x_q16,
-    v3::Q81Meta* __restrict__ x_meta,
-    const std::uint8_t* __restrict__ gate_base, std::size_t gate_stride,
-    const std::uint8_t* __restrict__ up_base, std::size_t up_stride,
-    const std::uint8_t* __restrict__ down_base, std::size_t down_stride,
-    const std::int32_t* __restrict__ slot_ids,
-    const std::uint8_t** __restrict__ gu_ptrs,
-    const std::uint8_t** __restrict__ dn_ptrs,
+// PDL-aware single-launch ActQ81 quantize + expert weight pointer table builder.
+__global__ void __launch_bounds__(256) v3_prep_moe_actq81_k(
+    const float* routed_in,
+    std::int8_t* x_q8,
+    v3::Q81Meta* x_meta,
+    const std::uint8_t* gate_base, std::size_t gate_stride,
+    const std::uint8_t* up_base, std::size_t up_stride,
+    const std::uint8_t* down_base, std::size_t down_stride,
+    const std::int32_t* slot_ids,
+    const std::uint8_t** gu_ptrs,
+    const std::uint8_t** dn_ptrs,
     int dim, int n_tok, int entries, bool paired_gu) {
+    v3::pdl_wait();
     const int tid = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     const int lane = tid & 31;
     const int warp = tid >> 5;
 
-    // 1. Build pointer tables for Gate, Up, and Down (entries <= 128).
     if (tid < entries) {
         const std::int32_t sl = slot_ids[tid];
         if (sl >= 0) {
@@ -253,36 +254,35 @@ __global__ void __launch_bounds__(256) v3_prep_moe_actq16_k(
         }
     }
 
-    // 2. Quantize each 32-element block of routed_in[0..n_tok-1, 0..dim-1] to ActQ16 (1e-5 rounding error!).
     const int nb = dim >> 5;
     const int total_blks = n_tok * nb;
     if (warp < total_blks) {
         const int tok = warp / nb;
         const int b = warp - tok * nb;
         const int col = (b << 5) + lane;
-        const float v = __ldg(routed_in + static_cast<std::size_t>(tok) * dim + col);
+        const float v = routed_in[static_cast<std::size_t>(tok) * dim + col];
         float amax = fabsf(v);
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-        const float inv = amax > 0.0f ? (32767.0f / amax) : 0.0f;
-        const int q = max(-32767, min(32767, v3::round_to_int(v * inv)));
-        x_q16[static_cast<std::size_t>(tok) * dim + col] = static_cast<std::int16_t>(q);
-        int sum_q = q;
-#pragma unroll
-        for (int o = 16; o > 0; o >>= 1) sum_q += __shfl_xor_sync(0xffffffffu, sum_q, o);
+        const float inv = amax > 0.0f ? (127.0f / amax) : 0.0f;
+        const int q = max(-127, min(127, v3::round_to_int(v * inv)));
+        x_q8[static_cast<std::size_t>(tok) * dim + col] = static_cast<std::int8_t>(q);
+        const int sum_q = __reduce_add_sync(0xffffffffu, q);
         if (lane == 0) {
-            x_meta[warp] = v3::Q81Meta{amax > 0.0f ? (amax * (1.0f / 32767.0f)) : 0.0f, sum_q};
+            x_meta[warp] = v3::Q81Meta{amax > 0.0f ? (amax * (1.0f / 127.0f)) : 0.0f, sum_q};
         }
     }
+    v3::pdl_trigger();
 }
 
-// Clamped SwiGLU + ActQ16 quantize from either interleaved [entry][2*ff] (paired_gu) or split [entries, ff] + [entries, ff].
-__global__ void __launch_bounds__(256) v3_swiglu_to_actq16_k(
-    const float* __restrict__ y_gu,
-    const std::int32_t* __restrict__ slot_ids,
-    std::int16_t* __restrict__ h_q16,
-    v3::Q81Meta* __restrict__ h_meta,
-    int ff, int entries, float limit, bool paired_gu) {
+// Fallback SwiGLU + ActQ81 quantize when gate_type != up_type (non-paired path).
+__global__ void __launch_bounds__(256) v3_swiglu_to_actq81_k(
+    const float* y_gu,
+    const std::int32_t* slot_ids,
+    std::int8_t* h_q8,
+    v3::Q81Meta* h_meta,
+    int ff, int entries, float limit) {
+    v3::pdl_wait();
     const int e = static_cast<int>(blockIdx.y);
     if (e >= entries) return;
     const int nb = ff >> 5;
@@ -293,17 +293,15 @@ __global__ void __launch_bounds__(256) v3_swiglu_to_actq16_k(
     const std::size_t out_off = static_cast<std::size_t>(e) * ff + col;
 
     if (slot_ids[e] < 0) {
-        h_q16[out_off] = 0;
+        h_q8[out_off] = 0;
         if (lane == 0) h_meta[static_cast<std::size_t>(e) * nb + blk] = v3::Q81Meta{0.0f, 0};
         return;
     }
 
-    const float* g_ptr = paired_gu ? (y_gu + static_cast<std::size_t>(2 * e) * ff)
-                                   : (y_gu + static_cast<std::size_t>(e) * ff);
-    const float* u_ptr = paired_gu ? (y_gu + static_cast<std::size_t>(2 * e + 1) * ff)
-                                   : (y_gu + static_cast<std::size_t>(entries + e) * ff);
-    float gv = __ldg(g_ptr + col);
-    float uv = __ldg(u_ptr + col);
+    const float* g_ptr = y_gu + static_cast<std::size_t>(e) * ff;
+    const float* u_ptr = y_gu + static_cast<std::size_t>(entries + e) * ff;
+    float gv = g_ptr[col];
+    float uv = u_ptr[col];
     if (limit > 0.0f) {
         gv = fminf(gv, limit);
         uv = fmaxf(fminf(uv, limit), -limit);
@@ -313,19 +311,19 @@ __global__ void __launch_bounds__(256) v3_swiglu_to_actq16_k(
     float amax = fabsf(h);
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-    const float inv = amax > 0.0f ? (32767.0f / amax) : 0.0f;
-    const int q = max(-32767, min(32767, v3::round_to_int(h * inv)));
-    h_q16[out_off] = static_cast<std::int16_t>(q);
-    int sum_q = q;
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) sum_q += __shfl_xor_sync(0xffffffffu, sum_q, o);
+    const float inv = amax > 0.0f ? (127.0f / amax) : 0.0f;
+    const int q = max(-127, min(127, v3::round_to_int(h * inv)));
+    h_q8[out_off] = static_cast<std::int8_t>(q);
+    const int sum_q = __reduce_add_sync(0xffffffffu, q);
     if (lane == 0) {
         h_meta[static_cast<std::size_t>(e) * nb + blk] =
-            v3::Q81Meta{amax > 0.0f ? (amax * (1.0f / 32767.0f)) : 0.0f, sum_q};
+            v3::Q81Meta{amax > 0.0f ? (amax * (1.0f / 127.0f)) : 0.0f, sum_q};
     }
+    v3::pdl_trigger();
 }
 
-cudaError_t launch_xl_by_idx(int book_idx, const v3::GroupedGemv<v3::ActQ16>& g,
+template <class Act>
+cudaError_t launch_xl_by_idx(int book_idx, const v3::GroupedGemv<Act>& g,
                              const v3::iqd::Book& book, const v3::xl::Config& cfg,
                              cudaStream_t st, bool pdl) {
     switch (book_idx) {
@@ -389,91 +387,113 @@ bool sm120_v3_moe_run(int gate_type, int up_type, int down_type,
     const int entries = n_tok * top_k;
     const bool paired_gu = (g_idx == u_idx);
 
-    // 1. Quantize routed_in[n_tok, dim] -> ActQ16 and assemble expert pointer arrays.
+    // 1. PDL-linked ActQ81 quantize + expert weight pointer assembly.
     const int prep_warps = std::max(n_tok * (dim >> 5), (entries + 31) >> 5);
     const unsigned prep_grid = static_cast<unsigned>((prep_warps + 7) / 8);
-    v3_prep_moe_actq16_k<<<prep_grid, 256, 0, cu_s>>>(
-        routed_in, st->d_x_q16, st->d_x_meta,
-        static_cast<const std::uint8_t*>(gate_base), gate_stride,
-        static_cast<const std::uint8_t*>(up_base), up_stride,
-        static_cast<const std::uint8_t*>(down_base), down_stride,
-        slot_ids, st->d_gu_ptrs, st->d_dn_ptrs, dim, n_tok, entries, paired_gu);
-    if (cudaGetLastError() != cudaSuccess) return false;
+    if (v3::launch(v3_prep_moe_actq81_k, dim3(prep_grid), dim3(256), 0, cu_s, pdl,
+                   routed_in, st->d_x_q8, st->d_x_meta,
+                   static_cast<const std::uint8_t*>(gate_base), gate_stride,
+                   static_cast<const std::uint8_t*>(up_base), up_stride,
+                   static_cast<const std::uint8_t*>(down_base), down_stride,
+                   slot_ids, st->d_gu_ptrs, st->d_dn_ptrs, dim, n_tok, entries, paired_gu) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
 
-    // 2. Gate + Up projections via Wave-3 xl_sm120.cuh (ActQ16, direct loads!).
+    // 2. Gate + Up projections via Wave-3 xl_sm120.cuh (ActQ81 dp4a direct loads!).
     if (paired_gu) {
-        v3::GroupedGemv<v3::ActQ16> g{};
+        v3::GroupedGemv<v3::ActQ81> g{};
         g.experts = {st->d_gu_ptrs, nullptr, 2 * entries};
-        g.x = {st->d_x_q16, st->d_x_meta};
+        g.x = {st->d_x_q8, st->d_x_meta};
         g.y = st->d_y_gu;
         g.M = 1;
         g.N = ff;
         g.K = dim;
         g.shared_x = true;
         g.sum = false;
-        v3::xl::Config cfg = v3::xl::default_config<v3::ActQ16>(
+        v3::xl::Config cfg = v3::xl::default_config<v3::ActQ81>(
             st->card, idx_to_iqd_fmt(g_idx), ff, dim, 2 * entries, /*sum=*/false, n_tok);
         if (launch_xl_by_idx(g_idx, g, st->d_books[g_idx], cfg, cu_s, pdl) != cudaSuccess) {
             (void) cudaGetLastError();
             return false;
         }
+
+        // 3. Fused SwiGLU + ActQ81 quantize + Down + Weighted Combine in ONE single kernel launch!
+        using DownAct = v3::xl::Activated<v3::ActQ81, v3::xl::SwiGlu>;
+        v3::GroupedGemv<DownAct> gd{};
+        gd.experts = {st->d_dn_ptrs, nullptr, entries};
+        gd.x = {st->d_y_gu, swiglu_clamp};
+        gd.gate = rw;
+        gd.y = latent_out;
+        gd.M = 1;
+        gd.N = dim;
+        gd.K = ff;
+        gd.shared_x = false;
+        gd.sum = true;
+        v3::xl::Config cfg_d = v3::xl::default_config<DownAct>(
+            st->card, idx_to_iqd_fmt(d_idx), dim, ff, entries, /*sum=*/true, n_tok);
+        cfg_d.list_ready = true;
+        cfg_d.work = st->d_xl_work;
+        cfg_d.work_size = st->xl_work_bytes;
+        if (launch_xl_by_idx(d_idx, gd, st->d_books[d_idx], cfg_d, cu_s, pdl) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
     } else {
-        v3::GroupedGemv<v3::ActQ16> gg{};
+        v3::GroupedGemv<v3::ActQ81> gg{};
         gg.experts = {st->d_gu_ptrs, nullptr, entries};
-        gg.x = {st->d_x_q16, st->d_x_meta};
+        gg.x = {st->d_x_q8, st->d_x_meta};
         gg.y = st->d_y_gu;
         gg.M = 1;
         gg.N = ff;
         gg.K = dim;
         gg.shared_x = true;
         gg.sum = false;
-        v3::xl::Config cfg_g = v3::xl::default_config<v3::ActQ16>(
+        v3::xl::Config cfg_g = v3::xl::default_config<v3::ActQ81>(
             st->card, idx_to_iqd_fmt(g_idx), ff, dim, entries, /*sum=*/false, n_tok);
         if (launch_xl_by_idx(g_idx, gg, st->d_books[g_idx], cfg_g, cu_s, pdl) != cudaSuccess) {
             (void) cudaGetLastError();
             return false;
         }
-        v3::GroupedGemv<v3::ActQ16> gu{};
+        v3::GroupedGemv<v3::ActQ81> gu{};
         gu.experts = {st->d_gu_ptrs + entries, nullptr, entries};
-        gu.x = {st->d_x_q16, st->d_x_meta};
+        gu.x = {st->d_x_q8, st->d_x_meta};
         gu.y = st->d_y_gu + static_cast<std::size_t>(entries) * ff;
         gu.M = 1;
         gu.N = ff;
         gu.K = dim;
         gu.shared_x = true;
         gu.sum = false;
-        v3::xl::Config cfg_u = v3::xl::default_config<v3::ActQ16>(
+        v3::xl::Config cfg_u = v3::xl::default_config<v3::ActQ81>(
             st->card, idx_to_iqd_fmt(u_idx), ff, dim, entries, /*sum=*/false, n_tok);
         if (launch_xl_by_idx(u_idx, gu, st->d_books[u_idx], cfg_u, cu_s, pdl) != cudaSuccess) {
             (void) cudaGetLastError();
             return false;
         }
-    }
-
-    // 3. Clamped SwiGLU + ActQ16 quantize.
-    const dim3 sw_grid(static_cast<unsigned>(((ff >> 5) + 7) / 8), static_cast<unsigned>(entries), 1u);
-    v3_swiglu_to_actq16_k<<<sw_grid, 256, 0, cu_s>>>(
-        st->d_y_gu, slot_ids, st->d_h_q16, st->d_h_meta, ff, entries, swiglu_clamp, paired_gu);
-    if (cudaGetLastError() != cudaSuccess) return false;
-
-    // 4. Down + fused weighted routing combine (`sum = true`) directly into `latent_out[n_tok, dim]`!
-    v3::GroupedGemv<v3::ActQ16> gd{};
-    gd.experts = {st->d_dn_ptrs, nullptr, entries};
-    gd.x = {st->d_h_q16, st->d_h_meta};
-    gd.gate = rw;
-    gd.y = latent_out;
-    gd.M = 1;
-    gd.N = dim;
-    gd.K = ff;
-    gd.shared_x = false;
-    gd.sum = true;
-    v3::xl::Config cfg_d = v3::xl::default_config<v3::ActQ16>(
-        st->card, idx_to_iqd_fmt(d_idx), dim, ff, entries, /*sum=*/true, n_tok);
-    cfg_d.work = st->d_xl_work;
-    cfg_d.work_size = st->xl_work_bytes;
-    if (launch_xl_by_idx(d_idx, gd, st->d_books[d_idx], cfg_d, cu_s, pdl) != cudaSuccess) {
-        (void) cudaGetLastError();
-        return false;
+        const dim3 sw_grid(static_cast<unsigned>(((ff >> 5) + 7) / 8), static_cast<unsigned>(entries), 1u);
+        if (v3::launch(v3_swiglu_to_actq81_k, sw_grid, dim3(256), 0, cu_s, pdl,
+                       st->d_y_gu, slot_ids, st->d_h_q8, st->d_h_meta, ff, entries, swiglu_clamp) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        v3::GroupedGemv<v3::ActQ81> gd{};
+        gd.experts = {st->d_dn_ptrs, nullptr, entries};
+        gd.x = {st->d_h_q8, st->d_h_meta};
+        gd.gate = rw;
+        gd.y = latent_out;
+        gd.M = 1;
+        gd.N = dim;
+        gd.K = ff;
+        gd.shared_x = false;
+        gd.sum = true;
+        v3::xl::Config cfg_d = v3::xl::default_config<v3::ActQ81>(
+            st->card, idx_to_iqd_fmt(d_idx), dim, ff, entries, /*sum=*/true, n_tok);
+        cfg_d.work = st->d_xl_work;
+        cfg_d.work_size = st->xl_work_bytes;
+        if (launch_xl_by_idx(d_idx, gd, st->d_books[d_idx], cfg_d, cu_s, pdl) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
     }
 
     g_xl_moe_calls.fetch_add(1, std::memory_order_relaxed);

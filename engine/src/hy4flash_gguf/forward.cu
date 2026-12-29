@@ -13040,6 +13040,8 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         // Update the sparse index even before selection becomes necessary.
         const int32_t* sel = nullptr;
         int n_sel = 0;
+        bool sel_is_slots = false;
+        MlaPerQuery pq_use = pq_meta;
         if (!sliding && ix_k.p != nullptr && opt.cache != nullptr && wk.idx != nullptr) {
             const int ilayer = wk.idx->ids[(std::size_t) il];
             probe("before the indexer");
@@ -13102,24 +13104,46 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                     // W2-2 + E12: When --kv-resident overflows VRAM (> resident_cells), coalesce the top-512
                     // DSA-selected pages across L0 VRAM + L1 VRAM ring + pinned host RAM / E12 SSD into a
                     // contiguous VRAM slab (and persistent 6.8 MiB DFly slab for layers {25,29,33,37,41}!)
-                    // so all 32 attention heads read 100% from VRAM with zero scattered PCIe traffic!
+                    // so all 32 attention heads read 100% from VRAM across BOTH AR (nt=1) AND DFly verify (nt=2..8)!
                     if (opt.cache != nullptr && opt.cache->resident_streaming && !swa_ring &&
-                        (base_pos + nt) > opt.cache->resident_cells && nt == 1 && n_sel > 0 &&
-                        n_sel <= opt.cache->gather_cap) {
-                        const void* g_lat = nullptr;
-                        const void* g_pe = nullptr;
-                        const int32_t* g_pos = nullptr;
-                        int g_n_kv = 0;
-                        if (kv_cache_3zone_gather(*opt.cache, il, sel, n_sel, base_pos + nt,
-                                                  g_lat, g_pe, g_pos, g_n_kv, stream, base_pos)) {
-                            keys = g_lat;
-                            keys_pe = g_pe;
-                            kv_pos = g_pos;
-                            block_n_kv = g_n_kv;
-                            block_kv_stride = g_n_kv;
-                            block_d_n_kv = nullptr;
-                            sel = nullptr;
-                            n_sel = 0;
+                        (base_pos + nt) > opt.cache->resident_cells && n_sel > 0) {
+                        if (nt == 1 && n_sel <= opt.cache->gather_cap) {
+                            const void* g_lat = nullptr;
+                            const void* g_pe = nullptr;
+                            const int32_t* g_pos = nullptr;
+                            int g_n_kv = 0;
+                            if (kv_cache_3zone_gather(*opt.cache, il, sel, n_sel, base_pos + nt,
+                                                      g_lat, g_pe, g_pos, g_n_kv, stream, base_pos)) {
+                                keys = g_lat;
+                                keys_pe = g_pe;
+                                kv_pos = g_pos;
+                                block_n_kv = g_n_kv;
+                                block_kv_stride = g_n_kv;
+                                block_d_n_kv = nullptr;
+                                sel = nullptr;
+                                n_sel = 0;
+                            }
+                        } else if (nt >= 2 && nt <= 8 && pq_merged && max_sel > 0 &&
+                                   n_sel <= KvCache::kGatherCap && n_sel * nt <= opt.cache->gather_cap) {
+                            const void* g_lat = nullptr;
+                            const void* g_pe = nullptr;
+                            const int32_t* g_pos = nullptr;
+                            const int32_t* g_sel_local = nullptr;
+                            const int32_t* g_pq_n_kv = nullptr;
+                            int g_stride = 0;
+                            if (kv_cache_3zone_gather_batch(*opt.cache, il, sel, n_sel, nt, base_pos + nt,
+                                                            base_pos + nt - 1, g_lat, g_pe, g_pos,
+                                                            g_sel_local, g_pq_n_kv, g_stride, stream)) {
+                                keys = g_lat;
+                                keys_pe = g_pe;
+                                kv_pos = g_pos;
+                                sel = g_sel_local;
+                                sel_is_slots = true;
+                                block_n_kv = g_stride;
+                                block_kv_stride = g_stride;
+                                block_d_n_kv = nullptr;
+                                pq_use.n_kv = const_cast<int32_t*>(g_pq_n_kv);
+                            }
                         }
                     }
                 } else if (sparse_compact && attn_kv < block_kv_stride) {
@@ -13188,11 +13212,13 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                            stream);
             }
             if (pq_merged) {
-                // Every query's own count comes from pq_meta; n_kv is the largest of them.
+                // Every query's own count comes from pq_use; n_kv is the largest of them.
                 mla_attention(absorbed.as<float>(), pj.q_pe, keys, keys_pe, keys_format, sinks.as<float>(), vb.p,
-                              vb.type, kv_lora, n_rot, v_head, n_head, nt, std::min(base_pos + nt, block_kv_stride),
+                              vb.type, kv_lora, n_rot, v_head, n_head, nt,
+                              sel_is_slots ? block_kv_stride : std::min(base_pos + nt, block_kv_stride),
                               d_pos.as<int32_t>(), kv_pos, window, 1.0f / std::sqrt((float) qk_head), kqv.as<float>(),
-                              at_sc.p, stream, block_kv_stride, nullptr, sel, n_sel, max_sel, &pq_meta, sm120_q8_ptr);
+                              at_sc.p, stream, block_kv_stride, nullptr, sel, n_sel, max_sel, &pq_use, sm120_q8_ptr,
+                              sel_is_slots);
             } else if (per_query) {
                 // Query j as the decode step at base_pos + j: the host n_kv is what that step's device count
                 // holds (len + 1), so passing it with no device count gives the kernel the same partition.
@@ -13361,7 +13387,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                     own::hc_transition_fused_v2(
                         attn_out.as<float>(), pan.as<float>(), state.as<float>(), post.as<float>(),
                         hcffn_t.p, hcffn_t.type, hcfs_t.as<float>(), hcfb_t.as<float>(), fnorm_t.as<float>(),
-                        n_embd, nt, 2 * hc, rms_eps, hc_eps, magnitude,
+                        n_embd, nt, 2 * hc, rms_eps, hc_eps, magnitude, scratch_hc.p,
                         next.as<float>(), mixes.as<float>(), post.as<float>(), reduced.as<float>(),
                         fq8_t.p, stream)) {
                     hc_trans_done = true;
