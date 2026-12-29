@@ -5594,6 +5594,12 @@ void native_q5_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream) {
 #if !defined(__HIPCC__)
     if (q45_packed_mmvq_dispatch<true>(weights, x_q8_1, nullptr, y, n_in, n_out, ncols, stream)) return;
+#ifdef STRATA_Q4_LITE
+    if (qwen4_sm120_ops_enabled() &&
+        qwen4_sm120_try_dense_q5_k(weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
+        return;
+    }
+#endif
 #endif
     validate_shape(n_in, ncols, QK);
     if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
@@ -5810,6 +5816,12 @@ void native_iq4_xs_mmvq(const void* weights, const void* x_q8_1, float* y,
     validate_stream(stream);
 #if !defined(__HIPCC__)
     if (iq4_xs_packed_mmvq_dispatch(weights, x_q8_1, nullptr, y, n_in, n_out, ncols, stream)) return;
+#ifdef STRATA_Q4_LITE
+    if (qwen4_sm120_ops_enabled() &&
+        qwen4_sm120_try_dense_iq4_xs(weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
+        return;
+    }
+#endif
 #endif
     if (rdna_kq_mmvq(23, weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
     STRATA_WAVE_MMVQ(IQ4XSTraits)
@@ -5917,6 +5929,12 @@ void native_q6_k_mmvq(const void* weights, const void* x_q8_1, float* y,
     if (strata::core::halo_q4_fast() && rdna_q6k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
 #endif
     if (q6_packed_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;   // STRATA_Q6_PACKED=1 heads
+#if !defined(__HIPCC__) && defined(STRATA_Q4_LITE)
+    if (qwen4_sm120_ops_enabled() &&
+        qwen4_sm120_try_dense_q6_k(weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
+        return;
+    }
+#endif
     validate_shape(n_in, ncols, 256);
     if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
     validate_pointer(weights);
