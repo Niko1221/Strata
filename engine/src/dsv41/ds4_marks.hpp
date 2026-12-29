@@ -115,7 +115,7 @@ inline int64_t auto_tail_mark(int64_t from, int64_t total, int64_t min_read = kA
 struct PromptMarkPlan {
     std::vector<MarkAt> cuts;
     bool keep_ck1_from = false;   // save `from` in dedicated ck[1] throughout prefill (cannot be evicted by mk on STOP)
-    bool persist_from = false;    // also save `from` in mk so it survives feed_mark() overwriting ck[1] at total - 1
+    bool persist_from = false;    // try saving `from` in mk so it survives feed_mark() overwriting ck[1] at total - 1
 };
 
 template <class MarksInsideFn>
@@ -208,10 +208,11 @@ struct MarkUse {
     uint64_t used = 0;   // (its last use: kept or gone back to - a clock that only grows)
 };
 
-// the restore point that gives way to a new one when a conversation holds its cap: the least recently used of those
-// that are not a shared start, else the least recently used; -1: none held
-inline int mark_victim(const std::vector<MarkUse>& v) {
-    for (int pass = 0; pass < 2; ++pass) {
+// the restore point that gives way to a new one at capacity: the least recently used non-shared point, then
+// the least recently used shared point if allowed; -1 when no eligible point is held
+inline int mark_victim(const std::vector<MarkUse>& v, bool preserve_shared = false) {
+    const int passes = preserve_shared ? 1 : 2;
+    for (int pass = 0; pass < passes; ++pass) {
         int b = -1;
         for (size_t i = 0; i < v.size(); ++i)
             if ((pass == 1 || !v[i].shared) && (b < 0 || v[i].used < v[(size_t) b].used)) b = (int) i;

@@ -1368,10 +1368,10 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         // a STOP while the prompt is read ends it there (the engine's run of chunks at a layer or chunk, windows between
         // feeds, --parallel's between pieces) and goes back to the state before this prompt - kept here in dedicated
         // checkpoint 1 so an explicit mark reached before STOP cannot evict it even with STRATA_DS4_RESTORE_POINTS=1.
-        // Keeping `from` in mk as well preserves this turn boundary after `feed_mark` overwrites checkpoint 1 at total - 1.
+        // `feed_mark` overwrites checkpoint 1 at total - 1. Keep `from` in mk too if there is room without evicting a shared point.
         if (mp.keep_ck1_from) m.checkpoint(1);
         if (!cuts.empty() && cuts[0].pos == (int64_t) from) m.mark(cuts[next_cut++].shared);   // (the state as it is)
-        if (mp.persist_from) m.mark(false);
+        if (mp.persist_from) m.mark_prompt_start();
         P.from = from;
         P.done = from;
         P.next_pp = from + 64;

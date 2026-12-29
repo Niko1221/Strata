@@ -31,7 +31,7 @@ struct SimState {
     std::vector<MarkUse> mk;
     uint64_t clock = 0;
 
-    void mark(int64_t at, bool shared) {
+    void mark(int64_t at, bool shared, bool preserve_shared = false) {
         if (cap <= 0 || at <= 0) return;
         for (MarkUse& x : mk) {
             if (x.pos == at) {
@@ -41,7 +41,8 @@ struct SimState {
             }
         }
         if ((int) mk.size() >= cap) {
-            const int v = mark_victim(mk);
+            const int v = mark_victim(mk, preserve_shared);
+            if (v < 0) return;
             mk[(size_t) v] = {at, shared, ++clock};
         } else {
             mk.push_back({at, shared, ++clock});
@@ -80,7 +81,7 @@ struct SimState {
         if (plan.keep_ck1_from) ck[1] = from;
         size_t next_cut = 0;
         if (!plan.cuts.empty() && plan.cuts[0].pos == from) mark(from, plan.cuts[next_cut++].shared);
-        if (plan.persist_from) mark(from, false);
+        if (plan.persist_from) mark(from, false, /*preserve_shared=*/true);
         if (stop_after_first_cut) {
             if (next_cut < plan.cuts.size()) {
                 pos = plan.cuts[next_cut].pos;
@@ -258,6 +259,24 @@ int main() {
             auto_tail_min_read(nullptr, nullptr, "adaptive"));
         CHECK(p_adapt.cuts.empty(), "DS4_PICK=adaptive skips auto_tail");
     }
+
+    // A STOP before the first new token must leave the older shared point available for an edited retry.
+    for (int cap : {1, 2}) {
+        SimState st;
+        st.cap = cap;
+        st.run_prompt(0, 600, {}, /*shared=*/300);
+        st.run_prompt(600, 650, {}, -1, true, false, false, true, {}, /*stop_after_first_cut=*/true);
+        CHECK(st.restore(600) && st.pos == 600, "cap=%d: STOP restores the exact prompt start", cap);
+        CHECK(st.restorable(400) == 300, "cap=%d: edited retry can reuse the shared checkpoint", cap);
+        st.run_prompt(600, 650);
+        CHECK(st.restorable(600) == (cap == 1 ? 300 : 600),
+              "cap=%d: a completed read keeps the turn boundary if space allows", cap);
+    }
+
+    // Only the automatic prompt-start save skips eviction when all slots are shared.
+    const std::vector<MarkUse> shared_only = {{300, true, 2}, {400, true, 1}};
+    CHECK(mark_victim(shared_only, /*preserve_shared=*/true) == -1, "shared-only cache has no automatic victim");
+    CHECK(mark_victim(shared_only) == 1, "default policy can evict the least recently used shared point");
 
     if (g_fail > 0) {
         std::fprintf(stderr, "FAILED: %d check(s)\n", g_fail);
