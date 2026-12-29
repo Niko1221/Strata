@@ -1044,6 +1044,36 @@ static void test_swa_causal_leak_and_wraparound(const TempDir& tmp) {
     std::printf("[PASS] test_swa_causal_leak_and_wraparound\n");
 }
 
+static void test_slot_cache_swap_budget(const TempDir& tmp) {
+    const auto path = tmp.path / "slot_cache.gguf";
+    write_synthetic_target_gguf(path, SynthTargetSpec{});
+    GlimmerEngineOptions opt{};
+    opt.target_gguf = path.string();
+    opt.max_context = 512;
+    opt.prefill_chunk = 256;
+    opt.kv_mode = opt.swa_kv_mode = KvMode::Fp16;
+    SampleOptions greedy;
+    greedy.temperature = 0.0f;
+
+    // Four FP16 layers at 4 KiB/token: A (640 KiB) and B (704 KiB) fit
+    // separately in 1 MiB. Both must fit before we can park B while restoring A.
+    std::vector<int32_t> a(160), b(176);
+    for (int i = 0; i < 160; ++i) a[i] = (i * 5 + 1) % 200;
+    for (int i = 0; i < 176; ++i) b[i] = (i * 7 + 3) % 200;
+    for (int mib : {1, 2}) {
+        opt.slot_cache_mib = mib;
+        GlimmerEngine eng(opt);
+        RunStats st{};
+        const auto want_a = eng.generate(a, 1, greedy, true, st);
+        const auto want_b = eng.generate(b, 1, greedy, true, st);
+        CHECK_TRUE(eng.generate(a, 1, greedy, true, st) == want_a, "Restored A must match cold A");
+        CHECK_EQ(st.cached_tokens, 159, "A must survive the swap");
+        CHECK_TRUE(eng.generate(b, 1, greedy, true, st) == want_b, "Returning to B must match cold B");
+        CHECK_EQ(st.cached_tokens, mib == 1 ? 0 : 175, "Only park B if it fits alongside A");
+    }
+    std::printf("[PASS] test_slot_cache_swap_budget\n");
+}
+
 // ============================================================================
 // Test 2 & 3: Prefix-reuse eviction + real target+draft loader (selector_rank=65)
 // ============================================================================
@@ -5229,6 +5259,7 @@ int main(int argc, char** argv) {
         run_if("test_dp4a_t16_and_pp_parity", [&]() { test_dp4a_t16_and_pp_parity(prop); });
         run_if("test_kv_flash_fp32_prefill_causal_isolation", [&]() { test_kv_flash_fp32_prefill_causal_isolation(prop); });
         run_if("test_swa_causal_leak_and_wraparound", [&]() { test_swa_causal_leak_and_wraparound(tmp); });
+        run_if("test_slot_cache_swap_budget", [&]() { test_slot_cache_swap_budget(tmp); });
         run_if("test_prefix_eviction_and_loader", [&]() { test_prefix_eviction_and_loader(tmp); });
         run_if("test_selector_and_topk16_edges", [&]() { test_selector_and_topk16_edges(); });
         run_if("test_verify_parity_with_and_without_drafts", [&]() { test_verify_parity_with_and_without_drafts(); });

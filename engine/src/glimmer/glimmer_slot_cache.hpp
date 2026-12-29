@@ -13,6 +13,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <list>
+#include <new>
+#include <span>
+#include <utility>
 #include <vector>
 
 namespace strata::glimmer {
@@ -47,6 +50,11 @@ struct ParkedSlotKey {
 // SWA KV layout:    [n_swa_layers][swa_rows * swa_row_bytes], linearized chronologically for
 //                   positions [swa_oldest .. swa_oldest + swa_rows - 1], where swa_oldest + swa_rows == kv_len.
 struct ParkedSlotEntry {
+    // Snapshots can fill the entire cache. Restore directly from the list node.
+    ParkedSlotEntry() = default;
+    ParkedSlotEntry(ParkedSlotEntry&&) = default;
+    ParkedSlotEntry& operator=(ParkedSlotEntry&&) = default;
+
     uint64_t lru_tick = 0;
     ParkedSlotKey key{};
     std::vector<int32_t> tokens;
@@ -66,8 +74,9 @@ struct ParkedSlotEntry {
     std::vector<uint8_t> tp1_swa_k;
     std::vector<uint8_t> tp1_swa_v;
 
-    size_t payload_bytes() const noexcept {
-        return global_k.size() + global_v.size() + swa_k.size() + swa_v.size() +
+    size_t bytes() const noexcept {
+        return sizeof(*this) + tokens.size() * sizeof(int32_t) +
+               global_k.size() + global_v.size() + swa_k.size() + swa_v.size() +
                tp1_global_k.size() + tp1_global_v.size() + tp1_swa_k.size() + tp1_swa_v.size();
     }
 
@@ -131,21 +140,29 @@ public:
         used_bytes_ = 0;
     }
 
-    // Park a conversation snapshot into host RAM within budget_bytes_.
-    // Deduplicates strict-prefix ancestors of the same conversation (replacing Turn 1 with Turn 2)
-    // and LRU-evicts oldest entries until the new entry fits.
-    bool park(ParkedSlotEntry&& entry) {
-        if (!enabled() || entry.kv_len <= 0 || entry.tokens.empty()) return false;
-        const size_t need = entry.payload_bytes();
-        if (need == 0 || need > budget_bytes_) {
+    // Make room before allocating any snapshot buffers. A pending restore pins
+    // the MRU node returned by find_best_match, including during prefix upgrades.
+    template <class Snapshot>
+    bool park(const ParkedSlotKey& key, std::span<const int32_t> ids,
+              size_t global_bytes, size_t swa_bytes, const ParkedSlotEntry* restoring,
+              Snapshot&& snapshot) {
+        if (!enabled() || ids.empty() || (global_bytes == 0 && swa_bytes == 0)) return false;
+        if (restoring && (entries_.empty() || restoring != &entries_.front())) return false;
+        const size_t available = budget_bytes_ - (restoring ? restoring->bytes() : 0);
+        const size_t metadata = sizeof(ParkedSlotEntry) + ids.size_bytes();
+        const size_t copies = key.tp_active ? 4 : 2; // K and V per rank
+        if (metadata > available || global_bytes > (available - metadata) / copies ||
+            swa_bytes > (available - metadata) / copies - global_bytes) {
             ++stats_.skipped_too_large;
             return false;
         }
+        const size_t need = metadata + (global_bytes + swa_bytes) * copies;
 
-        // Replace any existing entry that is a prefix of this newer snapshot (or identical to it).
+        // Remove ancestors of this conversation before evicting unrelated chats.
         for (auto it = entries_.begin(); it != entries_.end();) {
-            if (is_same_or_prefix(*it, entry)) {
-                used_bytes_ = (used_bytes_ >= it->payload_bytes()) ? (used_bytes_ - it->payload_bytes()) : 0;
+            if (&*it != restoring && it->key == key && it->tokens.size() <= ids.size() &&
+                std::equal(it->tokens.begin(), it->tokens.end(), ids.begin())) {
+                used_bytes_ -= it->bytes();
                 it = entries_.erase(it);
                 ++stats_.upgrades;
             } else {
@@ -153,27 +170,41 @@ public:
             }
         }
 
-        // LRU evict from the back until `used_bytes_ + need <= budget_bytes_`.
-        while (!entries_.empty() && used_bytes_ + need > budget_bytes_) {
-            const size_t b = entries_.back().payload_bytes();
-            used_bytes_ = (used_bytes_ >= b) ? (used_bytes_ - b) : 0;
+        // The fit check above guarantees that eviction stops before the pinned front.
+        while (used_bytes_ > budget_bytes_ - need) {
+            used_bytes_ -= entries_.back().bytes();
             entries_.pop_back();
             ++stats_.evictions;
         }
-        if (used_bytes_ + need > budget_bytes_) {
-            ++stats_.skipped_too_large;
+
+        try {
+            ParkedSlotEntry entry;
+            entry.key = key;
+            entry.tokens.assign(ids.begin(), ids.end());
+            entry.kv_len = static_cast<int32_t>(ids.size());
+            entry.global_k.resize(global_bytes);
+            entry.global_v.resize(global_bytes);
+            entry.swa_k.resize(swa_bytes);
+            entry.swa_v.resize(swa_bytes);
+            if (key.tp_active) {
+                entry.tp1_global_k.resize(global_bytes);
+                entry.tp1_global_v.resize(global_bytes);
+                entry.tp1_swa_k.resize(swa_bytes);
+                entry.tp1_swa_v.resize(swa_bytes);
+            }
+            snapshot(entry);
+            entries_.push_front(std::move(entry));
+        } catch (const std::bad_alloc&) {
             return false;
         }
-
-        entry.lru_tick = ++tick_;
+        entries_.front().lru_tick = ++tick_;
         used_bytes_ += need;
-        entries_.push_front(std::move(entry));
         ++stats_.parks;
         return true;
     }
 
     // Find the parked entry with the longest valid prefix match (> 0).
-    // Promotes the matched entry to MRU front and returns a pointer (valid until next mutation).
+    // The pointer survives a subsequent park if passed as its restoring argument.
     const ParkedSlotEntry* find_best_match(const std::vector<int32_t>& prompt_ids,
                                            const ParkedSlotKey& want_key,
                                            int target_sw_win,
@@ -204,18 +235,6 @@ public:
     }
 
 private:
-    static bool is_same_or_prefix(const ParkedSlotEntry& older, const ParkedSlotEntry& newer) noexcept {
-        if (!(older.key == newer.key)) return false;
-        if (older.kv_len > newer.kv_len) return false;
-        if (older.tokens.size() > newer.tokens.size()) return false;
-        if (older.kv_len <= 0) return false;
-        const int cmp_len = std::min<int>(older.kv_len, static_cast<int>(older.tokens.size()));
-        for (int i = 0; i < cmp_len; ++i) {
-            if (older.tokens[static_cast<size_t>(i)] != newer.tokens[static_cast<size_t>(i)]) return false;
-        }
-        return true;
-    }
-
     size_t budget_bytes_ = 0;
     size_t used_bytes_ = 0;
     uint64_t tick_ = 0;
