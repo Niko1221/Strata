@@ -1477,8 +1477,20 @@ int run_impl(int argc, char** argv) {
             }
         }
     }
-    // Auto-engage --kv-resident on tight VRAM at 128K-1M context when even quantized full-VRAM KV
-    // would crowd out the dense trunk (pass `explicit_elastic`, not auto-elastic, so 12-16 GB 128K stays OOM-safe!).
+    bool kv_ssd_spill = false;
+    std::string kv_ssd_dir;
+    if (const char* sd = flag_value(argc, argv, "--kv-ssd-spill")) {
+        kv_ssd_spill = true;
+        kv_ssd_dir = sd;
+    } else if (has_flag(argc, argv, "--kv-ssd-spill")) {
+        kv_ssd_spill = true;
+    } else if (const char* se = std::getenv("STRATA_HY4_FLASH_KV_SSD_SPILL")) {
+        kv_ssd_spill = (std::atoi(se) != 0);
+    }
+    if (kv_ssd_spill && kv_resident_cells == 0) {
+        kv_resident_cells = std::min(reserve, 4096);
+    }
+    // Auto-engage --kv-resident (and E12 DSA cold-KV SSD spill on <=16-24 GB RAM PCs) on tight VRAM at 128K-1M ctx.
     if (kv_resident_cells == 0 && reserve >= 131072 &&
         flag_value(argc, argv, "--kv-resident") == nullptr &&
         std::getenv("STRATA_HY4_FLASH_KV_RESIDENT") == nullptr) {
@@ -1493,12 +1505,19 @@ int run_impl(int argc, char** argv) {
                 integrated, kv_resident_cells, explicit_elastic);
             if (rp.enabled && rp.resident_cells > 0) {
                 kv_resident_cells = rp.resident_cells;
+                if (rp.ssd_spill) kv_ssd_spill = true;
                 std::fprintf(stderr,
-                             "HY4_FLASH_KV_RESIDENT_AUTO engaged resident_cells=%d/%d (vram=%.1f MiB, pinned_host=%.1f MiB, reason=%s)\n",
+                             "HY4_FLASH_KV_RESIDENT_AUTO engaged resident_cells=%d/%d (vram=%.1f MiB, full_kv=%.1f MiB, ssd_spill=%d, reason=%s)\n",
                              rp.resident_cells, reserve,
-                             rp.vram_res_bytes / 1048576.0, rp.full_host_bytes / 1048576.0, rp.reason);
+                             rp.vram_res_bytes / 1048576.0, rp.full_host_bytes / 1048576.0,
+                             rp.ssd_spill ? 1 : 0, rp.reason);
             }
         }
+    } else if (kv_resident_cells > 0 && !kv_ssd_spill) {
+        const KvResidentDecision rp = kv_resident_plan(
+            0.0, 0.0, reserve, n_blocks - n_swa_blocks, g.kv_lora_rank, g.rope_dim, kv_fmt,
+            false, kv_resident_cells, explicit_elastic);
+        if (rp.ssd_spill) kv_ssd_spill = true;
     }
     // C7: C++ Default-ON Elastic VMM (16K->32K->64K->131K staircase, 0 base-pointer invalidation)
     // on VMM-capable discrete GPUs whenever --kv-resident is not active and reserve >= 8192!
@@ -1522,7 +1541,8 @@ int run_impl(int argc, char** argv) {
     }
     KvCache cache;
     if (!kv_cache_init_swa(cache, n_blocks, g.kv_lora_rank, g.rope_dim, reserve, kv_fmt,
-                           sliding_mask, g.sliding_window, err, elastic_kv, kv_resident_cells)) {
+                           sliding_mask, g.sliding_window, err, elastic_kv, kv_resident_cells,
+                           kv_ssd_spill, kv_ssd_dir)) {
         std::fprintf(stderr, "\nhy4_flash: %s\n", err.c_str());
         return 2;
     }

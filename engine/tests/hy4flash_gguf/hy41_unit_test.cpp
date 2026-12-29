@@ -1710,6 +1710,20 @@ int main(int argc, char** argv) {
         check(surv >= 511 && surv < 16384, "W2-1: Certified 132 B INT8 Indexer pruned non-survivors soundly");
     }
 
+    // W2-2 + E12: 3-Zone Tiered --kv-resident DSA Gather + Cold-KV SSD Spill byte-exact parity!
+    {
+        using namespace strata::hy4_flash;
+        std::string serr;
+        check(kv_ssd_spill_selftest(serr),
+              ("W2-2/E12: 3-Zone DSA Gather + Cold-KV SSD Spill byte-exact parity (" + serr + ")").c_str());
+        const auto st3 = kv_resident_3zone_stats();
+        std::printf("W2_2_E12_KV_3ZONE_SSD gather_calls=%llu ssd_pages_written=%llu ssd_pages_fetched=%llu ssd_bytes_read=%llu\n",
+                    (unsigned long long) st3.gather_calls, (unsigned long long) st3.ssd_pages_written,
+                    (unsigned long long) st3.ssd_pages_fetched, (unsigned long long) st3.ssd_bytes_read);
+        check(st3.gather_calls > 0 && st3.ssd_pages_fetched > 0,
+              "W2-2/E12: telemetry proves non-zero gather_calls and ssd_pages_fetched");
+    }
+
     if (fails == 0) {
         std::printf("hy41_unit_test: PASS (15 own_rows + Q1_0 + IQ4_NL + F8_E4M3/BF16/F16 Engram + AsyncSsd-192B + per-arch tuning + 16 pgemm/dense_gemm + elastic VMM + kv-resident + Y2 + S9 + G5 + V4/V5 + X2/X3 + sm120)\n");
         return 0;

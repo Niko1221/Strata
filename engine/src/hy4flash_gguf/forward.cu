@@ -13094,6 +13094,29 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                                      "%d cells a token\n",
                                      base_pos, plan.n_top, (base_pos + nt) / g.idx_kpool, plan.n_sel);
                     }
+                    // W2-2 + E12: When --kv-resident overflows VRAM (> resident_cells), coalesce the top-512
+                    // DSA-selected pages across L0 VRAM + L1 VRAM ring + pinned host RAM / E12 SSD into a
+                    // contiguous VRAM slab (and persistent 6.8 MiB DFly slab for layers {25,29,33,37,41}!)
+                    // so all 32 attention heads read 100% from VRAM with zero scattered PCIe traffic!
+                    if (opt.cache != nullptr && opt.cache->resident_streaming && !swa_ring &&
+                        (base_pos + nt) > opt.cache->resident_cells && nt == 1 && n_sel > 0 &&
+                        n_sel <= opt.cache->gather_cap) {
+                        const void* g_lat = nullptr;
+                        const void* g_pe = nullptr;
+                        const int32_t* g_pos = nullptr;
+                        int g_n_kv = 0;
+                        if (kv_cache_3zone_gather(*opt.cache, il, sel, n_sel, base_pos + nt,
+                                                  g_lat, g_pe, g_pos, g_n_kv, stream, base_pos)) {
+                            keys = g_lat;
+                            keys_pe = g_pe;
+                            kv_pos = g_pos;
+                            block_n_kv = g_n_kv;
+                            block_kv_stride = g_n_kv;
+                            block_d_n_kv = nullptr;
+                            sel = nullptr;
+                            n_sel = 0;
+                        }
+                    }
                 } else if (sparse_compact && attn_kv < block_kv_stride) {
                     // Before indexer engagement, live keys are strictly <= idx_top_k <= attn_kv;
                     // match block_kv_stride to the visible-window scratch capacity.
