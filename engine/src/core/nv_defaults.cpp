@@ -254,7 +254,9 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
         };
 #ifdef STRATA_Q4_OPT
         if (strata::core::q4_opt_enabled()) {
+#ifndef STRATA_Q4_LITE
             t.push_back({"STRATA_Q4_D_PDL", "1"});
+#endif
             t.push_back({"STRATA_SMALL_UNR", "3"});
         }
 #endif
@@ -283,7 +285,9 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
         };
 #ifdef STRATA_Q4_OPT
         if (strata::core::q4_opt_enabled()) {
+#ifndef STRATA_Q4_LITE
             t.push_back({"STRATA_Q4_D_PDL", "1"});
+#endif
             t.push_back({"STRATA_SMALL_UNR", "3"});
         }
 #endif
@@ -336,11 +340,19 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             t.push_back({"STRATA_PF_OWN_CHUNK", "8192"});
             // v0.2.45 (#11014) RTX 5090 silicon-verified 0-ULP winners (128/128 bit-exact, net-faster prefill + decode):
             t.push_back({"STRATA_HC_BF16TC_PDL", "1"});
+#ifdef STRATA_Q4_LITE
+            // F15: fix live reader env var names (STRATA_HC_BF16TC_NG4, STRATA_PF_PRUNE_L39) and remove dead STRATA_PF_GDN_PIPE.
+            t.push_back({"STRATA_HC_BF16TC_NG4", "1"});
+            // v0.2.45 PRO 6000 Blackwell BW_BIG silicon-verified 0-ULP winner (+1.65% Plain TG, +1.25% DFlash-2 TG, 64/64 exact):
+            t.push_back({"STRATA_HC_BF16TC_SM120", "1"});
+            t.push_back({"STRATA_PF_PRUNE_L39", "1"});
+#else
             t.push_back({"STRATA_HC_BF16TC_NG", "4"});
             // v0.2.45 PRO 6000 Blackwell BW_BIG silicon-verified 0-ULP winner (+1.65% Plain TG, +1.25% DFlash-2 TG, 64/64 exact):
             t.push_back({"STRATA_HC_BF16TC_SM120", "1"});
             t.push_back({"STRATA_PF_GDN_PIPE", "1"});
             t.push_back({"STRATA_PF_PRUNE_39", "1"});
+#endif
             // CUDA 13.0 sm_120 (170 SMs): double-stage fused GDN conv+scan (strictly guarded by qualify_schedule).
             if (cudart_version >= 13000) t.push_back({"STRATA_PF_GDN_DOUBLE_STAGE", "1"});
         } else if (!bw_big) {
@@ -360,7 +372,9 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
 #endif
 #ifdef STRATA_Q4_OPT
         if (strata::core::q4_opt_enabled()) {
+#ifndef STRATA_Q4_LITE
             t.push_back({"STRATA_Q4_D_PDL", "1"});
+#endif
             t.push_back({"STRATA_SMALL_UNR", "3"});
             if (main_vram_bytes > kAdaptFetchMaxVramBytes || nv8211_main_card_flag() != 0) {
                 t.push_back({"STRATA_GRAPH_PRIO", "1"});
@@ -501,7 +515,9 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
         };
 #ifdef STRATA_Q4_OPT
         if (strata::core::q4_opt_enabled()) {
+#ifndef STRATA_Q4_LITE
             t.push_back({"STRATA_Q4_D_PDL", "1"});
+#endif
             t.push_back({"STRATA_SMALL_UNR", "3"});
         }
 #endif
@@ -515,6 +531,9 @@ std::vector<std::string> apply_nv_defaults(int major, int minor, uint64_t main_v
     const NvArchClass ac = classify_nv_arch(major, minor, main_sm_count);
     std::vector<std::string> set;
     bool fetch_set = false, split_set = false;
+#ifdef STRATA_Q4_LITE
+    bool spec_cost_set = false;
+#endif
     for (const auto& kv : nv_default_env(major, minor, strata::qwen_defaults_026(), main_vram_bytes, cudart_version, sm75_tensor_cores, main_sm_count)) {
         if (std::getenv(kv.first.c_str()) != nullptr) continue;   // the user's setting wins, whatever it is
 #if defined(_WIN32)
@@ -525,9 +544,15 @@ std::vector<std::string> apply_nv_defaults(int major, int minor, uint64_t main_v
         set.push_back(kv.first);
         if (kv.first == "STRATA_ADAPT_FETCH") fetch_set = true;
         if (kv.first == "STRATA_GDN_SPLIT") split_set = true;
+#ifdef STRATA_Q4_LITE
+        if (kv.first == "STRATA_SPEC_COST") spec_cost_set = true;
+#endif
     }
     adapt_fetch_default_flag() = fetch_set;
     gdn_split_default_flag() = split_set;
+#ifdef STRATA_Q4_LITE
+    spec_cost_default_flag() = spec_cost_set;
+#endif
     if (!set.empty()) {
         const char* arch_label = nv_arch_class_name(ac);
         const char* perf_env   = ac == NvArchClass::AmpereDc ? "STRATA_SM80_PERF"

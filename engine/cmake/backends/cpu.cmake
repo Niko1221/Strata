@@ -70,6 +70,7 @@ if(STRATA_BUILD_TESTS)
   add_test(NAME gfx11_extra_test COMMAND gfx11_extra_test)
   add_executable(nv_defaults_test src/core/nv_defaults_test.cpp src/core/nv_defaults.cpp)   # the sm_121 (GB10) and sm_70 (Volta) tables and their off switches
   target_include_directories(nv_defaults_test PRIVATE include)
+  target_compile_definitions(nv_defaults_test PRIVATE STRATA_ENGINE_SRC_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
   target_link_libraries(nv_defaults_test PRIVATE ${CMAKE_DL_LIBS})
   add_test(NAME nv_defaults_test COMMAND nv_defaults_test)
   add_executable(device_hits_plan_test src/core/device_hits_plan_test.cpp)   # partial-VRAM device hit planning and tail-skip renorm

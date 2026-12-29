@@ -2007,6 +2007,9 @@ struct Prefill::Impl {
     cudaStream_t cs = nullptr, copy = nullptr;
     Gemm gemm;
     std::vector<void*> owned;
+#ifdef STRATA_Q4_LITE
+    size_t carve_owned_start = 0;   // #12340: index into `owned` where carve/spill allocations begin
+#endif
     uint8_t* persistent = nullptr;
     int64_t persistent_rows = 0;
     residency::Layout resident_layout{};
@@ -3549,6 +3552,9 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
 #endif
 #endif
     pf_mark("init: host buffers, PLE rows, identity table", tr_last);
+#ifdef STRATA_Q4_LITE
+    m.carve_owned_start = m.owned.size();
+#endif
     Alloc o;
     o.base = m.slab ? m.slab : (uint8_t*) borrow;
     o.cap = m.slab ? m.slab_size : borrow_bytes;
@@ -3918,10 +3924,12 @@ bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::
     Impl& m = *impl_;
     m.tail_req = tail;   // read by carve (a failure leaves the layout unusable as before; the caller ends the request)
     m.kv_stage_cells_req = kv_stage_cells;
+#ifndef STRATA_Q4_LITE
     if (m.borrow_spill) {
         err = "prefill: a hybrid borrowed/owned layout cannot be changed between requests";
         return false;
     }
+#endif
     if (!m.borrowed || borrow == nullptr || chunk <= 0 || chunk > m.T_max) {
         err = "prefill: relayout needs borrowed buffers and a chunk of at most " + std::to_string(m.T_max);
         return false;
@@ -3932,10 +3940,22 @@ bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::
         err = "prefill: relayout: the stream failed";
         return false;
     }
+#ifdef STRATA_Q4_LITE
+    // #12340: cleanly release prior carve/spill allocations when re-laying out a hybrid --prefill-head-alias workspace.
+    if (m.borrow_spill && m.owned.size() > m.carve_owned_start) {
+        for (size_t i = m.carve_owned_start; i < m.owned.size(); ++i) {
+            if (m.owned[i] != nullptr) (void) cudaFree(m.owned[i]);
+        }
+        m.owned.resize(m.carve_owned_start);
+    }
+#endif
     bool ok = true;
     Alloc o;
     o.base = (uint8_t*) borrow;
     o.cap = borrow_bytes;
+#ifdef STRATA_Q4_LITE
+    o.spill = m.borrow_spill;
+#endif
     o.owned = &m.owned;
     const int64_t gse = pf_gemm_scratch_elems();
     uint16_t* gs = o.take<uint16_t>((size_t) gse, ok);
@@ -3956,6 +3976,9 @@ bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::
     m.borrow_base = (uint8_t*) borrow;
     m.borrow_cap = borrow_bytes;
     m.borrow_used = o.used;
+#ifdef STRATA_Q4_LITE
+    if (m.borrow_spill) m.pp_tracker.mark_all_dirty();
+#endif
     return true;
 }
 

@@ -1651,6 +1651,9 @@ struct Options {
     /// Plan v0.3 P6: a draft enters the verify window only while every draft before it (and itself) has at least
     /// this probability under the draft layer; 0 = always --spec-1 drafts.
     double spec_min_p = 0.0;
+#ifdef STRATA_Q4_LITE
+    bool spec_min_p_given = false;
+#endif
     int64_t spec_long_ctx = 0;   ///< ONE-ENG: a request whose prompt has this many tokens or more drafts one token (a window of 2) whatever --spec K says; 0 = off
     /// Stop when the model emits an end-of-turn token (<|endoftext|> 248044, <|im_end|> 248046, or --eos-ids).
     bool stop_eos = false;
@@ -5006,7 +5009,11 @@ int main(int argc, char** argv) {
         else if (a == "--adapt-decay") { o.adapt_decay = strata::program::adapt_decay_checked(std::atof(next("--adapt-decay"))); o.adapt_decay_given = true; }   // #1284: outside 0..1 -> 0.7, said
         else if (a == "--adapt-min-gain") o.adapt_min_gain = (float) std::atof(next("--adapt-min-gain"));
         else if (a == "--adapt-async") { o.adapt_async = std::atoi(next("--adapt-async")) != 0 ? 1 : 0; o.adapt_async_given = o.adapt_async; }
+#ifdef STRATA_Q4_LITE
+        else if (a == "--spec-min-p") { o.spec_min_p = std::atof(next("--spec-min-p")); o.spec_min_p_given = true; }
+#else
         else if (a == "--spec-min-p") o.spec_min_p = std::atof(next("--spec-min-p"));
+#endif
         else if (a == "--stop-eos") o.stop_eos = true;
         else if (a == "--spec-split") o.spec_split = true;
         else if (a == "--layer-split") o.layer_split = next("--layer-split");
@@ -18925,8 +18932,15 @@ int main(int argc, char** argv) {
                 st.sp.set_ring_room_base(room_here ? mtp.experts_base() : nullptr, room_here ? mtp.experts_bytes() : 0);
                 if (share_pool) st.sp.set_cpu_pool(&pool);   // one stage at a time takes it for a chunk (prefill.cpp)
                 st.sp.bind_compiled_engine(compiled_engine);
+#ifdef STRATA_Q4_LITE
+                // #12340: --prefill-head-alias uses a hybrid borrowed/owned layout; size full KV stage at init (0)
+                // matching 0.1.94 so growing conversations never trip a relayout mid-request.
+                if (!st.sp.init(st.wt, g, st.ss, srcp, &st.cache, host_res.data(), o.prefill_chunk, (void*) st.stream,
+                                err, sb, sbb, o.prefill_head_alias, (sb && !o.prefill_head_alias) ? kv_stage_init_for(st.ss, o.prefill_chunk) : 0)) {
+#else
                 if (!st.sp.init(st.wt, g, st.ss, srcp, &st.cache, host_res.data(), o.prefill_chunk, (void*) st.stream,
                                 err, sb, sbb, o.prefill_head_alias, sb ? kv_stage_init_for(st.ss, o.prefill_chunk) : 0)) {
+#endif
                     err = "layer split, CUDA" + std::to_string(st.dev) + " prompt path: " + err;
                     return err.find("do not fit") != std::string::npos ? 2 : 1;
                 }
@@ -18939,8 +18953,13 @@ int main(int argc, char** argv) {
             if (room_here) room_path = &sp;
             sp.set_ring_room(room_here ? mtp_room_slots : 0);
             sp.set_ring_room_base(room_here ? mtp.experts_base() : nullptr, room_here ? mtp.experts_bytes() : 0);
+#ifdef STRATA_Q4_LITE
+            if (!sp.init(wt, g, ss, prefill_src, &xcache, host_res.data(), o.prefill_chunk, main_cs, err, borrow, borrow_bytes,
+                         o.prefill_head_alias, (borrow && !o.prefill_head_alias) ? kv_stage_init_for(ss, o.prefill_chunk) : 0))
+#else
             if (!sp.init(wt, g, ss, prefill_src, &xcache, host_res.data(), o.prefill_chunk, main_cs, err, borrow, borrow_bytes,
                          o.prefill_head_alias, borrow ? kv_stage_init_for(ss, o.prefill_chunk) : 0))
+#endif
                 return err.find("do not fit") != std::string::npos ? 2 : 1;
             if (mtp_room_slots > 0 && room_path == nullptr)   // the drafter's card holds none of the prompt paths
                 std::fprintf(stderr, "strata serve: prompt room: no prompt path runs on CUDA%d, the drafter's card: the "
@@ -23867,7 +23886,22 @@ int main(int argc, char** argv) {
         static const bool draft_log = ::strata::program::RuntimeConfig::value("STRATA_DRAFT_LOG") != nullptr;   // one stderr line per request: drafter, tokens, rounds, ms, upkeep ms
         static const bool draft_keep_off = ::strata::program::RuntimeConfig::value("STRATA_DRAFT_KEEP") != nullptr && std::atoi(::strata::program::RuntimeConfig::value("STRATA_DRAFT_KEEP")) == 0;   // diagnostic: do not keep the idle drafter current
         int64_t draft_req_count = 0;
+#ifdef STRATA_Q4_LITE
+        // F17: if user explicitly passed --spec-min-p and STRATA_SPEC_COST came only from the arch default
+        // table (not explicit user env), honor --spec-min-p instead of overriding it with chain_rule_.
+        const bool spec_cost = [&] {
+            const char* v = ::strata::program::RuntimeConfig::value("STRATA_SPEC_COST");
+            const bool on = v != nullptr && v[0] == '1';
+            if (on && o.spec_min_p_given && strata::core::spec_cost_is_default()) {
+                std::fprintf(stderr, "strata spec: --spec-min-p %.2f set explicitly: disabling default STRATA_SPEC_COST=1 so your threshold governs MTP chain length\n",
+                             o.spec_min_p);
+                return false;
+            }
+            return on;
+        }();
+#else
         const bool spec_cost = [] { const char* v = ::strata::program::RuntimeConfig::value("STRATA_SPEC_COST"); return v != nullptr && v[0] == '1'; }();   // cost-aware MTP window (A/B arm)
+#endif
         strata::spec::DraftPolicy::ChainState chain_st;
         int chain_rows = 1;   // the window the cost-aware rule kept in the MTP chain just drafted
         policy.set_robust(spec_cost);
@@ -32016,7 +32050,18 @@ int main(int argc, char** argv) {
                                                                                      : want_full;
                 // `exact`: a planned segment read on - the loan it was read with (what is left would size another)
                 const int64_t want_raw = exact > 0 ? std::min(exact, o.prefill_chunk) : want_seg;
-                const int64_t want = exact <= 0 ? itl_cap_chunk(want_raw) : want_raw;
+                int64_t want = exact <= 0 ? itl_cap_chunk(want_raw) : want_raw;
+#if defined(STRATA_Q4_LITE) && defined(_WIN32) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+                // F21 (#11872): on Windows WDDM CUDA at >100K active context, large auto chunks (>= 4096) can
+                // intermittently stall/fault in batched prefill; cap auto chunks to 2048 past 100K unless overridden.
+                if (exact <= 0 && o.prefill_auto && !o.prefill_head_alias && (kv_stage_end > 100000 || n > 100000)) {
+                    static const int64_t win_long_cap = [] {
+                        const char* e = ::strata::program::RuntimeConfig::value("STRATA_WIN_LONG_CHUNK");
+                        return e != nullptr && e[0] != '\0' ? std::atoll(e) : 2048ll;
+                    }();
+                    if (win_long_cap > 0 && want > win_long_cap) want = win_long_cap;
+                }
+#endif
                 itl_lent_capped = want < want_raw;
                 if (want <= 0) {
                     e = "prefill: cannot lend buffers for an empty request segment";
@@ -37759,6 +37804,18 @@ int main(int argc, char** argv) {
 #endif
                 bool drafted = !draft_on || solo_mtp_oom_skip || eos || produced_n >= cap_now() ||
                                (req_df2 ? ((!merged && defer_df2(a)) || draft_df2(a)) : draft_mtp_only());
+#ifdef STRATA_Q4_LITE
+                // F20 (#12170): on MTP cudaGraphInstantiate / draft allocation OOM (after MtpDrafter already
+                // tried evicting unused graphs), fall back cleanly to no-draft for this request instead of aborting.
+                if (!drafted && !req_df2 && err.find("out of memory") != std::string::npos) {
+                    (void) cudaGetLastError();
+                    std::fprintf(stderr, "strata serve: MTP draft OOM (%s); disabling MTP drafting for this request\n",
+                                 err.c_str());
+                    err.clear();
+                    solo_mtp_oom_skip = true;
+                    drafted = true;
+                }
+#endif
                 if (!drafted && !req_df2 && strata::core::shared_kv_is_pool_oom_error(err) &&
                     cudaPeekAtLastError() == cudaSuccess) {
                     err.clear();
