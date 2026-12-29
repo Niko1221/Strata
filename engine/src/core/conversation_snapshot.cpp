@@ -992,6 +992,130 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
     return refresh_residency(st, g, upto, error);
 }
 
+// S1: restore only the overwritten [0, upto) prefix of a live long conversation (`total_tokens >= upto`)
+// left in-place across a short (<4K) side request, then refresh residency for the ENTIRE `total_tokens`.
+bool conversation_kv_restore_prefix_inplace(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
+                                            int64_t upto, int64_t total_tokens, bool index, std::string& error) {
+    conversation_park_join();
+    if (upto < 0 || total_tokens < upto) {
+        error = "conversation snapshot: invalid in-place prefix extent";
+        return false;
+    }
+    if (!conversation_kv_validate(image, st, g, upto, index, error)) return false;
+    Layout l{};
+    if (!layout(st, g, upto, index, l, error) || !valid(st, l, upto, error)) return false;
+    if (st.shared_kv) {
+        error = "conversation snapshot: in-place prefix restore does not support shared_kv";
+        return false;
+    }
+    const std::array<size_t, 5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
+    const std::array<const ConversationBuffer*, 5> src = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
+    for (size_t i = 0; i < src.size(); ++i)
+        if (sizes[i] > src[i]->size()) {
+            error = "conversation snapshot: in-place prefix beyond K/V payload";
+            return false;
+        }
+    const auto dst = pools(st);
+    if (park_host_memcpy_on() && st.kv_mode != 0) {
+        std::vector<HostCopySpan> host_spans;
+        for (size_t i = 0; i < 4; ++i) {
+            if (sizes[i] > 0 && !dst[i]) { error = "conversation snapshot: missing state buffer"; return false; }
+            if (!src[i]->visit(0, sizes[i], [&](const uint8_t* p, size_t n, size_t at) {
+                    host_spans.push_back({static_cast<uint8_t*>(dst[i]) + at, p, n});
+                    return true;
+                })) return false;
+        }
+        parallel_host_memcpy(host_spans);
+        if (!src[4]->visit(0, sizes[4], [&](const uint8_t* p, size_t n, size_t at) {
+                return transfer(static_cast<uint8_t*>(dst[4]) + at, p, n, error);
+            })) return false;
+    } else {
+        for (size_t i = 0; i < src.size(); ++i)
+            if (!src[i]->visit(0, sizes[i], [&](const uint8_t* p, size_t n, size_t at) {
+                    return transfer(static_cast<uint8_t*>(dst[i]) + at, p, n, error);
+                })) return false;
+    }
+    if (sizes[4] > 0 && !sync_e12_shadow_quantize(st, l.pooled_rows, false, error)) return false;
+    sync_ring_positions(st, total_tokens, total_tokens);
+    return refresh_residency(st, g, total_tokens, error);
+}
+
+// S1: reset running state and ONLY the [0, prefix_cells) K/V + indexer rows for a short side request,
+// leaving [prefix_cells, long_tokens) of the live long conversation completely untouched in-place.
+bool conversation_session_zero_prefix(SessionState& s, const ModelGeometry& g, int64_t prefix_cells,
+                                      void* stream, std::string& error) {
+    cudaStream_t cs = static_cast<cudaStream_t>(stream);
+    if (s.gdn_state != nullptr && session_gdn_elastic_is_mapped(s)) {
+        const size_t gdn_b = (size_t) s.gdn_alloc *
+                             ((size_t) g.ssm_state_size * (size_t) g.ssm_v_heads * (size_t) g.ssm_state_size +
+                              (size_t) g.ssm_conv_channels * (size_t) (g.ssm_d_conv - 1)) * sizeof(float);
+        if (cudaMemsetAsync(s.gdn_state, 0, gdn_b, cs) != cudaSuccess) {
+            error = "conversation snapshot: zeroing GDN for side request failed";
+            return false;
+        }
+    }
+    if (!s.reset_gdn_deferred(stream)) {
+        error = "conversation snapshot: resetting deferred GDN for side request failed";
+        return false;
+    }
+    if (s.ple_hist != nullptr) {
+        const size_t ple_b = (size_t) strata::kernels::NG_HIST * (size_t) strata::kernels::NG_HC_DIM * sizeof(float);
+        if (cudaMemsetAsync(s.ple_hist, 0, ple_b, cs) != cudaSuccess) {
+            error = "conversation snapshot: zeroing PLE history for side request failed";
+            return false;
+        }
+    }
+    s.ple_prev[0] = -1;
+    s.ple_prev[1] = -1;
+    s.ple_token = -1;
+    const auto sh = strata::kernels::qsa_real_shapes();
+    const size_t e12_row_b = strata::kernels::e12_decode::e12_decode_shadow_row_bytes(
+        strata::kernels::e12_decode::e12_decode_mode());
+    for (int64_t j = 0; j < s.qsa_alloc; ++j) {
+        const QsaState& st = s.qsa_states[s.qsa_ord0 + j];
+        if (st.shared_kv) {
+            error = "conversation snapshot: prefix zero does not support shared_kv";
+            return false;
+        }
+        Layout l{};
+        if (!layout(st, g, prefix_cells, true, l, error)) return false;
+        if (st.kv_mode == 1) {
+            strata::kernels::kv_stream_reset(st.map, stream);
+        } else if (st.kv_mode == 0) {
+            const auto p = pools(st, true);
+            const std::array<size_t, 4> sz = {l.data, l.value_data, l.scales, l.value_scales};
+            for (size_t i = 0; i < 4; ++i) {
+                if (sz[i] > 0 && p[i] != nullptr && cudaMemsetAsync(p[i], 0, sz[i], cs) != cudaSuccess) {
+                    error = "conversation snapshot: zeroing prefix K/V for side request failed";
+                    return false;
+                }
+            }
+        }
+        if (cudaMemsetAsync(st.idx_tail, 0, (size_t) (sh.idx_block - 1) * (size_t) sh.idx_dim * 4, cs) != cudaSuccess ||
+            cudaMemsetAsync(st.idx_dead, 0, (size_t) sh.idx_dim * 4, cs) != cudaSuccess) {
+            error = "conversation snapshot: zeroing indexer tail for side request failed";
+            return false;
+        }
+        if (l.pooled > 0 && st.idx_pooled != nullptr) {
+            if (cudaMemsetAsync(st.idx_pooled, 0, l.pooled, cs) != cudaSuccess) {
+                error = "conversation snapshot: zeroing prefix pooled indexer failed";
+                return false;
+            }
+            if (st.idx_pooled_q8 != nullptr && st.idx_pooled_q8_meta != nullptr) {
+                if (cudaMemsetAsync(st.idx_pooled_q8, 0, (size_t) l.pooled_rows * e12_row_b, cs) != cudaSuccess ||
+                    cudaMemsetAsync(st.idx_pooled_q8_meta, 0, (size_t) l.pooled_rows * sizeof(uint32_t), cs) != cudaSuccess) {
+                    error = "conversation snapshot: zeroing prefix E12 shadow failed";
+                    return false;
+                }
+            }
+            if (st.idx_pooled_host_cpu != nullptr) {
+                std::memset(st.idx_pooled_host_cpu, 0, (size_t) l.pooled_rows * (size_t) sh.idx_dim * sizeof(float));
+            }
+        }
+    }
+    return true;
+}
+
 bool conversation_kv_part_sizes(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index,
                                 std::array<uint64_t, 5>& sizes, std::string& error) {
     Layout l{};

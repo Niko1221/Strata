@@ -125,8 +125,10 @@ kernel void hy4_flash_moe_gu(device const uchar* W [[buffer(0)]], device const f
     const int g = int(tg.y);
     if (g >= int(a.n_group) || plan[a.off_gstart + g + 1] == plan[a.off_gstart + g]) return;
     threadgroup uint tab[fmt<F>::TAB];
-    load_tab<F>(tab, tid, SG * 32);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (fmt<F>::TAB > 1) {
+        load_tab<F>(tab, tid, SG * 32);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
     const int li = lane % LPR;
     const int row0 = ((int(tg.x) * SG + sg) * RG + lane / LPR) * NR;
     const ulong ex = (ulong)plan[a.off_gexp + g];
@@ -190,8 +192,10 @@ kernel void hy4_flash_moe_down(device const uchar* W [[buffer(0)]], device const
     const int g = int(tg.y);
     if (g >= int(a.n_group) || plan[a.off_gstart + g + 1] == plan[a.off_gstart + g]) return;
     threadgroup uint tab[fmt<F>::TAB];
-    load_tab<F>(tab, tid, SG * 32);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (fmt<F>::TAB > 1) {
+        load_tab<F>(tab, tid, SG * 32);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
     const int li = lane % LPR;
     const int row0 = ((int(tg.x) * SG + sg) * RG + lane / LPR) * NR;
     const ulong ex = (ulong)plan[a.off_gexp + g];
@@ -221,23 +225,140 @@ kernel void hy4_flash_moe_combine_latent(device const float* ye [[buffer(0)]], d
     y[(ulong)gid.y * a.n_latent + gid.x] = s;
 }
 
+// ---- split gate and up+SwiGLU for heterogeneous per-layer quant types (gate_type != up_type) -----------------------
+// Bit-exact with fused hy4_flash_moe_gu: hy4_flash_moe_gate writes raw gate projections into h, then
+// hy4_flash_moe_up_glu computes up projections and combines with h in-place via clamped SwiGLU (zero extra scratch).
+template <int F, int LPR, int NR, int NE, bool UP_GLU>
+static inline void hy4_flash_gu_half_body(device const uchar* m0, device const float* x, device const float* xs16,
+                                          device float* h, device const int* etok, int c, int row0, int li,
+                                          constant Hy4FlashMoeArgs& a, threadgroup const uint* tab) {
+    constexpr int UNIT = fmt<F>::UNIT;
+    const bool rev = hy4_flash_moe_probe == 1 && NE > 1;
+    float ac[NR][NE];
+    for (int r = 0; r < NR; ++r)
+        for (int t = 0; t < NE; ++t) ac[r][t] = 0.0f;
+    const int U = int(a.n_latent) / UNIT;
+    device const uchar* mp[NR];
+    for (int r = 0; r < NR; ++r) mp[r] = m0 + (ulong)min(row0 + r, int(a.n_ff) - 1) * a.gu_row;
+    for (int u = li; u < U; u += LPR) {
+        float q[NR][UNIT];
+        float4 sc[NR];
+        for (int r = 0; r < NR; ++r) Dec<F>::run(mp[r], u, q[r], sc[r], tab);
+        for (int t = 0; t < NE; ++t) {
+            const int tok = etok[t];
+            float xs[UNIT], xsum[2];
+            X<F>::load(x + tok * int(a.n_latent), xs16 + tok * int(a.n_latent / 16), u, xs, xsum);
+            for (int r = 0; r < NR; ++r) ac[r][t] += unit_combine<UNIT>(q[r], sc[r], xs, xsum);
+        }
+    }
+    for (int r = 0; r < NR; ++r)
+        for (int t = 0; t < NE; ++t) {
+            const float v = hy4_flash_lane_sum<LPR>(ac[r][t], rev);
+            if (li == 0 && row0 + r < int(a.n_ff)) {
+                const int idx = (c + t) * int(a.n_ff) + row0 + r;
+                if (UP_GLU) {
+                    const float g2 = min(h[idx], a.limit), u2 = clamp(v, -a.limit, a.limit);
+                    h[idx] = hy4_flash_silu(g2) * u2;
+                } else {
+                    h[idx] = v;
+                }
+            }
+        }
+}
+
+template <int F, int LPR, int NR, int SG>
+kernel void hy4_flash_moe_gate(device const uchar* W [[buffer(0)]], device const float* x [[buffer(1)]],
+                               device float* h [[buffer(2)]], device const int* plan [[buffer(3)]],
+                               constant Hy4FlashMoeArgs& a [[buffer(4)]], device const float* xs16 [[buffer(5)]],
+                               uint3 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
+                               ushort lane [[thread_index_in_simdgroup]], ushort tid [[thread_index_in_threadgroup]]) {
+    constexpr int RG = 32 / LPR;
+    const int g = int(tg.y);
+    if (g >= int(a.n_group) || plan[a.off_gstart + g + 1] == plan[a.off_gstart + g]) return;
+    threadgroup uint tab[fmt<F>::TAB];
+    if (fmt<F>::TAB > 1) {
+        load_tab<F>(tab, tid, SG * 32);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const int li = lane % LPR;
+    const int row0 = ((int(tg.x) * SG + sg) * RG + lane / LPR) * NR;
+    const ulong ex = (ulong)plan[a.off_gexp + g];
+    const int c = plan[a.off_gstart + g], ne = plan[a.off_gstart + g + 1] - c;
+    device const int* etok = plan + a.off_etok + c;
+    device const uchar* g0 = W + ex * a.gu_stride + a.gate_off;
+    for (int k = 0; k < ne; k += 4) {
+        const int m = min(4, ne - k);
+        if (m == 4) hy4_flash_gu_half_body<F, LPR, NR, 4, false>(g0, x, xs16, h, etok + k, c + k, row0, li, a, tab);
+        else if (m == 3) hy4_flash_gu_half_body<F, LPR, NR, 3, false>(g0, x, xs16, h, etok + k, c + k, row0, li, a, tab);
+        else if (m == 2) hy4_flash_gu_half_body<F, LPR, NR, 2, false>(g0, x, xs16, h, etok + k, c + k, row0, li, a, tab);
+        else hy4_flash_gu_half_body<F, LPR, NR, 1, false>(g0, x, xs16, h, etok + k, c + k, row0, li, a, tab);
+    }
+}
+
+template <int F, int LPR, int NR, int SG>
+kernel void hy4_flash_moe_up_glu(device const uchar* W [[buffer(0)]], device const float* x [[buffer(1)]],
+                                 device float* h [[buffer(2)]], device const int* plan [[buffer(3)]],
+                                 constant Hy4FlashMoeArgs& a [[buffer(4)]], device const float* xs16 [[buffer(5)]],
+                                 uint3 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
+                                 ushort lane [[thread_index_in_simdgroup]], ushort tid [[thread_index_in_threadgroup]]) {
+    constexpr int RG = 32 / LPR;
+    const int g = int(tg.y);
+    if (g >= int(a.n_group) || plan[a.off_gstart + g + 1] == plan[a.off_gstart + g]) return;
+    threadgroup uint tab[fmt<F>::TAB];
+    if (fmt<F>::TAB > 1) {
+        load_tab<F>(tab, tid, SG * 32);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const int li = lane % LPR;
+    const int row0 = ((int(tg.x) * SG + sg) * RG + lane / LPR) * NR;
+    const ulong ex = (ulong)plan[a.off_gexp + g];
+    const int c = plan[a.off_gstart + g], ne = plan[a.off_gstart + g + 1] - c;
+    device const int* etok = plan + a.off_etok + c;
+    device const uchar* u0 = W + ex * a.gu_stride + a.up_off;
+    for (int k = 0; k < ne; k += 4) {
+        const int m = min(4, ne - k);
+        if (m == 4) hy4_flash_gu_half_body<F, LPR, NR, 4, true>(u0, x, xs16, h, etok + k, c + k, row0, li, a, tab);
+        else if (m == 3) hy4_flash_gu_half_body<F, LPR, NR, 3, true>(u0, x, xs16, h, etok + k, c + k, row0, li, a, tab);
+        else if (m == 2) hy4_flash_gu_half_body<F, LPR, NR, 2, true>(u0, x, xs16, h, etok + k, c + k, row0, li, a, tab);
+        else hy4_flash_gu_half_body<F, LPR, NR, 1, true>(u0, x, xs16, h, etok + k, c + k, row0, li, a, tab);
+    }
+}
+
 // ---- instantiations ------------------------------------------------------------------------------------------------
 // The tiles are frozen in hy4_flash_kernels.h (moe_tile, moe_down_tile): LPR 8, SG 4 for every format and every width this
 // engine uses (48 units of a 1536-wide row over 8 lanes a row; a 256-wide row still gives each lane one unit), NR 1
-// except the Q4_K down, NR 2.  One name per format and kernel; the Q4_K down's NR 1 instance is kept as the bitwise
-// reference its NR 2 tile is checked against (tmp/tests/hy4/metal/hy4_moe_dn_tile_test.cpp).
-// The HY4_FLASH_GU / HY4_FLASH_GU_ pair is the indirection the shared kernels use too (gemv.metal's GV_SET): the outer macro
-// expands T_Q4_K to its number before the inner one stringifies it, so the host name is hy4_flash_moe_gu_12_8_1_4.
+// except the Q4_K / IQ3_XXS down, NR 2.
 #define HY4_FLASH_GU_(F, L, R, S) template [[host_name("hy4_flash_moe_gu_" #F "_" #L "_" #R "_" #S)]] \
                            kernel decltype(hy4_flash_moe_gu<F, L, R, S>) hy4_flash_moe_gu<F, L, R, S>;
+#define HY4_FLASH_GATE_(F, L, R, S) template [[host_name("hy4_flash_moe_gate_" #F "_" #L "_" #R "_" #S)]] \
+                           kernel decltype(hy4_flash_moe_gate<F, L, R, S>) hy4_flash_moe_gate<F, L, R, S>;
+#define HY4_FLASH_UP_GLU_(F, L, R, S) template [[host_name("hy4_flash_moe_up_glu_" #F "_" #L "_" #R "_" #S)]] \
+                           kernel decltype(hy4_flash_moe_up_glu<F, L, R, S>) hy4_flash_moe_up_glu<F, L, R, S>;
 #define HY4_FLASH_DN_(F, L, R, S) template [[host_name("hy4_flash_moe_down_" #F "_" #L "_" #R "_" #S)]] \
                            kernel decltype(hy4_flash_moe_down<F, L, R, S>) hy4_flash_moe_down<F, L, R, S>;
 #define HY4_FLASH_GU(F, L, R, S) HY4_FLASH_GU_(F, L, R, S)
+#define HY4_FLASH_GATE(F, L, R, S) HY4_FLASH_GATE_(F, L, R, S)
+#define HY4_FLASH_UP_GLU(F, L, R, S) HY4_FLASH_UP_GLU_(F, L, R, S)
 #define HY4_FLASH_DN(F, L, R, S) HY4_FLASH_DN_(F, L, R, S)
-HY4_FLASH_GU(T_Q4_K, 8, 1, 4) HY4_FLASH_GU(T_Q3_K, 8, 1, 4) HY4_FLASH_GU(T_IQ2_XXS, 8, 1, 4) HY4_FLASH_GU(T_IQ3_XXS, 8, 1, 4)
-HY4_FLASH_DN(T_Q4_K, 8, 2, 4) HY4_FLASH_DN(T_Q4_K, 8, 1, 4) HY4_FLASH_DN(T_Q6_K, 8, 1, 4)
-HY4_FLASH_DN(T_IQ3_XXS, 8, 2, 4) HY4_FLASH_DN(T_IQ3_XXS, 8, 1, 4)
-// the MTP block's experts: BF16 gate / up / down, read from the raw f32 plane like every raw format
-HY4_FLASH_GU(T_BF16, 8, 1, 4) HY4_FLASH_DN(T_BF16, 8, 1, 4)
-// and the same block with HY4_FLASH_MTP_QUANT=q8_0 (mtp.cpp): Q8_0 gate / up / down, raw plane as well
-HY4_FLASH_GU(T_Q8_0, 8, 1, 4) HY4_FLASH_DN(T_Q8_0, 8, 1, 4)
+#define HY4_FLASH_MOE_ALL(F) \
+    HY4_FLASH_GU(F, 8, 1, 4) HY4_FLASH_GATE(F, 8, 1, 4) HY4_FLASH_UP_GLU(F, 8, 1, 4) HY4_FLASH_DN(F, 8, 1, 4)
+
+HY4_FLASH_MOE_ALL(T_F32)
+HY4_FLASH_MOE_ALL(T_F16)
+HY4_FLASH_MOE_ALL(T_BF16)
+HY4_FLASH_MOE_ALL(T_Q8_0)
+HY4_FLASH_MOE_ALL(T_Q1_0)
+HY4_FLASH_MOE_ALL(T_Q2_K)
+HY4_FLASH_MOE_ALL(T_Q3_K)
+HY4_FLASH_MOE_ALL(T_Q4_K)
+HY4_FLASH_MOE_ALL(T_Q5_K)
+HY4_FLASH_MOE_ALL(T_Q6_K)
+HY4_FLASH_MOE_ALL(T_IQ2_XXS)
+HY4_FLASH_MOE_ALL(T_IQ2_XS)
+HY4_FLASH_MOE_ALL(T_IQ2_S)
+HY4_FLASH_MOE_ALL(T_IQ3_XXS)
+HY4_FLASH_MOE_ALL(T_IQ3_S)
+HY4_FLASH_MOE_ALL(T_IQ4_NL)
+HY4_FLASH_MOE_ALL(T_IQ4_XS)
+HY4_FLASH_DN(T_Q4_K, 8, 2, 4)
+HY4_FLASH_DN(T_IQ3_XXS, 8, 2, 4)

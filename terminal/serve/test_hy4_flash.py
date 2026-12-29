@@ -16,7 +16,7 @@ except ImportError:  # the minimal serving runtime check runs unittest with the 
 
 from serve import frontend, hytk
 from serve.hy4_flash_pictures import Hy4FlashPictures
-from serve.server import ByteTokenizer, MockEngine, Service, arch_from_tokenizer, engine_args
+from serve.server import ByteTokenizer, MockEngine, Service, StrataEngine, arch_from_tokenizer, engine_args
 from tools.strata_tokenizer import Tokenizer
 
 FIXTURE = Path(__file__).parent / "fixtures" / "hy4_flash" / "chat_template.jinja"
@@ -418,3 +418,353 @@ def test_hy4_flash_downscale_at_patch_boundary(tmp_path):
 def test_hy4_flash_invalid_image(tmp_path):
     with pytest.raises(ValueError, match="could not read"):
         Hy4FlashPictures(tmp_path).prepare(b"not a picture")
+
+
+def test_hy4_flash_on_strata_hy4_preserves_low_effort_and_6124c78e_force_and_prediction():
+    """#52 P0/P2: when arch='hy4-flash' runs on strata-hy4 (svc.hy4=True), set_family('hy4-flash') must win over
+    legacy 'hy4' so reasoning_effort='low' is preserved (not crushed to 'high') and forced tool calls use ':6124c78e';
+    also E4 prediction= works for unified strata (hy4=False) too."""
+    from serve.server import StrataEngine
+    tok = ByteTokenizer()
+    engine = MockEngine(tok, "</think:6124c78e>ok")
+    engine.hy4_engine = True
+    svc = Service(engine, tok, frontend.ChatTemplate(FIXTURE))
+    svc.model_arch = "hy4-flash"
+    try:
+        svc.set_family("hy4-flash")
+        assert svc.parser_cls is hytk.HyOutputParser
+        assert svc.force_text("<tool_call>\n<function=search>\n") == "<tool_calls:6124c78e>\n<tool_call:6124c78e>search"
+        msgs, tools, kw = frontend.openai_to_messages({"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "low"})
+        assert kw == {"reasoning_effort": "low"}
+        rendered = svc.render_prompt(msgs, tools, kw)
+        assert "reasoning_effort:low" in rendered
+        assert "reasoning_effort:high" not in rendered
+    finally:
+        frontend.use_family(None)
+    # Unified strata (hy4=False) forwards strata_predict as prediction=...
+    assert " prediction=10,20" in StrataEngine.sampling_keys({"strata_predict": [10, 20]}, hy4=False)
+    assert " prediction=10,20" in StrataEngine.sampling_keys({"strata_predict": [10, 20]}, hy4=True)
+
+
+def test_hy4_flash_hip_sycl_routes_images_via_gen_image_not_geni(tmp_path):
+    """#95 P0-4: HIP & SYCL Hy4.1 engines speak `GEN ... image=<path>` (NOT `GENI`).
+    CUDA & Metal speak `GENI` (Hy4FlashPictures), even when running on `strata-hy4` (svc.hy4=True)."""
+    import base64
+    from unittest import mock
+    from serve import hy4_kind
+
+    img_data_url = "data:image/png;base64," + base64.b64encode(png((32, 32), "red")).decode()
+
+    class _ImgTok(ByteTokenizer):
+        def encode(self, text, parse_special=False):
+            return [120120] if "hy_image" in text else super().encode(text, parse_special=parse_special)
+
+    # 1. HIP & SYCL: svc.vision is None -> routes through hy4_kind.write_images() (`GEN ... image=`)
+    for backend in ("hip", "sycl"):
+        tok = _ImgTok()
+        engine = MockEngine(tok, "</think:6124c78e>ok")
+        engine.hy4_engine = True
+        engine.info = {"images": 1}
+        svc = Service(engine, tok, frontend.ChatTemplate(FIXTURE))
+        svc.model_arch = "hy4-flash"
+        svc.backend = backend
+        try:
+            svc.set_family("hy4-flash")
+            assert svc.has_vision() is True
+            msgs, _, _ = frontend.openai_to_messages({"messages": [{"role": "user", "content": [{"type": "text", "text": "see"}, {"type": "image_url", "image_url": {"url": img_data_url}}]}]})
+            svc.prepare(msgs, None, {}, 16)
+            assert svc.embeddings.path is None, f"{backend} must NOT write a GENI .dsi bundle"
+            assert isinstance(svc.embeddings.hy4, list) and len(svc.embeddings.hy4) == 1
+            keys = StrataEngine.sampling_keys({"strata_hy4_images": svc.embeddings.hy4}, hy4=True)
+            assert " image=" in keys
+            svc.drop_embeddings()
+        finally:
+            frontend.use_family(None)
+
+    # 2. CUDA/Metal on strata-hy4 (svc.hy4=True) with Hy4FlashPictures attached -> MUST use GENI (.dsi), NOT hy4_kind.write_images!
+    tok = _ImgTok()
+    engine = MockEngine(tok, "</think:6124c78e>ok")
+    engine.hy4_engine = True
+    engine.info = {"images": 1}
+    svc_cuda = Service(engine, tok, frontend.ChatTemplate(FIXTURE), vision=Hy4FlashPictures(tmp_path))
+    svc_cuda.model_arch = "hy4-flash"
+    svc_cuda.backend = "cuda"
+    try:
+        svc_cuda.set_family("hy4-flash")
+        msgs, _, _ = frontend.openai_to_messages({"messages": [{"role": "user", "content": [{"type": "text", "text": "see"}, {"type": "image_url", "image_url": {"url": img_data_url}}]}]})
+        with mock.patch.object(svc_cuda, "_encode_prompt", return_value=([1, 120120, 2], False)):
+            svc_cuda.prepare(msgs, None, {}, 16)
+        assert svc_cuda.embeddings.path and svc_cuda.embeddings.path.endswith(".dsi")
+        assert not svc_cuda.embeddings.hy4
+        svc_cuda.drop_embeddings()
+    finally:
+        frontend.use_family(None)
+
+    # 3. hy4_kind.engine_args recognizes --vision-shard and --parallel for HIP/SYCL, strips when probe says images=0, keeps when images=1.
+    hip_cfg = {"arch": "hy4-flash", "backend": "hip", "exe": "strata-hy4", "vision_mode": "gpu", "parallel": 2,
+               "args": ["--native", "2.25.gguf", "--vision-shard", "mmproj.gguf"]}
+    with mock.patch.object(hy4_kind, "probe", return_value={"images": "1"}):
+        kept = hy4_kind.engine_args(hip_cfg, "strata-hy4", announce=False)
+        assert "--vision-shard" in kept and kept[kept.index("--vision-mode") + 1] == "gpu"
+        assert kept[kept.index("--parallel") + 1] == "2"
+    with mock.patch.object(hy4_kind, "probe", return_value={"images": "0"}):
+        stripped = hy4_kind.engine_args(hip_cfg, "strata-hy4", announce=False)
+        assert "--vision-shard" not in stripped and "--vision-mode" not in stripped
+    assert hy4_kind.is_hy4_exe("strata_hy4_flash_metal") is True
+
+
+def test_hy4_flash_unified_binary_accepts_max_and_no_think_shared_settings(tmp_path):
+    """#95 P1-5 / #105 P1-3: unified `strata` binary (svc.hy4=False) with model_arch='hy4-flash' must accept 'max'/'no_think',
+    match 'hy4-flash' alias, and keep hy4 literals & end tokens."""
+    tok = ByteTokenizer()
+    engine = MockEngine(tok, "</think:6124c78e>ok")
+    engine.hy4_engine = False
+    svc = Service(engine, tok, frontend.ChatTemplate(FIXTURE))
+    svc.model_arch = "hy4-flash"
+    svc.shared_path = str(tmp_path / "shared.json")
+    try:
+        svc.set_family("hy4-flash")
+        assert svc.set_shared({"reasoning_effort": "max"}) == {"reasoning_effort": "max"}
+        assert svc.set_shared({"reasoning_effort": "low"}) == {"reasoning_effort": "low"}
+        assert svc.set_shared({"reasoning_effort": "no_think"}) == {"reasoning_effort": "none"}
+        assert svc.check_model("hy4-flash") is None
+    finally:
+        frontend.use_family(None)
+
+
+TENCENT_FIXTURE = Path(__file__).parent / "fixtures" / "hy4_flash" / "tencent_chat_template.jinja"
+
+
+def test_official_tencent_two_level_template_verbatim_efforts_vision_id_and_preserved_thinking():
+    """Verbatim official `tencent/Hy4.1-flash` (`ISTA-DASLab` GSQ-RCO & `Xylolabs`) template uses `:opensource`
+    and accepts ONLY `['no_think', 'high']`; AngelSlim uses `:6124c78e` with `['no_think', 'low', 'high', 'max']`."""
+    from serve import hy4_dialect
+    from serve.server_parts.http_api import MODEL_CARD_SAMPLING
+
+    t_tpl = frontend.ChatTemplate(TENCENT_FIXTURE)
+    a_tpl = frontend.ChatTemplate(FIXTURE)
+    assert t_tpl.hy4_efforts == ("no_think", "high")
+    assert a_tpl.hy4_efforts == ("no_think", "low", "high", "max")
+    assert hytk.suffix_from_template(t_tpl.source) == ":opensource"
+    assert hy4_dialect.detect_suffix(t_tpl.source) == ":opensource"
+
+    # Official sampling defaults match model card verbatim (temperature=0.9, top_p=1.0, top_k disabled, add_bos=False)
+    for mode_key in ("thinking", "instruct"):
+        assert MODEL_CARD_SAMPLING["hy4-flash"][mode_key] == {"temperature": 0.9, "top_p": 1.0, "top_k": -1}
+        assert MODEL_CARD_SAMPLING["hy_v4_flash"][mode_key] == {"temperature": 0.9, "top_p": 1.0, "top_k": -1}
+    assert "top_k=" not in StrataEngine.sampling_keys(MODEL_CARD_SAMPLING["hy4-flash"]["thinking"])
+    assert hy4_dialect.ADD_BOS_TOKEN is False
+
+    frontend.use_family("hy4-flash")
+    try:
+        # Every client effort spelling renders cleanly on official 2-level Tencent template without Jinja error
+        for word in ("none", "off", "no_think", "false", "disabled"):
+            kw = frontend.effort_kwargs(word)
+            out = t_tpl.render([{"role": "user", "content": "hi"}], **kw)
+            assert "reasoning_effort:no_think" in out
+            assert out.endswith("<think:opensource></think:opensource>")
+        for word in ("minimal", "low", "medium", "high", "xhigh", "max", "maximum"):
+            kw = frontend.effort_kwargs(word)
+            out = t_tpl.render([{"role": "user", "content": "hi"}], **kw)
+            assert "reasoning_effort:high" in out, (word, kw)
+            assert out.endswith("<think:opensource>")
+
+        # On 4-level AngelSlim template, `minimal` maps to lowest thinking level (`low`), NOT `no_think`
+        out_min = a_tpl.render([{"role": "user", "content": "hi"}], **frontend.effort_kwargs("minimal"))
+        assert "reasoning_effort:low" in out_min and out_min.endswith("<think:6124c78e>")
+
+        # `add_vision_id` boolean in chat_template_kwargs passes through and adds `Picture 1:` label
+        msgs, _, kw_vis = frontend.openai_to_messages({
+            "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+                {"type": "text", "text": "describe"},
+            ]}],
+            "chat_template_kwargs": {"add_vision_id": True, "enable_thinking": False},
+        })
+        assert kw_vis["add_vision_id"] is True
+        rendered_vis = t_tpl.render(msgs, **kw_vis)
+        assert "Picture 1: <｜hy_image▁start:opensource｜><｜hy_image▁pad:opensource｜><｜hy_image▁end:opensource｜>" in rendered_vis
+        assert rendered_vis.endswith("<think:opensource></think:opensource>")
+
+        # `preserved_thinking`: explicit false drops prior-turn thinking even with tools, and `with_shared` respects it
+        history = [
+            {"role": "user", "content": "step 1"},
+            {"role": "assistant", "reasoning_content": "PRIOR_SECRET_THOUGHT", "content": "ok"},
+            {"role": "user", "content": "step 2"},
+        ]
+        tools = [{"type": "function", "function": {"name": "ping", "description": "p", "parameters": {"type": "object", "properties": {}}}}]
+        msgs_keep, tools_keep, kw_keep = frontend.openai_to_messages({"messages": history, "tools": tools})
+        assert "PRIOR_SECRET_THOUGHT" in t_tpl.render(msgs_keep, tools=tools_keep, **kw_keep)
+        msgs_drop, tools_drop, kw_drop = frontend.openai_to_messages({
+            "messages": history, "tools": tools, "chat_template_kwargs": {"preserved_thinking": False},
+        })
+        assert "PRIOR_SECRET_THOUGHT" not in t_tpl.render(msgs_drop, tools=tools_drop, **kw_drop)
+    finally:
+        frontend.use_family(None)
+
+
+def test_zero_leaked_control_tokens_all_29_ids_for_both_suffixes():
+    """All 29 Hy4.1 control tokens (120000..120124) must never leak as user-visible text in either `:opensource` or `:6124c78e`."""
+    from serve import hy4_dialect
+
+    non_structural = [
+        (gguf_s, hf_s) for tid, (gguf_s, hf_s, role) in hy4_dialect.CONTROL_TOKENS.items()
+        if role not in ("think_open", "think_close", "tool_call_open", "tool_call_close",
+                        "tool_calls_open", "tool_calls_close", "arg_key_open", "arg_key_close",
+                        "arg_value_open", "arg_value_close")
+    ]
+    assert len(non_structural) == 19
+    for suffix, idx in ((":6124c78e", 0), (":opensource", 1)):
+        hytk.configure(suffix)
+        for pair in non_structural:
+            tok_text = pair[idx]
+            sample = f"before{tok_text}after"
+            # Both whole and 1-char streamed through HyOutputParser
+            p_whole = hytk.HyOutputParser(thinking=False)
+            out_whole = "".join(e.text for e in (p_whole.feed(sample) + p_whole.finish("stop")) if e.kind == "content")
+            assert out_whole == "beforeafter", (suffix, tok_text, out_whole)
+            p_char = hytk.HyOutputParser(thinking=False)
+            evs = []
+            for ch in sample:
+                evs.extend(p_char.feed(ch))
+            evs.extend(p_char.finish("stop"))
+            out_char = "".join(e.text for e in evs if e.kind == "content")
+            assert out_char == "beforeafter", (suffix, tok_text, out_char)
+            # And through Hy4Dialect
+            assert hy4_dialect.translate(sample) == "beforeafter", (suffix, tok_text)
+
+
+def test_hy4_closed_detection_raw_completions_tokenize_images_and_advertised_efforts(tmp_path):
+    """Verify Service.think_open/think_end, closed detection, RawCompletionParser, /tokenize image counting,
+    with_shared preserved_thinking respect, tool_retry_note suffix, and advertised reasoning_efforts."""
+    import base64
+    from serve.server import RawCompletionParser
+    from serve.server_parts.core import tool_retry_note
+
+    tok = ByteTokenizer()
+    tok.special_ids = {"eos": 120025}
+    tpl = frontend.ChatTemplate(TENCENT_FIXTURE)
+    svc = Service(MockEngine(tok, "ok"), tok, tpl, vision=Hy4FlashPictures(tmp_path))
+    svc.set_family("hy4-flash")
+    try:
+        assert svc.think_open == "<think:opensource>"
+        assert svc.think_end == "</think:opensource>"
+        assert svc.metrics()["engine"]["reasoning_efforts"] == ["no_think", "high"]
+
+        # Closed detection works with `</think:opensource>` (previously checked hardcoded `</think>`!)
+        _, closed_off = svc._encode_prompt_locked(
+            [{"role": "user", "content": "hi"}], None, {"reasoning_effort": "no_think"}, store=False
+        )
+        _, closed_on = svc._encode_prompt_locked(
+            [{"role": "user", "content": "hi"}], None, {"reasoning_effort": "high"}, store=False
+        )
+        assert closed_off is True
+        assert closed_on is False
+
+        # RawCompletionParser tracks custom `</think:opensource>` across split chunks
+        rp = RawCompletionParser(True, think_end=svc.think_end)
+        assert rp.state == "reasoning"
+        rp.feed("thought</think:open")
+        assert rp.state == "reasoning"
+        rp.feed("source>answer")
+        assert rp.state == "content"
+
+        # with_shared preserves explicit client `preserved_thinking: False`
+        svc.shared = {"preserve_thinking": True}
+        out_req = svc.with_shared({"messages": [], "chat_template_kwargs": {"preserved_thinking": False}}, "openai")
+        assert out_req["chat_template_kwargs"]["preserved_thinking"] is False
+        assert "preserve_thinking" not in out_req["chat_template_kwargs"]
+
+        # thinking_enabled checks `reasoning_effort == "no_think"` for both hy4-flash and hy4
+        assert frontend.thinking_enabled({"reasoning_effort": "no_think"}) is False
+        frontend.use_family("hy4")
+        assert frontend.thinking_enabled({"reasoning_effort": "no_think"}) is False
+        frontend.use_family("hy4-flash")
+
+        # tool_retry_note respects configured suffix
+        note_6124 = tool_retry_note("unreadable", [], ["ping"], None, form="hy4", hytk_suffix=":6124c78e")
+        assert "<tool_calls:6124c78e>" in note_6124 and ":opensource" not in note_6124
+
+        # expand_image_tokens(..., count_only=True) works for Hy4FlashPictures without creating a .dsi file!
+        img_url = "data:image/png;base64," + base64.b64encode(png((64, 64), "green")).decode()
+        ids, encoded = svc.expand_image_tokens([img_url], [1, 120120, 2], count_only=True)
+        assert ids == [1] + [120120] * 6 + [2]
+        assert encoded == []
+        assert list(tmp_path.glob("*.dsi")) == []
+    finally:
+        frontend.use_family(None)
+
+
+def test_hy4_flash_literal_tags_stay_plain_in_real_hy_v4_tokenizer():
+    """User text containing literal `<think:opensource>` or `<｜hy_end:opensource｜>` stays plain text while
+    template control tokens encode to their special token IDs."""
+    from serve import hy4_dialect
+    from tools.strata_tokenizer import bytes_to_unicode
+
+    b2u = bytes_to_unicode()
+    vocab = [b2u[i] for i in range(256)]
+    types = [1] * 256
+    special_ids_map: dict[str, int] = {}
+    for _tid, (_g, hf_s, role) in sorted(hy4_dialect.CONTROL_TOKENS.items()):
+        if hf_s not in special_ids_map:
+            special_ids_map[hf_s] = len(vocab)
+            vocab.append(hf_s)
+            types.append(3)
+    think_open_id = special_ids_map["<think:opensource>"]
+    hy_end_id = special_ids_map["<｜hy_end:opensource｜>"]
+    tok = Tokenizer(vocab, [], types, "hy_v4", {"tokenizer.ggml.eos_token_id": hy_end_id})
+    tpl = frontend.ChatTemplate(TENCENT_FIXTURE)
+    eng = MockEngine(tok, "ok")
+    eng.hy4_engine = True
+    svc = Service(eng, tok, tpl)
+    svc.set_family("hy4-flash")
+    try:
+        ids, closed = svc._encode_prompt_locked(
+            [{"role": "user", "content": "quote <think:opensource> and <｜hy_end:opensource｜>"}],
+            None,
+            {"reasoning_effort": "high"},
+            store=False,
+        )
+        assert closed is False
+        # The template's real <think:opensource> appears ONCE (at the assistant prefix), never for the user's literal!
+        assert ids.count(think_open_id) == 1
+        assert ids[-1] == think_open_id
+        # User's literal `<｜hy_end:opensource｜>` did NOT inject an extra hy_end inside the user message!
+        assert ids.count(hy_end_id) == 2  # system turn end + user turn end only
+        assert "quote <think:opensource> and <｜hy_end:opensource｜>" in tok.decode(ids)
+    finally:
+        frontend.use_family(None)
+
+
+def test_hy4_flash_cli_and_runner_effort_wiring():
+    """`strata launch --family hy4-flash --effort/--thinking` wires `reasoning_effort` cleanly for 2-level GSQ-RCO and 4-level AngelSlim."""
+    from strata_cli.launch import cmd, runner, settings as S
+    from strata_control import hy4_flash
+
+    assert cmd._effort("no_think") == "off"
+    assert cmd._effort("max") == "xhigh"
+
+    # 2-level official GSQ-RCO clamps low/max -> high, off/no_think -> none
+    assert hy4_flash.reasoning_level("off", build="GSQ-RCO-Q3_K_S") == "none"
+    assert hy4_flash.reasoning_level("no_think", build="GSQ-RCO-Q3_K_S") == "none"
+    assert hy4_flash.reasoning_level("low", build="GSQ-RCO-Q3_K_S") == "high"
+    assert hy4_flash.reasoning_level("xhigh", build="GSQ-RCO-Q3_K_S") == "high"
+    assert hy4_flash.reasoning_level("high", build="GSQ-RCO-Q3_K_S") == "high"
+
+    # 4-level AngelSlim preserves low and max
+    assert hy4_flash.reasoning_level("off", build="IQ2_CH") == "none"
+    assert hy4_flash.reasoning_level("low", build="IQ2_CH") == "low"
+    assert hy4_flash.reasoning_level("xhigh", build="IQ2_CH") == "max"
+    assert hy4_flash.reasoning_level("max", build="IQ2_CH") == "max"
+
+    # runner.apply_choices writes `reasoning_effort` into hy4-flash run configs
+    base_gsq = {"arch": "hy4-flash", "hy4_gguf_build": "GSQ-RCO-Q3_K_S", "args": ["--native", "m.gguf", "--context", "131072"]}
+    got_off = runner.apply_choices(base_gsq, S.LaunchSettings(family="hy4-flash", model="GSQ-RCO-Q3_K_S", effort="off"))
+    assert got_off["reasoning_effort"] == "none"
+    got_max_gsq = runner.apply_choices(base_gsq, S.LaunchSettings(family="hy4-flash", model="GSQ-RCO-Q3_K_S", effort="xhigh"))
+    assert got_max_gsq["reasoning_effort"] == "high"
+    base_angel = {"arch": "hy4-flash", "hy4_gguf_build": "IQ2_CH", "args": ["--native", "m.gguf", "--context", "131072"]}
+    got_low_angel = runner.apply_choices(base_angel, S.LaunchSettings(family="hy4-flash", model="IQ2_CH", effort="low"))
+    assert got_low_angel["reasoning_effort"] == "low"
+    got_max_angel = runner.apply_choices(base_angel, S.LaunchSettings(family="hy4-flash", model="IQ2_CH", effort="xhigh"))
+    assert got_max_angel["reasoning_effort"] == "max"

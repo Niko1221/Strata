@@ -228,10 +228,14 @@ ran 3-4x slower, a request alone included. `--parallel N` is honoured as asked e
     `512` tokens; zero or negative allows every eligible chunk). This needs CUDA 12.4+ headers and a driver with
     Green Context support including `cuGreenCtxStreamCreate`. Otherwise the engine uses the default streams.
     (Two-way disjoint partitioning follows Perence, MIT.)
-- **A long prompt gives way to a short one** (#656's cooperative preemption): when a request with a prompt at most
-  half as long is waiting and can use a slot, the server can send `BYIELD`. At the next chunk boundary the long read
-  stops and the part read so far is copied into a slot. The short request is admitted and the long one then goes on
-  from its slot with the same chunks (at most twice per request).
+- **A long prompt gives way to a short one** (#656's cooperative preemption): the server can send `BYIELD` for a waiting
+  prompt that can use a slot. During a solo read the waiting prompt must be at most half the unread length. During
+  a batch admission the comparison uses the full prompt length. At the next chunk boundary the part read
+  so far is copied into a slot, the short request is admitted, and the long one then goes on from its slot with the
+  same chunks. The HTTP server allows two give-ways per request by default. To allow more, set
+  `STRATA_YIELDS_MAX` in the server process environment before startup. Use `0` to disable give-way;
+  invalid or negative values use the default. A higher limit lets more short turns through but can
+  delay a long read when short requests keep arriving.
 - **Each slot is a conversation cache.** A finished slot keeps what it holds (the prompt, the answer, and the
   checkpoint at the prompt's last turn boundary); the next turn of that conversation goes to that slot and the
   engine copies its state back (50-60 ms for a short conversation) instead of reading the history again - also for
@@ -273,8 +277,8 @@ If independent requests must always start cold, keep both caches off (`--prompt-
 The example above allows a later request with a matching prefix to reuse state.
 
 To exercise the handoff after the first generated token, send a second prompt of similar length during the first
-read. A prompt at most half as long can trigger `BYIELD` during the read instead. Check how many tokens the engine
-reads at admission. The server sends the full prefix in `BGEN` even when the engine can reuse part of it.
+read. A prompt at most half the unread length can trigger `BYIELD` during the solo read instead. Check how many
+tokens the engine reads at admission. The server sends the full prefix in `BGEN` even when the engine can reuse part of it.
 
 The checkpoint setting has RAM costs. The checkpoint and every slot's normal context state still consume memory, even with the
 conversation cache off. Check the engine's free-memory report and the slot count that it actually accepts before
@@ -352,7 +356,7 @@ instead of 85-92.
 The same randomised load (`soak`: three streams, cold joins of 4-64K, short questions, follow-ups of earlier joins,
 clients leaving mid-read and mid-answer; 5 minutes, the same seed) on main and in this mode: 167 and 180 requests
 answered; the longest gap inside a stream 9.8 and 1.0 s (90th percentile 8.5 and 0.7 s); the joins' TTFT median 3.8
-and 4.6 s. A request that comes during a read still waits for it, unless its prompt is at most half as long (`BYIELD`).
+and 4.6 s. A request that comes during a read still waits for it, unless it qualifies for `BYIELD` as described above.
 
 A 16 GB card on each side (`--vram-reserve-mib 16600 --kv-resident 16384`, the same flags otherwise):
 
@@ -399,7 +403,7 @@ for `STRATA_BATCH_DECODE_SHARE` x the chunk's time. These variables give the pip
   overlapped inside it and only the piece's end drains the pipeline. Between two pieces the slot groups decode through
   the pipeline for `STRATA_BATCH_DECODE_SHARE` x the piece's time, at most `STRATA_PIPED_DECODE_MAX_MS` and at least
   `STRATA_PIPED_DECODE_MIN_MS`, and every group in flight finishes before the next piece, as before any prompt read.
-- At a piece's end the pipeline is drained, so a waiting request with a prompt at most half as long can take over there
+- At a piece's end the pipeline is drained, so a waiting request that qualifies for preemption can take over there
   (`BYIELD`, as between the chunks of a read off the pipeline): the part read waits in a slot and the read goes on from
   it after the short request is in. The pieces are also taken when no slot decodes, for this reason (off the pipeline
   the same read goes in `STRATA_BATCH_YIELD_CHUNKS` pieces then).
@@ -665,6 +669,8 @@ Not done: the hand-off of a batch window between stages (`§7f` of the paralleli
 this; it can emit a wrong token from time to time and is listed for later.
 
 ## Exactness
+
+For the full single-chat and spilled-card determinism promises — including unified `--deterministic` / `STRATA_REPEATABLE=1` and the per-card lossless-drafting table — see [DETERMINISM.md](DETERMINISM.md).
 
 A batch row's arithmetic is the single-token window's, so with greedy decoding **every conversation of a batch
 produces exactly the tokens it produces alone** - verified token by token for 8 concurrent conversations of 150

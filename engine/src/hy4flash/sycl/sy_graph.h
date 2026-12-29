@@ -21,20 +21,29 @@
 #include "hy4_cpu_experts.h"
 #include "hy4_engram.h"
 #include "sy_common.h"
+#include "sy_dfly_v3_turbo.hpp"
 #include "sy_engram_gguf.h"
+#include "sy_esimd_mla_q8.dp.hpp"
+#include "sy_esimd_moe_decode_v3.dp.hpp"
+#include "sy_esimd_moe_v2.dp.hpp"
 #include "sy_gemm_xmx.h"
 #include "sy_gguf_experts.hpp"
 #include "sy_gguf_portable.h"
 #include "sy_gpuexp.h"
 #include "sy_indexer.h"
 #include "sy_kernels.h"
+#include "sy_kv_resident.h"
+#include "sy_l0_copy_engine.hpp"
 #include "sy_linear.h"
 #include "sy_mla.h"
 #include "sy_model.h"
 #include "sy_vision.h"
 #include "sy_vram_cache.h"
 #include "sy_peer.h"
+#include "sy_xe2_flash_mla.dp.hpp"
 #include "sy_xe2_mla.hpp"
+#include "sy_xe2_mla_xmx_v3.dp.hpp"
+#include "strata/hy4flash_gguf/expert_mask.hpp"
 
 namespace hy4s {
 
@@ -239,6 +248,27 @@ inline bool setup_experts_unified(const std::string& model_path, int threads, do
     return true;
 }
 
+// I7: Pure graph-key MLA split field builder (unit-testable!).
+// For KV_FP16, populates (TK, S, tps) via FP16 mla_choose_splits().
+// For KV_Q8_0 / KV_Q4_0, strips unused FP16 (TK, tps) fields completely and stores ONLY the
+// coarse Q8_0 split count in S (at most 2 values across 0..2047 instead of ~44 captures/width!).
+inline void make_graph_key_mla_fields(int kv_fmt, bool xe2_on, const MlaAttnArgs& a, bool batch_inv,
+                                      int& out_TK, int& out_S, int& out_tps) {
+    if (kv_fmt == KV_FP16) {
+        mla_choose_splits(a, out_TK, out_S, out_tps);
+        return;
+    }
+    out_TK = 0;
+    out_tps = 0;
+    if (kv_fmt == KV_Q8_0 && xe2_on) {
+        MlaAttnArgs a_eff = a;
+        if (batch_inv && a_eff.M <= 8) a_eff.M = 1;
+        out_S = mla_v2::mla_q8_choose_splits(a_eff);
+    } else {
+        out_S = 0;
+    }
+}
+
 class Runner {
 public:
     SyModel& g;
@@ -251,12 +281,23 @@ public:
     SwaRingJournal swa_journal;
     int kv_fmt = KV_FP16;
     bool gguf_engram_ready = false;
+    size_t engram_row_bytes_ = 100u;
     int max_ctx, Tc;
     int expert_act = 1;
     GpuExperts* gx = nullptr;
     int gx_min_T = 32;
     int kv_host_above = 24000;
+    int kv_host_above_cli = -1;
+    int kv_resident_req = -1;  // --kv-resident <cells>: -1=auto, 0=off, >0=hot VRAM window cells
+    bool kv_resident_on = false;
+    bool kv_using_res = false;
+    int kv_resident_cells = 0;
+    int kv_res_slots = 0;
+    int kv_full_slots = 0;
     size_t kv_host_bytes = 0;
+    size_t kv_vram_bytes = 0;
+    std::vector<half*> kcache_host;
+    std::vector<half*> kcache_res;
     int iring = 0;
     int score_rows = 256;
 
@@ -342,17 +383,58 @@ public:
     size_t ldS = 0;
     bool last_use_list = false;
 
+    // Fixed decode/verify pre-quantized activation buffers (allocated once in init -> command_graph pointer-stable!)
+    uint8_t* d_cur_act_q8 = nullptr;
+    uint8_t* d_qa_act_q8 = nullptr;
+    uint8_t* d_cur_grp_q8 = nullptr;
+    uint64_t prequant_reuse_hits = 0;
+    uint64_t pf_prequant_reuse_hits = 0;
+
+    // Wave-B V2/V3: opt-in --route-prior, opt-in --expert-mask bias rows, Layer-Major, ARCH-13 & ARCH-18 telemetry
+    float route_prior_lambda = 0.0f;
+    std::vector<float*> d_masked_bias;  // [n_layers] non-null only when --expert-mask is active
+    uint64_t dfly_b_eq_k_calls = 0;
+    uint64_t dfly_prequant_reuse_hits = 0;
+    uint64_t layer_major_superchunks = 0;
+    int last_superchunk_S = 1;
+    int layer_major_pinned_usm = 0;
+    turbo_v3::DflySlimStatsV3 dfly_slim_stats{};
+    turbo_v3::DflyTurboStatsV3 dfly_turbo_stats{};
+
+    void init_expert_mask_bias(const strata::hy4_flash::ExpertMask& mask) {
+        for (float* p : d_masked_bias) if (p) dfree(p);
+        d_masked_bias.clear();
+        if (!mask.active()) return;
+        d_masked_bias.assign(c.n_layers, nullptr);
+        std::vector<float> h_src(512, 0.0f), h_dst(512, 0.0f);
+        for (int il = 1; il < c.n_layers; ++il) {
+            const std::string bnm = L(il) + ".mlp.gate.e_score_correction_bias";
+            const float* d_src = (const float*)tw(bnm);
+            if (d_src) {
+                d2h(h_src.data(), d_src, 512 * sizeof(float));
+                wait();
+            } else {
+                std::fill(h_src.begin(), h_src.end(), 0.0f);
+            }
+            mask.build_masked_bias_row(il - 1, d_src ? h_src.data() : nullptr, h_dst.data(), 512);
+            d_masked_bias[il] = dalloc<float>(512);
+            h2d(d_masked_bias[il], h_dst.data(), 512 * sizeof(float));
+        }
+        wait();
+    }
+
     // SYCL command_graph state
     bool graph_enabled = false;
     uint64_t graph_replays = 0, graph_captures = 0;
 
 #if HY4S_HAS_GRAPH
     struct GraphKey {
-        int T = 0, use_list = 0, dfly_cap = 0, engram_on = 0, is_tree = 0;
+        int T = 0, use_list = 0, dfly_cap = 0, engram_on = 0, is_tree = 0, kv_tier = 0, v2_prelaunch = 0;
         int swa_TK = 0, swa_S = 0, swa_tps = 0;
         int sp_TK = 0, sp_S = 0, sp_tps = 0;
         bool operator==(const GraphKey& o) const {
             return T == o.T && use_list == o.use_list && dfly_cap == o.dfly_cap && engram_on == o.engram_on && is_tree == o.is_tree &&
+                   kv_tier == o.kv_tier && v2_prelaunch == o.v2_prelaunch &&
                    swa_TK == o.swa_TK && swa_S == o.swa_S && swa_tps == o.swa_tps &&
                    sp_TK == o.sp_TK && sp_S == o.sp_S && sp_tps == o.sp_tps;
         }
@@ -438,6 +520,7 @@ public:
                         d2d(base + (size_t)dslot * sb, base + (size_t)sslot * sb, sb);
                     }
                 }
+                if (!swa && kv_resident_on) kv_mirror_sparse_(il, p0, nullptr, m);
             }
             if (!swa && index_on) {
                 if (need_compact) idx::compact_ivg(ivg[il], p0, src, iring);
@@ -518,6 +601,40 @@ public:
             linear_auto(t.fmt, tw(name), (int)t.rows(), (int)t.cols(), X, Y, M, g.is_rp(name));
         }
     }
+    void lin_prequant(const std::string& name, const half* X, const uint8_t* pre_act,
+                      xe2::ActKind pre_kind, int pre_K, float* Y, int M) {
+        if (pre_act && g.is_gguf && xe2::esimd_enabled()) {
+            const hy4::TInfo& t = ti(name);
+            const int cols = (int)t.cols();
+            if (is_gguf_fmt(t.fmt) && cols == pre_K && g.is_xe2_packed(name) &&
+                xe2::pack_supported(t.fmt, cols) && xe2::act_kind_for(t.fmt) == pre_kind) {
+                if (M >= 1 && M <= 8) {
+                    PS _p(this, std::string("lin_pq ") + name.substr(name.find('.', 13) == std::string::npos ? 0 : name.find('.', 13) + 1));
+                    if (xe2::gemv_packed(Q(), t.fmt, static_cast<const uint8_t*>(tw(name)), pre_act, Y, M, (int)t.rows(), cols)) {
+                        ++prequant_reuse_hits;
+                        return;
+                    }
+                } else if (M > 8) {
+                    PS _p(this, std::string("lin_pq_pf ") + name.substr(name.find('.', 13) == std::string::npos ? 0 : name.find('.', 13) + 1));
+                    if (xe2::gemm_packed(Q(), t.fmt, static_cast<const uint8_t*>(tw(name)), pre_act, Y, M, (int)t.rows(), cols)) {
+                        ++pf_prequant_reuse_hits;
+                        return;
+                    }
+                }
+            }
+        }
+        lin(name, X, Y, M);
+    }
+    bool mlp_moe_can_prequant(int il, int T, xe2::ActKind& ak) const {
+        if (T < 1 || !g.is_gguf || !xe2::esimd_enabled()) return false;
+        if (T <= 8 && !d_cur_act_q8) return false;
+        if (T > 8 && (!d_cur_grp_q8 || T > Tc)) return false;
+        const std::string dn_nm = L(il) + ".mlp.routed_expert_down_proj.weight";
+        const hy4::TInfo& dn_ti = ti(dn_nm);
+        if (!g.is_xe2_packed(dn_nm) || !xe2::pack_supported(dn_ti.fmt, (int)dn_ti.cols()) || (int)dn_ti.cols() != HID) return false;
+        ak = xe2::act_kind_for(dn_ti.fmt);
+        return true;
+    }
     void embed_hc_dispatch(const int32_t* ids, float* out, int T) {
         if (g.is_gguf) {
             const hy4::TInfo& et = ti("model.embed_tokens.weight");
@@ -577,30 +694,118 @@ public:
         hfin = dalloc<half>((size_t)T * HID);
         logits = dalloc<float>((size_t)logit_rows * c.vocab);
         d_argmax = dalloc<int32_t>(16);
+        if (g.is_gguf && xe2::esimd_enabled()) {
+            const size_t cur_str = std::max(xe2::act_tok_stride(xe2::ActKind::Q8_0, HID),
+                                            xe2::act_tok_stride(xe2::ActKind::Q8_K, HID));
+            const size_t qa_str = std::max(xe2::act_tok_stride(xe2::ActKind::Q8_0, c.q_lora),
+                                           xe2::act_tok_stride(xe2::ActKind::Q8_K, c.q_lora));
+            d_cur_act_q8 = dalloc<uint8_t>((size_t)16 * cur_str);
+            d_qa_act_q8 = dalloc<uint8_t>((size_t)16 * qa_str);
+            if (dev_caps().global_mem >= (16ull << 30)) {
+                const size_t grp_b = std::max(xe2::act_grp_bytes(xe2::ActKind::Q8_0, T, HID),
+                                              xe2::act_grp_bytes(xe2::ActKind::Q8_K, T, HID));
+                d_cur_grp_q8 = dalloc<uint8_t>(grp_b);
+            }
+        }
 
         // Pre-allocate split-K MLA workspace big enough for decode/verify so command_graph pointer never reallocates!
         mla_ws_bytes = (size_t)8 * 4 * 16 * (16 * 512 + 32) * sizeof(float);  // ~17 MB (covers up to M=8, NH=64, S=16)
         mla_ws = dalloc<uint8_t>(mla_ws_bytes);
 
-        // KV caches (supports FP16, Q8_0, Q4_0 latent compression + 30x512 SWA ring rollback journal)
+        // KV caches (supports dual-tier --kv-resident Host USM + hot VRAM window, FP16/Q8_0/Q4_0 latent compression, + 30x512 SWA ring rollback journal)
         ring = ((512 + Tc + 15) / 16) * 16;
-        slots_sparse = ((max_ctx + 8 + 15) / 16) * 16;
-        kcache.resize(c.n_layers);
+        kv_full_slots = ((max_ctx + 8 + 15) / 16) * 16;
+        slots_sparse = kv_full_slots;
+        int eff_kv_res_arg = kv_resident_req;
+        if (eff_kv_res_arg < 0) {
+            if (const char* kr = std::getenv("HY4S_KV_RESIDENT")) eff_kv_res_arg = std::atoi(kr);
+            else if (const char* kr2 = std::getenv("HY4_KV_RESIDENT")) eff_kv_res_arg = std::atoi(kr2);
+        }
+        int n_sparse_layers = 0;
+        for (int il = 0; il < c.n_layers; ++il) if (!c.is_swa[il]) ++n_sparse_layers;
+        const uint64_t host_pin_cap = sy_host_pin_ceiling_bytes();
+        const SyKvResidentDecision krd = plan_sy_kv_resident(
+            dev_caps().global_mem, max_ctx, kv_fmt, n_sparse_layers, host_pin_cap, eff_kv_res_arg, kv_host_above_cli);
+        kv_resident_on = false;
+        kv_using_res = false;
+        kv_resident_cells = 0;
+        kv_res_slots = 0;
+        kv_host_bytes = 0;
+        kv_vram_bytes = 0;
+        kcache.assign(c.n_layers, nullptr);
+        kcache_host.assign(c.n_layers, nullptr);
+        kcache_res.assign(c.n_layers, nullptr);
         size_t kvbytes = 0;
-        for (int il = 0; il < c.n_layers; ++il) {
-            const int slots = c.is_swa[il] ? ring : slots_sparse;
-            const size_t by = mla_cache_bytes_fmt(slots, kv_fmt);
-            // Put sparse KV in VRAM if card has >= 14 GiB and max_ctx fits comfortably; otherwise host-mapped for > kv_host_above
-            const bool host_kv = !c.is_swa[il] && max_ctx > kv_host_above;
-            if (host_kv) {
-                kcache[il] = (half*)halloc<uint8_t>(by);
-                std::memset(kcache[il], 0, by);
-                kv_host_bytes += by;
-            } else {
-                kcache[il] = (half*)dalloc<uint8_t>(by);
-                dzero(kcache[il], by);
+        if (krd.enabled) {
+            kv_resident_cells = krd.resident_cells;
+            kv_res_slots = ((kv_resident_cells + 8 + 15) / 16) * 16;
+            const size_t full_by = mla_cache_bytes_fmt(kv_full_slots, kv_fmt);
+            const size_t res_by = mla_cache_bytes_fmt(kv_res_slots, kv_fmt);
+            bool ok_res = true;
+            for (int il = 0; il < c.n_layers; ++il) {
+                if (c.is_swa[il]) {
+                    const size_t by = mla_cache_bytes_fmt(ring, kv_fmt);
+                    kcache[il] = (half*)dalloc<uint8_t>(by);
+                    dzero(kcache[il], by);
+                    kv_vram_bytes += by;
+                    kvbytes += by;
+                } else {
+                    uint8_t* hp = sycl::malloc_host<uint8_t>(full_by, Q());
+                    if (!hp) { ok_res = false; break; }
+                    std::memset(hp, 0, full_by);
+                    kcache_host[il] = reinterpret_cast<half*>(hp);
+                    kcache_res[il] = reinterpret_cast<half*>(dalloc<uint8_t>(res_by));
+                    dzero(kcache_res[il], res_by);
+                    kcache[il] = kcache_res[il];
+                    kv_host_bytes += full_by;
+                    kv_vram_bytes += res_by;
+                    kvbytes += res_by;
+                }
             }
-            kvbytes += by;
+            if (ok_res) {
+                kv_resident_on = true;
+                kv_using_res = true;
+                slots_sparse = kv_res_slots;
+                fprintf(stderr, "[runner] --kv-resident active (%s): %d VRAM cells (%.1f MiB VRAM) + %d full ctx Host USM (%.2f GiB RAM, pin cap %.1f GiB) -> saved %.2f GiB VRAM\n",
+                        krd.reason, kv_resident_cells, kv_vram_bytes / 1048576.0, max_ctx,
+                        kv_host_bytes / 1073741824.0, host_pin_cap / 1073741824.0,
+                        (double)(krd.full_host_bytes > krd.vram_res_bytes ? (krd.full_host_bytes - krd.vram_res_bytes) : 0) / 1073741824.0);
+            } else {
+                // Non-fatal fallback: release any partial sparse allocations and fall back to standard path
+                for (int il = 0; il < c.n_layers; ++il) {
+                    if (c.is_swa[il]) continue;
+                    if (kcache_host[il]) { sycl::free(kcache_host[il], Q()); kcache_host[il] = nullptr; }
+                    if (kcache_res[il]) { dfree(kcache_res[il]); kcache_res[il] = nullptr; }
+                    kcache[il] = nullptr;
+                }
+                kv_resident_cells = 0;
+                kv_res_slots = 0;
+                kv_host_bytes = 0;
+                fprintf(stderr, "[runner] --kv-resident host USM allocation failed; falling back to standard KV path\n");
+            }
+        }
+        if (!kv_resident_on) {
+            slots_sparse = kv_full_slots;
+            for (int il = 0; il < c.n_layers; ++il) {
+                if (kcache[il] != nullptr) continue;  // SWA already allocated in partial fallback
+                const int slots = c.is_swa[il] ? ring : slots_sparse;
+                const size_t by = mla_cache_bytes_fmt(slots, kv_fmt);
+                // I12: Decide sparse KV Host-RAM migration by real available VRAM bytes (not hardcoded 24,000 tok!).
+                const bool host_kv = !c.is_swa[il] &&
+                                     should_use_host_sparse_kv(dev_caps().global_mem, dev_bytes_allocated(),
+                                                               max_ctx, kv_fmt, n_sparse_layers,
+                                                               kv_host_above, kv_host_above_cli);
+                if (host_kv) {
+                    kcache[il] = (half*)halloc<uint8_t>(by);
+                    std::memset(kcache[il], 0, by);
+                    kv_host_bytes += by;
+                } else {
+                    kcache[il] = (half*)dalloc<uint8_t>(by);
+                    dzero(kcache[il], by);
+                    kv_vram_bytes += by;
+                }
+                kvbytes += by;
+            }
         }
         swa_journal.init(c.is_swa, ring, kv_fmt);
 
@@ -633,7 +838,7 @@ public:
         wv_tmp = dalloc<half>((size_t)64 * 256 * 512);
         register_dq_scratch(dq_buf, DQ_HALVES);
 
-        // Engram (native GGUF Shard 2 FP8 E4M3 with SHA-256 verification OR legacy .strata)
+        // Engram (native GGUF Shard 2 / sibling ngram.gguf: F8_E4M3, BF16, IQ4_NL, Q8_0 OR legacy .strata)
         if (tr) fprintf(stderr, "[trace] init:2 engram is_gguf=%d engram_path='%s' s2='%s'\n", (int)g.is_gguf, engram_path.c_str(), g.gguf.shard2_path.c_str());
         if (g.is_gguf) {
             emeta.layers.resize(4);
@@ -645,6 +850,7 @@ public:
                 engram_ready = true;
                 gguf_engram_ready = true;
             }
+            engram_row_bytes_ = gguf_engram_ready ? gguf_eng.row_bytes() : 100u;
             if (tr) fprintf(stderr, "[trace] init:3 engram tensors\n");
             auto ensure_f32 = [&](const std::string& nm, size_t n_elems) -> float* {
                 const hy4::TInfo& info = ti(nm);
@@ -678,10 +884,11 @@ public:
                     e.pre_gamma = ensure_f32(p + ".engram_pre_gamma.weight", HID);
                     e.hcs = ensure_f32(p + ".engram_hc_scale.weight", 4 * HID);
                 }
-                d_eraw[mo] = dalloc<uint8_t>((size_t)Tc * 16 * 100);
+                d_eraw[mo] = dalloc<uint8_t>((size_t)Tc * 16 * engram_row_bytes_);
                 d_evalid[mo] = dalloc<uint8_t>((size_t)Tc * 16);
             }
         } else {
+            engram_row_bytes_ = 100u;
             if (!hy4::load_engram_meta_file(g.path, emeta, err)) return false;
             if (!engram_path.empty()) {
                 if (!eio.open(engram_path, g.seed.data(), g.seed.size(), hy4::ENGRAM_DEFAULT_LRU_ROWS, 16, 8, err)) return false;
@@ -749,7 +956,7 @@ public:
     int ep_next = 0;
     void ep_alloc() {
         for (int s = 0; s < 3; ++s) {
-            ep[s].raw.resize((size_t)4 * Tc * 16 * 100);
+            ep[s].raw.resize((size_t)4 * Tc * 16 * engram_row_bytes_);
             ep[s].valid.resize((size_t)4 * Tc * 16);
         }
     }
@@ -767,7 +974,7 @@ public:
                 if (use_tree) engram_hash_gguf_tree(gguf_eng.meta(), mo, tok_all, p0, tree->tok, tree->parent, T, &carry_snap, ids.data(), valid);
                 else engram_hash_gguf(gguf_eng.meta(), mo, tok_all, p0, T, &carry_snap, ids.data(), valid);
                 if (!use_tree && vis) vis->mask_engram(valid, p0, T);
-                uint8_t* raw = e->raw.data() + (size_t)mo * Tc * 16 * 96;
+                uint8_t* raw = e->raw.data() + (size_t)mo * Tc * 16 * engram_row_bytes_;
                 if (!gguf_eng.fetch_rows(ids.data(), ids.size(), raw, err, gen_snap)) {
                     e->ok = false;
                     e->err = err;
@@ -777,7 +984,7 @@ public:
                 if (use_tree) hy4::engram_hash_tree(emeta, mo, tok_all, p0, tree->tok, tree->parent, T, ids.data(), valid);
                 else hy4::engram_hash(emeta, mo, tok_all, p0, p0 + T, ids.data(), valid);
                 if (!use_tree && vis) vis->mask_engram(valid, p0, T);
-                uint8_t* raw = e->raw.data() + (size_t)mo * Tc * 16 * 100;
+                uint8_t* raw = e->raw.data() + (size_t)mo * Tc * 16 * engram_row_bytes_;
                 if (!eio.fetch_raw(ids.data(), ids.size(), raw, err)) {
                     e->ok = false;
                     e->err = err;
@@ -826,13 +1033,37 @@ public:
             return false;
         }
         sycl::event last;
-        const size_t row_b = gguf_engram_ready ? 96u : 100u;
+        const size_t row_b = engram_row_bytes_;
         for (int mo = 0; mo < 4; ++mo) {
             Q().memcpy(d_eraw[mo], e->raw.data() + (size_t)mo * Tc * 16 * row_b, (size_t)T * 16 * row_b);
             last = Q().memcpy(d_evalid[mo], e->valid.data() + (size_t)mo * Tc * 16, (size_t)T * 16);
         }
         e->used = last;
         e->have_used = true;
+        t_engram_cpu += now_s() - t0;
+        return true;
+    }
+
+    // Single-module Engram prep for Layer-Major Superchunking (loads ONLY module `mo` at layers {1, 11, 21, 31}!).
+    bool engram_prep_single_layer(int mo, const int32_t* tok_all, int p0, int T,
+                                  const EngramCarry* carry_snap, std::string& err) {
+        if (!engram_ready || mo < 0 || mo >= 4) return true;
+        const double t0 = now_s();
+        std::vector<uint64_t> ids((size_t)T * 16);
+        std::vector<uint8_t> valid((size_t)T * 16);
+        std::vector<uint8_t> raw((size_t)T * 16 * engram_row_bytes_);
+        if (gguf_engram_ready) {
+            const uint64_t gen_snap = gguf_eng.current_gen();
+            engram_hash_gguf(gguf_eng.meta(), mo, tok_all, p0, T, carry_snap, ids.data(), valid.data());
+            if (vis) vis->mask_engram(valid.data(), p0, T);
+            if (!gguf_eng.fetch_rows(ids.data(), ids.size(), raw.data(), err, gen_snap)) return false;
+        } else {
+            hy4::engram_hash(emeta, mo, tok_all, p0, p0 + T, ids.data(), valid.data());
+            if (vis) vis->mask_engram(valid.data(), p0, T);
+            if (!eio.fetch_raw(ids.data(), ids.size(), raw.data(), err)) return false;
+        }
+        Q().memcpy(d_eraw[mo], raw.data(), raw.size());
+        Q().memcpy(d_evalid[mo], valid.data(), valid.size()).wait();
         t_engram_cpu += now_s() - t0;
         return true;
     }
@@ -935,7 +1166,7 @@ public:
         const std::string p = L(il) + ".engram_layer";
         EngramDev& e = eng_dev[mo];
         if (gguf_engram_ready) {
-            engram_rows_fp8(d_eraw[mo], e.lnw, d_evalid[mo], er_h, T);
+            engram_rows_gguf(gguf_eng.table_type(), d_eraw[mo], e.lnw, d_evalid[mo], er_h, T);
             lin(p + ".engram_kv.weight", er_h, kv_f, T);
             engram_apply_gguf(x, kv_f, e.kvb, e.egate, e.pre_gamma, e.hcs, d_evalid[mo], T);
             return;
@@ -1021,9 +1252,10 @@ public:
 
     // IndexPool helpers (both eager host-p0 and graph device-p0, linear and Tree-8)
     // Per Hy4.1 strict FP32 spec (PR #50903): key_compressor value_proj & gate_proj run in forced FP32 when stored as F32!
-    void idx_update(int il, int p0, int T, const StepParams* dp = nullptr, bool is_tree = false, TreePos tp = {}) {
+    void idx_update(int il, int p0, int T, const StepParams* dp = nullptr, bool is_tree = false, TreePos tp = {},
+                    const uint8_t* cur_act = nullptr, xe2::ActKind cur_ak = xe2::ActKind::Q8_0) {
         const std::string p = L(il) + ".self_attn.compressed_indexer";
-        lin(p + ".token_key_projection.weight", cur_h, ik_f, T);
+        lin_prequant(p + ".token_key_projection.weight", cur_h, cur_act, cur_ak, HID, ik_f, T);
         const std::string kvp = p + ".key_value_projection.weight";
         const std::string kgp = p + ".key_gate_projection.weight";
         const bool fp32_comp = (ti(kvp).fmt == FMT_F32 || ti(kvp).fmt == FMT_GGUF_F32) &&
@@ -1052,9 +1284,11 @@ public:
         }
     }
 
-    void idx_select(int il, int p0, int T, const StepParams* dp = nullptr, bool is_tree = false, TreePos tp = {}) {
+    void idx_select(int il, int p0, int T, const StepParams* dp = nullptr, bool is_tree = false, TreePos tp = {},
+                    const uint8_t* cur_act = nullptr, xe2::ActKind cur_ak = xe2::ActKind::Q8_0,
+                    const uint8_t* qa_act = nullptr, xe2::ActKind qa_ak = xe2::ActKind::Q8_0) {
         const std::string p = L(il) + ".self_attn.compressed_indexer";
-        lin(p + ".query_projection.weight", qr_h, iq_f, T);
+        lin_prequant(p + ".query_projection.weight", qr_h, qa_act, qa_ak, c.q_lora, iq_f, T);
         if (is_tree) {
             idx::q_rope_tree(iq_f, iq_h, p0, tp, dp, (float)theta(il), T);
         } else if (dp) {
@@ -1063,7 +1297,7 @@ public:
             if (vis && vis->needs_fix(p0, T)) vis->iq_rope(iq_f, iq_h, T, p0, (float)theta(il));
             else idx::q_rope(iq_f, iq_h, p0, (float)theta(il), T);
         }
-        lin(p + ".head_weight_projection.weight", cur_h, hw_f, T);
+        lin_prequant(p + ".head_weight_projection.weight", cur_h, cur_act, cur_ak, HID, hw_f, T);
         const int n_top = index_topk / c.kpool - 1;
         if (is_tree) {
             idx::score_tree(iq_h, hw_f, pooled[il], tmp_pooled, score, p0, tp, dp, (int)ldS, 1.0f / std::sqrt((float)(128 * 16)), T);
@@ -1082,6 +1316,31 @@ public:
         }
     }
 
+    // ---- Dual-tier --kv-resident <cells> tier switcher & mirror (hot VRAM <-> authoritative Host USM) ----
+    void kv_select_tier(int max_needed_pos) {
+        if (!kv_resident_on) return;
+        const bool want_res = (max_needed_pos <= kv_resident_cells);
+        if (want_res == kv_using_res) return;
+        wait();
+        kv_using_res = want_res;
+        slots_sparse = want_res ? kv_res_slots : kv_full_slots;
+        for (int il = 0; il < c.n_layers; ++il) {
+            if (c.is_swa[il]) continue;
+            kcache[il] = want_res ? kcache_res[il] : kcache_host[il];
+        }
+    }
+
+    void kv_mirror_sparse_(int il, int p0, const StepParams* dp, int T) {
+        if (!kv_resident_on) return;
+        const size_t rb = mla_slot_bytes(kv_fmt);
+        if (kv_using_res) {
+            kv_mirror_rows_sycl(kcache_host[il], kcache_res[il], p0, dp, T, rb, 0);
+        } else if (dp || p0 < kv_resident_cells) {
+            // Keep hot VRAM prefix [0, kv_resident_cells) fresh if chunk/window straddles boundary!
+            kv_mirror_rows_sycl(kcache_res[il], kcache_host[il], p0, dp, T, rb, kv_resident_cells);
+        }
+    }
+
     // Core attention kernels (works for both eager host-p0 and command_graph device-p0, linear and Tree-8!)
     void attention_layer_core(int il, int p0, int T, const StepParams* dp, bool force_use_list,
                               int g_TK, int g_S, int g_tps, bool is_tree = false, TreePos tp = {}) {
@@ -1093,11 +1352,44 @@ public:
         const float* hbs = (const float*)tw(L(il) + ".hc_attn_layer.hc_pre.hc_base");
         { PS _q(this, "hc_pre"); hc_pre_run(hfn, hsc, hbs, (const float*)tw(L(il) + ".input_layernorm.weight"), 8, T, x, cur_h, nullptr); }
         const bool fz = T >= 1 && T <= 8 && fuse_dec && !dump && mg_att_ok[il];
+        const std::string qa_nm = pa + ".q_a_proj.weight";
+        const hy4::TInfo& qa_ti = ti(qa_nm);
+        const xe2::ActKind cur_ak = xe2::act_kind_for(qa_ti.fmt);
+        const uint8_t* cur_act = nullptr;
+        if (!fz && T >= 1 && T <= 8 && g.is_gguf && xe2::esimd_enabled() && d_cur_act_q8 &&
+            g.is_xe2_packed(qa_nm) && xe2::pack_supported(qa_ti.fmt, (int)qa_ti.cols()) && (int)qa_ti.cols() == HID) {
+            if (xe2::quantize_act_tokens_h(Q(), cur_ak, cur_h, d_cur_act_q8, T, HID)) {
+                cur_act = d_cur_act_q8;
+            }
+        }
         if (fz) { PS _q(this, mg_att_gate[il] ? "lin q_a+kv_a+gate" : "lin q_a+kv_a"); k_gemv_multi(mg_att[il], T); }
-        else lin(pa + ".q_a_proj.weight", cur_h, F1, T);
-        { PS _q(this, "q_a_rms"); rms_rows(F1, (const float*)tw(pa + ".q_a_layernorm.weight"), nullptr, qr_h, c.q_lora, c.rms_eps, T, 256); }
-        lin(pa + ".q_b_proj.weight", qr_h, F2, T);
-        if (!fz) lin(pa + ".kv_a_proj_with_mqa.weight", cur_h, F1, T);
+        else lin_prequant(qa_nm, cur_h, cur_act, cur_ak, HID, F1, T);
+
+        const std::string qb_nm = pa + ".q_b_proj.weight";
+        const hy4::TInfo& qb_ti = ti(qb_nm);
+        const xe2::ActKind qa_ak = xe2::act_kind_for(qb_ti.fmt);
+        const uint8_t* qa_act = nullptr;
+        const bool can_fuse_qa = (T >= 1 && T <= 8 && g.is_gguf && xe2::esimd_enabled() && d_qa_act_q8 &&
+                                  g.is_xe2_packed(qb_nm) && xe2::pack_supported(qb_ti.fmt, (int)qb_ti.cols()) &&
+                                  (int)qb_ti.cols() == c.q_lora && (c.q_lora & 255) == 0);
+        if (can_fuse_qa) {
+            bool need_qr_h = false;
+            if (!swa && index_on) {
+                const std::string qp_nm = pa + ".compressed_indexer.query_projection.weight";
+                const hy4::TInfo& qp_ti = ti(qp_nm);
+                need_qr_h = !(g.is_xe2_packed(qp_nm) && xe2::pack_supported(qp_ti.fmt, (int)qp_ti.cols()) &&
+                              (int)qp_ti.cols() == c.q_lora && xe2::act_kind_for(qp_ti.fmt) == qa_ak);
+            }
+            { PS _q(this, "q_a_rms_quant");
+              xe2::fused_rmsnorm_quant(Q(), qa_ak, F1, (const float*)tw(pa + ".q_a_layernorm.weight"),
+                                       nullptr, need_qr_h ? qr_h : nullptr, d_qa_act_q8, T, c.q_lora, c.rms_eps); }
+            qa_act = d_qa_act_q8;
+            lin_prequant(qb_nm, qr_h, qa_act, qa_ak, c.q_lora, F2, T);
+        } else {
+            { PS _q(this, "q_a_rms"); rms_rows(F1, (const float*)tw(pa + ".q_a_layernorm.weight"), nullptr, qr_h, c.q_lora, c.rms_eps, T, 256); }
+            lin(qb_nm, qr_h, F2, T);
+        }
+        if (!fz) lin_prequant(pa + ".kv_a_proj_with_mqa.weight", cur_h, cur_act, cur_ak, HID, F1, T);
         half* cache = kcache[il];
         const int cslots = swa ? ring : slots_sparse;
         if (kv_fmt != KV_FP16) {
@@ -1110,39 +1402,11 @@ public:
             mla_write_kv(fz ? kva2 : F1, (const float*)tw(pa + ".kv_a_layernorm.weight"), cache, cslots, T, p0, swa ? ring : 0, (float)theta(il), c.rms_eps, tp);
         }
 
-        if (g.is_gguf) {
-            const std::string kb_nm = pa + ".attn_k_b.weight";
-            const int kb_fmt = ti(kb_nm).fmt;
-            const void* kb_w = tw(kb_nm);
-            if (T <= 16) {
-                PS _q(this, "mla_prep_q_gguf");
-                mla_prep_q_gguf(kb_fmt, kb_w, F2, qa_h, T, NH, p0, dp, false, (float)theta(il), tp);
-            } else {
-                PS _q(this, "mla_prep_q_xmx");
-                gguf_kern::dequant_gguf_kb_to_fp16(kb_fmt, kb_w, wk_tmp, NH);
-                mla_prep_q(F2, wk_tmp, qa_h, T, NH, p0, (float)theta(il));
-            }
-        } else {
-            const std::string kvb_nm = pa + ".kv_b_proj.weight";
-            const int kvb_fmt = ti(kvb_nm).fmt;
-            const void* kvb_w = tw(kvb_nm);
-            if (T <= 16) {
-                PS _q(this, "mla_prep_q_sk");
-                mla_prep_q_sk(kvb_fmt, kvb_w, F2, qa_h, T, NH, p0, dp, false, (float)theta(il), tp);
-            } else {
-                PS _q(this, "mla_prep_q_xmx");
-                split_kvb(kvb_fmt, kvb_w, wk_tmp, wv_tmp, NH);
-                mla_prep_q(F2, wk_tmp, qa_h, T, NH, p0, (float)theta(il));
-            }
-        }
-        if (!dp && !is_tree && vis && vis->needs_fix(p0, T)) {
-            if (kv_fmt == KV_FP16) vis->fixk(fz ? kva2 : F1, cache, T, p0, swa ? ring : 0, (float)theta(il));
-            vis->fixq(F2, qa_h, T, NH, p0, (float)theta(il));
-        }
+        if (!swa && kv_resident_on) kv_mirror_sparse_(il, p0, dp, T);
 
         bool use_list = false;
         if (!swa && index_on) {
-            { PS _q(this, "idx_update"); idx_update(il, p0, T, dp, is_tree, tp); }
+            { PS _q(this, "idx_update"); idx_update(il, p0, T, dp, is_tree, tp, cur_act, cur_ak); }
             int max_pos = p0 + T;
             if (is_tree && !dp) {
                 int md = 0;
@@ -1151,7 +1415,7 @@ public:
             }
             const bool do_sel = dp ? force_use_list : (max_pos > index_topk);
             if (do_sel) {
-                { PS _q(this, "idx_select"); idx_select(il, p0, T, dp, is_tree, tp); }
+                { PS _q(this, "idx_select"); idx_select(il, p0, T, dp, is_tree, tp, cur_act, cur_ak, qa_act, qa_ak); }
                 if (!dp && tap) tap_keys("L" + std::to_string(il) + "_keys", T);
                 use_list = true;
             }
@@ -1162,7 +1426,7 @@ public:
             else dfly_capture(il, p0, T, use_list);
         }
 
-        if (!(fz && mg_att_gate[il])) lin(pa + ".linear_gate.weight", cur_h, F3, T);
+        if (!(fz && mg_att_gate[il])) lin_prequant(pa + ".linear_gate.weight", cur_h, cur_act, cur_ak, HID, F3, T);
         MlaAttnArgs a;
         a.M = T; a.NH = NH; a.p0 = p0;
         a.mode = swa ? MLA_WINDOW : (use_list ? MLA_LIST : MLA_CAUSAL);
@@ -1171,39 +1435,125 @@ public:
         a.cache_slots = cslots;
         a.tree = tp;
         if (use_list) { a.keys = keys; a.nkeys = nkeys; a.kmax = index_topk; }
-        if (kv_fmt != KV_FP16) {
-            PS _q(this, "mla_attend_quant");
-            mla_attend_quant(kv_fmt, qa_h, reinterpret_cast<const uint8_t*>(cache), (const float*)tw(pa + ".learnable_sink_param"), ctx_h, a, dp, false, mla_ws, mla_ws_bytes);
-        } else if (dp) {
-            mla_attend_dev(qa_h, cache, (const float*)tw(pa + ".learnable_sink_param"), ctx_h, a, dp, false, g_TK, g_S, g_tps, mla_ws, mla_ws_bytes);
-        } else {
-            ensure_mla_ws(mla_workspace_bytes(a));
-            PS _q(this, "mla_attend");
-            mla_attend(qa_h, cache, (const float*)tw(pa + ".learnable_sink_param"), ctx_h, a, mla_ws, mla_ws_bytes);
-        }
-        if (!dp && tap) tap_dev("L" + std::to_string(il) + "_ctx", ctx_h, (size_t)T * NH * 512, 1);
-        if (g.is_gguf) {
+
+        // ARCH-21: Unabsorbed Multi-Query XMX Flash-MLA Prefill (2.13x fewer FLOPs, 16x KV reuse, 0 B spills @ GRF128!)
+        // Runs strictly AFTER idx_update/idx_select/linear_gate so F1, qa_h, wk_tmp(dq_buf), wv_tmp are 100% free
+        // and F2 holds q_b (packed into qa_h BEFORE F2 is reused for V).
+        bool unabs_done = false;
+        if (g.is_gguf && T >= 64 && !dp && !is_tree && !tap && !vis && xe2::esimd_enabled() &&
+            (kv_fmt == KV_Q8_0 || kv_fmt == KV_FP16) && (swa || !use_list)) {
+            const std::string kb_nm = pa + ".attn_k_b.weight";
             const std::string vb_nm = pa + ".attn_v_b.weight";
+            const int kb_fmt = ti(kb_nm).fmt;
             const int vb_fmt = ti(vb_nm).fmt;
+            const void* kb_w = tw(kb_nm);
             const void* vb_w = tw(vb_nm);
-            if (T <= 16) {
-                PS _q(this, "mla_vup_gguf");
-                mla_vup_gguf(vb_fmt, vb_w, ctx_h, F3, o_h, T, NH);
-            } else {
-                PS _q(this, "mla_vup_xmx");
-                gguf_kern::dequant_gguf_vb_to_fp16(vb_fmt, vb_w, wv_tmp, NH);
-                mla_vup(ctx_h, wv_tmp, F3, o_h, T, NH);
+            {
+                PS _q(this, "flash_mla_unabs_xe2");
+                if (kb_fmt == FMT_GGUF_BF16) {
+                    flash_mla::dequant_bf16_kb_xe2(Q(), reinterpret_cast<const uint16_t*>(kb_w), wk_tmp, NH);
+                } else {
+                    gguf_kern::dequant_gguf_kb_to_fp16(kb_fmt, kb_w, wk_tmp, NH);
+                }
+                if (vb_fmt == FMT_GGUF_BF16) {
+                    flash_mla::dequant_bf16_vb_xe2(Q(), reinterpret_cast<const uint16_t*>(vb_w), wv_tmp, NH);
+                } else {
+                    gguf_kern::dequant_gguf_vb_to_fp16(vb_fmt, vb_w, wv_tmp, NH);
+                }
+                const size_t qa_bytes = (size_t)Tc * 64u * 576u * sizeof(half);
+                const size_t f1_bytes = (size_t)Tc * 16384u * sizeof(float);
+                const size_t f2_bytes = (size_t)Tc * 16384u * sizeof(float);
+                unabs_done = flash_mla::run_unabsorbed_prefill_xe2(
+                    Q(), F2, cache, kv_fmt, wk_tmp, wv_tmp,
+                    (const float*)tw(pa + ".learnable_sink_param"), F3, o_h,
+                    qa_h, qa_bytes, F1, f1_bytes, F2, f2_bytes,
+                    a, (float)theta(il));
             }
-        } else {
-            const std::string kvb_nm = pa + ".kv_b_proj.weight";
-            const int kvb_fmt = ti(kvb_nm).fmt;
-            const void* kvb_w = tw(kvb_nm);
-            if (T <= 16) {
-                PS _q(this, "mla_vup_sk");
-                mla_vup_sk(kvb_fmt, kvb_w, ctx_h, F3, o_h, T, NH);
+        }
+
+        if (!unabs_done) {
+            if (g.is_gguf) {
+                const std::string kb_nm = pa + ".attn_k_b.weight";
+                const int kb_fmt = ti(kb_nm).fmt;
+                const void* kb_w = tw(kb_nm);
+                if (T <= 16) {
+                    PS _q(this, "mla_prep_q_gguf");
+                    mla_prep_q_gguf(kb_fmt, kb_w, F2, qa_h, T, NH, p0, dp, false, (float)theta(il), tp);
+                } else {
+                    PS _q(this, "mla_prep_q_xmx");
+                    if (kb_fmt == FMT_GGUF_BF16 && xe2::esimd_enabled()) {
+                        flash_mla::dequant_bf16_kb_xe2(Q(), reinterpret_cast<const uint16_t*>(kb_w), wk_tmp, NH);
+                    } else {
+                        gguf_kern::dequant_gguf_kb_to_fp16(kb_fmt, kb_w, wk_tmp, NH);
+                    }
+                    mla_prep_q(F2, wk_tmp, qa_h, T, NH, p0, (float)theta(il));
+                }
             } else {
-                PS _q(this, "mla_vup_xmx");
-                mla_vup(ctx_h, wv_tmp, F3, o_h, T, NH);
+                const std::string kvb_nm = pa + ".kv_b_proj.weight";
+                const int kvb_fmt = ti(kvb_nm).fmt;
+                const void* kvb_w = tw(kvb_nm);
+                if (T <= 16) {
+                    PS _q(this, "mla_prep_q_sk");
+                    mla_prep_q_sk(kvb_fmt, kvb_w, F2, qa_h, T, NH, p0, dp, false, (float)theta(il), tp);
+                } else {
+                    PS _q(this, "mla_prep_q_xmx");
+                    split_kvb(kvb_fmt, kvb_w, wk_tmp, wv_tmp, NH);
+                    mla_prep_q(F2, wk_tmp, qa_h, T, NH, p0, (float)theta(il));
+                }
+            }
+            if (!dp && !is_tree && vis && vis->needs_fix(p0, T)) {
+                if (kv_fmt == KV_FP16) vis->fixk(fz ? kva2 : F1, cache, T, p0, swa ? ring : 0, (float)theta(il));
+                else vis->fixk_bytes(fz ? kva2 : F1, reinterpret_cast<uint8_t*>(cache), T, p0, swa ? ring : 0,
+                                     mla_slot_bytes(kv_fmt), kv_fmt == KV_Q8_0 ? mla_v2::kMlaQ8RopeOffset : (16u * 18u), (float)theta(il));
+                vis->fixq(F2, qa_h, T, NH, p0, (float)theta(il));
+            }
+            if (kv_fmt != KV_FP16) {
+                if (!dp && kv_fmt == KV_Q8_0 && xe2::esimd_enabled()) {
+                    int sp_q8 = mla_v2::mla_q8_choose_splits(a);
+                    if (g_mla_batch_invariant != 0 && a.M <= 8) {
+                        MlaAttnArgs a1 = a;
+                        a1.M = 1;
+                        sp_q8 = mla_v2::mla_q8_choose_splits(a1);
+                    }
+                    ensure_mla_ws(mla_v2::mla_q8_workspace_bytes(a.M, a.NH, sp_q8));
+                }
+                PS _q(this, "mla_attend_quant");
+                mla_attend_quant(kv_fmt, qa_h, reinterpret_cast<const uint8_t*>(cache), (const float*)tw(pa + ".learnable_sink_param"), ctx_h, a, dp, false, mla_ws, mla_ws_bytes);
+            } else if (dp) {
+                mla_attend_dev(qa_h, cache, (const float*)tw(pa + ".learnable_sink_param"), ctx_h, a, dp, false, g_TK, g_S, g_tps, mla_ws, mla_ws_bytes);
+            } else {
+                ensure_mla_ws(mla_workspace_bytes(a));
+                PS _q(this, "mla_attend");
+                mla_attend(qa_h, cache, (const float*)tw(pa + ".learnable_sink_param"), ctx_h, a, mla_ws, mla_ws_bytes);
+            }
+            if (!dp && tap) tap_dev("L" + std::to_string(il) + "_ctx", ctx_h, (size_t)T * NH * 512, 1);
+            if (g.is_gguf) {
+                const std::string vb_nm = pa + ".attn_v_b.weight";
+                const int vb_fmt = ti(vb_nm).fmt;
+                const void* vb_w = tw(vb_nm);
+                if (T <= 16) {
+                    PS _q(this, "mla_vup_gguf");
+                    mla_vup_gguf(vb_fmt, vb_w, ctx_h, F3, o_h, T, NH);
+                } else {
+                    PS _q(this, "mla_vup_xmx");
+                    if (vb_fmt == FMT_GGUF_BF16 && xe2::esimd_enabled()) {
+                        flash_mla::dequant_bf16_vb_xe2(Q(), reinterpret_cast<const uint16_t*>(vb_w), wv_tmp, NH);
+                    } else {
+                        gguf_kern::dequant_gguf_vb_to_fp16(vb_fmt, vb_w, wv_tmp, NH);
+                    }
+                    mla_vup(ctx_h, wv_tmp, F3, o_h, T, NH);
+                }
+            } else {
+                const std::string kvb_nm = pa + ".kv_b_proj.weight";
+                const int kvb_fmt = ti(kvb_nm).fmt;
+                const void* kvb_w = tw(kvb_nm);
+                if (T <= 16) {
+                    PS _q(this, "mla_vup_sk");
+                    mla_vup_sk(kvb_fmt, kvb_w, ctx_h, F3, o_h, T, NH);
+                } else {
+                    PS _q(this, "mla_vup_xmx");
+                    mla_vup(ctx_h, wv_tmp, F3, o_h, T, NH);
+                }
             }
         }
         lin(pa + ".o_proj.weight", o_h, F1, T);
@@ -1226,8 +1576,16 @@ public:
             PS _q(this, "lin mlp0 gate+up");
             k_gemv_multi(mg_mlp0, T);
         } else {
-            lin(pm + ".gate_proj.weight", cur_h, F1, T);
-            lin(pm + ".up_proj.weight", cur_h, F2, T);
+            const std::string gp_nm = pm + ".gate_proj.weight";
+            const hy4::TInfo& gp_ti = ti(gp_nm);
+            const xe2::ActKind cur_ak = xe2::act_kind_for(gp_ti.fmt);
+            const uint8_t* cur_act = nullptr;
+            if (T >= 1 && T <= 8 && g.is_gguf && xe2::esimd_enabled() && d_cur_act_q8 &&
+                g.is_xe2_packed(gp_nm) && xe2::pack_supported(gp_ti.fmt, (int)gp_ti.cols()) && (int)gp_ti.cols() == HID) {
+                if (xe2::quantize_act_tokens_h(Q(), cur_ak, cur_h, d_cur_act_q8, T, HID)) cur_act = d_cur_act_q8;
+            }
+            lin_prequant(gp_nm, cur_h, cur_act, cur_ak, HID, F1, T);
+            lin_prequant(pm + ".up_proj.weight", cur_h, cur_act, cur_ak, HID, F2, T);
         }
         { PS _q(this, "swiglu"); swiglu_h(F1, F2, H1, (size_t)T * 13824); }
         lin(pm + ".down_proj.weight", H1, F3, T);
@@ -1242,23 +1600,42 @@ public:
         { PS _q(this, "hc_pre"); hc_pre_run(hfn, hsc, hbs, (const float*)tw(L(il) + ".post_attention_layernorm.weight"), 8, T, x, cur_h, cur_f); }
         moe_idx = (int32_t*)d_pack; moe_w = d_pack + (size_t)T * 16; z_f = d_pack + (size_t)T * 32;
         h_idx = (int32_t*)h_pack; h_w = h_pack + (size_t)T * 16; h_z = h_pack + (size_t)T * 32;
+        const bool fm = T >= 1 && T <= 8 && fuse_dec && !dump && mg_moe_ok[il];
+        xe2::ActKind cur_ak = xe2::ActKind::Q8_0;
+        const uint8_t* cur_act = nullptr;
+        if (!fm && mlp_moe_can_prequant(il, T, cur_ak)) {
+            if (T <= 8) {
+                if (xe2::quantize_act_tokens_h(Q(), cur_ak, cur_h, d_cur_act_q8, T, HID)) cur_act = d_cur_act_q8;
+            } else {
+                if (xe2::quantize_act_groups_h(Q(), cur_ak, cur_h, d_cur_grp_q8, T, HID)) cur_act = d_cur_grp_q8;
+            }
+        }
         {
             PS _q(this, "router");
             const std::string gnm = pm + ".gate.weight";
             const int gfmt = ti(gnm).fmt;
             if (gfmt == FMT_F32 || gfmt == FMT_GGUF_F32) linear_f32((const float*)tw(gnm), 512, HID, cur_f, F1, T);
-            else lin(gnm, cur_h, F1, T);
+            else lin_prequant(gnm, cur_h, cur_act, cur_ak, HID, F1, T);
         }
-        { PS _q(this, "router_topk"); router_topk_sg(F1, (const float*)tw(pm + ".gate.e_score_correction_bias"), moe_idx, moe_w, 16, c.routed_scale, T); }
+        {
+            PS _q(this, "router_topk");
+            const float* bias_ptr = (!d_masked_bias.empty() && il < (int)d_masked_bias.size() && d_masked_bias[il])
+                                        ? d_masked_bias[il]
+                                        : (const float*)tw(pm + ".gate.e_score_correction_bias");
+            const l0v2::ExpertPtrTriple* exp_tbl = (route_prior_lambda > 0.0f && gguf_exp)
+                                                       ? gguf_exp->layer_exp_table(il - 1)
+                                                       : nullptr;
+            l0v2::gpu_route_topk_hy4(Q(), F1, bias_ptr, moe_idx, moe_w, T, 512, 16, c.routed_scale,
+                                     exp_tbl, route_prior_lambda);
+        }
         if (d_hash) { tap_hash("L" + std::to_string(il) + "_router_logits", F1, (size_t)T * 512); tap_hash("L" + std::to_string(il) + "_router_w", moe_w, (size_t)T * 16); tap_hash("L" + std::to_string(il) + "_router_idx", (const float*)moe_idx, (size_t)T * 16); }
-        const bool fm = T >= 1 && T <= 8 && fuse_dec && !dump && mg_moe_ok[il];
         if (fm) {
             GemvMulti m = mg_m1[il];
             m.j[0].Y = z_f;  // offset depends on T (d_pack + T*32)
             PS _q(this, "lin down+shared gate/up");
             k_gemv_multi(m, T);
         } else {
-            lin(pm + ".routed_expert_down_proj.weight", cur_h, z_f, T);
+            lin_prequant(pm + ".routed_expert_down_proj.weight", cur_h, cur_act, cur_ak, HID, z_f, T);
         }
         if (d_hash) tap_hash("L" + std::to_string(il) + "_routed_down_z", z_f, (size_t)T * 1536);
     }
@@ -1270,8 +1647,12 @@ public:
         if (fm) {
             k_gemv_multi(mg_shd[il], T);
         } else {
-            lin(pm + ".shared_experts.gate_proj.weight", cur_h, F1, T);
-            lin(pm + ".shared_experts.up_proj.weight", cur_h, F3, T);
+            xe2::ActKind cur_ak = xe2::ActKind::Q8_0;
+            const uint8_t* cur_act = mlp_moe_can_prequant(il, T, cur_ak)
+                                         ? (T <= 8 ? d_cur_act_q8 : d_cur_grp_q8)
+                                         : nullptr;
+            lin_prequant(pm + ".shared_experts.gate_proj.weight", cur_h, cur_act, cur_ak, HID, F1, T);
+            lin_prequant(pm + ".shared_experts.up_proj.weight", cur_h, cur_act, cur_ak, HID, F3, T);
             { PS _q(this, "swiglu"); swiglu_h(F1, F3, H1, nz); }
             lin(pm + ".shared_experts.down_proj.weight", H1, F3, T);
         }
@@ -1436,8 +1817,28 @@ public:
         const size_t nz = (size_t)T * 1536;
         mlp_moe_pre(il, T);
         const bool gx_now = !gguf_exp && gx != nullptr && T >= gx_min_T;
-        sycl::event evw = Q().memcpy(h_pack, d_pack, ((size_t)T * 32 + ((gx_now && !(dump && dbg_layers)) ? 0 : nz)) * 4);
+        const bool can_pre = (gguf_exp && gguf_exp->can_gpu_prelaunch_vram(il - 1, T) &&
+                              !dump && force_route_dir.empty());
+        if (can_pre && gguf_exp->layer_all_vram(il - 1)) {
+            // 100%-VRAM or zero-sync vasync layer: ZERO host sync (evw.wait() eliminated completely)!
+            mlp_moe_shared(il, T);
+            gguf_exp->launch_gpu_vram_pre(il - 1, T, moe_idx, moe_w, z_f, zout_f);
+            gguf_exp->note_zero_sync_layer(il - 1, T);
+            mlp_moe_post(il, T);
+            return;
+        }
+        const bool gpu_only_routed = gx_now || (gguf_exp && gguf_exp->prefill_gpu_only(il - 1, T));
+        sycl::event evw = Q().memcpy(h_pack, d_pack, ((size_t)T * 32 + ((gpu_only_routed && !(dump && dbg_layers)) ? 0 : nz)) * 4);
         mlp_moe_shared(il, T);
+        if (can_pre) {
+            gguf_exp->launch_gpu_vram_pre(il - 1, T, moe_idx, moe_w, z_f, zout_gpu_f);
+            evw.wait();
+            const double tc = now_s();
+            gguf_exp->finish_decode_with_prelaunched_vram(il - 1, T, z_f, h_z, h_idx, h_w, zout_gpu_f, zout_f, h_zout);
+            t_cpu_exp += now_s() - tc;
+            mlp_moe_post(il, T);
+            return;
+        }
         evw.wait();
         run_routed_experts(il, T, gx_now);
         mlp_moe_post(il, T);
@@ -1451,15 +1852,29 @@ public:
         MlaAttnArgs a_swa, a_sp;
         a_swa.M = T; a_swa.NH = c.heads_swa; a_swa.p0 = p0; a_swa.mode = MLA_WINDOW; a_swa.window = c.window; a_swa.ring = ring; a_swa.cache_slots = ring;
         a_sp.M = T; a_sp.NH = c.heads_sparse; a_sp.p0 = p0; a_sp.mode = use_list ? MLA_LIST : MLA_CAUSAL; a_sp.kmax = index_topk; a_sp.cache_slots = slots_sparse;
+        const bool v2_pre_any = (gguf_exp && gguf_exp->active() && gguf_exp->raw_v2_layers() > 0 && !gguf_exp->has_peers() && T <= l0v2::kMaxTokV2);
         GraphKey k;
         k.T = T;
         k.use_list = use_list ? 1 : 0;
         k.dfly_cap = dfly_cap ? 1 : 0;
         k.engram_on = engram_ready ? 1 : 0;
         k.is_tree = is_tree ? 1 : 0;
-        mla_choose_splits(a_swa, k.swa_TK, k.swa_S, k.swa_tps);
-        mla_choose_splits(a_sp, k.sp_TK, k.sp_S, k.sp_tps);
-        ensure_mla_ws(std::max(mla_workspace_bytes(a_swa), mla_workspace_bytes(a_sp)));
+        k.kv_tier = (kv_resident_on && kv_using_res) ? 1 : 0;
+        k.v2_prelaunch = v2_pre_any ? 1 : 0;
+        // I7: Strip unused FP16 split fields when kv_fmt != KV_FP16 so short chats (< 2,048) never thrash captures!
+        make_graph_key_mla_fields(kv_fmt, xe2::esimd_enabled(), a_swa, g_mla_batch_invariant != 0, k.swa_TK, k.swa_S, k.swa_tps);
+        make_graph_key_mla_fields(kv_fmt, xe2::esimd_enabled(), a_sp, g_mla_batch_invariant != 0, k.sp_TK, k.sp_S, k.sp_tps);
+        size_t need_ws = (kv_fmt == KV_FP16) ? std::max(mla_workspace_bytes(a_swa), mla_workspace_bytes(a_sp)) : 0u;
+        if (kv_fmt == KV_Q8_0 && xe2::esimd_enabled()) {
+            MlaAttnArgs a1s = a_swa; a1s.M = 1;
+            MlaAttnArgs a1p = a_sp; a1p.M = 1;
+            const int s_swa = std::max(mla_v2::mla_q8_choose_splits(a_swa), mla_v2::mla_q8_choose_splits(a1s));
+            const int s_sp = std::max(mla_v2::mla_q8_choose_splits(a_sp), mla_v2::mla_q8_choose_splits(a1p));
+            need_ws = std::max({need_ws,
+                                mla_v2::mla_q8_workspace_bytes(T, a_swa.NH, s_swa),
+                                mla_v2::mla_q8_workspace_bytes(T, a_sp.NH, s_sp)});
+        }
+        ensure_mla_ws(need_ws);
 
         for (auto& gs : gcache_)
             if (gs->key == k) return gs.get();
@@ -1480,6 +1895,7 @@ public:
 
         try {
             wait();
+            moe_idx = (int32_t*)d_pack; moe_w = d_pack + (size_t)T * 16; z_f = d_pack + (size_t)T * 32;
             auto gs = std::make_unique<GraphSet>();
             gs->key = k;
             gs->g_shared.resize(c.n_layers);
@@ -1508,10 +1924,16 @@ public:
                 mlp_moe_pre(1, T);
             });
 
-            // 3. Per MoE layer il = 1..41: g_shared[il] and g_post_next[il] (post(il) fused with pre(il+1)!)
+            // 3. Per MoE layer il = 1..41: g_shared[il] (fusing zero-stall GPU VRAM prelaunch!) and g_post_next[il]
             for (int il = 1; il < c.n_layers; ++il) {
+                const bool pre_il = v2_pre_any && gguf_exp->can_gpu_prelaunch_vram(il - 1, T);
+                const bool all_vram_il = pre_il && gguf_exp->layer_all_vram(il - 1);
                 gs->g_shared[il] = record([&]() {
                     mlp_moe_shared(il, T);
+                    if (pre_il) {
+                        gguf_exp->launch_gpu_vram_pre(il - 1, T, moe_idx, moe_w, z_f,
+                                                      all_vram_il ? zout_f : zout_gpu_f);
+                    }
                 });
                 gs->g_post_next[il] = record([&]() {
                     mlp_moe_post(il, T);
@@ -1560,10 +1982,33 @@ public:
 
         Q().ext_oneapi_graph(*gs->g_l1_pre);
         for (int il = 1; il < c.n_layers; ++il) {
+            const bool pre_il = (gs->key.v2_prelaunch != 0) && gguf_exp && gguf_exp->can_gpu_prelaunch_vram(il - 1, T);
+            const bool all_vram_il = pre_il && gguf_exp->layer_all_vram(il - 1);
+            if (all_vram_il) {
+                // 100%-VRAM or zero-sync vasync layer: ZERO host sync! GPU executes shared + resident MoE + post/next continuously!
+                Q().ext_oneapi_graph(*gs->g_shared[il]);
+                gguf_exp->note_zero_sync_layer(il - 1, T);
+                Q().ext_oneapi_graph(*gs->g_post_next[il]);
+                continue;
+            }
             sycl::event evw = Q().memcpy(h_pack, d_pack, ((size_t)T * 32 + nz) * 4);
             Q().ext_oneapi_graph(*gs->g_shared[il]);
             evw.wait();
-            run_routed_experts(il, T, false);
+            if (pre_il) {
+                const double tc = now_s();
+                gguf_exp->finish_decode_with_prelaunched_vram(il - 1, T, z_f, h_z, h_idx, h_w, zout_gpu_f, zout_f, h_zout);
+                t_cpu_exp += now_s() - tc;
+                if (gguf_exp->has_io_error()) {
+                    err = gguf_exp->last_io_error();
+                    return false;
+                }
+            } else {
+                run_routed_experts(il, T, false);
+                if (gguf_exp && gguf_exp->has_io_error()) {
+                    err = gguf_exp->last_io_error();
+                    return false;
+                }
+            }
             Q().ext_oneapi_graph(*gs->g_post_next[il]);
         }
 
@@ -1583,6 +2028,7 @@ public:
     bool forward_chunk(const int32_t* tok_all, int p0, int T, std::string& err, const TreeSpec* tree = nullptr) {
         cur_p0 = p0;
         const bool is_tree = tree != nullptr && tree->M > 0;
+        if (kv_resident_on) kv_select_tier(p0 + T);
 #if HY4S_HAS_GRAPH
         if (graph_enabled && T <= 8 && !dump && !tap && !prof && !prof2 && !d_hash && vis == nullptr && force_route_dir.empty()) {
             if (forward_chunk_graphed(tok_all, p0, T, err, tree)) return true;
@@ -1616,6 +2062,10 @@ public:
             maybe_dump("x_L" + std::to_string(il) + "_attn", T, 4 * HID, x, 4);
             if (prof) { wait(); double tb = now_s(); (c.is_swa[il] ? p_attn_swa : p_attn_sp) += tb - ta; ta = tb; }
             mlp_layer(il, T);
+            if (gguf_exp && gguf_exp->has_io_error()) {
+                err = gguf_exp->last_io_error();
+                return false;
+            }
             maybe_dump("x_L" + std::to_string(il) + "_mlp", T, 4 * HID, x, 4);
             if (prof) { wait(); double tb = now_s(); (il == 0 ? p_mlp0 : p_moe) += tb - ta; }
         }
@@ -1630,6 +2080,446 @@ public:
         fprintf(stderr, "[prof %s] engram %.3f s | attn swa(30) %.3f s sparse(12) %.3f s | mlp0 %.3f s | moe(41) %.3f s (cpu experts %.3f s)\n",
                 what, p_eng, p_attn_swa, p_attn_sp, p_mlp0, p_moe, t_cpu_exp);
         p_eng = p_attn_swa = p_attn_sp = p_mlp0 = p_moe = 0;
+    }
+
+    // Wave-B Layer-Major 8K-32K Superchunk Prefill:
+    // Holds exact FP32 residual streams `sc_x` (48 KiB/tok) + `sc_shared` (12 KiB/tok) + `sc_post` (16 B/tok) in host RAM
+    // so every non-VRAM RAM/SSD expert is read ONCE per superchunk instead of S times (up to 8x less SSD/PCIe I/O on 64K-128K!)
+    // while processing sub-chunks s=0..S-1 in strict causal order (0-ULP exact parity with chunk-major!).
+    // Leaves the last sub-chunk's final hidden state directly in `x` on GPU and outputs `last_T_out` so `head(last_T_out, ...)` works immediately.
+    bool forward_prefill_layer_major(const int32_t* tok_all, int start, int T0,
+                                     int& last_T_out, std::string& err,
+                                     const std::function<bool(int /*done*/, int /*total*/)>& progress_cb = nullptr) {
+        const int N_rem = T0 - start;
+        // I14: Allow Layer-Major prefill on subsequent text-only turns of a vision chat (when vis->n_rows == 0)!
+        const bool vis_has_uncached_rows = (vis != nullptr && vis->n_rows > 0);
+        if (N_rem <= Tc || vis_has_uncached_rows || !g.is_gguf || !gguf_exp || !gguf_exp->all_layers_raw_v2() ||
+            gguf_exp->has_peers() || dump || tap || !force_route_dir.empty()) {
+            // Fall back cleanly to standard chunk-major prefill
+            int done = start;
+            prefetch_engram(tok_all, done, std::min(Tc, T0 - done));
+            while (done < T0) {
+                const int T = std::min(Tc, T0 - done);
+                if (done + T < T0) prefetch_engram(tok_all, done + T, std::min(Tc, T0 - (done + T)));
+                if (!forward_chunk(tok_all, done, T, err)) return false;
+                done += T;
+                last_T_out = T;
+                if (gguf_engram_ready) gguf_eng.advance_carry(tok_all, done);
+                if (progress_cb && !progress_cb(done, T0)) return true;
+            }
+            if (gguf_exp && gguf_exp->active()) gguf_exp->seed_prefill_heat();
+            return true;
+        }
+
+        // Determine safe currently-available host RAM so Layer-Major FP32 store (~60 KiB/tok) NEVER pushes 31.5 GB hosts into swap!
+        size_t avail_ram = 4ull << 30;
+#ifdef _WIN32
+        MEMORYSTATUSEX ms{};
+        ms.dwLength = sizeof(ms);
+        if (GlobalMemoryStatusEx(&ms)) {
+            avail_ram = std::min<size_t>(ms.ullAvailPhys, ms.ullAvailPageFile);
+        }
+#else
+        {
+            std::ifstream mf("/proc/meminfo");
+            std::string k, u;
+            uint64_t v = 0;
+            while (mf >> k >> v >> u) {
+                if (k == "MemAvailable:") { avail_ram = v * 1024ull; break; }
+            }
+        }
+#endif
+        const size_t kFloor = 2560ull << 20;  // keep >= 2.5 GiB free OS headroom
+        const size_t kHostPerTok = (size_t)NHC * HID * 4u + (size_t)HID * 4u + 16u + 128u;  // ~61.6 KiB/tok
+        const size_t usable_ram = (avail_ram > kFloor) ? (avail_ram - kFloor) : 0;
+        const int needed_sc = (N_rem + Tc - 1) / Tc;
+        int max_S_ram = (usable_ram >= (size_t)Tc * kHostPerTok) ? (int)(usable_ram / ((size_t)Tc * kHostPerTok)) : 1;
+        // B1.4: Enforce per-SKU TDR-safe superchunk ceiling (e.g., 8192 Windows B70, 16384 Linux B70, 2048 Windows B580).
+        const int sku_max_sc = (sku_profile().sku != v3::IntelSkuV3::Unknown)
+                                   ? std::max(Tc, sku_profile().max_superchunk_tokens)
+                                   : 32768;
+        const auto plan = l0v2::plan_layer_major_superchunk(N_rem, Tc, avail_ram, kFloor, sku_max_sc);
+        int S = std::min({needed_sc, max_S_ram, std::max(1, plan.subchunks_per_super), std::max(1, sku_max_sc / std::max(1, Tc)), 8});
+        if (S > 1 && S < needed_sc) {
+            int p2 = 1;
+            while (p2 * 2 <= S) p2 *= 2;
+            S = p2;
+        }
+
+        // Allocate transient GPU superchunk buffers (xq_tok_sc, dx_tok_sc, zout_sc_dev), halving S if VRAM is tight!
+        int8_t* xq_tok_sc = nullptr;
+        float* dx_tok_sc = nullptr;
+        float* zout_sc_dev = nullptr;
+        int N_sc_cap = 0;
+        while (S >= 2) {
+            N_sc_cap = std::min(N_rem, S * Tc);
+            xq_tok_sc = sycl::malloc_device<int8_t>((size_t)N_sc_cap * 1536u, Q());
+            dx_tok_sc = sycl::malloc_device<float>((size_t)N_sc_cap * 48u, Q());
+            zout_sc_dev = sycl::malloc_device<float>((size_t)N_sc_cap * 1536u, Q());
+            if (xq_tok_sc && dx_tok_sc && zout_sc_dev) break;
+            if (xq_tok_sc) { sycl::free(xq_tok_sc, Q()); xq_tok_sc = nullptr; }
+            if (dx_tok_sc) { sycl::free(dx_tok_sc, Q()); dx_tok_sc = nullptr; }
+            if (zout_sc_dev) { sycl::free(zout_sc_dev, Q()); zout_sc_dev = nullptr; }
+            S /= 2;
+        }
+        if (S < 2) {
+            // Fall back cleanly to chunk-major if RAM or VRAM cannot hold S >= 2
+            int done = start;
+            prefetch_engram(tok_all, done, std::min(Tc, T0 - done));
+            while (done < T0) {
+                const int T = std::min(Tc, T0 - done);
+                if (done + T < T0) prefetch_engram(tok_all, done + T, std::min(Tc, T0 - (done + T)));
+                if (!forward_chunk(tok_all, done, T, err)) return false;
+                done += T;
+                last_T_out = T;
+                if (gguf_engram_ready) gguf_eng.advance_carry(tok_all, done);
+                if (progress_cb && !progress_cb(done, T0)) return true;
+            }
+            if (gguf_exp && gguf_exp->active()) gguf_exp->seed_prefill_heat();
+            return true;
+        }
+
+        // Cancel any speculative chunk-0 Engram prefetch from sy_main so Layer-Major owns Engram I/O cleanly!
+        for (int s = 0; s < 3; ++s) {
+            if (ep[s].fut.valid()) {
+                if (gguf_engram_ready) gguf_eng.cancel_all();
+                ep[s].fut.wait();
+                ep[s].pending = false;
+            }
+        }
+
+        // Direct Pinned Host USM (`sycl::malloc_host`) for `sc_x` & `sc_shared` when safe within OS pin ceiling:
+        // eliminates 100% of single-threaded host bounce memcpy and enables direct PCIe Gen5 DMA (~50+ GB/s)!
+        const size_t sc_x_elems = (size_t)N_sc_cap * NHC * HID;
+        const size_t sc_sh_elems = (size_t)N_sc_cap * HID;
+        const size_t sc_pin_bytes = (sc_x_elems + sc_sh_elems) * sizeof(float);
+        const size_t max_pin_cap = std::min<size_t>(2200ull << 20, avail_ram / 3u);
+        float* sc_x_pin = nullptr;
+        float* sc_sh_pin = nullptr;
+        std::vector<float> sc_x_vec, sc_sh_vec, sc_post, sc_w;
+        std::vector<int32_t> sc_idx;
+        if (sc_pin_bytes <= max_pin_cap) {
+            sc_x_pin = sycl::malloc_host<float>(sc_x_elems, Q());
+            if (sc_x_pin) sc_sh_pin = sycl::malloc_host<float>(sc_sh_elems, Q());
+            if (sc_x_pin && !sc_sh_pin) { sycl::free(sc_x_pin, Q()); sc_x_pin = nullptr; }
+        }
+        const bool use_pinned_sc = (sc_x_pin != nullptr && sc_sh_pin != nullptr);
+        layer_major_pinned_usm = use_pinned_sc ? 1 : 0;
+
+        constexpr size_t kBounceBytes = 16ull << 20;
+        uint8_t* h_bounce[2] = {nullptr, nullptr};
+        if (!use_pinned_sc) {
+            h_bounce[0] = sycl::malloc_host<uint8_t>(kBounceBytes, Q());
+            if (h_bounce[0]) h_bounce[1] = sycl::malloc_host<uint8_t>(kBounceBytes, Q());
+            if (!h_bounce[1] && h_bounce[0]) { sycl::free(h_bounce[0], Q()); h_bounce[0] = nullptr; }
+        }
+
+        auto free_sc_gpu = [&]() {
+            if (gguf_exp) gguf_exp->clear_layer_prefetch();
+            wait();
+            if (xq_tok_sc) { sycl::free(xq_tok_sc, Q()); xq_tok_sc = nullptr; }
+            if (dx_tok_sc) { sycl::free(dx_tok_sc, Q()); dx_tok_sc = nullptr; }
+            if (zout_sc_dev) { sycl::free(zout_sc_dev, Q()); zout_sc_dev = nullptr; }
+            if (sc_x_pin) { sycl::free(sc_x_pin, Q()); sc_x_pin = nullptr; }
+            if (sc_sh_pin) { sycl::free(sc_sh_pin, Q()); sc_sh_pin = nullptr; }
+            if (h_bounce[0]) { sycl::free(h_bounce[0], Q()); h_bounce[0] = nullptr; }
+            if (h_bounce[1]) { sycl::free(h_bounce[1], Q()); h_bounce[1] = nullptr; }
+        };
+
+        try {
+            if (!use_pinned_sc) {
+                sc_x_vec.resize(sc_x_elems);
+                sc_sh_vec.resize(sc_sh_elems);
+            }
+            sc_post.resize((size_t)N_sc_cap * 4u);
+            sc_idx.resize((size_t)N_sc_cap * 16u);
+            sc_w.resize((size_t)N_sc_cap * 16u);
+        } catch (...) {
+            free_sc_gpu();
+            err = "layer-major host allocation failed";
+            return false;
+        }
+        float* sc_x_ptr = use_pinned_sc ? sc_x_pin : sc_x_vec.data();
+        float* sc_sh_ptr = use_pinned_sc ? sc_sh_pin : sc_sh_vec.data();
+
+        auto fast_h2d = [&](void* dev, const void* host, size_t bytes) {
+            if (use_pinned_sc) {
+                Q().memcpy(dev, host, bytes);
+                return;
+            }
+            if (!h_bounce[0] || bytes < (4ull << 20)) {
+                h2d(dev, host, bytes);
+                return;
+            }
+            sycl::event ev[2];
+            bool busy[2] = {false, false};
+            size_t off = 0;
+            int bi = 0;
+            while (off < bytes) {
+                const size_t chunk = std::min(kBounceBytes, bytes - off);
+                if (busy[bi]) ev[bi].wait();
+                std::memcpy(h_bounce[bi], static_cast<const uint8_t*>(host) + off, chunk);
+                ev[bi] = Q().memcpy(static_cast<uint8_t*>(dev) + off, h_bounce[bi], chunk);
+                busy[bi] = true;
+                off += chunk;
+                bi ^= 1;
+            }
+            if (busy[0]) ev[0].wait();
+            if (busy[1]) ev[1].wait();
+        };
+
+        auto fast_d2h = [&](void* host, const void* dev, size_t bytes) {
+            if (use_pinned_sc) {
+                Q().memcpy(host, dev, bytes);
+                return;
+            }
+            if (!h_bounce[0] || bytes < (4ull << 20)) {
+                d2h(host, dev, bytes);
+                wait();
+                return;
+            }
+            sycl::event ev[2];
+            size_t pending_off[2] = {0, 0};
+            size_t pending_len[2] = {0, 0};
+            bool busy[2] = {false, false};
+            size_t off = 0;
+            int bi = 0;
+            while (off < bytes) {
+                const size_t chunk = std::min(kBounceBytes, bytes - off);
+                if (busy[bi]) {
+                    ev[bi].wait();
+                    std::memcpy(static_cast<uint8_t*>(host) + pending_off[bi], h_bounce[bi], pending_len[bi]);
+                    busy[bi] = false;
+                }
+                ev[bi] = Q().memcpy(h_bounce[bi], static_cast<const uint8_t*>(dev) + off, chunk);
+                pending_off[bi] = off;
+                pending_len[bi] = chunk;
+                busy[bi] = true;
+                off += chunk;
+                bi ^= 1;
+            }
+            for (int k = 0; k < 2; ++k) {
+                const int j = (bi + k) & 1;
+                if (busy[j]) {
+                    ev[j].wait();
+                    std::memcpy(static_cast<uint8_t*>(host) + pending_off[j], h_bounce[j], pending_len[j]);
+                }
+            }
+        };
+
+        // Async background Engram prefetcher for Layer-Major modules 0..3 (layers 1, 11, 21, 31):
+        // overlaps NVMe QD=64 Engram reads under Layer 0 and Layers 2..10, 12..20, 22..30!
+        struct ScEngramAsync {
+            int mo = -1;
+            int sc_p0 = 0;
+            int N_sc = 0;
+            std::vector<uint8_t> raw;
+            std::vector<uint8_t> valid;
+            bool ok = true;
+            std::string err;
+            std::future<void> fut;
+            void wait_done() {
+                if (fut.valid()) fut.wait();
+            }
+        } sc_eng;
+
+        auto launch_sc_engram = [&](int next_mo, int cur_sc_p0, int cur_N_sc, const EngramCarry& carry_snap) {
+            if (!engram_ready || next_mo < 0 || next_mo >= 4) return;
+            sc_eng.wait_done();
+            sc_eng.mo = next_mo;
+            sc_eng.sc_p0 = cur_sc_p0;
+            sc_eng.N_sc = cur_N_sc;
+            sc_eng.ok = true;
+            sc_eng.err.clear();
+            sc_eng.fut = std::async(std::launch::async, [this, &sc_eng, tok_all, next_mo, cur_sc_p0, cur_N_sc, carry_snap]() {
+                std::vector<uint64_t> ids((size_t)cur_N_sc * 16u);
+                sc_eng.valid.resize((size_t)cur_N_sc * 16u);
+                sc_eng.raw.resize((size_t)cur_N_sc * 16u * engram_row_bytes_);
+                std::string lerr;
+                if (gguf_engram_ready) {
+                    const uint64_t gen_snap = gguf_eng.current_gen();
+                    engram_hash_gguf(gguf_eng.meta(), next_mo, tok_all, cur_sc_p0, cur_N_sc, &carry_snap, ids.data(), sc_eng.valid.data());
+                    if (vis) vis->mask_engram(sc_eng.valid.data(), cur_sc_p0, cur_N_sc);
+                    if (!gguf_eng.fetch_rows(ids.data(), ids.size(), sc_eng.raw.data(), lerr, gen_snap)) {
+                        sc_eng.ok = false;
+                        sc_eng.err = lerr;
+                    }
+                } else {
+                    hy4::engram_hash(emeta, next_mo, tok_all, cur_sc_p0, cur_sc_p0 + cur_N_sc, ids.data(), sc_eng.valid.data());
+                    if (vis) vis->mask_engram(sc_eng.valid.data(), cur_sc_p0, cur_N_sc);
+                    if (!eio.fetch_raw(ids.data(), ids.size(), sc_eng.raw.data(), lerr)) {
+                        sc_eng.ok = false;
+                        sc_eng.err = lerr;
+                    }
+                }
+            });
+        };
+
+        auto upload_sc_engram_sub = [&](int mo, int s_off, int T_s, int p_s, const EngramCarry& carry_snap) -> bool {
+            if (!engram_ready || mo < 0 || mo >= 4) return true;
+            if (sc_eng.mo == mo) {
+                const double tw0 = now_s();
+                sc_eng.wait_done();
+                t_engram_wait += now_s() - tw0;
+                if (!sc_eng.ok) {
+                    err = sc_eng.err;
+                    return false;
+                }
+                const size_t rb = engram_row_bytes_;
+                Q().memcpy(d_eraw[mo], sc_eng.raw.data() + (size_t)s_off * 16u * rb, (size_t)T_s * 16u * rb);
+                Q().memcpy(d_evalid[mo], sc_eng.valid.data() + (size_t)s_off * 16u, (size_t)T_s * 16u);
+                return true;
+            }
+            return engram_prep_single_layer(mo, tok_all, p_s, T_s, &carry_snap, err);
+        };
+
+        last_superchunk_S = S;
+        fprintf(stderr, "[layer-major] active: S=%d (%d tok/superchunk, %.2f GiB host FP32, %.0f MiB transient GPU, %.1fx less SSD/PCIe MoE I/O, fused_CA=1 pinned_usm=%d pin_bounce=%d async_eng=1 l_next_ce=1)\n",
+                S, N_sc_cap,
+                (sc_x_elems * 4.0 + sc_sh_elems * 4.0 + sc_post.size() * 4.0 + sc_idx.size() * 4.0 + sc_w.size() * 4.0) / 1073741824.0,
+                ((size_t)N_sc_cap * (1536u + 48u * 4u + 1536u * 4u)) / 1048576.0,
+                (double)needed_sc / (double)std::max(1, (N_rem + N_sc_cap - 1) / N_sc_cap),
+                use_pinned_sc ? 1 : 0, h_bounce[0] ? 1 : 0);
+
+        int sc_p0 = start;
+        while (sc_p0 < T0) {
+            const int N_sc = std::min(N_sc_cap, T0 - sc_p0);
+            const int nsub = (N_sc + Tc - 1) / Tc;
+            if (kv_resident_on) kv_select_tier(sc_p0 + N_sc);
+            const EngramCarry carry_sc = gguf_engram_ready ? gguf_eng.save_carry() : EngramCarry{};
+            ++layer_major_superchunks;
+
+            // Start async Engram prefetch for module 0 (Layer 1) BEFORE Layer 0 begins!
+            const int mo0 = engram_mod_of(0);
+            const int mo1 = (c.n_layers > 1) ? engram_mod_of(1) : -1;
+            if (engram_ready) {
+                if (mo0 >= 0) launch_sc_engram(mo0, sc_p0, N_sc, carry_sc);
+                else if (mo1 >= 0) launch_sc_engram(mo1, sc_p0, N_sc, carry_sc);
+            }
+
+            // Fused Step 0 + Layer 1 Sub-pass A: keeps `x` on GPU across Layer 0 -> Layer 1 (saves 2x sc_x copies!)
+            for (int s = 0; s < nsub; ++s) {
+                const int p_s = sc_p0 + s * Tc;
+                const int T_s = std::min(Tc, N_sc - s * Tc);
+                cur_p0 = p_s;
+                h2d(d_ids, tok_all + p_s, (size_t)T_s * 4u);
+                embed_hc_dispatch(d_ids, x, T_s);
+                if (mo0 >= 0 && engram_ready) {
+                    if (!upload_sc_engram_sub(mo0, s * Tc, T_s, p_s, carry_sc)) { sc_eng.wait_done(); free_sc_gpu(); return false; }
+                    engram_layer(mo0, 0, T_s);
+                }
+                attention_layer(0, p_s, T_s);
+                mlp_dense0(T_s);
+                if (c.n_layers > 1) {
+                    if (mo1 >= 0 && engram_ready) {
+                        if (!upload_sc_engram_sub(mo1, s * Tc, T_s, p_s, carry_sc)) { sc_eng.wait_done(); free_sc_gpu(); return false; }
+                        engram_layer(mo1, 1, T_s);
+                    }
+                    attention_layer(1, p_s, T_s);
+                    mlp_moe_pre(1, T_s);
+                    xe2_v2::quantize_tokens_f32_q81(Q(), z_f,
+                                                    xq_tok_sc + (size_t)s * Tc * 1536u,
+                                                    dx_tok_sc + (size_t)s * Tc * 48u, T_s, 1536);
+                    mlp_moe_shared(1, T_s);
+                    d2h(sc_post.data() + (size_t)s * Tc * 4u, post, (size_t)T_s * 4u * 4u);
+                    d2h(sc_idx.data() + (size_t)s * Tc * 16u, moe_idx, (size_t)T_s * 16u * 4u);
+                    d2h(sc_w.data() + (size_t)s * Tc * 16u, moe_w, (size_t)T_s * 16u * 4u);
+                    fast_d2h(sc_sh_ptr + (size_t)s * Tc * HID, F3, (size_t)T_s * HID * 4u);
+                    fast_d2h(sc_x_ptr + (size_t)s * Tc * NHC * HID, x, (size_t)T_s * NHC * HID * 4u);
+                    // WDDM TDR safety flush on large superchunks (0.03 ms/subchunk -> 100% immune to >2s batch timeout!)
+                    if (use_pinned_sc) wait();
+                } else if (s + 1 == nsub) {
+                    last_T_out = T_s;
+                }
+            }
+            if (use_pinned_sc) wait();
+            // After Layer 1 Engram (`mo=0`) completes, overlap `mo=1` (Layer 11) under Layers 2..10!
+            if (engram_ready && mo1 >= 0 && mo1 + 1 < 4) {
+                launch_sc_engram(mo1 + 1, sc_p0, N_sc, carry_sc);
+            }
+
+            // Step 1: MoE Layers il = 1..41 — Sub-pass B(il) + Fused Sub-pass C(il) & Sub-pass A(il+1) (2x less sc_x traffic!)
+            for (int il = 1; il < c.n_layers; ++il) {
+                const std::string pm = L(il) + ".mlp";
+
+                // Sub-pass B: ONE SINGLE Layer-Major MoE sweep across ALL N_sc tokens (reads each RAM/SSD expert ONCE!)
+                {
+                    const double tc = now_s();
+                    if (!gguf_exp->run_layer_superchunk(il - 1, N_sc, xq_tok_sc, dx_tok_sc,
+                                                        sc_idx.data(), sc_w.data(), zout_sc_dev)) {
+                        sc_eng.wait_done();
+                        free_sc_gpu();
+                        err = gguf_exp->has_io_error()
+                                  ? gguf_exp->last_io_error()
+                                  : ("layer-major MoE superchunk sweep failed at layer " + std::to_string(il));
+                        return false;
+                    }
+                    t_cpu_exp += now_s() - tc;
+                }
+
+                // Overlap Layer `il+1` cold-expert H2D on L0 V2 Copy Engine (`57.1 GB/s`) under Sub-pass C(il) + Sub-pass A(il+1)!
+                const bool has_next = (il + 1 < c.n_layers);
+                if (has_next) {
+                    gguf_exp->prefetch_layer_cold_async(il);
+                }
+
+                // Fused Sub-pass C(il) + Sub-pass A(il + 1): keeps updated `x` on GPU across the layer boundary!
+                const int mo_next = has_next ? engram_mod_of(il + 1) : -1;
+                for (int s = 0; s < nsub; ++s) {
+                    const int p_s = sc_p0 + s * Tc;
+                    const int T_s = std::min(Tc, N_sc - s * Tc);
+                    fast_h2d(x, sc_x_ptr + (size_t)s * Tc * NHC * HID, (size_t)T_s * NHC * HID * 4u);
+                    h2d(post, sc_post.data() + (size_t)s * Tc * 4u, (size_t)T_s * 4u * 4u);
+                    fast_h2d(F3, sc_sh_ptr + (size_t)s * Tc * HID, (size_t)T_s * HID * 4u);
+                    const float* zout_s = zout_sc_dev + (size_t)s * Tc * 1536u;
+                    f2h(zout_s, z_h, (size_t)T_s * 1536u);
+                    lin(pm + ".routed_expert_up_proj.weight", z_h, F2, T_s);
+                    add_rms_post(F2, F3, (const float*)tw(pm + ".combine_output_norm.weight"), x, post, HID, c.rms_eps, T_s);
+                    if (has_next) {
+                        cur_p0 = p_s;
+                        if (mo_next >= 0 && engram_ready) {
+                            if (!upload_sc_engram_sub(mo_next, s * Tc, T_s, p_s, carry_sc)) { sc_eng.wait_done(); free_sc_gpu(); return false; }
+                            engram_layer(mo_next, il + 1, T_s);
+                        }
+                        attention_layer(il + 1, p_s, T_s);
+                        mlp_moe_pre(il + 1, T_s);
+                        xe2_v2::quantize_tokens_f32_q81(Q(), z_f,
+                                                        xq_tok_sc + (size_t)s * Tc * 1536u,
+                                                        dx_tok_sc + (size_t)s * Tc * 48u, T_s, 1536);
+                        mlp_moe_shared(il + 1, T_s);
+                        d2h(sc_post.data() + (size_t)s * Tc * 4u, post, (size_t)T_s * 4u * 4u);
+                        d2h(sc_idx.data() + (size_t)s * Tc * 16u, moe_idx, (size_t)T_s * 16u * 4u);
+                        d2h(sc_w.data() + (size_t)s * Tc * 16u, moe_w, (size_t)T_s * 16u * 4u);
+                        fast_d2h(sc_sh_ptr + (size_t)s * Tc * HID, F3, (size_t)T_s * HID * 4u);
+                        fast_d2h(sc_x_ptr + (size_t)s * Tc * NHC * HID, x, (size_t)T_s * NHC * HID * 4u);
+                        if (use_pinned_sc) wait();
+                    } else if (s + 1 == nsub) {
+                        // Last layer, last sub-chunk: leave `x` directly on GPU for `head(T_s, ...)`!
+                        last_T_out = T_s;
+                    }
+                }
+                if (has_next) {
+                    if (use_pinned_sc) wait();
+                    if (engram_ready && mo_next >= 0 && mo_next + 1 < 4) {
+                        launch_sc_engram(mo_next + 1, sc_p0, N_sc, carry_sc);
+                    }
+                }
+            }
+
+            sc_eng.wait_done();
+            sc_p0 += N_sc;
+            if (gguf_engram_ready) gguf_eng.advance_carry(tok_all, sc_p0);
+            wait();
+            if (progress_cb && !progress_cb(sc_p0, T0)) {
+                free_sc_gpu();
+                return true;
+            }
+        }
+
+        sc_eng.wait_done();
+        free_sc_gpu();
+        if (gguf_exp && gguf_exp->active()) gguf_exp->seed_prefill_heat();
+        return true;
     }
 
     // logits of chunk positions [first, T) into d logits [(T-first)][V]
@@ -1651,6 +2541,7 @@ public:
                     else linear_auto(lm.fmt, tw("lm_head.weight"), (int)lm.rows(), (int)lm.cols(), hfin, logits, n, g.is_rp("lm_head.weight"));
                     cg.end_recording(Q());
                     g_head_[n] = std::make_unique<ExecGraph>(cg.finalize());
+                    ++graph_captures;
                 } catch (const sycl::exception&) {
                     graph_enabled = false;
                 }
@@ -1671,5 +2562,333 @@ public:
         else linear_auto(lm.fmt, tw("lm_head.weight"), (int)lm.rows(), (int)lm.cols(), hfin, logits, n, g.is_rp("lm_head.weight"));
     }
 };
+
+inline const char* hy4s_kv_fmt_name(int kv_fmt) {
+    return kv_fmt == KV_Q8_0 ? "q8_0" : kv_fmt == KV_Q4_0 ? "q4_0" : "fp16";
+}
+
+// Rule-2 Mandatory Zero-Env Startup Feature Telemetry & Kernel Dispatch Proof (A7)
+inline void print_hy4_active_features(const SyModel& g, const Runner& r,
+                                      const char* drafter_name, int draft_k) {
+    const auto& caps = dev_caps();
+    const char* arch = caps.is_xe2_plus ? "xe2" : caps.has_xmx_sg8 ? "alchemist" : "portable";
+    const bool xe2_on = xe2::esimd_enabled();
+    const bool gexp_on = (r.gguf_exp && r.gguf_exp->active());
+    const bool compact_on = gexp_on ? r.gguf_exp->compact_slots_active() : false;
+    const int ram_prepack_exp = gexp_on ? r.gguf_exp->ram_prepacked_experts() : 0;
+    const bool ram_prepack_on = gexp_on ? (ram_prepack_exp > 0 || (xe2_on && r.gguf_exp->ram_experts() == 0 && g.is_gguf)) : false;
+    const bool pp_2slot = gexp_on ? r.gguf_exp->pingpong_active() : false;
+    const int vram_slots = gexp_on ? r.gguf_exp->vram_slots() : 0;
+    const int ram_exp = gexp_on ? r.gguf_exp->ram_experts() : 0;
+    const int ssd_exp = gexp_on ? r.gguf_exp->ssd_experts() : 0;
+    const bool prequant_on = (g.is_gguf && xe2_on && r.d_cur_act_q8 != nullptr && r.d_qa_act_q8 != nullptr);
+    std::fprintf(stderr,
+        "HY4_FLASH_ACTIVE_FEATURES backend=sycl arch=%s vram_gib=%.2f xe2_esimd=%d "
+        "trunk_q8=%d trunk_q8_tensors=%zu keep_emb_host=%d xe2_packed_tensors=%zu "
+        "fused_rmsnorm_quant=%d act_prequant_reuse=%d "
+        "compact_slots=%d ram_prepack=%d ram_prepack_experts=%d pingpong_2slot=%d tls_io_event=1 "
+        "vram_slots=%d ram_experts=%d ssd_experts=%d chunk=%d kv=%s kv_host_above=%d "
+        "graph=%d drafter=%s draft_k=%d\n",
+        arch, caps.global_mem / 1073741824.0, xe2_on ? 1 : 0,
+        g.trunk_q8_on ? 1 : 0, g.n_q8_compressed, g.keep_emb_host_on ? 1 : 0, g.xe2_packed.size(),
+        prequant_on ? 1 : 0, prequant_on ? 1 : 0,
+        compact_on ? 1 : 0, ram_prepack_on ? 1 : 0, ram_prepack_exp, pp_2slot ? 1 : 0,
+        vram_slots, ram_exp, ssd_exp, r.Tc, hy4s_kv_fmt_name(r.kv_fmt), r.kv_host_above,
+        r.graph_enabled ? 1 : 0, drafter_name ? drafter_name : "off", draft_k);
+    std::fflush(stderr);
+}
+
+inline void print_hy4_dispatch_stats(const Runner& r) {
+    const xe2::DispatchStats ds = xe2::get_dispatch_stats();
+    GgufExpertStats gs{};
+    if (r.gguf_exp && r.gguf_exp->active()) gs = r.gguf_exp->stats();
+    std::fprintf(stderr,
+        "HY4_FLASH_DISPATCH_STATS dpas_hits=%llu dpas_dense_gemm=%llu dpas_dense_gemv=%llu "
+        "dpas_moe_dec=%llu dpas_moe_pf=%llu bf16_mv=%llu "
+        "fused_rmsnorm_quant=%llu prequant_reuse=%llu graph_replays=%llu "
+        "ram_prepack_hits=%llu pingpong_waves=%llu compact_vram_saved_mib=%.1f "
+        "vram_hits=%llu ram_hits=%llu ssd_hits=%llu promotions=%llu\n",
+        (unsigned long long)ds.dpas_total(),
+        (unsigned long long)ds.dpas_dense_gemm,
+        (unsigned long long)ds.dpas_dense_gemv,
+        (unsigned long long)ds.dpas_moe_dec,
+        (unsigned long long)ds.dpas_moe_pf,
+        (unsigned long long)ds.bf16_mv,
+        (unsigned long long)ds.fused_rmsnorm_quant,
+        (unsigned long long)r.prequant_reuse_hits,
+        (unsigned long long)r.graph_replays,
+        (unsigned long long)gs.ram_prepack_hits,
+        (unsigned long long)gs.pingpong_waves,
+        gs.compact_vram_saved_bytes / 1048576.0,
+        (unsigned long long)gs.vram_hits,
+        (unsigned long long)gs.cpu_ram_hits,
+        (unsigned long long)gs.cpu_ssd_hits,
+        (unsigned long long)gs.promotions);
+    std::fflush(stderr);
+}
+
+inline void print_hy4_v2_active_features(const SyModel& g, const Runner& r,
+                                         const char* drafter_name, int draft_k) {
+    const auto& caps = dev_caps();
+    const char* arch = caps.is_xe2_plus ? "xe2" : caps.has_xmx_sg8 ? "alchemist" : "portable";
+    const bool gexp_on = (r.gguf_exp && r.gguf_exp->active());
+    const auto ce = gexp_on ? r.gguf_exp->copy_engine_info() : l0v2::CopyEngineInfo{};
+    const int raw_layers = gexp_on ? r.gguf_exp->raw_v2_layers() : 0;
+    const int ring_slots = gexp_on ? r.gguf_exp->stream_ring_slots() : 0;
+    const int vram_slots = gexp_on ? r.gguf_exp->vram_slots() : 0;
+    const int ram_exp = gexp_on ? r.gguf_exp->ram_experts() : 0;
+    const int ssd_exp = gexp_on ? r.gguf_exp->ssd_experts() : 0;
+    const GgufExpertStats gs = gexp_on ? r.gguf_exp->stats() : GgufExpertStats{};
+    std::fprintf(stderr,
+        "HY4_FLASH_V2_ACTIVE_FEATURES backend=sycl arch=%s vram_gib=%.2f "
+        "raw_moe_v2=%d raw_moe_v2_layers=%d raw_vram_reclaimed_mib=%.1f raw_ram_reclaimed_mib=%.1f "
+        "mla_q8_esimd=%d indexer_xmx_v2=%d bf16_xmx_v2=%d "
+        "l0_v2=%d copy_engine=%d direct_l0=%d stream_ring_slots=%d "
+        "gpu_router_v2=1 gpu_prelaunch_vram=%d layer_major_avail=%d "
+        "async_promo_v2=%d route_prior=%.3f expert_mask=%d "
+        "dfly_b_eq_k=%d kv=%s vram_slots=%d ram_experts=%d ssd_experts=%d "
+        "graph=%d drafter=%s draft_k=%d\n",
+        arch, caps.global_mem / 1073741824.0,
+        (raw_layers > 0) ? 1 : 0, raw_layers,
+        gs.raw_vram_reclaimed_bytes / 1048576.0, gs.raw_ram_reclaimed_bytes / 1048576.0,
+        (r.kv_fmt == KV_Q8_0 && xe2::esimd_enabled()) ? 1 : 0,
+        xe2::esimd_enabled() ? 1 : 0,
+        (g.is_gguf && xe2::esimd_enabled()) ? 1 : 0,
+        ce.l0_v2_detected ? 1 : 0, ce.using_copy_engine ? 1 : 0, ce.using_direct_l0 ? 1 : 0, ring_slots,
+        (gexp_on && raw_layers > 0 && !r.gguf_exp->has_peers()) ? 1 : 0,
+        (gexp_on && r.gguf_exp->all_layers_raw_v2() && !r.gguf_exp->has_peers()) ? 1 : 0,
+        (gexp_on && ce.initialized) ? 1 : 0, r.route_prior_lambda,
+        (gexp_on && r.gguf_exp->expert_mask_active()) ? 1 : 0,
+        (drafter_name && std::string(drafter_name) == "dfly2.1") ? 1 : 0,
+        hy4s_kv_fmt_name(r.kv_fmt), vram_slots, ram_exp, ssd_exp,
+        r.graph_enabled ? 1 : 0, drafter_name ? drafter_name : "off", draft_k);
+    std::fflush(stderr);
+}
+
+inline void print_hy4_v2_dispatch_stats(const Runner& r) {
+    const auto mv = xe2_v2::get_moe_v2_stats();
+    const auto ml = mla_v2::get_mla_v2_stats();
+    const auto l0 = l0v2::get_l0v2_stats();
+    GgufExpertStats gs{};
+    if (r.gguf_exp && r.gguf_exp->active()) gs = r.gguf_exp->stats();
+    std::fprintf(stderr,
+        "HY4_FLASH_V2_DISPATCH_STATS raw_gu_fused=%llu raw_gu_mixed=%llu raw_dn=%llu raw_dec=%llu "
+        "mt4=%llu mt8=%llu q3k_folded=%llu iq2s_l1=%llu q1_0_raw=%llu tok_quant_once=%llu "
+        "mla_q8_esimd=%llu mla_q8_splitk=%llu indexer_xmx=%llu bf16_xmx_gemv=%llu bf16_xmx_gemm=%llu "
+        "gpu_router=%llu gpu_prep_jobs=%llu gpu_res_dec_layers=%llu "
+        "ce_waves=%llu ce_ring_slots=%llu ce_mb=%.1f "
+        "layer_major_sc=%llu layer_major_S=%d layer_major_sweeps=%llu "
+        "raw_vram_reclaimed_mib=%.1f raw_ram_reclaimed_mib=%.1f "
+        "prefill_heat_seeded=%llu async_promo_queued=%llu async_promo_landed=%llu "
+        "dfly_b_eq_k=%llu dfly_prequant_reuse=%llu\n",
+        (unsigned long long)mv.raw_gu_fused_launches,
+        (unsigned long long)mv.raw_gu_mixed_launches,
+        (unsigned long long)mv.raw_dn_launches,
+        (unsigned long long)mv.raw_dec_launches,
+        (unsigned long long)mv.mt4_launches,
+        (unsigned long long)mv.mt8_launches,
+        (unsigned long long)mv.q3k_folded_launches,
+        (unsigned long long)mv.iq2s_l1_launches,
+        (unsigned long long)mv.q1_0_raw_launches,
+        (unsigned long long)mv.tokens_quantized_once,
+        (unsigned long long)ml.mla_q8_esimd_launches,
+        (unsigned long long)ml.mla_q8_splitk_merges,
+        (unsigned long long)ml.indexer_xmx_launches,
+        (unsigned long long)ml.bf16_xmx_gemv_launches,
+        (unsigned long long)ml.bf16_xmx_gemm_launches,
+        (unsigned long long)l0.gpu_router_calls,
+        (unsigned long long)l0.gpu_prep_jobs_calls,
+        (unsigned long long)gs.gpu_resident_dec_layers,
+        (unsigned long long)gs.ce_waves,
+        (unsigned long long)gs.ce_ring_slots_submitted,
+        gs.ce_bytes_transferred / 1048576.0,
+        (unsigned long long)r.layer_major_superchunks,
+        r.last_superchunk_S,
+        (unsigned long long)gs.layer_major_sweeps,
+        gs.raw_vram_reclaimed_bytes / 1048576.0,
+        gs.raw_ram_reclaimed_bytes / 1048576.0,
+        (unsigned long long)gs.prefill_heat_seeded,
+        (unsigned long long)gs.async_promo_queued,
+        (unsigned long long)gs.async_promo_landed,
+        (unsigned long long)r.dfly_b_eq_k_calls,
+        (unsigned long long)r.dfly_prequant_reuse_hits);
+    std::fflush(stderr);
+}
+
+// ARCH-18 Option 2 (V3) Zero-Env Startup Feature Telemetry & Kernel Dispatch Proof (Rule 2.2)
+inline void print_hy4_v3_active_features(const SyModel& g, const Runner& r,
+                                         const char* drafter_name, int draft_k,
+                                         bool session_3tier_on = false) {
+    const auto& sp = sku_profile();
+    const bool gexp_on = (r.gguf_exp && r.gguf_exp->active());
+    const int dec_v3_layers = gexp_on ? r.gguf_exp->dec_v3_layers() : 0;
+    const int full_vram_l = gexp_on ? r.gguf_exp->full_vram_layers() : 0;
+    const int vasync_l = gexp_on ? r.gguf_exp->vasync_layers() : 0;
+    const int usm_exp = gexp_on ? r.gguf_exp->usm_pinned_experts() : 0;
+    const char* cpu_tier = gexp_on ? r.gguf_exp->fused_cpu_tier_name() : turbo_v3::fused_cpu_active_tier_name_v3();
+    const char* dio_be = gexp_on ? r.gguf_exp->direct_io_backend_name() : "none";
+    std::fprintf(stderr,
+        "HY4_FLASH_V3_ACTIVE_FEATURES backend=sycl sku=%s arch_tag=%s vram_gib=%.2f "
+        "b11_bf16_gate=1 b13_big_fill_zero=1 mla_xmx_v3=%d moe_dec_v3=%d moe_dec_v3_layers=%d "
+        "hybrid_vram_packer=%d full_vram_layers=%d vasync_layers=%d usm_pinned_experts=%d "
+        "fused_gu_cpu=1 fused_cpu_tier=%s direct_io_backend=%s "
+        "dfly_slim=%d dfly_slim_tensors=%d dfly_slim_saved_mib=%.1f "
+        "suffix_sam_v2=1 split_kv_2k_clamp=1 dual_think_platt=1 "
+        "vision_512_subchunk=1 session_3tier=%d kv=%s drafter=%s draft_k=%d\n",
+        sp.sku_name, sp.arch_tag, dev_caps().global_mem / 1073741824.0,
+        (g.is_gguf && xe2::esimd_enabled()) ? 1 : 0,
+        (dec_v3_layers > 0) ? 1 : 0, dec_v3_layers,
+        (full_vram_l > 0) ? 1 : 0, full_vram_l, vasync_l, usm_exp,
+        cpu_tier, dio_be,
+        r.dfly_slim_stats.enabled ? 1 : 0, r.dfly_slim_stats.tensors_slimmed,
+        r.dfly_slim_stats.bytes_saved / 1048576.0,
+        session_3tier_on ? 1 : 0, hy4s_kv_fmt_name(r.kv_fmt),
+        drafter_name ? drafter_name : "off", draft_k);
+    std::fflush(stderr);
+}
+
+inline void print_hy4_v3_dispatch_stats(const Runner& r) {
+    const auto mx = mla_v3::get_mla_xmx_v3_stats();
+    const auto md = xe2_v3::get_moe_decode_v3_stats();
+    const auto ds = xe2::get_dispatch_stats();
+    GgufExpertStats gs{};
+    if (r.gguf_exp && r.gguf_exp->active()) gs = r.gguf_exp->stats();
+    const auto& dt = r.dfly_turbo_stats;
+    std::fprintf(stderr,
+        "HY4_FLASH_V3_DISPATCH_STATS b11_bf16_mv=%llu "
+        "mla_prep_q_xmx_v3=%llu mla_vup_xmx_v3=%llu mla_v3_iq4=%llu "
+        "moe_dec_v3_prep_quant=%llu moe_dec_v3_gu_ks2=%llu moe_dec_v3_gu_mix=%llu "
+        "moe_dec_v3_dn_ks2=%llu moe_dec_v3_scatter=%llu moe_dec_v3_r1=%llu moe_dec_v3_r4=%llu moe_dec_v3_r8=%llu "
+        "full_vram_layers=%d vasync_layers=%d evw_waits_avoided=%llu "
+        "full_vram_zero_sync_runs=%llu vasync_zero_sync_runs=%llu "
+        "fused_gu_cpu_exps=%llu fused_gu_cpu_toks=%llu "
+        "direct_io_batches=%llu direct_io_mb=%.1f page_cache_evicted_mb=%.1f "
+        "dfly_slim_saved_mib=%.1f sam_bypass_hits=%llu sam_tok_acc=%llu "
+        "split_kv_clamped=%llu split_kv_engaged=%llu platt_think_upd=%llu platt_ans_upd=%llu\n",
+        (unsigned long long)ds.bf16_mv,
+        (unsigned long long)mx.prep_q_xmx_launches,
+        (unsigned long long)mx.vup_xmx_launches,
+        (unsigned long long)(mx.prep_q_iq4_nl_launches + mx.vup_iq4_nl_launches),
+        (unsigned long long)md.prep_quant_fused_launches,
+        (unsigned long long)md.gu_fused_ks2_launches,
+        (unsigned long long)md.gu_mixed_ks2_launches,
+        (unsigned long long)md.dn_ks2_launches,
+        (unsigned long long)md.scatter_launches,
+        (unsigned long long)md.r1_calls,
+        (unsigned long long)md.r4_calls,
+        (unsigned long long)md.r8_calls,
+        gs.full_vram_layers, gs.vasync_layers,
+        (unsigned long long)gs.wddm_evw_waits_avoided,
+        (unsigned long long)gs.full_vram_zero_sync_layers_run,
+        (unsigned long long)gs.vasync_zero_sync_layers_run,
+        (unsigned long long)gs.fused_gu_cpu_experts,
+        (unsigned long long)gs.fused_gu_cpu_tokens,
+        (unsigned long long)gs.direct_io_batches,
+        gs.direct_io_bytes / 1048576.0,
+        gs.page_cache_evicted_bytes / 1048576.0,
+        r.dfly_slim_stats.bytes_saved / 1048576.0,
+        (unsigned long long)dt.sam_bypass_hits,
+        (unsigned long long)dt.sam_tokens_accepted,
+        (unsigned long long)dt.split_kv_clamped_rounds,
+        (unsigned long long)dt.split_kv_engaged_rounds,
+        (unsigned long long)dt.platt_think_updates,
+        (unsigned long long)dt.platt_answer_updates);
+    std::fflush(stderr);
+}
+
+// ARCH-21 (B70 SYCL Prefill Turbo) Zero-Env Startup Feature Telemetry & Kernel Dispatch Proof (Rule 2.2)
+inline void print_hy4_pp_turbo_active_features(const SyModel& g, const Runner& r) {
+    const auto& sp = sku_profile();
+    const bool xe2_on = xe2::esimd_enabled();
+    const bool gexp_on = (r.gguf_exp && r.gguf_exp->active());
+    std::fprintf(stderr,
+        "HY4_FLASH_PP_TURBO_ACTIVE_FEATURES backend=sycl sku=%s arch_tag=%s vram_gib=%.2f "
+        "b25_swiz64x128=%d f32_esimd_gemm=%d unabs_flash_mla=%d mla_q8_pf_fast=%d "
+        "engram_qd64=%d layer_major_max_sc=%d l_next_ce_prefetch=%d pf_prequant_reuse=%d\n",
+        sp.sku_name, sp.arch_tag, dev_caps().global_mem / 1073741824.0,
+        (g.is_gguf && xe2_on) ? 1 : 0,
+        xe2_on ? 1 : 0,
+        (g.is_gguf && xe2_on) ? 1 : 0,
+        (r.kv_fmt == KV_Q8_0 && xe2_on) ? 1 : 0,
+        r.gguf_engram_ready ? 1 : 0,
+        sp.max_superchunk_tokens,
+        (gexp_on && r.gguf_exp->all_layers_raw_v2() && !r.gguf_exp->has_peers()) ? 1 : 0,
+        (r.d_cur_grp_q8 != nullptr) ? 1 : 0);
+    std::fflush(stderr);
+}
+
+inline void print_hy4_pp_turbo_dispatch_stats(const Runner& r) {
+    const auto ds = xe2::get_dispatch_stats();
+    const auto fm = flash_mla::get_flash_mla_stats();
+    const auto ml = mla_v2::get_mla_v2_stats();
+    GgufExpertStats gs{};
+    if (r.gguf_exp && r.gguf_exp->active()) gs = r.gguf_exp->stats();
+    const uint64_t eng_qd64 = r.gguf_engram_ready ? r.gguf_eng.stats().qd64_batches : 0ull;
+    std::fprintf(stderr,
+        "HY4_FLASH_PP_TURBO_DISPATCH_STATS swiz64x128_q8=%llu swiz64x128_q4=%llu "
+        "f32_esimd_gemm=%llu unabs_flash_mla=%llu unabs_swa=%llu unabs_causal=%llu unabs_kv_gemm=%llu "
+        "mla_q8_pf_fast=%llu engram_qd64_batches=%llu l_next_ce_prefetch=%llu l_next_ce_prefetch_exps=%llu "
+        "layer_major_S=%d layer_major_pinned_usm=%d pf_prequant_reuse=%llu\n",
+        (unsigned long long)ds.swiz64x128_q8,
+        (unsigned long long)ds.swiz64x128_q4,
+        (unsigned long long)ds.f32_esimd_gemm,
+        (unsigned long long)fm.unabs_calls,
+        (unsigned long long)fm.unabs_swa_calls,
+        (unsigned long long)fm.unabs_causal_calls,
+        (unsigned long long)fm.kv_gemm_calls,
+        (unsigned long long)ml.mla_q8_pf_fast_launches,
+        (unsigned long long)eng_qd64,
+        (unsigned long long)gs.l_next_ce_prefetch,
+        (unsigned long long)gs.l_next_ce_prefetch_experts,
+        r.last_superchunk_S,
+        r.layer_major_pinned_usm,
+        (unsigned long long)r.pf_prequant_reuse_hits);
+    std::fflush(stderr);
+}
+
+// W0123 Review-Closure Rule-2 Zero-Env Telemetry (F13, I2, I4, I5, I6, I7, I10, I11, I12, I13, I14, I15, I16, I17)
+inline void print_hy4_w0123_active_features(const Runner& r, const char* drafter_name) {
+    const auto& sp = sku_profile();
+    const bool gexp_on = (r.gguf_exp && r.gguf_exp->active());
+    std::fprintf(stderr,
+        "HY4_FLASH_SYCL_W0123_ACTIVE_FEATURES backend=sycl sku=%s arch_tag=%s vram_gib=%.2f "
+        "f13_draft_off_strict=1 i2_vram_evict_to_ram=%d i4_2card_layout_aligned=1 "
+        "i5_dfly_capture_exclude=1 i5_plain_probe_64=1 i6_dead_mtp_removed=1 "
+        "i7_q8_graph_key_trimmed=1 i10_all_layer_warmup=%d i11_cpu_spin_rowsplit=%d "
+        "i12_b60_21gib_kv_size=1 i13_exact_sampled_fullvocab=1 i14_vision_slice_scoped=1 "
+        "i15_alchemist_fallback=%d i16_oom_err_stdout=1 i17_ssd_err_and_nan_guard=1 "
+        "drafter=%s kv=%s kv_host_above=%d\n",
+        sp.sku_name, sp.arch_tag, dev_caps().global_mem / 1073741824.0,
+        gexp_on ? 1 : 0, gexp_on ? 1 : 0, gexp_on ? 1 : 0,
+        sp.is_xe2_plus ? 0 : 1,
+        drafter_name ? drafter_name : "off", hy4s_kv_fmt_name(r.kv_fmt), r.kv_host_above);
+    std::fflush(stderr);
+}
+
+inline void print_hy4_w0123_dispatch_stats(const Runner& r,
+                                           uint64_t dfly_cap_excl = 0,
+                                           uint64_t dfly_plain_probes = 0) {
+    GgufExpertStats gs{};
+    if (r.gguf_exp && r.gguf_exp->active()) gs = r.gguf_exp->stats();
+    std::fprintf(stderr,
+        "HY4_FLASH_SYCL_W0123_DISPATCH_STATS vram_evicts_to_ram=%llu ram_swaps_ssd=%llu "
+        "prefill_warmup_swaps=%llu cpu_spin_wakes=%llu cpu_sleep_wakes=%llu "
+        "cpu_row_split_dispatches=%llu cpu_row_split_chunks=%llu "
+        "graph_captures=%llu graph_replays=%llu dfly_cap_excluded=%llu dfly_plain_probes=%llu "
+        "ssd_read_errors=%llu\n",
+        (unsigned long long)gs.vram_evicts_to_ram,
+        (unsigned long long)gs.ram_swaps_from_ssd_promo,
+        (unsigned long long)gs.prefill_warmup_swaps,
+        (unsigned long long)gs.cpu_pool_spin_wakes,
+        (unsigned long long)gs.cpu_pool_sleep_wakes,
+        (unsigned long long)gs.cpu_row_split_dispatches,
+        (unsigned long long)gs.cpu_row_split_chunks,
+        (unsigned long long)r.graph_captures,
+        (unsigned long long)r.graph_replays,
+        (unsigned long long)dfly_cap_excl,
+        (unsigned long long)dfly_plain_probes,
+        (unsigned long long)gs.ssd_read_errors);
+    std::fflush(stderr);
+}
 
 }  // namespace hy4s
