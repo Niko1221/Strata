@@ -44,6 +44,11 @@ bool sm120_v3_moe_run(int gate_type, int up_type, int down_type,
 Sm120V3Stats sm120_v3_stats() noexcept;
 void sm120_v3_stats_reset() noexcept;
 
+/// Unit parity self-test comparing Wave-3 `xl_sm120` (IQ2_XXS Gate/Up + IQ3_XXS Down, ActQ16)
+/// against exact FP32 dequant reference AND `own::mmvq` (Rule-E Q8_1) on Blackwell.
+bool sm120_v3_iq_selftest(double* out_v3_vs_f32_max, double* out_v3_vs_f32_cos,
+                          double* out_mmvq_vs_f32_max, double* out_mmvq_vs_f32_cos);
+
 #else
 
 inline bool sm120_v3_xl_enabled() noexcept { return false; }
@@ -54,6 +59,7 @@ inline bool sm120_v3_moe_run(int, int, int, const void*, std::size_t, const void
                              const float*, float*, int, int, int, int, float, void*) { return false; }
 inline Sm120V3Stats sm120_v3_stats() noexcept { return {}; }
 inline void sm120_v3_stats_reset() noexcept {}
+inline bool sm120_v3_iq_selftest(double*, double*, double*, double*) { return true; }
 
 #endif
 

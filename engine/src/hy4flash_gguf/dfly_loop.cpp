@@ -472,20 +472,28 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
     int pause_left = 0;
     int pause_len = 16;
     int suffix_bypass_cooldown = 0;
+    double ema_suffix_acc = 0.75;
     bool need_dfly_resync = false;
 
-    // C6: Match-length cost pricer for suffix proposals (prevents unpriced short matches hurting prose,
-    // while preserving full C11 wide_verify burst speed on long verbatim matches mlen >= 10!).
+    // C6 + E9: Match-length + empirical acceptance cost pricer for suffix proposals (prevents unpriced
+    // short/noisy collisions hurting prose or --kv-resident overflow, while preserving full E9 W=24..32
+    // wide_verify burst speed on genuine long verbatim copy matches mlen >= 16 or high acceptance!).
     const auto price_suffix_k = [&](int mlen, int raw_k, int base_kv, SuffixSource src) -> int {
         if (raw_k <= 0) return 0;
         const bool structured = (src == SuffixSource::Numeric || src == SuffixSource::LineCodeShadow ||
                                  src == SuffixSource::JsonShadow || src == SuffixSource::DiffShadow);
-        // On full-resident cards, C11 wide_verify processes extra matched suffix tokens at ~0.5 ms/tok,
-        // so high-confidence long verbatim matches (mlen >= 10) should keep full raw_k unclipped!
-        if (!offload_verify && (mlen >= 10 || (structured && mlen >= 8))) return raw_k;
+        const bool kv_overflow = cache.resident_streaming && (a + base_kv + raw_k) > cache.resident_cells;
+        // On full-resident cards (outside --kv-resident overflow), E9 wide_verify processes matched suffix
+        // tokens at ~0.4 ms/tok, so genuine long copy matches (mlen >= 16, or mlen >= 10 with >=55% accept)
+        // keep full raw_k unclipped!
+        if (!offload_verify && !kv_overflow &&
+            (mlen >= 16 || ((mlen >= 10 || (structured && mlen >= 8)) && ema_suffix_acc >= 0.55))) {
+            return raw_k;
+        }
         const double p_s = structured
             ? std::clamp(0.78 + 0.025 * static_cast<double>(mlen), 0.80, 0.985)
             : std::clamp(0.45 + 0.045 * static_cast<double>(mlen), 0.45, 0.985);
+        const double eff_p = kv_overflow ? std::min(p_s, std::max(0.20, ema_suffix_acc)) : p_s;
         const auto est_cost = [&](int k_tot) -> double {
             if (k_tot <= kDflyPolicySlots) return std::max(0.05, rt.verify_costs.estimate(gcfg.costs, k_tot));
             const double c8 = std::max(0.05, rt.verify_costs.estimate(gcfg.costs, kDflyPolicySlots));
@@ -499,8 +507,9 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
         int best_j = 0;
         double tau = base_tau;
         double surv = 1.0;
-        for (int j = 1; j <= raw_k; ++j) {
-            surv *= p_s;
+        const int cap_j = kv_overflow ? std::min(raw_k, std::max(0, DflyDrafter::kMaxK - base_kv)) : raw_k;
+        for (int j = 1; j <= cap_j; ++j) {
+            surv *= eff_p;
             tau += surv;
             const double rate = tau / est_cost(base_kv + j);
             if (rate > best_rate * 1.02) {
@@ -564,12 +573,14 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
         // target verify so the next non-matching round stays warm with 0 resync cost.
         if (suffix_bypass_cooldown > 0) --suffix_bypass_cooldown;
         if (have_dfly && use_suffix && k > 0 && !need_dfly_resync && suffix_bypass_cooldown == 0 &&
-            kseq.ks.empty() && kvseq.ks.empty() && remaining > 1) {
+            kseq.ks.empty() && kvseq.ks.empty() && remaining > 1 &&
+            !(cache.resident_streaming && (a + DflyDrafter::kMaxK + 1) > cache.resident_cells)) {
             int max_bypass = std::min(remaining - 1, std::max(DflyDrafter::kMaxK, copy_max));
             if (ssd_active) max_bypass = std::min(max_bypass, 2);
             SamProposal sp{};
             if (rt.suffix.propose_sam(max_bypass, sp) && sp.n_branches > 0 && sp.branches[0].cont_len > 0) {
-                const bool high_conf = (sp.match_len >= 10 && sp.branches[0].step_prob[0] >= 0.90f);
+                const bool high_conf = (sp.match_len >= 16 || (sp.match_len >= 10 && ema_suffix_acc >= 0.55)) &&
+                                       sp.branches[0].step_prob[0] >= 0.90f;
                 if (high_conf) {
                     int legal = std::min(max_bypass, (int) sp.branches[0].cont_len);
                     if (offload_verify && sp.match_len < 16)
@@ -680,7 +691,8 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
             return e == nullptr || std::atoi(e) != 0;
         }();
         int max_chunk_drafts = DflyDrafter::kMaxK; // 7 drafts + 1 anchor = 8 rows per GPU verify graph
-        if (c11_wide_on && total_drafts > DflyDrafter::kMaxK && dense_experts_complete(dense)) {
+        const bool kv_res_overflow = cache.resident_streaming && (a + total_drafts + 1) > cache.resident_cells;
+        if (c11_wide_on && !kv_res_overflow && total_drafts > DflyDrafter::kMaxK && dense_experts_complete(dense)) {
             const int kv_headroom = std::max(0, cache.max_tokens - a);
             const own::WideWindowDecision wd = own::choose_wide_verify_window(
                 suffix_k >= 10 ? suffix_k : total_drafts,
@@ -890,6 +902,8 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
             if (suffix_k > 0) {
                 st.suffix_proposed += suffix_k;
                 st.suffix_accepted += suffix_r;
+                const double inst_sacc = static_cast<double>(suffix_r) / static_cast<double>(suffix_k);
+                ema_suffix_acc = 0.70 * ema_suffix_acc + 0.30 * inst_sacc;
                 rt.suffix.observe(suffix_k, suffix_r, suffix_bypass ? bypass_src : SuffixSource::None);
                 if (suffix_bypass && suffix_r == 0) suffix_bypass_cooldown = 2;
             }

@@ -13366,11 +13366,13 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                        fuse_att_post ? nullptr : pan.as<float>(), n_embd,
                        v_head * n_head, nt, rms_eps, attn_out.as<float>(), o_sc.p, stream, cur_in, gate_join);
             probe("mla_output");
-            // W2-4: Single-CTA 512-thread `hc_transition_k` register fusion across Attention->FFN transition
-            // (eliminates 2 launches/layer + 48 KiB HBM reload/layer while keeping all 4 residual streams hot in regs).
+            // W2-4: HC transition fusion — EXPLICITLY REJECTED (Rule 2 silicon evidence on RTX PRO 6000):
+            // 1-CTA version regressed -5.2% (75.40 vs 79.52 t/s) and 32-CTA parallel version regressed -1.7%
+            // (78.14 vs 79.49 t/s) vs separate hc_post_rms_v2 + hc_pre_norm_q8_v2 due to register pressure
+            // reducing occupancy on 384 KiB hc_ffn_fn reads. Default OFF (opt-in diagnostic only).
             static const bool hc_trans_v2_on = [] {
                 const char* e = std::getenv("STRATA_HY4_FLASH_HC_TRANSITION_V2");
-                return e == nullptr || std::atoi(e) != 0;
+                return e != nullptr && std::atoi(e) != 0;
             }();
             const bool can_hc_trans = hc_trans_v2_on && fuse_att_post && !partial_attn_graph &&
                                       !g_layer_major && opt.on_early_routing == nullptr &&

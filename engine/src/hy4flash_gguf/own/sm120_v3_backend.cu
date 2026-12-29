@@ -2,8 +2,9 @@
 // Compiled exclusively for Blackwell `sm_120a` / `sm_121a` inside `strata_hy4_flash_sm120`.
 // Zero ODR overlap with Wave-2 `sm120/` (isolated namespace `strata::cuda::sm120_v3`).
 //
-// Uses ActQ81 (`dp4a`) + fused `xl::Activated<ActQ81, SwiGlu>` on Down (3 launches total for
-// Gate+Up+SwiGLU+Down+Combine with 0 weight repack and 0 intermediate quantized activation write!).
+// Uses ActQ16 (16-bit dp2a activations, hand-tuned Task 26e Hy4.1 K=1536 schedules!) + fused
+// `xl::Activated<ActQ16, SwiGlu>` on Down (3 launches total for Gate+Up+SwiGLU+Down+Combine with
+// 0 weight repack, near-FP32 accuracy, and 0 intermediate quantized activation write!).
 //
 // Copyright (c) 2026 Niko1221 and the Strata contributors, SPDX-License-Identifier: MIT.
 
@@ -24,8 +25,10 @@ namespace strata_hy4_sm120_v3_tab {
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <vector>
 
@@ -51,13 +54,13 @@ struct V3DevState {
     v3::iq::Book iq_books[6]{};  // IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS
     v3::iqd::Book d_books[6]{};
 
-    // Graph-capturable pre-allocated scratch (< 6 MiB total!)
+    // Graph-capturable pre-allocated scratch (< 7 MiB total!)
     const std::uint8_t** d_gu_ptrs = nullptr;  // [256]
     const std::uint8_t** d_dn_ptrs = nullptr;  // [128]
-    std::int8_t* d_x_q8 = nullptr;             // [8 * 4096]
+    std::int16_t* d_x_q16 = nullptr;           // [8 * 4096]
     v3::Q81Meta* d_x_meta = nullptr;           // [8 * 128]
     float* d_y_gu = nullptr;                   // [256 * 4096]
-    std::int8_t* d_h_q8 = nullptr;             // [128 * 4096] (fallback when gate_type != up_type)
+    std::int16_t* d_h_q16 = nullptr;           // [128 * 4096] (fallback when gate_type != up_type)
     v3::Q81Meta* d_h_meta = nullptr;           // [128 * 128]
     void* d_xl_work = nullptr;                 // xl::work_bytes(4096, 128) (~2.13 MiB, zeroed once!)
     std::size_t xl_work_bytes = 0;
@@ -173,10 +176,10 @@ V3DevState* get_v3_state() {
         st.xl_work_bytes = v3::xl::work_bytes(kMaxDim, kMaxEntries);
         ok = cudaMalloc(&st.d_gu_ptrs, static_cast<std::size_t>(kMaxGuEntries) * sizeof(const std::uint8_t*)) == cudaSuccess &&
              cudaMalloc(&st.d_dn_ptrs, static_cast<std::size_t>(kMaxEntries) * sizeof(const std::uint8_t*)) == cudaSuccess &&
-             cudaMalloc(&st.d_x_q8, static_cast<std::size_t>(kMaxTok) * kMaxDim * sizeof(std::int8_t)) == cudaSuccess &&
+             cudaMalloc(&st.d_x_q16, static_cast<std::size_t>(kMaxTok) * kMaxDim * sizeof(std::int16_t)) == cudaSuccess &&
              cudaMalloc(&st.d_x_meta, static_cast<std::size_t>(kMaxTok) * (kMaxDim / 32) * sizeof(v3::Q81Meta)) == cudaSuccess &&
              cudaMalloc(&st.d_y_gu, static_cast<std::size_t>(kMaxGuEntries) * kMaxFf * sizeof(float)) == cudaSuccess &&
-             cudaMalloc(&st.d_h_q8, static_cast<std::size_t>(kMaxEntries) * kMaxFf * sizeof(std::int8_t)) == cudaSuccess &&
+             cudaMalloc(&st.d_h_q16, static_cast<std::size_t>(kMaxEntries) * kMaxFf * sizeof(std::int16_t)) == cudaSuccess &&
              cudaMalloc(&st.d_h_meta, static_cast<std::size_t>(kMaxEntries) * (kMaxFf / 32) * sizeof(v3::Q81Meta)) == cudaSuccess &&
              cudaMalloc(&st.d_xl_work, st.xl_work_bytes) == cudaSuccess &&
              cudaMemset(st.d_xl_work, 0, st.xl_work_bytes) == cudaSuccess;
@@ -185,10 +188,10 @@ V3DevState* get_v3_state() {
     if (!ok) {
         if (st.d_gu_ptrs) { cudaFree(st.d_gu_ptrs); st.d_gu_ptrs = nullptr; }
         if (st.d_dn_ptrs) { cudaFree(st.d_dn_ptrs); st.d_dn_ptrs = nullptr; }
-        if (st.d_x_q8)    { cudaFree(st.d_x_q8);    st.d_x_q8 = nullptr; }
+        if (st.d_x_q16)   { cudaFree(st.d_x_q16);   st.d_x_q16 = nullptr; }
         if (st.d_x_meta)  { cudaFree(st.d_x_meta);  st.d_x_meta = nullptr; }
         if (st.d_y_gu)    { cudaFree(st.d_y_gu);    st.d_y_gu = nullptr; }
-        if (st.d_h_q8)    { cudaFree(st.d_h_q8);    st.d_h_q8 = nullptr; }
+        if (st.d_h_q16)   { cudaFree(st.d_h_q16);   st.d_h_q16 = nullptr; }
         if (st.d_h_meta)  { cudaFree(st.d_h_meta);  st.d_h_meta = nullptr; }
         if (st.d_xl_work) { cudaFree(st.d_xl_work); st.d_xl_work = nullptr; }
         for (int i = 0; i < 6; ++i) (void) v3::iq::release_book(&st.iq_books[i]);
@@ -200,7 +203,7 @@ V3DevState* get_v3_state() {
     static std::atomic<bool> announced{false};
     if (!announced.exchange(true)) {
         std::fprintf(stderr,
-                     "HY4_FLASH_SM120_V3_XL active: dev=%d sm=%d tier=%s vram=%dGB gb10=%d act=q81_inline work_mib=%.2f\n",
+                     "HY4_FLASH_SM120_V3_XL active: dev=%d sm=%d tier=%s vram=%dGB gb10=%d act=q16_inline work_mib=%.2f\n",
                      dev, st.card.sm_count,
                      st.card.tier == v3::Tier::BW_BIG ? "BW_BIG"
                          : (st.card.tier == v3::Tier::BW_MID ? "BW_MID" : "BW_SMALL"),
@@ -211,10 +214,11 @@ V3DevState* get_v3_state() {
     return &st;
 }
 
-// PDL-aware single-launch ActQ81 quantize + expert weight pointer table builder.
-__global__ void __launch_bounds__(256) v3_prep_moe_actq81_k(
+// PDL-aware single-launch ActQ16 quantize (32767 levels via exact sm120_v3 act_quant_sm120)
+// + expert weight pointer table builder.
+__global__ void __launch_bounds__(256) v3_prep_moe_actq16_k(
     const float* routed_in,
-    std::int8_t* x_q8,
+    std::int16_t* x_q16,
     v3::Q81Meta* x_meta,
     const std::uint8_t* gate_base, std::size_t gate_stride,
     const std::uint8_t* up_base, std::size_t up_stride,
@@ -264,22 +268,23 @@ __global__ void __launch_bounds__(256) v3_prep_moe_actq81_k(
         float amax = fabsf(v);
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-        const float inv = amax > 0.0f ? (127.0f / amax) : 0.0f;
-        const int q = max(-127, min(127, v3::round_to_int(v * inv)));
-        x_q8[static_cast<std::size_t>(tok) * dim + col] = static_cast<std::int8_t>(q);
+        float inv = 0.0f;
+        const float scale = v3::act::block_scale<std::int16_t>(amax, inv);
+        const int q = max(-32767, min(32767, v3::round_to_int(__fmul_rn(v, inv))));
+        x_q16[static_cast<std::size_t>(tok) * dim + col] = static_cast<std::int16_t>(q);
         const int sum_q = __reduce_add_sync(0xffffffffu, q);
         if (lane == 0) {
-            x_meta[warp] = v3::Q81Meta{amax > 0.0f ? (amax * (1.0f / 127.0f)) : 0.0f, sum_q};
+            x_meta[warp] = v3::Q81Meta{scale, sum_q};
         }
     }
     v3::pdl_trigger();
 }
 
-// Fallback SwiGLU + ActQ81 quantize when gate_type != up_type (non-paired path).
-__global__ void __launch_bounds__(256) v3_swiglu_to_actq81_k(
+// Fallback SwiGLU + ActQ16 quantize when gate_type != up_type (non-paired path).
+__global__ void __launch_bounds__(256) v3_swiglu_to_actq16_k(
     const float* y_gu,
     const std::int32_t* slot_ids,
-    std::int8_t* h_q8,
+    std::int16_t* h_q16,
     v3::Q81Meta* h_meta,
     int ff, int entries, float limit) {
     v3::pdl_wait();
@@ -293,31 +298,25 @@ __global__ void __launch_bounds__(256) v3_swiglu_to_actq81_k(
     const std::size_t out_off = static_cast<std::size_t>(e) * ff + col;
 
     if (slot_ids[e] < 0) {
-        h_q8[out_off] = 0;
+        h_q16[out_off] = 0;
         if (lane == 0) h_meta[static_cast<std::size_t>(e) * nb + blk] = v3::Q81Meta{0.0f, 0};
         return;
     }
 
     const float* g_ptr = y_gu + static_cast<std::size_t>(e) * ff;
     const float* u_ptr = y_gu + static_cast<std::size_t>(entries + e) * ff;
-    float gv = g_ptr[col];
-    float uv = u_ptr[col];
-    if (limit > 0.0f) {
-        gv = fminf(gv, limit);
-        uv = fmaxf(fminf(uv, limit), -limit);
-    }
-    const float h = __fmul_rn(__fdividef(gv, 1.0f + __expf(-gv)), uv);
+    const float h = v3::xl::SwiGlu::apply(g_ptr[col], u_ptr[col], limit);
 
     float amax = fabsf(h);
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-    const float inv = amax > 0.0f ? (127.0f / amax) : 0.0f;
-    const int q = max(-127, min(127, v3::round_to_int(h * inv)));
-    h_q8[out_off] = static_cast<std::int8_t>(q);
+    float inv = 0.0f;
+    const float scale = v3::act::block_scale<std::int16_t>(amax, inv);
+    const int q = max(-32767, min(32767, v3::round_to_int(__fmul_rn(h, inv))));
+    h_q16[out_off] = static_cast<std::int16_t>(q);
     const int sum_q = __reduce_add_sync(0xffffffffu, q);
     if (lane == 0) {
-        h_meta[static_cast<std::size_t>(e) * nb + blk] =
-            v3::Q81Meta{amax > 0.0f ? (amax * (1.0f / 127.0f)) : 0.0f, sum_q};
+        h_meta[static_cast<std::size_t>(e) * nb + blk] = v3::Q81Meta{scale, sum_q};
     }
     v3::pdl_trigger();
 }
@@ -387,11 +386,11 @@ bool sm120_v3_moe_run(int gate_type, int up_type, int down_type,
     const int entries = n_tok * top_k;
     const bool paired_gu = (g_idx == u_idx);
 
-    // 1. PDL-linked ActQ81 quantize + expert weight pointer assembly.
+    // 1. PDL-linked ActQ16 quantize + expert weight pointer assembly.
     const int prep_warps = std::max(n_tok * (dim >> 5), (entries + 31) >> 5);
     const unsigned prep_grid = static_cast<unsigned>((prep_warps + 7) / 8);
-    if (v3::launch(v3_prep_moe_actq81_k, dim3(prep_grid), dim3(256), 0, cu_s, pdl,
-                   routed_in, st->d_x_q8, st->d_x_meta,
+    if (v3::launch(v3_prep_moe_actq16_k, dim3(prep_grid), dim3(256), 0, cu_s, pdl,
+                   routed_in, st->d_x_q16, st->d_x_meta,
                    static_cast<const std::uint8_t*>(gate_base), gate_stride,
                    static_cast<const std::uint8_t*>(up_base), up_stride,
                    static_cast<const std::uint8_t*>(down_base), down_stride,
@@ -400,26 +399,26 @@ bool sm120_v3_moe_run(int gate_type, int up_type, int down_type,
         return false;
     }
 
-    // 2. Gate + Up projections via Wave-3 xl_sm120.cuh (ActQ81 dp4a direct loads!).
+    // 2. Gate + Up projections via Wave-3 xl_sm120.cuh (ActQ16 dp2a direct loads + Task 26e Hy4.1 schedules!).
     if (paired_gu) {
-        v3::GroupedGemv<v3::ActQ81> g{};
+        v3::GroupedGemv<v3::ActQ16> g{};
         g.experts = {st->d_gu_ptrs, nullptr, 2 * entries};
-        g.x = {st->d_x_q8, st->d_x_meta};
+        g.x = {st->d_x_q16, st->d_x_meta};
         g.y = st->d_y_gu;
         g.M = 1;
         g.N = ff;
         g.K = dim;
         g.shared_x = true;
         g.sum = false;
-        v3::xl::Config cfg = v3::xl::default_config<v3::ActQ81>(
+        v3::xl::Config cfg = v3::xl::default_config<v3::ActQ16>(
             st->card, idx_to_iqd_fmt(g_idx), ff, dim, 2 * entries, /*sum=*/false, n_tok);
         if (launch_xl_by_idx(g_idx, g, st->d_books[g_idx], cfg, cu_s, pdl) != cudaSuccess) {
             (void) cudaGetLastError();
             return false;
         }
 
-        // 3. Fused SwiGLU + ActQ81 quantize + Down + Weighted Combine in ONE single kernel launch!
-        using DownAct = v3::xl::Activated<v3::ActQ81, v3::xl::SwiGlu>;
+        // 3. Fused SwiGLU + ActQ16 quantize + Down + Weighted Combine in ONE single kernel launch!
+        using DownAct = v3::xl::Activated<v3::ActQ16, v3::xl::SwiGlu>;
         v3::GroupedGemv<DownAct> gd{};
         gd.experts = {st->d_dn_ptrs, nullptr, entries};
         gd.x = {st->d_y_gu, swiglu_clamp};
@@ -440,45 +439,45 @@ bool sm120_v3_moe_run(int gate_type, int up_type, int down_type,
             return false;
         }
     } else {
-        v3::GroupedGemv<v3::ActQ81> gg{};
+        v3::GroupedGemv<v3::ActQ16> gg{};
         gg.experts = {st->d_gu_ptrs, nullptr, entries};
-        gg.x = {st->d_x_q8, st->d_x_meta};
+        gg.x = {st->d_x_q16, st->d_x_meta};
         gg.y = st->d_y_gu;
         gg.M = 1;
         gg.N = ff;
         gg.K = dim;
         gg.shared_x = true;
         gg.sum = false;
-        v3::xl::Config cfg_g = v3::xl::default_config<v3::ActQ81>(
+        v3::xl::Config cfg_g = v3::xl::default_config<v3::ActQ16>(
             st->card, idx_to_iqd_fmt(g_idx), ff, dim, entries, /*sum=*/false, n_tok);
         if (launch_xl_by_idx(g_idx, gg, st->d_books[g_idx], cfg_g, cu_s, pdl) != cudaSuccess) {
             (void) cudaGetLastError();
             return false;
         }
-        v3::GroupedGemv<v3::ActQ81> gu{};
+        v3::GroupedGemv<v3::ActQ16> gu{};
         gu.experts = {st->d_gu_ptrs + entries, nullptr, entries};
-        gu.x = {st->d_x_q8, st->d_x_meta};
+        gu.x = {st->d_x_q16, st->d_x_meta};
         gu.y = st->d_y_gu + static_cast<std::size_t>(entries) * ff;
         gu.M = 1;
         gu.N = ff;
         gu.K = dim;
         gu.shared_x = true;
         gu.sum = false;
-        v3::xl::Config cfg_u = v3::xl::default_config<v3::ActQ81>(
+        v3::xl::Config cfg_u = v3::xl::default_config<v3::ActQ16>(
             st->card, idx_to_iqd_fmt(u_idx), ff, dim, entries, /*sum=*/false, n_tok);
         if (launch_xl_by_idx(u_idx, gu, st->d_books[u_idx], cfg_u, cu_s, pdl) != cudaSuccess) {
             (void) cudaGetLastError();
             return false;
         }
         const dim3 sw_grid(static_cast<unsigned>(((ff >> 5) + 7) / 8), static_cast<unsigned>(entries), 1u);
-        if (v3::launch(v3_swiglu_to_actq81_k, sw_grid, dim3(256), 0, cu_s, pdl,
-                       st->d_y_gu, slot_ids, st->d_h_q8, st->d_h_meta, ff, entries, swiglu_clamp) != cudaSuccess) {
+        if (v3::launch(v3_swiglu_to_actq16_k, sw_grid, dim3(256), 0, cu_s, pdl,
+                       st->d_y_gu, slot_ids, st->d_h_q16, st->d_h_meta, ff, entries, swiglu_clamp) != cudaSuccess) {
             (void) cudaGetLastError();
             return false;
         }
-        v3::GroupedGemv<v3::ActQ81> gd{};
+        v3::GroupedGemv<v3::ActQ16> gd{};
         gd.experts = {st->d_dn_ptrs, nullptr, entries};
-        gd.x = {st->d_h_q8, st->d_h_meta};
+        gd.x = {st->d_h_q16, st->d_h_meta};
         gd.gate = rw;
         gd.y = latent_out;
         gd.M = 1;
@@ -486,7 +485,7 @@ bool sm120_v3_moe_run(int gate_type, int up_type, int down_type,
         gd.K = ff;
         gd.shared_x = false;
         gd.sum = true;
-        v3::xl::Config cfg_d = v3::xl::default_config<v3::ActQ81>(
+        v3::xl::Config cfg_d = v3::xl::default_config<v3::ActQ16>(
             st->card, idx_to_iqd_fmt(d_idx), dim, ff, entries, /*sum=*/true, n_tok);
         cfg_d.work = st->d_xl_work;
         cfg_d.work_size = st->xl_work_bytes;
@@ -499,6 +498,158 @@ bool sm120_v3_moe_run(int gate_type, int up_type, int down_type,
     g_xl_moe_calls.fetch_add(1, std::memory_order_relaxed);
     g_xl_moe_tokens.fetch_add(static_cast<std::uint64_t>(n_tok), std::memory_order_relaxed);
     return true;
+}
+
+bool sm120_v3_iq_selftest(double* out_v3_vs_f32_max, double* out_v3_vs_f32_cos,
+                          double* out_mmvq_vs_f32_max, double* out_mmvq_vs_f32_cos) {
+    V3DevState* st = get_v3_state();
+    if (!st) return true;  // non-Blackwell host
+    constexpr int kDim = 1536, kFf = 1536, kTopK = 4;
+    const std::size_t g_row_b = static_cast<std::size_t>(kDim / 256) * 66u;   // IQ2_XXS
+    const std::size_t d_row_b = static_cast<std::size_t>(kFf / 256) * 98u;    // IQ3_XXS
+    const std::size_t g_stride = (static_cast<std::size_t>(kFf) * g_row_b + 15u) & ~std::size_t(15u);
+    const std::size_t d_stride = (static_cast<std::size_t>(kDim) * d_row_b + 15u) & ~std::size_t(15u);
+
+    std::vector<std::uint8_t> h_g(kTopK * g_stride), h_u(kTopK * g_stride), h_d(kTopK * d_stride);
+    std::uint32_t rng = 0x12345678u;
+    auto next_u32 = [&]() -> std::uint32_t {
+        rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng;
+    };
+    auto fill_iq = [&](std::vector<std::uint8_t>& buf, std::size_t stride, int rows, int nb, int bsz) {
+        for (int e = 0; e < kTopK; ++e) {
+            for (int r = 0; r < rows; ++r) {
+                for (int b = 0; b < nb; ++b) {
+                    std::uint8_t* blk = buf.data() + e * stride + (r * nb + b) * bsz;
+                    for (int i = 2; i < bsz; ++i) blk[i] = static_cast<std::uint8_t>(next_u32() & 0xFFu);
+                    // Safe finite FP16 scale d = 0.00390625 (2^-8, bits = 0x1C00)
+                    blk[0] = 0x00u; blk[1] = 0x1Cu;
+                }
+            }
+        }
+    };
+    fill_iq(h_g, g_stride, kFf, kDim / 256, 66);
+    fill_iq(h_u, g_stride, kFf, kDim / 256, 66);
+    fill_iq(h_d, d_stride, kDim, kFf / 256, 98);
+
+    std::vector<float> h_x(kDim), h_rw(kTopK);
+    for (int i = 0; i < kDim; ++i) h_x[i] = std::sin(0.017f * i) * 1.25f;
+    for (int e = 0; e < kTopK; ++e) h_rw[e] = 0.25f * (1.0f + 0.2f * e);
+    std::int32_t h_slots[kTopK] = {0, 1, 2, 3};
+
+    void *d_g = nullptr, *d_u = nullptr, *d_d = nullptr, *d_xq = nullptr, *d_hq = nullptr;
+    float *d_x = nullptr, *d_rw = nullptr, *d_out_v3 = nullptr, *d_out_mm = nullptr;
+    float *d_eg = nullptr, *d_eu = nullptr, *d_parts = nullptr, *d_wf = nullptr;
+    std::int32_t* d_slots = nullptr;
+    bool ok = cudaMalloc(&d_g, h_g.size()) == cudaSuccess &&
+              cudaMalloc(&d_u, h_u.size()) == cudaSuccess &&
+              cudaMalloc(&d_d, h_d.size()) == cudaSuccess &&
+              cudaMalloc(&d_x, kDim * sizeof(float)) == cudaSuccess &&
+              cudaMalloc(&d_rw, kTopK * sizeof(float)) == cudaSuccess &&
+              cudaMalloc(&d_slots, kTopK * sizeof(std::int32_t)) == cudaSuccess &&
+              cudaMalloc(&d_out_v3, kDim * sizeof(float)) == cudaSuccess &&
+              cudaMalloc(&d_out_mm, kDim * sizeof(float)) == cudaSuccess &&
+              cudaMalloc(&d_xq, act_size(kDim, 1)) == cudaSuccess &&
+              cudaMalloc(&d_hq, kTopK * act_size(kFf, 1)) == cudaSuccess &&
+              cudaMalloc(&d_eg, kTopK * kFf * sizeof(float)) == cudaSuccess &&
+              cudaMalloc(&d_eu, kTopK * kFf * sizeof(float)) == cudaSuccess &&
+              cudaMalloc(&d_parts, kTopK * kDim * sizeof(float)) == cudaSuccess &&
+              cudaMalloc(&d_wf, std::size_t(kFf) * kDim * sizeof(float)) == cudaSuccess &&
+              cudaMemcpy(d_g, h_g.data(), h_g.size(), cudaMemcpyHostToDevice) == cudaSuccess &&
+              cudaMemcpy(d_u, h_u.data(), h_u.size(), cudaMemcpyHostToDevice) == cudaSuccess &&
+              cudaMemcpy(d_d, h_d.data(), h_d.size(), cudaMemcpyHostToDevice) == cudaSuccess &&
+              cudaMemcpy(d_x, h_x.data(), kDim * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+              cudaMemcpy(d_rw, h_rw.data(), kTopK * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+              cudaMemcpy(d_slots, h_slots, kTopK * sizeof(std::int32_t), cudaMemcpyHostToDevice) == cudaSuccess;
+
+    cudaStream_t stream = nullptr;
+    if (ok) ok = cudaStreamCreate(&stream) == cudaSuccess;
+    if (ok) {
+        // 1. Wave-3 sm120_v3 (ActQ16)
+        ok = sm120_v3_moe_run(kTypeIQ2_XXS, kTypeIQ2_XXS, kTypeIQ3_XXS,
+                              d_g, g_stride, d_u, g_stride, d_d, d_stride,
+                              d_x, d_slots, d_rw, d_out_v3, kDim, kFf, kTopK, 1, 7.0f, stream);
+        // 2. Baseline own::mmvq (Rule-E Q8_1)
+        quantize_act(d_x, d_xq, kDim, 1, stream);
+        mmvq_grouped_context(kTypeIQ2_XXS, d_g, g_stride, d_xq, 0, d_eg, kDim, kFf, kTopK, stream, d_slots, 1);
+        mmvq_grouped_context(kTypeIQ2_XXS, d_u, g_stride, d_xq, 0, d_eu, kDim, kFf, kTopK, stream, d_slots, 1);
+        swiglu_clamp_quantize_act(d_eg, d_eu, d_hq, kFf, kTopK, 7.0f, stream);
+        mmvq_grouped_context(kTypeIQ3_XXS, d_d, d_stride, d_hq, act_size(kFf, 1), d_parts, kFf, kDim, kTopK, stream, d_slots, 1);
+        moe_combine_multi(d_parts, d_rw, nullptr, d_out_mm, kDim, kTopK, 1, stream);
+        ok = ok && cudaStreamSynchronize(stream) == cudaSuccess;
+    }
+
+    // 3. Exact FP32 reference via own::dequant_f32!
+    std::vector<float> ref(kDim, 0.0f), out_v3(kDim, 0.0f), out_mm(kDim, 0.0f), wf(std::size_t(kFf) * kDim);
+    if (ok) {
+        cudaMemcpy(out_v3.data(), d_out_v3, kDim * sizeof(float), cudaMemcpyDeviceToHost);
+        cudaMemcpy(out_mm.data(), d_out_mm, kDim * sizeof(float), cudaMemcpyDeviceToHost);
+        for (int e = 0; e < kTopK; ++e) {
+            std::vector<float> gv(kFf, 0.0f), uv(kFf, 0.0f), hv(kFf, 0.0f);
+            dequant_f32(kTypeIQ2_XXS, static_cast<const std::uint8_t*>(d_g) + e * g_stride, 0, kFf, kDim, d_wf, stream);
+            cudaStreamSynchronize(stream);
+            cudaMemcpy(wf.data(), d_wf, wf.size() * sizeof(float), cudaMemcpyDeviceToHost);
+            for (int r = 0; r < kFf; ++r) {
+                double s = 0.0;
+                for (int c = 0; c < kDim; ++c) s += double(wf[std::size_t(r) * kDim + c]) * double(h_x[c]);
+                gv[r] = float(s);
+            }
+            dequant_f32(kTypeIQ2_XXS, static_cast<const std::uint8_t*>(d_u) + e * g_stride, 0, kFf, kDim, d_wf, stream);
+            cudaStreamSynchronize(stream);
+            cudaMemcpy(wf.data(), d_wf, wf.size() * sizeof(float), cudaMemcpyDeviceToHost);
+            for (int r = 0; r < kFf; ++r) {
+                double s = 0.0;
+                for (int c = 0; c < kDim; ++c) s += double(wf[std::size_t(r) * kDim + c]) * double(h_x[c]);
+                uv[r] = float(s);
+            }
+            for (int r = 0; r < kFf; ++r) {
+                const float g = std::min(gv[r], 7.0f);
+                const float u = std::max(-7.0f, std::min(uv[r], 7.0f));
+                hv[r] = (g / (1.0f + std::exp(-g))) * u;
+            }
+            dequant_f32(kTypeIQ3_XXS, static_cast<const std::uint8_t*>(d_d) + e * d_stride, 0, kDim, kFf, d_wf, stream);
+            cudaStreamSynchronize(stream);
+            cudaMemcpy(wf.data(), d_wf, wf.size() * sizeof(float), cudaMemcpyDeviceToHost);
+            for (int r = 0; r < kDim; ++r) {
+                double s = 0.0;
+                for (int c = 0; c < kFf; ++c) s += double(wf[std::size_t(r) * kFf + c]) * double(hv[c]);
+                ref[r] += float(s) * h_rw[e];
+            }
+        }
+        auto metrics = [&](const std::vector<float>& got, double& md, double& cs) {
+            md = 0.0; double dot = 0.0, na = 0.0, nb = 0.0;
+            for (int i = 0; i < kDim; ++i) {
+                md = std::max(md, std::fabs(double(got[i]) - double(ref[i])));
+                dot += double(got[i]) * double(ref[i]);
+                na += double(got[i]) * double(got[i]);
+                nb += double(ref[i]) * double(ref[i]);
+            }
+            cs = (na > 0.0 && nb > 0.0) ? dot / (std::sqrt(na) * std::sqrt(nb)) : 0.0;
+        };
+        double v3_md = 0.0, v3_cs = 0.0, mm_md = 0.0, mm_cs = 0.0;
+        metrics(out_v3, v3_md, v3_cs);
+        metrics(out_mm, mm_md, mm_cs);
+        if (out_v3_vs_f32_max) *out_v3_vs_f32_max = v3_md;
+        if (out_v3_vs_f32_cos) *out_v3_vs_f32_cos = v3_cs;
+        if (out_mmvq_vs_f32_max) *out_mmvq_vs_f32_max = mm_md;
+        if (out_mmvq_vs_f32_cos) *out_mmvq_vs_f32_cos = mm_cs;
+        ok = (v3_cs >= 0.9999);
+    }
+    if (stream) cudaStreamDestroy(stream);
+    if (d_g) cudaFree(d_g);
+    if (d_u) cudaFree(d_u);
+    if (d_d) cudaFree(d_d);
+    if (d_x) cudaFree(d_x);
+    if (d_rw) cudaFree(d_rw);
+    if (d_slots) cudaFree(d_slots);
+    if (d_out_v3) cudaFree(d_out_v3);
+    if (d_out_mm) cudaFree(d_out_mm);
+    if (d_xq) cudaFree(d_xq);
+    if (d_hq) cudaFree(d_hq);
+    if (d_eg) cudaFree(d_eg);
+    if (d_eu) cudaFree(d_eu);
+    if (d_parts) cudaFree(d_parts);
+    if (d_wf) cudaFree(d_wf);
+    return ok;
 }
 
 Sm120V3Stats sm120_v3_stats() noexcept {

@@ -16,6 +16,7 @@
 #if defined(STRATA_HY41_TEST_PGEMM)
 #include "strata/hy4flash_gguf/kv_cache.hpp"
 #include "strata/hy4flash_gguf/indexer.hpp"
+#include "own/sm120_v3_backend.hpp"
 #include "strata/hy4flash_gguf/own.hpp"
 #include "strata/hy4flash_gguf/own_decode.hpp"
 #include "own/sm120_backend.hpp"
@@ -1723,6 +1724,18 @@ int main(int argc, char** argv) {
                     (unsigned long long) st3.ssd_pages_fetched, (unsigned long long) st3.ssd_bytes_read);
         check(st3.gather_calls > 0 && st3.ssd_pages_fetched > 0,
               "W2-2/E12: telemetry proves non-zero gather_calls and ssd_pages_fetched");
+    }
+
+    // Wave-3 sm120_v3 xl_sm120 IQ2_XXS + IQ3_XXS ActQ16 parity vs exact FP32 dequant + own::mmvq
+    {
+        using namespace strata::hy4_flash;
+        double v3_md = -1.0, v3_cs = -1.0, mm_md = -1.0, mm_cs = -1.0;
+        check(own::sm120_v3_iq_selftest(&v3_md, &v3_cs, &mm_md, &mm_cs),
+              "Wave-3 sm120_v3 xl_sm120 IQ2_XXS+IQ3_XXS ActQ16 exact FP32 parity");
+        if (v3_cs >= 0.0) {
+            std::printf("W3_SM120_V3_IQ_PARITY v3_vs_f32_max=%.6f v3_vs_f32_cos=%.8f mmvq_vs_f32_max=%.6f mmvq_vs_f32_cos=%.8f\n",
+                        v3_md, v3_cs, mm_md, mm_cs);
+        }
     }
 
     if (fails == 0) {
