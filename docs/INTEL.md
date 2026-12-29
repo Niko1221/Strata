@@ -10,6 +10,9 @@ no shared upstream file is changed. `engine/sycl/setup_intel.py` and `engine/syc
 
 Pictures are on by default ([below](#pictures-on-an-arc)).
 
+See [MiniCPM-o 5.5 on Intel Arc](MINICPMO_55.md) for the separate Q4_K_M source target
+with optional image and speech inputs on Battlemage.
+
 For Compact, Balanced and Ultra on the main SYCL engine, `STRATA_SYCL_QWEN4_GDN_C16=1` enables fused GDN
 prefill on a Battlemage AOT build. The mixer uses BF16 matrix products and can change floating-point results.
 See [Qwen4 DFlash2 configuration](QWEN4_35B.md#13-dflash2-through-the-server-opt-in-nvidia-drafting-config-chosen-packs-and-the-qwen4-tap)

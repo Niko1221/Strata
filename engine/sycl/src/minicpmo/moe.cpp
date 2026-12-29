@@ -1,0 +1,92 @@
+#include "engine.hpp"
+#include "../kernels/cuda/qwen4_route_device.hpp"
+#ifdef STRATA_MINICPMO_TLA
+#include "panels.hpp"
+#endif
+
+namespace strata::minicpmo {
+namespace k = strata::kernels;
+
+void Engine::experts(const Layer& layer, int n) {
+#ifdef STRATA_MINICPMO_TLA
+    const bool panels = n >= PanelRows;
+#else
+    constexpr bool panels = false;
+#endif
+    const auto* scores = w.scores;
+    auto* ids = w.indices;
+    auto* weights = w.weights;
+    auto* slots = w.slots;
+    auto* entries = w.entry;
+    auto* ptr = w.blobs;
+    auto* starts = w.starts;
+    auto* count = w.groups;
+    const auto* cache = layer.experts;
+    const auto stride = layer.layout.bytes;
+
+    q.parallel_for(sycl::nd_range<1>{size_t(n) * 32, 32}, [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+        const int row = int(it.get_group(0)), lane = int(it.get_local_linear_id());
+        const float* logits = scores + (Experts + 1) * row;
+        k::router_device::route_row<Experts, Top>(logits, ids + row * Top, weights + row * Routes, lane);
+        sycl::group_barrier(it.get_sub_group());
+        if (lane == Top) weights[row * Routes + Top] = 1.f / (1.f + sycl::exp(-logits[Experts]));
+        if (panels) return;
+        if (lane < Routes) {
+            const int which = lane == Top ? Experts : ids[row * Top + lane];
+            const int i = row * Routes + lane;
+            ptr[i] = reinterpret_cast<unsigned long long>(cache + stride * which);
+            starts[i] = slots[i] = i;
+            entries[i] = row;
+        }
+        if (row == 0 && lane == 0) *count = starts[n * Routes] = n * Routes;
+    });
+
+#ifdef STRATA_MINICPMO_TLA
+    if (panels) {
+        // Preserve the GGUF slot format. Q4_K and Q6_K down use distinct
+        // readers even though both have the same logical matrix dimensions.
+        namespace grouped = strata::prefill::bmg_direct;
+        grouped::Qwen4Blobs table{};
+        table.cache = cache;
+        for (int i = 0; i < Experts; ++i) table.cache_lines[i] = uint32_t(size_t(i) * stride / 64);
+        prepare(w.h, n, Width);
+        auto p = grouped::group_qwen4(q, table, layer.layout.up_off, layer.layout.down_off, ids,
+            reinterpret_cast<uint16_t*>(w.input), reinterpret_cast<uint16_t*>(w.sorted),
+            reinterpret_cast<uint16_t*>(w.hidden), w.parts, slots, n, w.plan, PlanBytes, w.count);
+        if (!p.experts) throw std::runtime_error("MiniCPM-o expert workspace too small");
+        gate_up(q, p);
+        if (layer.layout.d_type == 12) grouped::down_qwen4(q, p);
+        else down_q6(q, p);
+        project(layer.shared_gate, n, w.gate);
+        project(layer.shared_up, n, w.up);
+        const auto* gate = w.gate;
+        const auto* up = w.up;
+        auto* input = w.input;
+        q.parallel_for(sycl::range<1>(size_t(n) * Hidden), [=](sycl::id<1> i) {
+            input[i] = Half(gate[i] / (1.f + sycl::exp(-gate[i])) * up[i]);
+        });
+        project(layer.shared_down, n, w.shared);
+    } else
+#endif
+    {
+        k::quantize_q8_1_rows(w.h, n, Width, w.activation, &q);
+        k::native_expert_grouped(layer.layout, ptr, starts, count, slots, entries, n * Routes, n * Routes,
+                                  w.activation, w.scratch, w.parts, &q);
+    }
+
+    const auto* parts = w.parts;
+    const auto* shared = w.shared;
+    auto* x = w.x;
+    q.parallel_for(sycl::range<1>(size_t(n) * Width), [=](sycl::id<1> index) {
+        const int row = int(index[0]) / Width, col = int(index[0]) % Width;
+        float routed = 0;
+#pragma unroll
+        for (int j = 0; j < Top; ++j) {
+            const int src = panels ? slots[row * Top + j] : row * Routes + j;
+            routed += weights[row * Routes + j] * parts[src * Width + col];
+        }
+        const float extra = panels ? shared[index] : parts[(row * Routes + Top) * Width + col];
+        x[index] += routed + weights[row * Routes + Top] * extra;
+    });
+}
+} // namespace strata::minicpmo

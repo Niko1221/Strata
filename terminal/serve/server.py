@@ -6764,6 +6764,8 @@ class Service:
     def has_vision(self) -> bool:
         """Whether this server can read images: either a separate vision encoder (Flash-Next)
         or an in-process Hy4-Flash / Inkling-2-Mini / Ling-3.2-Air / Qwen4 (strata-q4-lite) engine that reported `images=1`."""
+        if getattr(self, "model_arch", None) == "minicpmo55":
+            return "--vision" in self.minicpmo_args
         if self.vision is not None:
             # A Strata engine started without --vision refuses every picture ("this engine was started without
             # --vision"): a start rule can take the switch out after the reader was made from the config's "vision"
@@ -8081,6 +8083,10 @@ class Service:
 
     def _encode_prompt_locked(self, messages, tools, kwargs, store=True) -> tuple[list[int], bool]:
         """Return prompt IDs and whether the template already closed reasoning."""
+        expand_media = None
+        if getattr(self, "model_arch", None) == "minicpmo55":
+            kwargs = dict(kwargs)
+            expand_media = kwargs.pop("_minicpmo_expand", None)
         marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)
         if getattr(self, "nemochonk", False):                # a tool's or a schema's KEY spelled like a control token is text as well (mark_think_literals marks values only)
             marked_tools, keys_changed = mark_json_literals(marked_tools, self.literals)
@@ -8091,6 +8097,8 @@ class Service:
                     kwargs, changed = {**kwargs, "json_schema": schema}, True
         prompt = (self.render_continuation(marked, marked_tools, kwargs) if continuation_of(messages)
                   else self.render_prompt(marked, marked_tools, kwargs))
+        if callable(expand_media):
+            prompt = expand_media(prompt)
         # Check before restoring literal tags from user text and before tokenization.
         closed = prompt.rstrip().endswith(self.think_end)
         plain = ()
@@ -11059,6 +11067,8 @@ def make_handler(svc: Service):
                              "meta": {"n_ctx": ctx, "llamaswap": {"max_output_tokens": cap}},
                              "architecture": {"input_modalities": ["text", "image"] if svc.has_vision() else ["text"],
                                               "output_modalities": ["text"]}}
+                    if getattr(svc, "model_arch", None) == "minicpmo55" and "--audio" in svc.minicpmo_args:
+                        model["architecture"]["input_modalities"].append("audio")
                     if not loaded and (svc.idle_unload_s or getattr(svc.engine, "unloaded", False)):
                         model["status"] = {"value": "unloaded"}   # like llama-server's router: listed, loads on use
                         loaded = True
@@ -11788,6 +11798,12 @@ def make_handler(svc: Service):
 
         def _openai(self, req):
             req = svc.with_shared(req, "openai")
+            media = None
+            if getattr(svc, "model_arch", None) == "minicpmo55":
+                from minicpmo_media import prepare_chat
+                if req.get("temperature", 0) not in (0, None):
+                    raise ValueError("MiniCPM-o currently supports greedy decoding (temperature 0)")
+                req, media = prepare_chat(req, svc.minicpmo_args)
             if req.get("grammar") is not None:                # #10623: native engines have no GBNF grammar decoder; refuse loudly instead of silently generating unconstrained text
                 raise ValueError("grammar is not supported; use response_format with json_object or json_schema instead")
             ck = req.get("prompt_cache_key")                  # OpenAI: a string the client groups requests by: checked and otherwise ignored (a slot is chosen by what it holds of the prompt, never by a key)
@@ -11855,7 +11871,11 @@ def make_handler(svc: Service):
             svc.validate_loop_request(req)                    # ... and an unsupported loop_passes value
             cancel = threading.Event()
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
+            if media:
+                kw = {**kw, "_minicpmo_expand": media.expand}
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req, cancel=cancel)
+            if media:
+                svc.embeddings.path = media.write(ids)  # GENI consumes the file. The normal request cleanup removes it.
             _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
             run = run_with_mcp(svc, svc.mcp, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
                                {t["name"] for t in extra}) if use_mcp else None
@@ -13500,6 +13520,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     svc.queue_timeout_s = float(queue_timeout) if queue_timeout is not None else None
     if a.engine == "strata":                            # the model card's sampling when nothing else is said (see MODEL_CARD_SAMPLING)
         svc.model_arch = cfg.get("arch") or "qwen4exp"
+        if svc.model_arch == "minicpmo55":
+            svc.minicpmo_args = cfg.get("args", [])
+            svc.stop_ids.add(svc.tok.special_tokens["<|tts_eos|>"])
         svc.set_family("hy4-flash" if svc.model_arch == "hy4-flash" else "hy4" if svc.hy4 else "inkling2" if svc.inkling else "ling32" if svc.ling32 else "nemochonk" if svc.nemochonk
                        else "muse" if svc.muse else "qwen4" if (qwen4_kind.is_qwen4(cfg) or getattr(svc.template, "_is_qwen4", False)) else None)
         if svc.hy4 and svc.family != "hy4-flash":
