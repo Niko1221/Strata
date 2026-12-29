@@ -66,6 +66,8 @@ ConversationCheckpoint checkpoint(size_t tokens, uint8_t seed) {
     c.tails = bytes_of(301, seed + 2);
     c.dead = bytes_of(64, seed + 3);
     c.block_pos = bytes_of(8, seed + 4);
+    c.mf_valid = bytes_of(9, seed + 5);
+    c.mf_flushed = {int64_t(seed), 3};
     c.used = 42 + seed;
     return c;
 }
@@ -88,18 +90,20 @@ SavedConversation sample() {
         kv.k_scale = pattern(layer == 1 ? 0 : 512, uint8_t(layer + 20));
         kv.v_scale = pattern(512, uint8_t(layer + 30));
         kv.pooled = pattern(layer == 2 ? 0 : 9 * 128 * 4, uint8_t(layer + 40));
+        kv.mean = pattern(layer == 1 ? 0 : 3 * 7 * 4, uint8_t(layer + 50));
         s.kv.push_back(std::move(kv));
     }
     return s;
 }
 
-// format v1 golden: the file the fixed sample() gives (size and session_hash64 of all bytes, seed 0)
-constexpr size_t kGoldenSize = 17878535;
-constexpr uint64_t kGoldenHash = 0x70f812b350360d09ull;
+// format v2 golden: the file the fixed sample() gives (size and session_hash64 of all bytes, seed 0)
+constexpr size_t kGoldenSize = 17878850;
+constexpr uint64_t kGoldenHash = 0x18efff02b8dbc9e0ull;
 
 bool same_checkpoint(const ConversationCheckpoint& a, const ConversationCheckpoint& b) {
     return a.ids == b.ids && a.imgs == b.imgs && a.gdn == b.gdn && a.ple == b.ple && a.tails == b.tails &&
-           a.dead == b.dead && a.block_pos == b.block_pos && a.used == b.used && b.stage_parts.empty();
+           a.dead == b.dead && a.block_pos == b.block_pos && a.mf_valid == b.mf_valid &&
+           a.mf_flushed == b.mf_flushed && a.used == b.used && b.stage_parts.empty();
 }
 
 bool same(const SavedConversation& a, const SavedConversation& b) {
@@ -113,7 +117,7 @@ bool same(const SavedConversation& a, const SavedConversation& b) {
         if (x.format != y.format || x.cells != y.cells || x.heads != y.heads || x.head_dim != y.head_dim ||
             x.page_size != y.page_size || x.pooled_rows != y.pooled_rows || x.idx_dim != y.idx_dim ||
             !(x.k == y.k) || !(x.v == y.v) || !(x.k_scale == y.k_scale) || !(x.v_scale == y.v_scale) ||
-            !(x.pooled == y.pooled)) return false;
+            !(x.pooled == y.pooled) || !(x.mean == y.mean)) return false;
     }
     return true;
 }
@@ -171,7 +175,7 @@ int main() {
         auto u32 = [&](size_t o) { uint32_t v = 0; for (int i = 3; i >= 0; --i) v = v << 8 | uint8_t(g[o + i]); return v; };
         auto u64 = [&](size_t o) { uint64_t v = 0; for (int i = 7; i >= 0; --i) v = v << 8 | uint8_t(g[o + i]); return v; };
         check(g.size() >= 80 && std::memcmp(g.data(), "STRSESS\x01", 8) == 0, "golden: magic");
-        check(u32(8) == 1 && u32(12) == 64, "golden: version 1, header 64 bytes (little-endian)");
+        check(u32(8) == 2 && u32(12) == 64, "golden: version 2, header 64 bytes (little-endian)");
         check(u64(16) == id.model && u64(24) == id.config, "golden: fingerprints at offsets 16 and 24");
         check(u64(32) == g.size() - 64 - 16, "golden: payload length at offset 32");
         check(u64(40) == 0 && u64(48) == 0, "golden: reserved fields are zero");
@@ -189,6 +193,37 @@ int main() {
         check(session_file_read(good.string(), id, back, read, error), "read succeeds");
         check(read == written, "read reports the file size");
         check(same(original, back), "round trip is identical");
+    }
+    // An old (format v1) file still reads: no block-DC mean and no block-DC checkpoint state, never garbage.
+    // Made by the v1 writer of this fixture (536 bytes, the same model/config identity).
+    {
+        static const char* v1_hex =
+            "5354525345535301010000004000000044443333222211118888777766665555c80100000000"
+            "0000000000000000000000000000000000004ea46483ea4eb255640000000000000065000000"
+            "0000000066000000000000006700000000000000680000000000000069000000000000006a00"
+            "0000000000006b000000000000006c000000000000006d000000000000006e00000000000000"
+            "6f00000000000000700000000000000071000000000000007200000000000000730000000000"
+            "0000740000000000000075000000000000000000000000000000300000000000000001000000"
+            "0000000003000000000000000100000002000000030000000100000000000000010000000000"
+            "0000341200000000000010000000000000001111111111111111111111111111111108000000"
+            "0000000022222222222222220c00000000000000333333333333333333333333040000000000"
+            "0000444444440400000000000000555555550700000000000000000000000000000001000000"
+            "0000000002000000000000000800000000000000020000000000000000010000000000000400"
+            "0000000000000100000000000000080000000000000010000000000000000184078a0d901396"
+            "199c1fa225a82bae08000000000000000285088b0e91149704000000000000000386098c0400"
+            "00000000000004870a8d080000000000000005880b8e1194179aacd267cf93bf3da653545253"
+            "454e4401";
+        std::vector<char> d;
+        auto nib = [](char c) { return c <= '9' ? c - '0' : c - 'a' + 10; };
+        for (size_t i = 0; v1_hex[i] != '\0'; i += 2) d.push_back(char(nib(v1_hex[i]) << 4 | nib(v1_hex[i + 1])));
+        const fs::path p = dir / "v1.bin";
+        spit(p, d);
+        SavedConversation old;
+        size_t read = 0;
+        check(session_file_read(p.string(), id, old, read, error), "a format v1 file reads");
+        check(old.live.ids == std::vector<int32_t>({1, 2, 3}) && old.kv.size() == 1 && old.kv[0].k.size() == 16 &&
+              old.kv[0].mean.empty() && old.live.mf_valid.empty() && old.live.mf_flushed.empty(),
+              "a v1 file restores without block-DC");
     }
     // writing twice produces the same bytes (deterministic format)
     {
@@ -244,7 +279,7 @@ int main() {
     // wrong version: header field patched and header hash recomputed so only the version differs
     {
         auto d = image;
-        uint32_t v = 2; std::memcpy(d.data() + 8, &v, 4);
+        uint32_t v = 3; std::memcpy(d.data() + 8, &v, 4);
         const uint64_t h = session_hash64(d.data(), 56, 0); std::memcpy(d.data() + 56, &h, 8);
         const fs::path p = dir / "ver.bin"; spit(p, d);
         check(rejects(p, id, "version"), "unknown version rejected");
@@ -339,8 +374,9 @@ int main() {
             SessionKvSource s;
             s.format = k.format; s.cells = k.cells; s.heads = k.heads; s.head_dim = k.head_dim;
             s.page_size = k.page_size; s.pooled_rows = k.pooled_rows; s.idx_dim = k.idx_dim;
-            const std::array<const ConversationBuffer*, 5> parts = {&k.k, &k.v, &k.k_scale, &k.v_scale, &k.pooled};
-            for (size_t i = 0; i < 5; ++i) s.sizes[i] = parts[i]->size();
+            const std::array<const ConversationBuffer*, 6> parts = {&k.k, &k.v, &k.k_scale, &k.v_scale, &k.pooled,
+                                                                   &k.mean};
+            for (size_t i = 0; i < parts.size(); ++i) s.sizes[i] = parts[i]->size();
             s.read = [parts](size_t part, size_t offset, void* dst, size_t n) {
                 return parts[part]->read(dst, offset, n);
             };
@@ -526,9 +562,10 @@ int main() {
             l.max_tokens = 1000; l.max_checkpoints = 2; l.max_kv_layers = 3;
             l.geometry = original.geometry;
             l.layer_range = std::make_pair(original.layer_lo, original.layer_hi);
-            l.max_state_bytes = {4099, 77, 301, 64, 8};
+            l.max_state_bytes = {4099, 77, 301, 64, 8, 9, 2 * sizeof(int64_t)};
             for (const auto& k : original.kv)
-                l.max_kv_bytes.push_back({k.k.size(), k.v.size(), k.k_scale.size(), k.v_scale.size(), k.pooled.size()});
+                l.max_kv_bytes.push_back({k.k.size(), k.v.size(), k.k_scale.size(), k.v_scale.size(), k.pooled.size(),
+                                          k.mean.size()});
             return l;
         };
         SavedConversation back;

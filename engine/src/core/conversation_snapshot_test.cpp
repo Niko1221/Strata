@@ -1,6 +1,7 @@
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/core/conversation_file.hpp"
 #include "strata/kernels/kv_q4.hpp"
+#include "strata/kernels/kv_manifold.hpp"
 #include <cuda_runtime.h>
 
 #include <array>
@@ -60,11 +61,13 @@ void cuda_check(cudaError_t e) {
     if (e != cudaSuccess) { std::fprintf(stderr, "CUDA: %s\n", cudaGetErrorString(e)); std::exit(1); }
 }
 struct Fixture {
+    static constexpr int kKvManifold = kKvManifold4;   // manifold_4b with block-DC
     ModelGeometry g;
     QsaState state;
     std::vector<void*> device, host;
     std::array<void*,5> sources{};
     std::array<size_t,5> sizes{};
+    size_t mean_bytes = 0;   // the block-DC mean of one plane
 
     template<class T> void alloc(T*& p, size_t n, bool pinned = false) {
         if (!n) return;
@@ -82,9 +85,12 @@ struct Fixture {
     Fixture(int fmt, int mode, bool single_host = false) {
         auto& st = state;
         st.kv_mode = mode; st.kv_int8 = fmt==kKvInt8; st.kv_q4 = fmt==kKvQ4; st.kv_hybrid = fmt==3;
+        st.kv_manifold_bits = fmt==kKvManifold ? 4 : 0;
         st.n_pages = 24; st.n_slots = mode ? 4 : st.n_pages;
         st.max_cells = st.n_pages * 4; st.idx_pooled_rows = mode==2 ? 2 : st.max_cells/4+2;
-        const size_t per = fmt==kKvQ4 ? kv_q4_bytes_per_head((int)g.head_dim) : g.head_dim*((st.kv_int8 || st.kv_hybrid) ? 1:2);
+        const size_t per = fmt==kKvQ4 ? kv_q4_bytes_per_head((int)g.head_dim)
+                           : fmt==kKvManifold ? kv_manifold_bytes_per_head((int)g.head_dim, 4)
+                           : g.head_dim*((st.kv_int8 || st.kv_hybrid) ? 1:2);
         const size_t rows = st.max_cells*g.n_head_kv, slot_rows = st.n_slots*4*g.n_head_kv;
         sizes = {rows*per, rows*per, fmt==kKvInt8 ? rows*(g.head_dim/64)*2:0,
                  fmt==kKvInt8 ? rows*(g.head_dim/64)*2:0, (size_t)st.idx_pooled_rows*g.idx_key_dim*4};
@@ -111,7 +117,7 @@ struct Fixture {
         if (fmt==3) {
             alloc(st.k_q,sizes[0]); alloc(st.v_q4,sizes[1]); alloc(st.k_scale,sizes[2]);
             sources[0]=st.k_q; sources[1]=st.v_q4; sources[2]=st.k_scale;
-        } else if (fmt==kKvQ4) {
+        } else if (fmt==kKvQ4 || fmt==kKvManifold) {
             alloc(st.k_q4,slot_rows*per); alloc(st.v_q4,slot_rows*per);
             if (mode && single_host) {st.host.k_q4=static_cast<uint8_t*>(mapped[0]); st.host.v_q4=static_cast<uint8_t*>(mapped[1]);}
             else if (mode) {alloc(st.host.k_q4,sizes[0],true); alloc(st.host.v_q4,sizes[1],true);}
@@ -136,6 +142,20 @@ struct Fixture {
         }
         alloc(st.idx_pooled,sizes[4]); sources[4]=st.idx_pooled;
         st.idx_pooled_allocation=st.idx_pooled; st.idx_pooled_allocation_bytes=sizes[4];
+        if (fmt==kKvManifold) {
+            const int64_t blocks=(st.max_cells+kManifoldBlock-1)/kManifoldBlock;
+            mean_bytes=(size_t)blocks*g.n_head_kv*g.head_dim*2;
+            alloc(st.mf_mean_k,mean_bytes); alloc(st.mf_mean_v,mean_bytes);
+            alloc(st.mf_tail_k,(size_t)kManifoldTailSlots*g.n_head_kv*g.head_dim*2);
+            alloc(st.mf_tail_v,(size_t)kManifoldTailSlots*g.n_head_kv*g.head_dim*2);
+            alloc(st.mf_tail_tag,(size_t)kManifoldTailSlots*4);
+            cuda_check(cudaMemset(st.mf_tail_tag,0xFF,(size_t)kManifoldTailSlots*4));
+            alloc(st.mf_valid,(size_t)blocks);
+            cuda_check(cudaMemset(st.mf_valid,0,(size_t)blocks));
+            const size_t sink=(size_t)kManifoldNumSinks*g.n_head_kv*g.head_dim;
+            alloc(st.mf_sink_k,sink*2); alloc(st.mf_sink_v,sink*2); alloc(st.mf_sink_mask,4);
+            cuda_check(cudaMemset(st.mf_sink_mask,0,4));
+        }
         alloc(st.page_table,st.n_pages*4);
         if (mode==1) {
             auto& m=st.map;
@@ -152,6 +172,14 @@ struct Fixture {
             for (size_t j=0;j<data.size();++j) data[j]=(uint8_t)(salt+i*31+j*7+j/257);
             if (!data.empty()) cuda_check(cudaMemcpy(sources[i],data.data(),data.size(),cudaMemcpyDefault));
         }
+        if (mean_bytes) {
+            for (uint16_t** plane : {&state.mf_mean_k, &state.mf_mean_v}) {
+                std::vector<uint8_t> data(mean_bytes);
+                const uint8_t seed = (uint8_t)(salt + (plane == &state.mf_mean_v ? 61 : 47));
+                for (size_t j=0;j<data.size();++j) data[j]=(uint8_t)(seed+j*13+j/251);
+                cuda_check(cudaMemcpy(*plane,data.data(),data.size(),cudaMemcpyDefault));
+            }
+        }
     }
     void fill_after(uint8_t salt, int64_t first_dirty) {
         for (size_t i=0;i<sources.size();++i) {
@@ -164,7 +192,11 @@ struct Fixture {
     ~Fixture() { for (void* p:device) cudaFree(p); for (void* p:host) cudaFreeHost(p); }
 };
 bool equal(const ConversationKv& a,const ConversationKv& b) {
-    return a.k==b.k && a.v==b.v && a.k_scale==b.k_scale && a.v_scale==b.v_scale && a.pooled==b.pooled;
+    return a.k==b.k && a.v==b.v && a.k_scale==b.k_scale && a.v_scale==b.v_scale && a.pooled==b.pooled && a.mean==b.mean;
+}
+bool equal(const ConversationCheckpoint& a, const ConversationCheckpoint& b) {
+    return a.ids==b.ids && a.imgs==b.imgs && a.gdn==b.gdn && a.ple==b.ple && a.tails==b.tails && a.dead==b.dead &&
+           a.block_pos==b.block_pos && a.mf_valid==b.mf_valid && a.mf_flushed==b.mf_flushed && a.used==b.used;
 }
 
 void full_swap(int fmt, size_t a_tokens, size_t b_tokens) {
@@ -455,6 +487,7 @@ void full_session(int fmt, int mode, int experts) {
     check(snap_save(restored,view,ss,g,draft.state,err),"capture restored A");
     check(restored.live.gdn==a.live.gdn && restored.live.ple==a.live.ple && restored.live.tails==a.live.tails &&
           restored.live.dead==a.live.dead && restored.live.block_pos==a.live.block_pos &&
+          restored.live.mf_valid==a.live.mf_valid && restored.live.mf_flushed==a.live.mf_flushed &&
           equal(restored.kv[0],a.kv[0]) && equal(restored.kv[1],a.kv[1]),"whole-session A/B/A exactness including spare key");
     check(ss.ple_prev[0]==64 && ss.ple_prev[1]==65,"PLE token window reconstructed");
     {
@@ -499,7 +532,9 @@ void full_session(int fmt, int mode, int experts) {
         check(equal(got_main,want_main) && equal(got_draft,want_draft),
               "borrowed K/V equals the whole restore's prefix");
         check(got_state.gdn==want_state.gdn && got_state.ple==want_state.ple && got_state.tails==want_state.tails &&
-              got_state.dead==want_state.dead && got_state.block_pos==want_state.block_pos,"the same running state");
+              got_state.dead==want_state.dead && got_state.block_pos==want_state.block_pos &&
+              got_state.mf_valid==want_state.mf_valid && got_state.mf_flushed==want_state.mf_flushed,
+              "the same running state");
         check(untouched.live.ids==a.live.ids && equal(untouched.kv[0],a.kv[0]) && equal(untouched.kv[1],a.kv[1]),
               "the parked image is unchanged");
     }
@@ -584,7 +619,7 @@ void full_session(int fmt, int mode, int experts) {
 int main() {
     int devices=0;
     if (cudaGetDeviceCount(&devices)!=cudaSuccess || !devices) return 77;
-    for (int fmt : std::array<int,4>{kKvF16,kKvInt8,kKvQ4,3}) for (int mode : {0,1,2}) {
+    for (int fmt : std::array<int,5>{kKvF16,kKvInt8,kKvQ4,3,kKvManifold4}) for (int mode : {0,1,2}) {
         if (fmt==3 && mode!=0) continue;
         Fixture f(fmt,mode);
         if (fmt==3) {
@@ -623,6 +658,13 @@ int main() {
             check(equal(a,restored),"A/B/A byte-exact K/V and indexer state");
             uint64_t fingerprint = 0;
             check(conversation_kv_verify(a,f.state,f.g,upto,index,fingerprint,err),"verify restored authoritative and resident bytes without rewriting them");
+            if (fmt==Fixture::kKvManifold && upto>0) {
+                // an image from before block-DC (no mean part) restores into a DC state without DC, never with a stale mean
+                ConversationKv old = a;
+                old.mean = {};
+                check(conversation_kv_restore(old,f.state,f.g,upto,index,err),"an image without block-DC restores");
+                check(conversation_kv_restore(a,f.state,f.g,upto,index,err),"the DC image restores again");
+            }
             {
                 // disk save streams the same bytes as a captured image, without the host copy
                 SessionKvSource src;
@@ -630,8 +672,9 @@ int main() {
                 check(src.format==a.format && src.cells==a.cells && src.heads==a.heads && src.head_dim==a.head_dim &&
                       src.page_size==a.page_size && src.pooled_rows==a.pooled_rows && src.idx_dim==a.idx_dim,
                       "K/V source metadata equals the captured image");
-                const std::array<const ConversationBuffer*,5> parts={&a.k,&a.v,&a.k_scale,&a.v_scale,&a.pooled};
-                for (size_t i=0;i<5;++i) {
+                const std::array<const ConversationBuffer*,6> parts={&a.k,&a.v,&a.k_scale,&a.v_scale,&a.pooled,&a.mean};
+                for (size_t i=0;i<parts.size();++i) {
+                    if (src.sizes[i]==0) continue;
                     check(src.sizes[i]==parts[i]->size(),"K/V source part size");
                     std::vector<uint8_t> got(src.sizes[i]), want(src.sizes[i]);
                     const size_t half=src.sizes[i]/2;   // two reads: offsets are honoured
@@ -653,7 +696,7 @@ int main() {
                 const size_t block=kv_block_bytes(s,fmt)/2;
                 // Codes and scales are separate in INT8; check code bytes here.
                 const size_t code_block=fmt==kKvInt8 ? s.page_size*s.n_head_kv*s.head_dim : block;
-                const void* slots=fmt==kKvQ4?(void*)f.state.k_q4:fmt==kKvInt8?(void*)f.state.k_q:(void*)f.state.k_pool;
+                const void* slots=fmt==kKvQ4||fmt==kKvManifold4?(void*)f.state.k_q4:fmt==kKvInt8?(void*)f.state.k_q:(void*)f.state.k_pool;
                 std::vector<uint8_t> got(code_block);
                 for (int64_t page=b0;page<b1;++page) {
                     cuda_check(cudaMemcpy(got.data(),(const uint8_t*)slots+(page%f.state.n_slots)*code_block,code_block,cudaMemcpyDeviceToHost));
@@ -689,7 +732,7 @@ int main() {
             for (const auto& lengths : std::array<std::array<size_t,2>,3>{{{65,65},{81,37},{37,81}}})
                 full_swap(fmt,lengths[0],lengths[1]);
 #endif
-    for (int fmt : {kKvF16,kKvInt8,kKvQ4}) for (int mode : {0,1}) for (int experts : {256,512})
+    for (int fmt : {kKvF16,kKvInt8,kKvQ4,kKvManifold4}) for (int mode : {0,1}) for (int experts : {256,512})
         full_session(fmt,mode,experts);
     for (int experts : {256,512}) full_session(3,0,experts);
     std::printf("conversation_snapshot_test: %d checks passed\n",checks);
