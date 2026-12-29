@@ -631,7 +631,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
     int P = std::max(1, std::min(kMaxParallelSlots, cfg.bopts.parallel));
     if (cfg.engine_builder) {
         const auto plan = strata::models::inkling2::serve_schedule(
-            {backend.backend_name(), P, backend.batched_dspark_prefill_first(),
+            {backend.backend_name(), backend.stats().max_slots, backend.batched_dspark_prefill_first(),
              backend.supports_shared_checkpoint(), use_dspark,
              spec_tree && backend.supports_batched_dspark(), backend.supports_sampled_spec()},
             cfg.bopts.parallel, cfg.bopts.draft_forced || cfg.draft_mode == "dspark");

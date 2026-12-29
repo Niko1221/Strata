@@ -1343,6 +1343,10 @@ int main(int argc, char** argv) {
         if (const char* e = std::getenv("STRATA_INK_SLOT_CACHE_MIB"); e && *e) cfg.slot_cache_bytes = std::max<long long>(0, std::atoll(e)) * 1048576LL;
     }
 
+    if (cfg.engine_builder && cfg.bopts.kv_prealloc && requested_parallel > 1) {
+        fprintf(stderr, "--kv-prealloc requires a single slot in builder mode\n");
+        return 2;
+    }
     if (cfg.engine_builder && (!mode_serve || requested_parallel != cfg.bopts.parallel)) {
         fprintf(stderr, "--engine-builder requires --serve and 1..%d slots\n", kMaxParallelSlots);
         return 2;

@@ -38,6 +38,9 @@ int main() {
         CHECK(mixed->features.shared_prefix);
         CHECK(serve_schedule(facts, 4, false).decode_rows == 4);
         CHECK(!serve_schedule(facts, 5, false));
+        facts.slots = 2;  // The selected backend fitted fewer slots than requested.
+        CHECK(!serve_schedule(facts, 4, false));
+        facts.slots = 4;
         CHECK(!serve_schedule(facts, 0, false));
         CHECK(!serve_schedule(facts, 1, true));
         facts.dspark = true;

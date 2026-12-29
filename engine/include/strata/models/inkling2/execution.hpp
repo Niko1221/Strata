@@ -2,6 +2,7 @@
 
 #include "strata/execution/engine_builder.hpp"
 
+#include <optional>
 #include <string_view>
 
 namespace strata::models::inkling2 {
