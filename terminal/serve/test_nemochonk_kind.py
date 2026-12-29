@@ -155,6 +155,12 @@ class KindTest(unittest.TestCase):
         self.assertNotIn("predict", StrataEngine.sampling_keys({"strata_predict": [5, "x"]}, nemochonk=True))
         self.assertNotIn("predict", StrataEngine.sampling_keys({"strata_predict": [5]}, ling32=True))
 
+    def test_strata_prefix_reaches_the_engine_as_pin(self):
+        from serve.server import StrataEngine
+        self.assertIn(" pin=25855", StrataEngine.sampling_keys({"strata_prefix": {"tokens": 25855}}, nemochonk=True))
+        for unresolved in ({}, {"tokens": 0}, {"tokens": True}, None):
+            self.assertNotIn("pin=", StrataEngine.sampling_keys({"strata_prefix": unresolved}, nemochonk=True))
+
     def test_sampled_nemochonk_gets_fresh_random_seed_when_omitted(self):
         from serve.server import StrataEngine
         # Greedy requests (temperature omitted or 0) stay untouched (no random seed added).
