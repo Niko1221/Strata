@@ -14684,7 +14684,8 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     spec_k = qwen4_fit.mtp_spec_k((gpu or {}).get("name"))                  # K = 3 on every card (Q4-SMALL's matrix), a per-card override in qwen4_fit.MTP_SPEC_BY_CARD
     args = qwen4_family.gguf_engine_args(trunk, shard2, pack=pack, profile=profile, vision=mmproj, loop=loop_path, ctx=ctx, kv=kv, vram_gb=None if unified else vram_gib, ram_gb=ram_gib, unified=unified, backend=backend, direct_native=(trunk == shard1 and use_direct_native))         # the MTP runtime is a config key, turned into --mtp <rt> --spec 4 --spec-min-p 0.5 (in place of --spec 2) at the start
     cfg = {"exe": engine_exe(eng), "args": args, "cwd": str(ROOT), "tokenizer": str(tokdir), "model_name": qwen4_family.model_key(model), "arch": fam["arch"],
-           "log": str(home() / f"strata-{tag.lower()}.log"), "lib_dirs": lib_dirs, "port": port, "drafting": "off",
+           "log": str(home() / f"strata-{tag.lower()}.log"), "lib_dirs": lib_dirs, "port": port,
+           "drafting": "off" if mtp_rt is None else ("mtp" if mtp_mode == "on" else "auto"),
            **qwen4_family.effort_keys(effort)}
     if backend != "cuda":
         cfg["backend"] = backend
@@ -15268,7 +15269,8 @@ def install_qwen4_metal(a, family, fam, gpu, port, adopted, *, model, ctx, tag, 
     if getattr(a, "kv", None):
         warn("--kv is not used on a Mac: its engine keeps the K/V cache in int8 whatever is asked")
     cfg = {"exe": engine_exe(eng), "args": qwen4_family.metal_engine_args(mp, ple_path, ctx, vision_ok, loop_path, model), "cwd": str(ROOT), "tokenizer": str(mp["pack"] / "tokenizer"), "model_name": qwen4_family.model_key(model),
-           "arch": fam["arch"], "log": str(home() / f"strata-{tag.lower()}.log"), "lib_dirs": lib_dirs, "port": port, "drafting": "off", "backend": "metal", "env": dict(qwen4_family.METAL_ENV),
+           "arch": fam["arch"], "log": str(home() / f"strata-{tag.lower()}.log"), "lib_dirs": lib_dirs, "port": port,
+           "drafting": "off" if not mtp_ok else ("mtp" if mtp_mode == "on" else "auto"), "backend": "metal", "env": dict(qwen4_family.METAL_ENV),
            **qwen4_family.effort_keys(effort)}
     if mtp_ok:
         cfg[qwen4_family.MTP_CONFIG_KEY] = str(mtp_rt_out)
@@ -15793,7 +15795,7 @@ def install_qwen4_main(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
         "log": str(home() / f"strata-{tag.lower()}.log"),
         "lib_dirs": lib_dirs,
         "port": port,
-        "drafting": "off",
+        "drafting": "off" if not mtp_ok else ("mtp" if qwen4_explicit_mtp(a, mtp_mode) else "auto"),
         "env": dict(qwen4_family.MAIN_ENV),
         **qwen4_family.effort_keys(effort),
     }

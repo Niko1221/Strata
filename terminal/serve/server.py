@@ -450,6 +450,9 @@ GPU_FATAL_PHRASES = (
     "launch timed out",
     "device-side assert",
     "device lost",
+    "device_lost",
+    "ur_result_error_device_lost",
+    "ccs job timeout",
     "chat state copy failed",
     "failed to copy chat state",
     "slot copy failed",
@@ -5302,13 +5305,20 @@ def nodraft_retry_args(cfg: dict, exe: str | None, extra: list[str] | None = Non
     was not Auto (the person named a drafter: that start fails with the engine's reason), when the first start has no drafter anyway, or when nothing differs."""
     if hy4_kind.is_hy4(cfg) or inkling_kind.is_inkling(cfg) or ling32_kind.is_ling32(cfg) or nemochonk_kind.is_nemochonk(cfg) or muse_kind.is_muse(cfg) or dsv41_kind.is_dsv41(cfg):
         return None
-    if drafting.normalize(cfg.get("drafting")) != "auto" or "args" not in cfg or drafting.q4_lite_draft_mode(cfg) == "dflash2":
+    is_q4 = qwen4_kind.is_qwen4(cfg)
+    auto_ok = drafting.normalize(cfg.get("drafting")) == "auto" or (is_q4 and qwen4_kind.mtp_auto_asked(cfg))
+    if not auto_ok or "args" not in cfg or drafting.q4_lite_draft_mode(cfg) == "dflash2":
         return None
     try:
         first = engine_args(cfg, exe, announce=False)
         if "--draft" not in first and "--mtp" not in first:
             return None
-        alt = engine_args({**cfg, "drafting": "off"}, exe, announce=False) + list(extra or [])
+        off_cfg = {**cfg, "drafting": "off"}
+        if is_q4:
+            from strata_control import qwen4_family
+            off_cfg["mtp"] = False
+            off_cfg[qwen4_family.MTP_MODE_KEY] = "off"
+        alt = engine_args(off_cfg, exe, announce=False) + list(extra or [])
     except Exception:                                  # noqa: BLE001 - a retry that cannot be worked out is no retry
         return None
     return alt if alt != first + list(extra or []) else None
@@ -5468,7 +5478,9 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     args = conversation_cache_min_tokens_args(args, exe or cfg.get("exe"))
     if qwen4_kind.is_qwen4(cfg):                            # #8413: a Windows PC keeps RAM free from the parked conversations too (the GGUF build's engine; any other start is as it was)
         engine_exe = exe or cfg.get("exe")
-        args = qwen4_kind.ram_floor_args(cfg, args, takes_flag=(lambda flag: engine_has_text(engine_exe, flag.encode())) if engine_exe else None)
+        _takes = (lambda flag: engine_has_text(engine_exe, flag.encode())) if engine_exe else None
+        args = qwen4_kind.ram_floor_args(cfg, args, takes_flag=_takes)
+        args = qwen4_kind.conversation_spill_args(cfg, args, takes_flag=_takes)
     args = conversation_cache_budget_args(args, exe or cfg.get("exe"), announce, cwd=cfg.get("cwd"))
     return draft_costs_args(cfg, learned_profile_args(cfg, args), exe or cfg.get("exe"))
 
@@ -7660,11 +7672,16 @@ class Service:
                     print(f"[strata] idle unload: {e}", flush=True)
         threading.Thread(target=loop, daemon=True).start()
 
-    # ---- Z1: idle 2s speculative warmup of last client's system prompt + formatted history ----
+    # ---- Z1: idle 2s speculative warmup of last client's system prompt + formatted history (fresh engine start ONLY, F2) ----
     def record_warmup_prompt(self, prompt_ids: list[int] | tuple[int, ...] | None) -> None:
-        """Z1: remember the last client's system prompt + formatted history tokens for idle speculative warmup."""
+        """Z1/F2: remember the last client's prompt tokens for fresh-engine warmup after a restart/reload,
+        and mark the current engine generation as having served a real turn so idle warmup NEVER replays the
+        prompt without the assistant's reply and wipes the live KV state."""
         if prompt_ids and len(prompt_ids) >= 16:
             self._last_warmup_prompt = list(prompt_ids)
+        eng = getattr(self, "engine", None)
+        if eng is not None:
+            self._last_real_turn_gen = getattr(eng, "gen", 0)
 
     def _cancel_idle_warmup(self) -> None:
         """Z1: immediately cancel any in-flight speculative warmup when a real request arrives."""
@@ -7673,15 +7690,19 @@ class Service:
             ev.set()
 
     def _run_idle_warmup_once(self, *, now: float | None = None) -> str:
-        """Z1: if idle >= idle_warmup_s with a remembered prompt not yet warmed on this engine generation,
-        run a cancellable 4-token speculative warmup to prefill system prompt + history and warm decode kernels."""
+        """Z1/F2: if idle >= idle_warmup_s on a FRESH engine generation (never after a completed turn on this
+        engine generation), run a cancellable 4-token speculative warmup once to warm decode kernels."""
         if not getattr(self, "idle_warmup_enabled", False) or getattr(self, "idle_warmup_s", 0.0) <= 0:
             return "disabled"
         prompt = getattr(self, "_last_warmup_prompt", None)
         if not prompt or not self.loaded():
             return "nothing"
         cur_gen = getattr(self.engine, "gen", 0)
-        if getattr(self, "_last_warmup_gen", None) == cur_gen and getattr(self, "_last_warmed_len", None) == len(prompt):
+        # F2: NEVER replay the previous prompt on an engine generation that already served a real turn
+        # (doing so rolls the engine's KV state back to before the assistant's reply and drops the reply!).
+        if getattr(self, "_last_real_turn_gen", None) == cur_gen:
+            return "already_warm"
+        if getattr(self, "_last_warmup_gen", None) == cur_gen:
             return "already_warm"
         t_now = time.time() if now is None else now
         if t_now - (getattr(self, "last_request_at", 0.0) or 0.0) < self.idle_warmup_s:
@@ -7696,6 +7717,8 @@ class Service:
         try:
             if not self.loaded() or cancel.is_set():
                 return "cancelled"
+            if getattr(self, "_last_real_turn_gen", None) == cur_gen:
+                return "already_warm"
             gen = self.engine.generate(list(prompt), 4, {"temperature": 0.0}, cancel)
             for _ in gen:
                 if cancel.is_set():

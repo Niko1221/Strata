@@ -1069,6 +1069,10 @@ def exact_default_env(backend=None, *, env: dict | None = None, archs=None, comp
         if not detected:
             return {}
         if all(a == STRIX_HALO_ARCH for a in detected):
+            # F4: Strix Halo GGUFs run in the engine's fast default mode (fast K-build prompt kernels, int8 Q4_K_S,
+            # fast router, +1.67 GiB memory); only `.strata` tiers request HALO_EXACT_ENV.
+            if is_gguf:
+                return {}
             return {} if any(k in have for k in HALO_EXACT_ENV) or not _strix_halo_cards_ok() else dict(HALO_EXACT_ENV)
         rdna_names = (*RDNA23_EXACT_ENV, *XTX_Q4_ENV)
         if all(a == RDNA3_EXACT_ARCH for a in detected):
