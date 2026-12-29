@@ -2253,10 +2253,14 @@ bool PeerExpertTier::init(int peer_dev, int primary_dev, const PeerReadFn& reade
         int last_moe_block = -1;
         for (const auto& c : candidates) last_moe_block = std::max(last_moe_block, c.block);
         std::vector<PeerLayerSpec> sorted = candidates;
-        std::sort(sorted.begin(), sorted.end(), [](const PeerLayerSpec& a, const PeerLayerSpec& b) {
+        const char* sel_env = std::getenv("STRATA_HY4_FLASH_PEER_SELECT");
+        const std::string sel_mode = sel_env ? sel_env : "late";
+        std::sort(sorted.begin(), sorted.end(), [&sel_mode](const PeerLayerSpec& a, const PeerLayerSpec& b) {
+            if (sel_mode == "early") return a.block < b.block;
+            if (sel_mode == "late")  return a.block > b.block;
             const std::size_t sa = a.gate_per + a.up_per + a.down_per;
             const std::size_t sb = b.gate_per + b.up_per + b.down_per;
-            if (sa != sb) return sa > sb;
+            if (sa != sb) return (sel_mode == "light") ? (sa < sb) : (sa > sb);
             return a.block < b.block;
         });
         for (const auto& c : sorted) {
