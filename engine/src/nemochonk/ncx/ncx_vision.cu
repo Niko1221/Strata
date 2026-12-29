@@ -238,15 +238,26 @@ struct GpuVision {
     size_t wscr_elems = 0;
     void* act = nullptr;  // activations (grown on demand)
     size_t act_bytes = 0;
+    bool act_from_arena = false;
+    uint8_t* arena_base = nullptr;
+    size_t arena_bytes = 0;
+    size_t arena_off = 0;
 
     ~GpuVision() {
         cudaSetDevice(dev);
         for (void* p : allocs) cudaFree(p);
-        if (act) cudaFree(act);
+        if (act && !act_from_arena) cudaFree(act);
         if (cb) cublasDestroy(cb);
         if (st) cudaStreamDestroy(st);
     }
     bool dalloc(void** p, size_t bytes, std::string& err) {
+        const size_t aligned = (bytes + 255u) & ~(size_t)255u;
+        if (arena_base && arena_off + aligned <= arena_bytes) {
+            *p = arena_base + arena_off;
+            arena_off += aligned;
+            weight_bytes += bytes;
+            return true;
+        }
         VCK(cudaMalloc(p, bytes));
         allocs.push_back(*p);
         weight_bytes += bytes;
@@ -258,6 +269,14 @@ struct GpuVision {
         VCK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
         VCB(cublasCreate(&cb));
         VCB(cublasSetStream(cb, st));
+#if !defined(STRATA_USE_HIP)
+        if (arena_base && arena_bytes >= (32ull << 20)) {
+            void* cb_ws = nullptr;
+            if (dalloc(&cb_ws, 32ull << 20, err)) {
+                (void)cublasSetWorkspace(cb, cb_ws, 32ull << 20);
+            }
+        }
+#endif
         auto get = [&](const std::string& name, int code) -> const ncx::Tensor* {
             const ncx::Tensor* t = pk.find(name);
             if (!t) err = "vision pack: missing tensor " + name;
@@ -352,11 +371,14 @@ struct GpuVision {
 
     void release_act() {
         if (act) {
-            (void)cudaSetDevice(dev);
-            (void)cudaFree(act);
+            if (!act_from_arena) {
+                (void)cudaSetDevice(dev);
+                (void)cudaFree(act);
+                (void)cudaGetLastError();
+            }
             act = nullptr;
             act_bytes = 0;
-            (void)cudaGetLastError();
+            act_from_arena = false;
         }
     }
 
@@ -409,23 +431,43 @@ struct GpuVision {
         };
         compute_layout(hc);
         if (off > act_bytes) {
-            if (act) cudaFree(act);
+            if (act && !act_from_arena) cudaFree(act);
             act = nullptr;
             act_bytes = 0;
-            cudaError_t me = cudaMalloc(&act, off);
-            while (me == cudaErrorMemoryAllocation && hc > 1) {
-                (void)cudaGetLastError();
-                hc /= 2;
-                while (hc > 1 && (16 % hc)) --hc;
-                compute_layout(hc);
-                me = cudaMalloc(&act, off);
+            act_from_arena = false;
+            const size_t arena_rem = (arena_base && arena_bytes > arena_off) ? (arena_bytes - arena_off) : 0;
+            if (arena_rem > 0) {
+                int ahc = hc;
+                while (off > arena_rem && ahc > 1) {
+                    ahc /= 2;
+                    while (ahc > 1 && (16 % ahc)) --ahc;
+                    compute_layout(ahc);
+                }
+                if (off <= arena_rem) {
+                    hc = ahc;
+                    act = arena_base + arena_off;
+                    act_bytes = off;
+                    act_from_arena = true;
+                } else {
+                    compute_layout(hc);
+                }
             }
-            if (me != cudaSuccess) {
-                (void)cudaGetLastError();
-                err = std::string("CUDA: ") + cudaGetErrorString(me) + " at cudaMalloc(&act, off)";
-                return false;
+            if (!act) {
+                cudaError_t me = cudaMalloc(&act, off);
+                while (me == cudaErrorMemoryAllocation && hc > 1) {
+                    (void)cudaGetLastError();
+                    hc /= 2;
+                    while (hc > 1 && (16 % hc)) --hc;
+                    compute_layout(hc);
+                    me = cudaMalloc(&act, off);
+                }
+                if (me != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    err = std::string("CUDA: ") + cudaGetErrorString(me) + " at cudaMalloc(&act, off)";
+                    return false;
+                }
+                act_bytes = off;
             }
-            act_bytes = off;
         }
         uint8_t* base = (uint8_t*)act;
         float* d_img = (float*)(base + o_img);
@@ -514,6 +556,8 @@ struct NcxVisionImpl {
     bool gpu = false;
     std::string pack_path;
     size_t est_weight_bytes = 0;
+    uint8_t* borrow_base = nullptr;
+    size_t borrow_bytes = 0;
     std::unique_ptr<GpuVision> g;
     std::unique_ptr<ncxv::CpuVision> c;
 };
@@ -578,10 +622,20 @@ void NcxVision::release_scratch() {
     if (impl && impl->g) impl->g->release_act();
 }
 
+void NcxVision::set_borrow_arena(void* dev_ptr, size_t bytes) {
+    if (!impl) return;
+    impl->borrow_base = static_cast<uint8_t*>(dev_ptr);
+    impl->borrow_bytes = dev_ptr ? bytes : 0;
+}
+
 void NcxVision::unload_gpu() {
-    if (impl && impl->g) {
-        impl->g.reset();
-        (void)cudaGetLastError();
+    if (impl) {
+        if (impl->g) {
+            impl->g.reset();
+            (void)cudaGetLastError();
+        }
+        impl->borrow_base = nullptr;
+        impl->borrow_bytes = 0;
     }
 }
 
@@ -619,6 +673,8 @@ bool NcxVision::encode(const float* chw, int h, int w, std::vector<uint16_t>& ou
         gpu->dev = cuda_device;
         gpu->fp32 = fp32_activations;
         gpu->tf32 = allow_tf32;
+        gpu->arena_base = impl->borrow_base;
+        gpu->arena_bytes = impl->borrow_bytes;
         if (gpu->load(pk, err)) {
             impl->g = std::move(gpu);
         } else {

@@ -54,6 +54,9 @@ struct NcxVision {
                 std::string& err, const std::function<bool()>& cancel_fn = {});
     void release_scratch();
     void unload_gpu();          // immediately releases 100% of GPU Vision weights + scratch + cuBLAS
+    // Optional borrowed in-place device arena (e.g. expert-pool tail) so tight GPUs (6-20 GB, CUDA & HIP)
+    // run GPU Vision with 0 VMM churn and 0 cudaMalloc OOM; cleared automatically by unload_gpu().
+    void set_borrow_arena(void* dev_ptr, size_t bytes);
     size_t vram_bytes() const;  // weights + scratch currently held on the GPU
     size_t est_vram_bytes() const;  // estimated weights + scratch needed on GPU when loaded
     size_t ram_bytes() const;   // weights + scratch held in host RAM

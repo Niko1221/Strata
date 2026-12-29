@@ -890,7 +890,10 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                         break;
                     }
                     if (vis->on_gpu() && !vis_ran_gpu) {
-                        vis_borrowed = e.vision_borrow_vram(vis->est_vram_bytes() + (256ull << 20));
+                        void* vis_arena_ptr = nullptr;
+                        size_t vis_arena_bytes = 0;
+                        vis_borrowed = e.vision_borrow_vram(vis->est_vram_bytes() + (512ull << 20), &vis_arena_ptr, &vis_arena_bytes);
+                        if (vis_borrowed && vis_arena_ptr && vis_arena_bytes > 0) vis->set_borrow_arena(vis_arena_ptr, vis_arena_bytes);
                         vis_ran_gpu = true;
                     }
                     if (!vis->encode(chw.data(), ih, iw, emb, gh, gw, verr, stop_req)) {
