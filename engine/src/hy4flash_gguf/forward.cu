@@ -12053,18 +12053,19 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     // D9: Full-resident single-GPU cards (`wk.slices.complete`) need zero async mailboxes and enable
     // whole-token CUDA graph capture/replay automatically whenever --decode-graphs is on!
     const bool peer_tier_active = (wk.peer != nullptr && wk.peer->active());
-    const bool resident_token_graph_eligible = wk.slices.complete && !peer_active &&
+    const bool ssd_kv_active = (opt.cache != nullptr && opt.cache->ssd_spill);
+    const bool resident_token_graph_eligible = wk.slices.complete && !peer_active && !ssd_kv_active &&
         !g_layer_major && nt == 1 && base_pos > 0 && !opt.picture && opt.rope_delta == 0 &&
         !opt.speculative && opt.dfly == nullptr && res != nullptr && opt.cache != nullptr &&
         opt.want_logits && wk.warm && !engram_deferred_wait &&
         opt.on_routing == nullptr && opt.on_routing_top32 == nullptr && opt.on_early_routing == nullptr &&
         opt.on_block == nullptr && opt.teacher_state == nullptr && pt == nullptr && !opt.poison_scratch &&
         opt.decode_graphs && (token_graph_env != 0);
-    const bool token_graph_option = (!peer_active || peer_tier_active) && (token_graph_env > 0);
-    const bool window_graph_option = !peer_active && (window_graph_env >= 0 ? (window_graph_env != 0) : opt.decode_graphs);
+    const bool token_graph_option = (!peer_active || peer_tier_active) && !ssd_kv_active && (token_graph_env > 0);
+    const bool window_graph_option = !peer_active && !ssd_kv_active && (window_graph_env >= 0 ? (window_graph_env != 0) : opt.decode_graphs);
     // The fallback attention loop bakes each query's host length. Capture only geometries that
     // use the merged, device-length implementation in every block.
-    bool verify_geometry = verify_prepare;
+    bool verify_geometry = verify_prepare && !ssd_kv_active;
     if (verify_geometry && nt > 1) {
         for (int il = 0; il < n_blocks; ++il) {
             const auto* kb = gg.info(blk(il) + "attn_k_b.weight");
@@ -13694,8 +13695,9 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             // The resident stripes for every verify window, MTP's and Dfly's: the same per-entry arithmetic
             // as the token loop, one launch a stage. An explicit DFLY_MOE_WINDOW/WIDE request keeps the loop
             // it asks for; STRATA_HY4_FLASH_RESIDENT_STRIPES=0 turns the stripes off for both.
-            mw.verify_exact = (opt.decode_equivalent || (opt.exact_columns && !moe_window && !moe_wide)) &&
-                              nt <= (opt.wide_verify ? own::kWideMaxTokens : 8);
+            mw.verify_exact = ((opt.decode_equivalent || (opt.exact_columns && !moe_window && !moe_wide)) &&
+                               nt <= (opt.wide_verify ? own::kWideMaxTokens : 8)) ||
+                              (nt == 1 && opt.dfly != nullptr);
             mw.context_n_tok = opt.exact_columns ? 1 : 0;
             mw.exact_window = moe_window;
             mw.exact_wide = moe_wide;
