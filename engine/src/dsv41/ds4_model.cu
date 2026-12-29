@@ -8706,13 +8706,13 @@ struct Model::Impl {
             for (int64_t x : t->shape) n_el *= (size_t) x;
             return dst == nullptr || read_bf16(*t, n_el, dst);
         };
-        // Vision placement policy: explicit --vision-mode cpu|gpu overrides; default "auto" uses CPU (0 VRAM)
-        // on discrete cards < 22 GiB and GPU on >= 22 GiB discrete cards or UMA/integrated GPUs.
+        // Universal ALL-GPU Dynamic Elastic Vision policy: explicit --vision-mode cpu|gpu overrides; default "auto"
+        // enables elastic GPU vision on ALL discrete GPUs (6..96 GB) + UMA via lazy in-place expert-tail lend
+        // (0 MiB idle VRAM on discrete GPUs; automatic CPU fallback if VRAM + lendable tail cannot fit ViT).
         const bool integ = gpu_integrated(d.id);
-        const bool use_cpu = o.vision_mode == "cpu" ||
-                             (o.vision_mode != "gpu" && !integ && d.total < (22ull << 30));
-        // lazy: the reserve every GPU keeps free is what the tower takes its graphics memory from for a picture turn
-        const int64_t lazy_reserve = !use_cpu && o.vision_lazy && !integ ? o.reserve_mib : -1;
+        const bool use_cpu = (o.vision_mode == "cpu");
+        // lazy on all discrete GPUs (0 MiB startup/idle VRAM; expert-tail lend supplies room when needed)
+        const int64_t lazy_reserve = !use_cpu && o.vision_lazy && !integ ? std::max<int64_t>(o.reserve_mib, 0) : -1;
         if (!vt.load(vg, d.id, read, err, lazy_reserve, use_cpu)) return false;
         if (vt.lazy())
             vt.set_lender([this](size_t bytes, uint8_t*& base, std::string& e) { return vision_lend(bytes, base, e); },
@@ -8746,6 +8746,24 @@ struct Model::Impl {
         std::vector<uint16_t> rows;
         int nh = 0, nw = 0;
         if (!vt.encode(rgb, w, h, rows, nh, nw, err)) return false;
+        // Immediate post-encode VRAM reclaim whenever experts were borrowed or VRAM is partial (0% decode regression);
+        // keep warm ONLY when all experts fit with >= ViT + 1 GiB free or on UMA.
+        if (vt.lazy() && vt.resident()) {
+            bool warm_keep = false;
+            if (!vt.on_loan()) {
+                bool all_res = true;
+                for (const Layer& l : L) {
+                    if (!l.mtp && l.n_slots < l.n_exp) { all_res = false; break; }
+                }
+                if (all_res) {
+                    size_t fb = 0, tb = 0;
+                    if (cudaSetDevice(devs[0].id) == cudaSuccess && cudaMemGetInfo(&fb, &tb) == cudaSuccess) {
+                        warm_keep = fb >= vt.device_bytes() + (1ull << 30);
+                    }
+                }
+            }
+            if (!warm_keep) vt.release_device();
+        }
         const size_t D = (size_t) g.dim;
         span.resize(((size_t) nh * (nw + 1) + 2) * D);
         uint16_t* o = span.data();

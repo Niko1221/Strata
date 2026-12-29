@@ -428,7 +428,9 @@ inline bool should_use_host_sparse_kv(size_t global_mem, size_t vram_allocated_b
     return kv_bytes > limit_bytes;
 }
 inline bool default_vision_cpu_for_vram(size_t global_mem) {
-    return global_mem < kVram24GbFloorBytes;
+    // Universal ALL-GPU Dynamic Elastic Vision (v0.2.47): all GPUs default to GPU Vision
+    // (0 MiB idle VRAM via per-image transient staging arena), falling back to CPU only on OOM or 0 VRAM.
+    return global_mem == 0;
 }
 // A1: Match HIP's < 36 GiB threshold so 32 GB Arc Pro B70 & 24 GB Arc Pro B60 free +5.5 GiB VRAM for hot experts
 // AND move dense BF16 trunk GEMMs onto 0 B-spill Xe2 packed Q8_0 16x32 XMX DPAS!

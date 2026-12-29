@@ -44,13 +44,18 @@ struct NcxVision {
     bool allow_tf32 = false;
 
     bool load(const std::string& vision_pack, bool use_gpu, std::string& err);
+    // Universal ALL-GPU Dynamic Elastic Vision (v0.2.47): validates pack and estimates VRAM footprint
+    // while holding 0 MiB VRAM/RAM until the first image encode request.
+    bool prepare_lazy(const std::string& vision_pack, bool use_gpu, std::string& err);
     // rgb_chw_normalized: [3, h, w] float, already normalised; h, w multiples of 28.
     // out_bf16: n_tokens*3072 bf16 bit patterns; grid_h = h/28, grid_w = w/28 (merged grid).
     // cancel_fn: optional callback polled at layer boundaries; returns true to abort promptly (#11394).
     bool encode(const float* rgb_chw_normalized, int h, int w, std::vector<uint16_t>& out_bf16, int& grid_h, int& grid_w,
                 std::string& err, const std::function<bool()>& cancel_fn = {});
     void release_scratch();
-    size_t vram_bytes() const;  // weights + scratch held on the GPU
+    void unload_gpu();          // immediately releases 100% of GPU Vision weights + scratch + cuBLAS
+    size_t vram_bytes() const;  // weights + scratch currently held on the GPU
+    size_t est_vram_bytes() const;  // estimated weights + scratch needed on GPU when loaded
     size_t ram_bytes() const;   // weights + scratch held in host RAM
     bool on_gpu() const;
     // per-stage times (ms) of the last encode: [0] patch+ln_pre, [1] 30 layers, [2] merger+adapter, [3] total
@@ -59,8 +64,8 @@ struct NcxVision {
     std::unique_ptr<NcxVisionImpl> impl;
 };
 
-// Owner rule: GPU when the device has >= 24 GB (cards sold as 24 GB report ~23.5 GiB, so the cut is 22 GiB) or is an
-// integrated/UMA device; otherwise CPU. mode: "auto" (default), "gpu", "cpu".
+// Universal ALL-GPU policy (v0.2.47): GPU on all CUDA/HIP devices (including UMA and < 24 GB cards via
+// elastic on-demand load + immediate post-encode unload); CPU only if mode == "cpu" or no GPU is available.
 bool ncx_vision_pick_gpu(const std::string& mode, int cuda_device, std::string* why = nullptr);
 
 // Load an image file (PNG/JPEG/BMP/... via stb_image), composite alpha on white, resize (bicubic, PIL-style

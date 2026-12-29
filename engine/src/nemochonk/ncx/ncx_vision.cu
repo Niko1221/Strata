@@ -513,6 +513,7 @@ void GpuVision::ncxv_f32_to_bf16(const float* a, bf16* b, size_t cnt) { k_f32_to
 struct NcxVisionImpl {
     bool gpu = false;
     std::string pack_path;
+    size_t est_weight_bytes = 0;
     std::unique_ptr<GpuVision> g;
     std::unique_ptr<ncxv::CpuVision> c;
 };
@@ -520,17 +521,37 @@ struct NcxVisionImpl {
 NcxVision::NcxVision() {}
 NcxVision::~NcxVision() {}
 
-bool NcxVision::load(const std::string& vision_pack, bool use_gpu, std::string& err) {
+bool NcxVision::prepare_lazy(const std::string& vision_pack, bool use_gpu, std::string& err) {
     err.clear();
     impl.reset(new NcxVisionImpl());
     impl->pack_path = vision_pack;
     ncx::Pack pk;
-    if (!pk.open(vision_pack, err)) return false;
-    if (!pk.find("vision_encoder.patch_conv.weight")) {
-        err = "not a Vision pack (no vision_encoder.patch_conv.weight): " + vision_pack;
+    if (!pk.open(vision_pack, err)) {
+        impl.reset();
         return false;
     }
+    if (!pk.find("vision_encoder.patch_conv.weight")) {
+        err = "not a Vision pack (no vision_encoder.patch_conv.weight): " + vision_pack;
+        impl.reset();
+        return false;
+    }
+    size_t tot_w = 0, max_elems = 0;
+    for (const auto& kv : pk.tensors) {
+        tot_w += kv.second.bytes;
+        max_elems = std::max(max_elems, kv.second.numel());
+    }
+    impl->est_weight_bytes = tot_w + max_elems * (fp32_activations ? 4u : 2u) + (128ull << 20);
     impl->gpu = use_gpu;
+    return true;
+}
+
+bool NcxVision::load(const std::string& vision_pack, bool use_gpu, std::string& err) {
+    if (!prepare_lazy(vision_pack, use_gpu, err)) return false;
+    ncx::Pack pk;
+    if (!pk.open(vision_pack, err)) {
+        impl.reset();
+        return false;
+    }
     if (use_gpu) {
         impl->g.reset(new GpuVision());
         impl->g->dev = cuda_device;
@@ -557,6 +578,13 @@ void NcxVision::release_scratch() {
     if (impl && impl->g) impl->g->release_act();
 }
 
+void NcxVision::unload_gpu() {
+    if (impl && impl->g) {
+        impl->g.reset();
+        (void)cudaGetLastError();
+    }
+}
+
 bool NcxVision::encode(const float* chw, int h, int w, std::vector<uint16_t>& out, int& grid_h, int& grid_w, std::string& err,
                        const std::function<bool()>& cancel_fn) {
     err.clear();
@@ -569,29 +597,48 @@ bool NcxVision::encode(const float* chw, int h, int w, std::vector<uint16_t>& ou
         return false;
     }
     grid_h = h / 28, grid_w = w / 28;
+    auto ensure_cpu = [&](std::string& cerr) -> bool {
+        if (impl->c) return true;
+        ncx::Pack pk;
+        if (!pk.open(impl->pack_path, cerr)) return false;
+        auto cpu = std::make_unique<ncxv::CpuVision>();
+        cpu->threads = threads;
+        cpu->round_bf16 = !fp32_activations;
+        if (!cpu->load(pk, cerr)) return false;
+        impl->c = std::move(cpu);
+        return true;
+    };
     if (!impl->gpu) {
+        if (!ensure_cpu(err)) return false;
         return impl->c->encode(chw, h, w, out, last_ms, err, cancel_fn);
     }
-    if (impl->g->encode(chw, h, w, out, last_ms, err, cancel_fn)) return true;
-    (void)cudaGetLastError();  // Issue #11586: never leave a sticky CUDA/HIP error after vision failure
-    if (err == "cancelled") return false;
-    // Issue #11378: automatic CPU fallback if GPU vision OOMs on a large image (disable via NCX_VISION_NO_CPU_FALLBACK=1)
-    const bool no_cpu_fb = std::getenv("NCX_VISION_NO_CPU_FALLBACK") && std::atoi(std::getenv("NCX_VISION_NO_CPU_FALLBACK")) != 0;
-    if (!no_cpu_fb && err.find("out of memory") != std::string::npos && !impl->pack_path.empty()) {
-        impl->g->release_act();
-        std::fprintf(stderr, "[ncx] GPU vision OOM (%s); falling back to CPU vision for %dx%d\n", err.c_str(), w, h);
-        if (!impl->c) {
-            ncx::Pack pk;
-            std::string cerr;
-            if (pk.open(impl->pack_path, cerr)) {
-                auto cpu = std::make_unique<ncxv::CpuVision>();
-                cpu->threads = threads;
-                cpu->round_bf16 = !fp32_activations;
-                if (cpu->load(pk, cerr)) impl->c = std::move(cpu);
-            }
+    if (!impl->g) {
+        ncx::Pack pk;
+        if (!pk.open(impl->pack_path, err)) return false;
+        auto gpu = std::make_unique<GpuVision>();
+        gpu->dev = cuda_device;
+        gpu->fp32 = fp32_activations;
+        gpu->tf32 = allow_tf32;
+        if (gpu->load(pk, err)) {
+            impl->g = std::move(gpu);
+        } else {
+            (void)cudaGetLastError();
+            gpu.reset();
         }
-        if (impl->c) {
-            std::string cerr;
+    }
+    if (impl->g) {
+        if (impl->g->encode(chw, h, w, out, last_ms, err, cancel_fn)) return true;
+        (void)cudaGetLastError();  // Issue #11586: never leave a sticky CUDA/HIP error after vision failure
+        if (err == "cancelled") return false;
+    }
+    // Issue #11378 + v0.2.47 elastic fallback: automatic CPU fallback if GPU vision load/encode OOMs (disable via NCX_VISION_NO_CPU_FALLBACK=1)
+    const bool no_cpu_fb = std::getenv("NCX_VISION_NO_CPU_FALLBACK") && std::atoi(std::getenv("NCX_VISION_NO_CPU_FALLBACK")) != 0;
+    if (!no_cpu_fb && !impl->pack_path.empty() &&
+        (err.find("out of memory") != std::string::npos || err.find("CUDA:") != std::string::npos || !impl->g)) {
+        if (impl->g) impl->g->release_act();
+        std::fprintf(stderr, "[ncx] GPU vision OOM/unavailable (%s); falling back to CPU vision for %dx%d\n", err.c_str(), w, h);
+        std::string cerr;
+        if (ensure_cpu(cerr)) {
             if (impl->c->encode(chw, h, w, out, last_ms, cerr, cancel_fn)) {
                 err.clear();
                 return true;
@@ -603,12 +650,16 @@ bool NcxVision::encode(const float* chw, int h, int w, std::vector<uint16_t>& ou
 }
 
 size_t NcxVision::vram_bytes() const {
-    if (!impl || !impl->gpu) return 0;
+    if (!impl || !impl->gpu || !impl->g) return 0;
     return impl->g->weight_bytes + impl->g->act_bytes;
 }
-size_t NcxVision::ram_bytes() const {
+size_t NcxVision::est_vram_bytes() const {
     if (!impl) return 0;
-    return impl->gpu ? 0 : impl->c->ram_bytes();
+    return impl->est_weight_bytes;
+}
+size_t NcxVision::ram_bytes() const {
+    if (!impl || !impl->c) return 0;
+    return impl->c->ram_bytes();
 }
 bool NcxVision::on_gpu() const { return impl && impl->gpu; }
 
@@ -633,10 +684,12 @@ bool ncx_vision_pick_gpu(const std::string& mode, int dev, std::string* why) {
         return false;
     }
     const double gib = (double)pr.totalGlobalMem / (1024.0 * 1024.0 * 1024.0);
-    const bool g = pr.integrated || gib >= 22.0;
+    // Universal ALL-GPU Dynamic Elastic Vision (v0.2.47): ALL GPUs (6-96 GB + UMA) run GPU Vision on demand
+    // with 0 MiB idle VRAM and immediate post-encode release; CPU fallback activates only on OOM or --vision-mode cpu.
+    const bool g = true;
     if (why) {
         char b[160];
-        std::snprintf(b, sizeof b, "%s %.1f GiB%s -> %s", pr.name, gib, pr.integrated ? " (integrated/UMA)" : "", g ? "gpu" : "cpu");
+        std::snprintf(b, sizeof b, "%s %.1f GiB%s -> gpu (elastic)", pr.name, gib, pr.integrated ? " (integrated/UMA)" : "");
         *why = b;
     }
     return g;

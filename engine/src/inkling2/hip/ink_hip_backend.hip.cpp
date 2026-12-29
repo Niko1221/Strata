@@ -6974,8 +6974,39 @@ public:
 
     bool encode_image(const ImageRec& img, std::vector<float>& out_embeds, std::string& err) override {
         if (opts_.vision_path.empty()) return false;
+        int64_t borrowed_chunks = 0;
+        auto restore_borrowed = [&]() {
+            if (borrowed_chunks > 0) {
+                (void)elastic_regrow(borrowed_chunks, /*allow_os=*/true);
+                borrowed_chunks = 0;
+            }
+        };
         if (!vision_.loaded) {
-            if (!load_vision_gpu(opts_.vision_path, err)) return false;
+            if (!mem_info_.is_uma && elastic_.active() && !elastic_off_) {
+                size_t vf = 0, vt = 0;
+                if (hipMemGetInfo(&vf, &vt) == hipSuccess) {
+                    const size_t est_need = 1024ull << 20;
+                    if (vf < est_need) {
+                        const uint64_t gran = strata::core::vmm_granularity();
+                        if (gran > 0) {
+                            const int64_t want = static_cast<int64_t>((est_need - vf + (64ull << 20) + gran - 1) / gran);
+                            const int64_t got = shed_experts_for_chunks(want, stream_);
+                            for (int64_t i = 0; i < got; ++i) {
+                                const strata::core::VmmChunk h = elastic_.take_donated_chunk();
+                                if (h == 0) break;
+                                strata::core::vmm_chunk_free(h);
+                                ++borrowed_chunks;
+                            }
+                        }
+                    }
+                }
+            }
+            if (!load_vision_gpu(opts_.vision_path, err)) {
+                vision_.release();
+                (void)hipGetLastError();
+                restore_borrowed();
+                return false;
+            }
         }
         const VitCfg& vc = vision_.info.c;
         const int merge = vc.merge;
@@ -7081,6 +7112,9 @@ public:
             !hip_ok(alloc_gpu_buffer(d_mid, static_cast<size_t>(n_tok) * vc.proj_hidden * 4, mem_info_.is_uma), "vit mid", err) ||
             !hip_ok(alloc_gpu_buffer(d_out, static_cast<size_t>(n_tok) * vc.out_hidden * 4, mem_info_.is_uma), "vit out", err)) {
             cleanup_img();
+            vision_.release();
+            (void)hipGetLastError();
+            restore_borrowed();
             return false;
         }
 
@@ -7151,6 +7185,19 @@ public:
         const bool ok = hip_ok(hipMemcpyAsync(out_embeds.data(), d_out.dev_ptr, out_embeds.size() * 4, hipMemcpyDeviceToHost, stream_), "vit D2H", err)
                      && hip_ok(hipStreamSynchronize(stream_), "vit sync", err);
         cleanup_img();
+        size_t vis_bytes = 0;
+        for (const auto& kv : vision_.w_bf16) vis_bytes += kv.second.bytes;
+        for (const auto& kv : vision_.w_f32) vis_bytes += kv.second.bytes;
+        size_t vf_post = 0, vt_post = 0;
+        const bool have_mem = (hipMemGetInfo(&vf_post, &vt_post) == hipSuccess);
+        const bool all_res = (vram_experts_loaded_ == adj_dir_.size()) && (elastic_n_evicted_ == 0);
+        const bool warm_keep = ok && borrowed_chunks == 0 &&
+                               (mem_info_.is_uma || (all_res && have_mem && vf_post >= vis_bytes + (1ull << 30)));
+        if (!ok || !warm_keep) {
+            vision_.release();
+            (void)hipGetLastError();
+            restore_borrowed();
+        }
         return ok;
     }
 
