@@ -523,7 +523,8 @@ static void mtp_chain(Spec2& S, int y_cur, int rem, std::vector<int>& chain, std
         const double ts = now_s();
         const int prev_tok = chain.back();
         const ncx::MtpProxyResult pr = e.mtp_draft_step(&prev_tok, m.mpos + (d - 1), d + 1);
-        S.mtp_step_ms = 0.8 * S.mtp_step_ms + 0.2 * (1e3 * (now_s() - ts));
+        const double step_dt = 1e3 * (now_s() - ts);
+        if (step_dt < 10.0) S.mtp_step_ms = 0.8 * S.mtp_step_ms + 0.2 * step_dt;  // ignore one-time graph-capture spikes
         chain.push_back(pr.tok);
         probs.push_back(pr.prob);
         const int bd = Spec2::prob_bin(pr.prob);
@@ -579,7 +580,7 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
             const double t0 = now_s();
             mtp_chain(S, y_cur, budget, ch, pr);
             const double dt = 1e3 * (now_s() - t0);
-            S.mtp_draft_ms = 0.8 * S.mtp_draft_ms + 0.2 * dt;
+            if (dt < 15.0) S.mtp_draft_ms = 0.8 * S.mtp_draft_ms + 0.2 * dt;  // ignore one-time graph-capture spikes
             mtp_cell_done = true;
             const int mtp_len = (int)ch.size();
             // Free suffix tail extension: if the MTP chain is confident and re-enters prompt/history text,
