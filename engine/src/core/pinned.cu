@@ -290,7 +290,8 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
     // [gate | up | down] role is ~512-614 KiB), so per-slice placement needs 4 KB pages - the same reason the
     // Linux twin asks for MADV_NOHUGEPAGE.  A host or pack the placement cannot serve keeps its large pages.
     const bool numa_arena = numa_placeable && numa_arena_usable(bytes);
-    if (large > 0 && std::getenv("STRATA_NO_LARGEPAGES") == nullptr && !numa_arena) {
+    if (large > 0 && std::getenv("STRATA_NO_LARGEPAGES") == nullptr && !numa_arena &&
+        bytes > 0 && bytes <= (uint64_t) SIZE_MAX - 2 * (uint64_t) large) {
         // MEM_LARGE_PAGES requires the allocation size to be an exact multiple of the large page size -
         // anything else is ERROR_INVALID_PARAMETER (87), which reads like a privilege problem but is not.
         // Round up: the slack is under 2 MB and the tail stays unused.
@@ -307,17 +308,24 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
         void* rsv = VirtualAlloc(nullptr, lbytes + large, MEM_RESERVE, PAGE_READWRITE);
         if (rsv) {
             // MEM_LARGE_PAGES commits must be large-page-aligned; MEM_RESERVE only guarantees 64 KB granular.
+            // Store `rsv` in `mapping_base` so release() frees the original reservation instead of `lbase`
+            // (VirtualFree(lbase, 0, MEM_RELEASE) fails with ERROR_INVALID_ADDRESS = 487 when rsv % large != 0).
             uint8_t* lbase = (uint8_t*) (((uintptr_t) rsv + (uintptr_t) large - 1) & ~((uintptr_t) large - 1));
-            const SIZE_T kChunk = (SIZE_T) 1 << 29;   // 512 MiB a piece: 1/40th of the arena per commit
+            const SIZE_T kChunk = (std::max)(large, (((SIZE_T) 1 << 29) / large) * large);   // 512 MiB a piece
             SIZE_T done = 0;
-            for (; done < lbytes; done += kChunk) {
+            SIZE_T pieces = 0;
+            for (; done < lbytes; ) {
                 const SIZE_T part = (std::min)(kChunk, lbytes - done);
                 if (VirtualAlloc(lbase + done, part, MEM_COMMIT | MEM_LARGE_PAGES, PAGE_READWRITE) == nullptr) break;
+                done += part;
+                ++pieces;
             }
             if (done >= lbytes) {
+                mapping_base = rsv;
+                mapping_bytes = lbytes + large;
                 got = PageBacking::LargePages;
                 note = "large pages (" + std::to_string((unsigned long long) large) + " B, " +
-                       std::to_string((unsigned long long) (lbytes / kChunk)) + " pieces)";
+                       std::to_string((unsigned long long) pieces) + " pieces)";
                 return lbase;
             }
             // 1450 (ERROR_NO_SYSTEM_RESOURCES) is the large-page pool saying no, 87 is a size that is not a
@@ -338,6 +346,8 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
         note = "large pages skipped (STRATA_NUMA_ARENA=1); using 4 KB pages";
     } else if (std::getenv("STRATA_NO_LARGEPAGES") != nullptr) {
         note = "large pages skipped (STRATA_NO_LARGEPAGES); using 4 KB pages";
+    } else if (bytes == 0 || (large > 0 && bytes > (uint64_t) SIZE_MAX - 2 * (uint64_t) large)) {
+        note = "large pages skipped (allocation size out of range for alignment); using 4 KB pages";
     } else {
         note = "this system has no large-page minimum; using 4 KB pages";
     }
