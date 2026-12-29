@@ -1,6 +1,7 @@
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/core/env_flag.hpp"
 #include "strata/kernels/native_qsa_indexer.hpp"
+#include "strata/kernels/kv_manifold.hpp"
 #include "conversation_checked.hpp"
 #include "conversation_copy.hpp"
 #include "conversation_trace.hpp"
@@ -123,7 +124,7 @@ bool metadata_bytes(const ConversationCheckpoint& c, size_t& total) {
     if (!product(ids, {c.ids.size(), sizeof(int32_t)}) ||
         !product(images, {c.imgs.size(), sizeof(ConversationImageKey)})) return false;
     for (size_t n : {ids, images, ckpt_gdn(c).size(), ckpt_ple(c).size(), ckpt_tails(c).size(), ckpt_dead(c).size(),
-                     ckpt_block_pos(c).size()})
+                     ckpt_block_pos(c).size(), c.mf_valid.size(), c.mf_flushed.size() * sizeof(int64_t)})
         if (!add(total, n)) return false;
     return true;
 }
@@ -170,6 +171,18 @@ bool conversation_session_sizes(const ModelGeometry& g, const SessionState& ss, 
         return fail(error, "invalid session layer carve");
     // z.gdn is n_gdn whole rows; the session holds gdn_alloc of them (all of them for the default full range)
     z.gdn = n_gdn > 0 ? z.gdn / (size_t) n_gdn * (size_t) ss.gdn_alloc : 0;
+    // ManifoldKV block-DC: one valid byte per 64-token block of the K/V capacity, and one flush cursor per owned
+    // QSA layer.  Zero when this session's layers carry no DC arrays (no mean buffer to describe).
+    z.mf_valid = 0;
+    z.mf_flushed = 0;
+    if (ss.qsa_states != nullptr)
+        for (int64_t j = 0; j < ss.qsa_alloc; ++j) {
+            if (ss.qsa_states[ss.qsa_ord0 + j].mf_valid == nullptr) continue;
+            z.mf_valid = (size_t) ((std::max<int64_t>(0, ss.max_cells) + strata::kernels::kManifoldBlock - 1) /
+                                   strata::kernels::kManifoldBlock);
+            z.mf_flushed = sizeof(int64_t);
+            break;
+        }
     return true;
 }
 
@@ -182,6 +195,12 @@ bool conversation_checkpoint_validate(const ConversationCheckpoint& c, const Ses
         ckpt_tails(c).size() != layers * z.tail || ckpt_dead(c).size() != layers * z.dead ||
         ckpt_block_pos(c).size() != layers * z.block_pos || !image_keys(c.imgs, c.ids.size()))
         return fail(error, "invalid checkpoint running-state payload");
+    // The block-DC parts are absent from an image saved without DC (an old file, --kv-dc off): it restores the
+    // sequence without DC.  When present they are exactly one valid array and one cursor per owned layer.
+    if (!c.mf_valid.empty() &&
+        (z.mf_valid == 0 || c.mf_valid.size() != layers * z.mf_valid || c.mf_flushed.size() != layers))
+        return fail(error, "invalid checkpoint block-DC payload");
+    if (c.mf_valid.empty() != c.mf_flushed.empty()) return fail(error, "invalid checkpoint block-DC payload");
     return true;
 }
 
@@ -344,6 +363,8 @@ bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const Mo
     const long rf0 = atr ? conversation_trace::thread_minflt() : 0;
     c.gdn.resize(z.gdn); c.ple.resize(ss.ple_hist ? z.ple : 0);
     c.tails.resize(layers * z.tail); c.dead.resize(layers * z.dead); c.block_pos.resize(layers * z.block_pos);
+    c.mf_valid.resize(layers * z.mf_valid);
+    c.mf_flushed.resize(z.mf_valid ? layers : 0);
     if (atr) std::fprintf(stderr, "strata parktrace: save vectors %s, resize %.2f ms, %ld faults, gdn %zu MB at %p (%s)\n", ready ? "ready" : "fresh",
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - r0).count(),
         conversation_trace::thread_minflt() - rf0, c.gdn.size() >> 20, (const void*) c.gdn.data(), conversation_trace::where(c.gdn.data()));
@@ -419,6 +440,17 @@ bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const Mo
     if (!staged && !copy(c.gdn.data(), ss.gdn_state, c.gdn.size(), error)) return false;
     const auto s0 = std::chrono::steady_clock::now();
     const bool ok = [&] {
+        // The block-DC flags first: the gather below returns early when it takes the small vectors.
+        for (size_t j = 0; j < layers && z.mf_valid; ++j) {
+            const auto& st = owned(ss, j);
+            // The device valid flags, not the host cursor: they are what attention reads.
+            if (st.mf_valid != nullptr) {
+                if (!copy(c.mf_valid.data() + j * z.mf_valid, st.mf_valid, z.mf_valid, error)) return false;
+            } else {
+                std::memset(c.mf_valid.data() + j * z.mf_valid, 0, z.mf_valid);
+            }
+            c.mf_flushed[j] = st.mf_flushed;
+        }
         // STRATA_CKPT_GATHER=1: the small vectors through one device gather and one copy (else one copy each)
         if (ckpt_gather_on()) {
             const int r = ckpt_gather_small(c, ss, z, layers, error);
@@ -485,11 +517,51 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
         if (!copy(ss.gdn_state, cgdn.data(), cgdn.size(), error)) return false;
     }
     if (!copy(ss.ple_hist, cple.data(), cple.size(), error)) return false;
-    for (size_t j = 0; j < owned_qsa(ss); ++j) {
+    const size_t layers = owned_qsa(ss);
+    const int64_t blocks = ((int64_t) c.ids.size() + strata::kernels::kManifoldBlock - 1) / strata::kernels::kManifoldBlock;
+    for (size_t j = 0; j < layers; ++j) {
         const auto& st = owned(ss, j);
         if (!copy(st.idx_tail, ctails.data() + j * z.tail, z.tail, error) ||
             !copy(st.idx_dead, cdead.data() + j * z.dead, z.dead, error) ||
             !copy(st.idx_block_pos, cblock_pos.data() + j * z.block_pos, z.block_pos, error)) return false;
+        if (z.mf_valid && st.mf_valid != nullptr) {
+            if (c.mf_valid.size() == layers * z.mf_valid) {
+                // The device valid flags, then the cursor clamped to what this checkpoint holds: blocks at or past
+                // its last block are regenerated, so their means and flags are dropped (the block holding the last
+                // token keeps its mean - its restored rows were encoded with it - and is never flushed again).
+                // Blocks below the checkpoint's end also keep a valid flag the live pools already hold: appends
+                // after the checkpoint was taken (the rest of that prompt, its decode) flushed its partial last
+                // block in the cells still resident here, and rewinding that flag to the checkpoint's snapshot
+                // would read those mean-subtracted rows without their mean (a needle in that block is lost).
+                // The merge is per block: a plain-encoded row ignores the flag (its gate bit is off), so a flag
+                // kept from the live pools can only restore the mean a flushed row here was encoded with.
+                const int64_t live_flushed = st.mf_flushed;
+                const int64_t keep = std::min<int64_t>(blocks, (int64_t) z.mf_valid);
+                std::vector<uint8_t> live_valid;
+                if (keep > 0) {
+                    live_valid.resize((size_t) keep);
+                    if (!copy(live_valid.data(), st.mf_valid, (size_t) keep, error)) return false;
+                }
+                if (!copy(st.mf_valid, c.mf_valid.data() + j * z.mf_valid, z.mf_valid, error)) return false;
+                if (keep > 0) {
+                    std::vector<uint8_t> merged((size_t) keep);
+                    const uint8_t* saved = c.mf_valid.data() + j * z.mf_valid;
+                    for (int64_t b = 0; b < keep; ++b) merged[(size_t) b] = saved[b] | live_valid[(size_t) b];
+                    if (!copy(st.mf_valid, merged.data(), (size_t) keep, error)) return false;
+                }
+                st.mf_flushed = std::max(std::min<int64_t>(c.mf_flushed[j], blocks),
+                                         std::min<int64_t>(live_flushed, blocks));
+            } else {
+                // an image without DC (an old file, --kv-dc off): no mean is added below the restored prefix, and
+                // the blocks past it flush fresh
+                if (cudaMemset(st.mf_valid, 0, z.mf_valid) != cudaSuccess)
+                    return fail(error, "block-DC valid clear failed");
+                st.mf_flushed = blocks;
+            }
+            if ((uint64_t) blocks < z.mf_valid &&
+                cudaMemset(st.mf_valid + blocks, 0, z.mf_valid - (size_t) blocks) != cudaSuccess)
+                return fail(error, "block-DC valid truncate failed");
+        }
         if (!c.ids.empty() && !st.idx_pooled_shared) {
             const size_t row = c.ids.size() / strata::kernels::qsa_real_shapes().idx_block;
             if (!copy(st.idx_pooled + row * g.idx_key_dim, cdead.data() + j * z.dead, z.dead, error)) return false;
@@ -535,6 +607,12 @@ bool conversation_checkpoint_copy(const SessionState& from, SessionState& to, co
         const auto& b = owned(to, j);
         if (!acopy(b.idx_tail, a.idx_tail, zf.tail) || !acopy(b.idx_dead, a.idx_dead, zf.dead) ||
             !acopy(b.idx_block_pos, a.idx_block_pos, zf.block_pos)) return false;
+        if (zf.mf_valid && a.mf_valid != nullptr && b.mf_valid != nullptr) {
+            if (!acopy(b.mf_valid, a.mf_valid, zf.mf_valid)) return false;
+            b.mf_flushed = std::min<int64_t>(a.mf_flushed,
+                                             ((int64_t) ids.size() + strata::kernels::kManifoldBlock - 1) /
+                                                 strata::kernels::kManifoldBlock);
+        }
         if (!ids.empty() && !b.idx_pooled_shared) {   // restore writes the saved `dead` row into the pooled row the next token fills
             const size_t row = ids.size() / strata::kernels::qsa_real_shapes().idx_block;
             if (!acopy(b.idx_pooled + row * g.idx_key_dim, a.idx_dead, zf.dead)) return false;
@@ -570,14 +648,17 @@ bool conversation_snapshot_bytes(const ConversationView& view, const SessionStat
     ConversationStateSizes z;
     if (!conversation_session_sizes(g, ss, z, error)) return false;
     size_t ids = 0, images = 0, checkpoints = 0, layers = 0, tails = 0, dead = 0, positions = 0;
+    size_t mf_valid = 0, mf_flushed = 0;
     const auto qsa = (uint64_t) owned_qsa(ss);
     if (!product(ids, {view.ids.size(), sizeof(int32_t)}) ||
         !product(images, {view.images.size(), sizeof(ConversationImageKey)}) ||
         !product(checkpoints, {view.checkpoints.size(), sizeof(ConversationCheckpoint)}) ||
         !product(layers, {qsa + (draft ? 1 : 0), sizeof(ConversationKv)}) ||
         !product(tails, {qsa, z.tail}) || !product(dead, {qsa, z.dead}) ||
-        !product(positions, {qsa, z.block_pos})) return fail(error, "snapshot metadata byte count overflow");
-    for (size_t n : {ids, images, checkpoints, layers, tails, dead, positions, z.gdn, ss.ple_hist ? z.ple : 0})
+        !product(positions, {qsa, z.block_pos}) || !product(mf_valid, {qsa, z.mf_valid}) ||
+        !product(mf_flushed, {qsa, z.mf_flushed})) return fail(error, "snapshot metadata byte count overflow");
+    for (size_t n : {ids, images, checkpoints, layers, tails, dead, positions, mf_valid, mf_flushed, z.gdn,
+                     ss.ple_hist ? z.ple : 0})
         if (!add(bytes, n)) return fail(error, "snapshot byte count overflow");
     for (const auto& c : view.checkpoints)
         if (!metadata_bytes(c, bytes)) return fail(error, "checkpoint byte count overflow");
@@ -644,6 +725,10 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
     const auto p0 = now();
     size_t estimate = 0;
     if (!conversation_snapshot_capture_bytes(reuse, view, ss, g, draft, estimate, error) || !sync(error)) return false;
+    // A park is the last writer before the image is read elsewhere: flush the block-DC means the ring still holds,
+    // the partial last block included, so the saved mean, valid flags and K/V rows agree.
+    for (size_t j = 0; j < owned_qsa(ss); ++j)
+        if (!conversation_kv_finalize_means(owned(ss, j), g, (int64_t) view.ids.size(), error)) return false;
     // Build into a new object so a failure cannot publish a partial snapshot.
     SavedConversation captured;
     captured.geometry = geometry_key(g);
@@ -699,7 +784,7 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
     size_t kv_need = 0;
     auto stage_bytes = [&](const QsaState& q, bool idx) -> size_t {
         if (q.kv_mode == 0) return conversation_kv_bytes(q, g, upto, idx);
-        std::array<uint64_t, 5> parts{};
+        std::array<uint64_t, 6> parts{};
         std::string ignore;
         if (conversation_kv_part_sizes(q, g, upto, idx, parts, ignore)) return (size_t) parts[4];
         return conversation_kv_bytes(q, g, upto, idx);
@@ -777,6 +862,9 @@ bool conversation_snapshot_sources(SavedConversation& meta, std::vector<SessionK
                                    const ConversationView& view, const SessionState& ss, const ModelGeometry& g,
                                    const QsaState* draft, std::string& error) {
     if (!view_validate(view, ss, g, error) || !sync(error)) return false;
+    // the DC means the ring still holds are flushed before the checkpoint and the streamed K/V are read
+    for (size_t j = 0; j < owned_qsa(ss); ++j)
+        if (!conversation_kv_finalize_means(owned(ss, j), g, (int64_t) view.ids.size(), error)) return false;
     SavedConversation captured;
     captured.geometry = geometry_key(g);
     captured.layer_lo = ss.layer_lo; captured.layer_hi = ss.layer_hi;
@@ -810,16 +898,17 @@ bool conversation_session_read_limits(SessionReadLimits& limits, const SessionSt
     const uint64_t tokens = std::min<uint64_t>(max_tokens, (uint64_t) ss.max_cells);
     const size_t layers = owned_qsa(ss);
     if ((owned_qsa(ss) && !ss.qsa_states)) return fail(error, "invalid session running-state targets");
-    size_t tails = 0, dead = 0, block_pos = 0;
+    size_t tails = 0, dead = 0, block_pos = 0, mf_valid = 0, mf_flushed = 0;
     if (!product(tails, {layers, z.tail}) || !product(dead, {layers, z.dead}) ||
-        !product(block_pos, {layers, z.block_pos})) return fail(error, "indexer byte count overflow");
+        !product(block_pos, {layers, z.block_pos}) || !product(mf_valid, {layers, z.mf_valid}) ||
+        !product(mf_flushed, {layers, z.mf_flushed})) return fail(error, "indexer byte count overflow");
     SessionReadLimits l = limits;   // keeps the caller's admit / progress / max_file_bytes
     l.max_tokens = tokens;
     l.max_checkpoints = max_checkpoints;
     l.max_kv_layers = layers + (draft ? 1 : 0);
     l.geometry = geometry_key(g);
     l.layer_range = std::make_pair(ss.layer_lo, ss.layer_hi);
-    l.max_state_bytes = {z.gdn, ss.ple_hist ? z.ple : 0, tails, dead, block_pos};
+    l.max_state_bytes = {z.gdn, ss.ple_hist ? z.ple : 0, tails, dead, block_pos, mf_valid, mf_flushed};
     l.max_kv_bytes.assign(l.max_kv_layers, {});
     for (size_t j = 0; j < layers; ++j) {
         const auto& st = owned(ss, j);
@@ -887,6 +976,11 @@ bool conversation_snapshot_swap_prepare(ConversationSwapPlan& plan, SavedConvers
         strata::core::env_flag_is_1(std::getenv("STRATA_CKPT_ASYNC")) ||
         std::getenv("STRATA_SNAPSHOT_VERIFY") || std::getenv("STRATA_SNAPSHOT_FULL_CAPTURE") ||
         std::getenv("STRATA_CKPT_REREAD") || incoming.live.dev_tag) return false;
+    // ManifoldKV block-DC means live in device buffers beside the K/V pools, not in the exchangeable host image: the
+    // exchange moves K/V only, so a DC session falls back to the ordinary park/restore path.
+    for (const auto& k : incoming.kv) if (!k.mean.empty()) return false;
+    for (int64_t j = 0; j < ss.qsa_alloc; ++j) if (ss.qsa_states[ss.qsa_ord0 + j].mf_mean_k != nullptr) return false;
+    if (draft != nullptr && draft->mf_mean_k != nullptr) return false;
     for (const auto& c : incoming.checkpoints) if (c.dev_tag) return false;
     for (const auto& c : active.checkpoints) if (c.dev_tag) return false;
     size_t image_bytes = 0;

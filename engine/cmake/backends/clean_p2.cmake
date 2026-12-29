@@ -27,6 +27,8 @@ if(STRATA_BUILD_TESTS)
   endif()
   # P-5: src/kernels/cpu/expert_oracle_parts.hpp
   strata_clean_p2_test(expert_oracle_parts_test ${_cp2_dir}/expert_oracle_parts_test.cpp)
+  # ManifoldKV (include/strata/kernels/kv_manifold.hpp): 2-bit & 4-bit Lloyd-Max codec + unbiased Key scaling
+  strata_clean_p2_test(kv_manifold_test ${_cp2_dir}/kv_manifold_test.cpp)
   # P-7: the x86 tier (dot_avx2.cpp, act_avx512.cpp, kq_dots_avx2): against the plain / Avx2 kernels of the quant layer, bit for bit.  strata_quant is created
   # later in CMakeLists.txt, so the registration is deferred to the end of the directory scope.
   function(strata_clean_p2_quant_tests)

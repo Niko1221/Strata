@@ -284,6 +284,8 @@ inline ConversationCheckpoint copy_checkpoint_beating(const ConversationCheckpoi
         o.block_pos = copy_beating(c.block_pos);
     }
     o.dev_tag = c.dev_tag;   // the same bytes
+    o.mf_valid = copy_beating(c.mf_valid);
+    o.mf_flushed = copy_beating(c.mf_flushed);
     o.used = c.used;
     o.pinned = c.pinned;
     o.plan = c.plan;
@@ -326,6 +328,8 @@ inline void copy_checkpoint_into(ConversationCheckpoint& o, const ConversationCh
         assign_beating(o.block_pos, c.block_pos);
     }
     o.dev_tag = c.dev_tag;
+    assign_beating(o.mf_valid, c.mf_valid);
+    assign_beating(o.mf_flushed, c.mf_flushed);
     o.used = c.used;
     o.pinned = c.pinned;
     o.plan = c.plan;

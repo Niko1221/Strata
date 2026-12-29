@@ -360,7 +360,7 @@ endif()
 set(_kernel_cu dequant_s2 s2_gemv s_gemv s2_gemv_quads s2_gemv_fast router_top10 quantize_act rope sampler s2_gemv_q8
     s2_expert_grouped shared_expert gr gdn qsa elementwise bf16_gemv native_mmvq native_bf16 native_gr_norm native_moe
     native_gdn native_gr_postops native_router native_gdn_preprocess native_qsa native_rope native_ple_postops
-    native_flash_attn native_qsa_indexer native_qsa_score ple kv_q8 kv_stream kv_q4 fused_gr cvec qsa_decode_attn
+    native_flash_attn native_qsa_indexer native_qsa_score ple kv_q8 kv_stream kv_q4 kv_manifold fused_gr cvec qsa_decode_attn
     qsa_prompt_attn fused_gdn dequant_bf16 qsa_select verify_kernels iq_kernels dflash2)
 if(STRATA_HAVE_Q4S_BUILD)   # the Qwen4 .strata (Q4S) experts' kernels (q4_lite only); their FWHT / dot parity needs contraction off
   list(APPEND _kernel_cu q4s_expert)
@@ -772,7 +772,7 @@ if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU
     set_tests_properties(bmg_gate_up_parity PROPERTIES SKIP_RETURN_CODE 77)
   endif()
   foreach(p IN ITEMS dequant_s2 s2_gemv shared_expert gr gdn s2_gemv_q8 sampler rope quantize_act router_top10
-                     s_gemv elementwise bf16_gemv s_gemv_q8k qsa kv_q8 kv_stream kv_q4 cvec mmvq_kreg gr_q8 gr_fused)
+                     s_gemv elementwise bf16_gemv s_gemv_q8k qsa kv_q8 kv_stream kv_q4 kv_manifold cvec mmvq_kreg gr_q8 gr_fused)
     strata_resolve(_src src/kernels/${p}_parity.cpp)
     add_executable(${p}_parity ${_src})
     target_include_directories(${p}_parity PRIVATE ${STRATA_ROOT}/src/kernels)   # the oracle .inc fixtures

@@ -1,6 +1,8 @@
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/kernels/e12_decode_contract.hpp"
+#include "strata/core/layout.hpp"
 #include "strata/kernels/kv_q4.hpp"
+#include "strata/kernels/kv_manifold.hpp"
 #include "strata/kernels/kv_fp8.hpp"
 #include "strata/kernels/native_qsa_indexer.hpp"
 #include "conversation_checked.hpp"
@@ -30,6 +32,7 @@ struct Layout {
     int format;
     int64_t cells, pooled_rows, page_size;
     size_t data, scales, pooled, value_data, value_scales;
+    size_t mean;   // ManifoldKV block-DC: K plane then V plane, FP16 (0 without DC)
 };
 
 bool sync_e12_shadow_quantize(const QsaState& st, int64_t rows, bool queued, std::string& error) {
@@ -99,24 +102,27 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
         return false;
     }
     const auto s = strata::kernels::qsa_real_shapes();
+    const bool is_mf = st.kv_manifold_bits != 0;
     const bool int8_keys = st.kv_int8 || st.kv_hybrid;
     if (g.n_head_kv <= 0 || g.head_dim <= 0 || g.head_dim > INT32_MAX || g.idx_key_dim <= 0 ||
-        (st.kv_q4 && g.head_dim % 32) || (int8_keys && !st.kv_q4 && g.head_dim % 64)) {
+        (is_mf && g.head_dim % strata::kernels::kManifoldDim) ||
+        (st.kv_q4 && g.head_dim % 32) || (int8_keys && !st.kv_q4 && !is_mf && g.head_dim % 64)) {
         error = "conversation snapshot: invalid K/V geometry";
         return false;
     }
     const int64_t eff_upto = st.kv_ring_cells > 0 ? std::min(upto, st.kv_ring_cells) : upto;
     const int64_t cells = ((eff_upto + s.page_size - 1) / s.page_size) * s.page_size;
-    const size_t per = st.kv_q4 ? (size_t) strata::kernels::kv_q4_bytes_per_head((int) g.head_dim)
-                              : (size_t) g.head_dim * (int8_keys ? 1 : 2);
+    const size_t per = is_mf ? (size_t) strata::kernels::kv_manifold_bytes_per_head((int) g.head_dim, st.kv_manifold_bits)
+                             : st.kv_q4 ? (size_t) strata::kernels::kv_q4_bytes_per_head((int) g.head_dim)
+                                        : (size_t) g.head_dim * (int8_keys ? 1 : 2);
     // Include the moving spare row, not only completed blocks. The checkpoint
     // restore reconstructs that row when rewinding to an earlier prefix.
     const int64_t pooled = index && upto > 0 ? upto / s.idx_block + 1 : 0;
     // Format 3 identifies snapshot K8V4 only; never pass it to the block movers.  Rotated INT8 K/V (#293,
     // STRATA_KV_ROT=1) is another format too (+16): its bytes mean nothing to a state that does not rotate, so a
     // snapshot or prompt checkpoint taken with the rotation never restores into one without it, nor the reverse.
-    // (Q4_0 is always rotated: nothing to tell apart; without the rotation the format is the one it always was.)
-    const int rotated = st.kv_rot && !st.kv_q4 && !st.kv_hybrid ? 16 : 0;
+    // (Q4_0 and ManifoldKV are always rotated: nothing to tell apart.)
+    const int rotated = st.kv_rot && !st.kv_q4 && !is_mf && !st.kv_hybrid ? 16 : 0;
 #if defined(STRATA_KV_FP8)
     // --kv fp8 (E4M3 bytes in the INT8 layout) is a format of its own (+32): an INT8 state never restores an FP8 image, nor the reverse
     const int fp8 = st.kv_int8 && strata::kernels::kv_fp8_enabled() ? 32 : 0;
@@ -125,7 +131,7 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
 #endif
     const int fp16_pool = st.idx_pooled_f16 ? 64 : 0;
     const int ring_kv = st.kv_ring_cells > 0 ? 128 : 0;
-    l = {(st.kv_hybrid ? 3 : qsa_kv_format(st)) + rotated + fp8 + fp16_pool + ring_kv + memory::snapshot_tag(st.storage), cells, pooled, s.page_size, 0, 0, 0, 0, 0};
+    l = {(st.kv_hybrid ? 3 : qsa_kv_format(st)) + rotated + fp8 + fp16_pool + ring_kv + memory::snapshot_tag(st.storage), cells, pooled, s.page_size, 0, 0, 0, 0, 0, 0};
     using conversation_detail::product;
     if (!product(l.data, {(uint64_t) cells, (uint64_t) g.n_head_kv, per}) ||
         !product(l.scales, {(uint64_t) cells, (uint64_t) g.n_head_kv,
@@ -144,6 +150,17 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
         }
         l.value_scales = 0;
     }
+    // ManifoldKV block-DC: the mean of every block the image covers, K plane then V plane.  It is per sequence,
+    // beside the paged K/V pools (never streamed with them), so it is part of the image like the indexer pool.
+    l.mean = 0;
+    if (is_mf && st.mf_mean_k != nullptr) {
+        const int64_t blocks = (upto + strata::kernels::kManifoldBlock - 1) / strata::kernels::kManifoldBlock;
+        if (!product(l.mean, {(uint64_t) blocks, (uint64_t) g.n_head_kv, (uint64_t) g.head_dim, 2u,
+                              sizeof(uint16_t)})) {
+            error = "conversation snapshot: block-DC mean byte count overflow";
+            return false;
+        }
+    }
     return true;
 }
 
@@ -152,7 +169,7 @@ std::array<void*, 5> pools(const QsaState& st, bool resident = false) {
     if (st.kv_hybrid)
         return {host ? st.host.k_q : st.k_q, host ? st.host.v_q4 : st.v_q4, host ? st.host.k_scale : st.k_scale,
                 nullptr, st.idx_pooled};
-    if (st.kv_q4)
+    if (st.kv_q4 || st.kv_manifold_bits != 0)
         return {host ? st.host.k_q4 : st.k_q4, host ? st.host.v_q4 : st.v_q4, nullptr, nullptr, st.idx_pooled};
     if (st.kv_int8)
         return {host ? st.host.k_q : st.k_q, host ? st.host.v_q : st.v_q,
@@ -178,9 +195,13 @@ bool valid(const QsaState& st, const Layout& l, int64_t upto, std::string& error
         }
     }
     if (st.kv_mode == 2 && (!st.page_table ||
-        (st.kv_q4 ? !st.k_q4 || !st.v_q4 : st.kv_int8 ? !st.k_q || !st.v_q || !st.k_scale || !st.v_scale
-                                                    : !st.k_pool || !st.v_pool))) {
+        ((st.kv_q4 || st.kv_manifold_bits != 0) ? !st.k_q4 || !st.v_q4 : st.kv_int8 ? !st.k_q || !st.v_q || !st.k_scale || !st.v_scale
+                                                                                     : !st.k_pool || !st.v_pool))) {
         error = "conversation snapshot: invalid draft ring";
+        return false;
+    }
+    if (l.mean && (!st.mf_mean_k || !st.mf_mean_v)) {
+        error = "conversation snapshot: missing block-DC mean buffer";
         return false;
     }
     return true;
@@ -471,6 +492,11 @@ bool conversation_kv_capture_bytes(const ConversationKv& image, const QsaState& 
             return false;
         }
     }
+    const size_t mean = image.mean.allocation_peak(l.mean);
+    if (mean == SIZE_MAX || !conversation_detail::add(bytes, mean)) {
+        error = "conversation snapshot: segmented block-DC mean allocation overflow";
+        return false;
+    }
     return true;
 }
 
@@ -652,6 +678,18 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
         if (!copied) return false;
         if (reused_bytes) *reused_bytes += keep;
     }
+    // The block-DC mean: K plane then V plane, straight into the image (it is small beside the K/V and always read
+    // whole; the park's slot and background stage carry the paged K/V only).
+    if (l.mean) {
+        const size_t half = l.mean / 2;
+        image.mean.resize_for_overwrite(l.mean);
+        if (!image.mean.visit(0, half, [&](uint8_t* p, size_t n, size_t at) {
+                return transfer(p, reinterpret_cast<const uint8_t*>(st.mf_mean_k) + at, n, error);
+            }) ||
+            !image.mean.visit(half, l.mean - half, [&](uint8_t* p, size_t n, size_t at) {
+                return transfer(p, reinterpret_cast<const uint8_t*>(st.mf_mean_v) + at - half, n, error);
+            })) return false;
+    }
     if (!host_spans.empty()) {
         const bool trace = park_trace_on();
         const auto tc0 = trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -677,9 +715,14 @@ bool conversation_kv_validate(const ConversationKv& image, const QsaState& st, c
     }
     for (size_t i = 0; i < src.size(); ++i)
         if (src[i]->size() != sizes[i]) { error = "conversation snapshot: invalid K/V payload size"; return false; }
+    if (image.mean.size() != 0 && image.mean.size() != l.mean) {
+        error = "conversation snapshot: invalid block-DC mean payload size";   // empty: an image from before DC
+        return false;
+    }
     const auto dst = pools(st);
     for (size_t i = 0; i < src.size(); ++i)
         if (sizes[i] && !dst[i]) { error = "conversation snapshot: missing target state buffer"; return false; }
+    if (l.mean && (!st.mf_mean_k || !st.mf_mean_v)) { error = "conversation snapshot: missing target block-DC mean buffer"; return false; }
     return true;
 }
 
@@ -696,6 +739,7 @@ void sync_ring_positions(const QsaState& st, int64_t captured, int64_t upto) {
 // After the authoritative pools were rewritten: the VRAM slots of a streamed state still hold the outgoing
 // conversation, so resolve must refill them before any attention reads (shared by restore and direct copy).
 bool refresh_residency(const QsaState& st, const ModelGeometry& g, int64_t upto, std::string& error) {
+    if (st.mf_sink_mask != nullptr) cudaMemset(st.mf_sink_mask, 0, sizeof(uint32_t));
     if (st.kv_mode == 1) strata::kernels::kv_stream_reset(st.map, nullptr);
     if (st.kv_mode == 2 && upto > 0) {
         auto shapes = strata::kernels::qsa_real_shapes();
@@ -765,7 +809,8 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
         !layout(to, g, upto, index, lt, error) || !valid(to, lt, upto, error)) return false;
     if (lf.format != lt.format || lf.cells != lt.cells || lf.page_size != lt.page_size ||
         lf.pooled_rows != lt.pooled_rows || lf.data != lt.data || lf.value_data != lt.value_data ||
-        lf.scales != lt.scales || lf.value_scales != lt.value_scales || lf.pooled != lt.pooled) {
+        lf.scales != lt.scales || lf.value_scales != lt.value_scales || lf.pooled != lt.pooled ||
+        lf.mean != lt.mean) {
         error = "conversation snapshot: direct K/V copy between different layouts";
         return false;
     }
@@ -804,6 +849,18 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
         if (e != cudaSuccess) { error = std::string("conversation snapshot direct copy: ") + cudaGetErrorString(e); return false; }
     }
     if (lf.pooled > 0 && !sync_e12_shadow_copy(from, to, lf.pooled_rows, g.idx_key_dim, queued, error)) return false;
+
+    if (lf.mean) {   // the block-DC mean: K plane then V plane
+        const size_t half = lf.mean / 2;
+        const std::array<std::pair<void*, void*>, 2> planes = {
+            std::pair<void*, void*>{to.mf_mean_k, from.mf_mean_k},
+            std::pair<void*, void*>{to.mf_mean_v, from.mf_mean_v}};
+        for (const auto& [d, s] : planes) {
+            if (!d || !s) { error = "conversation snapshot: missing block-DC mean buffer"; return false; }
+            const cudaError_t e = conversation_detail::copy_nonblocking(d, s, half, queued);
+            if (e != cudaSuccess) { error = std::string("conversation snapshot direct copy: ") + cudaGetErrorString(e); return false; }
+        }
+    }
     if (queued && to.kv_mode != 0) {
         const cudaError_t e = conversation_detail::order_after_queued();
         if (e != cudaSuccess) { error = std::string("conversation snapshot direct copy: ") + cudaGetErrorString(e); return false; }
@@ -824,6 +881,76 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
     }
     return refresh_residency(to, g, upto, error);
 }
+
+namespace {
+// The two planes of a mean part live in separate device buffers (K then V in the image): copy each half on its own.
+bool restore_mean(const ConversationKv& image, const QsaState& st, std::string& error) {
+    const size_t bytes = image.mean.size();
+    if (bytes == 0) return true;
+    if (st.mf_mean_k == nullptr || st.mf_mean_v == nullptr) {
+        error = "conversation snapshot: missing block-DC mean buffer";
+        return false;
+    }
+    const size_t half = bytes / 2;
+    return image.mean.visit(0, half, [&](const uint8_t* p, size_t n, size_t at) {
+               return transfer(reinterpret_cast<uint8_t*>(st.mf_mean_k) + at, p, n, error);
+           }) &&
+           image.mean.visit(half, bytes - half, [&](const uint8_t* p, size_t n, size_t at) {
+               return transfer(reinterpret_cast<uint8_t*>(st.mf_mean_v) + at - half, p, n, error);
+           });
+}
+
+// The first `bytes` of the mean part (the blocks a prefix of `upto` tokens covers).  The image holds the whole K
+// plane first, then the whole V plane, so each plane's blocks are read at its own start.
+bool restore_mean_prefix(const ConversationKv& image, const QsaState& st, size_t bytes, std::string& error) {
+    if (bytes == 0) return true;
+    if (st.mf_mean_k == nullptr || st.mf_mean_v == nullptr || bytes > image.mean.size()) {
+        error = "conversation snapshot: prefix beyond the block-DC mean payload";
+        return false;
+    }
+    const size_t k_plane = image.mean.size() / 2;   // the image's whole K plane (the V plane starts there)
+    const size_t plane = bytes / 2;                 // the blocks the prefix keeps, per plane
+    return image.mean.visit(0, plane, [&](const uint8_t* p, size_t n, size_t at) {
+               return transfer(reinterpret_cast<uint8_t*>(st.mf_mean_k) + at, p, n, error);
+           }) &&
+           image.mean.visit(k_plane, plane, [&](const uint8_t* p, size_t n, size_t at) {
+               return transfer(reinterpret_cast<uint8_t*>(st.mf_mean_v) + at - k_plane, p, n, error);
+           });
+}
+
+// A restored prefix ends mid-block: every block at or past the prefix's last one (ceil(upto / 64)) is dropped and
+// its valid flag cleared - those rows are regenerated - and the flush cursor starts there.  The block holding the
+// last token is kept: its saved mean is the one its restored rows were encoded with, and new rows appended to it
+// stay plain-encoded, so it must not be flushed again.
+bool truncate_mean(const QsaState& st, const ModelGeometry& g, int64_t upto, std::string& error) {
+    if (st.mf_mean_k == nullptr) return true;
+    const int64_t blocks = (upto + strata::kernels::kManifoldBlock - 1) / strata::kernels::kManifoldBlock;
+    const int64_t max_blocks = (st.max_cells + strata::kernels::kManifoldBlock - 1) / strata::kernels::kManifoldBlock;
+    if (blocks < max_blocks) {
+        const size_t per_block = (size_t) g.n_head_kv * (size_t) g.head_dim * sizeof(uint16_t);
+        const size_t at = (size_t) blocks * per_block, n = (size_t) (max_blocks - blocks) * per_block;
+        if (cudaMemset(reinterpret_cast<uint8_t*>(st.mf_mean_k) + at, 0, n) != cudaSuccess ||
+            cudaMemset(reinterpret_cast<uint8_t*>(st.mf_mean_v) + at, 0, n) != cudaSuccess ||
+            (st.mf_valid != nullptr && cudaMemset(st.mf_valid + blocks, 0, (size_t) (max_blocks - blocks)) != cudaSuccess)) {
+            error = std::string("conversation snapshot: block-DC truncate: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+    }
+    st.mf_flushed = blocks;
+    return true;
+}
+
+// The staging ring is not part of an image: after a restore its rows belong to another sequence (a tag only says a
+// position, not the tokens).  Invalidating them makes the tag guard skip every stale row.
+bool invalidate_ring(const QsaState& st, std::string& error) {
+    if (st.mf_tail_tag == nullptr) return true;
+    if (cudaMemset(st.mf_tail_tag, 0xFF, (size_t) strata::kernels::kManifoldTailSlots * sizeof(int32_t)) != cudaSuccess) {
+        error = std::string("conversation snapshot: block-DC ring invalidate: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    return true;
+}
+} // namespace
 
 bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                              int64_t upto, bool index, std::string& error) {
@@ -875,6 +1002,8 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
             if (!transfer(dst[i], static_cast<const uint8_t*>(slot->p) + off[i], sizes[i], error)) return false;
         if (sizes[4] > 0 && !sync_e12_shadow_quantize(st, image.pooled_rows, false, error)) return false;
         sync_ring_positions(st, upto, upto);
+
+        if (!restore_mean(image, st, error) || !invalidate_ring(st, error)) return false;
         return refresh_residency(st, g, upto, error);
     }
     if (park_host_memcpy_on() && st.kv_mode != 0) {
@@ -892,6 +1021,8 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
             })) return false;
         if (src[4]->size() > 0 && !sync_e12_shadow_quantize(st, image.pooled_rows, false, error)) return false;
         sync_ring_positions(st, upto, upto);
+
+        if (!restore_mean(image, st, error) || !invalidate_ring(st, error)) return false;
         return refresh_residency(st, g, upto, error);
     }
     for (size_t i = 0; i < src.size(); ++i)
@@ -900,6 +1031,8 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
             })) return false;
     if (src[4]->size() > 0 && !sync_e12_shadow_quantize(st, image.pooled_rows, false, error)) return false;
     sync_ring_positions(st, upto, upto);
+
+    if (!restore_mean(image, st, error) || !invalidate_ring(st, error)) return false;
     return refresh_residency(st, g, upto, error);
 }
 
@@ -964,6 +1097,9 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
             if (!transfer(dst[i], static_cast<const uint8_t*>(slot->p) + off[i], sizes[i], error)) return false;
         if (sizes[4] > 0 && !sync_e12_shadow_quantize(st, l.pooled_rows, false, error)) return false;
         sync_ring_positions(st, captured, upto);
+
+        if (!restore_mean_prefix(image, st, l.mean, error) || !truncate_mean(st, g, upto, error) ||
+            !invalidate_ring(st, error)) return false;
         return refresh_residency(st, g, upto, error);
     }
     if (park_host_memcpy_on() && st.kv_mode != 0) {
@@ -981,6 +1117,9 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
             })) return false;
         if (sizes[4] > 0 && !sync_e12_shadow_quantize(st, l.pooled_rows, false, error)) return false;
         sync_ring_positions(st, captured, upto);
+
+        if (!restore_mean_prefix(image, st, l.mean, error) || !truncate_mean(st, g, upto, error) ||
+            !invalidate_ring(st, error)) return false;
         return refresh_residency(st, g, upto, error);
     }
     for (size_t i = 0; i < src.size(); ++i)
@@ -989,6 +1128,9 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
             })) return false;
     if (sizes[4] > 0 && !sync_e12_shadow_quantize(st, l.pooled_rows, false, error)) return false;
     sync_ring_positions(st, captured, upto);
+
+    if (!restore_mean_prefix(image, st, l.mean, error) || !truncate_mean(st, g, upto, error) ||
+        !invalidate_ring(st, error)) return false;
     return refresh_residency(st, g, upto, error);
 }
 
@@ -1117,10 +1259,10 @@ bool conversation_session_zero_prefix(SessionState& s, const ModelGeometry& g, i
 }
 
 bool conversation_kv_part_sizes(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index,
-                                std::array<uint64_t, 5>& sizes, std::string& error) {
+                                std::array<uint64_t, 6>& sizes, std::string& error) {
     Layout l{};
     if (!layout(st, g, upto, index, l, error)) return false;
-    sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
+    sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled, l.mean};
     return true;
 }
 
@@ -1379,17 +1521,48 @@ bool conversation_kv_source(SessionKvSource& out, const QsaState& st, const Mode
     SessionKvSource s;
     s.format = l.format; s.cells = l.cells; s.heads = g.n_head_kv; s.head_dim = g.head_dim;
     s.page_size = l.page_size; s.pooled_rows = l.pooled_rows; s.idx_dim = g.idx_key_dim;
-    s.sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
+    s.sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled, l.mean};
     const auto src = pools(st);
     const auto sizes = s.sizes;
+    const uint16_t* mean_k = st.mf_mean_k;
+    const uint16_t* mean_v = st.mf_mean_v;
     auto why = std::make_shared<std::string>();
-    s.read = [src, sizes, why](size_t part, size_t offset, void* dst, size_t n) {
-        if (part >= 5 || offset > sizes[part] || n > sizes[part] - offset) { *why = "K/V read out of range"; return false; }
+    s.read = [src, sizes, mean_k, mean_v, why](size_t part, size_t offset, void* dst, size_t n) {
+        if (part >= sizes.size() || offset > sizes[part] || n > sizes[part] - offset) { *why = "K/V read out of range"; return false; }
+        if (part == 5) {   // the block-DC mean: K plane then V plane
+            const size_t half = sizes[5] / 2;
+            size_t done = 0;
+            if (offset < half) {
+                const size_t c = std::min(n, half - offset);
+                if (!transfer(dst, reinterpret_cast<const uint8_t*>(mean_k) + offset, c, *why)) return false;
+                done = c;
+            }
+            if (done < n &&
+                !transfer(static_cast<uint8_t*>(dst) + done, reinterpret_cast<const uint8_t*>(mean_v) + offset + done - half,
+                          n - done, *why)) return false;
+            return true;
+        }
         return transfer(dst, src[part] ? static_cast<const uint8_t*>(src[part]) + offset : nullptr, n, *why);
     };
     s.error = [why] { return *why; };
     out = std::move(s);
     return true;
+}
+
+bool conversation_kv_finalize_means(const QsaState& st, const ModelGeometry& g, int64_t upto, std::string& error) {
+    if (st.mf_mean_k == nullptr || st.mf_tail_k == nullptr || st.kv_manifold_bits == 0 || upto <= 0) return true;
+    if (st.kv_mode == 2) return true;   // the drafter's ring: block-DC is never applied there (its gate bits stay 0)
+    const auto s = qsa_shapes(g);
+    strata::kernels::kv_manifold_flush(st.k_q4, st.v_q4, st.page_table, upto, st.kv_manifold_bits, s, nullptr,
+                                      st.mf_mean_k, st.mf_mean_v, st.mf_tail_k, st.mf_tail_v, st.mf_tail_tag,
+                                      st.mf_valid, &st.mf_flushed, &st.host);
+    strata::kernels::kv_manifold_flush_partial(st.k_q4, st.v_q4, st.page_table, upto, st.kv_manifold_bits, s, nullptr,
+                                              st.mf_mean_k, st.mf_mean_v, st.mf_tail_k, st.mf_tail_v, st.mf_tail_tag,
+                                              st.mf_valid, &st.mf_flushed, &st.host);
+    const auto status = cudaDeviceSynchronize();
+    if (status == cudaSuccess) return true;
+    error = std::string("conversation snapshot: block-DC flush: ") + cudaGetErrorString(status);
+    return false;
 }
 
 bool conversation_kv_verify(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
@@ -1417,6 +1590,15 @@ bool conversation_kv_verify(const ConversationKv& image, const QsaState& st, con
         if (!saved[i]->visit(0, saved[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
                 return compare(static_cast<const uint8_t*>(authoritative[i]) + at, p, n, true);
             })) return false;
+    {   // the block-DC mean: K plane then V plane
+        const size_t half = image.mean.size() / 2;
+        if (!image.mean.visit(0, half, [&](const uint8_t* p, size_t n, size_t at) {
+                return compare(reinterpret_cast<const uint8_t*>(st.mf_mean_k) + at, p, n, true);
+            }) ||
+            !image.mean.visit(half, image.mean.size() - half, [&](const uint8_t* p, size_t n, size_t at) {
+                return compare(reinterpret_cast<const uint8_t*>(st.mf_mean_v) + at - half, p, n, true);
+            })) return false;
+    }
     if (st.kv_mode == 2 && image.cells > 0) {
         const auto resident = pools(st, true);
         const int64_t end = image.cells / image.page_size;

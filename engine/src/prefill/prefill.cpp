@@ -109,6 +109,7 @@
 #include "strata/kernels/loop_adapter.hpp"
 #endif
 #include "strata/kernels/kv_q4.hpp"
+#include "strata/kernels/kv_manifold.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/native_dense.hpp"
 #include "strata/core/native_head.hpp"
@@ -2265,9 +2266,12 @@ void take_stage(Alloc& o_borrowed, const core::SessionState& ss, const strata::k
         st.k_q = o.take<int8_t>(rows * s.head_dim, ok);
         st.k_scale = o.take<uint16_t>(rows * (s.head_dim / 64), ok);
         st.v_q4 = o.take<uint8_t>(rows * strata::kernels::kv_q4_bytes_per_head((int) s.head_dim), ok);
-    } else if (q0.kv_q4) {
-        st.k_q4 = o.take<uint8_t>(rows * strata::kernels::kv_q4_bytes_per_head((int) s.head_dim), ok);
-        st.v_q4 = o.take<uint8_t>(rows * strata::kernels::kv_q4_bytes_per_head((int) s.head_dim), ok);
+    } else if (q0.kv_q4 || q0.kv_manifold_bits != 0) {   // manifold codes live in the k_q4/v_q4 arrays, at manifold row bytes
+        const size_t q4_row = q0.kv_manifold_bits != 0
+            ? (size_t) strata::kernels::kv_manifold_bytes_per_head((int) s.head_dim, q0.kv_manifold_bits)
+            : (size_t) strata::kernels::kv_q4_bytes_per_head((int) s.head_dim);
+        st.k_q4 = o.take<uint8_t>(rows * q4_row, ok);
+        st.v_q4 = o.take<uint8_t>(rows * q4_row, ok);
     } else if (q0.kv_int8) {
         st.k_q = o.take<int8_t>(rows * s.head_dim, ok);
         st.v_q = o.take<int8_t>(rows * s.head_dim, ok);
@@ -2278,12 +2282,18 @@ void take_stage(Alloc& o_borrowed, const core::SessionState& ss, const strata::k
         st.v_pool = o.take<uint16_t>(rows * s.head_dim, ok);
     }
 }
-strata::kernels::QsaAttnPools pools_of(const strata::kernels::KvHostPools& h, const int32_t* table, memory::KvFormat storage) {
+strata::kernels::QsaAttnPools pools_of(const strata::kernels::KvHostPools& h, const int32_t* table, memory::KvFormat storage, const core::QsaState& st) {
     strata::kernels::QsaAttnPools p;
     p.storage=storage;
     p.k_pool = h.k_pool; p.v_pool = h.v_pool; p.k_q = h.k_q; p.v_q = h.v_q; p.k_scale = h.k_scale; p.v_scale = h.v_scale;
     p.k_q4 = h.k_q4; p.v_q4 = h.v_q4;
     p.page_table = table;
+    // ManifoldKV attention reads the state's means/sinks/tail and the format itself, not the staging arrays:
+    // without these the staged pools look like q4_0 and the prompt kernels stride the codes wrongly.
+    p.mf_sink_k = st.mf_sink_k; p.mf_sink_v = st.mf_sink_v; p.mf_sink_mask = st.mf_sink_mask;
+    p.mf_mean_k = st.mf_mean_k; p.mf_mean_v = st.mf_mean_v; p.mf_valid = st.mf_valid;
+    p.mf_tail_k = st.mf_tail_k; p.mf_tail_v = st.mf_tail_v; p.mf_tail_tag = st.mf_tail_tag;
+    p.manifold_bits = (uint8_t) st.kv_manifold_bits;
     return p;
 }
 }  // namespace
@@ -4212,7 +4222,9 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
             strata::kernels::fwht256_inplace_cuda(Kc, nb * g.n_head_kv, m.cs);
             strata::kernels::fwht256_inplace_cuda(Vc, nb * g.n_head_kv, m.cs);
         }
-        if (st.kv_q4) {
+        if (st.kv_manifold_bits != 0) {
+            strata::kernels::kv_append_manifold(st.k_q4, st.v_q4, st.page_table, c0, nb, Kc, Vc, st.kv_manifold_bits, s, m.cs, &st.host, nullptr, st.mf_sink_k, st.mf_sink_v, st.mf_sink_mask);
+        } else if (st.kv_q4) {
             strata::kernels::kv_append_q4(st.k_q4, st.v_q4, st.page_table, c0, nb, Kc, Vc, s, m.cs, &st.host);
         } else {
             kv_append(Kc, Vc, nb, c0, st.page_table, s.page_size, st.kv_int8 ? nullptr : st.k_pool,
@@ -6174,7 +6186,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     err = "prefill: releasing KV staging pool";
                     return false;
                 }
-                strata::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table, state.storage), state.host,
+                strata::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table, state.storage, state), state.host,
                     core::qsa_kv_format(state), (p0 + s.page_size - 1) / s.page_size, s, m.kv_copy);
                 if (cudaPeekAtLastError() != cudaSuccess ||
                     cudaEventRecord(m.kv_ready, m.kv_copy) != cudaSuccess) {
@@ -7389,9 +7401,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // ======================= QSA =======================
 #ifdef STRATA_WITH_LOOP
                     const int64_t qi = stp.qsa_slot;
-                    const core::QsaState& st = ss.qsa_states[qi];
+                    core::QsaState& st = ss.qsa_states[qi];
 #else
-                    const core::QsaState& st = ss.qsa_states[qsa_index];
+                    core::QsaState& st = ss.qsa_states[qsa_index];
 #endif
                     const core::WeightRef *wq = need(v, "attn_q.weight", err), *wk = need(v, "attn_k.weight", err),
                                           *wv = need(v, "attn_v.weight", err), *wo = need(v, "attn_output.weight", err),
@@ -7401,6 +7413,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                           *wiqn = need(v, "indexer.q_norm.weight", err),
                                           *wikn = need(v, "indexer.k_norm.weight", err);
                     if (!wq || !wk || !wv || !wo || !wik || !wiq || !wqn || !wkn || !wiqn || !wikn) return false;
+                    const bool cs_on = st.cs_d != nullptr;   // --kv-cs: the CS preconditioner on the Q/K rotation only
+                    if (cs_on) strata::kernels::kv_cs_gain_build_cuda((const float*) wqn->data, (const float*) wkn->data, st.cs_d, st.cs_dinv, (int) s.n_rot, (int) s.head_dim, m.cs);
                     pt.mark(kPfQsa, cs);
                     const bool staged = st.kv_mode == 1;
                     bool kv_cat_done = false;
@@ -7486,7 +7500,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 return false;
                             }
                             kv_pending = -1;
-                        } else strata::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table, st.storage), st.host,
+                        } else strata::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table, st.storage, st), st.host,
                                                             core::qsa_kv_format(st),
                                                             (p0 + s.page_size - 1) / s.page_size, s, m.cs);
                         pt.mark(kPfQsa, cs);
@@ -7519,15 +7533,23 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         strata::kernels::kv_append_q4(st.v_q4, st.v_q4, st.page_table, p0, T, m.Vc, m.Vc, s, m.cs,
                                                       mirror ? &hv : nullptr, staged ? &sv : nullptr);
                         if (host_by_dma)
-                            strata::kernels::kv_unstage_to_host(pools_of(m.stage, m.ident_table, st.storage), st.host,
+                            strata::kernels::kv_unstage_to_host(pools_of(m.stage, m.ident_table, st.storage, st), st.host,
                                                                 core::qsa_kv_format(st), p0 / s.page_size,
                                                                 (p0 + T + s.page_size - 1) / s.page_size, s, m.cs);
                     } else {
                         if (st.kv_rot) {   // rotated K and V (kv_q4.hpp), the queries below too, the output back
-                            strata::kernels::fwht256_inplace_cuda(m.Kc, T * 2, m.cs);
+                            if (cs_on) strata::kernels::kv_cs_rotate_cuda(m.Kc, T * 2, st.cs_dinv, st.cs_q, m.cs);
+                            else strata::kernels::fwht256_inplace_cuda(m.Kc, T * 2, m.cs);
                             strata::kernels::fwht256_inplace_cuda(m.Vc, T * 2, m.cs);
                         }
-                        if (st.kv_q4)
+                        if (st.kv_manifold_bits != 0)
+                            strata::kernels::kv_append_manifold(st.k_q4, st.v_q4, st.page_table, p0, T, m.Kc, m.Vc,
+                                                                st.kv_manifold_bits, s, m.cs, host_w,
+                                                                staged ? &m.stage : nullptr, st.mf_sink_k, st.mf_sink_v,
+                                                                st.mf_sink_mask, st.mf_mean_k, st.mf_mean_v,
+                                                                st.mf_tail_k, st.mf_tail_v, st.mf_tail_tag,
+                                                                st.mf_valid, &st.mf_flushed);
+                        else if (st.kv_q4)
                             strata::kernels::kv_append_q4(st.k_q4, st.v_q4, st.page_table, p0, T, m.Kc, m.Vc, s, m.cs,
                                                           host_w, staged ? &m.stage : nullptr);
                         else
@@ -7536,7 +7558,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                       st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs,
                                       host_w, staged ? &m.stage : nullptr, kv_cat_done ? 2 * kKvW : 0, st.storage);
                         if (host_by_dma)
-                            strata::kernels::kv_unstage_to_host(pools_of(m.stage, m.ident_table, st.storage), st.host,
+                            strata::kernels::kv_unstage_to_host(pools_of(m.stage, m.ident_table, st.storage, st), st.host,
                                                                 core::qsa_kv_format(st), p0 / s.page_size,
                                                                 (p0 + T + s.page_size - 1) / s.page_size, s, m.cs);
                     }
@@ -7549,7 +7571,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         rms_rows(m.q, (const float*) wqn->data, T * kNHead, kHeadDim, kHeadDim, EPS, m.cs);
                         rope(m.q, T, kNHead, kHeadDim, kQW, p0, strata::kernels::rope_scaling(), m.cs);
                     }
-                    if (st.kv_rot) strata::kernels::fwht256_inplace_cuda(m.q, T * kNHead, m.cs);
+                    if (st.kv_rot) {
+                        if (cs_on) strata::kernels::kv_cs_rotate_cuda(m.q, T * kNHead, st.cs_d, st.cs_q, m.cs);
+                        else strata::kernels::fwht256_inplace_cuda(m.q, T * kNHead, m.cs);
+                    }
                     if (qsa_fuse_nr()) {
                         rms_rope_rows(m.q_idx, kIdxQW, kIdxK, m.q_idx, kIdxQW, (const float*) wiqn->data, T, kIdxQHeads, kIdxK, EPS, p0, strata::kernels::rope_scaling(), m.cs);
                     } else {
@@ -7942,7 +7967,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             }
                         }
                     }
-                    const strata::kernels::QsaAttnPools pools = staged ? pools_of(m.stage, m.ident_table, st.storage)
+                    const strata::kernels::QsaAttnPools pools = staged ? pools_of(m.stage, m.ident_table, st.storage, st)
                                                                        : core::qsa_attn_pools(st);
                     pt.mark(kPfQsaAttn, cs);
                     // perf-review D-1: the whole chunk on tensor cores, one block per (query, KV head), FP32-level
@@ -12604,7 +12629,7 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err) {
                     }
                     const bool staged = st.kv_mode == 1;
                     if (staged) {
-                        strata::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table, st.storage), st.host, core::qsa_kv_format(st),
+                        strata::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table, st.storage, st), st.host, core::qsa_kv_format(st),
                                                             (sl.pos0 + s.page_size - 1) / s.page_size, s, cs);
                     }
                     const bool host_by_dma = core::kv_host_dma_use(kv_host_dma, staged, m.stage.present());
@@ -12621,7 +12646,7 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err) {
                         strata::kernels::kv_append_q4(st.v_q4, st.v_q4, st.page_table, sl.pos0, sl.n, m.Vc, m.Vc, s, cs,
                                                       mirror ? &hv : nullptr, staged ? &sv : nullptr);
                         if (host_by_dma)
-                            strata::kernels::kv_unstage_to_host(pools_of(m.stage, m.ident_table, st.storage), st.host,
+                            strata::kernels::kv_unstage_to_host(pools_of(m.stage, m.ident_table, st.storage, st), st.host,
                                                                 core::qsa_kv_format(st), sl.pos0 / s.page_size,
                                                                 (sl.pos0 + sl.n + s.page_size - 1) / s.page_size, s, cs);
                     } else {
@@ -12637,7 +12662,7 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err) {
                                       st.kv_int8 ? nullptr : st.k_pool, st.kv_int8 ? nullptr : st.v_pool,
                                       st.k_q, st.v_q, st.k_scale, st.v_scale, cs, host_w, staged ? &m.stage : nullptr, 0, st.storage);
                         if (host_by_dma)
-                            strata::kernels::kv_unstage_to_host(pools_of(m.stage, m.ident_table, st.storage), st.host, core::qsa_kv_format(st),
+                            strata::kernels::kv_unstage_to_host(pools_of(m.stage, m.ident_table, st.storage, st), st.host, core::qsa_kv_format(st),
                                                                 sl.pos0 / s.page_size, (sl.pos0 + sl.n + s.page_size - 1) / s.page_size, s, cs);
                     }
                     if (qsa_fuse_nr()) {
@@ -12685,7 +12710,7 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err) {
                                                               m.max_blocks, s, m.sel_scores, cs, active);
                         strata::kernels::qsa_block_topk(m.selector_op, m.sel_scores, steps0, nb, m.max_blocks, m.cap, s, m.sel_ids + t0 * m.cap, cs, active);
                     }
-                    const strata::kernels::QsaAttnPools pools = staged ? pools_of(m.stage, m.ident_table, st.storage) : core::qsa_attn_pools(st);
+                    const strata::kernels::QsaAttnPools pools = staged ? pools_of(m.stage, m.ident_table, st.storage, st) : core::qsa_attn_pools(st);
                     const int64_t ld_a = pf_pad() && sl.n >= std::max<int64_t>(pf_switch_min_t(), 64) ? ZV + ZV_PAD : 0;
                     const bool gated = !old_attn && !st.kv_rot && !st.kv_hybrid && qsa_fuse_gate() &&
                                        strata::kernels::qsa_prompt_attn_batch_gated(m.q, pools, m.sel_ids, steps_s_dev, m.cap, s,
@@ -14000,7 +14025,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         ++gdn_index;
                     } else if (half == 0) {
                         // ======================= QSA (run_impl's, without its debug dumps) =======================
-                        const core::QsaState& st = ssp->qsa_states[qsa_index];
+                        core::QsaState& st = ssp->qsa_states[qsa_index];
                         const core::WeightRef *wq = need(v, "attn_q.weight", err), *wk = need(v, "attn_k.weight", err),
                                               *wv = need(v, "attn_v.weight", err), *wo = need(v, "attn_output.weight", err),
                                               *wik = need(v, "indexer.k_proj.weight", err),
@@ -14009,6 +14034,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                               *wiqn = need(v, "indexer.q_norm.weight", err),
                                               *wikn = need(v, "indexer.k_norm.weight", err);
                         if (!wq || !wk || !wv || !wo || !wik || !wiq || !wqn || !wkn || !wiqn || !wikn) return false;
+                        const bool cs_on = st.cs_d != nullptr;   // --kv-cs: the CS preconditioner on the Q/K rotation only
+                        if (cs_on) strata::kernels::kv_cs_gain_build_cuda((const float*) wqn->data, (const float*) wkn->data, st.cs_d, st.cs_dinv, (int) s.n_rot, (int) s.head_dim, cs);
                         pt.mark(kPfQsa, cs);
                         if (!native_proj(m.gemm, wk, m.mixed_h, m.Kc, T, v.name("attn_k.weight"), err, 0, 0, m.mixed_bf)) return false;
                         if (!native_proj(m.gemm, wv, m.mixed_h, m.Vc, T, v.name("attn_v.weight"), err, 0, 0, m.mixed_bf)) return false;
@@ -14029,7 +14056,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             const bool already_staged = lm_kv_skip && kv_staged_seg == sub.seg && kv_staged_end == p0 && p0 > 0;
                             if (!already_staged) {
                                 pt.mark(kPfKvStage, cs);
-                                strata::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table, st.storage), st.host,
+                                strata::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table, st.storage, st), st.host,
                                                                     core::qsa_kv_format(st),
                                                                     (p0 + s.page_size - 1) / s.page_size, s, cs);
                                 pt.mark(kPfQsa, cs);
@@ -14059,10 +14086,17 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                                           mirror ? &hv : nullptr, staged ? &sv : nullptr);
                         } else {
                             if (st.kv_rot) {
-                                strata::kernels::fwht256_inplace_cuda(m.Kc, T * 2, cs);
+                                if (cs_on) strata::kernels::kv_cs_rotate_cuda(m.Kc, T * 2, st.cs_dinv, st.cs_q, cs);
+                                else strata::kernels::fwht256_inplace_cuda(m.Kc, T * 2, cs);
                                 strata::kernels::fwht256_inplace_cuda(m.Vc, T * 2, cs);
                             }
-                            if (st.kv_q4)
+                            if (st.kv_manifold_bits != 0)
+                                strata::kernels::kv_append_manifold(st.k_q4, st.v_q4, st.page_table, p0, T, m.Kc, m.Vc,
+                                                                    st.kv_manifold_bits, s, cs, host_w,
+                                                                    staged ? &m.stage : nullptr, nullptr, nullptr,
+                                                                    nullptr, st.mf_mean_k, st.mf_mean_v, st.mf_tail_k,
+                                                                    st.mf_tail_v, st.mf_tail_tag, st.mf_valid, &st.mf_flushed);
+                            else if (st.kv_q4)
                                 strata::kernels::kv_append_q4(st.k_q4, st.v_q4, st.page_table, p0, T, m.Kc, m.Vc, s, cs,
                                                               host_w, staged ? &m.stage : nullptr);
                             else
@@ -14070,7 +14104,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                           st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, cs,
                                           host_w, staged ? &m.stage : nullptr, 0, st.storage);
                             if (host_by_dma)
-                                strata::kernels::kv_unstage_to_host(pools_of(m.stage, m.ident_table, st.storage), st.host,
+                                strata::kernels::kv_unstage_to_host(pools_of(m.stage, m.ident_table, st.storage, st), st.host,
                                                                     core::qsa_kv_format(st), p0 / s.page_size,
                                                                     (p0 + T + s.page_size - 1) / s.page_size, s, cs);
                         }
@@ -14081,7 +14115,10 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             rms_rows(m.q, (const float*) wqn->data, T * kNHead, kHeadDim, kHeadDim, EPS, cs);
                             rope(m.q, T, kNHead, kHeadDim, kQW, p0, strata::kernels::rope_scaling(), cs);
                         }
-                        if (st.kv_rot) strata::kernels::fwht256_inplace_cuda(m.q, T * kNHead, cs);
+                        if (st.kv_rot) {
+                            if (cs_on) strata::kernels::kv_cs_rotate_cuda(m.q, T * kNHead, st.cs_d, st.cs_q, cs);
+                            else strata::kernels::fwht256_inplace_cuda(m.q, T * kNHead, cs);
+                        }
                         if (qsa_fuse_nr()) {
                             rms_rope_rows(m.q_idx, 512, 128, m.q_idx, 512, (const float*) wiqn->data, T, 4, 128, EPS, p0, strata::kernels::rope_scaling(), cs);
                         } else {
@@ -14143,7 +14180,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             strata::kernels::qsa_block_topk(m.selector_op, m.sel_scores, steps0, nb, m.max_blocks, m.cap, s,
                                                             m.sel_ids + q0 * m.cap, cs, active);
                         }
-                        const strata::kernels::QsaAttnPools pools = staged ? pools_of(m.stage, m.ident_table, st.storage)
+                        const strata::kernels::QsaAttnPools pools = staged ? pools_of(m.stage, m.ident_table, st.storage, st)
                                                                            : core::qsa_attn_pools(st);
                         pt.mark(kPfQsaAttn, cs);
                         static const bool old_attn = std::getenv("STRATA_PROMPT_ATTN_OLD") != nullptr;

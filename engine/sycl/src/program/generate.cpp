@@ -83,6 +83,7 @@ namespace strata::prefill { void set_nonresident_share(double share); }   // SYC
 #include "strata/kernels/native_rope.hpp"
 #include "strata/kernels/mrope.hpp"
 #include "strata/kernels/kv_q4.hpp"
+#include "strata/kernels/kv_manifold.hpp"
 #include "../bmg_window_session.hpp"
 #include "../qwen4_bmg.hpp"
 #include "../qwen4_hc.hpp"
@@ -2721,12 +2722,14 @@ int main(int argc, char **argv) try {
         return 2;
     }
     if (o.kv == "q4") o.kv = "q4_0";
-    if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "k8v4") {
-        std::fprintf(stderr, "strata generate: --kv must be fp16, int8, q4_0 or k8v4\n");
+    if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "k8v4" &&
+        o.kv != "manifold_2b" && o.kv != "manifold_3b" && o.kv != "manifold_4b" && o.kv != "manifold_5b") {
+        std::fprintf(stderr, "strata generate: --kv must be fp16, int8, q4_0, k8v4, manifold_2b, manifold_3b, manifold_4b or manifold_5b\n");
         return 2;
     }
     strata::core::qsa_set_kv_int8(o.kv == "int8");
     strata::core::qsa_set_kv_q4(o.kv == "q4_0");   // PR #21: 4-bit codes after a Hadamard rotation (kv_q4.hpp)
+    strata::core::qsa_set_kv_manifold(o.kv == "manifold_2b" ? 2 : (o.kv == "manifold_3b" ? 3 : (o.kv == "manifold_4b" ? 4 : (o.kv == "manifold_5b" ? 5 : 0))));
     // STRATA_KV_ROT=1: INT8 K/V through the Hadamard rotation --kv q4_0 already uses. Opt-in: first-token KL to
     // fp16 K/V improved on an NVFP4 pack (0.0066 -> 0.0051) but not on IQ2_XS (0.0022 -> 0.0054)
     const char* kv_rot = std::getenv("STRATA_KV_ROT");
@@ -9540,11 +9543,23 @@ int main(int argc, char **argv) try {
                 const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib * 1024 * 1024;
                 const size_t retained = reuse.bytes() + stage_retained;
                 const size_t additional = estimate > retained ? estimate - retained : 0;
-                if (!strata::core::conversation_memory_admit(strata::core::available_host_bytes(),
-                        additional, floor)) {
-                    std::fprintf(stderr, "strata serve: conversation cache: skip parking (physical RAM admission; need %zu MiB plus %lld MiB floor, or telemetry unavailable)\n",
-                                 additional >> 20, (long long) o.conversation_cache_min_free_mib);
-                    return true;
+                const auto park_avail = strata::core::available_host_bytes();
+                if (!strata::core::conversation_memory_admit(park_avail, additional, floor)) {
+                    // The RAM floor binds what may *stay* resident, not what may pass through: a snapshot that
+                    // cannot stay in RAM can still be captured and written to the SSD tier below (the post-capture
+                    // floor check spills it), so a later turn reads it back instead of re-reading the prompt.
+                    // Refusing the park here throws the whole conversation away whenever the capture fits in the
+                    // RAM free now but not beside the floor.  Single-stage parks only (the tier refuses stage
+                    // images), and only while the capture itself fits (available >= additional).
+                    const bool spill_fallback = n_st == 0 && spill.enabled() && park_avail &&
+                                                *park_avail >= (uint64_t) additional;
+                    if (!spill_fallback) {
+                        std::fprintf(stderr, "strata serve: conversation cache: skip parking (physical RAM admission; need %zu MiB plus %lld MiB floor, or telemetry unavailable)\n",
+                                     additional >> 20, (long long) o.conversation_cache_min_free_mib);
+                        return true;
+                    }
+                    std::fprintf(stderr, "strata serve: conversation cache: parking %zu tokens to the SSD tier instead (physical RAM admission; need %zu MiB plus %lld MiB floor)\n",
+                                 src.ids.size(), additional >> 20, (long long) o.conversation_cache_min_free_mib);
                 }
                 strata::core::SavedConversation image;
                 size_t reused_bytes = 0;
@@ -12761,6 +12776,10 @@ int main(int argc, char **argv) try {
                         limits.admit = [floor, &o](uint64_t need, std::string& w) {
                             const auto avail = strata::core::available_host_bytes();
                             if (strata::core::conversation_memory_admit(avail, need, floor)) return true;
+                            // The read is transient: the image is restored into the session pools and freed
+                            // (retained only while the floor holds, at the restore below), so the floor need
+                            // not hold during the read - only its peak must fit in the RAM free now.
+                            if (avail && *avail >= need) return true;
                             w = "not enough RAM to read it (" + std::to_string(need >> 20) + " MiB plus a floor of " +
                                 std::to_string((long long) o.conversation_cache_min_free_mib) + " MiB needed, " +
                                 (avail ? std::to_string(*avail >> 20) + " MiB available)" : "RAM telemetry unavailable)");
@@ -12932,7 +12951,13 @@ int main(int argc, char **argv) try {
                 cvec_cached = incoming->cvec;
                 resume = parked.tokens;
                 from_live = parked.live;
-                if (std::getenv("STRATA_SNAPSHOT_FULL_CAPTURE") == nullptr) {
+                // Retaining the restored K/V for the next park of this conversation keeps its bytes resident:
+                // skip it while RAM is below the floor (the image is freed just after, handing the RAM back).
+                bool retain_ok = std::getenv("STRATA_SNAPSHOT_FULL_CAPTURE") == nullptr;
+                if (retain_ok)
+                    retain_ok = strata::core::conversation_memory_admit(strata::core::available_host_bytes(), 0,
+                        (uint64_t) o.conversation_cache_min_free_mib * 1024 * 1024);
+                if (retain_ok) {
                     std::vector<std::vector<strata::core::ConversationKv>> stage_kv;   // every stage's, for its next park
                     for (auto& si : incoming->stage_images) stage_kv.push_back(std::move(si.kv));
                     conversations.retain(std::move(incoming->kv), int64_t(live.size()), std::move(stage_kv), live);
@@ -15041,7 +15066,10 @@ int main(int argc, char **argv) try {
                 auto kv_arrays = [&](const strata::core::QsaState& st) {
                     const bool h = st.kv_mode != 0;
                     std::vector<std::pair<const void*, int64_t>> a;
-                    if (st.kv_q4) {
+                    if (st.kv_manifold_bits != 0) {
+                        const int64_t mfb = (int64_t) strata::kernels::kv_manifold_bytes_per_head((int) qs.head_dim, st.kv_manifold_bits);
+                        a = {{h ? st.host.k_q4 : st.k_q4, mfb}, {h ? st.host.v_q4 : st.v_q4, mfb}};
+                    } else if (st.kv_q4) {
                         const int64_t q4b = (int64_t) strata::kernels::kv_q4_bytes_per_head((int) qs.head_dim);
                         a = {{h ? st.host.k_q4 : st.k_q4, q4b}, {h ? st.host.v_q4 : st.v_q4, q4b}};
                     } else if (st.kv_hybrid) {

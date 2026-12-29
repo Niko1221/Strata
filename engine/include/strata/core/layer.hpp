@@ -221,8 +221,34 @@ struct QsaState {
     uint16_t* v_scale = nullptr;
     /// PR #21: Q4_0 KV with Walsh-Hadamard rotation (qsa_set_kv_q4, kv_q4.hpp): 144 B per cell and head
     bool kv_q4 = false;
+    /// ManifoldKV (kv_manifold.hpp): 0 = off, 2/3/4/5 = manifold_{2,3,4,5}b (68/100/132/164 B/head); uses k_q4/v_q4 pools.
+    int kv_manifold_bits = 0;
     uint8_t* k_q4 = nullptr;
     uint8_t* v_q4 = nullptr;
+    /// Exact FP16 attention-sink buffer for positions 0..3 (4 * n_head_kv * head_dim FP16 each, rotated domain).
+    uint16_t* mf_sink_k = nullptr;
+    uint16_t* mf_sink_v = nullptr;
+    uint32_t* mf_sink_mask = nullptr;
+    /// Block-DC (kv_manifold.hpp): FP16 block means [max_blocks][n_head_kv][head_dim] per plane, the FP16 staging
+    /// ring [kManifoldTailSlots][n_head_kv][head_dim] per plane with its position tags, and the leading-block flush
+    /// cursor.  A block is flushed when all 64 of its ring rows are tagged and it is committed; mf_flushed is the
+    /// number of leading blocks with a valid mean (host).  Null when --kv-dc off.
+    uint16_t* mf_mean_k = nullptr;
+    uint16_t* mf_mean_v = nullptr;
+    uint16_t* mf_tail_k = nullptr;
+    uint16_t* mf_tail_v = nullptr;
+    int32_t* mf_tail_tag = nullptr;
+    /// [max_blocks] device flag, written by the block-mean kernel: block b's mean is final.  Attention reads it
+    /// (a pointer, so a captured graph stays right) instead of the host cursor below.
+    uint8_t* mf_valid = nullptr;
+    /// mutable: the flush cursor is cache bookkeeping the append kernel advances, even through a const state.
+    mutable int64_t mf_flushed = 0;
+    /// CS preconditioning (--kv-cs / STRATA_KV_CS=1, kv_manifold.hpp): d* and 1/d* of this layer (head_dim floats
+    /// each, built on the device from the layer's attn_{q,k}_norm weights) and the process-wide frozen Haar Q.
+    /// Null unless manifold + CS; the Q/K rotation sites read them instead of the Walsh-Hadamard rotation.
+    float* cs_d = nullptr;
+    float* cs_dinv = nullptr;
+    const float* cs_q = nullptr;
     /// Hybrid K8V4: K in INT8 (unrotated - the scores stay exact), V in rotated Q4_0 (kv_q4.hpp): 816 B per cell.
     /// Uses k_q/k_scale + v_q4. Mode 0 only (no KV streaming, no ring); under this setting the MTP drafter's
     /// ring state stays plain INT8, so the block movers never see the hybrid layout.
@@ -390,11 +416,26 @@ bool qsa_kv_int8_rotate();
 /// PR #21: store K/V as Q4_0 after a Hadamard rotation (`--kv q4_0`): 576 B per cell, vs 1,056 in INT8.
 void qsa_set_kv_q4(bool enabled);
 bool qsa_kv_q4();
+/// ManifoldKV (`--kv manifold_2b | manifold_3b | manifold_4b | manifold_5b`, kv_manifold.hpp).
+void qsa_set_kv_manifold(int bits);
+int qsa_kv_manifold();
+/// ManifoldKV block-DC + gate and its staging ring (`--kv-dc on|off`, default on): A/B knob, off leaves the plain
+/// encoding and no mean buffers.
+void qsa_set_kv_dc(bool enabled);
+bool qsa_kv_dc();
+/// CS preconditioning (`--kv-cs on|off`, `STRATA_KV_CS=1`, default off): Haar Q + per-channel d* on the Q/K
+/// rotation of the ManifoldKV path (kv_manifold.hpp).  Set before sizing and initializing the session.
+void qsa_set_kv_cs(bool enabled);
+bool qsa_kv_cs();
 /// Hybrid K8V4 (`--kv k8v4`): K in INT8, V in rotated Q4_0 - 816 B per cell; streams with --kv-resident too.
 void qsa_set_kv_hybrid(bool enabled);
 bool qsa_kv_hybrid();
-/// The state's KV format for the block-moving functions of kv_stream.hpp (kKvF16 / kKvInt8 / kKvQ4 / kKvHybrid).
+/// The state's KV format for the block-moving functions of kv_stream.hpp.
 inline int qsa_kv_format(const QsaState& st) {
+    if (st.kv_manifold_bits == 2) return strata::kernels::kKvManifold2;
+    if (st.kv_manifold_bits == 3) return strata::kernels::kKvManifold3;
+    if (st.kv_manifold_bits == 4) return strata::kernels::kKvManifold4;
+    if (st.kv_manifold_bits == 5) return strata::kernels::kKvManifold5;
     if (st.kv_hybrid) return strata::kernels::kKvHybrid;   // K8V4: its own three runs (kv_stream.cu)
     return st.kv_q4 ? strata::kernels::kKvQ4 : st.kv_int8 ? strata::kernels::kKvInt8 : strata::kernels::kKvF16;
 }
@@ -409,7 +450,7 @@ void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* i
                     int64_t cap, void* stream);
 /// Zeroes the pools AND the indexer, so a fresh sequence matches the reference's own `zeros()`.  The KV pool
 /// matters even for cells that are never attended, because `kv_gather` reads whatever the selection names.
-void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream);
+void qsa_state_zero(QsaState& st, const ModelGeometry& g, void* stream);
 
 // ================================ PER-STAGE TIMING, DEBUG ONLY ================================
 //

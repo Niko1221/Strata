@@ -45,7 +45,9 @@ namespace strata::core {
 namespace {
 constexpr char kMagic[8] = {'S', 'T', 'R', 'S', 'E', 'S', 'S', '\x01'};
 constexpr char kEnd[8] = {'S', 'T', 'R', 'S', 'E', 'N', 'D', '\x01'};
-constexpr uint32_t kVersion = 1;
+// 2: ManifoldKV block-DC (the mean part of a K/V layer, the valid flags and flush cursor of a checkpoint).  A v1
+// file reads back without DC (its mean part and block-DC state are empty), never with garbage.
+constexpr uint32_t kVersion = 2;
 constexpr size_t kHeader = 64, kTrailer = 16;
 
 // Progress for a transfer: one report after every block that was handed to (or read from) the OS, whatever its size
@@ -683,6 +685,7 @@ void put_checkpoint(Out& o, const ConversationCheckpoint& c) {
     o.u64(c.imgs.size());
     for (const auto& k : c.imgs) { o.i64(k.start); o.u64(k.hash); }
     o.vec(ckpt_gdn(c)); o.vec(ckpt_ple(c)); o.vec(ckpt_tails(c)); o.vec(ckpt_dead(c)); o.vec(ckpt_block_pos(c));
+    o.vec(c.mf_valid); o.vec(c.mf_flushed);
     o.u64(c.used);
 }
 
@@ -699,7 +702,7 @@ void put_payload(Out& o, const SavedConversation& s, const std::vector<SessionKv
         o.u64(sources->size());
         for (const auto& k : *sources) {
             put_kv_header(o, k.format, k.cells, k.heads, k.head_dim, k.page_size, k.pooled_rows, k.idx_dim);
-            for (size_t part = 0; part < 5; ++part) o.source(k, part);
+            for (size_t part = 0; part < k.sizes.size(); ++part) o.source(k, part);
         }
 #ifdef STRATA_WITH_LOOP
         if (s.loop_key != 0) { o.u64(kLoopKeyMagic); o.u64(s.loop_key); }
@@ -709,7 +712,7 @@ void put_payload(Out& o, const SavedConversation& s, const std::vector<SessionKv
     o.u64(s.kv.size());
     for (const auto& k : s.kv) {
         put_kv_header(o, k.format, k.cells, k.heads, k.head_dim, k.page_size, k.pooled_rows, k.idx_dim);
-        o.buffer(k.k); o.buffer(k.v); o.buffer(k.k_scale); o.buffer(k.v_scale); o.buffer(k.pooled);
+        o.buffer(k.k); o.buffer(k.v); o.buffer(k.k_scale); o.buffer(k.v_scale); o.buffer(k.pooled); o.buffer(k.mean);
     }
 #ifdef STRATA_WITH_LOOP
     if (s.loop_key != 0) { o.u64(kLoopKeyMagic); o.u64(s.loop_key); }
@@ -723,6 +726,7 @@ struct In {
     uint64_t left;
     std::string& error;
     const SessionReadLimits& limits;
+    uint32_t version = 1;   // the file's format version (the header was checked before the first field is read)
     SessionError kind = SessionError::invalid;
     size_t kv_layer = 0;
     bool fail(const std::string& m) { if (error.empty()) error = "session file: " + m; return false; }
@@ -768,8 +772,10 @@ bool get_checkpoint(In& in, ConversationCheckpoint& c) {
     for (auto& k : c.imgs) if (!in.i64(k.start) || !in.u64(k.hash)) return false;
     const auto& m = in.limits.max_state_bytes;   // byte arrays: element and byte counts are the same
     c.shared_payload.reset();
-    return in.vec(c.gdn, m[0]) && in.vec(c.ple, m[1]) && in.vec(c.tails, m[2]) && in.vec(c.dead, m[3]) &&
-           in.vec(c.block_pos, m[4]) && in.u64(c.used);
+    if (!in.vec(c.gdn, m[0]) || !in.vec(c.ple, m[1]) || !in.vec(c.tails, m[2]) || !in.vec(c.dead, m[3]) ||
+        !in.vec(c.block_pos, m[4])) return false;
+    if (in.version >= 2 && (!in.vec(c.mf_valid, m[5]) || !in.vec(c.mf_flushed, m[6]))) return false;
+    return in.u64(c.used);
 }
 
 bool get_payload(In& in, SavedConversation& s) {
@@ -801,6 +807,7 @@ bool get_payload(In& in, SavedConversation& s) {
         k.format = (int) format;
         if (!in.buffer(k.k, 0) || !in.buffer(k.v, 1) || !in.buffer(k.k_scale, 2) || !in.buffer(k.v_scale, 3) ||
             !in.buffer(k.pooled, 4)) return false;
+        if (in.version >= 2 && !in.buffer(k.mean, 5)) return false;
     }
 #ifdef STRATA_WITH_LOOP
     s.loop_key = 0;
@@ -1078,7 +1085,7 @@ uint64_t session_read_max_file_bytes(const SessionReadLimits& l) {
     if (l.max_tokens == open || l.max_checkpoints == open || l.max_kv_layers == open) return l.max_file_bytes;
     for (uint64_t b : l.max_state_bytes) if (b == open) return l.max_file_bytes;
     if (l.max_kv_bytes.size() < l.max_kv_layers) return l.max_file_bytes;
-    // one checkpoint: ids (8 + 4 per token), images (8 + 16 per image), five state arrays (8 + bytes), used (8)
+    // one checkpoint: ids (8 + 4 per token), images (8 + 16 per image), seven state arrays (8 + bytes), used (8)
     uint64_t cp = sat_add(16, sat_mul(l.max_tokens, 4 + 16));
     for (uint64_t b : l.max_state_bytes) cp = sat_add(cp, sat_add(8, b));
     cp = sat_add(cp, 8);
@@ -1280,7 +1287,7 @@ bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConv
     std::memcpy(&r0, h + 40, 8); std::memcpy(&r1, h + 48, 8); std::memcpy(&hh, h + 56, 8);
     if (std::memcmp(h, kMagic, 8) != 0) { error = "session file: not a Strata session file (magic)"; return false; }
     if (hh != session_hash64(h, 56, 0)) { error = "session file: header checksum mismatch"; return false; }
-    if (version != kVersion) { error = "session file: unsupported version " + std::to_string(version); return false; }
+    if (version < 1 || version > kVersion) { error = "session file: unsupported version " + std::to_string(version); return false; }
     if (hsize != kHeader || r0 || r1) { error = "session file: invalid header fields"; return false; }
     if (model != id.model) { error = "session file: saved with another model (model fingerprint differs)"; return false; }
     if (config != id.config) { error = "session file: saved with another engine configuration (config fingerprint differs)"; return false; }
@@ -1299,6 +1306,7 @@ bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConv
     }
     SavedConversation parsed;
     In in{&f, SessionHasher(0), payload, error, limits};
+    in.version = version;
     if (!get_payload(in, parsed)) { st.error = in.kind; return false; }
     if (in.left) { error = "session file: payload has " + std::to_string(in.left) + " unparsed bytes"; return false; }
     uint8_t t[kTrailer];

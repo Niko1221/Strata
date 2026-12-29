@@ -35,6 +35,7 @@
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/gr.hpp"
 #include "strata/kernels/kv_q4.hpp"
+#include "strata/kernels/kv_manifold.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -1971,7 +1972,9 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
             fwht256_inplace_cuda(vcur_, (int64_t) T * NKV, kv_cs);
         }
         // stored in the state's own format (#293 appended rotated INT8 K/V as Q4_0, into pools INT8 never has)
-        if (!no_batch_kv && st_.kv_q4)
+        if (!no_batch_kv && st_.kv_manifold_bits != 0)
+            kv_append_manifold_steps(st_.k_q4, st_.v_q4, st_.page_table, step, 4, T, kcur_, vcur_, st_.kv_manifold_bits, s, kv_cs, &st_.host, st_.mf_sink_k, st_.mf_sink_v, st_.mf_sink_mask);
+        else if (!no_batch_kv && st_.kv_q4)
             kv_append_q4_steps(st_.k_q4, st_.v_q4, st_.page_table, step, 4, T, kcur_, vcur_, s, kv_cs, &st_.host);
         else if (!no_batch_kv && st_.kv_int8)
             kv_append_q8_steps(st_.k_q, st_.v_q, st_.k_scale, st_.v_scale, st_.page_table, step, 4, kcur_, vcur_,
@@ -1981,7 +1984,11 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
                             &st_.host, st_.storage);
         else
             for (int t = 0; t < T; ++t) {
-                if (st_.kv_q4)
+                if (st_.kv_manifold_bits != 0)
+                    kv_append_manifold_step(st_.k_q4, st_.v_q4, st_.page_table, step + t * 4, kcur_ + t * NKV * HD,
+                                            vcur_ + t * NKV * HD, st_.kv_manifold_bits, s, cs, &st_.host,
+                                            st_.mf_sink_k, st_.mf_sink_v, st_.mf_sink_mask);
+                else if (st_.kv_q4)
                     kv_append_q4_step(st_.k_q4, st_.v_q4, st_.page_table, step + t * 4, kcur_ + t * NKV * HD,
                                       vcur_ + t * NKV * HD, s, kv_cs, &st_.host);
                 else if (st_.kv_int8)
@@ -3514,7 +3521,7 @@ bool MtpDrafter::can_draft_slots(const BatchSlotDraft* items, int n_items, int n
         if (sl->head_ != head_ || sl->dhead_ != dhead_ || sl->dhead_type_ != dhead_type_ ||
             sl->dvocab_ != dvocab_ || sl->n_dvocab_ != n_dvocab_) return false;
         if (sl->st_.kv_hybrid || st_.kv_hybrid) return false;
-        if (sl->st_.kv_rot != st_.kv_rot || sl->st_.kv_q4 != st_.kv_q4 || sl->st_.kv_int8 != st_.kv_int8) return false;
+        if (sl->st_.kv_rot != st_.kv_rot || sl->st_.kv_q4 != st_.kv_q4 || sl->st_.kv_manifold_bits != st_.kv_manifold_bits || sl->st_.kv_int8 != st_.kv_int8) return false;
         const int a = it.keep - 1;
         if (sl->st_.max_cells - (it.pos0 + a + n_drafts) < 1) return false;
     }
@@ -3790,7 +3797,7 @@ bool MtpDrafter::record_front_slots(int T, const int32_t* tok_d, const int32_t* 
         }
         // Each row appends into its own slot's QsaState (single-launch indirect when pools_d is provided,
         // else grouped INT8 KV or per-slot).
-        if (pools_d != nullptr) {
+        if (pools_d != nullptr && states[0]->kv_manifold_bits == 0) {
             const int cur_stride = (int) (NKV * HD);
             if (st_.kv_q4)
                 kv_append_q4_indirect(pools_d, step_d, 4, kcur_, vcur_, cur_stride, T, s, cs);
