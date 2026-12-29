@@ -38,8 +38,14 @@ __device__ __forceinline__ void q8s_block(const Q8Segs& g, int rows, int cols, c
             dr[r] = q8s_pick(s, g.d[0], g.d[1], g.d[2]) + (size_t) lr * nb;
         }
     }
-    auto wq = [&](int r) { return SEG ? qr[r] : g.q[0] + (size_t) min(row0 + r, rows - 1) * cols; };
-    auto wd = [&](int r) { return SEG ? dr[r] : g.d[0] + (size_t) min(row0 + r, rows - 1) * nb; };
+    auto wq = [&](int r) {
+        if constexpr (SEG) return qr[r];
+        else return g.q[0] + (size_t) min(row0 + r, rows - 1) * cols;
+    };
+    auto wd = [&](int r) {
+        if constexpr (SEG) return dr[r];
+        else return g.d[0] + (size_t) min(row0 + r, rows - 1) * nb;
+    };
     float acc[Q8S_R][T];
 #pragma unroll
     for (int r = 0; r < Q8S_R; ++r)
