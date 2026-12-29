@@ -2140,6 +2140,47 @@ void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_c
         }
         if (whole_row_done) {
             // Whole-row TC kernel wrote normalized `latent` directly (0 partials, 0 merge launch!).
+        } else if (mma && pq == nullptr && sel_mask == nullptr && kv_lora == 512 && n_rot == 64 &&
+                   (n_head & 15) == 0 && n_tok <= 32 &&
+                   (std::is_same<KvT, __half>::value || std::is_same<KvT, KvQ8>::value) &&
+                   strata::hy4_flash::own::compute_major() == 8 &&
+                   (strata::hy4_flash::own::compute_minor() == 0 || strata::hy4_flash::own::compute_minor() == 6) &&
+                   [] {
+                       const char* v = std::getenv("STRATA_HY4_FLASH_SM86_XOR_MLA");
+                       return v == nullptr || std::atoi(v) != 0;
+                   }()) {
+            // W2-5: Ampere (sm_80/sm_86) XOR-Swizzled cp.async.cg 2-stage + ldmatrix.x4.trans Split-KV MLA
+            // (16-row panel dequant for Q8_0, exact sinks, W8A8=OFF strictly preserved!).
+            own::MlaV2Args va{};
+            va.q_absorbed = q_absorbed;
+            va.q_pe = q_pe;
+            va.kv_cmpr = kv_cmpr;
+            va.k_pe = k_pe;
+            va.sinks = sinks;
+            va.kv_format = std::is_same<KvT, __half>::value ? own::kMlaV2FmtF16 : own::kMlaV2FmtQ8;
+            va.kv_lora = kv_lora;
+            va.n_rot = n_rot;
+            va.n_head = n_head;
+            va.n_tok = n_tok;
+            va.n_kv = n_kv_cap;
+            va.d_n_kv = d_n_kv;
+            va.q_pos = q_pos;
+            va.kv_pos = kv_pos;
+            va.causal_window = causal_window;
+            va.kq_scale = kq_scale;
+            va.sel_slots = sel_list;
+            va.n_sel = sel_list != nullptr ? n_sel : 0;
+            va.latent_out = latent;
+            va.part = part;
+            va.pmd = pmd;
+            va.n_split = n_split;
+            if (own::mla_ampere_sm86_xor_attend(va, stream)) {
+                whole_row_done = true;
+            } else {
+                mma_launch<KvT>(mla_mma_prec(q_tok), kv_stride, q_absorbed, q_pe, kv_cmpr, k_pe, kv_lora, n_rot, n_head, n_tok, n_kv, n_split,
+                                pq != nullptr ? d_n_kv_q : d_n_kv, q_pos, kv_pos, causal_window, kq_scale, part, pmd,
+                                stream, sel_mask, mask_words, sel_list, n_sel, pq != nullptr);
+            }
         } else if (mma) {
             mma_launch<KvT>(mla_mma_prec(q_tok), kv_stride, q_absorbed, q_pe, kv_cmpr, k_pe, kv_lora, n_rot, n_head, n_tok, n_kv, n_split,
                             pq != nullptr ? d_n_kv_q : d_n_kv, q_pos, kv_pos, causal_window, kq_scale, part, pmd,

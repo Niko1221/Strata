@@ -55,6 +55,7 @@ std::atomic<int> g_v3_shortlist_k{0};
 std::atomic<uint64_t> g_v3_shortlist_tier0_hits{0};
 std::atomic<uint64_t> g_v3_shortlist_tier1_fallbacks{0};
 std::atomic<uint64_t> g_v3_rope_delta_rounds{0};
+std::atomic<uint64_t> g_v3_lm2bit_rounds{0};
 
 int dfly_shortlist_k_cfg() {
     // T2.2 silicon verdict (Rule 2): on all official GSQ-RCO quantized models (output.weight is IQ3_S/Q4_K/IQ4_XS,
@@ -1003,6 +1004,8 @@ struct DflyDrafter::Impl {
     double shortlist_acc_ema = 1.0;
     int shortlist_obs_rounds = 0;
     bool last_round_used_shortlist = false;
+    // W2-3: 94.03 MiB 2-bit Lloyd-Max DFly2.1 LM-head shortlist buffer (packed once on bind)
+    own::DflyLm2BitBlock* d_lm_2bit = nullptr;
 
     struct DraftGraph {
         cudaGraphExec_t exec = nullptr;
@@ -1038,6 +1041,7 @@ struct DflyDrafter::Impl {
         if (stream) { cudaStreamDestroy(stream); stream = nullptr; }
         if (h_out) { cudaFreeHost(h_out); h_out = nullptr; }
         if (h_params) { cudaFreeHost(h_params); h_params = nullptr; }
+        if (d_lm_2bit) { cudaFree(d_lm_2bit); d_lm_2bit = nullptr; }
         if (scratch) { cudaFree(scratch); scratch = nullptr; }
         scratch_bytes = 0;
         res = nullptr; cache = nullptr; tw = DflyTargetWeights{};
@@ -1112,6 +1116,7 @@ DflyTurboV3Stats dfly_turbo_v3_stats() noexcept {
     st.shortlist_tier0_hits = g_v3_shortlist_tier0_hits.load(std::memory_order_relaxed);
     st.shortlist_tier1_fallbacks = g_v3_shortlist_tier1_fallbacks.load(std::memory_order_relaxed);
     st.rope_delta_rounds = g_v3_rope_delta_rounds.load(std::memory_order_relaxed);
+    st.lm2bit_rounds = g_v3_lm2bit_rounds.load(std::memory_order_relaxed);
     return st;
 }
 
@@ -1124,6 +1129,7 @@ void dfly_turbo_v3_stats_reset() noexcept {
     g_v3_shortlist_tier0_hits.store(0, std::memory_order_relaxed);
     g_v3_shortlist_tier1_fallbacks.store(0, std::memory_order_relaxed);
     g_v3_rope_delta_rounds.store(0, std::memory_order_relaxed);
+    g_v3_lm2bit_rounds.store(0, std::memory_order_relaxed);
 }
 
 void dfly_turbo_v3_record_loop_stats(uint64_t suffix_bypass_delta, int capture_blocks,
@@ -1761,6 +1767,35 @@ bool DflyDrafter::bind(const DenseResidency& res, KvCache& cache, std::string& e
         err = "dfly bind: the setup kernels failed";
         return false;
     }
+    // W2-3: Allocate & pack 94.03 MiB 2-bit Lloyd-Max LM-head shortlist when output.weight is BF16/Q8_0/Q6_K
+    // and >= 2 GiB VRAM remains free (never crowds tight 12-16 GB GPUs; 3.1x-7.53x less LM-head HBM read!).
+    const bool want_lm2bit = [&] {
+        const char* e = std::getenv("STRATA_HY4_FLASH_DFLY_LM2BIT");
+        return e == nullptr || std::atoi(e) != 0;
+    }();
+    if (want_lm2bit && m.has_lc && tw.peer_lm == nullptr && m.shortlist_k == 0 &&
+        own::dfly_lm2bit_supported(tw.output_type) && (n & 255) == 0) {
+        std::size_t free_v = 0, tot_v = 0;
+        if (cudaMemGetInfo(&free_v, &tot_v) == cudaSuccess) {
+            const std::size_t need = own::dfly_lm2bit_bytes(n, m.vocab);
+            if (free_v >= need + (std::size_t(2) << 30)) {
+                own::DflyLm2BitBlock* buf = nullptr;
+                if (cudaMalloc(&buf, need) == cudaSuccess && buf != nullptr) {
+                    if (own::dfly_lm2bit_pack_gpu(tw.output_type, tw.output, buf, n, m.vocab, m.stream) &&
+                        cudaStreamSynchronize(m.stream) == cudaSuccess) {
+                        m.d_lm_2bit = buf;
+                    } else {
+                        cudaFree(buf);
+                        (void) cudaGetLastError();
+                    }
+                } else {
+                    (void) cudaGetLastError();
+                }
+            }
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
     m.res = &res;
     m.cache = &cache;
     m.tw = tw;
@@ -1892,6 +1927,7 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
         const float* head_logits_ptr = base_logits;
         const int32_t* head_row_ids = nullptr;
         int head_n_rows = vocab;
+        bool cand_already_rescored = false;
         if (has_lc) {
             if (use_shortlist) {
                 base_row = slot_offset;
@@ -1910,6 +1946,19 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
                 base_row = slot_offset;
                 if (!tw.peer_lm->lm_head_prefill(h_base, base_logits, k, s))
                     throw std::runtime_error("peer lm_head_prefill failed");
+            } else if (fast_lc_out && d_lm_2bit != nullptr) {
+                // W2-3: 94.03 MiB 2-bit Lloyd-Max full-vocab screen -> top-512 gather -> exact BF16/Q8/Q6 rescore!
+                base_row = slot_offset;
+                own::quantize_act(h_base, hs_q8, n, k, s);
+                if (!own::dfly_lm2bit_screen(d_lm_2bit, hs_q8, base_logits, n, vocab, k, s))
+                    throw std::runtime_error("dfly_lm2bit_screen failed");
+                if (!own::dfly_topn512_gather(base_logits, nullptr, vocab, k, own::kDflyCandRv,
+                                              d_cand_ids, d_cand_base, d_slot_nf, s))
+                    throw std::runtime_error("dfly_topn512_gather (lm2bit) failed");
+                if (!own::dfly_lm2bit_rescore_exact(tw.output_type, tw.output, h_base, hs_q8,
+                                                    d_cand_ids, d_cand_base, n, vocab, k, own::kDflyCandRv, s))
+                    throw std::runtime_error("dfly_lm2bit_rescore_exact failed");
+                cand_already_rescored = true;
             } else if (tw.output_type == kBF16) {
                 // T1.2: exact k columns via bf16_gemv_r4 (single weight read, 0 wasted padding columns!).
                 base_row = slot_offset;
@@ -1923,7 +1972,7 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
         }
 
         // T1.2: Batched rv=512 radix Top-N candidate gather right after base_logits (109.7 MiB -> 0.47 MiB lc_out BW!).
-        if (fast_lc_out) {
+        if (fast_lc_out && !cand_already_rescored) {
             if (!own::dfly_topn512_gather(head_logits_ptr, head_row_ids, head_n_rows, k, own::kDflyCandRv,
                                           d_cand_ids, d_cand_base, d_slot_nf, s))
                 throw std::runtime_error("dfly_topn512_gather failed");
@@ -2436,6 +2485,8 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
 
     // Update zero-env per-round telemetry (covers both eager and graph replay!).
     if (fast_lc_out) g_v3_rv512_hits.fetch_add(1, std::memory_order_relaxed);
+    if (fast_lc_out && !can_shortlist && d_lm_2bit != nullptr && tw.peer_lm == nullptr)
+        g_v3_lm2bit_rounds.fetch_add(1, std::memory_order_relaxed);
     if (clamp_e0) g_v3_engaged0_clamp_hits.fetch_add(1, std::memory_order_relaxed);
     if (rope_delta != 0) g_v3_rope_delta_rounds.fetch_add(1, std::memory_order_relaxed);
 

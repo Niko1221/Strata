@@ -25,6 +25,7 @@ namespace {
 std::atomic<std::uint64_t> g_sam128k_queries{0};
 std::atomic<std::uint64_t> g_sam128k_hits{0};
 std::atomic<std::uint64_t> g_cost_learner_rounds{0};
+std::atomic<std::uint64_t> g_dfly_t_cal_updates{0};
 
 constexpr int32_t kHy4ThinkOpenId = 120029;   // <think:opensource>
 constexpr int32_t kHy4ThinkCloseId = 120030;  // </think:opensource>
@@ -416,6 +417,8 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
         else if (tok == kHy4ThinkCloseId) in_think = false;
     }
     gate.set_thinking(in_think);
+    const float sampled_temp = req.sampler.greedy() ? 0.0f : (req.sampler.temperature <= 0.0f ? 1.0f : req.sampler.temperature);
+    gate.set_sampling_temp(sampled_temp);
     uint64_t local_suffix_bypass_rounds = 0;
     const int capture_blocks_n = (int) rt.win.sel_blocks.size();
     struct V3StatsFlush {
@@ -947,7 +950,12 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
         if (have_dfly && req.window == DflyWindow::confidence && dfly_k > 0 && !fell_back &&
             kseq.ks.empty() && kvseq.ks.empty() && suffix_k == 0) {
             gate.set_thinking(in_think);
+            gate.set_sampling_temp(sampled_temp);
+            const long prev_samp = gate.sampled_updates();
             gate.observe(conf, kv, m, dfly_r, round_ms - propose_ms, round_ms);
+            if (gate.sampled_updates() > prev_samp) {
+                g_dfly_t_cal_updates.fetch_add(1, std::memory_order_relaxed);
+            }
         }
         // T2.3: Advance `<think:opensource>` / `</think:opensource>` state across committed output tokens.
         for (int32_t tok : out) {
@@ -1045,6 +1053,7 @@ DflyV2Telemetry dfly_v2_telemetry() noexcept {
     t.sam128k_queries = g_sam128k_queries.load(std::memory_order_relaxed);
     t.sam128k_hits = g_sam128k_hits.load(std::memory_order_relaxed);
     t.cost_learner_rounds = g_cost_learner_rounds.load(std::memory_order_relaxed);
+    t.t_cal_updates = g_dfly_t_cal_updates.load(std::memory_order_relaxed);
     return t;
 }
 

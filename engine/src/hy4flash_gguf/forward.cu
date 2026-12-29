@@ -12800,6 +12800,9 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             err = "forward_prefill: cannot begin graph capture at block " + std::to_string(il);
             return false;
         }
+        bool hc_trans_done = false;
+        W hc_ffn_pfn{};
+        S hc_ffn_q8{};
         if (!replay) {
         S cur_q8 = sc_pool.get(Scratch::kCurQ8, own::act_size(n_embd, nt));
         hc_pre_norm_q8(state.as<float>(), hcfn.p, hcs.as<float>(), hcb.as<float>(), anorm.as<float>(),
@@ -13335,14 +13338,46 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                        fuse_att_post ? nullptr : pan.as<float>(), n_embd,
                        v_head * n_head, nt, rms_eps, attn_out.as<float>(), o_sc.p, stream, cur_in, gate_join);
             probe("mla_output");
-            // The residual is the state the block RECEIVED - after Engram, where there is one.
-            if (fuse_att_post)
-                hc_post_rms(attn_out.as<float>(), pan.as<float>(), state.as<float>(), post.as<float>(),
-                            n_embd, hc, nt, rms_eps, next.as<float>(), stream);
-            else
-                hc_post(attn_out.as<float>(), state.as<float>(), post.as<float>(), n_embd, hc, nt, next.as<float>(),
-                        stream);
-            probe("hc_post (end of the attention half)");
+            // W2-4: Single-CTA 512-thread `hc_transition_k` register fusion across Attention->FFN transition
+            // (eliminates 2 launches/layer + 48 KiB HBM reload/layer while keeping all 4 residual streams hot in regs).
+            static const bool hc_trans_v2_on = [] {
+                const char* e = std::getenv("STRATA_HY4_FLASH_HC_TRANSITION_V2");
+                return e == nullptr || std::atoi(e) != 0;
+            }();
+            const bool can_hc_trans = hc_trans_v2_on && fuse_att_post && !partial_attn_graph &&
+                                      !g_layer_major && opt.on_early_routing == nullptr &&
+                                      nt >= 1 && nt <= 8 && hc == 4 && n_embd <= 4096;
+            if (can_hc_trans) {
+                W hcffn_t = take(gg, rs, budget, blk(il) + "hc_ffn_fn.weight");
+                W hcfs_t  = take(gg, rs, budget, blk(il) + "hc_ffn_scale.weight");
+                W hcfb_t  = take(gg, rs, budget, blk(il) + "hc_ffn_base.weight");
+                W fnorm_t = take(gg, rs, budget, blk(il) + "ffn_norm.weight");
+                W pfn_t   = take(gg, rs, budget, blk(il) + "post_ffw_norm.weight");
+                S fq8_t   = sc_pool.get(Scratch::kCurQ8, own::act_size(n_embd, nt));
+                if (hcffn_t.p && hcfs_t.p && hcfb_t.p && fnorm_t.p && fq8_t.p &&
+                    (hcffn_t.type == own::kTypeF32 || hcffn_t.type == own::kTypeBF16) &&
+                    own::hc_transition_fused_v2(
+                        attn_out.as<float>(), pan.as<float>(), state.as<float>(), post.as<float>(),
+                        hcffn_t.p, hcffn_t.type, hcfs_t.as<float>(), hcfb_t.as<float>(), fnorm_t.as<float>(),
+                        n_embd, nt, 2 * hc, rms_eps, hc_eps, magnitude,
+                        next.as<float>(), mixes.as<float>(), post.as<float>(), reduced.as<float>(),
+                        fq8_t.p, stream)) {
+                    hc_trans_done = true;
+                    hc_ffn_pfn = std::move(pfn_t);
+                    hc_ffn_q8 = std::move(fq8_t);
+                    probe("hc_transition_fused_v2 (attn_post + ffn_pre)");
+                }
+            }
+            if (!hc_trans_done) {
+                // The residual is the state the block RECEIVED - after Engram, where there is one.
+                if (fuse_att_post)
+                    hc_post_rms(attn_out.as<float>(), pan.as<float>(), state.as<float>(), post.as<float>(),
+                                n_embd, hc, nt, rms_eps, next.as<float>(), stream);
+                else
+                    hc_post(attn_out.as<float>(), state.as<float>(), post.as<float>(), n_embd, hc, nt, next.as<float>(),
+                            stream);
+                probe("hc_post (end of the attention half)");
+            }
         }
         }  // !replay
         // Partial residency: only the pure-GPU attention half is captured. Host expert planning and
@@ -13424,16 +13459,23 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         // Capture the FFN with attention when expert execution supports it.
         const auto t_fw = std::chrono::steady_clock::now();
         if (!replay || partial_attn_graph) {
-        W hcffn = take(gg, rs, budget, blk(il) + "hc_ffn_fn.weight");
-        W hcfs = take(gg, rs, budget, blk(il) + "hc_ffn_scale.weight");
-        W hcfb = take(gg, rs, budget, blk(il) + "hc_ffn_base.weight");
-        W fnorm = take(gg, rs, budget, blk(il) + "ffn_norm.weight");
-        W pfn = take(gg, rs, budget, blk(il) + "post_ffw_norm.weight");
-        S f_cur_q8 = sc_pool.get(Scratch::kCurQ8, own::act_size(n_embd, nt));
-        hc_pre_norm_q8(state.as<float>(), hcffn.p, hcfs.as<float>(), hcfb.as<float>(), fnorm.as<float>(),
-                       n_embd, hc, nt, 2 * hc, rms_eps, hc_eps, magnitude, scratch_hc.p,
-                       mixes.as<float>(), pre.as<float>(), post.as<float>(), reduced.as<float>(),
-                       f_cur_q8.p, stream, mc, hcffn.type);
+        W pfn{};
+        S f_cur_q8{};
+        if (hc_trans_done) {
+            pfn = std::move(hc_ffn_pfn);
+            f_cur_q8 = std::move(hc_ffn_q8);
+        } else {
+            W hcffn = take(gg, rs, budget, blk(il) + "hc_ffn_fn.weight");
+            W hcfs = take(gg, rs, budget, blk(il) + "hc_ffn_scale.weight");
+            W hcfb = take(gg, rs, budget, blk(il) + "hc_ffn_base.weight");
+            W fnorm = take(gg, rs, budget, blk(il) + "ffn_norm.weight");
+            pfn = take(gg, rs, budget, blk(il) + "post_ffw_norm.weight");
+            f_cur_q8 = sc_pool.get(Scratch::kCurQ8, own::act_size(n_embd, nt));
+            hc_pre_norm_q8(state.as<float>(), hcffn.p, hcfs.as<float>(), hcfb.as<float>(), fnorm.as<float>(),
+                           n_embd, hc, nt, 2 * hc, rms_eps, hc_eps, magnitude, scratch_hc.p,
+                           mixes.as<float>(), pre.as<float>(), post.as<float>(), reduced.as<float>(),
+                           f_cur_q8.p, stream, mc, hcffn.type);
+        }
         // The pair this half's projections read `reduced` through - the router, the shared expert and the
         // experts' down-projection all take it.
         const MatIn f_cur_in = mat_staged(mc, reduced.as<float>(), f_cur_q8.p, n_embd, nt, stream);

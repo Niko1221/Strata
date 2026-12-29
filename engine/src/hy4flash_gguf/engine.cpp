@@ -695,6 +695,28 @@ int run_dfly_cli(const char* path, const Geometry& g, const char* pack, const st
                 (unsigned long long) sp1d.mla_partial_launches,
                 (unsigned long long) sp0.gemm_launches, (unsigned long long) sp0.fp16_cublas_launches,
                 (unsigned long long) sp0.mmvq_launches, (unsigned long long) sp0.mla_partial_launches);
+            const auto idxs = indexer_stats();
+            const auto kv3s = kv_resident_3zone_stats();
+            const auto dv3s = dfly_turbo_v3_stats();
+            std::fprintf(stderr,
+                "HY4_FLASH_WAVE23_DISPATCH idx_cert132=%llu kv3z_gather=%llu kv3z_dfly_slab=%llu "
+                "kv3z_vram_rows=%llu kv3z_pcie_rows=%llu kv_ssd_wr=%llu kv_ssd_rd=%llu "
+                "dfly_lm2bit=%llu hc_trans_v2=%llu sm86_xor_mla=%llu dfly_t_cal=%llu "
+                "w32_moe=%llu w32_tok=%llu pin_embd=%llu\n",
+                (unsigned long long) idxs.cert132_hits,
+                (unsigned long long) kv3s.gather_calls,
+                (unsigned long long) kv3s.dfly_slab_hits,
+                (unsigned long long) kv3s.l0_l1_vram_rows,
+                (unsigned long long) kv3s.pcie_gather_rows,
+                (unsigned long long) kv3s.ssd_pages_written,
+                (unsigned long long) kv3s.ssd_pages_fetched,
+                (unsigned long long) dv3s.lm2bit_rounds,
+                (unsigned long long) dph2.hc_transition_v2_calls,
+                (unsigned long long) miv2.sm86_xor_mla_calls,
+                (unsigned long long) dft.t_cal_updates,
+                (unsigned long long) c11s.wide_moe_calls,
+                (unsigned long long) c11s.total_wide_tokens,
+                (unsigned long long) v3t.host_pinned_embd_active);
             const auto l8s = lm8k::layer_major_8k_stats();
             const auto sds = selective_dense_pp::stats();
             std::fprintf(stderr,
@@ -3393,6 +3415,28 @@ int run_impl(int argc, char** argv) {
                 (unsigned long long) sp1d.mla_partial_launches,
                 (unsigned long long) sp0.gemm_launches, (unsigned long long) sp0.fp16_cublas_launches,
                 (unsigned long long) sp0.mmvq_launches, (unsigned long long) sp0.mla_partial_launches);
+            const auto idxs = indexer_stats();
+            const auto kv3s = kv_resident_3zone_stats();
+            const auto dv3s = dfly_turbo_v3_stats();
+            std::fprintf(stderr,
+                "HY4_FLASH_WAVE23_DISPATCH idx_cert132=%llu kv3z_gather=%llu kv3z_dfly_slab=%llu "
+                "kv3z_vram_rows=%llu kv3z_pcie_rows=%llu kv_ssd_wr=%llu kv_ssd_rd=%llu "
+                "dfly_lm2bit=%llu hc_trans_v2=%llu sm86_xor_mla=%llu dfly_t_cal=%llu "
+                "w32_moe=%llu w32_tok=%llu pin_embd=%llu\n",
+                (unsigned long long) idxs.cert132_hits,
+                (unsigned long long) kv3s.gather_calls,
+                (unsigned long long) kv3s.dfly_slab_hits,
+                (unsigned long long) kv3s.l0_l1_vram_rows,
+                (unsigned long long) kv3s.pcie_gather_rows,
+                (unsigned long long) kv3s.ssd_pages_written,
+                (unsigned long long) kv3s.ssd_pages_fetched,
+                (unsigned long long) dv3s.lm2bit_rounds,
+                (unsigned long long) dph2.hc_transition_v2_calls,
+                (unsigned long long) miv2.sm86_xor_mla_calls,
+                (unsigned long long) dft.t_cal_updates,
+                (unsigned long long) c11s.wide_moe_calls,
+                (unsigned long long) c11s.total_wide_tokens,
+                (unsigned long long) v3t.host_pinned_embd_active);
             const auto l8s = lm8k::layer_major_8k_stats();
             const auto sds = selective_dense_pp::stats();
             std::fprintf(stderr,

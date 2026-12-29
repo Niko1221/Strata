@@ -187,6 +187,21 @@ bool hc_post_rms_bf16_v2(const float* y, const float* norm_w, const std::uint16_
 bool hc_state_f32_to_bf16(const float* src_f32, std::uint16_t* dst_bf16, std::size_t n_elems, void* stream);
 bool hc_state_bf16_to_f32(const std::uint16_t* src_bf16, float* dst_f32, std::size_t n_elems, void* stream);
 
+/// W2-4: Single-CTA 512-Thread `hc_transition_k` Register Fusion (Attention->FFN transition).
+/// Fuses `hc_post_rms_v2` + `hc_pre_partial_v2` + `hc_pre_finish_norm_q8_v2` into 1 single launch
+/// per token, keeping all 4 residual streams hot in registers (eliminating 2 launches/layer and
+/// 48 KiB HBM reload per layer, using hardware `redux.sync.add` on sm_80+).
+bool hc_transition_fused_v2(const float* y_attn, const float* post_attn_norm_w,
+                            const float* residual_in, const float* post_attn_gates,
+                            const void* ffn_hc_fn, int ffn_hc_fn_type,
+                            const float* ffn_hc_scale, const float* ffn_hc_base,
+                            const float* ffn_norm_w,
+                            int hidden, int n_tok, int n_out,
+                            float rms_eps, float hc_eps, float magnitude,
+                            float* next_state_out, float* ffn_mixes_out,
+                            float* ffn_post_out, float* ffn_reduced_out,
+                            void* ffn_q8_out, void* stream);
+
 // ---------------------------------------------------------------------------
 // 3. Optional Fast GPU-Only `RepackR4Block` (alignas(16), 144 B / 256 weights)
 // ---------------------------------------------------------------------------
@@ -245,6 +260,7 @@ struct DensePackedHcV2Stats {
     std::uint64_t q4_packed_calls = 0;
     std::uint64_t hc_pre_v2_calls = 0;
     std::uint64_t hc_post_v2_calls = 0;
+    std::uint64_t hc_transition_v2_calls = 0;
     std::uint64_t r4_repack_blocks = 0;
     std::uint64_t r4_mmvq_calls = 0;
 };

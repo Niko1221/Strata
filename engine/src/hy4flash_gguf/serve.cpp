@@ -927,6 +927,10 @@ int serve_loop(const ServeState& s) {
             cached = std::move(history);
             cached_images = std::move(prompt_images);
             cached_vision_rope_delta = cached_images.empty() ? 0 : turn_rope_delta;
+            if (!cached.empty()) {
+                (void) conversations.checkpoint_turn_end_rings(s, (int) cached.size(), cached, cached_images,
+                                                               cached_vision_rope_delta);
+            }
             if (conversations.disk_enabled() && !cached.empty() && cached_images.empty()) {
                 try {
                     (void) conversations.schedule_background_disk_save(s, hidden.p, cached, cached_images, cached_vision_rope_delta);

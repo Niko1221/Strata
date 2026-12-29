@@ -504,6 +504,11 @@ bool ConversationCache::checkpoint_system_rings(const ServeState& s, int pos, co
     return capture_ring_checkpoint(s, pos, ids, images, rope_delta, system_ckpt_);
 }
 
+bool ConversationCache::checkpoint_turn_end_rings(const ServeState& s, int pos, const std::vector<int32_t>& ids,
+                                                  const std::vector<ImageSpanHash>& images, int32_t rope_delta) {
+    return capture_ring_checkpoint(s, pos, ids, images, rope_delta, turn_end_ckpt_);
+}
+
 bool ConversationCache::has_system_checkpoint_for(const std::vector<int32_t>& ids, int pos) const {
     if (!system_ckpt_.valid() || pos <= 0 || system_ckpt_.pos != pos || static_cast<int>(ids.size()) < pos)
         return false;
@@ -538,7 +543,7 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
     const RingCheckpoint* chosen_ckpt = nullptr;
     int ckpt_best = best;
     if (has_rings && available > 0) {
-        const RingCheckpoint* cands[2] = {&prompt_ckpt_, &system_ckpt_};
+        const RingCheckpoint* cands[3] = {&turn_end_ckpt_, &prompt_ckpt_, &system_ckpt_};
         for (const RingCheckpoint* ck : cands) {
             if (!ck->valid() || ck->pos > available) continue;
             if (ck->model_key != mkey || ck->geometry_key != gkey || ck->kv_format != kvfmt) continue;
@@ -579,7 +584,8 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
                 s.mtp->forget_speculation();
             }
             std::fprintf(stderr, "HY4_FLASH_SWA_CKPT_RESTORE kind=%s pos=%d->%d ring_mib=%.2f\n",
-                         (&ck == &prompt_ckpt_) ? "prompt" : "system", ck.pos, target,
+                         (&ck == &turn_end_ckpt_) ? "turn_end" : ((&ck == &prompt_ckpt_) ? "prompt" : "system"),
+                         ck.pos, target,
                          static_cast<double>(ring_bytes) / (1024.0 * 1024.0));
             return true;
         } catch (const std::exception& e) {
