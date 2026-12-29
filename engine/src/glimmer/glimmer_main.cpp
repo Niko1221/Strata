@@ -1,6 +1,7 @@
 // engine/src/glimmer/glimmer_main.cpp - CLI, --info, --jobs, --bench-batch, --serve (C1-C64), and --serve-stdio runner for Muse-Glimmer 1.5 GGUF
 
 #include "glimmer_engine.hpp"
+#include "glimmer_execution.hpp"
 #include "glimmer_gguf.hpp"
 #include "glimmer_protocol.hpp"
 
@@ -337,15 +338,15 @@ struct ServeBatchSlot {
     std::chrono::steady_clock::time_point start_tp{};
 };
 
-int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
+int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus, int n_slots,
+                         strata::execution::Backend backend) {
     const auto& cfg = engine.config();
     const auto& ri = engine.runtime_info();
-    const int n_slots = std::max(1, engine.batch_slots());
     std::vector<ServeBatchSlot> slots(static_cast<size_t>(n_slots));
 
-    std::printf("INFO engine=%s arch=muse-glimmer backend=cuda gpus=%d vocab=%d batch_slots=%d "
+    std::printf("INFO engine=%s arch=muse-glimmer backend=%s gpus=%d vocab=%d batch_slots=%d "
                 "kv_global=%s kv_swa=%s mtp=%d images=%d prefix_cache=1 slot_cache_mib=%d tp=%d\n",
-                kStrataGlimmerVersion,
+                kStrataGlimmerVersion, strata::execution::backend_name(backend),
                 gpus,
                 cfg.vocab_size,
                 n_slots,
@@ -1530,7 +1531,7 @@ void print_usage() {
               << "                 [--slot-cache-mib N]\n"
               << "                 [--kv auto|fp16|q8_0|q5_0|q4_0|q4_1|nvfp4]\n"
               << "                 [--kv-swa auto|fp16|q8_0] [--elastic 0|1] [--kv-init N]\n"
-              << "                 [--parallel|--batch N] [--prefill-chunk N]\n"
+              << "                 [--parallel|--batch N] [--prefill-chunk N] [--engine-builder]\n"
               << "                 [--host-selector auto|0|1] [--cpu-ffn auto|N] [--suffix auto|0|1]\n"
               << "                 [--draft-k 4|7|8|15] [--prefill-fp8 auto|0|1]\n"
               << "                 [--vision-mode auto|cpu|gpu] [--mmproj-ram 0|1]\n"
@@ -1548,6 +1549,7 @@ int main(int argc, char** argv) {
     try {
         bool serve_line_proto = false;
         bool serve_stdio = false;
+        bool engine_builder = false;
         bool info_mode = false;
         bool info_kv = false;
         std::string info_path;
@@ -1757,6 +1759,8 @@ int main(int argc, char** argv) {
                 }
             } else if (a == "--serve") {
                 serve_line_proto = true;
+            } else if (a == "--engine-builder") {
+                engine_builder = true;
             } else if (a == "--serve-stdio") {
                 serve_stdio = true;
             } else if (a == "--help" || a == "-h") {
@@ -1785,6 +1789,10 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "[glimmer] ignoring unknown argument in --serve mode: %s\n", ua.c_str());
         }
 
+        if (engine_builder && (!serve_line_proto || !jobs_path.empty() || bench_batch > 0)) {
+            std::cerr << "--engine-builder requires --serve\n";
+            return 2;
+        }
         if (opts.target_gguf.empty()) {
             print_usage();
             return 2;
@@ -1825,7 +1833,28 @@ int main(int argc, char** argv) {
         }
 
         if (serve_line_proto) {
-            return run_serve_line_proto(engine, opts.max_context, opts.gpus);
+#if defined(STRATA_GLIMMER_METAL)
+            constexpr auto backend = strata::execution::Backend::metal;
+#elif defined(STRATA_GLIMMER_SYCL)
+            constexpr auto backend = strata::execution::Backend::sycl;
+#elif defined(__HIP_PLATFORM_AMD__) || defined(STRATA_GLIMMER_HIP)
+            constexpr auto backend = strata::execution::Backend::hip;
+#else
+            constexpr auto backend = strata::execution::Backend::cuda;
+#endif
+            int slots = std::max(1, engine.batch_slots());
+            if (engine_builder) {
+                const auto plan = serve_schedule(backend, opts.parallel_slots, engine.batch_slots(), opts.gpus,
+                                                 engine.runtime_info().paged_batch_active,
+                                                 engine.has_mmproj(), !opts.mmproj_path.empty());
+                if (!plan) {
+                    std::cerr << "glimmer: EngineBuilder: " << plan.error << "\n";
+                    return 2;
+                }
+                slots = plan.sequences;
+                std::fprintf(stderr, "[glimmer] EngineBuilder: %d slots, %d decode rows\n", slots, plan.decode_rows);
+            }
+            return run_serve_line_proto(engine, opts.max_context, opts.gpus, slots, backend);
         }
 
         if (serve_stdio) {

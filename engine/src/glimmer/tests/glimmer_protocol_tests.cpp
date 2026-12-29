@@ -3,6 +3,7 @@
 // planning/clamping, and SWA/DFlash rollback prefix reuse (#11186, #10996).
 
 #include "glimmer_protocol.hpp"
+#include "glimmer_execution.hpp"
 #include "glimmer_slot_cache.hpp"
 
 #include <cmath>
@@ -303,6 +304,17 @@ void test_host_slot_cache() {
 } // namespace
 
 int main() {
+    using strata::execution::Backend;
+    for (auto b : {Backend::cuda, Backend::hip, Backend::sycl, Backend::metal}) {
+        CHECK(serve_schedule(b, 1, 1, 2, false, false, false).decode_rows == 1, "solo split");
+        CHECK(!serve_schedule(b, 2, 2, 1, false, false, false), "requires paged slots");
+        CHECK(!serve_schedule(b, 2, 2, 2, true, false, false), "no multi-GPU batching");
+        CHECK(!serve_schedule(b, 8, 4, 1, true, false, false), "actual capacity");
+        CHECK(!serve_schedule(b, 65, 65, 1, true, false, false), "protocol limit");
+        CHECK(!serve_schedule(b, 1, 1, 1, false, false, true), "requested vision unavailable");
+        const auto wide = serve_schedule(b, 64, 64, 1, true, true, true);
+        CHECK(wide && !wide.split() && wide.decode_rows == 64, "full width");
+    }
     test_byield_command();
     test_image_hash_and_bf16();
     test_multimodal_plan_and_prefix_reuse();
