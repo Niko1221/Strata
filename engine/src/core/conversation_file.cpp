@@ -1434,6 +1434,9 @@ bool session_split_identity(SessionFileIdentity& id, SessionConfig config,
 }
 
 uint64_t session_file_size(const SavedConversation& image) {
+    // Spill admission can evict a valid entry before the writer runs.
+    // Refuse a split the encoder already knows it cannot publish.
+    if (!image.stage_images.empty() && !stages_agree(image)) return UINT64_MAX;
     Out out;
     if (image.stage_images.empty()) put_payload(out, image);
     else put_stages(out, image);

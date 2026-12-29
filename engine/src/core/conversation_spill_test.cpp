@@ -139,10 +139,40 @@ void layouts(const fs::path& path) {
     l.geometry = l.stage_limits[0].geometry = split.geometry;
     l.layer_range = std::make_pair(0, 1);
     l.stage_limits[0].layer_range = std::make_pair(1, 3);
-    transfer<ConversationSpill>(path, split, {9, 81, 90, {"sm_86", "sm_86"}}, l, [&](const auto& out) {
+    const SessionFileIdentity id{9, 81, 90, {"sm_86", "sm_86"}};
+    transfer<ConversationSpill>(path, split, id, l, [&](const auto& out) {
         return out.live.gdn == split.live.gdn && out.stage_images.size() == 1 &&
                out.stage_images[0].live.gdn == split.stage_images[0].live.gdn;
     });
+    // A rejected split must not spend the only LRU entry just to find out
+    // that a stage was still pending or belonged to another conversation.
+    ConversationSpill s;
+    std::string why;
+    uint64_t serial = 0;
+    const auto dir = path / "split-admission";
+    check(s.open(dir, 1u << 20, why, nullptr, &id) && s.put(split, id, why, &serial),
+          "split admission: seed");
+    const auto one = s.bytes();
+    s.close();
+    check(s.open(dir, one, why, nullptr, &id) && s.find(serial), "split admission: exactly full");
+    split.live.ids.front() = split.stage_images.front().live.ids.front() = 17;
+    const auto reject = [&](const char* label) {
+        check(!s.put(split, id, why) && s.find(serial) && s.bytes() == one &&
+              s.size() == 1 && !s.budget().reserved, label);
+    };
+    for (auto* stage : {&split, &split.stage_images.front()}) {
+        stage->live_pending = std::make_shared<int>(1);
+        reject("split admission: checkpoint still pending");
+        stage->live_pending.reset();
+        stage->pending = std::make_shared<int>(1);
+        reject("split admission: KV still pending");
+        stage->pending.reset();
+    }
+    split.live.ids.front() = 18;
+    reject("split admission: stage mismatch");
+    split.live.ids.front() = 17;
+    check(s.put(split, id, why) && !s.find(serial) && s.size() == 1 && s.bytes() == one,
+          "split admission: valid replacement can evict");
 }
 }  // namespace
 
