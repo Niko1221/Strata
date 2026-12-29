@@ -43,6 +43,7 @@ double mem_free_gib() {   // MemFree, not MemAvailable: the page cache is what t
 GgufExpertSource::~GgufExpertSource() { close(); }
 
 void GgufExpertSource::close() {
+    keep_free_.clear();   // points into the chunks freed below
     for (uint8_t* c : mirror_chunks_) if (c) sycl::free(c, dpct::get_in_order_queue());
     mirror_chunks_.clear();
     mirror_bytes_ = 0; mirror_ptr_.clear(); layer_first_.clear();
@@ -259,6 +260,7 @@ int64_t GgufExpertSource::mirror(const std::vector<std::pair<int64_t, int64_t>>&
     mirror_chunks_ = std::move(chunks);
     cleanup.armed = false;                                  // the chunks now belong to the object
     mirror_bytes_ = total;
+    keep_free_.clear();
     mirror_ptr_.assign((size_t) (n_layers_ * n_expert_), nullptr);
     layer_first_.assign((size_t) n_layers_, nullptr);
     for (size_t j = 0; j < take.size(); ++j) {
@@ -302,6 +304,42 @@ bool GgufExpertSource::read_into(int64_t layer, int64_t expert, uint8_t* dst, si
         }
     }
     return true;
+}
+
+bool GgufExpertSource::keep_possible() const {
+    return !mirror_ptr_.empty() && !strata::kernels::b60_weights_packed();
+}
+
+uint8_t* GgufExpertSource::keep_spare(int64_t layer) {
+    auto it = keep_free_.find(strata::kernels::cpu::expert_layout().bytes[(size_t) layer]);
+    if (it == keep_free_.end() || it->second.empty()) return nullptr;
+    uint8_t* p = it->second.back();
+    it->second.pop_back();
+    return p;
+}
+
+void GgufExpertSource::keep_commit(int64_t layer, int32_t in, int32_t out, uint8_t* out_buf) {
+    const size_t i = (size_t) (layer * n_expert_ + in), o = (size_t) (layer * n_expert_ + out);
+    auto& free_list = keep_free_[strata::kernels::cpu::expert_layout().bytes[(size_t) layer]];
+    if (out_buf != nullptr) {
+        if (mirror_ptr_[o] == nullptr) {
+            mirror_ptr_[o] = out_buf;
+            if (layer_first_[(size_t) layer] == nullptr) layer_first_[(size_t) layer] = out_buf;
+        } else {
+            free_list.push_back(out_buf);
+        }
+    }
+    if (in >= 0 && mirror_ptr_[i] != nullptr) {
+        free_list.push_back(mirror_ptr_[i]);
+        mirror_ptr_[i] = nullptr;
+    }
+}
+
+bool GgufExpertSource::keep_verify(int64_t layer, int32_t expert) const {
+    const uint8_t* have = mirror_ptr_[(size_t) (layer * n_expert_ + expert)];
+    const size_t n = (size_t) strata::kernels::cpu::expert_layout().bytes[(size_t) layer];
+    std::vector<uint8_t> want(n);
+    return have != nullptr && read_into(layer, expert, want.data(), n) && std::memcmp(have, want.data(), n) == 0;
 }
 
 // Exchange existing host/device bytes without an additional expert blob.

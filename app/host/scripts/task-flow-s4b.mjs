@@ -14,7 +14,6 @@ const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
 const shot = async name => { await page.screenshot({ path: join(SHOTS, `${name}.png`) }); console.log(`shot ${name}.png`); };
 try {
   await page.goto(`${BASE}/#/tasks`); await page.waitForTimeout(2500);
-  const skip = page.getByText('Go straight to the app'); if (await skip.count()) { await skip.click(); await page.waitForTimeout(500); }
   const due = new Date(Date.now() + 2 * 60_000);
   const at = `${String(due.getHours()).padStart(2, '0')}:${String(due.getMinutes()).padStart(2, '0')}`;
   const created = await (await fetch(`${BASE}/api/tasks`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ title: process.env.TITLE ?? 'Open my downloads folder', prompt: process.env.PROMPT ?? 'Open my Downloads folder and tell me how many items are in it.', frequency: 'daily', at, weekday: 1, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone, mode: process.env.MODE ?? 'bypass', enabled: true }) })).json();
@@ -33,7 +32,7 @@ try {
   check(/What it did/.test(final?.output ?? ''), 'the result lists what it did');
   await page.waitForTimeout(1500); await shot('04-toast-after');
   await page.goto(`${BASE}/#/tasks/${created.id}`); await page.waitForTimeout(2500); await shot('05-last-result');
-  check(await page.getByText('Last result').count() >= 1, 'Last result is shown on the task page');
+  check(await page.locator('.task-detail__result').count() >= 1, 'Last result is shown on the task page');
 } catch (e) { failed = true; console.log('FAIL', e.message); await page.screenshot({ path: join(SHOTS, 'zz-failure.png') }).catch(() => {}); }
 finally { await browser.close(); }
 process.exit(failed ? 1 : 0);

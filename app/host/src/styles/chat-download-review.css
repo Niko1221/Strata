@@ -1,0 +1,38 @@
+.dialog-surface.welcome-review.dialog-surface--compact {
+    width: min(460px, calc(100dvw - 32px));
+}
+.welcome-review.dialog-surface--compact .dialog-body {
+    flex: 0 1 auto;
+    font: 400 14px/1.5 var(--st-font);
+    overflow-wrap: anywhere;
+}
+.welcome-review .dialog-body > :is(p, .error-notice, .model-ssd-note) {
+    margin: 14px 0 0;
+}
+.welcome-review :is(small, dt, p) { color: var(--st-ink-muted); }
+.welcome-review small { display: block; font-size: 13px; }
+.welcome-review :is(strong, dd) { font-weight: 500; }
+.chat-download-model, .chat-download-folder, .chat-download-facts > div {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+}
+.chat-download-model strong { font-size: 15px; }
+.chat-download-model > div, .chat-download-folder > div { min-width: 0; flex: 1; }
+.chat-download-facts { margin: 12px 0 0; }
+.chat-download-facts > div {
+    justify-content: space-between;
+    padding-block: 10px;
+    border-bottom: 1px solid var(--ui-rule);
+}
+.chat-download-facts dd { margin: 0; text-align: end; font-variant-numeric: tabular-nums; }
+.chat-download-folder { padding-block: 12px; border-bottom: 1px solid var(--ui-rule); flex-wrap: wrap; }
+.chat-download-folder > div { flex-basis: 145px; }
+.chat-download-folder strong { user-select: text; display: block; }
+.welcome-review .st-btn { min-height: 34px; height: auto; max-width: 100%; white-space: normal; }
+
+.welcome-review .download-options { display: grid; gap: 8px; padding-top: 12px; }
+.welcome-review .download-options label { margin: 0; }
+.welcome-review .download-options summary { cursor: pointer; color: var(--st-ink-muted); }
+.welcome-review .download-options details small { user-select: text; }
+.welcome-review .load-after-choice { border-top: 1px solid var(--ui-rule); padding-top: 12px; }

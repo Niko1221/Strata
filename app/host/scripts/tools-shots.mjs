@@ -54,8 +54,6 @@ const open = async state => {
     page.on('console', m => { if (m.type() === 'error') console.log('console', m.text().slice(0, 300)); });
     await page.route('**/api/agent/tools**', route => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(STATES[current]) }));
     await page.goto(`${BASE}/`);
-    const skip = page.getByText('Go straight to the app');
-    await skip.waitFor({ timeout: 8000 }).then(() => skip.click()).catch(() => {});
     await page.goto(`${BASE}/#/settings`);
     await page.waitForSelector('#settings-tab-Tools', { timeout: 20000 });
     await page.locator('#settings-tab-Tools').evaluate(el => el.click());

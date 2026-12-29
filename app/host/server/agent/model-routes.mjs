@@ -7,16 +7,20 @@
  *
  * Pure and dependency free: the profile writes the route table, the `strata-models` Harness plugin and the tests call it.
  *
- * A route is `{ provider, model, name, connection, local }`:
+ * A route is `{ provider, model, name, connection, local, online?, near? }`:
  *   provider    the route key in the Harness profile (what the Harness needs)
  *   model       the model id the server knows
  *   name        the name the person sees in the model picker
  *   connection  the connection's name ("OpenRouter") or "this computer" for a local model
  *   local       true for a model running in the Strata engine
+ *   online      true when what is sent there may leave the person's own computers (profile.mjs)
+ *   near        true for an online route that is a server of the own network with a key: a chat on it counts as one on an own model
  */
 
 /** The words people use for the model that runs in Strata on this computer. */
-const LOCAL_WORDS = new Set(['local', 'localmodel', 'localstrata', 'thelocalmodel', 'mylocalmodel', 'strata', 'stratalocal', 'stratamodel', 'localstratamodel', 'strataslocalmodel', 'default', 'thismodel', 'samemodel', 'themodel', 'thislocalmodel']);
+const LOCAL_WORDS = new Set(['local', 'localmodel', 'localstrata', 'thelocalmodel', 'mylocalmodel', 'strata', 'stratalocal', 'stratamodel', 'localstratamodel', 'strataslocalmodel', 'thislocalmodel']);
+/** The words for the model the chat runs on: the helper inherits it, its thinking level included. */
+const SAME_WORDS = new Set(['default', 'samemodel', 'thismodel', 'themodel', 'inherit', 'current', 'auto']);
 
 /** Letters and digits only, lower case: "DeepSeek: V3.2" and "deepseek v3.2" meet. */
 export const squash = value => String(value ?? '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
@@ -80,7 +84,7 @@ export function routeList(routes, { max = 30 } = {}) {
 export function resolveModel(routes, request = {}) {
   const provider = typeof request.provider === 'string' ? request.provider.trim() : '';
   const model = typeof request.model === 'string' ? request.model.trim() : '';
-  if (!provider && !model) return { status: 'inherit' };
+  if ((!provider || SAME_WORDS.has(squash(provider))) && (!model || SAME_WORDS.has(squash(model))) && !routes.some(r => squash(r.model) === squash(model) || squash(r.name) === squash(model))) return { status: 'inherit' };
   // 1. The exact route the Harness knows.
   if (provider && model) {
     const hit = routes.find(r => r.provider === provider && r.model === model);

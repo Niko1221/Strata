@@ -15,19 +15,19 @@ describe('Chat UX polish', () => {
 
   it('opens a lightbox preview dialog when an attached image is clicked', () => {
     const src = readFileSync(join(root, 'src/components/ChatPhotos.tsx'), 'utf8');
-    assert.match(src, /className="chat-photo__btn"[\s\S]*onClick=\{\(\) => setPreview\(i\)\}/);
-    assert.match(src, /<Dialog open=\{!!preview\} wide title=\{preview\?\.name \?\? ''\} onClose=\{\(\) => setPreview\(null\)\} className="photo-lightbox">/);
+    assert.match(src, /className="chat-photo__btn"[\s\S]*onClick=\{\(\) => \{[\s\S]*?setOpen\(true\)/);
+    assert.match(src, /open && <Dialog open wide title=\{photo\.name\} onClose=\{\(\) => setOpen\(false\)\} className="photo-lightbox">/);
+    assert.match(src, /URL\.revokeObjectURL\(local\)/, 'the thumbnail releases its local URL when removed');
     assert.match(src, /className="photo-lightbox__frame"/);
   });
 
-  it('extends the chat telemetry bar with live CPU, GPU, VRAM, and RAM metrics', () => {
-    const src = readFileSync(join(root, 'src/components/TelemetryPopover.tsx'), 'utf8');
-    assert.match(src, /const hardware = useStore\(s => s\.hardware\)/);
-    assert.match(src, /tr\("CPU \{0\} · GPU \{1\} · VRAM \{2\} · RAM \{3\}"/);
-    assert.match(src, /title=\{tr\("System load"\)\}/);
-    assert.match(src, /label=\{tr\("CPU load"\)\}/);
-    assert.match(src, /label=\{tr\("VRAM used"\)\}/);
-    assert.match(src, /label=\{tr\("System RAM"\)\}/);
+  it('shows live system readings in local chat performance without an extra polling loop', () => {
+    const src = readFileSync(join(root, 'src/components/PerformancePanel.tsx'), 'utf8');
+    assert.match(src, /nativeSensors\(native, hardware\)/);
+    assert.match(src, /withHostSensors\(/);
+    assert.doesNotMatch(src, /refreshNative\(/);
+    assert.match(src, /!apiModel && <Device/);
+    for(const label of ['CPU','GPU','VRAM','RAM']) assert.match(src, new RegExp(`["']${label}["']`));
   });
 
   it('offers a jump-to-last-prompt button alongside scroll-to-latest', () => {
