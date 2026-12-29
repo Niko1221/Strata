@@ -40,7 +40,7 @@ RELEASE = [
     pkg("linux-x86_64", "hip", "rx7900", ("gfx1100", "gfx1101", "gfx1102")),
     pkg("linux-x86_64", "hip", "halo", ("gfx1151",)),
     pkg("linux-x86_64", "hip", "rx6000", ("gfx1030", "gfx1031", "gfx1032")),
-    pkg("linux-aarch64", "cuda", "cuda13", ("sm_121", "sm_110", "compute_110"), "580.00"),     # the DGX Spark (GB10) + Jetson AGX Thor (#4559): machine code for both
+    pkg("linux-aarch64", "cuda", "cuda13", ("sm_110", "sm_121", "compute_121"), "580.00"),     # the DGX Spark (GB10) + Jetson AGX Thor (#4559): machine code for both
     pkg("linux-x86_64", "sycl", "", ("intel-arc",)),                 # the Intel Arc (A and B series) engine, GPU code JIT-compiled
     pkg("macos-arm64", "metal", "", ("apple-gpu",)),
 ]

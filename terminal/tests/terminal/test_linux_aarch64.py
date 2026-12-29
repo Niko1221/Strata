@@ -70,11 +70,11 @@ class ThorCards(unittest.TestCase):
     beside the Spark's sm_121; an sm_121-only package never covers a Thor, which is why the release shape changed."""
 
     def test_the_fat_aarch64_archs_cover_a_thor_and_a_spark(self):
-        archs = ("sm_121", "sm_110", "compute_110")              # spark/build_engine.sh ARCHS="121;110": cubins for both, PTX for the last
+        archs = ("sm_110", "sm_121", "compute_121")              # spark/build_engine.sh ARCHS="110;121": cubins for both, PTX for the last
         self.assertTrue(ec.arch_covers(archs, ["sm_110"]))
         self.assertTrue(ec.arch_covers(archs, ["sm_121"]))
         self.assertTrue(ec.arch_native(archs, ["sm_110"]))       # machine code for the card itself, not only PTX
-        self.assertFalse(ec.arch_covers(archs, ["sm_100"]))      # sm_110 code and PTX stop at that major
+        self.assertFalse(ec.arch_covers(archs, ["sm_100"]))      # neither cubin nor PTX can target an older major
 
     def test_an_sm_121_only_build_never_covers_a_thor(self):
         self.assertFalse(ec.arch_covers(("sm_121", "compute_121"), ["sm_110"]))    # the #4559 gap: 12.x code cannot run on 11.0
