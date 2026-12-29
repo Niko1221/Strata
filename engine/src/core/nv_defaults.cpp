@@ -167,6 +167,11 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             }
 #endif
             if (main_vram_bytes >= kVheadMinVramBytes) t.push_back({"STRATA_VHEAD_BITPLANE", "1"});
+#ifdef STRATA_Q4_LITE
+            // #12062 (B4): calibrated DFlash2 Tree-16 (+20.6% on RTX 3090 sm_86, lossless parity).
+            // Scoped to >= 20 GiB Ampere/Ada (sm_120 Blackwell stays on native BW_DEEP_SPEC linear DFlash2).
+            if (main_vram_bytes >= (20ull << 30)) t.push_back({"STRATA_DF2_TREE16_CAL", "1"});
+#endif
         }
         if (!defaults026 && adapt_fetch_default_card(major, minor, main_vram_bytes)) t.push_back({"STRATA_ADAPT_FETCH", "2"});
 #ifdef STRATA_RTX30_CUDA
@@ -221,6 +226,10 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
         }
 #endif
         if (main_vram_bytes >= kVheadMinVramBytes) t.push_back({"STRATA_VHEAD_BITPLANE", "1"});
+#ifdef STRATA_Q4_LITE
+        // #12062 (B4): calibrated DFlash2 Tree-16 (+17.3% on RTX 4090 sm_89, lossless parity).
+        if (main_vram_bytes >= (20ull << 30)) t.push_back({"STRATA_DF2_TREE16_CAL", "1"});
+#endif
 #if defined(_WIN32)
         // R3: bring Windows CUDA >=64-SM Ada cards (RTX 4080/4090/L40S; excludes <64-SM 4060/4070) to Linux GDN_TC parity.
         if (main_sm_count >= 64) {

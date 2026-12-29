@@ -209,6 +209,14 @@ int main() {
         cudaMemcpy(d_w, h_w.data(), h_w.size(), cudaMemcpyHostToDevice);
 
         for (int M : {1, 4, 8}) {
+#ifdef STRATA_Q4_LITE
+            if ((op.ggml_type == 8 && op.N < 100000) ||
+                (op.ggml_type == 12 && M == 4) ||
+                (op.ggml_type == 23 && M == 1)) {
+                std::printf("%-34s | %d |  (scoped to native_mmvq: faster E2E without unpack)\n", op.name, M);
+                continue;
+            }
+#endif
             std::vector<float> h_x(size_t(M) * size_t(op.K));
             for (size_t i = 0; i < h_x.size(); ++i) {
                 h_x[i] = std::sin(float(i * 13 + 7) * 0.017f) * 0.75f;

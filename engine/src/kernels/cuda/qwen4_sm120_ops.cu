@@ -113,15 +113,17 @@ void print_telem_summary() {
 }
 
 struct DevStateV3 {
+    static constexpr int kScratchSlots = 8;
+    static constexpr size_t kScratchBlocks = 16384;  // covers up to M=64, K=8192 or M=32, K=16384 (5 MiB total for 8 streams)
+
     std::once_flag once;
     bool ok = false;
     Card card{};
     iq::Book iq4_book{};
     bool iq4_ready = false;
-    int8_t* q_scratch = nullptr;
-    Q81Meta* meta_scratch = nullptr;
-    size_t scratch_blocks = 0;
-    std::mutex scratch_mu;
+    int8_t* q_pool = nullptr;
+    Q81Meta* meta_pool = nullptr;
+    std::atomic<uintptr_t> slot_stream[kScratchSlots]{};
 
     bool init(int device_id) {
         std::call_once(once, [this, device_id]() {
@@ -137,6 +139,19 @@ struct DevStateV3 {
                 return;
             }
             if (is_gb10(card)) return;
+            // Pre-allocate static per-stream scratch pool ONCE before any CUDA graph capture and NEVER free/reallocate
+            // (prevents dangling graph pointers and eliminates cs_/side_ concurrent unpack data races).
+            const size_t total_blocks = static_cast<size_t>(kScratchSlots) * kScratchBlocks;
+            if (cudaMalloc(&q_pool, total_blocks * 32) != cudaSuccess ||
+                cudaMalloc(&meta_pool, total_blocks * sizeof(Q81Meta)) != cudaSuccess) {
+                if (q_pool) cudaFree(q_pool);
+                if (meta_pool) cudaFree(meta_pool);
+                q_pool = nullptr;
+                meta_pool = nullptr;
+                (void) cudaGetLastError();
+                return;
+            }
+            for (int i = 0; i < kScratchSlots; ++i) slot_stream[i].store(0, std::memory_order_relaxed);
             if (iq::register_levels(kIq4Levels, &iq4_book) == cudaSuccess) {
                 iq4_ready = true;
             } else {
@@ -156,35 +171,28 @@ struct DevStateV3 {
         return ok;
     }
 
-    bool ensure_scratch(size_t blocks, cudaStream_t stream) {
-        if (blocks <= scratch_blocks) return true;
-        if (stream != nullptr) {
-            cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-            if (cudaStreamIsCapturing(stream, &cap) != cudaSuccess) {
-                (void) cudaGetLastError();
-                return false;
+    bool acquire_scratch(size_t blocks, cudaStream_t stream, int8_t*& out_q, Q81Meta*& out_meta) {
+        if (!q_pool || !meta_pool || blocks > kScratchBlocks) return false;
+        // Tag stream pointer (add 1 so nullptr/default stream gets a non-zero key distinct from empty 0).
+        const uintptr_t key = reinterpret_cast<uintptr_t>(stream) + 1u;
+        for (int i = 0; i < kScratchSlots; ++i) {
+            uintptr_t cur = slot_stream[i].load(std::memory_order_acquire);
+            if (cur == key) {
+                out_q = q_pool + static_cast<size_t>(i) * kScratchBlocks * 32;
+                out_meta = meta_pool + static_cast<size_t>(i) * kScratchBlocks;
+                return true;
             }
-            if (cap != cudaStreamCaptureStatusNone) return false;
+            if (cur == 0) {
+                uintptr_t expected = 0;
+                if (slot_stream[i].compare_exchange_strong(expected, key, std::memory_order_acq_rel) ||
+                    expected == key) {
+                    out_q = q_pool + static_cast<size_t>(i) * kScratchBlocks * 32;
+                    out_meta = meta_pool + static_cast<size_t>(i) * kScratchBlocks;
+                    return true;
+                }
+            }
         }
-        std::lock_guard<std::mutex> lk(scratch_mu);
-        if (blocks <= scratch_blocks) return true;
-        const size_t alloc_blocks = blocks < 4096 ? 4096 : blocks;
-        if (q_scratch) cudaFree(q_scratch);
-        if (meta_scratch) cudaFree(meta_scratch);
-        q_scratch = nullptr;
-        meta_scratch = nullptr;
-        scratch_blocks = 0;
-        if (cudaMalloc(&q_scratch, alloc_blocks * 32) != cudaSuccess ||
-            cudaMalloc(&meta_scratch, alloc_blocks * sizeof(Q81Meta)) != cudaSuccess) {
-            if (q_scratch) cudaFree(q_scratch);
-            if (meta_scratch) cudaFree(meta_scratch);
-            q_scratch = nullptr;
-            meta_scratch = nullptr;
-            (void) cudaGetLastError();
-            return false;
-        }
-        scratch_blocks = alloc_blocks;
-        return true;
+        return false;
     }
 };
 
@@ -224,18 +232,18 @@ cudaError_t launch_q8_0_v3(const Card& card, const GroupedGemv<ActQ81>& g, cudaS
     return cudaErrorNotSupported;
 }
 
-// Dispatch Q4_K (ActQ81): M=1 -> q4_sm120, M in {4,8} -> mma16_sm120 INT8 TC (or q4_sm120 fallback).
+// Dispatch Q4_K (ActQ81): M=1 -> q4_sm120 (+18..33% on RTX 5090), M=8 -> mma16_sm120 INT8 TC (+10..17%).
+// M=4 is intentionally left to native_mmvq (mma16 pads M=4 to a 16-row tile, measuring 0.86-1.00x on RTX 5090).
 cudaError_t launch_q4_k_v3(const Card& card, const GroupedGemv<ActQ81>& g, cudaStream_t s, bool pdl, bool& used_mma) {
     used_mma = false;
     if (g.M == 1) {
         q4::Config c = q4::default_config<ActQ81>(card, q4::Format::Q4_K, 1, g.N, g.K, 1, true, false);
         return q4::launch_rows(q4::pick_rows<q4::Q4K, 1, false>(c, q4::Set::dense), g, c, s, pdl);
     }
-    if (g.M == 4 || g.M == 8) {
+    if (g.M == 8) {
         used_mma = true;
-        mma16::Config c = mma16::default_config(card, mma16::Format::kQ4_K, g.M, g.N, g.K, /*q16=*/false);
-        chain::settle(card, {chain::Model::kQwen4, g.M, "matrix/mma16", 12u, g.N, g.K}, &c);
-        if (g.M == 4) return mma16::launch_as<mma16::Format::kQ4_K, 4>(g, c, s, pdl);
+        mma16::Config c = mma16::default_config(card, mma16::Format::kQ4_K, 8, g.N, g.K, /*q16=*/false);
+        chain::settle(card, {chain::Model::kQwen4, 8, "matrix/mma16", 12u, g.N, g.K}, &c);
         return mma16::launch_as<mma16::Format::kQ4_K, 8>(g, c, s, pdl);
     }
     return cudaErrorNotSupported;
@@ -259,20 +267,14 @@ cudaError_t launch_q5_k_v3(const Card& card, const GroupedGemv<ActQ81>& g, cudaS
     return cudaErrorNotSupported;
 }
 
-// Dispatch Q6_K (ActQ81): M=1 -> dense_sm120, M in {4,8} -> dense_m_sm120 (1.7x faster than TC on Q6_K).
+// Dispatch Q6_K (ActQ81): M in {1,4,8} -> dense_sm120 (native Q6_K rules for all N including 248320 lm_head;
+// avoids dense_m fallback to fat_rows=4 which is unbuilt for Q6_K M=8).
 cudaError_t launch_q6_k_v3(const Card& card, const GroupedGemv<ActQ81>& g, cudaStream_t s, bool pdl, bool& used_dm) {
-    used_dm = false;
-    if (g.M == 1) {
-        dense::Config c = dense::default_config<ActQ81>(card, dense::Fmt::Q6_K, 1, g.N, g.K);
-        chain::settle(card, {chain::Model::kQwen4, 1, "matrix/dense", 14u, g.N, g.K}, &c);
-        return dense::launch_as<dense::Fmt::Q6_K>(g, c, s, pdl);
-    }
-    if (g.M == 4 || g.M == 8) {
-        used_dm = true;
-        dense_m::Config c = dense_m::default_config<ActQ81>(card, dense::Fmt::Q6_K, g.M, g.N, g.K);
+    used_dm = (g.M > 1);
+    if (g.M == 1 || g.M == 4 || g.M == 8) {
+        dense::Config c = dense::default_config<ActQ81>(card, dense::Fmt::Q6_K, g.M, g.N, g.K);
         chain::settle(card, {chain::Model::kQwen4, g.M, "matrix/dense", 14u, g.N, g.K}, &c);
-        if (g.M == 4) return dense_m::launch_as<dense::Fmt::Q6_K, 4>(g, c, s, pdl);
-        return dense_m::launch_as<dense::Fmt::Q6_K, 8>(g, c, s, pdl);
+        return dense::launch_as<dense::Fmt::Q6_K>(g, c, s, pdl);
     }
     return cudaErrorNotSupported;
 }
@@ -324,13 +326,14 @@ cudaError_t launch_bf16_v3(const Card& card, const GroupedGemv<ActF32>& g, cudaS
     return cudaErrorNotSupported;
 }
 
-bool unpack_and_prepare(DevStateV3& st, const void* x_q8_1, int n_in, int ncols, cudaStream_t s) {
+bool unpack_and_prepare(DevStateV3& st, const void* x_q8_1, int n_in, int ncols, cudaStream_t s,
+                        int8_t*& out_q, Q81Meta*& out_meta) {
     const size_t n_blocks = static_cast<size_t>(ncols) * static_cast<size_t>(n_in / 32);
-    if (!st.ensure_scratch(n_blocks, s)) return false;
+    if (!st.acquire_scratch(n_blocks, s, out_q, out_meta)) return false;
     const int threads = 256;
     const int grid = static_cast<int>((n_blocks + threads - 1) / threads);
     unpack_gguf_q81_v3_kernel<<<grid, threads, 0, s>>>(
-        static_cast<const GgufQ81Block*>(x_q8_1), st.q_scratch, st.meta_scratch, static_cast<int>(n_blocks));
+        static_cast<const GgufQ81Block*>(x_q8_1), out_q, out_meta, static_cast<int>(n_blocks));
     return true;
 }
 
@@ -338,19 +341,32 @@ bool try_quant_v3(int ggml_type, const void* weights, const void* x_q8_1, float*
                   int n_in, int n_out, int ncols, void* stream) noexcept {
     if (n_out < 2048 || n_in < 2048 || !aligned16(weights) || !aligned16(y) || (n_in & 255) != 0)
         return false;
-    const bool m_ok = (ggml_type == 8) ? (ncols == 1 || ncols == 2 || ncols == 3 || ncols == 4 || ncols == 8)
-                                       : (ncols == 1 || ncols == 4 || ncols == 8);
+    // Silicon-verified E2E dispatch table (RTX 5090 BW_BIG + RTX 5060 Ti 16GB BW_SMALL):
+    // - Q8_0: lm_head only (n_out >= 100000, M in {1,2,3,4,8}: +5.5% at M=1, +20% at M=4, +46% at M=8).
+    //         Small-N Q8_0 (N < 100000) stays on Strata's zero-unpack native_mmvq/q8_soa_sm120 because
+    //         launching unpack_gguf_q81 111x/step cost -5.5% Plain / -2.9% MTP / -1.6% DFlash-2 on 5090
+    //         and -4.0% on 5060 Ti when measured end-to-end on Compact.gguf.
+    // - Q4_K: M in {1,8} (+10..+20%); M=4 left to native_mmvq (mma16 pads M=4 to 16).
+    // - Q5_K: M in {1,4,8} (+13..+60%).
+    // - Q6_K: M in {1,4,8} (+5..+124% / 2.24x on lm_head M=8).
+    // - IQ4_XS: M in {4,8} (+20..+43%); M=1 left to native_mmvq (unpack overhead made 2048x4096 0.80x).
+    const bool m_ok = (ggml_type == 8)  ? (n_out >= 100000 && (ncols == 1 || ncols == 2 || ncols == 3 || ncols == 4 || ncols == 8))
+                    : (ggml_type == 12) ? (ncols == 1 || ncols == 8)
+                    : (ggml_type == 23) ? (ncols == 4 || ncols == 8)
+                                        : (ncols == 1 || ncols == 4 || ncols == 8);
     if (!m_ok) return false;
     const int d = cur_device();
     if (d < 0) return false;
     DevStateV3& st = dev_state(d);
     if (!st.init(d)) return false;
     auto s = static_cast<cudaStream_t>(stream);
-    if (!unpack_and_prepare(st, x_q8_1, n_in, ncols, s)) return false;
+    int8_t* q_buf = nullptr;
+    Q81Meta* meta_buf = nullptr;
+    if (!unpack_and_prepare(st, x_q8_1, n_in, ncols, s, q_buf, meta_buf)) return false;
     GroupedGemv<ActQ81> g{};
     g.experts.count = 1;
     g.dense = static_cast<const std::uint8_t*>(weights);
-    g.x = {st.q_scratch, st.meta_scratch};
+    g.x = {q_buf, meta_buf};
     g.y = y;
     g.M = ncols;
     g.N = n_out;
@@ -423,8 +439,7 @@ void qwen4_sm120_prewarm() noexcept {
     const int d = cur_device();
     if (d < 0) return;
     DevStateV3& st = dev_state(d);
-    if (!st.init(d)) return;
-    (void) st.ensure_scratch(4096, nullptr);
+    (void) st.init(d);
 }
 
 uint64_t qwen4_sm120_v3_total_hits() noexcept { return telem().total(); }
