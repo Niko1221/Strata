@@ -9628,7 +9628,11 @@ int main(int argc, char** argv) {
             const double mx = stage_max(at);
             const bool feasible = !gate_on || can_start(parts_of(at));
             if (feasible) {
+#ifdef STRATA_Q4_LITE
+                held_cands.push_back({at, held, placement_min_spare(at), mx, ms, hm});
+#else
                 held_cands.push_back({at, held, placement_min_spare(at), mx, ms});
+#endif
             }
             if (ms < best_ms - tie_eps || (ms <= best_ms + tie_eps && mx < best_max - tie_eps)) {
                 // feasibility gate: mirrors the serve path (`fits_one` + own_fits) for the 512-token last resort;
@@ -9794,6 +9798,9 @@ int main(int argc, char** argv) {
                             hc.min_spare = min_spare4;
                             hc.stage_max_ms = mx;
                             hc.window_ms = ms;
+#ifdef STRATA_Q4_LITE
+                            hc.routed_mass = hm / denom;
+#endif
                             held_cands.push_back(std::move(hc));
                         }
                         if (!ok4) continue;
