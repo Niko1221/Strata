@@ -2,9 +2,11 @@ import { tr } from '../lib/i18n';
 import { useEffect, useRef, useState } from 'react';
 import type { PDFDocumentProxy, RenderTask } from 'pdfjs-dist';
 import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
+import { ErrorNotice } from './ui';
 import { PreviewControls } from './PreviewControls';
 /** Imported only when a PDF is opened. One page renders at a time. */
-export default function PdfPreview({ url }: {
+export default function PdfPreview({ url, onRetry }: {
+    onRetry: () => void;
     url: string;
 }) {
     const [doc, setDoc] = useState<PDFDocumentProxy | null>(null), [page, setPage] = useState(1), [zoom, setZoom] = useState('fit'), [width, setWidth] = useState(600), [error, setError] = useState(''), [loading, setLoading] = useState(true);
@@ -40,6 +42,7 @@ export default function PdfPreview({ url }: {
         observer.observe(container.current);
         return () => observer.disconnect();
     }, []);
+    const fitWidth = zoom === 'fit' ? width : 0;
     useEffect(() => {
         if (!doc || !canvas.current)
             return;
@@ -51,7 +54,7 @@ export default function PdfPreview({ url }: {
             if (!alive || !canvas.current)
                 return;
             const viewport = p.getViewport({ scale: 1 });
-            const scale = zoom === 'fit' ? Math.max(.2, (width - 48) / viewport.width) : Number(zoom);
+            const scale = zoom === 'fit' ? Math.max(.2, (fitWidth - 48) / viewport.width) : Number(zoom);
             const view = p.getViewport({ scale });
             const ratio = Math.min(devicePixelRatio || 1, 2);
             const el = canvas.current;
@@ -70,6 +73,17 @@ export default function PdfPreview({ url }: {
             }
         });
         return () => { alive = false; task?.cancel(); };
-    }, [doc, page, zoom, width]);
-    return <div className="pdf-view"><div className="pdf-controls" role="group" aria-label={tr("PDF controls")}><PreviewControls label={tr("PDF")} zoom={zoom} onZoom={setZoom} page={page} pages={doc?.numPages} onPage={setPage}/></div><div ref={container} className="pdf-canvas-wrap" aria-busy={loading}>{tr(loading ? <p className="small muted pdf-loading" role="status">{tr("Rendering page\u2026")}</p> : null)}{tr(error ? <p className="inline-error" role="alert">{tr("Couldn\u2019t open this PDF. ")}{tr(error)}</p> : <canvas ref={canvas} role="img" aria-label={tr("PDF page {0}", [page])}/>)}</div></div>;
+    }, [doc, page, zoom, fitWidth]);
+    return <div className="pdf-view">
+        {!error && <div className="pdf-controls" role="group" aria-label={tr("PDF controls")}>
+            <PreviewControls label={tr("PDF")} zoom={zoom} onZoom={setZoom} page={page} pages={doc?.numPages}
+                onPage={next => { setPage(next); if (container.current) container.current.scrollTop = 0; }}/>
+        </div>}
+        <div ref={container} className="pdf-canvas-wrap" aria-busy={loading}>
+            {loading && <p className="small muted pdf-loading" role="status">{tr("Rendering page…")}</p>}
+            {error ? <div className="preview-state">
+                <ErrorNotice message="Couldn’t open this PDF." detail={error} action="Retry" onRetry={onRetry}/>
+            </div> : <canvas ref={canvas} role="img" aria-label={tr("PDF page {0}", [page])}/>}
+        </div>
+    </div>;
 }

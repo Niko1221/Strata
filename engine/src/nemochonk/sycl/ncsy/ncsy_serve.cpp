@@ -97,6 +97,7 @@ void ckpt_restore(Engine& e, const Ckpt& c) {
     }
     e.q.wait();
     e.past = static_cast<int>(c.toks.size());
+    if (e.kv_stream_on) e.kv_stream_rewind(e.past);
     if (!e.slots.empty()) e.slots[static_cast<size_t>(e.bound_slot)].past = e.past;
 }
 

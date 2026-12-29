@@ -57,7 +57,7 @@ bool NativeHead::ensure_bitplane(uint64_t min_free_bytes) const {
     ScopedDev on_dev(device_);
     size_t free_b = 0, total_b = 0;
     if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b > min_free_bytes) {
-        bitplane_ = strata::kernels::vhead_bitplane_create(type_, weights_, n_in_, n_out_);
+        bitplane_ = strata::kernels::vhead_bitplane_create(type_, weights_, n_in_, n_out_, max_rows_);
         if (bitplane_ != nullptr) {
             ++bitplane_gen_;
             std::fprintf(stderr, "strata: exact bit-plane LM head enabled (%s, +%.1f MiB VRAM; STRATA_VHEAD_BITPLANE=0 disables)\n",
@@ -122,11 +122,12 @@ void NativeHead::unload() {
     bytes_ = 0;
     n_in_ = n_out_ = 0;
     type_ = -1;
+    deferred_q6_pack_ = false;
     device_ = -1;
 }
 
 bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int64_t n_out, std::string& err,
-                      int peer_device) {
+                      int peer_device, bool defer_packed) {
     if (loaded()) { err = "native head is already loaded"; return false; }
     if (n_in <= 0 || n_out <= 0 || n_in > INT_MAX || n_out > INT_MAX || n_in % 256) {
         err = "native head requires positive int32 dimensions and whole 256-value rows";
@@ -289,8 +290,14 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         n_in_ = (int) n_in;
         n_out_ = (int) n_out;
         type_ = (int) tensor->type;
-        if (type_ == 14 && strata::kernels::native_q6_k_packed_enabled())   // STRATA_Q6_PACKED=1
-            strata::kernels::native_q6_k_pack(weights_, n_in_, n_out_, "output head");
+        deferred_q6_pack_ = false;
+        if (type_ == 14 && strata::kernels::native_q6_k_packed_enabled()) {   // STRATA_Q6_PACKED=1
+            if (defer_packed && host_ == nullptr) {
+                deferred_q6_pack_ = true;
+            } else {
+                strata::kernels::native_q6_k_pack(weights_, n_in_, n_out_, "output head");
+            }
+        }
         if (type_ == 8)   // STRATA_Q8_SM60=1 (a no-op otherwise); the MTP draft head reads the same matrix
             strata::kernels::native_q8_0_sm60_pack(weights_, n_in_, n_out_, "output head");
         if (host_ == nullptr && (type_ == 8 || type_ == 12 || type_ == 13 || type_ == 14) &&
@@ -302,7 +309,7 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
             size_t free_b = 0, total_b = 0;
             // Require >= 1.5 GiB VRAM headroom so small-VRAM cards keep their expert slots.
             if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b > (1536ull << 20)) {
-                bitplane_ = strata::kernels::vhead_bitplane_create(type_, weights_, n_in_, n_out_);
+                bitplane_ = strata::kernels::vhead_bitplane_create(type_, weights_, n_in_, n_out_, max_rows_);
                 if (bitplane_ != nullptr) {
                     ++bitplane_gen_;
                     std::fprintf(stderr, "strata: exact bit-plane LM head enabled (%s, +%.1f MiB VRAM; STRATA_VHEAD_BITPLANE=0 disables)\n",
@@ -331,7 +338,10 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
 }
 
 bool NativeHead::to_host(std::string& err) {
-    if (is_split() || weights_ == nullptr || host_ != nullptr || (type_ == 14 && strata::kernels::native_q6_k_packed_enabled()) || (type_ == 8 && strata::core::env_flag_is_exact_1(std::getenv("STRATA_Q8_SM60")))) return false;   // (repacked/split stays in VRAM)
+    if (is_split() || weights_ == nullptr || host_ != nullptr ||
+        (type_ == 14 && strata::kernels::native_q6_k_packed_enabled() && !deferred_q6_pack_) ||
+        (type_ == 8 && strata::core::env_flag_is_exact_1(std::getenv("STRATA_Q8_SM60")))) return false;   // (repacked/split stays in VRAM)
+    deferred_q6_pack_ = false;
     if (bitplane_) { strata::kernels::vhead_bitplane_destroy(bitplane_); bitplane_ = nullptr; ++bitplane_gen_; }
     { int d = 0; cudaDeviceProp pr{}; if (cudaGetDevice(&d) != cudaSuccess || cudaGetDeviceProperties(&pr, d) != cudaSuccess || !strata::spill_allowed(strata::kSpillMetalBuild, pr.integrated != 0)) { (void) cudaGetLastError(); return false; } }   // (Q6_K / Q8_0 may be repacked in place: those stay)
     void* hp = nullptr;
@@ -351,6 +361,29 @@ bool NativeHead::to_host(std::string& err) {
     weights_ = dp;
     host_ = hp;
     return true;
+}
+
+void NativeHead::materialize_packed_decode(bool all_experts_resident, uint64_t reserve_bytes) {
+    if (!deferred_q6_pack_) return;
+    deferred_q6_pack_ = false;
+    if (weights_ == nullptr || host_ != nullptr || is_split() || type_ != 14 ||
+        !strata::kernels::native_q6_k_packed_enabled()) return;
+    const size_t pbytes = strata::kernels::native_q6_k_packed_bytes(n_in_, n_out_);
+    if (!all_experts_resident) {
+        std::fprintf(stderr, "strata generate: A13: skipping duplicate packed Q6_K output head copy (%.1f MiB) "
+                             "because GPU holds partial experts\n", (double) pbytes / 1048576.0);
+        return;
+    }
+    size_t fb = 0, tb = 0;
+    const uint64_t need = (uint64_t) pbytes + reserve_bytes + (64ull << 20);
+    if (cudaMemGetInfo(&fb, &tb) != cudaSuccess || (uint64_t) fb <= need) {
+        (void) cudaGetLastError();
+        std::fprintf(stderr, "strata generate: A13: skipping duplicate packed Q6_K output head copy (%.1f MiB; "
+                             "free VRAM %.1f MiB <= %.1f MiB needed with reserve)\n",
+                     (double) pbytes / 1048576.0, (double) fb / 1048576.0, (double) need / 1048576.0);
+        return;
+    }
+    (void) strata::kernels::native_q6_k_pack(weights_, n_in_, n_out_, "output head");
 }
 
 bool NativeHead::run(const float* mixed, float* logits, void* stream, std::string& err) const {

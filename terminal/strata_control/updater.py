@@ -456,6 +456,8 @@ class Context:
     automatic: bool = False                       # a read of the feed nobody asked for by name (netpolicy rule 4b: the refusal note)
     gate: object | None = None                    # strata_control.engine_update.ModelGate: what to do when a model is loaded (None: refuse before anything is downloaded)
     memory_check: Callable | None = None          # (run config) -> (free GB, needed GB) when memory is short for a test load, else None (#5400; tests)
+    stage_control: str | None = None              # the SHA-256 of the Control package the person reviewed: downloaded and verified, not installed
+    expected_control: str | None = None           # install exactly this package, which was staged before
 
     def say(self, phase: str, message: str, **extra) -> None:
         self.emit({"event": "phase", "phase": phase, "message": message, **extra})
@@ -474,13 +476,32 @@ def downgrade_words(sequence, accepted, state_file: Path) -> str:
             f"if you really want this older one, delete {state_file} and run this again.")
 
 
+def _feed_mirrors_for(ctx: Context) -> tuple[str, ...]:
+    """Resolve fallback mirror feed URLs for `ctx.source` from `STRATA_UPDATE_MIRROR` / `download-source.json`
+    (never injects external mirrors for local folders or loopback test servers unless explicitly requested)."""
+    explicit = tuple(getattr(ctx, "feed_mirrors", ()) or ())
+    if explicit:
+        return explicit
+    try:
+        from strata_cli import update_cmd as _uc
+        from tools import download_source as _ds
+        env = ctx.environ or {}
+        if not (_ds._is_remote_http(ctx.source) or (env.get(_ds.ENV_UPDATE_MIRROR) or "").strip()):
+            return ()
+        _primary, mirrors = _ds.update_feed_plan(_uc.default_feed(), feed_override=ctx.source, env=env)
+        return tuple(m for m in mirrors if m and m != ctx.source)
+    except Exception:                                     # noqa: BLE001
+        return ()
+
+
 def open_feed(ctx: Context, state: State) -> feedmod.Feed:
     require_acquisition("the update feed")
     last = (state.data.get("feed") or {}).get("sequence")
     ctx.say("feed", "Reading the signed update feed")
+    mirrors = _feed_mirrors_for(ctx)
     try:
         loaded = feedmod.fetch(ctx.source, ctx.trusted, timeout=ctx.feed_timeout, last_sequence=last, channel=ctx.channel, now=ctx.now,
-                               automatic=ctx.automatic)
+                               automatic=ctx.automatic, mirrors=mirrors, say=lambda line: ctx.say("feed", line))
     except feedmod.FeedDowngrade as exc:
         raise feedmod.FeedDowngrade(downgrade_words(exc.sequence, exc.accepted, state.path)) from None
     for line in loaded.skipped:                       # an entry from a newer release that this Control cannot use: said once, never an error
@@ -616,7 +637,8 @@ def _download(ctx: Context, state_name: str, url_ref: str, size: int, sha256: st
     try:
         what = label if label.lower().startswith("the ") else "the " + label          # "the engine 0.1.59 (cuda)", in the network rule's sentences
         return transfer.download(feed.url(url_ref), partial, size=size, sha256=sha256, progress=progress, cancel=ctx.cancel, what=what,
-                                 say=lambda line: ctx.say("download", line, component=state_name))
+                                 say=lambda line: ctx.say("download", line, component=state_name),
+                                 mirrors=feed.mirror_urls(url_ref))
     except transfer.Cancelled:
         raise UpdateError("the update was stopped; the partial download is kept and the next update resumes it", 130) from None
     except transfer.ChecksumMismatch as exc:
@@ -700,9 +722,10 @@ def qwen_engine_wanted(ctx: Context, want_engine: bool = False) -> bool:
 
 
 def shape_decisions(feed: feedmod.Feed, ctx: Context) -> list[dict]:
-    """What an update would do for each model-shape engine installed here (strata_control/shape_engine.py), from the feed alone; a PC with none has an empty list."""
+    """What an update would do for each model-shape engine installed for this backend, from the feed alone."""
     from strata_control import shape_engine
-    return [shape_engine.decide_one(feed, ctx, shape) for shape in shape_engine.installed_shapes(ctx.components)]
+    decisions = (shape_engine.decide_one(feed, ctx, shape) for shape in shape_engine.installed_shapes(ctx.components))
+    return [row for row in decisions if row["installed"] is not None]
 
 
 NOT_USED_NOTE = ("not installed: this PC has only the engine of a model of its own (see below); the Strata engine, which runs the Qwen models, "
@@ -965,7 +988,8 @@ def _last_check(ctx: Context, report: dict, control_version: str | None = None) 
         "engine": report["engine"]["offered"]["version"] if report["engine"]["status"] in ("available", "install") and report["engine"]["offered"] else None,
         "app": report["app"]["offered"] if report["app"]["status"] == "available" else None,
         # the engines of model shapes (Inkling-2-Mini's): what the feed offers that is newer, with the installed version it was for (the notice is dropped when that changes)
-        "shapes": {row["shape"]: {"version": row["offered"], "installed": row["installed"], "title": row["title"], "bytes": row.get("download_bytes") or 0}
+        "shapes": {row["shape"]: {"version": row["offered"], "installed": row["installed"], "title": row["title"],
+                                 "backend": ctx.hardware.get("backend") or "cpu", "bytes": row.get("download_bytes") or 0}
                    for row in report.get("shape_engines") or [] if row["status"] == "available" and row["offered"]},
         # the versions this result is for, so a later Control, engine or app change drops the cached notice
         "control": control_version or ec.runtime_version(), "engine_installed": ec.newest_installed_version(ctx.components)}
@@ -1170,6 +1194,11 @@ def _config_component_id(source) -> str:
     if arch in ("deepseek41", "deepseek4", "deepseek-v4.1-flash"):
         return "strata-dsv41"
     if arch == "qwen4exp_q4_lite":                       # Qwen4-35B-A3B: the shape engine of q4_lite (strata_control/qwen4_family.py COMPONENT)
+        return "strata-q4-lite"
+    # #9955: older or hand-edited Qwen4 configs without arch / component:strata-q4-lite still name qwen4-35b-a3b
+    model_name = str(cfg.get("model_name") or "").strip().lower()
+    base_family = str(cfg.get("base_family") or "").strip().lower()
+    if model_name.startswith("qwen4-35b-a3b") or base_family.startswith("qwen4-35b-a3b"):
         return "strata-q4-lite"
     args = cfg.get("args")
     if isinstance(args, list):
@@ -2344,6 +2373,7 @@ def decide_control(feed: feedmod.Feed, ctx: Context, state: State) -> dict:
     if pkg is None:
         return report
     report["download_bytes"] = pkg.size
+    report["identity"] = getattr(pkg, "sha256", None)     # what the app's update window reviews, stages and installs
     if not installed:
         report["status"] = "available"
     else:
@@ -2443,7 +2473,16 @@ def update_control(ctx: Context, feed: feedmod.Feed, state: State) -> dict:
     pkg = next(p for p in feed.control if p.platform == ctx.hardware["platform"])
     root = ctx.components
     _free_space_check(root, pkg.size + pkg.installed_bytes, ctx, pkg.sha256, "control")
-    archive = _download(ctx, "control", pkg.url, pkg.size, pkg.sha256, f"Control {pkg.version}", feed)
+    if ctx.expected_control:
+        # The app has unloaded its models for this: a reviewed install never starts a download now.
+        archive = updates_dir(root) / "partial" / f"{pkg.sha256[:16]}.part"
+        if archive.is_symlink() or not archive.is_file() or archive.stat().st_size != pkg.size or transfer.sha256_file(archive) != pkg.sha256:
+            raise UpdateError("The reviewed Control download is missing or changed. Download it again.", 5)
+    else:
+        archive = _download(ctx, "control", pkg.url, pkg.size, pkg.sha256, f"Control {pkg.version}", feed)
+    if ctx.stage_control:
+        return {**result, "status": "staged", "identity": pkg.sha256, "version": pkg.version,
+                "note": "The reviewed Control package was verified. The current version stays in use."}
     idle_gate(ctx)                                       # a new Control never takes over beside a model that is loaded without the person's yes
     stage = new_stage(root, "c")
     try:
@@ -2458,6 +2497,8 @@ def update_control(ctx: Context, feed: feedmod.Feed, state: State) -> dict:
         done = _control_version(interpreter, entry, stage, ctx, pkg.version)
         if done.returncode != 0 or pkg.version not in done.stdout:
             raise TestStartFailed(f"Control {pkg.version}", f"--version said {done.stdout.strip()[:120]!r} (exit {done.returncode})")
+        if ctx.expected_control:
+            idle_gate(ctx)                               # a model may have been started during the test start
         final = control_dir(root) / pkg.version
         control_dir(root).mkdir(parents=True, exist_ok=True)
         previous = active_control(root)
@@ -2669,7 +2710,8 @@ def _epoch_refresh_steps(ctx: Context, engine: bool) -> list:
             result.update(status="skipped", note="A model is running, so untouched model defaults refresh on the next update.")
             return result
         try:
-            import setup as setup_mod
+            import importlib
+            setup_mod = importlib.import_module("setup")
         except Exception:                                  # noqa: BLE001
             return None
         for path, cfg in stale:
@@ -2750,7 +2792,15 @@ def run_update(ctx: Context, *, engine: bool = True, control: bool = True, app: 
         state = State(ctx.components)
         feed = open_feed(ctx, state)
         state.save()
-        _model_check(ctx, feed, state, engine=engine, control=control)
+        staging, expected = getattr(ctx, "stage_control", None), getattr(ctx, "expected_control", None)
+        if staging is not None or expected is not None:
+            if engine or not control or app or (staging is not None and expected is not None):
+                raise UpdateError("A reviewed Control update installs Control only (--no-engine).", 2)
+            offer = decide_control(feed, ctx, state)
+            if offer["status"] != "available" or offer.get("identity") != (staging or expected):
+                raise UpdateError("The Control offer changed. Review the update again.", 5)
+        if not staging:                                   # a download beside a loaded model changes nothing
+            _model_check(ctx, feed, state, engine=engine, control=control)
         control_done = False
         if control_first_handoff and control and (engine or app):
             ctl_decision = decide_control(feed, ctx, state)

@@ -197,13 +197,37 @@ __global__ void bounds_kernel(const int32_t* __restrict__ bounds, Tables tb, int
 
 __global__ void place_kernel(const int32_t* __restrict__ ids, int64_t n, int k, int E, Tables tb,
                              int32_t* __restrict__ slot, int32_t* __restrict__ src) {
+    extern __shared__ int32_t sm_hist[];
+    int32_t* const sm_cnt = sm_hist;
+    int32_t* const sm_off = sm_hist + E;
+    for (int e = threadIdx.x; e < E; e += blockDim.x) sm_cnt[e] = 0;
+    __syncthreads();
+
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    const int e = ids[i];
-    if ((unsigned) e >= (unsigned) E) { slot[i] = 0; return; }   // (the router never writes one)
-    const int p = atomicAdd(&tb.fill[e], 1);
-    slot[i] = p;
-    src[p] = (int32_t) (i / k);
+    int e = -1;
+    int local_idx = 0;
+    if (i < n) {
+        e = ids[i];
+        if ((unsigned) e < (unsigned) E) {
+            local_idx = atomicAdd(&sm_cnt[e], 1);
+        } else {
+            slot[i] = 0;
+            e = -1;
+        }
+    }
+    __syncthreads();
+
+    for (int ex = threadIdx.x; ex < E; ex += blockDim.x) {
+        const int c = sm_cnt[ex];
+        if (c > 0) sm_off[ex] = atomicAdd(&tb.fill[ex], c);
+    }
+    __syncthreads();
+
+    if (e >= 0) {
+        const int p = sm_off[e] + local_idx;
+        slot[i] = p;
+        src[p] = (int32_t) (i / k);
+    }
 }
 
 // ---- the expert products
@@ -755,7 +779,10 @@ void group(const int32_t* ids, int64_t n, int k, int n_expert, void* scratch, in
         count_kernel<<<nb, 1024, (size_t) n_expert * 4, s>>>(ids, n, n_expert, tb.cnt);
     }
     scan_kernel<<<1, (unsigned) ((n_expert + 31) / 32 * 32), 0, s>>>(tb, n_expert);
-    if (n > 0) place_kernel<<<blocks(n, 256), 256, 0, s>>>(ids, n, k, n_expert, tb, slot, src);
+    if (n > 0) {
+        place_kernel<<<blocks(n, 1024), 1024, (size_t) n_expert * 2 * sizeof(int32_t), s>>>(
+            ids, n, k, n_expert, tb, slot, src);
+    }
     ck(cudaGetLastError(), "group");
 }
 

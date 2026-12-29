@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createVisionProbe, effectiveVision, modelReadsPictures } from '../server/vision-probe.mjs';
+import { createVisionProbe, modelReadsPictures, readsPicturesByDefault } from '../server/vision-probe.mjs';
 import { createModelProviders } from '../server/model-providers.mjs';
 
 const answer = (routes, seen = []) => async (url, init) => {
@@ -24,10 +24,10 @@ test('a model list row says whether the model reads pictures in every common sha
 });
 
 test('what the person ticked wins over what the server said', () => {
-  assert.equal(effectiveVision({ vision: true }, false), true);
-  assert.equal(effectiveVision({ vision: false }, true), false);
-  assert.equal(effectiveVision({ vision: null }, true), true);
-  assert.equal(effectiveVision({}, undefined), undefined);
+  assert.equal(readsPicturesByDefault({ vision: true }, false), true);
+  assert.equal(readsPicturesByDefault({ vision: false }, true), false);
+  assert.equal(readsPicturesByDefault({ vision: null }, false), false);
+  assert.equal(readsPicturesByDefault({}, undefined), true, 'nobody knows: yes');
 });
 
 test('a llama-server started with --mmproj says so in /props, next to /v1, and the answer is cached', async () => {

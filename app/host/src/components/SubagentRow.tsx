@@ -184,7 +184,9 @@ export function SubagentRow({ agent: a, now = Date.now(), sessionId, record, onR
   function onRowClick(e: React.MouseEvent<HTMLDivElement>) {
     if (panel) return;
     const target = e.target as Element | null;
-    if (target?.closest('button, input, textarea, a, form, [role="dialog"]')) return;
+    // Ignore controls and clicks bubbling through a portaled log dialog.
+    if (!target || !e.currentTarget.contains(target) || target.closest('button, input, textarea, a, form')) return;
+    e.currentTarget.querySelector<HTMLButtonElement>('.subagent-row__actions button:enabled')?.focus({ preventScroll: true });
     showLog();
   }
   // A helper window opens on its current work, not on an old first step. Keep

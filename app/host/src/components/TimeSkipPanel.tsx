@@ -2,7 +2,7 @@ import '../styles/time-skip.css';
 import { tr } from '../lib/i18n';
 import { useEffect, useRef, useState } from 'react';
 import type { PreviewArtifact } from '../lib/artifacts';
-import { plainTimeSkipError, replayTimeSkip, setTimeSkipResult, stopTimeSkip } from '../lib/store';
+import { keepForkVersion, plainTimeSkipError, readForkVersion, replayTimeSkip, setTimeSkipResult, stopTimeSkip, timeSkipHalfLine, TS_GONE } from '../lib/store';
 import { realTimeSkipDocuments, timeSkipCheckOutcomes, timeSkipDocumentMarkdown, timeSkipDocuments, timeSkipExample, timeSkipResultState, type TimeSkipDocument, type TimeSkipRun, type TimeSkipVersion } from '../lib/time-skip';
 import { TimeSkipWorking } from './TimeSkipWorking';
 import { isForkJob } from '../lib/time-skip';
@@ -137,6 +137,7 @@ export function TimeSkipPanel({ run, sessionId, inline, expanded, onCompare, onC
         onPreview({ id: `${run.id}-${run.startedAt}-${which}`, kind: 'markdown', title: `${which}-${document.code ? 'counter' : 'launch-plan'}.md`, content: timeSkipDocumentMarkdown(document), demo: true });
     }
     const forkRun = isForkJob(run.job);
+    useEffect(() => { if (forkRun && run.job?.phase === 'completed') void readForkVersion(sessionId, run.id); }, [sessionId, run.id, forkRun, run.job?.phase]);
     function restore(which: TimeSkipVersion) {
         setTimeSkipResult(sessionId, run.id, which);
         setVersion(which);
@@ -170,8 +171,9 @@ export function TimeSkipPanel({ run, sessionId, inline, expanded, onCompare, onC
         {tr(!compareReal && ready && (!real || documents.changes.length > 0) ? <section className="ts-changes"><h3><Icon name="sliders" size={14}/>{tr("What changed")}<span>{tr(documents.changes.length)}{tr(" updates")}</span></h3><ul>{tr(documents.changes.map((change, i) => <li key={change}><Icon name={i === documents.changes.length - 1 ? 'shield' : 'pencil'} size={14}/><span>{tr(change)}</span><Icon name="check" size={11}/></li>))}</ul></section> : null)}
         {tr(!real && kept === 'original' && frame.done ? <div className="ts-restored" role="status"><span>{tr("Original restored in this example.")}</span><button onClick={() => restore('updated')}>{tr("Undo")}</button></div> : null)}
         {real && forkRun && frame.done && (run.job?.files?.length ?? 0) > 0 ? <section className="ts-keep" aria-label={tr('Keep a version')}>
-          <p>{tr(run.retainedVersion === 'original' ? 'Version A is in your files.' : run.retainedVersion === 'updated' ? 'Version B is in your files.' : 'Your files are unchanged. Choose the version to put in your folder; you can switch later.')}</p>
-          <span className="ts-keep__buttons"><Btn variant="secondary" icon={run.retainedVersion === 'original' ? 'check' : undefined} disabled={run.retainedVersion === 'original'} onClick={() => restore('original')}>{tr('Keep A')}</Btn><Btn variant="secondary" icon={run.retainedVersion === 'updated' ? 'check' : undefined} disabled={run.retainedVersion === 'updated'} onClick={() => restore('updated')}>{tr('Keep B')}</Btn></span>
+          <p>{run.half ? timeSkipHalfLine(run.half) : tr(run.retainedVersion === 'original' ? 'Version A is in your files.' : run.retainedVersion === 'updated' ? 'Version B is in your files.' : run.gone ? TS_GONE : 'Your files are unchanged. Choose the version to put in your folder; you can switch later.')}</p>
+          {run.gone ? run.retainedVersion && <p>{tr(TS_GONE)}</p> : <span className="ts-keep__buttons"><Btn variant="secondary" icon={run.retainedVersion === 'original' ? 'check' : undefined} disabled={run.retainedVersion === 'original'} onClick={() => restore('original')}>{tr('Keep A')}</Btn><Btn variant="secondary" icon={run.retainedVersion === 'updated' ? 'check' : undefined} disabled={run.retainedVersion === 'updated' || run.job?.b?.state !== 'done'} onClick={() => restore('updated')}>{tr('Keep B')}</Btn>
+          {run.retainedVersion || run.half ? <Btn variant="secondary" icon="refresh" onClick={() => void keepForkVersion(sessionId, run.id, null)}>{tr('Put the original back')}</Btn> : null}</span>}
         </section> : null}
         {real && !forkRun && frame.done && (run.job?.files?.length ?? 0) > 0 ? <section className="ts-keep" aria-label={tr('Keep the update')}>
           <p>{tr(run.retainedVersion === 'updated' ? 'The update is in your files. You can put the original back.' : 'Your files are unchanged. Keep the update to put it in your folder; you can put the original back later.')}</p>
@@ -194,7 +196,7 @@ export function TimeSkipPanel({ run, sessionId, inline, expanded, onCompare, onC
       </div>
     </div>
     <footer className="ts-footer"><div>{tr(sideBySide ? <Btn onClick={() => openResult('original')} icon="file">{tr("Open original")}</Btn> : null)}<Btn variant="secondary" className="btn-neutral" block disabled={(sideBySide || version === 'updated') && !ready} onClick={() => openResult(sideBySide ? 'updated' : version)}><Icon name="file" size={15}/>{tr(!sideBySide && version === 'original' ? 'Open original' : 'Open result')}<Icon name="chevron" size={12} className="timeskip-card-arrow"/></Btn><button ref={menuAnchor} className="st-btn st-btn--icon" aria-label={tr("More Time-skip actions")} aria-haspopup="menu" aria-expanded={menu} onClick={() => setMenu(v => !v)}><Icon name="ellipsis" size={17}/></button></div></footer>
-    {tr(menu ? <FloatingMenu anchor={menuAnchor.current} title={tr("Time-skip actions")} onClose={() => setMenu(false)}><button role="menuitem" className="menu__item" disabled={!frame.done} onClick={() => restore(kept === 'original' ? 'updated' : 'original')}><Icon name="branch"/>{tr(kept === 'original' ? 'Keep updated result' : 'Restore original result')}</button>{real ? (!frame.done ? <button role="menuitem" className="menu__item" onClick={() => { setMenu(false); void stopTimeSkip(sessionId, run.id); }}><Icon name="stop"/>{tr("Stop Time-skip")}</button> : null) : <button role="menuitem" className="menu__item" onClick={() => { setMenu(false); onCompare(false); replayTimeSkip(sessionId, run.id); }}><Icon name="refresh"/>{tr("Replay example")}</button>}</FloatingMenu> : null)}
+    {tr(menu ? <FloatingMenu anchor={menuAnchor.current} title={tr("Time-skip actions")} onClose={() => setMenu(false)}>{forkRun ? <button role="menuitem" className="menu__item" disabled={run.gone || (!run.retainedVersion && !run.half)} onClick={() => { setMenu(false); void keepForkVersion(sessionId, run.id, null); }}><Icon name="refresh"/>{tr('Put the original back')}</button> : <button role="menuitem" className="menu__item" disabled={!frame.done} onClick={() => restore(kept === 'original' ? 'updated' : 'original')}><Icon name="branch"/>{tr(kept === 'original' ? 'Keep updated result' : 'Restore original result')}</button>}{real ? (!frame.done ? <button role="menuitem" className="menu__item" onClick={() => { setMenu(false); void stopTimeSkip(sessionId, run.id); }}><Icon name="stop"/>{tr("Stop Time-skip")}</button> : null) : <button role="menuitem" className="menu__item" onClick={() => { setMenu(false); onCompare(false); replayTimeSkip(sessionId, run.id); }}><Icon name="refresh"/>{tr("Replay example")}</button>}</FloatingMenu> : null)}
   </aside>;
     return inline ? content : <Dialog open title={tr("Time-skip")} onClose={onClose} sheet wide={expanded} className="ts-dialog">{tr(content)}</Dialog>;
 }

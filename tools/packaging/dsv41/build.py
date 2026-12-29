@@ -310,6 +310,8 @@ def make_plan(
         "toolkit": toolkit,
         "commit": commit,
     }
+    if platform.startswith("windows") and backend == "hip":
+        build_json["lib_dirs"] = ["rocm/bin"]
     return Plan(
         version=ver,
         platform=platform,
@@ -377,6 +379,88 @@ def find_exe(build: Path, name: str) -> Path | None:
     return None
 
 
+def stage_windows_hip_rocm(stage: Path, rocm: Path, archs: list[str], exe: Path) -> None:
+    """Stage Windows HIP DLLs and kernel data matching terminal/tools/hip/package_windows.py (#11488).
+
+    rocblas.dll and libhipblaslt.dll look up ../.kpack/blas_lib_@GFXARCH@.kpack relative to rocm/bin/,
+    so flattening them into the package root causes hipErrorInvalidKernelFile (218).
+    """
+    rbin = rocm / "bin"
+    if not rbin.is_dir():
+        raise SystemExit(f"build.py: missing ROCm bin folder: {rbin}")
+    out_bin = stage / "rocm" / "bin"
+    out_bin.mkdir(parents=True, exist_ok=True)
+    rocm_dlls = {p.name.lower(): p for p in rbin.glob("*.dll")}
+    objdump = shutil.which("llvm-objdump") or shutil.which("objdump") or ""
+    if not objdump:
+        for cand in (rocm / "lib" / "llvm" / "bin" / "llvm-objdump.exe", rocm / "llvm" / "bin" / "llvm-objdump.exe", rocm / "bin" / "llvm-objdump.exe"):
+            if cand.is_file():
+                objdump = str(cand)
+                break
+    sys.path.insert(0, str(REPO / "terminal" / "tools" / "hip"))
+    from dll_closure import dll_closure  # noqa: E402
+    dynamic = ("amd_comgr.dll", "amd_comgr0700.dll", "rocm_kpack.dll", "rocblas.dll", "libhipblaslt.dll", "hipblaslt.dll")
+    need: set[str] = {d for d in dynamic if d in rocm_dlls}
+    if objdump:
+        import_re = re.compile(r"DLL Name:\s+(\S+)", re.IGNORECASE)
+        todo = [exe, *(rocm_dlls[d] for d in list(need))]
+        seen_paths: set[str] = set()
+        while todo:
+            f = todo.pop()
+            key = str(f).lower()
+            if key in seen_paths or not f.is_file():
+                continue
+            seen_paths.add(key)
+            out = subprocess.run([objdump, "-p", str(f)], capture_output=True, text=True, errors="replace").stdout
+            for m in import_re.finditer(out):
+                low = m.group(1).lower()
+                if low in rocm_dlls and low not in need:
+                    need.add(low)
+                    todo.append(rocm_dlls[low])
+    else:
+        need.update(rocm_dlls.keys())
+    for d in sorted(need):
+        shutil.copy2(rocm_dlls[d], out_bin / rocm_dlls[d].name)
+    # Place HIP runtime + its PE closure beside the exe too so it beats System32's amdhip64_7.dll.
+    roots = sorted(f.name for pat in ("amdhip64_*.dll", "amd_comgr*.dll") for f in out_bin.glob(pat))
+    if roots:
+        for name in dll_closure(out_bin, roots):
+            shutil.copy2(out_bin / name, stage / name)
+    # rocBLAS and hipBLASLt kernel libraries filtered to the requested gfx arches.
+    rb_src = rbin / "rocblas" / "library"
+    if rb_src.is_dir():
+        rb_dst = out_bin / "rocblas" / "library"
+        rb_dst.mkdir(parents=True, exist_ok=True)
+        for f in rb_src.iterdir():
+            m = re.search(r"gfx[0-9a-f]+", f.name)
+            if m is None or m.group() in archs:
+                if f.is_dir():
+                    shutil.copytree(f, rb_dst / f.name, dirs_exist_ok=True)
+                else:
+                    shutil.copy2(f, rb_dst / f.name)
+    lt_src = rbin / "hipblaslt" / "library"
+    if lt_src.is_dir():
+        lt_dst = out_bin / "hipblaslt" / "library"
+        for f in lt_src.iterdir():
+            if f.is_dir():
+                if f.name in archs:
+                    shutil.copytree(f, lt_dst / f.name, dirs_exist_ok=True)
+            else:
+                m = re.search(r"gfx[0-9a-f]+", f.name)
+                if m is None or m.group() in archs:
+                    lt_dst.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(f, lt_dst / f.name)
+    # .kpack archives at rocm/.kpack so rocm/bin/rocblas.dll resolves ../.kpack correctly.
+    kpack_src = rocm / ".kpack"
+    if kpack_src.is_dir():
+        kp_dst = stage / "rocm" / ".kpack"
+        kp_dst.mkdir(parents=True, exist_ok=True)
+        for arch in archs:
+            matches = sorted(kpack_src.glob(f"blas_lib*_{arch}.kpack")) or sorted(kpack_src.glob(f"*_{arch}.kpack"))
+            for f in matches:
+                shutil.copy2(f, kp_dst / f.name)
+
+
 def stage_files(plan: Plan, stage: Path, exe: Path) -> None:
     shutil.copy2(exe, stage / plan["program"])
     (stage / "BUILD.json").write_text(json.dumps(plan["build_json"]) + "\n", encoding="utf-8")
@@ -390,6 +474,8 @@ def version_line(stage: Path, plan: Plan) -> str:
     env = dict(os.environ)
     if os.name != "nt":
         env["LD_LIBRARY_PATH"] = str(stage) + os.pathsep + env.get("LD_LIBRARY_PATH", "")
+    elif (stage / "rocm" / "bin").is_dir():
+        env["PATH"] = str(stage / "rocm" / "bin") + os.pathsep + env.get("PATH", "")
     out = subprocess.run([str(stage / plan["program"]), "--version"], capture_output=True, text=True, timeout=60, env=env, cwd=stage)
     return (out.stdout.strip().splitlines() or [""])[0]
 
@@ -468,6 +554,10 @@ def execute(plan: Plan, args) -> int:
                 for f in [stage / plan["program"], *stage.glob("*.so"), *stage.glob("*.so.*")]:
                     if f.is_file() and not f.is_symlink():
                         sh(["patchelf", "--set-rpath", "$ORIGIN", str(f)])
+        elif plat.startswith("windows") and backend == "hip":
+            rocm = Path(os.environ.get("ROCM_PATH") or args.rocm or "")
+            arch_list = list(plan["manifest_archs"])
+            stage_windows_hip_rocm(stage, rocm, arch_list, stage / plan["program"])
         elif plat.startswith("windows") and backend == "sycl":
             sbin = Path(args.oneapi) / "compiler" / "latest" / "bin"
             for pattern in ("ur_*.dll", "umf*.dll"):
@@ -489,7 +579,7 @@ def execute(plan: Plan, args) -> int:
                 root = os.environ["CUDA_PATH"]
                 search += ["--search", str(Path(root) / "bin"), "--search", str(Path(root) / "bin" / "x64")]
             elif backend == "hip":
-                search += ["--search", str(Path(os.environ["ROCM_PATH"]) / "bin")]
+                pass  # #11488: ROCm DLLs, kernel libraries, and .kpack are already staged under rocm/bin/ and rocm/.kpack/
             elif backend == "sycl":
                 sbin = Path(args.oneapi) / "compiler" / "latest" / "bin"
                 search += ["--search", str(sbin), "--search", str(Path(args.oneapi) / "tcm" / "latest" / "bin")]
