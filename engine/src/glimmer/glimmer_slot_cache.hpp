@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <list>
 #include <new>
 #include <span>
@@ -81,9 +82,11 @@ struct ParkedSlotEntry {
     }
 
     // Exact prefix match length against `prompt_ids`, clamped to leave >= 1 uncached tail token
-    // and strictly guaranteeing intact SWA window coverage [max(0, matched + 1 - target_sw_win), matched).
+    // (and optional multimodal span boundary `clamp_fn`) while strictly guaranteeing intact SWA
+    // window coverage [max(0, matched + 1 - target_sw_win), matched).
     int match_prefix(const std::vector<int32_t>& prompt_ids, const ParkedSlotKey& want_key,
-                     int target_sw_win) const noexcept {
+                     int target_sw_win,
+                     const std::function<int(int)>& clamp_fn = nullptr) const noexcept {
         if (!(key == want_key)) return 0;
         if (kv_len <= 0 || prompt_ids.size() <= 1 || tokens.empty()) return 0;
         const int lim = std::min<int>(
@@ -93,6 +96,7 @@ struct ParkedSlotEntry {
         while (matched < lim && tokens[static_cast<size_t>(matched)] == prompt_ids[static_cast<size_t>(matched)]) {
             ++matched;
         }
+        if (clamp_fn) matched = std::clamp(clamp_fn(matched), 0, lim);
         if (matched <= 0) return 0;
         if (target_sw_win > 0 && key.n_swa_layers > 0) {
             const int64_t need_earliest = std::max<int64_t>(0, static_cast<int64_t>(matched) + 1 - target_sw_win);
@@ -208,13 +212,14 @@ public:
     const ParkedSlotEntry* find_best_match(const std::vector<int32_t>& prompt_ids,
                                            const ParkedSlotKey& want_key,
                                            int target_sw_win,
-                                           int* out_matched = nullptr) {
+                                           int* out_matched = nullptr,
+                                           const std::function<int(int)>& clamp_fn = nullptr) {
         if (out_matched) *out_matched = 0;
         if (!enabled() || entries_.empty()) return nullptr;
         auto best_it = entries_.end();
         int best_m = 0;
         for (auto it = entries_.begin(); it != entries_.end(); ++it) {
-            const int m = it->match_prefix(prompt_ids, want_key, target_sw_win);
+            const int m = it->match_prefix(prompt_ids, want_key, target_sw_win, clamp_fn);
             if (m > best_m) {
                 best_m = m;
                 best_it = it;

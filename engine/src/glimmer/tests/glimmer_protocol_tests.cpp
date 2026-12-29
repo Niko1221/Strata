@@ -2,8 +2,10 @@
 // Pure host unit tests for Muse-Glimmer wire protocol, BYIELD handling, multimodal prefix cache
 // planning/clamping, and SWA/DFlash rollback prefix reuse (#11186, #10996).
 
+#include "glimmer_kv_pool.hpp"
 #include "glimmer_protocol.hpp"
 #include "glimmer_slot_cache.hpp"
+#include "glimmer_suffix.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -337,7 +339,94 @@ void test_host_slot_cache() {
             CHECK(e.tp1_global_k.size() == 500 && e.tp1_swa_v.size() == 500, "Allocate rank 1 buffers");
         }), "Both ranks fit exactly");
     }
+
+    // #12314: Multimodal clamp_fn support in HostSlotCache::find_best_match prevents splitting image spans.
+    {
+        HostSlotCache sc(32768);
+        // Simulate expanded multimodal IDs: [10, 11, -100, -100, -100, 20, 21]
+        std::vector<int32_t> mm_t1 = {10, 11, -100, -100, -100, 20, 21};
+        std::vector<int32_t> mm_t2 = {10, 11, -100, -100, -100, 20, 21, 22, 23};
+        CHECK(park(sc, mm_t1, 0, 4000, 0x77), "#12314 park multimodal conversation");
+        int matched = 0;
+        const auto* hit = sc.find_best_match(mm_t2, k, 2048, &matched, [](int m) {
+            // Clamp if inside image span [2..5)
+            return (m > 2 && m < 5) ? 2 : m;
+        });
+        CHECK(hit != nullptr && matched == 7 && hit->global_k[0] == 0x77,
+              "#12314 multimodal full prefix hit through slot_cache");
+        std::vector<int32_t> mm_diff_img = {10, 11, -100, -200, -200, 20, 21};
+        const auto* hit2 = sc.find_best_match(mm_diff_img, k, 2048, &matched, [](int m) {
+            return (m > 2 && m < 5) ? 2 : m;
+        });
+        CHECK(hit2 != nullptr && matched == 2, "#12314 clamp_fn stops cleanly before diverged image span");
+    }
     std::printf("[PASS] test_host_slot_cache\n");
+}
+
+void test_e12_tier2_ssd_kv_spill() {
+    // Tight-RAM PC (16 GiB RAM) auto-enables Tier-2 SSD spill dir with 0 user flags.
+    const std::string tight_dir = resolve_default_kv_spill_dir("", 16ull << 30, 0, 0);
+    CHECK(!tight_dir.empty(), "E12: 16 GiB RAM host must auto-enable default KV spill dir");
+    // Plentiful RAM (64 GiB) with 0 Tier-2 overflow keeps SSD spill off by default.
+    const std::string big_dir = resolve_default_kv_spill_dir("", 64ull << 30, 0, 0);
+    CHECK(big_dir.empty(), "E12: 64 GiB RAM host with 0 overflow leaves SSD spill off");
+    // Explicit "off" disables even on tight RAM.
+    CHECK(resolve_default_kv_spill_dir("off", 16ull << 30, 1ull << 30, 0).empty(),
+          "E12: explicit --kv-spill-dir off disables SSD spill");
+
+    // Round-trip 16 KiB-aligned slab spill + atomic manifest + CRC32 verification.
+    std::error_code ec;
+    const auto dir = std::filesystem::temp_directory_path(ec) / "glimmer_e12_test";
+    std::filesystem::create_directories(dir, ec);
+    const std::string manifest = (dir / "glimmer_kv_manifest.bin").string();
+    TieredKvTracker tr;
+    tr.configure(0, 0, 1ull << 20, manifest);
+    CHECK(tr.ssd_spill_active(), "E12: TieredKvTracker reports active when configured with manifest");
+    std::vector<uint8_t> payload(20000);
+    for (size_t i = 0; i < payload.size(); ++i) payload[i] = static_cast<uint8_t>((i * 37 + 11) & 0xFFu);
+    KvPageHashKey key{0x123456789ABCDEF0ull, 0x0FEDCBA987654321ull};
+    KvSsdSlabRecord rec{};
+    CHECK(tr.spill_slab_to_disk(key, 0, 4096, payload.data(), payload.size(), 1, rec),
+          "E12: spill_slab_to_disk succeeds");
+    CHECK(rec.aligned_bytes == 32768, "E12: 20000 B payload aligns up to 32768 B (16 KiB multiples)");
+
+    TieredKvTracker tr2;
+    tr2.configure(0, 0, 1ull << 20, manifest);
+    CHECK(tr2.load_manifest(), "E12: load_manifest reloads persisted slabs");
+    const auto* found = tr2.find_ssd_slab(key);
+    CHECK(found != nullptr && found->crc32 == rec.crc32, "E12: find_ssd_slab locates spilled slab");
+    std::vector<uint8_t> loaded;
+    CHECK(tr2.load_slab_from_disk(*found, loaded) && loaded == payload,
+          "E12: load_slab_from_disk returns exact payload with valid CRC32");
+    KvSsdSlabRecord bad = *found;
+    bad.crc32 ^= 1u;
+    CHECK(!tr2.load_slab_from_disk(bad, loaded), "E12: load_slab_from_disk rejects CRC32 mismatch");
+    std::filesystem::remove_all(dir, ec);
+    std::printf("[PASS] test_e12_tier2_ssd_kv_spill\n");
+}
+
+void test_e9_wide24_wide32_suffix_burst() {
+    SuffixDrafter sd;
+    // Prompt containing a 20-token structured JSON pattern repeated.
+    std::vector<int32_t> prompt = {1, 2, 3, 4, 5, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 99, 100};
+    sd.reset(prompt, 1);
+    std::vector<int32_t> prefix = {2, 3, 4, 5};
+    sd.commit(static_cast<int>(prefix.size()), prefix.data(), -1);
+    const auto sp32 = sd.peek_result(5, 32);
+    CHECK(sp32.has_draft() && sp32.can_wide24() && sp32.can_wide32() && sp32.width == 32,
+          "E9: 20+ token copy match recommends Wide-32 verify burst");
+    const auto sp24 = sd.peek_result(5, 24);
+    CHECK(sp24.has_draft() && sp24.can_wide24() && sp24.width == 24,
+          "E9: max_width=24 recommends Wide-24 verify burst");
+    // 16-token copy match -> Wide-24 (not clamped to 16!)
+    std::vector<int32_t> prompt16 = {50, 51, 52, 53, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74};
+    sd.reset(prompt16, 50);
+    std::vector<int32_t> p16 = {51, 52, 53};
+    sd.commit(static_cast<int>(p16.size()), p16.data(), -1);
+    const auto sp16 = sd.peek_result(53, 32);
+    CHECK(sp16.has_draft() && sp16.can_wide24() && !sp16.can_wide32() && sp16.width == 24,
+          "E9: 15-token copy match triggers Wide-24 instead of clamping to W=16");
+    std::printf("[PASS] test_e9_wide24_wide32_suffix_burst\n");
 }
 
 } // namespace
@@ -348,6 +437,8 @@ int main() {
     test_multimodal_plan_and_prefix_reuse();
     test_dflash_rollback_and_swa_ring_policy();
     test_host_slot_cache();
+    test_e12_tier2_ssd_kv_spill();
+    test_e9_wide24_wide32_suffix_burst();
     if (g_fails > 0) {
         std::fprintf(stderr, "glimmer_protocol_tests FAILED (%d failures)\n", g_fails);
         return 1;
