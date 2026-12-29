@@ -1,4 +1,5 @@
 #include "strata/execution/plan.hpp"
+#include "strata/execution/execution_capabilities.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
@@ -6,7 +7,88 @@
 using namespace strata::execution;
 #define CHECK(expr) do { if (!(expr)) { std::fprintf(stderr, "line %d failed: %s\n", __LINE__, #expr); std::exit(1); } } while (false)
 
+static void execution_capabilities() {
+    ExecutionCapabilities caps{};
+    ExecutionRequest req{};
+    const auto plan = [&] (int rows = 4) { return resolve_execution(caps, req, rows); };
+    CHECK(!plan());  // unknown capacity
+    caps.max_sequences = caps.max_decode_rows = 4;
+    CHECK(plan().decode_rows == 1);
+    req.sequences = 4;
+    CHECK(!plan());  // no isolated state
+    caps.features.private_state = true;
+    CHECK(plan() && !plan().split());
+    CHECK(!plan(3));
+    caps.split_windows = true;
+    CHECK(plan(3) && plan(3).split() && plan(3).sequences == 4 && plan(3).decode_rows == 3);
+    req.min_decode_rows = 4;
+    CHECK(!plan(3));
+    req.min_decode_rows = 1;
+    for (int n = -1; n <= 5; ++n) {
+        req.sequences = n;
+        for (int width = 0; width <= 5; ++width) {
+            caps.max_decode_rows = width;
+            for (int rows = -1; rows <= 5; ++rows) {
+                auto got = plan(rows);
+                CHECK(bool(got) == (n >= 1 && n <= 4 && width > 0 && rows > 0));
+                if (got) CHECK(got.decode_rows == (std::min)({n, width, rows}));
+            }
+        }
+    }
+
+    req.sequences = 4;
+    caps.max_decode_rows = 4;
+    req.backend = Backend::cuda;
+    CHECK(!plan());
+    caps.backend = Backend::cuda;
+    for (auto flag : {&ExecutionFeatures::yield_prefill, &ExecutionFeatures::mixed_step,
+                      &ExecutionFeatures::cancel, &ExecutionFeatures::resume,
+                      &ExecutionFeatures::rollback, &ExecutionFeatures::shared_prefix,
+                      &ExecutionFeatures::grow_kv, &ExecutionFeatures::sampling}) {
+        req.required.*flag = true;
+        CHECK(!plan());
+        caps.features.*flag = true;
+        CHECK(plan());
+    }
+    req.required.prefill_sequences = 2;
+    CHECK(!plan());
+    caps.features.prefill_sequences = 4;
+    CHECK(plan());
+    req.required.prefill_sequences = 4;
+    CHECK(!plan());  // no sequence left to decode
+    req.required.prefill_sequences = 2;
+    req.required.vision = VisionMode::concurrent;
+    caps.features.vision = VisionMode::exclusive;
+    CHECK(!plan());
+    req.required.vision = VisionMode::exclusive;
+    CHECK(plan());
+
+    req.kv = strata::memory::KvFormat::Bf16;
+    CHECK(!plan());
+    caps.kv = strata::memory::KvFormat::Fp16;
+    CHECK(!plan());
+    caps.kv = req.kv;
+    req.draft_tokens = 2;
+    CHECK(!plan());
+    req.drafter = DrafterKind::dspark;
+    caps.draft = {DrafterKind::dspark, 2, false, true};
+    CHECK(!plan());
+    caps.draft = {DrafterKind::dspark, 2, true, false};
+    CHECK(!plan());
+    caps.draft.sampled = true;
+    CHECK(plan());
+    req.draft_tokens = 3;
+    CHECK(!plan());
+    req.draft_tokens = 2;
+    req.quality = Quality::bitwise;
+    caps.quality = Quality::bounded_drift;
+    CHECK(!plan());
+    caps.quality = Quality::bitwise;
+    CHECK(plan());
+}
+
 int main() {
+    execution_capabilities();
     BackendCapabilities caps{Backend::cuda, 32, 64, true, true, alignof(float)};
     ExecutionBudget memory{16, 4096};
     const Verification batch{32, 32, true, Precision::fp32, Acceptance::greedy};
