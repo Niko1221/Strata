@@ -2,7 +2,7 @@ import { tr } from './i18n';
 import type { IconName } from '../components/ui';
 
 /** The question and its one muted line for an approval card. The host names a sentence (server/agent/ask.mjs); the words are here, translated. */
-export interface Ask { id: string; params?: (string | number)[]; why?: string; detail?: string }
+export interface Ask { id: string; params?: (string | number)[]; why?: string; detail?: string; closed?: string }
 
 export function askQuestion(ask: Ask): string {
   const p = (ask.params ?? []).map(String);
@@ -25,6 +25,8 @@ export function askQuestion(ask: Ask): string {
     case 'rename': return tr("Rename {0}?", p);
     case 'git': return tr("Run git {0}?", p);
     case 'install': return tr("Install packages with {0}?", p);
+    case 'save-rule': return tr('Save this rule for future chats in this workspace?');
+    case 'forget-rule': return tr('Remove this saved rule from this workspace?');
     case 'stop-task': return tr("Stop a background task?");
     case 'open-page': return tr("Open the web page {0}?", p);
     case 'use-tool': return tr("Use the connected tool {0}?", p);
@@ -32,25 +34,31 @@ export function askQuestion(ask: Ask): string {
   }
 }
 
-function askWhy(id?: string): string | null {
-  switch (id) {
+function askWhy({ why }: Ask): string | null {
+  switch (why) {
     case 'opens-window': return tr("A window will open. Nothing is changed.");
     case 'run-program-why': return tr("It can change your computer.");
     case 'delete-why': return tr("It is removed from your computer.");
     case 'replaces-if-exists': return tr("Replaces the file if it already exists.");
+    case 'adds-to-file': return tr("Adds to the end of the file.");
     case 'changes-repo': return tr("It changes the project's files or history.");
     case 'install-why': return tr("It downloads software and changes your computer.");
     case 'run-steps-why': return tr("More than one thing happens. Details shows each step.");
     case 'run-command-why': return tr("Details shows exactly what it does.");
     case 'use-tool-why': return tr("It can act on the service you connected.");
+    case 'too-far': return tr("It goes through links or very many folders. One of them can be closed to the assistant.");
     default: return null;
   }
 }
 
 /** The muted line under the question: the folder or file for "open" questions, otherwise what to know before answering. */
-export function askSub(ask: Ask): string {
-  const why = askWhy(ask.why);
+export function askSub({ closed, ...ask }: Ask): string {
+  // A place that is closed to the assistant comes first: a yes opens it, or deletes it with the rest.
+  if (closed) return [['delete', 'move', 'rename'].includes(ask.id) ? tr("This includes {0}, which is closed to the assistant.", [closed]) : tr("It can also open {0}, which is closed to the assistant.", [closed]), askSub(ask)].filter(Boolean).join(' ');
+  const why = askWhy(ask);
   if (ask.id.startsWith('open-') && ask.detail) return ask.detail;
+  // The question names the file only; the folder it lies in must be readable too.
+  if (['create-file', 'write-file', 'delete'].includes(ask.id) && ask.detail && ask.detail !== ask.params?.[0]) return [ask.detail, why].filter(Boolean).join(' · ');
   return why ?? ask.detail ?? '';
 }
 

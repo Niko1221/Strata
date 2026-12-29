@@ -272,27 +272,16 @@ void free_scratch_locked() {
     free_attn_scratch_locked();
 }
 
-} // namespace
-
-bool has_cached_weight(const void* cache_key) {
-    if (!cache_key) return false;
-    std::lock_guard<std::mutex> lock(g_vis_mu);
-    return g_wcache.find(cache_key) != g_wcache.end();
-}
-
-bool linear_bf16(const void* cache_key, const uint16_t* w_bf16_host,
-                 int n_in, int n_out, const float* x_host, float* y_host,
-                 int T, bool x_staged) {
-    if (!cache_key || !x_host || !y_host || n_in <= 0 || n_out <= 0 || T <= 0) return false;
-    std::lock_guard<std::mutex> lock(g_vis_mu);
-    (void)hipSetDevice(0);
-
+// The matrix on the card: kept there while memory allows, else sent into the one reused buffer. nullptr on failure.
+template <class HostRows>
+const uint16_t* card_weight_locked(const void* key, int n_in, int n_out, HostRows&& host_rows) {
     const uint16_t* d_w = nullptr;
-    auto wit = g_wcache.find(cache_key);
+    auto wit = g_wcache.find(key);
     if (wit != g_wcache.end()) {
         d_w = wit->second;
     } else {
-        if (!w_bf16_host) return false;
+        const uint16_t* w_bf16_host = host_rows();
+        if (!w_bf16_host) return nullptr;
         const size_t wn = static_cast<size_t>(n_in) * static_cast<size_t>(n_out);
         const size_t wbytes = wn * sizeof(uint16_t);
         const size_t free_b = query_free_vram();
@@ -300,7 +289,7 @@ bool linear_bf16(const void* cache_key, const uint16_t* w_bf16_host,
             uint16_t* d = nullptr;
             if (hipMalloc(&d, wbytes) == hipSuccess) {
                 if (hipMemcpy(d, w_bf16_host, wbytes, hipMemcpyHostToDevice) == hipSuccess) {
-                    wit = g_wcache.emplace(cache_key, d).first;
+                    wit = g_wcache.emplace(key, d).first;
                     d_w = wit->second;
                 } else {
                     (void)hipFree(d);
@@ -316,16 +305,36 @@ bool linear_bf16(const void* cache_key, const uint16_t* w_bf16_host,
             if (!grow_u16_buf(g_w_stream, g_w_stream_cap, wn, kStreamReserveBytes)) {
                 free_attn_scratch_locked();
                 if (!grow_u16_buf(g_w_stream, g_w_stream_cap, wn, kStreamReserveBytes)) {
-                    return false;
+                    return nullptr;
                 }
             }
             if (hipMemcpy(g_w_stream, w_bf16_host, wbytes, hipMemcpyHostToDevice) != hipSuccess) {
                 (void)hipGetLastError();
-                return false;
+                return nullptr;
             }
             d_w = g_w_stream;
         }
     }
+    return d_w;
+}
+
+} // namespace
+
+bool has_cached_weight(const void* cache_key) {
+    if (!cache_key) return false;
+    std::lock_guard<std::mutex> lock(g_vis_mu);
+    return g_wcache.find(cache_key) != g_wcache.end();
+}
+
+bool linear_bf16(const void* cache_key, const uint16_t* w_bf16_host,
+                 int n_in, int n_out, const float* x_host, float* y_host,
+                 int T, bool x_staged) {
+    if (!cache_key || !x_host || !y_host || n_in <= 0 || n_out <= 0 || T <= 0) return false;
+    std::lock_guard<std::mutex> lock(g_vis_mu);
+    (void)hipSetDevice(0);
+
+    const uint16_t* d_w = card_weight_locked(cache_key, n_in, n_out, [&] { return w_bf16_host; });
+    if (!d_w) return false;
 
     // Choose T_chunk so X + Y staging fits safely within available VRAM/WDDM headroom.
     int t_chunk = T;
@@ -495,6 +504,23 @@ bool attention_heads(const float* q_host, const float* k_host,
     }
     return true;
 }
+
+namespace {
+
+bool tower_multiply(const uint16_t* w, float*, const float* x, float* y, int K, int N, int T) {
+    bf16_gemm_tiled<<<dim3(static_cast<unsigned>((T + 63) / 64), static_cast<unsigned>((N + 63) / 64)), 256>>>(w, x, y, K, N, T);
+    return true;
+}
+constexpr bool kTowerExpands = false;   // the kernel reads BF16 weights itself
+
+bool tower_attention(const float* q, const float* k, const float* v, float* o, float*, size_t, int P, int H, int D, int heads, float scale) {
+    attn_heads_kernel<<<dim3(static_cast<unsigned>((P + 31) / 32), static_cast<unsigned>(heads)), 256>>>(q, k, v, o, P, H, D, scale);
+    return true;
+}
+
+} // namespace
+
+#include "../glimmer_vision_tower.cuh"
 
 void end_image_encode() {
     std::lock_guard<std::mutex> lock(g_vis_mu);

@@ -46,7 +46,7 @@ GGUF_MTP_BYTES = 923 * 2 ** 20            # the BF16-route drafter runtime (#777
 #: install reads by range requests from the public Qwen repo at the pinned revision.  They are temporary; the runtime built from them is GGUF_MTP_BYTES (experts.bin 855,638,016 + dense.bin 69,106,688 = 924,744,704 B, the "882 MiB" of the scratch folder).
 GGUF_MTP_DOWNLOAD_BYTES = 1_717_000_000      # what the install FETCHES for the draft layer of a UD GGUF build: the figure of the label and the plan
 GGUF_MTP_FETCH_BYTES = GGUF_MTP_DOWNLOAD_BYTES
-GGUF_VRAM_MIN_GIB = 22.0                   # ESTIMATE: same floor as Balanced (a 24 GB card holds the trunk)
+GGUF_VRAM_MIN_GIB = 25.4                   # C2: measured/metadata need for UD-Q4_K_XL (was 22.0)
 
 # ---- THE table of the build rule: the video memory a card needs for each build (GiB, as the driver reports it: a 24 GB card shows about 23.99, a 32 GB card about 31.8) ----
 #: ESTIMATE until a lane measures: Balanced (22.64 GB = 21.1 GiB) and Ultra (28.08 GB = 26.2 GiB) plus the engine's working memory and the K/V cache of the default context.
@@ -150,23 +150,30 @@ def kv_spill_plan(
     ram = float(ram_gib or 0.0)
     be = str(backend or "cuda").strip().lower()
 
-    def _out(win: int | None, reason: str) -> dict:
-        eff_c = min(c, win) if win else c
+    def _out(win: int | None, reason: str, *, args: list[str] | None = None, env: dict[str, str] | None = None) -> dict:
+        eff_c = min(c, win) if (win is not None and win > 0) else c
         res_kv_gib = sessions * eff_c * bpt / GIB
+        spill_active = bool(win is not None and win > 0 and win < c)
+        out_args = list(args) if args is not None else (["--kv-resident", str(win)] if spill_active else [])
+        out_env = dict(env) if env is not None else {}
         return {
             "kv_resident": win,
-            "spill_active": bool(win and win < c),
+            "spill_active": spill_active,
+            "args": out_args,
+            "env": out_env,
             "sessions": sessions,
             "total_kv_gib": round(total_kv_pool_gib + fixed_state_gib, 3),
             "resident_kv_gib": round(res_kv_gib + fixed_state_gib, 3),
             "vram_saved_gib": round(max(0.0, total_kv_pool_gib - res_kv_gib), 3),
-            "host_kv_gib": round(total_kv_pool_gib if (win and win < c) else 0.0, 3),
+            "host_kv_gib": round(total_kv_pool_gib if spill_active else 0.0, 3),
             "reason": reason,
         }
 
     if explicit_kv_resident is not None:
         w = int(explicit_kv_resident)
-        return _out(w if w > 0 else None, "explicit")
+        if w <= 0:
+            return _out(0, "explicit_off", args=["--kv-resident", "0"], env={"STRATA_KV_AUTO_RESIDENT": "0"})
+        return _out(w, "explicit", args=["--kv-resident", str(w)])
     if unified or be == "metal" or vram <= 0.0:
         return _out(None, "uma_skip" if (unified or be == "metal") else "vram_unknown")
     min_win = 8192 if p >= 2 else 4096
@@ -307,14 +314,49 @@ GGUF_EXPERT_SLOTS_TOTAL = 10240
 GGUF_EXPERT_SLOTS_BY_VRAM = ((32.0, 10240), (16.0, 5800), (12.0, 3800), (10.0, 2700), (8.0, 1500))
 
 
-def gguf_expert_slots(vram_gib: float | None) -> int | None:
-    """About how many of the 10240 expert slots a discrete card of `vram_gib` holds (the largest row of GGUF_EXPERT_SLOTS_BY_VRAM it reaches); None below 8 GB or unknown.  Informational."""
+def gguf_expert_slots(vram_gib: float | None, build: str | None = None) -> int | None:
+    """About how many of the 10240 expert slots a discrete card of `vram_gib` holds.
+    #9055: scales by `build`'s own expert bytes when `build` is provided (exact table for UD-Q4_K_XL / build=None).
+    Returns None below 8 GB or when `vram_gib` is unknown. Informational."""
     if not vram_gib:
         return None
+    v = float(vram_gib)
+    if build is not None:
+        try:
+            if v >= gguf_vram_min_gib(build):
+                return GGUF_EXPERT_SLOTS_TOTAL
+        except Exception:  # noqa: BLE001
+            pass
+    base = None
     for floor, slots in GGUF_EXPERT_SLOTS_BY_VRAM:
-        if float(vram_gib) >= floor:
-            return slots
-    return None
+        if v >= floor:
+            base = slots
+            break
+    if base is None:
+        return None
+    if build is None:
+        return base
+    try:
+        ref_exp = max(1, GGUF_TRUNK_BYTES - STRATA_TRUNK_BYTES)
+        own_exp = max(1, gguf_trunk_bytes(build) - STRATA_TRUNK_BYTES)
+        if own_exp == ref_exp:
+            return base
+        scaled = int(round((base * (ref_exp / own_exp)) / 100.0)) * 100
+        return max(100, min(GGUF_EXPERT_SLOTS_TOTAL, scaled))
+    except Exception:  # noqa: BLE001
+        return base
+
+
+def gguf_ram_warn_gib(vram_gib: float | None, *, build: str | None = None, ple: str | None = None,
+                      ctx: int | None = None, mtp: bool = True, loop: bool = False,
+                      kv: str | None = None, ple_locked: bool = False) -> float:
+    """#9055: RAM threshold (GiB) below which setup warns for a discrete-card GGUF install.
+    Counts the PLE word table ONLY when locked in RAM (default: read/mapped from SSD) and uses
+    this build's own expert spill, avoiding false warnings on 64 GB PCs (which report ~61-63.9 GiB usable)."""
+    need = (gguf_trunk_bytes(build) + (gguf_mtp_bytes(build) if mtp else 0) + (LOOP_BYTES if loop else 0)) / GIB + kv_gib(ctx, kv=kv) + WORK_GIB
+    spill = max(0.0, need - float(vram_gib or 0.0))
+    ple_need = (gguf_ple_bytes(build, ple) / GIB) if ple_locked else 0.0
+    return spill + ple_need + ENGINE_RAM_RESERVE_GIB
 
 
 def strata_floor(build: str, backend: str | None = None) -> float | None:
@@ -609,6 +651,99 @@ def main_spilled_expert_gib(build: str, vram_gib: float | None, ctx: int | None 
     return max(0.0, need - float(vram_gib or 0.0))
 
 
+def gguf_need_gib(
+    build: str,
+    *,
+    ctx: int = DEFAULT_CONTEXT,
+    parallel: int = 1,
+    kv: str = "int8",
+    card_vram_gb: float | None = None,
+    mtp: bool = True,
+) -> float:
+    """C2: VRAM need (GiB) for a Qwen4 GGUF build as a function of context, chat count, and card class.
+
+    Base table holds 32K GPU-resident K/V + draft layer (0.56 in-file / 0.90 fetched). Full 128K on-card K/V
+    adds 1.1 GiB, additional chats add per-slot K/V, and 16 GB class applies the -0.6 GiB calibration offset.
+    """
+    from strata_control import qwen4_family as F
+    row = F.GGUF_QUANTS.get(build) or F.GGUF_QUANTS[F.GGUF_BUILD]
+    base = float(row.get("vram_min_gib") or GGUF_VRAM_MIN_GIB)
+    if not mtp:
+        base -= 0.56 if row.get("mtp_in_file") else 0.90
+    if card_vram_gb is not None and 14.0 <= float(card_vram_gb) <= 17.0:
+        base = max(1.0, base - 0.6)
+    c = max(8192, int(ctx or DEFAULT_CONTEXT))
+    extra_ctx_gib = max(0.0, (c - 32768) * kv_bytes_per_token(kv) / GIB) if c > 32768 else 0.0
+    p = max(1, int(parallel or 1))
+    extra_chats_gib = (p - 1) * (0.105 + max(0.078, (c * kv_bytes_per_token(kv) / GIB)))
+    return round(base + extra_ctx_gib + extra_chats_gib, 2)
+
+
+def suggest_smaller_context(build: str, vram_gib: float | None, ctx: int, *, kv: str = "int8") -> int | None:
+    """C2: offer a smaller context when fewer than 1,000 experts (~1.0 GiB of expert slots) would stay on the card."""
+    if not vram_gib or float(vram_gib) <= 0 or int(ctx or 0) <= 32768:
+        return None
+    v = float(vram_gib)
+    # Dense + work + draft take ~4.3 GiB on K/Unsloth builds; remaining room holds KV + experts.
+    kv_now = int(ctx) * kv_bytes_per_token(kv) / GIB
+    avail_for_experts = v - 4.3 - kv_now
+    if avail_for_experts >= 1.2:
+        return None
+    for cand in (65536, 32768, 8192):
+        if cand < int(ctx) and (v - 4.3 - (cand * kv_bytes_per_token(kv) / GIB)) >= 1.2:
+            return cand
+    return 32768 if int(ctx) > 32768 else None
+
+
+def pick_gguf_for_memory(
+    vram_gib: float | None,
+    ram_gib: float | None = None,
+    *,
+    unified: bool = False,
+    ctx: int = DEFAULT_CONTEXT,
+    parallel: int = 1,
+    backend: str = "cuda",
+    preference: str = "auto",
+) -> dict:
+    """C2: clean memory-fit picker following Section 3's card table (best build that fits whole, IQ3_XXS <= 16 GB).
+
+    `preference`: "auto" (best overall), "k" (ISTA K build), "unsloth" (Unsloth UD build).
+    Returns `{"build", "need_gib", "fits_whole", "smaller_ctx"}`.
+    """
+    pool = float((vram_gib if not unified else (vram_gib or ram_gib)) or 0.0)
+    pref = str(preference or "auto").strip().lower()
+    if pref == "k":
+        if pool >= 23.0:
+            pick = "GSQ-RCO-Q4_K_S"
+        elif pool >= 19.0:
+            pick = "GSQ-RCO-Q3_K_XL"
+        else:
+            pick = "GSQ-RCO-Q3_K"
+    elif pref == "unsloth":
+        if pool >= 42.0:
+            pick = "UD-Q6_K_XL"
+        elif pool >= 29.0:
+            pick = "UD-Q5_K_XL"
+        elif pool >= 22.5:
+            pick = "UD-IQ4_XS"
+        else:
+            pick = "UD-IQ3_XXS"
+    else:
+        if pool >= 42.0:
+            pick = "UD-Q6_K_XL"
+        elif pool >= 29.0:
+            pick = "UD-Q5_K_XL"
+        elif pool >= 22.5:
+            pick = "UD-IQ4_XS"
+        elif pool >= 19.0:
+            pick = "UD-IQ3_XXS"
+        else:
+            pick = "GSQ-RCO-IQ3_XXS"
+    need = gguf_need_gib(pick, ctx=ctx, parallel=parallel, card_vram_gb=None if unified else pool)
+    smaller = suggest_smaller_context(pick, None if unified else pool, ctx)
+    return {"build": pick, "need_gib": need, "fits_whole": pool >= need, "smaller_ctx": smaller}
+
+
 def recommend_build(
     vram_gib: float | None,
     ram_gib: float,
@@ -618,19 +753,19 @@ def recommend_build(
     backend: str | None = None,
     on_main: bool = False,
     spill_gguf: bool | None = None,
+    prefer_gguf: bool = False,
+    parallel: int = 1,
+    preference: str = "auto",
     env: dict | None = None,
     gpu_cap_gib: float | None = None,
     ple_on_ssd: bool = False,
 ) -> dict:
-    """Extended recommendation rule supporting the main-engine `.strata` route (`on_main=True`) and the §3.2
-    spill stopgap (`STRATA_QWEN4_SPILL_GGUF=1` / `spill_gguf=True`).
-
-    - When `on_main=False` and `spill_gguf` is off (the default): returns the exact result of `recommend(...)`.
-    - When `on_main=True`: spilled `.strata` experts live in the RAM page cache (`RAM >= spilled_expert_bytes + OS_RESERVE_GIB`)
-      and run on the CPU pool instead of PCIe thrashing; returns `{"build", "ple", "mode", "on_main": True, "spilled_gib"}`.
-    - When `on_main=False` and `spill_gguf` is on: if a discrete CUDA/HIP card in the 12-16 GB spill band would spill `.strata`
-      experts off VRAM, recommends `UD-Q4_K_XL` (when RAM >= 32 GiB) or `GSQ-RCO-IQ3_S` (tighter RAM/16 GB card); cards where
-      the `.strata` build fits completely keep `.strata`."""
+    """Extended recommendation rule supporting the main-engine `.strata` route (`on_main=True`),
+    C2's clean GGUF memory-fit picker (`prefer_gguf=True`), and the §3.2 spill stopgap (`STRATA_QWEN4_SPILL_GGUF=1`)."""
+    if prefer_gguf:
+        picked = pick_gguf_for_memory(vram_gib, ram_gib, unified=unified, ctx=int(ctx or DEFAULT_CONTEXT),
+                                      parallel=parallel, backend=str(backend or "cuda"), preference=preference)
+        return {**picked, "ple": "default"}
     rec = recommend(vram_gib, ram_gib, unified=unified, ctx=ctx, backend=backend, gpu_cap_gib=gpu_cap_gib, ple_on_ssd=ple_on_ssd)
     if on_main:
         b = rec["build"]
@@ -769,7 +904,8 @@ def build_of_model_name(model_name: str | None) -> str | None:
 ENGINE_PICK = (
     {"key": "gtx10", "label": "GTX 10 / P100 (Pascal)", "backend": "cuda", "arch": (60, 61, 62), "cuda": 12, "level": "experimental"},
     {"key": "v100", "label": "V100 (Volta)", "backend": "cuda", "arch": (70, 72), "cuda": 12, "level": "experimental"},
-    {"key": "rtx16_20", "label": "RTX 16 / 20 (Turing)", "backend": "cuda", "arch": (75,), "cuda": 13, "level": "compiled"},
+    #: tested (#11500): RTX 20 / Turing verified across multiple community runs (RTX 2080 Ti, RTX 2060, Tesla T4) on CUDA 13 with BF16 TC defaults.
+    {"key": "rtx16_20", "label": "RTX 16 / 20 (Turing)", "backend": "cuda", "arch": (75,), "cuda": 13, "level": "tested"},
     #: tested (QA0234, 0.2.34): RTX 3090 golden + speed on lin-3 (KQP-TAKE / KQP-DEF-GATE, kd_rtx30; phaseA-tests/notes-kqp-def-gate.md, phaseA-tests/kqp-take/DEFAULTS.md), FASTSET 3090 runs (phaseA-tests/fastset/DEFAULTS.md).
     {"key": "rtx30", "label": "RTX 30 / A-series (Ampere)", "backend": "cuda", "arch": (80, 86, 87), "cuda": 13, "level": "tested"},
     #: tested (QA0234, 0.2.34): FASTSET RTX 4090 Compact / GGUF golden (phaseA-tests/fastset/DEFAULTS.md); QA-LINUX-NV RTX 4090 pass: install, MTP / DFlash2, chat, picture, kill / restart (phaseA-tests/qa0234/linux-nv.md).
@@ -779,7 +915,10 @@ ENGINE_PICK = (
     #: setting and no old driver picks the CUDA 12 package for these (setup.cuda_choice says "update the NVIDIA driver").  Only an explicit `--cuda 12` still wins, with the speed warning.
     #: tested (QA0234, 0.2.34): QA-WIN-NV on an RTX 5070 (Windows, cuda13: Compact load, chat, picture, MTP; phaseA-tests/qa0234/win-nv.md), RC-Q36 golden on the 5070, QA-LINUX-NV on an RTX 5070 Ti (Linux; phaseA-tests/qa0234/linux-nv.md).
     {"key": "rtx50", "label": "RTX 50 / Blackwell", "backend": "cuda", "arch": (100, 103, 120), "cuda": 13, "cuda12_allowed": False, "level": "tested"},
-    {"key": "spark", "label": "DGX Spark (GB10)", "backend": "cuda", "arch": (121,), "cuda": 13, "cuda12_allowed": False, "level": "compiled", "unified": True},
+    #: tested (#11500): DGX Spark (GB10, sm_121) verified across community Qwen4 runs on aarch64 CUDA 13.
+    {"key": "spark", "label": "DGX Spark (GB10)", "backend": "cuda", "arch": (121,), "cuda": 13, "cuda12_allowed": False, "level": "tested", "unified": True},
+    #: tested (#4559): Balanced on a Jetson AGX Thor (chat, picture, MTP, four parallel chats, a 111K-token prompt) with a community sm_110 engine; the published aarch64 package now ships sm_110 + sm_121.
+    {"key": "thor", "label": "Jetson AGX Thor", "backend": "cuda", "arch": (110,), "cuda": 13, "cuda12_allowed": False, "level": "tested", "unified": True},
     #: tested (QA0234, 0.2.34): LITE-OUT: Qwen4 tiers on the main engine on an RX 6700 XT (boxia); QA-LINUX-AMD G2 / launch / chat / picture on the 6700 XT (phaseA-tests/lite-out/notes-lite-out.md, qa0234/linux-amd.md).
     {"key": "rdna2", "label": "Radeon RX 6000 (RDNA 2)", "backend": "hip", "gfx": ("gfx1030", "gfx1031", "gfx1032", "gfx1034"), "level": "tested"},
     #: tested (QA0234, 0.2.34): LITE-OUT: RX 7900 XT (boxia), quality checked against BF16 (phaseA-tests/lite-out/notes-lite-out.md); QA-LINUX-AMD flows A-E on the 7900 XT (qa0234/linux-amd.md).
@@ -822,7 +961,10 @@ def engine_pick(backend: str | None, arch=None) -> dict:
         for r in ENGINE_PICK:
             if r["backend"] == "cuda" and cc in r["arch"]:
                 return {**r, "supported": True, "words": _level_words(r, f"sm_{cc}")}
-    return {"key": "", "backend": "cuda", "level": "unsupported", "supported": False, "words": f"sm_{cc}: no engine build for a card older than Pascal" if cc is not None else "this card is not known to the engine table"}
+    words = "this card is not known to the engine table"
+    if cc is not None:
+        words = f"sm_{cc}: no engine build for a card older than Pascal" if cc < 60 else f"sm_{cc}: {words}"
+    return {"key": "", "backend": "cuda", "level": "unsupported", "supported": False, "words": words}
 
 
 #: AMD cards by the engine build that runs them: an engine package holds machine code for one family (RDNA 2 = the rx6000 / rdna2 packages, RDNA 3 and the Strix chips = rx7900 / halo / rdna3,
@@ -835,8 +977,20 @@ def hip_family(arch) -> str | None:
     return HIP_FAMILY_OF_KEY.get(engine_pick("hip", arch).get("key"))
 
 
-def split_across_families(cards: list[dict]) -> dict | None:
-    """For cards each given as {"index", "name", "arch"/"gfx", "vram_gb"}: None when one engine package can run all of them, else {"families": {index: family}, "best": the card with the most memory}."""
+def _norm_gfx(arch) -> str:
+    return str(arch or "").split(":")[0].strip().lower()
+
+
+def split_across_families(cards: list[dict], *, built_archs=None, windows: bool = False) -> dict | None:
+    """For cards each given as {"index", "name", "arch"/"gfx", "vram_gb"}: None when one engine package can run all of them, else {"families": {index: family}, "best": the card with the most memory}.
+    #8244: since v0.2.37 the Windows HIP package covers all 11 RDNA 2/3/3.5/4 archs, and multi-arch HIP packages cover every arch listed in `built_archs`."""
+    if windows:
+        return None
+    card_gfx = {int(c["index"]): _norm_gfx(c.get("arch") or c.get("gfx")) for c in cards if _norm_gfx(c.get("arch") or c.get("gfx"))}
+    if built_archs is not None:
+        covered = {_norm_gfx(a) for a in built_archs if _norm_gfx(a)}
+        if card_gfx and all(g in covered for g in card_gfx.values()):
+            return None
     fam = {}
     for c in cards:
         f = hip_family(c.get("arch") or c.get("gfx"))
@@ -848,9 +1002,9 @@ def split_across_families(cards: list[dict]) -> dict | None:
     return {"families": fam, "best": best}
 
 
-def split_refusal_words(cards: list[dict]) -> tuple[str, str] | None:
+def split_refusal_words(cards: list[dict], *, built_archs=None, windows: bool = False) -> tuple[str, str] | None:
     """(what, what to do) in plain words when `cards` cannot be split because they need different engine builds, else None."""
-    d = split_across_families(cards)
+    d = split_across_families(cards, built_archs=built_archs, windows=windows)
     if d is None:
         return None
     by_idx = {int(c["index"]): c for c in cards}
@@ -897,17 +1051,22 @@ MTP_AUTO_OFF_BUILDS: dict = {"Ultra": "its experts do not all fit this card, and
 #: (vram_need_gib(build, DEFAULT_CONTEXT, mtp=True) for a tier; the quant's vram_min_gib for a GSQ-RCO build); everything else (every UD build, Ultra, a card that does not hold it, a shared-memory iGPU, a card
 #: that cannot be read) is plain + lookup (`--spec 2`).  `--mtp on` / Drafting MTP / DFlash2 by name always start the drafter.
 SYCL_AUTO_PLAIN_WHY = "plain decoding with lookup is the faster start for this build on this Intel Arc card"
-SYCL_AUTO_MTP_TIERS = ("Compact", "Balanced")
+SYCL_AUTO_MTP_TIERS = ("Compact", "Balanced", "Ultra")
 
 
 def sycl_auto_mtp_need_gib(build) -> float | None:
-    """The video memory (GiB) an Intel Arc card must have for Auto to start the draft layer for this build, None when Auto never does (UD builds, Ultra, unknown names)."""
+    """The video memory (GiB) an Intel Arc card must have for Auto to start the MTP draft layer for this build (U1: all tiers and all GGUF builds that fit the card), None for unknown names."""
     if build in SYCL_AUTO_MTP_TIERS and build in BUILD_BYTES:
         return vram_need_gib(build, DEFAULT_CONTEXT, mtp=True, kv="int8")
     if str(build or "").startswith(("GSQ-RCO-", "UkisAI-GSQ-RCO-")):
         try:
             return gguf_vram_min_gib(build)
         except Exception:                                  # noqa: BLE001 - a name the table does not know is not a GSQ build
+            return None
+    if build in GGUF_QUANT_NAMES:
+        try:
+            return gguf_plan(None, None, ctx=DEFAULT_CONTEXT, mtp=True, kv="int8", build=build)[0]
+        except Exception:                                  # noqa: BLE001
             return None
     return None
 
@@ -1074,11 +1233,17 @@ def mtp_auto_note(vram_gib: float | None, card_name: str | None = None, build: s
 
 AUTO_HELP = f"Auto turns the draft layer on for graphics cards of {MTP_AUTO_MIN_VRAM_GIB:g} GB or more."
 
-#: the speculative depth K of the draft layer (`--spec K --spec-min-p 0.5`): 3 on EVERY card (Q4-SMALL, GGUF path, decode tok/s without MTP / Q8 sidecar K=3 / BF16 drafter K=3 / BF16 K=4: 5090 248/346/344/327,
-#: 5080 16G 134/185/182/186, 5070 Ti 16G 134/174/184/178, 3080 10G 100/116/127/118, 3060 12G 61/71/86/69, 5060 8G 62/69/76/73: K=4 is never clearly better and loses on the 5090, 3080, 3060 and 5060).  One
-#: default, no boundary; MTP_SPEC_BY_CARD overrides by card-name substring (lower case) once a card is measured to want another K.
+#: the speculative depth K of the draft layer (`--spec K --spec-min-p 0.5`): 3 by default, with data-backed per-card
+#: overrides in MTP_SPEC_BY_CARD (lower-case card-name substrings; v0.2.45 D2 recorded-replay sweep across RTX 5090,
+#: RTX PRO 6000 Blackwell, RTX 5080, RTX 5070 Ti, and RTX A4000 verified K=4 wins +2.3%..+9.8% geomean at 100% token parity).
 MTP_SPEC_DEFAULT = 3
-MTP_SPEC_BY_CARD: dict = {}
+MTP_SPEC_BY_CARD: dict = {
+    "rtx 5090": 4,
+    "rtx pro 6000": 4,
+    "rtx 5080": 4,
+    "rtx 5070 ti": 4,
+    "rtx a4000": 4,
+}
 MTP_SPEC_MIN_P = 0.5
 
 

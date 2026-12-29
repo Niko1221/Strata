@@ -55,14 +55,14 @@ int main() {
         const auto wm     = gfx11_discrete_wmma_env(g, false);
 #if !(defined(STRATA_Q4_OPT) && defined(STRATA_USE_HIP))
         CHECK(ex_lin.size() == 26);
-        CHECK(ex_win.size() == 28);
+        CHECK(ex_win.size() == 27);
         CHECK(has_kv(ex_lin, "STRATA_ATTN_LANECELL", "1"));
 #else
         CHECK(ex_lin.size() == 25);   // the HIP Qwen4 (q4_lite) build: no STRATA_ATTN_LANECELL
-        CHECK(ex_win.size() == 27);
+        CHECK(ex_win.size() == 26);
         CHECK(!has_kv(ex_lin, "STRATA_ATTN_LANECELL", "1"));
 #endif
-        CHECK(wm.size() == 13);
+        CHECK(wm.size() == 14);
         CHECK(has_kv(ex_lin, "STRATA_GDN_HEAD", "1"));
         CHECK(has_kv(ex_lin, "STRATA_GDN_PP", "2"));
         CHECK(has_kv(ex_lin, "STRATA_ATTN_V3", "1"));
@@ -74,9 +74,10 @@ int main() {
         CHECK(!has_kv(ex_lin, "STRATA_SH_STREAM", "1"));
         CHECK(!has_kv(ex_lin, "STRATA_VERIFY_ASYNC_LAUNCH", "1"));
         CHECK(has_kv(ex_win, "STRATA_VERIFY_ASYNC_LAUNCH", "1"));
-        CHECK(has_kv(ex_win, "GPU_ENABLE_PAL_SDMA", "1"));
+        CHECK(!has_kv(ex_win, "GPU_ENABLE_PAL_SDMA", "1"));
         CHECK(has_kv(wm, "STRATA_HIP_WMMA", "1"));
         CHECK(has_kv(wm, "STRATA_SELECT_WMMA", "1"));
+        CHECK(has_kv(wm, "STRATA_SELECT_ALT_MIN_TOKENS", "28672"));
         CHECK(has_kv(wm, "STRATA_PF_HCDOWN", "1"));
         CHECK(!has_kv(wm, "STRATA_GDN_CHUNKED", "1"));
         CHECK(has_kv(wm, "STRATA_PF_F16", "2"));

@@ -147,6 +147,55 @@ inline size_t pick_with_headroom(const std::vector<Placement>& c, double tol) {
     return pick;
 }
 
+// ---- G2 (#8107, #9166): choose the layer boundary by experts held, then >=512 MiB headroom on the fullest card,
+// then fastest bottleneck stage (layers x layer_ms).  The legacy predicted decode-window heuristic used constants
+// fitted to another model and could pick lopsided splits (3 + 37 on 2x RTX 3090 or 3 layers on an RTX 5060 Ti
+// beside an RTX 3090).  Pure function: no GPU.
+
+constexpr int64_t kSplitHeadroomBytes = int64_t(512) << 20;
+
+struct ExpertsHeldCandidate {
+    std::vector<int64_t> cuts;
+    int64_t held = 0;           ///< total profiled experts held across all stages
+    int64_t min_spare = 0;      ///< smallest spare room (bytes) on the fullest stage after its session and experts
+    double stage_max_ms = 0.0;  ///< slowest stage's layers * layer_ms (pipeline bottleneck)
+    double window_ms = 0.0;     ///< predicted decode window time (ms), final tie-breaker
+};
+
+/// Ranks startable layer-split candidates by:
+///   1. maximum total experts held (`held`),
+///   2. leaving at least `min_free_bytes` (default 512 MiB) free on the fullest card (if none at max `held` reaches
+///      that floor, maximizes `min_spare`),
+///   3. smallest slowest stage (`stage_max_ms`),
+///   4. lowest `window_ms`.
+/// Returns 0 when `c` is empty.
+inline size_t pick_by_experts_held(const std::vector<ExpertsHeldCandidate>& c,
+                                   int64_t min_free_bytes = kSplitHeadroomBytes) {
+    if (c.empty()) return 0;
+    int64_t max_held = c[0].held;
+    for (size_t i = 1; i < c.size(); ++i)
+        if (c[i].held > max_held) max_held = c[i].held;
+    bool any_headroom = false;
+    for (const auto& x : c)
+        if (x.held == max_held && x.min_spare >= min_free_bytes) { any_headroom = true; break; }
+    size_t best = SIZE_MAX;
+    constexpr double kEps = 1e-6;
+    for (size_t i = 0; i < c.size(); ++i) {
+        if (c[i].held != max_held) continue;
+        if (any_headroom && c[i].min_spare < min_free_bytes) continue;
+        if (best == SIZE_MAX) { best = i; continue; }
+        if (!any_headroom && c[i].min_spare != c[best].min_spare) {
+            if (c[i].min_spare > c[best].min_spare) best = i;
+            continue;
+        }
+        if (c[i].stage_max_ms < c[best].stage_max_ms - kEps) { best = i; continue; }
+        if (c[i].stage_max_ms <= c[best].stage_max_ms + kEps && c[i].window_ms < c[best].window_ms - kEps) {
+            best = i;
+        }
+    }
+    return best == SIZE_MAX ? 0 : best;
+}
+
 // ---- #2007: the miss cost of a stage on a narrower link.  0.1.41 scaled each stage's miss term by 20 GB/s / its probed
 // link (clamped to 1..64), for 2x 4090 D with CUDA1 on a physical x1 link (1.6 GB/s: x12, auto K 22 -> 38, prompt
 // ~350 -> ~1400 tok/s).  The same scale moved 2x Tesla T10 from K=23 to K=14: prompt -23%, decode -15% (xiake-1).

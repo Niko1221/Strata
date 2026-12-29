@@ -40,7 +40,7 @@ test('a second resume has nothing to lift', async () => {
 
 test('the host route resumes only when no "Update Strata" job is running; the page offers it as a button and as /resume-agents', () => {
   const index = src('../server/index.mjs');
-  const route = index.slice(index.indexOf("path === '/api/chat/resume-after-update'"));
+  const route = index.slice(index.indexOf("is('POST', '/api/chat/resume-after-update')"));
   assert.match(route.slice(0, 600), /j\.kind === 'update-strata' && j\.state === 'running'\)\) return error\(res, 409/);
   assert.match(route.slice(0, 700), /agent\.resumeAfterUpdate\(\)/);
   const chat = src('../src/screens/Chat.tsx'), pauseLib = src('../src/lib/agent-pause.ts'), card = src('../src/components/SidebarUpdateCard.tsx');

@@ -224,3 +224,23 @@ test('inkling_budget_cap (#7133: false keeps a client\'s full thinking budget) i
   const bad = checkRunConfig(JSON.stringify({ exe: 'x', args: [], inkling_budget_cap: 'no' }));
   assert.ok(bad.issues.some(i => i.key === 'inkling_budget_cap'), 'a string is reported');
 });
+
+test('A24.25 / #11044 / --kv-resident: reasoning_loop_recovery accepts stop/recover/off/bool, engine_quit_wait_s and kv_resident/kv_grow are valid', () => {
+  for (const val of [false, true, 'off', 'stop', 'recover']) {
+    const r = checkRunConfig(JSON.stringify({ exe: 'x', args: [], reasoning_loop_recovery: val }));
+    assert.equal(r.ok, true, `reasoning_loop_recovery=${JSON.stringify(val)}: ${JSON.stringify(r.issues)}`);
+    assert.equal(r.issues.length, 0);
+  }
+  const badLoop = checkRunConfig(JSON.stringify({ exe: 'x', args: [], reasoning_loop_recovery: 'restart' }));
+  assert.equal(badLoop.ok, false);
+  assert.equal(badLoop.issues[0].key, 'reasoning_loop_recovery');
+
+  assert.ok(KNOWN_KEYS.has('engine_quit_wait_s'));
+  assert.equal(checkRunConfig(JSON.stringify({ exe: 'x', args: [], engine_quit_wait_s: 60 })).ok, true);
+  assert.equal(checkRunConfig(JSON.stringify({ exe: 'x', args: [], engine_quit_wait_s: 0 })).ok, false);
+
+  assert.ok(KNOWN_KEYS.has('kv_resident'));
+  assert.ok(KNOWN_KEYS.has('kv_grow'));
+  assert.equal(checkRunConfig(JSON.stringify({ exe: 'x', args: [], kv_resident: 32768, kv_grow: true })).ok, true);
+  assert.equal(checkRunConfig(JSON.stringify({ exe: 'x', args: [], kv_resident: -1 })).ok, false);
+});
