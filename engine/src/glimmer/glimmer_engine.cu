@@ -1768,15 +1768,10 @@ struct GlimmerEngine::Impl {
         return k;
     }
 
-    void park_live_solo_slot() {
+    void park_live_solo_slot(const ParkedSlotEntry* restoring = nullptr) {
         if (!slot_cache.enabled() || paged_batch_active || kv_corrupted) return;
         const int kv_len = std::min(kv_valid_end, static_cast<int>(cached_prompt.size()));
         if (kv_len <= 0) return;
-
-        for (int d = 0; d < model.num_gpus; ++d) {
-            GLIMMER_CUDA_CHECK(cudaSetDevice(d));
-            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[d].stream));
-        }
 
         const auto& cfg = model.cfg;
         const int n_kv_l = local_n_kv();
@@ -1787,33 +1782,14 @@ struct GlimmerEngine::Impl {
         const size_t s_rb = kv_row_bytes_for_mode(swa_kv_mode, n_kv_l, cfg.head_dim);
         const int n_swa = cfg.n_layers - n_global_layers;
 
-        ParkedSlotEntry e{};
-        e.tokens.assign(cached_prompt.begin(), cached_prompt.begin() + kv_len);
-        e.key = make_slot_cache_key();
-        e.kv_len = kv_len;
-        e.swa_oldest = swa_old;
-        e.swa_rows = swa_rows;
-        e.global_row_bytes = g_rb;
-        e.swa_row_bytes = s_rb;
-
         const size_t g_layer_bytes = static_cast<size_t>(kv_len) * g_rb;
         const size_t s_layer_bytes = static_cast<size_t>(swa_rows) * s_rb;
         const size_t g_total = static_cast<size_t>(n_global_layers) * g_layer_bytes;
         const size_t s_total = static_cast<size_t>(n_swa) * s_layer_bytes;
-        const size_t need_bytes = (g_total + s_total) * (tp_active ? 4u : 2u);
-        if (need_bytes == 0 || need_bytes > slot_cache.budget_bytes()) return;
 
         auto snapshot_rank = [&](int rank,
                                  std::vector<uint8_t>& gk, std::vector<uint8_t>& gv,
-                                 std::vector<uint8_t>& sk, std::vector<uint8_t>& sv) -> bool {
-            try {
-                gk.resize(g_total);
-                gv.resize(g_total);
-                sk.resize(s_total);
-                sv.resize(s_total);
-            } catch (...) {
-                return false;
-            }
+                                 std::vector<uint8_t>& sk, std::vector<uint8_t>& sv) {
             int gi = 0, si = 0;
             for (int l = 0; l < cfg.n_layers; ++l) {
                 const int d = tp_active ? rank : model.layers[l].device;
@@ -1879,15 +1855,23 @@ struct GlimmerEngine::Impl {
                     ++si;
                 }
             }
-            return true;
         };
 
-        if (!snapshot_rank(0, e.global_k, e.global_v, e.swa_k, e.swa_v)) return;
-        if (tp_active) {
-            if (!snapshot_rank(1, e.tp1_global_k, e.tp1_global_v, e.tp1_swa_k, e.tp1_swa_v)) return;
-        }
-        GLIMMER_CUDA_CHECK(cudaSetDevice(0));
-        if (slot_cache.park(std::move(e))) {
+        auto snapshot = [&](ParkedSlotEntry& e) {
+            e.swa_oldest = swa_old;
+            e.swa_rows = swa_rows;
+            e.global_row_bytes = g_rb;
+            e.swa_row_bytes = s_rb;
+            for (int d = 0; d < model.num_gpus; ++d) {
+                GLIMMER_CUDA_CHECK(cudaSetDevice(d));
+                GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[d].stream));
+            }
+            snapshot_rank(0, e.global_k, e.global_v, e.swa_k, e.swa_v);
+            if (tp_active) snapshot_rank(1, e.tp1_global_k, e.tp1_global_v, e.tp1_swa_k, e.tp1_swa_v);
+            GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+        };
+        const std::span<const int32_t> ids(cached_prompt.data(), static_cast<size_t>(kv_len));
+        if (slot_cache.park(make_slot_cache_key(), ids, g_total, s_total, restoring, snapshot)) {
             std::fprintf(stderr, "[glimmer] slot_cache parked %d tokens (%.1f MiB used / %.1f MiB budget, entries=%zu)\n",
                          kv_len,
                          static_cast<double>(slot_cache.used_bytes()) / (1024.0 * 1024.0),
@@ -9705,11 +9689,10 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
             const auto* parked = impl_->slot_cache.find_best_match(
                 prompt_ids, impl_->make_slot_cache_key(), impl_->target_sw_win, &parked_matched);
             if (parked != nullptr && parked_matched > cached) {
-                const ParkedSlotEntry restore_copy = *parked;
                 if (!impl_->kv_corrupted && !impl_->cached_prompt.empty() && impl_->kv_valid_end > 0) {
-                    impl_->park_live_solo_slot();
+                    impl_->park_live_solo_slot(parked);
                 }
-                if (impl_->restore_parked_solo_slot(restore_copy, parked_matched)) {
+                if (impl_->restore_parked_solo_slot(*parked, parked_matched)) {
                     cached = parked_matched;
                 }
             } else if (cached == 0 && !impl_->kv_corrupted && !impl_->cached_prompt.empty() && impl_->kv_valid_end > 0) {
