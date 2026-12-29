@@ -454,6 +454,7 @@ export function buildProfile({ guardLocal = false, goalEngine, efficiencyHook, w
     ...(tools.runAsAdminEnabled ? [serverRow('strata-admin', [ADMIN_TOOL_SCRIPT], { toolCallTimeoutMs: 135_000, ...adminEnv })] : [])];
   const mcp = mcpRows({ ...modelServers, ...(tools.servers ?? {}) }, mcpEnv, mcpSkipped, ownRows.map(r => r.id));
   Object.assign(env, mcpEnv);
+  if (process.platform === 'win32' && tools.agentShell && tools.agentShell !== 'auto') env.STRATA_AGENT_SHELL = tools.agentShell;
   // A keyed search service only with its key, never a half-set-up one.
   const searchOn = !tools.off.has('search');
   const keyed = ['exa', 'perplexity', 'deepseek'].includes(tools.search.provider) && tools.search.key ? tools.search.provider : null;
@@ -521,7 +522,7 @@ export function buildProfile({ guardLocal = false, goalEngine, efficiencyHook, w
   const gateEntry = entries.find(e => e.insert?.some(x => x.id === 'strata-gate')) ?? null;
   const ofModels = new Set(['modelPolicies', 'limits', 'maxBytes', 'maxConcurrentAgents']);
   const presetText = JSON.stringify(entries.find(e => e.id === 'preset-standard'), (key, value) => (ofModels.has(key) ? undefined : value));
-  const toolsSignature = digest(JSON.stringify([workspaceHook, efficiencyHook, mcp, ownRows, webRows, presetText, thresholdRatio(), headroomFraction(), gateEntry, tools.paidHelpers === true, env.STRATA_SEARCH_KEY ?? '', mcpEnv, ...(contextOptimizer?.enabled ? [contextOptimizer] : [])]));
+  const toolsSignature = digest(JSON.stringify([workspaceHook, efficiencyHook, mcp, ownRows, webRows, presetText, thresholdRatio(), headroomFraction(), gateEntry, tools.paidHelpers === true, tools.agentShell ?? 'auto', env.STRATA_SEARCH_KEY ?? '', mcpEnv, ...(contextOptimizer?.enabled ? [contextOptimizer] : [])]));
   return { patch, env, routes, defaultRoute, signature, toolsSignature, shapeTargets, shapeTargetMeta, mcpSkipped, toolLimits: Object.fromEntries([...mcp, ...ownRows].filter(r => r.config.toolCallTimeoutMs).map(r => [`mcp__${r.config.serverName}__`, r.config.toolCallTimeoutMs])) };
 }
 

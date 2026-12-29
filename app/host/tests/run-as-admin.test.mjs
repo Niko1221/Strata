@@ -34,6 +34,24 @@ test('the setting is off by default, offered on Windows only, and reaches the ag
   assert.equal(make('win32', { runAsAdmin: 'yes' }).profileView().runAsAdminEnabled, false, 'only a real true turns it on');
 });
 
+test('Windows agentShell preference defaults to auto, validates choices, and propagates STRATA_AGENT_SHELL in profile (#12270)', () => {
+  const make = (platform, state = {}) => { let saved = state; return createAgentTools({ read: () => saved, write: v => { saved = v; }, dataDir: mkdtempSync(join(tmpdir(), 'strata-shell-set-')), platform }); };
+  const win = make('win32');
+  assert.deepEqual(win.view().agentShell, { value: 'auto', available: true });
+  assert.equal(win.profileView().agentShell, 'auto');
+  assert.deepEqual(win.update({ agentShell: { value: 'git-bash' } }).agentShell, { value: 'git-bash', available: true });
+  assert.equal(win.profileView().agentShell, 'git-bash');
+  assert.deepEqual(win.update({ agentShell: 'cmd' }).agentShell, { value: 'cmd', available: true });
+  assert.throws(() => win.update({ agentShell: 'pwsh-evil' }), /Choose Automatic/);
+  assert.deepEqual(make('linux', { agentShell: 'cmd' }).view().agentShell, { value: 'cmd', available: false });
+  assert.equal(make('linux', { agentShell: 'cmd' }).profileView().agentShell, 'auto');
+  const pAuto = buildProfile({ local: [], connections: [], tools: { ...base, agentShell: 'auto' } });
+  const pCmd = buildProfile({ local: [], connections: [], tools: { ...base, agentShell: 'cmd' } });
+  assert.equal('STRATA_AGENT_SHELL' in pAuto.env, false);
+  if (process.platform === 'win32') assert.equal(pCmd.env.STRATA_AGENT_SHELL, 'cmd');
+  assert.notEqual(pAuto.toolsSignature, pCmd.toolsSignature);
+});
+
 test('the profile adds the tool server only when the setting is on', () => {
   assert.equal(adminRow(buildProfile({ local: [], connections: [], tools: { ...base, runAsAdminEnabled: false } })), false);
   assert.equal(adminRow(buildProfile({ local: [], connections: [] })), false, 'no settings: no tool');
