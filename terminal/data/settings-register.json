@@ -102089,6 +102089,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_VHEAD_Q6_WIDE",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/vhead_bitplane.cu",
+     "line": 1217,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "d10a664340",
+   "first_date": "2026-12-28",
+   "since": null,
+   "last_commit": "d10a664340",
+   "last_date": "2026-12-28",
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Set to exactly 1 before startup to widen the CUDA Q6_K bit-plane refinement grid on one-row passes. The default is 32 blocks.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_VNNI_TIER",
    "backends": [
     "cpu"
