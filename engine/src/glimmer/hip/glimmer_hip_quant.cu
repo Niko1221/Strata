@@ -1,7 +1,6 @@
 // engine/src/glimmer/hip/glimmer_hip_quant.cu - Cleanroom AMD HIP Wave32 DP4A/v_perm_b32/DPP
 // K-quant/I-quant/NVFP4/Q2_0 direct Q8_1 GEMV, fused heterogeneous SwiGLU FFN, QKVg, and tiled dequant
 // across RDNA2 (gfx103x), RDNA3/3.5 (gfx11xx), and RDNA4 (gfx12xx) with 0 register spills.
-#define STRATA_GLIMMER_HIP_NEED_BLAS 1
 #include "glimmer_hip_compat.hpp"
 #include "glimmer_hip_quant.cuh"
 #include "../nc_iq_tables.hpp"

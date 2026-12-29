@@ -2,7 +2,6 @@
 // engine/src/glimmer/hip/glimmer_hip_quant.cuh
 // Cleanroom AMD HIP declarations for quantized GEMV, fused FFN SwiGLU, QKVg, and tiled dequant (all 25 types).
 
-#define STRATA_GLIMMER_HIP_NEED_BLAS 1
 #include "glimmer_hip_compat.hpp"
 #include <cstddef>
 #include <cstdint>
