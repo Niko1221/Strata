@@ -149,6 +149,26 @@ class Sources(unittest.TestCase):
         self.assertEqual(r.returncode, 1, r.stdout)
         self.assertIn("strata-llama", r.stdout)
 
+    def test_prefilter_matches_full_regex_across_all_marker_forms(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("_test_check_no_ggml", TOOL)
+        M = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(M)
+        samples = [
+            b"// clean code with adapted and copied words only\nint x = 1;\n",
+            b"// ggml_type_name on line 1\n// ADAPTED from VECDOTQ kernel on line 2\n",
+            b"// reverse order: LLAMA.CPP table verbatim\r\n",
+            b"// Copyright (c) 2023 GEORGI GERGANOV\n",
+            b"// Copyright (c) 2023 The GGML Authors\n",
+            b"\xff// invalid utf-8 prefix\n// ported from ggml-quants.c\n",
+            b"ggml_type_name\nported\xffggml",
+            b"// adapted across newline\n// ggml mention on next line\n",
+            b"// ggml_type_name and llama.cpp mentioned without copy verb\n",
+        ]
+        for raw in samples:
+            expected = bool(M.MARKER.search(raw.decode("utf-8", "replace")))
+            self.assertEqual(M._has_marker(raw), expected, repr(raw))
+
     def test_write_allowlist_then_check(self):
         self.put("engine/src/a.cu", "// adapted from llama.cpp\n")
         self.put("tools/b.py", "# The ggml authors\n")
