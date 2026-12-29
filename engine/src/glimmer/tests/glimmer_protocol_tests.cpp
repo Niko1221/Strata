@@ -297,6 +297,14 @@ void test_host_slot_cache() {
         CHECK(sc3.find_best_match(probe_ok, k_hm, 2048, &matched) == nullptr,
               "key mismatch rejects incompatible KV layout");
     }
+    // 3. When the live conversation has to be parked before a request overwrites it.
+    CHECK(!HostSlotCache::leaves_conversation(0, 0), "nothing live, nothing to park");
+    CHECK(HostSlotCache::leaves_conversation(500, 0), "an unrelated request parks the live chat");
+    CHECK(!HostSlotCache::leaves_conversation(90000, 90000), "the next turn continues the live chat");
+    CHECK(!HostSlotCache::leaves_conversation(90000, 89000), "a next turn that differs near the end continues it");
+    CHECK(HostSlotCache::leaves_conversation(90000, 12000), "a new chat behind the same system prompt parks it");
+    CHECK(HostSlotCache::leaves_conversation(17000, 12000), "also when the shared system prompt is most of it");
+    CHECK(HostSlotCache::leaves_conversation(400, 30), "a shared template header is not the same chat");
     std::printf("[PASS] test_host_slot_cache\n");
 }
 

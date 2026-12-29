@@ -203,6 +203,14 @@ public:
         return &entries_.front();
     }
 
+    // True when a request that reuses only `reused` tokens of a live conversation of `live_len` tokens gives up enough of it
+    // that it has to be parked first. The next turn of a conversation gives up nothing, or the few tokens a client wrote
+    // differently. Another chat behind the same system prompt reuses that prompt and gives up all the rest.
+    static bool leaves_conversation(int live_len, int reused) noexcept {
+        constexpr int kMaxRereadTokens = 4096;
+        return live_len - reused > std::min(reused, kMaxRereadTokens);
+    }
+
 private:
     static bool is_same_or_prefix(const ParkedSlotEntry& older, const ParkedSlotEntry& newer) noexcept {
         if (!(older.key == newer.key)) return false;
