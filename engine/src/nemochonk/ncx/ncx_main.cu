@@ -1193,8 +1193,16 @@ struct Engine {
         if (!elastic_kv) return;
         // the attention / indexer kernels read whole split-KV tiles past the last valid position (masked): map a margin of rows (4096-row rounding + 8192), never past the reserved range
         const int upto_m = std::min(max_ctx, ((upto + 4095) / 4096) * 4096 + 8192);
+        bool need_flush = false;
         for (size_t i = 0; i < ekv.size(); ++i) {
-            if (!ekv[i].ensure(std::min((size_t)upto_m * ekv_bpt[i], ekv[i].reserved_bytes()))) { std::fprintf(stderr, "elastic KV: cannot map memory for %d tokens\n", upto_m); std::exit(2); }
+            if (!ekv[i].ensure(std::min((size_t)upto_m * ekv_bpt[i], ekv[i].reserved_bytes()), &need_flush)) { std::fprintf(stderr, "elastic KV: cannot map memory for %d tokens\n", upto_m); std::exit(2); }
+        }
+        if (need_flush) {
+            if (!ncx::ElasticBuf::flush_tlb()) {
+                std::fprintf(stderr, "elastic KV: cannot flush GPU TLB after remap for %d tokens\n", upto_m);
+                std::exit(2);
+            }
+            for (auto& b : ekv) b.mark_flushed();
         }
         size_t tot = 0;
         for (auto& b : ekv) tot += b.mapped_bytes();
