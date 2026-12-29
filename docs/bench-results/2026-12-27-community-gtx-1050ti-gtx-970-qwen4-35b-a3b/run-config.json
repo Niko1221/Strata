@@ -40,7 +40,8 @@
   "STRATA_GR_DP4A_SM61": "1"
  },
  "log": "engine-logs/serve-pr11408-4201.log.gz",
- "host": "127.0.0.1",
+ "host": "0.0.0.0",
+  "api_key": "none",
  "port": 8001,
  "gpu": [
   0,
