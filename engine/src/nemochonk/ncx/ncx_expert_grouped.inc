@@ -337,6 +337,13 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, co
     uint8_t* aq8 = reinterpret_cast<uint8_t*>(sc.aq);
     uint8_t* as8 = reinterpret_cast<uint8_t*>(sc.as);
     if (i8_path) {  // sp-pp: INT8 mma path; work items of 8 * nt pairs (nt n-tiles share one weight decode)
+        // the weight-once kernels are the default where they were measured (sm_86); NCX_I8_NT=0 selects them on any sm_80+ card, 1|2|4|8 the chain below
+        const char* nt_s = std::getenv("NCX_I8_NT");
+        if (g_grouped_i8 == 1 && (nt_s ? std::atoi(nt_s) == 0 : dev_sm == 86)) {
+            k_group_pairs_t<64><<<1, 1024, 0, st>>>(tab, d_ids, d_pairs, np, gs.order, gs.wl, gs.wl + gs.cap2, gs.wl + 2 * gs.cap2, gs.ng);
+            launch_i8_once<8, 256, 512>(tab, np, K10, clamp_scale, e8p, sc, gs.order, wl_e, wl_s, wl_c, gs.ng, st);
+            return true;
+        }
         static const int nt_env = std::getenv("NCX_I8_NT") ? std::atoi(std::getenv("NCX_I8_NT")) : 0;
         int nt = nt_env > 0 ? nt_env : (g_cur_T < 768 ? 2 : 4);  // 4 n-tiles (32 pairs per item): kbench 5090 T=1024 1212 us vs 1684 (2) vs 1752 (8)
         if (g_grouped_i8 >= 2 && nt > 4) nt = 4;  // two planes of 64 pairs would not fit in shared memory
