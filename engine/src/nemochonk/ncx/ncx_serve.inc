@@ -110,6 +110,15 @@ static void ncx_ckpt_restore(Engine& e, const NcxCkpt& c) {
         e.mtp.mpos = (int)c.toks.size() - 1;
         e.mtp.mpos_lo = std::min(e.mtp.mpos, std::max(e.mtp.mpos_lo, e.mtp.ring_max_written - e.mtp.W_mtp));
     }
+    if (e.kv_stream_on) {
+        // Rewinding pos to an earlier checkpoint invalidates any hot-cached KV entries from positions >= new pos.
+        for (auto& l : e.L) {
+            if (l.mixer == 2 && l.dsa.kv_stream.hot_cache_engaged) {
+                l.dsa.kv_stream.reset_hot_cache(e.st);
+                l.dsa.kv_stream.hot_cache_engaged = true;
+            }
+        }
+    }
     CK(cudaStreamSynchronize(e.st));
     e.pos = (int)c.toks.size();
 }
@@ -196,19 +205,42 @@ static void ncx_park_save(Engine& e, NcxParkedConv& p, const std::vector<int>& l
     }
     size_t n_dsa = 0;
     for (const auto& l : e.L) if (l.mixer == 2) ++n_dsa;
-    const size_t kv_rb = nc_kv_row_bytes(ATT_HD, e.kv_type);
+    const bool use_planar = e.sm120_kv_planar;
+    const size_t kv_rb = use_planar ? (size_t)ATT_HD : nc_kv_row_bytes(ATT_HD, e.kv_type);
+    const size_t sc_rb = use_planar ? ((e.kv_type == NcKvType::FP8) ? sizeof(float) : (size_t)(ATT_HD / 32) * 2u) : 0u;
     const size_t kc_b = (size_t)len * kv_rb;
     const size_t vc_b = kc_b;
+    const size_t ks_b = (size_t)len * sc_rb;
+    const size_t vs_b = ks_b;
     const size_t ikc_b = (size_t)len * IDX_HD * 2;
-    const size_t lb = kc_b + vc_b + ikc_b;
+    const size_t ikc16_b = e.sm120_idx_on ? ikc_b : 0u;
+    const size_t lb = kc_b + vc_b + ikc_b + ks_b + vs_b + ikc16_b;
     p.dsa_kv.resize(n_dsa * lb);
+    if (e.kv_stream_on) CK(cudaStreamSynchronize(e.st));
     size_t off = 0;
     for (const auto& l : e.L) {
         if (l.mixer != 2) continue;
         uint8_t* b = p.dsa_kv.data() + off;
-        CK(cudaMemcpyAsync(b, l.dsa.kc, kc_b, cudaMemcpyDeviceToHost, e.st));
-        CK(cudaMemcpyAsync(b + kc_b, l.dsa.vc, vc_b, cudaMemcpyDeviceToHost, e.st));
-        CK(cudaMemcpyAsync(b + kc_b + vc_b, l.dsa.ikc, ikc_b, cudaMemcpyDeviceToHost, e.st));
+        if (e.kv_stream_on && l.dsa.kv_stream.h_kc) {
+            // Authoritative streamed KV already lives in contiguous host VA [0, len) across lazy chunks;
+            // plain std::memcpy avoids cudaMemcpyDeviceToHost invalid-argument across separate cudaHostRegister regions.
+            std::memcpy(b, l.dsa.kv_stream.h_kc, kc_b);
+            std::memcpy(b + kc_b, l.dsa.kv_stream.h_vc, vc_b);
+            std::memcpy(b + kc_b + vc_b, l.dsa.kv_stream.h_ikc, ikc_b);
+        } else {
+            CK(cudaMemcpyAsync(b, l.dsa.kc, kc_b, cudaMemcpyDeviceToHost, e.st));
+            CK(cudaMemcpyAsync(b + kc_b, l.dsa.vc, vc_b, cudaMemcpyDeviceToHost, e.st));
+            CK(cudaMemcpyAsync(b + kc_b + vc_b, l.dsa.ikc, ikc_b, cudaMemcpyDeviceToHost, e.st));
+        }
+        size_t xoff = kc_b + vc_b + ikc_b;
+        if (use_planar && l.dsa.ks && l.dsa.vs) {
+            CK(cudaMemcpyAsync(b + xoff, l.dsa.ks, ks_b, cudaMemcpyDeviceToHost, e.st));
+            CK(cudaMemcpyAsync(b + xoff + ks_b, l.dsa.vs, vs_b, cudaMemcpyDeviceToHost, e.st));
+            xoff += ks_b + vs_b;
+        }
+        if (ikc16_b > 0 && l.dsa.ikc_f16) {
+            CK(cudaMemcpyAsync(b + xoff, l.dsa.ikc_f16, ikc16_b, cudaMemcpyDeviceToHost, e.st));
+        }
         off += lb;
     }
     const bool mtp_valid = e.mtp.loaded && e.mtp.mpos == len - 1 && len > 1 && e.mtp.kc_i8 != nullptr;
@@ -247,23 +279,62 @@ static bool ncx_park_restore(Engine& e, const NcxParkedConv& p, const NcxCkpt& c
             return false;
         }
     }
+    if (e.kv_stream_on && !e.ensure_kv_host_for(pc, /*fatal=*/false)) {
+        std::fprintf(stderr, "[ncx] streamed KV: host pin failed restoring %d tokens\n", pc);
+        return false;
+    }
     e.kv_ensure(pc);
-    const size_t kv_rb = nc_kv_row_bytes(ATT_HD, e.kv_type);
+    const bool use_planar = e.sm120_kv_planar;
+    const size_t kv_rb = use_planar ? (size_t)ATT_HD : nc_kv_row_bytes(ATT_HD, e.kv_type);
+    const size_t sc_rb = use_planar ? ((e.kv_type == NcKvType::FP8) ? sizeof(float) : (size_t)(ATT_HD / 32) * 2u) : 0u;
     const size_t saved_kc_b = (size_t)p.saved_len * kv_rb;
     const size_t saved_vc_b = saved_kc_b;
+    const size_t saved_ks_b = (size_t)p.saved_len * sc_rb;
+    const size_t saved_vs_b = saved_ks_b;
     const size_t saved_ikc_b = (size_t)p.saved_len * IDX_HD * 2;
-    const size_t saved_lb = saved_kc_b + saved_vc_b + saved_ikc_b;
+    const size_t saved_ikc16_b = e.sm120_idx_on ? saved_ikc_b : 0u;
+    const size_t saved_lb = saved_kc_b + saved_vc_b + saved_ikc_b + saved_ks_b + saved_vs_b + saved_ikc16_b;
     const size_t copy_kc_b = (size_t)pc * kv_rb;
     const size_t copy_vc_b = copy_kc_b;
+    const size_t copy_ks_b = (size_t)pc * sc_rb;
+    const size_t copy_vs_b = copy_ks_b;
     const size_t copy_ikc_b = (size_t)pc * IDX_HD * 2;
+    const size_t copy_ikc16_b = e.sm120_idx_on ? copy_ikc_b : 0u;
     size_t h2d_bytes = 0;
     size_t off = 0;
     for (auto& l : e.L) {
         if (l.mixer != 2) continue;
         const uint8_t* b = p.dsa_kv.data() + off;
-        CK(cudaMemcpyAsync(l.dsa.kc, b, copy_kc_b, cudaMemcpyHostToDevice, e.st));
-        CK(cudaMemcpyAsync(l.dsa.vc, b + saved_kc_b, copy_vc_b, cudaMemcpyHostToDevice, e.st));
-        CK(cudaMemcpyAsync(l.dsa.ikc, b + saved_kc_b + saved_vc_b, copy_ikc_b, cudaMemcpyHostToDevice, e.st));
+        if (e.kv_stream_on && l.dsa.kv_stream.h_kc) {
+            std::memcpy(l.dsa.kv_stream.h_kc, b, copy_kc_b);
+            std::memcpy(l.dsa.kv_stream.h_vc, b + saved_kc_b, copy_vc_b);
+            std::memcpy(l.dsa.kv_stream.h_ikc, b + saved_kc_b + saved_vc_b, copy_ikc_b);
+        } else {
+            CK(cudaMemcpyAsync(l.dsa.kc, b, copy_kc_b, cudaMemcpyHostToDevice, e.st));
+            CK(cudaMemcpyAsync(l.dsa.vc, b + saved_kc_b, copy_vc_b, cudaMemcpyHostToDevice, e.st));
+            CK(cudaMemcpyAsync(l.dsa.ikc, b + saved_kc_b + saved_vc_b, copy_ikc_b, cudaMemcpyHostToDevice, e.st));
+        }
+        size_t xoff = saved_kc_b + saved_vc_b + saved_ikc_b;
+        if (use_planar && l.dsa.ks && l.dsa.vs) {
+            CK(cudaMemcpyAsync(l.dsa.ks, b + xoff, copy_ks_b, cudaMemcpyHostToDevice, e.st));
+            CK(cudaMemcpyAsync(l.dsa.vs, b + xoff + saved_ks_b, copy_vs_b, cudaMemcpyHostToDevice, e.st));
+            h2d_bytes += copy_ks_b + copy_vs_b;
+            xoff += saved_ks_b + saved_vs_b;
+        }
+        if (copy_ikc16_b > 0 && l.dsa.ikc_f16) {
+            CK(cudaMemcpyAsync(l.dsa.ikc_f16, b + xoff, copy_ikc16_b, cudaMemcpyHostToDevice, e.st));
+            h2d_bytes += copy_ikc16_b;
+        }
+        if (e.kv_stream_on && l.dsa.kv_stream.d_res_kc) {
+            const int rpc = std::min(pc, l.dsa.kv_stream.res_cells);
+            const size_t rkc_b = (size_t)rpc * kv_rb;
+            const size_t rikc_b = (size_t)rpc * IDX_HD * 2;
+            CK(cudaMemcpyAsync(l.dsa.kv_stream.d_res_kc, b, rkc_b, cudaMemcpyHostToDevice, e.st));
+            CK(cudaMemcpyAsync(l.dsa.kv_stream.d_res_vc, b + saved_kc_b, rkc_b, cudaMemcpyHostToDevice, e.st));
+            CK(cudaMemcpyAsync(l.dsa.kv_stream.d_res_ikc, b + saved_kc_b + saved_vc_b, rikc_b, cudaMemcpyHostToDevice, e.st));
+            l.dsa.kv_stream.prefix_written = rpc;
+            h2d_bytes += 2 * rkc_b + rikc_b;
+        }
         h2d_bytes += copy_kc_b + copy_vc_b + copy_ikc_b;
         off += saved_lb;
     }
@@ -520,6 +591,18 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
     std::vector<std::unique_ptr<NcxParkedConv>> parked;
     size_t parked_bytes = 0;
     uint64_t park_clock = 0, park_evictions = 0;
+    // Bounded host-RAM LRU cache of encoded image embeddings keyed by (file_hash, file_bytes) so retries / multi-turn
+    // re-sends after a client timeout or context compaction do not re-encode on CPU from scratch (#11394).
+    struct NcxImgEmbEntry {
+        uint64_t hash = 0, bytes = 0, used = 0;
+        int n_tokens = 0;
+        std::vector<uint16_t> emb;
+    };
+    std::vector<NcxImgEmbEntry> img_emb_cache;
+    size_t img_emb_cache_bytes = 0;
+    uint64_t img_emb_clock = 0;
+    constexpr size_t IMG_EMB_CACHE_MAX_BYTES = 128ull << 20;
+    constexpr size_t IMG_EMB_CACHE_MAX_ITEMS = 16;
     e.reset();
     std::vector<float> row(VOCAB);
     auto prune = [&]() {
@@ -763,22 +846,51 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             std::vector<uint16_t> all;
             size_t total_new = 0;
             bool bad = false;
+            bool cancelled_img = false;
             for (size_t k = img_skip; k < image_paths.size(); ++k) {
+                if (stop_req()) { cancelled_img = true; break; }
+                // Check in-engine encoded embedding cache first (#11394)
+                bool cache_hit = false;
+                if (req_img_h[k] != 0 && req_img_b[k] != 0) {
+                    for (auto& ce : img_emb_cache) {
+                        if (ce.hash == req_img_h[k] && ce.bytes == req_img_b[k]) {
+                            ce.used = ++img_emb_clock;
+                            total_new += (size_t)ce.n_tokens;
+                            all.insert(all.end(), ce.emb.begin(), ce.emb.end());
+                            new_live_imgs.push_back(NcxImgSig{req_img_h[k], req_img_b[k], ce.n_tokens});
+                            cache_hit = true;
+                            break;
+                        }
+                    }
+                }
+                if (cache_hit) continue;
                 std::vector<float> chw;
                 int ih = 0, iw = 0, gh = 0, gw = 0;
                 std::string verr;
                 std::vector<uint16_t> emb;
                 try {
-                    if (!ncx_load_image_rgb(image_paths[k], 0, 0, chw, &ih, &iw) || !vis->encode(chw.data(), ih, iw, emb, gh, gw, verr)) {
+                    if (!ncx_load_image_rgb(image_paths[k], 0, 0, chw, &ih, &iw)) {
+                        std::printf("ERR image_failed cannot_load_image\n");
+                        bad = true;
+                        break;
+                    }
+                    if (!vis->encode(chw.data(), ih, iw, emb, gh, gw, verr, stop_req)) {
+                        (void)cudaGetLastError();  // Issue #11586: clear sticky CUDA/HIP error
+                        if (verr == "cancelled" || stop_req()) {
+                            cancelled_img = true;
+                            break;
+                        }
                         std::printf("ERR image_failed %s\n", verr.c_str());
                         bad = true;
                         break;
                     }
                 } catch (const std::bad_alloc&) {
+                    (void)cudaGetLastError();
                     std::printf("ERR image_failed out_of_memory\n");
                     bad = true;
                     break;
                 } catch (const std::exception& ex) {
+                    (void)cudaGetLastError();
                     std::printf("ERR image_failed %s\n", ex.what());
                     bad = true;
                     break;
@@ -787,8 +899,27 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                 total_new += (size_t)nt;
                 all.insert(all.end(), emb.begin(), emb.end());
                 new_live_imgs.push_back(NcxImgSig{req_img_h[k], req_img_b[k], nt});
+                // Insert into LRU image embedding cache if valid file signature and within budget
+                const size_t eb = emb.size() * sizeof(uint16_t);
+                if (req_img_h[k] != 0 && req_img_b[k] != 0 && eb <= IMG_EMB_CACHE_MAX_BYTES) {
+                    while (img_emb_cache.size() >= IMG_EMB_CACHE_MAX_ITEMS || img_emb_cache_bytes + eb > IMG_EMB_CACHE_MAX_BYTES) {
+                        size_t vic = 0;
+                        for (size_t ci = 1; ci < img_emb_cache.size(); ++ci)
+                            if (img_emb_cache[ci].used < img_emb_cache[vic].used) vic = ci;
+                        img_emb_cache_bytes -= img_emb_cache[vic].emb.size() * sizeof(uint16_t);
+                        img_emb_cache.erase(img_emb_cache.begin() + (long)vic);
+                    }
+                    img_emb_cache.push_back(NcxImgEmbEntry{req_img_h[k], req_img_b[k], ++img_emb_clock, nt, std::move(emb)});
+                    img_emb_cache_bytes += eb;
+                }
             }
-            if (bad) { std::fflush(stdout); continue; }
+            if (cancelled_img) {
+                (void)cudaGetLastError();
+                std::printf("DONE 0 0 0 0 0 0 stopped\n");
+                std::fflush(stdout);
+                continue;
+            }
+            if (bad) { (void)cudaGetLastError(); std::fflush(stdout); continue; }
             size_t n10_tail = 0;
             for (size_t i = chosen_pc; i < ids.size(); ++i) n10_tail += (ids[i] == 10);
             if (n10_tail != total_new) {
@@ -867,8 +998,8 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         if (mtp_live) e.mtp_begin_request(ids.data(), (int)ids.size());
         // ---- prefill ----
         const int n = (int)ids.size();
-        // P08: check elastic KV capacity upfront and return ERR context_memory instead of exiting the engine process.
-        if (e.kv_elastic && !e.ensure_kv_for(n)) {
+        // P08: check elastic/streamed KV capacity upfront and return ERR context_memory instead of exiting the engine process.
+        if ((e.kv_elastic && !e.ensure_kv_for(n)) || (e.kv_stream_on && !e.ensure_kv_host_for(n, /*fatal=*/false))) {
             e.reset();
             e.mtp.reset_ring(0);
             live.clear();

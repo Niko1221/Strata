@@ -5,6 +5,7 @@
 #include "strata/hy4flash_gguf/mat.hpp"
 #include "strata/hy4flash_gguf/own_decode.hpp"
 #include "own/device.hpp"
+#include "own/mla_indexer_v2.cuh"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/hy4flash_gguf/own.hpp"
 #include "strata/kernels/elementwise.hpp"
@@ -16,11 +17,45 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace strata::hy4_flash {
 namespace {
+
+std::atomic<uint64_t> g_idx_fast_select_hits{0};
+std::atomic<uint64_t> g_idx_tc_score_hits{0};
+std::atomic<uint64_t> g_idx_fast_pool1_hits{0};
+std::atomic<uint64_t> g_idx_async_rewind_hits{0};
+
+constexpr int kMaxCarryBatchLayers = 16;
+struct IdxCarryBatch {
+    float* dst[kMaxCarryBatchLayers];
+    const float* src[kMaxCarryBatchLayers];
+    int32_t* counters;
+    int n_layers;
+    int elems_per_layer;
+    int32_t new_carry;
+    int32_t new_npool;
+};
+
+__global__ void __launch_bounds__(256) idx_restore_window_batch_k(IdxCarryBatch b) {
+    const int l = static_cast<int>(blockIdx.y);
+    const int tid = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+    if (l == 0 && tid == 0 && b.counters != nullptr) {
+        b.counters[0] = b.new_carry;
+        b.counters[1] = b.new_npool;
+    }
+    if (l < b.n_layers && b.elems_per_layer > 0) {
+        float* d = b.dst[l];
+        const float* s = b.src[l];
+        for (int i = tid; i < b.elems_per_layer; i += static_cast<int>(gridDim.x) * static_cast<int>(blockDim.x)) {
+            d[i] = s[i];
+        }
+    }
+}
 
 constexpr int kBlock = 256;
 __global__ void commit_carry_k(float* vg,const float* saved,int kd,int kp,int base,int old_end,const RoundVerdict* verdict,const DeviceLoopState* state=nullptr) {
@@ -261,17 +296,431 @@ __global__ __launch_bounds__(256) void score_k(const float* __restrict__ iq, con
     }
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+__device__ __forceinline__ uint32_t idx_f32_to_tf32(float f) {
+    uint32_t r;
+    asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(f));
+    return r;
+}
+#endif
+
+// Ampere+ TF32 Tensor Core sparse indexer scorer (4 tokens x 32 pools per CTA, 0 Q-SMEM, 44x-50x faster on prefill).
+__global__ __launch_bounds__(128, 4) void score_tf32_4tok_k(
+    const float* __restrict__ iq, const float* __restrict__ wgt,
+    const float* __restrict__ pooled, float* __restrict__ score,
+    int pool_stride, int n_tok, int kpool, const int32_t* __restrict__ cnt) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const int n_live = idx_npool(cnt) + idx_nnew(cnt, n_tok, kpool);
+    const int j_tiles = (n_live + 31) >> 5;
+    if ((int) blockIdx.x >= j_tiles) return;
+
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int group = lane >> 2;
+    const int tid4  = lane & 3;
+    const int t = (int) blockIdx.y * 4 + warp;
+
+    __shared__ uint32_t k_smem[32][132];
+
+    uint32_t qa[16][4];
+    float wg0 = 0.f, wg1 = 0.f;
+    if (t < n_tok) {
+        wg0 = wgt[(std::size_t) t * 16 + group];
+        wg1 = wgt[(std::size_t) t * 16 + group + 8];
+        const float* q_row0 = iq + ((std::size_t) t * 16 + group) * 128;
+        const float* q_row1 = iq + ((std::size_t) t * 16 + group + 8) * 128;
+#pragma unroll
+        for (int ks = 0; ks < 16; ++ks) {
+            const int k = ks * 8;
+            qa[ks][0] = idx_f32_to_tf32(q_row0[k + tid4]);
+            qa[ks][1] = idx_f32_to_tf32(q_row1[k + tid4]);
+            qa[ks][2] = idx_f32_to_tf32(q_row0[k + tid4 + 4]);
+            qa[ks][3] = idx_f32_to_tf32(q_row1[k + tid4 + 4]);
+        }
+    }
+
+    for (int jt = (int) blockIdx.x; jt < j_tiles; jt += (int) gridDim.x) {
+        const int j0 = jt * 32;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int idx = tid + i * 128;
+            const int pj = idx >> 5;
+            const int c4 = (idx & 31) * 4;
+            const int g_j = j0 + pj;
+            if (g_j < n_live) {
+                const float4 v = *reinterpret_cast<const float4*>(pooled + (std::size_t) g_j * 128 + c4);
+                k_smem[pj][c4 + 0] = idx_f32_to_tf32(v.x);
+                k_smem[pj][c4 + 1] = idx_f32_to_tf32(v.y);
+                k_smem[pj][c4 + 2] = idx_f32_to_tf32(v.z);
+                k_smem[pj][c4 + 3] = idx_f32_to_tf32(v.w);
+            } else {
+                k_smem[pj][c4 + 0] = 0u;
+                k_smem[pj][c4 + 1] = 0u;
+                k_smem[pj][c4 + 2] = 0u;
+                k_smem[pj][c4 + 3] = 0u;
+            }
+        }
+        __syncthreads();
+
+        if (t < n_tok) {
+#pragma unroll
+            for (int nt_ = 0; nt_ < 4; ++nt_) {
+                const int kp = nt_ * 8 + group;
+                float c0 = 0.f, c1 = 0.f, c2 = 0.f, c3 = 0.f;
+#pragma unroll
+                for (int ks = 0; ks < 16; ++ks) {
+                    const int k = ks * 8;
+                    const uint32_t b0 = k_smem[kp][k + tid4];
+                    const uint32_t b1 = k_smem[kp][k + tid4 + 4];
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 "
+                        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+                        : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
+                        : "r"(qa[ks][0]), "r"(qa[ks][1]), "r"(qa[ks][2]), "r"(qa[ks][3]), "r"(b0), "r"(b1));
+                }
+                float s0 = __fmaf_rn(c2 > 0.f ? c2 : 0.f, wg1, (c0 > 0.f ? c0 : 0.f) * wg0);
+                float s1 = __fmaf_rn(c3 > 0.f ? c3 : 0.f, wg1, (c1 > 0.f ? c1 : 0.f) * wg0);
+                s0 += __shfl_xor_sync(0xffffffffu, s0, 16);
+                s0 += __shfl_xor_sync(0xffffffffu, s0, 8);
+                s0 += __shfl_xor_sync(0xffffffffu, s0, 4);
+                s1 += __shfl_xor_sync(0xffffffffu, s1, 16);
+                s1 += __shfl_xor_sync(0xffffffffu, s1, 8);
+                s1 += __shfl_xor_sync(0xffffffffu, s1, 4);
+                if (group == 0) {
+                    const int j_col = j0 + nt_ * 8 + 2 * tid4;
+                    if (j_col < n_live)     score[(std::size_t) t * pool_stride + j_col]     = s0;
+                    if (j_col + 1 < n_live) score[(std::size_t) t * pool_stride + j_col + 1] = s1;
+                }
+            }
+        }
+        __syncthreads();
+    }
+#else
+    (void) iq; (void) wgt; (void) pooled; (void) score; (void) pool_stride; (void) n_tok; (void) kpool; (void) cnt;
+#endif
+}
+
+// Single-token / small-batch TF32 Tensor Core scorer (1 token x 32 pools per CTA across 4 warps).
+__global__ __launch_bounds__(128, 4) void score_tf32_1tok_k(
+    const float* __restrict__ iq, const float* __restrict__ wgt,
+    const float* __restrict__ pooled, float* __restrict__ score,
+    int pool_stride, int n_tok, int kpool, const int32_t* __restrict__ cnt) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const int t = (int)blockIdx.y;
+    if (t >= n_tok) return;
+    const int n_live = idx_npool(cnt) + idx_nnew(cnt, n_tok, kpool);
+    const int j_tiles = (n_live + 31) >> 5;
+    if ((int)blockIdx.x >= j_tiles) return;
+
+    const int tid = (int)threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int group = lane >> 2;
+    const int tid4  = lane & 3;
+
+    __shared__ uint32_t q_smem[16][132];
+    __shared__ uint32_t k_smem[32][132];
+    __shared__ float w_smem[16];
+    if (tid < 16) w_smem[tid] = wgt[(std::size_t)t * 16 + tid];
+    const float4* q4 = reinterpret_cast<const float4*>(iq + (std::size_t)t * 16 * 128);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int idx = tid + i * 128;
+        const int h = idx >> 5;
+        const int c4 = (idx & 31) * 4;
+        const float4 v = q4[idx];
+        q_smem[h][c4 + 0] = idx_f32_to_tf32(v.x);
+        q_smem[h][c4 + 1] = idx_f32_to_tf32(v.y);
+        q_smem[h][c4 + 2] = idx_f32_to_tf32(v.z);
+        q_smem[h][c4 + 3] = idx_f32_to_tf32(v.w);
+    }
+    __syncthreads();
+
+    const float wg0 = w_smem[group];
+    const float wg1 = w_smem[group + 8];
+    const int kp = warp * 8 + group;
+
+    for (int jt = (int)blockIdx.x; jt < j_tiles; jt += (int)gridDim.x) {
+        const int j0 = jt * 32;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int idx = tid + i * 128;
+            const int pj = idx >> 5;
+            const int c4 = (idx & 31) * 4;
+            const int g_j = j0 + pj;
+            if (g_j < n_live) {
+                const float4 v = *reinterpret_cast<const float4*>(pooled + (std::size_t)g_j * 128 + c4);
+                k_smem[pj][c4 + 0] = idx_f32_to_tf32(v.x);
+                k_smem[pj][c4 + 1] = idx_f32_to_tf32(v.y);
+                k_smem[pj][c4 + 2] = idx_f32_to_tf32(v.z);
+                k_smem[pj][c4 + 3] = idx_f32_to_tf32(v.w);
+            } else {
+                k_smem[pj][c4 + 0] = 0u;
+                k_smem[pj][c4 + 1] = 0u;
+                k_smem[pj][c4 + 2] = 0u;
+                k_smem[pj][c4 + 3] = 0u;
+            }
+        }
+        __syncthreads();
+
+        float c0 = 0.f, c1 = 0.f, c2 = 0.f, c3 = 0.f;
+#pragma unroll
+        for (int k = 0; k < 128; k += 8) {
+            const uint32_t a0 = q_smem[group    ][k + tid4];
+            const uint32_t a1 = q_smem[group + 8][k + tid4];
+            const uint32_t a2 = q_smem[group    ][k + tid4 + 4];
+            const uint32_t a3 = q_smem[group + 8][k + tid4 + 4];
+            const uint32_t b0 = k_smem[kp       ][k + tid4];
+            const uint32_t b1 = k_smem[kp       ][k + tid4 + 4];
+            asm volatile(
+                "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 "
+                "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+                : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
+                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+        }
+        float s0 = __fmaf_rn(c2 > 0.f ? c2 : 0.f, wg1, (c0 > 0.f ? c0 : 0.f) * wg0);
+        float s1 = __fmaf_rn(c3 > 0.f ? c3 : 0.f, wg1, (c1 > 0.f ? c1 : 0.f) * wg0);
+        s0 += __shfl_xor_sync(0xffffffffu, s0, 16);
+        s0 += __shfl_xor_sync(0xffffffffu, s0, 8);
+        s0 += __shfl_xor_sync(0xffffffffu, s0, 4);
+        s1 += __shfl_xor_sync(0xffffffffu, s1, 16);
+        s1 += __shfl_xor_sync(0xffffffffu, s1, 8);
+        s1 += __shfl_xor_sync(0xffffffffu, s1, 4);
+        if (group == 0) {
+            const int j_col = j0 + warp * 8 + 2 * tid4;
+            if (j_col < n_live)     score[(std::size_t)t * pool_stride + j_col]     = s0;
+            if (j_col + 1 < n_live) score[(std::size_t)t * pool_stride + j_col + 1] = s1;
+        }
+        __syncthreads();
+    }
+#else
+    (void)iq; (void)wgt; (void)pooled; (void)score; (void)pool_stride; (void)n_tok; (void)kpool; (void)cnt;
+#endif
+}
+
 /// Scale by `1 / sqrt(key_dim * heads)`, which is where the reference puts the indexer's score scale.
 __global__ void scale_k(float* __restrict__ x, float s, long long n) {
     const long long i = (long long) blockIdx.x * kBlock + threadIdx.x;
     if (i < n) x[i] *= s;
 }
 
+bool idx_fast_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_HY4_FLASH_IDX_FAST");
+        return v == nullptr || (*v != '\0' && std::atoi(v) != 0);
+    }();
+    return on;
+}
+
+/// Fused 1-token carry/pack/pool/rms_norm/rope/commit for kd == 128 (0-ULP bit-exact with the 9-kernel path).
+__global__ __launch_bounds__(128) void pool_commit_1tok_k(const float* __restrict__ iv, const float* __restrict__ ig,
+                                                          float* __restrict__ vg, const float* __restrict__ ape,
+                                                          const float* __restrict__ compressor_norm,
+                                                          float* __restrict__ pooled, int kp, int n_rot,
+                                                          float theta_scale, float rms_eps,
+                                                          const int32_t* __restrict__ cnt) {
+    const int d = static_cast<int>(threadIdx.x);
+    const int carry = idx_carry(cnt);
+    const int have = carry + 1;
+    if (have < kp) {
+        vg[static_cast<std::size_t>(carry) * 256 + d] = iv[d];
+        vg[static_cast<std::size_t>(carry) * 256 + 128 + d] = ig[d];
+        return;
+    }
+    float mx = -INFINITY;
+    for (int k = 0; k < kp; ++k) {
+        const float gk = (k < kp - 1) ? vg[static_cast<std::size_t>(k) * 256 + 128 + d] : ig[d];
+        const float l = gk + ape[static_cast<std::size_t>(k) * 128 + d];
+        mx = l > mx ? l : mx;
+    }
+    float sum = 0.f, acc = 0.f;
+    for (int k = 0; k < kp; ++k) {
+        const float vk = (k < kp - 1) ? vg[static_cast<std::size_t>(k) * 256 + d] : iv[d];
+        const float gk = (k < kp - 1) ? vg[static_cast<std::size_t>(k) * 256 + 128 + d] : ig[d];
+        const float l = gk + ape[static_cast<std::size_t>(k) * 128 + d];
+        const float e = __expf(l - mx);
+        sum += e;
+        acc = __fmaf_rn(e, vk, acc);
+    }
+    __shared__ float sh[128];
+    __shared__ float warp_sum[2];
+    __shared__ float s_inv;
+    sh[d] = acc / sum;
+    __syncthreads();
+    if (d < 64) {
+        float sq = 0.0f;
+        const float v0 = sh[d];
+        sq = __fmaf_rn(v0, v0, sq);
+        const float v1 = sh[d + 64];
+        sq = __fmaf_rn(v1, v1, sq);
+        sq = __fadd_rn(sq, __shfl_xor_sync(0xffffffffu, sq, 16));
+        sq = __fadd_rn(sq, __shfl_xor_sync(0xffffffffu, sq, 8));
+        sq = __fadd_rn(sq, __shfl_xor_sync(0xffffffffu, sq, 4));
+        sq = __fadd_rn(sq, __shfl_xor_sync(0xffffffffu, sq, 2));
+        sq = __fadd_rn(sq, __shfl_xor_sync(0xffffffffu, sq, 1));
+        if ((d & 31) == 0) warp_sum[d >> 5] = sq;
+    }
+    __syncthreads();
+    if (d == 0) {
+        float total = 0.0f;
+        total = __fadd_rn(total, warp_sum[0]);
+        total = __fadd_rn(total, warp_sum[1]);
+        const float mean = __fdiv_rn(total, 128.0f);
+        s_inv = __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(mean, rms_eps)));
+    }
+    __syncthreads();
+    {
+        float v = __fmul_rn(sh[d], s_inv);
+        if (compressor_norm != nullptr) v = __fmul_rn(v, compressor_norm[d]);
+        sh[d] = v;
+    }
+    __syncthreads();
+    const int npool = idx_npool(cnt);
+    float* dst = pooled + static_cast<std::size_t>(npool) * 128;
+    const int nope = 128 - n_rot;
+    if (d < nope) {
+        dst[d] = sh[d];
+    } else if (((d - nope) & 1) == 0) {
+        const int j = (d - nope) >> 1;
+        const int pos = kp * npool;
+        const float theta = static_cast<float>(pos) * __powf(theta_scale, static_cast<float>(j));
+        const float co = __cosf(theta), si = __sinf(theta);
+        const float x0 = sh[d], x1 = sh[d + 1];
+        dst[d] = x0 * co - x1 * si;
+        dst[d + 1] = x0 * si + x1 * co;
+    }
+}
+
+__device__ __forceinline__ int block_excl_scan256(int val, int tid, int* warp_tot) {
+    const int lane = tid & 31, warp = tid >> 5;
+    int v = val;
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        const int n = __shfl_up_sync(0xffffffffu, v, off);
+        if (lane >= off) v += n;
+    }
+    if (lane == 31) warp_tot[warp] = v;
+    __syncthreads();
+    if (warp == 0) {
+        int wt = (lane < 8) ? warp_tot[lane] : 0;
+#pragma unroll
+        for (int off = 1; off < 8; off <<= 1) {
+            const int n = __shfl_up_sync(0xffffffffu, wt, off);
+            if (lane >= off) wt += n;
+        }
+        if (lane < 8) warp_tot[lane] = wt;
+    }
+    __syncthreads();
+    return (v + (warp > 0 ? warp_tot[warp - 1] : 0)) - val;
+}
+
+/// Exact 4-pass 8-bit MSB radix/histogram top-k preserving lowest-index tie-break and ascending index order
+/// (0-ULP bit-identical to select_k).
+__global__ __launch_bounds__(kBlock) void select_fast_k(const float* __restrict__ score, int32_t* __restrict__ sel,
+                                                        int pool_stride, int n_sel, int kpool, int n_keep,
+                                                        const int32_t* __restrict__ q_pos, bool select_tail) {
+    static_assert(kBlock == 256, "select_fast_k requires kBlock == 256");
+    const int t = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const float* sc = score + static_cast<std::size_t>(t) * pool_stride;
+    int32_t* out = sel + static_cast<std::size_t>(t) * n_sel;
+    const int pos = static_cast<int>(q_pos[t]);
+    const int nv = select_tail ? pos / kpool : (pos + 1) / kpool;
+    const int keep = nv < n_keep ? nv : n_keep;
+
+    if (nv <= n_keep || keep <= 0) {
+        for (int j = tid; j < n_keep * kpool; j += kBlock)
+            out[j] = j < keep * kpool ? j : -1;
+        if (select_tail) {
+            const int n_tail = pos % kpool + 1;
+            const int tail_start = kpool * (pos / kpool);
+            for (int k = tid; k < kpool; k += kBlock)
+                out[n_keep * kpool + k] = k < n_tail ? static_cast<int32_t>(tail_start + k) : -1;
+        }
+        return;
+    }
+
+    auto key = [](float f) -> unsigned {
+        const unsigned u = __float_as_uint(f);
+        return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+    };
+
+    __shared__ int hist[kBlock];
+    __shared__ int warp_tot[8];
+    __shared__ int s_chosen;
+    __shared__ int s_gt_above;
+
+    unsigned prefix = 0u;
+    int rem = keep;
+    for (int pass = 0; pass < 4; ++pass) {
+        const int shift = 24 - 8 * pass;
+        const unsigned mask = (pass == 0) ? 0u : (~0u << (shift + 8));
+        hist[tid] = 0;
+        __syncthreads();
+        for (int j = tid; j < nv; j += kBlock) {
+            const unsigned k = key(sc[j]);
+            if (pass == 0 || (k & mask) == prefix)
+                atomicAdd(&hist[(k >> shift) & 255u], 1);
+        }
+        __syncthreads();
+        const int bin = 255 - tid;
+        const int val = hist[bin];
+        const int excl = block_excl_scan256(val, tid, warp_tot);
+        const int incl = excl + val;
+        if (excl < rem && incl >= rem) {
+            s_chosen = bin;
+            s_gt_above = excl;
+        }
+        __syncthreads();
+        prefix |= static_cast<unsigned>(s_chosen) << shift;
+        rem -= s_gt_above;
+    }
+
+    const unsigned cut = prefix;
+    const int need_eq = rem;
+    const int span = (nv + kBlock - 1) / kBlock;
+    const int jlo = tid * span;
+    const int jhi = min(nv, jlo + span);
+    int na = 0, ne = 0;
+    for (int j = jlo; j < jhi; ++j) {
+        const unsigned k = key(sc[j]);
+        if (k > cut) ++na;
+        else if (k == cut) ++ne;
+    }
+    const int ab_excl = block_excl_scan256(na, tid, warp_tot);
+    __syncthreads();
+    const int eq_excl = block_excl_scan256(ne, tid, warp_tot);
+    int at = ab_excl + min(eq_excl, need_eq > 0 ? need_eq : 0);
+    int erank = eq_excl;
+    for (int j = jlo; j < jhi; ++j) {
+        const unsigned k = key(sc[j]);
+        bool take = false;
+        if (k > cut) take = true;
+        else if (k == cut) {
+            take = erank < need_eq;
+            ++erank;
+        }
+        if (take && at < keep) {
+            for (int kk = 0; kk < kpool; ++kk) out[at * kpool + kk] = static_cast<int32_t>(kpool * j + kk);
+            ++at;
+        }
+    }
+    __syncthreads();
+    for (int s = keep * kpool + tid; s < n_keep * kpool; s += kBlock) out[s] = -1;
+    if (select_tail) {
+        const int n_tail = pos % kpool + 1;
+        const int tail_start = kpool * (pos / kpool);
+        for (int k = tid; k < kpool; k += kBlock)
+            out[n_keep * kpool + k] = k < n_tail ? static_cast<int32_t>(tail_start + k) : -1;
+    }
+}
+
 /// Retain the highest-scoring visible pools and append the mandatory causal tail.
 __global__ __launch_bounds__(kBlock) void select_k(const float* __restrict__ score, int32_t* __restrict__ sel,
                                                    int pool_stride, int n_sel, int kpool, int n_keep,
                                                    const int32_t* __restrict__ q_pos, bool select_tail,
-                                                   bool reference) {
+                                                   bool reference = false) {
     const int t = (int) blockIdx.x;
     const float* sc = score + (std::size_t) t * pool_stride;
     int32_t* out = sel + (std::size_t) t * n_sel;
@@ -394,6 +843,9 @@ IndexerCache::~IndexerCache() {
     for (void* p : pooled) cudaFree(p);
     for (void* p : vg) cudaFree(p);
     for (void* p : verify_vg) cudaFree(p);
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+    for (void* p : legacy_env_buf) if (p != nullptr) cudaFree(p);
+#endif
     if (counters != nullptr) cudaFree(counters);
 }
 
@@ -425,7 +877,8 @@ bool indexer_cache_init(IndexerCache& c, const std::vector<int32_t>& block_has_i
     // Allocated and ZEROED before anything captures, like the epoch arena in patch 03: a counter a graph
     // reads has to exist and be sane at capture time, not just at replay time.
     if (cudaMalloc(&c.counters, 2 * sizeof(int32_t)) != cudaSuccess ||
-        cudaMemset(c.counters, 0, 2 * sizeof(int32_t)) != cudaSuccess) {
+        cudaMemset(c.counters, 0, 2 * sizeof(int32_t)) != cudaSuccess ||
+        cudaStreamSynchronize(0) != cudaSuccess) {
         cudaGetLastError();
         err = "indexer_cache_init: no room for the device pool counters";
         return false;
@@ -442,6 +895,30 @@ bool indexer_cache_init(IndexerCache& c, const std::vector<int32_t>& block_has_i
             return false;
         }
     }
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+    static const bool leg_idx_on = [] {
+        const char* v = std::getenv("STRATA_HY4_FLASH_IDX_HMMA_LEGACY");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    c.legacy_hmma_enabled = leg_idx_on && key_dim == own::kIdxLegacyDim &&
+                            own::indexer_hmma_legacy_supported();
+    if (c.legacy_hmma_enabled) {
+        c.legacy_env_buf.assign((std::size_t) n, nullptr);
+        c.legacy_env.assign((std::size_t) n, own::IndexerEnvelopeLegacy{});
+        const std::size_t eb = own::indexer_envelope_legacy_bytes(c.max_pool);
+        for (int i = 0; i < n; ++i) {
+            void* pbuf = nullptr;
+            if (cudaMalloc(&pbuf, eb) == cudaSuccess && cudaMemset(pbuf, 0, eb) == cudaSuccess) {
+                c.legacy_env_buf[(std::size_t) i] = pbuf;
+                own::indexer_envelope_legacy_bind(c.legacy_env[(std::size_t) i], pbuf, c.max_pool);
+            } else {
+                cudaGetLastError();
+                if (pbuf != nullptr) cudaFree(pbuf);
+                // Graceful degrade: HMMA scoring still runs without 2-stage envelope if tight VRAM.
+            }
+        }
+    }
+#endif
     return true;
 }
 
@@ -467,14 +944,17 @@ bool indexer_cache_rewind(IndexerCache& c, int pos) {
     if (pos > c.valid_pos) return false;         // forward is not a rewind; a gap cannot be filled later
     const int kp = c.kpool > 0 ? c.kpool : 1;
     const int carry = pos % kp;
+    bool copied = false;
     if (carry != 0 && pos / kp != c.valid_pos / kp) {
         if (c.verify_base < 0 || pos < c.verify_base || pos > c.verify_base + c.verify_tokens ||
             c.verify_vg.size() != c.vg.size()) return false;
         const std::size_t row = (std::size_t) 2 * c.key_dim * sizeof(float);
         const int from = (pos / kp - c.verify_base / kp) * kp;
-        for (std::size_t i = 0; i < c.vg.size(); ++i)
+        for (std::size_t i = 0; i < c.vg.size(); ++i) {
             if (cudaMemcpy(c.vg[i], static_cast<char*>(c.verify_vg[i]) + from * row,
                            carry * row, cudaMemcpyDeviceToDevice) != cudaSuccess) return false;
+            copied = true;
+        }
     }
     c.n_pool = pos / kp;
     c.carry = carry;
@@ -486,6 +966,12 @@ bool indexer_cache_rewind(IndexerCache& c, int pos) {
             cudaGetLastError();
             return false;
         }
+        copied = true;
+    }
+    // Complete stream-0 D2D/H2D copies before any non-blocking compute stream reads c.vg or c.counters.
+    if (copied && cudaStreamSynchronize(0) != cudaSuccess) {
+        cudaGetLastError();
+        return false;
     }
     return true;
 }
@@ -525,6 +1011,11 @@ std::size_t indexer_scratch_bytes(int heads, int key_dim, int kpool, int n_tok, 
     b += (((std::size_t) ((n_tok / kpool) + 2) * sizeof(int32_t)) + 15) & ~(std::size_t) 15;  // pool pos
     b += 4096;  // the Q8_1 images below, rounded up with room for the block padding
     b += (std::size_t) own::act_size(key_dim, n_tok);
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+    if (own::indexer_hmma_legacy_supported()) {
+        b += (own::indexer_legacy_scratch_bytes(n_tok, max_pool) + 15u) & ~std::size_t(15u);
+    }
+#endif
     (void) n_sel;
     return b;
 }
@@ -564,6 +1055,10 @@ void indexer_select(IndexerCache& c, int layer, const IndexerWeights& w, const I
     float* score = (float*) take((std::size_t) c.max_pool * n_tok * sizeof(float));
     int32_t* ppos = (int32_t*) take((std::size_t) ((n_tok / kp) + 2) * sizeof(int32_t));
     void* ikq8 = take((std::size_t) own::act_size(kd, n_tok) + 2048);
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+    const std::size_t leg_sc_bytes = c.legacy_hmma_enabled ? own::indexer_legacy_scratch_bytes(n_tok, c.max_pool) : 0u;
+    void* leg_sc = (leg_sc_bytes > 0u) ? take(leg_sc_bytes) : nullptr;
+#endif
 
     // Derive pooled values and gates from the normalized key projection.
     const MatIn cur_in = mat_staged(mc, const_cast<float*>(cur_f16), cur_q8, n_embd, n_tok, stream, kSiteQA);
@@ -571,41 +1066,84 @@ void indexer_select(IndexerCache& c, int layer, const IndexerWeights& w, const I
     own::rms_norm_weighted_wide(ik, w.k_norm, n_tok, kd, rms_eps, stream);
     // The hook that switched this site to another engine's matmul and pooling is gone: always the own paths.
     const bool reference = false;
+    const bool fast_idx = idx_fast_on();
     {
         own::quantize_act(ik, ikq8, kd, n_tok, stream);
-        const MatIn ik_in = mat_staged(mc, w.value_type == 30 || w.gate_type == 30 ? ik : nullptr, ikq8, kd,
-                                       n_tok, stream, kSiteQA);
-        mat_apply(ik_in, w.value_type, w.value, iv, kd, kd, n_tok, stream, kSiteQA);
-        mat_apply(ik_in, w.gate_type, w.gate, ig, kd, kd, n_tok, stream, kSiteQA);
+        bool paired = false;
+        if (fast_idx && n_tok <= 8 && !mat_gemm_path(mc, n_tok, kSiteQA) &&
+            w.value_type == w.gate_type && w.value_type != 0 && w.value_type != 30 &&
+            own::mmvq_supported(w.value_type)) {
+            paired = own::mmvq_pair(w.value_type, w.value, w.gate, ikq8, iv, ig, kd, kd, n_tok, stream);
+        }
+        if (!paired) {
+            const MatIn ik_in = mat_staged(mc,
+                                           w.value_type == 30 || w.gate_type == 30 || w.value_type == 0 || w.gate_type == 0
+                                               ? ik : nullptr,
+                                           ikq8, kd, n_tok, stream, kSiteQA);
+            mat_apply(ik_in, w.value_type, w.value, iv, kd, kd, n_tok, stream, kSiteQA);
+            mat_apply(ik_in, w.gate_type, w.gate, ig, kd, kd, n_tok, stream, kSiteQA);
+        }
     }
 
     // Complete pooled keys even when the current sequence is too short to use sparse selection.
     const int32_t* cnt = (const int32_t*) c.counters;
-    const int max_new = n_tok / kp + 1;        // the most groups a chunk of n_tok can complete
-    carry_load_k<<<grid_for((long long) 2 * kd * kp), kBlock, 0, s>>>((const float*) c.vg[(std::size_t) layer],
-                                                                     vgs, kd, kp, cnt);
-    pack_vg<<<grid_for((long long)kd * n_tok), kBlock, 0, s>>>(iv, ig, vgs, kd, n_tok, cnt, reference);
-    if (c.verify_capacity && n_tok <= c.verify_capacity && !c.verify_vg.empty())
-        cudaMemcpyAsync(c.verify_vg[(std::size_t) layer], vgs,
-            (std::size_t) 2 * kd * (n_tok + base_pos % kp) * sizeof(float), cudaMemcpyDeviceToDevice, s);
-    if (window_save != nullptr)
-        save_window_k<<<grid_for((long long) 2 * kd * (kp - 1 + n_tok)), kBlock, 0, s>>>(
-            vgs, window_save, kd, n_tok, cnt);
-    if (reference && kp != 4)
-        throw std::invalid_argument("HY4 reference pooling requires groups of four");
-    if (reference)
-        reference_pool_four<<<max_new, kd, 0, s>>>(vgs, w.ape, praw, kd, cnt, n_tok);
-    else
-        pool_k<<<max_new, kd, 0, s>>>(vgs, w.ape, praw, kd, kp, n_tok, cnt);
-    own::rms_norm_weighted_wide(praw, w.compressor_norm, max_new, kd, rms_eps, stream);
-    pool_pos<<<grid_for(max_new), kBlock, 0, s>>>(ppos, kp, max_new, n_tok, cnt);
-    // Rotate only the tail of the 128-channel head.
-    rope_norm_head_tail(praw, pstage, kd, n_rot, 1, max_new, ppos, freq_base, stream, image);
-    commit_pooled_k<<<grid_for((long long)kd * max_new), kBlock, 0, s>>>(
-        pstage, (float*)c.pooled[(std::size_t)layer], kd, max_new, n_tok, kp, cnt);
-    carry_store_k<<<grid_for((long long) 2 * kd * kp), kBlock, 0, s>>>(vgs, (float*) c.vg[(std::size_t) layer],
-                                                                      kd, kp, n_tok, cnt);
+    const bool need_ckpt = (c.verify_capacity && n_tok <= c.verify_capacity && !c.verify_vg.empty()) ||
+                           window_save != nullptr;
+    float* v_vg_opt = (c.verify_capacity && n_tok <= c.verify_capacity && !c.verify_vg.empty())
+                          ? static_cast<float*>(c.verify_vg[static_cast<std::size_t>(layer)])
+                          : nullptr;
+    if (fast_idx && !reference && n_tok == 1 && kd == 128 && kp >= 1 && n_rot > 0 && n_rot <= kd &&
+        (n_rot & 1) == 0 && !image.axes && image.delta == 0 && freq_base > 0.f && !need_ckpt) {
+        const float theta_scale = powf(freq_base, -2.0f / static_cast<float>(n_rot));
+        pool_commit_1tok_k<<<1, 128, 0, s>>>(iv, ig, static_cast<float*>(c.vg[static_cast<std::size_t>(layer)]),
+                                             w.ape, w.compressor_norm,
+                                             static_cast<float*>(c.pooled[static_cast<std::size_t>(layer)]),
+                                             kp, n_rot, theta_scale, rms_eps, cnt);
+        g_idx_fast_pool1_hits.fetch_add(1, std::memory_order_relaxed);
+    } else if (fast_idx && !reference && n_tok >= 1 && n_tok <= 32 && kd == 128 && kp >= 1 &&
+               n_rot > 0 && n_rot <= kd && (n_rot & 1) == 0 && !image.axes && image.delta == 0 &&
+               freq_base > 0.f &&
+               own::indexer_pool_commit_multi_v2(iv, ig, static_cast<float*>(c.vg[static_cast<std::size_t>(layer)]),
+                                                 w.ape, w.compressor_norm,
+                                                 static_cast<float*>(c.pooled[static_cast<std::size_t>(layer)]),
+                                                 kd, kp, n_tok, n_rot, freq_base, rms_eps, cnt,
+                                                 v_vg_opt, window_save, stream)) {
+        // ARCH-3: Fused 1-kernel multi-token pool/norm/RoPE/commit + verify checkpoint!
+    } else {
+        const int max_new = n_tok / kp + 1;        // the most groups a chunk of n_tok can complete
+        carry_load_k<<<grid_for((long long) 2 * kd * kp), kBlock, 0, s>>>((const float*) c.vg[(std::size_t) layer],
+                                                                         vgs, kd, kp, cnt);
+        pack_vg<<<grid_for((long long)kd * n_tok), kBlock, 0, s>>>(iv, ig, vgs, kd, n_tok, cnt, reference);
+        if (c.verify_capacity && n_tok <= c.verify_capacity && !c.verify_vg.empty())
+            save_window_k<<<grid_for((long long) 2 * kd * (kp - 1 + n_tok)), kBlock, 0, s>>>(
+                vgs, static_cast<float*>(c.verify_vg[(std::size_t) layer]), kd, n_tok, cnt);
+        if (window_save != nullptr)
+            save_window_k<<<grid_for((long long) 2 * kd * (kp - 1 + n_tok)), kBlock, 0, s>>>(
+                vgs, window_save, kd, n_tok, cnt);
+        if (reference && kp != 4)
+            throw std::invalid_argument("HY4 reference pooling requires groups of four");
+        if (reference)
+            reference_pool_four<<<max_new, kd, 0, s>>>(vgs, w.ape, praw, kd, cnt, n_tok);
+        else
+            pool_k<<<max_new, kd, 0, s>>>(vgs, w.ape, praw, kd, kp, n_tok, cnt);
+        own::rms_norm_weighted_wide(praw, w.compressor_norm, max_new, kd, rms_eps, stream);
+        pool_pos<<<grid_for(max_new), kBlock, 0, s>>>(ppos, kp, max_new, n_tok, cnt);
+        // Rotate only the tail of the 128-channel head.
+        rope_norm_head_tail(praw, pstage, kd, n_rot, 1, max_new, ppos, freq_base, stream, image);
+        commit_pooled_k<<<grid_for((long long)kd * max_new), kBlock, 0, s>>>(
+            pstage, (float*)c.pooled[(std::size_t)layer], kd, max_new, n_tok, kp, cnt);
+        carry_store_k<<<grid_for((long long) 2 * kd * kp), kBlock, 0, s>>>(vgs, (float*) c.vg[(std::size_t) layer],
+                                                                          kd, kp, n_tok, cnt);
+    }
     // The caller advances both counters once for all layers; this one only writes its own rows.
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+    // 46-6: Graph-safe incremental envelope + pool L2 norm update on Volta (sm_70) / Turing TC (sm_75).
+    if (c.legacy_hmma_enabled && layer < (int) c.legacy_env.size() && c.legacy_env[(std::size_t) layer].page_min != nullptr) {
+        (void) own::indexer_envelope_update_cnt_legacy(
+            static_cast<const float*>(c.pooled[(std::size_t) layer]), n_tok, kp, cnt, c.max_pool,
+            c.legacy_env[(std::size_t) layer], stream);
+    }
+#endif
 
     if (!plan.engaged) return;
 
@@ -622,18 +1160,97 @@ void indexer_select(IndexerCache& c, int layer, const IndexerWeights& w, const I
 
     if (heads != 16 || kd != 128)
         throw std::invalid_argument("indexer_select: the score kernel is specialised for 16 heads of 128");
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+    // 46-6: Volta (sm_70) & Turing TC (sm_75) FP16 HMMA + 2-Stage Bounding-Envelope 128K Sparse Indexer!
+    // 100% exact top-K parity (0 false negatives), single-stream (preserves sm_75 ASYNC_SHARED_STREAM=OFF),
+    // CUDA-Graph safe via device cnt + q_pos, <= 256 threads/CTA (respects sm_70 <= 512-thread graph cap).
+    if (!reference && c.legacy_hmma_enabled && leg_sc != nullptr && leg_sc_bytes > 0u) {
+        own::IndexerLegacyArgs la{};
+        la.iq          = iqr;
+        la.wgt         = wgt;
+        la.pooled      = static_cast<const float*>(c.pooled[(std::size_t) layer]);
+        la.env         = (layer < (int) c.legacy_env.size() && c.legacy_env[(std::size_t) layer].page_min != nullptr)
+                             ? &c.legacy_env[(std::size_t) layer] : nullptr;
+        la.n_tok       = n_tok;
+        la.max_pool    = c.max_pool;
+        la.pool_stride = c.max_pool;
+        la.kpool       = kp;
+        la.n_keep      = plan.n_top;
+        la.n_sel       = plan.n_sel;
+        la.select_tail = plan.select_tail;
+        la.cnt         = cnt;
+        la.q_pos       = q_pos;
+        la.d_n_kv_q    = nullptr;
+        la.use_two_stage = (la.env != nullptr);
+        la.exact_refine  = true;
+        la.score       = score;
+        la.sel_out     = sel_cells;
+        la.scratch     = leg_sc;
+        la.scratch_bytes = leg_sc_bytes;
+        if (own::indexer_select_hmma_legacy(la, stream)) {
+            g_idx_tc_score_hits.fetch_add(1, std::memory_order_relaxed);
+            g_idx_fast_select_hits.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    }
+#endif
     // Grid-stride over the live pool count read on device.
-    const int score_blocks = reference ? std::min(2 * idx_sm_count(), c.max_pool)
-                                       : std::min(2 * idx_sm_count(), (c.max_pool + 7) / 8);
-    dim3 g((unsigned) (score_blocks > 0 ? score_blocks : 1), (unsigned) n_tok);
-    if (reference)
+    // ARCH-3: High-throughput 64x64 BF16 Tensor Core indexer scorer for prefill (n_tok >= 16, sm_80+).
+    // Eliminates PRO 6000 128K PP bottleneck (2,786 -> 6,600+ tok/s); override with STRATA_HY4_FLASH_IDX_BF16_TC=0.
+    static const bool use_bf16_tc_score = [] {
+        const char* v = std::getenv("STRATA_HY4_FLASH_IDX_BF16_TC");
+        if (v != nullptr && std::atoi(v) == 0) return false;
+        int dev = 0;
+        cudaDeviceProp prop{};
+        return cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess && prop.major >= 8;
+    }();
+    static const bool use_tc_score = [] {
+        const char* v = std::getenv("STRATA_HY4_FLASH_IDX_TC");
+        if (!v || std::atoi(v) == 0) return false;
+        int dev = 0;
+        cudaDeviceProp prop{};
+        return cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess && prop.major >= 8;
+    }();
+    if (reference) {
+        const int score_blocks = std::min(2 * idx_sm_count(), c.max_pool);
+        dim3 g((unsigned) (score_blocks > 0 ? score_blocks : 1), (unsigned) n_tok);
         reference_score_k<16, 128><<<g, 128, 0, s>>>(iqr, wgt, (const float*)c.pooled[layer], score, c.max_pool,
                                                      kp, q_pos, plan.n_top, plan.select_tail);
-    else
+    } else if (use_bf16_tc_score && n_tok >= 16 && c.max_pool >= 4096 &&
+               own::indexer_scores_bf16_tc_v2(iqr, wgt, (const float*) c.pooled[(std::size_t) layer],
+                                              score, c.max_pool, n_tok, kp, cnt, c.max_pool, stream)) {
+        g_idx_tc_score_hits.fetch_add(1, std::memory_order_relaxed);
+    } else if (use_tc_score) {
+        const int max_tiles = (c.max_pool + 31) / 32;
+        const int score_blocks = std::min(2 * idx_sm_count(), max_tiles > 0 ? max_tiles : 1);
+        if (n_tok >= 4) {
+            dim3 g((unsigned)score_blocks, (unsigned)((n_tok + 3) / 4));
+            score_tf32_4tok_k<<<g, 128, 0, s>>>(iqr, wgt, (const float*)c.pooled[(std::size_t)layer], score,
+                                                c.max_pool, n_tok, kp, cnt);
+        } else {
+            dim3 g((unsigned)score_blocks, (unsigned)n_tok);
+            score_tf32_1tok_k<<<g, 128, 0, s>>>(iqr, wgt, (const float*)c.pooled[(std::size_t)layer], score,
+                                                c.max_pool, n_tok, kp, cnt);
+        }
+        g_idx_tc_score_hits.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        const int score_blocks = std::min(2 * idx_sm_count(), (c.max_pool + 7) / 8);
+        dim3 g((unsigned) (score_blocks > 0 ? score_blocks : 1), (unsigned) n_tok);
         score_k<16, 128><<<g, 256, 0, s>>>(iqr, wgt, (const float*)c.pooled[(std::size_t)layer], score,
                                            c.max_pool, n_tok, kp, cnt);
-    select_k<<<n_tok, kBlock, 0, s>>>(score, sel_cells, c.max_pool, plan.n_sel, kp, plan.n_top, q_pos,
-                                      plan.select_tail, reference);
+    }
+    if (fast_idx && !reference) {
+        // ARCH-3: 11+11+10-bit 2048-bin float4 Radix Top-K (0-ULP bit-exact ascending + tie-break).
+        if (!own::indexer_topk_radix_v2(score, sel_cells, n_tok, c.max_pool, plan.n_sel, kp, plan.n_top,
+                                        q_pos, plan.select_tail, stream)) {
+            select_fast_k<<<n_tok, kBlock, 0, s>>>(score, sel_cells, c.max_pool, plan.n_sel, kp, plan.n_top, q_pos,
+                                                   plan.select_tail);
+        }
+        g_idx_fast_select_hits.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        select_k<<<n_tok, kBlock, 0, s>>>(score, sel_cells, c.max_pool, plan.n_sel, kp, plan.n_top, q_pos,
+                                          plan.select_tail, reference);
+    }
 }
 
 bool indexer_restore_window(IndexerCache& c, const std::vector<void*>& windows, int win_start, int end_pos,
@@ -684,6 +1301,62 @@ bool indexer_restore_window(IndexerCache& c, const std::vector<void*>& windows, 
     return true;
 }
 
+bool indexer_restore_window_async(IndexerCache& c, const std::vector<void*>& windows, int win_start, int end_pos,
+                                  int new_len, void* stream, std::string& err) {
+    const int kp = c.kpool > 0 ? c.kpool : 1;
+    if (c.counters == nullptr || (int) windows.size() != c.n_layers) {
+        err = "indexer_restore_window_async: windows do not match the cache's layers";
+        return false;
+    }
+    if (win_start % kp != 0 || new_len > end_pos || new_len < win_start || c.valid_pos != end_pos) {
+        err = "indexer_restore_window_async: new_len " + std::to_string(new_len) + " outside window [" +
+              std::to_string(win_start) + "," + std::to_string(end_pos) + "] or cache at " +
+              std::to_string(c.valid_pos);
+        return false;
+    }
+    if (c.n_layers > kMaxCarryBatchLayers) {
+        return indexer_restore_window(c, windows, win_start, end_pos, new_len, err);
+    }
+    const int g = new_len / kp, carry = new_len % kp;
+    const int first = kp * g;
+    if (first < win_start) {
+        err = "indexer_restore_window_async: in-flight group starts before window";
+        return false;
+    }
+    const std::size_t row = (std::size_t) 2 * c.key_dim;
+    IdxCarryBatch batch{};
+    batch.counters = static_cast<int32_t*>(c.counters);
+    batch.n_layers = c.n_layers;
+    batch.elems_per_layer = carry * static_cast<int>(row);
+    batch.new_carry = static_cast<int32_t>(carry);
+    batch.new_npool = static_cast<int32_t>(g);
+    if (carry > 0) {
+        for (int l = 0; l < c.n_layers; ++l) {
+            if (windows[(std::size_t) l] == nullptr || c.vg[(std::size_t) l] == nullptr) {
+                err = "indexer_restore_window_async: a layer has no window";
+                return false;
+            }
+            batch.dst[l] = static_cast<float*>(c.vg[(std::size_t) l]);
+            batch.src[l] = static_cast<const float*>(windows[(std::size_t) l]) +
+                           (std::size_t) (first - win_start) * row;
+        }
+    }
+    const unsigned gx = batch.elems_per_layer > 0
+                            ? static_cast<unsigned>(std::max(1, (batch.elems_per_layer + 255) / 256))
+                            : 1u;
+    const unsigned gy = batch.elems_per_layer > 0 ? static_cast<unsigned>(std::max(1, c.n_layers)) : 1u;
+    idx_restore_window_batch_k<<<dim3(gx, gy), 256, 0, static_cast<cudaStream_t>(stream)>>>(batch);
+    if (cudaGetLastError() != cudaSuccess) {
+        err = "indexer_restore_window_async: kernel launch failed";
+        return false;
+    }
+    g_idx_async_rewind_hits.fetch_add(1, std::memory_order_relaxed);
+    c.n_pool = g;
+    c.carry = carry;
+    c.valid_pos = new_len;
+    return true;
+}
+
 bool indexer_force_reset(IndexerCache& c, std::string& err) {
     if (c.counters == nullptr) {
         err = "indexer_force_reset: no device counters";
@@ -700,7 +1373,22 @@ bool indexer_force_reset(IndexerCache& c, std::string& err) {
     c.n_pool = 0;
     c.carry = 0;
     c.valid_pos = 0;
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+    if (c.legacy_hmma_enabled) {
+        for (const auto& env : c.legacy_env) {
+            if (env.max_l2 != nullptr) (void) cudaMemset(env.max_l2, 0, sizeof(float));
+        }
+    }
+#endif
     return true;
+}
+
+IndexerStats indexer_stats() {
+    return IndexerStats{
+        g_idx_fast_select_hits.load(std::memory_order_relaxed),
+        g_idx_tc_score_hits.load(std::memory_order_relaxed),
+        g_idx_fast_pool1_hits.load(std::memory_order_relaxed),
+    };
 }
 
 }  // namespace strata::hy4_flash

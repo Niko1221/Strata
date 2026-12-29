@@ -34,7 +34,8 @@ export async function openPage(browser, mock, { width = 1280, height = 800, seed
     sessionStorage.setItem("seeded", "1");
     for (const [k, v] of Object.entries(s)) localStorage.setItem("strata." + k, JSON.stringify(v));
   }, seed);
-  await page.goto(mock.url + "/" + query + hash, { waitUntil: "networkidle0" });
+  const response = await page.goto(mock.url + "/" + query + hash, { waitUntil: "networkidle0" });
+  page.mainHeaders = response.headers();
   return page;
 }
 
@@ -61,15 +62,15 @@ export function runner(title) {
   return {
     test: (name, fn) => tests.push([name, fn]),
     async run(setup) {
-      const ctx = await setup();
       let failed = 0;
       for (const [name, fn] of tests) {
         if (only && !name.includes(only)) continue;
+        const ctx = await setup();
         const t = Date.now();
         try { await fn(ctx); console.log(`ok   ${name} (${Date.now() - t} ms)`); }
         catch (e) { failed++; console.log(`FAIL ${name}\n     ${String(e.stack || e).split("\n").slice(0, 6).join("\n     ")}`); }
+        finally { await ctx.close(); }
       }
-      await ctx.close();
       console.log(failed ? `${title}: ${failed} failed` : `${title}: all passed`);
       process.exitCode = failed ? 1 : 0;
     },

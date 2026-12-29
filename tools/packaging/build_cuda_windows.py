@@ -81,6 +81,41 @@ def window_rows(extra: list[str]) -> int | None:
     return rows
 
 
+def query_build_info(exe: Path, env: dict | None = None) -> dict:
+    """A5 (#11491): run `strata.exe --build-info` (before touching a GPU) and parse its JSON contract."""
+    try:
+        r = subprocess.run([str(exe), "--build-info"], capture_output=True, text=True, env=env, errors="replace", timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    if r.returncode != 0:
+        return {}
+    for line in (r.stdout or "").splitlines():
+        text = line.strip()
+        if text.startswith("{") and text.endswith("}"):
+            try:
+                data = json.loads(text)
+                if isinstance(data, dict):
+                    return data
+            except ValueError:
+                pass
+    return {}
+
+
+def verify_build_info_contract(shape: str, extra: list[str], probed: dict) -> tuple[int | None, bool]:
+    """Resolve `(verify_max_t, kv_stream_chunk_guard)` from `--build-info` (falling back to CMake flag) and enforce A5 gate."""
+    raw_w = probed.get("verify_max_t")
+    wmax = raw_w if isinstance(raw_w, int) and not isinstance(raw_w, bool) and raw_w > 0 else window_rows(extra)
+    raw_g = probed.get("kv_stream_chunk_guard")
+    guard = (raw_g is True) or (isinstance(raw_g, int) and not isinstance(raw_g, bool) and raw_g >= 1) or (
+        isinstance(raw_g, str) and raw_g.strip().lower() in ("1", "true", "yes", "on")
+    )
+    if shape == "q4_lite" and (wmax is None or wmax < 128):
+        fail("q4_lite CUDA package requires verify_max_t >= 128 (got %r)" % (wmax,))
+    if shape == "q4_lite" and wmax is not None and wmax > 8 and not guard:
+        fail("q4_lite wide-window CUDA package (verify_max_t=%d > 8) requires kv_stream_chunk_guard=1 from --build-info" % wmax)
+    return wmax, guard
+
+
 def configure_args(src: Path, build: Path, variant: str, cuda: Path, extra: list[str],
                    archs: tuple[int, ...] | None = None) -> list[str]:
     """The release's engine configure line (CMake defaults for everything it does not name)."""
@@ -193,6 +228,8 @@ def main(argv: list[str]) -> int:
             if not (ENGINE_SRC / "include" / "strata" / "core" / "geometries" / (shape + ".hpp")).is_file():
                 fail("no header engine/include/strata/core/geometries/%s.hpp; name the model's header with STRATA_CMAKE_EXTRA=-DSTRATA_GEOMETRY_FILE=<path>" % shape)
             extra.append("-DSTRATA_GEOMETRY=" + shape)
+        if shape == "q4_lite" and not any(x.startswith("-DSTRATA_WINDOW_MAX_T") for x in extra):
+            extra.append("-DSTRATA_WINDOW_MAX_T=128")
     version, commit = project_version(ENGINE_SRC), source_commit(src)
     cuda = find_cuda(variant)
     env = msvc_env()
@@ -225,10 +262,14 @@ def main(argv: list[str]) -> int:
                 shutil.copy2(build / name, stage / name)
             elif name in targets or name == "strata.exe":
                 fail("the build made no %s" % name)
+        probed_info = query_build_info(stage / "strata.exe", env)
+        wmax, kv_guard = verify_build_info_contract(shape, extra, probed_info)
         build_info = {"version": version, "source": "packaging/build_cuda_windows.py", "commit": commit[:12],
                       "archs": list(archs), "ptx": True, "cuda": cu, "vision": "gpu-cuda" + cu.split(".")[0], "portable": True}
-        if window_rows(extra) is not None:              # a wide-window build (release 0.2.34 X4: q4_lite W=128): the Control's KQP default needs it
-            build_info["verify_max_t"] = window_rows(extra)
+        if wmax is not None:              # a wide-window build (release 0.2.34 X4 / A5: q4_lite W=128): the Control's KQP default needs it
+            build_info["verify_max_t"] = wmax
+        if kv_guard:
+            build_info["kv_stream_chunk_guard"] = True
         if kqp_fix.level("cuda", REPO) is not None:    # the source carries the KQP fixes (kqp_fix.py): the Control's KQP default needs the mark too
             build_info[kqp_fix.KEY] = kqp_fix.level("cuda", REPO)
         (stage / "BUILD.json").write_text(json.dumps(build_info, indent=1), encoding="utf-8")
