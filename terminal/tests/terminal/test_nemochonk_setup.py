@@ -272,6 +272,21 @@ class Install(unittest.TestCase):
             self.assertNotIn("mtp", on)
             self.assertIn("--dmtp5", setup_run(None)["args"])                      # and On stays on
 
+    def test_which_run_config_the_saved_off_is_read_from(self):
+        with tempfile.TemporaryDirectory(prefix="strata-nemo-off-") as td:
+            mine, earlier = Path(td) / "strata-nemochonk-compact.json", Path(td) / "earlier" / "strata-nemochonk-compact.json"
+            earlier.parent.mkdir()
+            other = earlier.with_name("strata-nemochonk-ultra.json")
+            for path in (earlier, other):
+                path.write_text('{"mtp": false}', encoding="utf-8-sig")            # as a Windows editor saves it
+            saved_off = strata_setup.nemochonk_saved_off
+            self.assertFalse(saved_off(mine, None))
+            self.assertTrue(saved_off(mine, earlier))
+            self.assertFalse(saved_off(mine, other), "another build's config says nothing about this one")
+            for text, want in (("{}", False), ('{"mtp": true}', False), ('{"mtp": null}', False), ('{"mtp": 0}', False), ("not json", False), ('{"mtp": false}', True)):
+                mine.write_text(text, encoding="utf-8")
+                self.assertIs(saved_off(mine, earlier), want, f"this folder's config comes first: {text}")
+
     def test_the_default_downloads_the_shard_on_a_big_card(self):
         nv = {"index": 0, "name": "NVIDIA GeForce RTX 5090", "vram_gb": 31.4, "arch": "120"}
         with tempfile.TemporaryDirectory(prefix="strata-nemo-inst-") as td:
