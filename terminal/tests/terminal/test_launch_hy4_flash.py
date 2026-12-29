@@ -85,8 +85,8 @@ def test_dual_gpu_peer_validation_order_and_single_fallback(tmp_path):
         amd_exe.write_bytes(b"\0arch=hy4flash format=gguf\0backend=hip\0HY4_KV_Q8\0")
         amd_exe.chmod(0o755)
         amd2 = Computer(ram_gb=128, engine_vendor="amd", gpus=[
-            {"index": 0, "vendor": "amd", "usable": True, "vram_gb": 32},
-            {"index": 1, "vendor": "amd", "usable": True, "vram_gb": 32}])
+            {"index": 0, "vendor": "amd", "usable": True, "vram_gb": 32, "free_vram_gb": 32},
+            {"index": 1, "vendor": "amd", "usable": True, "vram_gb": 32, "free_vram_gb": 32}])
         s_amd2 = S.LaunchSettings(family="hy4-flash", model="Q4_K_M", model_path=str(m), engine_path=str(amd_exe), gpus=[0, 1])
         with mock.patch.object(ec, "detect_backend", return_value=("hip", "test")):
             hy4_flash.defaults(s_amd2, amd2)
@@ -97,15 +97,15 @@ def test_dual_gpu_peer_validation_order_and_single_fallback(tmp_path):
 
         # I4: Dual-GPU Intel Arc stays rejected until two-card layout parity is repaired.
         intel2 = Computer(ram_gb=128, engine_vendor="intel", gpus=[
-            {"index": 0, "vendor": "intel", "usable": True, "vram_gb": 32},
-            {"index": 1, "vendor": "intel", "usable": True, "vram_gb": 32}])
+            {"index": 0, "vendor": "intel", "usable": True, "vram_gb": 32, "free_vram_gb": 32},
+            {"index": 1, "vendor": "intel", "usable": True, "vram_gb": 32, "free_vram_gb": 32}])
         with pytest.raises(ValueError, match="NVIDIA CUDA or two AMD HIP"):
             hy4_flash.defaults(S.LaunchSettings(family="hy4-flash", model="Q4_K_M", gpus=[0, 1]), intel2)
 
         # Mixed vendor pair is rejected (peer not in NVIDIA cards list).
         mixed = Computer(ram_gb=128, engine_vendor="nvidia", gpus=[
             {"index": 0, "vendor": "nvidia", "usable": True, "vram_gb": 48},
-            {"index": 1, "vendor": "amd", "usable": True, "vram_gb": 48}])
+            {"index": 1, "vendor": "amd", "usable": True, "vram_gb": 48, "free_vram_gb": 48}])
         with pytest.raises(ValueError, match="peer GPU 1"):
             hy4_flash.defaults(S.LaunchSettings(family="hy4-flash", model="Q4_K_M", gpus=[0, 1]), mixed)
 
@@ -827,8 +827,8 @@ def test_an_engine_with_the_hy4_gguf_engine_is_accepted_and_both_markers_count(t
 
 def test_hy4_gguf_accepts_all_four_gpu_vendors_and_refuses_no_gpu(tmp_path):
     exe = _fake_engine(tmp_path, GGUF_ENGINE)
-    amd = Computer(ram_gb=128, engine_vendor="amd", gpus=[{"index": 0, "vendor": "amd", "name": "Radeon RX 9070", "vram_gb": 16, "usable": True}])
-    intel = Computer(ram_gb=128, engine_vendor="intel", gpus=[{"index": 0, "vendor": "intel", "name": "Intel Arc B580", "vram_gb": 12, "usable": True}])
+    amd = Computer(ram_gb=128, engine_vendor="amd", gpus=[{"index": 0, "vendor": "amd", "name": "Radeon RX 9070", "vram_gb": 16, "free_vram_gb": 16, "usable": True}])
+    intel = Computer(ram_gb=128, engine_vendor="intel", gpus=[{"index": 0, "vendor": "intel", "name": "Intel Arc B580", "vram_gb": 12, "free_vram_gb": 12, "usable": True}])
     mac = Computer(ram_gb=128, engine_vendor="apple", gpus=[{"index": 0, "vendor": "apple", "name": "Apple M4 Max", "vram_gb": 128, "unified_gb": 128, "usable": True}])
     with mock.patch.object(hy4_flash, "mtp_model_layout", return_value=(False, 0)):
         for m in (amd, intel, mac):
