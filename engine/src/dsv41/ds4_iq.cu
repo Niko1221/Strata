@@ -29,6 +29,7 @@
 #include <map>
 #include <mutex>
 #include <unordered_map>
+#include <vector>
 
 namespace strata::ds4::gguf::iq {
 namespace {
@@ -1019,7 +1020,55 @@ __global__ void __launch_bounds__(kThreads) mv_kernel(const Jobs J) {
         if (c < b.ncol) {
             const float v = warp_sum(acc[c]);
             if (lane == 0) b.y[c * b.ycs + row] = b.alpha * v + (b.bias != nullptr ? b.bias[row] : 0.0f);
-        }
+    }
+}
+
+// DS4_Q6K_ROWS: Maya's Q6_K GEMV with two output rows a warp (MV_ROWS / mv_rows_kernel).
+// Each lane's kb sequence, the old decode<kQ6_K>, sub_dot<kQ6_K> and fmaf order are unchanged,
+// and warp_sum is the same tree, so every output bit equals mv_kernel's.  Only the activations
+// of a 32-value sub-block are shared between the two rows instead of loaded once a row.
+template <int NC>
+__global__ void __launch_bounds__(kThreads, 3) mv_q6k_rows2_kernel(const Jobs J) {
+    const MvJob& b = J.j[blockIdx.y];
+    const int row0 = (blockIdx.x * kWarps + (threadIdx.x >> 5)) * 2, lane = threadIdx.x & 31;
+    if (row0 >= b.n) return;
+    const int nr = min(2, b.n - row0);
+    const int nsb = b.k / 32;
+    float acc[2][NC];
+#pragma unroll
+    for (int r = 0; r < 2; ++r)
+#pragma unroll
+        for (int c = 0; c < NC; ++c) acc[r][c] = 0.0f;
+    for (int kb = lane; kb < nsb; kb += 32) {
+        int4 xa[NC], xb[NC];
+        float xd[NC];
+#pragma unroll
+        for (int c = 0; c < NC; ++c)
+            if (c < b.ncol) {
+                const int4* xp = (const int4*) (b.xq + (size_t) c * b.k + (size_t) kb * 32);
+                xa[c] = xp[0];
+                xb[c] = xp[1];
+                xd[c] = b.xd[(size_t) c * nsb + kb];
+            }
+#pragma unroll
+        for (int r = 0; r < 2; ++r)
+            if (r < nr) {
+                Sub s;
+                decode<kQ6_K>(b.w + (size_t) (row0 + r) * b.ld, kb, nullptr, s);
+#pragma unroll
+                for (int c = 0; c < NC; ++c)
+                    if (c < b.ncol) acc[r][c] = fmaf(xd[c], sub_dot<kQ6_K>(s, xa[c], xb[c]), acc[r][c]);
+            }
+    }
+#pragma unroll
+    for (int r = 0; r < 2; ++r)
+#pragma unroll
+        for (int c = 0; c < NC; ++c)
+            if (r < nr && c < b.ncol) {
+                const float v = warp_sum(acc[r][c]);
+                if (lane == 0)
+                    b.y[c * b.ycs + row0 + r] = b.alpha * v + (b.bias != nullptr ? b.bias[row0 + r] : 0.0f);
+            }
 }
 
 // Coalesced 1-row/warp (4 contiguous 176-byte Q5_K blocks/warp = 704 contiguous bytes = 44 uint4s, 8 lanes/block) GEMV kernel.
@@ -1618,6 +1667,92 @@ void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s) {
         }
     }
     const dim3 grid((unsigned) ((max_n + kWarps - 1) / kWarps), (unsigned) nj);
+    if constexpr (T == kQ6_K) {
+        static const bool q6rows_on = [] {
+            const char* e = std::getenv("DS4_Q6K_ROWS");
+            return e != nullptr && std::atoi(e) != 0;
+        }();
+        bool q6_shape = nj > 0 && nj <= kMaxJobs;
+        bool q6_same = true;
+        for (int si = 0; si < nj && q6_shape; ++si) {
+            const MvJob& sj = J.j[si];
+            const bool ok = (sj.n == 32768 && sj.k == 1280) ||   // wq_b (already accepted)
+                             (sj.n == 1024 && sj.k == 4096) ||    // wo_a slices (nj=8)
+                             (sj.n == 1280 && sj.k == 5120) ||    // wq_a
+                             (sj.n == 512 && sj.k == 5120) ||     // wkv
+                             (sj.n == 2304 && sj.k == 5120) ||    // shared w1/w3
+                             (sj.n == 25600 && sj.k == 6144);      // Engram wkv
+            q6_shape = q6_shape && ok;
+            q6_same = q6_same && sj.n == J.j[0].n && sj.k == J.j[0].k;
+        }
+        if (q6rows_on && max_c <= 4 && q6_shape) {
+            const int cat = nj == 1 && max_n == 32768 ? 0
+                            : q6_same && max_n == 1024 ? 1
+                            : q6_same && max_n == 2304 ? 2
+                            : q6_same && max_n == 25600 ? 3
+                            : 4;
+            static const bool q6check = std::getenv("DS4_Q6K_ROWS_CHECK") != nullptr;
+            static std::atomic<int> logged[5];
+            const int lg = logged[cat].fetch_add(1, std::memory_order_relaxed) + 1;
+            if (lg == 1)
+                std::fprintf(stderr,
+                             "ds4: Q6MULTI active cat %d nj %d n %d k %d ncol %d (first call)\n",
+                             cat, nj, max_n, J.j[0].k, max_c);
+            static std::atomic<int> checked[5][5], diffs[5][5];
+            bool check = q6check && checked[cat][max_c].fetch_add(1, std::memory_order_relaxed) < 128;
+            Jobs K = J;
+            float* tmp = nullptr;
+            const size_t per = (size_t) max_n;
+            if (check) {
+                if (cudaMalloc(&tmp, per * (size_t) max_c * (size_t) nj * sizeof(float)) == cudaSuccess) {
+                    for (int si = 0; si < nj; ++si) {
+                        K.j[si].y = tmp + (size_t) si * per * (size_t) max_c;
+                        K.j[si].ycs = (long long) max_n;
+                    }
+                    if (max_c <= 1) strata_ds4_launch(mv_kernel<kQ6_K, 1>, grid, kThreads, 0, s, K);
+                    else strata_ds4_launch(mv_kernel<kQ6_K, 4>, grid, kThreads, 0, s, K);
+                } else {
+                    check = false;
+                    (void) cudaGetLastError();
+                }
+            }
+            const dim3 g2((unsigned) ((max_n + kWarps * 2 - 1) / (kWarps * 2)), (unsigned) nj);
+            if (max_c <= 1) strata_ds4_launch(mv_q6k_rows2_kernel<1>, g2, kThreads, 0, s, J);
+            else if (max_c <= 2) strata_ds4_launch(mv_q6k_rows2_kernel<2>, g2, kThreads, 0, s, J);
+            else if (max_c <= 3) strata_ds4_launch(mv_q6k_rows2_kernel<3>, g2, kThreads, 0, s, J);
+            else strata_ds4_launch(mv_q6k_rows2_kernel<4>, g2, kThreads, 0, s, J);
+            if (check) {
+                const int nc = max_c;
+                std::vector<float> va(per * (size_t) nc * (size_t) nj), vb(per * (size_t) nc * (size_t) nj);
+                bool ok = cudaStreamSynchronize(s) == cudaSuccess;
+                for (int si = 0; ok && si < nj; ++si)
+                    for (int c = 0; ok && c < J.j[si].ncol; ++c)
+                        ok = cudaMemcpy(va.data() + ((size_t) si * nc + c) * per,
+                                        tmp + ((size_t) si * nc + c) * per, (size_t) J.j[si].n * sizeof(float),
+                                        cudaMemcpyDeviceToHost) == cudaSuccess &&
+                             cudaMemcpy(vb.data() + ((size_t) si * nc + c) * per,
+                                        J.j[si].y + (size_t) c * J.j[si].ycs, (size_t) J.j[si].n * sizeof(float),
+                                        cudaMemcpyDeviceToHost) == cudaSuccess;
+                long long bad = 0;
+                if (ok) {
+                    for (int si = 0; si < nj; ++si)
+                        for (int c = 0; c < J.j[si].ncol; ++c)
+                            for (int r = 0; r < J.j[si].n; ++r) {
+                                const size_t at = ((size_t) si * nc + c) * per + r;
+                                if (std::memcmp(&va[at], &vb[at], sizeof(float)) != 0) ++bad;
+                            }
+                } else bad = -1;
+                if (bad != 0) ++diffs[cat][max_c];
+                const int nn = checked[cat][max_c].load(std::memory_order_relaxed);
+                if (bad != 0 || nn == 1 || nn % 32 == 0)
+                    std::fprintf(stderr,
+                                 "ds4: Q6_ROWS check cat %d nj %d ncol %d: %d calls, %d differed (last %lld, n %d k %d)\n",
+                                 cat, nj, max_c, nn, diffs[cat][max_c].load(), bad, max_n, J.j[0].k);
+                cudaFree(tmp);
+            } else if (tmp != nullptr) cudaFree(tmp);
+            return;
+        }
+    }
 #if defined(STRATA_USE_HIP)
     // gfx12 (HIP), Q2_K: the 1-column and the 4/16-column instantiations of this GEMV round a column one ulp apart on some outputs
     // (ds4_gguf_test --rows on p620 and r9700: about 0.4% of the outputs on random data; it depends on the call's column count class
