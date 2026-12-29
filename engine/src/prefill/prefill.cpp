@@ -4790,9 +4790,15 @@ uint64_t Prefill::reserve_resident_slab(const core::ModelGeometry& g, const core
         std::getenv("STRATA_PF_HC_REGION") || std::getenv("STRATA_PREFILL_LAYER_MAJOR")) return 0;
     int dev;
     cudaDeviceProp p{};
+#ifdef STRATA_Q4_LITE
+    if (cudaGetDevice(&dev) != cudaSuccess || cudaGetDeviceProperties(&p, dev) != cudaSuccess ||
+        p.major != 8 || p.minor != 9 || p.multiProcessorCount < 114 || p.memoryBusWidth != 384 ||
+        p.l2CacheSize < (72 << 20)) return 0;
+#else
     if (cudaGetDevice(&dev) != cudaSuccess || cudaGetDeviceProperties(&p, dev) != cudaSuccess ||
         p.major != 8 || p.minor != 9 || p.multiProcessorCount != 114 || p.memoryBusWidth != 384 ||
         p.l2CacheSize < (72 << 20)) return 0;
+#endif
     const uint64_t need = bytes_needed_impl(g, ss, chunk, false, true, -1, true);
     const uint64_t bytes = (need + (2ull << 20) - 1) & ~((2ull << 20) - 1);
     size_t fb = 0, tb = 0;
