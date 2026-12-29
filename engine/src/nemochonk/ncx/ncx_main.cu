@@ -13,6 +13,7 @@
 #include "nc_kernels.cuh"
 #include "nc_sampling.hpp"
 #include "strata/core/serve_stop_bound.hpp"
+#include "strata/program/bdone_drafts.hpp"
 #include "ncx_arch.hpp"
 #include "ncx_prefill_clamp.hpp"
 #include "ncx_cpu_expert.hpp"

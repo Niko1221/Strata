@@ -40,6 +40,35 @@ class Done(unittest.TestCase):
         self.assertEqual(eng.last["finish"], "length")
 
 
+class BatchDone(unittest.TestCase):
+    def engine(self):
+        eng = object.__new__(server.StrataEngine)
+        eng.last = {}
+        server.StrataEngine._parse_done(eng, NCX_DONE)
+        return eng
+
+    def test_bdone_draft_suffix_populates_both_counters(self):
+        eng = self.engine()
+        server.StrataEngine._apply_bdone(eng, "BDONE 0 37 stop 512.25 drafts=190:43".split())
+        self.assertEqual((eng.last["drafts_offered"], eng.last["drafts_accepted"]), (190, 43))
+
+    def test_legacy_bdone_leaves_zero_draft_counters_unchanged(self):
+        eng = self.engine()
+        server.StrataEngine._apply_bdone(eng, "BDONE 0 37 stop 512.25".split())
+        self.assertEqual((eng.last["drafts_offered"], eng.last["drafts_accepted"]), (0, 0))
+
+    def test_malformed_bdone_draft_suffix_is_ignored(self):
+        eng = self.engine()
+        server.StrataEngine._apply_bdone(eng, "BDONE 0 37 stop 512.25 drafts=190:nope".split())
+        self.assertEqual((eng.last["drafts_offered"], eng.last["drafts_accepted"]), (0, 0))
+
+    def test_read_and_draft_suffixes_coexist(self):
+        eng = self.engine()
+        server.StrataEngine._apply_bdone(eng, "BDONE 0 37 stop 512.25 read=3.0 drafts=20:4".split())
+        self.assertEqual(eng.last["prompt_ms"], 146.5)
+        self.assertEqual((eng.last["drafts_offered"], eng.last["drafts_accepted"]), (20, 4))
+
+
 class Info(unittest.TestCase):
     def info(self, line):
         return dict(p.split("=", 1) for p in line.split()[1:] if "=" in p)

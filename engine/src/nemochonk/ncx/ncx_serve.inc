@@ -504,6 +504,8 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         conv_min_tokens = std::max(16, conv_min_tokens);
         std::fprintf(stderr, "[ncx] serve: host-RAM conversation cache ON (%d MiB, %d slots, min %d tokens)\n",
                      conv_cache_mib, conv_cache_slots, conv_min_tokens);
+        if (e.n_slots > 1)
+            std::fprintf(stderr, "[ncx] serve: BGEN batch slots use per-slot live prefixes/checkpoints; host-RAM conversation parking/restore is not applied to batch admissions\n");
     }
     std::printf("INFO engine=ncx-serve-0 arch=nemochonk backend=cuda gpus=1 blocks=44 vocab=%d chunk=%d vram_experts=%d/%d expert_slots=%d experts=%d "
                 "expert_cache_mib=%d mtp=%d images=%d prefix_cache=%d conversation_cache_mib=%d conversation_cache_slots=%d",
@@ -984,7 +986,8 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
     auto finish_slot = [&](int k, const char* reason) {
         BSlot& s = bsl[(size_t)k];
         const double dms = (now_s() - s.t_dec0) * 1000.0;
-        std::printf("BDONE %d %d %s %.1f\n", k, s.generated, reason, dms);
+        const std::string drafts = strata::program::bdone_drafts_text((int64_t)s.mtp_drafted, (int64_t)s.mtp_accepted);
+        std::printf("BDONE %d %d %s %.1f%s\n", k, s.generated, reason, dms, drafts.c_str());
         std::fflush(stdout);
         if (std::getenv("NCX_SPEC_DEBUG"))
             std::fprintf(stderr, "[ncx] batch slot %d %s: generated %d, mtp=%d drafted=%llu accepted=%llu live=%zu\n", k, reason, s.generated,
