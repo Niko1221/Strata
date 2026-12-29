@@ -2090,6 +2090,7 @@ struct Engine {
     ncx::MtpProxyResult mtp_draft_step(const int* tok_or_null, int cell_pos, int step_kind);
     void mtp_forward(const int* tok, const bf16* hidden, int N, const bf16* slot_off, bool commit);
     void argmax_rows(int n, int* out);
+    void logits_argmax(int row0, int n, int* out);
     int spec_generate(const std::vector<int>& prompt, int max_new, std::vector<int>& out, bool use_spec);
 
     bool load(const std::string& path, int ctx, int tmax);
@@ -7113,6 +7114,21 @@ void Engine::logits(int row0, int n) {
     static const int dbg_skip = std::getenv("NCX_DBG_SKIP") ? std::atoi(std::getenv("NCX_DBG_SKIP")) : 0;
     if ((dbg_skip & 2) && n == 1) return;
     qlin_f32(lm_head, d_final_h + (size_t)row0 * H, n, d_logits);
+}
+void Engine::logits_argmax(int row0, int n, int* out) {
+    if (!d_amax_id) { d_amax_id = dalloc<int32_t>(8); d_amax_val = dalloc<float>(8); }
+#if defined(STRATA_USE_HIP)
+    if (lm_head.is_iq() && n >= 1 && n <= 8 &&
+        ncx::launch_gemv_iq_argmax_hip(lm_head.code, lm_head.raw, d_final_h + (size_t)row0 * H, n, lm_head.N, lm_head.K, d_logits, d_amax_id, d_amax_val, st)) {
+        int32_t r[8] = {};
+        CK(cudaMemcpyAsync(r, d_amax_id, (size_t)n * 4, cudaMemcpyDeviceToHost, st));
+        CK(cudaStreamSynchronize(st));
+        for (int i = 0; i < n; ++i) out[i] = (int)r[i];
+        return;
+    }
+#endif
+    logits(row0, n);
+    argmax_rows(n, out);
 }
 
 #include "ncx_dmtp.inc"

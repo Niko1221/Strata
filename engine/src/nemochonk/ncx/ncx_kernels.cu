@@ -1138,6 +1138,15 @@ void launch_expert_combine_accum_f64(const ExpDesc* tab, const int32_t* ids, con
                                      double* z_acc, bool first_group, cudaStream_t st) {
     k_expert_combine_accum_f64<<<T, 256, 0, st>>>(tab, ids, y, wts, K10, z_acc, first_group ? 1 : 0);
 }
+bool launch_gemv_iq_argmax_hip(int code, const uint8_t* raw, const __nv_bfloat16* x, int M, int N, int K,
+                               float* scratch_f32, int32_t* out_id, float* out_val, cudaStream_t st) {
+#if defined(STRATA_USE_HIP)
+    return hipiq::launch_gemv_iq_argmax_hip(code, raw, x, M, N, K, scratch_f32, out_id, out_val, st);
+#else
+    (void)code; (void)raw; (void)x; (void)M; (void)N; (void)K; (void)scratch_f32; (void)out_id; (void)out_val; (void)st;
+    return false;
+#endif
+}
 void launch_f32_to_bf16(const float* src, __nv_bfloat16* dst, size_t n, cudaStream_t st) {
     const unsigned blocks = (unsigned)std::min<size_t>((n + 255) / 256, 65535);
     k_f32_to_bf16<<<blocks, 256, 0, st>>>(src, dst, n);
