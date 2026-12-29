@@ -1570,13 +1570,13 @@ kernel void gemv_fq8(device const uint2* qw [[buffer(0)]], device const half* sc
     const uint ks = (KS > 1) ? (uint(sgi) / uint(RS)) : 0u;
     const uint rs = (KS > 1) ? (uint(sgi) % uint(RS)) : uint(sgi);
     const uint rt0 = (tg.x * uint(RS) + rs) * uint(RT);
-    if (rt0 >= nrt_total) return;
+    if ((KS == 1 ? rt0 : tg.x * uint(RS * RT)) >= nrt_total) return;
 
     const uint qid = uint(lane) >> 2;
     const uint fm = (qid & 4u) + ((uint(lane) >> 1) & 3u);
     const uint fn = (qid & 2u) * 2u + (uint(lane) & 1u) * 2u;
     const uint b0 = (KS > 1) ? (nb * ks / uint(KS)) : 0u;
-    const uint b1 = (KS > 1) ? (nb * (ks + 1u) / uint(KS)) : nb;
+    const uint b1 = (rt0 < nrt_total) ? ((KS > 1) ? (nb * (ks + 1u) / uint(KS)) : nb) : b0;
 
     device const uint2* wp[RT];
     device const half* sp[RT];
