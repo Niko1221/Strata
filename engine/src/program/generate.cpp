@@ -15949,7 +15949,9 @@ int main(int argc, char** argv) {
     // A14 (#11025): on HIP, pipelined decode or STRATA_SPLIT_OWN=1 uploads the table while the next window is in flight
     // and waits for this thread's CPU experts. A plain synchronous hipMemcpy on stream 0 can deadlock on dual-GPU setups
     // (7/7 hangs on 2x RX 6900 XT), so each device uses its own non-blocking stream and portable page-locked mirror.
-    auto res_put = [&host_res](int32_t* dst) -> cudaError_t {
+    // Layer split only (#12248, #12304): on one RX 6900 XT the extra stream stalled ~90 expert uploads per 25K prompt
+    // for ~10 ms each (Qwen4 prompt -10%); a single card keeps the plain copy.
+    auto res_put = [&host_res, multi_gpu](int32_t* dst) -> cudaError_t {
 #if defined(STRATA_USE_HIP)
         struct Lane {
             cudaStream_t stream = nullptr;
@@ -15959,7 +15961,12 @@ int main(int argc, char** argv) {
         static std::mutex mu;
         static std::map<int, Lane> lanes;   // by device, kept for the process
         int dev = 0;
+#if defined(STRATA_Q4_LITE)
+        if (multi_gpu && cudaGetDevice(&dev) == cudaSuccess) {
+#else
+        (void) multi_gpu;
         if (cudaGetDevice(&dev) == cudaSuccess) {
+#endif
             const std::lock_guard<std::mutex> lock(mu);
             Lane& l = lanes[dev];
             const size_t n = host_res.size();
