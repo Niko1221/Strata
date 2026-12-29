@@ -18,6 +18,11 @@ both are worth knowing before anyone else tries a Maxwell + Pascal pair:
    warm, 0.7% of the routed experts read remotely). Peer mode pays differently: the primary waits for the peer's result rows through
    host memory once per layer window, which is the whole -10% in decode.
 
+**[SETUP.md](SETUP.md)** in this folder is the step-by-step version of the configuration this box serves now, for anyone with the same
+two cards starting from a fresh clone: the toolchain workarounds, the build flags and why each one is needed here, the three
+model-preparation commands, the served configuration, the four opt-in switches and what they are worth, and the hard limits of the box.
+Everything below this line is how those values were chosen, not a recipe.
+
 Headline, the configuration in `run-config-2026-12-27.json` in this folder (a layer split; **43.0% of the 10,240 expert pairs resident
 across two 4 GB cards**): **cold prefill 128.2 tok/s, decode 19.32 tok/s cold and 22.32 tok/s warm** on a 1415-token prompt, both cards at
 99-100% device utilisation while decoding (2478 expert slots on the 1050 Ti and 1924 on the 970; 3875 MiB and 3713 MiB held). The same
@@ -749,6 +754,7 @@ the attribution table, measured now as a side effect of serving rather than as a
 
 | File | What |
 | --- | --- |
+| `SETUP.md` | the recipe for reproducing this setup from a fresh clone on the same hardware: prerequisites, build, model files, serving, the four switches, expected numbers, limits |
 | `measurements.json` | every arm: arguments, planned slots and VRAM, cold prefill, cold and warm decode, TTFT, engine version. The groups named `2p-…` are the second pass, with every repetition of every engine start and the answer hashes of the long prompt; the groups named `3p-pr11408…` are the PR #11408 A/Bs and their per-switch attribution, with `env_extra` per arm and the answer hash of every shape. The six `3p-pr11408e-*` groups additionally carry the `drafts accepted A of B` string the engine printed for each repetition, in a `drafts_accepted` field, which is what the drafting-off section is built from. 52 groups, 14558 lines, 359 KiB |
 | `run-config.json` | the configuration the box serves now (2026-12-28), as used with `terminal/serve/server.py --engine strata --config … --port 8001` |
 | `run-config-2026-12-28a.json` | the `main`-build configuration the 2026-12-28 served run (`serve-split-4222.log.gz`) used, kept as history |
