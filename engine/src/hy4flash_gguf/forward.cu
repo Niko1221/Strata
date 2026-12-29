@@ -3874,7 +3874,13 @@ struct ExpertSlices {
         // explicit `--pool-workers` and `STRATA_HY4_FLASH_CPU_WORKERS` overrides!
         const cpu::CpuTopology ctopo = cpu::detect_cpu_topology(/*skip_first=*/true, cpu::PoolAffinity::All);
         const auto wplan = ::strata::kernels::cpu::plan_pool_workers(cpu::pool_plan_input(ctopo));
+#if defined(_WIN32)
+        // Leave at least 2 cores free on Windows WDDM so CPU miss workers do not starve host/DMA threads.
+        const int wddm_cap = (wplan.cores >= 4) ? (wplan.cores - 2) : wplan.workers;
+        const int planned_w = std::max(1, std::min({wplan.workers, wddm_cap, std::max(4, at.cpu_miss_worker_cap)}));
+#else
         const int planned_w = std::max(1, std::min(wplan.workers, std::max(4, at.cpu_miss_worker_cap)));
+#endif
         const int workers = configured_cpu_workers > 0 ? configured_cpu_workers
                           : (parsed_cw > 0 ? parsed_cw : planned_w);
         cpu_experts = std::make_unique<CpuExperts>(workers);
