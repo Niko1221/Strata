@@ -2740,7 +2740,8 @@ class StrataEngine:
         # A read returning after a give-way keeps its slot. A retry after finding no slot does not.
         parked = after_epoch is not None
         # NCX recomputes reuse from free slots at handoff, including any evictions since arrival.
-        unread = int(plen) if getattr(self, "nemochonk_engine", False) else self._unread_tokens(prompt, plen)
+        unread = (self._unread_tokens(prompt, plen)
+                  if prompt is not None and not getattr(self, "nemochonk_engine", False) else int(plen))
         entry = [unread, time.monotonic() if arrival is None else arrival, new, prompt, cancel, parked]
 
         def eligible():
