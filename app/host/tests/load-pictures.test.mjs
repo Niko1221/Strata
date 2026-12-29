@@ -506,12 +506,14 @@ test('download source: Automatic until chosen; the choice is written where Contr
   try {
     const file = join(join(f.settingsFile, '..'), 'download-source.json');
     assert.equal(existsSync(file), false);
-    assert.deepEqual(f.native.downloadSource(), { source: 'auto', choices: ['auto', 'huggingface', 'modelscope'] });
+    assert.deepEqual(f.native.downloadSource(), { source: 'auto', choices: ['auto', 'huggingface', 'modelscope', 'hf-mirror'], updateFeed: '' });
     assert.equal(f.native.saveDownloadSource('modelscope').source, 'modelscope');
     assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), { download_source: 'modelscope' });
     assert.equal(f.native.downloadSource().source, 'modelscope');
     assert.equal(f.native.saveDownloadSource('HF').source, 'huggingface');
-    assert.throws(() => f.native.saveDownloadSource('mirror'), /Choose Automatic, Hugging Face or ModelScope/);
+    assert.equal(f.native.saveDownloadSource('mirror').source, 'hf-mirror');
+    assert.equal(f.native.saveDownloadSource('HF').source, 'huggingface');
+    assert.throws(() => f.native.saveDownloadSource('other-mirror'), /Choose Automatic, Hugging Face, ModelScope, or HF Mirror/);
     assert.equal(f.native.downloadSource().source, 'huggingface', 'a refused word changes nothing');
     writeFileSync(file, '{ not json');
     assert.equal(f.native.downloadSource().source, 'auto', 'an unreadable file is Automatic, as Control reads it');

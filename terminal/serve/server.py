@@ -9373,6 +9373,7 @@ class Service:
                                 and isinstance(segment_done, dict)
                                 and segment_done is not segment_before
                                 and segment_done.get("finish") == "stop"
+                                and not was_banned_step
                                 and not cancel.is_set() and not repeated and not looped
                                 and not wrap and not opens and not nonfinite):
                             finish = "stop"

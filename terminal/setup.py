@@ -4537,20 +4537,25 @@ def _model_download_candidates(orig_url: str, *, pin_here=None, expect=None) -> 
     explicit_hf = (os.environ.get("HF_ENDPOINT") or "").strip().rstrip("/")
     canon_hf = _canonical_hf_url(orig_url)
     pin_size = pin_here[0] if pin_here else (int(expect[0]) if expect and expect[0] else 0)
+    pin_sha = (pin_here[1] if pin_here else (str(expect[1]) if expect and len(expect) > 1 and expect[1] else "")).lower()
 
     if ms_mode:
         ms = ms_file(canon_hf or orig_url)
         out: list[tuple[str, tuple | None]] = []
         if ms is not None:
-            _ms_m = ms_meta(*ms, timeout=8) if pin_size else None
-            if _ms_m is not None and _ms_m[0] and _ms_m[0] != pin_size:
+            _ms_m = ms_meta(*ms, timeout=8) if (pin_size or pin_sha) else None
+            _ms_bad_size = _ms_m is not None and pin_size and _ms_m[0] and _ms_m[0] != pin_size
+            _ms_bad_sha = _ms_m is not None and pin_sha and _ms_m[1] and _ms_m[1].lower() != pin_sha
+            if _ms_bad_size:
                 warn(f"{orig_url.rsplit('/', 1)[-1]}: ModelScope's current copy is {_ms_m[0]:,} bytes, not the pinned {pin_size:,}; downloading it from {hf_endpoint()}")
+            elif _ms_bad_sha:
+                warn(f"{orig_url.rsplit('/', 1)[-1]}: ModelScope's published SHA-256 ({_ms_m[1][:12]}…) differs from the pinned file; downloading it from {hf_endpoint()}")
             elif ms_answers(ms_url(*ms), timeout=netpolicy.FIRST_CONNECT_S):
                 out.append((ms_url(*ms), ms))
             else:
                 warn(f"{orig_url.rsplit('/', 1)[-1]}: ModelScope does not answer; downloading it from {hf_endpoint()}")
         if canon_hf is None:
-            if not out:
+            if all(u != orig_url for u, _ in out):
                 out.append((orig_url, None))
             return out
         rehosted = hf_rehost(canon_hf)
@@ -4597,7 +4602,7 @@ def _model_download_candidates(orig_url: str, *, pin_here=None, expect=None) -> 
     return out
 
 
-def download(url, dst: Path, what=None, mirrors: tuple = (), expect: tuple | None = None, switch_below: float | None = None, min_parallel: int | None = None, also: tuple = (), also_note: str | None = None):
+def download(url, dst: Path, what=None, mirrors: tuple = (), expect: tuple | None = None, switch_below: float | None = None, min_parallel: int | None = None, also: tuple = (), also_note: str | None = None, rewrite_source: bool = True):
     """Resumable HTTP(S) download with a progress line; `file://` and plain paths are copied (tests, mirrors).
     A finished file gets a <name>.done mark, so a later run skips it without asking the server.
     `mirrors`: other addresses of the same bytes (a .part is continued from one of them, see _claim_part).  `expect` (size, SHA-256): the pin of a file whose
@@ -4665,7 +4670,7 @@ def download(url, dst: Path, what=None, mirrors: tuple = (), expect: tuple | Non
         ok(f"{what or dst.name} copied")
         return
 
-    candidates = _model_download_candidates(url, pin_here=pin_here, expect=expect)
+    candidates = _model_download_candidates(url, pin_here=pin_here, expect=expect) if rewrite_source else [(url, None)]
     # Build mirror set when file has a verified pin so .part chunks seamlessly continue across fallback mirrors
     cand_urls = tuple(u for u, _ in candidates)
     eff_mirrors = mirrors if mirrors else (cand_urls if (pin_here and len(cand_urls) > 1) else ())
@@ -4804,7 +4809,16 @@ def download(url, dst: Path, what=None, mirrors: tuple = (), expect: tuple | Non
         for side in (".chunks", ".src"):
             part.with_name(part.name + side).unlink(missing_ok=True)
         if pin:
-            verify_sha256(dst, *pin, repair=again, also=cand_also, also_note=cand_also_note)         # the fixed hash: a wrong file is repaired, else kept as .bad and setup stops
+            try:
+                verify_sha256(dst, *pin, repair=again, also=cand_also, also_note=cand_also_note)         # the fixed hash: a wrong file is repaired, else kept as .bad and setup stops
+            except SystemExit:
+                if has_fallback:
+                    warn(f"{label}: {netpolicy.host_of(cur_url)} served bytes that do not match the pinned SHA-256; switching to {netpolicy.host_of(candidates[cand_idx + 1][0])}")
+                    dst.unlink(missing_ok=True)
+                    bad.unlink(missing_ok=True)
+                    part.unlink(missing_ok=True)
+                    continue
+                raise
             drop_bad(dst)
         elif meta is not None and meta[1]:
             verify_sha256(dst, meta[0], meta[1], repair=again)   # ModelScope's published hash; kept in the finish mark
@@ -13438,7 +13452,7 @@ def qwen4_gguf_fetch(a, role: str, folder: Path, own: bool, build: str | None = 
             try:
                 dl_kw = {"also": earlier, "also_note": also_note} if earlier else {}
                 with next_source_follows(i + 1 < len(urls)):
-                    download(url, dst, base, mirrors=mirrors, expect=(size, sha) if size and sha else None, switch_below=switch if i == 0 else None, **dl_kw)
+                    download(url, dst, base, mirrors=mirrors, expect=(size, sha) if size and sha else None, switch_below=switch if i == 0 else None, rewrite_source=False, **dl_kw)
                 last = None
                 break
             except SourceTooSlow as e:                 # the other source was measured faster: the same file continues there, what came is kept

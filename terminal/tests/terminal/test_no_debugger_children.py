@@ -214,6 +214,7 @@ OTHER_PROGRAMS = {
     "strata_control/tune_machine.py": 3,       # sysctl, vm_stat, a probe
     "strata_cli/bench_facts.py": 1,            # a tool for the facts
     "strata_cli/launch/access.py": 5,          # tunnel programs, powershell, ps
+    "strata_control/hy4_flash.py": 2,          # xpu-smi and nvidia-smi free VRAM probes
 }
 
 _SUBPROCESS = {"Popen", "run", "call", "check_output", "check_call"}

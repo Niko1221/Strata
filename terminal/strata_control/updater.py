@@ -2710,7 +2710,8 @@ def _epoch_refresh_steps(ctx: Context, engine: bool) -> list:
             result.update(status="skipped", note="A model is running, so untouched model defaults refresh on the next update.")
             return result
         try:
-            import setup as setup_mod
+            import importlib
+            setup_mod = importlib.import_module("setup")
         except Exception:                                  # noqa: BLE001
             return None
         for path, cfg in stale:
