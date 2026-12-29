@@ -1238,11 +1238,23 @@ int64_t session_phase_limit_s(uint64_t bytes) {
 bool session_file_write(const std::string& path, const SavedConversation& meta, const std::vector<SessionKvSource>& kv,
                         const SessionFileIdentity& id, size_t& bytes, std::string& error,
                         const SessionWriteOptions& options, SessionStatus* status) {
+    if (meta.mongrel_kv_isolated) {
+        bytes = 0;
+        error = "MongrelKV-isolated conversations cannot be persisted to session files";
+        if (status) { *status = {}; status->error = SessionError::invalid; }
+        return false;
+    }
     return write_guarded(path, meta, &kv, id, bytes, error, options, status);
 }
 
 bool session_file_write(const std::string& path, const SavedConversation& image, const SessionFileIdentity& id,
                         size_t& bytes, std::string& error, const SessionWriteOptions& options, SessionStatus* status) {
+    if (image.mongrel_kv_isolated) {
+        bytes = 0;
+        error = "MongrelKV-isolated conversations cannot be persisted to session files";
+        if (status) { *status = {}; status->error = SessionError::invalid; }
+        return false;
+    }
     return write_guarded(path, image, nullptr, id, bytes, error, options, status);
 }
 

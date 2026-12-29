@@ -68,6 +68,10 @@
 #include "strata/core/device.hpp"
 #include "strata/core/remote_expert_opt.hpp"
 #include "strata/core/expert_cache.hpp"
+#ifdef STRATA_HAVE_MONGRELKV
+#include "strata/core/mongrelkv.hpp"
+#include "strata/kernels/gdn_pairing.hpp"
+#endif
 #include "strata/core/expert_nibble.hpp"
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/core/lookup_default.hpp"
@@ -1544,6 +1548,9 @@ struct Options {
     bool loop_cd_thinking = false;         ///< --loop-cd-thinking (gate LoopCD-Hidden to active <think>...</think> spans)
     int32_t loop_cd_think_start = 248068;  ///< --loop-cd-think-ids START END (<think>, default Qwen3.8-Flash-Next)
     int32_t loop_cd_think_end = 248069;    ///< --loop-cd-think-ids START END (</think>, default Qwen3.8-Flash-Next)
+#endif
+#ifdef STRATA_HAVE_MONGRELKV
+    strata::core::MongrelKvPolicy mongrelkv;   ///< Mindfall MongrelKV fail-closed security policy (disabled by default)
 #endif
 };
 
@@ -4940,6 +4947,39 @@ int main(int argc, char** argv) {
         else if (a == "--no-publish-kernel") o.no_publish_kernel = true;
         else if (a == "--no-fused-gdn") o.no_fused_gdn = true;
         else if (a == "--no-fast-select") o.no_fast_select = true;
+#ifdef STRATA_HAVE_MONGRELKV
+        else if (a == "--enable-mongrel-kv-dir") o.mongrelkv.allowed_dirs.push_back(next("--enable-mongrel-kv-dir"));
+        else if (a == "--mongrel-kv-allow-inline") o.mongrelkv.allow_inline_pages = true;
+        else if (a == "--mongrel-kv-max-inline-bytes") {
+            const long long v = std::atoll(next("--mongrel-kv-max-inline-bytes"));
+            if (v <= 0) { std::fprintf(stderr, "strata generate: --mongrel-kv-max-inline-bytes needs N > 0\n"); return 2; }
+            o.mongrelkv.max_inline_bytes = (size_t) std::min<unsigned long long>((unsigned long long) v, 256ull * 1024ull * 1024ull);
+        }
+        else if (a == "--mongrel-kv-hmac-key") o.mongrelkv.hmac_key = next("--mongrel-kv-hmac-key");
+        else if (a == "--mongrel-kv-hmac-key-file") {
+            const std::string p = next("--mongrel-kv-hmac-key-file");
+            std::ifstream kf(p, std::ios::binary);
+            if (!kf) { std::fprintf(stderr, "strata generate: cannot open --mongrel-kv-hmac-key-file '%s'\n", p.c_str()); return 2; }
+            std::string raw((std::istreambuf_iterator<char>(kf)), std::istreambuf_iterator<char>());
+            while (!raw.empty() && (raw.back() == '\n' || raw.back() == '\r')) raw.pop_back();
+            if (raw.empty()) { std::fprintf(stderr, "strata generate: --mongrel-kv-hmac-key-file '%s' is empty\n", p.c_str()); return 2; }
+            o.mongrelkv.hmac_key = std::move(raw);
+        }
+        else if (a == "--mongrel-kv-require-hmac") o.mongrelkv.require_hmac = true;
+        else if (a == "--mongrel-kv-system-prompt-sha256") o.mongrelkv.expected_system_prompt_sha256 = next("--mongrel-kv-system-prompt-sha256");
+        else if (a == "--mongrel-kv-require-system-prompt-sha256") o.mongrelkv.require_system_prompt_sha256 = true;
+        else if (a == "--mongrel-kv-base-fingerprint") o.mongrelkv.expected_base_fingerprint = next("--mongrel-kv-base-fingerprint");
+        else if (a == "--mongrel-kv-require-base-fingerprint") o.mongrelkv.require_base_fingerprint = true;
+        else if (a == "--mongrel-kv-expected-oscar-rv-folded") {
+            const std::string v = next("--mongrel-kv-expected-oscar-rv-folded");
+            if (v != "true" && v != "false") { std::fprintf(stderr, "strata generate: --mongrel-kv-expected-oscar-rv-folded takes true or false\n"); return 2; }
+            o.mongrelkv.check_is_oscar_rv_folded = true;
+            o.mongrelkv.expected_is_oscar_rv_folded = (v == "true");
+        }
+        else if (a == "--mongrel-kv-model-fingerprint") o.mongrelkv.expected_model_fingerprint = next("--mongrel-kv-model-fingerprint");
+        else if (a == "--mongrel-kv-tokenizer-fingerprint") o.mongrelkv.expected_tokenizer_fingerprint = next("--mongrel-kv-tokenizer-fingerprint");
+        else if (a == "--mongrel-kv-adapter-fingerprint") o.mongrelkv.expected_adapter_fingerprint = next("--mongrel-kv-adapter-fingerprint");
+#endif
         else {
             // An unknown flag is an ERROR and not a warning: a typo'd `--max-neww` that silently generated 16
             // tokens would look like a working run.
@@ -4949,6 +4989,16 @@ int main(int argc, char** argv) {
         }
         }
     }
+#ifdef STRATA_HAVE_MONGRELKV
+    if (o.mongrelkv.enabled() && !o.pack.empty()) {
+        std::string mk_fp_err;
+        if (strata::core::mongrelkv_apply_model_dir_base_fingerprint(o.pack, o.mongrelkv, mk_fp_err) !=
+            strata::core::MongrelKvStatus::Ok) {
+            std::fprintf(stderr, "strata generate: %s\n", mk_fp_err.c_str());
+            return 2;
+        }
+    }
+#endif
     {   // --ram-keep-gib W (or STRATA_RAM_KEEP_GIB, for a program that cannot pass the flag; the flag wins): the RAM to leave free.  It also
         // raises the headroom of the explicit RAM modes (--resident-budget-gib, --resident-experts) to at least W, unless
         // STRATA_RESIDENT_HEADROOM_GIB is set (that value wins).
@@ -18478,6 +18528,7 @@ int main(int argc, char** argv) {
         std::vector<int32_t> live;
         std::vector<ImgKey> live_imgs, req_imgs;
         bool live_ok = false;
+        bool live_mongrel_kv_isolated = false;
         // #879: a window met non-finite logits: the next request drops every cached state first and reads from token 0
         bool nan_flush = false;
         // #3465: the non-finite logits came in a window that reads the PROMPT's tail (the last few tokens, read through
@@ -22047,6 +22098,11 @@ int main(int argc, char** argv) {
             if (cudaGetDevice(&rdev) == cudaSuccess && strata::core::conversation_copy_stream_prewarm(rdev))
                 std::fprintf(stderr, "strata serve: conversation copy stream ready on GPU %d before the first request\n", rdev);
         }
+#ifdef STRATA_HAVE_MONGRELKV
+        if (o.mongrelkv.enabled())
+            std::printf("READY %lld stop hold holdb mongrel_kv\n", (long long) o.max_context);
+        else
+#endif
         std::printf("READY %lld stop hold holdb\n", (long long) o.max_context);   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
         std::fflush(stdout);
         std::string line;
@@ -27073,6 +27129,7 @@ int main(int argc, char** argv) {
                     continue;
                 }
                 if (save) {
+                    if (live_mongrel_kv_isolated) { refuse("MongrelKV-isolated sessions cannot be saved to disk"); continue; }
                     if (!live_ok || live.empty()) { refuse("no complete session to save"); continue; }
                     size_t bytes = 0, kept = 0;
                     double capture_ms = 0;
@@ -27251,6 +27308,7 @@ int main(int argc, char** argv) {
                     loop_key_cached = image.loop_key;
 #endif
                     live_ok = true;
+                    live_mongrel_kv_isolated = false;
                     if (nan_flush) {   // #879: the file replaced the poisoned session; the parked ones go (no slots here)
                         nan_flush = false;
                         const size_t n_parked = conversations.clear() + spill_clear();   // (the SSD tier's and the writer's too)
@@ -27345,6 +27403,14 @@ int main(int argc, char** argv) {
             // slot_read=1 (BGEN): the server takes DONE and BADM without a token, so the turn may be read in its slot
             // (STRATA_SLOT_READ, below).  Absent = the admission's first token on the main sessions, as before.
             bool req_slot_read = false;
+            // Mindfall MongrelKV per-request GEN keys (fail-closed when present; zero cost when absent).
+            bool req_mk_any = false;
+            std::string req_mk_path, req_mk_b64, req_mk_tenant = "default", req_mk_sha256, req_cache_salt;
+            long long req_mk_pos_offset = 0;
+            bool req_mk_has_crc32 = false;
+            uint32_t req_mk_crc32 = 0;
+            bool req_mk_parse_err = false;
+            std::string req_mk_parse_msg;
             if (endp != nullptr) {   // GENI takes the same keys (#75: image requests were always greedy); its
                                      // embedding file path is the first token without an =
                 for (;;) {
@@ -27417,6 +27483,33 @@ int main(int argc, char** argv) {
                             if (*qe != ',' && *qe != '\0') { req_img_keys.clear(); break; }
                         }
                     }
+                    else if (key == "mongrel_kv_path") { req_mk_any = true; req_mk_path = tok.substr(eq + 1); }
+                    else if (key == "mongrel_kv_b64") { req_mk_any = true; req_mk_b64 = tok.substr(eq + 1); }
+                    else if (key == "mongrel_kv_pos_offset") {
+                        req_mk_any = true;
+                        char* pe2 = nullptr;
+                        req_mk_pos_offset = std::strtoll(tok.c_str() + eq + 1, &pe2, 10);
+                        if (pe2 == tok.c_str() + eq + 1 || *pe2 != '\0' || req_mk_pos_offset < 0) {
+                            req_mk_parse_err = true;
+                            req_mk_parse_msg = "invalid mongrel_kv_pos_offset";
+                        }
+                    }
+                    else if (key == "mongrel_kv_tenant") { req_mk_any = true; req_mk_tenant = tok.substr(eq + 1); }
+                    else if (key == "mongrel_kv_crc32") {
+                        req_mk_any = true;
+                        const std::string v = tok.substr(eq + 1);
+                        char* ce = nullptr;
+                        const unsigned long long cv = std::strtoull(v.c_str(), &ce, v.size() == 8 ? 16 : 0);
+                        if (v.empty() || ce == v.c_str() || *ce != '\0' || cv > 0xFFFFFFFFull) {
+                            req_mk_parse_err = true;
+                            req_mk_parse_msg = "invalid mongrel_kv_crc32";
+                        } else {
+                            req_mk_has_crc32 = true;
+                            req_mk_crc32 = (uint32_t) cv;
+                        }
+                    }
+                    else if (key == "mongrel_kv_sha256") { req_mk_any = true; req_mk_sha256 = tok.substr(eq + 1); }
+                    else if (key == "cache_salt") { req_cache_salt = tok.substr(eq + 1); }
                     // unknown keys are skipped: the ids start at the first token without '='
                 }
             }
@@ -27489,6 +27582,162 @@ int main(int argc, char** argv) {
                 continue;
             }
             const int64_t n = (int64_t) ids.size();
+            (void) req_cache_salt;
+            std::optional<strata::core::SavedConversation> req_mk_conv;
+            if (req_mk_any) {
+                req_ckpt = 0;   // MongrelKV-injected sessions are never checkpointed or parked
+#ifndef STRATA_HAVE_MONGRELKV
+                (void) req_mk_parse_err; (void) req_mk_parse_msg; (void) req_mk_pos_offset;
+                (void) req_mk_has_crc32; (void) req_mk_crc32;
+                std::printf("ERR mongrel_kv:unsupported_architecture: this strata binary was built without MongrelKV support\n");
+                std::fflush(stdout);
+                continue;
+#else
+                if (req_mk_parse_err) {
+                    std::printf("ERR mongrel_kv:invalid_request: %s\n", req_mk_parse_msg.c_str());
+                    std::fflush(stdout);
+                    continue;
+                }
+                if (!o.mongrelkv.enabled()) {
+                    std::printf("ERR mongrel_kv:disabled: MongrelKV is disabled; start strata with --enable-mongrel-kv-dir\n");
+                    std::fflush(stdout);
+                    continue;
+                }
+                if (geni || !stages.empty() || multi_gpu || admit_slot >= 0) {
+                    std::printf("ERR mongrel_kv:unsupported_architecture: MongrelKV hydration requires single-device text GEN mode\n");
+                    std::fflush(stdout);
+                    continue;
+                }
+                if (req_mk_path.empty() == req_mk_b64.empty()) {
+                    std::printf("ERR mongrel_kv:invalid_request: specify exactly one of mongrel_kv_path or mongrel_kv_b64\n");
+                    std::fflush(stdout);
+                    continue;
+                }
+                strata::core::MongrelKvLoadRequest mk_req;
+                mk_req.is_inline = !req_mk_b64.empty();
+                mk_req.page_path = req_mk_path;
+                mk_req.pos_offset = req_mk_pos_offset;
+                mk_req.tenant_id = req_mk_tenant;
+                mk_req.check_crc32 = req_mk_has_crc32;
+                mk_req.expected_crc32 = req_mk_crc32;
+                mk_req.expected_sha256 = req_mk_sha256;
+                std::string mk_err;
+                if (mk_req.is_inline) {
+                    if (!strata::core::mongrelkv_base64_decode(req_mk_b64, o.mongrelkv.max_inline_bytes,
+                                                               mk_req.inline_bytes, mk_err)) {
+                        std::printf("ERR mongrel_kv:invalid_request: %s\n", mk_err.c_str());
+                        std::fflush(stdout);
+                        continue;
+                    }
+                }
+                strata::core::MongrelKvLoadedPage mk_loaded;
+                const auto load_st = strata::core::mongrelkv_load_and_verify(o.mongrelkv, mk_req, mk_loaded, mk_err);
+                if (load_st != strata::core::MongrelKvStatus::Ok) {
+                    std::printf("ERR mongrel_kv:%s: %s\n", strata::core::mongrelkv_status_name(load_st), mk_err.c_str());
+                    std::fflush(stdout);
+                    continue;
+                }
+                if (mk_loaded.format == strata::core::MongrelKvFormat::Mkkv) {
+                    const auto mst = strata::core::mongrelkv_validate_mkkv_fail_closed(
+                        mk_loaded.wire_bytes.data(), mk_loaded.wire_bytes.size(), mk_err);
+                    std::printf("ERR mongrel_kv:%s: %s\n", strata::core::mongrelkv_status_name(mst), mk_err.c_str());
+                    std::fflush(stdout);
+                    continue;
+                }
+                if (mk_loaded.format == strata::core::MongrelKvFormat::Chsp) {
+                    const auto cst = strata::core::mongrelkv_validate_chsp_fail_closed(
+                        mk_loaded.wire_bytes.data(), mk_loaded.wire_bytes.size(), o.mongrelkv, mk_err);
+                    std::printf("ERR mongrel_kv:%s: %s\n", strata::core::mongrelkv_status_name(cst), mk_err.c_str());
+                    std::fflush(stdout);
+                    continue;
+                }
+                // MHSP v1/v2 -> Strata SavedConversation hydration (fail-closed on incompatible runtime KV quant mode).
+                if (ss.qsa_alloc <= 0 || !ss.qsa_states) {
+                    std::printf("ERR mongrel_kv:unsupported_architecture: active Strata session has no QSA state\n");
+                    std::fflush(stdout);
+                    continue;
+                }
+                const auto& qst0 = ss.qsa_states[(size_t) ss.qsa_ord0];
+#if defined(STRATA_KV_FP8)
+                const bool kv_fp8_on = qst0.kv_int8 && strata::kernels::kv_fp8_enabled();
+#else
+                const bool kv_fp8_on = false;
+#endif
+                if (qst0.kv_hybrid || qst0.kv_q4 || qst0.kv_rot || qst0.idx_pooled_f16 ||
+                    qst0.kv_ring_cells > 0 || kv_fp8_on || strata::memory::snapshot_tag(qst0.storage) != 0) {
+                    std::printf("ERR mongrel_kv:unsupported_architecture: Strata MongrelKV MHSP requires --kv fp16 or non-rotated --kv int8\n");
+                    std::fflush(stdout);
+                    continue;
+                }
+                strata::bridge::HybridGeometry hgeom{};
+                hgeom.n_layers = (uint32_t) g.n_layers;
+                hgeom.n_gdn = (uint32_t) g.n_gdn_layers();
+                hgeom.n_qsa = (uint32_t) g.n_qsa_layers();
+                hgeom.gdn_hk = (uint32_t) g.ssm_k_heads;
+                hgeom.gdn_hv = (uint32_t) g.ssm_v_heads;
+                hgeom.gdn_dk = (uint32_t) g.ssm_state_size;
+                hgeom.gdn_dv = (uint32_t) g.ssm_state_size;
+                hgeom.conv_channels = (uint32_t) g.ssm_conv_channels;
+                hgeom.conv_hist = (uint32_t) (g.ssm_d_conv > 0 ? g.ssm_d_conv - 1 : 3);
+                hgeom.qsa_kv_heads = (uint32_t) g.n_head_kv;
+                hgeom.qsa_head_dim = (uint32_t) g.head_dim;
+                hgeom.rope_dims = (uint32_t) g.n_rot;
+                hgeom.idx_dim = (uint32_t) g.idx_key_dim;
+                hgeom.idx_block = (uint32_t) g.idx_block;
+                hgeom.d_embed = (uint32_t) g.n_embd;
+                hgeom.vocab = (uint32_t) n_vocab;
+                hgeom.ple_hist = (uint32_t) strata::kernels::NG_HIST;
+                hgeom.qsa_interval = (uint32_t) g.qsa_interval;
+
+                strata::core::Qwen4MhspOptions mhsp_opts;
+                mhsp_opts.gdn_state_row_head_col = true;
+#if defined(STRATA_GDN_PAIR_GROUPED)
+                mhsp_opts.gdn_pairing_tiled = false;
+#else
+                mhsp_opts.gdn_pairing_tiled = true;
+#endif
+                mhsp_opts.ple_hc_dim = (uint32_t) strata::kernels::NG_HC_DIM;
+                mhsp_opts.ple_conv_k = (uint32_t) strata::kernels::PLE_CONV_KERNEL;
+                mhsp_opts.ple_ngram = (uint32_t) strata::kernels::NGRAM_SIZE;
+                mhsp_opts.expect_ple_state = (ss.ple_hist != nullptr);
+                mhsp_opts.has_mtp = use_mtp;
+                mhsp_opts.verify_prefix_token_sha256 = true;
+                mhsp_opts.kv_page_size = strata::kernels::qsa_real_shapes().page_size;
+                mhsp_opts.target_kv_format = qst0.kv_int8 ? 1 : 0;
+                mhsp_opts.has_model_geometry_key = true;
+                mhsp_opts.model_geometry_key = {
+                    g.n_embd, g.n_layers, g.qsa_interval, g.ssm_state_size, g.ssm_k_heads,
+                    g.ssm_v_heads, g.ssm_d_conv, g.ssm_conv_channels, g.ssm_value_dim,
+                    g.n_head, g.n_head_kv, g.head_dim, g.idx_q_heads, g.idx_key_dim,
+                    g.hc, g.hc_lr, g.n_expert, g.n_ff};
+
+                strata::core::SavedConversation mk_conv;
+                strata::core::Qwen4MhspHydrationMeta mk_meta;
+                const auto hst = strata::core::mongrelkv_mhsp_to_saved_conversation(
+                    mk_loaded.wire_bytes.data(), mk_loaded.wire_bytes.size(),
+                    hgeom, mhsp_opts, req_mk_pos_offset, o.mongrelkv, mk_loaded.isolation_salt,
+                    mk_conv, mk_meta, mk_err);
+                if (hst != strata::core::MongrelKvStatus::Ok) {
+                    std::printf("ERR mongrel_kv:%s: %s\n", strata::core::mongrelkv_status_name(hst), mk_err.c_str());
+                    std::fflush(stdout);
+                    continue;
+                }
+                if ((int64_t) mk_conv.live.ids.size() >= n ||
+                    !std::equal(mk_conv.live.ids.begin(), mk_conv.live.ids.end(), ids.begin(),
+                                [](int32_t a, int64_t b) { return (int64_t) a == b; })) {
+                    std::printf("ERR mongrel_kv:invalid_request: prompt tokens must begin with the MHSP prefix plus >= 1 suffix token\n");
+                    std::fflush(stdout);
+                    continue;
+                }
+                if (!strata::core::conversation_snapshot_validate(
+                        mk_conv, ss, g, use_mtp ? &mtp.kv_state() : nullptr, mk_err)) {
+                    std::printf("ERR mongrel_kv:invalid_request: %s\n", mk_err.c_str());
+                    std::fflush(stdout);
+                    continue;
+                }
+                req_mk_conv.emplace(std::move(mk_conv));
+#endif
+            }
             // --draft auto: this request's drafter.  Without the DFlash2 drafter loaded every request uses the MTP, as before.
             uint64_t bandit_key = 0;
             if (use_df2 && o.draft_auto) {
@@ -27839,12 +28088,21 @@ int main(int argc, char** argv) {
                              n_checks == 1 ? "" : "s", n_parked, n_parked == 1 ? "" : "s", n_slots,
                              n_slots == 1 ? "" : "s", n_running, n_running == 1 ? "" : "s");
             }
+            // Any prior MongrelKV-isolated live session MUST be dropped before cache lookup/parking
+            // so standard requests never reuse, park, or alias a single cell of isolated state.
+            if (live_mongrel_kv_isolated) {
+                live_ok = false;
+                live.clear();
+                live_imgs.clear();
+                checks.clear();
+                live_mongrel_kv_isolated = false;
+            }
             int64_t resume = 0;
             bool from_live = false;
 #ifdef STRATA_WITH_LOOP
-            if (o.prompt_cache > 0 && want_cvec == cvec_cached && want_loop_key == loop_key_cached) {
+            if (!req_mk_conv && o.prompt_cache > 0 && want_cvec == cvec_cached && want_loop_key == loop_key_cached) {
 #else
-            if (o.prompt_cache > 0 && want_cvec == cvec_cached) {
+            if (!req_mk_conv && o.prompt_cache > 0 && want_cvec == cvec_cached) {
 #endif
                 if (live_ok && starts_with(live, live_imgs)) { resume = (int64_t) live.size(); from_live = true; }
                 for (const ConvCheckpoint& c : checks)
@@ -27888,7 +28146,7 @@ int main(int argc, char** argv) {
             ConvCheckpoint::PromptPlan resume_plan;
             int64_t resume_plan_at = -1, resume_plan_end = -1;   // where it goes on, and the segment end it needs
             const ConvCheckpoint* slot_ck = nullptr;   // the slot's checkpoint the prompt continues from (else its end)
-            if (o.prompt_cache > 0 && req_imgs.empty())
+            if (!req_mk_conv && o.prompt_cache > 0 && req_imgs.empty())
                 for (int b = 0; b < (int) bs.size(); ++b) {
                     const BSlot& sl = bs[(size_t) b];
                     const bool idle_source = !sl.active && sl.cached;
@@ -27944,9 +28202,9 @@ int main(int argc, char** argv) {
                 }
             }
 #ifdef STRATA_WITH_LOOP
-            auto parked = conversations.best(ids, req_imgs, want_cvec, want_loop_key);   // (found again when the SSD read evicts)
+            auto parked = req_mk_conv ? strata::core::ConversationCache::Match{} : conversations.best(ids, req_imgs, want_cvec, want_loop_key);   // (found again when the SSD read evicts)
 #else
-            auto parked = conversations.best(ids, req_imgs, want_cvec);   // (found again when the SSD read evicts)
+            auto parked = req_mk_conv ? strata::core::ConversationCache::Match{} : conversations.best(ids, req_imgs, want_cvec);   // (found again when the SSD read evicts)
 #endif
             // STRATA_SLOT_READ (opt-in: =1, with STRATA_PIPED_MTP; asked for by the server with slot_read=1, which then
             // takes DONE and BADM without a token): the next turn of the conversation an idle slot holds is read IN
@@ -28210,19 +28468,17 @@ int main(int argc, char** argv) {
                 if (!fits) continue;
             }
             std::optional<strata::core::SavedConversation> incoming;
-            // A checkpoint inside ANOTHER parked conversation (a sibling subagent's system prompt and tools, say) is
-            // borrowed: its K/V up to there and the checkpoint come over, and that conversation stays parked for its
-            // own next turn (ConversationCache::borrows).  Everything else is taken whole, as before.
-            // (a layer split restores whole stage images only, so it never borrows; a batch slot that holds a longer
-            // start of this prompt wins as before)
-            // The SSD tier (P2): a spilled conversation that gives this prompt a longer start than the session, a batch slot and
-            // every RAM entry is read back (the session RESTORE's limits and RAM check); one that does not read back is dropped
-            // and the RAM tier's choice stands.  Never borrowed from (it comes back whole).
             bool from_ssd = false;
             strata::core::ConversationCache::Match taken = parked;   // the match whose image is restored: RAM's, or the SSD tier's
+            if (req_mk_conv) {
+                taken = strata::core::ConversationCache::Match{SIZE_MAX, (int64_t) req_mk_conv->live.ids.size(), true, 0};
+                incoming.emplace(std::move(*req_mk_conv));
+                req_mk_conv.reset();
+                from_ssd = true;   // Bypass RAM/SSD/slot lookup, borrow, and swap exchange
+            }
             // 2c: a conversation the background writer still holds is still in RAM: when it serves this prompt best it is taken
             // back as it is (waiting for the one write in flight, if it is that one) and its SSD copy dropped - no read.
-            if (spill_writer && stages.empty()) {
+            if (!from_ssd && spill_writer && stages.empty()) {
                 const int64_t floor_tokens = std::max({resume, slot_tokens, parked.tokens});
                 int64_t held = 0;
                 spill_writer->for_each_held([&](const strata::core::SavedConversation& s) {
@@ -28440,6 +28696,12 @@ int main(int argc, char** argv) {
             }
             if (incoming && !strata::core::conversation_snapshot_validate(*incoming, active_ss(0), g,
                     use_mtp && (stages.empty() || mtp_first) ? &active_mtp().kv_state() : nullptr, err)) {
+                if (req_mk_any) {
+                    std::printf("ERR mongrel_kv:invalid_request: %s\n", err.c_str());
+                    std::fflush(stdout);
+                    err.clear();
+                    continue;
+                }
                 std::fprintf(stderr, "strata serve: conversation cache: discard invalid snapshot (%s)\n", err.c_str());
                 incoming.reset();
                 err.clear();
@@ -28477,6 +28739,13 @@ int main(int argc, char** argv) {
                 if (sampled &&
                     !strata::program::conv_cache::restore_fits(restore_free.data(), restore_ready.data(), restore_free.size(),
                                                                strata::program::conv_cache::kRestoreFirstUseMib << 20)) {
+                    if (req_mk_any) {
+                        std::printf("ERR mongrel_kv:capacity_exceeded: insufficient free VRAM to restore MongrelKV snapshot\n");
+                        std::fflush(stdout);
+                        incoming.reset();
+                        err.clear();
+                        continue;
+                    }
                     for (size_t k = 0; k < restore_free.size(); ++k)
                         if (!restore_ready[k] && restore_free[k] < (strata::program::conv_cache::kRestoreFirstUseMib << 20)) tight = (int) k;
                     std::fprintf(stderr, "strata serve: conversation cache: skip restore (%s has %lld MiB free and no copy stream "
@@ -29183,7 +29452,10 @@ int main(int argc, char** argv) {
 #endif
                 resume = taken.tokens;   // (parked.tokens unless the image came from the SSD tier)
                 from_live = taken.live;
-                if (!swapped_parked && ::strata::program::RuntimeConfig::value("STRATA_SNAPSHOT_FULL_CAPTURE") == nullptr) {
+                if (req_mk_any) {
+                    live_mongrel_kv_isolated = true;
+                }
+                if (!req_mk_any && !swapped_parked && ::strata::program::RuntimeConfig::value("STRATA_SNAPSHOT_FULL_CAPTURE") == nullptr) {
                     std::vector<std::vector<strata::core::ConversationKv>> stage_kv;   // every stage's, for its next park
                     for (auto& si : incoming->stage_images) stage_kv.push_back(std::move(si.kv));
 #ifdef STRATA_WITH_LOOP
@@ -35658,7 +35930,7 @@ int main(int argc, char** argv) {
                 // (the checkpoints taken while reading it are still good)
                 live.swap(consumed);
                 live_imgs = imgs_below(req_imgs, (int64_t) live.size());
-                live_ok = o.prompt_cache > 0 && req_ckpt;   // ckpt=0: nothing to continue or park (#830)
+                live_ok = o.prompt_cache > 0 && req_ckpt && !req_mk_any;   // ckpt=0 / MongrelKV: nothing to continue or park (#830)
                 if (nf_hit || solo_mtp_oom_skip) live_ok = false;   // #879 / incomplete draft KV after pool pressure
                 if (live_ok) {
                     if (auto* mb = mtp_shared_binding()) {
@@ -35667,7 +35939,7 @@ int main(int argc, char** argv) {
                             live_ok = false;
                     }
                 }
-            } else if (!nf_hit && pp_exact && pp_reached > 0 && o.prompt_cache > 0 && req_ckpt &&
+            } else if (!nf_hit && !req_mk_any && pp_exact && pp_reached > 0 && o.prompt_cache > 0 && req_ckpt &&
                        pp_reached <= (int64_t) cur.size()) {
                 // #1620: stopped between two windows (or before the first token was read): the session is exactly at
                 // pp_reached, so it stays the live conversation - the next request continues from it or parks it.

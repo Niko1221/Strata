@@ -65,11 +65,13 @@ struct KvPageHashKey {
     uint64_t parent_hash = 0;
     uint64_t tokens_hash = 0;
     uint64_t image_digest = 0; // 0 for text-only pages; non-zero isolates image prefixes safely
+    uint64_t isolation_tag = 0; // 0 for standard requests; non-zero isolates MongrelKV namespaces
 
     bool operator==(const KvPageHashKey& o) const noexcept {
         return parent_hash == o.parent_hash &&
                tokens_hash == o.tokens_hash &&
-               image_digest == o.image_digest;
+               image_digest == o.image_digest &&
+               isolation_tag == o.isolation_tag;
     }
 };
 
@@ -77,6 +79,9 @@ struct KvPageHashKeyHasher {
     size_t operator()(const KvPageHashKey& k) const noexcept {
         uint64_t h = k.parent_hash ^ (k.tokens_hash * 0x9e3779b97f4a7c15ull);
         h ^= (k.image_digest + 0x517cc1b727220a95ull + (h << 6) + (h >> 2));
+        if (k.isolation_tag != 0) {
+            h ^= (k.isolation_tag + 0x94d049bb133111ebull + (h << 6) + (h >> 2));
+        }
         return static_cast<size_t>(h);
     }
 };
@@ -110,6 +115,8 @@ struct SharedKvPageCore {
     std::vector<KvPendingRelease> pending_releases;
     std::vector<int32_t> page_tables;     // [max_slots * max_pages_per_slot], -1 = unmapped
     std::vector<int64_t> active_pages;    // [max_slots]
+    std::vector<uint8_t> slot_isolated;   // [max_slots]: 1 when slot holds MongrelKV-hydrated state
+    std::vector<uint64_t> slot_isolation_tag; // [max_slots]: cryptographic isolation tag (0 = standard)
 
     // Radix prefix cache: hash(parent, tokens, image_digest) -> phys_page
     std::unordered_map<KvPageHashKey, int32_t, KvPageHashKeyHasher> radix_map;
@@ -145,6 +152,8 @@ struct SharedKvPageCore {
         pending_releases.clear();
         page_tables.assign(static_cast<size_t>(max_slots * max_pages_per_slot), -1);
         active_pages.assign(static_cast<size_t>(max_slots), 0);
+        slot_isolated.assign(static_cast<size_t>(max_slots), 0u);
+        slot_isolation_tag.assign(static_cast<size_t>(max_slots), 0ull);
 
         radix_map.clear();
         phys_key.assign(static_cast<size_t>(total_pages), KvPageHashKey{});
@@ -174,6 +183,22 @@ struct SharedKvPageCore {
 
     int64_t free_pages() const noexcept {
         return static_cast<int64_t>(free_list.size());
+    }
+
+    void set_slot_isolated(int slot, bool isolated, uint64_t tag = 0) noexcept {
+        if (slot < 0 || slot >= max_slots) return;
+        slot_isolated[static_cast<size_t>(slot)] = isolated ? 1u : 0u;
+        slot_isolation_tag[static_cast<size_t>(slot)] = isolated ? (tag ? tag : 1ull) : 0ull;
+    }
+
+    bool is_slot_isolated(int slot) const noexcept {
+        if (slot < 0 || slot >= max_slots) return false;
+        return slot_isolated[static_cast<size_t>(slot)] != 0u;
+    }
+
+    uint64_t isolation_tag_of(int slot) const noexcept {
+        if (slot < 0 || slot >= max_slots) return 0ull;
+        return slot_isolation_tag[static_cast<size_t>(slot)];
     }
 
     // Exact physical pages prepare_write would allocate for [pos0, pos0 + n_tokens), or -1 if invalid.
@@ -346,6 +371,10 @@ struct SharedKvPageCore {
             err = "glimmer_kv_pool: share_prefix invalid slot";
             return false;
         }
+        if (is_slot_isolated(from_slot) || is_slot_isolated(to_slot)) {
+            err = "glimmer_kv_pool: share_prefix refused across MongrelKV-isolated slot";
+            return false;
+        }
         if (n_pages_out > max_pages_per_slot) {
             err = "glimmer_kv_pool: share_prefix page count exceeds max_pages_per_slot";
             return false;
@@ -375,6 +404,7 @@ struct SharedKvPageCore {
     int64_t publish_radix_prefix(int slot, const int32_t* tokens, int64_t n_tokens,
                                  const uint64_t* page_image_digests = nullptr) {
         if (slot < 0 || slot >= max_slots || !tokens || n_tokens < page_size) return 0;
+        if (is_slot_isolated(slot)) return 0; // MongrelKV-hydrated slots never publish into text radix cache
         const int64_t n_full = n_tokens / page_size;
         const int32_t* pt = slot_pt(slot);
         int64_t inserted = 0;
@@ -405,6 +435,7 @@ struct SharedKvPageCore {
                                         const uint64_t* page_image_digests = nullptr,
                                         uint64_t defer_fence = 0) {
         if (slot < 0 || slot >= max_slots || !tokens || n_tokens < page_size) return 0;
+        if (is_slot_isolated(slot)) return 0; // MongrelKV-hydrated slots never alias standard text radix entries
         const int64_t n_full = std::min<int64_t>(n_tokens / page_size, max_pages_per_slot);
         std::vector<int32_t> matched;
         matched.reserve(static_cast<size_t>(n_full));

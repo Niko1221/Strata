@@ -127,6 +127,9 @@ struct ConversationKvReuse {
     // Loop execution mode compatibility key (0 when --loop-adapter is off; prevents cross-mode K/V reuse).
     uint64_t loop_key = 0;
 #endif
+    // Mindfall MongrelKV prefix/slot cache isolation (false/0 on standard path: zero overhead when disabled).
+    bool mongrel_kv_isolated = false;
+    uint64_t cache_isolation_tag = 0;
     size_t bytes() const {
         size_t n = kv.capacity() * sizeof(ConversationKv) + stages.capacity() * sizeof(ConversationKvReuse) +
                    ids.capacity() * sizeof(int32_t);
@@ -242,6 +245,9 @@ struct SavedConversation {
 #ifdef STRATA_WITH_LOOP
     uint64_t loop_key = 0; // looped adapter execution mode key (0 = stock, 1 = T=1 bypass, >=2 = looped config hash)
 #endif
+    // Mindfall MongrelKV isolation: injected conversations are never parked, matched, reused, or persisted to disk.
+    bool mongrel_kv_isolated = false;
+    uint64_t cache_isolation_tag = 0;
     // STRATA_CONV_CACHE_GDSF metadata (only read/updated when GDSF is enabled; placed before pending/live_pending).
     uint64_t gdsf_touched = 0;
     uint32_t gdsf_hits = 0;
@@ -446,6 +452,7 @@ public:
     ConversationKvReuse take_reuse_for(const std::vector<Token>& live) {
 #endif
         ConversationKvReuse r = std::exchange(reuse_, {});
+        if (r.mongrel_kv_isolated) return {};
 #ifdef STRATA_WITH_LOOP
         if (r.loop_key != loop_key) return {};
 #endif
@@ -463,10 +470,10 @@ public:
     template<class Token>
 #ifdef STRATA_WITH_LOOP
     bool has_reuse_for(const std::vector<Token>& live, uint64_t loop_key = 0) const {
-        return retained_tokens() > 0 && reuse_.loop_key == loop_key && !reuse_.ids.empty() && !live.empty() &&
+        return !reuse_.mongrel_kv_isolated && retained_tokens() > 0 && reuse_.loop_key == loop_key && !reuse_.ids.empty() && !live.empty() &&
 #else
     bool has_reuse_for(const std::vector<Token>& live) const {
-        return retained_tokens() > 0 && !reuse_.ids.empty() && !live.empty() &&
+        return !reuse_.mongrel_kv_isolated && retained_tokens() > 0 && !reuse_.ids.empty() && !live.empty() &&
 #endif
                (int64_t) reuse_.ids.front() == (int64_t) live.front();
     }
@@ -487,6 +494,7 @@ public:
         // already-active state when that offers the same prefix length.
         for (size_t i = entries_.size(); i-- > 0;) {
             const auto& e = entries_[i];
+            if (e.mongrel_kv_isolated) continue;
 #ifdef STRATA_WITH_LOOP
             if (e.cvec != cvec || e.loop_key != loop_key) continue;
 #else
@@ -512,6 +520,7 @@ public:
     bool holds(const std::vector<Token>& ids, const std::vector<ConversationImageKey>& images, bool cvec) const {
 #endif
         for (const auto& e : entries_) {
+            if (e.mongrel_kv_isolated) continue;
 #ifdef STRATA_WITH_LOOP
             if (e.cvec != cvec || e.loop_key != loop_key) continue;
 #else
@@ -812,6 +821,7 @@ public:
     }
 
     bool put(SavedConversation&& image, size_t held = 0) {
+        if (image.mongrel_kv_isolated) return false;
         const size_t n = image.bytes();
         if (!enabled() || held > budget_ || n > budget_ - held) return false;   // make_room's refusal, first
         bool had_sup = false;
@@ -840,6 +850,7 @@ public:
 
     // Exchange publication must finish every fallible step before removing old entries.
     bool put_exchanged(SavedConversation&& image, size_t held = 0) {
+        if (image.mongrel_kv_isolated) return false;
         const size_t n = image.bytes();
         if (!can_fit(n, held)) return false;
         static_assert(std::is_nothrow_move_constructible_v<SavedConversation> &&

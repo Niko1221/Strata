@@ -390,6 +390,10 @@ public:
     /// lock, under a budget reserved for it.
     bool put(const SavedConversation& image, const SessionFileIdentity& id, std::string& error,
              uint64_t* serial_out = nullptr, const SessionWriteOptions& write_opts = {}) {
+        if (image.mongrel_kv_isolated) {
+            error = "MongrelKV-isolated conversations are never spilled to SSD";
+            return false;
+        }
         const uint64_t need = (uint64_t) image.bytes() + (uint64_t(1) << 20);   // the payload and the file's own tables
         uint64_t serial = 0;
         std::filesystem::path f;
