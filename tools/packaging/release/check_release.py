@@ -46,6 +46,61 @@ def manifest_sha(tgz: Path):
     return None
 
 
+def archive_build_info(path: Path) -> dict | None:
+    """Read BUILD.json from an engine package archive (.tar.gz or .zip); None if absent or unreadable."""
+    try:
+        if str(path).lower().endswith(".zip"):
+            import zipfile
+            with zipfile.ZipFile(path) as z:
+                for n in z.namelist():
+                    if n.rsplit("/", 1)[-1] == "BUILD.json":
+                        data = json.loads(z.read(n).decode("utf-8-sig"))
+                        return data if isinstance(data, dict) else None
+        else:
+            with tarfile.open(path, "r:*") as t:
+                for m in t:
+                    if m.isfile() and m.name.rsplit("/", 1)[-1] == "BUILD.json":
+                        data = json.loads(t.extractfile(m).read().decode("utf-8-sig"))
+                        return data if isinstance(data, dict) else None
+    except (OSError, ValueError, tarfile.TarError):
+        return None
+    return None
+
+
+def q4_lite_build_info_problems(fname: str, entry, archive_path: Path) -> list[str]:
+    """A5 (#11491): release-gate check for q4_lite engine archives.
+
+    Refuses:
+      - CUDA / SYCL x86_64 and linux-aarch64 q4_lite packages with missing or `< 128` `verify_max_t`;
+      - Non-Metal (CUDA / HIP / SYCL) q4_lite packages with `verify_max_t > 8` missing a truthy
+        `kv_stream_chunk_guard` (A3 guard). Apple Metal UMA does not stream KV and is exempt.
+    """
+    if getattr(entry, "shape", None) != "q4_lite":
+        return []
+    info = archive_build_info(archive_path)
+    label = getattr(entry, "url", archive_path.name)
+    if not isinstance(info, dict):
+        return ["%s: %s (q4_lite) has no readable BUILD.json" % (fname, label)]
+    bad: list[str] = []
+    wmax = info.get("verify_max_t")
+    wmax_int = wmax if isinstance(wmax, int) and not isinstance(wmax, bool) else None
+    plat = str(getattr(entry, "platform", "") or "").lower()
+    backend = str(getattr(entry, "backend", "") or "").lower()
+    if plat in ("windows-x86_64", "linux-x86_64", "linux-aarch64") and backend in ("cuda", "sycl"):
+        if wmax_int is None or wmax_int < 128:
+            bad.append("%s: %s (q4_lite %s %s) has verify_max_t=%r < 128 (A5 release gate requires >= 128)" % (
+                fname, label, plat, backend, wmax))
+    if backend != "metal" and wmax_int is not None and wmax_int > 8:
+        guard = info.get("kv_stream_chunk_guard")
+        guard_ok = (guard is True) or (isinstance(guard, int) and not isinstance(guard, bool) and guard >= 1) or (
+            isinstance(guard, str) and guard.strip().lower() in ("1", "true", "yes", "on")
+        )
+        if not guard_ok:
+            bad.append("%s: %s (q4_lite, verify_max_t=%d > 8) is missing kv_stream_chunk_guard in BUILD.json (A3/A5 release gate)" % (
+                fname, label, wmax_int))
+    return bad
+
+
 def head_length(url):
     req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "strata-release-check"})
     with urllib.request.urlopen(req, timeout=60) as r:
@@ -187,6 +242,8 @@ def check(up: Path, plan: dict, pub=None, heads=False, src=None, win_folder=None
                 missing_bmg = [a for a in ("bmg-g31", "bmg-g21") if a not in e.archs]
                 if missing_bmg:
                     bad.append("%s: %s archs %s missing %s (%s SYCL q4_lite must include bmg-g31 and bmg-g21)" % (fname, e.url, list(e.archs), ", ".join(missing_bmg), e.platform))
+            if e.shape == "q4_lite" and not (rule is not None and rule["tag"] == plan["tag"] and e.version == rule["version"]):
+                bad += q4_lite_build_info_problems(fname, e, p)
         for c in f.control:
             p = up / c.url
             entry_sha[c.url] = c.sha256

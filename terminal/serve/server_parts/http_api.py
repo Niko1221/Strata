@@ -346,7 +346,9 @@ def shared_preserve(shared: dict) -> bool | None:
     return None
 
 
-def load_shared_settings(path, warn=print, *, hy4: bool = False, muse: bool = False) -> dict:
+def load_shared_settings(path, warn=print, *, hy4: bool = False, qwen4: bool = False,
+                         ling32: bool = False, nemochonk: bool = False, muse: bool = False,
+                         dsv41: bool = False) -> dict:
     """The Chat settings kept next to a config between starts, read so that one bad key cannot erase the others.
 
     The strict reader below belongs to POST /settings, where a client is there to be told which key is wrong and can
@@ -371,14 +373,15 @@ def load_shared_settings(path, warn=print, *, hy4: bool = False, muse: bool = Fa
     out = {}
     for key, value in doc.items():
         try:
-            out.update(clean_shared_defaults({key: value}, hy4=hy4, muse=muse))
+            out.update(clean_shared_defaults({key: value}, hy4=hy4, qwen4=qwen4, ling32=ling32,
+                                             nemochonk=nemochonk, muse=muse, dsv41=dsv41))
         except ValueError as e:
             warn(f"[strata] one Chat setting in {path} is skipped ({e}); the others still apply")
     return out
 
 
 def clean_shared_defaults(d, hy4: bool = False, qwen4: bool = False, ling32: bool = False, nemochonk: bool = False,
-                          muse: bool = False) -> dict:
+                          muse: bool = False, dsv41: bool = False) -> dict:
     """The Chat settings other apps get (POST /settings): only known keys, each checked; ValueError names a bad one."""
     if d is None:
         return {}
@@ -390,16 +393,19 @@ def clean_shared_defaults(d, hy4: bool = False, qwen4: bool = False, ling32: boo
             continue
         number = isinstance(value, (int, float)) and not isinstance(value, bool)
         if key == "reasoning_effort":
+            if dsv41 and isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= 100:
+                out[key] = value
+                continue
             if value is False or (isinstance(value, str) and value.strip().lower() in ("off", "false", "disabled")):
                 value = "none"                                  # Off in the words a config or a client writes (the run-config check of the app accepts off): the one word the server keeps is none
-            elif (hy4 or nemochonk) and value == "xhigh":
+            elif (hy4 or nemochonk or dsv41) and value == "xhigh":
                 value = "max"
             elif hy4 and value == "no_think":
                 value = "none"
             elif (qwen4 or muse) and value == "max":
                 value = "xhigh"                                 # (the app's check accepts max for Qwen4/Muse; the request side maps it the same way)
-            if value not in ("none", "low", "medium", "high") + (("max",) if hy4 or ling32 or nemochonk else ()) + (("xhigh",) if qwen4 or muse else ()):    # Hy4's template also has max (so does Ling's config check); Qwen4 and Muse have xhigh
-                raise ValueError("reasoning_effort: none, off, low, medium, high or max" if hy4 or ling32 or nemochonk
+            if value not in ("none", "low", "medium", "high") + (("max",) if hy4 or ling32 or nemochonk or dsv41 else ()) + (("xhigh",) if qwen4 or muse else ()):    # Hy4/DSV4.1 templates also have max (so does Ling/NemoChonk); Qwen4 and Muse have xhigh
+                raise ValueError("reasoning_effort: none, off, low, medium, high or max" if hy4 or ling32 or nemochonk or dsv41
                                  else "reasoning_effort: none, off, low, medium, high or xhigh" if qwen4 or muse
                                  else "reasoning_effort: none, off, low, medium or high")
         elif key == "temperature":

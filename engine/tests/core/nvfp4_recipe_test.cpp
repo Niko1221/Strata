@@ -54,9 +54,15 @@ void test_dispatch_classification() {
     // Non-NVFP4 tensor -> NotNvfp4
     assert(classify_nvfp4_tensor(q4_k, 12, true, 0.25f) == Nvfp4Dispatch::NotNvfp4);
 
-    // Blackwell sm_120 with finite positive <stem>.input_scale -> CalibratedW4A4
+    // Blackwell sm_120 / sm_121 with finite positive <stem>.input_scale -> CalibratedW4A4
     assert(classify_nvfp4_tensor(nvfp4, 12, true, 0.015625f) == Nvfp4Dispatch::CalibratedW4A4);
-    assert(classify_nvfp4_tensor(nvfp4, 10, true, 1.0f) == Nvfp4Dispatch::CalibratedW4A4);
+    assert(classify_nvfp4_tensor(nvfp4, 120, true, 0.015625f) == Nvfp4Dispatch::CalibratedW4A4);
+    assert(classify_nvfp4_tensor(nvfp4, 121, true, 0.015625f) == Nvfp4Dispatch::CalibratedW4A4);
+
+    // Datacenter Blackwell sm_100 / sm_103 lacks warp mxf4nvf4 -> FallbackW4A8
+    assert(classify_nvfp4_tensor(nvfp4, 10, true, 1.0f) == Nvfp4Dispatch::FallbackW4A8);
+    assert(classify_nvfp4_tensor(nvfp4, 100, true, 1.0f) == Nvfp4Dispatch::FallbackW4A8);
+    assert(classify_nvfp4_tensor(nvfp4, 103, true, 1.0f) == Nvfp4Dispatch::FallbackW4A8);
 
     // Missing <stem>.input_scale on sm_120 -> MUST fall back to W4A8, NEVER uncalibrated W4A4!
     assert(classify_nvfp4_tensor(nvfp4, 12, false, 0.0f) == Nvfp4Dispatch::FallbackW4A8);

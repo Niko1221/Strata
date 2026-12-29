@@ -73,7 +73,6 @@ terminal/ref/tqp/tqp_ref_c.c
 terminal/tools/gen_quant_header.py
 terminal/tools/image/sdcpp_native/qi21-native.cu
 terminal/tools/pack_layer.py
-terminal/tools/strata_tokenizer.py
 terminal/tools/test_quant_header_names.py
 terminal/tools/tqp_ref.py
 tools/check_vendored.py

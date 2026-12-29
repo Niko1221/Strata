@@ -70,15 +70,15 @@ await page.screenshot({ path: `${OUT}/3-sent.png` });
 
 // 5. the OFF switch in Settings > Models
 await page.getByText('More', { exact: true }).first().click();
-await page.getByText('Settings', { exact: true }).first().click();
+await page.getByRole('menuitem', { name: 'Settings', exact: true }).click();
 await page.locator('#settings-tab-Models').click();
 await page.locator('#settings-panel-Models').getByRole('button', { name: /Edit/ }).first().click();
-const box = page.locator('#settings-panel-Models .provider-selected input[type=checkbox]').first();
+const box = page.locator('.provider-dialog .provider-selected input[type=checkbox]').first();
 await box.scrollIntoViewIfNeeded();
 ok('off switch: on by default', await box.isChecked());
 await page.screenshot({ path: `${OUT}/4-settings-on.png` });
 await box.uncheck();
-await page.locator('#settings-panel-Models').getByRole('button', { name: 'Apply' }).first().click();
+await page.locator('.provider-dialog').getByRole('button', { name: 'Save connection' }).first().click();
 await page.waitForTimeout(1000);
 const saved = (await api('/api/model-providers')).body.connections.find(c => c.id === connection.id).models[0];
 ok('off switch: saved as off', saved.vision === false && saved.reads === false, JSON.stringify({ vision: saved.vision, reads: saved.reads }));

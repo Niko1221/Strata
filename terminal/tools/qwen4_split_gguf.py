@@ -22,10 +22,17 @@ alone, with those tensors apart.  This tool writes one GGUF that is exactly that
     50-byte IQ1_S block maps to one 56-byte IQ1_M block that repeats its scale and sign (iq1s_to_iq1m).  Without the
     flag every tensor is copied as before, and the tool prints a one-line note when it copied routed IQ1_S experts.
 
+  * trailing singleton dims are trimmed on write: some community converters (the Agentic387 fine-tune) store
+    every copied tensor as n_dims 4 with trailing 1s; the engine's loaders ask for the official shapes
+    (token_embd.weight is checked to be exactly 2-D), and a trailing 1 adds no bytes, so the output is the
+    same data with the shapes trimmed.
+
     python tools/qwen4_split_gguf.py --gguf model-00001-of-00002.gguf --out model-trunk40.gguf
 
 The output is a normal single-shard GGUF.  Use it as `--native` (and `--native-dense-gguf` where that is wanted);
-`--ple-gguf` keeps pointing at the original shard 1 so the PLE table is still found in shard 2.
+`--ple-gguf` keeps pointing at the original shard 1 so the PLE table is still found in shard 2.  It is written as
+`<out>.part` and renamed to `<out>` once whole, so a run stopped part way never leaves a short file under the name
+setup reuses.
 """
 from __future__ import annotations
 import sys
@@ -35,6 +42,7 @@ if sys.platform == "win32":
     sys.modules["_wmi"] = None
 
 import argparse
+import os
 import re
 import sys
 from pathlib import Path
@@ -126,6 +134,29 @@ def iq1s_tensor_to_iq1m(data: np.ndarray, chunk_blocks: int = 1 << 16) -> np.nda
     return out.reshape(*data.shape[:-1], data.shape[-1] // IQ1_S_BYTES * IQ1_M_BYTES)
 
 
+def trimmed(data: np.ndarray, dims, tensor_type) -> np.ndarray:
+    """`data` reshaped without the file's trailing singleton dims - the same bytes.
+
+    A community converter (the Agentic387 fine-tune) wrote n_dims 4 with trailing 1s on every copied tensor.
+    The engine's loaders ask for the official shapes - native_head.cpp's token_embd check is exactly two dims -
+    so the writer is handed the trimmed shape.  Quantized and BF16 tensors reach the writer as byte-shape views
+    (strata_gguf's reader), so the trimmed dims map through quant_shape_to_byte_shape first; a trailing 1 adds
+    no bytes, and the byte-count check below proves the reshape cannot move one.
+    """
+    dims = [int(d) for d in dims]
+    keep = len(dims)
+    while keep > 1 and dims[keep - 1] == 1:
+        keep -= 1
+    if keep == len(dims):
+        return data
+    shape = tuple(reversed(dims[:keep]))
+    if data.dtype == np.uint8:
+        shape = tuple(gguf.quant_shape_to_byte_shape(shape, tensor_type))
+    if data.nbytes != int(np.prod(shape)) * data.dtype.itemsize:
+        raise ValueError("trimming changed the byte count - is this really a trailing-singleton file?")
+    return data.reshape(shape)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--gguf", required=True, help="the model's shard 1")
@@ -146,10 +177,24 @@ def main() -> int:
     trunk = block_count - n_mtp
     if n_mtp <= 0:
         print("the file has no in-file MTP block (block_count %d); nothing to cut" % block_count)
+    # #8110: refuse a partial multi-part split shard whose trunk layers were cut across multiple files
+    if trunk >= 4:
+        seen_layers = {int(m.group(1)) for t in r.tensors if (m := re.match(r"^blk\.(\d+)\.", t.name))}
+        missing_layers = [i for i in range(trunk) if i not in seen_layers]
+        if missing_layers:
+            split_count = int(meta.get("split.count") or 0)
+            if split_count > 1:
+                print("this file has %d parts, join them first (missing trunk layers %s)"
+                      % (split_count, ", ".join(str(x) for x in missing_layers[:6])))
+            else:
+                print("incomplete model file: missing trunk layers %s"
+                      % (", ".join(str(x) for x in missing_layers[:6]),))
+            return 1
     splits = merged_splits(meta)
     drop_prefix = "blk.%d." % trunk
 
-    w = gguf.GGUFWriter(a.out, arch="qwen4exp")
+    staged = a.out + ".part"
+    w = gguf.GGUFWriter(staged, arch="qwen4exp")
     w.data_alignment = r.alignment
     written = transcoded = kept_iq1s = 0
     for key, f in r.fields.items():
@@ -195,15 +240,19 @@ def main() -> int:
                 kept_iq1s += 1
             elif t.tensor_type == gguf.GGMLQuantizationType.IQ1_S and a.iq1s_as_iq1m:
                 print("%s: IQ1_S, copied unchanged (not a routed-expert tensor)" % t.name)
-            w.add_tensor(t.name, data, raw_dtype=t.tensor_type)
+            w.add_tensor(t.name, trimmed(data, t.shape, t.tensor_type), raw_dtype=t.tensor_type)
             written += 1
         if written % 64 == 0:
             print("%d tensors" % written, flush=True)
 
     w.write_header_to_file()
     w.write_kv_data_to_file()
-    w.write_tensors_to_file()
+    try:
+        w.write_tensors_to_file(progress=True)
+    except TypeError:
+        w.write_tensors_to_file()
     w.close()
+    os.replace(staged, a.out)
     print("wrote %s: %d tensors, trunk %d (+%d MTP left out), %d splits%s"
           % (a.out, written, trunk, n_mtp, sum(len(v) for v in splits.values()),
              ", %d IQ1_S -> IQ1_M" % transcoded if a.iq1s_as_iq1m else ""))

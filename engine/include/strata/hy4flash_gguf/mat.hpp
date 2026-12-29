@@ -102,8 +102,34 @@ void mat_f32(const float* w, const float* x, float* y, int n_in, int n_out, int 
 bool mat_decode_equivalent();
 void mat_set_decode_equivalent(bool enabled);
 
+/// Track active trunk layer index (0..41) on the current thread so selective dense prefill
+/// strictly protects blk.0 and blk.42 (MTP) without altering any `mat_apply` call signatures.
+void mat_set_current_layer(int layer_idx) noexcept;
+int mat_current_layer() noexcept;
+struct MatLayerScope {
+    int prev;
+    explicit MatLayerScope(int il) noexcept : prev(mat_current_layer()) { mat_set_current_layer(il); }
+    ~MatLayerScope() { mat_set_current_layer(prev); }
+};
+
+/// Return the context's cuBLAS handle bound to `stream` (creating it lazily if needed) for shared helpers.
+void* mat_cublas_handle(MatCtx* mc, void* stream);
+
 /// Project the router inputs using the FP32 weight matrix.
 bool mat_router_f32(MatCtx* mc, const float* w, const float* x, float* y, std::int64_t n_in,
                     std::int64_t n_out, int T, void* stream);
+
+/// Zero-env Stage-2 dense prefill dispatch telemetry (direct BF16 TC, guarded W8A8, skipped dead F16 casts).
+struct MatV2Stats {
+    std::uint64_t bf16_direct_calls = 0;
+    std::uint64_t w8a8_q8_calls = 0;
+    std::uint64_t w8a8_cache_hits = 0;
+    std::uint64_t w8a8_arch_blocked = 0;
+    std::uint64_t dead_f16_skipped = 0;
+    std::uint64_t bf16_act_reused = 0;
+    std::uint64_t i8_act_reused = 0;
+};
+MatV2Stats mat_v2_stats();
+void mat_v2_stats_reset();
 
 }  // namespace strata::hy4_flash

@@ -10,3 +10,13 @@ test('native chat sends image content, auth and tool opt-in and exposes reported
  assert.equal(received.key,'Bearer private-test-key');assert.equal(received.body.strata_mcp,true);assert.equal(received.body.messages.at(-1).content[1].image_url.url,'data:image/png;base64,aGVsbG8=');assert.equal(received.body.model,'iq2_xs');assert.deepEqual(events.filter(e=>e.type==='native-tool').map(e=>e.event.event),['call','result']);assert.equal(result.tokensIn,44);assert.equal(result.tokensOut,2);assert.equal(result.usageSource,'reported');
  }finally{server.closeAllConnections();await new Promise(r=>server.close(r));}
 });
+test('a plain chat with a model of this computer goes on when it is full: the oldest messages stay behind',async()=>{
+ const sent=[];
+ const server=http.createServer(async(req,res)=>{let text='';for await(const c of req)text+=c;const list=JSON.parse(text).messages;sent.push(list);if(text.length>24_000){res.writeHead(400);return res.end('{"error":{"message":"request exceeds the context window: prompt leaves no room to answer; requests are never truncated"}}');}res.writeHead(200,{'content-type':'text/event-stream'});res.end('data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n');});
+ await new Promise(r=>server.listen(0,'127.0.0.1',r));
+ try{
+  const history=Array.from({length:30},(_,i)=>({role:i%2?'assistant':'user',content:`MESSAGE-${i} `+'words of the talk '.repeat(200)}));
+  for(const window of [8192,0]){sent.length=0;await proxyCompletion({baseUrl:`http://127.0.0.1:${server.address().port}/v1`,window,message:'NEWEST',systemPrompt:'Be clear.',history,onFrame(){},signal:new AbortController().signal});
+   assert.ok(sent.length<=(window?1:4),`${sent.length} requests`);const list=sent.at(-1);assert.equal(list[0].content,'Be clear.');assert.equal(list[1].role,'user');assert.match(list.at(-2).content,/MESSAGE-29 /);assert.equal(list.at(-1).content,'NEWEST');}
+ }finally{server.closeAllConnections();await new Promise(r=>server.close(r));}
+});

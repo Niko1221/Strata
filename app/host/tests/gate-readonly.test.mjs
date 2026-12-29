@@ -3,7 +3,8 @@
 // same class: options, operands, spellings and quoting. The last block is the commands people really type, which must keep running unasked.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { isReadOnlyShell, maskQuotes, readOnlyCommandNames } from '../server/agent/plugins/strata-gate.mjs';
+import { isReadOnlyShell, maskQuotes } from '../server/agent/plugins/strata-gate.mjs';
+import { SPECS } from '../server/agent/shell-options.mjs';
 
 const denied = (list) => { for (const c of list) assert.equal(isReadOnlyShell(c), false, `must ask: ${c}`); };
 const allowed = (list) => { for (const c of list) assert.equal(isReadOnlyShell(c), true, `must run unasked: ${c}`); };
@@ -75,12 +76,27 @@ test('#3975: quoting cannot hide an option or an operand', () => {
   ]);
 });
 
+test('a word that goes on behind its quoted part asks: the next quoted text would be taken for it, and a closed place would not be seen', () => {
+  denied(['cat "a"b', "head 'a'.txt", 'cat "a"b "C:/closed/key.txt"', 'grep x "src"/a.txt']);
+  allowed(['cat "a" "C:/open/a.txt"', 'cat "a"|wc -l']);
+});
+
+test('signs that PowerShell reads as quotes, a program of the project, a script called version, a comment and an open wildcard ask', () => {
+  const del = 'Remove-Item victim.txt';
+  denied([
+    `echo \u201c '\u201d ; ${del} ; echo \u201c' \u201d`, `Write-Output "a\u201d ; ${del} ; \u201cb"`, `echo \u2018 "\u2019 ; ${del} ; echo \u2018" \u2019`, `Write-Output 'a\u201b ; ${del} ; \u201ab'`, `ls # the 'project\n${del} # files'`,
+    '.\\cat notes.txt', './cat notes.txt', '.\\head notes.txt', '.\\grep notes notes.txt', 'Get-ChildItem | .\\sort',
+    'node version', 'python version', 'java version', 'uniq *.txt', 'whoami *',
+  ]);
+  allowed(['git version', 'go version', 'cat .\\src\\a.txt', 'cat *.txt']);
+});
+
 test('#3975: operands that would write or set something ask (uniq output file, date setting, hostname)', () => {
   denied(['uniq a b', 'uniq a b c', 'date 1231', 'date 12311200', 'hostname a', 'whoami /foo', 'tr a b c', 'git tag v1.0', 'git branch topic']);
 });
 
 test('#3975: every command on the list asks for an unknown option, long or short', () => {
-  const names = readOnlyCommandNames();
+  const names = [...SPECS.keys()];
   assert.ok(names.length > 40, 'the list is not empty');
   for (const name of names) {
     assert.equal(isReadOnlyShell(`${name} -@`), false, `${name} -@`);
@@ -95,10 +111,12 @@ test('#3975: every command on the list asks for an unknown option, long or short
 });
 
 test('#3975: commands people really type still run without a card', () => {
+  // Asked with the name of the shell: PowerShell on Linux has no "sort" of its own, and what the program of that name gets from a pipe there is not known.
+  for (const shell of process.platform === 'win32' ? ['', 'pwsh', 'bash'] : ['bash']) assert.equal(isReadOnlyShell('sort a.txt | uniq -c | sort -nr | head -5', shell), true, shell);
   allowed([
     // sort, uniq, head, tail, wc, cut, tr
     'sort a.txt', 'sort -r a.txt', 'sort -n -k 2 a.txt', 'sort -u -t, -k2,2 a.txt', 'sort -nr a.txt', 'sort -k2,2nr a.txt', 'sort --reverse --numeric-sort a.txt',
-    'uniq', 'uniq -c', 'uniq -c a.txt', 'uniq -d a.txt', 'uniq -f 1 a.txt', 'sort a.txt | uniq -c | sort -nr | head -5',
+    'uniq', 'uniq -c', 'uniq -c a.txt', 'uniq -d a.txt', 'uniq -f 1 a.txt',
     'head a.txt', 'head -5 a.txt', 'head -n 5 a.txt', 'head -n5 a.txt', 'head -n -5 a.txt', 'head -c 100 a.txt', 'tail a.txt', 'tail -20 a.txt', 'tail -n 20 a.txt', 'tail -n +5 a.txt', 'tail -c 100 a.txt',
     'wc -l a.txt', 'wc -w a.txt', 'cat a.txt | wc -l', 'cut -d, -f1,3 a.txt', 'cut -c1-10 a.txt', 'tr a-z A-Z', 'tr -d "\\r"', 'tr -s " "',
     // grep family and rg

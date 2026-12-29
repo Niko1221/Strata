@@ -1,14 +1,14 @@
-// The agent is not started on a window that leaves it no room (0.2.25, reproc proposal 2). An app chat begins with about 10.5K tokens of system prompt
-// and tools; at a 16K window the Harness starts compaction at 10,036 tokens, below that, and every step was a full re-read.
+// The agent is not started on a window that leaves it no room (0.2.25, reproc proposal 2). An app chat began with about 10.5K tokens of system prompt
+// and tools then; at a 16K window the Harness started compaction at 10,036 tokens, below that, and every step was a full re-read. It is about 5K now.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { AGENT_FIXED_TOKENS, AGENT_MIN_WORK_TOKENS, agentMinWindow, agentWindowNote, agentWindowVerdict } from '../server/agent/agent-window.mjs';
 
-test('the floor leaves room for the fixed part and two or three tool results: about 22K, 24K as a window', () => {
+test('the floor leaves room for the fixed part and two or three tool results: 16K', () => {
   const min = agentMinWindow({});
-  assert.ok(min > 20480 && min <= 24576, `floor ${min}`);
+  assert.ok(min > 12288 && min <= 16384, `floor ${min}`);
   const at = agentWindowVerdict(min, {});
   assert.ok(at.room >= AGENT_MIN_WORK_TOKENS, `room at the floor ${at.room}`);
   assert.ok(agentWindowVerdict(min - 1024, {}).room < AGENT_MIN_WORK_TOKENS);
@@ -16,11 +16,11 @@ test('the floor leaves room for the fixed part and two or three tool results: ab
 
 test('windows by the table of the reproc measurement', () => {
   const ok = w => agentWindowVerdict(w, {}).ok;
-  for (const w of [8192, 12288, 16384, 20480]) assert.equal(ok(w), false, `${w} leaves no room`);
-  for (const w of [24576, 32768, 65536, 131072, 262144]) assert.equal(ok(w), true, `${w} works`);
-  assert.equal(agentWindowVerdict(16384, {}).threshold, 10036);
-  assert.ok(agentWindowVerdict(16384, {}).room < 0, 'at 16K the fixed part alone is over the compaction limit');
-  assert.equal(agentWindowVerdict(32768, {}).room, 20071 - AGENT_FIXED_TOKENS);
+  for (const w of [8192, 12288]) assert.equal(ok(w), false, `${w} leaves no room`);
+  for (const w of [16384, 20480, 24576, 32768, 65536, 131072, 262144]) assert.equal(ok(w), true, `${w} works`);
+  assert.equal(agentWindowVerdict(16384, {}).threshold, 11776);
+  assert.ok(agentWindowVerdict(8192, {}).room < 0, 'at 8K the fixed part alone is over the compaction limit');
+  assert.equal(agentWindowVerdict(32768, {}).room, 23593 - AGENT_FIXED_TOKENS);
 });
 
 test('an unknown window is not refused', () => {
@@ -37,11 +37,11 @@ test('STRATA_AGENT_MIN_WINDOW moves or removes the floor', () => {
 });
 
 test('the sentence names the window, the fixed part and a window to load', () => {
-  const note = agentWindowNote(agentWindowVerdict(16384, {}));
-  assert.match(note, /context of 16,384 tokens/);
-  assert.match(note, /10,510 tokens of instructions and tools/);
+  const note = agentWindowNote(agentWindowVerdict(12288, {}));
+  assert.match(note, /context of 12,288 tokens/);
+  assert.match(note, /5,500 tokens of instructions and tools/);
   assert.match(note, /runs without the agent/);
-  assert.match(note, /24,576 tokens or more/);
+  assert.match(note, /16,384 tokens or more/);
 });
 
 test('the chat turn asks the check before it starts the agent', () => {
