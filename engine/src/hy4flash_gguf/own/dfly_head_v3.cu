@@ -13,6 +13,7 @@
 #include "own/dfly_head_v3.cuh"
 #include "own/act_quant.cuh"
 #include "own/swiglu_math.hpp"
+#include "strata/hy4flash_gguf/own_decode.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -1236,7 +1237,7 @@ bool dfly_lm2bit_screen(const DflyLm2BitBlock* w_2bit, const void* x_q8, float* 
         n_in <= 0 || (n_in & 127) != 0 || vocab <= 0 || ncols < 1) {
         return false;
     }
-    const std::size_t rb = act_row_size(n_in);
+    const std::size_t rb = act_size(n_in, 1);
     const auto st = static_cast<cudaStream_t>(stream);
     const auto* x = static_cast<const char*>(x_q8);
     if (ncols == 1) {
@@ -1271,7 +1272,7 @@ bool dfly_lm2bit_rescore_exact(int output_type, const void* src_weights,
     const dim3 grid(static_cast<unsigned>((n_cand + 3) / 4), static_cast<unsigned>(ncols), 1u);
     const auto st = static_cast<cudaStream_t>(stream);
     const auto* src = static_cast<const uint8_t*>(src_weights);
-    const std::size_t rb = act_row_size(n_in);
+    const std::size_t rb = act_size(n_in, 1);
     if (output_type == 30) {
         dfly_lm2bit_rescore_exact_k<30><<<grid, 128, 0, st>>>(
             src, h_f32, static_cast<const char*>(x_q8), cand_ids, cand_base, n_in, vocab, n_cand, rb);

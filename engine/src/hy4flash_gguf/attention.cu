@@ -2145,7 +2145,6 @@ void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_c
                    (n_head & 15) == 0 && n_tok <= 32 &&
                    (std::is_same<KvT, __half>::value || std::is_same<KvT, KvQ8>::value) &&
                    strata::hy4_flash::own::compute_major() == 8 &&
-                   (strata::hy4_flash::own::compute_minor() == 0 || strata::hy4_flash::own::compute_minor() == 6) &&
                    [] {
                        const char* v = std::getenv("STRATA_HY4_FLASH_SM86_XOR_MLA");
                        return v == nullptr || std::atoi(v) != 0;

@@ -15,6 +15,7 @@
 #include "strata/hy4flash_gguf/ssd_store.hpp"
 #if defined(STRATA_HY41_TEST_PGEMM)
 #include "strata/hy4flash_gguf/kv_cache.hpp"
+#include "strata/hy4flash_gguf/indexer.hpp"
 #include "strata/hy4flash_gguf/own.hpp"
 #include "strata/hy4flash_gguf/own_decode.hpp"
 #include "own/sm120_backend.hpp"

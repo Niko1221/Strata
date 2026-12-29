@@ -1459,6 +1459,14 @@ int query_cc_major(int device) {
     return maj;
 }
 
+int query_cc_minor(int device) {
+    int dev = device;
+    if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) return 0;
+    int minr = 0;
+    if (cudaDeviceGetAttribute(&minr, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) return 0;
+    return minr;
+}
+
 // ===============================================================================================================
 // 6. W2-5: Ampere (sm_80/sm_86) XOR-Swizzled `cp.async.cg` 2-Stage + `ldmatrix.x4.trans` Split-KV MLA
 //    - F16 KV: 2-stage `cp.async.cg.shared.global` directly into XOR-swizzled [2][16][576] FP16 SMEM
@@ -1493,13 +1501,12 @@ __device__ __forceinline__ int xor_col8(int row, int col8) {
 template <int KV_FMT, bool SPARSE, bool DIRECT_OUT>
 __global__ void __launch_bounds__(256, 2) k_mla_ampere_sm86_xor_tc(MlaDevCommon a) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    // 2 stages for F16 cp.async double-buffering (36 KiB); 1 stage for Q8_0 panel dequant (18 KiB).
-    constexpr int kStages = (KV_FMT == kMlaV2FmtF16) ? 2 : 1;
-    __shared__ __align__(16) __half sm_kv[kStages][kTileK][kW];
+    // Single-stage 18 KiB XOR-swizzled SMEM + 18 KiB Q + 8 KiB QK = 44 KiB <= 48 KiB static limit -> 2 CTAs/SM on sm_86!
+    __shared__ __align__(16) __half sm_kv[1][kTileK][kW];
     __shared__ uint32_t sm_qlat[16][256];
     __shared__ uint32_t sm_qrope[4][128];
     __shared__ float sm_qk[8][16][16];
-    __shared__ int sm_slots[kStages][kTileK];
+    __shared__ int sm_slots[1][kTileK];
     __shared__ float sm_q_scale[16];
 
     const int tok = static_cast<int>(blockIdx.x);
@@ -1636,19 +1643,11 @@ __global__ void __launch_bounds__(256, 2) k_mla_ampere_sm86_xor_tc(MlaDevCommon 
         cp_async_commit_group();
     };
 
-    if constexpr (KV_FMT == kMlaV2FmtF16) {
-        issue_f16_tile(t_beg, 0);
-    }
-
     for (int ti = t_beg; ti < t_end; ++ti) {
-        const int stg = (KV_FMT == kMlaV2FmtF16) ? ((ti - t_beg) & 1) : 0;
+        const int stg = 0;
         if constexpr (KV_FMT == kMlaV2FmtF16) {
-            if (ti + 1 < t_end) {
-                issue_f16_tile(ti + 1, stg ^ 1);
-                cp_async_wait_group<1>();
-            } else {
-                cp_async_wait_group<0>();
-            }
+            issue_f16_tile(ti, 0);
+            cp_async_wait_group<0>();
             __syncthreads();
         } else {
             // Q8_0 16-row panel dequant directly into XOR-swizzled FP16 SMEM!
@@ -2075,7 +2074,9 @@ bool mla_ampere_sm86_xor_attend(const MlaV2Args& args, void* stream) {
     if (!args.q_absorbed || !args.q_pe || !args.kv_cmpr || !args.k_pe || !args.latent_out || !stream) return false;
     if (args.kv_lora != kR || args.n_rot != kP || args.n_head <= 0 || (args.n_head % 16) != 0 || args.n_tok <= 0) return false;
     if (args.kv_format != kMlaV2FmtF16 && args.kv_format != kMlaV2FmtQ8) return false;
-    if (query_cc_major(-1) < 8) return false;
+    const int maj = query_cc_major(-1);
+    const int minr = query_cc_minor(-1);
+    if (maj != 8 || (minr != 0 && minr != 6)) return false;
 
     const bool sparse = (args.sel_slots != nullptr && args.n_sel > 0);
     const int eff_kv = sparse ? args.n_sel : ((args.causal_window > 0 && args.causal_window < args.n_kv) ? args.causal_window : args.n_kv);

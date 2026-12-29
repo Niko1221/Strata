@@ -793,7 +793,7 @@ public:
                 if (!std::equal(old_spans.begin(), old_spans.end(), rec.image_spans.begin())) continue;
                 if (std::equal(old_ids.begin(), old_ids.end(), rec.ids.begin())) {
                     if (std::filesystem::remove(entry.path(), e2) && !e2) {
-                        delta_supersedes_.fetch_add(1, std::memory_order_relaxed);
+                        ++delta_supersedes_;
                         if (evicted_out) evicted_out->push_back(entry.path());
                     }
                 }
@@ -805,7 +805,7 @@ public:
         return true;
     }
 
-    uint64_t delta_supersedes() const noexcept { return delta_supersedes_.load(std::memory_order_relaxed); }
+    uint64_t delta_supersedes() const noexcept { return delta_supersedes_; }
 
     /// Touch access/mtime on restore so active sessions stay MRU on disk.
     static void touch_file(const std::filesystem::path& path) noexcept {
@@ -1166,7 +1166,7 @@ private:
     int max_files_ = kDefaultMaxFiles;
     uint64_t min_free_bytes_ = kDefaultMinFreeBytes;
     FreeSpaceFn free_space_fn_;
-    mutable std::atomic<uint64_t> delta_supersedes_{0};
+    mutable uint64_t delta_supersedes_ = 0;
 };
 
 } // namespace strata::hy4_flash

@@ -4299,6 +4299,7 @@ if(cudaStreamCreateWithPriority(&copy,cudaStreamNonBlocking,hi_p)!=cudaSuccess)r
         // Ask for what is there rather than what was asked for; `room_for` keeps the pass its scratch.
         // Step down by a tenth, not by half: the full tier for this model is 85.5 GiB on a 95.6 GiB card,
         // so halving on the first refusal throws away 42 GiB that was there.
+        const std::size_t orig_reserve = reserve_bytes;
         reserve_bytes = std::min(reserve_bytes, want);
         bool restored_exact = false;
         if (reuse.p && exact_pools != nullptr && (int) exact_pools->size() == n_pools) {
@@ -4309,9 +4310,9 @@ if(cudaStreamCreateWithPriority(&copy,cudaStreamNonBlocking,hi_p)!=cudaSuccess)r
                 if (en < pools[p].overflow || en > full[(std::size_t) p]) { ok_exact = false; break; }
                 exact_total += (std::size_t) en * pools[p].slot_bytes;
             }
-            // #12199: When restoring into the existing arena `reuse`, compare against `std::max(reserve_bytes, reuse.n)`
+            // #12199: When restoring into the existing arena `reuse`, compare against `std::max(reserve_bytes, orig_reserve)`
             // so rounding/clamping never discards an exact pool layout that already fits in `reuse`.
-            const std::size_t arena_cap = std::max(reserve_bytes, reuse.n);
+            const std::size_t arena_cap = std::max(reserve_bytes, orig_reserve);
             if (ok_exact && exact_total <= arena_cap) {
                 for (int p = 0; p < n_pools; ++p) pools[p].n = (*exact_pools)[(std::size_t) p].n;
                 restored_exact = true;
