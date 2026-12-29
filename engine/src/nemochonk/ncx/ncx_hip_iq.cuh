@@ -2021,6 +2021,8 @@ inline void launch_w2_r2_one(const ExpDesc* tab, const int* order, const int* wl
     k_expert_iq_w2_r2_hip<CODE><<<dim3(768 / 16, need2), 256, 0, st>>>(tab, order, wl_e, wl_s, wl_c, ng, aq, as, y);
 }
 
+#include "ncx_hip_iq_wmma_gfx12.cuh"
+
 struct IqGrpBuf {
     int* order = nullptr;
     int* wl = nullptr;
@@ -2064,12 +2066,18 @@ inline bool try_launch_expert_pairs_iq_hip(
                 int* b_e = gs.wl;
                 int* b_s = gs.wl + 3 * stride;
                 int* b_c = gs.wl + 6 * stride;
-                k_group_pairs_iq_bkt2_hip<<<1, 1024, 0, st>>>(tab, d_ids, d_pairs, np, gs.order, b_e, b_s, b_c, stride, gs.ng);
-                NCX_HIPIQ_SWITCH_NOWMMA_Q4K(c1, launch_w1_wmma_bkt, tab, gs.order, b_e, b_s, b_c, stride, gs.ng, np, sc.z, K10, sc.h, st);
-                if (g_probe) g_probe("x_w1");
-                k_expert_act_q8_hip<<<dim3(4096 / 1024, np), 256, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, sc.aq, sc.as);
-                NCX_HIPIQ_SWITCH_NOWMMA_Q4K(c2, launch_w2_wmma_bkt, tab, gs.order, b_e, b_s, b_c, stride, gs.ng, np, sc.aq, sc.as, sc.y, st);
-                if (g_probe) g_probe("x_w2");
+                static const int iq_gfx12 = std::getenv("NCX_IQ_GFX12") ? std::atoi(std::getenv("NCX_IQ_GFX12")) : 1;
+                if (iq_gfx12 != 0 && gen == 12 && is_iq_fast_gfx12_code(c1) && is_iq_fast_gfx12_code(c2)) {
+                    launch_iq_fast_w1_w2_gfx12(c1, c2, tab, d_ids, d_pairs, np, K10, clamp_scale, sc,
+                                               gs.order, b_e, b_s, b_c, stride, gs.ng, cur_T, st);
+                } else {
+                    k_group_pairs_iq_bkt2_hip<<<1, 1024, 0, st>>>(tab, d_ids, d_pairs, np, gs.order, b_e, b_s, b_c, stride, gs.ng);
+                    NCX_HIPIQ_SWITCH_NOWMMA_Q4K(c1, launch_w1_wmma_bkt, tab, gs.order, b_e, b_s, b_c, stride, gs.ng, np, sc.z, K10, sc.h, st);
+                    if (g_probe) g_probe("x_w1");
+                    k_expert_act_q8_hip<<<dim3(4096 / 1024, np), 256, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, sc.aq, sc.as);
+                    NCX_HIPIQ_SWITCH_NOWMMA_Q4K(c2, launch_w2_wmma_bkt, tab, gs.order, b_e, b_s, b_c, stride, gs.ng, np, sc.aq, sc.as, sc.y, st);
+                    if (g_probe) g_probe("x_w2");
+                }
                 return true;
             }
         } else if (gen == 10) {
