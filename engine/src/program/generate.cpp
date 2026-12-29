@@ -1,6 +1,7 @@
 #include "../prefill/terminal.hpp"
 #include "strata/artifact/pack_file.hpp"
 #include "strata/core/dispatch_stats.hpp"
+#include "strata/core/env_flag.hpp"
 #include "strata/core/logit_bias.hpp"
 #include "strata/core/tap_plan.hpp"
 #include "strata/core/p2p_safe.hpp"
@@ -34297,7 +34298,7 @@ int main(int argc, char** argv) {
             auto cap_now = [&]() -> int64_t { return hold_on ? std::min<int64_t>(max_new, req_hold_n) : (int64_t) max_new; };
             const Clock::time_point d0 = Clock::now();
             // STRATA_DECODE_TIMING=1: where a request's decode time goes (one line per request)
-            static const bool dec_timing = ::strata::program::RuntimeConfig::value("STRATA_DECODE_TIMING") != nullptr;
+            static const bool dec_timing = strata::core::env_flag_is_1(::strata::program::RuntimeConfig::value("STRATA_DECODE_TIMING"));
             struct DecSnap {
                 double wait, pool, host, plan, actq, jobs, run;
                 int64_t misses, entries, hits, pcie;

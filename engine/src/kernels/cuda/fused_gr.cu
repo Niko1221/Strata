@@ -1,5 +1,6 @@
 // src/kernels/cuda/fused_gr.cu - see include/strata/kernels/fused_gr.hpp.
 #include "strata/core/emulate.hpp"
+#include "strata/core/env_flag.hpp"
 #include "strata/core/sm75_series.hpp"
 #include "strata/core/sm120_series.hpp"
 #include "strata/core/nv8211.hpp"
@@ -15258,7 +15259,7 @@ void fused_gr_check() {
         }
     }
 #endif
-    if (std::getenv("STRATA_VERIFY_PROFILE") != nullptr) {
+    if (strata::core::env_flag_is_1(std::getenv("STRATA_VERIFY_PROFILE"))) {
         (void) gr_stamp_tmp_ptr(nullptr);
     }
     if (dev < 0 || dev >= 64 || g_variant[dev].load() > 0) return;
