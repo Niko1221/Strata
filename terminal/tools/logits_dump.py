@@ -72,6 +72,8 @@ def _rank(bits):
 
 def compare(left, right):
     """Compare the stored FP32 representations without converting through Python floats."""
+    if struct.calcsize("@I") != 4 or array.array("f").itemsize != 4:
+        raise ValueError("comparison requires 32-bit native float and unsigned int")
     rows = values = changed = largest = 0
     first = None
     for index, (a, b) in enumerate(itertools.zip_longest(records(left), records(right))):

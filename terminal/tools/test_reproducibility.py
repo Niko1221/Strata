@@ -1,14 +1,19 @@
 """Offline fixtures for the existing logit and batch-interleave dump formats."""
 import json
 import struct
+import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import batch_interleave_test as batch  # noqa: E402
-import logits_dump as logits  # noqa: E402
+_path = sys.path[:]
+try:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import batch_interleave_test as batch
+    import logits_dump as logits
+finally:
+    sys.path[:] = _path
 
 
 def dump(path, *rows, start=100):
@@ -62,7 +67,7 @@ def test_repeatable_batch_drift_and_nonrepeatable_solo(tmp_path, monkeypatch, ca
     path = tmp_path / "tokens.json"
     path.write_text(json.dumps(run))
     monkeypatch.setattr(sys, "argv", ["batch_interleave_test", "--compare-dumps", str(path), str(path)])
-    assert batch.main() == 2
+    assert batch.main() == 1
     report = json.loads(capsys.readouterr().out)
     assert report["batch_mismatches"] == {"first": ["A"], "repeat": ["A"]}
     assert report["repeat_mismatches"] == {"solo": [], "slots": []}
@@ -81,3 +86,21 @@ def test_incomplete_or_invalid_token_evidence():
         batch.compare_dumps(a, {"solo": {"B": [1]}, "slots": {"B": [1]}})
     with pytest.raises(ValueError):
         batch.compare_dumps(a, {"solo": {"F2": []}, "slots": {"F2": []}})
+
+
+def test_multiple_rows_and_invalid_dimensions(tmp_path):
+    a, b = tmp_path / "a", tmp_path / "b"
+    for path, value in [(a, 1), (b, 2)]:
+        path.write_bytes(logits.HEADER.pack(logits.MAGIC, 2, 2, 0, 9) + struct.pack("<4I", 0, 1, value, 4))
+    assert logits.compare(a, b)["first_difference"] == {"record": 0, "row": 1, "position": 10, "token": 0}
+    for invalid in ([], [0x7fc00000], [0x7f800000]):
+        with pytest.raises(ValueError):
+            logits.compare(dump(a, invalid), dump(b, invalid))
+
+
+def test_cli_distinguishes_token_drift_from_bad_input(tmp_path):
+    path = tmp_path / "tokens.json"
+    command = [sys.executable, batch.__file__, "--compare-dumps", str(path), str(path)]
+    for emitted, expected in (([1], 0), ([2], 1), ([], 2)):
+        path.write_text(json.dumps({"solo": {"A": [1]}, "slots": {"A": emitted}}))
+        assert subprocess.run(command, capture_output=True).returncode == expected

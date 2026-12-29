@@ -113,7 +113,7 @@ def main():
     ap.add_argument("--exe")
     ap.add_argument("--config")
     ap.add_argument("--compare-dumps", nargs=2, metavar=("FIRST", "REPEAT"),
-                    help="compare two --dump files offline and return 2 on token drift")
+                    help="compare two --dump files offline and return 1 on token drift")
     ap.add_argument("--max-new", type=int, default=200)
     ap.add_argument("--long", type=int, default=5000, help="tokens of the long prompt C (several prompt chunks)")
     ap.add_argument("--extra", default="")
@@ -133,7 +133,7 @@ def main():
         except (OSError, ValueError) as error:
             ap.error(str(error))
         print(json.dumps(report, sort_keys=True))
-        return 2 if any(cases for axis in report.values() for cases in axis.values()) else 0
+        return 1 if any(cases for axis in report.values() for cases in axis.values()) else 0
     if not a.exe or not a.config:
         ap.error("running the engine requires --exe and --config")
     cfg = json.loads(Path(a.config).read_text())
