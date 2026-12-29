@@ -109,6 +109,7 @@ _THINKING_BUDGET_KEYS = (
     "thinking_budget_tokens",
     "max_thinking_tokens",
     "reasoning_max_tokens",
+    "budget_tokens",
 )
 
 _MONGRELKV_REQ_KEYS = (
@@ -963,6 +964,69 @@ def _enforce_no_thinking_request(req: Mapping[str, Any]) -> None:
     if "thinking_mode" in req and req["thinking_mode"] is not None:
         _check_effort_disabled(req["thinking_mode"], "thinking_mode")
 
+    def _check_thinking_val(th: Any, label: str) -> None:
+        if th is None:
+            return
+        if type(th) is bool:
+            if th is not False:
+                raise MongrelKVRequestError(
+                    f"{label}=true is incompatible with MongrelKV prefilled pages", code="security_violation"
+                )
+        elif isinstance(th, Mapping):
+            ttype = th.get("type")
+            if not isinstance(ttype, str) or ttype.strip().lower() != "disabled":
+                raise MongrelKVRequestError(
+                    f"{label}.type={ttype!r} is incompatible with MongrelKV prefilled pages (must be 'disabled')",
+                    code="security_violation",
+                )
+            bt = th.get("budget_tokens")
+            if bt is not None and (type(bt) is not int or bt != 0):
+                raise MongrelKVRequestError(
+                    f"{label}.budget_tokens={bt!r} is incompatible with MongrelKV prefilled pages",
+                    code="security_violation",
+                )
+        else:
+            raise MongrelKVRequestError(
+                f"{label}={th!r} is incompatible with MongrelKV prefilled pages", code="security_violation"
+            )
+
+    def _check_reasoning_val(rsn: Any, label: str) -> None:
+        if rsn is None:
+            return
+        if type(rsn) is bool:
+            if rsn is not False:
+                raise MongrelKVRequestError(
+                    f"{label}=true is incompatible with MongrelKV prefilled pages", code="security_violation"
+                )
+            return
+        if not isinstance(rsn, Mapping) or not rsn:
+            raise MongrelKVRequestError(
+                f"{label}={rsn!r} is incompatible with MongrelKV prefilled pages", code="security_violation"
+            )
+        en = rsn.get("enabled")
+        if en is not None and (type(en) is not bool or en is not False):
+            raise MongrelKVRequestError(
+                f"{label}.enabled={en!r} is incompatible with MongrelKV prefilled pages", code="security_violation"
+            )
+        if "effort" in rsn:
+            _check_effort_disabled(rsn["effort"], f"{label}.effort")
+        for bk in ("max_tokens", "budget_tokens"):
+            if bk in rsn and rsn[bk] is not None:
+                bv = rsn[bk]
+                if type(bv) is not int or bv != 0:
+                    raise MongrelKVRequestError(
+                        f"{label}.{bk}={bv!r} is incompatible with MongrelKV prefilled pages",
+                        code="security_violation",
+                    )
+
+    def _check_output_config(oc: Any, label: str) -> None:
+        if oc is None:
+            return
+        if not isinstance(oc, Mapping):
+            raise MongrelKVRequestError(f"{label} must be a JSON object", code="security_violation")
+        if "effort" in oc:
+            _check_effort_disabled(oc["effort"], f"{label}.effort")
+
     ctk = req.get("chat_template_kwargs")
     if ctk is not None:
         if not isinstance(ctk, Mapping):
@@ -981,60 +1045,35 @@ def _enforce_no_thinking_request(req: Mapping[str, Any]) -> None:
                     f"chat_template_kwargs.preserve_thinking={cpt!r} is incompatible with MongrelKV pages",
                     code="security_violation",
                 )
-        if "reasoning_effort" in ctk:
-            _check_effort_disabled(ctk["reasoning_effort"], "chat_template_kwargs.reasoning_effort")
-        if "thinking_mode" in ctk:
-            _check_effort_disabled(ctk["thinking_mode"], "chat_template_kwargs.thinking_mode")
-
-    if "thinking" in req and req["thinking"] is not None:
-        th = req["thinking"]
-        if type(th) is bool:
-            if th is not False:
-                raise MongrelKVRequestError(
-                    "thinking=true is incompatible with MongrelKV prefilled pages", code="security_violation"
-                )
-        elif isinstance(th, Mapping):
-            ttype = th.get("type")
-            if not isinstance(ttype, str) or ttype.strip().lower() != "disabled":
-                raise MongrelKVRequestError(
-                    f"thinking.type={ttype!r} is incompatible with MongrelKV prefilled pages (must be 'disabled')",
-                    code="security_violation",
-                )
-            bt = th.get("budget_tokens")
-            if bt is not None and (type(bt) is not int or bt != 0):
-                raise MongrelKVRequestError(
-                    f"thinking.budget_tokens={bt!r} is incompatible with MongrelKV prefilled pages",
-                    code="security_violation",
-                )
-        else:
-            raise MongrelKVRequestError(
-                f"thinking={th!r} is incompatible with MongrelKV prefilled pages", code="security_violation"
-            )
-
-    if "reasoning" in req and req["reasoning"] is not None:
-        rsn = req["reasoning"]
-        if not isinstance(rsn, Mapping) or not rsn:
-            raise MongrelKVRequestError(
-                f"reasoning={rsn!r} is incompatible with MongrelKV prefilled pages", code="security_violation"
-            )
-        if "effort" in rsn:
-            _check_effort_disabled(rsn["effort"], "reasoning.effort")
-        for bk in ("max_tokens", "budget_tokens"):
-            if bk in rsn and rsn[bk] is not None:
-                bv = rsn[bk]
+        for ek in ("reasoning_effort", "effort", "effort_name", "thinking_mode"):
+            if ek in ctk:
+                _check_effort_disabled(ctk[ek], f"chat_template_kwargs.{ek}")
+        if "thinking" in ctk:
+            _check_thinking_val(ctk["thinking"], "chat_template_kwargs.thinking")
+        if "reasoning" in ctk:
+            _check_reasoning_val(ctk["reasoning"], "chat_template_kwargs.reasoning")
+        if "output_config" in ctk:
+            _check_output_config(ctk["output_config"], "chat_template_kwargs.output_config")
+        for bk in _THINKING_BUDGET_KEYS:
+            if bk in ctk and ctk[bk] is not None:
+                bv = ctk[bk]
                 if type(bv) is not int or bv != 0:
                     raise MongrelKVRequestError(
-                        f"reasoning.{bk}={bv!r} is incompatible with MongrelKV prefilled pages",
+                        f"chat_template_kwargs.{bk}={bv!r} is incompatible with MongrelKV prefilled pages",
                         code="security_violation",
                     )
+
+    if "thinking" in req:
+        _check_thinking_val(req["thinking"], "thinking")
+    if "reasoning" in req:
+        _check_reasoning_val(req["reasoning"], "reasoning")
 
     for ek in ("reasoning_effort", "effort", "effort_name"):
         if ek in req:
             _check_effort_disabled(req[ek], ek)
 
-    oc = req.get("output_config")
-    if isinstance(oc, Mapping) and "effort" in oc:
-        _check_effort_disabled(oc["effort"], "output_config.effort")
+    if "output_config" in req:
+        _check_output_config(req["output_config"], "output_config")
 
     for bk in _THINKING_BUDGET_KEYS:
         if bk in req and req[bk] is not None:
