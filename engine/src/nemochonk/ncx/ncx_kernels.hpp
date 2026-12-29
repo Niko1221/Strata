@@ -279,6 +279,7 @@ void launch_pack_6_bf16(const __nv_bfloat16* a0, int n0, const __nv_bfloat16* a1
 // Hot-selected-page VRAM cache/ring for --kv-resident (zero host sync, bit-exact)
 struct KvHotCacheMeta;
 void launch_kv_hot_init_prefix(int32_t* d_tok_to_slot, int32_t* d_slot_tok, int n_prefix, cudaStream_t st);
+void launch_kv_hot_forget(int32_t* d_tok_to_slot, int32_t* d_slot_tok, int p0, int n, cudaStream_t st);
 void launch_kv_hot_fetch(const int32_t* d_topk_in, int32_t* d_topk_out, int n_indices,
                          const void* d_kc_host, const void* d_vc_host,
                          void* d_res_kc, void* d_res_vc, size_t kv_rb,
