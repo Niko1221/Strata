@@ -1543,7 +1543,10 @@ struct Engine {
         const size_t sc_off = (((size_t)w.N * (size_t)w.K) + 255u) & ~size_t{255};
         float* wsc = reinterpret_cast<float*>(wq + sc_off);
         ncx::launch_decode_iq_to_q8_64(w.code, w.raw, w.N, w.K, wq, wsc, st);
-        ncx::launch_pp_gemm_bf16(wq, wsc, x, M, w.N, w.K, false, act, CLAMP, y, st);
+        for (int row0 = 0; row0 < M; row0 += step) {
+            const int mc = std::min(step, M - row0);
+            ncx::launch_pp_gemm_bf16(wq, wsc, x + (size_t)row0 * w.K, mc, w.N, w.K, false, act, CLAMP, y + (size_t)row0 * w.N, st);
+        }
         return true;
 #endif
     }
