@@ -364,6 +364,72 @@ struct VitGpuImpl {
 VitGpu::VitGpu() : impl_(new VitGpuImpl()) {}
 VitGpu::~VitGpu() = default;
 size_t VitGpu::device_bytes() const { return impl_->bytes; }
+bool VitGpu::device_loaded() const { return !impl_->layers.empty(); }
+void VitGpu::unload_device() {
+    @autoreleasepool {
+        VitGpuImpl& m = *impl_;
+        if (m.layers.empty() && m.bytes == 0) return;
+        (void) m.finish();
+        m.patch_w = m.patch_b = m.pos = m.post_w = m.post_b = m.mm0_b = m.mm2_b = nil;
+        m.mm0 = DevW{};
+        m.mm2 = DevW{};
+        m.layers.clear();
+        m.d_x = m.d_ctx = m.d_y = m.d_a = m.d_f16 = m.d_q16 = m.d_k16 = m.d_v16 = m.d_S = nil;
+        m.bytes = m.work_bytes = 0;
+        m.cap_patches = 0;
+        m.sp_elems = 0;
+        malloc_zone_pressure_relief(nullptr, 0);
+    }
+}
+bool VitGpu::reload_device(const Gguf& gg, const VitGeometry& g, int max_patches, std::string& err) {
+    if (device_loaded()) return true;
+    @autoreleasepool {
+        VitGpuImpl& m = *impl_;
+        if (!m.dev || !m.queue || !m.lib) return load(gg, g, 0, max_patches, err);
+        m.g = g;
+        m.bytes = m.work_bytes = 0;
+        m.bf16_mode = vit_gpu_bf16_mode(std::getenv("STRATA_VIT_BF16_AS_F16"), BF16_TO_F16) == BF16_TO_F16 ? BF16_TO_F16 : BF16_STORED;
+        {
+            const GgufTensorInfo* t0 = gg.tensor("v.patch_embd.weight");
+            if (!t0) { err = "the mmproj file lacks v.patch_embd.weight"; return false; }
+            std::vector<float> w0((size_t) t0->nelem()), w1;
+            if (!gg.read_f32(*t0, w0.data(), err)) return false;
+            if (g.patch_taps == 2) {
+                const GgufTensorInfo* t1 = gg.tensor("v.patch_embd.weight.1");
+                w1.resize(w0.size());
+                if (!t1 || !gg.read_f32(*t1, w1.data(), err)) { if (err.empty()) err = "the mmproj file lacks v.patch_embd.weight.1"; return false; }
+                for (size_t i = 0; i < w0.size(); ++i) w0[i] += w1[i];
+            }
+            m.patch_w = m.buf_from(w0.data(), w0.size() * 4, err);
+            if (!m.patch_w) { unload_device(); return false; }
+        }
+        if (!m.upload_f32(m.patch_b, gg, "v.patch_embd.bias", err) || !m.upload_f32(m.pos, gg, "v.position_embd.weight", err) ||
+            !m.upload_f32(m.post_w, gg, "v.post_ln.weight", err) || !m.upload_f32(m.post_b, gg, "v.post_ln.bias", err) ||
+            !m.upload_matrix(m.mm0, gg, "mm.0.weight", err) || !m.upload_f32(m.mm0_b, gg, "mm.0.bias", err) ||
+            !m.upload_matrix(m.mm2, gg, "mm.2.weight", err) || !m.upload_f32(m.mm2_b, gg, "mm.2.bias", err)) {
+            unload_device();
+            return false;
+        }
+        m.layers.assign((size_t) g.layers, DevLayer{});
+        for (int il = 0; il < g.layers; ++il) {
+            DevLayer& L = m.layers[(size_t) il];
+            const std::string p = "v.blk." + std::to_string(il) + ".";
+            if (!m.upload_f32(L.ln1_w, gg, p + "ln1.weight", err) || !m.upload_f32(L.ln1_b, gg, p + "ln1.bias", err) ||
+                !m.upload_f32(L.ln2_w, gg, p + "ln2.weight", err) || !m.upload_f32(L.ln2_b, gg, p + "ln2.bias", err) ||
+                !m.upload_matrix(L.qkv, gg, p + "attn_qkv.weight", err) || !m.upload_f32(L.qkv_b, gg, p + "attn_qkv.bias", err) ||
+                !m.upload_matrix(L.o, gg, p + "attn_out.weight", err) || !m.upload_f32(L.o_b, gg, p + "attn_out.bias", err) ||
+                !m.upload_matrix(L.up, gg, p + "ffn_up.weight", err) || !m.upload_f32(L.up_b, gg, p + "ffn_up.bias", err) ||
+                !m.upload_matrix(L.down, gg, p + "ffn_down.weight", err) || !m.upload_f32(L.down_b, gg, p + "ffn_down.bias", err)) {
+                unload_device();
+                return false;
+            }
+        }
+        const bool ok = m.size_buffers(std::max(max_patches, 16), err);
+        if (!ok) unload_device();
+        malloc_zone_pressure_relief(nullptr, 0);
+        return ok;
+    }
+}
 
 bool VitGpu::available(std::string& why) {
     @autoreleasepool {
