@@ -458,6 +458,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         native_experts_ = shared->native_experts_;
 #if defined(STRATA_HAVE_Q4S)
         q4s_experts_ = shared->q4s_experts_;
+        external_expert_file_ = shared->external_expert_file_;
 #endif
         expert_layout_ = shared->expert_layout_;
         expert_blob_bytes_ = shared->expert_blob_bytes_;
@@ -527,6 +528,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     if (shared == nullptr) {
         native_experts_ = false;
         q4s_experts_ = false;
+        external_expert_file_.clear();
         expert_layout_ = strata::kernels::NativeExpertLayout{};
         expert_blob_bytes_ = strata::kernels::cpu::BLOB;
         std::string strata_file;
@@ -577,6 +579,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
                     return false;
                 }
                 q4s_experts_ = true;
+                external_expert_file_ = strata_file;
             } else if (fmt == "native") {
 #else
             }

@@ -18635,6 +18635,16 @@ int main(int argc, char** argv) {
                 in.ple = o.ple_gguf;
                 in.pack = o.pack;
                 in.mtp = o.mtp;
+#if defined(STRATA_HAVE_Q4S)
+                if (!o.mtp.empty()) in.mtp_external_experts = mtp.external_expert_file();
+#endif
+#if defined(STRATA_WITH_LOOP)
+                const auto& loop = strata::kernels::loop_adapter();
+                if (loop.loaded()) {
+                    in.loop_adapter = loop.ckpt_path;
+                    if (loop.dual_coda) in.loop_coda = loop.coda_sel;
+                }
+#endif
                 if (srcp != nullptr) in.experts = srcp->model_inputs();
                 std::vector<strata::core::SessionModelFile> files = strata::core::session_model_inputs(in);
                 // the pack's other files the loader reads (weights.cpp, expert_layout.cpp)

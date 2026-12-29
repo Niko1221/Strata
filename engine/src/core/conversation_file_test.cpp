@@ -342,6 +342,15 @@ int main() {
         a.stage_images[0].layer_lo++;
         check(!session_file_write(p.string(), a, id, n, error), "non-contiguous ranges refused");
         a.stage_images[0].layer_lo--;
+#ifdef STRATA_WITH_LOOP
+        a.loop_key = 42;
+        check(!session_file_write(p.string(), a, id, n, error), "split: inconsistent Loop modes refused");
+        a.stage_images[0].loop_key = a.loop_key;
+        check(session_file_write(p.string(), a, id, n, error) && n == session_file_size(a) &&
+              session_file_read(p.string(), id, out, rd, error, l) && rd == n && out.loop_key == 42 &&
+              out.stage_images.size() == 1 && out.stage_images[0].loop_key == 42, "split: both Loop keys survive");
+        a.loop_key = a.stage_images[0].loop_key = 0;
+#endif
         auto& d = a.draft_history;
         d.width = 64;
         d.positions = {97, 500, 998};
@@ -614,6 +623,38 @@ int main() {
         std::swap(swapped.experts[0].second, swapped.experts[1].second);
         check(session_model_fingerprint(session_model_inputs(swapped), c, error) && c != b,
               "inputs: the role each expert file plays enters the fingerprint");
+    }
+    // Same trunk and pass count, but another set of LoRA weights or external draft experts.
+    {
+        SessionInputs in;
+        auto identify = [&](uint64_t& id) {
+            return session_model_fingerprint(session_model_inputs(in), id, error);
+        };
+        const auto loop = dir / "model.loop.safetensors", draft = dir / "draft experts.strata";
+        uint64_t base = 0, a = 0, b = 0, c = 0;
+        check(identify(base), "adapter: no adapter");
+        in.loop_adapter = loop.string();
+        in.loop_coda = "universal";
+        check(!identify(a), "adapter: missing loaded weights");
+        spit(loop, std::vector<char>(512, 'a'));
+        check(identify(a) && a != base, "adapter: weights enter identity");
+        in.loop_coda = "compact";
+        check(identify(b) && b != a, "adapter: another coda in the same weights");
+        spit(loop, std::vector<char>(512, 'b'));
+        check(identify(c) && c != b, "adapter: changed weights");
+        spit(dir / "model.loop.json", {'{', '}'});
+        check(identify(a) && a != c, "adapter: optional sidecar");
+        in = {};
+        in.mtp_external_experts = draft.string();
+        check(!identify(a), "external draft experts: missing file");
+        spit(draft, std::vector<char>(512, 'c'));
+        check(identify(a) && a != base, "external draft experts: included");
+        spit(draft, std::vector<char>(512, 'd'));
+        check(identify(b) && b != a, "external draft experts: changed");
+        const auto moved = dir / "moved.strata";
+        fs::copy_file(draft, moved);
+        in.mtp_external_experts = moved.string();
+        check(identify(c) && c == b, "external draft experts: content, not the path");
     }
     // spill fp: an --mtp directory holding only draft_vocab.bin (an rt dir) resolves to the sibling GGUF the Metal
     // loader opens, not to dense.bin it never has; a pack dir keeps its own files; a cleared drafter lists nothing

@@ -66,6 +66,9 @@ public:
     /// that baseline (so smaller 256-expert q4_lite packs are not over-reserved).
     static int64_t reserve_mib(const std::string& rt_dir, int64_t base_mib = 1000);
     bool native_experts() const { return native_experts_; }
+#if defined(STRATA_HAVE_Q4S)
+    const std::string& external_expert_file() const { return external_expert_file_; }
+#endif
     int expert_gu_type() const { return expert_layout_.gu_type; }
     int expert_d_type() const { return expert_layout_.d_type; }
     /// The prompt's length: prefill() skips the cells the attention window can never reach again.
@@ -439,6 +442,7 @@ private:
     bool native_experts_ = false;
 #if defined(STRATA_HAVE_Q4S)
     bool q4s_experts_ = false;
+    std::string external_expert_file_;
 #endif
     strata::kernels::NativeExpertLayout expert_layout_{};
     uint64_t expert_blob_bytes_ = 0;

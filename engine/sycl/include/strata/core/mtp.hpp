@@ -54,6 +54,7 @@ public:
     static int64_t reserve_mib(const std::string& rt_dir, int64_t base_mib = 1000);
     bool native_experts() const { return native_experts_; }
 #if defined(STRATA_HAVE_Q4S)
+    const std::string& external_expert_file() const { return external_expert_file_; }
     bool q4s_experts() const { return q4s_experts_; }
 #endif
     int expert_gu_type() const { return expert_layout_.gu_type; }
@@ -269,6 +270,7 @@ private:
     bool native_experts_ = false;
 #if defined(STRATA_HAVE_Q4S)
     bool q4s_experts_ = false;
+    std::string external_expert_file_;
 #endif
     strata::kernels::NativeExpertLayout expert_layout_{};
     uint64_t expert_blob_bytes_ = 0;

@@ -9120,6 +9120,9 @@ int main(int argc, char **argv) try {
                 in.ple = o.ple_gguf;
                 in.pack = o.pack;
                 in.mtp = o.mtp;
+#if defined(STRATA_HAVE_Q4S)
+                if (!o.mtp.empty()) in.mtp_external_experts = mtp.external_expert_file();
+#endif
                 if (srcp != nullptr) in.experts = srcp->model_inputs();
                 std::vector<strata::core::SessionModelFile> files = strata::core::session_model_inputs(in);
                 // the pack's other files the loader reads (weights.cpp, expert_layout.cpp)

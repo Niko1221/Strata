@@ -106,6 +106,8 @@ struct SessionInputs {
     std::vector<std::string> native_shards, native_dense, native_head;
     std::string embedding, ple, pack, mtp;
     std::vector<std::pair<std::string, std::string>> experts;
+    // Optional material actually loaded outside the trunk and dense draft pack.
+    std::string loop_adapter, loop_coda, mtp_external_experts;
 };
 // The fingerprint's list: every role with its file, none merged (a path in two roles is two entries).
 std::vector<SessionModelFile> session_model_inputs(const SessionInputs& inputs);

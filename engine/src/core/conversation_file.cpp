@@ -978,6 +978,15 @@ std::vector<SessionModelFile> session_model_inputs(const SessionInputs& in) {
     // nothing is listed here (a directory without dense.bin is an rt directory, not a missing pack file)
     if (!in.pack.empty()) f.push_back({"pack native_experts.txt", in.pack + "/native_experts.txt", true});
     for (const auto& [role, path] : in.experts) f.push_back({role, path});
+    if (!in.mtp_external_experts.empty()) f.push_back({"mtp external experts", in.mtp_external_experts});
+    if (!in.loop_adapter.empty()) {
+        // One adapter may contain two different sets of coda weights.
+        f.push_back({"loop adapter:" + in.loop_coda, in.loop_adapter});
+        constexpr size_t suffix = sizeof(".safetensors") - 1;
+        const auto dot = in.loop_adapter.rfind(".safetensors");
+        if (dot != std::string::npos && dot + suffix == in.loop_adapter.size())
+            f.push_back({"loop metadata", in.loop_adapter.substr(0, dot) + ".json", true});
+    }
     return f;
 }
 
