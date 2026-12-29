@@ -61,11 +61,15 @@ void Engine::moe_early_start(int lid, int Tn) {
     const double t0 = now_s();
     route_moe(pf, xsc, Tn);
     { const Tensor& t = T(pf + "routed_expert_down_proj.weight"); mm(t.code, t.dev, t.rows, t.cols, xsc, zin, Tn); }
-    if (Tn == 1 || (Tn >= 7 && n_resident + n_ram < 4096)) {
-        q.memcpy(idx_h, idx_d, static_cast<size_t>(Tn) * 10 * sizeof(int32_t));
+    // Issue #12329: always copy zin_h when Tn == 1 OR Tn >= 7 with non-resident experts so overflow CPU fallback
+    // never reads stale zin_h, and retain both D2H events so moe_early_finish synchronizes both transfers.
+    if (Tn == 1 || (Tn >= 7 && n_resident < static_cast<int>(ents.size()))) {
+        early_moe.ev_idx = q.memcpy(idx_h, idx_d, static_cast<size_t>(Tn) * 10 * sizeof(int32_t));
         early_moe.ev_route = q.memcpy(zin_h, zin, static_cast<size_t>(Tn) * 768 * sizeof(float));
+        early_moe.has_ev_idx = true;
     } else {
         early_moe.ev_route = q.memcpy(idx_h, idx_d, static_cast<size_t>(Tn) * 10 * sizeof(int32_t));
+        early_moe.has_ev_idx = false;
     }
     early_moe.active = true;
     early_moe.slot = slot;
@@ -91,7 +95,8 @@ void Engine::moe_early_finish(int lid, int Tn) {
     relu2(q, hbuf, static_cast<size_t>(Tn) * T(pf + "shared_experts.w1.weight").rows);
     GEMV_T2(pf + "shared_experts.w2.weight", hbuf, us, Tn);
 
-    // Wait ONLY for the pre-mixer route + D2H copy (GPU is busy executing mixer + shared_expert right now!)
+    // Wait ONLY for the pre-mixer route + D2H copies (GPU is busy executing mixer + shared_expert right now!)
+    if (em.has_ev_idx) em.ev_idx.wait();
     em.ev_route.wait();
 
     // Acquire a 4-slot pinned host ring slot (4 layers old -> already completed on GPU)
@@ -112,7 +117,11 @@ void Engine::moe_early_finish(int lid, int Tn) {
     const int eff_stage_pinned = (is_gguf && !exp_host_soa) ? 1 : stage_pinned;
     const int cpu_cap = (Tn == 1) ? 10 : 0;
     for (int p = 0; p < ntot; ++p) {
-        const int ei = slot * 512 + idx_h[p];
+        const int eid = idx_h[p];
+        if (eid < 0 || eid >= 512) {
+            throw std::runtime_error("invalid routed expert id " + std::to_string(eid) + " at layer " + std::to_string(lid));
+        }
+        const int ei = slot * 512 + eid;
         if (exp_dev[ei]) {
             ord_gpu[ngpu++] = p;
             touch_vram_expert(ei);
@@ -204,11 +213,13 @@ void Engine::moe_early_finish(int lid, int Tn) {
                     const int j = ord_gpu[k];
                     const int ei = slot * 512 + idx_h[j];
                     const uint8_t* slab = exp_dev[ei] ? exp_dev[ei] : exp_host[ei];
+                    if (!slab) throw std::runtime_error("null expert slab on GPU dispatch (ei=" + std::to_string(ei) + ")");
                     ih[k] = MultiItem{slab, zin, h10 + k * 4096, c1, 0};
                     ih[10 + k] = MultiItem{slab + w2o, h10 + k * 4096, eo + static_cast<size_t>(j) * 768, c2, 0};
                 }
-                q.memcpy(items_d, ih, static_cast<size_t>(ngpu) * sizeof(MultiItem));
-                q.memcpy(items_d + 10, ih + 10, static_cast<size_t>(ngpu) * sizeof(MultiItem));
+                sycl::event ev_it1 = q.memcpy(items_d, ih, static_cast<size_t>(ngpu) * sizeof(MultiItem));
+                sycl::event ev_it2 = q.memcpy(items_d + 10, ih + 10, static_cast<size_t>(ngpu) * sizeof(MultiItem));
+                q.ext_oneapi_submit_barrier({ev_it1, ev_it2});
                 iq_quant_x(q, zin, 1, 768, iq_qraw, nullptr, nullptr);
                 iq_esimd_moe_multi(q, c1, items_d, ngpu, 4096, 768, iq_qraw, true, iq_tbl);
                 iq_relu2_quant_x(q, h10, ngpu, 4096, iq_qraw, nullptr, nullptr);
@@ -220,13 +231,15 @@ void Engine::moe_early_finish(int lid, int Tn) {
                     const int ei = slot * 512 + idx_h[j];
                     const ExpertEntry& e = ents[ei];
                     const uint8_t* slab = exp_dev[ei] ? exp_dev[ei] : exp_host[ei];
+                    if (!slab) throw std::runtime_error("null expert slab on GPU dispatch (ei=" + std::to_string(ei) + ")");
                     if ((e.flags & 1) && e.w1_code != C_MXFP4) m1 |= 1u << k;
                     if ((e.flags & 2) && e.w2_code != C_MXFP4) m2 |= 1u << k;
                     ih[k] = MultiItem{slab, xin10 + k * 768, h10 + k * 4096, e.w1_code, 0};
                     ih[10 + k] = MultiItem{slab + e.w2_off, h10 + k * 4096, eo + static_cast<size_t>(j) * 768, e.w2_code, 0};
                 }
-                q.memcpy(items_d, ih, static_cast<size_t>(ngpu) * sizeof(MultiItem));
-                q.memcpy(items_d + 10, ih + 10, static_cast<size_t>(ngpu) * sizeof(MultiItem));
+                sycl::event ev_it1 = q.memcpy(items_d, ih, static_cast<size_t>(ngpu) * sizeof(MultiItem));
+                sycl::event ev_it2 = q.memcpy(items_d + 10, ih + 10, static_cast<size_t>(ngpu) * sizeof(MultiItem));
+                q.ext_oneapi_submit_barrier({ev_it1, ev_it2});
                 replicate_row(q, zin, xin10, ngpu, 768);
                 fwht128(q, xin10, static_cast<size_t>(ngpu) * 6, m1, 6);
                 gemv_multi(q, items_d, ngpu, 4096, 768, e8p);
@@ -286,7 +299,9 @@ void Engine::moe_early_finish(int lid, int Tn) {
         for (int k = 0; k < ngpu; ++k) {
             const int p = ord_gpu[k];
             const int ei = slot * 512 + idx_h[p];
-            append_item(0, nu_gpu, ei, exp_dev[ei] ? exp_dev[ei] : exp_host[ei], p);
+            const uint8_t* slab = exp_dev[ei] ? exp_dev[ei] : exp_host[ei];
+            if (!slab) throw std::runtime_error("null expert slab on batch GPU dispatch (ei=" + std::to_string(ei) + ")");
+            append_item(0, nu_gpu, ei, slab, p);
         }
 
         std::vector<std::pair<int, const ExpertEntry*>> st;
@@ -329,8 +344,9 @@ void Engine::moe_early_finish(int lid, int Tn) {
         }
 
         const int nu_tot = nu_gpu + nu_ovf;
-        q.memcpy(bitems_d, bh, static_cast<size_t>(nu_tot) * sizeof(BatchMultiItem));
-        q.memcpy(bitems_d + ntot, bh + ntot, static_cast<size_t>(nu_tot) * sizeof(BatchMultiItem));
+        sycl::event ev_bt1 = q.memcpy(bitems_d, bh, static_cast<size_t>(nu_tot) * sizeof(BatchMultiItem));
+        sycl::event ev_bt2 = q.memcpy(bitems_d + ntot, bh + ntot, static_cast<size_t>(nu_tot) * sizeof(BatchMultiItem));
+        q.ext_oneapi_submit_barrier({ev_bt1, ev_bt2});
         if (is_gguf) {
             iq_quant_x(q, zin, Tn, 768, iq_qraw, nullptr, nullptr);
             if (nu_gpu > 0) iq_esimd_moe_batch(q, gg_c1, bitems_d, nu_gpu, nullptr, 4096, 768, zin, iq_qraw, iq_tbl);
@@ -573,7 +589,9 @@ void Engine::moe_layer(int lid, int Tn) {
         for (int k = 0; k < ngpu; ++k) {
             const int p = ord_gpu[k];
             const int ei = slot * 512 + idx_h[p];
-            append_item(0, nu_gpu, ei, exp_dev[ei] ? exp_dev[ei] : exp_host[ei], p);
+            const uint8_t* slab = exp_dev[ei] ? exp_dev[ei] : exp_host[ei];
+            if (!slab) throw std::runtime_error("null expert slab on batch GPU dispatch (ei=" + std::to_string(ei) + ")");
+            append_item(0, nu_gpu, ei, slab, p);
         }
         const int bank_off = (bank >= 0) ? (bank * 32) : 0;
         for (int c = 0; c < ncold; ++c) {

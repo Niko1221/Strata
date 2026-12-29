@@ -984,6 +984,7 @@ void launch_esimd_moe_multi_v2(sycl::queue& q, const MultiItem* items_d, int nit
                 load_grid_slm_any<CODE>(lid, WG, tbl);
 
                 const MultiItem m = items_d[idx];
+                if (!m.W || !m.y) return;
                 const Q81Blk* xr = shared_x ? q_raw : (q_raw + static_cast<size_t>(idx) * static_cast<size_t>(nb32));
                 const int row_in_wg = (SPLIT > 1) ? (lid / SPLIT) : lid;
                 const int part = (SPLIT > 1) ? (lid % SPLIT) : 0;
@@ -1076,7 +1077,7 @@ void launch_esimd_moe_batch_v2(sycl::queue& q, const BatchMultiItem* bitems_d, i
                 if (d_nitems && idx >= d_nitems[0]) return;
                 const BatchMultiItem m = bitems_d[idx];
                 const int cnt = m.cnt;
-                if (cnt <= 0) return;
+                if (cnt <= 0 || !m.W) return;
 
                 load_grid_slm_any<CODE>(lid, WG, tbl);
 

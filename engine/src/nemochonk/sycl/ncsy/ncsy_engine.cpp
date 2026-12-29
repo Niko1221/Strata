@@ -501,17 +501,17 @@ void Engine::load(const Opts& op) {
     }
     scratch_bytes = maxbody;
     for (int i = 0; i < kScratch; ++i) scratch[i] = dalloc<uint8_t>(scratch_bytes);
-    for (int i = 0; i < kScratch; ++i) pin[i] = static_cast<uint8_t*>(sycl::malloc_host(scratch_bytes, q));
+    for (int i = 0; i < kScratch; ++i) pin[i] = halloc<uint8_t>(scratch_bytes);
     const size_t ch_host = static_cast<size_t>(std::max(CH, 4096));
     const size_t tiles_cap_host = 2 * (ch_host * 10 / 8 + 1100);
     tiles_cap = 2 * (static_cast<size_t>(CH) * 10 / 8 + 1100);
     tiles_d = dalloc<Tile>(tiles_cap);
     for (int r = 0; r < kPfring; ++r) {
-        tiles_ring_h[r] = static_cast<Tile*>(sycl::malloc_host(tiles_cap_host * sizeof(Tile), q));
-        rows_ring_h[r] = static_cast<int32_t*>(sycl::malloc_host(ch_host * 10 * sizeof(int32_t), q));
-        pos_ring_h[r] = static_cast<int32_t*>(sycl::malloc_host(ch_host * 10 * sizeof(int32_t), q));
-        rf1_ring_pf_h[r] = static_cast<uint8_t*>(sycl::malloc_host(ch_host * 10, q));
-        rf2_ring_pf_h[r] = static_cast<uint8_t*>(sycl::malloc_host(ch_host * 10, q));
+        tiles_ring_h[r] = halloc<Tile>(tiles_cap_host);
+        rows_ring_h[r] = halloc<int32_t>(ch_host * 10);
+        pos_ring_h[r] = halloc<int32_t>(ch_host * 10);
+        rf1_ring_pf_h[r] = halloc<uint8_t>(ch_host * 10);
+        rf2_ring_pf_h[r] = halloc<uint8_t>(ch_host * 10);
     }
     y1 = dalloc<float>(static_cast<size_t>(CH) * 10 * 4096);
     xall = dalloc<float>(static_cast<size_t>(CH) * 10 * 768);
@@ -564,24 +564,24 @@ void Engine::load(const Opts& op) {
     rf2_d = dalloc<uint8_t>(static_cast<size_t>(CH) * 10);
     pool = new Pool(std::max(2u, std::min(16u, std::thread::hardware_concurrency() / 2)));
     items_d = dalloc<MultiItem>(160);
-    items_h = static_cast<MultiItem*>(sycl::malloc_host(160 * sizeof(MultiItem), q));
+    items_h = halloc<MultiItem>(160);
     bitems_d = dalloc<BatchMultiItem>(160);
-    bitems_h = static_cast<BatchMultiItem*>(sycl::malloc_host(160 * sizeof(BatchMultiItem), q));
+    bitems_h = halloc<BatchMultiItem>(160);
     d_nuniq = dalloc<int32_t>(1);
     xin10 = dalloc<float>(80 * 768);
     h10 = dalloc<float>(80 * 4096);
     xsc = dalloc<float>(8 * D);
-    idx_h = static_cast<int32_t*>(sycl::malloc_host(ch_host * 10 * sizeof(int32_t), q));
-    zin_h = static_cast<float*>(sycl::malloc_host(8 * 768 * sizeof(float), q));
+    idx_h = halloc<int32_t>(ch_host * 10);
+    zin_h = halloc<float>(8 * 768);
     for (int r = 0; r < kVring; ++r) {
-        items_ring_h[r] = static_cast<MultiItem*>(sycl::malloc_host(20 * sizeof(MultiItem), q));
-        bitems_ring_h[r] = static_cast<BatchMultiItem*>(sycl::malloc_host(160 * sizeof(BatchMultiItem), q));
-        rf1_ring_h[r] = static_cast<uint8_t*>(sycl::malloc_host(80, q));
-        rf2_ring_h[r] = static_cast<uint8_t*>(sycl::malloc_host(80, q));
-        eo_cpu_ring_h[r] = static_cast<float*>(sycl::malloc_host(32 * 768 * sizeof(float), q));
+        items_ring_h[r] = halloc<MultiItem>(20);
+        bitems_ring_h[r] = halloc<BatchMultiItem>(160);
+        rf1_ring_h[r] = halloc<uint8_t>(80);
+        rf2_ring_h[r] = halloc<uint8_t>(80);
+        eo_cpu_ring_h[r] = halloc<float>(32 * 768);
     }
-    am_h = static_cast<int32_t*>(sycl::malloc_host(16 * sizeof(int32_t), q));
-    ed_upd_h = static_cast<ExpDev*>(sycl::malloc_host(8 * sizeof(ExpDev), q));
+    am_h = halloc<int32_t>(16);
+    ed_upd_h = halloc<ExpDev>(8);
     cpu_moe = new CpuMoePool(has_e8p ? tens.at("sq.e8p_tables").host : nullptr);
     dyn_cache = std::getenv("NCSY_NO_DYN_CACHE") == nullptr;
     if (!o.dmtp5.empty()) {
@@ -741,7 +741,7 @@ void Engine::load(const Opts& op) {
         const size_t hot_bud = (bud > pp_arena_bytes) ? (bud - pp_arena_bytes) : 0;
         const size_t chunk_sz = 64u << 20;
         uint8_t* cur_chunk = nullptr;
-        size_t used = 0, cap = 0;
+        size_t used = 0, cap = 0, chunk_alloc_bytes = 0;
         size_t pp_used = 0;
         bool in_pp_tail = false;
         std::vector<int> vram_list;
@@ -762,19 +762,27 @@ void Engine::load(const Opts& op) {
             const size_t bb = gpu_slab_bytes(i);
             const size_t abb = (bb + 15) & ~static_cast<size_t>(15);
             uint8_t* dst = nullptr;
-            if (!in_pp_tail && pool_bytes + abb <= hot_bud) {
+            if (!in_pp_tail) {
                 if (!cur_chunk || used + abb > cap) {
-                    const size_t rem_bud = (hot_bud > pool_bytes) ? (hot_bud - pool_bytes) : 0;
-                    size_t req = std::max(abb, std::min(chunk_sz, rem_bud));
+                    // Issue #12329: budget against actual allocated chunk bytes (not sum of packed slabs)
+                    // so per-chunk tail slack never overshoots hot_bud / --vram-gib.
+                    const size_t rem_bud = (hot_bud > chunk_alloc_bytes) ? (hot_bud - chunk_alloc_bytes) : 0;
                     cur_chunk = nullptr;
-                    while (req >= abb) {
-                        try { cur_chunk = dalloc<uint8_t>(req); cap = req; used = 0; break; } catch (...) {
-                            if (req == abb) break;
-                            req = std::max(abb, req / 2);
+                    if (rem_bud >= abb) {
+                        size_t req = std::min(chunk_sz, rem_bud);
+                        while (req >= abb) {
+                            try { cur_chunk = dalloc<uint8_t>(req); cap = req; used = 0; break; } catch (...) {
+                                if (req == abb) break;
+                                req = std::max(abb, req / 2);
+                            }
                         }
                     }
-                    if (cur_chunk) exp_pool_chunks.push_back(ExpPoolChunk{cur_chunk, cap, false, {}});
-                    if (!cur_chunk) in_pp_tail = true;
+                    if (cur_chunk) {
+                        chunk_alloc_bytes += cap;
+                        exp_pool_chunks.push_back(ExpPoolChunk{cur_chunk, cap, false, {}});
+                    } else {
+                        in_pp_tail = true;
+                    }
                 }
                 if (cur_chunk && used + abb <= cap) {
                     dst = cur_chunk + used;
@@ -852,6 +860,41 @@ void Engine::load(const Opts& op) {
                 if (!(iss >> key >> val)) continue;
                 if (key == "MemAvailable:") avail_gib = static_cast<double>(val) / (1024.0 * 1024.0);
                 else if (key == "MemTotal:") total_ram_gib = static_cast<double>(val) / (1024.0 * 1024.0);
+            }
+            // Issue #12329: respect Linux cgroup v1/v2 container memory limits (LXC/Docker) in expert host RAM budgeting.
+            auto read_u64 = [](const char* path, uint64_t& out) -> bool {
+                std::ifstream f(path);
+                std::string s;
+                if (!(f >> s) || s == "max") return false;
+                char* end = nullptr;
+                unsigned long long v = std::strtoull(s.c_str(), &end, 10);
+                if (!end || *end != '\0') return false;
+                out = static_cast<uint64_t>(v);
+                return true;
+            };
+            uint64_t lim = 0, cur = 0;
+            const bool cg_v2 = read_u64("/sys/fs/cgroup/memory.max", lim) && read_u64("/sys/fs/cgroup/memory.current", cur);
+            const bool cg_v1 = !cg_v2 && read_u64("/sys/fs/cgroup/memory/memory.limit_in_bytes", lim) &&
+                               read_u64("/sys/fs/cgroup/memory/memory.usage_in_bytes", cur);
+            if ((cg_v2 || cg_v1) && lim > 0 && lim < (1ull << 60)) {
+                uint64_t reclaimable = 0;
+                std::ifstream st(cg_v2 ? "/sys/fs/cgroup/memory.stat" : "/sys/fs/cgroup/memory/memory.stat");
+                std::string k;
+                uint64_t v = 0;
+                while (st >> k >> v) {
+                    if (cg_v2) {
+                        if (k == "inactive_file" || k == "file") reclaimable = std::max(reclaimable, v);
+                    } else {
+                        if (k == "total_cache" || k == "cache" || k == "total_inactive_file" || k == "inactive_file") {
+                            reclaimable = std::max(reclaimable, v);
+                        }
+                    }
+                }
+                const uint64_t eff_used = cur > reclaimable ? (cur - reclaimable) : 0;
+                const double cg_avail_gib = static_cast<double>(lim > eff_used ? (lim - eff_used) : 0) / 1073741824.0;
+                const double cg_tot_gib = static_cast<double>(lim) / 1073741824.0;
+                if (cg_avail_gib < avail_gib) avail_gib = cg_avail_gib;
+                if (cg_tot_gib < total_ram_gib) total_ram_gib = cg_tot_gib;
             }
         }
 #endif
@@ -1053,6 +1096,12 @@ void Engine::load(const Opts& op) {
         }
     }
     const int n_file = static_cast<int>(ents.size()) - n_resident - n_ram - n_page;
+#if !defined(_WIN32)
+    // Issue #12329: drop clean mmap page cache after VRAM + RAM expert tiers are populated so containers do not OOM.
+    if (mf.p && mf.size > 0 && n_file == 0) {
+        (void)madvise(const_cast<uint8_t*>(mf.p), static_cast<size_t>(mf.size), MADV_DONTNEED);
+    }
+#endif
     std::fprintf(stderr, "[ncsy] 4-tier experts: VRAM %d (%.2f GiB) | pinned RAM %d (%.2f GiB) | pageable RAM %d (%.2f GiB) | file %d | total load %.1fs\n",
                  n_resident, pool_bytes / 1073741824.0, n_ram, ram_bytes / 1073741824.0, n_page, page_bytes / 1073741824.0, n_file, now_s() - t0);
     if (is_gguf) {
@@ -1248,7 +1297,7 @@ void Engine::alloc_state() {
     emb = dalloc<float>(C * 3072); hfin = dalloc<float>(C * 3072);
     if (emb_row_bytes > 0) {
         emb_raw_d = dalloc<uint8_t>(C * emb_row_bytes);
-        emb_raw_h = static_cast<uint8_t*>(sycl::malloc_host(static_cast<size_t>(std::max(CH, 4096)) * emb_row_bytes, q));
+        emb_raw_h = halloc<uint8_t>(static_cast<size_t>(std::max(CH, 4096)) * emb_row_bytes);
     }
     logits = dalloc<float>(static_cast<size_t>(64) * V);
     ids_d = dalloc<int32_t>(C); idx_d = dalloc<int32_t>(C * 10); rows_d = dalloc<int32_t>(C * 10); pos_d = dalloc<int32_t>(C * 10);
@@ -1297,6 +1346,7 @@ void Engine::reset() {
     for (auto p : gdp_S) q.memset(p, 0, 24 * 64 * 128 * 4);
     for (auto p : gdp_prev) q.memset(p, 0, 3 * 16896 * 4);
     q.wait();
+    qc.wait();
     if (kv_stream_on && kv_host_lazy && kv_stream_host_bytes > 0) {
         for (auto& ks : kv_stream) ks.free_host(q, &kv_stream_host_bytes);
     }
@@ -1675,6 +1725,11 @@ bool Engine::kv_grow_ensure(int need_cells) {
         }
     }
     kv_cap_cells = target;
+    if (!slots.empty() && bound_slot >= 0 && bound_slot < static_cast<int>(slots.size())) {
+        slots[static_cast<size_t>(bound_slot)].kc = kc;
+        slots[static_cast<size_t>(bound_slot)].vc = vc;
+        slots[static_cast<size_t>(bound_slot)].ikc = ikc;
+    }
     std::fprintf(stderr, "[ncsy] [kv-grow] expanded VRAM DSA KV %d -> %d cells (%.1f MiB KV, tracked %.2f GiB)\n",
                  old_cap, kv_cap_cells, kv_vram_bytes / 1048576.0, tracked_bytes / 1073741824.0);
     return true;
@@ -1723,6 +1778,11 @@ void Engine::kv_grow_shrink_reset() {
         shrink_one(ikc[i], kv_ik_cap[i], 128);
     }
     kv_cap_cells = init_c;
+    if (!slots.empty() && bound_slot >= 0 && bound_slot < static_cast<int>(slots.size())) {
+        slots[static_cast<size_t>(bound_slot)].kc = kc;
+        slots[static_cast<size_t>(bound_slot)].vc = vc;
+        slots[static_cast<size_t>(bound_slot)].ikc = ikc;
+    }
     std::fprintf(stderr, "[ncsy] [kv-grow] shrunk VRAM DSA KV %d -> %d cells on reset (%.1f MiB KV)\n",
                  old_cap, kv_cap_cells, kv_vram_bytes / 1048576.0);
     restore_trimmed_expert_chunks();

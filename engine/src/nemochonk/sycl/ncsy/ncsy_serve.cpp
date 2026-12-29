@@ -79,6 +79,8 @@ void ckpt_save(Engine& e, Ckpt& c, bool save_mtp) {
 }
 
 void ckpt_restore(Engine& e, const Ckpt& c) {
+    e.complete_active_promos();
+    e.qc.wait();
     const size_t n = e.gdp_S.size();
     for (size_t i = 0; i < n; ++i) {
         const float* b = c.blob.data() + i * (kSsm + kPrev);

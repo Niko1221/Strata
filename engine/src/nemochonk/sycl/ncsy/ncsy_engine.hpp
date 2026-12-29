@@ -444,8 +444,10 @@ public:
     // Early ShortcutMoE state for overlapped GPU/CPU miss compute during mixer+shared (T=1..8)
     struct EarlyMoeState {
         bool active = false;
+        bool has_ev_idx = false;
         int slot = 0;
         int Tn = 1;
+        sycl::event ev_idx;
         sycl::event ev_route;
         CpuMoeJob jobs[32];
         alignas(32) float z_rot[8][768]{};
@@ -541,6 +543,14 @@ public:
         void* p = bytes > 0 ? sycl::aligned_alloc_device(64, bytes, q) : sycl::malloc_device(64, q);
         if (!p) throw std::runtime_error("device allocation failed (" + std::to_string(bytes / 1048576) + " MiB)");
         tracked_bytes += bytes;
+        return static_cast<T*>(p);
+    }
+
+    template <typename T>
+    T* halloc(size_t n) {
+        const size_t bytes = n * sizeof(T);
+        void* p = sycl::malloc_host(bytes > 0 ? bytes : 64u, q);
+        if (!p) throw std::runtime_error("host pinned allocation failed (" + std::to_string((bytes + 1048575u) / 1048576u) + " MiB)");
         return static_cast<T*>(p);
     }
 
