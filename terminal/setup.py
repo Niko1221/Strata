@@ -934,6 +934,7 @@ MS_UNAVAILABLE_REPOS.update({
 })
 MS_EXTRA_REPOS.update({
     dsv41_family.GSQ_REPO,                                       # #11924: 19/19 shards + companions verified on modelscope.cn
+    dsv41_family.OFFICIAL_REPO,                                  # #12187: DeepSeek-V4.1 official BF16 Engram shards on modelscope.cn
     inkling_family.STRATA_REPO,                                  # strata-engine/Inkling-2-Mini-Strata
     inkling_family.GSQ_REPO,                                     # ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF
     inkling_family.UNSLOTH_REPO,                                 # unsloth/Inkling-2-Mini-GGUF
