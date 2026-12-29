@@ -739,12 +739,13 @@ def ensure(shape: str, source: str, *, components: Path | None = None, hardware:
     from strata_control import acquisition, feed as feedmod, signing, updater
     components = Path(components) if components else ec.components_dir()
     hw = hardware or updater.detect_hardware()
+    make = (hardware or {}).get("backend")                         # the caller chose the make of card: its package is looked up, not the one of the card this PC is detected as
     have = newest_version(shape, components)
     name = shown(shape, title)
     if automatic and have and str(os.environ.get("STRATA_NO_AUTO_UPDATE") or "").strip().lower() in ("1", "true", "yes"):
         # #10274: explicit opt-out from automatic launch-time shape engine updates (keeps installed engine offline).
         try:
-            return find(shape, components, full=False, title=title).exe
+            return find(shape, components, backend=make, full=False, title=title).exe
         except ec.EngineMissing:
             pass
     if not have:
@@ -764,7 +765,7 @@ def ensure(shape: str, source: str, *, components: Path | None = None, hardware:
                         feed = updater.open_feed(ctx, state)
                     except feedmod.FeedError as exc:
                         if have:                                          # offline with an engine installed: the engine runs, nothing to say
-                            return find(shape, components, full=False, title=title).exe
+                            return find(shape, components, backend=make, full=False, title=title).exe
                         emit(WORDS["fetch_failed"].format(model=name, why=exc))
                         return None
                     state.save()
@@ -784,7 +785,7 @@ def ensure(shape: str, source: str, *, components: Path | None = None, hardware:
             if isinstance(exc, (updater.UpdateError, signing.SignatureError)):         # the feed was read and the newer package was refused or did not start: said, the old one runs
                 emit(WORDS["newer_failed"].format(model=name, why=getattr(exc, "refused_why", None) or str(exc).rstrip("."), have=have))
             try:
-                return find(shape, components, full=False, title=title).exe
+                return find(shape, components, backend=make, full=False, title=title).exe
             except ec.EngineMissing:
                 pass
         emit(str(exc) if getattr(exc, "refused_why", None) else WORDS["fetch_failed"].format(model=name, why=str(exc).rstrip(".")))
@@ -792,7 +793,7 @@ def ensure(shape: str, source: str, *, components: Path | None = None, hardware:
     if result["status"] == "none-for-this-pc":
         if have:                                                      # the feed is readable but holds nothing for this shape / PC (a platform whose entry lands later): an engine that is installed
             try:                                                      # and passes the version and binary check keeps running, with one line
-                kept = find(shape, components, full=False, title=title).exe
+                kept = find(shape, components, backend=make, full=False, title=title).exe
             except ec.EngineMissing:
                 kept = None
             if kept is not None:
@@ -803,7 +804,7 @@ def ensure(shape: str, source: str, *, components: Path | None = None, hardware:
     if result.get("changed") or not quiet_when_current:
         emit(result.get("note") or WORDS["ready"].format(model=name, version=newest_version(shape, components), backend=""))
     try:
-        return find(shape, components, full=False, title=title).exe
+        return find(shape, components, backend=make, full=False, title=title).exe
     except ec.EngineMissing as exc:
         emit(str(exc))
         return None

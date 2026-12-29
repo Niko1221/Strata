@@ -13,6 +13,7 @@ What these tests pin:
 """
 from __future__ import annotations
 
+import argparse
 import base64
 import hashlib
 import importlib.util
@@ -518,6 +519,62 @@ class Install(Base):
         feed = feedmod.fetch(self.url, signing.load_trusted_keys())
         ctx = updater.Context(components=self.comp, source=self.url, trusted=signing.load_trusted_keys(), hardware=self.hw)
         self.assertIn("9.9.9", " ".join(shape_engine.update_one(ctx, feed, SHAPE)["reasons"]))
+
+
+class TheMakeSetupWasToldToInstallFor(Base):
+    """A PC with an NVIDIA and an AMD card is detected as NVIDIA. `setup --backend hip` wrote "backend": "hip" into the run config but fetched the CUDA engine of the model's shape,
+    and the start then found no engine for the AMD card. The choice travels with the fetch now, as it does for the Strata engine (setup.engine_from_feed)."""
+
+    def step(self, shape, *, hip=False, backend=None, environ=None):
+        import setup as strata_setup
+        exe = shape_engine.exe_name(shape)
+        shutil.rmtree(self.release, ignore_errors=True)
+        (self.release / "shapes").mkdir(parents=True)
+        self.published = getattr(self, "published", 0) + 1
+        for make, archs, variant, driver in (("cuda", ("sm_86",), "cuda13", {"nvidia": "580.65"}), ("hip", ("gfx1201",), "rx9070", {})):
+            parent = self.root / f"both-{shape}-{make}-{self.published}"
+            src = parent / "src"
+            src.mkdir(parents=True)
+            (src / exe).write_bytes(b"stub strata " + b"x" * 100)
+            (src / ("libcudart.so.13" if make == "cuda" else "libamdhip64.so.7")).write_bytes(b"a runtime library " * 50)
+            if make == "hip":
+                (src / "BUILD.json").write_text(json.dumps({"hipblaslt_version": 100401}))
+            (parent / "built").mkdir()
+            folder = package_engine.build(src, make, "0.1.59", components.host_platform(), parent / "built", entry=exe, archs=archs, min_driver=driver, build_id=f"{shape}-{make}",
+                                          variant=variant, shape=shape)
+            feed_tool.sign_package(folder, self.key)
+            feed_tool.pack_engine(folder, self.release / "shapes", url_prefix="shapes/")
+        feed_tool.build_feed(self.release, key=self.key, sequence=self.published, shapes_dir=self.release / "shapes")
+
+        def detect(env=None):                                          # the NVIDIA card first, unless the environment names the make (engine_component.detect_backend)
+            said = ec.split_backend((os.environ if env is None else env).get(ec.ENV_BACKEND, ""))[0]
+            return (said, "environment") if said else ("cuda", "nvidia-smi")
+        a = argparse.Namespace(feed=self.url, backend=backend, gpu=None, build=False)
+        strata_setup.SHAPE_ENGINE.clear()
+        strata_setup.SHAPE_ENGINE["shape"] = shape
+        self.addCleanup(strata_setup.SHAPE_ENGINE.clear)
+        with mock.patch.object(shape_engine, "_test_start", return_value=(True, "x")), mock.patch.object(ec, "detect_backend", side_effect=detect), \
+                mock.patch.object(updater, "_gfx_names", return_value=["gfx1201"]), mock.patch.object(updater, "_amd_card_names", return_value=[]), \
+                mock.patch.object(ec, "hip_archs_present", return_value=["gfx1201"]), mock.patch.object(strata_setup, "llama_cpp_if_here", return_value=None), \
+                mock.patch.dict(os.environ, environ or {}), mock.patch.object(strata_setup, "say"), mock.patch.object(strata_setup, "ok"):
+            _llama, eng, meta, _libs, _gpu, _vision = strata_setup.engine_step(a, {"index": 0}, hip, False, 13, "none")
+            started = ec.expand(f"component:{shape_engine.component_id(shape)}", {"backend": "hip" if hip else "cuda"})
+        self.assertEqual(Path(started).parent, eng, "the start finds the package setup installed")
+        shutil.rmtree(self.comp / "shapes")
+        return meta["backend"]
+
+    @unittest.skipIf(host_platform().startswith("macos"), "a Mac has one make of card")
+    def test_the_engine_is_the_one_for_the_chosen_card_for_every_shape(self):
+        for shape in ("q4_lite", shape_engine.HY4_SHAPE, shape_engine.INKLING_SHAPE, shape_engine.LING32_SHAPE, shape_engine.NEMOCHONK_SHAPE, shape_engine.GLIMMER_SHAPE, shape_engine.DSV41_SHAPE):
+            with self.subTest(shape):
+                self.assertEqual(self.step(shape, hip=True, backend="hip"), "hip")
+                self.assertEqual(self.step(shape, hip=True), "hip", "chosen at setup's question, without --backend")
+                self.assertEqual(self.step(shape), "cuda")
+
+    @unittest.skipIf(host_platform().startswith("macos"), "a Mac has one make of card")
+    def test_a_make_set_by_hand_in_the_environment_wins(self):
+        self.assertEqual(self.step("q4_lite", backend="cuda", environ={ec.ENV_BACKEND: "cuda"}), "cuda")
+        self.assertEqual(self.step("q4_lite", hip=True, backend="cuda", environ={ec.ENV_BACKEND: "hip"}), "hip")
 
 
 class Update(Base):
