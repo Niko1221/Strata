@@ -405,8 +405,8 @@ class BoundedHTTPSConnection(_Bounded, http.client.HTTPSConnection):
 # a 637 MB download ran at ~1.1 MB/s, while keeping the connection alive lifted it to ~9.2 MB/s
 # (curl reaches ~10.8). On a low-RTT link the handshake is cheap, so reuse is inert there -- this
 # is a latency-adaptive optimisation, not a bug fix. The mixin keeps one HTTP/1.1 connection per
-# thread per host and hands it back to the pool when a response is fully read, closing it only when
-# a request was aborted mid-body or the socket went stale. netpolicy's deadline/stall model is
+# thread per target (transport, host, proxy tunnel) and hands it back to the pool when a response
+# is fully read, closing it only when a request was aborted mid-body or the socket went stale. netpolicy's deadline/stall model is
 # preserved: new connections still get the connect deadline from ``timeout`` (BoundedHTTPSConnection
 # .connect), and every response still switches the read timeout to ``stall`` (getresponse).
 
@@ -425,10 +425,10 @@ class _ReuseResponse:
     instead of tearing the socket down. A response that was not read to the end (an aborted run)
     closes the connection instead, because leftover bytes would corrupt the next request on it."""
 
-    def __init__(self, resp, conn, host, pool):
+    def __init__(self, resp, conn, pool_key, pool):
         self._resp = resp
         self._conn = conn
-        self._host = host
+        self._pool_key = pool_key
         self._pool = pool
         self._released = False
 
@@ -479,9 +479,9 @@ class _ReuseResponse:
         except Exception:
             finished = False
         if finished and getattr(self._conn, "sock", None) is not None and not getattr(self._resp, "will_close", False):
-            self._pool[self._host] = self._conn
+            self._pool[self._pool_key] = self._conn
         else:
-            self._pool.pop(self._host, None)
+            self._pool.pop(self._pool_key, None)
             try:
                 self._resp.close()
             except Exception:
@@ -493,8 +493,8 @@ class _ReuseResponse:
 
 
 class _ReuseMixin:
-    """do_open that reuses a per-thread, per-host connection rather than opening one per request
-    and closing it after the response (urllib's default)."""
+    """do_open that reuses a per-thread connection keyed by transport, host, and proxy tunnel
+    rather than opening one per request and closing it after the response (urllib's default)."""
 
     def do_open(self, http_class, req, **http_conn_args) -> Any:
         host = req.host
@@ -512,11 +512,18 @@ class _ReuseMixin:
                 tunnel[1][proxy_auth] = headers[proxy_auth]
                 del headers[proxy_auth]
 
-        conn = pool.get(host)
+        # Key by connection class, direct/proxy host, and CONNECT tunnel target/auth so requests
+        # through the same proxy to different origins (e.g. a cross-host 302 redirect) or over
+        # different transports (HTTP vs HTTPS) never share a socket.
+        tunnel_host = tunnel[0] if tunnel is not None else None
+        tunnel_auth = tunnel[1].get("Proxy-Authorization") if tunnel is not None else None
+        pool_key = (http_class.__name__, host, tunnel_host, tunnel_auth)
+
+        conn = pool.get(pool_key)
         if conn is None:
             conn = http_class(host, timeout=req.timeout, **http_conn_args)
             conn.set_debuglevel(self._debuglevel)
-            pool[host] = conn
+            pool[pool_key] = conn
         else:
             conn.timeout = req.timeout
             if conn.sock is not None:                       # bound send + header wait like a connect phase
@@ -537,7 +544,7 @@ class _ReuseMixin:
             # A reused socket may have gone stale (the server closed it). Drop it so the next attempt
             # opens a fresh connection, and let netpolicy's own retry (its urlopen) drive the retry:
             # an extra retry here would double-count against netpolicy's connection budget.
-            pool.pop(host, None)
+            pool.pop(pool_key, None)
             try:
                 conn.close()
             except Exception:
@@ -545,7 +552,7 @@ class _ReuseMixin:
             raise urllib.error.URLError(exc) from exc
         resp.url = req.get_full_url()
         resp.msg = resp.reason
-        return _ReuseResponse(resp, conn, host, pool)
+        return _ReuseResponse(resp, conn, pool_key, pool)
 
 
 def _handlers(stall: float):

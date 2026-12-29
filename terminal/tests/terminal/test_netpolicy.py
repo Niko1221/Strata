@@ -381,50 +381,144 @@ class TunnelReuse(Base):
     """Regression (proxy path, reported upstream): two consecutive HTTPS-through-proxy requests to
     the same origin reuse the pooled, already-tunneled connection. Before the fix, do_open re-invoked
     set_tunnel on that established socket and raised RuntimeError("Can't set up tunnel for established
-    connection") on the second request; now the tunnel is set up exactly once, on the first connection."""
+    connection") on the second request; now the tunnel is set up exactly once, on the first connection.
+    Requests through the same proxy to different tunnel targets (e.g. a cross-host 302 redirect),
+    different proxy credentials, or different transport classes must not share a pooled connection."""
 
-    def _fake_conn_factory(self, tunnel_calls):
+    def setUp(self):
+        super().setUp()
+        prev = getattr(N._reuse_local, "conns", None)
+        N._reuse_local.conns = {}
+        def _restore_pool():
+            N._reuse_local.conns = prev
+        self.addCleanup(_restore_pool)
+
+    def _fake_conn_factory(self, tunnel_calls, created=None, requests=None, name="FakeConn"):
         class _Resp:
             url = "https://origin.example.com/f"; reason = "OK"; status = 200
             def read(self, *a):
                 return b"body"
         class FakeConn:
             def __init__(self, host=None, timeout=None, **k):
+                self.host = host
                 self.sock = None
                 self.timeout = timeout
+                self.tunnel = None
+                if created is not None:
+                    created.append(self)
             def set_tunnel(self, host, headers=None):
+                if self.sock is not None:
+                    raise RuntimeError("Can't set up tunnel for established connection")
+                self.tunnel = (host, dict(headers or {}))
                 tunnel_calls.append(host)
                 self.sock = object()   # becomes "established" once the tunnel is set up
             def set_debuglevel(self, level):
                 pass
-            def request(self, *a, **k):
-                pass
+            def request(self, method, selector, *a, **k):
+                if self.sock is None:
+                    self.sock = object()
+                if requests is not None:
+                    requests.append((self, method, selector))
             def getresponse(self):
                 return _Resp()
+        FakeConn.__name__ = name
         return FakeConn
 
     def test_two_consecutive_requests_set_tunnel_once(self):
         tunnel_calls = []
-        pool = N._reuse_pool()
-        host = "origin.example.com"
-        pool.pop(host, None)
-        try:
-            mixin = N._ReuseMixin()
-            mixin._debuglevel = 0
-            req1 = urllib.request.Request("https://origin.example.com/1")
-            req1.timeout = 10.0      # opener.open normally sets this on the request
-            req1._tunnel_host = "proxy.example.com"
-            r1 = mixin.do_open(self._fake_conn_factory(tunnel_calls), req1)
-            r1.close()   # returns the connection to the pool; its socket is now established
-            req2 = urllib.request.Request("https://origin.example.com/2")
-            req2.timeout = 10.0
-            req2._tunnel_host = "proxy.example.com"
-            r2 = mixin.do_open(self._fake_conn_factory(tunnel_calls), req2)   # reuses the pooled, established connection
-            r2.close()
-            self.assertEqual(tunnel_calls, ["proxy.example.com"],
-                             "the tunnel is set up once (first request), not re-set on the reused established connection")
-        finally:
-            pool.pop(host, None)
+        mixin = N._ReuseMixin()
+        mixin._debuglevel = 0
+        req1 = urllib.request.Request("https://origin.example.com/1")
+        req1.timeout = 10.0      # opener.open normally sets this on the request
+        req1._tunnel_host = "proxy.example.com"
+        r1 = mixin.do_open(self._fake_conn_factory(tunnel_calls), req1)
+        r1.close()   # returns the connection to the pool; its socket is now established
+        req2 = urllib.request.Request("https://origin.example.com/2")
+        req2.timeout = 10.0
+        req2._tunnel_host = "proxy.example.com"
+        r2 = mixin.do_open(self._fake_conn_factory(tunnel_calls), req2)   # reuses the pooled, established connection
+        r2.close()
+        self.assertEqual(tunnel_calls, ["proxy.example.com"],
+                         "the tunnel is set up once (first request), not re-set on the reused established connection")
+
+    def test_different_tunnel_targets_via_same_proxy_do_not_reuse_connection(self):
+        tunnel_calls, created, requests = [], [], []
+        conn_cls = self._fake_conn_factory(tunnel_calls, created, requests, name="StallHTTPSConnection")
+        mixin = N._ReuseMixin()
+        mixin._debuglevel = 0
+
+        req1 = urllib.request.Request("https://github.com/Niko1221/Strata/releases/latest/download/strata-feed.json")
+        req1.set_proxy("proxy.example.test:8080", "https")
+        req1.timeout = 10.0
+        r1 = mixin.do_open(conn_cls, req1)
+        r1.close()
+
+        req2 = urllib.request.Request("https://release-assets.githubusercontent.com/asset/1")
+        req2.set_proxy("proxy.example.test:8080", "https")
+        req2.timeout = 10.0
+        r2 = mixin.do_open(conn_cls, req2)
+        r2.close()
+
+        req3 = urllib.request.Request("https://release-assets.githubusercontent.com/asset/2")
+        req3.set_proxy("proxy.example.test:8080", "https")
+        req3.timeout = 10.0
+        r3 = mixin.do_open(conn_cls, req3)
+        r3.close()
+
+        self.assertEqual(len(created), 2, "each distinct tunnel target behind the same proxy needs its own connection")
+        self.assertEqual(tunnel_calls, ["github.com", "release-assets.githubusercontent.com"])
+        self.assertIsNot(requests[0][0], requests[1][0], "redirected host must not reuse the first host's tunnel")
+        self.assertIs(requests[1][0], requests[2][0], "same proxy and same tunnel target still reuse the pooled connection")
+
+    def test_http_and_https_same_host_do_not_share_connection(self):
+        tunnel_calls, created, requests = [], [], []
+        http_cls = self._fake_conn_factory(tunnel_calls, created, requests, name="StallHTTPConnection")
+        https_cls = self._fake_conn_factory(tunnel_calls, created, requests, name="StallHTTPSConnection")
+        mixin = N._ReuseMixin()
+        mixin._debuglevel = 0
+
+        req_http = urllib.request.Request("http://example.com/a")
+        req_http.timeout = 10.0
+        mixin.do_open(http_cls, req_http).close()
+
+        req_https = urllib.request.Request("https://example.com/b")
+        req_https.timeout = 10.0
+        mixin.do_open(https_cls, req_https).close()
+
+        req_http2 = urllib.request.Request("http://example.com/c")
+        req_http2.timeout = 10.0
+        mixin.do_open(http_cls, req_http2).close()
+
+        self.assertEqual(len(created), 2)
+        self.assertIsNot(requests[0][0], requests[1][0])
+        self.assertIs(requests[0][0], requests[2][0])
+
+    def test_different_proxy_authorization_does_not_reuse_tunnel(self):
+        tunnel_calls, created, requests = [], [], []
+        conn_cls = self._fake_conn_factory(tunnel_calls, created, requests, name="StallHTTPSConnection")
+        mixin = N._ReuseMixin()
+        mixin._debuglevel = 0
+
+        req1 = urllib.request.Request("https://github.com/a", headers={"Proxy-Authorization": "Basic dXNlcjE6cGFzczE="})
+        req1.set_proxy("proxy.example.test:8080", "https")
+        req1.timeout = 10.0
+        mixin.do_open(conn_cls, req1).close()
+
+        req2 = urllib.request.Request("https://github.com/b", headers={"Proxy-Authorization": "Basic dXNlcjI6cGFzczI="})
+        req2.set_proxy("proxy.example.test:8080", "https")
+        req2.timeout = 10.0
+        mixin.do_open(conn_cls, req2).close()
+
+        req3 = urllib.request.Request("https://github.com/c", headers={"Proxy-Authorization": "Basic dXNlcjI6cGFzczI="})
+        req3.set_proxy("proxy.example.test:8080", "https")
+        req3.timeout = 10.0
+        mixin.do_open(conn_cls, req3).close()
+
+        self.assertEqual(len(created), 2)
+        self.assertIsNot(requests[0][0], requests[1][0])
+        self.assertIs(requests[1][0], requests[2][0])
+        self.assertEqual(created[0].tunnel, ("github.com", {"Proxy-Authorization": "Basic dXNlcjE6cGFzczE="}))
+        self.assertEqual(created[1].tunnel, ("github.com", {"Proxy-Authorization": "Basic dXNlcjI6cGFzczI="}))
 
 
 if __name__ == "__main__":
