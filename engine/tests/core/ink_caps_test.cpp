@@ -1,6 +1,7 @@
 // Per-device capability answers (strata/core/ink_caps.hpp, #6796 #6808): on a mixed split the second card must get its own answer, not
 // the first card's. No second card needed: two capability sets are fed through the same cache the CUDA code uses.
 #include "strata/core/ink_caps.hpp"
+#include "strata/models/inkling2/execution.hpp"
 
 #include <cstdio>
 
@@ -29,6 +30,28 @@ struct OldProbe {
 }  // namespace
 
 int main() {
+    {
+        using namespace strata::models::inkling2;
+        ServeCapabilities facts{"cuda-ls", 4, false, true, false, false, false};
+        const auto mixed = capabilities(facts);
+        CHECK(mixed && mixed->features.prefill_sequences == 4 && mixed->features.mixed_step);
+        CHECK(mixed->features.shared_prefix);
+        CHECK(serve_schedule(facts, 4, false).decode_rows == 4);
+        CHECK(!serve_schedule(facts, 5, false));
+        CHECK(!serve_schedule(facts, 0, false));
+        CHECK(!serve_schedule(facts, 1, true));
+        facts.dspark = true;
+        CHECK(serve_schedule(facts, 1, true));
+        CHECK(!serve_schedule(facts, 4, true));
+        CHECK(serve_schedule(facts, 4, false));
+        facts.backend = "hip-ep2";
+        facts.batched_dspark = facts.prefill_first = true;
+        const auto grouped = capabilities(facts);
+        CHECK(grouped && !grouped->features.mixed_step && !grouped->draft.sampled);
+        CHECK(serve_schedule(facts, 4, true));
+        facts.backend = "unknown";
+        CHECK(!serve_schedule(facts, 1, false));
+    }
     const Cc sm120{12, 0}, sm86{8, 6}, sm60{6, 0}, sm70{7, 0}, sm75{7, 5};
 
     // rules

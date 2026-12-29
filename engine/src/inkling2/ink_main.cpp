@@ -1061,6 +1061,7 @@ int main(int argc, char** argv) {
 #endif
     ServeConfig cfg;
     cfg.version = INKLING_VERSION;
+    int requested_parallel = 1;
     bool mode_serve = false, mode_bench = false, mode_selfcheck = false, mode_info = false, mode_export = false;
     bool verify_hash = false;
     bool vision_reader_given = false;
@@ -1139,7 +1140,10 @@ int main(int argc, char** argv) {
         } else if (a == "--max-context" || a == "--ctx") {
             cfg.bopts.max_ctx = std::atoi(next().c_str());
         } else if (a == "--parallel" || a == "--batch" || a == "--slots") {
-            cfg.bopts.parallel = std::max(1, std::min(kMaxParallelSlots, std::atoi(next().c_str())));
+            requested_parallel = std::atoi(next().c_str());
+            cfg.bopts.parallel = std::max(1, std::min(kMaxParallelSlots, requested_parallel));
+        } else if (a == "--engine-builder") {
+            cfg.engine_builder = true;
         } else if (a == "--tail-role-token") {
             // #7241 (opt-in): the id of <|message_system|>; with --serve, the prompt checkpoint goes in front of a trailing level turn (ink_serve.h)
             cfg.tail_role_token = std::atoll(next().c_str());
@@ -1263,7 +1267,7 @@ int main(int argc, char** argv) {
                    "  --kld-eval REF.bin --native PATH\n"
                    "  --kv auto (the default): NVIDIA fp8 (half the bytes of fp16); AMD fp16, fp8 from 16 slots on a card of 36 GiB or less; Mac fp16; Intel fp16, fp8 from 16 slots. fp8 is --kv fp8 anywhere; k8v8 (int8 K and V, the bytes of fp8) and k8v4 (4-bit V) only when asked for (NVIDIA / CPU). An explicit --kv always wins. The start-up line [kv] says what was chosen and why.\n"
                    "  --kv-prealloc   (NVIDIA, one slot) map the K/V of the whole context the card holds (at most --max-context) at start-up so nothing grows while a request runs; the start refuses, with a message, if the mapping fails (STRATA_INK_KV_PREALLOC=1). Without it the K/V grows through virtual memory with no copy, and the context is set to what the card holds once the drafter is loaded.\n"
-                   "  --serve --native PATH [--vision VISION] [--vision-reader auto|gpu|cpu] [--vision-idle-s N] [--dspark PATH] [--max-context N] [--parallel 1..64] [--gpu N] [--gpus 1..4] [--layer-split auto|K1,K2,...] [--kv auto|fp16|fp8|k8v8|k8v4] [--kv-offload auto|on|off] [--kv-prealloc] [--draft auto|dspark|off]\n",
+                   "  --serve --native PATH [--engine-builder] [--vision VISION] [--vision-reader auto|gpu|cpu] [--vision-idle-s N] [--dspark PATH] [--max-context N] [--parallel 1..64] [--gpu N] [--gpus 1..4] [--layer-split auto|K1,K2,...] [--kv auto|fp16|fp8|k8v8|k8v4] [--kv-offload auto|on|off] [--kv-prealloc] [--draft auto|dspark|off]\n",
                    INKLING_VERSION);
             return 0;
         } else {
@@ -1339,6 +1343,10 @@ int main(int argc, char** argv) {
         if (const char* e = std::getenv("STRATA_INK_SLOT_CACHE_MIB"); e && *e) cfg.slot_cache_bytes = std::max<long long>(0, std::atoll(e)) * 1048576LL;
     }
 
+    if (cfg.engine_builder && (!mode_serve || requested_parallel != cfg.bopts.parallel)) {
+        fprintf(stderr, "--engine-builder requires --serve and 1..%d slots\n", kMaxParallelSlots);
+        return 2;
+    }
     if (mode_serve) {
         strata::core::set_serve_error_line(true);
     }

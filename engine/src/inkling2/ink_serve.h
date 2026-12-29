@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "ink_backend.h"
+#include "strata/models/inkling2/execution.hpp"
 #include "ink_batch.h"
 #include "ink_conv_disk.h"
 #include "ink_gov.h"
@@ -513,6 +514,7 @@ struct ActiveReq {
 };
 
 struct ServeConfig {
+    bool engine_builder = false;
     std::string model_path;
     std::string vision_path;
     BackendOpts bopts;
@@ -550,7 +552,6 @@ inline int prompt_ckpt_position(const std::vector<int32_t>& ids, int64_t tail_ro
 inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& backend) {
     const InkCfg& c = mf.m.c;
     const int V = c.vocab_unpadded;
-    const int P = std::max(1, std::min(kMaxParallelSlots, cfg.bopts.parallel));
     const int chunk_sz = std::max(1, backend.effective_chunk() > 0 ? backend.effective_chunk() : cfg.bopts.chunk);
     // STRATA_INK_PREFILL_CAP=N: tokens of prompt read per step while another slot decodes (default 0 = no cap, as before).
     // It only moves time between the request that reads and the ones that decode (measured on an RTX 5090, 4096-token prompt read
@@ -626,6 +627,21 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         fprintf(stderr, "[inkling2-vision] picture reader: %s - %s\n", vision_gpu ? "GPU" : "CPU", vplan.reason.c_str());
     }
     bool vision_gpu_failed_noted = false;
+
+    int P = std::max(1, std::min(kMaxParallelSlots, cfg.bopts.parallel));
+    if (cfg.engine_builder) {
+        const auto plan = strata::models::inkling2::serve_schedule(
+            {backend.backend_name(), P, backend.batched_dspark_prefill_first(),
+             backend.supports_shared_checkpoint(), use_dspark,
+             spec_tree && backend.supports_batched_dspark(), backend.supports_sampled_spec()},
+            cfg.bopts.parallel, cfg.bopts.draft_forced || cfg.draft_mode == "dspark");
+        if (!plan) {
+            proto("ERR EngineBuilder: %s", plan.error);
+            return 2;
+        }
+        P = plan.sequences;
+        fprintf(stderr, "[inkling] EngineBuilder: %d slots, %d decode rows\n", P, plan.decode_rows);
+    }
 
     // Allocate all P slots (lazy paged KV uses near-zero memory until populated!)
     for (int s = 0; s < P; ++s) {
