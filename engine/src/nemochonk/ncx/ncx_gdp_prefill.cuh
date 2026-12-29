@@ -1019,6 +1019,7 @@ __global__ void __launch_bounds__(128) k_gdp_onorm_gated_strided(
 
 #if defined(STRATA_USE_HIP)
 #include "ncx_hip_gdp_scan.cuh"
+#include "ncx_hip_gdp_wmma.cuh"
 #endif
 
 static __nv_bfloat16* g_gdp_halo[16] = {};
@@ -1105,7 +1106,9 @@ static void launch_gdp_prefill_fused_impl(__nv_bfloat16* d_fused, __nv_bfloat16*
 #else
     (void)wy_ws; (void)wy_ws_bytes;
     static const bool scan_wave_off = scan_env && (scan_mode == 0 || scan_mode == 2);
-    if (!scan_wave_off && scan_mode != 1 && hip_grouped_arch_gen() >= 10) {  // RDNA2/3/3.5/4: register-resident chunk scan; NCX_GDP_SCAN=0|2 = k_gdp_scan_prompt
+    if (scan_mode == 0 && !scan_wave_off && launch_gdp_wy_gfx12(d_fused, A_log, dt_bias, ssm, d_o, T, H, decay_lower_bound, st)) {
+        // RDNA4 (gfx1200/1201): native BF16 WMMA chunk-16 WY scan (NCX_GDP_SCAN=3 selects upstream wave scan)
+    } else if (!scan_wave_off && scan_mode != 1 && hip_grouped_arch_gen() >= 10) {  // RDNA2/3/3.5/4: register-resident chunk scan; NCX_GDP_SCAN=0|2 = k_gdp_scan_prompt
         k_gdp_scan_wave<<<dim3(H, 8), 128, 0, st>>>(d_fused, A_log, dt_bias, ssm, d_o, T, H, decay_lower_bound);
     } else
 #endif
