@@ -886,9 +886,12 @@ __global__ void __launch_bounds__(kThreads) set_kernel(const SetArgs a) {
         }
         __syncthreads();
     }
-    const int ep_r0 = (RM >= 64) ? ep_meta[0] : r0;
-    const int ep_nr = (RM >= 64) ? ep_meta[1] : nr;
-    const int ep_c0 = (RM >= 64) ? ep_meta[2] : c0;
+    int ep_r0 = r0, ep_nr = nr, ep_c0 = c0;
+    if constexpr (RM >= 64) {
+        ep_r0 = ep_meta[0];
+        ep_nr = ep_meta[1];
+        ep_c0 = ep_meta[2];
+    }
 #pragma unroll
     for (int i = 0; i < RT; ++i) {
         const int r = ty * RT + i;
@@ -907,7 +910,7 @@ __global__ void __launch_bounds__(kThreads) set_kernel(const SetArgs a) {
 // the same on the tensor cores (sm_70+): 8 warps each 16 rows x 32 outputs, the tiles F16 in shared memory
 constexpr int kLdT = 40;
 __device__ __forceinline__ void store_w8_half(__half* dst, const float* w8) {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 530
+#if (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 530) && !defined(STRATA_METAL)
     const __half2 h0 = __float22half2_rn(make_float2(w8[0], w8[1]));
     const __half2 h1 = __float22half2_rn(make_float2(w8[2], w8[3]));
     const __half2 h2 = __float22half2_rn(make_float2(w8[4], w8[5]));
@@ -926,7 +929,7 @@ __device__ __forceinline__ void store_w8_half(__half* dst, const float* w8) {
 
 template <int T, bool GATE_UP>
 __global__ void __launch_bounds__(kThreads) set_tc_kernel(const SetArgs a) {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
+#if (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700) && !defined(STRATA_METAL)
     namespace wm = nvcuda::wmma;
     struct Tiles {
         __half x[BM][kLdT], wg[BN][kLdT], wu[GATE_UP ? BN : 1][kLdT];
