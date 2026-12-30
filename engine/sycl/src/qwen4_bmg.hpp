@@ -63,6 +63,14 @@ inline std::atomic<bool> resident_serving{false};
 
 inline bool resident() {
     return resident_serving.load(std::memory_order_relaxed);
+#ifdef STRATA_Q4_LITE
+}
+// Q4S can use the dense kernels on one BMG device while the host still
+// plans nonresident experts. This does not enable resident-only routing.
+inline std::atomic<bool> partial_q4s_serving{false};
+inline bool partial_q4s() {
+    return partial_q4s_serving.load(std::memory_order_relaxed);
+#endif
 }
 inline bool prompt_xmx() {
 #ifdef STRATA_XMX_SG16

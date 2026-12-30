@@ -18,6 +18,6 @@ void avx2_transpose_vec(const float* src, int K, float* dst);
 /// tokens.  `sbb` = the code's superblock bytes, `half` = its offset (sk_half), `e8p` = the E8P codebook (code 7).
 void avx2_dot_rows(int code, int sbb, float half, const uint8_t* wbase, int r0, int r1, int nsb, const float* const* x_t_ptrs,
                    int nt, const strata::q4lite::cpu::Rdna23Tables& tab, const uint8_t* e8p, float* out_base, int out_stride,
-                   int out_row_base);
+                   int out_row_base, bool short_rows = false);
 
 }  // namespace strata::kernels::cpu::q4s
