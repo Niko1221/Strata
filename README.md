@@ -185,7 +185,7 @@ downloads the engine for your graphics card. [Help with the installer](docs/INST
 winget install Niko1221.Strata
 ```
 
-<sub>Files: `Strata-0.2.46-windows-x64-setup.exe` · `Strata-0.2.46-linux-x86_64.AppImage` · `Strata-0.2.46-macos-arm64.dmg`</sub>
+<sub>Files: `Strata-0.2.47-windows-x64-setup.exe` · `Strata-0.2.47-linux-x86_64.AppImage` · `Strata-0.2.47-macos-arm64.dmg`</sub>
 
 <p align="center">
   <img src="docs/media/app-chat.png" width="900" alt="Strata desktop app with a chat and live code preview side by side">
