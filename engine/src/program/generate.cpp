@@ -19444,6 +19444,17 @@ int main(int argc, char** argv) {
             for (int64_t c = 256; c < pf_parts[0].sp->chunk(); c += 256)
                 if (const int64_t k = part_slots(pf_parts[0], c); k > 0 && xcache.slots() - k > kvg.floor)
                     kvg_top = std::min<int64_t>(kvg_top, xcache.slots() - k);
+#ifdef STRATA_Q4_LITE
+            // #12638: #11074 sizes startup borrow for --kv-resident, not max_context; reserve enough slots above
+            // kvg_top for full-context streamed-KV staging at the configured chunk so --batch >= 2 prompts past
+            // --kv-resident keep their full prefill chunk instead of halving (4096 -> 2048).
+            if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1 && o.max_context > 0) {
+                for (int64_t c = 256; c <= pf_parts[0].sp->chunk(); c += 256)
+                    if (const int64_t k = part_slots(pf_parts[0], c, -1, o.max_context);
+                        k > 0 && xcache.slots() - k > kvg.floor)
+                        kvg_top = std::min<int64_t>(kvg_top, xcache.slots() - k);
+            }
+#endif
             const int64_t min_pf_slots = part_slots(pf_parts[0], 256);
             if (min_pf_slots > 0 && xcache.slots() - kvg_top < min_pf_slots)
                 kvg_top = std::max<int64_t>(0, xcache.slots() - min_pf_slots);
