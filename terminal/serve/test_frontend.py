@@ -893,6 +893,8 @@ class ReasoningMetadataSources(unittest.TestCase):
         # prompt. One family collapses a level inside the template, not in this server's request path, and the
         # fix is outside this change — documented here so a fix has to update this test on purpose:
         #   deepseek41 medium renders as high (the upstream template's effort_map gives medium and high the same budget)
+        # Hy4-Flash's template varies: this fixture accepts low, so all its levels render distinctly; official
+        # templates that accept only high and no_think clamp low to high.
         cases = [
             (None, "serve/chat_template.jinja", None),
             ("qwen4", "tests/data/qwen4/chat_template.jinja", None),
