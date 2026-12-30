@@ -519,6 +519,42 @@ class TestGgufSplitHeaderMismatch(unittest.TestCase):
             self.assertIn("--direct-native", ran[0])
 
 
+    def test_numbered_single_file_bundle_uses_trunk_converter(self):
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td)
+            shards = []
+            for index, tensor_count in enumerate((15, 95, 802)):
+                shards.append(_write_minimal_gguf(
+                    folder / f"ThinkingCap-Qwen4-35B-A3B-IQ4_XS-{index + 1:05d}-of-00003.gguf",
+                    tensor_count=tensor_count, split_no=index, split_count=3, split_tensors_count=912,
+                ))
+            self.assertTrue(F.split_shards_complete(shards[0]))
+
+            pack = folder / "pack"
+            ran: list[list[str]] = []
+
+            def fake_run(cmd, *a, **kw):
+                c = [str(x) for x in cmd]
+                ran.append(c)
+                if "qwen4_split_gguf.py" in c[1]:
+                    out = Path(c[c.index("--out") + 1])
+                    _write_minimal_gguf(out, tensor_count=882)
+                elif "iq_pack.py" in c[1]:
+                    out = Path(c[c.index("--out") + 1])
+                    (out / "tokenizer").mkdir(parents=True, exist_ok=True)
+                    (out / "tokenizer" / "vocab.json").write_text("{}", encoding="utf-8")
+                    (out / "native_experts.txt").write_text("ok\n", encoding="utf-8")
+
+            with mock.patch.object(F, "validate_gguf_header_before_copy", return_value={"ok": True, "single_file_bundle": True}), \
+                    mock.patch.object(setup, "run", side_effect=fake_run), \
+                    mock.patch.object(setup, "say", lambda *a: None):
+                result = setup.qwen4_gguf_prepare(folder, shards[0], pack, "UD-IQ4_XS", backend="cuda", direct_native=True)
+
+            self.assertEqual(result, folder / F.gguf_trunk_view("UD-IQ4_XS"))
+            self.assertEqual([Path(c[1]).name for c in ran], ["qwen4_split_gguf.py", "iq_pack.py"])
+            self.assertNotIn("--direct-native", ran[1])
+
+
 class TestGlimmerDrafterEnabledByDefault(unittest.TestCase):
     """#12263: Muse-Glimmer drafter must NOT be disabled by hardcoded 'drafting': 'off'."""
 
