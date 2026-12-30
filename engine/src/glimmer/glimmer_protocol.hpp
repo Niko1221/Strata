@@ -893,7 +893,54 @@ struct SwaCheckpointRange {
             0, static_cast<int64_t>(matched) + 1 - static_cast<int64_t>(target_sw_win));
         return earliest >= static_cast<int64_t>(oldest_pos);
     }
+    // Longest valid prefix <= raw_matched that this checkpoint can restore (clamps to anchor_pos
+    // so sibling turns sharing a few extra header tokens past anchor_pos still hit the anchor).
+    int best_match(int raw_matched, int target_sw_win) const noexcept {
+        if (!valid() || raw_matched <= 0) return 0;
+        const int clamped = std::min(raw_matched, anchor_pos);
+        return covers(clamped, target_sw_win) ? clamped : 0;
+    }
+    // Trim or invalidate when KV is overwritten starting at write_pos so dead-branch rows can never be restored.
+    bool trim_to(int write_pos, int target_sw_win) noexcept {
+        if (!valid()) return false;
+        if (write_pos >= anchor_pos) return true;
+        if (write_pos <= oldest_pos) {
+            anchor_pos = 0;
+            oldest_pos = 0;
+            return false;
+        }
+        anchor_pos = write_pos;
+        if (target_sw_win > 0 && !covers(anchor_pos, target_sw_win)) {
+            anchor_pos = 0;
+            oldest_pos = 0;
+            return false;
+        }
+        return true;
+    }
 };
+
+enum class SwaCheckpointSaveSlot { None, Slot0, Slot1 };
+
+// Promote slot1 -> slot0 when a turn branches from slot1 past slot0 (growing-depth sessions).
+inline bool should_promote_swa_checkpoint(const SwaCheckpointRange& slot0,
+                                          const SwaCheckpointRange& slot1,
+                                          int resume_pos,
+                                          int target_sw_win) noexcept {
+    return resume_pos > 0 &&
+           slot1.covers(resume_pos, target_sw_win) &&
+           !slot0.covers(resume_pos, target_sw_win);
+}
+
+inline SwaCheckpointSaveSlot pick_swa_checkpoint_save_slot(const SwaCheckpointRange& slot0,
+                                                           int pos,
+                                                           int target_sw_win) noexcept {
+    if (target_sw_win <= 0 || pos < target_sw_win) return SwaCheckpointSaveSlot::None;
+    if (!slot0.valid()) return SwaCheckpointSaveSlot::Slot0;
+    if (!slot0.covers(pos, target_sw_win) || pos != slot0.anchor_pos) {
+        return SwaCheckpointSaveSlot::Slot1;
+    }
+    return SwaCheckpointSaveSlot::None;
+}
 
 // Match longest cached prefix valid for the target SWA ring (DFlash draft ring never wipes target cache!).
 inline int match_target_prefix_ids(const std::vector<int32_t>& cached_prompt,
