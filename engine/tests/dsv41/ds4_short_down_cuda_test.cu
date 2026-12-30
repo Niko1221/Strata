@@ -26,7 +26,8 @@ void test_down(int type, int ff, cudaStream_t stream) {
         void* p = nullptr;
         const size_t size = data.size() * sizeof(data[0]);
         check(cudaMalloc(&p, size));
-        check(cudaMemcpy(p, data.data(), size, cudaMemcpyHostToDevice));
+        // Keep uploads ordered with the nonblocking stream that consumes them.
+        check(cudaMemcpyAsync(p, data.data(), size, cudaMemcpyHostToDevice, stream));
         allocations.push_back(p);
         return static_cast<decltype(data.data())>(p);
     };
@@ -76,7 +77,8 @@ void test_down(int type, int ff, cudaStream_t stream) {
         a.grp_start = upload(starts);
         a.grp_ent = upload(ids);
         const int groups = int(pointers.size());
-        a.n_groups = upload(std::vector<int>{groups});
+        const std::vector<int> group_count_host{groups};
+        a.n_groups = upload(group_count_host);
         auto launch = [&] {
             if (!iq::down(a, picks * rows, rows, stream)) {
                 std::fprintf(stderr, "down rejected type=%d ff=%d rows=%d\n", type, ff, rows);
@@ -153,7 +155,7 @@ void test_down(int type, int ff, cudaStream_t stream) {
                 std::fprintf(stderr, "empty group wrote output at byte %zu\n", i);
                 std::exit(1);
             }
-            check(cudaMemcpy(group_count, &groups, sizeof(int), cudaMemcpyHostToDevice));
+            check(cudaMemcpyAsync(group_count, &groups, sizeof(int), cudaMemcpyHostToDevice, stream));
             check(cudaGraphLaunch(exec, stream));
             compare("restored groups");
         }
