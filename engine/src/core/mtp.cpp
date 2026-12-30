@@ -1556,6 +1556,11 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
             dvocab_host_.resize((size_t) n_dvocab_);
             std::memcpy(dvocab_host_.data(), raw.data(), raw.size());
             const int head_dev = head->device();
+#ifdef STRATA_Q4_LITE
+            if (head->is_split()) {
+                if (!head->gather_rows(dvocab_host_.data(), n_dvocab_, device_, dhead_, err)) return false;
+            } else
+#endif
             if (head_dev >= 0 && head_dev != device_) {
                 // the main head is on another card (the drafter on the first stage of a layer split, 0.1.44): the rows are
                 // gathered where the head is and the subset copied over once
@@ -2279,6 +2284,11 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         if (!q8_head) native_quantize_q8_1(sample_, xq_, (int) N, T, cs);
         const bool sub = dhead_ != nullptr;
         const int64_t nv = sub ? active_dvocab(tier_rec_) : n_vocab_;
+#ifdef STRATA_Q4_LITE
+        if (!sub && head_->is_split())
+            head_->run_q8_split(xq_, head_logits_, T, cs);
+        else
+#endif
         native_mmvq(sub ? dhead_type_ : head_->type(), sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N,
                     (int) nv, T, cs);
         if (pre_next_forked) {
@@ -4252,6 +4262,11 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
         if (!q8_head) native_quantize_q8_1(sample_, xq, (int) N, T, cs);
         const bool sub = dhead_ != nullptr;
         const int64_t nv = sub ? n_dvocab_ : n_vocab_;
+#ifdef STRATA_Q4_LITE
+        if (!sub && head_->is_split())
+            head_->run_q8_split(xq, head_logits_, T, cs);
+        else
+#endif
         native_mmvq(sub ? dhead_type_ : head_->type(), sub ? dhead_ : head_->weights(), xq, head_logits_, (int) N,
                     (int) nv, T, cs);
         if (argmax_rows_wanted()) {
