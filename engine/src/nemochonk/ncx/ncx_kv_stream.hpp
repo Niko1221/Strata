@@ -65,6 +65,28 @@ inline bool kv_host_lazy_on() {
     return true;
 }
 
+/// Linux AMDKFD GPU UTCL2 TLB flush after lazy host-KV chunk registration / post-reset re-registration (#12264):
+/// forces a compute-VM TLB invalidation via a >2 MiB device alloc+free (bypasses ROCr SimpleHeap's 2 MiB block cache).
+inline bool kv_hip_flush_tlb() {
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    for (size_t sz : {(size_t)(4u << 20), (size_t)((2u << 20) + (64u << 10))}) {
+        void* p = nullptr;
+        if (cudaMalloc(&p, sz) == cudaSuccess && p != nullptr) {
+            (void)cudaFree(p);
+            return true;
+        }
+        (void)cudaGetLastError();
+    }
+    static int warned = 0;
+    if (warned++ < 4) {
+        std::fprintf(stderr, "[kv] warning: GPU TLB flush allocation failed after lazy host KV remap (free VRAM < 2.1 MiB)\n");
+    }
+    return false;
+#else
+    return true;
+#endif
+}
+
 /// Safe host pinned-memory ceiling in bytes respecting Windows GlobalMemoryStatusEx, Linux cgroup v1/v2 memory.stat,
 /// and AMDGPU ttm.pages_limit (on HIP builds).
 inline uint64_t kv_host_pin_ceiling_bytes() {
@@ -240,6 +262,13 @@ struct KvStreamLayer {
     bool lazy_host = false;
     bool hot_cache_ready = false;
     bool hot_cache_engaged = false;
+    size_t unreg_hi_chunks_ = 0;
+    bool flush_pending_ = false;
+
+    void mark_flushed() {
+        flush_pending_ = false;
+        if (lazy_chunks.size() >= unreg_hi_chunks_) unreg_hi_chunks_ = 0;
+    }
 
     struct LazyChunk {
         size_t kc_off, kc_len;
@@ -259,7 +288,12 @@ struct KvStreamLayer {
         return VirtualAlloc(nullptr, sz, MEM_RESERVE, PAGE_NOACCESS);
 #else
         void* p = mmap(nullptr, sz, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        return p == MAP_FAILED ? nullptr : p;
+        if (p == MAP_FAILED) return nullptr;
+#if defined(MADV_NOHUGEPAGE)
+        // Prevent THP promotion/splitting across lazy 8192-cell mprotect/MADV_DONTNEED/hipHostRegister boundaries (#12264).
+        (void)madvise(p, sz, MADV_NOHUGEPAGE);
+#endif
+        return p;
 #endif
     }
 
@@ -268,7 +302,12 @@ struct KvStreamLayer {
 #if defined(_WIN32)
         return VirtualAlloc(p, len, MEM_COMMIT, PAGE_READWRITE) != nullptr;
 #else
-        return mprotect(p, len, PROT_READ | PROT_WRITE) == 0;
+        if (mprotect(p, len, PROT_READ | PROT_WRITE) != 0) return false;
+        // Fault every 4 KiB page into CPU page tables before cudaHostRegister/hipHostRegister so AMDKFD userptr /
+        // hmm_range_fault never binds unfaulted pte_none / zero-page entries after mprotect(RW) or MADV_DONTNEED (#12264).
+        volatile uint8_t* vp = static_cast<volatile uint8_t*>(p);
+        for (size_t i = 0; i < len; i += 4096u) vp[i] = 0;
+        return true;
 #endif
     }
 
@@ -309,7 +348,11 @@ struct KvStreamLayer {
         d_vc_host = h_vc;
         d_ikc_host = h_ikc;
         pinned_cells = 0;
-        const int init_cells = std::min(ctx, std::max(kKvLazyChunkCells, ((res_cells + kKvLazyChunkCells - 1) / kKvLazyChunkCells) * kKvLazyChunkCells));
+        unreg_hi_chunks_ = 0;
+        flush_pending_ = false;
+        // Start with one 8192-cell chunk (80 MiB total across 8 DSA layers) so startup Engine::reset()
+        // never churns chunks 1..N through hipHostRegister -> hipHostUnregister -> MADV_DONTNEED (#12264).
+        const int init_cells = std::min(ctx, kKvLazyChunkCells);
         if (!ensure_host_pinned(init_cells, /*verify_uva=*/true)) {
             release_host_only();
             return false;
@@ -318,12 +361,15 @@ struct KvStreamLayer {
         return true;
     }
 
-    bool ensure_host_pinned(int cells, bool verify_uva = false) {
+    bool ensure_host_pinned(int cells, bool verify_uva = false, bool* defer_flush = nullptr) {
         if (!lazy_host) return true;
         if (cells > max_ctx) cells = max_ctx;
-        if (cells <= pinned_cells) return true;
-        const int target = std::min(max_ctx, ((cells + kKvLazyChunkCells - 1) / kKvLazyChunkCells) * kKvLazyChunkCells);
+        const size_t prev_chunks = lazy_chunks.size();
+        const int target = (cells <= pinned_cells)
+            ? pinned_cells
+            : std::min(max_ctx, ((cells + kKvLazyChunkCells - 1) / kKvLazyChunkCells) * kKvLazyChunkCells);
         const unsigned rflags = cudaHostRegisterMapped | cudaHostRegisterPortable;
+        bool ok = true;
         while (pinned_cells < target) {
             const int c0 = pinned_cells;
             const int c1 = std::min(max_ctx, c0 + kKvLazyChunkCells);
@@ -333,12 +379,14 @@ struct KvStreamLayer {
             const size_t ikc_len = page_align((size_t)(c1 - c0) * 256u);
             if ((kc_off & 4095u) != 0u || (ikc_off & 4095u) != 0u ||
                 kc_off + kc_len > va_kc_bytes || ikc_off + ikc_len > va_ikc_bytes) {
-                return false;
+                ok = false;
+                break;
             }
             if (!va_commit(h_kc, kc_off, kc_len) ||
                 !va_commit(h_vc, kc_off, kc_len) ||
                 !va_commit(h_ikc, ikc_off, ikc_len)) {
-                return false;
+                ok = false;
+                break;
             }
             uint8_t* pk = static_cast<uint8_t*>(h_kc) + kc_off;
             uint8_t* pv = static_cast<uint8_t*>(h_vc) + kc_off;
@@ -348,7 +396,8 @@ struct KvStreamLayer {
                 va_decommit(h_kc, kc_off, kc_len);
                 va_decommit(h_vc, kc_off, kc_len);
                 va_decommit(h_ikc, ikc_off, ikc_len);
-                return false;
+                ok = false;
+                break;
             }
             if (cudaHostRegister(pv, kc_len, rflags) != cudaSuccess) {
                 (void)cudaGetLastError();
@@ -356,7 +405,8 @@ struct KvStreamLayer {
                 va_decommit(h_kc, kc_off, kc_len);
                 va_decommit(h_vc, kc_off, kc_len);
                 va_decommit(h_ikc, ikc_off, ikc_len);
-                return false;
+                ok = false;
+                break;
             }
             if (cudaHostRegister(pik, ikc_len, rflags) != cudaSuccess) {
                 (void)cudaGetLastError();
@@ -365,7 +415,8 @@ struct KvStreamLayer {
                 va_decommit(h_kc, kc_off, kc_len);
                 va_decommit(h_vc, kc_off, kc_len);
                 va_decommit(h_ikc, ikc_off, ikc_len);
-                return false;
+                ok = false;
+                break;
             }
             void *dk = nullptr, *dv = nullptr, *dik = nullptr;
             if (cudaHostGetDevicePointer(&dk, pk, 0) != cudaSuccess ||
@@ -382,16 +433,38 @@ struct KvStreamLayer {
                 va_decommit(h_kc, kc_off, kc_len);
                 va_decommit(h_vc, kc_off, kc_len);
                 va_decommit(h_ikc, ikc_off, ikc_len);
-                return false;
+                ok = false;
+                break;
             }
             lazy_chunks.push_back({kc_off, kc_len, ikc_off, ikc_len, c1});
             pinned_cells = c1;
         }
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+        if (lazy_chunks.size() > prev_chunks && (prev_chunks > 0 || prev_chunks < unreg_hi_chunks_)) {
+            flush_pending_ = true;
+        }
+        if (!ok) return false;
+        if (flush_pending_) {
+            if (defer_flush) {
+                *defer_flush = true;
+            } else {
+                if (!kv_hip_flush_tlb()) return false;
+                mark_flushed();
+            }
+        }
+#else
+        (void)prev_chunks;
+        (void)defer_flush;
+        if (!ok) return false;
+#endif
         return true;
     }
 
     size_t reset_host_tail() {
         if (!lazy_host) return 0;
+        if (lazy_chunks.size() > 1 && lazy_chunks.size() > unreg_hi_chunks_) {
+            unreg_hi_chunks_ = lazy_chunks.size();
+        }
         size_t freed = 0;
         while (lazy_chunks.size() > 1) {
             const LazyChunk c = lazy_chunks.back();
@@ -405,6 +478,7 @@ struct KvStreamLayer {
             freed += 2 * c.kc_len + c.ikc_len;
         }
         pinned_cells = lazy_chunks.empty() ? 0 : lazy_chunks.back().cells_end;
+        if (lazy_chunks.size() <= 1) flush_pending_ = false;
         return freed;
     }
 
@@ -597,6 +671,8 @@ struct KvStreamLayer {
         }
         d_kc_host = d_vc_host = d_ikc_host = nullptr;
         pinned_cells = base_pinned_cells = 0;
+        unreg_hi_chunks_ = 0;
+        flush_pending_ = false;
     }
 
     void release() {

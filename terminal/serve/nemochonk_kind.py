@@ -545,7 +545,8 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         # Reserve memory for the active contexts only. Leave the saved drafter choice intact.
         args = _drop(_drop(args, "--dmtp5"), "--spec")
         if announce:
-            print(f"[strata] NemoChonk runs up to {slots} text requests together. Drafting and conversation parking are off.", flush=True)
+            print(f"[strata] NemoChonk runs up to {slots} text requests together. "
+                  "Drafting is off. Conversation parking is off by default.", flush=True)
     out = memory_args(args, cfg, overrides, exe=exe)
     # #11095 / #11110: shape engines do not accept --prompt-cache-spread.
     out = [a for a in out if a != "--prompt-cache-spread"]

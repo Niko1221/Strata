@@ -4777,7 +4777,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             *wsu = v.get("ffn_up_shexp.weight"), *wsd = v.get("ffn_down_shexp.weight");
             if (wgi && wsg && wsu && wsd && wgi->kind == WeightKind::Bf16InF32 && wgi->data != nullptr &&
                 wsg->native_data && wsu->native_data && wsd->native_data &&
-                wsg->native_type == 8 && wsu->native_type == 8 && wsd->native_type == 8) {
+                wsg->native_type == 8 && wsu->native_type == 8 && wsd->native_type == 8 &&
+                !strata::kernels::native_q8_0_is_inplace(wsg->native_data) &&
+                !strata::kernels::native_q8_0_is_inplace(wsu->native_data) &&
+                !strata::kernels::native_q8_0_is_inplace(wsd->native_data)) {
                 RouterSharedCoopArgsR97 ca{};
                 ca.x = xm;
                 ca.x_q8_1 = nat_xq_ + (size_t) tb * (N / 32) * 36;

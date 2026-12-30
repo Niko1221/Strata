@@ -35,6 +35,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE.parent))
+import hip_runtime_check  # noqa: E402
 import release_plan as rp  # noqa: E402
 
 
@@ -244,6 +246,9 @@ def check(up: Path, plan: dict, pub=None, heads=False, src=None, win_folder=None
                     bad.append("%s: %s archs %s missing %s (%s SYCL q4_lite must include bmg-g31 and bmg-g21)" % (fname, e.url, list(e.archs), ", ".join(missing_bmg), e.platform))
             if e.shape == "q4_lite" and not (rule is not None and rule["tag"] == plan["tag"] and e.version == rule["version"]):
                 bad += q4_lite_build_info_problems(fname, e, p)
+            if str(e.platform or "").startswith("linux") and str(e.backend or "") == "hip":
+                for hb in hip_runtime_check.check_archive(p):
+                    bad.append("%s: %s" % (fname, hb))
         for c in f.control:
             p = up / c.url
             entry_sha[c.url] = c.sha256

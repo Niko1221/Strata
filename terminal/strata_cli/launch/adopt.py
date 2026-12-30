@@ -366,9 +366,10 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
             is_uma=is_uma, draft_path=dm, mmproj_path=vis, draft=draft_choice,
             kv=kv if kv in glimmer_family.KV_FORMATS else None, data_dir=data_dir,
         )
+        glimmer_drafting = ("dflash2" if word in ("dflash2", "mtp", "on") else "auto") if (dm is not None and "--draft" in args) else "off"
         cfg = {"exe": f"component:{glimmer_family.COMPONENT}", "args": args, "cwd": str(src), "tokenizer": str(tokenizer),
                "model_name": model_name, "arch": glimmer_family.ARCH, "log": str(log), "lib_dirs": [], "port": 8080,
-               "drafting": "off", "family": glimmer_family.FAMILY, "sampling": dict(glimmer_family.SAMPLING_DEFAULTS)}
+               "drafting": glimmer_drafting, "family": glimmer_family.FAMILY, "sampling": dict(glimmer_family.SAMPLING_DEFAULTS)}
         if dm is not None and "--draft" in args:
             cfg[glimmer_family.DRAFT_CONFIG_KEY] = str(dm)
         if vis is not None and "--mmproj" in args:
