@@ -6,6 +6,8 @@ Read as one flat float array, the magic becomes the "logit" 856028872704.0 at in
     python -m pytest tools/test_logits_dump.py -q
 """
 import array
+from contextlib import redirect_stderr, redirect_stdout
+import io
 import os
 import struct
 import sys
@@ -68,6 +70,49 @@ class LogitsDump(unittest.TestCase):
         write_dump(self.path, [(1, 8, 5, [float(i) for i in range(8)])])
         self.assertEqual(logits_dump.main([self.path]), 0)
         self.assertEqual(logits_dump.main([self.path, "--rows"]), 0)
+
+    def test_position_selects_one_row_and_exports_the_original_bytes(self):
+        row = [1.5, -2.0, 3.75]
+        write_dump(self.path, [(1, 3, 5, [0.0] * 3), (2, 3, 8, [0.0] * 3 + row), (1, 3, 10, [0.0] * 3)])
+        output = os.path.join(self.tmp.name, "row.f32")
+        with redirect_stdout(io.StringIO()) as stdout:
+            self.assertEqual(logits_dump.main([self.path, "--position", "9", "--output", output]), 0)
+        self.assertIn("record 1 T=2 n_vocab=3 position 9:", stdout.getvalue())
+        self.assertNotIn("position 8:", stdout.getvalue())
+        with open(output, "rb") as f:
+            self.assertEqual(f.read(), struct.pack("<fff", *row))
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit):
+            logits_dump.main([self.path, "--position", "9", "--output", output])
+        self.assertIn("cannot write", stderr.getvalue())
+        with open(output, "rb") as f:
+            self.assertEqual(f.read(), struct.pack("<fff", *row))
+
+    def test_multiple_matches_are_shown_but_cannot_be_exported_as_one_row(self):
+        write_dump(self.path, [(2, 2, 5, [0.0] * 4), (1, 2, 6, [1.0] * 2)])
+        output = os.path.join(self.tmp.name, "row.f32")
+        with redirect_stdout(io.StringIO()) as stdout:
+            self.assertEqual(logits_dump.main([self.path, "--position", "6"]), 0)
+        self.assertIn("record 0 T=2 n_vocab=2 position 6:", stdout.getvalue())
+        self.assertIn("record 1 T=1 n_vocab=2 position 6:", stdout.getvalue())
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit):
+            logits_dump.main([self.path, "--position", "6", "--output", output])
+        self.assertIn("position 6 has 2 matches", stderr.getvalue())
+        self.assertFalse(os.path.exists(output))
+
+    def test_missing_position_does_not_create_an_output_file(self):
+        write_dump(self.path, [(1, 3, 5, [0.0] * 3)])
+        output = os.path.join(self.tmp.name, "row.f32")
+        with redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit):
+            logits_dump.main([self.path, "--position", "6", "--output", output])
+        self.assertIn("no rows found at position 6", stderr.getvalue())
+        self.assertFalse(os.path.exists(output))
+
+    def test_truncation_in_unselected_record_is_still_refused(self):
+        write_dump(self.path, [(1, 3, 5, [0.0] * 3), (1, 3, 8, [0.0] * 3)])
+        with open(self.path, "r+b") as f:
+            f.truncate(os.path.getsize(self.path) - 4)
+        with self.assertRaisesRegex(ValueError, "record 1 .* logits are cut short"):
+            list(logits_dump.records(self.path, position=5))
 
 
 if __name__ == "__main__":

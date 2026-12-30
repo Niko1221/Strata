@@ -10,7 +10,12 @@ the position, the top-5 (id, logit), the number of non-finite and non-zero value
 
     python3 tools/logits_dump.py dump.bin            # one line per record (its first row)
     python3 tools/logits_dump.py dump.bin --rows     # every row of every record
-Standard library only (struct, array)."""
+    python3 tools/logits_dump.py dump.bin --position 206
+    python3 tools/logits_dump.py dump.bin --position 206 --output row.f32
+Positions are absolute verifier positions. Raw export writes one little-endian float32 row without a header
+and requires exactly one match. If windows overlap at that position, inspect their record numbers first.
+Standard library only."""
+import argparse
 import array
 import math
 import struct
@@ -20,9 +25,13 @@ MAGIC = 0x53474F4C
 HEADER = struct.Struct("<iiiiq")
 
 
-def records(path):
-    """Yields (record, T, n_vocab, position, rows): rows is a list of T array('f') of n_vocab logits each."""
+def records(path, *, position=None):
+    """Yield (record, T, n_vocab, start, rows), optionally only for windows covering position."""
     with open(path, "rb") as f:
+        file_size = None
+        if position is not None and f.seekable():
+            file_size = f.seek(0, 2)
+            f.seek(0)
         at = 0
         while True:
             head = f.read(HEADER.size)
@@ -36,6 +45,14 @@ def records(path):
                                  "not a STRATA_LOGITS_DUMP file, or a record was cut")
             if t <= 0 or n_vocab <= 0 or t > 4096 or n_vocab > (1 << 24):
                 raise ValueError(f"{path}: record {rec} at byte {at}: implausible T={t} n_vocab={n_vocab}")
+            record_end = at + HEADER.size + 4 * t * n_vocab
+            matches = position is None or pos <= position < pos + t
+            if not matches and file_size is not None:
+                if record_end > file_size:
+                    raise ValueError(f"{path}: record {rec} at byte {at}: its logits are cut short")
+                f.seek(record_end)
+                at = record_end
+                continue
             rows = []
             for _ in range(t):
                 a = array.array("f")
@@ -46,8 +63,9 @@ def records(path):
                 if sys.byteorder != "little":
                     a.byteswap()
                 rows.append(a)
-            at += HEADER.size + 4 * t * n_vocab
-            yield rec, t, n_vocab, pos, rows
+            at = record_end
+            if matches:
+                yield rec, t, n_vocab, pos, rows
 
 
 def row_stats(row):
@@ -58,17 +76,42 @@ def row_stats(row):
 
 
 def main(argv):
-    if not argv or argv[0] in ("-h", "--help"):
-        print(__doc__)
-        return 0 if argv else 2
-    every = "--rows" in argv
+    parser = argparse.ArgumentParser(description="Inspect the rows in a STRATA_LOGITS_DUMP file.")
+    parser.add_argument("file", help="binary verifier dump")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--rows", action="store_true", help="print every row of every record")
+    selection.add_argument("--position", type=int, help="print rows at this absolute verifier position")
+    parser.add_argument("--output", help="write one matching float32 row to a new file (requires --position)")
+    args = parser.parse_args(argv)
+    if args.output is not None and args.position is None:
+        parser.error("--output requires --position")
+
     n = 0
-    for rec, t, n_vocab, pos, rows in records(argv[0]):
-        for k, row in enumerate(rows if every else rows[:1]):
+    selected_row = None
+    for rec, t, n_vocab, pos, rows in records(args.file, position=args.position):
+        if args.position is None:
+            shown = enumerate(rows if args.rows else rows[:1])
+        else:
+            offset = args.position - pos
+            selected_row = rows[offset]
+            shown = [(offset, selected_row)]
+        for k, row in shown:
             s = row_stats(row)
             print(f"record {rec} T={t} n_vocab={n_vocab} position {pos + k}: top5 {s['top5']} max|x| {s['max_abs']:.4g} "
                   f"non-zero {s['nonzero']}/{n_vocab} non-finite {s['nonfinite']}")
         n += 1
+    if args.position is not None and n == 0:
+        parser.error(f"no rows found at position {args.position}")
+    if args.output is not None:
+        if n != 1:
+            parser.error(f"position {args.position} has {n} matches; --output requires one row")
+        if sys.byteorder != "little":
+            selected_row.byteswap()
+        try:
+            with open(args.output, "xb") as f:
+                selected_row.tofile(f)
+        except OSError as err:
+            parser.error(f"cannot write {args.output}: {err.strerror}")
     print(f"{n} record(s)")
     return 0
 
