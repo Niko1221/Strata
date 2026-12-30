@@ -11333,6 +11333,10 @@ int main(int argc, char** argv) {
             env_headroom = (uint64_t) (std::atof(v) * 1073741824.0);
         return strata::core::fallback_headroom(env_headroom, o.ram_keep, strata::core::fallback_safety_headroom(kWindowsHost));
     }();
+    // #12545: capture pre-slot GPU free VRAM before --batch allocates per-slot KV pools so Linux gfx1151
+    // 96/32 BIOS carve-out detection (>= 60 GiB GPU pool, < 40 GiB host RAM) still recognizes the carve-out
+    // even when multi-slot KV allocation drops post-slot free VRAM slightly below 60 GiB.
+    const uint64_t pre_slot_gpu_free = strata::core::device_free_bytes();
 #endif
     if (o.batch > 0) {
         bslot_ss.resize(1 + stages.size());
@@ -12723,8 +12727,18 @@ int main(int argc, char** argv) {
                                cv_prop.integrated != 0 &&
                                strata::kernels::gfx_arch_is_gfx1151(cv_prop.gcnArchName);
         if (!igpu_1151) (void) cudaGetLastError();
-        // A19 (#9719): apply the 96/32 BIOS carve-out all-VRAM rule on BOTH Windows and Linux gfx1151
-        // (>= 60 GiB GPU free, < 40 GiB host RAM, experts + 16 GiB fit in GPU pool; 64/64 keeps shared-RAM rule).
+        // A19 (#9719, #12545): apply the 96/32 BIOS carve-out all-VRAM rule on BOTH Windows and Linux gfx1151
+        // (>= 60 GiB GPU free or pre-slot GPU pool, < 40 GiB host RAM, experts + 16 GiB fit in GPU pool; 64/64 keeps shared-RAM rule).
+#if defined(STRATA_Q4_LITE)
+        if (strata::core::uma_carveout_all_vram_default(igpu_1151, o.no_prefill_borrow, !o.shared_expert_arena.empty(),
+                                                        host_tot, gpu_free, exp_tot, pre_slot_gpu_free)) {
+            skip_dup_arena = true;
+            skip_tag = "gfx1151 96/32 carve-out mode";
+#if !defined(_WIN32)
+            linux_gfx1151_carveout = true;
+#endif
+        } else if (strata::core::uma_carveout_skip_host_ram_clamp(igpu_1151, host_tot, gpu_free, exp_tot, pre_slot_gpu_free)) {
+#else
         if (strata::core::uma_carveout_all_vram_default(igpu_1151, o.no_prefill_borrow, !o.shared_expert_arena.empty(),
                                                         host_tot, gpu_free, exp_tot)) {
             skip_dup_arena = true;
@@ -12733,6 +12747,7 @@ int main(int argc, char** argv) {
             linux_gfx1151_carveout = true;
 #endif
         } else if (strata::core::uma_carveout_skip_host_ram_clamp(igpu_1151, host_tot, gpu_free, exp_tot)) {
+#endif
 #if !defined(_WIN32)
             // Even without --no-prefill-borrow, a 96/32 Linux BIOS carve-out is dedicated VRAM, not shared with host MemAvailable.
             linux_gfx1151_carveout = true;
@@ -13389,7 +13404,11 @@ int main(int argc, char** argv) {
                     linux_gfx1151_carveout ||
                     strata::core::uma_carveout_skip_host_ram_clamp(
                         !(d1151 != nullptr && d1151[0] == '0') && strata::kernels::gfx_arch_is_gfx1151(up.gcnArchName),
-                        host_tot_uma, (uint64_t) free_b, exp_tot_uma);
+                        host_tot_uma, (uint64_t) free_b, exp_tot_uma
+#if defined(STRATA_Q4_LITE)
+                        , pre_slot_gpu_free
+#endif
+                    );
 #else
                     false;
 #endif
@@ -13657,7 +13676,11 @@ int main(int argc, char** argv) {
                     linux_gfx1151_carveout ||
                     strata::core::uma_carveout_skip_host_ram_clamp(
                         !(d1151_w != nullptr && d1151_w[0] == '0') && strata::kernels::gfx_arch_is_gfx1151(apu_prop.gcnArchName),
-                        host_tot_w, (uint64_t) free_b, exp_tot_w);
+                        host_tot_w, (uint64_t) free_b, exp_tot_w
+#if defined(STRATA_Q4_LITE)
+                        , pre_slot_gpu_free
+#endif
+                    );
 #else
                     false;
 #endif
