@@ -54,7 +54,7 @@ struct VisionPrompt {
 bool probe_vision(const std::string& shard, std::string& error);
 std::unique_ptr<VisionPrompt> encode_pictures(const std::string& shard, const std::string& file,
     const std::vector<int32_t>& ids, std::string& error, VisionMode mode = VisionMode::Auto,
-    const VisionLendHooks& lend = {});
+    const VisionLendHooks& lend = {}, std::int64_t id_shift = 0);
 
 // Internal CPU SigLIP2 vision encoder entry point (0 VRAM).
 struct CpuPictureInput {

@@ -382,52 +382,27 @@ int serve_loop(const ServeState& s) {
             continue;
         }
 
-        std::unique_ptr<VisionPrompt> picture;
-        std::vector<ImageSpanHash> prompt_images;
-        if (picture_request) {
-            if (s.vision_shard.empty()) {
-                std::printf("ERR hy4-flash vision is disabled\n");
-                std::fflush(stdout);
-                continue;
-            }
-#ifdef STRATA_HY4_FLASH_VISION
-            const auto last = line.rfind(' ');
-            const auto before = line.rfind(' ', last - 1);
-            picture = encode_pictures(s.vision_shard, line.substr(before + 1, last - before - 1), ids, err,
-                                      s.vision_mode);
-            if (!picture) {
-                std::printf("ERR image: %s\n", err.c_str());
-                std::fflush(stdout);
-                continue;
-            }
-            prompt_images = picture->image_hashes;
-#endif
+        if (picture_request && s.vision_shard.empty()) {
+            std::printf("ERR hy4-flash vision is disabled\n");
+            std::fflush(stdout);
+            continue;
         }
-        // Plan 3 S11: under SSD-backed multi-chat traffic, bound each queued chat turn sequentially
-        // to `ssd_turn_quantum` (default 1,000 tokens) so one chat keeps its warm NVMe working set
-        // cleanly without interleaving experts across chats.
-        const bool ssd_multi_chat = s.fo && s.fo->dense && forward_ssd_active(*s.fo->dense) &&
-                                    ssd_turn_quantum > 0 && in->has_queued_request();
-        const int effective_max_new = ssd_multi_chat ? std::min(max_new, ssd_turn_quantum) : max_new;
-        if (ssd_multi_chat && effective_max_new < max_new) {
-            std::fprintf(stderr, "HY4_FLASH_S11_TURN_SCHEDULE capped turn max_new %d -> %d (queued chat waiting)\n",
-                         max_new, effective_max_new);
-        }
-        max_new = effective_max_new;
-        // The drafter only has sequential text positions. Use target-only decode for
-        // pictures, including subsequent generated tokens with the image position offset.
-        Mtp* const request_mtp = picture ? nullptr : s.mtp;
 
         // C2: Cancel any pending debounced background save as soon as the next turn arrives.
         conversations.cancel_pending_background_save();
 
-        // C4: Canonicalize re-tokenized assistant replies back to their exact resident generated token IDs
-        // BEFORE prefix matching so multi-turn chats never reset RESUME back to 0 on BPE boundary drift!
-        if (exact_reply_on && reuse_prompt && !no_reuse && prompt_images.empty()) {
+        // C4: Canonicalize re-tokenized pre-image assistant replies back to their exact resident generated token IDs
+        // BEFORE picture encoding and prefix matching so both text-only turns and the 0 -> 1 image transition
+        // preserve KV prefix reuse (`RESUME`). All splices stay strictly before the first image token (120120),
+        // so every picture offset in the bundle shifts uniformly by `picture_id_shift`.
+        std::int64_t picture_id_shift = 0;
+        if (exact_reply_on && reuse_prompt && !no_reuse) {
+            const std::size_t pre_canon_len = ids.size();
             int replaced_toks = 0;
             const std::size_t max_prompt = s.max_context > 1 ? static_cast<std::size_t>(s.max_context - 1) : 0u;
-            const int splices = reply_ledger.canonicalize(ids, vocab_table, prompt_images, &replaced_toks, max_prompt);
+            const int splices = reply_ledger.canonicalize(ids, vocab_table, {}, &replaced_toks, max_prompt);
             if (splices > 0) {
+                picture_id_shift = static_cast<std::int64_t>(ids.size()) - static_cast<std::int64_t>(pre_canon_len);
                 std::fprintf(stderr, "HY4_FLASH_EXACT_REPLY canonicalized spans=%d replaced_tokens=%d\n",
                              splices, replaced_toks);
             }
@@ -446,6 +421,39 @@ int serve_loop(const ServeState& s) {
                          max_new, max_room_after_canon, ids.size(), s.max_context);
             max_new = max_room_after_canon;
         }
+
+        std::unique_ptr<VisionPrompt> picture;
+        std::vector<ImageSpanHash> prompt_images;
+        if (picture_request) {
+#ifdef STRATA_HY4_FLASH_VISION
+            const auto last = line.rfind(' ');
+            const auto before = line.rfind(' ', last - 1);
+            picture = encode_pictures(s.vision_shard, line.substr(before + 1, last - before - 1), ids, err,
+                                      s.vision_mode, {}, picture_id_shift);
+            if (!picture) {
+                std::printf("ERR image: %s\n", err.c_str());
+                std::fflush(stdout);
+                continue;
+            }
+            prompt_images = picture->image_hashes;
+#else
+            (void) picture_id_shift;
+#endif
+        }
+        // Plan 3 S11: under SSD-backed multi-chat traffic, bound each queued chat turn sequentially
+        // to `ssd_turn_quantum` (default 1,000 tokens) so one chat keeps its warm NVMe working set
+        // cleanly without interleaving experts across chats.
+        const bool ssd_multi_chat = s.fo && s.fo->dense && forward_ssd_active(*s.fo->dense) &&
+                                    ssd_turn_quantum > 0 && in->has_queued_request();
+        const int effective_max_new = ssd_multi_chat ? std::min(max_new, ssd_turn_quantum) : max_new;
+        if (ssd_multi_chat && effective_max_new < max_new) {
+            std::fprintf(stderr, "HY4_FLASH_S11_TURN_SCHEDULE capped turn max_new %d -> %d (queued chat waiting)\n",
+                         max_new, effective_max_new);
+        }
+        max_new = effective_max_new;
+        // The drafter only has sequential text positions. Use target-only decode for
+        // pictures, including subsequent generated tokens with the image position offset.
+        Mtp* const request_mtp = picture ? nullptr : s.mtp;
 
         // ---- CONTINUE FROM THE LONGEST SHARED PREFIX (Plan 2 G3 exact reply tokens + G4 image hashes).
         std::size_t reuse = 0;
