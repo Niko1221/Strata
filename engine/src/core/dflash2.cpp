@@ -2169,6 +2169,55 @@ bool Dflash2Drafter::rebuild(int64_t lo, int64_t hi, int64_t* rebuilt, int64_t* 
     return true;
 }
 
+bool Dflash2Drafter::export_history(const std::vector<int32_t>& ids, DraftHistory& out, std::string& err) {
+    out = {};
+    if (!log_on_ || ids.empty()) return true;
+    if (!context_wait(err)) return false;
+    const size_t width = (size_t) N_, blocks = width / 32;
+    const size_t first = ids.size() - std::min(ids.size(), DraftHistory::max_rows);
+    const size_t common = (size_t) std::distance(ids.begin(),
+        std::mismatch(ids.begin(), ids.end(), cur_.hist.begin(), cur_.hist.end()).first);
+    for (size_t p = first; p < common; ++p)
+        if (cur_.logged((int64_t) p)) out.positions.push_back((int32_t) p);
+    if (out.positions.empty()) return true;
+    out.width = width;
+    out.codes.resize(width * out.positions.size());
+    out.scales.resize(blocks * out.positions.size());
+    for (size_t i = 0; i < out.positions.size(); ++i) {
+        const size_t p = (size_t) out.positions[i], row = p % kLogChunk;
+        const auto& c = *cur_.chunks[p / kLogChunk];
+        std::memcpy(out.codes.data() + i * width, c.q.data() + row * width, width);
+        std::memcpy(out.scales.data() + i * blocks, c.d.data() + row * blocks, blocks * sizeof(float));
+    }
+    return true;
+}
+
+bool Dflash2Drafter::import_history(const std::vector<int32_t>& ids, const DraftHistory& saved, std::string& err) {
+    if (!log_on_ || saved.width == 0) return true;
+    if (saved.width != (size_t) N_ || !saved.valid(ids.size())) {
+        err = "DFlash2 history dimensions do not match";
+        return false;
+    }
+    if (!context_wait(err)) return false;
+    Lineage fresh;
+    fresh.hist = ids;
+    const size_t width = (size_t) N_, blocks = width / 32;
+    for (size_t i = 0; i < saved.positions.size(); ++i) {
+        const size_t p = (size_t) saved.positions[i], row = p % kLogChunk;
+        auto& c = fresh.writable(p / kLogChunk, N_);
+        std::memcpy(c.q.data() + row * width, saved.codes.data() + i * width, width);
+        std::memcpy(c.d.data() + row * blocks, saved.scales.data() + i * blocks, blocks * sizeof(float));
+        c.ok[row] = 1;
+    }
+    // begin_request will trim to the matched checkpoint, then rebuild only the visible rows.
+    clear_deferred();
+    stash_push(std::move(cur_));
+    cur_ = std::move(fresh);
+    have_ctx_ = 0;
+    invalidate_ring();
+    return true;
+}
+
 bool Dflash2Drafter::begin_request(const int32_t* ids, int64_t n, int64_t resume, bool* cold) {
     resume = std::max<int64_t>(0, std::min(resume, n));
     if (cold) *cold = false;

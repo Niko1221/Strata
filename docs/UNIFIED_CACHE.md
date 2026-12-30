@@ -7,9 +7,8 @@ TobbyTravel's swap accounting (`eed02329c`) and erkineren's picture test
 conversation. The physical free-memory probe already sees that allocation.
 
 The SSD tier uses beforetheflood's `SnapshotStore` and `BackgroundWriter`
-from [077430013](https://github.com/beforetheflood/Strata/tree/07743001307ec021e43b927310152822e3ca62a5).
-The local version keeps the namespace and budget helpers in `spill_common.hpp`
-and uses `contains_serial()` to check an entry without copying its index.
+from [#12190](https://github.com/Niko1221/Strata/pull/12190). The session
+layer checks that a serial is still indexed using `find(serial)`.
 Only SnapshotStore owns files, reservations and disk eviction.
 UCE encodes opaque payloads and descriptor words in `session_snapshots.hpp`. Qwen keeps its existing cache implementation.
 

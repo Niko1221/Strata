@@ -359,6 +359,45 @@ bool conversation_snapshot_validate(const SavedConversation& image, const Sessio
     return !draft || conversation_kv_validate(image.kv.back(), *draft, g, upto, false, error);
 }
 
+bool conversation_checkpoint_verify(const ConversationCheckpoint& live, const SessionState& ss,
+                                    const ModelGeometry& g, uint64_t& fingerprint, std::string& error) {
+    if (!sync(error)) return false;
+    ConversationCheckpoint c;
+    c.ids = live.ids;
+    if (!conversation_checkpoint_save(c, ss, g, error)) return false;
+    if (c.gdn != live.gdn || c.ple != live.ple || c.tails != live.tails ||
+        c.dead != live.dead || c.block_pos != live.block_pos)
+        return fail(error, "restored recurrent state mismatch");
+    SessionHasher h(0);
+    for (const auto* p : {&c.gdn, &c.ple, &c.tails, &c.dead, &c.block_pos})
+        if (!p->empty()) h.update(p->data(), p->size());
+    fingerprint = h.digest();
+    return true;
+}
+
+bool conversation_stage_verify(const SavedConversation& image, const SessionState& ss, const ModelGeometry& g,
+                               const QsaState* draft, uint64_t& fingerprint, std::string& error) {
+    const auto& live = image.live;
+    uint64_t running = 0;
+    if (!conversation_snapshot_validate(image, ss, g, draft, error) ||
+        !conversation_checkpoint_verify(live, ss, g, running, error)) return false;
+    SessionHasher h(running);
+    for (size_t j = 0; j < image.kv.size(); ++j) {
+        const bool main = j < owned_qsa(ss);
+        uint64_t hash = 0;
+        const auto* spare = main && !live.dead.empty() ?
+            live.dead.data() + j * size_t(g.idx_key_dim) * sizeof(float) : nullptr;
+        if (!conversation_kv_verify(image.kv[j], main ? owned(ss, j) : *draft, g,
+                                    live.ids.size(), main, hash, error, spare)) {
+            error += " layer=" + std::to_string(j);
+            return false;
+        }
+        h.update(&hash, sizeof(hash));
+    }
+    fingerprint = h.digest();
+    return true;
+}
+
 ConversationRestore conversation_snapshot_restore(const SavedConversation& image, SessionState& ss,
                                                    const ModelGeometry& g, const QsaState* draft, std::string& error) {
     if (!conversation_snapshot_validate(image, ss, g, draft, error)) return ConversationRestore::invalid;

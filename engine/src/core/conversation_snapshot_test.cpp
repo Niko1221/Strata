@@ -545,6 +545,26 @@ void full_session(int fmt, int mode, int experts) {
               "a stage image holds the session's own layers, no draft");
         check(stage.bytes()<a.bytes(),"a stage image is smaller by the draft ring");
         check(conversation_snapshot_validate(stage,ss,g,nullptr,err),"validate a stage image without a draft");
+        uint64_t boundary = 0;
+        check(conversation_stage_verify(stage, ss, g, nullptr, boundary, err), "stage KV and recurrent readback");
+        auto& pool = stage.kv[0].pooled;
+        auto flip = [&](size_t at) {
+            check(pool.visit(at, 1, [](uint8_t* p, size_t, size_t) { *p ^= 1; return true; }), "flip index byte");
+        };
+        const uint64_t initial_boundary = boundary;
+        flip(pool.size() - 1);  // a speculative row, reconstructed on restore
+        check(conversation_snapshot_restore(stage, ss, g, nullptr, err) == ConversationRestore::restored &&
+              conversation_stage_verify(stage, ss, g, nullptr, boundary, err) && initial_boundary == boundary,
+              "moving spare row checked against the committed dead key");
+        flip(pool.size() - 1);
+        flip(0);
+        check(!conversation_stage_verify(stage, ss, g, nullptr, boundary, err), "changed completed index byte refused");
+        flip(0);
+        err.clear();
+        stage.live.gdn.at(0) ^= 1;
+        check(!conversation_stage_verify(stage, ss, g, nullptr, boundary, err), "changed recurrent byte refused");
+        stage.live.gdn[0] ^= 1;
+        err.clear();
         check(!conversation_snapshot_validate(stage,ss,g,draft.state,err),"a stage image is refused where a draft is expected");
         check(!conversation_snapshot_validate(a,ss,g,nullptr,err),"an image with a draft is refused where none is expected");
         fill(201);

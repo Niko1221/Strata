@@ -363,7 +363,7 @@ public:
         }
         auto active = std::make_shared<std::weak_ptr<MappedRead>>();
         Backing backing{
-            [this, serial] { return *serial && store_->contains_serial(*serial); },
+            [this, serial] { return *serial && store_->find(*serial).has_value(); },
             [this, serial, count=image.ids.size(), layout=image.layout, meta=image.metadata, variant=image.variant](uint8_t* dst, size_t size) {
                 SessionImage out;
                 std::string error;

@@ -1,7 +1,8 @@
 // On-disk persistence of a conversation's state (SavedConversation): one file holding the running state, the
 // checkpoints the caller passes (the engine passes only the deepest one), every QSA layer's authoritative K/V and
 // the draft layer's K/V.  Pure host code: no CUDA.  Format v1 and the fail-closed read order are in
-// docs/DETAILS.md (Session files).
+// docs/DETAILS.md (Session files). v2 uses the same envelope but frames one v1 payload per
+// layer carve. Every frame has its own hash; the outer hash binds frame order, sizes and hashes.
 //
 // Format v1 is little-endian, with fixed-width integers and IEEE-754 floats; a big-endian build is refused at
 // compile time.  The hashes detect accidental corruption; they do not authenticate a file: restore trusted files only.
@@ -19,12 +20,6 @@
 #include <vector>
 
 namespace strata::core {
-
-// What the file is bound to: the model files it was computed with, and the engine settings that change what the
-// saved bytes mean.  A read with any other identity is refused before the payload is parsed.
-struct SessionFileIdentity {
-    uint64_t model = 0, config = 0;
-};
 
 // Non-cryptographic 64-bit hash with xxHash64-style rounds (NOT the standard XXH64 stream): corruption and identity
 // checks, not adversarial input.  Streaming and one-shot agree.
@@ -83,6 +78,12 @@ struct SessionConfig {
 };
 uint64_t session_config_fingerprint(const SessionConfig& config);
 
+// Bind a split to every stage and to the actual frontend. Only the full
+// identity can authorize reads; layout_family is an eviction hint.
+bool session_split_identity(SessionFileIdentity& id, SessionConfig config,
+                            std::vector<std::string> architectures, const std::vector<int64_t>& layer_ends,
+                            const char* frontend, std::string& error);
+
 // One model input the engine loaded and the role it plays ("native shard 1", "expert blk.3.ffn_up", ...).  The role,
 // not the path, enters the fingerprint, so a moved model folder still matches.  Every (role, file) pair counts: one
 // file in two roles is two entries (its bytes are read once).  `optional`: a missing file is recorded as absent
@@ -105,6 +106,8 @@ struct SessionInputs {
     std::vector<std::string> native_shards, native_dense, native_head;
     std::string embedding, ple, pack, mtp;
     std::vector<std::pair<std::string, std::string>> experts;
+    // Optional material actually loaded outside the trunk and dense draft pack.
+    std::string loop_adapter, loop_coda, mtp_external_experts;
 };
 // The fingerprint's list: every role with its file, none merged (a path in two roles is two entries).
 std::vector<SessionModelFile> session_model_inputs(const SessionInputs& inputs);
@@ -118,23 +121,6 @@ std::vector<SessionModelFile> session_model_inputs(const SessionInputs& inputs);
 // --draft dflash2 --draft-fallback none): no entry at all.
 std::vector<SessionModelFile> session_mtp_pack_files(const std::string& mtp, const std::string& draft_vocab = {},
                                                      const std::string& mtp_gguf = {});
-
-// Why a session file operation failed, for the caller's answer (the server maps it to an HTTP status):
-//   invalid   refused: not a session file, corrupt, another model or configuration, over this engine's limits, a
-//             link, nothing to save (400; nothing changed)
-//   storage   no room on the disk: the free-space preflight, or ENOSPC / EDQUOT / EFBIG (507)
-//   memory    the RAM preflight refused it, or an allocation failed (503)
-//   io        any other failure: permissions, read/write/flush/rename errors, a missing folder (500)
-enum class SessionError { none, invalid, storage, memory, io };
-const char* session_error_name(SessionError e);
-struct SessionStatus {
-    SessionError error = SessionError::none;
-    // write: the new file has replaced `path` (the rename happened).  Together with a failure: the file's bytes are
-    // complete and flushed, but the folder flush after the rename failed, so the new name may not survive a power loss
-    bool published = false;
-    // write (POSIX): this filesystem cannot flush a folder (fsync EINVAL); the save succeeded without that flush
-    bool dir_flush_unsupported = false;
-};
 
 // Progress of a file transfer: (bytes done, bytes in the file).  A write reports once when its temporary file is
 // created (0) and after every block it hands to the OS (16 MiB, or less for the last one: a small file reports too);
@@ -161,6 +147,7 @@ struct SessionWriteOptions {
     SessionPhase phase;
     // tests: return an errno value to make a step fail ("write", "file_flush", "rename", "dir_flush"), 0 to go on
     std::function<int(const char* step)> fault;
+    bool new_entry = false;  // spill never replaces a name; manual SAVE still does
 };
 
 // Writes a temporary file beside `path` (a unique hidden name, created exclusively: never an existing file or link;
@@ -169,6 +156,9 @@ struct SessionWriteOptions {
 // at `path` and removes only this call's own temporary file.  A failure of the folder flush AFTER the rename returns
 // false with `status->published`: the new file is at `path` (the old one is gone), its directory entry may not
 // survive a power loss.  A filesystem that cannot flush a folder (EINVAL) is not a failure; `status` says so.
+// Count bytes without allocating or reading any K/V buffers.
+uint64_t session_file_size(const SavedConversation& image);
+
 bool session_file_write(const std::string& path, const SavedConversation& image, const SessionFileIdentity& id,
                         size_t& bytes, std::string& error, const SessionWriteOptions& options = {},
                         SessionStatus* status = nullptr);
@@ -212,6 +202,8 @@ bool session_save_checkpoints(const std::vector<ConversationCheckpoint>& chain, 
                               const std::function<bool(uint64_t need_bytes, std::string& why)>& admit,
                               std::vector<ConversationCheckpoint>& out, std::string& why);
 
+inline constexpr size_t kMaxSessionStages = 64;  // includes the root stage
+
 // What a read checks before it allocates.  Every count is checked against the bytes left in the payload and against
 // these limits BEFORE its array is allocated; the defaults accept whatever the payload can hold.  The engine sets all
 // of them from its runtime (conversation_session_read_limits), and then the file size is bounded too.
@@ -232,6 +224,10 @@ struct SessionReadLimits {
     // parse holds at its peak (session_read_peak_bytes); false refuses the file.  Not a reservation.
     std::function<bool(uint64_t need_bytes, std::string& why)> admit;
     SessionProgress progress;
+    // The first stage uses *this. Require the runtime to opt in to the precise remaining
+    // carves, never infer stage count or allocation budgets from a disk record.
+    std::vector<SessionReadLimits> stage_limits;
+    uint64_t draft_width = 0;  // opt in to a bounded DFlash2 log trailer on split files only
 };
 // The largest file these limits admit (UINT64_MAX when one of them is open); session_file_read applies it.
 uint64_t session_read_max_file_bytes(const SessionReadLimits& limits);

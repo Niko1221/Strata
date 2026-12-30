@@ -36,19 +36,18 @@ struct CounterProvider {
         return index(c) == s;
     }
     static size_t resident_bytes(const Counter&) { return sizeof(Counter); }
-    static uint64_t encoded_bytes(const Counter& c, const WriteOptions&) { return encoded_bytes(c); }
-    static uint64_t encoded_bytes(const Counter&) { return sizeof(Counter) + 2 * sizeof(uint64_t); }
+    static uint64_t encoded_bytes(const Counter&, const WriteOptions&) { return sizeof(Counter) + 2 * sizeof(uint64_t); }
     static bool write(const std::string& path, const Counter& c, SessionFileIdentity id, size_t& n,
-                      std::string&, WriteOptions opt, SessionStatus* = nullptr) {
-        std::ofstream out(path, std::ios::binary);
-        out.write(reinterpret_cast<const char*>(&id.model), sizeof id.model);
-        out.write(reinterpret_cast<const char*>(&id.config), sizeof id.config);
+                      std::string&, WriteOptions opt, SessionStatus* status) {
+        SnapshotPublication txn(snapshot_path(path), *status);
+        auto* out = txn.open();
+        if (!out || std::fwrite(&id.model, sizeof id.model, 1, out) != 1 ||
+                    std::fwrite(&id.config, sizeof id.config, 1, out) != 1) return false;
         if (opt.throws) throw std::runtime_error("interrupted");
-        out.write(reinterpret_cast<const char*>(&c), sizeof c);
-        out.close();
+        if (std::fwrite(&c, sizeof c, 1, out) != 1 || !txn.commit()) return false;
         if (opt.during) opt.during();
-        n = encoded_bytes(c) + opt.miscount;
-        return !out.fail();
+        n = encoded_bytes(c, opt) + opt.miscount;
+        return true;
     }
     static bool read(const std::string& path, SessionFileIdentity id, Counter& c, size_t& n,
                      std::string&, ReadLimits limits, SessionStatus* status) {
@@ -57,12 +56,12 @@ struct CounterProvider {
             status->error = SessionError::memory;
             return false;
         }
-        std::ifstream in(path, std::ios::binary);
+        std::ifstream in(snapshot_path(path), std::ios::binary);
         SessionFileIdentity got{};
         in.read(reinterpret_cast<char*>(&got.model), sizeof got.model);
         in.read(reinterpret_cast<char*>(&got.config), sizeof got.config);
         in.read(reinterpret_cast<char*>(&c), sizeof c);
-        n = encoded_bytes(c);
+        n = encoded_bytes(c, {});
         if (in && got.model == id.model && got.config == id.config) return true;
         status->error = SessionError::invalid;
         return false;
@@ -82,7 +81,240 @@ void check(bool success, const char* why) {
     if (!success) throw std::runtime_error(why);
 }
 
+void quota_failure(const fs::path& root) {
+    const SessionFileIdentity id{3, 99};
+    const Counter a{1, 2, {}}, b{3, 4, {}}, c{5, 6, {}}, d{7, 8, {}};
+    SnapshotStore<CounterProvider> store;
+    std::string error;
+    uint64_t first = 0;
+    // Transient files are small, but each writer still reserves its scratch
+    // allowance. Two reservations cannot fit even if all files are removed.
+    check(store.open(root, (1u << 20) + 1024, error) && store.put(a, id, error, &first), "transient seed");
+    bool nested = false;
+    CounterProvider::WriteOptions options;
+    options.during = [&] {
+        nested = true;
+        const auto before = store.budget();
+        check(before.reserved && !store.put(c, id, error) && store.find(first) &&
+              store.bytes() == before.used && store.budget().reserved == before.reserved,
+              "in-flight transient reservation prevents unnecessary eviction");
+    };
+    check(store.put(b, id, error, nullptr, options) && nested && store.size() == 2 && !store.budget().reserved,
+          "transient writer completes with the old entry still present");
+    store.close();
+#ifndef _WIN32
+    if (::geteuid() == 0) return;
+    check(store.open(root, 4096, error, nullptr, &id) && store.put(a, id, error, &first), "persistent seed");
+    const auto one = store.bytes();
+    store.close();
+    uint64_t second = 0, third = 0;
+    check(store.open(root, 3 * one, error, nullptr, &id) && store.put(b, id, error, &second) &&
+          store.put(c, id, error, &third), "fill the persistent tier");
+    const auto dir = store.find(first)->file.parent_path();
+    const auto saved = fs::status(dir).permissions();
+    const auto evicted = store.evicted();
+    fs::permissions(dir, fs::perms::owner_read | fs::perms::owner_exec);
+    const bool wrote = store.put(d, id, error);
+    fs::permissions(dir, saved);
+    check(!wrote && store.size() == 3 && store.bytes() == 3 * one && !store.budget().reserved &&
+          store.evicted() == evicted && store.find(first) && store.find(second) && store.find(third),
+          "denied eviction keeps the visible entries");
+    Counter actual{};
+    check(store.take_serial(first, id, {}, actual, error) && actual == a &&
+          store.put(d, id, error) && store.find(first) && !store.find(second) && store.find(third) &&
+          store.evicted() == evicted + 1 && store.bytes() == 3 * one, "recovery evicts only the LRU");
+    store.close();
+    check(store.open(root, 3 * one, error, nullptr, &id) && store.size() == 3, "restart after denied unlink");
+    auto meta = store.find(first)->file;
+    meta.replace_extension(".meta");
+    store.close();
+    fs::permissions(meta, fs::perms::none);
+    const bool opened = store.open(root, 3 * one, error, nullptr, &id);
+    check(!opened && fs::exists(meta), "unreadable index must not destroy a persistent entry");
+    fs::permissions(meta, fs::perms::owner_read | fs::perms::owner_write);
+    check(store.open(root, 3 * one, error, nullptr, &id) && store.size() == 3 && store.bytes() == 3 * one &&
+          store.take_serial(first, id, {}, actual, error) && actual == a, "restart after transient index failure");
+
+    // Crash leftovers may remain busy when the folder is inventoried.
+    // Reserve their names before quota eviction, even if a later retry
+    // happens to remove them. Don't treat unrelated files as serials.
+    store.close();
+    {
+        const auto path = root / "resized";
+        check(store.open(path, 4096, error, nullptr, &id) && store.put(a, id, error, &first), "seed before resizing");
+        const auto file = store.find(first)->file;
+        const auto folder = store.dir();
+        const auto charge = store.bytes();
+        store.close();
+        const auto orphan = folder / "conv-2.meta.tmp";
+        std::ofstream(orphan) << 'x';
+        const auto mode = fs::status(folder).permissions();
+        const auto readonly = fs::perms::owner_read | fs::perms::owner_exec;
+        fs::permissions(folder, readonly);
+        uint64_t retained = 0;
+        const auto resize = [&](uint64_t bytes) {
+            retained = bytes;
+            fs::permissions(folder, mode);
+            return kSpillMinCap;
+        };
+        const bool ok = store.open(path, 0, error, nullptr, &id, nullptr, {}, resize);
+        fs::permissions(folder, mode);
+        check(ok && retained == charge && store.find(first) && store.bytes() == charge + 1,
+              "an orphan counts against the effective cap, not the initial free space");
+        store.close();
+        fs::resize_file(orphan, kSpillMinCap + 1);
+        fs::permissions(folder, readonly);
+        const bool over = store.open(path, 0, error, nullptr, &id, nullptr, {}, resize);
+        fs::permissions(folder, mode);
+        check(!over && fs::exists(file) && fs::exists(orphan), "an unpayable orphan must not cost a valid entry");
+        fs::remove(orphan);
+    }
+    const SessionFileIdentity split{3, 99, 1};
+    for (const char* leaf : {"conv-2.session", "conv-2.session.tmp", "conv-2.meta", "conv-2.meta.tmp"}) {
+        const auto path = root / leaf;
+        check(store.open(path, 4096, error, nullptr, &split) && store.put(a, split, error, &first), "seed crash case");
+        const auto folder = store.dir();
+        const auto charge = store.bytes();
+        store.close();
+        const char* leftovers[] = {leaf, "conv-7.other.tmp", "conv-08.meta.tmp", "conv-9.session.tmp.bak",
+                                   "conv-18446744073709551615.meta.tmp", "conv-18446744073709551616.session.tmp"};
+        for (const char* name : leftovers) std::ofstream(folder / name) << 'x';
+        const auto mode = fs::status(folder).permissions();
+        fs::permissions(folder, fs::perms::owner_read | fs::perms::owner_exec);
+        const bool adopted = store.open(path, 2 * charge, error, nullptr, &split);
+        fs::permissions(folder, mode);
+        check(adopted && store.bytes() == charge + std::size(leftovers) && store.find(first),
+              "busy orphans charged on restart");
+        check(store.put(b, split, error, &second) && second == 3 && store.bytes() == 2 * charge &&
+              !store.budget().reserved && store.take_serial(first, split, {}, actual, error) && actual == a,
+              "skip a busy publication serial and reclaim only the orphan bytes");
+        store.close();
+    }
+#endif
+}
+
+#ifndef _WIN32
+struct Interrupted : CounterProvider {
+    enum class Stage { normal, index, link, symlink };
+    struct WriteOptions : CounterProvider::WriteOptions { Stage stage = Stage::normal; };
+    static bool write(const std::string& path, const Counter& c, SessionFileIdentity id, size_t& n,
+                      std::string& error, WriteOptions opt, SessionStatus* status) {
+        if (!CounterProvider::write(path, c, id, n, error, opt, status)) return false;
+        const auto file = snapshot_path(path);
+        const auto dir = file.parent_path();
+        switch (opt.stage) {
+            case Stage::normal: return true;
+            case Stage::index: {
+                auto meta = file;
+                SnapshotPublication tx(meta.replace_extension(".meta"), *status, true);
+                check(tx.open(), "index temporary");
+                fs::permissions(dir, fs::perms::none);
+                return false;
+            }
+            case Stage::link:
+                // linkat succeeded but unlinkat of the source failed.
+                status->unremoved_temp = snapshot_utf8(file.filename()) + ".tmp";
+                fs::create_hard_link(file, dir / status->unremoved_temp);
+                fs::permissions(dir, fs::perms::none);
+                return false;
+            case Stage::symlink:
+                fs::remove(file);
+                fs::create_symlink(dir.parent_path() / "target", file);
+                fs::permissions(dir, fs::perms::owner_read | fs::perms::owner_exec);
+                return false;
+        }
+        return false;
+    }
+};
+
+void interrupted_cleanup(const fs::path& root) {
+    if (::geteuid() == 0) return;
+    const SessionFileIdentity id{3, 99};
+    const Counter a{1, 2, {}};
+    std::string error;
+    SnapshotStore<Interrupted> store;
+    check(store.open(root, 4096, error, nullptr, &id) && store.put(a, id, error), "seed interrupted write");
+    const auto full = store.bytes();
+    const auto dir = store.dir();
+    const auto mode = fs::status(dir).permissions();
+    const auto target = dir.parent_path() / "target";
+    std::ofstream(target) << std::string(8192, 'x');
+    using Stage = Interrupted::Stage;
+    for (const auto stage : {Stage::index, Stage::link, Stage::symlink}) {
+        store.clear();
+        Interrupted::WriteOptions opt;
+        opt.stage = stage;
+        const bool wrote = store.put(a, id, error, nullptr, opt);
+        fs::permissions(dir, mode);
+        const auto charge = stage == Stage::index ? full : Interrupted::encoded_bytes(a, opt);
+        check(!wrote && !store.size() && !store.budget().reserved && store.bytes() == charge,
+              "charge each inaccessible backing file once, never its symlink target");
+        check(store.put(a, id, error) && store.bytes() == full && fs::file_size(target) == 8192,
+              "retry removes only the failed publication");
+    }
+}
+#endif
+
+void publication_failure(const fs::path& root) {
+    const SessionFileIdentity id{3, 99};
+    const Counter a{1, 2, {}};
+    SnapshotStore<CounterProvider> store;
+    std::string error;
+    const auto perms = fs::status(root).permissions();
+    const auto cache = root / fs::path(u8"快照") / "new";
+    check(store.open(cache, 4096, error, nullptr, &id), "new private directory");
+    check(fs::status(root).permissions() == perms, "caller permissions unchanged");
+    const auto dir = store.dir();
+#ifndef _WIN32
+    const auto shared = fs::perms::group_all | fs::perms::others_all;
+    for (auto p = dir; p != root; p = p.parent_path()) {
+        check(p.has_parent_path() && p.parent_path() != p, "cache below caller root");
+        check((fs::status(p).permissions() & shared) == fs::perms::none, "owner-only directory");
+    }
+#endif
+    int serial = 0;
+    for (const char* suffix : {".session", ".session.tmp", ".meta", ".meta.tmp"}) {
+        const auto stem = "conv-" + std::to_string(++serial);
+        const auto foreign = dir / (stem + suffix);
+        std::ofstream(foreign) << "untouched";
+        check(!store.put(a, id, error) && !store.bytes() && !store.budget().reserved, "collision refused");
+        std::string contents;
+        std::ifstream(foreign) >> contents;
+        check(contents == "untouched", "foreign file preserved");
+        fs::remove(foreign);
+        for (const auto& file : fs::directory_iterator(dir))
+            check(!snapshot_utf8(file.path().filename()).starts_with(stem), "owned files removed");
+    }
+    uint64_t s = 0;
+    Counter b{};
+    check(store.put(a, id, error, &s), "retry after collisions");
+#ifndef _WIN32
+    for (const auto& file : fs::directory_iterator(dir))
+        check((file.status().permissions() & shared) == fs::perms::none, "owner-only cache file");
+#endif
+    const auto one = store.bytes();
+    store.close();
+    check(store.open(cache, one, error, nullptr, &id) &&
+          store.take_serial(s, id, {}, b, error) && b == a, "non-ASCII restart");
+    const Counter next{3, 4, {}};
+    auto serial_to_try = s;
+    for (const auto* suffix : {".session", ".session.tmp", ".meta", ".meta.tmp"}) {
+        const auto occupied = store.dir() / ("conv-" + std::to_string(++serial_to_try) + suffix);
+        std::ofstream(occupied) << 'x';
+        check(!store.put(next, id, error) && !store.evicted() && !store.budget().reserved &&
+              store.take_serial(s, id, {}, b, error) && b == a && std::ifstream(occupied).get() == 'x',
+              "a pre-existing publication conflict cannot evict the only valid entry");
+        fs::remove(occupied);
+    }
+    check(store.put(next, id, error) && store.evicted() == 1 && !store.find(s), "quota retry");
+}
+
 void test(const fs::path& root) {
+    publication_failure(root);
+#ifndef _WIN32
+    interrupted_cleanup(root / "interrupted");
+#endif
+    quota_failure(root / "quota");
     using Store = SnapshotStore<CounterProvider>;
     const SessionFileIdentity id{3, 99}, other{3, 100};
     const Counter a{1, 2, {3, 4, 5, 6}}, b{7, 8, {}}, c{9, 10, {}};
@@ -131,7 +363,9 @@ void test(const fs::path& root) {
     // Substitute a valid payload of the same size and identity but with
     // different tokens. Only comparing it to its published index catches this.
     size_t written = 0;
-    check(CounterProvider::write(slot->file.string(), a, id, written, error, {}), "replace payload");
+    SessionStatus tamper;
+    check(fs::remove(slot->file) &&
+          CounterProvider::write(snapshot_utf8(slot->file), a, id, written, error, {}, &tamper), "replace payload");
     check(!store.take_serial(newest.serial, id, {}, output, error) && output == b &&
           !store.find(newest.serial), "payload/index mismatch: no state returned");
 
