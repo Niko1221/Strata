@@ -217,6 +217,12 @@ class Issue6463ParkedConversationProtectionTests(unittest.TestCase):
         with mock.patch.object(server, "engine_has_text", return_value=True):
             out = server.conversation_cache_min_tokens_args(["--conversation-cache-mib", "8192"], exe="strata")
             self.assertEqual(out, ["--conversation-cache-mib", "8192", "--conversation-cache-min-tokens", "1024"])
+            # Q4-73: added unconditionally even when --conversation-cache-mib is omitted (engine defaults cache on)
+            auto_out = server.conversation_cache_min_tokens_args(["--model", "x.gguf"], exe="strata")
+            self.assertEqual(auto_out, ["--model", "x.gguf", "--conversation-cache-min-tokens", "1024"])
+            # Cache explicitly turned off (--conversation-cache-mib 0): leave untouched
+            off = ["--conversation-cache-mib", "0"]
+            self.assertEqual(server.conversation_cache_min_tokens_args(off, exe="strata"), off)
             # Explicit 0 is honored and never overwritten
             explicit = ["--conversation-cache-mib", "8192", "--conversation-cache-min-tokens", "0"]
             self.assertEqual(server.conversation_cache_min_tokens_args(explicit, exe="strata"), explicit)

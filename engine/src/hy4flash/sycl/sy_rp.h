@@ -127,7 +127,7 @@ struct GemvMulti {
 };
 
 template <int MT>
-inline void k_gemv_multi_t(const GemvMulti& mj, int M) {
+inline void k_gemv_multi_t(const GemvMulti& mj, int M, int m_off = 0) {
     const int nsb = mj.K >> 8;
     const int K = mj.K;
     Q().parallel_for(NR((mj.total + 7) / 8, 256), [=](sycl::nd_item<1> it) REQD_SG32 {
@@ -145,18 +145,18 @@ inline void k_gemv_multi_t(const GemvMulti& mj, int M) {
 #pragma unroll
         for (int m = 0; m < MT; ++m) acc[m] = 0.f;
 
-        auto load_x8 = [&](int m, int k_off, float (&xv)[8]) {
+        auto load_x8 = [&](int m_abs, int k_off, float (&xv)[8]) {
             if (jb.xmode == 0) {
-                const sycl::vec<half, 8> vh = *reinterpret_cast<const sycl::vec<half, 8>*>(jb.Xh + (size_t)m * K + k_off);
+                const sycl::vec<half, 8> vh = *reinterpret_cast<const sycl::vec<half, 8>*>(jb.Xh + (size_t)m_abs * K + k_off);
 #pragma unroll
                 for (int t = 0; t < 8; ++t) xv[t] = (float)vh[t];
             } else if (jb.xmode == 1) {
-                const float* p = jb.Xf + (size_t)m * K + k_off;
+                const float* p = jb.Xf + (size_t)m_abs * K + k_off;
 #pragma unroll
                 for (int t = 0; t < 8; ++t) xv[t] = (float)(half)p[t];
             } else {
-                const float* pg = jb.Xg + (size_t)m * K + k_off;
-                const float* pu = jb.Xu + (size_t)m * K + k_off;
+                const float* pg = jb.Xg + (size_t)m_abs * K + k_off;
+                const float* pu = jb.Xu + (size_t)m_abs * K + k_off;
 #pragma unroll
                 for (int t = 0; t < 8; ++t) xv[t] = (float)(half)(siluf_(pg[t]) * pu[t]);
             }
@@ -181,7 +181,7 @@ inline void k_gemv_multi_t(const GemvMulti& mj, int M) {
 #pragma unroll
                             for (int v = 0; v < 2; ++v) {
                                 float xv[8];
-                                load_x8(m, k0 + v * 8, xv);
+                                load_x8(m_off + m, k0 + v * 8, xv);
 #pragma unroll
                                 for (int t = 0; t < 8; ++t) sq += (float)(int8_t)raw[8 * v + t] * xv[t];
                             }
@@ -214,7 +214,7 @@ inline void k_gemv_multi_t(const GemvMulti& mj, int M) {
 #pragma unroll
                             for (int v = 0; v < 4; ++v) {
                                 float xv[8];
-                                load_x8(m, k0 + v * 8, xv);
+                                load_x8(m_off + m, k0 + v * 8, xv);
 #pragma unroll
                                 for (int j = 0; j < 4; ++j) {
                                     const float x0 = xv[2 * j], x1 = xv[2 * j + 1];
@@ -236,16 +236,20 @@ inline void k_gemv_multi_t(const GemvMulti& mj, int M) {
 #pragma unroll
         for (int m = 0; m < MT; ++m) {
             const float v = sg_sum(it, acc[m]);
-            if (lane == 0 && m < M) jb.Y[(size_t)m * jb.N + row] = v;
+            if (lane == 0 && m < M) jb.Y[(size_t)(m_off + m) * jb.N + row] = v;
         }
     });
 }
 
 inline void k_gemv_multi(const GemvMulti& mj, int M = 1) {
-    if (M <= 1) k_gemv_multi_t<1>(mj, 1);
-    else if (M == 2) k_gemv_multi_t<2>(mj, 2);
-    else if (M <= 4) k_gemv_multi_t<4>(mj, M);
-    else k_gemv_multi_t<8>(mj, M);
+    if (M <= 1) k_gemv_multi_t<1>(mj, 1, 0);
+    else if (M == 2) k_gemv_multi_t<2>(mj, 2, 0);
+    else if (M <= 4) k_gemv_multi_t<4>(mj, M, 0);
+    else {
+        // Two 4-token waves keep GRF usage strictly 0 B register spills on Intel Arc B-series!
+        k_gemv_multi_t<4>(mj, 4, 0);
+        k_gemv_multi_t<4>(mj, M - 4, 4);
+    }
 }
 
 inline bool gemv_rp(int fmt, const void* W, int N, int K, const half* X, float* Y, int M) {

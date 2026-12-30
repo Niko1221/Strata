@@ -25,29 +25,40 @@ const qwen4Routes = { strata, 'strata on hip': { ...strata, backend: 'hip' }, mo
 /** The engine's own table of flags: every `a == "--x"` its argument parser compares. */
 const engineFlags = new Set([...engine.matchAll(/\ba == "(--[a-z0-9-]+)"/g)].map(m => m[1]));
 
-test('Qwen4 frees no video memory for either Computer use choice; the person\'s own number is the only one; pinned to the Python', () => {
+test('Qwen4 holds display-aware VRAM reserve for Leave room for my work and protects <= 16 GB HIP display GPUs (#10666, #10791); pinned to the Python', () => {
   assert.equal(QWEN4_VRAM_RESERVE_WORK_MIB, Number(/^VRAM_RESERVE_WORK_MIB = (\d+)/m.exec(py)[1]));
-  assert.equal(QWEN4_VRAM_RESERVE_WORK_MIB, 0);
-  assert.equal(qwen4VramReserveMib('work'), 0);
+  assert.equal(QWEN4_VRAM_RESERVE_WORK_MIB, 1536);
+  assert.equal(qwen4VramReserveMib('work'), 1536);
+  assert.equal(qwen4VramReserveMib('work', null, { gpus: [{ index: 0, vram_gb: 16 }] }), 1536);
+  assert.equal(qwen4VramReserveMib('work', null, { gpus: [{ index: 0, vram_gb: 24 }] }), 1024);
+  assert.equal(qwen4VramReserveMib('work', null, { gpus: [{ index: 0, vram_gb: 16, drives_display: false }] }), 0, 'headless GPU needs no desktop reserve');
+  assert.equal(qwen4VramReserveMib('work', null, { gpus: [{ index: 0, vram_gb: 64, uma: true }] }), 0, 'UMA/shared GPU uses RAM reserve only');
   assert.equal(qwen4VramReserveMib('performance'), 0);
   assert.equal(qwen4VramReserveMib(undefined), 0);
+  assert.equal(qwen4VramReserveMib('performance', null, { gpus: [{ index: 0, vram_gb: 16 }] }, { backend: 'hip' }), 1536, '#10791: <= 16 GB HIP display GPU protects Wayland/WebKit');
   assert.equal(qwen4VramReserveMib('performance', 3000), 3000, 'the settings field "GPU memory for other apps" is passed on both choices');
   assert.equal(qwen4VramReserveMib('work', 1024), 1024);
 });
 
-test('Leave room for my work adds only RAM to a Qwen4 Load, on every route: no video-memory flag, the RAM reserve in the env', () => {
+test('Leave room for my work applies RAM reserve and display-aware --vram-reserve-mib to Qwen4; Full performance keeps setup defaults on CUDA/Mac', () => {
   for (const [route, cfg] of Object.entries(qwen4Routes)) {
-    for (const profile of ['work', 'performance']) {
-      // the Load's own order (native-control.mjs): the shared RAM reserve, then the Qwen4 RAM flag (none while the engine has none), then the video-memory side
-      const launch = withRamReserve(cfg, ramKeepGib(hw.ram_gb));
-      launch.args = qwen4RamReserveArgs(launch, profile, hw.ram_gb, ramKeepGib(hw.ram_gb));
-      launch.args = qwen4VramReserveArgs(launch, profile, null);
-      assert.deepEqual(launch.args.filter(a => /vram/i.test(a)), cfg.args.filter(a => /vram/i.test(a)), `${route} / ${profile}: no video-memory flag added or changed`);
-      assert.deepEqual(launch.args.filter(a => !['--ram-keep-gib'].includes(a)), cfg.args, `${route} / ${profile}: the rest of the start is untouched`);
-      assert.equal(launch.env.STRATA_RAM_KEEP_GIB, String(ramKeepGib(hw.ram_gb)), `${route} / ${profile}: the RAM the system keeps`);
+    const launchPerf = withRamReserve(cfg, ramKeepGib(hw.ram_gb));
+    launchPerf.args = qwen4RamReserveArgs(launchPerf, 'performance', hw.ram_gb, ramKeepGib(hw.ram_gb));
+    launchPerf.args = qwen4VramReserveArgs(launchPerf, 'performance', null, hw);
+    assert.deepEqual(launchPerf.args.filter(a => /vram/i.test(a)), cfg.args.filter(a => /vram/i.test(a)), `${route} / performance: no video-memory flag added on 24 GB card`);
+    assert.equal(launchPerf.env.STRATA_RAM_KEEP_GIB, String(ramKeepGib(hw.ram_gb)));
+    const launchWork = withRamReserve(cfg, ramKeepGib(hw.ram_gb));
+    launchWork.args = qwen4RamReserveArgs(launchWork, 'work', hw.ram_gb, ramKeepGib(hw.ram_gb));
+    launchWork.args = qwen4VramReserveArgs(launchWork, 'work', null, hw);
+    if (cfg.backend === 'metal') {
+      assert.deepEqual(launchWork.args, cfg.args, 'Metal gets no --vram-reserve-mib');
+    } else {
+      assert.equal(value(launchWork.args, '--vram-reserve-mib'), '1024', `${route} / work on 24 GB display GPU reserves 1024 MiB`);
     }
   }
-  assert.equal(value(qwen4VramReserveArgs(gguf, 'work'), '--vram-reserve-mib'), '512', 'the GGUF route keeps the 512 setup wrote (not raised to 2048 any more)');
+  const rx9070 = { ram_gb: 96, gpus: [{ index: 0, vram_gb: 16 }] };
+  assert.equal(value(qwen4VramReserveArgs(gguf, 'work', null, rx9070), '--vram-reserve-mib'), '1536', '#10666/#10791: work upgrades setup 512 MiB to 1536 MiB on 16 GB display GPU');
+  assert.equal(value(qwen4VramReserveArgs({ ...gguf, backend: 'hip' }, 'performance', null, rx9070), '--vram-reserve-mib'), '1536', '#10791: RX 9070 HIP auto-fit upgrades 512 MiB to 1536 MiB');
 });
 
 test('strata-q4-lite\'s --vram-reserve is taken out of every Qwen4 launch; the person\'s own number goes in as --vram-reserve-mib', () => {
@@ -83,7 +94,7 @@ test('Ling: Work turns the reserve into the engine\'s budgets (the card less 2 G
 
 test('the Load applies them to the launch copy of the run config only', () => {
   const control = read('server/native-control.mjs');
-  assert.match(control, /if\(isQwen4\(launch\)&&Array\.isArray\(launch\.args\)\)launch\.args=qwen4VramReserveArgs\(launch,args\.resourceProfile,launch\.vram_reserve_mib\);/);
+  assert.match(control, /if\(isQwen4\(launch\)&&Array\.isArray\(launch\.args\)\)launch\.args=qwen4VramReserveArgs\(launch,args\.resourceProfile,launch\.vram_reserve_mib,snapshot\.hardware\);/);
   assert.match(control, /if\(isLing32\(launch\)&&Array\.isArray\(launch\.args\)\)launch\.args=ling32ReserveArgs\(launch,args\.resourceProfile,snapshot\.hardware\);/);
   assert.match(control, /qwen4RamReserveArgs\(launch,args\.resourceProfile/);
   assert.match(control, /const launch=withRamReserve\(cfg,ramReserve\(\)\.gib\);/);

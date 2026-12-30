@@ -10,6 +10,7 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { join, basename } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createNativeControl } from '../server/native-control.mjs';
+import { packagedGpu } from './helpers/packaged-gpu.mjs';
 import { chooseParallel, applyParallel, withoutParallel, slotGb, DEFAULT_SLOTS, PARALLEL_POLICY, BATCH_MTP_POLICY, FALLBACK_NOTE } from '../server/native-parallel.mjs';
 import { buildProfile } from '../server/agent/profile.mjs';
 
@@ -107,7 +108,7 @@ function fixture({ failStarts = 0, config = {} } = {}) {
     async stop(name) { calls.push(['stop', name]); return { ok: true }; },
   };
   const fetcher = async () => Response.json({ status: 'ok' });
-  const native = createNativeControl({ control, hardwareProbe: () => [{ index: 0, vram_gb: 32 }], directory: data, spawnProcess: () => { throw new Error('the host starts no process'); }, fetcher, requests: () => [] });
+  const native = createNativeControl({ control, ...packagedGpu(hw(32)), directory: data, fetcher, requests: () => [] });
   return { native, saved, calls, cleanup: () => rmSync(root, { recursive: true, force: true }) };
 }
 const finish = async (native, id) => { for (let i = 0; i < 500; i++) { const job = native.state().jobs.find(j => j.id === id); if (job.state !== 'running') return job; await new Promise(r => setTimeout(r, 10)); } throw new Error('job did not finish'); };

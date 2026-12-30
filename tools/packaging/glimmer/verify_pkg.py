@@ -23,6 +23,7 @@ sys.path.insert(0, str(PACK.parents[1] / "terminal"))
 import binary_deps  # noqa: E402
 import elf_check  # noqa: E402
 import engine_version  # noqa: E402
+import hip_runtime_check  # noqa: E402
 import lib_notices  # noqa: E402
 from strata_control import engine_component as ec, shape_engine  # noqa: E402
 
@@ -36,6 +37,15 @@ ARCH_WORDS = {
 }
 MODEL_SUFFIXES = (".strata", ".gguf", ".safetensors")
 MODEL_NAMES = ("tokenizer.json", "vocab.json")
+# strata-glimmer HIP backend is 100% Zero-BLAS (native Wave32 WMMA + tiled dense GEMMs).
+FORBIDDEN_HIP_BLAS_PREFIXES = (
+    "hipblas",
+    "rocblas",
+    "rocsolver",
+    "libhipblas",
+    "librocblas",
+    "librocsolver",
+)
 # Cleanroom provenance check markers (constructed dynamically to avoid false hits in source scans)
 CLEANROOM_MARKERS = (
     b"gg" + b"ml_",
@@ -113,7 +123,8 @@ def build_id_problems(folder: Path, component) -> list[str]:
     return out
 
 
-def check(folder: Path, *, run: bool = True, fixture: Path | None = None, notes: list[str] | None = None) -> list[str]:
+def check(folder: Path, *, run: bool = True, fixture: Path | None = None, notes: list[str] | None = None,
+          hip_probe: bool = False, require_gpu: bool = False) -> list[str]:
     problems: list[str] = []
     notes = notes if notes is not None else []
     try:
@@ -148,6 +159,15 @@ def check(folder: Path, *, run: bool = True, fixture: Path | None = None, notes:
         for p in sorted(folder.rglob("*")):
             if p.is_file():
                 problems += elf_check.problems(p)
+        if component.backend == "hip":
+            problems += hip_runtime_check.check_folder(folder)
+            if hip_probe:
+                probe_bad, probe_info = hip_runtime_check.probe_folder(folder, require_gpu=require_gpu)
+                problems += probe_bad
+                if probe_info.get("ok"):
+                    notes.append(f"--hip-probe: ok (devices={probe_info.get('device_count')}, rocr={probe_info.get('rocr_build_id', 'unknown')})")
+                elif probe_info.get("skipped_no_kfd") and not probe_bad:
+                    notes.append("--hip-probe: skipped (/dev/kfd absent)")
     problems += [f"notice: {m}" for m in lib_notices.missing(folder, component.entrypoint)]
     if component.backend == "sycl":
         plat = "windows" if component.platform.startswith("windows") else "linux"
@@ -157,6 +177,17 @@ def check(folder: Path, *, run: bool = True, fixture: Path | None = None, notes:
                 problems.append(f"notice: licenses/{src.name} missing from SYCL package")
         if not (folder / "licenses" / lib_notices.INTEL_NOTICE).is_file():
             problems.append(f"notice: licenses/{lib_notices.INTEL_NOTICE} missing from SYCL package")
+    if component.backend == "hip":
+        for rel, _digest, _size in component.files:
+            base = Path(rel).name.lower()
+            if (base.endswith(".dll") or ".so" in base) and base.startswith(FORBIDDEN_HIP_BLAS_PREFIXES):
+                problems.append(f"{rel} is a BLAS library; strata-glimmer HIP must stay Zero-BLAS")
+        if component.platform.startswith("windows"):
+            top_dlls = {Path(rel).name.lower() for rel, _d, _s in component.files if "/" not in rel and rel.lower().endswith(".dll")}
+            if not any(n.startswith("amdhip64") for n in top_dlls):
+                problems.append("Windows HIP package must bundle amdhip64_*.dll beside strata-glimmer.exe (#10846)")
+            if not any(n.startswith("amd_comgr") for n in top_dlls):
+                problems.append("Windows HIP package must bundle amd_comgr*.dll beside strata-glimmer.exe (#10846)")
     if component.platform.startswith("macos") and not (list(folder.glob("*.metal")) or list(folder.glob("*.metallib"))):
         problems.append("macOS Metal package must include *.metal or *.metallib beside the program")
     problems += build_id_problems(folder, component)
@@ -196,10 +227,37 @@ def main(argv=None) -> int:
     ap.add_argument("--archive", type=Path, default=None)
     ap.add_argument("--no-run", action="store_true")
     ap.add_argument("--fixture", type=Path, default=None)
+    ap.add_argument("--hip-probe", action="store_true", help="on a Linux HIP package/archive: run isolated env -i hsa_init() + hipGetDeviceCount() probe")
+    ap.add_argument("--require-gpu", action="store_true", help="with --hip-probe: fail if /dev/kfd is absent or hipGetDeviceCount() < 1")
     a = ap.parse_args(argv)
     if a.archive is not None:
         exe = f"{PROGRAM}.exe" if "windows" in a.archive.name else PROGRAM
         bad = [] if "windows" in a.archive.name else elf_check.archive_problems(a.archive, exe)
+        if "windows" in a.archive.name:
+            for rel, name in binary_deps.archive_uncovered(a.archive):
+                bad.append(f"{rel} needs {name}, which is neither bundled nor an OS/driver library")
+        if "-hip" in a.archive.name:
+            if "linux" in a.archive.name:
+                bad += hip_runtime_check.check_archive(a.archive)
+                if a.hip_probe and not bad:
+                    probe_bad, _ = hip_runtime_check.probe_archive(a.archive, require_gpu=a.require_gpu)
+                    bad += probe_bad
+            import tarfile
+            with tarfile.open(a.archive, "r:*") as tar:
+                members = [m.name.lstrip("./") for m in tar if m.isfile()]
+            roots = {m.split("/", 1)[0] for m in members if "/" in m}
+            prefix = (next(iter(roots)) + "/") if len(roots) == 1 and all(m.startswith(next(iter(roots)) + "/") for m in members) else ""
+            rels = [m[len(prefix):] if prefix else m for m in members]
+            for rel in rels:
+                base = rel.rsplit("/", 1)[-1].lower()
+                if (base.endswith(".dll") or ".so" in base) and base.startswith(FORBIDDEN_HIP_BLAS_PREFIXES):
+                    bad.append(f"{rel} is a BLAS library; strata-glimmer HIP must stay Zero-BLAS")
+            if "windows" in a.archive.name:
+                top_dlls = {r.lower() for r in rels if "/" not in r and r.lower().endswith(".dll")}
+                if not any(n.startswith("amdhip64") for n in top_dlls):
+                    bad.append("Windows HIP archive must bundle amdhip64_*.dll beside strata-glimmer.exe (#10846)")
+                if not any(n.startswith("amd_comgr") for n in top_dlls):
+                    bad.append("Windows HIP archive must bundle amd_comgr*.dll beside strata-glimmer.exe (#10846)")
         sv = source_version()
         if sv is not None and not a.archive.name.startswith(f"{PROGRAM}-{sv}-"):
             bad.append(f"archive {a.archive.name!r} does not match engine version {sv}")
@@ -211,7 +269,8 @@ def main(argv=None) -> int:
     if a.folder is None:
         ap.error("a package folder or --archive FILE is required")
     notes: list[str] = []
-    problems = check(a.folder, run=not a.no_run, fixture=a.fixture, notes=notes)
+    problems = check(a.folder, run=not a.no_run, fixture=a.fixture, notes=notes,
+                     hip_probe=a.hip_probe, require_gpu=a.require_gpu)
     for n in notes:
         print(f"{a.folder}: {n}")
     if problems:

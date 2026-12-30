@@ -4,7 +4,7 @@
  * scratch profile, no engine, no weights). The browser is a throw-away headless Chrome profile.
  *
  *   node scripts/language-shots.mjs <lang> <outDir> [route ...]      (needs `npm run build` first)
- *   example: node scripts/language-shots.mjs fr C:/Users/me/Desktop/fr-screens models settings setup
+ *   example: node scripts/language-shots.mjs fr C:/Users/me/Desktop/fr-screens chat models settings
  *
  * Env: CHROME (path to Chrome/Edge), WIDTH (default 1280), HEIGHT (default 800).
  */
@@ -16,7 +16,7 @@ import { join, resolve } from 'node:path';
 
 const root = resolve(import.meta.dirname, '..');
 const [, , language = 'fr', outDir = 'language-shots', ...routes] = process.argv;
-const screens = routes.length ? routes : ['models', 'settings', 'setup'];
+const screens = routes.length ? routes : ['chat', 'models', 'settings'];
 if (!existsSync(join(root, 'dist/index.html'))) { console.error('Run npm run build first.'); process.exit(1); }
 const chrome = process.env.CHROME ?? ['C:/Program Files/Google/Chrome/Application/chrome.exe', 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe', '/usr/bin/google-chrome', '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'].find(existsSync);
 if (!chrome) { console.error('No Chrome or Edge found; set CHROME.'); process.exit(1); }
@@ -52,7 +52,7 @@ const problems = [];
 page.on('pageerror', error => problems.push(`pageerror: ${error.message}`));
 for (const screen of screens) {
   await page.goto(`http://127.0.0.1:${webPort}/#/${screen}`, { waitUntil: 'load' });
-  await page.reload({ waitUntil: 'load' });
+  if (screen !== 'setup') await page.reload({ waitUntil: 'load' });
   await page.waitForTimeout(2500);
   const file = join(resolve(outDir), `${language}-${screen}.png`);
   await page.screenshot({ path: file });

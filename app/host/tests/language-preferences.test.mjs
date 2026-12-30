@@ -2,7 +2,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {build} from 'esbuild';
 import {createRequire} from 'node:module';
-const bundle=await build({stdin:{contents:"export {getState,setLanguage,setFontFamily,resetAppearance} from './src/lib/store'; export {tr,currentLanguage,translationsReady,loadCatalog} from './src/lib/i18n';",resolveDir:process.cwd()},bundle:true,write:false,platform:'node',format:'cjs'});
+const bundle=await build({stdin:{contents:"export {getState,setLanguage,setFontFamily} from './src/lib/store'; export {tr,currentLanguage,translationsReady,loadCatalog} from './src/lib/i18n';",resolveDir:process.cwd()},bundle:true,write:false,platform:'node',format:'cjs'});
 function open(saved){
  const data=new Map(Object.entries(saved)),css=new Map(),root={dataset:{},style:{setProperty:(key,value)=>css.set(key,value),removeProperty:key=>css.delete(key)}};
  const storage={getItem:key=>data.get(key)??null,setItem:(key,value)=>data.set(key,value),removeItem:key=>data.delete(key)};

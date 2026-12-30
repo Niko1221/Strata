@@ -66,11 +66,10 @@ class TheHeader(unittest.TestCase):
             self.assertIsNone(r.headers.get("Content-Security-Policy"))
 
 
-@unittest.skipUnless(os.environ.get("WEBTEST_MODULES") and shutil.which("node"),
-                     "set WEBTEST_MODULES (a folder with node_modules/puppeteer-core) to run the browser tests")
-class InABrowser(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get("WEBTEST_MODULES") and shutil.which("node"),
+                         "set WEBTEST_MODULES (a folder with node_modules/puppeteer-core) to run the browser tests")
     def test_sandbox_in_chrome(self):
-        r = subprocess.run([shutil.which("node"), str(ROOT / "tools" / "webtest" / "browser_test.mjs"), "preview"],
+        r = subprocess.run([shutil.which("node"), str(ROOT / "tools" / "webtest" / "browser_test.mjs"), "preview", str(self.httpd.server_address[1])],
                            capture_output=True, text=True, timeout=300)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 

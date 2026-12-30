@@ -286,14 +286,32 @@ class WindowsAmd(unittest.TestCase):
     RADEON_780M_AND_CARD = [{"vendor": "1002", "device": 0x15BF, "name": "AMD Radeon 780M Graphics", "vram_gb": 0.5},
                             {"vendor": "1002", "device": 0x744C, "name": "AMD Radeon RX 7900 XTX", "vram_gb": 24.0}]
 
-    def test_a_removed_nvidia_card_left_in_the_registry_does_not_win(self):      # #3892
+    def test_a_removed_nvidia_card_left_in_the_registry_does_not_win(self):      # #3892 / #8780 / #10418
         old = {"vendor": "10de", "device": 0x2684, "name": "NVIDIA GeForce RTX 4090", "vram_gb": 24.0}
         new = self.TESTER_A[0]
-        with mock.patch.object(ec, "_windows_display_adapters_registry", return_value=[old, new]),                 mock.patch.object(ec, "_windows_adapters_cim", return_value=[dict(new)]):
+        arc = {"vendor": "8086", "device": 0xE20B, "name": "Intel(R) Arc(TM) B580 Graphics", "vram_gb": 12.0}
+        # Native cfgmgr32 presence takes precedence without spawning PowerShell
+        with mock.patch.object(ec, "_windows_display_adapters_registry", return_value=[old, new]), \
+                mock.patch.object(ec, "_windows_present_adapters_native", return_value=[dict(new)]), \
+                mock.patch.object(ec, "_windows_adapters_cim", side_effect=AssertionError("must not spawn PowerShell")):
             self.assertEqual(ec._windows_vendor_backend(), "hip")
-        with mock.patch.object(ec, "_windows_display_adapters_registry", return_value=[old, new]),                 mock.patch.object(ec, "_windows_adapters_cim", return_value=[dict(old), dict(new)]):
+        # #8780: removed NVIDIA card beside Intel Arc is also filtered out
+        with mock.patch.object(ec, "_windows_display_adapters_registry", return_value=[old, arc]), \
+                mock.patch.object(ec, "_windows_present_adapters_native", return_value=[dict(arc)]), \
+                mock.patch.object(ec, "_windows_adapters_cim", side_effect=AssertionError("must not spawn PowerShell")):
+            self.assertEqual(ec.adapter_makes(ec.windows_display_adapters()), {"sycl"})
+        # When native cfgmgr32 returns empty, PowerShell/CIM fallback handles presence filtering
+        with mock.patch.object(ec, "_windows_display_adapters_registry", return_value=[old, new]), \
+                mock.patch.object(ec, "_windows_present_adapters_native", return_value=[]), \
+                mock.patch.object(ec, "_windows_adapters_cim", return_value=[dict(new)]):
+            self.assertEqual(ec._windows_vendor_backend(), "hip")
+        with mock.patch.object(ec, "_windows_display_adapters_registry", return_value=[old, new]), \
+                mock.patch.object(ec, "_windows_present_adapters_native", return_value=[]), \
+                mock.patch.object(ec, "_windows_adapters_cim", return_value=[dict(old), dict(new)]):
             self.assertEqual(ec._windows_vendor_backend(), "cuda")                  # both really there: NVIDIA first, as before
-        with mock.patch.object(ec, "_windows_display_adapters_registry", return_value=[old, new]),                 mock.patch.object(ec, "_windows_adapters_cim", return_value=[]):
+        with mock.patch.object(ec, "_windows_display_adapters_registry", return_value=[old, new]), \
+                mock.patch.object(ec, "_windows_present_adapters_native", return_value=[]), \
+                mock.patch.object(ec, "_windows_adapters_cim", return_value=[]):
             self.assertEqual(ec._windows_vendor_backend(), "cuda")                  # Windows could not say: nothing is dropped
 
     def test_nvidia_wins_and_an_integrated_radeon_is_not_a_card(self):

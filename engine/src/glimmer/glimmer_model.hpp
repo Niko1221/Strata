@@ -6,7 +6,11 @@
 
 #if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_GLIMMER_HIP)
 #include "hip/glimmer_hip_compat.hpp"
+#elif defined(STRATA_GLIMMER_METAL) || defined(STRATA_GLIMMER_SYCL)
+#include <cuda_runtime.h>
 #else
+#include "glimmer_tiles70.hpp"
+#include "glimmer_v70.hpp"
 #include <cuda_runtime.h>
 #endif
 #include <algorithm>
@@ -82,6 +86,10 @@ struct GpuMatrix {
     void*  d_repack = nullptr;      // Optional evictable GPU shadow tile (RepackR4Block) for lossless IQ* acceleration
     size_t repack_bytes = 0;
     int    repack_mode = -1;        // -1 = none, 0..5 = r4::RepackR4Mode
+    bool   packed = false;          // Volta (sm_70) 16-row tiles: Q4_K (glimmer_v70) or low-bit (glimmer_tiles70)
+    int    tiles_kind = 0;          // tiles70::Kind (0 = kNone -> Q4_K when packed == true)
+    int    sm86_tiled_kind = 0;     // tiled86::TiledKind (0=none, 1=Q4_K 144B, 2=Q6_K 210B lossless MMA tiles)
+    bool packed_q4k() const noexcept { return packed && tiles_kind == 0; }
 };
 
 struct GpuVec {
@@ -139,6 +147,9 @@ struct HostEmbedding {
 struct GlimmerLoadOptions {
     bool host_selector = false;     // keep DFlash-2 pred/succ tables in pinned host RAM
     int cpu_ffn_groups[52] = {};    // per-layer FFN intermediate groups (x256) kept on CPU before upload
+    bool pack_q4k_sm70 = true;      // GLIMMER_PACK_Q4K (read in GlimmerEngine::Impl init list)
+    bool tiles70_sm70 = true;       // GLIMMER_TILES70 (read in GlimmerEngine::Impl init list)
+    bool tp_mode = false;           // 2-GPU Tensor Parallelism (shard all 52 layers 50/50 across GPU 0 & GPU 1)
 };
 
 struct CudaError : std::runtime_error {
@@ -180,6 +191,7 @@ public:
     DFlashConfig df_cfg;
     HostEmbedding tok_embd;
     std::vector<GlimmerLayerWeights> layers;
+    std::vector<GlimmerLayerWeights> tp_peer_layers; // Rank-1 shards for all 52 layers when tp_mode == true
     GpuVec output_norm;
     GpuMatrix output_weight;
     GpuMatrix output_weight_draft; // alias of output_weight when draft_device == tail_dev
@@ -198,6 +210,7 @@ public:
     std::vector<DFlashLayerWeights> df_layers;
 
     int num_gpus = 1;
+    bool tp_mode = false;
     int split_layer = 52; // layers [0..split_layer) on GPU 0, [split_layer..n_layers) on GPU 1
     size_t vram_bytes[2] = {0, 0};
 
@@ -299,7 +312,9 @@ public:
     }
 
     GpuMatrix load_mat(const GgufReader& gm, const std::string& name, int dev,
-                       int expected_in = 0, int expected_out = 0) {
+                       int expected_in = 0, int expected_out = 0,
+                       bool allow_volta_pack = true, size_t max_pack_elems = 0,
+                       bool pack_q4k_on = true, bool tiles70_on = true) {
         std::vector<uint8_t> raw;
         const GgufTensorInfo* ti = nullptr;
         read_gguf_tensor_bytes(gm, name, raw, &ti);
@@ -318,18 +333,161 @@ public:
         m.qtype = qt;
         m.n_in = n_in;
         m.n_out = n_out;
-        m.bytes = raw.size();
         m.device = dev;
         m.owns_mem = true;
         if (qt == 40) m.nvfp4_scale = probe_nvfp4_scale(gm, name);
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_GLIMMER_HIP) && !defined(STRATA_GLIMMER_METAL) && !defined(STRATA_GLIMMER_SYCL)
+        const bool within_pack_cap =
+            allow_volta_pack &&
+            (max_pack_elems == 0 ||
+             static_cast<size_t>(n_in) * static_cast<size_t>(n_out) <= max_pack_elems);
+        if (within_pack_cap) {
+            if (v70::pack_supported(dev, qt, n_in, n_out, pack_q4k_on)) {
+                std::vector<uint8_t> tiles(raw.size());
+                if (v70::pack_q4k(raw.data(), tiles.data(), n_in, n_out)) {
+                    m.packed = true;
+                    m.tiles_kind = 0;
+                    m.bytes = tiles.size();
+                    m.d_ptr = gpu_alloc_upload(dev, tiles.data(), tiles.size());
+                    return m;
+                }
+            } else if (const auto kind = tiles70::kind_of(dev, qt, n_in, n_out, tiles70_on);
+                       kind != tiles70::kNone) {
+                std::vector<uint8_t> tiles(tiles70::packed_bytes(kind, n_in, n_out));
+                if (tiles70::pack(kind, qt, raw.data(), tiles.data(), n_in, n_out)) {
+                    m.packed = true;
+                    m.tiles_kind = static_cast<int>(kind);
+                    m.bytes = tiles.size();
+                    m.d_ptr = gpu_alloc_upload(dev, tiles.data(), tiles.size());
+                    return m;
+                }
+            }
+        }
+#else
+        (void)allow_volta_pack;
+        (void)max_pack_elems;
+        (void)pack_q4k_on;
+        (void)tiles70_on;
+#endif
+        m.bytes = raw.size();
         m.d_ptr = gpu_alloc_upload(dev, raw.data(), raw.size());
         return m;
+    }
+
+    // Load contiguous output-row slice [row0, row0 + n_rows) of a 2D matrix [n_in, n_out_full] (column-sharded TP).
+    GpuMatrix load_mat_row_slice(const GgufReader& gm, const std::string& name, int dev,
+                                 int expected_in, int expected_out_full, int row0, int n_rows) {
+        size_t shard_idx = 0;
+        const GgufTensorInfo* ti = gm.find_tensor(name, &shard_idx);
+        if (!ti) throw std::runtime_error("Missing GGUF tensor: " + name);
+        if (ti->dims.size() < 2) throw std::runtime_error("Expected 2D matrix: " + name);
+        const int n_in = static_cast<int>(ti->dims[0]);
+        const int n_out_full = static_cast<int>(ti->dims[1]);
+        if ((expected_in && n_in != expected_in) || (expected_out_full && n_out_full != expected_out_full) ||
+            row0 < 0 || n_rows <= 0 || row0 + n_rows > n_out_full) {
+            throw std::runtime_error("Unexpected row-slice shape for " + name);
+        }
+        if (!is_supported_weight_qtype(ti->qtype)) {
+            throw std::runtime_error("Unsupported GGUF tensor type " + std::to_string(ti->qtype) + " for " + name);
+        }
+        const size_t rb = row_byte_size(static_cast<uint32_t>(ti->qtype), n_in);
+        const size_t slice_bytes = static_cast<size_t>(n_rows) * rb;
+        std::vector<uint8_t> raw(slice_bytes);
+        gm.read_tensor_slice(shard_idx, *ti, static_cast<uint64_t>(row0) * rb, raw.data(), slice_bytes);
+        GpuMatrix m;
+        m.qtype = ti->qtype;
+        m.n_in = n_in;
+        m.n_out = n_rows;
+        m.device = dev;
+        m.owns_mem = true;
+        if (m.qtype == 40) m.nvfp4_scale = probe_nvfp4_scale(gm, name);
+        m.bytes = slice_bytes;
+        m.d_ptr = gpu_alloc_upload(dev, raw.data(), slice_bytes);
+        return m;
+    }
+
+    // Load contiguous input-column slice [col0, col0 + n_cols) of a 2D matrix [n_in_full, n_out] (row-sharded TP).
+    // Requires col0 and n_cols to align on 256-column superblock boundaries so every GGUF qtype slices losslessly.
+    GpuMatrix load_mat_col_slice(const GgufReader& gm, const std::string& name, int dev,
+                                 int expected_in_full, int expected_out, int col0, int n_cols) {
+        if ((col0 % 256) != 0 || n_cols <= 0 || (n_cols % 256) != 0) {
+            throw std::runtime_error("TP column slice must align to 256-col superblocks for " + name);
+        }
+        size_t shard_idx = 0;
+        const GgufTensorInfo* ti = gm.find_tensor(name, &shard_idx);
+        if (!ti) throw std::runtime_error("Missing GGUF tensor: " + name);
+        if (ti->dims.size() < 2) throw std::runtime_error("Expected 2D matrix: " + name);
+        const int n_in_full = static_cast<int>(ti->dims[0]);
+        const int n_out = static_cast<int>(ti->dims[1]);
+        if ((expected_in_full && n_in_full != expected_in_full) || (expected_out && n_out != expected_out) ||
+            col0 < 0 || col0 + n_cols > n_in_full) {
+            throw std::runtime_error("Unexpected col-slice shape for " + name);
+        }
+        if (!is_supported_weight_qtype(ti->qtype)) {
+            throw std::runtime_error("Unsupported GGUF tensor type " + std::to_string(ti->qtype) + " for " + name);
+        }
+        const size_t full_rb = row_byte_size(static_cast<uint32_t>(ti->qtype), n_in_full);
+        const size_t col0_b  = (col0 > 0) ? row_byte_size(static_cast<uint32_t>(ti->qtype), col0) : 0;
+        const size_t slice_rb = row_byte_size(static_cast<uint32_t>(ti->qtype), n_cols);
+        std::vector<uint8_t> dst(static_cast<size_t>(n_out) * slice_rb);
+        const uint8_t* mmap_ptr = gm.shard(shard_idx).tensor_ptr(*ti);
+        std::vector<uint8_t> row_tmp;
+        if (!mmap_ptr) row_tmp.resize(full_rb);
+        for (int r = 0; r < n_out; ++r) {
+            const uint8_t* src_row = nullptr;
+            if (mmap_ptr) {
+                src_row = mmap_ptr + static_cast<size_t>(r) * full_rb;
+            } else {
+                gm.read_tensor_slice(shard_idx, *ti, static_cast<uint64_t>(r) * full_rb, row_tmp.data(), full_rb);
+                src_row = row_tmp.data();
+            }
+            std::memcpy(dst.data() + static_cast<size_t>(r) * slice_rb, src_row + col0_b, slice_rb);
+        }
+        GpuMatrix m;
+        m.qtype = ti->qtype;
+        m.n_in = n_cols;
+        m.n_out = n_out;
+        m.device = dev;
+        m.owns_mem = true;
+        if (m.qtype == 40) m.nvfp4_scale = probe_nvfp4_scale(gm, name);
+        m.bytes = dst.size();
+        m.d_ptr = gpu_alloc_upload(dev, dst.data(), dst.size());
+        return m;
+    }
+
+    // Stack Q8_0 K+V row-slices for TP=2 rank (or load split slices for non-Q8_0 KV projections).
+    void load_kv_row_slice_stacked_or_split(const GgufReader& gm, const std::string& k_name, const std::string& v_name,
+                                            int dev, int expected_in, int expected_out_full, int row0, int n_rows,
+                                            GpuMatrix& out_wk, GpuMatrix& out_wv, GpuMatrix& out_wkv) {
+        size_t k_sh = 0, v_sh = 0;
+        const GgufTensorInfo* k_ti = gm.find_tensor(k_name, &k_sh);
+        const GgufTensorInfo* v_ti = gm.find_tensor(v_name, &v_sh);
+        if (!k_ti || !v_ti) throw std::runtime_error("Missing KV tensor: " + k_name + " / " + v_name);
+        if (k_ti->qtype == 8 && v_ti->qtype == 8 &&
+            static_cast<int>(k_ti->dims[0]) == expected_in && static_cast<int>(v_ti->dims[0]) == expected_in &&
+            static_cast<int>(k_ti->dims[1]) == expected_out_full && static_cast<int>(v_ti->dims[1]) == expected_out_full) {
+            const size_t rb = row_byte_size(8u, expected_in);
+            const size_t half_b = static_cast<size_t>(n_rows) * rb;
+            std::vector<uint8_t> stacked(2u * half_b);
+            gm.read_tensor_slice(k_sh, *k_ti, static_cast<uint64_t>(row0) * rb, stacked.data(), half_b);
+            gm.read_tensor_slice(v_sh, *v_ti, static_cast<uint64_t>(row0) * rb, stacked.data() + half_b, half_b);
+            void* d_base = gpu_alloc_upload(dev, stacked.data(), stacked.size());
+            out_wkv = {d_base, 8, expected_in, 2 * n_rows, 2u * half_b, dev, true};
+            out_wk  = {d_base, 8, expected_in, n_rows, half_b, dev, false};
+            out_wv  = {static_cast<uint8_t*>(d_base) + half_b, 8, expected_in, n_rows, half_b, dev, false};
+            return;
+        }
+        out_wkv = GpuMatrix{};
+        out_wk = load_mat_row_slice(gm, k_name, dev, expected_in, expected_out_full, row0, n_rows);
+        out_wv = load_mat_row_slice(gm, v_name, dev, expected_in, expected_out_full, row0, n_rows);
     }
 
     // Stack Q8_0 K and V rows into a single contiguous GPU allocation with non-owning offset views.
     void load_kv_stacked_or_split(const GgufReader& gm, const std::string& k_name, const std::string& v_name,
                                   int dev, int expected_in, int expected_out,
-                                  GpuMatrix& out_wk, GpuMatrix& out_wv, GpuMatrix& out_wkv) {
+                                  GpuMatrix& out_wk, GpuMatrix& out_wv, GpuMatrix& out_wkv,
+                                  bool allow_volta_pack = true, size_t max_pack_elems = 0,
+                                  bool pack_q4k_on = true, bool tiles70_on = true) {
         size_t k_shard = 0, v_shard = 0;
         const GgufTensorInfo* k_ti = gm.find_tensor(k_name, &k_shard);
         const GgufTensorInfo* v_ti = gm.find_tensor(v_name, &v_shard);
@@ -382,22 +540,24 @@ public:
         }
 
         out_wkv = GpuMatrix{};
-        out_wk = load_mat(gm, k_name, dev, expected_in, expected_out);
-        out_wv = load_mat(gm, v_name, dev, expected_in, expected_out);
+        out_wk = load_mat(gm, k_name, dev, expected_in, expected_out, allow_volta_pack, max_pack_elems, pack_q4k_on, tiles70_on);
+        out_wv = load_mat(gm, v_name, dev, expected_in, expected_out, allow_volta_pack, max_pack_elems, pack_q4k_on, tiles70_on);
     }
 
     // Slice FFN gate/up/down along 256-channel intermediate boundaries before GPU upload.
     void load_ffn_sliced(const GgufReader& gm, int layer_idx, int dev,
-                         int n_embd, int n_ff, int cpu_groups, GlimmerLayerWeights& lw) {
+                         int n_embd, int n_ff, int cpu_groups, GlimmerLayerWeights& lw,
+                         bool allow_volta_pack = true, size_t max_pack_elems = 0,
+                         bool pack_q4k_on = true, bool tiles70_on = true) {
         const std::string p = "blk." + std::to_string(layer_idx) + ".";
         const std::string g_name = p + "ffn_gate.weight";
         const std::string u_name = p + "ffn_up.weight";
         const std::string d_name = p + "ffn_down.weight";
 
         if (cpu_groups <= 0) {
-            lw.wffn_gate = load_mat(gm, g_name, dev, n_embd, n_ff);
-            lw.wffn_up   = load_mat(gm, u_name, dev, n_embd, n_ff);
-            lw.wffn_down = load_mat(gm, d_name, dev, n_ff, n_embd);
+            lw.wffn_gate = load_mat(gm, g_name, dev, n_embd, n_ff, allow_volta_pack, max_pack_elems, pack_q4k_on, tiles70_on);
+            lw.wffn_up   = load_mat(gm, u_name, dev, n_embd, n_ff, allow_volta_pack, max_pack_elems, pack_q4k_on, tiles70_on);
+            lw.wffn_down = load_mat(gm, d_name, dev, n_ff, n_embd, allow_volta_pack, max_pack_elems, pack_q4k_on, tiles70_on);
             lw.host_ffn = HostFfnLayer{};
             return;
         }
@@ -718,7 +878,17 @@ public:
             cfg.vocab_size = tok_embd.vocab_size;
         }
 
-        if (num_gpus == 1) {
+        const int q_dim = cfg.n_head * cfg.head_dim;
+        const int kv_dim = cfg.n_kv * cfg.head_dim;
+        const bool can_tp2 = opts.tp_mode && num_gpus == 2 &&
+                             (cfg.n_head % 2 == 0) && (cfg.n_kv % 2 == 0) &&
+                             ((q_dim / 2) % 256 == 0) && ((cfg.n_ff / 2) % 256 == 0);
+        tp_mode = can_tp2;
+        if (opts.tp_mode && num_gpus == 2 && !can_tp2) {
+            std::fprintf(stderr, "[glimmer] TP=2 requested but model dims not 256-aligned; falling back to layer-split\n");
+        }
+
+        if (num_gpus == 1 || tp_mode) {
             split_layer = cfg.n_layers;
         } else if (split_override > 0 && split_override < cfg.n_layers) {
             split_layer = split_override;
@@ -735,44 +905,84 @@ public:
             std::fprintf(stderr, "[glimmer] auto asymmetric split_layer=%d/%d (bw0=%.0f bw1=%.0f)\n",
                          split_layer, cfg.n_layers, bw0, bw1);
         }
-        const int tail_dev = (num_gpus == 1) ? 0 : 1;
+        const int tail_dev = (num_gpus == 1 || tp_mode) ? 0 : 1;
 
         layers.resize(static_cast<size_t>(cfg.n_layers));
-        const int q_dim = cfg.n_head * cfg.head_dim;
-        const int kv_dim = cfg.n_kv * cfg.head_dim;
-        for (int l = 0; l < cfg.n_layers; ++l) {
-            const int dev = (l < split_layer) ? 0 : 1;
-            auto& lw = layers[l];
-            lw.device = dev;
-            const std::string p = "blk." + std::to_string(l) + ".";
-            lw.attn_norm      = load_vec(gm, p + "attn_norm.weight", dev);
-            lw.post_attn_norm = load_vec(gm, p + "post_attention_norm.weight", dev);
-            lw.ffn_norm       = load_vec(gm, p + "ffn_norm.weight", dev);
-            lw.post_ffw_norm  = load_vec(gm, p + "post_ffw_norm.weight", dev);
-            lw.q_norm         = load_vec(gm, p + "attn_q_norm.weight", dev);
-            lw.k_norm         = load_vec(gm, p + "attn_k_norm.weight", dev);
-            lw.wq             = load_mat(gm, p + "attn_q.weight", dev, cfg.n_embd, q_dim);
-            load_kv_stacked_or_split(gm, p + "attn_k.weight", p + "attn_v.weight",
-                                     dev, cfg.n_embd, kv_dim, lw.wk, lw.wv, lw.wkv);
-            lw.wgate          = load_mat(gm, p + "attn_gate.weight", dev, cfg.n_embd, q_dim);
-            lw.wo             = load_mat(gm, p + "attn_output.weight", dev, q_dim, cfg.n_embd);
-            const int cpu_grp = (l < 52) ? opts.cpu_ffn_groups[l] : 0;
-            load_ffn_sliced(gm, l, dev, cfg.n_embd, cfg.n_ff, cpu_grp, lw);
+        tp_peer_layers.clear();
+        const size_t max_pack_elems = static_cast<size_t>(cfg.n_ff) * static_cast<size_t>(cfg.n_embd);
+        if (tp_mode) {
+            tp_peer_layers.resize(static_cast<size_t>(cfg.n_layers));
+            const int q_half = q_dim / 2;
+            const int kv_half = kv_dim / 2;
+            const int ff_half = cfg.n_ff / 2;
+            for (int l = 0; l < cfg.n_layers; ++l) {
+                const std::string p = "blk." + std::to_string(l) + ".";
+                for (int r = 0; r < 2; ++r) {
+                    auto& lw = (r == 0) ? layers[l] : tp_peer_layers[l];
+                    lw.device = r;
+                    lw.attn_norm      = load_vec(gm, p + "attn_norm.weight", r);
+                    lw.post_attn_norm = load_vec(gm, p + "post_attention_norm.weight", r);
+                    lw.ffn_norm       = load_vec(gm, p + "ffn_norm.weight", r);
+                    lw.post_ffw_norm  = load_vec(gm, p + "post_ffw_norm.weight", r);
+                    lw.q_norm         = load_vec(gm, p + "attn_q_norm.weight", r);
+                    lw.k_norm         = load_vec(gm, p + "attn_k_norm.weight", r);
+                    lw.wq             = load_mat_row_slice(gm, p + "attn_q.weight", r, cfg.n_embd, q_dim, r * q_half, q_half);
+                    load_kv_row_slice_stacked_or_split(gm, p + "attn_k.weight", p + "attn_v.weight",
+                                                       r, cfg.n_embd, kv_dim, r * kv_half, kv_half,
+                                                       lw.wk, lw.wv, lw.wkv);
+                    lw.wgate          = load_mat_row_slice(gm, p + "attn_gate.weight", r, cfg.n_embd, q_dim, r * q_half, q_half);
+                    lw.wo             = load_mat_col_slice(gm, p + "attn_output.weight", r, q_dim, cfg.n_embd, r * q_half, q_half);
+                    lw.wffn_gate      = load_mat_row_slice(gm, p + "ffn_gate.weight", r, cfg.n_embd, cfg.n_ff, r * ff_half, ff_half);
+                    lw.wffn_up        = load_mat_row_slice(gm, p + "ffn_up.weight", r, cfg.n_embd, cfg.n_ff, r * ff_half, ff_half);
+                    lw.wffn_down      = load_mat_col_slice(gm, p + "ffn_down.weight", r, cfg.n_ff, cfg.n_embd, r * ff_half, ff_half);
+                    lw.host_ffn       = HostFfnLayer{};
+                }
+            }
+            std::fprintf(stderr, "[glimmer] loaded TP=2 sharded weights across 2 GPUs (q=%d kv=%d ff=%d per rank)\n",
+                         q_half, kv_half, ff_half);
+        } else {
+            for (int l = 0; l < cfg.n_layers; ++l) {
+                const int dev = (l < split_layer) ? 0 : 1;
+                auto& lw = layers[l];
+                lw.device = dev;
+                const std::string p = "blk." + std::to_string(l) + ".";
+                lw.attn_norm      = load_vec(gm, p + "attn_norm.weight", dev);
+                lw.post_attn_norm = load_vec(gm, p + "post_attention_norm.weight", dev);
+                lw.ffn_norm       = load_vec(gm, p + "ffn_norm.weight", dev);
+                lw.post_ffw_norm  = load_vec(gm, p + "post_ffw_norm.weight", dev);
+                lw.q_norm         = load_vec(gm, p + "attn_q_norm.weight", dev);
+                lw.k_norm         = load_vec(gm, p + "attn_k_norm.weight", dev);
+                lw.wq             = load_mat(gm, p + "attn_q.weight", dev, cfg.n_embd, q_dim, true, max_pack_elems,
+                                             opts.pack_q4k_sm70, opts.tiles70_sm70);
+                load_kv_stacked_or_split(gm, p + "attn_k.weight", p + "attn_v.weight",
+                                         dev, cfg.n_embd, kv_dim, lw.wk, lw.wv, lw.wkv,
+                                         true, max_pack_elems, opts.pack_q4k_sm70, opts.tiles70_sm70);
+                lw.wgate          = load_mat(gm, p + "attn_gate.weight", dev, cfg.n_embd, q_dim, true, max_pack_elems,
+                                             opts.pack_q4k_sm70, opts.tiles70_sm70);
+                lw.wo             = load_mat(gm, p + "attn_output.weight", dev, q_dim, cfg.n_embd, true, max_pack_elems,
+                                             opts.pack_q4k_sm70, opts.tiles70_sm70);
+                const int cpu_grp = (l < 52) ? opts.cpu_ffn_groups[l] : 0;
+                load_ffn_sliced(gm, l, dev, cfg.n_embd, cfg.n_ff, cpu_grp, lw,
+                                true, max_pack_elems, opts.pack_q4k_sm70, opts.tiles70_sm70);
+            }
         }
 
         output_norm = load_vec(gm, "output_norm.weight", tail_dev);
         const char* out_name = gm.find_tensor("output.weight") ? "output.weight" : "token_embd.weight";
-        output_weight = load_mat(gm, out_name, tail_dev, cfg.n_embd, cfg.vocab_size);
+        output_weight = load_mat(gm, out_name, tail_dev, cfg.n_embd, cfg.vocab_size, true, max_pack_elems,
+                                 opts.pack_q4k_sm70, opts.tiles70_sm70);
 
         if (!draft_gguf.empty()) {
             const int chosen_draft_dev = pick_draft_device(draft_gguf, gm, tail_dev, opts.host_selector);
             if (chosen_draft_dev != tail_dev) {
-                output_weight_draft = load_mat(gm, out_name, chosen_draft_dev, cfg.n_embd, cfg.vocab_size);
+                output_weight_draft = load_mat(gm, out_name, chosen_draft_dev, cfg.n_embd, cfg.vocab_size,
+                                               true, max_pack_elems, opts.pack_q4k_sm70, opts.tiles70_sm70);
             } else {
                 output_weight_draft = output_weight;
                 output_weight_draft.owns_mem = false;
             }
-            load_draft(draft_gguf, chosen_draft_dev, opts.host_selector);
+            load_draft(draft_gguf, chosen_draft_dev, opts.host_selector, max_pack_elems,
+                       opts.pack_q4k_sm70, opts.tiles70_sm70);
         }
     }
 
@@ -810,7 +1020,8 @@ public:
         return (free0 >= draft_bytes + lm_bytes + kWsBytes + kSafety) ? 0 : tail_dev;
     }
 
-    void load_draft(const std::string& path, int dev, bool host_selector = false) {
+    void load_draft(const std::string& path, int dev, bool host_selector = false,
+                    size_t max_pack_elems = 0, bool pack_q4k_on = true, bool tiles70_on = true) {
         auto dm = GgufReader::open(path);
         const std::string arch = dm.get_str("general.architecture");
         if (arch != "dflash") {
@@ -844,10 +1055,13 @@ public:
         draft_device = dev;
         selector_on_host = host_selector;
         const int n_taps = static_cast<int>(df_cfg.target_layers.size());
-        df_fc          = load_mat(dm, "fc.weight", dev, n_taps * df_cfg.n_embd, df_cfg.n_embd);
+        // Exclude df_fc from Volta packing: shape [5*H, H] can exceed scratch and tap paths expect raw layout.
+        df_fc          = load_mat(dm, "fc.weight", dev, n_taps * df_cfg.n_embd, df_cfg.n_embd,
+                                  /*allow_volta_pack=*/false, max_pack_elems, pack_q4k_on, tiles70_on);
         df_hidden_norm = load_vec(dm, "enc.output_norm.weight", dev);
         df_output_norm = load_vec(dm, "output_norm.weight", dev);
-        df_sel_hidden  = load_mat(dm, "selector_hidden.weight", dev, df_cfg.n_embd, df_cfg.selector_rank);
+        df_sel_hidden  = load_mat(dm, "selector_hidden.weight", dev, df_cfg.n_embd, df_cfg.selector_rank,
+                                  true, max_pack_elems, pack_q4k_on, tiles70_on);
         df_sel_pred    = load_selector_bf16(dm, "selector_predecessor.weight", dev,
                                             df_cfg.selector_rank, cfg.vocab_size,
                                             host_selector, &h_sel_pred, &h_sel_pred_bytes);
@@ -865,17 +1079,26 @@ public:
             dl.ffn_norm       = load_vec(dm, p + "ffn_norm.weight", dev);
             dl.q_norm         = load_vec(dm, p + "attn_q_norm.weight", dev);
             dl.k_norm         = load_vec(dm, p + "attn_k_norm.weight", dev);
-            dl.wq             = load_mat(dm, p + "attn_q.weight", dev, df_cfg.n_embd, dq_dim);
-            dl.wk             = load_mat(dm, p + "attn_k.weight", dev, df_cfg.n_embd, dkv_dim);
-            dl.wv             = load_mat(dm, p + "attn_v.weight", dev, df_cfg.n_embd, dkv_dim);
-            dl.wo             = load_mat(dm, p + "attn_output.weight", dev, dq_dim, df_cfg.n_embd);
-            dl.wffn_gate      = load_mat(dm, p + "ffn_gate.weight", dev, df_cfg.n_embd, df_cfg.n_ff);
-            dl.wffn_up        = load_mat(dm, p + "ffn_up.weight", dev, df_cfg.n_embd, df_cfg.n_ff);
-            dl.wffn_down      = load_mat(dm, p + "ffn_down.weight", dev, df_cfg.n_ff, df_cfg.n_embd);
+            dl.wq             = load_mat(dm, p + "attn_q.weight", dev, df_cfg.n_embd, dq_dim,
+                                         true, max_pack_elems, pack_q4k_on, tiles70_on);
+            dl.wk             = load_mat(dm, p + "attn_k.weight", dev, df_cfg.n_embd, dkv_dim,
+                                         true, max_pack_elems, pack_q4k_on, tiles70_on);
+            dl.wv             = load_mat(dm, p + "attn_v.weight", dev, df_cfg.n_embd, dkv_dim,
+                                         true, max_pack_elems, pack_q4k_on, tiles70_on);
+            dl.wo             = load_mat(dm, p + "attn_output.weight", dev, dq_dim, df_cfg.n_embd,
+                                         true, max_pack_elems, pack_q4k_on, tiles70_on);
+            dl.wffn_gate      = load_mat(dm, p + "ffn_gate.weight", dev, df_cfg.n_embd, df_cfg.n_ff,
+                                         true, max_pack_elems, pack_q4k_on, tiles70_on);
+            dl.wffn_up        = load_mat(dm, p + "ffn_up.weight", dev, df_cfg.n_embd, df_cfg.n_ff,
+                                         true, max_pack_elems, pack_q4k_on, tiles70_on);
+            dl.wffn_down      = load_mat(dm, p + "ffn_down.weight", dev, df_cfg.n_ff, df_cfg.n_embd,
+                                         true, max_pack_elems, pack_q4k_on, tiles70_on);
             dl.attn_conv_base = load_vec(dm, p + "attn_conv_base", dev);
-            dl.attn_conv_proj = load_mat(dm, p + "attn_conv_proj.weight", dev, df_cfg.n_embd, 1664);
+            dl.attn_conv_proj = load_mat(dm, p + "attn_conv_proj.weight", dev, df_cfg.n_embd, 1664,
+                                         true, max_pack_elems, pack_q4k_on, tiles70_on);
             dl.ffn_conv_base  = load_vec(dm, p + "ffn_conv_base", dev);
-            dl.ffn_conv_proj  = load_mat(dm, p + "ffn_conv_proj.weight", dev, df_cfg.n_embd, 1664);
+            dl.ffn_conv_proj  = load_mat(dm, p + "ffn_conv_proj.weight", dev, df_cfg.n_embd, 1664,
+                                         true, max_pack_elems, pack_q4k_on, tiles70_on);
         }
     }
 

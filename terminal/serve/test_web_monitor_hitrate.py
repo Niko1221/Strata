@@ -25,7 +25,8 @@ class WebTable(unittest.TestCase):
     def table(self, requests):
         app = (WEB / "app.js").read_text(encoding="utf-8")
         script = ("const els = {}; const $ = (id) => (els[id] ||= {id, innerHTML: '', hidden: false});\n"
-                  "const esc = (s) => String(s); const fmt = (n, d = 0) => (n == null ? '–' : Number(n).toFixed(d)); let reqShowAll = false;\n"
+                  "const esc = (s) => String(s); const fmt = (n, d = 0) => (n == null ? '–' : Number(n).toFixed(d));\n"
+                  "const requestTime = new Intl.DateTimeFormat(undefined, {hour:'2-digit', minute:'2-digit', second:'2-digit'}); let reqShowAll = false;\n"
                   f"function run(requests) {{\n{requests_block(app)}\n}}\nrun({json.dumps(requests)});\n"
                   "console.log(JSON.stringify({hidden: $('req-hit').hidden, body: $('req-body').innerHTML}));")
         done = subprocess.run([NODE, "-e", script], capture_output=True, text=True, encoding="utf-8", timeout=60, check=True)
@@ -58,11 +59,10 @@ class WebTable(unittest.TestCase):
 
 class AppTable(unittest.TestCase):
     def test_the_app_monitor_shows_the_column_only_with_a_reading(self):
-        src = (ROOT.parent / "app" / "host" / "src" / "screens" / "Monitor.tsx").read_text(encoding="utf-8")
-        self.assertIn("const anyHit = requests.some(r => hasReading(r.hitRate));", src)
-        self.assertRegex(src, r'\{tr\(anyHit \? <th className="num"[^>]*>\{tr\("VRAM hit rate"\)\}</th> : null\)\}')
-        self.assertRegex(src, r"\{tr\(anyHit \? <td className=\"num\">\{tr\(hasReading\(r\.hitRate\)")
-        self.assertIn("colSpan={(multipleModels ? 9 : 8) - (anyHit ? 0 : 1)}", src)
+        src = (ROOT.parent / "app" / "host" / "src" / "components" / "MonitorDetails.tsx").read_text(encoding="utf-8")
+        self.assertRegex(src, r"const hit = rows\.some\(\(r\) => hasReading\(r\.hitRate\)")
+        self.assertIn("...(hit ? ['VRAM hit rate'] : []),", src)                                  # the head of the column
+        self.assertRegex(src, r"\.\.\.\(hit\s*\? \[\s*<>\s*\{hasReading\(r\.hitRate\) \? number\(r\.hitRate \* 100, 1\) \+ '%' : '—'\}")   # and its cells
 
 
 if __name__ == "__main__":

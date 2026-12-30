@@ -33,6 +33,11 @@ void iq_dequant_f32(int ggml_type, const void* src, int64_t n, float* dst, void*
 /// host memory) dequantized to fp32, `n_embd` per row (a multiple of 256).
 void iq_embed_rows(int ggml_type, const void* table, size_t row_bytes, const int32_t* tokens, int64_t n_tok,
                    int64_t n_embd, float* out, void* stream);
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(__HIPCC__)
+/// Prewarm the iq_kernels HIP code object outside stream capture so the first captured iq_embed_rows launch
+/// does not trigger lazy module loading inside hipStreamBeginCapture (#11418).
+void iq_embed_prewarm_hip();
+#endif
 /// One expert's gate and up matrices (n_ff rows of n_embd each) into the interleaved fp16 layout the prompt path
 /// uses: row 2r = gate row r, row 2r+1 = up row r.  `tail` (device, NVFP4 only): the blob's {s_gate, s_up,
 /// s_down, 0}; gate rows are scaled by s_gate and up rows by s_up (s_down goes on the down matrix: folded into up,
@@ -105,9 +110,9 @@ bool native_expert_grouped_atomic_r97(const NativeExpertLayout& L, const unsigne
 /// 64 weight rows x 32..64 entries per block, each weight sub-block decoded once per tile into int8 in shared memory, `dp4a`
 /// products, SwiGLU and the q8_1 quantization of H in the gate/up epilogue (gate/up never go to memory).  For cards with no
 /// matrix cores the fused prompt kernels can use.  `scratch` as for native_expert_grouped (native_expert_scratch_bytes).
-/// Covered: gate/up IQ2_XXS / IQ2_XS / IQ3_XXS / IQ3_S / IQ2_S with a down of IQ4_NL / Q2_0 (`native_expert_i8_supported`);
-/// no NVFP4 tail, no APR Hadamard, no 4-bit slots.  STRATA_EXPERT_I8=1 makes `native_expert_grouped` itself take it for a call of
-/// 256 entries or more (the prompt chunk of a Qwen3.6 engine without MMQ); STRATA_I8_TM = 2 | 3 | 4 forces the tile.
+/// Both formats must have a tile decoder. No NVFP4 tail, APR Hadamard or 4-bit slots.
+/// STRATA_EXPERT_I8_KQUANTS=1 adds Q3_K and =2 adds both Q3_K and Q2_K in either role in q4_lite at 2048 x 512 (tiles 2-4 only).
+/// Q4_K down still requires its own permission. The prompt switch and group floor are checked separately.
 bool native_expert_i8_supported(const NativeExpertLayout& L) noexcept;
 /// OWN-I8, the prompt path's question (once per layer, src/prefill/prefill.cpp): do the expert groups of this layer take `native_expert_i8`
 /// on this device, for groups of about `group_entries` entries (rows of one launch)?  STRATA_EXPERT_I8=1 asks for it on any card, =0 never; unset:
@@ -208,5 +213,10 @@ bool gemm_iq_f16_grouped(int ty, const void* W, size_t expert_bytes, int n_out, 
                          const int32_t* bounds, int n_experts, int max_rows, float* Y, int ldy, void* stream);
 void iq_set_old_kernels(bool old);
 bool iq_old_kernels();
+
+/// A24.1 (#8706): decode null-expert guard diagnostics. Returns and resets the number of null
+/// `grp_ptr[g] == 0` entries safely intercepted (zeroed instead of faulting with GPU IMA) on the
+/// current device since the last call.
+uint32_t native_expert_null_hits_take() noexcept;
 
 }  // namespace strata::kernels

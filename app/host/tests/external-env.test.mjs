@@ -62,6 +62,13 @@ test('the person\'s proxy settings reach the agent and its shell, so outside req
   assert.deepEqual(Object.fromEntries(Object.keys(proxy).map(k => [k, env[k]])), proxy);
 });
 
+test('the folders of the person\'s own tools reach the agent, so gradlew, cargo and go work as in the person\'s own shell', () => {
+  const at = process.platform === 'win32' ? 'C:\\tools\\x' : '/opt/x', tools = Object.fromEntries(['JAVA_HOME', 'CARGO_HOME', 'GOPATH', 'DOTNET_ROOT', 'VIRTUAL_ENV', 'CONDA_PREFIX', 'CUDA_PATH_V12_8'].map(n => [n, at]));
+  const env = agentEnvironment({ PATH: at, HOME: at, ...tools, npm_config_local_prefix: at, DSH_HOME: at, VAULT_TOKEN_HOME: at, PIN_ROOT: '4711' }, {});
+  assert.deepEqual(Object.fromEntries(Object.keys(tools).map(n => [n, env[n]])), tools);
+  for (const n of ['npm_config_local_prefix', 'DSH_HOME', 'VAULT_TOKEN_HOME', 'PIN_ROOT']) assert.equal(env[n], undefined, n);
+});
+
 test('a proxy address that carries a user name or password stays out of the agent environment (#6358)', () => {
   const env = agentEnvironment({ PATH: '/usr/bin', HOME: '/h', HTTP_PROXY: 'http://alice:s3cret@proxy.example:3128', HTTPS_PROXY: 'http://token@proxy.example:3128', NO_PROXY: 'localhost' }, {});
   assert.equal(env.HTTP_PROXY, undefined);
@@ -70,6 +77,27 @@ test('a proxy address that carries a user name or password stays out of the agen
   assert.ok(!JSON.stringify(env).includes('s3cret'));
   assert.equal(proxyHasCredentials('http://127.0.0.1:10808'), false);
   assert.equal(proxyHasCredentials('socks5://u:p@10.0.0.1:1080'), true);
+});
+
+test('forwarding proxy env vars auto-enables NODE_USE_ENV_PROXY=1 case-insensitively without leaking on stripped credentials (#6358)', () => {
+  const upper = agentEnvironment({ PATH: '/usr/bin', HTTP_PROXY: 'http://127.0.0.1:10808' }, {});
+  assert.equal(upper.NODE_USE_ENV_PROXY, '1');
+
+  const lower = agentEnvironment({ PATH: '/usr/bin', http_proxy: 'http://127.0.0.1:10808' }, {});
+  assert.equal(lower.NODE_USE_ENV_PROXY, '1');
+
+  const lowerHttps = agentEnvironment({ PATH: '/usr/bin', https_proxy: 'http://127.0.0.1:10808' }, {});
+  assert.equal(lowerHttps.NODE_USE_ENV_PROXY, '1');
+
+  const creds = agentEnvironment({ PATH: '/usr/bin', HTTP_PROXY: 'http://alice:s3cret@proxy.example:3128', http_proxy: 'http://bob:pw@proxy.example:3128' }, {});
+  assert.equal(creds.NODE_USE_ENV_PROXY, undefined);
+
+  const optOutUpper = agentEnvironment({ PATH: '/usr/bin', HTTP_PROXY: 'http://127.0.0.1:10808', NODE_USE_ENV_PROXY: '0' }, {});
+  assert.equal(optOutUpper.NODE_USE_ENV_PROXY, '0');
+
+  const optOutLower = agentEnvironment({ PATH: '/usr/bin', http_proxy: 'http://127.0.0.1:10808', node_use_env_proxy: '0' }, {});
+  assert.equal(optOutLower.node_use_env_proxy, '0');
+  assert.equal(optOutLower.NODE_USE_ENV_PROXY, undefined);
 });
 
 const failure = (code, stderr = '') => Object.assign(new Error(`exit ${code}`), { code, stderr });

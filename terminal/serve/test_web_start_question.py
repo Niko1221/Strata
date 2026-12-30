@@ -30,7 +30,7 @@ HARNESS = r"""
 const calls = [];                       // every request the page makes to its backend, in order
 const sends = [];                       // every time the page's send() runs
 const focus = [];
-const input = {value: "", style: {}, scrollHeight: 40, focus() { focus.push("input"); }};
+const input = {value: "", style: {}, scrollHeight: 40, focus() { focus.push("input"); }, addEventListener() {}};
 const page = {url: new URL(%(url)s), hash: ""};
 const location = {
   get search() { return page.url.search; },
@@ -39,7 +39,11 @@ const location = {
 };
 const history = {replaceState(_s, _t, url) { page.url = new URL(url, page.url); }};
 const innerHeight = 800;
-const $ = (id) => (id === "input" ? input : {focus() {}, set value(v) {}, get value() { return ""; }});
+const window = {visualViewport: null, addEventListener() {}};
+const document = {addEventListener() {}};
+const matchMedia = () => ({matches: false});
+function syncSend() {}
+const $ = (id) => (id === "input" ? input : {focus() {}, addEventListener() {}, set value(v) {}, get value() { return ""; }});
 // a credentialed backend: the saved API key and the MCP tools are what a send would use
 async function fetch(path, opts) { calls.push({path: String(path), method: (opts && opts.method) || "GET", auth: !!(opts && opts.headers && opts.headers.Authorization)}); return {ok: true, json: async () => ({})}; }
 const StrataI18n = {lang: "en", setLanguage: async () => {}};
@@ -49,6 +53,17 @@ const urlLang = null;
 const tab = "chat";
 function renderEmptyChat() {}
 function initChats() {}
+let draftReady = false, pending = null, attachments = [], imageMode = false;
+async function startDrafts() {}
+function resumePurges() {}
+function reviewDrafts() {}
+async function restoreDraft() {
+  const draft = %(draft)s;
+  input.value = draft.text || "";
+  attachments = draft.files || [];
+  pending = draft.pending || null;
+  imageMode = !!draft.image;
+}
 async function setChatList() {}
 function setBusy() {}
 function renderChat() {}
@@ -81,12 +96,10 @@ class StartQuestion(unittest.TestCase):
     def setUpClass(cls):
         cls.src = APP.read_text(encoding="utf-8")
         cls.start = between(cls.src, "async function start() {", "\nstart();")
-        m = re.search(r"function autosize\(\)[^\n]*", cls.src)
-        assert m, "autosize() is gone"
-        cls.autosize = m.group(0)
+        cls.autosize = between(cls.src, "function autosize() {", "\n}\n") + "\n}\n"
 
-    def run_page(self, url):
-        js = HARNESS % {"url": json.dumps(url), "start": self.start, "autosize": self.autosize}
+    def run_page(self, url, draft=None):
+        js = HARNESS % {"url": json.dumps(url), "draft": json.dumps(draft or {}), "start": self.start, "autosize": self.autosize}
         out = subprocess.run(["node", "-e", js], capture_output=True, text=True, timeout=60)
         self.assertEqual(out.returncode, 0, out.stderr)
         return json.loads(out.stdout)
@@ -111,6 +124,16 @@ class StartQuestion(unittest.TestCase):
         r = self.run_page("http://127.0.0.1:8080/")["first"]
         self.assertEqual(r["input"], "")
         self.assertEqual(r["sends"], 0)
+
+    def test_url_question_never_joins_restored_work(self):
+        for draft in ({"text": "in progress"}, {"files": ["note.txt"]}, {"pending": "queued"}, {"image": True}):
+            with self.subTest(draft=draft):
+                result = self.run_page("http://127.0.0.1:8080/?q=external", draft)
+                self.assertEqual(result["first"]["url"], "/")
+                for step in result.values():
+                    self.assertEqual(step["input"], draft.get("text", ""))
+                    self.assertEqual(step["sends"], 0)
+                    self.assertFalse([c for c in step["calls"] if c["method"] != "GET"])
 
     def test_long_and_odd_questions_are_filled_as_text(self):
         for q in ["%3Cscript%3Ealert(1)%3C%2Fscript%3E", "a" * 5000, "%E4%B8%AD%E6%96%87%20x"]:

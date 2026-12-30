@@ -1,7 +1,10 @@
 #include "strata/core/conversation_memory.hpp"
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <optional>
 #include <sstream>
@@ -164,6 +167,48 @@ void evict_for_ram_cases() {
 }
 
 int main() {
+    {
+        // #10939 (Q4-73): partial trim by measured shortfall + single sample retry on SSD spill restore
+        struct Pool {
+            size_t idle;
+            std::vector<size_t> requests;
+            size_t idle_bytes() const { return idle; }
+            size_t shrink(size_t n) {
+                check(n > 0 && n <= idle, "restore stays within idle bytes");
+                requests.push_back(n);
+                idle -= n;
+                return n;
+            }
+        };
+        auto trial = [](std::vector<std::optional<uint64_t>> readings, size_t idle, bool expected,
+                        std::vector<size_t> requests, const char* label, uint64_t need = 100) {
+            Pool p{idle, {}};
+            size_t i = 0;
+            const bool ok = conversation_spill_admit(p, need, 50, [&] {
+                check(i < readings.size(), "bounded spill samples");
+                return readings[i++];
+            });
+            check(ok == expected && i == readings.size() && p.requests == requests, label);
+        };
+        trial({151}, 128, true, {}, "restore with spare memory");
+        trial({150}, 128, true, {}, "exact floor");
+        trial({149, 150}, 128, true, {1}, "one byte short");
+        trial({40, 130, 160}, 128, true, {110, 18}, "limited by remaining idle bytes");
+        trial({40, 130, 160}, 256, true, {110, 20}, "remeasure remaining deficit");
+        trial({149, 149}, 128, false, {1}, "no gain");
+        trial({140, 120}, 128, false, {10}, "external pressure");
+        trial({149}, 0, false, {}, "empty pool");
+        trial({std::nullopt, 150}, 128, true, {}, "retry before touching the pool");
+        trial({std::nullopt, 140, 150}, 128, true, {10}, "use the retry to size the shrink");
+        trial({149, std::nullopt, 150}, 128, true, {1}, "retry after shrink");
+        trial({std::nullopt, 140, std::nullopt, 150}, 128, true, {10}, "one retry per reading");
+        trial({std::nullopt, std::nullopt}, 128, false, {}, "unknown memory");
+        trial({149, std::nullopt, std::nullopt}, 128, false, {1}, "lost reading after shrink");
+        trial({149, std::nullopt, 149}, 128, false, {1}, "retry still shows no gain");
+        trial({0, 1, 2, 3}, 512, false, {150, 149, 148}, "bounded retries");
+        trial({0, 32}, 32, false, {32}, "pool exhausted");
+        trial({UINT64_MAX}, 128, false, {}, "required bytes overflow", UINT64_MAX);
+    }
     evict_for_ram_cases();
     for (const char* text : {"", "MemFree: 100 kB\n", "MemAvailable: -1 kB\n",
                             "MemAvailable: +1 kB\n", "MemAvailable: 1 MB\n",
@@ -224,6 +269,40 @@ int main() {
     check(GlobalMemoryStatusEx(&physical) != 0, "Windows physical-memory API is available");
     check(available.has_value() && *available <= physical.ullTotalPhys,
           "Windows provider returns a known, physically bounded sample");
+#endif
+#if defined(__linux__)
+    {
+        namespace fs = std::filesystem;
+        const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+        const fs::path tmp = fs::temp_directory_path() / ("strata-conv-mem-cg-" + std::to_string(stamp));
+        const fs::path sys_cg = tmp / "sys_cg";
+        const fs::path colab_cg = tmp / "colab_cg";
+        fs::create_directories(sys_cg);
+        fs::create_directories(colab_cg);
+        std::ofstream(tmp / "meminfo") << "MemTotal: 134217728 kB\nMemAvailable: 104857600 kB\n";
+        std::ofstream(tmp / "cgroup") << "0::/../../jupyter-children\n";
+        std::ofstream(colab_cg / "memory.max") << std::to_string(GiB(48)) << "\n";
+        std::ofstream(colab_cg / "memory.current") << std::to_string(GiB(16)) << "\n";
+        std::ofstream(colab_cg / "memory.stat")
+            << "inactive_file " << std::to_string(GiB(4)) << "\nfile_dirty 0\nfile_writeback 0\n";
+        MemoryProbePaths paths;
+        paths.meminfo = (tmp / "meminfo").string();
+        paths.self_cgroup = (tmp / "cgroup").string();
+        paths.cgroup_root = sys_cg.string();
+        paths.zfs_arcstats = (tmp / "no_arcstats").string();
+        paths.self_status = (tmp / "no_status").string();
+        check(!sample_host_memory(paths, 0).has_value() ||
+                  sample_host_memory(paths, 0)->source == MemorySource::meminfo,
+              "Colab escaping cgroup without mountinfo falls back to meminfo");
+        std::ofstream(tmp / "mountinfo")
+            << "1069 1068 0:27 / " << sys_cg.generic_string() << " ro - cgroup2 cgroup rw\n"
+            << "1080 1074 0:27 /../../jupyter-children " << colab_cg.generic_string() << " ro - cgroup2 cgroup2 rw\n";
+        const auto reading = sample_host_memory(paths, 0);
+        check(reading.has_value() && reading->source == MemorySource::cgroup && reading->limit == GiB(48),
+              "Colab escaping cgroup resolves limit via cgroup2 mountinfo");
+        std::error_code ignored;
+        fs::remove_all(tmp, ignored);
+    }
 #endif
     std::printf("conversation_memory_test: %d checks passed\n", checks);
 }

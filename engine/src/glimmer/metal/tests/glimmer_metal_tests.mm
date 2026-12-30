@@ -53,6 +53,15 @@ struct DeqF16Args {
     uint32_t pad;
 };
 
+struct AttnArgs {
+    int32_t pos0;
+    uint32_t T, n_head, n_kv, head_dim;
+    int32_t sw_win, kv_cap;
+    uint32_t causal;
+    float scale;
+    uint32_t kv_is_q8, n_splits, pad;
+};
+
 inline size_t tg_iq_bytes(int qt) noexcept {
     switch (qt) {
     case 16: return 2176u;
@@ -316,17 +325,50 @@ bool test_all_25_quants(MetalCtx& ctx) {
             return eval_err(T);
         };
 
-        const float e_t1  = check_gemv(false, 1);
-        const float e_nr1 = check_gemv(true, 1);
-        const float e_t8  = check_mmsg(8, 8, false);
-        const float e_t16 = check_mmsg(16, 16, false);
-        const float e_t32 = check_mmsg(32, 32, false);
-        const float e_n16 = check_mmsg(16, 16, true);
-        const float e_mps = check_mps(32);
+        auto check_sb256 = [&](int T, int bn) -> float {
+            std::memset(d_y.cpu_ptr, 0, T * kNOut * sizeof(float));
+            MatArgs a{kNIn, kNOut, static_cast<uint32_t>(T), static_cast<uint32_t>(rb), kNIn, kNOut, 1.0f, 0};
+            const int T_pad = (T + 31) & ~31;
+            F32ToF16Args fa{kNIn, static_cast<uint32_t>(T), static_cast<uint32_t>(T_pad), kNIn};
+            ctx.begin_cmd();
+            id<MTLComputeCommandEncoder> enc = ctx.encoder();
+            [enc setComputePipelineState:MetalCtx::as_pso(ctx.get_pso("k_f32_to_f16"))];
+            [enc setBuffer:MetalCtx::as_buf(d_x) offset:0 atIndex:0];
+            [enc setBuffer:MetalCtx::as_buf(d_x16) offset:0 atIndex:1];
+            [enc setBytes:&fa length:sizeof(fa) atIndex:2];
+            [enc dispatchThreads:MTLSizeMake(static_cast<NSUInteger>(T_pad) * (kNIn >> 2), 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            constexpr int bm = 16;
+            [enc setComputePipelineState:MetalCtx::as_pso(ctx.get_pso_fc2("k_mm_16xN_sb256", qt, bn))];
+            [enc setBuffer:MetalCtx::as_buf(d_w) offset:0 atIndex:0];
+            [enc setBuffer:MetalCtx::as_buf(d_x16) offset:0 atIndex:1];
+            [enc setBuffer:MetalCtx::as_buf(d_y) offset:0 atIndex:2];
+            [enc setBytes:&a length:sizeof(a) atIndex:3];
+            [enc setBuffer:MetalCtx::as_buf(ctx.iq_tables_buf()) offset:0 atIndex:4];
+            [enc setThreadgroupMemoryLength:static_cast<NSUInteger>(bm + bn) * 40u * 2u atIndex:0];
+            [enc dispatchThreadgroups:MTLSizeMake((kNOut + bm - 1) / bm, (T + bn - 1) / bn, 1)
+                threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            ctx.commit_and_wait();
+            return eval_err(T);
+        };
+
+        const float e_t1   = check_gemv(false, 1);
+        const float e_nr1  = check_gemv(true, 1);
+        const float e_t8   = check_mmsg(8, 8, false);
+        const float e_t16  = check_mmsg(16, 16, false);
+        const float e_t32  = check_mmsg(32, 32, false);
+        const float e_s8   = check_sb256(8, 8);
+        const float e_s16  = check_sb256(16, 16);
+        const float e_s32  = check_sb256(32, 32);
+        const float e_n16  = check_mmsg(16, 16, true);
+        const float e_mps  = check_mps(32);
         const bool ok = (max_deq_err <= 1e-6f && e_t1 < 1e-5f && e_nr1 < 1e-5f &&
-                         e_t8 < 1e-3f && e_t16 < 1e-3f && e_t32 < 1e-3f && e_n16 < 1e-3f && e_mps < 1e-3f);
-        std::printf("[quant] qt=%2d %-8s deq=%.2e g1=%.2e m8=%.2e m16=%.2e m32=%.2e n16=%.2e mps=%.2e -> %s\n",
-                    qt, qtype_name(qt), max_deq_err, e_t1, e_t8, e_t16, e_t32, e_n16, e_mps, ok ? "PASS" : "FAIL");
+                         e_t8 < 1e-3f && e_t16 < 1e-3f && e_t32 < 1e-3f &&
+                         e_s8 < 1e-3f && e_s16 < 1e-3f && e_s32 < 1e-3f &&
+                         e_n16 < 1e-3f && e_mps < 1e-3f);
+        std::printf("[quant] qt=%2d %-8s deq=%.2e g1=%.2e m16=%.2e sb8=%.2e sb16=%.2e sb32=%.2e n16=%.2e mps=%.2e -> %s\n",
+                    qt, qtype_name(qt), max_deq_err, e_t1, e_t16, e_s8, e_s16, e_s32, e_n16, e_mps, ok ? "PASS" : "FAIL");
         if (!ok) all_ok = false;
         ctx.free_buf(d_w);
     }
@@ -449,6 +491,84 @@ bool test_dflash_selector(MetalCtx& ctx) {
     return match;
 }
 
+bool test_flash_attn_prefill_noncausal(MetalCtx& ctx) {
+    constexpr int kT = 16, kH = 32, kKV = 8, kD = 128;
+    constexpr int kSw = 2048, kCap = 2064, kPos0 = 5000;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(kD));
+
+    std::mt19937 rng(2026);
+    std::uniform_real_distribution<float> dist(-0.4f, 0.4f);
+
+    std::vector<float> h_q(kT * kH * kD);
+    for (float& v : h_q) v = dist(rng);
+
+    const size_t kv_elems = static_cast<size_t>(kCap) * kKV * kD;
+    std::vector<__fp16> h_k(kv_elems), h_v(kv_elems);
+    for (size_t i = 0; i < kv_elems; ++i) {
+        h_k[i] = static_cast<__fp16>(dist(rng));
+        h_v[i] = static_cast<__fp16>(dist(rng));
+    }
+
+    MetalBuf d_q = ctx.upload_shared(h_q.data(), h_q.size() * sizeof(float));
+    MetalBuf d_k = ctx.upload_shared(h_k.data(), h_k.size() * sizeof(__fp16));
+    MetalBuf d_v = ctx.upload_shared(h_v.data(), h_v.size() * sizeof(__fp16));
+    MetalBuf d_o = ctx.alloc_shared(h_q.size() * sizeof(float), true);
+
+    AttnArgs a{kPos0, kT, kH, kKV, kD, kSw, kCap, 0u, scale, 0u, 1u, 0u};
+    ctx.begin_cmd();
+    {
+        id<MTLComputeCommandEncoder> enc = ctx.encoder();
+        id<MTLComputePipelineState> pso = MetalCtx::as_pso(ctx.get_pso("k_flash_attn_prefill"));
+        [enc setComputePipelineState:pso];
+        [enc setBuffer:MetalCtx::as_buf(d_q) offset:0 atIndex:0];
+        [enc setBuffer:MetalCtx::as_buf(d_k) offset:0 atIndex:1];
+        [enc setBuffer:MetalCtx::as_buf(d_v) offset:0 atIndex:2];
+        [enc setBuffer:MetalCtx::as_buf(d_o) offset:0 atIndex:3];
+        [enc setBytes:&a length:sizeof(a) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(kH / 4, (kT + 3) / 4, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    }
+    ctx.commit_and_wait();
+
+    const float* go = static_cast<const float*>(d_o.cpu_ptr);
+    const int k_beg = kPos0 - kSw;
+    const int k_end = kPos0;
+    float max_err = 0.0f;
+    for (int row : {0, 4, 8, 12, 15}) {
+        for (int h : {0, 15, 31}) {
+            const int kvh = h / (kH / kKV);
+            const float* qr = h_q.data() + (row * kH + h) * kD;
+            double m = -1e300;
+            std::vector<double> sc(kSw);
+            for (int t = k_beg; t < k_end; ++t) {
+                const int phys = t % kCap;
+                const __fp16* kr = h_k.data() + (static_cast<size_t>(phys) * kKV + kvh) * kD;
+                double dot = 0.0;
+                for (int d = 0; d < kD; ++d) dot += static_cast<double>(qr[d]) * static_cast<double>(kr[d]);
+                dot *= scale;
+                sc[t - k_beg] = dot;
+                if (dot > m) m = dot;
+            }
+            double l = 0.0;
+            std::vector<double> o(kD, 0.0);
+            for (int t = k_beg; t < k_end; ++t) {
+                const double w = std::exp(sc[t - k_beg] - m);
+                l += w;
+                const int phys = t % kCap;
+                const __fp16* vr = h_v.data() + (static_cast<size_t>(phys) * kKV + kvh) * kD;
+                for (int d = 0; d < kD; ++d) o[d] += w * static_cast<double>(vr[d]);
+            }
+            const float* out_r = go + (row * kH + h) * kD;
+            for (int d = 0; d < kD; ++d) {
+                max_err = std::max(max_err, std::fabs(out_r[d] - static_cast<float>(o[d] / l)));
+            }
+        }
+    }
+    const bool ok = (max_err < 1e-4f);
+    std::printf("[attn] k_flash_attn_prefill non-causal pos0=%d max_err=%.2e -> %s\n", kPos0, max_err, ok ? "PASS" : "FAIL");
+    ctx.free_buf(d_q); ctx.free_buf(d_k); ctx.free_buf(d_v); ctx.free_buf(d_o);
+    return ok;
+}
+
 } // namespace
 
 int main() {
@@ -457,6 +577,7 @@ int main() {
     ok &= test_all_25_quants(ctx);
     ok &= test_mixed_swiglu(ctx);
     ok &= test_dflash_selector(ctx);
+    ok &= test_flash_attn_prefill_noncausal(ctx);
     std::printf("=== GLIMMER_METAL_TESTS: %s ===\n", ok ? "ALL PASS" : "FAILED");
     return ok ? 0 : 1;
 }

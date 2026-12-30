@@ -2,16 +2,24 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtempSync,mkdirSync,writeFileSync,realpathSync,rmSync,symlinkSync} from 'node:fs';
-import {spawnSync} from 'node:child_process';
+import childProcess,{spawnSync} from 'node:child_process';
+import {syncBuiltinESMExports} from 'node:module';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {defaultModelDirectory} from '../server/model-directory-default.mjs';
+import {defaultModelDirectory,documentsFolder} from '../server/model-directory-default.mjs';
 test('macOS and Linux default to Documents/Strata/Models',()=>{
  for(const platform of ['darwin','linux'])assert.equal(defaultModelDirectory({platform,home:'/home/me',env:{},read:()=>{throw new Error('no configuration');}}),'/home/me/Documents/Strata/Models');
 });
 test('Windows uses the known Documents folder including OneDrive redirection',()=>{
  assert.equal(defaultModelDirectory({platform:'win32',home:'C:\\Users\\Me',env:{},windowsDocuments:()=> 'C:\\Users\\Me\\OneDrive\\Documents'}),'C:\\Users\\Me\\OneDrive\\Documents\\Strata\\Models');
  assert.equal(defaultModelDirectory({platform:'win32',home:'C:\\Users\\Me',env:{},windowsDocuments:()=>{throw new Error('unavailable');}}),'C:\\Users\\Me\\Documents\\Strata\\Models');
+});
+test('a moved Windows profile asks PowerShell once, a failed question is asked again',t=>{
+ const real=childProcess.execFileSync,asked=[];t.after(()=>{childProcess.execFileSync=real;syncBuiltinESMExports();});
+ childProcess.execFileSync=file=>{asked.push(file);if(asked.length===1)throw new Error('too slow');return 'D:\\Papers\r\n';};syncBuiltinESMExports();
+ const ask=()=>documentsFolder({platform:'win32',home:'C:\\Users\\Me',env:{}});
+ assert.equal(ask(),'C:\\Users\\Me\\Documents');for(let i=0;i<3;i++)assert.equal(ask(),'D:\\Papers');
+ assert.deepEqual(asked,['powershell.exe','powershell.exe']);
 });
 test('Linux respects localized XDG Documents and rejects shell expressions',()=>{
  assert.equal(defaultModelDirectory({platform:'linux',home:'/home/me',env:{XDG_CONFIG_HOME:'/custom'},read:path=>{assert.equal(path,'/custom/user-dirs.dirs');return 'XDG_DOCUMENTS_DIR="$HOME/Dokumente"';}}),'/home/me/Dokumente/Strata/Models');
