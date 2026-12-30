@@ -76,7 +76,7 @@ clang++ -mcpu=apple-m1 -std=c++20 -O2 -fobjc-arc -x objective-c++ \
     -Wno-deprecated-declarations \
     -DNEMOCHONK_VERSION="\"$NC_VER\"" \
     -I"$ENGINE_ROOT/include" -I"$SCRIPT_DIR" -I"$NCX_SRC" -I"$ZSTD_DIR" \
-    "$SCRIPT_DIR/nc_engine.mm" \
+    "$SCRIPT_DIR/nc_engine.mm" "$SCRIPT_DIR/nc_vision_metal.mm" \
     -x none "$READER_OBJ" "${VIS_OBJS[@]}" "$OBJ_DIR/zstd/"*.o \
     -framework Metal -framework MetalPerformanceShaders -framework Foundation -lpthread \
     -o "$OUT_DIR/strata-nemochonk-metal"
