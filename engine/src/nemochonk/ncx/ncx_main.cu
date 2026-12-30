@@ -1146,6 +1146,7 @@ struct Engine {
     double peer_share0 = -1, vram_cap1_gib = 0;
     void setup_experts_peer();
     bool ensure_kv_for(int tokens);
+    size_t trim_kv_for(int keep_tokens);
     void shrink_hot_pool_for_kv(size_t want_free, const char* reason = "KV growth");
     void restore_hot_pool_after_kv(size_t target_bytes = 0);
     struct VisEvict { int slot; int g; uint64_t last; };
@@ -4992,6 +4993,40 @@ bool Engine::encode_image_elastic(NcxVision& vis, const float* chw, int h, int w
     }
     return false;
 }
+size_t Engine::trim_kv_for(int keep_tokens) {
+    if (!kv_elastic || pp_on || kv_arena.granule() == 0) return 0;
+    const size_t safe_keep = (size_t)std::max(pos, std::max(0, keep_tokens));
+    const size_t before = kv_arena.mapped_bytes();
+    if (before == 0) return 0;
+
+    // A checkpoint rewind can leave physical KV pages mapped beyond the restored position.
+    // Synchronize every stream before unmapping them, and return borrowed granules to the
+    // expert pool when the pool can accept them directly.
+    CK(cudaStreamSynchronize(st));
+    if (st2) CK(cudaStreamSynchronize(st2));
+    if (st3) CK(cudaStreamSynchronize(st3));
+    if (stc) CK(cudaStreamSynchronize(stc));
+    std::fill(promo_pending.begin(), promo_pending.end(), 0);
+    const size_t ret_before = kv_arena.returned_chunks();
+    if (pool_elastic && tier.nhot_active < tier.nhot &&
+        pool_arena.chunk_size() == pool_arena.granule()) {
+        kv_arena.shrink_with(safe_keep, [&](auto h) { return pool_arena.give_chunk(h); });
+    } else {
+        kv_arena.shrink(safe_keep);
+    }
+    const size_t after = kv_arena.mapped_bytes();
+    const size_t freed = before - after;
+    if (freed > 0) {
+        const size_t returned = kv_arena.returned_chunks() - ret_before;
+        kv_logged = after;
+        std::fprintf(stderr, "[kv] elastic trim: pos %d (keep %zu) freed %.3f GiB (mapped %.3f -> %.3f GiB, returned %zu chunks)\n",
+                     pos, safe_keep, freed / 1073741824.0, before / 1073741824.0, after / 1073741824.0, returned);
+        restore_hot_pool_after_kv();
+        if (sm120_overlap_on) refresh_sm120_overlap_tables();
+    }
+    return freed;
+}
+
 bool Engine::ensure_kv_for(int tokens) {
     if (!kv_elastic) return true;
     // Small margin covers split-KV / indexer tile alignment past the last valid position without overshooting max_ctx.
