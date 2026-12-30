@@ -272,15 +272,15 @@ SHIPPED_BACKENDS = {
     "macos-arm64": {"cuda": False, "hip": False, "sycl": False, "metal": True},        # 0.2.35: Apple Silicon (Metal 4 kernels: macOS METAL_MIN_MACOS or newer)
 }
 BACKENDS_ENV = "STRATA_NEMOCHONK_BACKENDS"
-#: The Metal kernel library is Metal 4 (AIR v28): it loads on macOS 26 and later; 27 is the oldest release that was tested (27.3, 27.4).  An older Mac is not offered NemoChonk.
-METAL_MIN_MACOS = 27
+#: The Metal kernel library is Metal 4 (AIR v28): requires macOS 26+ (Metal 4). An older macOS is not offered NemoChonk.
+METAL_MIN_MACOS = 26
 #: What a Mac can give the Metal engine (rc0235 measurement, m1002 M5 Max 128 GiB / m1001 M4 32 GiB, 12-19): Metal's recommendedMaxWorkingSetSize is 0.78 to 0.84 of the RAM and the engine's whole pack (Ultra 47.2 GiB,
 #: Compact 35.5 GiB) plus the drafter, KV and scratch (peak 54 to 57 GiB for Ultra, 42 to 45 GiB for Compact) has to sit under it; the engine maps each pack section as ONE Metal buffer (Ultra's expert section is
 #: 42.2 GiB, Compact's 30.7 GiB) and maxBufferLength is 0.585 to 0.63 of the RAM.  So a Mac's pool is at most this fraction of its RAM less this headroom: Ultra from 96 GB, Compact from 64 GB.
 METAL_WORKING_SET_FRACTION = 0.75
 METAL_HEADROOM_GIB = 3.0
 NOT_SHIPPED_WORDS = ("NemoChonk-Nano-95B-A7B has no engine for {backend} on {platform} in this release yet; it is coming in a later version. "
-                     "It runs on an NVIDIA or AMD card (Windows or Linux), an Intel Arc B70 (Windows or Linux), a DGX Spark or an Apple Silicon Mac.")
+                     "It runs on an NVIDIA or AMD card (Windows or Linux), an Intel Arc B70 (Windows or Linux), a DGX Spark or an Apple Silicon Mac (requires macOS 26+ (Metal 4)).")
 
 
 def platform_key(platform: str | None = None, machine: str | None = None) -> str:
@@ -367,6 +367,8 @@ SYCL_LATER_WORDS = "Coming in a later version."
 def not_shipped_words(backend: str | None, platform: str | None = None, machine: str | None = None) -> str:
     if str(backend or "").lower() == "sycl":
         return SYCL_LATER_WORDS
+    if str(backend or "").lower() == "metal" and platform_key(platform, machine) == "macos-arm64" and 0 < macos_major() < METAL_MIN_MACOS:
+        return f"NemoChonk-Nano-95B-A7B on Apple Silicon requires macOS {METAL_MIN_MACOS}+ (Metal 4)."
     names = {"cuda": "an NVIDIA card", "hip": "an AMD card", "sycl": "an Intel Arc card", "metal": "a Mac"}
     return NOT_SHIPPED_WORDS.format(backend=names.get(str(backend or "cuda"), str(backend)), platform=platform_key(platform, machine))
 #: DMTP-5 drafting (the 1.00 GiB DMTP5 shard) is OFF by default: the release decision of 2026-12-18 21:15 (coordinator): drafting is net slower on every measured device (RTX PRO 6000 131.6 -> 109.6 tok/s,
@@ -514,9 +516,9 @@ def drafting_hold_gib(vision_on_gpu: bool = False) -> float:
 
 # ---- the memory the person's "Computer use" choice keeps free (owner rule 2026-12-19 03:40, the same rule as Qwen4: qwen4_family.RAM_RESERVE_* / VRAM_RESERVE_WORK_MIB) ----
 #: "Full performance" (the default): ALL video memory goes to experts (the engine keeps its own small driver margin, ENGINE_VRAM_MARGIN_GIB), the rest of the experts are pinned in RAM and the system keeps
-#: RAM_RESERVE_SYSTEM_MIB.  "Leave room for my work": a fifth of the RAM stays free (RAM_KEEP_MIN_GIB to RAM_KEEP_MAX_GIB, as the app's ramKeepGib in native-resources.mjs) and NO video memory is held back
-#: (VRAM_RESERVE_WORK_MIB = 0).  Video memory is held back ONLY by the person's own "GPU memory for other apps" number (`vram_reserve_mib`).  The person's own RAM reserve (STRATA_RAM_KEEP_GIB) wins over
-#: both profiles.  app/host/server/nemochonk.mjs mirrors the numbers (the host test parses this file and pins them).
+#: RAM_RESERVE_SYSTEM_MIB.  "Leave room for my work": a fifth of the RAM stays free (RAM_KEEP_MIN_GIB to RAM_KEEP_MAX_GIB, as the app's ramKeepGib in native-resources.mjs) and display GPUs hold back
+#: VRAM_RESERVE_WORK_MIB (1536 MiB on <=16 GB, VRAM_RESERVE_WORK_LARGE_MIB = 1024 MiB above 16 GB).  An explicit "GPU memory for other apps" number (`vram_reserve_mib`) or RAM reserve (STRATA_RAM_KEEP_GIB)
+#: wins over both profiles.  app/host/server/nemochonk.mjs mirrors the numbers (the host test parses this file and pins them).
 RAM_RESERVE_SYSTEM_MIB = 2048
 RAM_RESERVE_WORK_FRACTION = 0.2
 RAM_KEEP_MIN_GIB = 5

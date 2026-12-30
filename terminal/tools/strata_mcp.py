@@ -2320,7 +2320,7 @@ class Strata:
                                   **({"nemochonk": nemo} if nemo else {}),
                                   **({"credit": d["credit"]} if d.get("credit") else {}),
                                   **({"files_on_disk": True, "remaining_download_gb": rem_gb} if on_disk else {}),
-                                  "experimental": False, "images": True,                   # #11505 / #12287: Metal engine supports --vision
+                                  "experimental": False, "images": True,                    # Mac Metal engine reads pictures on CPU via --vision (#12287)
                                   "ram_needed_gb": d["ram_gb"], "experts_gb": d.get("arena_gb"), "mem_total": False,
                                   "memory_gb": d["footprint_gb"], "fit_gb": d["footprint_gb"],
                                   "on_this_pc": None if nemo is None else ("may run slower" if nemo["mode"] == "cross_tier_ssd" else "fits"), "installed": tag in have, "id": tag, "gpu_options": None})

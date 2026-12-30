@@ -197,6 +197,28 @@ __global__ void k_bf16_to_f32(const bf16* __restrict__ a, float* __restrict__ b,
 
 inline unsigned grid_for(size_t cnt) { return (unsigned)std::min<size_t>((cnt + 255) / 256, 65535 * 4); }
 
+// Issue #12046: Windows WDDM (and WSL2) enforce a 2s TDR timeout on long un-yielded GPU command queues;
+// syncing after each of the 30 Pixtral vision layers yields cleanly (~10-50 ms/layer) with zero overhead on native Linux.
+bool ncxv_need_layer_sync() {
+#if defined(_WIN32)
+    return true;
+#elif defined(__linux__)
+    static const bool is_wsl = []() {
+        FILE* f = std::fopen("/proc/version", "rb");
+        if (!f) return false;
+        char buf[512] = {};
+        const size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
+        std::fclose(f);
+        buf[n] = '\0';
+        return std::strstr(buf, "Microsoft") != nullptr || std::strstr(buf, "microsoft") != nullptr ||
+               std::strstr(buf, "WSL") != nullptr;
+    }();
+    return is_wsl;
+#else
+    return false;
+#endif
+}
+
 double now_ms() {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
@@ -369,6 +391,40 @@ struct GpuVision {
         return gemm<T>(w, m.N, m.K, X, M, ldx, Y, err);
     }
 
+    static size_t estimate_act_bytes(int h, int w, size_t E) {
+        if (h <= 0 || w <= 0 || h % 28 || w % 28) return 0;
+        const int hp = h / 14, wp = w / 14, n = hp * wp, D = 2048, FF = 6144;
+        const int gh = hp / 2, gw = wp / 2, nt = gh * gw;
+        constexpr size_t SP_MAX = 640ull << 20;
+        const size_t nn = (size_t)n * (size_t)n;
+        int hc = (int)std::max<size_t>(1, std::min<size_t>(16, SP_MAX / (nn * (4 + E))));
+        while (16 % hc) --hc;
+        const int rc = hc > 1 ? n : (int)std::min<size_t>((size_t)n, std::max<size_t>(256, SP_MAX / ((size_t)n * (4 + E)) / 256 * 256));
+        const size_t sn = (size_t)n * (size_t)rc;
+        size_t off = 0;
+        auto take = [&](size_t b) {
+            size_t o = off;
+            off += (b + 255) / 256 * 256;
+            return o;
+        };
+        const size_t nd = (size_t)n * D * E, nf = (size_t)n * FF * E;
+        (void)take((size_t)3 * h * w * 4); (void)take((size_t)n * 588 * E); (void)take(nd); (void)take(nd); (void)take(nd);
+        const size_t shared = off;
+        (void)take(nd); (void)take(nd); (void)take(nd); (void)take(sn * (size_t)hc * 4); (void)take(sn * (size_t)hc * E);
+        const size_t attn_end = off;
+        off = shared;
+        (void)take(nf); (void)take(nf);
+        const size_t ffn_end = off;
+        off = shared;
+        (void)take((size_t)nt * 4 * D * E); (void)take((size_t)nt * D * E); (void)take((size_t)nt * 3072 * E);
+        (void)take((size_t)nt * 3072 * E); (void)take((size_t)nt * 3072 * 2);
+        return std::max(off, std::max(attn_end, ffn_end));
+    }
+
+    size_t scratch_bytes_for(int h, int w) const {
+        return estimate_act_bytes(h, w, fp32 ? sizeof(float) : sizeof(bf16));
+    }
+
     void release_act() {
         if (act) {
             if (!act_from_arena) {
@@ -409,14 +465,20 @@ struct GpuVision {
         const int gh = hp / 2, gw = wp / 2, nt = gh * gw;
         const float eps = 1e-5f;
         const size_t E = sizeof(T);
-        // attention score chunk: heads per pass so that S (fp32) + P stay under ~1 GiB (and shrink down to 1 head on OOM)
+        // Attention runs in chunks of hc heads x rc query rows, so that S (fp32) + P stay under SP_MAX for every picture
+        // size, and the buffers that are never live together share memory: the FFN's a / b lie over the attention's
+        // k, v, ao / S, P, and the merger's buffers over both. A 1540 x 1540 picture needs 1.25 GiB instead of 2.5 (#11496).
+        constexpr size_t SP_MAX = 640ull << 20;
         const size_t nn = (size_t)n * n;
-        int hc = (int)std::max<size_t>(1, std::min<size_t>(16, (size_t)(1ull << 30) / (nn * (4 + E))));
+        int hc = (int)std::max<size_t>(1, std::min<size_t>(16, SP_MAX / (nn * (4 + E))));
         while (16 % hc) --hc;
+        int rc = hc > 1 ? n : (int)std::min<size_t>((size_t)n, std::max<size_t>(256, SP_MAX / ((size_t)n * (4 + E)) / 256 * 256));
+        size_t sn = (size_t)n * (size_t)rc;  // elements of S (and of P) per head and pass
         size_t off = 0, o_img = 0, o_pt = 0, o_hid = 0, o_xn = 0, o_q = 0, o_k = 0, o_v = 0, o_ao = 0, o_a = 0, o_b = 0,
                o_s = 0, o_p = 0, o_unf = 0, o_mg = 0, o_ai = 0, o_yo = 0, o_ob = 0;
         const size_t nd = (size_t)n * D * E, nf = (size_t)n * FF * E;
-        auto compute_layout = [&](int cur_hc) {
+        auto compute_layout = [&](int cur_hc, int cur_rc) {
+            sn = (size_t)n * (size_t)cur_rc;
             off = 0;
             auto take = [&](size_t b) {
                 size_t o = off;
@@ -424,12 +486,19 @@ struct GpuVision {
                 return o;
             };
             o_img = take((size_t)3 * h * w * 4); o_pt = take((size_t)n * 588 * E); o_hid = take(nd); o_xn = take(nd);
-            o_q = take(nd); o_k = take(nd); o_v = take(nd); o_ao = take(nd); o_a = take(nf); o_b = take(nf);
-            o_s = take(nn * cur_hc * 4); o_p = take(nn * cur_hc * E); o_unf = take((size_t)nt * 4 * D * E);
-            o_mg = take((size_t)nt * D * E); o_ai = take((size_t)nt * 3072 * E); o_yo = take((size_t)nt * 3072 * E);
-            o_ob = take((size_t)nt * 3072 * 2);
+            o_q = take(nd);
+            const size_t shared = off;
+            o_k = take(nd); o_v = take(nd); o_ao = take(nd); o_s = take(sn * (size_t)cur_hc * 4); o_p = take(sn * (size_t)cur_hc * E);
+            const size_t attn_end = off;
+            off = shared;
+            o_a = take(nf); o_b = take(nf);
+            const size_t ffn_end = off;
+            off = shared;
+            o_unf = take((size_t)nt * 4 * D * E); o_mg = take((size_t)nt * D * E); o_ai = take((size_t)nt * 3072 * E);
+            o_yo = take((size_t)nt * 3072 * E); o_ob = take((size_t)nt * 3072 * 2);
+            off = std::max(off, std::max(attn_end, ffn_end));
         };
-        compute_layout(hc);
+        compute_layout(hc, rc);
         if (off > act_bytes) {
             if (act && !act_from_arena) cudaFree(act);
             act = nullptr;
@@ -437,28 +506,37 @@ struct GpuVision {
             act_from_arena = false;
             const size_t arena_rem = (arena_base && arena_bytes > arena_off) ? (arena_bytes - arena_off) : 0;
             if (arena_rem > 0) {
-                int ahc = hc;
-                while (off > arena_rem && ahc > 1) {
-                    ahc /= 2;
-                    while (ahc > 1 && (16 % ahc)) --ahc;
-                    compute_layout(ahc);
+                int ahc = hc, arc = rc;
+                while (off > arena_rem && (ahc > 1 || arc > 256)) {
+                    if (ahc > 1) {
+                        ahc /= 2;
+                        while (ahc > 1 && (16 % ahc)) --ahc;
+                    } else {
+                        arc = std::max(256, (arc / 2) & ~255);
+                    }
+                    compute_layout(ahc, arc);
                 }
                 if (off <= arena_rem) {
                     hc = ahc;
+                    rc = arc;
                     act = arena_base + arena_off;
                     act_bytes = off;
                     act_from_arena = true;
                 } else {
-                    compute_layout(hc);
+                    compute_layout(hc, rc);
                 }
             }
             if (!act) {
                 cudaError_t me = cudaMalloc(&act, off);
-                while (me == cudaErrorMemoryAllocation && hc > 1) {
+                while (me == cudaErrorMemoryAllocation && (hc > 1 || rc > 256)) {
                     (void)cudaGetLastError();
-                    hc /= 2;
-                    while (hc > 1 && (16 % hc)) --hc;
-                    compute_layout(hc);
+                    if (hc > 1) {
+                        hc /= 2;
+                        while (hc > 1 && (16 % hc)) --hc;
+                    } else {
+                        rc = std::max(256, (rc / 2) & ~255);
+                    }
+                    compute_layout(hc, rc);
                     me = cudaMalloc(&act, off);
                 }
                 if (me != cudaSuccess) {
@@ -488,6 +566,7 @@ struct GpuVision {
         const float scale = 1.0f / std::sqrt(128.0f), one = 1.f, zero = 0.f;
         const unsigned g_nd = grid_for((size_t)n * D), g_nf = grid_for((size_t)n * FF);
         const cudaDataType_t dt = DT<T>::v;
+        const bool layer_sync = ncxv_need_layer_sync();
         for (const Layer& L : layers) {
             if (cancel_fn && cancel_fn()) {
                 (void)cudaStreamSynchronize(st);
@@ -500,13 +579,17 @@ struct GpuVision {
             k_rope<T><<<(n * 1024 + 255) / 256, 256, 0, st>>>(q, n, wp, d_fr);
             k_rope<T><<<(n * 1024 + 255) / 256, 256, 0, st>>>(k, n, wp, d_fr);
             for (int h0 = 0; h0 < 16; h0 += hc) {
-                VCB(cublasGemmStridedBatchedEx(cb, CUBLAS_OP_T, CUBLAS_OP_N, n, n, 128, &one, k + h0 * 128, dt, 2048, 128, q + h0 * 128,
-                                               dt, 2048, 128, &zero, S, CUDA_R_32F, n, (long long)nn, hc, ctype(),
-                                               CUBLAS_GEMM_DEFAULT));
-                k_softmax<T><<<(unsigned)(n * hc), 256, 0, st>>>(S, n, scale, P);
-                VCB(cublasGemmStridedBatchedEx(cb, CUBLAS_OP_N, CUBLAS_OP_N, 128, n, n, &one, v + h0 * 128, dt, 2048, 128, P, dt, n,
-                                               (long long)nn, &zero, ao + h0 * 128, dt, 2048, 128, hc, ctype(),
-                                               CUBLAS_GEMM_DEFAULT));
+                for (int r0 = 0; r0 < n; r0 += rc) {
+                    const int rows = std::min(rc, n - r0);
+                    const size_t at = (size_t)r0 * D + h0 * 128;
+                    VCB(cublasGemmStridedBatchedEx(cb, CUBLAS_OP_T, CUBLAS_OP_N, n, rows, 128, &one, k + h0 * 128, dt, 2048, 128,
+                                                   q + at, dt, 2048, 128, &zero, S, CUDA_R_32F, n, (long long)sn, hc, ctype(),
+                                                   CUBLAS_GEMM_DEFAULT));
+                    k_softmax<T><<<(unsigned)(rows * hc), 256, 0, st>>>(S, n, scale, P);
+                    VCB(cublasGemmStridedBatchedEx(cb, CUBLAS_OP_N, CUBLAS_OP_N, 128, rows, n, &one, v + h0 * 128, dt, 2048, 128, P,
+                                                   dt, n, (long long)sn, &zero, ao + at, dt, 2048, 128, hc, ctype(),
+                                                   CUBLAS_GEMM_DEFAULT));
+                }
             }
             if (!qlinear<T>(L.wo, ao, n, q, err)) return false;
             k_add<T><<<g_nd, 256, 0, st>>>(hid, q, (size_t)n * D);
@@ -515,6 +598,7 @@ struct GpuVision {
             k_swiglu<T><<<g_nf, 256, 0, st>>>(a, b, (size_t)n * FF);
             if (!qlinear<T>(L.w2, a, n, q, err)) return false;
             k_add<T><<<g_nd, 256, 0, st>>>(hid, q, (size_t)n * D);
+            if (layer_sync) VCK(cudaStreamSynchronize(st));
         }
         VCK(cudaGetLastError());
         VCK(cudaStreamSynchronize(st));
@@ -554,6 +638,8 @@ void GpuVision::ncxv_f32_to_bf16(const float* a, bf16* b, size_t cnt) { k_f32_to
 // ------------------------------------------------------------------------------------------------
 struct NcxVisionImpl {
     bool gpu = false;
+    bool ondemand_gpu = false;
+    bool warm_keep = false;
     std::string pack_path;
     size_t est_weight_bytes = 0;
     uint8_t* borrow_base = nullptr;
@@ -565,7 +651,110 @@ struct NcxVisionImpl {
 NcxVision::NcxVision() {}
 NcxVision::~NcxVision() {}
 
-bool NcxVision::prepare_lazy(const std::string& vision_pack, bool use_gpu, std::string& err) {
+bool NcxVision::prepare_ondemand(const std::string& vision_pack, bool allow_gpu, std::string& err) {
+    err.clear();
+    impl.reset(new NcxVisionImpl());
+    impl->pack_path = vision_pack;
+    ncx::Pack pk;
+    if (!pk.open(vision_pack, err)) {
+        impl.reset();
+        return false;
+    }
+    if (!pk.find("vision_encoder.patch_conv.weight")) {
+        err = "not a Vision pack (no vision_encoder.patch_conv.weight): " + vision_pack;
+        impl.reset();
+        return false;
+    }
+    size_t wb = 0, max_elems = 0;
+    for (const auto& t : pk.tensors) {
+        wb += (size_t)((t.bytes + 255u) & ~uint64_t{255});
+        max_elems = std::max<size_t>(max_elems, (size_t)t.numel());
+    }
+    // Include GpuVision decode scratch + cuBLAS workspace headroom.
+    impl->est_weight_bytes = wb + max_elems * (fp32_activations ? 4u : 2u) + (128ull << 20);
+    impl->gpu = allow_gpu;
+    impl->ondemand_gpu = allow_gpu;
+    impl->warm_keep = false;
+    return true;
+}
+
+bool NcxVision::ensure_gpu_loaded(std::string& err) {
+    err.clear();
+    if (!impl || impl->pack_path.empty()) {
+        err = "vision encoder not prepared";
+        return false;
+    }
+    if (impl->g) return true;
+    ncx::Pack pk;
+    if (!pk.open(impl->pack_path, err)) return false;
+    auto g = std::make_unique<GpuVision>();
+    g->dev = cuda_device;
+    g->fp32 = fp32_activations;
+    g->tf32 = allow_tf32;
+    g->arena_base = impl->borrow_base;
+    g->arena_bytes = impl->borrow_bytes;
+    if (!g->load(pk, err)) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    impl->est_weight_bytes = g->weight_bytes;
+    impl->g = std::move(g);
+    impl->gpu = true;
+    return true;
+}
+
+void NcxVision::set_borrow_arena(void* dev_ptr, size_t bytes) {
+    if (!impl) return;
+    impl->borrow_base = static_cast<uint8_t*>(dev_ptr);
+    impl->borrow_bytes = dev_ptr ? bytes : 0;
+}
+
+void NcxVision::unload_gpu() {
+    if (impl) {
+        if (impl->g) {
+            impl->g.reset();
+            (void)cudaGetLastError();
+        }
+        impl->borrow_base = nullptr;
+        impl->borrow_bytes = 0;
+    }
+}
+
+bool NcxVision::encode_cpu_fallback(const float* chw, int h, int w, std::vector<uint16_t>& out, int& grid_h, int& grid_w,
+                                    std::string& err, const std::function<bool()>& cancel_fn) {
+    err.clear();
+    if (!impl || impl->pack_path.empty()) {
+        err = "vision encoder not prepared";
+        return false;
+    }
+    if (h <= 0 || w <= 0 || h % 28 || w % 28) {
+        err = "image size must be a positive multiple of 28 (got " + std::to_string(h) + "x" + std::to_string(w) + ")";
+        return false;
+    }
+    grid_h = h / 28, grid_w = w / 28;
+    if (!impl->c) {
+        ncx::Pack pk;
+        if (!pk.open(impl->pack_path, err)) return false;
+        auto cpu = std::make_unique<ncxv::CpuVision>();
+        cpu->threads = threads;
+        cpu->cap_70_default = true;
+        cpu->round_bf16 = !fp32_activations;
+        if (!cpu->load(pk, err)) return false;
+        impl->c = std::move(cpu);
+    }
+    return impl->c->encode(chw, h, w, out, last_ms, err, cancel_fn);
+}
+
+bool NcxVision::is_ondemand_gpu() const { return impl && impl->ondemand_gpu; }
+bool NcxVision::is_warm_keep() const { return impl && impl->warm_keep; }
+void NcxVision::set_warm_keep(bool w) { if (impl) impl->warm_keep = w; }
+size_t NcxVision::estimated_weight_bytes() const {
+    if (!impl) return 0;
+    if (impl->g) return impl->g->weight_bytes;
+    return impl->est_weight_bytes;
+}
+
+bool NcxVision::load(const std::string& vision_pack, bool use_gpu, std::string& err) {
     err.clear();
     impl.reset(new NcxVisionImpl());
     impl->pack_path = vision_pack;
@@ -586,16 +775,8 @@ bool NcxVision::prepare_lazy(const std::string& vision_pack, bool use_gpu, std::
     }
     impl->est_weight_bytes = tot_w + max_elems * (fp32_activations ? 4u : 2u) + (128ull << 20);
     impl->gpu = use_gpu;
-    return true;
-}
-
-bool NcxVision::load(const std::string& vision_pack, bool use_gpu, std::string& err) {
-    if (!prepare_lazy(vision_pack, use_gpu, err)) return false;
-    ncx::Pack pk;
-    if (!pk.open(vision_pack, err)) {
-        impl.reset();
-        return false;
-    }
+    impl->ondemand_gpu = false;
+    impl->warm_keep = use_gpu;
     if (use_gpu) {
         impl->g.reset(new GpuVision());
         impl->g->dev = cuda_device;
@@ -606,9 +787,11 @@ bool NcxVision::load(const std::string& vision_pack, bool use_gpu, std::string& 
             impl.reset();
             return false;
         }
+        impl->est_weight_bytes = impl->g->weight_bytes;
     } else {
         impl->c.reset(new ncxv::CpuVision());
         impl->c->threads = threads;
+        impl->c->cap_70_default = true;
         impl->c->round_bf16 = !fp32_activations;
         if (!impl->c->load(pk, err)) {
             impl.reset();
@@ -620,23 +803,6 @@ bool NcxVision::load(const std::string& vision_pack, bool use_gpu, std::string& 
 
 void NcxVision::release_scratch() {
     if (impl && impl->g) impl->g->release_act();
-}
-
-void NcxVision::set_borrow_arena(void* dev_ptr, size_t bytes) {
-    if (!impl) return;
-    impl->borrow_base = static_cast<uint8_t*>(dev_ptr);
-    impl->borrow_bytes = dev_ptr ? bytes : 0;
-}
-
-void NcxVision::unload_gpu() {
-    if (impl) {
-        if (impl->g) {
-            impl->g.reset();
-            (void)cudaGetLastError();
-        }
-        impl->borrow_base = nullptr;
-        impl->borrow_bytes = 0;
-    }
 }
 
 bool NcxVision::encode(const float* chw, int h, int w, std::vector<uint16_t>& out, int& grid_h, int& grid_w, std::string& err,
@@ -651,56 +817,37 @@ bool NcxVision::encode(const float* chw, int h, int w, std::vector<uint16_t>& ou
         return false;
     }
     grid_h = h / 28, grid_w = w / 28;
-    auto ensure_cpu = [&](std::string& cerr) -> bool {
-        if (impl->c) return true;
-        ncx::Pack pk;
-        if (!pk.open(impl->pack_path, cerr)) return false;
-        auto cpu = std::make_unique<ncxv::CpuVision>();
-        cpu->threads = threads;
-        cpu->round_bf16 = !fp32_activations;
-        if (!cpu->load(pk, cerr)) return false;
-        impl->c = std::move(cpu);
-        return true;
-    };
     if (!impl->gpu) {
-        if (!ensure_cpu(err)) return false;
+        if (!impl->c) return encode_cpu_fallback(chw, h, w, out, grid_h, grid_w, err, cancel_fn);
         return impl->c->encode(chw, h, w, out, last_ms, err, cancel_fn);
     }
     if (!impl->g) {
-        ncx::Pack pk;
-        if (!pk.open(impl->pack_path, err)) return false;
-        auto gpu = std::make_unique<GpuVision>();
-        gpu->dev = cuda_device;
-        gpu->fp32 = fp32_activations;
-        gpu->tf32 = allow_tf32;
-        gpu->arena_base = impl->borrow_base;
-        gpu->arena_bytes = impl->borrow_bytes;
-        if (gpu->load(pk, err)) {
-            impl->g = std::move(gpu);
-        } else {
+        if (!ensure_gpu_loaded(err)) {
             (void)cudaGetLastError();
-            gpu.reset();
-        }
-    }
-    if (impl->g) {
-        if (impl->g->encode(chw, h, w, out, last_ms, err, cancel_fn)) return true;
-        (void)cudaGetLastError();  // Issue #11586: never leave a sticky CUDA/HIP error after vision failure
-        if (err == "cancelled") return false;
-    }
-    // Issue #11378 + v0.2.47 elastic fallback: automatic CPU fallback if GPU vision load/encode OOMs (disable via NCX_VISION_NO_CPU_FALLBACK=1)
-    const bool no_cpu_fb = std::getenv("NCX_VISION_NO_CPU_FALLBACK") && std::atoi(std::getenv("NCX_VISION_NO_CPU_FALLBACK")) != 0;
-    if (!no_cpu_fb && !impl->pack_path.empty() &&
-        (err.find("out of memory") != std::string::npos || err.find("CUDA:") != std::string::npos || !impl->g)) {
-        if (impl->g) impl->g->release_act();
-        std::fprintf(stderr, "[ncx] GPU vision OOM/unavailable (%s); falling back to CPU vision for %dx%d\n", err.c_str(), w, h);
-        std::string cerr;
-        if (ensure_cpu(cerr)) {
-            if (impl->c->encode(chw, h, w, out, last_ms, cerr, cancel_fn)) {
-                err.clear();
-                return true;
+            const bool no_cpu_fb = std::getenv("NCX_VISION_NO_CPU_FALLBACK") && std::atoi(std::getenv("NCX_VISION_NO_CPU_FALLBACK")) != 0;
+            if (!no_cpu_fb && (err.find("out of memory") != std::string::npos || err.find("CUDA:") != std::string::npos)) {
+                std::fprintf(stderr, "[ncx] GPU vision weight load OOM/unavailable (%s); falling back to CPU vision (70%% cap) for %dx%d\n", err.c_str(), w, h);
+                std::string cerr;
+                if (encode_cpu_fallback(chw, h, w, out, grid_h, grid_w, cerr, cancel_fn)) { err.clear(); return true; }
+                err = cerr;
             }
-            err = cerr;
+            return false;
         }
+    }
+    if (impl->g->encode(chw, h, w, out, last_ms, err, cancel_fn)) return true;
+    (void)cudaGetLastError();  // Issue #11586: never leave a sticky CUDA/HIP error after vision failure
+    if (err == "cancelled") return false;
+    // Issue #11378: automatic CPU fallback (70% thread cap) if GPU vision OOMs on a large image (disable via NCX_VISION_NO_CPU_FALLBACK=1)
+    const bool no_cpu_fb = std::getenv("NCX_VISION_NO_CPU_FALLBACK") && std::atoi(std::getenv("NCX_VISION_NO_CPU_FALLBACK")) != 0;
+    if (!no_cpu_fb && (err.find("out of memory") != std::string::npos || err.find("CUDA:") != std::string::npos) && !impl->pack_path.empty()) {
+        impl->g->release_act();
+        std::fprintf(stderr, "[ncx] GPU vision OOM (%s); falling back to CPU vision (70%% cap) for %dx%d\n", err.c_str(), w, h);
+        std::string cerr;
+        if (encode_cpu_fallback(chw, h, w, out, grid_h, grid_w, cerr, cancel_fn)) {
+            err.clear();
+            return true;
+        }
+        err = cerr;
     }
     return false;
 }
@@ -709,15 +856,19 @@ size_t NcxVision::vram_bytes() const {
     if (!impl || !impl->gpu || !impl->g) return 0;
     return impl->g->weight_bytes + impl->g->act_bytes;
 }
-size_t NcxVision::est_vram_bytes() const {
-    if (!impl) return 0;
-    return impl->est_weight_bytes;
-}
 size_t NcxVision::ram_bytes() const {
     if (!impl || !impl->c) return 0;
     return impl->c->ram_bytes();
 }
 bool NcxVision::on_gpu() const { return impl && impl->gpu; }
+size_t NcxVision::scratch_bytes_for(int h, int w) const {
+    if (!impl || !impl->gpu) return 0;
+    return GpuVision::estimate_act_bytes(h, w, fp32_activations ? sizeof(float) : sizeof(bf16));
+}
+size_t NcxVision::scratch_bytes_held() const {
+    if (!impl || !impl->gpu || !impl->g) return 0;
+    return impl->g->act_bytes;
+}
 
 bool ncx_vision_pick_gpu(const std::string& mode, int dev, std::string* why) {
     if (mode == "cpu") {
@@ -741,14 +892,13 @@ bool ncx_vision_pick_gpu(const std::string& mode, int dev, std::string* why) {
     }
     const double gib = (double)pr.totalGlobalMem / (1024.0 * 1024.0 * 1024.0);
     // Universal ALL-GPU Dynamic Elastic Vision (v0.2.47): ALL GPUs (6-96 GB + UMA) run GPU Vision on demand
-    // with 0 MiB idle VRAM and immediate post-encode release; CPU fallback activates only on OOM or --vision-mode cpu.
-    const bool g = true;
+    // with 0 MiB idle VRAM and immediate post-encode release; CPU fallback (70% cap) activates only on OOM or --vision-mode cpu.
     if (why) {
-        char b[160];
-        std::snprintf(b, sizeof b, "%s %.1f GiB%s -> gpu (elastic)", pr.name, gib, pr.integrated ? " (integrated/UMA)" : "");
+        char b[192];
+        std::snprintf(b, sizeof b, "%s %.1f GiB%s -> gpu (dynamic elastic)", pr.name, gib, pr.integrated ? " (integrated/UMA)" : "");
         *why = b;
     }
-    return g;
+    return true;
 }
 
 void ncx_vision_image_tokens(int grid_h, int grid_w, std::vector<int>& ids, std::vector<int>& emb_row) {

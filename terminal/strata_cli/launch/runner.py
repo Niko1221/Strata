@@ -403,26 +403,23 @@ def apply_nemochonk_choices(cfg: dict, args: list, s: S.LaunchSettings) -> dict:
             del args[at:at + (2 if takes_value and at + 1 < len(args) and not args[at + 1].startswith("--") else 1)]
 
     mtp_choice = S.nemochonk_mtp_choice(s)
-    if str(cfg.get("backend") or "").lower() == "metal":      # the Mac engine takes `--model PACK --ctx N [--spec-pack DMTP5] [--vision VISION] [--kv-resident N] [--kv-grow|--no-kv-grow]`
+    if str(cfg.get("backend") or "").lower() == "metal":      # the Mac engine takes `--model PACK --ctx N [--spec-pack DMTP5] [--vision PACK] [--no-vision] [--kv-resident N] [--kv-grow|--no-kv-grow]` (nemochonk_fit.METAL_ENGINE_FLAGS)
         mf = NFIT.METAL_ENGINE_FLAGS
         if s.context:
             put(mf["ctx"], str(max(NFIT.MIN_CONTEXT, min(int(s.context), NF.MAX_CONTEXT))))
         for gone in ("--mtp", "--mtp-depth", "--mtp-dir", "--mtp-gguf", "--mmproj", "--elastic", "--kv", "--gpus", "--gpu-ids", "--promote", "--dmtp5"):
             drop(gone)
-        if s.vision == "off":
+        if s.vision in ("off", "no"):
             drop(mf["vision"])
             drop(mf["vision_mode"])
             for key in (NF.VISION_CONFIG_KEY, NF.VISION_DEVICE_KEY, NF.VISION_RAM_KEY):
                 cfg.pop(key, None)
             if mf["no_vision"] not in args:
                 args.append(mf["no_vision"])
-        elif s.vision in ("cpu", "gpu"):
+        elif s.vision in ("on", "yes", "cpu", "gpu"):
             args[:] = [a for a in args if a != mf["no_vision"]]
-            cfg[NF.VISION_DEVICE_KEY] = s.vision
-            if cfg.get(NF.VISION_CONFIG_KEY):
-                put(mf["vision_mode"], s.vision)
-        elif s.vision in ("on", "yes"):
-            args[:] = [a for a in args if a != mf["no_vision"]]
+            cfg[NF.VISION_DEVICE_KEY] = "cpu"
+            cfg[NF.VISION_RAM_KEY] = round(NF.gib_of(NF.VISION_FILE), 2)
         if getattr(s, "kv_resident", None) is not None:
             put(mf["kv_resident"], str(int(s.kv_resident)))
             cfg["kv_resident"] = int(s.kv_resident)
@@ -442,8 +439,15 @@ def apply_nemochonk_choices(cfg: dict, args: list, s: S.LaunchSettings) -> dict:
     model_arg = args[args.index("--model") + 1] if "--model" in args[:-1] else ""
     if str(model_arg).lower().endswith(".strata") or NF.is_gsqrco_path(model_arg):             # one of our packs or GSQ-RCO GGUFs: ncx's flags (nemochonk_fit.PACK_ENGINE_FLAGS); an earlier build's PR-engine flags go
         pf = NFIT.PACK_ENGINE_FLAGS
-        for gone in ("--mtp", "--mtp-depth", "--mtp-dir", "--mtp-gguf", "--mmproj", "--elastic", "--kv", "--gpus", "--gpu-ids", "--promote", "--cpu-threads"):
+        for gone in ("--mtp", "--mtp-depth", "--mtp-dir", "--mtp-gguf", "--mmproj", "--elastic", "--gpus", "--gpu-ids", "--promote", "--cpu-threads"):
             drop(gone)
+        if s.kv:
+            kv_raw = str(s.kv).strip().lower()
+            kv_norm = {"int8": "q8_0", "q8": "q8_0", "q8_0": "q8_0", "int4": "q4_0", "q4": "q4_0", "q4_0": "q4_0", "fp8": "fp8", "e4m3": "fp8"}.get(kv_raw)
+            if kv_norm:
+                put(pf["kv"], kv_norm)
+            elif kv_raw == "bf16":
+                drop(pf["kv"])
         if s.context:
             put(pf["ctx"], str(max(NFIT.MIN_CONTEXT, min(int(s.context), NF.MAX_CONTEXT))))
         if getattr(s, "kv_resident", None) is not None:
@@ -2119,23 +2123,37 @@ class Runner:
             row = pick_row(self.catalog.rows(), s)
             images = bool(row.images) if row is not None else False
             s.vision = ("on" if images else "off") if self.is_native_strata_family() else self.catalog.picture_default(images)
-        if self.is_nemochonk() and s.vision in ("on", "yes"):
+        if self.is_nemochonk() and self.nemochonk_on_mac():
+            if s.vision in ("on", "yes", "gpu"):
+                s.vision = "cpu"                                            # the Mac engine runs Pixtral vision on CPU in unified RAM (#12287)
+        elif self.is_nemochonk() and s.vision in ("on", "yes"):
             s.vision = self.nemochonk_vision_device()                      # the owner rule: a card under 24 GB reads pictures on the processor, 24 GB or more (and a unified-memory PC) on the card
         return s.vision
 
     def nemochonk_on_mac(self) -> bool:
-        """This start is on an Apple Silicon Mac (the Metal engine: serve's --serve protocol only, no pictures, no drafting)."""
+        """This start is on an Apple Silicon Mac (the Metal engine: serve's --serve protocol, CPU Pixtral vision, DMTP-5 drafting)."""
         try:
             return bool(self.catalog.is_mac())
         except Exception:                                                   # noqa: BLE001
             return False
 
     def _nemochonk_here(self, base: dict | None) -> tuple[str, list, bool, float]:
-        """(backend, the usable cards as dicts, unified, RAM GiB) of this start: the installed engine's backend (the run config's "backend", cuda when it names none; the card's make before an install)."""
+        """(backend, the usable cards as dicts, unified, RAM GiB) of this start: the installed engine's backend (the run config's "backend", cuda when it names none; the card's make before an install).
+        The cards are the ones this start runs on: those named (--gpu, the Cards step), else those the installed config was set to ("gpu"), else every usable card.  The drafting default
+        and "drafts here" are judged by the biggest of them, as setup judges the card it installs for (with an RX 7900 XTX and an RX 6900 XT, `--gpu 1` is the 6900's rule)."""
         comp = self.catalog.computer()
         vendor = str(getattr(comp, "engine_vendor", None) or "").lower()
         backend = str((base or {}).get("backend") or ("cuda" if base else {"amd": "hip", "intel": "sycl", "apple": "metal"}.get(vendor, "cuda"))).lower()
         gpus = [g for g in (comp.usable_gpus or comp.gpus or []) if isinstance(g, dict)]
+        if self.s.gpus or self.s.gpu_roles:
+            gpus = [g for g in used_cards(comp, self.s) if isinstance(g, dict)] or gpus
+        elif isinstance(base, dict) and base.get("gpu") is not None:
+            saved = base["gpu"] if isinstance(base["gpu"], (list, tuple)) else [base["gpu"]]
+            try:
+                on = {int(x) for x in saved}
+                gpus = [g for g in gpus if int(g.get("index", -1)) in on] or gpus
+            except (TypeError, ValueError):
+                pass
         unified = any((g.get("unified_gb") or g.get("uma")) for g in gpus)
         return backend, gpus, unified, float(getattr(comp, "ram_gb", None) or 0.0)
 
@@ -4767,6 +4785,13 @@ class Runner:
             prev = read_config(launch_dir(create=False) / f"{self.name}.json")
             if not isinstance(prev, dict) or drafting.normalize(prev.get("drafting")) != "off":
                 return
+            if self.is_nemochonk():
+                # #12332: older setup.py wrote placeholder "drafting": "off" even when DMTP-5 was configured.
+                # Never treat that placeholder as a user opt-out if prev actually carried DMTP-5.
+                from strata_control import nemochonk_family as NF
+                prev_args = prev.get("args") or ()
+                if prev.get(NF.DMTP5_CONFIG_KEY) or "--dmtp5" in prev_args or "--spec-pack" in prev_args:
+                    return
             path = self.catalog.installed_config(self.catalog.tag_of(s.family, s.model, getattr(s, "custom_id", None)))
             if path is not None and read_config(path).get("drafting") is not None:
                 return

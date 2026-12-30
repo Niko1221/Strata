@@ -9271,6 +9271,17 @@ def nemochonk_off_cleaner(a, drafting_on: bool):
     return clean
 
 
+def nemochonk_saved_off(cfg_path: Path, adopted: Path | None) -> bool:
+    """Whether the run config this setup run replaces (this folder's, else the earlier install's of the same name) has the Draft layer Off."""
+    path = cfg_path if cfg_path.is_file() else adopted
+    if path is None or path.name != cfg_path.name:
+        return False
+    try:
+        return draft_layer.is_off(json.loads(path.read_text(encoding="utf-8-sig")))
+    except (OSError, ValueError):
+        return False
+
+
 def carry_profile_args(old: dict, cfg: dict) -> list[str]:
     """#775: a learned expert profile the user wired in by hand (--expert-profile <their file>, --expert-profile-save
     <file>) survives a setup run: setup writes the shipped profile, which a measured one of their own beats (2.5-3.1x at
@@ -18674,6 +18685,8 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
         fail(f"no NemoChonk model file was found in {a.gguf_dir}", "name the .strata, .gguf file or the folder of the original model files")
     ok(f"size: {model}" + ("" if (a.model or local is not None) else "   (chosen for this PC; --model GSQ-RCO-IQ3_S / GSQ-RCO-IQ2_XXS / Ultra / Compact names one)"))
     tag = run_tag(a, family, fam, model)
+    if getattr(a, "mtp", None) is None and nemochonk_saved_off(home() / f"strata-{tag.lower()}.json", adopted):
+        a.mtp = "off"                                  # an Off kept from an earlier run (only `--mtp on` clears it): the plan and the arguments leave the drafter out too
     ctx = a.context or nemochonk_family.DEFAULT_CONTEXT
     if not a.context:
         ctxs = nemochonk_family.CONTEXTS
@@ -18786,7 +18799,10 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
     args = ["--model", str(path), *plan["args"]]
     serve_tok = nemochonk_family.serve_tokenizer_dir(pack_tok, data_dir=home()) if (pack and pack_tok.name == nemochonk_family.TOKENIZER_DIR) else pack_tok      # a pack: serve converts into its own writable folder (falls back to data_dir if model folder is :ro, #10337)
     cfg = {"exe": engine_exe(eng), "args": args, "cwd": str(ROOT), "tokenizer": str(serve_tok), "model_name": nemochonk_family.model_key(model) if pack else nemochonk_family.TAG + model.lower(), "arch": fam["arch"],
-           "log": str(home() / f"strata-{tag.lower()}.log"), "lib_dirs": lib_dirs, "port": port, "drafting": "off", "family": family}
+           "log": str(home() / f"strata-{tag.lower()}.log"), "lib_dirs": lib_dirs, "port": port, "family": family}
+    # #12332: never write placeholder "drafting": "off" when DMTP-5 is enabled (keep_saved_off would later read it as an explicit opt-out).
+    if dmtp5_path is None and getattr(a, "mtp", None) == "off":
+        cfg["drafting"] = "off"
     if backend != "cuda":
         cfg["backend"] = backend
     if vis_path is not None:
@@ -18805,14 +18821,24 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
     cfg["sampling"] = {k: nemochonk_family.SAMPLING_DEFAULTS[k] for k in ("temperature", "top_p", "min_p")}
     if isinstance(getattr(a, "_roles", None), dict):
         from strata_control import gpu_roles as GR
-        rcards = getattr(a, "_roles_cards", None) or [gpu]
-        cfg.update(GR.mirror(GR.parse_saved(a._roles) or a._roles, rcards))
+        # A command-line --gpu-roles has no _roles_cards.  Keep every AMD card so the named Off cards survive the mirror too;
+        # cards only contains the cards that are on, and [gpu] would collapse an explicit two-card choice to its Main card.
+        rcards = getattr(a, "_roles_cards", None) or (amd if hip and isinstance(amd, list) else cards or [gpu])
+        roles = GR.parse_saved(a._roles) or a._roles
+        if not getattr(a, "_roles_cards", None) and hip and isinstance(amd, list):
+            roles = {int(c["index"]): roles.get(int(c["index"]), "off") for c in rcards}
+        cfg.update(GR.mirror(roles, rcards))
         cfg["gpus_asked"] = True
     elif "--peer-device" in args and len(cards) >= 2:
         pi = args.index("--peer-device") + 1
-        peer_idx = int(args[pi])
-        lead_idx = next((int(c["index"]) for c in cards if int(c["index"]) != peer_idx), int(gpu.get("index", 0)))
-        cfg["gpu"] = [lead_idx, peer_idx]
+        if backend in ("hip", "rocm") and "--peer-pool" in args:
+            # HIP's --peer-device 1 is a logical ordinal in HIP_VISIBLE_DEVICES, not physical GPU 1.  Keep the
+            # planner's physical order: --gpus 1,3 and --gpus 3,1 must not both be saved as [3, 1].
+            cfg["gpu"] = [int(c["index"]) for c in cards]
+        else:
+            peer_idx = int(args[pi])
+            lead_idx = next((int(c["index"]) for c in cards if int(c["index"]) != peer_idx), int(gpu.get("index", 0)))
+            cfg["gpu"] = [lead_idx, peer_idx]
         cfg["gpus_asked"] = True
         # #10732: serve exposes only cfg["gpu"] with lead first; ncx interprets --peer-device as a visible CUDA ordinal (1),
         # even for non-contiguous physical indices like [0, 2].

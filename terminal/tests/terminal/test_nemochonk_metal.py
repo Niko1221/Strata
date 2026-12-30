@@ -46,8 +46,8 @@ class Plan(unittest.TestCase):
                 self.assertEqual(p["args"], ["--ctx", "65536"], (gb, build))
                 for flag in ("--mtp", "--mtp-dir", "--mmproj", "--kv", "--elastic", "--gpus", "--gpu-ids", "--promote", "--tier", "--max-running", "--port"):
                     self.assertNotIn(flag, p["args"])
-                self.assertEqual((p["dmtp5"], p["vision"], p["mtp"]), (False, True, False))
-                self.assertNotEqual(p["vision_words"], F.METAL_NO_PICTURES_WORDS)
+                self.assertEqual((p["dmtp5"], p["vision"], p["vision_device"], p["mtp"]), (False, True, "cpu", False))
+                self.assertIn("processor", p["vision_words"])
                 self.assertTrue(p["unified"])
                 self.assertEqual(p["mode"], "metal_unified")
         # #12287: when vision_path is provided on Mac, --vision is passed in args
@@ -113,6 +113,8 @@ class Adopt(unittest.TestCase):
                 self.assertEqual(cfg["backend"], "metal")
                 self.assertEqual(cfg[F.DMTP5_CONFIG_KEY], str(d / F.DMTP5_FILE))
                 self.assertEqual(cfg[F.VISION_CONFIG_KEY], str(d / F.VISION_FILE))
+                self.assertEqual(cfg[F.VISION_DEVICE_KEY], "cpu")
+                self.assertNotIn("drafting", cfg)
             cfg, problems = adopt.plan(family="nemochonk", model="Compact", model_dir=d, data_dir=d / "data", src=d, context=65536, kv=None, model_name="nemochonk-compact", family_def={},
                                        log=d / "x.log", backend="metal", vram_gb=0.0, ram_gb=64.0, drafting="off")
             self.assertEqual(cfg["args"], ["--model", str(d / F.MODEL_FILES["Compact"]), "--ctx", "65536", "--vision", str(d / F.VISION_FILE)])
@@ -128,10 +130,13 @@ class Launcher(unittest.TestCase):
                               S.LaunchSettings(family="nemochonk", context=32768, kv="q4_0", vision="on", mtp="on", tier="C"))
         self.assertEqual(out["args"], ["--model", "/Users/x/NemoChonk-Nano-95B-A7B-Compact.strata", "--ctx", "32768"])
         self.assertEqual(out[F.DMTP5_CONFIG_KEY], "/m/D")                         # serve writes --spec-pack from the key
-        self.assertEqual(out[F.VISION_CONFIG_KEY], "/m/V")                        # #12287: serve writes --vision from the key
-        voff = R.apply_choices({**self.CFG, F.VISION_CONFIG_KEY: "/m/V", "args": [*self.CFG["args"], "--vision", "/m/V"]}, S.LaunchSettings(family="nemochonk", vision="off"))
-        self.assertNotIn(F.VISION_CONFIG_KEY, voff)
-        self.assertIn("--no-vision", voff["args"])
+        self.assertEqual(out[F.VISION_CONFIG_KEY], "/m/V")                       # serve writes --vision from the key (#12287)
+        self.assertEqual(out[F.VISION_DEVICE_KEY], "cpu")
+        voff = R.apply_choices({**self.CFG, F.VISION_CONFIG_KEY: "/m/V", "args": [*self.CFG["args"], "--vision", "/m/V"]},
+                               S.LaunchSettings(family="nemochonk", vision="off"))
+        self.assertEqual(voff["args"], [*self.CFG["args"], "--no-vision"])
+        for key in (F.VISION_CONFIG_KEY, F.VISION_DEVICE_KEY, F.VISION_RAM_KEY):
+            self.assertNotIn(key, voff)
         off = R.apply_choices({**self.CFG, F.DMTP5_CONFIG_KEY: "/m/D", "args": [*self.CFG["args"], "--spec-pack", "/m/D"]}, S.LaunchSettings(family="nemochonk", mtp="off"))
         self.assertEqual(off["args"], self.CFG["args"])
         self.assertNotIn(F.DMTP5_CONFIG_KEY, off)
@@ -169,15 +174,16 @@ class Launcher(unittest.TestCase):
             self.assertEqual(served_on[served_on.index("--kv-resident") + 1], "8192")
             self.assertIn("--kv-grow", served_on)
 
-    def test_the_picture_choice_is_enabled_on_a_mac(self):
+    def test_the_picture_choice_resolves_to_cpu_on_a_mac(self):
         r = object.__new__(R.Runner)
         r.s = S.LaunchSettings(family="nemochonk", vision="on")
-        with mock.patch.object(R.Runner, "nemochonk_on_mac", return_value=True), \
-                mock.patch.object(R.Runner, "nemochonk_vision_device", return_value="gpu"):
-            self.assertEqual(r.resolved_vision(), "gpu")
-            self.assertEqual(r.vision_word(), "gpu")
+        with mock.patch.object(R.Runner, "nemochonk_on_mac", return_value=True):
+            self.assertEqual(r.resolved_vision(), "cpu")
+        r.s = S.LaunchSettings(family="nemochonk", vision="off")
+        with mock.patch.object(R.Runner, "nemochonk_on_mac", return_value=True):
+            self.assertEqual(r.resolved_vision(), "off")
 
-    def test_the_notices_allow_pictures_on_a_mac(self):
+    def test_the_notices_on_a_mac(self):
         s = S.LaunchSettings(family="nemochonk", model="Compact", vision="on", mtp="on")
         text = " | ".join(n.text for n in S.check_nemochonk(s, vram_gb=None, ram_gb=64.0, unified=True, vendor="apple", cards=[]))
         self.assertNotIn("Pictures are not on the Mac yet", text)
@@ -234,6 +240,7 @@ class Install(unittest.TestCase):
                 self.assertTrue(cfg["exe"].endswith(F.METAL_EXE))
                 self.assertEqual(cfg[F.DMTP5_CONFIG_KEY], str(folder / F.DMTP5_FILE))
                 self.assertEqual(cfg[F.VISION_CONFIG_KEY], str(folder / F.VISION_FILE))
+                self.assertEqual(cfg[F.VISION_DEVICE_KEY], "cpu")
                 self.assertEqual(cfg["nemochonk_plan"]["tier_mode"], "A")
                 self.assertEqual(cfg["sampling"], {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005})
 
@@ -241,10 +248,12 @@ class Install(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="strata-nemo-mac-") as td, mock.patch.dict(os.environ, {F.BACKENDS_ENV: "metal"}):
             home_dir = Path(td)
             folder = self.prepare(home_dir)
-            a = ns(models_dir=str(home_dir / "models"), model="Compact", context=65536, vision="no", mtp="off")
+            with open(folder / F.VISION_FILE, "wb") as f:
+                sparse_sized(f, F.FILES[F.VISION_FILE][0])
+            a = ns(models_dir=str(home_dir / "models"), model="Compact", context=65536, vision="yes", mtp="off")
             self.assertEqual(self.run_install(a, home_dir), 0)                    # (download is an AssertionError here: nothing is fetched)
             cfg = json.loads((home_dir / "strata-nemochonk-compact.json").read_text(encoding="utf-8"))
-            self.assertEqual(cfg["args"], ["--model", str(folder / F.MODEL_FILES["Compact"]), "--ctx", "65536"])
+            self.assertEqual(cfg["args"], ["--model", str(folder / F.MODEL_FILES["Compact"]), "--ctx", "65536", "--vision", str(folder / F.VISION_FILE)])
             self.assertNotIn(F.DMTP5_CONFIG_KEY, cfg)
             self.assertFalse((folder / F.DMTP5_FILE).exists())
 
@@ -272,15 +281,16 @@ class Install(unittest.TestCase):
             cfg = json.loads((home_dir / "strata-nemochonk-compact.json").read_text(encoding="utf-8"))
             self.assertEqual(cfg["args"], ["--model", str(folder / F.MODEL_FILES["Compact"]), "--ctx", "65536"])
             self.assertNotIn(F.DMTP5_CONFIG_KEY, cfg)
+            self.assertNotIn(F.VISION_CONFIG_KEY, cfg)
 
-    def test_the_mac_default_fetches_vision_and_dmtp5_shards(self):
+    def test_the_mac_default_fetches_the_vision_and_dmtp5_shards(self):
         with tempfile.TemporaryDirectory(prefix="strata-nemo-mac-") as td, mock.patch.dict(os.environ, {F.BACKENDS_ENV: "metal"}):
             home_dir = Path(td)
             self.prepare(home_dir)
             fetched = []
             with mock.patch.object(strata_setup, "nemochonk_fetch_optional", side_effect=lambda a, n, folder, own, what: fetched.append(n)):
                 self.assertEqual(self.run_install(ns(models_dir=str(home_dir / "models"), model="Compact", context=65536), home_dir), 0)
-            self.assertEqual(fetched, [F.VISION_FILE, F.DMTP5_FILE])               # #12287: Mac fetches both Vision and DMTP5 shards by default
+            self.assertEqual(fetched, [F.VISION_FILE, F.DMTP5_FILE])              # Mac fetches both Vision and DMTP5 (#12287)
 
 
 class Rows(unittest.TestCase):
@@ -301,7 +311,7 @@ class Rows(unittest.TestCase):
         for s in sizes.values():
             self.assertTrue(s["images"])
             self.assertNotEqual(s.get("offered"), False)
-            self.assertNotEqual(s["nemochonk"]["vision_words"], F.METAL_NO_PICTURES_WORDS)
+            self.assertIn("processor", s["nemochonk"]["vision_words"])
             self.assertTrue(s["nemochonk"]["vision"])
             self.assertEqual(s["nemochonk"]["drafting_words"], F.METAL_DRAFTING_WORDS)        # on by default on a Mac
             self.assertTrue(s["nemochonk"]["unified"])
