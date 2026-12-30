@@ -503,10 +503,7 @@ bool PeerExperts::init(const Pack& pack, int dev0, int dev1, int tmax, bool forc
     PCK(cudaSetDevice(dev0));
     prealloc_verify_scratch();
     // direct-mode mailbox (pinned, mapped, visible to both cards) and the per-card call counters
-    direct_ = !pool;  // pool classification synchronizes the host; NCX_PEER_POOL_DIRECT=1 enables mailbox graph in pool mode
-    if (pool) {
-        if (const char* v = std::getenv("NCX_PEER_POOL_DIRECT")) if (std::atoi(v) != 0) direct_ = true;
-    }
+    direct_ = !pool;  // pool classification synchronizes the host, so never poll a mailbox
 #if defined(STRATA_USE_HIP)
     direct_ = false;  // direct-mode mailboxes use CUDA PTX; HIP uses the host-staged/P2P transport
 #endif
@@ -524,7 +521,7 @@ bool PeerExperts::init(const Pack& pack, int dev0, int dev1, int tmax, bool forc
         PCK(cudaMalloc(&d_c1_, 4));
         PCK(cudaMemset(d_c1_, 0, 4));
         const char* ar_env = std::getenv("NCX_PEER_SM120_AR");
-        const bool want_ar = !pool && (!ar_env || std::atoi(ar_env) != 0);
+        const bool want_ar = !ar_env || std::atoi(ar_env) != 0;
         if (want_ar && sm120::peer_ar_init(dev0, dev1, kDirectMaxT, p2p_)) {
             PCK(cudaSetDevice(dev1));
             if (!d_wts1_) PCK(cudaMalloc(&d_wts1_, (size_t)kDirectMaxT * 10u * sizeof(float)));
