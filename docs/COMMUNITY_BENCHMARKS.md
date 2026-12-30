@@ -20,6 +20,8 @@ and their limits. Report what you actually measured and label estimates separate
 
 ## Community reports
 
+- [2026-12-29: AMD Radeon RX 6800 XT 16 GB (gfx1030), Ryzen 7 9700X, 60 GiB RAM, Linux (NixOS)](bench-results/2026-12-29-community-rx-6800xt-qwen4-35b-a3b-balanced/README.md):
+  source build of v0.2.45 (`233fe3b3d`, engine 0.1.97, HIP `q4_lite`), `Qwen4-35B-A3B` Balanced native pack at 131,072-token context through `tools/strata_bench.py --long` against the tuned daily server (`--prefill 8192`, `--kv k8v4`, in-place Q8 packing: 4,281 expert slots, 32,768 KV cells resident): 4K/16K/32K fresh prefill 1,594/1,700/1,708 tok/s, agent decode 80.9 tok/s, agent cache hit 69.5 %; two chat requests failed (a verify copy-stream error and a 301 s silence with engine restart), disclosed in the report.
 - [2026-12-28: NVIDIA RTX 3090 24 GB (sm_86), Ryzen 9 5950X, 96 GB RAM, Windows 11](bench-results/2026-12-28-community-rtx-3090-nemochonk-iq3s/README.md):
   `NemoChonk-Nano-95B-A7B` GSQ-RCO IQ3_S at 1M context: stock `main` (`464a7bde8`) and a custom source build that combines antchonk and open pull requests
   (not stock, not a release), three starts each.
