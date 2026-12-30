@@ -1110,10 +1110,10 @@ class ConvCacheLog:
     INK_DISK_ON = re.compile(r"\[ink-serve\] conversation cache on: .*?, (\d+) conversation file\(s\), ([\d.]+) of ([\d.]+) MiB")
     INK_DISK_WRITE = re.compile(r"\[ink-serve\] slot \d+: conversation of (\d+) tokens written to the conversation cache \([\d.]+ MiB, [\d.]+ s; (\d+) file\(s\), ([\d.]+) of ([\d.]+) MiB\)")
     INK_DISK_READ = re.compile(r"\[ink-serve\] slot \d+: conversation of (\d+) tokens read from the conversation cache")
-    # #10571: strata-nemochonk's own host-RAM conversation cache log lines (ncx_serve.inc).
-    NCX_ON = re.compile(r"\[ncx\] serve: host-RAM conversation cache ON \((\d+) MiB, (\d+) slots")
-    NCX_PARK = re.compile(r"\[ncx\] conv-cache: parked (\d+) tokens .*?slots=(\d+)/(\d+)\s+used=([\d.]+)/(\d+)\s+MiB(?:\s+evictions=(\d+))?")
-    NCX_RESTORE = re.compile(r"\[ncx\] conv-cache: restored (\d+) tokens")
+    # NemoChonk logs the same host-RAM cache events under [ncx] and [metal] (#10571, #11803).
+    NCX_ON = re.compile(r"\[(?:ncx|metal)\] serve: host-RAM conversation cache ON \((\d+) MiB, (\d+) slots")
+    NCX_PARK = re.compile(r"\[(?:ncx|metal)\] conv-cache: parked (\d+) tokens .*?slots=(\d+)/(\d+)\s+used=([\d.]+)/(\d+)\s+MiB(?:\s+evictions=(\d+))?")
+    NCX_RESTORE = re.compile(r"\[(?:ncx|metal)\] conv-cache: restored (\d+) tokens")
 
     def __init__(self):
         self.key, self.pos = None, 0
@@ -1236,7 +1236,7 @@ class ConvCacheLog:
             if "[ink-serve]" in line:
                 self._ink_line(line, now)
                 continue
-            if "[ncx] " in line:
+            if "[ncx] " in line or "[metal] conv-cache:" in line or "[metal] serve: host-RAM conversation cache" in line:
                 self._ncx_line(line, now)
                 continue
             if "conversation cache:" not in line:
