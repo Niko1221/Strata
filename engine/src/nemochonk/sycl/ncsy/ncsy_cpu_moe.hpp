@@ -19,6 +19,7 @@ namespace ncsy {
 
 struct CpuMoeJob {
     const uint8_t* slab = nullptr;
+    const uint8_t* w2_ptr = nullptr; // non-null for split GGUF Tier-3 file mmap (else slab + w2_off)
     uint32_t w2_off = 0;
     uint8_t w1_code = 0;
     uint8_t w2_code = 0;
@@ -48,9 +49,11 @@ bool cpu_supports_avx2();
 void cpu_fwht128_buf(float* x, int nblocks);
 void cpu_post128_relu2_fwht(float* h, bool do_fwht);
 void cpu_rows_dot_avx2(const CpuMoeTables& T, int code, const uint8_t* base, int rows, int K,
-                       int r0, int nrows, const float* x, float* out, const int* nz8, int nnz8);
+                       int r0, int nrows, const float* x, float* out, const int* nz8, int nnz8,
+                       const uint8_t* nz32 = nullptr);
 void cpu_rows_dot_scalar(const CpuMoeTables& T, int code, const uint8_t* base, int rows, int K,
-                         int r0, int nrows, const float* x, float* out, const int* nz8, int nnz8);
+                         int r0, int nrows, const float* x, float* out, const int* nz8, int nnz8,
+                         const uint8_t* nz32 = nullptr);
 
 // Persistent low-latency CPU expert pool with async submit() + wait() for GPU overlap.
 class CpuMoePool {
@@ -100,9 +103,10 @@ private:
     int total_items_ = 0;
     int p1_total_ = 0;
 
-    // Per-job intermediate hidden buffer [njobs][4096] and sparse non-zero 8-group index list [njobs][512]
+    // Per-job intermediate hidden buffer [njobs][4096], sparse non-zero 8-group list [njobs][512], and 32-group bitmap [njobs][128]
     std::vector<float> h_buf_;
     std::vector<int> nz8_buf_;
+    std::vector<uint8_t> nz32_buf_;
     std::atomic<int> nnz8_[MAX_JOBS];
     std::atomic<int> p1_left_[MAX_JOBS];
     std::atomic<int> p1_done_jobs_{0};

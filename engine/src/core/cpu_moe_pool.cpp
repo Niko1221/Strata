@@ -216,6 +216,12 @@ void CpuMoeMissPool::configure(const CpuMoeActivationPlan& plan, double link_gbs
     acc_rows_         = 0;
     acc_win_          = 0;
     updates_          = 0;
+    slow_dma_streak_  = 0;
+    dma_reprobe_wait_ = false;
+    dma_reprobe_trial_= false;
+    reprobe_countdown_= 0;
+    reprobe_interval_ = 256;
+    prev_hybrid_frac_ = clamp01(plan.initial_pcie_frac < 0.99 ? plan.initial_pcie_frac : 0.55);
 }
 
 int CpuMoeMissPool::current_pcie_num() const noexcept {
@@ -238,6 +244,21 @@ double CpuMoeMissPool::on_window(double ms_run, int64_t jobs, double cur_frac,
     if (out_dma_won != nullptr) *out_dma_won = false;
     if (!calib_on_) return -1.0;
 
+    // A10 (#11311): when settled on pure DMA after 2 slow readings, count down 256..1024 windows
+    // and then temporarily restore the previous hybrid share for 12 windows to test whether CPU recovered.
+    if (dma_reprobe_wait_) {
+        mark(ms_run, jobs);
+        if (--reprobe_countdown_ > 0) return -1.0;
+        dma_reprobe_wait_ = false;
+        dma_reprobe_trial_ = true;
+        acc_ms_ = 0.0;
+        acc_jobs_ = 0;
+        acc_rows_ = 0;
+        acc_win_ = 0;
+        cur_pcie_frac_ = prev_hybrid_frac_;
+        return std::fabs(cur_pcie_frac_ - cur_frac) < 0.025 ? -1.0 : cur_pcie_frac_;
+    }
+
     const double d_ms = ms_run - mark_ms_;
     const int64_t d_jobs = jobs - mark_jobs_;
     mark(ms_run, jobs);
@@ -246,16 +267,30 @@ double CpuMoeMissPool::on_window(double ms_run, int64_t jobs, double cur_frac,
     acc_rows_ += std::max(1, active_batch_rows);
     ++acc_win_;
 
-    // Fast initial convergence: 8 windows in batch mode (high misses/window) or 12 in C1; then 36 / 48.
+    // Fast initial convergence: 8 windows in batch mode (high misses/window) or 12 in C1; confirm a first slow
+    // reading in another fast window (12/8) before switching to pure DMA; steady-state updates every 32/48.
+    // #11304: If the CPU pool is severely stalled (>= 1.5s spent across >= 3 windows and >= 32 jobs on the
+    // very first calibration pass, e.g. contended/pagefile-bound host CPU at 2-8 tok/s), evaluate immediately
+    // instead of forcing ~48 seconds of stall before switching to PCIe DMA.
     const int first_win = (batch_slots_ >= 2 || active_batch_rows >= 4) ? 8 : 12;
     const int later_win = (batch_slots_ >= 2 || active_batch_rows >= 4) ? 32 : 48;
-    const int need_win = (updates_ == 0) ? first_win : later_win;
-    if (acc_win_ < need_win) return -1.0;
+    const int need_win = dma_reprobe_trial_ ? 12 : ((updates_ == 0 || slow_dma_streak_ == 1) ? first_win : later_win);
+    const bool cpu_stalling = (!dma_reprobe_trial_ && updates_ == 0 && acc_win_ >= 3 && acc_jobs_ >= 32 && acc_ms_ >= 1500.0);
+    if (!cpu_stalling) {
+        if (acc_win_ < need_win) return -1.0;
 
-    // Require enough missed experts to get a clean CPU throughput reading.
-    if (acc_jobs_ < 240) {
-        if (acc_win_ >= 2000) calib_on_ = false;
-        return -1.0;
+        // Require enough missed experts to get a clean CPU throughput reading.
+        if (acc_jobs_ < (dma_reprobe_trial_ ? 64 : 240)) {
+            if (dma_reprobe_trial_ && acc_win_ >= 64) {
+                dma_reprobe_trial_ = false;
+                dma_reprobe_wait_ = true;
+                reprobe_countdown_ = reprobe_interval_;
+                cur_pcie_frac_ = 1.0;
+                return std::fabs(1.0 - cur_frac) < 0.025 ? -1.0 : 1.0;
+            }
+            if (acc_win_ >= 2000) calib_on_ = false;
+            return -1.0;
+        }
     }
 
     const double tc_us = acc_ms_ * 1000.0 / (double) acc_jobs_;
@@ -264,37 +299,46 @@ double CpuMoeMissPool::on_window(double ms_run, int64_t jobs, double cur_frac,
     acc_jobs_ = 0;
     acc_rows_ = 0;
     acc_win_ = 0;
-    if (++updates_ >= 3) calib_on_ = false;
+    const bool was_trial = dma_reprobe_trial_;
+    dma_reprobe_trial_ = false;
+    if (!was_trial) ++updates_;
 
     if (!(tc_us > 1.0) || !(blob_bytes_ > 0.0) || !(link_gbs_ > 0.0)) return -1.0;
 
     // Effective expert-byte throughput of the CPU pool (GB/s of distinct missed expert blobs).
-    // In batched windows (C8/C16/C32), each distinct missed expert serves multiple tokens while being
-    // read once from RAM, and GPU PCIe staging also copies each distinct blob once -- so both sides
-    // amortize blob bytes identically and link_gbs vs cpu_gbs remains directly comparable!
     const double cpu_gbs = blob_bytes_ / (tc_us * 1e-6) / 1e9;
     const double ceiling = (discrete_ && !defaults_026_) ? thr_.share_ceiling : strata::kPcieCeilingShipped;
 
-    // Self-calibration guard for fast PCIe 4/5 links (>= cpu_off_link_gbs):
-    // When the host CPU pool is substantially slower than the PCIe link AND the window is narrow enough
-    // that PCIe staging can absorb all misses without overflowing staging_cap, shift to 100% GPU PCIe DMA
-    // so concurrent CPU-miss execution NEVER slows down a fast PCIe 5.0 link!
-    // Conversely, under wide batches (C8/C16/C32 where active_batch_rows > batch_dma_max_rows), per-layer
-    // misses exceed staging_cap so keeping CPU workers concurrently active ALWAYS adds throughput.
+    const bool link_beats_cpu = (link_gbs_ >= 20.0)
+        ? (link_gbs_ >= thr_.fast_link_ratio * cpu_gbs && (cpu_gbs < 18.0 || link_gbs_ >= 1.35 * cpu_gbs))
+        : (link_gbs_ >= 1.50 * cpu_gbs);
     const bool fast_dma_wins = discrete_ && !defaults_026_ && !force_cpu_on_ &&
                                link_gbs_ >= thr_.cpu_off_link_gbs &&
                                avg_rows <= (double) thr_.batch_dma_max_rows &&
-                               link_gbs_ >= thr_.fast_link_ratio * cpu_gbs &&
-                               (cpu_gbs < 18.0 || link_gbs_ >= 1.35 * cpu_gbs);
+                               link_beats_cpu;
 
     double next_frac = 0.0;
     if (fast_dma_wins) {
-        next_frac = 1.0;
-        calib_on_ = false;   // settled on pure DMA; no further CPU misses needed
-        if (out_dma_won != nullptr) *out_dma_won = true;
+        ++slow_dma_streak_;
+        if (was_trial || cpu_stalling || slow_dma_streak_ >= 2) {
+            next_frac = 1.0;
+            dma_reprobe_wait_ = true;
+            reprobe_countdown_ = reprobe_interval_;
+            if (was_trial) reprobe_interval_ = std::min(reprobe_interval_ * 2, 1024);
+            if (out_dma_won != nullptr) *out_dma_won = true;
+        } else {
+            // First slow reading: keep hybrid share and verify with one more reading before dropping CPU.
+            next_frac = strata::pcie_share_for(link_gbs_, cpu_gbs, ceiling, k_rule_on_);
+            next_frac = std::min(ceiling, std::max(thr_.share_floor, next_frac));
+            prev_hybrid_frac_ = next_frac;
+        }
     } else {
+        slow_dma_streak_ = 0;
+        reprobe_interval_ = 256;
         next_frac = strata::pcie_share_for(link_gbs_, cpu_gbs, ceiling, k_rule_on_);
         next_frac = std::min(ceiling, std::max(thr_.share_floor, next_frac));
+        prev_hybrid_frac_ = next_frac;
+        if (!was_trial && updates_ >= 3) calib_on_ = false;
     }
 
     if (out_tc_us != nullptr) *out_tc_us = tc_us;

@@ -32,11 +32,8 @@ are all read from the tree given at --repo. Hardcoded values exist only as
 fallback when a parse fails; each wired feature records gate_source
 ("live" or "fallback") and audit_matrix_invariants reports fallbacks.
 
-Engine-target boundaries are kept strict: strata (the main engine),
-strata-q4-lite (the separate .strata v1.1 engine built by
-engine/src/q4lite/CMakeLists.txt add_executable(strata-q4-lite ...), NOT
-strata with -DSTRATA_GEOMETRY=q4_lite), strata-inkling (engine/src/inkling2)
-and strata-hy4 (engine/src/hy4flash).
+The main engine (strata) supports the q4_lite geometry. Check environment
+switches against the selected executable, including strata-inkling and strata-hy4.
 """
 
 from __future__ import annotations
@@ -50,7 +47,7 @@ from typing import Any
 
 SCHEMA_VERSION = "CapabilityMatrix_v1"
 DEFAULT_REPO = Path(__file__).resolve().parents[2]
-ENGINE_TARGETS = ("strata", "strata-q4-lite", "strata-inkling", "strata-hy4")
+ENGINE_TARGETS = ("strata", "strata-inkling", "strata-hy4")
 PRECISION_TIERS = ("tier1_exact", "tier2_quality_gated", "n/a")
 GEOMETRY_GATES = ("q4_lite", "any")
 ON_GATE_FAILURES = ("hard_error", "silent_fallback", "disabled", "stderr_warning")
@@ -580,21 +577,6 @@ def _catalog() -> list[dict[str, Any]]:
             ],
         },
         {
-            "id": "STRATA_Q4_MONOMOE",
-            "name": "Q4 monomoe routing (q4-lite engine only)",
-            "engine_target": "strata-q4-lite", "env_switches": ["STRATA_Q4_MONOMOE"],
-            "geometry_gate": "q4_lite", "verify_max_t_min": None, "quant": "any",
-            "precision_tier": "tier2_quality_gated", "on_gate_failure": "disabled",
-            "default_behavior": "belongs to the separate strata-q4-lite engine (engine/src/q4lite/CMakeLists.txt add_executable(strata-q4-lite ...), the .strata v1.1 Qwen4-35B-A3B engine); passing it to --engine strata is a wrong-engine-target flag. q4_engine.cu branches on CUDART_VERSION >= 13000 for the WHILE-loop conditional graph node.",
-            "compile_gate": {"arch_min": None, "requires_a_suffix": False, "cudart_min": None, "target": None, "cmake_option": None},
-            "runtime_gate": {"arch_exact_or_min": None, "cc_exact_any": None, "driver_api": None, "driver_min": None, "driver_gate": None},
-            "probe_files": ["engine/src/q4lite/q4_arch_switches.hpp", "engine/src/q4lite/CMakeLists.txt"],
-            "evidence": [
-                ("engine/src/q4lite/q4_arch_switches.hpp", r"STRATA_Q4_MONOMOE"),
-                ("engine/src/q4lite/CMakeLists.txt", r"add_executable\(strata-q4-lite\b"),
-            ],
-        },
-        {
             "id": "STRATA_GREEN_PREFILL_SMS",
             "name": "green-context prefill SM budget",
             "engine_target": "strata", "env_switches": ["STRATA_GREEN_PREFILL_SMS"],
@@ -905,7 +887,6 @@ def extract_capability_matrix(repo_root: str | Path) -> dict[str, Any]:
     defaults026_src = _read(repo, "engine/include/strata/core/defaults_026.hpp")
     setup_py = _read(repo, "terminal/setup.py")
     settings_src = _read(repo, "terminal/data/settings-register.json")
-    q4_cmake = _read(repo, "engine/src/q4lite/CMakeLists.txt")
     generate = _read(repo, "engine/src/program/generate.cpp")
 
     sources = {
@@ -924,7 +905,6 @@ def extract_capability_matrix(repo_root: str | Path) -> dict[str, Any]:
         "engine/include/strata/core/defaults_026.hpp": defaults026_src,
         "terminal/setup.py": setup_py,
         "terminal/data/settings-register.json": settings_src,
-        "engine/src/q4lite/CMakeLists.txt": q4_cmake,
         "engine/src/program/generate.cpp": generate,
     }
     missing = sorted(p for p, s in sources.items() if not s)
@@ -941,7 +921,6 @@ def extract_capability_matrix(repo_root: str | Path) -> dict[str, Any]:
 
     fused = _read(repo, "engine/src/kernels/cuda/fused_gr.cu")
     gr_facts = parse_gr_lock(fused)
-    q4_engine = _read(repo, "engine/src/q4lite/q4_engine.cu")
     build_facts: dict[str, Any] = {
         "strata_pf_fp4_sources": cmake_facts["strata_pf_fp4_sources"],
         "strata_pf_fp4_line": cmake_facts["strata_pf_fp4_line"],
@@ -957,8 +936,6 @@ def extract_capability_matrix(repo_root: str | Path) -> dict[str, Any]:
         "gr_ssp4_locked_line": gr_facts["gr_ssp4_locked_line"],
         "gr_down_q8_fast_kernel_line": gr_facts["gr_down_q8_fast_kernel_line"],
         "gr_down_q8_fast_kernel_locked": gr_facts["gr_down_q8_fast_kernel_locked"],
-        "q4lite_executable_line": _line_of(q4_cmake, r"add_executable\(strata-q4-lite\b"),
-        "q4_engine_conditional_graph_line": _line_of(q4_engine, r"CUDART_VERSION >= 13000"),
         "settings_register_keys": len(setting_names),
     }
 
@@ -1498,8 +1475,8 @@ def synthetic_matrix() -> dict[str, Any]:
                                    "quant_family": ["nvfp4"],
                                    "compile_gate": {"arch_min": None, "requires_a_suffix": True, "cudart_min": [13, 0],
                                                     "target": "strata_pf_fp4", "cmake_option": "strata_pf_fp4 target"}},
-        "STRATA_Q4_MONOMOE": feat("STRATA_Q4_MONOMOE", "q4-lite monomoe", "STRATA_Q4_MONOMOE",
-                                  target="strata-q4-lite", tier="tier2_quality_gated"),
+        "STRATA_INK_FAST_KERNELS": feat("STRATA_INK_FAST_KERNELS", "Inkling fast kernels", "STRATA_INK_FAST_KERNELS",
+                                        target="strata-inkling", tier="tier2_quality_gated"),
         "STRATA_SLOT_SLIM": feat("STRATA_SLOT_SLIM", "slot slim", "STRATA_SLOT_SLIM"),
         "STRATA_DMA_BATCH": {**feat("STRATA_DMA_BATCH", "dma batch", "STRATA_DMA_BATCH",
                                     evidence=("engine/include/strata/core/dma_batch.hpp", 68)),

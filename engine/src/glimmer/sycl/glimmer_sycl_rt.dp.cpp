@@ -654,7 +654,9 @@ cudaError_t malloc_device(void** ptr, size_t bytes) noexcept {
     try {
         const int d = current_device();
         auto& q = queue_of(d);
-        void* p = sycl::aligned_alloc_device(256, std::max<size_t>(bytes, 256u), q);
+        // Pad +64 trailing bytes (rounded to 256 B) so Wave-3 raw GGUF gather loads never read past allocation end.
+        const size_t padded_bytes = ((std::max<size_t>(bytes, 1u) + 64u) + 255u) & ~size_t{255u};
+        void* p = sycl::aligned_alloc_device(256, padded_bytes, q);
         if (!p) return cudaErrorMemoryAllocation;
         {
             std::lock_guard<std::mutex> lk(rt().alloc_mu);

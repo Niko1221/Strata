@@ -267,7 +267,7 @@ class Kind(unittest.TestCase):
         have = {"arch": "hy4flash", "drafter": "dfly2", "images": "1"}
         with mock.patch.object(hy4_kind, "probe", return_value=have):
             self.assertEqual(hy4_kind.engine_args(cfg, "x", announce=False), self.BASE + ["--vision", "v.strata"] + self.SR + ["--draft", "dfly2"])
-            self.assertEqual(hy4_kind.engine_args({**cfg, "drafting": "off"}, "x", announce=False), self.BASE + ["--vision", "v.strata"] + self.SR)
+            self.assertEqual(hy4_kind.engine_args({**cfg, "drafting": "off"}, "x", announce=False), self.BASE + ["--vision", "v.strata"] + self.SR + ["--draft", "off"])
             off = hy4_kind.engine_args({**cfg, "args": cfg["args"] + ["--session-reuse", "0"]}, "x", announce=False)       # an explicit 0 stays
             self.assertEqual(off.count("--session-reuse"), 1)
             self.assertEqual(off[off.index("--session-reuse") + 1], "0")

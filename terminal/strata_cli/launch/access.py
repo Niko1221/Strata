@@ -418,7 +418,9 @@ def kept_key(name: str | None = None) -> str | None:
 def mask_key(key: str | None) -> str:
     if not key:
         return "off"
-    return key[:10] + "•" * 8 if len(key) > 12 else "•" * 8
+    if key.startswith("sk-strata-") and len(key) > 12:
+        return key[:10] + "•" * 8
+    return "•" * 8
 
 
 # ----------------------------------------------------------------------------------------------- the quick tunnel

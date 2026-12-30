@@ -18,7 +18,7 @@
 #   --release-tag TAG    the release, for example v0.2.7; the image version is the tag without the leading v
 #   --source DIR|URL     use this folder or URL (with strata-feed.json, its .sig and the archives) instead of the GitHub release
 #   --version V          image version (default: the tag without v)
-#   --flavors LIST       comma separated (default: all that the release has: cuda13 cuda12 rocm-gfx120x rocm-gfx110x rocm-gfx1151 rocm-igpu sycl)
+#   --flavors LIST       comma separated (default: all that the release has: cuda13 cuda12 rocm-gfx120x rocm-gfx110x rocm-gfx103x rocm-gfx1151 rocm-igpu sycl)
 #   --image NAME         image repository (default ghcr.io/niko1221/strata)
 #   --work DIR           where packages are unpacked (default a temporary folder, removed at the end)
 #   --push               push the images (default: build only)
@@ -62,7 +62,7 @@ trap cleanup EXIT
 
 built=""
 # one flavor at a time: the package is deleted after its image is built, so the disk never holds more than one
-flavor_list=${flavors:-cuda13,cuda12,rocm-gfx120x,rocm-gfx110x,rocm-gfx1151,rocm-igpu,sycl}
+flavor_list=${flavors:-cuda13,cuda12,rocm-gfx120x,rocm-gfx110x,rocm-gfx103x,rocm-gfx1151,rocm-igpu,sycl}
 for flavor in $(echo "$flavor_list" | tr ',' ' '); do
   echo "=== $flavor"
   src_arg="--release-tag $tag"; [ -n "$source" ] && src_arg="--source $source"
@@ -70,7 +70,7 @@ for flavor in $(echo "$flavor_list" | tr ',' ' '); do
   $PY "$here/fetch-engines.py" --out "$work" --skip-missing --flavors "$flavor" $src_arg > "$work/.fetch.out"
   line=$(tail -1 "$work/.fetch.out")
   bflavor=$(echo "$line" | cut -f2); folder=$(echo "$line" | cut -f3); hy4_folder=$(echo "$line" | cut -f4); ink_folder=$(echo "$line" | cut -f5)
-  ling_folder=$(echo "$line" | cut -f6); q4_folder=$(echo "$line" | cut -f7); nc_folder=$(echo "$line" | cut -f8); gl_folder=$(echo "$line" | cut -f9)
+  ling_folder=$(echo "$line" | cut -f6); q4_folder=$(echo "$line" | cut -f7); nc_folder=$(echo "$line" | cut -f8); gl_folder=$(echo "$line" | cut -f9); ds_folder=$(echo "$line" | cut -f10)
   if [ "$folder" = "SKIP" ] || [ -z "$folder" ]; then echo "$flavor: no package in this release, skipped"; continue; fi
   img="$image:$version-$flavor"
   set -- --flavor "$bflavor" --engine "$folder" --tag "$img" --version "$version" --repo "$repo"
@@ -92,6 +92,9 @@ for flavor in $(echo "$flavor_list" | tr ',' ' '); do
   if [ -n "$gl_folder" ] && [ -d "$gl_folder" ]; then
     set -- "$@" --shape-engine "glimmer:$gl_folder"          # Muse-Glimmer 1.5 30B: strata-glimmer (0.2.38)
   fi
+  if [ -n "$ds_folder" ] && [ -d "$ds_folder" ]; then
+    set -- "$@" --shape-engine "dsv41:$ds_folder"            # DeepSeek-V4.1-Flash-1214: strata-dsv41 (0.2.39)
+  fi
   "$here/build.sh" "$@"
   [ -n "$latest" ] && docker tag "$img" "$image:latest-$flavor"
   # the image starts and its Terminal runs (no GPU needed for this)
@@ -103,6 +106,7 @@ for flavor in $(echo "$flavor_list" | tr ',' ' '); do
   [ -n "$q4_folder" ] && rm -rf "$q4_folder"
   [ -n "$nc_folder" ] && rm -rf "$nc_folder"
   [ -n "$gl_folder" ] && rm -rf "$gl_folder"
+  [ -n "$ds_folder" ] && rm -rf "$ds_folder"
   if [ -n "$push" ]; then
     docker push "$img"
     [ -n "$latest" ] && docker push "$image:latest-$flavor"

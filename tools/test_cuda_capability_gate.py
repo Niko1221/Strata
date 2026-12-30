@@ -197,13 +197,13 @@ class TestPlanSemantics(unittest.TestCase):
         self.assertIn("STRATA_PF_MXFP8_MOE", rep["active_features"])
         self.assertNotIn("STRATA_PF_MXFP8_MOE", _ids(rep["silently_ignored_flags"]))
 
-    def test_wrong_engine_target_q4_monomoe(self):
-        rep = gate.evaluate_plan(self.matrix, _plan(geometry="q4_lite", env={"STRATA_Q4_MONOMOE": "1"}))
-        self.assertIn("STRATA_Q4_MONOMOE", _ids(rep["wrong_engine_target_flags"]))
+    def test_wrong_engine_target_inkling_fast_kernels(self):
+        rep = gate.evaluate_plan(self.matrix, _plan(env={"STRATA_INK_FAST_KERNELS": "1"}))
+        self.assertIn("STRATA_INK_FAST_KERNELS", _ids(rep["wrong_engine_target_flags"]))
         self.assertFalse(rep["ok"])
         rep = gate.evaluate_plan(
             self.matrix,
-            _plan(engine="strata-q4-lite", geometry="q4_lite", env={"STRATA_Q4_MONOMOE": "1"}),
+            _plan(engine="strata-inkling", env={"STRATA_INK_FAST_KERNELS": "1"}),
         )
         self.assertEqual(rep["wrong_engine_target_flags"], [])
         self.assertTrue(rep["ok"], rep["summary"])

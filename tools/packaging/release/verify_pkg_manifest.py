@@ -17,6 +17,11 @@ import os
 import re
 import sys
 
+_PACK_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _PACK_DIR not in sys.path:
+    sys.path.insert(0, _PACK_DIR)
+import hip_runtime_check  # noqa: E402
+
 GLIBC_RE = re.compile(rb"GLIBC_(\d+)\.(\d+)")
 DEFAULT_FLOOR = {"linux-x86_64": "2.35", "linux-aarch64": "2.38"}
 
@@ -46,7 +51,8 @@ def elf_glibc(path):
     return found
 
 
-def check_folder(root, expect_files=0, expect_exe="", glibc_max="", floors=None, no_glibc=False):
+def check_folder(root, expect_files=0, expect_exe="", glibc_max="", floors=None, no_glibc=False,
+                 hip_probe=False, require_gpu=False):
     """-> (problems, info lines)."""
     man_path = os.path.join(root, "engine-component.json")
     with open(man_path, encoding="utf-8-sig") as f:
@@ -85,6 +91,22 @@ def check_folder(root, expect_files=0, expect_exe="", glibc_max="", floors=None,
             if found > floor:
                 bad.append("%s needs GLIBC_%d.%d, above the floor %s" % (rel, found[0], found[1], gmax))
         info.append("GLIBC max needed by the ELF files of this package: %d.%d (floor %s)" % (worst[0], worst[1], gmax))
+    if plat.startswith("linux") and man.get("backend") == "hip":
+        bad += hip_runtime_check.check_folder(root)
+        if hip_probe:
+            probe_bad, probe_info = hip_runtime_check.probe_folder(root, require_gpu=require_gpu)
+            bad += probe_bad
+            if probe_info.get("ok"):
+                info.append("HIP probe ok (hsa_init=0, hip_devices=%s, rocr=%s)" % (
+                    probe_info.get("device_count"), probe_info.get("rocr_build_id", "unknown")))
+            elif probe_info.get("skipped_no_kfd") and not probe_bad:
+                info.append("HIP probe skipped (/dev/kfd absent)")
+    if plat in ("windows-x86_64", "linux-x86_64") and man.get("backend") == "sycl" and man.get("shape") == "q4_lite":
+        archs = [str(a) for a in (man.get("archs") or [])]
+        if "spir64" not in archs and "intel-arc" not in archs:
+            missing_bmg = [a for a in ("bmg-g31", "bmg-g21") if a not in archs]
+            if missing_bmg:
+                bad.append("%s sycl q4_lite package archs %s missing %s (build with --aot bmg-g31,bmg-g21)" % (plat, archs, ", ".join(missing_bmg)))
     ent = man.get("entrypoint")
     ent_sha = sha(os.path.join(root, ent)) if ent and os.path.isfile(os.path.join(root, ent)) else "-"
     info.append("PKG-SHA manifest %s  entrypoint %s %s" % (sha(man_path), ent, ent_sha))
@@ -101,9 +123,12 @@ def main(argv=None):
     ap.add_argument("--plan", help="release plan: its glibc_floor per platform")
     ap.add_argument("--glibc-max", default="", help="highest GLIBC_x.y any ELF file may need (overrides the floor)")
     ap.add_argument("--no-glibc", action="store_true")
+    ap.add_argument("--hip-probe", action="store_true", help="for Linux HIP packages: run isolated env -i hsa_init() + hipGetDeviceCount() probe")
+    ap.add_argument("--require-gpu", action="store_true", help="with --hip-probe: fail if /dev/kfd is absent or hipGetDeviceCount() < 1")
     a = ap.parse_args(argv)
     floors = json.load(open(a.plan, encoding="utf-8")).get("glibc_floor") if a.plan else None
-    bad, info = check_folder(a.folder, a.expect_files, a.expect_exe, a.glibc_max, floors, a.no_glibc)
+    bad, info = check_folder(a.folder, a.expect_files, a.expect_exe, a.glibc_max, floors, a.no_glibc,
+                             hip_probe=a.hip_probe, require_gpu=a.require_gpu)
     print("\n".join(info))
     if bad:
         print("PKG-MANIFEST-FAILED")

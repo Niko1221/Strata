@@ -2,6 +2,7 @@
 
 // src/core/layer.cpp - the GDN layer, composed.  See the header for the operation order and its traps.
 #include "strata/core/layer.hpp"
+#include "strata/core/hip_ttm_budget.hpp"
 #include "strata/core/host_ranges.hpp"
 #include "strata/core/kv_lazy.hpp"
 #include "strata/core/slot_kv_vmm.hpp"
@@ -54,6 +55,7 @@
 #include <type_traits>
 #ifndef _WIN32
 #include <sys/mman.h>
+#include <unistd.h>
 #else
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -636,10 +638,57 @@ uint64_t g_kv_host_bytes = 0;
 // staging buffers. Elsewhere cudaHostAlloc stays first. Either way the other method is the fallback when the first
 // is refused. STRATA_KV_HOST_REGISTER=1/0 forces registering first or cudaHostAlloc first. Like the cudaHostAlloc
 // copy it lives as long as the process.
+#if defined(__linux__) && (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906))
+// #10733: ROCm libamdhip64 can segfault instead of returning OOM when pinned host KV
+// exceeds the Linux AMDGPU TTM page limit (~50% RAM by default).  Query ttm.pages_limit
+// (falling back to 50% physical RAM) and keep a safe margin before calling hipHostAlloc /
+// hipHostRegister so oversized contexts fail cleanly with an actionable OOM message.
+static uint64_t hip_linux_ttm_pin_cap_bytes() {
+    uint64_t limit = 0;
+    if (std::FILE* f = std::fopen("/sys/module/ttm/parameters/pages_limit", "r")) {
+        unsigned long long pages = 0;
+        if (std::fscanf(f, "%llu", &pages) == 1 && pages > 0 && pages < (1ull << 48)) {
+            limit = (uint64_t) pages * 4096ull;
+        }
+        std::fclose(f);
+    }
+    if (limit == 0) {
+        const long phys_pages = sysconf(_SC_PHYS_PAGES);
+        const long page_sz = sysconf(_SC_PAGESIZE);
+        if (phys_pages > 0 && page_sz > 0) {
+            limit = ((uint64_t) phys_pages * (uint64_t) page_sz) / 2ull;
+        }
+    }
+    if (limit == 0) return 0;
+    const uint64_t margin = std::max<uint64_t>(1024ull << 20, limit / 8ull);
+    return limit > margin ? (limit - margin) : 0;
+}
+static std::atomic<uint64_t> g_hip_kv_pinned_bytes{0};
+#endif
+
 uint8_t* kv_host_alloc(uint64_t bytes) {
+#if defined(__linux__) && (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906))
+    {
+        const uint64_t cap = hip_linux_ttm_pin_cap_bytes();
+        const uint64_t cur = g_hip_kv_pinned_bytes.load(std::memory_order_relaxed);
+        if (cap > 0 && (bytes > cap || cur + bytes > cap)) {
+            std::fprintf(stderr,
+                         "strata: KV streaming: requested %.2f GiB (+ %.2f GiB already pinned) exceeds Linux AMDGPU TTM pin ceiling (%.2f GiB); "
+                         "lower --max-context or raise ttm.pages_limit (#10733)\n",
+                         (double) bytes / 1073741824.0, (double) cur / 1073741824.0, (double) cap / 1073741824.0);
+            return nullptr;
+        }
+    }
+#endif
     auto host_alloc = [](uint64_t n) -> uint8_t* {
         uint8_t* h = nullptr;
-        if (strata::core::host_alloc_guarded((void**) &h, n, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess) return h;
+        if (strata::core::host_alloc_guarded((void**) &h, n, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess) {
+#if defined(__linux__) && (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906))
+            g_hip_kv_pinned_bytes.fetch_add(n, std::memory_order_relaxed);
+            strata::core::hip_ttm_kv_pinned_bytes().fetch_add(n, std::memory_order_relaxed);
+#endif
+            return h;
+        }
         (void) cudaGetLastError();
         return nullptr;
     };
@@ -673,6 +722,10 @@ uint8_t* kv_host_alloc(uint64_t bytes) {
             munmap(m, (size_t) n);
             return nullptr;
         }
+#if defined(__linux__) && (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906))
+        g_hip_kv_pinned_bytes.fetch_add(n, std::memory_order_relaxed);
+        strata::core::hip_ttm_kv_pinned_bytes().fetch_add(n, std::memory_order_relaxed);
+#endif
         static bool said = false;
         if (!said) {
             std::fprintf(stderr, "strata: KV streaming: the host copy is pinned with cudaHostRegister\n");
@@ -707,6 +760,7 @@ void kv_lazy_refresh_min_cells() {
 }
 
 bool kv_host_lazy_env() {
+    if (g_kv_host_lazy_auto == 0) return false;
     const char* e = std::getenv("STRATA_KV_HOST_LAZY");
     if (e != nullptr && e[0] != '\0') {
         if (e[0] != '1') return false;
@@ -730,23 +784,70 @@ bool kv_host_lazy_env() {
 
 // Kernels address the host copy by its host pointer (UVA): each registration must map at the identical address and
 // is noted in host_ranges so HIP async copies never span two separate registrations.
+static int kv_pin_test_fail_mode() {
+    const char* e = std::getenv("STRATA_TEST_KV_PIN_FAIL");
+    if (e == nullptr || e[0] == '\0') return 0;
+    if (std::strcmp(e, "lazy") == 0) return 1;
+    if (std::strcmp(e, "both") == 0) return 2;
+    return 0;
+}
+
 bool kv_lazy_register(uint8_t* p, uint64_t n) {
-    void* dp = nullptr;
-    if (cudaHostRegister(p, static_cast<size_t>(n), cudaHostRegisterPortable | cudaHostRegisterMapped) != cudaSuccess) {
-        (void) cudaGetLastError();
+    if (kv_pin_test_fail_mode() >= 1) {
+        std::fprintf(stderr, "strata: KV streaming: lazy pin registration failed for %.1f MiB (STRATA_TEST_KV_PIN_FAIL)\n",
+                     static_cast<double>(n) / 1048576.0);
         return false;
     }
-    if (cudaHostGetDevicePointer(&dp, p, 0) != cudaSuccess || dp != static_cast<void*>(p)) {
+#if defined(__linux__) && (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906))
+    {
+        const uint64_t cap = hip_linux_ttm_pin_cap_bytes();
+        const uint64_t cur = g_hip_kv_pinned_bytes.load(std::memory_order_relaxed);
+        if (cap > 0 && (n > cap || cur + n > cap)) {
+            std::fprintf(stderr,
+                         "strata: KV streaming: lazy pin %.2f GiB (+ %.2f GiB pinned) exceeds Linux AMDGPU TTM pin ceiling (%.2f GiB) (#10733)\n",
+                         (double) n / 1073741824.0, (double) cur / 1073741824.0, (double) cap / 1073741824.0);
+            return false;
+        }
+    }
+#endif
+    void* dp = nullptr;
+    const cudaError_t reg_err = cudaHostRegister(p, static_cast<size_t>(n), cudaHostRegisterPortable | cudaHostRegisterMapped);
+    if (reg_err != cudaSuccess) {
         (void) cudaGetLastError();
+        std::fprintf(stderr, "strata: KV streaming: lazy pin registration failed for %.1f MiB (%s; %.2f GiB KV pinned so far)\n",
+                     static_cast<double>(n) / 1048576.0, cudaGetErrorString(reg_err),
+                     static_cast<double>(g_kv_host_bytes) / 1073741824.0);
+        return false;
+    }
+    const cudaError_t ptr_err = cudaHostGetDevicePointer(&dp, p, 0);
+    if (ptr_err != cudaSuccess) {
+        (void) cudaGetLastError();
+        std::fprintf(stderr, "strata: KV streaming: lazy pin device pointer lookup failed for %.1f MiB (%s)\n",
+                     static_cast<double>(n) / 1048576.0, cudaGetErrorString(ptr_err));
         (void) cudaHostUnregister(p);
         return false;
     }
+    if (dp != static_cast<void*>(p)) {
+        std::fprintf(stderr, "strata: KV streaming: lazy pin UVA address mismatch for %.1f MiB (host=%p, device=%p)\n",
+                     static_cast<double>(n) / 1048576.0, static_cast<void*>(p), dp);
+        (void) cudaHostUnregister(p);
+        return false;
+    }
+#if defined(__linux__) && (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906))
+    g_hip_kv_pinned_bytes.fetch_add(n, std::memory_order_relaxed);
+#endif
     strata::core::note_registered_range(p, static_cast<size_t>(n));
     return true;
 }
 
-void kv_lazy_unregister(uint8_t* p, uint64_t) {
+void kv_lazy_unregister(uint8_t* p, uint64_t n) {
     if (cudaHostUnregister(p) != cudaSuccess) (void) cudaGetLastError();
+#if defined(__linux__) && (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906))
+    uint64_t cur = g_hip_kv_pinned_bytes.load(std::memory_order_relaxed);
+    while (cur >= n && !g_hip_kv_pinned_bytes.compare_exchange_weak(cur, cur - n, std::memory_order_relaxed)) {}
+#else
+    (void) n;
+#endif
     strata::core::forget_registered_range(p);
 }
 
@@ -900,6 +1001,7 @@ void qsa_set_kv_elastic(bool enabled, int64_t init_cells) {
     g_kv_elastic = enabled && strata::core::vmm_available();
     if (init_cells > 0) g_kv_elastic_init = init_cells;
 }
+void qsa_release_elastic_pools() { g_pools.clear(); }
 bool qsa_kv_elastic() { return g_kv_elastic; }
 void qsa_set_slot_kv_elastic(bool enabled, int64_t init_cells) {
     g_slot_kv_elastic = enabled && strata::core::vmm_available();
@@ -1564,80 +1666,130 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.host_allocation_bytes = 0;
     if (p.mode != 0) {
         const uint64_t hrows = (uint64_t) pages * s.n_head_kv * s.page_size;
-        const bool lazy = p.mode == 1 && kv_host_lazy_env();
+        bool lazy = p.mode == 1 && kv_host_lazy_env();
         const uint64_t pg = strata::core::kv_lazy_page_size();
         const uint64_t raw_bytes = (uint64_t) pages * strata::kernels::kv_block_bytes(s, qsa_kv_format(st));
-        const uint64_t bytes = lazy ? ((raw_bytes + 4 * pg + pg - 1) / pg * pg) : (raw_bytes + 4 * 256);
-        uint8_t* h = nullptr;
-        uint8_t* d = nullptr;
+        const uint64_t eager_bytes = raw_bytes + 4 * 256;
+        auto bind_host_arrays = [&](uint8_t* dev_base, bool record_lazy) {
+            Cursor hc{dev_base};
+            auto take = [&](auto*& dst, uint64_t count) {
+                using T = std::remove_reference_t<decltype(*dst)>;
+                if (record_lazy) hc.used = (hc.used + pg - 1) & ~(pg - 1);
+                dst = hc.take<T>(count);
+                if (record_lazy) g_kv_lazy.back().arrays.push_back({reinterpret_cast<uint8_t*>(dst), count * sizeof(T) / (uint64_t) pages});
+            };
+            st.host = strata::kernels::KvHostPools{};
+            if (st.kv_hybrid) {
+                take(st.host.k_q, hrows * s.head_dim);
+                take(st.host.k_scale, hrows * (s.head_dim / strata::kernels::KV_Q8_GROUP));
+                take(st.host.v_q4, hrows * q4_row);
+            } else if (st.kv_q4) {
+                take(st.host.k_q4, hrows * q4_row);
+                take(st.host.v_q4, hrows * q4_row);
+            } else if (st.kv_int8) {
+                take(st.host.k_q, hrows * s.head_dim);
+                take(st.host.v_q, hrows * s.head_dim);
+                take(st.host.k_scale, hrows * (s.head_dim / strata::kernels::KV_Q8_GROUP));
+                take(st.host.v_scale, hrows * (s.head_dim / strata::kernels::KV_Q8_GROUP));
+            } else {
+                take(st.host.k_pool, hrows * s.head_dim);
+                take(st.host.v_pool, hrows * s.head_dim);
+            }
+        };
+        bool lazy_ready = false;
 #if defined(__linux__)
         if (lazy) {   // reserved, untouched: only pinned steps become resident
+            const uint64_t lazy_bytes = (raw_bytes + 4 * pg + pg - 1) / pg * pg;
 #ifdef MAP_NORESERVE
             constexpr int kLazyFlags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE;
 #else
             constexpr int kLazyFlags = MAP_PRIVATE | MAP_ANONYMOUS;
 #endif
-            void* m = mmap(nullptr, (size_t) bytes, PROT_READ | PROT_WRITE, kLazyFlags, -1, 0);
-            h = d = m == MAP_FAILED ? nullptr : static_cast<uint8_t*>(m);
+            void* m = mmap(nullptr, (size_t) lazy_bytes, PROT_READ | PROT_WRITE, kLazyFlags, -1, 0);
+            uint8_t* lh = m == MAP_FAILED ? nullptr : static_cast<uint8_t*>(m);
+            if (lh != nullptr) {
+                g_kv_host_bytes += lazy_bytes;
+                g_kv_lazy_reserved_bytes += lazy_bytes;
+                st.host_cpu_base = lh;
+                st.host_device_base = lh;
+                st.host_allocation_bytes = (size_t) lazy_bytes;
+                g_kv_lazy.push_back(strata::core::KvLazy{{}, {}, 0, pages, s.page_size, 0, lh, (size_t) lazy_bytes});
+                bind_host_arrays(lh, true);
+                if (kv_lazy_pin_state(g_kv_lazy.back(), strata::core::kKvLazyFirstCells)) {
+                    kv_lazy_refresh_min_cells();
+                    lazy_ready = true;
+                } else {
+                    // Q4-74 / #10942: release lazy reservation and retry eager full pin before falling back to non-streaming KV
+                    g_kv_lazy.pop_back();
+                    g_kv_host_bytes -= lazy_bytes;
+                    g_kv_lazy_reserved_bytes -= lazy_bytes;
+                    st.host = strata::kernels::KvHostPools{};
+                    st.host_cpu_base = nullptr;
+                    st.host_device_base = nullptr;
+                    st.host_allocation_bytes = 0;
+                    (void) munmap(lh, (size_t) lazy_bytes);
+                    kv_lazy_refresh_min_cells();
+                    std::fprintf(stderr, "strata: KV streaming: lazy host pin failed; retrying eager full host pin (%.2f GiB)\n",
+                                 static_cast<double>(eager_bytes) / 1073741824.0);
+                    g_kv_host_lazy_auto = 0;
+                    lazy = false;
+                }
+            } else {
+                std::fprintf(stderr, "strata: KV streaming: lazy host mmap failed for %.2f GiB; retrying eager full host pin\n",
+                             static_cast<double>(lazy_bytes) / 1073741824.0);
+                g_kv_host_lazy_auto = 0;
+                lazy = false;
+            }
         }
 #endif
-        if (lazy ? h == nullptr
-                 : (h = kv_host_alloc(bytes)) == nullptr || cudaHostGetDevicePointer((void**) &d, h, 0) != cudaSuccess) {
-            // both cudaHostRegister and cudaHostAlloc were refused (kv_host_alloc): usually not enough free RAM
-            if (p.mode == 1) std::fprintf(stderr, "strata: KV streaming: cannot pin %.2f GiB of RAM for a layer's KV copy "
-                                 "(%.2f GiB pinned so far): RAM or the driver refused to pin it - lower the context, "
-                                 "or run without --kv-resident\n", (double) bytes / 1073741824.0,
-                                 (double) g_kv_host_bytes / 1073741824.0);
-            cleanup_e12_on_fail();
-            return 0;
-        }
-        g_kv_host_bytes += bytes;   // full worst-case copy size kept for RAM accounting
-        if (lazy) g_kv_lazy_reserved_bytes += bytes;
-        st.host_cpu_base = h;
-        st.host_device_base = d;
-        st.host_allocation_bytes = (size_t) bytes;
-        Cursor hc{d};
-        if (lazy) g_kv_lazy.push_back(strata::core::KvLazy{{}, {}, 0, pages, s.page_size, 0, h, (size_t) bytes});
-        // A lazy copy registers each array's prefix independently, so every array starts on an OS page boundary.
-        auto take = [&](auto*& dst, uint64_t count) {
-            using T = std::remove_reference_t<decltype(*dst)>;
-            if (lazy) hc.used = (hc.used + pg - 1) & ~(pg - 1);
-            dst = hc.take<T>(count);
-            if (lazy) g_kv_lazy.back().arrays.push_back({reinterpret_cast<uint8_t*>(dst), count * sizeof(T) / (uint64_t) pages});
-        };
-        if (st.kv_hybrid) {
-            take(st.host.k_q, hrows * s.head_dim);
-            take(st.host.k_scale, hrows * (s.head_dim / strata::kernels::KV_Q8_GROUP));
-            take(st.host.v_q4, hrows * q4_row);
-        } else if (st.kv_q4) {
-            take(st.host.k_q4, hrows * q4_row);
-            take(st.host.v_q4, hrows * q4_row);
-        } else if (st.kv_int8) {
-            take(st.host.k_q, hrows * s.head_dim);
-            take(st.host.v_q, hrows * s.head_dim);
-            take(st.host.k_scale, hrows * (s.head_dim / strata::kernels::KV_Q8_GROUP));
-            take(st.host.v_scale, hrows * (s.head_dim / strata::kernels::KV_Q8_GROUP));
-        } else {
-            take(st.host.k_pool, hrows * s.head_dim);
-            take(st.host.v_pool, hrows * s.head_dim);
-        }
-        if (lazy) {
-            if (!kv_lazy_pin_state(g_kv_lazy.back(), strata::core::kKvLazyFirstCells)) {
-                g_kv_lazy.pop_back();
-                g_kv_host_bytes -= bytes;
-                g_kv_lazy_reserved_bytes -= bytes;
-                st.host = strata::kernels::KvHostPools{};
-                st.host_cpu_base = nullptr;
-                st.host_device_base = nullptr;
-                st.host_allocation_bytes = 0;
+        if (!lazy_ready) {
+            uint8_t* h = nullptr;
+            uint8_t* d = nullptr;
+            const bool force_fail = (kv_pin_test_fail_mode() >= 2);
+            bool eager_room_ok = !force_fail;
 #if defined(__linux__)
-                (void) munmap(h, (size_t) bytes);
+            // Check Linux MemAvailable (4 GiB OS headroom) before attempting full eager pin so OOM killer never triggers
+            if (eager_room_ok) {
+                if (std::FILE* mf = std::fopen("/proc/meminfo", "r")) {
+                    char line[256];
+                    unsigned long long kb = 0;
+                    while (std::fgets(line, sizeof line, mf) != nullptr) {
+                        if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) {
+                            const uint64_t avail = static_cast<uint64_t>(kb) * 1024ull;
+                            if (avail < eager_bytes + (4ull << 30)) eager_room_ok = false;
+                            break;
+                        }
+                    }
+                    std::fclose(mf);
+                }
+            }
 #endif
-                kv_lazy_refresh_min_cells();
+            if (!eager_room_ok || (h = kv_host_alloc(eager_bytes)) == nullptr ||
+                cudaHostGetDevicePointer((void**) &d, h, 0) != cudaSuccess) {
+                (void) cudaGetLastError();
+                if (h != nullptr) {
+                    (void) cudaHostUnregister(h);
+                    (void) cudaGetLastError();
+#ifdef _WIN32
+                    (void) VirtualFree(h, 0, MEM_RELEASE);
+#else
+                    (void) munmap(h, (size_t) eager_bytes);
+#endif
+                }
+                if (p.mode == 1)
+                    std::fprintf(stderr, "strata: KV streaming: cannot pin %.2f GiB of RAM for a layer's KV copy "
+                                         "(%.2f GiB KV pinned so far): RAM or the driver refused to pin it - "
+                                         "falling back to non-streaming KV (or set STRATA_ARENA_PIN_GIB=8 / STRATA_KV_AUTO_RESIDENT=0)\n",
+                                 static_cast<double>(eager_bytes) / 1073741824.0,
+                                 static_cast<double>(g_kv_host_bytes) / 1073741824.0);
                 cleanup_e12_on_fail();
                 return 0;
             }
-            kv_lazy_refresh_min_cells();
+            g_kv_host_bytes += eager_bytes;
+            st.host_cpu_base = h;
+            st.host_device_base = d;
+            st.host_allocation_bytes = (size_t) eager_bytes;
+            bind_host_arrays(d, false);
         }
     }
     // THE ROPE TABLE IS BUILT ON THE HOST IN FLOAT64 and uploaded once, because the reference computes its
@@ -2134,7 +2286,7 @@ namespace {}
 uint64_t doorbell_init(const ModelGeometry& g, int64_t k, Doorbell& db) {    db.n_embd = g.n_embd;    db.k = k;    uint64_t bytes = 0;
 // ONE region per field, each MAPPED PINNED, so the device and the host have different pointers to the same
 // bytes and no copy is needed to publish them.
-auto alloc = [&](size_t n, void** h, void** d, const char* what) {        if (cudaHostAlloc(h, n, cudaHostAllocMapped) != cudaSuccess) {            std::fprintf(stderr, "doorbell_init: cudaHostAlloc(%s) failed\n", what);            return false;        }        if (cudaHostGetDevicePointer(d, *h, 0) != cudaSuccess) {            std::fprintf(stderr, "doorbell_init: cudaHostGetDevicePointer(%s) failed\n", what);            return false;        }        std::memset(*h, 0, n);        bytes += n;        return true;    };    if (!alloc((size_t) g.n_embd * 4, (void**) &db.h_x_f, (void**) &db.d_x_f, "x_f")) return 0;    if (!alloc((size_t) k * 4, (void**) &db.h_ids, (void**) &db.d_ids, "ids")) return 0;    if (!alloc((size_t) k * 4, (void**) &db.h_weights, (void**) &db.d_weights, "weights")) return 0;    if (!alloc(4, (void**) &db.h_seq, (void**) &db.d_seq, "seq")) return 0;    if (!alloc(4, (void**) &db.h_flag, (void**) &db.d_flag, "flag")) return 0;    return bytes;}
+auto alloc = [&](size_t n, void** h, void** d, const char* what) {        if (cudaHostAlloc(h, n, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {            std::fprintf(stderr, "doorbell_init: cudaHostAlloc(%s) failed\n", what);            return false;        }        if (cudaHostGetDevicePointer(d, *h, 0) != cudaSuccess) {            std::fprintf(stderr, "doorbell_init: cudaHostGetDevicePointer(%s) failed\n", what);            return false;        }        std::memset(*h, 0, n);        bytes += n;        return true;    };    if (!alloc((size_t) g.n_embd * 4, (void**) &db.h_x_f, (void**) &db.d_x_f, "x_f")) return 0;    if (!alloc((size_t) k * 4, (void**) &db.h_ids, (void**) &db.d_ids, "ids")) return 0;    if (!alloc((size_t) k * 4, (void**) &db.h_weights, (void**) &db.d_weights, "weights")) return 0;    if (!alloc(4, (void**) &db.h_seq, (void**) &db.d_seq, "seq")) return 0;    if (!alloc(4, (void**) &db.h_flag, (void**) &db.d_flag, "flag")) return 0;    return bytes;}
 void doorbell_free(Doorbell& db) {    if (db.h_x_f) (void) cudaFreeHost(db.h_x_f);    if (db.h_ids) (void) cudaFreeHost(db.h_ids);    if (db.h_weights) (void) cudaFreeHost(db.h_weights);    if (db.h_seq) (void) cudaFreeHost(db.h_seq);    if (db.h_flag) (void) cudaFreeHost(db.h_flag);    db = Doorbell{};}
 void doorbell_reset(const Doorbell& db) {
     if (db.h_seq) *db.h_seq = 0;

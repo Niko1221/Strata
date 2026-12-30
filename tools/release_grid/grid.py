@@ -38,7 +38,7 @@ sys.path.insert(0, str(HERE))
 import fetch_models as fm  # noqa: E402
 import grid_lib as gl  # noqa: E402
 
-SCRIPTS = ["grid_lib.py", "cell_runner.py", "fetch_models.py", "vram_hog.cu", "usage/usage_suite.py", "models.lock.json", "cells.json"]
+SCRIPTS = ["grid_lib.py", "cell_runner.py", "fetch_models.py", "equal_text_suite.py", "vram_hog.cu", "usage/usage_suite.py", "models.lock.json", "cells.json"]
 JOBQ = os.environ.get("GRID_JOBQ") or r"C:\Users\AI-Server\Desktop\Strata\phaseA-tests\jobq\jobq.py"
 GH_DOWNLOAD = "https://github.com/Niko1221/Strata/releases/download/%s"
 

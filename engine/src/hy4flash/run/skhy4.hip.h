@@ -6,6 +6,7 @@
 //   linear_h_ref: the straightforward reference kernels (any shape).
 #pragma once
 #include "skgemm.hip.h"
+#include "hy4_gguf_quant.hip.h"
 #include "skfast.hip.h"
 #if !HY4_CUDA
 #include "sk_rdna2.hip.h"
@@ -25,10 +26,20 @@
 namespace hy4 {
 
 namespace skd {
-// tuning knob: M <= lin_gemv_max_m() (valid up to 16) uses the bandwidth GEMV, whose per-row result does not depend on M (speculative verify windows, DFly2)
+// tuning knob: M <= lin_gemv_max_m() (valid up to 16) uses the bandwidth GEMV, whose per-row result does not depend on M (speculative verify windows, DFly2).
+// Stored per active device so mixed WMMA + non-WMMA --gpus pairs tune independently (PR #7351 + L5).
 inline int& lin_gemv_max_m() {
-    static int v = (!HY4_MMA || hy4_is_rdna2()) ? 16 : 4;
-    return v;
+    static int v[64];
+    static bool init[64] = {};
+    int dev = 0;
+#if !HY4_CUDA
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) dev = 0;
+#endif
+    if (!init[dev]) {
+        v[dev] = (!HY4_MMA || hy4_no_wmma(dev)) ? 16 : 4;
+        init[dev] = true;
+    }
+    return v[dev];
 }
 #if HY4_CUDA && HY4_MMA
 // 0 = FP16 mma_16816 (default until parity/speed verified), 1 = INT8 mma_16832 (1-term Q8_1), 2 = INT8 mma_16832 (2-term HI)
@@ -45,6 +56,17 @@ inline int& lin_dp4a() {
 }  // namespace skd
 
 inline void linear_h(hipStream_t s, int fmt, const void* W, int N, int K, const __half* X, float* Y, int M) {
+    if (is_gguf_fmt(fmt) || fmt == FMT_F32) {
+#if !HY4_CUDA
+        static const int wmma128_dense_i8 = getenv("HY4_WMMA128_DENSE_I8") ? atoi(getenv("HY4_WMMA128_DENSE_I8")) : 0;
+        if (is_gguf_fmt(fmt) && M >= 32 && hipv2::wmma128::fmt_supports_wmma128(fmt) &&
+            hipv2::wmma128::linear_wmma128_gguf(s, fmt, W, N, K, X, Y, M, /*int8_mode=*/wmma128_dense_i8)) {
+            return;
+        }
+#endif
+        gq::linear_h_gguf(s, fmt, W, N, K, X, Y, M);
+        return;
+    }
     if (fmt == FMT_Q8ROW) linear_h_ref(s, fmt, W, N, K, X, Y, M);
     else if (M <= skd::lin_gemv_max_m() && M <= 16) {
 #if HY4_CUDA && HY4_MMA

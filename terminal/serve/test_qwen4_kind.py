@@ -113,6 +113,55 @@ class Sidecars(unittest.TestCase):
                 self.assertEqual("--mtp" in args, mode == "on")
                 self.assertEqual(args.count("--batch-mtp"), expected)
 
+    def test_gguf_own_draft_vocab_follows_the_active_sidecar(self):
+        from strata_control import drafting
+        (self.td / "dense.bin").touch()
+        flag, own = "--mtp-draft-vocab", str(self.td / "my_vocab.bin")
+        default_v = drafting.vocab_path(GGUF["args"])
+        default_vocab = [str(default_v)] if default_v else []
+        by_hand = {"args": GGUF["args"] + [flag, own], "args_written": GGUF["args"]}
+        by_setup = {"args": GGUF["args"] + [flag, own], "args_written": GGUF["args"] + [flag, own]}
+        for name, more, expected in (
+            ("user_args", {"user_args": [flag, own]}, [own]),
+            ("added to args by hand", by_hand, [own]),
+            ("drafting mtp: one copy", {"user_args": [flag, own], "drafting": "mtp"}, [own]),
+            ("over the config's subset name", {"user_args": [flag, own], F.MTP_DRAFT_VOCAB_CONFIG_KEY: "en"}, [own]),
+            ("over the default of --mtp-q4", {"user_args": [flag, own], F.MTP_Q4_CONFIG_KEY: "all"}, [own]),
+            ("written by setup", by_setup, default_vocab),
+            ("no value", {"user_args": [flag]}, default_vocab),
+            ("not set", {}, default_vocab),
+            ("draft layer off", {"user_args": [flag, own], F.MTP_MODE_KEY: "off"}, []),
+        ):
+            with self.subTest(name), with_info({"mtp": "1", "images": "1"}):
+                cfg = self.cfg(**{F.MTP_CONFIG_KEY: str(self.td), F.MTP_MODE_KEY: "on", **more})
+                args = server.engine_args(cfg, EXE, announce=False)
+                self.assertEqual([args[i + 1] for i, a in enumerate(args) if a == flag], expected)
+
+    def test_explicit_spec_works_on_strata_tiers_and_calibrated_min_p_and_user_mtp_flags_hold(self):
+        (self.td / "dense.bin").touch()
+        # #8238: user-typed --spec 2 / --spec 4 works on .strata main_conv tiers too
+        main_tier = "C:/d/models/qwen4-35b-a3b/main/compact/Qwen4-35B-A3B-Compact-main.gguf"
+        for depth in ("2", "4"):
+            with self.subTest(strata_depth=depth), with_info({"mtp": "1", "images": "1"}):
+                cfg = {**CFG, "backend": "cuda", "args": ["--native", main_tier, "--spec", "2"],
+                       "args_written": ["--native", main_tier, "--spec", "2"],
+                       "user_args": ["--spec", depth],
+                       F.MTP_CONFIG_KEY: str(self.td), F.MTP_MODE_KEY: "on", F.MTP_SPEC_CONFIG_KEY: 3}
+                args = server.engine_args(cfg, EXE, announce=False)
+                self.assertEqual(args.count("--spec"), 1)
+                self.assertEqual(args[args.index("--spec") + 1], depth)
+        # #7970: calibrated --spec-min-p is applied when user didn't pass one, and user --mtp-q4 / --mtp-hnorm survive drafting: off
+        with with_info({"mtp": "1", "images": "1"}):
+            cfg = self.cfg(**{
+                F.MTP_CONFIG_KEY: str(self.td), F.MTP_MODE_KEY: "on",
+                "calibrated": {"settings": {"--spec-min-p": "0.25"}},
+                "user_args": ["--mtp-q4", "proj", "--mtp-hnorm"],
+            })
+            args = server.engine_args(cfg, EXE, announce=False)
+            self.assertEqual(args[args.index("--spec-min-p") + 1], "0.25")
+            self.assertEqual(args[args.index("--mtp-q4") + 1], "proj")
+            self.assertIn("--mtp-hnorm", args)
+
     def test_the_gguf_build_swaps_its_plain_spec_for_the_drafters(self):
         cfg = self.cfg(**{F.MTP_CONFIG_KEY: str(self.mtp), F.MTP_MODE_KEY: "auto", "model_name": "qwen4-35b-a3b-ud-q4_k_xl"})
         cfg["args"] = ["--native", "C:/m/trunk40.gguf", "--spec", "2", "--max-context", "32768"]
@@ -162,12 +211,31 @@ class Sidecars(unittest.TestCase):
             args = server.engine_args(cfg, EXE, announce=False)
         self.assertEqual(args.count("--mtp-draft-vocab"), 1)
         self.assertTrue(args[args.index("--mtp-draft-vocab") + 1].endswith("draft_vocab_en.bin"))
-        cfg[F.MTP_DRAFT_VOCAB_CONFIG_KEY] = "bogus"                   # not a shipped subset name: no subset from the config, and no --mtp-q4 to resolve one for
+        cfg[F.MTP_DRAFT_VOCAB_CONFIG_KEY] = "bogus"                   # D1: unknown subset falls back to default short draft vocab on non-Mac
         cfg[F.MTP_Q4_CONFIG_KEY] = "bogus"
         cfg["args"] = ["--native", "C:/m/trunk40.gguf", "--spec", "2", "--max-context", "32768"]
         with with_info({"arch": "x", "images": "1", "mtp": "1"}):
             args = server.engine_args(cfg, EXE, announce=False)
-        self.assertNotIn("--mtp-draft-vocab", args)
+        self.assertIn("--mtp-draft-vocab", args)
+        cfg_mac = {**cfg, "backend": "metal"}
+        with with_info({"arch": "x", "images": "1", "mtp": "1"}):
+            args_mac = server.engine_args(cfg_mac, EXE, announce=False)
+        self.assertNotIn("--mtp-draft-vocab", args_mac)
+
+    def test_spec_override_in_args_is_announced_when_derived_value_wins(self):
+        # #10626: when args has --spec 2 and top-level qwen4_mtp_spec derives --spec 3, announce both values instead of dropping silently.
+        import contextlib
+        import io
+        cfg = self.cfg(**{F.MTP_CONFIG_KEY: str(self.mtp), F.MTP_MODE_KEY: "on", F.MTP_SPEC_CONFIG_KEY: 3, "model_name": "qwen4-35b-a3b-ud-q4_k_xl"})
+        cfg["args"] = ["--native", "C:/m/trunk40.gguf", "--spec", "2", "--max-context", "32768"]
+        buf = io.StringIO()
+        with with_info({"arch": "x", "images": "1", "mtp": "1"}), contextlib.redirect_stdout(buf):
+            args = server.engine_args(cfg, EXE, announce=True)
+        self.assertEqual(args[args.index("--spec") + 1], "3")
+        out = buf.getvalue()
+        self.assertIn("--spec 2", out)
+        self.assertIn("--spec 3", out)
+        self.assertIn("qwen4_mtp_spec=3", out)
 
     @mock.patch.dict(F.STRATA_BUILD_FLAG_READY, STRATA_READY)          # the strata-q4-lite engine takes every optional flag: the older behaviour
     def test_an_engine_that_says_mtp_0_starts_without_it_with_one_line(self):
@@ -416,15 +484,39 @@ class StrataFlagsComing(unittest.TestCase):
 
 
 class EffortStaysAtTheTop(unittest.TestCase):
-    """The app writes "effort_position": "end" for every Load; Qwen4's template writes the level as its FIRST system turn and the prompt must be exactly the template's, so serve never moves it."""
+    """The app writes effort_position=end for every Load; Qwen4 needs an explicit opt-in too."""
 
-    def test_a_qwen4_config_never_gets_the_tail_role_token(self):
+    def test_the_apps_end_setting_alone_keeps_the_level_at_the_top(self):
         for cfg in ({"arch": "qwen4exp_q4_lite", "exe": "component:strata-q4-lite", "effort_position": "end"},
                     {"exe": "component:strata-q4-lite/strata-q4-lite", "effort_position": "end"}):
             self.assertIsNone(server.effort_end_args(cfg, "C:/x/strata", None))
         # another model keeps its own behaviour: the Hy4 line (it returns None too) is not the point, an unknown value still raises
         with self.assertRaises(ValueError):
             server.effort_end_args({"arch": "qwen4exp_q4_lite", "effort_position": "sideways"}, "C:/x/strata", None)
+
+    def test_qwen4_needs_both_switches_a_gguf_and_engine_support(self):
+        with tempfile.TemporaryDirectory() as folder:
+            exe = Path(folder) / "strata.exe"
+            exe.write_bytes(b"--tail-role-token")
+            tok = mock.Mock()
+            tok.encode.return_value = [8678]
+            opt = dict(effort_position="end", env={"STRATA_Q4_TAIL_EFFORT": "1"})
+            self.assertIsNone(server.effort_end_args(dict(GGUF, effort_position="end"), str(exe), tok))
+            self.assertIsNone(server.effort_end_args(dict(GGUF, env=opt["env"]), str(exe), tok))
+            self.assertIsNone(server.effort_end_args(dict(HIP_CFG, **opt), str(exe), tok))
+            self.assertEqual(server.effort_end_args(dict(GGUF, **opt), str(exe), tok), ["--tail-role-token", "8678"])
+            exe.write_bytes(b"--serve")
+            self.assertIsNone(server.effort_end_args(dict(GGUF, **opt), str(exe), tok))
+
+    def test_the_standalone_q4_lite_host_never_gets_the_tail_role_token(self):
+        """The .strata builds' own program (strata-q4-lite) is a different engine: the trailing effort turn is the GGUF build's only."""
+        with tempfile.TemporaryDirectory() as folder:
+            exe = Path(folder) / "strata-q4-lite.exe"
+            exe.write_bytes(b"--tail-role-token")
+            tok = mock.Mock()
+            tok.encode.return_value = [8678]
+            opt = dict(effort_position="end", env={"STRATA_Q4_TAIL_EFFORT": "1"})
+            self.assertIsNone(server.effort_end_args(dict(GGUF, **opt), str(exe), tok))
 
 
 class StrataServe(unittest.TestCase):

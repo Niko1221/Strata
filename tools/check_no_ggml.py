@@ -41,8 +41,9 @@ FORBIDDEN = re.compile(r"ggml_(vec_dot|backend|cuda_|graph|init|free|compute|abo
 # a MENTION is a message that names the reference ("llama.cpp's MMQ kernels", "ggml-cpu (older-CPU build)"): the bare word, not a symbol.  It is listed
 # but is no hit, unless --strict-mentions asks for the messages to go too.
 MENTION = re.compile(r"^(llama\.cpp|llama-\w+|ggml|GGML|ggml-\w+)[.:\-]*$")
-# allowed: the file format's key names, and our own identifiers that still carry the name (one regular expression each, searched in the token)
-ALLOWED_DEFAULT = [r"^tokenizer\.ggml\.", r"ggml_type_name", r"ggml_hsum8", r"row_dot_ggml_one", r"ggml_one", r"^ggml_mods$", r"gu_ggml_one",
+# allowed: the file format's key names (including GCC 11 .rodata.cst16 adjacent 16-byte XMM string-copy literals such as
+# `...muse-glimmer.logtokenizer.ggml.b...` without NUL separators), and our own identifiers that still carry the name
+ALLOWED_DEFAULT = [r"^tokenizer\.ggml\.", r"tokenizer\.ggml\.[bempt]", r"ggml_type_name", r"ggml_hsum8", r"row_dot_ggml_one", r"ggml_one", r"^ggml_mods$", r"gu_ggml_one",
                    r"^GGML_COMMON_(DECL|IMPL)"]
 
 CODE_EXT = {".c", ".cc", ".cpp", ".cxx", ".cu", ".cuh", ".h", ".hpp", ".hh", ".inc", ".inl", ".metal", ".mm", ".py", ".hip", ".cl", ".sh", ".cmake",

@@ -1313,13 +1313,46 @@ void Dflash2Drafter::set_max_drafts(int n) {
     if (strata::metal_engine::Window* w = strata::metal_engine::g_window) w->df2_set_cap(n);
 }
 
+int64_t Dflash2Drafter::prefix_lcp_with_images(const int32_t* hist, size_t hist_n,
+                                               const ImageKey* hist_imgs, size_t hist_n_imgs,
+                                               const int32_t* ids, int64_t resume,
+                                               const ImageKey* req_imgs, size_t req_n_imgs) noexcept {
+    int64_t l = 0;
+    const int64_t lim = std::min<int64_t>((int64_t) hist_n, std::max<int64_t>(0, resume));
+    while (l < lim && hist[(size_t) l] == ids[l]) ++l;
+    if (l <= 0) return 0;
+    size_t ia = 0, ib = 0;
+    while (ia < hist_n_imgs || ib < req_n_imgs) {
+        const bool ha = ia < hist_n_imgs && hist_imgs[ia].pos < l;
+        const bool hb = ib < req_n_imgs && req_imgs[ib].pos < l;
+        if (!ha && !hb) break;
+        if (ha && hb && hist_imgs[ia].pos == req_imgs[ib].pos) {
+            if (hist_imgs[ia].hash != req_imgs[ib].hash) return std::max<int64_t>(0, hist_imgs[ia].pos);
+            ++ia;
+            ++ib;
+        } else {
+            const int64_t diff_pos = ha && hb ? std::min(hist_imgs[ia].pos, req_imgs[ib].pos)
+                                              : (ha ? hist_imgs[ia].pos : req_imgs[ib].pos);
+            return std::max<int64_t>(0, diff_pos);
+        }
+    }
+    return l;
+}
+
 // Serve: the same bookkeeping as the CUDA drafter (src/core/dflash2.cpp).  The ring has no slot tags here: a lineage change moves a floor instead,
 // the first position written after the restart (attention never looks below it).
-bool Dflash2Drafter::begin_request(const int32_t* ids, int64_t n, int64_t resume, bool* cold) {
+bool Dflash2Drafter::begin_request(const int32_t* ids, int64_t n, int64_t resume, bool* cold,
+                                   const ImageKey* imgs, size_t n_imgs) {
     resume = std::max<int64_t>(0, std::min(resume, n));
-    int64_t lcp = 0;
-    const int64_t lim = std::min<int64_t>((int64_t) cur_.hist.size(), resume);
-    while (lcp < lim && cur_.hist[(size_t) lcp] == ids[lcp]) ++lcp;
+    std::vector<ImageKey> req_imgs;
+    if (imgs != nullptr && n_imgs > 0) {
+        req_imgs.reserve(n_imgs);
+        for (size_t i = 0; i < n_imgs; ++i)
+            if (imgs[i].pos >= 0 && imgs[i].pos < n) req_imgs.push_back(imgs[i]);
+        std::sort(req_imgs.begin(), req_imgs.end(), [](const ImageKey& a, const ImageKey& b) { return a.pos < b.pos; });
+    }
+    const int64_t lcp = prefix_lcp_with_images(cur_.hist.data(), cur_.hist.size(), cur_.imgs.data(), cur_.imgs.size(),
+                                               ids, resume, req_imgs.data(), req_imgs.size());
     const bool stale = ring_hi_ > lcp && lcp < resume;
     bool rebuilt = false;
     if (stale) {
@@ -1331,13 +1364,14 @@ bool Dflash2Drafter::begin_request(const int32_t* ids, int64_t n, int64_t resume
         ++epoch_;
         ring_hi_ = rebuilt ? resume : 0;
     }
-    if (rebuilt) { if (cold) *cold = false; cur_.hist.assign(ids, ids + n); return true; }   // (the whole prompt: its rows reach the ring through the tap callback, which carries no tokens)
+    if (rebuilt) { if (cold) *cold = false; cur_.hist.assign(ids, ids + n); cur_.imgs = std::move(req_imgs); return true; }   // (the whole prompt: its rows reach the ring through the tap callback, which carries no tokens)
     if (strata::metal_engine::Window* w = strata::metal_engine::g_window)
         // The ring's valid rows are [floor, ring_hi): a restarted lineage (stale) has no rows below `resume`; a request that goes on from the
         // same history keeps the floor of its conversation (it is lowered when the request restarts earlier, never left high for a shorter prompt)
         w->df2_set_floor(stale ? resume : std::min<int64_t>(w->df2_floor(), resume));
     if (cold) *cold = stale;
     cur_.hist.assign(ids, ids + n);
+    cur_.imgs = std::move(req_imgs);
     return true;
 }
 
@@ -1377,6 +1411,7 @@ bool Dflash2Drafter::debug_rows(std::vector<float>& rows, std::string& err) {
 void Dflash2Drafter::set_tree_mode(bool, bool) {}
 void Dflash2Drafter::shortlist_observe_tokens(const int32_t*, int64_t) {}
 void Dflash2Drafter::last_tree(strata::spec::TreePlan& plan) const { plan = {}; }
+const int32_t* Dflash2Drafter::stage_qsa_row(const int32_t* sel_row_dev, int) { return sel_row_dev; }
 
 }  // namespace strata::core
 

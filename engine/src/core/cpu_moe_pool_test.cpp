@@ -155,13 +155,13 @@ int main() {
         double tc = 0.0, rate = 0.0;
         bool dma_won = false;
         double nf = -1.0;
-        // 12 windows, 40 misses/win = 480 jobs; 2 MB / 140 us = 14.3 GB/s CPU vs 52 GB/s PCIe 5.0 -> DMA wins!
-        for (int w = 1; w <= 12; ++w) {
+        // 24 windows (2 consecutive 12-window slow readings, A10 / #11311): 2 MB / 140 us = 14.3 GB/s CPU vs 52 GB/s PCIe 5.0 -> DMA wins!
+        for (int w = 1; w <= 24; ++w) {
             nf = pool.on_window(w * 40 * 0.140, w * 40, pool.current_pcie_frac(), &tc, &rate, &dma_won, 1);
         }
         CHECK(near(nf, 1.0));
         CHECK(dma_won);
-        CHECK(!pool.calibrating());
+        CHECK(pool.calibrating());  // A10 (#11311): periodic 256..1024-window re-probe stays active
     }
 
     // 8. Online self-calibration: SAME fast PCIe 5.0 link + weak CPU under C16 batch -> keeps hybrid CPU+PCIe!
@@ -205,6 +205,93 @@ int main() {
         }
         CHECK(!dma_won);
         CHECK(pool.current_pcie_frac() >= 0.10 && pool.current_pcie_frac() <= 0.20);
+    }
+
+    // 10. #10761: PCIe 3.0/4.0 link (13.5 GB/s) + slow CPU pool (6.8 GB/s) -> DMA wins (pcie_frac -> 1.0)
+    {
+        CpuMoeActivationInput in;
+        in.pool_frac = 0.354;
+        in.link_gbs = 13.5;
+        in.cpu_workers = 8;
+        in.hip_build = true;
+        auto plan = plan_cpu_moe_activation(in);
+        CpuMoeMissPool pool;
+        const double blob = 6.8e9 * 308e-6;
+        pool.configure(plan, 13.5, blob, /*batch_slots=*/0, /*staging_cap=*/16,
+                       /*discrete=*/true, /*defaults_026=*/false, /*k_rule_on=*/true, /*force_cpu_on=*/false);
+        double tc = 0.0, rate = 0.0;
+        bool dma_won = false;
+        double nf = -1.0;
+        // 24 windows (2 consecutive slow readings, A10 / #11311): 6.8 GB/s CPU vs 13.5 GB/s PCIe -> DMA wins
+        for (int w = 1; w <= 24; ++w) {
+            nf = pool.on_window(w * 30 * 0.308, w * 30, pool.current_pcie_frac(), &tc, &rate, &dma_won, 1);
+        }
+        CHECK(near(nf, 1.0));
+        CHECK(dma_won);
+        CHECK(pool.calibrating());  // A10 (#11311): periodic 256..1024-window re-probe stays active
+    }
+
+    // 11. PCIe 3.0 link (12.0 GB/s) + faster CPU (14.5 GB/s) -> keeps hybrid CPU+PCIe
+    {
+        CpuMoeActivationInput in;
+        in.pool_frac = 0.35;
+        in.link_gbs = 12.0;
+        in.cpu_workers = 8;
+        auto plan = plan_cpu_moe_activation(in);
+        CpuMoeMissPool pool;
+        pool.configure(plan, 12.0, 2.0e6, /*batch_slots=*/0, /*staging_cap=*/16,
+                       /*discrete=*/true, /*defaults_026=*/false, /*k_rule_on=*/true, /*force_cpu_on=*/false);
+        double tc = 0.0, rate = 0.0;
+        bool dma_won = false;
+        for (int w = 1; w <= 12; ++w) {
+            (void) pool.on_window(w * 30 * 0.138, w * 30, pool.current_pcie_frac(), &tc, &rate, &dma_won, 1);
+        }
+        CHECK(!dma_won);
+        CHECK(pool.current_pcie_frac() < 1.0);
+    }
+
+    // 12. PCIe 4.0 x8 / 3.0 x16 link (12.7 GB/s) + competitive CPU (10.3 GB/s, ratio 1.23 < 1.50)
+    //     -> keeps concurrent hybrid CPU+PCIe (~23 GB/s combined) instead of dropping to pure DMA
+    {
+        CpuMoeActivationInput in;
+        in.pool_frac = 0.261;
+        in.link_gbs = 12.7;
+        in.cpu_workers = 10;
+        auto plan = plan_cpu_moe_activation(in);
+        CpuMoeMissPool pool;
+        const double blob = 10.3e9 * 115e-6;
+        pool.configure(plan, 12.7, blob, /*batch_slots=*/0, /*staging_cap=*/16,
+                       /*discrete=*/true, /*defaults_026=*/false, /*k_rule_on=*/true, /*force_cpu_on=*/false);
+        double tc = 0.0, rate = 0.0;
+        bool dma_won = false;
+        for (int w = 1; w <= 12; ++w) {
+            (void) pool.on_window(w * 30 * 0.115, w * 30, pool.current_pcie_frac(), &tc, &rate, &dma_won, 1);
+        }
+        CHECK(!dma_won);
+        CHECK(pool.current_pcie_frac() >= 0.40 && pool.current_pcie_frac() <= 0.75);
+    }
+
+    // 13. #11304: Severe CPU miss stall (e.g. 2.6 tok/s on RX 6800 XT, ~500 ms/win) triggers fast DMA switch
+    //     after 3 windows (~1.5 s) instead of waiting 12 windows / 240 jobs (~48 s).
+    {
+        CpuMoeActivationInput in;
+        in.pool_frac = 0.85;
+        in.link_gbs = 22.0;
+        in.cpu_workers = 16;
+        in.hip_build = true;
+        auto plan = plan_cpu_moe_activation(in);
+        CpuMoeMissPool pool;
+        pool.configure(plan, 22.0, 2.0e6, /*batch_slots=*/0, /*staging_cap=*/16,
+                       /*discrete=*/true, /*defaults_026=*/false, /*k_rule_on=*/true, /*force_cpu_on=*/false);
+        double tc = 0.0, rate = 0.0;
+        bool dma_won = false;
+        double nf = -1.0;
+        for (int w = 1; w <= 3; ++w) {
+            nf = pool.on_window(w * 600.0, w * 12, pool.current_pcie_frac(), &tc, &rate, &dma_won, 1);
+        }
+        CHECK(near(nf, 1.0));
+        CHECK(dma_won);
+        CHECK(pool.calibrating());  // A10 (#11311): periodic 256..1024-window re-probe stays active
     }
 
     if (fails == 0) std::printf("cpu_moe_pool_test: ok\n");

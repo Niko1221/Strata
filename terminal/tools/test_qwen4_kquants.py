@@ -62,7 +62,7 @@ class Rows(unittest.TestCase):
             self.assertNotIn("mtp_patch", row)
             self.assertLess(row["trunk_view"], pin[1], b)                                              # the trunk view leaves blk.40 (486,792,192 B) out
             self.assertEqual(pin[1] - row["trunk_view"], 486_792_192 - 6_176, b)
-            self.assertEqual(setup.qwen4_gguf_on_modelscope(b, "shard1"), False, b)                     # Hugging Face only
+            self.assertEqual(setup.qwen4_gguf_on_modelscope(b, "shard1"), True, b)                      # mirrored byte-identical on modelscope.cn
 
     def test_a_move_to_another_repo_is_one_constant(self):
         src = (HERE.parent / "strata_control" / "qwen4_family.py").read_text(encoding="utf-8")
@@ -112,7 +112,8 @@ class Offer(unittest.TestCase):
                 self.assertIn("needs engine 9.9.9", F.gsq_hidden("GSQ-RCO-Q4_K_S", "metal"))
             with engine(None):
                 self.assertIsNone(F.gsq_hidden("GSQ-RCO-IQ3_S", "metal"))                            # GSQ-RCO-IQ3_S runs natively on Metal (IQ2_S/IQ2_XS/IQ2_XXS/IQ3_S down kernels)
-                self.assertIn("no kernels", F.gsq_hidden("GSQ-RCO-IQ2_S", "metal"))                  # IQ2_S still lacks IQ1_S gate/up on Metal
+                self.assertIsNone(F.gsq_hidden("GSQ-RCO-IQ2_S", "metal"))                            # GSQ-RCO-IQ2_S runs on Metal via --iq1s-as-iq1m (U7)
+                self.assertIn("no kernels", F.gsq_hidden("GSQ-RCO-Q2_K_XL", "metal"))                # Q2_K_XL stays off Metal (IQ1_M down lacks a Metal kernel)
 
     def test_the_engine_and_app_versions(self):
         self.assertEqual((F.ENGINE_FEATURE_MIN["gsq_kq"], F.METAL_KQ_ENGINE), ("0.1.81", "0.1.81"))       # 0.2.32 ships Control and engine components 0.1.81 (0.2.31 shipped Control 0.1.80)
@@ -558,7 +559,7 @@ class PleChoice(unittest.TestCase):
         self.assertEqual(F.gguf_files(b)["ple_bf16"], BF16)
         self.assertEqual(F.gguf_remote(b)["ple_bf16"], "ngram/" + BF16[0])
         self.assertEqual(F.gguf_source(b, "ple_bf16"), ("ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF", "57c1c9fe6aeb68330d48cbe970f17e514896ba88"))
-        self.assertFalse(setup.qwen4_gguf_on_modelscope(b, "ple_bf16"))
+        self.assertTrue(setup.qwen4_gguf_on_modelscope(b, "ple_bf16"))
         self.assertNotIn("ple_bf16", F.gguf_files("UD-Q4_K_XL"))
         self.assertEqual(F.gguf_files_of(True, build=b)[1], F.GGUF_PLE_SHARDS["Q8_0"][0])            # the default download is unchanged
         urls = setup.qwen4_gguf_urls("ple_bf16", b)
@@ -657,6 +658,26 @@ class OwnFiles(unittest.TestCase):
             self.assertEqual([p["name"] for p in slots["mmproj"]["pins"]], [F.GGUF_FILES["mmproj"][0], F.KQ_MMPROJ_ALT[0], F.GGUF_MMPROJ_F16_ALT[0]])
         kq = next(s for s in sets if s["model"] == "GSQ-RCO-Q4_K_S")
         self.assertIn(BF16[0], [p["name"] for p in {sl["role"]: sl for sl in kq["slots"]}["shard2"]["pins"]])
+
+    def test_explicit_ple_gguf_and_ple_switch_reconfiguration(self):
+        """#10702: --ple-gguf naming the BF16 table infers bf16, and --ple default|bf16 triggers reconfiguration."""
+        from strata_cli.launch import modelstate, runner, settings as S
+        # 1) qwen4_gguf_ple_pick infers bf16 when user passes --ple-gguf <BF16 file> without --ple
+        a = SimpleNamespace(ple=None, extra_args=["--ple-gguf", f"/m/{BF16[0]}"])
+        self.assertEqual(setup.qwen4_gguf_ple_pick(a, "GSQ-RCO-Q4_K_S"), ("bf16", True))
+        # 2) runner.qwen4_ple_changed detects default <-> bf16 switches on installed GGUF configs
+        cfg_bf16 = {"arch": F.ARCH, "model_name": "qwen4-35b-a3b-gsq-rco-q4_k_s", F.PLE_CHOICE_KEY: "bf16", "args": []}
+        cfg_def = {"arch": F.ARCH, "model_name": "qwen4-35b-a3b-gsq-rco-q4_k_s", F.PLE_CHOICE_KEY: "default", "args": []}
+        self.assertTrue(runner.qwen4_ple_changed(cfg_bf16, S.LaunchSettings(family=F.FAMILY, model="GSQ-RCO-Q4_K_S", ple="default")))
+        self.assertTrue(runner.qwen4_ple_changed(cfg_def, S.LaunchSettings(family=F.FAMILY, model="GSQ-RCO-Q4_K_S", ple="bf16")))
+        self.assertFalse(runner.qwen4_ple_changed(cfg_bf16, S.LaunchSettings(family=F.FAMILY, model="GSQ-RCO-Q4_K_S", ple="bf16")))
+        self.assertFalse(runner.qwen4_ple_changed(cfg_bf16, S.LaunchSettings(family=F.FAMILY, model="GSQ-RCO-Q4_K_S", ple=None)))
+        # 3) modelstate.qwen4_ple_part reports missing standard table when switching back to default
+        with tempfile.TemporaryDirectory() as d:
+            part = modelstate.qwen4_ple_part("GSQ-RCO-Q4_K_S", "default", [d], check_default=True)
+            self.assertIsNotNone(part)
+            self.assertEqual(part.kind, "ple")
+            self.assertEqual(part.label, "the standard word table")
 
 
 if __name__ == "__main__":
