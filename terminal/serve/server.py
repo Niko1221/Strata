@@ -1457,7 +1457,7 @@ class StrataEngine:
                 try:
                     import fcntl
                     fcntl.fcntl(self.proc.stdin.fileno(), 1031, 1 << 20)  # F_SETPIPE_SZ -> 1 MiB for large GEN lines
-                except (OSError, ValueError):
+                except (AttributeError, OSError, ValueError):
                     pass
         except OSError:                                  # nothing started: the narrator stops, the log handle goes back
             loading.set()
