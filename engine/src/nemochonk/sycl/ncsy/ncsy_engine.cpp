@@ -3,6 +3,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <memory>
+#include <new>
 #include <numeric>
 #include <optional>
 #include <type_traits>
@@ -65,6 +67,7 @@ Engine::Engine(const sycl::device& dev, int dev_idx_, int layer_begin_, int laye
 Engine::~Engine() {
     try { q.wait(); qc.wait(); } catch (...) {}
     if (stage_host) { try { sycl::free(stage_host, q); } catch (...) {} stage_host = nullptr; }
+    if (stage_list) { try { sycl::free(stage_list, q); } catch (...) {} stage_list = nullptr; }
     kv_stage.release(q);
     for (auto& ks : kv_stream) ks.release(q);
     kv_stream.clear();
@@ -1232,7 +1235,7 @@ void Engine::load(const Opts& op) {
     // Only immutable device slots can change layout. In particular,
     // CPU workers, the promotion clock and the borrowed arena all read
     // the ordinary pack layout. Do not change any of their inputs.
-    pinned_grid = grid_bmg && i8pf && !no_xmx && uniform_flags && g_multi_lc && !ents.empty() &&
+    pinned_grid = grid_bmg && !is_gguf && i8pf && !no_xmx && uniform_flags && g_multi_lc && !ents.empty() &&
                   !std::getenv("NCSY_SIMPLE_MOE") && !std::getenv("NCSY_LCR1") && !std::getenv("NCSY_LCR2") &&
                   !std::getenv("NCSY_FAKE_STAGE") && !std::getenv("NCSY_ABL") && !n_file && !n_page;
     if (pinned_grid) {
@@ -1272,8 +1275,8 @@ void Engine::load(const Opts& op) {
             }
         }
         q.wait_and_throw();
-        stage_list = dalloc<StageCopy>(kScratch);
-        stage_host = sycl::malloc_host<StageCopy>(kScratch, q);
+        stage_host = native_bmg ? sycl::malloc_host<StageCopy>(512 * kPfring, q) : nullptr;
+        if (stage_host) stage_list = dalloc<StageCopy>(512);
         std::fprintf(stderr, "[ncsy] BMG four-channel resident matrices: %u, pinned grid: %s\n",
                      count, stage_host ? "enabled" : "off");
     }

@@ -33,8 +33,11 @@ inline void quant_rows64(sycl::queue& q, const float* X, int8_t* Xq, float* Sx, 
     });
 }
 
-// relu2 + FWHT-128 (rows with flag set) + quantization to int8 per 64 values, one sub-group per 128-block (8 values per lane); same arithmetic as relu2, fwht128_flagged, quant_rows64.
-inline void relu2_fwht_quant(sycl::queue& q, const float* Y, int8_t* Xq, float* Sx, int nrows, int K, const uint8_t* flag) {
+// W1 gathers in expert order. W2 consumes the expanded rows from W1.
+// The grouped path has a fixed scale stride across all the rounds.
+template <bool GroupMajor = false, bool Gather = false>
+inline void expert_input_i8(sycl::queue& q, const float* Y, int8_t* Xq, float* Sx, int nrows, int K, const uint8_t* flag,
+                            int pitch = 0, const int32_t* rows = nullptr) {
     const int bpr = K >> 7;
     const size_t nblocks = static_cast<size_t>(nrows) * bpr;
     const size_t gsz = (nblocks * 16 + 63) / 64 * 64;
@@ -45,12 +48,17 @@ inline void relu2_fwht_quant(sycl::queue& q, const float* Y, int8_t* Xq, float* 
             const int l = static_cast<int>(sg.get_local_linear_id());
             if (b >= nblocks) return;
             float v[8];
-            const float* p = Y + b * 128 + l * 8;
+            size_t src = b;
+            if constexpr (Gather) src = static_cast<size_t>(rows[b / bpr]) * bpr + b % bpr;
+            const float* p = Y + src * 128 + l * 8;
 #pragma unroll
             for (int e = 0; e < 8; ++e) {
-                const float c = 16.0f * sycl::tanh(p[e] * (1.0f / 16.0f));
-                const float r = c > 0.f ? c : 0.f;
-                v[e] = r * r;
+                if constexpr (Gather) v[e] = p[e];
+                else {
+                    const float c = 16.0f * sycl::tanh(p[e] * (1.0f / 16.0f));
+                    const float r = c > 0.f ? c : 0.f;
+                    v[e] = r * r;
+                }
             }
             if (flag[b / bpr]) {
 #pragma unroll
@@ -72,18 +80,28 @@ inline void relu2_fwht_quant(sycl::queue& q, const float* Y, int8_t* Xq, float* 
                 constexpr float inv = 0.08838834764831845f;
 #pragma unroll
                 for (int e = 0; e < 8; ++e) v[e] *= inv;
+            } else if constexpr (GroupMajor) {
+                // With uniform flags, only MXFP4 skips FWHT. Pair the low
+                // nibbles first and the high nibbles next on both operands.
+                const float v1 = v[1], v3 = v[3], v5 = v[5];
+                v[1] = v[2]; v[2] = v[4]; v[3] = v[6];
+                v[4] = v1; v[5] = v3; v[6] = v5;
             }
             float mx = 0.f;
 #pragma unroll
             for (int e = 0; e < 8; ++e) mx = sycl::fmax(mx, sycl::fabs(v[e]));
 #pragma unroll
-            for (int s = 1; s < 8; s <<= 1) mx = sycl::fmax(mx, sycl::permute_group_by_xor(sg, mx, static_cast<unsigned>(s)));  // the 8 lanes of one 64-group
+            for (int s = 1; s < 8; s <<= 1) mx = sycl::fmax(mx, sycl::permute_group_by_xor(sg, mx, static_cast<unsigned>(s)));  // eight lanes per group
             const float inv = mx > 0.f ? 127.0f / mx : 0.f;
             uint64_t w = 0;
 #pragma unroll
             for (int e = 0; e < 8; ++e) w |= (static_cast<uint64_t>(static_cast<uint32_t>(static_cast<int>(sycl::rint(v[e] * inv))) & 255u)) << (8 * e);
             *reinterpret_cast<uint64_t*>(Xq + b * 128 + l * 8) = w;
-            if ((l & 7) == 0) Sx[b * 2 + (l >> 3)] = mx * (1.0f / 127.0f);
+            if ((l & 7) == 0) {
+                const size_t g = 2 * (b % bpr) + (l >> 3);
+                const size_t i = GroupMajor ? g * pitch + b / bpr : b * 2 + (l >> 3);
+                Sx[i] = mx * (1.0f / 127.0f);
+            }
         });
     });
 }
@@ -622,7 +640,17 @@ inline void gemm_i8_s4r(sycl::queue& q, const uint8_t* W, int N, int K, const in
 // ---------------------------------------------------------------------------------------------------------------------------------------------
 inline uint32_t spread_nib(uint32_t nib) { return ((nib * 0x00204081u) & 0x01010101u); }  // 4 bits -> 0/1 per byte
 
-template <int CODE>
+// Each byte carries an E2M1 magnitude and a sign bit. Expand the
+// low nibbles to four signed bytes, including negative zero as zero.
+inline uint32_t compact_e2m1(uint32_t u) {
+    const uint32_t m = u & 0x07070707u;
+    const uint32_t hi = (m >> 2) & 0x01010101u;
+    const uint32_t mag = m + (m & (hi * 3u)) + ((m & (m >> 1) & hi) << 1);
+    const uint32_t neg = (u >> 3) & 0x01010101u;
+    return ((mag ^ (neg * 127u)) + neg) ^ (neg << 7);
+}
+
+template <int CODE, bool Compact = false>
 inline float fill_b_i8(const uint8_t* W, int N, int K, int n, int k0, const uint8_t* tab, uint32_t* w) {
     if constexpr (CODE == C_E8P || CODE == C_E8P4) {
         uint32_t pair[2];
@@ -644,11 +672,24 @@ inline float fill_b_i8(const uint8_t* W, int N, int K, int n, int k0, const uint
 #pragma unroll
         for (int b = 0; b < 4; ++b) {
             const uint32_t cw = (pair[b >> 1] >> (16 * (b & 1))) & 65535u;
-            const uint64_t pos = *reinterpret_cast<const uint64_t*>(tab + (cw & 255u) * 8), neg = *reinterpret_cast<const uint64_t*>(tab + 2048 + (cw & 255u) * 8);
-            const uint32_t sgn = cw >> 8;
-            const uint32_t m0 = spread_nib(sgn & 15u) * 255u, m1 = spread_nib(sgn >> 4) * 255u;
-            w[2 * b] = (static_cast<uint32_t>(pos) & ~m0) | (static_cast<uint32_t>(neg) & m0);
-            w[2 * b + 1] = (static_cast<uint32_t>(pos >> 32) & ~m1) | (static_cast<uint32_t>(neg >> 32) & m1);
+            if constexpr (Compact) {
+                // Negate the selected bytes modulo 256 without a second
+                // lookup. Separate bit 7 so no carry crosses byte lanes.
+                const auto values = *reinterpret_cast<const sycl::uint2*>(tab + (cw & 255u) * 8);
+    #pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const uint32_t sign = spread_nib((cw >> (8 + 4 * h)) & 15u);
+                    const uint32_t flipped = values[h] ^ (sign * 255u);
+                    const uint32_t low = (flipped & 0x7f7f7f7fu) + sign;
+                    w[2 * b + h] = low ^ (flipped & 0x80808080u);
+                }
+            } else {
+                const uint64_t pos = *reinterpret_cast<const uint64_t*>(tab + (cw & 255u) * 8), neg = *reinterpret_cast<const uint64_t*>(tab + 2048 + (cw & 255u) * 8);
+                const uint32_t sgn = cw >> 8;
+                const uint32_t m0 = spread_nib(sgn & 15u) * 255u, m1 = spread_nib(sgn >> 4) * 255u;
+                w[2 * b] = (static_cast<uint32_t>(pos) & ~m0) | (static_cast<uint32_t>(neg) & m0);
+                w[2 * b + 1] = (static_cast<uint32_t>(pos >> 32) & ~m1) | (static_cast<uint32_t>(neg >> 32) & m1);
+            }
         }
         return eff;
     } else if constexpr (CODE == C_S3K || CODE == C_S3K4) {
@@ -690,12 +731,138 @@ inline float fill_b_i8(const uint8_t* W, int N, int K, int n, int k0, const uint
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const uint32_t u = v[j];
-            w[2 * j] = static_cast<uint32_t>(mx[u & 255u]) | (static_cast<uint32_t>(mx[(u >> 8) & 255u]) << 16);
-            w[2 * j + 1] = static_cast<uint32_t>(mx[(u >> 16) & 255u]) | (static_cast<uint32_t>(mx[u >> 24]) << 16);
+            if constexpr (Compact) {
+                w[2 * j] = compact_e2m1(u);
+                w[2 * j + 1] = compact_e2m1(u >> 4);
+            } else {
+                w[2 * j] = static_cast<uint32_t>(mx[u & 255u]) | (static_cast<uint32_t>(mx[(u >> 8) & 255u]) << 16);
+                w[2 * j + 1] = static_cast<uint32_t>(mx[(u >> 16) & 255u]) | (static_cast<uint32_t>(mx[u >> 24]) << 16);
+            }
         }
         return 0.5f * ue8m0(sr[0]);
     }
 }
+
+struct StageCopy {
+    const uint8_t* src;
+    uint8_t* dst;
+    size_t bytes;
+};
+
+#ifndef NCSY_DG2
+template <int CODE>
+inline float compact_column(sycl::sub_group sg, const uint8_t* W, int N, int K, int n, int k0, const uint8_t* tab, PackedI8& b0, PackedI8& b1) {
+    uint32_t w[8];
+    const float factor = fill_b_i8<CODE, true>(W, N, K, n, k0, tab, w);
+    column_i8(sg, b0, w);
+    if constexpr (CODE != C_MXFP4) {
+        fill_b_i8<CODE, true>(W, N, K, n, k0 + 32, tab, w);
+        column_i8(sg, b1, w);
+    }
+    return factor;
+}
+
+// Native Compact uses 768 -> 4096 -> 768. A subgroup processes a single
+// expert tile. Share its activations and scales between two DPAS columns
+// without staging A, the unpacked weights or the accumulators in SLM.
+// Both expert workspaces have 64 spare rows for partial 8-row loads.
+template <int Code, int N, int M, int Panels>
+inline void compact_tile(sycl::sub_group sg, const Tile& t, int n0, const int8_t* xq, const float* sx,
+                         float* y, const int32_t* rows, const uint8_t* table, int pitch) {
+    using Input = i8::joint_matrix<sycl::sub_group, int8_t, i8::use::a, 8, 32, i8::layout::row_major>;
+    static_assert((N == 4096 || N == 768) && M % 16 == 0 && (Panels == 1 || Panels == 2));
+    constexpr int K = N == 4096 ? 768 : 4096;
+    constexpr int step = Code == C_MXFP4 ? 32 : 64;
+    const int lane = sg.get_local_linear_id();
+    const int n = n0 + lane;
+    float acc[Panels][M / 8][8] = {};
+    xq += size_t(t.row0) * K;
+    // Adjacent lanes load the same 64-value group across up to 16 rows.
+    sx += t.row0;
+#pragma unroll 1
+    for (int k = 0; k < K; k += step) {
+        float scales[M / 16];
+#pragma unroll
+        for (int j = 0; j < M / 16; ++j) {
+            const int r = 16 * j + lane;
+            scales[j] = r < t.nrows ? sx[(k >> 6) * pitch + r] : 0.f;
+        }
+        // Keep matrix fragments as individual values for the Xe AOT compiler.
+        PackedI8 b0, b1, c0, c1;
+        const float sw = compact_column<Code>(sg, t.W, N, K, n, k, table, b0, b1);
+        float sw_right = 0.f;
+        if constexpr (Panels == 2) sw_right = compact_column<Code>(sg, t.W, N, K, n + 16, k, table, c0, c1);
+#pragma unroll
+        for (int j = 0; j < M / 8; ++j) {
+            if (j * 8 >= t.nrows) continue;
+            const int8_t* src = xq + j * 8 * K + k;
+            Input a, a2;
+            i8::joint_matrix_load(sg, a, sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(src), K);
+            if constexpr (step == 64)
+                i8::joint_matrix_load(sg, a2, sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(src + 32), K);
+            AccI8 c;
+            i8::joint_matrix_fill(sg, c, 0);
+            i8::joint_matrix_mad(sg, c, a, b0, c);
+            if constexpr (step == 64) i8::joint_matrix_mad(sg, c, a2, b1, c);
+            scaled_i8(sg, c, scales[j / 2], (j & 1) * 8, sw, acc[0][j]);
+            if constexpr (Panels == 2) {
+                i8::joint_matrix_fill(sg, c, 0);
+                i8::joint_matrix_mad(sg, c, a, c0, c);
+                if constexpr (step == 64) i8::joint_matrix_mad(sg, c, a2, c1, c);
+                scaled_i8(sg, c, scales[j / 2], (j & 1) * 8, sw_right, acc[1][j]);
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < M; ++r) {
+        if (r < t.nrows) {
+            const int dest = N == 4096 ? t.row0 + r : rows[t.row0 + r];
+#pragma unroll
+            for (int p = 0; p < Panels; ++p)
+                y[size_t(dest) * N + n + 16 * p] = acc[p][r / 8][r & 7];
+        }
+    }
+}
+
+template <int N, int M = 32, int Panels = 2>
+inline void compact_grouped(sycl::queue& q, const Tile* tiles, int count, const int8_t* xq, const float* sx,
+                            float* y, const int32_t* rows, const uint8_t* table, int pitch,
+                            const StageCopy* stage = nullptr, int copies = 0) {
+    if (count <= 0) return;
+    static_assert(N % (64 * Panels) == 0);
+    constexpr int cols = N / (64 * Panels), stripes = 128;
+    const int extra = N == 4096 ? (copies * stripes + count - 1) / count : 0;
+    q.parallel_for(sycl::nd_range<2>({size_t(count), size_t(cols + extra) * 64}, {1, 64}), [=](sycl::nd_item<2> it) NCSY_SG16 {
+        if constexpr (N == 4096) {
+            // The next round uses the opposite scratch bank. Interleave
+            // independent copy groups with this round's W1 tiles.
+            const int col = it.get_group(1);
+            if (col >= cols) {
+                const int part = static_cast<int>(it.get_group(0)) * extra + col - cols;
+                if (part < copies * stripes) {
+                    const StageCopy task = stage[part / stripes];
+                    const auto* src = reinterpret_cast<const sycl::uint4*>(task.src);
+                    auto* dst = reinterpret_cast<sycl::uint4*>(task.dst);
+                    const int offset = (part % stripes) * 64 + it.get_local_id(1);
+                    for (size_t j = offset; j < task.bytes / sizeof(sycl::uint4); j += stripes * 64)
+                        dst[j] = src[j];
+                }
+                return;
+            }
+        }
+        const auto sg = it.get_sub_group();
+        const Tile t = tiles[it.get_group(0)];
+        const int n0 = static_cast<int>(it.get_global_id(1) >> 4) * 16 * Panels;
+        switch (t.code) {
+            case C_E8P: compact_tile<C_E8P, N, M, Panels>(sg, t, n0, xq, sx, y, rows, table, pitch); break;
+            case C_E8P4: compact_tile<C_E8P4, N, M, Panels>(sg, t, n0, xq, sx, y, rows, table, pitch); break;
+            case C_S3K: compact_tile<C_S3K, N, M, Panels>(sg, t, n0, xq, sx, y, rows, table, pitch); break;
+            case C_S3K4: compact_tile<C_S3K4, N, M, Panels>(sg, t, n0, xq, sx, y, rows, table, pitch); break;
+            case C_MXFP4: compact_tile<C_MXFP4, N, M, Panels>(sg, t, n0, xq, sx, y, rows, table, pitch); break;
+        }
+    });
+}
+#endif
 
 // one sub-group: nrows (<= 8 MT) rows of the activation block [xrow0..) x 16 output columns of one expert matrix
 template <int CODE, int MT>

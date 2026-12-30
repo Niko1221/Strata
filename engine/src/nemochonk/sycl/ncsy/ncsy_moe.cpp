@@ -757,8 +757,9 @@ void Engine::moe_layer(int lid, int Tn) {
                     for (int c : {en->w1_code, en->w2_code})
                         if (c != C_E8P && c != C_S3K && c != C_MXFP4 && c != C_E8P4 && c != C_S3K4) i8all = false;
                 }
-        const int tile_rows = is_gguf ? 32 : (i8all ? 64 : (use_x ? 32 : 8));
-        const bool bucket_tiles = is_gguf || i8all;
+        const bool reg_i8 = i8all && stage_host;
+        const int tile_rows = is_gguf || reg_i8 ? 32 : (i8all ? 64 : (use_x ? 32 : 8));
+        const bool bucket_tiles = is_gguf || (i8all && !reg_i8);
         const int gg_c1 = is_gguf ? layer_w1_code[static_cast<size_t>(slot)] : 0;
         const int gg_c2 = is_gguf ? layer_w2_code[static_cast<size_t>(slot)] : 0;
         const uint32_t gg_w2o = is_gguf ? layer_w2_off[static_cast<size_t>(slot)] : 0u;
@@ -802,7 +803,7 @@ void Engine::moe_layer(int lid, int Tn) {
                         if (nr <= 8) { t1a.push_back(u1); t2a.push_back(u2); }
                         else if (nr <= 16) { t1b.push_back(u1); t2b.push_back(u2); }
                         else { t1c.push_back(u1); t2c.push_back(u2); }
-                    } else if (i8all) {
+                    } else if (bucket_tiles) {
                         if (nr <= 16) { t1a.push_back(u1); t2a.push_back(u2); }
                         else if (nr <= 32) { t1b.push_back(u1); t2b.push_back(u2); }
                         else { t1c.push_back(u1); t2c.push_back(u2); }
@@ -834,21 +835,46 @@ void Engine::moe_layer(int lid, int Tn) {
             q.memcpy(rf1_d, f1h, static_cast<size_t>(Rall));
             q.memcpy(rf2_d, f2h, static_cast<size_t>(Rall));
         }
+        // A layer has at most 512 different experts. The descriptor
+        // source follows the tile ring and the device list is reused in
+        // order on q. A missing host mapping keeps the usual staging path.
+        bool stream = reg_i8 && rounds.size() > 1 && !rounds[0].empty() &&
+                      !std::getenv("NCSY_I8ABL") && mis.size() <= 512;
+        if (stream) {
+            StageCopy* buffer = stage_host + pfslot * 512;
+            size_t used = 0;
+            for (size_t r = 1; stream && r < rounds.size(); ++r) {
+                for (const auto& [sl, en] : r_stage[r]) {
+                    const auto* src = exp_host[en - ents.data()];
+                    if (!src || !scratch[sl] || (reinterpret_cast<uintptr_t>(src) & 15u)) {
+                        stream = false;
+                        break;
+                    }
+                    buffer[used++] = {src, scratch[sl], en->body_bytes};
+                }
+            }
+            if (stream) {
+                q.memcpy(stage_list, buffer, used * sizeof(StageCopy));
+                n_ram_hit += used;
+            }
+        }
         pf_ring_ev[pfslot] = q.ext_oneapi_submit_barrier();
         pf_ring_used[pfslot] = true;
 
-        if (!is_gguf) {
+        if (reg_i8) {
+            expert_input_i8<true, true>(q, zin, xq_all, sx_all, Rall, 768, rf1_d, Rall, rows_d);
+        } else if (!is_gguf) {
             gather_rows(q, zin, rows_d, xall, Rall, 768);
             fwht128_flagged(q, xall, Rall, 6, rf1_d);
         }
         const bool i8e = i8all;
         if (use_x && !i8e) to_half(q, xall, xall_h, static_cast<size_t>(Rall) * 768);
-        if (i8e) quant_rows64(q, xall, xq_all, sx_all, Rall, 768);
+        if (i8e && !reg_i8) quant_rows64(q, xall, xq_all, sx_all, Rall, 768);
         std::vector<sycl::event> ev_copy_round(rounds.size());
         auto launch_round = [&](size_t r) {
             const int rs = r_rs[r], nr = r_re[r] - r_rs[r];
             if (nr == 0) return;
-            if (r > 0) q.ext_oneapi_submit_barrier({ev_copy_round[r]});
+            if (r > 0 && !stream) q.ext_oneapi_submit_barrier({ev_copy_round[r]});
             if (is_gguf) {
                 auto run_gguf_bucket = [&](int tbeg, int tcnt, int NT) {
                     if (tcnt <= 0) return;
@@ -872,9 +898,18 @@ void Engine::moe_layer(int lid, int Tn) {
                 static const int i8abl = std::getenv("NCSY_I8ABL") ? std::atoi(std::getenv("NCSY_I8ABL")) : 0;
                 if (ri8 && i8abl == 2) {}
                 else if (ri8) {
-                    if (r_an[r]) gemm_grouped_i8_bucket<1, 2>(q, tiles_d + r_ab[r], r_an[r], 4096, 768, xq_all, sx_all, y1, nullptr, i8tab_d);
-                    if (r_bn[r]) gemm_grouped_i8_bucket<1, 4>(q, tiles_d + r_bb[r], r_bn[r], 4096, 768, xq_all, sx_all, y1, nullptr, i8tab_d);
-                    if (r_cn[r]) gemm_grouped_i8_bucket<2, 4>(q, tiles_d + r_cb[r], r_cn[r], 4096, 768, xq_all, sx_all, y1, nullptr, i8tab_d);
+#ifndef NCSY_DG2
+                    if (reg_i8) {
+                        const int next = stream && r + 1 < rounds.size() ? static_cast<int>(r_stage[r + 1].size()) : 0;
+                        compact_grouped<4096>(q, tiles_d + r_t1b[r], r_t1e[r] - r_t1b[r], xq_all, sx_all, y1, nullptr, i8tab_d, Rall,
+                                              next ? stage_list + r * kBank : nullptr, next);
+                    } else
+#endif
+                    {
+                        if (r_an[r]) gemm_grouped_i8_bucket<1, 2>(q, tiles_d + r_ab[r], r_an[r], 4096, 768, xq_all, sx_all, y1, nullptr, i8tab_d);
+                        if (r_bn[r]) gemm_grouped_i8_bucket<1, 4>(q, tiles_d + r_bb[r], r_bn[r], 4096, 768, xq_all, sx_all, y1, nullptr, i8tab_d);
+                        if (r_cn[r]) gemm_grouped_i8_bucket<2, 4>(q, tiles_d + r_cb[r], r_cn[r], 4096, 768, xq_all, sx_all, y1, nullptr, i8tab_d);
+                    }
                 }
                 else if (use_x) gemm_grouped_xmx(q, tiles_d + r_t1b[r], r_t1e[r] - r_t1b[r], 4096, 768, xall_h, y1, nullptr, e8p);
                 else gemm_grouped(q, tiles_d + r_t1b[r], r_t1e[r] - r_t1b[r], 4096, 768, xall, y1, nullptr, e8p);
@@ -883,11 +918,22 @@ void Engine::moe_layer(int lid, int Tn) {
                     fwht128_flagged(q, y1 + static_cast<size_t>(rs) * 4096, nr, 32, rf2_d + rs);
                 }
                 if (ri8) {
-                    if (i8abl != 1) relu2_fwht_quant(q, y1 + static_cast<size_t>(rs) * 4096, y1q + static_cast<size_t>(rs) * 4096, y1s + static_cast<size_t>(rs) * 64, nr, 4096, rf2_d + rs);
+                    if (i8abl != 1) {
+                        const size_t offset = static_cast<size_t>(rs) * 4096;
+                        if (reg_i8) expert_input_i8<true>(q, y1 + offset, y1q + offset, y1s + rs, nr, 4096, rf2_d + rs, Rall);
+                        else expert_input_i8(q, y1 + offset, y1q + offset, y1s + static_cast<size_t>(rs) * 64, nr, 4096, rf2_d + rs);
+                    }
                     if (i8abl != 2) {
-                        if (r_an[r]) gemm_grouped_i8_bucket<1, 2>(q, tiles_d + ntl + r_ab[r], r_an[r], 768, 4096, y1q, y1s, eo, pos_d, i8tab_d);
-                        if (r_bn[r]) gemm_grouped_i8_bucket<1, 4>(q, tiles_d + ntl + r_bb[r], r_bn[r], 768, 4096, y1q, y1s, eo, pos_d, i8tab_d);
-                        if (r_cn[r]) gemm_grouped_i8_bucket<2, 4>(q, tiles_d + ntl + r_cb[r], r_cn[r], 768, 4096, y1q, y1s, eo, pos_d, i8tab_d);
+#ifndef NCSY_DG2
+                        if (reg_i8) {
+                            compact_grouped<768>(q, tiles_d + ntl + r_t1b[r], r_t1e[r] - r_t1b[r], y1q, y1s, eo, pos_d, i8tab_d, Rall);
+                        } else
+#endif
+                        {
+                            if (r_an[r]) gemm_grouped_i8_bucket<1, 2>(q, tiles_d + ntl + r_ab[r], r_an[r], 768, 4096, y1q, y1s, eo, pos_d, i8tab_d);
+                            if (r_bn[r]) gemm_grouped_i8_bucket<1, 4>(q, tiles_d + ntl + r_bb[r], r_bn[r], 768, 4096, y1q, y1s, eo, pos_d, i8tab_d);
+                            if (r_cn[r]) gemm_grouped_i8_bucket<2, 4>(q, tiles_d + ntl + r_cb[r], r_cn[r], 768, 4096, y1q, y1s, eo, pos_d, i8tab_d);
+                        }
                     }
                 } else if (use_x) {
                     to_half(q, y1 + static_cast<size_t>(rs) * 4096, y1_h + static_cast<size_t>(rs) * 4096, static_cast<size_t>(nr) * 4096);
@@ -901,40 +947,13 @@ void Engine::moe_layer(int lid, int Tn) {
             }
         };
         auto issue_copy = [&](size_t r) {
-            if (r == 0 || r >= rounds.size() || r_stage[r].empty()) return;
+            if (stream || r == 0 || r >= rounds.size() || r_stage[r].empty()) return;
             const int bank = static_cast<int>((r - 1) & 1);
             if (pf_bank_used[bank]) {
                 pf_bank_qc_ev[bank].wait();
                 qc.ext_oneapi_submit_barrier({pf_bank_q_ev[bank]});
             }
-            const auto& transfers = r_stage[r];
-            const int first = transfers.front().first;
-            const size_t count = transfers.size();
-            bool packed = stage_host != nullptr && scratch[first] != nullptr;
-            for (size_t j = 0; packed && j < count; ++j) {
-                const auto* e = transfers[j].second;
-                const auto* from = exp_host[e - ents.data()];
-                if (!from) { packed = false; break; }
-                stage_host[first + j] = {from, scratch[transfers[j].first], e->body_bytes};
-            }
-            if (!packed) {
-                stage_slots(transfers, 0, &ev_copy_round[r]);
-            } else {
-                // One contiguous copy grid for the whole bank. Its prior
-                // transfer owns the descriptors and its prior compute
-                // owns the destinations until the barriers above complete.
-                StageCopy* list = stage_list + first;
-                qc.memcpy(list, stage_host + first, count * sizeof(StageCopy));
-                constexpr size_t lanes = 8192;
-                ev_copy_round[r] = qc.parallel_for(sycl::nd_range<1>(count * lanes, 128), [=](sycl::nd_item<1> it) {
-                    const size_t pos = it.get_global_id(0);
-                    const auto& desc = list[pos / lanes];
-                    const auto* src = reinterpret_cast<const sycl::uint4*>(desc.src);
-                    auto* dst = reinterpret_cast<sycl::uint4*>(desc.dst);
-                    for (size_t j = pos % lanes; j < desc.bytes / 16; j += lanes) dst[j] = src[j];
-                });
-                n_ram_hit += count;
-            }
+            stage_slots(r_stage[r], 0, &ev_copy_round[r]);
             pf_bank_qc_ev[bank] = ev_copy_round[r];
         };
         // Enqueue GPU resident experts + shared expert FIRST so GPU is 100% busy before host staging runs!

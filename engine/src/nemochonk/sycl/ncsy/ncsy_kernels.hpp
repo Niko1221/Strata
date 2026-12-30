@@ -1598,8 +1598,9 @@ struct BatchMultiItem {
     int32_t cnt;  // 1..4
 };
 
-// Fast zero-spill multi-row expert verify helper: hoists xp[0..CNT-1] once, unpacks each row's weights ONCE across
-// all CNT tokens with only one xv[16] live at a time (0 register spills, 100% bit-exact to M=1!).
+// Decode each weight block once for all rows using this expert. Change
+// only the address calculation for four-channel storage. A repeated expert
+// must keep the batch product and accumulation in the same expression.
 template <int CODE, int CNT>
 inline void dot_lc_batch_row_c(const uint8_t* W, int N, int K, int n, const float* const* xp_in, int l, const uint8_t* e8p, float* acc) {
     const int nsb = K >> 8;
@@ -1630,13 +1631,23 @@ inline void dot_lc_batch_row_c(const uint8_t* W, int N, int K, int n, const floa
                 acc[c] += s * sc;
             }
         }
-    } else if constexpr (CODE == C_E8P) {
-        const uint8_t* rp = W + static_cast<size_t>(n) * nsb * 70;
+    } else if constexpr (CODE == C_E8P || CODE == C_E8P4) {
         for (int i = 0; i < nsb; ++i) {
             const int k = (i << 8) + 16 * l;
-            const uint8_t* bp = rp + static_cast<size_t>(i) * 70;
-            const float eff = ld_f16(bp) * (div255(bp[2 + (l >> 2)]));
-            const uint32_t b0 = *reinterpret_cast<const uint16_t*>(bp + 6 + 4 * l), b1 = *reinterpret_cast<const uint16_t*>(bp + 6 + 4 * l + 2);
+            float eff;
+            uint32_t b0, b1;
+            if constexpr (CODE == C_E8P4) {
+                const int g = ExpertRows4::group(n, K, i);
+                const uint32_t pair = reinterpret_cast<const uint32_t*>(W)[ExpertRows4::word(g, l, n & 3)];
+                b0 = pair & 65535u;
+                b1 = pair >> 16;
+                eff = ExpertRows4::factor(W, C_E8P, g, l >> 2, n & 3);
+            } else {
+                const uint8_t* bp = W + (static_cast<size_t>(n) * nsb + i) * 70;
+                eff = ld_f16(bp) * div255(bp[2 + (l >> 2)]);
+                b0 = *reinterpret_cast<const uint16_t*>(bp + 6 + 4 * l);
+                b1 = *reinterpret_cast<const uint16_t*>(bp + 6 + 4 * l + 2);
+            }
             const uint64_t m0 = *reinterpret_cast<const uint64_t*>(e8p + (b0 & 255u) * 8), m1 = *reinterpret_cast<const uint64_t*>(e8p + (b1 & 255u) * 8);
             const uint32_t s0 = b0 >> 8, s1 = b1 >> 8;
             float w[16];
@@ -1658,15 +1669,24 @@ inline void dot_lc_batch_row_c(const uint8_t* W, int N, int K, int n, const floa
                 acc[c] += s * eff;
             }
         }
-    } else if constexpr (CODE == C_S3K) {
-        const uint8_t* rp = W + static_cast<size_t>(n) * nsb * 102;
+    } else if constexpr (CODE == C_S3K || CODE == C_S3K4) {
         for (int i = 0; i < nsb; ++i) {
             const int k = (i << 8) + 16 * l;
-            const uint8_t* bp = rp + static_cast<size_t>(i) * 102;
-            const float eff = ld_f16(bp) * (div255(bp[2 + (l >> 2)]));
-            const uint8_t* pl = bp + 6;
-            const uint32_t L = static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(pl + 4 * l)) | (static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(pl + 4 * l + 2)) << 16);
-            const uint32_t H = *reinterpret_cast<const uint16_t*>(pl + 64 + 2 * l);
+            float eff;
+            uint32_t L, H;
+            if constexpr (CODE == C_S3K4) {
+                const int g = ExpertRows4::group(n, K, i);
+                const int idx = ExpertRows4::word(g, l, n & 3);
+                L = reinterpret_cast<const uint32_t*>(W)[idx];
+                H = reinterpret_cast<const uint16_t*>(W + ExpertRows4::lo_bytes)[idx];
+                eff = ExpertRows4::factor(W, C_S3K, g, l >> 2, n & 3);
+            } else {
+                const uint8_t* bp = W + (static_cast<size_t>(n) * nsb + i) * 102;
+                eff = ld_f16(bp) * div255(bp[2 + (l >> 2)]);
+                const auto* pl = reinterpret_cast<const uint16_t*>(bp + 6);
+                L = uint32_t(pl[2 * l]) | (uint32_t(pl[2 * l + 1]) << 16);
+                H = pl[32 + l];
+            }
             float w[16];
 #pragma unroll
             for (int j = 0; j < 16; ++j) {
@@ -1697,6 +1717,8 @@ inline void gemv_multi_batch_emit(sycl::sub_group sg, const BatchMultiItem& m, i
         if (m.code == C_MXFP4) dot_lc_batch_row_c<C_MXFP4, CNT>(m.W, N, K, n0 + r, m.x, l, e8p, acc);
         else if (m.code == C_E8P) dot_lc_batch_row_c<C_E8P, CNT>(m.W, N, K, n0 + r, m.x, l, e8p, acc);
         else if (m.code == C_S3K) dot_lc_batch_row_c<C_S3K, CNT>(m.W, N, K, n0 + r, m.x, l, e8p, acc);
+        else if (m.code == C_S3K4) dot_lc_batch_row_c<C_S3K4, CNT>(m.W, N, K, n0 + r, m.x, l, e8p, acc);
+        else if (m.code == C_E8P4) dot_lc_batch_row_c<C_E8P4, CNT>(m.W, N, K, n0 + r, m.x, l, e8p, acc);
         else {
             for (int c = 0; c < CNT; ++c) {
                 switch (m.code) {
@@ -1731,24 +1753,12 @@ inline void gemv_multi_batch_launch(sycl::queue& q, const BatchMultiItem* it_, i
             if (d_nitems && idx >= d_nitems[0]) return;
             const int n0 = static_cast<int>(g % groups_per_item) * R;
             const BatchMultiItem m = it_[idx];
-            if (m.code == C_E8P4 || m.code == C_S3K4) {
-                static_assert(R == 4);
-                for (int c = 0; c < m.cnt; ++c) {
-                    const MultiItem row{m.W, m.x[c], m.y[c], m.code, 0};
-                    float acc[4] = {};
-                    if (m.code == C_E8P4) dot_rows4<C_E8P>(row, K, n0, l, e8p, acc);
-                    else dot_rows4<C_S3K>(row, K, n0, l, e8p, acc);
-#pragma unroll
-                    for (int r = 0; r < 4; ++r) {
-                        const float sum = sycl::reduce_over_group(sg, acc[r], sycl::plus<float>());
-                        if (!l) m.y[c][n0 + r] = sum;
-                    }
-                }
-                return;
-            }
             if (m.cnt <= 1) {
-                float acc[R];
+                static_assert(R == 4);
+                float acc[R] = {};
                 switch (m.code) {
+                    case C_E8P4: dot_rows4<C_E8P>({m.W, m.x[0], m.y[0], m.code, 0}, K, n0, l, e8p, acc); break;
+                    case C_S3K4: dot_rows4<C_S3K>({m.W, m.x[0], m.y[0], m.code, 0}, K, n0, l, e8p, acc); break;
                     case C_E8P: dot_lc_rows<C_E8P, R>(m.W, N, K, n0, m.x[0], l, e8p, acc); break;
                     case C_S3K: dot_lc_rows<C_S3K, R>(m.W, N, K, n0, m.x[0], l, e8p, acc); break;
                     case C_MXFP4: dot_lc_rows<C_MXFP4, R>(m.W, N, K, n0, m.x[0], l, e8p, acc); break;

@@ -271,11 +271,6 @@ public:
     sycl::event pf_ring_ev[kPfring];
     bool pf_ring_used[kPfring] = {};
     int pf_ring_idx = 0;
-    struct StageCopy {
-        const uint8_t* src;
-        uint8_t* dst;
-        size_t bytes;
-    };
     bool pinned_grid = false;
     StageCopy* stage_list = nullptr;
     StageCopy* stage_host = nullptr;
