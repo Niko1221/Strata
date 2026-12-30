@@ -859,23 +859,39 @@ __global__ void __launch_bounds__(256) k_moe_gu_sdot4_dedup(
     const int ib = lane >> 2, l = lane & 3;
 
     // 4 output features per sub-warp -> 8 sub-warps x 4 = 32 features = 1 exact Hy4Q81 block!
-    float g_res[4][SOLO ? 1 : MT];
+    // Stage gate outputs directly into s_h[q][sw*4+f] (owned exclusively by lane 0 of sub-warp sw)
+    // to eliminate 4*MT live VGPRs across the up-projection loop with zero extra LDS or syncs.
 #pragma unroll 1
     for (int f = 0; f < 4; ++f) {
         const uint8_t* rpg = wg + (size_t)(r_base + f) * gate_rb;
         float ag[SOLO ? 1 : MT];
 #pragma unroll
         for (int q = 0; q < (SOLO ? 1 : MT); ++q) ag[q] = 0.f;
-        for (int sb = 0; sb < 6; ++sb) {
-            const Sdot4W8 w = load_sdot4_w8_rt(gate_code, rpg, sb, lane, g_iq64, g_iq32);
-            const int bi = sb * 8 + ib;
+        if (gate_code == FMT_G_IQ2_XXS) {
+#pragma unroll 1
+            for (int sb = 0; sb < 6; ++sb) {
+                const Sdot4W8 w = load_sdot4_w8<FMT_G_IQ2_XXS>(rpg, sb, lane, g_iq64, nullptr);
+                const int bi = sb * 8 + ib;
 #pragma unroll
-            for (int q = 0; q < (SOLO ? 1 : MT); ++q) {
-                if (SOLO || q < cnt) ag[q] += apply_sdot4_w8_rt(w, &sx[q][bi], l, g_has_min);
+                for (int q = 0; q < (SOLO ? 1 : MT); ++q) {
+                    if (SOLO || q < cnt) ag[q] += apply_sdot4_w8_rt(w, &sx[q][bi], l, false);
+                }
+            }
+        } else {
+            for (int sb = 0; sb < 6; ++sb) {
+                const Sdot4W8 w = load_sdot4_w8_rt(gate_code, rpg, sb, lane, g_iq64, g_iq32);
+                const int bi = sb * 8 + ib;
+#pragma unroll
+                for (int q = 0; q < (SOLO ? 1 : MT); ++q) {
+                    if (SOLO || q < cnt) ag[q] += apply_sdot4_w8_rt(w, &sx[q][bi], l, g_has_min);
+                }
             }
         }
 #pragma unroll
-        for (int q = 0; q < (SOLO ? 1 : MT); ++q) g_res[f][q] = v2_wsum32(ag[q]);
+        for (int q = 0; q < (SOLO ? 1 : MT); ++q) {
+            const float g = v2_wsum32(ag[q]);
+            if (lane == 0 && (SOLO || q < cnt)) s_h[q][sw * 4 + f] = g;
+        }
     }
 
     const uint64_t* u_iq64 = (up_code == gate_code) ? g_iq64 : nullptr;
@@ -894,19 +910,31 @@ __global__ void __launch_bounds__(256) k_moe_gu_sdot4_dedup(
         float au[SOLO ? 1 : MT];
 #pragma unroll
         for (int q = 0; q < (SOLO ? 1 : MT); ++q) au[q] = 0.f;
-        for (int sb = 0; sb < 6; ++sb) {
-            const Sdot4W8 w = load_sdot4_w8_rt(up_code, rpu, sb, lane, u_iq64, u_iq32);
-            const int bi = sb * 8 + ib;
+        if (up_code == FMT_G_IQ2_XXS) {
+#pragma unroll 1
+            for (int sb = 0; sb < 6; ++sb) {
+                const Sdot4W8 w = load_sdot4_w8<FMT_G_IQ2_XXS>(rpu, sb, lane, u_iq64, nullptr);
+                const int bi = sb * 8 + ib;
 #pragma unroll
-            for (int q = 0; q < (SOLO ? 1 : MT); ++q) {
-                if (SOLO || q < cnt) au[q] += apply_sdot4_w8_rt(w, &sx[q][bi], l, u_has_min);
+                for (int q = 0; q < (SOLO ? 1 : MT); ++q) {
+                    if (SOLO || q < cnt) au[q] += apply_sdot4_w8_rt(w, &sx[q][bi], l, false);
+                }
+            }
+        } else {
+            for (int sb = 0; sb < 6; ++sb) {
+                const Sdot4W8 w = load_sdot4_w8_rt(up_code, rpu, sb, lane, u_iq64, u_iq32);
+                const int bi = sb * 8 + ib;
+#pragma unroll
+                for (int q = 0; q < (SOLO ? 1 : MT); ++q) {
+                    if (SOLO || q < cnt) au[q] += apply_sdot4_w8_rt(w, &sx[q][bi], l, u_has_min);
+                }
             }
         }
 #pragma unroll
         for (int q = 0; q < (SOLO ? 1 : MT); ++q) {
             const float u = v2_wsum32(au[q]);
             if (lane == 0 && (SOLO || q < cnt)) {
-                s_h[q][sw * 4 + f] = wmma128::swiglu_hy4(g_res[f][q], u);
+                s_h[q][sw * 4 + f] = wmma128::swiglu_hy4(s_h[q][sw * 4 + f], u);
             }
         }
     }
@@ -979,12 +1007,24 @@ __global__ void __launch_bounds__(256) k_moe_dn_sdot4_dedup(
         float acc[SOLO ? 1 : MT];
 #pragma unroll
         for (int q = 0; q < (SOLO ? 1 : MT); ++q) acc[q] = 0.f;
-        for (int sb = 0; sb < 6; ++sb) {
-            const Sdot4W8 w = load_sdot4_w8_rt(dn_code, rp, sb, lane, iq64, iq32);
-            const int bi = sb * 8 + ib;
+        if (dn_code == FMT_G_IQ2_XXS) {
+#pragma unroll 1
+            for (int sb = 0; sb < 6; ++sb) {
+                const Sdot4W8 w = load_sdot4_w8<FMT_G_IQ2_XXS>(rp, sb, lane, iq64, nullptr);
+                const int bi = sb * 8 + ib;
 #pragma unroll
-            for (int q = 0; q < (SOLO ? 1 : MT); ++q) {
-                if (SOLO || q < cnt) acc[q] += apply_sdot4_w8_rt(w, &sx[q][bi], l, has_min);
+                for (int q = 0; q < (SOLO ? 1 : MT); ++q) {
+                    if (SOLO || q < cnt) acc[q] += apply_sdot4_w8_rt(w, &sx[q][bi], l, false);
+                }
+            }
+        } else {
+            for (int sb = 0; sb < 6; ++sb) {
+                const Sdot4W8 w = load_sdot4_w8_rt(dn_code, rp, sb, lane, iq64, iq32);
+                const int bi = sb * 8 + ib;
+#pragma unroll
+                for (int q = 0; q < (SOLO ? 1 : MT); ++q) {
+                    if (SOLO || q < cnt) acc[q] += apply_sdot4_w8_rt(w, &sx[q][bi], l, has_min);
+                }
             }
         }
 #pragma unroll
