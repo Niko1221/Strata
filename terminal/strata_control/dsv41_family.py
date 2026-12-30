@@ -92,6 +92,8 @@ DENSE_TRUNK_GIB = 5.8
 
 # ---- Companions: Engram (3-format auto-select), DSpark-3 MoE drafter, Vision mmproj ----
 ENGRAM_IQ4_FILE = "DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf"
+# Local-sidecar / custom-mirror filename only: not hosted on ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF
+# (public HF repo hosts ENGRAM_IQ4_FILE only; urls_for(ENGRAM_Q8_FILE) returns [] without src / STRATA_DSV41_SOURCE).
 ENGRAM_Q8_FILE = "DeepSeek-V4.1-Flash-1214-Engram-Q8_0.gguf"
 ENGRAM_SAFETENSORS_SHARDS = (
     "model-00047-of-00048.safetensors",
@@ -125,7 +127,9 @@ DSPARK_TRUNK_GIB = 1.18
 MMPROJ_FILE = "mmproj-DeepSeek-V4.1-Flash-1214-Q8_0.gguf"
 MMPROJ_BF16_FILE = "mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf"
 VISION_BYTES = 518_043_616
+VISION_SHA256 = "56150486a6f469ffc780d11fe75a2f6b506e632889c1b46176823ba7bcf3091d"
 VISION_BF16_BYTES = 972_208_096
+VISION_BF16_SHA256 = "2ea2e7ba633ce29279d184392314874258cf34fb6d7f9be4572e2cc2e6f82cde"
 MMPROJ_FILES = (
     MMPROJ_FILE,
     "mmproj-Q8_0.gguf",
@@ -281,9 +285,10 @@ DEFAULT_DSPARK = True
 DEFAULT_SUFFIX = True
 
 BACKENDS = ("cuda", "hip", "sycl", "metal")
+BACKENDS_ENV = "STRATA_DSV41_BACKENDS"
 SHIPPED_BACKENDS = {
     "windows-x86_64": {"cuda": True, "hip": True, "sycl": True, "metal": False},
-    "linux-x86_64": {"cuda": True, "hip": True, "sycl": True, "metal": False},
+    "linux-x86_64": {"cuda": True, "hip": True, "sycl": False, "metal": False},
     "linux-aarch64": {"cuda": True, "hip": False, "sycl": False, "metal": False},
     "macos-arm64": {"cuda": False, "hip": False, "sycl": False, "metal": True},
 }
@@ -318,24 +323,56 @@ def backend_of(*, hip: bool = False, darwin: bool = False, sycl: bool = False) -
     return "cuda"
 
 
-def backend_shipped(backend: str | None, platform: str | None = None) -> bool:
+def backend_shipped(backend: str | None, platform: str | None = None, env: dict | None = None) -> bool:
     be = str(backend or "cuda").lower()
+    raw = (os.environ if env is None else env).get(BACKENDS_ENV)
+    if raw:
+        allowed = {w.strip().lower() for w in str(raw).split(",") if w.strip()}
+        if be in allowed or "all" in allowed:
+            return True
     plat = "macos-arm64" if (platform is None and be == "metal") else (platform or host_platform())
     return bool(SHIPPED_BACKENDS.get(plat, {}).get(be, False))
 
 
+def _feed_has_dsv41(feed, backend: str, platform: str) -> bool:
+    if feed is None:
+        return False
+    try:
+        pkgs = getattr(feed, "shape_engines", None)
+        if pkgs is None and isinstance(feed, dict):
+            pkgs = (feed.get("shape_engines") or {}).get("packages") or []
+        elif pkgs is not None and not isinstance(pkgs, (list, tuple)):
+            pkgs = getattr(pkgs, "packages", None) or []
+        for p in pkgs or ():
+            sh = getattr(p, "shape", None) if not isinstance(p, dict) else p.get("shape")
+            be = getattr(p, "backend", None) if not isinstance(p, dict) else p.get("backend")
+            pl = getattr(p, "platform", None) if not isinstance(p, dict) else p.get("platform")
+            if str(sh or "").lower() == SHAPE and str(be or "").lower() == backend and str(pl or "").lower() == platform:
+                return True
+    except Exception:                                        # noqa: BLE001
+        return False
+    return False
+
+
 def engine_offered(backend: str | None, feed=None, platform: str | None = None) -> bool:
-    return backend_shipped(backend, platform)
-
-
-def not_shipped_words(backend: str | None) -> str:
     be = str(backend or "cuda").lower()
+    plat = "macos-arm64" if (platform is None and be == "metal") else (platform or host_platform())
+    if _feed_has_dsv41(feed, be, plat):
+        return True
+    return backend_shipped(be, plat)
+
+
+def not_shipped_words(backend: str | None, platform: str | None = None) -> str:
+    be = str(backend or "cuda").lower()
+    plat = "macos-arm64" if (platform is None and be == "metal") else (platform or host_platform())
+    if be == "sycl" and plat.startswith("linux"):
+        return "DeepSeek-V4.1-Flash-1214 has no Linux Intel Arc (SYCL) engine in this release yet (Windows Intel Arc is supported; Linux SYCL is coming in a later version)."
     label = _BACKEND_LABELS.get(be, be)
     return f"DeepSeek-V4.1-Flash-1214 has no {label} engine in this release yet (Coming in a later version)."
 
 
-def not_offered_words(backend: str | None, feed=None) -> str | None:
-    return None if engine_offered(backend, feed) else not_shipped_words(backend)
+def not_offered_words(backend: str | None, feed=None, platform: str | None = None) -> str | None:
+    return None if engine_offered(backend, feed, platform) else not_shipped_words(backend, platform)
 
 
 def sources_doc() -> dict:
@@ -510,6 +547,10 @@ def urls_for(filename: str, src: str | None = None) -> list[str]:
     override = source_override()
     if override:
         return [f"{override.rstrip('/')}/{filename}"]
+    if filename == ENGRAM_Q8_FILE:
+        # Q8_0 Engram GGUF is supported for local sidecars (`engram_sidecar`) and explicit mirrors
+        # (`src` / `STRATA_DSV41_SOURCE`), but is not hosted on the public GSQ-RCO HF repository.
+        return []
     if filename in ENGRAM_BF16_SHARDS:
         return [f"{hf_base(official_repo(), official_revision())}/{filename}"]
     return [f"{hf_base(gsq_repo(), gsq_revision())}/{filename}"]
@@ -525,7 +566,8 @@ def sources(build: str) -> list[str]:
 
 
 def companion_url(filename: str) -> str:
-    return urls_for(filename)[0]
+    urls = urls_for(filename)
+    return urls[0] if urls else ""
 
 
 def files_of(build: str, *, vision: bool = True, dspark: bool = True, engram: str | None = "iq4_nl") -> list[str]:

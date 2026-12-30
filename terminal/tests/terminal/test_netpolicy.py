@@ -377,5 +377,55 @@ class Kinds(unittest.TestCase):
         self.assertEqual(N.what_words("Strata engine"), "the Strata engine")
 
 
+class TunnelReuse(Base):
+    """Regression (proxy path, reported upstream): two consecutive HTTPS-through-proxy requests to
+    the same origin reuse the pooled, already-tunneled connection. Before the fix, do_open re-invoked
+    set_tunnel on that established socket and raised RuntimeError("Can't set up tunnel for established
+    connection") on the second request; now the tunnel is set up exactly once, on the first connection."""
+
+    def _fake_conn_factory(self, tunnel_calls):
+        class _Resp:
+            url = "https://origin.example.com/f"; reason = "OK"; status = 200
+            def read(self, *a):
+                return b"body"
+        class FakeConn:
+            def __init__(self, host=None, timeout=None, **k):
+                self.sock = None
+                self.timeout = timeout
+            def set_tunnel(self, host, headers=None):
+                tunnel_calls.append(host)
+                self.sock = object()   # becomes "established" once the tunnel is set up
+            def set_debuglevel(self, level):
+                pass
+            def request(self, *a, **k):
+                pass
+            def getresponse(self):
+                return _Resp()
+        return FakeConn
+
+    def test_two_consecutive_requests_set_tunnel_once(self):
+        tunnel_calls = []
+        pool = N._reuse_pool()
+        host = "origin.example.com"
+        pool.pop(host, None)
+        try:
+            mixin = N._ReuseMixin()
+            mixin._debuglevel = 0
+            req1 = urllib.request.Request("https://origin.example.com/1")
+            req1.timeout = 10.0      # opener.open normally sets this on the request
+            req1._tunnel_host = "proxy.example.com"
+            r1 = mixin.do_open(self._fake_conn_factory(tunnel_calls), req1)
+            r1.close()   # returns the connection to the pool; its socket is now established
+            req2 = urllib.request.Request("https://origin.example.com/2")
+            req2.timeout = 10.0
+            req2._tunnel_host = "proxy.example.com"
+            r2 = mixin.do_open(self._fake_conn_factory(tunnel_calls), req2)   # reuses the pooled, established connection
+            r2.close()
+            self.assertEqual(tunnel_calls, ["proxy.example.com"],
+                             "the tunnel is set up once (first request), not re-set on the reused established connection")
+        finally:
+            pool.pop(host, None)
+
+
 if __name__ == "__main__":
     unittest.main()

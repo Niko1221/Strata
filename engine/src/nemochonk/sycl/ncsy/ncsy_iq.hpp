@@ -16,9 +16,10 @@
 
 namespace ncsy {
 
-// Codec IDs matching ncx::Code (32..40) + internal Xe2 SOA-16 repacked layouts (41..55)
+// Codec IDs matching ncx::Code (31..40) + internal Xe2 SOA-16 repacked layouts (41..56)
 enum : int {
     // Wire GGUF GSQ-RCO row-major codecs (same numeric IDs as ncx::Code)
+    C_IQ1_S   = 31,  // 256 elems,  50 B
     C_IQ1_M   = 32,  // 256 elems,  56 B
     C_IQ2_XXS = 33,  // 256 elems,  66 B
     C_IQ2_XS  = 34,  // 256 elems,  74 B
@@ -35,8 +36,10 @@ enum : int {
     C_R4_IQ2_32 = 43,  // from IQ2_XXS (8x32 subblocks, +-{8,25,43})
     C_R4_IQ2_16 = 44,  // from IQ2_XS / IQ2_S (16x16 subblocks, +-{8,25,43})
     C_R4_IQ1_16 = 45,  // from IQ1_M   (16x16 subblocks, +-{1,7,9})
+    C_R4_IQ1_32 = 46,  // from IQ1_S   (8x32 subblocks, +-{1,7,9})
 
     // 0-byte-overhead SOA-16 transposed native GGUF codecs (exact same byte count as wire GGUF!)
+    C_SOA_IQ1_S   = 47,
     C_SOA_IQ1_M   = 48,
     C_SOA_IQ2_XXS = 49,
     C_SOA_IQ2_XS  = 50,
@@ -48,16 +51,16 @@ enum : int {
     C_SOA_Q8_0    = 56,
 };
 
-inline constexpr bool is_gguf_iq(int code) { return code >= C_IQ1_M && code <= C_Q8_0; }
-inline constexpr bool is_r4_soa(int code)  { return code >= C_R4_IQ3S && code <= C_R4_IQ1_16; }
-inline constexpr bool is_native_soa(int code) { return code >= C_SOA_IQ1_M && code <= C_SOA_Q8_0; }
+inline constexpr bool is_gguf_iq(int code) { return code >= C_IQ1_S && code <= C_Q8_0; }
+inline constexpr bool is_r4_soa(int code)  { return code >= C_R4_IQ3S && code <= C_R4_IQ1_32; }
+inline constexpr bool is_native_soa(int code) { return code >= C_SOA_IQ1_S && code <= C_SOA_Q8_0; }
 inline constexpr bool is_any_iq(int code)  { return is_gguf_iq(code) || is_r4_soa(code) || is_native_soa(code); }
 
 inline constexpr int soa_code_for(int wire_code) {
-    return is_gguf_iq(wire_code) ? (C_SOA_IQ1_M + (wire_code - C_IQ1_M)) : wire_code;
+    return is_gguf_iq(wire_code) ? (C_SOA_IQ1_S + (wire_code - C_IQ1_S)) : wire_code;
 }
 inline constexpr int wire_code_for_soa(int soa_code) {
-    return is_native_soa(soa_code) ? (C_IQ1_M + (soa_code - C_SOA_IQ1_M)) : soa_code;
+    return is_native_soa(soa_code) ? (C_IQ1_S + (soa_code - C_SOA_IQ1_S)) : soa_code;
 }
 inline constexpr int r4_code_for(int wire_code) {
     switch (wire_code) {
@@ -66,6 +69,7 @@ inline constexpr int r4_code_for(int wire_code) {
         case C_IQ2_XXS: return C_R4_IQ2_32;
         case C_IQ2_XS:  return C_R4_IQ2_16;
         case C_IQ2_S:   return C_R4_IQ2_16;
+        case C_IQ1_S:   return C_R4_IQ1_32;
         case C_IQ1_M:   return C_R4_IQ1_16;
         default:        return -1;
     }
@@ -74,6 +78,7 @@ inline constexpr int r4_code_for(int wire_code) {
 inline constexpr int iq_sb_bytes(int code) {
     if (is_native_soa(code)) code = wire_code_for_soa(code);
     switch (code) {
+        case C_IQ1_S:     return 50;
         case C_IQ1_M:     return 56;
         case C_IQ2_XXS:   return 66;
         case C_IQ2_XS:    return 74;
@@ -87,7 +92,8 @@ inline constexpr int iq_sb_bytes(int code) {
         case C_R4_IQ3XXS:
         case C_R4_IQ2_32:
         case C_R4_IQ2_16:
-        case C_R4_IQ1_16: return 140;  // 2240 B / 16 rows
+        case C_R4_IQ1_16:
+        case C_R4_IQ1_32: return 140;  // 2240 B / 16 rows
         default:          return 0;
     }
 }
@@ -153,14 +159,13 @@ static_assert(sizeof(Q81Blk) == 48, "Q81Blk must be 48 bytes");
 struct alignas(64) Q81Tile8 {
     int32_t qs[64]; // 8 rows x 8 int32 (32 int8/row) for single 256B block_load -> dpas
     float d[8];
-    float s0[8];
-    float s1[8];
     float s[8];
 };
+static_assert(sizeof(Q81Tile8) == 320, "Q81Tile8 must be 320 bytes");
 
 struct alignas(64) Q81Tile8Split {
-    // 2 quads of 4 tokens: row 2*e = [q[0..15], 0..0], row 2*e+1 = [0..0, q[16..31]]
-    int32_t qs[2][64];
+    // Legacy placeholder kept for ABI/header compatibility (superseded by in-register in_halves DPAS).
+    int32_t qs[16];
 };
 
 // =============================================================================
@@ -404,6 +409,30 @@ inline void iq_repack_tile16_r4_host(int wire_code, const uint8_t* src, int N, i
                 r4_pack_sub32_vnni(q, w4);
                 for (int j = 0; j < 4; ++j) qs_out[(ib * 4 + j) * 16 + r] = w4[j];
             }
+        } else if (wire_code == C_IQ1_S) {
+            d_super = iq_h_fp16(iq_h_rd16(blk)) * 0.125f;
+            for (int ib = 0; ib < 8; ++ib) {
+                const uint16_t hw = iq_h_rd16(blk + 34 + ib * 2);
+                sc[ib] = static_cast<uint8_t>(1u + 2u * ((hw >> 12) & 7u));
+                const bool neg_delta = (hw & 0x8000u) != 0u;
+                uint8_t q[32];
+                for (int l = 0; l < 4; ++l) {
+                    const uint32_t idx = static_cast<uint32_t>(blk[2 + ib * 4 + l]) |
+                                         (((static_cast<uint32_t>(hw) >> (3 * l)) & 7u) << 8);
+                    const uint64_t gv = ht.iq1s_grid_s8[idx];
+                    for (int j = 0; j < 8; ++j) {
+                        const int8_t val = static_cast<int8_t>((gv >> (8 * j)) & 0xFFu);
+                        const int v8 = static_cast<int>(val) * 8 + (neg_delta ? -1 : 1); // in {-9,-7,-1,+1,+7,+9}
+                        const uint8_t neg = (v8 < 0) ? 8u : 0u;
+                        const int av = (v8 < 0) ? -v8 : v8; // 1, 7, 9
+                        const uint8_t mc = (av == 1) ? 0u : (av == 7 ? 1u : 2u);
+                        q[l * 8 + j] = static_cast<uint8_t>(mc | neg);
+                    }
+                }
+                uint32_t w4[4];
+                r4_pack_sub32_vnni(q, w4);
+                for (int j = 0; j < 4; ++j) qs_out[(ib * 4 + j) * 16 + r] = w4[j];
+            }
         } else if (wire_code == C_IQ1_M) {
             const uint16_t s0 = iq_h_rd16(blk + 48), s1 = iq_h_rd16(blk + 50);
             const uint16_t s2 = iq_h_rd16(blk + 52), s3 = iq_h_rd16(blk + 54);
@@ -489,14 +518,66 @@ inline float iq4nl_val(int nib) {
     return static_cast<float>(kLut[nib & 15]);
 }
 
-// Decode 32 weights of subblock `ib` (0..7) of row `tok` from SOA-16 IQ4_XS or Q4_K (used by DMTP-5 proxy pack!)
-inline void iq_soa16_dec32_lm(int code, const uint8_t* W, int K, int tok, int ib_tot, float out32[32]) {
+inline float iq3s_r4_val(uint32_t nib) {
+    const float mag = static_cast<float>(1u + 2u * (nib & 7u));
+    return (nib & 8u) ? -mag : mag;
+}
+
+// Decode 32 weights of subblock `ib` (0..7) of row `tok` from SOA-16/R4 lm_head (used by DMTP-5 proxy pack!)
+inline void iq_soa16_dec32_lm(int code, const uint8_t* W, int K, int tok, int ib_tot, float out32[32],
+                              const uint32_t* iq3s_grid = nullptr) {
     const int nsb = K >> 8;
     const int sb = ib_tot >> 3;
     const int ib = ib_tot & 7;
     const int tile = tok >> 4;
     const int r = tok & 15;
-    if (code == C_SOA_IQ4_XS) {
+    if (code == C_R4_IQ3S) {
+        const uint8_t* tp = W + (static_cast<size_t>(tile) * nsb + sb) * 2240u;
+        const float d_sup = reinterpret_cast<const float*>(tp)[r];
+        const uint32_t scw = reinterpret_cast<const uint32_t*>(tp + (ib < 4 ? 64u : 128u))[r];
+        const float dl = d_sup * static_cast<float>((scw >> ((ib & 3) * 8)) & 0xFFu);
+        const uint32_t* qs = reinterpret_cast<const uint32_t*>(tp + 192u);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t u = qs[(ib * 4 + j) * 16 + r];
+#pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                const uint32_t bt = (u >> (8 * b)) & 0xFFu;
+                out32[j * 4 + b]      = dl * iq3s_r4_val(bt & 0x0Fu);
+                out32[16 + j * 4 + b] = dl * iq3s_r4_val(bt >> 4);
+            }
+        }
+    } else if (code == C_SOA_IQ3_S) {
+        const uint8_t* tp = W + (static_cast<size_t>(tile) * nsb + sb) * 1760u;
+        const float d = iq_d_fp16(reinterpret_cast<const uint16_t*>(tp)[r]);
+        const uint32_t* w32 = reinterpret_cast<const uint32_t*>(tp + 32u);
+        const uint32_t scw = w32[26 * 16 + r];
+        const uint32_t scb = (scw >> ((ib >> 1) * 8)) & 0xFFu;
+        const uint32_t sc4 = (ib & 1) ? (scb >> 4) : (scb & 0x0Fu);
+        const float dl = d * static_cast<float>(1u + 2u * sc4);
+        const uint32_t qhw = w32[(16 + (ib >> 2)) * 16 + r];
+        const uint32_t hb = (qhw >> ((ib & 3) * 8)) & 0xFFu;
+        const uint32_t q0 = w32[(2 * ib + 0) * 16 + r];
+        const uint32_t q1 = w32[(2 * ib + 1) * 16 + r];
+        const uint32_t sword = w32[(18 + ib) * 16 + r];
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t qw2 = (l < 2) ? q0 : q1;
+            const int bsh = (l & 1) * 16;
+            const uint32_t i0 = ((qw2 >> bsh) & 0xFFu) | ((hb << (8 - 2 * l)) & 256u);
+            const uint32_t i1 = ((qw2 >> (bsh + 8)) & 0xFFu) | ((hb << (7 - 2 * l)) & 256u);
+            const uint32_t g0 = iq3s_grid[i0];
+            const uint32_t g1 = iq3s_grid[i1];
+            const uint32_t sgn = (sword >> (8 * l)) & 0xFFu;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float m0 = static_cast<float>((g0 >> (8 * j)) & 0xFFu);
+                const float m1 = static_cast<float>((g1 >> (8 * j)) & 0xFFu);
+                out32[l * 8 + j]     = dl * ((sgn & (1u << j)) ? -m0 : m0);
+                out32[l * 8 + j + 4] = dl * ((sgn & (1u << (j + 4))) ? -m1 : m1);
+            }
+        }
+    } else if (code == C_SOA_IQ4_XS) {
         const uint32_t* w32 = reinterpret_cast<const uint32_t*>(W + (static_cast<size_t>(tile) * nsb + sb) * 2176u);
         const uint32_t dh = w32[0 * 16 + r];
         const uint32_t sl = w32[1 * 16 + r];
@@ -559,14 +640,66 @@ inline void iq_soa16_dec32_lm(int code, const uint8_t* W, int K, int tok, int ib
     }
 }
 
-// SG16 lane-16 dot product over one 256-weight superblock of SOA-16 IQ4_XS / Q4_K / Q8_0 (used by DMTP-5 rescore!)
-inline float iq_soa16_lane_dot_sb(int code, const uint8_t* W, int K, int tok, int sb, int l, const float* sx_sb) {
+// SG16 lane-16 dot product over one 256-weight superblock of SOA-16/R4 lm_head (used by DMTP-5 rescore!)
+inline float iq_soa16_lane_dot_sb(int code, const uint8_t* W, int K, int tok, int sb, int l, const float* sx_sb,
+                                  const uint32_t* iq3s_grid = nullptr) {
     const int nsb = K >> 8;
     const int tile = tok >> 4;
     const int r = tok & 15;
     const int ib = l >> 1;
     const int half = l & 1;
-    if (code == C_SOA_IQ4_XS) {
+    if (code == C_R4_IQ3S) {
+        const uint8_t* tp = W + (static_cast<size_t>(tile) * nsb + sb) * 2240u;
+        const float d_sup = reinterpret_cast<const float*>(tp)[r];
+        const uint32_t scw = reinterpret_cast<const uint32_t*>(tp + (ib < 4 ? 64u : 128u))[r];
+        const float dl = d_sup * static_cast<float>((scw >> ((ib & 3) * 8)) & 0xFFu);
+        const uint32_t* qs = reinterpret_cast<const uint32_t*>(tp + 192u);
+        const float* xp = sx_sb + l * 16;
+        float acc = 0.f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t u = qs[(ib * 4 + j) * 16 + r];
+#pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                const uint32_t bt = (u >> (8 * b)) & 0xFFu;
+                const uint32_t nib = half ? (bt >> 4) : (bt & 0x0Fu);
+                acc += iq3s_r4_val(nib) * xp[j * 4 + b];
+            }
+        }
+        return acc * dl;
+    } else if (code == C_SOA_IQ3_S) {
+        const uint8_t* tp = W + (static_cast<size_t>(tile) * nsb + sb) * 1760u;
+        const float d = iq_d_fp16(reinterpret_cast<const uint16_t*>(tp)[r]);
+        const uint32_t* w32 = reinterpret_cast<const uint32_t*>(tp + 32u);
+        const uint32_t scw = w32[26 * 16 + r];
+        const uint32_t scb = (scw >> ((ib >> 1) * 8)) & 0xFFu;
+        const uint32_t sc4 = (ib & 1) ? (scb >> 4) : (scb & 0x0Fu);
+        const float dl = d * static_cast<float>(1u + 2u * sc4);
+        const uint32_t qhw = w32[(16 + (ib >> 2)) * 16 + r];
+        const uint32_t hb = (qhw >> ((ib & 3) * 8)) & 0xFFu;
+        const uint32_t qw = w32[(2 * ib + half) * 16 + r];
+        const uint32_t sword = w32[(18 + ib) * 16 + r];
+        const float* xp = sx_sb + l * 16;
+        float acc = 0.f;
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            const int ls = half * 2 + k;
+            const int bsh = k * 16;
+            const uint32_t i0 = ((qw >> bsh) & 0xFFu) | ((hb << (8 - 2 * ls)) & 256u);
+            const uint32_t i1 = ((qw >> (bsh + 8)) & 0xFFu) | ((hb << (7 - 2 * ls)) & 256u);
+            const uint32_t g0 = iq3s_grid[i0];
+            const uint32_t g1 = iq3s_grid[i1];
+            const uint32_t sgn = (sword >> (8 * ls)) & 0xFFu;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float m0 = static_cast<float>((g0 >> (8 * j)) & 0xFFu);
+                const float m1 = static_cast<float>((g1 >> (8 * j)) & 0xFFu);
+                acc += ((sgn & (1u << j)) ? -m0 : m0) * xp[k * 8 + j];
+                acc += ((sgn & (1u << (j + 4))) ? -m1 : m1) * xp[k * 8 + j + 4];
+            }
+        }
+        return acc * dl;
+    } else if (code == C_SOA_IQ4_XS) {
         const uint32_t* w32 = reinterpret_cast<const uint32_t*>(W + (static_cast<size_t>(tile) * nsb + sb) * 2176u);
         const uint32_t dh = w32[0 * 16 + r];
         const uint32_t sl = w32[1 * 16 + r];

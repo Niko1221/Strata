@@ -3,6 +3,7 @@
 #include "strata/core/reference_placement.hpp"
 #include "strata/core/expert_nibble.hpp"
 #include "strata/core/tail_skip_default.hpp"
+#include "strata/core/cgroup_mount.hpp"
 #include "strata/core/conversation_memory.hpp"
 #include "strata/core/foresight_swap.hpp"
 #include "strata/core/kqp_switches.hpp"
@@ -21,6 +22,7 @@
 #endif
 
 #include "strata/core/pinned.hpp"
+#include "strata/core/hip_ttm_budget.hpp"
 #include "strata/platform/memory.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/quantize_act.hpp"
@@ -525,18 +527,22 @@ bool host_available_memory(HostMemory& m, const std::string& meminfo, const std:
         // That line is no v2 limit then; the v1 branch below reads the memory controller.  (Before, this returned false
         // and --resident-budget-gib was ignored: "cannot determine available memory".)
         if (!std::filesystem::exists(root / "cgroup.controllers")) continue;
-        auto path = (root / line.substr(4)).lexically_normal();
-        if (path.string().rfind(root.string(), 0) != 0) { m.why = "the process's cgroup path leaves the cgroup mount"; return false; }
-        // #5196: a process whose "0::" path is not in this mount (a container without a cgroup namespace of its own: its
-        // /proc/self/cgroup names the host's path, while /sys/fs/cgroup is its own group) - the mount's root is that group.
-        // On a real v2 host the root has no memory.max and imposes nothing, so MemAvailable alone applies then.
-        if (!std::filesystem::is_directory(path)) path = root;
+        // #5196: resolve paths that leave /sys/fs/cgroup (e.g. Colab's 0::/../../jupyter-children) via mountinfo;
+        // otherwise a path not present in this mount falls back to the mount's own root directory.
+        strata::core::CgroupV2Resolved resolved;
+        const std::filesystem::path mountinfo = std::filesystem::path(self_cgroup).parent_path() / "mountinfo";
+        if (!strata::core::resolve_cgroup_v2_mount(root, line.substr(3), mountinfo, resolved)) {
+            m.why = "the process's cgroup path leaves the cgroup mount";
+            return false;
+        }
+        const std::filesystem::path walk_root = resolved.walk_root;
+        auto path = resolved.path;
         v2 = true;
-        while (path.string().rfind(root.string(), 0) == 0) {
+        while (strata::core::is_within_cgroup_root(path, walk_root)) {
             // A group without a memory.max has no memory controller (it is not in its parent's subtree_control) and no limit
             // of its own; its parents are read.  (Before: "cannot determine available memory" on such a host, with free RAM.)
             if (!std::filesystem::exists(path / "memory.max")) {
-                if (path == root) break;
+                if (path == walk_root || path.parent_path() == path) break;
                 path = path.parent_path();
                 continue;
             }
@@ -565,7 +571,7 @@ bool host_available_memory(HostMemory& m, const std::string& meminfo, const std:
                     m.cgroup_limit = std::min(m.cgroup_limit, cap);
                 } catch (...) { m.why = "a cgroup's memory.max is not a number"; return false; }
             }
-            if (path == root) break;
+            if (path == walk_root || path.parent_path() == path) break;
             path = path.parent_path();
         }
     }
@@ -4686,6 +4692,28 @@ bool FileExpertSource::pin_cache_complement(
                                  "nothing placed\n");
         }
 #endif
+        uint64_t ttm_pin_cap = 0;   // >0 on Linux HIP when AMDGPU ttm.pages_limit net of pinned host KV caps pinning (#11266)
+#if defined(__linux__) && (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906))
+        if (pin) {
+            const uint64_t ttm_pages = strata::core::hip_linux_read_ttm_pages_limit();
+            if (ttm_pages > 0) {
+                const uint64_t kv_pinned = strata::core::hip_ttm_kv_pinned_bytes().load(std::memory_order_relaxed);
+                const uint64_t ttm_rem = strata::core::hip_ttm_remaining_pin_bytes(ttm_pages, kv_pinned);
+                if (ttm_rem == 0) {
+                    pin = false;
+                    note = "Linux AMDGPU ttm.pages_limit already filled by pinned host KV; keeping complement pageable (#11266)";
+                    std::fprintf(stderr, "FileExpertSource: %s\n", note.c_str());
+                } else if (ttm_rem < bytes) {
+                    ttm_pin_cap = ttm_rem;
+                    paced = true;
+                    std::fprintf(stderr,
+                                 "FileExpertSource: capping page-locked complement prefix to %.2f GiB (Linux AMDGPU "
+                                 "ttm.pages_limit net of %.2f GiB pinned host KV; rest stays pageable, #11266)\n",
+                                 (double) ttm_pin_cap / 1073741824.0, (double) kv_pinned / 1073741824.0);
+                }
+            }
+        }
+#endif
         if (pin && !paced) {
             const cudaError_t allocated = cudaHostAlloc(&arena, (size_t) bytes,
                                                          cudaHostAllocMapped | cudaHostAllocPortable);
@@ -4789,6 +4817,10 @@ bool FileExpertSource::pin_cache_complement(
                     // cut at an expert boundary: a blob that runs past the registered range would be refused by a
                     // cudaMemcpyAsync as not page-locked
                     uint64_t w = got;
+                    if (ttm_pin_cap > 0 && w > ttm_pin_cap) {
+                        w = ttm_pin_cap;
+                        if (stop == nullptr) stop = "capped by Linux AMDGPU ttm.pages_limit net of pinned host KV (#11266)";
+                    }
                     for (size_t i = 0; i < offsets.size() && w < bytes; ++i) {
                         if (offsets[i] == kNoComplement) continue;
                         const uint64_t b = layer_blob_bytes_[i / (size_t) n_expert_];
@@ -6971,7 +7003,8 @@ bool check_experts_gguf(const std::string& gguf, const strata::kernels::cpu::Exp
 // `unbuffered` (Windows, experts_unbuffered): each chunk's 4 KiB-aligned window is read with FILE_FLAG_NO_BUFFERING into
 // an aligned buffer and scattered into the blobs - no copy through the file cache when the drive is read anyway.
 LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata::kernels::cpu::ExpertLayout& lay,
-                            int threads, bool unbuffered, const std::atomic<int>* ready, const PadMap* pad) {
+                            int threads, bool unbuffered, const std::atomic<int>* ready, const PadMap* pad,
+                            bool drop_behind = false) {
     // where blob (l, e) goes in `dst`: packed (experts.bin) or the padded layout of pin by need
     auto dst_blob = [&lay, pad](int64_t l, int64_t e) -> uint64_t {
         return pad != nullptr ? pad->blob_off(l, e) : lay.blob_offset(l, e);
@@ -7118,6 +7151,13 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
                         const uint64_t e = done / per[r] + k;
                         std::memcpy(dst + dst_blob(l, (int64_t) e) + at[r], buf.data() + k * per[r], (size_t) per[r]);
                     }
+#if defined(__linux__)
+                    // Q4-45 (#10221): drop clean file-cache pages behind buffered expert reads so they do not evict an
+                    // unlocked mapped PLE word table (or trigger kcompactd on integrated AMD GPUs).
+                    if (drop_behind) (void) strata::core::page_cache_drop::drop_range(::fileno(f), src + done, n);
+#else
+                    (void) drop_behind;
+#endif
                 }
             }
         }
@@ -7541,18 +7581,21 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
         });
     }
     const std::atomic<int>* rp = deferred ? &ready : nullptr;
+    const bool drop_behind_read = strata::core::page_cache_drop::enabled() ||
+                                  (strata::core::unlocked_ple_bytes() > 0 && !strata::core::page_cache_drop::off_by_env());
     if (arena_skip) {
         st.ok = true;
         st.bytes = want;
         st.seconds = 0.0;
         std::fprintf(stderr, "strata generate: shared expert arena: already filled by another engine; the read is skipped\n");
     } else if (from_gguf) {
-        st = load_experts_gguf(gguf_, a->data(), lay, readers, unbuffered, rp, padded_ ? &pad_ : nullptr);
+        st = load_experts_gguf(gguf_, a->data(), lay, readers, unbuffered, rp, padded_ ? &pad_ : nullptr,
+                               drop_behind_read);
     } else {
         if (unbuffered && !padded_) st = load_experts_direct(path, a->data(), loff, lbytes, readers, /*chunk=*/8u << 20, rp);
         if (!unbuffered || padded_ || (!st.ok && st.error.empty()))   // unaligned ranges / the padded layout: the buffered reader
             st = load_experts_ranges(path, a->data(), loff, lbytes, threads, /*chunk=*/8u << 20, rp, padded_ ? &pad_ : nullptr,
-                                     /*drop_behind=*/strata::core::page_cache_drop::enabled());   // integrated gfx11 under Linux
+                                     /*drop_behind=*/drop_behind_read);
     }
     if (reg.joinable()) reg.join();
     std::fprintf(stderr, "strata generate: expert arena read %s (%s)\n", unbuffered ? "unbuffered" : "through the file cache",
@@ -8210,10 +8253,11 @@ bool Q4sExpertSource::pcie_pinned(int64_t layer, int64_t expert) const {
 }
 
 bool Q4sExpertSource::swap_skipped(int64_t layer, int64_t expert) const {
-    // a page-locked tier exists but does not hold this expert: its copy would be read from the mapped file (a drive read under RAM
-    // pressure, 24 GB PC emulation: "adapt join" 12.8 ms of a 27 ms window).  STRATA_Q4S_SWAP_FILE=1 keeps every candidate.
+    // a page-locked tier exists and RAM is tight (tier_tight_), but the tier does not hold this expert: its copy would be read from the
+    // mapped file (a drive read under RAM pressure, 24 GB PC emulation: "adapt join" 12.8 ms of a 27 ms window).  When RAM is not tight
+    // (!tier_tight_), match evict_skipped() so top-ranked experts evicted from VRAM can be readmitted (#11420).  STRATA_Q4S_SWAP_FILE=1 keeps every candidate.
     static const bool keep_all = [] { const char* v = std::getenv("STRATA_Q4S_SWAP_FILE"); return v != nullptr && v[0] == '1'; }();
-    if (keep_all || tier_host_ == nullptr || layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return false;
+    if (keep_all || !tier_tight_ || tier_host_ == nullptr || layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return false;
     return tier_off_[(size_t) layer * (size_t) n_expert_ + (size_t) expert] < 0;
 }
 

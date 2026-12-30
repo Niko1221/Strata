@@ -6,7 +6,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { startScriptedWorker } from './helpers/scripted-worker.mjs';
 import { createAgentBridge } from '../server/agent/agent-bridge.mjs';
 import { resolveHarness } from '../server/agent/harness-runtime.mjs';
@@ -36,6 +36,36 @@ test('the signature that decides a restart for the next message moves with the g
   } finally { cleanup(dir); }
 });
 
+const win = process.platform === 'win32', net = p => p.replace(':', '$');
+/** Every way that Windows knows to write one path. */
+const SPELLINGS = {
+  plain: p => p, slashes: p => p.replaceAll('\\', '/'), 'a dot': p => p + '.', dots: p => p + '...', 'a dot in the middle': p => dirname(p) + '.' + p.slice(dirname(p).length), 'no drive': p => p.slice(2), '\\\\?\\': p => '\\\\?\\' + p, '//?/': p => '//?/' + p.replaceAll('\\', '/'),
+  '\\\\.\\': p => '\\\\.\\' + p, '\\??\\': p => '\\??\\' + p, share: p => '\\\\127.0.0.1\\' + net(p), '\\\\?\\UNC': p => '\\\\?\\UNC\\127.0.0.1\\' + net(p), '\\\\.\\UNC': p => '\\\\.\\UNC\\127.0.0.1\\' + net(p), '\\??\\UNC': p => '\\??\\UNC\\127.0.0.1\\' + net(p), '\\\\?\\ and a dot': p => '\\\\?\\' + p + '.', 'share and a dot': p => '\\\\127.0.0.1\\' + net(p) + '.', 'the IPv6 name': p => '\\\\0--1.ipv6-literal.net\\' + net(p),
+};
+test('real Harness: no spelling of a path opens a blocked folder or the file with saved keys, for grep, glob, read, a command and its folder; the file beside them is shown', { skip: skip || (!win && 'Windows paths') }, async t => {
+  const worker = await startScriptedWorker({}), dir = mkdtempSync(join(tmpdir(), 'strata-spell-')), top = join(dir, 'top'), ws = join(top, 'ws'), priv = join(ws, 'closedplace'), data = join(top, 'data');
+  mkdirSync(priv, { recursive: true }); mkdirSync(data); writeFileSync(join(priv, 'secret.txt'), 'ZEBRA closed\n'); writeFileSync(join(ws, 'plain.txt'), 'ZEBRA plain\n'); writeFileSync(join(data, 'model-providers.json'), '{"note":"ZEBRA closed"}');
+  const tools = makeTools(data); tools.update({ blockedFolders: { add: priv } });
+  const local = [{ id: 'inst-1', label: 'Scripted', baseUrl: worker.url, modelId: 'scripted-model', context: 32768, slots: 2 }];
+  const bridge = createAgentBridge({ dataDir: data, localInstances: () => local, connections: () => [], tools: () => tools.profileView(), env: process.env, startTimeoutMs: 90_000 });
+  t.after(async () => { await bridge.close(); await worker.close(); cleanup(dir); });
+  let n = 0;
+  /** Some calls in one reply of the model; the text that each brought back. */
+  const run = async (calls, mode = 'bypass') => { const seen = new Map(); await bridge.runTurn({ chatId: 'c' + n++, message: 'SCRIPT:multi ' + JSON.stringify({ calls }), workspacePath: ws, mode, onFrame: f => f.type === 'agent-tool' && seen.set(f.tool.id, f.tool) }); assert.equal(seen.size, calls.length); return [...seen.values()].map(c => String(c.result ?? '') + String(c.error ?? '')); };
+  const grep = path => ['grep', { pattern: 'ZEBRA (closed|plain)', path, include: '*.{txt,json}' }], glob = path => ['glob', { pattern: '**/{secret.txt,model-providers.json,plain.txt}', path }], read = path => ['read', { file_path: path }], command = (path, workdir) => ['pwsh', { description: 'x', command: "Get-Content '" + path + "'", ...(workdir && { workdir }) }];
+  const opened = [], secret = join(priv, 'secret.txt'), keys = join(data, 'model-providers.json'), look = async (calls, mode) => {
+    const texts = await run(calls, mode); assert.ok(texts.every(Boolean), 'every call was answered');
+    texts.forEach((text, i) => { if (/ZEBRA closed/.test(text) || (/^(?:grep|glob)$/.test(calls[i][0]) && /^(?!Error).*(?:secret\.txt|model-providers\.json)/m.test(text))) opened.push(mode + ' ' + JSON.stringify(calls[i])); }); return texts;
+  };
+  for (const [name, form] of Object.entries(SPELLINGS)) {
+    const [found, listed] = await look([grep(form(top)), glob(form(top)), read(form(secret)), read(form(keys)), command(form(secret)), command(form(keys)), command('secret.txt', form(priv))]);
+    if (['plain', 'a dot', 'a dot in the middle', '\\??\\'].includes(name)) assert.ok(/plain\.txt/.test(found) && /plain\.txt/.test(listed), 'the file beside them: ' + name);
+  }
+  for (const mode of ['bypass', 'plan']) await look([grep('..\\data.\\model-providers.json'), grep('closedplace.'), glob('closedplace.'), command('secret.txt', 'closedplace.')], mode);
+  assert.deepEqual(opened, []);
+  for (const text of await run([read(join(ws, 'plain.txt')), command(SPELLINGS['a dot in the middle'](join(ws, 'plain.txt'))), command('plain.txt', SPELLINGS.slashes(ws))])) assert.match(text, /ZEBRA plain/);
+});
+
 test('real Harness: a block added in Settings refuses the next message in every chat (read, write, list, command), a removed block allows them again, and nothing is restarted by hand', { skip }, async t => {
   const worker = await startScriptedWorker({});
   const dir = mkdtempSync(join(tmpdir(), 'strata-blocklive-'));
@@ -53,6 +83,7 @@ test('real Harness: a block added in Settings refuses the next message in every 
     write: ['write', { file_path: join(priv, 'new.txt'), content: 'x' }],
     list: ['glob', { pattern: '*', path: priv }],
     command: [shell, { command: process.platform === 'win32' ? `Get-Content '${secret}'` : `cat '${secret}'` }],
+    wildcard: [shell, { command: process.platform === 'win32' ? `Get-Content '${join(dir, 'priv*', 'secret.txt')}'` : `cat ${join(dir, 'priv*', 'secret.txt')}` }],
   };
   const run = async (chatId, kind) => {
     const [tool, args] = calls[kind];
@@ -70,7 +101,7 @@ test('real Harness: a block added in Settings refuses the next message in every 
 
   // the person adds the folder in Settings; nothing else is done by hand
   tools.update({ blockedFolders: { add: priv } });
-  for (const [chat, kind] of [['chat-1', 'read'], ['chat-2', 'write'], ['chat-3', 'list'], ['chat-4', 'command']]) {
+  for (const [chat, kind] of [['chat-1', 'read'], ['chat-2', 'write'], ['chat-3', 'list'], ['chat-4', 'command'], ['chat-5', 'wildcard']]) {
     const card = await run(chat, kind);
     assert.ok(blockedCard(card), `${kind} in ${chat} is refused: ${JSON.stringify(card).slice(0, 400)}`);
   }

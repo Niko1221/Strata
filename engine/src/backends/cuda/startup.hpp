@@ -80,6 +80,7 @@ inline ExpertDefaults read_expert_defaults(StartupPolicy original, const Default
                      "STRATA_EXPERT_NIBBLE", "STRATA_NO_SUB16_GU", "STRATA_OLD_IQ_MMVQ", "STRATA_DOWN_WS",
                      "STRATA_KQ_SPLIT", "STRATA_GU_SWIGLU", "STRATA_NIB_GU_PROTO", "STRATA_IQ3_SH9"})
         if (enabled(key, false)) d.legacy_routes = true;
+    d.nvfp4_dec_sm120 = enabled("STRATA_NVFP4_DEC_SM120", false);
     return d;
 }
 

@@ -177,7 +177,13 @@ Nie wiesz, co się zmieści? [Wybierz model do swojego komputera](../MODELS.md#p
 Zainstaluj aplikację, wybierz model i zacznij rozmawiać. Dla każdego systemu jest jeden instalator. Przy pierwszym
 uruchomieniu aplikacja pobiera silnik dla twojej karty graficznej. [Pomoc z instalatorem](../INSTALL.md#the-app).
 
-<sub>Pliki: `Strata-0.2.41-windows-x64-setup.exe` · `Strata-0.2.41-linux-x86_64.AppImage` · `Strata-0.2.41-macos-arm64.dmg`</sub>
+**Windows (WinGet):**
+
+```powershell
+winget install Niko1221.Strata
+```
+
+<sub>Pliki: `Strata-0.2.46-windows-x64-setup.exe` · `Strata-0.2.46-linux-x86_64.AppImage` · `Strata-0.2.46-macos-arm64.dmg`</sub>
 
 <p align="center">
   <img src="../media/app-chat.png" width="900" alt="Aplikacja Strata na komputer: czat i podgląd kodu na żywo obok siebie">

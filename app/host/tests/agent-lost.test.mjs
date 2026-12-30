@@ -61,13 +61,13 @@ test('the sentences name the file and the size, say what to do, and the nudge as
   const calls = cutCalls([draft]);
   assert.deepEqual(calls, [{ name: 'write', target: '/w/pagoda.html', bytes: 52_300 }]);
   const again = cutNotice({ calls, tokens: 19660, retrying: true });
-  assert.match(again.text, /reached its length limit \(19,660 tokens\) while writing pagoda\.html \(52 KB\), so that write did not happen\. I asked the assistant to look at what is on disk and write the rest in smaller parts\./);
+  assert.match(again.text, /reached its length limit \(19,660 tokens\) while writing pagoda\.html \(52 KB\), so that write did not happen\. I asked the assistant to write it again in smaller parts\./);
   const last = cutNotice({ calls, tokens: 19660 });
-  assert.match(last.text, /Say “continue”/);
+  assert.match(last.text, /Say “continue” and it will write it again in smaller parts\./);
   assert.match(cutNotice({ tokens: 500 }).text, /^The reply reached its length limit \(500 tokens\) and was cut off\. Say “continue”/);
-  assert.match(cutNudge({ calls, tokens: 19660 }), /writing \/w\/pagoda\.html in one tool call, so that call did not run[\s\S]*Do not delete or start over a file that is already complete[\s\S]*smaller parts/);
-  assert.match(cutNudge({}), /cut off by the output limit/);
-  for (const n of [again, last]) assert.equal(n.text, n.key.replace(/\{(\d)\}/g, (_, i) => n.values[i]), 'the key and its values make the sentence');
+  assert.match(cutNudge({ calls, tokens: 19660 }), /writing \/w\/pagoda\.html in one tool call, so that call did not run and nothing was changed by it\. Write it again in smaller parts of about 150 lines[\s\S]*Do not delete or start over a file that is already complete/);
+  assert.match(cutNudge({}), /cut off by the output limit/); assert.doesNotMatch(cutNudge({}) + cutNudge({ calls }), /what is on disk/);
+  for (const n of [again, last]) assert.equal(n.text, n.key.replace(/\{(\d)\}/g, (_, i) => n.values[i]?.text ?? n.values[i]), 'the key and its values make the sentence');
 });
 
 // ------------------------------------------------------------------------------------------------ the projector
@@ -107,6 +107,12 @@ test('a reply cut in a call: the done frame says length and what was lost, and t
   const done = frames.at(-1);
   assert.equal(done.type, 'done'); assert.equal(done.finishReason, 'length');
   assert.equal(done.cut.tokens, 19660); assert.equal(done.cut.calls[0].target, '/w/pagoda.html');
+});
+
+test('the connection breaks in a half written call and the request is sent again: its card goes, only the new call is left', () => {
+  const p = new TurnProjector(), write = (id, attempt) => p.consume(chunk({ type: 'tool-call-delta', id, name: 'write', argumentsDelta: '{"file_path":"/w/pagoda.html","content":"abc' }, attempt)); write('c1', 'a1');
+  assert.deepEqual(p.consume(event('llm/retry', { failure: { code: 'SERVER', message: '503' } })).filter(f => f.type === 'agent-tool-draft').map(f => [f.draft.id, f.draft.done, f.draft.lost]), [['c1', true, true]]);
+  write('c2', 'a2'); assert.deepEqual([...p.composing.keys()], ['c2']);
 });
 
 test('a call nobody writes a card for (a helper agent) makes no draft', () => {
@@ -162,7 +168,7 @@ test('a reply cut inside a file write: the chat says so, the agent is asked to g
   await r.bridge.runTurn({ ...r.base('c1', f => out.push(f)), message: 'SCRIPT:cutwrite big.txt' });
   const said = out.find(f => f.type === 'delta' && f.noteReason === 'cut');
   assert.ok(said, 'a sentence about the cut');
-  assert.match(said.text, /while writing big\.txt/); assert.match(said.text, /that write did not happen. I asked the assistant to look at what is on disk and write the rest in smaller parts/);
+  assert.match(said.text, /while writing big\.txt/); assert.match(said.text, /that write did not happen. I asked the assistant to write it again in smaller parts/);
   assert.equal(out.filter(f => f.type === 'error').length, 0);
   const done = out.filter(f => f.type === 'done').at(-1);
   assert.equal(done.finishReason, 'stop', 'the turn ends on the agent\'s own finish, not on the cut');

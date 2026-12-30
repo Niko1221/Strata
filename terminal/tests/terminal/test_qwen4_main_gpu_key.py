@@ -75,16 +75,36 @@ class BothInstallsWriteThem(unittest.TestCase):
         end = src.index("\ndef ", start + 10)
         return src[start:end]
 
+    def test_multi_gpu_gpus_writes_list_as_given_and_layer_split(self):
+        self.assertEqual(
+            setup.qwen4_card_keys(ns(gpu=0), {**RX7900, "count": 2}, multi=[0, 1]),
+            {"gpu": [0, 1], "gpu_order": "as_given", "gpus_asked": True, "layer_split": "auto"},
+        )
+        self.assertEqual(
+            setup.qwen4_card_keys(ns(gpu=1), {**RX6700, "count": 2}, multi=[1, 0]),
+            {"gpu": [1, 0], "gpu_order": "as_given", "gpus_asked": True, "layer_split": "auto"},
+        )
+
+    def test_carry_over_drops_stale_card_block_keys(self):
+        old = {"exe": "x", "args": [], "gpu": [0, 1], "gpu_roles": {"0": "helper", "1": "main"},
+               "gpu_order": "as_given", "gpu_cards": {"0": "A", "1": "B"}, "gpu_none": False, "hip_ordinal": 1, "sampling": {"temperature": 0.6}}
+        new = {"exe": "x", "args": [], "gpu": 1, "gpus_asked": True}
+        setup.carry_over(old, new)
+        self.assertEqual(new["gpu"], 1)
+        self.assertEqual(new["sampling"], {"temperature": 0.6})
+        for stale in ("gpu_roles", "gpu_order", "gpu_cards", "gpu_none", "hip_ordinal"):
+            self.assertNotIn(stale, new)
+
     def test_the_main_route_install(self):
         body = self.body("install_qwen4_main")
-        self.assertEqual(body.count("cfg.update(qwen4_card_keys(a, gpu))"), 1)
-        self.assertLess(body.index("cfg.update(qwen4_card_keys(a, gpu))"), body.index("write_qwen4_setup_config(a, tag, cfg"))
-        self.assertLess(body.index("qwen4_engine_result(a, gpu, hip, amd, cuda_tk)"), body.index("cfg.update(qwen4_card_keys(a, gpu))"))
+        self.assertEqual(body.count("cfg.update(qwen4_card_keys(a, gpu, multi=multi))"), 1)
+        self.assertLess(body.index("cfg.update(qwen4_card_keys(a, gpu, multi=multi))"), body.index("write_qwen4_setup_config(a, tag, cfg"))
+        self.assertLess(body.index("qwen4_engine_result(a, gpu, hip, amd, cuda_tk)"), body.index("cfg.update(qwen4_card_keys(a, gpu, multi=multi))"))
 
     def test_the_gguf_install(self):
         body = self.body("install_qwen4_gguf")
-        self.assertEqual(body.count("cfg.update(qwen4_card_keys(a, gpu))"), 1)
-        self.assertLess(body.index("cfg.update(qwen4_card_keys(a, gpu))"), body.index("write_qwen4_setup_config(a, tag, cfg"))
+        self.assertEqual(body.count("cfg.update(qwen4_card_keys(a, gpu, multi=multi))"), 1)
+        self.assertLess(body.index("cfg.update(qwen4_card_keys(a, gpu, multi=multi))"), body.index("write_qwen4_setup_config(a, tag, cfg"))
         self.assertNotIn('cfg["gpu"] = gpu["index"]', body)                                     # one rule, not two copies
 
 

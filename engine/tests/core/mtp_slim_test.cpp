@@ -92,9 +92,11 @@ void test_env_parsing() {
 void test_negative_controls_stock_68d642db5() {
     // Negative Control 1: stock (slim=false) with g_kv_resident=0 ignores ring_cells=32848 at 64K & 128K
     // AND allocates full dead idx_pooled (max_cells/4 + 2 rows).
+    // A7 (#10588): at C == 32768 (window >= max_cells), ring returns -1 (fully resident) so kv_resident > 0
+    // never forces the drafter into blind kv_mode == 1 streaming.
     for (int64_t C : {32768, 65536, 131072}) {
         const int64_t ring = mtp_slim_ring_arg(false, 32768, C, 4);
-        if (C == 32768) CHECK(ring == 0);
+        if (C == 32768) CHECK(ring == -1);
         else CHECK(ring == 32768 + 16 + 64);
 
         const QsaKvPlan p = resolve_qsa_kv_plan(C, 4, 4, /*kv_resident=*/0, 4096, ring, false, false, /*slim=*/false);
@@ -102,6 +104,13 @@ void test_negative_controls_stock_68d642db5() {
         CHECK(p.pages == C / 4);
         CHECK(p.slots == C / 4);
         CHECK(p.pooled_rows == C / 4 + 2);   // dead indexer waste reproduced in stock!
+    }
+    // #10588 regression check: even with kv_resident=16384 at C=32768, MTP drafter stays resident (mode 0), never mode 1.
+    {
+        const int64_t ring = mtp_slim_ring_arg(false, 32768, 32768, 4);
+        const QsaKvPlan p = resolve_qsa_kv_plan(32768, 4, 4, /*kv_resident=*/16384, 4096, ring, false, false, /*slim=*/false);
+        CHECK(p.mode == 0);
+        CHECK(p.slots == p.pages);
     }
 
     // Negative Control 2: stock bind_bytes reserves full n_vocab=248320 on all drafters even with dvocab subset.

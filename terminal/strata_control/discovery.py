@@ -390,6 +390,11 @@ def footprint(cfg: dict, config: Path | None = None) -> Footprint:
     if isinstance(vision, dict) and vision.get("mmproj"):
         fp.mmproj = Path(str(vision["mmproj"]))
         fp.pictures_wanted = True
+    elif "--vision-shard" in args:
+        v = _flag_value(args, "--vision-shard")
+        if v and not v.startswith("--") and v.lower().endswith(".gguf"):
+            fp.mmproj = Path(v)
+        fp.pictures_wanted = True
     elif "--vision" in args:
         v = _flag_value(args, "--vision")
         if v and not v.startswith("--") and (v.lower().endswith(".strata") or (v.lower().endswith(".gguf") and str(cfg.get("arch") or "").lower() == "qwen4exp_q4_lite")):

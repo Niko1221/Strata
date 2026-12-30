@@ -87,6 +87,8 @@ struct GlimmerEngineOptions {
     int image_cache_disk_mib = 2048;
     int image_cache_disk_days = 30;
     std::string kv_spill_dir;               // Optional NVMe directory for Tier-2 KV spill / persistent snapshots
+    int slot_cache_mib = 0;                 // Host-RAM conversation slot KV cache budget in MiB (0 = off; #11341/#11286)
+    int tp_mode = -1;                       // Dual-GPU mode: -1 = auto, 0 = layer-split, 1 = 2-GPU tensor parallel
 };
 
 struct BatchSlotStep {
@@ -113,6 +115,9 @@ struct EngineRuntimeInfo {
     bool suffix_enabled = false;
     bool fp8_prefill_active = false;
     bool paged_batch_active = false;
+    bool tp_active = false;
+    bool kv_headmajor_fp16 = false;
+    int slot_cache_mib = 0;
     size_t vram_bytes[2] = {0, 0};
     size_t host_ffn_bytes = 0;
 };
@@ -156,6 +161,28 @@ public:
 
     // Invalidate cached prompt prefix.
     void invalidate_cache();
+
+#if !defined(STRATA_GLIMMER_SYCL)
+    // Match longest cached prefix against expanded text/multimodal token IDs.
+    int match_cached_prefix(const std::vector<int32_t>& expanded_ids, bool reuse_prefix,
+                            const std::function<int(int)>& clamp_fn = nullptr) const;
+
+    // Single-snapshot image preparation: hashes raw file bytes, hits RAM/disk cache or encodes to canonical BF16.
+    bool prepare_image(const std::string& image_path, uint64_t& out_hash, int& out_tokens,
+                       std::vector<uint16_t>* out_bf16, std::string& err,
+                       const std::function<bool()>& should_cancel = nullptr);
+
+    // Solo generation retaining an explicit expanded prefix (used for multimodal prefix caching).
+    std::vector<int32_t> generate_with_prefix_cache(
+        const std::vector<int32_t>& prompt_ids, int max_tokens,
+        const SampleOptions& opts, bool reuse_prefix,
+        RunStats& stats,
+        const std::function<bool(const std::vector<int32_t>&)>& on_delta,
+        int pos0_override,
+        const std::function<bool(int done, int total, double elapsed_ms)>& on_prefill,
+        const std::vector<int32_t>* penalty_prompt_override,
+        const std::vector<int32_t>* cache_prefix_override);
+#endif
 
     // Solo generation (C1: supports DFlash-2, standalone adaptive Suffix Lookahead, hybrid CPU+GPU FFN, CUDA Graphs).
     std::vector<int32_t> generate(const std::vector<int32_t>& prompt_ids, int max_tokens,

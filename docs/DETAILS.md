@@ -400,6 +400,14 @@ that reads this line must accept `ms/window = adapt wait` for a serial run.
 When the start stops with "the draft head does not fit" (a 12 GB card with a long context), the engine says how much it needs
 and which smaller subset fits. Setup suggests `--draft-vocab en` on cards under 14 GB and does not set it.
 
+**A CUDA Qwen4 run without speculation.** For a copied direct-serve config, set `"drafting": "off"` and
+`"qwen4_mtp_mode": "off"`. Keep the existing supported `--spec` value in `args`. Native IQ packs require
+`--spec T` with `T >= 2` even with no drafter. Use `--suffix-draft 0 --lookup-max-t 0 --lookup-chain 0`:
+`--suffix-draft 0` stops ordinary suffix lookup, `--lookup-max-t 0` turns off extended lookup windows,
+and `--lookup-chain 0` keeps lookup chaining off. Check the startup command for these settings and the
+absence of `--draft` and `--mtp`. If the response includes `timings.draft_n` and
+`timings.draft_n_accepted`, both should be zero.
+
 **Reproducible output.** With the IQ models the CPU rounds one-token expert groups and multi-token groups differently, so the
 same prompt at temperature 0 can end in a different, equally good answer when drafting, cache state or a resumed conversation
 differ. `STRATA_IQ_MT_MIN=1` uses the multi-token kernels for every group, so the answer no longer depends on drafting (IQ3_S
@@ -583,7 +591,7 @@ applies at the next start. Network, key, MCP and program keys are not editable t
 | `think_eos_ban` | off | Reactively recovers when a turn hits a stop token (`<|im_end|>`, `<|endoftext|>`) mid-thinking with no answer and no pending tool call (#5839, #9245): steps one token with all valid stop-token IDs banned (`logit_bias: -100`, up to 16 times per reply) and resumes the turn unbiased. Normal turns stay single-pass with no bias and no extra prefill. Applies on engines reporting `logit_bias=1` (CUDA, HIP, Metal, single-slot and `--batch`, with or without drafting); no-op otherwise. |
 | `reasoning_loop_recovery` | off | `"stop"` ends, `"recover"` (or `true`) restarts once, a reply whose reasoning repeats whole passages. Checked every 512 output tokens. It can mistake repeated useful code for a loop, so keep the answer quality alongside the completion rate when testing it (#728). |
 | `repeat_stop_tokens` | `256` | A reply that repeats one token this many times in a row ends as `"length"`. `0` turns it off. |
-| `effort_position` | `"start"` | `"end"` puts a `low` or `medium` effort in a short system turn right before the answer, so a request that only changes the effort reuses the conversation cache. How well the model follows a level in that place is not measured. |
+| `effort_position` | `"start"` | `"end"` puts a `low` or `medium` effort in a short system turn right before the answer, so a request that only changes the effort reuses the conversation cache. How well the model follows a level in that place is not measured. For Qwen4 GGUF, also put `"STRATA_Q4_TAIL_EFFORT": "1"` in the run config's `env`. This moves `low`, `high` and `xhigh` to the end of text histories of at least 8,192 characters including tool definitions. Short prompts, pictures, continuing an assistant message and `off` keep the original format. Switching to or from `off` can still cause a full read. Moving the level can change answers or how much the model thinks. Remove the key to turn it off. |
 | `anthropic_thinking` | as the template | `"on_request"` renders a `/v1/messages` request that asks for no thinking without thinking, as Anthropic does. Claude Code's short helper calls need it. |
 | `tool_call_recovery` | on (since 0.2.8; off in 0.2.7 and before) | Also reads a declared tool's call written as `<parameter=NAME>`, as JSON inside `<tool_call>`, as a `<function=NAME>` block without `<tool_call>`, or as a second call inside one `<tool_call>`. On 1,462 agent turns 98.3% read as intended with it and 92.9% without; the 49 specimens of the test corpus read the same with it on or off. Only a declared tool's call is ever recovered; anything else stays text. `"tool_call_recovery": false` turns it off. |
 | `undeclared_tool_calls` | `"text"` | A well-formed call of a tool the request did not declare stays the text the model wrote, with `strata_rejected_tool_calls` beside it (the default, as since 0.2.2). `"call"` returns it as a tool call instead, for a client with its own policy for unknown names: it can answer the model with the tool names it has and ask again, which a call kept as text never lets it do. The environment variable `STRATA_UNDECLARED_TOOL_CALLS` sets the same; the config wins. Only a call the parser reads as a whole call is returned; prose and quoted examples stay text (#4622). |
@@ -593,7 +601,7 @@ applies at the next start. Network, key, MCP and program keys are not editable t
 | `prevent_sleep` | off | Windows only: keeps the PC awake while a request runs or waits (`SetThreadExecutionState`). On Linux and macOS one startup line says it does nothing. |
 | `sampling` | the model card | Defaults for requests that leave sampling fields out, for example `{"temperature": 1.0, "top_p": 0.95, "top_k": 20}`. |
 | `aliases` | none | Extra model names listed in `/v1/models`, like llama-server's `--alias`. Any other name is still served. |
-| `max_tokens` | none | The answer cap, in tokens, for a request that names none: the number `/v1/models` publishes as `limit.output` and `/props` reports as `n_predict`, and the number such a request gets on all three APIs. A positive Chat setting from the web app wins over it; a request's own `max_tokens`, `max_completion_tokens` or `max_output_tokens` wins over both. A cap above the context room changes nothing. Anything but a positive whole number stops the server at start, so a typo does not vanish. Not passed to the engine: it has no default output cap. The `"max_tokens"` inside a `vision` block is another key and caps a picture's tokens. |
+| `max_tokens` | none | The answer cap, in tokens, for a request that names none: the number `/v1/models` publishes as `limit.output` and `/props` reports as `n_predict`, and the number such a request gets on all three APIs. A positive Chat setting from the web app wins over it; a request's own `max_tokens`, `max_completion_tokens` or `max_output_tokens` wins over both. A cap above the context room changes nothing. Anything but a positive whole number stops the server at start, so a typo does not vanish. Not passed to the engine: it has no default output cap. Inside a `vision` block, use `image_token_budget` (with `max_tokens` kept as a compatibility alias) — that key limits **image encoding resolution tokens**, not output length; lowering it below 512 degrades UI/click grounding (#11655). |
 | `opencc` | off | Opt-in Simplified↔Traditional Chinese streaming output filter via OpenCC (e.g. `"s2tw"`, `"s2twp"`, `"s2t"`, `"s2hk"`, `"tw2s"`, or a `.json` config path; also `--opencc` on the server command line, `STRATA_OPENCC`, or `serve/server_parts/opencc.txt`). Uses system `libopencc` or the Python `opencc` package when installed, leaving tool execution arguments, paths, commands, URLs and raw `/v1/completions` untouched while converting streamed prose, reasoning and user-facing tool dialog display fields (`question`, `header`, `label`, `description`, `title`, `hint`, `summary`, `message`, `prompt`). |
 | `fit_max_tokens` | `true` | A request whose `max_tokens` runs past the context gets it shortened to the room left. `false` (or `--no-fit-max-tokens`) returns 400 instead. A prompt that leaves no room is always refused. |
 | `engine_ready_s` | `900` | How long the engine may start without a sign of life, in seconds (`STRATA_ENGINE_READY_S` in the environment does the same; `0` = wait forever). A sign of life is a new line in the engine log or more bytes read from disk by the engine, and each one gives it another full period, so a big model read from a slow hard disk is not ended after 15 minutes while it is still loading; an engine that goes quiet for this long is ended (`the engine did not report READY within ... s`). The whole start ends after 2 hours (or 4 times this number if that is longer) whatever it prints. A start from the Terminal gives a model above 40 GB more (about 8 s per GB, at most 30 minutes) by writing this key into its run config. |
@@ -1230,6 +1238,15 @@ every turn, is encoded once.
 On an NVIDIA card under 24 GB the CPU encoder is the default, because the GPU encoder takes ~850 expert slots of a 16 GB card's ~4,500
 (about 5% of decode). `--vision gpu` is kept with a note.
 
+**Fused attention on NVIDIA (opt-in).** With `"env": {"STRATA_VIT_FA": "1"}` in this section, the GPU encoder computes its
+attention in one kernel instead of the cuBLAS products and needs no VRAM for the attention scores. It needs a card with compute
+capability 7.5 or newer and an encoder built with code for it: the released cuda12 and cuda13 packages carry it for RTX 20, 30,
+40 and 50 cards, the cuda12 package also for the A100 and as PTX for the H100 (an RTX 2080 Ti and an RTX 3090 ran it so far). On
+Turing (RTX 20), it accumulates two FP16 K=8 matrix operations in place of Ampere's K=16 operation. It rounds in other places
+than the cuBLAS path, so its results are close to the default's, not bit for bit the same. On an unsupported card or build, or
+with a head size greater than 96 or not a multiple of 8, the encoder prints one line and keeps the cuBLAS path. Unset or `0`,
+nothing changes.
+
 ### Sending a picture
 
 Terminal chat: type `/image <path>`, press Enter, then type your question. OpenAI API: an `image_url` part (a `data:` URL, an
@@ -1276,6 +1293,7 @@ bits of the answer: a switch that changes rounding can change a greedy answer at
 | K-quant experts read the prompt on MMQ | gfx12, Linux: UD-Q4/Q5/Q6_K_XL files (Q4_K, Q5_K, Q5_1, Q6_K experts) | `STRATA_MMQ_KQ=0` or `STRATA_GFX12_DEFAULTS=0` | Instead of dequantizing the experts to FP16 for hipBLASLt (R9700, UD-Q4_K_XL: prompt 4K +10%, 8K +14%, 32K +17%). It rounds differently: first-token KL against the FP16 path about 0.03. Models without K-quant experts never read it. |
 | gfx12 prompt staging ring | gfx12, Linux | `STRATA_GFX12_RING=0` or `STRATA_PREFILL_RING=96` | 256 slots below ~6K-token chunks, 192 up to 12K, 96 above (was 96): prompt 4K +16%, 2K +2%, 8K +3% on an R9700; bit-identical. |
 | Verify window launched from a helper thread (`STRATA_VERIFY_ASYNC_LAUNCH=1`) | Windows HIP: gfx1151 (Strix Halo) and gfx12 (RX 9060 XT / 9070 XT) | `STRATA_VERIFY_ASYNC_LAUNCH=0`, or `STRATA_GFX1151_DEFAULTS=0` / `STRATA_GFX12_DEFAULTS=0` | The main thread serves the GPU's doorbells while the launch call runs. Without it some starts stop after `captured the 1-token window` and Windows resets the driver (#7915, #7967). RX 9070 XT, reported in #7915: about 5 of 13 starts hung before, 0 of 6 with it; decode unchanged (122 tok/s with MTP at 256K). |
+| Prompt-lookup drafts off (`--suffix-draft 0`, `STRATA_SUFFIX_DRAFT=0`) | Windows HIP: gfx12 (RX 9060 XT / 9070 XT, R9700) | `--suffix-draft N` (or `STRATA_SUFFIX_DRAFT=N`), or `STRATA_GFX12_DEFAULTS=0` | #10781: on Windows gfx12 the engine died in amdhip64 (0xC0000005 in a runtime thread, or HIP 719) while prompt-lookup windows were in use; the same load ran clean with `--suffix-draft 0` (no lookup windows). The MTP's own windows are unaffected (`--spec`, `--mtp` stay). |
 | Per-architecture bitwise sets | sm_86, sm_60, sm_120 | See [below](#rtx-30-series-sm_86-and-tesla-p100-sm_60-bitwise-decode-switches-on-by-default) | |
 | `STRATA_ADAPT_CALLBACK_WARMUP` | Linux | `=0` | Starts the GPU host-callback thread before the CPU pool pins the host thread. |
 | `STRATA_ADAPT_SIGNAL` | CUDA | `host` / `copy` | The overlap's per-layer "landed" signal is a stream-ordered copy into pinned memory on Linux and a host function on Windows. |
@@ -1438,6 +1456,17 @@ Options that change answers stay separate: `STRATA_SELECT_SIMT=1|2`, `STRATA_PA_
 (Q2_0 pack, 7.5 card only), `STRATA_PF_FUSED_Q2N=1` (the native Q2_0 pack's prompt experts on sm_80+, below) and
 `STRATA_BF16_TC=1` with `STRATA_XN_F16`.
 
+### Q3_K and Q2_K prompt experts on NVIDIA and AMD
+
+In a CUDA or HIP `q4_lite` build, set `STRATA_EXPERT_I8_KQUANTS=1` to let the tiled int8 prompt kernels handle
+Q3_K gate/up or down weights at 2,048 hidden and 512 expert features, or `STRATA_EXPERT_I8_KQUANTS=2` to enable
+both Q3_K and Q2_K. This can change answers. Leave the variable unset or set it to `0` to keep the previous path.
+Other values also leave it off.
+
+Both projections must be supported. The usual prompt routing and Q4_K down restrictions still apply.
+`STRATA_EXPERT_I8=0`, `STRATA_Q4_OPT=0` and exact modes disable this path. Q3_K and Q2_K use tiles 2 to 4 as
+shared memory allows, even when you request tile 5 or 8.
+
 ### Adaptive split top-k on Ada and 68-SM Ampere (opt-in)
 
 On a single-stage Qwen4 CUDA verifier (`q4_lite`), set `STRATA_TOPK_SPLIT_AT` to try split top-k when a decode
@@ -1534,11 +1563,16 @@ that the OS places.
 
 `--pool-cores LIST` (or `STRATA_POOL_CORES=LIST`, `"pool_cores": "2,4,6,8"` in the config, or `strata launch --pool-cores 2,4,6,8`)
 pins the workers to exactly these logical processors, in this order. Use it to leave cores for other programs, use one chiplet
-or test a layout. The list is numbers, ranges and `first-last:step` (`0,2,4,6`, `2-14:2`), as Task Manager and `lscpu` show them.
+or test a layout. On a dual-CCD Ryzen CPU with 3D V-Cache on one chiplet (for example a Ryzen 9 9950X3D), try `--pool-cores 2-14:2`
+to keep the workers on the cached chiplet (#9432). The list is numbers, ranges and `first-last:step` (`0,2,4,6`, `2-14:2`), as Task Manager and `lscpu` show them.
 The worker count is the length of the list; `--pool-workers N` takes the first N entries. Nothing is refused. The engine warns
 when two entries are the hardware threads of one core, when an entry is the host thread's processor, and when one is not a
 processor the process may use (it is left out). The option moves threads only and never changes a result. The Qwen3.6 engine
 (`strata-q36`) keeps its own `--pool-workers` and default placement.
+
+`STRATA_POOL_SPIN_US=N` sets how long an idle CPU worker spins before going to sleep (microseconds; default `20000`, i.e. 20 ms,
+preserving wake-up latency between decode rounds). Set `STRATA_POOL_SPIN_US=200` to keep unused cores cooler between rounds, or
+`STRATA_POOL_SPIN_US=0` to sleep immediately (#7698).
 
 ### Other threads (`--aux-cpus`, Linux, off by default)
 
@@ -1648,13 +1682,9 @@ decode, but their greedy output was not yet shown identical to 0.1.75.1, so they
   other sm_120 tiles), the prompt scratch placement `STRATA_PF_HC_REGION`, and the drafting / batching changes (`STRATA_SUFFIX_V2`,
   `STRATA_SUFFIX_SHADOW`, `STRATA_BATCH_WIDE_DF2`, `STRATA_BATCH_ASYNC_COMMIT`, `STRATA_SOLO_DF2_DEFER`).
 - Opt-in by their own switch, because they round differently from the released kernels: the Ozaki 3xFP16 QSA scorer
-  (`STRATA_SELECT_F16=3`), prompt attention v3 (`STRATA_QSA_PA_V3=1` or `2`), and the q4 HC-Q8 down / cluster up read (`STRATA_HC_Q8_Q4=1`,
-  `STRATA_HC_Q8_FAST`; `ssp` accumulation matches the released exact order). Opt-in 0-ULP decode kernels on CUDA sm_80+ (`q4_lite`): `STRATA_HC_SOA128=1` (in-place 16B SoA LDG.128 HC Q8_0 down + 512-CTA direct-to-MMA up, +0.0 MiB steady-state VRAM) and `STRATA_GDN_PIPE_T8=1` (zero-spill 2-warp double-buffered `cp.async.cg` GDN recurrence for `T>=2`).
+  (`STRATA_SELECT_F16=3`), prompt attention v3 (`STRATA_QSA_PA_V3=1` or `2`), and `STRATA_HC_Q8_Q4=1`. `STRATA_HC_Q8_FAST=1` matches exact rounding (`#8860`), and `STRATA_HC_Q8_FAST=2` is ON by default on Blackwell `sm_120` (`ssp` accumulation matches the released exact order). Opt-in 0-ULP decode kernels on CUDA sm_80+ (`q4_lite` package shape): `STRATA_HC_SOA128=1` (in-place 16B SoA LDG.128 HC Q8_0 down + 512-CTA direct-to-MMA up, +0.0 MiB steady-state VRAM) and `STRATA_GDN_PIPE_T8=1` (zero-spill 2-warp double-buffered `cp.async.cg` GDN recurrence for `T>=2`).
 - On everywhere (correctness fixes): DFlash2's causal masking on Qwen4 and the stricter check that a DFlash2 pack matches its target.
-- strata-q4-lite: the NVIDIA speed path (`STRATA_NV_Q4=1` / `STRATA_BW_Q4=1`) exists only in a build with `-DQ4LITE_BW_Q4=ON` (CMake default
-  OFF). The CUDA 13 packages (Windows and Linux) are built with it, so an RTX 50 / RTX PRO 6000 owner can opt in; with neither switch set
-  that build runs the stock path (the same kernels as a build without the option). The CUDA 12 packages are built without it: there the
-  switch is ignored with one line. `--kv seal4` / `seal2` need it on.
+- Qwen4 (`q4_lite` package shape): the standalone `strata-q4-lite` binary is retired in `0.2.45`; all Qwen4 GGUF and `.strata` builds run on the unified `strata` binary.
 
 ---
 

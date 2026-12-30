@@ -286,17 +286,18 @@ public:
     // many whole layers as its live slots allow beside a pool for the rest (STRATA_METAL_HELD_POOL of each other
     // layer's experts, default 0.25), queues reads for their missing experts at the lowest priority, and marks the
     // held layers whose every expert is in a slot: skip(l) - the window needs no host turn there (victim() never
-    // takes a held layer's slot). STRATA_METAL_HELD=0 turns it off.
+    // takes a held layer's slot). STRATA_METAL_HELD=1 turns it on (default 0, Q4-09).
     void hold();
     bool skip(int l) const { return (size_t) l < skip_.size() && skip_[(size_t) l] != 0; }
     bool holding() const { return held_on_; }
     bool complete() const { return full_ && missing_ == 0 && shed_.empty(); }
+    bool released() const { return released_; }
     // Between requests (STRATA_METAL_IDLE_RELEASE_MS, an arena that is not elastic): release() empties every slot,
     // unwires the arena and gives its pages back to macOS (MADV_FREE_REUSABLE); refill() reads the profile's ranked pairs
     // back in, as the first fill did (not wired again: an idle arena is released, not compressed). Both only while no
     // request runs.
     bool release();
-    bool refill();
+    bool refill(const std::function<bool(uint64_t)>& grow = {});
     // STRATA_METAL_ARENA_ELASTIC=1: the arena resized between requests. shrink() gives back up to
     // `bytes` from each size class's LRU back (never below the slots a prompt chunk needs, never the prompt region's
     // slots): those slots leave the LRU, so the next requests run on a smaller arena. grow() takes up to `bytes` of them
@@ -352,7 +353,7 @@ private:
     std::vector<uint8_t> bg_mark_;   // the slots it fills: not shed-resident (reclaimable) memory while it runs
     std::deque<Job> fill_q_;   // a held layer's missing experts, read when nothing else waits
     std::vector<uint8_t> hold_, skip_;   // per layer: held (victim() skips it); held and whole
-    bool held_on_ = true;
+    bool held_on_ = false;
     double held_pool_ = 0.25;
     int held_n_ = -1, skip_n_ = -1;   // last logged
     void drop_queued();   // the queued reads not started (read-ahead and fill), their slots freed; mu_ held

@@ -5,15 +5,14 @@ import { readFileSync } from 'node:fs';
 
 const source = path => readFileSync(new URL(`../${path}`, import.meta.url), 'utf8');
 
-test('A14: a model whose settings an older Strata planned (settings_epoch.refresh) goes through Prepare, not straight to the engine, and the button says so', () => {
+test('A14: the local inspection decides whether stale settings require a preparation review', () => {
   const page = source('src/components/NativeModels.tsx'), types = source('src/lib/native.ts');
   assert.match(types, /settings_epoch\?:\{stale:boolean;refresh:boolean;why:string\|null\}/);
-  const decision = source('src/lib/load-decision.ts');          // W1-14: the page's load-or-prepare condition lives here, unchanged
-  assert.match(page, /if \(installed && loadsAsIs\(installed, \{ context,/);
-  assert.match(decision, /!!installed\?\.ready && !installed\.settings_epoch\?\.refresh && !movesToMain\(installed\) && c\.context === installed\.context/);
-  assert.match(page, /installed\.settings_epoch\?\.refresh \? 'Prepare again & load' : 'Load model'/);
-  const en = JSON.parse(source('src/locales/gtui-en.json'));
-  assert.ok(Object.values(en).includes('Prepare again & load'));
+  const decision = source('src/lib/load-decision.ts');
+  assert.match(page, /loadsAsIs\(installed, choices\)/);
+  assert.match(decision, /installed\.readiness \? installed\.readiness\.action === 'load' : !installed\.settings_epoch\?\.refresh/);
+  assert.match(page, /'Review files'/);
+  assert.doesNotMatch(page, /Prepare again & load/);
 });
 
 test('A20: Settings has a Download source choice that talks to the host route; its words are in the catalogs', () => {
@@ -29,7 +28,7 @@ test('A20: Settings has a Download source choice that talks to the host route; i
 
 test('A9: the Models page offers Reset settings for a prepared model; the dialog reads the plan first and only then starts the reset job', () => {
   const page = source('src/components/NativeModels.tsx'), dialog = source('src/components/NativeReset.tsx'), index = source('server/index.mjs');
-  assert.match(page, /installed\?\.ready && !selectedSize\?\.custom \? <Btn variant="ghost"[\s\S]{0,160}setResetting\(selectedSize!\.id\)/);
+  assert.match(page, /installed\?\.ready && !selectedSize\?\.custom && <Btn variant="ghost"[\s\S]{0,160}setResetting\(selectedSize!\.id\)/);
   assert.match(page, /<NativeResetDialog id=\{resetting\} installValues=\{downloadValues\}/);
   assert.match(dialog, /api\.post<[^>]*>\('\/api\/native\/reset-plan', \{ model: id \}\)/);
   assert.match(dialog, /kind: 'reset', args: \{ model: id, install: installValues \}/);
