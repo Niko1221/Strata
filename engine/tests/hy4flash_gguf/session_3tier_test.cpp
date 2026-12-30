@@ -795,6 +795,69 @@ void test_c2_same_chat_prefix_supersede() {
           "C2: superseded turns of the same chat were replaced (2 files total: latest chat A + chat B, not 4)");
 }
 
+void test_zero_copy_shared_and_deferred_evict_rescue() {
+    using namespace strata::hy4_flash;
+    DirGuard dg{make_temp_dir("zcopy")};
+    Session3TierConfig cfg{};
+    cfg.ram_budget_bytes = 200u << 10;
+    cfg.ram_max_slots = 1;
+    cfg.ssd_dir = dg.path.string();
+    cfg.ssd_max_bytes = 16ull << 20;
+    cfg.ssd_max_files = 16;
+    cfg.ssd_min_free_bytes = 0;
+
+    Session3TierManager mgr(cfg);
+    auto make_payload = [](int base_tok, uint8_t fill) {
+        SessionPayload p{};
+        p.kv_format = 2; p.model_key = 0xAA11ULL; p.geometry_key = 0xBB22ULL;
+        for (int i = 0; i < 16; ++i) p.ids.push_back(base_tok + i);
+        p.rows.assign(64u << 10, fill);
+        p.rings.assign(4u << 10, static_cast<uint8_t>(fill ^ 0x55));
+        return p;
+    };
+
+    // 1. Park A in RAM, verify zero-copy shared_ptr identity across repeated restores.
+    Session3TierManager::DeferredSpillList evicts;
+    std::pair<uint64_t, std::shared_ptr<const SessionPayload>> direct;
+    check(mgr.park_defer_evicts(make_payload(100, 0x31), 0, nullptr, evicts, direct) ==
+          Session3TierManager::ParkOutcome::ParkedRam && evicts.empty() && !direct.second,
+          "ZCopy: A parked in RAM with no evictions");
+    auto m_a = mgr.find_best(0xAA11ULL, 0xBB22ULL, 2, {100,101,102,103,104,105,106,107,108,109,110,111,112,113,114,115,999}, {}, 1, 0);
+    auto sp1 = mgr.restore_ram_shared(m_a.ram_id);
+    auto sp2 = mgr.restore_ram_shared(m_a.ram_id);
+    check(sp1 && sp2 && sp1.get() == sp2.get(), "ZCopy: restore_ram_shared returns identical shared_ptr without copying");
+
+    // 2. Park B in RAM (1-slot budget) -> A is deferred to inflight_ram_ (0 synchronous SSD write!).
+    check(mgr.park_defer_evicts(make_payload(200, 0x62), 0, nullptr, evicts, direct) ==
+          Session3TierManager::ParkOutcome::ParkedRam && evicts.size() == 1 && mgr.inflight_ram_count() == 1,
+          "ZCopy: B evicted A to deferred in-flight queue");
+    check(mgr.ssd_entry_count() == 0, "ZCopy: no synchronous SSD write during foreground park_defer_evicts");
+
+    // 3. Immediate reread of A rescues clean DRAM copy from inflight_ram_ (0 disk I/O!).
+    auto m_rescue = mgr.find_best(0xAA11ULL, 0xBB22ULL, 2, {100,101,102,103,104,105,106,107,108,109,110,111,112,113,114,115,999}, {}, 1, 0);
+    check(m_rescue.tier == Session3TierManager::Tier::Ram && m_rescue.matched_tokens == 16,
+          "ZCopy: find_best rescues in-flight evicted entry from clean DRAM");
+    auto sp_rescue = mgr.restore_ram_shared(m_rescue.ram_id);
+    check(sp_rescue && sp_rescue.get() == sp1.get(), "ZCopy: DRAM rescue shares exact same payload pointer");
+
+    // 4. Execute unlocked 3-phase SSD write for A, commit, verify inflight cleared and SSD restore shares pointer on RAM promote.
+    check(mgr.prepare_ssd_write(*evicts[0].second), "ZCopy: phase 1 prepare_ssd_write");
+    std::string out_path; bool floor_rej = false; std::vector<std::filesystem::path> fs_ev;
+    check(mgr.execute_ssd_write(*evicts[0].second, out_path, floor_rej, fs_ev), "ZCopy: phase 2 unlocked execute_ssd_write");
+    check(mgr.commit_ssd_write(*evicts[0].second, true, out_path, floor_rej, fs_ev, false, true, evicts[0].first),
+          "ZCopy: phase 3 commit_ssd_write");
+    check(mgr.inflight_ram_count() == 0 && mgr.ssd_entry_count() == 1 && mgr.stats().ram_evict_to_ssd == 1,
+          "ZCopy: inflight cleared and A persisted to SSD");
+
+    // 5. Restore A from SSD with shared promotion -> promoted RAM slot shares exact pointer with returned handle!
+    std::shared_ptr<const SessionPayload> from_ssd;
+    check(mgr.restore_ssd_shared(out_path, 0xAA11ULL, 0xBB22ULL, 2, from_ssd), "ZCopy: restore_ssd_shared ok");
+    auto m_prom = mgr.find_best(0xAA11ULL, 0xBB22ULL, 2, {100,101,102,103,104,105,106,107,108,109,110,111,112,113,114,115,999}, {}, 1, 0);
+    auto sp_prom = mgr.restore_ram_shared(m_prom.ram_id);
+    check(from_ssd && sp_prom && from_ssd.get() == sp_prom.get() && from_ssd->rows == sp1->rows,
+          "ZCopy: SSD->RAM promotion shares exact shared_ptr with 0 byte copy and bit-exact payload");
+}
+
 }  // namespace
 
 int main() {
@@ -808,6 +871,7 @@ int main() {
     test_metal_stage1_adapter();
     test_f2_rope_delta_session_persistence();
     test_c2_same_chat_prefix_supersede();
+    test_zero_copy_shared_and_deferred_evict_rescue();
     std::printf("session_3tier_test: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

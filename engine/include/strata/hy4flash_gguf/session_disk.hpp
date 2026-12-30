@@ -250,7 +250,8 @@ inline bool compute_v2_file_size(const SessionDiskHeaderV2& h, uint64_t& out) no
     return true;
 }
 
-inline uint64_t compute_v2_payload_hash(const SessionDiskRecord& rec) noexcept {
+template <typename RecordLike>
+inline uint64_t compute_v2_payload_hash(const RecordLike& rec) noexcept {
     uint64_t ph = session_fnv1a_init();
     if (!rec.ids.empty()) ph = session_fnv1a_update(ph, rec.ids.data(), rec.ids.size() * sizeof(int32_t));
     if (!rec.image_spans.empty())
@@ -639,7 +640,8 @@ public:
     }
 
     /// Expected total bytes of a serialized STHY4PK2 record on disk.
-    static uint64_t serialized_bytes(const SessionDiskRecord& rec) noexcept {
+    template <typename RecordLike>
+    static uint64_t serialized_bytes(const RecordLike& rec) noexcept {
         uint64_t total = sizeof(SessionDiskHeaderV2);
         total += uint64_t(rec.ids.size()) * sizeof(int32_t);
         total += uint64_t(rec.image_spans.size()) * sizeof(SessionImageSpan);
@@ -678,7 +680,8 @@ public:
 
     /// Deterministic `.stpark` filename for a record (hashes BOTH tokens AND vision image spans so two
     /// vision chats with identical token IDs but different images never overwrite each other).
-    std::filesystem::path path_for_record(const SessionDiskRecord& rec) const {
+    template <typename RecordLike>
+    std::filesystem::path path_for_record(const RecordLike& rec) const {
         const uint64_t key_hash = session_hash_tokens_and_images(rec.ids, rec.image_spans);
         char fname[128];
         std::snprintf(fname, sizeof(fname), "hy4sess_%016llx_%016llx_%u.stpark",
@@ -688,12 +691,15 @@ public:
         return std::filesystem::path(dir_) / fname;
     }
 
-    /// Atomically write a checked STHY4PK2 parked session file. Enforces `max_bytes_`, `max_files_`,
-    /// and the `min_free_bytes_` disk floor (evicting oldest LRU files first if needed).
-    /// Returns false on I/O failure or floor refusal without leaving any partial file behind.
-    bool save(const SessionDiskRecord& rec, std::string* out_path = nullptr,
-              bool* rejected_for_floor = nullptr,
-              std::vector<std::filesystem::path>* evicted_out = nullptr) const {
+    /// Atomically write a checked STHY4PK2 parked session file directly from any record-like struct
+    /// (`SessionDiskRecord` or `SessionPayload`, avoiding multi-GB intermediate copies).
+    /// When `skip_dir_supersede_scan` is true (used by `Session3TierManager` which maintains an
+    /// authoritative in-memory index), skips the redundant per-save O(N) directory header scan.
+    template <typename RecordLike>
+    bool save_record(const RecordLike& rec, std::string* out_path = nullptr,
+                     bool* rejected_for_floor = nullptr,
+                     std::vector<std::filesystem::path>* evicted_out = nullptr,
+                     bool skip_dir_supersede_scan = false) const {
         if (rejected_for_floor) *rejected_for_floor = false;
         if (!enabled() || rec.ids.empty() || rec.ids.size() > session_disk_detail::kMaxTokens ||
             rec.image_spans.size() > session_disk_detail::kMaxImageSpans) {
@@ -776,7 +782,7 @@ public:
         // prefix of this newly published conversation (same model/geometry/kv_format/image_spans),
         // atomically remove the superseded shorter prefix file so multi-turn chats don't duplicate
         // N full copies on SSD!
-        {
+        if (!skip_dir_supersede_scan) {
             std::error_code dec;
             for (const auto& entry : std::filesystem::directory_iterator(dir_, dec)) {
                 if (dec) break;
@@ -804,6 +810,14 @@ public:
         if (out_path) *out_path = final_path.string();
         return true;
     }
+
+    bool save(const SessionDiskRecord& rec, std::string* out_path = nullptr,
+              bool* rejected_for_floor = nullptr,
+              std::vector<std::filesystem::path>* evicted_out = nullptr) const {
+        return save_record(rec, out_path, rejected_for_floor, evicted_out, false);
+    }
+
+    void note_delta_supersede() const noexcept { ++delta_supersedes_; }
 
     uint64_t delta_supersedes() const noexcept { return delta_supersedes_; }
 

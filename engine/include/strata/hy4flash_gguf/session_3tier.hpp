@@ -27,6 +27,7 @@
 #include <filesystem>
 #include <functional>
 #include <list>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -166,8 +167,11 @@ public:
     Session3TierManager() = default;
     explicit Session3TierManager(const Session3TierConfig& cfg) { configure(cfg); }
 
+    using DeferredSpillList = std::vector<std::pair<uint64_t, std::shared_ptr<const SessionPayload>>>;
+
     void configure(const Session3TierConfig& cfg) {
         ram_.clear();
+        inflight_ram_.clear();
         ssd_index_.clear();
         scanned_ = false;
         scanned_model_key_ = 0;
@@ -210,6 +214,7 @@ public:
     /// Clear Tier-2 RAM entries (for example after nonfinite logits); keeps Tier-3 configuration intact.
     void clear_ram() {
         ram_.clear();
+        inflight_ram_.clear();
         ram_used_ = 0;
         sync_counters();
     }
@@ -220,10 +225,11 @@ public:
                                 const std::vector<SessionImageSpan>& spans, int32_t live_ring_min,
                                 uint64_t skip_ram_id = 0) {
         for (auto it = ram_.begin(); it != ram_.end(); ++it) {
-            if (it->payload.ids.size() == n_tokens &&
-                it->payload.ring_min_pos <= live_ring_min &&
-                it->payload.image_spans == spans &&
-                std::equal(it->payload.ids.begin(), it->payload.ids.end(), ids.begin())) {
+            const auto& p = *it->payload;
+            if (p.ids.size() == n_tokens &&
+                p.ring_min_pos <= live_ring_min &&
+                p.image_spans == spans &&
+                std::equal(p.ids.begin(), p.ids.end(), ids.begin())) {
                 if (it->id != skip_ram_id) ram_.splice(ram_.end(), ram_, it);
                 return true;
             }
@@ -246,24 +252,28 @@ public:
         const int last = static_cast<int>(prompt.size()) - 1;
         auto align_down = [group](int n) { return n - (n % group); };
 
-        // 1. Scan Tier-2 Host RAM entries (preferring most recent on exact tie).
-        for (auto it = ram_.begin(); it != ram_.end(); ++it) {
-            const auto& p = it->payload;
-            if (p.model_key != model_key || p.geometry_key != geom_key || p.kv_format != kv_format) continue;
-            const int lim = std::min(static_cast<int>(p.ids.size()), last);
-            int raw = 0;
-            while (raw < lim && p.ids[static_cast<std::size_t>(raw)] == prompt[static_cast<std::size_t>(raw)]) ++raw;
-            const int safe = align_down(image_safe_prefix_spans(raw, p.image_spans, prompt_images));
-            if (safe > best.matched_tokens &&
-                (!swa_check || swa_check(p.ring_min_pos, static_cast<int>(p.ids.size()), safe))) {
-                best.tier = Tier::Ram;
-                best.matched_tokens = safe;
-                best.ram_id = it->id;
-                best.ssd_path.clear();
-                best.ring_min_pos = p.ring_min_pos;
-                best.stored_tokens = static_cast<int>(p.ids.size());
+        // 1. Scan Tier-2 Host RAM entries and clean in-flight spill copies (preferring most recent on tie).
+        auto scan_ram_list = [&](const std::list<RamEntry>& list) {
+            for (const auto& entry : list) {
+                const auto& p = *entry.payload;
+                if (p.model_key != model_key || p.geometry_key != geom_key || p.kv_format != kv_format) continue;
+                const int lim = std::min(static_cast<int>(p.ids.size()), last);
+                int raw = 0;
+                while (raw < lim && p.ids[static_cast<std::size_t>(raw)] == prompt[static_cast<std::size_t>(raw)]) ++raw;
+                const int safe = align_down(image_safe_prefix_spans(raw, p.image_spans, prompt_images));
+                if (safe > best.matched_tokens &&
+                    (!swa_check || swa_check(p.ring_min_pos, static_cast<int>(p.ids.size()), safe))) {
+                    best.tier = Tier::Ram;
+                    best.matched_tokens = safe;
+                    best.ram_id = entry.id;
+                    best.ssd_path.clear();
+                    best.ring_min_pos = p.ring_min_pos;
+                    best.stored_tokens = static_cast<int>(p.ids.size());
+                }
             }
-        }
+        };
+        scan_ram_list(inflight_ram_);
+        scan_ram_list(ram_);
 
         // 2. Scan Tier-3 NVMe SSD index (lazy-adopts cross-restart .stpark files on first query).
         if (ssd_.enabled()) {
@@ -288,17 +298,79 @@ public:
         return best;
     }
 
-    /// Promote a RAM entry to MRU (copy-on-restore) and return a pointer to its payload, or nullptr if gone.
-    const SessionPayload* restore_ram(uint64_t ram_id) {
+    /// Zero-copy Tier-2 RAM restore (also rescues clean in-flight spill copies with 0 disk I/O).
+    std::shared_ptr<const SessionPayload> restore_ram_shared(uint64_t ram_id) {
         for (auto it = ram_.begin(); it != ram_.end(); ++it) {
             if (it->id == ram_id) {
                 ram_.splice(ram_.end(), ram_, it);
                 ++stats_.ram_restores;
                 sync_counters();
-                return &it->payload;
+                return it->payload;
+            }
+        }
+        for (const auto& e : inflight_ram_) {
+            if (e.id == ram_id) {
+                ++stats_.ram_restores;
+                sync_counters();
+                return e.payload;
             }
         }
         return nullptr;
+    }
+
+    /// Promote a RAM entry to MRU (copy-on-restore) and return a pointer to its payload, or nullptr if gone.
+    const SessionPayload* restore_ram(uint64_t ram_id) {
+        auto sp = restore_ram_shared(ram_id);
+        return sp ? sp.get() : nullptr;
+    }
+
+    /// Mark an SSD path MRU before an unlocked `SessionDiskStore::load_verified()` so concurrent
+    /// background eviction never deletes the file being restored.
+    void pin_ssd_path_mru(const std::filesystem::path& path) { touch_ssd_index_path(path); }
+
+    /// Record a failed unlocked SSD restore by dropping the bad path from the index.
+    void mark_ssd_restore_failed(const std::filesystem::path& path) {
+        remove_ssd_index_path(path);
+        sync_counters();
+    }
+
+    /// Finalize an already-loaded SSD record: promote via zero-copy `shared_ptr` into Tier-2 RAM.
+    bool complete_ssd_restore(const std::filesystem::path& path, SessionDiskRecord&& rec,
+                              std::shared_ptr<const SessionPayload>& out,
+                              const RamAdmitFn& ram_admit = nullptr, uint64_t protect_ram_id = 0,
+                              DeferredSpillList* deferred_evicts = nullptr) {
+        SessionDiskStore::touch_file(path);
+        touch_ssd_index_path(path);
+        ++stats_.ssd_restores;
+
+        auto shared = std::make_shared<SessionPayload>(SessionPayload::from_disk_record(std::move(rec)));
+        if (ram_enabled()) {
+            const std::size_t need = shared->memory_bytes();
+            if (!touch_if_parked_in_ram(shared->ids, shared->ids.size(), shared->image_spans, shared->ring_min_pos)) {
+                if (make_ram_room(need, protect_ram_id, deferred_evicts) && (!ram_admit || ram_admit(need))) {
+                    RamEntry entry{++next_ram_id_, shared, need};
+                    ram_.push_back(std::move(entry));
+                    ram_used_ += need;
+                    ++stats_.ssd_promote_to_ram;
+                }
+            }
+        }
+        out = std::move(shared);
+        sync_counters();
+        return true;
+    }
+
+    /// Zero-copy checksum-verified restore from Tier-3 SSD with shared-ownership RAM promotion.
+    bool restore_ssd_shared(const std::filesystem::path& path, uint64_t model_key, uint64_t geom_key,
+                            uint32_t kv_format, std::shared_ptr<const SessionPayload>& out,
+                            const RamAdmitFn& ram_admit = nullptr, uint64_t protect_ram_id = 0) {
+        if (!ssd_.enabled() || path.empty()) return false;
+        SessionDiskRecord rec;
+        if (!SessionDiskStore::load_verified(path, model_key, geom_key, kv_format, rec)) {
+            mark_ssd_restore_failed(path);
+            return false;
+        }
+        return complete_ssd_restore(path, std::move(rec), out, ram_admit, protect_ram_id, nullptr);
     }
 
     /// Checksum-verified restore from Tier-3 SSD, automatically promoting the session back into
@@ -306,34 +378,51 @@ public:
     bool restore_ssd(const std::filesystem::path& path, uint64_t model_key, uint64_t geom_key,
                      uint32_t kv_format, SessionPayload& out,
                      const RamAdmitFn& ram_admit = nullptr, uint64_t protect_ram_id = 0) {
-        if (!ssd_.enabled() || path.empty()) return false;
-        SessionDiskRecord rec;
-        if (!SessionDiskStore::load_verified(path, model_key, geom_key, kv_format, rec)) {
-            remove_ssd_index_path(path);
-            sync_counters();
-            return false;
+        std::shared_ptr<const SessionPayload> shared;
+        if (!restore_ssd_shared(path, model_key, geom_key, kv_format, shared, ram_admit, protect_ram_id)) return false;
+        if (shared.use_count() == 1) {
+            out = std::move(*const_cast<SessionPayload*>(shared.get()));
+        } else {
+            out = *shared;
         }
-        SessionDiskStore::touch_file(path);
-        touch_ssd_index_path(path);
-        ++stats_.ssd_restores;
-
-        SessionPayload loaded = SessionPayload::from_disk_record(std::move(rec));
-        // Promote back into Tier-2 RAM when RAM tier is enabled and admits a copy (copy-on-restore).
-        if (ram_enabled()) {
-            const std::size_t need = loaded.memory_bytes();
-            if (!touch_if_parked_in_ram(loaded.ids, loaded.ids.size(), loaded.image_spans, loaded.ring_min_pos)) {
-                if (make_ram_room(need, protect_ram_id) && (!ram_admit || ram_admit(need))) {
-                    SessionPayload copy = loaded;
-                    RamEntry entry{++next_ram_id_, std::move(copy), need};
-                    ram_.push_back(std::move(entry));
-                    ram_used_ += need;
-                    ++stats_.ssd_promote_to_ram;
-                }
-            }
-        }
-        out = std::move(loaded);
-        sync_counters();
         return true;
+    }
+
+    /// Park a live GPU/UMA session into Tier-2 RAM, returning evicted victims / direct spills in
+    /// `deferred_evicts` / `deferred_direct` (and retaining clean in-flight DRAM copies) instead of
+    /// blocking the caller on synchronous NVMe I/O.
+    ParkOutcome park_defer_evicts(SessionPayload&& payload, uint64_t protect_ram_id,
+                                  const RamAdmitFn& ram_admit, DeferredSpillList& deferred_evicts,
+                                  std::pair<uint64_t, std::shared_ptr<const SessionPayload>>& deferred_direct) {
+        deferred_direct = {0, nullptr};
+        if (payload.ids.empty() || !enabled()) return ParkOutcome::Skipped;
+        const std::size_t need = payload.memory_bytes();
+
+        if (touch_if_parked_in_ram(payload.ids, payload.ids.size(), payload.image_spans,
+                                   payload.ring_min_pos, protect_ram_id)) {
+            return ParkOutcome::AlreadyParked;
+        }
+
+        auto shared = std::make_shared<SessionPayload>(std::move(payload));
+        if (ram_enabled() && make_ram_room(need, protect_ram_id, &deferred_evicts) &&
+            (!ram_admit || ram_admit(need))) {
+            RamEntry entry{++next_ram_id_, std::move(shared), need};
+            ram_.push_back(std::move(entry));
+            ram_used_ += need;
+            ++stats_.ram_parks;
+            sync_counters();
+            return ParkOutcome::ParkedRam;
+        }
+
+        if (ssd_.enabled()) {
+            const uint64_t inflight_id = ++next_ram_id_;
+            inflight_ram_.push_back(RamEntry{inflight_id, shared, need});
+            deferred_direct = {inflight_id, std::move(shared)};
+            sync_counters();
+            return ParkOutcome::SpilledDirectSsd;
+        }
+        sync_counters();
+        return ParkOutcome::Skipped;
     }
 
     /// Park a live GPU/UMA session into Tier-2 RAM with true LRU -> Tier-3 SSD spill-on-eviction cascade.
@@ -349,8 +438,8 @@ public:
         }
 
         // First try Tier-2 RAM (spilling evicted LRU victims cleanly to Tier-3 SSD!).
-        if (ram_enabled() && make_ram_room(need, protect_ram_id) && (!ram_admit || ram_admit(need))) {
-            RamEntry entry{++next_ram_id_, std::move(payload), need};
+        if (ram_enabled() && make_ram_room(need, protect_ram_id, nullptr) && (!ram_admit || ram_admit(need))) {
+            RamEntry entry{++next_ram_id_, std::make_shared<SessionPayload>(std::move(payload)), need};
             ram_.push_back(std::move(entry));
             ram_used_ += need;
             ++stats_.ram_parks;
@@ -370,6 +459,17 @@ public:
         return ParkOutcome::Skipped;
     }
 
+    void complete_inflight_evict(uint64_t inflight_id) {
+        for (auto it = inflight_ram_.begin(); it != inflight_ram_.end(); ++it) {
+            if (it->id == inflight_id) {
+                inflight_ram_.erase(it);
+                return;
+            }
+        }
+    }
+
+    std::size_t inflight_ram_count() const noexcept { return inflight_ram_.size(); }
+
     /// Directly persist a session to Tier-3 SSD (e.g. turn-end snapshot or shutdown save) while keeping
     /// the in-memory Tier-3 index completely consistent.
     bool park_ssd_direct(const SessionPayload& payload) {
@@ -388,7 +488,7 @@ public:
 private:
     struct RamEntry {
         uint64_t id = 0;
-        SessionPayload payload;
+        std::shared_ptr<const SessionPayload> payload;
         std::size_t bytes = 0;
     };
 
@@ -407,7 +507,7 @@ private:
 
     /// Evict oldest non-protected Tier-2 RAM entries until `need` fits in `(ram_max_slots_, ram_budget_)`.
     /// Every evicted RAM victim spills cleanly to Tier-3 SSD instead of being dropped!
-    bool make_ram_room(std::size_t need, uint64_t protect_ram_id) {
+    bool make_ram_room(std::size_t need, uint64_t protect_ram_id, DeferredSpillList* deferred_evicts = nullptr) {
         if (!ram_enabled()) return false;
         std::size_t protected_bytes = 0;
         std::size_t protected_count = 0;
@@ -433,7 +533,10 @@ private:
             if (victim == ram_.end()) return false;
 
             if (ssd_.enabled()) {
-                if (spill_payload_to_ssd(victim->payload)) {
+                if (deferred_evicts != nullptr) {
+                    deferred_evicts->emplace_back(victim->id, victim->payload);
+                    inflight_ram_.push_back(RamEntry{victim->id, victim->payload, victim->bytes});
+                } else if (spill_payload_to_ssd(*victim->payload)) {
                     ++stats_.ram_evict_to_ssd;
                 } else {
                     ++stats_.ram_evict_dropped;
@@ -447,13 +550,14 @@ private:
         return ram_.size() < ram_max_slots_ && ram_used_ + need <= ram_budget_;
     }
 
-    bool spill_payload_to_ssd(const SessionPayload& payload) {
+public:
+    /// Phase 1 (locked): scan SSD index and enforce LRU capacity before an unlocked `execute_ssd_write()`.
+    bool prepare_ssd_write(const SessionPayload& payload) {
         if (!ssd_.enabled() || payload.ids.empty()) return false;
         ensure_ssd_scanned(payload.model_key, payload.geometry_key, payload.kv_format);
 
-        const SessionDiskRecord rec = payload.to_disk_record();
-        const uint64_t need_disk = SessionDiskStore::serialized_bytes(rec);
-        const std::filesystem::path target_path = ssd_.path_for_record(rec);
+        const uint64_t need_disk = SessionDiskStore::serialized_bytes(payload);
+        const std::filesystem::path target_path = ssd_.path_for_record(payload);
         if (need_disk > ssd_.max_bytes()) return false;
 
         // Deterministic LRU eviction using monotonic `lru_tick` before writing (immune to coarse FS mtime).
@@ -480,23 +584,37 @@ private:
             ssd_index_.erase(oldest);
             ++stats_.ssd_evictions;
         }
+        return true;
+    }
 
-        std::string out_path_str;
-        bool floor_rejected = false;
-        std::vector<std::filesystem::path> fs_evicted;
-        const bool ok = ssd_.save(rec, &out_path_str, &floor_rejected, &fs_evicted);
+    /// Phase 2 (UNLOCKED): write `SessionPayload` directly to SSD with zero copy and no directory scan.
+    bool execute_ssd_write(const SessionPayload& payload, std::string& out_path_str,
+                           bool& floor_rejected, std::vector<std::filesystem::path>& fs_evicted) const {
+        return ssd_.save_record(payload, &out_path_str, &floor_rejected, &fs_evicted,
+                                /*skip_dir_supersede_scan=*/true);
+    }
+
+    /// Phase 3 (locked): commit SSD index metadata, supersede older same-chat prefixes, and release
+    /// any clean in-flight DRAM rescue copy.
+    bool commit_ssd_write(const SessionPayload& payload, bool ok, const std::string& out_path_str,
+                          bool floor_rejected, const std::vector<std::filesystem::path>& fs_evicted,
+                          bool count_direct_park = false, bool count_evict_to_ssd = false,
+                          uint64_t complete_inflight_id = 0) {
+        if (complete_inflight_id != 0) complete_inflight_evict(complete_inflight_id);
         for (const auto& ep : fs_evicted) {
             if (remove_ssd_index_path(ep)) ++stats_.ssd_evictions;
         }
         if (!ok) {
             if (floor_rejected) ++stats_.ssd_floor_rejects;
+            if (count_evict_to_ssd) ++stats_.ram_evict_dropped;
+            sync_counters();
             return false;
         }
 
         const std::filesystem::path final_path(out_path_str);
         std::error_code ec;
         const uint64_t fsz = std::filesystem::file_size(final_path, ec);
-        const uint64_t actual_bytes = ec ? need_disk : fsz;
+        const uint64_t actual_bytes = ec ? SessionDiskStore::serialized_bytes(payload) : fsz;
 
         // C2: Replace superseded older SSD files from the SAME chat (strict prefix of payload.ids
         // with matching image spans) so multi-turn agent loops keep 1 latest file per chat instead
@@ -512,7 +630,7 @@ private:
                     std::equal(it->image_spans.begin(), it->image_spans.end(), payload.image_spans.begin());
                 if (spans_match) {
                     std::error_code rm_ec;
-                    std::filesystem::remove(it->path, rm_ec);
+                    if (std::filesystem::remove(it->path, rm_ec) && !rm_ec) ssd_.note_delta_supersede();
                     it = ssd_index_.erase(it);
                     continue;
                 }
@@ -520,6 +638,7 @@ private:
             ++it;
         }
 
+        bool updated = false;
         for (auto& e : ssd_index_) {
             if (e.path == final_path) {
                 e.model_key = payload.model_key;
@@ -531,22 +650,38 @@ private:
                 e.lru_tick = ++ssd_tick_;
                 e.ids = payload.ids;
                 e.image_spans = payload.image_spans;
-                return true;
+                updated = true;
+                break;
             }
         }
-        SsdIndexEntry ne;
-        ne.path = final_path;
-        ne.model_key = payload.model_key;
-        ne.geometry_key = payload.geometry_key;
-        ne.kv_format = payload.kv_format;
-        ne.ring_min_pos = payload.ring_min_pos;
-        ne.rope_delta = payload.rope_delta;
-        ne.file_bytes = actual_bytes;
-        ne.lru_tick = ++ssd_tick_;
-        ne.ids = payload.ids;
-        ne.image_spans = payload.image_spans;
-        ssd_index_.push_back(std::move(ne));
+        if (!updated) {
+            SsdIndexEntry ne;
+            ne.path = final_path;
+            ne.model_key = payload.model_key;
+            ne.geometry_key = payload.geometry_key;
+            ne.kv_format = payload.kv_format;
+            ne.ring_min_pos = payload.ring_min_pos;
+            ne.rope_delta = payload.rope_delta;
+            ne.file_bytes = actual_bytes;
+            ne.lru_tick = ++ssd_tick_;
+            ne.ids = payload.ids;
+            ne.image_spans = payload.image_spans;
+            ssd_index_.push_back(std::move(ne));
+        }
+        if (count_direct_park) ++stats_.ssd_direct_parks;
+        if (count_evict_to_ssd) ++stats_.ram_evict_to_ssd;
+        sync_counters();
         return true;
+    }
+
+private:
+    bool spill_payload_to_ssd(const SessionPayload& payload) {
+        if (!prepare_ssd_write(payload)) return false;
+        std::string out_path_str;
+        bool floor_rejected = false;
+        std::vector<std::filesystem::path> fs_evicted;
+        const bool ok = execute_ssd_write(payload, out_path_str, floor_rejected, fs_evicted);
+        return commit_ssd_write(payload, ok, out_path_str, floor_rejected, fs_evicted);
     }
 
     void ensure_ssd_scanned(uint64_t model_key, uint64_t geom_key, uint32_t kv_format) {
@@ -637,6 +772,7 @@ private:
     }
 
     std::list<RamEntry> ram_;
+    std::list<RamEntry> inflight_ram_;
     std::size_t ram_budget_ = 0;
     std::size_t ram_max_slots_ = 4;
     std::size_t ram_used_ = 0;

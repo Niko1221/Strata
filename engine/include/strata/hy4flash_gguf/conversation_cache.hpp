@@ -5,6 +5,8 @@
 #include "strata/hy4flash_gguf/vision.hpp"
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -121,10 +123,20 @@ private:
     RingCheckpoint system_ckpt_;
     RingCheckpoint turn_end_ckpt_;
 
-    // C2: Async debounced background SSD writer
+    struct BgSsdJob {
+        std::shared_ptr<const SessionPayload> payload;
+        uint64_t inflight_id = 0;
+        bool is_evict = false;
+    };
+
+    void enqueue_bg_urgent(Session3TierManager::DeferredSpillList& evicts,
+                           std::pair<uint64_t, std::shared_ptr<const SessionPayload>>* direct_spill = nullptr);
+
+    // C2: Async debounced background SSD writer (decoupled from tier_mu_ during NVMe I/O)
     std::mutex bg_mu_;
     std::condition_variable bg_cv_;
-    std::optional<SessionPayload> bg_pending_;
+    std::deque<BgSsdJob> bg_urgent_;
+    std::optional<BgSsdJob> bg_pending_;
     std::chrono::steady_clock::time_point bg_due_{};
     bool bg_flush_now_ = false;
     bool bg_stop_ = false;
