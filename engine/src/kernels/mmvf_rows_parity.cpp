@@ -78,7 +78,7 @@ int main() {
     const bool pairs = flag && std::strcmp(flag, "2") == 0;
     if (!flag || (flag[0] != '1' && !pairs)) { std::fprintf(stderr, "set STRATA_MMVF_ROWS=1 or 2\n"); return 2; }
     cudaStream_t s; ck(cudaStreamCreate(&s));
-    const int shapes[][2] = {{64,64},{192,67},{512,65},{640,128},{2048,256},{2048,257},{2048,2048},
+    const int shapes[][2] = {{64,64},{192,67},{512,65},{640,128},{2048,128},{2048,256},{2048,257},{2048,512},{2048,2048},
                              {2560,48},
                              {2560,128},{2560,512},{2560,2560},{10240,320}};
     size_t cases = 0, values = 0, mismatches = 0;
@@ -101,8 +101,11 @@ int main() {
         ck(cudaMemcpy(dw,w.data(),w.size()*2,cudaMemcpyHostToDevice));
         ck(cudaMemset(ref,0xff,count*4)); ck(cudaMemset(got,0xff,count*4));
         ck(cudaMemset(aux,0xff,(size_t)nt*12)); ck(cudaMemset(aref,0xff,(size_t)nt*12));
+        // Half-size calls keep the reference on the original single-row kernel.
+        const int ref_rows = ni == 2048 && (no == 128 || no == 512) ? no / 2 : no;
         for (int t = 0; t < nt; ++t) {
-            k::bf16_gemv_fp32_mmvf(dx+(size_t)t*ldx,dw,ref+(size_t)t*ldy,ni,no,s);
+            for (int row = 0; row < no; row += ref_rows)
+                k::bf16_gemv_fp32_mmvf(dx+(size_t)t*ldx,dw+(size_t)row*ni,ref+(size_t)t*ldy+row,ni,ref_rows,s);
             k::bf16_gemv_fp32_mmvf(dx+(size_t)t*ldx,dw+(size_t)no*ni,aref+t*3,ni,1,s);
         }
         ck(cudaStreamSynchronize(s));

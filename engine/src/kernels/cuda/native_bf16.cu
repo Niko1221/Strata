@@ -404,7 +404,7 @@ __global__ void __launch_bounds__(256, 3)
 bf16_mmvf_2048_pair_kernel(const float* __restrict__ x, int64_t ldx, const uint16_t* __restrict__ w,
                            float* __restrict__ y, int64_t ldy) {
     constexpr int K = 2048;
-    static_assert(NT >= 2 && NT <= 8);
+    static_assert(NT >= 1 && NT <= 8);
     const int tid = threadIdx.x;
     const int row = int(blockIdx.x) * 2;
     const auto* w0 = reinterpret_cast<const uint32_t*>(w + size_t(row) * K);
@@ -2491,6 +2491,12 @@ void bf16_gemv_fp32_mmvf(const float* x, const uint16_t* w, float* y,
 #define STRATA_MMVF_CASE(N) case N: \
     bf16_f32_mmvf_kernel<N><<<grid_pad(unsigned(n_out), N), N, 0, st>>>( \
         x, w, y, (int) n_in, mmvf_fast(), (int) n_out); break
+#if !defined(__HIPCC__)
+    // The Qwen4 indexer's key and query projections share this single-token geometry.
+    if (n_in == 2048 && (n_out == 128 || n_out == 512) && mmvf_rows_mode() == 2) {
+        bf16_mmvf_2048_pair_kernel<1><<<unsigned(n_out / 2), 256, 0, st>>>(x, n_in, w, y, n_out);
+    } else
+#endif
     switch (mmvf_block_size(n_in)) {
         STRATA_MMVF_CASE(32);
         STRATA_MMVF_CASE(64);
