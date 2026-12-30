@@ -18,6 +18,41 @@ namespace {
 using namespace strata::minicpmo;
 namespace k = strata::kernels;
 
+void draft_history() {
+    using H = DraftHistory;
+    for (int n : {31, 8192, 8193, 12465, 32768, MaxContext - 1}) {
+        const H h = H::prompt(n);
+        std::vector<int> expected;
+        for (int i = 0; i < n; ++i) {
+            if (n <= Draft::History || i < H::Lead || i >= n - (H::Span - H::Lead - H::Middle)) {
+                expected.push_back(i);
+                continue;
+            }
+            for (int k = 0; k < H::Middle / H::Tile; ++k) {
+                const int index = k * ((n - H::Span + H::Middle) / H::Tile) / (H::Middle / H::Tile);
+                if ((i - H::Lead) / H::Tile == index) expected.push_back(i);
+            }
+        }
+        int consumed = 0;
+        for (int i = 0; i < n; ++i) {
+            if (h.before(i) != consumed) throw std::runtime_error("Invalid DSpark tap offset");
+            if (expected.at(consumed) == i) {
+                if (h.absolute(consumed++) != i) throw std::runtime_error("Invalid DSpark RoPE position");
+            }
+        }
+        if (consumed != int(expected.size()) || h.before(n) != consumed || h.absolute(consumed + 7) != n + 7)
+            throw std::runtime_error("Invalid DSpark prompt boundary");
+        // One full ring after a wrap must still have unique physical cells.
+        constexpr int extra = 15;
+        const int prefix = h.removed ? H::Lead : 0;
+        const int size = h.limit() + extra;
+        std::vector<int> written(size);
+        for (int i = 0; i < size; ++i)
+            if (written.at(h.cell(i < prefix ? i : i + 12921, extra))++)
+                throw std::runtime_error("DSpark cache alias after wrap");
+    }
+}
+
 struct Test {
     sycl::queue& q;
     Memory arena;
@@ -374,6 +409,7 @@ struct Test {
 
 int main() try {
     using namespace strata;
+    draft_history();
     for (auto& dev : sycl::device::get_devices(sycl::info::device_type::gpu)) {
         if (intel_gpu_gen(dev) != IntelGpuGen::Battlemage || intel_gpu_xe3(dev)) continue;
         sycl::queue q(dev, sycl::property::queue::in_order{});

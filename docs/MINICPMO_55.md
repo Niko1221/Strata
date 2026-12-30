@@ -108,7 +108,13 @@ python3 terminal/tools/minicpmo.py --engine "$exe" --model "$model" \
     --prompt 'Write a Python function that merges two sorted lists.'
 ```
 
-The draft uses the last 8,192 positions, the target embedding and five layers of target features.
+The draft uses the target embedding and features from five target layers.
+Prompts of up to 8,192 tokens use a rolling draft history of that size. For longer prompts the
+draft keeps the first 1,024 tokens, 16 evenly spaced blocks of 64 tokens from the middle and
+the last 2,048 tokens. It preserves their original rotary positions. As generation proceeds,
+the first 1,024 tokens stay in the draft cache and the remaining slots rotate.
+The target always reads the complete prompt. How often the draft predicts the next token
+correctly depends on the input.
 It uses a low-bit copy of the output head to shortlist vocabulary entries, then rescores
 them with the target head and the draft's transition scores. The target verifier always
 scores the full vocabulary with the original GGUF weights. Every emitted token must

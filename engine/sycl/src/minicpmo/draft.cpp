@@ -21,7 +21,6 @@ constexpr int KV = Dim * KVHeads, Heads = 8, Group = Heads / KVHeads;
 // tiles. Score only as many proposals as can fit in a target window.
 constexpr int Step = 16;
 constexpr int Queries = Step - 1;
-constexpr int Ring = Draft::History + Queries;
 static_assert(Draft::MaxStep <= 8 && Draft::MaxStep <= Queries);
 constexpr int Guesses = Draft::MaxStep - 1, Candidates = 2048;
 constexpr int BaseWidth = Blocks * Width;
@@ -195,7 +194,7 @@ void rms(sycl::queue& q, const float* x, const Half* w, Half* y, int m, float* r
 }
 
 void rotary(sycl::queue& q, const float* x, const Half* knorm, Half* keys, Half* values, int rows, int pitch, int pos,
-            int width, int offset, bool proposal = false) {
+            int width, int offset, DraftHistory history, bool proposal = false) {
     const int num = values ? KVHeads : Heads;
     q.parallel_for(sycl::nd_range<1>(size_t(rows) * num * 128, 128), [=](sycl::nd_item<1> it) {
         const int h = int(it.get_group(0)) % num, t = int(it.get_group(0)) / num;
@@ -204,14 +203,14 @@ void rotary(sycl::queue& q, const float* x, const Half* knorm, Half* keys, Half*
         const float a = in[d], b = in[d + 128];
         const float sum = sycl::reduce_over_group(it.get_group(), a * a + b * b, sycl::plus<float>());
         const float inv = sycl::rsqrt(sum / Dim + Epsilon);
-        const float angle = float(pos + t) * sycl::pow(Theta, -float(d) / 128.f);
+        const float angle = float(history.absolute(pos + t)) * sycl::pow(Theta, -float(d) / 128.f);
         const float c = sycl::cos(angle), s = sycl::sin(angle);
         const float u = a * inv * float(knorm[d]), v = b * inv * float(knorm[d + 128]);
         if (values && proposal && t >= Queries) return;
         // Context and proposal share a ring. Rotary positions are absolute.
         // Attention inside this block is non-causal, so a wrapped ring can
         // be read in physical order without copying surviving keys.
-        const int cell = (pos + t) % Ring;
+        const int cell = history.cell(pos + t, Queries);
         const int at = values ? (h * pitch + cell) * Dim + d : ((h / Group * rows + t) * Group + h % Group) * Dim + d;
         keys[at] = Half(c * u - s * v);
         keys[at + 128] = Half(c * v + s * u);
@@ -284,7 +283,8 @@ struct Draft::Impl {
     DraftModel model;
     draft_op::Projection scratch;
     float* parts;
-    int pitch, first_visible = 0;
+    int pitch;
+    DraftHistory history;
     Half *taps, *h, *packed_q, *input;
     Proposal* proposal;
     int* candidates;
@@ -335,19 +335,20 @@ Draft::Draft(sycl::queue& q, const Model& model, const std::string& path, int ct
 Draft::~Draft() = default;
 
 void Draft::prompt(int n) {
-    impl->first_visible = std::max(0, n - History);
+    impl->history = DraftHistory::prompt(n);
 }
 void Draft::tap(int layer, const float* src, int rows, int offset) {
     // Post-block taps from layers 3, 11, 19, 27 and 35
     if (layer % 8 != 3) return;
-    const int skip = std::max(0, impl->first_visible - offset);
-    if (rows <= skip) return;
-    src += size_t(skip) * Width;
-    rows -= skip;
+    const auto history = impl->history;
+    const int first = history.before(offset);
+    rows = history.before(offset + rows) - first;
+    if (!rows) return;
     Half* out = impl->taps + (layer / 8) * Width;
     impl->q.parallel_for(sycl::range<1>(size_t(rows) * Width), [=](sycl::id<1> idx) {
         const int i = int(idx[0]);
-        out[(i / Width) * BaseWidth + i % Width] = Half(src[i]);
+        const int original = history.absolute(first + i / Width);
+        out[(i / Width) * BaseWidth + i % Width] = Half(src[(original - offset) * Width + i % Width]);
     });
 }
 
@@ -355,10 +356,9 @@ void Draft::commit(int offset, int rows) {
     auto& d = *impl;
     // Only the accepted prefix is committed. The target owns a separate
     // full-context cache, so suffix rejection cannot change draft history.
-    const int skip = std::max(0, d.first_visible - offset);
-    if (skip >= rows) return;
-    rows -= skip;
-    offset += skip;
+    const int start = d.history.before(offset);
+    rows = d.history.before(offset + rows) - start;
+    offset = start;
     constexpr int outputs = Blocks * 2 * KV;
     for (int first = 0; first < rows; first += 1024) {
         const int m = std::min(1024, rows - first);
@@ -367,7 +367,7 @@ void Draft::commit(int offset, int rows) {
         project(d.q, d.model.kv, d.h, d.kv, Width, outputs, m);
         for (int i = 0; i < Blocks; ++i) {
             auto& l = d.model.layers[i];
-            rotary(d.q, d.kv, l.knorm, l.key, l.value, m, d.pitch, offset + first, outputs, i * 2 * KV);
+            rotary(d.q, d.kv, l.knorm, l.key, l.value, m, d.pitch, offset + first, outputs, i * 2 * KV, d.history);
         }
     }
 }
@@ -376,6 +376,7 @@ int Draft::propose(int32_t token, int32_t* block, int at, int limit) {
     auto& d = *impl;
     auto& q = d.q;
     if (limit < 2 || limit > MaxStep) throw std::invalid_argument("Invalid DSpark width");
+    at -= d.history.removed;
     const int count = limit - 1;
     auto* ids = d.proposal->ids;
     q.parallel_for(sycl::range<1>(Step), [=](sycl::id<1> i) { ids[i] = i[0] ? Mask : token; });
@@ -393,9 +394,9 @@ int Draft::propose(int32_t token, int32_t* block, int at, int limit) {
         rms(q, d.x, l.pre, d.h, Step);
         packed(l.query, d.h, d.raw_q);
         packed(l.kv, nullptr, d.raw_kv);
-        rotary(q, d.raw_q, l.qnorm, d.packed_q, nullptr, Step, d.pitch, at, Width, 0);
-        rotary(q, d.raw_kv, l.knorm, l.key, l.value, Step, d.pitch, at, 2 * KV, 0, true);
-        draft_heads(q, d.packed_q, l.key, l.value, d.input, d.scores, std::min(at, History), d.pitch);
+        rotary(q, d.raw_q, l.qnorm, d.packed_q, nullptr, Step, d.pitch, at, Width, 0, d.history);
+        rotary(q, d.raw_kv, l.knorm, l.key, l.value, Step, d.pitch, at, 2 * KV, 0, d.history, true);
+        draft_heads(q, d.packed_q, l.key, l.value, d.input, d.scores, std::min(at, d.history.limit()), d.pitch);
         packed(l.proj, d.input, d.tmp);
         rms(q, d.tmp, l.post, d.h, Step, d.x);
         packed(l.up, d.h, d.ffn);
