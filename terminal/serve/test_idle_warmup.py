@@ -84,6 +84,30 @@ class IdleWarmupTests(unittest.TestCase):
         self.assertEqual(len(eng.calls), 1)
         self.assertEqual(svc._run_idle_warmup_once(now=120.0), "already_warm")
 
+    def test_mid_prefill_cancel_still_warms_but_first_token_marks_warm(self):
+        svc, eng = _make_service(gen=5)
+        prompt_canceled = list(range(1, 60))
+        prompt_finished = list(range(1, 80))
+
+        # Request starts (text-only) and client cancels before first token arrives:
+        # prompt is recorded without marking gen=5 warm, so idle warmup can finish reading it.
+        svc.record_warmup_prompt(prompt_canceled, has_images=False)
+        self.assertEqual(svc._run_idle_warmup_once(now=110.0), "warmed")
+        self.assertEqual(len(eng.calls), 1)
+        self.assertEqual(eng.calls[0][0], prompt_canceled)
+
+        # Next turn reaches first token: mark_warmup_prompt_warm suppresses redundant idle rerun on gen=5.
+        svc.record_warmup_prompt(prompt_finished, has_images=False)
+        svc.mark_warmup_prompt_warm(prompt_finished, gen=5)
+        self.assertEqual(svc._run_idle_warmup_once(now=120.0), "already_warm")
+        self.assertEqual(len(eng.calls), 1)
+
+        # Engine reload advances gen to 6 -> idle warmup fires once for the remembered prompt.
+        eng.gen = 6
+        self.assertEqual(svc._run_idle_warmup_once(now=130.0), "warmed")
+        self.assertEqual(len(eng.calls), 2)
+        self.assertEqual(eng.calls[1][0], prompt_finished)
+
 
 if __name__ == "__main__":
     unittest.main()

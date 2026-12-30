@@ -7560,8 +7560,8 @@ class Service:
                              has_images: bool = False, already_warm_gen: int | None = None) -> None:
         """Z1: remember the last client's system prompt + formatted history tokens for idle speculative warmup.
         Multimodal requests clear the warmup prompt so idle warmup never replays text-only placeholder IDs over
-        cached vision embeddings. Requests already executing on `already_warm_gen` mark that engine generation warm
-        so idle warmup only fires after an engine reload rather than overwriting the just-generated reply KV."""
+        cached vision embeddings. Requests that finish reading their prompt mark `already_warm_gen` warm so idle
+        warmup only fires after an engine reload rather than overwriting the just-generated reply KV."""
         if has_images or not prompt_ids:
             self._last_warmup_prompt = None
             return
@@ -7570,6 +7570,13 @@ class Service:
             if already_warm_gen is not None:
                 self._last_warmup_gen = already_warm_gen
                 self._last_warmed_len = len(prompt_ids)
+
+    def mark_warmup_prompt_warm(self, prompt_ids: list[int] | tuple[int, ...] | None, gen: int) -> None:
+        """Z1: mark the remembered text-only prompt warm on `gen` once the first engine token arrives, so a
+        client cancel mid-prefill can still be warmed while idle, whereas a completed prefill will not be re-run."""
+        if self._last_warmup_prompt is not None and prompt_ids and len(prompt_ids) >= 16:
+            self._last_warmup_gen = gen
+            self._last_warmed_len = len(prompt_ids)
 
     def _cancel_idle_warmup(self) -> None:
         """Z1: immediately cancel any in-flight speculative warmup when a real request arrives."""
@@ -9156,12 +9163,9 @@ class Service:
                         yield "event", ev
                     pass_n = 0      # (the passes of this request sent so far)
                     draft_downgraded = False
+                    has_req_images = bool(emb or img_keys or hy4_images or inkling_images)
                     if hasattr(self, "record_warmup_prompt"):
-                        self.record_warmup_prompt(
-                            ids,
-                            has_images=bool(emb or img_keys or hy4_images or inkling_images),
-                            already_warm_gen=getattr(self.engine, "gen", 0),
-                        )
+                        self.record_warmup_prompt(ids, has_images=has_req_images)
                     while True:
                         segment_before = getattr(self.engine, "last", None)
                         segments_before = len(segments)     # (#879: a pass sent again leaves no segment)
@@ -9231,6 +9235,8 @@ class Service:
                                 n += 1
                                 if first_engine_token_s is None:
                                     first_engine_token_s = round(time.perf_counter() - waiting, 3)
+                                    if not has_req_images and hasattr(self, "mark_warmup_prompt_warm"):
+                                        self.mark_warmup_prompt_warm(ids, getattr(self.engine, "gen", 0))
                                     with self.status_lock:
                                         row = self.terminal_requests.get(request_id)
                                         if row is not None:
