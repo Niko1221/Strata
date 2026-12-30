@@ -1820,7 +1820,7 @@ struct GlimmerEngine::Impl {
     CudaEventGuard ev_stage[kMaxGpus][kWaveDeep];
     float* d_tap_out[kMaxGpus] = {};             // tap layer output (16 bits with hop16), on its own card
     float* d_tap_in = nullptr;                   // the same on the drafter's card
-    bool hop16 = false;                          // 16-bit hand-off between cards: only with 3+ cards, 1-2 cards keep fp32
+    bool hop16 = false;                          // 16-bit hand-off between cards: opt-in (STRATA_GLIMMER_HOP16=1), 3+ cards only
     size_t hop_bytes(int T, int H) const {
         return hop16 ? static_cast<size_t>(T) * (static_cast<size_t>(H) * sizeof(__half) + sizeof(float))
                      : static_cast<size_t>(T) * static_cast<size_t>(H) * sizeof(float);
@@ -2862,7 +2862,10 @@ struct GlimmerEngine::Impl {
 
         // 8. Dual-GPU peer access & events.
         if (model.num_gpus > 2) tap_pinned = true;   // every hop through host memory: no peer access needed
-        hop16 = model.num_gpus > 2;                  // 1-2 cards: unchanged fp32 hand-off, same numerics as before
+        // 16-bit hand-off changes numerics, so it is opt-in: STRATA_GLIMMER_HOP16=1, 3+ cards only.
+        // It mainly helps slow links (PCIe x1); the default fp32 hand-off is unchanged.
+        if (const char* h16 = std::getenv("STRATA_GLIMMER_HOP16"); model.num_gpus > 2 && h16 != nullptr && std::atoi(h16) != 0)
+            hop16 = true;
         if (model.num_gpus == 2) {
             int can01 = 0, can10 = 0;
             cudaDeviceCanAccessPeer(&can01, 0, 1);
