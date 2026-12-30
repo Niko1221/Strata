@@ -59,11 +59,30 @@ test('F08: the message box stops at 30% of the window height (44 to 180 px) and 
   assert.match(await readFile(new URL('../src/screens/Chat.tsx', import.meta.url), 'utf8'), /composerCap\(window\.innerHeight\)/);
 });
 
-test('O02: the screenshot Download button saves the picture and then says so', async () => {
-  const source = (await readFile(new URL('../src/components/SnapshotDialog.tsx', import.meta.url), 'utf8')).replace(/\r\n/g, '\n');
-  assert.match(source, /onClick=\{\(\) => saveSnapshotWithNotice\(data\)\}>\{tr\("Download"\)\}/);
-  assert.match(source, /downloadSnapshot\(data\);\n\s+pushToast\('success'/);
-  assert.match(source, /pushToast\('error', tr\('The screenshot was not saved'\)/);
+test('O02: snapshot save reports native success, cancellation, failure or download truthfully', async t => {
+  const { saveSnapshot } = await loadTs('../src/lib/snapshot-output.ts');
+  const bytes = new Blob(['test'], { type: 'image/png' });
+  const downloads = [];
+  globalThis.document = {
+    createElement: () => ({ click() { downloads.push(this.download); }, remove() {} }),
+    body: { append() {} },
+  };
+  t.after(() => { delete globalThis.document; });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const save = (result, mounted = true) => saveSnapshot(bytes, 'card.png', () => mounted, async () => result);
+  const success = { saved: true, name: 'custom.png' };
+  assert.deepEqual(await save(success), success);
+  assert.equal(await save({ cancelled: true }), null);
+  assert.equal(await save({ download: true }, false), null);
+  await assert.rejects(save({}));
+  assert.deepEqual(downloads, []);
+  assert.deepEqual(await save({ download: true }), { download: true });
+  assert.deepEqual(await saveSnapshot(bytes, 'browser.png', () => true), { download: true });
+  assert.deepEqual(downloads, ['card.png', 'browser.png']);
+  t.mock.timers.tick(3100);
+  const source = await readFile(new URL('../src/components/SnapshotDialog.tsx', import.meta.url), 'utf8');
+  assert.match(source, /Download started/);
+  assert.doesNotMatch(source, /Downloads folder/);
 });
 
 test('item 1: the desktop window leaves file drops to the page, and the drop box is animated', async () => {

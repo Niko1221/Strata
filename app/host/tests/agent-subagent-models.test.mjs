@@ -12,6 +12,7 @@ import { createAgentBridge } from '../server/agent/agent-bridge.mjs';
 import { resolveHarness } from '../server/agent/harness-runtime.mjs';
 import { resolveModel, modelProblem, routeList } from '../server/agent/model-routes.mjs';
 import { AGENT_PROMPT } from '../server/agent/preset.mjs';
+import { subagentArgs } from '../server/agent/plugins/strata-models.mjs';
 
 const HARNESS = process.env.STRATA_HARNESS_DIR;
 const skip = !HARNESS || !resolveHarness({ env: process.env }).ok ? 'STRATA_HARNESS_DIR is not set to a built Harness' : false;
@@ -26,6 +27,13 @@ const routes = [
 test('nothing named: the helper uses the chat model', () => {
   assert.equal(resolveModel(routes, {}).status, 'inherit');
   assert.equal(modelProblem(routes, {}), null);
+});
+
+test('each way to say "this model" gives the helper the model of the chat, with its thinking level', () => {
+  const own = { provider: 'strata-local~high', model: 'gyro-gyro-s' };
+  for (const said of [{ model: 'default' }, { model: 'inherit' }, { model: 'current' }, { model: '' }, { provider: '', model: '' }, { model: 'local' }, { model: 'gyro-gyro-s' }, { model: 'qwen3.8-flash-next-gyro-gyro-s' }, { provider: 'strata-local', model: 'gyro-gyro-s' }])
+    assert.deepEqual(subagentArgs(routes, { prompt: 'x', ...said }, own), { ok: true, args: { prompt: 'x' } }, JSON.stringify(said));
+  assert.deepEqual(subagentArgs(routes, { prompt: 'x', model: 'deepseek chat' }, own).args, { prompt: 'x', provider: 'api-bbbb', model: 'deepseek-chat' });
 });
 
 test('exact route, exact id, provider/id, connection and name, in any letters', () => {
@@ -58,20 +66,22 @@ test('the assistant is told to use the subagent tool when asked for a subagent o
   assert.match(AGENT_PROMPT, /ask a subagent/); assert.match(AGENT_PROMPT, /Never look for a model with shell commands/);
 });
 
+// These chats run on the own model and ask for an online one: the person allowed it in Settings (tests/paid-helpers.test.mjs has the other case).
+const ONLINE_ALLOWED = { off: new Set(), search: { provider: 'builtin', key: '' }, servers: {}, paidHelpers: true };
 async function rig(t) {
   const local = await startScriptedWorker();
   const remote = await startScriptedWorker({ model: 'deepseek/deepseek-v3.2' });
   const dir = mkdtempSync(join(tmpdir(), 'strata-sub-'));
   const ws = join(dir, 'ws'); mkdirSync(ws, { recursive: true });
   const bridge = createAgentBridge({
-    dataDir: dir, env: process.env, startTimeoutMs: 90_000,
+    dataDir: dir, env: process.env, startTimeoutMs: 90_000, tools: () => ONLINE_ALLOWED,
     localInstances: () => [{ id: 'inst-1', label: 'Local Scripted', baseUrl: local.url, modelId: 'scripted-model', context: 32768, slots: 2 }],
     connections: () => [{ id: 'conn-1', name: 'OpenRouter', baseUrl: remote.url, protocol: 'openai-chat', apiKey: 'k', models: [{ id: 'deepseek/deepseek-v3.2', name: 'DeepSeek V3.2', contextMax: 32768 }] }],
   });
   t.after(async () => { await bridge.close(); await local.close(); await remote.close(); try { rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); } catch { /* best effort */ } });
-  const call = async (chatId, args) => {
+  const call = async (chatId, args, more = {}) => {
     const frames = [];
-    await bridge.runTurn({ chatId, message: `SCRIPT:call subagent ${JSON.stringify(args)}`, workspacePath: ws, mode: 'bypass', onFrame: f => frames.push(f) });
+    await bridge.runTurn({ chatId, message: `SCRIPT:call subagent ${JSON.stringify(args)}`, workspacePath: ws, mode: 'bypass', onFrame: f => frames.push(f), ...more });
     return { frames, text: frames.filter(f => f.type === 'delta').map(f => f.text).join('') };
   };
   return { local, remote, bridge, call, ws };
@@ -84,7 +94,7 @@ test('the real Harness: the model sees guidance and the discovery list, and a na
   const sub = tools.find(x => x.function.name === 'subagent').function;
   assert.match(sub.description, /ask a subagent/); assert.match(sub.description, /do not look for the model yourself/);
   assert.match(sub.parameters.properties.model.description, /"local"/);
-  assert.ok(tools.some(x => x.function.name === 'list_subagent_models'));
+  assert.deepEqual(tools.find(x => x.function.name === 'list_subagent_models').function.parameters.properties, {}, 'it offers no field that would do nothing');
   // the helper ran on the remote route, not on the chat's model
   for (let i = 0; i < 60 && !r.remote.requests.length; i++) await new Promise(res => setTimeout(res, 250));
   assert.ok(r.remote.requests.length >= 1, `the helper reached the OpenRouter mock (${first.text})`);
@@ -102,6 +112,13 @@ test('the real Harness: a close guess and an unknown model are answered in plain
   assert.equal(r.remote.requests.length, 0, 'nothing was started');
 });
 
+test('the real Harness: in a chat on an online model a helper on "default" gets that model, not the local one', { skip }, async (t) => {
+  const r = await rig(t), helpers = w => w.requests.filter(q => q.directive === 'echo').length;
+  for (const model of ['default', 'DeepSeek V3.2']) await r.call('t' + model, { description: 'Same', prompt: 'SCRIPT:echo same', model }, { choice: { connectionId: 'conn-1', modelId: 'deepseek/deepseek-v3.2' }, thinking: 'High' });
+  for (let i = 0; i < 40 && helpers(r.remote) + helpers(r.local) < 2; i++) await new Promise(res => setTimeout(res, 250));
+  assert.deepEqual([helpers(r.remote), helpers(r.local)], [2, 0]);
+});
+
 test('the real Harness: naming the local model, and naming no model, both work', { skip }, async (t) => {
   const r = await rig(t);
   const before = r.local.requests.length;
@@ -117,7 +134,7 @@ test('the real Harness: a helper that finishes while the chat model is still ans
   const slow = await startScriptedWorker({ chunkDelayMs: 900 });
   const fast = await startScriptedWorker({ model: 'deepseek/deepseek-v3.2', chunkDelayMs: 5 });
   const dir = mkdtempSync(join(tmpdir(), 'strata-race-')); const ws = join(dir, 'ws'); mkdirSync(ws, { recursive: true });
-  const bridge = createAgentBridge({ dataDir: dir, env: process.env, startTimeoutMs: 90_000,
+  const bridge = createAgentBridge({ dataDir: dir, env: process.env, startTimeoutMs: 90_000, tools: () => ONLINE_ALLOWED,
     localInstances: () => [{ id: 'inst-1', label: 'Slow chat model', baseUrl: slow.url, modelId: 'scripted-model', context: 32768, slots: 2 }],
     connections: () => [{ id: 'conn-1', name: 'OpenRouter', baseUrl: fast.url, protocol: 'openai-chat', apiKey: 'k', models: [{ id: 'deepseek/deepseek-v3.2', name: 'DeepSeek V3.2', contextMax: 32768 }] }] });
   t.after(async () => { await bridge.close(); await slow.close(); await fast.close(); try { rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); } catch { /* best effort */ } });

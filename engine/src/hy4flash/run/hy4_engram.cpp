@@ -235,11 +235,12 @@ struct Sha256Ctx {
     }
 };
 
-// Parse minimal GGUF Shard-2 header to locate `per_layer_token_embd.weight` [96, total_rows] F8_E4M3(43).
+// Parse minimal GGUF Engram header to locate `per_layer_token_embd.weight` [96, total_rows] in
+// F8_E4M3(43)=96 B/row, BF16(30)=192 B/row, Q8_0(8)=102 B/row, or IQ4_NL(20)=54 B/row.
 bool parse_gguf_shard2_header(const std::string& path, uint64_t& data_start_out, uint64_t& total_rows_out,
-                              uint64_t& file_size_out, std::string& err) {
+                              uint64_t& file_size_out, EngramFmt& fmt_out, size_t& row_bytes_out, std::string& err) {
     FILE* f = std::fopen(path.c_str(), "rb");
-    if (!f) { err = "cannot open GGUF Shard 2: " + path; return false; }
+    if (!f) { err = "cannot open GGUF Engram file: " + path; return false; }
 #if defined(_WIN32)
     _fseeki64(f, 0, SEEK_END);
     file_size_out = (uint64_t)_ftelli64(f);
@@ -291,26 +292,38 @@ bool parse_gguf_shard2_header(const std::string& path, uint64_t& data_start_out,
     uint32_t ver = 0;
     uint64_t nt = 0, nkv = 0;
     if (!rd(magic, 4) || std::memcmp(magic, "GGUF", 4) != 0 || !rd(&ver, 4) || !rd(&nt, 8) || !rd(&nkv, 8)) {
-        std::fclose(f); err = "invalid GGUF Shard-2 header"; return false;
+        std::fclose(f); err = "invalid GGUF Engram header"; return false;
     }
     uint64_t align = 32;
     for (uint64_t i = 0; i < nkv; ++i) {
         std::string k; uint32_t vt = 0;
-        if (!rd_str(k) || !rd(&vt, 4)) { std::fclose(f); err = "truncated Shard-2 KV"; return false; }
+        if (!rd_str(k) || !rd(&vt, 4)) { std::fclose(f); err = "truncated GGUF Engram KV"; return false; }
         if (k == "general.alignment" && vt == 4) { uint32_t a = 32; if (!rd(&a, 4)) { std::fclose(f); return false; } align = a ? a : 32; }
-        else if (!skip_val(skip_val, vt)) { std::fclose(f); err = "bad Shard-2 KV value"; return false; }
+        else if (!skip_val(skip_val, vt)) { std::fclose(f); err = "bad GGUF Engram KV value"; return false; }
     }
     bool found = false;
     uint64_t rel_off = 0, rows = 0;
+    EngramFmt ef = ENGRAM_FMT_FP8_E4M3;
+    size_t rb = 0;
     for (uint64_t i = 0; i < nt; ++i) {
         std::string name; uint32_t ndim = 0, gtype = 0; uint64_t dims[4] = {}, roff = 0;
-        if (!rd_str(name) || !rd(&ndim, 4) || ndim == 0 || ndim > 4) { std::fclose(f); err = "bad Shard-2 tensor"; return false; }
+        if (!rd_str(name) || !rd(&ndim, 4) || ndim == 0 || ndim > 4) { std::fclose(f); err = "bad GGUF Engram tensor"; return false; }
         for (uint32_t d = 0; d < ndim; ++d) if (!rd(&dims[d], 8)) { std::fclose(f); return false; }
         if (!rd(&gtype, 4) || !rd(&roff, 8)) { std::fclose(f); return false; }
         if (name == "per_layer_token_embd.weight") {
-            if (gtype != 43 || ndim != 2 || dims[0] != ENGRAM_ROW_DIM) {
+            if (ndim != 2 || dims[0] != ENGRAM_ROW_DIM) {
                 std::fclose(f);
-                err = "Shard-2 per_layer_token_embd.weight must be F8_E4M3(43) [96, rows], got type=" + std::to_string(gtype);
+                err = "Engram per_layer_token_embd.weight must have shape [96, rows], got ndim=" + std::to_string(ndim) + " dims[0]=" + std::to_string(dims[0]);
+                return false;
+            }
+            if (gtype == 43)      { ef = ENGRAM_FMT_FP8_E4M3; rb = ENGRAM_ROW_BYTES_FP8; }
+            else if (gtype == 30) { ef = ENGRAM_FMT_BF16;     rb = ENGRAM_ROW_BYTES_BF16; }
+            else if (gtype == 1)  { ef = ENGRAM_FMT_F16;      rb = ENGRAM_ROW_BYTES_F16; }
+            else if (gtype == 8)  { ef = ENGRAM_FMT_Q8_0;     rb = ENGRAM_ROW_BYTES_Q8_0; }
+            else if (gtype == 20) { ef = ENGRAM_FMT_IQ4_NL;   rb = ENGRAM_ROW_BYTES_IQ4_NL; }
+            else {
+                std::fclose(f);
+                err = "Engram per_layer_token_embd.weight must be BF16(30), F16(1), F8_E4M3(43), Q8_0(8), or IQ4_NL(20), got type=" + std::to_string(gtype);
                 return false;
             }
             found = true;
@@ -320,16 +333,27 @@ bool parse_gguf_shard2_header(const std::string& path, uint64_t& data_start_out,
     }
     const uint64_t ds = (tell() + align - 1u) & ~(align - 1u);
     std::fclose(f);
-    if (!found) { err = "Shard-2 GGUF missing per_layer_token_embd.weight"; return false; }
+    if (!found) { err = "GGUF Engram file missing per_layer_token_embd.weight"; return false; }
     data_start_out = ds + rel_off;
     total_rows_out = rows;
-    if (data_start_out + total_rows_out * ENGRAM_ROW_BYTES_FP8 > file_size_out) {
-        err = "Shard-2 GGUF truncated (data extends past EOF)";
+    fmt_out = ef;
+    row_bytes_out = rb;
+    if (data_start_out + total_rows_out * (uint64_t)rb > file_size_out) {
+        err = "GGUF Engram file truncated (data extends past EOF)";
         return false;
     }
     return true;
 }
 }  // namespace
+
+size_t engram_probe_row_bytes(const std::string& path) {
+    uint64_t ds = 0, nrows = 0, fsz = 0;
+    EngramFmt ef = ENGRAM_FMT_STRATA_Q8;
+    size_t rb = ENGRAM_ROW_BYTES;
+    std::string err;
+    if (parse_gguf_shard2_header(path, ds, nrows, fsz, ef, rb, err)) return rb;
+    return ENGRAM_ROW_BYTES;
+}
 
 bool compute_file_sha256(const std::string& path, std::string& hex_out, std::string& err) {
     FILE* f = std::fopen(path.c_str(), "rb");
@@ -566,10 +590,24 @@ bool PageFile::read_pages(const uint64_t* pages, size_t n, uint8_t* dst, int thr
     std::atomic<bool> bad{false};
     std::mutex emu;
     std::string first_err;
+    struct WinEventPool {
+        std::vector<HANDLE> ev;
+        ~WinEventPool() {
+            for (HANDLE h : ev) if (h) CloseHandle(h);
+        }
+        void ensure(size_t need) {
+            while (ev.size() < need) {
+                HANDLE h = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+                ev.push_back(h);
+            }
+        }
+    };
     auto worker = [&]() {
-        std::vector<OVERLAPPED> ov((size_t)qd);
-        std::vector<HANDLE> ev((size_t)qd);
-        for (int j = 0; j < qd; ++j) ev[(size_t)j] = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        thread_local std::vector<OVERLAPPED> ov;
+        thread_local WinEventPool ev_pool;
+        if (ov.size() < (size_t)qd) ov.resize((size_t)qd);
+        ev_pool.ensure((size_t)qd);
+        const HANDLE* ev = ev_pool.ev.data();
         for (;;) {
             size_t b = next.fetch_add((size_t)qd);
             if (b >= n || bad.load()) break;
@@ -603,7 +641,6 @@ bool PageFile::read_pages(const uint64_t* pages, size_t n, uint8_t* dst, int thr
                 }
             }
         }
-        for (int j = 0; j < qd; ++j) CloseHandle(ev[(size_t)j]);
     };
     int nt = (int)std::min<size_t>((size_t)threads, (n + (size_t)qd - 1) / (size_t)qd);
     if (few_pages) {
@@ -733,7 +770,8 @@ EngramIO::~EngramIO() { close(); }
 void EngramIO::close() {
     pf_.close();
     open_ = false;
-    fp8_gguf_ = false;
+    gguf_engram_ = false;
+    engram_fmt_ = ENGRAM_FMT_STRATA_Q8;
     row_bytes_ = ENGRAM_ROW_BYTES;
     gguf_data_start_ = 0;
     total_rows_ = 0;
@@ -765,19 +803,27 @@ bool EngramIO::open(const std::string& shard, const uint8_t* sec2, size_t sec2_b
     }
     if (is_gguf) {
         uint64_t ds = 0, nrows = 0, fsz = 0;
-        if (!parse_gguf_shard2_header(shard, ds, nrows, fsz, err)) return false;
-        if (fsz != HY41_ENGRAM_SHARD2_EXACT_BYTES) {
-            err = "unexpected GGUF Shard-2 byte size: " + std::to_string(fsz) + " (expected " + std::to_string(HY41_ENGRAM_SHARD2_EXACT_BYTES) + ")";
-            return false;
+        EngramFmt ef = ENGRAM_FMT_FP8_E4M3;
+        size_t rb = 0;
+        if (!parse_gguf_shard2_header(shard, ds, nrows, fsz, ef, rb, err)) return false;
+        // Strict full SHA-256 verification for 63,360,616,128 B FP8 E4M3 Shard-2 (rejects same-size Hy4.0 shard).
+        if (ef == ENGRAM_FMT_FP8_E4M3 && fsz == HY41_ENGRAM_SHARD2_EXACT_BYTES) {
+            if (!verify_hy41_shard2_sha256(shard, err)) return false;
         }
-        if (!verify_hy41_shard2_sha256(shard, err)) return false;
         if (!pf_.open(shard, err)) return false;
-        fp8_gguf_ = true;
-        row_bytes_ = ENGRAM_ROW_BYTES_FP8;
+        gguf_engram_ = true;
+        engram_fmt_ = ef;
+        row_bytes_ = rb;
         gguf_data_start_ = ds;
         total_rows_ = nrows;
         sec4_off_ = 0;
         total_pages_ = (fsz + ENGRAM_PAGE - 1u) / ENGRAM_PAGE;
+        const char* fnm = (ef == ENGRAM_FMT_BF16) ? "BF16" :
+                          (ef == ENGRAM_FMT_F16) ? "F16" :
+                          (ef == ENGRAM_FMT_FP8_E4M3) ? "F8_E4M3" :
+                          (ef == ENGRAM_FMT_Q8_0) ? "Q8_0" : "IQ4_NL";
+        std::fprintf(stderr, "[engram] opened GGUF Engram (%s, %zu B/row, %llu rows, %.2f GB)\n",
+                     fnm, rb, (unsigned long long)nrows, (double)fsz / 1e9);
         if (lru_rows > 0) {
             lru_cap_ = lru_rows;
             lru_keys_.assign(lru_cap_, EMPTY64);
@@ -906,29 +952,30 @@ bool EngramIO::fetch_raw(const uint64_t* ids, size_t n, uint8_t* out, std::strin
     if (n == 0) return true;
     if (n >= (1ULL << 34)) { err = "fetch_raw: too many rows"; return false; }
 
-    // GGUF Shard-2 FP8 E4M3(43) path: 96 B/row at data_start + row_id*96, 4 KiB page-coalesced & straddle-safe!
-    if (fp8_gguf_) {
-        struct Fp8Miss { uint64_t row_id; size_t out_idx; uint64_t p0; uint16_t off0; bool straddle; };
-        std::vector<Fp8Miss> misses;
+    // GGUF Engram path (BF16=192B, F8_E4M3=96B, Q8_0=102B, IQ4_NL=54B): data_start + row_id*rb, 4 KiB page-coalesced & straddle-safe!
+    if (gguf_engram_) {
+        const size_t rb = row_bytes_;
+        struct GgufEngMiss { uint64_t row_id; size_t out_idx; uint64_t p0; uint16_t off0; bool straddle; };
+        std::vector<GgufEngMiss> misses;
         misses.reserve(n);
         uint64_t n_lru = 0;
         for (size_t i = 0; i < n; ++i) {
             const uint64_t id = ids[i];
-            if (id >= total_rows_) { err = "fetch_raw(fp8): row id out of range"; return false; }
-            uint8_t* dst = out + i * ENGRAM_ROW_BYTES_FP8;
+            if (id >= total_rows_) { err = "fetch_raw(gguf): row id out of range"; return false; }
+            uint8_t* dst = out + i * rb;
             if (lru_cap_) {
                 int s = lru_find(id);
                 if (s >= 0) {
-                    std::memcpy(dst, &lru_data_[(size_t)s * ENGRAM_ROW_BYTES_FP8], ENGRAM_ROW_BYTES_FP8);
+                    std::memcpy(dst, &lru_data_[(size_t)s * rb], rb);
                     lru_ref_[(size_t)s] = 1;
                     ++n_lru;
                     continue;
                 }
             }
-            const uint64_t abs_off = gguf_data_start_ + id * ENGRAM_ROW_BYTES_FP8;
+            const uint64_t abs_off = gguf_data_start_ + id * (uint64_t)rb;
             const uint64_t p0 = abs_off >> 12;
             const uint16_t off0 = (uint16_t)(abs_off & 4095u);
-            misses.push_back({id, i, p0, off0, (off0 + ENGRAM_ROW_BYTES_FP8) > ENGRAM_PAGE});
+            misses.push_back({id, i, p0, off0, (off0 + rb) > ENGRAM_PAGE});
         }
         st_lookups_ += n;
         st_lru_ += n_lru;
@@ -955,33 +1002,33 @@ bool EngramIO::fetch_raw(const uint64_t* ids, size_t n, uint8_t* out, std::strin
         // Sort misses by p0 so we can stream in batches when P > B without holding huge RAM
         if (P <= B) {
             uint8_t* buf = (uint8_t*)engram_aligned_alloc(P * ENGRAM_PAGE);
-            if (!buf) { err = "fetch_raw(fp8): out of memory for page buffer"; return false; }
+            if (!buf) { err = "fetch_raw(gguf): out of memory for page buffer"; return false; }
             std::string ioerr;
             auto t0 = Clock::now();
             const bool ok = pf_.read_pages(pages.data(), P, buf, io_threads_, qd_, ioerr);
             st_io_ns_ += ns_since(t0);
             st_pages_ += P;
             st_bytes_ += P * ENGRAM_PAGE;
-            if (!ok) { engram_aligned_free(buf); err = "fetch_raw(fp8): " + ioerr; return false; }
+            if (!ok) { engram_aligned_free(buf); err = "fetch_raw(gguf): " + ioerr; return false; }
             for (const auto& m : misses) {
-                uint8_t* dst = out + m.out_idx * ENGRAM_ROW_BYTES_FP8;
+                uint8_t* dst = out + m.out_idx * rb;
                 const uint8_t* pg0 = buf + pmap[m.p0] * ENGRAM_PAGE;
                 if (!m.straddle) {
-                    std::memcpy(dst, pg0 + m.off0, ENGRAM_ROW_BYTES_FP8);
+                    std::memcpy(dst, pg0 + m.off0, rb);
                 } else {
                     const size_t first = ENGRAM_PAGE - m.off0;
                     const uint8_t* pg1 = buf + pmap[m.p0 + 1] * ENGRAM_PAGE;
                     std::memcpy(dst, pg0 + m.off0, first);
-                    std::memcpy(dst + first, pg1, ENGRAM_ROW_BYTES_FP8 - first);
+                    std::memcpy(dst + first, pg1, rb - first);
                 }
                 if (lru_cap_ && lru_find(m.row_id) < 0) lru_insert(m.row_id, dst);
             }
             engram_aligned_free(buf);
         } else {
             // Large prefill batch (> 32 MiB unique pages): sort misses by p0 and read page windows of <= B pages
-            std::sort(misses.begin(), misses.end(), [](const Fp8Miss& a, const Fp8Miss& b) { return a.p0 < b.p0; });
+            std::sort(misses.begin(), misses.end(), [](const GgufEngMiss& a, const GgufEngMiss& b) { return a.p0 < b.p0; });
             uint8_t* buf = (uint8_t*)engram_aligned_alloc(B * ENGRAM_PAGE);
-            if (!buf) { err = "fetch_raw(fp8): out of memory for page buffer"; return false; }
+            if (!buf) { err = "fetch_raw(gguf): out of memory for page buffer"; return false; }
             size_t mi = 0;
             while (mi < misses.size()) {
                 std::vector<uint64_t> bp;
@@ -1004,21 +1051,21 @@ bool EngramIO::fetch_raw(const uint64_t* ids, size_t n, uint8_t* out, std::strin
                 st_io_ns_ += ns_since(t0);
                 st_pages_ += bp.size();
                 st_bytes_ += bp.size() * ENGRAM_PAGE;
-                if (!ok) { engram_aligned_free(buf); err = "fetch_raw(fp8): " + ioerr; return false; }
+                if (!ok) { engram_aligned_free(buf); err = "fetch_raw(gguf): " + ioerr; return false; }
                 std::unordered_map<uint64_t, size_t> bpm;
                 bpm.reserve(bp.size() * 2);
                 for (size_t i = 0; i < bp.size(); ++i) bpm.emplace(bp[i], i);
                 for (size_t k = mi; k < mj; ++k) {
                     const auto& m = misses[k];
-                    uint8_t* dst = out + m.out_idx * ENGRAM_ROW_BYTES_FP8;
+                    uint8_t* dst = out + m.out_idx * rb;
                     const uint8_t* pg0 = buf + bpm[m.p0] * ENGRAM_PAGE;
                     if (!m.straddle) {
-                        std::memcpy(dst, pg0 + m.off0, ENGRAM_ROW_BYTES_FP8);
+                        std::memcpy(dst, pg0 + m.off0, rb);
                     } else {
                         const size_t first = ENGRAM_PAGE - m.off0;
                         const uint8_t* pg1 = buf + bpm[m.p0 + 1] * ENGRAM_PAGE;
                         std::memcpy(dst, pg0 + m.off0, first);
-                        std::memcpy(dst + first, pg1, ENGRAM_ROW_BYTES_FP8 - first);
+                        std::memcpy(dst + first, pg1, rb - first);
                     }
                     if (lru_cap_ && lru_find(m.row_id) < 0) lru_insert(m.row_id, dst);
                 }

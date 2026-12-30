@@ -25,6 +25,7 @@ strata-vision.exe (vision_cpu.py; --no-reader leaves it out, --reader-exe packag
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import shutil
@@ -64,6 +65,48 @@ def window_rows(extra: list[str]) -> int | None:
         elif re.fullmatch(r"-DSTRATA_WINDOW_MAX_T(?::STRING)?=\S*", x):
             rows = None
     return rows
+
+
+def query_build_info(exe: Path, env: dict[str, str] | None = None) -> dict | None:
+    """A5 (#11491): ask `strata.exe --build-info` for verify_max_t / kv_stream_chunk_guard JSON."""
+    try:
+        r = subprocess.run([str(exe), "--build-info"], capture_output=True, text=True, env=env, errors="replace", timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode != 0:
+        return None
+    for line in r.stdout.splitlines():
+        line = line.strip()
+        if line.startswith("{") and line.endswith("}"):
+            try:
+                data = json.loads(line)
+                if isinstance(data, dict):
+                    return data
+            except ValueError:
+                pass
+    return None
+
+
+def verify_build_info_contract(shape: str | None, extra: list[str], probed: dict | None) -> tuple[int | None, bool]:
+    """A5 (#11491): return (verify_max_t, kv_stream_chunk_guard) and enforce the q4_lite release gate."""
+    wmax = None
+    kv_guard = False
+    if isinstance(probed, dict):
+        v = probed.get("verify_max_t")
+        if isinstance(v, int) and not isinstance(v, bool) and v > 0:
+            wmax = v
+        g = probed.get("kv_stream_chunk_guard")
+        kv_guard = (g is True) or (isinstance(g, int) and not isinstance(g, bool) and g >= 1) or (
+            isinstance(g, str) and g.strip().lower() in ("1", "true", "yes", "on")
+        )
+    if wmax is None:
+        wmax = window_rows(extra)
+    if shape == "q4_lite":
+        if wmax is None or wmax < 128:
+            raise SystemExit(f"build_sycl_windows.py: q4_lite SYCL package requires verify_max_t >= 128 (got {wmax!r})")
+        if wmax > 8 and not kv_guard:
+            raise SystemExit(f"build_sycl_windows.py: q4_lite wide-window package (verify_max_t={wmax}) requires kv_stream_chunk_guard=1 from --build-info")
+    return wmax, kv_guard
 
 
 def configure_flags(aot: str, extra: list[str], symbols: bool) -> list[str]:
@@ -153,6 +196,8 @@ def main(argv=None) -> int:
             if not (REPO / "engine" / "include" / "strata" / "core" / "geometries" / (shape + ".hpp")).is_file():
                 ap.error("no header engine/include/strata/core/geometries/%s.hpp; name the model's header with --extra-cmake=-DSTRATA_GEOMETRY_FILE=<abs path>" % shape)
             extra.append("-DSTRATA_GEOMETRY=" + shape)
+        if shape == "q4_lite" and not any(x.startswith("-DSTRATA_WINDOW_MAX_T") for x in extra):
+            extra.append("-DSTRATA_WINDOW_MAX_T=128")
     if exe is None:
         cfg = configure_flags(a.aot, extra, keep_symbols())
         run(["cmake", "-G", "Ninja", "-S", str(REPO / "engine" / "sycl"), "-B", str(build), *cfg], a.vcvars, setvars)
@@ -187,17 +232,32 @@ def main(argv=None) -> int:
         shutil.copy2(exe, stage / "strata.exe")
         if reader_exe is not None:
             shutil.copy2(reader_exe, stage / "strata-vision.exe")
-        (stage / "BUILD.json").write_text(
-            '{"version": "%s", "source": "tools/packaging/build_sycl_windows.py", "backend": "sycl", "sycl": "oneAPI DPC++ (AOT %s)", "portable": false%s%s%s}\n'
-            % (ver, a.aot, ', "vision": "cpu", "vision_cpu": "strata-vision"' if reader_exe is not None else "",
-               ', "verify_max_t": %d' % window_rows(extra) if window_rows(extra) is not None else "",
-               ', "%s": %d' % (kqp_fix.KEY, kqp_fix.level("sycl", REPO)) if kqp_fix.level("sycl", REPO) is not None else ""),
-            encoding="utf-8")
+        sbin = Path(a.oneapi) / "compiler" / "latest" / "bin"
+        probe_env = dict(os.environ)
+        probe_env["PATH"] = os.pathsep.join([str(stage), str(sbin), str(Path(a.oneapi) / "tcm" / "latest" / "bin"), probe_env.get("PATH", "")])
+        probed_info = query_build_info(stage / "strata.exe", probe_env)
+        wmax, kv_guard = verify_build_info_contract(shape, extra, probed_info)
+        build_info: dict = {
+            "version": ver,
+            "source": "tools/packaging/build_sycl_windows.py",
+            "backend": "sycl",
+            "sycl": f"oneAPI DPC++ (AOT {a.aot})",
+            "portable": False,
+        }
+        if reader_exe is not None:
+            build_info["vision"] = "cpu"
+            build_info["vision_cpu"] = "strata-vision"
+        if wmax is not None:
+            build_info["verify_max_t"] = wmax
+        if kv_guard:
+            build_info["kv_stream_chunk_guard"] = True
+        if kqp_fix.level("sycl", REPO) is not None:
+            build_info[kqp_fix.KEY] = kqp_fix.level("sycl", REPO)
+        (stage / "BUILD.json").write_text(json.dumps(build_info, indent=1) + "\n", encoding="utf-8")
         (stage / "licenses").mkdir()
         lic = REPO / "LICENSE"
         if lic.is_file():
             shutil.copy2(lic, stage / "licenses" / "LICENSE-strata.txt")
-        sbin = Path(a.oneapi) / "compiler" / "latest" / "bin"
         # the Unified Runtime loads its Level Zero adapter by name at run time (not an import of the exe): copy it, and the memory-framework pieces it needs
         for pattern in ("ur_*.dll", "umf*.dll"):
             for dll in sorted(sbin.glob(pattern)):

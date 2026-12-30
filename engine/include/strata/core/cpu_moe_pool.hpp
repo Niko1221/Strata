@@ -140,6 +140,14 @@ private:
     int64_t acc_rows_  = 0;
     int     acc_win_   = 0;
     int     updates_   = 0;
+    // A10 (#11311): require 2 consecutive slow readings before switching to pure DMA, and periodically
+    // re-probe the CPU share so transient RAM pressure never disables CPU-miss workers permanently.
+    int     slow_dma_streak_   = 0;
+    bool    dma_reprobe_wait_  = false;
+    bool    dma_reprobe_trial_ = false;
+    int     reprobe_countdown_ = 0;
+    int     reprobe_interval_  = 256;
+    double  prev_hybrid_frac_  = 0.55;
 };
 
 }  // namespace strata::core

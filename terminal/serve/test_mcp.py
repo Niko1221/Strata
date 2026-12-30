@@ -424,6 +424,21 @@ class ToolLoop(unittest.TestCase):
             self.post(req)
             self.assertNotIn("fake__echo", self.engine.prompt_text(-1))
 
+    def test_tool_choice_none_runs_no_mcp_tool(self):
+        """#8649 / #7546: strata_mcp True with tool_choice "none": the MCP tools are neither offered nor run -
+        the model's well-formed call stays the answer's text."""
+        self.start(call_script("fake__echo", text="hi"))
+        code, text = self.post({"strata_mcp": True, "tool_choice": "none"})
+        self.assertEqual(code, 200, text)
+        cs = self.chunks(text)
+        self.assertFalse([c for c in cs if "strata_mcp" in c])                   # nothing ran
+        self.assertEqual(cs[-1]["choices"][0]["finish_reason"], "stop")
+        self.assertFalse([tc for c in cs for tc in c["choices"][0]["delta"].get("tool_calls") or []])
+        content = "".join(c["choices"][0]["delta"].get("content") or "" for c in cs)
+        self.assertIn("<function=fake__echo>", content)                          # the call is the text it was written as
+        self.assertNotIn("fake__echo", self.engine.prompt_text(0))               # not even offered: use_mcp is off
+        self.assertNotIn('"call"', Path(self.log.name).read_text())              # the MCP server saw no tools/call
+
     def test_own_tools_still_go_to_the_client(self):
         own = [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object", "properties": {
             "q": {"type": "string"}}}}}]
@@ -466,10 +481,15 @@ class ToolLoop(unittest.TestCase):
         self.assertIn("Summary of both results.", "".join(chunk["choices"][0]["delta"].get("content", "")
                                                         for chunk in chunks))
         final_prompt = self.engine.prompt_text(2)
+        prev_prompt = self.engine.prompt_text(1)
         self.assertIn("<tool_response>\nfirst result\n</tool_response>", final_prompt)
         self.assertIn("<tool_response>\nsecond result\n</tool_response>", final_prompt)
         self.assertIn("No tools are available for this final reply", final_prompt)
-        self.assertNotIn("<tools>", final_prompt)
+        # ALL-59 (#9426): keep <tools> in prompt and place limit note AFTER last tool result so KV prefix stays intact
+        self.assertIn("<tools>", final_prompt)
+        self.assertTrue(final_prompt.startswith(prev_prompt[:prev_prompt.rfind("assistant\n")]))
+        self.assertGreater(final_prompt.index("No tools are available for this final reply"),
+                           final_prompt.index("<tool_response>\nsecond result\n</tool_response>"))
         self.assertEqual(chunks[-1]["choices"][0]["finish_reason"], "stop")
         self.assertEqual(chunks[-1]["usage"]["prompt_tokens"], len(self.engine.prompts[2]))
 
@@ -484,10 +504,14 @@ class ToolLoop(unittest.TestCase):
         response = json.loads(text)
         self.assertIn("The result is 5.", response["choices"][0]["message"]["content"])
         final_prompt = self.engine.prompt_text(1)
+        prev_prompt = self.engine.prompt_text(0)
         self.assertIn("Keep answers concise.", final_prompt)
         self.assertIn("Use the provided evidence.", final_prompt)
         self.assertIn("<tool_response>\n5\n</tool_response>", final_prompt)
-        self.assertNotIn("<tools>", final_prompt)
+        self.assertIn("<tools>", final_prompt)
+        self.assertTrue(final_prompt.startswith(prev_prompt[:prev_prompt.rfind("assistant\n")]))
+        self.assertGreater(final_prompt.index("No tools are available for this final reply"),
+                           final_prompt.index("<tool_response>\n5\n</tool_response>"))
 
     def test_max_rounds_counts_rounds_with_multiple_calls(self):
         self.hub.settings["max_rounds"] = 1
@@ -519,7 +543,9 @@ class ToolLoop(unittest.TestCase):
         final_prompt = self.engine.prompt_text(16)
         self.assertIn("<tool_response>\nsource 0\n</tool_response>", final_prompt)
         self.assertIn("<tool_response>\nsource 15\n</tool_response>", final_prompt)
-        self.assertNotIn("<tools>", final_prompt)
+        self.assertIn("<tools>", final_prompt)
+        self.assertGreater(final_prompt.index("No tools are available for this final reply"),
+                           final_prompt.index("<tool_response>\nsource 15\n</tool_response>"))
         self.assertIn("Summary after sixteen rounds.", "".join(chunk["choices"][0]["delta"].get("content", "")
                                                               for chunk in chunks))
 
@@ -532,7 +558,7 @@ class ToolLoop(unittest.TestCase):
         chunks = self.chunks(text)
         self.assertFalse(any(chunk["choices"][0]["delta"].get("tool_calls") for chunk in chunks))
         self.assertIn("error: it failed on purpose", self.engine.prompt_text(1))
-        self.assertNotIn("<tools>", self.engine.prompt_text(1))
+        self.assertIn("<tools>", self.engine.prompt_text(1))
         self.assertIn("here is what is known", "".join(chunk["choices"][0]["delta"].get("content", "")
                                                      for chunk in chunks))
 
@@ -545,6 +571,52 @@ class ToolLoop(unittest.TestCase):
         mcp = [chunk["strata_mcp"] for chunk in self.chunks(text) if "strata_mcp" in chunk]
         self.assertEqual(sum(event["event"] == "call" for event in mcp), 1)
         self.assertNotIn("must not run", Path(self.log.name).read_text())
+
+    def test_nine_scripted_calls_with_max_rounds_eight_preserve_prefix_and_return_plain_text(self):
+        """ALL-59 (#9426): 9 scripted tool calls with max_rounds=8 execute 8 rounds, then the 9th pass keeps <tools>
+        and the exact KV prefix of round 8 (limit note placed AFTER the 8th tool result, never at the start), disables
+        tool parsing (parse_tools=False + opener logit_bias ban when supported), and yields plain text with finish=stop."""
+        self.hub.settings["max_rounds"] = 8
+        scripts = [call_script("fake__echo", text=f"step {i}") for i in range(1, 10)]
+        self.start(*scripts)
+        self.svc.tok.special_tokens = {"<tool_call>": 900}
+        self.svc.tok.tokens = list(range(1000))
+        self.engine.info = {"logit_bias": 1}
+        samplings = []
+        orig_gen = self.engine.generate
+
+        def record_gen(ids, max_new, sampling, cancel, embeddings=None):
+            samplings.append(dict(sampling or {}))
+            yield from orig_gen(ids, max_new, sampling, cancel, embeddings)
+        self.engine.generate = record_gen
+
+        code, text = self.post({"strata_mcp": True})
+        self.assertEqual(code, 200, text)
+        chunks = self.chunks(text)
+        mcp = [c["strata_mcp"] for c in chunks if "strata_mcp" in c]
+        self.assertEqual(sum(m["event"] == "call" for m in mcp), 8)
+        self.assertIn({"event": "limit", "max_rounds": 8}, mcp)
+        self.assertFalse(any(m.get("skipped") for m in mcp))
+        self.assertEqual(len(self.engine.prompts), 9)
+
+        # Prefix cache intact: prompt 9 starts with prompt 8's exact token prefix (tools kept, note after tool result 8)
+        p8, p9 = self.engine.prompts[7], self.engine.prompts[8]
+        self.assertEqual(p9[:len(p8)], p8)
+        p9_text = self.engine.prompt_text(8)
+        self.assertIn("<tools>", p9_text)
+        self.assertGreater(p9_text.index("No tools are available for this final reply"),
+                           p9_text.index("<tool_response>\nstep 8\n</tool_response>"))
+
+        # Round 1..8 did not inject opener ban; finalizing round 9 banned <tool_call> (id 900)
+        self.assertTrue(all("logit_bias" not in s for s in samplings[:8]))
+        self.assertEqual(samplings[8].get("logit_bias"), {900: -100.0})
+
+        # 9th scripted call was NOT executed and came back as plain text with finish_reason="stop" and zero tool_calls
+        self.assertNotIn("step 9", Path(self.log.name).read_text())
+        self.assertFalse([tc for c in chunks for tc in c["choices"][0]["delta"].get("tool_calls") or []])
+        self.assertEqual(chunks[-1]["choices"][0]["finish_reason"], "stop")
+        content = "".join(c["choices"][0]["delta"].get("content") or "" for c in chunks)
+        self.assertIn("step 9", content)
 
     def test_stop_during_a_tool(self):
         """Closing the connection while a slow tool runs stops the tool (notifications/cancelled) and the loop."""

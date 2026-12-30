@@ -11,7 +11,7 @@ import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { startScriptedWorker } from './helpers/scripted-worker.mjs';
-import { createAgentBridge, plainBlocker, goalEnding, plainGoalError } from '../server/agent/agent-bridge.mjs';
+import { createAgentBridge, goalEnding, plainGoalError } from '../server/agent/agent-bridge.mjs';
 import { resolveHarness } from '../server/agent/harness-runtime.mjs';
 import { ChildProjector, activityOf } from '../server/agent/children.mjs';
 
@@ -68,31 +68,31 @@ test('only a helper request that needs the person becomes a card, and its id nam
 });
 
 test('goal wording: plain, never a code', () => {
-  assert.match(plainBlocker({ code: 'round-limit' }), /most steps/);
-  assert.match(goalEnding({ phase: 'complete' }), /complete/);
+  assert.match(goalEnding({ phase: 'blocked', blockedReason: { code: 'round-limit' } })[0].text, /most steps/);
+  assert.match(goalEnding({ phase: 'complete' })[0].text, /complete/);
   assert.match(plainGoalError(new Error('goal "x" is not finished; an unfinished goal must be edited')), /already has a goal/);
   assert.doesNotMatch(plainGoalError(new Error('boom')), /boom/);
 });
 
 // ------------------------------------------------------------------------------------------------- real Harness
 
-async function rig(t, { slots = 4, serial = false, onGoal } = {}) {
+async function rig(t, { slots = 4, context = 32768, serial = false, onGoal } = {}) {
   const worker = await startScriptedWorker({ serial });
   const dir = mkdtempSync(join(tmpdir(), 'strata-kids-'));
   const ws = join(dir, 'ws'); mkdirSync(ws, { recursive: true });
-  const local = [{ id: 'inst-1', label: 'Scripted', baseUrl: worker.url, modelId: 'scripted-model', context: 32768, slots }];
+  const local = [{ id: 'inst-1', label: 'Scripted', baseUrl: worker.url, modelId: 'scripted-model', context, slots }];
   const bridge = createAgentBridge({ dataDir: dir, localInstances: () => local, connections: () => [], env: process.env, startTimeoutMs: 90_000, ...(onGoal ? { onGoal } : {}) });
   t.after(async () => { await bridge.close(); await worker.close(); cleanup(dir); });
   const run = async (chatId, message, { mode = 'bypass', answer, onFrame, goal } = {}) => {
     const frames = [];
     const on = f => {
       frames.push({ ...f, at: Date.now() }); onFrame?.(f);
-      if (answer && f.type === 'agent-tool' && f.tool.state === 'proposed') void bridge.approve({ chatId, callId: f.tool.id, decision: answer }).catch(e => frames.push({ type: 'test-error', message: e.message }));
+      if (answer && f.type === 'agent-tool' && f.tool.state === 'proposed') void bridge.approve({ chatId, callId: f.tool.id, approvalKey: f.tool.approvalKey, decision: answer }).catch(e => frames.push({ type: 'test-error', message: e.message }));
     };
     const result = goal ? await bridge.runTurn({ chatId, workspacePath: ws, mode, goal, onFrame: on }) : await bridge.runTurn({ chatId, message, workspacePath: ws, mode, onFrame: on });
     return { frames, result };
   };
-  return { worker, bridge, dir, ws, run };
+  return { worker, bridge, dir, ws, run, local };
 }
 const rows = frames => { const m = new Map(); for (const f of frames.filter(x => x.type === 'agent')) m.set(f.agent.id, [...(m.get(f.agent.id) ?? []), f.agent]); return m; };
 const text = frames => frames.filter(f => f.type === 'delta').map(f => f.text).join('');
@@ -102,6 +102,11 @@ test('two helpers run at the same time as two rows, the run ends when both have 
   const { frames } = await r.run('kids', 'SCRIPT:spawn 2 slow 40');
   const byId = rows(frames);
   assert.equal(byId.size, 2);
+  const { agentUsage, tokensIn, tokensOut } = frames.at(-1);
+  assert.equal(agentUsage.helperRequests, 2);
+  assert.equal(agentUsage.requests + agentUsage.helperRequests, r.worker.requests.length, 'all requests counted once');
+  assert.equal(agentUsage.helperTokens, [...byId.values()].reduce((sum, h) => sum + h.at(-1).tokens, 0));
+  assert.equal(agentUsage.reportedTokens, tokensIn + tokensOut + agentUsage.helperTokens);
   const names = [...byId.values()].map(history => history.at(-1).name).sort();
   assert.deepEqual(names, ['Helper 1', 'Helper 2']);
   for (const history of byId.values()) {
@@ -123,6 +128,25 @@ test('two helpers run at the same time as two rows, the run ends when both have 
   assert.ok(frames.at(-1).at >= Math.max(...frames.filter(f => f.type === 'agent' && f.agent.status === 'completed').map(f => f.at)), 'done comes after the last helper');
   assert.equal(r.bridge.isRunning('kids'), false);
   assert.equal(r.worker.requests.filter(q => q.directive === 'slow').length, 2);
+});
+
+test('a fork reports its own reply and usage without replaying the parent turn', { skip, timeout: 60_000 }, async t => {
+  const r = await rig(t, { context: 65536 });
+  const prior = await r.run('fork', 'SCRIPT:tool OLD_FILE.txt OLD_ACTION', { mode: 'manual', answer: 'deny' });
+  assert.ok(prior.frames.some(f => f.type === 'agent-tool' && f.tool.state === 'proposed'));
+  const first = await r.run('fork', 'SCRIPT:echo PARENT_UNIQUE', { mode: 'manual' });
+  assert.match(text(first.frames), /PARENT_UNIQUE/);
+  const before = r.worker.requests.length;
+  const { frames } = await r.run('fork', 'SCRIPT:call subagent_fork {"description":"Check","prompt":"SCRIPT:echo CHILD_UNIQUE"}', { mode: 'manual' });
+  const agents = frames.filter(f => f.type === 'agent').map(f => f.agent);
+  assert.ok(agents.length);
+  assert.doesNotMatch(JSON.stringify(frames), /PARENT_UNIQUE|OLD_FILE|OLD_ACTION/);
+  assert.ok(!frames.some(f => f.type === 'agent-tool' && f.tool.state === 'proposed'));
+  assert.match(JSON.stringify(agents.at(-1).replies), /CHILD_UNIQUE/);
+  assert.equal(agents.at(-1).status, 'completed');
+  const { agentUsage } = frames.at(-1);
+  assert.equal(agentUsage.helperRequests, 1);
+  assert.equal(agentUsage.requests + agentUsage.helperRequests, r.worker.requests.length - before);
 });
 
 test('update preparation checkpoints two active helpers, confirms exit and fences new turns', { skip, timeout: 60_000 }, async t => {
@@ -168,6 +192,9 @@ test('after an update the parent discovers and resumes its paused helper on the 
   } });
   assert.ok((await paused).receipts.some(row => row.helperId === helperId && row.confirmed));
   const parentId = r.bridge.sessionOf(chatId);
+  // The actual host exits before its replacement opens the profile. Preparing
+  // an update alone keeps the original host's exclusive ownership lock.
+  await r.bridge.close();
   const restarted = createAgentBridge({ dataDir: r.dir, connections: () => [],
     localInstances: () => [{ id: 'inst-1', label: 'Scripted', baseUrl: r.worker.url, modelId: 'scripted-model', context: 32768, slots: 4 }] });
   t.after(() => restarted.close());
@@ -196,6 +223,57 @@ test('the packaged Harness accepts a browser message addressed to a single worki
   assert.ok(receipt.ok, receipt.message);
   assert.equal(receipt.delivery, 'steer');
   assert.ok(receipt.messageId);
+});
+
+test('a follow-up to an idle helper shows each reply once and confirms its own stop', { skip, timeout: 40_000 }, async t => {
+  const r = await rig(t);
+  const chatId = 'idle-helper-followup';
+  const first = await r.run(chatId, 'SCRIPT:spawn 1 echo First reply');
+  const [helperId] = rows(first.frames).keys();
+  assert.ok(helperId);
+  const state = () => r.bridge.helperState(chatId, helperId);
+  const firstText = state().replies[0].text;
+  assert.match(firstText, /^First reply/);
+  const wait = async target => {
+    for (let i = 0; i < 160 && state()?.status !== target; i++) await new Promise(resolve => setTimeout(resolve, 50));
+    assert.equal(state()?.status, target, JSON.stringify(state()));
+  };
+  await r.bridge.messageHelper({ chatId, helperId, text: 'SCRIPT:echo Second reply' });
+  await wait('completed');
+  assert.deepEqual(state().replies.map(x => x.text), [firstText, 'Second reply']);
+  await r.bridge.messageHelper({ chatId, helperId, text: 'SCRIPT:slow 200' });
+  await wait('working');
+  assert.equal((await r.bridge.stopHelper({ chatId, helperId })).ok, true);
+  assert.equal(state().status, 'cancelled');
+});
+
+test('a helper goes on after another local model was loaded in the place of its own', { skip, timeout: 40_000 }, async t => {
+  const r = await rig(t), chatId = 'helper-after-swap', next = await startScriptedWorker({ model: 'model-b' }); t.after(() => next.close());
+  const [helperId] = rows((await r.run(chatId, 'SCRIPT:spawn 1 echo First reply')).frames).keys();
+  r.local[0] = { ...r.local[0], id: 'inst-2', label: 'Model B', baseUrl: next.url, modelId: 'model-b' };
+  const { frames } = await r.run(chatId, 'SCRIPT:call send_message ' + JSON.stringify({ agent_id: helperId, message: 'SCRIPT:echo Second reply' }));
+  assert.equal(rows(frames).get(helperId)?.at(-1).status, 'completed');
+  assert.equal(r.bridge.helperState(chatId, helperId).replies.at(-1).text, 'Second reply');
+  assert.ok(next.requests.some(q => q.raw.includes('SCRIPT:echo First reply') && q.directive === 'echo' && q.model === 'model-b'), 'the new model reads the helper\'s own talk');
+});
+
+test('update preparation waits for a helper that is still running after its parent finished', { skip, timeout: 40_000 }, async t => {
+  const r = await rig(t);
+  const chatId = 'update-idle-helper';
+  const first = await r.run(chatId, 'SCRIPT:spawn 1 echo First reply');
+  const [helperId] = rows(first.frames).keys();
+  const admitted = r.bridge.messageHelper({ chatId, helperId, text: 'SCRIPT:slow 200' });
+  assert.equal(r.bridge.isRunning(chatId), true);
+  await admitted;
+  const status = () => r.bridge.helperState(chatId, helperId)?.status;
+  for (let i = 0; i < 160 && status() !== 'working'; i++) await new Promise(resolve => setTimeout(resolve, 50));
+  assert.equal(status(), 'working');
+  assert.equal(r.bridge.turnOf(chatId), null);
+  const report = await r.bridge.prepareForUpdate();
+  assert.ok(report.receipts.some(row => row.chatId === chatId && row.helperId === helperId && row.confirmed));
+  assert.equal(status(), 'cancelled');
+  assert.equal(r.bridge.isRunning(chatId), false);
+  assert.equal(r.bridge.status().runtime, null);
 });
 
 test('a live message reaches the parent while both helpers finish on their original sessions', { skip, timeout: 40_000 }, async t => {
@@ -256,9 +334,9 @@ test("a chat cannot answer another chat's helper question", { skip }, async (t) 
   const run = r.run('owner', `SCRIPT:spawn 1 call write ${JSON.stringify({ file_path: fwd(file), content: 'x' })}`, { mode: 'manual', onFrame: f => { if (f.type === 'agent-tool' && f.tool.state === 'proposed') asked = f.tool; } });
   for (let i = 0; i < 200 && !asked; i++) await new Promise(res => setTimeout(res, 50));
   assert.ok(asked, 'the question reached the person');
-  await assert.rejects(r.bridge.approve({ chatId: 'someone-else', callId: asked.id, decision: 'approve' }), /no longer waiting/);
+  await assert.rejects(r.bridge.approve({ chatId: 'someone-else', callId: asked.id, approvalKey: asked.approvalKey, decision: 'approve' }), /no longer waiting/);
   assert.equal(r.bridge.pendingFor('owner').length, 1);
-  await r.bridge.approve({ chatId: 'owner', callId: asked.id, decision: 'deny' });
+  await r.bridge.approve({ chatId: 'owner', callId: asked.id, approvalKey: asked.approvalKey, decision: 'deny' });
   await run;
   assert.equal(existsSync(file), false);
 });
@@ -332,7 +410,7 @@ test('/goal: sets a goal, runs its rounds in the chat, says how it ended, refuse
   assert.match((await say('a different goal')).find(f => f.type === 'error').message, /already has a goal/);
   assert.match(text(await say('clear')), /cleared/);
   // a long goal is paused by Stop, and can be resumed
-  const slowGoal = r.run('g2', null, { goal: { action: 'create', objective: 'keep going', maxRounds: 50 } });
+  const slowGoal = r.run('g2', null, { goal: { action: 'create', objective: 'keep going SCRIPT:slow 400', maxRounds: 50 } });
   r.worker.requests.length = 0;
   await new Promise(res => setTimeout(res, 3500));
   const stop = await r.bridge.stop('g2');
@@ -381,22 +459,28 @@ test('goal bar: the state, pause, edit and remove work from outside a turn, and 
   await assert.rejects(r.bridge.goalControl({ chatId: 'bar', action: 'explode' }), /no goal|not known/i);
 });
 
-test('mode change mid-run: Manual to Bypass settles the question already waiting and the very next tool call does not ask again', { skip }, async (t) => {
+test('Manual to Bypass leaves a helper proposal pending until explicitly approved with its refreshed key', { skip, timeout: 45_000 }, async (t) => {
   const r = await rig(t);
   const first = join(r.ws, 'before.txt');
   let asked = null; const cards = [];
   const run = r.run('mid', `SCRIPT:spawn 1 call write ${JSON.stringify({ file_path: fwd(first), content: 'one' })}`, { mode: 'manual', onFrame: f => { if (f.type === 'agent-tool') { cards.push(f.tool); if (f.tool.state === 'proposed') asked = f.tool; } } });
   for (let i = 0; i < 200 && !asked; i++) await new Promise(res => setTimeout(res, 50));
   assert.ok(asked, 'Manual asked first');
+  const before = asked;
   const switched = await r.bridge.setMode('mid', 'bypass');
   assert.deepEqual({ applied: switched.applied, mode: switched.mode }, { applied: true, mode: 'bypass' });
-  assert.equal(switched.settled, 1, 'the waiting question was settled by the new mode');
+  assert.equal(switched.settled, 0);
+  assert.notEqual(asked.approvalKey, before.approvalKey);
+  assert.equal(existsSync(first), false);
+  await assert.rejects(r.bridge.approve({ chatId: 'mid', callId: asked.id, approvalKey: before.approvalKey, decision: 'approve' }), /changed/);
+  assert.equal(existsSync(first), false);
+  await r.bridge.approve({ chatId: 'mid', callId: asked.id, approvalKey: asked.approvalKey, decision: 'approve' });
   await run;
   assert.equal(readFileSync(first, 'utf8').trim(), 'one');
   assert.equal(r.bridge.pendingFor('mid').length, 0);
   // Bypass then Plan: nothing waiting, and the chat now reports Plan to the next call.
   assert.equal((await r.bridge.setMode('mid', 'plan')).mode, 'plan');
-  assert.deepEqual(await r.bridge.setMode('nobody-yet', 'manual'), { applied: false, mode: 'manual', reason: 'no session yet' });
+  const early = await r.bridge.setMode('nobody-yet', 'manual', 7); assert.deepEqual(early, { applied: true, settled: 0, mode: 'manual', n: 7 }, 'a chat that the host does not know yet: the pick is kept');
 });
 
 test('the gate stops a helper asking once the chat has left Manual', async () => {
@@ -409,10 +493,24 @@ test('the gate stops a helper asking once the chat has left Manual', async () =>
   const exec = { name: 'write', agent: { session: child }, input: { file_path: 'x' } };
   await handler(exec, async () => ({ kind: 'allow' }));
   assert.deepEqual(appended, [], 'in Manual the helper keeps asking');
-  preset = 'strata-bypass-ish';
+  preset = 'strata-bypass';
   await handler(exec, async () => ({ kind: 'allow' }));
   assert.deepEqual(appended, [['approval/policy', 'never']], 'the first call after the switch un-pins the helper');
   override = 'never';
   await handler(exec, async () => ({ kind: 'allow' }));
   assert.equal(appended.length, 1, 'and does it once');
+});
+
+test('a helper working without an approval card still reports its own confirmed file exactly once', { skip, timeout: 60_000 }, async t => {
+  const r = await rig(t);
+  const target = join(r.ws, 'from-helper.txt');
+  const message = 'SCRIPT:spawn 1 call write ' + JSON.stringify({ file_path: fwd(target), content: 'from helper' });
+  const { frames } = await r.run('helper-file', message);
+  assert.equal(readFileSync(target, 'utf8').trim(), 'from helper');
+  assert.equal(frames.some(f => f.type === 'agent-tool'), false);
+  assert.deepEqual(frames.filter(f => f.type === 'deliverable').map(f => f.path), ['from-helper.txt']);
+  const reopened = [];
+  const requestId = frames.find(f => f.type === 'start').requestId;
+  assert.ok(r.bridge.attach({chatId:'helper-file', requestId, onFrame:f=>reopened.push(f)}));
+  assert.deepEqual(reopened.find(f => f.type === 'resync').deliverables.map(f => f.path), ['from-helper.txt']);
 });

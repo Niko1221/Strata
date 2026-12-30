@@ -56,8 +56,3 @@ export function endWithHost(loop) {
 export function untrackWithHost(loop) {
   stoppers?.delete(loop);
 }
-
-/** Stop every tracked PowerShell loop immediately. */
-export function stopPowerShellLoops() {
-  stoppers?.forEach(l => l.stop());
-}

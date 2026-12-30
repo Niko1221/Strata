@@ -19,8 +19,8 @@ import { standardPreset } from '../server/agent/preset.mjs';
 import { TOOL_GROUPS } from '../server/agent/tools-catalog.mjs';
 import { createAgentTools } from '../server/agent/tools-settings.mjs';
 import { findBrowser, browserCandidates, findPlaywrightMcp } from '../server/agent/browser-probe.mjs';
-import { manualDecision, planDecision } from '../server/agent/plugins/strata-gate.mjs';
-import { createDuckDuckGoSearch, looksBlocked, parseHtmlResults, parseLiteResults, realUrl, BLOCKED_MESSAGE } from '../server/web-search-ddg.mjs';
+import { manualDecision, planDecision, PLAN_ONLY } from '../server/agent/plugins/strata-gate.mjs';
+import { createDuckDuckGoSearch, looksBlocked, parseHtmlResults, parseLiteResults, realUrl } from '../server/web-search-ddg.mjs';
 import { createExaSearch, createPerplexitySearch } from '../server/web-search-keyed.mjs';
 
 const HARNESS = process.env.STRATA_HARNESS_DIR;
@@ -89,6 +89,9 @@ test('Tools: the person\'s own tools are checked in plain words and saved with t
     v = tools.removeCustom('issue_tracker');
     assert.equal(v.custom.length, 2);
     assert.throws(() => tools.removeCustom('nope'), /not in your list/);
+    // The Harness takes 32 letters of a server's name: three that begin alike are still three.
+    for (const x of ['a', 'b', 'c']) tools.addCustom({ name: 'Issue tracker of the northern office ' + x, about: 'Look up issues.', kind: 'server', address: `https://${x}.example/mcp` });
+    const all = tools.profileView().servers; assert.deepEqual(Object.values(all).map(s => s.url), ['https://a.example/mcp', 'https://b.example/mcp', 'https://c.example/mcp']); assert.ok(Object.keys(all).every(n => n.length <= 32));
   } finally { cleanup(dir); }
 });
 
@@ -167,7 +170,8 @@ test('the gate: instruction tools only hand back text, so they do not ask; comma
   assert.equal(planDecision({ name: 'mcp__strata-instructions__notes' }), null);
   assert.equal(planDecision({ name: 'read' }), null);
   for (const name of ['mcp__strata-commands__run_it', 'mcp__custom-remote__lookup', 'mcp__browser__browser_navigate']) assert.equal(planDecision({ name })?.kind, 'deny', name);
-  assert.match(planDecision({ name: 'mcp__x__y' }).reason, /Plan mode only looks/);
+  assert.equal(planDecision({ name: 'mcp__x__y' }).reason, 'This tool did not run. ' + PLAN_ONLY, 'the whole sentence: what happened and what is left to do');
+  assert.match(PLAN_ONLY, /in Read only mode: it only looks and changes nothing.*write the change into your plan/);
 });
 
 // ------------------------------------------------------------------------------------------------- web search alone
@@ -201,7 +205,7 @@ test('search: a human check or a refusal is told in plain words, and a real sear
   const sleeps = [];
   const tick = () => { let t = 1_000_000; return { now: () => t, sleep: async ms => { sleeps.push(ms); t += ms; } }; };
   const blocked = createDuckDuckGoSearch({ ...tick(), fetch: async () => new Response('<html>captcha anomaly-modal</html>', { status: 200 }) });
-  await assert.rejects(blocked.search({ query: 'x' }), e => e.message === BLOCKED_MESSAGE && e.code === 'WEB_RATE_LIMITED');
+  await assert.rejects(blocked.search({ query: 'x' }), e => /^Web search is limited right now, for about \d+ min\. Nothing was searched\. Do other work first/.test(e.message) && e.code === 'WEB_RATE_LIMITED');
   const empty = createDuckDuckGoSearch({ ...tick(), fetch: async () => new Response('<html><body>No results.</body></html>', { status: 200 }) });
   assert.deepEqual(await empty.search({ query: 'zzzz' }), { sources: [], truncated: false });
   const offline = createDuckDuckGoSearch({ ...tick(), fetch: async () => { throw new TypeError('fetch failed'); } });
@@ -233,7 +237,7 @@ test('search: Exa and Perplexity use the person\'s key, map their answers, and s
       if (String(url).includes('exa.ai')) return new Response(JSON.stringify({ results: [{ url: 'https://e.example', title: 'E', highlights: ['hl'] }, { url: 'https://no-snippet.example', highlights: [] }] }));
       return new Response(JSON.stringify({ choices: [{ message: { content: 'Answer.' } }], search_results: [{ url: 'https://p.example', title: 'P', snippet: 's' }] }));
     };
-    assert.deepEqual((await createExaSearch({ key: 'the-key' }).search({ query: 'q' })).sources, [{ url: 'https://e.example', title: 'E', snippet: 'hl' }]);
+    assert.deepEqual((await createExaSearch({ key: 'the-key' }).search({ query: 'q' })).sources, [{ url: 'https://e.example', title: 'E', snippet: 'hl' }, { url: 'https://no-snippet.example' }], 'a hit without an excerpt is kept');
     const p = await createPerplexitySearch({ key: () => 'the-key' }).search({ query: 'q' });
     assert.equal(p.content, 'Answer.'); assert.equal(p.sources[0].url, 'https://p.example');
     assert.equal(createExaSearch({ key: () => '' }).available(), false);
@@ -295,20 +299,20 @@ test('tool server: instruction tools return the person\'s text; command tools ru
 
 // ------------------------------------------------------------------------------------------------- real Harness
 
-async function rig(t, setup) {
+async function rig(t, setup, context = 32768) {
   const worker = await startScriptedWorker({});
   const dir = tmp();
   const ws = join(dir, 'ws'); mkdirSync(ws, { recursive: true });
   const { tools } = make(dir);
   setup?.(tools, dir);
-  const local = [{ id: 'inst-1', label: 'Scripted', baseUrl: worker.url, modelId: 'scripted-model', context: 32768, slots: 2 }];
+  const local = [{ id: 'inst-1', label: 'Scripted', baseUrl: worker.url, modelId: 'scripted-model', context, slots: 2 }];
   const bridge = createAgentBridge({ dataDir: dir, localInstances: () => local, connections: () => [], tools: () => tools.profileView(), env: process.env, startTimeoutMs: 90_000 });
   t.after(async () => { await bridge.close(); await worker.close(); cleanup(dir); });
   const run = async (chatId, tool, args, { mode = 'bypass', answer } = {}) => {
     const frames = [];
     await bridge.runTurn({ chatId, message: `SCRIPT:call ${tool} ${JSON.stringify(args)}`, workspacePath: ws, mode, onFrame: f => {
       frames.push(f);
-      if (answer && f.type === 'agent-tool' && f.tool.state === 'proposed') void bridge.approve({ chatId, callId: f.tool.id, decision: answer }).catch(() => {});
+      if (answer && f.type === 'agent-tool' && f.tool.state === 'proposed') void bridge.approve({ chatId, callId: f.tool.id, approvalKey: f.tool.approvalKey, decision: answer }).catch(() => {});
     } });
     return frames.filter(f => f.type === 'agent-tool').map(f => f.tool);
   };
@@ -338,7 +342,7 @@ test('real Harness: the person\'s own tools are offered; an instruction tool nev
 });
 
 test('real Harness: switching a tool off in Settings takes it away from the next message; web search is there with no key', { skip }, async (t) => {
-  const r = await rig(t);
+  const r = await rig(t, undefined, 65536);   // 40K or less has a shorter list: small-window.test.mjs
   await r.run('o1', 'read', { file_path: join(r.ws, 'nothing.txt') });
   const before = r.offered();
   assert.ok(before.includes('web_search') && before.includes('web_fetch') && before.includes('subagent') && before.includes('job_list'));
@@ -378,7 +382,7 @@ test('browser: the tool server is found in the agent component; the screen can s
     assert.equal(ready.view().browser.found, true);
     const rows = entriesOf(buildProfile({ local: [], connections: [], tools: ready.profileView() })).flatMap(x => x.insert ?? []).filter(r => r.config?.serverName === 'browser');
     assert.equal(rows.length, 1);
-    assert.deepEqual(rows[0].config.args, ['C:/pw/cli.js', '--browser', 'chromium', '--isolated', '--executable-path', 'C:/chrome.exe']);
+    assert.deepEqual(rows[0].config.args, ['--import', new URL('../server/safe-rm.mjs', import.meta.url).href, 'C:/pw/cli.js', '--browser', 'chromium', '--isolated', '--executable-path', 'C:/chrome.exe']);
     const off = createAgentTools({ read: () => ({ browser: { enabled: false } }), write: () => {}, dataDir: dir, browser: () => ({ found: true, name: 'x', path: 'p', cli: 'c' }) });
     assert.equal(entriesOf(buildProfile({ local: [], connections: [], tools: off.profileView() })).flatMap(x => x.insert ?? []).some(r => r.config?.serverName === 'browser'), false);
   } finally { cleanup(dir); }
@@ -409,7 +413,7 @@ test('real browser: the assistant opens a local page in the person\'s Chrome or 
     const frames = [];
     await bridge.runTurn({ chatId, message: `SCRIPT:call ${tool} ${JSON.stringify(args)}`, workspacePath: ws, mode, onFrame: f => {
       frames.push(f);
-      if (answer && f.type === 'agent-tool' && f.tool.state === 'proposed') void bridge.approve({ chatId, callId: f.tool.id, decision: answer }).catch(() => {});
+      if (answer && f.type === 'agent-tool' && f.tool.state === 'proposed') void bridge.approve({ chatId, callId: f.tool.id, approvalKey: f.tool.approvalKey, decision: answer }).catch(() => {});
     } });
     return frames.filter(f => f.type === 'agent-tool').map(f => f.tool);
   };
@@ -423,4 +427,24 @@ test('real browser: the assistant opens a local page in the person\'s Chrome or 
   const looked = await go('b2', 'mcp__browser__browser_snapshot', {}, 'manual', 'approve');
   assert.ok(!looked.some(c => c.state === 'proposed'), 'looking at the page does not ask');
   assert.match(looked.at(-1).result, /Hello from the browser test/);
+});
+
+test('a tool server that cannot be reached says so at its own entry, an entry that is off does not', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'strata-faults-')); let saved = {}, faults = new Map();
+  const tools = createAgentTools({ read: () => saved, write: v => { saved = v; }, dataDir: dir, serverFaults: () => faults });
+  for (const name of ['My files', 'Shop']) tools.addCustom({ name, about: 'x', kind: 'server', address: 'http://127.0.0.1:9/mcp' });
+  const [first] = Object.keys(tools.profileView().servers), fault = () => tools.view().custom.map(c => c.fault);
+  assert.deepEqual(fault(), [undefined, undefined]);
+  faults = new Map([[first, 'fetch failed'], ['no-entry', 'x']]);
+  assert.deepEqual(fault(), ['fetch failed', undefined]);
+  tools.update({ custom: { [tools.view().custom[0].id]: false } });
+  assert.deepEqual(fault(), [undefined, undefined]);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test('closed: a blocked folder closes what lies in it, also by its name while it is not there; a neighbour stays open', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'closed-')), shut = join(dir, 'privat'), { tools } = make(dir); try {
+    mkdirSync(shut); tools.update({ blockedFolders: { add: shut } }); const all = () => ['privat', 'privat/sub/n.txt', 'privat2/n.txt', 'a.txt'].map(f => tools.closed(join(dir, f)));
+    assert.deepEqual(all(), [true, true, false, false]); rmSync(shut, { recursive: true }); assert.deepEqual(all(), [true, true, false, false]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

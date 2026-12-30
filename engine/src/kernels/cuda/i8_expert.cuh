@@ -645,6 +645,15 @@ i8_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restr
     const int nv = e_hi - e_lo;   // entries of this tile (the rest of the tile is empty)
     I8P blob = i8_uniform(I8_GPTR(grp_ptr[g]));
     const int tid = threadIdx.x, tx = tid & 15, ty = tid >> 4;
+    if (blob == nullptr) {
+        if (blockIdx.y == 0u && tid == 0) atomicAdd(&g_decode_null_expert_hits, 1u);
+        if constexpr (GU) {
+            iq_zero_hq_tile(hq, (int) (L.n_ff / 32), (int) blockIdx.y, e_lo, e_hi, tid, I8_NT);
+        } else {
+            iq_zero_down_rows(out, ent_idx, (int) L.n_embd, (int) blockIdx.y * 64, 64, e_lo, e_hi, tid, I8_NT);
+        }
+        return;
+    }
 #if defined(STRATA_I8_DBG)
     if (tid == 0 && blockIdx.y == 0 && ti < 3)
         printf("i8 dbg T=%d GU=%d TM=%d ti=%d ng=%d total=%d g=%d e_lo=%d e_hi=%d blob=%p A=%p hq=%p out=%p tok=%p\n", T, (int) GU, TM, ti, ng,
@@ -982,6 +991,14 @@ __device__ __forceinline__ void i8_load_bp(I8P bp, int ib, uint32_t (&r)[I8NR<T>
 #pragma unroll
             for (int k = 0; k < 8; ++k) r[12 + k] = i8_ldw(bp + 16 + 4 * k);
         }
+    } else if constexpr (T == 11) {   // Q3_K (#11154): odd 110-byte blocks are only 2-byte aligned
+        const uint32_t par = (uint32_t) ib >> 2;
+        I8P q = bp + 32 + 32 * par;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) { r[k] = i8_ld32(q + 4 * k); r[8 + k] = i8_ld32(bp + 4 * k); }
+        r[16] = i8_ld16(bp + 96 + 2 * (ib & 3));
+        r[17] = i8_ld16(bp + 104 + 2 * (ib & 1));
+        r[18] = i8_ld16(bp + 108);
     } else if constexpr (T == 14) {
         const uint32_t h = (uint32_t) ib >> 2, k4 = (uint32_t) ib & 3u;
         I8P ql = bp + 64 * h + 32 * (k4 & 1u), qh = bp + 128 + 32 * h;
@@ -1052,6 +1069,17 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
     const int nv = e_hi - e_lo;
     I8P blob = i8_uniform(I8_GPTR(grp_ptr[g]));
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+    if (blob == nullptr) {
+        if (blockIdx.y == 0u && tid == 0) atomicAdd(&g_decode_null_expert_hits, 1u);
+        if constexpr (GU) {
+            const int nb_h = (int) (L.n_ff / 32);
+            iq_zero_hq_tile(hq, nb_h, (int) blockIdx.y * 2, e_lo, e_hi, tid, I8_NT);
+            iq_zero_hq_tile(hq, nb_h, (int) blockIdx.y * 2 + 1, e_lo, e_hi, tid, I8_NT);
+        } else {
+            iq_zero_down_rows(out, ent_idx, (int) L.n_embd, (int) blockIdx.y * 128, 128, e_lo, e_hi, tid, I8_NT);
+        }
+        return;
+    }
     const int K = GU ? (int) L.n_embd : (int) L.n_ff;
     const int ns = K / I8B_KS;
     const size_t wrb = GU ? L.gu_row : L.d_row;
@@ -1376,7 +1404,7 @@ void i8_launch(int tm, const I8Args& a, cudaStream_t s) {
         if (tm == 5) { i8h_launch<T, GU>(a, s); return; }   // the Volta tensor-core form (native_expert_i8 takes tile 5 only on a compute capability 7.0 card)
     }
 #endif
-    if constexpr (T != 10 && T != 11) {
+    if constexpr (T != 10) {
         if (tm == 8) { i8b_launch<T, GU>(a, s); return; }
     }
     if (tm <= 2) i8_launch_tm<T, GU, 2>(a, s);

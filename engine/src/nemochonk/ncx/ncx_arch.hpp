@@ -412,7 +412,13 @@ inline void arch_vram_rules(ArchConfig& k, const ArchInfo& a, double vram_cap_gi
             else if (gib >= 11.0) { k.spec_sampled = true; k.spec_gate_sampled = 1.0; }
             if (gib >= 15.5) k.shortcut_overlap = true;  // P10: +8.7% to +16.0% on 3090; keep OFF on <=12 GB / 8 GB
             break;
-        case ArchClass::RDNA4: if (gib <= 16.5) k.default_tmax = 1024; if (gib >= 22.0) k.spec_sampled = true; break;
+        case ArchClass::RDNA4:
+            // #11641: RX 9060 XT (16 GB gfx1201) runs in POOL mode (<50% experts resident): tighten scratch_max to 64
+            // (saves ~156 MiB / +78 hot slots) and keep cpu_off_on_fast_link=true (native gfx1201 A/B: 82.6 vs 48.7 tok/s
+            // on fast PCIe; slow <18 GB/s links still calibrate CPU experts automatically).
+            if (gib <= 16.5) { k.default_tmax = 1024; k.scratch_max = 64; }
+            if (gib >= 22.0) k.spec_sampled = true;
+            break;
         case ArchClass::RDNA3: if (gib <= 12.5) k.default_tmax = 1024; break;
         case ArchClass::RDNA2: if (gib <= 8.5) k.default_tmax = 1024; break;
         default: break;
