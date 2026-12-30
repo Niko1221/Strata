@@ -425,6 +425,13 @@ NativeEmbed::~NativeEmbed() {
         strata::device_alloc_unregister((void *) dev_);
         try { sycl::free((void *) dev_, q); } catch (...) {}
     }
+#ifdef STRATA_Q4_LITE
+    if (prefill_buffer_) {
+        strata::device_alloc_unregister(prefill_buffer_);
+        try { sycl::free(prefill_buffer_, q); } catch (...) {}
+        prefill_buffer_ = nullptr;
+    }
+#endif
 #else
     if (host_) sycl::free(host_, dpct::get_in_order_queue());
     else if (dev_) {
@@ -433,6 +440,34 @@ NativeEmbed::~NativeEmbed() {
     }
 #endif
 }
+#ifdef STRATA_Q4_LITE
+
+#ifdef STRATA_Q4_LITE
+bool NativeEmbed::map_for_prefill() {
+    if (!in_vram() || !bytes_ || prefill_buffer_) return false;
+    auto& q = dpct::get_in_order_queue();
+    void* mapped = nullptr;
+    try {
+        mapped = sycl::malloc_host(bytes_, q);
+        if (!mapped) return false;
+        q.memcpy(mapped, dev_, bytes_).wait_and_throw();
+    } catch (const sycl::exception&) {
+        if (mapped) sycl::free(mapped, q);
+        return false;
+    }
+    prefill_buffer_ = const_cast<void*>(dev_);
+    dev_ = host_ = mapped;
+    {
+        std::lock_guard<std::mutex> lk(g_embed_ctx_mu);
+        if (NativeEmbedState* st = embed_state_find_locked(this)) {
+            st->primary_dev = dev_;
+            st->primary_host = host_;
+        }
+    }
+    return true;
+}
+#endif
+#endif
 
 bool NativeEmbed::load(const std::vector<std::string> &shards, int64_t n_embd,
                        int64_t n_vocab, std::string &err) try {

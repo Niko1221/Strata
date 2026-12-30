@@ -160,6 +160,9 @@ public:
 
 private:
     friend class NativeDense;
+#ifdef STRATA_Q4_LITE
+    friend struct Q4sWorkspaceTest;
+#endif
     std::map<std::string, WeightRef> table_;
     LoadReport report_;
     std::string pack_dir_;
