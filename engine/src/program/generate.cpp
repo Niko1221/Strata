@@ -36253,6 +36253,37 @@ int main(int argc, char** argv) {
                 solo_dfr_cnt = 0;
                 return true;
             };
+#if defined(STRATA_Q4_LITE)
+            // #11933: solo deferred taps use 64-row paged buffers (~2.5 MiB/page instead of an 80+ MiB monolith)
+            // and fall back cleanly to direct df2.context() if tap deferral ever fails, never killing the engine.
+            auto defer_solo_df2 = [&](const float* tpd, int64_t pos0, int nrows) -> bool {
+                if (solo_dfr_cnt + nrows > 2000 && !flush_solo_df2(pos0)) return false;
+                std::string derr;
+                bool deferred_ok = true;
+                int done = 0;
+                while (done < nrows) {
+                    const int part = std::min(nrows - done, strata::core::Dflash2Drafter::TapRing::span(pos0 + done));
+                    float* dst = df2.defer_rows(pos0 + done, part, derr, /*batch=*/true);
+                    if (dst == nullptr || !ver.gather_taps_host(dst, done, part, derr)) {
+                        deferred_ok = false;
+                        break;
+                    }
+                    done += part;
+                }
+                if (deferred_ok) {
+                    solo_dfr_cnt += nrows;
+                    return true;
+                }
+                std::fprintf(stderr, "strata serve: dflash2: deferred tap staging failed (%s); falling back to direct context update\n",
+                             derr.c_str());
+                if (done > 0) {
+                    if (!flush_solo_df2(pos0 + done)) return false;
+                    return df2.context(tpd + (size_t) done * (size_t) df2.n_taps() * (size_t) df2.n_embd(), nrows - done, pos0 + done, err);
+                }
+                if (!flush_solo_df2(pos0)) return false;
+                return df2.context(tpd, nrows, pos0, err);
+            };
+#endif
             strata::spec::TreePlan16 srv_tree16{};
             bool srv_have_tree = false;
             const bool srv_mtp_tree = serve_ubtree_ready && !req_df2 && use_mtp && req_sp.greedy && req_sp.temperature <= 0.0f &&
@@ -37272,6 +37303,9 @@ int main(int argc, char** argv) {
                         dfr_sam_fast_skip = false;
                         sfx_cached = false;   // sbuf now holds the SAM branch, not the cached lookup proposal
                         if (solo_df2_defer && n_stages == 1) {
+#if defined(STRATA_Q4_LITE)
+                            if (!defer_solo_df2(tpd, dfr_pos, dfr_n)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+#else
                             if (solo_dfr_cnt + dfr_n > 2000 && !flush_solo_df2(dfr_pos)) { std::printf("ERR %s\n", err.c_str()); return 1; }
                             const int off0 = (int) (dfr_pos % 2048);
                             const int n1 = std::min(dfr_n, 2048 - off0);
@@ -37282,6 +37316,7 @@ int main(int argc, char** argv) {
                                 if (dst2 == nullptr || !ver.gather_taps_host(dst2, n1, dfr_n - n1, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
                             }
                             solo_dfr_cnt += dfr_n;
+#endif
                         } else {
                             if (!flush_solo_df2(dfr_pos)) { std::printf("ERR %s\n", err.c_str()); return 1; }
                             if (!df2.context(tpd, dfr_n, dfr_pos, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
@@ -37313,6 +37348,9 @@ int main(int argc, char** argv) {
                             dfr_T = (srv_sfx_raw_max_t > 0 && sfx_cached_src == 1) ? std::min(pk.t, srv_sfx_raw_max_t) : pk.t;
                             dfr_match = md;
                             if (solo_df2_defer && n_stages == 1) {
+#if defined(STRATA_Q4_LITE)
+                                if (!defer_solo_df2(tpd, dfr_pos, dfr_n)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+#else
                                 if (solo_dfr_cnt + dfr_n > 2000 && !flush_solo_df2(dfr_pos)) { std::printf("ERR %s\n", err.c_str()); return 1; }
                                 const int off0 = (int) (dfr_pos % 2048);
                                 const int n1 = std::min(dfr_n, 2048 - off0);
@@ -37323,6 +37361,7 @@ int main(int argc, char** argv) {
                                     if (dst2 == nullptr || !ver.gather_taps_host(dst2, n1, dfr_n - n1, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
                                 }
                                 solo_dfr_cnt += dfr_n;
+#endif
                             } else {
                                 if (!flush_solo_df2(dfr_pos)) { std::printf("ERR %s\n", err.c_str()); return 1; }
                                 if (!df2.context(tpd, dfr_n, dfr_pos, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }

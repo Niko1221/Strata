@@ -225,7 +225,21 @@ Dflash2Drafter::~Dflash2Drafter() {
     if (h_logd_) cudaFreeHost(h_logd_);
     fr(rb_q_); fr(rb_d_); fr(rb_pos_);
     if (!blob_shared_) fr(blob_);
+#if defined(STRATA_Q4_LITE)
+    fr(landing_);
+    dpend_.clear_indexed([this](int slot, float* p) {
+        if (dpend_pinned_mask_ & (1u << slot)) cudaFreeHost(p);
+        else std::free(p);
+    });
+    dpend_pinned_mask_ = 0;
+    dpend_pageable_logged_ = false;
 #ifdef STRATA_RTX30_CUDA
+    dpend_bytes_ = 0;
+    dpend_pinned_ = true;
+    dpend_pooled_ = false;
+#endif
+    fr(tag_); fr(d_meta_); fr(d_qsa_row_); fr(xq_); fr(xil_); fr(xqp_); fr(xdp_); fr(xqc_); fr(xdc_); fr(rt_ctx_); fr(rope_inv_);
+#elif defined(STRATA_RTX30_CUDA)
     fr(landing_);
     dpend_.clear([this](float* p) {
         if (dpend_pinned_) cudaFreeHost(p);
@@ -235,9 +249,9 @@ Dflash2Drafter::~Dflash2Drafter() {
     dpend_pinned_ = true;
     dpend_pooled_ = false;
     fr(tag_); fr(d_meta_); fr(d_qsa_row_); fr(xq_); fr(xil_); fr(xqp_); fr(xdp_); fr(xqc_); fr(xdc_); fr(rt_ctx_); fr(rope_inv_);
-#else  // not STRATA_RTX30_CUDA: the base text
+#else  // not STRATA_Q4_LITE / not STRATA_RTX30_CUDA: the base text
     fr(landing_); dpend_.clear([](float* p) { cudaFreeHost(p); }); fr(tag_); fr(d_meta_); fr(d_qsa_row_); fr(xq_); fr(xil_); fr(xqp_); fr(xdp_); fr(xqc_); fr(xdc_); fr(rt_ctx_); fr(rope_inv_);
-#endif  // STRATA_RTX30_CUDA
+#endif
     for (int l = 0; l < kMaxLayers; ++l) { fr(kring_[l]); fr(vring_[l]); }
     fr(fcy_); fr(hctx_); fr(kc_); fr(vc_); fr(h_); fr(xn_); fr(xc_); fr(dyn_); fr(q_); fr(qn_); fr(k_); fr(v_); fr(kblk_); fr(ao_); fr(o_);
     fr(gate_); fr(up_); fr(mlp_); fr(part_); fr(fn_); fr(logits_); fr(topval_); fr(hsel_); fr(toptok_); fr(topscratch_);
@@ -1617,6 +1631,9 @@ void Dflash2Drafter::clear_deferred() {
         dpend_bytes_ = 0;
         dpend_pinned_ = true;
         dpend_pooled_ = false;
+#if defined(STRATA_Q4_LITE)
+        dpend_pinned_mask_ = 0;
+#endif
     }
 }
 
@@ -1630,13 +1647,47 @@ float* Dflash2Drafter::defer_rows(int64_t pos0, int n, std::string& err, bool ba
     const size_t whole_bytes = (size_t) kRing2048 * width * sizeof(float);
 #endif  // STRATA_RTX30_CUDA
 #if defined(STRATA_Q4_LITE)
-    // reserve rejects invalid spans before invoking the allocator.
+    // reserve_indexed rejects invalid spans before invoking the allocator; if WDDM/OS pinned memory is exhausted,
+    // fall back transparently to pageable host RAM (both gather_taps_host and catch_up sync before returning, #11933).
     size_t requested_bytes = 0;
-#endif
-    float* dst = dpend_.reserve(pos0, n, width, batch, [&](size_t bytes) -> float* {
-#if defined(STRATA_Q4_LITE)
+    float* dst = dpend_.reserve_indexed(pos0, n, width, batch, [&](int slot, size_t bytes) -> float* {
         requested_bytes = bytes;
-#endif
+        const OnDevice on_device(device_);
+#ifdef STRATA_RTX30_CUDA
+        if (!batch && bytes == whole_bytes &&
+            rtx30_q4_active(device_) && rtx30_q4_feature_exact("STRATA_RTX30_Q4_BOUNDED_DPEND", true)) {
+            float* p = rtx30_dpend_pool().acquire(bytes, dpend_pinned_);
+            if (p != nullptr) {
+                dpend_bytes_ = bytes;
+                dpend_pooled_ = true;
+                if (dpend_pinned_) dpend_pinned_mask_ |= (1u << slot);
+                else dpend_pinned_mask_ &= ~(1u << slot);
+            }
+            return p;
+        }
+        dpend_pinned_ = true;
+        dpend_pooled_ = false;
+        dpend_bytes_ = bytes;
+#endif  // STRATA_RTX30_CUDA
+        float* p = nullptr;
+        if (cudaHostAlloc((void**) &p, bytes, cudaHostAllocPortable) == cudaSuccess) {
+            dpend_pinned_mask_ |= (1u << slot);
+            return p;
+        }
+        (void) cudaGetLastError();
+        p = static_cast<float*>(std::malloc(bytes));
+        if (p != nullptr) {
+            dpend_pinned_mask_ &= ~(1u << slot);
+            if (!dpend_pageable_logged_) {
+                dpend_pageable_logged_ = true;
+                std::fprintf(stderr, "strata dflash2: pinned deferred tap allocation (%zu KiB) refused by driver; "
+                                     "using pageable host memory fallback\n", bytes >> 10);
+            }
+        }
+        return p;
+    });
+#else
+    float* dst = dpend_.reserve(pos0, n, width, batch, [&](size_t bytes) -> float* {
         const OnDevice on_device(device_);
 #ifdef STRATA_RTX30_CUDA
         if (!batch && bytes == whole_bytes &&
@@ -1657,6 +1708,7 @@ float* Dflash2Drafter::defer_rows(int64_t pos0, int n, std::string& err, bool ba
         (void) cudaGetLastError();
         return nullptr;
     });
+#endif
     if (!dst) {
 #if defined(STRATA_Q4_LITE)
         err = requested_bytes

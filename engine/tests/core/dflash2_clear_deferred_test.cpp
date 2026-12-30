@@ -164,6 +164,35 @@ int main() {
     CHECK(dst.has_deferred());
     CHECK(dst.deferred_hi() == 502);
 
+#if defined(STRATA_Q4_LITE)
+    // 5. #11933: 64-row paged TapPages::reserve_indexed & clear_indexed with mixed pinned/pageable fallback.
+    {
+        strata::core::TapPages<2048> ring;
+        uint32_t pinned_mask = 0;
+        int freed_pinned = 0, freed_pageable = 0;
+        constexpr size_t W = 16;
+        // Crossing a 64-row page boundary in paged mode must fail span check cleanly.
+        float* p0 = ring.reserve_indexed(63, 1, W, true, [&](int slot, size_t bytes) -> float* {
+            pinned_mask |= (1u << slot);
+            return static_cast<float*>(std::malloc(bytes));
+        });
+        CHECK(p0 != nullptr);
+        CHECK(ring.reserve_indexed(63, 2, W, true, [&](int, size_t) -> float* { return nullptr; }) == nullptr);
+        // Second page simulates pinned refusal -> pageable fallback (bit stays 0).
+        float* p1 = ring.reserve_indexed(64, 3, W, true, [&](int slot, size_t bytes) -> float* {
+            pinned_mask &= ~(1u << slot);
+            return static_cast<float*>(std::malloc(bytes));
+        });
+        CHECK(p1 != nullptr && ring.row(64, W) == p1);
+        ring.clear_indexed([&](int slot, float* p) {
+            if (pinned_mask & (1u << slot)) ++freed_pinned;
+            else ++freed_pageable;
+            std::free(p);
+        });
+        CHECK(freed_pinned == 1 && freed_pageable == 1);
+    }
+#endif
+
     if (g_fail != 0) {
         std::fprintf(stderr, "dflash2_clear_deferred_test: %d failed\n", g_fail);
         return 1;
