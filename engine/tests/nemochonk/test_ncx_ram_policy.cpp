@@ -1,0 +1,69 @@
+// Zero-GPU unit tests for NemoChonk Windows commit-limit guard (#12023) and Windows CUDA WDDM pin guard (#12479).
+#include "ncx_ram_policy.hpp"
+
+#include <cmath>
+#include <cstdio>
+
+static bool near(double a, double b, double eps = 1e-6) { return std::fabs(a - b) <= eps; }
+
+int main() {
+    int fail = 0;
+    auto expect = [&](bool cond, const char* name) {
+        if (!cond) {
+            std::fprintf(stderr, "FAIL: %s\n", name);
+            ++fail;
+        } else {
+            std::printf("PASS: %s\n", name);
+        }
+    };
+
+    // 1. #12023: Windows commit headroom margin (64 GB RAM + 16 GB pagefile = 77.7 GiB total commit)
+    expect(near(ncx::win_commit_margin_gib(77.7, false), 77.7 * 0.08), "commit margin 8% on 77.7 GiB commit");
+    expect(near(ncx::win_commit_margin_gib(40.0, false), 6.0), "commit margin floor 6 GiB");
+    expect(near(ncx::win_commit_margin_gib(40.0, true), 8.0), "commit margin floor 8 GiB with CPU vision");
+    expect(near(ncx::win_commit_usable_gib(28.0, 77.7, false), 28.0 - 77.7 * 0.08), "commit usable on 28 GiB avail commit");
+    expect(near(ncx::win_commit_usable_gib(4.0, 77.7, false), 0.0), "commit usable clamps at 0");
+
+    // 2. #12023: Explicit --ram-gib 22 bounds BOTH pinned and pageable tiers (no unbounded pageable overflow!)
+    {
+        bool cc = false;
+        const double pin = ncx::compute_pinned_budget_gib(22.0, 50.0, 2.0, 64.0, 0.0, true, true, false, false, false, 26.0, &cc);
+        expect(near(pin, 22.0) && !cc, "--ram-gib 22 pinned within commit");
+        const double pg_full = ncx::compute_pageable_budget_gib(22.0, 22.0, 28.0, 4.0, 12.0, -1.0, &cc);
+        expect(near(pg_full, 0.0), "--ram-gib 22 with 22 pinned leaves 0 pageable (fixes #12023 comment 4)");
+        const double pg_part = ncx::compute_pageable_budget_gib(22.0, 16.5, 28.0, 4.0, 12.0, -1.0, &cc);
+        expect(near(pg_part, 5.5), "--ram-gib 22 with 16.5 pinned allows 5.5 pageable");
+    }
+
+    // 3. #12023: Control passes --ram-gib 42.22 on 64 GB RAM + 16 GB pagefile (24 GB VRAM committed -> 22 GiB commit usable)
+    {
+        bool cc_pin = false, cc_pg = false;
+        const double pin = ncx::compute_pinned_budget_gib(42.22, 48.0, 2.0, 64.0, 0.0, true, true, false, false, false, 21.8, &cc_pin);
+        expect(near(pin, 21.8) && cc_pin, "Control --ram-gib 42.22 clamped to 21.8 GiB commit headroom");
+        const double pg = ncx::compute_pageable_budget_gib(42.22, 21.8, 26.0, 4.0, 0.0, -1.0, &cc_pg);
+        expect(near(pg, 0.0) && cc_pg, "auto pageable clamped to 0 when commit headroom exhausted");
+    }
+
+    // 4. #12479: Windows CUDA 32 GB RAM auto WDDM safe cap stays below 16 GiB WDDM shared cliff
+    {
+        const double cap_32 = ncx::win_cuda_wddm_pin_cap_gib(31.6, 22.0, 1.5, true);
+        expect(cap_32 <= 12.81 && cap_32 >= 11.0, "32 GB Windows CUDA WDDM cap w/ KV+CPU vision stays safely below 16 GiB cliff");
+        const double cap_64 = ncx::win_cuda_wddm_pin_cap_gib(64.0, 50.0, 0.0, false);
+        expect(near(cap_64, 28.0), "64 GB Windows CUDA keeps full 28 GiB sliced cap");
+        expect(ncx::is_wddm_pin_stop_error(2) && ncx::is_wddm_pin_stop_error(208) && ncx::is_wddm_pin_stop_error(712),
+               "WDDM stop error recognizes OOM (2), ALREADY_MAPPED (208), AlreadyRegistered (712)");
+        expect(!ncx::is_wddm_pin_stop_error(0), "cudaSuccess is not a WDDM stop error");
+    }
+
+    // 5. Linux / non-commit-limited OSes stay unaffected
+    {
+        bool cc = false;
+        const double pin = ncx::compute_pinned_budget_gib(-1.0, 50.0, 2.0, 64.0, 0.0, false, false, false, false, false, -1.0, &cc);
+        expect(near(pin, 48.0) && !cc, "Linux auto pinned keeps avail - keep");
+        const double pg = ncx::compute_pageable_budget_gib(-1.0, 10.0, 40.0, 4.0, -1.0, -1.0, &cc);
+        expect(near(pg, 36.0) && !cc, "Linux auto pageable keeps avail - pg_keep");
+    }
+
+    std::printf("ncx_ram_policy_test: %s (%d failures)\n", fail ? "FAIL" : "PASS", fail);
+    return fail ? 1 : 0;
+}

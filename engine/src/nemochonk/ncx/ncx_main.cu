@@ -15,6 +15,7 @@
 #include "strata/core/serve_stop_bound.hpp"
 #include "ncx_arch.hpp"
 #include "ncx_prefill_clamp.hpp"
+#include "ncx_ram_policy.hpp"
 #include "ncx_cpu_expert.hpp"
 #include "ncx_kernels.hpp"
 #include "ncx_kvarena.hpp"
@@ -125,6 +126,26 @@ static double ncx_host_avail_bytes() {
     if (!GlobalMemoryStatusEx(&ms)) return 0.0;
     return (double)ms.ullAvailPhys;
 }
+static double ncx_host_total_phys_bytes() {
+    MEMORYSTATUSEX ms;
+    ms.dwLength = sizeof ms;
+    if (!GlobalMemoryStatusEx(&ms)) return 0.0;
+    return (double)ms.ullTotalPhys;
+}
+// Windows system commit headroom usable after keeping a safety margin free (#12023, mirroring DSv4.1 70d8bb85a3).
+// Returns < 0 when commit guard is disabled via NCX_NO_COMMIT_CAP=1.
+static double ncx_host_commit_usable_gib(bool vision_cpu, double* out_avail_gib = nullptr, double* out_total_gib = nullptr) {
+    const char* nc = std::getenv("NCX_NO_COMMIT_CAP");
+    if (nc && nc[0] != '\0' && std::strcmp(nc, "0") != 0 && std::strcmp(nc, "false") != 0) return -1.0;
+    MEMORYSTATUSEX ms;
+    ms.dwLength = sizeof ms;
+    if (!GlobalMemoryStatusEx(&ms)) return -1.0;
+    const double av = (double)ms.ullAvailPageFile / 1073741824.0;
+    const double tot = (double)ms.ullTotalPageFile / 1073741824.0;
+    if (out_avail_gib) *out_avail_gib = av;
+    if (out_total_gib) *out_total_gib = tot;
+    return ncx::win_commit_usable_gib(av, tot, vision_cpu);
+}
 static void ncx_prefetch_mmap(const void* ptr, size_t bytes) {
     if (!ptr || !bytes) return;
     struct RangeEntry { void* addr; SIZE_T size; };
@@ -144,6 +165,12 @@ static void ncx_prefetch_mmap(const void* ptr, size_t bytes) {
     const uintptr_t p = reinterpret_cast<uintptr_t>(ptr);
     const uintptr_t aligned = p & ~(uintptr_t)4095;
     (void)madvise(reinterpret_cast<void*>(aligned), bytes + (size_t)(p - aligned), MADV_WILLNEED);
+}
+static double ncx_host_total_phys_bytes() { return 0.0; }
+static double ncx_host_commit_usable_gib(bool, double* out_avail_gib = nullptr, double* out_total_gib = nullptr) {
+    if (out_avail_gib) *out_avail_gib = -1.0;
+    if (out_total_gib) *out_total_gib = -1.0;
+    return -1.0;
 }
 static double ncx_host_avail_bytes() {
     double avail = 0.0;
@@ -4136,26 +4163,44 @@ void Engine::setup_experts() {
         for (size_t i = hot_n; i < order.size(); ++i) ram_order.push_back(order[i]);
         for (size_t i = hot_n; i-- > 0;) ram_order.push_back(order[i]);
     }
+    // #12479: pre-allocate the small (~43 MB) pinned staging ring BEFORE the large pinned expert tier so that on
+    // Windows CUDA 13.3+ WDDM, hitting the driver's pinning ceiling on the expert tier can never poison h_stage with
+    // CUDA_ERROR_ALREADY_MAPPED (208) and force synchronous copies.
+    if (!tier.full) (void)ensure_stage();
+
     // pinned host copy of the hottest non-resident slabs (RAM tier); overflow fills ordinary pageable RAM before falling back to PACK/SSD
     // When CPU vision is loaded, reserve extra host RAM headroom (~3 GiB) for image decode/encoding buffers (#10739).
     const double keep_gib = std::getenv("NCX_RAM_KEEP_GIB") ? std::atof(std::getenv("NCX_RAM_KEEP_GIB")) : (vision_loaded_cpu ? 5.0 : 2.0);
     {
-        double ram_budget_gib = ram_gib;
-        if (ram_budget_gib < 0) {
-            ncx_trim_working_set();
-            const double avail_gib = ncx_host_avail_bytes() / 1073741824.0;
-            // owner policy 12-19: "Full performance" keeps 2 GiB of RAM free (the host passes --ram-gib itself for "Leave room for my work", 20% of RAM free)
-            ram_budget_gib = std::max(0.0, avail_gib - keep_gib);
+        if (ram_gib < 0) ncx_trim_working_set();
+        const double avail_gib = ncx_host_avail_bytes() / 1073741824.0;
+        const double total_phys_gib = ncx_host_total_phys_bytes() / 1073741824.0;
+        const double kv_headroom_gib = kv_stream_on
+            ? (8.0 * (double)max_ctx * (2.0 * (double)nc_kv_row_bytes(ATT_HD, kv_type) + 256.0) / 1073741824.0)
+            : 0.0;
+        double commit_avail_gib = -1.0, commit_total_gib = -1.0;
+        const double commit_usable = ncx_host_commit_usable_gib(vision_loaded_cpu, &commit_avail_gib, &commit_total_gib);
+        const double pre_commit_req = ram_gib;
+        bool commit_clamped = false;
 #if defined(_WIN32)
-            // Windows APU (Strix Halo, 890M): the GPU memory IS system RAM, a pinned tier next to the GPU's own share would starve the machine (it hung once).
-            // Auto = no pinned tier there (the old behaviour); an explicit --ram-gib still wins.
-            if (arch.integrated && !std::getenv("NCX_UMA_RAM_TIER")) ram_budget_gib = 0;
-            // Discrete Windows hosts: sliced pinning bypasses the ~15 GiB WDDM single-allocation ceiling and stops cleanly at the OS pin limit.
-            else {
-                const double win_pin_cap = avail_gib >= 32.0 ? 28.0 : 22.0;
-                if (ram_budget_gib > win_pin_cap) ram_budget_gib = win_pin_cap;
-            }
+        constexpr bool kIsWin = true;
+#else
+        constexpr bool kIsWin = false;
 #endif
+#if defined(STRATA_USE_HIP)
+        constexpr bool kIsHip = true;
+#else
+        constexpr bool kIsHip = false;
+#endif
+        const bool uma_ram_tier_env = std::getenv("NCX_UMA_RAM_TIER") != nullptr;
+        double ram_budget_gib = ncx::compute_pinned_budget_gib(
+            ram_gib, avail_gib, keep_gib, total_phys_gib, kv_headroom_gib,
+            kIsWin, kIsHip, arch.integrated, uma_ram_tier_env, vision_loaded_cpu,
+            commit_usable, &commit_clamped);
+        if (commit_clamped) {
+            std::fprintf(stderr, "[ncx] Windows commit headroom: capping pinned RAM %.2f -> %.2f GiB (avail commit %.2f / %.2f GiB)\n",
+                         pre_commit_req > 0.0 ? pre_commit_req : std::max(0.0, avail_gib - keep_gib),
+                         ram_budget_gib, commit_avail_gib, commit_total_gib);
         }
 #if defined(STRATA_USE_HIP) && defined(__linux__)
         // Linux AMDGPU/TTM limits total pinned GTT/userptr pages via /sys/module/ttm/parameters/pages_limit (4 KiB pages).
@@ -4351,6 +4396,11 @@ void Engine::setup_experts() {
                 }
                 (void)cudaGetLastError();
                 out_h = nullptr;
+#if defined(_WIN32) && !defined(STRATA_USE_HIP)
+                // #12479: on Windows CUDA 13.3+ WDDM, retrying cudaMallocHost after an OOM/208 failure on cudaHostAlloc
+                // poisons the CUDA context with CUDA_ERROR_ALREADY_MAPPED (208). Stop immediately and keep prior slices.
+                if (ncx::is_wddm_pin_stop_error((int)out_rc)) return false;
+#endif
                 out_rc = cudaMallocHost(&out_h, (size_t)bytes);
                 if (out_rc == cudaSuccess && out_h != nullptr) return true;
                 if (out_h) { (void)cudaFreeHost(out_h); out_h = nullptr; }
@@ -4393,7 +4443,17 @@ void Engine::setup_experts() {
                 if (!ok) {
                     std::fprintf(stderr, "[ncx] pinned RAM tier: slice %zu (%.0f MiB) failed after %.2f GiB (%s)\n",
                                  slices.size(), sbytes / 1048576.0, total_pinned / 1073741824.0, cudaGetErrorString(alloc_rc));
+                    bool try_half = true;
+#if defined(_WIN32) && !defined(STRATA_USE_HIP)
+                    // #12479: do not retry a half-slice after WDDM OOM/ALREADY_MAPPED (208); keep prior slices intact.
+                    if (ncx::is_wddm_pin_stop_error((int)alloc_rc)) {
+                        std::fprintf(stderr, "[ncx] pinned RAM tier: WDDM pin ceiling reached at %.2f GiB (%zu slices kept); remaining experts -> pageable/PACK\n",
+                                     total_pinned / 1073741824.0, slices.size());
+                        try_half = false;
+                    }
+#endif
                     // Try one half-size slice to reclaim partial headroom below the OS ceiling, then stop cleanly.
+                    if (try_half) {
                     const uint64_t half_cap = sbytes / 2;
                     std::vector<std::pair<int, uint64_t>> half_batch;
                     uint64_t half_bytes = 0;
@@ -4412,6 +4472,7 @@ void Engine::setup_experts() {
                             std::fprintf(stderr, "[ncx] pinned RAM tier: half-size slice (%.0f MiB) also failed (%s); stopping cleanly\n",
                                          half_bytes / 1048576.0, cudaGetErrorString(alloc_rc));
                         }
+                    }
                     }
                     hit_ceiling = true;
                 }
@@ -4494,11 +4555,17 @@ void Engine::setup_experts() {
                 ncx_trim_working_set(&pack);
                 const double avail_now_gib = ncx_host_avail_bytes() / 1073741824.0;
                 const double pg_keep = std::getenv("NCX_RAM_KEEP_GIB") ? keep_gib : std::max(keep_gib, vision_loaded_cpu ? 6.0 : 4.0);
-                pageable_gib = std::max(0.0, avail_now_gib - pg_keep);
-                if (const char* tot = std::getenv("NCX_RAM_TOTAL_GIB")) {
-                    const double cap_tot = std::atof(tot);
-                    if (cap_tot >= 0.0 && std::isfinite(cap_tot))
-                        pageable_gib = std::min(pageable_gib, std::max(0.0, cap_tot - tier.pin_bytes / 1073741824.0));
+                double pg_commit_avail = -1.0, pg_commit_total = -1.0;
+                const double pg_commit_usable = ncx_host_commit_usable_gib(vision_loaded_cpu, &pg_commit_avail, &pg_commit_total);
+                const char* tot_env = std::getenv("NCX_RAM_TOTAL_GIB");
+                const double ram_total_env_gib = tot_env ? std::atof(tot_env) : -1.0;
+                bool pg_commit_clamped = false;
+                pageable_gib = ncx::compute_pageable_budget_gib(
+                    ram_gib, tier.pin_bytes / 1073741824.0, avail_now_gib, pg_keep,
+                    pg_commit_usable, ram_total_env_gib, &pg_commit_clamped);
+                if (pg_commit_clamped) {
+                    std::fprintf(stderr, "[ncx] Windows commit headroom: capping pageable RAM to %.2f GiB (avail commit %.2f / %.2f GiB)\n",
+                                 pageable_gib, pg_commit_avail, pg_commit_total);
                 }
             }
         }
@@ -8309,7 +8376,7 @@ static int ncx_vmmtest() {
 
 #include "ncx_pptest.inc"
 
-int main(int argc, char** argv) {
+static int ncx_main_impl(int argc, char** argv) {
     if (argc < 2) { std::fprintf(stderr, "usage: ncx s5check|run|golden|dumptaps --model PACK ...\n"); return 1; }
     {   // host wake-up policy of the per-layer router sync (NCX_SCHED=auto|spin|yield|block; spin measured no faster on the 3090 box)
         const char* sv = std::getenv("NCX_SCHED");
@@ -8614,7 +8681,9 @@ int main(int argc, char** argv) {
         if (conv_cache_mib_arg < 0) {
             // P09: auto RAM conversation cache (matching core/conversation_memory.hpp:140-148: 40% of free RAM up to 8 GiB, smaller on UMA, off below 1 GiB).
             ncx_trim_working_set(&e.pack);
-            const double avail_b = ncx_host_avail_bytes();
+            double avail_b = ncx_host_avail_bytes();
+            const double commit_usable_gib = ncx_host_commit_usable_gib(e.vision_loaded_cpu);
+            if (commit_usable_gib >= 0.0) avail_b = std::min(avail_b, commit_usable_gib * 1073741824.0);
             const int64_t avail_mib = (int64_t)(avail_b / 1048576.0);
             const int64_t floor_mib = (e.arch.integrated ? 4096 : 2048) + (e.vision_loaded_cpu ? 2048 : 0);
             const int64_t usable = avail_mib - floor_mib;
@@ -9405,4 +9474,18 @@ int main(int argc, char** argv) {
     }
     std::fprintf(stderr, "unknown command %s\n", cmd.c_str());
     return 1;
+}
+
+int main(int argc, char** argv) {
+    try {
+        return ncx_main_impl(argc, argv);
+    } catch (const std::exception& ex) {
+        std::fprintf(stderr, "[ncx] FATAL uncaught exception: %s\n", ex.what());
+        std::fflush(stderr);
+        return 1;
+    } catch (...) {
+        std::fprintf(stderr, "[ncx] FATAL uncaught unknown exception\n");
+        std::fflush(stderr);
+        return 1;
+    }
 }
