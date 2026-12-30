@@ -54,4 +54,18 @@ bool peer_ar_launch(int, const float*, float*, int, int, cudaStream_t, bool) { r
 bool peer_ar_ok() { return true; }
 void peer_ar_destroy() {}
 
+bool v3_init(int) { return false; }
+bool v3_supports_iq_code(int) { return false; }
+bool v3_launch_routed_experts(int, int, const uint8_t* const*, const uint8_t* const*,
+                              const int32_t*, const float*, const void*, int, float, void*, cudaStream_t) {
+    return false;
+}
+bool v3_launch_iq_single_bf16(int, const uint8_t*, const void*, int, int, int, bool, float, void*, cudaStream_t) {
+    return false;
+}
+bool v3_launch_iq_single_f32(int, const uint8_t*, const void*, int, int, int, float*, cudaStream_t) {
+    return false;
+}
+void v3_print_dispatch_summary() {}
+
 }  // namespace ncx::sm120

@@ -57,9 +57,21 @@ SYCL_ESIMD_FUNCTION inline simd<int, 32> cell_rows(const int32_t* idsb, const in
     simd<int, 32> pos = simd<int, 32>(c_first) + simd<int, 32>(lane);
     simd_mask<32> ok = pos < n;
     simd<int, 32> cell = gather<int, 32>(idsb, lane * 4u, ok, simd<int, 32>(0));
+#ifdef STRATA_Q4_LITE
+    // F24 / #12321 / #12042: guard against negative/sentinel cell indices or unmapped KV pages
+    // (page < 0) whose negative row index wraps to a huge size_t and triggers Xe CAT error [18].
+    ok = ok & (cell >= 0);
+    simd<int, 32> safe_cell = cell;
+    safe_cell.merge(simd<int, 32>(0), !ok);
+    simd<uint32_t, 32> poff = simd<uint32_t, 32>(safe_cell >> pshift) * 4u;
+    simd<int, 32> page = gather<int, 32>(pt, poff, ok, simd<int, 32>(0));
+    ok = ok & (page >= 0);
+    simd<int, 32> rows = ((page * nkv + kvh) << pshift) + (safe_cell & pmask);
+#else
     simd<uint32_t, 32> poff = simd<uint32_t, 32>(cell >> pshift) * 4u;
     simd<int, 32> page = gather<int, 32>(pt, poff, ok, simd<int, 32>(0));
     simd<int, 32> rows = ((page * nkv + kvh) << pshift) + (cell & pmask);
+#endif
     rows.merge(simd<int, 32>(fallback), !ok);
     return rows;
 }
@@ -324,7 +336,14 @@ void launch(sycl::queue& q, const Args a, int64_t n_q) {
             int fallback = 0;
             if (n > 0) {
                 const int c = idsb[0];
+#ifdef STRATA_Q4_LITE
+                if (c >= 0) {
+                    const int p = a.pt[c >> a.pshift];
+                    if (p >= 0) fallback = ((p * a.nkv + kvh) << a.pshift) + (c & a.pmask);
+                }
+#else
                 fallback = ((a.pt[c >> a.pshift] * a.nkv + kvh) << a.pshift) + (c & a.pmask);
+#endif
             }
 
             simd<float, 1024> O = 0.0f;   // [rt][nt] tiles of (8 heads x 16 dims)

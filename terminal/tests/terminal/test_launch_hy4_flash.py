@@ -677,8 +677,9 @@ def test_prefill_chunk_override_is_never_clobbered(mtp, free_mib, pool_gib, draf
     (24575 / 1024, None, 8.04),
     (24575 / 1024, "512", 9.04),
     (24575 / 1024, "2048", 5.54),
-    (32767 / 1024, None, 13.54),
-    (31.375, None, 12.92),
+    # #12199: 31-32 GiB cards use 1024-token prefill chunk (+2.50 GiB more expert pool, no rope_norm OOM); >= 47 GiB uses 2048.
+    (32767 / 1024, None, 16.04),
+    (31.375, None, 15.42),
     (32767 / 1024, "1024", 16.04),
     (48508 / 1024, None, 28.91),
     (48508 / 1024, "1024", 31.41),
@@ -735,7 +736,7 @@ def test_48g_4k_loan_budget_matches_runtime(tmp_path, extra, capable, exclusive,
     (12287, 1.48, 1.48),
     (16383, 5.48, 6.30),
     (24575, 8.04, 9.04),
-    (32767, 13.54, 17.04),
+    (32767, 16.04, 17.04),
     (48508, 28.91, 32.41),
 ])
 def test_4090_default_prefill_loans(tmp_path, free_mib, pool_off, pool_optin):
@@ -852,9 +853,10 @@ def _plan_for(gb, avail, **choices):
 
 @pytest.mark.parametrize("gb,avail,context,pool", [
     # 128K by default, 30x512 SWA ring fp16 KV (1.704 GiB at 128K instead of 5.91 GiB): +4.20 GiB more expert pool; 16 GB holds 128K!
-    (96, 95.4, 131072, 82.11),
+    # #12199: 96 GB PRO 6000 uses 2048-token chunk (79.61 GiB pool); 32 GB RTX 5090 uses 1024-token chunk (18.11 GiB pool).
+    (96, 95.4, 131072, 79.61),
     (48, 47.4, 131072, 31.61),
-    (32, 31.4, 131072, 15.61),
+    (32, 31.4, 131072, 18.11),
     (24, 23.4, 131072, 10.11),
     (16, 15.4, 131072, 3.11),
     # 12 GB cannot hold 128K + 2 GiB pool, drops to 8K with remaining pool

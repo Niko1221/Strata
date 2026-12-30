@@ -32,11 +32,18 @@ ORDER = ("Compact", "Balanced", "Ultra")          # smallest first: the builds t
 #: the fourth build, Unsloth's UD-Q4_K_XL GGUF (owner, 2026-12-04): NEVER recommended by the rule, offered next to the three; ESTIMATE until Q4-GGUF sends the real sizes.  Its trunk is read
 #: from the card like a build; shard 2 holds the PLE table (11.5 GB IQ4_NL), which the engine reads with --ple-gguf, so no separate PLE file is downloaded for it.
 GGUF_BUILD = "UD-Q4_K_XL"
-GGUF_QUANT_NAMES = ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL", "UD-Q4_K_M", "GSQ-RCO-IQ2_S", "GSQ-RCO-Q2_K_XL", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_S", "GSQ-RCO-IQ3_XXS-abliterated", "GSQ-RCO-IQ2_S-abliterated",
-                    "UkisAI-GSQ-RCO-IQ2_S", "UkisAI-GSQ-RCO-Q2_K_XL", "UkisAI-GSQ-RCO-IQ3_XXS", "UkisAI-GSQ-RCO-IQ3_S",
-                    "GSQ-RCO-Q3_K_XXS", "GSQ-RCO-Q3_K", "GSQ-RCO-Q3_K_XL", "GSQ-RCO-Q4_K_S",
-                    "AD-Uncensored-IQ2_XXS", "AD-Uncensored-IQ2_XS", "AD-Uncensored-IQ3_S", "AD-Uncensored-IQ4_XS", "AD-Uncensored-Q4_K_M", "AD-Uncensored-Q5_K_M", "AD-Uncensored-Q6_K", "AD-Uncensored-Q8_0",
-                    "GSQ-RCO-Q4_K_S-abliterated")      # the same as qwen4_family.GGUF_BUILDS (a test pins it); the per-quant numbers are qwen4_family.GGUF_QUANTS
+
+
+def _gguf_quant_names() -> tuple[str, ...]:
+    """F11: single source of truth derived directly from `qwen4_family.GGUF_QUANTS` (menu builds first, then remaining quants)."""
+    from strata_control import qwen4_family
+    return tuple(dict.fromkeys((*qwen4_family.GGUF_BUILDS, *qwen4_family.GGUF_QUANTS)))
+
+
+def __getattr__(name: str):
+    if name == "GGUF_QUANT_NAMES":
+        return _gguf_quant_names()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 GGUF_TRUNK_BYTES = 25_096_552_544          # shard 1 of the DEFAULT build (UD-Q4_K_XL Dynamic v3.5, the model without the PLE table), the real size; gguf_trunk_bytes(build) for each quant
 GGUF_PLE_BYTES = 11_520_258_240            # shard 2: the per_layer_token_embd (IQ4_NL), the real size
 GGUF_PLE_BYTES_BY_KIND = {"IQ4_NL": GGUF_PLE_BYTES, "Q5_1": 15_360_344_256, "Q8_0": 21_760_487_616}      # the PLE table of each type (qwen4_family.GGUF_PLE_SHARDS pins the same numbers)
@@ -72,7 +79,7 @@ def _strata_contexts() -> list:
 
 def contexts_for(build: str | None) -> list[int]:
     """The context menu of this build (8K to 1M for every build today; a source with a smaller maximum only has to say so in CONTEXTS_STRATA)."""
-    return list(CONTEXTS) if build in GGUF_QUANT_NAMES else _strata_contexts()
+    return list(CONTEXTS) if build in _gguf_quant_names() else _strata_contexts()
 
 
 def max_context_for(build: str | None) -> int:
@@ -183,7 +190,7 @@ def kv_spill_plan(
     # Estimate expert bytes for hot-expert protection (AR=1 target when build fits, else healthy hot floor).
     if build in BUILD_BYTES:
         experts_gib = max(1.0, (BUILD_BYTES[build] - STRATA_TRUNK_BYTES) / GIB)
-    elif build in GGUF_QUANT_NAMES:
+    elif build in _gguf_quant_names():
         experts_gib = max(1.0, (gguf_trunk_bytes(build) - STRATA_TRUNK_BYTES) / GIB)
     else:
         experts_gib = 15.0
@@ -258,7 +265,7 @@ def parallel_slot_gib(ctx: int | None = None, kv: str | None = None) -> float:
 
 
 def _check_parallel_build(build: str) -> None:
-    if build in GGUF_QUANT_NAMES:
+    if build in _gguf_quant_names():
         raise ValueError(f"Cannot estimate parallel slots for Qwen4 GGUF build {build}: this estimator only supports .strata builds.")
 
 
@@ -440,10 +447,18 @@ def mac_slots_max(ram_gb: float | None, model_gb: float | None, ctx: int | None 
     return max(MAC_SLOTS_MIN, min(MAC_SLOTS_MAX, 1 + int(spare // mac_slot_gb(ctx, kv))))
 
 
+MAC_STRATA_MIN_POOL_GIB = 20.0   # F23 (#11857): 16 GB Macs (~12.7 GB GPU working set) cannot hold Compact (15.8 GB GPU) and .strata tiers cannot stream from SSD on Metal; default to SSD-streaming GSQ-RCO-Q3_K_XXS.
+MAC_16GB_STREAM_BUILD = "GSQ-RCO-Q3_K_XXS"
+
+
 def build_for_pool(pool_gib: float | None, ctx: int | None = None, metal: bool = False, *, gpu_cap_gib: float | None = None, ple_on_ssd: bool = False) -> str:
     """The build of a unified-memory pool (Mac, DGX Spark, Strix Halo): the largest whose model plus its PLE table (Q4, unless read from SSD) plus the work and K/V memory fit what the pool keeps
-    after UMA_RESERVE_GIB (or `strix_card_budget_gib` when `--probe-cap` measured a Windows iGPU allocation cap).  `metal`: the Mac's .strata tiers (metal_pool_gib: the PLE table is read from the disk)."""
-    free = strix_card_budget_gib(pool_gib, gpu_cap_gib) if gpu_cap_gib is not None else float(pool_gib or 0.0) - UMA_RESERVE_GIB
+    after UMA_RESERVE_GIB (or `strix_card_budget_gib` when `--probe-cap` measured a Windows iGPU allocation cap).  `metal`: the Mac's .strata tiers (metal_pool_gib: the PLE table is read from the disk);
+    on a 16 GB Mac (`0 < pool_gib < MAC_STRATA_MIN_POOL_GIB`), return `GSQ-RCO-Q3_K_XXS` (streams cleanly from SSD) instead of Compact which fails with Metal OOM (#11857, F23)."""
+    pool = float(pool_gib or 0.0)
+    if metal and 0.0 < pool < MAC_STRATA_MIN_POOL_GIB:
+        return MAC_16GB_STREAM_BUILD
+    free = strix_card_budget_gib(pool_gib, gpu_cap_gib) if gpu_cap_gib is not None else pool - UMA_RESERVE_GIB
     ple_pool = 0.0 if (ple_on_ssd or gpu_cap_gib is not None) else ple_gib("Q4")
     best = "Compact"
     for b in ORDER:
@@ -578,13 +593,13 @@ KV_STEP_ORDER_GGUF = ("int8", "q4_0")
 
 def kv_step_order(build: str | None) -> tuple[str, ...]:
     """The automatic step-down list of this build: KV_STEP_ORDER_GGUF for an Unsloth GGUF build, KV_STEP_ORDER for a .strata build."""
-    return KV_STEP_ORDER_GGUF if build in GGUF_QUANT_NAMES else KV_STEP_ORDER
+    return KV_STEP_ORDER_GGUF if build in _gguf_quant_names() else KV_STEP_ORDER
 
 
 def kv_fits(build: str, ctx: int | None, vram_gib: float | None, ram_gib: float | None, kv: str | None, *, unified: bool = False, ple: str = "Q4", mtp: bool = False, loop: bool = False,
             vision: bool = False) -> bool:
     """Does `build` with this K/V format and context sit in the memory this PC may use (any mode but "drive")?  (It runs either way: a context that does not fit steps the K/V format down first.)"""
-    if build in GGUF_QUANT_NAMES:
+    if build in _gguf_quant_names():
         return gguf_plan(vram_gib, ram_gib, unified=unified, ctx=ctx, mtp=mtp, loop=loop, kv=kv, build=build)[2] != "drive"
     return mode_of(build, vram_gib, float(ram_gib or 0.0), ple, unified=unified, ctx=ctx, vision=vision, mtp=mtp, loop=loop, kv=kv) != "drive"
 
@@ -804,7 +819,7 @@ def advise(vram_gib: float | None, ram_gib: float, *, unified: bool = False, ctx
     on_main = on_main or (not metal and main_by_default(backend))          # one engine (owner 2026-12-14): the hints follow the route, main on every backend but AMD
     strix_ssd = bool(ple_on_ssd or gpu_cap_gib is not None)
     rec = recommend(vram_gib, ram_gib, unified=unified, ctx=ctx, backend=backend, gpu_cap_gib=gpu_cap_gib, ple_on_ssd=strix_ssd)
-    b = build if build in BUILD_BYTES else rec["build"]
+    b = build if build in BUILD_BYTES else (rec["build"] if rec["build"] in BUILD_BYTES else "Compact")
     p = ple if ple in PLE_BYTES else (rec["ple"] if not build or b == rec["build"] else ple_for(b, ram_gib, vram_gib, unified=unified, pool_gib=vram_gib if unified else None, ctx=ctx, metal=metal,
                                                                                                 gpu_cap_gib=gpu_cap_gib, ple_on_ssd=strix_ssd))
     kv_stepped = False
@@ -833,7 +848,7 @@ def advise(vram_gib: float | None, ram_gib: float, *, unified: bool = False, ctx
         warnings.append(f"A card of {vram_gib:.0f} GB holds only a small part of {b}: the rest of the model is read from RAM, which is slower.")
     elif not on_main and not unified and vram_gib and vram_gib < COMPACT_COMFORT_GIB and b == "Compact":
         warnings.append(f"A card of {vram_gib:.0f} GB holds only part of Compact; the rest of the model is read from RAM, which is slower.")
-    if build in BUILD_BYTES and build != rec["build"] and ORDER.index(build) > ORDER.index(rec["build"]):
+    if build in BUILD_BYTES and rec["build"] in BUILD_BYTES and build != rec["build"] and ORDER.index(build) > ORDER.index(rec["build"]):
         warnings.append(f"{build} is bigger than this PC's memory suits (the rule recommends {rec['build']}).")
     if p == "Q8" and ple not in PLE_BYTES and mode == "drive":
         p = "Q4"
@@ -1063,7 +1078,7 @@ def sycl_auto_mtp_need_gib(build) -> float | None:
             return gguf_vram_min_gib(build)
         except Exception:                                  # noqa: BLE001 - a name the table does not know is not a GSQ build
             return None
-    if build in GGUF_QUANT_NAMES:
+    if build in _gguf_quant_names():
         try:
             return gguf_plan(None, None, ctx=DEFAULT_CONTEXT, mtp=True, kv="int8", build=build)[0]
         except Exception:                                  # noqa: BLE001
@@ -1100,7 +1115,7 @@ def sycl_drafter_need_gib(build, drafter: str = "mtp") -> float | None:
     extra = (QWEN4_DFLASH2_BYTES if drafter == "dflash2" else 0) / GIB
     if build in BUILD_BYTES:
         return vram_need_gib(build, DEFAULT_CONTEXT, mtp=drafter != "dflash2", kv="int8") + extra
-    if build in GGUF_QUANT_NAMES:
+    if build in _gguf_quant_names():
         return gguf_plan(None, None, ctx=DEFAULT_CONTEXT, mtp=drafter != "dflash2", kv="int8", build=build)[0] + extra
     return None
 

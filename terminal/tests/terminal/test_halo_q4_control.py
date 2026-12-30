@@ -334,8 +334,9 @@ class ExactDefaultEnvTests(unittest.TestCase):
         """X5: GGUF builds on HIP Strix Halo and RDNA2/3 receive exact writing defaults (now safely decoupled from R4)."""
         gguf = {"exe": "component:strata-q4-lite", "arch": F.ARCH, "model_name": "qwen4-35b-a3b-ud-q4_k_xl", "backend": "hip",
                 "args": ["--model", "/m/trunk40-UD-Q4_K_XL.gguf", "--ple-gguf", "/m/shard2.gguf"]}
+        # F4: Strix Halo GGUF runs in the engine's fast default mode (never forced into HALO_Q4_EXACT).
         env_halo = self._child_env(dict(gguf), ["gfx1151"])
-        self.assertEqual((env_halo.get("STRATA_HALO_Q4"), env_halo.get("STRATA_HALO_Q4_EXACT")), ("1", "1"))
+        self.assertEqual((env_halo.get("STRATA_HALO_Q4"), env_halo.get("STRATA_HALO_Q4_EXACT")), (None, None))
         with mock.patch.object(F, "_is_rx7900_xtx_card", return_value=False):
             env_xt = self._child_env(dict(gguf), ["gfx1100"])
             self.assertEqual((env_xt.get("STRATA_RDNA23"), env_xt.get("STRATA_RDNA23_EXACT")), ("1", "1"))

@@ -125,11 +125,16 @@ bool indexer_scores_bf16_tc_v2(const float* iq, const float* wgt, const float* p
                                float* score, int pool_stride, int n_tok, int kpool,
                                const std::int32_t* cnt, int max_pool, void* stream);
 
+/// 7. W2-5: Ampere (sm_80/sm_86) XOR-Swizzled `cp.async.cg` 2-Stage + `ldmatrix.x4.trans` Split-KV MLA
+///    for F16 and Q8_0 KV (16-row panel dequant, exact sinks, W8A8=OFF preserved!).
+bool mla_ampere_sm86_xor_attend(const MlaV2Args& args, void* stream);
+
 /// Zero-env dispatch telemetry counters for Wave-B / QA sign-off.
 struct MlaIndexerV2Stats {
     std::uint64_t whole_row_mla_calls = 0;
     std::uint64_t fp8_mla_v2_calls = 0;
     std::uint64_t q8_planar_mla_calls = 0;
+    std::uint64_t sm86_xor_mla_calls = 0;
     std::uint64_t radix_topk_calls = 0;
     std::uint64_t fused_pool_multi_calls = 0;
     std::uint64_t tc_score_bf16_calls = 0;

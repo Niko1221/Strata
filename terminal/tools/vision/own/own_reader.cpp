@@ -124,6 +124,36 @@ int own_reader_run(const OwnReaderOptions& o) {
     while (std::getline(std::cin, line)) {
         while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
         if (line == "QUIT") break;
+        if (line == "UNLOAD") {
+#ifdef STRATA_VIT_GPU
+            if (gpu && gpu->device_loaded()) gpu->unload_device();
+#endif
+            std::printf("OK unloaded\n");
+            std::fflush(stdout);
+            continue;
+        }
+        if (line == "RELOAD") {
+#ifdef STRATA_VIT_GPU
+            if (gpu && !gpu->device_loaded()) {
+                const auto rt0 = clock::now();
+                const int tokens = std::min(o.max_tokens > 0 ? o.max_tokens : geo.max_tokens, 1024);
+                err.clear();
+                if (!gpu->reload_device(gg, geo, std::max(16, tokens * 4), err)) {
+                    std::printf("ERR reload failed (%s)\n", err.c_str());
+                    std::fflush(stdout);
+                    continue;
+                }
+                std::fprintf(stderr, "strata-vision: reloaded GPU weights (%.0f MiB) in %.0f ms\n",
+                             (double) gpu->device_bytes() / 1048576.0,
+                             std::chrono::duration<double, std::milli>(clock::now() - rt0).count());
+            }
+            std::printf("OK reloaded %.0f\n", gpu ? (double) gpu->device_bytes() / 1048576.0 : 0.0);
+#else
+            std::printf("OK reloaded 0\n");
+#endif
+            std::fflush(stdout);
+            continue;
+        }
         std::string img, out;
         if (!parse_enc(line, img, out)) { std::printf("ERR expected: ENC <image> <output>\n"); std::fflush(stdout); continue; }
         const auto t0 = clock::now();
@@ -139,6 +169,20 @@ int own_reader_run(const OwnReaderOptions& o) {
             std::fflush(stdout);
             continue;
         }
+#ifdef STRATA_VIT_GPU
+        if (gpu && !gpu->device_loaded()) {
+            const auto rt0 = clock::now();
+            err.clear();
+            if (!gpu->reload_device(gg, geo, std::max(16, n_expect * 4), err)) {
+                std::printf("ERR the vision encoder failed to reload (%s)\n", err.c_str());
+                std::fflush(stdout);
+                continue;
+            }
+            std::fprintf(stderr, "strata-vision: reloaded GPU weights (%.0f MiB) in %.0f ms\n",
+                         (double) gpu->device_bytes() / 1048576.0,
+                         std::chrono::duration<double, std::milli>(clock::now() - rt0).count());
+        }
+#endif
         std::vector<float> rows;
         int nx = 0, ny = 0;
         if (std::getenv("STRATA_VIT_PROF"))

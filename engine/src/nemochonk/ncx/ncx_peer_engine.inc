@@ -37,6 +37,18 @@ void Engine::setup_experts_peer() {
         one_card("the peer card cannot be used");
         return;
     }
+    {
+        // Issue #10396: identify both primary and peer GPUs unambiguously by PCI bus ID and UUID.
+        ncx::ArchInfo ai_peer;
+        if (ncx::detect_arch(peer_dev, ai_peer)) {
+            std::fprintf(stderr, "[ncx] peer devices: dev0 %s [pci=%s%s%s] <-> dev%d %s [pci=%s%s%s, VRAM %.1f GiB]\n",
+                         arch.name.c_str(), arch.pci_bus_id.empty() ? "?" : arch.pci_bus_id.c_str(),
+                         arch.uuid.empty() ? "" : " uuid=", arch.uuid.empty() ? "" : arch.uuid.c_str(),
+                         peer_dev, ai_peer.name.c_str(), ai_peer.pci_bus_id.empty() ? "?" : ai_peer.pci_bus_id.c_str(),
+                         ai_peer.uuid.empty() ? "" : " uuid=", ai_peer.uuid.empty() ? "" : ai_peer.uuid.c_str(),
+                         ai_peer.vram_bytes / 1073741824.0);
+        }
+    }
     CK(cudaSetDevice(0));
     size_t fb = 0, tb = 0;
     cudaMemGetInfo(&fb, &tb);
