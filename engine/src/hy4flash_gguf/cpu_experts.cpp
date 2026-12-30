@@ -1,13 +1,30 @@
 #include "strata/hy4flash_gguf/cpu_experts.hpp"
 #include "strata/hy4flash_gguf/cpu/pool.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <mutex>
 #include <stdexcept>
+#include <thread>
 
 namespace strata::hy4_flash {
 
+namespace {
+bool cpu_check_finite_enabled() noexcept {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_HY4_FLASH_CPU_CHECK_FINITE");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    return on;
+}
+int default_physical_workers() {
+    const unsigned hw = std::thread::hardware_concurrency();
+    if (hw <= 2) return 1;
+    return (int) std::max(1u, hw / 2u);
+}
+}  // namespace
 
 struct CpuExperts::Impl {
     cpu::ExpertPool pool;
@@ -18,7 +35,7 @@ struct CpuExperts::Impl {
     alignas(64) uint8_t window_activations[kWindowTokens][cpu::kNativeActBytes]{};
     std::array<cpu::NativeFmt, kWindowEntries> window_formats{};
     std::array<cpu::ExpertJobMulti, kWindowEntries> window_jobs{};
-    explicit Impl(int workers) : pool(workers > 0 ? workers : 8, true, true) {
+    explicit Impl(int workers) : pool(workers > 0 ? workers : default_physical_workers(), true, true) {
         // The adaptive split uses the first CPU job to estimate execution cost.
         pool.prepare_split_multi_native();
     }
@@ -31,15 +48,17 @@ CpuExperts::CpuExperts(int workers) {
 }
 CpuExperts::~CpuExperts() = default;
 
-static bool make_base_format(int gu_type, int down_type, int64_t dim, int64_t ff, float clamp,
+static bool make_base_format(int gate_type, int up_type, int down_type, int64_t dim, int64_t ff, float clamp,
                              cpu::NativeFmt& out, std::string& err) {
-    // Native Q4_K/Q6_K trunk rows, plus the Q8_0 rows the MTP draft block is stored in. Every plane type, width and
-    // buffer limit is checked by native_fmt, with a message; nothing is silently switched to another format.
+    // Native trunk/draft rows. Every plane type, width and buffer limit is checked by native_fmt,
+    // with a message; nothing is silently switched to another format.
     if (!std::isfinite(clamp) || clamp < 0.f) {
         err = "hy4-flash CPU experts: invalid SwiGLU clamp"; return false;
     }
     cpu::NativeFmt f{};
-    if (!cpu::native_fmt(gu_type, down_type, dim, ff, f, err)) { err = "hy4-flash CPU experts: " + err; return false; }
+    if (!cpu::native_fmt(gate_type, up_type, down_type, dim, ff, f, err)) {
+        err = "hy4-flash CPU experts: " + err; return false;
+    }
     f.swiglu_clamp = clamp;
     out = f;
     return true;
@@ -49,12 +68,17 @@ static bool make_base_format(int gu_type, int down_type, int64_t dim, int64_t ff
 // activation block), so there is no second mode any more.
 bool CpuExperts::make_format(int gu_type, int down_type, int64_t dim, int64_t ff, float clamp,
                              cpu::NativeFmt& out, std::string& err, bool /*gpu_compatible*/) {
-    return make_base_format(gu_type, down_type, dim, ff, clamp, out, err);
+    return make_base_format(gu_type, gu_type, down_type, dim, ff, clamp, out, err);
+}
+
+bool CpuExperts::make_format(int gate_type, int up_type, int down_type, int64_t dim, int64_t ff, float clamp,
+                             cpu::NativeFmt& out, std::string& err, bool /*gpu_compatible*/) {
+    return make_base_format(gate_type, up_type, down_type, dim, ff, clamp, out, err);
 }
 
 static bool validate_layer(const cpu::NativeFmt& layer, cpu::NativeFmt& f, std::string& err) {
-    if (!make_base_format(layer.gu_type, layer.d_type, layer.n_embd, layer.n_ff,
-                     layer.swiglu_clamp, f, err)) return false;
+    if (!make_base_format(layer.gu_type, layer.effective_up_type(), layer.d_type, layer.n_embd, layer.n_ff,
+                          layer.swiglu_clamp, f, err)) return false;
     // The adapter accepts the unrotated native hy4-flash layout, not a hidden Hadamard/scaled variant.
     if (layer.had_gu || layer.had_d) {
         err = "hy4-flash CPU experts: rotated/scaled layouts are unsupported"; return false;
@@ -81,8 +105,10 @@ bool CpuExperts::compute(const cpu::NativeFmt& layer,
         }
         seen |= 1u << ranks[j];
     }
-    for (int64_t i = 0; i < f.n_embd; ++i)
-        if (!std::isfinite(input[i])) { err = "hy4-flash CPU experts: non-finite input"; return false; }
+    if (cpu_check_finite_enabled()) {
+        for (int64_t i = 0; i < f.n_embd; ++i)
+            if (!std::isfinite(input[i])) { err = "hy4-flash CPU experts: non-finite input"; return false; }
+    }
     try {
         std::lock_guard<std::mutex> lock(impl_->mutex);
         cpu::native_quant_act(f, input, impl_->activation.data());
@@ -98,11 +124,13 @@ bool CpuExperts::compute(const cpu::NativeFmt& layer,
         }
         impl_->pool.run_split_multi_native(f, impl_->jobs.data(), count,
                                            cpu::NativeArithmetic::WindowInvariant);
-        for (int j = 0; j < count; ++j)
-            for (int64_t i = 0; i < f.n_embd; ++i)
-                if (!std::isfinite(parts[(size_t) ranks[j] * (size_t) f.n_embd + i])) {
-                    err = "hy4-flash CPU experts: non-finite result"; return false;
-                }
+        if (cpu_check_finite_enabled()) {
+            for (int j = 0; j < count; ++j)
+                for (int64_t i = 0; i < f.n_embd; ++i)
+                    if (!std::isfinite(parts[(size_t) ranks[j] * (size_t) f.n_embd + i])) {
+                        err = "hy4-flash CPU experts: non-finite result"; return false;
+                    }
+        }
         return true;
     } catch (const std::exception& e) {
         err = std::string("hy4-flash CPU experts: ") + e.what(); return false;
@@ -148,10 +176,12 @@ bool CpuExperts::compute_window(const cpu::NativeFmt& layer, const WindowJob* jo
             const int t = entry / kWindowTopK;
             if (!quantized[t]) {
                 const float* x = input + size_t(t) * f.n_embd;
-                for (int d = 0; d < f.n_embd; ++d) {
-                    if (!std::isfinite(x[d])) {
-                        err = "non-finite CPU window input";
-                        return false;
+                if (cpu_check_finite_enabled()) {
+                    for (int d = 0; d < f.n_embd; ++d) {
+                        if (!std::isfinite(x[d])) {
+                            err = "non-finite CPU window input";
+                            return false;
+                        }
                     }
                 }
                 cpu::native_quant_act(f, x, impl_->window_activations[t]);
@@ -163,13 +193,15 @@ bool CpuExperts::compute_window(const cpu::NativeFmt& layer, const WindowJob* jo
     }
     impl_->pool.run_split_multi_native(f, impl_->window_jobs.data(), count,
                                        cpu::NativeArithmetic::WindowInvariant);
-    for (int j = 0; j < count; ++j) {
-        const auto& job = impl_->window_jobs[j];
-        for (int i = 0; i < job.nt; ++i) {
-            for (int d = 0; d < f.n_embd; ++d) {
-                if (!std::isfinite(job.out[i][d])) {
-                    err = "non-finite CPU window output";
-                    return false;
+    if (cpu_check_finite_enabled()) {
+        for (int j = 0; j < count; ++j) {
+            const auto& job = impl_->window_jobs[j];
+            for (int i = 0; i < job.nt; ++i) {
+                for (int d = 0; d < f.n_embd; ++d) {
+                    if (!std::isfinite(job.out[i][d])) {
+                        err = "non-finite CPU window output";
+                        return false;
+                    }
                 }
             }
         }

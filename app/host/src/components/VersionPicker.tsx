@@ -1,171 +1,412 @@
-import { useEffect, useRef, useState } from 'react';
+import { profileMemory, profileTable, profileLabel, profileTransferGb, starterPle } from '../lib/starter';
+import { Fragment, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { tr } from '../lib/i18n';
-import { Icon } from './ui';
-import { FloatingMenu } from './FloatingMenu';
+import { distinctName, duplicateCustomIds, matchesModel, modelTerms, versionKey, versionSource } from '../lib/model-search';
+import { nemochonkVersionBadge, nemochonkVersionHint } from '../lib/nemochonk-catalog';
+import { curatedTopPicks, formatGb, groupedVersions, matchRanges, quantAttribution, quantCode, quantGoalLabel, quantShortlist, versionName } from '../lib/quant-picker';
+import { quantFit, type QuantGoal } from '../lib/quant-recommendations';
+import type { NativeState } from '../lib/native';
+import { hy4VersionBadge, hy4VersionHint, versionNote, type CatalogVersion } from '../lib/native-catalog';
+import { discoverFitStatus, discoverMemoryGb, versionMemoryGb, type CacheChoice, type FitHardware } from '../lib/native-fit';
 import { cx } from '../lib/format';
-import { versionNote, isInklingPrimary, orderInklingSizes, orderHy4Sizes, orderQwen36Sizes, type CatalogVersion } from '../lib/native-catalog';
-import { nemochonkVersionLabel, nemochonkVersionBadge, nemochonkVersionHint, isNemochonkGsqrcoModel } from '../lib/nemochonk-catalog';
-import { nvfp4Version } from '../lib/native-names';
-import { fitOn, recommendedVersions, versionFit, versionGroups, type CacheChoice, type FitHardware, type PcPick } from '../lib/native-fit';
+import { Icon, IconBtn } from './ui';
+import { FloatingMenu } from './FloatingMenu';
+import '../styles/model-version-picker.css';
 
-/** The name a version goes by in the list: the quantization, with the maker only where the quantization alone would be ambiguous. */
-export function versionName(v: CatalogVersion): string {
-  if (v.custom && v.displayName) return v.displayName;      // the person's own build: the name they chose
-  switch (v.sourceFamily) {
-    case 'swift': return `Swift ${v.model}`;
-    case 'unsloth': return `Unsloth ${v.model}`;
-    case 'nvfp4': return tr(nvfp4Version(v.model)?.name ?? v.model);
-    case 'coder': return `Coder ${v.model}`;
-    case 'ornith': return `Ornith ${v.model}`;
-    case 'inkling-2-mini': return /^GSQ-RCO-/i.test(v.model) ? `GSQ-RCO ${v.model.replace(/^GSQ-RCO-/i, '')}` : v.model;
-    case 'nemochonk': return nemochonkVersionLabel(v.model);
-    default: return v.model;
+export { versionName, versionMemoryGb, quantGoalLabel };
+
+const amount = (n: number) => formatGb(n).replace(' GB', '\u00a0GB');
+export function qwenMemoryText(v: CatalogVersion, ple?: string, hardware?: FitHardware | null) {
+  const budget = profileMemory(v, ple);
+  if (!budget || v.qwen4?.mode === 'drive' || v.qwen4?.mode === 'short') return null;
+  if (v.qwen4?.mode === 'unified') return [tr('Estimated shared memory · {0}', [amount(budget.ram)])];
+  const card = v.qwen4?.mode === 'hybrid' ? Math.min(hardware?.vram_gb ?? budget.gpu, budget.gpu) : budget.gpu;
+  return [tr('{0} GB VRAM', [formatGb(card).replace(' GB', '')]), tr('{0} RAM', [amount(budget.ram)])];
+}
+
+function resolvedFitTier(v: CatalogVersion, hardware?: FitHardware | null, fit?: string | null): 'fits' | 'likely' | 'slower' | 'unknown' {
+  const memGb = discoverMemoryGb(v);
+  const tier = discoverFitStatus(memGb, hardware);
+  if (tier !== 'unknown') return tier;
+  if (fit === 'fits') return 'fits';
+  if (fit === 'ssd') return 'slower';
+  return 'unknown';
+}
+
+function fitTierWord(tier: 'fits' | 'likely' | 'slower' | 'unknown'): string {
+  if (tier === 'fits') return tr('Fits');
+  if (tier === 'likely') return tr('Likely to fit');
+  if (tier === 'slower') return tr('May run slower');
+  return tr('Fit unknown');
+}
+
+export function versionSummaryText(v: CatalogVersion, ple?: string, hardware?: FitHardware | null, fit?: string | null): string {
+  const memGb = discoverMemoryGb(v);
+  const tier = resolvedFitTier(v, hardware, fit);
+  if (memGb != null && memGb > 0) {
+    return tier !== 'unknown'
+      ? [amount(memGb), fitTierWord(tier)].join(' · ')
+      : [tr('Estimated memory'), amount(memGb)].join(' · ');
   }
+  if (v.qwen4) {
+    const qText = qwenMemoryText(v, ple, hardware)?.join(' · ');
+    if (qText) return qText;
+  }
+  return fitTierWord(tier);
 }
 
-/** Who made a version (Details only): the family name of the quantization, a proper name in every language. */
-const MAKERS: Record<string, string> = { qwen: 'GSQ-RCO', coder: 'GSQ-RCO', swift: 'Swift', unsloth: 'Unsloth', gyro: 'Gyro', nvfp4: 'NVFP4', qwen36: 'Unsloth', ornith: 'Ornith AI' };
-const makerOf = (v: CatalogVersion): string | undefined => v.custom ? 'Local files' : (v.sourceFamily === 'inkling-2-mini' ? (/^UD-/i.test(v.model) ? 'Unsloth GGUF' : /^GSQ-RCO-/i.test(v.model) ? 'GSQ-RCO GGUF' : 'Strata') : v.sourceFamily === 'nemochonk' ? (isNemochonkGsqrcoModel(v.model) || /^GSQ-RCO-/i.test(v.model) ? 'ISTA-DASLab GSQ-RCO' : /^CHiPS-/i.test(v.model) ? 'Kujirachan CHiPS' : 'Strata') : MAKERS[v.sourceFamily]);
-
-const gb = (n: number) => `${Number.isInteger(n) ? n : n.toFixed(1)} GB`;
-const whole = (n: number) => `${Math.round(n)} GB`;
-function plainVersionHint(v: CatalogVersion): string {
-  const note = versionNote(v.model);
-  if (note) return note;
-  if (v.custom) return 'Local files';
-  const m = v.model.toUpperCase();
-  if (v.sourceFamily === 'inkling-2-mini' && /^UD-/i.test(m)) return 'Unsloth GGUF · High accuracy';
-  if (v.sourceFamily === 'inkling-2-mini' && /^GSQ-RCO-/i.test(m)) return 'GSQ-RCO GGUF · Balanced speed & quality';
-  if (v.sourceFamily === 'nemochonk') return nemochonkVersionHint(v.model) ?? (/^ULTRA\b/.test(m) ? 'Highest quality Strata pack' : 'Smaller memory footprint');
-  if (/^SQ-128\b/.test(m)) return 'Closest to full model';
-  if (/^SQ-96\b/.test(m)) return 'Balanced quality & memory';
-  if (/^SQ-64\b/.test(m)) return 'Smaller memory footprint';
-  if (/^SQ-20\b/.test(m)) return 'Highest quality pack';
-  if (/^SQ-15\b/.test(m)) return 'Balanced quality & speed';
-  if (/^SQ-10\b/.test(m)) return 'Compact & fast pack';
-  if (/^(IQ1|IQ2|Q2_)/.test(m)) return 'Compact · fastest';
-  if (/^(IQ3|Q3_|GSQ-RCO-IQ3)/.test(m)) return 'Balanced speed & quality';
-  if (/^(IQ4|Q4_|UD-Q4)/.test(m)) return 'High accuracy';
-  if (/^(Q5|Q6|Q8)/.test(m)) return 'Maximum detail';
-  return '';
+function memory(v: CatalogVersion, ple?: string, hardware?: FitHardware | null, fit?: string | null) {
+  return versionSummaryText(v, ple, hardware, fit);
 }
 
-/**
- * Where the versions of the chosen base model are listed, each exactly once. At the top: the versions we recommend (the pick for this PC first; no "Recommended" tag since 11-02, the order says it) and the versions already downloaded (tagged "Downloaded"). Below, folded under "More
- * versions": all the others. A row is the name, small tags, a word only where one is needed ("may run slower" for a version that does
- * not fit in memory; a version that fits says nothing: see `versionFit`) and the size. The maker and the
- * memory it needs are behind "Show details" (open from the start in Expert mode). The other base models are not in this list: they
- * appear when picked at the top of the page.
- */
-export function VersionPicker({ versions, selectedId, hardware, onSelect, onOwnGguf, downloaded, showRecommended = true, moreLabel, pick, cache, details: detailsOpen = false }: {
-  /** The versions of the chosen base model. */
+function highlight(text: string, words: string[]) {
+  const ranges = matchRanges(text, words);
+  if (!ranges.length) return text;
+  let end = 0;
+  return <>{ranges.map(([a, b], i) => {
+    if (b <= end) return null;
+    const before = text.slice(end, a), start = Math.max(end, a);
+    end = b;
+    return <Fragment key={i}>{before}<mark>{text.slice(start, b)}</mark></Fragment>;
+  })}{text.slice(end)}</>;
+}
+
+type PickerProps = {
   versions: CatalogVersion[];
+  fullVersions?: readonly CatalogVersion[];
+  duplicateIds?: ReadonlySet<string>;
+  familyId?: string;
+  familyTitle?: string;
   selectedId: string;
-  hardware: FitHardware | null | undefined;
+  selectedPle?: string;
   onSelect: (id: string) => void;
-  onOwnGguf: () => void;
-  /** The versions already on this computer (ready to load): each gets a small "Downloaded" tag. */
-  downloaded?: ReadonlySet<string>;
-  /** False where the recommended ones are shown elsewhere (the first-run page): the menu then holds only the others. */
-  showRecommended?: boolean;
-  /** What the button says while the selected version is one of the recommended ones shown elsewhere. */
-  moreLabel?: string;
-  /** The engine's own pick for this PC (catalog.recommendation). */
-  pick?: PcPick | null;
-  /** The conversation context and cache format the person chose: the fit words follow them, as the This computer card does. */
+  onOwnGguf?: () => void;
+  native: NativeState | null | undefined;
+  hardware: FitHardware | null | undefined;
   cache?: CacheChoice | null;
-  /** Start with the technical detail shown (Expert mode). */
+  downloaded?: ReadonlySet<string>;
+  goals?: ReadonlyMap<string, QuantGoal>;
+  unavailable: (v: CatalogVersion) => string | null;
+  showRecommended?: boolean;
+  moreLabel?: string;
   details?: boolean;
-}) {
+};
+
+export function VersionPicker(props: PickerProps) {
+  const { versions, selectedId, familyTitle, downloaded, fullVersions = versions, duplicateIds, moreLabel, details = false } = props;
   const trigger = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
-  const [details, setDetails] = useState(detailsOpen);
-  useEffect(() => setDetails(detailsOpen), [detailsOpen]);
+  const initialQuery = useRef('');
+  const repeated = useMemo(() => duplicateIds ?? duplicateCustomIds(fullVersions), [duplicateIds, fullVersions]);
+  const [expanded, setExpanded] = useState(details);
+  useEffect(() => setExpanded(details), [details]);
   const selected = versions.find(v => v.id === selectedId);
-  // Where the recommended ones are shown outside the menu, the menu holds only the others.
-  const rows = recommendedVersions(versions, pick);
-  const apart = new Set(showRecommended ? [] : rows.map(x => x.v.id));
-  const recommendedIds = rows.map(x => x.v.id);
-  // Inkling-2-Mini: SQ-20 first, GSQ-RCO IQ3_S second, UD-Q4_K_XL third at the top; SQ-15, SQ-10 and any custom/legacy builds folded under More versions.
-  const inklingList = versions.length > 0 && versions.every(v => v.sourceFamily === 'inkling-2-mini')
-    ? orderInklingSizes(versions.filter(v => !apart.has(v.id)).map(v => ({ ...v, installed: v.installed || !!downloaded?.has(v.id) })))
-    : null;
-  const hy4List = versions.length > 0 && versions.every(v => v.sourceFamily === 'hy4-flash')
-    ? orderHy4Sizes(versions.filter(v => !apart.has(v.id)))
-    : null;
-  const lingList = versions.length > 0 && versions.every(v => v.sourceFamily === 'ling-3.2-air')        // Ling-3.2-Air: the one build, always at the top
-    ? versions.filter(v => !apart.has(v.id))
-    : null;
-  const qwen4List = versions.length > 0 && versions.every(v => v.sourceFamily === 'qwen4-35b-a3b' || v.sourceFamily === 'nemochonk')        // Qwen4-35B-A3B: its three builds, Compact, Balanced, Ultra; NemoChonk-Nano-95B-A7B: Ultra then Compact (the catalog's order); all at the top
-    ? versions.filter(v => !apart.has(v.id))
-    : null;
-  const qwen36List = versions.length > 0 && versions.every(v => v.sourceFamily === 'qwen36' || v.sourceFamily === 'ornith')
-    ? orderQwen36Sizes(versions.filter(v => !apart.has(v.id)))
-    : null;
-  const { top, more } = inklingList
-    ? (showRecommended
-        ? { top: inklingList.filter(v => !v.custom && isInklingPrimary(v.model)) as CatalogVersion[], more: inklingList.filter(v => v.custom || !isInklingPrimary(v.model)) as CatalogVersion[] }
-        : { top: inklingList as CatalogVersion[], more: [] as CatalogVersion[] })
-    : hy4List ?? lingList ?? qwen4List
-      ? { top: (hy4List ?? lingList ?? qwen4List) as CatalogVersion[], more: [] as CatalogVersion[] }
-      : qwen36List
-        ? { top: qwen36List as CatalogVersion[], more: [] as CatalogVersion[] }
-        : versionGroups(versions, apart, downloaded, recommendedIds);
-  const shown = selected && !apart.has(selected.id) ? selected : undefined;
-  // The folded part opens by itself when it holds the chosen version or when there is nothing above it.
-  const [moreOpen, setMoreOpen] = useState(false);
-  const foldedOpen = moreOpen || !top.length || more.some(v => v.id === selectedId);
+  const ple = selected && (props.selectedPle ?? props.native?.installed?.models.find(s => s.model === selected.id)?.q4Ple ?? starterPle(selected, props.native));
+  const table = selected && profileTable(selected, ple);
+  const label = selected ? distinctName(profileLabel(selected, ple) ?? versionName(selected), selected.id, repeated) : tr(moreLabel ?? 'Choose a version');
+  const title = [tr('Model version'), familyTitle, table && selected ? [versionName(selected),table].join(' · ') : label].filter(Boolean).join(' · ');
+  function show(query = '') {
+    initialQuery.current = query;
+    setOpen(true);
+  }
 
-  const need = (v: CatalogVersion, technical: boolean) => {
-    const size = typeof v.fit_gb === 'number' && Number.isFinite(v.fit_gb) ? v.fit_gb : fitOn(v, hardware, true, cache).memoryGb;       // the files without the lookup table: the figure the label uses
-    if (technical) return tr("{0} RAM + VRAM", [gb(size)]);
-    return tr("Needs {0} of memory", [whole(size)]);
-  };
-  const row = (v: CatalogVersion) => {
-    const on = v.id === selectedId, have = !!downloaded?.has(v.id) && !v.custom;       // a custom build has its own "Custom" tag instead of "Downloaded": its files are the person's own
-    const onDisk = !have && !v.custom && v.files_on_disk === true;
-    const state = versionFit(v, hardware, cache);
-    const technical = [makerOf(v), need(v, true)].filter(Boolean).join(' · ');
-    const note = versionNote(v.model);
-    const hint = plainVersionHint(v);
-    const sizeText = have || v.custom
-      ? gb(v.download_gb)
-      : onDisk
-        ? ((v.remaining_download_gb ?? 0) > 0 ? tr("{0} download", [gb(v.remaining_download_gb!)]) : tr("On disk"))
-        : tr("{0} download", [gb(v.download_gb)]);
-    const nemoBadge = v.sourceFamily === 'nemochonk' && !v.custom ? nemochonkVersionBadge(v.model) : null;
-    return <button key={v.id} role="menuitemradio" aria-checked={on} className={cx('version-row', on && 'is-on')} onClick={() => { onSelect(v.id); setOpen(false); }}>
-      <span className="version-row__check">{tr(on ? <Icon name="check" size={14}/> : null)}</span>
-      <span className="version-row__body">
-        <span className="version-row__title"><strong>{versionName(v)}</strong>{tr(have || onDisk || v.offered === false || v.custom || nemoBadge ? <span className="version-row__tags">{tr(nemoBadge ? <span className={cx('version-tag', (nemoBadge === 'Smartest GGUF' || nemoBadge === 'Smallest GGUF') && 'version-tag--have')}>{tr(nemoBadge)}</span> : null)}{tr(v.custom ? <span className="version-tag version-tag--custom">{tr("Custom")}</span> : null)}{tr(have ? <span className="version-tag version-tag--have">{tr("Downloaded")}</span> : null)}{tr(onDisk ? <span className="version-tag version-tag--have">{tr("On disk")}</span> : null)}{tr(v.offered === false ? (v.sourceFamily === 'nemochonk' ? <span className="version-tag" title={v.offered_note ? tr(v.offered_note) : undefined}>{tr("Not available here yet")}</span> : <span className="version-tag">{tr("No longer offered")}</span>) : null)}{tr(have && v.update_available ? <span className="version-tag">{tr("Update available")}</span> : null)}</span> : null)}</span>
-        {tr(!details && hint ? <span className="version-row__hint">{tr(hint)}</span> : null)}
-        {tr(state === 'ssd' ? <span className="version-row__fit" data-fit={state}>{tr('may run slower')}</span> : null)}
-        {tr(details ? <span className="version-row__tech">{technical}{tr(note ? <><br/>{note}</> : null)}</span> : null)}
-      </span>
-      <span className="version-row__size">{sizeText}</span>
-    </button>;
-  };
-  // The open menu opens on the chosen version, not at the top of a long list.
-  const menu = useRef<HTMLDivElement>(null);
-  useEffect(() => { if (open) menu.current?.querySelector('.is-on')?.scrollIntoView({ block: 'nearest' }); }, [open]);
   return <>
-    <button ref={trigger} type="button" className="version-trigger" aria-haspopup="menu" aria-expanded={open} aria-label={tr("Model version")} onClick={() => setOpen(v => !v)}>
-      <strong>{shown ? versionName(shown) : tr(moreLabel ?? "Choose a version")}</strong>{tr(shown?.sourceFamily === 'nemochonk' && !shown.custom && nemochonkVersionBadge(shown.model) ? <span className={cx('version-tag', (nemochonkVersionBadge(shown.model) === 'Smartest GGUF' || nemochonkVersionBadge(shown.model) === 'Smallest GGUF') && 'version-tag--have')}>{tr(nemochonkVersionBadge(shown.model)!)}</span> : null)}{tr(shown?.custom ? <span className="version-tag version-tag--custom">{tr("Custom")}</span> : shown && downloaded?.has(shown.id) ? <span className="version-tag version-tag--have">{tr("Downloaded")}</span> : shown?.files_on_disk ? <span className="version-tag version-tag--have">{tr("On disk")}</span> : null)}
-      <span className="version-trigger__need muted">{tr(shown ? need(shown, details) : '')}</span>
+    <button ref={trigger} type="button" className="version-trigger" title={label}
+      aria-haspopup="dialog" aria-expanded={open} aria-label={title} onClick={() => open ? setOpen(false) : show()}
+      onKeyDown={e => {
+        if (e.nativeEvent.isComposing || e.keyCode === 229 || e.altKey || e.ctrlKey || e.metaKey) return;
+        if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); show(); }
+        else if (versions.length > 1 && e.key.length === 1 && e.key.trim()) { e.preventDefault(); show(e.key); }
+      }}>
+      <strong dir="auto">{label}</strong>
+      {selected && <>
+        {selected.custom ? <span className="version-tag">{tr('Custom')}</span> :
+          downloaded?.has(selected.id) ? <span className="version-tag">{tr('Downloaded')}</span> :
+          selected.files_on_disk ? <span className="version-tag">{tr('On disk')}</span> : null}
+        <span className="version-trigger__need muted">{memory(selected, ple, props.hardware, selected.qwen4 && quantFit(selected, props.native, props.cache, props.hardware))}</span>
+      </>}
       <Icon name="chevron" size={14} className="version-trigger__chev"/>
     </button>
-    {tr(open ? <FloatingMenu anchor={trigger.current} title={tr("Model version")} width={520} onClose={() => setOpen(false)}>
-      <div className="version-menu" ref={menu}>
-        {tr(top.length ? <div className="version-section" role="group" aria-label={tr("Model version")}>{tr(top.map(row))}</div> : null)}
-        {tr(more.length ? <div className="version-section" role="group" aria-label={tr("More versions")}>
-          {tr(top.length ? <button role="menuitem" className="version-more" aria-expanded={foldedOpen} onClick={() => setMoreOpen(!foldedOpen)}><span>{tr("More versions")} <span className="muted">{more.length}</span></span><Icon name="chevron" size={14} className={cx('version-more__chev', foldedOpen && 'is-open')}/></button> : null)}
-          {tr(foldedOpen ? <div className="version-more__rows">{tr(more.map(row))}</div> : null)}
-        </div> : null)}
-        <div className="version-foot">
-          <button role="menuitem" className="version-foot__btn" onClick={() => { setOpen(false); onOwnGguf(); }}><Icon name="folder" size={14}/>{tr("Use local model files (.strata or .gguf)…")}</button>
-          <button role="menuitem" className="version-foot__btn" aria-pressed={details} onClick={() => setDetails(d => !d)}>{tr(details ? "Hide details" : "Show details")}</button>
-        </div>
-      </div>
-    </FloatingMenu> : null)}
+    {open && <FloatingMenu dialog anchor={trigger.current} width={552} title={tr('Model version')} onClose={() => setOpen(false)}>
+      <VersionChoices {...props} key={familyTitle} initialQuery={initialQuery.current} repeated={repeated}
+        expanded={expanded} toggle={() => setExpanded(d => !d)} close={() => setOpen(false)}/>
+    </FloatingMenu>}
   </>;
+}
+
+type ChoicesProps = PickerProps & {
+  initialQuery: string;
+  repeated: ReadonlySet<string>;
+  expanded: boolean;
+  toggle: () => void;
+  close: () => void;
+};
+
+const goalIcon = { system: 'computer', speed: 'bolt', quality: 'layers' } as const;
+const groupLabel = (name: string) => name === 'Local files' ? tr(name) : name;
+const versionButtons = '.version-row:enabled, .version-group, .version-all, .version-reset';
+
+/** Sleek circular rank medals (1, 2, 3) with clear visual hierarchy for curated top quant picks. */
+function RankIcon({ rank }: { rank: 1 | 2 | 3 }) {
+  return <span className="version-rank-badge" data-rank={rank} aria-hidden="true">
+    {rank}
+  </span>;
+}
+
+/** The menu mounts only while open. Recommendation membership comes from the
+ * complete family. Typing or entering a group only changes the visible set. */
+function VersionChoices({ versions, familyId, selectedId, selectedPle, native, hardware, cache, onSelect, downloaded,
+  repeated, goals, showRecommended = true, unavailable, initialQuery, expanded, toggle, close }: ChoicesProps) {
+  const [query, setQuery] = useState(initialQuery);
+  const [section, setSection] = useState<string | null>(null);
+  const search = useRef<HTMLInputElement>(null);
+  const list = useRef<HTMLDivElement>(null);
+  const menu = useRef<HTMLDivElement>(null);
+  const returnGroup = useRef<string | null>(null);
+  const browseScroll = useRef(0);
+  const searchScroll = useRef(0);
+  const id = useId();
+  const words = modelTerms(query);
+  const searching = words.length > 0;
+  const searchable = versions.length > 1 || !!query;
+  const saved = new Map(native?.installed?.models.map(m => [m.model, m]));
+  const jobs = native?.jobs.filter(j => j.state === 'running') ?? [];
+  const instances = native?.instances.filter(i => i.status !== 'error') ?? [];
+
+  const entries = versions.map(v => {
+    const reason = unavailable(v);
+    const ready = !!downloaded?.has(v.id);
+    const goal = reason ? undefined : goals?.get(v.id);
+    const attribution = quantAttribution(v);
+    const instance = instances.find(i => i.model === v.id);
+    const job = jobs.find(j => j.model === v.id || (j.family === v.sourceFamily && j.model === v.model && !v.custom));
+    const progress = job?.kind === 'install' ? tr('Downloading…') : job?.kind === 'load' || instance?.status === 'loading' ? tr('Loading…')
+      : instance?.status === 'unloading' ? tr('Unloading…') : instance?.status === 'ready' ? tr('Running') : '';
+    return { v, reason, ready, goal, attribution, progress };
+  });
+  type Entry = typeof entries[number];
+  const curated = showRecommended ? curatedTopPicks(entries, familyId) : [];
+  const rankById = new Map(curated.map(c => [c.row.v.id, c.rank]));
+  const curatedRows = curated.map(c => c.row);
+  const selectedReady = entries.find(row => row.v.id === selectedId && row.ready && !row.reason);
+  const shortlist = showRecommended
+    ? (curatedRows.length
+      ? [...curatedRows, ...(selectedReady && !curatedRows.includes(selectedReady) ? [selectedReady] : [])]
+      : quantShortlist(entries, selectedId))
+    : [];
+  const filtered = !searching ? entries : entries.filter(({ v, ready, goal, attribution, progress }) =>
+    matchesModel(versionKey(v, versionName(v), profileLabel(v, starterPle(v, native)) ?? '', attribution, quantGoalLabel(goal), goal === 'system' ? 'recommended' : goal ?? '', progress,
+      ready ? 'downloaded ready' : '', ready ? tr('Downloaded') : '', v.custom ? tr('Local files') : ''), words));
+  const groups = groupedVersions(filtered, words);
+  const group = section && groups.find(([name]) => name === section);
+  const browsing = !searching && section === null && (groups.length > 1 || (curatedRows.length > 0 && entries.length > curatedRows.length)) && entries.length > 3;
+  const visible = !searching && group ? [group] : groups;
+  const pinned = entries.filter(row => row.progress && row.v.id !== selectedId && (searching
+    ? !filtered.includes(row) : browsing ? !shortlist.includes(row) : group && !group[1].includes(row)));
+
+  useLayoutEffect(() => {
+    const input = search.current;
+    const target = input ?? menu.current?.querySelector<HTMLButtonElement>('button:enabled');
+    target?.focus({ preventScroll: true });
+    if (input) input.setSelectionRange(input.value.length, input.value.length);
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!list.current) return;
+    if (section !== null) {
+      const row = list.current.querySelector<HTMLButtonElement>('.version-row:enabled');
+      (row ?? menu.current?.querySelector<HTMLButtonElement>('.version-back'))?.focus({ preventScroll: true });
+      row?.scrollIntoView({ block: 'nearest', behavior: 'instant' });
+    } else if (returnGroup.current !== null) {
+      list.current.scrollTop = browseScroll.current;
+      const buttons = list.current.querySelectorAll<HTMLButtonElement>('.version-group, .version-all');
+      ([...buttons].find(b => b.dataset.group === returnGroup.current) ?? search.current)?.focus({ preventScroll: true });
+      returnGroup.current = null;
+    }
+  }, [section]);
+
+  useLayoutEffect(() => {
+    // Restore after React expands the results again, otherwise a short list
+    // clamps the previous scroll position to zero.
+    if (list.current) list.current.scrollTop = query ? 0 : searchScroll.current;
+  }, [query]);
+  function updateSearch(value: string) {
+    if (!query) searchScroll.current = list.current?.scrollTop ?? 0;
+    setQuery(value);
+  }
+  function clearSearch() {
+    updateSearch('');
+    search.current?.focus({ preventScroll: true });
+  }
+  function choose(v: CatalogVersion) {
+    if (unavailable(v)) return;
+    onSelect(v.id);
+    close();
+  }
+  function enterGroup(name: string) {
+    browseScroll.current = list.current?.scrollTop ?? 0;
+    setSection(name);
+    if (list.current) list.current.scrollTop = 0;
+  }
+  function back() {
+    returnGroup.current = section;
+    setSection(null);
+  }
+  function keys(e: KeyboardEvent<HTMLDivElement>) {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) { e.stopPropagation(); return; }
+    if (e.altKey || e.metaKey || e.ctrlKey) return;
+    const key = e.key;
+    const fromInput = e.target === search.current;
+    if (key === 'Escape') {
+      e.preventDefault(); e.stopPropagation();
+      if (query) clearSearch();
+      else if (section !== null) back();
+      else close();
+    } else if (key === 'Tab') {
+      const targets = [...e.currentTarget.querySelectorAll<HTMLElement>('input, button:enabled:not([tabindex="-1"])')];
+      const first = targets[0], last = targets.at(-1);
+      const next = e.shiftKey ? last : first;
+      if (next && (e.target === (e.shiftKey ? first : last) || !targets.includes(e.target as HTMLElement))) {
+        e.preventDefault(); next.focus();
+      }
+    } else if (fromInput && key === 'Enter') {
+      e.preventDefault(); e.stopPropagation();
+      const rows = list.current!.querySelectorAll<HTMLButtonElement>('.version-row:enabled');
+      if (searching && rows.length === 1) rows[0].click();
+      else list.current!.querySelector<HTMLButtonElement>(versionButtons)?.focus();
+    } else if (key === 'ArrowUp' || key === 'ArrowDown' || (!fromInput && (key === 'Home' || key === 'End'))) {
+      e.preventDefault(); e.stopPropagation();
+      const buttons = [...list.current!.querySelectorAll<HTMLButtonElement>(versionButtons)];
+      const current = buttons.indexOf(e.target as HTMLButtonElement);
+      const upward = key === 'ArrowUp';
+      const index = key === 'Home' ? 0 : key === 'End' ? buttons.length - 1
+        : current < 0 ? upward ? buttons.length - 1 : 0 : current + (upward ? -1 : 1);
+      (buttons[index] ?? search.current)?.focus();
+    } else if (!fromInput && search.current && key.length === 1 && key.trim()) {
+      e.preventDefault(); e.stopPropagation();
+      search.current.focus();
+      updateSearch(query + key);
+    }
+  }
+
+  function row(entry: Entry, priority = false, groupedReason?: string) {
+    const { v, ready, goal, attribution, progress, reason } = entry;
+    const selected = v.id === selectedId;
+    const rank = !searching && section === null ? rankById.get(v.id) : undefined;
+    const have = ready && !v.custom;
+    const local = saved.get(v.id);
+    const onDisk = v.files_on_disk && !ready;
+    const ple = selected && selectedPle ? selectedPle : local?.q4Ple ?? starterPle(v, native);
+    const size = profileTransferGb(v, ple);
+    const price = reason ? '' : progress || (local && !ready ? tr('Needs attention')
+      : v.custom ? tr('Local files') : have ? tr('Downloaded')
+      : onDisk && v.remaining_download_gb === 0 ? tr('On disk')
+      : !size || (onDisk && v.remaining_download_gb == null) ? tr('Check download')
+      : tr(onDisk ? 'Resume · {0}' : 'Download · {0}', [amount(size)]));
+    const fit = reason ? null : quantFit(v, native, cache, hardware);
+    const tier = reason ? null : resolvedFitTier(v, hardware, fit);
+    const memGb = discoverMemoryGb(v);
+    const fitSummary = !reason && tier
+      ? (memGb != null && memGb > 0
+        ? [amount(memGb), fitTierWord(tier)].join(' · ')
+        : fitTierWord(tier))
+      : null;
+    const goalLabel = quantGoalLabel(goal);
+    const name = distinctName(priority || rank ? versionName(v) : quantCode(v), v.id, repeated);
+    const hint = goal === 'system' ? (tier === 'fits' || fit === 'fits' ? tr('Likely to fit') : '') : goal === 'speed' ? tr('Lower precision') :
+      goal === 'quality' ? tr('Higher precision') : '';
+    const table = profileTable(v, ple);
+    const subtitle = rank ? [attribution, table] : priority && goal ? [name, table, hint] : [attribution, table, goalLabel];
+    const disk = local?.diskGb ?? (local?.diskBytes ? local.diskBytes / 1e9 : null);
+    const note = expanded && !v.custom ? (v.sourceFamily === 'nemochonk' ? nemochonkVersionHint(v.model)
+      : versionNote(v.model, v.sourceFamily) || (v.sourceFamily === 'hy4-flash' ? hy4VersionHint(v.model) : '')) : '';
+    const badge = v.custom ? null : v.sourceFamily === 'nemochonk' ? nemochonkVersionBadge(v.model)
+      : v.sourceFamily === 'hy4-flash' ? hy4VersionBadge(v.model) : null;
+    const tech = expanded && [...new Set([v.format, groupLabel(versionSource(v)), v.id].filter(Boolean))].join(' · ');
+    const cacheNote = expanded && cache ? [tr('Conversation context'), cache.context, cache.kv, cache.drafter].filter(Boolean).join(' · ') : '';
+    return <button key={v.id} type="button" className={cx('version-row', selected && 'is-on')}
+      data-id={v.id} data-goal={goal} data-rank={rank} aria-pressed={selected} disabled={!!reason} aria-disabled={!!reason}
+      aria-describedby={groupedReason} onClick={() => choose(v)}>
+      <span className="version-row__lead">{rank ? <RankIcon rank={rank}/> : priority ? <Icon name={goal ? goalIcon[goal] : ready ? 'disk' : 'layers'} size={17}/> : null}</span>
+      <span className="version-row__body">
+        <span className="version-row__title">
+          <strong dir="auto">{highlight(rank ? name : priority && goal ? goalLabel : name, words)}</strong>
+          {rank === 1 && <span className="version-tag version-tag--pick">{tr('Top pick')}</span>}
+        </span>
+        {subtitle.some(Boolean) && <span className="version-row__hint">{highlight(subtitle.filter(Boolean).join(' · '), words)}</span>}
+        {badge && <span className="version-tag">{tr(badge)}</span>}
+        {reason && !groupedReason && <span className="version-row__fit" data-fit="no">{tr(reason)}</span>}
+        {fitSummary && <span className="version-row__fit" data-fit={tier === 'slower' ? 'ssd' : tier ?? undefined}>{fitSummary}</span>}
+        {v.offered === false && !reason && (v.sourceFamily === 'nemochonk' ? <span className="version-tag" title={v.offered_note ? tr(v.offered_note) : undefined}>{tr("Not available here yet")}</span> : <span className="version-tag">{tr("No longer offered")}</span>)}
+        {have && v.update_available && <span className="version-tag">{tr("Update available")}</span>}
+        {expanded && <span className="version-row__tech">
+          {disk && disk > 0 ? <span>{tr('On disk') + ' · ' + amount(disk)}</span> : null}
+          {goal && <span>{goal === 'speed' ? tr('Catalog speed pick for GSQ-RCO. Speed varies by device.')
+            : goal === 'quality' ? tr('Higher precision within this group uses more memory.')
+            : tr('Recommended for this computer')}</span>}
+          {cacheNote && <span>{cacheNote}</span>}
+          {note && <span>{tr(note)}</span>}
+          {v.credit ? <span>{tr(v.credit)}</span> : null}
+          <bdi>{highlight(tech || '', words)}</bdi>
+        </span>}
+      </span>
+      {price && <span className="version-row__size" data-ready={ready || !!progress}>{price}</span>}
+      <span className="version-row__check">{selected && <Icon name="check" size={15}/>}</span>
+    </button>;
+  }
+
+  return <div className="version-menu" ref={menu} onKeyDown={keys}>
+    <div className="version-head">
+      {searchable ? <div className="version-search">
+        <Icon name="search" size={16}/>
+        <input ref={search} type="search" className="st-input st-input--bare" autoComplete="off" spellCheck={false}
+          aria-label={tr('Search versions')} placeholder={tr('Search versions')} value={query} aria-controls={id}
+          onChange={event => updateSearch(event.target.value)}/>
+        {searching && <span role="status">{filtered.length} / {entries.length}</span>}
+        {query && <IconBtn name="x" title={tr('Clear search')} onClick={clearSearch} size={15}/>}
+      </div> : <strong>{tr('Model version')}</strong>}
+      <button type="button" className="version-detail" aria-pressed={expanded} onClick={toggle}>
+        <Icon name="sliders" size={15}/>{tr('Details')}
+      </button>
+    </div>
+    {!searching && section !== null && <div className="version-path">
+      <button type="button" className="version-back" onClick={back}><Icon name="chevron" size={14}/>{tr('Back')}</button>
+      <strong>{section ? groupLabel(section) : tr('All versions')} · {group ? group[1].length : entries.length}</strong>
+    </div>}
+    <div className="version-list" ref={list} id={id}>
+      {pinned.map(entry => <div key={entry.v.id} className="version-progress">
+        <Icon name="activity" size={14}/>{versionName(entry.v)} · {entry.progress}
+      </div>)}
+      {!filtered.length ? <div role="status" className="version-empty">
+        <strong>{tr('No matching versions')}</strong>
+        <span>{tr('Try a group or a shorter quant name.')}</span>
+        <button type="button" className="version-reset" onClick={clearSearch}>{tr('Clear search')}</button>
+      </div> : browsing ? <>
+        {!!shortlist.length && <div className="version-shortlist">{shortlist.map(entry => row(entry, true))}</div>}
+        <div className="version-section__title">{tr('Browse by group')}
+          <button type="button" className="version-all" data-group="" onClick={() => enterGroup('')}>
+            {tr('All {0} versions', [entries.length])}<Icon name="chevron" size={13}/>
+          </button>
+        </div>
+        {groups.map(([name, rows]) => {
+          const count = rows.filter(r => r.ready).length;
+          return <button type="button" className="version-group" data-group={name} onClick={() => enterGroup(name)} key={name}>
+            <strong>{groupLabel(name)}</strong>
+            <span>{count ? tr('{0} of {1} downloaded', [count, rows.length]) : rows.length}</span>
+            <Icon name="chevron" size={14}/>
+          </button>;
+        })}
+      </> : visible.map(([name, rows], index) => {
+        const reason = rows[0].reason;
+        const shared = reason && rows.length > 1 && rows.every(r => r.reason === reason) ? id + '-reason-' + index : undefined;
+        return <div role="group" key={name} aria-label={groupLabel(name)} className="version-section">
+          {(!group || searching) && <div className="version-section__title">
+            <span>{highlight(groupLabel(name), words)}</span><span>{rows.length}</span>
+          </div>}
+          {shared && <div className="version-warning" id={shared}>{tr(reason)}</div>}
+          {rows.map(entry => row(entry, false, shared))}
+        </div>;
+      })}
+    </div>
+  </div>;
 }

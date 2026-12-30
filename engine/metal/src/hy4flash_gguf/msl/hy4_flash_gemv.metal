@@ -47,8 +47,10 @@ kernel void gemv(device const uchar* W [[buffer(0)]], device const float* xp [[b
     }
     threadgroup uint tab[fmt<F>::TAB];
     threadgroup float red[KS > 1 ? KS * RS * RG * NR * 8 : 1];
-    load_tab<F>(tab, tid, SG * 32);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (fmt<F>::TAB > 1) {
+        load_tab<F>(tab, tid, SG * 32);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
     const int ks = sg / RS, rs = sg % RS;
     const int li = lane % LPR;
     const int lrow0 = (rs * RG + lane / LPR) * NR;
@@ -116,4 +118,6 @@ kernel void gemv(device const uchar* W [[buffer(0)]], device const float* xp [[b
 // The formats the engine runs through the dense GEMV: Q8_0 (attention projections, token_embd), F32 and BF16 (hc_fn, the
 // output head); the K-quants and IQ2_XXS are here for the format tests (tests/hy4_quant_gpu_test.cpp), which run every format
 // through this kernel on the golden vectors.
-GV_SET(T_F32) GV_SET(T_BF16) GV_SET(T_Q8_0) GV_SET(T_Q4_K) GV_SET(T_Q6_K) GV_SET(T_Q3_K) GV_SET(T_IQ2_XXS)
+GV_SET(T_F32) GV_SET(T_F16) GV_SET(T_BF16) GV_SET(T_Q8_0)
+GV_SET(T_Q1_0) GV_SET(T_Q2_K) GV_SET(T_Q3_K) GV_SET(T_Q4_K) GV_SET(T_Q5_K) GV_SET(T_Q6_K)
+GV_SET(T_IQ2_XXS) GV_SET(T_IQ2_XS) GV_SET(T_IQ2_S) GV_SET(T_IQ3_XXS) GV_SET(T_IQ3_S) GV_SET(T_IQ4_NL) GV_SET(T_IQ4_XS)

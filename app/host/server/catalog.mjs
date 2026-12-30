@@ -43,11 +43,6 @@ export function downloadUrl(v) {
   return `https://huggingface.co/${v.source.repo}/resolve/main/${encodeURIComponent(v.source.file)}?download=true`;
 }
 
-/** Local path a variant's weights live at. */
-export function modelFile(v) {
-  return `${v.id}/${v.source.file}`;
-}
-
 /**
  * Memory footprint at a given context: weights + KV cache + runtime overhead.
  * KV grows linearly with context, which is why context length is the first
@@ -72,7 +67,7 @@ export function expertParams(cores = null) {
   const threads = cores ? Math.max(4, cores - 2) : 8;
   return [
     // Context & memory
-    { id: 'gpu.layers', group: 'Context & memory', label: 'GPU / layer split', effect: 'Which GPUs hold the model', type: 'select', options: ['Automatic', 'All layers', 'Half', 'Quarter', 'CPU only'], value: 'Automatic', recommended: 'Automatic' },
+    { id: 'gpu.layers', group: 'Context & memory', label: 'GPU / layer split', effect: 'Which GPUs hold the model', type: 'select', options: ['Automatic', 'All layers', 'Half', 'Quarter'], value: 'Automatic', recommended: 'Automatic' },
     { id: 'ctx.length', group: 'Context & memory', label: 'Context length', effect: 'Maximum prompt length', type: 'text', value: '128K', recommended: '128K' },
     { id: 'ctx.kvMode', group: 'Context & memory', label: 'KV mode', effect: 'Context memory format', type: 'select', options: ['INT8', 'FP16', 'Q8_0', 'Q4_0'], value: 'INT8', recommended: 'INT8' },
     { id: 'mem.mode', group: 'Context & memory', label: 'Expert cache / RAM mode', effect: 'RAM, VRAM, disk balance', type: 'select', options: ['Automatic', 'GPU first', 'Balanced', 'Memory saver'], value: 'Automatic', recommended: 'Automatic' },

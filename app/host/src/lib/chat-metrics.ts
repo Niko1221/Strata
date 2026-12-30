@@ -1,42 +1,77 @@
 import type { MonitorState, Session } from './types';
 
-export function chatMetrics(session:Session|null, monitor:MonitorState|null, configuredContext?:number, now:number=Date.now()) {
-  const messages=session?.messages??[];
-  const replies=messages.filter(m=>m.role==='assistant'&&!m.timeSkipId);
-  const latest=[...replies].reverse().find(m=>m.inputTokens!==undefined);
-  const remote=replies.at(-1)?.remoteModel===true;
-  const working=replies.some(m=>m.streaming);
-  // The Monitor's reading belongs to this chat when it names it, and also while this chat is the one working: a goal or an agent runs under its own
-  // session ids, so matching on the chat id alone left the numbers frozen during a goal.
-  const active=!remote&&!!session&&!!monitor&&(monitor.context?.sessionId===session.id||(working&&['reading','thinking','generating'].includes(monitor.phase)));
-  // One source: what the context held after the last reply (the engine's own count for that request); the monitor's live figure only while a reply streams.
-  const finished=latest?(latest.contextUsed??latest.inputTokens!+(latest.tokens??0)):null;
-  const liveUsed=active&&Number.isFinite(monitor!.context.usedTokens)&&monitor!.context.usedTokens>0?monitor!.context.usedTokens:null;
-  const live=replies.some(m=>m.streaming)||(active&&['reading','thinking','generating'].includes(monitor!.phase));
-  // While a turn runs, its own figure comes first: the host reports what the context holds after each model request of the turn. The engine's live
-  // figure belongs to the request in flight (a small one between two tools read as 1%), and `finished` to an earlier reply.
-  const turnUsed=replies.find(m=>m.streaming&&Number.isFinite(m.contextUsed)&&m.contextUsed!>0)?.contextUsed??null;
-  const used=live?(turnUsed??liveUsed??finished):(finished??liveUsed);
-  const max=remote?(replies.at(-1)?.contextMax||null):configuredContext??(active?monitor!.context.maxTokens:latest?.contextMax??null);
-  const streaming=replies.find(m=>m.streaming);
-  // Answer speed: everything the model generated over its decode time. While a reply streams it is that reply's; after it, the LAST reply's own
-  // (never an older reply's number under the words "last reply").
-  const lastReply=streaming??replies.at(-1);
-  const speed=lastReply?.tps??null,promptSpeed=lastReply?.promptTps??null;
-  const ttfts=replies.flatMap(m=>m.ttftMs===undefined?[]:[m.ttftMs]);
-  const hasUsage=session?.statsAvailable===true;
-  const llmTotal=replies.reduce((n,m)=>n+(m.durationMs??(m.streaming?Math.max(0,now-(Date.parse(m.at)||now)):0)),0),thinkTotal=replies.reduce((n,m)=>n+(m.reasoningMs??(m.streaming&&m.reasoningStartedAt?Math.max(0,now-m.reasoningStartedAt):0)),0);
-  return {streaming:!!streaming,writeMs:Math.max(0,llmTotal-thinkTotal),estimated:streaming?.usageSource==='estimated',hasReplies:replies.length>0,example:!!session?.showcase||replies.some(m=>m.usageSource==='demo'),
-    speed:active&&['generating','thinking'].includes(monitor?.phase??'')&&monitor!.outputTps>0?monitor!.outputTps:speed,promptSpeed,
-    total:session?.statsAvailable===false?null:hasUsage?session.tokensIn+session.tokensOut+(streaming?.tokens??0)+(streaming?.inputTokens??0):replies.every(m=>m.inputTokens!==undefined&&m.tokens!==undefined)?replies.reduce((n,m)=>n+m.inputTokens!+m.tokens!,0):null,
-    input:hasUsage?session.tokensIn:null,output:hasUsage?session.tokensOut:null,
-    llmMs:replies.reduce((n,m)=>n+(m.durationMs??(m.streaming?Math.max(0,now-(Date.parse(m.at)||now)):0)),0),
-    thinkMs:replies.reduce((n,m)=>n+(m.reasoningMs??(m.streaming&&m.reasoningStartedAt?Math.max(0,now-m.reasoningStartedAt):0)),0),
-    toolMs:replies.reduce((n,m)=>n+(m.tools??[]).reduce((v,t)=>v+(t.durationMs??0),0),0),
-    ttft:ttfts.length?ttfts.reduce((n,v)=>n+v,0)/ttfts.length:null,
-    used,max,pct:used!==null&&max?Math.min(100,100*used/max):null,
-    turns:messages.filter(m=>m.role==='user').length,
-    steps:messages.reduce((n,m)=>n+(m.tools?.length??0),0)};
+export function lastChatReply(session: Session | null) {
+  const messages = session?.messages ?? [];
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (m.role === 'assistant' && !m.timeSkipId && !m.local) return m;
+  }
+}
+
+/** The monitor also receives background requests. Do not mix their counters with the visible reply. */
+export function matchesTurn(session: Session | null, monitor: MonitorState | null, now = Date.now()) {
+  const reply = lastChatReply(session);
+  const context = monitor?.context;
+  if (!session || !reply || reply.streaming === false || reply.remoteModel || !context) return false;
+  if (monitor.sampledAt && now - monitor.sampledAt >= 10_000) return false;
+  // An agent session may differ from its chat. If either side names a request, only an exact match is safe.
+  if (context.requestId || reply.requestId) return !!reply.streaming && !!reply.requestId && context.requestId === reply.requestId;
+  // Older engines only identify the session.
+  return !!session.id && context.sessionId === session.id;
+}
+
+export function chatMetrics(session: Session | null, monitor: MonitorState | null, configuredContext?: number, now = Date.now(), details = true) {
+  const messages = session?.messages ?? [];
+  const last = lastChatReply(session);
+  const streaming = !!last?.streaming;
+  const active = matchesTurn(session, monitor, now);
+  const live = active && (monitor?.queue?.running ?? 0) <= 1 && monitor?.telemetry?.throughput !== 'unavailable'
+    && ['generating','reading','thinking'].includes(monitor!.phase);
+  const rate = (n?: number | null) => n && n > 0 && Number.isFinite(n) ? n : null;
+  const liveSpeed = live && monitor?.phase !== 'reading' ? rate(monitor?.outputTps) : null;
+  let latest = last;
+  if (streaming && last?.contextUsed === undefined && last?.inputTokens === undefined) {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i];
+      if (m.role !== 'assistant' || m.timeSkipId || m.local || m === last) continue;
+      if (!!m.remoteModel !== !!last?.remoteModel || (last?.model && m.model && last.model !== m.model)) break;
+      if (m.inputTokens !== undefined || m.contextUsed !== undefined) { latest = m; break; }
+    }
+  }
+  // Agent usage can sum several prompts. Only its last measured context describes what currently fits.
+  const finished = latest?.contextUsed ?? (latest?.inputTokens !== undefined && !latest.agentTurn ? latest.inputTokens + (latest.tokens ?? 0) : null);
+  const liveUsed = active ? rate(monitor?.context.usedTokens) : null;
+  const used = streaming || live ? ((streaming ? last?.contextUsed : undefined) ?? liveUsed ?? finished) : (finished ?? liveUsed);
+  // A saved reply still belongs to the window it ran with, even after another model loads.
+  const recordedMax = rate(last?.contextMax);
+  const max = last?.remoteModel || (!streaming && recordedMax) ? recordedMax
+    : rate(configuredContext) ?? (active ? rate(monitor?.context.maxTokens) : null) ?? recordedMax ?? rate(latest?.contextMax);
+  let llmMs = 0, thinkMs = 0, toolMs = 0, ttft = 0, samples = 0, turns = 0, steps = 0, tokens = 0;
+  let complete = true, example = !!session?.showcase;
+  // Closed header updates need only the last turn. Aggregate the transcript once when opened.
+  if (details) for (const m of messages) {
+    if (m.role === 'user') turns++;
+    steps += m.tools?.length ?? 0;
+    if (m.role !== 'assistant' || m.timeSkipId) continue;
+    if (m.usageSource === 'demo') example = true;
+    if (m.inputTokens === undefined || m.tokens === undefined) complete = false;
+    else tokens += m.inputTokens + m.tokens;
+    if (m.ttftMs !== undefined) { ttft += m.ttftMs; samples++; }
+    llmMs += m.durationMs ?? (m.streaming ? Math.max(0, now - (Date.parse(m.at) || now)) : 0);
+    thinkMs += (m.reasoningMs ?? 0) + (m.streaming && m.reasoningStartedAt != null ? Math.max(0, now - m.reasoningStartedAt) : 0);
+    for (const tool of m.tools ?? []) toolMs += tool.durationMs ?? 0;
+  }
+  const hasUsage = session?.statsAvailable === true;
+  return {
+    streaming, writeMs: Math.max(0,llmMs - thinkMs), estimated: last?.usageSource === 'estimated', hasReplies: !!last, example,
+    speed: liveSpeed ?? (streaming && last?.speedAt != null && now - last.speedAt >= 10000 ? null : rate(last?.tps)),
+    speedEstimated: liveSpeed === null && (last?.tpsEstimated ?? last?.usageSource === 'estimated'),
+    promptSpeed: rate(last?.promptTps) ?? (live ? rate(monitor?.promptTps) : null),
+    total: session?.statsAvailable === false ? null : hasUsage ? session.tokensIn + session.tokensOut + (streaming ? (last?.tokens ?? 0) + (last?.inputTokens ?? 0) : 0) : details && complete ? tokens : null,
+    input: hasUsage ? session.tokensIn : null, output: hasUsage ? session.tokensOut : null,
+    llmMs, thinkMs, toolMs, ttft: samples ? ttft / samples : null,
+    used, max, pct: used !== null && max ? Math.min(100, 100 * used / max) : null, turns, steps
+  };
 }
 export const compactTokens=(n:number|null)=>n===null?'—':new Intl.NumberFormat('en',{notation:'compact',maximumFractionDigits:1}).format(n);
 export function elapsed(ms:number){if(ms<1000)return `${Math.round(ms)} ms`;const sec=Math.round(ms/1000);return sec<60?`${sec}s`:`${Math.floor(sec/60)}m ${sec%60}s`;}
