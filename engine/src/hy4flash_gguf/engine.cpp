@@ -34,6 +34,9 @@
 #include "strata/hy4flash_gguf/selective_dense_pp.hpp"
 #endif
 #include "strata/hy4flash_gguf/sampler.hpp"
+#if defined(STRATA_HY4_FLASH_GPU_SAMPLER) && STRATA_HY4_FLASH_GPU_SAMPLER
+#include "strata/hy4flash_gguf/gpu_sampler.hpp"
+#endif
 #include "strata/core/conversation_memory.hpp"
 #include "strata/hy4flash_gguf/serve.hpp"
 #include "strata/hy4flash_gguf/session_3tier.hpp"
@@ -50,6 +53,7 @@
 #include "strata/hy4flash_gguf/own_decode.hpp"
 #include "own/bf16_gemv_r4.cuh"
 #include "own/dense_packed_hc_v2.cuh"
+#include "own/sm120_v3_backend.hpp"
 #include "own/device.hpp"
 #include "own/host_alloc.hpp"
 #include "own/mla_hmma_legacy.cuh"
@@ -543,6 +547,20 @@ int run_dfly_cli(const char* path, const Geometry& g, const char* pack, const st
     req.sampler = sc;
     req.draft_path = draft_model;
     req.emit_uses_logits = (dir != nullptr);
+#if defined(STRATA_HY4_FLASH_GPU_SAMPLER) && STRATA_HY4_FLASH_GPU_SAMPLER
+    // W2-6: For sampled T>0 DFly decode (without --logits-dir), run GpuSampler directly on device_logits
+    // (eliminating 3.86 MiB/round D2H logits copy + 6.5 ms/tok CPU std::sort(120832) while keeping exact
+    // host filter order and SplitMix64 RNG sequence!).
+    std::unique_ptr<GpuSampler> gpu_samp;
+    if (!sc.greedy() && dir == nullptr) {
+        gpu_samp = std::make_unique<GpuSampler>();
+        gpu_samp->configure(sc);
+        req.device_logits = true;
+        req.pick = [gs = gpu_samp.get(), vocab](const float* d_row, const std::vector<int32_t>& h) -> int64_t {
+            return static_cast<int64_t>(gs->pick(d_row, static_cast<int>(vocab), h));
+        };
+    }
+#endif
     req.emit = [&](int32_t, const float* row) {
         if (dir != nullptr) {
             char file[2048];
@@ -695,6 +713,31 @@ int run_dfly_cli(const char* path, const Geometry& g, const char* pack, const st
                 (unsigned long long) sp1d.mla_partial_launches,
                 (unsigned long long) sp0.gemm_launches, (unsigned long long) sp0.fp16_cublas_launches,
                 (unsigned long long) sp0.mmvq_launches, (unsigned long long) sp0.mla_partial_launches);
+            const auto idxs = indexer_stats();
+            const auto kv3s = kv_resident_3zone_stats();
+            const auto dv3s = dfly_turbo_v3_stats();
+            const auto smv3 = own::sm120_v3_stats();
+            std::fprintf(stderr,
+                "HY4_FLASH_WAVE23_DISPATCH idx_cert132=%llu kv3z_gather=%llu kv3z_dfly_slab=%llu "
+                "kv3z_vram_rows=%llu kv3z_pcie_rows=%llu kv_ssd_wr=%llu kv_ssd_rd=%llu "
+                "dfly_lm2bit=%llu hc_trans_v2=%llu sm86_xor_mla=%llu dfly_t_cal=%llu "
+                "w32_moe=%llu w32_tok=%llu sm120_v3_xl=%llu sm120_v3_tok=%llu pin_embd=%llu\n",
+                (unsigned long long) idxs.cert132_hits,
+                (unsigned long long) kv3s.gather_calls,
+                (unsigned long long) kv3s.dfly_slab_hits,
+                (unsigned long long) kv3s.l0_l1_vram_rows,
+                (unsigned long long) kv3s.pcie_gather_rows,
+                (unsigned long long) kv3s.ssd_pages_written,
+                (unsigned long long) kv3s.ssd_pages_fetched,
+                (unsigned long long) dv3s.lm2bit_rounds,
+                (unsigned long long) dph2.hc_transition_v2_calls,
+                (unsigned long long) miv2.sm86_xor_mla_calls,
+                (unsigned long long) dft.t_cal_updates,
+                (unsigned long long) c11s.wide_moe_calls,
+                (unsigned long long) c11s.total_wide_tokens,
+                (unsigned long long) smv3.xl_moe_calls,
+                (unsigned long long) smv3.xl_moe_tokens,
+                (unsigned long long) v3t.host_pinned_embd_active);
             const auto l8s = lm8k::layer_major_8k_stats();
             const auto sds = selective_dense_pp::stats();
             std::fprintf(stderr,
@@ -1041,6 +1084,23 @@ int run_impl(int argc, char** argv) {
     if (path == nullptr) {
         std::fprintf(stderr, "hy4_flash: no --model / --native; this path is only reached with one\n");
         return 2;
+    }
+    // #12158: Detect legacy `.strata` packs immediately with an actionable message instead of `not a GGUF file (bad magic)`.
+    {
+        std::ifstream probe(path, std::ios::binary);
+        char magic[8] = {};
+        const std::string pstr(path);
+        const bool ext_strata = pstr.size() >= 7 && pstr.compare(pstr.size() - 7, 7, ".strata") == 0;
+        const bool magic_strata = probe.read(magic, 8) && std::memcmp(magic, "STRATA\0\x01", 8) == 0;
+        if (magic_strata || ext_strata) {
+            std::fprintf(stderr,
+                         "hy4_flash: %s is a legacy Hy4-Flash .strata pack, not a GGUF file; "
+                         "this binary (`strata-hy4-gguf`) runs Hy4.1-Flash GGUF files. "
+                         "Run `.strata` SQ packs with the `.strata`-capable `strata-hy4` binary, "
+                         "or switch to a Hy4.1-Flash GGUF build.\n",
+                         path);
+            return 2;
+        }
     }
 
     // --hy4-device N / STRATA_HY4_FLASH_DEVICE: run on that CUDA device (the guard makes it current for the whole call and puts the old one back).
@@ -1460,8 +1520,20 @@ int run_impl(int argc, char** argv) {
             }
         }
     }
-    // Auto-engage --kv-resident on tight VRAM at 128K-1M context when even quantized full-VRAM KV
-    // would crowd out the dense trunk (pass `explicit_elastic`, not auto-elastic, so 12-16 GB 128K stays OOM-safe!).
+    bool kv_ssd_spill = false;
+    std::string kv_ssd_dir;
+    if (const char* sd = flag_value(argc, argv, "--kv-ssd-spill")) {
+        kv_ssd_spill = true;
+        kv_ssd_dir = sd;
+    } else if (has_flag(argc, argv, "--kv-ssd-spill")) {
+        kv_ssd_spill = true;
+    } else if (const char* se = std::getenv("STRATA_HY4_FLASH_KV_SSD_SPILL")) {
+        kv_ssd_spill = (std::atoi(se) != 0);
+    }
+    if (kv_ssd_spill && kv_resident_cells == 0) {
+        kv_resident_cells = std::min(reserve, 4096);
+    }
+    // Auto-engage --kv-resident (and E12 DSA cold-KV SSD spill on <=16-24 GB RAM PCs) on tight VRAM at 128K-1M ctx.
     if (kv_resident_cells == 0 && reserve >= 131072 &&
         flag_value(argc, argv, "--kv-resident") == nullptr &&
         std::getenv("STRATA_HY4_FLASH_KV_RESIDENT") == nullptr) {
@@ -1476,12 +1548,19 @@ int run_impl(int argc, char** argv) {
                 integrated, kv_resident_cells, explicit_elastic);
             if (rp.enabled && rp.resident_cells > 0) {
                 kv_resident_cells = rp.resident_cells;
+                if (rp.ssd_spill) kv_ssd_spill = true;
                 std::fprintf(stderr,
-                             "HY4_FLASH_KV_RESIDENT_AUTO engaged resident_cells=%d/%d (vram=%.1f MiB, pinned_host=%.1f MiB, reason=%s)\n",
+                             "HY4_FLASH_KV_RESIDENT_AUTO engaged resident_cells=%d/%d (vram=%.1f MiB, full_kv=%.1f MiB, ssd_spill=%d, reason=%s)\n",
                              rp.resident_cells, reserve,
-                             rp.vram_res_bytes / 1048576.0, rp.full_host_bytes / 1048576.0, rp.reason);
+                             rp.vram_res_bytes / 1048576.0, rp.full_host_bytes / 1048576.0,
+                             rp.ssd_spill ? 1 : 0, rp.reason);
             }
         }
+    } else if (kv_resident_cells > 0 && !kv_ssd_spill) {
+        const KvResidentDecision rp = kv_resident_plan(
+            0.0, 0.0, reserve, n_blocks - n_swa_blocks, g.kv_lora_rank, g.rope_dim, kv_fmt,
+            false, kv_resident_cells, explicit_elastic);
+        if (rp.ssd_spill) kv_ssd_spill = true;
     }
     // C7: C++ Default-ON Elastic VMM (16K->32K->64K->131K staircase, 0 base-pointer invalidation)
     // on VMM-capable discrete GPUs whenever --kv-resident is not active and reserve >= 8192!
@@ -1505,7 +1584,8 @@ int run_impl(int argc, char** argv) {
     }
     KvCache cache;
     if (!kv_cache_init_swa(cache, n_blocks, g.kv_lora_rank, g.rope_dim, reserve, kv_fmt,
-                           sliding_mask, g.sliding_window, err, elastic_kv, kv_resident_cells)) {
+                           sliding_mask, g.sliding_window, err, elastic_kv, kv_resident_cells,
+                           kv_ssd_spill, kv_ssd_dir)) {
         std::fprintf(stderr, "\nhy4_flash: %s\n", err.c_str());
         return 2;
     }
@@ -3356,6 +3436,31 @@ int run_impl(int argc, char** argv) {
                 (unsigned long long) sp1d.mla_partial_launches,
                 (unsigned long long) sp0.gemm_launches, (unsigned long long) sp0.fp16_cublas_launches,
                 (unsigned long long) sp0.mmvq_launches, (unsigned long long) sp0.mla_partial_launches);
+            const auto idxs = indexer_stats();
+            const auto kv3s = kv_resident_3zone_stats();
+            const auto dv3s = dfly_turbo_v3_stats();
+            const auto smv3 = own::sm120_v3_stats();
+            std::fprintf(stderr,
+                "HY4_FLASH_WAVE23_DISPATCH idx_cert132=%llu kv3z_gather=%llu kv3z_dfly_slab=%llu "
+                "kv3z_vram_rows=%llu kv3z_pcie_rows=%llu kv_ssd_wr=%llu kv_ssd_rd=%llu "
+                "dfly_lm2bit=%llu hc_trans_v2=%llu sm86_xor_mla=%llu dfly_t_cal=%llu "
+                "w32_moe=%llu w32_tok=%llu sm120_v3_xl=%llu sm120_v3_tok=%llu pin_embd=%llu\n",
+                (unsigned long long) idxs.cert132_hits,
+                (unsigned long long) kv3s.gather_calls,
+                (unsigned long long) kv3s.dfly_slab_hits,
+                (unsigned long long) kv3s.l0_l1_vram_rows,
+                (unsigned long long) kv3s.pcie_gather_rows,
+                (unsigned long long) kv3s.ssd_pages_written,
+                (unsigned long long) kv3s.ssd_pages_fetched,
+                (unsigned long long) dv3s.lm2bit_rounds,
+                (unsigned long long) dph2.hc_transition_v2_calls,
+                (unsigned long long) miv2.sm86_xor_mla_calls,
+                (unsigned long long) dft.t_cal_updates,
+                (unsigned long long) c11s.wide_moe_calls,
+                (unsigned long long) c11s.total_wide_tokens,
+                (unsigned long long) smv3.xl_moe_calls,
+                (unsigned long long) smv3.xl_moe_tokens,
+                (unsigned long long) v3t.host_pinned_embd_active);
             const auto l8s = lm8k::layer_major_8k_stats();
             const auto sds = selective_dense_pp::stats();
             std::fprintf(stderr,

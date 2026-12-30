@@ -218,4 +218,15 @@ void df2_select_tree16(const float* hp, const float* unary, const int32_t* tok,
                        int32_t* out_depth, uint32_t* out_anc, float* out_reach,
                        void* stream, bool q4_cb = false, const float* log_z_tail = nullptr);
 
+#if defined(STRATA_Q4_LITE) && defined(STRATA_RTX30_CUDA)
+/// Calibrated multi-CTA probability lattice + exact best-first Tree-16 selector (T <= 16, rows in [1, 14]).
+/// `prob_lattice` is device scratch of at least `(size_t) rows * 256` floats.
+void df2_select_tree16_calibrated(const float* hp, const float* unary, const int32_t* tok,
+                                  const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows, int max_nodes,
+                                  const int32_t* anchor_tok, float tau, float beta0, float beta_deep, float gamma,
+                                  float* prob_lattice, int32_t* out_tok, int32_t* out_parent,
+                                  int32_t* out_depth, uint32_t* out_anc, float* out_reach,
+                                  void* stream, bool q4_cb = false, const float* log_z_tail = nullptr);
+#endif  // STRATA_RTX30_CUDA
+
 }  // namespace strata::kernels

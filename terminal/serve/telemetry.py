@@ -682,40 +682,118 @@ def _dm_link_map():
     return _DM_LINK if _DM_LINK is not None else {}
 
 
+def _dm_link_native() -> dict:
+    """Native Win32 cfgmgr32.dll query for present Display adapters' PCIe link properties and upstream switch topology (#12270).
+    Returns {DEV_HEX_UPPER: (cur_speed, cur_width, max_speed, max_width, sw)} with zero PowerShell spawns."""
+    if os.name != "nt":
+        return {}
+
+    class _Guid(ctypes.Structure):
+        _fields_ = [("Data1", ctypes.c_ulong), ("Data2", ctypes.c_ushort), ("Data3", ctypes.c_ushort), ("Data4", ctypes.c_ubyte * 8)]
+
+    class _DevPropKey(ctypes.Structure):
+        _fields_ = [("fmtid", _Guid), ("pid", ctypes.c_ulong)]
+
+    def _key(d1, d2, d3, d4, pid):
+        k = _DevPropKey()
+        k.fmtid.Data1, k.fmtid.Data2, k.fmtid.Data3 = d1, d2, d3
+        for idx, b in enumerate(d4):
+            k.fmtid.Data4[idx] = b
+        k.pid = pid
+        return k
+
+    pci = (0x3AB22E31, 0x8264, 0x4B4E, (0x9A, 0xF5, 0xA8, 0xD2, 0xD8, 0xE3, 0x3E, 0x62))
+    k_parent = _key(0x4340A6C5, 0x93FA, 0x4706, (0x97, 0x2C, 0x7B, 0x64, 0x80, 0x08, 0xA5, 0xA7), 8)  # DEVPKEY_Device_Parent
+    k_type = _key(*pci, 1)    # DEVPKEY_PciDevice_DeviceType
+    k_cspd = _key(*pci, 9)    # DEVPKEY_PciDevice_CurrentLinkSpeed
+    k_cwid = _key(*pci, 10)   # DEVPKEY_PciDevice_CurrentLinkWidth
+    k_mspd = _key(*pci, 11)   # DEVPKEY_PciDevice_MaxLinkSpeed
+    k_mwid = _key(*pci, 12)   # DEVPKEY_PciDevice_MaxLinkWidth
+
+    cm = ctypes.WinDLL("cfgmgr32")
+    cm.CM_Get_Device_ID_List_SizeW.argtypes = [ctypes.POINTER(ctypes.c_ulong), ctypes.c_wchar_p, ctypes.c_ulong]
+    cm.CM_Get_Device_ID_List_SizeW.restype = ctypes.c_ulong
+    cm.CM_Get_Device_ID_ListW.argtypes = [ctypes.c_wchar_p, ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong]
+    cm.CM_Get_Device_ID_ListW.restype = ctypes.c_ulong
+    cm.CM_Locate_DevNodeW.argtypes = [ctypes.POINTER(ctypes.c_ulong), ctypes.c_wchar_p, ctypes.c_ulong]
+    cm.CM_Locate_DevNodeW.restype = ctypes.c_ulong
+    cm.CM_Get_DevNode_PropertyW.argtypes = [
+        ctypes.c_ulong, ctypes.POINTER(_DevPropKey), ctypes.POINTER(ctypes.c_ulong),
+        ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong), ctypes.c_ulong,
+    ]
+    cm.CM_Get_DevNode_PropertyW.restype = ctypes.c_ulong
+
+    cls_guid = "{4d36e968-e325-11ce-bfc1-08002be10318}"
+    flags = 0x200 | 0x100  # CM_GETIDLIST_FILTER_CLASS | CM_GETIDLIST_FILTER_PRESENT
+    raw = ""
+    for _ in range(2):
+        sz = ctypes.c_ulong(0)
+        if cm.CM_Get_Device_ID_List_SizeW(ctypes.byref(sz), cls_guid, flags) != 0 or sz.value == 0:
+            return {}
+        buf = ctypes.create_unicode_buffer(sz.value)
+        rc = cm.CM_Get_Device_ID_ListW(cls_guid, buf, sz.value, flags)
+        if rc == 0:
+            raw = ctypes.wstring_at(buf, sz.value)
+            break
+        if rc != 0x1A:
+            return {}
+
+    def _get_u32(dn, key):
+        pt, bsz, val = ctypes.c_ulong(0), ctypes.c_ulong(4), ctypes.c_uint32(0)
+        if cm.CM_Get_DevNode_PropertyW(dn, ctypes.byref(key), ctypes.byref(pt), ctypes.byref(val), ctypes.byref(bsz), 0) == 0 and pt.value == 7:
+            return int(val.value)
+        return None
+
+    def _get_str(dn, key):
+        pt, bsz = ctypes.c_ulong(0), ctypes.c_ulong(0)
+        cm.CM_Get_DevNode_PropertyW(dn, ctypes.byref(key), ctypes.byref(pt), None, ctypes.byref(bsz), 0)
+        if bsz.value <= 2:
+            return None
+        b = ctypes.create_string_buffer(bsz.value)
+        if cm.CM_Get_DevNode_PropertyW(dn, ctypes.byref(key), ctypes.byref(pt), b, ctypes.byref(bsz), 0) == 0:
+            return b.raw.decode("utf-16-le", errors="ignore").rstrip("\0")
+        return None
+
+    out = {}
+    for iid in (entry for entry in raw.split("\0") if entry):
+        match = re.search(r"DEV_([0-9A-Fa-f]{4})", iid)
+        if not match:
+            continue
+        dn = ctypes.c_ulong(0)
+        if cm.CM_Locate_DevNodeW(ctypes.byref(dn), iid, 0) != 0:
+            continue
+        vals = [_get_u32(dn, k) for k in (k_cspd, k_cwid, k_mspd, k_mwid)]
+        if any(v is None for v in vals):
+            continue
+        # DEVPKEY_PciDevice_DeviceType 10 = downstream, 9 = upstream switch port: GPU behind a switch on its own board
+        sw = 0
+        parent = _get_str(dn, k_parent)
+        if parent:
+            pdn = ctypes.c_ulong(0)
+            if cm.CM_Locate_DevNodeW(ctypes.byref(pdn), parent, 0) == 0:
+                tp = _get_u32(pdn, k_type)
+                grand = _get_str(pdn, k_parent)
+                tg = None
+                if grand:
+                    gdn = ctypes.c_ulong(0)
+                    if cm.CM_Locate_DevNodeW(ctypes.byref(gdn), grand, 0) == 0:
+                        tg = _get_u32(gdn, k_type)
+                if tp == 10 and tg == 9:
+                    sw = 1
+        out[match.group(1).upper()] = (vals[0], vals[1], vals[2], vals[3], sw)
+    return out
+
+
 def _dm_link_query():
-    """The Device Manager query behind _dm_link_map, in its own thread, with no console window (CREATE_NO_WINDOW)."""
+    """The Device Manager query behind _dm_link_map, via native cfgmgr32.dll ctypes (zero PowerShell)."""
     global _DM_LINK, _DM_LINK_RETRY, _DM_LINK_STARTED
-    ps = ("Get-PnpDevice -Class Display -ErrorAction SilentlyContinue | Where-Object { $_.Status -ne 'Not Connected' } | "
-          "ForEach-Object { $id = $_.InstanceId; if ($id -match 'DEV_([0-9A-Fa-f]{4})') { $dev = $matches[1] } else { return }; "
-          "$v = foreach ($k in 'CurrentLinkSpeed','CurrentLinkWidth','MaxLinkSpeed','MaxLinkWidth') { "
-          "(Get-PnpDeviceProperty -InstanceId $id -KeyName ('DEVPKEY_PciDevice_' + $k) -ErrorAction SilentlyContinue).Data }; "
-          # DEVPKEY_PciDevice_DeviceType 10 = downstream, 9 = upstream switch port: the GPU behind a switch on its own board
-          "$p = (Get-PnpDeviceProperty -InstanceId $id -KeyName DEVPKEY_Device_Parent -ErrorAction SilentlyContinue).Data; "
-          "$sw = 0; if ($p) { $g = (Get-PnpDeviceProperty -InstanceId $p -KeyName DEVPKEY_Device_Parent -ErrorAction SilentlyContinue).Data; "
-          "$tp = (Get-PnpDeviceProperty -InstanceId $p -KeyName DEVPKEY_PciDevice_DeviceType -ErrorAction SilentlyContinue).Data; "
-          "$tg = if ($g) { (Get-PnpDeviceProperty -InstanceId $g -KeyName DEVPKEY_PciDevice_DeviceType -ErrorAction SilentlyContinue).Data }; "
-          "if ($tp -eq 10 -and $tg -eq 9) { $sw = 1 } }; "
-          "Write-Output ('DEV_' + $dev + ' ' + ($v -join ' ') + ' ' + $sw) }")
     try:
-        done = subprocess.run(["powershell", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", ps], capture_output=True,
-                              text=True, timeout=20, stdin=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    except (OSError, subprocess.SubprocessError):
+        m = _dm_link_native()
+    except (OSError, AttributeError, ValueError):
         _DM_LINK_RETRY = time.monotonic() + 60
         _DM_LINK_STARTED = False
         return
-    m = {}
-    for line in (done.stdout or "").splitlines():
-        parts = line.split()
-        if len(parts) in (5, 6) and parts[0].startswith("DEV_"):
-            try:
-                m[parts[0][4:].upper()] = tuple(int(x) for x in parts[1:])
-            except ValueError:
-                continue
-    if not m and done.returncode != 0:
-        _DM_LINK_RETRY = time.monotonic() + 60
-        _DM_LINK_STARTED = False
-        return
-    _DM_LINK = m
+    _DM_LINK = {str(k).upper(): tuple(int(x) for x in v) for k, v in (m or {}).items()}
 
 
 def metal_working_set():
@@ -1275,7 +1353,7 @@ class _Zes:
 
 class _Intel:
     """#5353: an Intel Arc card's readings from sysfs, for every route that starts serve/server.py (the packaged Terminal and app,
-    the container), not only sycl/serve/server_intel.py. The discrete Intel cards in sysfs order (as setup numbers them): the xe
+    the container), not only sycl/serve/server_intel.py. The discrete Intel cards in numeric DRM-card order: the xe
     driver's (a tile0 folder) and the i915 driver's (an Arc A-series has a hwmon; an integrated Intel GPU has neither, so a UHD
     iGPU beside the card is not taken for it). Temperature (xe's "pkg" sensor, else temp1), power (from the energy counter between
     two readings), power limit and the PCIe link are world-readable sysfs. #5988 (PR #5994, Rob Riggs): VRAM and PCIe traffic from
@@ -1657,35 +1735,47 @@ class _IntelWin:
         return out
 
 
-def gpu_reader(index=0, amd=False):
+def gpu_reader(index=0, amd=False, intel=False):
     """The card's readings: NVML (NVIDIA), the amdgpu sysfs files with the AMD backend (#301), or IOKit's
     IOAccelerator registry on macOS (Metal backend).  `amd` comes first: no Mac runs the HIP backend, and the
-    tests' AMD trees are read on a Mac too.  On Linux without NVML, an Intel Arc card's sysfs readings (#5353);
-    on Windows without NVML, an Intel Arc card's DXGI VRAM readings (_IntelWin)."""
+    tests' AMD trees are read on a Mac too.  `intel`: the SYCL backend's cards (#2001) - the Intel cards in numeric
+    DRM-card order (card2 before card10, _Intel's list), the order the engine's `--gpu N` and ZE_AFFINITY_MASK name
+    them on a machine with fewer than ten DRM cards.  On a PC with
+    an NVIDIA card beside the Arcs the SYCL engine runs on the Arc, so NVML must not answer for it: without this the
+    Monitor read the GeForce as GPU 0 and the SECOND Arc as GPU 1, and summed the two into the VRAM and power totals
+    (#9823 - the rule sycl/serve/server_intel.py's install_xe_reader already followed, now on the shared route).
+    An Intel reader with nothing to read (a container with no /sys/class/drm, an old driver) keeps the reader of the
+    other backends, as sycl/serve/server_intel.py's install_xe_reader does.
+    On Linux without NVML, an Intel Arc card's sysfs readings (#5353); on Windows without NVML, an Intel Arc card's
+    DXGI VRAM readings (_IntelWin)."""
     if amd:
         return _Amd(index)
     if sys.platform == "darwin":
         return _Metal(index)
+    if intel:
+        arc = _IntelWin(index) if (os.name == "nt" and sys.platform == "win32") else _Intel(index)
+        if arc.ok():
+            return arc
     nv = _Nvml(index)
     if not nv.ok() and sys.platform.startswith("linux"):
-        intel = _Intel(index)
-        if intel.ok():
-            return intel
+        arc = _Intel(index)
+        if arc.ok():
+            return arc
     if not nv.ok() and os.name == "nt" and sys.platform == "win32":
-        intel = _IntelWin(index)
-        if intel.ok():
-            return intel
+        arc = _IntelWin(index)
+        if arc.ok():
+            return arc
     return nv
 
 
-def monitor_reader(index=0, amd=False, hip_names=None):
+def monitor_reader(index=0, amd=False, hip_names=None, intel=False):
     """The Monitor's reader (Telemetry): gpu_reader's, except that with the AMD backend on Windows, where the amdgpu sysfs reader
     has nothing to read, the driver's ADL2 (#4884), and on a Mac the Apple Silicon temperature and power when STRATA_MACOS_SENSORS=1
     (AppleSensors: private calls, so only here, never in the server's VRAM checks or the drafter's sizing).  Every other caller keeps
     gpu_reader, so their decisions are unchanged.  `hip_names`: the cards the HIP runtime itself enumerates, in its own order,
     when the server could ask the engine package (server.hip_device_names), so the ADL2 reader's number lines up with the
-    engine's (#7900XTX + RX 550)."""
-    g = gpu_reader(index, amd)
+    engine's (#7900XTX + RX 550).  `intel`: the SYCL backend's card (gpu_reader)."""
+    g = gpu_reader(index, amd, intel)
     if sys.platform == "darwin" and not amd and hasattr(g, "attach_sensors"):
         sensors = apple_sensors()                    # None unless STRATA_MACOS_SENSORS=1
         if sensors is not None:
@@ -1942,10 +2032,11 @@ def windows_amd_cards(adapters=None, hip_names=None, exe=None) -> list:
     return _align_amd_cards_to_hip(cards, hip_names)
 
 
-def free_vram_mib(index=0, amd=False):
+def free_vram_mib(index=0, amd=False, intel=False):
     """Free VRAM of a card in MiB, or None when it cannot be read.  An integrated Intel GPU (#6448) has no VRAM of its own: its
-    free memory is what the system can still give it (_Intel.shared_free), not the size less what the engine's own clients hold."""
-    g = gpu_reader(index, amd)
+    free memory is what the system can still give it (_Intel.shared_free), not the size less what the engine's own clients hold.
+    `amd` / `intel`: the card the engine of that backend runs on (gpu_reader)."""
+    g = gpu_reader(index, amd, intel)
     if not g.ok():
         return None
     if isinstance(g, _Intel) and g.integrated:
@@ -2096,7 +2187,7 @@ class Telemetry:
     ACTIVE_INTERVAL_S = 1.0
     IDLE_AFTER_S = 15.0
     IDLE_INTERVAL_S = 10.0
-    def __init__(self, extra=None, gpu_index=0, gpu_indices=None, amd=False, hip_names=None):
+    def __init__(self, extra=None, gpu_index=0, gpu_indices=None, amd=False, hip_names=None, intel=False):
         """`extra()` -> dict of more series to record each second (the server's tok/s).  `gpu_index`: the card the
         engine runs on, numbered as nvidia-smi and NVML number them (by PCI bus); `gpu_indices`: all of them when
         the model is split across several (issue #112) - the gpu_* readings are then their total (memory, power,
@@ -2104,13 +2195,14 @@ class Telemetry:
         card with the slowest link (pcie_bottleneck), and "gpus" has each card's own, its link and its power limit included.  `amd`: the
         AMD backend's cards, numbered as HIP numbers them, read from sysfs (#301).  `hip_names`: the card names the HIP runtime
         enumerates in its own order, so the Windows ADL2 reader lines its number up with the engine's
-        (#7900XTX + RX 550: the registry lists the old card first, HIP enumerates only the XTX)."""
+        (#7900XTX + RX 550: the registry lists the old card first, HIP enumerates only the XTX).  `intel`: the SYCL
+        backend runs on the Intel cards, so the Intel reader is asked first, even where an NVIDIA card answers NVML (#9823)."""
         self.extra = extra
         self.lock = threading.Lock()
         self.now: dict = {}
         self.hist = collections.defaultdict(lambda: collections.deque(maxlen=HISTORY))
         idx = list(gpu_indices) if gpu_indices and len(gpu_indices) > 1 else [gpu_index]
-        readers = [(i, monitor_reader(i, amd, hip_names)) for i in idx]
+        readers = [(i, monitor_reader(i, amd, hip_names, intel)) for i in idx]
         self.gpus = [(i, g) for i, g in readers if g.ok()] or readers[:1]
         self.gpu = self.gpus[0][1]
         try:

@@ -37,6 +37,10 @@ export function createAppUpdater({ env = process.env, fetcher = fetch, sleep = m
       `/shell/helper?${new URLSearchParams({ sessionId, helperId, name })}`, 'POST', 10_000,
       'The Strata app could not open the helper window',
     ),
+    openMonitorWindow: () => call(
+      '/shell/monitor-window', 'POST', 10_000,
+      'The Strata app could not open the monitor window',
+    ),
     /** { available, version, current, notes } from the shell's updater (separately signed review, if available). */
     check: () => call('/app-update/check'),
     /**

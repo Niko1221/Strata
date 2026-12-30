@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { runCommand } from '../server/agent/custom-command-run.mjs';
 import { agentEnvironment } from '../server/agent/harness-runtime.mjs';
+import { Patched, argv as patchedArgv } from './helpers/shell-patch.mjs';
 
 const POWERSHELL = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'), skip = !existsSync(POWERSHELL) && 'Windows PowerShell 5.1 is only on Windows';
 const folder = t => { const dir = mkdtempSync(join(tmpdir(), 'strata-around-')); t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5 })); return dir; };
@@ -25,10 +26,14 @@ test('Python prints a check mark, also from a Python that Python started; what t
   const mine = agentEnvironment({ PYTHONUTF8: '0', PYTHONIOENCODING: 'latin-1' }); assert.deepEqual([mine.PYTHONUTF8, mine.PYTHONIOENCODING], ['0', 'latin-1']);
 });
 
-// A fresh Windows refuses scripts, and PowerShell takes npm.ps1 before npm.cmd. The rule of this PC is not touched: "Restricted" is named only where the environment of the assistant names nothing.
-test('npm runs on a Windows that refuses scripts', { skip }, t => {
-  const bin = folder(t); writeFileSync(join(bin, 'npm.cmd'), '@echo from cmd\r\n'); writeFileSync(join(bin, 'npm.ps1'), 'Write-Output "11.6.2"\r\n');
+// A fresh Windows refuses scripts (`Restricted`), and we never inject global `PSExecutionPolicyPreference: 'Bypass'` (#12270).
+// Instead, Harness v13 routes `npm` through cmd.exe so `npm.cmd` runs cleanly without spawning PowerShell or touching ExecutionPolicy.
+test('npm runs on a Windows that refuses scripts without injecting ExecutionPolicy Bypass', { skip }, t => {
+  const bin = folder(t); writeFileSync(join(bin, 'npm.cmd'), '@echo 11.6.2\r\n'); writeFileSync(join(bin, 'npm.ps1'), 'Write-Output "ps1-blocked"\r\n');
   const env = { PSExecutionPolicyPreference: 'Restricted', ...agentEnvironment({ ...process.env, PATH: bin + delimiter + process.env.PATH }) };
-  const r = spawnSync(POWERSHELL, ['-NoProfile', '-NonInteractive', '-Command', 'npm --version'], { env, encoding: 'utf8', windowsHide: true });
+  assert.equal(env.PSExecutionPolicyPreference, 'Restricted', 'agentEnvironment never overrides ExecutionPolicy to Bypass');
+  const cmdLine = patchedArgv(Patched, 'npm --version', bin, POWERSHELL, { env });
+  assert.match(cmdLine[0], /cmd\.exe$/i, 'npm fast-path runs via cmd.exe instead of powershell.exe');
+  const r = spawnSync(cmdLine[0], cmdLine.slice(1), { cwd: bin, env, encoding: 'utf8', windowsHide: true });
   assert.deepEqual([r.status, r.stdout.trim()], [0, '11.6.2'], r.stderr);
 });

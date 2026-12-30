@@ -704,17 +704,28 @@ SectionEnd
 ; STRATA-STOP-BEGIN
 ; Stop what Strata itself started from the install folder (the app, its host, the node runtime, the engine) before files are removed:
 ; a running copy keeps its files open, so the folder stayed behind after use. Only processes whose image path is inside INSTDIR are
-; stopped; this uninstaller's own process and any program elsewhere are left alone.
+; stopped; this installer's own process and any program elsewhere are left alone. Uses the native 64-bit desktop binary (--stop-install-dir)
+; instead of PowerShell so security software is never tripped (#12270).
 !macro StrataStopOwnProcesses INSTALLDIR
-  System::Call 'kernel32::SetEnvironmentVariableW(w "STRATA_INSTDIR", w "${INSTALLDIR}")'
-  System::Call 'kernel32::GetCurrentProcessId()i.r9'
-  System::Call 'kernel32::SetEnvironmentVariableW(w "STRATA_SELFPID", w "$9")'
-  ; the installer is a 32-bit program, so plain powershell.exe is the 32-bit one, which cannot read the image path of a 64-bit process: use the 64-bit one
-  StrCpy $8 "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
-  IfFileExists $8 +2 0
-    StrCpy $8 "powershell.exe"
-  nsExec::Exec '"$8" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$d = [IO.Path]::GetFullPath($$env:STRATA_INSTDIR).TrimEnd([char]92) + [char]92; $$ids = @(); $$ids += Get-Process -ErrorAction SilentlyContinue | Where-Object { $$_.Path -and [IO.Path]::GetFullPath($$_.Path).StartsWith($$d, [StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { $$_.Id }; try { $$ids += Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object { $$_.ExecutablePath -and [IO.Path]::GetFullPath($$_.ExecutablePath).StartsWith($$d, [StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { $$_.ProcessId } } catch {}; $$ids | Sort-Object -Unique | Where-Object { $$_ -ne [int]$$env:STRATA_SELFPID } | ForEach-Object { Stop-Process -Id $$_ -Force -ErrorAction SilentlyContinue }; Start-Sleep -Milliseconds 1500"'
-  Pop $9
+  ${If} ${FileExists} "${INSTALLDIR}\*.*"
+    InitPluginsDir
+    File "/oname=$PLUGINSDIR\strata-stop.exe" "${MAINBINARYSRCPATH}"
+    System::Call 'kernel32::GetCurrentProcessId()i.r9'
+    nsExec::Exec '"$PLUGINSDIR\strata-stop.exe" --stop-install-dir "${INSTALLDIR}" --self-pid $9'
+    Pop $9
+    Delete "$PLUGINSDIR\strata-stop.exe"
+  ${EndIf}
+!macroend
+
+!macro StrataStopOwnProcessesUninstall INSTALLDIR
+  ${If} ${FileExists} "${INSTALLDIR}\${MAINBINARYNAME}.exe"
+    InitPluginsDir
+    CopyFiles /SILENT "${INSTALLDIR}\${MAINBINARYNAME}.exe" "$PLUGINSDIR\strata-stop.exe"
+    System::Call 'kernel32::GetCurrentProcessId()i.r9'
+    nsExec::Exec '"$PLUGINSDIR\strata-stop.exe" --stop-install-dir "${INSTALLDIR}" --self-pid $9'
+    Pop $9
+    Delete "$PLUGINSDIR\strata-stop.exe"
+  ${EndIf}
 !macroend
 ; STRATA-STOP-END
 
@@ -878,7 +889,7 @@ Section Uninstall
     !insertmacro NSIS_HOOK_PREUNINSTALL
   !endif
 
-  !insertmacro StrataStopOwnProcesses "$INSTDIR"
+  !insertmacro StrataStopOwnProcessesUninstall "$INSTDIR"
   !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
 
   ; Delete the app directory and its content from disk

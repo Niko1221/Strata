@@ -143,7 +143,7 @@ export async function changeEngine(control, action, body, { modelsRunning = () =
  * and expires on host restart. Idle is checked again by Control under its update lock. */
 export function createEngineLibrary({ control, native, otherWork = () => false, pollMs = 3000, fetchReleases } = {}) {
   let queued = null, timer = null, checking = false, notice = '', offers = [];
-  let reservation = null, closed = false;
+  let reservation = null, closed = false, inFlight = null;
   const fail = (error, status = 409) => ({ status, body: { error } });
   const reply = body => ({ status: 200, body });
   const idle = state => !state.instances.some(i => i.status !== 'error') &&
@@ -157,7 +157,7 @@ export function createEngineLibrary({ control, native, otherWork = () => false, 
     if (v === 'apple' || v === 'metal') return 'metal';
     return '';
   }
-  async function inventory() {
+  async function loadInventory() {
     const [response, relMeta] = await Promise.all([listEngines(control), fetchReleaseMeta(fetchReleases)]);
     const list = response.body;
     if (!list.available) return response;
@@ -214,6 +214,12 @@ export function createEngineLibrary({ control, native, otherWork = () => false, 
       released_at: o.released_at || relMeta?.dateByVersion?.get(normalizeVersion(o.version)) || undefined,
     }));
     return reply({ ...list, busy: !idle(state) || running(list), queued, notice, offers: enrichedOffers });
+  }
+  function inventory() {
+    if (inFlight) return inFlight;
+    const p = loadInventory().finally(() => { if (inFlight === p) inFlight = null; });
+    inFlight = p;
+    return p;
   }
   async function check() {
     if (typeof control?.updateCheck !== 'function') return fail('Update Strata to check for engines.', 501);

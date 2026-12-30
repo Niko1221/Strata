@@ -27,8 +27,20 @@ call :findpy
 if defined PY goto venv
 :pyorg
 echo  Downloading the Python installer from python.org ...
-powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol='Tls12'; Invoke-WebRequest -UseBasicParsing https://www.python.org/ftp/python/3.12.10/python-3.12.10-amd64.exe -OutFile \"$env:TEMP\strata-python-setup.exe\""
-if exist "%TEMP%\strata-python-setup.exe" "%TEMP%\strata-python-setup.exe" /quiet InstallAllUsers=0 PrependPath=1 Include_launcher=1 Include_test=0
+set "PY_SETUP=%TEMP%\strata-python-setup.exe"
+set "PY_SHA256=67b5635e80ea51072b87941312d00ec8927c4db9ba18938f7ad2d27b328b95fb"
+del /f /q "%PY_SETUP%" >nul 2>nul
+curl.exe -fsSL --retry 2 -o "%PY_SETUP%" https://www.python.org/ftp/python/3.12.10/python-3.12.10-amd64.exe
+if errorlevel 1 goto pyorg_fail
+set "GOT_SHA256="
+for /f "skip=1 tokens=1" %%H in ('certutil -hashfile "%PY_SETUP%" SHA256') do if not defined GOT_SHA256 set "GOT_SHA256=%%H"
+if /i not "%GOT_SHA256%"=="%PY_SHA256%" (
+  echo  Downloaded Python installer failed SHA-256 verification.
+  del /f /q "%PY_SETUP%" >nul 2>nul
+  goto pyorg_fail
+)
+"%PY_SETUP%" /quiet InstallAllUsers=0 PrependPath=1 Include_launcher=1 Include_test=0
+:pyorg_fail
 call :findpy
 if defined PY goto venv
 echo.

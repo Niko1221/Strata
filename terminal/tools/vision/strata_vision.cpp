@@ -31,6 +31,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 #include <string>
 
 int main(int argc, char** argv) {
@@ -141,5 +142,17 @@ int main(int argc, char** argv) {
         }
     }
 #endif
-    return strata_vit::own_reader_run(o);
+    // an allocation that fails ends in words, not in a crash code (0xC0000409 on Windows): the server passes an ERR line on, and starts the
+    // CPU reader where this was the GPU one.  On Windows the usual cause is the commit limit (RAM + page file) while RAM is still free.
+    try {
+        return strata_vit::own_reader_run(o);
+    } catch (const std::bad_alloc&) {
+#if defined(_WIN32)
+        std::printf("ERR the picture reader ran out of memory (Windows has too little of its RAM + page file limit left: close programs or raise the page file)\n");
+#else
+        std::printf("ERR the picture reader ran out of memory\n");
+#endif
+        std::fflush(stdout);
+        return 1;
+    }
 }

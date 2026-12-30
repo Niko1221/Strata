@@ -42,6 +42,10 @@
 #include <stdexcept>
 #include <unordered_map>
 
+namespace strata::ds4::sycl_w4 {
+void w4_on_device_free(const void* ptr) noexcept;
+}
+
 namespace strata::ds4::sycl_rt {
 
 namespace {
@@ -685,7 +689,7 @@ size_t audit_w3_bundle_spills(int dev, size_t* w3_kernel_count_out, bool print_r
         const char* nm = kid.get_name();
         if (!nm) continue;
         const std::string s(nm);
-        if (s.find("sycl_w3") == std::string::npos && s.find("3xe2") == std::string::npos) continue;
+        if (s.find("sycl_w3") == std::string::npos && s.find("sycl_w4") == std::string::npos && s.find("3xe2") == std::string::npos) continue;
         try {
             auto bundle = sycl::get_kernel_bundle<sycl::bundle_state::executable>(
                 q.get_context(), {q.get_device()}, {kid});
@@ -865,6 +869,7 @@ cudaError_t malloc_device(void** ptr, size_t bytes) noexcept {
 
 cudaError_t free_device(void* ptr) noexcept {
     if (!ptr) return cudaSuccess;
+    strata::ds4::sycl_w4::w4_on_device_free(ptr);
     try {
         int d = current_device();
         {

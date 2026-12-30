@@ -338,6 +338,12 @@ class Validation(FakeRoot):
         self.assertEqual(res["summary"], "Stopped. What came in is kept.")
         self.strata.save_state("install-stopped", {"job": "another job"})                                         # a Stop of an earlier job does not rename this one
         self.assertEqual(self.strata.install_job()["result"], "ended unexpectedly (no exit code recorded)")
+        # Completed install must never say "the last install installed"
+        self.strata.save_state("install-result", {"job": "j1", "exit_code": 0})
+        res, err = self.call("strata_install", {})
+        self.assertFalse(err, res)
+        self.assertEqual(res["summary"], "Install finished.")
+        self.assertNotIn("install installed", res["summary"])
 
     def test_install_arguments(self):
         self.assertRejected("strata_install", {"model": "Q9_X"}, "model must be one of")
@@ -1048,7 +1054,7 @@ class MacCatalog(unittest.TestCase):
         hy4_128 = {x["model"]: x["on_this_pc"] for f in table_128 if f["family"] == "hy4-flash" for x in f["sizes"]}
         self.assertEqual(hy4_128, {
             "GSQ-RCO-IQ2_XXS": "fits", "GSQ-RCO-IQ2_S": "fits", "GSQ-RCO-Q2_K_XL": "fits", "GSQ-RCO-Q3_K_S": "fits",
-            "IQ2_CH": "fits", "IQ2_AH": "fits", "Q4_K_M": "fits",
+            "IQ2_CH": "fits", "IQ2_AH": "fits", "Q4_K_M": "may run slower",
             "IQ2_M": "fits", "IQ3_XXS": "fits", "IQ3_S": "fits", "IQ4_XS": "fits",
         })
         s, hw = self.hw(8)

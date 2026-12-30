@@ -24,6 +24,7 @@ pub struct Prefs {
     pub port: u16,
     pub tray: bool,
     pub minimize: bool,
+    pub start_minimized: bool,
     pub language: String,
     pub window_drawing: WindowDrawing,
     pub window_drawing_fallback: bool,
@@ -35,6 +36,7 @@ impl Default for Prefs {
             port: 0,
             tray: false,
             minimize: true,
+            start_minimized: false,
             language: "en".into(),
             window_drawing: WindowDrawing::Auto,
             window_drawing_fallback: false,
@@ -69,7 +71,13 @@ pub fn parse_prefs(text: &str) -> Prefs {
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let minimize = value.get("minimize").and_then(Value::as_bool).unwrap_or(true);
-    Prefs { port, tray, minimize, language, window_drawing, window_drawing_fallback }
+    let start_minimized = value.get("startMinimized").and_then(Value::as_bool).unwrap_or(false);
+    Prefs { port, tray, minimize, start_minimized, language, window_drawing, window_drawing_fallback }
+}
+
+/// True when the person saved `startMinimized` or launched with `--minimized` / `--start-minimized` (#12318).
+pub fn start_minimized_requested(args: &[String], prefs: &Prefs) -> bool {
+    prefs.start_minimized || args.iter().skip(1).any(|a| a == "--minimized" || a == "--start-minimized")
 }
 
 pub fn read_prefs() -> Prefs {
@@ -279,6 +287,18 @@ mod native {
         true
     }
 
+    /// Apply start-minimized on launch (#12318): hide into tray when tray + minimize-to-tray are active,
+    /// otherwise show and minimize to taskbar so the window is never stranded invisible without a tray icon.
+    pub fn apply_start_minimized(app: &AppHandle, minimize_to_tray: bool) {
+        if minimize_to_tray && crate::tray::hide(app) {
+            return;
+        }
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = window.show();
+            let _ = window.minimize();
+        }
+    }
+
     #[cfg(not(target_os = "linux"))]
     /// Show a desktop notification; a hidden or minimised window also asks for attention (the taskbar button flashes).
     pub fn notify(app: &AppHandle, title: &str, body: &str) -> bool {
@@ -297,7 +317,7 @@ mod native {
 
 #[cfg(not(target_os = "linux"))]
 pub use native::notify;
-pub use native::{hide_main, show_main};
+pub use native::{apply_start_minimized, hide_main, show_main};
 
 /// Pure formatting helpers for OS login autostart entries (tested without touching the host machine).
 pub fn windows_autostart_args(exe: &str, enabled: bool) -> Vec<String> {
@@ -405,6 +425,12 @@ mod tests {
         assert_eq!(c.window_drawing, WindowDrawing::Cpu);
         assert!(c.window_drawing_fallback);
         assert_eq!(parse_prefs(r#"{"windowDrawing":"invalid"}"#).window_drawing, WindowDrawing::Auto);
+        assert!(!parse_prefs("{}").start_minimized);
+        assert!(parse_prefs(r#"{"startMinimized":true}"#).start_minimized);
+        assert!(start_minimized_requested(&["strata".into(), "--minimized".into()], &Prefs::default()));
+        assert!(start_minimized_requested(&["strata".into(), "--start-minimized".into()], &Prefs::default()));
+        assert!(start_minimized_requested(&["strata".into()], &Prefs { start_minimized: true, ..Prefs::default() }));
+        assert!(!start_minimized_requested(&["strata".into()], &Prefs::default()));
     }
 
     #[test]

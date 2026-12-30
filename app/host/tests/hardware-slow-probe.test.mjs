@@ -1,5 +1,6 @@
-// A Windows PowerShell that needs longer than its limit (a busy PC, the first start) says nothing about the graphics card. It was read as
-// "No compatible GPU detected", and the page, which asks once, kept that until a reload.
+// A Windows native hardware probe that needs longer than its limit (a busy PC, the first start) says nothing about the graphics card.
+// It must not be treated as "No compatible GPU detected": the first look schedules a patient second look, and a later slow look keeps the known card/processor.
+// Zero powershell.exe processes may ever be spawned (#12270).
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import cp from 'node:child_process';
@@ -10,25 +11,63 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 const home = mkdtempSync(join(tmpdir(), 'strata-slow-probe-')); mkdirSync(join(home, 'models'));
-Object.assign(process.env, { STRATA_HOME: home, STRATA_DATA_DIR: home, STRATA_WORKSPACE: home, STRATA_MODELS_DIR: join(home, 'models') });
+Object.assign(process.env, {
+  STRATA_HOME: home,
+  STRATA_DATA_DIR: home,
+  STRATA_WORKSPACE: home,
+  STRATA_MODELS_DIR: join(home, 'models'),
+  STRATA_SHELL_BRIDGE: 'http://127.0.0.1:49152',
+  STRATA_SHELL_TOKEN: 'test-bridge-token',
+});
 delete process.env.STRATA_TEST_HARDWARE;
-let takes = 6000, cpuTakes = 0, cpus = '', card = 'AMD Radeon RX 7800 XT', asked = 0;   // how long PowerShell needs (the processor question, when it differs), and what it finds
+
+let mode = 'slow-once'; // 'slow-once' | 'always-slow' | 'fast' | 'cpu-late'
+let card = 'AMD Radeon RX 7800 XT';
+let processors = [];
+let asked = 0;
+
 const real = cp.execFile;
 cp.execFile = (...a) => real(...a);
-cp.execFile[promisify.custom] = async (cmd, args, { timeout }) => {
-  if (cmd !== 'powershell.exe') throw Object.assign(new Error('not here'), { code: 'ENOENT' });
-  asked++; const cpu = args.at(-1).includes('Win32_Processor');
-  if ((cpu && cpuTakes || takes) > timeout) throw Object.assign(new Error('Command failed'), { killed: true, signal: 'SIGTERM' });
-  if (cpu) return { stdout: cpus };
-  return { stdout: args.at(-1).includes('Win32_VideoController') && card ? JSON.stringify({ Name: card, PNPDeviceID: 'PCI\\VEN_1002' }) : '' };
+cp.execFile[promisify.custom] = async (cmd) => {
+  assert.doesNotMatch(String(cmd), /powershell|pwsh/i, 'Windows hardware detection must never spawn PowerShell (#12270)');
+  throw Object.assign(new Error('not here'), { code: 'ENOENT' });
 };
 syncBuiltinESMExports();
+
+const realFetch = globalThis.fetch;
+globalThis.fetch = async (url, init) => {
+  if (!String(url).includes('/shell/win32/hardware')) return realFetch(url, init);
+  asked++;
+  if (mode === 'always-slow') {
+    const err = new Error('The operation was aborted');
+    err.name = 'AbortError';
+    throw err;
+  }
+  if (mode === 'slow-once' && asked === 1) {
+    const err = new Error('The operation was aborted');
+    err.name = 'AbortError';
+    throw err;
+  }
+  const body = {
+    ok: true,
+    cpuTimedOut: mode === 'cpu-late',
+    processors: mode === 'cpu-late' ? [] : processors,
+    videoControllers: card ? [{ Name: card, PNPDeviceID: 'PCI\\VEN_1002' }] : [],
+    dxAdapters: [],
+  };
+  return { ok: true, status: 200, async json() { return body; } };
+};
+
 const hardware = await import('../server/hardware.mjs');
 Object.defineProperty(process, 'platform', { value: 'win32' });
-test.after(() => { try { rmSync(home, { recursive: true, force: true }); } catch { /* the PC still holds it */ } });
+test.after(() => {
+  globalThis.fetch = realFetch;
+  try { rmSync(home, { recursive: true, force: true }); } catch { /* the PC still holds it */ }
+});
 const names = hw => hw.gpus.map(g => g.name);
 
-test('a PowerShell over its time limit gets a second, longer look, and the page is told what that one found', async () => {
+test('a native Win32 hardware probe over its time limit gets a second, longer look, and the page is told what that one found', async () => {
+  mode = 'slow-once'; asked = 0; card = 'AMD Radeon RX 7800 XT';
   const first = await hardware.detect({ force: true });
   assert.deepEqual(names(first), [], 'the start does not wait for the second look');
   assert.deepEqual(names(await hardware.settled()), [card]);
@@ -38,26 +77,33 @@ test('a PowerShell over its time limit gets a second, longer look, and the page 
 });
 
 test('a later slow look does not take the card away again, not even one that never ends', async () => {
-  takes = 60_000;
+  mode = 'always-slow';
   assert.deepEqual(names(await hardware.detect({ force: true })), [card]);
   assert.deepEqual(names(await hardware.settled()), [card]);
 });
 
 test('an answer in time counts as it is, and nothing is asked twice', async () => {
-  takes = 100; card = ''; asked = 0;
+  mode = 'fast'; card = ''; asked = 0;
   assert.deepEqual(names(await hardware.detect({ force: true })), []);
   await hardware.settled();
-  assert.equal(asked, 2, 'the processor and the cards, once each');
+  assert.equal(asked, 1, 'one native Win32 bridge hardware probe, no duplicate retries');
 });
 
-test('when only the processor question is late, the cards that answered count, and the known processor stays', async () => {
-  takes = 100; card = 'AMD Radeon RX 7800 XT'; cpus = JSON.stringify({ DeviceID: 'CPU0', Name: 'Ryzen 7', NumberOfCores: 8, NumberOfLogicalProcessors: 16, MaxClockSpeed: 4200 });
+test('when only the processor part is late, the cards that answered count, and the known processor stays', async () => {
+  mode = 'fast';
+  card = 'AMD Radeon RX 7800 XT';
+  processors = [{ id: 'CPU0', socket: '0', model: 'Ryzen 7', cores: 8, threads: 16, ghz: 4.2 }];
   assert.equal((await hardware.detect({ force: true })).cpu.cores, 8);
-  cpuTakes = 60_000; card = 'Intel(R) Arc(TM) A770';
+
+  mode = 'cpu-late';
+  card = 'Intel(R) Arc(TM) A770';
   const now = await hardware.detect({ force: true });
   assert.deepEqual([names(now), now.accelerator.label], [[card], card], 'another card is in the PC now');
-  assert.equal(now.cpu.cores, 8);
+  assert.equal(now.cpu.cores, 8, 'known processor topology is preserved while processor probe is late');
   assert.deepEqual(names(await hardware.settled()), [card]);
-  card = ''; assert.deepEqual(names(await hardware.detect({ force: true })), [], 'the card is unplugged');
+
+  mode = 'fast';
+  card = '';
+  assert.deepEqual(names(await hardware.detect({ force: true })), [], 'the card is unplugged');
   await hardware.settled();
 });

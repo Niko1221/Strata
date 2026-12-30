@@ -30,6 +30,10 @@ public:
     void materialize_packed_decode(bool all_experts_resident, uint64_t reserve_bytes);
     /// Hint runtime max verify window rows before load() so bit-plane scratch avoids wide overhead on narrow runs.
     void set_max_rows(int rows) { max_rows_ = rows; }
+#ifdef STRATA_Q4_LITE
+    /// The VRAM `load` takes for the head's weights and their packed Q6_K copy, read from the index: nothing is allocated.
+    static bool vram_bytes_for(const std::vector<std::string>& shards, uint64_t& out, std::string& err);
+#endif
     void unload();
     /// Moves the loaded weights from VRAM to mapped pinned host memory (a card too short for it: every logits row then reads them over PCIe).  False: not loaded, already
     /// on the host, or a repacked layout that stays in VRAM.
