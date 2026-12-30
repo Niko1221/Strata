@@ -6,11 +6,14 @@ written for someone with the same two cards and a similar board, starting from a
 number here was measured on that box; [README.md](README.md) has the tables, the alternatives that
 lost, and how each value was chosen.
 
-Two steps do not work out of the box today, and both are open pull requests:
+Two steps do not work out of the box today:
 
-- **step 2**: a fresh clone of `main` does not compile for sm_52 ([#12033](https://github.com/Niko1221/Strata/pull/12033)).
-- **step 5**: the four opt-in Pascal decode switches that make this pair fast are in
-  [#11408](https://github.com/Niko1221/Strata/pull/11408), not in `main`.
+- **step 2**: a fresh clone of `main` does not compile for sm_52 ([#12033](https://github.com/Niko1221/Strata/pull/12033), open).
+- **step 5**: the four opt-in Pascal decode switches that make this pair fast are **not in `main`**, and the
+  PR that carried them ([#11408](https://github.com/Niko1221/Strata/pull/11408)) was **closed unmerged on
+  2026-12-29** under Strata's cleanroom/MIT policy (its kernels are derived from `MITNC-1.0` sources, which
+  the maintainer states cannot be merged; any future `sm_61` work has to be written cleanroom). So step 5
+  means fetching a closed PR head yourself, and nothing on `main` reproduces those numbers.
 
 ## 1. The box
 
@@ -75,6 +78,22 @@ cuobjdump --list-elf build-q4-fat/strata | grep -oE "sm_(52|61)" | sort | uniq -
 This build gives 62 `sm_52` and 62 `sm_61` cubins (264,888,912 bytes); the PR #11408 build of the
 same pair gives the same 62/62 at 303,342,728 bytes. If you see only one arch, the second card will
 not work regardless of what you configure.
+
+The PR #11408 build is the one §5's switches need, and since that PR is closed it has no branch to check
+out. The head is still fetchable by pull ref (I re-fetched it on 2026-12-30 to compare it with what I
+measured):
+
+```sh
+git fetch https://github.com/Niko1221/Strata pull/11408/head   # head 629e0d4c0, one commit
+```
+
+`629e0d4c0` is that commit rebased onto a newer `main`; the branch I measured (`d448d2ca0`) carries the
+same content, and the four new kernel headers - `kq_expert_sm60.cuh`, `kq_dense_sm60.cuh`,
+`fused_gr_sm60.cuh`, `kq_sm60_common.cuh` - are byte-identical between the two (same blob hashes). I
+built my measured branch on top of `d448d2ca0`, not on the newer head. To build the head you need
+#12033's header on top of it too: I checked that head on 2026-12-30 and `cuda_sm52_gaps.hpp` is not
+there, and my one-commit fix applies to it cleanly (`git apply --check`) - I did not build that
+combination.
 
 ## 3. Model files
 
@@ -159,9 +178,11 @@ arch flags are different, not the config.)
 
 ## 5. The four switches, and what they are worth
 
-On the PR #11408 build, four opt-in variables engage on this pair. They are set in the config's `env`,
-and the engine confirms each one at start - if these four lines are missing, the binary is not a PR
-build or the environment did not reach it:
+On the PR #11408 build, four opt-in variables engage on this pair. They are set in the config's `env`.
+The engine prints one line per switch, but **not at start**: each appears the first time that kernel path
+is actually used, so a fresh engine logs none of them until a request has run, and the log is appended to
+across starts - read from the last `engine started` line, not from the top. If the four lines never appear
+after a request, the binary is not a PR build or the environment did not reach it:
 
 ```
 strata gr dp4a sm61: Q8 GR down/up using sm_61 int8x4 __dp4a (STRATA_GR_DP4A_SM61=1)

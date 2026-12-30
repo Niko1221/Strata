@@ -34,7 +34,9 @@ A second pass, below, measured the two settings that table held fixed: the size 
 Both were set badly on this box. Those two measurements kept the build, the model and the prompts identical, changing only the flags: the
 chunk is worth **+33% prefill and -25% time to first token**, the split **+17% prefill and +7-10% warm decode**.
 
-A third pass changed the build: I checked out **PR #11408** (opt-in Pascal decode kernels, reported by its author on a Tesla P40) and
+A third pass changed the build: I checked out **PR #11408** (opt-in Pascal decode kernels, reported by its author on a Tesla P40; the
+maintainer has since **closed it unmerged, 2026-12-29**, on Strata's cleanroom/MIT policy - the licensing is the author's, not a complaint
+about these cards) and
 measured it on this pair. Its four switches that engage on these cards are worth **+8-20% decode with prefill unchanged** - the biggest
 single win in this whole report - and the per-switch attribution says one of them (`STRATA_KQ_DENSE_SM60`) carries most of it while the
 other three only pay when combined with it. It also has one defect on this hardware: `gr_parity`'s Q8_0 `q8_inject` case, which the
@@ -498,7 +500,10 @@ read `delta.reasoning_content`, not `delta.content`: this model spends the whole
 ### PR [#11408](https://github.com/Niko1221/Strata/pull/11408)'s opt-in Pascal kernels: +8-20 % decode, and which switch carries it
 
 That PR adds sm_60/sm_61 integer-dot-product and XMAD routes for the quantised GEMV paths, all of them behind environment switches
-(default off). I built it on this pair and measured the switches one at a time and in combination, because it is the only change in this
+(default off). **Status at the time of writing: closed unmerged (2026-12-29), because its kernels derive from `MITNC-1.0` sources and
+Strata merges cleanroom MIT only.** So every row in this section describes a build you have to assemble yourself, and nothing on `main`
+reproduces these decode numbers; I re-fetched the closed head on 2026-12-30 and compared it with what I measured in
+[SETUP.md](SETUP.md#2-build), which says exactly which commit is byte-identical to the code I ran. I built it on this pair and measured the switches one at a time and in combination, because it is the only change in this
 whole exercise that makes this box decode faster without giving anything up.
 
 Two notes before the numbers. **Building it here needs two flags**: with the defaults the engine refuses to start ("this CPU … does not
@@ -509,7 +514,9 @@ only, not a quality comparison. All of it is the same binary inside one batch; t
 (4201 vs 4222, its own line reads `a layer split card needs about 4.84 GiB beside … 1.20 GiB` where main says 5.85/1.89), which is another
 reason to compare it only against a control measured in the same batch.
 
-**Engagement is confirmable here**, unlike the thread-scorer switch above: each of these prints its own line at startup. Of the 16 switches
+**Engagement is confirmable here**, unlike the thread-scorer switch above: each of these prints its own line. **Not at startup, though** -
+I checked this on 2026-12-30 and the engine prints each line the first time that kernel path is used, so a fresh process logs none of them
+until a request has run, and its log is appended to across starts (read from the last `engine started` line). Of the 16 switches
 the PR adds, four engage on this pair.
 
 | switch | startup line it prints | engages here |
