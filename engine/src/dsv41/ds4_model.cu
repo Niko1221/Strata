@@ -22,6 +22,12 @@
 #include "ds4_direct_gguf.hpp"
 #include "ds4_chunk_unwind.hpp"
 
+// The TP4 decode kernels live in ds4_kernels.cu. SYCL and Metal share this host
+// code but provide their own kernels and must keep the generic paths.
+#if defined(__linux__) && (defined(__CUDACC__) || defined(STRATA_USE_HIP))
+#define DS4_HAS_TP4_DECODE 1
+#endif
+
 #include "ds4_gguf.cuh"
 #include "ds4_iq.cuh"
 #include "ds4_sm120_bridge.cuh"
@@ -57,6 +63,14 @@ extern "C" void ds4_busy_end();
 #include <mach/mach.h>
 #endif
 #include <algorithm>
+#ifdef __linux__
+#include <linux/mempolicy.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#include <sched.h>
+#include <pthread.h>
+#endif
 #include <array>
 #include <condition_variable>
 #include <deque>
@@ -146,16 +160,15 @@ size_t align256(size_t n) { return (n + 255) & ~(size_t) 255; }
     }
 }
 
-// part p of np of `whole` (a multiple of 128) in 128-blocks, as even as they go (whole / 128 % np parts a block more:
-// those from part rot on, cyclically - so a group's layers, each its own rot, even out what each member holds):
-// tensor parallel's columns of an FFN or of the head - an even split is what whole / np gave before
-void split128(int whole, int np, int p, int& off, int& n, int rot = 0) {
-    const int b = whole / 128, q = b / np, r = b % np;
+// Distribute whole blocks, rotating the remainder across layers. The default block is 128.
+// Experimental GGUF TP4 uses 256 for both shared and routed experts.
+void split128(int whole, int np, int p, int& off, int& n, int rot = 0, int block = 128) {
+    const int b = whole / block, q = b / np, r = b % np;
     auto blocks = [&](int i) { return q + (((i - rot) % np + np) % np < r ? 1 : 0); };
     int at = 0;
     for (int i = 0; i < p; ++i) at += blocks(i);
-    off = 128 * at;
-    n = 128 * blocks(p);
+    off = block * at;
+    n = block * blocks(p);
 }
 
 std::string read_file(const std::string& p) {
@@ -731,7 +744,62 @@ std::vector<float> rope_freqs(int dim, int original, double base, double factor,
 }
 
 // ------------------------------------------------------------------ devices, layers
+#if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+// Each device worker owns its own instances. Capture only the stationary
+// FFN, never attention, communication counters, mailbox calls or host I/O.
+struct FfnGraph {
+    cudaGraphExec_t exec = nullptr;
+    const float* input = nullptr;
+    int mask = -1;
+    bool disabled = false;
+    template<class Launch>
+    bool run(cudaStream_t stream, const float* h, int mode, int device, int il, int rows,
+             Launch& launch, std::string& err) {
+        if (disabled) return launch();
+        if (input != h || mask != mode) {
+            if (exec) cudaGraphExecDestroy(exec);
+            exec = nullptr;
+            input = h;
+            mask = mode;
+            return launch(); // first-use allocation and dispatch initialization
+        }
+        if (!exec) {
+            cudaGraph_t graph = nullptr;
+            auto status = cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed);
+            if (status == cudaSuccess) {
+                const bool ok = launch();
+                status = cudaStreamEndCapture(stream, &graph);
+                if (!ok) {
+                    if (graph) cudaGraphDestroy(graph);
+                    return false;
+                }
+                if (status == cudaSuccess)
+                    status = cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
+                if (graph) cudaGraphDestroy(graph);
+            }
+            if (status != cudaSuccess) {
+                disabled = true;
+                cudaGetLastError();
+                std::fprintf(stderr,"ds4: FFN graph fallback GPU=%d layer=%d T=%d %s\n",
+                             device, il, rows, cudaGetErrorString(status));
+                return launch();
+            }
+            if (il == 0)
+                std::fprintf(stderr,"ds4: FFN graph ready GPU=%d T=%d mask=%d\n", device, rows, mode);
+        }
+        const auto status = cudaGraphLaunch(exec, stream);
+        if (status == cudaSuccess) return true;
+        err = std::string("FFN graph launch: ") + cudaGetErrorString(status);
+        return false;
+    }
+};
+#endif
+
 struct Dev {
+#if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+    std::map<std::pair<int,int>, FfnGraph> ffn_graphs;
+    unsigned long long graph_launches = 0;
+#endif
     int id = 0;
     cudaStream_t st = nullptr;
     cudaEvent_t ev = nullptr, ev2 = nullptr;   // (ev2: the lookahead's guesses are on the host)
@@ -1263,6 +1331,7 @@ struct WindowGraphs {
 // mailbox seq of each layer (async: the device publishes its routing), the indexer's selection sizes and the candidate
 // blocks as each layer sees them, the window's hand-off seq
 struct WinPlan {
+    bool resident_route = false;
     bool par = false, async = false;
     unsigned win = 0;
     int k = 0;              // (a run of chunks) the chunk's index: its hand-off slot k % 2
@@ -1301,6 +1370,9 @@ struct Model::Impl {
     std::vector<Src> srcs;
     std::vector<Group> groups;
     std::vector<std::unique_ptr<Worker>> workers;   // threads mode: one per device
+    int decode_mask = 0;
+    bool resident4 = false;
+    bool uneven4 = false;             // opt-in for 9 aligned GGUF FFN blocks on four GPUs
     bool par = false;                 // threads mode (the windows: decode)
     mutable int all_gfx12 = -1;       // rdna4(): -1 not asked yet
     // Every GPU the engine uses is a gfx1200 / gfx1201 (RDNA4: R9700, RX 9000) in a HIP build.  The DeepSeek engine's share-based defaults (the small
@@ -1939,6 +2011,53 @@ struct Model::Impl {
     bool check_swaps = std::getenv("DS4_CHECK_SWAPS") != nullptr;
     std::vector<float> host_logits;
     std::vector<void*> host_allocs;
+#ifdef __linux__
+    std::vector<std::pair<void*, size_t>> comm_maps;
+    int comm_mode = 0;
+
+    // Require two adjacent GPU pairs on Linux NUMA nodes 0 and 1.
+    bool comm_topology(const Group& G) {
+        if (!uneven4 || G.mem.size() != 4 || g.dim != 5120) return false;
+        for (int i = 0; i < 4; i++) {
+            char bus[32] = {};
+            if (G.mem[i] != i || cudaDeviceGetPCIBusId(bus, sizeof bus, devs[i].id) != cudaSuccess) return false;
+            for (char& c : bus) if (c >= 'A' && c <= 'F') c += 'a' - 'A';
+            int node = -1;
+            std::ifstream(std::string("/sys/bus/pci/devices/") + bus + "/numa_node") >> node;
+            if (node != i / 2) return false;
+        }
+        return true;
+    }
+
+    bool comm_alloc(float*& ptr, size_t count, bool rows) {
+        size_t bytes = count * sizeof(float);
+        if (!bytes || bytes % (2 * sysconf(_SC_PAGESIZE))) return false;
+        auto* p = (char*)mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) return false;
+        // Bind before first touch. The two sender pairs own consecutive halves.
+        unsigned long n0 = 1, n1 = 2, both = 3;
+        bool ok = rows ? (!syscall(SYS_mbind, p, bytes/2, MPOL_BIND, &n0, 64UL, 0) &&
+                          !syscall(SYS_mbind, p + bytes/2, bytes/2, MPOL_BIND, &n1, 64UL, 0))
+                       : !syscall(SYS_mbind, p, bytes, MPOL_INTERLEAVE, &both, 64UL, 0);
+        if (ok) {
+            memset(p, 0, bytes);
+            if (cudaHostRegister(p, bytes, cudaHostRegisterPortable | cudaHostRegisterMapped) == cudaSuccess) {
+                void* mapped = nullptr;
+                if (cudaHostGetDevicePointer(&mapped, p, 0) == cudaSuccess && mapped == p) {
+                    comm_maps.emplace_back(p, bytes);
+                    ptr = (float*)p;
+                    return true;
+                }
+                cudaHostUnregister(p);
+            }
+            cudaGetLastError();
+        }
+        munmap(p, bytes);
+        return false;
+    }
+
+
+#endif
     std::FILE* dump_h = std::getenv("DS4_DUMP_H") ? std::fopen(std::getenv("DS4_DUMP_H"), "wb") : nullptr;
     // DS4_DUMP_L: (threads) every layer's residual streams as records [layer, p0, T, T x hc x dim floats], window or
     // chunk path (tests: where the two part)
@@ -2220,6 +2339,15 @@ struct Model::Impl {
         warm_end();
         eg_io.stop();   // (its threads write into h_eg)
         for (auto& w : workers) w->stop();
+#if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+        for (auto& d : devs) if (!d.ffn_graphs.empty()) {
+            cudaSetDevice(d.id);
+            cudaStreamSynchronize(d.st);
+            for (auto& item : d.ffn_graphs)
+                if (item.second.exec) cudaGraphExecDestroy(item.second.exec);
+            std::fprintf(stderr, "ds4: GPU=%d FFN graph launches=%llu\n", d.id, d.graph_launches);
+        }
+#endif
         for (Group& G : groups) G.tp_ar.destroy();
 #if DS4_HAS_SM120_WAVE2
         if (overlap_runner != nullptr) {
@@ -2296,6 +2424,12 @@ struct Model::Impl {
             if (d.st) cudaStreamDestroy(d.st);
             if (d.ev) cudaEventDestroy(d.ev);
         }
+#ifdef __linux__
+        for (auto& m : comm_maps) {
+            cudaHostUnregister(m.first);
+            munmap(m.first, m.second);
+        }
+#endif
         for (void* p : host_allocs) cudaFreeHost(p);
         for (Layer& l : L)
             for (uint8_t* b : l.host)
@@ -2404,7 +2538,7 @@ struct Model::Impl {
     }
     // a dense matrix in a ggml block type (x3::Mat fmt kFmtGG, row = k / 256 blocks): whole, or part of its rows / inputs
     bool mat_gg(Dev& d, const std::string& pre, const Tensor& t, int ggt, x3::Mat& m, std::string& err, size_t* acct, int part,
-                int np, bool cols) {
+                int np, bool cols, int rot) {
         if (t.shape.size() != 2 || t.shape[1] % 256 != 0) {
             err = pre + ": a " + t.dtype + " tensor that is not a matrix of whole blocks";
             return false;
@@ -2417,17 +2551,22 @@ struct Model::Impl {
             return false;
         }
         if (np > 1) {
-            const int whole = cols ? n : k, wd = whole / np;
+            const int whole = cols ? n : k;
+            int wd = whole / np, start = part * wd;
+            if (uneven4 && np == 4 && pre.find(".ffn.shared_experts.") != std::string::npos) {
+                if (whole != g.ff) { err = pre + ": unexpected shared FFN width"; return false; }
+                split128(whole, np, part, start, wd, rot, 256);
+            }
             if (whole % np != 0 || wd % (cols ? 1 : 256) != 0) {
                 err = pre + ": " + std::to_string(whole) + (cols ? " outputs" : " inputs") + " do not split in " + std::to_string(np) + " parts";
                 return false;
             }
             std::vector<uint8_t> p;
             if (cols) {
-                p.assign(w.begin() + (long) ((size_t) part * wd * rb), w.begin() + (long) ((size_t) (part + 1) * wd * rb));
+                p.assign(w.begin() + (long) ((size_t) start * rb), w.begin() + (long) ((size_t) (start + wd) * rb));
                 n = wd;
             } else {
-                const size_t pb = (size_t) (wd / 256) * bb, off = (size_t) (part * wd / 256) * bb;
+                const size_t pb = (size_t) (wd / 256) * bb, off = (size_t) (start / 256) * bb;
                 p.resize((size_t) n * pb);
                 for (size_t r = 0; r < (size_t) n; ++r) std::memcpy(p.data() + r * pb, w.data() + r * rb + off, pb);
                 k = wd;
@@ -2451,11 +2590,11 @@ struct Model::Impl {
     // columns (outputs: a range of its rows) or of its rows (inputs: a range of each row, whole Q8_0 blocks) - a
     // standalone [n][k] matrix
     bool mat_bf16(Dev& d, const std::string& pre, const Tensor& t, x3::Mat& m, std::string& err, size_t* acct, int part,
-                  int np, bool cols) {
+                  int np, bool cols, int rot) {
         const bool q8 = t.dtype == "Q8_0";
         // a ggml K-quant dense matrix (Q4_K / Q5_K / Q6_K: 256 values a block; the GEMV path of ds4_iq)
         const int ggt = (t.dtype == "Q4_K" || t.dtype == "Q5_K" || t.dtype == "Q6_K") ? gg_type_of(t.dtype) : -1;
-        if (ggt > 0) return mat_gg(d, pre, t, ggt, m, err, acct, part, np, cols);
+        if (ggt > 0) return mat_gg(d, pre, t, ggt, m, err, acct, part, np, cols, rot);
         if (t.shape.size() != 2 || (q8 && t.shape[1] % 32 != 0)) {
             err = pre + ": a " + t.dtype + " tensor that is not a matrix";
             return false;
@@ -2469,7 +2608,12 @@ struct Model::Impl {
             return false;
         }
         if (np > 1) {
-            const int whole = cols ? n : k, wd = whole / np;
+            const int whole = cols ? n : k;
+            int wd = whole / np, start = part * wd;
+            if (uneven4 && np == 4 && pre.find(".ffn.shared_experts.") != std::string::npos) {
+                if (whole != g.ff) { err = pre + ": unexpected shared FFN width"; return false; }
+                split128(whole, np, part, start, wd, rot, 256);
+            }
             if (whole % np != 0 || wd % (q8 ? 32 : 8) != 0) {
                 err = pre + ": " + std::to_string(whole) + (cols ? " outputs" : " inputs") + " do not split in " +
                       std::to_string(np) + " parts";
@@ -2478,13 +2622,13 @@ struct Model::Impl {
             const size_t rb = bytes_of((size_t) k);
             std::vector<uint8_t> p;
             if (cols) {
-                p.assign(w.begin() + (long) ((size_t) part * wd * rb), w.begin() + (long) ((size_t) (part + 1) * wd * rb));
+                p.assign(w.begin() + (long) ((size_t) start * rb), w.begin() + (long) ((size_t) (start + wd) * rb));
                 n = wd;
             } else {
                 const size_t pb = bytes_of((size_t) wd);
                 p.resize((size_t) n * pb);
                 for (size_t r = 0; r < (size_t) n; ++r)
-                    std::memcpy(p.data() + r * pb, w.data() + r * rb + bytes_of((size_t) part * wd), pb);
+                    std::memcpy(p.data() + r * pb, w.data() + r * rb + bytes_of((size_t) start), pb);
                 k = wd;
             }
             w.swap(p);
@@ -2514,11 +2658,11 @@ struct Model::Impl {
     // an EXL3 matrix onto the device: whole, or (np > 1) part `part` of its columns (cols) or of its rows - a standalone
     // matrix of its own (the rotations' 128-blocks stay whole)
     // (rot: split128's - an EXL3 matrix's uneven 128-block shares going round the members; a GGUF's BF16 / Q8_0 matrix
-    // splits evenly, its groups only as wide as that goes)
+    // splits evenly except for the rotating shared FFN in experimental TP4)
     bool mat(Dev& d, const std::string& pre, x3::Mat& m, std::string& err, size_t* acct, int part = 0, int np = 1,
              bool cols = true, int rot = 0) {
         if (const Tensor* tw = pk.get(pre + ".weight"); tw != nullptr && (tw->dtype == "BF16" || tw->dtype == "Q8_0" || tw->dtype == "Q4_K" || tw->dtype == "Q5_K" || tw->dtype == "Q6_K"))
-            return mat_bf16(d, pre, *tw, m, err, acct, part, np, cols);
+            return mat_bf16(d, pre, *tw, m, err, acct, part, np, cols, rot);
         const Tensor* tr = pk.get(pre + ".trellis");
         const Tensor* su = pk.get(pre + ".suh");
         const Tensor* sv = pk.get(pre + ".svh");
@@ -2866,8 +3010,7 @@ struct Model::Impl {
                 std::memcpy(ram_part[(size_t) s][(size_t) X] + cp_lay[(size_t) l.il][(size_t) r], blob + l.lay.trellis[r] + (size_t) X * nb, nb);
         }
     }
-    // expert e (from the file) -> its blob; and member m of nm's part of a blob (gate / up rows [m n_ff / nm, ..), down
-    // inputs of the same range: in each row the blocks [m n_ff / nm / 32, ..)) and back
+    // GGUF expert slices use each member's actual FFN offset and width.
     bool read_mx(const Layer& l, int e, uint8_t* blob) const {   // (from its RAM-tier slot or copy when it has one)
         if (!l.ram.empty() && l.ram[(size_t) e] >= 0) {
             if (copy_mode) ram_to_blob(l, l.ram[(size_t) e], blob);
@@ -2884,24 +3027,28 @@ struct Model::Impl {
         return true;
     }
     void mx_blob_to_half(const Layer& l, const uint8_t* blob, int m, uint8_t* dst) const {
-        const int ffh = g.ff / l.nm;
+        const Layer& shard = member(l, m);
+        const int ffh = shard.ffn;
+        const size_t down_start = gg::type_row_bytes(gg::expert_type(l.lay, 2), shard.ff0);
         const size_t gr = gg::type_row_bytes(gg::expert_type(l.lay, 0), g.dim),
                      dr = gg::type_row_bytes(gg::expert_type(l.lay, 2), g.ff),
                      dh = gg::type_row_bytes(gg::expert_type(l.lay, 2), ffh);
         for (int r = 0; r < 2; ++r)
-            std::memcpy(dst + l.hlay.trellis[r], blob + l.lay.trellis[r] + (size_t) m * ffh * gr, (size_t) ffh * gr);
+            std::memcpy(dst + shard.hlay.trellis[r], blob + l.lay.trellis[r] + (size_t) shard.ff0 * gr, (size_t) ffh * gr);
         for (size_t row = 0; row < (size_t) g.dim; ++row)
-            std::memcpy(dst + l.hlay.trellis[2] + row * dh, blob + l.lay.trellis[2] + row * dr + (size_t) m * dh, dh);
+            std::memcpy(dst + shard.hlay.trellis[2] + row * dh, blob + l.lay.trellis[2] + row * dr + down_start, dh);
     }
     void mx_half_to_blob(const Layer& l, const uint8_t* src, int m, uint8_t* blob) const {
-        const int ffh = g.ff / l.nm;
+        const Layer& shard = member(l, m);
+        const int ffh = shard.ffn;
+        const size_t down_start = gg::type_row_bytes(gg::expert_type(l.lay, 2), shard.ff0);
         const size_t gr = gg::type_row_bytes(gg::expert_type(l.lay, 0), g.dim),
                      dr = gg::type_row_bytes(gg::expert_type(l.lay, 2), g.ff),
                      dh = gg::type_row_bytes(gg::expert_type(l.lay, 2), ffh);
         for (int r = 0; r < 2; ++r)
-            std::memcpy(blob + l.lay.trellis[r] + (size_t) m * ffh * gr, src + l.hlay.trellis[r], (size_t) ffh * gr);
+            std::memcpy(blob + l.lay.trellis[r] + (size_t) shard.ff0 * gr, src + shard.hlay.trellis[r], (size_t) ffh * gr);
         for (size_t row = 0; row < (size_t) g.dim; ++row)
-            std::memcpy(blob + l.lay.trellis[2] + row * dr + (size_t) m * dh, src + l.hlay.trellis[2] + row * dh, dh);
+            std::memcpy(blob + l.lay.trellis[2] + row * dr + down_start, src + shard.hlay.trellis[2] + row * dh, dh);
     }
 
     bool expert_layout(Layer& l, std::string& err) {
@@ -3127,7 +3274,7 @@ struct Model::Impl {
             }
             cudaSetDevice(devs[0].id);
         }
-        // the groups' width: o.tp, less while the experts' blocks do not split in it (a member takes n_ff / tp of each
+        // By default, narrow TP until the experts split evenly (each member takes n_ff / tp of each
         // expert: the down's inputs in whole blocks - a GGUF's 256-value types split n_ff 2304 in 1, 3 or 9 parts)
         int tp = o.tp;
         if (pk.gguf && tp > 1) {
@@ -3140,7 +3287,13 @@ struct Model::Impl {
                 const int ty = gg_type_of(kv.second.dtype);
                 if (ty >= 0) blk = std::max(blk, ty == gg::kTypeMXFP4 ? gg::type_block(ty) : std::max(256, gg::type_block(ty)));
             }
-            while (tp > 1 && (g.ff % tp != 0 || (g.ff / tp) % blk != 0 || (g.ff / tp) % (std::getenv("DS4_TP_ALIGN") ? std::atoi(std::getenv("DS4_TP_ALIGN")) : 128) != 0 || g.heads % tp != 0 ||
+            const char* request4 = std::getenv("DS4_UNEVEN_TP4");
+            uneven4 = request4 && std::string(request4) == "1" && tp == 4 && devs.size() == 4 &&
+                      g.ff == 2304 && blk == 256 && g.heads % 4 == 0 && g.o_groups % 4 == 0 &&
+                      !std::getenv("DS4_TP_ALIGN") && o.gpu_mode == "split";
+            if (uneven4)
+                std::fprintf(stderr, "ds4: experimental TP4, rotating 3+2+2+2 whole 256-value blocks\n");
+            while (!uneven4 && tp > 1 && (g.ff % tp != 0 || (g.ff / tp) % blk != 0 || (g.ff / tp) % (std::getenv("DS4_TP_ALIGN") ? std::atoi(std::getenv("DS4_TP_ALIGN")) : 128) != 0 || g.heads % tp != 0 ||
                               g.o_groups % tp != 0))
                 --tp;
             if (tp != o.tp)
@@ -3567,9 +3720,7 @@ struct Model::Impl {
                 c.dev = groups[(size_t) l.grp].mem[(size_t) m];
                 l.mates.push_back(std::move(c));
             }
-            // each member's FFN columns and its part of an expert's layout: an EXL3 expert's in whole 128-blocks, as even
-            // as they go (split128, the odd blocks going round the members layer by layer); a GGUF's in even shares (its
-            // groups are only as wide as its experts' blocks split evenly: mx_blob_to_half's n_ff / nm)
+            // Rotate whole blocks for EXL3 and opt-in TP4 GGUF. Keep equal GGUF shares otherwise.
             const bool gguf_x = l.lay.fmt == gg::kFmtMXFP4;
             for (int m = 0; m < l.nm; ++m) {
                 Layer& x = member(l, m);
@@ -3578,7 +3729,9 @@ struct Model::Impl {
                 x.ah0 = ha < 0 ? 0 : ha * x.ahn;
                 x.ogn = ha < 0 ? 0 : g.o_groups / na;
                 x.og0 = ha < 0 ? 0 : ha * x.ogn;
-                if (gguf_x) {
+                if (gguf_x && uneven4 && l.nm == 4) {
+                    split128(g.ff, l.nm, m, x.ff0, x.ffn, l.il % l.nm, 256);
+                } else if (gguf_x) {
                     x.ffn = g.ff / l.nm;
                     x.ff0 = m * x.ffn;
                 } else
@@ -3711,13 +3864,28 @@ struct Model::Impl {
         }
         for (Group& G : groups) {
             G.ar.nm = (int) G.mem.size();
+#ifdef __linux__
+            const char* env = std::getenv("DS4_NUMA_MODE");
+            if (env && groups.size() == 1 && comm_topology(G)) {
+                comm_mode = std::atoi(env) & 6;
+            }
+#endif
+            auto map_ar = [&](float*& dst, size_t count, bool rows) {
+#ifdef __linux__
+                if (comm_mode & 2) {
+                    if (comm_alloc(dst, count, rows)) return true;
+                    fprintf(stderr, "ds4: NUMA allocation fallback\n");
+                }
+#endif
+                return hmap(dst, count, err);
+            };
             G.ar.slots = 4;
             G.ar.stride = (size_t) kWin * g.dim;
-            if (G.ar.nm > 1 && (!hmap(G.ar.data, (size_t) G.ar.nm * G.ar.slots * G.ar.stride, err) ||
+            if (G.ar.nm > 1 && (!map_ar(G.ar.data, (size_t) G.ar.nm * G.ar.slots * G.ar.stride, true) ||
                                 !hmap(G.ar.flags, (size_t) G.ar.nm * G.ar.slots * 32, err)))
                 return false;
             // three members or more: the reduce-scatter's sums and its per-block flags (allreduce)
-            if (G.ar.nm > 2 && (!hmap(G.ar.sums, (size_t) G.ar.slots * G.ar.stride, err) ||
+            if (G.ar.nm > 2 && (!map_ar(G.ar.sums, (size_t) G.ar.slots * G.ar.stride, false) ||
                                 !hmap(G.ar.bflags, (size_t) 2 * G.ar.nm * G.ar.slots * kArBlocks * 8, err)))
                 return false;
             if (G.ar.nm > 1 && &G == &groups[(size_t) devs[(size_t) head_dev].grp] &&
@@ -3727,11 +3895,11 @@ struct Model::Impl {
             G.arb = G.ar;   // (a chunk's: two slots of chunk rows)
             G.arb.slots = 2;
             G.arb.stride = (size_t) chunk * g.dim;
-            if (chunk > 0 && G.arb.nm > 1 && (!hmap(G.arb.data, (size_t) G.arb.nm * G.arb.slots * G.arb.stride, err) ||
+            if (chunk > 0 && G.arb.nm > 1 && (!map_ar(G.arb.data, (size_t) G.arb.nm * G.arb.slots * G.arb.stride, true) ||
                                               !hmap(G.arb.flags, (size_t) G.arb.nm * G.arb.slots * 32, err)))
                 return false;
             if (chunk > 0 && G.arb.nm > 2 &&
-                (!hmap(G.arb.sums, (size_t) G.arb.slots * G.arb.stride, err) ||
+                (!map_ar(G.arb.sums, (size_t) G.arb.slots * G.arb.stride, false) ||
                  !hmap(G.arb.bflags, (size_t) 2 * G.arb.nm * G.arb.slots * kArBlocks * 8, err)))
                 return false;
             if (G.ar.nm == 2) {
@@ -3740,6 +3908,9 @@ struct Model::Impl {
                     std::fprintf(stderr, "ds4: group %zu dual-Blackwell fused AllReduce enabled (%s, max_rows=%d)\n",
                                  (size_t) (&G - groups.data()), G.tp_ar.transport_name(), max_ar_rows);
             }
+#ifdef __linux__
+            G.ar.tuned = G.arb.tuned = (comm_mode & 4) != 0;
+#endif
         }
         if (g.n_mtp > 0) {
             if (!halloc(h_taps, (size_t) tap_cap * g.d_targets.size() * g.dim, err)) return false;
@@ -4100,7 +4271,7 @@ struct Model::Impl {
                                 if (member(l, m).dev == (int) di) {
                                     // (a group's members: each its share of the down's blocks in every row)
                                     fl = fl && l.lay.fmt == gg::kFmtMXFP4 &&
-                                         (l.nm == 1 || (flow_tp && (g.ff / l.nm) %
+                                         (l.nm == 1 || (flow_tp && member(l, m).ffn %
                                                         std::max(1, gg::type_block(gg::expert_type(l.lay, 2))) == 0));
                                     n_exp_max = std::max(n_exp_max, l.n_exp);
                                 }
@@ -4202,6 +4373,17 @@ struct Model::Impl {
                 workers.push_back(std::make_unique<Worker>());
                 workers.back()->start();
             }
+#ifdef DS4_HAS_TP4_DECODE
+        if (comm_mode == 6 && g.hc == 4 && g.dim == 5120 && g.vocab == 129280 &&
+            !std::getenv("DS4_AR_F16") && !dump_s && !dump_l && par) {
+            resident4 = peer_devs.empty() && !trace_f && ahead_mode == 0 &&
+                std::all_of(L.begin(), L.end(), [](const Layer& l) {
+                    return l.n_exp > 0 && l.n_vram == l.n_exp && l.n_main == l.n_exp && l.vram_tab;
+                });
+            if (auto* v = std::getenv("DS4_DECODE")) decode_mask = std::atoi(v) & 511;
+            std::fprintf(stderr,"ds4: decode mask=%d resident=%d ahead=%d\n",decode_mask,(int)resident4,ahead_mode);
+        }
+#endif
         tune_lane();   // (before calibrate_paths: its CPU-lane speed is the chosen pools')
         calibrate_paths();
         lane_setup();
@@ -4452,7 +4634,7 @@ struct Model::Impl {
     void chunk_dims(Chunk& c, int nm) const {
         const int NHL = g.heads / head_members(nm), HQ = NHL * g.hd, OG = g.o_groups / head_members(nm);
         int FF = 0, ff0_ = 0;
-        split128(g.ff, nm, 0, ff0_, FF);
+        split128(g.ff, nm, 0, ff0_, FF, 0, uneven4 && nm == 4 ? 256 : 128);
         c.HQ = HQ, c.OG = OG, c.FF = FF;
         c.A = std::max(64, (int) (((size_t) 8 << 20) / (size_t) HQ) / 64 * 64);
         const TightVramProfile tp_ai = tight_prof();
@@ -4806,14 +4988,16 @@ struct Model::Impl {
                         ok = ok && cudaMemcpyAsync(dst + l.lay.trellis[r], mat_r(r), mx_part_bytes(l, r),
                                                    cudaMemcpyHostToDevice, cs) == cudaSuccess;
             } else {
-                const int ffh = g.ff / l.nm;
+                const Layer& shard = member(l, m);
+                const int ffh = shard.ffn;
+                const size_t down_start = gg::type_row_bytes(gg::expert_type(l.lay, 2), shard.ff0);
                 const size_t gr = gg::type_row_bytes(gg::expert_type(l.lay, 0), g.dim),
                              dr = gg::type_row_bytes(gg::expert_type(l.lay, 2), g.ff),
                              dh = gg::type_row_bytes(gg::expert_type(l.lay, 2), ffh);
                 for (int r = 0; r < 2; ++r)
-                    ok = ok && cudaMemcpyAsync(dst + l.hlay.trellis[r], mat_r(r) + (size_t) m * ffh * gr,
+                    ok = ok && cudaMemcpyAsync(dst + shard.hlay.trellis[r], mat_r(r) + (size_t) shard.ff0 * gr,
                                                (size_t) ffh * gr, cudaMemcpyHostToDevice, cs) == cudaSuccess;
-                ok = ok && cudaMemcpy2DAsync(dst + l.hlay.trellis[2], dh, mat_r(2) + (size_t) m * dh, dr, dh,
+                ok = ok && cudaMemcpy2DAsync(dst + shard.hlay.trellis[2], dh, mat_r(2) + down_start, dr, dh,
                                              (size_t) g.dim, cudaMemcpyHostToDevice, cs) == cudaSuccess;
             }
             if (!ok) err = "streaming layer " + std::to_string(l.il) + " expert " + std::to_string(e) + " failed";
@@ -5042,15 +5226,13 @@ struct Model::Impl {
     }
     size_t flow_stride() const { return flow_region(0) + flow_region(1) + flow_region(2); }
     static Chunk::Item& fit(Chunk& c, size_t i) { return c.items[i - c.base]; }
-    // what member m of l's group reads of matrix r of an expert: gate / up its rows [m n_ff / nm, ..) - one run, from
-    // this offset in the matrix, this long; the down the whole matrix (its part, the blocks [m n_ff / nm / 32, ..) of
-    // every row, is DMA'd out of it row by row); alone (nm 1) every matrix whole
+    // Gate/up use member-specific row ranges. Down is sliced per row after reading.
     size_t mx_read_off(const Layer& l, int m, int r) const {
-        return r < 2 && l.nm > 1 ? (size_t) m * (size_t) (g.ff / l.nm) * gg::type_row_bytes(gg::expert_type(l.lay, r), g.dim)
+        return r < 2 && l.nm > 1 ? (size_t) member(l, m).ff0 * gg::type_row_bytes(gg::expert_type(l.lay, r), g.dim)
                                  : 0;
     }
-    size_t mx_read_len(const Layer& l, int r) const {
-        return r < 2 && l.nm > 1 ? (size_t) (g.ff / l.nm) * gg::type_row_bytes(gg::expert_type(l.lay, r), g.dim)
+    size_t mx_read_len(const Layer& l, int m, int r) const {
+        return r < 2 && l.nm > 1 ? (size_t) member(l, m).ffn * gg::type_row_bytes(gg::expert_type(l.lay, r), g.dim)
                                  : mx_part_bytes(l, r);
     }
     // the device's member index in L0's group (0 alone)
@@ -5329,7 +5511,7 @@ struct Model::Impl {
                     j.fd = pf != os::kBadFd ? pf : pk.fds[(size_t) l.mx_file[r]];
                     j.dfd = pk.dfds.empty() || c.buffered ? os::kBadFd : pk.dfds[(size_t) l.mx_file[r]];
                     j.off = l.mx_off[r] + (uint64_t) it.e * l.mx_stride[r] + mx_read_off(l, it.mi, r);
-                    j.len = mx_read_len(l, r);
+                    j.len = mx_read_len(l, it.mi, r);
                     j.dst = sb;
                     j.left = &it.left;
                     j.bad = &it.bad;
@@ -5362,7 +5544,8 @@ struct Model::Impl {
             if (c.n_dma >= R) CK(cudaStreamWaitEvent(c.cs, c.ring_free[r], 0));
             const Layer& l = L[(size_t) it.il];
             uint8_t* dst = c.ring + r * c.ring_stride;
-            const x3::ExpertLayout& lay = l.nm > 1 ? l.hlay : l.lay;
+            const Layer& shard = member(l, it.mi);
+            const x3::ExpertLayout& lay = l.nm > 1 ? shard.hlay : l.lay;
             if (it.direct) {   // (already in the slot)
                 CK(cudaEventRecord(c.ring_fill[r], c.cs));
                 c.stream_bytes += (double) unit(l);
@@ -5370,11 +5553,11 @@ struct Model::Impl {
                 continue;
             }
             for (int p = 0; p < 2; ++p)
-                CK(cudaMemcpyAsync(dst + lay.trellis[p], it.src[p], mx_read_len(l, p), cudaMemcpyHostToDevice, c.cs));
+                CK(cudaMemcpyAsync(dst + lay.trellis[p], it.src[p], mx_read_len(l, it.mi, p), cudaMemcpyHostToDevice, c.cs));
             if (l.nm > 1) {   // (the down's part: in each of its rows the member's blocks)
                 const int t2 = gg::expert_type(l.lay, 2);
-                const size_t dr = gg::type_row_bytes(t2, g.ff), dh = gg::type_row_bytes(t2, g.ff / l.nm);
-                CK(cudaMemcpy2DAsync(dst + lay.trellis[2], dh, it.src[2] + (size_t) it.mi * dh, dr, dh, (size_t) g.dim,
+                const size_t dr = gg::type_row_bytes(t2, g.ff), dh = gg::type_row_bytes(t2, shard.ffn);
+                CK(cudaMemcpy2DAsync(dst + lay.trellis[2], dh, it.src[2] + gg::type_row_bytes(t2, shard.ff0), dr, dh, (size_t) g.dim,
                                      cudaMemcpyHostToDevice, c.cs));
             } else
                 CK(cudaMemcpyAsync(dst + lay.trellis[2], it.src[2], mx_part_bytes(l, 2), cudaMemcpyHostToDevice, c.cs));
@@ -6398,8 +6581,8 @@ struct Model::Impl {
                         const Layer& x = member(l, m);
                         cudaSetDevice(devs[(size_t) x.dev].id);
                         if (l.nm > 1) blob_to_half(l, stage, m, stage2);
-                        ok = cudaMemcpy(sat(l, x, l.slot[(size_t) e], unit(l)), l.nm > 1 ? stage2 : stage,
-                                        unit(l), cudaMemcpyHostToDevice) == cudaSuccess;
+                        ok = cudaMemcpy(sat(l, x, l.slot[(size_t) e], unit(x)), l.nm > 1 ? stage2 : stage,
+                                        unit(x), cudaMemcpyHostToDevice) == cudaSuccess;
                     }
                     if (!ok) {
                         std::lock_guard<std::mutex> lk(emu);
@@ -11897,7 +12080,8 @@ struct Model::Impl {
         init_pre(d.pre, T, d.st);
         WinPlan dp;   // (window attention alone: the mailbox seqs)
         dp.async = !sync_decode && T <= async_max_t;
-        for (int i = 0; i < g.n_mtp && dp.async; ++i) {
+        dp.resident_route = (decode_mask & 2) && resident4;
+        for (int i = 0; i < g.n_mtp && dp.async && !dp.resident_route; ++i) {
             const int il = g.nl + i;
             dp.seq[il] = ++seq_issued;
             layer_of[dp.seq[il] % kRing].store(il, std::memory_order_release);
@@ -12103,7 +12287,8 @@ struct Model::Impl {
         embed(d.emb_rows, NR, d.h, D, H, d.st);
         init_pre(d.pre, NR, d.st);
         dp.async = par || !sync_decode;   // (a multi step's rows always on the async path)
-        for (int i = 0; i < g.n_mtp && dp.async; ++i) {
+        dp.resident_route = (decode_mask & 2) && resident4;
+        for (int i = 0; i < g.n_mtp && dp.async && !dp.resident_route; ++i) {
             const int il = g.nl + i;
             dp.seq[il] = ++seq_issued;
             layer_of[dp.seq[il] % kRing].store(il, std::memory_order_release);
@@ -14334,6 +14519,7 @@ struct Model::Impl {
     // the window's plan, in window order (the indexer's and the candidate source's sizes carry from window to window)
     // (wp.nrow > 0: a multi step's rows, row t at wp.rpos[t] - decoded tokens, never a picture's)
     void plan_window(int64_t p0, int T, WinPlan& wp) {
+        wp.resident_route = (decode_mask & 2) && resident4;
         wp.par = par;
         // (a multi step's rows always on the async path, whatever their count: its verify windows reach 16 rows, and the
         //  host-routed path's sums for them were not its own decode's; Project Maya #611)
@@ -14359,7 +14545,7 @@ struct Model::Impl {
                 }
                 for (int t = 0; t < T; ++t) wp.topk[il][t] = cur_topk_n[t];
             }
-            if (wp.async) {
+            if (wp.async && !wp.resident_route) {
 #if DS4_HAS_SM120_WAVE2
                 if (T == 1 && wp.nrow == 0 && overlap_layer_ready(il)) {
                     wp.seq[il] = 0u;
@@ -14485,10 +14671,11 @@ struct Model::Impl {
 
     int head_nm() const { return (int) groups[(size_t) devs[(size_t) head_dev].grp].mem.size(); }
     // the head's columns on member mi of its group of nm: an EXL3 head's split128 of the vocabulary (mat's), a GGUF's
-    // BF16 / Q8_0 head's even shares (mat_bf16's) - head_share's, its gather's and the markov steps' rows
+    // BF16 / Q8_0 / K-quant head's even shares (mat_bf16 and mat_gg) - head_share's, its gather's and the markov steps' rows
     void head_cols(int nm, int mi, int& v0, int& vn) const {
         const Tensor* tw = pk.get("head.weight");
-        if (tw != nullptr && (tw->dtype == "BF16" || tw->dtype == "Q8_0")) {
+        if (tw != nullptr && (tw->dtype == "BF16" || tw->dtype == "Q8_0" ||
+                              tw->dtype == "Q4_K" || tw->dtype == "Q5_K" || tw->dtype == "Q6_K")) {
             vn = g.vocab / nm;
             v0 = mi * vn;
         } else
@@ -14537,6 +14724,13 @@ struct Model::Impl {
             xfer_put(x, flag(mi), seq, d.xcnt, d.st);
             return true;
         }
+#ifdef DS4_HAS_TP4_DECODE
+        if ((decode_mask & 8) && nm == 4 && vn == Vmax && 4*vn == V && vn % 4 == 0) {
+            gather_head4(d.logits, stage(1), flag(1), rows, vn, seq, d.st);
+            set_flag(G.lg_ack + (size_t) slot * 32, seq, d.st);
+            return true;
+        }
+#endif
         for (int m = 1; m < nm; ++m) {
             int m0 = 0, mn = 0;
             head_cols(nm, m, m0, mn);
@@ -15202,6 +15396,26 @@ struct Model::Impl {
         const int nm = L0.nm;
         const int D = g.dim, H = g.hc, HD = g.hd, NHL = l.ahn, HQ = NHL * HD, OG = l.ogn, FF = l.ffn;
         const ArGroup& ag = groups[(size_t) L0.grp].ar;
+        const bool paired = (decode_mask & 4) && wp.async;
+        // A true result means the attention residual and the FFN input are already in place.
+        auto reduce_post = [&](float* values, const float* post, const float* comb, bool attention = false) {
+#ifdef DS4_HAS_TP4_DECODE
+            if ((decode_mask & 1) && nm == 4 && T <= 6 && ag.tuned && ag.slots >= 2) {
+                fused_post4(values, d.h, post, comb, d.h2, T, ag, mi, ++d.ar_seq, (decode_mask & 16) != 0, s);
+                return false;
+            }
+#endif
+            if (nm > 1) group_allreduce(groups[(size_t) L0.grp], values, T, D, ag, mi, d.ar_seq, d.xcnt, s);
+#if DS4_HAS_SM120_WAVE2
+            if (attention && H == 1 && (T == 1 || T == 4 || T == 8) && dump_l == nullptr && dump_s == nullptr &&
+                sm120::residual_norm_q8(d.h, values, nullptr, nullptr, l.ffn_norm, d.x, T, D, g.eps, s, true))
+                return true;
+#else
+            (void) attention;
+#endif
+            hc_post(values, d.h, post, comb, D, H, T, d.h2, s);
+            return false;
+        };
         const float* freqs = l.ratio ? d.freqs_comp : d.freqs_win;
         if (ds4_dbg("DS4_DBG_SLOTS") && l.il < 2 && l.lay.fmt == gg::kFmtMXFP4) {   // DBG: a resident expert's bytes against its file's
             ds4_metal_flush();
@@ -15287,6 +15501,13 @@ struct Model::Impl {
         hc_mix_split(d.h, l.hca_fn, H * D, (2 + H) * H, T, g.eps, d.mix, l.hca_scale, l.hca_base, H,
                      g.sinkhorn, g.hc_eps, d.a_pre, d.a_post, d.a_comb, s);
 #else
+#ifdef DS4_HAS_TP4_DECODE
+        if (paired) {
+            hc_mix(d.h, l.hca_fn, H * D, (2 + H) * H, T, g.eps, d.mix, s);
+            split_norm4(d.h, d.pre, l.attn_norm, T, g.eps, d.x, d.mix, l.hca_scale, l.hca_base,
+                        g.sinkhorn, g.hc_eps, d.a_pre, d.a_post, d.a_comb, s);
+        } else
+#endif
         hc_mix_split(d.h, l.hca_fn, H * D, (2 + H) * H, T, g.eps, d.mix, d.hccnt, l.hca_scale, l.hca_base, H, g.sinkhorn, g.hc_eps,
                      d.a_pre, d.a_post, d.a_comb, s);
 #endif
@@ -15294,7 +15515,7 @@ struct Model::Impl {
         dump_sub(d, "a_pre", l.il, p0, T, d.a_pre, (size_t) T * 8 * 4);
         dump_sub(d, "a_post", l.il, p0, T, d.a_post, (size_t) T * 8 * 4);
         dump_sub(d, "a_comb", l.il, p0, T, d.a_comb, (size_t) T * 64 * 4);
-        hc_pre_norm(d.h, d.pre, l.attn_norm, D, H, T, g.eps, d.x, s);
+        if (!paired) hc_pre_norm(d.h, d.pre, l.attn_norm, D, H, T, g.eps, d.x, s);
         dump_sub(d, "pre_in", l.il, p0, T, d.pre, (size_t) T * 8 * 4);
         dump_sub(d, "attn_x", l.il, p0, T, d.x, (size_t) T * D * 4);
         {
@@ -15381,185 +15602,196 @@ struct Model::Impl {
             if (!mv(d, {job(l.wo_b, d.oa, d.ao, T, (size_t) OG * g.o_lora, D)}, err)) return false;
         } else CK(cudaMemsetAsync(d.ao, 0, (size_t) T * D * sizeof(*d.ao), s));   // (no heads: nothing to add)
         dump_sub(d, "ao", l.il, p0, T, d.ao, (size_t) T * D * 4);
-        if (nm > 1) group_allreduce(groups[(size_t) L0.grp], d.ao, T, D, ag, mi, d.ar_seq, d.xcnt, s);
-        bool fused_res_norm = false;
-#if DS4_HAS_SM120_WAVE2
-        // Task 17: fused residual_add + pre-RMSNorm + Q8_1 (PDL) for single-stream H==1 layers (mHC H==4 uses hc_post).
-        if (H == 1 && (T == 1 || T == 4 || T == 8) && dump_l == nullptr && dump_s == nullptr) {
-            fused_res_norm = sm120::residual_norm_q8(d.h, d.ao, nullptr, nullptr, l.ffn_norm, d.x, T, D, g.eps, s, true);
-        }
-#endif
+        const bool fused_res_norm = reduce_post(d.ao, d.a_post, d.a_comb, true);
         if (!fused_res_norm) {
-            hc_post(d.ao, d.h, d.a_post, d.a_comb, D, H, T, d.h2, s);
             std::swap(d.h, d.h2);
             if (dump_l != nullptr && mi == 0) dump_layer(d, d.h, 1000 + l.il, p0, T);   // (DS4_DUMP_L: after the attention)
             dump_sub(d, "h_attn", l.il, p0, T, d.h, (size_t) T * H * D * 4);
-            prof_mark(d, 1);
-            // the MoE
-#if defined(STRATA_METAL)
-            hc_mix_split(d.h, l.hcf_fn, H * D, (2 + H) * H, T, g.eps, d.mix, l.hcf_scale, l.hcf_base, H,
-                         g.sinkhorn, g.hc_eps, d.f_pre, d.f_post, d.f_comb, s);
-#else
-            hc_mix_split(d.h, l.hcf_fn, H * D, (2 + H) * H, T, g.eps, d.mix, d.hccnt, l.hcf_scale, l.hcf_base, H, g.sinkhorn, g.hc_eps,
-                         d.f_pre, d.f_post, d.f_comb, s);
-#endif
-            hc_pre_norm(d.h, d.a_pre, l.ffn_norm, D, H, T, g.eps, d.x, s);
-        } else {
-            prof_mark(d, 1);
         }
-        dump_sub(d, "f_pre", l.il, p0, T, d.f_pre, (size_t) T * 8 * 4);
-        dump_sub(d, "f_post", l.il, p0, T, d.f_post, (size_t) T * 8 * 4);
-        dump_sub(d, "f_comb", l.il, p0, T, d.f_comb, (size_t) T * 64 * 4);
-        dump_sub(d, "ffn_x", l.il, p0, T, d.x, (size_t) T * D * 4);
-        if (wp.async) {
-#if DS4_HAS_SM120_WAVE2
-            // Task 15: Blackwell OverlappedMoe (resident VRAM hits + PCIe-pulled pinned misses in one captured CUDA graph).
-            if (T == 1 && wp.nrow == 0 && wp.seq[l.il] == 0u && overlap_layer_ready(l.il)) {
-                gemv_f32(l.gate_w, d.x, l.n_exp, D, 1, d.glog, 1024, s);
-                if (!mv(d, {job(l.s1, d.x, d.sg, 1, D, FF), job(l.s3, d.x, d.su, 1, D, FF)}, err)) return false;
-                swiglu(d.sg, d.su, FF, g.lim, d.sh, s);
-                if (!mv(d, {job(l.s2, d.sh, d.sh_out, 1, FF, D)}, err)) return false;
-                const bool use_vl = (l.gate_bias_vl != nullptr && !l.mtp && wp.vl != 0u);
-                if (!sm120::overlap_run_layer_t1(overlap_runner, l.il, d.glog, d.x, d.sh_out, d.moe_out, use_vl, s)) {
-                    err = "sm120 OverlappedMoe layer " + std::to_string(l.il) + " failed";
-                    return false;
-                }
-                st.experts += l.k_exp;
-                hc_post(d.moe_out, d.h, d.f_post, d.f_comb, D, H, 1, d.h2, s);
-                std::swap(d.h, d.h2);
-                CK(cudaMemcpyAsync(d.pre, d.f_pre, 8 * 4, cudaMemcpyDeviceToDevice, s));
-                prof_mark(d, 5);
-                return true;
-            }
+        prof_mark(d, 1);
+        const int tune = wp.resident_route && paired && !wp.vl ? decode_mask : 0;
+        auto ffn = [&]() -> bool {
+            if (!fused_res_norm) {
+                // the MoE
+#if defined(STRATA_METAL)
+                hc_mix_split(d.h, l.hcf_fn, H * D, (2 + H) * H, T, g.eps, d.mix, l.hcf_scale, l.hcf_base, H,
+                             g.sinkhorn, g.hc_eps, d.f_pre, d.f_post, d.f_comb, s);
+#else
+#ifdef DS4_HAS_TP4_DECODE
+                if (paired) {
+                    hc_mix(d.h, l.hcf_fn, H * D, (2 + H) * H, T, g.eps, d.mix, s);
+                    split_norm4(d.h, d.a_pre, l.ffn_norm, T, g.eps, d.x, d.mix, l.hcf_scale, l.hcf_base,
+                                g.sinkhorn, g.hc_eps, d.pre, d.f_post, d.f_comb, s);
+                } else
 #endif
-            // the routing goes to the service thread through the mailbox (a group's lead publishes it, the members
-            // make the same plan) while the device runs the shared expert and the VRAM experts (from the plan the
-            // router made), and waits for the answer only before the experts' sum
-            gemv_f32(l.gate_w, d.x, l.n_exp, D, T, d.glog, 1024, s);
-            const unsigned sq = wp.seq[l.il];
-            const int slot = (int) (sq % kRing);
-            const bool lead = mi == 0;
-            int na[2] = {0, 0};   // lookahead: the next layers' guesses (their gate on this FFN input), published below
-            for (int a = 1; lead && a <= std::min(2, ahead_mode); ++a) {
-                const Layer* nx = ahead_layer(L0, a);
-                if (nx == nullptr) break;
-                const int m = a == 1 ? std::max(1, std::min(kAhead1, nx->k_exp + ahead_extra)) : std::min(kPicks, nx->k_exp);
-                float* gl = d.glog_a + (size_t) (a - 1) * kWin * 1024;
-                gemv_f32(nx->gate_w, d.x, nx->n_exp, D, T, gl, 1024, s);   // (normed with the next layer's FFN
-                                                                         // weights instead: the same hit rate)
-                route_ahead(gl, nx->gate_bias, nx->n_exp, m, T, reqs + slot, (a - 1) * kAhead1, s);
-                na[a - 1] = m;
+                hc_mix_split(d.h, l.hcf_fn, H * D, (2 + H) * H, T, g.eps, d.mix, d.hccnt, l.hcf_scale, l.hcf_base, H, g.sinkhorn, g.hc_eps,
+                             d.f_pre, d.f_post, d.f_comb, s);
+#endif
+                if (!paired) hc_pre_norm(d.h, d.a_pre, l.ffn_norm, D, H, T, g.eps, d.x, s);
             }
-            route_publish(d.glog, l.gate_bias, l.n_exp, l.k_exp, T, g.route_scale, l.vram_tab, d.x, D, d.ridx, d.rw,
-                          d.plan_ptr, lead ? reqs + slot : nullptr, sq, s, l.gate_bias_vl, l.mtp ? 0u : wp.vl, na[0],
-                          na[1]);
-            if (!mv(d, {job(l.s1, d.x, d.sg, T, D, FF), job(l.s3, d.x, d.su, T, D, FF)}, err)) return false;
-            swiglu(d.sg, d.su, T * FF, g.lim, d.sh, s);
-            if (!mv(d, {job(l.s2, d.sh, d.sh_out, T, FF, D)}, err)) return false;
-            prof_mark(d, 2);
-            const x3::ExpertLayout& lay = nm > 1 ? l.hlay : l.lay;
-            if (T == 1 && moe_token_path) {
-                x3::MoeArgs ma;
-                ma.plan_ptr = d.plan_ptr;
-                ma.plan_w = d.rw;
-                ma.cpu_part = lead ? resps[slot].part[0] : nullptr;
-                ma.cpu_flag = lead ? &resps[slot].cpu[0] : nullptr;
-                ma.lay = lay;
-                ma.k = l.k_exp;
-                ma.n_embd = D;
-                ma.n_ff = FF;
-                ma.limit = g.lim;
-                const bool mx = lay.fmt == gg::kFmtMXFP4;
-                if (zc_stage_buf != nullptr && l.zc_tab != nullptr)   // (the store's experts copied to VRAM at the PCIe rate first)
-                    zc_stage(d.plan_ptr, d.ridx, l.zc_tab, l.k_exp, zc_stage_buf, zc_stride, l.blob, s);
-                // DS4_TLOG2: the expert stage's three host spans (gate/up issue, the CPU-lane wait, down issue)
-                static const bool tlog2 = ds4_dbg("DS4_TLOG2");
-                static double t_moe_gu = 0, t_moe_wait = 0, t_moe_dn = 0; static long t_moe_n = 0; static bool t_moe_reg = false;
-                if (tlog2 && !t_moe_reg) {
-                    t_moe_reg = true;
-                    std::atexit([] {
-                        std::fprintf(stderr, "tlog2: %ld stages | host ms a stage: gate_up %.2f  cpu_wait %.2f  down %.2f\n",
-                                     t_moe_n, t_moe_n ? t_moe_gu / (double) t_moe_n : 0.0,
-                                     t_moe_n ? t_moe_wait / (double) t_moe_n : 0.0,
-                                     t_moe_n ? t_moe_dn / (double) t_moe_n : 0.0);
-                    });
+            dump_sub(d, "f_pre", l.il, p0, T, d.f_pre, (size_t) T * 8 * 4);
+            dump_sub(d, "f_post", l.il, p0, T, d.f_post, (size_t) T * 8 * 4);
+            dump_sub(d, "f_comb", l.il, p0, T, d.f_comb, (size_t) T * 64 * 4);
+            dump_sub(d, "ffn_x", l.il, p0, T, d.x, (size_t) T * D * 4);
+            if (wp.async) {
+#if DS4_HAS_SM120_WAVE2
+                // Task 15: Blackwell OverlappedMoe (resident VRAM hits + PCIe-pulled pinned misses in one captured CUDA graph).
+                if (T == 1 && wp.nrow == 0 && wp.seq[l.il] == 0u && overlap_layer_ready(l.il)) {
+                    gemv_f32(l.gate_w, d.x, l.n_exp, D, 1, d.glog, 1024, s);
+                    if (!mv(d, {job(l.s1, d.x, d.sg, 1, D, FF), job(l.s3, d.x, d.su, 1, D, FF)}, err)) return false;
+                    swiglu(d.sg, d.su, FF, g.lim, d.sh, s);
+                    if (!mv(d, {job(l.s2, d.sh, d.sh_out, 1, FF, D)}, err)) return false;
+                    const bool use_vl = (l.gate_bias_vl != nullptr && !l.mtp && wp.vl != 0u);
+                    if (!sm120::overlap_run_layer_t1(overlap_runner, l.il, d.glog, d.x, d.sh_out, d.moe_out, use_vl, s)) {
+                        err = "sm120 OverlappedMoe layer " + std::to_string(l.il) + " failed";
+                        return false;
+                    }
+                    st.experts += l.k_exp;
+                    return true;
                 }
-                const double m0 = tlog2 ? now_ms() : 0.0;
-                if (mx) gg::moe_gate_up(ma, d.x, d.xg, s);
-                else x3::moe_gate_up(ma, d.x, d.xg, s);
-                const double m1 = tlog2 ? now_ms() : 0.0;
-                prof_mark(d, 3);
-                // the PCIe lane (a layer that streams): the experts the host reads for it pulled into this GPU's slots as
-                // they land, into the plan, their gate / up - all while the CPU lane computes - their down with the VRAM
-                // ones' below
-                const int lc = lead && nm == 1 && mx ? lane_class(l.il) : -1;
-                if (lc >= 0) {
-                    const LaneDev& LD = ln_dev[(size_t) l.dev];
-                    pcie::stream_fetch(ln_pull + slot, sq, LD.dflag, LD.vram, LD.stride, lane_mats(l), !LD.direct,
-                                       d.plan_ptr, LD.plan2, l.k_exp, LD.blocks, s);
-                    x3::MoeArgs m2 = ma;
-                    m2.plan_ptr = LD.plan2;
-                    gg::moe_gate_up(m2, d.x, d.xg, s);
+#endif
+                // the routing goes to the service thread through the mailbox (a group's lead publishes it, the members
+                // make the same plan) while the device runs the shared expert and the VRAM experts (from the plan the
+                // router made), and waits for the answer only before the experts' sum
+                gemv_f32(l.gate_w, d.x, l.n_exp, D, T, d.glog, 1024, s);
+                const unsigned sq = wp.seq[l.il];
+                const int slot = (int) (sq % kRing);
+                // With all experts permanently resident the mailbox would
+                // publish an empty CPU job. No sequence is reserved for it.
+                const bool lead = mi == 0 && !wp.resident_route;
+                int na[2] = {0, 0};   // lookahead: the next layers' guesses (their gate on this FFN input), published below
+                for (int a = 1; lead && a <= std::min(2, ahead_mode); ++a) {
+                    const Layer* nx = ahead_layer(L0, a);
+                    if (nx == nullptr) break;
+                    const int m = a == 1 ? std::max(1, std::min(kAhead1, nx->k_exp + ahead_extra)) : std::min(kPicks, nx->k_exp);
+                    float* gl = d.glog_a + (size_t) (a - 1) * kWin * 1024;
+                    gemv_f32(nx->gate_w, d.x, nx->n_exp, D, T, gl, 1024, s);   // (normed with the next layer's FFN
+                                                                             // weights instead: the same hit rate)
+                    route_ahead(gl, nx->gate_bias, nx->n_exp, m, T, reqs + slot, (a - 1) * kAhead1, s);
+                    na[a - 1] = m;
                 }
-                if (lead) wait_seq(&resps[slot].seq, sq, s);
-                const double m2 = tlog2 ? now_ms() : 0.0;
-                prof_mark(d, 4);
-                if (mx) gg::moe_down(ma, d.xg, d.sh_out, d.moe_out, s);
-                else x3::moe_down(ma, d.xg, d.sh_out, d.moe_out, s);
-                if (tlog2) { t_moe_gu += m1 - m0; t_moe_wait += m2 - m1; t_moe_dn += now_ms() - m2; ++t_moe_n; }
-            } else {   // each distinct expert read once for the window's tokens
-                // the PCIe lane (a layer that streams, ln_win): the window's experts the host streams pulled into this
-                // GPU's slots, their entries into the plan - the grouping below takes them as VRAM ones
-                const int lc = ln_win && T <= kWin && lead && nm == 1 && lay.fmt == gg::kFmtMXFP4 ? lane_class(l.il) : -1;
-                if (lc >= 0) {
-                    const LaneDev& LD = ln_dev[(size_t) l.dev];
-                    pcie::stream_fetch_win(ln_pull + slot, sq, LD.dflag, LD.vram, LD.stride, lane_mats(l), !LD.direct,
-                                           d.plan_ptr, T, LD.blocks, s);
+                route_publish(d.glog, l.gate_bias, l.n_exp, l.k_exp, T, g.route_scale, l.vram_tab, d.x, D, d.ridx, d.rw,
+                              d.plan_ptr, lead ? reqs + slot : nullptr, sq, s, l.gate_bias_vl, l.mtp ? 0u : wp.vl, na[0],
+                              na[1]);
+                if (!mv(d, {job(l.s1, d.x, d.sg, T, D, FF), job(l.s3, d.x, d.su, T, D, FF)}, err)) return false;
+                swiglu(d.sg, d.su, T * FF, g.lim, d.sh, s);
+                if (!mv(d, {job(l.s2, d.sh, d.sh_out, T, FF, D)}, err)) return false;
+                prof_mark(d, 2);
+                const x3::ExpertLayout& lay = nm > 1 ? l.hlay : l.lay;
+                if (T == 1 && moe_token_path) {
+                    x3::MoeArgs ma;
+                    ma.plan_ptr = d.plan_ptr;
+                    ma.plan_w = d.rw;
+                    ma.cpu_part = lead ? resps[slot].part[0] : nullptr;
+                    ma.cpu_flag = lead ? &resps[slot].cpu[0] : nullptr;
+                    ma.lay = lay;
+                    ma.k = l.k_exp;
+                    ma.n_embd = D;
+                    ma.n_ff = FF;
+                    ma.limit = g.lim;
+                    const bool mx = lay.fmt == gg::kFmtMXFP4;
+                    if (zc_stage_buf != nullptr && l.zc_tab != nullptr)   // (the store's experts copied to VRAM at the PCIe rate first)
+                        zc_stage(d.plan_ptr, d.ridx, l.zc_tab, l.k_exp, zc_stage_buf, zc_stride, l.blob, s);
+                    // DS4_TLOG2: the expert stage's three host spans (gate/up issue, the CPU-lane wait, down issue)
+                    static const bool tlog2 = ds4_dbg("DS4_TLOG2");
+                    static double t_moe_gu = 0, t_moe_wait = 0, t_moe_dn = 0; static long t_moe_n = 0; static bool t_moe_reg = false;
+                    if (tlog2 && !t_moe_reg) {
+                        t_moe_reg = true;
+                        std::atexit([] {
+                            std::fprintf(stderr, "tlog2: %ld stages | host ms a stage: gate_up %.2f  cpu_wait %.2f  down %.2f\n",
+                                         t_moe_n, t_moe_n ? t_moe_gu / (double) t_moe_n : 0.0,
+                                         t_moe_n ? t_moe_wait / (double) t_moe_n : 0.0,
+                                         t_moe_n ? t_moe_dn / (double) t_moe_n : 0.0);
+                        });
+                    }
+                    const double m0 = tlog2 ? now_ms() : 0.0;
+                    if (mx) gg::moe_gate_up(ma, d.x, d.xg, s);
+                    else x3::moe_gate_up(ma, d.x, d.xg, s);
+                    const double m1 = tlog2 ? now_ms() : 0.0;
+                    prof_mark(d, 3);
+                    // the PCIe lane (a layer that streams): the experts the host reads for it pulled into this GPU's slots as
+                    // they land, into the plan, their gate / up - all while the CPU lane computes - their down with the VRAM
+                    // ones' below
+                    const int lc = lead && nm == 1 && mx ? lane_class(l.il) : -1;
+                    if (lc >= 0) {
+                        const LaneDev& LD = ln_dev[(size_t) l.dev];
+                        pcie::stream_fetch(ln_pull + slot, sq, LD.dflag, LD.vram, LD.stride, lane_mats(l), !LD.direct,
+                                           d.plan_ptr, LD.plan2, l.k_exp, LD.blocks, s);
+                        x3::MoeArgs m2 = ma;
+                        m2.plan_ptr = LD.plan2;
+                        gg::moe_gate_up(m2, d.x, d.xg, s);
+                    }
+                    if (lead) wait_seq(&resps[slot].seq, sq, s);
+                    const double m2 = tlog2 ? now_ms() : 0.0;
+                    prof_mark(d, 4);
+                    if (mx) gg::moe_down(ma, d.xg, d.sh_out, d.moe_out, s);
+                    else x3::moe_down(ma, d.xg, d.sh_out, d.moe_out, s);
+                    if (tlog2) { t_moe_gu += m1 - m0; t_moe_wait += m2 - m1; t_moe_dn += now_ms() - m2; ++t_moe_n; }
+                } else {   // each distinct expert read once for the window's tokens
+                    // the PCIe lane (a layer that streams, ln_win): the window's experts the host streams pulled into this
+                    // GPU's slots, their entries into the plan - the grouping below takes them as VRAM ones
+                    const int lc = ln_win && T <= kWin && lead && nm == 1 && lay.fmt == gg::kFmtMXFP4 ? lane_class(l.il) : -1;
+                    if (lc >= 0) {
+                        const LaneDev& LD = ln_dev[(size_t) l.dev];
+                        pcie::stream_fetch_win(ln_pull + slot, sq, LD.dflag, LD.vram, LD.stride, lane_mats(l), !LD.direct,
+                                               d.plan_ptr, T, LD.blocks, s);
+                    }
+                    gf::MoeWin mw;
+                    mw.plan_ptr = d.plan_ptr;
+                    mw.T = T;
+                    mw.k = l.k_exp;
+                    mw.grp_ptr = d.grp_ptr;
+                    mw.grp_start = d.grp_start;
+                    mw.grp_ent = d.grp_ent;
+                    mw.n_groups = d.n_groups;
+                    gf::moe_win_group(mw, s, (tune & 64) != 0);
+                    x3::WinArgs wa;
+                    wa.grp_ptr = d.grp_ptr;
+                    wa.grp_start = d.grp_start;
+                    wa.grp_ent = d.grp_ent;
+                    wa.n_groups = d.n_groups;
+                    wa.plan_ptr = d.plan_ptr;
+                    wa.plan_w = d.rw;
+                    wa.cpu_part = lead ? &resps[slot].part[0][0] : nullptr;
+                    wa.cpu_stride = kMaxDim;
+                    wa.cpu_flag = lead ? resps[slot].cpu : nullptr;
+                    wa.wait_ptr = lead ? &resps[slot].seq : nullptr;
+                    wa.wait_val = sq;
+                    wa.x = d.x;
+                    wa.x_stride = (size_t) D;
+                    wa.h = d.xg;
+                    wa.part = d.ed;
+                    wa.sh_out = d.sh_out;
+                    wa.out = d.moe_out;
+                    wa.out_stride = (size_t) D;
+                    wa.lay = lay;
+                    wa.T = T;
+                    wa.k = l.k_exp;
+                    wa.n_embd = D;
+                    wa.n_ff = FF;
+                    wa.limit = g.lim;
+                    if (!(lay.fmt == gg::kFmtMXFP4 ? gg::win_experts(wa, s, tune) : x3::win_experts(wa, s))) {
+                        err = "exl3 win_experts failed";
+                        return false;
+                    }
                 }
-                gf::MoeWin mw;
-                mw.plan_ptr = d.plan_ptr;
-                mw.T = T;
-                mw.k = l.k_exp;
-                mw.grp_ptr = d.grp_ptr;
-                mw.grp_start = d.grp_start;
-                mw.grp_ent = d.grp_ent;
-                mw.n_groups = d.n_groups;
-                gf::moe_win_group(mw, s);
-                x3::WinArgs wa;
-                wa.grp_ptr = d.grp_ptr;
-                wa.grp_start = d.grp_start;
-                wa.grp_ent = d.grp_ent;
-                wa.n_groups = d.n_groups;
-                wa.plan_ptr = d.plan_ptr;
-                wa.plan_w = d.rw;
-                wa.cpu_part = lead ? &resps[slot].part[0][0] : nullptr;
-                wa.cpu_stride = kMaxDim;
-                wa.cpu_flag = lead ? resps[slot].cpu : nullptr;
-                wa.wait_ptr = lead ? &resps[slot].seq : nullptr;
-                wa.wait_val = sq;
-                wa.x = d.x;
-                wa.x_stride = (size_t) D;
-                wa.h = d.xg;
-                wa.part = d.ed;
-                wa.sh_out = d.sh_out;
-                wa.out = d.moe_out;
-                wa.out_stride = (size_t) D;
-                wa.lay = lay;
-                wa.T = T;
-                wa.k = l.k_exp;
-                wa.n_embd = D;
-                wa.n_ff = FF;
-                wa.limit = g.lim;
-                if (!(lay.fmt == gg::kFmtMXFP4 ? gg::win_experts(wa, s) : x3::win_experts(wa, s))) {
-                    err = "exl3 win_experts failed";
-                    return false;
-                }
+                if (lead) st.experts += (int64_t) T * l.k_exp;
             }
-            if (lead) st.experts += (int64_t) T * l.k_exp;
-            if (nm > 1) group_allreduce(groups[(size_t) L0.grp], d.moe_out, T, D, ag, mi, d.ar_seq, d.xcnt, s);
-            hc_post(d.moe_out, d.h, d.f_post, d.f_comb, D, H, T, d.h2, s);
+            return true;
+        };
+#if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+        if ((tune & 32) && !prof_on && !zc_stage_buf && !dump_s && !dump_l && !ds4_dbg("DS4_TLOG2")) {
+            auto& entry = d.ffn_graphs[{l.il, T}];
+            if (!entry.run(s, d.h, tune, d.id, l.il, T, ffn, err)) return false;
+            if (entry.exec && ++d.graph_launches == 256)
+                std::fprintf(stderr, "ds4: GPU=%d FFN graph replay confirmed\n",d.id);
+        } else
+#endif
+        if (!ffn()) return false;
+        if (wp.async) {
+            reduce_post(d.moe_out, d.f_post, d.f_comb);
             std::swap(d.h, d.h2);
-            CK(cudaMemcpyAsync(d.pre, d.f_pre, (size_t) T * 8 * 4, cudaMemcpyDeviceToDevice, s));
+            if (!paired) CK(cudaMemcpyAsync(d.pre, d.f_pre, (size_t) T * 8 * 4, cudaMemcpyDeviceToDevice, s));
             prof_mark(d, 5);
             return true;
         }

@@ -29,5 +29,5 @@ struct MoeWin {
     size_t down_off = 0;
 };
 constexpr int kMaxWinTokens = kMaxMvCols;   // the window's tokens moe_win_experts groups (16 x 8 entries)
-void moe_win_group(const MoeWin& w, cudaStream_t s);
+void moe_win_group(const MoeWin& w, cudaStream_t s, bool parallel = false);
 }  // namespace strata::dsv41k::glmf
