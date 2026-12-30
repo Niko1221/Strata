@@ -416,6 +416,7 @@ bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const Mo
             staged = true;
         }
     }
+    conversation_detail::ScopedHipCopyBatch hip_batch;
     if (!staged && !copy(c.gdn.data(), ss.gdn_state, c.gdn.size(), error)) return false;
     const auto s0 = std::chrono::steady_clock::now();
     const bool ok = [&] {
@@ -433,6 +434,9 @@ bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const Mo
         }
         return true;
     }();
+    if (ok) {
+        if (const cudaError_t fe = hip_batch.flush(); fe != cudaSuccess) return fail(error, cudaGetErrorString(fe));
+    }
     if (atr) std::fprintf(stderr, "strata parktrace: save small copies %.2f ms\n",
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - s0).count());
     return ok;
@@ -480,6 +484,7 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
                 break;
             }
     }
+    conversation_detail::ScopedHipCopyBatch hip_batch;
     if (!from_slot) {
         conversation_checkpoint_join(cgdn.data());
         if (!copy(ss.gdn_state, cgdn.data(), cgdn.size(), error)) return false;
@@ -508,6 +513,7 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
 #endif
         }
     }
+    if (const cudaError_t fe = hip_batch.flush(); fe != cudaSuccess) return fail(error, cudaGetErrorString(fe));
     const size_t tokens = c.ids.size();
     ss.ple_prev[0] = tokens >= 2 ? c.ids[tokens - 2] : -1;
     ss.ple_prev[1] = tokens >= 1 ? c.ids[tokens - 1] : -1;
@@ -711,12 +717,16 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
     struct Abandon { bool on; ~Abandon() { if (on) conversation_park_async_abandon(); } } abandon{staged};
     double kv_max = 0, kv_sum = 0;   // (STRATA_PARK_TRACE: the per-layer save time)
     const long kf0 = ptr ? conversation_trace::thread_minflt() : 0;
-    for (size_t j = 0; j < layers; ++j) {
-        const auto k0 = now();
-        if (!conversation_kv_save(captured.kv[j], owned(ss, j), g, upto, true, error,
-                                  unchanged, reused_bytes)) return false;
-        const double kt = ms(k0, now());
-        kv_sum += kt; kv_max = std::max(kv_max, kt);
+    {
+        conversation_detail::ScopedHipCopyBatch hip_batch;
+        for (size_t j = 0; j < layers; ++j) {
+            const auto k0 = now();
+            if (!conversation_kv_save(captured.kv[j], owned(ss, j), g, upto, true, error,
+                                      unchanged, reused_bytes)) return false;
+            const double kt = ms(k0, now());
+            kv_sum += kt; kv_max = std::max(kv_max, kt);
+        }
+        if (const cudaError_t fe = hip_batch.flush(); fe != cudaSuccess) return fail(error, cudaGetErrorString(fe));
     }
     const long kv_faults_total = ptr ? conversation_trace::thread_minflt() - kf0 : 0;
     if (ptr) {
@@ -1006,11 +1016,19 @@ ConversationRestore conversation_snapshot_restore(const SavedConversation& image
     if (!conversation_snapshot_validate(image, ss, g, draft, error)) return ConversationRestore::invalid;
     if (!sync(error)) return ConversationRestore::transfer_failed;
     const int64_t upto = (int64_t) image.live.ids.size();
-    for (size_t j = 0; j < owned_qsa(ss); ++j)
-        if (!conversation_kv_restore(image.kv[j], owned(ss, j), g, upto, true, error))
+    {
+        conversation_detail::ScopedHipCopyBatch hip_batch;
+        for (size_t j = 0; j < owned_qsa(ss); ++j)
+            if (!conversation_kv_restore(image.kv[j], owned(ss, j), g, upto, true, error))
+                return ConversationRestore::transfer_failed;
+        if (draft && !conversation_kv_restore(image.kv.back(), *draft, g, upto, false, error))
             return ConversationRestore::transfer_failed;
-    if ((draft && !conversation_kv_restore(image.kv.back(), *draft, g, upto, false, error)) ||
-        !conversation_checkpoint_restore(image.live, ss, g, error)) return ConversationRestore::transfer_failed;
+        if (const cudaError_t fe = hip_batch.flush(); fe != cudaSuccess) {
+            fail(error, cudaGetErrorString(fe));
+            return ConversationRestore::transfer_failed;
+        }
+    }
+    if (!conversation_checkpoint_restore(image.live, ss, g, error)) return ConversationRestore::transfer_failed;
     return ConversationRestore::restored;
 }
 
@@ -1079,11 +1097,18 @@ ConversationRestore conversation_snapshot_restore_prefix(const SavedConversation
         return ConversationRestore::invalid;
     }
     if (!sync(error)) return ConversationRestore::transfer_failed;
-    for (size_t j = 0; j < owned_qsa(ss); ++j)
-        if (!conversation_kv_restore_prefix(image.kv[j], owned(ss, j), g, captured, upto, true, error))
+    {
+        conversation_detail::ScopedHipCopyBatch hip_batch;
+        for (size_t j = 0; j < owned_qsa(ss); ++j)
+            if (!conversation_kv_restore_prefix(image.kv[j], owned(ss, j), g, captured, upto, true, error))
+                return ConversationRestore::transfer_failed;
+        if (draft && !conversation_kv_restore_prefix(image.kv.back(), *draft, g, captured, upto, false, error))
             return ConversationRestore::transfer_failed;
-    if (draft && !conversation_kv_restore_prefix(image.kv.back(), *draft, g, captured, upto, false, error))
-        return ConversationRestore::transfer_failed;
+        if (const cudaError_t fe = hip_batch.flush(); fe != cudaSuccess) {
+            fail(error, cudaGetErrorString(fe));
+            return ConversationRestore::transfer_failed;
+        }
+    }
     return ConversationRestore::restored;
 }
 } // namespace strata::core
