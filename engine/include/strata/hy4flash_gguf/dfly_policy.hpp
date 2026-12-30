@@ -84,9 +84,15 @@ public:
     void set_thinking(bool in_think) noexcept { in_think_ = in_think; }
     bool thinking() const noexcept { return in_think_; }
 
+    /// W2-6: Online-calibrated `T > 0` stochastic survival regime (independent bias & faster online step
+    /// `eta_sampled` with 0.85*T survival sharpening so T>0 never falsely stalls into 1-row steps).
+    void set_sampling_temp(float temp) noexcept;
+    float sampling_temp() const noexcept { return sampling_temp_; }
+    long sampled_updates() const noexcept { return sampled_updates_; }
+
     double p(int slot, float conf) const;   ///< calibrated, with the active regime's bias
     double rate() const;                    ///< lambda in tokens per ms; 0 before the first round
-    double bias() const { return in_think_ ? bias_think_ : bias_answer_; }
+    double bias() const { return sampling_temp_ > 0.0f ? bias_sampled_ : (in_think_ ? bias_think_ : bias_answer_); }
     double bias_think() const noexcept { return bias_think_; }
     double bias_answer() const noexcept { return bias_answer_; }
     long think_updates() const noexcept { return think_updates_; }
@@ -96,8 +102,10 @@ private:
     DflyGateConfig c_;
     DflyWindowCosts* costs_;
     bool in_think_ = false;
-    double bias_answer_ = 0.0, bias_think_ = 0.0;
-    long think_updates_ = 0, answer_updates_ = 0;
+    float sampling_temp_ = 0.0f;
+    bool sampled_inited_ = false;
+    double bias_answer_ = 0.0, bias_think_ = 0.0, bias_sampled_ = 0.0;
+    long think_updates_ = 0, answer_updates_ = 0, sampled_updates_ = 0;
     double tok_ = 0.0, ms_ = 0.0;
 };
 

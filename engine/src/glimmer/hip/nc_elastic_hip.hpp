@@ -19,7 +19,10 @@ inline uint64_t nc_vmm_granularity(int dev_id) {
     size_t g = 0;
     if (hipMemGetAllocationGranularity(&g, &prop, hipMemAllocationGranularityMinimum) != hipSuccess || g == 0)
         return 0;
-    return (uint64_t)g;
+    // Amortize HIP mapping calls when the driver reports 4 KiB pages.
+    // Keep an integral number of device pages in each allocation.
+    constexpr uint64_t target = 2ull << 20;
+    return ((target + g - 1) / g) * g;
 }
 
 inline uint64_t nc_vmm_chunk_new(int dev_id, uint64_t gran) {

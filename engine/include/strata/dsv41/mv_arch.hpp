@@ -117,14 +117,14 @@ constexpr const char* engram_format_name(EngramFormat fmt) noexcept {
     return "UNKNOWN";
 }
 
-// ---- Vision Placement Policy (< 22 GiB discrete -> CPU 0 VRAM; >= 24 GiB or UMA -> GPU) ----
+// ---- Universal ALL-GPU Dynamic Elastic Vision Policy (Auto -> GPU on ALL GPUs + UMA; 0 MiB idle via lazy lend; CPU fallback on OOM or --vision-mode cpu) ----
 enum class VisionMode : int {
     Auto = 0,
     Cpu  = 1,
     Gpu  = 2,
 };
 
-constexpr uint64_t kVisionGpuVramThresholdBytes = 22ull * 1024ull * 1024ull * 1024ull;  // < 22 GiB -> CPU, >= 22..24 GiB -> GPU
+constexpr uint64_t kVisionGpuVramThresholdBytes = 0ull;  // ALL discrete GPUs (6..96 GB) + UMA default to GPU elastic vision
 
 inline bool resolve_vision_use_gpu(VisionMode mode, uint64_t vram_bytes, bool is_uma) noexcept {
     if (mode == VisionMode::Cpu) return false;

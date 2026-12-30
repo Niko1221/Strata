@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -8,9 +9,14 @@
 namespace strata::hy4_flash {
 
 enum class VisionMode : int {
-    Auto = 0,   // CPU (0 VRAM) on discrete GPUs < 22 GiB; GPU on >= 24 GiB / UMA
+    Auto = 0,   // Universal ALL-GPU Elastic Vision (v0.2.47): GPU on all GPUs (0 MiB idle VRAM), CPU fallback on OOM
     Cpu  = 1,   // Always run SigLIP2 vision encoder on CPU (0 VRAM for weights & ViT)
     Gpu  = 2,   // Always run SigLIP2 vision encoder on GPU
+};
+
+struct VisionLendHooks {
+    std::function<bool(size_t)> borrow;
+    std::function<void()> restore;
 };
 
 const char* vision_mode_name(VisionMode m);
@@ -47,7 +53,8 @@ struct VisionPrompt {
 
 bool probe_vision(const std::string& shard, std::string& error);
 std::unique_ptr<VisionPrompt> encode_pictures(const std::string& shard, const std::string& file,
-    const std::vector<int32_t>& ids, std::string& error, VisionMode mode = VisionMode::Auto);
+    const std::vector<int32_t>& ids, std::string& error, VisionMode mode = VisionMode::Auto,
+    const VisionLendHooks& lend = {});
 
 // Internal CPU SigLIP2 vision encoder entry point (0 VRAM).
 struct CpuPictureInput {

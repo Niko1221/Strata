@@ -379,6 +379,9 @@ std::vector<std::pair<std::string, std::string>> launch_default_env(const char* 
     const char* off = g12 ? std::getenv("STRATA_GFX12_DEFAULTS") : std::getenv("STRATA_GFX1151_DEFAULTS");
     if (off != nullptr && off[0] == '0') return t;
     t = {{"STRATA_VERIFY_ASYNC_LAUNCH", "1"}};
+    // #10781: gfx12 on Windows dies in amdhip64 (0xC0000005 in a runtime thread, or HIP 719) while prompt-lookup windows are in
+    // use; with --suffix-draft 0 (no lookup windows) the same load ran clean.  Off by default here, --suffix-draft N turns it on.
+    if (g12) t.push_back({"STRATA_SUFFIX_DRAFT", "0"});
     return t;
 }
 
@@ -573,8 +576,12 @@ std::vector<std::string> apply_arch_defaults(const char* gcn_arch, bool integrat
     }
     if (!lau.empty()) {
         const bool g12 = strata::kernels::gfx_arch_is_gfx12(gcn_arch);
+        bool sfx_default = false;
+        for (const auto& k : lau) if (k == "STRATA_SUFFIX_DRAFT") sfx_default = true;
         std::fprintf(stderr, "strata: %s: the verify window's graph is launched from a helper thread (the main thread serves the doorbells meanwhile; %s=0 or STRATA_VERIFY_ASYNC_LAUNCH=0 turns it off)\n",
                      g12 ? "gfx12 (RDNA4)" : "gfx1151 (Strix Halo)", g12 ? "STRATA_GFX12_DEFAULTS" : "STRATA_GFX1151_DEFAULTS");
+        if (sfx_default)
+            std::fprintf(stderr, "strata: gfx12 (RDNA4) on Windows: prompt-lookup drafts are off by default (#10781: amdhip64 crash with lookup windows); --suffix-draft N turns them on, STRATA_SUFFIX_DRAFT=0/3 sets it, STRATA_GFX12_DEFAULTS=0 keeps the old default\n");
         set.insert(set.end(), lau.begin(), lau.end());
     }
 #if defined(__linux__)

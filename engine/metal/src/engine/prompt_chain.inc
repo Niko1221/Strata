@@ -135,8 +135,8 @@ bool Window::pc_setup(int C) {
                 if ((vg || vd) && vms_ok) { b.v7gu = vg; b.v7dn = vd; b.ms = vms; }
             }
         }
-    } else if (!sx_on_ && !(std::getenv("STRATA_PROMPT_V6TG") && std::string(std::getenv("STRATA_PROMPT_V6TG")) == "0")) {
-        // M1-M4 (!k4): threadgroup-staged ragged-tile expert GEMMs (mm_gu6_tg / mm_down6_tg, MS=4 weight reuse)
+    } else if (!sx_on_ && cx_->supports_metal4() && !(std::getenv("STRATA_PROMPT_V6TG") && std::string(std::getenv("STRATA_PROMPT_V6TG")) == "0")) {
+        // M1-M4 on Metal 4 (!k4): threadgroup-staged ragged-tile expert GEMMs (mm_gu6_tg / mm_down6_tg, MS=4 weight reuse; Metal 4 MPP only)
         auto kq_ok = [](int t) { return t == ref::Q4_K || t == ref::Q5_K || t == ref::Q6_K; };
         bool ok = true;
         for (int l = 0; l < G_NL && ok; ++l) {
@@ -450,6 +450,9 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
     };
     const int hp = hp_;
     int gi = 0, qi = 0;
+#if defined(STRATA_Q4_LITE)
+    std::vector<int> pcuts;
+#endif
     for (int l = 0; l < G_NL; ++l) {
         const std::string bl = "blk." + std::to_string(l) + ".";
         hc_read(bl + "hc_attn", l > 0 && !(l == 1 && ple_on_));
@@ -605,6 +608,9 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
         const uint32_t nh = (uint32_t) nT * NFF;
         D(P_(b.lib, "swiglu_h"), {mtl::Arg::B(b.gsh), mtl::Arg::B(b.ush), mtl::Arg::B(b.hh), mtl::Arg::V(nh)}, (nh + 255) / 256, 1, 256, 1, false);
         rot16(b.hh, NFF);
+#if defined(STRATA_Q4_LITE)
+        if (sx_stream_) pcuts.push_back((int) ds.size());
+#endif
         if (sx_on_) {
             // Qwen4 .strata routed experts for the chunk: pair kernels (q4m_moe.metal) on the router's ids / weights, the weighted sum into yr;
             // the shared expert and moe_out below are the GGUF path's
@@ -874,7 +880,20 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
     // the allowance.  Cleared right after, so every later step keeps the ordinary limit.
     static const bool graph_on = !(std::getenv("STRATA_PROMPT_GRAPH") && std::string(std::getenv("STRATA_PROMPT_GRAPH")) == "0");
     strata::core::progress_allow(30 + nT / 8);
+#if defined(STRATA_Q4_LITE)
+    double g = 0.0;
+    if (sx_stream_ && !pcuts.empty()) {
+        struct PcutCtx { Window* w; const int32_t* ids; int n; } pctx{this, b.ids.as<int32_t>(), nT * TOPK};
+        g = cx_->run_graph_seg(ds, pcuts, [](void* u, int s) {
+            auto* c = (PcutCtx*) u;
+            c->w->sx_st_->ensure_layer(s, c->ids, c->n, c->w->sxd_.as<strata_metal::SxDescH>());
+        }, &pctx);
+    } else {
+        g = graph_on ? cx_->run_graph(ds) : cx_->run(ds);
+    }
+#else
     const double g = graph_on ? cx_->run_graph(ds) : cx_->run(ds);
+#endif
     strata::core::progress_allow(0);   // the ordinary limit again, and a beat
     b.gpu_ms += 1000.0 * g;
     hp_ = 1 - hp_;
@@ -927,7 +946,11 @@ bool Window::prompt(const int64_t* tokens, int64_t n, int64_t pos0,
         return (kqp_metal_on_ && m5_layout() && phys >= (64ull << 30)) ? 1024 : 2048;
     }();
     // #11473: a streaming native pack (prompt_run_rows) below 96 GB uses 1024 unless STRATA_METAL_PROMPT_CHUNK sets one
+#if defined(STRATA_Q4_LITE)
+    const int C = (sx_stream_ && !chunk_env) ? 512 : ((stream_ && phys < (96ull << 30) && !chunk_env) ? 1024 : C_cfg);
+#else
     const int C = stream_ && phys < (96ull << 30) && !chunk_env ? 1024 : C_cfg;
+#endif
     if (!pc_setup((int) std::min<int64_t>(C, std::max<int64_t>(n, 64)))) { err = "metal prompt: setup failed"; return false; }
     const double t0 = now_ms();
     pb_.gpu_ms = pb_.host_ms = pb_.mtp_ms = pb_.hidden_ms = pb_.emb_ms = pb_.ple_ms = 0;

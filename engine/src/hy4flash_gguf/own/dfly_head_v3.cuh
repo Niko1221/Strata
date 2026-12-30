@@ -57,6 +57,39 @@ bool dfly_gather_weight_rows(const void* src_weights, const std::int32_t* row_id
                              int n_rows, int vocab, std::size_t row_bytes,
                              void* dst_weights, void* stream);
 
+/// W2-3: 94.03 MiB 2-Bit Lloyd-Max `DFly2.1` LM-Head Shortlist (`34 B / 128 weights` = `2.125 bpw`,
+/// 7.53x smaller than BF16, 4.0x smaller than Q8_0, 3.1x smaller than Q6_K).
+/// Centroids `{-10, -3, +3, +10}` decoded in 1 cycle via `__byte_perm(0x0A03FDF6u, 0, sel)` + `__dp4a`.
+struct alignas(2) DflyLm2BitBlock {
+    std::uint8_t q[32];      ///< 128 x 2-bit codes (4 codes per byte)
+    std::uint16_t scale_f16; ///< FP16 scale * 0.1 (so integer dot * scale_f16 * da == exact dot)
+};
+static_assert(sizeof(DflyLm2BitBlock) == 34, "DflyLm2BitBlock must be 34 B (94.03 MiB for 120832x3072)");
+
+constexpr std::size_t dfly_lm2bit_bytes(int n_in, int vocab) noexcept {
+    return static_cast<std::size_t>(vocab) * static_cast<std::size_t>(n_in / 128) * sizeof(DflyLm2BitBlock);
+}
+
+/// True for `output.weight` GGUF types supported by W2-3 2-bit pack + exact top-512 rescore (BF16=30, Q8_0=8, Q6_K=14).
+constexpr bool dfly_lm2bit_supported(int output_type) noexcept {
+    return output_type == 30 || output_type == 8 || output_type == 14;
+}
+
+/// Load-time GPU packer (< 0.5 ms): packs BF16, Q8_0, or Q6_K `output.weight` into `DflyLm2BitBlock`.
+bool dfly_lm2bit_pack_gpu(int output_type, const void* src_weights, DflyLm2BitBlock* dst_blocks,
+                          int n_in, int vocab, void* stream);
+
+/// Full-vocab 2-bit Lloyd-Max screening GEMV (`94 MiB` read for `ncols = 1..8`) -> `scores[ncols, vocab]`.
+bool dfly_lm2bit_screen(const DflyLm2BitBlock* w_2bit, const void* x_q8, float* scores,
+                        int n_in, int vocab, int ncols, void* stream);
+
+/// Exact full-precision (`BF16`, `Q8_0`, or `Q6_K`) rescore ONLY on the `n_cand` (`<= 512`) selected rows
+/// in `cand_ids[ncols, n_cand]` (`1.3-3.0 MiB` read vs `295-708 MiB` full vocab!), overwriting `cand_base`.
+bool dfly_lm2bit_rescore_exact(int output_type, const void* src_weights,
+                               const float* h_f32, const void* x_q8,
+                               const std::int32_t* cand_ids, float* cand_base,
+                               int n_in, int vocab, int ncols, int n_cand, void* stream);
+
 /// Host-side dynamic active-vocab shortlist builder for T2.2 (`K_short` in {8192, 16384}).
 /// Builds a deduplicated, sorted-friendly list of `K_short` distinct token IDs:
 ///   - Static top-frequency BPE merge core `[0 .. K_static - 65]`
@@ -103,6 +136,8 @@ struct DflyHeadV3Stats {
     std::uint64_t rv512_gather_calls = 0;
     std::uint64_t rv512_lc_cand_calls = 0;
     std::uint64_t iq4_lc_split_calls = 0;
+    std::uint64_t lm2bit_screen_calls = 0;
+    std::uint64_t lm2bit_rescore_calls = 0;
 };
 DflyHeadV3Stats dfly_head_v3_stats() noexcept;
 void dfly_head_v3_stats_reset() noexcept;

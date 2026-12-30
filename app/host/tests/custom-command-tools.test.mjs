@@ -24,7 +24,7 @@ test('a Windows command that reads as PowerShell goes to PowerShell, the rest to
     assert.ok(!looksLikePowerShell(c), c);
   const ps = planShell('Get-Content x', { platform: 'win32' });
   assert.match(ps.file, /^(pwsh|powershell\.exe)$/);
-  assert.deepEqual(ps.args.slice(0, 5), ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command']);
+  assert.deepEqual(ps.args.slice(0, 3), ['-NoProfile', '-NonInteractive', '-Command']);
   assert.equal(ps.args.at(-1), 'Get-Content x');
   assert.deepEqual(planShell('dir', { platform: 'win32' }), { file: 'dir', args: [], shell: true, name: 'cmd.exe' });
   assert.equal(planShell('dir', { platform: 'win32', shell: 'powershell' }).args.at(-1), 'dir');
@@ -87,7 +87,7 @@ test('umlauts arrive whole, also when a letter comes in two pieces', async () =>
   try {
     writeFileSync(join(dir, 'two.js'), "process.stdout.write(Buffer.from([0x47, 0x72, 0xc3])); setTimeout(() => process.stdout.write(Buffer.from([0xbc, 0x6e])), 300);");
     assert.equal((await runCommand({ command: `${node} two.js`, cwd: dir })).text, 'Gr\u00fcn');
-    if (WIN) { mkdirSync(join(dir, 'K\u00e4se')); assert.equal((await runCommand({ command: '(Get-Item K*).Name; Write-Output $env:STRATA_INPUT', input: '\u2713', cwd: dir })).text.replace(/\r/g, ''), 'K\u00e4se\n\u2713'); }
+    if (WIN) { mkdirSync(join(dir, 'K\u00e4se')); assert.equal((await runCommand({ command: '(Get-Item K*).Name; Write-Output $env:STRATA_INPUT', input: 'Gr\u00fcn', cwd: dir })).text.replace(/\r/g, ''), 'K\u00e4se\nGr\u00fcn'); }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 

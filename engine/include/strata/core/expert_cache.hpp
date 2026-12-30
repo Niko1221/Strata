@@ -134,7 +134,30 @@ public:
     int64_t slot_guard() const { return guard_; }
     /// A sized slot's arena bytes: the blob plus the guard, 256-byte aligned.
     static int64_t slot_stride(int64_t blob, int64_t guard = 0) { return (blob + guard + 255) / 256 * 256; }
-    bool segmented() const { return !segs_.empty(); }
+    bool segmented() const {
+#if defined(STRATA_Q4_LITE)
+        return !segs_.empty() || arena_mode_ == ArenaMode::VmmUnified || arena_mode_ == ArenaMode::BankedSlabs;
+#else
+        return !segs_.empty();
+#endif
+    }
+#if defined(STRATA_Q4_LITE)
+    bool banked() const { return arena_mode_ == ArenaMode::BankedSlabs; }
+    bool vmm_unified() const { return arena_mode_ == ArenaMode::VmmUnified; }
+    bool vmm_chunk_shrunk(int64_t chunk) const {
+        return chunk >= 0 && (size_t) chunk < vmm_shrunk_.size() && vmm_shrunk_[(size_t) chunk] != 0;
+    }
+    /// Per-slot byte offsets relative to `device_slot(0)` for GPU kernel addressing (handles non-contiguous BankedSlabs).
+    const uint64_t* device_slot_offsets() const {
+        if (arena_mode_ == ArenaMode::BankedSlabs) return dev_off_.empty() ? nullptr : dev_off_.data();
+        return slot_offsets();
+    }
+    uint64_t layout_epoch() const { return layout_epoch_; }
+    bool zero_all();
+    /// Maximum contiguous byte span from `first_slot` to the end of `live_slots_` (always whole tail in contiguous/VMM,
+    /// single-slab tail only in BankedSlabs).
+    uint64_t contiguous_tail_bytes(int64_t first_slot) const;
+#endif
     int64_t segment_bytes() const { return seg_; }
     /// Bytes of the arena backed by VRAM now (a whole number of segments; the arena when not segmented).
     int64_t mapped_bytes() const;
@@ -261,10 +284,35 @@ public:
     /// (null otherwise, or for a bad slot).  Uniform slots too: their stride is the largest blob.
     uint8_t* slot_tail(int32_t s, uint64_t blob, uint64_t need) const {
         if (s < 0 || s >= slots_ || base_ == nullptr) return nullptr;
+#if defined(STRATA_Q4_LITE)
+        const uint8_t* p = device_slot(s);
+        return (p != nullptr && slot_room(s) >= blob + need) ? const_cast<uint8_t*>(p) + blob : nullptr;
+#else
         return slot_room(s) >= blob + need ? base_ + slot_offset(s) + blob : nullptr;
+#endif
     }
 
 private:
+#if defined(STRATA_Q4_LITE)
+    enum class ArenaMode : uint8_t { Contiguous = 0, SegmentedLegacy = 1, VmmUnified = 2, BankedSlabs = 3 };
+    bool should_use_banked_slabs() const;
+    bool open_vmm_unified(uint64_t want, std::string& err);
+    bool open_banked(const std::vector<int64_t>& slot_strides, int64_t uniform_count, int64_t uniform_blob,
+                     int64_t n_layers, int64_t n_expert, std::string& err);
+    void release_banked();
+    void refresh_banked_dev_offsets(int64_t slab_idx);
+    ArenaMode arena_mode_ = ArenaMode::Contiguous;
+    std::vector<uint8_t> vmm_shrunk_;      ///< VmmUnified: 1 where shrink() unmapped chunk (distinct from --kv-grow)
+    std::vector<uint8_t*> slabs_;          ///< BankedSlabs: independent device slabs (nullptr when shrunk)
+    std::vector<int64_t> slab_bytes_;      ///< BankedSlabs: byte capacity of each slab
+    std::vector<int64_t> slab_start_slot_; ///< BankedSlabs: first slot index in slab k
+    std::vector<int64_t> slab_end_slot_;   ///< BankedSlabs: one-past-last slot index in slab k
+    std::vector<int32_t> slot_slab_;       ///< BankedSlabs: slab index holding slot s
+    std::vector<uint64_t> slot_in_slab_;   ///< BankedSlabs: byte offset of slot s within its slab
+    std::vector<uint64_t> dev_off_;        ///< BankedSlabs: (uintptr_t)slot_ptr - (uintptr_t)base_
+    int64_t live_slabs_ = 0;               ///< BankedSlabs: leading live slabs [0, live_slabs_)
+    uint64_t layout_epoch_ = 0;            ///< incremented whenever BankedSlabs changes device pointers
+#endif
 #if defined(STRATA_USE_HIP)
     bool ensure_blocking_staging(std::size_t bytes, std::string& err);
     uint8_t* blocking_staging_ = nullptr;

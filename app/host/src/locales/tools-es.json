@@ -50,5 +50,10 @@
  "tl38": "También puede abrir {0}, que está cerrado para el asistente.",
  "tl39": "Esto incluye {0}, que está cerrado para el asistente.",
  "tl40": "Se ha omitido porque está cerrado para el asistente: {0}",
- "tl41": "Recorre enlaces o muchísimas carpetas. Una de ellas puede estar cerrada para el asistente."
+ "tl41": "Recorre enlaces o muchísimas carpetas. Una de ellas puede estar cerrada para el asistente.",
+ "tlsh01": "Intérprete de comandos",
+ "tlsh02": "Cómo ejecuta comandos el asistente en Windows. Automático ejecuta herramientas de desarrollo directamente o con cmd.exe y recurre a PowerShell cuando hace falta.",
+ "tlsh03": "Automático (recomendado)",
+ "tlsh04": "Git Bash (si está instalado)",
+ "tlsh05": "Símbolo del sistema (cmd.exe)"
 }
