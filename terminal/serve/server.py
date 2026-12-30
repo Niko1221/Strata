@@ -7886,15 +7886,20 @@ class Service:
         threading.Thread(target=loop, daemon=True).start()
 
     # ---- Z1: idle 2s speculative warmup of last client's system prompt + formatted history (fresh engine start ONLY, F2) ----
-    def record_warmup_prompt(self, prompt_ids: list[int] | tuple[int, ...] | None) -> None:
+    def record_warmup_prompt(self, prompt_ids: list[int] | tuple[int, ...] | None,
+                             *, has_images: bool = False) -> None:
         """Z1/F2: remember the last client's prompt tokens for fresh-engine warmup after a restart/reload,
-        and mark the current engine generation as having served a real turn so idle warmup NEVER replays the
-        prompt without the assistant's reply and wipes the live KV state."""
-        if prompt_ids and len(prompt_ids) >= 16:
-            self._last_warmup_prompt = list(prompt_ids)
+        mark the current engine generation as having served a real turn so idle warmup NEVER replays the
+        prompt without the assistant's reply and wipes the live KV state, and clear cached warmup tokens
+        for multimodal turns whose image embeddings cannot be replayed on reload."""
         eng = getattr(self, "engine", None)
         if eng is not None:
             self._last_real_turn_gen = getattr(eng, "gen", 0)
+        if has_images:
+            self._last_warmup_prompt = None
+            return
+        if prompt_ids and len(prompt_ids) >= 16:
+            self._last_warmup_prompt = list(prompt_ids)
 
     def _cancel_idle_warmup(self) -> None:
         """Z1: immediately cancel any in-flight speculative warmup when a real request arrives."""
@@ -9523,7 +9528,10 @@ class Service:
                     draft_downgraded = False
                     hy4_clamp_retried = False
                     if hasattr(self, "record_warmup_prompt"):
-                        self.record_warmup_prompt(ids)
+                        self.record_warmup_prompt(
+                            ids,
+                            has_images=bool(emb or img_keys or hy4_images or inkling_images),
+                        )
                     while True:
                         segment_before = getattr(self.engine, "last", None)
                         segments_before = len(segments)     # (#879: a pass sent again leaves no segment)

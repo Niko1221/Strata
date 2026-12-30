@@ -216,6 +216,46 @@ class TestS3S4Z1G1(unittest.TestCase):
         svc._cancel_idle_warmup()
         self.assertTrue(svc._warmup_cancel.is_set())
 
+    def _make_idle_warmup_svc(self, gen=1):
+        svc = server.Service.__new__(server.Service)
+        svc.idle_warmup_enabled = True
+        svc.idle_warmup_s = 2.0
+        svc.last_request_at = 0.0
+        svc.status = {"busy": False, "queued": 0}
+        svc.status_lock = threading.Lock()
+        svc.fifo = threading.Lock()
+        svc.loaded = lambda: True
+        svc._warmup_cancel = None
+        svc._last_warmup_prompt = None
+        svc._last_warmup_gen = None
+        svc._last_real_turn_gen = None
+        svc._last_warmed_len = None
+        svc.engine = SimpleNamespace(gen=gen, generate=mock.MagicMock(return_value=iter([1, 2])))
+        return svc
+
+    def test_z1_idle_warmup_skips_same_gen_and_warms_after_reload(self):
+        svc = self._make_idle_warmup_svc(gen=1)
+        prompt = list(range(100, 132))
+        svc.record_warmup_prompt(prompt, has_images=False)
+        self.assertEqual(svc._last_real_turn_gen, 1)
+        self.assertEqual(svc._run_idle_warmup_once(now=10.0), "already_warm")
+        svc.engine.generate.assert_not_called()
+        svc.engine.gen = 2
+        self.assertEqual(svc._run_idle_warmup_once(now=10.0), "warmed")
+        svc.engine.generate.assert_called_once()
+        self.assertEqual(svc._run_idle_warmup_once(now=20.0), "already_warm")
+
+    def test_z1_idle_warmup_clears_prompt_on_multimodal_turn(self):
+        svc = self._make_idle_warmup_svc(gen=1)
+        svc.record_warmup_prompt(list(range(10, 40)), has_images=False)
+        svc.record_warmup_prompt(list(range(50, 90)), has_images=True)
+        self.assertEqual(svc._last_real_turn_gen, 1)
+        self.assertIsNone(svc._last_warmup_prompt)
+        self.assertEqual(svc._run_idle_warmup_once(now=10.0), "nothing")
+        svc.engine.gen = 2
+        self.assertEqual(svc._run_idle_warmup_once(now=20.0), "nothing")
+        svc.engine.generate.assert_not_called()
+
     def test_g1_multi_gpu_config_keys_and_vram(self):
         import setup as setup_mod
         a = SimpleNamespace(gpus="0,1", gpu=None, layer_split="auto", _roles=None)
