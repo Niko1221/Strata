@@ -6,6 +6,9 @@ import { join } from 'node:path';
 import { createEngineLibrary } from '../server/engine-library.mjs';
 import { createControl } from '../server/control-runtime.mjs';
 import { createNativeControl } from '../server/native-control.mjs';
+import { checkComponentUpdates } from '../server/updates.mjs';
+import { validateNativeSettings } from '../server/native-settings.mjs';
+import { checkRunConfig } from '../server/run-config-check.mjs';
 
 test('#12590/#12641/#12583: shape engine offers expose identity and stage/update routes pass --want-shape without forcing generic qwen engine', async t => {
   const opCalls = [];
@@ -103,4 +106,72 @@ test('#12587: dismissJob marks failed install jobs dismissed, persists to native
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test('#12655: macOS current Desktop + generic engine still offers Control and all installed shape-engine updates', async t => {
+  const ctlId = 'c'.repeat(64);
+  const gId = '1'.repeat(64);
+  const nId = '2'.repeat(64);
+  const qId = '3'.repeat(64);
+  const report = {
+    feed: { sequence: 173, channel: 'stable' },
+    app: { status: 'current', offered: '0.2.47' },
+    control: { status: 'available', installed: '0.1.97', offered: '0.1.99', identity: ctlId, download_bytes: 44_000_000 },
+    engine: { status: 'current', installed: { version: '0.1.98' }, offered: { version: '0.1.98' }, download_bytes: 0 },
+    shape_engines: [
+      { shape: 'glimmer', title: 'Muse-Glimmer 1.5 30B', component: 'strata-glimmer', status: 'available', installed: '0.1.97', offered: '0.1.99', identity: gId, download_bytes: 1_000_000 },
+      { shape: 'nemochonk', title: 'NemoChonk-Nano-95B-A7B', component: 'strata-nemochonk', status: 'available', installed: '0.1.97', offered: '0.1.99', identity: nId, download_bytes: 3_000_000 },
+      { shape: 'q4_lite', title: 'Qwen4-35B-A3B', component: 'strata-q4-lite', status: 'available', installed: '0.1.97', offered: '0.1.99', identity: qId, download_bytes: 4_000_000 },
+    ],
+  };
+  const control = {
+    version: '0.1.97',
+    updateCheck: async () => report,
+    engines: async () => ({
+      policy_version: 1,
+      families: [
+        { family: 'qwen', engines: [{ family: 'qwen', folder: '0.1.98', version: '0.1.98', fits: true, active: true, can_delete: false }] },
+        { family: 'shape:glimmer', engines: [{ family: 'shape:glimmer', folder: '0.1.97', version: '0.1.97', fits: true, active: true, can_delete: false }] },
+        { family: 'shape:nemochonk', engines: [{ family: 'shape:nemochonk', folder: '0.1.97', version: '0.1.97', fits: true, active: true, can_delete: false }] },
+        { family: 'shape:q4_lite', engines: [{ family: 'shape:q4_lite', folder: '0.1.97', version: '0.1.97', fits: true, active: true, can_delete: false }] },
+      ],
+    }),
+  };
+  const appUpdater = { check: async () => ({ available: false, version: '0.2.47' }) };
+  const result = await checkComponentUpdates({ control, appUpdater, appVersion: '0.2.47' });
+  assert.equal(result.strata.status, 'available');
+  assert.equal(result.strata.latestVersion, '0.1.99');
+  assert.equal(result.strata.review.component, 'control');
+  assert.equal(result.strata.review.canStage, true);
+  assert.equal(result.engine.status, 'available');
+  assert.equal(result.engine.canInstall, true);
+  assert.match(result.engine.message, /Muse-Glimmer/);
+  assert.match(result.engine.message, /NemoChonk/);
+  assert.match(result.engine.message, /Qwen4/);
+
+  // And Models -> Engines lists all 3 shape offers with valid 64-hex identities
+  const lib = createEngineLibrary({ control, native: { state: () => ({ jobs: [], instances: [], installed: { models: [] } }), operation: () => ({}) }, pollMs: 60000, fetchReleases: null });
+  t.after(lib.close);
+  const checked = await lib.act('check', {});
+  assert.equal(checked.status, 200);
+  assert.equal(checked.body.offers.length, 3);
+  assert.deepEqual(checked.body.offers.map(o => o.identity).sort(), [gId, nId, qId].sort());
+});
+
+test('#12672 & #12675: NemoChonk native settings strip forbidden penalties and run-config-check allows api_key_env', () => {
+  const nemoOut = validateNativeSettings(
+    { sampling: { temperature: 0.6, top_p: 0.95, repetition_penalty: 1.1, frequency_penalty: 0.1, presence_penalty: 0.2 } },
+    { arch: 'nemochonk', exe: 'component:strata-nemochonk' },
+  );
+  assert.deepEqual(nemoOut.sampling, { temperature: 0.6, top_p: 0.95 });
+
+  const qwenOut = validateNativeSettings(
+    { sampling: { temperature: 0.7, repetition_penalty: 1.1 } },
+    { arch: 'qwen4exp_q4_lite', exe: 'component:strata-q4-lite' },
+  );
+  assert.equal(qwenOut.sampling.repetition_penalty, 1.1);
+
+  const cfgCheck = checkRunConfig(JSON.stringify({ exe: 'component:strata-engine', api_key_env: 'STRATA_API_KEY', args: ['--model', 'm.gguf'] }));
+  assert.equal(cfgCheck.ok, true);
+  assert.equal(cfgCheck.issues.length, 0);
 });

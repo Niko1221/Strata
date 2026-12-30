@@ -222,6 +222,7 @@ class LaunchSettings:
     listen: str | None = None                  # access "address" (#5917): the one address of this computer the server listens on
     port: int = DEFAULT_PORT
     api_key: str | None = None                 # never shown whole; stored only in the private preset file
+    api_key_env: str | None = None             # #12675: env var name supplying api_key so plaintext secret is never persisted on disk
     no_key: bool = False                       # served beyond this computer without a key, on purpose (--no-api-key); a warning, never a refusal
     extra: dict[str, str] = field(default_factory=dict)    # Advanced: --set key=value (flags and STRATA_* variables)
     set_keys: tuple[str, ...] = ()    # the keys --set and the Advanced screen supplied: the launch checks them against the engine's own flag list, so a name it does not have is warned and dropped instead of becoming an engine flag
@@ -241,8 +242,12 @@ class LaunchSettings:
         d = {"schema": SCHEMA, **asdict(self)}
         if self.vision_tokens is None:
             d.pop("vision_tokens")
+        if self.api_key_env is None:
+            d.pop("api_key_env")
+        elif with_key:
+            d["api_key"] = None                # #12675: env-backed keys store only the env var name, never plaintext
         if not with_key:
-            d["api_key"] = "set" if self.api_key else None
+            d["api_key"] = "set" if (self.api_key or self.api_key_env) else None
         return d
 
     @classmethod

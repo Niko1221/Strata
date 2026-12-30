@@ -16,6 +16,7 @@ from strata_control import engine_component
 from strata_control import reader_room
 from strata_control import hipblaslt_tuning
 
+from serve import nemochonk_kind
 from serve.server_parts.base import LOOPBACK_NAMES
 
 
@@ -624,6 +625,14 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
             out[key] = value
         else:
             print(f"[strata] config sampling.{key}={value!r}: unknown key, ignored", flush=True)
+    # #12672: NemoChonk's model card forbids repetition/frequency/presence penalties and refuses them with HTTP 400.
+    # Strip any legacy/global penalty defaults from the run config so readiness probes and default requests succeed;
+    # explicit per-request penalties are still refused by nemochonk_kind.refuse().
+    if nemochonk_kind.is_nemochonk(cfg):
+        for refused in ("repetition_penalty", "frequency_penalty", "presence_penalty"):
+            if refused in out:
+                dropped = out.pop(refused)
+                print(f"[strata] config sampling.{refused}={dropped!r}: not supported by NemoChonk-Nano-95B-A7B, ignored", flush=True)
     return out
 
 

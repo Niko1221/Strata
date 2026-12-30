@@ -14229,6 +14229,16 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         print("[strata] an API key was given but it is empty: set a key, or leave it out", file=sys.stderr)
         return 2
     raw_key = a.api_key or cfg.get("api_key", "")
+    if not raw_key and isinstance(cfg.get("api_key_env"), str) and cfg["api_key_env"].strip():
+        # #12675: fail closed when config names an env var for the API key and it is absent/empty.
+        env_name = cfg["api_key_env"].strip()
+        raw_key = os.environ.get(env_name, "")
+        if not raw_key.strip():
+            print(
+                f"[strata] config api_key_env={env_name!r} is empty or not set: refusing to start without an API key",
+                file=sys.stderr,
+            )
+            return 2
     no_key_chosen = bool(getattr(a, "no_api_key", False)) or explicit_no_key(raw_key)
     if explicit_no_key(raw_key):
         raw_key = ""

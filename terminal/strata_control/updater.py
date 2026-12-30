@@ -1252,7 +1252,12 @@ def _config_component_id(source) -> str:
         comp = ec.reference_component(exe)                       # "component:strata-q4-lite/strata-q4-lite" names the same component as the plain reference
         if comp and comp != ec.COMPONENT_ID:
             return comp
-    exe_base = exe.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    exe_norm = exe.replace("\\", "/")
+    m_shape = re.search(r"/shapes/([a-z][a-z0-9_]*)/", exe_norm.lower())
+    if m_shape:
+        from strata_control import shape_engine
+        return shape_engine.component_id(m_shape.group(1))
+    exe_base = exe_norm.rsplit("/", 1)[-1].lower()
     if exe_base.startswith("strata-hy4"):
         return "strata-hy4"
     if exe_base.startswith("strata-inkling"):
@@ -1263,8 +1268,12 @@ def _config_component_id(source) -> str:
         return "strata-nemochonk"
     if exe_base.startswith("strata-dsv41"):
         return "strata-dsv41"
+    if exe_base.startswith("strata-glimmer"):
+        return "strata-glimmer"
+    if exe_base.startswith("strata-q4-lite"):
+        return "strata-q4-lite"
     arch = str(cfg.get("arch") or "").strip().lower()
-    if arch in ("hy4flash", "hy4"):
+    if arch in ("hy4flash", "hy4", "hy4-flash"):
         return "strata-hy4"
     if arch in ("inkling2", "inkling2_loop"):
         return "strata-inkling"
@@ -1274,13 +1283,17 @@ def _config_component_id(source) -> str:
         return "strata-nemochonk"
     if arch in ("deepseek41", "deepseek4", "deepseek-v4.1-flash"):
         return "strata-dsv41"
+    if arch in ("glimmer", "muse-glimmer", "muse_glimmer", "muse"):
+        return "strata-glimmer"
     if arch == "qwen4exp_q4_lite":                       # Qwen4-35B-A3B: the shape engine of q4_lite (strata_control/qwen4_family.py COMPONENT)
         return "strata-q4-lite"
-    # #9955: older or hand-edited Qwen4 configs without arch / component:strata-q4-lite still name qwen4-35b-a3b
+    # #9955 / #12670: older or hand-edited shape-model configs without arch / component reference still name the model family
     model_name = str(cfg.get("model_name") or "").strip().lower()
     base_family = str(cfg.get("base_family") or "").strip().lower()
     if model_name.startswith("qwen4-35b-a3b") or base_family.startswith("qwen4-35b-a3b"):
         return "strata-q4-lite"
+    if model_name.startswith(("muse-glimmer", "glimmer", "muse-")) or base_family.startswith(("muse-glimmer", "glimmer", "muse-")):
+        return "strata-glimmer"
     args = cfg.get("args")
     if isinstance(args, list):
         arg_list = [str(a) for a in args]
@@ -1293,6 +1306,8 @@ def _config_component_id(source) -> str:
             return "strata-hy4"
         native = next((arg_list[i + 1] for i, a in enumerate(arg_list) if a in ("--native", "--model") and i + 1 < len(arg_list)), "")
         low = native.lower()
+        if "muse-glimmer" in low or "glimmer" in low:
+            return "strata-glimmer"
         if low.endswith(".strata"):
             return "strata-inkling" if "inkling" in low else "strata-ling32" if "ling-3.2" in low else "strata-nemochonk" if "nemochonk" in low else "strata-q4-lite" if "qwen4-35b-a3b" in low else "strata-hy4"
         if arg_set & _SHAPE_ONLY_FLAGS:                  # --vram-experts-gb and the like belong to a shape engine, never to `strata`

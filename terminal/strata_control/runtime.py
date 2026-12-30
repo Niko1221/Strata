@@ -563,7 +563,7 @@ def _check_start_candidate(name: str, expected_profile_revision: str | None,
 
 
 def _nonempty_api_key(path: Path):
-    """Return the non-empty manual api_key from a run config JSON, or None if unset/empty/'none' (#12528)."""
+    """Return the non-empty manual api_key (or api_key_env ref) from a run config JSON, or None if unset/empty/'none' (#12528, #12675)."""
     try:
         cfg = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
@@ -573,9 +573,13 @@ def _nonempty_api_key(path: Path):
     raw = cfg.get("api_key")
     if isinstance(raw, str):
         s = raw.strip()
-        return raw if s and s.lower() != "none" else None
+        if s and s.lower() != "none":
+            return raw
     if isinstance(raw, list) and any(isinstance(x, str) and x.strip() for x in raw):
         return list(raw)
+    env_ref = cfg.get("api_key_env")
+    if isinstance(env_ref, str) and env_ref.strip():
+        return ("env", env_ref.strip())
     return None
 
 

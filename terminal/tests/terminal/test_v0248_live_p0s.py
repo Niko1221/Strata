@@ -12,6 +12,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 TERMINAL = Path(__file__).resolve().parents[2]
+REPO = TERMINAL.parent
 if str(TERMINAL) not in sys.path:
     sys.path.insert(0, str(TERMINAL))
 
@@ -276,6 +277,164 @@ class TestHy4VisionShardHydration12610(unittest.TestCase):
         self.assertNotIn("--mtp-draft-vocab", stripped)
         self.assertIn("--vram-elastic", stripped)
         self.assertIn("--expert-cache", stripped)
+
+
+class TestPreRcSecurityAndP0Sweep12652To12675(unittest.TestCase):
+    """Pre-RC sweep regression tests for #12652, #12670, #12672, #12675."""
+
+    def test_12652_bundled_node_pinned_to_patched_24x_with_matching_sha(self):
+        """#12652 (CVE-2026-111497): fetch-node.ps1, fetch-node.sh, and main.rs pin Node >= 24.22.1 with matching SHAs."""
+        import re
+        ps1 = (REPO / "app" / "desktop" / "scripts" / "fetch-node.ps1").read_text(encoding="utf-8")
+        sh = (REPO / "app" / "desktop" / "scripts" / "fetch-node.sh").read_text(encoding="utf-8")
+        main_rs = (REPO / "app" / "desktop" / "src-tauri" / "src" / "main.rs").read_text(encoding="utf-8")
+
+        m_ps1 = re.search(r"else\s*\{\s*'(\d+\.\d+\.\d+)'\s*\}", ps1)
+        m_sh = re.search(r'NODE_VERSION="\$\{STRATA_NODE_VERSION:-(\d+\.\d+\.\d+)\}"', sh)
+        self.assertIsNotNone(m_ps1)
+        self.assertIsNotNone(m_sh)
+        ver = m_ps1.group(1)
+        self.assertEqual(ver, m_sh.group(1))
+        parts = tuple(int(x) for x in ver.split("."))
+        self.assertGreaterEqual(parts, (24, 22, 1), f"Bundled Node {ver} still vulnerable to CVE-2026-111497")
+        self.assertIn(f"node-v{ver}-win-x64", main_rs)
+        self.assertIn(f"node-v{ver}-darwin-arm64", main_rs)
+        self.assertNotIn("24.12.0", main_rs)
+
+        m_sha_ps1 = re.search(r"\$Expected\s*=\s*'([0-9a-f]{64})'", ps1)
+        m_sha_sh = re.search(r'win-x64\)\s+echo\s+"([0-9a-f]{64})"', sh)
+        self.assertIsNotNone(m_sha_ps1)
+        self.assertIsNotNone(m_sha_sh)
+        self.assertEqual(m_sha_ps1.group(1), m_sha_sh.group(1))
+
+    def test_12670_config_component_id_classifies_glimmer_and_shape_paths(self):
+        """#12670: Muse-Glimmer & /shapes/<shape>/ configs must never be classified as generic strata-engine."""
+        from strata_control import updater
+
+        cases = [
+            {"exe": r"C:\Users\u\AppData\Local\Strata\components\shapes\glimmer\engine\0.1.99-win\strata-glimmer.exe", "args": ["--model", "m.gguf"]},
+            {"exe": "component:strata-engine", "arch": "glimmer", "args": ["--model", "m.gguf"]},
+            {"exe": "component:strata-engine", "arch": "muse-glimmer", "args": ["--model", "m.gguf"]},
+            {"exe": "component:strata-engine", "model_name": "muse-glimmer-1.5-30b-q4", "args": ["--model", "m.gguf"]},
+            {"exe": "component:strata-engine", "args": ["--native", "/models/Muse-Glimmer-1.5-30B.gguf"]},
+        ]
+        for cfg in cases:
+            self.assertEqual(updater._config_component_id(cfg), "strata-glimmer", f"Failed for {cfg!r}")
+            self.assertTrue(updater._is_shape_engine_config(cfg))
+
+        # Generic future shape under /shapes/<shape>/
+        self.assertEqual(
+            updater._config_component_id({"exe": "/opt/strata/components/shapes/future_moe/engine/0.2.0/strata-future"}),
+            "strata-future-moe",
+        )
+        self.assertEqual(
+            updater._config_component_id({"exe": "strata-q4-lite.exe", "args": ["--model", "x.gguf"]}),
+            "strata-q4-lite",
+        )
+        # Generic Qwen3.8-Flash-Next still maps to strata-engine
+        self.assertEqual(
+            updater._config_component_id({"exe": "component:strata-engine", "model_name": "qwen3.8-flash-next-q4", "args": ["--model", "x.gguf"]}),
+            "strata-engine",
+        )
+
+    def test_12672_nemochonk_strips_forbidden_penalties_from_config_defaults_and_readiness_surfaces_400_detail(self):
+        """#12672: legacy sampling.repetition_penalty=1.1 on NemoChonk must not cause probe_http_400; 400 errors surface detail."""
+        from serve.server_parts import http_api
+        from strata_control import readiness
+        from unittest.mock import patch
+
+        nemo_cfg = {
+            "arch": "nemochonk",
+            "exe": "component:strata-nemochonk",
+            "sampling": {
+                "temperature": 0.6,
+                "top_p": 0.95,
+                "repetition_penalty": 1.1,
+                "frequency_penalty": 0.2,
+                "presence_penalty": 0.3,
+            },
+        }
+        defaults = http_api.sampling_defaults_from_config(nemo_cfg)
+        self.assertEqual(defaults.get("temperature"), 0.6)
+        self.assertEqual(defaults.get("top_p"), 0.95)
+        self.assertNotIn("repetition_penalty", defaults)
+        self.assertNotIn("frequency_penalty", defaults)
+        self.assertNotIn("presence_penalty", defaults)
+
+        # Non-NemoChonk models keep repetition_penalty untouched
+        qwen_cfg = {"arch": "qwen4exp_q4_lite", "sampling": {"repetition_penalty": 1.1}}
+        self.assertEqual(http_api.sampling_defaults_from_config(qwen_cfg).get("repetition_penalty"), 1.1)
+
+        # Readiness probe surfaces HTTP 400 JSON error message cleanly
+        class _Resp:
+            status = 400
+            def read(self, _n):
+                return b'{"error": {"message": "repetition_penalty: not supported by NemoChonk"}}'
+
+        class _Conn:
+            def __init__(self, *_a, **_kw): pass
+            def request(self, *_a, **_kw): pass
+            def getresponse(self): return _Resp()
+            def close(self): pass
+
+        with patch("http.client.HTTPConnection", _Conn):
+            with self.assertRaises(readiness.ReadinessError) as ctx:
+                readiness._request("127.0.0.1", 18500, "POST", "/v1/chat/completions", None, 5.0, {"model": "x"})
+        self.assertIn("probe_http_400", str(ctx.exception))
+        self.assertIn("repetition_penalty: not supported", str(ctx.exception))
+
+    def test_12675_no_plaintext_env_api_key_in_launch_json_and_fail_closed_resolution(self):
+        """#12675: env-sourced STRATA_API_KEY / --api-key-env must persist api_key_env, never plaintext api_key, and fail closed."""
+        import json
+        import os
+        import tempfile
+        from unittest.mock import patch
+        from strata_cli.launch import runner, settings as S
+        from strata_control import readiness, runtime, tune_knobs
+        from serve import server
+
+        secret = "sk-super-secret-12675-never-on-disk"
+        base = {"exe": "component:strata-engine", "args": ["--model", "m.gguf"]}
+
+        # 1) --api-key-env stores api_key_env only, zero plaintext in derived config or to_dict()
+        with patch.dict(os.environ, {"MY_STRATA_KEY": secret}, clear=False):
+            s = S.LaunchSettings(family="qwen", model="q4", api_key=secret, api_key_env="MY_STRATA_KEY")
+            self.assertIsNone(s.to_dict(with_key=True)["api_key"])
+            self.assertEqual(s.to_dict(with_key=True)["api_key_env"], "MY_STRATA_KEY")
+            derived = runner.derive_config(base, s, bool_flags=tune_knobs.BOOL_FLAGS)
+            self.assertNotIn("api_key", derived)
+            self.assertEqual(derived["api_key_env"], "MY_STRATA_KEY")
+            self.assertNotIn(secret, json.dumps(derived))
+
+        # 2) Matching STRATA_API_KEY also writes api_key_env="STRATA_API_KEY" instead of plaintext
+        with patch.dict(os.environ, {"STRATA_API_KEY": secret}, clear=False):
+            s2 = S.LaunchSettings(family="qwen", model="q4", api_key=secret)
+            derived2 = runner.derive_config(base, s2, bool_flags=tune_knobs.BOOL_FLAGS)
+            self.assertNotIn("api_key", derived2)
+            self.assertEqual(derived2["api_key_env"], "STRATA_API_KEY")
+            self.assertNotIn(secret, json.dumps(derived2))
+
+        # 3) readiness._credential resolves api_key_env when set, and raises when missing (fail-closed)
+        raw_cfg = json.dumps({"api_key_env": "MY_STRATA_KEY"}).encode("utf-8")
+        with patch.dict(os.environ, {"MY_STRATA_KEY": secret}, clear=False):
+            env_without_strata = {k: v for k, v in os.environ.items() if k != "STRATA_API_KEY"}
+            with patch.dict(os.environ, env_without_strata, clear=True):
+                self.assertEqual(readiness._credential(raw_cfg), secret)
+        env_missing = {k: v for k, v in os.environ.items() if k not in ("STRATA_API_KEY", "MY_STRATA_KEY")}
+        with patch.dict(os.environ, env_missing, clear=True):
+            with self.assertRaises(ValueError):
+                readiness._credential(raw_cfg)
+
+        # 4) server.main fails closed (exit 2) when api_key_env is unset in environment
+        with tempfile.TemporaryDirectory() as d:
+            cfg_path = Path(d) / "launch.json"
+            cfg_path.write_text(json.dumps({"exe": "strata", "api_key_env": "MISSING_KEY_12675", "args": []}), encoding="utf-8")
+            with patch.dict(os.environ, env_missing, clear=True):
+                rc = server.main(["--config", str(cfg_path)])
+            self.assertEqual(rc, 2)
+
+            # 5) #12528 protection covers api_key_env configs too
+            self.assertEqual(runtime._nonempty_api_key(cfg_path), ("env", "MISSING_KEY_12675"))
 
 
 if __name__ == "__main__":
