@@ -17,6 +17,7 @@
 #include <deque>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string_view>
 #include <system_error>
 #include <type_traits>
@@ -713,19 +714,39 @@ public:
         }
         return out;
     }
+#if defined(STRATA_Q4_LITE)
+    using Taken = std::pair<uint64_t, SavedConversation>;   // an entry drop_superseded() took out, with its serial
+    /// Puts it back as it was: its serial, its place in the eviction order (serials only grow), its use counts.
+    void restore(Taken&& t) {
+        const auto at = std::lower_bound(serials_.begin(), serials_.end(), t.first) - serials_.begin();
+        const size_t n = t.second.bytes();
+        serials_.insert(serials_.begin() + at, t.first);
+        try { entries_.insert(entries_.begin() + at, std::move(t.second)); }
+        catch (...) { serials_.erase(serials_.begin() + at); throw; }
+        bytes_ += n;
+        --superseded_;
+    }
+#endif
     size_t drop_superseded(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
                            const std::vector<ConversationCheckpoint>& checkpoints, bool cvec,
 #ifdef STRATA_WITH_LOOP
-                           std::vector<size_t>* dropped_tokens = nullptr, uint64_t loop_key = 0) {
+                           std::vector<size_t>* dropped_tokens = nullptr, uint64_t loop_key = 0
 #else
-                           std::vector<size_t>* dropped_tokens = nullptr) {
+                           std::vector<size_t>* dropped_tokens = nullptr
 #endif
+#if defined(STRATA_Q4_LITE)
+                           , std::vector<Taken>* taken = nullptr
+#endif
+                           ) {
         bool had_sup = false;
         uint32_t sup_hits = 0;
         const size_t dropped = drop_superseded_impl(ids, images, checkpoints, cvec, dropped_tokens,
                                                     gdsf_ ? &had_sup : nullptr, gdsf_ ? &sup_hits : nullptr
 #ifdef STRATA_WITH_LOOP
                                                     , loop_key
+#endif
+#if defined(STRATA_Q4_LITE)
+                                                    , taken
 #endif
                                                     );
         if (gdsf_ && had_sup && !ids.empty()) {
@@ -1038,10 +1059,12 @@ private:
                                 const std::vector<ConversationCheckpoint>& checkpoints, bool cvec,
                                 std::vector<size_t>* dropped_tokens, bool* had_dropped, uint32_t* max_hits
 #ifdef STRATA_WITH_LOOP
-                                , uint64_t loop_key = 0) {
-#else
-                                ) {
+                                , uint64_t loop_key = 0
 #endif
+#if defined(STRATA_Q4_LITE)
+                                , std::vector<Taken>* taken = nullptr
+#endif
+                                ) {
         auto held = [&](const ConversationCheckpoint& c) {
             if (c.ids == ids && c.imgs == images) return true;
             for (const auto& k : checkpoints)
@@ -1064,14 +1087,25 @@ private:
                 if (dropped_tokens) dropped_tokens->push_back(e.live.ids.size());
                 if (had_dropped) *had_dropped = true;
                 if (max_hits && e.gdsf_hits > *max_hits) *max_hits = e.gdsf_hits;
+#if defined(STRATA_Q4_LITE)
+                const size_t n = e.bytes();
+                if (taken) taken->emplace_back(serials_[i], std::move(entries_[i]));
+                bytes_ -= n;
+                erase(i);
+                ++dropped;
+                ++superseded_;
+#else
                 bytes_ -= e.bytes();
                 erase(i);
                 ++dropped;
+#endif
                 continue;
             }
             ++i;
         }
+#if !defined(STRATA_Q4_LITE)
         superseded_ += dropped;
+#endif
         return dropped;
     }
 
@@ -1125,5 +1159,46 @@ private:
     SegmentPoolBudget* pool_ = nullptr;   // STRATA_PARK_SEGPOOL_MIB (not owned)
     std::function<void(SavedConversation&&)> sink_;   // P2: where an evicted conversation goes (set_evict_sink)
 };
+
+#if defined(STRATA_Q4_LITE)
+/// The parked copies a new snapshot of the same conversation supersedes, out of the cache while it is decided where the snapshot
+/// goes, so the cache and its budget are as if they had been dropped.  release() drops them: the snapshot is safe (on the SSD
+/// tier or in RAM), or it needs their memory (make_way).  Without it they go back to their place.
+class SupersededCopies {
+public:
+    explicit SupersededCopies(ConversationCache& cache) : cache_(cache) {}
+    SupersededCopies(const SupersededCopies&) = delete;
+    SupersededCopies& operator=(const SupersededCopies&) = delete;
+    ~SupersededCopies() { for (auto& c : copies_) try { cache_.restore(std::move(c)); } catch (...) {} }
+    void take(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
+              const std::vector<ConversationCheckpoint>& checkpoints, bool cvec, std::vector<size_t>* tokens = nullptr,
+              uint64_t loop_key = 0) {
+#ifdef STRATA_WITH_LOOP
+        (void) cache_.drop_superseded(ids, images, checkpoints, cvec, tokens, loop_key, &copies_);
+#else
+        (void) loop_key;
+        (void) cache_.drop_superseded(ids, images, checkpoints, cvec, tokens, &copies_);
+#endif
+    }
+    std::optional<uint64_t> without(std::optional<uint64_t> available) const {
+        if (available) for (const auto& c : copies_) *available += c.second.bytes();
+        return available;
+    }
+    template <class Safe>
+    bool make_way(std::optional<uint64_t> available, uint64_t need, Safe safe, size_t* released) {
+        if (available && *available >= need) return true;
+        const auto most = without(available);
+        if (!most || *most < need || !safe()) return false;
+        *released = release();
+        return true;
+    }
+    size_t release() { return std::exchange(copies_, {}).size(); }
+    size_t size() const { return copies_.size(); }
+
+private:
+    ConversationCache& cache_;
+    std::vector<ConversationCache::Taken> copies_;
+};
+#endif
 
 } // namespace strata::core
