@@ -264,6 +264,10 @@ struct HostProcess(Mutex<Option<Child>>);
 #[cfg(not(target_os = "linux"))]
 struct HostPort(Mutex<Option<u16>>);
 
+/// Notifies the page when the main desktop window regains OS focus (e.g., Alt+Tab on Windows WebView2)
+/// so the Chat view can restore keyboard focus to its composer instead of leaving it on sidebar chrome (#12255).
+const WINDOW_FOCUS_SCRIPT: &str = "window.dispatchEvent(new Event('strata:window-focus'));";
+
 /// The secret of this launch's windows: the host asks for it with every change (host server/request-guard.mjs), so a command that the assistant runs cannot
 /// steer the app through its port. Empty where an ordinary browser shows the page.
 struct WindowToken(String);
@@ -1232,6 +1236,11 @@ fn run_embedded() {
         })
         .on_window_event(|window, event| {
             tray::window_event(window, event);
+            if window.label() == "main" && matches!(event, tauri::WindowEvent::Focused(true)) {
+                if let Some(webview) = window.app_handle().get_webview_window("main") {
+                    let _ = webview.eval(WINDOW_FOCUS_SCRIPT);
+                }
+            }
             #[cfg(any(target_os = "windows", target_os = "macos"))]
             if window.label() == "main" && matches!(event, tauri::WindowEvent::Resized(_)) {
                 if let Some(webview) = window.app_handle().get_webview_window("main") {
@@ -1628,6 +1637,11 @@ fn run_window_process() -> ! {
         })
         .on_window_event(|window, event| {
             tray::window_event(window, event);
+            if window.label() == "main" && matches!(event, tauri::WindowEvent::Focused(true)) {
+                if let Some(webview) = window.app_handle().get_webview_window("main") {
+                    let _ = webview.eval(WINDOW_FOCUS_SCRIPT);
+                }
+            }
             if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
                 window.app_handle().exit(0);
             }
@@ -1666,6 +1680,11 @@ mod tests {
         let script = drop_script(files);
         assert!(script.starts_with("window.dispatchEvent(new CustomEvent('strata:native-drop', { detail: [{"));
         assert!(script.contains("x.png") && script.ends_with("}));"));
+    }
+
+    #[test]
+    fn window_focus_script_dispatches_strata_window_focus_event() {
+        assert_eq!(WINDOW_FOCUS_SCRIPT, "window.dispatchEvent(new Event('strata:window-focus'));");
     }
 
     /// A loopback server that answers every request with `body` as a 200 (what a Strata model server or the App Host does on /api/health).

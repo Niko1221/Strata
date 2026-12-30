@@ -754,11 +754,12 @@ private:
             const GgufFile& g = *shards_[i];
             const MetaValue* count = g.get("split.count");
             const MetaValue* no = g.get("split.no");
-            const MetaValue* tc = g.get("split.tensors.count");
-            if (!count || !no || count->u != n || no->u != i || (total && (!tc || tc->u != total->u)))
+            // #12271: a replacement shard (e.g. Unsloth's BF16 engram shard updated by set_split.py) may
+            // carry a stale per-shard split.tensors.count while its split.count/split.no and the summed
+            // tensor count across all shards still match shard 0's split.tensors.count.
+            if (!count || !no || count->u != n || no->u != i)
                 throw std::runtime_error("GGUF: " + g.path() + " does not declare itself shard " + std::to_string(i + 1) +
-                                         " of " + std::to_string(n) + " of this model (split.count / split.no / "
-                                         "split.tensors.count)");
+                                         " of " + std::to_string(n) + " of this model (split.count / split.no)");
             tensors += g.listed_tensors();
         }
         if (total && tensors != total->u)
