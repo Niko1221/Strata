@@ -4,6 +4,7 @@
 // MIT License
 // Copyright (c) 2026 Niko1221 and the Strata contributors
 #include "strata/prefill/dispatch_plan.hpp"
+#include "strata/program/serve_execution.hpp"
 
 #include "backends/cuda/provider.hpp"
 #include "strata/models/qwen4/descriptor.hpp"
@@ -169,6 +170,20 @@ void test_compiled_window_budget() {
     CHECK(narrow.plan.effective_window_rows == 2);
     CHECK(prepare_decode_window(narrow, {2}).valid);
     CHECK(!prepare_decode_window(narrow, {3}).valid);
+
+    // Session placement can narrow a compiled engine after verification is set.
+    auto fitted = make_engine(provider, layers, {}, true, 4);
+    CHECK(fitted.ok() && prepare_decode_window(fitted, {3}).valid);
+    const auto fit = [&](int allocated) {
+        return program::serve_execution(fitted.plan, 4, allocated, 2, true, "fp16", "fp16");
+    };
+    CHECK(bool(fit(4)));
+    CHECK(fitted.plan.execution.sequences == 4 && fitted.plan.execution.decode_rows == 2);
+    CHECK(fitted.plan.verification.rows == 4);
+    CHECK(prepare_decode_window(fitted, {2}).valid);
+    CHECK(!prepare_decode_window(fitted, {3}).valid);
+    CHECK(!fit(3));
+    CHECK(fitted.plan.execution.sequences == 4 && fitted.plan.effective_window_rows == 2);
 }
 
 void test_gdn_double_stage_capability_thresholds() {

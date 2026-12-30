@@ -1095,8 +1095,10 @@ int main() {
         expect(serve_kv(Backend::hip, &state, false) == "int8", "INT8 storage");
         expect(serve_kv(Backend::cuda, &state, true) == "fp8", "FP8 reuses the INT8 layout");
         expect(!serve_execution(plan, 1, 1, 8, false, "fp16", {}), "missing allocation");
-        const int cap = serve_window_rows(16, 16, true, 8);
-        expect(serve_window_rows(16, 16, false, 8) == 16, "disabled planner preserves stock width");
+        const int cap = serve_window_rows(Backend::cuda, 16, 16, true, 8);
+        expect(serve_window_rows(Backend::metal, 8, 16, true, 16) == 8, "Metal kernel ceiling");
+        expect(serve_window_rows(Backend::hip, 16, 32, true, 32) == 32, "HIP planner replaces stock cap");
+        expect(serve_window_rows(Backend::cuda, 16, 16, false, 8) == 16, "disabled planner preserves stock width");
         const auto waves = serve_execution(plan, 64, 64, cap, true, "fp16", "fp16");
         expect(waves && waves.decode_rows == 8 && waves.split(), "64 live slots in 8-row groups");
         expect(!serve_execution(plan, 64, 64, 8, false, "fp16", "fp16"), "no eligible split route");

@@ -5425,6 +5425,8 @@ int main(int argc, char** argv) {
 #endif
 #if defined(STRATA_GPU_METAL)
     {
+        if (o.engine_builder && !o.kv_given)
+            o.kv = strata::program::serve_kv(strata::execution::Backend::metal, nullptr, false);
         const char* ms = ::strata::program::RuntimeConfig::value("STRATA_METAL_SUFFIX");
         const bool metal_sfx = strata::core::kqp_metal_enabled() && !(ms && ms[0] == '0');
         strata::spec::SuffixDrafter::set_v2_default(metal_sfx);
@@ -6356,9 +6358,6 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (o.kv == "q4") o.kv = "q4_0";
-#if defined(STRATA_GPU_METAL)
-    if (o.engine_builder && !o.kv_given) o.kv = "int8";
-#endif
 #if defined(STRATA_KV_FP8)
     // --kv fp8 (lane Q4-KV, kv_fp8.hpp): the INT8 pools' layout with E4M3 bytes; the same process-wide switch every kernel reads
     if (o.kv != "fp16" && o.kv != "bf16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "k8v4" && o.kv != "fp8") {
@@ -10973,12 +10972,7 @@ int main(int argc, char** argv) {
     auto planner_window_rows = [&](bool active) {
         constexpr int compiled = (int) strata::kernels::kVerifyMaxT;
         const int cap = active ? strata::program::batch_window_planner::configured_window_cap(compiled) : 0;
-        const int rows = strata::program::serve_window_rows(batch_win_cap, compiled, active, cap);
-#if defined(STRATA_GPU_METAL)
-        return std::min(rows, batch_win_cap);
-#else
-        return rows;
-#endif
+        return strata::program::serve_window_rows(compiled_engine.plan.backend, batch_win_cap, compiled, active, cap);
     };
     auto slots_in_windows = [&](int n) {
         const int cap = batch_win_cap;
@@ -11504,7 +11498,6 @@ int main(int argc, char** argv) {
                          requested_sessions, allocated, schedule.error);
             return 2;
         }
-        compiled_engine.plan.execution = schedule;
         o.batch = schedule.sequences > 1 ? schedule.sequences : 0;
         std::fprintf(stderr, "strata generate: EngineBuilder: %d sessions, %d decode rows\n",
                      schedule.sequences, schedule.decode_rows);

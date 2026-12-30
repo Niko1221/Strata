@@ -11,8 +11,11 @@
 namespace strata::program {
 
 // The planner replaces the stock window only on a single stage.
-inline int serve_window_rows(int stock, int compiled, bool planner, int configured) {
-    return planner ? batch_window_planner::effective_window_cap(compiled, configured) : stock;
+inline int serve_window_rows(execution::Backend backend, int stock, int compiled, bool planner, int configured) {
+    if (!planner) return stock;
+    const int rows = batch_window_planner::effective_window_cap(compiled, configured);
+    // Metal's stock limit reflects the active kernel, even with the planner on.
+    return backend == execution::Backend::metal ? (std::min)(rows, stock) : rows;
 }
 
 // The allocation distinguishes packed formats that share a policy storage tag.
@@ -29,7 +32,7 @@ inline std::string_view serve_kv(execution::Backend backend, const core::QsaStat
 
 // Session memory and the chosen group layout become known after compile_engine.
 // Both Flash-Next and Qwen4 use the same verification and batch-window limits.
-inline execution::ExecutionSchedule serve_execution(const execution::BuiltExecutionPlan& plan,
+inline execution::ExecutionSchedule serve_execution(execution::BuiltExecutionPlan& plan,
                                                     int requested, int allocated, int window_rows,
                                                     bool can_split, std::string_view requested_kv,
                                                     std::string_view actual_kv) {
@@ -53,7 +56,14 @@ inline execution::ExecutionSchedule serve_execution(const execution::BuiltExecut
     req.sequences = requested;
     req.required.cancel = requested > 1;
     if (caps.kv) req.kv = plan.runtime_policy.memory.kv;
-    return EngineBuilder{}.with_capabilities(caps).build_schedule(req, plan.verification.rows);
+    const auto schedule = EngineBuilder{}.with_capabilities(caps).build_schedule(req, plan.verification.rows);
+    if (schedule) {
+        // Publish fitted decode limits together. Verification also accommodates
+        // speculative token rows and retains its independent capacity.
+        plan.execution = schedule;
+        plan.effective_window_rows = schedule.decode_rows;
+    }
+    return schedule;
 }
 
 } // namespace strata::program
