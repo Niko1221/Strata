@@ -11,6 +11,10 @@
 //   ncx golden  --model PACK --prompts prompts.json --out DIR [--max-prompts N]   teacher-forced top-64 + lse per position
 //   ncx dumptaps --model PACK --ids ... --taps DIR    streams after every block (first 24 tokens), float32
 #include "nc_kernels.cuh"
+#if !defined(STRATA_USE_HIP)
+#include "nc_gguf.hpp"
+#include "strata/cuda/head_lora.cuh"
+#endif
 #include "nc_sampling.hpp"
 #include "strata/core/serve_stop_bound.hpp"
 #include "ncx_arch.hpp"
@@ -85,6 +89,12 @@ using bf16 = __nv_bfloat16;
 
 // --vram-reserve-mib N: VRAM left free for other programs (the app's "GPU memory for other apps"); < 0 = the arch table default (0.375 GiB)
 static double g_vram_reserve_mib = -1;
+
+// Also report on the serve pipe: stderr can be disabled before READY.
+static void refuse_head_lora(const char* reason) {
+    std::fprintf(stderr, "ncx: %s\n", reason);
+    std::printf("ERR head_lora %s\n", reason);
+}
 
 static double now_s() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -626,6 +636,12 @@ struct Engine {
     cublasHandle_t cb = nullptr;
     std::vector<Layer> L;
     QLin lm_head;
+
+#if !defined(STRATA_USE_HIP)
+    strata::cuda::HeadLoRA head_loras;
+    strata::cuda::HeadLoRA::Selection head_choice;
+    std::vector<std::string> head_lora_paths;
+#endif
     bf16 *final_norm = nullptr, *ones768 = nullptr;
     std::vector<uint8_t> emb_host;
     const ncx::Tensor* embed_t = nullptr;  // embedding rows are decoded on demand (host gather -> GPU decode)
@@ -2863,6 +2879,12 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     d_idx_topk_scratch = dalloc<uint32_t>(idx_topk_scratch_words);
     logit_rows = want_golden ? std::min(Tmax, 128) : ((arch.vram_bytes >= (20ull << 30) && Tmax >= 16) ? 16 : 8);
     d_logits = dalloc<float>((size_t)logit_rows * VOCAB);
+#if !defined(STRATA_USE_HIP)
+    if (!head_loras.load<NcGgufDir>(head_lora_paths, "nemochonk", H, VOCAB, logit_rows, true)) {
+        refuse_head_lora("unable to load output LoRA (check format, dimensions and free VRAM)");
+        return false;
+    }
+#endif
     d_xh = dalloc<float>((size_t)8 * 12288);
     wscratch_elems = std::max<size_t>(wscratch_elems, 1);
 #if !defined(STRATA_USE_HIP)
@@ -8086,6 +8108,16 @@ void Engine::logits(int row0, int n) {
     static const int dbg_skip = std::getenv("NCX_DBG_SKIP") ? std::atoi(std::getenv("NCX_DBG_SKIP")) : 0;
     if ((dbg_skip & 2) && n == 1) return;
     qlin_f32(lm_head, d_final_h + (size_t)row0 * H, n, d_logits);
+#if !defined(STRATA_USE_HIP)
+    if (head_choice.active) {
+        float* input = head_loras.input_buffer(n);
+        if (input) nc_bf16_to_f32(d_final_h + (size_t)row0 * H, input, n * H, st);
+        if (!head_loras.apply(head_choice, input, n, d_logits, cb)) {
+            std::fprintf(stderr, "ncx: output LoRA projection failed\n");
+            std::exit(2);
+        }
+    }
+#endif
 }
 void Engine::logits_argmax(int row0, int n, int* out) {
     if (!d_amax_id) { d_amax_id = dalloc<int32_t>(64); d_amax_val = dalloc<float>(64); }
@@ -8106,7 +8138,7 @@ void Engine::logits_argmax(int row0, int n, int* out) {
             continue;
         }
 #elif !defined(STRATA_USE_HIP)
-        if (lm_head.is_iq() && !lm_head.bf && m > 8) {
+        if (!head_choice.active && lm_head.is_iq() && !lm_head.bf && m > 8) {
             ncx::launch_gemv_iq_f32(lm_head.code, lm_head.raw, d_final_h + (size_t)(row0 + o) * H, m, lm_head.N, lm_head.K, d_logits, st);
             argmax_rows(m, out + o);
             continue;
@@ -8274,6 +8306,9 @@ int main(int argc, char** argv) {
     int cpu_experts_arg = -1, prefix_cache_arg = 1, max_ckpts_arg = 12;
     int conv_cache_mib_arg = -1, conv_cache_slots_arg = 12, conv_cache_min_tokens_arg = 1024;  // P09: -1 = auto (40% of free RAM up to 8 GiB, smaller on UMA); --conversation-cache-mib 0 disables
     std::string predict_arg;
+#if !defined(STRATA_USE_HIP)
+    strata::cuda::HeadLoRA::Files head_files;
+#endif
     int spec_arg = -1;
     bool no_mtp_arg = false, no_look_arg = false, no_pred_arg = false;
     // strata-nemochonk compatible entry points: --version, --info FILE [--kv], --serve (flags in any order)
@@ -8345,6 +8380,17 @@ int main(int argc, char** argv) {
         else if (a == "--conversation-cache-min-tokens") conv_cache_min_tokens_arg = std::atoi(nx().c_str());
         else if (a == "--vision") vision_pack = nx();
         else if (a == "--vision-mode") vision_mode = nx();
+        else if (a == "--head-lora" || a == "--head-loras") {
+#if defined(STRATA_USE_HIP)
+            refuse_head_lora("--head-lora requires CUDA");
+            return 2;
+#else
+            if (cmd != "serve" || !head_files.append(nx(), a == "--head-loras")) {
+                refuse_head_lora("with --serve use --head-lora FILE repeatedly or one --head-loras A,B (max 8), not both");
+                return 2;
+            }
+#endif
+        }
         else if (a == "--image") image_path = nx();
         else if (a == "--ids-file") ids_file = nx();
         else if (a == "--taps") taps = nx();
@@ -8423,6 +8469,9 @@ int main(int argc, char** argv) {
     }
     Engine e;
     e.kv_resident_arg = kv_resident_cli;
+#if !defined(STRATA_USE_HIP)
+    e.head_lora_paths = std::move(head_files.paths);
+#endif
     e.kv_grow_arg = kv_grow_cli;
     if (kv_arg_set) {
         e.kv_type = kv_arg;

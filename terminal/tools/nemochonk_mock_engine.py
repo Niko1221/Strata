@@ -93,7 +93,8 @@ def main(argv=None) -> int:
             f"expert_cache_mib=26000 mtp=0 images=1 prefix_cache=1")
     else:
         say(f"INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=cuda gpus={gpus} blocks={BLOCKS} vocab={VOCAB} chunk={chunk} vram_experts=6468/14336 mtp={mtp}")
-    say(f"READY {ctx} stop")
+    count = os.getenv("NEMOCHONK_MOCK_HEAD_LORAS")
+    say(f"READY {ctx} stop" + (f" head_loras={count}" if count else ""))
     stop = threading.Event()
     lines: list[str] = []
     cv = threading.Condition()
