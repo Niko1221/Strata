@@ -179,6 +179,48 @@ int main(int argc, char** argv) {
         printf("%s %-12s %ld token results: %ld mismatches\n", bad ? "FAIL" : "ok  ", k.name, total, bad);
         if (bad) ++fail;
     }
+#ifdef STRATA_Q4_LITE
+    // Include odd worker ranges, padded strides and the edges of the staged tile.
+    for (int type : {7, 8}) {
+        const auto* single = dot_kernel(type == 7 ? Type::Q5_1 : Type::Q8_0, Arith::Avx2, Isa::Avx2);
+        const int wb = type == 7 ? 24 : 34, ab = type == 7 ? 36 : 34;
+        for (int nb : {1, 16, 20, 32, 33}) for (int nt : {1, 2, 3, 4, 5}) for (int nr : {7, 8, 17}) {
+            const int stride = nb * wb + 2;
+            std::vector<uint8_t> w((nr + 2) * stride), act(nt * nb * ab);
+            for (auto* bytes : {&w, &act}) for (auto& v : *bytes) v = (uint8_t)rng();
+            for (int r = 1; r <= nr; ++r) for (int i = 0; i < nb; ++i) {
+                auto* p = &w[r * stride + i * wb];
+                put_half(p, rand_half(rng, -10, 4));
+                if (type == 7) put_half(p + 2, rand_half(rng, -10, 4));
+                else p[2] = 0x80;
+            }
+            std::vector<std::vector<float>> got(nt, std::vector<float>(nr + 2, -1.f)), ref = got;
+            std::vector<float*> out(nt);
+            std::vector<const void*> ap(nt);
+            for (int t = 0; t < nt; ++t) {
+                ap[t] = &act[t * nb * ab];
+                out[t] = got[t].data();
+                for (int i = 0; i < nb; ++i) {
+                    auto* p = &act[(t * nb + i) * ab];
+                    put_half(p, rand_half(rng, -10, 4));
+                    if (type == 7) put_half(p + 2, rand_half(rng, -10, 4));
+                    else p[2] = 0x80;
+                }
+            }
+            const bool single_q51 = nt == 1 && type == 7 && nb == 16;
+            const bool eligible = (single_q51 || (nt >= 2 && nt <= 4)) && nr >= 8 && nb <= 32;
+            const bool ran = kq::short_down_rows_zen3(type, w.data(), stride, nb * 32, ap.data(), nt, out.data(), 1, nr + 1);
+            if (ran != eligible) ++fail;
+            for (int t = 0; t < nt; ++t) {
+                if (eligible) for (int r = 1; r <= nr; ++r) single->fn(nb * 32, &ref[t][r], &w[r * stride], ap[t]);
+                if (std::memcmp(ref[t].data(), got[t].data(), (nr + 2) * sizeof(float))) {
+                    printf("short down mismatch type=%d blocks=%d nt=%d rows=%d t=%d\n", type, nb, nt, nr, t);
+                    ++fail;
+                }
+            }
+        }
+    }
+#endif
     printf("%s\n", fail ? "FAILED" : "PASSED");
     return fail ? 1 : 0;
 }
