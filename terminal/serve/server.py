@@ -4941,7 +4941,9 @@ class Vision:
         `strict` checks every picture and reports an unreadable one instead of treating it as uncached, so an elastic reader is not started for it."""
         try:
             with self.lock:
-                self._ensure_dir()
+                # Leave the missing path visible to encode(). A running reader still has the deleted cwd.
+                if not self.dir.is_dir():
+                    self.cache.clear()
                 hits = (self._cache_hit(hashlib.sha256(self.normalize(src if isinstance(src, bytes) else self.load(src))).hexdigest()[:32])
                         for src in sources)
                 return all(list(hits)) if strict else all(hits)
