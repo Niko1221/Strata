@@ -297,6 +297,14 @@ macro(strata_cuda_prompt_tests)
       # and host-mapped blobs (the unstaged fallback), every output bit equal (tails, a tile boundary and a 2,048-token chunk; 77 below sm_80)
       add_test(NAME prefill_fused_iq_test_kqbits COMMAND prefill_fused_iq_test "--only=K / Q" --bits-staged)
       set_tests_properties(prefill_fused_iq_test_kqbits PROPERTIES ENVIRONMENT "STRATA_PF_FUSED_KQ=1" SKIP_RETURN_CODE 77 TIMEOUT 600)
+      if(STRATA_GEOMETRY STREQUAL "q4_lite" AND NOT STRATA_GEOMETRY_FILE)
+        # Compare short Ada tiles and the larger fallback against host-mapped experts, bit for bit.
+        foreach(down IN ITEMS Q5_K Q6_K)
+          add_test(NAME prefill_fused_iq_kq32_${down} COMMAND prefill_fused_iq_test "--only=K / ${down}" --bits-staged)
+          set_tests_properties(prefill_fused_iq_kq32_${down} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600
+            ENVIRONMENT "STRATA_PF_FUSED_KQ=1;STRATA_PF_FUSED_KQD=1;STRATA_PF_FUSED_TILE=32;STRATA_PF_DM16=0")
+        endforeach()
+      endif()
       # the opt-in STRATA_PF_FUSED_Q8D=1 (phase 4): the pinned UD-IQ4_XS's IQ3_S / Q8_0 and IQ4_XS / Q8_0 layers on the native kernels, against the
       # reference, the int8 model and MMQ at every shape (--edge; 77 below sm_80)
       add_test(NAME prefill_fused_iq_test_q8d COMMAND prefill_fused_iq_test "--only=S / Q8_0" --edge --no-timing)
