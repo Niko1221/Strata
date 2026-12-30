@@ -2733,7 +2733,7 @@ void Engine::bulk_exchange() {
     if (sw.empty()) return;
     q.wait();
     qc.wait();
-    auto direct = [&](int i) { return exp_host[i] != nullptr && (!is_gguf || exp_host_soa); };
+    auto direct = [&](int i) { return exp_host[i] != nullptr && (!is_gguf || exp_host_soa || gguf_dma_soa); };
     for (size_t b = 0; b < sw.size(); b += kPromoPin) {
         const int n = static_cast<int>(std::min<size_t>(kPromoPin, sw.size() - b));
         bool any = false;
@@ -2769,7 +2769,7 @@ void Engine::launch_pending_promos() {
         for (size_t k = 0; k < sw.size(); ++k) {
             const int c = sw[k].cand;
             uint8_t* staged = nullptr;
-            if (!exp_host[c] || (is_gguf && !exp_host_soa)) {
+            if (!exp_host[c] || (is_gguf && !exp_host_soa && !gguf_dma_soa)) {
                 staged = promo_pin[k];
                 if (is_gguf) gguf_stage_expert_host(c, staged);
                 else std::memcpy(staged, expert_host_ptr(c), ents[c].body_bytes);
