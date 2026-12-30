@@ -7094,40 +7094,61 @@ class Service:
         print(f"[strata] A15 cautious fallback (death #{deaths_24h} in 24h): env={cautious_env or '{}'} no_drafts={drop_drafts}", flush=True)
         return state
 
+    def _shape_name(self) -> str | None:
+        """Resolve the shape engine name (`q4_lite`, `glimmer`, `hy4`, `nemochonk`, `dsv41`, `inkling2`, `ling32`) for this Service."""
+        explicit = getattr(self, "_engine_shape", None)
+        if explicit:
+            return explicit
+        eng = getattr(self, "engine", None)
+        exe = getattr(eng, "exe", None)
+        if not exe:
+            spawn = getattr(eng, "spawn", None)
+            exe = spawn[0] if isinstance(spawn, tuple) and len(spawn) >= 1 else None
+        return _shape_of_config(
+            {"arch": getattr(self, "model_arch", None), "family": getattr(self, "family", None)},
+            exe=str(exe) if exe else None,
+        )
+
     def _maybe_rollback_unproven_shape(self, why: str) -> dict | None:
-        """N8 (#10724/#11502): if an unproven shape:q4_lite engine dies before completing a >2-chunk prompt
-        (and NOT due to OOM), roll back automatically to engine.previous and point spawn at the previous folder."""
-        if getattr(self, "family", None) != "qwen4":
+        """N8 (#10724/#11502/#12278): if an unproven shape engine dies before completing a >2-chunk prompt
+        (and NOT due to OOM), roll back automatically to engine.previous and point spawn + library env at the previous folder."""
+        shape = self._shape_name()
+        if not shape:
             return None
         try:
             from strata_control import engine_component as ec, shape_engine
         except Exception:  # noqa: BLE001
             return None
-        if shape_engine.unproven_info("q4_lite") is None:
+        if shape_engine.unproven_info(shape) is None:
             return None
-        res = shape_engine.rollback_unproven("q4_lite", reason=why, oom=is_oom_error(why))
+        res = shape_engine.rollback_unproven(shape, reason=why, oom=is_oom_error(why))
         if not res.get("rolled_back"):
             return res
         try:
-            old_exe = ec.expand(shape_engine.reference("q4_lite"), {"backend": getattr(self, "backend", None)}, full=False)
+            ec.clear_resolve_cache()
+            ref = getattr(self, "_component_exe_ref", None) or shape_engine.reference(shape)
+            old_exe = ec.expand(ref, {"backend": getattr(self, "backend", None)}, full=False)
             eng = self.engine
             spawn = getattr(eng, "spawn", None)
             if isinstance(spawn, tuple) and len(spawn) >= 1:
                 parts = list(spawn)
                 parts[0] = old_exe
+                if len(parts) > 3 and isinstance(parts[3], dict):
+                    parts[3] = _env_after_rollback(parts[3], res.get("from_folder"), Path(old_exe).parent)
                 eng.spawn = tuple(parts)
             if hasattr(eng, "exe"):
                 eng.exe = old_exe
             self._unproven_rollback = res
-            print(f"[strata] N8: unproven q4_lite engine ({res.get('from_version')}) crashed before >2-chunk promotion; "
-                  f"rolled back to {res.get('to_folder')} ({old_exe})", flush=True)
+            print(f"[strata] N8: unproven {shape} engine ({res.get('from_version')}) crashed before >2-chunk promotion; "
+                  f"going back to {res.get('to_folder')} ({old_exe})", flush=True)
         except Exception as exc:  # noqa: BLE001
             print(f"[strata] N8: rollback pinned {res.get('to_folder')} (exe re-resolve note: {exc})", flush=True)
         return res
 
     def _maybe_promote_unproven_shape(self, prompt_tokens: int) -> bool:
-        """N8 (#10724): promote an unproven shape:q4_lite engine once a real answer completes to a prompt > 2 * prefill_chunk."""
-        if getattr(self, "family", None) != "qwen4":
+        """N8 (#10724/#12278): promote an unproven shape engine once a real answer completes to a prompt > 2 * prefill_chunk."""
+        shape = self._shape_name()
+        if not shape:
             return False
         if int(prompt_tokens or 0) <= 0:
             return False
@@ -7135,7 +7156,7 @@ class Service:
             from strata_control import shape_engine
         except Exception:  # noqa: BLE001
             return False
-        if shape_engine.unproven_info("q4_lite") is None:
+        if shape_engine.unproven_info(shape) is None:
             return False
         chunk = 4096
         info = getattr(self.engine, "info", None) or {}
@@ -7150,9 +7171,9 @@ class Service:
                     if val.isdigit() and int(val) > 0:
                         chunk = int(val)
                     break
-        promoted = shape_engine.mark_proven("q4_lite", prompt_tokens=int(prompt_tokens), prefill_chunk=chunk)
+        promoted = shape_engine.mark_proven(shape, prompt_tokens=int(prompt_tokens), prefill_chunk=chunk)
         if promoted:
-            print(f"[strata] N8: q4_lite engine promoted to proven after completing {int(prompt_tokens)}-token prompt (> {2 * chunk})", flush=True)
+            print(f"[strata] N8: {shape} engine promoted to proven after completing {int(prompt_tokens)}-token prompt (> {2 * chunk})", flush=True)
         return promoted
 
     def _maybe_pin_reexec(self, why: str) -> bool:
@@ -7370,6 +7391,22 @@ class Service:
         try:
             self.engine.restart()
         except Exception as e:
+            # #12278: lazy first-start crash on an unproven shape engine triggers N8 rollback once (never loops).
+            if (isinstance(e, EngineDied) and not getattr(self, "_lazy_unproven_rollback_done", False)
+                    and _should_rollback_unproven_start(e) and hasattr(self, "_maybe_rollback_unproven_shape")):
+                self._lazy_unproven_rollback_done = True
+                rb = self._maybe_rollback_unproven_shape(str(e))
+                if rb and rb.get("rolled_back"):
+                    self.engine.restart()
+                    print("[strata] the engine is running again (after unproven rollback)", flush=True)
+                    if self.restore_after_load:
+                        images_api.restore_session(self)
+                    if self.vram_reserve is not None and hasattr(self.engine, "vram"):
+                        try:
+                            self.engine.vram(self.vram_reserve)
+                        except (ValueError, EngineDied) as ve:
+                            print(f"[strata] the VRAM reserve ({self.vram_reserve} MiB) was not applied: {ve}", flush=True)
+                    return
             if vision_started:
                 self.vision.unload()
             # the program could not be started at all (missing, not executable, or blocked by Windows - #735): the
@@ -12557,11 +12594,174 @@ def refresh_qwen4_gguf_profile(cfg: dict, env: dict) -> None:
         print(f"[strata] calibrated Qwen4 expert profile: {profile}", flush=True)
 
 
+_SHAPE_BY_NAME = {
+    "qwen4": "q4_lite",
+    "qwen4-35b-a3b": "q4_lite",
+    "qwen4exp_q4_lite": "q4_lite",
+    "q4_lite": "q4_lite",
+    "muse": "glimmer",
+    "glimmer": "glimmer",
+    "muse-glimmer": "glimmer",
+    "hy4": "hy4",
+    "hy4-flash": "hy4",
+    "hy4flash": "hy4",
+    "nemochonk": "nemochonk",
+    "deepseek41": "dsv41",
+    "dsv41": "dsv41",
+    "inkling": "inkling2",
+    "inkling2": "inkling2",
+    "inkling2_loop": "inkling2",
+    "inkling-2-mini": "inkling2",
+    "ling32": "ling32",
+    "ling-3.2-air": "ling32",
+}
+
+_SHAPE_BY_EXE = {
+    "strata-q4-lite": "q4_lite",
+    "strata-glimmer": "glimmer",
+    "strata-muse": "glimmer",
+    "strata-hy4": "hy4",
+    "strata-nemochonk": "nemochonk",
+    "strata-dsv41": "dsv41",
+    "strata-inkling": "inkling2",
+    "strata-ling32": "ling32",
+}
+
+_NON_ROLLBACK_START_REFUSAL = re.compile(
+    r"did not report READY within|timed?[ -]?out|killed by signal 9\b|\bsigkill\b|oom-killer|systemd-oomd|"
+    r"unknown argument|unknown option|unrecognized option|missing required|no such file|"
+    r"cannot open|failed to open|permission denied|bad magic|split\.tensors\.count|"
+    r"address already in use|port .*in use",
+    re.I,
+)
+
+
+def _shape_of_config(cfg: dict | None, exe: str | None = None) -> str | None:
+    """Resolve the shape engine name (`q4_lite`, `glimmer`, `hy4`, `nemochonk`, `dsv41`, `inkling2`, `ling32`) from
+    a run config's component reference, executable path (`.../shapes/<shape>/engine/...`), arch, or family."""
+    from strata_control import shape_engine
+    cfg = cfg if isinstance(cfg, dict) else {}
+    for ref in (cfg.get("_component_exe_ref"), cfg.get("exe")):
+        if engine_component.is_reference(ref):
+            shape = shape_engine.shape_of_component(engine_component.reference_component(ref))
+            if shape:
+                return shape
+    raw_exe = exe or (cfg.get("exe") if isinstance(cfg.get("exe"), str) and not engine_component.is_reference(cfg.get("exe")) else None)
+    if raw_exe:
+        try:
+            p = Path(str(raw_exe))
+            # <components>/shapes/<shape>/engine/<pkg>/<exe> or <components>/<shape>/<pkg>/<exe>
+            if p.parent.parent.name.lower() == "engine" and p.parent.parent.parent.parent.name.lower() == "shapes":
+                cand = p.parent.parent.parent.name
+                if shape_engine.valid(cand):
+                    return cand
+            if shape_engine.valid(p.parent.parent.name):
+                return p.parent.parent.name
+            manifest_path = p.parent / engine_component.MANIFEST
+            if manifest_path.is_file():
+                try:
+                    comp = json.loads(manifest_path.read_text(encoding="utf-8-sig")).get("component")
+                    shape = shape_engine.shape_of_component(comp)
+                    if shape:
+                        return shape
+                except (OSError, ValueError):
+                    pass
+            stem = p.stem.lower()
+            if stem in _SHAPE_BY_EXE:
+                return _SHAPE_BY_EXE[stem]
+        except (OSError, ValueError):
+            pass
+    for key in ("arch", "family"):
+        val = str(cfg.get(key) or "").strip().lower()
+        if val in _SHAPE_BY_NAME:
+            return _SHAPE_BY_NAME[val]
+    return None
+
+
+def _should_rollback_unproven_start(exc: Exception) -> bool:
+    """N8 (#12278): True when a first-start `EngineDied` looks like an engine startup crash (e.g. SIGSEGV/SIGABRT/
+    SIGILL/0xC0000005/fatal GPU error/empty exit before READY), NOT a timeout, OOM, SIGKILL, or config/file refusal."""
+    if not isinstance(exc, EngineDied) or isinstance(exc, (EngineClosing, EngineSilent)):
+        return False
+    if getattr(exc, "restarts", True) is False:
+        return False
+    msg = str(exc or "")
+    if is_oom_error(msg) or _NON_ROLLBACK_START_REFUSAL.search(msg):
+        return False
+    return True
+
+
+def _env_after_rollback(env: dict | None, from_folder: str | None, new_pkg: Path) -> dict:
+    """Return a copy of `env` with library search paths from the crashed `from_folder` removed and `new_pkg` prepended."""
+    out = dict(env or {})
+    var = "PATH" if os.name == "nt" else ("DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH")
+    existing = [p for p in str(out.get(var) or "").split(os.pathsep) if p]
+    if from_folder:
+        bad = from_folder.lower()
+        existing = [p for p in existing if bad not in Path(p).parts and bad not in p.replace("\\", "/").lower().split("/")]
+    new_dirs = [str(d) for d in engine_component.package_lib_dirs(Path(new_pkg))]
+    seen = set()
+    merged = []
+    for d in [*new_dirs, *existing]:
+        norm = os.path.normcase(os.path.normpath(d))
+        if norm not in seen:
+            seen.add(norm)
+            merged.append(d)
+    if merged:
+        out[var] = os.pathsep.join(merged)
+    return out
+
+
+def _try_rollback_unproven_first_start(cfg: dict, exe: str, exc: Exception, *, offline: bool = False,
+                                       batch_telemetry=None):
+    """N8 (#12278): roll back an unproven shape engine on first-start `EngineDied`, re-resolving exe, lib_dirs,
+    vision paths, and child env cleanly to the previous working package. Returns `(rb_cfg, rb_exe, rb_env, res)` or None."""
+    if not _should_rollback_unproven_start(exc):
+        return None
+    shape = _shape_of_config(cfg, exe)
+    if not shape:
+        return None
+    try:
+        from strata_control import shape_engine
+    except Exception:  # noqa: BLE001
+        return None
+    unp = shape_engine.unproven_info(shape)
+    if unp is None:
+        return None
+    # Verify the failing exe belongs to the unproven folder when running out of shapes/<shape>/engine/<folder>
+    try:
+        p = Path(str(exe))
+        if p.parent.parent.name.lower() == "engine" and p.parent.name != unp.get("folder"):
+            return None
+    except (OSError, ValueError):
+        pass
+    why = (str(exc).strip().splitlines() or [type(exc).__name__])[0][:240]
+    res = shape_engine.rollback_unproven(shape, reason=why, oom=is_oom_error(str(exc)))
+    if not res.get("rolled_back"):
+        return None
+    engine_component.clear_resolve_cache()
+    rb_cfg = dict(cfg)
+    from_folder = res.get("from_folder")
+    if from_folder and isinstance(rb_cfg.get("lib_dirs"), list):
+        bad = str(from_folder).lower()
+        rb_cfg["lib_dirs"] = [d for d in rb_cfg["lib_dirs"] if bad not in str(d).replace("\\", "/").lower().split("/")]
+    ref = cfg.get("_component_exe_ref") or shape_engine.reference(shape)
+    rb_cfg["exe"] = ref
+    rb_cfg = with_component_engine(rb_cfg)
+    rb_exe = rb_cfg["exe"]
+    rb_env = _env_after_rollback(child_env(rb_cfg, offline=offline), from_folder, Path(rb_exe).parent)
+    configure_batch_telemetry_env(rb_env, rb_cfg, batch_telemetry)
+    print(f"[strata] N8: unproven {shape} engine ({res.get('from_version')}) failed to start ({why}); "
+          f"going back to {res.get('to_folder')} ({rb_exe})", flush=True)
+    return rb_cfg, rb_exe, rb_env, res
+
+
 def start_engine_or_fallback(cfg: dict, exe: str, effort_end: list[str] | None, env: dict, lazy: bool, tok, *, offline: bool = False,
                              batch_telemetry=None):
-    """Start the run config's engine. A config written for the all-cards split engine (strata_control/split_engine.py) carries the
-    normal layer-split config under "split_fallback": if that engine refuses or fails to come up, say so in one plain line and start the
-    normal one instead, so a start never fails because of the option. Any other config starts exactly as before."""
+    """Start the run config's engine. On first-start `EngineDied` of an unproven shape engine (N8, #12278), automatically
+    roll back once to the previous package and retry with its exe/libs/vision. A config written for the all-cards split
+    engine (strata_control/split_engine.py) carries the normal layer-split config under "split_fallback": if that engine
+    refuses or fails to come up, say so in one plain line and start the normal one instead."""
     fb = cfg.get("split_fallback")
     extra = [*(effort_end or []), *loop_think_id_args(cfg, exe, tok)]
     try:
@@ -12569,6 +12769,23 @@ def start_engine_or_fallback(cfg: dict, exe: str, effort_end: list[str] | None, 
                             retry_args=mtp_retry_args(cfg, exe, extra or None), retry_vram_args=nodraft_retry_args(cfg, exe, extra or None),
                             inkling=inkling_kind.is_inkling(cfg), muse=muse_kind.is_muse(cfg))
     except Exception as e:
+        rolled = _try_rollback_unproven_first_start(cfg, exe, e, offline=offline, batch_telemetry=batch_telemetry)
+        if rolled is not None:
+            rb_cfg, rb_exe, rb_env, res = rolled
+            rb_effort = effort_end_args(rb_cfg, rb_exe, tok)
+            rb_extra = [*(rb_effort or []), *loop_think_id_args(rb_cfg, rb_exe, tok)]
+            try:
+                engine = StrataEngine(rb_exe, engine_args(rb_cfg, rb_exe) + rb_extra, cwd=rb_cfg.get("cwd"), log=rb_cfg.get("log"),
+                                      env=rb_env, lazy=lazy, retry_args=mtp_retry_args(rb_cfg, rb_exe, rb_extra or None),
+                                      retry_vram_args=nodraft_retry_args(rb_cfg, rb_exe, rb_extra or None),
+                                      inkling=inkling_kind.is_inkling(rb_cfg), muse=muse_kind.is_muse(rb_cfg))
+                engine._unproven_rollback = res
+                engine._rolled_back_cfg = rb_cfg
+                engine._rolled_back_env = rb_env
+                engine.info["unproven_rollback"] = res
+                return engine
+            except Exception as e2:
+                e = e2
         if not isinstance(fb, dict) or not fb.get("exe"):
             raise
         msg = str(e).strip()
@@ -13361,17 +13578,29 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         lazy = a.lazy or cfg.get("lazy_load") is True
         for line in card_roles_lines(cfg):             # the card roles: said first; every card Off stops here, before anything touches a card
             print(line, flush=True)
+        _orig_vision_cfg = dict(cfg["vision"]) if isinstance(cfg.get("vision"), dict) else None
+        _orig_vision_args = list(cfg.get("args") or []) if _orig_vision_cfg is not None else None
         if cfg.get("vision"):
             elastic = cfg["vision"].get("elastic") is True
             print("the vision encoder starts with the first picture (elastic) ..." if elastic else
                   "loading the vision encoder ..." if not lazy else
                   "vision encoder unloaded; it starts with the model ...", flush=True)
-            # relative paths are the config's cwd's, as for the engine below
+            # relative paths are the config's cwd's, as for the engine below; component references on both
+            # vision.exe and vision.cpu_exe resolve dynamically to the active engine component (#12278).
             vcfg = {k: (os.path.abspath(os.path.join(cfg.get("cwd") or ".", v))
-                        if k in ("exe", "mmproj", "model") and isinstance(v, str) and not os.path.isabs(v) else v)
-                    for k, v in cfg["vision"].items() if not (k == "exe" and engine_component.is_reference(v))}
-            if engine_component.is_reference(cfg["vision"].get("exe")):     # the engine from the component folder
-                vcfg["exe"] = _component_exe(cfg["vision"]["exe"], cfg)
+                        if k in ("exe", "cpu_exe", "mmproj", "model") and isinstance(v, str)
+                        and not os.path.isabs(v) and not engine_component.is_reference(v) else v)
+                    for k, v in cfg["vision"].items()}
+            _vis_ref_err = None
+            for _vkey in ("exe", "cpu_exe"):
+                if engine_component.is_reference(cfg["vision"].get(_vkey)):
+                    try:
+                        vcfg[_vkey] = engine_component.expand(cfg["vision"][_vkey], cfg)
+                    except engine_component.EngineMissing as _ve:
+                        if _vkey == "exe":
+                            _vis_ref_err = _ve
+                        else:
+                            vcfg.pop(_vkey, None)
             pw_cap = _configured_pool_workers(cfg)
             if pw_cap is not None and not vcfg.get("threads"):              # #6497: inherit explicit CPU thread cap
                 vcfg["threads"] = pw_cap
@@ -13385,6 +13614,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                       'engine turns --vram-elastic off); keep its VRAM free with "--vram-reserve-mib" on the '
                       "encoder's GPU, or the first picture may not get it", flush=True)
             try:
+                if _vis_ref_err is not None:
+                    raise RuntimeError(str(_vis_ref_err))
                 reader_class = MuseVision if muse_kind.uses_muse_reader(cfg.get("exe")) else Vision
                 vision = reader_class(vcfg, log=appendlog.open_append(cfg["log"]) if cfg.get("log") else None,
                                 env=vision_env(cfg, env), lazy=lazy)
@@ -13456,6 +13687,41 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             engine = start_split(cfg, split, exe, extra_args, lazy, offline=a.offline)
         else:
             engine = start_engine_or_fallback(cfg, exe, effort_end, env, lazy, tok, offline=a.offline, batch_telemetry=a.batch_telemetry)
+        # #12278: if first-start N8 rollback switched away from a broken engine version, switch any vision reader
+        # that came from the rolled-back-from folder over to the rolled-back package too.
+        _rb_info = getattr(engine, "_unproven_rollback", None)
+        _rb_cfg = getattr(engine, "_rolled_back_cfg", None)
+        _rb_env = getattr(engine, "_rolled_back_env", None)
+        if _rb_info and isinstance(_rb_cfg, dict) and _orig_vision_cfg is not None:
+            _from_dir = str(_rb_info.get("from_folder") or "").lower()
+            _cur_vexe = str((getattr(vision, "spawn", ((),))[0][0]) if (vision is not None and getattr(vision, "spawn", None) and vision.spawn[0]) else "").replace("\\", "/").lower()
+            if vision is None or (_from_dir and _from_dir in _cur_vexe.split("/")):
+                if vision is not None:
+                    try:
+                        vision.shutdown()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    vision = None
+                _rb_vis_cfg = with_current_reader({**_rb_cfg, "vision": _orig_vision_cfg}, Path(_rb_cfg["exe"]).parent)
+                if isinstance(_rb_vis_cfg.get("vision"), dict):
+                    _rb_vcfg = dict(_rb_vis_cfg["vision"])
+                    for _vkey in ("exe", "cpu_exe"):
+                        if engine_component.is_reference(_rb_vcfg.get(_vkey)):
+                            try:
+                                _rb_vcfg[_vkey] = engine_component.expand(_rb_vcfg[_vkey], _rb_vis_cfg)
+                            except engine_component.EngineMissing:
+                                if _vkey == "cpu_exe":
+                                    _rb_vcfg.pop(_vkey, None)
+                    if qwen4_kind.is_qwen4(_rb_vis_cfg):
+                        _rb_vcfg["_qwen4"] = True
+                        _rb_vcfg["_upgrade_qwen4_300"] = not qwen4_kind.is_strata_build(_rb_vis_cfg)
+                    try:
+                        _rc = MuseVision if muse_kind.uses_muse_reader(_rb_cfg.get("exe")) else Vision
+                        vision = _rc(_rb_vcfg, log=appendlog.open_append(_rb_cfg["log"]) if _rb_cfg.get("log") else None,
+                                     env=vision_env(_rb_cfg, _rb_env or env), lazy=lazy)
+                    except (RuntimeError, OSError) as _ve:
+                        cfg = text_only_after_reader_failure(cfg, _ve)
+                        vision = None
         engine.silence_s = silence                      # an attribute of its own: restart() keeps it
         warn_tight_ram(engine.info.get("arena_mib"))
         note = desktop_vram_note(cfg.get("backend"), engine.info.get("vram_free_mib"), engine.spawn[1],
@@ -13500,6 +13766,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     svc.queue_timeout_s = float(queue_timeout) if queue_timeout is not None else None
     if a.engine == "strata":                            # the model card's sampling when nothing else is said (see MODEL_CARD_SAMPLING)
         svc.model_arch = cfg.get("arch") or "qwen4exp"
+        svc._engine_shape = _shape_of_config(getattr(engine, "_rolled_back_cfg", cfg), getattr(engine, "exe", exe))
+        svc._component_exe_ref = cfg.get("_component_exe_ref")
         svc.set_family("hy4-flash" if svc.model_arch == "hy4-flash" else "hy4" if svc.hy4 else "inkling2" if svc.inkling else "ling32" if svc.ling32 else "nemochonk" if svc.nemochonk
                        else "muse" if svc.muse else "qwen4" if (qwen4_kind.is_qwen4(cfg) or getattr(svc.template, "_is_qwen4", False)) else None)
         if svc.hy4 and svc.family != "hy4-flash":

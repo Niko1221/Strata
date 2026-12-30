@@ -4589,9 +4589,10 @@ void Window::mtp_encode(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& srcR,
         if (n_in >= 6144) { Lq = 32; Rr = 1; S = 8; K = 2; }
         else if (n_in == 640) { Lq = 8; Rr = 1; S = 4; K = 1; }
         else if (n_out <= 640 || ty == ref::Q2_0 || ty == ref::BF16) { Lq = 32; Rr = 1; S = 4; K = 1; }
-        const int k16 = mtp_f16() && x.n == n_in ? x16_kind(ty) : -1;
+        const bool wide_g = kqp_metal_on_ && rows > 8;
+        const int k16 = (!wide_g && mtp_f16() && x.n == n_in) ? x16_kind(ty) : -1;
         const bool f16 = k16 >= 0 && gemv16_tile(Lq, Rr, S, K);
-        const std::string fn = std::string(f16 ? "gemv16_" : "gemv_") + std::to_string(ty) + "_" + std::to_string(Lq) + "_" +
+        const std::string fn = std::string(wide_g ? "gemvw_" : (f16 ? "gemv16_" : "gemv_")) + std::to_string(ty) + "_" + std::to_string(Lq) + "_" +
                                std::to_string(Rr) + "_" + std::to_string(S) + "_" + std::to_string(K);
         GemvArgs a{(uint32_t) n_in, (uint32_t) n_out, (uint32_t) rows, (uint32_t) ref::row_bytes(ty, n_in), (uint32_t) n_in,
                    (uint32_t) y_stride};
@@ -4609,7 +4610,7 @@ void Window::mtp_encode(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& srcR,
     xp(men_, 0, XEn_, N, n, N, TQ("mtp.fc_embedding.weight").type);
     gm("mtp.fc_embedding.weight", XEn_, me2_, N, n);
     rms(srcR, src_off, "mtp.pre_fc_norm_hidden.weight", mhn_, HC * N, n);
-    const bool batch_hidden = HC > 1 && HC <= MAXT && n * HC <= MAXT;
+    const bool batch_hidden = HC > 1 && HC <= MAXT && n * HC <= (kqp_metal_on_ ? MAXT : 8);
     if (batch_hidden) {
         // The GEMV decodes each weight unit once for every row in the batch. Flatten [token][stream] in mhn_ and
         // keep that order through mh2_; mtp_combine recognizes the zero stride and scatters it back to [token][stream].

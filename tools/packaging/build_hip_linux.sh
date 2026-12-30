@@ -171,6 +171,12 @@ for f in "$STAGE"/*.so "$STAGE"/*.so.*; do [ -f "$f" ] && [ ! -L "$f" ] && patch
 for f in "$STAGE/strata" "$STAGE/strata-vision" "$STAGE/strata-vision-hip"; do
   st "RUNPATH $(basename "$f"): $(readelf -d "$f" | grep -E 'RPATH|RUNPATH' | cut -d'[' -f2 | tr -d ']' | paste -sd' ')"
 done
+# #12253/#12266/#12273/#12278: reject known-broken libhsa-runtime64.so* (e.g. ROCm 7.14.0 nightly ROCR 1b2a555677)
+# and run an isolated env -i hsa_init() + hipGetDeviceCount() probe whenever /dev/kfd is accessible.
+HIP_PROBE_ARGS=()
+if [ "${STRATA_HIP_PROBE:-1}" != 0 ] && [ -e /dev/kfd ]; then HIP_PROBE_ARGS=(--hip-probe); fi
+python3 tools/packaging/hip_runtime_check.py "$STAGE" "${HIP_PROBE_ARGS[@]}" >> "$S" 2>&1
+chk $? "hip runtime check"
 symbols_keep elf "$SRC" "$(if [ -n "${SHAPE:-}" ]; then echo "strata-$(echo "$SHAPE" | tr _ -)"; else echo strata-engine; fi)-$PKGVER-linux-x86_64-hip-$V" "$STAGE/strata" "$STAGE/strata-vision" "$STAGE/strata-vision-hip" >> "$S" 2>&1; chk $? "symbols kept"   # (owner decision 2026-11-25: outside the package)
 if [ -n "${SHAPE:-}" ]; then shape_check "$STAGE/strata" >> "$S" 2>&1; chk $? "shape $SHAPE"; fi
 # A5 (#11491): populate BUILD.json verify_max_t and kv_stream_chunk_guard from `strata --build-info`.
