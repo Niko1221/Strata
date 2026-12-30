@@ -520,54 +520,93 @@ static inline void row_dot_iqxxs_k512(const uint8_t* row, const GgufActRow* cons
     for (int t = 0; t < M; ++t) out[t] = acc[t];
 }
 
-// Pure in-register AVX-512 VBMI 2-row IQ2_XXS kernel:
-// Compresses iq2xxs_grid[256] into 512 B (lo[256] + hi[256], 2 bits/weight) + 4-level LUT,
-// decoding 512 weights across 2 rows via vpermi2b + vpmultishiftqb with ZERO scalar table lookups
-// and ZERO horizontal reductions inside the K loop.
-struct alignas(64) Iq2XxsVbmiConst {
+// Pure in-register AVX-512 VBMI kernels for IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S:
+// Compresses each codebook into packed 2-bit (IQ2) or 3-bit (IQ3) lo/hi tables + level LUT,
+// decoding 64 codes per superblock (2 rows for IQ2, 1 row for IQ3) via vpermi2b + vpmultishiftqb
+// with ZERO scalar table lookups, ZERO GFNI/BMI2, and ZERO horizontal reductions inside the K loop.
+struct alignas(64) IqVbmiConst {
     uint16_t word[4][32]{};
+    uint32_t pair[4][16]{};
     uint32_t group[8][16]{};
+    uint32_t quarter[4][16]{};
     uint8_t shift2[64]{};
+    uint8_t shift3[64]{};
     uint8_t sign_ctrl[64]{};
-    constexpr Iq2XxsVbmiConst() {
-        for (int q = 0; q < 4; ++q)
+    uint8_t even[64]{};
+    uint8_t odd[64]{};
+    uint8_t qh_spread[64]{};
+    uint8_t qh_m8[64]{};
+    uint8_t qh_m9[64]{};
+    constexpr IqVbmiConst() {
+        for (int q = 0; q < 4; ++q) {
             for (int i = 0; i < 32; ++i) word[q][i] = (uint16_t)(8 * q + i / 4);
+            for (int i = 0; i < 16; ++i) {
+                pair[q][i] = (uint32_t)(4 * q + (i / 2) % 4 + (i >= 8 ? 16 : 0));
+                quarter[q][i] = (uint32_t)(4 * q + i / 4);
+            }
+        }
         for (int g = 0; g < 8; ++g)
             for (int i = 0; i < 16; ++i) group[g][i] = (uint32_t)(2 * g + i / 8);
         for (int i = 0; i < 64; ++i) {
             const int j = i & 7;
             shift2[i] = (uint8_t)(2 * j);
+            shift3[i] = (uint8_t)(j < 4 ? 3 * j : 16 + 3 * (j - 4));
             sign_ctrl[i] = (uint8_t)(j < 4 ? 7 * j : 32 + 7 * (j - 4));
+            even[i] = (uint8_t)(2 * i);
+            odd[i] = (uint8_t)(2 * i + 1);
+            qh_spread[i] = (uint8_t)(i >> 2);
+            qh_m8[i] = (uint8_t)(1u << (2 * (i & 3)));
+            qh_m9[i] = (uint8_t)(2u << (2 * (i & 3)));
         }
     }
 };
-static constexpr Iq2XxsVbmiConst kIq2Vbmi{};
+static constexpr IqVbmiConst kIqVbmi{};
 
-struct alignas(64) Iq2XxsVbmiBook {
-    alignas(64) uint8_t lo[256]{};
-    alignas(64) uint8_t hi[256]{};
+template <int N, int Bits, typename GridT>
+struct alignas(64) IqVbmiBook {
+    alignas(64) uint8_t lo[N]{};
+    alignas(64) uint8_t hi[N]{};
     alignas(64) uint8_t level[64]{};
-    Iq2XxsVbmiBook() {
-        uint8_t lv[4] = {};
+    explicit IqVbmiBook(const GridT* grid) {
+        constexpr int max_lv = 1 << Bits;
+        constexpr int per = (Bits == 2) ? 8 : 4;
+        uint8_t lv[max_lv] = {};
         int nlv = 0;
-        for (int c = 0; c < 256; ++c) {
-            const uint64_t g = gcpu_tab::iq2xxs_grid[c];
+        for (int c = 0; c < N; ++c) {
+            const uint64_t g = (uint64_t)grid[c];
             unsigned packed = 0;
-            for (int j = 0; j < 8; ++j) {
+            for (int j = 0; j < per; ++j) {
                 const uint8_t v = (uint8_t)((g >> (8 * j)) & 0xFFu);
                 int l = 0;
                 while (l < nlv && lv[l] != v) ++l;
-                if (l == nlv && nlv < 4) lv[nlv++] = v;
-                packed |= (unsigned)l << (2 * j);
+                if (l == nlv && nlv < max_lv) lv[nlv++] = v;
+                packed |= (unsigned)l << (Bits * j);
             }
             lo[c] = (uint8_t)(packed & 0xFFu);
             hi[c] = (uint8_t)(packed >> 8);
         }
-        for (int i = 0; i < 64; ++i) level[i] = lv[i & 3];
+        for (int i = 0; i < 64; ++i) level[i] = lv[i & (max_lv - 1)];
     }
 };
-static const Iq2XxsVbmiBook& iq2xxs_vbmi_book() {
-    static const Iq2XxsVbmiBook b{};
+
+static const IqVbmiBook<256, 2, uint64_t>& iq2xxs_vbmi_book() {
+    static const IqVbmiBook<256, 2, uint64_t> b(gcpu_tab::iq2xxs_grid);
+    return b;
+}
+static const IqVbmiBook<512, 2, uint64_t>& iq2xs_vbmi_book() {
+    static const IqVbmiBook<512, 2, uint64_t> b(gcpu_tab::iq2xs_grid);
+    return b;
+}
+static const IqVbmiBook<1024, 2, uint64_t>& iq2s_vbmi_book() {
+    static const IqVbmiBook<1024, 2, uint64_t> b(gcpu_tab::iq2s_grid);
+    return b;
+}
+static const IqVbmiBook<256, 3, uint32_t>& iq3xxs_vbmi_book() {
+    static const IqVbmiBook<256, 3, uint32_t> b(gcpu_tab::iq3xxs_grid);
+    return b;
+}
+static const IqVbmiBook<512, 3, uint32_t>& iq3s_vbmi_book() {
+    static const IqVbmiBook<512, 3, uint32_t> b(gcpu_tab::iq3s_grid);
     return b;
 }
 
@@ -577,13 +616,17 @@ static inline __m512i vbmi_look256(const uint8_t* t, __m512i c, __mmask64 b7) {
     return _mm512_mask_blend_epi8(b7, a0, a1);
 }
 
+static inline __m512i vbmi_look512(const uint8_t* t, __m512i c, __mmask64 b7, __mmask64 b8) {
+    return _mm512_mask_blend_epi8(b8, vbmi_look256(t, c, b7), vbmi_look256(t + 256, c, b7));
+}
+
 template <int M>
 static inline void row_dot_iq2xxs_2rows_k512(const uint8_t* row0, const uint8_t* row1,
                                              const GgufActRow* const* X, float* out0, float* out1) {
     const auto& book = iq2xxs_vbmi_book();
     const __m512i level     = _mm512_load_si512(book.level);
-    const __m512i shift2    = _mm512_load_si512(kIq2Vbmi.shift2);
-    const __m512i sign_ctrl = _mm512_load_si512(kIq2Vbmi.sign_ctrl);
+    const __m512i shift2    = _mm512_load_si512(kIqVbmi.shift2);
+    const __m512i sign_ctrl = _mm512_load_si512(kIqVbmi.sign_ctrl);
     const __m512i plut0     = _mm512_load_si512(kSignsEven8Lut.t);
     const __m512i plut1     = _mm512_load_si512(kSignsEven8Lut.t + 64);
     const __m512i mask7f    = _mm512_set1_epi8(0x7F);
@@ -596,7 +639,6 @@ static inline void row_dot_iq2xxs_2rows_k512(const uint8_t* row0, const uint8_t*
     for (int s = 0; s < 6; ++s) {
         const uint8_t* b0 = row0 + (size_t)s * 66u;
         const uint8_t* b1 = row1 + (size_t)s * 66u;
-        // 0.25 * (0.5 + sc) = 0.125 * (2*sc + 1)
         const float d0 = cvt_f16_f32(gcpu::ld16(b0)) * 0.125f;
         const float d1 = cvt_f16_f32(gcpu::ld16(b1)) * 0.125f;
 
@@ -608,12 +650,10 @@ static inline void row_dot_iq2xxs_2rows_k512(const uint8_t* row0, const uint8_t*
         const __m512i lo   = vbmi_look256(book.lo, code, b7);
         const __m512i hi   = vbmi_look256(book.hi, code, b7);
 
-        // Compute all 64 parity-completed sign bytes (512 signs across 2 rows) in pure VBMI (no GFNI needed).
         const __m512i s7   = _mm512_and_si512(_mm512_multishift_epi64_epi8(sign_ctrl, v), mask7f);
         alignas(64) uint64_t neg[8];
         _mm512_store_si512(neg, _mm512_permutex2var_epi8(plut0, s7, plut1));
 
-        // 16 group scales: 2*sc + 1 multiplied by d0 (lanes 0,1,4,5,8,9,12,13) or d1 (lanes 2,3,6,7,10,11,14,15).
         const __m512i sc_i = _mm512_srli_epi32(v, 28);
         const __m512 sc_f  = _mm512_cvtepi32_ps(_mm512_or_si512(_mm512_add_epi32(sc_i, sc_i), one32));
         const __m512 d_vec = _mm512_castpd_ps(_mm512_mask_blend_pd(
@@ -625,15 +665,15 @@ static inline void row_dot_iq2xxs_2rows_k512(const uint8_t* row0, const uint8_t*
 
         const __m512i u[2] = {_mm512_unpacklo_epi8(lo, hi), _mm512_unpackhi_epi8(lo, hi)};
         for (int q = 0; q < 4; ++q) {
-            const __m512i wq  = _mm512_load_si512(kIq2Vbmi.word[q]);
+            const __m512i wq  = _mm512_load_si512(kIqVbmi.word[q]);
             const __m512i t0  = _mm512_permutexvar_epi16(wq, u[0]);
             const __m512i t1  = _mm512_permutexvar_epi16(wq, u[1]);
             const __m512i m0  = _mm512_permutexvar_epi8(_mm512_multishift_epi64_epi8(shift2, t0), level);
             const __m512i m1  = _mm512_permutexvar_epi8(_mm512_multishift_epi64_epi8(shift2, t1), level);
             const __mmask64 km0 = (__mmask64)neg[2 * q + 0];
             const __mmask64 km1 = (__mmask64)neg[2 * q + 1];
-            const __m512i p0  = _mm512_load_si512(kIq2Vbmi.group[2 * q + 0]);
-            const __m512i p1  = _mm512_load_si512(kIq2Vbmi.group[2 * q + 1]);
+            const __m512i p0  = _mm512_load_si512(kIqVbmi.group[2 * q + 0]);
+            const __m512i p1  = _mm512_load_si512(kIqVbmi.group[2 * q + 1]);
             for (int t = 0; t < M; ++t) {
                 const __m512i x64 = _mm512_loadu_si512((const void*)(X[t]->blk[s].qs + q * 64));
                 const __m512i xs0 = _mm512_mask_sub_epi8(x64, km0, zero, x64);
@@ -649,6 +689,160 @@ static inline void row_dot_iq2xxs_2rows_k512(const uint8_t* row0, const uint8_t*
         out0[t] = _mm512_reduce_add_ps(acc[0][t]);
         out1[t] = _mm512_reduce_add_ps(acc[1][t]);
     }
+}
+
+template <int M, bool IS_2S>
+static inline void row_dot_iq2_xs_s_2rows_k512(const uint8_t* row0, const uint8_t* row1,
+                                               const GgufActRow* const* X, float* out0, float* out1) {
+    const __m512i level  = _mm512_load_si512(IS_2S ? iq2s_vbmi_book().level : iq2xs_vbmi_book().level);
+    const __m512i shift2 = _mm512_load_si512(kIqVbmi.shift2);
+    const __m512i zero   = _mm512_setzero_si512();
+    const __m512i one32  = _mm512_set1_epi32(1);
+    const __m128i m0f128 = _mm_set1_epi8(15);
+
+    __m512 acc[2][M];
+    for (int t = 0; t < M; ++t) acc[0][t] = acc[1][t] = _mm512_setzero_ps();
+
+    constexpr size_t BBYTES = IS_2S ? 82u : 74u;
+    for (int s = 0; s < 6; ++s) {
+        const uint8_t* b0 = row0 + (size_t)s * BBYTES;
+        const uint8_t* b1 = row1 + (size_t)s * BBYTES;
+        const float d0 = cvt_f16_f32(gcpu::ld16(b0)) * 0.125f;
+        const float d1 = cvt_f16_f32(gcpu::ld16(b1)) * 0.125f;
+
+        alignas(64) uint64_t neg[8];
+        __m512i lo, hi;
+        const uint8_t *sc0, *sc1;
+        if constexpr (IS_2S) {
+            const auto& book = iq2s_vbmi_book();
+            const __m512i code = _mm512_inserti64x4(
+                _mm512_castsi256_si512(_mm256_loadu_si256((const __m256i*)(b0 + 2))),
+                _mm256_loadu_si256((const __m256i*)(b1 + 2)), 1);
+            std::memcpy(neg, b0 + 34, 32);
+            std::memcpy(neg + 4, b1 + 34, 32);
+            const __m128i qh = _mm_unpacklo_epi64(
+                _mm_loadl_epi64((const __m128i*)(b0 + 66)),
+                _mm_loadl_epi64((const __m128i*)(b1 + 66)));
+            const __m512i qh4 = _mm512_permutexvar_epi8(_mm512_load_si512(kIqVbmi.qh_spread), _mm512_castsi128_si512(qh));
+            const __mmask64 b8 = _mm512_test_epi8_mask(qh4, _mm512_load_si512(kIqVbmi.qh_m8));
+            const __mmask64 b9 = _mm512_test_epi8_mask(qh4, _mm512_load_si512(kIqVbmi.qh_m9));
+            const __mmask64 b7 = _mm512_movepi8_mask(code);
+            lo = _mm512_mask_blend_epi8(b9, vbmi_look512(book.lo, code, b7, b8), vbmi_look512(book.lo + 512, code, b7, b8));
+            hi = _mm512_mask_blend_epi8(b9, vbmi_look512(book.hi, code, b7, b8), vbmi_look512(book.hi + 512, code, b7, b8));
+            sc0 = b0 + 74;
+            sc1 = b1 + 74;
+        } else {
+            const auto& book = iq2xs_vbmi_book();
+            const __m512i a = _mm512_loadu_si512((const void*)(b0 + 2));
+            const __m512i c = _mm512_loadu_si512((const void*)(b1 + 2));
+            const __m512i code = _mm512_permutex2var_epi8(a, _mm512_load_si512(kIqVbmi.even), c);
+            const __m512i odd  = _mm512_permutex2var_epi8(a, _mm512_load_si512(kIqVbmi.odd), c);
+            const __mmask64 b8 = _mm512_test_epi8_mask(odd, _mm512_set1_epi8(1));
+            const __mmask64 b7 = _mm512_movepi8_mask(code);
+            lo = vbmi_look512(book.lo, code, b7, b8);
+            hi = vbmi_look512(book.hi, code, b7, b8);
+            const __m512i s7 = _mm512_and_si512(_mm512_srli_epi16(odd, 1), _mm512_set1_epi8(0x7F));
+            _mm512_store_si512(neg, _mm512_permutex2var_epi8(
+                _mm512_load_si512(kSignsEven8Lut.t), s7, _mm512_load_si512(kSignsEven8Lut.t + 64)));
+            sc0 = b0 + 66;
+            sc1 = b1 + 66;
+        }
+
+        const __m512i u[2] = {_mm512_unpacklo_epi8(lo, hi), _mm512_unpackhi_epi8(lo, hi)};
+        for (int r = 0; r < 2; ++r) {
+            const __m128i nb = _mm_loadl_epi64((const __m128i*)(r ? sc1 : sc0));
+            const __m128i nibs = _mm_and_si128(_mm_unpacklo_epi8(nb, _mm_srli_epi16(nb, 4)), m0f128);
+            const __m512i sc_i = _mm512_cvtepu8_epi32(nibs);
+            const __m512 s_vec = _mm512_mul_ps(
+                _mm512_cvtepi32_ps(_mm512_or_si512(_mm512_add_epi32(sc_i, sc_i), one32)),
+                _mm512_set1_ps(r ? d1 : d0));
+            __m512 f[M];
+            for (int t = 0; t < M; ++t) f[t] = _mm512_mul_ps(s_vec, _mm512_set1_ps(X[t]->blk[s].d));
+            for (int q = 0; q < 4; ++q) {
+                const __m512i tv = _mm512_permutexvar_epi16(_mm512_load_si512(kIqVbmi.word[2 * r + q / 2]), u[q & 1]);
+                const __m512i mag = _mm512_permutexvar_epi8(_mm512_multishift_epi64_epi8(shift2, tv), level);
+                const __mmask64 km = (__mmask64)neg[4 * r + q];
+                const __m512i pq = _mm512_load_si512(kIqVbmi.quarter[q]);
+                for (int t = 0; t < M; ++t) {
+                    const __m512i x64 = _mm512_loadu_si512((const void*)(X[t]->blk[s].qs + q * 64));
+                    const __m512i xs  = _mm512_mask_sub_epi8(x64, km, zero, x64);
+                    const __m512 dp   = _mm512_cvtepi32_ps(_mm512_dpbusd_epi32(zero, mag, xs));
+                    acc[r][t] = _mm512_fmadd_ps(dp, _mm512_permutexvar_ps(pq, f[t]), acc[r][t]);
+                }
+            }
+        }
+    }
+    for (int t = 0; t < M; ++t) {
+        out0[t] = _mm512_reduce_add_ps(acc[0][t]);
+        out1[t] = _mm512_reduce_add_ps(acc[1][t]);
+    }
+}
+
+template <int M, bool IS_3S>
+static inline void row_dot_iq3_vbmi_k512(const uint8_t* row, const GgufActRow* const* X, float* out) {
+    const __m512i level  = _mm512_load_si512(IS_3S ? iq3s_vbmi_book().level : iq3xxs_vbmi_book().level);
+    const __m512i shift3 = _mm512_load_si512(kIqVbmi.shift3);
+    const __m512i zero   = _mm512_setzero_si512();
+    const __m256i one256 = _mm256_set1_epi32(1);
+
+    __m512 acc[M];
+    for (int t = 0; t < M; ++t) acc[t] = _mm512_setzero_ps();
+
+    constexpr size_t BBYTES = IS_3S ? 110u : 98u;
+    for (int s = 0; s < 6; ++s) {
+        const uint8_t* b = row + (size_t)s * BBYTES;
+        const float wd = cvt_f16_f32(gcpu::ld16(b)) * (IS_3S ? 1.0f : 0.25f);
+        const __m512i code = _mm512_loadu_si512((const void*)(b + 2));
+        const __mmask64 b7 = _mm512_movepi8_mask(code);
+
+        alignas(32) uint64_t neg[4];
+        __m512i lo, hi;
+        __m256i sc_i;
+        if constexpr (IS_3S) {
+            const auto& book = iq3s_vbmi_book();
+            uint64_t b8 = 0;
+            std::memcpy(&b8, b + 66, 8);
+            lo = vbmi_look512(book.lo, code, b7, (__mmask64)b8);
+            hi = vbmi_look512(book.hi, code, b7, (__mmask64)b8);
+            std::memcpy(neg, b + 74, 32);
+            const __m128i nb = _mm_cvtsi32_si128((int)gcpu::ld32(b + 106));
+            sc_i = _mm256_cvtepu8_epi32(_mm_and_si128(_mm_unpacklo_epi8(nb, _mm_srli_epi16(nb, 4)), _mm_set1_epi8(15)));
+        } else {
+            const auto& book = iq3xxs_vbmi_book();
+            lo = vbmi_look256(book.lo, code, b7);
+            hi = vbmi_look256(book.hi, code, b7);
+            const __m256i v = _mm256_loadu_si256((const __m256i*)(b + 66));
+            const __m256i s7 = _mm256_and_si256(
+                _mm256_multishift_epi64_epi8(_mm256_load_si256((const __m256i*)kIqVbmi.sign_ctrl), v),
+                _mm256_set1_epi8(0x7F));
+            const __m512i p512 = _mm512_permutex2var_epi8(
+                _mm512_load_si512(kSignsEven8Lut.t), _mm512_castsi256_si512(s7), _mm512_load_si512(kSignsEven8Lut.t + 64));
+            _mm256_store_si256((__m256i*)neg, _mm512_castsi512_si256(p512));
+            sc_i = _mm256_srli_epi32(v, 28);
+        }
+
+        const __m256 sf = _mm256_mul_ps(
+            _mm256_cvtepi32_ps(_mm256_or_si256(_mm256_add_epi32(sc_i, sc_i), one256)),
+            _mm256_set1_ps(wd));
+        __m512 f[M];
+        for (int t = 0; t < M; ++t) f[t] = _mm512_castps256_ps512(_mm256_mul_ps(sf, _mm256_set1_ps(X[t]->blk[s].d)));
+
+        const __m512i u0 = _mm512_unpacklo_epi8(lo, hi);
+        const __m512i u1 = _mm512_unpackhi_epi8(lo, hi);
+        for (int q = 0; q < 4; ++q) {
+            const __m512i tv  = _mm512_permutex2var_epi32(u0, _mm512_load_si512(kIqVbmi.pair[q]), u1);
+            const __m512i mag = _mm512_permutexvar_epi8(_mm512_multishift_epi64_epi8(shift3, tv), level);
+            const __mmask64 km = (__mmask64)neg[q];
+            const __m512i pg  = _mm512_load_si512(kIqVbmi.group[q]);
+            for (int t = 0; t < M; ++t) {
+                const __m512i x64 = _mm512_loadu_si512((const void*)(X[t]->blk[s].qs + q * 64));
+                const __m512i xs  = _mm512_mask_sub_epi8(x64, km, zero, x64);
+                const __m512 dp   = _mm512_cvtepi32_ps(_mm512_dpbusd_epi32(zero, mag, xs));
+                acc[t] = _mm512_fmadd_ps(dp, _mm512_permutexvar_ps(pg, f[t]), acc[t]);
+            }
+        }
+    }
+    for (int t = 0; t < M; ++t) out[t] = _mm512_reduce_add_ps(acc[t]);
 }
 
 template <int M>
@@ -1011,14 +1205,18 @@ template <int CODE, int M>
 static void rows_m_gguf_k512(const uint8_t* W, int nrows, const GgufActRow* const* X, float* out, int pf) {
     const size_t rb = gguf_cpu_row_bytes(CODE, 1536);
     int r = 0;
-    if constexpr (CODE == GCPU_IQ2_XXS) {
+    if constexpr (CODE == GCPU_IQ2_XXS || CODE == GCPU_IQ2_XS || CODE == GCPU_IQ2_S) {
         for (; r + 1 < nrows; r += 2) {
             if (pf && r + pf + 1 < nrows) {
                 const char* pp = (const char*)(W + (size_t)(r + pf) * rb);
                 for (size_t o = 0; o < 2 * rb; o += 64) _mm_prefetch(pp + o, _MM_HINT_T0);
             }
             float o0[M], o1[M];
-            row_dot_iq2xxs_2rows_k512<M>(W + (size_t)r * rb, W + (size_t)(r + 1) * rb, X, o0, o1);
+            const uint8_t* r0 = W + (size_t)r * rb;
+            const uint8_t* r1 = r0 + rb;
+            if constexpr (CODE == GCPU_IQ2_XXS)     row_dot_iq2xxs_2rows_k512<M>(r0, r1, X, o0, o1);
+            else if constexpr (CODE == GCPU_IQ2_XS) row_dot_iq2_xs_s_2rows_k512<M, false>(r0, r1, X, o0, o1);
+            else                                    row_dot_iq2_xs_s_2rows_k512<M, true>(r0, r1, X, o0, o1);
             for (int i = 0; i < M; ++i) {
                 out[(size_t)i * nrows + r]     = o0[i];
                 out[(size_t)i * nrows + r + 1] = o1[i];
@@ -1041,8 +1239,8 @@ static void rows_m_gguf_k512(const uint8_t* W, int nrows, const GgufActRow* cons
         else if constexpr (CODE == GCPU_IQ2_XXS) row_dot_iqxxs_k512<M, false>(rp, X, o);
         else if constexpr (CODE == GCPU_IQ2_XS)  row_dot_iq2xs_k512<M>(rp, X, o);
         else if constexpr (CODE == GCPU_IQ2_S)   row_dot_iq2s_k512<M>(rp, X, o);
-        else if constexpr (CODE == GCPU_IQ3_XXS) row_dot_iqxxs_k512<M, true>(rp, X, o);
-        else if constexpr (CODE == GCPU_IQ3_S)   row_dot_iq3s_k512<M>(rp, X, o);
+        else if constexpr (CODE == GCPU_IQ3_XXS) row_dot_iq3_vbmi_k512<M, false>(rp, X, o);
+        else if constexpr (CODE == GCPU_IQ3_S)   row_dot_iq3_vbmi_k512<M, true>(rp, X, o);
         else if constexpr (CODE == GCPU_IQ4_NL)  row_dot_iq4nl_k512<M>(rp, X, o);
         else if constexpr (CODE == GCPU_IQ4_XS)  row_dot_iq4xs_k512<M>(rp, X, o);
         else if constexpr (CODE == GCPU_Q8_0)    row_dot_q80_k512<M>(rp, X, o);
