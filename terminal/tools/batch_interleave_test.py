@@ -19,6 +19,11 @@ chunks interleaved with their windows), and a conversation's next turn continued
   7b. A in slot 1 to its end, --flush unrelated solo GENs, then F2 (A's question, another reply) into slot 2: its
      start can only come from slot 1's turn checkpoint; equal to F2 solo.  The engine log line says which source was used.
 
+For repeatability, run twice with identical inputs, weights and settings and different --dump paths.
+    python tools/batch_interleave_test.py --compare-dumps first.json repeat.json
+This compares emitted token IDs only. It checks each run against itself across solo and slot execution,
+and checks each mode across runs. The dumps do not identify the input prompts or prove logit equality.
+
 Exact comparisons need the same settings as batch_test.py (this script sets STRATA_IQ_MT_MIN=1):
   python tools/batch_interleave_test.py --exe build/strata --config strata-<model>.json \\
       --extra "--pcie-frac 0 --adapt-every 1000000 --no-prefill-borrow"
@@ -65,10 +70,50 @@ def engine_pipelined(eng, extra):
     return bool(m) and int(m.group(1)) > 1
 
 
+def compare_dumps(first, repeat):
+    """Keep repeatability and batch invariance independent, even when both runs drift."""
+    def validate(run):
+        if not isinstance(run, dict) or not all(isinstance(run.get(k), dict) for k in ("solo", "slots")):
+            raise ValueError("expected solo and slots token maps")
+        solo, slots = run["solo"], run["slots"]
+        if not solo or set(slots) - {"A_slot_then_solo"} != set(solo):
+            raise ValueError("unmatched solo and slot cases")
+        if "A_slot_then_solo" in slots and "A" not in solo:
+            raise ValueError("missing A reference")
+        for cases in (solo, slots):
+            for name, ids in cases.items():
+                if not isinstance(ids, list) or any(type(t) is not int or t < 0 for t in ids):
+                    raise ValueError(f"invalid token sequence for {name}")
+                if not ids and name != "F2":
+                    raise ValueError(f"empty token sequence for {name}")
+        # --flush 0 writes two empty F2 arrays. Never count these as a pass.
+        if bool(solo.get("F2")) != bool(slots.get("F2")) or not any(solo.values()):
+            raise ValueError("incomplete token sequences")
+        return {mode: {k: v for k, v in run[mode].items() if v} for mode in ("solo", "slots")}
+
+    a, b = validate(first), validate(repeat)
+
+    def differences(x, y):
+        if x.keys() != y.keys():
+            raise ValueError("different case sets")
+        return sorted(k for k in x if x[k] != y[k])
+
+    def batch(run):
+        refs = dict(run["solo"])
+        if "A_slot_then_solo" in run["slots"]:
+            refs["A_slot_then_solo"] = refs["A"]
+        return differences(refs, run["slots"])
+
+    return {"repeat_mismatches": {mode: differences(a[mode], b[mode]) for mode in ("solo", "slots")},
+            "batch_mismatches": {"first": batch(a), "repeat": batch(b)}}
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--exe", required=True)
-    ap.add_argument("--config", required=True)
+    ap.add_argument("--exe")
+    ap.add_argument("--config")
+    ap.add_argument("--compare-dumps", nargs=2, metavar=("FIRST", "REPEAT"),
+                    help="compare two --dump files offline and return 1 on token drift")
     ap.add_argument("--max-new", type=int, default=200)
     ap.add_argument("--long", type=int, default=5000, help="tokens of the long prompt C (several prompt chunks)")
     ap.add_argument("--extra", default="")
@@ -80,6 +125,17 @@ def main():
                     help="7b: unrelated solo GENs between A in slot 1 and F, so only the slot holds A's start (0: off)")
     ap.add_argument("--dump", default="", help="write every solo and slot token list as JSON: an A/B of two builds")
     a = ap.parse_args()
+    if a.compare_dumps:
+        if a.exe or a.config or a.dump:
+            ap.error("--compare-dumps takes no engine or output file")
+        try:
+            report = compare_dumps(*(json.loads(Path(p).read_text(encoding="utf-8")) for p in a.compare_dumps))
+        except (OSError, ValueError) as error:
+            ap.error(str(error))
+        print(json.dumps(report, sort_keys=True))
+        return 1 if any(cases for axis in report.values() for cases in axis.values()) else 0
+    if not a.exe or not a.config:
+        ap.error("running the engine requires --exe and --config")
     cfg = json.loads(Path(a.config).read_text())
     tok = tokenizer(cfg["tokenizer"])
 
