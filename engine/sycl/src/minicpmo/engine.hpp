@@ -58,6 +58,21 @@ void route_window(sycl::queue&, Workspace&, const uint8_t* cache, size_t stride,
 void expert_rows(sycl::queue& q, bool six, const unsigned long long* ptr, const int* starts, const int* count,
                  const int* slots, const int* tokens, const float* activation, uint8_t* scratch, Half* workspace,
                  float* out, int rows);
+inline void project_coefficients(sycl::nd_item<1> it, const float* x, const float* weight, float* out, int row,
+                                 int cols) {
+    constexpr int wg = 128;
+    const float* a = x + (row / cols) * Width;
+    const float* b = weight + (row % cols) * Width;
+    float val = 0;
+#pragma unroll
+    for (int j = 0; j < Width; j += wg) {
+        const int i = j + int(it.get_local_linear_id());
+        val = sycl::fma(a[i], b[i], val);
+    }
+    val = sycl::reduce_over_group(it.get_group(), val, sycl::plus<float>());
+    if (it.get_local_linear_id() == 0) out[row] = val;
+}
+void input_rows(sycl::queue&, const Layer&, const Workspace&, int);
 void dense_rows(sycl::queue&, const Matrix&, const uint8_t*, float*, int);
 
 class Engine {

@@ -244,6 +244,71 @@ struct Test {
         std::printf("Q%d_K projections match at K=%d and rows 1..8\n", type == 14 ? 6 : 4, cols);
     }
 
+    void inputs(bool recurrent, bool mixed) {
+        constexpr int rows = 8;
+        auto matrix = [&](int width, bool six) {
+            const int stride = six ? 210 : 144;
+            std::vector<uint8_t> bytes(size_t(width) * Width / 256 * stride);
+            for (size_t o = 0; o < bytes.size(); o += stride) {
+                for (int j = 0; j < stride; j++) bytes[o + j] = uint8_t(random());
+                const Half d(sample() * .0001f), m(sample() * .0001f);
+                std::memcpy(bytes.data() + o + (six ? 208 : 0), &d, 2);
+                if (!six) std::memcpy(bytes.data() + o + 2, &m, 2);
+            }
+            auto* w = put(bytes);
+            if (six) pack_q6_rows(q, w, width);
+            return Matrix{w, nullptr, six ? 14 : 12, Width, width};
+        };
+        auto floats = [&](int n) {
+            std::vector<float> v(n);
+            for (auto& x : v) x = sample();
+            return put(v);
+        };
+        Workspace w{};
+        Layer l{};
+        constexpr int ab = ValueHeads * 2;
+        w.h = floats(rows * Width);
+        w.activation = arena.alloc<uint8_t>(k::native_q8_1_bytes(Width, rows));
+        k::quantize_q8_1_rows(w.h, rows, Width, w.activation, &q);
+        auto* tmp = arena.alloc<float>(rows * Channels);
+        l.qkv = matrix(Channels, recurrent && mixed);
+        w.qkv = arena.alloc<float>(rows * Channels);
+        if (recurrent) {
+            l.z = matrix(StateWidth, false);
+            l.ab = floats(ab * Width);
+            w.ab = arena.alloc<float>(rows * ab);
+            w.z = arena.alloc<float>(rows * StateWidth);
+        } else {
+            l.key_norm = floats(Dim);
+            l.k = matrix(KVHeads * Dim, false);
+            l.v = matrix(KVHeads * Dim, mixed);
+            w.keys = arena.alloc<float>(rows * KVHeads * Dim);
+            w.values = arena.alloc<float>(rows * KVHeads * Dim);
+        }
+        for (int n = rows; n > 0; --n) {
+            auto check = [&](const Matrix& m, const float* out) {
+                dense_rows(q, m, w.activation, tmp, n);
+                equal(tmp, out, n * m.out);
+            };
+            input_rows(q, l, w, n);
+            check(l.qkv, w.qkv);
+            if (recurrent) {
+                check(l.z, w.z);
+                const auto* weights = l.ab;
+                auto* x = w.h;
+                q.parallel_for(sycl::nd_range<1>(n * ab * 128, 128), [=](sycl::nd_item<1> it) {
+                    project_coefficients(it, x, weights, tmp, int(it.get_group(0)), ab);
+                });
+                equal(tmp, w.ab, n * ab);
+            } else {
+                check(l.k, w.keys);
+                check(l.v, w.values);
+            }
+        }
+        std::printf("Fused %s inputs match with %s weights at rows 1..8\n", recurrent ? "GDN" : "GQA",
+                    mixed ? "Q4_K/Q6_K" : "Q4_K");
+    }
+
     void gqa(int rows, int begin) {
         const int cap = (begin + rows + 5 + 127) & ~127;
         std::vector<float> query(rows * QHeads * Dim * 2), key(rows * KVHeads * Dim), value(key.size());
@@ -414,6 +479,8 @@ int main() try {
         if (intel_gpu_gen(dev) != IntelGpuGen::Battlemage || intel_gpu_xe3(dev)) continue;
         sycl::queue q(dev, sycl::property::queue::in_order{});
         Test(q).routing();
+        for (bool recurrent : {true, false})
+            for (bool mixed : {true, false}) Test(q).inputs(recurrent, mixed);
         for (int type : {12, 14}) {
             Test(q).dense(type, Width);
             for (int rows : {1, 3, 8}) Test(q).routed(type, rows);

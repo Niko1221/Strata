@@ -62,54 +62,122 @@ inline Weight read_six(const uint8_t* row, int k, int g) {
             0.f};
 }
 
-template <bool Six, int M, int K> void project(sycl::queue& q, const uint8_t* w, const Q8Block* x, float* out, int n) {
-    constexpr int blocks = K / 256;
-    // Two adjacent channels amortize Q8 loads, but for narrow
-    // projections give each subgroup an output at low row counts.
-    constexpr bool large = K == StateWidth && M >= 5;
-    constexpr int rows = !Six && ((K == Width && M <= 2) || (K == StateWidth && !large)) ? 1 : 2;
+// Assign whole workgroups to a projection. A projection can start at
+// any workgroup boundary without changing the lane or reduction order.
+template <bool Six, int M, int K> constexpr int channels() {
+    // Two channels amortize Q8 loads. Allow more subgroups for small panels.
     static_assert(K == 2048 || K == 4096);
+    return Six || (K == Width ? M >= 3 : M >= 5) ? 2 : 1;
+}
+
+template <bool Six, int M, int K>
+inline void tile(sycl::nd_item<1> it, int i, const uint8_t* w, const Q8Block* x, float* out, int n) {
+    constexpr int blocks = K / 256, rows = channels<Six, M, K>();
+    const int lane = i % 32, row = i / 32 * rows;
+    float sum[rows][M]{};
+#pragma unroll
+    for (int k = lane >> 3; k < blocks; k += 4) {
+        Weight weight[rows];
+#pragma unroll
+        for (int r = 0; r < rows; ++r) {
+            if constexpr (Six)
+                weight[r] = read_six(w + size_t(row + r) * blocks * 210, k, lane % 8);
+            else
+                weight[r] = read_weight(w + ((row + r) * blocks + k) * 144, lane % 8);
+        }
+#pragma unroll
+        for (int j = 0; j < M; ++j) {
+            const auto a = read_activation<Six>(x + (j * blocks + k) * 8, lane % 8);
+#pragma unroll
+            for (int r = 0; r < rows; ++r) {
+                const auto b = weight[r];
+                if constexpr (Six)
+                    sum[r][j] += a.x * b.d * dot(b.lo, a.lo) + a.y * b.e * dot(b.hi, a.hi);
+                else
+                    sum[r][j] += a.x * (b.d * dot(b.lo, a.lo) - b.m * a.a) + a.y * (b.e * dot(b.hi, a.hi) - b.n * a.b);
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < rows; ++r)
+#pragma unroll
+        for (int j = 0; j < M; ++j) {
+            float v = sum[r][j];
+#pragma unroll
+            for (int mask = 16; mask; mask >>= 1) v += sycl::permute_group_by_xor(it.get_sub_group(), v, mask);
+            if (lane == 0) out[j * n + row + r] = v;
+        }
+}
+
+template <bool Six, int M, int K> void project(sycl::queue& q, const uint8_t* w, const Q8Block* x, float* out, int n) {
+    constexpr bool large = K == StateWidth && M >= 5;
     auto prop = sycl::ext::oneapi::experimental::properties{
         sycl::ext::intel::experimental::grf_size < (Six || large) ? 256 : 128 > };
-    q.parallel_for(sycl::nd_range<1>{size_t(n / rows) * 32, 128}, prop,
+    q.parallel_for(sycl::nd_range<1>{size_t(n / channels<Six, M, K>()) * 32, 128}, prop,
                    [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
-                       const int i = int(it.get_global_linear_id()), lane = i % 32, row = i / 32 * rows;
-                       float sum[rows][M]{};
-#pragma unroll
-                       for (int k = lane >> 3; k < blocks; k += 4) {
-                           Weight weight[rows];
-#pragma unroll
-                           for (int r = 0; r < rows; ++r) {
-                               if constexpr (Six)
-                                   weight[r] = read_six(w + size_t(row + r) * blocks * 210, k, lane % 8);
-                               else
-                                   weight[r] = read_weight(w + ((row + r) * blocks + k) * 144, lane % 8);
-                           }
-#pragma unroll
-                           for (int j = 0; j < M; ++j) {
-                               const auto a = read_activation<Six>(x + (j * blocks + k) * 8, lane % 8);
-#pragma unroll
-                               for (int r = 0; r < rows; ++r) {
-                                   const auto b = weight[r];
-                                   if constexpr (Six)
-                                       sum[r][j] += a.x * b.d * dot(b.lo, a.lo) + a.y * b.e * dot(b.hi, a.hi);
-                                   else
-                                       sum[r][j] += a.x * (b.d * dot(b.lo, a.lo) - b.m * a.a) +
-                                                    a.y * (b.e * dot(b.hi, a.hi) - b.n * a.b);
-                               }
+                       tile<Six, M, K>(it, int(it.get_global_linear_id()), w, x, out, n);
+                   });
+}
+
+// Attention reads the same activation for Q, K and V. Recurrent layers
+// use it for the convolution inputs and for the gate. The GGUF enforces
+// Q4_K for the first two attention matrices and the recurrent gate.
+template <bool Recurrent, bool Mixed, int M> void input_tiles(sycl::queue& q, const Layer& l, const Workspace& w) {
+    constexpr int N = Recurrent ? Channels : 2 * QHeads * Dim;
+    constexpr int Tail = Recurrent ? StateWidth : KVHeads * Dim;
+    constexpr int First = N * 32 / channels < Recurrent && Mixed, M, Width > ();
+    constexpr int Second = Tail * 32 / channels<false, M, Width>();
+    constexpr int Third = Recurrent ? 0 : Tail * 32 / channels<Mixed, M, Width>();
+    static_assert(First % 128 == 0 && Second % 128 == 0 && Third % 128 == 0);
+    const auto *a = l.qkv.raw, *b = Recurrent ? l.z.raw : l.k.raw, *c = l.v.raw;
+    const auto* x = reinterpret_cast<const Q8Block*>(w.activation);
+    auto *qa = w.qkv, *qb = Recurrent ? w.z : w.keys, *qc = w.values;
+    const auto *h = w.h, *ab = l.ab;
+    auto* result = w.ab;
+    constexpr int Coeff = Recurrent ? 2 * ValueHeads * M * 128 : 0;
+    auto prop =
+        sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size < Mixed ? 256 : 128 > };
+    q.parallel_for(sycl::nd_range<1>(First + Second + Third + Coeff, 128), prop,
+                   [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+                       const int i = int(it.get_global_linear_id());
+                       // Keep the two FP32 recurrent coefficients on separate workgroups.
+                       if constexpr (Recurrent) {
+                           if (i >= First + Second) {
+                               const int row = (i - First - Second) / 128;
+                               project_coefficients(it, h, ab, result, row, 2 * ValueHeads);
+                               return;
                            }
                        }
-#pragma unroll
-                       for (int r = 0; r < rows; ++r)
-#pragma unroll
-                           for (int j = 0; j < M; ++j) {
-                               float v = sum[r][j];
-#pragma unroll
-                               for (int mask = 16; mask; mask >>= 1)
-                                   v += sycl::permute_group_by_xor(it.get_sub_group(), v, mask);
-                               if (lane == 0) out[j * n + row + r] = v;
-                           }
+                       if constexpr (Recurrent && Mixed) {
+                           if (i < First)
+                               tile<true, M, Width>(it, i, a, x, qa, N);
+                           else
+                               tile<false, M, Width>(it, i - First, b, x, qb, Tail);
+                       } else if constexpr (Mixed) {
+                           if (i < First + Second)
+                               tile<false, M, Width>(it, i < First ? i : i - First, i < First ? a : b, x,
+                                                     i < First ? qa : qb, i < First ? N : Tail);
+                           else
+                               tile<true, M, Width>(it, i - First - Second, c, x, qc, Tail);
+                       } else {
+                           const bool last = !Recurrent && i >= First + Second;
+                           const int id = i < First ? i : (last ? i - First - Second : i - First);
+                           tile<false, M, Width>(it, id, i < First ? a : (last ? c : b), x,
+                                                 i < First ? qa : (last ? qc : qb), i < First ? N : Tail);
+                       }
                    });
+}
+
+template <int M> void inputs(sycl::queue& q, const Layer& l, const Workspace& w) {
+    if (l.attention()) {
+        if (l.v.type == 14)
+            input_tiles<false, true, M>(q, l, w);
+        else
+            input_tiles<false, false, M>(q, l, w);
+    } else if (l.qkv.type == 14)
+        input_tiles<true, true, M>(q, l, w);
+    else
+        input_tiles<true, false, M>(q, l, w);
 }
 
 template <int M> void dispatch(sycl::queue& q, const Matrix& matrix, const uint8_t* activations, float* y) {
@@ -140,6 +208,29 @@ void pack_q6_rows(sycl::queue& q, uint8_t* data, int out) {
         });
     });
 }
+void input_rows(sycl::queue& q, const Layer& l, const Workspace& w, int n) {
+    switch (n) {
+        case 1:
+            return inputs<1>(q, l, w);
+        case 2:
+            return inputs<2>(q, l, w);
+        case 3:
+            return inputs<3>(q, l, w);
+        case 4:
+            return inputs<4>(q, l, w);
+        case 5:
+            return inputs<5>(q, l, w);
+        case 6:
+            return inputs<6>(q, l, w);
+        case 7:
+            return inputs<7>(q, l, w);
+        case 8:
+            return inputs<8>(q, l, w);
+        default:
+            throw std::logic_error("Expected 1..8 input rows");
+    }
+}
+
 void dense_rows(sycl::queue& q, const Matrix& matrix, const uint8_t* activations, float* y, int n) {
     if (!((matrix.type == 12 && (matrix.in == Width || matrix.in == StateWidth)) ||
           (matrix.type == 14 && matrix.in == Width)) ||

@@ -148,16 +148,7 @@ void Engine::project_f32(const float* x, const float* weight, float* out, int n,
     constexpr int wg = 128;
     q.parallel_for(sycl::nd_range<1>(size_t(n) * cols * wg, wg), [=](sycl::nd_item<1> it) {
         const int row = int(it.get_group(0));
-        const float* a = x + (row / cols) * Width;
-        const float* b = weight + (row % cols) * Width;
-        float val = 0;
-#pragma unroll
-        for (int j = 0; j < Width; j += wg) {
-            const int i = j + int(it.get_local_linear_id());
-            val = sycl::fma(a[i], b[i], val);
-        }
-        val = sycl::reduce_over_group(it.get_group(), val, sycl::plus<float>());
-        if (it.get_local_linear_id() == 0) out[row] = val;
+        project_coefficients(it, x, weight, out, row, cols);
     });
 }
 
@@ -185,15 +176,22 @@ void Engine::forward(const int32_t* ids, const Position* pos, int n, int output_
     for (int i = 0; i < Layers; ++i) {
         const auto& l = model.layers[i];
         if (!grouped || i == 0) rms(w.x, nullptr, l.pre, n, w.h);
-        if (n <= 8) prepare(w.h, n, Width);
-        project(l.qkv, n, w.qkv);
+        if (n <= 8) {
+            prepare(w.h, n, Width);
+            input_rows(q, l, w, n);
+        } else {
+            project(l.qkv, n, w.qkv);
+            if (l.attention()) {
+                project(l.k, n, w.keys);
+                project(l.v, n, w.values);
+            } else {
+                project(l.z, n, w.z);
+                project_f32(w.h, l.ab, w.ab, n, 2 * ValueHeads);
+            }
+        }
         if (l.attention()) {
-            project(l.k, n, w.keys);
-            project(l.v, n, w.values);
             attention(q, w, l, state[i], n, position, cache_pitch(ctx));
         } else {
-            project(l.z, n, w.z);
-            project_f32(w.h, l.ab, w.ab, n, 2 * ValueHeads);
             mix(l, state[i], n);
         }
         prepare(w.mix, n, StateWidth);
