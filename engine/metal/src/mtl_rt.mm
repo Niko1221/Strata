@@ -687,6 +687,11 @@ int Context::compile_try(const std::vector<std::string>& files, const std::strin
     } else {
         o.fastMathEnabled = fast_math;
     }
+#if defined(STRATA_Q4_LITE)
+    if (!supports_metal4()) {
+        if (@available(macOS 15.0, *)) o.languageVersion = MTLLanguageVersion3_2;
+    }
+#endif
     NSError* err = nil;
     id<MTLLibrary> lib = [impl_->dev newLibraryWithSource:[NSString stringWithUTF8String:src.c_str()] options:o error:&err];
     if (!lib) {
