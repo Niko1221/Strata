@@ -27,6 +27,8 @@ enum class Rdna23Card : uint8_t {
     Rx6700 = 3,
     Rx6750Xt = 4,
     Rx7900Gre = 5,  // #10593: Navi 31 XL (gfx1100, 80 CUs / mp=40, 16 GB, PCI 0x744C)
+    Rx5700 = 6,     // Navi 10 (gfx1010, Wave32, 36 CUs / mp=18, 8 GB, PCI 0x731F)
+    Rx5700Xt = 7,   // Navi 10 (gfx1010, Wave32, 40 CUs / mp=20, 8 GB, PCI 0x731F)
 };
 
 struct Rdna23Props {
@@ -153,6 +155,31 @@ inline Rdna23Card rdna23_match_props(const Rdna23Props& p) noexcept {
         if (name_ok || (rdna23_generic_name(p.name) && p.pci_device_id == 0x73bfu)) return Rdna23Card::Rx6700Xt;
     }
 
+    // Navi 10 RX 5700 XT (gfx1010, Wave32, 40 CUs / 20 WGPs, 8 GB, PCI 0x731F): opt-in (STRATA_RDNA23=1)
+    // Wave32 co-prefill + decode/verify path.  Desktop only; laptop (5700M) and workstation (W5700) stay refused.
+    if (arch_eq(p.gcnArchName, "gfx1010") &&
+        (p.multiProcessorCount == 20 || p.multiProcessorCount == 40) &&
+        p.totalGlobalMem >= (7ull << 30) && p.totalGlobalMem <= (9ull << 30)) {
+        const bool name_ok = p.name != nullptr &&
+                             (std::strstr(p.name, "5700 XT") != nullptr || std::strstr(p.name, "5700XT") != nullptr) &&
+                             std::strstr(p.name, "5700M") == nullptr &&
+                             std::strstr(p.name, "W5700") == nullptr;
+        if (name_ok || (rdna23_generic_name(p.name) && p.pci_device_id == 0x731fu)) return Rdna23Card::Rx5700Xt;
+    }
+
+    // Navi 10 RX 5700 (non-XT): 36 CUs / 18 WGPs, 8 GB, PCI 0x731F.  The CU/WGP count disambiguates it from
+    // the RX 5700 XT (20/40) when the runtime reports a generic name.
+    if (arch_eq(p.gcnArchName, "gfx1010") &&
+        (p.multiProcessorCount == 18 || p.multiProcessorCount == 36) &&
+        p.totalGlobalMem >= (7ull << 30) && p.totalGlobalMem <= (9ull << 30)) {
+        const bool name_ok = p.name != nullptr && std::strstr(p.name, "RX 5700") != nullptr &&
+                             std::strstr(p.name, "5700 XT") == nullptr &&
+                             std::strstr(p.name, "5700XT") == nullptr &&
+                             std::strstr(p.name, "5700M") == nullptr &&
+                             std::strstr(p.name, "W5700") == nullptr;
+        if (name_ok || (rdna23_generic_name(p.name) && p.pci_device_id == 0x731fu)) return Rdna23Card::Rx5700;
+    }
+
     return Rdna23Card::None;
 }
 
@@ -163,6 +190,8 @@ inline const char* rdna23_card_name(Rdna23Card c) noexcept {
         case Rdna23Card::Rx6700Xt: return "AMD Radeon RX 6700 XT (gfx1031)";
         case Rdna23Card::Rx6700: return "AMD Radeon RX 6700 (gfx1031)";
         case Rdna23Card::Rx6750Xt: return "AMD Radeon RX 6750 XT (gfx1031)";
+        case Rdna23Card::Rx5700: return "AMD Radeon RX 5700 (gfx1010)";
+        case Rdna23Card::Rx5700Xt: return "AMD Radeon RX 5700 XT (gfx1010)";
         default: return "unsupported";
     }
 }
@@ -175,6 +204,11 @@ inline bool rdna23_is_navi31(Rdna23Card c) noexcept {
 // Navi 22 (gfx1031): the RX 6700 XT, the RX 6750 XT and the RX 6700 are one die (40, 40 and 36 CUs enabled) and take the same paths.
 inline bool rdna23_is_navi22(Rdna23Card c) noexcept {
     return c == Rdna23Card::Rx6700Xt || c == Rdna23Card::Rx6750Xt || c == Rdna23Card::Rx6700;
+}
+
+// Navi 10 (gfx1010): desktop RX 5700 and RX 5700 XT (Wave32, no WMMA, no hardware dot4).
+inline bool rdna23_is_navi10(Rdna23Card c) noexcept {
+    return c == Rdna23Card::Rx5700 || c == Rdna23Card::Rx5700Xt;
 }
 
 #if (defined(STRATA_USE_HIP) || defined(__HIPCC__)) && !defined(STRATA_HIP_GFX906)
@@ -245,7 +279,7 @@ inline Rdna23Card rdna23_device_card(int dev) noexcept {
         std::fprintf(stderr,
                      "strata rdna23: STRATA_RDNA23=1 refused on device %d "
                      "(name='%s' arch='%s' warp=%d mp=%d vram=%.2f GiB int=%d pci=0x%04x); "
-                     "only RX 7900 XT, RX 7900 GRE (gfx1100), RX 6700 XT, RX 6750 XT, RX 6700 (gfx1031), RX 6800 XT, RX 6900 XT and RX 6800 (gfx1030) are supported\n",
+                     "only RX 7900 XT, RX 7900 GRE (gfx1100), RX 6700 XT, RX 6750 XT, RX 6700 (gfx1031), RX 6800 XT, RX 6900 XT, RX 6800 (gfx1030), and RX 5700 / RX 5700 XT (gfx1010) are supported\n",
                      dev, p.name, p.gcnArchName, p.warpSize, p.multiProcessorCount,
                      (double) p.totalGlobalMem / (double) (1ull << 30), p.integrated, (unsigned) rp.pci_device_id);
     }
@@ -272,7 +306,10 @@ inline bool rdna23_active_for(int dev) noexcept {
 
 inline bool rdna23_active() noexcept { return rdna23_active_card() != Rdna23Card::None; }
 inline bool rdna23_rx7900xt() noexcept { return rdna23_is_navi31(rdna23_active_card()); }
-inline bool rdna23_rx6700xt() noexcept { return rdna23_is_navi22(rdna23_active_card()); }
+inline bool rdna23_rx6700xt() noexcept {
+    const Rdna23Card c = rdna23_active_card();
+    return rdna23_is_navi22(c) || rdna23_is_navi10(c);
+}
 
 inline void rdna23_warn_non_amd(int) noexcept {}
 

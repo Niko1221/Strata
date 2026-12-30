@@ -6091,8 +6091,8 @@ int main(int argc, char** argv) {
             }
             set_default_env("STRATA_PF_SHARE_OWN", "1");
             set_default_env("STRATA_Q80_ROWS1", "1");
-            // Navi 22 (RX 6700 XT, RX 6750 XT, RX 6700: one die) and RX 6800 XT (mapped to Rx6700Xt)
-            if (strata::core::rdna23_is_navi22(card)) {
+            // Navi 22 (RX 6700 XT, RX 6750 XT, RX 6700: one die), RX 6800 XT (mapped to Rx6700Xt), and Navi 10 (RX 5700 / 5700 XT)
+            if (strata::core::rdna23_is_navi22(card) || strata::core::rdna23_is_navi10(card)) {
                 const bool gdn_split_unset = ::strata::program::RuntimeConfig::value("STRATA_GDN_SPLIT") == nullptr;
                 static const char* const kRx6700XtExact[][2] = {
                     {"STRATA_HC_SPLIT", "1"},
@@ -6115,15 +6115,17 @@ int main(int argc, char** argv) {
                 if (gdn_split_unset && ::strata::program::RuntimeConfig::value("STRATA_GDN_SPLIT") != nullptr)
                     strata::core::gdn_split_default_flag() = true;
                 if (!strata::core::rdna23_exact()) {
-                    set_rdna23_env("STRATA_MMQ_TIER_SORT", "1", rdna23_user_env.mmq_tier_sort);
                     set_default_env("STRATA_PLE_BATCH", "1");
                     set_default_env("STRATA_MMVF_ROWS", "1");
                     set_default_env("STRATA_HEAD_MIX_MULTI", "1");
                     set_default_env("STRATA_TSUM", "1");
                     set_rdna23_env("STRATA_HC_UPMIX", "1", rdna23_user_env.hc_upmix);
                     set_rdna23_env("STRATA_RDNA2_SGEMM", "1", rdna23_user_env.rdna2_sgemm);
-                    set_rdna23_env("STRATA_GR_RDNA", "1", rdna23_user_env.gr_rdna);
                     set_rdna23_env("STRATA_HC_REQ8", "1", rdna23_user_env.hc_req8);
+                    if (strata::core::rdna23_is_navi22(card)) {
+                        set_rdna23_env("STRATA_MMQ_TIER_SORT", "1", rdna23_user_env.mmq_tier_sort);
+                        set_rdna23_env("STRATA_GR_RDNA", "1", rdna23_user_env.gr_rdna);
+                    }
                 }
             } else if (strata::core::rdna23_is_navi31(card)) {
                 set_rdna23_env("STRATA_HC_UPMIX", "1", rdna23_user_env.hc_upmix);
