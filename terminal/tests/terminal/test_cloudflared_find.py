@@ -143,6 +143,17 @@ class OtherTunnels(unittest.TestCase):
         with mock.patch.object(access, "WINDOWS", False), mock.patch.object(access.subprocess, "run", side_effect=FileNotFoundError):
             self.assertEqual(access.cloudflared_procs(), [])
 
+    def test_windows_uses_native_winproc_without_powershell(self):
+        from strata_control import winproc
+        fake = [(4242, "cloudflared.exe tunnel run --token SECRET"), (77, "cloudflared.exe tunnel --url http://127.0.0.1:8080")]
+        with mock.patch.object(access, "WINDOWS", True), \
+                mock.patch.object(winproc, "iter_process_cmdlines", return_value=fake) as it, \
+                mock.patch.object(access.subprocess, "run") as run:
+            self.assertEqual([p for p, _ in access.cloudflared_procs()], [4242, 77])
+            self.assertEqual([p for p, _ in access.cloudflared_procs(exclude=(4242,))], [77])
+        it.assert_called_with("cloudflared.exe")
+        run.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -499,6 +499,17 @@ public:
         shrink_with(tokens, [](CUmemGenericAllocationHandle) { return false; });
     }
 
+    void release_all() {
+        shrink(0);
+        const auto& a = strata::nemochonk::NcVmmApi::get();
+        for (auto& r : regions_) {
+            if (r.va) a.free_va(r.va, r.reserved);
+        }
+        regions_.clear();
+        gran_ = 0;
+        borrowed_chunks_ = returned_chunks_ = 0;
+    }
+
     size_t mapped_bytes() const {
         size_t t = 0;
         for (const auto& r : regions_) t += r.mapped;

@@ -13,6 +13,7 @@
 #include "own/dfly_head_v3.cuh"
 #include "own/act_quant.cuh"
 #include "own/swiglu_math.hpp"
+#include "strata/hy4flash_gguf/own_decode.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -28,6 +29,8 @@ namespace {
 std::atomic<std::uint64_t> g_rv512_gather_calls{0};
 std::atomic<std::uint64_t> g_rv512_lc_cand_calls{0};
 std::atomic<std::uint64_t> g_iq4_lc_split_calls{0};
+std::atomic<std::uint64_t> g_lm2bit_screen_calls{0};
+std::atomic<std::uint64_t> g_lm2bit_rescore_calls{0};
 
 __device__ __constant__ const int8_t kIq4NlDevLut[16] = {
     -127, -104, -83, -65, -49, -35, -22, -10,
@@ -873,6 +876,267 @@ __global__ void __launch_bounds__(128, 4) dfly_gather_weight_rows_k(
     }
 }
 
+// ============================================================================================================
+// 5. W2-3: 94.03 MiB 2-Bit Lloyd-Max DFly2.1 LM-Head Shortlist (Pack + 1-Cycle __byte_perm Screen + Exact Rescore)
+//    Centroids: {-10, -3, +3, +10} = {0xF6, 0xFD, 0x03, 0x0A} -> packed word 0x0A03FDF6u.
+//    Optimal Gaussian Lloyd-Max scale = 1.5104 * rms, thresholds at +-0.65 * scale and 0.
+// ============================================================================================================
+__device__ __forceinline__ int v3_lm2bit_decode4(std::uint8_t byte_val) {
+    const unsigned b = static_cast<unsigned>(byte_val);
+    const unsigned sel = (b & 3u) | (((b >> 2) & 3u) << 4) | (((b >> 4) & 3u) << 8) | (((b >> 6) & 3u) << 12);
+    return static_cast<int>(__byte_perm(0x0A03FDF6u, 0u, sel));
+}
+
+__device__ __forceinline__ uint16_t v3_rd_u16_ua(const uint8_t* p) {
+    return static_cast<uint16_t>(__ldg(p)) | (static_cast<uint16_t>(__ldg(p + 1)) << 8);
+}
+
+__device__ __forceinline__ float v3_q6_elem(const uint8_t* sb, int i) {
+    // Cleanroom Q6_K element decode for 128-element half `h = i >> 7`, `l = i & 31`, `q = (i >> 5) & 3`.
+    const int h = i >> 7;
+    const int l = i & 31;
+    const int q = (i >> 5) & 3;
+    const uint8_t* ql = sb + h * 64;
+    const uint8_t* qh = sb + 128 + h * 32;
+    const int8_t* sc = reinterpret_cast<const int8_t*>(sb + 192) + h * 8;
+    const float d = v3_h2f(v3_rd_u16_ua(sb + 208));
+    const int is = l >> 4;
+    uint32_t ql4 = 0;
+    if (q == 0) ql4 = static_cast<uint32_t>(__ldg(ql + l)) & 0xFu;
+    else if (q == 1) ql4 = static_cast<uint32_t>(__ldg(ql + l + 32)) & 0xFu;
+    else if (q == 2) ql4 = (static_cast<uint32_t>(__ldg(ql + l)) >> 4) & 0xFu;
+    else ql4 = (static_cast<uint32_t>(__ldg(ql + l + 32)) >> 4) & 0xFu;
+    const uint32_t qh2 = (static_cast<uint32_t>(__ldg(qh + l)) >> (2 * q)) & 3u;
+    const int qval = static_cast<int>(ql4 | (qh2 << 4)) - 32;
+    const int s = static_cast<int>(__ldg(sc + 2 * q + is));
+    return d * static_cast<float>(s * qval);
+}
+
+template <int SRC_TYPE>
+__global__ void __launch_bounds__(128, 4) dfly_lm2bit_pack_k(
+    const uint8_t* __restrict__ src, DflyLm2BitBlock* __restrict__ dst, int n_in, int vocab) {
+    // 1 warp per 128-element block (4 elements per lane -> 1 byte of 4 x 2-bit codes per lane).
+    const int warp_global = static_cast<int>(blockIdx.x) * 4 + static_cast<int>(threadIdx.x >> 5);
+    const int lane = static_cast<int>(threadIdx.x & 31);
+    const int n_blk_row = n_in >> 7;
+    const int total_blks = vocab * n_blk_row;
+    if (warp_global >= total_blks) return;
+
+    const int row = warp_global / n_blk_row;
+    const int bi = warp_global - row * n_blk_row;
+    const int col0 = bi * 128 + lane * 4;
+    float v[4];
+
+    if constexpr (SRC_TYPE == 30) {
+        // BF16: 2 bytes per element
+        const uint16_t* p = reinterpret_cast<const uint16_t*>(src) +
+                            static_cast<std::size_t>(row) * static_cast<std::size_t>(n_in) + col0;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) v[i] = __uint_as_float(static_cast<uint32_t>(__ldg(p + i)) << 16);
+    } else if constexpr (SRC_TYPE == 8) {
+        // Q8_0: 34 bytes per 32 elements (lane >> 3 selects which of the 4 Q8_0 blocks in this 128-group)
+        const std::size_t row_bytes = static_cast<std::size_t>(n_in / 32) * 34u;
+        const int qb = bi * 4 + (lane >> 3);
+        const int off = (lane & 7) * 4;
+        const uint8_t* blk = src + static_cast<std::size_t>(row) * row_bytes + static_cast<std::size_t>(qb) * 34u;
+        const float d = v3_h2f(v3_rd_u16_ua(blk));
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            v[i] = static_cast<float>(static_cast<int8_t>(__ldg(blk + 2 + off + i))) * d;
+        }
+    } else {
+        // Q6_K (type 14): 210 bytes per 256 elements (bi >> 1 is super-block, (bi & 1) is 128-elem half)
+        const std::size_t row_bytes = static_cast<std::size_t>(n_in / 256) * 210u;
+        const uint8_t* sb = src + static_cast<std::size_t>(row) * row_bytes +
+                            static_cast<std::size_t>(bi >> 1) * 210u;
+        const int base_i = (bi & 1) * 128 + lane * 4;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) v[i] = v3_q6_elem(sb, base_i + i);
+    }
+
+    float ssq = v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3];
+    float amax = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        ssq += __shfl_xor_sync(0xffffffffu, ssq, off);
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    }
+    const float rms = sqrtf(ssq * (1.0f / 128.0f));
+    const float scale = fminf(amax, rms * 1.5104f);
+    const float inv_s = (scale > 1e-10f) ? (1.0f / scale) : 0.0f;
+
+    std::uint8_t packed = 0u;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float u = v[i] * inv_s;
+        const unsigned code = (u < -0.65f) ? 0u : ((u < 0.0f) ? 1u : ((u < 0.65f) ? 2u : 3u));
+        packed |= static_cast<std::uint8_t>(code << (2 * i));
+    }
+    dst[warp_global].q[lane] = packed;
+    if (lane == 0) {
+        dst[warp_global].scale_f16 = __half_as_ushort(__float2half_rn(scale * 0.1f));
+    }
+}
+
+template <int NC, int R>
+__global__ void __launch_bounds__(128, 4) dfly_lm2bit_screen_k(
+    const DflyLm2BitBlock* __restrict__ w2,
+    const char* __restrict__ x_q8,
+    float* __restrict__ scores,
+    int n_in, int vocab, int ncols, std::size_t x_row_bytes) {
+    const int lane = static_cast<int>(threadIdx.x & 31);
+    const int warp = static_cast<int>(threadIdx.x >> 5);
+    const int nchunk = (ncols + NC - 1) / NC;
+    const int chunk = static_cast<int>(blockIdx.x) % nchunk;
+    const int rblk = static_cast<int>(blockIdx.x) / nchunk;
+    const int row0 = (rblk * 4 + warp) * R;
+    if (row0 >= vocab) return;
+
+    const int c0 = chunk * NC;
+    const int nc = min(NC, ncols - c0);
+    const char* xb = x_q8 + static_cast<std::size_t>(c0) * x_row_bytes;
+    const int n_blk = n_in >> 7;        // 24 for n_in=3072
+    const int q_sub = lane >> 3;        // 0..3 (which 32-elem activation block inside 128-elem weight block)
+    const int q_off = (lane & 7) * 4;   // byte offset inside 32-elem block
+
+    float acc[R][NC];
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int j = 0; j < NC; ++j) acc[r][j] = 0.0f;
+
+#pragma unroll 1
+    for (int bi = 0; bi < n_blk; ++bi) {
+        const int act_b = bi * 4 + q_sub;
+        const std::size_t act_q_off = static_cast<std::size_t>(act_b) * 32u + static_cast<std::size_t>(q_off);
+        const std::size_t act_d_off = static_cast<std::size_t>(n_in) + static_cast<std::size_t>(act_b) * 4u;
+
+        int w_i[R];
+        float ws[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const int rr = min(row0 + r, vocab - 1);
+            const DflyLm2BitBlock* blk = w2 + static_cast<std::size_t>(rr) * static_cast<std::size_t>(n_blk) + bi;
+            w_i[r] = v3_lm2bit_decode4(__ldg(&blk->q[lane]));
+            ws[r] = v3_h2f(__ldg(&blk->scale_f16));
+        }
+
+#pragma unroll
+        for (int j = 0; j < NC; ++j) {
+            if (j < nc) {
+                const char* xc = xb + static_cast<std::size_t>(j) * x_row_bytes;
+                const int xa = __ldg(reinterpret_cast<const int*>(xc + act_q_off));
+                const float da = __ldg(reinterpret_cast<const float*>(xc + act_d_off));
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    const int s = v3_dp4a_s8(w_i[r], xa, 0);
+                    acc[r][j] = __fmaf_rn(static_cast<float>(s), __fmul_rn(ws[r], da), acc[r][j]);
+                }
+            }
+        }
+    }
+
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+#pragma unroll
+        for (int j = 0; j < NC; ++j) {
+            float v = acc[r][j];
+            v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, 16));
+            v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, 8));
+            v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, 4));
+            v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, 2));
+            v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, 1));
+            if (lane == 0 && j < nc && row0 + r < vocab) {
+                scores[static_cast<std::size_t>(c0 + j) * static_cast<std::size_t>(vocab) + (row0 + r)] = v;
+            }
+        }
+    }
+}
+
+template <int SRC_TYPE>
+__global__ void __launch_bounds__(128, 4) dfly_lm2bit_rescore_exact_k(
+    const uint8_t* __restrict__ w_src,
+    const float* __restrict__ h_f32,
+    const char* __restrict__ x_q8,
+    const std::int32_t* __restrict__ cand_ids,
+    float* __restrict__ cand_base,
+    int n_in, int vocab, int n_cand, std::size_t x_row_bytes) {
+    // Grid: (ceil(n_cand/4), ncols), 4 warps/CTA -> 1 warp per candidate row!
+    const int slot = static_cast<int>(blockIdx.y);
+    const int c_idx = static_cast<int>(blockIdx.x) * 4 + static_cast<int>(threadIdx.x >> 5);
+    const int lane = static_cast<int>(threadIdx.x & 31);
+    if (c_idx >= n_cand) return;
+
+    const std::size_t cand_off = static_cast<std::size_t>(slot) * static_cast<std::size_t>(n_cand) + c_idx;
+    const int vid = __ldg(cand_ids + cand_off);
+    if (vid < 0 || vid >= vocab) {
+        if (lane == 0) cand_base[cand_off] = -FLT_MAX;
+        return;
+    }
+
+    float acc = 0.0f;
+    if constexpr (SRC_TYPE == 30) {
+        // Exact BF16 dot product against FP32 h_f32[slot, 0..n_in-1]
+        const float* x = h_f32 + static_cast<std::size_t>(slot) * static_cast<std::size_t>(n_in);
+        const uint2* wp = reinterpret_cast<const uint2*>(
+            reinterpret_cast<const uint16_t*>(w_src) + static_cast<std::size_t>(vid) * static_cast<std::size_t>(n_in));
+        const float4* xp = reinterpret_cast<const float4*>(x);
+        const int n4 = n_in >> 2;
+        for (int i = lane; i < n4; i += 32) {
+            const uint2 w4 = __ldg(wp + i);
+            const float4 xv = __ldg(xp + i);
+            acc = __fmaf_rn(__uint_as_float(w4.x << 16), xv.x, acc);
+            acc = __fmaf_rn(__uint_as_float(w4.x & 0xFFFF0000u), xv.y, acc);
+            acc = __fmaf_rn(__uint_as_float(w4.y << 16), xv.z, acc);
+            acc = __fmaf_rn(__uint_as_float(w4.y & 0xFFFF0000u), xv.w, acc);
+        }
+    } else if constexpr (SRC_TYPE == 8) {
+        // Exact Q8_0 dot product against Rule-E Q8_1 x_q8[slot]
+        const char* xc = x_q8 + static_cast<std::size_t>(slot) * x_row_bytes;
+        const int nb = n_in >> 5;
+        const uint8_t* wrow = w_src + static_cast<std::size_t>(vid) * static_cast<std::size_t>(nb) * 34u;
+        const int part = lane & 1;
+        const int bl = lane >> 1;
+        for (int b0 = 0; b0 < nb; b0 += 16) {
+            const int b = b0 + bl;
+            if (b < nb) {
+                float dw;
+                unsigned v0, v1, v2, v3;
+                v3_q8_load_half(reinterpret_cast<const char*>(wrow) + static_cast<std::size_t>(b) * 34u,
+                                part, dw, v0, v1, v2, v3);
+                const int4 av = __ldg(reinterpret_cast<const int4*>(xc + static_cast<std::size_t>(b) * 32u + part * 16));
+                const float da = __ldg(reinterpret_cast<const float*>(xc + n_in) + b);
+                int sum = v3_dp4a_s8(static_cast<int>(v0), av.x, 0);
+                sum = v3_dp4a_s8(static_cast<int>(v1), av.y, sum);
+                sum = v3_dp4a_s8(static_cast<int>(v2), av.z, sum);
+                sum = v3_dp4a_s8(static_cast<int>(v3), av.w, sum);
+                acc = __fmaf_rn(static_cast<float>(sum), __fmul_rn(dw, da), acc);
+            }
+        }
+    } else {
+        // Exact Q6_K dot product against FP32 h_f32[slot, 0..n_in-1]
+        const float* x = h_f32 + static_cast<std::size_t>(slot) * static_cast<std::size_t>(n_in);
+        const int nsb = n_in >> 8;
+        const uint8_t* wrow = w_src + static_cast<std::size_t>(vid) * static_cast<std::size_t>(nsb) * 210u;
+        for (int sb = 0; sb < nsb; ++sb) {
+            const uint8_t* p = wrow + static_cast<std::size_t>(sb) * 210u;
+            const int base = sb * 256;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const int elem = k * 32 + lane;
+                acc = __fmaf_rn(v3_q6_elem(p, elem), __ldg(x + base + elem), acc);
+            }
+        }
+    }
+
+    acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, 16));
+    acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, 8));
+    acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, 4));
+    acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, 2));
+    acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, 1));
+    if (lane == 0) cand_base[cand_off] = acc;
+}
+
 }  // namespace
 
 bool dfly_topn512_gather(const float* base_logits, const std::int32_t* row_ids,
@@ -947,6 +1211,80 @@ bool dfly_gather_weight_rows(const void* src_weights, const std::int32_t* row_id
     dfly_gather_weight_rows_k<<<static_cast<unsigned>(n_rows), 128, 0, static_cast<cudaStream_t>(stream)>>>(
         static_cast<const unsigned char*>(src_weights), row_ids, vocab, row_bytes,
         static_cast<unsigned char*>(dst_weights));
+    return true;
+}
+
+bool dfly_lm2bit_pack_gpu(int output_type, const void* src_weights, DflyLm2BitBlock* dst_blocks,
+                          int n_in, int vocab, void* stream) {
+    if (!dfly_lm2bit_supported(output_type) || src_weights == nullptr || dst_blocks == nullptr ||
+        stream == nullptr || n_in <= 0 || (n_in & 255) != 0 || vocab <= 0) {
+        return false;
+    }
+    const int total_blks = vocab * (n_in >> 7);
+    const unsigned grid = static_cast<unsigned>((total_blks + 3) / 4);
+    const auto st = static_cast<cudaStream_t>(stream);
+    const auto* src = static_cast<const uint8_t*>(src_weights);
+    if (output_type == 30)      dfly_lm2bit_pack_k<30><<<grid, 128, 0, st>>>(src, dst_blocks, n_in, vocab);
+    else if (output_type == 8)  dfly_lm2bit_pack_k<8><<<grid, 128, 0, st>>>(src, dst_blocks, n_in, vocab);
+    else if (output_type == 14) dfly_lm2bit_pack_k<14><<<grid, 128, 0, st>>>(src, dst_blocks, n_in, vocab);
+    else return false;
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool dfly_lm2bit_screen(const DflyLm2BitBlock* w_2bit, const void* x_q8, float* scores,
+                        int n_in, int vocab, int ncols, void* stream) {
+    if (w_2bit == nullptr || x_q8 == nullptr || scores == nullptr || stream == nullptr ||
+        n_in <= 0 || (n_in & 127) != 0 || vocab <= 0 || ncols < 1) {
+        return false;
+    }
+    const std::size_t rb = act_size(n_in, 1);
+    const auto st = static_cast<cudaStream_t>(stream);
+    const auto* x = static_cast<const char*>(x_q8);
+    if (ncols == 1) {
+        const unsigned grid = static_cast<unsigned>((vocab + 15) / 16);
+        dfly_lm2bit_screen_k<1, 4><<<grid, 128, 0, st>>>(w_2bit, x, scores, n_in, vocab, ncols, rb);
+    } else if (ncols <= 2) {
+        const unsigned grid = static_cast<unsigned>(((vocab + 15) / 16) * ((ncols + 1) / 2));
+        dfly_lm2bit_screen_k<2, 4><<<grid, 128, 0, st>>>(w_2bit, x, scores, n_in, vocab, ncols, rb);
+    } else if (ncols <= 4) {
+        const unsigned grid = static_cast<unsigned>(((vocab + 7) / 8) * ((ncols + 3) / 4));
+        dfly_lm2bit_screen_k<4, 2><<<grid, 128, 0, st>>>(w_2bit, x, scores, n_in, vocab, ncols, rb);
+    } else {
+        const unsigned grid = static_cast<unsigned>(((vocab + 7) / 8) * ((ncols + 7) / 8));
+        dfly_lm2bit_screen_k<8, 2><<<grid, 128, 0, st>>>(w_2bit, x, scores, n_in, vocab, ncols, rb);
+    }
+    if (cudaGetLastError() != cudaSuccess) return false;
+    g_lm2bit_screen_calls.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+bool dfly_lm2bit_rescore_exact(int output_type, const void* src_weights,
+                               const float* h_f32, const void* x_q8,
+                               const std::int32_t* cand_ids, float* cand_base,
+                               int n_in, int vocab, int ncols, int n_cand, void* stream) {
+    if (!dfly_lm2bit_supported(output_type) || src_weights == nullptr || cand_ids == nullptr ||
+        cand_base == nullptr || stream == nullptr || n_in <= 0 || (n_in & 255) != 0 ||
+        vocab <= 0 || ncols < 1 || n_cand <= 0 || n_cand > kDflyCandRv) {
+        return false;
+    }
+    if ((output_type == 30 || output_type == 14) && h_f32 == nullptr) return false;
+    if (output_type == 8 && x_q8 == nullptr) return false;
+    const dim3 grid(static_cast<unsigned>((n_cand + 3) / 4), static_cast<unsigned>(ncols), 1u);
+    const auto st = static_cast<cudaStream_t>(stream);
+    const auto* src = static_cast<const uint8_t*>(src_weights);
+    const std::size_t rb = act_size(n_in, 1);
+    if (output_type == 30) {
+        dfly_lm2bit_rescore_exact_k<30><<<grid, 128, 0, st>>>(
+            src, h_f32, static_cast<const char*>(x_q8), cand_ids, cand_base, n_in, vocab, n_cand, rb);
+    } else if (output_type == 8) {
+        dfly_lm2bit_rescore_exact_k<8><<<grid, 128, 0, st>>>(
+            src, h_f32, static_cast<const char*>(x_q8), cand_ids, cand_base, n_in, vocab, n_cand, rb);
+    } else {
+        dfly_lm2bit_rescore_exact_k<14><<<grid, 128, 0, st>>>(
+            src, h_f32, static_cast<const char*>(x_q8), cand_ids, cand_base, n_in, vocab, n_cand, rb);
+    }
+    if (cudaGetLastError() != cudaSuccess) return false;
+    g_lm2bit_rescore_calls.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
 
@@ -1055,6 +1393,8 @@ DflyHeadV3Stats dfly_head_v3_stats() noexcept {
     st.rv512_gather_calls = g_rv512_gather_calls.load(std::memory_order_relaxed);
     st.rv512_lc_cand_calls = g_rv512_lc_cand_calls.load(std::memory_order_relaxed);
     st.iq4_lc_split_calls = g_iq4_lc_split_calls.load(std::memory_order_relaxed);
+    st.lm2bit_screen_calls = g_lm2bit_screen_calls.load(std::memory_order_relaxed);
+    st.lm2bit_rescore_calls = g_lm2bit_rescore_calls.load(std::memory_order_relaxed);
     return st;
 }
 
@@ -1062,6 +1402,8 @@ void dfly_head_v3_stats_reset() noexcept {
     g_rv512_gather_calls.store(0, std::memory_order_relaxed);
     g_rv512_lc_cand_calls.store(0, std::memory_order_relaxed);
     g_iq4_lc_split_calls.store(0, std::memory_order_relaxed);
+    g_lm2bit_screen_calls.store(0, std::memory_order_relaxed);
+    g_lm2bit_rescore_calls.store(0, std::memory_order_relaxed);
 }
 
 }  // namespace strata::hy4_flash::own

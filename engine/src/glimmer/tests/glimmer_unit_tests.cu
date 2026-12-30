@@ -1044,6 +1044,147 @@ static void test_swa_causal_leak_and_wraparound(const TempDir& tmp) {
     std::printf("[PASS] test_swa_causal_leak_and_wraparound\n");
 }
 
+static void test_slot_cache_swap_budget(const TempDir& tmp) {
+    const auto path = tmp.path / "slot_cache.gguf";
+    write_synthetic_target_gguf(path, SynthTargetSpec{});
+    GlimmerEngineOptions opt{};
+    opt.target_gguf = path.string();
+    opt.max_context = 512;
+    opt.prefill_chunk = 256;
+    opt.kv_mode = opt.swa_kv_mode = KvMode::Fp16;
+    SampleOptions greedy;
+    greedy.temperature = 0.0f;
+
+    // Four FP16 layers at 4 KiB/token: A (640 KiB) and B (704 KiB) fit
+    // separately in 1 MiB. Both must fit before we can park B while restoring A.
+    std::vector<int32_t> a(160), b(176);
+    for (int i = 0; i < 160; ++i) a[i] = (i * 5 + 1) % 200;
+    for (int i = 0; i < 176; ++i) b[i] = (i * 7 + 3) % 200;
+    for (int mib : {1, 2}) {
+        opt.slot_cache_mib = mib;
+        GlimmerEngine eng(opt);
+        RunStats st{};
+        const auto want_a = eng.generate(a, 1, greedy, true, st);
+        const auto want_b = eng.generate(b, 1, greedy, true, st);
+        CHECK_TRUE(eng.generate(a, 1, greedy, true, st) == want_a, "Restored A must match cold A");
+        CHECK_EQ(st.cached_tokens, 159, "A must survive the swap");
+        CHECK_TRUE(eng.generate(b, 1, greedy, true, st) == want_b, "Returning to B must match cold B");
+        CHECK_EQ(st.cached_tokens, mib == 1 ? 0 : 175, "Only park B if it fits alongside A");
+    }
+    std::printf("[PASS] test_slot_cache_swap_budget\n");
+}
+
+// #12314: Multimodal expanded_ids parked by a text side-request must restore via prepare_cached_prefix!
+static void test_12314_multimodal_slot_cache_restore(const TempDir& tmp) {
+    const auto path = tmp.path / "slot_cache_mm.gguf";
+    write_synthetic_target_gguf(path, SynthTargetSpec{});
+    GlimmerEngineOptions opt{};
+    opt.target_gguf = path.string();
+    opt.max_context = 512;
+    opt.prefill_chunk = 256;
+    opt.kv_mode = opt.swa_kv_mode = KvMode::Fp16;
+    opt.slot_cache_mib = 8;
+    SampleOptions greedy;
+    greedy.temperature = 0.0f;
+
+    GlimmerEngine eng(opt);
+    // Simulate a multimodal conversation with expanded sentinel IDs cached via generate_with_prefix_cache.
+    std::vector<int32_t> mm_prompt(140);
+    std::vector<int32_t> mm_expanded(140);
+    for (int i = 0; i < 140; ++i) {
+        mm_prompt[i] = (i * 3 + 7) % 200;
+        mm_expanded[i] = (i >= 20 && i < 36) ? (-500 - i) : mm_prompt[i];
+    }
+    RunStats st{};
+    const auto out_t1 = eng.generate_with_prefix_cache(
+        mm_prompt, 2, greedy, false, st, nullptr, -1, nullptr, nullptr, &mm_expanded);
+    CHECK_TRUE(out_t1.size() == 2, "#12314 turn 1 generated");
+
+    // Text-only side request arrives -> parks the multimodal conversation into HostSlotCache!
+    std::vector<int32_t> side(40);
+    for (int i = 0; i < 40; ++i) side[i] = (i * 11 + 5) % 200;
+    const auto out_side = eng.generate(side, 1, greedy, true, st);
+    CHECK_TRUE(out_side.size() == 1, "#12314 side request completed");
+
+    // Multimodal turn 2 arrives -> prepare_cached_prefix MUST restore all 140 tokens from HostSlotCache!
+    std::vector<int32_t> mm_expanded_t2 = mm_expanded;
+    mm_expanded_t2.push_back(42);
+    mm_expanded_t2.push_back(43);
+    const int restored = eng.prepare_cached_prefix(
+        mm_expanded_t2, true, [](int m) { return (m > 20 && m < 36) ? 20 : m; });
+    CHECK_EQ(restored, 140, "#12314 prepare_cached_prefix must restore parked multimodal conversation");
+    std::printf("[PASS] test_12314_multimodal_slot_cache_restore\n");
+}
+
+// E7: Mixed chunked prefill + active decode interleaving in multi-slot Glimmer!
+static void test_e7_mixed_chunked_prefill_decode_interleave(const TempDir& tmp) {
+    const auto path = tmp.path / "e7_interleave.gguf";
+    write_synthetic_target_gguf(path, SynthTargetSpec{});
+    GlimmerEngineOptions opt{};
+    opt.target_gguf = path.string();
+    opt.max_context = 1024;
+    opt.prefill_chunk = 256;
+    opt.parallel_slots = 2;
+    opt.kv_mode = opt.swa_kv_mode = KvMode::Fp16;
+    SampleOptions greedy;
+    greedy.temperature = 0.0f;
+
+    std::vector<int32_t> p0(32), p1(640);
+    for (int i = 0; i < 32; ++i) p0[i] = (i * 5 + 2) % 200;
+    for (int i = 0; i < 640; ++i) p1[i] = (i * 7 + 13) % 200;
+
+    // Baseline: non-interleaved greedy outputs for p0 and p1.
+    std::vector<int32_t> ref0, ref1;
+    {
+        GlimmerEngine eng_ref(opt);
+        int32_t ft = 0; bool done = false; double pms = 0; int reused = 0; std::string err;
+        CHECK_TRUE(eng_ref.batch_admit(0, p0, 6, greedy, ft, done, pms, reused, err), "E7 ref admit p0");
+        ref0.push_back(ft);
+        while (eng_ref.batch_active_count() > 0) {
+            std::vector<BatchSlotStep> steps;
+            CHECK_TRUE(eng_ref.batch_step(steps), "E7 ref step p0");
+            for (const auto& s : steps) if (s.slot == 0) ref0.push_back(s.token_id);
+        }
+        CHECK_TRUE(eng_ref.batch_admit(1, p1, 4, greedy, ft, done, pms, reused, err), "E7 ref admit p1");
+        ref1.push_back(ft);
+        while (eng_ref.batch_active_count() > 0) {
+            std::vector<BatchSlotStep> steps;
+            CHECK_TRUE(eng_ref.batch_step(steps), "E7 ref step p1");
+            for (const auto& s : steps) if (s.slot == 1) ref1.push_back(s.token_id);
+        }
+    }
+
+    // Interleaved: admit p0 (slot 0 active), then admit long p1 (640 tok) with on_prefill_chunk stepping slot 0!
+    {
+        GlimmerEngine eng(opt);
+        int32_t ft0 = 0, ft1 = 0; bool d0 = false, d1 = false; double pms = 0; int reused = 0; std::string err;
+        CHECK_TRUE(eng.batch_admit(0, p0, 6, greedy, ft0, d0, pms, reused, err), "E7 admit p0");
+        std::vector<int32_t> got0 = {ft0}, got1;
+        int interleaved_ticks = 0;
+        CHECK_TRUE(eng.batch_admit(1, p1, 4, greedy, ft1, d1, pms, reused, err,
+            [&](int /*done*/, int /*total*/) {
+                std::vector<BatchSlotStep> steps;
+                if (eng.batch_step(steps) && !steps.empty()) {
+                    ++interleaved_ticks;
+                    for (const auto& s : steps) if (s.slot == 0) got0.push_back(s.token_id);
+                }
+            }), "E7 interleaved admit p1");
+        got1.push_back(ft1);
+        CHECK_TRUE(interleaved_ticks >= 2, "E7 must interleave >= 2 decode ticks during 640-tok prefill");
+        while (eng.batch_active_count() > 0) {
+            std::vector<BatchSlotStep> steps;
+            CHECK_TRUE(eng.batch_step(steps), "E7 drain remaining steps");
+            for (const auto& s : steps) {
+                if (s.slot == 0) got0.push_back(s.token_id);
+                if (s.slot == 1) got1.push_back(s.token_id);
+            }
+        }
+        CHECK_TRUE(got0 == ref0, "E7 interleaved slot 0 tokens must match non-interleaved reference bit-for-bit");
+        CHECK_TRUE(got1 == ref1, "E7 interleaved slot 1 tokens must match non-interleaved reference bit-for-bit");
+    }
+    std::printf("[PASS] test_e7_mixed_chunked_prefill_decode_interleave\n");
+}
+
 // ============================================================================
 // Test 2 & 3: Prefix-reuse eviction + real target+draft loader (selector_rank=65)
 // ============================================================================
@@ -5229,6 +5370,9 @@ int main(int argc, char** argv) {
         run_if("test_dp4a_t16_and_pp_parity", [&]() { test_dp4a_t16_and_pp_parity(prop); });
         run_if("test_kv_flash_fp32_prefill_causal_isolation", [&]() { test_kv_flash_fp32_prefill_causal_isolation(prop); });
         run_if("test_swa_causal_leak_and_wraparound", [&]() { test_swa_causal_leak_and_wraparound(tmp); });
+        run_if("test_slot_cache_swap_budget", [&]() { test_slot_cache_swap_budget(tmp); });
+        run_if("test_12314_multimodal_slot_cache_restore", [&]() { test_12314_multimodal_slot_cache_restore(tmp); });
+        run_if("test_e7_mixed_chunked_prefill_decode_interleave", [&]() { test_e7_mixed_chunked_prefill_decode_interleave(tmp); });
         run_if("test_prefix_eviction_and_loader", [&]() { test_prefix_eviction_and_loader(tmp); });
         run_if("test_selector_and_topk16_edges", [&]() { test_selector_and_topk16_edges(); });
         run_if("test_verify_parity_with_and_without_drafts", [&]() { test_verify_parity_with_and_without_drafts(); });

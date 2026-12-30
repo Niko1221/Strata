@@ -737,6 +737,189 @@ inline void dispatch_gemv_iq_grp(const GdpIqGroup& grp, int M, int K, __nv_bfloa
     else k_gemv_iq_hip_fast3k_grp<CODE, 8, RW><<<grid, 256, 0, st>>>(grp, g_act_buf.xq, g_act_buf.xsc, M, K, y, ld_y);
 }
 
+template <int CODE, int MT, int RW>
+__global__ void __launch_bounds__(256) k_gemv_iq_hip_fast3k_argmax(
+    const uint8_t* __restrict__ raw, const int8_t* __restrict__ xq_g, const float* __restrict__ xsc_g,
+    int M, int N, int K, float* __restrict__ blk_val, int32_t* __restrict__ blk_id, int n_blk) {
+    constexpr int SBB = sb_bytes_const(CODE);
+    alignas(16) __shared__ int8_t s_xq[MT][3072];
+    __shared__ float s_xsc[MT][96];
+    __shared__ float s_bval[MT][8];
+    __shared__ int32_t s_bid[MT][8];
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int row0 = (static_cast<int>(blockIdx.x) * 8 + warp) * RW;
+    const int nsb = K >> 8;
+    const int n16 = K >> 4;
+    const int nsc = nsb * 8;
+
+    for (int idx = tid; idx < M * n16; idx += 256) {
+        const int m = idx / n16;
+        const int c16 = idx % n16;
+        *reinterpret_cast<uint4*>(&s_xq[m][c16 * 16]) =
+            *reinterpret_cast<const uint4*>(xq_g + static_cast<size_t>(m) * K + c16 * 16);
+    }
+    for (int idx = tid; idx < M * nsc; idx += 256) {
+        const int m = idx / nsc;
+        const int c = idx % nsc;
+        s_xsc[m][c] = xsc_g[static_cast<size_t>(m) * nsc + c];
+    }
+    __syncthreads();
+
+    float acc[RW][MT];
+    #pragma unroll
+    for (int r = 0; r < RW; ++r)
+        #pragma unroll
+        for (int m = 0; m < MT; ++m) acc[r][m] = 0.0f;
+
+    if (row0 < N) {
+        const int lane_sub = lane >> 2;
+        const int lane_x8 = lane * 8;
+        #pragma unroll 1
+        for (int sbi = 0; sbi < nsb; ++sbi) {
+            int w0[RW], w1[RW];
+            float wsc[RW], wmin[RW];
+            #pragma unroll
+            for (int r = 0; r < RW; ++r) {
+                const int row = min(row0 + r, N - 1);
+                const uint8_t* sb = raw + (static_cast<size_t>(row) * static_cast<size_t>(nsb) + static_cast<size_t>(sbi)) * static_cast<size_t>(SBB);
+                dec8_i8<CODE>(sb, lane, w0[r], w1[r], wsc[r], wmin[r]);
+            }
+            const int sc_idx = sbi * 8 + lane_sub;
+            const int x_off = sbi * 256 + lane_x8;
+            #pragma unroll
+            for (int m = 0; m < MT; ++m) {
+                if (m < M) {
+                    const int2 xq = *reinterpret_cast<const int2*>(&s_xq[m][x_off]);
+                    const float xs = s_xsc[m][sc_idx];
+                    #pragma unroll
+                    for (int r = 0; r < RW; ++r) {
+                        acc[r][m] += dot8_dp4a<CODE>(w0[r], w1[r], wsc[r], wmin[r], xq, xs);
+                    }
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int m = 0; m < MT; ++m) {
+        if (m < M) {
+            float bv = -3.402823466e+38f;
+            int32_t bi = N;
+            #pragma unroll
+            for (int r = 0; r < RW; ++r) {
+                const float v = wsum32(acc[r][m]);
+                if (row0 + r < N && (v > bv || (v == bv && (row0 + r) < bi))) {
+                    bv = v;
+                    bi = row0 + r;
+                }
+            }
+            if (lane == 0) {
+                s_bval[m][warp] = bv;
+                s_bid[m][warp] = bi;
+            }
+        }
+    }
+    __syncthreads();
+
+    if (tid < M) {
+        const int m = tid;
+        float bv = s_bval[m][0];
+        int32_t bi = s_bid[m][0];
+        #pragma unroll
+        for (int w = 1; w < 8; ++w) {
+            const float v = s_bval[m][w];
+            const int32_t id = s_bid[m][w];
+            if (v > bv || (v == bv && id < bi)) { bv = v; bi = id; }
+        }
+        blk_val[static_cast<size_t>(m) * n_blk + blockIdx.x] = bv;
+        blk_id[static_cast<size_t>(m) * n_blk + blockIdx.x] = bi;
+    }
+}
+
+__global__ void __launch_bounds__(256) k_reduce_blk_argmax(
+    const float* __restrict__ blk_val, const int32_t* __restrict__ blk_id, int n_blk,
+    int32_t* __restrict__ out_id, float* __restrict__ out_val) {
+    const int m = static_cast<int>(blockIdx.x);
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const float* vals = blk_val + static_cast<size_t>(m) * n_blk;
+    const int32_t* ids = blk_id + static_cast<size_t>(m) * n_blk;
+
+    float bv = -3.402823466e+38f;
+    int32_t bi = 0x7fffffff;
+    for (int i = tid; i < n_blk; i += 256) {
+        const float v = vals[i];
+        const int32_t id = ids[i];
+        if (v > bv || (v == bv && id < bi)) { bv = v; bi = id; }
+    }
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, bv, o, 32);
+        const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, o, 32);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    __shared__ float s_v[8];
+    __shared__ int32_t s_i[8];
+    if (lane == 0) { s_v[warp] = bv; s_i[warp] = bi; }
+    __syncthreads();
+    if (tid == 0) {
+        float fv = s_v[0];
+        int32_t fi = s_i[0];
+        #pragma unroll
+        for (int w = 1; w < 8; ++w) {
+            if (s_v[w] > fv || (s_v[w] == fv && s_i[w] < fi)) { fv = s_v[w]; fi = s_i[w]; }
+        }
+        out_id[m] = fi;
+        out_val[m] = fv;
+    }
+}
+
+template <int CODE>
+inline void dispatch_gemv_iq_argmax_mt(const uint8_t* raw, const __nv_bfloat16* x, int M, int N, int K,
+                                       float* scratch_f32, int32_t* out_id, float* out_val, cudaStream_t st) {
+    constexpr int RW = 2;
+    const int n_blk = (N + 8 * RW - 1) / (8 * RW);
+    k_quant_x_hip<false><<<M * (K >> 8), 32, 0, st>>>(x, M, K, 0.0f, g_act_buf.xq, g_act_buf.xsc);
+    float* blk_val = scratch_f32;
+    int32_t* blk_id = reinterpret_cast<int32_t*>(scratch_f32 + static_cast<size_t>(M) * n_blk);
+    const dim3 grid(static_cast<unsigned>(n_blk));
+    if (M == 1)      k_gemv_iq_hip_fast3k_argmax<CODE, 1, RW><<<grid, 256, 0, st>>>(raw, g_act_buf.xq, g_act_buf.xsc, M, N, K, blk_val, blk_id, n_blk);
+    else if (M == 2) k_gemv_iq_hip_fast3k_argmax<CODE, 2, RW><<<grid, 256, 0, st>>>(raw, g_act_buf.xq, g_act_buf.xsc, M, N, K, blk_val, blk_id, n_blk);
+    else if (M <= 4) k_gemv_iq_hip_fast3k_argmax<CODE, 4, RW><<<grid, 256, 0, st>>>(raw, g_act_buf.xq, g_act_buf.xsc, M, N, K, blk_val, blk_id, n_blk);
+    else if (M == 5) k_gemv_iq_hip_fast3k_argmax<CODE, 5, RW><<<grid, 256, 0, st>>>(raw, g_act_buf.xq, g_act_buf.xsc, M, N, K, blk_val, blk_id, n_blk);
+    else if (M == 6) k_gemv_iq_hip_fast3k_argmax<CODE, 6, RW><<<grid, 256, 0, st>>>(raw, g_act_buf.xq, g_act_buf.xsc, M, N, K, blk_val, blk_id, n_blk);
+    else             k_gemv_iq_hip_fast3k_argmax<CODE, 8, RW><<<grid, 256, 0, st>>>(raw, g_act_buf.xq, g_act_buf.xsc, M, N, K, blk_val, blk_id, n_blk);
+    k_reduce_blk_argmax<<<M, 256, 0, st>>>(blk_val, blk_id, n_blk, out_id, out_val);
+}
+
+inline bool launch_gemv_iq_argmax_hip(int code, const uint8_t* raw, const __nv_bfloat16* x, int M, int N, int K,
+                                      float* scratch_f32, int32_t* out_id, float* out_val, cudaStream_t st) {
+    if (M < 1 || M > 8 || K > 3072 || (K & 255) != 0 || !scratch_f32 || !g_act_buf.xq || !g_act_buf.xsc) return false;
+    switch (code) {
+        case DC_IQ1_S:     dispatch_gemv_iq_argmax_mt<DC_IQ1_S>(raw, x, M, N, K, scratch_f32, out_id, out_val, st);     return true;
+        case DC_IQ1_M:     dispatch_gemv_iq_argmax_mt<DC_IQ1_M>(raw, x, M, N, K, scratch_f32, out_id, out_val, st);     return true;
+        case DC_IQ2_XXS:   dispatch_gemv_iq_argmax_mt<DC_IQ2_XXS>(raw, x, M, N, K, scratch_f32, out_id, out_val, st);   return true;
+        case DC_IQ2_XS:    dispatch_gemv_iq_argmax_mt<DC_IQ2_XS>(raw, x, M, N, K, scratch_f32, out_id, out_val, st);    return true;
+        case DC_IQ2_S:     dispatch_gemv_iq_argmax_mt<DC_IQ2_S>(raw, x, M, N, K, scratch_f32, out_id, out_val, st);     return true;
+        case DC_IQ3_XXS:   dispatch_gemv_iq_argmax_mt<DC_IQ3_XXS>(raw, x, M, N, K, scratch_f32, out_id, out_val, st);   return true;
+        case DC_IQ3_S:     dispatch_gemv_iq_argmax_mt<DC_IQ3_S>(raw, x, M, N, K, scratch_f32, out_id, out_val, st);     return true;
+        case DC_IQ4_XS:    dispatch_gemv_iq_argmax_mt<DC_IQ4_XS>(raw, x, M, N, K, scratch_f32, out_id, out_val, st);    return true;
+        case DC_Q4_K:      dispatch_gemv_iq_argmax_mt<DC_Q4_K>(raw, x, M, N, K, scratch_f32, out_id, out_val, st);      return true;
+        case DC_Q8_0:      dispatch_gemv_iq_argmax_mt<DC_Q8_0>(raw, x, M, N, K, scratch_f32, out_id, out_val, st);      return true;
+        case DC_R4_IQ3S:   dispatch_gemv_iq_argmax_mt<DC_R4_IQ3S>(raw, x, M, N, K, scratch_f32, out_id, out_val, st);   return true;
+        case DC_R4_IQ3XXS: dispatch_gemv_iq_argmax_mt<DC_R4_IQ3XXS>(raw, x, M, N, K, scratch_f32, out_id, out_val, st); return true;
+        case DC_R4_IQ2_32: dispatch_gemv_iq_argmax_mt<DC_R4_IQ2_32>(raw, x, M, N, K, scratch_f32, out_id, out_val, st); return true;
+        case DC_R4_IQ2_16: dispatch_gemv_iq_argmax_mt<DC_R4_IQ2_16>(raw, x, M, N, K, scratch_f32, out_id, out_val, st); return true;
+        case DC_R4_IQ1_16: dispatch_gemv_iq_argmax_mt<DC_R4_IQ1_16>(raw, x, M, N, K, scratch_f32, out_id, out_val, st); return true;
+        case DC_R4_IQ1_32: dispatch_gemv_iq_argmax_mt<DC_R4_IQ1_32>(raw, x, M, N, K, scratch_f32, out_id, out_val, st); return true;
+        default: return false;
+    }
+}
+
 template <bool ACT, typename OutT>
 inline bool launch_gemv_iq_hip(int code, const uint8_t* raw, const __nv_bfloat16* x, int M, int N, int K, float cs, OutT* y, cudaStream_t st,
                                int ld_y = 0, int y_off = 0, bool x_prequant = false) {
@@ -1896,14 +2079,18 @@ inline void launch_w2_one(const ExpDesc* tab, const int* ids, const int* pl, int
 
 template <int CODE>
 inline void launch_w1_dedup_one(const ExpDesc* tab, int np, const __nv_bfloat16* z, int K10, float cs, float* hbuf, cudaStream_t st) {
+    hipdedup::VerifyScratch* vs = hipdedup::current_scratch();
+    if (!vs) return;
     k_expert_iq_w1_dedup_hip<CODE><<<dim3(4096 / 128, np), 256, 0, st>>>(
-        tab, hipdedup::g_vs.it_exp, hipdedup::g_vs.it_cnt, hipdedup::g_vs.it_p, hipdedup::g_vs.n_it, z, K10, cs, hbuf);
+        tab, vs->it_exp, vs->it_cnt, vs->it_p, vs->n_it, z, K10, cs, hbuf);
 }
 
 template <int CODE>
 inline void launch_w2_dedup_one(const ExpDesc* tab, int np, const float* hbuf, float* y, cudaStream_t st) {
+    hipdedup::VerifyScratch* vs = hipdedup::current_scratch();
+    if (!vs) return;
     k_expert_iq_w2_dedup_hip<CODE><<<dim3(768 / 16, np), 256, 0, st>>>(
-        tab, hipdedup::g_vs.it_exp, hipdedup::g_vs.it_cnt, hipdedup::g_vs.it_p, hipdedup::g_vs.n_it, hbuf, y);
+        tab, vs->it_exp, vs->it_cnt, vs->it_p, vs->n_it, hbuf, y);
 }
 
 template <int CODE>
@@ -2021,6 +2208,8 @@ inline void launch_w2_r2_one(const ExpDesc* tab, const int* order, const int* wl
     k_expert_iq_w2_r2_hip<CODE><<<dim3(768 / 16, need2), 256, 0, st>>>(tab, order, wl_e, wl_s, wl_c, ng, aq, as, y);
 }
 
+#include "ncx_hip_iq_wmma_gfx12.cuh"
+
 struct IqGrpBuf {
     int* order = nullptr;
     int* wl = nullptr;
@@ -2064,12 +2253,18 @@ inline bool try_launch_expert_pairs_iq_hip(
                 int* b_e = gs.wl;
                 int* b_s = gs.wl + 3 * stride;
                 int* b_c = gs.wl + 6 * stride;
-                k_group_pairs_iq_bkt2_hip<<<1, 1024, 0, st>>>(tab, d_ids, d_pairs, np, gs.order, b_e, b_s, b_c, stride, gs.ng);
-                NCX_HIPIQ_SWITCH_NOWMMA_Q4K(c1, launch_w1_wmma_bkt, tab, gs.order, b_e, b_s, b_c, stride, gs.ng, np, sc.z, K10, sc.h, st);
-                if (g_probe) g_probe("x_w1");
-                k_expert_act_q8_hip<<<dim3(4096 / 1024, np), 256, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, sc.aq, sc.as);
-                NCX_HIPIQ_SWITCH_NOWMMA_Q4K(c2, launch_w2_wmma_bkt, tab, gs.order, b_e, b_s, b_c, stride, gs.ng, np, sc.aq, sc.as, sc.y, st);
-                if (g_probe) g_probe("x_w2");
+                static const int iq_gfx12 = std::getenv("NCX_IQ_GFX12") ? std::atoi(std::getenv("NCX_IQ_GFX12")) : 1;
+                if (iq_gfx12 != 0 && gen == 12 && is_iq_fast_gfx12_code(c1) && is_iq_fast_gfx12_code(c2)) {
+                    launch_iq_fast_w1_w2_gfx12(c1, c2, tab, d_ids, d_pairs, np, K10, clamp_scale, sc,
+                                               gs.order, b_e, b_s, b_c, stride, gs.ng, cur_T, st);
+                } else {
+                    k_group_pairs_iq_bkt2_hip<<<1, 1024, 0, st>>>(tab, d_ids, d_pairs, np, gs.order, b_e, b_s, b_c, stride, gs.ng);
+                    NCX_HIPIQ_SWITCH_NOWMMA_Q4K(c1, launch_w1_wmma_bkt, tab, gs.order, b_e, b_s, b_c, stride, gs.ng, np, sc.z, K10, sc.h, st);
+                    if (g_probe) g_probe("x_w1");
+                    k_expert_act_q8_hip<<<dim3(4096 / 1024, np), 256, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, sc.aq, sc.as);
+                    NCX_HIPIQ_SWITCH_NOWMMA_Q4K(c2, launch_w2_wmma_bkt, tab, gs.order, b_e, b_s, b_c, stride, gs.ng, np, sc.aq, sc.as, sc.y, st);
+                    if (g_probe) g_probe("x_w2");
+                }
                 return true;
             }
         } else if (gen == 10) {
@@ -2115,9 +2310,10 @@ inline bool try_launch_expert_pairs_iq_hip(
     // Default ON on RDNA2 (gen == 10), OFF on RDNA3/3.5/4 (override via NCX_HIP_IQ_DEDUP=0|1).
     static const int dedup_env = std::getenv("NCX_HIP_IQ_DEDUP") ? std::atoi(std::getenv("NCX_HIP_IQ_DEDUP")) : -1;
     const bool use_dedup = (dedup_env >= 0) ? (dedup_env != 0) : (hip_grouped_arch_gen() == 10);
-    if (use_dedup && cur_T >= 2 && cur_T <= 8 && np >= 2 && np <= hipdedup::MAX_VP && hipdedup::ensure_scratch()) {
+    hipdedup::VerifyScratch* vs = hipdedup::ensure_scratch();
+    if (use_dedup && cur_T >= 2 && cur_T <= 8 && np >= 2 && np <= hipdedup::MAX_VP && vs) {
         hipdedup::k_group_verify_hip<<<1, 128, 0, st>>>(
-            d_ids, d_pairs, np, hipdedup::g_vs.it_exp, hipdedup::g_vs.it_cnt, hipdedup::g_vs.it_p, hipdedup::g_vs.n_it);
+            d_ids, d_pairs, np, vs->it_exp, vs->it_cnt, vs->it_p, vs->n_it);
         if (mode != 2) {
             NCX_HIPIQ_SWITCH_ALL(c1, launch_w1_dedup_one, tab, np, sc.z, K10, clamp_scale, sc.h, st);
         }

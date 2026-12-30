@@ -584,12 +584,14 @@ int run(int argc, char** argv) {
     struct FastSwaEntry {
         strata::hy4_flash::Forward::SwaRingCheckpoint ckpt;
         std::vector<SessionImageSpan> image_spans;
+        int ring_hi = 0;  // #12174: monotonic physical SWA ring high-water mark when checkpoint was captured
     };
     constexpr size_t kMaxSwaRingCkpts = 8;
     std::vector<FastSwaEntry> swa_ckpts;
     std::vector<int32_t> live_keys;
     std::vector<SessionImageSpan> live_image_spans;
     bool live_valid = false;
+    int live_ring_hi = 0;
     int32_t live_mrope_delta = 0;
     MetalConvCache3Tier conv_cache;
     if (prefix_cache_on && !want_mtp) {
@@ -606,6 +608,7 @@ int run(int argc, char** argv) {
         if (!fw.checkpoint_save_swa_ring(entry.ckpt, (int32_t) keys.size())) return;
         entry.ckpt.keys = keys;
         entry.ckpt.mrope_delta = mdelta;
+        entry.ring_hi = std::max(live_ring_hi, (int) keys.size());
         for (const auto& sp : spans) {
             if (sp.start + sp.rows <= entry.ckpt.used) entry.image_spans.push_back(sp);
         }
@@ -738,7 +741,8 @@ int run(int argc, char** argv) {
         // ---- G3: canonicalize re-tokenized assistant replies BEFORE prefix matching -----------------
         if (g3_env_on && rq.preserve_reply && g3_vocab.ready()) {
             int replaced_toks = 0;
-            const int splices = reply_ledger.canonicalize(seq, key_ids, g3_vocab, (int32_t) vocab, &replaced_toks);
+            const size_t max_prompt = context > 1 ? (size_t) (context - 1) : 0u;
+            const int splices = reply_ledger.canonicalize(seq, key_ids, g3_vocab, (int32_t) vocab, &replaced_toks, max_prompt);
             if (splices > 0) {
                 std::fprintf(stderr, "strata hy4_flash: [g3] preserved exact reply tokens (%d span(s), %d re-tokenized tokens canonicalized)\n",
                              splices, replaced_toks);
@@ -760,11 +764,17 @@ int run(int argc, char** argv) {
             }
         }
 
-        if ((int) seq.size() + rq.max_new > context) {
-            say_err("the prompt and its " + std::to_string(rq.max_new) + " new tokens need " +
-                    std::to_string(seq.size() + (size_t) rq.max_new) + " of " + std::to_string(context) +
+        if ((int) seq.size() >= context) {
+            say_err("the prompt needs " + std::to_string(seq.size()) + " of " + std::to_string(context) +
                     " context positions");
             continue;
+        }
+        const int max_room_after_canon = context - (int) seq.size();
+        if (rq.max_new > max_room_after_canon) {
+            std::fprintf(stderr,
+                         "strata hy4_flash: [g3] clamped max_new %d -> %d after canonicalize (prompt=%zu ctx=%d)\n",
+                         rq.max_new, max_room_after_canon, seq.size(), context);
+            rq.max_new = max_room_after_canon;
         }
 
         // Build prompt SessionImageSpan descriptors for G4 / X11 vision persistence across RAM & SSD tiers.
@@ -790,7 +800,10 @@ int run(int argc, char** argv) {
                 const int raw_lcp = std::min(common_prefix_len(live_keys, key_ids), (int) seq.size() - 1);
                 const int img_safe = has_images ? image_safe_prefix_spans(raw_lcp, live_image_spans, p_spans) : raw_lcp;
                 const int lcp = clamp_prefix_for_images(img_safe, isp, (int) seq.size());
-                if (lcp > 0 && swa_truncate_safe((int) live_keys.size(), lcp, ring, win)) {
+                // #12174: Check against monotonic physical ring high-water mark so consecutive rewinds
+                // never reuse physical slots overwritten by an earlier longer turn.
+                const int eff_ring_hi = std::max(live_ring_hi, (int) live_keys.size());
+                if (lcp > 0 && swa_truncate_safe(eff_ring_hi, lcp, ring, win)) {
                     live_len = lcp;
                 }
             }
@@ -807,7 +820,8 @@ int run(int argc, char** argv) {
                     const int raw_lcp = std::min(common_prefix_len(c.ckpt.keys, key_ids), (int) seq.size() - 1);
                     const int img_safe = has_images ? image_safe_prefix_spans(raw_lcp, c.image_spans, p_spans) : raw_lcp;
                     const int lcp = clamp_prefix_for_images(img_safe, isp, (int) seq.size());
-                    if (lcp > best_swa_len && swa_truncate_safe(c.ckpt.used, lcp, ring, win)) {
+                    const int ck_ring_hi = std::max(c.ring_hi, c.ckpt.used);
+                    if (lcp > best_swa_len && swa_truncate_safe(ck_ring_hi, lcp, ring, win)) {
                         best_swa_len = lcp;
                         best_swa_idx = ci;
                     }
@@ -840,6 +854,7 @@ int run(int argc, char** argv) {
                 if (fw.checkpoint_restore_swa_ring(c.ckpt)) {
                     if (best_swa_len < c.ckpt.used) fw.rollback_swa(best_swa_len);
                     reuse = best_swa_len;
+                    live_ring_hi = std::max(c.ring_hi, c.ckpt.used);
                     reused_mrope_delta = c.ckpt.mrope_delta;
                     reused_image_spans = c.image_spans;
                 }
@@ -854,11 +869,13 @@ int run(int argc, char** argv) {
             fw.reset();
             if (want_mtp) mtp.reset();
             swa_ckpts.clear();
+            live_ring_hi = 0;
             reused_mrope_delta = 0;
             reused_image_spans.clear();
         } else if (restored_from_tier) {
             // Live UMA sparse KV was replaced from Tier-2/3 -> drop stale SWA checkpoints from prior conversation.
             swa_ckpts.clear();
+            live_ring_hi = reuse;
         } else {
             // Keep only SWA checkpoints wholly contained in the untouched [0..reuse) prefix!
             swa_ckpts.erase(
@@ -1075,6 +1092,7 @@ int run(int argc, char** argv) {
             }
             live_keys.assign(full_keys.begin(),
                              full_keys.begin() + std::min<size_t>((size_t) fw.snapshot_used(), full_keys.size()));
+            live_ring_hi = std::max(live_ring_hi, (int) live_keys.size());
             live_image_spans = active_image_spans;
             live_mrope_delta = mrope_delta;
             live_valid = true;

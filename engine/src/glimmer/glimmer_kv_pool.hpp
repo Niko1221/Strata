@@ -18,7 +18,9 @@
 #include <array>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <string>
 #include <unordered_map>
@@ -532,6 +534,42 @@ inline uint64_t align_up_16k(uint64_t n) noexcept {
     return (n + kKvDirectAlignBytes - 1) & ~(uint64_t{kKvDirectAlignBytes} - 1);
 }
 
+// E12: Default-enable Tier-2 SSD KV spill directory on tight-RAM PCs (<= 16 GiB RAM, <= 18 GiB reported)
+// or whenever the planner already spilled global KV overflow to Tier-2 SSD. Explicit --kv-spill-dir wins
+// (passing "off" or "none" disables).
+inline std::string resolve_default_kv_spill_dir(const std::string& explicit_dir,
+                                                uint64_t total_ram_bytes,
+                                                uint64_t ssd_tier2_bytes,
+                                                uint64_t min_free_disk_bytes = 4ull << 30) {
+    if (!explicit_dir.empty()) {
+        if (explicit_dir == "off" || explicit_dir == "none" || explicit_dir == "0") return "";
+        return explicit_dir;
+    }
+    constexpr uint64_t kTightRamThreshold = 18ull << 30; // covers 16 GiB RAM hosts cleanly
+    const bool tight_ram = (total_ram_bytes > 0 && total_ram_bytes <= kTightRamThreshold);
+    if (!tight_ram && ssd_tier2_bytes == 0) return "";
+    std::error_code ec;
+    auto base = std::filesystem::temp_directory_path(ec);
+    if (ec || base.empty()) return "";
+    auto dir = base / "strata-glimmer-kv-spill";
+    std::filesystem::create_directories(dir, ec);
+    if (ec || !std::filesystem::is_directory(dir, ec)) return "";
+    const auto sp = std::filesystem::space(dir, ec);
+    if (!ec && sp.available < min_free_disk_bytes) return "";
+    return dir.string();
+}
+
+inline uint32_t kv_slab_crc32(const uint8_t* data, size_t n) noexcept {
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0; i < n; ++i) {
+        crc ^= static_cast<uint32_t>(data[i]);
+        for (int b = 0; b < 8; ++b) {
+            crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
+        }
+    }
+    return ~crc;
+}
+
 class TieredKvTracker {
 public:
     TieredKvTracker() = default;
@@ -542,6 +580,77 @@ public:
         tier_budget_[1] = tier1_budget_bytes;
         tier_budget_[2] = tier2_budget_bytes;
         manifest_path_ = manifest_path;
+        if (!manifest_path_.empty()) {
+            const auto p = std::filesystem::path(manifest_path_);
+            spill_dir_ = p.parent_path().string();
+            slab_file_path_ = (p.parent_path() / "glimmer_kv_slabs.bin").string();
+        } else {
+            spill_dir_.clear();
+            slab_file_path_.clear();
+        }
+    }
+
+    const std::string& spill_dir() const noexcept { return spill_dir_; }
+    const std::string& manifest_path() const noexcept { return manifest_path_; }
+    bool ssd_spill_active() const noexcept { return !slab_file_path_.empty(); }
+
+    // Write a 16 KiB-aligned payload slab to the NVMe Tier-2 spill file, record CRC32 & metadata,
+    // and atomically flush the manifest.
+    bool spill_slab_to_disk(const KvPageHashKey& key, int64_t start_token, int64_t token_count,
+                            const void* data, uint64_t payload_bytes, uint32_t kv_qtype,
+                            KvSsdSlabRecord& out_rec) {
+        if (slab_file_path_.empty() || !data || payload_bytes == 0) return false;
+        const uint32_t crc = kv_slab_crc32(static_cast<const uint8_t*>(data), static_cast<size_t>(payload_bytes));
+        KvSsdSlabRecord rec{};
+        if (!add_ssd_slab(key, start_token, token_count, payload_bytes, kv_qtype, crc, rec)) return false;
+        std::fstream f(slab_file_path_, std::ios::binary | std::ios::in | std::ios::out);
+        if (!f.is_open()) {
+            std::ofstream create_f(slab_file_path_, std::ios::binary | std::ios::trunc);
+            if (!create_f) {
+                release(KvTier::Tier2Ssd, rec.aligned_bytes);
+                slabs_.pop_back();
+                return false;
+            }
+            create_f.close();
+            f.open(slab_file_path_, std::ios::binary | std::ios::in | std::ios::out);
+        }
+        if (!f) {
+            release(KvTier::Tier2Ssd, rec.aligned_bytes);
+            slabs_.pop_back();
+            return false;
+        }
+        f.seekp(static_cast<std::streamoff>(rec.file_offset), std::ios::beg);
+        f.write(static_cast<const char*>(data), static_cast<std::streamsize>(payload_bytes));
+        if (rec.aligned_bytes > payload_bytes) {
+            std::vector<char> pad(static_cast<size_t>(rec.aligned_bytes - payload_bytes), 0);
+            f.write(pad.data(), static_cast<std::streamsize>(pad.size()));
+        }
+        f.flush();
+        if (!f || !save_manifest_atomic()) {
+            release(KvTier::Tier2Ssd, rec.aligned_bytes);
+            slabs_.pop_back();
+            return false;
+        }
+        out_rec = rec;
+        return true;
+    }
+
+    // Read a spilled slab back from the Tier-2 NVMe file and verify its CRC32 checksum.
+    bool load_slab_from_disk(const KvSsdSlabRecord& rec, std::vector<uint8_t>& out_data) const {
+        if (slab_file_path_.empty() || rec.payload_bytes == 0) return false;
+        std::ifstream f(slab_file_path_, std::ios::binary);
+        if (!f) return false;
+        f.seekg(static_cast<std::streamoff>(rec.file_offset), std::ios::beg);
+        out_data.resize(static_cast<size_t>(rec.payload_bytes));
+        if (!f.read(reinterpret_cast<char*>(out_data.data()), static_cast<std::streamsize>(rec.payload_bytes))) {
+            out_data.clear();
+            return false;
+        }
+        if (kv_slab_crc32(out_data.data(), out_data.size()) != rec.crc32) {
+            out_data.clear();
+            return false;
+        }
+        return true;
     }
 
     uint64_t budget(KvTier t) const noexcept { return tier_budget_[static_cast<int>(t)]; }
@@ -645,6 +754,8 @@ private:
     uint64_t tier_budget_[3] = {0, 0, 0};
     uint64_t tier_used_[3] = {0, 0, 0};
     std::string manifest_path_;
+    std::string spill_dir_;
+    std::string slab_file_path_;
     std::vector<KvSsdSlabRecord> slabs_;
     uint64_t next_slab_id_ = 1;
     uint64_t next_file_offset_ = 0;

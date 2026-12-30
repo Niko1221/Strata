@@ -90,8 +90,9 @@ test('running detection lists every cloudflared with its pid; our own child is i
   assert.equal((await findRunningConnector({ platform: 'linux', run, exclude: [4242, 77] })).running, false);
   assert.equal((await findRunningConnector({ platform: 'darwin', run: async () => '  9 cloudflared cloudflared tunnel --url http://127.0.0.1:1\n' })).kind, 'process');
   assert.equal((await findRunningConnector({ platform: 'linux', run: async () => '' })).running, false);
-  const win = async cmd => cmd === 'powershell.exe' ? '8864\tC:\\x\\cloudflared.exe tunnel run --token ABCDEFGHIJKLMNOPQRSTUV\r\n' : 'STATE : 4 RUNNING';
-  const w = await findRunningConnector({ platform: 'win32', run: win });
+  const winBridge = async () => ({ ok: true, procs: [{ pid: 8864, name: 'cloudflared.exe', command: 'C:\\x\\cloudflared.exe tunnel run --token ABCDEFGHIJKLMNOPQRSTUV' }] });
+  const winRun = async cmd => cmd === 'sc.exe' ? 'STATE : 4 RUNNING' : '';
+  const w = await findRunningConnector({ platform: 'win32', run: winRun, bridge: winBridge });
   assert.deepEqual([w.running, w.kind, w.pids], [true, 'service', [8864]]);
 });
 

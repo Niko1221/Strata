@@ -103,15 +103,16 @@ class EngineArgs(unittest.TestCase):
 
     def test_detected_reader_by_backend(self):
         self.assertEqual(K.detected_reader({"backend": "metal"}), ("gpu", 0.0))
-        self.assertEqual(K.detected_reader({"backend": "sycl"}), ("cpu", 0.0))
+        self.assertEqual(K.detected_reader({"backend": "sycl"}), ("gpu", 0.0))
         self.assertEqual(K.detected_reader({"backend": "cpu"}), (None, 0.0))
         fake = mock.Mock()
         fake.ok.return_value = True
-        for gib, want in ((8, "cpu"), (12, "cpu"), (16, "cpu"), (24, "gpu"), (32, "gpu")):
+        # Universal ALL-GPU Dynamic Elastic Vision (v0.2.47): all VRAM sizes default to GPU (0 MiB idle VRAM).
+        for gib in (6, 8, 12, 16, 24, 32):
             fake.read.return_value = {"mem_total": int(gib * 2**30)}
             with mock.patch("serve.telemetry.gpu_reader", return_value=fake):
-                self.assertEqual(K.detected_reader({"backend": "cuda", "gpu": 0}), (want, float(gib)), gib)
-                self.assertEqual(K.detected_reader({"backend": "hip", "gpu": 0}), (want, float(gib)), gib)
+                self.assertEqual(K.detected_reader({"backend": "cuda", "gpu": 0}), ("gpu", float(gib)), gib)
+                self.assertEqual(K.detected_reader({"backend": "hip", "gpu": 0}), ("gpu", float(gib)), gib)
         with mock.patch("serve.telemetry.gpu_reader", return_value=fake):
             self.assertEqual(K.detected_reader({"backend": "cuda", "gpu": [0, 1]}), (None, 0.0))     # several cards: the engine decides
         fake.ok.return_value = False

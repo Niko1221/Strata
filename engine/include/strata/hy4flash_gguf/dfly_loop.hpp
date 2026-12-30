@@ -116,11 +116,12 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
                          const ForwardOptions& fo, DenseResidency& dense, KvCache& cache, DflyRuntime& rt,
                          const DflyRequest& req, std::vector<int32_t>& produced, DflyStats& st, std::string& err);
 
-/// Zero-env Stage W2 DFly telemetry counters (SuffixSamDrafter 128K + CostLearner).
+/// Zero-env Stage W2 DFly telemetry counters (SuffixSamDrafter 128K + CostLearner + T>0 survival).
 struct DflyV2Telemetry {
     std::uint64_t sam128k_queries = 0;
     std::uint64_t sam128k_hits = 0;
     std::uint64_t cost_learner_rounds = 0;
+    std::uint64_t t_cal_updates = 0;
 };
 DflyV2Telemetry dfly_v2_telemetry() noexcept;
 

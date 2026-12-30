@@ -564,10 +564,17 @@ class GgufBuild(unittest.TestCase):
             backend_name = kw.pop("backend_name", None)                # "metal": the install runs as on a Mac
             mtp_here = kw.pop("mtp_here", False)                       # (Mac) MTP.strata is already on the disk
             optional_fails = kw.pop("optional_fails", False)           # (Mac) MTP.strata cannot be fetched
+            multi = kw.pop("multi", False)
+            roles = kw.pop("roles", None)
+            roles_cards = kw.pop("roles_cards", None)
             written, says, ran, downloaded = {}, [], [], []
             gpu = {"index": 0, "name": "Test card", "vram_gb": vram, "count": 1, "arch": "86"}
             a = ns(model=model, context=65536, models_dir=str(root / "models"), rope_scaling=None, rope_scale=None, kv=kw.pop("kv", None), resident_budget_gib=None, low_ram=None,
                    backend=None, gpu=None, host=None, api_key=None, browser=None, no_start=True, **kw)
+            if roles is not None:
+                a._roles = roles
+                if roles_cards is not None:
+                    a._roles_cards = roles_cards
             eng = root / "engine"
             eng.mkdir()
             (eng / setup.VEXE).write_bytes(b"vision")           # the picture reader program of the engine package
@@ -662,7 +669,7 @@ class GgufBuild(unittest.TestCase):
                     mock.patch.dict(qwen4_family.GGUF_QUANTS[model], quant_row), mock.patch.dict(qwen4_family.GGUF_PLE_SHARDS, ple_row), qwen4_switch(False):
                 if source:
                     os.environ[qwen4_family.SOURCE_ENV] = "https://example.invalid/x"
-                rc = setup.install_qwen4(a, "qwen4-35b-a3b", gpu, False, [], None, False, 8080, ram, adopted)
+                rc = setup.install_qwen4(a, "qwen4-35b-a3b", gpu, False, [], None, multi, 8080, ram, adopted)
             return rc, written, says, ran, downloaded, root
 
     def test_an_existing_model_with_drafting_auto_never_fetches_the_draft_layer(self):
@@ -859,6 +866,28 @@ class GgufBuild(unittest.TestCase):
         self.assertTrue(all(u.startswith(f"https://huggingface.co/{qwen4_family.GGUF_REPO}/resolve/") for u in downloaded), downloaded)
         self.assertTrue(any("no pinned size or SHA-256" in s for s in says), says)     # nothing is verified by hash yet: said plainly
 
+    def test_two_cards_are_written_as_a_layer_split(self):
+        cards = [{"index": 0, "name": "Card A", "vram_gb": 24.0}, {"index": 1, "name": "Card B", "vram_gb": 24.0}]
+        rc, w, says, ran, downloaded, root = self.run_install(multi=cards)
+        self.assertEqual(rc, 0)
+        cfg = w["cfg"]
+        self.assertEqual(cfg["gpu"], [0, 1])                                      # #8011/#8082: setup preserves all selected cards
+        self.assertEqual(cfg["gpu_order"], "as_given")
+        self.assertEqual(cfg["layer_split"], "auto")                              # serve passes --layer-split auto to the engine
+        self.assertTrue(cfg["gpus_asked"])
+        self.assertTrue(any("layer split across GPUs 0, 1" in s for s in says), says)
+
+    def test_two_cards_with_roles_split_across_the_main_and_helpers(self):
+        cards = [{"index": 0, "name": "Card A", "vram_gb": 24.0}, {"index": 1, "name": "Card B", "vram_gb": 24.0}]
+        for roles_cards in (cards, None):                                         # works with AND without explicit _roles_cards
+            with self.subTest(roles_cards=bool(roles_cards)):
+                rc, w, says, ran, downloaded, root = self.run_install(multi=cards, roles={"0": "helper", "1": "main"}, roles_cards=roles_cards)
+                self.assertEqual(rc, 0)
+                cfg = w["cfg"]
+                self.assertEqual(cfg["gpu"], [0, 1])                              # Helpers first, Main last: the engine's stage order
+                self.assertEqual(cfg["gpu_roles"], {"0": "helper", "1": "main"})
+                self.assertEqual(cfg["layer_split"], "auto")
+
     def test_each_quant_installs_with_the_same_flow_and_its_own_files(self):
         for quant in ("UD-IQ4_XS", "UD-IQ3_XXS", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL"):
             with self.subTest(quant=quant):
@@ -920,7 +949,8 @@ class GgufBuild(unittest.TestCase):
             self.assertEqual(qwen4_family.gguf_files_of(True, build=b)[0], name)
         self.assertEqual(len({qwen4_family.gguf_trunk_view(b) for b in qwen4_family.GGUF_BUILDS}), 30)
         self.assertEqual(qwen4_family.gguf_trunk_view("UD-Q4_K_XL"), qwen4_family.GGUF_TRUNK_VIEW)          # an earlier install is still found
-        self.assertEqual(qwen4_fit.GGUF_QUANT_NAMES, qwen4_family.GGUF_BUILDS)
+        self.assertEqual(qwen4_fit.GGUF_QUANT_NAMES[:len(qwen4_family.GGUF_BUILDS)], qwen4_family.GGUF_BUILDS)
+        self.assertEqual(set(qwen4_fit.GGUF_QUANT_NAMES), set(qwen4_family.GGUF_QUANTS))
         for b in qwen4_family.GGUF_BUILDS:                                                                  # the same engine argv for every quant: only the trunk's name differs
             a = qwen4_family.gguf_engine_args(f"/f/{b}.gguf", "/f/s2.gguf", pack="/p", profile="/f/prof", ctx=65536)
             self.assertEqual([x for x in a if x != f"/f/{b}.gguf"], [x for x in qwen4_family.gguf_engine_args("/f/x.gguf", "/f/s2.gguf", pack="/p", profile="/f/prof", ctx=65536) if x != "/f/x.gguf"])

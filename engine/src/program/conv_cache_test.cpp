@@ -121,6 +121,22 @@ int main() {
         check(eviction_victim(st.data(), st.size(), 6, t4) == 1, "the root is never the victim, tail flag or not");
         check(eviction_victim(st.data(), st.size(), 6, nullptr) == 1, "no tail flags: the plain policy");
     }
+    {   // a template's header (root) + the client's system prompt, kept like a pin while a chat's turns rotate
+        std::vector<int64_t> lens = {5000, 9000};
+        std::vector<uint64_t> stamps = {1, 2};
+        for (int turn = 1; turn <= 12; ++turn) {
+            lens.push_back(9000 + 500 * turn);
+            stamps.push_back(uint64_t(2 + turn));
+            if (lens.size() <= 6) continue;
+            bool keep[7];
+            for (size_t i = 0; i < lens.size(); ++i) keep[i] = lens[i] == 9000;
+            const size_t v = eviction_victim(stamps.data(), stamps.size(), 6, nullptr, keep);
+            lens.erase(lens.begin() + (std::ptrdiff_t) v);
+            stamps.erase(stamps.begin() + (std::ptrdiff_t) v);
+        }
+        check(lens.size() == 6 && lens[0] == 5000 && lens[1] == 9000 && lens.back() == 15000,
+              "header root and system prompt stay, the newest turns rotate");
+    }
     {   // pin=N: a pinned shared prefix is never the victim, however stale its stamp
         const std::vector<uint64_t> st = {1, 2, 30, 4, 5, 6, 7};
         const bool pin1[7] = {false, true, false, false, false, false, false};

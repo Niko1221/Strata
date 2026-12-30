@@ -42,7 +42,8 @@ Size2 prepared_size(int w, int h, const VitGeometry& g, int min_tokens, int max_
     const int patch_area = g.patch * g.patch * g.merge * g.merge;
     const int min_px = (min_tokens > 0 ? min_tokens : g.min_tokens) * patch_area;
     const int max_px = (max_tokens > 0 ? max_tokens : g.max_tokens) * patch_area;
-    return smart_resize(w, h, g.align(), min_px, max_px);
+    return g.hf_direct_resize ? smart_resize_hf(w, h, g.align(), min_px, max_px)
+                              : smart_resize(w, h, g.align(), min_px, max_px);
 }
 
 bool prepare_image(const ImageU8& src, const VitGeometry& g, int min_tokens, int max_tokens, PreparedImage& out, std::string& err, ImageU8* resized) {
@@ -50,7 +51,8 @@ bool prepare_image(const ImageU8& src, const VitGeometry& g, int min_tokens, int
     const Size2 t = prepared_size(src.w, src.h, g, min_tokens, max_tokens);
     if (t.w <= 0 || t.h <= 0) { err = "the picture has no usable size"; return false; }
     ImageU8 r;
-    resize_pad_ceil(src, r, t);
+    if (g.hf_direct_resize) resize_bicubic(src, r, t.w, t.h);
+    else resize_pad_ceil(src, r, t);
     out.w = t.w;
     out.h = t.h;
     const size_t n = (size_t) t.w * t.h;
