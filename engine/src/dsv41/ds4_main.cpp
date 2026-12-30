@@ -742,6 +742,27 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         for (const Slot& s : slots) (s.data ? ram : disk) += 1;
     };
     // the folder's conversations (their .bin; a .meta beside each is a few KB: identity and tokens)
+    // One snapshot per state change for ConvCacheLog. A restore keeps the slot. The budget caps
+    // the folder, not RAM. Count live payloads without scanning the filesystem or rounding to GB.
+    size_t slot_parks = 0, slot_restores = 0, slot_evictions = 0, slot_writes = 0, slot_reads = 0;
+    const auto slot_metrics = [&](const char* event, size_t tokens) {
+        size_t ram = 0, disk = 0;
+        uint64_t ram_bytes = 0, disk_bytes = 0;
+        for (const Slot& s : slots) {
+            if (s.data) {
+                ++ram;
+                ram_bytes += s.data->size();
+            } else {
+                ++disk;
+                disk_bytes += s.bytes;
+            }
+        }
+        std::fprintf(stderr, "ds4 slots: metrics %s %zu ram=%zu/%d bytes=%llu disk=%zu disk_bytes=%llu/%llu "
+                             "parks=%zu restores=%zu evictions=%zu writes=%zu reads=%zu\n",
+                     event, tokens, ram, slot_max, (unsigned long long) ram_bytes, disk,
+                     (unsigned long long) disk_bytes, (unsigned long long) slot_budget,
+                     slot_parks, slot_restores, slot_evictions, slot_writes, slot_reads);
+    };
     const auto slot_folder_bytes = [&]() {
         uint64_t total = 0;
         std::error_code ec;
@@ -768,6 +789,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             slot_drop(lru);
             ++dropped;
         }
+        slot_evictions += dropped;
         if (dropped > 0) {
             char msg[256];
             std::snprintf(msg, sizeof msg, "the folder held %s (over STRATA_DS4_SLOT_GB, %s): %zu least recently used "
@@ -809,6 +831,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         s.path = path;
         s.bytes = s.data->size();
         s.data.reset();
+        ++slot_writes;
         slot_trim(path);   // (the folder over its cap: the least recently used conversation goes, not this one)
         return true;
     };
@@ -840,7 +863,10 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             for (size_t i = 0; i < slots.size(); ++i)
                 if (slots[i].data && (lru == SIZE_MAX || slots[i].used < slots[lru].used)) lru = i;
             if (lru == SIZE_MAX) break;
-            if (!slot_write_file(slots[lru])) slot_drop(lru);
+            if (!slot_write_file(slots[lru])) {
+                slot_drop(lru);
+                ++slot_evictions;
+            }
         }
         int ram = 0, disk = 0;
         slot_count(ram, disk);
@@ -850,6 +876,8 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                       std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), ram, disk,
                       slot_dir.string().c_str());
         note(msg);
+        ++slot_parks;
+        slot_metrics("parked", t.size());
     };
     // the kept conversation this prompt shares the most of - past `floor` tokens, what the model itself can go back
     // to - back in the model: the tokens it covers (0: none).  A conversation the prompt continues whole comes back
@@ -889,6 +917,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             note("taking a conversation back failed (" + (e.empty() ? std::string("it did not load") : e) +
                  ") - reading its prompt again");
             slot_drop(best);
+            slot_metrics("dropped", 0);
             return 0;
         }
         if (len < whole_len && !(m.restore((int64_t) len) && (size_t) m.pos() == len)) {
@@ -910,6 +939,9 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                       std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
                       prompt.size() - len);
         note(msg);
+        ++slot_restores;
+        if (!ram) ++slot_reads;
+        slot_metrics("restored", len);
         return len;
     };
     // SHARED STARTS (#607): the state at the end of a system prompt and its tools (the shared start of a prompt read from
@@ -1053,6 +1085,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             if (refused) msg += ", " + std::to_string(refused) + " not this model's or incomplete - removed";
             note(msg);
             slot_trim("");   // (the folder over STRATA_DS4_SLOT_GB: the least recently used conversation goes first)
+            slot_metrics("ready", 0);
         }
     }
     if (slot_max > 0) {
@@ -2310,6 +2343,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             if (slot_write_file(slots[i])) ++written;
             else slot_drop(i);   // (its state could not be written: there is nothing more to do at the engine's end)
         }
+        slot_metrics("shutdown", 0);
         if (written > 0) {
             int ram = 0, disk = 0;
             slot_count(ram, disk);

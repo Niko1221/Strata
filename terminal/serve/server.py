@@ -1140,6 +1140,22 @@ class ConvCacheLog:
             st["restores"] += 1
             st["last_event"], st["last_tokens"], st["last_at"] = "restored", int(m.group(1)), now
 
+    DS4_METRICS = re.compile(
+        r"ds4 slots: metrics (ready|parked|restored|dropped|shutdown) (\d+) ram=(\d+)/(\d+) bytes=(\d+) "
+        r"disk=(\d+) disk_bytes=(\d+)/(\d+) parks=(\d+) restores=(\d+) evictions=(\d+) writes=(\d+) reads=(\d+)$")
+
+    def _ds4_line(self, line: str, now: float) -> None:
+        m = self.DS4_METRICS.search(line)
+        if not m:
+            return
+        (tokens, parked, self._log_slots, size, files, disk, cap,
+         parks, restores, evictions, writes, reads) = map(int, m.groups()[1:])
+        self.state.update(parked=parked, bytes=size, disk_on=True, disk_files=files,
+                          disk_mib=disk / 1048576, disk_cap_mib=cap / 1048576,
+                          parks=parks, restores=restores, evictions=evictions, disk_writes=writes, disk_reads=reads)
+        if m[1] in ("parked", "restored"):
+            self.state.update(last_event=m[1], last_tokens=tokens, last_at=now)
+
     def _poll(self, path, start) -> dict:
         if not path or start is None:
             return dict(self.state)
@@ -1161,6 +1177,9 @@ class ConvCacheLog:
         self.pos += end
         now = time.time()
         for line in data[:end].decode("utf-8", "replace").splitlines():
+            if "ds4 slots: metrics " in line:
+                self._ds4_line(line, now)
+                continue
             if "[ink-serve]" in line:
                 self._ink_line(line, now)
                 continue

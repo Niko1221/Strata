@@ -63,6 +63,38 @@ class InklingCard(unittest.TestCase):
         self.assertEqual(view["budget_mib"], 8192)
 
 
+class DS4Card(unittest.TestCase):
+    READY = ("ds4 slots: metrics ready 0 ram=0/2 bytes=0 disk=1 disk_bytes=1048576/4294967296 "
+             "parks=0 restores=0 evictions=0 writes=0 reads=0\n")
+    PARK = ("ds4 slots: metrics parked 4096 ram=2/2 bytes=1234567 disk=1 disk_bytes=2097152/4294967296 "
+            "parks=3 restores=0 evictions=1 writes=1 reads=0\n")
+    BACK = ("ds4 slots: metrics restored 2048 ram=2/2 bytes=1234567 disk=1 disk_bytes=2097152/4294967296 "
+            "parks=3 restores=1 evictions=1 writes=1 reads=1\n")
+
+    def test_folder_budget_is_not_a_ram_budget(self):
+        view = conversation_cache_view({}, [], {}, poll(self.READY))
+        self.assertTrue(view["enabled"] and view["disk_on"])
+        self.assertIsNone(view["budget_mib"])
+        self.assertEqual((view["slots"], view["disk_files"], view["disk_mib"], view["disk_cap_mib"]), (2, 1, 1, 4096))
+
+    def test_restore_keeps_slot_and_snapshots_are_absolute(self):
+        st = poll(self.PARK, self.BACK, self.BACK, "ds4 slots: metrics parked 99 invalid\n")
+        self.assertEqual((st["parked"], st["bytes"], st["disk_mib"]), (2, 1234567, 2))
+        self.assertEqual((st["parks"], st["restores"], st["evictions"]), (3, 1, 1))
+        self.assertEqual((st["disk_writes"], st["disk_reads"]), (1, 1))
+        self.assertEqual((st["last_event"], st["last_tokens"]), ("restored", 2048))
+
+    def test_new_engine_resets_slots(self):
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "engine.log"
+            log.write_text(self.PARK, encoding="utf-8")
+            cache = ConvCacheLog()
+            self.assertEqual(cache.poll(str(log), 0)["parks"], 3)
+            st = cache.poll(str(log), log.stat().st_size)
+            self.assertEqual(st["parks"], 0)
+            self.assertFalse(conversation_cache_view({}, [], {}, st)["enabled"])
+
+
 class NemochonkCard(unittest.TestCase):
     """#10571: ConvCacheLog parses [ncx] serve/conv-cache lines and conversation_cache_view reports them."""
     ON = "[ncx] serve: host-RAM conversation cache ON (16384 MiB, 20 slots, min 1024 tokens)\n"
