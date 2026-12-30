@@ -459,17 +459,14 @@ inline void arch_vram_rules(ArchConfig& k, const ArchInfo& a, double vram_cap_gi
                 if (!a.integrated && k.reserve_gib < 0.85) k.reserve_gib = 0.85;
 #endif
             }
-            // #11712: enable sampled speculative drafting on RDNA4 >= 11 GiB (16 GB RX 9070/9070 XT/9060 XT & 32 GB R9700),
-            // using adaptive renewal-reward backoff (spec_gate_sampled = 1.0) on <22 GiB cards.
-            if (gib >= 22.0) { k.spec_sampled = true; k.spec_gate_sampled = 0.0; }
-            else if (gib >= 11.0) { k.spec_sampled = true; k.spec_gate_sampled = 1.0; }
+            // #11712: enable sampled speculative drafting on RDNA4 >= 11 GiB (16 GB RX 9070/9070 XT/9060 XT & 32 GB R9700);
+            // real-silicon A/B on 15.8 GiB RDNA4 proved spec_gate_sampled=0.0 (+13.1%..+15.1%, 100% bit-identical) beats 1.0 (+2.2%..+2.6%).
+            if (gib >= 11.0) { k.spec_sampled = true; k.spec_gate_sampled = 0.0; }
             break;
         case ArchClass::RDNA3:
             if (gib <= 12.5) k.default_tmax = 1024;
-            // #11712: enable sampled speculative drafting on RDNA3 >= 11 GiB (RX 7700/7800/7900 XT/XTX & W7800; +18% to +32% T>0 decode),
-            // using adaptive renewal-reward backoff (spec_gate_sampled = 1.0) on <22 GiB cards.
-            if (gib >= 22.0) { k.spec_sampled = true; k.spec_gate_sampled = 0.0; }
-            else if (gib >= 11.0) { k.spec_sampled = true; k.spec_gate_sampled = 1.0; }
+            // #11712: enable sampled speculative drafting on RDNA3 >= 11 GiB (RX 7700/7800/7900 XT/XTX & W7800; +18% to +32% T>0 decode).
+            if (gib >= 11.0) { k.spec_sampled = true; k.spec_gate_sampled = 0.0; }
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
             if (!a.integrated && gib <= 16.5 && k.reserve_gib < 0.85) k.reserve_gib = 0.85;
 #endif
