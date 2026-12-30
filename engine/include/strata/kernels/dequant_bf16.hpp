@@ -34,7 +34,8 @@ void dequant_f32(int ggml_type, const void* blocks, int64_t row0, int64_t rows, 
 void dequant_set_wide(int mode);
 
 /// The STRATA_DQ_FAST kernels (Q6_K and IQ4_XS to FP16 / BF16, 16-byte aligned rows; bitwise the same output):
-/// 0 off, 1 on, -1 the default (STRATA_DQ_FAST=1, else off).  They are checked before the wide kernels.
+/// 0 off, 1 on, -1 read STRATA_DQ_FAST (unset means off). CUDA mode 2 also converts contiguous Q8_0
+/// to FP16 in pairs. Packed Q8_0 still takes precedence. Fast kernels are checked before the wide ones.
 void dequant_set_fast(int mode);
 /// How many times the STRATA_DQ_FAST kernels have been launched: the parity test's proof of which path ran.
 uint64_t dequant_fast_launches() noexcept;
