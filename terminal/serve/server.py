@@ -4694,7 +4694,8 @@ class Vision:
         amd, intel, visible = self.visible_cards()
         card = reader_room.physical_card(room.device, visible)
         need = reader_room.whole_need_mib(room.need_mib, getattr(self, "max_tokens", None))       # the reader's whole need at its limit, not the one allocation that failed
-        return reader_room.on_processor(card, need, card_free_mib(card, amd, intel=intel) if card is not None else None)
+        free_mib = (card_free_mib(card, amd, intel=True) if intel else card_free_mib(card, amd)) if card is not None else None
+        return reader_room.on_processor(card, need, free_mib)
 
     def not_started_note(self) -> str:
         """The sentence for the person when the GPU reader did not start for any other reason and the processor reads instead: the card it would have used
