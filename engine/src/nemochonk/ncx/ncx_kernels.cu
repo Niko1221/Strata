@@ -1450,7 +1450,7 @@ bool gemv_fused_supported(int K) { return K == 1536 || K == 3072 || K == 4096 ||
 #if !defined(STRATA_USE_HIP)
 #include "ncx_oldtc.cuh"  // sp-pp-old: FP16 tensor-core prefill helpers for sm_70 / sm_75
 #else
-__global__ void k_bf16_to_h_hip(const __nv_bfloat16* __restrict__ x, __half* __restrict__ out, size_t n) {
+__global__ void k_bf16_to_h_hip(const __nv_bfloat16* x, __half* out, size_t n) {
     const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = __float2half_rn(fminf(fmaxf(__bfloat162float(x[i]), -65504.f), 65504.f));
 }

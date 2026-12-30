@@ -1599,6 +1599,83 @@ struct Engine {
         return nullptr;
 #endif
     }
+#if defined(STRATA_USE_HIP)
+    // Race-free scratch placement inside [xs.h, xs.h + h_cap*4): carves aligned a16[Mt*K] and c16[Mt*nsl]
+    // strictly disjoint from both full input [x, x + M*K*2) and full output [y, y + M*y_ld*y_elem_bytes) so
+    // aliased buffers (d_dense_inter, d_shared_inter, d_gdp_fused, d_dsa_*) never race with a16/c16 (#12600).
+    // Picking the largest free segment keeps a16 invariant across gdp_in_f16() projections (a16_ready=true).
+    struct HipF16Plan {
+        __half* a16 = nullptr;
+        __half* c16 = nullptr;
+        int nsl = 0;
+    };
+    HipF16Plan hip_f16_place(const void* x, const void* y, int M, int N, int y_ld, int K, size_t y_elem_bytes, int M_tile) const {
+        HipF16Plan plan{};
+        if (!xs.h || M <= 0 || N <= 0 || y_ld <= 0 || K <= 0) return plan;
+        const int Mt = (M_tile > 0 && M_tile < M) ? M_tile : M;
+        const size_t h_cap = (size_t)Tcap * TOPK * IDIM;
+        const uintptr_t h_lo = reinterpret_cast<uintptr_t>(xs.h);
+        const uintptr_t h_hi = h_lo + h_cap * sizeof(float);
+        const size_t a16_bytes = (((size_t)Mt * (size_t)K * sizeof(__half)) + 255u) & ~(size_t)255u;
+        auto align_up = [](uintptr_t p) -> uintptr_t { return (p + 255u) & ~(uintptr_t)255u; };
+        auto align_dn = [](uintptr_t p) -> uintptr_t { return p & ~(uintptr_t)255u; };
+
+        struct Seg { uintptr_t lo, hi; };
+        Seg segs[4] = {{h_lo, h_hi}};
+        int nseg = 1;
+        auto subtract = [&](const void* ptr, size_t bytes) {
+            if (!ptr || bytes == 0) return;
+            const uintptr_t flo = reinterpret_cast<uintptr_t>(ptr);
+            const uintptr_t fhi = flo + bytes;
+            Seg nxt[4];
+            int nn = 0;
+            for (int i = 0; i < nseg; ++i) {
+                if (fhi <= segs[i].lo || flo >= segs[i].hi) {
+                    if (nn < 4) nxt[nn++] = segs[i];
+                } else {
+                    if (flo > segs[i].lo && nn < 4) nxt[nn++] = {segs[i].lo, flo};
+                    if (fhi < segs[i].hi && nn < 4) nxt[nn++] = {fhi, segs[i].hi};
+                }
+            }
+            nseg = nn;
+            for (int i = 0; i < nn; ++i) segs[i] = nxt[i];
+        };
+        const uintptr_t mix_lo = reinterpret_cast<uintptr_t>(d_gdp_fused);
+        const uintptr_t gdp_hi = d_gdp_onorm ? (reinterpret_cast<uintptr_t>(d_gdp_onorm) + (size_t)Tcap * DG * sizeof(bf16)) : mix_lo;
+        const uintptr_t dsa_hi = d_split_ml ? (reinterpret_cast<uintptr_t>(d_split_ml) + split_slots_cap * ATT_HEADS * 2u * sizeof(float)) : mix_lo;
+        const uintptr_t mix_hi = std::min(h_hi, std::max(gdp_hi, dsa_hi));
+        const uintptr_t x_lo = reinterpret_cast<uintptr_t>(x);
+        const uintptr_t y_lo = reinterpret_cast<uintptr_t>(y);
+        if (d_gdp_fused && mix_lo >= h_lo && mix_lo < mix_hi &&
+            ((x_lo >= mix_lo && x_lo < mix_hi) || (y_lo >= mix_lo && y_lo < mix_hi))) {
+            // Mixer GEMM (GDP or DSA): preserve all live aliased mixer intermediates (d_dsa_*, d_idx_*, d_gdp_*).
+            subtract(reinterpret_cast<const void*>(mix_lo), (size_t)(mix_hi - mix_lo));
+        }
+        subtract(y, (size_t)M * (size_t)y_ld * y_elem_bytes);
+        subtract(x, (size_t)M * (size_t)K * sizeof(bf16));
+
+        uintptr_t best_lo = 0;
+        size_t best_len = 0;
+        for (int i = 0; i < nseg; ++i) {
+            const uintptr_t s0 = align_up(segs[i].lo), s1 = align_dn(segs[i].hi);
+            if (s1 > s0 && (size_t)(s1 - s0) >= a16_bytes) {
+                const size_t c_len = (size_t)(s1 - s0) - a16_bytes;
+                if (c_len > best_len) { best_lo = s0; best_len = c_len; }
+            }
+        }
+        const int nsl = (int)std::min<size_t>((size_t)N, ((best_len / sizeof(__half)) / (size_t)Mt) & ~(size_t)7u);
+        if (nsl > 0) {
+            plan.a16 = reinterpret_cast<__half*>(best_lo);
+            plan.c16 = reinterpret_cast<__half*>(best_lo + a16_bytes);
+            plan.nsl = nsl;
+        }
+        return plan;
+    }
+    // RDNA2 rocBLAS/Tensile hits a performance cliff on FP16 GEMM when K > 4096 and M > 2048
+    // (e.g. dense_ffn W2: N=3072, M=4096, K=12288). Tiling M <= 2048 stays on the fast fdot2 path,
+    // halves a16 + c16 scratch, and preserves exact single-pass FP32 K-accumulation (beta = 0).
+    static int hip_f16_m_step(int M, int K) { return (K > 4096 && M > 2048) ? 2048 : M; }
+#endif
     // ld_y / y_off write the N outputs into columns [y_off, y_off + N) of a row-major [M, ld_y] matrix; a16_ready: a16 already holds x as FP16 (RDNA2 fast path only)
     void bf16_linear(const bf16* x, const bf16* w, bf16* y, int M, int N, int K, int ld_y = 0, int y_off = 0, bool a16_ready = false) {
         // E9: keep wide verify windows (T = 9..32) 0-ULP bit-identical to T = 1 row-invariant GEMV.
@@ -1613,28 +1690,26 @@ struct Engine {
         static const bool hip_f16_bf = !(std::getenv("NCX_F16_TRUNK") && std::atoi(std::getenv("NCX_F16_TRUNK")) == 0);
         if (hip_f16_bf && arch.cls == ncx::ArchClass::RDNA2 && M > 8 && M <= Tcap && xs.h && (K & 7) == 0 && (size_t)N * (size_t)K <= wscratch_elems) {
             if (!d_wscratch) d_wscratch = dalloc<bf16>(std::max<size_t>(wscratch_elems, (size_t)N * (size_t)K));
-            const size_t h_cap = (size_t)Tcap * TOPK * IDIM;
-            const size_t a16_off = ((((size_t)M * (size_t)K + 1u) / 2u) + 15u) & ~(size_t)15u;
-            if (a16_off < h_cap) {
-                __half* a16 = reinterpret_cast<__half*>(xs.h);
-                __half* c16 = reinterpret_cast<__half*>(xs.h + a16_off);
-                const size_t c16_cap = (h_cap - a16_off) * 2u;
+            const int out_ld = ld_y > 0 ? ld_y : N;
+            const int m_step = hip_f16_m_step(M, K);
+            const HipF16Plan pl = hip_f16_place(x, y, M, N, out_ld, K, sizeof(bf16), m_step);
+            if (pl.nsl > 0) {
                 __half* w16 = reinterpret_cast<__half*>(d_wscratch);
                 ncx::launch_bf16_to_h(w, w16, (size_t)N * (size_t)K, st);
-                if (!a16_ready) ncx::launch_bf16_to_h(x, a16, (size_t)M * (size_t)K, st);
                 cublasSetStream(cb, st);
                 const float one = 1.0f, zero = 0.0f;
-                const int nsl = (int)std::min<size_t>((size_t)N, (c16_cap / (size_t)M) & ~(size_t)7);
-                if (nsl > 0) {
-                    for (int n0 = 0; n0 < N; n0 += nsl) {
-                        const int nn = std::min(nsl, N - n0);
-                        const cublasStatus_t s = cublasGemmEx(cb, CUBLAS_OP_T, CUBLAS_OP_N, nn, M, K, &one, w16 + (size_t)n0 * K, CUDA_R_16F, K, a16, CUDA_R_16F, K, &zero,
-                                                              c16, CUDA_R_16F, nn, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                for (int m0 = 0; m0 < M; m0 += m_step) {
+                    const int mm = std::min(m_step, M - m0);
+                    if (!a16_ready || m_step < M) ncx::launch_bf16_to_h(x + (size_t)m0 * (size_t)K, pl.a16, (size_t)mm * (size_t)K, st);
+                    for (int n0 = 0; n0 < N; n0 += pl.nsl) {
+                        const int nn = std::min(pl.nsl, N - n0);
+                        const cublasStatus_t s = cublasGemmEx(cb, CUBLAS_OP_T, CUBLAS_OP_N, nn, mm, K, &one, w16 + (size_t)n0 * K, CUDA_R_16F, K, pl.a16, CUDA_R_16F, K, &zero,
+                                                              pl.c16, CUDA_R_16F, nn, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
                         if (s != CUBLAS_STATUS_SUCCESS) { std::fprintf(stderr, "[ncx] fp16 bf16_linear GEMM failed (%d)\n", (int)s); std::exit(2); }
-                        ncx::launch_slice_out_h_bf16(c16, M, nn, ld_y > 0 ? ld_y : N, y_off + n0, y, st);
+                        ncx::launch_slice_out_h_bf16(pl.c16, mm, nn, out_ld, y_off + n0, y + (size_t)m0 * (size_t)out_ld, st);
                     }
-                    return;
                 }
+                return;
             }
         }
 #else
@@ -1664,27 +1739,27 @@ struct Engine {
 #if defined(STRATA_USE_HIP)
         static const bool hip_f16_on = !(std::getenv("NCX_F16_TRUNK") && std::atoi(std::getenv("NCX_F16_TRUNK")) == 0);
         if (!hip_f16_on || arch.cls != ncx::ArchClass::RDNA2 || !w.is_iq() || !xs.h || !wscr || M <= 8 || M > Tcap || (w.K & 7)) return false;
-        const size_t h_cap = (size_t)Tcap * TOPK * IDIM;
-        const size_t a16_off = ((((size_t)M * (size_t)w.K + 1u) / 2u) + 15u) & ~(size_t)15u;
-        if (a16_off >= h_cap) return false;
-        __half* a16 = reinterpret_cast<__half*>(xs.h);
-        __half* c16 = reinterpret_cast<__half*>(xs.h + a16_off);
-        const size_t c16_cap = (h_cap - a16_off) * 2u;
+        const int out_ld = ld_y > 0 ? ld_y : w.N;
+        const void* y_ptr = yb ? static_cast<const void*>(yb) : static_cast<const void*>(yf);
+        const size_t y_eb = yb ? sizeof(bf16) : sizeof(float);
+        const int m_step = hip_f16_m_step(M, w.K);
+        const HipF16Plan pl = hip_f16_place(x, y_ptr, M, w.N, out_ld, w.K, y_eb, m_step);
+        if (pl.nsl <= 0) return false;
         __half* w16 = reinterpret_cast<__half*>(wscr);
         ncx::launch_decode_iq_h(w.code, w.raw, w.N, w.K, w16, st);
-        if (!a16_ready) ncx::launch_bf16_to_h(x, a16, (size_t)M * w.K, st);
         cublasSetStream(cb, st);
         const float one = 1.0f, zero = 0.0f;
-        const int nsl = (int)std::min<size_t>((size_t)w.N, (c16_cap / (size_t)M) & ~(size_t)7);
-        if (nsl <= 0) return false;
-        const int out_ld = ld_y > 0 ? ld_y : w.N;
-        for (int n0 = 0; n0 < w.N; n0 += nsl) {
-            const int nn = std::min(nsl, w.N - n0);
-            const cublasStatus_t s = cublasGemmEx(cb, CUBLAS_OP_T, CUBLAS_OP_N, nn, M, w.K, &one, w16 + (size_t)n0 * w.K, CUDA_R_16F, w.K, a16, CUDA_R_16F, w.K, &zero,
-                                                  c16, CUDA_R_16F, nn, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-            if (s != CUBLAS_STATUS_SUCCESS) { std::fprintf(stderr, "[ncx] fp16 trunk GEMM failed (%d)\n", (int)s); std::exit(2); }
-            if (yb) ncx::launch_slice_out_h_bf16(c16, M, nn, out_ld, y_off + n0, yb, st);
-            else ncx::launch_slice_out_h_f32(c16, M, nn, out_ld, y_off + n0, yf, st);
+        for (int m0 = 0; m0 < M; m0 += m_step) {
+            const int mm = std::min(m_step, M - m0);
+            if (!a16_ready || m_step < M) ncx::launch_bf16_to_h(x + (size_t)m0 * (size_t)w.K, pl.a16, (size_t)mm * (size_t)w.K, st);
+            for (int n0 = 0; n0 < w.N; n0 += pl.nsl) {
+                const int nn = std::min(pl.nsl, w.N - n0);
+                const cublasStatus_t s = cublasGemmEx(cb, CUBLAS_OP_T, CUBLAS_OP_N, nn, mm, w.K, &one, w16 + (size_t)n0 * w.K, CUDA_R_16F, w.K, pl.a16, CUDA_R_16F, w.K, &zero,
+                                                      pl.c16, CUDA_R_16F, nn, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                if (s != CUBLAS_STATUS_SUCCESS) { std::fprintf(stderr, "[ncx] fp16 trunk GEMM failed (%d)\n", (int)s); std::exit(2); }
+                if (yb) ncx::launch_slice_out_h_bf16(pl.c16, mm, nn, out_ld, y_off + n0, yb + (size_t)m0 * (size_t)out_ld, st);
+                else ncx::launch_slice_out_h_f32(pl.c16, mm, nn, out_ld, y_off + n0, yf + (size_t)m0 * (size_t)out_ld, st);
+            }
         }
         return true;
 #else
