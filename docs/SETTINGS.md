@@ -634,7 +634,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_MTP_DUAL_STREAM` | on / off | NVIDIA | - |
 | `STRATA_MTP_FAST_PROB_SAMPLE` | on / off | NVIDIA | - |
 | `STRATA_MTP_KEEP` | on / off | NVIDIA and AMD | [MULTI_GPU.md](MULTI_GPU.md) |
-| `STRATA_MTP_LOOKUP_SKIP` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+| `STRATA_MTP_LOOKUP_SKIP` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [HOW_IT_WORKS.md](HOW_IT_WORKS.md) |
 | `STRATA_MTP_LOOKUP_SKIP_FULL` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_MTP_Q8_SM60` | on / off | NVIDIA and AMD | [release-notes-0.2.7.md](release-notes-0.2.7.md) |
 | `STRATA_MTP_ROOM_MIN` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
