@@ -1577,6 +1577,256 @@ __global__ void __launch_bounds__(256, 2) k_dsa_indexer_scores_window(
     }
 }
 
+#if !defined(STRATA_USE_HIP)
+// ---- #12075 Exact Stride-16 Filtered Deep-Context 64x64 mma.sync Indexer + Ordered Top-K (CUDA sm_80+) ----
+// Stage 1: Score every 16th key (j = 0, 16, 32, ...) into coarse_scores[t, c] (16x less compute & score memory).
+__global__ void __launch_bounds__(128, 2) k_dsa_coarse_scores_cuda(
+    const __nv_bfloat16* __restrict__ q_idx,
+    const __nv_bfloat16* __restrict__ w_idx,
+    const __nv_bfloat16* __restrict__ idx_k_cache,
+    float* __restrict__ coarse_scores,
+    int pos_start, int T, int n_coarse, int max_kv, int idx_heads, float w_scale) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    constexpr int KSTR = 136;
+    const int c0 = static_cast<int>(blockIdx.x) * 64;
+    const int t0 = static_cast<int>(blockIdx.y) * 64;
+    const int tc = min(64, T - t0);
+    if (tc <= 0 || c0 >= n_coarse) return;
+    const int cc = min(64, n_coarse - c0);
+
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int r = lane >> 2;
+    const int c = lane & 3;
+
+    __shared__ __align__(16) __nv_bfloat16 sK[64][KSTR];
+    __shared__ __align__(16) __nv_bfloat16 sQ[64][KSTR];
+    __shared__ float sW[64][8];
+
+    if (tid < 64) {
+        for (int h = 0; h < idx_heads; ++h) {
+            sW[tid][h] = (tid < tc)
+                ? (__bfloat162float(__ldg(w_idx + (size_t)(t0 + tid) * idx_heads + h)) * w_scale)
+                : 0.0f;
+        }
+    }
+
+    #pragma unroll
+    for (int it = 0; it < 8; ++it) {
+        const int idx = tid + it * 128;
+        const int jr = idx >> 4;
+        const int kc = (idx & 15) << 3;
+        const int key_pos = (c0 + jr) * 16;
+        const bool ok = (jr < cc) && (key_pos < max_kv);
+        const uint32_t addr = (uint32_t)__cvta_generic_to_shared(&sK[jr][kc]);
+        const __nv_bfloat16* src = idx_k_cache + (size_t)min(key_pos, max(max_kv - 1, 0)) * 128 + kc;
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(addr), "l"(src), "r"(ok ? 16 : 0));
+    }
+    asm volatile("cp.async.commit_group;");
+
+    float tot[8][4] = {};
+    const int m0 = wid * 16;
+    for (int h = 0; h < idx_heads; ++h) {
+        #pragma unroll
+        for (int it = 0; it < 8; ++it) {
+            const int idx = tid + it * 128;
+            const int qr = idx >> 4;
+            const int kc = (idx & 15) << 3;
+            const uint32_t addr = (uint32_t)__cvta_generic_to_shared(&sQ[qr][kc]);
+            const __nv_bfloat16* src = q_idx + ((size_t)(t0 + min(qr, max(tc - 1, 0))) * idx_heads + h) * 128 + kc;
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(addr), "l"(src), "r"(qr < tc ? 16 : 0));
+        }
+        asm volatile("cp.async.commit_group;");
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
+        __syncthreads();
+
+        float dot[8][4] = {};
+        #pragma unroll
+        for (int k0 = 0; k0 < 128; k0 += 16) {
+            uint32_t a[4];
+            a[0] = *reinterpret_cast<const uint32_t*>(&sQ[m0 + r + 0][k0 + 2 * c]);
+            a[1] = *reinterpret_cast<const uint32_t*>(&sQ[m0 + r + 8][k0 + 2 * c]);
+            a[2] = *reinterpret_cast<const uint32_t*>(&sQ[m0 + r + 0][k0 + 2 * c + 8]);
+            a[3] = *reinterpret_cast<const uint32_t*>(&sQ[m0 + r + 8][k0 + 2 * c + 8]);
+            #pragma unroll
+            for (int n = 0; n < 8; ++n) {
+                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sK[n * 8 + r][k0 + 2 * c]);
+                const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sK[n * 8 + r][k0 + 2 * c + 8]);
+                mqa_mma_bf16(dot[n], a, b0, b1);
+            }
+        }
+        const float w0 = sW[m0 + r + 0][h];
+        const float w1 = sW[m0 + r + 8][h];
+        #pragma unroll
+        for (int n = 0; n < 8; ++n) {
+            tot[n][0] = fmaf(w0, fmaxf(0.0f, dot[n][0]), tot[n][0]);
+            tot[n][1] = fmaf(w0, fmaxf(0.0f, dot[n][1]), tot[n][1]);
+            tot[n][2] = fmaf(w1, fmaxf(0.0f, dot[n][2]), tot[n][2]);
+            tot[n][3] = fmaf(w1, fmaxf(0.0f, dot[n][3]), tot[n][3]);
+        }
+        if (h + 1 < idx_heads) __syncthreads();
+    }
+
+    const int qr0 = m0 + r;
+    const int qr1 = qr0 + 8;
+    const int lim0 = pos_start + t0 + qr0;
+    const int lim1 = pos_start + t0 + qr1;
+    #pragma unroll
+    for (int n = 0; n < 8; ++n) {
+        const int col0 = c0 + n * 8 + 2 * c;
+        const int col1 = col0 + 1;
+        if (qr0 < tc) {
+            float* srow = coarse_scores + (size_t)(t0 + qr0) * n_coarse;
+            if (col0 < n_coarse) srow[col0] = (col0 * 16 <= lim0) ? tot[n][0] : -3.402823466e+38f;
+            if (col1 < n_coarse) srow[col1] = (col1 * 16 <= lim0) ? tot[n][1] : -3.402823466e+38f;
+        }
+        if (qr1 < tc) {
+            float* srow = coarse_scores + (size_t)(t0 + qr1) * n_coarse;
+            if (col0 < n_coarse) srow[col0] = (col0 * 16 <= lim1) ? tot[n][2] : -3.402823466e+38f;
+            if (col1 < n_coarse) srow[col1] = (col1 * 16 <= lim1) ? tot[n][3] : -3.402823466e+38f;
+        }
+    }
+#else
+    (void)q_idx; (void)w_idx; (void)idx_k_cache; (void)coarse_scores;
+    (void)pos_start; (void)T; (void)n_coarse; (void)max_kv; (void)idx_heads; (void)w_scale;
+#endif
+}
+
+// Stage 2 (CUDA sm_80+): Exact 64x64 mma.sync scan (identical math to k_dsa_indexer_scores_fast) emitting ONLY
+// keys with ord_u32(score) >= tau_ord[t] into compact (cand_idx, cand_ord) lists. Keeps 64x64 TC scoring active through 1M+
+// while eliminating 98%+ of score-matrix DRAM traffic!
+__global__ void __launch_bounds__(128, 2) k_dsa_scores_filter_cuda(
+    const __nv_bfloat16* __restrict__ q_idx,
+    const __nv_bfloat16* __restrict__ w_idx,
+    const __nv_bfloat16* __restrict__ idx_k_cache,
+    const uint32_t* __restrict__ tau_ord,
+    uint32_t* __restrict__ cand_idx,
+    uint32_t* __restrict__ cand_ord,
+    uint32_t* __restrict__ cand_cnts,
+    int cand_cap, int pos_start, int T, int idx_heads, float w_scale) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    constexpr int KSTR = 136;
+    const int j0 = static_cast<int>(blockIdx.x) * 64;
+    const int t0 = static_cast<int>(blockIdx.y) * 64;
+    const int tc = min(64, T - t0);
+    if (tc <= 0 || j0 > pos_start + t0 + tc - 1) return;
+    const int jc = min(64, (pos_start + t0 + tc) - j0);
+
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int r = lane >> 2;
+    const int c = lane & 3;
+
+    __shared__ __align__(16) __nv_bfloat16 sK[64][KSTR];
+    __shared__ __align__(16) __nv_bfloat16 sQ[64][KSTR];
+    __shared__ float sW[64][8];
+    __shared__ uint32_t sTau[64];
+
+    if (tid < 64) {
+        sTau[tid] = (tid < tc) ? tau_ord[t0 + tid] : 0xFFFFFFFFu;
+        for (int h = 0; h < idx_heads; ++h) {
+            sW[tid][h] = (tid < tc)
+                ? (__bfloat162float(__ldg(w_idx + (size_t)(t0 + tid) * idx_heads + h)) * w_scale)
+                : 0.0f;
+        }
+    }
+
+    #pragma unroll
+    for (int it = 0; it < 8; ++it) {
+        const int idx = tid + it * 128;
+        const int jr = idx >> 4;
+        const int kc = (idx & 15) << 3;
+        const uint32_t addr = (uint32_t)__cvta_generic_to_shared(&sK[jr][kc]);
+        const __nv_bfloat16* src = idx_k_cache + (size_t)(j0 + min(jr, max(jc - 1, 0))) * 128 + kc;
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(addr), "l"(src), "r"(jr < jc ? 16 : 0));
+    }
+    asm volatile("cp.async.commit_group;");
+
+    float tot[8][4] = {};
+    const int m0 = wid * 16;
+    for (int h = 0; h < idx_heads; ++h) {
+        #pragma unroll
+        for (int it = 0; it < 8; ++it) {
+            const int idx = tid + it * 128;
+            const int qr = idx >> 4;
+            const int kc = (idx & 15) << 3;
+            const uint32_t addr = (uint32_t)__cvta_generic_to_shared(&sQ[qr][kc]);
+            const __nv_bfloat16* src = q_idx + ((size_t)(t0 + min(qr, max(tc - 1, 0))) * idx_heads + h) * 128 + kc;
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(addr), "l"(src), "r"(qr < tc ? 16 : 0));
+        }
+        asm volatile("cp.async.commit_group;");
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
+        __syncthreads();
+
+        float dot[8][4] = {};
+        #pragma unroll
+        for (int k0 = 0; k0 < 128; k0 += 16) {
+            uint32_t a[4];
+            a[0] = *reinterpret_cast<const uint32_t*>(&sQ[m0 + r + 0][k0 + 2 * c]);
+            a[1] = *reinterpret_cast<const uint32_t*>(&sQ[m0 + r + 8][k0 + 2 * c]);
+            a[2] = *reinterpret_cast<const uint32_t*>(&sQ[m0 + r + 0][k0 + 2 * c + 8]);
+            a[3] = *reinterpret_cast<const uint32_t*>(&sQ[m0 + r + 8][k0 + 2 * c + 8]);
+            #pragma unroll
+            for (int n = 0; n < 8; ++n) {
+                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sK[n * 8 + r][k0 + 2 * c]);
+                const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sK[n * 8 + r][k0 + 2 * c + 8]);
+                mqa_mma_bf16(dot[n], a, b0, b1);
+            }
+        }
+        const float w0 = sW[m0 + r + 0][h];
+        const float w1 = sW[m0 + r + 8][h];
+        #pragma unroll
+        for (int n = 0; n < 8; ++n) {
+            tot[n][0] = fmaf(w0, fmaxf(0.0f, dot[n][0]), tot[n][0]);
+            tot[n][1] = fmaf(w0, fmaxf(0.0f, dot[n][1]), tot[n][1]);
+            tot[n][2] = fmaf(w1, fmaxf(0.0f, dot[n][2]), tot[n][2]);
+            tot[n][3] = fmaf(w1, fmaxf(0.0f, dot[n][3]), tot[n][3]);
+        }
+        if (h + 1 < idx_heads) __syncthreads();
+    }
+
+    const int qr0 = m0 + r;
+    const int qr1 = qr0 + 8;
+    const int row0 = t0 + qr0;
+    const int row1 = t0 + qr1;
+    const int lim0 = pos_start + row0;
+    const int lim1 = pos_start + row1;
+    const uint32_t tau0 = (qr0 < tc) ? sTau[qr0] : 0xFFFFFFFFu;
+    const uint32_t tau1 = (qr1 < tc) ? sTau[qr1] : 0xFFFFFFFFu;
+    auto emit_cand = [&](int row_i, int col, int lim, uint32_t tau, float score) {
+        if (col > lim) return;
+        const uint32_t ov = ord_u32(score);
+        if (ov >= tau) {
+            const uint32_t p = atomicAdd(&cand_cnts[row_i], 1u);
+            if ((int)p < cand_cap) {
+                cand_idx[(size_t)row_i * cand_cap + p] = (uint32_t)col;
+                cand_ord[(size_t)row_i * cand_cap + p] = ov;
+            }
+        }
+    };
+    #pragma unroll
+    for (int n = 0; n < 8; ++n) {
+        const int col0 = j0 + n * 8 + 2 * c;
+        const int col1 = col0 + 1;
+        if (qr0 < tc) {
+            emit_cand(row0, col0, lim0, tau0, tot[n][0]);
+            emit_cand(row0, col1, lim0, tau0, tot[n][1]);
+        }
+        if (qr1 < tc) {
+            emit_cand(row1, col0, lim1, tau1, tot[n][2]);
+            emit_cand(row1, col1, lim1, tau1, tot[n][3]);
+        }
+    }
+#else
+    (void)q_idx; (void)w_idx; (void)idx_k_cache; (void)tau_ord;
+    (void)cand_idx; (void)cand_ord; (void)cand_cnts; (void)cand_cap;
+    (void)pos_start; (void)T; (void)idx_heads; (void)w_scale;
+#endif
+}
+#endif  // !STRATA_USE_HIP
+
 #if defined(STRATA_USE_HIP)
 // ---- #11642 Exact Stride-16 Filtered Deep-Context WMMA Indexer + Ordered Top-K (gfx11 & gfx12) ----
 // Stage 1: Score every 16th key (j = 0, 16, 32, ...) into coarse_scores[t, c] (16x less work).
@@ -1684,56 +1934,6 @@ __global__ void __launch_bounds__(128, 2) k_dsa_coarse_scores_hip_wmma(
     (void)q_idx; (void)w_idx; (void)idx_k_cache; (void)coarse_scores;
     (void)pos_start; (void)T; (void)n_coarse; (void)idx_heads; (void)w_scale;
 #endif
-}
-
-// Stage 1b: Exact 11+11+10-bit radix lower bound tau[t] = topk-th largest coarse score (guaranteed <= global topk threshold!).
-__global__ void __launch_bounds__(256) k_dsa_coarse_bound(
-    const float* __restrict__ coarse_scores, int n_coarse, int pos_start, int topk,
-    uint32_t* __restrict__ tau_ord_out, uint32_t* __restrict__ cand_cnts) {
-    const int t = static_cast<int>(blockIdx.x);
-    const int tid = threadIdx.x;
-    const int valid = min(n_coarse, (pos_start + t) / 16 + 1);
-    if (tid == 0) cand_cnts[t] = 0u;
-    if (valid <= topk) {
-        if (tid == 0) tau_ord_out[t] = 0u;
-        return;
-    }
-    const float* row = coarse_scores + (size_t)t * n_coarse;
-    __shared__ uint32_t s_hist[2048];
-    __shared__ uint32_t s_grp[256];
-    __shared__ uint32_t s_bin, s_rem, s_cnt;
-
-    for (int b = tid; b < 2048; b += 256) s_hist[b] = 0u;
-    __syncthreads();
-    for (int i = tid; i < valid; i += 256) atomicAdd(&s_hist[ord_u32(row[i]) >> 21], 1u);
-    __syncthreads();
-    find_bin_desc<2048>(s_hist, s_grp, tid, (uint32_t)topk, s_bin, s_rem, s_cnt);
-    uint32_t pref = s_bin << 21;
-    uint32_t rem = s_rem;
-    if (s_cnt > 1u) {
-        for (int b = tid; b < 2048; b += 256) s_hist[b] = 0u;
-        __syncthreads();
-        for (int i = tid; i < valid; i += 256) {
-            const uint32_t o = ord_u32(row[i]);
-            if ((o & 0xFFE00000u) == pref) atomicAdd(&s_hist[(o >> 10) & 2047u], 1u);
-        }
-        __syncthreads();
-        find_bin_desc<2048>(s_hist, s_grp, tid, rem, s_bin, s_rem, s_cnt);
-        pref |= (s_bin << 10);
-        rem = s_rem;
-        if (s_cnt > 1u) {
-            for (int b = tid; b < 1024; b += 256) s_hist[b] = 0u;
-            __syncthreads();
-            for (int i = tid; i < valid; i += 256) {
-                const uint32_t o = ord_u32(row[i]);
-                if ((o & 0xFFFFFC00u) == pref) atomicAdd(&s_hist[o & 1023u], 1u);
-            }
-            __syncthreads();
-            find_bin_desc<1024>(s_hist, s_grp, tid, rem, s_bin, s_rem, s_cnt);
-            pref |= s_bin;
-        }
-    }
-    if (tid == 0) tau_ord_out[t] = pref;
 }
 
 // Stage 2: Full WMMA score scan emitting ONLY keys with ord_u32(score) >= tau_ord[t] into compact candidate lists.
@@ -1864,8 +2064,61 @@ __global__ void __launch_bounds__(128, 2) k_dsa_scores_filter_hip_wmma(
     (void)pos_start; (void)T; (void)idx_heads; (void)w_scale;
 #endif
 }
+#endif  // STRATA_USE_HIP
 
-// Stage 3: Extract exact top-K from compact filtered candidates (if cnt > cand_cap, marks overflow so caller falls back).
+// Stage 1b (portable CUDA + HIP): Exact 11+11+10-bit radix lower bound tau[t] = topk-th largest coarse score.
+__global__ void __launch_bounds__(256) k_dsa_coarse_bound(
+    const float* __restrict__ coarse_scores, int n_coarse, int pos_start, int topk,
+    uint32_t* __restrict__ tau_ord_out, uint32_t* __restrict__ cand_cnts) {
+    const int t = static_cast<int>(blockIdx.x);
+    const int tid = threadIdx.x;
+    const int valid = min(n_coarse, (pos_start + t) / 16 + 1);
+    if (tid == 0) cand_cnts[t] = 0u;
+    if (valid <= topk) {
+        if (tid == 0) tau_ord_out[t] = 0u;
+        return;
+    }
+    const float* row = coarse_scores + (size_t)t * n_coarse;
+    __shared__ uint32_t s_hist[2048];
+    __shared__ uint32_t s_grp[256];
+    __shared__ uint32_t s_bin, s_rem, s_cnt;
+
+    for (int b = tid; b < 2048; b += 256) s_hist[b] = 0u;
+    __syncthreads();
+    for (int i = tid; i < valid; i += 256) atomicAdd(&s_hist[ord_u32(row[i]) >> 21], 1u);
+    __syncthreads();
+    find_bin_desc<2048>(s_hist, s_grp, tid, (uint32_t)topk, s_bin, s_rem, s_cnt);
+    uint32_t pref = s_bin << 21;
+    uint32_t rem = s_rem;
+    if (s_cnt > 1u) {
+        for (int b = tid; b < 2048; b += 256) s_hist[b] = 0u;
+        __syncthreads();
+        for (int i = tid; i < valid; i += 256) {
+            const uint32_t o = ord_u32(row[i]);
+            if ((o & 0xFFE00000u) == pref) atomicAdd(&s_hist[(o >> 10) & 2047u], 1u);
+        }
+        __syncthreads();
+        find_bin_desc<2048>(s_hist, s_grp, tid, rem, s_bin, s_rem, s_cnt);
+        pref |= (s_bin << 10);
+        rem = s_rem;
+        if (s_cnt > 1u) {
+            for (int b = tid; b < 1024; b += 256) s_hist[b] = 0u;
+            __syncthreads();
+            for (int i = tid; i < valid; i += 256) {
+                const uint32_t o = ord_u32(row[i]);
+                if ((o & 0xFFFFFC00u) == pref) atomicAdd(&s_hist[o & 1023u], 1u);
+            }
+            __syncthreads();
+            find_bin_desc<1024>(s_hist, s_grp, tid, rem, s_bin, s_rem, s_cnt);
+            pref |= s_bin;
+        }
+    }
+    if (tid == 0) tau_ord_out[t] = pref;
+}
+
+// Stage 3 (portable CUDA + HIP): Extract exact top-K from compact filtered candidates.
+// If cnt > cand_cap (or on CUDA if exact boundary tie exceeds topk, so tie-breaking stays 100% bit-exact),
+// sets overflow_flag so caller cleanly falls back to dense radix top-k.
 __global__ void __launch_bounds__(256) k_dsa_topk_from_cands(
     const uint32_t* __restrict__ cand_idx,
     const uint32_t* __restrict__ cand_ord,
@@ -1929,7 +2182,7 @@ __global__ void __launch_bounds__(256) k_dsa_topk_from_cands(
         }
     }
     __syncthreads();
-    // Emit exact threshold ties (in ascending key order? sort below guarantees deterministic order!)
+    // Emit exact threshold ties (on CUDA, if total > topk trigger dense fallback for exact lowest-index tie-breaking)
     for (uint32_t i = (uint32_t)tid; i < n; i += 256u) {
         if (co[i] == thresh) {
             const uint32_t p = atomicAdd(&s_wcnt, 1u);
@@ -1937,6 +2190,12 @@ __global__ void __launch_bounds__(256) k_dsa_topk_from_cands(
         }
     }
     __syncthreads();
+#if !defined(STRATA_USE_HIP)
+    if ((int)s_wcnt != topk) {
+        if (tid == 0) atomicOr(overflow_flag, 1u);
+        return;
+    }
+#endif
     // Bitonic sort out[0..topk-1] in ascending key order (topk == 2048 -> 8 elems/thread in SMEM)
     if (topk == 2048) {
         // Reuse s_hist[0..2047] as int32_t sort buffer in SMEM (8 KiB)
@@ -1961,22 +2220,25 @@ __global__ void __launch_bounds__(256) k_dsa_topk_from_cands(
     }
 }
 
-struct HipFilterBuf {
+struct DsaFilterBuf {
     uint32_t* tau = nullptr;
     uint32_t* cnts = nullptr;
     uint32_t* ovf = nullptr;
+    uint32_t* h_ovf = nullptr;
     int cap_t = 0;
     bool ensure(int T) {
-        if (T <= cap_t && tau && cnts && ovf) return true;
+        if (T <= cap_t && tau && cnts && ovf && h_ovf) return true;
         if (tau) cudaFree(tau);
         if (cnts) cudaFree(cnts);
         if (ovf) cudaFree(ovf);
-        tau = cnts = ovf = nullptr;
+        if (h_ovf) cudaFreeHost(h_ovf);
+        tau = cnts = ovf = h_ovf = nullptr;
         cap_t = 0;
-        const int want = std::max(T, 256);
+        const int want = std::max(T, 512);
         if (cudaMalloc(&tau, (size_t)want * sizeof(uint32_t)) != cudaSuccess ||
             cudaMalloc(&cnts, (size_t)want * sizeof(uint32_t)) != cudaSuccess ||
-            cudaMalloc(&ovf, sizeof(uint32_t)) != cudaSuccess) {
+            cudaMalloc(&ovf, sizeof(uint32_t)) != cudaSuccess ||
+            cudaMallocHost(&h_ovf, sizeof(uint32_t)) != cudaSuccess) {
             (void)cudaGetLastError();
             return false;
         }
@@ -1984,50 +2246,54 @@ struct HipFilterBuf {
         return true;
     }
 };
-static HipFilterBuf g_hip_flt;
-#endif  // STRATA_USE_HIP
+static DsaFilterBuf g_dsa_flt;
 
 static bool launch_dsa_indexer_topk_filtered_impl(
     const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx, const __nv_bfloat16* idx_k_cache,
     float* score_scratch, size_t score_scratch_elems, int32_t* topk_out,
-    int pos_start, int T, int idx_heads, int idx_dim, int topk, cudaStream_t st) {
-#if defined(STRATA_USE_HIP)
+    int pos_start, int T, int idx_heads, int idx_dim, int topk, int sm_ver, cudaStream_t st) {
     static const int flt_env = std::getenv("NCX_DSA_FILTER") ? std::atoi(std::getenv("NCX_DSA_FILTER")) : 1;
     const int max_kv = pos_start + T;
-    if (!flt_env || dsa_hip_arch_gen() < 11 || T < 16 || idx_dim != 128 || idx_heads <= 0 || idx_heads > 8 ||
-        topk != 2048 || max_kv < 65536) {
+    const int n_coarse = (max_kv + 15) / 16;
+    if (!flt_env || idx_dim != 128 || idx_heads <= 0 || idx_heads > 8 || topk != 2048 || max_kv < 65536 || n_coarse <= topk) {
         return false;
     }
-    const int n_coarse = (max_kv + 15) / 16;
-    if (n_coarse <= topk) return false;
+#if defined(STRATA_USE_HIP)
+    (void)sm_ver;
+    if (dsa_hip_arch_gen() < 11 || T < 16) return false;
+#else
+    if (sm_ver < 80 || T < 32) return false;
+#endif
     // Reuse score_scratch: cand_cap pairs of (uint32_t idx, uint32_t ord) per query row = 2 * cand_cap uint32_t/row
     const int cand_cap = (int)std::min<size_t>(32768u, score_scratch_elems / (size_t)(2 * T));
     if (cand_cap < 8192 || (size_t)T * (size_t)n_coarse > score_scratch_elems) return false;
-    if (!g_hip_flt.ensure(T)) return false;
+    if (!g_dsa_flt.ensure(T)) return false;
 
     const float w_scale = 1.0f / sqrtf((float)(idx_dim * idx_heads));
-    // Stage 1: coarse 1/16th score scan + exact lower bound tau_ord[0..T-1]
+#if defined(STRATA_USE_HIP)
     k_dsa_coarse_scores_hip_wmma<<<dim3((T + 31) / 32, (n_coarse + 63) / 64), 128, 0, st>>>(
         q_idx, w_idx, idx_k_cache, score_scratch, pos_start, T, n_coarse, idx_heads, w_scale);
-    k_dsa_coarse_bound<<<T, 256, 0, st>>>(score_scratch, n_coarse, pos_start, topk, g_hip_flt.tau, g_hip_flt.cnts);
-    // Stage 2: filtered full WMMA scan emitting only score >= tau into score_scratch
+#else
+    k_dsa_coarse_scores_cuda<<<dim3((n_coarse + 63) / 64, (T + 63) / 64), 128, 0, st>>>(
+        q_idx, w_idx, idx_k_cache, score_scratch, pos_start, T, n_coarse, max_kv, idx_heads, w_scale);
+#endif
+    k_dsa_coarse_bound<<<T, 256, 0, st>>>(score_scratch, n_coarse, pos_start, topk, g_dsa_flt.tau, g_dsa_flt.cnts);
     uint32_t* cand_idx = reinterpret_cast<uint32_t*>(score_scratch);
     uint32_t* cand_ord = cand_idx + (size_t)T * (size_t)cand_cap;
+#if defined(STRATA_USE_HIP)
     k_dsa_scores_filter_hip_wmma<<<dim3((T + 31) / 32, (max_kv + 63) / 64), 128, 0, st>>>(
-        q_idx, w_idx, idx_k_cache, g_hip_flt.tau, cand_idx, cand_ord, g_hip_flt.cnts,
+        q_idx, w_idx, idx_k_cache, g_dsa_flt.tau, cand_idx, cand_ord, g_dsa_flt.cnts,
         cand_cap, pos_start, T, idx_heads, w_scale);
-    // Stage 3: extract exact top-2048 from compact candidate lists
-    cudaMemsetAsync(g_hip_flt.ovf, 0, sizeof(uint32_t), st);
-    k_dsa_topk_from_cands<<<T, 256, 0, st>>>(cand_idx, cand_ord, g_hip_flt.cnts, cand_cap, topk, topk_out, g_hip_flt.ovf);
-    uint32_t ovf = 0;
-    cudaMemcpyAsync(&ovf, g_hip_flt.ovf, sizeof(uint32_t), cudaMemcpyDeviceToHost, st);
-    cudaStreamSynchronize(st);
-    return ovf == 0u;
 #else
-    (void)q_idx; (void)w_idx; (void)idx_k_cache; (void)score_scratch; (void)score_scratch_elems;
-    (void)topk_out; (void)pos_start; (void)T; (void)idx_heads; (void)idx_dim; (void)topk; (void)st;
-    return false;
+    k_dsa_scores_filter_cuda<<<dim3((max_kv + 63) / 64, (T + 63) / 64), 128, 0, st>>>(
+        q_idx, w_idx, idx_k_cache, g_dsa_flt.tau, cand_idx, cand_ord, g_dsa_flt.cnts,
+        cand_cap, pos_start, T, idx_heads, w_scale);
 #endif
+    cudaMemsetAsync(g_dsa_flt.ovf, 0, sizeof(uint32_t), st);
+    k_dsa_topk_from_cands<<<T, 256, 0, st>>>(cand_idx, cand_ord, g_dsa_flt.cnts, cand_cap, topk, topk_out, g_dsa_flt.ovf);
+    cudaMemcpyAsync(g_dsa_flt.h_ovf, g_dsa_flt.ovf, sizeof(uint32_t), cudaMemcpyDeviceToHost, st);
+    cudaStreamSynchronize(st);
+    return (*g_dsa_flt.h_ovf) == 0u;
 }
 
 #if defined(STRATA_USE_HIP)

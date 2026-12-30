@@ -1093,6 +1093,7 @@ struct Engine {
     size_t idx_scores_elems = 0;
     float* pp_saved_idx_scores = nullptr;
     size_t pp_saved_idx_scores_elems = 0;
+    uint64_t dsa_flt_hits = 0;
     size_t split_slots_cap = 0, pp_saved_split_slots_cap = 0;
     uint32_t* d_idx_topk_scratch = nullptr;
     int32_t* d_idx_topk = nullptr;
@@ -5237,6 +5238,24 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
                 break;
             }
         }
+        // Past 512K->1M on tighter arenas where dense 32*max_end exceeds budget, still borrow compact
+        // scratch for the stride-16 filtered 64x64 mma.sync indexer (16x smaller: max(max_end/16, 32K) floats/row).
+        if (pp_idx_tile == 0 && max_end >= 65536u) {
+            const size_t per_row_flt = std::max<size_t>((max_end + 15u) / 16u, 32768u);
+            const size_t cur_flt_fit = idx_scores_elems / per_row_flt;
+            const int flt_cap = std::min(T, std::max(pp_idx_req, 512));
+            for (int cand_tile : { flt_cap, 256, 128, 64 }) {
+                if (cand_tile < 64 || cand_tile > flt_cap || (size_t)cand_tile <= cur_flt_fit) continue;
+                const size_t elems = (size_t)cand_tile * per_row_flt;
+                const size_t bytes = elems * sizeof(float) + 256;
+                if ((double)(base_need + bytes) <= frac * (double)hot_span) {
+                    pp_idx_tile = cand_tile;
+                    pp_idx_elems = elems;
+                    idx_need = bytes;
+                    break;
+                }
+            }
+        }
     }
     const size_t need = base_need + idx_need;
 
@@ -5550,6 +5569,9 @@ void Engine::pp_end() {
                  r_gs.size(), reused_untouched, 1e3 * (now_s() - t0), pp_t_end - pp_t_begin);
     std::fprintf(stderr, "[pp-pool] PCIe during the prefill: %.2f GiB of expert slabs uploaded in %.2fs = %.2f GiB/s (%.2f GB/s) average, %ld expert copies\n",
                  pf_gib, pf_s, pf_s > 0 ? pf_gib / pf_s : 0.0, pf_s > 0 ? pf_gib * 1.073741824 / pf_s : 0.0, (long)tier.misses - pp_miss0);
+    if (dsa_flt_hits > 0) {
+        std::fprintf(stderr, "[pp-pool] filtered 64x64 DSA indexer+topk hits=%llu\n", (unsigned long long)dsa_flt_hits);
+    }
     pp_ev.clear();
     vlru.rebuild(tier.nhot_active, tier.slot_cap, tier.slot_g, tier.last);
     if (sm120_overlap_on) sm120_overlap_dirty = true;
@@ -7201,44 +7223,69 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
             static const bool idx_fast = !std::getenv("NCX_IDX_FAST") || std::atoi(std::getenv("NCX_IDX_FAST")) != 0;
             const int smv = nc_device_sm_version(0);
             const bool eff_ikc_is_host = kv_stream_on && (eff_ikc == d.ikc);
-            for (int t0 = 0; t0 < T; t0 += dyn_tile) {
-                const int tc = std::min(dyn_tile, T - t0);
-                if (record_hist && T > 8 && sm120_idx_on && d.ikc_f16 != nullptr && (tc == 1 || tc == 4 || tc == 8) &&
-                    ncx::sm120::index_topk_fp16(d_idx_q + (size_t)t0 * IDX_HEADS * IDX_HD,
-                                                d_idx_w + (size_t)t0 * IDX_HEADS,
-                                                d.ikc_f16, p0 + t0, tc, DSA_TOPK, max_ctx,
-                                                d_idx_topk + (size_t)t0 * DSA_TOPK, st)) {
-                    continue;
-                }
-                if (det_topk && idx_fast && !record_hist && tc >= 16 && p0 + t0 + tc >= 65536 &&
-                    ncx::launch_dsa_indexer_topk_filtered(d_idx_q + (size_t)t0 * IDX_HEADS * IDX_HD, d_idx_w + (size_t)t0 * IDX_HEADS,
-                                                          eff_ikc, d_idx_scores, idx_scores_elems,
-                                                          d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, IDX_HEADS, IDX_HD, DSA_TOPK, st)) {
-                    continue;
-                }
-                // Never issue cp.async.cg.shared.global (k_dsa_indexer_scores_fast, tc >= 32) against host-mapped sysmem;
-                // T <= 8 uses k_dsa_indexer_scores_window with plain coalesced loads (safe on host memory).
-                const bool did_fast_idx = det_topk && idx_fast && !(eff_ikc_is_host && tc > 8) &&
-                    ncx::launch_dsa_indexer_scores_fast(d_idx_q + (size_t)t0 * IDX_HEADS * IDX_HD, d_idx_w + (size_t)t0 * IDX_HEADS,
-                                                        eff_ikc, d_idx_scores, p0 + t0, tc, IDX_HEADS, IDX_HD, smv, st);
-                if (!did_fast_idx) {
-                    nc_dsa_indexer_topk(d_idx_q + (size_t)t0 * IDX_HEADS * IDX_HD, d_idx_w + (size_t)t0 * IDX_HEADS, eff_ikc, d_idx_scores,
-                                        d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, IDX_HEADS, IDX_HD, DSA_TOPK, st, d_idx_topk_scratch,
-                                        !eff_ikc_is_host && smv >= 80, det_topk);
-                }
-                if (det_topk) {
-                    if (topk_fast && (T <= 8 || record_hist) && ncx::launch_topk_par(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK,
-                                                                    d_idx_topk_scratch, idx_topk_scratch_words, st)) {}
-                    else if (topk_fast) {
-                        static const bool topk_mb = std::getenv("NCX_TOPK_MB") && std::atoi(std::getenv("NCX_TOPK_MB")) != 0;
-                        const bool mb_ok = topk_mb && tc <= 4 && (p0 + t0) >= DSA_TOPK &&
-                            ncx::launch_topk_det_fast_mb(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK, st);
-                        if (!mb_ok) ncx::launch_topk_det_fast(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK, st);
-                    } else {
-                        ncx::launch_topk_det(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK, st);
+            auto run_dense_idx_range = [&](int r0, int rn) {
+                for (int dt = 0; dt < rn; dt += dyn_tile) {
+                    const int t0 = r0 + dt;
+                    const int tc = std::min(dyn_tile, rn - dt);
+                    if (record_hist && T > 8 && sm120_idx_on && d.ikc_f16 != nullptr && (tc == 1 || tc == 4 || tc == 8) &&
+                        ncx::sm120::index_topk_fp16(d_idx_q + (size_t)t0 * IDX_HEADS * IDX_HD,
+                                                    d_idx_w + (size_t)t0 * IDX_HEADS,
+                                                    d.ikc_f16, p0 + t0, tc, DSA_TOPK, max_ctx,
+                                                    d_idx_topk + (size_t)t0 * DSA_TOPK, st)) {
+                        continue;
                     }
-                    pmark("dsa_topk");
+                    // Never issue cp.async.cg.shared.global (k_dsa_indexer_scores_fast, tc >= 32) against host-mapped sysmem;
+                    // T <= 8 uses k_dsa_indexer_scores_window with plain coalesced loads (safe on host memory).
+                    const bool did_fast_idx = det_topk && idx_fast && !(eff_ikc_is_host && tc > 8) &&
+                        ncx::launch_dsa_indexer_scores_fast(d_idx_q + (size_t)t0 * IDX_HEADS * IDX_HD, d_idx_w + (size_t)t0 * IDX_HEADS,
+                                                            eff_ikc, d_idx_scores, p0 + t0, tc, IDX_HEADS, IDX_HD, smv, st);
+                    if (!did_fast_idx) {
+                        nc_dsa_indexer_topk(d_idx_q + (size_t)t0 * IDX_HEADS * IDX_HD, d_idx_w + (size_t)t0 * IDX_HEADS, eff_ikc, d_idx_scores,
+                                            d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, IDX_HEADS, IDX_HD, DSA_TOPK, st, d_idx_topk_scratch,
+                                            !eff_ikc_is_host && smv >= 80, det_topk);
+                    }
+                    if (det_topk) {
+                        if (topk_fast && (T <= 8 || record_hist) && ncx::launch_topk_par(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK,
+                                                                        d_idx_topk_scratch, idx_topk_scratch_words, st)) {}
+                        else if (topk_fast) {
+                            static const bool topk_mb = std::getenv("NCX_TOPK_MB") && std::atoi(std::getenv("NCX_TOPK_MB")) != 0;
+                            const bool mb_ok = topk_mb && tc <= 4 && (p0 + t0) >= DSA_TOPK &&
+                                ncx::launch_topk_det_fast_mb(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK, st);
+                            if (!mb_ok) ncx::launch_topk_det_fast(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK, st);
+                        } else {
+                            ncx::launch_topk_det(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK, st);
+                        }
+                        pmark("dsa_topk");
+                    }
                 }
+            };
+            // Stride-16 exact filtered indexer + top-k (#12075): sizes tile by compact coarse/candidate footprint
+            // (16x smaller than dense d_idx_scores) so 64x64 mma.sync stays active past 512K -> 1M even without large score buffers!
+            int flt_tile = 0;
+            if (det_topk && idx_fast && !record_hist && !eff_ikc_is_host && p0 + T >= 65536 && idx_scores_elems > 0) {
+                const size_t n_coarse = ((size_t)(p0 + T) + 15u) / 16u;
+                const size_t per_row_flt = std::max<size_t>(n_coarse, 32768u);
+                const size_t flt_fit = idx_scores_elems / per_row_flt;
+                if (flt_fit >= 32u) {
+                    const int capped = (int)std::min<size_t>((size_t)T, std::min<size_t>(512u, flt_fit));
+                    flt_tile = (capped >= 64) ? (capped & ~63) : (capped & ~31);
+                }
+            }
+            if (flt_tile >= 32) {
+                for (int t0 = 0; t0 < T; t0 += flt_tile) {
+                    const int tc = std::min(flt_tile, T - t0);
+                    if (tc >= 32 && p0 + t0 + tc >= 65536 &&
+                        ncx::launch_dsa_indexer_topk_filtered(d_idx_q + (size_t)t0 * IDX_HEADS * IDX_HD, d_idx_w + (size_t)t0 * IDX_HEADS,
+                                                              eff_ikc, d_idx_scores, idx_scores_elems,
+                                                              d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, IDX_HEADS, IDX_HD, DSA_TOPK, smv, st)) {
+                        ++dsa_flt_hits;
+                        pmark("dsa_topk");
+                        continue;
+                    }
+                    run_dense_idx_range(t0, tc);
+                }
+            } else {
+                run_dense_idx_range(0, T);
             }
             if (!det_topk) ncx::launch_sort_topk_rows(d_idx_topk, T, DSA_TOPK, st);
         }

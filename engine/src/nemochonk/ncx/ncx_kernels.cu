@@ -2366,9 +2366,9 @@ bool launch_dsa_indexer_scores_fast(const __nv_bfloat16* q_idx, const __nv_bfloa
 bool launch_dsa_indexer_topk_filtered(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
                                       const __nv_bfloat16* idx_k_cache, float* score_scratch, size_t score_scratch_elems,
                                       int32_t* topk_out, int pos_start, int T, int idx_heads, int idx_dim, int topk,
-                                      cudaStream_t st) {
+                                      int sm_ver, cudaStream_t st) {
     return dsapp::launch_dsa_indexer_topk_filtered_impl(q_idx, w_idx, idx_k_cache, score_scratch, score_scratch_elems,
-                                                        topk_out, pos_start, T, idx_heads, idx_dim, topk, st);
+                                                        topk_out, pos_start, T, idx_heads, idx_dim, topk, sm_ver, st);
 }
 
 bool launch_topk_par(const float* scores, int stride, int32_t* topk_out, int pos_start, int T, int topk,
