@@ -765,6 +765,10 @@ kernel void moe_gu16(device const uchar* W [[buffer(0)]], device const half* x [
                      device float* h [[buffer(2)]], device const int* plan [[buffer(3)]],
                      constant MoeArgs& a [[buffer(4)]], device const float* xs16 [[buffer(5)]],
                      device half* h16 [[buffer(6)]],
+#if defined(STRATA_Q4_LITE)
+                     device const uint* smap [[buffer(7)]], device const uchar* W1 [[buffer(8)]],
+                     device const uchar* W2 [[buffer(9)]], device const uchar* W3 [[buffer(10)]],
+#endif
                      uint3 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
                      ushort lane [[thread_index_in_simdgroup]], ushort tid [[thread_index_in_threadgroup]]) {
     constexpr int RG = 32 / LPR;
@@ -780,7 +784,11 @@ kernel void moe_gu16(device const uchar* W [[buffer(0)]], device const half* x [
     const ulong ex = (ulong)plan[P_GEXP + g];
     const int c = plan[P_GSTART + g], ne = plan[P_GSTART + g + 1] - c;
     device const int* etok = plan + P_ETOK + c;
+#if defined(STRATA_Q4_LITE)
+    device const uchar* E = kArena ? arena_slot(smap[ex], W, W1, W2, W3) : W + ex * a.gu_stride;
+#else
     device const uchar* E = W + ex * a.gu_stride;
+#endif
     device const uchar* g0 = E + a.gate_off + (ulong)row0 * a.gu_row;
     device const uchar* u0 = E + a.up_off + (ulong)row0 * a.gu_row;
     for (int k = 0; k < ne; k += 4) {
@@ -822,6 +830,10 @@ template <int F, int LPR, int NR, int SG>
 kernel void moe_down16(device const uchar* W [[buffer(0)]], device const half* h16 [[buffer(1)]],
                        device float* ye [[buffer(2)]], device const int* plan [[buffer(3)]],
                        constant MoeArgs& a [[buffer(4)]],
+#if defined(STRATA_Q4_LITE)
+                       device const uint* smap [[buffer(5)]], device const uchar* W1 [[buffer(6)]],
+                       device const uchar* W2 [[buffer(7)]], device const uchar* W3 [[buffer(8)]],
+#endif
                        uint3 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
                        ushort lane [[thread_index_in_simdgroup]], ushort tid [[thread_index_in_threadgroup]]) {
     constexpr int RG = 32 / LPR;
@@ -836,7 +848,11 @@ kernel void moe_down16(device const uchar* W [[buffer(0)]], device const half* h
     const int row0 = ((int(tg.x) * SG + sg) * RG + lane / LPR) * NR;
     const ulong ex = (ulong)plan[P_GEXP + g];
     const int c = plan[P_GSTART + g], ne = plan[P_GSTART + g + 1] - c;
+#if defined(STRATA_Q4_LITE)
+    device const uchar* d0 = (kArena ? arena_slot(smap[ex], W, W1, W2, W3) : W + ex * a.d_stride) + a.down_off + (ulong)row0 * a.d_row;
+#else
     device const uchar* d0 = W + a.down_off + ex * a.d_stride + (ulong)row0 * a.d_row;
+#endif
     for (int k = 0; k < ne; k += 4) {
         const int m = min(4, ne - k);
         if (m == 4) dn_body16<F, LPR, NR, 4>(d0, h16, ye, plan, c + k, row0, li, a, tab);
@@ -1059,6 +1075,14 @@ DN16(T_Q2_0R, 4, 4, 4) DN16(T_Q2_0R, 8, 1, 8) DN16(T_Q2_0R, 8, 2, 8) DN16(T_Q2_0
 DN16(T_Q2_0R, 32, 1, 4) DN16(T_Q2_0R, 2, 2, 4)
 GU16Q6_(32, 1, 4) GU16Q6_(16, 1, 4) GU16Q6_(8, 1, 4) GU16Q6_(8, 1, 2) GU16Q6_(8, 2, 4) GU16Q6_(16, 2, 4) GU16Q6_(4, 1, 4) GU16Q6_(4, 2, 4)
 DN16Q6_(8, 1, 4) DN16Q6_(8, 2, 4) DN16Q6_(4, 1, 4) DN16Q6_(4, 2, 4) DN16Q6_(4, 1, 2) DN16Q6_(2, 1, 4) DN16Q6_(2, 2, 4) DN16Q6_(16, 1, 4)
+#if defined(STRATA_Q4_LITE)
+GU16(T_IQ2_XXS, 32, 1, 4) GU16(T_IQ2_XXS, 32, 2, 4) GU16(T_IQ2_XXS, 16, 1, 4) GU16(T_IQ2_XXS, 16, 2, 4)
+GU16(T_IQ2_XS,  32, 1, 4) GU16(T_IQ2_XS,  32, 2, 4) GU16(T_IQ2_XS,  16, 1, 4) GU16(T_IQ2_XS,  16, 2, 4)
+GU16(T_IQ2_S,   32, 1, 4) GU16(T_IQ2_S,   32, 2, 4) GU16(T_IQ2_S,   16, 1, 4) GU16(T_IQ2_S,   16, 2, 4)
+GU16(T_IQ3_XXS, 32, 1, 4) GU16(T_IQ3_XXS, 32, 2, 4) GU16(T_IQ3_XXS, 16, 1, 4) GU16(T_IQ3_XXS, 16, 2, 4)
+GU16(T_IQ3_S,   32, 1, 4) GU16(T_IQ3_S,   32, 2, 4) GU16(T_IQ3_S,   16, 1, 4) GU16(T_IQ3_S,   16, 2, 4)
+DN16(T_IQ4_NL,  4, 2, 4) DN16(T_IQ4_NL,  4, 1, 4) DN16(T_IQ4_NL,  8, 1, 4) DN16(T_IQ4_NL,  8, 2, 4)
+#endif
 #endif   // STRATA_METAL_F16
 // Gyro-Coder-L: the pair-trellis experts (TQP5 / TQP6 / TQP7), any of the three in a gate/up or down position
 GU_SET(T_TQP5) GU_SET(T_TQP6) GU_SET(T_TQP7)

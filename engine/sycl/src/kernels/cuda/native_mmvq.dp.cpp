@@ -4204,7 +4204,14 @@ void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols, voi
     // Columns are contiguous and n_in is a multiple of 32, so ncols columns quantize as one vector of
     // ncols * n_in elements: every 32-element block stays inside one column.
     const int n_total = n_in * ncols;
+#ifdef STRATA_Q4_LITE
+    // A resident Qwen4 head uses the subgroup quantizer for one
+    // 2,048-wide row. Use it for the same rows in a verify window and
+    // to match the fused QSA gate. GDN selects its quantizer separately.
+    if (!qwen4_bmg::resident() && n_total >= 4096 && strata::kqp_b70::enabled(strata::q_of(stream)->get_device()) &&
+#else
     if (n_total >= 4096 && strata::kqp_b70::enabled(strata::q_of(stream)->get_device()) &&
+#endif
         b70_esimd_quantize_q8_1(x, x_q8_1, n_total, stream)) {
         launch_check();
         return;

@@ -163,14 +163,12 @@ def route_ram_gib() -> float | None:
 #: still runs the tier on the main `strata`, with pictures OFF (vision_ready says no for it: no `--vision`, no reader, the existing "pictures are off" lines) until the engine is updated to a package that holds the reader.
 MAIN_ROUTE_PICTURES = {"cuda": True, "hip": True, "sycl": True}
 MAIN_ROUTE_PICTURES_NEEDS_FLAG = ("sycl",)
-#: the picture reader of the main route on these backends always runs on the CPU (Intel Arc stays on the CPU reader by default).
-#: NVIDIA (cuda) and AMD (hip) follow the standard 23 GB / UMA rule (vision_reader.default_mode): GPU on >= 23 GB discrete cards
-#: (e.g. RTX 3090/4090/5090/PRO 6000, R9700 32 GB) and UMA (Mac, Strix Halo, GB10), and CPU (0 VRAM) on < 23 GB discrete cards
-#: (e.g. RTX 5070 12 GB, RTX 5060 Ti 16 GB, RTX 3060 12 GB, RTX 4060 8 GB, RX 7900 XT, RX 6700 XT), with explicit
-#: `--vision gpu|cpu` / `--vision-mode gpu|cpu` always honored (#10504).
-MAIN_ROUTE_CPU_READER = ("sycl",)
-#: the AMD GPU reader of an engine package and the CPU reader beside it (the same program without a GPU runtime); Intel's are left as they were
-GPU_TO_CPU_READER = {"strata-vision-hip": "strata-vision"}
+#: Universal ALL-GPU Dynamic Elastic Vision (v0.2.47): all backends (CUDA, HIP, SYCL, Metal) default to GPU Vision
+#: on demand (0 MiB idle VRAM, immediate post-encode release), falling back to CPU automatically if the package only
+#: carries CPU `strata-vision` or if GPU OOMs. Explicit `--vision cpu` / `--vision-mode cpu` is always honored.
+MAIN_ROUTE_CPU_READER = ()
+#: the AMD/Intel GPU reader of an engine package and the CPU reader beside it (the same program without a GPU runtime)
+GPU_TO_CPU_READER = {"strata-vision-hip": "strata-vision", "strata-vision-sycl": "strata-vision"}
 
 
 def cpu_reader_of(exe):
@@ -202,15 +200,15 @@ def main_route_reads_pictures(backend=None, components=None) -> bool:
 
 def main_reader_kind(backend=None, *, vram_gb: float | None = None, unified: bool = False) -> str:
     """"cpu" or "gpu": the reader the "vision" section of a main-route config starts (setup's VISION table has the picture budget of each).
-    Intel Arc stays on CPU; Apple Metal (unified) uses GPU; NVIDIA (cuda) and AMD (hip) follow vision_reader.default_mode:
-    GPU on >= 23 GB discrete cards and UMA (Mac/Strix/GB10), and CPU (0 VRAM) on discrete cards < 23 GB (#10504)."""
+    Universal ALL-GPU Dynamic Elastic Vision (v0.2.47): CUDA, HIP, SYCL, and Metal all default to GPU via vision_reader.default_mode
+    (setup falls back cleanly to CPU `strata-vision` if a HIP/SYCL engine folder does not ship the GPU reader binary)."""
     be = str(backend or "cuda").strip().lower()
     if be in MAIN_ROUTE_CPU_READER:
         return "cpu"
     if be == "metal":
         return "gpu"
     from strata_control import vision_reader
-    make = "amd" if be == "hip" else "nvidia" if be == "cuda" else ""
+    make = "amd" if be == "hip" else "intel" if be == "sycl" else "nvidia" if be == "cuda" else ""
     return vision_reader.default_mode(vram_gb, make, unified=unified)
 
 
@@ -1069,6 +1067,10 @@ def exact_default_env(backend=None, *, env: dict | None = None, archs=None, comp
         if not detected:
             return {}
         if all(a == STRIX_HALO_ARCH for a in detected):
+            # F4: Strix Halo GGUFs run in the engine's fast default mode (fast K-build prompt kernels, int8 Q4_K_S,
+            # fast router, +1.67 GiB memory); only `.strata` tiers request HALO_EXACT_ENV.
+            if is_gguf:
+                return {}
             return {} if any(k in have for k in HALO_EXACT_ENV) or not _strix_halo_cards_ok() else dict(HALO_EXACT_ENV)
         rdna_names = (*RDNA23_EXACT_ENV, *XTX_Q4_ENV)
         if all(a == RDNA3_EXACT_ARCH for a in detected):
@@ -3761,17 +3763,28 @@ def link_or_use_ple(src_ple: str | os.PathLike, dst_ple: str | os.PathLike) -> P
         return src
 
 
-def find_reusable_ple_table(search_dirs, preferred_kind: str | None = None, *, preferred_name: str | None = None, verify_hash: bool = False) -> Path | None:
-    """C4 (#11305/#10943): locate any existing pinned PLE table (IQ4_NL, Q5_1, Q8_0, BF16) across model folders
-    by pinned size (and optional SHA-256) so 11.5-21.8 GB is never downloaded twice."""
+def find_reusable_ple_table(search_dirs, preferred_kind: str | None = None, *, preferred_name: str | None = None, want_size: int | None = None, verify_hash: bool = False) -> Path | None:
+    """C4/F12 (#11305/#10943): locate an existing pinned PLE table (IQ4_NL, Q5_1, Q8_0, BF16) across model folders
+    by exact pinned size (and optional SHA-256) so 11.5-21.8 GB is never downloaded twice — and NEVER hard-link a
+    wrong-size table (e.g., an 11.5 GB IQ4_NL table under a 21.8 GB Q8_0 filename)."""
     order = []
+    target_size = int(want_size) if want_size and int(want_size) > 0 else None
     if preferred_name:
         for v in (*GGUF_PLE_SHARDS.values(), *GGUF_PLE_EXTRA.values()):
             if v[0] == preferred_name:
                 order.append(v[:3])
+                if target_size is None and v[1]:
+                    target_size = int(v[1])
     if preferred_kind and preferred_kind in GGUF_PLE_SHARDS:
         if GGUF_PLE_SHARDS[preferred_kind][:3] not in order:
             order.append(GGUF_PLE_SHARDS[preferred_kind][:3])
+        if target_size is None and GGUF_PLE_SHARDS[preferred_kind][1]:
+            target_size = int(GGUF_PLE_SHARDS[preferred_kind][1])
+    elif preferred_kind and preferred_kind in GGUF_PLE_EXTRA:
+        if GGUF_PLE_EXTRA[preferred_kind][:3] not in order:
+            order.append(GGUF_PLE_EXTRA[preferred_kind][:3])
+        if target_size is None and GGUF_PLE_EXTRA[preferred_kind][1]:
+            target_size = int(GGUF_PLE_EXTRA[preferred_kind][1])
     for k, v in GGUF_PLE_SHARDS.items():
         if v[:3] not in order:
             order.append(v[:3])
@@ -3779,6 +3792,12 @@ def find_reusable_ple_table(search_dirs, preferred_kind: str | None = None, *, p
         if v[:3] not in order:
             order.append(v[:3])
     by_size = {int(sz): (name, sha) for name, sz, sha in order if sz}
+    if target_size is not None:
+        # F12: strictly require exact target byte size whenever kind, name, or size was requested.
+        if target_size in by_size:
+            by_size = {target_size: by_size[target_size]}
+        else:
+            by_size = {target_size: (preferred_name or "", "")}
     candidates: list[Path] = []
     for d in search_dirs or ():
         if not d:
@@ -3799,14 +3818,14 @@ def find_reusable_ple_table(search_dirs, preferred_kind: str | None = None, *, p
                 continue
     if not candidates:
         return None
-    # Prefer matching preferred_kind size first
-    pref_sz = int(GGUF_PLE_SHARDS[preferred_kind][1]) if preferred_kind in GGUF_PLE_SHARDS else None
-    candidates.sort(key=lambda p: (0 if (pref_sz and p.stat().st_size == pref_sz) else 1, p.name.lower()))
+    candidates.sort(key=lambda p: (0 if (preferred_name and p.name == preferred_name) else 1, p.name.lower()))
     if not verify_hash:
         return candidates[0]
     import hashlib as _hl
     for p in candidates:
         exp_sha = by_size[p.stat().st_size][1]
+        if not exp_sha:
+            continue
         h = _hl.sha256()
         with open(p, "rb") as f:
             while True:

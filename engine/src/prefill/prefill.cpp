@@ -2007,6 +2007,9 @@ struct Prefill::Impl {
     cudaStream_t cs = nullptr, copy = nullptr;
     Gemm gemm;
     std::vector<void*> owned;
+#ifdef STRATA_Q4_LITE
+    size_t carve_owned_start = 0;   // #12340: index into `owned` where carve/spill allocations begin
+#endif
     uint8_t* persistent = nullptr;
     int64_t persistent_rows = 0;
     residency::Layout resident_layout{};
@@ -3549,6 +3552,9 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
 #endif
 #endif
     pf_mark("init: host buffers, PLE rows, identity table", tr_last);
+#ifdef STRATA_Q4_LITE
+    m.carve_owned_start = m.owned.size();
+#endif
     Alloc o;
     o.base = m.slab ? m.slab : (uint8_t*) borrow;
     o.cap = m.slab ? m.slab_size : borrow_bytes;
@@ -3918,10 +3924,12 @@ bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::
     Impl& m = *impl_;
     m.tail_req = tail;   // read by carve (a failure leaves the layout unusable as before; the caller ends the request)
     m.kv_stage_cells_req = kv_stage_cells;
+#ifndef STRATA_Q4_LITE
     if (m.borrow_spill) {
         err = "prefill: a hybrid borrowed/owned layout cannot be changed between requests";
         return false;
     }
+#endif
     if (!m.borrowed || borrow == nullptr || chunk <= 0 || chunk > m.T_max) {
         err = "prefill: relayout needs borrowed buffers and a chunk of at most " + std::to_string(m.T_max);
         return false;
@@ -3932,10 +3940,22 @@ bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::
         err = "prefill: relayout: the stream failed";
         return false;
     }
+#ifdef STRATA_Q4_LITE
+    // #12340: cleanly release prior carve/spill allocations when re-laying out a hybrid --prefill-head-alias workspace.
+    if (m.borrow_spill && m.owned.size() > m.carve_owned_start) {
+        for (size_t i = m.carve_owned_start; i < m.owned.size(); ++i) {
+            if (m.owned[i] != nullptr) (void) cudaFree(m.owned[i]);
+        }
+        m.owned.resize(m.carve_owned_start);
+    }
+#endif
     bool ok = true;
     Alloc o;
     o.base = (uint8_t*) borrow;
     o.cap = borrow_bytes;
+#ifdef STRATA_Q4_LITE
+    o.spill = m.borrow_spill;
+#endif
     o.owned = &m.owned;
     const int64_t gse = pf_gemm_scratch_elems();
     uint16_t* gs = o.take<uint16_t>((size_t) gse, ok);
@@ -3956,6 +3976,9 @@ bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::
     m.borrow_base = (uint8_t*) borrow;
     m.borrow_cap = borrow_bytes;
     m.borrow_used = o.used;
+#ifdef STRATA_Q4_LITE
+    if (m.borrow_spill) m.pp_tracker.mark_all_dirty();
+#endif
     return true;
 }
 
@@ -4790,9 +4813,15 @@ uint64_t Prefill::reserve_resident_slab(const core::ModelGeometry& g, const core
         std::getenv("STRATA_PF_HC_REGION") || std::getenv("STRATA_PREFILL_LAYER_MAJOR")) return 0;
     int dev;
     cudaDeviceProp p{};
+#ifdef STRATA_Q4_LITE
+    if (cudaGetDevice(&dev) != cudaSuccess || cudaGetDeviceProperties(&p, dev) != cudaSuccess ||
+        p.major != 8 || p.minor != 9 || p.multiProcessorCount < 114 || p.memoryBusWidth != 384 ||
+        p.l2CacheSize < (72 << 20)) return 0;
+#else
     if (cudaGetDevice(&dev) != cudaSuccess || cudaGetDeviceProperties(&p, dev) != cudaSuccess ||
         p.major != 8 || p.minor != 9 || p.multiProcessorCount != 114 || p.memoryBusWidth != 384 ||
         p.l2CacheSize < (72 << 20)) return 0;
+#endif
     const uint64_t need = bytes_needed_impl(g, ss, chunk, false, true, -1, true);
     const uint64_t bytes = (need + (2ull << 20) - 1) & ~((2ull << 20) - 1);
     size_t fb = 0, tb = 0;
@@ -5002,7 +5031,13 @@ void Prefill::arm_cpu_share(bool applies, bool by_default) {
             const bool rx7900 = strata::core::rdna23_is_navi31(strata::core::rdna23_device_card(dev));
             const bool force_7900_share = std::getenv("STRATA_RDNA23_FORCE_7900_SHARE") != nullptr &&
                                           std::getenv("STRATA_RDNA23_FORCE_7900_SHARE")[0] == '1';
+#if defined(STRATA_Q4_LITE)
+            // F6: under STRATA_RDNA23_EXACT=1, cpu_maybe is disabled for almost all layers, so arming an 8193-token
+            // share window only raises g_stream_min_share and blocks stream_all while running 0 CPU experts.
+            if (strata::core::rdna23_active_for(dev) && !strata::core::rdna23_exact() && !no_pf_share && (!rx7900 || force_7900_share)) {
+#else
             if (strata::core::rdna23_active_for(dev) && !no_pf_share && (!rx7900 || force_7900_share)) {
+#endif
                 g_share_default = true;
                 g_share_limit_arch = 8193;
                 g_share_nt_arch = 384;
@@ -7761,6 +7796,19 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 scores, (uint64_t) m.sel_batch * (uint64_t) m.max_blocks * sizeof(float), prep_blk);
                             if (lsa_done) lsa_pooled_ready = true;
                         }
+#elif defined(STRATA_Q4_LITE) && !defined(STRATA_GPU_METAL)
+                        static const bool cuda_h16_sel = [] {
+                            const char* v = std::getenv("STRATA_QSA_SELECT_H16");
+                            return v && v[0] && v[0] != '0';
+                        }();
+                        if (!tp_call && !old_sel && cuda_h16_sel && active >= 1024) {
+                            const int64_t prep_blk = lsa_pooled_ready ? -1 : layer_active_max;
+                            lsa_done = strata::kernels::qsa_block_select_lsa(
+                                sel_pooled, st.idx_dead, m.q_idx + t0 * kIdxQW, steps0, nb, m.max_blocks, m.cap, s,
+                                m.sel_ids + t0 * m.cap, m.cs, active,
+                                scores, (uint64_t) m.sel_batch * (uint64_t) m.max_blocks * sizeof(float), prep_blk);
+                            if (lsa_done) lsa_pooled_ready = true;
+                        }
 #endif
                             if (!lsa_done && !tp_call && (old_sel || !strata::kernels::qsa_block_scores_tc(sel_pooled, st.idx_dead, m.q_idx + t0 * kIdxQW,
                                                                                  steps0, nb, score_stride, s, scores,
@@ -9362,7 +9410,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             static const bool ws_dbg = std::getenv("STRATA_DBG_NAN") != nullptr;
                             const double ws_u = n > 0 ? (double) rows_local / (double) n : 0.0;
                             if (ws::mode() != 0 && m.xoff_dev != nullptr && m.ws_chunks != nullptr && n > 0 && !ws_dbg &&
-                                lay.native && m.cache != nullptr && m.host_res != nullptr && !wmma_l &&
+                                lay.native && m.cache != nullptr &&
+#if defined(STRATA_Q4_LITE)
+                                !m.cache->banked() &&
+#endif
+                                m.host_res != nullptr && !wmma_l &&
                                 !mmq_plan().direct[(size_t) l] && lay.fmt[(size_t) l].up_off == mmq_gub / 2 &&
                                 order_peer.empty() && rows_cpu == 0 && rows_local == T * K && !m.fused_bufs && m.group_cap == 0 &&
 #ifdef STRATA_WITH_LOOP

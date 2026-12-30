@@ -386,10 +386,13 @@ public:
     }
 
     /// Canonicalize re-tokenized assistant replies inside `ids` (never touching image spans).
+    /// When `max_prompt_tokens > 0`, any splice that would grow `ids.size()` past `max_prompt_tokens`
+    /// is skipped so canonicalization can never overflow the engine's reserved context window.
     /// Returns the number of reply spans spliced back to their exact original generated tokens.
     int canonicalize(std::vector<int32_t>& ids, const Hy4VocabTable& vocab,
                      const std::vector<ImageSpanHash>& images = {},
-                     int* out_replaced_tokens = nullptr) const {
+                     int* out_replaced_tokens = nullptr,
+                     std::size_t max_prompt_tokens = 0) const {
         if (out_replaced_tokens) *out_replaced_tokens = 0;
         if (!vocab.ready() || recs_.empty() || ids.empty() || !images.empty()) return 0;
 
@@ -437,6 +440,9 @@ public:
             }
             if (!aborted && j > pos && decoded == rec.reply_text) {
                 const std::size_t old_span = j - pos;
+                if (max_prompt_tokens > 0 && ids.size() + rlen > max_prompt_tokens + old_span) {
+                    continue;
+                }
                 ids.erase(ids.begin() + static_cast<long>(pos), ids.begin() + static_cast<long>(j));
                 ids.insert(ids.begin() + static_cast<long>(pos), rec.reply_ids.begin(), rec.reply_ids.end());
                 ++splices;

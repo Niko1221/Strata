@@ -238,7 +238,11 @@ def _inputs(a) -> dict:
             mtp_here = qwen4_mtp_repair.layer_present(cfg)
         else:                                                # a path in the run config is no proof: the folder may be gone
             layer = cfg.get(qwen4_family.MTP_CONFIG_KEY)
-            mtp_here = (bool(layer) and qwen4_family.mtp_files_missing(layer, gguf=True) is None) if cfg else None
+            # a Mac reads a GGUF build's draft layer as the runtime folder plus the converted GGUF beside it, like its tiers
+            # (serve/qwen4_kind.py): check it the same way there, not by the CUDA route's `rt/dense.bin` (the picker said
+            # "the MTP drafter isn't downloaded yet" for a whole layer and disabled MTP)
+            metal = str(backend or "").strip().lower() == "metal"
+            mtp_here = (bool(layer) and qwen4_family.mtp_files_missing(layer, gguf=True, metal=metal) is None) if cfg else None
         blocked = drafting.blocked_by(args, slots=parallel, named=drafting.normalize(mode) == "dflash2", backend=backend)
         eng = drafting.installed_qwen4_engine_exe(model_name, backend)
     else:

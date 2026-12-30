@@ -62,11 +62,14 @@ class Switch(unittest.TestCase):
         with mock.patch.object(F, "platform_key", return_value="macos-arm64"):
             with mock.patch.object(F, "macos_major", return_value=15):
                 self.assertFalse(F.backend_shipped("metal", None, None, {}))
-            with mock.patch.object(F, "macos_major", return_value=26):
+                self.assertIn("macOS 26+ (Metal 4)", F.not_shipped_words("metal"))
+            with mock.patch.object(F, "macos_major", return_value=25):
                 self.assertFalse(F.backend_shipped("metal", None, None, {}))
+            with mock.patch.object(F, "macos_major", return_value=26):
+                self.assertTrue(F.backend_shipped("metal", None, None, {}))
             with mock.patch.object(F, "macos_major", return_value=27):
                 self.assertTrue(F.backend_shipped("metal", None, None, {}))
-        self.assertEqual(F.METAL_MIN_MACOS, 27)
+        self.assertEqual(F.METAL_MIN_MACOS, 26)
 
     def test_the_developer_override(self):
         self.assertTrue(F.backend_shipped("hip", "linux", "x86_64", {F.BACKENDS_ENV: "all"}))

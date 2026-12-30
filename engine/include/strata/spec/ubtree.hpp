@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 
 namespace strata::spec {
 
@@ -274,6 +276,55 @@ inline int pack_tree_dfs_ops(const int32_t* parent, int T, int32_t* ops_out) {
     return max_sp;
 }
 
+/// Calibration parameters for opt-in DFlash-2 Tree-16 selection (STRATA_DF2_TREE16_CAL=1).
+struct Df2Tree16CalParams {
+    float tau = 1.5f;
+    float beta0 = 0.5f;
+    float beta_deep = 0.5f;
+    float gamma = 1.0f;
+};
+
+inline bool df2_tree16_cal_env_truthy(const char* v) {
+    return v != nullptr && v[0] != '\0' && v[0] != '0' &&
+           v[0] != 'f' && v[0] != 'F' && v[0] != 'n' && v[0] != 'N';
+}
+
+inline bool df2_tree16_cal_enabled() {
+    static const bool on = df2_tree16_cal_env_truthy(std::getenv("STRATA_DF2_TREE16_CAL"));
+    return on;
+}
+
+inline void cpu_df2_softmax_row16(const float* raw_scores, const int32_t* tok_row, float inv_tau,
+                                  float* out_probs, bool* out_real) {
+    float mx = 0.0f;
+    int valid_n = 0;
+    for (int c = 0; c < 16; ++c) {
+        const bool ok = (tok_row[c] >= 0) && std::isfinite(raw_scores[c]);
+        out_real[c] = ok;
+        if (ok) {
+            const float z = raw_scores[c] * inv_tau;
+            if (valid_n == 0 || z > mx) mx = z;
+            ++valid_n;
+        }
+    }
+    if (valid_n == 0) {
+        for (int c = 0; c < 16; ++c) out_probs[c] = 0.0f;
+        return;
+    }
+    float sum = 0.0f;
+    for (int c = 0; c < 16; ++c) {
+        if (out_real[c]) {
+            const float e = std::exp(raw_scores[c] * inv_tau - mx);
+            out_probs[c] = e;
+            sum += e;
+        } else {
+            out_probs[c] = 0.0f;
+        }
+    }
+    const float inv_s = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
+    for (int c = 0; c < 16; ++c) out_probs[c] *= inv_s;
+}
+
 /// Additive T<=16 rooted token-tree plan for R9700 (STRATA_R9700_Q4=1), leaving TreePlan::kMaxT == 8 untouched.
 struct TreePlan16 {
     static constexpr int kMaxT = 32;
@@ -293,6 +344,136 @@ struct TreePlan16 {
         return true;
     }
 };
+
+/// Host reference for calibrated best-first Tree-16 expansion over a precomputed score lattice.
+/// scores0[16] holds row 0 scores (given anchor_tok); scores_pair[(r-1)*256 + p*16 + c] holds row r>=1 scores.
+inline TreePlan16 select_tree16_calibrated_host(int rows, int max_nodes, int32_t anchor_tok,
+                                                const int32_t* cand_tok, const float* scores0,
+                                                const float* scores_pair,
+                                                const Df2Tree16CalParams& cal = {},
+                                                const float* row_alpha = nullptr) {
+    TreePlan16 plan{};
+    const int n_rows = std::clamp(rows, 1, 14);
+    const int budget = std::clamp(max_nodes, 2, 16);
+    const float inv_tau = 1.0f / std::clamp(cal.tau, 0.1f, 10.0f);
+    const float g = std::clamp(cal.gamma, 0.1f, 1.0f);
+
+    bool real[14][16] = {};
+    float p0[16] = {};
+    float prob[13][16][16] = {};
+
+    const float alpha0 = row_alpha ? std::clamp(row_alpha[0], 0.0f, 1.0f) : 1.0f;
+    cpu_df2_softmax_row16(scores0, cand_tok, inv_tau, p0, real[0]);
+    for (int c = 0; c < 16; ++c) p0[c] *= alpha0;
+
+    for (int r = 1; r < n_rows; ++r) {
+        const float alphar = row_alpha ? std::clamp(row_alpha[r], 0.0f, 1.0f) : 1.0f;
+        const int32_t* tok_r = cand_tok + (size_t) r * 16u;
+        for (int p = 0; p < 16; ++p) {
+            bool dummy_real[16] = {};
+            const float* sc = scores_pair + ((size_t) (r - 1) * 16u + (size_t) p) * 16u;
+            cpu_df2_softmax_row16(sc, tok_r, inv_tau, prob[r - 1][p], dummy_real);
+            for (int c = 0; c < 16; ++c) prob[r - 1][p][c] *= alphar;
+        }
+        for (int c = 0; c < 16; ++c) {
+            real[r][c] = (tok_r[c] >= 0);
+        }
+    }
+
+    uint16_t expanded[16] = {};
+    int cand_idx[16] = {};
+    plan.T = 1;
+    plan.tok[0] = anchor_tok;
+    plan.parent[0] = -1;
+    plan.depth[0] = 0;
+    plan.anc_mask[0] = 0u;
+    plan.reach[0] = 1.0f;
+    plan.draft_p[0] = 1.0f;
+    cand_idx[0] = -1;
+
+    for (int step = 1; step < budget; ++step) {
+        bool found = false;
+        float best_sc = -1.0f;
+        float best_trans = 0.0f;
+        int best_u = 0;
+        int best_c = 0;
+        int32_t best_id = 0;
+
+        for (int u = 0; u < step; ++u) {
+            const int d = plan.depth[u];
+            if (d >= n_rows) continue;
+            const float np = plan.reach[u];
+            const int pc = cand_idx[u];
+            if (d >= 1 && (pc < 0 || !real[d - 1][pc])) continue;
+            for (int c = 0; c < 16; ++c) {
+                if (((expanded[u] >> c) & 1u) != 0u) continue;
+                if (!real[d][c]) continue;
+                const int32_t cid = cand_tok[(size_t) d * 16u + (size_t) c];
+                bool dup_sib = false;
+                for (int v = u + 1; v < step; ++v) {
+                    if (plan.parent[v] == u && plan.tok[v] == cid) {
+                        dup_sib = true;
+                        break;
+                    }
+                }
+                if (dup_sib) continue;
+                const float trans = ((d == 0) ? p0[c] : prob[d - 1][pc][c]) * g;
+                const float sc = np * trans;
+                if (!found || sc > best_sc ||
+                    (sc == best_sc && (u < best_u ||
+                                       (u == best_u && (cid < best_id || (cid == best_id && c < best_c)))))) {
+                    found = true;
+                    best_sc = sc;
+                    best_trans = trans;
+                    best_u = u;
+                    best_c = c;
+                    best_id = cid;
+                }
+            }
+        }
+        if (!found) break;
+
+        plan.tok[step] = best_id;
+        plan.parent[step] = best_u;
+        plan.depth[step] = plan.depth[best_u] + 1;
+        plan.anc_mask[step] = plan.anc_mask[best_u] | (1u << best_u);
+        plan.reach[step] = best_sc;
+        plan.draft_p[step] = best_trans;
+        cand_idx[step] = best_c;
+        expanded[best_u] = (uint16_t) (expanded[best_u] | (uint16_t(1u) << best_c));
+        expanded[step] = 0u;
+        plan.T = step + 1;
+    }
+    return plan;
+}
+
+/// Exact ancestor-path penalty history rows for a TreePlan16 (zero sibling leakage).
+/// For each tree node u in [0, T), fills out[u * h .. (u + 1) * h) with the last h tokens
+/// of (tail[0..n_tail), path_to_u[0..depth[u]]), left-padded with -1.
+inline void tree_penalty_rows(const int32_t* tail, int64_t n_tail, const TreePlan16& plan,
+                              int T, int h, int32_t* out) {
+    if (h <= 0 || out == nullptr) return;
+    const int n_nodes = std::clamp(T, 1, plan.T);
+    const int64_t safe_tail = (tail != nullptr && n_tail > 0) ? n_tail : 0;
+    for (int u = 0; u < n_nodes; ++u) {
+        int32_t path[TreePlan16::kMaxT];
+        int len = 0;
+        int cur = u;
+        while (cur >= 0 && cur < plan.T && len < TreePlan16::kMaxT) {
+            path[len++] = plan.tok[cur];
+            cur = plan.parent[cur];
+        }
+        for (int i = 0; i < len / 2; ++i) std::swap(path[i], path[len - 1 - i]);
+        int32_t* row = out + (size_t) u * (size_t) h;
+        const int64_t avail = safe_tail + (int64_t) len;
+        const int take = (int) std::min<int64_t>((int64_t) h, avail);
+        std::fill(row, row + (h - take), -1);
+        for (int j = 0; j < take; ++j) {
+            const int64_t idx = avail - take + j;
+            row[h - take + j] = (idx < safe_tail) ? tail[idx] : path[idx - safe_tail];
+        }
+    }
+}
 
 inline int walk_tree16_greedy(const TreePlan16& plan, int active_T, const int32_t* ver_out,
                               int32_t* path_out, int32_t* emitted_out) {
@@ -428,5 +609,46 @@ struct UbTreeRegimeGate {
         return active;
     }
 };
+
+enum class Tree16WidthPolicy : uint8_t {
+    FullCap = 0,
+    CalibratedEv = 1,
+    LegacyRtx30Ev = 2,
+    Dinkelbach = 3,
+};
+
+/// Unified width-selection policy after TreePlan16 construction (shared by server and CLI).
+/// - When calibrated Tree-16 is active:
+///   * explicit --draft-conf <= 0 always disables adaptive pruning and uses FullCap
+///     (even when STRATA_RTX30_Q4_SPEC_EV=1 is also set);
+///   * omitted or positive --draft-conf (including strata_control/drafting.py's 0.35
+///     default) selects CalibratedEv (choose_cal_tree16_T) when rtx30_ev_on is true.
+/// - When calibrated Tree-16 is inactive, preserves legacy !rtx30_ev_on gating and
+///   LegacyRtx30Ev vs Dinkelbach dispatch.
+inline constexpr Tree16WidthPolicy select_tree16_width_policy(
+    bool cal_tree_active,
+    bool rtx30_ev_on,
+    bool draft_conf_set,
+    double draft_conf) {
+    const bool explicit_zero_conf = draft_conf_set && draft_conf <= 0.0;
+    if (cal_tree_active) {
+        if (explicit_zero_conf) return Tree16WidthPolicy::FullCap;
+        return rtx30_ev_on ? Tree16WidthPolicy::CalibratedEv : Tree16WidthPolicy::FullCap;
+    }
+    if (!rtx30_ev_on && explicit_zero_conf) return Tree16WidthPolicy::FullCap;
+    return rtx30_ev_on ? Tree16WidthPolicy::LegacyRtx30Ev : Tree16WidthPolicy::Dinkelbach;
+}
+
+/// Whether calibrated Tree-16 enables Rtx30SpecSelector EV tracking in server mode.
+/// True whenever calibrated Tree-16 is active, Dinkelbach is off, and explicit
+/// --draft-conf <= 0 is not forcing full cap (so positive --draft-conf such as 0.35
+/// reaches CalibratedEv without requiring STRATA_RTX30_Q4_SPEC_EV=1).
+inline constexpr bool cal_tree16_server_ev_enabled(
+    bool cal_tree_active,
+    bool dink_on,
+    bool draft_conf_set,
+    double draft_conf) {
+    return cal_tree_active && !dink_on && !(draft_conf_set && draft_conf <= 0.0);
+}
 
 }  // namespace strata::spec
