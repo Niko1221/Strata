@@ -87,6 +87,34 @@ class TestMultiGpuVisionTargetDevice12644(unittest.TestCase):
         svc.vision = SimpleNamespace(cuda_device=1)
         self.assertEqual(svc._vision_target_device(), 1)
 
+    def test_12583_12641_want_shape_cli_and_updater(self):
+        """#12583 / #12641: `strata update --want-shape hy4` installs a missing shape engine without pulling generic qwen."""
+        import argparse
+        from unittest.mock import patch
+        from strata_cli import update_cmd
+        from strata_control import updater, shape_engine
+
+        root_p = argparse.ArgumentParser()
+        sp = root_p.add_subparsers(dest="cmd")
+        comp_p = sp.add_parser("components")
+        comp_sp = comp_p.add_subparsers(dest="components_command")
+        update_cmd.add_parsers(sp, comp_sp)
+        parsed = root_p.parse_args(["update", "--no-control", "--want-shape", "hy4"])
+        self.assertEqual(parsed.want_shape, ["hy4"])
+        self.assertIn("--want-shape", update_cmd._handoff_argv(parsed))
+
+        calls = []
+        fake_ctx = SimpleNamespace(components=Path("."), serving=lambda: [])
+        with patch.object(shape_engine, "update_one", side_effect=lambda ctx, feed, shape, install_missing=True: (
+            calls.append((shape, install_missing)) or {"component": shape_engine.component_id(shape), "shape": shape, "status": "installed", "changed": True}
+        )):
+            steps = updater._shape_steps(fake_ctx, object(), True, want_shapes=("hy4",))
+            self.assertEqual(len(steps), 1)
+            self.assertEqual(steps[0][0], "strata-hy4")
+            row = steps[0][1]()
+            self.assertEqual(row["status"], "installed")
+            self.assertEqual(calls, [("hy4", True)])
+
 
 if __name__ == "__main__":
     unittest.main()

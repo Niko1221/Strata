@@ -136,7 +136,7 @@ const cleanupApiTokenFile = (() => {
 })();
 process.once('exit', cleanupApiTokenFile);
 const SHELL_SECRET = process.env.STRATA_SHUTDOWN_TOKEN ?? '';
-for (const name of ['STRATA_WINDOW_TOKEN', 'STRATA_SHUTDOWN_TOKEN', 'STRATA_ALLOW_LOCAL_SCRIPTS', 'STRATA_API_TOKEN_FILE']) delete process.env[name];   // held here only. Before anything copies the environment or starts a program
+for (const name of ['STRATA_WINDOW_TOKEN', 'STRATA_SHUTDOWN_TOKEN', 'STRATA_ALLOW_LOCAL_SCRIPTS', 'STRATA_BROWSER_UI', 'STRATA_API_TOKEN_FILE']) delete process.env[name];   // held here only. Before anything copies the environment or starts a program
 /* The folder for chats that chose none: Documents\Strata\Workspace, made on first use, or STRATA_WORKSPACE. Never the app's own folder (the working directory
  *  of an installed app): the agent could write into the app. */
 function defaultWorkspace() {
@@ -1861,6 +1861,8 @@ async function api(req, res, path, method, url) {
   if(tunePreset&&method==='POST')return send(await native.tunePresets.action(tunePreset[2],tunePreset[1],await readBody(req)));
   const nativeOperation=/^\/api\/native\/operations\/([a-z0-9-]+)\/cancel$/.exec(path);
   if(nativeOperation&&method==='POST')return send(await native.cancel(nativeOperation[1]));
+  const nativeOperationDismiss=/^\/api\/native\/operations\/([a-z0-9-]+)\/dismiss$/.exec(path);
+  if(nativeOperationDismiss&&method==='POST')return send(native.dismissJob(nativeOperationDismiss[1]));
   const nativeInstance=/^\/api\/native\/instances\/([a-z0-9-]+)\/(unload|default)$/.exec(path);
   if(nativeInstance&&method==='POST')return send(nativeInstance[2]==='unload'?await native.unload(nativeInstance[1]):native.setDefault(nativeInstance[1]));
   const nativeSettings=/^\/api\/native\/models\/([a-z0-9_.-]+)\/settings$/.exec(path);
