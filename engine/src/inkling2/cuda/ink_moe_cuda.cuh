@@ -1216,6 +1216,79 @@ __global__ void __launch_bounds__(128) k_ink_moe_gu_gguf_dp4a(
 }
 
 // Grouped GGUF_RAW Down DP4A kernel with multi-token activation reuse (MAX_M = 1, 4, 16)!
+// Fused 2-row-per-warp M=1 down dot for IQ4_NL (20) and Q2_0 (42).
+// Loads hq[b] once per block, overlaps r0 and r1 weight loads in one loop, and defers warp reduction
+// until the end (no per-block shfl_xor inside the loop). Zero extra VRAM.
+__device__ __forceinline__ bool ink_gguf_row_dot_dn_pair_m1(
+    uint32_t dtype,
+    const uint8_t* __restrict__ r0,
+    const uint8_t* __restrict__ r1,
+    const InkQ8_1_G32* __restrict__ hq,
+    int K, int lane, float& v0_out, float& v1_out) {
+    const int sub  = lane >> 2;
+    const int l4   = lane & 3;
+    const int in32 = l4 * 8;
+    const int nblk = K >> 5;
+    float v0 = 0.0f, v1 = 0.0f;
+
+    if (dtype == 20u) {  // IQ4_NL: 32 elems = 18 B
+        const int sh = (l4 >> 1) * 4;
+        const int qoff = 2 + (l4 & 1) * 8;
+        for (int b0 = 0; b0 < nblk; b0 += 8) {
+            const int b = b0 + sub;
+            if (b < nblk) {
+                const InkQ8_1_G32& xb = hq[b];
+                const float xd = xb.d;
+                const uint2 x2 = *reinterpret_cast<const uint2*>(xb.qs + in32);
+                const uint8_t* b0p = r0 + (size_t)b * 18u;
+                const uint8_t* b1p = r1 + (size_t)b * 18u;
+                const float d0 = f16_to_f32(ld16_u(b0p));
+                const float d1 = f16_to_f32(ld16_u(b1p));
+                const uint32_t w00 = ink_iq4nl_lut4((ld32_u(b0p + qoff)     >> sh) & 0x0F0F0F0Fu);
+                const uint32_t w01 = ink_iq4nl_lut4((ld32_u(b0p + qoff + 4) >> sh) & 0x0F0F0F0Fu);
+                const uint32_t w10 = ink_iq4nl_lut4((ld32_u(b1p + qoff)     >> sh) & 0x0F0F0F0Fu);
+                const uint32_t w11 = ink_iq4nl_lut4((ld32_u(b1p + qoff + 4) >> sh) & 0x0F0F0F0Fu);
+                const int32_t i0 = dp4a_i8(w01, x2.y, dp4a_i8(w00, x2.x, 0));
+                const int32_t i1 = dp4a_i8(w11, x2.y, dp4a_i8(w10, x2.x, 0));
+                v0 = fmaf(d0 * xd, (float)i0, v0);
+                v1 = fmaf(d1 * xd, (float)i1, v1);
+            }
+        }
+    } else if (dtype == 42u) {  // Q2_0: 64 elems = 18 B
+        for (int b0 = 0; b0 < nblk; b0 += 8) {
+            const int b = b0 + sub;
+            if (b < nblk) {
+                const InkQ8_1_G32& xb = hq[b];
+                const float xd = xb.d;
+                const uint2 x2 = *reinterpret_cast<const uint2*>(xb.qs + in32);
+                const uint8_t* b0p = r0 + (size_t)(b >> 1) * 18u;
+                const uint8_t* b1p = r1 + (size_t)(b >> 1) * 18u;
+                const float d0 = f16_to_f32(ld16_u(b0p));
+                const float d1 = f16_to_f32(ld16_u(b1p));
+                const int qoff = 2 + (b & 1) * 8 + l4 * 2;
+                const uint32_t qv0 = ld16_u(b0p + qoff);
+                const uint32_t qv1 = ld16_u(b1p + qoff);
+                const uint32_t lo0 = qv0 & 0xFFu, hi0 = qv0 >> 8;
+                const uint32_t lo1 = qv1 & 0xFFu, hi1 = qv1 >> 8;
+                const uint32_t w00 = __vsub4((lo0 & 0x03u) | ((lo0 & 0x0Cu) << 6) | ((lo0 & 0x30u) << 12) | ((lo0 & 0xC0u) << 18), 0x01010101u);
+                const uint32_t w01 = __vsub4((hi0 & 0x03u) | ((hi0 & 0x0Cu) << 6) | ((hi0 & 0x30u) << 12) | ((hi0 & 0xC0u) << 18), 0x01010101u);
+                const uint32_t w10 = __vsub4((lo1 & 0x03u) | ((lo1 & 0x0Cu) << 6) | ((lo1 & 0x30u) << 12) | ((lo1 & 0xC0u) << 18), 0x01010101u);
+                const uint32_t w11 = __vsub4((hi1 & 0x03u) | ((hi1 & 0x0Cu) << 6) | ((hi1 & 0x30u) << 12) | ((hi1 & 0xC0u) << 18), 0x01010101u);
+                const int32_t i0 = dp4a_i8(w01, x2.y, dp4a_i8(w00, x2.x, 0));
+                const int32_t i1 = dp4a_i8(w11, x2.y, dp4a_i8(w10, x2.x, 0));
+                v0 = fmaf(d0 * xd, (float)i0, v0);
+                v1 = fmaf(d1 * xd, (float)i1, v1);
+            }
+        }
+    } else {
+        return false;
+    }
+
+    v0_out = warp_sum(v0);
+    v1_out = warp_sum(v1);
+    return true;
+}
+
 template <int MAX_M, int GT = 0>
 __global__ void __launch_bounds__(128) k_ink_moe_dn_gguf_dp4a(
     const uint8_t* __restrict__ sec4_base,
@@ -1244,8 +1317,27 @@ __global__ void __launch_bounds__(128) k_ink_moe_dn_gguf_dp4a(
     if (GT != 0 && hdr->dn_type != (uint32_t)GT) return;
     const uint32_t dtype = GT != 0 ? (uint32_t)GT : hdr->dn_type;
     const size_t rb = ink_gguf_row_bytes(dtype, kInkInter);
-    const uint8_t* rr = body + ex.dn_off + (size_t)r * rb;
     constexpr int NBH = kInkInter >> 5;
+    if constexpr (MAX_M == 1) {
+        if (cnt == 1 && (dtype == 20u || dtype == 42u)) {
+            if ((r & 1) != 0) return;  // even row computes (r, r+1) together
+            if (r + 1 < kInkHidden) {
+                const uint8_t* rr0 = body + ex.dn_off + (size_t)r * rb;
+                const uint8_t* rr1 = rr0 + rb;
+                float v0 = 0.0f, v1 = 0.0f;
+                if (ink_gguf_row_dot_dn_pair_m1(dtype, rr0, rr1, hq_g32 + (size_t)beg * NBH, kInkInter, lane, v0, v1)) {
+                    if (lane == 0) {
+                        const int pair = tb.pairs[beg];
+                        const float s = hdr->dn_scale * topk_w[pair];
+                        y_pair[(size_t)pair * kInkHidden + r]     = v0 * s;
+                        y_pair[(size_t)pair * kInkHidden + r + 1] = v1 * s;
+                    }
+                    return;
+                }
+            }
+        }
+    }
+    const uint8_t* rr = body + ex.dn_off + (size_t)r * rb;
     for (int k0 = 0; k0 < cnt; k0 += MAX_M) {
         const int n_e = min(MAX_M, cnt - k0);
         const InkQ8_1_G32* hq_ptrs[MAX_M];
