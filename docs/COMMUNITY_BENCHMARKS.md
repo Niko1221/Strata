@@ -366,8 +366,11 @@ prompt reuse, expert-cache state, timing boundaries, and memory measurement.
 Link per-run data and logs. Include total latency and memory observations when
 measured, with units and timing boundaries. List failures and skipped cases.
 
-For a comparison, name the change and link any earlier run. What did you
-observe for prefill and decode? What would make the test worth repeating?
+### Comparison of FLAG_OR_KERNEL (if applicable)
+
+Link the baseline and candidate commits, even if the change never merged.
+For one build, link its commit and give both flag values. Link any earlier
+run. What changed for prefill and decode? What would justify a new test?
 
 ## Correctness and limitations
 
