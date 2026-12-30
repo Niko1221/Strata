@@ -5639,7 +5639,7 @@ ROCM_INDEXES = {"gfx1100": "https://rocm.nightlies.amd.com/v2/gfx110X-dgpu/",   
 # version for every card cannot work.  The wheel is chosen per index (the family): a preferred version, tried first; when
 # the index no longer offers it, the newest one of the same 7.x line, else of the same major, with a warning (rocm_pick).
 # STRATA_ROCM_VERSION still forces one exact version (no lookup).
-ROCM_VERSION_DEFAULT = "7.10.0a20251120"                 # what Strata's HIP build was tested with (gfx120X, gfx110X)
+ROCM_VERSION_DEFAULT = "7.14.1"                          # #11968: verified ROCm 7.14.1 (7.10.0a20251120 miscompiled gfx1201)
 ROCM_FAMILY_PINS = {"gfx103X-all": "7.13.0a20260515",    # #1103: 7.13.0a20260515 runs; the 7.14 nightlies time out
                     "gfx110X-all": "7.10.0a20251121",    # the experimental gfx1103: this index has no ...20251120
                     "gfx1151": "7.14.0a20260608"}        # #1267: 7.14.0a20260529 to 20260608 run on kernel 7.2.8; the 7.10 wheel segfaults
@@ -9087,6 +9087,20 @@ def carry_over(old: dict, cfg: dict, explicit: list[str] | None = None) -> list[
         if k not in SETUP_KEYS and k not in cfg:
             cfg[k] = v
             kept.append(k)
+    # #12528: NEVER silently blank or drop a non-empty manual api_key during setup/refresh unless explicitly overridden.
+    old_key = old.get("api_key")
+    old_key_nonempty = (
+        (isinstance(old_key, str) and bool(old_key.strip()) and old_key.strip().lower() != "none")
+        or (isinstance(old_key, list) and any(isinstance(x, str) and bool(x.strip()) for x in old_key))
+    )
+    new_key = cfg.get("api_key")
+    new_key_set = (
+        (isinstance(new_key, str) and bool(new_key.strip()))
+        or (isinstance(new_key, list) and any(isinstance(x, str) and bool(x.strip()) for x in new_key))
+    )
+    if old_key_nonempty and not new_key_set:
+        cfg["api_key"] = old_key
+        kept.append("api_key")
     mine = SETUP_ENV if "-unsloth-" in str(cfg.get("model_name") or "") else SETUP_ENV - SETUP_ENV_UNSLOTH
     env = {k: v for k, v in (old.get("env") or {}).items() if k not in mine and k not in (cfg.get("env") or {})} \
         if isinstance(old.get("env"), dict) else {}

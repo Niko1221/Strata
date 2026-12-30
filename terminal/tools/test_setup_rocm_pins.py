@@ -50,7 +50,7 @@ class RocmPick(unittest.TestCase):
 
     def test_gfx120X_and_gfx110X_keep_the_tested_version(self):
         for arch in ("gfx1201", "gfx1200", "gfx1100", "gfx1101", "gfx1102"):
-            self.assertEqual(self.want(arch), ("7.10.0a20251120", None))
+            self.assertEqual(self.want(arch), ("7.14.1", None))
 
     def test_gfx1151_is_off_the_7_10_wheel(self):                      # #1267
         version, note = self.want("gfx1151")

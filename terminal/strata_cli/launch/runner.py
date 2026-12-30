@@ -1226,8 +1226,19 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
         cfg["api_key"] = s.api_key
     elif s.no_key and s.access != "local":
         cfg["api_key"] = "none"                              # served without a key on purpose (the server warns once at start)
-    else:
+    elif s.no_key:
         cfg.pop("api_key", None)
+    else:
+        # #12528: preserve a non-empty manual api_key from the source run config (never blank/drop it silently).
+        existing_key = base.get("api_key")
+        has_existing = (
+            (isinstance(existing_key, str) and bool(existing_key.strip()) and existing_key.strip().lower() != "none")
+            or (isinstance(existing_key, list) and any(isinstance(x, str) and bool(x.strip()) for x in existing_key))
+        )
+        if has_existing:
+            cfg["api_key"] = existing_key
+        else:
+            cfg.pop("api_key", None)
     chosen = s.drafting
     if chosen:                                               # strata_control/drafting.py: serve/server.py applies it at every start
         cfg["drafting"] = chosen
