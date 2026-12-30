@@ -7501,8 +7501,6 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
         if (!mqa_wr || eff_kv_is_host || T <= 8) return false;
         const int smv = nc_device_sm_version(0);
         if (kv_type == NcKvType::Q8_0 && !mqa_wr_q8) return false;
-        if (kv_type == NcKvType::Q8_0 && smv >= 80 && std::getenv("NCX_MQA_WR_Q8_ALT") && std::atoi(std::getenv("NCX_MQA_WR_Q8_ALT")) != 0)
-            return ncx::launch_mqa_prefill_whole_row_q8(d_dsa_q, (const uint8_t*)eff_kc, (const uint8_t*)eff_vc, eff_sparse, DSA_TOPK, d_dsa_o, p0, T, ATT_HEADS, smv, st);
         const int kv_fmt = (kv_type == NcKvType::BF16) ? 0 : (kv_type == NcKvType::Q8_0 ? 1 : (kv_type == NcKvType::Q4_0 ? 2 : -1));
         if (kv_fmt < 0) return false;
         return ncx::launch_mqa_prefill_whole_row(d_dsa_q, eff_kc, eff_vc, eff_sparse, DSA_TOPK, d_dsa_o, p0, T, ATT_HEADS, smv, kv_fmt, st);
