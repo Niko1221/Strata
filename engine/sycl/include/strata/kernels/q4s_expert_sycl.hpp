@@ -181,7 +181,11 @@ void q4s_prefill_grouped(const uint8_t* const* grp_ptr_dev,
                          int64_t n_embd,
                          int64_t n_ff,
                          void* stream,
+#ifdef STRATA_Q4_LITE
+                         bool force_exact = false, const int32_t* tiles = nullptr, int tile_count = 0);
+#else
                          bool force_exact = false);
+#endif
 
 #if defined(STRATA_Q4S_BMG_AOT) || defined(STRATA_HAS_QWEN4_GDN_C16)
 // Per-layer cache offsets in 64-byte units. The prompt path checks residency
