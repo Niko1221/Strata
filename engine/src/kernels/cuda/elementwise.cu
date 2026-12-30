@@ -37,6 +37,15 @@ __global__ void embedding_gather_kernel(const uint8_t* __restrict__ codes,
 /// relative precision; above 20 the function is `x` to within f32 anyway.
 __device__ __forceinline__ float softplus_dev(float x) { return x > 20.0f ? x : log1pf(expf(x)); }
 
+#if defined(STRATA_Q4_LITE)
+__global__ void gdn_gate_kernel(const float* __restrict__ alpha, const float* __restrict__ dt,
+                                const float* __restrict__ ssm_a, float* __restrict__ gate, int64_t h_v, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;             // n = n_tokens * h_v: every token (it was h_v, the first token only)
+    const int64_t h = i % h_v;
+    gate[i] = softplus_dev(alpha[i] + dt[h]) * ssm_a[h];
+}
+#else
 __global__ void gdn_gate_kernel(const float* __restrict__ alpha, const float* __restrict__ dt,
                                 const float* __restrict__ ssm_a, float* __restrict__ gate, int64_t h_v) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -46,6 +55,7 @@ __global__ void gdn_gate_kernel(const float* __restrict__ alpha, const float* __
     gate[i] = softplus_dev(alpha[i] + dt[h]) * ssm_a[h];
     (void) t;
 }
+#endif
 
 __global__ void scale_kernel(float* __restrict__ x, int64_t n, float s) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -169,7 +179,11 @@ void gdn_gate(const float* alpha, const float* dt, const float* ssm_a, float* ga
               int64_t h_v, void* stream) {
     if (n_tokens <= 0 || h_v <= 0) return;
     const int64_t n = n_tokens * h_v;
+#if defined(STRATA_Q4_LITE)
+    gdn_gate_kernel<<<grid_for(n), THREADS, 0, (cudaStream_t) stream>>>(alpha, dt, ssm_a, gate, h_v, n);
+#else
     gdn_gate_kernel<<<grid_for(n), THREADS, 0, (cudaStream_t) stream>>>(alpha, dt, ssm_a, gate, h_v);
+#endif
     check_launch("gdn_gate");
     sync_if_needed(stream, "gdn_gate");
 }
