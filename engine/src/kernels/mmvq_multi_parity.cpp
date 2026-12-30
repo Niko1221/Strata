@@ -134,7 +134,10 @@ long long compare(const Case& c, int T, cudaStream_t s, long long& nonfinite, lo
     if (!ck(cudaStreamSynchronize(s), "quantize")) return -1;
 
     try {
+        // At T=1 compare the stock Q8_0 singleton to the path selected by the environment.
+        if (T == 1 && c.type == 8) strata::kernels::native_mmvq_set_q8_unroll(0);
         strata::kernels::native_mmvq(c.type, dw, xq, dmulti, c.n_in, c.n_out, T, s);
+        if (T == 1 && c.type == 8) strata::kernels::native_mmvq_set_q8_unroll(-1);
         for (int j = 0; j < T; ++j)
             strata::kernels::native_mmvq(c.type, dw, (const uint8_t*) xq + (std::size_t) j * qcol,
                                          dsingle + (std::size_t) j * c.n_out, c.n_in, c.n_out, 1, s);
@@ -210,9 +213,30 @@ int sweep(bool exact, cudaStream_t s, Totals& t) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     cudaStream_t s;
     if (!ck(cudaStreamCreate(&s), "stream create")) return 1;
+
+    if (argc == 2 && std::strcmp(argv[1], "--q8-single") == 0) {
+        // Keep this comparison independent of the multi-column formats.
+        strata::kernels::native_mmvq_set_multi_exact(true);
+        int failed = 0;
+        for (int k : {512, 2048, 4096}) {
+            const int first = k == 512 ? 128 : 1024;
+            for (int rows : {first - 1, first, first + 1, 4096}) {
+                const Case c = {"Q8_0", 8, k, rows, 32, 34, {0, -1}};
+                long long nf = 0, dfin = 0;
+                bool ran = false;
+                const auto diff = compare(c, 1, s, nf, dfin, ran);
+                if (!ran || nf || diff) {
+                    std::printf("Q8_0 singleton K=%d rows=%d differences=%lld nonfinite=%lld\n", k, rows, diff, nf);
+                    ++failed;
+                }
+            }
+        }
+        std::printf("Q8_0 singleton: %d of 12 cases failed\n", failed);
+        return failed ? 1 : 0;
+    }
 
     Totals on, off;
     const int bad = sweep(true, s, on);

@@ -1475,7 +1475,7 @@ __global__ void native_mmvq_multi_kernel(const typename F::Block* __restrict__ w
 //   sm_120 (RTX 5090, BW-6a, STRATA_Q80_ROWS1=1, opt-in): every shape the one-row kernel exists for (n_in / 32 >= 4 blocks per
 //     iteration); the gains are in the 2-6 column table of q8_gemv_bench (phaseA-tests/bw/RESULTS-BW-C.md).
 // Other cards keep two rows until measured (STRATA_NO_MMVQ_ROWS2=1 forces one row everywhere; =0 keeps two everywhere).
-int dev_class() {   // 1 = gfx12, 2 = sm_86, 3 = sm_120, 0 = the rest; per device
+int dev_class() {   // 1 = gfx12, 2 = sm_86, 3 = sm_120, 4 = sm_89, 0 = the rest; per device
     static int cls[16];   // 0 unknown, else class + 1
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return 0;
@@ -1491,6 +1491,8 @@ int dev_class() {   // 1 = gfx12, 2 = sm_86, 3 = sm_120, 0 = the rest; per devic
             c = 2;
         else if (major == 12 && minor == 0)
             c = 3;
+        else if (major == 8 && minor == 9)
+            c = 4;
 #endif
         (void) cudaGetLastError();
         cls[dev] = c + 1;
@@ -3815,6 +3817,63 @@ void wave_launch(const void* weights, const void* x_q8_1, float* y, int n_in, in
 #define STRATA_WAVE_MMVQ(...)
 #endif
 
+#if !defined(__HIPCC__)
+// One warp per row. Each pair of 34-byte blocks occupies 17 aligned words.
+// Even blocks use words 0..8 and odd blocks 8..16. Select each lane's eight
+// bytes without reading past the last pair, even for a partial four-row CTA.
+template<int K>
+__global__ void __launch_bounds__(128, 6)
+ada_q8_single_kernel(const Q80Block* __restrict__ w, const Q81Block* __restrict__ x,
+                     float* __restrict__ y, int n_out) {
+    constexpr int nb = K / 32;
+    static_assert(nb % 8 == 0);
+    const int row = int(blockIdx.x) * 4 + (threadIdx.x >> 5);
+    if (row >= n_out) return;
+    const int lane = threadIdx.x & 31;
+    const auto* weights = w + size_t(row) * nb;
+    const auto* words = reinterpret_cast<const uint32_t*>(weights);
+    const int iq = 2 * (lane & 3);
+    const int sel = lane & 4 ? 0x7654 : 0x5432;
+    float acc[4] = {};
+#pragma unroll
+    for (int m = 0; m < nb / 8; ++m) {
+        const int b = 8 * m + (lane >> 2);
+        const int p = (b >> 1) * 17 + (b & 1) * 8 + iq;
+        const uint32_t u0 = __ldg(words + p);
+        const uint32_t u1 = __ldg(words + p + 1);
+        const uint32_t u2 = __ldg(words + p + 2);
+        const int v0 = __byte_perm(u0, u1, sel);
+        const int v1 = __byte_perm(u1, u2, sel);
+        const int* act = reinterpret_cast<const int*>(x[b].qs) + iq;
+        const int dot = STRATA_DP4A(v1, __ldg(act + 1), STRATA_DP4A(v0, __ldg(act), 0));
+        const float d = __half2float(weights[b].d) * __low2float(x[b].ds);
+        acc[m & 3] += d * float(dot);
+    }
+    // Keep the original four warp accumulators and their addition order.
+    float sum = acc[0];
+#pragma unroll
+    for (int v = 1; v < 4; ++v) sum = __fadd_rn(sum, acc[v]);
+    sum = warp_sum(sum);
+    if (!lane) y[row] = sum;
+}
+
+bool ada_q8_single_launch(const Q80Block* w, const Q81Block* x, float* y, int n_in, int n_out, cudaStream_t s) {
+    static const bool enabled = [] {
+        const char* v = std::getenv("STRATA_SM89_Q8_SINGLE");
+        return v && v[0] == '1' && !v[1];
+    }();
+    if (!enabled || !g_multi_exact || g_q8v_force == 0 || s26_tsum_on() ||
+        (reinterpret_cast<uintptr_t>(w) & 3u) || (reinterpret_cast<uintptr_t>(x) & 3u) ||
+        (n_in != 512 && n_in != 2048 && n_in != 4096) ||
+        n_out < (n_in == 512 ? 128 : 1024) || dev_class() != 4) return false;
+    const unsigned grid = (unsigned(n_out) + 3) / 4;
+    if (n_in == 512) ada_q8_single_kernel<512><<<grid, 128, 0, s>>>(w, x, y, n_out);
+    else if (n_in == 2048) ada_q8_single_kernel<2048><<<grid, 128, 0, s>>>(w, x, y, n_out);
+    else ada_q8_single_kernel<4096><<<grid, 128, 0, s>>>(w, x, y, n_out);
+    return true;
+}
+#endif
+
 template<typename Weight, int Qi>
 void small_mmvq(const void* weights, const void* x_q8_1, float* y,
                 int n_in, int n_out, int ncols, void* stream) {
@@ -3833,6 +3892,11 @@ void small_mmvq(const void* weights, const void* x_q8_1, float* y,
     const auto* w = static_cast<const Weight*>(weights);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
+#if !defined(__HIPCC__)
+    if constexpr (std::is_same_v<Weight, Q80Block> && Qi == 8) {
+        if (ada_q8_single_launch(w, x, y, n_in, n_out, s)) { launch_check(); return; }
+    }
+#endif
     const dim3 threads(WARP, WARPS);
     if (n_in / 32 < 2 * WARPS * WARP / Qi) {
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);

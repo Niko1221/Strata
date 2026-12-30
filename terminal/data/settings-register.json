@@ -102130,6 +102130,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_SM89_Q8_SINGLE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/native_mmvq.cu",
+     "line": 3862,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Set to 1 for one-warp unpacked Q8_0 single-column projections on CUDA compute capability 8.9.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_SMALL_UNR",
    "backends": [
     "cuda-hip"
