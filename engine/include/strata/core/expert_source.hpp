@@ -1625,6 +1625,6 @@ private:
 /// `pad` (optional): the destination is the page-aligned padded layout (pin by need), see PadMap.
 LoadStats load_experts_gguf(const std::string& native, uint8_t* dst, const strata::kernels::cpu::ExpertLayout& lay,
                             int threads, bool unbuffered = false, const std::atomic<int>* ready = nullptr,
-                            const PadMap* pad = nullptr);
+                            const PadMap* pad = nullptr, bool drop_behind = false);
 
 }  // namespace strata::core

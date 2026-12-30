@@ -61,6 +61,11 @@ bool load(const fs::path& dir, int64_t n_layers, int64_t n_expert, std::string& 
 
 // ---- 1. the real packs' files
 void real_packs(const fs::path& data) {
+    if (strata::kernels::cpu::H != 2560 || strata::kernels::cpu::FF != 640) {
+        std::printf("  %-84s skip (Flash-Next 2560x640 fixtures; compiled geometry is %dx%d)\n",
+                    "real_packs", strata::kernels::cpu::H, strata::kernels::cpu::FF);
+        return;
+    }
     for (const char* pack : {"q2_0", "iq2_xs", "iq3_xxs", "iq3_s", "coder-iq1_m", "swift-iq2_xs"}) {
         TempDir d;
         fs::copy_file(data / (std::string(pack) + ".txt"), d.path / "native_experts.txt");
@@ -120,7 +125,7 @@ std::string manifest(int version, const std::string& col1, int64_t blob, int n_e
 void columns() {
     strata::kernels::cpu::NativeFmt f;
     std::string err;
-    if (!strata::kernels::cpu::native_fmt(12, 7, 2560, 640, f, err)) {
+    if (!strata::kernels::cpu::native_fmt(12, 7, strata::kernels::cpu::H, strata::kernels::cpu::FF, f, err)) {
         check(false, "Q4_K/Q5_1 native format: " + err);
         return;
     }
@@ -151,7 +156,7 @@ void columns() {
 // ---- 3. the arena from synthetic shards
 void arena() {
     using fixture::Tensor;
-    constexpr int64_t H = 2560, FF = 640, NE = 2;
+    constexpr int64_t H = strata::kernels::cpu::H, FF = strata::kernels::cpu::FF, NE = 2;
     const uint32_t Q4_K = 12, Q5_1 = 7, Q5_K = 13, Q8_0 = 8, Q3_K = 11, IQ3_S = 21;
     strata::kernels::cpu::NativeFmt f0, f1;
     std::string err;
@@ -391,7 +396,9 @@ void arena() {
                            {"blk.0.ffn_down_exps.weight", {FF, H, NE + 1}, Q5_1, 33}});
     ok = load(d2.path / "pack", 1, 512, err) && !strata::core::check_experts_gguf(C.string(),
                                                                                   strata::kernels::cpu::expert_layout(), err);
-    check(ok && err.find("is not [640, 2560, 2]") != std::string::npos, "a down tensor of another shape is refused");
+    const std::string want_shape =
+        "is not [" + std::to_string(FF) + ", " + std::to_string(H) + ", " + std::to_string(NE) + "]";
+    check(ok && err.find(want_shape) != std::string::npos, "a down tensor of another shape is refused");
 }
 }  // namespace
 
