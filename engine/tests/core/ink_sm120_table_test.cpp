@@ -118,7 +118,7 @@ int main() {
         const Sm120Decision q = decide(r5090, {});
         CHECK((q.parts & P_TC_ATTN) && q.parts == kSm120Fast5090);                            // the 5090 row: the big set + TC_ATTN (FASTQ equal, 11-26)
         const Sm120Decision e = decide(r5080, {{"STRATA_INK_SM120", "1"}});                   // one switch away
-        CHECK(e.mode == Sm120Decision::Fast && (e.parts & P_COMPACT) && !e.default_on_applied);
+        CHECK(e.mode == Sm120Decision::Fast && (e.parts & P_COMPACT) && (e.parts & P_PF_ATTN) && !e.default_on_applied);
     }
     // ---- nothing set on the two measured rows: their fast set is the default, with one line saying so ----
     {

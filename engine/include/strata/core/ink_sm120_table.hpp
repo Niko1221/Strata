@@ -206,8 +206,8 @@ inline const Sm120Row* ink_sm120_rows(int* n) {
          0, 0, 256, 20, 512, 768, 0, 1,   // the 5090's FP8 cache: 512 MiB headroom, 768 MiB reserved for it in the K/V sizing (PLACEHOLDER: measure on a 5060 Ti)
          1, 12, 24, 2, 2.0f, 1.02f, 0.28f, true},
         // ---- placeholders: not measured, the old path runs unless STRATA_INK_SM120_ROW names a row ----
-        {"5080", "RTX 5080", 80, 88, 15, 17, true, "measured (rows lane 11-26, Vast 5080 16 GB): fast = compact; +60% C1 decode, 4K prefill 2.7x; 32K prefill and decode LOSE (K/V in host memory): default off, STRATA_INK_SM120=1 turns it on",
-         kSm120SmallFast, kSm120SmallExact, Sm120Fp8::Cache, Sm120C64::K8v4, STRATA_SM120_SMALL_MOE_BK,
+        {"5080", "RTX 5080", 80, 88, 15, 17, true, "measured (rows lane 11-26, Vast 5080 16 GB): fast = compact + PF_ATTN; +60% C1 decode, 4K prefill 2.7x; 32K prefill and decode LOSE (K/V in host memory): default off, STRATA_INK_SM120=1 turns it on",
+         kSm120SmallFast | P_PF_ATTN, kSm120SmallExact, Sm120Fp8::Cache, Sm120C64::K8v4, STRATA_SM120_SMALL_MOE_BK,
          0, 0, 256, 20, 0, 0, 0, 1,
          1, 12, 24, 2, 2.0f, 1.02f, 0.28f, false},
         {"5070ti", "RTX 5070 Ti", 66, 74, 15, 17, true, "measured (rows lane 11-26, Vast 5070 Ti 16 GB): fast = compact; C1 decode +50%, 4K prefill 2.4x; 32K prefill loses: default off, STRATA_INK_SM120=1 turns it on",
