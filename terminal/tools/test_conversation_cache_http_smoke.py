@@ -37,7 +37,52 @@ class FakeClient:
         return io.BytesIO((('data: ' if stream else '') + json.dumps(data) + '\n').encode())
 
 
+class NcxClient(FakeClient):
+    def __init__(self, reuse=(0, 8192, 0, 8192, 0), restored='blue'):
+        super().__init__()
+        self.reuse = iter(reuse)
+        self.restored = restored
+
+    def metrics(self):
+        metrics = super().metrics()
+        metrics['engine'] = {'model': 'fake', 'engine': 'ncx-serve-0', 'prefix_cache': 1}
+        return metrics
+
+    def request(self, model, content):
+        response = super().request(model, content)
+        self.history[-1]['reused'] = next(self.reuse)
+        if len(self.history) == 4:
+            return io.BytesIO(response.read().replace(b'blue', self.restored.encode()))
+        return response
+
+
 class HttpSmoke(unittest.TestCase):
+    def test_ncx_without_slot_telemetry(self):
+        client = NcxClient()
+        result = run(client, ncx=True)
+        self.assertEqual([r['name'] for r in result['records']], ['A', 'A-warm', 'B', 'A-restored', 'A-edited'])
+        short, original, edited = client.cache
+        self.assertLess(len(short), 256)
+        self.assertEqual(edited, original.replace('blue square', 'yellow square', 1))
+
+    def test_ncx_rejects_lost_or_stale_checkpoints(self):
+        for reuse, error in [((0, 0), 'warm checkpoint'),
+                             ((0, 8192, 0, 0), 'lost A checkpoint'),
+                             ((0, 8192, 0, 4096), 'lost A checkpoint'),
+                             ((0, 8192, 0, 8192, 8192), 'stale checkpoint')]:
+            with self.subTest(reuse=reuse), self.assertRaisesRegex(RuntimeError, error):
+                run(NcxClient(reuse), ncx=True)
+
+    def test_ncx_checks_output_even_on_hit(self):
+        with self.assertRaisesRegex(RuntimeError, 'restored A output mismatch'):
+            run(NcxClient(restored='green'), ncx=True)
+
+    def test_ncx_refuses_other_engines(self):
+        client = FakeClient()
+        with self.assertRaisesRegex(RuntimeError, 'requires NCX'):
+            run(client, ncx=True)
+        self.assertFalse(client.history)
+
     def test_orchestration_offline(self):
         result = run(FakeClient())
         self.assertEqual(len(result['records']), 12)
