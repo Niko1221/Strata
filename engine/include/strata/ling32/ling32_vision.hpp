@@ -101,7 +101,8 @@ struct VisionRunOpts {
     std::vector<std::string> images;
 };
 
-// when to use which encoder (owner plan): GPU encoder at 24 GB of VRAM or more, CPU below. Returns "gpu" or "cpu".
-inline const char* vision_default_backend(uint64_t device_total_bytes) { return device_total_bytes >= (24ull << 30) ? "gpu" : "cpu"; }
+// Universal ALL-GPU Dynamic Elastic Vision: GPU encoder on all GPUs (> 0 VRAM) with automatic ExpertStore
+// shrink/regrow and CPU fallback on OOM or --vision-device cpu. Returns "gpu" or "cpu".
+inline const char* vision_default_backend(uint64_t device_total_bytes) { return device_total_bytes > 0 ? "gpu" : "cpu"; }
 
 }  // namespace strata::ling32

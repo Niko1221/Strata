@@ -27,7 +27,7 @@ bool qwen4_xe2_w3_prewarm_moe(int, int, int, int, int, int, const Qwen4W3MoeLaye
     return false;
 }
 
-void qwen4_xe2_w3_refresh_moe_slots(const int32_t*, const uint8_t*, const uint64_t*, int64_t, void*) noexcept {}
+void qwen4_xe2_w3_refresh_moe_slots(const int32_t*, const uint8_t*, const uint64_t*, int64_t, void*, bool) noexcept {}
 
 bool qwen4_xe2_w3_layer_ready(int, int, int, int, int, int, int, int, void*) noexcept { return false; }
 
@@ -78,5 +78,12 @@ bool qwen4_xe2_w3_gdn_commit_all(const int32_t*, void*) noexcept { return false;
 bool qwen4_xe2_w3_try_gdn_prefill(int, int, int, int, int, float*, float*, const float*, const float*, const float*,
                                   const float*, const float*, const float*, const float*, uint16_t*, int, float,
                                   void*) noexcept { return false; }
+
+bool qwen4_xe2_w4_head_enabled(void*) noexcept { return false; }
+bool qwen4_xe2_w4_prewarm_head_host(int, const void*, const void*, int, int, int, void*) noexcept { return false; }
+void qwen4_xe2_w4_rebind_head_key(const void*, const void*) noexcept {}
+bool qwen4_xe2_w4_head_ready(int, const void*, int, int, int, void*) noexcept { return false; }
+bool qwen4_xe2_w4_try_head_argmax(const float*, int, int32_t*, void*) noexcept { return false; }
+bool qwen4_xe2_w4_try_head_logits(const float*, int, float*, void*) noexcept { return false; }
 
 }  // namespace strata::kernels

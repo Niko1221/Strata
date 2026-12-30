@@ -286,6 +286,14 @@ public:
 #else
     void last_fork_2nd(Fork2nd& out) const;
 #endif
+#ifdef STRATA_Q4_LITE
+    /// Opt-in calibrated multi-CTA lattice Tree-16 selector (call before prepare()).
+    void set_tree16_calibrated(bool on, strata::spec::Df2Tree16CalParams cal = {}) {
+        tree16_cal_ = on;
+        tree16_cal_params_ = cal;
+    }
+    bool tree16_calibrated() const { return tree16_cal_; }
+#endif
 
     uint64_t vram_bytes() const { return vram_; }
     int64_t n_draft_vocab() const { return n_dvocab_; }
@@ -453,6 +461,11 @@ private:
     int ndraft_ = kDrafts;
     bool tree_mode_ = false;
     bool tree16_mode_ = false;
+#ifdef STRATA_Q4_LITE
+    bool tree16_cal_ = false;
+    strata::spec::Df2Tree16CalParams tree16_cal_params_{};
+    float* tree_lattice_ = nullptr;
+#endif
     bool tree_sink_ = true;          ///< drafts a window can use (set_max_drafts)
     int64_t have_ctx_ = 0;
     // ---- ring log (see begin_request)

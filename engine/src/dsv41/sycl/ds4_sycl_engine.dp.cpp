@@ -8,6 +8,7 @@
 
 #include "ds4_sycl_rt.hpp"
 #include "ds4_sycl_w3_esimd.hpp"
+#include "ds4_sycl_w4_esimd.hpp"
 #include "ds4_kernels.cuh"
 #include "strata/dsv41/exl3.hpp"
 #include "strata/dsv41/exl3_cpu.hpp"
@@ -1885,6 +1886,7 @@ void iota_rows(int* out, int T, int n, int stride, cudaStream_t s) {
 void markov_add(float* logits, const uint16_t* E, const uint16_t* H, const int* tok, int V, int R, cudaStream_t s) {
     if (V <= 0 || R <= 0) return;
     auto& q = sycl_rt::queue_from_stream(s);
+    sycl_w4::w4_invalidate_head_argmax(sycl_rt::device_from_stream(s), logits);
     const size_t gx = static_cast<size_t>(cdiv(V, kWarps)) * kThreads;
     q.submit([&](sycl::handler& cg) {
         sycl::local_accessor<float, 1> er(sycl::range<1>(static_cast<size_t>(R)), cg);
@@ -1914,6 +1916,7 @@ void markov_add(float* logits, const uint16_t* E, const uint16_t* H, const int* 
 void markov_add_q8(float* logits, const uint16_t* E, const uint8_t* Hq, const int* tok, int V, int R, cudaStream_t s) {
     if (V <= 0 || R <= 0) return;
     auto& q = sycl_rt::queue_from_stream(s);
+    sycl_w4::w4_invalidate_head_argmax(sycl_rt::device_from_stream(s), logits);
     const size_t gx = static_cast<size_t>(cdiv(V, kWarps)) * kThreads;
     q.submit([&](sycl::handler& cg) {
         sycl::local_accessor<float, 1> er(sycl::range<1>(static_cast<size_t>(R)), cg);
@@ -2429,6 +2432,11 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
         }
         // Fast GPU-resident parallel argmax (zero D2H, lowest-index tie-break)
         auto& q = strata::ds4::sycl_rt::queue_from_stream(static_cast<cudaStream_t>(stream));
+        const int dev = strata::ds4::sycl_rt::device_from_stream(static_cast<cudaStream_t>(stream));
+        if (p.logit_bias == nullptr &&
+            strata::ds4::sycl_w4::w4_try_consume_head_argmax(q, dev, logits, n_tokens, n_vocab, out)) {
+            return;
+        }
         const float* lb = p.logit_bias;
         constexpr int kST = 256, kSW = kST / 32;
         q.submit([&](sycl::handler& cg) {

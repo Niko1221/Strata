@@ -10,12 +10,12 @@
  * The first one that runs `cloudflared --version` and is new enough is used; the answer says which one and from where.
  * Nothing here downloads or installs anything.
  */
-import { utf8Script } from './powershell-utf8.mjs';
 import { execFile } from 'node:child_process';
 import { access, stat } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { homedir } from 'node:os';
 import { win32, posix } from 'node:path';
+import { win32BridgeRequest } from './win32-bridge.mjs';
 
 /** The quick tunnel flags Strata passes (tunnel --url, --no-autoupdate, --grace-period) and the "Registered tunnel connection" log line it waits for exist from 2022.1.0. */
 export const MIN_VERSION = '2022.1.0';
@@ -131,15 +131,17 @@ export function skippedMessage(skipped) {
  * where procs is [{ pid, command }] (the command line is for matching only: it can hold a tunnel token and is never shown).
  * Failing to look is "not running": a missing ps must never block the tunnel.
  */
-export async function findRunningConnector({ platform = process.platform, exclude = [], run = defaultProbe } = {}) {
+export async function findRunningConnector({ platform = process.platform, exclude = [], run = defaultProbe, bridge = win32BridgeRequest } = {}) {
   const skip = new Set(exclude.filter(Number.isInteger));
   let procs = [];
   if (platform === 'win32') {
-    const out = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', utf8Script("Get-CimInstance Win32_Process -Filter \"Name='cloudflared.exe'\" | ForEach-Object { \"$($_.ProcessId)`t$($_.CommandLine)\" }")]);
-    procs = out.split(/\r?\n/).map(l => /^(\d+)\t(.*)$/.exec(l)).filter(Boolean).map(m => ({ pid: Number(m[1]), command: m[2] }));
-    if (!procs.length) {   // no PowerShell answer: at least the pids
+    const info = bridge ? await bridge('/shell/win32/process-info?name=cloudflared.exe', { timeoutMs: 4000 }) : null;
+    if (info?.ok && Array.isArray(info.procs)) {
+      procs = info.procs.filter(p => Number.isInteger(p?.pid)).map(p => ({ pid: p.pid, command: String(p.command ?? '') }));
+    }
+    if (!procs.length) {
       const list = await run('tasklist', ['/FI', 'IMAGENAME eq cloudflared.exe', '/NH', '/FO', 'CSV']);
-      procs = [...list.matchAll(/"cloudflared\.exe","(\d+)"/gi)].map(m => ({ pid: Number(m[1]), command: '' }));
+      procs = [...String(list ?? '').matchAll(/"cloudflared\.exe","(\d+)"/gi)].map(m => ({ pid: Number(m[1]), command: '' }));
     }
   } else {
     const out = await run('ps', ['-axo', 'pid=,comm=,args=']);

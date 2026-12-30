@@ -138,10 +138,34 @@ class DialectTest(unittest.TestCase):
             for calls, text in self.each_way(todo + after):
                 self.assertEqual((calls, text.strip()), ([fixed, *more], ""), after)
 
+    def test_a_missing_inner_array_close_is_not_an_extra_brace(self):
+        raw = '{"phases":[{"items":[{"x":1}},{"items":[]}]}'
+        fixed = whole("todo", '{"phases":[{"items":[{"x":1}]},{"items":[]}]}')
+        for calls, text in self.each_way("[TOOL_CALLS]todo[ARGS]" + raw):
+            self.assertEqual((calls, text), ([fixed], ""))
+
+    def test_one_extra_brace_between_objects_in_an_array_is_removed(self):
+        raw = '{"tasks":[{"note":"}},{ \\u263a"}} \n , {"subject":"b"}]}'
+        fixed = whole("todo", raw.replace('"}} \n', '"} \n'))
+        for calls, text in self.each_way("[TOOL_CALLS]todo[ARGS]" + raw):
+            self.assertEqual((calls, text), ([fixed], ""))
+
+        d = D.NemochonkDialect(stream_args=True)
+        prefix, suffix = raw.split("} \n", 1)
+        self.assertEqual(d.feed_channels("[TOOL_CALLS]todo[ARGS]" + prefix),
+                         [("call_open", "todo"), ("call_args", prefix)])
+        self.assertEqual(d.feed_channels("} \n , "), [])
+        self.assertEqual(d.feed_channels(suffix.removeprefix(" , ")), [
+            ("call_args", " \n" + suffix), ("call_done", ("todo", prefix + " \n" + suffix)),
+        ])
+
     def test_a_broken_call_is_not_guessed_and_takes_nothing_with_it(self):
         for raw in ('{"list": ["a", "b"}, "op": "init"}',                    # a `}` for the `]`: must not run without "op"
                     '{"list": [[1, 2]}',                                     # [[1, 2]] or [[1], 2]
                     '{"list": ["a", {"b": 1',                                # never closed
+                    '{"list": [{"a": 1}}, {"b": 2}',                          # stray brace, but still incomplete
+                    '{"list": [{"a": 1}}, {"b": 2}}, {"c": 3}]}',             # more than one stray brace
+                    '{"list": [{"a": 1}}, {"b": }]}',                        # correction must parse as a whole
                     '{"list": ["a"}, "text": "[TOOL_CALLS]rm[ARGS]{}"]',     # a call in one of its strings is no call
                     '{"op": "init"]\nNow the 5" case. '):                    # the text after it is not part of it
             for got in self.each_way("[TOOL_CALLS]todo[ARGS]" + raw + '[TOOL_CALLS]read[ARGS]{"path": "x"} done [1]'):

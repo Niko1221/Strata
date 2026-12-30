@@ -142,6 +142,17 @@ inline uint64_t resolve_slot_host_kv_bytes(bool direct_slot_on, uint64_t allocat
     return direct_slot_on ? analytic_slot_host_bytes : allocated_host_bytes;
 }
 
+#ifdef STRATA_Q4_LITE
+/// The RAM the engine still takes after the slots are carved.  Where the arena, the --conversation-cache-mib budget and
+/// the reserve all fit, both are counted.  On a tighter box the arena alone is, as long as the available RAM covers
+/// `arena_need`, what its load asks for (UINT64_MAX: no arena is loaded).  The cache then parks within the RAM left.
+inline uint64_t slot_ram_later_bytes(uint64_t available, uint64_t arena, uint64_t conversation_cache, uint64_t reserve,
+                                     uint64_t arena_need) noexcept {
+    if (available >= arena + conversation_cache + reserve) return arena + conversation_cache;
+    return available >= arena_need ? arena : 0;
+}
+#endif
+
 /// Resolves Verifier::commit_deferred() for both solo and batch windows so STOP/cancel logic
 /// agrees with batch_self_commits() under STRATA_BATCH_SELF_COMMIT=1 / STRATA_ONE_TOKEN_COMMIT=0 / STRATA_QFUSE=1.
 inline bool commit_is_deferred(int last_t, bool last_batch, bool batch_self_commits, bool solo_self_commits,

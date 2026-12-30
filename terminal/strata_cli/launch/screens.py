@@ -1917,6 +1917,8 @@ class AdvancedScreen(Base):
     def set_value(self, key: str, value: str) -> None:
         s = self.ctx.settings
         s.extra[key] = value
+        if key not in s.set_keys:
+            s.set_keys = (*s.set_keys, key)             # the launch checks the name against the engine's flag list, as it checks a --set name
         warn = P.check_name(key, self.ctx.engine_flags)
         self.ctx.invalidate_rows()
         self.rows = self.ctx.advanced_rows()
