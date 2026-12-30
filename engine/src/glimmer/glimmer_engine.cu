@@ -35,6 +35,7 @@
 #include "glimmer_runtime_flags.hpp"
 #include "glimmer_slot_cache.hpp"
 #include "glimmer_suffix.hpp"
+#include "strata/spec/pack_bpe_codec.hpp"
 #include "glimmer_tc16.cuh"
 #include "glimmer_tiled_sm86.cuh"
 #include "glimmer_tiles70.hpp"
@@ -1492,6 +1493,7 @@ struct GlimmerEngine::Impl {
     }
 
     SuffixDrafter suffix;
+    strata::spec::PackBpeCodec shadow_codec_bpe;
     HostDFlashSelector host_selector;
     std::unique_ptr<HostFfnPool> host_ffn_pool;
     bool has_cpu_ffn = false;
@@ -2449,6 +2451,44 @@ struct GlimmerEngine::Impl {
             use_suffix = true;
         } else {
             use_suffix = flags.suffix;
+        }
+        // Lazily load GGUF tokenizer metadata for SuffixDrafter ShadowCodec ONLY when suffix is enabled.
+        if (use_suffix) {
+            try {
+                auto tr = GgufReader::open(opts.target_gguf, /*use_mmap=*/false);
+                std::vector<std::string> tokens = tr.get_str_array("tokenizer.ggml.tokens");
+                std::vector<std::string> merges = tr.get_str_array("tokenizer.ggml.merges");
+                const std::string pre = tr.get_str("tokenizer.ggml.pre", "inkling2");
+                std::vector<int32_t> tok_types;
+                if (const auto* ty_meta = tr.get_meta("tokenizer.ggml.token_type");
+                    ty_meta && ty_meta->type == GgufValType::ARRAY) {
+                    tok_types.reserve(ty_meta->items.size());
+                    for (const auto& item : ty_meta->items) tok_types.push_back(static_cast<int32_t>(item.as_i64()));
+                }
+                std::string sc_err;
+                if (!tokens.empty() &&
+                    shadow_codec_bpe.load_from_memory(tokens, std::move(merges), pre, /*ignore_merges=*/true,
+                                                      tok_types.empty() ? nullptr : &tok_types, &sc_err)) {
+                    ShadowCodec sc;
+                    sc.ctx = &shadow_codec_bpe;
+                    sc.piece = [](void* ctx, int32_t id, const char** data, size_t* len) -> bool {
+                        return static_cast<const strata::spec::PackBpeCodec*>(ctx)->piece(id, data, len);
+                    };
+                    sc.decode = [](void* ctx, const int32_t* ids, size_t n, std::string& out) -> bool {
+                        return static_cast<const strata::spec::PackBpeCodec*>(ctx)->decode(ids, n, out);
+                    };
+                    sc.encode = [](void* ctx, const char* data, size_t len, std::vector<int32_t>& out) -> bool {
+                        return static_cast<const strata::spec::PackBpeCodec*>(ctx)->encode(data, len, out);
+                    };
+                    suffix.set_shadow_codec(sc);
+                    std::fprintf(stderr, "[glimmer] ShadowCodec bound from GGUF metadata (vocab=%zu pre=%s)\n",
+                                 shadow_codec_bpe.vocab_size(), pre.c_str());
+                } else if (!sc_err.empty()) {
+                    std::fprintf(stderr, "[glimmer] ShadowCodec skipped: %s\n", sc_err.c_str());
+                }
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "[glimmer] ShadowCodec skipped: %s\n", e.what());
+            }
         }
 
         // FP8 / MXFP8 / NVFP4 tiled TC prefill policy (SM89/90/120/121).
@@ -10024,7 +10064,7 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
             SuffixPeekResult sp{};
             const int max_allowed_width = std::min(rem_ctx, max_wide_w);
             if (suffix_active && max_allowed_width >= 2) {
-                sp = impl_->suffix.peek_result(tok, std::min(64, max_allowed_width));
+                sp = impl_->suffix.peek_with_shadow(tok, std::min(64, max_allowed_width));
             }
             if (sp.can_wide64() && rem_gen >= 24 && pos + 64 <= impl_->max_ctx && max_allowed_width >= 64) {
                 // Wide-64 linear suffix fast path (skips DFlash-2 draft; syncs DFlash-2 taps after verify).
@@ -10254,7 +10294,8 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
                 const int next_cur = (from_suffix && accepted >= 1 && sp.tentative_cursor >= 0)
                                          ? (sp.tentative_cursor + commit_n)
                                          : -1;
-                impl_->suffix.commit(static_cast<int>(step_tokens.size()), step_tokens.data(), next_cur);
+                impl_->suffix.commit(static_cast<int>(step_tokens.size()), step_tokens.data(), next_cur,
+                                     from_suffix ? sp.source : SuffixDrafter::kSourceRawSam);
                 if (from_suffix) {
                     impl_->suffix.note_suffix_outcome(accepted);
                     if (accepted >= 1) suffix_miss_streak = 0;
@@ -10278,7 +10319,7 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
             const int max_allowed_width = std::min(rem_ctx, max_wide_w);
             SuffixPeekResult sp{};
             if (max_allowed_width >= 2 && rem_gen >= 2) {
-                sp = impl_->suffix.peek_result(tok, std::min(64, max_allowed_width));
+                sp = impl_->suffix.peek_with_shadow(tok, std::min(64, max_allowed_width));
             }
             int W = 0;
             if (sp.can_wide64() && rem_gen >= 24 && pos + 64 <= impl_->max_ctx && max_allowed_width >= 64) {
@@ -10355,7 +10396,7 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
                                      ? (sp.tentative_cursor + commit_n)
                                      : -1;
             if (!step_tokens.empty()) {
-                impl_->suffix.commit(static_cast<int>(step_tokens.size()), step_tokens.data(), next_cur);
+                impl_->suffix.commit(static_cast<int>(step_tokens.size()), step_tokens.data(), next_cur, sp.source);
                 impl_->suffix.note_suffix_outcome(accepted);
             }
             ++stats.rounds;

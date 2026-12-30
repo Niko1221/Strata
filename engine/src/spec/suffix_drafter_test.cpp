@@ -1178,6 +1178,60 @@ void unit_tests() {
                   "long8_index propose_after does not mutate committed state");
         }
     }
+    {   // 14: PackBpeCodec::load_from_memory + inkling2 pre-tokenizer + token_type filtering + ShadowCodec
+        auto gbyte = [](uint8_t b) {
+            uint32_t cp = b;
+            const bool kept = (b >= 0x21 && b <= 0x7E) || (b >= 0xA1 && b <= 0xAC) || (b >= 0xAE);
+            if (!kept) {
+                uint32_t ex = 0;
+                for (int x = 0; x < b; ++x) {
+                    const bool k = (x >= 0x21 && x <= 0x7E) || (x >= 0xA1 && x <= 0xAC) || (x >= 0xAE);
+                    if (!k) ++ex;
+                }
+                cp = 256u + ex;
+            }
+            std::string s;
+            if (cp < 0x80u) s.push_back((char) cp);
+            else { s.push_back((char) (0xC0u | (cp >> 6))); s.push_back((char) (0x80u | (cp & 0x3Fu))); }
+            return s;
+        };
+        std::vector<std::string> toks(256);
+        std::vector<int32_t> types(256, 1);
+        for (int b = 0; b < 256; ++b) toks[(size_t) b] = gbyte((uint8_t) b);
+        const int32_t id_ctrl = (int32_t) toks.size();
+        toks.push_back("<|endoftext|>"); types.push_back(3);
+        const int32_t id_html = (int32_t) toks.size();
+        toks.push_back("HTMLParser"); types.push_back(1);
+        const int32_t id_123 = (int32_t) toks.size();
+        toks.push_back("123"); types.push_back(1);
+        const int32_t id_456 = (int32_t) toks.size();
+        toks.push_back("456"); types.push_back(1);
+        const int32_t id_user_s = (int32_t) toks.size();
+        toks.push_back("user's"); types.push_back(1);
+        const int32_t id_we_re = (int32_t) toks.size();
+        toks.push_back("\xC4\xA0WE'RE"); types.push_back(1);
+        const int32_t id_punct_nl = (int32_t) toks.size();
+        toks.push_back(";//\xC4\x8A/"); types.push_back(1);
+
+        strata::spec::PackBpeCodec c;
+        std::string err;
+        check(c.load_from_memory(toks, {}, "inkling2", /*ignore_merges=*/true, &types, &err), "load_from_memory inkling2");
+        check(c.vocab_size() == toks.size(), "vocab_size matches in-memory tokens");
+
+        std::vector<int32_t> ids;
+        check(c.encode("HTMLParser", 10, ids) && ids.size() == 1 && ids[0] == id_html, "inkling2 HTMLParser stays single piece");
+        check(c.encode("1234567", 7, ids) && ids.size() == 3 && ids[0] == id_123 && ids[1] == id_456 && ids[2] == '7',
+              "inkling2 \\p{N}{1,3} splits 1234567 -> 123|456|7");
+        check(c.encode("user's WE'RE", 12, ids) && ids.size() == 2 && ids[0] == id_user_s && ids[1] == id_we_re,
+              "inkling2 contractions match with prefix space");
+        check(c.encode(";//\n/a", 6, ids) && ids.size() == 2 && ids[0] == id_punct_nl, "inkling2 punct+CRLF/slash rule");
+        check(c.encode("<|endoftext|>", 13, ids) && ids.size() > 1 && ids[0] != id_ctrl,
+              "token_type != 1 excludes control token from normal encode()");
+        // Verify decode returns exact UTF-8 and control literal
+        std::string dec;
+        const int32_t ctrl_seq[] = {id_ctrl};
+        check(c.decode(ctrl_seq, 1, dec) && dec == "<|endoftext|>", "control token decodes verbatim");
+    }
     std::printf("suffix_drafter unit tests: %s\n", g_fail ? "FAILED" : "OK");
 }
 

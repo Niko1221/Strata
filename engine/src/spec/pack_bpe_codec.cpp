@@ -49,7 +49,120 @@ inline bool is_S(uint32_t c) {
     if (c < 0x80u) return c == ' ' || (c >= 0x09u && c <= 0x0du) || (c >= 0x1cu && c <= 0x1fu);
     return in_ranges(kBpeUniS, c);
 }
+inline bool is_S_ink(uint32_t c) {
+    if (c < 0x80u) return c == ' ' || (c >= 0x09u && c <= 0x0du);
+    return in_ranges(kBpeUniSInk, c);
+}
+inline bool is_LuLt(uint32_t c) {
+    if (c < 0x80u) return c >= 'A' && c <= 'Z';
+    return in_ranges(kBpeUniLuLt, c);
+}
+inline bool is_Ll(uint32_t c) {
+    if (c < 0x80u) return c >= 'a' && c <= 'z';
+    return in_ranges(kBpeUniLl, c);
+}
+inline bool is_LmLo(uint32_t c) {
+    if (c < 0x80u) return false;
+    return in_ranges(kBpeUniLmLo, c);
+}
+inline bool is_upper_ink(uint32_t c) { return is_LuLt(c) || is_LmLo(c) || is_M(c); }
+inline bool is_lower_ink(uint32_t c) { return is_Ll(c) || is_LmLo(c) || is_M(c); }
 inline bool is_crlf(uint32_t c) { return c == '\r' || c == '\n'; }
+
+size_t match_contraction_ink(const std::vector<uint32_t>& c, size_t q) {
+    const size_t n = c.size();
+    if (q + 1 < n && c[q] == '\'') {
+        const uint32_t a = c[q + 1];
+        if (a == 's' || a == 'S' || a == 't' || a == 'T' || a == 'm' || a == 'M' || a == 'd' || a == 'D')
+            return q + 2;
+        if (q + 2 < n) {
+            const uint32_t b = c[q + 2];
+            if ((a == 'r' || a == 'R') && (b == 'e' || b == 'E')) return q + 3;
+            if ((a == 'v' || a == 'V') && (b == 'e' || b == 'E')) return q + 3;
+            if ((a == 'l' || a == 'L') && (b == 'l' || b == 'L')) return q + 3;
+        }
+    }
+    return q;
+}
+
+size_t match_pre_inkling2_at(const std::vector<uint32_t>& c, size_t i) {
+    const size_t n = c.size();
+    const bool has_opt_prefix = (i + 1 < n && !is_crlf(c[i]) && !is_L(c[i]) && !is_N(c[i]));
+
+    // Branch 1: [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|...)?
+    for (int tp = has_opt_prefix ? 1 : 0; tp >= 0; --tp) {
+        size_t p = i + (size_t) tp;
+        int64_t last_low = -1;
+        while (p < n && is_upper_ink(c[p])) { if (is_lower_ink(c[p])) last_low = (int64_t) p; ++p; }
+        if (p < n && is_Ll(c[p])) {
+            size_t q = p + 1;
+            while (q < n && is_lower_ink(c[q])) ++q;
+            return match_contraction_ink(c, q);
+        }
+        if (last_low >= 0) return match_contraction_ink(c, (size_t) last_low + 1);
+    }
+    // Branch 2: [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|...)?
+    for (int tp = has_opt_prefix ? 1 : 0; tp >= 0; --tp) {
+        const size_t k0 = i + (size_t) tp;
+        if (k0 < n && is_upper_ink(c[k0])) {
+            size_t p = k0 + 1;
+            while (p < n && is_upper_ink(c[p])) ++p;
+            size_t q = p;
+            while (q < n && is_lower_ink(c[q])) ++q;
+            return match_contraction_ink(c, q);
+        }
+    }
+    // Branch 3: \p{N}{1,3}
+    if (is_N(c[i])) {
+        size_t k = i + 1;
+        while (k < n && k - i < 3 && is_N(c[k])) ++k;
+        return k;
+    }
+    // Branch 4:  ?[^\s\p{L}\p{N}]+[\r\n/]*
+    auto is_punct_sym = [](uint32_t cp) { return !is_S_ink(cp) && !is_L(cp) && !is_N(cp); };
+    size_t k = (c[i] == ' ' && i + 1 < n && is_punct_sym(c[i + 1])) ? (i + 1) : i;
+    if (k < n && is_punct_sym(c[k])) {
+        while (k < n && is_punct_sym(c[k])) ++k;
+        while (k < n && (c[k] == '\r' || c[k] == '\n' || c[k] == '/')) ++k;
+        return k;
+    }
+    // Branches 5-7: \s*[\r\n]+ | \s+(?!\S) | \s+
+    size_t w = i;
+    while (w < n && is_S_ink(c[w])) ++w;
+    if (w == i) return i + 1;
+    for (size_t j = w; j > i; --j) if (is_crlf(c[j - 1])) return j;
+    return (w == n || w - i < 2) ? w : (w - 1);
+}
+
+void build_byte_level_tables(std::string (&byte_to_bpe)[256], int16_t (&uni_to_byte)[512]) {
+    bool kept[256]{};
+    uint32_t cp_of[256]{};
+    for (int b = 0x21; b <= 0x7E; ++b) { kept[b] = true; cp_of[b] = (uint32_t) b; }
+    for (int b = 0xA1; b <= 0xAC; ++b) { kept[b] = true; cp_of[b] = (uint32_t) b; }
+    for (int b = 0xAE; b <= 0xFF; ++b) { kept[b] = true; cp_of[b] = (uint32_t) b; }
+    int extra = 0;
+    for (int b = 0; b < 256; ++b) if (!kept[b]) cp_of[b] = (uint32_t) (256 + extra++);
+    std::fill_n(uni_to_byte, 512, (int16_t) -1);
+    for (int b = 0; b < 256; ++b) {
+        const uint32_t cp = cp_of[b];
+        byte_to_bpe[b] = (cp < 0x80u) ? std::string(1, (char) cp)
+                                      : std::string{(char) (0xC0u | (cp >> 6)), (char) (0x80u | (cp & 0x3Fu))};
+        uni_to_byte[cp] = (int16_t) b;
+    }
+}
+
+void parse_token_type_json(const std::string& buf, std::vector<int32_t>& out) {
+    out.clear();
+    for (const char *p = buf.data(), *end = p + buf.size(); p < end;) {
+        while (p < end && (*p < '0' || *p > '9') && *p != '-') ++p;
+        if (p >= end) break;
+        const bool neg = (*p == '-'); if (neg) ++p;
+        if (p >= end || *p < '0' || *p > '9') continue;
+        int32_t v = 0;
+        while (p < end && *p >= '0' && *p <= '9') v = v * 10 + (*p++ - '0');
+        out.push_back(neg ? -v : v);
+    }
+}
 
 void append_utf8(uint32_t cp, std::string& s) {
     if (cp < 0x80u) {
@@ -256,6 +369,11 @@ bool decode_bpe_str_to_utf8(const std::string& bpe, const int16_t (&uni_to_byte)
 bool PackBpeCodec::load(const std::string& pack_or_tok_dir, std::string& err) {
     namespace fs = std::filesystem;
     ready_ = false;
+    merges_mem_.clear();
+    merges_tab_.clear();
+    merges_mask_ = 0;
+    merges_once_ = std::make_unique<std::once_flag>();
+
     fs::path dir(pack_or_tok_dir);
     if (fs::exists(dir / "tokenizer" / "vocab.json")) dir = dir / "tokenizer";
     const fs::path vocab_path = dir / "vocab.json";
@@ -266,7 +384,7 @@ bool PackBpeCodec::load(const std::string& pack_or_tok_dir, std::string& err) {
     merges_path_ = (dir / "merges.txt").string();
 
     ignore_merges_ = true;
-    pre_qwen35_ = true;
+    pre_mode_ = PreMode::Qwen35;
     std::string meta;
     if (read_file_all((dir / "tokenizer.json").string(), meta)) {
         if (meta.find("\"ignore_merges\": false") != std::string::npos ||
@@ -275,27 +393,26 @@ bool PackBpeCodec::load(const std::string& pack_or_tok_dir, std::string& err) {
         }
         if (meta.find("\"pre\": \"qwen2\"") != std::string::npos ||
             meta.find("\"pre\":\"qwen2\"") != std::string::npos) {
-            pre_qwen35_ = false;
+            pre_mode_ = PreMode::Qwen2;
+        } else if (meta.find("\"pre\": \"inkling2\"") != std::string::npos ||
+                   meta.find("\"pre\":\"inkling2\"") != std::string::npos ||
+                   meta.find("\"pre\": \"gpt4o\"") != std::string::npos ||
+                   meta.find("\"pre\":\"gpt4o\"") != std::string::npos ||
+                   meta.find("\"pre\": \"llama4\"") != std::string::npos ||
+                   meta.find("\"pre\":\"llama4\"") != std::string::npos) {
+            pre_mode_ = PreMode::Inkling2;
         }
     }
 
-    bool kept[256]{};
-    uint32_t cp_of[256]{};
-    for (int b = 0x21; b <= 0x7E; ++b) { kept[b] = true; cp_of[b] = (uint32_t) b; }
-    for (int b = 0xA1; b <= 0xAC; ++b) { kept[b] = true; cp_of[b] = (uint32_t) b; }
-    for (int b = 0xAE; b <= 0xFF; ++b) { kept[b] = true; cp_of[b] = (uint32_t) b; }
-    int extra = 0;
-    for (int b = 0; b < 256; ++b) {
-        if (!kept[b]) cp_of[b] = (uint32_t) (256 + extra++);
+    std::vector<int32_t> token_types;
+    std::string types_buf;
+    if (read_file_all((dir / "token_type.json").string(), types_buf)) {
+        parse_token_type_json(types_buf, token_types);
     }
+
     int16_t uni_to_byte[512];
-    for (int i = 0; i < 512; ++i) uni_to_byte[i] = -1;
-    for (int b = 0; b < 256; ++b) {
-        byte_to_bpe_[b].clear();
-        append_utf8(cp_of[b], byte_to_bpe_[b]);
-        uni_to_byte[cp_of[b]] = (int16_t) b;
-        byte_to_id_[b] = -1;
-    }
+    build_byte_level_tables(byte_to_bpe_, uni_to_byte);
+    for (int b = 0; b < 256; ++b) byte_to_id_[b] = -1;
 
     std::string buf;
     if (!read_file_all(vocab_path.string(), buf)) {
@@ -356,26 +473,53 @@ bool PackBpeCodec::load(const std::string& pack_or_tok_dir, std::string& err) {
         return false;
     }
 
-    id_to_bpe_.assign((size_t) max_id + 1, std::string());
-    id_to_utf8_.assign((size_t) max_id + 1, std::string());
-    bpe_to_id_.clear();
-    bpe_to_id_.reserve(pairs.size() * 2);
+    std::vector<std::string> tokens((size_t) max_id + 1);
+    for (auto& kv : pairs) tokens[(size_t) kv.id] = std::move(kv.tok);
+    const std::string_view pre_sv = (pre_mode_ == PreMode::Qwen2) ? "qwen2"
+                                  : (pre_mode_ == PreMode::Inkling2) ? "inkling2" : "qwen35";
+    const std::string saved_merges = std::move(merges_path_);
+    const bool ok = load_from_memory(tokens, {}, pre_sv, ignore_merges_,
+                                     token_types.empty() ? nullptr : &token_types, &err);
+    merges_path_ = std::move(saved_merges);
+    return ok;
+}
 
+bool PackBpeCodec::load_from_memory(const std::vector<std::string>& tokens,
+                                    std::vector<std::string> merges,
+                                    std::string_view pre_type,
+                                    bool ignore_merges,
+                                    const std::vector<int32_t>* token_types,
+                                    std::string* err) {
+    ready_ = false; merges_path_.clear(); merges_mem_.clear(); merges_tab_.clear(); merges_mask_ = 0;
+    merges_once_ = std::make_unique<std::once_flag>();
+    if (tokens.empty()) { if (err) *err = "PackBpeCodec: empty token list"; return false; }
+    ignore_merges_ = ignore_merges;
+    pre_mode_ = (pre_type == "qwen2") ? PreMode::Qwen2
+              : (pre_type == "inkling2" || pre_type == "gpt4o" || pre_type == "llama4") ? PreMode::Inkling2
+                                                                                        : PreMode::Qwen35;
+    int16_t uni_to_byte[512];
+    build_byte_level_tables(byte_to_bpe_, uni_to_byte);
+    std::fill_n(byte_to_id_, 256, -1);
+    id_to_bpe_.assign(tokens.size(), {});
+    id_to_utf8_.assign(tokens.size(), {});
+    bpe_to_id_.clear();
+    bpe_to_id_.reserve(tokens.size() * 2);
     std::string decoded;
-    for (auto& kv : pairs) {
-        const size_t idx = (size_t) kv.id;
-        bpe_to_id_[kv.tok] = kv.id;
-        if (decode_bpe_str_to_utf8(kv.tok, uni_to_byte, decoded)) {
-            id_to_utf8_[idx] = decoded;
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        const std::string& tok = tokens[i];
+        const bool is_norm = !token_types || i >= token_types->size() || (*token_types)[i] == 1;
+        id_to_bpe_[i] = tok;
+        if (is_norm && !tok.empty()) {
+            bpe_to_id_[tok] = (int32_t) i;
+            id_to_utf8_[i] = decode_bpe_str_to_utf8(tok, uni_to_byte, decoded) ? decoded : tok;
         } else {
-            id_to_utf8_[idx] = kv.tok;
+            id_to_utf8_[i] = tok;
         }
-        id_to_bpe_[idx] = std::move(kv.tok);
     }
     for (int b = 0; b < 256; ++b) {
-        auto it = bpe_to_id_.find(byte_to_bpe_[b]);
-        if (it != bpe_to_id_.end()) byte_to_id_[b] = it->second;
+        if (auto it = bpe_to_id_.find(byte_to_bpe_[b]); it != bpe_to_id_.end()) byte_to_id_[b] = it->second;
     }
+    merges_mem_ = std::move(merges);
     ready_ = true;
     return true;
 }
@@ -387,7 +531,52 @@ bool PackBpeCodec::preload_merges() const {
 }
 
 void PackBpeCodec::ensure_merges() const {
-    std::call_once(merges_once_, [&] {
+    std::call_once(*merges_once_, [&] {
+        std::string a, b, ab;
+        uint32_t rank = 0;
+        auto insert_line = [&](const char* p, const char* trim_end) {
+            if (trim_end <= p || (trim_end - p >= 8 && std::memcmp(p, "#version", 8) == 0)) return;
+            const char* sp = (const char*) std::memchr(p, ' ', (size_t) (trim_end - p));
+            if (sp == nullptr || sp <= p || sp + 1 >= trim_end) return;
+            a.assign(p, (size_t) (sp - p));
+            b.assign(sp + 1, (size_t) (trim_end - (sp + 1)));
+            auto ia = bpe_to_id_.find(a);
+            auto ib = bpe_to_id_.find(b);
+            if (ia != bpe_to_id_.end() && ib != bpe_to_id_.end()) {
+                ab.clear();
+                ab.reserve(a.size() + b.size());
+                ab.append(a);
+                ab.append(b);
+                auto iab = bpe_to_id_.find(ab);
+                if (iab != bpe_to_id_.end()) {
+                    const uint64_t key = ((uint64_t) (uint32_t) ia->second << 32) | (uint32_t) ib->second;
+                    size_t idx = (size_t) mix64(key) & merges_mask_;
+                    while (merges_tab_[idx].rank != MergeEntry::kEmpty && merges_tab_[idx].key != key) {
+                        idx = (idx + 1) & merges_mask_;
+                    }
+                    if (merges_tab_[idx].rank == MergeEntry::kEmpty) {
+                        merges_tab_[idx] = {key, rank, iab->second};
+                    }
+                }
+            }
+            ++rank;
+        };
+
+        if (!merges_mem_.empty()) {
+            size_t cap = 16;
+            while (cap < (merges_mem_.size() + 16) * 2) cap <<= 1;
+            merges_tab_.assign(cap, MergeEntry{});
+            merges_mask_ = cap - 1;
+            for (const std::string& line : merges_mem_) {
+                const char* p = line.data();
+                const char* trim_end = p + line.size();
+                if (trim_end > p && trim_end[-1] == '\r') --trim_end;
+                insert_line(p, trim_end);
+            }
+            std::vector<std::string>().swap(merges_mem_);
+            return;
+        }
+
         std::string buf;
         if (merges_path_.empty() || !read_file_all(merges_path_, buf)) return;
 
@@ -398,8 +587,6 @@ void PackBpeCodec::ensure_merges() const {
         merges_tab_.assign(cap, MergeEntry{});
         merges_mask_ = cap - 1;
 
-        uint32_t rank = 0;
-        std::string a, b, ab;
         const char* p = buf.data();
         const char* end = p + buf.size();
         while (p < end) {
@@ -407,33 +594,7 @@ void PackBpeCodec::ensure_merges() const {
             const char* line_end = nl ? nl : end;
             const char* trim_end = line_end;
             if (trim_end > p && trim_end[-1] == '\r') --trim_end;
-            if (trim_end > p && !(trim_end - p >= 8 && std::memcmp(p, "#version", 8) == 0)) {
-                const char* sp = (const char*) std::memchr(p, ' ', (size_t) (trim_end - p));
-                if (sp != nullptr && sp > p && sp + 1 < trim_end) {
-                    a.assign(p, (size_t) (sp - p));
-                    b.assign(sp + 1, (size_t) (trim_end - (sp + 1)));
-                    auto ia = bpe_to_id_.find(a);
-                    auto ib = bpe_to_id_.find(b);
-                    if (ia != bpe_to_id_.end() && ib != bpe_to_id_.end()) {
-                        ab.clear();
-                        ab.reserve(a.size() + b.size());
-                        ab.append(a);
-                        ab.append(b);
-                        auto iab = bpe_to_id_.find(ab);
-                        if (iab != bpe_to_id_.end()) {
-                            const uint64_t key = ((uint64_t) (uint32_t) ia->second << 32) | (uint32_t) ib->second;
-                            size_t idx = (size_t) mix64(key) & merges_mask_;
-                            while (merges_tab_[idx].rank != MergeEntry::kEmpty && merges_tab_[idx].key != key) {
-                                idx = (idx + 1) & merges_mask_;
-                            }
-                            if (merges_tab_[idx].rank == MergeEntry::kEmpty) {
-                                merges_tab_[idx] = {key, rank, iab->second};
-                            }
-                        }
-                    }
-                    ++rank;
-                }
-            }
+            insert_line(p, trim_end);
             p = nl ? (nl + 1) : end;
         }
     });
@@ -585,7 +746,9 @@ bool PackBpeCodec::encode(const char* data, size_t len, std::vector<int32_t>& ou
     const size_t ncp = cps.size();
     size_t i = 0;
     while (i < ncp) {
-        const size_t j = match_pre_at(cps, i, pre_qwen35_);
+        const size_t j = (pre_mode_ == PreMode::Inkling2)
+                                   ? match_pre_inkling2_at(cps, i)
+                                   : match_pre_at(cps, i, pre_mode_ == PreMode::Qwen35);
         const size_t b0 = offs[i];
         const size_t b1 = offs[j];
         const size_t plen = b1 - b0;

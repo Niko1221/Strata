@@ -9,8 +9,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -22,6 +24,14 @@ public:
 
     /// Load tokenizer.json + vocab.json from either <pack_dir> (containing tokenizer/) or <tok_dir> directly.
     bool load(const std::string& pack_or_tok_dir, std::string& err);
+    /// Load directly from in-memory GGUF metadata (no unpacked tokenizer files required on disk).
+    /// Merges are retained lazily and indexed inside std::call_once on the first encode() call.
+    bool load_from_memory(const std::vector<std::string>& tokens,
+                          std::vector<std::string> merges,
+                          std::string_view pre_type = "inkling2",
+                          bool ignore_merges = true,
+                          const std::vector<int32_t>* token_types = nullptr,
+                          std::string* err = nullptr);
     /// Eagerly parse merges.txt ahead of decode so the first encode() never stalls inside a timed decode loop.
     bool preload_merges() const;
 
@@ -47,13 +57,15 @@ private:
         static constexpr uint32_t kEmpty = 0xffffffffu;
     };
 
+    enum class PreMode : uint8_t { Qwen2 = 0, Qwen35 = 1, Inkling2 = 2 };
+
     void ensure_merges() const;
     const MergeEntry* find_merge(int32_t a, int32_t b) const;
     void bpe_encode_piece(const char* data, size_t len, std::vector<int32_t>& out) const;
 
     bool ready_ = false;
     bool ignore_merges_ = true;
-    bool pre_qwen35_ = true;       // include \p{M} combining marks (qwen4 / qwen35)
+    PreMode pre_mode_ = PreMode::Qwen35;
     std::string merges_path_;
     std::string byte_to_bpe_[256];
     int32_t byte_to_id_[256]{};
@@ -61,7 +73,8 @@ private:
     std::vector<std::string> id_to_utf8_;
     std::unordered_map<std::string, int32_t> bpe_to_id_;
 
-    mutable std::once_flag merges_once_;
+    mutable std::unique_ptr<std::once_flag> merges_once_ = std::make_unique<std::once_flag>();
+    mutable std::vector<std::string> merges_mem_;
     mutable std::vector<MergeEntry> merges_tab_;
     mutable size_t merges_mask_ = 0;
 };

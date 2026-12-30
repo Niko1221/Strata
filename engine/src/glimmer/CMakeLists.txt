@@ -436,6 +436,7 @@ else()
     glimmer_engine.cu
     nc_kquant_kernels.cu
     glimmer_vision_cuda.cu
+    "${_glimmer_engine_root}/src/spec/pack_bpe_codec.cpp"
     ${_glimmer_volta_srcs}
   )
 
@@ -556,6 +557,7 @@ if(STRATA_BUILD_TESTS AND NOT STRATA_ENABLE_HIP)
     glimmer_vision.cpp
     glimmer_vision_cuda.cu
     nc_kquant_kernels.cu
+    "${_glimmer_engine_root}/src/spec/pack_bpe_codec.cpp"
     ${_glimmer_volta_srcs}
     ${_glimmer_cpu_ffn_srcs}
   )
