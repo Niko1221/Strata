@@ -295,8 +295,15 @@ class Session:
                 saw_lookups = True
                 tot_hits += int(last.get("hits") or 0)
                 tot_look += int(last.get("lookups") or 0)
-        if saw_lookups:
-            self.last_hit_pct = (100.0 * tot_hits / tot_look) if tot_look > 0 else 100.0
+        if tot_look > 0:
+            self.last_hit_pct = 100.0 * tot_hits / tot_look
+        elif saw_lookups:
+            info = getattr(self.engine, "info", None) or {}
+            slots = int(info.get("expert_slots") or 0)
+            total = int(info.get("experts") or info.get("expert_slots_full") or 0)
+            # Only treat lookups==0 as 100% resident when INFO confirms all experts fit in VRAM;
+            # backends/drafters that omit decode lookup counters (e.g. SYCL DFlash2 with partial slots) stay unknown.
+            self.last_hit_pct = 100.0 if (total > 0 and slots >= total) else None
         else:
             self.last_hit_pct = None
         return (tot_tok / (tot_ms / 1000.0)) if tot_ms > 0 else 0.0

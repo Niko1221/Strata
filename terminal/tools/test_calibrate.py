@@ -37,6 +37,8 @@ class FakeEngine:
         self.info = {"pool_workers": info_workers, "pcie_frac": info_pcie,
                      "spec_min_p": float(CAL.arg_value(args, "--spec-min-p") or 0),
                      "drafting": drafting}
+        if hit_pct is not None and hit_pct >= 100.0:
+            self.info.update(expert_slots=24576, experts=24576)
         self.speed = speed
         self.hit_pct = hit_pct
         self.last = {}
@@ -250,7 +252,7 @@ class Calibrate(unittest.TestCase):
         self.assertNotIn("min_p_sweep", res["report"])
 
     def test_100pct_resident_skips_pcie_workers_and_adapt_in_one_start(self):
-        # 100% resident (e.g. 2x R9700 64 GB): 1 engine start total, skips pcie/workers/adapt
+        # 100% resident (e.g. 2x R9700 64 GB: expert_slots == experts): 1 engine start total, skips pcie/workers/adapt
         split = BASE + ["--layer-split", "auto"]
         res, starts = self.run_with(lambda f, p, w: 60.0, base=split, hit_pct=100.0, extra_workers=(4,),
                                     read=lambda v: 600.0 if v == 768 else 500.0)
@@ -259,6 +261,21 @@ class Calibrate(unittest.TestCase):
         self.assertIn("pcie_skipped", res["report"])
         self.assertIn("workers_skipped", res["report"])
         self.assertIn("adapt_skipped", res["report"])
+
+    def test_zero_lookups_with_partial_expert_slots_does_not_skip(self):
+        # SYCL DFlash2 emits hits=0, lookups=0 even when expert_slots < experts (e.g. 11445/24576):
+        # must NOT falsely treat as 100% resident or skip pcie_frac/adapt.
+        class PartialZeroLookups(FakeEngine):
+            def __init__(self, *a, **k):
+                super().__init__(*a, **k)
+                self.info.update(expert_slots=11445, experts=24576, drafting="dflash2")
+                self.hit_pct = 100.0   # forces hits=0, lookups=0 in generate()
+        res = CAL.measure(BASE, [[1, 2, 3]] * 2,
+                          lambda a: PartialZeroLookups(a, lambda f, p, w: 60.0 if abs(f - 0.15) < 1e-6 else 50.0),
+                          say=lambda *_: None)
+        self.assertNotIn("pcie_skipped", res["report"])
+        self.assertNotIn("adapt_skipped", res["report"])
+        self.assertEqual(res["settings"].get("--pcie-frac"), "0.15")
 
     def test_homogeneous_cpu_skips_workers_but_hybrid_abba_confirms(self):
         # Homogeneous single-socket CPU (extra_workers=()): skips worker restarts
