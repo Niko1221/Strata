@@ -1221,6 +1221,11 @@ struct Engine {
     }
     bool prof = false;
     long w_pairs = 0, w_uniq = 0;  // sp-moe: pairs and distinct experts of decode windows (T = 2..8)
+    // NCX_PF_CPU=N (off by default): while a prompt is read, a missed expert that at most N (token, expert) pairs of the chunk route to is computed by the CPU pool from its
+    // pinned RAM copy instead of being uploaded. Coldest first; it stops at NCX_PF_CPU_ROWS pairs per layer, or once the uploads left fit NCX_PF_CPU_KEEP_MIB (0 = no such stop).
+    int pf_cpu_n = 0, pf_cpu_rows = 0;
+    size_t pf_cpu_keep = 0;
+    std::vector<char> pf_take, pf_rowdone;
     double ht_sync = 0, ht_host = 0;
     long ht_n = 0;
     std::vector<cudaEvent_t> pev;
@@ -4045,15 +4050,28 @@ void Engine::setup_experts() {
         if (thr > 0) {
             const size_t cpu_t = (size_t)std::max(1, std::min(Tmax, 8));  // CPU experts only run on decode_like (T <= 8): saves ~60 MiB VRAM vs sizing to Tmax=2048
             cpool.reset(new ncx::NcxCpuExpertPool(thr, pack.e8p));
-            h_lat.assign(cpu_t * LAT, 0);
-            h_zf.assign(cpu_t * LAT, 0.f);
-            h_ycpu.assign(cpu_t * TOPK * LAT, 0.f);
+            pf_cpu_n = std::getenv("NCX_PF_CPU") ? std::max(0, std::atoi(std::getenv("NCX_PF_CPU"))) : 0;
+            if (peer) pf_cpu_n = 0;
+            pf_cpu_rows = pf_cpu_n > 0 ? std::clamp(std::getenv("NCX_PF_CPU_ROWS") ? std::atoi(std::getenv("NCX_PF_CPU_ROWS")) : 512, 1, 4096) : 0;
+            pf_cpu_keep = (size_t)((std::getenv("NCX_PF_CPU_KEEP_MIB") ? std::max(0.0, std::atof(std::getenv("NCX_PF_CPU_KEEP_MIB"))) : 0.0) * 1048576.0);
+            const size_t lat_t = pf_cpu_n > 0 ? (size_t)std::max({Tmax, pp_max, 8}) : cpu_t;                        // the whole chunk's latent comes to the host
+            const size_t y_rows = std::max(cpu_t * TOPK, (size_t)pf_cpu_rows);                             // CPU result rows of one layer
+            if (pf_cpu_n > 0) {
+                pf_take.assign((size_t)NEXP, 0);
+                pf_rowdone.assign(lat_t, 0);
+                std::fprintf(stderr, "[ncx] NCX_PF_CPU=%d: prompt chunks hand the CPU pool (%d threads) the missed experts of at most %d pairs, up to %d pairs per layer%s "
+                                     "(host buffers: latent %.1f MiB, rows %.1f MiB)\n", pf_cpu_n, thr, pf_cpu_n, pf_cpu_rows,
+                             pf_cpu_keep ? ", until the uploads left fit NCX_PF_CPU_KEEP_MIB" : "", (double)(lat_t * LAT * 2) / 1048576.0, (double)(y_rows * LAT * 4) / 1048576.0);
+            }
+            h_lat.assign(lat_t * LAT, 0);
+            h_zf.assign(lat_t * LAT, 0.f);
+            h_ycpu.assign(y_rows * LAT, 0.f);
             // P13 (#11142): pin h_lat and h_ycpu on BOTH CUDA and HIP so async D2H/H2D never stalls the host thread.
             h_lat_registered = (cudaHostRegister(h_lat.data(), h_lat.size() * 2, cudaHostRegisterPortable) == cudaSuccess);
             h_ycpu_registered = (cudaHostRegister(h_ycpu.data(), h_ycpu.size() * 4, cudaHostRegisterPortable) == cudaSuccess);
             if (!h_lat_registered || !h_ycpu_registered) (void)cudaGetLastError();
-            d_ycpu = dalloc<float>(cpu_t * TOPK * LAT);
-            d_cpidx = dalloc<int>(cpu_t * TOPK);
+            d_ycpu = dalloc<float>(y_rows * LAT);
+            d_cpidx = dalloc<int>(y_rows);
             if (cpu_mapped) {
                 const size_t nm = (size_t)8 * TOPK;
                 if (cudaHostAlloc((void**)&h_ycpu_m, nm * LAT * 4, cudaHostAllocMapped) != cudaSuccess || cudaHostGetDevicePointer((void**)&d_ycpu_m, h_ycpu_m, 0) != cudaSuccess ||
@@ -6324,6 +6342,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
     const int P = T * TOPK;
     const bool decode_like = (T <= 8);
     const bool use_cpu = cpool && decode_like && cpu_experts_on && (cpu_max_pinned > 0 || cpu_max_pageable > 0);  // nc-fastmtp: off while drafting
+    const bool pf_cpu = cpool && !decode_like && pf_cpu_n > 0 && !peer && (size_t)T * LAT <= h_lat.size();  // NCX_PF_CPU: cold misses of a prompt chunk on the CPU
     const double ht_a = prof ? now_s() : 0;
     if (phase != 3 && phase != 5) {
         if ((size_t)l.moe_slot < promo_pending.size() && promo_pending[(size_t)l.moe_slot]) {
@@ -6335,7 +6354,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         }
         pp.early = early_on && d_tab_all && decode_like && !peer && taps_dir.empty() && !sub_cb;
         CK(cudaMemcpyAsync(h_ids, d_topk_ids, (size_t)P * 4, cudaMemcpyDeviceToHost, st));
-        if (use_cpu) CK(cudaMemcpyAsync(h_lat.data(), d_latent, (size_t)T * LAT * 2, cudaMemcpyDeviceToHost, st));
+        if (use_cpu || pf_cpu) CK(cudaMemcpyAsync(h_lat.data(), d_latent, (size_t)T * LAT * 2, cudaMemcpyDeviceToHost, st));
         ncx::launch_expert_prep(d_latent, T, xs, st);
         CK(cudaEventRecord(ev_ids, st));  // the host waits for the ids on this event, not for the whole stream: the early expert launch below is queued behind it
 #if defined(STRATA_USE_HIP)
@@ -6447,6 +6466,36 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
             else { missing.push_back(e); if (use_cpu) tier.miss_heat[(size_t)(base_g + e)] = 0; }
         }
     }
+    if (!decode_like && pf_cpu_n > 0 && !pf_cpu) {
+        static bool said = false;
+        if (!said) { said = true; std::fprintf(stderr, "[ncx] NCX_PF_CPU: NOT used for a chunk of %d tokens (pool %d, peer %d, latent buffer %zu rows)\n", T, cpool ? 1 : 0, peer ? 1 : 0, h_lat.size() / LAT); }
+    }
+    if (pf_cpu && !missing.empty()) {
+        // coldest first (fewest pairs): each such expert costs a whole upload for a handful of rows. The CPU takes them until its row budget is used, or until what is left to
+        // upload fits the byte budget - it is asked for no more than the link needs to be relieved of.
+        std::vector<std::pair<int, int>> cand;  // (pairs, expert)
+        size_t left = 0;
+        for (int e : missing) {
+            const int g = base_g + e;
+            left += pack.experts[(size_t)g].bytes;
+            const int c = (int)by_e[(size_t)e].size();
+            if (c <= pf_cpu_n && source_home(g) == HOME_PINNED) cand.emplace_back(c, e);
+        }
+        std::sort(cand.begin(), cand.end());
+        int rows = 0;
+        for (const auto& ce : cand) {
+            if (pf_cpu_keep && left <= pf_cpu_keep) break;
+            if (rows + ce.first > pf_cpu_rows) break;
+            pf_take[(size_t)ce.second] = 1;
+            cpu_list.push_back(ce.second);
+            rows += ce.first;
+            left -= pack.experts[(size_t)(base_g + ce.second)].bytes;
+        }
+        if (!cpu_list.empty()) {
+            missing.erase(std::remove_if(missing.begin(), missing.end(), [&](int e) { return pf_take[(size_t)e] != 0; }), missing.end());
+            for (int e : cpu_list) pf_take[(size_t)e] = 0;
+        }
+    }
     auto run_group = [&](const std::vector<int>& experts) { pool_group(experts, by_e, base_g, T); };
     // sp-pp-pool: a prefill chunk issues the copies of its first two groups of missing experts BEFORE anything else is launched (they run on the copy engine while the mixer / the resident experts compute)
     const bool pf_pipe = !decode_like && pool_overlap && tier.nscratch >= 2 && !missing.empty();
@@ -6516,7 +6565,20 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
     cjobs.clear();
     cpair.clear();
     if (!cpu_list.empty()) {
-        for (int i = 0; i < T * LAT; ++i) h_zf[(size_t)i] = bf2f_host(h_lat[(size_t)i]);
+        if (decode_like) {
+            for (int i = 0; i < T * LAT; ++i) h_zf[(size_t)i] = bf2f_host(h_lat[(size_t)i]);
+        } else {  // a prompt chunk: only the tokens the CPU's pairs belong to
+            std::fill(pf_rowdone.begin(), pf_rowdone.begin() + T, 0);
+            for (int e : cpu_list)
+                for (int p : by_e[(size_t)e]) {
+                    const int t = p / TOPK;
+                    if (pf_rowdone[(size_t)t]) continue;
+                    pf_rowdone[(size_t)t] = 1;
+                    const uint16_t* src = h_lat.data() + (size_t)t * LAT;
+                    float* dst = h_zf.data() + (size_t)t * LAT;
+                    for (int i = 0; i < LAT; ++i) dst[i] = bf2f_host(src[i]);
+                }
+        }
         for (int e : cpu_list) {
             const int g = base_g + e;
             const ncx::Expert& x = pack.experts[(size_t)g];
