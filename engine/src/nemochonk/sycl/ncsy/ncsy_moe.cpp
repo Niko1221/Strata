@@ -757,7 +757,9 @@ void Engine::moe_layer(int lid, int Tn) {
                     for (int c : {en->w1_code, en->w2_code})
                         if (c != C_E8P && c != C_S3K && c != C_MXFP4 && c != C_E8P4 && c != C_S3K4) i8all = false;
                 }
-        const bool reg_i8 = i8all && stage_host;
+        // Short prompts leave too few routed rows per expert to fill 32-row
+        // tiles. Keep the narrow buckets even for interleaved weights.
+        const bool reg_i8 = i8all && stage_host && Tn > 48;
         const int tile_rows = is_gguf || reg_i8 ? 32 : (i8all ? 64 : (use_x ? 32 : 8));
         const bool bucket_tiles = is_gguf || (i8all && !reg_i8);
         const int gg_c1 = is_gguf ? layer_w1_code[static_cast<size_t>(slot)] : 0;
@@ -838,7 +840,9 @@ void Engine::moe_layer(int lid, int Tn) {
         // A layer has at most 512 different experts. The descriptor
         // source follows the tile ring and the device list is reused in
         // order on q. A missing host mapping keeps the usual staging path.
-        bool stream = reg_i8 && rounds.size() > 1 && !rounds[0].empty() &&
+        // Let the copy queue handle misses until the grouped work can hide
+        // the cost of staging the next round in the compute kernel.
+        bool stream = reg_i8 && Tn >= 480 && rounds.size() > 1 && !rounds[0].empty() &&
                       !std::getenv("NCSY_I8ABL") && mis.size() <= 512;
         if (stream) {
             StageCopy* buffer = stage_host + pfslot * 512;
