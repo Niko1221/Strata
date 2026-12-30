@@ -1,3 +1,26 @@
+# Fox V100 (sm_70) — expanded-MLA tensor-core work
+
+**What this fork does:** this branch gives the Ling32 expanded-MLA attention a real Tesla-V100 (sm_70) tensor-core path.
+Upstream's fast paths all assume sm_75+/sm_80+ (cp.async, ldmatrix, mma m16n8k16), so a V100 fell back to the scalar
+fp32 mode-1 kernel. Here the WMMA 16x16x16 path (fp16 hi/lo split planes, fp32 accumulation) is bit-exact against the
+CPU fp64 reference (bad=0, max diff 3.4e-07), with sm_70 cp_async fallbacks, correct plane-scale compensation
+(Q x256 / rope x1/256 / final x256), and V staged through registers one phase ahead of use (~10% win so far).
+The remaining ceiling is structural and documented: Q(48KB)+stage(43KB) => 1 block/SM under Volta's 96KB carveout; the
+next step is a dim-split/double-buffered block redesign behind the same parity gates.
+
+**Code and patterns ported from other projects:**
+- **basalt-main** (sm_80+ mma stack — reviewed, patterns ported selectively): padded row strides (LDH=HD+8 style,
+  conflict-free fragment loads), operand saturation at ±65504 so an Inf operand can never NaN a whole tile,
+  longest-tile-first block ordering, and ex2.approx softmax with log2e folded into scale — each lands as its own
+  separate commit after the structural change so deltas stay attributable.
+- **CUDA 12.8 WMMA headers** (header-only, inlined into our cubin) replace cuBLAS entirely: every GEMM stays engine-owned
+  so hi/lo plane dequant and MLA structure stay fusable; libdevice bitcode (expf) is likewise ours to inspect and replace.
+- Validation discipline (this session): standalone parity harnesses (mla_parity / score_probe / pv_probe) vs CPU fp64,
+  dense all-row fixtures, and a never-assume-fragment-.x-layout law (operands via load_matrix_sync, accumulators via
+  store_matrix_sync read back with explicit staging indices).
+
+---
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="app/host/public/brand/strata-lockup-dark.svg">
