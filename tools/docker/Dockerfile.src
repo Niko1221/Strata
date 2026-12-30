@@ -7,6 +7,10 @@
 # This is not the ready-made image's Dockerfile, so it is named with -f; the build then reads its ignore list from
 # tools/docker/Dockerfile.src.dockerignore.
 #
+# The image holds an engine program for every family README.md advertises: the main strata, strata-hy4 (Hy4-Flash), strata-inkling (Inkling 2 Mini), strata-ling32 (Ling-3.2-Air),
+# strata-nemochonk (NemoChonk Nano), strata-glimmer (Muse-Glimmer 1.5 30B) and strata-dsv41 (DeepSeek-V4.1-Flash-1214); Qwen4-35B-A3B runs on the main program (0.2.34).
+# BUILD_HY4=0 BUILD_INKLING=0 BUILD_LING32=0 BUILD_NEMOCHONK=0 BUILD_GLIMMER=0 BUILD_DSV41=0 leave one out; every shape covers the whole of CUDA_ARCHITECTURES.
+#
 #   docker build -t strata:src --build-arg STRATA_COMMIT=$(git rev-parse HEAD) -f tools/docker/Dockerfile.src .   # RTX 20/30/40/50 (~25 min)
 #   docker build -t strata:src --build-arg STRATA_COMMIT=$(git rev-parse HEAD) -f tools/docker/Dockerfile.src --build-arg CUDA_ARCHITECTURES=86 .
 #              # one card only (faster); 86 = RTX 30, 89 = RTX 40, 120 = RTX 50
@@ -40,8 +44,15 @@ ARG CUDA_ARCHITECTURES="75;80;86;89;120"
 ARG BUILD_VISION=1
 ARG BUILD_HY4=1
 ARG BUILD_INKLING=1
-# Ling-3.2-Air (strata-ling32): off until it is released; it is built for the architectures of CUDA_ARCHITECTURES that are 75 or newer (Turing runs the SIMT kernels; the tensor-core paths are sm_80+)
-ARG BUILD_LING32=0
+# Ling-3.2-Air (strata-ling32): released in 0.2.25; it is built for the whole of CUDA_ARCHITECTURES (Pascal and Turing run the SIMT kernels; the tensor-core paths are sm_80+)
+ARG BUILD_LING32=1
+# The three model shapes that arrived after this Dockerfile was first written, so the source image covers every family of README.md like the ready-made ones do (tools/docker/fetch-engines.py).
+# Each builds its own engine program from engine/src/<family> for the whole of CUDA_ARCHITECTURES: strata-nemochonk, strata-glimmer and strata-dsv41 run their byte dots on __dp4a from sm_61 on and on
+# the register form of strata/kernels/dp4a.hpp below it (STRATA_DP4A), the way the main engine has always done it, so every shape covers sm_60 the way the main engine does. A 0 leaves one out;
+# Qwen4-35B-A3B needs nothing extra: it runs on the main engine program since 0.2.34.
+ARG BUILD_NEMOCHONK=1
+ARG BUILD_GLIMMER=1
+ARG BUILD_DSV41=1
 ARG ENGINE_VERSION=
 RUN python3 -m venv /venv && /venv/bin/pip install --no-cache-dir -r terminal/requirements.txt -r terminal/requirements-build.txt
 # ggml comes from the vendored engine/third_party/strata-ggml; strata-vision is Strata's own reader (terminal/tools/vision/own): nothing is downloaded
@@ -51,7 +62,11 @@ RUN set -e; \
     sm60=OFF; for a in $(echo "$CUDA_ARCHITECTURES" | tr ';,' '  '); do if [ "$a" -lt 75 ]; then sm60=ON; fi; done; \
     hy4=OFF; [ "$BUILD_HY4" = "1" ] && hy4=ON || true; \
     ink=OFF; [ "$BUILD_INKLING" = "1" ] && ink=ON || true; \
-    ling=OFF; lingarch=""; if [ "$BUILD_LING32" = "1" ]; then ling=ON; for a in $(echo "$CUDA_ARCHITECTURES" | tr ';,' '  '); do if [ "$a" -ge 75 ]; then lingarch="$lingarch;${a}-real"; fi; done; lingarch="${lingarch#;};$last-virtual"; fi; \
+    ling=OFF; lingarch=""; if [ "$BUILD_LING32" = "1" ]; then ling=ON; for a in $(echo "$CUDA_ARCHITECTURES" | tr ';,' '  '); do if [ "$a" -ge 60 ]; then lingarch="$lingarch;${a}-real"; fi; done; lingarch="${lingarch#;};$last-virtual"; fi; \
+    shape_archs() { out=""; for a in $(echo "$1" | tr ';,' '  '); do if [ "$a" -ge "$2" ]; then out="$out;$a"; fi; done; echo "${out#;}"; }; \
+    shape_real() { out=""; for a in $(echo "$1" | tr ';' ' '); do out="$out;${a}-real"; done; out=${out#;}; if [ -n "$out" ]; then l=$(echo "$1" | tr ';' ' ' | awk '{print $NF}'); out="$out;$l-virtual"; fi; echo "$out"; }; \
+    ncarch=$(shape_archs "$CUDA_ARCHITECTURES" 60); glarch=$(shape_archs "$CUDA_ARCHITECTURES" 60); dsarch=$(shape_archs "$CUDA_ARCHITECTURES" 60); \
+    printf 'ncarch="%s"\nglarch="%s"\ndsarch="%s"\n' "$ncarch" "$glarch" "$dsarch" > /shape.arch; \
     /venv/bin/cmake -G Ninja -S engine -B build -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_TESTS=OFF \
         -DSTRATA_EXPERIMENTAL_SM60=$sm60 -DSTRATA_BUILD_HY4=$hy4 -DSTRATA_BUILD_INKLING=$ink -DSTRATA_BUILD_LING32=$ling -DLING32_CUDA=$ling "-DLING32_CUDA_ARCH=${lingarch:-86}" \
         -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_PORTABLE=ON -DSTRATA_Q6K_EXPERTS=ON -DSTRATA_BUILD_HY4_FLASH=ON \
@@ -66,9 +81,35 @@ RUN set -e; \
       /venv/bin/cmake -G Ninja -S terminal/tools/vision -B build-vision -DCMAKE_BUILD_TYPE=Release \
           -DSTRATA_VISION_CUDA=ON -DSTRATA_PORTABLE=ON "-DCMAKE_CUDA_ARCHITECTURES=${real};${last}-virtual"; \
       /venv/bin/cmake --build build-vision --target strata-vision -j "$(nproc)"; \
+    fi; \
+    if [ "$BUILD_NEMOCHONK" = "1" ]; then \
+      if [ -n "$ncarch" ]; then \
+        /venv/bin/cmake -G Ninja -S engine/src/nemochonk -B build-nemochonk -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_BUILD_RPATH='$ORIGIN' -DCMAKE_INSTALL_RPATH='$ORIGIN' -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_SKIP_BUILD_RPATH=OFF -DNCX_FLEET_RPATH=OFF \
+            "-DCMAKE_CUDA_ARCHITECTURES=$(shape_real "$ncarch")"; \
+        nct=strata-nemochonk; if grep -q 'add_executable(ncx ' engine/src/nemochonk/CMakeLists.txt; then nct=ncx; fi; \
+        /venv/bin/cmake --build build-nemochonk --target $nct -j "$(nproc)"; \
+      else echo "BUILD_NEMOCHONK=1 but CUDA_ARCHITECTURES has no sm_60+ architecture: strata-nemochonk is left out"; fi; \
+    fi; \
+    if [ "$BUILD_GLIMMER" = "1" ]; then \
+      if [ -n "$glarch" ]; then \
+        /venv/bin/cmake -G Ninja -S engine/src/glimmer -B build-glimmer -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_BUILD_RPATH='$ORIGIN' -DCMAKE_INSTALL_RPATH='$ORIGIN' -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_SKIP_BUILD_RPATH=OFF \
+            -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_TESTS=OFF "-DCMAKE_CUDA_ARCHITECTURES=$(shape_real "$glarch")"; \
+        /venv/bin/cmake --build build-glimmer --target strata-glimmer -j "$(nproc)"; \
+      else echo "BUILD_GLIMMER=1 but CUDA_ARCHITECTURES has no sm_60+ architecture: strata-glimmer is left out"; fi; \
+    fi; \
+    if [ "$BUILD_DSV41" = "1" ]; then \
+      if [ -n "$dsarch" ]; then \
+        /venv/bin/cmake -G Ninja -S engine/src/dsv41 -B build-dsv41 -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_BUILD_RPATH='$ORIGIN' -DCMAKE_INSTALL_RPATH='$ORIGIN' -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_SKIP_BUILD_RPATH=OFF \
+            -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_TESTS=OFF "-DCMAKE_CUDA_ARCHITECTURES=$(shape_real "$dsarch")"; \
+        /venv/bin/cmake --build build-dsv41 --target strata-dsv41 -j "$(nproc)"; \
+      else echo "BUILD_DSV41=1 but CUDA_ARCHITECTURES has no sm_60+ architecture: strata-dsv41 is left out"; fi; \
     fi
 RUN set -e; \
     mkdir -p /stage /engine /shapes; \
+    . /shape.arch; \
     cp build/strata /stage/; \
     [ -f build/libstrata_kq.so ] && cp build/libstrata_kq.so /stage/ || true; \
     [ -f build-vision/bin/strata-vision ] && cp build-vision/bin/strata-vision /stage/ || true; \
@@ -106,6 +147,7 @@ RUN set -e; \
           --min-driver nvidia=$mindriver --variant cuda$cudamajor --platform linux-x86_64 --build-id "docker-source-${ver}-cuda${cudafull}" --include SYSTEM-LIBS.txt --include 'licenses/*'; \
     fi; \
     if [ "$BUILD_LING32" = "1" ]; then \
+      lingarch=""; for a in $(echo "$CUDA_ARCHITECTURES" | tr ';,' '  '); do if [ "$a" -ge 60 ]; then lingarch="$lingarch;${a}-real"; fi; done; lingarch="${lingarch#;};$last-virtual"; \
       ling_bin=""; \
       if [ -f build/src/ling32/strata-ling32 ]; then ling_bin=build/src/ling32/strata-ling32; elif [ -f build/ling32/strata-ling32 ]; then ling_bin=build/ling32/strata-ling32; elif [ -f build/strata-ling32 ]; then ling_bin=build/strata-ling32; fi; \
       [ -n "$ling_bin" ] || { echo "BUILD_LING32=1 but strata-ling32 was not built"; exit 1; }; \
@@ -114,15 +156,65 @@ RUN set -e; \
       cp /stage/BUILD.json /stage-ling32/BUILD.json; \
       cp tools/packaging/ling32/NOTICE-ling32.txt /stage-ling32/licenses/; \
       python3 tools/packaging/collect_libs.py --binary "$ling_bin" --search /usr/local/cuda/lib64 --out /stage-ling32; \
-      ling_archs=""; for a in $(echo "$lingarch" | tr ';,' '  '); do a=${a%-real}; a=${a%-virtual}; ling_archs="$ling_archs --arch sm_$a"; done; \
+      ling_archs=""; seen32=""; for a in $(echo "$lingarch" | tr ';,' '  '); do a=${a%-real}; a=${a%-virtual}; case " $seen32 " in *" sm_$a "*) ;; *) ling_archs="$ling_archs --arch sm_$a"; seen32="$seen32 sm_$a";; esac; done; \
       python3 tools/packaging/package_engine.py --src /stage-ling32 --backend cuda --shape ling32 --entrypoint strata-ling32 --version "$ver" --out /shapes/ling32/engine $ling_archs \
           --min-driver nvidia=$mindriver --variant cuda$cudamajor --platform linux-x86_64 --build-id "docker-source-${ver}-cuda${cudafull}" --include 'licenses/*'; \
+    fi; \
+    if [ "$BUILD_NEMOCHONK" = "1" ] && [ -n "$ncarch" ]; then \
+      nc_bin=""; \
+      if [ -f build-nemochonk/ncx ]; then nc_bin=build-nemochonk/ncx; elif [ -f build-nemochonk/strata-nemochonk ]; then nc_bin=build-nemochonk/strata-nemochonk; fi; \
+      [ -n "$nc_bin" ] || { echo "BUILD_NEMOCHONK=1 but strata-nemochonk was not built"; exit 1; }; \
+      mkdir -p /stage-nemochonk/licenses /shapes/nemochonk/engine; \
+      cp "$nc_bin" /stage-nemochonk/strata-nemochonk; \
+      cp /stage/BUILD.json /stage-nemochonk/BUILD.json; \
+      cp tools/packaging/nemochonk/NOTICE-nemochonk.txt /stage-nemochonk/licenses/; \
+      python3 tools/packaging/collect_libs.py --binary "$nc_bin" --search /usr/local/cuda/lib64 --out /stage-nemochonk; \
+      ncpkg=""; for a in $(echo "$ncarch" | tr ';' ' '); do ncpkg="$ncpkg --arch sm_$a"; done; nclast=$(echo "$ncarch" | tr ';' ' ' | awk '{print $NF}'); \
+      python3 tools/packaging/package_engine.py --src /stage-nemochonk --backend cuda --shape nemochonk --entrypoint strata-nemochonk --version "$ver" --out /shapes/nemochonk/engine $ncpkg --arch "compute_$nclast" \
+          --min-driver nvidia=$mindriver --variant cuda$cudamajor --platform linux-x86_64 --build-id "docker-source-${ver}-cuda${cudafull}" --include SYSTEM-LIBS.txt --include 'licenses/*'; \
+    fi; \
+    if [ "$BUILD_GLIMMER" = "1" ] && [ -n "$glarch" ]; then \
+      gl_bin=""; \
+      if [ -f build-glimmer/strata-glimmer ]; then gl_bin=build-glimmer/strata-glimmer; elif [ -f build-glimmer/src/strata-glimmer ]; then gl_bin=build-glimmer/src/strata-glimmer; fi; \
+      [ -n "$gl_bin" ] || { echo "BUILD_GLIMMER=1 but strata-glimmer was not built"; exit 1; }; \
+      mkdir -p /stage-glimmer/licenses /shapes/glimmer/engine; \
+      cp "$gl_bin" /stage-glimmer/strata-glimmer; \
+      cp /stage/BUILD.json /stage-glimmer/BUILD.json; \
+      cp tools/packaging/glimmer/NOTICE-glimmer.txt /stage-glimmer/licenses/; \
+      python3 tools/packaging/collect_libs.py --binary "$gl_bin" --search /usr/local/cuda/lib64 --out /stage-glimmer --also 'libcublasLt.so*'; \
+      glpkg=""; for a in $(echo "$glarch" | tr ';' ' '); do glpkg="$glpkg --arch sm_$a"; done; gllast=$(echo "$glarch" | tr ';' ' ' | awk '{print $NF}'); \
+      python3 tools/packaging/package_engine.py --src /stage-glimmer --backend cuda --shape glimmer --entrypoint strata-glimmer --version "$ver" --out /shapes/glimmer/engine $glpkg --arch "compute_$gllast" \
+          --min-driver nvidia=$mindriver --variant cuda$cudamajor --platform linux-x86_64 --build-id "docker-source-${ver}-cuda${cudafull}" --include SYSTEM-LIBS.txt --include 'licenses/*'; \
+    fi; \
+    if [ "$BUILD_DSV41" = "1" ] && [ -n "$dsarch" ]; then \
+      ds_bin=""; \
+      if [ -f build-dsv41/strata-dsv41 ]; then ds_bin=build-dsv41/strata-dsv41; elif [ -f build-dsv41/src/strata-dsv41 ]; then ds_bin=build-dsv41/src/strata-dsv41; fi; \
+      [ -n "$ds_bin" ] || { echo "BUILD_DSV41=1 but strata-dsv41 was not built"; exit 1; }; \
+      mkdir -p /stage-dsv41/licenses /shapes/dsv41/engine; \
+      cp "$ds_bin" /stage-dsv41/strata-dsv41; \
+      cp /stage/BUILD.json /stage-dsv41/BUILD.json; \
+      cp tools/packaging/dsv41/NOTICE-dsv41.txt /stage-dsv41/licenses/; \
+      python3 tools/packaging/collect_libs.py --binary "$ds_bin" --search /usr/local/cuda/lib64 --out /stage-dsv41 --also 'libcublasLt.so*'; \
+      dspkg=""; for a in $(echo "$dsarch" | tr ';' ' '); do dspkg="$dspkg --arch sm_$a"; done; dslast=$(echo "$dsarch" | tr ';' ' ' | awk '{print $NF}'); \
+      python3 tools/packaging/package_engine.py --src /stage-dsv41 --backend cuda --shape dsv41 --entrypoint strata-dsv41 --version "$ver" --out /shapes/dsv41/engine $dspkg --arch "compute_$dslast" \
+          --min-driver nvidia=$mindriver --variant cuda$cudamajor --platform linux-x86_64 --build-id "docker-source-${ver}-cuda${cudafull}" --include SYSTEM-LIBS.txt --include 'licenses/*'; \
     fi; \
     for d in /engine/*/ /shapes/*/engine/*/; do \
       [ -d "$d" ] || continue; \
       python3 tools/packaging/package_engine.py --verify "$d"; \
       python3 tools/packaging/binary_deps.py "$d"; \
-    done
+    done; \
+    echo 'the CUDA libraries are the same file in every package: verify and binary_deps ran above on the self-contained copies, and from here the copies identical to the main engine program become hard links to it, so the one COPY of /components below stores each library once (a regular file of the right bytes to the runtime checks of strata_control/engine_component.py; a differing copy is kept)'; \
+    engd=""; for d in /engine/*/; do [ -f "${d}strata" ] && engd=$d; done; \
+    mkdir -p /components; \
+    for d in /shapes/*/engine/*/; do \
+      for f in "$d"*.so*; do \
+        [ -f "$f" ] || continue; \
+        n=$(basename "$f"); \
+        if [ -n "$engd" ] && [ -f "$engd$n" ] && cmp -s "$f" "$engd$n"; then ln -f "$engd$n" "$f"; fi; \
+      done; \
+    done; \
+    mv /engine /components/engine; mv /shapes /components/shapes
 
 # ---- 2. the Terminal (the release archive, built here)
 FROM ${RUNTIME_BASE} AS terminal
@@ -147,8 +239,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends tini ca-certificates libgomp1 libatomic1 libnuma1 zlib1g \
     && rm -rf /var/lib/apt/lists/* /var/cache/apt/*
 COPY --from=terminal /opt/strata/terminal /opt/strata/terminal
-COPY --from=engine-build /engine/ /opt/strata/components/engine/
-COPY --from=engine-build /shapes/ /opt/strata/components/shapes/
+COPY --from=engine-build /components/ /opt/strata/components/
 COPY tools/docker/entrypoint.sh tools/docker/healthcheck.sh /opt/strata/
 COPY tools/docker/strata-wrapper.sh /usr/local/bin/strata
 RUN chmod 0755 /opt/strata/entrypoint.sh /opt/strata/healthcheck.sh /usr/local/bin/strata

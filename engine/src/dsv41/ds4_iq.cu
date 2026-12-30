@@ -8,6 +8,7 @@
 #if defined(STRATA_METAL)
 #include <ds4_metal_host.h>
 #endif
+#include "strata/kernels/dp4a.hpp"   // STRATA_DP4A: __dp4a from sm_61 on, the same dot in registers below
 #include "ds4_numerics.cuh"
 #include "ds4_experts_rule.hpp"
 
@@ -375,34 +376,34 @@ template <int T>
 __device__ __forceinline__ float sub_dot(const Sub& s, const int4& xa, const int4& xb) {
     if constexpr (T == kQ1_0 || T == kMXFP4 || T == kIQ4_NL) {
         // s.s0 == 1 && s.s1 == 1 && Ty<T>::MIN == 0: single exact int32 accumulator chain (bit-exact to lo + hi).
-        int acc = __dp4a(s.q[0], xa.x, 0);
-        acc = __dp4a(s.q[1], xa.y, acc);
-        acc = __dp4a(s.q[2], xa.z, acc);
-        acc = __dp4a(s.q[3], xa.w, acc);
-        acc = __dp4a(s.q[4], xb.x, acc);
-        acc = __dp4a(s.q[5], xb.y, acc);
-        acc = __dp4a(s.q[6], xb.z, acc);
-        acc = __dp4a(s.q[7], xb.w, acc);
+        int acc = STRATA_DP4A(s.q[0], xa.x, 0);
+        acc = STRATA_DP4A(s.q[1], xa.y, acc);
+        acc = STRATA_DP4A(s.q[2], xa.z, acc);
+        acc = STRATA_DP4A(s.q[3], xa.w, acc);
+        acc = STRATA_DP4A(s.q[4], xb.x, acc);
+        acc = STRATA_DP4A(s.q[5], xb.y, acc);
+        acc = STRATA_DP4A(s.q[6], xb.z, acc);
+        acc = STRATA_DP4A(s.q[7], xb.w, acc);
         return __fmul_rn(s.d, (float) acc);
     }
-    int lo = __dp4a(s.q[0], xa.x, 0);
-    lo = __dp4a(s.q[1], xa.y, lo);
-    lo = __dp4a(s.q[2], xa.z, lo);
-    lo = __dp4a(s.q[3], xa.w, lo);
-    int hi = __dp4a(s.q[4], xb.x, 0);
-    hi = __dp4a(s.q[5], xb.y, hi);
-    hi = __dp4a(s.q[6], xb.z, hi);
-    hi = __dp4a(s.q[7], xb.w, hi);
+    int lo = STRATA_DP4A(s.q[0], xa.x, 0);
+    lo = STRATA_DP4A(s.q[1], xa.y, lo);
+    lo = STRATA_DP4A(s.q[2], xa.z, lo);
+    lo = STRATA_DP4A(s.q[3], xa.w, lo);
+    int hi = STRATA_DP4A(s.q[4], xb.x, 0);
+    hi = STRATA_DP4A(s.q[5], xb.y, hi);
+    hi = STRATA_DP4A(s.q[6], xb.z, hi);
+    hi = STRATA_DP4A(s.q[7], xb.w, hi);
     float v = __fmul_rn(s.d, (float) (s.s0 * lo + s.s1 * hi));
     if constexpr (Ty<T>::MIN) {
-        int sl = __dp4a(0x01010101, xa.x, 0);
-        sl = __dp4a(0x01010101, xa.y, sl);
-        sl = __dp4a(0x01010101, xa.z, sl);
-        sl = __dp4a(0x01010101, xa.w, sl);
-        int sh = __dp4a(0x01010101, xb.x, 0);
-        sh = __dp4a(0x01010101, xb.y, sh);
-        sh = __dp4a(0x01010101, xb.z, sh);
-        sh = __dp4a(0x01010101, xb.w, sh);
+        int sl = STRATA_DP4A(0x01010101, xa.x, 0);
+        sl = STRATA_DP4A(0x01010101, xa.y, sl);
+        sl = STRATA_DP4A(0x01010101, xa.z, sl);
+        sl = STRATA_DP4A(0x01010101, xa.w, sl);
+        int sh = STRATA_DP4A(0x01010101, xb.x, 0);
+        sh = STRATA_DP4A(0x01010101, xb.y, sh);
+        sh = STRATA_DP4A(0x01010101, xb.z, sh);
+        sh = STRATA_DP4A(0x01010101, xb.w, sh);
         v = __fsub_rn(v, __fadd_rn(__fmul_rn(s.m0, (float) sl), __fmul_rn(s.m1, (float) sh)));
     }
     return v;
@@ -2572,14 +2573,14 @@ __global__ void __launch_bounds__(kThreads, MIN_CTA) mv_q5k_pair_kernel(const Jo
                 sm_xa[c][sb] = xa;
                 sm_xb[c][sb] = xb;
                 sm_xd[c][sb] = b.xd[(size_t) c * nsb + kb];
-                int xs = __dp4a(0x01010101, xa.x, 0);
-                xs = __dp4a(0x01010101, xa.y, xs);
-                xs = __dp4a(0x01010101, xa.z, xs);
-                xs = __dp4a(0x01010101, xa.w, xs);
-                xs = __dp4a(0x01010101, xb.x, xs);
-                xs = __dp4a(0x01010101, xb.y, xs);
-                xs = __dp4a(0x01010101, xb.z, xs);
-                xs = __dp4a(0x01010101, xb.w, xs);
+                int xs = STRATA_DP4A(0x01010101, xa.x, 0);
+                xs = STRATA_DP4A(0x01010101, xa.y, xs);
+                xs = STRATA_DP4A(0x01010101, xa.z, xs);
+                xs = STRATA_DP4A(0x01010101, xa.w, xs);
+                xs = STRATA_DP4A(0x01010101, xb.x, xs);
+                xs = STRATA_DP4A(0x01010101, xb.y, xs);
+                xs = STRATA_DP4A(0x01010101, xb.z, xs);
+                xs = STRATA_DP4A(0x01010101, xb.w, xs);
                 sm_xs[c][sb] = (float) xs;
             } else {
                 sm_xa[c][sb] = make_int4(0, 0, 0, 0);
@@ -2630,30 +2631,30 @@ __global__ void __launch_bounds__(kThreads, MIN_CTA) mv_q5k_pair_kernel(const Jo
 #pragma unroll
             for (int c = 0; c < NC; ++c) {
                 const int4 xa = sm_xa[c][lane32];
-                int dot0 = __dp4a(q0[0], xa.x, 0);
-                dot0 = __dp4a(q0[1], xa.y, dot0);
-                dot0 = __dp4a(q0[2], xa.z, dot0);
-                dot0 = __dp4a(q0[3], xa.w, dot0);
+                int dot0 = STRATA_DP4A(q0[0], xa.x, 0);
+                dot0 = STRATA_DP4A(q0[1], xa.y, dot0);
+                dot0 = STRATA_DP4A(q0[2], xa.z, dot0);
+                dot0 = STRATA_DP4A(q0[3], xa.w, dot0);
                 int dot1 = 0;
                 if constexpr (PAIR == 2) {
-                    dot1 = __dp4a(q1[0], xa.x, 0);
-                    dot1 = __dp4a(q1[1], xa.y, dot1);
-                    dot1 = __dp4a(q1[2], xa.z, dot1);
-                    dot1 = __dp4a(q1[3], xa.w, dot1);
+                    dot1 = STRATA_DP4A(q1[0], xa.x, 0);
+                    dot1 = STRATA_DP4A(q1[1], xa.y, dot1);
+                    dot1 = STRATA_DP4A(q1[2], xa.z, dot1);
+                    dot1 = STRATA_DP4A(q1[3], xa.w, dot1);
                 }
                 const int4 xb = sm_xb[c][lane32];
-                dot0 = __dp4a(q0[4], xb.x, dot0);
-                dot0 = __dp4a(q0[5], xb.y, dot0);
-                dot0 = __dp4a(q0[6], xb.z, dot0);
-                dot0 = __dp4a(q0[7], xb.w, dot0);
+                dot0 = STRATA_DP4A(q0[4], xb.x, dot0);
+                dot0 = STRATA_DP4A(q0[5], xb.y, dot0);
+                dot0 = STRATA_DP4A(q0[6], xb.z, dot0);
+                dot0 = STRATA_DP4A(q0[7], xb.w, dot0);
                 const float xd = sm_xd[c][lane32];
                 const float xs = sm_xs[c][lane32];
                 acc0[c] = fmaf(xd, __fsub_rn(__fmul_rn(d0, (float) dot0), __fmul_rn(mv0, xs)), acc0[c]);
                 if constexpr (PAIR == 2) {
-                    dot1 = __dp4a(q1[4], xb.x, dot1);
-                    dot1 = __dp4a(q1[5], xb.y, dot1);
-                    dot1 = __dp4a(q1[6], xb.z, dot1);
-                    dot1 = __dp4a(q1[7], xb.w, dot1);
+                    dot1 = STRATA_DP4A(q1[4], xb.x, dot1);
+                    dot1 = STRATA_DP4A(q1[5], xb.y, dot1);
+                    dot1 = STRATA_DP4A(q1[6], xb.z, dot1);
+                    dot1 = STRATA_DP4A(q1[7], xb.w, dot1);
                     acc1[c] = fmaf(xd, __fsub_rn(__fmul_rn(d1, (float) dot1), __fmul_rn(mv1, xs)), acc1[c]);
                 }
             }
@@ -2718,14 +2719,14 @@ __global__ void __launch_bounds__(128, MIN_CTA) mv_q5k_sub8_kernel(const Jobs J)
                 sm_xa[c][sb] = xa;
                 sm_xb[c][sb] = xb;
                 sm_xd[c][sb] = b.xd[(size_t) c * nsb + kb];
-                int xs = __dp4a(0x01010101, xa.x, 0);
-                xs = __dp4a(0x01010101, xa.y, xs);
-                xs = __dp4a(0x01010101, xa.z, xs);
-                xs = __dp4a(0x01010101, xa.w, xs);
-                xs = __dp4a(0x01010101, xb.x, xs);
-                xs = __dp4a(0x01010101, xb.y, xs);
-                xs = __dp4a(0x01010101, xb.z, xs);
-                xs = __dp4a(0x01010101, xb.w, xs);
+                int xs = STRATA_DP4A(0x01010101, xa.x, 0);
+                xs = STRATA_DP4A(0x01010101, xa.y, xs);
+                xs = STRATA_DP4A(0x01010101, xa.z, xs);
+                xs = STRATA_DP4A(0x01010101, xa.w, xs);
+                xs = STRATA_DP4A(0x01010101, xb.x, xs);
+                xs = STRATA_DP4A(0x01010101, xb.y, xs);
+                xs = STRATA_DP4A(0x01010101, xb.z, xs);
+                xs = STRATA_DP4A(0x01010101, xb.w, xs);
                 sm_xs[c][sb] = (float) xs;
             } else {
                 sm_xa[c][sb] = make_int4(0, 0, 0, 0);
@@ -2754,14 +2755,14 @@ __global__ void __launch_bounds__(128, MIN_CTA) mv_q5k_sub8_kernel(const Jobs J)
                 for (int c = 0; c < NC; ++c) {
                     const int4 xa = sm_xa[c][sb];
                     const int4 xb = sm_xb[c][sb];
-                    int dot = __dp4a(q[0], xa.x, 0);
-                    dot = __dp4a(q[1], xa.y, dot);
-                    dot = __dp4a(q[2], xa.z, dot);
-                    dot = __dp4a(q[3], xa.w, dot);
-                    dot = __dp4a(q[4], xb.x, dot);
-                    dot = __dp4a(q[5], xb.y, dot);
-                    dot = __dp4a(q[6], xb.z, dot);
-                    dot = __dp4a(q[7], xb.w, dot);
+                    int dot = STRATA_DP4A(q[0], xa.x, 0);
+                    dot = STRATA_DP4A(q[1], xa.y, dot);
+                    dot = STRATA_DP4A(q[2], xa.z, dot);
+                    dot = STRATA_DP4A(q[3], xa.w, dot);
+                    dot = STRATA_DP4A(q[4], xb.x, dot);
+                    dot = STRATA_DP4A(q[5], xb.y, dot);
+                    dot = STRATA_DP4A(q[6], xb.z, dot);
+                    dot = STRATA_DP4A(q[7], xb.w, dot);
                     const float v = __fsub_rn(__fmul_rn(d_sc, (float) dot), __fmul_rn(m_val, sm_xs[c][sb]));
                     acc[c] = fmaf(sm_xd[c][sb], v, acc[c]);
                 }
@@ -2853,24 +2854,24 @@ __global__ void __launch_bounds__(NW * 32, MIN_CTA) mv_q10_sub8_kernel(const Job
                     const int4 xa = sm_xa[c][sb];
                     const int4 xb = sm_xb[c][sb];
                     const float xd = sm_xd[c][sb];
-                    int dotA = __dp4a(qA[0], xa.x, 0);
-                    dotA = __dp4a(qA[1], xa.y, dotA);
-                    dotA = __dp4a(qA[2], xa.z, dotA);
-                    dotA = __dp4a(qA[3], xa.w, dotA);
-                    dotA = __dp4a(qA[4], xb.x, dotA);
-                    dotA = __dp4a(qA[5], xb.y, dotA);
-                    dotA = __dp4a(qA[6], xb.z, dotA);
-                    dotA = __dp4a(qA[7], xb.w, dotA);
+                    int dotA = STRATA_DP4A(qA[0], xa.x, 0);
+                    dotA = STRATA_DP4A(qA[1], xa.y, dotA);
+                    dotA = STRATA_DP4A(qA[2], xa.z, dotA);
+                    dotA = STRATA_DP4A(qA[3], xa.w, dotA);
+                    dotA = STRATA_DP4A(qA[4], xb.x, dotA);
+                    dotA = STRATA_DP4A(qA[5], xb.y, dotA);
+                    dotA = STRATA_DP4A(qA[6], xb.z, dotA);
+                    dotA = STRATA_DP4A(qA[7], xb.w, dotA);
                     accA[c] = fmaf(xd, __fmul_rn(dA, (float) dotA), accA[c]);
                     if constexpr (PAIR == 2) {
-                        int dotB = __dp4a(qB[0], xa.x, 0);
-                        dotB = __dp4a(qB[1], xa.y, dotB);
-                        dotB = __dp4a(qB[2], xa.z, dotB);
-                        dotB = __dp4a(qB[3], xa.w, dotB);
-                        dotB = __dp4a(qB[4], xb.x, dotB);
-                        dotB = __dp4a(qB[5], xb.y, dotB);
-                        dotB = __dp4a(qB[6], xb.z, dotB);
-                        dotB = __dp4a(qB[7], xb.w, dotB);
+                        int dotB = STRATA_DP4A(qB[0], xa.x, 0);
+                        dotB = STRATA_DP4A(qB[1], xa.y, dotB);
+                        dotB = STRATA_DP4A(qB[2], xa.z, dotB);
+                        dotB = STRATA_DP4A(qB[3], xa.w, dotB);
+                        dotB = STRATA_DP4A(qB[4], xb.x, dotB);
+                        dotB = STRATA_DP4A(qB[5], xb.y, dotB);
+                        dotB = STRATA_DP4A(qB[6], xb.z, dotB);
+                        dotB = STRATA_DP4A(qB[7], xb.w, dotB);
                         accB[c] = fmaf(xd, __fmul_rn(dB, (float) dotB), accB[c]);
                     }
                 }
@@ -2984,24 +2985,24 @@ __global__ void __launch_bounds__(NW * 32, MIN_CTA) mv_iq1s_sub8_kernel(const Jo
                     const int4 xa = sm_xa[c][sb];
                     const int4 xb = sm_xb[c][sb];
                     const float xd = sm_xd[c][sb];
-                    int dotA = __dp4a(qA[0], xa.x, 0);
-                    dotA = __dp4a(qA[1], xa.y, dotA);
-                    dotA = __dp4a(qA[2], xa.z, dotA);
-                    dotA = __dp4a(qA[3], xa.w, dotA);
-                    dotA = __dp4a(qA[4], xb.x, dotA);
-                    dotA = __dp4a(qA[5], xb.y, dotA);
-                    dotA = __dp4a(qA[6], xb.z, dotA);
-                    dotA = __dp4a(qA[7], xb.w, dotA);
+                    int dotA = STRATA_DP4A(qA[0], xa.x, 0);
+                    dotA = STRATA_DP4A(qA[1], xa.y, dotA);
+                    dotA = STRATA_DP4A(qA[2], xa.z, dotA);
+                    dotA = STRATA_DP4A(qA[3], xa.w, dotA);
+                    dotA = STRATA_DP4A(qA[4], xb.x, dotA);
+                    dotA = STRATA_DP4A(qA[5], xb.y, dotA);
+                    dotA = STRATA_DP4A(qA[6], xb.z, dotA);
+                    dotA = STRATA_DP4A(qA[7], xb.w, dotA);
                     accA[c] = fmaf(xd, __fmul_rn(dsA, (float) dotA), accA[c]);
                     if constexpr (PAIR == 2) {
-                        int dotB = __dp4a(qB[0], xa.x, 0);
-                        dotB = __dp4a(qB[1], xa.y, dotB);
-                        dotB = __dp4a(qB[2], xa.z, dotB);
-                        dotB = __dp4a(qB[3], xa.w, dotB);
-                        dotB = __dp4a(qB[4], xb.x, dotB);
-                        dotB = __dp4a(qB[5], xb.y, dotB);
-                        dotB = __dp4a(qB[6], xb.z, dotB);
-                        dotB = __dp4a(qB[7], xb.w, dotB);
+                        int dotB = STRATA_DP4A(qB[0], xa.x, 0);
+                        dotB = STRATA_DP4A(qB[1], xa.y, dotB);
+                        dotB = STRATA_DP4A(qB[2], xa.z, dotB);
+                        dotB = STRATA_DP4A(qB[3], xa.w, dotB);
+                        dotB = STRATA_DP4A(qB[4], xb.x, dotB);
+                        dotB = STRATA_DP4A(qB[5], xb.y, dotB);
+                        dotB = STRATA_DP4A(qB[6], xb.z, dotB);
+                        dotB = STRATA_DP4A(qB[7], xb.w, dotB);
                         accB[c] = fmaf(xd, __fmul_rn(dsB, (float) dotB), accB[c]);
                     }
                 }
