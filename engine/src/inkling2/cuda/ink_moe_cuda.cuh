@@ -1289,6 +1289,41 @@ __device__ __forceinline__ bool ink_gguf_row_dot_dn_pair_m1(
     return true;
 }
 
+// Full-occupancy M=1 paired-row DN kernel for uniform IQ4_NL (20) / Q2_0 (42) layers.
+// Grid: (kInkHidden / 8, max_act) — cuts CTA count in half vs k_ink_moe_dn_gguf_dp4a<1> (zero dead warps).
+template <uint32_t WT>
+__global__ void __launch_bounds__(128) k_ink_moe_dn_gguf_pair_m1(
+    const uint8_t* __restrict__ sec4_base,
+    const InkExpertDev* __restrict__ experts,
+    InkMoeTables tb,
+    const InkQ8_1_G32* __restrict__ hq_g32,
+    const float* __restrict__ topk_w,
+    float* __restrict__ y_pair) {
+    const int ai = blockIdx.y;
+    if (ai >= *tb.nact) return;
+    const int e = tb.active[ai];
+    const InkExpertDev ex = experts[e];
+    if (ex.dn_code != FMT_GGUF_RAW) return;
+    const int r = (blockIdx.x * 4 + (threadIdx.x >> 5)) * 2;
+    if (r + 1 >= kInkHidden) return;
+    const int lane = threadIdx.x & 31;
+    const int beg = tb.off[e];
+    const uint8_t* body = sec4_base + ex.body_off;
+    const InkGgufExpertHeader* hdr = reinterpret_cast<const InkGgufExpertHeader*>(body);
+    constexpr size_t rb = (WT == 20u) ? ((size_t)(kInkInter >> 5) * 18u) : ((size_t)(kInkInter >> 6) * 18u);
+    constexpr int NBH = kInkInter >> 5;
+    const uint8_t* rr0 = body + ex.dn_off + (size_t)r * rb;
+    const uint8_t* rr1 = rr0 + rb;
+    float v0 = 0.0f, v1 = 0.0f;
+    ink_gguf_row_dot_dn_pair_m1(WT, rr0, rr1, hq_g32 + (size_t)beg * NBH, kInkInter, lane, v0, v1);
+    if (lane == 0) {
+        const int pair = tb.pairs[beg];
+        const float s = hdr->dn_scale * topk_w[pair];
+        y_pair[(size_t)pair * kInkHidden + r]     = v0 * s;
+        y_pair[(size_t)pair * kInkHidden + r + 1] = v1 * s;
+    }
+}
+
 template <int MAX_M, int GT = 0>
 __global__ void __launch_bounds__(128) k_ink_moe_dn_gguf_dp4a(
     const uint8_t* __restrict__ sec4_base,
@@ -4276,6 +4311,14 @@ inline void launch_gu_gguf_spec(dim3 g, cudaStream_t st, uint32_t gt, const uint
 template <int MM>
 inline void launch_dn_gguf_spec(dim3 g, cudaStream_t st, uint32_t dt, const uint8_t* s4, const InkExpertDev* ex, const InkMoeTables& tb,
                                 const InkQ8_1_G32* hq, const float* hf, const float* tw, float* y, int skip) {
+    if constexpr (MM == 1) {
+        if (skip == 0 && (dt == 20u || dt == 42u)) {
+            const dim3 g2(kInkHidden / 8, g.y);
+            if (dt == 20u) k_ink_moe_dn_gguf_pair_m1<20u><<<g2, 128, 0, st>>>(s4, ex, tb, hq, tw, y);
+            else           k_ink_moe_dn_gguf_pair_m1<42u><<<g2, 128, 0, st>>>(s4, ex, tb, hq, tw, y);
+            return;
+        }
+    }
     switch (dt) {
         case 20: k_ink_moe_dn_gguf_dp4a<MM, 20><<<g, 128, 0, st>>>(s4, ex, tb, hq, hf, tw, y, skip); break;
         case 42: k_ink_moe_dn_gguf_dp4a<MM, 42><<<g, 128, 0, st>>>(s4, ex, tb, hq, hf, tw, y, skip); break;
