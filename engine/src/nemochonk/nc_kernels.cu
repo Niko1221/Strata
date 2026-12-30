@@ -2586,14 +2586,17 @@ __device__ __forceinline__ void mega_reduce8(float (&v)[8]) {  // eight independ
 
 // 256 threads per head (8 warps, 8 dv rows per warp): small enough to be resident beside the streaming GEMV blocks of the PDL-launched predecessor
 // (the 1024-thread version needed a whole SM's register file and started late). The rows of a warp are independent, so their reductions are interleaved.
+// Predecessor-written activation pointers (q_in, k_in, v_in, decay_raw, beta_raw, gate) intentionally omit
+// __restrict__ so nvcc/ptxas does not emit ld.global.nc (LDG.E.*.CONSTANT) and hoist loads above griddepcontrol.wait (ACQBULK)
+// under Hopper/Blackwell PDL; immutable weights (q_w, k_w, v_w, A_log, dt_bias, onw) keep __restrict__ for early prefetch.
 template<bool Batched>
 __global__ void __launch_bounds__(256) k_gdp_t1_fused(
-    const __nv_bfloat16* __restrict__ q_in, __nv_bfloat16* __restrict__ q_st, const __nv_bfloat16* __restrict__ q_w,
-    const __nv_bfloat16* __restrict__ k_in, __nv_bfloat16* __restrict__ k_st, const __nv_bfloat16* __restrict__ k_w,
-    const __nv_bfloat16* __restrict__ v_in, __nv_bfloat16* __restrict__ v_st, const __nv_bfloat16* __restrict__ v_w,
-    const __nv_bfloat16* __restrict__ decay_raw, const __nv_bfloat16* __restrict__ beta_raw,
+    const __nv_bfloat16* q_in, __nv_bfloat16* __restrict__ q_st, const __nv_bfloat16* __restrict__ q_w,
+    const __nv_bfloat16* k_in, __nv_bfloat16* __restrict__ k_st, const __nv_bfloat16* __restrict__ k_w,
+    const __nv_bfloat16* v_in, __nv_bfloat16* __restrict__ v_st, const __nv_bfloat16* __restrict__ v_w,
+    const __nv_bfloat16* decay_raw, const __nv_bfloat16* beta_raw,
     const float* __restrict__ A_log, const float* __restrict__ dt_bias, float* __restrict__ ssm_state,
-    const __nv_bfloat16* __restrict__ gate, const __nv_bfloat16* __restrict__ onw, __nv_bfloat16* __restrict__ out,
+    const __nv_bfloat16* gate, const __nv_bfloat16* __restrict__ onw, __nv_bfloat16* __restrict__ out,
     int H, float decay_lower_bound, float eps, NcGdpRows rows) {
     constexpr int DV = 64, NHH = 3, NW = 8, RPW = DV / NW;  // 8 rows per warp
     __shared__ __align__(16) __nv_bfloat16 s_q[128];
