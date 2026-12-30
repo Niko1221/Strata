@@ -5780,9 +5780,15 @@ def ordered_gpus(cfg: dict, scores=None, vrams=None, archs=None) -> list[int]:
     draft and verify have a floor the smaller card cannot afford.  scores/vrams: {index: value} (tests); None asks
     the driver - injected scores without injected vrams means no VRAM check (a test seam is a test seam)."""
     gl = gpu_list(cfg)
+    args = cfg.get("args") or []
+    if len(gl) >= 2 and ("--peer-device" in args or "--hy4-peer-device" in args or "--peer-pool" in args) and gpu_roles_active(cfg):
+        roles = cfg.get("gpu_roles") or {}
+        mains = [g for g in gl if roles.get(str(g)) == "main"]
+        if len(mains) == 1:
+            return [mains[0]] + [g for g in gl if g != mains[0]]
+        return [gl[-1]] + gl[:-1]
     if len(gl) < 2 or cfg.get("gpu_order") == "as_given" or gpu_roles_active(cfg):
         return gl
-    args = cfg.get("args") or []
     # #12341: Main-first peer engines (Qwen3.6 `--peer-device`, Hy4.1-Flash `--hy4-peer-device` / `arch="hy4-flash"`)
     # run the primary trunk on ordinal 0 and the peer on ordinal 1 — NEVER apply the layer-split "faster card last"
     # reversal, which put a smaller secondary card (e.g. RTX 4080 16 GB) as primary ahead of an RTX 5090 32 GB.
