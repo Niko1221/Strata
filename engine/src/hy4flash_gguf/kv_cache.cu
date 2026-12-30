@@ -1020,7 +1020,7 @@ std::size_t kv_cache_bytes_swa(int n_blocks, int n_swa_blocks, int sliding_windo
 bool kv_cache_parse_format(const char* name, int& out) {
     if (name == nullptr) return false;
     const std::string f(name);
-    if (f == "q8_0" || f == "q8" || f == "Q8_0" || f == "Q8") { out = (int) kKvQ8; return true; }
+    if (f == "q8_0" || f == "q8" || f == "Q8_0" || f == "Q8" || f == "int8" || f == "INT8" || f == "i8" || f == "I8" || f == "k8v8" || f == "K8V8") { out = (int) kKvQ8; return true; }
     if (f == "q5_0" || f == "q5" || f == "Q5_0" || f == "Q5") { out = (int) kKvQ5; return true; }
     if (f == "q4_0" || f == "q4" || f == "Q4_0" || f == "Q4") { out = (int) kKvQ4; return true; }
     if (f == "nvfp4" || f == "NVFP4" || f == "fp4" || f == "FP4") { out = (int) kKvNvfp4; return true; }
