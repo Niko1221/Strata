@@ -1463,15 +1463,25 @@ def _connect_write(harness, out, a, machine: bool):
             return results, 1, f"Could not write {path}: {exc.strerror or exc}."
     return results, 0, ("Dry run: nothing was written." if dry_run else None)
 
-def _connect_vision(url: str, model: str) -> bool:
+def _connect_health(url: str) -> dict | None:
     from strata_cli.client import ClientError, Endpoint
     from strata_cli.launch.harness import server_root
 
     try:
         health = Endpoint(server_root(url), timeout=1.0).get("/health")
     except (ClientError, ValueError):
-        return False
-    return health.get("service") == "strata" and health.get("model") == model and health.get("images") is True
+        return None
+    if not isinstance(health, dict) or health.get("service") != "strata":
+        return None
+    return health
+
+
+def _url_matches_info(url: str, info: dict) -> bool:
+    from strata_cli.launch.harness import server_root
+
+    want = server_root(url).lower()
+    candidates = info.get("urls") or ([info["url"]] if info.get("url") else [])
+    return any(server_root(str(u)).lower() == want for u in candidates if u)
 
 
 def run_connect(a: argparse.Namespace) -> int:
@@ -1497,11 +1507,25 @@ def run_connect(a: argparse.Namespace) -> int:
         print(f"strata: {msg}", file=sys.stderr)
         return 2
     info = launch_info(a.preset) or {}
+    if a.url and not a.preset and info and not _url_matches_info(a.url, info):
+        info = {}
     url = a.url or info.get("url") or f"http://127.0.0.1:{S.DEFAULT_PORT}"
     key = a.key or (os.environ.get(a.key_env) if a.key_env else None) or info.get("key") or ""
-    model = a.model or info.get("model") or "strata"
-    context = a.context or info.get("context") or 32768
-    tgt = harness.target(url, key, model, context, vision=h.id == "opencode" and _connect_vision(url, model))
+    model = a.model or info.get("model")
+    context = a.context or info.get("context")
+    health = _connect_health(url) if (h.id == "opencode" or not model or not context) else None
+    raw_model = (health or {}).get("model")
+    health_model = raw_model.strip() if isinstance(raw_model, str) and raw_model.strip() else None
+    if not model and health_model:
+        model = health_model
+    model = model or "strata"
+    raw_ctx = (health or {}).get("max_context")
+    health_ctx = raw_ctx if isinstance(raw_ctx, int) and not isinstance(raw_ctx, bool) and raw_ctx > 0 else None
+    if not context and health_ctx and (not health_model or health_model == model):
+        context = health_ctx
+    context = context or 32768
+    vision = h.id == "opencode" and bool(health and health_model == model and health.get("images") is True)
+    tgt = harness.target(url, key, model, context, vision=vision)
     out = harness.render(h, tgt)
     shown_key = key if a.show_key else None
     if machine:
@@ -1543,7 +1567,7 @@ def run_connect(a: argparse.Namespace) -> int:
         print(json.dumps(payload))
         return 0
     _say(f"{h.title}  ({h.speaks}; {h.status})")
-    if not info.get("running") and not a.url:
+    if not info.get("running") and not a.url and health is None:
         _say("[!] No running Strata server was found, so this uses the default address. Start one with: strata launch")
     for f in out["files"]:
         _say("")
