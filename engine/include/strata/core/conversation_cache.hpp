@@ -130,6 +130,7 @@ struct ConversationKvReuse {
     // Mindfall MongrelKV prefix/slot cache isolation (false/0 on standard path: zero overhead when disabled).
     bool mongrel_kv_isolated = false;
     uint64_t cache_isolation_tag = 0;
+    std::string cache_salt;
     size_t bytes() const {
         size_t n = kv.capacity() * sizeof(ConversationKv) + stages.capacity() * sizeof(ConversationKvReuse) +
                    ids.capacity() * sizeof(int32_t);
@@ -248,6 +249,7 @@ struct SavedConversation {
     // Mindfall MongrelKV isolation: injected conversations are never parked, matched, reused, or persisted to disk.
     bool mongrel_kv_isolated = false;
     uint64_t cache_isolation_tag = 0;
+    std::string cache_salt;
     // STRATA_CONV_CACHE_GDSF metadata (only read/updated when GDSF is enabled; placed before pending/live_pending).
     uint64_t gdsf_touched = 0;
     uint32_t gdsf_hits = 0;
@@ -422,17 +424,18 @@ public:
     void retain(std::vector<ConversationKv>&& kv, int64_t tokens,
 #ifdef STRATA_WITH_LOOP
                 std::vector<std::vector<ConversationKv>>&& stage_kv = {}, std::vector<int32_t> ids = {},
-                uint64_t loop_key = 0) {
+                uint64_t loop_key = 0, std::string cache_salt = {}) {
 #else
-                std::vector<std::vector<ConversationKv>>&& stage_kv = {}, std::vector<int32_t> ids = {}) {
+                std::vector<std::vector<ConversationKv>>&& stage_kv = {}, std::vector<int32_t> ids = {},
+                std::string cache_salt = {}) {
 #endif
         reuse_ = {};
 #ifdef STRATA_WITH_LOOP
-        ConversationKvReuse candidate{std::move(kv), tokens, tokens, {}, std::move(ids), loop_key};
-        for (auto& k : stage_kv) candidate.stages.push_back(ConversationKvReuse{std::move(k), tokens, tokens, {}, {}, loop_key});
+        ConversationKvReuse candidate{std::move(kv), tokens, tokens, {}, std::move(ids), loop_key, false, 0, cache_salt};
+        for (auto& k : stage_kv) candidate.stages.push_back(ConversationKvReuse{std::move(k), tokens, tokens, {}, {}, loop_key, false, 0, cache_salt});
 #else
-        ConversationKvReuse candidate{std::move(kv), tokens, tokens, {}, std::move(ids)};
-        for (auto& k : stage_kv) candidate.stages.push_back(ConversationKvReuse{std::move(k), tokens, tokens, {}, {}});
+        ConversationKvReuse candidate{std::move(kv), tokens, tokens, {}, std::move(ids), false, 0, cache_salt};
+        for (auto& k : stage_kv) candidate.stages.push_back(ConversationKvReuse{std::move(k), tokens, tokens, {}, {}, false, 0, cache_salt});
 #endif
         if (enabled() && candidate.bytes() <= budget_ - bytes_) reuse_ = std::move(candidate);
     }
@@ -447,12 +450,13 @@ public:
     // main session wrote the RESTORED conversation's K/V into the new one's image (#1503, a cross-conversation leak).
     template<class Token>
 #ifdef STRATA_WITH_LOOP
-    ConversationKvReuse take_reuse_for(const std::vector<Token>& live, uint64_t loop_key = 0) {
+    ConversationKvReuse take_reuse_for(const std::vector<Token>& live, uint64_t loop_key = 0,
+                                       const std::string& cache_salt = {}) {
 #else
-    ConversationKvReuse take_reuse_for(const std::vector<Token>& live) {
+    ConversationKvReuse take_reuse_for(const std::vector<Token>& live, const std::string& cache_salt = {}) {
 #endif
         ConversationKvReuse r = std::exchange(reuse_, {});
-        if (r.mongrel_kv_isolated) return {};
+        if (r.mongrel_kv_isolated || r.cache_salt != cache_salt) return {};
 #ifdef STRATA_WITH_LOOP
         if (r.loop_key != loop_key) return {};
 #endif
@@ -469,11 +473,12 @@ public:
     // take_reuse_for can use a positive prefix exactly when the first tokens match.
     template<class Token>
 #ifdef STRATA_WITH_LOOP
-    bool has_reuse_for(const std::vector<Token>& live, uint64_t loop_key = 0) const {
-        return !reuse_.mongrel_kv_isolated && retained_tokens() > 0 && reuse_.loop_key == loop_key && !reuse_.ids.empty() && !live.empty() &&
+    bool has_reuse_for(const std::vector<Token>& live, uint64_t loop_key = 0,
+                       const std::string& cache_salt = {}) const {
+        return !reuse_.mongrel_kv_isolated && reuse_.cache_salt == cache_salt && retained_tokens() > 0 && reuse_.loop_key == loop_key && !reuse_.ids.empty() && !live.empty() &&
 #else
-    bool has_reuse_for(const std::vector<Token>& live) const {
-        return !reuse_.mongrel_kv_isolated && retained_tokens() > 0 && !reuse_.ids.empty() && !live.empty() &&
+    bool has_reuse_for(const std::vector<Token>& live, const std::string& cache_salt = {}) const {
+        return !reuse_.mongrel_kv_isolated && reuse_.cache_salt == cache_salt && retained_tokens() > 0 && !reuse_.ids.empty() && !live.empty() &&
 #endif
                (int64_t) reuse_.ids.front() == (int64_t) live.front();
     }
@@ -485,16 +490,17 @@ public:
     template<class Token>
 #ifdef STRATA_WITH_LOOP
     Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images, bool cvec,
-               uint64_t loop_key = 0) const {
+               uint64_t loop_key = 0, const std::string& cache_salt = {}) const {
 #else
-    Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images, bool cvec) const {
+    Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images, bool cvec,
+               const std::string& cache_salt = {}) const {
 #endif
         Match best;
         // Ties prefer the most recently parked branch. The caller prefers its
         // already-active state when that offers the same prefix length.
         for (size_t i = entries_.size(); i-- > 0;) {
             const auto& e = entries_[i];
-            if (e.mongrel_kv_isolated) continue;
+            if (e.mongrel_kv_isolated || e.cache_salt != cache_salt) continue;
 #ifdef STRATA_WITH_LOOP
             if (e.cvec != cvec || e.loop_key != loop_key) continue;
 #else
@@ -515,12 +521,13 @@ public:
     template<class Token>
 #ifdef STRATA_WITH_LOOP
     bool holds(const std::vector<Token>& ids, const std::vector<ConversationImageKey>& images, bool cvec,
-               uint64_t loop_key = 0) const {
+               uint64_t loop_key = 0, const std::string& cache_salt = {}) const {
 #else
-    bool holds(const std::vector<Token>& ids, const std::vector<ConversationImageKey>& images, bool cvec) const {
+    bool holds(const std::vector<Token>& ids, const std::vector<ConversationImageKey>& images, bool cvec,
+               const std::string& cache_salt = {}) const {
 #endif
         for (const auto& e : entries_) {
-            if (e.mongrel_kv_isolated) continue;
+            if (e.mongrel_kv_isolated || e.cache_salt != cache_salt) continue;
 #ifdef STRATA_WITH_LOOP
             if (e.cvec != cvec || e.loop_key != loop_key) continue;
 #else
@@ -725,9 +732,11 @@ public:
     size_t drop_superseded(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
                            const std::vector<ConversationCheckpoint>& checkpoints, bool cvec,
 #ifdef STRATA_WITH_LOOP
-                           std::vector<size_t>* dropped_tokens = nullptr, uint64_t loop_key = 0) {
+                           std::vector<size_t>* dropped_tokens = nullptr, uint64_t loop_key = 0,
+                           const std::string& cache_salt = {}) {
 #else
-                           std::vector<size_t>* dropped_tokens = nullptr) {
+                           std::vector<size_t>* dropped_tokens = nullptr,
+                           const std::string& cache_salt = {}) {
 #endif
         bool had_sup = false;
         uint32_t sup_hits = 0;
@@ -736,6 +745,7 @@ public:
 #ifdef STRATA_WITH_LOOP
                                                     , loop_key
 #endif
+                                                    , cache_salt
                                                     );
         if (gdsf_ && had_sup && !ids.empty()) {
             TakenHint hint;
@@ -761,9 +771,10 @@ public:
     bool supersedes_richer(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
 #ifdef STRATA_WITH_LOOP
                            const std::vector<ConversationCheckpoint>& checkpoints, bool cvec,
-                           uint64_t loop_key = 0) const {
+                           uint64_t loop_key = 0, const std::string& cache_salt = {}) const {
 #else
-                           const std::vector<ConversationCheckpoint>& checkpoints, bool cvec) const {
+                           const std::vector<ConversationCheckpoint>& checkpoints, bool cvec,
+                           const std::string& cache_salt = {}) const {
 #endif
         auto held = [&](const ConversationCheckpoint& c) {
             if (c.ids == ids && c.imgs == images) return true;
@@ -773,6 +784,7 @@ public:
         };
         for (size_t i = 0; i < entries_.size(); ++i) {
             const auto& e = entries_[i];
+            if (e.cache_salt != cache_salt) continue;
             const ConversationCheckpoint* deepest = nullptr;
             for (const auto& c : e.checkpoints)
                 if (!deepest || c.ids.size() > deepest->ids.size()) deepest = &c;
@@ -797,12 +809,14 @@ public:
     size_t parked_prefix_tokens(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
 #ifdef STRATA_WITH_LOOP
                                 const std::vector<ConversationCheckpoint>& checkpoints, bool cvec,
-                                uint64_t loop_key = 0) const {
+                                uint64_t loop_key = 0, const std::string& cache_salt = {}) const {
 #else
-                                const std::vector<ConversationCheckpoint>& checkpoints, bool cvec) const {
+                                const std::vector<ConversationCheckpoint>& checkpoints, bool cvec,
+                                const std::string& cache_salt = {}) const {
 #endif
         size_t longest = 0;
         for (const auto& e : entries_) {
+            if (e.cache_salt != cache_salt) continue;
 #ifdef STRATA_WITH_LOOP
             if (e.cvec != cvec || e.loop_key != loop_key) continue;
 #else
@@ -828,10 +842,10 @@ public:
         uint32_t sup_hits = 0;
 #ifdef STRATA_WITH_LOOP
         drop_superseded_impl(image.live.ids, image.live.imgs, image.checkpoints, image.cvec, nullptr,
-                             &had_sup, &sup_hits, image.loop_key);
+                             &had_sup, &sup_hits, image.loop_key, image.cache_salt);
 #else
         drop_superseded_impl(image.live.ids, image.live.imgs, image.checkpoints, image.cvec, nullptr,
-                             &had_sup, &sup_hits);
+                             &had_sup, &sup_hits, image.cache_salt);
 #endif
         if (!make_room(n, held)) return false;
         // Published as one transaction (upstream PR #5530, aktalascloud d2fb1b9e4c), as put_exchanged below: the serial goes
@@ -872,10 +886,10 @@ public:
         uint32_t sup_hits = 0;
 #ifdef STRATA_WITH_LOOP
         drop_superseded_impl(staged.live.ids, staged.live.imgs, staged.checkpoints, staged.cvec, nullptr,
-                             &had_sup, &sup_hits, staged.loop_key);
+                             &had_sup, &sup_hits, staged.loop_key, staged.cache_salt);
 #else
         drop_superseded_impl(staged.live.ids, staged.live.imgs, staged.checkpoints, staged.cvec, nullptr,
-                             &had_sup, &sup_hits);
+                             &had_sup, &sup_hits, staged.cache_salt);
 #endif
         if (gdsf_) stamp_gdsf(staged, had_sup, sup_hits);
         entries_.back() = std::move(staged);
@@ -984,6 +998,7 @@ private:
             for (size_t j = 0; j < entries_.size(); ++j) {
                 if (j == idx) continue;
                 const auto& o = entries_[j];
+                if (o.cache_salt != e.cache_salt) continue;
 #ifdef STRATA_WITH_LOOP
                 if (o.cvec != e.cvec || o.loop_key != e.loop_key) continue;
 #else
@@ -1049,9 +1064,9 @@ private:
                                 const std::vector<ConversationCheckpoint>& checkpoints, bool cvec,
                                 std::vector<size_t>* dropped_tokens, bool* had_dropped, uint32_t* max_hits
 #ifdef STRATA_WITH_LOOP
-                                , uint64_t loop_key = 0) {
+                                , uint64_t loop_key = 0, const std::string& cache_salt = {}) {
 #else
-                                ) {
+                                , const std::string& cache_salt = {}) {
 #endif
         auto held = [&](const ConversationCheckpoint& c) {
             if (c.ids == ids && c.imgs == images) return true;
@@ -1062,6 +1077,7 @@ private:
         size_t dropped = 0;
         for (size_t i = 0; i < entries_.size();) {
             const auto& e = entries_[i];
+            if (e.cache_salt != cache_salt) { ++i; continue; }
             const ConversationCheckpoint* deepest = nullptr;
             for (const auto& c : e.checkpoints)
                 if (!deepest || c.ids.size() > deepest->ids.size()) deepest = &c;

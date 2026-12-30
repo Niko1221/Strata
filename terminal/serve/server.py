@@ -2105,7 +2105,7 @@ class StrataEngine:
                 keys += f" seed={seed}"
             for p in sampling.get("strata_hy4_images") or []:
                 keys += " image=" + muse_kind.encode_path(p)
-            return keys + mongrelkv_srv.engine_gen_keys(sampling)
+            return keys
         if nemochonk:
             # NemoChonk-Nano-95B-A7B (serve/nemochonk_kind.py): the GEN keys it takes are temperature, top_p, top_k, min_p and seed (+ image=<path> per picture); the model's own sampling
             # is temperature 1.0, top_p 1.0, min_p 0.005 (the card's contract, applied by model_card_sampling), penalties are refused before this (nemochonk_kind.refuse)
@@ -2272,7 +2272,7 @@ class StrataEngine:
             keys
             + StrataEngine.projection_key(sampling)
             + bias_api.engine_key(sampling.get("logit_bias"))
-            + mongrelkv_srv.engine_gen_keys(sampling)
+            + ("" if split else mongrelkv_srv.engine_gen_keys(sampling))
         )
 
     @staticmethod
@@ -6604,8 +6604,6 @@ class Service:
         def error(code, message):
             return code, {"error": {"code": code, "message": message,
                                     "type": "invalid_request_error" if code < 500 else "server_error"}}
-        if action == "save" and self._last_request_mongrelkv:
-            return error(400, "MongrelKV-isolated conversations cannot be saved to slot session files")
         if self.model_arch == "hy4-flash":
             return error(501, "hy4-flash does not support session files")
         if not self.slot_save_path or not hasattr(self.engine, "session_file"):
@@ -6636,6 +6634,8 @@ class Service:
                 with self.status_lock:
                     self.status["queued"] -= 1
                 waiting = False
+                if action == "save" and self._last_request_mongrelkv:
+                    return error(400, "MongrelKV-isolated conversations cannot be saved to slot session files")
                 if not self.loaded():
                     return error(503, "the model is not loaded")
                 with self.status_lock:
@@ -8474,7 +8474,13 @@ class Service:
                 ctx = getattr(self.engine, "known_ctx", 0)
                 if ctx <= 0:
                     raise EngineStarting("the engine is starting (a minute or two); try again shortly")
-            eff_prompt_len = len(ids) + extra_img_tokens
+            mk_meta = req.get("_mongrel_kv") if isinstance(req, dict) else None
+            mk_prefix_tokens = (
+                int(mk_meta.get("pos_offset") or 0) + int(mk_meta.get("n_tokens") or 0)
+                if isinstance(mk_meta, dict) and mk_meta.get("format") == "mkkv"
+                else 0
+            )
+            eff_prompt_len = len(ids) + extra_img_tokens + mk_prefix_tokens
             room = ctx - CTX_SLACK - eff_prompt_len
             if max_new is None or max_new <= 0 or (self.fit_max_tokens and room < 1):
                 if room < 1:
@@ -8903,6 +8909,7 @@ class Service:
             family=getattr(self, "family", None),
             is_mock=isinstance(self.engine, MockEngine),
             endpoint=endpoint,
+            batch_mode=bool(getattr(self.engine, "batch", 0)),
         )
 
     def validate_loop_request(self, req: dict) -> None:
@@ -8930,7 +8937,7 @@ class Service:
         raw_budget = (self.reasoning_budget(sampling) if raw and thinking and any(
             (sampling or {}).get(k) is not None for k in
             ("reasoning_budget_tokens", "thinking_token_budget", "thinking_budget", "thinking_budget_tokens")) else None)
-        self._last_request_mongrelkv = bool(isinstance(sampling, dict) and sampling.get("_mongrel_kv"))
+        req_is_mongrelkv = bool(isinstance(sampling, dict) and sampling.get("_mongrel_kv"))
         req_explicit_loop_passes = isinstance(sampling, dict) and sampling.get("loop_passes") is not None
         # the model card's sampling for this thinking state, then the config's block, then the Chat settings shared with
         # apps; the request's own fields win over all of them
@@ -9173,6 +9180,7 @@ class Service:
                     # waiting here for the fifo (an image encode, a /v1/vram resize) left it neither - and one on a
                     # loaded engine has nothing to start, so it does not wait for the fifo at all
                     if not par:
+                        self._last_request_mongrelkv = req_is_mongrelkv
                         self.ensure_loaded()
                     elif not (self.loaded() and not self._vision_down()):
                         with self._inference_fifo(deadline, cancel):
@@ -11875,7 +11883,12 @@ def make_handler(svc: Service):
                 ctx = getattr(svc.engine, "known_ctx", 0)
             if ctx <= 0:
                 raise EngineStarting("the engine is starting (a minute or two); try again shortly")
-            room = ctx - CTX_SLACK - len(ids)
+            mk_prefix_tokens = (
+                int(mk_req.get("pos_offset") or 0) + int(mk_req.get("n_tokens") or 0)
+                if isinstance(mk_req, dict) and mk_req.get("format") == "mkkv"
+                else 0
+            )
+            room = ctx - CTX_SLACK - len(ids) - mk_prefix_tokens
             if room < 1:
                 raise ValueError("request exceeds the context window: prompt leaves no room to answer")
             if max_new is None:
@@ -13894,7 +13907,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             raise SystemExit(f"[strata] config {e}")
         refresh_qwen4_gguf_profile(cfg, env)
         _is_strata_main = not (
-            hy4_kind.is_hy4(cfg) or inkling_kind.is_inkling(cfg) or ling32_kind.is_ling32(cfg)
+            bool(split) or hy4_kind.is_hy4(cfg) or inkling_kind.is_inkling(cfg) or ling32_kind.is_ling32(cfg)
             or nemochonk_kind.is_nemochonk(cfg) or muse_kind.is_muse(cfg) or dsv41_kind.is_dsv41(cfg)
         )
         mk_engine_args = mk_policy.to_engine_args() if (_is_strata_main and mk_policy.enabled) else []
