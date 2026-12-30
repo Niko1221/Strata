@@ -7036,6 +7036,20 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 #endif
         }();
         strata::dispatch::Stats::get().graph_launch(T, ar_on() ? 0 : 1);
+        const int G_launch = has_active_tree() ? 1 : (groups_[T] > 0 ? groups_[T] : 1);
+#if defined(STRATA_Q4_LITE) && defined(STRATA_USE_HIP)
+        // #12358 / #12488: launching a 2-group non-all-resident verify graph synchronously on HIP can deadlock
+        // inside hipGraphLaunch while GPU layer 0/1 waits on host CPU doorbells (~122 s WDDM TDR hang).
+        // Auto-enable helper-thread launch for G_launch >= 2 when !ar_on() unless STRATA_VERIFY_ASYNC_LAUNCH=0
+        // was explicitly set — zero overhead on normal G=1 decode/MTP windows (#10752).
+        static const bool async_explicit_off = [] {
+            const char* v = std::getenv("STRATA_VERIFY_ASYNC_LAUNCH");
+            return v != nullptr && v[0] == '0';
+        }();
+        const bool use_threaded = threaded_launch || (G_launch >= 2 && !ar_on() && !async_explicit_off);
+#else
+        const bool use_threaded = threaded_launch;
+#endif
         // STRATA_LAUNCH_PROBE=1 (diagnostic, the first 12 windows): how long the launch call takes, whether the GPU has rung a layer
         // before the call returns, and what a call that has not returned looks like after 50 ms ... 10 s (STRIX-TDR).
         std::atomic<bool> probe_done{false};
@@ -7045,7 +7059,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             size_t fm = 0, tm = 0;
             (void) cudaMemGetInfo(&fm, &tm);
             std::fprintf(stderr, "strata tdr-probe: window %d T=%d pos=%lld: t=%.0f ms since start, %.0f MiB free, launching%s\n", probe_idx, T,
-                         (long long) pos0, ms_since(probe_proc_t0()), (double) fm / 1048576.0, threaded_launch ? " (helper thread)" : "");
+                         (long long) pos0, ms_since(probe_proc_t0()), (double) fm / 1048576.0, use_threaded ? " (helper thread)" : "");
             probe_th = std::thread([this, &probe_done, probe_t0, probe_idx, T] {
                 static const double marks[] = {50, 250, 500, 1000, 2000, 3000, 5000, 10000, 30000};
                 size_t mi = 0;
@@ -7060,7 +7074,6 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                 }
             });
         }
-        const int G_launch = has_active_tree() ? 1 : (groups_[T] > 0 ? groups_[T] : 1);
         if (peer_ != nullptr && peer_->valid() && peer_autonomous_) {
             if (!peer_->launch_window(parity_, lb_, le_, T, (int) ss_->k, 1, G_launch)) {
                 err = "verify: peer autonomous window launch failed";
@@ -7071,14 +7084,14 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             ? (ar_off_ ? exec_tree_nr_[sel_long_][T] : exec_tree_[sel_long_][T])
             : (ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]);
         bp_state_.select_solo(has_active_tree(), ar_off_, sel_long_, T);
-        launch_o.emplace(run_exec, cs_, device_, threaded_launch,
+        launch_o.emplace(run_exec, cs_, device_, use_threaded,
                          [this] { (void) release_gpu_waits(5000); });
         const cudaError_t le = launch_o->status();
         if (probe_this) {
             probe_done.store(true, std::memory_order_release);
             probe_th.join();
             std::fprintf(stderr, "strata tdr-probe: window %d T=%d: launch call %s in %.2f ms; the GPU had rung %u layer(s) and the host served %u at the return\n",
-                         probe_idx, T, threaded_launch ? "handed to the helper" : "returned", ms_since(probe_t0),
+                         probe_idx, T, use_threaded ? "handed to the helper" : "returned", ms_since(probe_t0),
                          h_seq_ ? *(volatile uint32_t*) h_seq_ : 0u, h_flag_ ? *(volatile uint32_t*) h_flag_ : 0u);
         }
 #else

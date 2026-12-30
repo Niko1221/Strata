@@ -75,6 +75,11 @@ inline std::vector<std::pair<std::string, std::string>> gfx103_discrete_exact_en
         {"STRATA_GR_Q32_G", "2"},
         {"STRATA_GR_Q8_PFS", "1"},
         {"STRATA_PCIE_SIDE", "1"},
+#if defined(STRATA_Q4_LITE)
+        // #12358 / #12488: single-pass 0-ULP wide MMVQ (T=9..16, groups=1) prevents Win11 gfx1030
+        // split_wide_lookup (groups=2) 122 s warmup deadlock and improves edit throughput (+22%).
+        {"STRATA_MMVQ_WIDE_EXACT", "1"},
+#endif
         // STRATA_VERIFY_ASYNC_LAUNCH and GPU_ENABLE_PAL_SDMA stay opt-in: enabling them by default
         // caused a -22%..-29% MTP decode regression on discrete RDNA2 (#10752, #10720).
         // STRATA_PCIE_SIDE runs the PCIe expert share beside the VRAM-hit experts instead of serially
