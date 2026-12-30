@@ -271,11 +271,26 @@ static bool file_is_gguf(const std::string& path) {
     }
     return std::memcmp(magic, "GGUF", 4) == 0;
 }
-// VRAM of the draft layer: a DMTP5 pack holds most of its experts in 2 bits, an mtp-*.gguf file holds all of them in MXFP4
+// VRAM of the draft layer: exact mixed-codec expert footprint (<=64 MXFP4 + remaining S2_E8P for DMTP5 pack;
+// all-MXFP4 for mtp-*.gguf) plus configurable proxy context and INT8 KV ring window deltas.
 static double mtp_plan_gib(double budget_gib, const std::string& path) {
     const bool gguf = file_is_gguf(path);
     const int hot = default_mtp_hot_experts(budget_gib, gguf);
-    return (hot > 0 && hot < NEXP) ? 0.36 : gguf ? 1.80 : 1.07;
+    int req_ctx = 512;
+    if (const char* penv = std::getenv("NCX_MTP_PROXY_CTX")) req_ctx = std::atoi(penv);
+    req_ctx = std::max(512, std::min(32768, ((req_ctx + 31) / 32) * 32));
+    const double proxy_delta_mib = ((double)(req_ctx - 512) / 32.0) * (48.0 * 32.0 * 20.0 + 40.0) / 1048576.0;
+    int w_req = std::getenv("NCX_MTP_WINDOW") ? std::atoi(std::getenv("NCX_MTP_WINDOW")) : 8192;
+    w_req = std::max(1024, std::min(32768, w_req));
+    int wp2 = 1024;
+    while ((wp2 << 1) <= w_req) wp2 <<= 1;
+    const double win_delta_mib = ((double)wp2 - 8192.0) * (double)(ATT_HD * 2 + 8) / 1048576.0;
+    if (gguf) return (1843.20 + proxy_delta_mib + win_delta_mib) / 1024.0;
+    if (hot <= 0 || hot >= NEXP) return (1095.68 + proxy_delta_mib + win_delta_mib) / 1024.0;
+    const int n_mx = std::min(hot, 64);
+    const int n_s2 = std::max(0, std::min(hot, NEXP) - 64);
+    const double exp_mib = (double)n_mx * 3.19 + (double)n_s2 * 1.641;
+    return (164.48 + exp_mib + proxy_delta_mib + win_delta_mib) / 1024.0;
 }
 
 // Per-layer non-uniform slot priority weights for the 28 MoE layers: layers 0..5 receive ~1.3-1.4x priority
@@ -2238,15 +2253,15 @@ struct Engine {
         float *ks_f32 = nullptr, *vs_f32 = nullptr;
         ncx::MtpRingMeta* d_ring_meta = nullptr;
         ncx::MtpRingMeta* h_ring_meta = nullptr;
-        // 2-Bit Unshrunk Proxy Draft Head (32,768 base + 512 dynamic context = 33,280 rows, ~30.5 MiB L2-resident)
+        // 2-Bit Unshrunk Proxy Draft Head (32,768 base + configurable dynamic context, default 512 = 384 prompt + 128 reply)
         static constexpr int PROXY_BASE = 32768;
-        static constexpr int PROXY_CTX = 512;
-        static constexpr int PROXY_PROMPT = 384;
-        static constexpr int PROXY_ROWS = PROXY_BASE + PROXY_CTX;  // 33280
-        static constexpr int PROXY_TILES = PROXY_ROWS / 32;        // 1040
-        int32_t* d_dvocab = nullptr;          // [PROXY_ROWS] global Tekken token IDs (-1 = masked)
-        uint4* d_proxy_codes = nullptr;       // [PROXY_TILES * 48 * 32] packed 2-bit codes (12.375 MiB)
-        __half2* d_proxy_scales = nullptr;    // [PROXY_TILES * 48 * 32] unshrunk FP16 scales (3.094 MiB)
+        int proxy_ctx = 512;
+        int proxy_prompt = 384;
+        int proxy_rows = PROXY_BASE + 512;
+        int proxy_tiles = (PROXY_BASE + 512) / 32;
+        int32_t* d_dvocab = nullptr;          // [proxy_rows] global Tekken token IDs (-1 = masked)
+        uint4* d_proxy_codes = nullptr;       // [proxy_tiles * 48 * 32] packed 2-bit codes
+        __half2* d_proxy_scales = nullptr;    // [proxy_tiles * 48 * 32] unshrunk FP16 scales
         float* d_proxy_xrot = nullptr;        // [H] FWHT-rotated float activation for exact S8_K rescore
         ncx::MtpActBlk32* d_proxy_act = nullptr;  // [96] quantized activation blocks
         float *d_proxy_tm = nullptr, *d_proxy_tz = nullptr, *d_proxy_cval = nullptr;
