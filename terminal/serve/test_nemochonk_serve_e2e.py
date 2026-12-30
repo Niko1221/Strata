@@ -183,13 +183,17 @@ class NemochonkServeE2E(unittest.TestCase):
             self.assertEqual(prompt, '<s>[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]Say hi[/INST]')
             self.assertEqual((ids[0], ids[1]), (1, 36))                                   # <s>, [MODEL_SETTINGS]: control ids, not text
             self.assertEqual(head[:1], ["GEN"])
-            self.assertEqual(head[2:], ["temperature=1.0", "min_p=0.005"])                # temperature 1.0, top_p 1.0 (off), min_p 0.005: the card; no penalty key
+            self.assertEqual(head[2:4], ["temperature=1.0", "min_p=0.005"])               # temperature 1.0, top_p 1.0 (off), min_p 0.005: the card; no penalty key
+            self.assertEqual(len(head), 5)
+            self.assertTrue(head[4].startswith("seed="))
+            self.assertTrue(1 <= int(head[4].split("=", 1)[1]) < 0x7fffffff)
             # a request's own sampling replaces the card's
             post_json(f"{h.base}/v1/chat/completions", {"messages": [{"role": "user", "content": "x"}], "temperature": 0.2, "top_p": 0.5, "top_k": 7, "min_p": 0.02, "seed": 9})
             self.assertEqual(h.gens()[1][0][2:], ["temperature=0.2", "top_p=0.5", "top_k=7", "min_p=0.02", "seed=9"])
-            # temperature 0 is greedy: no temperature key
+            # temperature 0 is greedy: no temperature key and no random seed
             post_json(f"{h.base}/v1/chat/completions", {"messages": [{"role": "user", "content": "x"}], "temperature": 0})
             self.assertNotIn("temperature", " ".join(h.gens()[2][0]))
+            self.assertNotIn("seed=", " ".join(h.gens()[2][0]))
 
     def test_reasoning_becomes_reasoning_content_in_every_effort(self):
         script = "[THINK]Plan: no tools.[/THINK]The answer is 4." + EOS

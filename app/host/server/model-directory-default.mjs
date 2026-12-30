@@ -1,18 +1,34 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { homedir, userInfo } from 'node:os';
 import { posix, win32 } from 'node:path';
 import { utf8Script } from './powershell-utf8.mjs';
 
+/**
+ * The registry holds the same answer as PowerShell and gives it in about 50 ms instead of a second or more, while the host's start waits. Anything unusual (a profile
+ * that is not this account's, letters outside ASCII, which reg.exe prints in the console's code page, a folder that is not there) is left to PowerShell.
+ */
+export function documentsFromRegistry({env=process.env,account=()=>userInfo().homedir,exists=existsSync,run=()=>execFileSync('reg.exe',['query','HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders','/v','Personal'],{encoding:'latin1',timeout:3000,windowsHide:true,stdio:['ignore','pipe','ignore']})}={}) {
+ try{
+  if(!env.USERPROFILE||win32.resolve(env.USERPROFILE).toLowerCase()!==win32.resolve(account()).toLowerCase())return null;
+  const value=/^\s*Personal\s+REG_(?:EXPAND_)?SZ\s+(.+?)\s*$/m.exec(run())?.[1];
+  if(!value||/[^\x20-\x7e]/.test(value))return null;
+  const path=value.replace(/%([^%]+)%/g,(all,name)=>env[name]??env[name.toUpperCase()]??all);
+  return !path.includes('%')&&win32.isAbsolute(path)&&exists(path)?path:null;
+ }catch{return null;}
+}
+let answered;   // PowerShell needs 1.5 to 2 s: one question is enough
+const askWindowsDocuments=env=>documentsFromRegistry({env})??(answered??=execFileSync('powershell.exe',['-NoProfile','-NonInteractive','-Command',utf8Script("[Environment]::GetFolderPath('MyDocuments')")],{encoding:'utf8',timeout:5000,windowsHide:true}).trim());
+
 /** Resolve the user's Documents folder without evaluating shell configuration. */
-export function defaultModelDirectory({platform=process.platform,home=homedir(),env=process.env,read=readFileSync,windowsDocuments=()=>execFileSync('powershell.exe',['-NoProfile','-NonInteractive','-Command',utf8Script("[Environment]::GetFolderPath('MyDocuments')")],{encoding:'utf8',timeout:5000,windowsHide:true}).trim()}={}) {
+export function defaultModelDirectory({platform=process.platform,home=homedir(),env=process.env,read=readFileSync,windowsDocuments=()=>askWindowsDocuments(env)}={}) {
  const path=platform==='win32'?win32:posix;
  if(env.STRATA_MODELS_DIR)return path.resolve(env.STRATA_MODELS_DIR);
  return path.join(documentsFolder({platform,home,env,read,windowsDocuments}),'Strata','Models');
 }
 
 /** The user's Documents folder as this system names it (Linux: XDG_DOCUMENTS_DIR, so "Dokumente" on a German desktop), else <home>/Documents. */
-export function documentsFolder({platform=process.platform,home=homedir(),env=process.env,read=readFileSync,windowsDocuments=()=>execFileSync('powershell.exe',['-NoProfile','-NonInteractive','-Command',utf8Script("[Environment]::GetFolderPath('MyDocuments')")],{encoding:'utf8',timeout:5000,windowsHide:true}).trim()}={}) {
+export function documentsFolder({platform=process.platform,home=homedir(),env=process.env,read=readFileSync,windowsDocuments=()=>askWindowsDocuments(env)}={}) {
  const path=platform==='win32'?win32:posix;
  let documents=env.STRATA_DOCUMENTS_DIR;
  if(!documents&&platform==='win32'){try{documents=windowsDocuments();}catch{} }

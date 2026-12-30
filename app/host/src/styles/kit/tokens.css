@@ -12,7 +12,7 @@
 :root{
   /* type */
   --st-font:"GT Walsheim Pro",system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
-  --st-font-mono:ui-monospace,"SF Mono","Cascadia Code",Consolas,"Liberation Mono",monospace; /* (derived) */
+  --st-font-mono:SFMono-Regular, Menlo, "Cascadia Mono", Consolas, ui-monospace, "Liberation Mono", monospace;
   --st-fs-xs:12px;  --st-fs-sm:13px; --st-fs-md:14px; --st-fs-base:16px;
   --st-fs-lg:18px;  --st-fs-xl:24px; --st-fs-stat:32px; --st-fs-display:40px;
   --st-fw-regular:400; --st-fw-medium:500; --st-fw-bold:700; --st-fw-black:900;
@@ -24,6 +24,7 @@
 
   /* radius */
   --st-r-sm:8px; --st-r-md:14px; --st-r-lg:20px; --st-r-xl:24px; --st-r-pill:9999px;
+  --st-r-control:10px; --st-r-item:var(--st-r-sm);
 
   /* motion (derived) */
   --st-ease:cubic-bezier(.2,.7,.2,1); --st-dur:160ms;
@@ -44,7 +45,7 @@
   --st-accent-ink:#ffffff;
   --st-accent-tint:#ecfdf5;
   --st-accent-text:#0c8a60;      /* accent used as text on light */
-  --st-focus:#405de6;
+  --st-focus:#5e626a;
 
   --st-info:#0f97ff;     --st-info-tint:#e8f4ff;    --st-info-text:#0668c2;
   --st-warn:#e39b0b;     --st-warn-tint:#fff6e0;    --st-warn-text:#8a5a00;   /* (derived) */
@@ -75,7 +76,7 @@
   --st-accent-ink:#052e20;
   --st-accent-tint:rgba(52,211,153,.12);
   --st-accent-text:#4ade80;
-  --st-focus:#7b93ff;
+  --st-focus:#9aa0a8;
 
   --st-info:#3aa9ff;     --st-info-tint:rgba(58,169,255,.12);  --st-info-text:#7cc4ff;
   --st-warn:#f5b53d;     --st-warn-tint:rgba(245,181,61,.12);  --st-warn-text:#f8c96a;
@@ -87,4 +88,14 @@
   --st-sh-bar:0 12px 32px rgba(0,0,0,.45),0 2px 6px rgba(0,0,0,.35);
   --st-sh-pop:0 16px 48px rgba(0,0,0,.55),0 1px 3px rgba(0,0,0,.4);
   color-scheme:dark;
+}
+
+/* WebKitGTK without accelerated compositing repaints blurred shadows on the CPU.
+   Keep an unblurred edge on cards, toolbars and popovers on that rendering path. */
+@media (-webkit-transform-3d: 0) {
+  :root, [data-theme="dark"] {
+    --st-sh-card: 0 1px 0 var(--st-line);
+    --st-sh-bar: 0 1px 0 var(--st-line);
+    --st-sh-pop: 0 1px 0 var(--st-line);
+  }
 }

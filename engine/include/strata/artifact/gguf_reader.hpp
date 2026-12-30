@@ -245,6 +245,10 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
         elems = 32;
         bytes = 17;
         return true;
+    case 41:   // Q1_0: 128 1-bit values + fp16 scale = 18 B (Hy4.1 GSQ-RCO experts)
+        elems = 128;
+        bytes = 18;
+        return true;
     case 42:
         elems = 64;
         bytes = 18;
@@ -750,11 +754,12 @@ private:
             const GgufFile& g = *shards_[i];
             const MetaValue* count = g.get("split.count");
             const MetaValue* no = g.get("split.no");
-            const MetaValue* tc = g.get("split.tensors.count");
-            if (!count || !no || count->u != n || no->u != i || (total && (!tc || tc->u != total->u)))
+            // #12271: a replacement shard (e.g. Unsloth's BF16 engram shard updated by set_split.py) may
+            // carry a stale per-shard split.tensors.count while its split.count/split.no and the summed
+            // tensor count across all shards still match shard 0's split.tensors.count.
+            if (!count || !no || count->u != n || no->u != i)
                 throw std::runtime_error("GGUF: " + g.path() + " does not declare itself shard " + std::to_string(i + 1) +
-                                         " of " + std::to_string(n) + " of this model (split.count / split.no / "
-                                         "split.tensors.count)");
+                                         " of " + std::to_string(n) + " of this model (split.count / split.no)");
             tensors += g.listed_tensors();
         }
         if (total && tensors != total->u)
@@ -870,7 +875,7 @@ inline std::string check_architecture_hy4_flash(const GgufFile& g) {
         "hy_v4_flash.leading_dense_block_count", "hy_v4_flash.expert_count", "hy_v4_flash.expert_used_count",
         "hy_v4_flash.expert_latent_length", "hy_v4_flash.expert_feed_forward_length",
         "hy_v4_flash.expert_shared_count", "hy_v4_flash.expert_gating_func",
-        "hy_v4_flash.rope.dimension_count", "hy_v4_flash.nextn_predict_layers",
+        "hy_v4_flash.rope.dimension_count",
         "hy_v4_flash.embedding_length_per_layer_input", "hy_v4_flash.ple.ngram_size",
         "hy_v4_flash.ple.heads_per_ngram",
     };
@@ -896,7 +901,9 @@ inline std::string check_architecture_hy4_flash(const GgufFile& g) {
 
     // One attention head count per layer, including the draft block where present.
     const uint64_t blocks = g.get("hy_v4_flash.block_count")->u;
-    const uint64_t mtp = g.get("hy_v4_flash.nextn_predict_layers")->u;
+    const MetaValue* mtp_v = g.get("hy_v4_flash.nextn_predict_layers");
+    if (mtp_v && !mtp_v->is_num()) return "hy_v4_flash.nextn_predict_layers is not a number";
+    const uint64_t mtp = mtp_v ? mtp_v->u : 0;
     if (mtp >= blocks) return "hy_v4_flash.nextn_predict_layers is not smaller than hy_v4_flash.block_count";
     const uint64_t columns = (g.get("hy_v4_flash.ple.ngram_size")->u - 1) *
                              g.get("hy_v4_flash.ple.heads_per_ngram")->u;
@@ -1136,6 +1143,26 @@ inline std::string geometry_unsupported(const core::ModelGeometry& g) {
     return {};
 }
 
+/// Require the metadata keys Muse Glimmer's geometry is read from (dense 52-layer hybrid sliding/full attention).
+inline std::string check_architecture_muse_glimmer(const GgufFile& g) {
+    static const char* const scalar_keys[] = {
+        "muse-glimmer.block_count", "muse-glimmer.embedding_length", "muse-glimmer.feed_forward_length",
+        "muse-glimmer.attention.head_count", "muse-glimmer.attention.head_count_kv",
+        "muse-glimmer.attention.key_length", "muse-glimmer.attention.value_length",
+        "muse-glimmer.attention.layer_norm_rms_epsilon",
+        "muse-glimmer.attention.sliding_window", "muse-glimmer.logit_scale",
+    };
+    for (const char* k : scalar_keys) {
+        const MetaValue* v = g.get(k);
+        if (!v) return std::string("missing ") + k;
+        if (!v->is_num()) return std::string(k) + " is not a number";
+    }
+    if ((int64_t) g.get("muse-glimmer.block_count")->u <= 0) return "muse-glimmer.block_count must be positive";
+    if ((int64_t) g.get("muse-glimmer.attention.sliding_window")->u <= 0)
+        return "muse-glimmer.attention.sliding_window must be positive";
+    return {};
+}
+
 /// The architecture guard: "" when the engine can read the model whose metadata shard is `f`.  Qwen3.8-Flash-Next
 /// (qwen4exp) is read and checked against the shape the kernels are compiled for; Qwen3.6-35B-A3B (qwen35moe) and
 /// hy4-flash (hy_v4_flash) must carry every key their own geometry is read from.
@@ -1145,6 +1172,7 @@ inline std::string check_architecture(const GgufFile& f) {
     const ModelFamily family = model_family_from_arch(arch->s);
     if (family == ModelFamily::Qwen35Moe) return check_architecture_qwen35moe(f);
     if (family == ModelFamily::Hy4Flash) return check_architecture_hy4_flash(f);
+    if (family == ModelFamily::MuseGlimmer) return check_architecture_muse_glimmer(f);
     core::ModelGeometry g;   // anything else is refused by name by read_geometry
     std::string err = read_geometry(f, g);
     if (err.empty()) err = geometry_unsupported(g);

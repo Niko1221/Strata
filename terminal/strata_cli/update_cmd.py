@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import subprocess
 import sys
 import threading
 from pathlib import Path
@@ -34,8 +35,11 @@ from pathlib import Path
 #: one-line installers use). Only a feed signed with a key in update_keys.json (or STRATA_UPDATE_TRUSTED_KEYS) is accepted.
 DEFAULT_FEED = "https://github.com/Niko1221/Strata/releases/latest/download/strata-feed.json"
 ENV_FEED = "STRATA_UPDATE_FEED"
+ENV_MIRROR = "STRATA_UPDATE_MIRROR"
 
 ENV_APP_VERSION = "STRATA_APP_VERSION"
+ENV_AFTER_CONTROL_UPDATE = "STRATA_AFTER_CONTROL_UPDATE"
+FLAG_AFTER_CONTROL_UPDATE = "--_after-control-update"
 
 
 def default_feed() -> str:
@@ -46,6 +50,7 @@ def default_feed() -> str:
 
 def _common(p: argparse.ArgumentParser) -> None:
     p.add_argument("--feed", default=None, help=f"where the signed update feed is (URL or folder). Default: ${ENV_FEED}, the feed used last, or the project's")
+    p.add_argument("--mirror", default=None, help=f"mirror base URL(s) for the update feed and archives (default: ${ENV_MIRROR} or download-source.json)")
     p.add_argument("--components-dir", default=None, help="the component folder (default: the per-user one, or STRATA_COMPONENTS_DIR)")
     p.add_argument("--backend", default=None, help="choose an engine family instead of detecting this PC's GPU")
     p.add_argument("--wait", type=float, default=None, metavar="SECONDS",
@@ -59,6 +64,9 @@ def _common(p: argparse.ArgumentParser) -> None:
 def add_parsers(sp, components_sp) -> list:
     update = sp.add_parser("update", help="download and install the engine for this PC (and Control) from the signed feed; switches only after a test start")
     _common(update)
+    reviewed = update.add_mutually_exclusive_group()
+    reviewed.add_argument("--stage-control", metavar="SHA256", help="download and verify this Control package without installing it (with --no-engine)")
+    reviewed.add_argument("--expected-control", metavar="SHA256", help="install exactly this Control package, staged before (with --no-engine)")
     update.add_argument("--check", action="store_true", help="only read the feed and say what would change")
     update.add_argument("--app", action="store_true", help="also download and verify the desktop app's installer")
     update.add_argument("--app-version", default=None, help=f"the installed app's version (default: ${ENV_APP_VERSION})")
@@ -68,6 +76,7 @@ def add_parsers(sp, components_sp) -> list:
     update.add_argument("--yes", action="store_true", help="ask nothing (a script); a loaded model is not stopped by this alone, see --stop-model")
     update.add_argument("--stop-model", action="store_true", help="let the update stop a loaded model first (the script's yes to the question a terminal asks)")
     update.add_argument("--start-again", action="store_true", help="after the update, start the model(s) that were stopped for it again with the same settings")
+    update.add_argument(FLAG_AFTER_CONTROL_UPDATE, dest="_after_control_update", action="store_true", help=argparse.SUPPRESS)
     comp_update = components_sp.add_parser("update", help="the same as `strata update` (engine and Control)")
     _common(comp_update)
     comp_update.add_argument("--check", action="store_true")
@@ -79,6 +88,7 @@ def add_parsers(sp, components_sp) -> list:
     comp_update.add_argument("--yes", action="store_true", help="ask nothing (a script); a loaded model is not stopped by this alone, see --stop-model")
     comp_update.add_argument("--stop-model", action="store_true", help="let the update stop a loaded model first (the script's yes to the question a terminal asks)")
     comp_update.add_argument("--start-again", action="store_true", help="after the update, start the model(s) that were stopped for it again with the same settings")
+    comp_update.add_argument(FLAG_AFTER_CONTROL_UPDATE, dest="_after_control_update", action="store_true", help=argparse.SUPPRESS)
     rollback = components_sp.add_parser("rollback", help="return to the previous engine version the last update kept")
     _common(rollback)
     engines = components_sp.add_parser("engines", help="list the engines installed on this computer and which one is in use")
@@ -141,16 +151,30 @@ def _emit_factory(a, lines: list):
     return emit
 
 
-def _feed_source(a, root: Path) -> str:
+def feed_plan(a, root: Path, *, home=None, env=None) -> tuple[str, tuple[str, ...]]:
+    """Resolve `(primary_feed, mirror_feeds)` honoring `--feed`, `--mirror`, `STRATA_UPDATE_FEED`,
+    `STRATA_UPDATE_MIRROR`, `download-source.json` (`update_source` / `update_feed_url` / `update_mirror_base`),
+    and the remembered https feed in `state.json`."""
     from strata_control import updater
-    if a.feed:
-        return a.feed
-    if os.environ.get(ENV_FEED):
-        return os.environ[ENV_FEED]
+    from tools import download_source as ds
+    e = os.environ if env is None else env
     remembered = (updater.State(root).data.get("feed") or {}).get("source")
     if remembered == DEFAULT_FEED:                    # the common feed remembered from before: a Linux ARM64 machine reads its own file
-        return default_feed()
-    return remembered if _may_be_remembered(remembered) else default_feed()
+        remembered = default_feed()
+    elif not _may_be_remembered(remembered):
+        remembered = None
+    return ds.update_feed_plan(
+        default_feed(),
+        home=home,
+        feed_override=getattr(a, "feed", None),
+        mirror_override=getattr(a, "mirror", None),
+        remembered=remembered,
+        env=e,
+    )
+
+
+def _feed_source(a, root: Path) -> str:
+    return feed_plan(a, root)[0]
 
 
 def _may_be_remembered(source) -> bool:
@@ -192,6 +216,8 @@ def _line(name: str, result: dict) -> str:
         return f"{name:<8}{before or 'none installed (the Strata engine, which runs the Qwen models)'}   {result.get('note') or status}"
     if result.get("component") == "model-move":          # the one-time move of an installed Qwen4 model to the main engine (updater._move_steps)
         return f"{'Models':<8}{result.get('note') or status}"
+    if result.get("component") == "config-refresh":      # untouched stale state_epoch run config auto-refresh (updater._epoch_refresh_steps)
+        return f"{'Models':<8}{result.get('note') or status}"
     if result.get("shape"):                              # the engine of a model shape (strata_control/shape_engine.py)
         from strata_control import shape_engine
         if status == "failed":
@@ -199,11 +225,18 @@ def _line(name: str, result: dict) -> str:
         return f"{shape_engine.WORDS['update_label']}  {result.get('note') or status}"
     if result.get("component") == "control":
         if status == "updated":
+            after_ver = result.get("installed_after")
+            if result.get("_handoff"):
+                if not result.get("installed_before"):
+                    src = _source_version()
+                    return (f"{name:<8}{after_ver} installed" + (f" (was source {src})" if src else "") +
+                            f"; continuing update with Control {after_ver}...")
+                return f"{name:<8}{result.get('installed_before')} -> {after_ver}   updated; continuing update with Control {after_ver}..."
             if not result.get('installed_before'):          # run from a source folder: no Control component was installed before (it used to print '?')
                 src = _source_version()
-                return (f"{name:<8}{result.get('installed_after')} installed as a component (until now this terminal ran from a source folder" + (f", version {src}" if src else "") +
+                return (f"{name:<8}{after_ver} installed as a component (until now this terminal ran from a source folder" + (f", version {src}" if src else "") +
                         "). The next `strata` command already runs it; the app switches on its next start")
-            return f"{name:<8}{result.get('installed_before')} -> {result.get('installed_after')}   updated. The next `strata` command already runs it; the app switches on its next start"
+            return f"{name:<8}{result.get('installed_before')} -> {after_ver}   updated. The next `strata` command already runs it; the app switches on its next start"
         if status == "current":
             return f"{name:<8}{result.get('installed_before')}   up to date"
         if status == "not-in-feed":
@@ -319,7 +352,100 @@ def requested_hardware(backend: str, environ=None) -> dict:
     return hardware
 
 
+def is_after_control_update(a=None, environ=None) -> bool:
+    """True when this process is already the post-Control-update pass (anti-loop guard)."""
+    env = os.environ if environ is None else environ
+    return bool(getattr(a, "_after_control_update", False)) or env.get(ENV_AFTER_CONTROL_UPDATE) == "1"
+
+
+def _handoff_argv(a, raw_argv: list[str] | None = None) -> list[str]:
+    """Build the exact update argv to forward to the newly installed Control, plus `--_after-control-update`."""
+    if raw_argv is not None:
+        args = [str(x) for x in raw_argv]
+        if args and (args[0] == "update" or (len(args) >= 2 and args[0] == "components" and args[1] == "update")):
+            if FLAG_AFTER_CONTROL_UPDATE not in args:
+                args.append(FLAG_AFTER_CONTROL_UPDATE)
+            return args
+    args = ["components", "update"] if getattr(a, "components_command", None) == "update" else ["update"]
+    for flag, attr in (("--feed", "feed"), ("--components-dir", "components_dir"), ("--backend", "backend"),
+                       ("--model-config", "model_config"), ("--app-version", "app_version"), ("--channel", "channel")):
+        val = getattr(a, attr, None)
+        if val:
+            args += [flag, str(val)]
+    if getattr(a, "wait", None) is not None:
+        args += ["--wait", str(a.wait)]
+    output = getattr(a, "output", "human")
+    if output and output != "human":
+        args += ["--output", str(output)]
+    for flag, attr in (("--force", "force"), ("--app", "app"), ("--no-engine", "no_engine"),
+                       ("--want-engine", "want_engine"), ("--no-control", "no_control"),
+                       ("--yes", "yes"), ("--stop-model", "stop_model"), ("--start-again", "start_again")):
+        if getattr(a, attr, False):
+            args.append(flag)
+    args.append(FLAG_AFTER_CONTROL_UPDATE)
+    return args
+
+
+def handoff_command(root: Path, a, *, raw_argv: list[str] | None = None, environ=None) -> tuple[list[str] | None, dict | None, str | None]:
+    """Return `(command, env, error)` to run the newly installed active Control under `root`."""
+    from strata_cli import handover
+    from strata_control import updater
+    base = updater.control_dir(root)
+    active = updater.active_control(root)
+    if not active or not isinstance(active.get("folder"), str):
+        return None, None, "active Control pointer is missing or invalid"
+    name = active["folder"]
+    if not handover._FOLDER.fullmatch(name) or name in (".", ".."):
+        return None, None, "active Control pointer leaves the control folder"
+    folder = base / name
+    try:
+        if folder.resolve().parent != base.resolve():
+            return None, None, "active Control pointer leaves the control folder"
+    except OSError as exc:
+        return None, None, str(exc)
+    entry = folder / "strata.py"
+    if not entry.is_file():
+        return None, None, f"{entry} is missing"
+    py = handover.bundled_python(folder)
+    interpreter = str(py) if py.is_file() else sys.executable
+    env = handover._child_env(os.environ if environ is None else environ)
+    env[ENV_AFTER_CONTROL_UPDATE] = "1"
+    argv = _handoff_argv(a, raw_argv=raw_argv)
+    if "--components-dir" not in argv and not env.get("STRATA_COMPONENTS_DIR"):
+        env["STRATA_COMPONENTS_DIR"] = str(root)
+    return [interpreter, str(entry), *argv], env, None
+
+
+def run_control_handoff(root: Path, a, out: dict, *, machine: bool, raw_argv: list[str] | None = None,
+                        environ=None, runner=None) -> int:
+    """Invoke the newly installed Control via `subprocess.run` (safe on Windows, Linux, and macOS) to finish engine updates in one pass."""
+    ver = ((out.get("control_handoff") or {}).get("version")) or "new"
+    cmd, env, problem = handoff_command(root, a, raw_argv=raw_argv, environ=environ)
+    if problem or cmd is None or env is None:
+        msg = (f"Control {ver} was installed, but could not start automatically ({problem}). "
+               "Run `strata update` once more to finish updating engines.")
+        if machine:
+            print(json.dumps({"schema_version": 1, "ok": False, "error": {"code": 6, "message": msg}}))
+        else:
+            print(f"strata: {msg}", file=sys.stderr)
+        return 6
+    try:
+        done = (runner or subprocess.run)(cmd, env=env, cwd=os.getcwd())
+        return int(done.returncode)
+    except KeyboardInterrupt:
+        return 130
+    except OSError as exc:
+        msg = (f"Control {ver} was installed, but could not start automatically ({exc.strerror or exc}). "
+               "Run `strata update` once more to finish updating engines.")
+        if machine:
+            print(json.dumps({"schema_version": 1, "ok": False, "error": {"code": 6, "message": msg}}))
+        else:
+            print(f"strata: {msg}", file=sys.stderr)
+        return 6
+
+
 def run(a) -> int:
+    from strata_cli import handover
     from strata_control import acquisition, engine_component as ec, feed as feedmod, signing, updater
     machine = a.output in ("json", "jsonl")
 
@@ -335,9 +461,14 @@ def run(a) -> int:
         hardware = requested_hardware(a.backend) if a.backend else updater.detect_hardware()
         lines: list = []
         cancel = threading.Event()
+        ctx_env = dict(os.environ)
+        if getattr(a, "mirror", None):
+            prev = ctx_env.get(ENV_MIRROR, "").strip()
+            ctx_env[ENV_MIRROR] = f"{a.mirror},{prev}" if prev else str(a.mirror)
         ctx = updater.Context(components=root, source="", trusted={}, hardware=hardware, emit=_emit_factory(a, lines), cancel=cancel,
                               force=getattr(a, "force", False), run_config=a.model_config, wait=a.wait or 0.0,
-                              app_version=getattr(a, "app_version", None) or os.environ.get(ENV_APP_VERSION))
+                              app_version=getattr(a, "app_version", None) or os.environ.get(ENV_APP_VERSION),
+                              environ=ctx_env)
         if getattr(a, "components_command", None) == "rollback":
             ctx.serving = updater.serving_now
             _maybe_wait(a, ctx, machine)
@@ -371,6 +502,10 @@ def run(a) -> int:
         trusted = signing.load_trusted_keys()
         ctx.trusted = trusted
         ctx.source = _feed_source(a, root)
+        ctx.stage_control, ctx.expected_control = getattr(a, "stage_control", None), getattr(a, "expected_control", None)
+        if (ctx.stage_control is not None or ctx.expected_control is not None) and (
+                not (ctx.stage_control or ctx.expected_control) or a.check or getattr(a, "stop_model", False)):
+            raise updater.UpdateError("A reviewed Control update needs the package's SHA-256 and cannot stop a model.", 2)
         if signing.extra_keys_in_effect() and not machine:
             print(f"note: trusting the extra keys in {os.environ.get(signing.ENV_EXTRA_KEYS)} (a test setup)", file=sys.stderr)
         if a.check:
@@ -380,12 +515,21 @@ def run(a) -> int:
             else:
                 _print_check(report)
             return 0
-        if not machine:
+        if not machine and not is_after_control_update(a):
             print(f"Strata update ({ctx.source})")
         from strata_control import engine_update
+        want_handoff = (not a.no_control and not is_after_control_update(a)
+                        and not os.environ.get(handover.ENV_OFF) and (not a.no_engine or a.app))
+        raw_argv = sys.argv[1:] if len(sys.argv) > 1 and (sys.argv[1] == "update" or sys.argv[1:3] == ["components", "update"]) else None
+        handoff_cb = (lambda res: run_control_handoff(root, a, res, machine=machine, raw_argv=raw_argv)) if want_handoff else None
         out = engine_update.update_with_models(ctx, _gate_for(a, ctx, machine), show=None if machine else _show_results,
+                                               on_control_handoff=handoff_cb,
                                                engine=not a.no_engine, control=not a.no_control, app=a.app,
                                                want_engine=bool(getattr(a, "want_engine", False)))
+        if out.get("handed_off"):
+            if not machine and out["exit_code"] == engine_update.EXIT_NOT_RESTARTED:
+                print("The update is done. A model that was stopped for it did not start again (see above); the new engine is in use.")
+            return out["exit_code"]
         if machine:
             print(json.dumps({"schema_version": 1, "ok": out["exit_code"] == 0, **out}, ensure_ascii=False))
         elif out["exit_code"] == engine_update.EXIT_NOT_RESTARTED:
@@ -407,14 +551,14 @@ def run(a) -> int:
 
 
 def _show_results(out: dict) -> None:
-    print(f"Feed sequence {out['feed']['sequence']}, signed by {out['feed']['key_id']}")
+    print(f"Feed sequence {out['feed']['sequence']}, signed by {out['feed']['key_id']}", flush=True)
     for result in out["results"]:
-        print(_line(result["component"].capitalize(), result))
+        print(_line(result["component"].capitalize(), result), flush=True)
     if any(r.get("presets_marked") for r in out["results"]):
-        print("Saved tuning presets: marked for the short re-check (nothing was deleted).")
+        print("Saved tuning presets: marked for the short re-check (nothing was deleted).", flush=True)
     kept = next((r.get("previous") for r in out["results"] if r.get("status") == "updated" and r["component"] == "engine"), None)
     if kept:                                             # a first install has no earlier engine to keep
-        print("The previous engine version is kept; `strata components rollback` returns to it.")
+        print("The previous engine version is kept; `strata components rollback` returns to it.", flush=True)
 
 
 def _ask_factory(a, machine: bool):
@@ -451,11 +595,17 @@ def _add_build_command(a, ctx, machine: bool, root: Path) -> int:
         added = local_engine.add_build(root, Path(a.folder), backend=a.backend, detected=None if a.backend else ctx.hardware.get("backend"))
     except local_engine.AddBuildError as exc:
         raise updater.UpdateError(str(exc), exc.exit_code) from None
-    out = lib.use_engine(ctx, lib.QWEN, added["folder"])
+    shape = added.get("shape")                           # a build of another model shape (`strata --geometry`): that shape's engine, switched in its own folder
+    out = lib.use_engine(ctx, lib.SHAPE_PREFIX + shape if shape else lib.QWEN, added["folder"])
     if machine:
         print(json.dumps({"schema_version": 1, "ok": True, "added": added, **out}, ensure_ascii=False))
         return 0
-    print(f"Engine {added['version']} from {Path(a.folder).expanduser()} is added as a local build ({added['folder']}) and is now in use.")
+    if shape:
+        from strata_control import shape_engine
+        print(f"Engine {added['version']} from {Path(a.folder).expanduser()} is added as a local build of the engine for {shape_engine.label(shape, backend=added['backend'])} ({added['folder']}) "
+              "and is now in use for that model. The Strata engine is unchanged.")
+    else:
+        print(f"Engine {added['version']} from {Path(a.folder).expanduser()} is added as a local build ({added['folder']}) and is now in use.")
     print("It is not signed by Strata: it runs because you chose it, and Strata never picks it by itself.")
     print("`strata components use newest` goes back to the released engines; `strata components remove "
           f"{added['folder']}` deletes it (after switching away from it).")

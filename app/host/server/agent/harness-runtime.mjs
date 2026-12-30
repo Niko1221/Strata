@@ -11,7 +11,9 @@
  */
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
+import { identifyHarness, verifyComponent } from './strata-runtime.mjs';
+import { sameLine } from './plugins/strata-log.mjs';
 import { externalEnvironment } from '../external-env.mjs';
 import { utf8Script } from '../powershell-utf8.mjs';
 
@@ -23,14 +25,17 @@ const SECRET_NAME = /(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH)/i;
  * Names the agent and its shell tools need to behave like a normal user process. The proxy names are the person's own door to the
  * internet: without them the agent's web fetch goes direct and fails where direct access is blocked (issue #6358).
  */
-const KEEP = /^(PATH|PATHEXT|SYSTEMROOT|WINDIR|COMSPEC|TEMP|TMP|TMPDIR|HOME|USERPROFILE|HOMEDRIVE|HOMEPATH|APPDATA|LOCALAPPDATA|PROGRAMDATA|PROGRAMFILES(\(X86\))?|PROGRAMW6432|COMMONPROGRAMFILES(\(X86\))?|USERNAME|USERDOMAIN|COMPUTERNAME|OS|PROCESSOR_ARCHITECTURE|NUMBER_OF_PROCESSORS|LANG|LC_ALL|TERM|SHELL|USER|LOGNAME|XDG_.*|SYSTEMDRIVE|PSMODULEPATH|HTTP_PROXY|HTTPS_PROXY|NO_PROXY|NODE_USE_ENV_PROXY)$/i;
+const KEEP = /^(PATH|PATHEXT|SYSTEMROOT|WINDIR|COMSPEC|TEMP|TMP|TMPDIR|HOME|USERPROFILE|HOMEDRIVE|HOMEPATH|APPDATA|LOCALAPPDATA|PROGRAMDATA|PROGRAMFILES(\(X86\))?|PROGRAMW6432|COMMONPROGRAMFILES(\(X86\))?|USERNAME|USERDOMAIN|COMPUTERNAME|OS|PROCESSOR_ARCHITECTURE|NUMBER_OF_PROCESSORS|LANG|LC_ALL|TERM|SHELL|USER|LOGNAME|XDG_.*|SYSTEMDRIVE|PSMODULEPATH|HTTP_PROXY|HTTPS_PROXY|NO_PROXY|NODE_USE_ENV_PROXY|PYTHONUTF8|PYTHONIOENCODING)$/i;
 
 /**
  * A proxy address with a user name or password in it (http://user:pass@host:port) is a credential. The agent's shell tools and the model it talks to
  * can read the environment, so such an address stays out of it (the person's proxy without credentials is passed on, see KEEP).
  */
-const PROXY_NAME = /^(HTTP_PROXY|HTTPS_PROXY|NODE_USE_ENV_PROXY)$/i;
+const PROXY_NAME = /^(HTTP_PROXY|HTTPS_PROXY)$/i;
 export const proxyHasCredentials = (value) => /^[a-z][a-z0-9+.-]*:\/\/[^/?#]*@/i.test(String(value ?? ''));
+
+/** Folders of the person's own tools: Gradle, cargo, go and others find their parts only by these names. Written in capitals (npm's own settings are not) and holding a path. */
+const TOOL_FOLDER = /^(?!DSH_|STRATA_)([A-Z][A-Z0-9_]*_(HOME|ROOT|PREFIX)|GOPATH|GOROOT|GOBIN|VIRTUAL_ENV|NVM_DIR|NVM_SYMLINK|CUDA_PATH\w*|QTDIR|PKG_CONFIG_PATH|CMAKE_PREFIX_PATH)$/;
 
 /** The environment the agent gets: a filtered copy of the host's, plus exactly the names passed in `extra`. */
 export function agentEnvironment(base = process.env, extra = {}) {
@@ -38,13 +43,18 @@ export function agentEnvironment(base = process.env, extra = {}) {
   // The shell and tools the assistant runs for the person are the person's own programs: they get the environment the AppImage was
   // started from, never Strata's bundled libraries and GTK/GIO settings (external-env.mjs). Outside an AppImage this is `base`.
   for (const [k, v] of Object.entries(externalEnvironment(base))) {
-    if (v === undefined || !KEEP.test(k) || SECRET_NAME.test(k)) continue;
+    if (v === undefined || !(KEEP.test(k) || (TOOL_FOLDER.test(k) && isAbsolute(v))) || SECRET_NAME.test(k)) continue;
     if (PROXY_NAME.test(k) && proxyHasCredentials(v)) continue;
     out[k] = v;
   }
+  const keys = Object.keys(out);
+  const hasProxy = keys.some(k => PROXY_NAME.test(k) && String(out[k] ?? '').trim() !== '');
+  const hasNodeUseEnvProxy = keys.some(k => /^NODE_USE_ENV_PROXY$/i.test(k));
+  if (hasProxy && !hasNodeUseEnvProxy) out.NODE_USE_ENV_PROXY = '1';
   // DSH_PERMISSION_MODE is the composition default for a session no chat mode has touched (a child agent, a
   // seeded session): the strictest sandbox, which matches the Manual preset, never the Harness's wider default.
-  return { ...out, DSH_TELEMETRY_DISABLED: '1', DSH_PERMISSION_MODE: 'read-only', NODE_USE_SYSTEM_CA: '1', ...extra };
+  const windows = process.platform === 'win32' ? { PSExecutionPolicyPreference: 'Bypass', PYTHONUTF8: '1' } : {};
+  return { ...windows, ...out, DSH_TELEMETRY_DISABLED: '1', DSH_PERMISSION_MODE: 'read-only', NODE_USE_SYSTEM_CA: '1', ...extra };
 }
 
 /**
@@ -71,7 +81,10 @@ export function resolveHarness({ env = process.env, componentsDir = null, bundle
     if (!existsSync(join(dir, 'node_modules'))) return { ok: false, reason: `The agent component at ${dir} has no installed dependencies.` };
     let version = null;
     try { version = JSON.parse(readFileSync(existsSync(nested) ? join(dir, 'apps', 'cli', 'package.json') : join(dir, 'package.json'), 'utf8')).version ?? null; } catch { /* version is informational */ }
-    return { ok: true, dir, bin, version };
+    try {
+      const strata = identifyHarness(dir);
+      return { ok: true, dir, bin, version, ...(strata && { strata }) };
+    } catch { return { ok: false, reason: 'The agent component is damaged or incompatible. Install the matching Strata Harness.' }; }
   }
   return { ok: false, reason: `The agent component was not found at ${candidates.join(' or ')}. Install or repair it.` };
 }
@@ -82,38 +95,81 @@ export class HarnessProcess {
   info = null;
   exited = null;
   #onExit;
+  #faults = new Map();   // tool server -> why it cannot be reached now
 
-  constructor({ harness, home, patchFile, cwd, env = {}, nodePath = process.execPath, logFile = null, pidFile = null, onExit = () => {} }) {
-    Object.assign(this, { harness, home, patchFile, cwd, extraEnv: env, nodePath, logFile, pidFile });
+  constructor({ harness, home, patchFile, cwd, beforeTool = null, goalLink = null, env = {}, nodePath = process.execPath, logFile = null, pidFile = null, onExit = () => {} }) {
+    Object.assign(this, { harness, home, patchFile, cwd, beforeTool, goalLink, extraEnv: env, nodePath, logFile, pidFile });
     this.#onExit = onExit;
   }
 
   get pid() { return this.#child?.pid ?? null; }
   get running() { return this.#child !== null && this.exited === null; }
+  toolServerFaults() { return new Map([...this.#faults].map(([name, why]) => [name, redact(why, Object.values(this.extraEnv))])); }
 
   /** Start the agent and resolve with its loopback URL and launch token. */
   async start({ timeoutMs = 120_000 } = {}) {
+    if (this.harness.strata) verifyComponent(this.harness.dir);
     mkdirSync(this.home, { recursive: true });
     mkdirSync(this.cwd, { recursive: true });
-    const args = [this.harness.bin, '--profile', 'web', '--patch', this.patchFile, '--port', '0', '--no-open'];
+    const args = ['--import', new URL('../safe-rm.mjs', import.meta.url).href, this.harness.bin, '--profile', 'web', '--patch', this.patchFile, '--port', '0', '--no-open'];
     const child = spawn(this.nodePath, args, {
-      cwd: this.cwd, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
+      cwd: this.cwd, windowsHide: true, stdio: this.beforeTool || this.goalLink ? ['ignore', 'pipe', 'pipe', 'ipc'] : ['ignore', 'pipe', 'pipe'],
       env: agentEnvironment(process.env, { ...this.extraEnv, DSH_HOME: this.home }),
     });
     this.#child = child;
+    if (this.beforeTool) child.on('message', message => {
+      if (message?.type !== 'strata/before-tool' || typeof message.sessionId !== 'string' || typeof message.id !== 'string') return;
+      try { this.beforeTool(message.sessionId); }
+      finally { if (child.connected) child.send({ type: 'strata/tracking-ready', id: message.id }, () => {}); }
+    });
+    child.on('message', m => { if (m?.type === 'strata/programs') this.programs = m.count; });   // commands and what they left running (plugins/strata-hold.mjs)
+    if (this.goalLink) child.on('message', m => this.goalLink.onMessage(m, a => { if (child.connected) child.send(a, () => {}); }));
     let text = '';
-    const log = [];
-    const keep = chunk => { log.push(chunk.toString()); if (log.length > 200) log.shift(); };
+    const log = new Map();   // the key of an entry -> its text, the oldest first
+    let rest = '', outages = 0;   // a line whose end has not come yet; how often a tool server was lost
+    const logText = () => redact([...log.values()].join('') + rest, Object.values(this.extraEnv));
+    // Written while the gateway runs, at most once a second: a person asks for the log when something hangs, not after the end.
+    let logTimer = null;
+    const writeLog = () => {
+      clearTimeout(logTimer); logTimer = null;
+      if (this.logFile) { try { writeFileSync(this.logFile, logText()); } catch { /* best effort */ } }
+    };
+    // The log holds 200 entries. A program that cannot start prints the same lines at every try, often with a new time or process number: each stands here
+    // once, at its last place, and all programs together have 100 places. A reason why a tool server cannot be reached stands here once for each outage, and
+    // one server has 5 places for them, whatever its answers hold. Every other message of the Harness (strata-log.mjs) stays.
+    const keep = (text, own = /^\d{4}-\d\d-\d\dT[\d:.]+Z (?:warn|error|info) /.test(text)) => {
+      if (!text.trim()) return;
+      const [, server, name, what, why] = own && /^\S+ \S+ mcp-client: (mcp-client\((.*?)\)): (connection attempt failed|connection lost|reconnected)(?:: ([^\v\n]*?)(?: \(tried again until|[\v\n]|$))?/.exec(text) || [];
+      if (what === 'connection lost') outages++;
+      if (what === 'reconnected') this.#faults.delete(name); else if (why) this.#faults.set(name, why);
+      const group = !own ? 'program' : what === 'connection attempt failed' ? server : null, key = group ? [group, own && outages, sameLine(text)].join(' ') : Symbol();
+      log.delete(key); log.set(key, text.trimEnd().replaceAll('\v', '\n') + '\n');
+      const same = group ? [...log.keys()].filter(k => typeof k === 'string' && k.startsWith(group + ' ')) : [];
+      if (same.length > (own ? 5 : 100)) log.delete(same[0]);
+      if (log.size > 200) log.delete(log.keys().next().value);
+      logTimer ??= setTimeout(writeLog, 1000).unref();
+    };
     child.on('exit', (code, signal) => {
+      this.closed = this.goalLink?.onExit() ?? Promise.resolve();      // no "after" of a command will come any more
       this.exited = { code, signal };
-      if (this.logFile) { try { writeFileSync(this.logFile, redact(log.join(''), Object.values(this.extraEnv))); } catch { /* best effort */ } }
+      if (this.pidFile) {
+        try {
+          if (JSON.parse(readFileSync(this.pidFile, 'utf8')).pid === child.pid) rmSync(this.pidFile, { force: true });
+        } catch { /* No record, or replaced by another process. */ }
+      }
+      writeLog();
       this.#onExit(this.exited);
     });
-    child.stderr.on('data', keep);
+    child.stderr.setEncoding('utf8').on('data', chunk => {
+      const lines = (rest + chunk).split(/(?<=\n)/), last = lines.at(-1);
+      rest = last.endsWith('\n') || last.length > 10_000 ? '' : lines.pop();
+      for (const line of lines) keep(line);
+      logTimer ??= setTimeout(writeLog, 1000).unref();
+    });
     const info = await new Promise((resolveInfo, reject) => {
       const timer = setTimeout(() => reject(new Error(`the agent did not print its address within ${Math.round(timeoutMs / 1000)}s`)), timeoutMs);
       const onData = chunk => {
-        keep(chunk);
+        keep(chunk.toString(), true);
         text += chunk.toString();
         const m = URL_PATTERN.exec(text);
         if (m) {
@@ -129,7 +185,7 @@ export class HarnessProcess {
         }
       };
       child.stdout.on('data', onData);
-      child.on('exit', code => { clearTimeout(timer); reject(new Error(`the agent exited during start (code ${code}): ${redact(log.join('').slice(-600), Object.values(this.extraEnv))}`)); });
+      child.on('exit', code => { clearTimeout(timer); reject(new Error(`the agent exited during start (code ${code}): ${logText().slice(-600)}`)); });
       child.on('error', e => { clearTimeout(timer); reject(e); });
     }).catch(async error => { await this.stop(); throw error; });
     this.info = info;
@@ -141,24 +197,42 @@ export class HarnessProcess {
   async stop({ graceMs = 3000 } = {}) {
     const child = this.#child;
     if (!child || this.exited) return;
+    let killTimer, deadline;
     const done = new Promise(r => child.once('exit', r));
     if (process.platform === 'win32') {
-      // /T takes the shells and PTYs the agent started; /PID is this child only.
-      taskkillTree(child.pid);
+      // /T takes the shells and PTYs the agent started; /PID is this child only. Without a working taskkill at least the agent itself ends.
+      if (taskkillTree(child.pid).status !== 0) child.kill();
     } else {
       child.kill('SIGTERM');
-      setTimeout(() => { if (!this.exited) child.kill('SIGKILL'); }, graceMs).unref();
+      killTimer = setTimeout(() => { if (!this.exited) child.kill('SIGKILL'); }, graceMs).unref();
     }
-    await Promise.race([done, new Promise(r => setTimeout(r, graceMs + 2000))]);
-    if (this.pidFile) rmSync(this.pidFile, { force: true });
+    try { await Promise.race([done, new Promise(r => { deadline = setTimeout(r, graceMs + 2000); })]); }
+    finally { clearTimeout(killTimer); clearTimeout(deadline); }
   }
+}
+
+/** Offline cleanup can run before the first launch after a crash. Never signal
+ * a process or clear a record on a permission error or an ambiguous probe. */
+export function confirmedOffline(pidFile) {
+  if (!existsSync(pidFile)) return true;
+  try {
+    const record = readFileSync(pidFile, 'utf8');
+    const pid = JSON.parse(record).pid;
+    if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+    try { process.kill(pid, 0); return false; }
+    catch (e) { if (e.code !== 'ESRCH') return false; }
+    if (readFileSync(pidFile, 'utf8') !== record) return false;
+    rmSync(pidFile);
+    return true;
+  } catch { return false; }
 }
 
 /** The command line of a running process, or null. Used only to confirm a recorded PID is still our agent. */
 function commandLineOf(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return null;
   if (process.platform === 'win32') {
-    const r = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', utf8Script(`(Get-CimInstance Win32_Process -Filter "ProcessId=${pid}").CommandLine`)], { encoding: 'utf8', windowsHide: true, timeout: 15000 });
+    // by its place: without System32 on PATH the leftover Harness would stay, and its record would be gone
+    const r = spawnSync(join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'), ['-NoProfile', '-NonInteractive', '-Command', utf8Script(`(Get-CimInstance Win32_Process -Filter "ProcessId=${pid}").CommandLine`)], { encoding: 'utf8', windowsHide: true, timeout: 15000 });
     return r.status === 0 && r.stdout.trim() ? r.stdout.trim() : null;
   }
   const r = spawnSync('ps', ['-p', String(pid), '-o', 'args='], { encoding: 'utf8' });
@@ -177,8 +251,8 @@ export function stopStaleAgent(pidFile) {
   rmSync(pidFile, { force: true });
   const cmd = commandLineOf(pid);
   if (!cmd || !/lib[\\/]bin\.js/.test(cmd) || !/--profile web/.test(cmd)) return null;
-  if (process.platform === 'win32') taskkillTree(pid);
-  else { try { process.kill(pid, 'SIGTERM'); } catch { /* already gone */ } }
+  // Without a working taskkill at least the agent itself ends, as in stop().
+  try { if (process.platform !== 'win32' || taskkillTree(pid).status !== 0) process.kill(pid, 'SIGTERM'); } catch { /* already gone */ }
   return pid;
 }
 

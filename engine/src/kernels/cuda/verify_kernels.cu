@@ -5683,6 +5683,7 @@ void gdn_coop_ensure_scratch(int dev) {
     if (cudaMalloc(&s.sq_half, (size_t) 32 * 32 * 4  * sizeof(float)) != cudaSuccess) { s.sq_half = nullptr; return; }
     if (cudaMalloc(&s.bar, (size_t) 64 * sizeof(uint32_t)) != cudaSuccess) { s.bar = nullptr; return; }
     (void) cudaMemset(s.bar, 0, (size_t) 64 * sizeof(uint32_t));
+    (void) cudaStreamSynchronize(nullptr);
 }
 
 // 64-CTA (1 CTA/CU, 256 threads = 8 waves/CTA) Persistent Cooperative GDN Mixer Mega-Kernel!

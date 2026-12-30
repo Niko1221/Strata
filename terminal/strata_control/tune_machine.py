@@ -74,46 +74,193 @@ def _run(argv: list[str], timeout: float = 10.0) -> str | None:
         return None
 
 
+def _amdgpu_ids_name(device_hex: str, rev_hex: str | None = None, ids_paths: tuple[str, ...] = ("/usr/share/libdrm/amdgpu.ids", "/usr/share/amdgpu.ids")) -> str | None:
+    """Resolve an AMD PCI device id (e.g. '744c') from libdrm's amdgpu.ids when sysfs lacks product_name."""
+    want_dev = device_hex.lower().removeprefix("0x").strip()
+    want_rev = rev_hex.lower().removeprefix("0x").strip() if rev_hex else None
+    if not want_dev:
+        return None
+    fallback: str | None = None
+    for p in ids_paths:
+        try:
+            text = Path(p).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for raw in text.splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = [c.strip() for c in line.split(",", 2)]
+            if len(parts) < 3:
+                continue
+            dev_id, rev_id, name = parts[0].lower(), parts[1].lower(), parts[2]
+            if dev_id == want_dev and name:
+                if want_rev and rev_id == want_rev:
+                    return name
+                if fallback is None:
+                    fallback = name
+        if fallback:
+            return fallback
+    return None
+
+
+def _amd_device_name(dev: Path, fallback_name: str | None = None, ids_paths: tuple[str, ...] = ("/usr/share/libdrm/amdgpu.ids", "/usr/share/amdgpu.ids")) -> str | None:
+    """Read an AMD DRM device's human name from sysfs product_name, falling back to amdgpu.ids PCI lookup."""
+    try:
+        name = (dev / "product_name").read_text(encoding="utf-8", errors="replace").strip()
+        if name:
+            return name
+    except OSError:
+        pass
+    dev_id: str | None = None
+    rev_id: str | None = None
+    try:
+        dev_id = (dev / "device").read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        pass
+    try:
+        rev_id = (dev / "revision").read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        pass
+    if not dev_id:
+        try:
+            for line in (dev / "uevent").read_text(encoding="utf-8", errors="replace").splitlines():
+                if line.startswith("PCI_ID="):
+                    _, _, pid = line.partition("=")
+                    if ":" in pid:
+                        dev_id = pid.split(":", 1)[1].strip()
+                    break
+        except OSError:
+            pass
+    if dev_id:
+        resolved = _amdgpu_ids_name(dev_id, rev_id, ids_paths=ids_paths)
+        if resolved:
+            return resolved
+    return fallback_name or None
+
+
+def _linux_amd_gpus(sysfs: str | Path = "/sys", *, ids_paths: tuple[str, ...] = ("/usr/share/libdrm/amdgpu.ids", "/usr/share/amdgpu.ids")) -> list[dict[str, Any]]:
+    """Probe Linux AMD GPUs, preferring KFD topology (HIP device order + gfx arch) and falling back to DRM sysfs.
+    Skips tiny integrated display iGPUs when discrete AMD GPUs are present so GPU 0 matches HIP's lead device (#10538)."""
+    root = Path(sysfs)
+    kfd_nodes = root / "class/kfd/kfd/topology/nodes"
+    kfd_raw: list[dict[str, Any]] = []
+    if kfd_nodes.is_dir():
+        try:
+            dirs = sorted((d for d in kfd_nodes.iterdir() if d.name.isdigit()), key=lambda d: int(d.name))
+        except OSError:
+            dirs = []
+        for d in dirs:
+            try:
+                props = dict(line.split(None, 1) for line in (d / "properties").read_text(encoding="utf-8", errors="replace").splitlines() if line.strip())
+                simd = int(props.get("simd_count", "0"))
+                gv = int(props.get("gfx_target_version", "0"))
+            except (OSError, ValueError):
+                continue
+            if simd <= 0 or gv <= 0:
+                continue
+            gfx = f"gfx{gv // 10000}{(gv // 100) % 100:x}{gv % 100:x}"
+            total: int | None = None
+            used: int | None = None
+            name: str | None = None
+            minor = int(props.get("drm_render_minor", "0") or 0)
+            if minor > 0:
+                dev = root / f"class/drm/renderD{minor}/device"
+                if dev.is_dir():
+                    name = _amd_device_name(dev, ids_paths=ids_paths)
+                    try:
+                        total = int((dev / "mem_info_vram_total").read_text(encoding="utf-8").strip()) // MIB
+                    except (OSError, ValueError):
+                        pass
+                    try:
+                        used = int((dev / "mem_info_vram_used").read_text(encoding="utf-8").strip()) // MIB
+                    except (OSError, ValueError):
+                        pass
+            if total is None:
+                bank = d / "mem_banks/0/properties"
+                if bank.is_file():
+                    try:
+                        bp = dict(line.split(None, 1) for line in bank.read_text(encoding="utf-8", errors="replace").splitlines() if line.strip())
+                        total = int(bp.get("size_in_bytes", "0")) // MIB
+                    except (OSError, ValueError):
+                        pass
+            if not name:
+                mkt = props.get("marketing_name", "").strip()
+                if mkt:
+                    name = mkt
+            cpu_cores = int(props.get("cpu_cores_count", "0") or 0)
+            is_apu_compute = gfx in ("gfx1150", "gfx1151")
+            integrated = (cpu_cores > 0 and not is_apu_compute) or (total is not None and total < 2048 and not is_apu_compute)
+            kfd_raw.append({
+                "vendor": "amd", "name": name, "gfx": gfx, "arch": gfx,
+                "vram_total_mib": total, "vram_used_mib": used, "driver": None, "_integrated": integrated,
+            })
+    if kfd_raw:
+        if any(not g["_integrated"] for g in kfd_raw):
+            kfd_raw = [g for g in kfd_raw if not g["_integrated"]]
+        out: list[dict[str, Any]] = []
+        for idx, g in enumerate(kfd_raw):
+            g.pop("_integrated", None)
+            g["index"] = idx
+            if not g.get("name"):
+                g["name"] = f"AMD GPU {idx}"
+            out.append(g)
+        return out
+
+    base = root / "class/drm"
+    drm_raw: list[dict[str, Any]] = []
+    if base.is_dir():
+        for card in sorted(base.glob("card[0-9]*")):
+            dev = card / "device"
+            try:
+                vendor = (dev / "vendor").read_text(encoding="utf-8").strip()
+                total = int((dev / "mem_info_vram_total").read_text(encoding="utf-8").strip()) // MIB
+                used = int((dev / "mem_info_vram_used").read_text(encoding="utf-8").strip()) // MIB
+            except (OSError, ValueError):
+                continue
+            if vendor != "0x1002":
+                continue
+            name = _amd_device_name(dev, ids_paths=ids_paths)
+            drm_raw.append({
+                "vendor": "amd", "name": name, "vram_total_mib": total, "vram_used_mib": used,
+                "driver": None, "_integrated": total < 2048,
+            })
+    if any(not g["_integrated"] for g in drm_raw):
+        drm_raw = [g for g in drm_raw if not g["_integrated"]]
+    out = []
+    for idx, g in enumerate(drm_raw):
+        g.pop("_integrated", None)
+        g["index"] = idx
+        if not g.get("name"):
+            g["name"] = f"AMD GPU {idx}"
+        out.append(g)
+    return out
+
+
 def gpus() -> list[dict[str, Any]]:
     """Graphics cards with their memory: ``name``, ``vram_total_mib``, ``vram_used_mib`` (None when unreadable),
-    ``driver``, ``vendor``. NVIDIA through nvidia-smi, AMD through the kernel's sysfs files; Intel and Apple report
-    their name only where it is known, and leave the memory unreadable."""
+    ``driver``, ``vendor``, plus ``compute_cap`` (NVIDIA) or ``gfx``/``arch`` (Linux AMD) when available."""
     out: list[dict[str, Any]] = []
     smi = shutil.which("nvidia-smi")
     if smi:
-        text = _run([smi, "--query-gpu=index,name,memory.total,memory.used,driver_version",
+        text = _run([smi, "--query-gpu=index,name,memory.total,memory.used,driver_version,compute_cap",
                      "--format=csv,noheader,nounits"])
         for line in (text or "").splitlines():
             parts = [p.strip() for p in line.split(",")]
             if len(parts) >= 5:
                 try:
-                    out.append({"vendor": "nvidia", "index": int(parts[0]), "name": parts[1],
-                                "vram_total_mib": int(float(parts[2])), "vram_used_mib": int(float(parts[3])),
-                                "driver": parts[4]})
+                    entry: dict[str, Any] = {
+                        "vendor": "nvidia", "index": int(parts[0]), "name": parts[1],
+                        "vram_total_mib": int(float(parts[2])), "vram_used_mib": int(float(parts[3])),
+                        "driver": parts[4],
+                    }
+                    if len(parts) >= 6 and re.fullmatch(r"\d+\.\d+", parts[5]):
+                        entry["compute_cap"] = parts[5]
+                    out.append(entry)
                 except ValueError:
                     continue
     if not out and sys.platform.startswith("linux"):
-        base = Path("/sys/class/drm")
-        if base.is_dir():
-            index = 0
-            for card in sorted(base.glob("card[0-9]*")):
-                dev = card / "device"
-                try:
-                    vendor = (dev / "vendor").read_text().strip()
-                    total = int((dev / "mem_info_vram_total").read_text()) // MIB
-                    used = int((dev / "mem_info_vram_used").read_text()) // MIB
-                except (OSError, ValueError):
-                    continue
-                if vendor != "0x1002":
-                    continue
-                name = None
-                try:
-                    name = (dev / "product_name").read_text().strip()
-                except OSError:
-                    pass
-                out.append({"vendor": "amd", "index": index, "name": name or f"AMD GPU {index}",
-                            "vram_total_mib": total, "vram_used_mib": used, "driver": None})
-                index += 1
+        out.extend(_linux_amd_gpus())
     return out
 
 

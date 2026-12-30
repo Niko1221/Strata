@@ -126,8 +126,12 @@ def applies(switch: Switch | str, cfg: Mapping[str, Any] | None, gpus: Iterable[
     "Faster long prompts" is for Qwen3.8-Flash-Next models only (a config without an "arch")."""
     sw = BY_ID[switch] if isinstance(switch, str) else switch
     from strata_control import retired
-    if retired.config_reason(cfg):                   # a DeepSeek config (strata_control/retired.py): this Strata does not run it
+    if retired.config_reason(cfg):                   # retired model config: no switches
         return False
+    arch_low = str((cfg or {}).get("arch") or "").lower()
+    exe_low = str((cfg or {}).get("exe") or "").lower()
+    if arch_low.startswith("deepseek") or "strata-dsv41" in exe_low:
+        return False                                 # DeepSeek-V4.1-Flash-1214 uses its own engine (`strata-dsv41`), not Qwen/Inkling switches
     if sw.only == "qwen-any":
         return True
     backend = (cfg or {}).get("backend") or backend

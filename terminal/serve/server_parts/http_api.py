@@ -346,7 +346,9 @@ def shared_preserve(shared: dict) -> bool | None:
     return None
 
 
-def load_shared_settings(path, warn=print, *, hy4: bool = False) -> dict:
+def load_shared_settings(path, warn=print, *, hy4: bool = False, qwen4: bool = False,
+                         ling32: bool = False, nemochonk: bool = False, muse: bool = False,
+                         dsv41: bool = False) -> dict:
     """The Chat settings kept next to a config between starts, read so that one bad key cannot erase the others.
 
     The strict reader below belongs to POST /settings, where a client is there to be told which key is wrong and can
@@ -371,13 +373,15 @@ def load_shared_settings(path, warn=print, *, hy4: bool = False) -> dict:
     out = {}
     for key, value in doc.items():
         try:
-            out.update(clean_shared_defaults({key: value}, hy4=hy4))
+            out.update(clean_shared_defaults({key: value}, hy4=hy4, qwen4=qwen4, ling32=ling32,
+                                             nemochonk=nemochonk, muse=muse, dsv41=dsv41))
         except ValueError as e:
             warn(f"[strata] one Chat setting in {path} is skipped ({e}); the others still apply")
     return out
 
 
-def clean_shared_defaults(d, hy4: bool = False, qwen4: bool = False, ling32: bool = False, nemochonk: bool = False) -> dict:
+def clean_shared_defaults(d, hy4: bool = False, qwen4: bool = False, ling32: bool = False, nemochonk: bool = False,
+                          muse: bool = False, dsv41: bool = False) -> dict:
     """The Chat settings other apps get (POST /settings): only known keys, each checked; ValueError names a bad one."""
     if d is None:
         return {}
@@ -389,17 +393,20 @@ def clean_shared_defaults(d, hy4: bool = False, qwen4: bool = False, ling32: boo
             continue
         number = isinstance(value, (int, float)) and not isinstance(value, bool)
         if key == "reasoning_effort":
+            if dsv41 and isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= 100:
+                out[key] = value
+                continue
             if value is False or (isinstance(value, str) and value.strip().lower() in ("off", "false", "disabled")):
                 value = "none"                                  # Off in the words a config or a client writes (the run-config check of the app accepts off): the one word the server keeps is none
-            elif (hy4 or nemochonk) and value == "xhigh":
+            elif (hy4 or nemochonk or dsv41) and value == "xhigh":
                 value = "max"
             elif hy4 and value == "no_think":
                 value = "none"
-            elif qwen4 and value == "max":
-                value = "xhigh"                                 # (the app's check accepts max for Qwen4; the request side maps it the same way, qwen4_dialect.EFFORT)
-            if value not in ("none", "low", "medium", "high") + (("max",) if hy4 or ling32 or nemochonk else ()) + (("xhigh",) if qwen4 else ()):    # Hy4's template also has max (so does Ling's config check), Qwen4-35B-A3B's thinking effort has xhigh
-                raise ValueError("reasoning_effort: none, off, low, medium, high or max" if hy4 or ling32 or nemochonk
-                                 else "reasoning_effort: none, off, low, medium, high or xhigh" if qwen4
+            elif (qwen4 or muse) and value == "max":
+                value = "xhigh"                                 # (the app's check accepts max for Qwen4/Muse; the request side maps it the same way)
+            if value not in ("none", "low", "medium", "high") + (("max",) if hy4 or ling32 or nemochonk or dsv41 else ()) + (("xhigh",) if qwen4 or muse else ()):    # Hy4/DSV4.1 templates also have max (so does Ling/NemoChonk); Qwen4 and Muse have xhigh
+                raise ValueError("reasoning_effort: none, off, low, medium, high or max" if hy4 or ling32 or nemochonk or dsv41
+                                 else "reasoning_effort: none, off, low, medium, high or xhigh" if qwen4 or muse
                                  else "reasoning_effort: none, off, low, medium or high")
         elif key == "temperature":
             if not number or not 0 <= value <= 2:
@@ -667,7 +674,7 @@ def check_request_sampling(req) -> None:
 
 
 # the API's model name per model family (the GGUF architecture, "arch" in the config) when the config names none
-FAMILY_MODEL_NAMES = {"qwen4exp": "qwen3.8-flash-next", "qwen35moe": "qwen3.6-35b-a3b", "hy4-flash": "hy4-flash", "qwen4exp_q4_lite": "qwen4-35b-a3b", "nemochonk": "nemochonk-nano-95b-a7b"}
+FAMILY_MODEL_NAMES = {"qwen4exp": "qwen3.8-flash-next", "qwen35moe": "qwen3.6-35b-a3b", "hy4-flash": "hy4-flash", "hy_v4_flash": "hy4-flash", "qwen4exp_q4_lite": "qwen4-35b-a3b", "nemochonk": "nemochonk-nano-95b-a7b", "muse-glimmer": "muse-glimmer", "deepseek41": "deepseek-v4.1-flash-1214"}
 
 
 # The sampling each model card recommends ("Best Practices"), used when neither the request, the Chat settings nor the
@@ -680,9 +687,13 @@ MODEL_CARD_SAMPLING = {
     # Qwen3.6-35B-A3B: the general-task sets (the card's precise-coding set is temperature 0.6, presence_penalty 0)
     "qwen35moe": {"thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "presence_penalty": 1.5},
                   "instruct": {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "presence_penalty": 1.5}},
-    # Hy4-Flash (HY-4-Flash-200B): HuggingFace model card defaults when request/config omits sampling
+    # Hy4-Flash / Hy4.1-Flash: official model-card & generation_config.json defaults (temperature=0.9, top_p=1.0, top_k=-1)
     "hy4flash": {"thinking": {"temperature": 0.9, "top_p": 1.0},
                  "instruct": {"temperature": 0.9, "top_p": 1.0}},
+    "hy4-flash": {"thinking": {"temperature": 0.9, "top_p": 1.0, "top_k": -1},
+                  "instruct": {"temperature": 0.9, "top_p": 1.0, "top_k": -1}},
+    "hy_v4_flash": {"thinking": {"temperature": 0.9, "top_p": 1.0, "top_k": -1},
+                    "instruct": {"temperature": 0.9, "top_p": 1.0, "top_k": -1}},
     # Ling-3.2-Air: the sampling of the engine's run mode (tools/ling32_tokenizer.py SAMPLING_DEFAULTS, P1-RESULTS.md): temperature 0.6, top_p 0.95, top_k 20, both thinking states
     "ling32": {"thinking": {"temperature": 0.6, "top_p": 0.95, "top_k": 20},
                "instruct": {"temperature": 0.6, "top_p": 0.95, "top_k": 20}},
@@ -698,6 +709,16 @@ MODEL_CARD_SAMPLING["qwen4exp_q4_lite"] = {"thinking": {"temperature": 1.0, "top
 # engine keeps its own top_k 64 / top_p 1.0.  Before, a request that named nothing got the engine's temperature 0 (greedy), which can loop.
 MODEL_CARD_SAMPLING.update({arch: {"thinking": {"temperature": 1.0}, "instruct": {"temperature": 1.0}}
                             for arch in ("inkling2_loop", "inkling2", "inkling2_loop_text")})
+# Meta Muse-Glimmer 1.5 30B (strata_control/glimmer_family.py SAMPLING_DEFAULTS): temperature 1.0, top_p 0.95, top_k 64.
+MODEL_CARD_SAMPLING["muse-glimmer"] = {
+    "thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 64},
+    "instruct": {"temperature": 1.0, "top_p": 0.95, "top_k": 64},
+}
+# DeepSeek-V4.1-Flash-1214 (strata_control/dsv41_family.py SAMPLING_DEFAULTS): official temperature 1.0, top_p 1.0.
+MODEL_CARD_SAMPLING["deepseek41"] = {
+    "thinking": {"temperature": 1.0, "top_p": 1.0},
+    "instruct": {"temperature": 1.0, "top_p": 1.0},
+}
 
 
 # The card's penalties: a greedy request must not get them (see model_card_sampling)
@@ -758,25 +779,69 @@ def default_model_name(cfg: dict) -> str:
     return cfg.get("model_name") or FAMILY_MODEL_NAMES.get(cfg.get("arch") or "qwen4exp", "qwen3.8-flash-next")
 
 
+def _reader_in_component_engine_dir(path_str: str) -> bool:
+    """True when `path_str` points inside any Strata component engine package folder
+    (`.../components/engine/<ver>/...`, `.../components/shapes/<shape>/engine/<ver>/...`, or a
+    component folder holding `engine-component.json`)."""
+    try:
+        p = Path(path_str)
+        if (p.parent / engine_component.MANIFEST).is_file():
+            return True
+        if p.parent.parent.name.lower() != "engine":
+            return False
+        return any(anc.name.lower() == "components" for anc in p.parents)
+    except (OSError, ValueError):
+        return False
+
+
 def with_current_reader(cfg: dict, package: Path) -> dict:
-    """The picture reader (vision "exe", "cpu_exe") is written into the run config as an absolute path inside the engine package's folder,
-    and that folder is named after the engine version: after an engine update, or in a container made for another card, the path is gone
-    and the server would stop with "server_exited". Use the same file of the package that is installed now (the reader ships in the package)."""
+    """The picture reader (vision "exe", "cpu_exe") may be a component reference (`component:<id>/<reader>`) or an
+    absolute path inside an engine package folder whose name carries an engine version: after an engine update or
+    rollback (#4658, #12278), resolve it dynamically to the active `package` folder instead of launching a stale or
+    broken version's reader."""
     vision = cfg.get("vision")
     if not isinstance(vision, dict):
         return cfg
+    package = Path(package)
+    pkg_norm = os.path.normcase(os.path.normpath(str(package)))
+    pkg_parent_norm = os.path.normcase(os.path.normpath(str(package.parent)))
     fixed = dict(vision)
     for key in ("exe", "cpu_exe"):
         old = fixed.get(key)
-        if isinstance(old, str) and old and not engine_component.is_reference(old) and os.path.isabs(old):
-            new = package / old.replace("\\", "/").rsplit("/", 1)[-1]
+        if not isinstance(old, str) or not old:
+            continue
+        if engine_component.is_reference(old):
+            program = engine_component.reference_program(old)
+            if program:
+                suffix = ".exe" if os.name == "nt" else ""
+                for cand_name in dict.fromkeys((program + suffix, program + ".exe", program)):
+                    cand = package / cand_name
+                    if cand.is_file():
+                        fixed[key] = str(cand)
+                        break
+            continue
+        if os.path.isabs(old):
+            base = old.replace("\\", "/").rsplit("/", 1)[-1]
+            new = package / base
             gone = not os.path.exists(old)
-            # #4658: the old engine folder is kept after `strata update`, so the old reader still exists; one in a SIBLING engine folder
-            # (components/engine/<version>-...) is the engine's reader from before the update, and the engine in use has its own
-            older = (not gone and Path(old).parent != package and Path(old).parent.parent == package.parent
-                     and package.parent.name.lower() == "engine")
-            if (gone or older) and new.is_file():
-                print(f"[strata] the picture reader {old} " + ("is not there any more" if gone else "belongs to an older engine")
+            old_parent = Path(old).parent
+            old_parent_norm = os.path.normcase(os.path.normpath(str(old_parent)))
+            old_gp_norm = os.path.normcase(os.path.normpath(str(old_parent.parent)))
+            # #4658 / #12278: the old (or rolled-back-from) engine folder is kept beside the active package, so the
+            # stale reader still exists on disk; remap any reader belonging to a sibling or other component engine
+            # folder to the active package's reader, while leaving a user's own custom reader folder untouched.
+            sibling_component = old_gp_norm == pkg_parent_norm and (
+                package.parent.name.lower() == "engine"
+                or (old_parent / engine_component.MANIFEST).is_file()
+                or (package / engine_component.MANIFEST).is_file()
+            )
+            other_engine = (
+                not gone
+                and old_parent_norm != pkg_norm
+                and (sibling_component or _reader_in_component_engine_dir(old))
+            )
+            if (gone or other_engine) and new.is_file():
+                print(f"[strata] the picture reader {old} " + ("is not there any more" if gone else "belongs to another engine version")
                       + f"; using {new} from the engine package in use", flush=True)
                 fixed[key] = str(new)
     if fixed == vision:
@@ -805,7 +870,7 @@ _ON_DEMAND_NOT_WITH = ("--kv-grow", "--batch", "--slots", "--peer-device", "--ex
 
 
 #: The engine flags that switch the picture reader on (a bare `--vision`, or `--vision <file>` of a .strata build) and the two that tune it.
-_VISION_FLAGS_WITH_VALUE = ("--vision-device", "--vision-max-pixels")
+_VISION_FLAGS_WITH_VALUE = ("--vision-device", "--vision-max-pixels", "--mmproj")
 
 
 def _say_line(line: str) -> None:
@@ -813,7 +878,7 @@ def _say_line(line: str) -> None:
 
 
 def strip_vision_flags(args) -> list:
-    """`args` without --vision (and its file, when it has one) and without --vision-device / --vision-max-pixels (and their values)."""
+    """`args` without --vision (and its file, when it has one) and without --vision-device / --vision-max-pixels / --mmproj (and their values)."""
     out, items, i = [], [str(a) for a in args or []], 0
     while i < len(items):
         item = items[i]
@@ -822,6 +887,8 @@ def strip_vision_flags(args) -> list:
             i += 2 if nxt is not None and not nxt.startswith("--") else 1
         elif item in _VISION_FLAGS_WITH_VALUE:
             i += 2 if nxt is not None else 1
+        elif any(item.startswith(f + "=") for f in _VISION_FLAGS_WITH_VALUE):
+            i += 1
         else:
             out.append(item)
             i += 1
@@ -835,7 +902,11 @@ def vision_policy(cfg: dict, say=None) -> dict:
     if cfg.get("ui_vision_enabled") is not False:
         return cfg
     args = list(cfg.get("args") or [])
-    if not cfg.get("vision") and "--vision" not in args:
+    has_flag = "--vision" in args or any(
+        str(a) in _VISION_FLAGS_WITH_VALUE or any(str(a).startswith(f + "=") for f in _VISION_FLAGS_WITH_VALUE)
+        for a in args
+    )
+    if not cfg.get("vision") and not has_flag:
         return cfg
     out = {k: v for k, v in cfg.items() if k != "vision"}
     out["args"] = strip_vision_flags(args)
@@ -862,8 +933,10 @@ def with_component_engine(cfg: dict) -> dict:
         if isinstance(exe, str) and exe and os.path.isabs(exe) and isinstance(cfg.get("vision"), dict):          # an absolute engine path: its own package's reader, never an older engine's (#5266)
             return with_current_reader(cfg, Path(exe).parent)
         return cfg
+    orig_ref = cfg["exe"]
     cfg = dict(cfg)
-    cfg["exe"] = _component_exe(cfg["exe"], cfg)
+    cfg["_component_exe_ref"] = orig_ref
+    cfg["exe"] = _component_exe(orig_ref, cfg)
     cfg["lib_dirs"] = [*engine_component.package_lib_dirs(Path(cfg["exe"]).parent), *(cfg.get("lib_dirs") or [])]
     cfg = with_current_reader(cfg, Path(cfg["exe"]).parent)
     if cfg.get("backend") == "hip":     # AMD: the package's own hipBLASLt tuning table for this card, when its hipBLASLt version matches

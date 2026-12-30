@@ -45,6 +45,13 @@ Packed INT8 prompt attention gathers adjacent scale and value groups and normali
 heads together. Single-slot verification with all experts
 resident can use vector loads for INT8 attention. `STRATA_TOPK_OLD=1` restores the original default
 scoring and Top-K kernels. `STRATA_SYCL_QSA_CHUNK_DOWN=0` keeps the original attention reader.
+
+AOT builds that target only Battlemage enable faster Qwen4-35B-A3B GGUF prompt projections by default.
+Set `STRATA_SYCL_QWEN4_PROMPT_XMX=0` to restore the previous paths. With all experts resident and
+the sycl-tla headers in the build, the hyper-connection mix also uses block reads.
+The five-layer causal DFlash 2 Q4_0 pack uses an extra 14.06 MiB of VRAM for its XMX context projections.
+If that allocation fails, the drafter retries with the original buffers.
+
 For native BF16 HC projections with the standard oneMKL settings, prompt chunks of at least 256 rows can
 compute the up projection and the residual mix together. Use `STRATA_HC_UPMIX=0` for separate operations.
 For a fully resident single-slot session with automatic prompt buffers, a chunk of at least 256 rows
@@ -335,7 +342,8 @@ writes a different config for an `i915` card, and a 300 MiB VRAM reserve and `--
   kernels that use double were not exercised without them on long contexts or with vision. On the A750 a sampled decode ran at
   12.0 tok/s without the emulation keys against 9.8 with them (median of 4 interleaved pairs).
 - **Prompt GDN recurrence** runs a sub-group kernel on Alchemist (variant 6, `STRATA_GDN_XE`): on by default there, `=0` off, `=1`
-  on any Intel GPU with 16-lane sub-groups. On Battlemage it stays off (-3.5%).
+  on any Intel GPU with 16-lane sub-groups. On Battlemage it stays off (-3.5%). `STRATA_A770_GDN16=1` opts Alchemist q4_lite into the
+  register-QK pair recurrence (variant 8) and the read-only GDN norm decode path; both stay off by default.
 - **Grouped XMX expert launch** (`STRATA_PF_XMX=2`) is the default on Alchemist: the prompt path decodes and multiplies a group of
   experts in one fused launch on the XMX units. `=0` turns it off; `=1` dequantizes first and runs one grouped GEMM per product.
   Battlemage keeps the older path (the same kernels are 7-11% slower there).
@@ -506,6 +514,8 @@ The SYCL engine selects these paths automatically on a Level Zero Battlemage GPU
 | --- | --- |
 | `STRATA_SYCL_BMG_ROUTED_EXPERTS` | Group routed rows, dequantization and expert projections. Where available, TLA kernels fuse gate/up and SwiGLU or project directly from the packed expert weights. Set to `0` to use the previous expert path and disable the window. |
 | `STRATA_SYCL_BMG_EXPERT_WINDOW` | With routed experts and the TLA expert build enabled, share compressed weights across adjacent eligible chunks. Set to `0` to process one chunk at a time while keeping eligible grouped projections. Checkpoints can split a window. Set `STRATA_TRACE=1` to log the actual chunk lengths. |
+| `STRATA_BMG_GGUF_FUSED_GU` | With all Qwen4-35B-A3B GGUF experts resident, the grouped INT8 path automatically fuses gate/up, SwiGLU and hidden quantization for IQ4_XS or Q4_K projections when the average reaches 33 routed rows per expert. Set to `0` to run these steps separately. |
+| `STRATA_BMG_GGUF_KQ_PANELS` | With all Qwen4-35B-A3B GGUF experts resident and TLA expert kernels enabled, the oneMKL path automatically reads packed Q2_K or Q3_K gate/up weights with IQ4_XS or Q4_K down for panels of up to 128 rows. Set to `0` to use the original oneMKL path. |
 
 A single unbatched run can select one Battlemage GPU even when other GPUs are visible. The paired walk requires 48 native expert layers, 512 experts with top-10 routing, 2,560 input columns, 640 feed-forward columns, and an 8,192-token chunk plan. It serves a streamed model whose expert cache does not hold all experts. Eligible layers use IQ2_XXS, IQ2_S or IQ1_M gate/up and Q2_0 down. A second chunk needs at least 4,096 rows. Shorter tails run individually.
 

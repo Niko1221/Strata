@@ -44,11 +44,23 @@ inline bool supported(const sycl::device& device) {
                   core::kCompiledGeometry.n_expert_used != 8) return false;
     return intel_gpu_gen(device) == IntelGpuGen::Battlemage && !intel_gpu_xe3(device);
 }
-// Only the single-device serving path sets this after checking resident slots.
+// Set for single-device Battlemage Qwen4 GGUF serving with all experts resident, or when
+// STRATA_SYCL_QWEN4_BMG_PARTIAL=1 opts partial-VRAM serving/generate runs into the fused dense paths.
 inline std::atomic<bool> resident_serving{false};
 
 inline bool resident() {
     return resident_serving.load(std::memory_order_relaxed);
+}
+inline bool prompt_xmx() {
+#ifdef STRATA_XMX_SG16
+    static const bool enabled = [] {
+        const char* v = std::getenv("STRATA_SYCL_QWEN4_PROMPT_XMX");
+        return !v || v[0] != '0';
+    }();
+    return enabled;
+#else
+    return false;
+#endif
 }
 inline bool hc() {
     static const bool enabled = [] {
@@ -70,6 +82,16 @@ inline bool dense_gdn() {
         return !value || value[0] != '0';
     }();
     return enabled && resident();
+}
+// Arc A-series opt-in (STRATA_A770_GDN16=1, PR #11543): the q4_lite read-only norm decode path and
+// register-QK pair prompt recurrence (variant 8) on Alchemist (ACM != BMG). Default off; callers still
+// validate tensor geometry.
+inline bool a770_gdn16(const sycl::device& device) {
+    static const bool enabled = [] {
+        const char* value = std::getenv("STRATA_A770_GDN16");
+        return value != nullptr && value[0] == '1';
+    }();
+    return enabled && intel_gpu_gen(device) == IntelGpuGen::Alchemist;
 }
 inline bool experts() {
     static const bool enabled = [] {

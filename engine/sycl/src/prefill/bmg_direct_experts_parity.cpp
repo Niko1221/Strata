@@ -22,7 +22,7 @@ namespace direct = strata::prefill::bmg_direct;
 constexpr int guard = 64;
 
 std::vector<uint8_t> packed_matrix(int type, size_t elements, std::mt19937& random) {
-    const size_t block_size = type == 23 ? 136 : type == 12 ? 144 : type == 42 ? 18 : type == 16 ? 66 : type == 22 ? 82 : 56;
+    const size_t block_size = type == 10 ? 84 : type == 11 ? 110 : type == 23 ? 136 : type == 12 ? 144 : type == 42 ? 18 : type == 16 ? 66 : type == 22 ? 82 : 56;
     std::vector<uint8_t> bytes(elements / (type == 42 ? 64 : 256) * block_size);
     for (auto& value : bytes) value = uint8_t(random());
     for (size_t i = 0; i < bytes.size(); i += block_size) {
@@ -35,7 +35,14 @@ std::vector<uint8_t> packed_matrix(int type, size_t elements, std::mt19937& rand
             return uint16_t((random() & 1 ? 0x8000u : 0u) | ((random() % 4) * 0x0c00u));
         };
         const uint16_t scale = scale_bits();
-        if (type != 29) {
+        if (type == 10 || type == 11) {
+            const auto d = sycl::bit_cast<uint16_t>(sycl::half((int(random() % 65535) - 32767) / 16000000.f));
+            std::memcpy(bytes.data() + i + (type == 10 ? 80 : 108), &d, sizeof(d));
+            if (type == 10) {
+                const auto minimum = sycl::bit_cast<uint16_t>(sycl::half((random() % 4096) / 2400000.f));
+                std::memcpy(bytes.data() + i + 82, &minimum, sizeof(minimum));
+            }
+        } else if (type != 29) {
             std::memcpy(bytes.data() + i, &scale, sizeof(scale));
             if (type == 12) {
                 const uint16_t minimum = scale_bits();
@@ -53,9 +60,12 @@ std::vector<uint8_t> packed_matrix(int type, size_t elements, std::mt19937& rand
 
 bool compare(sycl::queue& q, strata::prefill::Gemm& gemm, int type, std::mt19937& random, const std::vector<int>& counts,
              bool offset_down = false, int reference_rows = 0, size_t gate_offset = 0, size_t up_offset = 0,
-             int wide_parts = 0) {
+             int wide_parts = 0, int down_format = 0) {
     const int rows = *std::max_element(counts.begin(), counts.end());
-    const int width = type == 23 ? 2048 : 2560, hidden = type == 23 ? 512 : 640, down_type = type == 23 ? 12 : 42;
+    const bool low = type == 10 || type == 11;
+    const bool lite = low || type == 23;
+    const int width = lite ? 2048 : 2560, hidden = lite ? 512 : 640;
+    const int down_type = low ? down_format : type == 23 ? 12 : 42;
     const int gu_elems = 2 * hidden * width, d_elems = hidden * width;
     const int hidden_stride = rows * hidden + 2 * guard, output_stride = rows * width + 2 * guard;
     const size_t count = counts.size();
@@ -125,11 +135,14 @@ bool compare(sycl::queue& q, strata::prefill::Gemm& gemm, int type, std::mt19937
     q.memcpy(expected_h.data(), href, expected_h.size() * sizeof(*href));
     q.memcpy(expected_y.data(), yref, expected_y.size() * sizeof(*yref)).wait_and_throw();
     bool ok = true;
-    const std::vector<int> layouts = type == 23 ? std::vector<int>{0} : std::vector<int>{0, 1, 3};
+    const std::vector<int> layouts = lite ? std::vector<int>{0} : std::vector<int>{0, 1, 3};
     for (int layout : layouts) {
         q.fill(h, uint16_t(0x7d55), count * hidden_stride);
         q.fill(y, -371.5f, count * output_stride);
-        if (type == 23) {
+        if (low) {
+            direct::gate_kq(q, batch, type, reference_rows);
+            direct::down_kq(q, batch, down_type, reference_rows);
+        } else if (type == 23) {
             if (wide_parts) {
                 if (wide_parts == 1) direct::gate_qwen4_wide(q, batch);
                 else direct::gate_qwen4(q, batch, wide_parts == 4 ? 64 : 128);
@@ -171,6 +184,23 @@ int main(int argc, char**) {
     if (!gemm.init(&q, 0, error)) return 1;
     std::mt19937 random(17);
     if constexpr (strata::core::kCompiledGeometry.n_embd == 2048 && strata::core::kCompiledGeometry.n_ff == 512) {
+#ifndef STRATA_SYCL_NO_ONEMKL
+        const char* xmx = std::getenv("STRATA_DENSE_XMX");
+        if (!xmx || xmx[0] != '1') {
+            for (auto [gt, dt] : {std::pair{10, 12}, std::pair{10, 23}, std::pair{11, 23}, std::pair{11, 12}}) {
+                for (int n : {1, 7, 16, 32, 33, 48, 64, 65, 96, 128}) {
+                    if (!compare(q, gemm, gt, random, {n, 2 * n, 3 * n}, false, n, 0, 0, 0, dt)) return 1;
+                }
+                // Exercise both halves of the 16-entry descriptor tree and
+                // an unaligned Q4_K base, including a partially filled batch.
+                if (!compare(q, gemm, gt, random, {1, 3, 7, 12, 31, 8, 11, 4, 20, 30, 6, 7, 9, 17, 4, 32},
+                             false, 32, 0, 0, 0, dt)) return 1;
+                if (!compare(q, gemm, gt, random, {8, 4, 9, 7, 3, 32, 13, 2, 11, 18, 23},
+                             true, 32, 0, 0, 0, dt)) return 1;
+                std::printf("direct GGUF expert types %d/%d passed all three row classes\n", gt, dt);
+            }
+        }
+#endif
         for (int first : {1, 2}) {
             std::vector<int> counts;
             for (int rows = first; rows <= 32; rows += 2) counts.push_back(rows);

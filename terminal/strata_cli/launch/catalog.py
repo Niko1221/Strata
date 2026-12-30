@@ -32,7 +32,7 @@ def _merge_families(cat: Any, families: dict) -> dict:
             all_fams.update(strata.own_families())
             s = strata.setup_module()
             if s is not None:
-                for tbl in ("OWN_PATH_FAMILIES", "HY4_FAMILIES", "INKLING_FAMILIES", "LING32_FAMILIES", "QWEN4_FAMILIES"):
+                for tbl in ("OWN_PATH_FAMILIES", "HY4_FAMILIES", "INKLING_FAMILIES", "LING32_FAMILIES", "NEMOCHONK_FAMILIES", "QWEN4_FAMILIES", "GLIMMER_FAMILIES", "DSV41_FAMILIES"):
                     for f, d in (getattr(s, tbl, None) or {}).items():
                         all_fams.setdefault(f, d)
     except Exception:                                  # noqa: BLE001
@@ -286,7 +286,7 @@ def install_root(explicit: str | os.PathLike | None = None, src: str | os.PathLi
 # Zero sysman) is used when it can be read, and the kernel does not always tell an ordinary user. The discrete cards are listed (the same ids as sycl/setup_intel.py; tests/terminal/test_intel_cards_029.py keeps the two in step).  An id that is not
 # here is NOT counted: it is skipped, because an Intel chip built into the processor shares this vendor id and must never be named as a card.
 # (A770: the 8 GB model shares the id of the 16 GB one, so the smaller figure is used.)
-INTEL_ARC = {"0x56a1": ("Arc A750", 8.0), "0x56a2": ("Arc A580", 8.0), "0x56a0": ("Arc A770", 8.0), "0x56a5": ("Arc A380", 6.0),
+INTEL_ARC = {"0x56a1": ("Arc A750", 8.0), "0x56be": ("Arc A750E", 8.0), "0x56a2": ("Arc A580", 8.0), "0x56a0": ("Arc A770", 8.0), "0x56a5": ("Arc A380", 6.0),
              "0x56a6": ("Arc A310", 4.0), "0x5690": ("Arc A770M", 16.0), "0xe20b": ("Arc B580", 12.0), "0xe20c": ("Arc B570", 10.0),
              "0xe223": ("Arc Pro B70", 32.0), "0xe222": ("Arc Pro B65", 32.0), "0xe221": ("Arc Pro B60", 24.0), "0xe211": ("Arc Pro B60", 24.0),
              "0xe212": ("Arc B50", 16.0)}
@@ -349,6 +349,57 @@ def arc_vram_gb(card: Path) -> float | None:
             pci = ""
         size = _sysman_total(pci) if _PCI_ADDRESS.fullmatch(pci) else None
     return round(size / 2**30, 1) if size and size > 0 else None
+
+
+#: Intel Xe / Xe2 / Xe3 integrated GPUs (Arrow Lake, Lunar Lake, Panther Lake; U6). Kept separate from INTEL_ARC so discrete
+#: card scans (intel_arc_cards) never confuse an iGPU with a discrete card beside a B65/B70; Linux setup falls back to intel_igpu_cards()
+#: only when no discrete Arc card is present.
+INTEL_IGPU = {
+    "0x7d51": "Arc 140T", "0x7d55": "Arc Graphics", "0x7dd5": "Arc Graphics",
+    "0x64a0": "Arc 140V", "0x64b0": "Arc 130V",
+    "0xb080": "Arc B390", "0xb081": "Arc B370", "0xb082": "Arc B390", "0xb083": "Arc B365", "0xb086": "Arc Pro B390",
+}
+
+
+def intel_igpu_cards(root: str = "/sys/class/drm", meminfo_path: str = "/proc/meminfo") -> list[dict]:
+    """Supported Intel Xe/Xe2/Xe3 integrated GPUs on Linux (/sys/class/drm), reporting shared UMA memory (half of system RAM when readable)."""
+    cards: list[dict] = []
+    try:
+        entries = sorted(Path(root).glob("card[0-9]*"), key=lambda p: (len(p.name), p.name))
+    except OSError:
+        return cards
+    ram_gib = 16.0
+    try:
+        for line in Path(meminfo_path).read_text(encoding="utf-8", errors="ignore").splitlines():
+            if line.startswith("MemTotal:"):
+                ram_gib = round(int(line.split()[1]) / (1024.0 * 1024.0), 1)
+                break
+    except (OSError, ValueError):
+        pass
+    shared_gb = round(max(4.0, ram_gib * 0.5), 1)
+    for card in entries:
+        if "-" in card.name:
+            continue
+        dev = card / "device"
+        try:
+            if (dev / "vendor").read_text().strip().lower() != "0x8086":
+                continue
+            did = (dev / "device").read_text().strip().lower()
+        except OSError:
+            continue
+        name = INTEL_IGPU.get(did)
+        if name is None:
+            try:
+                val = int(did, 16)
+            except ValueError:
+                continue
+            if 0xb080 <= val <= 0xb08f:
+                name = "Arc Xe3 iGPU"
+            else:
+                continue
+        gb = arc_vram_gb(card) or shared_gb
+        cards.append({"vendor": "intel", "name": "Intel " + name, "vram_gb": gb, "usable": True, "uma": True, "integrated": True, "index": len(cards)})
+    return cards
 
 
 def intel_arc_cards(root: str = "/sys/class/drm") -> list[dict]:
@@ -478,42 +529,12 @@ class Catalog:
     # fresh=True asks now.
 
     def engine_world(self) -> tuple:
-        """A cheap fingerprint of everything `engine_component.status()` reads: every engine package's folder name and
-        manifest content, the engines of every model shape, the update state file (the pin it honours and the cached
-        "update available" notice live in it), and the backend this computer was read as. Small reads only, never an
-        engine's own files: on the AMD Windows PC this was measured on, 15 small reads and folder listings for the
-        6,375 manifest entries those same packages make `status()` walk. A package's manifest is only rewritten when the
-        package is built or replaced, so this notices an install, an update, a rollback and a new model shape's engine;
-        files swapped inside an installed package while the wizard is open are not noticed (a start verifies them anyway).
-        The same shape as `_engine_world` in strata_control/updater.py (#7614), widened to the model shapes the wizard asks about."""
+        """A cheap fingerprint of everything `engine_component.status()` reads, delegated to `engine_component.engine_world`
+        (#9631, #11807): every engine package's folder name and manifest content, the engines of every model shape, the
+        update state file, and the backend this computer was read as."""
         from strata_control import engine_component as ec
         root = ec.components_dir()
-        world: list = [(str(root), str(self.hardware().get("backend") or ""))]
-        folders: list[tuple[str, Path]] = [("", ec.engine_dir(root))]
-        try:
-            from strata_control import shape_engine
-            folders += [(shape.name, ec.engine_dir(shape_engine.root(shape.name, root)))
-                        for shape in sorted((p for p in shape_engine.shapes_dir(root).iterdir() if shape_engine.valid(p.name) and p.is_dir()),
-                                            key=lambda p: p.name)]
-        except Exception:                                    # noqa: BLE001 - no model shapes here, or nothing that reads as one
-            pass
-        for where, folder in folders:
-            packages = []
-            try:
-                for item in sorted(folder.iterdir(), key=lambda p: p.name):
-                    try:
-                        packages.append((item.name, hashlib.sha256((item / ec.MANIFEST).read_bytes()).hexdigest()))
-                    except OSError:
-                        packages.append((item.name, None))   # a folder with no readable manifest: `status()` calls it a problem, and so does this
-            except OSError:
-                pass                                         # no such folder: nothing installed there yet
-            world.append((where, tuple(packages)))
-        try:
-            info = (root / ec.UPDATE_STATE).stat()
-            world.append((info.st_mtime_ns, info.st_size))
-        except OSError:
-            world.append(None)
-        return tuple(world)
+        return ((str(root), str(self.hardware().get("backend") or "")),) + ec.engine_world(root, include_shapes=True)
 
     def engine_report(self, fresh: bool = False) -> dict:
         """The installed engine's report (`engine_component.status()` of the components folder of this computer), asked once
@@ -580,8 +601,8 @@ class Catalog:
     def contexts_for(self, family: str | None, model: str | None = None) -> list[int]:
         """The context sizes to offer for this model: Hy4-Flash's own list (8K..128K), else the shared list."""
         if family == "hy4-flash":
-            from strata_control import hy4_family
-            return list(hy4_family.CONTEXTS)
+            from strata_control import hy4_gguf
+            return list(hy4_gguf.CONTEXTS)
         if family == "inkling-2-mini":
             from strata_control import inkling_family
             return list(inkling_family.CONTEXTS)
@@ -591,6 +612,12 @@ class Catalog:
         if family == "nemochonk":
             from strata_control import nemochonk_family
             return list(nemochonk_family.CONTEXTS)
+        if family == "glimmer":
+            from strata_control import glimmer_family
+            return list(glimmer_family.CONTEXTS)
+        if family == "deepseek41":
+            from strata_control import dsv41_family
+            return list(dsv41_family.CONTEXTS)
         if family == "qwen4-35b-a3b":
             from strata_control import qwen4_fit
             return qwen4_fit.contexts_for(model)                 # one maximum per source (qwen4_fit.contexts_for: 1M for every build today)
@@ -681,6 +708,24 @@ class Catalog:
             base = Path(self.data_dir())
         except Exception:                                  # noqa: BLE001
             base = None
+        def _on_disk_gb(folder: Path, expected_map: dict[str, int]) -> float:
+            """Bytes already on disk in `folder` across completed files AND `.part` files (deduped & clamped, #12131)."""
+            total_b = 0
+            for fname, exp in expected_map.items():
+                exp_i = int(exp or 0)
+                p = folder / fname
+                part = folder / (fname + ".part")
+                try:
+                    if p.is_file():
+                        sz = p.stat().st_size
+                        total_b += min(sz, exp_i) if exp_i else sz
+                    elif part.is_file():
+                        sz = part.stat().st_size
+                        total_b += min(sz, exp_i) if exp_i else sz
+                except OSError:
+                    pass
+            return total_b / 1e9
+
         for r in rows:
             if r.installed or r.verdict in (NO, DISK) or (own is not None and (r.family, r.model) == tuple(own)):
                 continue
@@ -689,29 +734,53 @@ class Catalog:
                 try:
                     folder = self.model_folder(base, r.family, r.model)
                     if r.family == "hy4-flash":
-                        from strata_control import hy4_family
-                        got = sum(f.stat().st_size for f in folder.glob("*.strata")
-                                  if f.name in hy4_family.FILES) / 1e9
+                        from strata_control import hy4_family, hy4_gguf
+                        gguf_build = hy4_gguf.canonical(r.model)
+                        if gguf_build:
+                            exp_map = {n: hy4_gguf.size_of(n) or 0 for n in hy4_gguf.files_of(gguf_build, True)}
+                            got = _on_disk_gb(folder, exp_map)
+                        else:
+                            exp_map = {n: hy4_family.FILES[n][0] for n in hy4_family.FILES}
+                            got = _on_disk_gb(folder, exp_map)
                     elif r.family == "inkling-2-mini":
                         from strata_control import inkling_family
-                        got = sum(f.stat().st_size for f in folder.glob("*.strata")
-                                  if f.name in inkling_family.ALL_FILES) / 1e9
+                        exp_map = {n: inkling_family.ALL_FILES[n][0] for n in inkling_family.ALL_FILES}
+                        got = _on_disk_gb(folder, exp_map)
                     elif r.family == "ling-3.2-air":
                         from strata_control import ling32_family
-                        got = sum(f.stat().st_size for f in folder.glob("*.strata")
-                                  if f.name in ling32_family.FILES) / 1e9
+                        exp_map = {n: ling32_family.FILES[n][0] for n in ling32_family.FILES}
+                        got = _on_disk_gb(folder, exp_map)
                     elif r.family == "nemochonk":
                         from strata_control import nemochonk_family
-                        got = sum(f.stat().st_size for f in folder.glob("*.strata")
-                                  if f.name in nemochonk_family.FILES) / 1e9
+                        need_names = set(nemochonk_family.files_of(r.model, True, True)) if r.model in nemochonk_family.ALL_MODEL_FILES else set(nemochonk_family.ALL_FILES)
+                        exp_map = {n: nemochonk_family.size_of(n) for n in need_names}
+                        got = _on_disk_gb(folder, exp_map)
+                    elif r.family == "glimmer":
+                        from strata_control import glimmer_family
+                        resolved_g = glimmer_family.resolve_build(r.model)
+                        need_names = set(glimmer_family.files_of(resolved_g, True, True)) if resolved_g else set(glimmer_family.FILE_BYTES)
+                        exp_map = {n: glimmer_family.size_of(n) or 0 for n in need_names}
+                        got = _on_disk_gb(folder, exp_map)
+                    elif r.family == "deepseek41":
+                        from strata_control import dsv41_family
+                        resolved_d = dsv41_family.resolve_build(r.model)
+                        need_names = set(dsv41_family.files_of(resolved_d, vision=True, dspark=True, engram="iq4_nl")) if resolved_d else set(dsv41_family.FILE_BYTES)
+                        exp_map = {n: dsv41_family.size_of(n) or 0 for n in need_names}
+                        got = _on_disk_gb(folder, exp_map)
                     elif r.family == "qwen4-35b-a3b":
                         from strata_control import qwen4_family
-                        gguf_names = {v[0] for v in qwen4_family.gguf_files(r.model).values()}      # this quant's shard 1 and the shared files
-                        got = sum(f.stat().st_size for f in folder.iterdir()
-                                  if f.name in qwen4_family.FILES or f.name in gguf_names) / 1e9
+                        exp_map = {n: qwen4_family.FILES[n][0] for n in qwen4_family.FILES}
+                        for v in qwen4_family.gguf_files(r.model).values():
+                            exp_map[v[0].rsplit("/", 1)[-1]] = v[1]
+                        got = _on_disk_gb(folder, exp_map)
                     else:
-                        got = sum(f.stat().st_size for f in folder.glob("*.gguf")
-                                  if not f.name.lower().startswith("mmproj")) / 1e9
+                        done_names = {f.name for f in folder.glob("*.gguf") if not f.name.lower().startswith("mmproj")}
+                        got_b = sum((folder / name).stat().st_size for name in done_names)
+                        for p in folder.glob("*.gguf.part"):
+                            base_name = p.name[:-5]
+                            if not base_name.lower().startswith("mmproj") and base_name not in done_names:
+                                got_b += p.stat().st_size
+                        got = got_b / 1e9
                 except OSError:
                     got = 0.0
             need = max(r.download_gb - got, 0.0) + DISK_ROOM_GB
@@ -734,13 +803,41 @@ class Catalog:
 
     def resolve(self, model: str, family: str | None = None) -> tuple[str, str]:
         """`iq3_xxs` or `IQ3_XXS` (and an optional family) -> (family, model); raises ValueError with the closest match."""
-        if family == "hy4-flash" and model.lower() == "q4_k_m":
-            return family, "Q4_K_M"
-        if family == "nemochonk":                       # a community file the person already has (setup's --model Q4_K_M / BF16-MXFP4 ... with --gguf-dir): the size names setup itself accepts
+        if family == "hy4-flash":
+            from strata_control import hy4_fit, hy4_gguf
+            hit = hy4_gguf.canonical(model)
+            if hit:
+                return family, hit
+            legacy = next((b for b in hy4_fit.BUILDS if b.lower() == model.lower()), None)
+            if legacy:
+                return family, legacy
+        if family is None:
+            from strata_control import hy4_fit
+            legacy = next((b for b in hy4_fit.BUILDS if b.lower() == model.lower()), None)
+            if legacy:
+                return "hy4-flash", legacy
+        if family == "nemochonk":                       # official GSQ-RCO shorthands & community sizes setup itself accepts
             from strata_control import nemochonk_family
+            resolved_n = nemochonk_family.resolve_build(model)
+            if resolved_n in nemochonk_family.ALL_BUILDS:
+                return family, resolved_n
+            gsq_short = {
+                "iq3_s": "GSQ-RCO-IQ3_S",
+                "iq3_xxs": "GSQ-RCO-IQ3_XXS",
+                "iq2_s": "GSQ-RCO-IQ2_S",
+                "iq2_xs": "GSQ-RCO-IQ2_XS",
+                "iq2_xxs": "GSQ-RCO-IQ2_XXS",
+            }.get(model.strip().lower())
+            if gsq_short:
+                return family, gsq_short
             own = next((n for n in nemochonk_family.COMMUNITY_SIZES if n.lower() == model.lower()), None)
             if own:
                 return family, own
+        if family == "glimmer":
+            from strata_control import glimmer_family
+            resolved_g = glimmer_family.resolve_build(model)
+            if resolved_g:
+                return family, resolved_g
         models, families, _ctx, _src = self.tables()
         all_families = _merge_families(self, families)
         names = list(dict.fromkeys([*models, *self.strata.own_size_names()]))
@@ -789,7 +886,8 @@ class Catalog:
         _m, families, _c, _s = self.tables()
         all_families = _merge_families(self, families)
         models = Path(base) / "models"
-        if all_families.get(family, {}).get("hy4") or all_families.get(family, {}).get("inkling") or all_families.get(family, {}).get("ling32") or all_families.get(family, {}).get("qwen4"):
+        fam_meta = all_families.get(family, {})
+        if any(fam_meta.get(k) for k in ("hy4", "inkling", "ling32", "qwen4", "dsv41", "glimmer", "nemochonk")) or family in ("deepseek41", "glimmer", "nemochonk"):
             fam_dir = models / family
             return {"folder": fam_dir, "rule": "exact" if fam_dir.is_dir() else "fallback", "tried": [{"path": fam_dir, "rule": "exact", "exists": fam_dir.is_dir()}]}
         own = models / (all_families[family].get("tag", "") + model)
@@ -818,7 +916,7 @@ class Catalog:
         """The conversation memory for this many tokens, in GB (setup.py's UD_FIT_KV_BYTES: 13 attention layers; Hy4-Flash: hy4_fit)."""
         if family == "hy4-flash":
             from strata_control import hy4_fit
-            return tokens * hy4_fit.KV_GB_PER_TOKEN
+            return hy4_fit.swa_ring_kv_gib(tokens, kv or "fp16") * hy4_fit.GIB_TO_GB
         if family == "inkling-2-mini":
             from strata_control import inkling_fit
             return inkling_fit.kv_cache_gb(tokens)
