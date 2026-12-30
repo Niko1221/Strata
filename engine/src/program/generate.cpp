@@ -30977,11 +30977,44 @@ int main(int argc, char** argv) {
                     const char* tre = ::strata::program::RuntimeConfig::value("STRATA_Q4_TIER_RESET");
                     const bool tier_reset_on = tre == nullptr || tre[0] == '\0' || std::atoi(tre) != 0;
                     if (tier_reset_on) {
+                        const bool tier_trace = ::strata::program::RuntimeConfig::value("STRATA_TIER_TRACE") != nullptr;
                         if (tier_res0.empty()) {
                             tier_res0 = host_res;
                             tier_usage0 = drive.d.usage;
                             tier_rounds0 = rounds;
+                            if (tier_trace) {
+                                double us = 0.0;
+                                for (float v : drive.d.usage) us += (double) v;
+                                std::fprintf(stderr, "strata q4 tier trace: snapshot at first resume: rounds=%lld usage_sum=%.3f\n",
+                                             (long long) rounds, us);
+                            }
                         } else if (tier_res0.size() == host_res.size()) {
+                            if (tier_trace) {
+                                double us = 0.0;
+                                for (float v : drive.d.usage) us += (double) v;
+                                size_t ch = 0;
+                                for (size_t ti = 0; ti < host_res.size(); ++ti) if (host_res[ti] != tier_res0[ti]) ++ch;
+                                std::fprintf(stderr, "strata q4 tier trace: before reset: rounds=%lld usage_sum=%.3f host_res_changed=%zu res_dirty_idx=%zu\n",
+                                             (long long) rounds, us, ch, drive.d.res_dirty_idx.size());
+                            }
+                            if (const char* savep = ::strata::program::RuntimeConfig::value("STRATA_Q4_TIER_SAVE")) {
+                                if (savep[0] != '\0') {
+                                    std::vector<int32_t> by_slot((size_t) xcache.slots(), -1);
+                                    for (size_t bi = 0; bi < host_res.size(); ++bi) {
+                                        const int32_t sl = host_res[bi];
+                                        if (sl >= 0 && (size_t) sl < by_slot.size()) by_slot[(size_t) sl] = (int32_t) bi;
+                                    }
+                                    std::vector<std::pair<int32_t, int32_t>> rk;
+                                    rk.reserve(by_slot.size());
+                                    for (size_t s2 = 0; s2 < by_slot.size(); ++s2)
+                                        if (by_slot[s2] >= 0)
+                                            rk.emplace_back((int32_t) (by_slot[s2] / g.n_expert), (int32_t) (by_slot[s2] % g.n_expert));
+                                    std::string serr;
+                                    const bool wok2 = strata::core::write_expert_profile(savep, g.n_layers, g.n_expert, rk, serr);
+                                    std::fprintf(stderr, "strata q4 tier save: %zu pairs -> %s (%s)\n", rk.size(), savep,
+                                                 wok2 ? "ok" : serr.c_str());
+                                }
+                            }
                             std::vector<strata::core::TierResetFill> tf;
                             if (strata::core::tier_reset_plan(host_res, tier_res0, g.n_expert, tf)) {
                                 cudaStreamSynchronize(main_stream);
@@ -30996,6 +31029,19 @@ int main(int argc, char** argv) {
                                     const int64_t tbytes = (int64_t) tlay.blob_bytes(f.layer);
 #endif
                                     if (tb == nullptr || !xcache.fill_slot_blocking(f.slot, tb, terr, tbytes)) ++tfail;
+                                }
+                                if (tier_trace) {
+                                    int vbad = 0;
+                                    for (const strata::core::TierResetFill& f : tf) {
+#if defined(STRATA_HAVE_Q4S)
+                                        const int64_t vb = (int64_t) tlay.blob_bytes(f.layer, f.expert);
+#else
+                                        const int64_t vb = (int64_t) tlay.blob_bytes(f.layer);
+#endif
+                                        const uint8_t* vbb = srcp != nullptr ? srcp->blob_stable(f.layer, f.expert) : nullptr;
+                                        if (vbb == nullptr || !xcache.verify_slot(f.slot, vbb, terr, vb)) ++vbad;
+                                    }
+                                    std::fprintf(stderr, "strata q4 tier trace: verify after refill: %zu slots, %d bad\n", tf.size(), vbad);
                                 }
                                 host_res = tier_res0;
                                 if (d_res != nullptr) {
@@ -31012,6 +31058,33 @@ int main(int argc, char** argv) {
                             rounds = tier_rounds0;
                             if (!drive.d.fetch_avail.empty()) drive.d.fetch_avail.assign(drive.d.fetch_avail.size(), 0);
                             if (!drive.d.in_flight.empty()) drive.d.in_flight.assign(drive.d.in_flight.size(), 0);
+                            if (drive.d.res_dirty) { drive.d.res_dirty = false; drive.d.res_dirty_idx.clear(); }
+                            if (tier_trace && !pending.empty())
+                                std::fprintf(stderr, "strata q4 tier trace: clearing %zu pending swaps\n", pending.size());
+                            pending.clear();
+                            pending_age = 0;
+                            if (tier_trace) {
+                                double us = 0.0;
+                                for (float v : drive.d.usage) us += (double) v;
+                                std::fprintf(stderr, "strata q4 tier trace: after reset: rounds=%lld usage_sum=%.3f\n",
+                                             (long long) rounds, us);
+                            }
+                            policy = strata::spec::DraftPolicy(S);
+                            if (::strata::program::RuntimeConfig::value("STRATA_TIER_WARM") != nullptr) {
+                                std::vector<int32_t> wtok((size_t) std::max(1, o.spec), 1), wout((size_t) std::max(1, o.spec) + 1, 0);
+                                std::string werr;
+                                bool wok = true;
+                                for (int t = 1; t <= o.spec && wok; ++t) {
+                                    if (!lookup_size_mask(o).has(t)) continue;
+                                    bool no_vram = false;
+                                    if (!ver.prepare(t, no_vram, werr)) { if (no_vram) continue; wok = false; break; }
+                                    drive.d.layers = 0;
+                                    drive.d.experts = 0;
+                                    drive.d.failed = false;
+                                    wok = ver.run(t, wtok.data(), 0, win_pool_fn, win_pool_user, wout.data(), werr) && !drive.d.failed;
+                                }
+                                std::fprintf(stderr, "strata q4 tier trace: warm-up repeat: %s\n", wok ? "ok" : werr.c_str());
+                            }
                         }
                     }
                 }
@@ -37138,6 +37211,14 @@ int main(int argc, char** argv) {
                 // Diagnostics (as in generate): STRATA_DUMP_FIRST_LOGITS=<path> writes the logits of each request's first
                 // window to <path>.<n>, so the prompt paths (a peer card's share, a split) can be compared by KL
                 if (first_window) {
+                    if (::strata::program::RuntimeConfig::value("STRATA_TIER_TRACE") != nullptr && !tier_res0.empty() && tier_res0.size() == host_res.size()) {
+                        size_t ch1 = 0;
+                        for (size_t ti = 0; ti < host_res.size(); ++ti) if (host_res[ti] != tier_res0[ti]) ++ch1;
+                        double us1 = 0.0;
+                        for (float v : drive.d.usage) us1 += (double) v;
+                        std::fprintf(stderr, "strata q4 tier trace: at first window: host_res_changed=%zu usage_sum=%.3f rounds=%lld\n",
+                                     ch1, us1, (long long) rounds);
+                    }
                     static const char* fl = ::strata::program::RuntimeConfig::value("STRATA_DUMP_FIRST_LOGITS");
                     static int fl_n = 0;
                     if (fl != nullptr) {
