@@ -25,6 +25,7 @@ import { isProgressiveActivityUpdate } from './work-log';
 import { approvalNeeded, questionAsked, showNotice, windowInFront, workFinished } from './attention';
 import { applyGoalFrame, goalNotice, goalOf, loadGoal } from './goal';
 import { tidyAnswer } from './answer-text';
+import { downloadSessionMarkdown, sessionMarkdown } from './session-export';
 import { inWords, modelWords, readLines, sayLines, type AppLine } from './app-lines';
 import { appendText, mergeDeliverable, readDeliverable, readGroup, readSkills, upsertGroup } from './deliverables';
 import { applyPlanFrame, applyQueueFrame, loadPlan, loadQueue, planApprove, planDrafts, planNotStarted, planOf, queueMessage } from './plan';
@@ -2911,15 +2912,11 @@ export function rewindTo(messageId: string, edit = true): string | null {
   return prompt;
 }
 
-export function exportConversation() {
-  const session = chatOf(state.activeSession);
+export function exportConversation(targetSession?: Session | null) {
+  const session = targetSession ?? chatOf(state.activeSession);
   if (!session) return;
-  const text = '# ' + session.title + '\n\n' + session.messages.map(m => '## ' + m.role + '\n\n' + (m.role === 'assistant' ? tidyAnswer(inWords(m).content) : m.content)).join('\n\n');
-  const url = URL.createObjectURL(new Blob([text], { type: 'text/markdown' }));
-  const a = document.createElement('a'); a.href = url; a.download = (session.title.replace(/[\\/:*?"<>|\x00-\x1f\s]+/g, ' ').trim().slice(0, 60) || tr('Chat')) + '.md';
-  document.body.append(a); a.click(); a.remove();
-  // Browsers begin to read it a moment later.
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  const text = sessionMarkdown(session, m => (m.role === 'assistant' ? tidyAnswer(inWords(m).content) : m.content));
+  downloadSessionMarkdown(session, text);
 }
 
 /* ---------------------------------------------------------------- /loop

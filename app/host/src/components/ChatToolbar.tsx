@@ -19,7 +19,7 @@ import type { usePerformanceDock } from '../lib/performance-dock';
 import { messageCodePreviews } from '../lib/file-index';
 import { previewVersion } from '../lib/preview-merge';
 import { agentCounts } from '../lib/agents';
-import { dismissAgent, pushToast, useStore } from '../lib/store';
+import { dismissAgent, exportConversation, pushToast, useStore } from '../lib/store';
 import { useChatFolder, useEffectiveFolder, folderLabel } from '../lib/chat-folder';
 import { recordOf, updateHelperRecords, useHelperRecords } from '../lib/helper-records';
 import { plainFailureText } from '../lib/plain-errors';
@@ -178,6 +178,8 @@ export function ChatToolbar({ session, languageChoice, performance, chooseChatFo
         <Icon name="folder"/><span>{tr('Files')}</span>{fileCount > 0 && <span className="menu__badge">{fileCount}</span>}
       </button>
       <button role="menuitem" className="menu__item" disabled={!!remote} title={tr(remote ? "API models use their provider’s response settings." : undefined)} onClick={() => { setMenu(false); setSettings(true); }}><Icon name="sliders"/>{tr("Response settings")}</button>
+      <button role="menuitem" className="menu__item" disabled={!session || session.messages.length === 0} onClick={() => { if (session)
+        exportConversation(session); setMenu(false); }}><Icon name="download"/>{tr("Export as Markdown")}</button>
       <button role="menuitem" className="menu__item" disabled={!session} onClick={() => { if (session)
         downloadSessionLog(session); setMenu(false); }}><Icon name="download"/>{tr("Download session log")}</button>
     </FloatingMenu> : null)}
