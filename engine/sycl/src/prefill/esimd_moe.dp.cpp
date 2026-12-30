@@ -70,9 +70,15 @@ namespace {
 #define GGML_TABLE_END() };
 #include "iq_tables.inc"
 #include "iq2xxs_grid.inc"
-#include "iq2xs_grid.inc"
 #undef GGML_TABLE_BEGIN
 #undef GGML_TABLE_END
+// the IQ2_XS codebook, from the header that already holds it
+namespace quant_common {
+#define GGML_COMMON_IMPL_CPP
+#include "strata/quant/strata-quant-common.h"
+#undef GGML_COMMON_IMPL_CPP
+}  // namespace quant_common
+using quant_common::iq2xs_grid;
 
 using namespace sycl::ext::intel::esimd;
 namespace xmx = sycl::ext::intel::esimd::xmx;

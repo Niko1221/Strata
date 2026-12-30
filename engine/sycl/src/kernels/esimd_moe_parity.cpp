@@ -32,7 +32,14 @@
 #define GGML_TABLE_END() };
 #include "../prefill/iq_tables.inc"
 #include "../prefill/iq2xxs_grid.inc"
-#include "../prefill/iq2xs_grid.inc"
+#undef GGML_TABLE_BEGIN
+#undef GGML_TABLE_END
+namespace quant_common {
+#define GGML_COMMON_IMPL_CPP
+#include "strata/quant/strata-quant-common.h"
+#undef GGML_COMMON_IMPL_CPP
+}  // namespace quant_common
+using quant_common::iq2xs_grid;
 
 namespace i8 = strata::prefill::i8;
 static uint16_t f2h(float f) { return sycl::bit_cast<uint16_t>(sycl::half(f)); }
