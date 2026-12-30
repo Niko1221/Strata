@@ -165,6 +165,16 @@ constexpr int P1_ITEMS = W1_ROWS / P1_BLK;  // 32
 constexpr int P2_BLK = 16;                 // W2 rows per item
 constexpr int P2_ITEMS = W2_ROWS / P2_BLK;  // 48
 
+const uint8_t* w2_data(const NcxCpuExpertJob& job) {
+    return job.w2_ptr ? job.w2_ptr : job.slab + job.w2off;
+}
+
+bool can_group(const NcxCpuExpertJob& a, const NcxCpuExpertJob& b) {
+    // The unit shares both projections and the W2 rotation. W1 inputs are transformed per job.
+    return a.slab == b.slab && a.c1 == b.c1 && a.c2 == b.c2 &&
+           (a.flags & 2) == (b.flags & 2) && w2_data(a) == w2_data(b);
+}
+
 bool cpu_has(const char* what) {
 #if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
     // MSVC and clang-cl: cpuid + xgetbv (no __builtin_cpu_supports runtime there)
@@ -274,7 +284,7 @@ struct NcxCpuExpertPool::Impl {
     std::vector<Q8KBlk> iq_q1, iq_q2;            // hoisted Q8_K activations for GGUF IQ* batches
     std::vector<int> iq_q1idx;                   // job -> index in iq_q1 (-1 if computed lazily)
     std::unique_ptr<std::atomic<int>[]> iq_q2_ready;  // per unit (row-split mode): 1 once W2 Q8KBlk is ready
-    // Units: jobs on the same slab (several tokens routed to one expert) are grouped, up to UMAX per unit, and run
+    // Units: jobs sharing the same expert weights and rotation are grouped, up to UMAX per unit, and run
     // through the multi-RHS kernels (weights decoded once). The int8 mode keeps one job per unit.
     static constexpr int UMAX = 8;
     RowsDotMFn dotm = rows_dot_m_scalar;
@@ -358,7 +368,7 @@ struct NcxCpuExpertPool::Impl {
         const int M = ulen[(size_t)u];
         const int* mj = mem.data() + ustart[(size_t)u];
         const NcxCpuExpertJob& j0 = jobs[mj[0]];
-        const uint8_t* w2_base = j0.w2_ptr ? j0.w2_ptr : (j0.slab + j0.w2off);
+        const uint8_t* w2_base = w2_data(j0);
         if (has_iq && iq_qdot != nullptr && j0.c2 >= DC_IQ1_S && j0.c2 <= DC_Q8_0) {
             const Q8KBlk* q2p[UMAX];
             float* outs[UMAX];
@@ -555,7 +565,7 @@ void NcxCpuExpertPool::submit(const NcxCpuExpertJob* jobs, int n) {
         submit(jobs + (1 << 20), n - (1 << 20));
         return;
     }
-    // Units: group jobs on the same slab (stable by job order), at most UMAX per unit
+    // Keep job order within a slab and split incompatible jobs into separate units.
     I.mem.clear();
     I.ustart.clear();
     I.ulen.clear();
@@ -564,9 +574,10 @@ void NcxCpuExpertPool::submit(const NcxCpuExpertJob* jobs, int n) {
         for (int j = 0; j < n; ++j) I.sortbuf[(size_t)j] = {jobs[j].slab, j};
         std::sort(I.sortbuf.begin(), I.sortbuf.end());
         for (int j = 0; j < n; ++j) {
-            const bool same = j > 0 && I.sortbuf[(size_t)j].first == I.sortbuf[(size_t)j - 1].first && I.ulen.back() < Impl::UMAX;
+            const int idx = I.sortbuf[(size_t)j].second;
+            const bool same = j > 0 && I.ulen.back() < Impl::UMAX && can_group(jobs[I.mem.back()], jobs[idx]);
             if (!same) { I.ustart.push_back(j); I.ulen.push_back(0); }
-            I.mem.push_back(I.sortbuf[(size_t)j].second);
+            I.mem.push_back(idx);
             ++I.ulen.back();
         }
     } else {
