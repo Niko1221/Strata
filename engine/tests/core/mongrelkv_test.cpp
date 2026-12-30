@@ -1076,13 +1076,39 @@ void test_mhsp_saved_conversation_and_strata_cache_isolation(const fs::path& con
         T_CHECK(!ram_cache.put(std::move(iso_copy)));
         T_CHECK(ram_cache.size() == 0);
 
-        // Isolated conversation MUST be refused by ConversationSpill::put() (SSD tier) and session_file_write()!
+        // Distinct cache_salt partitions MUST NOT cross-restore in RAM ConversationCache or spill to SSD!
+        {
+            ConversationCache salted_cache(64u << 20, 4);
+            SavedConversation salt_a = std_conv;
+            salt_a.cache_salt = "tenant-a";
+            T_CHECK(salted_cache.put(std::move(salt_a)));
+            std::vector<int32_t> follow_prompt = conv.live.ids;
+            follow_prompt.push_back(99);
+#ifdef STRATA_WITH_LOOP
+            T_CHECK(salted_cache.best(follow_prompt, {}, true, 0, "tenant-a").tokens == (int64_t) conv.live.ids.size());
+            T_CHECK(salted_cache.best(follow_prompt, {}, true, 0, "tenant-b").tokens == 0);
+            T_CHECK(salted_cache.best(follow_prompt, {}, true, 0, "").tokens == 0);
+            T_CHECK(salted_cache.holds(conv.live.ids, {}, true, 0, "tenant-a"));
+            T_CHECK(!salted_cache.holds(conv.live.ids, {}, true, 0, "tenant-b"));
+#else
+            T_CHECK(salted_cache.best(follow_prompt, {}, true, "tenant-a").tokens == (int64_t) conv.live.ids.size());
+            T_CHECK(salted_cache.best(follow_prompt, {}, true, "tenant-b").tokens == 0);
+            T_CHECK(salted_cache.best(follow_prompt, {}, true, "").tokens == 0);
+            T_CHECK(salted_cache.holds(conv.live.ids, {}, true, "tenant-a"));
+            T_CHECK(!salted_cache.holds(conv.live.ids, {}, true, "tenant-b"));
+#endif
+        }
+
+        // Isolated & salted conversations MUST be refused by ConversationSpill::put() (SSD tier) and session_file_write()!
         DirGuard dg{make_temp_dir("spill")};
         T_CHECK(!dg.dir.empty());
         ConversationSpill ssd;
         const SessionFileIdentity sid{0x1234ull, 0x5678ull};
         T_CHECK(ssd.open(dg.dir / "spill", 128u << 20, err));
         T_CHECK(!ssd.put(conv, sid, err));
+        SavedConversation salt_spill = std_conv;
+        salt_spill.cache_salt = "tenant-a";
+        T_CHECK(!ssd.put(salt_spill, sid, err));
         T_CHECK(ssd.size() == 0);
 
         size_t written_b = 0;

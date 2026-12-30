@@ -790,8 +790,8 @@ def _load_and_verify_from_dir(
             break
         except FileNotFoundError:
             continue
-        except MongrelKVRequestError as exc:
-            last_err = exc
+        except MongrelKVRequestError:
+            raise
     if blob is None:
         if last_err is not None:
             raise last_err
@@ -1154,6 +1154,7 @@ def validate_and_prepare_request(
     family: str | None = None,
     is_mock: bool = False,
     endpoint: str | None = None,
+    batch_mode: bool = False,
 ) -> dict[str, Any] | None:
     """Validate MongrelKV fields on an incoming inference request before touching the engine.
 
@@ -1364,6 +1365,11 @@ def validate_and_prepare_request(
         )
 
     # Architecture-aware fail-closed gating across Strata engine families.
+    if batch_mode and not is_mock:
+        raise MongrelKVRequestError(
+            "UnsupportedArchitecture: Strata MongrelKV hydration requires single-slot non-batch mode",
+            code="unsupported_architecture",
+        )
     if fmt == "chsp":
         raise MongrelKVRequestError(
             "UnsupportedArchitecture: Strata does not run Cascade 3 / Mamba-2 (CHSP) models",
@@ -1385,11 +1391,10 @@ def validate_and_prepare_request(
                 "MKKV scopes with local SWA layers require mongrel_kv_pos_offset == 0 and delta_pos == 0 "
                 f"(pos_offset={pos_offset}, captured_token_origin={observed_origin})"
             )
-        is_swa_global = fam == "muse" or arch in ("muse", "muse-glimmer", "glimmer", "gemma4")
-        if not (is_mock or is_swa_global):
+        if not is_mock:
             raise MongrelKVRequestError(
-                f"UnsupportedArchitecture: MKKV sparse global-only KV requires an SWA+Global attention engine "
-                f"(such as Strata Muse-Glimmer; active: {fam or arch or 'unknown'}; use MHSP v1/v2 for Qwen4)",
+                f"UnsupportedArchitecture: MKKV sparse global-only KV hydration is not wired on active Strata engine "
+                f"({fam or arch or 'unknown'}; use MHSP v1/v2 for Qwen4)",
                 code="unsupported_architecture",
             )
 

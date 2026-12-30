@@ -16,7 +16,7 @@ from serve import mongrelkv as mk_srv
 from serve import server as srv
 
 
-def _conformance_dir() -> Path:
+def _conformance_dir() -> Path | None:
     env = os.environ.get("MONGRELKV_CONFORMANCE_DIR")
     if env:
         p = Path(env)
@@ -25,7 +25,7 @@ def _conformance_dir() -> Path:
     cand = Path(__file__).resolve().parent.parent.parent.parent / "mongrelkv" / "conformance"
     if (cand / "vectors.json").is_file():
         return cand
-    raise RuntimeError("MongrelKV conformance directory not found")
+    return None
 
 
 class _SimpleByteTokenizer:
@@ -53,6 +53,9 @@ class _RecordingMockEngine(srv.MockEngine):
     def generate(self, ids, max_new, sampling, cancel, embeddings=None):
         self.last_sampling = dict(sampling or {})
         yield from super().generate(ids, max_new, sampling, cancel, embeddings=embeddings)
+
+    def session_file(self, action, path):
+        raise AssertionError(f"session_file({action!r}, {path!r}) must not be called for MongrelKV-isolated state")
 
 
 def _start_server(svc: srv.Service):
@@ -85,6 +88,15 @@ class TestStrataMongrelKVServer(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.conf = _conformance_dir()
+
+    def _require_conf(self) -> Path:
+        if self.conf is None:
+            self.skipTest("MongrelKV conformance directory not present")
+        try:
+            mk_srv._import_mongrelkv()
+        except mk_srv.MongrelKVRequestError:
+            self.skipTest("mongrelkv Python package not available")
+        return self.conf
 
     def _make_service(
         self,
@@ -157,6 +169,7 @@ class TestStrataMongrelKVServer(unittest.TestCase):
             httpd.server_close()
 
     def test_security_confinement_architecture_gating_and_inline_limits(self):
+        conf = self._require_conf()
         with tempfile.TemporaryDirectory(prefix="strata_mk_http_") as td:
             root = Path(td)
             allow_dir = root / "allowed"
@@ -164,12 +177,12 @@ class TestStrataMongrelKVServer(unittest.TestCase):
             (allow_dir / "sub").mkdir(parents=True)
             outside_dir.mkdir(parents=True)
 
-            shutil.copy2(self.conf / "positive/mhsp_v2_int8_g32.mhsp", allow_dir / "qwen4.mhsp")
-            shutil.copy2(self.conf / "positive/chsp_v2_int8_g32.chsp", allow_dir / "cascade.chsp")
-            shutil.copy2(self.conf / "positive/mkkv_v2_mixed_l23q8_restq4.mkkv", allow_dir / "bolt.mkkv")
-            shutil.copy2(self.conf / "negative/mkkv_nan_bf16.mkkv", allow_dir / "nan.mkkv")
-            shutil.copy2(self.conf / "positive/mhsp_v2_int8_g32.mhsp", allow_dir / "sub/real.mhsp")
-            shutil.copy2(self.conf / "positive/mhsp_v2_int8_g32.mhsp", outside_dir / "secret.mhsp")
+            shutil.copy2(conf / "positive/mhsp_v2_int8_g32.mhsp", allow_dir / "qwen4.mhsp")
+            shutil.copy2(conf / "positive/chsp_v2_int8_g32.chsp", allow_dir / "cascade.chsp")
+            shutil.copy2(conf / "positive/mkkv_v2_mixed_l23q8_restq4.mkkv", allow_dir / "bolt.mkkv")
+            shutil.copy2(conf / "negative/mkkv_nan_bf16.mkkv", allow_dir / "nan.mkkv")
+            shutil.copy2(conf / "positive/mhsp_v2_int8_g32.mhsp", allow_dir / "sub/real.mhsp")
+            shutil.copy2(conf / "positive/mhsp_v2_int8_g32.mhsp", outside_dir / "secret.mhsp")
 
             # Symlinks (leaf, intra-directory, intermediate directory) and POSIX FIFO
             os.symlink(outside_dir / "secret.mhsp", allow_dir / "leaf_link.mhsp")
@@ -318,12 +331,20 @@ class TestStrataMongrelKVServer(unittest.TestCase):
                 )
             self.assertEqual(cm.exception.code, "unsupported_architecture")
 
-            self.assertIsNotNone(mk_srv.validate_and_prepare_request(
-                {"mongrel_kv_page_path": "bolt.mkkv"}, policy=pol_disk, store=None, model_arch="muse", family="muse", is_mock=False
-            ))
+            with self.assertRaises(mk_srv.MongrelKVRequestError) as cm:
+                mk_srv.validate_and_prepare_request(
+                    {"mongrel_kv_page_path": "bolt.mkkv"}, policy=pol_disk, store=None, model_arch="muse", family="muse", is_mock=False
+                )
+            self.assertEqual(cm.exception.code, "unsupported_architecture")
             with self.assertRaises(mk_srv.MongrelKVRequestError) as cm:
                 mk_srv.validate_and_prepare_request(
                     {"mongrel_kv_page_path": "qwen4.mhsp"}, policy=pol_disk, store=None, model_arch="muse", family="muse", is_mock=False
+                )
+            self.assertEqual(cm.exception.code, "unsupported_architecture")
+            with self.assertRaises(mk_srv.MongrelKVRequestError) as cm:
+                mk_srv.validate_and_prepare_request(
+                    {"mongrel_kv_page_path": "qwen4.mhsp"}, policy=pol_disk, store=None,
+                    model_arch="qwen4exp", family="qwen4", is_mock=False, batch_mode=True,
                 )
             self.assertEqual(cm.exception.code, "unsupported_architecture")
 
@@ -385,10 +406,11 @@ class TestStrataMongrelKVServer(unittest.TestCase):
                 httpd_i.server_close()
 
     def test_bound_provenance_bundle_and_all_7_flags_plus_3_fingerprints(self):
+        conf = self._require_conf()
         # Full bound provenance bundle (HMAC + .raw + combined checksum + system_prompt + vo_basis + is_oscar_rv_folded)
         bound_sys_prompt = "You are a concise, faithful assistant answering from memory."
         pol = mk_srv.MongrelKVPolicy(
-            allowed_dirs=(str(self.conf),),
+            allowed_dirs=(str(conf),),
             hmac_key=b"mongrelkv-conformance-bundle-key",
             require_hmac=True,
             expected_system_prompt_sha256="e72ee908c9e5a8f5a3f9ff0aa8f17df2d9a840a401d5358cf93d97c440b5ac1b",
@@ -403,7 +425,7 @@ class TestStrataMongrelKVServer(unittest.TestCase):
                 "mongrel_kv_page_path": "security/bound_page.mkkv",
                 "mongrel_kv_crc32": 1280629799,
             },
-            policy=pol, store=None, model_arch="muse", family="muse", is_mock=False, endpoint="chat",
+            policy=pol, store=None, model_arch="muse", family="muse", is_mock=True, endpoint="chat",
         )
         self.assertIsNotNone(meta)
         self.assertEqual(meta["format"], "mkkv")
@@ -495,21 +517,21 @@ class TestStrataMongrelKVServer(unittest.TestCase):
                     "messages": [{"role": "system", "content": bound_sys_prompt}],
                     "mongrel_kv_page_path": "security/bound_page.mkkv",
                 },
-                policy=bad_hmac, store=None, model_arch="muse", family="muse", is_mock=False, endpoint="chat",
+                policy=bad_hmac, store=None, model_arch="muse", family="muse", is_mock=True, endpoint="chat",
             )
 
         # Manifest-less bypass fails closed
         with tempfile.TemporaryDirectory(prefix="strata_mk_bypass_") as td:
-            shutil.copy2(self.conf / "security/bound_page.mkkv", Path(td) / "bare.mkkv")
+            shutil.copy2(conf / "security/bound_page.mkkv", Path(td) / "bare.mkkv")
             pol_bare = mk_srv.MongrelKVPolicy(**{**pol.__dict__, "allowed_dirs": (td,)})
             with self.assertRaises(mk_srv.MongrelKVRequestError):
                 mk_srv.validate_and_prepare_request(
                     {"mongrel_kv_page_path": "bare.mkkv"},
-                    policy=pol_bare, store=None, model_arch="muse", family="muse", is_mock=False,
+                    policy=pol_bare, store=None, model_arch="muse", family="muse", is_mock=True,
                 )
 
         # All 7 manifest_required flags block BOTH inline & handle, and all 3 hybrid envelope fingerprints are checked!
-        mhsp_raw = (self.conf / "positive/mhsp_v2_int8_g32.mhsp").read_bytes()
+        mhsp_raw = (conf / "positive/mhsp_v2_int8_g32.mhsp").read_bytes()
         mhsp_b64 = base64.b64encode(mhsp_raw).decode("ascii")
         mk = mk_srv._import_mongrelkv()
         parsed = mk.parse_mongrelkv_page(mhsp_raw)
@@ -535,7 +557,7 @@ class TestStrataMongrelKVServer(unittest.TestCase):
                 self.assertEqual(cm.exception.code, "security_violation")
 
         with tempfile.TemporaryDirectory(prefix="strata_mk_fp_") as td:
-            shutil.copy2(self.conf / "positive/mhsp_v2_int8_g32.mhsp", Path(td) / "q.mhsp")
+            shutil.copy2(conf / "positive/mhsp_v2_int8_g32.mhsp", Path(td) / "q.mhsp")
             all_reqs = (
                 {"mongrel_kv_page_path": "q.mhsp"},
                 {"mongrel_kv_page_handle": "h1"},
@@ -603,15 +625,16 @@ class TestStrataMongrelKVServer(unittest.TestCase):
                 tenant_id="bad\x00tenant", pos_offset=0, system_prompt_sha256="", vo_basis_sha256="", page_sha256_list=["aa"]
             )
 
+        conf = self._require_conf()
         with tempfile.TemporaryDirectory(prefix="strata_mk_r2_") as td:
             root = Path(td)
             allow = root / "allow"
             allow.mkdir()
-            page_mkkv = (self.conf / "security/bound_page.mkkv").read_bytes()
-            page_raw = (self.conf / "security/bound_page.raw").read_bytes()
-            page_mhsp = (self.conf / "positive/mhsp_v1.mhsp").read_bytes()
-            page_swa = (self.conf / "positive/mkkv_v1_fa_plus_22_int4.mkkv").read_bytes()
-            bfp_bytes = (self.conf / "security/mindfall_base_fingerprint.json").read_bytes()
+            page_mkkv = (conf / "security/bound_page.mkkv").read_bytes()
+            page_raw = (conf / "security/bound_page.raw").read_bytes()
+            page_mhsp = (conf / "positive/mhsp_v1.mhsp").read_bytes()
+            page_swa = (conf / "positive/mkkv_v1_fa_plus_22_int4.mkkv").read_bytes()
+            bfp_bytes = (conf / "security/mindfall_base_fingerprint.json").read_bytes()
 
             # Put unsigned mindfall_base_fingerprint.json into UNTRUSTED allowed_dir!
             (allow / "mindfall_base_fingerprint.json").write_bytes(bfp_bytes)
@@ -620,7 +643,7 @@ class TestStrataMongrelKVServer(unittest.TestCase):
             (allow / "unknown_alias.mkkv").write_bytes(page_mkkv)
             (allow / "unknown_alias.raw").write_bytes(page_raw)
             (allow / "unknown_alias.manifest.json").write_bytes(
-                (self.conf / "security/unknown_field_manifest.json").read_bytes()
+                (conf / "security/unknown_field_manifest.json").read_bytes()
             )
             # [P0-2] Untrusted page-dir mindfall_base_fingerprint.json MUST NOT satisfy policy!
             (allow / "no_bfp.mkkv").write_bytes(page_mkkv)
@@ -638,7 +661,7 @@ class TestStrataMongrelKVServer(unittest.TestCase):
             (allow / "unbound.mkkv").write_bytes(page_mkkv)
             (allow / "unbound.raw").write_bytes(page_raw)
             (allow / "unbound.manifest.json").write_bytes(
-                (self.conf / "security/unbound_hmac_manifest.json").read_bytes()
+                (conf / "security/unbound_hmac_manifest.json").read_bytes()
             )
 
             # [P0-5] Whitespace GEN command injection filename inside allowed_dir!
@@ -658,7 +681,7 @@ class TestStrataMongrelKVServer(unittest.TestCase):
                         {"mongrel_kv_page_path": bad}, policy=pol, store=None,
                         model_arch="muse" if bad.endswith(".mkkv") else "qwen4exp",
                         family="muse" if bad.endswith(".mkkv") else "qwen4",
-                        is_mock=False,
+                        is_mock=bad.endswith(".mkkv"),
                     )
                 self.assertEqual(cm.exception.code, "security_violation", f"bad code for {bad}")
 
@@ -670,7 +693,7 @@ class TestStrataMongrelKVServer(unittest.TestCase):
             with self.assertRaises(mk_srv.MongrelKVRequestError):
                 mk_srv.validate_and_prepare_request(
                     {"mongrel_kv_page_path": "swa_orig.mkkv", "mongrel_kv_pos_offset": 0},
-                    policy=pol, store=None, model_arch="muse", family="muse", is_mock=False,
+                    policy=pol, store=None, model_arch="muse", family="muse", is_mock=True,
                 )
 
             # [P0-2] Page-dir mindfall_base_fingerprint.json MUST NOT satisfy require_base_fingerprint!
@@ -682,7 +705,7 @@ class TestStrataMongrelKVServer(unittest.TestCase):
             with self.assertRaises(mk_srv.MongrelKVRequestError) as cm:
                 mk_srv.validate_and_prepare_request(
                     {"mongrel_kv_page_path": "no_bfp.mkkv"},
-                    policy=pol_bfp, store=None, model_arch="muse", family="muse", is_mock=False,
+                    policy=pol_bfp, store=None, model_arch="muse", family="muse", is_mock=True,
                 )
             self.assertEqual(cm.exception.code, "security_violation")
 
@@ -714,7 +737,7 @@ class TestStrataMongrelKVServer(unittest.TestCase):
             with self.assertRaises(mk_srv.MongrelKVRequestError) as cm:
                 mk_srv.validate_and_prepare_request(
                     {"mongrel_kv_page_path": "unbound.mkkv"},
-                    policy=pol_ub, store=None, model_arch="muse", family="muse", is_mock=False,
+                    policy=pol_ub, store=None, model_arch="muse", family="muse", is_mock=True,
                 )
             self.assertEqual(cm.exception.code, "security_violation")
 
@@ -784,6 +807,46 @@ class TestStrataMongrelKVServer(unittest.TestCase):
             os.mkfifo(k_fifo, 0o600)
             with self.assertRaises(mk_srv.MongrelKVRequestError):
                 mk_srv.load_hmac_key_file(k_fifo)
+
+            # Multi-dir SecurityViolation must fail closed immediately without falling through to dir2.
+            dir1 = root / "dir1"
+            dir2 = root / "dir2"
+            dir1.mkdir()
+            dir2.mkdir()
+            (dir2 / "q.mhsp").write_bytes(page_mhsp)
+            os.symlink(dir2 / "q.mhsp", dir1 / "q.mhsp")
+            pol_two = mk_srv.MongrelKVPolicy(allowed_dirs=(str(dir1), str(dir2)))
+            with self.assertRaises(mk_srv.MongrelKVRequestError) as cm:
+                mk_srv.validate_and_prepare_request(
+                    {"mongrel_kv_page_path": "q.mhsp"}, policy=pol_two, store=None,
+                    model_arch="qwen4exp", family="qwen4", is_mock=False,
+                )
+            self.assertEqual(cm.exception.code, "security_violation")
+
+            # Split engine (sFNX) and muse must not receive cache_salt / mongrel_kv GEN keys.
+            self.assertNotIn("cache_salt=", srv.StrataEngine.sampling_keys({"cache_salt": "tenant-a"}, split=True))
+            self.assertNotIn("cache_salt=", srv.StrataEngine.sampling_keys({"cache_salt": "tenant-a"}, muse=True))
+
+            # MKKV context budget must count pos_offset + n_tokens in _prepare and /v1/completions.
+            (allow / "bare_ctx.mkkv").write_bytes(page_mkkv)
+            pol_ctx = mk_srv.MongrelKVPolicy(allowed_dirs=(str(allow),))
+            svc_c, eng_c = self._make_service(policy=pol_ctx, model_arch="qwen4exp", family="qwen4")
+            eng_c.max_context = 64
+            svc_c.fit_max_tokens = False
+            httpd_c, port_c = _start_server(svc_c)
+            try:
+                st, err = _req(port_c, "POST", "/v1/completions", {
+                    "model": "strata-test",
+                    "prompt": "hi",
+                    "max_tokens": 16,
+                    "mongrel_kv_page_path": "bare_ctx.mkkv",
+                    "mongrel_kv_pos_offset": 48,
+                })
+                self.assertEqual(st, 400)
+                self.assertIn("context window", err["error"]["message"])
+            finally:
+                httpd_c.shutdown()
+                httpd_c.server_close()
 
 
 if __name__ == "__main__":
