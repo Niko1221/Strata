@@ -5316,9 +5316,23 @@ gr_dequant_hc_soa_up_fp32_kernel(const uint8_t* __restrict__ soa, uint16_t* __re
     out[b_glob * 32 + elem] = bf16_from_f32(d * (float) qv);
 }
 
+#ifdef STRATA_Q4_LITE
+static bool hc_l2_prefetch_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_HC_L2_PREFETCH");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    return on;
+}
+#endif
+
 // K1 Winner: LAYOUT=2 (SoA16_LDG128), STAGE=0 (inline PFS), RPW=2, WARPS=8, MINBLK=2, EVICT=1 (__ldcs), XSCACHE=1
 // 0-ULP bitwise identical to gr_down_q8_fast_kernel (exact ssp[k] += r.x*r.x + ... order!).
+#ifdef STRATA_Q4_LITE
+template <int T, bool PREFETCH_UP = false>
+#else
 template <int T>
+#endif
 __global__ void __launch_bounds__(THREADS, 2)
 gr_down_q8_soa128_kernel(GrMulti m, float* __restrict__ part, float* __restrict__ ssg) {
     constexpr int P = pow2_ceil(T);
@@ -5454,6 +5468,23 @@ gr_down_q8_soa128_kernel(GrMulti m, float* __restrict__ part, float* __restrict_
         const float v = tsum<P>(acc, lane);
         if (owner) part[((size_t) tk * Q8_NKC + kc) * PR + prow] = v;
     }
+#ifdef STRATA_Q4_LITE
+    if constexpr (PREFETCH_UP) {
+#if !defined(__HIPCC__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+        if (m.a[0].q8_up != nullptr) {
+            constexpr size_t UP_BYTES = (size_t) HC * N * (LR + LR / 16);
+            const size_t nblk = (size_t) gridDim.x * (size_t) gridDim.y;
+            const size_t bid = (size_t) blockIdx.y * (size_t) gridDim.x + (size_t) blockIdx.x;
+            const size_t chunk = ((UP_BYTES / nblk) + 127u) & ~size_t(127u);
+            const size_t off0 = bid * chunk;
+            const uint8_t* base = m.a[0].q8_up;
+            for (size_t off = (size_t) threadIdx.x * 128u; off < chunk && off0 + off < UP_BYTES; off += (size_t) THREADS * 128u) {
+                asm volatile("prefetch.global.L2 [%0];" ::"l"(base + off0 + off));
+            }
+        }
+#endif
+    }
+#endif
 }
 
 template <int T>
@@ -6081,7 +6112,15 @@ template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cud
             hc_soa128_lookup(m.a[0].q8_down) == 1 &&
             hc_soa128_lookup(m.a[0].q8_up) == 2) {
             if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);
+#ifdef STRATA_Q4_LITE
+            if (hc_l2_prefetch_enabled()) {
+                gr_down_q8_soa128_kernel<T, true><<<dim3(LR / (WARPS * 2) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
+            } else {
+                gr_down_q8_soa128_kernel<T, false><<<dim3(LR / (WARPS * 2) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
+            }
+#else
             gr_down_q8_soa128_kernel<T><<<dim3(LR / (WARPS * 2) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
+#endif
             if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*) st);
             launch_pdl(gr_mid_q8_tc_q4_fast_kernel<T>, dim3(T), dim3(THREADS), 0, st, m, part, ssg);
             launch_gr_up_soa4<T>(m, part, ssg, st);
