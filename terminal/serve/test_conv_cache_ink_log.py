@@ -94,6 +94,19 @@ class DS4Card(unittest.TestCase):
             self.assertEqual(st["parks"], 0)
             self.assertFalse(conversation_cache_view({}, [], {}, st)["enabled"])
 
+    def test_latest_snapshot_survives_a_read_that_skips_older_log_data(self):
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "engine.log"
+            unrelated = ("[strata] unrelated log line\n" * ((ConvCacheLog.READ_MAX // 28) + 100))
+            log.write_text(self.READY + self.PARK + unrelated, encoding="utf-8")
+            cache = ConvCacheLog()
+            for _ in range(2):
+                st = cache.poll(str(log), 0)
+                self.assertEqual((st["parked"], st["bytes"], st["disk_files"], st["parks"]), (2, 1234567, 1, 3))
+                view = conversation_cache_view({}, [], {}, st)
+                self.assertTrue(view["enabled"])
+                self.assertEqual((view["slots"], view["disk_mib"], view["disk_cap_mib"]), (2, 2, 4096))
+
 
 class NemochonkCard(unittest.TestCase):
     """#10571: ConvCacheLog parses [ncx] serve/conv-cache lines and conversation_cache_view reports them."""
