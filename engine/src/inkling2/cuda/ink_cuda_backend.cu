@@ -377,23 +377,75 @@ public:
 
     size_t primary_device_bytes() const override { return primary_mem_bytes_; }
 
-    // The GPU picture reader (ink_vision_cuda.cuh).  It is put on the card with the first picture and, with one GPU, taken off again after
-    // vision_idle_s seconds without one (Qwen's elastic reader); on a machine whose GPU shares the system's RAM (DGX Spark), with several GPUs or with
-    // --vision-idle-s 0 it stays once loaded.  Its room is part of the memory held back from the experts at start (init), so a card does not run out.
+    // Universal ALL-GPU Dynamic Elastic Vision (v0.2.47):
+    // 0 MiB idle VRAM at startup (zero upfront holdback from experts). On image requests, loads ViT on GPU
+    // (borrowing tail chunks from elastic_sec4/tier_vmm if needed), encodes, then IMMEDIATELY releases ViT VRAM
+    // and regrows experts back from Host RAM unless all experts are resident with >= 1 GiB spare VRAM (or UMA).
+    // If GPU OOMs even after borrowing, releases everything cleanly so ink_serve.h falls back to CPU Vision.
     bool encode_image(const ImageRec& img, std::vector<float>& out_embeds, std::string& err) override {
         if (!initialized_ || !vit_planned_ || vit_path_.empty()) return false;
         cudaSetDevice(gpu_id_);
         if (!vit_) vit_ = std::make_unique<strata::ink::InkVisionCuda>();
+        int64_t borrowed_chunks = 0;
+        const bool can_borrow = (runner_ != nullptr) && (model_.elastic_tier || model_.elastic_sec4.active());
+        if (!vit_->loaded() && can_borrow) {
+            size_t vf = 0, vt = 0;
+            if (strata::ink::ink_cuda_mem_info(&vf, &vt, gpu_id_) == cudaSuccess) {
+                const size_t need = vit_est_bytes_ > 0 ? vit_est_bytes_ : (768ull << 20);
+                if (vf < need + (64ull << 20)) {
+                    const uint64_t gran = strata::core::vmm_granularity();
+                    if (gran > 0) {
+                        const int64_t want = (int64_t)((need + (96ull << 20) - vf + gran - 1) / gran);
+                        borrowed_chunks = model_.shed_experts_to_os(want, runner_->st);
+                        if (borrowed_chunks > 0) {
+                            runner_->drop_all_graphs();
+                            std::fprintf(stderr, "[InkCUDA] elastic vision borrow: shed %.0f MiB of cold experts to OS\n",
+                                         (double)(borrowed_chunks * (int64_t)gran) / 1048576.0);
+                        }
+                    }
+                }
+            }
+        }
+        auto restore_borrowed = [&]() {
+            if (borrowed_chunks > 0 && runner_) {
+                const int64_t regrown = model_.regrow_experts(borrowed_chunks, /*allow_os=*/true, runner_->st);
+                if (regrown > 0) {
+                    runner_->drop_all_graphs();
+                    const uint64_t gran = strata::core::vmm_granularity();
+                    std::fprintf(stderr, "[InkCUDA] elastic vision restore: regrew %.0f MiB of experts Host RAM -> GPU\n",
+                                 (double)(regrown * (int64_t)gran) / 1048576.0);
+                }
+                borrowed_chunks = 0;
+            }
+        };
         if (!vit_->loaded()) {
             const double t0 = strata::ink::now_s();
-            if (!vit_->load(vit_path_, gpu_id_, err)) { vit_->release(); return false; }
+            if (!vit_->load(vit_path_, gpu_id_, err)) {
+                vit_->release();
+                (void)cudaGetLastError();
+                restore_borrowed();
+                return false;
+            }
             std::fprintf(stderr, "[InkCUDA] picture reader put on the card: %.0f MiB of weights in %.2f s (%s)\n", (double)vit_->weight_bytes() / 1048576.0,
                          strata::ink::now_s() - t0, vit_->precision() == strata::ink::VitPrec::TC2 ? "BF16 tensor cores, two-part activation" :
                          (vit_->precision() == strata::ink::VitPrec::BF16 ? "BF16 tensor cores" : "FP32"));
         }
         const bool ok = vit_->encode(img, out_embeds, err);
         vit_last_ = std::chrono::steady_clock::now();
-        if (!ok) vit_->release();    // a picture that did not fit: give everything back, the CPU reader reads it
+        size_t vf_post = 0, vt_post = 0;
+        const bool have_mem = (strata::ink::ink_cuda_mem_info(&vf_post, &vt_post, gpu_id_) == cudaSuccess);
+        const bool warm_keep = ok && borrowed_chunks == 0 &&
+                               (primary_integrated_ ||
+                                (model_.n_host_experts == 0 && have_mem && vf_post >= vit_->weight_bytes() + (1ull << 30)));
+        if (!ok || !warm_keep) {
+            const double mib = (double)vit_->weight_bytes() / 1048576.0;
+            vit_->release();
+            (void)cudaGetLastError();
+            if (ok) {
+                std::fprintf(stderr, "[InkCUDA] elastic vision release: freed %.0f MiB immediately (0 MiB idle)\n", mib);
+            }
+            restore_borrowed();
+        }
         return ok;
     }
     int idle_release_in_ms() const override {
@@ -682,11 +734,14 @@ public:
         const bool build_screen = plan_in.build_screen;
         size_t min_reserve_bytes = plan.min_reserve_bytes;
         const auto& opt5060 = *plan_in.c5060;
-        // The GPU picture reader (ink_vision_policy.h: 24 GB or more, or --vision-reader gpu): its weights and the working buffers of a 1,024-token picture
-        // come out of the experts' budget like the KV and the workspace do, so the card is not filled to the last byte before the first picture.
+        // Universal ALL-GPU Dynamic Elastic Vision (ink_vision_policy.h): 0 MiB held back from experts at startup.
+        // Vision loads on demand on GPU (borrowing tail VRAM from elastic experts if needed) and releases immediately
+        // after encoding unless all experts fit with >= 1 GiB spare VRAM (or UMA).
         primary_mem_bytes_ = prop.totalGlobalMem;
+        primary_integrated_ = (prop.integrated != 0);
         vit_planned_ = false;
         vit_elastic_ = false;
+        vit_est_bytes_ = 0;
         vit_path_.clear();
         vit_idle_s_ = ink2::vision_idle_seconds(opts.vision_idle_s);
         if (!opts.vision_path.empty()) {
@@ -699,13 +754,11 @@ public:
                 vit_planned_ = true;
                 vit_path_ = opts.vision_path;
                 const bool shares_ram = prop.integrated != 0;
-                vit_elastic_ = (all_gpus.size() == 1) && !shares_ram && opts.vision_idle_s != 0;
-                const size_t room = (size_t)vinfo.sec1_len + strata::ink::InkVisionCuda::activation_bytes(
-                                        vinfo.c, 1024, strata::ink::InkVisionCuda::default_precision(sm_cc)) + (64ull << 20);
-                min_reserve_bytes += room;
-                std::fprintf(stderr, "[InkCUDA] picture reader on the card: %.0f MiB held back from the experts (weights + a 1,024-token picture); %s\n",
-                             (double)room / 1048576.0,
-                             vit_elastic_ ? "it is put on the card with the first picture and taken off after the idle time" : "it stays on the card once loaded");
+                vit_elastic_ = !shares_ram && opts.vision_idle_s != 0;
+                vit_est_bytes_ = (size_t)vinfo.sec1_len + strata::ink::InkVisionCuda::activation_bytes(
+                                     vinfo.c, 1024, strata::ink::InkVisionCuda::default_precision(sm_cc)) + (64ull << 20);
+                std::fprintf(stderr, "[InkCUDA] picture reader: elastic GPU on demand (0 MiB idle reserve; weights+work ~%.0f MiB)\n",
+                             (double)vit_est_bytes_ / 1048576.0);
             }
         }
 
@@ -3012,8 +3065,10 @@ private:
 
     strata::ink::InkCudaModel model_;
     size_t primary_mem_bytes_ = 0;
+    bool primary_integrated_ = false;
     bool vit_planned_ = false;
     bool vit_elastic_ = false;
+    size_t vit_est_bytes_ = 0;
     double vit_idle_s_ = 120.0;
     std::string vit_path_;
     std::unique_ptr<strata::ink::InkVisionCuda> vit_;

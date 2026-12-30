@@ -30,6 +30,7 @@ std::atomic<std::uint64_t> g_q6_packed_calls{0};
 std::atomic<std::uint64_t> g_q4_packed_calls{0};
 std::atomic<std::uint64_t> g_hc_pre_v2_calls{0};
 std::atomic<std::uint64_t> g_hc_post_v2_calls{0};
+std::atomic<std::uint64_t> g_hc_transition_v2_calls{0};
 std::atomic<std::uint64_t> g_r4_repack_blocks{0};
 std::atomic<std::uint64_t> g_r4_mmvq_calls{0};
 
@@ -950,6 +951,121 @@ __global__ void __launch_bounds__(256) k_bf16_to_f32(const uint16_t* __restrict_
 }
 
 // ===============================================================================================================
+// 2B. W2-4: 32-CTA Parallel `k_hc_post_pre_partial_32` Register Fusion (Attention->FFN transition)
+//     Each of 32 CTAs computes L2-broadcast `inv_y` over 12 KiB `y_attn`, updates its 1/32 slice of all
+//     4 streams in registers, writes `next_out` ONCE, and projects `ffn_hc_fn` in parallel across 32 SMs!
+//     Eliminates the `hc_post_rms_v2` launch & 48 KiB HBM reload per layer with ZERO single-SM bottleneck!
+// ===============================================================================================================
+__device__ __forceinline__ int warp_sum_s32(int v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    return __reduce_add_sync(0xFFFFFFFFu, v);
+#else
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, o);
+    return v;
+#endif
+}
+
+template <bool BF16_FN>
+__global__ void __launch_bounds__(128, 6) k_hc_post_pre_partial_32(
+    const float* __restrict__ y_attn, const float* __restrict__ pan_w,
+    const float* __restrict__ res_in, const float* __restrict__ post_attn,
+    const void* __restrict__ ffn_fn, float* __restrict__ next_out,
+    float* __restrict__ partials, int hidden, int n_out, float rms_eps) {
+    __shared__ float sw[4][9];
+    const int bid = static_cast<int>(blockIdx.x);
+    const int tok = static_cast<int>(blockIdx.y);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    const int h4 = hidden >> 2;
+    const int hc_width = hidden * 4;
+
+    const float4* y4 = reinterpret_cast<const float4*>(y_attn + static_cast<std::int64_t>(tok) * hidden);
+    const float4* w4 = pan_w ? reinterpret_cast<const float4*>(pan_w) : nullptr;
+    const float4* res4 = reinterpret_cast<const float4*>(res_in + static_cast<std::int64_t>(tok) * hc_width);
+    float4* nxt4 = reinterpret_cast<float4*>(next_out + static_cast<std::int64_t>(tok) * hc_width);
+    partials += static_cast<std::int64_t>(tok) * kHcV2Splits * 9;
+
+    // 1. Redundant L2-hot RMS norm of y_attn (12 KiB, 6 float4 loads/thread -> ~0.15 us!)
+    float ssq_y = 0.0f;
+    for (int i = tid; i < h4; i += 128) {
+        const float4 v = __ldg(y4 + i);
+        ssq_y = __fmaf_rn(v.x, v.x, __fmaf_rn(v.y, v.y, __fmaf_rn(v.z, v.z, __fmaf_rn(v.w, v.w, ssq_y))));
+    }
+    ssq_y = butterfly_sum(ssq_y);
+    if (lane == 0) sw[wid][0] = ssq_y;
+    __syncthreads();
+    const float tot_y = (sw[0][0] + sw[1][0]) + (sw[2][0] + sw[3][0]);
+    const float inv_y = __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(__fdiv_rn(tot_y, static_cast<float>(hidden)), rms_eps)));
+
+    // 2. Own 1/32 slice of hidden (h4 / 32 float4s): update 4 streams in registers, write next_out ONCE,
+    //    and immediately accumulate ssq_x + dot[0..7] against ffn_hc_fn across all 32 SMs in parallel!
+    const float4 pa = __ldg(reinterpret_cast<const float4*>(post_attn + static_cast<std::int64_t>(tok) * 4));
+    const float p_arr[4] = {pa.x, pa.y, pa.z, pa.w};
+    const int per_blk = (h4 + kHcV2Splits - 1) / kHcV2Splits;
+    const int i0 = bid * per_blk;
+    const int i1 = min(h4, i0 + per_blk);
+
+    float ssq_x = 0.0f;
+    float dot[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    for (int i = i0 + tid; i < i1; i += 128) {
+        float4 yn = __ldg(y4 + i);
+        yn.x = __fmul_rn(yn.x, inv_y); yn.y = __fmul_rn(yn.y, inv_y);
+        yn.z = __fmul_rn(yn.z, inv_y); yn.w = __fmul_rn(yn.w, inv_y);
+        if (w4) {
+            const float4 nw = __ldg(w4 + i);
+            yn.x = __fmul_rn(yn.x, nw.x); yn.y = __fmul_rn(yn.y, nw.y);
+            yn.z = __fmul_rn(yn.z, nw.z); yn.w = __fmul_rn(yn.w, nw.w);
+        }
+#pragma unroll
+        for (int ih = 0; ih < 4; ++ih) {
+            const int col4 = ih * h4 + i;
+            const float4 r4 = __ldg(res4 + col4);
+            const float4 xv = make_float4(
+                __fmaf_rn(yn.x, p_arr[ih], r4.x),
+                __fmaf_rn(yn.y, p_arr[ih], r4.y),
+                __fmaf_rn(yn.z, p_arr[ih], r4.z),
+                __fmaf_rn(yn.w, p_arr[ih], r4.w));
+            nxt4[col4] = xv;
+            ssq_x = __fmaf_rn(xv.x, xv.x, __fmaf_rn(xv.y, xv.y, __fmaf_rn(xv.z, xv.z, __fmaf_rn(xv.w, xv.w, ssq_x))));
+#pragma unroll
+            for (int o = 0; o < 8; ++o) {
+                if (o < n_out) {
+                    float4 wv;
+                    if constexpr (BF16_FN) {
+                        const uint2 raw = __ldg(reinterpret_cast<const uint2*>(
+                            static_cast<const uint16_t*>(ffn_fn) + static_cast<std::int64_t>(o) * hc_width) + col4);
+                        wv.x = __uint_as_float(raw.x << 16);
+                        wv.y = __uint_as_float(raw.x & 0xFFFF0000u);
+                        wv.z = __uint_as_float(raw.y << 16);
+                        wv.w = __uint_as_float(raw.y & 0xFFFF0000u);
+                    } else {
+                        wv = __ldg(reinterpret_cast<const float4*>(
+                            static_cast<const float*>(ffn_fn) + static_cast<std::int64_t>(o) * hc_width) + col4);
+                    }
+                    dot[o] = __fmaf_rn(wv.x, xv.x, __fmaf_rn(wv.y, xv.y, __fmaf_rn(wv.z, xv.z, __fmaf_rn(wv.w, xv.w, dot[o]))));
+                }
+            }
+        }
+    }
+
+    ssq_x = butterfly_sum(ssq_x);
+#pragma unroll
+    for (int o = 0; o < 8; ++o) dot[o] = butterfly_sum(dot[o]);
+    if (lane == 0) {
+        sw[wid][8] = ssq_x;
+#pragma unroll
+        for (int o = 0; o < 8; ++o) sw[wid][o] = dot[o];
+    }
+    __syncthreads();
+    if (tid < 9) {
+        partials[bid * 9 + tid] = sw[0][tid] + sw[1][tid] + sw[2][tid] + sw[3][tid];
+    }
+}
+
+// ===============================================================================================================
 // 3. Optional Fast GPU-Only RepackR4Block (alignas(16), 144 B/256) + Zero-LUT __byte_perm Decode GEMV
 // ===============================================================================================================
 __device__ __forceinline__ uint32_t r4_enc_iq2(uint8_t mag, bool neg) {
@@ -1522,6 +1638,44 @@ bool hc_state_bf16_to_f32(const std::uint16_t* src_bf16, float* dst_f32, std::si
     return cudaGetLastError() == cudaSuccess;
 }
 
+bool hc_transition_fused_v2(const float* y_attn, const float* post_attn_norm_w,
+                            const float* residual_in, const float* post_attn_gates,
+                            const void* ffn_hc_fn, int ffn_hc_fn_type,
+                            const float* ffn_hc_scale, const float* ffn_hc_base,
+                            const float* ffn_norm_w,
+                            int hidden, int n_tok, int n_out,
+                            float rms_eps, float hc_eps, float magnitude,
+                            void* scratch,
+                            float* next_state_out, float* ffn_mixes_out,
+                            float* ffn_post_out, float* ffn_reduced_out,
+                            void* ffn_q8_out, void* stream) {
+    if (!y_attn || !residual_in || !post_attn_gates || !ffn_hc_fn || !ffn_hc_scale ||
+        !ffn_hc_base || !scratch || !next_state_out || !ffn_reduced_out || !stream) return false;
+    if ((ffn_hc_fn_type != kTypeF32 && ffn_hc_fn_type != kTypeBF16) ||
+        n_tok < 1 || n_tok > 16 || (n_out != 4 && n_out != 8) ||
+        hidden <= 0 || (hidden & 31) != 0 || hidden > 4096) return false;
+    const auto st = static_cast<cudaStream_t>(stream);
+    const std::size_t rb = act_row_size(hidden);
+    const std::size_t dsz = row_dsz(hidden);
+    float* partials = static_cast<float*>(scratch);
+    if (ffn_hc_fn_type == kTypeBF16) {
+        k_hc_post_pre_partial_32<true><<<dim3(kHcV2Splits, static_cast<unsigned>(n_tok)), 128, 0, st>>>(
+            y_attn, post_attn_norm_w, residual_in, post_attn_gates, ffn_hc_fn,
+            next_state_out, partials, hidden, n_out, rms_eps);
+    } else {
+        k_hc_post_pre_partial_32<false><<<dim3(kHcV2Splits, static_cast<unsigned>(n_tok)), 128, 0, st>>>(
+            y_attn, post_attn_norm_w, residual_in, post_attn_gates, ffn_hc_fn,
+            next_state_out, partials, hidden, n_out, rms_eps);
+    }
+    k_hc_pre_finish_norm_q8_v2<<<static_cast<unsigned>(n_tok), 512, 0, st>>>(
+        next_state_out, partials, ffn_hc_scale, ffn_hc_base, ffn_norm_w,
+        ffn_mixes_out, ffn_post_out, ffn_reduced_out, static_cast<char*>(ffn_q8_out),
+        hidden, n_out, rms_eps, hc_eps, magnitude, rb, dsz);
+    if (cudaGetLastError() != cudaSuccess) return false;
+    g_hc_transition_v2_calls.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
 bool repack_iq_to_r4_v2(int src_gguf_type, const void* src_raw, RepackR4Block* dst_r4,
                         std::int64_t total_blocks, void* stream) {
     if (!src_raw || !dst_r4 || !stream || total_blocks <= 0) return false;
@@ -1566,6 +1720,7 @@ DensePackedHcV2Stats dense_packed_hc_v2_stats() noexcept {
         g_q4_packed_calls.load(std::memory_order_relaxed),
         g_hc_pre_v2_calls.load(std::memory_order_relaxed),
         g_hc_post_v2_calls.load(std::memory_order_relaxed),
+        g_hc_transition_v2_calls.load(std::memory_order_relaxed),
         g_r4_repack_blocks.load(std::memory_order_relaxed),
         g_r4_mmvq_calls.load(std::memory_order_relaxed),
     };
@@ -1577,6 +1732,7 @@ void dense_packed_hc_v2_stats_reset() noexcept {
     g_q4_packed_calls.store(0, std::memory_order_relaxed);
     g_hc_pre_v2_calls.store(0, std::memory_order_relaxed);
     g_hc_post_v2_calls.store(0, std::memory_order_relaxed);
+    g_hc_transition_v2_calls.store(0, std::memory_order_relaxed);
     g_r4_repack_blocks.store(0, std::memory_order_relaxed);
     g_r4_mmvq_calls.store(0, std::memory_order_relaxed);
 }

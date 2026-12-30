@@ -50,5 +50,10 @@
  "tl38": "It can also open {0}, which is closed to the assistant.",
  "tl39": "This includes {0}, which is closed to the assistant.",
  "tl40": "Left out, because it is closed to the assistant: {0}",
- "tl41": "It goes through links or very many folders. One of them can be closed to the assistant."
+ "tl41": "It goes through links or very many folders. One of them can be closed to the assistant.",
+ "tlsh01": "Command shell",
+ "tlsh02": "How the assistant runs commands on Windows. Automatic runs developer tools directly or via cmd.exe and falls back to PowerShell when needed.",
+ "tlsh03": "Automatic (recommended)",
+ "tlsh04": "Git Bash (when installed)",
+ "tlsh05": "Command Prompt (cmd.exe)"
 }

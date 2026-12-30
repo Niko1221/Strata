@@ -193,7 +193,7 @@ GSQRCO_BUILD_CREDIT = {
     for b in GSQRCO_BUILDS
 }
 BUILD_CREDIT.update(GSQRCO_BUILD_CREDIT)
-GSQRCO_VISION_GPU_MIN_GIB = 24.0    # unified with VISION_GPU_MIN_GIB (24 GiB; >=23 GiB w/ 1 GiB slack): CPU (0 VRAM) on <23 GiB discrete cards, GPU on >=24 GB / UMA (matches App & standing rule; #11378 auto CPU fallback protects GPU OOM)
+GSQRCO_VISION_GPU_MIN_GIB = 0.0     # v0.2.47 ALL-GPU Dynamic Elastic Vision (0.00 GiB idle VRAM): GPU default on all GPUs + UMA; explicit --vision-mode cpu always wins
 ALL_BUILDS = GSQRCO_BUILDS + BUILDS
 ALL_MODEL_FILES = {**GSQRCO_MODEL_FILES, **MODEL_FILES}
 ALL_FILES = {**GSQRCO_FILES, **FILES}
@@ -253,12 +253,10 @@ TIER_ABOUT = {"auto": "Strata chooses from your video memory, RAM and disk", "vr
 KV_FORMATS = ("bf16", "q8_0", "q4_0")        # what strata-nemochonk --kv takes (PR #10138 engine, nc_main.cpp); the pack ABI's fp8 / k8v4 are not parsed by it
 DEFAULT_KV = "bf16"
 BACKENDS = ("cuda", "hip", "metal", "sycl")
-#: The Metal engine (nc/metal 0048114509, frozen): its own program `strata-nemochonk-metal` (`--version` says "strata-nemochonk-metal <version>", which shape_engine's check accepts: it starts with
-#: strata-nemochonk), the kernel library nc_kernels.metallib beside it.  It speaks serve's `--serve` line protocol only (INFO ... backend=metal, READY <ctx> stop, GEN / STOP / QUIT; no HTTP --port), reads
-#: NO pictures (no --mmproj, no image= key), has no logprobs; one memory pool (a Mac's unified memory).  Since sp/metal (12-19) its --serve drafts with the DMTP5 shard when it is given
-#: `--spec-pack DMTP5.strata` (greedy, the answer is the plain answer; it backs off to plain decoding when drafting loses).  Its flags: nemochonk_fit.METAL_ENGINE_FLAGS.
+#: The Metal engine (`strata-nemochonk-metal`): speaks serve's `--serve` line protocol (INFO ... backend=metal, READY <ctx> stop hold, GEN / STOP / QUIT; no HTTP --port),
+#: supports DMTP5 drafting (`--spec-pack DMTP5.strata`) and Pixtral vision (`--vision Vision.strata`, `#11505` / `#12287`). Its flags: nemochonk_fit.METAL_ENGINE_FLAGS.
 METAL_EXE = "strata-nemochonk-metal"
-METAL_NO_PICTURES_WORDS = "pictures are not on the Mac yet"
+METAL_NO_PICTURES_WORDS = "pictures are not on the Mac yet"  # legacy constant retained for backwards imports; Metal supports --vision (#11505, #12287)
 METAL_NO_DRAFTING_WORDS = "drafting is off (--mtp on turns it on; it needs the 1 GiB DMTP5 file)"
 METAL_DRAFTING_WORDS = "drafting (DMTP5) is on: the 1 GiB DMTP5 file drafts, the answers stay the same (--mtp off turns it off)"
 #: THE switch (coordinator, 2026-12-18): which engine backends this release SHIPS a package for, per platform row of the feed.  Control, the launcher, setup, the model table (strata_mcp.py) and the app's fit
@@ -274,15 +272,15 @@ SHIPPED_BACKENDS = {
     "macos-arm64": {"cuda": False, "hip": False, "sycl": False, "metal": True},        # 0.2.35: Apple Silicon (Metal 4 kernels: macOS METAL_MIN_MACOS or newer)
 }
 BACKENDS_ENV = "STRATA_NEMOCHONK_BACKENDS"
-#: The Metal kernel library is Metal 4 (AIR v28): it loads on macOS 26 and later; 27 is the oldest release that was tested (27.3, 27.4).  An older Mac is not offered NemoChonk.
-METAL_MIN_MACOS = 27
+#: The Metal kernel library is Metal 4 (AIR v28): requires macOS 26+ (Metal 4). An older macOS is not offered NemoChonk.
+METAL_MIN_MACOS = 26
 #: What a Mac can give the Metal engine (rc0235 measurement, m1002 M5 Max 128 GiB / m1001 M4 32 GiB, 12-19): Metal's recommendedMaxWorkingSetSize is 0.78 to 0.84 of the RAM and the engine's whole pack (Ultra 47.2 GiB,
 #: Compact 35.5 GiB) plus the drafter, KV and scratch (peak 54 to 57 GiB for Ultra, 42 to 45 GiB for Compact) has to sit under it; the engine maps each pack section as ONE Metal buffer (Ultra's expert section is
 #: 42.2 GiB, Compact's 30.7 GiB) and maxBufferLength is 0.585 to 0.63 of the RAM.  So a Mac's pool is at most this fraction of its RAM less this headroom: Ultra from 96 GB, Compact from 64 GB.
 METAL_WORKING_SET_FRACTION = 0.75
 METAL_HEADROOM_GIB = 3.0
 NOT_SHIPPED_WORDS = ("NemoChonk-Nano-95B-A7B has no engine for {backend} on {platform} in this release yet; it is coming in a later version. "
-                     "It runs on an NVIDIA or AMD card (Windows or Linux), an Intel Arc B70 (Windows or Linux), a DGX Spark or an Apple Silicon Mac.")
+                     "It runs on an NVIDIA or AMD card (Windows or Linux), an Intel Arc B70 (Windows or Linux), a DGX Spark or an Apple Silicon Mac (requires macOS 26+ (Metal 4)).")
 
 
 def platform_key(platform: str | None = None, machine: str | None = None) -> str:
@@ -369,6 +367,8 @@ SYCL_LATER_WORDS = "Coming in a later version."
 def not_shipped_words(backend: str | None, platform: str | None = None, machine: str | None = None) -> str:
     if str(backend or "").lower() == "sycl":
         return SYCL_LATER_WORDS
+    if str(backend or "").lower() == "metal" and platform_key(platform, machine) == "macos-arm64" and 0 < macos_major() < METAL_MIN_MACOS:
+        return f"NemoChonk-Nano-95B-A7B on Apple Silicon requires macOS {METAL_MIN_MACOS}+ (Metal 4)."
     names = {"cuda": "an NVIDIA card", "hip": "an AMD card", "sycl": "an Intel Arc card", "metal": "a Mac"}
     return NOT_SHIPPED_WORDS.format(backend=names.get(str(backend or "cuda"), str(backend)), platform=platform_key(platform, machine))
 #: DMTP-5 drafting (the 1.00 GiB DMTP5 shard) is OFF by default: the release decision of 2026-12-18 21:15 (coordinator): drafting is net slower on every measured device (RTX PRO 6000 131.6 -> 109.6 tok/s,
@@ -405,9 +405,9 @@ DRAFT_DEFAULT_MIN_VRAM_GIB = {
 DRAFT_BW_BIG_MIN_SMS = 160                       # ncx_arch.hpp classify_arch: sm_120 with >= 160 SMs is BW_BIG
 DRAFT_BW_BIG_NAMES = ("rtx 5090", "rtx pro 6000")   # the GB202 cards (170 / 188 SMs): nvidia-smi gives no SM count, the name does
 DRAFT_MIN_RESIDENT = 0.40                        # legacy plain-start speculative vision hold threshold
-#: the video memory a drafting start keeps free beside the engine's own plan: Fast Partial-MTP (0.31-0.34 GiB) -> 0.35 GiB, and when pictures are read on the card, 1.9 GiB.
+#: the video memory a drafting start keeps free beside the engine's own plan: Fast Partial-MTP (0.31-0.34 GiB) -> 0.35 GiB; dynamic elastic Vision uses 0.00 GiB idle VRAM.
 DRAFT_HOLD_DMTP5_GIB = 0.35
-DRAFT_HOLD_VISION_GIB = 1.9
+DRAFT_HOLD_VISION_GIB = 0.0
 #: what a start says when drafting would be on by default but the shard is not on the disk (a model installed by 0.2.35, before drafting was a default): it starts plain, never fails
 DRAFT_NOT_DOWNLOADED_WORDS = ("Drafting: off for this start - this model was set up before drafting was on by default on this card; "
                               "`strata launch --mtp on` (or installing the model again) turns it on and downloads the 1 GiB drafter file once if it is not there.")
@@ -516,9 +516,9 @@ def drafting_hold_gib(vision_on_gpu: bool = False) -> float:
 
 # ---- the memory the person's "Computer use" choice keeps free (owner rule 2026-12-19 03:40, the same rule as Qwen4: qwen4_family.RAM_RESERVE_* / VRAM_RESERVE_WORK_MIB) ----
 #: "Full performance" (the default): ALL video memory goes to experts (the engine keeps its own small driver margin, ENGINE_VRAM_MARGIN_GIB), the rest of the experts are pinned in RAM and the system keeps
-#: RAM_RESERVE_SYSTEM_MIB.  "Leave room for my work": a fifth of the RAM stays free (RAM_KEEP_MIN_GIB to RAM_KEEP_MAX_GIB, as the app's ramKeepGib in native-resources.mjs) and NO video memory is held back
-#: (VRAM_RESERVE_WORK_MIB = 0).  Video memory is held back ONLY by the person's own "GPU memory for other apps" number (`vram_reserve_mib`).  The person's own RAM reserve (STRATA_RAM_KEEP_GIB) wins over
-#: both profiles.  app/host/server/nemochonk.mjs mirrors the numbers (the host test parses this file and pins them).
+#: RAM_RESERVE_SYSTEM_MIB.  "Leave room for my work": a fifth of the RAM stays free (RAM_KEEP_MIN_GIB to RAM_KEEP_MAX_GIB, as the app's ramKeepGib in native-resources.mjs) and display GPUs hold back
+#: VRAM_RESERVE_WORK_MIB (1536 MiB on <=16 GB, VRAM_RESERVE_WORK_LARGE_MIB = 1024 MiB above 16 GB).  An explicit "GPU memory for other apps" number (`vram_reserve_mib`) or RAM reserve (STRATA_RAM_KEEP_GIB)
+#: wins over both profiles.  app/host/server/nemochonk.mjs mirrors the numbers (the host test parses this file and pins them).
 RAM_RESERVE_SYSTEM_MIB = 2048
 RAM_RESERVE_WORK_FRACTION = 0.2
 RAM_KEEP_MIN_GIB = 5
@@ -619,11 +619,10 @@ def vram_cap_gib(card_gib, reserve_mib=None, hold_gib=0.0):
         return None
     cap = card - max(0.0, mib) / 1024.0 - max(0.0, hold)
     return round(cap, 2) if cap >= VRAM_CAP_MIN_GIB else None
-#: Where the Vision shard (the Pixtral picture encoder, 1.62 GiB) runs: discrete cards under VISION_GPU_MIN_GIB (24 GiB, >=23 GiB with 1 GiB slack) read pictures on the processor
-#: (0 VRAM on 8/12/16/20/22 GB cards), while unified-memory PCs (Strix Halo, Mac, DGX Spark) and >=24 GB cards (RTX 3090/4090/5090, R9700, Arc B70, workstation cards)
-#: default to GPU (matching Desktop App and standing Strata Vision policy, with #11378 automatic CPU fallback on GPU vision OOM).  A person's own choice always wins.
+#: Where the Vision shard (the Pixtral picture encoder, 1.62 GiB) runs: v0.2.47 ALL-GPU Dynamic Elastic Vision defaults to GPU on ALL discrete GPUs and unified-memory PCs
+#: (0.00 GiB idle VRAM, borrowing expert-tail VRAM on demand and restoring immediately; #11378 automatic 70%-capped CPU fallback on GPU OOM). A person's own choice always wins.
 VISION_DEVICES = ("auto", "cpu", "gpu")
-VISION_GPU_MIN_GIB = 24.0
+VISION_GPU_MIN_GIB = 0.0
 VISION_DEVICE_KEY = "nemochonk_vision_device"          # the run config's word: "cpu" | "gpu" (what the plan decided or the person chose; the app reads it)
 VISION_RAM_KEY = "nemochonk_vision_ram_gib"            # the RAM the picture reader takes on the processor (0 on the card)
 VISION_DEVICE_ENV = "STRATA_NEMOCHONK_VISION_DEVICE"   # cpu | gpu: overrides the plan's choice for a start

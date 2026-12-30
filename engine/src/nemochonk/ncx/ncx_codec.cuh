@@ -5,6 +5,9 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#if defined(__CUDA_ARCH_FEAT_SM121_ALL)
+#include <cuda_fp4.h>
+#endif
 #if !defined(STRATA_USE_HIP)
 #include "strata/kernels/dp4a.hpp"
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 610)
@@ -213,8 +216,15 @@ __device__ __forceinline__ float sb_dot_x(int code, const SbRaw& r, const float 
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const uint32_t byte = (r.a >> (8 * j)) & 0xFFu;
+#if defined(__CUDA_ARCH_FEAT_SM121_ALL)
+            // GB10 (121a-real): both E2M1 weights are exact in half. Keep the FP32 FMA order.
+            const float2 w = __half22float2(__half2(__nv_cvt_fp4x2_to_halfraw2(byte, __NV_E2M1)));
+            acc = fmaf(w.x, xv[2 * j], acc);
+            acc = fmaf(w.y, xv[2 * j + 1], acc);
+#else
             acc = fmaf(e2m1_val(byte & 15), xv[2 * j], acc);
             acc = fmaf(e2m1_val(byte >> 4), xv[2 * j + 1], acc);
+#endif
         }
         return acc * r.eff;
     }

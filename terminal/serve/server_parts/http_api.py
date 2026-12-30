@@ -1030,10 +1030,22 @@ def _component_exe(reference: str, cfg: dict) -> str:
     """The engine a run config names as "component:strata-engine". No engine for this PC is a clear notice and exit 5;
     the server never goes looking on the internet for one (strata_control/engine_component.py)."""
     try:
-        return engine_component.expand(reference, cfg)
+        exe = engine_component.expand(reference, cfg)
     except engine_component.EngineMissing as e:
         print(f"[strata] {e}", file=sys.stderr, flush=True)
         raise SystemExit(e.exit_code) from None
+    # #12158: In dual-binary CUDA `strata-hy4` shape packages (`strata-hy4` for legacy SQ `.strata` packs +
+    # `strata-hy4-gguf` for Hy4.1-Flash GGUF), route `arch="hy4-flash"` GGUF configs transparently to the
+    # `strata-hy4-gguf` sibling while legacy `.strata` configs keep `strata-hy4`.
+    if isinstance(cfg, dict) and cfg.get("arch") == "hy4-flash":
+        try:
+            from strata_control import hy4_flash
+            sib = hy4_flash.gguf_sibling_of(exe)
+            if sib is not None:
+                return str(sib)
+        except Exception:  # noqa: BLE001
+            pass
+    return exe
 
 
 def undeclared_tool_calls_setting(cfg: dict) -> str:

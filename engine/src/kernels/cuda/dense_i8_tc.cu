@@ -7401,6 +7401,9 @@ bool dense_i8_tc_mmvq(int ggml_type, const void* weights, const void* x_q8_1, fl
 bool dense_i8_tc_mmvq_exact_r97(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                                 int n_in, int n_out, int T, void* stream) {
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+#ifdef STRATA_Q4_LITE
+    if (ggml_type == kTypeQ8_0 && native_q8_0_is_inplace(weights)) return false;
+#endif
     if (strata::core::kqp_amd_wmma_dense()) {
         if (r97_dense::launch_kqp_exact_hip(ggml_type, weights, x_q8_1, y, n_in, n_out, T, static_cast<cudaStream_t>(stream)))
             return true;
@@ -7444,6 +7447,9 @@ bool dense_i8_tc_mmvq_multi_r97(const DenseI8SegR97* segs, int n_segs, const voi
     for (int i = 0; i < n_segs; ++i) {
         if (!dense_i8_tc_type_ok(segs[i].ggml_type) || segs[i].weights == nullptr ||
             segs[i].out == nullptr || segs[i].n_out < 16) return false;
+#ifdef STRATA_Q4_LITE
+        if (segs[i].ggml_type == kTypeQ8_0 && native_q8_0_is_inplace(segs[i].weights)) return false;
+#endif
         p.type[i] = segs[i].ggml_type;
         p.w[i] = reinterpret_cast<const uint8_t*>(segs[i].weights);
         p.out[i] = segs[i].out;
@@ -7502,6 +7508,9 @@ bool dense_i8_tc_mmvq_multi_r97(const DenseI8SegR97* segs, int n_segs, const voi
 bool dense_i8_tc_mmvq_pair_exact_r97(int ggml_type, const void* w1, const void* w2, const void* x_q8_1,
                                      float* y1, float* y2, int n_in, int n_out, int T, void* stream) {
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+#ifdef STRATA_Q4_LITE
+    if (ggml_type == kTypeQ8_0 && (native_q8_0_is_inplace(w1) || native_q8_0_is_inplace(w2))) return false;
+#endif
     if (strata::core::kqp_amd_wmma_dense()) {
         if (r97_dense::launch_kqp_pair_exact_hip(ggml_type, w1, w2, x_q8_1, y1, y2, n_in, n_out, T, static_cast<cudaStream_t>(stream)))
             return true;

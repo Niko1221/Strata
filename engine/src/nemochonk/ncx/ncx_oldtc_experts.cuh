@@ -246,6 +246,278 @@ __global__ void __launch_bounds__(128) k_expert_w2_h(const ExpDesc* __restrict__
 #endif
 }
 
+// ---- sm_70: 128 weight rows x 64 pairs per block, K tiles of 64, persistent over the work items of the experts this table holds ----
+// The w1 epilogue applies the clamped relu^2 (+ FWHT128 when the w2 matrix is rotated) and writes the FP16 activation that w2 reads,
+// so k_expert_act and the FP32 h / a round trip disappear. Same FP16 operands, same k16 order and FP32 accumulation as the kernels above:
+// bit-identical outputs.
+#define NCX_MTH2 64
+
+__global__ void k_group_pairs_h2(const ExpDesc* __restrict__ tab, const int* __restrict__ ids, int np, int* __restrict__ order, int* __restrict__ wl_e,
+                                 int* __restrict__ wl_s, int* __restrict__ wl_c, int* __restrict__ ng_out) {
+    __shared__ int cnt[512], start[512], fill[512], gstart[512];
+    __shared__ unsigned char on[512];
+    const int tid = threadIdx.x;
+    for (int e = tid; e < 512; e += blockDim.x) {
+        cnt[e] = 0;
+        fill[e] = 0;
+        on[e] = tab[e].base != nullptr;
+    }
+    __syncthreads();
+    for (int i = tid; i < np; i += blockDim.x) {
+        const int e = ids[i];
+        if (on[e]) atomicAdd(&cnt[e], 1);
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int s = 0, g = 0;
+        for (int e = 0; e < 512; ++e) {
+            start[e] = s;
+            s += cnt[e];
+            gstart[e] = g;
+            g += (cnt[e] + NCX_MTH2 - 1) / NCX_MTH2;
+        }
+        *ng_out = g;
+    }
+    __syncthreads();
+    for (int i = tid; i < np; i += blockDim.x) {
+        const int e = ids[i];
+        if (on[e]) order[start[e] + atomicAdd(&fill[e], 1)] = i;
+    }
+    for (int e = tid; e < 512; e += blockDim.x) {
+        const int c = cnt[e];
+        for (int k = 0; k * NCX_MTH2 < c; ++k) {
+            const int g = gstart[e] + k;
+            wl_e[g] = e;
+            wl_s[g] = start[e] + k * NCX_MTH2;
+            wl_c[g] = min(NCX_MTH2, c - k * NCX_MTH2);
+        }
+    }
+}
+
+// latent rows -> FP16, plain and FWHT128-rotated (one warp per 128 values)
+__global__ void k_z_to_h2(const __nv_bfloat16* __restrict__ zb, int ntok, __half* __restrict__ zp, __half* __restrict__ zf) {
+    const int w = (int)((blockIdx.x * blockDim.x + threadIdx.x) >> 5), lane = threadIdx.x & 31;
+    if (w >= ntok * 6) return;
+    const size_t off = (size_t)(w / 6) * 768 + (size_t)(w % 6) * 128 + (size_t)lane * 4;
+    float v[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) v[i] = __bfloat162float(zb[off + i]);
+    __half2 h0 = __floats2half2_rn(v[0], v[1]), h1 = __floats2half2_rn(v[2], v[3]);
+    *reinterpret_cast<__half2*>(zp + off) = h0;
+    *reinterpret_cast<__half2*>(zp + off + 2) = h1;
+    warp_fwht128(v, lane);
+    h0 = __floats2half2_rn(v[0], v[1]);
+    h1 = __floats2half2_rn(v[2], v[3]);
+    *reinterpret_cast<__half2*>(zf + off) = h0;
+    *reinterpret_cast<__half2*>(zf + off + 2) = h1;
+}
+
+namespace oldtc2 {
+// E2M1 byte -> two FP16 bit patterns holding value * 2^-14 (low nibble in the low half); exact for every nibble
+__device__ __forceinline__ uint32_t mx_pair_h(uint32_t b) {
+    return ((b << 12) & 0x8000u) | ((b << 9) & 0x0E00u) | ((b << 24) & 0x80000000u) | ((b << 21) & 0x0E000000u);
+}
+// 8 MXFP4 values times their power-of-two scale, rounded once to FP16 (the rounding of float decode + __floats2half2_rn); false when the scale is outside FP16
+__device__ __forceinline__ bool store_mx_h(__half* dst, uint32_t a, float eff) {
+    const float effh = eff * 16384.0f;
+    if (!(effh <= 32768.0f && (effh == 0.0f || effh >= 5.9604644775390625e-08f))) return false;
+    const __half2 e2 = __float2half2_rn(effh);
+    uint32_t p[4] = {mx_pair_h(a & 0xFFu), mx_pair_h((a >> 8) & 0xFFu), mx_pair_h((a >> 16) & 0xFFu), mx_pair_h(a >> 24)};
+    uint4 u;
+    uint32_t* uo = reinterpret_cast<uint32_t*>(&u);
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const __half2 h = __hmul2(*reinterpret_cast<const __half2*>(&p[j]), e2);
+        uo[j] = *reinterpret_cast<const uint32_t*>(&h);
+    }
+    *reinterpret_cast<uint4*>(dst) = u;
+    return true;
+}
+constexpr int KT = 64;
+constexpr int LDT = KT + 8;
+constexpr int BROWS = 128;
+constexpr int MP = NCX_MTH2;
+constexpr int LDC = BROWS + 4;
+constexpr int SMEM_A = MP * LDT * 2;
+constexpr int SMEM_B = BROWS * LDT * 2;
+constexpr int SMEM_C = 32 * LDC * 4;
+constexpr int SMEM_TOTAL = (SMEM_A + SMEM_B) > SMEM_C ? (SMEM_A + SMEM_B) : SMEM_C;
+
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
+using namespace nvcuda;
+using Acc = wmma::fragment<wmma::accumulator, 16, 16, 16, float>;
+
+// one block computes out[pair][rowblk .. rowblk+127] = W[rows] . x[pair] for the <= 64 pairs of a work item; returns the accumulators
+template <int ROWS, int COLS, typename LoadA>
+__device__ __forceinline__ void item_mma(int code, const uint8_t* base, const uint8_t* __restrict__ e8p, int rowblk, int cnt, __half* sA, __half* sB,
+                                         LoadA load_a, Acc (&acc)[4]) {
+    const int tid = threadIdx.x, warp = tid >> 5;
+    const int u = tid & 7, rb = tid >> 3;
+    #pragma unroll
+    for (int mt = 0; mt < 4; ++mt) wmma::fill_fragment(acc[mt], 0.f);
+    SbRaw rr[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) sb_load1(code, base, ROWS, COLS, rowblk + rb + 32 * i, 0, u, rr[i]);
+    #pragma unroll 1
+    for (int kt = 0; kt < COLS / KT; ++kt) {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) sb_load2(code, rr[i], e8p);
+        __syncthreads();
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            __half* dst = sB + (size_t)(rb + 32 * i) * LDT + u * 8;
+            if (code == DC_MX && store_mx_h(dst, rr[i].a, rr[i].eff)) continue;
+            float w[8];
+            sb_decode8(code, rr[i], w);
+            oldtc::store8_h(dst, w);
+        }
+        load_a(kt);
+        if (kt + 1 < COLS / KT) {
+            const int sbi = (kt + 1) >> 2, uo = ((kt + 1) & 3) * 8 + u;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) sb_load1(code, base, ROWS, COLS, rowblk + rb + 32 * i, sbi, uo, rr[i]);
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int ks = 0; ks < KT; ks += 16) {
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb;
+            wmma::load_matrix_sync(fb, sB + (size_t)(warp * 16) * LDT + ks, LDT);
+            #pragma unroll
+            for (int mt = 0; mt < 4; ++mt) {
+                if (mt * 16 < cnt) {
+                    wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
+                    wmma::load_matrix_sync(fa, sA + (size_t)(mt * 16) * LDT + ks, LDT);
+                    wmma::mma_sync(acc[mt], fa, fb, acc[mt]);
+                }
+            }
+        }
+    }
+    __syncthreads();
+}
+
+// 64 pairs x KT halves of activations -> sA (rows >= cnt zeroed); src(q) = first half of pair q's row at column 0
+__device__ __forceinline__ void load_a_tile(__half* sA, const __half* const* rows, int cnt, int k0) {
+    for (int j = threadIdx.x; j < MP * (KT / 8); j += blockDim.x) {
+        const int q = j / (KT / 8), c = j % (KT / 8);
+        uint4 v = make_uint4(0u, 0u, 0u, 0u);
+        if (q < cnt) v = *reinterpret_cast<const uint4*>(rows[q] + k0 + c * 8);
+        *reinterpret_cast<uint4*>(sA + (size_t)q * LDT + c * 8) = v;
+    }
+}
+#endif
+}  // namespace oldtc2
+
+__global__ void __launch_bounds__(256, 3) k_expert_w1_h2(const ExpDesc* __restrict__ tab, const int* __restrict__ order, const int* __restrict__ wl_e,
+                                                         const int* __restrict__ wl_s, const int* __restrict__ wl_c, const int* __restrict__ ng,
+                                                         const __half* __restrict__ zp, const __half* __restrict__ zf, const uint8_t* __restrict__ e8p,
+                                                         int K10, float clamp_scale, __half* __restrict__ a16) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+    return;
+#else
+    using namespace oldtc2;
+    constexpr int ROWS = 4096, COLS = 768;
+    extern __shared__ __align__(128) uint8_t smem_raw[];
+    __half* sA = reinterpret_cast<__half*>(smem_raw);
+    __half* sB = reinterpret_cast<__half*>(smem_raw + SMEM_A);
+    float* sC = reinterpret_cast<float*>(smem_raw);
+    __shared__ const __half* rows[MP];
+    __shared__ int pid[MP];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int rowblk = blockIdx.x * BROWS;
+    const int n_items = *ng;
+    for (int it = blockIdx.y; it < n_items; it += gridDim.y) {
+        const ExpDesc d = tab[wl_e[it]];
+        if (d.base == nullptr) continue;
+        const int cnt = wl_c[it], s0 = wl_s[it];
+        const __half* zsrc = (d.flags & 1) ? zf : zp;
+        if (threadIdx.x < MP) {
+            const int p = threadIdx.x < cnt ? order[s0 + threadIdx.x] : 0;
+            pid[threadIdx.x] = p;
+            rows[threadIdx.x] = zsrc + (size_t)(p / K10) * COLS;
+        }
+        Acc acc[4];
+        item_mma<ROWS, COLS>(d.c1, d.base, e8p, rowblk, cnt, sA, sB, [&](int kt) { load_a_tile(sA, rows, cnt, kt * KT); }, acc);
+        const bool fw = (d.flags & 2) != 0;
+        #pragma unroll
+        for (int hh = 0; hh < 2; ++hh) {
+            if (hh * 32 < cnt) {
+                #pragma unroll
+                for (int m2 = 0; m2 < 2; ++m2) {
+                    if ((hh * 2 + m2) * 16 < cnt) wmma::store_matrix_sync(sC + (size_t)(m2 * 16) * LDC + warp * 16, acc[hh * 2 + m2], LDC, wmma::mem_row_major);
+                }
+                __syncthreads();
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int ql = warp + 8 * j, q = hh * 32 + ql;
+                    if (q < cnt) {
+                        const float4 hv = *reinterpret_cast<const float4*>(sC + (size_t)ql * LDC + lane * 4);
+                        float v[4] = {act_relu2(hv.x, clamp_scale), act_relu2(hv.y, clamp_scale), act_relu2(hv.z, clamp_scale), act_relu2(hv.w, clamp_scale)};
+                        if (fw) warp_fwht128(v, lane);
+                        const __half2 h0 = __floats2half2_rn(v[0], v[1]), h1 = __floats2half2_rn(v[2], v[3]);
+                        uint2 o;
+                        o.x = *reinterpret_cast<const uint32_t*>(&h0);
+                        o.y = *reinterpret_cast<const uint32_t*>(&h1);
+                        *reinterpret_cast<uint2*>(a16 + (size_t)pid[q] * ROWS + rowblk + lane * 4) = o;
+                    }
+                }
+                __syncthreads();
+            }
+        }
+    }
+#endif
+}
+
+__global__ void __launch_bounds__(256, 3) k_expert_w2_h2(const ExpDesc* __restrict__ tab, const int* __restrict__ order, const int* __restrict__ wl_e,
+                                                         const int* __restrict__ wl_s, const int* __restrict__ wl_c, const int* __restrict__ ng,
+                                                         const __half* __restrict__ a16, const uint8_t* __restrict__ e8p, float* __restrict__ y) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+    return;
+#else
+    using namespace oldtc2;
+    constexpr int ROWS = 768, COLS = 4096;
+    extern __shared__ __align__(128) uint8_t smem_raw[];
+    __half* sA = reinterpret_cast<__half*>(smem_raw);
+    __half* sB = reinterpret_cast<__half*>(smem_raw + SMEM_A);
+    float* sC = reinterpret_cast<float*>(smem_raw);
+    __shared__ const __half* rows[MP];
+    __shared__ int pid[MP];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int rowblk = blockIdx.x * BROWS;
+    const int n_items = *ng;
+    for (int it = blockIdx.y; it < n_items; it += gridDim.y) {
+        const ExpDesc d = tab[wl_e[it]];
+        if (d.base == nullptr) continue;
+        const int cnt = wl_c[it], s0 = wl_s[it];
+        if (threadIdx.x < MP) {
+            const int p = threadIdx.x < cnt ? order[s0 + threadIdx.x] : 0;
+            pid[threadIdx.x] = p;
+            rows[threadIdx.x] = a16 + (size_t)p * COLS;
+        }
+        Acc acc[4];
+        item_mma<ROWS, COLS>(d.c2, d.base + d.w2off, e8p, rowblk, cnt, sA, sB, [&](int kt) { load_a_tile(sA, rows, cnt, kt * KT); }, acc);
+        #pragma unroll
+        for (int hh = 0; hh < 2; ++hh) {
+            if (hh * 32 < cnt) {
+                #pragma unroll
+                for (int m2 = 0; m2 < 2; ++m2) {
+                    if ((hh * 2 + m2) * 16 < cnt) wmma::store_matrix_sync(sC + (size_t)(m2 * 16) * LDC + warp * 16, acc[hh * 2 + m2], LDC, wmma::mem_row_major);
+                }
+                __syncthreads();
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int ql = warp + 8 * j, q = hh * 32 + ql;
+                    if (q < cnt) {
+                        *reinterpret_cast<float4*>(y + (size_t)pid[q] * ROWS + rowblk + lane * 4) =
+                            *reinterpret_cast<const float4*>(sC + (size_t)ql * LDC + lane * 4);
+                    }
+                }
+                __syncthreads();
+            }
+        }
+    }
+#endif
+}
+
 struct GroupedScratchH {
     int* order = nullptr;
     int* wl = nullptr;  // wl_e | wl_s | wl_c, each cap2 ints
@@ -300,6 +572,31 @@ static bool launch_expert_pairs_grouped_h(const ExpDesc* tab, const int* d_ids, 
     const int* wl_e = g_gsh.wl;
     const int* wl_s = g_gsh.wl + g_gsh.cap2;
     const int* wl_c = g_gsh.wl + 2 * g_gsh.cap2;
+    static const bool v2_env = !std::getenv("NCX_OLDTC2") || std::atoi(std::getenv("NCX_OLDTC2")) != 0;
+    if (v2_env && dev_sm == 70 && d_pairs == nullptr && sc.h != nullptr && np % K10 == 0) {
+        static int sms[16] = {};
+        if (!sms[dev]) {
+            cudaDeviceGetAttribute(&sms[dev], cudaDevAttrMultiProcessorCount, dev);
+            if (sms[dev] < 1) sms[dev] = 80;
+        }
+        const int ntok = np / K10;
+        __half* a16 = reinterpret_cast<__half*>(sc.h);
+        __half* zp16 = a16 + (size_t)np * 4096;
+        __half* zf16 = zp16 + (size_t)ntok * 768;
+        const int need = 512 + (np + NCX_MTH2 - 1) / NCX_MTH2;
+        const int target = 6 * 3 * sms[dev];
+        const int gy1 = std::max(1, std::min(need, target / (4096 / oldtc2::BROWS)));
+        const int gy2 = std::max(1, std::min(need, target / (768 / oldtc2::BROWS)));
+        if (g_probe) g_probe("x_prep");
+        k_z_to_h2<<<(unsigned)((ntok * 6 * 32 + 255) / 256), 256, 0, st>>>(sc.z, ntok, zp16, zf16);
+        k_group_pairs_h2<<<1, 1024, 0, st>>>(tab, d_ids, np, g_gsh.order, g_gsh.wl, g_gsh.wl + g_gsh.cap2, g_gsh.wl + 2 * g_gsh.cap2, g_gsh.ng);
+        k_expert_w1_h2<<<dim3(4096 / oldtc2::BROWS, gy1), 256, oldtc2::SMEM_TOTAL, st>>>(tab, g_gsh.order, wl_e, wl_s, wl_c, g_gsh.ng, zp16, zf16, e8p, K10,
+                                                                                         clamp_scale, a16);
+        if (g_probe) g_probe("x_w1");
+        k_expert_w2_h2<<<dim3(768 / oldtc2::BROWS, gy2), 256, oldtc2::SMEM_TOTAL, st>>>(tab, g_gsh.order, wl_e, wl_s, wl_c, g_gsh.ng, a16, e8p, sc.y);
+        if (g_probe) g_probe("x_w2");
+        return true;
+    }
     if (g_probe) g_probe("x_prep");
     k_group_pairs_h<<<1, 1024, 0, st>>>(d_ids, d_pairs, np, g_gsh.order, g_gsh.wl, g_gsh.wl + g_gsh.cap2, g_gsh.wl + 2 * g_gsh.cap2, g_gsh.ng);
     k_expert_w1_h<<<dim3(4096 / oldtc::BROWS, need2), 128, oldtc::SMEM_TOTAL, st>>>(tab, g_gsh.order, wl_e, wl_s, wl_c, g_gsh.ng, sc.z, e8p, K10, sc.h);
