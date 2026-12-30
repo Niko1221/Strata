@@ -19,6 +19,7 @@
 // them.  A peer's serial carries the folder's number in its high bits, so two folders never collide on a serial.
 
 #include "strata/core/snapshot_index.hpp"
+#include "strata/core/snapshot_publish.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -33,6 +34,7 @@
 #include <new>
 #include <optional>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <cstdio>
 #include <filesystem>
@@ -53,6 +55,7 @@
 #else
 #include <fcntl.h>
 #include <sys/file.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #if defined(__linux__)
 #include <sys/resource.h>
@@ -60,8 +63,263 @@
 #endif
 #endif
 
-#include "strata/core/spill_common.hpp"
 namespace strata::core {
+
+/// The SSD tier's size: min(32 GiB, 25% of `free_bytes`), and never more than what keeps `floor_bytes` free.
+inline uint64_t spill_default_budget(uint64_t free_bytes, uint64_t floor_bytes) {
+    if (free_bytes <= floor_bytes) return 0;
+    uint64_t b = free_bytes / 4;
+    if (b > (uint64_t(32) << 30)) b = uint64_t(32) << 30;
+    if (b > free_bytes - floor_bytes) b = free_bytes - floor_bytes;
+    return b;
+}
+
+/// The smallest SSD tier worth opening: under it the tier stays off ("the disk is full").
+inline constexpr uint64_t kSpillMinCap = uint64_t(64) << 20;
+
+/// The SSD tier's cap at start from `free_bytes`: `--conversation-spill-mib` (`flag_mib` > 0) or the default, above the floor.
+inline uint64_t spill_start_cap(uint64_t free_bytes, int64_t flag_mib, uint64_t floor_bytes) {
+    if (flag_mib > 0)
+        return std::min<uint64_t>((uint64_t) flag_mib << 20, free_bytes > floor_bytes ? free_bytes - floor_bytes : 0);
+    return spill_default_budget(free_bytes, floor_bytes);
+}
+
+/// What the tier holds and has promised: `used` (written entries) + `reserved` (writes in flight) never pass `cap`.
+struct SpillBudget {
+    uint64_t cap = 0, used = 0, reserved = 0;
+    bool reserve(uint64_t n) {
+        if (n > cap || used + reserved > cap - n) return false;
+        reserved += n;
+        return true;
+    }
+    /// A write ended: its reservation goes; `written` bytes stay (0 when it failed).  A file larger than its reservation is
+    /// the caller's to remove when used would pass the cap (fits_after).
+    void finish(uint64_t reserved_n, uint64_t written) {
+        reserved -= reserved_n < reserved ? reserved_n : reserved;
+        used += written;
+    }
+    bool over() const { return used + reserved > cap; }
+    void drop(uint64_t n) { used -= n < used ? n : used; }
+};
+
+namespace spill_detail {
+// Create cache directories owner-only at creation time. Never chmod an
+// existing directory: it may have been supplied by the caller.
+inline bool make_directory(const std::filesystem::path& dir, std::error_code& ec) {
+#if defined(_WIN32)
+    return std::filesystem::create_directory(dir, ec);
+#else
+    if (::mkdir(dir.c_str(), 0700) == 0) { ec.clear(); return true; }
+    ec = std::error_code(errno, std::generic_category());
+    return false;
+#endif
+}
+inline bool ensure_directory(const std::filesystem::path& dir, std::error_code& ec) {
+    if (make_directory(dir, ec)) return true;
+    if (ec == std::errc::no_such_file_or_directory && dir.has_parent_path() && dir.parent_path() != dir) {
+        if (!ensure_directory(dir.parent_path(), ec)) return false;
+        if (make_directory(dir, ec)) return true;
+    }
+    return (!ec || ec == std::errc::file_exists) && std::filesystem::is_directory(dir, ec);
+}
+inline bool is_namespace_name(const std::string& n) {
+    const size_t dash = n.find('-');
+    if (dash == std::string::npos || dash == 0 || n.size() != dash + 17) return false;
+    for (size_t i = 0; i < dash; ++i) if (n[i] < '0' || n[i] > '9') return false;
+    for (size_t i = dash + 1; i < n.size(); ++i)
+        if (!((n[i] >= '0' && n[i] <= '9') || (n[i] >= 'a' && n[i] <= 'f'))) return false;
+    return true;
+}
+/// `fp-<16 hex>`: the stable folder of one model fingerprint (--conversation-spill-persist)
+inline std::string persist_name(uint64_t fingerprint) {
+    char b[32];
+    std::snprintf(b, sizeof b, "fp-%016llx", (unsigned long long) fingerprint);
+    return b;
+}
+inline bool is_persist_name(const std::string& n) {
+    if (n.size() != 19 || n.compare(0, 3, "fp-") != 0) return false;
+    for (size_t i = 3; i < n.size(); ++i)
+        if (!((n[i] >= '0' && n[i] <= '9') || (n[i] >= 'a' && n[i] <= 'f'))) return false;
+    return true;
+}
+#if defined(_WIN32)
+using LockHandle = HANDLE;
+inline LockHandle no_lock() { return INVALID_HANDLE_VALUE; }
+inline LockHandle try_lock(const std::filesystem::path& p) {
+    return CreateFileW(p.wstring().c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+}
+inline void unlock(LockHandle h) { if (h != INVALID_HANDLE_VALUE) CloseHandle(h); }
+inline unsigned long own_pid() { return (unsigned long) _getpid(); }
+#else
+using LockHandle = int;
+inline LockHandle no_lock() { return -1; }
+inline LockHandle try_lock(const std::filesystem::path& p) {
+    const int fd = ::open(p.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) return -1;
+    if (::flock(fd, LOCK_EX | LOCK_NB) != 0) { ::close(fd); return -1; }
+    return fd;
+}
+inline void unlock(LockHandle fd) { if (fd >= 0) ::close(fd); }
+inline unsigned long own_pid() { return (unsigned long) ::getpid(); }
+#endif
+/// The calling thread gives way (the SSD tier's background writer, P2 step 2c): on Linux nice +10 and the lowest best-effort I/O
+/// level (not the idle class, which a steady stream of expert reads could starve - and a starved writer would hold the serve loop
+/// at its next push); on Windows a below-normal thread priority; elsewhere nothing.  Best effort: a refusal changes nothing.
+inline void lower_thread_priority() {
+#if defined(_WIN32)
+    (void) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#elif defined(__linux__)
+    const long tid = ::syscall(SYS_gettid);
+    (void) ::setpriority(PRIO_PROCESS, (id_t) tid, 10);
+    constexpr int kWhoProcess = 1, kClassBestEffort = 2, kLowest = 7, kClassShift = 13;
+    (void) ::syscall(SYS_ioprio_set, kWhoProcess, (int) tid, (kClassBestEffort << kClassShift) | kLowest);
+#endif
+}
+}  // namespace spill_detail
+
+/// Whether a conversation is worth writing to the SSD tier: reading it back (and writing it first) must cost less than reading its
+/// prompt again.  A parked image has a fixed-size running state (about 236 MB on Qwen3.8-Flash-Next) whatever its length, so a short
+/// conversation is cheaper to re-read than to round-trip through the disk, and a long one is not (l620, RTX PRO 5000: a 51-token
+/// conversation re-read in about 220 ms against 120 ms written + 220 ms read back; an 8K one 1.6 s against about 0.5 s).  The speeds
+/// are this engine's own, measured as it runs (moving averages; defaults until the first measurement: 2 tokens per ms - a mid-range
+/// card's prompt speed - and 1 GB/s each way).  The prompt speed is learned only from passes of at least kMinTokens fresh tokens, so
+/// a request's fixed costs do not make re-reading look slow.
+struct SpillCost {
+    static constexpr int64_t kMinTokens = 512;
+    static constexpr double kAlpha = 0.3, kMargin = 1.25;
+    double reread_tokens_per_ms = 2.0;
+    double write_bytes_per_ms = 1.0e6, read_bytes_per_ms = 1.0e6;
+    static void blend(double& avg, double sample) {
+        if (sample > 0.0 && sample < 1e300) avg = avg * (1.0 - kAlpha) + sample * kAlpha;
+    }
+    void saw_prompt(int64_t tokens, double ms) { if (tokens >= kMinTokens && ms > 0.0) blend(reread_tokens_per_ms, (double) tokens / ms); }
+    void saw_write(uint64_t bytes, double ms) { if (bytes > 0 && ms > 0.0) blend(write_bytes_per_ms, (double) bytes / ms); }
+    void saw_read(uint64_t bytes, double ms) { if (bytes > 0 && ms > 0.0) blend(read_bytes_per_ms, (double) bytes / ms); }
+    double reread_ms(int64_t tokens) const { return tokens > 0 ? (double) tokens / reread_tokens_per_ms : 0.0; }
+    double round_trip_ms(uint64_t bytes) const { return (double) bytes / write_bytes_per_ms + (double) bytes / read_bytes_per_ms; }
+    bool worth(int64_t tokens, uint64_t bytes) const { return reread_ms(tokens) > kMargin * round_trip_ms(bytes); }
+};
+
+/// This process's spill folder.  open() makes `<root>`, cleans the dead folders and takes its own; the destructor gives the
+/// lock back and removes its own folder (an orderly end; after a crash the next start's clean_dead does it).
+class SpillNamespace {
+public:
+    SpillNamespace() = default;
+    SpillNamespace(const SpillNamespace&) = delete;
+    SpillNamespace& operator=(const SpillNamespace&) = delete;
+    ~SpillNamespace() { close(); }
+
+    /// `persist_fp`: the model fingerprint whose stable folder `<root>/fp-<hex>` is taken instead of a per-process one (it and its
+    /// files outlive the process).  The folders of other fingerprints nobody holds are removed; when the stable folder is held by a
+    /// live engine, this one falls back to its own per-process folder (persistent() false).
+    bool open(const std::filesystem::path& root, std::string& error, size_t* cleaned = nullptr,
+              const uint64_t* persist_fp = nullptr) {
+        close();
+        std::error_code ec;
+        if (!spill_detail::ensure_directory(root, ec) || std::filesystem::is_symlink(root, ec) || ec) {
+            error = "spill folder " + snapshot_utf8(root) + " cannot be used" + (ec ? ": " + ec.message() : std::string());
+            return false;
+        }
+        const std::string keep = persist_fp ? spill_detail::persist_name(*persist_fp) : std::string();
+        const size_t n = clean_dead(root, persist_fp != nullptr, keep);
+        if (cleaned) *cleaned = n;
+        if (persist_fp) {
+            const std::filesystem::path pdir = root / keep;
+            std::error_code e3;
+            if (spill_detail::ensure_directory(pdir, e3) && !std::filesystem::is_symlink(pdir, e3) && !e3) {
+                const spill_detail::LockHandle h = spill_detail::try_lock(pdir / ".lock");
+                if (h != spill_detail::no_lock()) {
+                    lock_ = h;
+                    root_ = root;
+                    dir_ = pdir;
+                    persistent_ = true;
+                    return true;
+                }
+            }
+        }
+        std::random_device rd;
+        char name[64];
+        std::snprintf(name, sizeof name, "%lu-%08x%08x", spill_detail::own_pid(), (unsigned) rd(), (unsigned) rd());
+        const std::filesystem::path dir = root / name;
+        if (!spill_detail::make_directory(dir, ec)) {
+            error = "spill folder " + snapshot_utf8(dir) + " cannot be made" + (ec ? ": " + ec.message() : std::string());
+            return false;
+        }
+        lock_ = spill_detail::try_lock(dir / ".lock");
+        if (lock_ == spill_detail::no_lock()) {
+            std::filesystem::remove_all(dir, ec);
+            error = "spill folder " + snapshot_utf8(dir) + ": its lock cannot be taken";
+            return false;
+        }
+        root_ = root;
+        dir_ = dir;
+        return true;
+    }
+    /// Opens the stable folder of `persist_fp` under `root` for READING only: its owner keeps writing it, so no lock is taken,
+    /// no folder is made and nothing is cleaned.  This is how the other replicas' tiers are read (--conversation-spill-peer).
+    bool open_readonly(const std::filesystem::path& root, std::string& error, const uint64_t* persist_fp) {
+        close();
+        if (!persist_fp) { error = "a shared spill folder needs the model's fingerprint"; return false; }
+        std::error_code ec;
+        const std::filesystem::path pdir = root / spill_detail::persist_name(*persist_fp);
+        if (std::filesystem::is_symlink(pdir, ec) || !std::filesystem::is_directory(pdir, ec)) {
+            error = "spill folder " + snapshot_utf8(pdir) + " is not there";
+            return false;
+        }
+        root_ = root;
+        dir_ = pdir;
+        persistent_ = true;
+        readonly_ = true;
+        return true;
+    }
+    void close() {
+        if (dir_.empty()) return;
+        spill_detail::unlock(lock_);
+        lock_ = spill_detail::no_lock();
+        if (!persistent_) {
+            std::error_code ec;
+            std::filesystem::remove_all(dir_, ec);
+        }
+        persistent_ = false;
+        readonly_ = false;
+        dir_.clear();
+    }
+    bool persistent() const { return persistent_; }
+    bool readonly() const { return readonly_; }
+    bool is_open() const { return !dir_.empty(); }
+    const std::filesystem::path& dir() const { return dir_; }
+    /// the file of parked conversation `serial` (a session file; written to a temporary name first by session_file_write)
+    std::filesystem::path file_for(uint64_t serial) const {
+        return dir_ / ("conv-" + std::to_string(serial) + ".session");
+    }
+
+    /// Removes the folders under `root` that are named like a namespace, are real folders (not links) and whose lock can be
+    /// taken - no process holds them.  Returns how many went.  Everything else under `root` is left alone.
+    /// With `persist`, the unheld `fp-<hex>` folders other than `keep` go too (another model's spilled conversations).
+    static size_t clean_dead(const std::filesystem::path& root, bool persist = false, const std::string& keep = {}) {
+        size_t n = 0;
+        std::error_code ec;
+        for (std::filesystem::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+            const std::filesystem::path p = it->path();
+            std::error_code e2;
+            if (it->is_symlink(e2) || !it->is_directory(e2) || !(spill_detail::is_namespace_name(snapshot_utf8(p.filename())) ||
+                (persist && spill_detail::is_persist_name(snapshot_utf8(p.filename())) && snapshot_utf8(p.filename()) != keep))) continue;
+            const spill_detail::LockHandle h = spill_detail::try_lock(p / ".lock");
+            if (h == spill_detail::no_lock()) continue;   // a live engine holds it (or it cannot be checked): kept
+            spill_detail::unlock(h);
+            std::filesystem::remove_all(p, e2);
+            if (!e2) ++n;
+        }
+        return n;
+    }
+
+private:
+    std::filesystem::path root_, dir_;
+    spill_detail::LockHandle lock_ = spill_detail::no_lock();
+    bool persistent_ = false;
+    bool readonly_ = false;   // a peer's folder: opened to be read, never locked, cleaned or removed
+};
+
 /// Provider contract: an owning Image; ReadLimits and WriteOptions; a stable
 /// format_id; exact encoded_bytes, resident_bytes, index and matches; and
 /// read/write with identity checks and atomic publication. Only index metadata
@@ -75,7 +333,9 @@ public:
     using Image = typename Provider::Image;
     using Limits = typename Provider::ReadLimits;
     using Options = typename Provider::WriteOptions;
-    struct Entry : SnapshotIndex {
+    // Entries own their index even when the provider exposes a view into the image.
+    using Index = std::remove_cvref_t<decltype(Provider::index(std::declval<const Image&>()))>;
+    struct Entry : Index {
         uint64_t serial = 0;
         std::filesystem::path file;
         uint64_t bytes = 0, index_bytes = 0;
@@ -165,7 +425,7 @@ public:
                 auto pn = std::make_unique<SpillNamespace>();
                 if (!pn->open_readonly(peers_[k].path, why, &persist->model)) {
                     std::fprintf(stderr, "strata serve: conversation cache: the shared spill folder %s is not read yet (%s)\n",
-                                 peers_[k].path.string().c_str(), why.c_str());
+                                 snapshot_utf8(peers_[k].path).c_str(), why.c_str());
                     continue;
                 }
                 peers_[k].ns = std::move(pn);
@@ -176,6 +436,7 @@ public:
         return ok;
     }
     bool persistent() const { std::lock_guard<std::mutex> lk(mu_); return ns_.persistent(); }
+    size_t evicted() const { std::lock_guard<std::mutex> lk(mu_); return evicted_; }
     bool enabled() const { std::lock_guard<std::mutex> lk(mu_); return enabled_locked(); }
     size_t size() const { std::lock_guard<std::mutex> lk(mu_); return entries_.size(); }
     /// how many other replicas' folders are being read
@@ -188,11 +449,6 @@ public:
     uint64_t bytes() const { std::lock_guard<std::mutex> lk(mu_); return budget_.used; }
     SpillBudget budget() const { std::lock_guard<std::mutex> lk(mu_); return budget_; }
     Entry entry(size_t i) const { std::lock_guard<std::mutex> lk(mu_); return entries_.at(i); }
-    // Check residency without copying the token index.
-    bool contains_serial(uint64_t serial) const {
-        std::lock_guard<std::mutex> lk(mu_);
-        return index_locked(serial) != SIZE_MAX;
-    }
     /// the entry `serial` (a copy), if it is still listed
     std::optional<Entry> find(uint64_t serial) const {
         std::lock_guard<std::mutex> lk(mu_);
@@ -206,9 +462,10 @@ public:
     /// A failed cleanup stays charged until a later write can remove the file.
     bool put(const Image& image, const SessionFileIdentity& id, std::string& error, uint64_t* serial_out = nullptr,
              const Options& options = {}) {
-        const uint64_t payload = Provider::encoded_bytes(image);
+        const uint64_t payload = Provider::encoded_bytes(image, options);
+        if (payload == UINT64_MAX) { error = "invalid snapshot size or sources"; return false; }
         Entry e;
-        static_cast<SnapshotIndex&>(e) = Provider::index(image);
+        static_cast<Index&>(e) = Provider::index(image);
         uint64_t index_bytes = 0, need = 0;
         uint64_t serial = 0, epoch = 0;
         std::filesystem::path f;
@@ -216,6 +473,8 @@ public:
             std::lock_guard<std::mutex> lk(mu_);
             if (!enabled_locked()) { error = "the SSD tier is off"; return false; }
             if (!accepts(id)) { error = "snapshot identity mismatch"; return false; }
+            if (payload > budget_.cap) { error = "larger than the whole SSD tier"; return false; }
+            if (next_serial_ == UINT64_MAX) { error = "snapshot serial exhausted"; return false; }
             if (ns_.persistent()) {
                 index_bytes = 4 + 8 + 8 + 1 + 8 + 8;
                 if (id.layout_family) index_bytes += 8;
@@ -226,7 +485,7 @@ public:
                 count(e.live);
                 for (const auto& c : e.checkpoints) count(c);
             }
-            if (payload > budget_.cap || index_bytes > budget_.cap - payload) {
+            if (index_bytes > budget_.cap - payload) {
                 error = "larger than the whole SSD tier";
                 return false;
             }
@@ -240,10 +499,16 @@ public:
             }
             if (need > budget_.cap) { error = "larger than the whole SSD tier"; return false; }
             f = ns_.file_for(next_serial_);
-            std::erase_if(pending_unlinks_, [&](const auto& u) { return unlink_locked(u.first, u.second); });
-            while (!budget_.reserve(need)) {
-                if (!evict_locked(0, &e, need)) { error = "no room in the SSD tier"; return false; }
+            for (auto it = pending_unlinks_.begin(); it != pending_unlinks_.end();) {
+                if (!it->remove()) { ++it; continue; }
+                budget_.drop(it->charge);
+                it = pending_unlinks_.erase(it);
             }
+            e.serial = next_serial_;
+            e.file = f;
+            e.bytes = payload;
+            e.index_bytes = index_bytes;
+            if (!reserve_locked(e, need, &error)) return false;
             serial = next_serial_++;
             epoch = epoch_;
         }
@@ -251,7 +516,8 @@ public:
         bool ok = false;
         SessionStatus status;
         try {
-            ok = Provider::write(f.string(), image, id, written, error, options, &status);
+            const auto path = snapshot_utf8(f);
+            ok = Provider::write(path, image, id, written, error, options, &status);
             if (ok && written != payload) {
                 ok = false;
                 error = "provider size differs from reservation";
@@ -259,13 +525,11 @@ public:
             if (ok) {
                 e.exact_boundaries |= id.layout_family != 0;
                 e.serial = serial;
-                e.file = f;
                 e.bytes = written;
-                e.index_bytes = index_bytes;
             }
         } catch (...) {
             std::lock_guard<std::mutex> lk(mu_);
-            rollback_locked(f, need, status);
+            rollback_locked(f, need, status, e);
             throw;
         }
         std::lock_guard<std::mutex> lk(mu_);
@@ -275,15 +539,15 @@ public:
                 error = "snapshot write cancelled";
             }
             if (ok && entries_.size() == entries_.capacity()) entries_.reserve(2 * entries_.size() + 1);
-            if (ok && ns_.persistent() && !meta_write(f, e, id)) {
+            if (ok && ns_.persistent() && !meta_write(f, e, id, status)) {
                 ok = false;
                 error = "the entry's index file could not be written";
             }
         } catch (...) {
-            rollback_locked(f, need, status);
+            rollback_locked(f, need, status, e);
             throw;
         }
-        if (!ok) { rollback_locked(f, need, status); return false; }
+        if (!ok) { rollback_locked(f, need, status, e); return false; }
         budget_.finish(need, written + index_bytes);
         e.used = ++tick_;
         // the same conversation grown: an entry whose tokens are a prefix of this one's is served by this one in full
@@ -307,6 +571,22 @@ public:
             m = best_locked(prompt, images, cvec, loop_key);
         }
         return m;
+    }
+
+    // A ring or pooled cache can serve a range of positions, not just the tip of an
+    // indexed prefix. Ask the codec while holding the index stable. Return
+    // only the winning serial and boundary, never a reference into entries_.
+    template<class Select>
+    SnapshotMatch best_range(Select select) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        SnapshotMatch best;
+        for (size_t i = entries_.size(); i-- > 0;) {
+            const Entry& e = entries_[i];
+            if (!e.compatible || e.readers) continue;
+            const auto [tokens, live] = select(static_cast<const SnapshotIndex&>(e));
+            if (tokens > best.tokens) best = {i, tokens, live, e.serial};
+        }
+        return best;
     }
 
     /// One reader can borrow an entry while the producer publishes a new one.
@@ -335,7 +615,8 @@ public:
         SessionStatus status;
         bool ok = false;
         try {
-            ok = Provider::read(f.string(), id, image, read, error, limits, &status);
+            const auto path = snapshot_utf8(f);
+            ok = Provider::read(path, id, image, read, error, limits, &status);
         } catch (const std::bad_alloc&) {
             status.error = SessionError::memory;
             error = "not enough RAM to read it";
@@ -459,12 +740,37 @@ public:
     }
 
 private:
+    bool reserve_locked(const Entry& e, uint64_t bytes, std::string* error = nullptr) {
+        if (budget_.reserve(bytes)) return true;
+        // Don't sacrifice an LRU entry for a publication that is already
+        // impossible. This preflight does not replace exclusive creation.
+        const auto free_name = [](const std::filesystem::path& p) {
+            std::error_code ec;
+            return std::filesystem::symlink_status(p, ec).type() == std::filesystem::file_type::not_found &&
+                   (!ec || ec == std::errc::no_such_file_or_directory);
+        };
+        const auto free_pair = [&](std::filesystem::path file) {
+            return free_name(file) && free_name(file += ".tmp");
+        };
+        if (!free_pair(e.file) || (ns_.persistent() && !free_pair(meta_path(e.file)))) {
+            if (next_serial_ == e.serial) ++next_serial_;
+            if (error) *error = "cannot create the conversation file: occupied publication path";
+            return false;
+        }
+        while (!budget_.reserve(bytes)) {
+            if (!evict_locked(0, &e, bytes)) {
+                if (error) *error = "no room in the SSD tier";
+                return false;
+            }
+        }
+        return true;
+    }
     uint64_t disk_bytes_locked(bool peers = false) const {   // the session and index files of the own (or peer) entries
         uint64_t b = 0;
         for (const auto& e : entries_) {
             if (e.peer != peers) continue;
             std::error_code ec;
-            const uint64_t meta = std::filesystem::file_size(std::filesystem::path(e.file).replace_extension(".meta"), ec);
+            const uint64_t meta = std::filesystem::file_size(meta_path(e.file), ec);
             b += e.bytes + (ec ? 0 : meta);
         }
         return b;
@@ -496,14 +802,31 @@ private:
             if (entries_[i].serial == serial) return i;
         return SIZE_MAX;
     }
-    bool persistent_now() const { std::lock_guard<std::mutex> lk(mu_); return ns_.persistent(); }
     /// `conv-<serial>.session` / `.meta`: the serial in a file name (false for anything else)
     static bool serial_of(const std::filesystem::path& p, uint64_t& out) {
-        const std::string n = p.stem().string();
-        if (n.size() < 6 || n.compare(0, 5, "conv-") != 0) return false;
+        const std::string n = snapshot_utf8(p.stem());
+        if (n.size() < 6 || n.compare(0, 5, "conv-") != 0 || n[5] == '0') return false;
         out = 0;
-        for (size_t i = 5; i < n.size(); ++i) { if (n[i] < '0' || n[i] > '9') return false; out = out * 10 + (uint64_t)(n[i] - '0'); }
+        for (size_t i = 5; i < n.size(); ++i) {
+            if (n[i] < '0' || n[i] > '9') return false;
+            const auto digit = uint64_t(n[i] - '0');
+            if (out > (UINT64_MAX - digit) / 10) return false;
+            out = out * 10 + digit;
+        }
         return true;
+    }
+    // An interrupted publication can leave an exclusive name behind
+    // without a manifest. Skip its serial before evicting to make room.
+    // This is only for files we already tried and failed to remove.
+    static bool pending_serial(const std::filesystem::path& p, uint64_t& out) {
+        if (serial_of(p, out)) return true;
+        // put() never assigns UINT64_MAX to a new publication.
+        if (p.extension() == ".tmp") {
+            const auto target = p.stem();
+            if (target.extension() == ".session" || target.extension() == ".meta")
+                return serial_of(target, out) && out != UINT64_MAX;
+        }
+        return false;
     }
     /// a peer folder's serials live above ours: folder k's serial s is `((k + 1) << 32) | s`
     static uint64_t peer_prefix(size_t k) { return (uint64_t)(k + 1) << 32; }
@@ -568,16 +891,15 @@ private:
             if (lru == SIZE_MAX || entry.used < entries_[lru].used) lru = i;
         }
         // If even evicting every candidate cannot make room, leave them all intact.
-        if (ns_.persistent() && (need > budget_.cap || fixed > budget_.cap - need ||
-                                 budget_.reserved > budget_.cap - need - fixed)) return false;
+        if (need > budget_.cap || fixed > budget_.cap - need ||
+            budget_.reserved > budget_.cap - need - fixed) return false;
         const size_t victim = replaced == SIZE_MAX ? lru : replaced;
         if (victim == SIZE_MAX) return false;
-        std::fprintf(stderr, "strata tier: evict reason=quota bytes=%llu\n",
-                     (unsigned long long) (entries_[victim].bytes + entries_[victim].index_bytes));
-        // Even a failed unlink retires the index entry. Retry the quota check
-        // with its outstanding bytes still charged and one fewer candidate.
-        const bool removed = drop_locked(victim);
-        return removed || ns_.persistent();
+        const auto bytes = entries_[victim].bytes + entries_[victim].index_bytes;
+        if (!drop_locked(victim, /*quota=*/true)) return false;
+        std::fprintf(stderr, "strata tier: evict reason=quota bytes=%llu\n", (unsigned long long)bytes);
+        ++evicted_;
+        return true;
     }
     /// `e` holds the exact same live snapshot (same length, tokens, pictures, steering, and loop key): not extended (#11200).
     static bool same_live(const Entry& e, const std::vector<int32_t>& ids,
@@ -631,11 +953,15 @@ private:
         put_pod(b, (uint64_t) c.imgs.size());
         for (const auto& k : c.imgs) { put_pod(b, k.start); put_pod(b, k.hash); }
     }
-    bool meta_write(const std::filesystem::path& f, const Entry& e, const SessionFileIdentity& id) {
+    bool meta_write(const std::filesystem::path& f, const Entry& e, const SessionFileIdentity& id,
+                    SessionStatus& status) {
         // Legacy readers accept trailing bytes, including a layout family.
         // Give split sidecars their own magic even if a config hash collides.
         std::string b = id.layout_family ? (e.loop_key ? "SPS2" : "SPS1")
                                          : (e.loop_key ? "SPM2" : "SPM1");
+        // The reservation already includes the exact sidecar size. Avoid holding
+        // two growing buffers as well as the live index for a long conversation.
+        b.reserve(e.index_bytes);
         put_pod(b, id.model); put_pod(b, id.config);
         put_pod(b, (uint8_t) e.cvec);
         if (e.loop_key != 0) put_pod(b, e.loop_key);
@@ -644,50 +970,10 @@ private:
         put_pod(b, (uint64_t) e.checkpoints.size());
         for (const auto& c : e.checkpoints) put_ckpt(b, c);
         if (id.layout_family) put_pod(b, id.layout_family);
-        const std::filesystem::path m = meta_path(f);
-        std::filesystem::path t = m;
-        t += ".tmp";
-#if defined(_WIN32)
-        HANDLE h = CreateFileW(t.wstring().c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (h == INVALID_HANDLE_VALUE) return false;
-        bool ok = true;
-        size_t off = 0;
-        while (ok && off < b.size()) {
-            const DWORD chunk = (DWORD) std::min<size_t>(b.size() - off, 1u << 20);
-            DWORD wrote = 0;
-            ok = WriteFile(h, b.data() + off, chunk, &wrote, nullptr) != 0 && wrote > 0;
-            off += wrote;
-        }
-        if (ok) ok = FlushFileBuffers(h) != 0;
-        const bool closed = CloseHandle(h) != 0;
-        if (!ok || !closed) { discard_locked(t, e.index_bytes); return false; }
-        if (!MoveFileExW(t.wstring().c_str(), m.wstring().c_str(),
-                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-            discard_locked(t, e.index_bytes);
-            return false;
-        }
-#else
-        {
-            const int fd = ::open(t.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
-            if (fd < 0) return false;
-            std::FILE* fp = ::fdopen(fd, "wb");
-            if (!fp) { ::close(fd); discard_locked(t, e.index_bytes); return false; }
-            bool ok = std::fwrite(b.data(), 1, b.size(), fp) == b.size();
-            ok = ok && std::fflush(fp) == 0 && ::fsync(fd) == 0;
-            if (std::fclose(fp) != 0 || !ok) { discard_locked(t, e.index_bytes); return false; }
-        }
-        std::error_code ec;
-        std::filesystem::rename(t, m, ec);
-        if (ec) { discard_locked(t, e.index_bytes); return false; }
-        const int dfd = ::open(m.parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-        bool durable = false;
-        if (dfd >= 0) {
-            durable = ::fsync(dfd) == 0 || errno == EINVAL;
-            ::close(dfd);
-        }
-        if (!durable) { discard_locked(m, e.index_bytes); return false; }
-#endif
-        return true;
+        if (b.size() != e.index_bytes) return false;
+        SnapshotPublication txn(meta_path(f), status, true);
+        auto* file = txn.open();
+        return file && std::fwrite(b.data(), 1, b.size(), file) == b.size() && txn.commit();
     }
     struct Rd {
         const std::string& b; size_t at = 0; bool bad = false;
@@ -726,15 +1012,18 @@ private:
             if (good) {
                 std::string b;
 #if defined(_WIN32)
-                if (std::FILE* fp = _wfopen(p.wstring().c_str(), L"rb")) {
+                auto* fp = _wfopen(p.c_str(), L"rb");
 #else
-                if (std::FILE* fp = std::fopen(p.c_str(), "rb")) {
+                auto* fp = std::fopen(p.c_str(), "rb");
 #endif
-                    char buf[65536];
-                    size_t n;
-                    while ((n = std::fread(buf, 1, sizeof buf, fp)) > 0) { b.append(buf, n); if (b.size() > (size_t(1) << 28)) break; }
-                    std::fclose(fp);
-                } else good = false;
+                // Do not run orphan cleanup without a complete inventory.
+                if (!fp) return std::nullopt;
+                std::unique_ptr<std::FILE, decltype(&std::fclose)> file(fp, &std::fclose);
+                char buf[65536];
+                size_t n;
+                while ((n = std::fread(buf, 1, sizeof buf, fp)) > 0) { b.append(buf, n); if (b.size() > (size_t(1) << 28)) break; }
+                if (std::ferror(fp)) return std::nullopt;
+                file.reset();
                 Rd r{b};
                 const bool is_v2 = b.compare(0, 4, id.layout_family ? "SPS2" : "SPM2") == 0;
                 good = good && (is_v2 || b.compare(0, 4, id.layout_family ? "SPS1" : "SPM1") == 0);
@@ -745,8 +1034,7 @@ private:
                     f.e.loop_key = is_v2 ? r.template pod<uint64_t>() : 0;
                     f.e.bytes = r.template pod<uint64_t>();
                     f.e.index_bytes = b.size();
-                    good = !r.bad && model == id.model && fs::file_size(sess, e2) == f.e.bytes && !e2 &&
-                           get_ckpt(r, f.e.live);
+                    good = !r.bad && model == id.model && get_ckpt(r, f.e.live);
                     const uint64_t nc = good ? r.template pod<uint64_t>() : 0;
                     good = good && !r.bad && nc <= (b.size() - r.at) / 16;
                     for (uint64_t i = 0; good && i < nc; ++i) {
@@ -755,6 +1043,7 @@ private:
                         if (good) f.e.checkpoints.push_back(std::move(c));
                     }
                     const uint64_t family = id.layout_family ? r.template pod<uint64_t>() : 0;
+                    good = good && fs::file_size(sess, e2) == f.e.bytes && !e2;
                     f.e.compatible = config == id.config;
                     f.e.exact_boundaries |= family != 0;
                     good = good && !r.bad && r.at == b.size() && family == id.layout_family &&
@@ -762,7 +1051,11 @@ private:
                 }
                 if (good) { f.e.serial = serial; f.e.file = sess; f.t = fs::last_write_time(p, e2); good = !e2; }
             }
-            if (good) { seen.push_back(serial); found.push_back(std::move(f)); }
+            if (e2 && e2 != std::errc::no_such_file_or_directory) return std::nullopt;
+            if (good) {
+                seen.push_back(serial);
+                found.push_back(std::move(f));
+            }
             else if (!peer) { fs::remove(p, e2); fs::remove(sess, e2); }
         }
         if (!peer) for (const auto& p : all) {   // whatever is not an adopted entry's file (a .session without index, a leftover temporary)
@@ -776,10 +1069,12 @@ private:
             // An orphan still occupies disk. Don't reuse its name while a
             // remove is outstanding, and never follow a link to count it.
             if (!fs::is_regular_file(fs::symlink_status(p, ec))) return std::nullopt;
-            const auto size = fs::file_size(p, ec);
-            if (ec || size > budget_.cap - budget_.used) return std::nullopt;
-            pending_unlinks_.emplace_back(p, size);
-            budget_.used += size;
+            const auto bytes = fs::file_size(p, ec);
+            // With dynamic sizing, the initial cap excludes the retained
+            // files. Charge this orphan now but test fit after sizing.
+            if (ec || bytes > (size ? UINT64_MAX : budget_.cap) - budget_.used) return std::nullopt;
+            pending_unlinks_.push_back({p, bytes});
+            budget_.used += bytes;
         }
         std::sort(found.begin(), found.end(), [](const Found& a, const Found& b) { return a.t != b.t ? a.t < b.t : a.e.serial < b.e.serial; });
         for (auto& f : found) {
@@ -802,7 +1097,7 @@ private:
         }
         for (const auto& u : pending_unlinks_) {
             uint64_t serial = 0;
-            if (serial_of(u.first, serial) && serial >= next_serial_) {
+            if (pending_serial(u.file, serial) && serial >= next_serial_) {
                 if (serial == UINT64_MAX) return std::nullopt;
                 next_serial_ = serial + 1;
             }
@@ -822,19 +1117,30 @@ private:
     }
     bool retire_locked(const std::filesystem::path& file, uint64_t charge) {
         if (unlink_locked(file, charge)) return true;
-        if (charge) pending_unlinks_.emplace_back(file, charge);
+        if (charge) pending_unlinks_.push_back({file, charge});
         return false;
     }
-    bool drop_locked(size_t i) {
+    bool drop_locked(size_t i, bool quota = false) {
         const Entry& e = entries_.at(i);
         if (e.peer) {
             entries_.erase(entries_.begin() + (std::ptrdiff_t) i);
             return true;
         }
-        const bool meta = retire_locked(meta_path(e.file), e.index_bytes);
-        const bool data = retire_locked(e.file, e.bytes);
+        // A quota eviction is optional. Until we remove the name that makes
+        // this snapshot visible, a read-only directory must leave it usable.
+        // Explicit invalidation, in contrast, must always hide a bad entry.
+        const bool indexed = ns_.persistent();
+        const auto remove_visible = [&](const auto& path, uint64_t charge) {
+            return quota ? unlink_locked(path, charge) : retire_locked(path, charge);
+        };
+        const bool visible = indexed ? remove_visible(meta_path(e.file), e.index_bytes)
+                                     : remove_visible(e.file, e.bytes);
+        if (quota && !visible) return false;
+        // A detached payload may still be busy. Charge and retry it, but
+        // allow the next LRU victim to satisfy the outstanding reservation.
+        const bool data = !indexed || retire_locked(e.file, e.bytes);
         entries_.erase(entries_.begin() + (std::ptrdiff_t) i);
-        return meta && data;
+        return quota || (visible && data);
     }
     static std::filesystem::path namespace_root(const std::filesystem::path& root) {
         return Provider::format_id == 0 ? root : root / ("format-" + std::to_string(Provider::format_id));
@@ -844,23 +1150,50 @@ private:
         return !identity_ || (identity_->model == id.model && identity_->config == id.config &&
                               identity_->layout_family == id.layout_family && identity_->stage_arch == id.stage_arch);
     }
-    // A failed publication can leave either the destination or the unique
-    // temporary made by the writer. Neither is a lookup candidate.
-    void discard_locked(const std::filesystem::path& path, uint64_t limit) {
+    // The linkat fallback can leave two names for one allocation. Keep the
+    // charge until both are gone, and never retry a name already removed.
+    struct PendingUnlink {
+        std::filesystem::path file;
+        uint64_t charge;
+        std::filesystem::path alias{};
+        bool remove() {
+            std::error_code a, b;
+            std::filesystem::remove(file, a);
+            if (alias.empty()) return !a;
+            std::filesystem::remove(alias, b);
+            if (!a && b) file = std::move(alias);
+            if (!a || !b) alias.clear();
+            return !a && !b;
+        }
+    };
+    void discard_locked(const std::filesystem::path& path, uint64_t limit, const std::filesystem::path& alias = {}) {
+        PendingUnlink u{path, limit, alias};
+        if (u.remove()) return;
         std::error_code ec;
-        std::filesystem::remove(path, ec);
-        if (!ec) return;
-        const auto size = std::filesystem::file_size(path, ec);
-        const uint64_t charge = ec ? limit : size;
-        budget_.used += charge;
-        pending_unlinks_.emplace_back(path, charge);
+        if (limit && std::filesystem::is_regular_file(std::filesystem::symlink_status(u.file, ec))) {
+            const auto size = std::filesystem::file_size(u.file, ec);
+            if (!ec) u.charge = size;
+        }
+        budget_.used += u.charge;
+        pending_unlinks_.push_back(std::move(u));
     }
-    void rollback_locked(const std::filesystem::path& f, uint64_t need, const SessionStatus& status) {
+    void rollback_locked(const std::filesystem::path& f, uint64_t need, const SessionStatus& status, const Entry& e) {
         budget_.finish(need, 0);
-        if (status.unremoved_temp.empty()) discard_locked(f, need);
-        else discard_locked(f.parent_path() / std::filesystem::path(status.unremoved_temp).filename(), need);
+        // The data and sidecar have independent publication points. On a
+        // name collision neither the existing file nor its temp is ours.
+        std::filesystem::path data_temp, index_temp;
+        if (!status.unremoved_temp.empty()) {
+            const auto temp = f.parent_path() / snapshot_path(status.unremoved_temp).filename();
+            if (temp.stem() == meta_path(f).filename()) index_temp = temp;
+            else data_temp = temp;
+        }
+        if (status.sidecar_published) discard_locked(meta_path(f), e.index_bytes, index_temp);
+        else if (!index_temp.empty()) discard_locked(index_temp, e.index_bytes);
+        if (status.published) discard_locked(f, e.bytes, data_temp);
+        else if (!data_temp.empty()) discard_locked(data_temp, e.bytes);
     }
     mutable std::mutex mu_;
+    size_t evicted_ = 0;
     SpillNamespace ns_;
     /// another replica's SSD tier folder (read-only) and where it lives
     struct Peer { std::filesystem::path path; std::unique_ptr<SpillNamespace> ns; };
@@ -868,7 +1201,7 @@ private:
     SessionFileIdentity peer_id_{};                     // the identity peer folders are read with
     std::chrono::steady_clock::time_point last_peer_scan_{};
     SpillBudget budget_;
-    std::vector<std::pair<std::filesystem::path, uint64_t>> pending_unlinks_;
+    std::vector<PendingUnlink> pending_unlinks_;
     std::vector<Entry> entries_;
     uint64_t next_serial_ = 1, tick_ = 0, epoch_ = 0;
 };

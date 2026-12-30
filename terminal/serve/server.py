@@ -5212,7 +5212,7 @@ def monitor_backend(cfg: dict, env: dict | None) -> str | None:
     return saved if saved in engine_component.BACKEND_MATRIX else backend
 
 
-def child_env(cfg: dict, *, offline: bool = False) -> dict:
+def child_env(cfg: dict, *, offline: bool = False, launch_args=None, defer_spill=False) -> dict:
     """The engine's environment: the CUDA libraries setup installed (pip's nvidia packages, or the toolkit that
     compiled it) first on the library search path."""
     env = arena_env(quiet_crash_env(dict(os.environ)))   # no debugger on a user's machine (ggml's abort path forks gdb); glibc arenas capped (strata_control/childenv.py)
@@ -5285,7 +5285,20 @@ def child_env(cfg: dict, *, offline: bool = False) -> dict:
         auto = hip_auto_devices(cfg, env)
         if auto:
             env["HIP_VISIBLE_DEVICES"] = ",".join(str(i) for i in auto)
+    from serve import spill_identity
+    env.pop(spill_identity.KEY, None)
+    if not defer_spill:
+        bind_spill_identity(cfg, env, launch_args)
     return env
+
+
+def bind_spill_identity(cfg, env, args):
+    # The real launch has already chosen the sidecars, device group and
+    # cache options. Do not re-run probes to reconstruct that choice.
+    from serve import spill_identity
+    if (len(gpu_list(cfg)) > 1 or
+            "--layer-split" in (args if args is not None else user_args.merge(cfg.get("args"), user_args.capture(cfg)))):
+        spill_identity.configure(cfg, env, ROOT / "serve/chat_template.jinja", args)
 
 
 def hip_env_guard(env: dict, cfg: dict) -> list[str]:
@@ -11375,7 +11388,9 @@ def start_engine_or_fallback(cfg: dict, exe: str, effort_end: list[str] | None, 
     fb = cfg.get("split_fallback")
     extra = [*(effort_end or []), *loop_think_id_args(cfg, exe, tok)]
     try:
-        return StrataEngine(exe, engine_args(cfg, exe) + extra, cwd=cfg.get("cwd"), log=cfg.get("log"), env=env, lazy=lazy,
+        args = engine_args(cfg, exe) + extra
+        bind_spill_identity(cfg, env, args)
+        return StrataEngine(exe, args, cwd=cfg.get("cwd"), log=cfg.get("log"), env=env, lazy=lazy,
                             retry_args=mtp_retry_args(cfg, exe, extra or None), retry_vram_args=nodraft_retry_args(cfg, exe, extra or None),
                             inkling=inkling_kind.is_inkling(cfg), muse=muse_kind.is_muse(cfg))
     except Exception as e:
@@ -11401,11 +11416,12 @@ def start_engine_or_fallback(cfg: dict, exe: str, effort_end: list[str] | None, 
         exe2 = _component_exe(cfg2["exe"], cfg2)
     else:
         exe2 = cfg2["exe"] if os.path.isabs(cfg2["exe"]) else os.path.abspath(os.path.join(cfg2.get("cwd") or ".", cfg2["exe"]))
-    env2 = child_env(cfg2, offline=offline)
+    args2 = engine_args(cfg2, exe2)
+    env2 = child_env(cfg2, offline=offline, launch_args=args2)
     configure_batch_telemetry_env(env2, cfg2, batch_telemetry)
     effort2 = effort_end_args(cfg2, exe2, tok)
     extra2 = [*(effort2 or []), *loop_think_id_args(cfg2, exe2, tok)]
-    engine = StrataEngine(exe2, engine_args(cfg2, exe2) + extra2, cwd=cfg2.get("cwd"), log=cfg2.get("log"), env=env2, lazy=lazy,
+    engine = StrataEngine(exe2, args2 + extra2, cwd=cfg2.get("cwd"), log=cfg2.get("log"), env=env2, lazy=lazy,
                           retry_args=mtp_retry_args(cfg2, exe2, extra2 or None), retry_vram_args=nodraft_retry_args(cfg2, exe2, extra2 or None),
                           inkling=inkling_kind.is_inkling(cfg2), muse=muse_kind.is_muse(cfg2))
     engine.info["split_fallback"] = True
@@ -11433,8 +11449,9 @@ def start_replicas(cfg: dict, groups: list[list[int]], exe: str, effort_end: lis
         if arena:
             rc["args"] = list(rc["args"]) + ["--shared-expert-arena", arena]
         try:
-            engines[i] = StrataEngine(exe, engine_args(rc, exe) + effort_end, cwd=rc.get("cwd"), log=rc.get("log"),
-                                      env=child_env(rc, offline=offline), lazy=lazy, cpus=cpus[i] if cpus else None,
+            args = engine_args(rc, exe) + effort_end
+            engines[i] = StrataEngine(exe, args, cwd=rc.get("cwd"), log=rc.get("log"),
+                                      env=child_env(rc, offline=offline, launch_args=args), lazy=lazy, cpus=cpus[i] if cpus else None,
                                       retry_args=mtp_retry_args(rc, exe, effort_end), retry_vram_args=nodraft_retry_args(rc, exe, effort_end),
                                       inkling=inkling_kind.is_inkling(rc), muse=muse_kind.is_muse(rc))
         except BaseException as e:        # noqa: BLE001
@@ -11505,8 +11522,9 @@ def start_split(cfg: dict, spec: dict, exe: str, effort_end: list[str], lazy: bo
                 rc["args"] = list(rc["args"]) + ["--shared-expert-arena", arena]
             if role == "prefill":
                 warn_budget_over_ram(engine_args(rc, announce=False) if "args" in rc else [])
-            engines[role] = StrataEngine(exe, engine_args(rc, exe) + effort_end, cwd=rc.get("cwd"), log=rc.get("log"),
-                                         env=child_env(rc, offline=offline), lazy=lazy, retry_args=mtp_retry_args(rc, exe, effort_end),
+            args = engine_args(rc, exe) + effort_end
+            engines[role] = StrataEngine(exe, args, cwd=rc.get("cwd"), log=rc.get("log"),
+                                         env=child_env(rc, offline=offline, launch_args=args), lazy=lazy, retry_args=mtp_retry_args(rc, exe, effort_end),
                                          retry_vram_args=nodraft_retry_args(rc, exe, effort_end), inkling=inkling_kind.is_inkling(rc),
                                          muse=muse_kind.is_muse(rc))
     except BaseException:
@@ -12162,7 +12180,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         vision = None
         # The engine's own environment. It carries the offline policy too: an engine that fetched a
         # missing shard or a plugin would break the promise the flag makes.
-        env = child_env(cfg, offline=a.offline)
+        cfg["tokenizer"] = str(tpath)
+        env = child_env(cfg, offline=a.offline, defer_spill=True)
         configure_batch_telemetry_env(env, cfg, a.batch_telemetry)
         sampling_defaults = sampling_defaults_from_config(cfg)
         if sampling_defaults:

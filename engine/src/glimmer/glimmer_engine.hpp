@@ -1,4 +1,9 @@
 #pragma once
+
+#ifndef GLIMMER_VERSION
+#define GLIMMER_VERSION "0.1.90"
+#endif
+
 // engine/src/glimmer/glimmer_engine.hpp - Cleanroom Muse-Glimmer 1.5 GGUF + DFlash-2 + C1-C64 + Hybrid CPU/GPU engine
 
 #include "glimmer_model.hpp"
@@ -115,6 +120,9 @@ struct EngineRuntimeInfo {
     bool fp8_prefill_active = false;
     bool paged_batch_active = false;
     int conversation_cache_mib = 0;         // 0 where this engine or this start does not park conversations
+    int conversation_cache_slots = 0;
+    int spill_idle_s = 0;
+    std::function<bool()> spill_idle;
     size_t vram_bytes[2] = {0, 0};
     size_t host_ffn_bytes = 0;
 };

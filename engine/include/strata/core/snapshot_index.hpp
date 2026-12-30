@@ -3,10 +3,15 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <vector>
 
 namespace strata::core {
+
+inline bool valid_split_frontend(const char* digest) {
+    return digest && std::strlen(digest) == 64 && std::strspn(digest, "0123456789abcdef") == 64;
+}
 
 // What the file is bound to: the model files it was computed with, and the engine settings that change what the
 // saved bytes mean.  A read with any other identity is refused before the payload is parsed.
@@ -35,6 +40,8 @@ struct SessionStatus {
     bool dir_flush_unsupported = false;
     // Failed write: basename of our exclusive temporary if cleanup also failed.
     std::string unremoved_temp;
+    // Track metadata publication independently of the session payload.
+    bool sidecar_published = false;
 };
 
 struct ConversationImageKey {

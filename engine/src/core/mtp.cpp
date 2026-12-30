@@ -458,6 +458,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         native_experts_ = shared->native_experts_;
 #if defined(STRATA_HAVE_Q4S)
         q4s_experts_ = shared->q4s_experts_;
+        external_expert_file_ = shared->external_expert_file_;
 #endif
         expert_layout_ = shared->expert_layout_;
         expert_blob_bytes_ = shared->expert_blob_bytes_;
@@ -527,6 +528,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     if (shared == nullptr) {
         native_experts_ = false;
         q4s_experts_ = false;
+        external_expert_file_.clear();
         expert_layout_ = strata::kernels::NativeExpertLayout{};
         expert_blob_bytes_ = strata::kernels::cpu::BLOB;
         std::string strata_file;
@@ -577,6 +579,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
                     return false;
                 }
                 q4s_experts_ = true;
+                external_expert_file_ = strata_file;
             } else if (fmt == "native") {
 #else
             }
@@ -2685,15 +2688,18 @@ bool MtpDrafter::capture_cond_chain(int T, int max_steps, bool coupled, int tier
     return false;
 }
 
-void MtpDrafter::kv_restore(int64_t upto) {
+bool MtpDrafter::kv_restore(int64_t upto, std::string& err) {
     const OnDevice on_device(device_);
-    drain_pending_const();
-    if (st_.kv_mode != 2 || upto <= 0) return;
+    if (!drain_pending(err)) return false;
+    if (st_.kv_mode != 2 || upto <= 0) return true;
     // the ring's blocks below `upto`, from the host copy: a checkpoint resume may have left later cells in them
     const strata::kernels::QsaShapes s = shapes_of(*g_);
     const int64_t b1 = (upto + s.page_size - 1) / s.page_size, b0 = std::max<int64_t>(0, b1 - st_.n_slots);
     strata::kernels::kv_ring_restore(qsa_attn_pools(st_), st_.host, qsa_kv_format(st_), b0, b1, st_.n_slots, s, cs_);
-    cudaStreamSynchronize(cs_);
+    const auto status = cudaStreamSynchronize(cs_);
+    if (status == cudaSuccess) return true;
+    err = std::string("mtp: restoring the K/V ring: ") + cudaGetErrorString(status);
+    return false;
 }
 
 bool MtpDrafter::prepare_prefill(std::string& err) {

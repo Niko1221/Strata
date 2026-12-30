@@ -431,6 +431,7 @@ bool MtpDrafter::load(const std::string &rt_dir, const ModelGeometry &g,
         native_experts_ = shared->native_experts_;
 #if defined(STRATA_HAVE_Q4S)
         q4s_experts_ = shared->q4s_experts_;
+        external_expert_file_ = shared->external_expert_file_;
 #endif
         expert_layout_ = shared->expert_layout_;
         expert_blob_bytes_ = shared->expert_blob_bytes_;
@@ -498,6 +499,7 @@ bool MtpDrafter::load(const std::string &rt_dir, const ModelGeometry &g,
     if (shared == nullptr) {
         native_experts_ = false;
         q4s_experts_ = false;
+        external_expert_file_.clear();
         expert_layout_ = strata::kernels::NativeExpertLayout{};
         expert_blob_bytes_ = strata::kernels::cpu::BLOB;
         std::string strata_file;
@@ -580,6 +582,7 @@ bool MtpDrafter::load(const std::string &rt_dir, const ModelGeometry &g,
                     if (stride > max_stride) max_stride = stride;
                 }
                 q4s_experts_ = true;
+                external_expert_file_ = strata_file;
                 expert_blob_bytes_ = max_stride;
                 expert_layout_.gu_type = kNativeTypeQ4s;
                 expert_layout_.d_type = kNativeTypeQ4s;
@@ -1747,14 +1750,18 @@ catch (sycl::exception const &exc) {
   std::exit(1);
 }
 
-void MtpDrafter::kv_restore(int64_t upto) {
+bool MtpDrafter::kv_restore(int64_t upto, std::string& err) try {
     const OnDevice on_device(device_);
-    if (st_.kv_mode != 2 || upto <= 0) return;
+    if (st_.kv_mode != 2 || upto <= 0) return true;
     // the ring's blocks below `upto`, from the host copy: a checkpoint resume may have left later cells in them
     const strata::kernels::QsaShapes s = shapes_of(*g_);
     const int64_t b1 = (upto + s.page_size - 1) / s.page_size, b0 = std::max<int64_t>(0, b1 - st_.n_slots);
     strata::kernels::kv_ring_restore(qsa_attn_pools(st_), st_.host, qsa_kv_format(st_), b0, b1, st_.n_slots, s, cs_);
-    cs_->wait();
+    cs_->wait_and_throw();
+    return true;
+} catch (sycl::exception const& e) {
+    err = std::string("mtp: restoring the K/V ring: ") + e.what();
+    return false;
 }
 
 bool MtpDrafter::prepare_prefill(std::string &err) try {

@@ -4,6 +4,8 @@
 
 #include "strata/core/ckpt_cow.hpp"
 #include "strata/core/conversation_buffer.hpp"
+#include "strata/core/draft_history.hpp"
+#include "strata/core/snapshot_index.hpp"
 
 #include <algorithm>
 #include <array>
@@ -50,12 +52,6 @@ inline bool conv_cache_gdsf_env() noexcept {
     const char* v = std::getenv("STRATA_CONV_CACHE_GDSF");
     return v != nullptr && v[0] == '1' && v[1] == '\0';
 }
-
-struct ConversationImageKey {
-    int64_t start = 0;
-    uint64_t hash = 0;
-    bool operator==(const ConversationImageKey&) const = default;
-};
 
 struct ConversationCheckpoint {
     std::vector<int32_t> ids;
@@ -219,13 +215,13 @@ inline bool conversation_checkpoints_merge(ConversationCheckpointSplit&& split, 
 /// order given.  The retained checkpoints are a chain (each a prefix of the next), and a request that branches
 /// inside the conversation resumes from the point it shares, which is usually NOT the longest checkpoint: the
 /// deepest one diverges before it.  Keeping only the longest left the slot with nothing such a request could
-/// start from.  An image prompt is not matched again by tokens alone, so it carries none.
+/// start from. Carry picture checkpoints only when the same pictures occur at the same positions.
 inline std::vector<ConversationCheckpoint> conversation_checkpoints_prefixing(
-        const std::vector<ConversationCheckpoint>& checks, const std::vector<int32_t>& live, bool image) {
+        const std::vector<ConversationCheckpoint>& checks, const std::vector<int32_t>& live,
+        const std::vector<ConversationImageKey>& images) {
     std::vector<ConversationCheckpoint> out;
-    if (image) return out;
     for (const ConversationCheckpoint& c : checks)
-        if (c.ids.size() < live.size() && std::equal(c.ids.begin(), c.ids.end(), live.begin()))
+        if (conversation_prefix(c, live, images))
             out.push_back(c);
     return out;
 }
@@ -247,6 +243,7 @@ struct SavedConversation {
     uint32_t gdsf_hits = 0;
     // with a layer split, the later stages' own images, one per stage, in stage order
     std::vector<SavedConversation> stage_images;
+    DraftHistory draft_history;    // only on the root image, for the split DFlash2 drafter
     // STRATA_PARK_ASYNC: set while a background copy fills this image's K/V; its deleter waits for that copy, and as
     // one of the last members it runs before any buffer is freed (whichever copy of the image goes last)
     std::shared_ptr<void> pending;
@@ -262,6 +259,7 @@ struct SavedConversation {
     size_t bytes() const {
         size_t n = live.bytes() + checkpoints.capacity() * sizeof(ConversationCheckpoint) +
                    kv.capacity() * sizeof(ConversationKv);
+        n += draft_history.bytes();
         for (const auto& s : stage_images) n += s.bytes();
         for (const auto& c : checkpoints) n += c.bytes();
         for (const auto& k : kv) n += k.bytes();
@@ -287,21 +285,6 @@ bool conversation_covers(const ConversationCheckpoint& c, const std::vector<Toke
     return j == images.size();
 }
 
-template<class Token>
-int64_t conversation_prefix(const ConversationCheckpoint& c, const std::vector<Token>& prompt,
-                            const std::vector<ConversationImageKey>& images) {
-    const size_t n = c.ids.size();
-    // The last prompt token always starts the next verify window.
-    if (n == 0 || n >= prompt.size() || !std::equal(c.ids.begin(), c.ids.end(), prompt.begin())) return 0;
-    size_t j = 0;
-    for (const auto& image : images) {
-        if (image.start >= (int64_t) n) continue;
-        if (j == c.imgs.size() || !(c.imgs[j++] == image)) return 0;
-    }
-    if (j != c.imgs.size()) return 0;
-    return (int64_t) n;
-}
-
 inline constexpr int conversation_cache_swap_default_block_mib = 0;
 inline bool parse_conversation_cache_swap_block_mib(std::string_view text, int& mib) {
     if (text.empty()) return false;
@@ -318,55 +301,10 @@ inline constexpr size_t conversation_cache_swap_block_bytes(int mib) {
     return (size_t) mib << 20;
 }
 
-/// The conversation `e` snapshots was continued by the request whose tokens are `ids` (checkpoint chain `checks`), but not by
-/// appending: a client (an agent harness) re-renders the reply the engine generated, so `e`'s live tokens agree with `ids` up to
-/// a point L and differ after it, and `e`'s checkpoints deeper than L (taken in that rewritten tail) can never be a prefix of a
-/// request that follows `ids`.  Then `e` adds nothing the outgoing chain does not hold when
-///  - the rewritten tail is a minority of `e` (at most a quarter of its live tokens: a conversation that only shares a system
-///    prompt with `e` differs after that prompt and is kept), and
-///  - the deepest checkpoint of `e` that `ids` extends exists and the chain holds it (or `ids` is it): every resume `e` could
-///    give a request that follows `ids` is then given by the chain, as for a deepest checkpoint held (#342).
-/// Same pictures below that checkpoint; a pinned shared prefix is kept.  `e` is a SavedConversation or a spill Entry.
-template<class E>
-bool conversation_rewritten_tail_held(const E& e, const std::vector<int32_t>& ids,
-                                      const std::vector<ConversationImageKey>& images,
-                                      const std::vector<ConversationCheckpoint>& checks) {
-    const size_t n = e.live.ids.size();
-    if (n == 0) return false;
-    for (const auto& c : e.checkpoints) if (c.pinned) return false;
-    const size_t lim = std::min(n, ids.size());
-    size_t l = 0;
-    while (l < lim && e.live.ids[l] == ids[l]) ++l;
-    if (n - l > n / 4) return false;
-    const ConversationCheckpoint* p = nullptr;
-    for (const auto& c : e.checkpoints) {
-        if (c.ids.empty() || c.ids.size() > l || (p && c.ids.size() <= p->ids.size())) continue;
-        if (!std::equal(c.ids.begin(), c.ids.end(), ids.begin())) continue;
-        size_t within = 0;
-        for (const auto& m : images) if (m.start < (int64_t) c.ids.size()) ++within;
-        if (within != c.imgs.size()) continue;
-        bool ok = true;
-        for (const auto& k : c.imgs) {
-            bool found = false;
-            for (const auto& m : images) if (m == k) { found = true; break; }
-            if (!found) { ok = false; break; }
-        }
-        if (ok) p = &c;
-    }
-    if (!p) return false;
-    if (p->ids.size() == ids.size() && p->imgs == images) return true;
-    for (const auto& k : checks) if (k.ids == p->ids && k.imgs == p->imgs) return true;
-    return false;
-}
 
 class ConversationCache {
 public:
-    struct Match {
-        size_t index = 0;
-        int64_t tokens = 0;
-        bool live = false;
-        uint64_t serial = 0;   // the entry's identity; its index shifts when entries before it go
-    };
+    using Match = SnapshotMatch;
 
     ConversationCache(size_t budget, size_t slots, int64_t min_tokens = 0)
         : budget_(budget), slots_(slots), min_tokens_(min_tokens), gdsf_(conv_cache_gdsf_env()) {
