@@ -7212,6 +7212,134 @@ bool il_arch_ok() {
     return ok[dev] > 0;
 #endif
 }
+
+// For an eight-block Q6_K row, native_mmvq_il accumulates 0+4, 1+5,
+// 2+6, 3+7 before reducing those four values left to right.  Finish
+// a pair of blocks at a time and merge the completed partial immediately.
+// The exact add tree needs the current pair and the running sums only.
+// The integer product stays within [-2^21, 2^21], so i2f_small is exact.
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+template<int COLS>
+__launch_bounds__(128, 4) __global__ void q6k_il_two_groups(const Q6KBlock* __restrict__ w, const int* __restrict__ xq,
+                                                            const float* __restrict__ xd, float* __restrict__ y, int n_out) {
+    constexpr int ROWS = 2;
+    static_assert(COLS >= 5 && COLS <= 8 && WARP == 32);
+    static_assert(sizeof(Q6KBlock) == 210 && sizeof(int32_t) == sizeof(int));
+    static_assert(std::is_signed_v<int32_t> && std::is_same_v<decltype(STRATA_DP4A(int32_t{}, int32_t{}, int32_t{})), int>);
+    const int row = (int(blockIdx.x) * 4 + (threadIdx.x >> 5)) * ROWS;
+    const int lane = threadIdx.x & 31;
+    const int dpos = (lane >> 4) * 8 + ((lane >> 2) & 3);
+    const int hi = (lane >> 4) * 8 + (lane & 7);
+    const int shift = ((lane >> 3) & 1) * 2;
+    const int xb = (lane >> 4) * 4 + ((lane >> 3) & 1);
+    const Q6KBlock* base = w + size_t(row) * 8;
+    static_assert(Q81Il<COLS, false>::CP == 8 && QK == 256 && Q6KTraits::KBY == 8);
+    const auto x = q8_1_cols<COLS, false>(xq, xd, 64);
+    const int* qptr = x.qbase(xb, lane & 7);
+    const float* dptr = x.dbase(xb);
+    float sum[ROWS][COLS] = {};
+#pragma unroll 1
+    for (int pair = 0; pair < 4; pair += 2) {
+#pragma unroll
+        for (int odd = 0; odd < 2; ++odd) {
+            const int v = pair + odd;
+            struct Packed {
+                uint32_t ql, qh;
+                int32_t sc0, sc1;
+                int scale;
+            };
+            Packed data[2][ROWS];
+#pragma unroll
+            for (int g = 0; g < 2; ++g) {
+#pragma unroll
+                for (int i = 0; i < ROWS; ++i) {
+                    auto& t = data[g][i];
+                    const auto& b = base[i * 8 + g * 4 + v];
+                    // Every second 210-byte block loses word alignment.
+                    t.ql = odd ? ldg_nc_b2(b.ql, lane) : ldg_nc_s32(b.ql + 4 * lane);
+                    t.qh = odd ? ldg_nc_b2(b.qh, hi) : ldg_nc_s32(b.qh + 4 * hi);
+                    t.sc0 = ldg_nc_s8(b.scales + dpos);
+                    t.sc1 = ldg_nc_s8(b.scales + dpos + 4);
+                    t.scale = ldg_nc_u16(&b.d);
+                }
+            }
+            float partial[ROWS][COLS] = {};
+#pragma unroll
+            for (int g = 0; g < 2; ++g) {
+                const int b = (g * 4 + v) * 8;
+                int u0[COLS], u1[COLS];
+                float d0[COLS], d1[COLS];
+                x.qat(qptr + b * 64, u0);
+                x.qat(qptr + (b + 2) * 64, u1);
+                x.dat(dptr + b * 8, d0);
+                x.dat(dptr + (b + 2) * 8, d1);
+#pragma unroll
+                for (int i = 0; i < ROWS; ++i) {
+                    const auto& t = data[g][i];
+                    const uint32_t vh = t.qh >> shift;
+                    const uint32_t code0 = (t.ql & 0x0f0f0f0fu) | ((vh << 4) & 0x30303030u);
+                    const uint32_t code1 = ((t.ql >> 4) & 0x0f0f0f0fu) | (vh & 0x30303030u);
+                    // Every input byte lies in [0,63]. No carries cross byte boundaries.
+                    const int32_t w0 = int32_t((code0 + 0x60606060u) ^ 0x80808080u);
+                    const int32_t w1 = int32_t((code1 + 0x60606060u) ^ 0x80808080u);
+                    const float scale = __half2float(__ushort_as_half((unsigned short)t.scale));
+#pragma unroll
+                    for (int c = 0; c < COLS; ++c) {
+                        const int p0 = STRATA_DP4A(w0, int32_t(u0[c]), int32_t{});
+                        const int p1 = STRATA_DP4A(w1, int32_t(u1[c]), int32_t{});
+                        const float t0 = i2f_small(p0 * t.sc0 + kI2fMagic);
+                        const float t1 = i2f_small(p1 * t.sc1 + kI2fMagic);
+                        const float z = __fmaf_rn(d1[c], t1, __fmaf_rn(d0[c], t0, 0.f));
+                        partial[i][c] = __fmaf_rn(scale, z, partial[i][c]);
+                    }
+                }
+            }
+#pragma unroll
+            for (int i = 0; i < ROWS; ++i)
+#pragma unroll
+                for (int c = 0; c < COLS; ++c)
+                    sum[i][c] = v ? __fadd_rn(sum[i][c], partial[i][c]) : partial[i][c];
+        }
+    }
+    // Transpose the final butterfly so adjacent lanes store one output pair.
+    float outputs[16] = {};
+#pragma unroll
+    for (int c = 0; c < COLS; ++c) {
+        outputs[2 * c] = sum[0][c];
+        outputs[2 * c + 1] = sum[1][c];
+    }
+    const float out = s26ts::tsum<16>(outputs, lane);
+    const int slot = s26ts::tsum_token<16>(lane);
+    if (slot < 2 * COLS && lane == s26ts::tsum_lane<16>(slot)) y[size_t(slot / 2) * n_out + row + (slot & 1)] = out;
+}
+
+bool launch_q6k_groups_89(const void* weights, const void* x_il, float* y, int n_in, int n_out, int cols,
+                          cudaStream_t stream) {
+    // Preserve explicit row and prefetch overrides, including parity sweeps.
+    static const bool enabled = [] {
+        const char* p = std::getenv("STRATA_Q6K_IL_GROUPS");
+        return p && p[0] == '1' && !p[1];
+    }();
+    if (!enabled || cols < 5 || cols > 8 || n_in != 8 * QK || n_out < 12288 || (n_out & 7) ||
+        (reinterpret_cast<uintptr_t>(weights) & 3u) || (reinterpret_cast<uintptr_t>(x_il) & 15u) ||
+        (reinterpret_cast<uintptr_t>(y) & 3u) || g_tune_rows || g_il_pf >= 0 || il_pf_env() >= 0 || il_cc() != 89)
+        return false;
+    for (const auto& rule : il_env_rows())
+        if (rule.type == 14 && rule.ncols == cols) return false;
+    const auto* w = static_cast<const Q6KBlock*>(weights);
+    const Q81IlParts a = q8_1_il_parts(x_il, n_in, cols);
+    switch (cols) {
+    case 5: q6k_il_two_groups<5><<<n_out / 8, 128, 0, stream>>>(w, a.bm, a.d, y, n_out); break;
+    case 6: q6k_il_two_groups<6><<<n_out / 8, 128, 0, stream>>>(w, a.bm, a.d, y, n_out); break;
+    case 7: q6k_il_two_groups<7><<<n_out / 8, 128, 0, stream>>>(w, a.bm, a.d, y, n_out); break;
+    case 8: q6k_il_two_groups<8><<<n_out / 8, 128, 0, stream>>>(w, a.bm, a.d, y, n_out); break;
+    default:
+        return false;
+    }
+    return true;
+}
+#endif
+
 }  // namespace
 
 bool native_mmvq_il_supported(int ggml_type, int ncols, int n_out) {
@@ -7252,7 +7380,6 @@ void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, cons
         return;
     }
     const int r = g_tune_rows ? g_tune_rows : il_rows(ggml_type, ncols, n_out);
-    strata::dispatch::kernel(strata::dispatch::kDense, 10 + r, ggml_type, n_in, n_out, ncols);   // BW-MEASURE: the interleaved MMVQ, r rows a warp
     validate_shape(n_in, ncols, QK);
     validate_pointer(weights);
     if (ncols == 1) x_il = x_q8_1;   // one column: the plain blocks, no interleaved copy
@@ -7260,6 +7387,14 @@ void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, cons
     validate_pointer(y);
     validate_stream(stream);
     const auto s = static_cast<cudaStream_t>(stream);
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+    if (ggml_type == Q6KTraits::TYPE && launch_q6k_groups_89(weights, x_il, y, n_in, n_out, ncols, s)) {
+        strata::dispatch::kernel(strata::dispatch::kDense, 12, ggml_type, n_in, n_out, ncols);   // two rows per warp
+        launch_check();
+        return;
+    }
+#endif
+    strata::dispatch::kernel(strata::dispatch::kDense, 10 + r, ggml_type, n_in, n_out, ncols);   // BW-MEASURE: the interleaved MMVQ, r rows a warp
     switch (ggml_type) {
     case 23: launch_il_rows<IlIQ4XS>(r, weights, x_il, y, n_in, n_out, ncols, s); break;
     case 12: launch_il_rows<IlQ4K>(r, weights, x_il, y, n_in, n_out, ncols, s); break;
