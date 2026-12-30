@@ -767,11 +767,9 @@ bool serve_window_group(WindowLayer& a, WindowMailbox& m, std::atomic<uint32_t>&
                 const int cnt = end - first;
                 if (exclusive) {
                     const std::vector<Miss> batch(jobs.begin() + first, jobs.begin() + end);
-                    if (!transfer_exclusive(a.block, a.stride, batch)) { window_fail("expert exchange"); return true; }
-                    // M9: Refresh device map when either full dirty flag OR per-block async_dirty_mask is set!
-                    if (async_device_plan && (async_map_dirty || async_dirty_mask) && end == (int) jobs.size()) {
-                        if (!upload_device_map()) { window_fail("window device map upload"); return true; }
-                    }
+                    // M9: Fold device map upload before copy-stream sync to avoid a second cudaStreamSynchronize.
+                    const bool want_map = async_device_plan && (async_map_dirty || async_dirty_mask) && end == (int) jobs.size();
+                    if (!transfer_exclusive(a.block, a.stride, batch, want_map)) { window_fail("expert exchange"); return true; }
                 } else if (ssd_active && ssd_store && ssd_store->active()) {
                     // Plan 3 S2-SSD: stage GPU misses from Direct-IO SSD store + put-back evicted VRAM experts.
                     int eids[kWindowStage];
