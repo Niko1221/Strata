@@ -34228,13 +34228,16 @@ int main(int argc, char** argv) {
                 // as before.  STRATA_PREFILL_YIELD_TOKENS_EXACT=1: whole grid chunks only (the reader reads the same
                 // chunks as off; the writers' rows never depend on the read) and off where the read lends expert slots.
                 // STRATA_PIPED_CONCURRENT (above) and STRATA_BATCH_CONCURRENT_READ win when they are on.
+#ifdef STRATA_Q4_LITE
+                const int64_t py_tokens = strata::program::prefill_yield::tokens_setting(
+                    o.prefill_yield_tokens, ::strata::program::RuntimeConfig::value("STRATA_PREFILL_YIELD_TOKENS"),
+                    ::strata::program::RuntimeConfig::value("STRATA_Q4_ARCH"),
+                    strata::program::prefill_yield::default_on_for(all_experts_resident, any_loan));
+#else
                 static const int64_t py_tokens = strata::program::prefill_yield::tokens_setting(
                     o.prefill_yield_tokens, ::strata::program::RuntimeConfig::value("STRATA_PREFILL_YIELD_TOKENS"),
-                    ::strata::program::RuntimeConfig::value("STRATA_Q4_ARCH")
-#ifdef STRATA_Q4_LITE
-                    , true
+                    ::strata::program::RuntimeConfig::value("STRATA_Q4_ARCH"));
 #endif
-                );
                 if (py_tokens > 0) {
                     namespace pyr = strata::program::prefill_yield;
                     static const bool py_exact = pyr::exact_setting(::strata::program::RuntimeConfig::value("STRATA_PREFILL_YIELD_TOKENS_EXACT"));
