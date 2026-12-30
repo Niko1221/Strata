@@ -2503,14 +2503,15 @@ def data_dir_of(args: list[Any]) -> Path | None:
             if flag == "--pack" and path.name == "pack" and len(path.parents) > 1 and path.parents[1].name in ("metal", "main"):
                 # a .strata tier's converted files (qwen4_family.metal_paths / main_paths): <data>/models/<family>/<metal|main>/<tier>/pack, not <data>/packs/<tag>
                 for parent in path.parents:
-                    if parent.name.lower() == "models" and parent.parent != parent:
+                    if parent.name.lower() == "models" and parent.parent != parent and parent.parent != parent.parent.parent:
                         return parent.parent
-            return path.parents[up - 1] if len(path.parents) >= up else None
+            cand = path.parents[up - 1] if len(path.parents) >= up else None
+            return cand if (cand is not None and cand != cand.parent) else None
     for flag in ("--model", "--native", "--ple-gguf"):
         if flag in items and items.index(flag) + 1 < len(items):
             path = Path(items[items.index(flag) + 1])
             for parent in path.parents:
-                if parent.name.lower() == "models" and parent.parent != parent:
+                if parent.name.lower() == "models" and parent.parent != parent and parent.parent != parent.parent.parent:
                     return parent.parent
     return None
 

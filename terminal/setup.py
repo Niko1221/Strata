@@ -13756,13 +13756,18 @@ def qwen4_gguf_prepare(folder: Path, shard1: Path, pack: Path, build: str | None
         elif pack_from == "unknown":
             prepared_files.stamp(pack, "iq_pack", version=prepared_files.version_of(pack), source=prepared_files.source_identity(shard1, ["--direct-native"]))
         return shard1
-    prepared_again(trunk, "qwen4_split_gguf")             # made by an older output of the tool than this Strata accepts (strata_control/prepared_files.py): made again
-    split = False
-    if not (own_gguf_is_whole(trunk) and prepared_files.current(trunk, shard1, "qwen4_split_gguf", args=split_args)):        # #8043: whole GGUF + current source identity, never reuse a cut-short trunk view
-        say("  Preparing the trunk view of the model for the engine (a few minutes, one time) ...")
-        run([sys.executable, str(qwen4_gguf_tool(qwen4_family.GGUF_SPLIT_TOOL, "prepares the " + (build or qwen4_family.GGUF_BUILD) + " file for the engine", build)), "--gguf", str(shard1), "--out", str(trunk), *split_args])
-        prepared_files.stamp(trunk, "qwen4_split_gguf", source=prepared_files.source_identity(shard1, split_args))
-        split = True
+    if shard1 == trunk and own_gguf_is_whole(trunk):
+        # #12476: reusing an already-prepared trunk view when the user deleted the redundant raw shard 1;
+        # skip re-splitting and keep the existing pack if valid.
+        split = False
+    else:
+        prepared_again(trunk, "qwen4_split_gguf")             # made by an older output of the tool than this Strata accepts (strata_control/prepared_files.py): made again
+        split = False
+        if not (own_gguf_is_whole(trunk) and prepared_files.current(trunk, shard1, "qwen4_split_gguf", args=split_args)):        # #8043: whole GGUF + current source identity, never reuse a cut-short trunk view
+            say("  Preparing the trunk view of the model for the engine (a few minutes, one time) ...")
+            run([sys.executable, str(qwen4_gguf_tool(qwen4_family.GGUF_SPLIT_TOOL, "prepares the " + (build or qwen4_family.GGUF_BUILD) + " file for the engine", build)), "--gguf", str(shard1), "--out", str(trunk), *split_args])
+            prepared_files.stamp(trunk, "qwen4_split_gguf", source=prepared_files.source_identity(shard1, split_args))
+            split = True
     prepared_again(pack, "iq_pack")
     # the pack is cut from the trunk (native_experts.txt holds its tensor types and offsets): a trunk split again, or one the pack's stamp says it was not cut from, is cut again
     pack_there = (pack / "native_experts.txt").exists() and (pack / "tokenizer" / "vocab.json").exists()
@@ -14669,7 +14674,14 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
         and qwen4_defer_drafter(a, mtp_mode, main_here)
         and not _auto_wants_mtp
     )
+    data0, _ = data_folder_for(a)
+    prep = qwen4_gguf_install_folder(a, folder, own, data0, model, tag)
+    _existing_trunk = prep / qwen4_family.gguf_trunk_view(model)
+    _raw_shard1 = mapped_own.get("shard1") or (folder / files["shard1"][0].rsplit("/", 1)[-1])
+    reuse_existing_trunk = (not own) and (not _raw_shard1.is_file()) and own_gguf_is_whole(_existing_trunk)
     for r in roles:
+        if r == "shard1" and reuse_existing_trunk:
+            continue
         base = files[r][0].rsplit("/", 1)[-1]
         p = mapped_own.get(r) or (folder / base)
         if own and r not in mapped_own and not qwen4_gguf_have(a, p, files[r][1]):
@@ -14677,8 +14689,6 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
         if not qwen4_gguf_have(a, p, files[r][1]):
             part = p.with_name(p.name + ".part")
             left += (qwen4_gguf_bytes(r, model) - (part.stat().st_size if part.is_file() else 0)) / 1e9
-    data0, _ = data_folder_for(a)
-    prep = qwen4_gguf_install_folder(a, folder, own, data0, model, tag)
     rt_home = folder if (folder / qwen4_family.gguf_mtp_rt_name(model) / "dense.bin").is_file() else prep
     mtp_rt_name = qwen4_family.gguf_mtp_rt_name(model)                # mtp-rt (the BF16 route), mtp-rt-blk40 for a build whose draft layer is in its file
     prep_need = 0.0                                                  # what lands in `prep` (a folder of Strata's own when the person's files stay untouched)
@@ -14742,7 +14752,11 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     shard1_was = folder / qwen4_family.gguf_files(model)["shard1"][0].rsplit("/", 1)[-1]
     split_was = qwen4_family.gguf_split_args(model, backend=backend)
     tied = shard1_was.is_file() and trunk_was.is_file() and prepared_files.source_state(trunk_was, shard1_was, split_was) == "same"      # the trunk view was cut from this file as it is now
-    shard1 = qwen4_gguf_fetch(a, "shard1", folder, own, model, patch=mtp_mode != "off" and sidecar_path is None)
+    if reuse_existing_trunk:
+        shard1 = trunk_was
+        ok(f"reusing prepared trunk view {trunk_was.name} (raw shard 1 not needed)")
+    else:
+        shard1 = qwen4_gguf_fetch(a, "shard1", folder, own, model, patch=mtp_mode != "off" and sidecar_path is None)
     if tied and shard1 == shard1_was and prepared_files.source_state(trunk_was, shard1, split_was) == "changed" and model in qwen4_family.GSQ_BUILDS and _shard_is_pinned(shard1, model):
         # only the draft layer (blk.40, which the trunk view leaves out) changed in a GSQ-RCO file that was brought to the new draft layer: the trunk view is still exactly what it was cut from
         prepared_files.stamp(trunk_was, "qwen4_split_gguf", version=prepared_files.version_of(trunk_was), source=prepared_files.source_identity(shard1, split_was))
@@ -15559,14 +15573,17 @@ def gguf_strata_experts_path(gguf: Path, scan_bytes: int = 192 << 20) -> str | N
 
 
 def qwen4_gguf_names_this_strata(gguf: Path, strata: Path) -> bool:
-    """The converted dense GGUF and the engine pack name the .strata by ABSOLUTE path. When the models folder moves (a copy to another drive, the folder chosen in Settings, hard links in a new folder) the
-    prepared files still point at the old place and the engine fails with "Failed to open .strata file" (QA0234 QA-WIN-NV). A GGUF that names another path than the .strata used now is made again
-    (30 seconds, no download), also when the old file still exists: the engine would read that one. Unreadable or no key: judged current, as before."""
+    """The converted dense GGUF and the engine pack name the .strata (relative to the GGUF's folder since #12438, or absolute in older conversions).
+    When the models folder moves (or an older conversion carries a foreign absolute path from Windows/WSL), a GGUF that resolves to another path
+    than `strata` is rebuilt (30 seconds, no download). Unreadable or no key: judged current, as before."""
     named = gguf_strata_experts_path(gguf)
     if not named:
         return True
     try:
-        return os.path.normcase(os.path.abspath(named)) == os.path.normcase(os.path.abspath(str(strata)))
+        named_p = Path(named)
+        if not named_p.is_absolute() and not named.startswith(("/", "\\")):
+            named_p = Path(gguf).parent / named_p
+        return os.path.normcase(os.path.abspath(str(named_p))) == os.path.normcase(os.path.abspath(str(strata)))
     except (OSError, ValueError):
         return True
 
@@ -15618,7 +15635,7 @@ def qwen4_main_prepare(
         paths["profile"].unlink(missing_ok=True)                 # the expert profile is read from the .strata too: made again with the new conversion (never one of another file)
         run(
             [sys.executable, str(qwen4_main_tool("to_gguf", "converts the model")),
-             "--strata", str(strata), "--hf-dir", str(paths["hf"]), "--ple-gguf", str(ple), "--out", str(gguf)],
+             "--strata", str(strata), "--hf-dir", str(paths["hf"]), "--ple-gguf", str(ple), "--out", str(gguf), "--relative-experts"],
             env=conv_env,
         )
         prepared_files.stamp(gguf, "qwen4_main_gguf", version=1, source=prepared_files.source_identity(strata))      # made from THIS .strata: another file (v2 -> v3) makes it again, whatever the file times say

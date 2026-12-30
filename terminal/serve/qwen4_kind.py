@@ -597,6 +597,10 @@ def _with_a2_prefill_default(cfg: dict, args: list, *, exe: str | None = None, e
     """
     if not is_qwen4(cfg) or is_strata_build(cfg):
         return args
+    # #12447: hand-maintained configs without `args_written` cannot be distinguished from explicit user choices;
+    # leave their `--prefill 4096` untouched instead of silently rewriting it to `auto`.
+    if "args_written" not in cfg or not isinstance(cfg.get("args_written"), list):
+        return args
     from strata_control import user_args
     if "--prefill" in user_args.capture(cfg):
         return args

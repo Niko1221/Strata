@@ -176,6 +176,7 @@ class TestF4F7F8F15F28ControlServe(unittest.TestCase):
             "model_name": "qwen4-35b-a3b-ud-q4_k_xl",
             "backend": "cuda",
             "args": ["--native", "m.gguf", "--prefill", "4096"],
+            "args_written": ["--native", "m.gguf", "--prefill", "4096"],
         }
         # Server passes --batch 2 -> MUST keep 4096!
         out_batch = qwen4_kind._with_a2_prefill_default(

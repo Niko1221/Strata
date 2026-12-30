@@ -967,15 +967,18 @@ def windows_display_adapters() -> list[dict]:
     Win32_VideoController when the key lists nothing: {"vendor": "10de"|"1002"|"8086"|..., "device": int, "name",
     "vram_gb"}. Empty off Windows or when neither can be read."""
     found = _windows_display_adapters_registry()
-    if len({a.get("vendor") for a in found} & {"10de", "1002", "8086"}) > 1:
-        # The registry keeps the driver entry of a card that was taken out (an NVIDIA card swapped for a Radeon or Arc,
-        # #3892 / #8780): when more than one make is listed, only the adapters Windows reports as present now count.
-        # Ask native Win32 cfgmgr32 (~0.3 ms) first; fall back to the cached PowerShell query only if it returns nothing.
-        live = _windows_present_adapters_native() or _windows_adapters_cim()
-        present = {(a["vendor"], a["device"]) for a in live}
-        now = [a for a in found if (a["vendor"], a["device"]) in present]
-        if now:
-            return now
+    if found:
+        # The registry keeps the driver entry of a card that was taken out (#3892, #8780, #12563).
+        # Ask native Win32 cfgmgr32 (~0.3 ms, 0 subprocesses) whenever registry adapters exist; fall back to
+        # the cached CIM query only when multiple vendors are listed and native returns nothing.
+        live = _windows_present_adapters_native()
+        if not live and len({a.get("vendor") for a in found} & {"10de", "1002", "8086"}) > 1:
+            live = _windows_adapters_cim()
+        if live:
+            present = {(a["vendor"], a["device"]) for a in live}
+            now = [a for a in found if (a["vendor"], a["device"]) in present]
+            if now:
+                return now
     return found or _windows_adapters_cim()
 
 

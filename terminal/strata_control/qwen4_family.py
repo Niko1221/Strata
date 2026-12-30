@@ -2573,7 +2573,10 @@ def _legacy_main_matches(gguf: Path, source_path) -> bool:
     named = _gguf_strata_experts_path(gguf)
     if named:
         try:
-            a = os.path.normcase(str(Path(named).expanduser().resolve()))
+            named_p = Path(named).expanduser()
+            if not named_p.is_absolute() and not named.startswith(("/", "\\")):
+                named_p = gguf.parent / named_p
+            a = os.path.normcase(str(named_p.resolve()))
             b = os.path.normcase(str(Path(source_path).expanduser().resolve()))
             if a != b:
                 return False

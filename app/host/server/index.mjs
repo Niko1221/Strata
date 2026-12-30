@@ -111,7 +111,7 @@ import { createEngineLibrary } from './engine-library.mjs';
 import { forbidden as acquisitionForbidden } from './acquisition.mjs';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { nativeGateway } from './native-gateway.mjs';
-import { nativeModelEntries } from './native-models.mjs';
+import { nativeModelEntries, lazyModelEntries } from './native-models.mjs';
 import { apiPath } from './api-paths.mjs';
 import { appHostAnswers, findFreePort, listenProblem } from './ports.mjs';
 import { validateChatImages } from './chat-images.mjs';
@@ -3207,9 +3207,22 @@ async function openai(req, res, path, method, via) {
 
 async function routeInference(req, res, path, method, via) {
   const maxBody = inferenceBodyLimit();
-  if(native.state().instances.length){
-    if(path==='/v1/models'&&method==='GET')return json(res,200,{object:'list',data:nativeModelEntries(native.readyInstances())});
-    if(method==='POST'&&['/v1/chat/completions','/v1/messages','/v1/responses'].includes(path)){if(store.get().serving?.pauseServing)return error(res,503,'New API requests are paused.');if(path==='/v1/responses'&&!native.state().capabilities.responses)return error(res,501,'Update the native Strata installation to use the Responses API.');return nativeGateway({req,res,path,body:await readBody(req,maxBody),control:native,serving,mcpAllowed:model=>serving.mcpToolsAllowed(req,via,model)});}
+  const lazyList = typeof native.lazyModels === 'function' ? native.lazyModels() : [];
+  if (path === '/v1/models' && method === 'GET' && (native.state().instances.length || lazyList.length)) {
+    const liveRows = nativeModelEntries(native.readyInstances());
+    const liveIds = new Set(liveRows.map(r => r.id));
+    return json(res, 200, { object: 'list', data: [...liveRows, ...lazyModelEntries(lazyList, liveIds)] });
+  }
+  if (method === 'POST' && ['/v1/chat/completions', '/v1/messages', '/v1/responses'].includes(path) && (native.state().instances.length || lazyList.length)) {
+    if (store.get().serving?.pauseServing) return error(res, 503, 'New API requests are paused.');
+    const body = await readBody(req, maxBody);
+    if (!native.state().instances.length && lazyList.length && typeof native.ensureLazyLoaded === 'function') {
+      await native.ensureLazyLoaded(body?.model);
+    }
+    if (native.state().instances.length) {
+      if (path === '/v1/responses' && !native.state().capabilities.responses) return error(res, 501, 'Update the native Strata installation to use the Responses API.');
+      return nativeGateway({ req, res, path, body, control: native, serving, mcpAllowed: model => serving.mcpToolsAllowed(req, via, model) });
+    }
   }
   if(path==='/v1/responses'&&method==='POST')return error(res,503,'Load a native Strata model to use the Responses API.');
 

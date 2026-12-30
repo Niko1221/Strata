@@ -6053,6 +6053,10 @@ def child_env(cfg: dict, *, offline: bool = False) -> dict:
             env["ZE_AFFINITY_MASK"] = ""
             env["ONEAPI_DEVICE_SELECTOR"] = ""
     elif cfg.get("backend") == "sycl":               # Intel Arc (Level Zero / SYCL): expose only selected cards in Helper..Main order
+        if os.name == "nt":
+            # #12563: on Windows with built-in Intel Arc Graphics beside a discrete Arc card, an inherited
+            # ZE_ENABLE_PCI_ID_DEVICE_ORDER puts the built-in iGPU at ordinal 0 and breaks ZE_AFFINITY_MASK=0.
+            env.pop("ZE_ENABLE_PCI_ID_DEVICE_ORDER", None)
         sycl_cards = ordered_gpus(cfg)
         if sycl_cards:
             env["ZE_AFFINITY_MASK"] = ",".join(str(i) for i in sycl_cards)

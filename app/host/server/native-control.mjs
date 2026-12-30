@@ -2796,5 +2796,49 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
    return result;
   });
  }
- return {state:publicState,engineJob,drafterOptions,downloadSource,saveDownloadSource,hasPendingResume:()=>existsSync(resumePath),writeUpdateResume,ramReserve,saveRamReserve,modelPort,saveModelPort,promptCacheSpread,savePromptCacheSpread,autoLoad,saveAutoLoad,settingsHints,tuneStatus,tuneEffective,tuneOff,tunePresets:{list:()=>autotuner.list(),action:(kind,id,extra)=>autotuner.action(kind,id,extra),undoFor:async args=>withTuneConfig(directory,tuneConfig(args),path=>autotuner.undoFor(path))},refresh,localPreview,configure,setDownloadDirectory,planModelsFolder,startModelsFolder,interruptedMove,finishInterruptedMove,leaveInterruptedMove,plan,settings,save,saveRunSettings,conversationCache,settingsFile,openSettingsFile,operation,resetPlan,dismissRestart,cancel,async unload(id,force){const model=instances.get(id)?.model,s=await unload(id,force);noteUnloaded(model);return s;},loadLast,onlyByHand,noteRefusal,resolveInstance,poll,resumeAfterSleep,hasPollTimer:()=>timer!==null,hasMcpClient:()=>child!==null,logs:()=>logs.slice(),benchmarkReport:()=>normalizeBenchmarkReport(readJson(join(directory,'native-benchmark.json'),null)),setDefault(id){defaultId=resolveInstance(id).id;emit();return publicState();},hasLive:()=>[...instances.values()].some(i=>i.status==='ready'),hasActiveWork:()=>[...instances.values()].some(i=>i.status==='loading'||(i.status==='ready'&&i.phase&&!['idle','unavailable','unloaded'].includes(i.phase)))||busy(requests().filter(r=>instances.has(r.instanceId))),readyInstances:()=>[...instances.values()].filter(dispatchable),reservedPorts:()=>[...instances.values()].map(i=>i.port),defaultInstanceId:()=>defaultId,close};
+ /** #12568: installed ready models whose saved run config enables `lazy_load: true` and are not currently running. */
+ function lazyModels(){
+  const loadedModels=new Set([...instances.values()].map(i=>i.model).filter(Boolean));
+  const out=[];
+  for(const entry of (snapshot.installed?.models??[])){
+   if(!entry?.ready||!entry.model||loadedModels.has(entry.model))continue;
+   const cfgPath=entry.configPath??(entry.config?join(repo(),entry.config):null);
+   if(!cfgPath)continue;
+   const cfg=readJson(cfgPath,null);
+   if(!cfg||cfg.lazy_load!==true)continue;
+   const apiModelId=typeof cfg.model_name==='string'&&cfg.model_name?cfg.model_name:entry.model;
+   const aliases=Array.isArray(cfg.aliases)?cfg.aliases.filter(a=>typeof a==='string'&&a):[];
+   out.push({
+    model:entry.model,
+    apiModelId,
+    label:entry.label||apiModelId,
+    context:entry.context||cfg.context||null,
+    vision:Boolean(cfg.vision||nativeStrataVisionShard(cfg)),
+    aliases,
+   });
+  }
+  return out;
+ }
+ async function ensureLazyLoaded(asked,{timeoutMs=300000}={}){
+  const candidates=lazyModels();
+  if(!candidates.length)return null;
+  let target=null;
+  if(typeof asked==='string'&&asked.trim()){
+   const needle=asked.trim().toLowerCase();
+   target=candidates.find(m=>m.apiModelId.toLowerCase()===needle||m.model.toLowerCase()===needle||m.aliases.some(a=>a.toLowerCase()===needle))??null;
+  }else if(candidates.length===1){
+   target=candidates[0];
+  }
+  if(!target)return null;
+  const started=await operation('load',{model:target.model});
+  const jobId=started?.id;
+  const deadline=Date.now()+timeoutMs;
+  while(jobId&&Date.now()<deadline){
+   const cur=jobs.get(jobId);
+   if(!cur||cur.state!=='running')break;
+   await new Promise(resolve=>{const t=setTimeout(resolve,100);t.unref?.();});
+  }
+  return [...instances.values()].find(i=>dispatchable(i)&&i.model===target.model)??null;
+ }
+ return {state:publicState,engineJob,drafterOptions,downloadSource,saveDownloadSource,hasPendingResume:()=>existsSync(resumePath),writeUpdateResume,ramReserve,saveRamReserve,modelPort,saveModelPort,promptCacheSpread,savePromptCacheSpread,autoLoad,saveAutoLoad,settingsHints,tuneStatus,tuneEffective,tuneOff,tunePresets:{list:()=>autotuner.list(),action:(kind,id,extra)=>autotuner.action(kind,id,extra),undoFor:async args=>withTuneConfig(directory,tuneConfig(args),path=>autotuner.undoFor(path))},refresh,localPreview,configure,setDownloadDirectory,planModelsFolder,startModelsFolder,interruptedMove,finishInterruptedMove,leaveInterruptedMove,plan,settings,save,saveRunSettings,conversationCache,settingsFile,openSettingsFile,operation,resetPlan,dismissRestart,cancel,async unload(id,force){const model=instances.get(id)?.model,s=await unload(id,force);noteUnloaded(model);return s;},loadLast,onlyByHand,noteRefusal,resolveInstance,poll,resumeAfterSleep,hasPollTimer:()=>timer!==null,hasMcpClient:()=>child!==null,logs:()=>logs.slice(),benchmarkReport:()=>normalizeBenchmarkReport(readJson(join(directory,'native-benchmark.json'),null)),setDefault(id){defaultId=resolveInstance(id).id;emit();return publicState();},hasLive:()=>[...instances.values()].some(i=>i.status==='ready'),hasActiveWork:()=>[...instances.values()].some(i=>i.status==='loading'||(i.status==='ready'&&i.phase&&!['idle','unavailable','unloaded'].includes(i.phase)))||busy(requests().filter(r=>instances.has(r.instanceId))),readyInstances:()=>[...instances.values()].filter(dispatchable),lazyModels,ensureLazyLoaded,reservedPorts:()=>[...instances.values()].map(i=>i.port),defaultInstanceId:()=>defaultId,close};
 }
