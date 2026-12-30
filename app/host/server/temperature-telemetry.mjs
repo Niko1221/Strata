@@ -3,18 +3,16 @@
  * so the card never shows a made-up number.
  *
  * Linux: the kernel's hwmon sensors (coretemp, k10temp, zenpower for the processor; nvme and drivetemp for the drives).
- * Windows: the drive reports its own temperature to a query that needs no administrator (IOCTL_STORAGE_QUERY_PROPERTY with the device
- *   temperature property). Get-StorageReliabilityCounter is tried first because it is the documented route; on a normal account it is
- *   refused, then the query is used. One long-lived PowerShell asks every 30 s (windows-poll.mjs).
+ * Windows: off by default (#7682); only when STRATA_DRIVE_TEMP=1 is explicitly set, asks the native Rust Win32 bridge
+ *   (/shell/win32/drive-temp: IOCTL_STORAGE_QUERY_PROPERTY strictly on verified NVMe drives, zero PowerShell / zero C# Add-Type, #12270).
  *   There is no unprivileged, trustworthy processor temperature on Windows, so none is shown there.
  * macOS: none.
  */
 import { readFile, readdir } from 'node:fs/promises';
 import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
-import { spawn } from 'node:child_process';
 import { dirname, join } from 'node:path';
-import { createPowerShellLoop, endWithHost } from './windows-poll.mjs';
 import { stateRoot } from './platform-paths.mjs';
+import { win32BridgeRequest } from './win32-bridge.mjs';
 
 const CPU_SENSORS = new Set(['coretemp', 'k10temp', 'zenpower', 'cpu_thermal', 'cpu-thermal']);
 const DISK_SENSORS = new Set(['nvme', 'drivetemp']);
@@ -49,50 +47,13 @@ export async function readLinuxTemperatures({ base = '/sys/class/hwmon', read = 
   return pickTemperatures(entries);
 }
 
-/** One line of the Windows loop: "ssd 53" or "ssd -". */
+/** One formatted temperature line: "ssd 53" or "ssd -". */
 export function parseSsdLine(line) {
   const m = /^\s*ssd\s+(-?\d+|-)\s*$/.exec(String(line));
   if (!m) return undefined;
   const value = m[1] === '-' ? NaN : Number(m[1]);
   return plausible(value) ? value : null;
 }
-
-const WINDOWS_SCRIPT = String.raw`
-$ErrorActionPreference='SilentlyContinue'
-$cs=@'
-using System;
-using System.Runtime.InteropServices;
-public static class StrataDiskTemp {
-  [DllImport("kernel32.dll", SetLastError=true, CharSet=CharSet.Unicode)] static extern IntPtr CreateFile(string n, uint a, uint s, IntPtr p, uint d, uint f, IntPtr t);
-  [DllImport("kernel32.dll", SetLastError=true)] static extern bool DeviceIoControl(IntPtr h, uint c, byte[] i, uint il, byte[] o, uint ol, out uint r, IntPtr ov);
-  [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
-  public static int Read(int n) {
-    IntPtr h = CreateFile("\\\\.\\PhysicalDrive" + n, 0, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
-    if (h == (IntPtr)(-1)) return -1;
-    try {
-      byte[] q = new byte[12]; q[0] = 0x34; byte[] o = new byte[512]; uint r;
-      if (!DeviceIoControl(h, 0x002D1400, q, 12, o, 512, out r, IntPtr.Zero)) return -1;
-      if (BitConverter.ToUInt16(o, 12) < 1) return -1;
-      return BitConverter.ToInt16(o, 26);
-    } finally { CloseHandle(h); }
-  }
-}
-'@
-$compiled=$false
-while($true){
-  $max=-1
-  $c=@(Get-PhysicalDisk | Get-StorageReliabilityCounter | Where-Object { $_.Temperature -gt 0 })
-  if($c.Count -gt 0){ $max=($c | Measure-Object Temperature -Maximum).Maximum }
-  else {
-    if(-not $compiled){ Add-Type -TypeDefinition $cs; $compiled=$true }
-    # only drives Windows names as NVMe, one at a time: a RAID, SATA, USB or unknown drive is never asked (a driver stack that stalls on this query
-    # froze whole PCs, #4661)
-    foreach($d in @(Get-PhysicalDisk | Where-Object { $_.BusType -eq 'NVMe' })){ $v=[StrataDiskTemp]::Read([int]$d.DeviceId); if($v -gt $max){ $max=$v } }
-  }
-  if($max -gt 0){ [Console]::Out.WriteLine('ssd '+$max) } else { [Console]::Out.WriteLine('ssd -') }
-  [Console]::Out.Flush()
-  Start-Sleep -Seconds 30
-}`;
 
 /** How long the first pass of the reader may take before it is given up for good (a healthy pass takes a second or two). */
 export const FIRST_PASS_MS = 45_000;
@@ -101,40 +62,57 @@ export const FIRST_PASS_MS = 45_000;
 export const sentinelPath = (env = process.env, platform = process.platform) => join(stateRoot(env, platform), 'drive-temperature.probe');
 
 /**
- * `sentinel`: { exists(), write(), remove() }. The reader leaves the marker before it first asks a drive and removes it when the first answer has come. A host
- * that is still there with a marker at its next start died, or the PC did, in the middle of the question: the reader stays off from then on (the line is left
- * out of the Monitor; deleting the file brings it back). It never asks again after a first pass that took longer than FIRST_PASS_MS either.
+ * Native Win32 bridge SSD temperature reader (NVMe IOCTL_STORAGE_QUERY_PROPERTY in Rust, zero PowerShell).
+ * Preserves the crash-marker sentinel (#4661): leaves the marker before its first query and clears it on first answer.
  */
-export function createWindowsSsdReader({ spawnFn = spawn, maxStarts = 2, now = Date.now, intervalSec = 30, sentinel = null, firstPassMs = FIRST_PASS_MS } = {}) {
-  let latest = null, off = false, startedAt = null;
-  const loop = createPowerShellLoop({
-    script: WINDOWS_SCRIPT, spawnFn, maxStarts,
-    onLine: line => {
-      const parsed = parseSsdLine(line);
-      if (parsed === undefined) return false;
-      latest = { value: parsed, at: now() };
+export function createWindowsSsdReader({
+  fetchTemp = () => win32BridgeRequest('/shell/win32/drive-temp', { timeoutMs: 10_000 }),
+  now = Date.now,
+  intervalSec = 30,
+  sentinel = null,
+  firstPassMs = FIRST_PASS_MS,
+} = {}) {
+  let latest = null, off = false, startedAt = null, timer = null, inFlight = false, starts = 0;
+
+  const sample = async () => {
+    if (off || inFlight) return;
+    inFlight = true;
+    starts++;
+    try {
+      const res = await fetchTemp();
+      if (off || !res || res.ok === false) return;
+      const raw = res.ssdTempC;
+      const value = raw === null || raw === undefined ? null : (plausible(Number(raw)) ? Math.round(Number(raw)) : null);
+      latest = { value, at: now() };
       if (sentinel) { try { sentinel.remove(); } catch { /* best effort */ } }
-      return true;
-    },
-  });
+    } catch { /* bridge unavailable */ }
+    finally { inFlight = false; }
+  };
+
   return {
     read() {
       if (off) return null;
       if (startedAt === null) {
         if (sentinel) {
-          try { if (sentinel.exists()) { off = true; return null; } sentinel.write(); } catch { off = true; return null; }   // cannot leave the marker: do not ask
+          try { if (sentinel.exists()) { off = true; return null; } sentinel.write(); } catch { off = true; return null; }
         }
         startedAt = now();
       } else if (latest === null && now() - startedAt > firstPassMs) {
-        off = true;                                    // the first pass is stuck: ended, and the marker stays
-        loop.stop();
+        off = true;
+        if (timer) { clearInterval(timer); timer = null; }
         return null;
       }
-      loop.start();
+      if (!timer) {
+        void sample();
+        timer = setInterval(() => { void sample(); }, intervalSec * 1000);
+        timer.unref?.();
+      }
       return latest && now() - latest.at < 4 * intervalSec * 1000 ? latest.value : null;
     },
-    stop() { loop.stop(); },
-    get starts() { return loop.starts; },
+    stop() {
+      if (timer) { clearInterval(timer); timer = null; }
+    },
+    get starts() { return starts; },
     get off() { return off; },
   };
 }
@@ -158,16 +136,15 @@ export async function readTemperatures({ platform = process.platform, now = Date
     return linuxCache.value;
   }
   if (platform === 'win32') {
-    /* #7682: a PC bugchecked (0xEF) in the storage stack while this probe asked the drives (Get-StorageReliabilityCounter, then a raw ATA pass-through). The drive temperature
-       is a convenience: on Windows it is off unless STRATA_DRIVE_TEMP=1 says otherwise, and then no PowerShell is started and no drive is asked. */
+    /* #7682: drive temperature is off on Windows unless STRATA_DRIVE_TEMP=1 is explicitly set. */
     if (String(env?.STRATA_DRIVE_TEMP ?? '') !== '1') return { cpuTempC: null, ssdTempC: null };
-    windowsReader ??= endWithHost(createWindowsSsdReader({ sentinel: fileSentinel() }));
+    windowsReader ??= createWindowsSsdReader({ sentinel: fileSentinel() });
     return { cpuTempC: null, ssdTempC: windowsReader.read() };
   }
   return { cpuTempC: null, ssdTempC: null };
 }
 
-/** Ends the Windows drive-temperature loop (the Monitor has not been open for a while); the next read starts it again. */
+/** Ends the Windows drive-temperature polling timer (the Monitor has not been open for a while). */
 export function stopTemperatures() {
   if (windowsReader) { windowsReader.stop(); windowsReader = null; }
 }

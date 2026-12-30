@@ -49,6 +49,22 @@ test('every kept version comes back byte for byte: CRLF, BOM, UTF-16, umlauts, l
   assert.throws(() => { const b = new DatabaseSync(x.db, { timeout: 0 }); try { b.prepare('SELECT 1 FROM blob').get(); } finally { b.close(); } }, /locked/);   // one host per folder
 });
 
+test('a selected diff reads only the requested paths and keeps the usual order', t => {
+  const x = place(t), s = x.saves();
+  x.put('gone.txt', 'old'); x.put('src/数.txt', 'before'); x.put('same.txt', 'untouched'); x.put('other.txt', 'one'); s.save(0);
+  command(s, () => { x.rm('gone.txt'); x.put('src/数.txt', 'after'); x.put('dist/a.txt', 'new'); x.put('other.txt', 'two'); }); s.save(1);
+  // Observe the hashes read by the diff, without timing the machine.
+  const read = new Set();
+  s.db.function('watch', (path, hash) => { read.add(path); return hash; });
+  s.db.exec('CREATE TEMP VIEW file AS SELECT n, path, watch(path, hash) AS hash, mode FROM main.file');
+  const only = ['dist/a.txt', 'src/数.txt', 'missing', 'gone.txt', 'same.txt', 'gone.txt'];
+  const text = s.diff(0, 1, only);
+  assert.deepEqual(text.match(/^=== .+$/gm), ['=== gone.txt (deleted)', '=== src/数.txt', '=== dist/a.txt (new)']);
+  assert.ok(!read.has('other.txt'));
+  read.clear(); assert.equal(s.diff(0, 1, []), ''); assert.equal(read.size, 0);
+  assert.match(s.diff(0, 1), /^=== other\.txt$/m);
+});
+
 test('going back can be undone, and undone again', t => {
   const x = place(t); x.put('a.txt', '1'); const s = x.saves(); s.save(0); command(s, () => { x.put('a.txt', '2'); x.put('b.txt', 'b'); }); const two = tree(x.root);
   s.restore(0); assert.deepEqual(Object.keys(tree(x.root)), ['a.txt']); s.restore(-1); assert.deepEqual(tree(x.root), two); s.restore(-1); assert.equal(x.get('a.txt'), '1');

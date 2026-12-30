@@ -509,7 +509,8 @@ inline int hy4s_serve_main(const ServeOpts& o) {
             // G3: canonicalize re-tokenized assistant replies back to exact original generated tokens BEFORE prefix matching!
             if (g3_env_on && q.preserve_reply && vocab.ready()) {
                 int replaced_toks = 0;
-                const int splices = reply_ledger.canonicalize(q.ids, key_ids, vocab, V, &replaced_toks);
+                const size_t max_prompt = max_ctx > 1 ? static_cast<size_t>(max_ctx - 1) : 0u;
+                const int splices = reply_ledger.canonicalize(q.ids, key_ids, vocab, V, &replaced_toks, max_prompt);
                 if (splices > 0) {
                     fprintf(stderr, "[g3] preserved exact reply tokens (%d span(s), %d re-tokenized tokens canonicalized)\n", splices, replaced_toks);
                     if (has_images) {

@@ -67,14 +67,22 @@ export function nvidiaDriverVersion() {
 /** Where the builds are published; the wrong-make sentence points here. */
 export const RELEASES_URL = 'https://github.com/Niko1221/Strata/releases';
 
-/** The PCI vendor ids of the display adapters Windows reports as present right now (PowerShell, Win32_VideoController); empty when that cannot be read. */
-export function windowsPresentVendors({ platform = process.platform, run = execFileSync } = {}) {
+/** The PCI vendor ids of the display adapters Windows reports as present right now (Tauri cfgmgr32 env hint or pnputil, zero PowerShell); empty when unreadable. */
+export function windowsPresentVendors({ platform = process.platform, run = execFileSync, env = process.env } = {}) {
   const found = new Set();
   if (platform !== 'win32') return found;
+  const fromBridge = String(env?.STRATA_WIN32_DISPLAY_VENDORS ?? '').trim();
+  if (fromBridge) {
+    for (const part of fromBridge.split(',')) {
+      const hex = part.trim().toLowerCase();
+      if (/^[0-9a-f]{4}$/.test(hex)) found.add(hex);
+    }
+    if (found.size) return found;
+  }
   try {
-    const out = run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', 'Get-CimInstance Win32_VideoController | ForEach-Object { $_.PNPDeviceID }'], { encoding: 'utf8', timeout: 15000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+    const out = run('pnputil.exe', ['/enum-devices', '/class', 'Display', '/connected'], { encoding: 'utf8', timeout: 8000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
     for (const match of String(out).matchAll(/VEN_([0-9A-F]{4})/gi)) found.add(match[1].toLowerCase());
-  } catch { /* no PowerShell or a limited account: the registry answer stands */ }
+  } catch { /* no pnputil or limited account: the registry answer stands */ }
   return found;
 }
 

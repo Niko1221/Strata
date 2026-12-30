@@ -9,6 +9,13 @@
 
 namespace strata::kernels {
 
+#ifdef STRATA_Q4_LITE
+// The Qwen4 verifier must use the same GDN output quantizer for
+// single-row state commits and for multi-row verification.
+bool b70_wave2_enabled();
+bool b70_esimd_quantize_q8_1(const float* x, void* x_q8_1, int n_total, void* stream);
+#endif
+
 inline constexpr int kVerifyMaxT = kWindowMaxT;
 inline constexpr int kVerifyLongT = kVerifyMaxT > kVerifyNarrowT ? kVerifyMaxT : 2 * kVerifyMaxT;
 inline constexpr int kGdnGroupsMax = kVerifyMaxT > 16 ? 16 : kVerifyMaxT;

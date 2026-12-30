@@ -3124,7 +3124,7 @@ struct Engine {
             }
         } else {
         if (!(skm & 2) && s1gen) {
-            PSO_SET(is_gguf ? "nc_expert_gemv_iq" : (er == 2 ? "nc_expert_gemv_r2" : er == 4 ? "nc_expert_gemv_r4" : "nc_expert_gemv"));
+            PSO_SET(is_gguf ? "nc_expert_gemv_iq" : "nc_expert_gemv");
             [E setBuffer:sec3 offset:0 atIndex:1];
             [E setBuffer:IDX offset:0 atIndex:2];
             [E setBuffer:MOEF offset:size_t(T) * 512 * 4 atIndex:3];
@@ -3133,7 +3133,7 @@ struct Engine {
             ExpertP pg{1, uint32_t(slot), T * 10, 0};
             [E setBytes:&pg length:sizeof(pg) atIndex:6];
             [E setBuffer:E8F offset:0 atIndex:7];
-            [E dispatchThreadgroups:MTLSizeMake(1024 / (is_gguf ? 1 : (er > 1 ? er : 1)), T * 10, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [E dispatchThreadgroups:MTLSizeMake(1024, T * 10, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             PSO_SET("nc_expert_act");
             [E setBuffer:HQ offset:0 atIndex:0];
             [E setBuffer:AQ offset:0 atIndex:1];
@@ -3162,7 +3162,7 @@ struct Engine {
             }
         }
         if (!(skm & 4)) {
-        PSO_SET(is_gguf ? "nc_expert_gemv_iq" : (er == 2 ? "nc_expert_gemv_r2" : er == 4 ? "nc_expert_gemv_r4" : "nc_expert_gemv"));
+        PSO_SET(is_gguf ? "nc_expert_gemv_iq" : "nc_expert_gemv");
         [E setBuffer:sec3 offset:0 atIndex:1];
         [E setBuffer:IDX offset:0 atIndex:2];
         [E setBuffer:AQ offset:0 atIndex:3];
@@ -3171,7 +3171,7 @@ struct Engine {
         ExpertP p2{2, uint32_t(slot), T * 10, 0};
         [E setBytes:&p2 length:sizeof(p2) atIndex:6];
         [E setBuffer:E8F offset:0 atIndex:7];
-        [E dispatchThreadgroups:MTLSizeMake(192 / (is_gguf ? 1 : (er > 1 ? er : 1)), T * 10, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [E dispatchThreadgroups:MTLSizeMake(192, T * 10, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         nobar = true;
         }
         if (!(skm & 32)) gemv(sw2, sw2.fwht ? SHH : SH, 0, 4096, UPD2, 0, 3072, T, false, true);

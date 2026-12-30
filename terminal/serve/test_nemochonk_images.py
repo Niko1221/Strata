@@ -88,6 +88,8 @@ class Layout(unittest.TestCase):
 
     def test_only_the_ncx_engine_expands_in_serve(self):
         self.assertTrue(NI.expands_in_serve({"engine": "ncx-serve-0", "images": 1}))
+        self.assertTrue(NI.expands_in_serve({"engine": "ncsy-serve-0", "images": 1}))
+        self.assertTrue(NI.expands_in_serve({"engine": "strata-nemochonk-serve-0", "backend": "metal", "images": 1}))   # Metal engine expands in serve (#12287)
         self.assertFalse(NI.expands_in_serve({"engine": "strata-nemochonk-serve-0", "images": 1}))   # the community engine expands one [IMG] itself
         self.assertFalse(NI.expands_in_serve({}))
         self.assertFalse(NI.expands_in_serve(None))
@@ -443,11 +445,12 @@ class ServeWithTheNcxEngine(unittest.TestCase):
                 self.assertEqual(code, 400)
                 self.assertIn("do not match", str(err))
 
-    def test_expands_in_serve_covers_ncx_and_ncsy(self):
+    def test_expands_in_serve_covers_ncx_ncsy_and_metal(self):
         self.assertTrue(NI.expands_in_serve({"engine": "ncx-serve-0"}))
         self.assertTrue(NI.expands_in_serve({"engine": "ncsy-serve-0"}))
+        self.assertTrue(NI.expands_in_serve({"engine": "strata-nemochonk-serve-0", "backend": "metal"}))
         self.assertFalse(NI.expands_in_serve({"engine": "strata-nemochonk-serve-0"}))
-        self.assertFalse(NI.expands_in_serve({"engine": "strata-nemochonk-metal"}))
+        self.assertFalse(NI.expands_in_serve({"engine": "strata-nemochonk-serve-0", "backend": "cuda"}))
         self.assertFalse(NI.expands_in_serve(None))
 
     def test_responses_function_call_output_images_emit_img_placeholders(self):

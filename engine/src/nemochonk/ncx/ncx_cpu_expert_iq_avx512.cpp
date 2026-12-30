@@ -264,10 +264,11 @@ void rows_iq_std_r4_avx512(const uint8_t* base, int nsb, int r0, int nrows, cons
             const uint8_t* sb1 = rp1 + sbo;
             const uint8_t* sb2 = rp2 + sbo;
             const uint8_t* sb3 = rp3 + sbo;
-            _mm_prefetch(reinterpret_cast<const char*>(sb0 + 2048), _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(sb1 + 2048), _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(sb2 + 2048), _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(sb3 + 2048), _MM_HINT_T0);
+            // The weights come from RAM: fetch the same block of the next four rows (a block is larger than a cache line).
+            for (const uint8_t* sb : {sb0, sb1, sb2, sb3}) {
+                _mm_prefetch(reinterpret_cast<const char*>(sb + 4 * rowb), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(sb + 4 * rowb + 64), _MM_HINT_T0);
+            }
             __m512i a0 = zero, a1 = zero, a2 = zero, a3 = zero;
             for (int j = 0; j < 4; ++j) {
                 if (!(nz & static_cast<uint8_t>(1u << j))) continue;

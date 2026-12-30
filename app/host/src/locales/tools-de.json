@@ -50,5 +50,10 @@
  "tl38": "Er kann auch {0} öffnen. Das ist für den Assistenten gesperrt.",
  "tl39": "Das betrifft auch {0}. Dieser Ort ist für den Assistenten gesperrt.",
  "tl40": "Weggelassen, weil es für den Assistenten gesperrt ist: {0}",
- "tl41": "Er geht durch Verknüpfungen oder sehr viele Ordner. Einer davon kann für den Assistenten gesperrt sein."
+ "tl41": "Er geht durch Verknüpfungen oder sehr viele Ordner. Einer davon kann für den Assistenten gesperrt sein.",
+ "tlsh01": "Befehlsshell",
+ "tlsh02": "Wie der Assistent Befehle unter Windows ausführt. Automatisch startet Entwicklerwerkzeuge direkt oder über cmd.exe und nutzt PowerShell nur bei Bedarf.",
+ "tlsh03": "Automatisch (empfohlen)",
+ "tlsh04": "Git Bash (falls installiert)",
+ "tlsh05": "Eingabeaufforderung (cmd.exe)"
 }

@@ -78,9 +78,9 @@ test('a leftover Harness is ended at the next start when taskkill does not work'
   const ended = new Promise(resolve => left.once('exit', () => resolve(true)));
   writeFileSync(pidFile, JSON.stringify({ pid: left.pid }));
   t.after(() => { process.env.PATH = path; });
-  process.env.PATH = ROOT;   // System32 is not on PATH: taskkill is not found, and PowerShell, which reads the command line, only by its place
+  process.env.PATH = ROOT;   // System32 is not on PATH: taskkill is not found; command line comes from the native Win32 bridge
   assert.equal(taskkillTree(left.pid).status, null, 'taskkill cannot be started here');
-  assert.equal(stopStaleAgent(pidFile), left.pid);
+  assert.equal(stopStaleAgent(pidFile, { commandLine: pid => (pid === left.pid ? `${process.execPath} ${join(ROOT, 'lib', 'bin.js')} --profile web` : null) }), left.pid);
   assert.equal(await Promise.race([ended, new Promise(r => setTimeout(() => r(false), 5000))]), true, 'the leftover Harness has ended');
 });
 

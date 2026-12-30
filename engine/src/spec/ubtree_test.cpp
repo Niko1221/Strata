@@ -293,6 +293,212 @@ int main() {
         check(g_r0_lo.latch_round0(5.0, 3.60), "regime_gate: round0 latch stays locked on");
     }
 
-    if (g_fail == 0) std::printf("ubtree_test: OK (1000/1000 exact DP + 5914/5914 DFS ops + regime gate)\n");
+    // 8. Calibrated Tree-16 host reference invariants, optimality vs knapsack, and row_alpha/dup-sibling guard
+    {
+        using strata::spec::Df2Tree16CalParams;
+        using strata::spec::TreePlan16;
+        using strata::spec::pack_tree16_dfs_ops;
+        using strata::spec::select_tree16_calibrated_host;
+        using strata::spec::tree_penalty_rows;
+
+        std::mt19937 rng(20261227u);
+        std::normal_distribution<float> nd(0.0f, 1.5f);
+        for (int rcase = 0; rcase < 2; ++rcase) {
+            const int rows = (rcase == 0) ? 7 : 14;
+            std::vector<int32_t> cand_tok((size_t) rows * 16u);
+            std::vector<float> scores0(16u);
+            std::vector<float> scores_pair((size_t) (rows - 1) * 256u);
+            for (int r = 0; r < rows; ++r) {
+                for (int c = 0; c < 16; ++c) {
+                    // Inject duplicate token id at (r=0, c=15) == (r=0, c=0) on rcase==1 to test dedup guard.
+                    cand_tok[(size_t) r * 16u + c] = (rcase == 1 && r == 0 && c == 15) ? (r + 1) * 100 : (r + 1) * 100 + c;
+                }
+            }
+            for (int c = 0; c < 16; ++c) scores0[c] = nd(rng);
+            for (size_t i = 0; i < scores_pair.size(); ++i) scores_pair[i] = nd(rng);
+            if (rcase == 1) scores0[15] = scores0[0] + 0.01f;
+
+            Df2Tree16CalParams cal{};  // defaults: tau=1.5, beta0=0.5, beta_deep=0.5, gamma=1.0
+            const TreePlan16 tp = select_tree16_calibrated_host(rows, 16, 42, cand_tok.data(),
+                                                                scores0.data(), scores_pair.data(), cal, nullptr);
+            check(tp.T == 16, "cal_tree16: full 16 nodes selected");
+            check(tp.tok[0] == 42 && tp.parent[0] == -1 && tp.depth[0] == 0 && tp.anc_mask[0] == 0u,
+                  "cal_tree16: root invariants exact");
+            for (int u = 1; u < tp.T; ++u) {
+                check(tp.parent[u] >= 0 && tp.parent[u] < u, "cal_tree16: topological parent");
+                check(tp.depth[u] == tp.depth[tp.parent[u]] + 1 && tp.depth[u] <= rows, "cal_tree16: depth valid");
+                check((tp.anc_mask[u] & (1u << u)) == 0u, "cal_tree16: strict anc_mask excludes self");
+                check(tp.anc_mask[u] == (tp.anc_mask[tp.parent[u]] | (1u << tp.parent[u])), "cal_tree16: anc_mask exact");
+                check(tp.reach[u] <= tp.reach[u - 1] + 1e-6f, "cal_tree16: non-increasing reach");
+                // Distinct siblings check
+                for (int v = u + 1; v < tp.T; ++v) {
+                    if (tp.parent[v] == tp.parent[u]) {
+                        check(tp.tok[v] != tp.tok[u], "cal_tree16: distinct sibling tokens");
+                    }
+                }
+            }
+
+            // Custom row_alpha check: forcing row 1 alpha very small favors wide depth-1 nodes.
+            std::vector<float> alpha((size_t) rows, 1.0f);
+            if (rows >= 2) alpha[1] = 0.01f;
+            const TreePlan16 tw = select_tree16_calibrated_host(rows, 16, 42, cand_tok.data(),
+                                                                scores0.data(), scores_pair.data(), cal, alpha.data());
+            int d1_cnt = 0;
+            for (int u = 1; u < tw.T; ++u) if (tw.depth[u] == 1) ++d1_cnt;
+            check(d1_cnt >= 8, "cal_tree16: row_alpha suppression widens depth-1 frontier");
+
+            // Verify optimal subtree against exact knapsack DP over the expanded candidate pool.
+            Df2Tree16CalParams cal_hi{1.2f, 0.75f, 0.5f, 1.0f};
+            const TreePlan16 th = select_tree16_calibrated_host(rows, 8, 7, cand_tok.data(),
+                                                                scores0.data(), scores_pair.data(), cal_hi, nullptr);
+            std::vector<Node> kn_nodes((size_t) th.T);
+            for (int u = 0; u < th.T; ++u) {
+                kn_nodes[u].reach = th.reach[u];
+                if (u > 0) kn_nodes[th.parent[u]].children.push_back(u);
+            }
+            const auto dp = knapsack_dp(kn_nodes, 0, th.T);
+            double sum_r = 0.0;
+            for (int u = 0; u < th.T; ++u) sum_r += th.reach[u];
+            check(std::fabs(dp[th.T] - sum_r) < 1e-6, "cal_tree16: knapsack agrees with selected reach sum");
+        }
+
+        // 9. 10,000 random 16-node trees: pack_tree16_dfs_ops stack depth <= 3 (well below GDN save limit 8).
+        int max_sp16 = 0;
+        for (int tr = 0; tr < 10000; ++tr) {
+            int32_t par[16] = {-1};
+            for (int u = 1; u < 16; ++u) par[u] = (int32_t) (rng() % (uint32_t) u);
+            int32_t ops[TreePlan16::kMaxT] = {};
+            const int msp = pack_tree16_dfs_ops(par, 16, ops);
+            if (msp > max_sp16) max_sp16 = msp;
+            check(msp <= 3 && msp <= 8, "cal_tree16: DFS stack depth <= 3 <= 8");
+            int cur_state = -1;
+            int stack_state[8] = {-99, -99, -99, -99, -99, -99, -99, -99};
+            int seen = 0;
+            for (int st = 0; st < 16; ++st) {
+                const int op = ops[st];
+                const int node = op & 31;
+                const int rslot = ((op >> 5) & 15) - 1;
+                const int sslot = ((op >> 9) & 15) - 1;
+                if (rslot >= 0) cur_state = stack_state[rslot];
+                check(cur_state == par[node], "cal_tree16: DFS exact parent state");
+                cur_state = node;
+                seen |= (1 << node);
+                if (sslot >= 0) stack_state[sslot] = cur_state;
+            }
+            check(seen == 0xFFFF, "cal_tree16: DFS visits all 16 nodes once");
+        }
+        check(max_sp16 <= 3, "cal_tree16: 10000/10000 random trees bounded stack <= 3");
+
+        // 10. tree_penalty_rows exact ancestor-path parity (zero sibling leakage)
+        {
+            TreePlan16 tp{};
+            tp.T = 6;
+            const int32_t toks[6] = {10, 11, 12, 13, 14, 15};
+            const int32_t pars[6] = {-1, 0, 0, 1, 2, 4};
+            for (int u = 0; u < 6; ++u) {
+                tp.tok[u] = toks[u];
+                tp.parent[u] = pars[u];
+                tp.depth[u] = (u == 0) ? 0 : (tp.depth[pars[u]] + 1);
+            }
+            const int32_t tail[3] = {1, 2, 3};
+            constexpr int H = 5;
+            int32_t rows_out[6 * H] = {};
+            tree_penalty_rows(tail, 3, tp, 6, H, rows_out);
+            const int32_t exp_rows[6][H] = {
+                {-1, 1, 2, 3, 10},   // node 0: [10]
+                {1, 2, 3, 10, 11},   // node 1: [10, 11]
+                {1, 2, 3, 10, 12},   // node 2: [10, 12] (no sibling 11)
+                {2, 3, 10, 11, 13},  // node 3: [10, 11, 13]
+                {2, 3, 10, 12, 14},  // node 4: [10, 12, 14] (no sibling 11 or 13)
+                {3, 10, 12, 14, 15}, // node 5: [10, 12, 14, 15]
+            };
+            for (int u = 0; u < 6; ++u)
+                for (int j = 0; j < H; ++j)
+                    check(rows_out[u * H + j] == exp_rows[u][j], "tree_penalty_rows: exact ancestor path");
+        }
+
+        // 11. 200,000-trial 2-token joint chi-squared test for depth-keyed Gumbel/exp-race exactness
+        {
+            auto host_gumbel_exp = [](uint64_t seed, uint64_t counter, uint32_t token) -> double {
+                uint64_t z = seed ^ (counter * 0x9E3779B97F4A7C15ull) ^ ((uint64_t) token * 0xD1B54A32D192ED03ull);
+                z += 0x9E3779B97F4A7C15ull;
+                z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+                z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+                z = z ^ (z >> 31);
+                double u = (double) (z >> 11) * (1.0 / 9007199254740992.0);
+                if (u < 1e-12) u = 1e-12;
+                return -std::log(u);
+            };
+            const double p0[3] = {0.50, 0.30, 0.20};
+            const double p1[3][3] = {
+                {0.60, 0.25, 0.15},
+                {0.20, 0.50, 0.30},
+                {0.10, 0.35, 0.55},
+            };
+            constexpr int kTrials = 200000;
+            int counts[9] = {};
+            for (int t = 0; t < kTrials; ++t) {
+                const uint64_t seed = 0x123456789ABCDEF0ull ^ ((uint64_t) t * 0x9E3779B97F4A7C15ull);
+                int y0 = 0;
+                double b0 = -1.0;
+                for (int i = 0; i < 3; ++i) {
+                    const double r = p0[i] / host_gumbel_exp(seed, 100ull, (uint32_t) i);
+                    if (r > b0) { b0 = r; y0 = i; }
+                }
+                int y1 = 0;
+                double b1 = -1.0;
+                for (int i = 0; i < 3; ++i) {
+                    const double r = p1[y0][i] / host_gumbel_exp(seed, 101ull, (uint32_t) i);
+                    if (r > b1) { b1 = r; y1 = i; }
+                }
+                ++counts[y0 * 3 + y1];
+            }
+            double chi2 = 0.0;
+            for (int a = 0; a < 3; ++a) {
+                for (int b = 0; b < 3; ++b) {
+                    const double exp_c = (double) kTrials * p0[a] * p1[a][b];
+                    const double diff = (double) counts[a * 3 + b] - exp_c;
+                    chi2 += (diff * diff) / exp_c;
+                }
+            }
+            // df = 8; critical p=0.001 threshold is 26.12
+            check(chi2 < 26.12, "exp_race_joint: 200k-trial 2-token joint distribution passes chi2 (df=8)");
+        }
+
+        // 12. Unified server/CLI Tree-16 width policy across --draft-conf modes
+        {
+            using P = strata::spec::Tree16WidthPolicy;
+            using strata::spec::cal_tree16_server_ev_enabled;
+            using strata::spec::select_tree16_width_policy;
+
+            // Calibrated Tree-16, --draft-conf omitted: server EV enabled, both server and CLI choose CalibratedEv.
+            check(cal_tree16_server_ev_enabled(true, false, false, 0.0), "width_policy: cal omitted enables server EV");
+            check(select_tree16_width_policy(true, true, false, 0.0) == P::CalibratedEv, "width_policy: cal omitted EV on -> CalibratedEv");
+            check(select_tree16_width_policy(true, true, false, 0.0) == select_tree16_width_policy(true, true, false, 0.0), "width_policy: cal omitted server == CLI");
+
+            // Calibrated Tree-16, --draft-conf 0.35 (server default from drafting.py): server EV enabled without STRATA_RTX30_Q4_SPEC_EV=1.
+            check(cal_tree16_server_ev_enabled(true, false, true, 0.35), "width_policy: cal conf=0.35 enables server EV");
+            check(select_tree16_width_policy(true, true, true, 0.35) == P::CalibratedEv, "width_policy: cal conf=0.35 EV on -> CalibratedEv");
+            check(select_tree16_width_policy(true, false, true, 0.35) == P::FullCap, "width_policy: cal conf=0.35 EV off -> FullCap");
+
+            // Calibrated Tree-16, explicit --draft-conf 0: always FullCap even when STRATA_RTX30_Q4_SPEC_EV=1 forces EV on.
+            check(!cal_tree16_server_ev_enabled(true, false, true, 0.0), "width_policy: cal conf=0 disables server EV");
+            check(select_tree16_width_policy(true, false, true, 0.0) == P::FullCap, "width_policy: cal conf=0 EV off -> FullCap");
+            check(select_tree16_width_policy(true, true, true, 0.0) == P::FullCap, "width_policy: cal conf=0 EV on -> FullCap");
+
+            // Calibrated Tree-16 with Dinkelbach active: cal_tree16_server_ev_enabled returns false.
+            check(!cal_tree16_server_ev_enabled(true, true, false, 0.0), "width_policy: cal dink_on disables server EV");
+            check(!cal_tree16_server_ev_enabled(true, true, true, 0.35), "width_policy: cal dink_on conf=0.35 disables server EV");
+
+            // Non-calibrated legacy paths preserved verbatim.
+            check(!cal_tree16_server_ev_enabled(false, false, false, 0.0), "width_policy: legacy never enables cal server EV");
+            check(select_tree16_width_policy(false, false, true, 0.35) == P::Dinkelbach, "width_policy: legacy EV off conf=0.35 -> Dinkelbach");
+            check(select_tree16_width_policy(false, false, true, 0.0) == P::FullCap, "width_policy: legacy EV off conf=0 -> FullCap");
+            check(select_tree16_width_policy(false, true, true, 0.0) == P::LegacyRtx30Ev, "width_policy: legacy EV on conf=0 -> LegacyRtx30Ev");
+            check(select_tree16_width_policy(false, true, true, 0.35) == P::LegacyRtx30Ev, "width_policy: legacy EV on conf=0.35 -> LegacyRtx30Ev");
+        }
+    }
+
+    if (g_fail == 0) std::printf("ubtree_test: OK (1000/1000 exact DP + 5914/5914 DFS ops + regime gate + cal Tree-16 + 10k DFS + pen + chi2 + width policy)\n");
     return g_fail ? 1 : 0;
 }

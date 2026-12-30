@@ -196,6 +196,7 @@ jobs:
       - name: Build and link strata
         run: cmake --build build-metal --target strata
 
+  # Probe the same Q4S tier as terminal/strata_control/local_engine.py (gate/up, down, embedding, FFN).
   q4-lite-cuda:
     name: Q4-Lite CUDA ${{ matrix.cuda }} (W=128)
     runs-on: ubuntu-24.04
@@ -232,7 +233,8 @@ jobs:
       - name: Verify CLI metadata (no GPU required)
         run: |
           test "$(./build/strata --geometry)" = "q4_lite"
-          ./build/strata --expert-support >/dev/null
+          support=$(./build/strata --expert-support 150,150,2048,512)
+          test "$support" = supported
           ./build/strata --build-info | python3 -c "import json,sys; d=json.load(sys.stdin); assert d.get('verify_max_t', 0) >= 128, d"
 
   q4-lite-hip:
@@ -272,7 +274,8 @@ jobs:
       - name: Verify CLI metadata (no GPU required)
         run: |
           test "$(./build/strata --geometry)" = "q4_lite"
-          ./build/strata --expert-support >/dev/null
+          support=$(./build/strata --expert-support 150,150,2048,512)
+          test "$support" = supported
           ./build/strata --build-info | python3 -c "import json,sys; d=json.load(sys.stdin); assert d.get('verify_max_t', 0) >= ${{ matrix.width }}, d"
 
   q4-lite-hip-mi50:
@@ -306,7 +309,8 @@ jobs:
       - name: Verify CLI metadata (no GPU required)
         run: |
           test "$(./build/strata --geometry)" = "q4_lite"
-          ./build/strata --expert-support >/dev/null
+          support=$(./build/strata --expert-support 150,150,2048,512)
+          test "$support" = supported
           ./build/strata --build-info >/dev/null
 
   q4-lite-sycl:
