@@ -1361,12 +1361,12 @@ __global__ void __launch_bounds__(128) k_gdp_onorm_gated_strided(
 #include "ncx_hip_gdp_wmma.cuh"
 #endif
 
-static __nv_bfloat16* g_gdp_halo[16] = {};
-static size_t g_gdp_halo_cap[16] = {};
+static thread_local __nv_bfloat16* g_gdp_halo[16] = {};
+static thread_local size_t g_gdp_halo_cap[16] = {};
 // Dedicated fixed 1-tile halo buffer for T <= CONV_BT (includes all graph-captured T <= graph_max_t).
 // Pre-allocated eagerly outside graph capture and never freed/reallocated so captured seg_graphs cannot
 // fail with cudaErrorStreamCaptureUnsupported (#11047) or hit a stale pointer when a later T > 4096 grows g_gdp_halo.
-static __nv_bfloat16* g_gdp_halo_small[16] = {};
+static thread_local __nv_bfloat16* g_gdp_halo_small[16] = {};
 
 static bool reserve_gdp_halo(int T) {
     int dev = 0;
