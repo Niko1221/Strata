@@ -317,12 +317,18 @@ bool Window::pc_host_rows(const int64_t* tokens, int nT, int64_t pos0, const int
     out.nT = nT;
     out.pos0 = pos0;
     out.ok = true;
+    out.emb.resize((size_t) nT * N);
+#if defined(STRATA_Q4_LITE)
+    for (int t = 0; t < nT; ++t)
+        if (img_row(pos0 + t) == nullptr)
+            dequant_embd_row((int32_t) tokens[t], out.emb.data() + (size_t) t * N);
+#else
     const gguf::Tensor& te = T("token_embd.weight");
     const size_t rb = ref::row_bytes(te.type, N);
-    out.emb.resize((size_t) nT * N);
     for (int t = 0; t < nT; ++t)
         if (img_row(pos0 + t) == nullptr)
             ref::dequant(te.type, (const uint8_t*) W_.ptr + te.offset + (size_t) tokens[t] * rb, out.emb.data() + (size_t) t * N, N);
+#endif
     out.ms_emb = now_ms() - t0;
     if (ple_on_) {
         strata::core::SessionState& ss = *ss_;

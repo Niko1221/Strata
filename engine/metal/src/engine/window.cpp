@@ -1176,6 +1176,41 @@ private:
     bool hc_q8_ = false;
     mtl::Buffer Q8_;
     std::map<std::string, size_t> q8off_;
+#if defined(STRATA_Q4_LITE)
+    // #10793: On-demand token_embd.weight streaming (saves ~785 MB - 1.0 GB in W_ in streaming mode):
+    // memb_tab_ holds the active dvocab_ rows for single-CB GPU MTP + fast CPU lookup;
+    // rare tokens outside dvocab_ fall back to F_NOCACHE pread via st_->read().
+    bool te_stream_ = false;
+    uint64_t te_off_ = 0;
+    int te_type_ = 0;
+    size_t te_rb_ = 0;
+    mtl::Buffer memb_tab_;
+    std::vector<int32_t> dvocab_inv_;
+    void dequant_embd_row(int32_t tok, float* dst) const {
+        if (tok < 0 || (int64_t) tok >= n_vocab_) { std::memset(dst, 0, (size_t) N * 4); return; }
+        if (!te_stream_) {
+            const gguf::Tensor& te = T("token_embd.weight");
+            ref::dequant(te.type, (const uint8_t*) W_.ptr + te.offset + (size_t) tok * ref::row_bytes(te.type, N), dst, N);
+            return;
+        }
+        if (memb_tab_.ptr && (size_t) tok < dvocab_inv_.size()) {
+            const int32_t idx = dvocab_inv_[(size_t) tok];
+            if (idx >= 0) {
+                ref::dequant(te_type_, (const uint8_t*) memb_tab_.ptr + (size_t) idx * te_rb_, dst, N);
+                return;
+            }
+        }
+        uint8_t raw[8192];
+        if (te_rb_ <= sizeof(raw) && st_ && st_->read(raw, te_rb_, te_off_ + (uint64_t) tok * te_rb_)) {
+            ref::dequant(te_type_, raw, dst, N);
+        } else {
+            std::vector<uint8_t> buf(te_rb_);
+            if (st_ && st_->read(buf.data(), te_rb_, te_off_ + (uint64_t) tok * te_rb_))
+                ref::dequant(te_type_, buf.data(), dst, N);
+            else std::memset(dst, 0, (size_t) N * 4);
+        }
+    }
+#endif
     // MTP
     bool mtp_on_ = false;
     uint32_t mtp_ring_mask_ = 0;   // MTP 4096-cell ring mask (0 when max_cells_ <= 4096)
@@ -1812,6 +1847,20 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
         std::vector<std::string> skip;   // the BF16 originals of the Q8_0 HC copies are not read again (a native pack's prompt chain reads them)
         if (hc_q8_ && !sx_on_)
             for (const auto& kv : q8off_) skip.push_back(kv.first);
+#if defined(STRATA_Q4_LITE)
+        const bool stream_embd = !(std::getenv("STRATA_METAL_STREAM_EMBD") && std::atoi(std::getenv("STRATA_METAL_STREAM_EMBD")) == 0);
+        if (stream_embd) {
+            if (const gguf::Tensor* te = f_.find("token_embd.weight")) {
+                te_stream_ = true;
+                te_off_ = te->offset;
+                te_type_ = te->type;
+                te_rb_ = ref::row_bytes(te->type, N);
+                skip.push_back("token_embd.weight");
+                std::fprintf(stderr, "strata metal stream: streaming token_embd.weight on demand (saved %.1f MB from dense W_; STRATA_METAL_STREAM_EMBD=0 disables)\n",
+                             (double) te->bytes / 1e6);
+            }
+        }
+#endif
         if (!st_->load_dense(f_, *cx_, skip, W_, err)) return false;
         const char* e = std::getenv("STRATA_METAL_PREFETCH");
         st_pred_ = !(e && std::atoi(e) <= 0);
@@ -3147,6 +3196,14 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
     loop_flags(tokens, Tn, pos0);   // (the dual-coda loop: the rows' after-</think> flags; nothing otherwise)
     const double t0 = now_ms();
     // ---- the embeddings (CPU dequant of the token rows straight into the shared buffer), broadcast to the streams
+#if defined(STRATA_Q4_LITE)
+    for (int t = 0; t < Tn; ++t) {
+        float* r = R_.as<float>() + (size_t) t * HC * N;
+        if (const float* img = img_row(pos0 + t)) std::memcpy(r, img, (size_t) N * 4);
+        else dequant_embd_row(tokens[t], r);
+        for (int c = 1; c < HC; ++c) std::memcpy(r + (size_t) c * N, r, (size_t) N * 4);
+    }
+#else
     const gguf::Tensor& te = T("token_embd.weight");
     const size_t rb = ref::row_bytes(te.type, N);
     for (int t = 0; t < Tn; ++t) {
@@ -3155,6 +3212,7 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
         else ref::dequant(te.type, (const uint8_t*) W_.ptr + te.offset + (size_t) tokens[t] * rb, r, N);
         for (int c = 1; c < HC; ++c) std::memcpy(r + (size_t) c * N, r, (size_t) N * 4);
     }
+#endif
     // ---- the PLE rows (the table read is the shared host code's), projected on the GPU
     if (ple_on_) {
         strata::core::SessionState& ss = *ss_;
@@ -4889,20 +4947,80 @@ bool Window::mtp_load(const std::string& gguf_path, int max_t, std::string& err)
     mtp_on_ = true;
     if (g_draft_state) bind_draft(*g_draft_state);
     {
+#if defined(STRATA_Q4_LITE)
+        const int ty = te_stream_ ? te_type_ : T("token_embd.weight").type;
+#else
         const int ty = T("token_embd.weight").type;
+#endif
         const int ok_types[] = {30, 8, 2, 6, 20, 23, 42, 21, 11, 12, 13, 14, 18};
         const char* e = std::getenv("STRATA_METAL_MTP_CHAIN");
         chain_ = !(e && std::string(e) == "0") && std::find(std::begin(ok_types), std::end(ok_types), ty) != std::end(ok_types);
+#if defined(STRATA_Q4_LITE)
+        if (te_stream_ && !dvocab_.empty()) {
+            const double t_eb = now_ms();
+            memb_tab_ = A(dvocab_.size() * te_rb_ + 4096);
+            dvocab_inv_.assign((size_t) n_vocab_, -1);
+            for (size_t i = 0; i < dvocab_.size(); ++i) dvocab_inv_[(size_t) dvocab_[i]] = (int32_t) i;
+            const unsigned nth = std::max(1u, std::min(8u, std::thread::hardware_concurrency()));
+            std::atomic<bool> ok{true};
+            std::vector<std::thread> th;
+            for (unsigned k = 0; k < nth; ++k)
+                th.emplace_back([&, k] {
+                    uint8_t* dst_base = memb_tab_.as<uint8_t>();
+                    for (size_t i = k; i < dvocab_.size(); i += nth) {
+                        if (!st_->read(dst_base + i * te_rb_, te_rb_, te_off_ + (uint64_t) dvocab_[i] * te_rb_)) ok = false;
+                    }
+                });
+            for (auto& t : th) t.join();
+            if (!ok) { err = "metal mtp: failed reading compact token_embd subset"; return false; }
+            std::fprintf(stderr, "strata metal: compact token_embd subset loaded (%.1f MB for %zu draft tokens in %.0f ms; saved %.1f MB vs full table)\n",
+                         (dvocab_.size() * te_rb_) / 1e6, dvocab_.size(), now_ms() - t_eb,
+                         ((double) ((size_t) n_vocab_ - dvocab_.size()) * te_rb_) / 1e6);
+        } else if (te_stream_ && dvocab_.empty()) {
+            chain_ = false;
+        }
+#endif
         if (chain_) {
             {
                 const strata_metal::MslLib L = strata_metal::lib_mtp_chain(engine_msl_dir());
                 lchain_ = cx_->compile(L.files, L.prelude);
             }
+#if defined(STRATA_Q4_LITE)
+            dout_ = A(4 * 2 * (size_t) MAXT); dprob_ = A(4 * MAXT); posv_ = A(4 * N);
+#else
             dout_ = A(4 * MAXT); dprob_ = A(4 * MAXT); posv_ = A(4 * N);
+#endif
             for (int i = 0; i < N; ++i) posv_.as<float>()[i] = (float) i;
             dmap_ = A(4 * std::max<size_t>(1, dvocab_.size()));
             if (!dvocab_.empty()) std::memcpy(dmap_.as<int32_t>(), dvocab_.data(), 4 * dvocab_.size());
             // parity: a few tokens' embeddings, GPU vs the host's dequant (the per-step path's)
+#if defined(STRATA_Q4_LITE)
+            const size_t rb = te_stream_ ? te_rb_ : ref::row_bytes(ty, N);
+            const bool use_compact = te_stream_ && memb_tab_.handle != nullptr;
+            constexpr int kProbeN = 8;
+            const int32_t probe_full[kProbeN] = {0, 1, 271, 760, 6511, 11751, 100000, (int32_t) n_vocab_ - 1};
+            double worst = 0.0;
+            std::vector<float> ref_row(N);
+            for (int k = 0; k < kProbeN; ++k) {
+                const int32_t idx = use_compact ? (int32_t) ((size_t) k * (dvocab_.size() - 1) / (kProbeN - 1)) : probe_full[k];
+                const int32_t tok_id = use_compact ? dvocab_[(size_t) idx] : idx;
+                dout_.as<int32_t>()[use_compact ? MAXT : 0] = idx;
+                std::vector<mtl::Dispatch> ds;
+                nb_ = false;
+                mtl::Dispatch d;
+                d.p = P(lchain_, "mtp_embed_" + std::to_string(ty), {}, "mtp_embed_" + std::to_string(ty));
+                struct EmbArgs { uint32_t n, row_bytes, j; } ea{(uint32_t) N, (uint32_t) rb, 0};
+                if (use_compact) d.args = {mtl::Arg::B(memb_tab_, 0), mtl::Arg::B(dout_, (size_t) MAXT * 4), mtl::Arg::B(posv_), mtl::Arg::B(memb_), mtl::Arg::V(ea)};
+                else d.args = {mtl::Arg::B(W_, T("token_embd.weight").offset), mtl::Arg::B(dout_), mtl::Arg::B(posv_), mtl::Arg::B(memb_), mtl::Arg::V(ea)};
+                d.tg[0] = 256;
+                push(ds, d);
+                cx_->run_graph(ds);
+                dequant_embd_row(tok_id, ref_row.data());
+                for (int i = 0; i < N; ++i) worst = std::max(worst, (double) std::fabs(ref_row[i] - memb_.as<float>()[i]));
+            }
+            std::fprintf(stderr, "strata metal: MTP draft round in one command buffer (embedding type %d on the GPU%s: max "
+                                 "|GPU - host| %.3g over %d rows)\n", ty, use_compact ? " [compact]" : "", worst, kProbeN);
+#else
             const gguf::Tensor& te = T("token_embd.weight");
             const size_t rb = ref::row_bytes(te.type, N);
             constexpr int kProbeN = 8;
@@ -4925,6 +5043,7 @@ bool Window::mtp_load(const std::string& gguf_path, int max_t, std::string& err)
             }
             std::fprintf(stderr, "strata metal: MTP draft round in one command buffer (embedding type %d on the GPU: max "
                                  "|GPU - host| %.3g over %d rows)\n", ty, worst, kProbeN);
+#endif
             if (worst > 1e-6) {
                 std::fprintf(stderr, "strata metal: the GPU embedding differs from the host's: a command buffer per step\n");
                 chain_ = false;
@@ -4985,12 +5104,18 @@ void Window::mtp_encode(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& srcR,
     struct XpArgs { uint32_t n, n_tok, plane_tok, stride, kind; int32_t k16; };
     struct CombArgs { uint32_t n, hc, n_tok, h_stride; };
     // ---- the embedding rows (host tokens: dequantized on the CPU into the shared buffer)
+#if defined(STRATA_Q4_LITE)
+    if (tokens)
+        for (int i = 0; i < n; ++i)
+            dequant_embd_row(tokens[i], (membp_ ? *membp_ : memb_).as<float>() + (size_t) (erow + i) * N);
+#else
     const gguf::Tensor& te = T("token_embd.weight");
     const size_t rb = ref::row_bytes(te.type, N);
     if (tokens)
         for (int i = 0; i < n; ++i)
             ref::dequant(te.type, (const uint8_t*) W_.ptr + te.offset + (size_t) tokens[i] * rb,
                          (membp_ ? *membp_ : memb_).as<float>() + (size_t) (erow + i) * N, N);
+#endif
     const std::string L = "mtp.layers.0.";
     auto rms = [&](const mtl::Buffer& x, size_t xo, const std::string& w, mtl::Buffer& y, int width, int rows) {
         mtl::Dispatch d;
@@ -5289,22 +5414,40 @@ bool Window::mtp_prefill(const int32_t* next_tokens, int64_t n, int64_t cell0, i
 }
 
 void Window::mtp_pick(std::vector<mtl::Dispatch>& ds, int j, bool embed) {
-    struct PickArgs { uint32_t nv, j, use_map, parts; };
+    struct PickArgs { uint32_t nv, j, use_map, parts, raw_off; };
     const int64_t nv = dvocab_.empty() ? n_vocab_ : (int64_t) dvocab_.size();
     mtl::Dispatch d;
     d.p = P(lchain_, "mtp_pick", {}, "mtp_pick");
-    PickArgs pa{(uint32_t) nv, (uint32_t) j, dvocab_.empty() ? 0u : 1u, 120};
+#if defined(STRATA_Q4_LITE)
+    PickArgs pa{(uint32_t) nv, (uint32_t) j, dvocab_.empty() ? 0u : 1u, 120,
+                (te_stream_ && memb_tab_.handle != nullptr) ? (uint32_t) MAXT : 0u};
+#else
+    PickArgs pa{(uint32_t) nv, (uint32_t) j, dvocab_.empty() ? 0u : 1u, 120, 0u};
+#endif
     d.args = {mtl::Arg::B(mlm_), mtl::Arg::B(apv_), mtl::Arg::B(api_), mtl::Arg::B(dmap_), mtl::Arg::B(dout_),
               mtl::Arg::B(dprob_), mtl::Arg::V(pa)};
     d.tg[0] = 1024;
     push(ds, d);
     if (!embed) return;
+#if defined(STRATA_Q4_LITE)
+    const int ty = te_stream_ ? te_type_ : T("token_embd.weight").type;
+    const size_t rb = te_stream_ ? te_rb_ : ref::row_bytes(ty, N);
+    struct EmbArgs { uint32_t n, row_bytes, j; } ea{(uint32_t) N, (uint32_t) rb, (uint32_t) j};
+    mtl::Dispatch e;
+    const std::string fn = "mtp_embed_" + std::to_string(ty);
+    e.p = P(lchain_, fn, {}, fn);
+    if (te_stream_ && memb_tab_.handle != nullptr)
+        e.args = {mtl::Arg::B(memb_tab_, 0), mtl::Arg::B(dout_, (size_t) MAXT * 4), mtl::Arg::B(posv_), mtl::Arg::B(memb_), mtl::Arg::V(ea)};
+    else
+        e.args = {mtl::Arg::B(W_, T("token_embd.weight").offset), mtl::Arg::B(dout_), mtl::Arg::B(posv_), mtl::Arg::B(memb_), mtl::Arg::V(ea)};
+#else
     const gguf::Tensor& te = T("token_embd.weight");
     struct EmbArgs { uint32_t n, row_bytes, j; } ea{(uint32_t) N, (uint32_t) ref::row_bytes(te.type, N), (uint32_t) j};
     mtl::Dispatch e;
     const std::string fn = "mtp_embed_" + std::to_string(te.type);
     e.p = P(lchain_, fn, {}, fn);
     e.args = {mtl::Arg::B(W_, te.offset), mtl::Arg::B(dout_), mtl::Arg::B(posv_), mtl::Arg::B(memb_), mtl::Arg::V(ea)};
+#endif
     e.tg[0] = 256;
     push(ds, e);
 }
@@ -5436,7 +5579,11 @@ bool Window::ensure_mtp_ring(std::string& err) {
     mR_in_ = A(4 * (size_t) MAXT * HC * N);
     const int64_t nv = dvocab_.empty() ? n_vocab_ : (int64_t) dvocab_.size();
     mlm_b_ = A(4 * (size_t) MAXT * (size_t) nv);
+#if defined(STRATA_Q4_LITE)
+    dout_b_ = A(4 * 2 * (size_t) kMtpBatchMaxSteps * MAXT);
+#else
     dout_b_ = A(4 * (size_t) kMtpBatchMaxSteps * MAXT);
+#endif
     dprob_b_ = A(4 * (size_t) kMtpBatchMaxSteps * MAXT);
     mtp_slot_floor_.assign(sets_.size(), -1);
     mtp_ring_init_ = true;
@@ -5450,12 +5597,18 @@ void Window::mtp_encode_batch(std::vector<mtl::Dispatch>& ds, const mtl::Buffer&
     struct RmsArgs { uint32_t n; float eps; };
     struct XpArgs { uint32_t n, n_tok, plane_tok, stride; };
     struct CombArgs { uint32_t n, hc, n_tok, h_stride; };
+#if defined(STRATA_Q4_LITE)
+    if (tokens)
+        for (int i = 0; i < n; ++i)
+            dequant_embd_row(tokens[i], memb_.as<float>() + (size_t) i * N);
+#else
     const gguf::Tensor& te = T("token_embd.weight");
     const size_t rb = ref::row_bytes(te.type, N);
     if (tokens)
         for (int i = 0; i < n; ++i)
             ref::dequant(te.type, (const uint8_t*) W_.ptr + te.offset + (size_t) tokens[i] * rb,
                          memb_.as<float>() + (size_t) i * N, N);
+#endif
     const std::string L = "mtp.layers.0.";
     auto rms = [&](const mtl::Buffer& x, size_t xo, const std::string& w, mtl::Buffer& y, int width, int rows) {
         mtl::Dispatch d;
@@ -5795,16 +5948,28 @@ bool Window::mtp_draft_slots(int A, const int* slots, const int* first_row, cons
         std::memcpy(mR_in_.as<uint8_t>() + (size_t) i * r_row_bytes,
                     R_.as<uint8_t>() + (size_t) (first_row[i] + keep[i] - 1) * r_row_bytes, r_row_bytes);
     const int64_t nv = dvocab_.empty() ? n_vocab_ : (int64_t) dvocab_.size();
+#if defined(STRATA_Q4_LITE)
+    const int te_ty = te_stream_ ? te_type_ : T("token_embd.weight").type;
+    const uint32_t rb = (uint32_t) (te_stream_ ? te_rb_ : ref::row_bytes(te_ty, N));
+    const std::string emb_fn = "mtp_embed_batch_" + std::to_string(te_ty);
+    const bool use_compact_b = te_stream_ && memb_tab_.handle != nullptr;
+#else
     const gguf::Tensor& te = T("token_embd.weight");
     const uint32_t rb = (uint32_t) ref::row_bytes(te.type, N);
     const std::string emb_fn = "mtp_embed_batch_" + std::to_string(te.type);
-    struct PickBatchArgs { uint32_t nv, j, use_map, stride; };
+#endif
+    struct PickBatchArgs { uint32_t nv, j, use_map, stride, raw_steps; };
     struct EmbBatchArgs { uint32_t n, row_bytes, j, stride; };
     for (int j = 0; j < steps; ++j) {
         mtp_encode_batch(ds, j == 0 ? mR_in_ : mR_, A, j == 0 ? fr_tok : nullptr, j + 1, true);
         mtl::Dispatch pk;
         pk.p = P(lchain_, "mtp_pick_batch", {}, "mtp_pick_batch");
-        PickBatchArgs pa{(uint32_t) nv, (uint32_t) j, dvocab_.empty() ? 0u : 1u, (uint32_t) MAXT};
+#if defined(STRATA_Q4_LITE)
+        PickBatchArgs pa{(uint32_t) nv, (uint32_t) j, dvocab_.empty() ? 0u : 1u, (uint32_t) MAXT,
+                         use_compact_b ? (uint32_t) kMtpBatchMaxSteps : 0u};
+#else
+        PickBatchArgs pa{(uint32_t) nv, (uint32_t) j, dvocab_.empty() ? 0u : 1u, (uint32_t) MAXT, 0u};
+#endif
         pk.args = {mtl::Arg::B(mlm_b_), mtl::Arg::B(tokout_), mtl::Arg::B(dmap_), mtl::Arg::B(dout_b_), mtl::Arg::B(dprob_b_),
                    mtl::Arg::V(pa)};
         pk.grid[0] = (uint32_t) A;
@@ -5814,7 +5979,14 @@ bool Window::mtp_draft_slots(int A, const int* slots, const int* first_row, cons
             mtl::Dispatch em;
             em.p = P(lchain_, emb_fn, {}, emb_fn);
             EmbBatchArgs ea{(uint32_t) N, rb, (uint32_t) j, (uint32_t) MAXT};
+#if defined(STRATA_Q4_LITE)
+            if (use_compact_b)
+                em.args = {mtl::Arg::B(memb_tab_, 0), mtl::Arg::B(dout_b_, (size_t) kMtpBatchMaxSteps * MAXT * 4), mtl::Arg::B(posv_), mtl::Arg::B(memb_), mtl::Arg::V(ea)};
+            else
+                em.args = {mtl::Arg::B(W_, T("token_embd.weight").offset), mtl::Arg::B(dout_b_), mtl::Arg::B(posv_), mtl::Arg::B(memb_), mtl::Arg::V(ea)};
+#else
             em.args = {mtl::Arg::B(W_, te.offset), mtl::Arg::B(dout_b_), mtl::Arg::B(posv_), mtl::Arg::B(memb_), mtl::Arg::V(ea)};
+#endif
             em.grid[0] = (uint32_t) A;
             em.tg[0] = 256;
             push(ds, em);
@@ -6059,6 +6231,15 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
     const int T = Tn;
     // ---- the embeddings into every stream, the PLE rows
     {
+#if defined(STRATA_Q4_LITE)
+        mrope_sync(pos0, T);
+        for (int t = 0; t < T; ++t) {
+            float* r = p.R.as<float>() + (size_t) t * HC * N;
+            if (const float* img = img_row(pos0 + t)) std::memcpy(r, img, (size_t) N * 4);
+            else dequant_embd_row(tokens[t], r);
+            for (int c = 1; c < HC; ++c) std::memcpy(r + (size_t) c * N, r, (size_t) N * 4);
+        }
+#else
         const gguf::Tensor& te = TN("token_embd.weight");
         const size_t rb = ref::row_bytes(te.type, N);
         mrope_sync(pos0, T);
@@ -6068,6 +6249,7 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
             else ref::dequant(te.type, (const uint8_t*) W_.ptr + te.offset + (size_t) tokens[t] * rb, r, N);
             for (int c = 1; c < HC; ++c) std::memcpy(r + (size_t) c * N, r, (size_t) N * 4);
         }
+#endif
     }
     strata::core::SessionState& ss = *ss_;
     if (ple_on_) {

@@ -477,10 +477,14 @@ bool Window::df2_bind(const std::string& vocab_file, std::string& err) {
     if ((d.nd + DF2_TOPB - 1) / DF2_TOPB > 4096) { err = "dflash2: the head has too many rows for the top-k"; return false; }
     // ---- the mask token's embedding (constant)
     {
+        d.mask_emb.resize(N);
+#if defined(STRATA_Q4_LITE)
+        dequant_embd_row(d.mask_token, d.mask_emb.data());
+#else
         const gguf::Tensor& te = T("token_embd.weight");
         const size_t rb = ref::row_bytes(te.type, N);
-        d.mask_emb.resize(N);
         ref::dequant(te.type, (const uint8_t*) W_.ptr + te.offset + (size_t) d.mask_token * rb, d.mask_emb.data(), N);
+#endif
     }
     // ---- buffers
     const size_t q_dim = (size_t) d.NH * 128;
@@ -874,10 +878,14 @@ bool Window::df2_draft(int n_new, int64_t pos0, int32_t anchor, int32_t* drafts,
     df2_rope_rows(bp, 8, d.theta, d.rtb.as<float>());
     float* h = d.h.as<float>();
     {
+#if defined(STRATA_Q4_LITE)
+        dequant_embd_row(anchor, h);
+#else
         const gguf::Tensor& te = T("token_embd.weight");
         const size_t rb = ref::row_bytes(te.type, N);
         if (const float* img = nullptr) (void) img;
         ref::dequant(te.type, (const uint8_t*) W_.ptr + te.offset + (size_t) anchor * rb, h, N);
+#endif
         for (int i = 1; i < DF2_ROWS; ++i) std::memcpy(h + (size_t) i * N, d.mask_emb.data(), (size_t) N * 4);
     }
     if (!d.dump_path.empty()) {
@@ -937,10 +945,15 @@ bool Window::df2_draft_block_overlap(int64_t s_start, const int32_t* prefix_toks
     df2_rope_rows(bp, 8, d.theta, d.rtb.as<float>());
     float* h = d.h.as<float>();
     {
+#if defined(STRATA_Q4_LITE)
+        for (int i = 0; i < n_prefix; ++i)
+            dequant_embd_row(prefix_toks[i], h + (size_t) i * N);
+#else
         const gguf::Tensor& te = T("token_embd.weight");
         const size_t rb = ref::row_bytes(te.type, N);
         for (int i = 0; i < n_prefix; ++i)
             ref::dequant(te.type, (const uint8_t*) W_.ptr + te.offset + (size_t) prefix_toks[i] * rb, h + (size_t) i * N, N);
+#endif
         for (int i = n_prefix; i < DF2_ROWS; ++i)
             std::memcpy(h + (size_t) i * N, d.mask_emb.data(), (size_t) N * 4);
     }
