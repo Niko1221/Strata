@@ -177,23 +177,14 @@ claim = "Live-parsed CUDA capability matrix satisfies all schema, citation, VMM,
 method = "contract"
 requires = ["cpu"]
 run_policy = "automatic"
-cache_policy = "content"
+# The live matrix discovers engine targets and environment readers across the tree.
+cache_policy = "never"
 description = "Extract CapabilityMatrix_v1 from Strata sources and audit all invariants"
 command = "python3 tools/validators/cuda_capability_gate.py --repo . --audit"
 timeout_secs = 20
 watts = 45.0
 est_duration_s = 0.3
 resource_lock = "cpu:local"
-cache_paths = [
-  "tools/validators/cuda_capability_gate.py",
-  "engine/cmake/backends/cuda.cmake",
-  "engine/src/core/nv_defaults.cpp",
-  "engine/include/strata/core",
-  "engine/src/kernels/cuda/fused_gr.cu",
-  "engine/src/prefill/moe_fp8_mxf_tc.cu",
-  "terminal/setup.py",
-  "terminal/data/settings-register.json",
-]
 
 [[validators]]
 id = "cuda-capability-plan-sm120"
@@ -203,20 +194,14 @@ method = "contract"
 requires = ["cpu"]
 depends_on = ["cuda-capability-matrix"]
 run_policy = "automatic"
-cache_policy = "content"
+# The live matrix discovers engine targets and environment readers across the tree.
+cache_policy = "never"
 description = "Evaluate baseline sm_120a exact launch plan against live capability matrix"
 command = "python3 tools/validators/cuda_capability_gate.py --repo . --check-plan --engine strata --arch 120a-real --cuda 13.2.86 --driver 595.0 --quant q4_k --tier tier1_exact"
 timeout_secs = 20
 watts = 45.0
 est_duration_s = 0.3
 resource_lock = "cpu:local"
-cache_paths = [
-  "tools/validators/cuda_capability_gate.py",
-  "engine/cmake/backends/cuda.cmake",
-  "engine/src/core/nv_defaults.cpp",
-  "engine/include/strata/core",
-  "terminal/setup.py",
-]
 
 [[validators]]
 id = "hc-soa128-contract"
@@ -299,22 +284,14 @@ claim = "All unit tests for the five standalone portable validators pass offline
 method = "execution"
 requires = ["cpu"]
 run_policy = "automatic"
-cache_policy = "content"
+# The live matrix discovers engine targets and environment readers across the tree.
+cache_policy = "never"
 description = "Run unit tests for the five standalone validator tools"
 command = "python3 -m unittest tools/test_cuda_capability_gate.py tools/test_msvc_wddm_portability.py tools/test_hc_soa128_contract_gate.py tools/test_low_vram_wddm_budget.py tools/test_sim_vram_gate.py"
 timeout_secs = 30
 watts = 45.0
 est_duration_s = 1.0
 resource_lock = "cpu:local"
-cache_paths = [
-  "tools/validators",
-  "tools/test_cuda_capability_gate.py",
-  "tools/test_msvc_wddm_portability.py",
-  "tools/test_hc_soa128_contract_gate.py",
-  "tools/test_low_vram_wddm_budget.py",
-  "tools/test_sim_vram_gate.py",
-  "validators.toml",
-]
 
 [[validators]]
 id = "msvc-wddm-portability-engine"
