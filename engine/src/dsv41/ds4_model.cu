@@ -828,6 +828,7 @@ struct Chunk {
     int *ridx = nullptr, *topk = nullptr, *cand = nullptr, *bounds = nullptr, *row_tok = nullptr, *pos = nullptr;
     uint8_t* eg_rows = nullptr;
     int* bounds_pin = nullptr;   // pinned: the sort's bounds, read back
+    cudaEvent_t ev_bounds = nullptr;   // opt-in (DS4_PREFILL_BOUNDS_EV=1): recorded right after bounds_pin D2H
     // the CPU lane's experts streamed in: ring_n VRAM slots of ring_stride bytes in kParts parts, a batch a part,
     // kParts batches in flight on the copy stream (filled / freed: each part's last copy, its last use)
     static constexpr int kParts = 4;
@@ -855,6 +856,9 @@ struct Chunk {
     ~Chunk() {
         if (f32_w) cudaFree(f32_w);
         if (f32_x) cudaFree(f32_x);
+#if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+        if (ev_bounds != nullptr) { (void) cudaEventDestroy(ev_bounds); ev_bounds = nullptr; }
+#endif
     }
     // host-mapped: a chunk's hand-off to the next group (h | pre | topk | cand), two in flight (slot = chunk % 2), each
     // with its flag, and the next group's members' acknowledgements [slot][member] (32 apart)
@@ -4556,6 +4560,9 @@ struct Model::Impl {
                 lay_chunk(c, chunk, c.own, part);
             }
             if (!halloc(c.bounds_pin, 2048, err)) return false;
+#if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+            CK(cudaEventCreateWithFlags(&c.ev_bounds, cudaEventDisableTiming));
+#endif
             if (stride > 0) {   // DS4_RING_MB (400) of slots in kParts batches
                 const char* rm = std::getenv("DS4_RING_MB");
                 c.ring_stride = stride;
@@ -12740,6 +12747,15 @@ struct Model::Impl {
         CK(cudaMemcpyAsync(l.vs_dev, l.vs_pin, (size_t) l.n_exp * 4, cudaMemcpyHostToDevice, s));   // (this member's)
         moe_sort(c.ridx, T, l.k_exp, l.vs_dev, n_vs, c.bounds, c.row_tok, c.pos, s);
         CK(cudaMemcpyAsync(c.bounds_pin, c.bounds, (size_t) (n_vs + 1) * 4, cudaMemcpyDeviceToHost, s));
+#if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+        static const bool bounds_ev_env = std::getenv("DS4_PREFILL_BOUNDS_EV") != nullptr &&
+                                          std::atoi(std::getenv("DS4_PREFILL_BOUNDS_EV")) != 0;
+        const bool bounds_ev_on = bounds_ev_env && c.ev_bounds != nullptr &&
+                                  dump_r == nullptr && pred_f == nullptr && xin_f == nullptr;
+        if (bounds_ev_on) CK(cudaEventRecord(c.ev_bounds, s));
+#else
+        const bool bounds_ev_on = false;
+#endif
         prof_mark(d, 10);
         // the shared expert into acc while the host waits for the bounds
         if (!gemm(d, c, l.s1, c.x16, D, T, c.sg, FF, 0.0f, err) || !gemm(d, c, l.s3, c.x16, D, T, c.su, FF, 0.0f, err))
@@ -12753,12 +12769,24 @@ struct Model::Impl {
         // ring slots free, not only once the bounds are back (Project Maya #360; DS4_FLOW_PUMP_WAIT=0: wait as before)
         static const bool pump_wait = std::getenv("DS4_FLOW_PUMP_WAIT") == nullptr ||
                                       std::atoi(std::getenv("DS4_FLOW_PUMP_WAIT")) != 0;
-        if (c.flow && pump_wait)
-            while (cudaStreamQuery(s) == cudaErrorNotReady) {
-                if (!flow_pump(c, err)) return false;
-                std::this_thread::yield();
-            }
-        CK(cudaStreamSynchronize(s));
+#if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+        if (bounds_ev_on) {
+            if (c.flow && pump_wait)
+                while (cudaEventQuery(c.ev_bounds) == cudaErrorNotReady) {
+                    if (!flow_pump(c, err)) return false;
+                    std::this_thread::yield();
+                }
+            CK(cudaEventSynchronize(c.ev_bounds));
+        } else
+#endif
+        {
+            if (c.flow && pump_wait)
+                while (cudaStreamQuery(s) == cudaErrorNotReady) {
+                    if (!flow_pump(c, err)) return false;
+                    std::this_thread::yield();
+                }
+            CK(cudaStreamSynchronize(s));
+        }
         std::vector<int> b(c.bounds_pin, c.bounds_pin + n_vs + 1);
         if (dump_r != nullptr && mi == 0) {
             const size_t nk = (size_t) T * l.k_exp, np = (size_t) T * kPicks;
