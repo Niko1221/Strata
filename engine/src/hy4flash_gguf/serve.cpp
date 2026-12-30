@@ -432,6 +432,22 @@ int serve_loop(const ServeState& s) {
             }
         }
 
+        // Re-check context bounds after picture expansion and exact-reply canonicalization, which can
+        // grow `ids` past the initial check when the caller auto-filled `max_new = max_context - ids.size()`.
+        const int ctx_cap = s.cache ? std::min(s.max_context, s.cache->max_tokens) : s.max_context;
+        if ((int) ids.size() >= ctx_cap) {
+            std::printf("ERR the prompt needs %d of %d context positions after canonicalization\n",
+                        (int) ids.size(), ctx_cap);
+            std::fflush(stdout);
+            continue;
+        }
+        if ((int) ids.size() + max_new > ctx_cap) {
+            const int clamped = ctx_cap - (int) ids.size();
+            std::fprintf(stderr, "HY4_FLASH_SERVE clamped max_new %d -> %d after prompt expansion (ids=%zu, ctx=%d)\n",
+                         max_new, clamped, ids.size(), ctx_cap);
+            max_new = clamped;
+        }
+
         // ---- CONTINUE FROM THE LONGEST SHARED PREFIX (Plan 2 G3 exact reply tokens + G4 image hashes).
         std::size_t reuse = 0;
         std::int32_t restored_rope_delta = 0;
