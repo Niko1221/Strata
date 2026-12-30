@@ -4480,6 +4480,14 @@ class Vision:
         # unload/restart must not close or replace the reader pipe under an active encode.
         self.lock = threading.RLock()
         self.cache: dict[str, tuple[Path, int]] = {}
+        # #12048: configurable vision image cache bound (vision.cache_images, default 64) applied to both batch _trim_cache and direct encode().
+        try:
+            _ci = int(cfg.get("cache_images") or 64)
+        except (TypeError, ValueError):
+            _ci = 64
+        self.cache_limit = max(64, _ci)
+        self._evicted_keys: set[str] = set()
+        self._last_evict_warn: float = 0.0
         # opt-in (the vision section's "elastic": true, with the config's "vram_elastic"): the encoder starts with the
         # first picture and stops after elastic_idle_s without one; while it runs, the engine's expert cache keeps
         # elastic_mib of VRAM free for it (Service._vision_up / _vision_idle_down)
@@ -5124,11 +5132,27 @@ class Vision:
         im.save(out, format="PNG")
         return out.getvalue()
 
+    def _cache_bound(self) -> int:
+        try:
+            return max(1, int(getattr(self, "cache_limit", 64)))
+        except (TypeError, ValueError):
+            return 64
+
+    def _note_evicted(self, key: str) -> None:
+        evicted = getattr(self, "_evicted_keys", None)
+        if evicted is None:
+            evicted = self._evicted_keys = set()
+        if len(evicted) >= 4096:
+            evicted.clear()
+        evicted.add(key)
+
     def _trim_cache(self):
-        """The caller holds self.lock; keep at most 64 images once no batch still needs their paths."""
-        while len(self.cache) > 64:
+        """The caller holds self.lock; keep at most self.cache_limit images (default 64, #12048) once no batch still needs their paths."""
+        limit = self._cache_bound()
+        while len(self.cache) > limit:
             old = next(iter(self.cache))
             self.cache.pop(old)[0].unlink(missing_ok=True)
+            self._note_evicted(old)
 
 
     @contextlib.contextmanager
@@ -5180,6 +5204,14 @@ class Vision:
                 self.cache.pop(key, None)                                  # #9271: cached file was deleted; re-encode
             if self.proc is None or self.proc.stdin is None:           # an elastic encoder not started yet, or one that was unloaded
                 raise ValueError("the picture reader is not running")
+            evicted = getattr(self, "_evicted_keys", None)
+            if evicted and key in evicted:
+                evicted.discard(key)
+                now_m = time.monotonic()
+                if now_m - float(getattr(self, "_last_evict_warn", 0.0)) >= 60.0:
+                    self._last_evict_warn = now_m
+                    print(f"[strata] images: re-encoding a previously evicted image (vision cache limit={self._cache_bound()}); "
+                          'raise "vision": {"cache_images": 256} in your run config to avoid re-encoding in long sessions', flush=True)
             img, out = self.dir / f"{key}.img", self.dir / f"{key}.sve"
             img.write_bytes(data)
             try:
@@ -5206,11 +5238,13 @@ class Vision:
             self.warn_if_over_limit(self.cache[key][1])
             if not self.cache_batches:
                 held = {str(p) for p in keep} | {str(out)}
+                limit = self._cache_bound()
                 for old in list(self.cache):                           # oldest first, but never one still in use
-                    if len(self.cache) <= 64:
+                    if len(self.cache) <= limit:
                         break
                     if str(self.cache[old][0]) not in held:
                         self.cache.pop(old)[0].unlink(missing_ok=True)
+                        self._note_evicted(old)
             return self.cache[key]
 
     def warn_if_over_limit(self, tokens: int) -> None:
@@ -9476,7 +9510,7 @@ class Service:
                             raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
                         turn.callback(self.fifo.release)
                     else:
-                        yield "ping", None
+                        yield "ping", "queued"
             with turn:
                 try:
                     with self.status_lock:
@@ -10432,7 +10466,7 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
                 while worker.is_alive():
                     worker.join(1.0)
                     if worker.is_alive():
-                        yield "ping", None
+                        yield "ping", "tool"
             except GeneratorExit:
                 cancel.set()                             # the client is gone: stop the tool too
                 raise
@@ -10539,7 +10573,8 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
         if kind == "ping":
             # a PP line: the prompt is being read and there is nothing to say yet.  It used to be only the SSE comment;
             # now it carries the progress when the client asked, and stays the comment when there is nothing to report.
-            pp = prompt_progress(svc) if want_progress else None
+            # #12108 / #11813: queued or MCP-tool waiting pings (x is not None) must NEVER leak another active request's prompt_progress.
+            pp = prompt_progress(svc) if (want_progress and x is None) else None
             if pp is not None:
                 yield from first()
             yield None if pp is None else {**chunk({}), "prompt_progress": pp}
@@ -14490,7 +14525,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             if v is not None and not isinstance(v, bool) and isinstance(v, (int, float)) and float(v).is_integer():
                 parsed_by_eff[str(k).strip().lower()] = max(0, int(v))
         svc.reasoning_budget_by_effort = parsed_by_eff
-    recovery = cfg.get("reasoning_loop_recovery", False)   # #728: false (default) | "stop" | "recover" (true)
+    # B16 (#12138): default reasoning_loop_recovery to "recover" for Qwen4-35B-A3B when not explicitly set in config.
+    default_recovery = "recover" if qwen4_kind.is_qwen4(cfg) else False
+    recovery = cfg.get("reasoning_loop_recovery", default_recovery)   # #728: false (default) | "stop" | "recover" (true)
     if recovery is True:
         recovery = "recover"
     if recovery is not False and recovery not in ("stop", "recover"):

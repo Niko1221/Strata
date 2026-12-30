@@ -4502,7 +4502,7 @@ class NemochonkOutputParser(JsonOutputParser):
 
     def open_thinking(self) -> None:
         """The prompt ended with `[THINK]` (nemochonk_dialect.THINK_FIRST): the reply starts inside the block."""
-        self._dialect.state = "think"
+        self._dialect.open_thinking()
 
     @classmethod
     def tool_call_openers(cls) -> tuple[str, ...]:               # the dialect's own opener ([TOOL_CALLS])

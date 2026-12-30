@@ -178,6 +178,12 @@ class NemochonkDialect:
         self._s_esc = False
         self._s_sent = 0
         self._s_extra_brace: int | None = None
+        self._opened_by_prefill = False
+
+    def open_thinking(self) -> None:
+        """Start inside `[THINK]` (prompt prefill) and absorb one redundant leading `[THINK]` token if emitted."""
+        self.state = "think"
+        self._opened_by_prefill = True
 
     # ------------------------------------------------------------------ the stream
     @property
@@ -247,6 +253,15 @@ class NemochonkDialect:
                 self.state, self.name, self._call_text = "name", "", CALLS
             return True
         if s == "think":
+            if self._opened_by_prefill:
+                if self.buf.startswith(THINK):
+                    self.buf = self.buf[len(THINK):]
+                    self._opened_by_prefill = False
+                    return True
+                if not final and self.buf and THINK.startswith(self.buf):
+                    return False
+                if self.buf:
+                    self._opened_by_prefill = False
             i = self.buf.find(THINK_END)
             if i < 0:
                 return self._hold_or_pass((THINK_END,), "reasoning", out, final)
@@ -581,7 +596,9 @@ def finish_prompt(text: str, messages, kwargs: dict, add_generation_prompt: bool
     if (NONE_PREFILL and add_generation_prompt and kwargs.get("reasoning_effort") is None
             and messages and isinstance(messages[-1], dict) and messages[-1].get("role") != "assistant"):
         return text + THINK + THINK_END
-    if THINK_FIRST and add_generation_prompt and last is not None and last.get("role") != "assistant" and kwargs.get("reasoning_effort") is not None:
+    if (THINK_FIRST and add_generation_prompt and last is not None
+            and last.get("role") != "assistant" and kwargs.get("reasoning_effort") is not None
+            and not text.endswith(THINK)):
         return text + THINK
     return text
 
