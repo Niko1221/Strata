@@ -182,7 +182,7 @@ Instale o aplicativo, escolha um modelo e comece a conversar. Há um instalador 
 winget install Niko1221.Strata
 ```
 
-<sub>Arquivos: `Strata-0.2.45-windows-x64-setup.exe` · `Strata-0.2.45-linux-x86_64.AppImage` · `Strata-0.2.45-macos-arm64.dmg`</sub>
+<sub>Arquivos: `Strata-0.2.47-windows-x64-setup.exe` · `Strata-0.2.47-linux-x86_64.AppImage` · `Strata-0.2.47-macos-arm64.dmg`</sub>
 
 <p align="center">
   <img src="../media/app-chat.png" width="900" alt="Aplicativo de desktop do Strata com um chat e uma prévia do código ao vivo lado a lado">

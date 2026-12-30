@@ -60,6 +60,9 @@ inline constexpr int GDN_FUSED = CONV + ZV + 2 * HV; // the four GDN input proje
 inline std::string prelude() {
     const strata::core::ModelGeometry d;
     std::string s;
+#if defined(STRATA_Q4_LITE)
+    s += "#define STRATA_Q4_LITE 1\n";
+#endif
     auto def = [&](const char* name, int64_t v, int64_t dv) {
         if (v != dv) s += std::string("#define ") + name + " " + std::to_string((long long) v) + "\n";
     };

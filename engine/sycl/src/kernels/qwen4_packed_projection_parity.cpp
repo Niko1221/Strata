@@ -41,6 +41,58 @@ static bool check_gated_q8(sycl::queue& q, int heads, int dim, int tokens) {
     return same;
 }
 
+// The 2,048-channel Qwen4 residual fits below the ESIMD dispatch
+// threshold as a single row. Every row of a verify window must still
+// produce the same 32 codes, scale and FP16 block sum as that row alone.
+static bool check_qwen4_quant_rows(sycl::queue& q) {
+    constexpr int width = 2048, rows = 8;
+    const size_t stride = k::native_q8_1_bytes(width, 1);
+    auto* input = sycl::malloc_shared<float>(width * rows, q);
+    auto* single = sycl::malloc_shared<uint8_t>(rows * stride, q);
+    auto* batch = sycl::malloc_shared<uint8_t>(rows * stride, q);
+    std::mt19937 gen(418);
+    std::uniform_real_distribution<float> samples(-3.f, 3.f);
+    size_t different[3]{};
+    for (int n = 2; n <= rows; ++n) {
+        for (int i = 0; i < width * n; ++i) input[i] = samples(gen);
+        // Cancellation across the last two pairs distinguishes their order.
+        std::fill_n(input, 32, 0.f);
+        input[0] = 64.f;
+        input[1] = 0x1p-19f;
+        input[2] = -64.f;
+        // Include the last float below a tie as well as the exact tie.
+        std::fill_n(input + 32, 32, 0.f);
+        input[32] = 127.f;
+        input[33] = std::nextafter(0.5f, 0.f);
+        input[34] = -input[33];
+        input[35] = 0.5f;
+        input[36] = -0.5f;
+        // Verify both divisions on values at and adjacent to half steps.
+        for (int b = 64; b < width; b += 32) {
+            input[b] = float(gen() % 65535 + 1) / 3777.f;
+            const float d = input[b] / 127.f;
+            for (int j = 1; j < 32; ++j) {
+                const float x = d * (float(int(gen() % 253) - 126) - 0.5f);
+                input[b + j] = j % 3 == 1 ? std::nextafter(x, 0.f) :
+                             j % 3 == 2 ? std::nextafter(x, 1e9f) : x;
+            }
+        }
+        for (int t = 0; t < n; ++t)
+            k::native_quantize_q8_1(input + t * width, single + t * stride, width, 1, &q);
+        k::native_quantize_q8_1(input, batch, width, n, &q);
+        q.wait_and_throw();
+        for (size_t i = 0; i < n * stride; ++i)
+            if (batch[i] != single[i]) ++different[i % 36 < 2 ? 0 : (i % 36 < 4 ? 1 : 2)];
+    }
+    sycl::free(batch, q);
+    sycl::free(single, q);
+    sycl::free(input, q);
+    if (!different[0] && !different[1] && !different[2]) return true;
+    std::fprintf(stderr, "Q8_1 verify vs single mismatch (bytes): scales=%zu sums=%zu codes=%zu\n",
+                 different[0], different[1], different[2]);
+    return false;
+}
+
 int main() {
     auto& q = dpct::get_in_order_queue();
     if (!strata::qwen4_bmg::verify(q.get_device())) return 77;
@@ -75,7 +127,8 @@ int main() {
     q.memcpy(reordered, packed.data(), weight_bytes);
     q.memcpy(x, input.data(), input.size() * sizeof(float));
     k::native_quantize_q8_1(x, quantized, width, columns, &q);
-    bool same = check_gated_q8(q, 3, 32, 1);
+    bool same = check_qwen4_quant_rows(q);
+    same = check_gated_q8(q, 3, 32, 1) && same;
     for (int n = 1; n <= 8; ++n) same = check_gated_q8(q, 16, 256, n) && same;
     for (int n = 1; n <= columns; ++n) {
         const size_t count = size_t(rows) * n;

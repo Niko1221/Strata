@@ -19,6 +19,7 @@ import { diffText, keyed } from './text-diff.mjs';
 const LIMITS = { maxFile: 20e6, maxFolder: 100e6, maxFolderFiles: 20_000, maxBytes: 2e9, maxFiles: 50_000, reserve: 500e6, patience: 2500, maxSeen: 500e6, maxRan: 100e6 }, BIG = 5e6;
 const NEVER = /^(?:\.(?:git|hg|svn|strata|timeskip|pytest_cache|mypy_cache|gradle|m2|terraform|next|nuxt|turbo|cache)|node_modules|bower_components|__pycache__|Pods|DerivedData)$/, VENV = /^\.?venv$/;
 const OUTPUT = /(?:^|\/)(?:dist|build|out|bin|obj|target|coverage|logs)\//i;  // too big it is left out as a whole, and in lists it comes last
+const pathOrder = (a, b) => OUTPUT.test(a) - OUTPUT.test(b) || (a < b ? -1 : 1);
 const OURS = /^\.strata-[0-9a-f]{8}-\d+\.(?:new|old)$/;
 const taken = e => ['EPERM', 'EACCES', 'EBUSY'].includes(e.code), gone = e => ['ENOENT', 'ENOTDIR'].includes(e.code);
 const BEAT = 3000, YOUNG = 2000;  // two writes in one clock tick have equal stamps
@@ -318,7 +319,7 @@ export class Saves {
   /** who = 'agent' or 'command' when the goal worked on it since `a`, whoever came later. */
   compare(a, b = null) {
     const seq = this.#sql('SELECT seq FROM version WHERE n=?').get(a)?.seq ?? 0, x = this.#list(a), y = this.#list(b);
-    return [...new Set([...x.keys(), ...y.keys()])].sort((a, b) => OUTPUT.test(a) - OUTPUT.test(b) || (a < b ? -1 : 1)).flatMap(path => {
+    return [...new Set([...x.keys(), ...y.keys()])].sort(pathOrder).flatMap(path => {
       const a = x.get(path), b = y.get(path), r = this.now.get(path), o = OUTPUT.exec(path);
       return a === b || path.endsWith('/') ? [] : { path, kind: !a ? 'new' : !b ? 'deleted' : 'changed', who: r?.wat > seq && r.who !== 'agent' ? 'command' : r?.who ?? null, ...(o && { output: path.slice(0, o.index + o[0].length) }) };
     });
@@ -328,7 +329,23 @@ export class Saves {
   /** Without what only the person did. Asked before a going back: afterwards nobody knows it. */
   mine(a, b) { return this.compare(a, b).filter(d => d.who !== 'person').map(d => d.path); }
   /** An iterator: the bytes of one file at a time. */
-  diff(a, b, only) { only &&= new Set(only); return diffText(this.compare(a, b).values().filter(d => !only || only.has(d.path)).map(({ path }) => ({ path, before: this.bytes(a, path), after: this.bytes(b, path) })).filter(c => c.before || c.after)); }
+  diff(a, b, only) {
+    only &&= new Set(only);
+    let paths;
+    if (only && a != null && b != null) {
+      // The checkpoint already knows the goal's paths. Look up both hashes by (n, path).
+      // A missing side is NULL, so IS NOT also catches additions and deletions.
+      const names = [...only].filter(p => typeof p === 'string' && !p.endsWith('/'));
+      const changed = this.#sql(`SELECT p.value AS path FROM json_each(?) p
+        LEFT JOIN file x ON x.n=? AND x.path=p.value
+        LEFT JOIN file y ON y.n=? AND y.path=p.value
+        WHERE x.hash IS NOT y.hash`);
+      paths = changed.all(JSON.stringify(names), a, b).map(r => r.path).sort(pathOrder).values();
+    } else {
+      paths = this.compare(a, b).values().filter(d => !only || only.has(d.path)).map(d => d.path);
+    }
+    return diffText(paths.map(path => ({ path, before: this.bytes(a, path), after: this.bytes(b, path) })).filter(c => c.before || c.after));
+  }
   bytes(n, path) { const h = this.#sql('SELECT hash FROM file WHERE n=? AND path=?').get(n, path)?.hash; return real(h) ? this.#get(h) : null; }
   list(n = null) { return [...this.#list(n)].filter(x => real(x[1])); }
   texts(hashes) { return hashes.map(h => [h, this.#get(h).toString('utf8')]); }

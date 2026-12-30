@@ -47,6 +47,8 @@ export interface ToolsState {
   browser: { enabled: boolean; found: boolean; name: string | null; missing?: 'component' };
   /** #5968: Run as administrator, Windows only (`available`). Off unless the person turned it on. */
   runAsAdmin?: { enabled: boolean; available: boolean };
+  /** #12270: Windows agent shell selector (auto = Direct-Exec / cmd.exe + PowerShell fallback, git-bash, or cmd). */
+  agentShell?: { value: 'auto' | 'git-bash' | 'cmd'; available: boolean };
   /** #5737: the folders the assistant may not touch, as the person entered them (the server cleans them). */
   blockedFolders?: string[];
   custom: CustomTool[];
@@ -69,6 +71,11 @@ const KIND_CHOICES = [
   { value: 'server', label: 'Connect a tool server (MCP)' },
 ];
 const KIND_NAMES: Record<CustomTool['kind'], string> = { instructions: 'Instructions', command: 'Command', server: 'Tool server' };
+const AGENT_SHELL_CHOICES: { value: 'auto' | 'git-bash' | 'cmd'; label: string }[] = [
+  { value: 'auto', label: 'Automatic (recommended)' },
+  { value: 'git-bash', label: 'Git Bash (when installed)' },
+  { value: 'cmd', label: 'Command Prompt (cmd.exe)' },
+];
 
 interface Draft {
   id?: string;
@@ -300,6 +307,17 @@ export function SettingsTools({ preview }: { preview?: ToolsState }) {
     </section>
 
     <details className="disclosure"><summary><Icon name="chevron" size={15}/>{tr('Safety & advanced')}</summary><div className="stack stack--lg" style={{ marginTop: 12 }}>
+    {state.agentShell?.available ? <section className="settings-section">
+      <h3 className="h4">{tr('Command shell')}</h3>
+      <div className="st-card st-card--flush">
+        <Field label={tr('Command shell')} hint={tr('How the assistant runs commands on Windows. Automatic runs developer tools directly or via cmd.exe and falls back to PowerShell when needed.')}>
+          <Select ariaLabel={tr('Command shell')} value={state.agentShell.value} options={AGENT_SHELL_CHOICES} disabled={busy}
+            onChange={value => void save({ agentShell: { value } }, 'agentShell')} />
+        </Field>
+      </div>
+      {saveError('agentShell')}
+    </section> : null}
+
     {state.runAsAdmin?.available ? <section className="settings-section">
       <h3 className="h4">{tr('Run as administrator')}</h3>
       <div className="st-card st-card--flush">

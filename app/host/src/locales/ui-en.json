@@ -112,5 +112,8 @@
  "uiRev2_36": "Connect a custom or local OpenAI/Anthropic server URL.",
  "uiRev3_01": "Top pick",
  "uiRev3_02": "No compatible engine package could be downloaded for this computer.",
- "uiRev3_03": "Engines can be managed in the installed Strata app."
+ "uiRev3_03": "Engines can be managed in the installed Strata app.",
+ "uiRev3_04": "Start minimized",
+ "uiRev3_05": "Launch Strata minimized to the taskbar or tray instead of opening the window.",
+ "uiRev3_06": "Pop out"
 }

@@ -88,12 +88,23 @@ int main() {
                  "STRATA_PF_MXFP8", "STRATA_PF_MXFP8_MOE", "STRATA_PF_MXFP8_IQD", "STRATA_PF_R16",
                  "STRATA_PF_FUSE_INJECT", "STRATA_PF_MXFP8_HCDOWN", "STRATA_PF_DM16", "STRATA_PF_FUSE_COMBINE_WRITE",
                  "STRATA_DF_PDL", "STRATA_PF_OWN_CHUNK",
-                 "STRATA_HC_BF16TC_PDL", "STRATA_HC_BF16TC_NG", "STRATA_HC_BF16TC_SM120", "STRATA_PF_GDN_PIPE", "STRATA_PF_PRUNE_39",
+                 "STRATA_HC_BF16TC_PDL", "STRATA_HC_BF16TC_NG", "STRATA_HC_BF16TC_NG4", "STRATA_HC_BF16TC_SM120", "STRATA_PF_GDN_PIPE", "STRATA_PF_PRUNE_39", "STRATA_PF_PRUNE_L39",
                  "STRATA_PF_GDN_DOUBLE_STAGE", "STRATA_SPEC_COST", "STRATA_MTP_2TIER_VOCAB"}) {
             unset(k);
         }
     };
 
+#ifdef STRATA_Q4_LITE
+#ifdef STRATA_Q4_OPT
+    constexpr size_t kSm120Base = 30;      // F15: dead STRATA_Q4_D_PDL removed
+    constexpr size_t kSm120BigExtra = 14;  // F15: dead STRATA_PF_GDN_PIPE removed
+    constexpr size_t kSm121Base = 20;      // F15: dead STRATA_Q4_D_PDL removed
+#else
+    constexpr size_t kSm120Base = 24;
+    constexpr size_t kSm120BigExtra = 14;
+    constexpr size_t kSm121Base = 19;
+#endif
+#else
 #ifdef STRATA_Q4_OPT
     constexpr size_t kSm120Base = 31;      // 24 base (+HC_Q8_FAST=2, MMVQ_WIDE_EXACT=1, SPEC_COST=1, MTP_2TIER_VOCAB=1) + Q4_D_PDL + SMALL_UNR + 5 nv8211_main_card_flag defaults
     constexpr size_t kSm120BigExtra = 15;  // 9 BW_BIG MXFP8/PDL entries + STRATA_PF_OWN_CHUNK + 4 #11014 winners + STRATA_HC_BF16TC_SM120 on > 16 GiB / BW_BIG (cudart=0)
@@ -102,6 +113,7 @@ int main() {
     constexpr size_t kSm120Base = 24;
     constexpr size_t kSm120BigExtra = 15;  // 9 BW_BIG MXFP8/PDL entries + STRATA_PF_OWN_CHUNK + 4 #11014 winners + STRATA_HC_BF16TC_SM120 on > 16 GiB / BW_BIG (cudart=0)
     constexpr size_t kSm121Base = 19;
+#endif
 #endif
     // the table: the sm_120 entries (kSm120Base), + ADAPT_FETCH for <= 16 GiB or + VERIFY_DEVICE_HITS + kSm120BigExtra for > 16 GiB
     {

@@ -40,7 +40,10 @@ bool parse_vision_mode(const char* s, VisionMode& out) {
 VisionMode resolve_vision_mode(VisionMode requested) {
     if (requested != VisionMode::Auto) return requested;
     const ArchTuning at = detect_arch_tuning();
-    if (!at.unified_memory && at.vram_gib > 0.0 && at.vram_gib < at.vision_gpu_min_vram_gib) {
+    if (!at.unified_memory && at.vram_gib <= 0.0) {
+        return VisionMode::Cpu;
+    }
+    if (!at.unified_memory && at.vision_gpu_min_vram_gib > 0.0 && at.vram_gib < at.vision_gpu_min_vram_gib) {
         return VisionMode::Cpu;
     }
     return VisionMode::Gpu;
@@ -433,7 +436,7 @@ bool probe_vision(const std::string& path, std::string& error) {
 
 std::unique_ptr<VisionPrompt> encode_pictures(const std::string& shard, const std::string& path,
                                               const std::vector<int32_t>& ids, std::string& error,
-                                              VisionMode mode) {
+                                              VisionMode mode, const VisionLendHooks& lend) {
     try {
         auto images = pictures(path, ids);
         int total = 0, n = static_cast<int>(ids.size());
@@ -449,7 +452,7 @@ std::unique_ptr<VisionPrompt> encode_pictures(const std::string& shard, const st
         std::vector<int> axes(size_t(n) * 3), indices(n, -1);
         result->image_mask.assign(n, 0);
         auto begin = std::chrono::steady_clock::now();
-        const VisionMode resolved = resolve_vision_mode(mode);
+        VisionMode resolved = resolve_vision_mode(mode);
 
         // Plan 2 G4: check ImgEmbEntry LRU cache per image; only encode cache misses!
         std::vector<float> all_host_rows(size_t(total) * output, 0.0f);
@@ -471,42 +474,85 @@ std::unique_ptr<VisionPrompt> encode_pictures(const std::string& shard, const st
             cur_off += p.rows();
         }
 
+        auto run_cpu_misses = [&]() -> bool {
+            std::vector<CpuPictureInput> cpu_imgs;
+            cpu_imgs.reserve(miss_indices.size());
+            for (std::size_t idx : miss_indices) {
+                const auto& p = images[idx];
+                cpu_imgs.push_back(CpuPictureInput{p.width, p.height, p.rgb.data()});
+            }
+            std::vector<float> miss_rows;
+            if (!encode_pictures_cpu(shard, cpu_imgs, miss_rows, error)) {
+                return false;
+            }
+            std::size_t src_row = 0;
+            for (std::size_t idx : miss_indices) {
+                const auto& p = images[idx];
+                const std::size_t elems = size_t(p.rows()) * output;
+                std::vector<float> one(miss_rows.begin() + (long)(src_row * output),
+                                       miss_rows.begin() + (long)(src_row * output + elems));
+                std::memcpy(all_host_rows.data() + size_t(img_row_off[idx]) * output,
+                            one.data(), elems * sizeof(float));
+                img_emb_cache().insert(p.content_hash, p.width, p.height, p.rows(), std::move(one));
+                src_row += size_t(p.rows());
+            }
+            return true;
+        };
+
         if (!miss_indices.empty()) {
             if (resolved == VisionMode::Cpu) {
-                std::vector<CpuPictureInput> cpu_imgs;
-                cpu_imgs.reserve(miss_indices.size());
-                for (std::size_t idx : miss_indices) {
-                    const auto& p = images[idx];
-                    cpu_imgs.push_back(CpuPictureInput{p.width, p.height, p.rgb.data()});
-                }
-                std::vector<float> miss_rows;
-                if (!encode_pictures_cpu(shard, cpu_imgs, miss_rows, error)) {
-                    return nullptr;
-                }
-                std::size_t src_row = 0;
-                for (std::size_t idx : miss_indices) {
-                    const auto& p = images[idx];
-                    const std::size_t elems = size_t(p.rows()) * output;
-                    std::vector<float> one(miss_rows.begin() + (long)(src_row * output),
-                                           miss_rows.begin() + (long)(src_row * output + elems));
-                    std::memcpy(all_host_rows.data() + size_t(img_row_off[idx]) * output,
-                                one.data(), elems * sizeof(float));
-                    img_emb_cache().insert(p.content_hash, p.width, p.height, p.rows(), std::move(one));
-                    src_row += size_t(p.rows());
-                }
+                if (!run_cpu_misses()) return nullptr;
             } else {
-                Weights weights(shard, true);
-                Encoder encoder{weights, {}};
-                for (std::size_t idx : miss_indices) {
-                    const auto& p = images[idx];
-                    const std::size_t elems = size_t(p.rows()) * output;
-                    Buffer<float> tmp(elems);
-                    encoder.image(p.rgb, p.width, p.height, tmp.ptr);
-                    std::vector<float> one(elems);
-                    check(cudaMemcpy(one.data(), tmp.ptr, elems * sizeof(float), cudaMemcpyDeviceToHost));
-                    std::memcpy(all_host_rows.data() + size_t(img_row_off[idx]) * output,
-                                one.data(), elems * sizeof(float));
-                    img_emb_cache().insert(p.content_hash, p.width, p.height, p.rows(), std::move(one));
+                bool borrowed = false;
+                auto restore_now = [&]() {
+                    if (borrowed && lend.restore) {
+                        lend.restore();
+                        borrowed = false;
+                    }
+                };
+                size_t free_b = 0, tot_b = 0;
+                if (lend.borrow && cudaMemGetInfo(&free_b, &tot_b) == cudaSuccess) {
+                    const size_t want_b = 1152ull << 20;
+                    if (free_b < want_b) {
+                        borrowed = lend.borrow(want_b - free_b);
+                    }
+                }
+                bool gpu_ok = false;
+                std::string gpu_err;
+                try {
+                    {
+                        Weights weights(shard, true);
+                        Encoder encoder{weights, {}};
+                        for (std::size_t idx : miss_indices) {
+                            const auto& p = images[idx];
+                            const std::size_t elems = size_t(p.rows()) * output;
+                            Buffer<float> tmp(elems);
+                            encoder.image(p.rgb, p.width, p.height, tmp.ptr);
+                            std::vector<float> one(elems);
+                            check(cudaMemcpy(one.data(), tmp.ptr, elems * sizeof(float), cudaMemcpyDeviceToHost));
+                            std::memcpy(all_host_rows.data() + size_t(img_row_off[idx]) * output,
+                                        one.data(), elems * sizeof(float));
+                            img_emb_cache().insert(p.content_hash, p.width, p.height, p.rows(), std::move(one));
+                        }
+                    }  // Weights + Encoder destroyed here: 0 MiB idle Vision VRAM before restore/return!
+                    gpu_ok = true;
+                } catch (const std::exception& ge) {
+                    (void)cudaGetLastError();
+                    gpu_err = ge.what();
+                }
+                restore_now();
+                if (!gpu_ok) {
+                    const bool is_oom = gpu_err.find("out of memory") != std::string::npos ||
+                                        gpu_err.find("MemoryAllocation") != std::string::npos;
+                    if (is_oom && mode == VisionMode::Auto) {
+                        std::fprintf(stderr, "HY4_FLASH_VISION gpu_oom (%s) -> falling back to CPU vision (0 VRAM)\n",
+                                     gpu_err.c_str());
+                        resolved = VisionMode::Cpu;
+                        if (!run_cpu_misses()) return nullptr;
+                    } else {
+                        error = gpu_err;
+                        return nullptr;
+                    }
                 }
             }
         }
