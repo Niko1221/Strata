@@ -3208,20 +3208,26 @@ async function openai(req, res, path, method, via) {
 async function routeInference(req, res, path, method, via) {
   const maxBody = inferenceBodyLimit();
   const lazyList = typeof native.lazyModels === 'function' ? native.lazyModels() : [];
-  if (path === '/v1/models' && method === 'GET' && (native.state().instances.length || lazyList.length)) {
-    const liveRows = nativeModelEntries(native.readyInstances());
-    const liveIds = new Set(liveRows.map(r => r.id));
-    return json(res, 200, { object: 'list', data: [...liveRows, ...lazyModelEntries(lazyList, liveIds)] });
-  }
-  if (method === 'POST' && ['/v1/chat/completions', '/v1/messages', '/v1/responses'].includes(path) && (native.state().instances.length || lazyList.length)) {
-    if (store.get().serving?.pauseServing) return error(res, 503, 'New API requests are paused.');
-    const body = await readBody(req, maxBody);
-    if (!native.state().instances.length && lazyList.length && typeof native.ensureLazyLoaded === 'function') {
-      await native.ensureLazyLoaded(body?.model);
+  if(native.state().instances.length){
+    if(path==='/v1/models'&&method==='GET'&&lazyList.length){const liveRows=nativeModelEntries(native.readyInstances());return json(res,200,{object:'list',data:[...liveRows,...lazyModelEntries(lazyList,new Set(liveRows.map(r=>r.id)))]});}
+    if(path==='/v1/models'&&method==='GET')return json(res,200,{object:'list',data:nativeModelEntries(native.readyInstances())});
+    if(method==='POST'&&['/v1/chat/completions','/v1/messages','/v1/responses'].includes(path)){if(store.get().serving?.pauseServing)return error(res,503,'New API requests are paused.');if(path==='/v1/responses'&&!native.state().capabilities.responses)return error(res,501,'Update the native Strata installation to use the Responses API.');return nativeGateway({req,res,path,body:await readBody(req,maxBody),control:native,serving,mcpAllowed:model=>serving.mcpToolsAllowed(req,via,model)});}
+  } else if (lazyList.length) {
+    // #12568: when no instance is running yet but installed model(s) have `lazy_load: true`,
+    // keep them discoverable on /v1/models and auto-load on the first API request instead of 409.
+    if (path === '/v1/models' && method === 'GET') {
+      return json(res, 200, { object: 'list', data: lazyModelEntries(lazyList) });
     }
-    if (native.state().instances.length) {
-      if (path === '/v1/responses' && !native.state().capabilities.responses) return error(res, 501, 'Update the native Strata installation to use the Responses API.');
-      return nativeGateway({ req, res, path, body, control: native, serving, mcpAllowed: model => serving.mcpToolsAllowed(req, via, model) });
+    if (method === 'POST' && ['/v1/chat/completions', '/v1/messages', '/v1/responses'].includes(path)) {
+      if (store.get().serving?.pauseServing) return error(res, 503, 'New API requests are paused.');
+      const body = await readBody(req, maxBody);
+      if (typeof native.ensureLazyLoaded === 'function') {
+        await native.ensureLazyLoaded(body?.model);
+      }
+      if (native.state().instances.length) {
+        if (path === '/v1/responses' && !native.state().capabilities.responses) return error(res, 501, 'Update the native Strata installation to use the Responses API.');
+        return nativeGateway({ req, res, path, body, control: native, serving, mcpAllowed: model => serving.mcpToolsAllowed(req, via, model) });
+      }
     }
   }
   if(path==='/v1/responses'&&method==='POST')return error(res,503,'Load a native Strata model to use the Responses API.');
