@@ -1,6 +1,8 @@
 # MiniCPM-o 5.5 on Intel Arc
 
-The optional **strata-minicpmo** engine reads text, still pictures and WAV clips and returns text.
+The optional **strata-minicpmo** engine reads text, still pictures and WAV clips.
+For live input, open a [voice session](#try-a-voice-conversation) with an optional
+camera, reference voice or client tools. You can interrupt an answer during playback.
 This is a source build for a single Battlemage GPU. It was tested on an Arc Pro B70 with 32 GB of VRAM.
 It does not change the engine selected by setup or Control.
 
@@ -184,8 +186,241 @@ including image and audio rows. The server writes a media file only for generati
 `/metrics` includes accepted and offered drafts, including suffix proposals. Audio requests
 contribute zero to both counters.
 
-Each request starts with fresh model state. This target has no cross-request prompt cache,
-speech synthesis, video or full-duplex conversation.
+Each chat request starts with fresh model state. The HTTP service does not synthesize speech.
+Use a separate voice session for a conversation that stays open while you talk.
+
+## Try a voice conversation
+
+Use the same Q4_K_M model, audio encoder and executable as above. Stop the other model
+process before loading a second copy on the card. The local WebSocket server handles one
+connection at a time. It is separate from Control and the HTTP server.
+
+Install the WebSocket client and server library in the Terminal environment. Download the
+seven voice files for spoken replies. The executable runs the language model, the speech
+decoder and the waveform generator. The built-in voice uses the bundled prompt cache.
+
+```sh
+python3 -m pip install websockets==15.0.1
+hf download openbmb/MiniCPM-o-5_5-gguf \
+    --include 'tts/*.gguf' 'token2wav-gguf/*.gguf' \
+    --revision 0a11a2961c86a48042241488f29f8116b7141e62 \
+    --local-dir "$MODEL_DIR"
+python3 terminal/tools/minicpmo_realtime.py --engine "$exe" --model "$model" \
+    --audio-model "$MODEL_DIR/audio/MiniCPM-o-5_5-audio-F16.gguf" \
+    --vision-model "$MODEL_DIR/vision/MiniCPM-o-5_5-vision-F16.gguf" \
+    --voice-dir "$MODEL_DIR" --ctx 33792 --chunk 256
+```
+
+For microphone input alone, omit `--vision-model`. For captions alone, omit `--voice-dir`
+and the voice download. Use this smaller chunk size to leave room for the media encoders,
+the speech worker and the three recurrent checkpoints.
+
+Open `http://127.0.0.1:8086/` in Chromium. For a remote machine, forward the loopback port
+over SSH. Use headphones. Choose the microphone, the microphone and camera, or a local
+video clip with audio. With a camera, try showing a card, asking which number is on it,
+then switching cards and asking again. **End session** releases the devices. **Clear text**
+clears only the display.
+
+For a prerecorded clip, include a few seconds of silence after the last question to
+give the assistant time to answer. Playback sends complete one-second units. A final
+partial unit stays unprocessed when the session ends. The page keeps a timestamped
+picture near the middle of each audio second. It uses the frame timestamp for files and
+the camera capture time aligned to the audio clock for live input. If the browser
+cannot supply a frame from that second, the page stops and asks you to reconnect.
+
+When the clip ends, the page stops accepting tool results. It still waits for
+decisions on complete seconds already sent. A queued result stays pending until
+the engine confirms it. If no complete second can carry the result, the page marks
+it undelivered. The same applies to requests that arrive after the clip ends.
+Include time for the lookup in your recording.
+
+The page uses a 48 kHz audio context and sends 20 ms mono packets to the local server.
+Its optional interrupt detector looks for a new voice onset after a pause. Background
+speech or speaker echo can trigger it. Turn off **Interrupt when I speak** to use only
+the button. After an interruption, the server keeps listening for speech and a short pause
+before answering. This is an energy detector. It cannot infer whether a remark was a correction.
+
+### Optional reference voice
+
+Use a short PCM WAV you have permission to use. For this option only, install the two
+reference encoders and their audio preprocessing dependencies. The encoders run locally
+at session creation. Subsequent speech uses the same native worker as the built-in voice.
+
+```sh
+python3 -m pip install onnxruntime kaldi-native-fbank scipy
+hf download openbmb/MiniCPM-o-5_5 \
+    assets/token2wav_causal_vocoder/campplus.onnx \
+    assets/token2wav_causal_vocoder/speech_tokenizer_v2_25hz.onnx \
+    --revision b2edea784972888c43d42ce5c76d97ea5814d4b9 \
+    --local-dir "$MODEL_DIR"
+```
+
+Select the WAV before starting a session. Include at least half a second of audible speech.
+The voice encoder uses up to the first six seconds. Clear the file and reconnect for the
+built-in voice.
+
+## Connect a local client
+
+The local endpoint implements one full-duplex session at a time.
+Connect to `ws://127.0.0.1:8086/v1/realtime?model=minicpm-o5-5-realtime&mode=audio`
+with subprotocol `map.realtime`. Use one JSON object per message.
+
+1. Wait for `session.queue_done`, then send `{"type":"session.init","payload":{"fc_duplex":true,"generate_audio":true}}`.
+   Set `generate_audio` to `false` for text replies. The built-in voice uses the published
+   prompt cache. The target uses greedy decoding and the revised pad protocol. Send a reference
+   WAV as base64 `tts_prompt_audio`. The server accepts `text` and `audio` entries in
+   `system.segments`. With speech enabled, a system audio segment also supplies the voice
+   reference unless you specify one explicitly.
+   Read `session_id` and `generation_id` from `session.created`.
+2. Send `{"type":"input.append","input":{"input_id":"u0","audio_base64":"..."}}` once per second.
+   Each unit contains 16,000 mono samples, either raw little-endian float32 in [-1, 1] or PCM16 WAV.
+   Alternatively, send `input.packet` with `input.packet_index` starting at zero and
+   `input.audio_base64` holding 320 raw little-endian PCM16 samples. Keep sending during playback.
+   A full queue rejects the next input before consuming it. The limit is two waiting units.
+   For video, connect with `mode=omni` and set `input_mode` to `omni` at initialization.
+   Send exactly one base64 image in `input.video_frames` with each complete second,
+   or on its 50th packet. Use `{"frame_index":0,"timestamp_ms":500,"data":"..."}`
+   for a picture captured 500 ms into the stream. Supply the actual frame time
+   relative to the first audio sample. The server checks each supplied index and
+   timestamp against the audio second. It also accepts a bare base64 string or a
+   frame without timing metadata. In that case it can check the image count and
+   format, but only the client can verify capture time. On an input error, resend
+   the same unit or final packet with the right frame.
+3. Each `response.unit.started` gets a zero-based `unit_index`. Read text steps and optional
+   base64 float32 `audio` from `response.spoken.delta`. Play at `sample_rate` (24 kHz).
+   Text can arrive before audio. When several units share one audio packet,
+   `first_unit_index` identifies the earliest one. Send receipts for the packet's
+   `unit_index`. The first chunk can be shorter than a second.
+   The page buffers it to meet the next unit. `response.spoken.end` closes the spoken slot.
+   `response.unit.committed` records a completed unit.
+4. Send `playback.ack` after playback with `session_id`, `generation_id`, `unit_index`,
+   `played_samples` (24 kHz samples in that unit) and `played_tokens` (text tokens in that unit).
+   The server keeps up to eight recent speech receipts across context rolls.
+   Acknowledging a newer unit retires earlier receipts. The server never estimates word
+   boundaries from elapsed time. The page keeps completed units and drops unconfirmed text
+   from a partially played unit. A client with an exact text boundary can report that prefix.
+5. To interrupt, stop playback locally and send `response.cancel` with the same receipt fields.
+   Discard queued output from the old generation. `response.discard` carries the new generation.
+   `response.interrupted` reports the restored position. Until a shared packet finishes
+   playing or the client confirms a text prefix, the server rolls back to the first
+   unit still waiting for playback. Cancellation closes the spoken
+   slot without marking unfinished words as a natural end to the answer. Already captured
+   input remains in the session. Use the new generation for later receipts. End with
+   `{"type":"session.close"}`. The close event reports any samples left in a partial unit.
+
+After an interruption the server waits for at least two voiced 20 ms frames and
+twelve consecutive quiet frames. It counts the last 100 ms of microphone input
+even when those frames straddle two units. A manual interruption can come before
+the correction. When the pause arrives and space permits, an input event tells the
+model that the previous response was interrupted. The model can still resume an
+earlier answer or stop early.
+
+If speech synthesis fails, the server reports `speech_unavailable` and closes
+the connection with code 1011. Reconnect to start a new voice session. The
+server checks the speech worker before `session.created` and replaces a failed
+worker independently of the language model.
+
+At the context limit the engine replays the system prefix and recent whole units, up to
+half the remaining context or 768 rows, whichever is smaller. Older wording can be lost.
+The microphone encoder resets its position cache independently. The speech decoder keeps
+the most recent half of its 4,096 rows when a single answer fills that cache.
+
+### Client tools
+
+A client can declare functions in `session.init.payload.tools`. Only the client can
+run them. In the browser, open **Instructions and client tools** and paste the value
+of `tools` (the array) into **Function definitions** before starting. Show a product
+code and ask about its stock. When a query appears, check the arguments and type a
+result. To try a correction, switch cards and speak while the first query is pending.
+The browser does not connect to an inventory service.
+
+The same definition in a WebSocket initialization payload looks like this.
+
+```json
+{
+  "tools": [{
+    "type": "function",
+    "function": {
+      "name": "get_stock",
+      "description": "Check stock for the product code in the camera image.",
+      "parameters": {
+        "type": "object",
+        "properties": {"code": {"type": "string"}},
+        "required": ["code"]
+      }
+    }
+  }]
+}
+```
+
+Accumulate `response.tool_call.delta` after `response.tool_call.begin`. Act only on
+`response.tool_call.done` containing a validated `call`. Keep sending audio while the
+lookup runs. Return `{"type":"input.tool_result","tool_call_id":"tc_000001","content":"7"}`
+with the ID the server issued. To stream a value, send `input.tool_result.delta` messages
+with string fragments, then `input.tool_result.done`.
+
+Each call lists `max_result_chars` (8,192) and `max_result_tokens`. The token budget
+assumes the same video frame size. The event slot holds up to 1,024 tokens including
+the ID and delimiters. A small context or a larger image can reduce that budget.
+Track `tool_call_id` across two events in the same session, generation and input unit.
+
+- `tool_result.pending` in `response.unit.started.tool_events` means the server
+  selected the value for this unit. A result that fits on its own can wait for
+  the next unit if other results used the space.
+- `tool_result` in `response.decision.tool_events` confirms that the engine
+  accepted the value. Match `session_id`, `generation_id`, `unit_index` and
+  `tool_call_id`. A listen decision also confirms delivery. If the connection
+  closes first, delivery is unconfirmed. Check before retrying and never run a tool
+  again automatically.
+
+The following statuses appear in `response.unit.started.tool_events`.
+
+- `too_large` reports the encoded size and current token limit for a complete result.
+  While input continues, the form reopens. Submit a shorter value with the same ID
+  before the original deadline. A streamed retry starts at the first fragment.
+- `timeout` closes the call. The model receives a timeout message if it fits.
+  Otherwise the event includes `delivered: false`.
+
+If fragments together exceed 8,192 characters, the server sends
+`response.tool_result.rejected` and discards the rest of that submission through
+`input.tool_result.done`. Send that marker before starting another stream on the
+same ID. You can instead send a complete `input.tool_result` immediately, even if
+you abandon the stream. Neither option extends the deadline.
+
+The client should validate the arguments independently and apply its own access rules.
+The server checks declared names, required fields, top-level types and enumerations.
+It accepts one call per second and up to eight pending calls. Return the result
+within 30 seconds. A late or duplicate result receives `response.tool_result.ignored`.
+On `response.discard`, close the old generation's forms. Keep the IDs of
+submitted results that have no matching decision. Compare each call's original
+`unit_index` with the cut, even if several results shared one input unit.
+
+- Before the cut, the engine can retain the result in history. Report delivery
+  as unconfirmed and check before retrying.
+- At or after the cut, the conversation drops the call and its result. This
+  cannot undo an action the client already took.
+
+If either unit index is missing, treat delivery as unconfirmed. The page keeps
+these notices visible through further interruptions and disconnects.
+If reconnection fails, the error appears alongside the IDs. Clear them only when
+the current connection receives `session.created`. Ignore decisions from discarded
+generations.
+Replay never executes a tool.
+
+### Repeated phrases
+
+Set `suffix_draft` to `true` in the initialization payload or select **Verify repeated
+phrases** in the page. The target can verify up to seven proposed tokens after one known
+token. It uses separate histories for speech and tool arguments. Only verified speech
+reaches the synthesizer. This uses no companion model. DSpark supports text and images
+and is unavailable in duplex sessions.
+
+To inspect the work in either mode, set `decode_stats` to `true`. The `decode` field of
+`response.unit.committed` reports proposed and accepted tokens, rejected windows,
+single-row steps and target time for each slot, plus speech synthesis time in microseconds.
+The server still waits for each second of input. Short replies may have no repeated phrase.
+
+Run `python3 terminal/tools/test_minicpmo_realtime.py` to check session handling without a GPU.
 
 ## Context and memory
 

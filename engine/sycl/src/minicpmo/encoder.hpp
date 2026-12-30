@@ -35,4 +35,17 @@ struct Tower {
     void encode(sycl::queue& q, const float* data, int h, int w, float* target) const;
 };
 
+// The realtime encoder is session-local. It never borrows state from a
+// file-based request or feeds synthesized speech back into the microphone.
+class AudioStream {
+    struct Impl;
+    std::unique_ptr<Impl> impl;
+public:
+    AudioStream(sycl::queue&, const std::string& path);
+    ~AudioStream();
+    void reset();
+    void reference(const float* mel, int frames, float* output);
+    int append(const float* mel, int frames, float* output);
+};
+
 } // namespace strata::minicpmo

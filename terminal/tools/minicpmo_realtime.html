@@ -1,0 +1,654 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>Voice · MiniCPM-o 5.5 · Strata</title>
+<style>
+* {box-sizing:border-box}
+:root {--ink:#132e35;--paper:#faf9f5;--line:#d5dbd6;--sea:#087769;--accent:#bbf7d7}
+body {margin:0;background:var(--paper);font:16px/1.5 system-ui,sans-serif;color:var(--ink)}
+main {width:min(94%,760px);margin:0 auto;padding:4vh 10px 40px}
+header,footer,.row {display:flex;gap:12px;justify-content:space-between;align-items:center}
+header {padding:0 0 26px}
+.brand {font-weight:750;letter-spacing:-.02em;display:flex;gap:9px;align-items:center}
+.small,time {font:12px/1.55 ui-monospace,monospace;letter-spacing:.04em;font-variant-numeric:tabular-nums}
+small,.hint {color:#496266}
+.room {padding:28px 30px 26px;background:var(--ink);color:white;border-radius:24px;overflow:hidden}
+.dot {display:inline-block;background:currentColor;width:8px;height:8px;border-radius:100%;margin-right:8px}
+#badge {color:#cddedc}
+#badge[data-live] {color:var(--accent)}
+h1 {font-size:clamp(25px,5vw,40px);line-height:1.14;letter-spacing:-.04em;font-weight:540;margin:22px 0 8px}
+#sub {margin:0;color:#c3d4d3;font-size:15px}
+canvas {height:106px;display:block;width:100%;margin:6px 0}
+button {border:1px solid #607478;background:transparent;color:inherit;border-radius:32px;min-height:46px;padding:10px 21px;font-weight:600;font-size:15px;cursor:pointer}
+button:disabled {cursor:default;opacity:.46}
+button:enabled:hover {filter:brightness(1.12);border-color:white}
+button:focus-visible,input:focus-visible {outline:3px solid #ffac56;outline-offset:4px}
+#start {background:var(--accent);border-color:var(--accent);color:var(--ink)}
+#end {margin-left:auto}
+.controls {display:flex;gap:10px;flex-wrap:wrap}
+#cut {color:#fed599}
+.options {padding:17px 4px;display:flex;gap:10px;align-items:center;flex-wrap:wrap;font-size:14px}
+.options small {margin-left:auto;font-size:14px}
+label {display:flex;gap:8px;align-items:center}
+input[type=checkbox] {height:18px;width:18px;accent-color:var(--sea)}
+select,input[type=file] {font:inherit;color:var(--ink);max-width:100%}
+select {border:1px solid #acbfba;background:white;padding:7px;border-radius:9px}
+#sources {border:0;padding:0;margin:0 0 15px;min-width:0}
+#sources .options {padding:4px 0}
+#camera {display:block;max-height:34vh;width:100%;object-fit:contain;background:#0b2027;border-radius:14px;margin:16px 0 0}
+#camera[hidden],label[hidden] {display:none}
+details {margin:8px 0;font-size:14px}
+summary {cursor:pointer;color:var(--sea)}
+details label {margin-top:6px;flex-wrap:wrap}
+textarea,#requests input {width:100%;min-width:0;padding:10px;border:1px solid #acbfba;border-radius:9px;font:inherit}
+#requests form {border-left:3px solid var(--sea);margin:10px 0;padding:4px 14px}
+#requests label {display:block;margin-bottom:10px;overflow-wrap:anywhere}
+#requests .row {gap:12px}
+#requests button {background:var(--ink);color:white;white-space:nowrap}
+section {margin-top:23px}
+h2 {font-size:17px;margin:0;letter-spacing:-.02em}
+#notice {white-space:pre-line;background:#fee9d9;color:#862c12;border-radius:12px;padding:14px 20px}
+#clear {padding:4px 0;min-height:30px;color:var(--sea);border:0;border-radius:0;font-size:14px}
+#notes {padding:0;max-height:40vh;overflow-y:auto;scrollbar-width:thin;list-style:none}
+li {padding:14px 0;border-top:1px solid var(--line);display:grid;grid-template-columns:60px 1fr;gap:16px;align-items:baseline}
+li span {overflow-wrap:anywhere;white-space:pre-wrap}
+li time,.interrupted::after {color:#5a6d6d}
+.interrupted::after {content:"Interrupted";font-size:13px;font-weight:600;grid-column:2}
+#empty {border-top:1px solid var(--line);padding:20px 0;margin-top:13px;font-size:15px}
+footer {font-size:13px;margin-top:20px;color:#536566}
+@media(max-width:520px) {
+  main {padding:22px 4px}.room {padding:21px 18px}.controls {gap:8px}
+  button {padding:9px 16px}.options small {margin-left:0}header {padding-bottom:20px}
+}
+</style>
+<main>
+  <header>
+    <span class="brand">
+      <svg width="26" height="26" viewBox="0 0 26 26" aria-hidden="true">
+        <path d="M2 13 13 7l11 6-11 6zM2 18l11 6 11-6M2 8l11-6 11 6" fill="none" stroke="#087769" stroke-width="2.4" stroke-linejoin="round"/>
+      </svg>Strata
+    </span>
+    <span class="small">MiniCPM-o 5.5</span>
+  </header>
+  <fieldset id="sources">
+    <div class="options">
+      <label>Input
+        <select id="source">
+          <option value="mic">Microphone</option>
+          <option value="camera">Camera and microphone</option>
+          <option value="file">Video with audio</option>
+        </select>
+      </label>
+      <label hidden id="choose">Clip <input type="file" accept="video/*" id="clip"></label>
+      <label><input type="checkbox" id="suffix">Verify repeated phrases</label>
+    </div>
+    <details id="ref">
+      <summary>Optional voice reference</summary>
+      <label>PCM WAV <input type="file" id="voice" accept="audio/wav"></label>
+      <small>Use a voice you have permission to use. The first six seconds set the voice for this session.</small>
+    </details>
+    <details id="client">
+      <summary>Instructions and client tools</summary>
+      <label>System prompt <textarea id="instructions" rows="2" placeholder="Use the default voice assistant"></textarea></label>
+      <label>Function definitions (JSON array) <textarea id="tools" rows="3" placeholder="[]"></textarea></label>
+      <small>The page displays the requested function and waits for you to enter a result. It never runs code.</small>
+    </details>
+  </fieldset>
+  <div class="room">
+    <div class="row small"><span id="badge"><i class="dot"></i><span id="state">MIC OFF</span></span><time id="clock">00:00</time></div>
+    <h1 id="headline" aria-live="polite">Start a voice conversation</h1>
+    <p id="sub">Your mic stays on while the assistant speaks. You can interrupt at any time.</p>
+    <video id="camera" hidden playsinline aria-label="Current video input"></video>
+    <canvas id="wave" aria-label="Microphone level"></canvas>
+    <div class="controls">
+      <button id="start">Start microphone</button>
+      <button id="cut" hidden disabled>Interrupt</button>
+      <button id="end" hidden>End session</button>
+    </div>
+  </div>
+  <div class="options">
+    <label><input type="checkbox" id="auto" checked>Interrupt when I speak</label>
+    <small>Use headphones to reduce echo.</small>
+  </div>
+  <p id="notice" role="alert" hidden></p>
+  <div id="requests" aria-live="polite"></div>
+  <section>
+    <div class="row"><h2>Assistant replies</h2><button id="clear" disabled>Clear text</button></div>
+    <p class="hint" id="empty">Try asking for a story, then ask a different question while it plays.</p>
+    <ol id="notes" aria-live="polite"></ol>
+  </section>
+  <footer>Audio and selected frames go to the local Strata session. This page does not save recordings.</footer>
+</main>
+<script>
+"use strict";
+const el = id => document.getElementById(id);
+const send = (ws, msg) => ws.send(JSON.stringify(msg));
+const stamp = s => [Math.floor(s / 60), s % 60].map(n => String(n).padStart(2, "0")).join(":");
+let live = null;
+// Only these IDs outlive a connection attempt. A failed retry must not
+// erase notices from the last established session.
+const unconfirmed = new Set(), canceled = new Set();
+const levels = new Float32Array(95);
+
+function draw() {
+  const c = el("wave"), d = devicePixelRatio;
+  c.width = Math.floor(c.clientWidth * d);
+  c.height = Math.floor(c.clientHeight * d);
+  const ctx = c.getContext("2d"), step = c.width / levels.length;
+  ctx.lineCap = "round";
+  ctx.lineWidth = Math.max(1, step * 0.42);
+  for (let i = 0; i < levels.length; ++i) {
+    const height = live ? Math.max(0.007, Math.min(levels[i] * 4.8, .45)) : .004;
+    ctx.beginPath();
+    ctx.strokeStyle = live ? "#a6f9cd" : "#628485";
+    ctx.moveTo((i + .5) * step, (.5 - height) * c.height);
+    ctx.lineTo((i + .5) * step, (.5 + height) * c.height);
+    ctx.stroke();
+  }
+}
+
+function state(title, help, badge = live?.url ? "LOCAL VIDEO" : "MIC LIVE") {
+  const ended = live?.url && live.video.ended;
+  el("headline").textContent = ended ? "Video ended" : title;
+  el("sub").textContent = ended ? "Let the last reply finish, then choose End session." : help;
+  el("state").textContent = badge;
+}
+function retireCalls(s, cut, message = "") {
+  // One input can carry results from both sides of the cut. Compare the
+  // original call units, since neither result may get a decision.
+  for (const [id, source] of s.calls) {
+    if (!s.confirming.has(id) && !el(id)?.disabled) continue;
+    if (Number.isInteger(cut) && Number.isInteger(source) && source >= cut) canceled.add(id);
+    else unconfirmed.add(id);
+  }
+  s.confirming.clear();
+  s.calls.clear();
+  el("requests").replaceChildren();
+  showNotice(message);
+}
+function showNotice(message = "") {
+  const notes = [];
+  if (message) notes.push(message);
+  if (unconfirmed.size) {
+    notes.push(`Delivery unconfirmed for ${[...unconfirmed].join(", ")}. Check before retrying.`);
+  }
+  if (canceled.size) {
+    notes.push(`Canceled in this conversation (${[...canceled].join(", ")}). External actions may still have taken effect.`);
+  }
+  el("notice").textContent = notes.join("\n");
+  el("notice").hidden = !notes.length;
+}
+function detach(s, message = "") {
+  if (s !== live) return;
+  live = null;
+  s.work?.port.postMessage({type:"stop"});
+  s.stream?.getTracks().forEach(t => t.stop());
+  s.work?.disconnect();
+  s.ctx?.close();
+  if (s.video) {
+    if (s.frameCallback != null) s.video.cancelVideoFrameCallback(s.frameCallback);
+    for (const {frame} of s.frames.values()) frame.close();
+    s.frames.clear();
+    s.video.onended = null;
+    s.video.pause();
+    s.video.srcObject = null;
+    s.video.removeAttribute("src");
+    s.video.load();
+    s.video.hidden = true;
+    // A media element can be bound to only one AudioContext.
+    if (s.url) s.video.replaceWith(s.video.cloneNode(false));
+  }
+  if (s.url) URL.revokeObjectURL(s.url);
+  el("sources").disabled = false;
+  retireCalls(s, null, message);
+  if (s.ws?.readyState === WebSocket.OPEN) {
+    send(s.ws, {type:"session.close"});
+    setTimeout(() => s.ws.close(), 1500);
+  } else {
+    s.ws?.close();
+  }
+  state("Session ended", "Starting again opens a new conversation.", "MIC OFF");
+  el("badge").removeAttribute("data-live");
+  el("start").hidden = false;
+  el("start").textContent = "Start again";
+  el("end").hidden = el("cut").hidden = true;
+  levels.fill(0);
+  draw();
+}
+
+function caption(s, i, text) {
+  if (!text) return;
+  const list = el("notes");
+  let item = s.line;
+  if (!item?.isConnected) {
+    s.line = item = document.createElement("li");
+    const t = document.createElement("time");
+    t.textContent = stamp(i);
+    item.append(t, document.createElement("span"));
+    list.append(item);
+    if (list.children.length > 60) list.firstChild.remove();
+    el("empty").hidden = true;
+    el("clear").disabled = false;
+  }
+  s.lines.set(i, item);
+  item.lastChild.append(document.createTextNode(text));
+  list.scrollTop = list.scrollHeight;
+}
+
+function interrupt(s) {
+  if (!s || s.cutting || el("cut").disabled) return;
+  s.cutting = true;
+  el("cut").disabled = true;
+  s.work.port.postMessage({type:"cut"});
+  state("Go ahead", "Listening while the previous answer is cleared.");
+}
+function available(s) {
+  el("cut").disabled = s.cutting || (!s.queue.size && s.active == null && !s.calls.size);
+}
+
+function finishClip(s) {
+  if (s !== live || !s.url || !s.video.ended) return;
+  // An input unit may still be queued or awaiting its engine decision.
+  // A trailing partial second cannot carry another result.
+  const pending = s.started < Math.floor(s.packets / 50);
+  for (const id of s.calls.keys()) {
+    if (s.confirming.has(id)) continue;
+    const field = el(id);
+    if (!field) continue; // Arguments still streaming. Check again at tool_call.done.
+    const form = field.form;
+    const status = form.querySelector("small");
+    if (pending && field.disabled) {
+      status.textContent = "Checking the last input for delivery…";
+      continue;
+    }
+    s.calls.delete(id);
+    status.textContent = "Video ended. Result not delivered.";
+    form.querySelector(".row").remove();
+  }
+  available(s);
+}
+function requestResult(s, e) {
+  const id = e.tool_call_id;
+  const form = document.createElement("form");
+  const label = document.createElement("label");
+  label.htmlFor = id;
+  label.textContent = e.call.name + " " + JSON.stringify(e.call.arguments);
+  const row = document.createElement("div");
+  row.className = "row";
+  const field = document.createElement("input");
+  field.id = id;
+  field.maxLength = e.max_result_chars;
+  field.required = true;
+  field.autocomplete = "off";
+  field.placeholder = "Enter the result within 30 seconds";
+  const submit = document.createElement("button");
+  submit.textContent = "Send result";
+  row.append(field, submit);
+  const status = document.createElement("small");
+  status.setAttribute("role", "status");
+  status.textContent = `Up to ${e.max_result_tokens} result tokens with the current frame size.`;
+  form.append(label, row, status);
+  el("requests").append(form);
+  form.onsubmit = ev => {
+    ev.preventDefault();
+    if (s !== live || s.cutting || e.generation_id !== s.epoch || !s.calls.has(id) || field.disabled) return;
+    if (s.url && s.video.ended) return finishClip(s);
+    send(s.ws, {type:"input.tool_result", generation_id:s.epoch, tool_call_id:id, content:field.value});
+    field.disabled = submit.disabled = true;
+    status.textContent = "Waiting for the next input unit…";
+  };
+  finishClip(s);
+}
+function resultStatus(s, e, unit) {
+  const key = e.tool_call_id;
+  if (!s.calls.has(key) || s.confirming.has(key)) return;
+  const field = el(key);
+  const form = field?.closest("form");
+  if (e.type === "response.tool_result.ignored") {
+    if (form) form.querySelector("small").textContent = "Submission ignored. The call expired or already has a result.";
+    return;
+  }
+  const status = form?.querySelector("small");
+  if (e.type === "tool_result.pending") {
+    s.confirming.set(key, unit);
+    if (status) status.textContent = "Waiting for model confirmation…";
+    return;
+  }
+  if (e.type === "too_large" || e.type === "response.tool_result.rejected") {
+    if (!form) return;
+    field.disabled = form.querySelector("button").disabled = false;
+    status.textContent = e.reason ||
+      `Result needs ${e.result_tokens} tokens. Shorten to ${e.max_result_tokens} tokens and retry before expiry.`;
+    return;
+  }
+  if (e.type === "timeout") finishResult(s, key, "Result timed out.");
+}
+function finishResult(s, key, text) {
+  s.confirming.delete(key);
+  s.calls.delete(key);
+  const form = el(key)?.form;
+  if (!form) return;
+  form.querySelector("small").textContent = text;
+  form.querySelector(".row").remove();
+  setTimeout(() => form.remove(), 3000);
+}
+function receipt(s, type, unit, played_samples, played_tokens) {
+  send(s.ws, {type, unit_index:unit, played_samples, played_tokens,
+              session_id:s.id, generation_id:s.epoch});
+}
+// Retain the picture itself while the matching microphone packets are in
+// flight. Never read the current video image from a delayed audio callback.
+function collectFrames(s) {
+  const next = (_, meta) => {
+    if (s !== live) return;
+    s.frameCallback = s.video.requestVideoFrameCallback(next);
+    if (s.video.readyState < 2) return;
+    const frame = new VideoFrame(s.video);
+    let time = frame.timestamp / 1000;
+    if (!s.url) {
+      // Live camera timestamps have their own origin. Only use captureTime
+      // when this snapshot still corresponds to the callback's media frame.
+      if (s.origin == null || !Number.isFinite(meta.captureTime) || Math.abs(time - meta.mediaTime * 1000) > 1) {
+        frame.close();
+        return;
+      }
+      time = meta.captureTime - s.clockOffset - s.origin / 48;
+    }
+    const index = Math.floor(time / 1000);
+    const expected = Math.floor(s.packets / 50);
+    const distance = Math.abs(time - index * 1000 - 500);
+    const old = s.frames.get(index);
+    if (index < expected || index > expected + 1 || (old && old.distance <= distance)) {
+      frame.close();
+      return;
+    }
+    old?.frame.close();
+    s.frames.set(index, {frame, time, distance});
+  };
+  s.clockOffset = performance.now() - s.ctx.currentTime * 1000;
+  s.frameCallback = s.video.requestVideoFrameCallback(next);
+}
+function takeFrame(s, index) {
+  const entry = s.frames.get(index);
+  if (!entry) return null;
+  s.frames.delete(index);
+  const {frame, time} = entry;
+  try {
+    const canvas = document.createElement("canvas");
+    const scale = Math.min(1, 896 / Math.max(frame.displayWidth, frame.displayHeight));
+    canvas.width = Math.round(frame.displayWidth * scale);
+    canvas.height = Math.round(frame.displayHeight * scale);
+    canvas.getContext("2d").drawImage(frame, 0, 0, canvas.width, canvas.height);
+    return {frame_index:index, timestamp_ms:Math.floor(time),
+      data:canvas.toDataURL("image/jpeg", .9).split(",")[1]};
+  } finally {
+    frame.close();
+  }
+}
+function render(s, e) {
+  if (s !== live || s.ws.readyState !== WebSocket.OPEN) return;
+  if (e.type === "mic") {
+    if (s.url && s.video.ended) return;
+    if (s.ws.bufferedAmount > 2097152) return detach(s, "The input connection fell behind. Please reconnect.");
+    const payload = btoa(String.fromCharCode(...new Uint8Array(e.pcm.buffer)));
+    const input = {packet_index:s.packets, audio_base64:payload};
+    if (s.video) {
+      if (!s.packets) s.origin = e.frame - 960;
+      if (s.packets % 50 === 49) {
+        const index = Math.floor(s.packets / 50);
+        const frame = takeFrame(s, index);
+        if (!frame) return detach(s, `Missing a video frame for second ${index + 1}. Check the source and reconnect.`);
+        input.video_frames = [frame];
+      }
+    }
+    ++s.packets;
+    send(s.ws, {type:"input.packet", input});
+    if (s.packets % 50 === 0) el("clock").textContent = stamp(s.packets / 50);
+    levels.copyWithin(0, 1);
+    levels[levels.length - 1] = e.rms;
+    if (s.packets % 3 === 0) draw();
+    // Require a fresh near-end voice onset. Echo cancellation runs in the
+    // browser. This optional energy detector doesn't classify intent.
+    if (e.rms < .009) {
+      if (++s.quiet >= 9) s.armed = true;
+      s.loud = 0;
+    } else if (e.rms > .023) {
+      s.quiet = 0;
+      if (++s.loud >= 4 && s.armed) {
+        s.armed = false;
+        if (el("auto").checked) interrupt(s);
+      }
+    }
+  } else if (e.type === "playing" && !s.cutting) {
+    state("Speaking", "You can keep talking or press Interrupt.");
+  } else if (e.type === "played") {
+    s.queue.delete(e.unit);
+    // Worklet messages are ordered. An item that finished before a cut
+    // still needs its full receipt even if the UI already requested a stop.
+    receipt(s, "playback.ack", e.unit, e.samples, e.tokens);
+    s.heard = e;
+    if (!s.cutting) {
+      if (!s.queue.size && s.active == null) state("Listening", "Ask a question or correct the last answer.");
+    }
+    available(s);
+  } else if (e.type === "cut") {
+    // Count rendered samples only. There is no word timing inside a chunk.
+    // A pending tool call can be the only output of an otherwise silent unit.
+    let unit = e.unit ?? s.active;
+    if (unit == null && s.calls.size) unit = Math.max(s.heard?.unit ?? -1, ...s.calls.values());
+    if (unit == null) {
+      s.cutting = false;
+      state("Listening", "Ask a question or correct the last answer.");
+      available(s);
+      return;
+    }
+    s.queue.clear();
+    const heard = s.heard?.unit === unit ? s.heard : null;
+    receipt(s, "response.cancel", unit, heard?.samples ?? e.samples, heard?.tokens ?? 0);
+  } else if (e.type === "overflow") {
+    detach(s, "Playout fell behind. Please reconnect.");
+  }
+}
+
+function message(s, e) {
+  if (s !== live) return;
+  if (e.type === "error") return detach(s, e.error.message || e.error.code);
+  if (e.type === "session.queue_done") {
+    send(s.ws, {type:"session.init", payload:{fc_duplex:true, input_mode:s.mode,
+      suffix_draft:el("suffix").checked, tts_prompt_audio:s.voice, tools:s.tools,
+      system_prompt:el("instructions").value.trim() || undefined}});
+    return;
+  }
+  if (e.type === "session.created") {
+    if (s.id != null) return;
+    s.id = e.session_id;
+    s.epoch = e.generation_id;
+    unconfirmed.clear();
+    canceled.clear();
+    showNotice();
+    s.audio = e.session_config.generate_audio;
+    state("Listening", s.audio ? "Ask a question whenever you’re ready." : "This server sends captions only.");
+    el("badge").setAttribute("data-live", "");
+    if (s.video) collectFrames(s);
+    if (s.url) {
+      s.video.play().then(() => {
+        if (s === live) s.work.port.postMessage({type:"start"});
+      }).catch(err => detach(s, err.message));
+    } else s.work.port.postMessage({type:"start"});
+    return;
+  }
+  if (e.session_id !== s.id) return;
+  const i = e.unit_index;
+  if (e.type === "response.discard") {
+    if (e.discarded_generation_id !== s.epoch) return;
+    s.epoch = e.generation_id;
+    retireCalls(s, i);
+    s.lines.get(i)?.classList.add("interrupted");
+    el("notes").scrollTop = el("notes").scrollHeight;
+    s.line = s.active = null;
+    s.first = true;
+    return;
+  }
+  if (e.generation_id !== s.epoch) return;
+  if (e.type === "response.tool_result.rejected" || e.type === "response.tool_result.ignored") {
+    resultStatus(s, e);
+    finishClip(s);
+  }
+  if (e.type === "response.unit.started") {
+    s.started = i + 1;
+    for (const result of e.tool_events || []) resultStatus(s, result, i);
+    finishClip(s);
+    available(s);
+  } else if (e.type === "response.decision" && Number.isInteger(i)) {
+    for (const {type, tool_call_id:id} of e.tool_events || []) {
+      if (type === "tool_result" && s.confirming.get(id) === i) {
+        finishResult(s, id, "Result sent to the model.");
+        available(s);
+      }
+    }
+  }
+  if (e.type === "response.tool_call.begin") {
+    s.calls.set(e.tool_call_id, i);
+    available(s);
+  }
+  if (e.type === "response.tool_call.done") {
+    if (e.call) requestResult(s, e);
+    else s.calls.delete(e.tool_call_id);
+    available(s);
+  }
+  if (e.type === "response.interrupted") {
+    s.cutting = false;
+    state("Listening", "The previous answer was interrupted. Keep talking.");
+    available(s);
+    return;
+  }
+  if (s.cutting) return;
+  if (e.type === "response.decision") {
+    for (const index of s.lines.keys()) if (index < i - 16) s.lines.delete(index);
+    if (e.action === "speak") {
+      s.active = i;
+      // A continuation can carry only audio or the end-of-turn marker.
+      if (s.line?.isConnected) s.lines.set(i, s.line);
+      if (!s.queue.size) state("Replying", s.audio ? "Preparing speech…" : "Captions only");
+      available(s);
+    }
+  }
+  if (e.type === "response.spoken.delta") {
+    caption(s, i, e.steps.map(step => step.text || "").join(""));
+    if (e.audio) {
+      const raw = Uint8Array.from(atob(e.audio), v => v.charCodeAt(0));
+      const pcm = new Float32Array(raw.buffer);
+      s.queue.add(i);
+      // The initial acoustic packet may be shorter than one input unit.
+      // Let it meet the second packet, keeping the audio clock continuous.
+      const delay = s.first && !e.final ? 2 * Math.max(0, 24000 - pcm.length) + 5760 : 0;
+      s.first = false;
+      s.work.port.postMessage({type:"play", unit:i, tokens:e.token_count, delay, pcm}, [pcm.buffer]);
+    }
+  }
+  if (e.type === "response.spoken.end" && e.reason === "turn_eos") {
+    s.active = s.line = null;
+    s.first = true;
+    if (!s.queue.size) state("Listening", "Go ahead when you’re ready.");
+    available(s);
+  }
+}
+async function start() {
+  if (live) return;
+  const source = el("source").value;
+  const s = live = {packets:0, started:0, quiet:0, loud:0, first:true, lines:new Map(), queue:new Set(), calls:new Map(),
+                    mode:source === "mic" ? "audio" : "omni", frames:new Map(), confirming:new Map()};
+  el("sources").disabled = true;
+  el("start").hidden = true;
+  showNotice();
+  el("cut").hidden = el("end").hidden = false;
+  el("cut").disabled = true;
+  el("clock").textContent = stamp(0);
+  state(source === "file" ? "Opening video" : "Opening microphone", "Preparing the local session.", "CONNECTING");
+  try {
+    s.tools = JSON.parse(el("tools").value.trim() || "[]");
+    if (!Array.isArray(s.tools)) throw Error("Provide a JSON array of function definitions.");
+    if (source !== "file" && !navigator.mediaDevices) throw Error("Use a local http://127.0.0.1 address in your browser.");
+    s.ctx = new AudioContext({sampleRate:48000, latencyHint:"interactive"});
+    await s.ctx.resume();
+    if (live !== s) return;
+    if (s.ctx.sampleRate !== 48000) throw Error("This browser needs a 48 kHz audio context.");
+    const voice = el("voice").files[0];
+    if (voice) {
+      if (voice.size > 1500000) throw Error("Choose a shorter reference WAV.");
+      s.voice = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result.split(",")[1]);
+        reader.onerror = () => reject(reader.error);
+        reader.readAsDataURL(voice);
+      });
+      if (live !== s) return;
+    }
+    if (s.mode === "omni") {
+      if (!window.VideoFrame || !HTMLVideoElement.prototype.requestVideoFrameCallback) {
+        throw Error("Video input needs a browser with timestamped video frames.");
+      }
+      s.video = el("camera");
+      s.video.hidden = false;
+      s.video.muted = source === "camera";
+    }
+    let audio;
+    if (source === "file") {
+      const clip = el("clip").files[0];
+      if (!clip) throw Error("Select a video with audio.");
+      s.video.src = s.url = URL.createObjectURL(clip);
+      audio = s.ctx.createMediaElementSource(s.video);
+      s.video.onended = () => {
+        if (s !== live) return;
+        state("Video ended", "End the session after the last complete second.");
+        finishClip(s);
+      };
+    } else {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio:{channelCount:1, echoCancellation:true, noiseSuppression:true, autoGainControl:false},
+        video:source === "camera" ? {frameRate:{ideal:15}, facingMode:"environment"} : false
+      });
+      if (live !== s) return stream.getTracks().forEach(t => t.stop());
+      s.stream = stream;
+      audio = s.ctx.createMediaStreamSource(stream);
+      if (s.video) {
+        s.video.srcObject = stream;
+        await s.video.play();
+        if (live !== s) return;
+      }
+      for (const track of stream.getTracks()) track.onended = () => detach(s, "The input device disconnected.");
+    }
+    await s.ctx.audioWorklet.addModule("/audio.js");
+    if (live !== s) return;
+    s.work = new AudioWorkletNode(s.ctx, "strata-duplex", {outputChannelCount:[1]});
+    audio.connect(s.work).connect(s.ctx.destination);
+    s.work.port.onmessage = ev => render(s, ev.data);
+    s.work.onprocessorerror = () => detach(s, "The audio device stopped. Please reconnect.");
+    const ws = s.ws = new WebSocket("ws://" + location.host +
+      "/v1/realtime?model=minicpm-o5-5-realtime&mode=" + s.mode, "map.realtime");
+    ws.onmessage = ev => message(s, JSON.parse(ev.data));
+    ws.onclose = () => detach(s, "The local voice server disconnected.");
+  } catch (err) {
+    detach(s, err.message);
+  }
+}
+
+el("source").onchange = () => {
+  el("choose").hidden = el("source").value !== "file";
+  el("start").textContent = el("choose").hidden ? "Start microphone" : "Play clip";
+};
+el("start").onclick = start;
+el("end").onclick = () => detach(live);
+el("cut").onclick = () => interrupt(live);
+el("clear").onclick = () => {
+  el("notes").replaceChildren();
+  el("clear").disabled = true;
+  el("empty").hidden = false;
+};
+window.addEventListener("pagehide", () => { if (live) detach(live); });
+window.addEventListener("resize", draw);
+draw();
+</script>
+</html>

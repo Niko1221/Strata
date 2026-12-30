@@ -39,7 +39,7 @@ struct Options {
     int width = 0;
     std::vector<int32_t> prompt, force;
     int ctx = 8192, chunk = 4096, n = 64;
-    bool serve = false, inspect = false, ignore_eos = false;
+    bool serve = false, inspect = false, ignore_eos = false, realtime = false;
 };
 
 void generate(Engine& e, const Options& opt, const std::vector<int32_t>& ids, int n, FILE* dump,
@@ -154,12 +154,16 @@ void usage() {
     std::fprintf(stderr, "strata-minicpmo --model FILE [--ctx N] [--chunk N] [--ignore-eos]\n"
                          "    [--dspark FILE [--spec 2..8]]\n"
                          "    [--vision FILE] [--audio FILE] [--media FILE]\n"
-                         "    (--check | --serve | --tokens IDS [--n N] [--force IDS] [--dump-full-logits FILE])\n"
+                         "    (--check | --serve | --realtime | --tokens IDS [--n N] [--force IDS] [--dump-full-logits FILE])\n"
                          "    Use --tokens - to read a single comma-separated line from stdin.\n");
 }
 } // namespace
 
 int main(int argc, char** argv) try {
+    if (argc == 3 && std::string_view(argv[1]) == "--speech-worker") {
+        speech_worker(argv[2]);
+        return 0;
+    }
     Options o;
     for (int i = 1; i < argc; ++i) {
         std::string_view a(argv[i]);
@@ -189,6 +193,7 @@ int main(int argc, char** argv) try {
         }
         else if (a == "--force") o.force = parse_ids(value());
         else if (a == "--serve") o.serve = true;
+        else if (a == "--realtime") o.realtime = true;
         else if (a == "--check") o.inspect = true;
         else if (a == "--ignore-eos") o.ignore_eos = true;
         else if (a == "--dump-full-logits") o.dump = value();
@@ -198,8 +203,12 @@ int main(int argc, char** argv) try {
     if (!o.draft.empty() && (!o.dump.empty() || !o.force.empty()))
         throw std::invalid_argument("--dspark is only available for greedy generation");
     if (o.width == 0) o.width = 6;
-    if (o.model.empty() || o.serve + o.inspect + !o.prompt.empty() != 1 ||
-        ((o.serve || o.inspect) && (!o.force.empty() || !o.dump.empty() || !o.media.empty()))) {
+    if (o.realtime && (o.audio.empty() || !o.draft.empty() || o.chunk < 8 || o.ctx < 128 ||
+                       o.ignore_eos))
+        throw std::invalid_argument("--realtime needs --audio, --ctx >= 128, --chunk >= 8 and no --dspark or "
+                                    "--ignore-eos");
+    if (o.model.empty() || o.serve + o.inspect + o.realtime + !o.prompt.empty() != 1 ||
+        ((o.serve || o.inspect || o.realtime) && (!o.force.empty() || !o.dump.empty() || !o.media.empty()))) {
         usage();
         return 2;
     }
@@ -214,6 +223,10 @@ int main(int argc, char** argv) try {
         return 0;
     }
     Engine engine(o.model, o.ctx, rows);
+    if (o.realtime) {
+        realtime(engine, o.audio, o.vision);
+        return 0;
+    }
     if (!o.draft.empty()) {
         engine.set_draft(o.draft);
         std::fprintf(stderr, "DSpark verification limit %d rows (anchor included)\n", o.width);

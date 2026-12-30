@@ -668,7 +668,8 @@ if(_xe2_w3_enabled AND STRATA_NATIVE_EXPERTS AND STRATA_Q6K_EXPERTS AND NOT STRA
   add_executable(strata-minicpmo EXCLUDE_FROM_ALL
     src/minicpmo/main.cpp src/minicpmo/model.cpp src/minicpmo/engine.cpp
     src/minicpmo/gdn.cpp src/minicpmo/moe.cpp src/minicpmo/draft.cpp
-    src/minicpmo/media.cpp src/minicpmo/encoder.cpp)
+    src/minicpmo/media.cpp src/minicpmo/encoder.cpp src/minicpmo/realtime.cpp
+    src/minicpmo/speech.cpp src/minicpmo/flow.cpp src/minicpmo/vocoder.cpp)
   target_link_libraries(strata-minicpmo PRIVATE strata_minicpmo_ops strata_spec)
 endif()
 

@@ -21,11 +21,11 @@ struct Run {
     float *x, *tmp, *normalized, *fc, *qkv, *context, *scores;
     Half *in, *packed, *prob;
 
-    Run(sycl::queue& queue, const Tower& t, int n, int seq)
+    Run(sycl::queue& queue, const Tower& t, int n, int seq, int capacity = 0)
         : q(queue), arena(q), d(t.width) {
         const size_t tokens = size_t(n) * d;
         const size_t hidden = size_t(n) * t.intermediate;
-        const size_t square = size_t(seq) * seq * Heads;
+        const size_t square = size_t(seq) * (capacity ? capacity : seq) * Heads;
         x = arena.alloc<float>(tokens);
         tmp = arena.alloc<float>(tokens);
         normalized = arena.alloc<float>(tokens);
@@ -75,19 +75,22 @@ struct Run {
     // Q, K and V share one projection. The batch dimension then covers
     // independent (window, head) pairs. Audio can see its current second
     // and every earlier second at 50 encoder rows per second.
-    void attention(const Block& layer, float* a, int n, int seq, bool audio) {
+    void attention(const Block& layer, float* a, int n, int seq, bool audio,
+                   Half* history = nullptr, int past = 0) {
         const int channels = d;
         const int hd = channels / Heads;
         const int sets = n / seq * Heads;
         const int stride = seq * hd;
-        const int square = seq * seq;
+        const int length = seq + past;
+        const int kv_stride = history ? 1500 * hd : stride;
+        const int square = seq * length;
         const int size = n * channels;
         norm(layer.attention, a, normalized, n);
         linear(layer.qkv, normalized, qkv, n);
         auto* src = qkv;
         auto* query = packed;
-        auto* key = query + size;
-        auto* value = key + size;
+        auto* key = history ? history : query + size;
+        auto* value = key + kv_stride * sets;
         auto offset = [=](int i) {
             const int t = i / channels, h = (i % channels) / hd;
             return ((t / seq * Heads + h) * seq + t % seq) * hd + i % hd;
@@ -96,29 +99,30 @@ struct Run {
             const int base = int(i[0]) / channels * (3 * channels) + int(i[0]) % channels;
             const int at = offset(int(i[0]));
             query[at] = Half(src[base]);
-            key[at] = Half(src[base + channels]);
-            value[at] = Half(src[base + 2 * channels]);
+            const int dst = history ? at / stride * kv_stride + past * hd + at % stride : at;
+            key[dst] = Half(src[base + channels]);
+            value[dst] = Half(src[base + 2 * channels]);
         });
-        blas::gemm_batch(q, Trans::trans, Trans::nontrans, seq, seq, hd, 1.f / std::sqrt(float(hd)),
-                         key, hd, stride, query, hd, stride, 0.f, scores, seq, square, sets);
+        blas::gemm_batch(q, Trans::trans, Trans::nontrans, length, seq, hd, 1.f / std::sqrt(float(hd)),
+                         key, hd, kv_stride, query, hd, stride, 0.f, scores, length, square, sets);
         auto* score = scores;
         auto* probability = prob;
         q.parallel_for(sycl::nd_range<1>(size_t(sets) * seq * BlockSize, BlockSize), [=](sycl::nd_item<1> it) {
             const int r = int(it.get_group(0));
-            const int end = audio ? sycl::min(seq, (r % seq / 50 + 1) * 50) : seq;
+            const int end = audio && !history ? sycl::min(seq, (r % seq / 50 + 1) * 50) : length;
             const int lane = int(it.get_local_linear_id());
-            const int base = r * seq;
+            const int base = r * length;
             float mx = -std::numeric_limits<float>::infinity();
             for (int i = lane; i < end; i += BlockSize) mx = sycl::fmax(mx, score[base + i]);
             mx = sycl::reduce_over_group(it.get_group(), mx, sycl::maximum<float>());
             float sum = 0;
             for (int i = lane; i < end; i += BlockSize) sum += sycl::exp(score[base + i] - mx);
             const float inv = 1.f / sycl::reduce_over_group(it.get_group(), sum, sycl::plus<float>());
-            for (int i = lane; i < seq; i += BlockSize)
+            for (int i = lane; i < length; i += BlockSize)
                 probability[base + i] = Half(i < end ? sycl::exp(score[base + i] - mx) * inv : 0.f);
         });
-        blas::gemm_batch(q, Trans::nontrans, Trans::nontrans, hd, seq, seq, 1.f, value, hd, stride,
-                         probability, seq, square, 0.f, context, hd, stride, sets);
+        blas::gemm_batch(q, Trans::nontrans, Trans::nontrans, hd, seq, length, 1.f, value, hd, kv_stride,
+                         probability, length, square, 0.f, context, hd, stride, sets);
         auto* panel = in;
         auto* attended = context;
         q.parallel_for(sycl::range<1>(size), [=](sycl::id<1> i) { panel[i] = Half(attended[offset(int(i[0]))]); });
@@ -127,8 +131,8 @@ struct Run {
         q.memcpy(a, normalized, size_t(size) * sizeof(float));
     }
 
-    void block(const Block& layer, int n, bool audio) {
-        attention(layer, x, n, n, audio);
+    void block(const Block& layer, int n, bool audio, Half* history = nullptr, int past = 0) {
+        attention(layer, x, n, n, audio, history, past);
         norm(layer.mlp, x, normalized, n);
         linear(layer.up, normalized, fc, n, audio ? Activation::gelu : Activation::tanh_gelu);
         linear(layer.down, fc, tmp, n, Activation::linear, x);
@@ -182,14 +186,17 @@ struct Run {
         linear(t.project_out, fc, out, n / 4);
     }
 
-    void speech(const Tower& t, float* data, int frames, float* out) {
+    void speech(const Tower& t, float* data, int frames, float* out, Half* history = nullptr, int past = 0) {
         const int channels = d;
-        const int n = (frames + 1) / 2;
+        const int n = history ? 50 : (frames + 1) / 2;
+        // Strip redundant rows in the second convolution, after its input
+        // windows have seen the two mel frames on either side of the unit.
+        const int left = history && frames == 104 ? 2 : 0;
         auto conv = [&](Linear l, const float* src, float* dst, int stride) {
             const int count = stride == 1 ? frames : n;
             auto* panel = in;
             q.parallel_for(sycl::range<1>(size_t(count) * l.in), [=](sycl::id<1> i) {
-                const int time = int(i[0]) / l.in * stride + int(i[0]) % 3 - 1;
+                const int time = int(i[0]) / l.in * stride + int(i[0]) % 3 - 1 + (stride == 2 ? left : 0);
                 const int col = int(i[0]) % l.in / 3;
                 panel[i] = Half(time < 0 || time >= frames ? 0.f : src[time * (l.in / 3) + col]);
             });
@@ -198,9 +205,12 @@ struct Run {
         conv(t.stem, data, tmp, 1);
         conv(t.conv, tmp, x, 2);
         auto* a = x;
-        const auto* positions = t.audio_pos;
+        const auto* positions = t.audio_pos + past * channels;
         q.parallel_for(sycl::range<1>(size_t(n) * channels), [=](sycl::id<1> i) { a[i] += positions[i]; });
-        for (const auto& l : t.layers) block(l, n, true);
+        for (const auto& l : t.layers) {
+            block(l, n, true, history, past);
+            if (history) history += 2 * 1500 * channels;
+        }
         norm(t.final, x, normalized, n);
         linear(t.project, normalized, fc, n, Activation::relu);
         // ceil(frames/2) * 2048 can be larger than frames * 1024. The
@@ -217,6 +227,42 @@ struct Run {
     }
 };
 } // namespace
+
+struct AudioStream::Impl {
+    sycl::queue& q;
+    Tower tower;
+    Run run;
+    Half* history;
+    float* mel;
+    int past = 0;
+    bool first = true;
+    Impl(sycl::queue& queue, const std::string& path)
+        : q(queue), tower(&q, path, false), run(q, tower, 104, 50, 1500),
+          history(run.arena.alloc<Half>(tower.layers.size() * 2 * 1500 * tower.width)),
+          mel(run.arena.alloc<float>(104 * 80)) {}
+};
+
+AudioStream::AudioStream(sycl::queue& q, const std::string& path) : impl(std::make_unique<Impl>(q, path)) {}
+AudioStream::~AudioStream() = default;
+void AudioStream::reset() {
+    impl->past = 0;
+    impl->first = true;
+}
+void AudioStream::reference(const float* mel, int frames, float* output) {
+    // Offline system audio must not advance the streaming microphone.
+    impl->tower.encode(impl->q, mel, frames, 80, output);
+}
+int AudioStream::append(const float* mel, int frames, float* output) {
+    auto& s = *impl;
+    if (frames != (s.first ? 102 : 104)) throw std::invalid_argument("Wrong streaming mel frame count");
+    // The reference checks the pre-crop convolution length against the
+    // learned position table. Reset the Whisper cache, not the LLM or STFT.
+    if (s.past + (frames + 1) / 2 >= 1500) s.past = 0;
+    s.q.memcpy(s.mel, mel, size_t(frames) * 80 * sizeof(float));
+    s.run.speech(s.tower, s.mel, frames, output, s.history, s.past);
+    s.first = false;
+    return s.past += 50;
+}
 
 void Tower::encode(sycl::queue& q, const float* data, int h, int w, float* target) const {
     const int rows = image ? h * w : h;

@@ -78,6 +78,7 @@ void input_rows(sycl::queue&, const Layer&, const Workspace&, int);
 void dense_rows(sycl::queue&, const Matrix&, const uint8_t*, float*, int);
 
 class Engine {
+    friend class RealtimeSession;
     sycl::queue q;
     Memory memory;
     Model model;
@@ -117,5 +118,8 @@ class Engine {
     bool drafting() const { return use_draft; }
     int context() const { return ctx; }
 };
+
+void realtime(Engine& model, const std::string& audio, const std::string& vision);
+void speech_worker(const std::string& path);
 
 } // namespace strata::minicpmo
