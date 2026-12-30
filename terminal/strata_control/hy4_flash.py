@@ -385,7 +385,11 @@ def available_vram_gib(card: dict) -> float:
 
 
 def vision_shard(s) -> Path:
-    configured = s.extra.get("STRATA_HY4_FLASH_VISION_SHARD") or os.environ.get("STRATA_HY4_FLASH_VISION_SHARD")
+    configured = (
+        s.extra.get("STRATA_HY4_FLASH_VISION_SHARD")
+        or os.environ.get("STRATA_HY4_FLASH_VISION_SHARD")
+        or getattr(s, "_base_vision_shard", None)
+    )
     if configured:
         path = Path(configured).expanduser().absolute()
     elif s.model_path:

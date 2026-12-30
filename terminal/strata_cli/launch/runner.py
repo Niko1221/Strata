@@ -670,9 +670,23 @@ def apply_choices(cfg: dict, s: S.LaunchSettings) -> dict:
         if getattr(s, "engram_path", None):
             put("--engram", str(s.engram_path))
             cfg["hy4_engram"] = str(s.engram_path)
-        if s.vision == "off" and "--vision-shard" in args:
-            i = args.index("--vision-shard")
-            del args[i:i + 2]
+        if s.vision == "off":
+            for flag in ("--vision-shard", "--vision-mode"):
+                if flag in args:
+                    i = args.index(flag)
+                    del args[i:i + 2]
+        elif s.vision in ("on", "gpu", "cpu"):
+            if "--vision-shard" not in args:
+                from strata_control import hy4_flash as _HF
+                if not getattr(s, "model_path", None):
+                    base_model, base_vis = _hy4_base_paths(cfg)
+                    if base_model:
+                        s.model_path = base_model
+                    if base_vis and not getattr(s, "_base_vision_shard", None):
+                        s._base_vision_shard = base_vis
+                put("--vision-shard", str(_HF.vision_shard(s)))
+            if s.vision in ("gpu", "cpu"):
+                put("--vision-mode", s.vision)
         hy_word = getattr(s, "effort", None) or getattr(s, "thinking", None)
         if hy_word:
             from strata_control import hy4_flash as _HF
@@ -686,6 +700,31 @@ def apply_choices(cfg: dict, s: S.LaunchSettings) -> dict:
         args.append("--vision")
     cfg["args"] = args
     return cfg
+
+
+def _hy4_base_paths(base: dict) -> tuple[str | None, str | None]:
+    """#12610: extract (model_path, vision_shard) from a saved hy4-flash run config's args/vision/env."""
+    raw_args = base.get("args")
+    args = [str(a) for a in raw_args] if isinstance(raw_args, list) else []
+
+    def _flag(*names: str) -> str | None:
+        for i, tok in enumerate(args):
+            if tok in names and i + 1 < len(args) and not args[i + 1].startswith("--"):
+                return args[i + 1]
+            for name in names:
+                if tok.startswith(name + "="):
+                    val = tok.split("=", 1)[1]
+                    if val:
+                        return val
+        return None
+
+    model_path = _flag("--native", "--model") or (str(base["model_path"]) if base.get("model_path") else None)
+    vision_path = _flag("--vision-shard", "--mmproj")
+    if not vision_path and isinstance(base.get("vision"), dict) and base["vision"].get("mmproj"):
+        vision_path = str(base["vision"]["mmproj"])
+    if not vision_path and isinstance(base.get("env"), dict) and base["env"].get("STRATA_HY4_FLASH_VISION_SHARD"):
+        vision_path = str(base["env"]["STRATA_HY4_FLASH_VISION_SHARD"])
+    return model_path, vision_path
 
 
 def as_started(cfg: dict) -> dict:
@@ -1525,6 +1564,29 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
             vision["max_tokens"] = s.vision_tokens
     if s.family == "glimmer" or str(cfg.get("arch") or "").lower() == "muse-glimmer":
         cfg = apply_choices(cfg, s)
+    if str(cfg.get("arch") or "").lower() == "hy4-flash" and s.vision in ("on", "gpu", "cpu", "off"):
+        cargs_h = [str(a) for a in cfg.get("args") or []]
+        if s.vision == "off":
+            for flag in ("--vision-shard", "--vision-mode"):
+                if flag in cargs_h:
+                    at = cargs_h.index(flag)
+                    del cargs_h[at:at + 2]
+        else:
+            if "--vision-shard" not in cargs_h:
+                from strata_control import hy4_flash as _HF
+                base_model, base_vis = _hy4_base_paths(cfg)
+                if not getattr(s, "model_path", None) and base_model:
+                    s.model_path = base_model
+                if base_vis and not getattr(s, "_base_vision_shard", None):
+                    s._base_vision_shard = base_vis
+                cargs_h += ["--vision-shard", str(_HF.vision_shard(s))]
+            if s.vision in ("gpu", "cpu"):
+                if "--vision-mode" in cargs_h:
+                    at = cargs_h.index("--vision-mode")
+                    cargs_h[at + 1] = s.vision
+                else:
+                    cargs_h += ["--vision-mode", s.vision]
+        cfg["args"] = cargs_h
     stamp = _effort_of(base)
     if stamp:
         cfg[EFFORT_BASE_KEY] = stamp                            # what the installed config said when this copy was made (effort_moved)
@@ -3530,6 +3592,13 @@ class Runner:
         self.repair_hip_card(base_path, base)                # an AMD config that lost its card: the engine package says which one runs it, before anything is saved (f-gpukey's rule, for the launch too)
         if base.get("arch") == "hy4-flash":
             from strata_control import hy4_flash
+            # #12610: hydrate model_path and vision shard from the saved base run config before
+            # hy4_flash.defaults() runs vision_shard() / engram / dfly companion discovery.
+            base_model, base_vision = _hy4_base_paths(base)
+            if not self.s.model_path and base_model:
+                self.s.model_path = base_model
+            if base_vision and not getattr(self.s, "_base_vision_shard", None):
+                self.s._base_vision_shard = base_vision
             hy4_flash.defaults(self.s, self.catalog.computer(), self.catalog.src)
         try:
             previous = read_config(launch_dir() / f"{self.name}.json")

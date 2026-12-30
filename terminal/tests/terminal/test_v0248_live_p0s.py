@@ -201,5 +201,67 @@ class TestEngineErrStdoutAndExitCodeReap(unittest.TestCase):
         self.assertIn("runtime: illegal memory access in layer 4", died_msg)
 
 
+class TestHy4VisionShardHydration12610(unittest.TestCase):
+    """#12610: hy4-flash launch must hydrate model_path & vision_shard from base config before hy4_flash.defaults()."""
+
+    def test_hy4_base_paths_and_build_config_vision_on(self):
+        import json
+        import tempfile
+        from unittest.mock import patch
+        from strata_cli.launch import runner, settings as S
+        from strata_control import hy4_flash
+
+        with tempfile.TemporaryDirectory() as d:
+            import struct
+            root = Path(d)
+            model = root / "Hy4.1-flash-GSQ-RCO-IQ2_XXS.gguf"
+            mmproj = root / "mmproj-Hy4.1-flash-Q8_0.gguf"
+            gguf_v3 = struct.pack("<4sIQQ", b"GGUF", 3, 0, 0) + b"\x00" * 32
+            model.write_bytes(gguf_v3)
+            mmproj.write_bytes(gguf_v3)
+            base_cfg = {
+                "arch": "hy4-flash",
+                "backend": "cuda",
+                "exe": "strata-hy4-gguf",
+                "args": ["--native", str(model), "--vision-shard", str(mmproj), "--context", "32768"],
+            }
+            m_path, v_path = runner._hy4_base_paths(base_cfg)
+            self.assertEqual(m_path, str(model))
+            self.assertEqual(v_path, str(mmproj))
+
+            # Simulate an installed-model launch where CLI LaunchSettings has model_path=None and vision="on"
+            s = S.LaunchSettings(family="hy4-flash", model="GSQ-RCO-IQ2_XXS", vision="on", tune="skip", split_engine="off")
+            self.assertIsNone(s.model_path)
+            s.model_path = m_path
+            s._base_vision_shard = v_path
+            fake_comp = SimpleNamespace(
+                raw={"gpus": [{"vendor": "nvidia", "index": 0, "vram_gb": 16, "name": "RTX 5080"}]},
+                usable_gpus=[{"vendor": "nvidia", "index": 0, "vram_gb": 16, "name": "RTX 5080"}],
+                ram_gb=64,
+                engine_vendor="nvidia",
+            )
+            with patch.object(hy4_flash, "require_gguf_engine"), \
+                 patch.object(hy4_flash, "find_engine", return_value=Path("strata-hy4-gguf")), \
+                 patch.object(hy4_flash, "runtime_capabilities", return_value={"vision", "dfly21"}):
+                hy4_flash.defaults(s, fake_comp, root)
+            self.assertEqual(hy4_flash.vision_shard(s).resolve(), mmproj.resolve())
+
+            # Also verify when base_cfg has --native ONLY (no --vision-shard yet) and mmproj sits beside the model:
+            # vision_shard() discovers mmproj from hydrated model_path AND derive_config injects --vision-shard!
+            base_no_vis = {
+                "arch": "hy4-flash",
+                "backend": "cuda",
+                "exe": "strata-hy4-gguf",
+                "args": ["--native", str(model), "--context", "32768"],
+            }
+            from strata_control import tune_knobs
+            s2 = S.LaunchSettings(family="hy4-flash", model="GSQ-RCO-IQ2_XXS", vision="gpu", tune="skip", split_engine="off")
+            out = runner.derive_config(base_no_vis, s2, bool_flags=tune_knobs.BOOL_FLAGS, log=str(root / "e.log"))
+            self.assertIn("--vision-shard", out["args"])
+            self.assertEqual(Path(out["args"][out["args"].index("--vision-shard") + 1]).resolve(), mmproj.resolve())
+            self.assertIn("--vision-mode", out["args"])
+            self.assertEqual(out["args"][out["args"].index("--vision-mode") + 1], "gpu")
+
+
 if __name__ == "__main__":
     unittest.main()
