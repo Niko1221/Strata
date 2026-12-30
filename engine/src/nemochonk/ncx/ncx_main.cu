@@ -25,6 +25,10 @@
 #include "ncx_sm120.hpp"
 #include "ncx_vision.hpp"
 #include "nc_pdl.cuh"
+#if defined(_WIN32) && !defined(STRATA_USE_HIP)
+#include "strata/platform/vram_guard.hpp"
+#include "strata/platform/vram_guard_driver.hpp"
+#endif
 
 #ifndef NCX_VERSION
 #define NCX_VERSION "0.2.35-ncx"
@@ -589,6 +593,7 @@ struct Engine {
     bool kv_elastic = false;
     bool pool_elastic = false;
     bool force_pool_for_elastic_kv = false;  // FULL + elastic KV would overflow budget at full max_ctx -> use shrinkable VMM POOL
+    size_t kv_headroom = 128ull << 20;  // VRAM ensure_kv_for() keeps free when the KV grows (Windows: the load-time reserve, see setup_experts)
     int kv_resident_arg = -1;   // --kv-resident <cells>: -1=auto, 0=off, >0=VRAM resident cells
     int kv_grow_arg = -1;       // --kv-grow / --no-kv-grow: -1=auto, 0=off, 1=force on
     bool kv_stream_on = false;  // true when --kv-resident streamed host-pinned DSA KV is active
@@ -1219,6 +1224,19 @@ struct Engine {
         CK(cudaStreamSynchronize(st));
         return (int)r;
     }
+#if defined(_WIN32) && !defined(STRATA_USE_HIP)
+    // Windows WDDM (discrete): DXGI local budget / this process's local usage, so elastic KV growth can keep away from the
+    // adapter's dedicated-memory ceiling. Filling it makes WDDM page engine memory to system RAM and every kernel crawls (#11895).
+    strata::platform::VramGuard wddm_probe;
+    bool wddm_probe_ready = false;
+    bool wddm_snapshot(strata::platform::VramSnapshot* out) {
+        if (!wddm_probe_ready) return false;
+        strata::platform::VramSnapshot s = wddm_probe.sample();
+        if (!(s.source & strata::platform::VramSnapshot::Dxgi) || s.dxgi_usage == 0) return false;
+        if (out) *out = s;
+        return true;
+    }
+#endif
     bool prof = false;
     long w_pairs = 0, w_uniq = 0;  // sp-moe: pairs and distinct experts of decode windows (T = 2..8)
     double ht_sync = 0, ht_host = 0;
@@ -2309,6 +2327,14 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     double t0 = now_s();
     std::string err;
     CK(cudaSetDevice(0));
+#if defined(_WIN32) && !defined(STRATA_USE_HIP)
+    {
+        strata::platform::VramGuardConfig vc = strata::platform::make_cuda_config(0);
+        vc.read_env = false;
+        vc.use_adapter_counters = false;
+        wddm_probe_ready = wddm_probe.init(vc);
+    }
+#endif
 #if !defined(STRATA_USE_HIP)
     sm120_ready = ncx::sm120::init(0);
     sm120_v3_ready = ncx::sm120::v3_init(0);
@@ -3122,6 +3148,11 @@ void Engine::setup_experts() {
 #endif
         }
     }
+#endif
+#if defined(_WIN32)
+    // Keep the same reserve when the KV grows. Filling the card to the last 128 MiB lets WDDM move engine memory to system RAM without an
+    // error, and every kernel that touches it crawls (#11895).
+    if (!arch.integrated) kv_headroom = std::max(kv_headroom, (size_t)(base_reserve_gib * 1073741824.0));
 #endif
     const double vision_res = vision_loaded_gpu ? 0.0 : vision_gib_plan;
     const size_t post_alloc_reserve = (size_t)((vision_res + mtp_gib_plan) * 1073741824.0) + history_reserve;
@@ -5017,6 +5048,64 @@ bool Engine::ensure_kv_for(int tokens) {
             ncx_mem_info(&fb, &tb);
         }
 #endif
+#if defined(_WIN32) && !defined(STRATA_USE_HIP)
+        // A 128 MiB cudaMemGetInfo margin lets the process reach within ~1.9 GiB of the adapter's dedicated total once the KV is
+        // several GiB; WDDM then pages engine memory to system RAM (the #11895 slow state: k_iq_tc_w1 13-30x slower). Keep
+        // kv_headroom + 1.25 GiB of the dedicated total unused by this process and >= 256 MiB of the current DXGI budget free
+        // when the KV grows; the 1.25 GiB also absorbs a ~400 MiB mid-prefill budget drop.
+        size_t usage_take = 0, usage_cap = 0, usage_now = 0;
+        if (pool_elastic && !pp_on && tier.nhot > 0 && !arch.integrated) {
+            strata::platform::VramSnapshot ws;
+            if (wddm_snapshot(&ws)) {
+                const size_t total = (size_t)(ws.driver_total ? ws.driver_total : ws.adapter_total);
+                if (total > 0) {
+                    const size_t reserve = kv_headroom + (1280ull << 20);
+                    size_t cap = total > reserve ? total - reserve : 0;
+                    const size_t bmargin = 256ull << 20;
+                    if ((size_t)ws.dxgi_budget > bmargin && cap > 0) cap = std::min(cap, (size_t)ws.dxgi_budget - bmargin);
+                    if (cap > 0) {
+                        usage_cap = cap;
+                        usage_now = (size_t)ws.dxgi_usage;
+                        const size_t projected = usage_now + need_kv;
+                        if (projected > cap) {
+                            usage_take = projected - cap;
+                            // Never take more than down to a quarter of the hot slots just for this ceiling.
+                            const size_t floor_slots = std::max<size_t>(64, (size_t)tier.nhot / 4);
+                            if (floor_slots < (size_t)tier.nhot) {
+                                const size_t floor_end = tier.slot_off[floor_slots - 1] + tier.slot_cap[floor_slots - 1];
+                                const size_t max_extra = pool_arena.trimmable(floor_end);
+                                if (usage_take > max_extra) usage_take = max_extra;
+                            } else {
+                                usage_take = 0;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+#endif
+        size_t take = 0;
+        if (fb < need_kv + kv_headroom && pool_elastic && !pp_on && tier.nhot > 0) {
+            // The KV and the margin must fit; the rest of the headroom is only taken while at least half of the hot slots stay.
+            const size_t must = need_kv + margin > fb ? need_kv + margin - fb : 0;
+            const size_t want = need_kv + kv_headroom - fb;
+            const size_t last = (size_t)((tier.nhot + 1) / 2 - 1);  // last protected slot
+            const size_t spare = pool_arena.trimmable(tier.slot_off[last] + tier.slot_cap[last]);
+            take = std::max(must, std::min(want, spare));
+        }
+#if defined(_WIN32) && !defined(STRATA_USE_HIP)
+        if (usage_take > take) take = usage_take;
+#endif
+        if (take > 0 && pool_elastic && !pp_on && tier.nhot > 0) {
+            shrink_hot_pool_for_kv(take);
+            ncx_mem_info(&fb, &tb);
+        }
+#if defined(_WIN32) && !defined(STRATA_USE_HIP)
+        // Fresh (driver) chunk allocations for this growth may use the space above kv_headroom, but must also stay below the
+        // usage ceiling: at most the shrink just made plus whatever is still free under the cap.
+        size_t fresh_left = ~(size_t)0;
+        if (usage_cap > 0) fresh_left = (usage_cap > usage_now ? usage_cap - usage_now : 0) + take;
+#endif
         const int old_nhot = tier.nhot_active;
         const size_t gran = pool_elastic ? pool_arena.granule() : 0;
         const size_t scratch_end = (size_t)tier.nscratch * tier.slot_bytes;
@@ -5030,10 +5119,19 @@ bool Engine::ensure_kv_for(int tokens) {
         }
         bool streams_synced = false;
         size_t fb_rem = fb;
+        const size_t fresh_keep = std::max(margin, kv_headroom);  // free VRAM a fresh KV chunk must leave behind
         auto take_from_pool = [&]() -> ncx::KvArena::Handle {
             if (!pool_elastic || pp_on || gran == 0) return ncx::KvArena::Handle{};
-            if (!force_borrow && fb_rem >= gran + margin) {
+#if defined(_WIN32) && !defined(STRATA_USE_HIP)
+            const bool fresh_ok = !force_borrow && fb_rem >= gran + fresh_keep && fresh_left >= gran;
+#else
+            const bool fresh_ok = !force_borrow && fb_rem >= gran + fresh_keep;
+#endif
+            if (fresh_ok) {
                 fb_rem -= gran;
+#if defined(_WIN32) && !defined(STRATA_USE_HIP)
+                if (fresh_left != ~(size_t)0) fresh_left -= gran;
+#endif
                 return ncx::KvArena::Handle{};
             }
             if (!pool_arena.can_take_chunk(scratch_end)) return ncx::KvArena::Handle{};
