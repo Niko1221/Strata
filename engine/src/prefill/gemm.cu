@@ -2541,6 +2541,26 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                     bool ok = false;
                     if (dm == strata::prefill::ampere_i8::DenseMode::Int8 ||
                         dm == strata::prefill::ampere_i8::DenseMode::Hybrid) {
+#ifdef STRATA_Q4_LITE
+                        const int8_t* cw_i8 = nullptr;
+                        const float* cw_sc = nullptr;
+                        if (strata::prefill::ampere_i8::k_group_size() <= 0 &&
+                            as->lookup_wcache(W_blocks, ggml_type, N, K, cw_i8, cw_sc)) {
+                            ok = as->run_i8(X, false, x_epoch_, nullptr, nullptr, false, Y, T, N, K, ldy, beta,
+                                            (cudaStream_t) stream_, W_blocks, ggml_type);
+                        } else if (ggml_type == 8 && !q8_inplace && (K & 31) == 0 && ((uintptr_t) W_blocks & 1u) == 0) {
+                            ok = as->run_i8(X, false, x_epoch_, W_blocks, nullptr, false, Y, T, N, K, ldy, beta,
+                                            (cudaStream_t) stream_, W_blocks, ggml_type);
+                        } else if (N * K <= scratch_elems_) {
+                            if (side_scratch_)
+                                (void) cudaStreamWaitEvent((cudaStream_t) stream_, (cudaEvent_t) side_ready_[0], 0);
+                            strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, scratch_, stream_);
+                            ok = as->run_i8(X, false, x_epoch_, nullptr, scratch_, false, Y, T, N, K, ldy, beta,
+                                            (cudaStream_t) stream_, W_blocks, ggml_type);
+                            if (side_scratch_)
+                                (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
+                        }
+#else
                         if (ggml_type == 8 && !q8_inplace && (K & 31) == 0 && ((uintptr_t) W_blocks & 1u) == 0) {
                             ok = as->run_i8(X, false, x_epoch_, W_blocks, nullptr, false, Y, T, N, K, ldy, beta,
                                             (cudaStream_t) stream_);
@@ -2553,6 +2573,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                             if (side_scratch_)
                                 (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
                         }
+#endif
                     } else if (dm == strata::prefill::ampere_i8::DenseMode::F16Acc && N * K <= scratch_elems_) {
                         if (side_scratch_)
                             (void) cudaStreamWaitEvent((cudaStream_t) stream_, (cudaEvent_t) side_ready_[0], 0);

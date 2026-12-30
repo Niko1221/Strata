@@ -1038,6 +1038,11 @@ private:
     bool tap_split_ = false;                      ///< STRATA_TAP_FILE on a layer split - this (first) stage gathers the chain's taps to the host
     std::vector<float> tap_split_host_;           ///< [max_t][all taps][n_embd]
     void tap_write(int T, const int32_t* tokens, int64_t pos0);
+#ifdef STRATA_Q4_LITE
+    // F3: shared per-device zero-copy mapped null-expert counter (O(1) post-sync check, 0 CUDA calls)
+    volatile uint32_t* h_null_hits_ = nullptr;
+    bool check_null_expert_hits(int T, int64_t pos0, std::string& err);
+#endif
     uint32_t* h_nf_ = nullptr;   uint32_t* m_nf_ = nullptr;     // #879: kVerifyMaxT * kNonfiniteBlocks flags
     int nf_row_ = -1;                                          ///< nonfinite_row()
     int64_t nf_pos_ = -1;                                      ///< nonfinite_pos()
