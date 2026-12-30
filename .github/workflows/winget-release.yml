@@ -1,0 +1,42 @@
+name: Winget Release
+
+on:
+  release:
+    types: [released]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release tag to publish to winget (e.g. v0.2.45)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  publish-winget:
+    name: Update Niko1221.Strata on winget-pkgs
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: ${{ github.event_name == 'workflow_dispatch' || (!github.event.release.draft && !github.event.release.prerelease) }}
+    steps:
+      - name: Check WINGET_TOKEN secret
+        id: check_token
+        env:
+          HAS_TOKEN: ${{ secrets.WINGET_TOKEN != '' }}
+        run: |
+          if [ "$HAS_TOKEN" != "true" ]; then
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::WINGET_TOKEN secret is not set; skipping automatic winget-pkgs PR. Add a classic GitHub PAT with public_repo scope as repository secret WINGET_TOKEN to enable automatic updates for Niko1221.Strata."
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish Niko1221.Strata to microsoft/winget-pkgs
+        if: steps.check_token.outputs.configured == 'true'
+        uses: vedantmgoyal9/winget-releaser@v2
+        with:
+          identifier: Niko1221.Strata
+          release-tag: ${{ inputs.version || github.event.release.tag_name }}
+          installers-regex: 'Strata-.*-windows-x64-setup\.exe$'
+          token: ${{ secrets.WINGET_TOKEN }}

@@ -26,6 +26,7 @@ before it signs. `publish_github.py` is the only script that writes to GitHub, a
 | 9 | `verify_control_keys.py`, `verify_embedded_keys.py` | which public keys Control and the desktop binary embed (the release key, not a test key) |
 | 10 | `finalize_assets.py`, `fill_body.py` | `ASSETS.txt`, `UPLOAD-ORDER.txt`; the Downloads table of the release body |
 | 11 | `publish_github.py --stage check`, then `git`, `draft`, `upload`, `flip`, `verify` | one stage per call; each is safe to re-run |
+| 12 | `.github/workflows/winget-release.yml` (or `winget_manifest.py`) | publishes `Niko1221.Strata` to `microsoft/winget-pkgs` automatically on release publish when `WINGET_TOKEN` is set, or generates + validates manifests locally with `winget validate` |
 
 A private release candidate goes through the same steps with a test key (no `--real`, `check_release.py --pub <test feed-key.pub.json>`), then through the
 release grid (`docs/RELEASE_GRID.md`, `grid.py stage-feed`).

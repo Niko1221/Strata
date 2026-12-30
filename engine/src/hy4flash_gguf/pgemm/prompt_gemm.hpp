@@ -14,10 +14,23 @@
 
 namespace strata::hy4_flash::pgemm {
 
-/// The weight type ids are the GGUF ones: Q8_0 = 8, Q4_K = 12, Q6_K = 14.
+/// The weight type ids are the GGUF ones (full 15-format quant coverage).
 constexpr int kTypeQ8_0 = 8;
+constexpr int kTypeQ2_K = 10;
+constexpr int kTypeQ3_K = 11;
 constexpr int kTypeQ4_K = 12;
+constexpr int kTypeQ5_K = 13;
 constexpr int kTypeQ6_K = 14;
+constexpr int kTypeIQ2_XXS = 16;
+constexpr int kTypeIQ2_XS = 17;
+constexpr int kTypeIQ3_XXS = 18;
+constexpr int kTypeIQ4_NL = 20;
+constexpr int kTypeIQ3_S = 21;
+constexpr int kTypeIQ2_S = 22;
+constexpr int kTypeIQ4_XS = 23;
+constexpr int kTypeMXFP4 = 39;
+constexpr int kTypeNVFP4 = 40;
+constexpr int kTypeQ1_0 = 41;
 
 /// This build has the prompt-GEMM path.
 bool built();
@@ -79,6 +92,7 @@ struct Product {
     std::int64_t total_rows = 0;
     std::int64_t max_rows = 0;              ///< the largest range (sizes the grid)
     std::int64_t opt_rows = 0;              ///< a performance hint only; 0 = max_rows
+    const std::int32_t* host_counts = nullptr;  ///< optional host array [n] of exact row counts per group for compact bucketed tile dispatch
     float* dst = nullptr;
     std::int64_t ld_dst = 0;
 };
@@ -94,7 +108,18 @@ public:
     /// activation image, a device of compute capability >= 6.1). `run` of a product that fails this launches nothing.
     bool can_run(const Product& p) const;
     void run(const Product& p, void* stream);
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
 };
+
+/// Zero-env dispatch telemetry counters for prompt GEMM turbo path.
+struct Stats {
+    std::uint64_t bucketed_launches = 0;
+    std::uint64_t decoded_tile_launches = 0;
+    std::uint64_t legacy_launches = 0;
+};
+Stats stats();
 
 /// Test hook: path 0 = automatic (tensor cores on sm_80+, else dp4a), 1 = force the dp4a path; cfg -1 = automatic tile
 /// configuration, 0..2 = force one. Every combination gives the same bits.

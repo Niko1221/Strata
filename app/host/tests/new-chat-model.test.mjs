@@ -42,6 +42,26 @@ async function loadStore() {
   return import(`data:text/javascript;base64,${Buffer.from(result.outputFiles[0].text).toString('base64')}`);
 }
 
+test('a removed API connection blocks sending and keeps the selected chat draft until an explicit switch', async () => {
+  const store = await loadStore();
+  await store.saveModelConnection({ kind: 'custom' });
+  const pick = { connectionId: 'conn-1', modelId: 'model-a' };
+  store.selectRemoteModel(pick);
+  globalThis.__providers = { catalog: [], connections: [] };
+  await store.saveModelConnection({ kind: 'custom' });
+  const before = store.getState();
+  let accepted = false;
+  for (const prompt of ['My draft', '/time-skip My prompt']) {
+    await store.sendMessage(prompt, { onAccepted: () => { accepted = true; } });
+    assert.equal(accepted, false);
+    assert.equal(store.getState().sessions, before.sessions);
+    assert.deepEqual(store.getState().remoteModel, pick);
+    assert.equal(store.getState().toasts.at(-1)?.title, 'API model unavailable');
+  }
+  store.selectRemoteModel(null);
+  assert.equal(store.getState().remoteModel, null);
+});
+
 test('a new chat opened from a chat on an API model starts on that model', async () => {
   const store = await loadStore();
   await store.saveModelConnection({ kind: 'custom' });

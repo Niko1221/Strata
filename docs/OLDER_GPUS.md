@@ -25,7 +25,7 @@ unchanged. Numbers are the reporters' own, on one machine each, unless the text 
 | Tesla P100 | 6.0 | the CUDA 12 engine | `__dp4a` emulated (bit-exact); BF16 projections through fp32; seven scheduling switches on by default ([below](#tesla-p100-sm_60)); opt-in `STRATA_Q8_SM60=1` ([below](#pascal-gp100-a-q8_0-decode-kernel-opt-in)) |
 | Tesla P40 / P4, GTX 10 series | 6.1 | the CUDA 12 engine | BF16 projections through fp32 (cuBLAS has no BF16 GEMM there); dense weights dequantized by a wide kernel; expert mode 8 and its own interleaved-matvec table; opt-in `STRATA_DENSE_F32=1` ([below](#tesla-p40-sm_61-what-was-measured-and-changed)) |
 | Tesla V100, Titan V | 7.0 | the CUDA 12 engine | BF16 projections on the FP16 tensor cores; prompt attention on `mma.m8n8k4`; a leaner attention kernel. See [NVIDIA_V100.md](NVIDIA_V100.md) |
-| RTX 20 (Turing) | 7.5 | **supported**, the ready-made engine | opt-in `STRATA_BF16_TC=1` runs the BF16 projections on the FP16 tensor cores |
+| RTX 20 (Turing) | 7.5 | **supported**, the ready-made engine | `STRATA_BF16_TC=1` is on by default when every visible NVIDIA card is RTX 20 (`STRATA_BF16_TC=0` or `STRATA_SM75_PERF=0` restores the cuBLAS BF16 path) |
 
 A card needs enough VRAM to be useful. 12 GB or more is recommended, as for every card. A 2 GB GT 1030 is compute capability 6.1
 too and cannot hold any of the model.
@@ -124,9 +124,7 @@ needed `-D_BITS_OPT_RANDOM_H` added to the host flags (#1074, not reproduced her
 that build only: the Volta prompt attention, the #540 attention kernel (used below sm_75), and the Pascal BF16 path. The
 ready-made CUDA 13 engine has none of them, so its kernels and output are unchanged.
 
-The FP16 path for BF16 projections is in every build but runs by default only below sm_75. RTX 20 owners can try it with
-`STRATA_BF16_TC=1` (`=0` turns it off on a V100). It is not bitwise the same as cuBLAS's BF16 kernel, because FP16 tensor-core
-sums round differently.
+The FP16 path for BF16 projections is in every build. It runs by default below sm_75, and since v0.2.37 also on PCs where every visible NVIDIA card is RTX 20 (sm_75; not in mixed-generation setups). Set `STRATA_BF16_TC=0` (or `STRATA_SM75_PERF=0` to turn off the whole Turing preset) to return to cuBLAS's BF16 kernel, or `STRATA_BF16_TC=1` to enable it in a mixed-card setup. It is not bitwise the same as cuBLAS's BF16 kernel, because FP16 tensor-core sums round differently.
 
 ### Switches by card
 
@@ -138,7 +136,7 @@ sums round differently.
 | `STRATA_DEQUANT_WIDE=0` | sm_61 | on | Back to the old dequantization. |
 | `STRATA_SM61_TABLE=0` | sm_61 | on | Back to the CUDA expert layout and `native_mmvq`. |
 | `STRATA_DENSE_F32=1` | Pascal | off | Large dense GEMMs as `cublasSgemm`. |
-| `STRATA_BF16_TC=0\|1` | sm_7x | on below sm_75 | BF16 projections on the FP16 tensor cores. |
+| `STRATA_BF16_TC=0\|1` | sm_7x | on below sm_75, and on all-RTX 20 PCs (`STRATA_SM75_PERF=0` disables the RTX 20 preset) | BF16 projections on the FP16 tensor cores (`=0` restores cuBLAS BF16). |
 | `STRATA_PROMPT_ATTN_OLD=1` | Volta | off | The decode kernel for prompts instead of the Volta kernel. |
 | `STRATA_ATTN_PRE75=0` | sm_70, gfx103x | on | Turns the #540 attention kernel off. `=1` turns it on for another wave32 AMD card. |
 
@@ -275,9 +273,7 @@ Profiling switches: `STRATA_PREFILL_TIMING=1`, `STRATA_DECODE_TIMING=1`, `STRATA
 Turing (sm_75) has FP16 tensor cores but no native BF16 or TF32 tensor cores. Three existing, opt-in switches are worth comparing
 on your own workload:
 
-- `STRATA_BF16_TC=1` converts BF16 projection operands to FP16 and uses FP16 tensor cores with FP32 accumulation. Default on sm_75
-  is off; `=0` restores the cuBLAS BF16 path. Values outside FP16 range clamp to +-65504, and differently ordered sums can round
-  differently.
+- `STRATA_BF16_TC=1` converts BF16 projection operands to FP16 and uses FP16 tensor cores with FP32 accumulation. Since v0.2.37 it is on by default when every visible NVIDIA card is RTX 20 (still off in mixed-generation setups); `STRATA_BF16_TC=0` or `STRATA_SM75_PERF=0` restores the cuBLAS BF16 path. Values outside FP16 range clamp to +-65504, and differently ordered sums can round differently.
 - `STRATA_SELECT_SIMT=1` uses the tiled FP32 QSA block scorer on the pre-sm_80 CUDA path instead of the warp scorer. `=0` keeps
   the warp scorer. It does not enable TF32 and its summation order differs.
 - `STRATA_Q8_V70=1` runs the dense Q8_0 GEMV of 2-4 columns (speculative decoding's verify windows) with its block loop

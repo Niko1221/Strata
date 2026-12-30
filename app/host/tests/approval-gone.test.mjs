@@ -128,3 +128,29 @@ test('a failure that may pass (the host did not answer) puts the question back t
     assert.equal(rig.page.posts.length, 2);
   } finally { rig?.fake.restore(); rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('Board waits for the host, deduplicates clicks, and distinguishes retryable and expired requests', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'strata-board-answer-'));
+  const chatStore = createChatStore({dir});
+  let rig;
+  try {
+    for (const id of ['s_c','s_d']) await chatStore.save(id, JSON.stringify(chatWithApproval(id)));
+    rig = await pageOn(chatStore, {});
+    await rig.store.bootstrap();
+    const answer = id => rig.store.answerChatTool(id, id + '-a', 't1', true, 5319);
+    rig.page.postFails.push(() => new TypeError('fetch failed'));
+    await assert.rejects(answer('s_c'), /fetch failed/);
+    assert.equal(card(rig.store,'s_c').state,'proposed');
+    const sent = answer('s_c');
+    assert.equal(card(rig.store,'s_c').state,'proposed');
+    assert.equal(await answer('s_c'),false);
+    assert.equal(await sent,true);
+    assert.equal(card(rig.store,'s_c').state,'running');
+    rig.page.postFails.push(() => new rig.page.ApiError('Gone',409));
+    assert.equal(await answer('s_d'),false);
+    assert.equal(card(rig.store,'s_d').state,'error');
+    assert.equal(await answer('s_d'),false);
+    assert.equal(rig.page.posts.length,3);
+    assert.ok(rig.page.posts.every(p => p.b.requestedAt === 5319));
+  } finally { rig?.fake.restore(); rmSync(dir,{recursive:true,force:true}); }
+});

@@ -35,13 +35,16 @@ function hostName(hostHeader) {
 }
 
 /** `env`: process.env. `port`: the port the host listens on. `bind`: the address it listens on. */
-export function createRequestGuard({ port, bind, env = process.env, token = randomBytes(32).toString('hex'), allowV1Auth = () => false } = {}) {
+export function createRequestGuard({ port, bind, env = process.env, token = env.STRATA_WINDOW_TOKEN || randomBytes(32).toString('hex'), allowV1Auth = () => false } = {}) {
   const packaged = env.STRATA_PACKAGED === '1';
+  // STRATA_WINDOW_TOKEN: the program that opens the window made the secret and hands it to the window itself. Then every change needs it, from any
+  // program, and the page never carries it. The paths of ownSecret below have a secret of their own.
+  let strict = !!env.STRATA_WINDOW_TOKEN;
   const loopbackOnly = isLoopbackBind(bind);
   const allowDockerHost = env.STRATA_ALLOW_DOCKER_HOST === '1';
   const allowedHosts = new Set(String(env.STRATA_ALLOWED_HOSTS ?? '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean));
   const devOrigins = new Set();
-  if (!packaged) {
+  if (!packaged && !strict) {   // a development page is let in without the secret
     for (const p of DEV_PORTS) for (const n of ['localhost', '127.0.0.1', '[::1]']) devOrigins.add(`http://${n}:${p}`);
     for (const o of String(env.STRATA_DEV_ORIGINS ?? '').split(',').map(s => s.trim()).filter(Boolean)) devOrigins.add(o);
   }
@@ -75,7 +78,11 @@ export function createRequestGuard({ port, bind, env = process.env, token = rand
     return null;
   }
 
-  function apiRefusal(req, method) {
+  /** A check of a goal runs in a chat that asks first. It is code of the project, and it reaches this port: it may answer no card and get no secret. */
+  let checking = false;
+  // The calls of the desktop shell (/api/control/, dropped files) come with the shell's own secret, which their routes ask for.
+  const ownSecret = path => path.startsWith('/api/internal/') || path === '/api/visual-browser/call' || path.startsWith('/api/control/') || path === '/api/app/drop';
+  function apiRefusal(req, method, path) {
     const origin = req.headers?.origin;
     const site = String(req.headers?.['sec-fetch-site'] ?? '').toLowerCase();
     let kind = null;
@@ -86,28 +93,36 @@ export function createRequestGuard({ port, bind, env = process.env, token = rand
     if ((site === 'cross-site' || site === 'same-site') && kind !== 'dev') return { status: 403, message: 'Open the local Strata app to use host controls.', code: 'bad-site' };
     const changes = !['GET', 'HEAD', 'OPTIONS'].includes(method);
     const browser = origin !== undefined || site !== '';
-    if (changes && browser && kind !== 'dev' && !sameToken(req.headers?.[TOKEN_HEADER], token)) return { status: 403, message: 'Reload the Strata page and try again.', code: 'bad-token' };
+    if (changes && checking && !ownSecret(path) && !sameToken(req.headers?.[TOKEN_HEADER], token)) return { status: 423, message: 'A check of a goal is running. Try again in a moment.', code: 'check-running' };
+    if (changes && (browser || (strict && !ownSecret(path))) && kind !== 'dev' && !sameToken(req.headers?.[TOKEN_HEADER], token)) return { status: 403, message: 'Reload the Strata page and try again.', code: 'bad-token' };
     return null;
   }
 
   return {
     token,
+    get strict() { return strict; },
+    /** An ordinary browser shows the page from now on (the window could not start, or the person chose it). Nobody can hand it the secret but the page itself. */
+    toBrowser() { strict = false; },
+    check(on) { checking = on; },
+    /** A page that is opened in this moment gets no secret: it is loaded again. */
+    closed: () => checking && !strict,
     /** null when the request may go on, else { status, message, code }. Run before routing, for every method including OPTIONS. */
     refusal(req, path, method) {
       const host = hostRefusal(req, path);
       if (host) return host;
-      if (path.startsWith('/api/')) return apiRefusal(req, method);
+      if (path.startsWith('/api/')) return apiRefusal(req, method, path);
       return null;
     },
     /** The CORS headers for this response: only /v1 answers any page; /api answers its own page's origin (needed by none today). */
     cors(req, path) {
       if (path.startsWith('/v1/')) return { 'access-control-allow-origin': '*', 'access-control-allow-headers': 'content-type, authorization, x-api-key, x-strata-client', 'access-control-allow-methods': 'GET, POST, PATCH, DELETE, OPTIONS' };
       const origin = req.headers?.origin;
-      if (path.startsWith('/api/') && origin !== undefined && originKind(origin, req)) return { 'access-control-allow-origin': String(origin), vary: 'Origin', 'access-control-allow-headers': `content-type, x-strata-client, x-strata-window, x-strata-base-rev, ${TOKEN_HEADER}`, 'access-control-allow-methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS' };
+      if (path.startsWith('/api/') && origin !== undefined && originKind(origin, req)) return { 'access-control-allow-origin': String(origin), vary: 'Origin', 'access-control-allow-headers': `content-type, x-strata-client, x-strata-window, x-strata-base-rev, x-strata-save-mode, x-strata-library, x-strata-delta, x-strata-operation-id, x-strata-channel, x-strata-stream, ${TOKEN_HEADER}`, 'access-control-allow-methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS' };
       return {};
     },
     /** May this static request be given the token? Only the page's own origin, or a navigation with no Origin. */
     mayHaveToken(req) {
+      if (strict) return false;
       const origin = req.headers?.origin;
       const site = String(req.headers?.['sec-fetch-site'] ?? '').toLowerCase();
       if (site === 'cross-site' || site === 'same-site') return false;

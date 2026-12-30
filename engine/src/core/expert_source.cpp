@@ -7003,7 +7003,8 @@ bool check_experts_gguf(const std::string& gguf, const strata::kernels::cpu::Exp
 // `unbuffered` (Windows, experts_unbuffered): each chunk's 4 KiB-aligned window is read with FILE_FLAG_NO_BUFFERING into
 // an aligned buffer and scattered into the blobs - no copy through the file cache when the drive is read anyway.
 LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata::kernels::cpu::ExpertLayout& lay,
-                            int threads, bool unbuffered, const std::atomic<int>* ready, const PadMap* pad) {
+                            int threads, bool unbuffered, const std::atomic<int>* ready, const PadMap* pad,
+                            bool drop_behind = false) {
     // where blob (l, e) goes in `dst`: packed (experts.bin) or the padded layout of pin by need
     auto dst_blob = [&lay, pad](int64_t l, int64_t e) -> uint64_t {
         return pad != nullptr ? pad->blob_off(l, e) : lay.blob_offset(l, e);
@@ -7150,6 +7151,13 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
                         const uint64_t e = done / per[r] + k;
                         std::memcpy(dst + dst_blob(l, (int64_t) e) + at[r], buf.data() + k * per[r], (size_t) per[r]);
                     }
+#if defined(__linux__)
+                    // Q4-45 (#10221): drop clean file-cache pages behind buffered expert reads so they do not evict an
+                    // unlocked mapped PLE word table (or trigger kcompactd on integrated AMD GPUs).
+                    if (drop_behind) (void) strata::core::page_cache_drop::drop_range(::fileno(f), src + done, n);
+#else
+                    (void) drop_behind;
+#endif
                 }
             }
         }
@@ -7573,18 +7581,21 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
         });
     }
     const std::atomic<int>* rp = deferred ? &ready : nullptr;
+    const bool drop_behind_read = strata::core::page_cache_drop::enabled() ||
+                                  (strata::core::unlocked_ple_bytes() > 0 && !strata::core::page_cache_drop::off_by_env());
     if (arena_skip) {
         st.ok = true;
         st.bytes = want;
         st.seconds = 0.0;
         std::fprintf(stderr, "strata generate: shared expert arena: already filled by another engine; the read is skipped\n");
     } else if (from_gguf) {
-        st = load_experts_gguf(gguf_, a->data(), lay, readers, unbuffered, rp, padded_ ? &pad_ : nullptr);
+        st = load_experts_gguf(gguf_, a->data(), lay, readers, unbuffered, rp, padded_ ? &pad_ : nullptr,
+                               drop_behind_read);
     } else {
         if (unbuffered && !padded_) st = load_experts_direct(path, a->data(), loff, lbytes, readers, /*chunk=*/8u << 20, rp);
         if (!unbuffered || padded_ || (!st.ok && st.error.empty()))   // unaligned ranges / the padded layout: the buffered reader
             st = load_experts_ranges(path, a->data(), loff, lbytes, threads, /*chunk=*/8u << 20, rp, padded_ ? &pad_ : nullptr,
-                                     /*drop_behind=*/strata::core::page_cache_drop::enabled());   // integrated gfx11 under Linux
+                                     /*drop_behind=*/drop_behind_read);
     }
     if (reg.joinable()) reg.join();
     std::fprintf(stderr, "strata generate: expert arena read %s (%s)\n", unbuffered ? "unbuffered" : "through the file cache",
@@ -8242,10 +8253,11 @@ bool Q4sExpertSource::pcie_pinned(int64_t layer, int64_t expert) const {
 }
 
 bool Q4sExpertSource::swap_skipped(int64_t layer, int64_t expert) const {
-    // a page-locked tier exists but does not hold this expert: its copy would be read from the mapped file (a drive read under RAM
-    // pressure, 24 GB PC emulation: "adapt join" 12.8 ms of a 27 ms window).  STRATA_Q4S_SWAP_FILE=1 keeps every candidate.
+    // a page-locked tier exists and RAM is tight (tier_tight_), but the tier does not hold this expert: its copy would be read from the
+    // mapped file (a drive read under RAM pressure, 24 GB PC emulation: "adapt join" 12.8 ms of a 27 ms window).  When RAM is not tight
+    // (!tier_tight_), match evict_skipped() so top-ranked experts evicted from VRAM can be readmitted (#11420).  STRATA_Q4S_SWAP_FILE=1 keeps every candidate.
     static const bool keep_all = [] { const char* v = std::getenv("STRATA_Q4S_SWAP_FILE"); return v != nullptr && v[0] == '1'; }();
-    if (keep_all || tier_host_ == nullptr || layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return false;
+    if (keep_all || !tier_tight_ || tier_host_ == nullptr || layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return false;
     return tier_off_[(size_t) layer * (size_t) n_expert_ + (size_t) expert] < 0;
 }
 

@@ -68,18 +68,20 @@ test('the chat shows the error card with Details and the recovery buttons, and t
 
 test('the store keeps the code and the engine\'s text of an error, shows a sentence the host wrote in the person\'s language, and follows the context live', () => {
   const store = read('../src/lib/store.ts');
-  assert.match(store, /typeof frame\.key === 'string' \? tr\(frame\.key,/);
+  // A sentence of the host is kept in English and translated where it is drawn, so an old chat reads right in another language (words.test.mjs).
+  assert.match(store, /const failure = typeof frame\.key === 'string' \? null : chatFailure\(/);
+  assert.match(readFileSync(new URL('../src/components/ui.tsx', import.meta.url), 'utf8'), /plainFailure\(/);
   assert.match(store, /errorCode: frame\.code/);
   // the engine's own details come first; else the engine line chatFailure kept (7bcb5a69c)
   assert.match(store, /const detail = typeof frame\.details === 'string' && frame\.details \? frame\.details : failure && failure\.kind !== 'plain'/);
   assert.match(store, /\.\.\.\(detail \? \{ errorDetail: detail \} : \{\}\)/);
   assert.match(store, /type === 'context'/);
   const summarize = store.slice(store.indexOf('export async function summarizeAndContinue'), store.indexOf('export async function sendOversized'));
-  assert.ok(summarize.indexOf("sendMessage('/compact')") > 0 && summarize.indexOf("sendMessage('Please answer my last message now.')") > summarize.indexOf("sendMessage('/compact')"), 'summarise first, then ask for the answer');
-  assert.doesNotMatch(summarize, /failed.prompt|dropFailedExchange/, 'the refused question is not sent a second time (it is already in the conversation, and a large one twice would not fit)');
+  assert.ok(summarize.indexOf("sendMessage('/compact', { target })") > 0 && summarize.indexOf("sendMessage('Please answer my last message now.', { target })") > summarize.indexOf("sendMessage('/compact', { target })"), 'summarise first, then ask for the answer');
+  assert.doesNotMatch(summarize, /failed.prompt|slice\(0, -2\)/, 'the refused question is not sent a second time (it is already in the conversation, and a large one twice would not fit)');
   const oversized = store.slice(store.indexOf('export async function sendOversized'), store.indexOf('export function startNewChat'));
   assert.match(oversized, /'\/api\/chat\/oversize'/);
-  assert.ok(oversized.indexOf('dropFailedExchange') > oversized.indexOf("'/api/chat/oversize'"), 'the failed message stays until the shorter one is ready');
+  assert.ok(oversized.indexOf('onAccepted: () => dropFailedExchange(failed.sessionId)') > oversized.indexOf("'/api/chat/oversize'"), 'the failed message stays until the shorter one is ready');
 });
 
 const reply = (extra) => ({ id: 'r', role: 'assistant', content: '', at: '2026-10-22T12:00:00Z', ...extra });
@@ -134,5 +136,5 @@ test('the command menu offers /compact, and picking it summarises the chat at on
 
 test('a command that runs at once clears only the "/..." typed to find it, never a message being written (PR #5092 review)', () => {
   const chat = read('../src/screens/Chat.tsx');
-  assert.ok(chat.includes('const commands = useSlashCommands(() => { if (/^\\/\\S*$/.test(draft)) clearDraft(); }, setDraft, chatMode);'));
+  assert.ok(chat.includes('const commands = useSlashCommands(slashQuery !== null, () => { if (/^\\/\\S*$/.test(draft)) clearDraft(); }'));
 });

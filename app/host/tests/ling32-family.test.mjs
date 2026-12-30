@@ -2,11 +2,13 @@
 // the fit verdict, the thinking default and the strings of the panel.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { buildProfile, LING32_LOCAL_EFFORTS } from '../server/agent/profile.mjs';
 import { readFileSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
+import { effortWord } from '../server/effort-word.mjs';
 import { ling32MtpChoice, ling32MtpPatch } from '../server/ling32.mjs';
 import { isLing32, isLing32Family, isLing32Instance, ling32VisionShard, withoutLing32Vision, ling32EffortWord, LING32_READY_S, LING32_DRAIN_S, LING32_MODELS } from '../server/ling32.mjs';
 import { isNativeStrata, isNativeStrataFamily, nativeStrataVisionShard, withoutNativeStrataVision } from '../server/native-strata.mjs';
@@ -79,9 +81,8 @@ test('Ling thinks only when asked: Off is none, every other word is high', () =>
   assert.match(composer, /const lingEfforts = \['Off', 'High'\]/);
   assert.match(composer, /isLingActive \? 'Off' : 'Medium'/);
   const bridge = src('server/agent/agent-bridge.mjs');
-  assert.match(bridge, /isLingRoute \? 'Off' : 'Medium'/);
-  const index = src('server/index.mjs');
-  assert.equal(index.split('ling32EffortWord(thinkKey)').length, 3, 'the chat and the endpoint turn the menu level into the request the same way');
+  assert.match(bridge, /\[\/\^ling-3\\\.2-air\/i, 'ling32', 'Off'\]/);
+  assert.deepEqual(['Off', 'low', 'xhigh'].map(level => effortWord({ arch: 'ling32' }, level)), ['none', 'high', 'high'], 'the direct chat sends the word of this family');
 });
 
 test('the run-config checker knows what setup writes for Ling and nothing in it is a warning', () => {
@@ -123,14 +124,15 @@ test('the fit verdict follows the memory tier: C reads part of the experts from 
 test('the host installs and loads Ling like the other native programs, with a 30 minute start window and the MTP sidecar switch', () => {
   const control = src('server/native-control.mjs');
   assert.match(control, /&&!isLing32Family\(args\.family\)&&(!isQwen4Family\(args\.family\)&&)?packaged/, 'the install job runs no Qwen engine step: setup fetches the shape engine itself');
-  assert.match(control, /packaged&&!isNativeStrata\(config\)\)\{const engine=await control\.engine\(\)/, 'a Load never asks for the Qwen engine');
+  assert.match(control, /packaged&&!isNativeStrata\(config\)&&!snapshot\.engine\?\.usable/, 'a Load never asks for the Qwen engine');
   assert.match(control, /isLing32\(config\)\?LING32_READY_S:(isQwen4\(config\)\?QWEN4_READY_S:)?300/, 'a tiered start waits up to the serve window');
   assert.equal(LING32_READY_S, 1800);
   assert.ok(LING32_DRAIN_S >= 60, 'stopping gives back about 77 GB of pinned memory: more than the 23 s the other models get');
-  assert.equal(control.split('drainSeconds:LING32_DRAIN_S').length, 3, 'a start and a restart of a Ling instance pass the longer drain');
+  assert.equal(control.split('...drainOf(instance)').length, 3, 'a start and a restart of a Ling instance pass the longer drain');
+  assert.match(control, /\[LING32_ARCH\]:LING32_DRAIN_S/);
   assert.match(control, /if\(cfg\.mtp===false\)delete cfg\[LING32_MTP_KEY\]/, 'Draft layer off leaves the sidecar out of the start, the file keeps it');
   assert.match(control, /const allowed=\[[^\]]*'mtp','tier'\]/, 'setup is told --mtp and --tier');
-  assert.match(control, /isLing32\(cfg\)\?LING32_ARCH:(isQwen4\(cfg\)\?QWEN4_ARCH:)?\(cfg\.arch\?\?null\)/, 'the instance says arch ling32');
+  assert.match(control, /isLing32\(cfg\)\?LING32_ARCH:(isQwen4\(cfg\)\?QWEN4_ARCH:)?\(companionEngine\(cfg\)\?\.arch\?\?cfg\.arch\?\?null\)/, 'the instance says arch ling32');
   assert.match(control, /const pictureFamily=isLing32\(config\)\?'ling-3\.2-air'/, 'a missing picture reader is fetched for Ling');
   assert.match(control, /!isNativeStrata\(cfg\)&&cfg\.vram_reserve_mib/, 'no Flash-Next memory flag reaches it');
   assert.match(control, /packaged&&!isHy4\(cfg\)&&!isLing32\(cfg\)(&&!isQwen4\(cfg\))?\?chooseParallel/, 'one slot');
@@ -138,7 +140,10 @@ test('the host installs and loads Ling like the other native programs, with a 30
   assert.match(src('server/native-resources.mjs'), /isNativeStrata\(config\)\)return \{args/, 'no resource profile rewrites its arguments');
   assert.match(src('server/native-settings.mjs'), /arch==='ling32'(\|\|arch==='qwen4exp_q4_lite')?\)return false/, 'the Qwen environment switches do not apply');
   assert.match(src('server/agent/llm-shape.mjs'), /!isLing && out\.strata_prefix === undefined/);
-  assert.match(src('server/agent/profile.mjs'), /LING32_LOCAL_EFFORTS : (isQwen4Model \? QWEN4_LOCAL_EFFORTS : )?LOCAL_EFFORTS/);
+  for (const model of [{ arch: 'ling32', modelId: 'renamed' }, { modelId: 'ling-3.2-air-sq-96' }]) {
+    const { patch } = buildProfile({ local: [{ id: 'a', baseUrl: 'http://127.0.0.1:9/v1', context: 32768, ...model }] });
+    assert.deepEqual(JSON.parse(patch.slice(patch.indexOf('\n'))).find(e => e.id === 'llm-pi-ai').config.providers['strata-local'].models[0].reasoningEfforts, LING32_LOCAL_EFFORTS);
+  }
   assert.equal(looksLikeStrataModelId('ling-3.2-air-sq-96'), true);
   assert.equal(sameModelName('ling-3.2-air-sq-96', 'sq-96'), true);
 });

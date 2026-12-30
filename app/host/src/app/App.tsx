@@ -1,20 +1,26 @@
 import { tr } from '../lib/i18n';
-/** App shell: routes, setup takeover, palette, toasts. */
+/** App shell: routes, model help, palette, toasts. */
 import { useNative } from '../lib/native';
-import { Component, Suspense, useDeferredValue, useEffect, useRef, useState, type ReactNode } from 'react';
+import { Component, type ComponentType, useEffect, useRef, useState, type ReactNode } from 'react';
 import { useSurfaceFocus } from '../lib/focus';
 import { closeSettings, useLocation } from '../lib/router';
-import { bootOnce, bootstrap, getState, markAutoUpdateChecked, setNavOpen, setFocus, useStore, } from '../lib/store';
+import { bootOnce, bootstrap, getState, go, openModelHelp, openEngineReview, markAutoUpdateChecked, setNavOpen, setFocus, useStore, } from '../lib/store';
 import { fetchUpdateCheck, publishUpdateCheck, useInstalledVersions } from '../lib/update-check';
 import { failedRetriesAfter, hostSeemsStopped } from '../lib/connection-retry';
+import { AppUpdateReview } from '../components/AppUpdateReview';
+import { DesktopActions } from '../components/DesktopActions';
+import { TitleBarChatSlot, WindowTitleBar } from '../components/WindowTitleBar';
+import { useAppMode } from '../lib/app-mode';
 import { Sidebar } from './Sidebar';
 import { CommandPalette } from './CommandPalette';
 import { ShortcutsDialog } from './Shortcuts';
 import { FolderPathDialog } from '../components/FolderPathDialog';
-import { MOD, handleAppShortcut, runCommand } from '../lib/commands';
+import { MOD, handleAppShortcut } from '../lib/commands';
 import { useMedia } from '../lib/responsive';
 import { Btn, Dialog, IconBtn, Toasts } from '../components/ui';
-import { Brand } from '../components/Brand';
+import { SidebarMode, SidebarOpener } from './ChatNavigation';
+import { getHistoryJump, setHistoryJump } from '../lib/chat-history';
+import '../styles/navigation.css';
 import { ChatScreen } from '../screens/Chat';
 import { SubagentRow } from '../components/SubagentRow';
 import { api } from '../lib/client';
@@ -22,32 +28,26 @@ import { appVersionLabel, formatWindowTitle } from '../lib/app-version';
 import { shownEngineVersion } from '../lib/engine-version';
 import { recordOf, useHelperRecords } from '../lib/helper-records';
 import type { SessionAgent } from '../lib/types';
-import { lazyScreen, useLoadedModule } from '../lib/lazy-screen';
+import { useAsyncScreen } from '../lib/lazy-screen';
 // The start screen is Chat. Every other screen loads the first time it is opened (7.1), so the first start reads and runs less code.
-const loadSetup = () => import('../screens/Setup');
+const loadModelHelp = () => import('../components/ModelHelp');
 const loadSettings = () => import('../screens/Settings');
-const ModelRunScreen = lazyScreen(() => import('../screens/ModelRun'), (m) => m.ModelRunScreen);
-const ServingScreen = lazyScreen(() => import('../screens/Serving'), (m) => m.ServingScreen);
-const MonitorScreen = lazyScreen(() => import('../screens/Monitor'), (m) => m.MonitorScreen);
-const TasksScreen = lazyScreen(() => import('../screens/Tasks'), (m) => m.TasksScreen);
-const SkillsScreen = lazyScreen(() => import('../screens/Skills'), (m) => m.SkillsScreen);
+const screens = {
+    models: () => import('../screens/ModelRun').then(m => m.ModelRunScreen),
+    serving: () => import('../screens/Serving').then(m => m.ServingScreen),
+    monitor: () => import('../screens/Monitor').then(m => m.MonitorScreen),
+    tasks: () => import('../screens/Tasks').then(m => m.TasksScreen),
+    skills: () => import('../screens/Skills').then(m => m.SkillsScreen),
+};
 function AppShell() {
     useStore(s => s.language);
     const location = useLocation();
-    const rail = useStore((s) => s.rail);
+    const sidebarHidden = useStore((s) => s.rail);
     const ready = useStore((s) => s.ready);
     const setup = useStore((s) => s.setup);
-    const nativeVerKey = useNative(n => {
-        const activeVer = shownEngineVersion(n, undefined) ?? '';
-        return `${n?.available ? '1' : '0'}|${n?.version ?? ''}|${activeVer}`;
-    });
-    const [nativeAvail, nativeVer, nativeShownEngineVer] = nativeVerKey.split('|');
-    const engineVersion = shownEngineVersion(
-        nativeAvail === '1' || nativeVer || nativeShownEngineVer
-            ? { available: nativeAvail === '1', installed: { engine: { version: nativeShownEngineVer || null } } }
-            : null,
-        useStore((s) => s.engine?.engine.version),
-    );
+    const nativeVer = useNative(n => n?.version ?? null);
+    const storeVersion = useStore(s => s.engine?.engine.version);
+    const engineVersion = useNative(n => shownEngineVersion(n, storeVersion));
     const appVersion = appVersionLabel(setup?.app.version, nativeVer || null);
     const windowTitle = formatWindowTitle(appVersion, engineVersion);
     useEffect(() => {
@@ -74,8 +74,8 @@ function AppShell() {
     }, [autoUpdateCheck, connection, lastAutoUpdateCheckAt, installedVersions]);
     const paletteOpen = useStore((s) => s.paletteOpen);
     const focus = useStore((s) => s.focus);
-    const firstRunOpen = useStore((s) => s.setupOpen);
-    const setupRef = useRef<HTMLDivElement>(null);
+    const helpOpen = useStore(s => s.modelHelpOpen);
+    const engineOpen = useStore(s => s.engineReviewOpen);
     useEffect(() => {
         bootOnce();
     }, []);
@@ -89,42 +89,52 @@ function AppShell() {
     const navRef = useRef<HTMLElement>(null);
     useSurfaceFocus(navOpen && compact, navRef);
     useEffect(() => { setNavOpen(false); }, [location.route, location.param, compact]);
-    // First run is a modal over the working shell rather than a takeover: the app
-    // is visibly there behind it, which is far less daunting than a blank window
-    // demanding five steps before anything appears.
-    const setupOpen = location.route === 'setup' || (!!setup && !setup.complete && !setup.dismissed) || firstRunOpen;
-    // Hook runs here, after setupOpen exists — see src/lib/focus.ts.
-    // The dialogs open once their code has loaded, so they appear and take focus exactly as before.
-    const setupCode = useLoadedModule(loadSetup, setupOpen);
-    const setupShown = setupOpen && !!setupCode;
-    useSurfaceFocus(setupShown, setupRef);
+    useEffect(() => {
+        const jump = getHistoryJump();
+        if (jump && (location.route !== 'chat' || location.param !== jump.sessionId)) setHistoryJump(null);
+    }, [location.route, location.param]);
+    // A one-shot legacy bookmark must never recreate a setup step or replace the active chat.
+    useEffect(() => {
+        if (!location.query.has('modelHelp')) return;
+        const engineLink = location.query.get('modelHelp') === 'engine';
+        const query = new URLSearchParams(location.query);
+        query.delete('modelHelp');
+        const chat = getState().activeSession;
+        history.replaceState(history.state, '', '#/chat' + (chat ? '/' + encodeURIComponent(chat) : '') + (query.size ? '?' + query : ''));
+        if (engineLink) openEngineReview(true);
+        else openModelHelp(true);
+    }, [location]);
+    const { module: help, ...helpLoad } = useAsyncScreen(loadModelHelp, helpOpen || engineOpen);
     const settingsWanted = location.query.get('settings') === '1';
-    const settingsCode = useLoadedModule(loadSettings, settingsWanted);
-    const routeShown = useDeferredValue(location.route);
-    return (<div className="app" data-rail={compact ? !navOpen : rail} data-layout={mobile ? 'mobile' : compact ? 'compact' : 'desktop'} data-nav-open={navOpen || undefined} data-focus={focus && location.route === 'chat' || undefined}>
+    const { module: settingsCode, ...settingsLoad } = useAsyncScreen(loadSettings, settingsWanted);
+    const appMode = useAppMode();
+    const customChrome = appMode.mode === 'window' && appMode.customChrome === true;
+    const [chatTitleSlot, setChatTitleSlot] = useState<HTMLDivElement | null>(null);
+    const route = location.route === 'tuning' ? 'models' : location.route;
+    const screen = route === 'chat' || route === 'settings' ? null : screens[route];
+    return (<div className="app" data-custom-chrome={customChrome || undefined} data-sidebar-hidden={compact || sidebarHidden || undefined} data-layout={mobile ? 'mobile' : compact ? 'compact' : 'desktop'} data-nav-open={navOpen || undefined} data-focus={focus && location.route === 'chat' || undefined}>
+      {customChrome && <WindowTitleBar title={windowTitle} platform={appMode.platform} sidebarCollapsed={compact ? !navOpen : sidebarHidden} onChatSlot={setChatTitleSlot}/>}
+      {ready && <><DesktopActions/><AppUpdateReview/></>}
       <Sidebar containerRef={navRef}/>
       {tr(navOpen && compact ? <button className="nav-scrim" tabIndex={-1} aria-hidden="true" aria-label={tr("Close navigation")} onClick={() => setNavOpen(false)}/> : null)}
       <main className="main">
-        <div className="mobile-bar">
-          <IconBtn name="panel" title={tr("Open navigation")} onClick={() => setNavOpen(true)}/>
-          <Brand variant="lockup" height={24}/>
-          <span className="spacer"/>
-          <IconBtn name="new-chat" title={tr("New chat")} onClick={() => runCommand('new')}/>
-        </div>
-        <ConnectionBar />
-        {tr(focus && location.route === 'chat' ? <FocusBar /> : null)}
-        {tr(!ready ? <BootSkeleton /> : <Suspense fallback={<BootSkeleton />}><RouteView route={routeShown}/></Suspense>)}
+        <TitleBarChatSlot.Provider value={customChrome ? chatTitleSlot : null}>
+        <SidebarMode.Provider value={compact ? 'overlay' : sidebarHidden ? 'hidden' : 'visible'}>
+          <ConnectionBar />
+          {tr(focus && location.route === 'chat' ? <FocusBar /> : null)}
+          {tr(!ready ? <BootSkeleton /> : screen ? <RouteView key={route} load={screen}/> : <ChatScreen />)}
+        </SidebarMode.Provider>
+        </TitleBarChatSlot.Provider>
       </main>
       <CommandPalette open={paletteOpen}/>
-      <Dialog open={settingsWanted && !!settingsCode} title={tr("Settings")} className="settings-dialog" onClose={closeSettings}>{settingsCode ? <settingsCode.SettingsScreen /> : null}</Dialog>
+      {settingsWanted && settingsCode && <settingsCode.SettingsScreen />}
+      {settingsWanted && !settingsCode && <OpeningDialog {...settingsLoad} title={tr('Settings')} close={closeSettings}/>}
+      {(helpOpen || engineOpen) && !help && <OpeningDialog {...helpLoad} title={tr(engineOpen ? 'Review engine' : 'Model help')}
+          close={() => engineOpen ? openEngineReview(false) : openModelHelp(false)}/>}
+      {helpOpen && help && <help.ModelHelp/>}
+      {engineOpen && help && <help.EngineFirstRun/>}
       <ShortcutsDialog />
       <FolderPathDialog />
-      {tr(setupShown ? (<div className="setupmodal" role="dialog" aria-modal="true" aria-label={tr("Set up Strata")}>
-          <div className="scrim" data-open="true" aria-hidden="true"/>
-          <div className="setupmodal__surface" ref={setupRef}>
-            {setupCode ? <setupCode.SetupScreen /> : null}
-          </div>
-        </div>) : null)}
       <Toasts />
     </div>);
 }
@@ -218,33 +228,38 @@ function FocusBar() {
       <IconBtn name="x" title={tr("Leave focus mode")} onClick={() => setFocus(false)}/>
     </div>);
 }
-function RouteView({ route }: {
-    route: string;
-}) {
-    switch (route) {
-        case 'chat':
-            return <ChatScreen />;
-        case 'models':
-        case 'tuning':
-            return <ModelRunScreen />;
-        case 'serving':
-            return <ServingScreen />;
-        case 'monitor':
-            return <MonitorScreen />;
-        case 'tasks':
-            return <TasksScreen />;
-        case 'skills':
-            return <SkillsScreen />;
-        default:
-            return <ChatScreen />;
-    }
+// A failed local chunk must leave the sidebar, transcript and unsent drafts
+// usable. Never keep the previous route's controls active behind a new URL.
+function RouteView({ load }: { load: () => Promise<ComponentType> }) {
+    const { module: Page, failed, retry } = useAsyncScreen(load);
+    if (Page) return <Page/>;
+    if (!failed) return <BootSkeleton/>;
+    return <div className="app-recovery">
+      <SidebarOpener/>
+      <h1 className="h2" role="alert">{tr('Strata couldn’t show this screen')}</h1>
+      <Btn variant="primary" icon="refresh" onClick={retry}>{tr('Retry')}</Btn>
+      <Btn onClick={() => go('chat', getState().activeSession ?? undefined)}>{tr('Back to chat')}</Btn>
+    </div>;
 }
+
+function OpeningDialog({ failed, retry, title, close }: {
+    failed: boolean; retry: () => void; title: string; close: () => void;
+}) {
+    return <Dialog open compact title={title} onClose={close} className={failed ? undefined : 'dialog-loading'} actions={<>
+      <Btn data-initial-focus onClick={close}>{tr('Cancel')}</Btn>
+      {failed && <Btn variant="primary" icon="refresh" onClick={retry}>{tr('Retry')}</Btn>}
+    </>}>
+        {failed ? <p role="alert">{tr('Strata couldn’t show this screen')}</p> : <p role="status">{tr('Loading…')}</p>}
+    </Dialog>;
+}
+
 function BootSkeleton() {
     return (<>
-      <header className="main__head">
-        <div className="col" style={{ gap: 8 }}>
+      <header className="main__head" role="status">
+        <SidebarOpener/><span className="sr-only">{tr('Loading…')}</span>
+        <div className="col" style={{ gap: 8, minWidth: 0 }}>
           <div className="skel" style={{ width: 180, height: 24 }}/>
-          <div className="skel" style={{ width: 320, height: 14 }}/>
+          <div className="skel" style={{ width: 320, maxWidth: '100%', height: 14 }}/>
         </div>
       </header>
       <div className="main__body">

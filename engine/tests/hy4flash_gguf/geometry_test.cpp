@@ -169,6 +169,64 @@ void check_model_shards(const fs::path& root) {
     if (!missing) throw std::runtime_error("missing shard accepted");
 }
 
+void check_external_engram_and_q1_0(const fs::path& root) {
+    const fs::path sub = root / "gsq-pack";
+    fs::create_directories(sub);
+    const fs::path trunk = sub / "2.25.gguf";
+    const fs::path sibling = sub / "ngram.gguf";
+    const fs::path custom = root / "custom-ngram.gguf";
+    const uint64_t q1_bytes = (1536ull * 16 / 128) * 18;
+    const fixture::Tensor q1_exp{"blk.1.ffn_gate_exps.weight", {1536, 8, 2}, 41, 11, q1_bytes};
+    const fixture::Tensor emb{"token_embd.weight", {32, 2}, 0, 5};
+    const fixture::Tensor engram_sib{"per_layer_token_embd.weight", {96, 16}, 30, 17};
+    const fixture::Tensor engram_cust{"per_layer_token_embd.weight", {96, 16}, 30, 29};
+    fixture::write(trunk, {fixture::str("general.architecture", "hy_v4_flash")}, {emb, q1_exp});
+    fixture::write(sibling, {}, {engram_sib});
+    fixture::write(custom, {}, {engram_cust});
+
+    // 1. Automatic sibling ngram.gguf discovery + Q1_0 payload validation.
+    {
+        strata::hy4_flash::ModelFile model(trunk.string());
+        if (model.engram_path() != sibling.string())
+            throw std::runtime_error("sibling ngram.gguf was not auto-discovered");
+        const auto* tq1 = model.info(q1_exp.name);
+        if (!tq1 || strata::hy4_flash::hy4_tensor_payload_bytes(*tq1) != q1_bytes)
+            throw std::runtime_error("Q1_0 tensor payload size mismatch");
+        const auto* te = model.info(engram_sib.name);
+        if (!te || strata::hy4_flash::hy4_tensor_payload_bytes(*te) != 16 * 192)
+            throw std::runtime_error("sibling BF16 engram tensor payload size mismatch");
+        const auto* ptr = static_cast<const uint8_t*>(model.at(model.data_start() + te->offset, 16 * 192));
+        if (!ptr) throw std::runtime_error("sibling engram mapping unavailable");
+        for (std::size_t i = 0; i < 16 * 192; ++i)
+            if (ptr[i] != fixture::pattern(engram_sib.seed, i))
+                throw std::runtime_error("sibling engram payload mismatch");
+    }
+    // 2. Explicit --engram override takes precedence over sibling ngram.gguf.
+    {
+        strata::hy4_flash::ModelFile model(trunk.string(), custom.string());
+        if (model.engram_path() != custom.string())
+            throw std::runtime_error("explicit --engram path did not override sibling");
+        const auto* te = model.info(engram_cust.name);
+        if (!te) throw std::runtime_error("explicit engram tensor missing");
+        const auto* ptr = static_cast<const uint8_t*>(model.at(model.data_start() + te->offset, 16 * 192));
+        if (!ptr) throw std::runtime_error("explicit engram mapping unavailable");
+        for (std::size_t i = 0; i < 16 * 192; ++i)
+            if (ptr[i] != fixture::pattern(engram_cust.seed, i))
+                throw std::runtime_error("explicit engram payload mismatch");
+    }
+    // 3. --no-engram suppresses both auto-discovered sibling ngram.gguf and explicit path.
+    {
+        strata::hy4_flash::ModelFile model(trunk.string(), "", /*no_engram=*/true);
+        if (!model.engram_path().empty() || model.info(engram_sib.name) != nullptr)
+            throw std::runtime_error("no_engram=true failed to suppress sibling ngram.gguf");
+    }
+    {
+        strata::hy4_flash::ModelFile model(trunk.string(), custom.string(), /*no_engram=*/true);
+        if (!model.engram_path().empty() || model.info(engram_cust.name) != nullptr)
+            throw std::runtime_error("no_engram=true failed to suppress explicit engram");
+    }
+}
+
 void check_fp8() {
     std::array<uint8_t, 256> bytes{};
     std::array<float, 256> values{};
@@ -217,6 +275,7 @@ int main(int argc, char** argv) {
     fs::create_directories(dir);
     try {
         check_model_shards(dir);
+        check_external_engram_and_q1_0(dir);
         check_fp8();
     } catch (const std::exception& err) {
         check(false, err.what());
@@ -393,6 +452,9 @@ int main(int argc, char** argv) {
         // 30 = BF16 (block 1): 192 B, the quality baseline.
         check(read(dir, "t-bf16", kv, 0, {table(30, rows)}).empty() && parsed.engram_row_bytes == 192,
               "BF16 (block 1) gives 192 B rows");
+        // 1 = F16 (block 1): 192 B.
+        check(read(dir, "t-f16", kv, 0, {table(1, rows)}).empty() && parsed.engram_row_bytes == 192,
+              "F16 (block 1) gives 192 B rows");
         // 20 = IQ4_NL (block 32): 54 B, the capacity candidate. The type is read, not pinned, so a deliberate
         // change of the table's quantisation is not blocked by this check.
         check(read(dir, "t-iq4nl", kv, 0, {table(20, rows)}).empty() && parsed.engram_row_bytes == 54,
