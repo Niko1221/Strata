@@ -826,9 +826,11 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
         // Equal layer counts keep the pipeline balanced; the tail also holds the head and the drafter, so it takes fewer when short.
         const uint64_t tail_overhead = req.head_and_norms_bytes + (plan.draft_enabled ? req.draft_bytes : 0) + 1ull * kGiB;
         double share[kGlimmerMaxGpus] = {}, total = 0.0;
+        uint64_t room[kGlimmerMaxGpus] = {};   // memory each card has for its layers
         for (int d = 0; d < n_gpus; ++d) {
             uint64_t u = plan.usable_vram_bytes[d];
             if (d == n_gpus - 1) u = (u > tail_overhead) ? (u - tail_overhead) : 0ull;
+            room[d] = u;
             share[d] = static_cast<double>(u);
             total += share[d];
         }
@@ -846,6 +848,33 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
             end = std::clamp(end, start + 1, kGlimmerLayers - (n_gpus - 1 - d));
             for (int l = start; l < end; ++l) plan.layer_dev[static_cast<size_t>(l)] = d;
             start = end;
+        }
+        // The even split above can give a small card next to big ones more layers than it holds: when the layers fit in
+        // all the cards together, move the boundaries so no card is over its room (forward, then backward for the tail).
+        uint64_t layer_b[kGlimmerLayers] = {}, need = 0, have = 0;
+        for (int l = 0; l < kGlimmerLayers; ++l) {
+            const uint64_t cpu_b = (ffn_b[l] * static_cast<uint64_t>(plan.cpu_ffn_groups[l])) / static_cast<uint64_t>(kGlimmerFfnGroups);
+            layer_b[l] = non_ffn_b[l] + (ffn_b[l] - cpu_b);
+            need += layer_b[l];
+        }
+        for (int d = 0; d < n_gpus; ++d) have += room[d];
+        if (need <= have) {
+            auto load = [&](int d) {
+                uint64_t b = 0;
+                for (int l = 0; l < kGlimmerLayers; ++l) if (plan.layer_dev[static_cast<size_t>(l)] == d) b += layer_b[l];
+                return b;
+            };
+            auto last_of = [&](int d) { int r = -1; for (int l = 0; l < kGlimmerLayers; ++l) if (plan.layer_dev[static_cast<size_t>(l)] == d) r = l; return r; };
+            auto first_of = [&](int d) { for (int l = 0; l < kGlimmerLayers; ++l) if (plan.layer_dev[static_cast<size_t>(l)] == d) return l; return -1; };
+            // forward: a card over its room hands its last layers to the next card (which may pass them on);
+            // backward: the same towards the previous cards, so layers pushed onto the tail can travel back to free room.
+            for (int d = 0; d + 1 < n_gpus; ++d)
+                while (load(d) > room[d] && first_of(d) != last_of(d)) plan.layer_dev[static_cast<size_t>(last_of(d))] = d + 1;
+            for (int d = n_gpus - 1; d > 0; --d)
+                while (load(d) > room[d] && first_of(d) != last_of(d)) plan.layer_dev[static_cast<size_t>(first_of(d))] = d - 1;
+            for (int d = 0; d + 1 < n_gpus; ++d)   // a last forward pass, only into cards with room left
+                while (load(d) > room[d] && first_of(d) != last_of(d) && load(d + 1) + layer_b[last_of(d)] <= room[d + 1])
+                    plan.layer_dev[static_cast<size_t>(last_of(d))] = d + 1;
         }
     }
 
