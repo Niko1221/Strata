@@ -4558,6 +4558,33 @@ kernel void nc_mtp_expert_gemm_mpp_32(device const ExpertEntry* dir [[buffer(1)]
                                 smem, y, rows, 0u, tid, sg, lane);
 }
 
+// Metal 3.2 fallback twin for MTP batched tail prefill (arbitrary K_exp; simdgroup_half8x8)
+kernel void nc_mtp_expert_gemm_32(device const ExpertEntry* dir [[buffer(1)]],
+                                  device const MoeTile* tiles [[buffer(2)]], device const uint* meta [[buffer(3)]],
+                                  device const uint* order [[buffer(4)]], device const float* x_raw [[buffer(5)]],
+                                  device const float* x_rot [[buffer(6)]], device float* y [[buffer(7)]],
+                                  constant ExpertP& p [[buffer(8)]], device const uchar* e8p [[buffer(9)]],
+                                  uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                                  uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    if (tg.y >= meta[0]) return;
+    constexpr int BM = 32, BK = 128, AST = BK + 8;
+    threadgroup half As[BM * AST], Bs[64 * AST];
+    threadgroup uint ql[BM];
+    const MoeTile t = tiles[tg.y];
+    for (uint i = tid; i < uint(BM); i += 128u) ql[i] = (i < t.count) ? order[t.start + i] : 0u;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const ExpertEntry e = dir[t.expert];
+    const bool s1 = (p.stage == 1u);
+    const bool rot = s1 ? ((e.flags & 1u) != 0u) : ((e.flags & 2u) != 0u);
+    const uint code = s1 ? e.w1_code : e.w2_code;
+    device const uchar* W = s1 ? e.w1_ptr : e.w2_ptr;
+    const uint rows = s1 ? 4096u : 768u;
+    const uint K = s1 ? 768u : 4096u;
+    const uint a_div = s1 ? p.pad : 1u;
+    nc_gemm_core<32>(code, W, rows, K, tg.x * 64u, e8p, rot ? x_rot : x_raw, K, ql, t.count, a_div,
+                     As, Bs, y, rows, 0u, tid, sg, lane);
+}
+
 // ---- Cleanroom 2-Bit Unshrunk Least-Squares Proxy Draft Head (16,384 Base + 512 Ctx = 16,896 rows) ----
 struct MtpProxyPackP {
     uint lm_rows;

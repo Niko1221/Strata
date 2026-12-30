@@ -4251,7 +4251,8 @@ struct Engine {
             [E dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             const uint32_t maxtiles = std::min<uint32_t>(512u, n) + (n + ts - 1u) / ts;
             {
-                PSO_SET("nc_mtp_expert_gemm_mpp_32");
+                const uint32_t rbm = use_mpp ? rb_mpp : 64u;
+                PSO_SET(use_mpp ? "nc_mtp_expert_gemm_mpp_32" : "nc_mtp_expert_gemm_32");
                 [E setBuffer:sec3 offset:0 atIndex:1];
                 [E setBuffer:MTILES offset:0 atIndex:2];
                 [E setBuffer:MMETA offset:0 atIndex:3];
@@ -4262,7 +4263,7 @@ struct Engine {
                 ExpertP p1{1u, 0u, n, mtp_topk};
                 [E setBytes:&p1 length:sizeof(p1) atIndex:8];
                 [E setBuffer:E8F offset:0 atIndex:9];
-                [E dispatchThreadgroups:MTLSizeMake((4096u + rb_mpp - 1u) / rb_mpp, maxtiles, 1) threadsPerThreadgroup:MTLSizeMake(rb_mpp * 2u, 1, 1)];
+                [E dispatchThreadgroups:MTLSizeMake((4096u + rbm - 1u) / rbm, maxtiles, 1) threadsPerThreadgroup:MTLSizeMake(rbm * 2u, 1, 1)];
             }
             PSO_SET("nc_expert_act");
             [E setBuffer:HQ offset:0 atIndex:0];
@@ -4270,7 +4271,8 @@ struct Engine {
             [E setBuffer:AHQ offset:0 atIndex:2];
             [E dispatchThreads:MTLSizeMake(size_t(n) * 32u * 32u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             {
-                PSO_SET("nc_mtp_expert_gemm_mpp_32");
+                const uint32_t rbm = use_mpp ? rb_mpp : 64u;
+                PSO_SET(use_mpp ? "nc_mtp_expert_gemm_mpp_32" : "nc_mtp_expert_gemm_32");
                 [E setBuffer:sec3 offset:0 atIndex:1];
                 [E setBuffer:MTILES offset:0 atIndex:2];
                 [E setBuffer:MMETA offset:0 atIndex:3];
@@ -4281,7 +4283,7 @@ struct Engine {
                 ExpertP p2{2u, 0u, n, 1u};
                 [E setBytes:&p2 length:sizeof(p2) atIndex:8];
                 [E setBuffer:E8F offset:0 atIndex:9];
-                [E dispatchThreadgroups:MTLSizeMake((768u + rb_mpp - 1u) / rb_mpp, maxtiles, 1) threadsPerThreadgroup:MTLSizeMake(rb_mpp * 2u, 1, 1)];
+                [E dispatchThreadgroups:MTLSizeMake((768u + rbm - 1u) / rbm, maxtiles, 1) threadsPerThreadgroup:MTLSizeMake(rbm * 2u, 1, 1)];
             }
             PSO_SET("nc_mtp_combine");
             [E setBuffer:YQ offset:0 atIndex:0];
@@ -6379,7 +6381,9 @@ int main(int argc, char** argv) {
     fprintf(stderr, "loaded in %.2fs (device %s)\n", now_s() - t0, [[eng.dev name] UTF8String]);
     if (const char* e = getenv("NC_TS")) eng.force_ts = uint32_t(atoi(e));
     if (getenv("NC_CONC")) eng.conc = true;
-    eng.max_blocks = max_blocks; eng.gemm_min_m = gemm_min; eng.fuse_max_t = fuse_max; eng.use_mps = !no_mps; eng.use_mpp = !no_mpp;
+    bool gpu_has_metal4 = false;
+    if (@available(macOS 26.0, *)) { gpu_has_metal4 = [eng.dev supportsFamily:MTLGPUFamilyMetal4]; }
+    eng.max_blocks = max_blocks; eng.gemm_min_m = gemm_min; eng.fuse_max_t = fuse_max; eng.use_mps = !no_mps; eng.use_mpp = !no_mpp && gpu_has_metal4;
     if (getenv("NC_PROF")) eng.prof_init();
     if (const char* sk = getenv("NC_SKIP")) { eng.skip_e = strchr(sk, 'e'); eng.skip_g = strchr(sk, 'g'); eng.skip_a = strchr(sk, 'a'); eng.skip_m = strchr(sk, 'm'); eng.skip_h = strchr(sk, 'h'); }
     if (const char* sm = getenv("NC_SKIPM")) { /* fast_moe parts: g gate+down, 1 stage 1, 2 stage 2, u up_combine, w shared w1, v shared w2 */
