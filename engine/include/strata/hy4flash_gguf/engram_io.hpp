@@ -12,6 +12,8 @@ struct ReaderStats;
 
 namespace strata::hy4_flash {
 
+class DirectIoQueue;
+
 /// Published SHA-256 digests for the 63,360,616,128-byte Engram Shard 2.
 /// Hy4.0 and Hy4.1 Shard-2 files have the EXACT same byte length but different payloads;
 /// the verifier explicitly rejects Hy4.0 mixups.
@@ -66,8 +68,21 @@ public:
     /// Cancel any in-flight prefetch tickets cleanly (e.g. on speculative draft rewind).
     void cancel_all();
 
+    /// Plan 3 S7: share SsdExpertStore's DirectIoQueue when SSD store is active so Engram
+    /// reads and expert misses share one NVMe queue instead of fighting on two readers.
+    void attach_shared_queue(DirectIoQueue* q);
+
     /// The underlying PleReader stats when using Direct mode, or nullptr in AsyncSsd mode.
     const ngram::ReaderStats* stats() const;
+
+    /// ARCH-2 telemetry snapshot of the RAM-aware sharded RowClockCacheV2.
+    struct CacheV2Stats {
+        std::size_t capacity_rows = 0;
+        uint64_t hits = 0;
+        uint64_t misses = 0;
+        uint64_t evictions = 0;
+    };
+    static CacheV2Stats global_cache_v2_stats() noexcept;
 
 private:
     struct Impl;

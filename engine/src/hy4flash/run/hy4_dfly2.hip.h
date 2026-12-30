@@ -20,6 +20,9 @@
 #include <vector>
 #include "hy4_graph.hip.h"
 #include "hy4_mtp.hip.h"
+#if !HY4_CUDA
+#include "hy4_suffix_sam.hip.h"
+#endif
 
 namespace hy4 {
 
@@ -184,6 +187,77 @@ inline double dist_prob_of(const SparseDist& dist, int32_t tok) {
     return 0.0;
 }
 
+// A8: Exact penalty-table builder for GPU top-K & GPU DFly2.1 prob dev_chain.
+// Returns count of unique penalized token IDs in [0..max_n], or -1 if unique count exceeds max_n.
+inline int build_penalty_table(const SampleOpts& s, const std::vector<int32_t>& hist, int max_n, int32_t* out_ids, int32_t* out_cnt) {
+    if (!s.penalties() || s.last_n <= 0 || hist.empty()) return 0;
+    const size_t from = hist.size() > (size_t)s.last_n ? hist.size() - (size_t)s.last_n : 0;
+    int n = 0;
+    for (size_t i = from; i < hist.size(); ++i) {
+        const int32_t id = hist[i];
+        int found = -1;
+        for (int j = 0; j < n; ++j) {
+            if (out_ids[j] == id) { found = j; break; }
+        }
+        if (found >= 0) {
+            out_cnt[found] += 1;
+        } else {
+            if (n >= max_n) return -1;
+            out_ids[n] = id;
+            out_cnt[n] = 1;
+            ++n;
+        }
+    }
+    return n;
+}
+
+// A8: Exact normalized distribution from GPU-extracted sorted Top-K (ids[0..K-1], vals[0..K-1]).
+// Bit-identical to compute_dist_full (penalties were already applied on GPU in k_sample_topk_rows).
+inline void compute_dist_from_topk(const int32_t* ids, const float* vals, int K, const SampleOpts& s, SparseDist& out) {
+    out.clear();
+    const int ntop = std::min(std::max(1, K), 64);
+    if (ntop <= 0) return;
+    if (s.greedy()) {
+        out.push_back({ids[0], 1.0});
+        return;
+    }
+    double p[64];
+    const double mx = (double)vals[0];
+    double sum = 0.0;
+    for (int i = 0; i < ntop; ++i) {
+        p[i] = std::exp(((double)vals[i] - mx) / (double)s.temperature);
+        sum += p[i];
+    }
+    if (!(sum > 0.0)) {
+        out.push_back({ids[0], 1.0});
+        return;
+    }
+    for (int i = 0; i < ntop; ++i) p[i] /= sum;
+    int keep = ntop;
+    if (s.min_p > 0.f) {
+        const double thr = (double)s.min_p * p[0];
+        keep = 1;
+        while (keep < ntop && p[keep] >= thr) ++keep;
+    }
+    if (s.top_p < 1.f) {
+        double c = 0.0;
+        int k2 = 0;
+        while (k2 < keep) {
+            c += p[k2++];
+            if (c >= (double)s.top_p) break;
+        }
+        keep = std::max(1, k2);
+    }
+    double z = 0.0;
+    for (int i = 0; i < keep; ++i) z += p[i];
+    out.reserve((size_t)keep);
+    if (z > 0.0) {
+        for (int i = 0; i < keep; ++i) out.push_back({ids[i], p[i] / z});
+    } else {
+        out.push_back({ids[0], 1.0});
+    }
+}
+
 constexpr int DFLY_MASK_ID = 120009;
 constexpr int DFLY_KMAX = 7;
 constexpr int DFLY_BMAX = DFLY_KMAX + 1;
@@ -228,14 +302,14 @@ __global__ void k_dfly_fuse012(float* __restrict__ H, const float* __restrict__ 
 //   conf = sigmoid(dot(Hf_j[0..3071], cw[0..3071]) + dot(v[0..127], cw[3072..3199]) + cb[0])  (uses UNCORRECTED Hf_j)
 __global__ void k_dfly21_conf_lc(const float* __restrict__ Hf_j, const float* __restrict__ lc,
                                  const float* __restrict__ cw, const float* __restrict__ cb,
-                                 __half* __restrict__ lc_h, float* __restrict__ conf, int lc_rank, float slot_scale) {
+                                 __half* __restrict__ lc_h, float* __restrict__ conf, int lc_rank, float slot_scale, bool conf_with_lc) {
     __shared__ float sh[32];
     float dot = 0.f;
     for (int i = threadIdx.x; i < HID; i += blockDim.x) dot += Hf_j[i] * cw[i];
     for (int i = threadIdx.x; i < lc_rank; i += blockDim.x) {
         const float v = lc[i] * slot_scale;
         lc_h[i] = __float2half(v);
-        dot += v * cw[HID + i];
+        if (conf_with_lc) dot += v * cw[HID + i];
     }
     dot = block_sum(dot, sh);
     if (threadIdx.x == 0) *conf = 1.0f / (1.0f + expf(-(dot + cb[0])));
@@ -248,6 +322,67 @@ __global__ void k_dfly21_gather_base(const float* __restrict__ base_logits_j, co
         score[i] = base_logits_j[cand[i]];
     }
 }
+
+#if !HY4_CUDA
+// Zero-sync device-slot variants for Hy4DflyDevChain (read j = *d_slot_j and skip when *d_done != 0!)
+__global__ void k_dfly_cat2_dev(const float* __restrict__ Hf_base, const int32_t* __restrict__ d_slot_j,
+                                int sample_from_anchor, const int32_t* __restrict__ d_done,
+                                const float* __restrict__ wa, const float* __restrict__ b, const float* __restrict__ wb,
+                                __half* __restrict__ out, float eps) {
+    if (d_done && *d_done != 0) return;
+    const int j = *d_slot_j;
+    const int h_idx = sample_from_anchor ? (j - 1) : j;
+    const float* a = Hf_base + (size_t)h_idx * HID;
+    __shared__ float sh[32];
+    float sa = 0.f, sb = 0.f;
+    for (int i = threadIdx.x; i < HID; i += blockDim.x) {
+        sa += a[i] * a[i];
+        sb += b[i] * b[i];
+    }
+    sa = block_sum(sa, sh);
+    sb = block_sum(sb, sh);
+    const float ia = rsqrtf(sa / HID + eps), ib = rsqrtf(sb / HID + eps);
+    for (int i = threadIdx.x; i < HID; i += blockDim.x) {
+        out[i] = __float2half(a[i] * ia * wa[i]);
+        out[HID + i] = __float2half(b[i] * ib * wb[i]);
+    }
+}
+
+__global__ void k_dfly21_conf_lc_dev(const float* __restrict__ Hf_base, const int32_t* __restrict__ d_slot_j,
+                                     int sample_from_anchor, const int32_t* __restrict__ d_done,
+                                     const float* __restrict__ lc, const float* __restrict__ cw, const float* __restrict__ cb,
+                                     __half* __restrict__ lc_h, float* __restrict__ conf, int lc_rank,
+                                     const float* __restrict__ d_slot_scale, bool conf_with_lc) {
+    if (d_done && *d_done != 0) return;
+    const int j = *d_slot_j;
+    const int h_idx = sample_from_anchor ? (j - 1) : j;
+    const float* Hf_j = Hf_base + (size_t)h_idx * HID;
+    const float slot_scale = d_slot_scale[min(max(0, j - 1), DFLY_KMAX - 1)];
+    __shared__ float sh[32];
+    float dot = 0.f;
+    for (int i = threadIdx.x; i < HID; i += blockDim.x) dot += Hf_j[i] * cw[i];
+    for (int i = threadIdx.x; i < lc_rank; i += blockDim.x) {
+        const float v = lc[i] * slot_scale;
+        lc_h[i] = __float2half(v);
+        if (conf_with_lc) dot += v * cw[HID + i];
+    }
+    dot = block_sum(dot, sh);
+    if (threadIdx.x == 0) *conf = 1.0f / (1.0f + expf(-(dot + cb[0])));
+}
+
+__global__ void k_dfly21_gather_base_dev(const float* __restrict__ base_logits_all, int V,
+                                         const int32_t* __restrict__ d_cand_all, int N,
+                                         const int32_t* __restrict__ d_slot_j, const int32_t* __restrict__ d_done,
+                                         float* __restrict__ score) {
+    if (d_done && *d_done != 0) return;
+    const int j = *d_slot_j;
+    const int32_t* cand = d_cand_all + (size_t)(j - 1) * N;
+    const float* base_logits_j = base_logits_all + (size_t)(j - 1) * V;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < N; i += gridDim.x * blockDim.x) {
+        score[i] = base_logits_j[cand[i]];
+    }
+}
+#endif
 
 // DFly2.1 full-vocab combine: dst[v] = base[v] + scale * delta[v]
 __global__ void k_dfly21_add_scaled(float* __restrict__ dst, const float* __restrict__ base,
@@ -461,9 +596,11 @@ struct DFly2 {
     bool is_v21 = false;
     bool is_mtp = false;
     bool sample_from_anchor = false;
+    bool conf_with_lc = true;
     std::unique_ptr<MtpDraft> mtp;
     int mask_id = DFLY_MASK_ID;
     int lc_rank = 128;
+    int n_corr = HID;
     int target_kv_layers[5] = {25, 29, 33, 37, 41};
     float slot_scale_h[DFLY_KMAX] = {1.f, 1.f, 1.f, 1.f, 1.f, 1.f, 1.f};
     uint8_t* d_dfly_buf = nullptr;
@@ -487,6 +624,11 @@ struct DFly2 {
     float* h_cscore = nullptr;    // pinned [1024]
     int32_t* d_prev_one = nullptr;
     int lstride = 0;
+#if !HY4_CUDA
+    float* d_slot_scale = nullptr;
+    hipv2::sam::Hy4GpuSuffixSam sam;
+    hipv2::sam::Hy4DflyDevChain dev_chain;
+#endif
     LinMulti lm_attn[5], lm_mlp[5], lm_hc;
     int attn_fuse[5] = {}, mlp_fuse[5] = {};
     // stats
@@ -510,17 +652,35 @@ struct DFly2 {
     hipGraphExec_t dg_eval[DFLY_KMAX + 1] = {};
     int dg_eval_rv = -1;
     uint64_t dg_eval_kv_gen = ~0ull;
+#if !HY4_CUDA
+    hipGraphExec_t dg_dev_chain = nullptr;
+    int dg_dc_K = -1, dg_dc_N = -1, dg_dc_sam = -1;
+    uint64_t dg_dc_kv_gen = ~0ull;
+    hipGraphExec_t dg_dev_chain_prob = nullptr;
+    int dg_dcp_K = -1, dg_dcp_N = -1;
+    uint64_t dg_dcp_kv_gen = ~0ull;
+#endif
     void dg_clear() {
         for (auto& e : dg_cache) if (e.exec) (void)hipGraphExecDestroy(e.exec);
         dg_cache.clear();
         for (int j = 0; j <= DFLY_KMAX; ++j)
             if (dg_eval[j]) { (void)hipGraphExecDestroy(dg_eval[j]); dg_eval[j] = nullptr; }
         dg_eval_rv = -1;
+#if !HY4_CUDA
+        if (dg_dev_chain) { (void)hipGraphExecDestroy(dg_dev_chain); dg_dev_chain = nullptr; }
+        dg_dc_K = dg_dc_N = dg_dc_sam = -1;
+        if (dg_dev_chain_prob) { (void)hipGraphExecDestroy(dg_dev_chain_prob); dg_dev_chain_prob = nullptr; }
+        dg_dcp_K = dg_dcp_N = -1;
+#endif
     }
 #endif
     ~DFly2() {
 #if HY4_HAS_GRAPHS
         dg_clear();
+#endif
+#if !HY4_CUDA
+        sam.destroy();
+        dev_chain.destroy();
 #endif
         if (d_dfly_buf) { (void)hipFree(d_dfly_buf); d_dfly_buf = nullptr; }
     }
@@ -545,6 +705,22 @@ struct DFly2 {
     }
     void dfly_lin(const std::string& n, const __half* X, float* Y, int M) const {
         const TInfo& t = dfly_ti(n);
+#if !HY4_CUDA
+        if (M >= 1 && M <= 8) {
+            const int N = (int)t.rows(), K = (int)t.cols();
+            if (N <= 128 && K >= 2048 && (K & 255) == 0 && Runner::ksplit_gemv_on()) {
+                if (t.fmt == FMT_G_BF16 || t.fmt == FMT_G_F16) {
+                    if (hipv2::sdot4::linear_ksplit_gguf(st, t.fmt, d_dfly_buf + t.off, N, K, nullptr, X, Y, M)) return;
+                } else if (r.d_xq_tmp && Runner::is_sdot4_quant_fmt(t.fmt)) {
+                    hipv2::sdot4::quantize_q8_1(st, X, r.d_xq_tmp, K, M);
+                    if (hipv2::sdot4::linear_ksplit_gguf(st, t.fmt, d_dfly_buf + t.off, N, K, r.d_xq_tmp, X, Y, M)) return;
+                }
+            }
+            if ((t.fmt == FMT_G_BF16 || t.fmt == FMT_G_F16) && Runner::bf16_lds_gemv_on()) {
+                if (hipv2::sdot4::linear_sdot4_gguf(st, t.fmt, d_dfly_buf + t.off, N, K, nullptr, X, Y, M)) return;
+            }
+        }
+#endif
         linear_h(st, t.fmt, d_dfly_buf + t.off, (int)t.rows(), (int)t.cols(), X, Y, M);
     }
 
@@ -559,8 +735,9 @@ struct DFly2 {
         F4 = al<float>(B * 16384);
         Ec = al<float>(HID);
         Dn = al<float>(HID);
-        G = al<float>(HID);
-        U = al<float>(HID);
+        const size_t n_corr_sz = (size_t)std::max(HID, n_corr);
+        G = al<float>(n_corr_sz);
+        U = al<float>(n_corr_sz);
         d_conf = al<float>(16);
         hprev_f = al<float>(HID);
         d_lc = al<float>(256);
@@ -573,7 +750,7 @@ struct DFly2 {
         o_h = al<__half>(B * 8192);
         mlp_h = al<__half>(B * 9216);
         hcin = al<__half>(2 * HID);
-        act = al<__half>(HID);
+        act = al<__half>(n_corr_sz);
         hc_h = al<__half>(HID);
         hprev_h = al<__half>(HID);
         d_lc_h = al<__half>(256);
@@ -585,6 +762,11 @@ struct DFly2 {
         d_cand = al<int32_t>((size_t)B * 1024);
         d_cscore = al<float>(1024);
         d_prev_one = al<int32_t>(4);
+#if !HY4_CUDA
+        d_slot_scale = al<float>(DFLY_KMAX);
+        (void)sam.init(r.max_ctx, st);
+        (void)dev_chain.init();
+#endif
         HCK(hipHostMalloc((void**)&h_bids, 64, hipHostMallocDefault));
         HCK(hipHostMalloc((void**)&h_chain, 64, hipHostMallocDefault));
         HCK(hipHostMalloc((void**)&h_conf, 64, hipHostMallocDefault));
@@ -596,33 +778,20 @@ struct DFly2 {
 #endif
     }
 
-    // Load external Hy4.1 DFly2.1 GGUF (Hy4.1-flash-DFly2.1-Q8_0.gguf / BF16, schema_version=2, 96 tensors).
+    // Load external Hy4.1 DFly2.1 GGUF (AngelSlim v2 OR compact GSQ-RCO dfly-Q8_0.gguf / dfly-BF16.gguf, schema_version=2, 96 tensors).
     bool init_gguf(const std::string& dfly_gguf_path, std::string& err) {
         GgufDoc doc;
         if (!parse_gguf_file(dfly_gguf_path, doc, err, false)) return false;
-        const std::string arch = doc.str_or("general.architecture", "");
-        const int64_t schema_ver = doc.i64_or("hy_v4_next_dfly.schema_version", 0);
-        if (arch != "hy_v4_next_dfly" || schema_ver != 2) {
-            err = "expected DFly2.1 GGUF (arch=hy_v4_next_dfly, schema_version=2), got arch=" + arch + " schema=" + std::to_string(schema_ver);
-            return false;
-        }
-        if (doc.i64_or("hy_v4_next_dfly.block_count", 5) != 5) {
-            err = "DFly2.1 block_count must be 5";
-            return false;
-        }
-        mask_id = (int)doc.i64_or("tokenizer.ggml.mask_token_id", DFLY_MASK_ID);
-        lc_rank = (int)doc.i64_or("hy_v4_next_dfly.logit_correction_rank", 128);
-        sample_from_anchor = doc.i64_or("hy_v4_next_dfly.sample_from_anchor", 1) != 0;
-        if (lc_rank <= 0 || lc_rank > 256) {
-            err = "unsupported DFly2.1 logit_correction_rank " + std::to_string(lc_rank);
-            return false;
-        }
-        if (const GgufKV* tkv = doc.get_kv("hy_v4_next_dfly.target_kv_layers")) {
-            if (tkv->arr_i64.size() == 5) {
-                for (int d = 0; d < 5; ++d) target_kv_layers[d] = (int)tkv->arr_i64[d];
-            }
-        }
-        // Compute total device buffer size (upcasting any 1D F16/BF16 norm/gate/scale/conf to F32).
+        Dfly21HeaderInfo hi;
+        if (!parse_dfly21_gguf_meta(doc, hi, err)) return false;
+        mask_id = hi.mask_id;
+        lc_rank = hi.lc_rank;
+        n_corr = hi.n_corr;
+        sample_from_anchor = hi.sample_from_anchor;
+        conf_with_lc = hi.conf_with_lc;
+        for (int d = 0; d < 5; ++d) target_kv_layers[d] = hi.target_kv_layers[d];
+
+        // Compute total device buffer size (upcasting any 1D or [N,1] F16/BF16 norm/gate/scale/conf to F32).
         uint64_t total_dev = 0;
         dfly_T.clear();
         for (const auto& t : doc.tensors) {
@@ -631,14 +800,15 @@ struct DFly2 {
                 err = "unsupported DFly2.1 tensor type " + std::to_string(t.gtype) + " for " + t.name;
                 return false;
             }
-            const bool upcast_1d = (t.ndim == 1) && (t.gtype == 1 || t.gtype == 30);
+            const bool is_vec = (t.ndim == 1) || (t.ndim == 2 && t.dims[1] == 1);
+            const bool upcast_1d = is_vec && (t.gtype == 1 || t.gtype == 30);
             const uint64_t nbytes = upcast_1d ? (t.dims[0] * 4ull) : t.nbytes;
             total_dev = (total_dev + 255ull) & ~255ull;
             TInfo ti;
             ti.fmt = upcast_1d ? FMT_F32 : fmt;
             ti.off = total_dev;
             ti.bytes = nbytes;
-            if (t.ndim == 1) {
+            if (is_vec) {
                 ti.shape = {(int64_t)t.dims[0]};
             } else if (t.ndim == 2) {
                 ti.shape = {(int64_t)t.dims[1], (int64_t)t.dims[0]};
@@ -647,28 +817,12 @@ struct DFly2 {
             } else {
                 ti.shape = {(int64_t)t.dims[3], (int64_t)t.dims[2], (int64_t)t.dims[1], (int64_t)t.dims[0]};
             }
-            dfly_T[t.name] = ti;
+            dfly_T[canonical_dfly21_name(t.name)] = ti;
             total_dev += nbytes;
         }
-        // Verify required DFly2.1 tensors exist.
-        const char* req[] = {
-            "blk.0.attn_q_a.weight", "blk.0.attn_k_b.weight", "blk.0.attn_v_b.weight",
-            "blk.4.ffn_down.weight", "output_norm.weight",
-            "dfly_fusion_enorm.weight", "dfly_fusion_hnorm.weight", "dfly_fusion_eh.weight", "dfly_fusion_gate.weight",
-            "dfly_logit_correction_hnorm.weight", "dfly_logit_correction_enorm.weight",
-            "dfly_logit_correction_gate.weight", "dfly_logit_correction_up.weight",
-            "dfly_logit_correction_down.weight", "dfly_logit_correction_out.weight",
-            "dfly_logit_correction_slot_scale.weight",
-            "dfly_confidence.weight", "dfly_confidence.bias",
-        };
-        for (const char* rn : req) {
-            if (!dfly_T.count(rn)) {
-                err = std::string("DFly2.1 GGUF missing required tensor ") + rn;
-                return false;
-            }
-        }
         size_t fr = 0, tot = 0;
-        if (hipMemGetInfo(&fr, &tot) == hipSuccess) {
+        gpu_mem_avail(fr, tot);
+        {
             const size_t min_need = (size_t)total_dev + ((size_t)192 << 20);
             if (fr < min_need) {
                 err = "insufficient free VRAM for DFly2.1 (" + std::to_string(fr / 1048576) + " MiB free, need " + std::to_string(min_need / 1048576) + " MiB)";
@@ -691,7 +845,8 @@ struct DFly2 {
         }
         std::vector<uint8_t> hbuf;
         for (const auto& t : doc.tensors) {
-            const TInfo& ti = dfly_T.at(t.name);
+            const std::string cname = canonical_dfly21_name(t.name);
+            const TInfo& ti = dfly_T.at(cname);
             hbuf.resize((size_t)t.nbytes);
 #ifdef _WIN32
             _fseeki64(f, (__int64)t.abs_off, SEEK_SET);
@@ -705,19 +860,20 @@ struct DFly2 {
                 err = "truncated read of DFly2.1 tensor " + t.name;
                 return false;
             }
-            const bool upcast_1d = (t.ndim == 1) && (t.gtype == 1 || t.gtype == 30);
+            const bool is_vec = (t.ndim == 1) || (t.ndim == 2 && t.dims[1] == 1);
+            const bool upcast_1d = is_vec && (t.gtype == 1 || t.gtype == 30);
             if (upcast_1d) {
                 std::vector<float> f32((size_t)t.dims[0]);
                 const uint16_t* src16 = reinterpret_cast<const uint16_t*>(hbuf.data());
                 for (size_t k = 0; k < f32.size(); ++k) {
                     f32[k] = (t.gtype == 30) ? gcpu::bf16_to_f32(src16[k]) : gcpu::fp16_to_f32(src16[k]);
                 }
-                if (t.name == "dfly_logit_correction_slot_scale.weight") {
+                if (cname == "dfly_logit_correction_slot_scale.weight") {
                     for (int k = 0; k < DFLY_KMAX && (size_t)k < f32.size(); ++k) slot_scale_h[k] = f32[k];
                 }
                 HCK(hipMemcpy(d_dfly_buf + ti.off, f32.data(), f32.size() * 4, hipMemcpyHostToDevice));
             } else {
-                if (t.name == "dfly_logit_correction_slot_scale.weight" && t.gtype == 0) {
+                if (cname == "dfly_logit_correction_slot_scale.weight" && t.gtype == 0) {
                     const float* sf = reinterpret_cast<const float*>(hbuf.data());
                     const size_t ns = (size_t)t.nbytes / 4;
                     for (int k = 0; k < DFLY_KMAX && (size_t)k < ns; ++k) slot_scale_h[k] = sf[k];
@@ -727,12 +883,16 @@ struct DFly2 {
         }
         fclose(f);
         alloc_scratch();
+#if !HY4_CUDA
+        if (d_slot_scale) HCK(hipMemcpy(d_slot_scale, slot_scale_h, sizeof(slot_scale_h), hipMemcpyHostToDevice));
+#endif
         is_v21 = true;
         ok = true;
-        fprintf(stderr, "[dfly2.1] loaded %s (%.1f MiB, %zu tensors, rank=%d, mask=%d, fuse012=%d, sfa=%d, slot_scale=[%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f]) in %.2f s\n",
-                dfly_gguf_path.c_str(), total_dev / 1048576.0, dfly_T.size(), lc_rank, mask_id,
+        fprintf(stderr, "[dfly2.1] loaded %s (%.1f MiB, %zu tensors, schema=%s, rank=%d, n_corr=%d, mask=%d, fuse012=%d, sfa=%d, conf_lc=%d, slot_scale=[%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f]) in %.2f s\n",
+                dfly_gguf_path.c_str(), total_dev / 1048576.0, dfly_T.size(),
+                hi.compact_v2 ? "v2-compact" : "v2", lc_rank, n_corr, mask_id,
                 (int)(dfly_T.count("dfly_fusion_gate1.weight") && dfly_T.count("dfly_fusion_gate2.weight")),
-                (int)sample_from_anchor,
+                (int)sample_from_anchor, (int)conf_with_lc,
                 slot_scale_h[0], slot_scale_h[1], slot_scale_h[2], slot_scale_h[3], slot_scale_h[4], slot_scale_h[5], slot_scale_h[6],
                 now_s() - t0);
         return true;
@@ -745,7 +905,8 @@ struct DFly2 {
             return false;
         }
         size_t fr = 0, tot = 0;
-        if (hipMemGetInfo(&fr, &tot) == hipSuccess) {
+        gpu_mem_avail(fr, tot);
+        {
             // DFly2 runtime scratch + KV capture lists need ~96 MiB plus safety margin; avoid HCK exit(3) on OOM!
             const size_t min_need = (size_t)192 << 20;
             if (fr < min_need) {
@@ -820,6 +981,24 @@ struct DFly2 {
         if (is_v21) return "dfly2.1";
         if (is_mtp) return "mtp";
         return "dfly2";
+    }
+
+    void sam_reset_and_ingest(const int32_t* h_toks, int n) {
+#if !HY4_CUDA
+        if (sam.d_ring && h_toks && n > 0) {
+            sam.reset(st);
+            sam.ingest_host(h_toks, n, st);
+        }
+#else
+        (void)h_toks; (void)n;
+#endif
+    }
+    void sam_ingest_host(const int32_t* h_toks, int n) {
+#if !HY4_CUDA
+        if (sam.d_ring && h_toks && n > 0) sam.ingest_host(h_toks, n, st);
+#else
+        (void)h_toks; (void)n;
+#endif
     }
 
     // keep h_final row `row` of the last r.head() (fp16 [n][3072]) as the drafter's h_{a-1}
@@ -914,8 +1093,8 @@ struct DFly2 {
                 } else {
                     ma.mode = MLA_CAUSAL;
                 }
-                if (!graph_mode) r.ensure_mla_ws(mla_workspace_bytes(ma));
-                mla_attend(st, qa_h, dcache, dfly_wf(p + "attn_sinks.weight"), ctx_h, ma, r.mla_ws, r.mla_ws_bytes);
+                if (!graph_mode) r.ensure_mla_ws(mla_workspace_bytes_dispatch(ma));
+                mla_attend_dispatch(st, qa_h, dcache, dfly_wf(p + "attn_sinks.weight"), ctx_h, ma, r.mla_ws, r.mla_ws_bytes);
                 const TInfo& tvb = dfly_ti(p + "attn_v_b.weight");
                 gq::mla_vup_dec_gguf(st, tvb.fmt, dfly_tw(p + "attn_v_b.weight"), ctx_h, F4, o_h, B, 32);
                 dfly_lin(p + "attn_output.weight", o_h, F1, B);
@@ -972,8 +1151,8 @@ struct DFly2 {
                 } else {
                     ma.mode = MLA_CAUSAL;
                 }
-                if (!graph_mode && !(skip & 64)) r.ensure_mla_ws(mla_workspace_bytes(ma));
-                if (graph_mode || !(skip & 8)) mla_attend(st, qa_h, dcache, wf(pa + ".learnable_sink_param"), ctx_h, ma, r.mla_ws, r.mla_ws_bytes);
+                if (!graph_mode && !(skip & 64)) r.ensure_mla_ws(mla_workspace_bytes_dispatch(ma));
+                if (graph_mode || !(skip & 8)) mla_attend_dispatch(st, qa_h, dcache, wf(pa + ".learnable_sink_param"), ctx_h, ma, r.mla_ws, r.mla_ws_bytes);
                 if (graph_mode || !(skip & 8)) mla_vup_dec(st, kvfmt, r.tw(pa + ".kv_b_proj.weight"), ctx_h, F4, o_h, B, 32);
                 if (graph_mode || !(skip & 32)) r.lin(pa + ".o_proj.weight", o_h, F1, B);
                 hipLaunchKernelGGL(k_dfly_rms_resid, dim3(B), dim3(256), 0, st, (const float*)F1, wf(pa + ".post_proj_norm.weight"), H, c.rms_eps);
@@ -1021,11 +1200,11 @@ struct DFly2 {
                                dfly_wf("dfly_logit_correction_enorm.weight"), hcin, c.rms_eps);
             dfly_lin("dfly_logit_correction_gate.weight", hcin, G, 1);
             dfly_lin("dfly_logit_correction_up.weight", hcin, U, 1);
-            hipLaunchKernelGGL(k_swiglu_h, dim3((HID + 255) / 256), dim3(256), 0, st, (const float*)G, (const float*)U, act, (size_t)HID);
+            hipLaunchKernelGGL(k_swiglu_h, dim3((n_corr + 255) / 256), dim3(256), 0, st, (const float*)G, (const float*)U, act, (size_t)n_corr);
             dfly_lin("dfly_logit_correction_down.weight", act, d_lc, 1);
             const float sc = slot_scale_h[std::min(std::max(0, j - 1), DFLY_KMAX - 1)];
             hipLaunchKernelGGL(k_dfly21_conf_lc, dim3(1), dim3(256), 0, st, (const float*)(Hf + (size_t)h_idx * HID), (const float*)d_lc,
-                               dfly_wf("dfly_confidence.weight"), dfly_wf("dfly_confidence.bias"), d_lc_h, conf_dst, lc_rank, sc);
+                               dfly_wf("dfly_confidence.weight"), dfly_wf("dfly_confidence.bias"), d_lc_h, conf_dst, lc_rank, sc, conf_with_lc);
             const TInfo& lco = dfly_ti("dfly_logit_correction_out.weight");
             if (N > 0) {
                 const int32_t* cptr = d_cand + (size_t)(j - 1) * N;
@@ -1071,6 +1250,34 @@ struct DFly2 {
         }
     }
 
+#if !HY4_CUDA
+    // Zero-sync device-slot correction emitter for DFly2.1 + Hy4DflyDevChain (reads slot j and done flag directly on GPU!).
+    void emit_slot_dev(int N) {
+        const int V = c.vocab;
+        const TInfo& emb = r.ti("model.embed_tokens.weight");
+        const int32_t* prev_dev = dev_chain.dev_prev_tok_ptr();
+        const int32_t* slot_dev = &dev_chain.d_state->cur_slot;
+        const int32_t* done_dev = &dev_chain.d_state->done;
+        float* conf_dst = dev_chain.dev_conf_ptr();
+        embed_rows(st, emb.fmt, r.tw("model.embed_tokens.weight"), (int)emb.rows(), (int)emb.cols(), prev_dev, Ec, 1);
+        hipLaunchKernelGGL(k_dfly_cat2_dev, dim3(1), dim3(256), 0, st, (const float*)Hf, slot_dev, sample_from_anchor ? 1 : 0, done_dev,
+                           dfly_wf("dfly_logit_correction_hnorm.weight"), (const float*)Ec,
+                           dfly_wf("dfly_logit_correction_enorm.weight"), hcin, c.rms_eps);
+        dfly_lin("dfly_logit_correction_gate.weight", hcin, G, 1);
+        dfly_lin("dfly_logit_correction_up.weight", hcin, U, 1);
+        hipLaunchKernelGGL(k_swiglu_h, dim3((n_corr + 255) / 256), dim3(256), 0, st, (const float*)G, (const float*)U, act, (size_t)n_corr);
+        dfly_lin("dfly_logit_correction_down.weight", act, d_lc, 1);
+        hipLaunchKernelGGL(k_dfly21_conf_lc_dev, dim3(1), dim3(256), 0, st, (const float*)Hf, slot_dev, sample_from_anchor ? 1 : 0, done_dev,
+                           (const float*)d_lc, dfly_wf("dfly_confidence.weight"), dfly_wf("dfly_confidence.bias"),
+                           d_lc_h, conf_dst, lc_rank, (const float*)d_slot_scale, conf_with_lc);
+        const TInfo& lco = dfly_ti("dfly_logit_correction_out.weight");
+        hipLaunchKernelGGL(k_dfly21_gather_base_dev, dim3((N + 255) / 256), dim3(256), 0, st,
+                           (const float*)r.logits, V, (const int32_t*)d_cand, N, slot_dev, done_dev, d_cscore);
+        gq::dfly_cand_score_gguf_dev(st, lco.fmt, dfly_tw("dfly_logit_correction_out.weight"), lc_rank,
+                                     d_cand, slot_dev, done_dev, d_lc_h, d_cscore, N, 1.0f, true);
+    }
+#endif
+
     // Draft K tokens. y[1..K] and conf[1..K] (host) after a stream sync. Returns false when the target state does not allow it.
     bool draft(int a, int xa, int K, int* y, float* conf) {
         if (!can_draft(a, K)) return false;
@@ -1087,16 +1294,20 @@ struct DFly2 {
             int lmask = 0;
             for (int d = 0; d < 5; ++d) if (r.cap_list[d]) lmask |= (1 << d);
             MlaAttnArgs ma_c;
-            ma_c.M = B; ma_c.NH = 32; ma_c.p0 = a; ma_c.mode = MLA_CAUSAL; ma_c.kv_q8 = r.kv_q8;
-            const int s_causal = (lmask == 31) ? 0 : mla_choose_splits(ma_c);
-            const size_t need_ws = mla_workspace_bytes(B, 32, std::max(lstride, a + B));
+            ma_c.M = B; ma_c.NH = 32; ma_c.p0 = a; ma_c.mode = MLA_CAUSAL; ma_c.cache_slots = r.slots_sparse; ma_c.kv_q8 = r.kv_q8;
+            const int s_causal = (lmask == 31) ? 0 : mla_choose_splits_dispatch(ma_c);
+            MlaAttnArgs ma_l = ma_c;
+            ma_l.mode = MLA_LIST; ma_l.kmax = lstride;
+            const size_t need_ws = std::max({mla_workspace_bytes(B, 32, std::max(lstride, a + B)),
+                                             mla_workspace_bytes_dispatch(ma_c),
+                                             mla_workspace_bytes_dispatch(ma_l)});
             r.ensure_mla_ws(need_ws);
 #if HY4_CUDA && HY4_MMA
             if (skd::lin_int8_mma()) skd::int8_act_buf().ensure((size_t)B * 16384, skd::lin_int8_mma() >= 2);
 #endif
             DgKey key{};
             key.K = K; key.list_mask = lmask; key.s_causal = s_causal; key.rv = N;
-            key.kv_is_host = r.kv_is_host ? 1 : 0;
+            key.kv_is_host = (r.kv_is_host || (r.kv_resident_on && !r.kv_using_res)) ? 1 : 0;
             key.kv_q8 = r.kv_q8 ? 1 : 0;
             key.slots_sparse = r.slots_sparse;
             key.lin_gemv_max = skd::lin_gemv_max_m();
@@ -1130,7 +1341,7 @@ struct DFly2 {
             h_dargs->a = a;
             h_dargs->row = row;
             HCK(hipMemcpyAsync(d_dargs, h_dargs, sizeof(DevDraftArgs), hipMemcpyHostToDevice, st));
-            HCK(hipGraphLaunch(exec, st));
+            r.cg_launch(exec, st);
             HCK(hipMemcpyAsync(h_chain, d_chain, (K + 1) * 4, hipMemcpyDeviceToHost, st));
             HCK(hipMemcpyAsync(h_conf, d_conf, (K + 1) * 4, hipMemcpyDeviceToHost, st));
             HCK(hipStreamSynchronize(st));
@@ -1161,7 +1372,7 @@ struct DFly2 {
     }
 
     // Run the 5 DFly2/DFly2.1 layers once for [xa, MASK x K] + batched base-logits top-N candidates (when N > 0).
-    bool run_block_backbone(int a, int xa, int K, int& N_out) {
+    bool run_block_backbone(int a, int xa, int K, int& N_out, bool copy_cand_to_host = true) {
         if (!can_draft(a, K)) return false;
         const int B = (is_v21 && sample_from_anchor) ? K : (K + 1);
         const int row = a - 1 - r.cap_p0;
@@ -1175,16 +1386,20 @@ struct DFly2 {
             int lmask = 0;
             for (int d = 0; d < 5; ++d) if (r.cap_list[d]) lmask |= (1 << d);
             MlaAttnArgs ma_c;
-            ma_c.M = B; ma_c.NH = 32; ma_c.p0 = a; ma_c.mode = MLA_CAUSAL; ma_c.kv_q8 = r.kv_q8;
-            const int s_causal = (lmask == 31) ? 0 : mla_choose_splits(ma_c);
-            const size_t need_ws = mla_workspace_bytes(B, 32, std::max(lstride, a + B));
+            ma_c.M = B; ma_c.NH = 32; ma_c.p0 = a; ma_c.mode = MLA_CAUSAL; ma_c.cache_slots = r.slots_sparse; ma_c.kv_q8 = r.kv_q8;
+            const int s_causal = (lmask == 31) ? 0 : mla_choose_splits_dispatch(ma_c);
+            MlaAttnArgs ma_l = ma_c;
+            ma_l.mode = MLA_LIST; ma_l.kmax = lstride;
+            const size_t need_ws = std::max({mla_workspace_bytes(B, 32, std::max(lstride, a + B)),
+                                             mla_workspace_bytes_dispatch(ma_c),
+                                             mla_workspace_bytes_dispatch(ma_l)});
             r.ensure_mla_ws(need_ws);
 #if HY4_CUDA && HY4_MMA
             if (skd::lin_int8_mma()) skd::int8_act_buf().ensure((size_t)B * 16384, skd::lin_int8_mma() >= 2);
 #endif
             DgKey key{};
             key.K = K; key.list_mask = lmask; key.s_causal = s_causal; key.rv = N;
-            key.kv_is_host = r.kv_is_host ? 1 : 0;
+            key.kv_is_host = (r.kv_is_host || (r.kv_resident_on && !r.kv_using_res)) ? 1 : 0;
             key.kv_q8 = r.kv_q8 ? 1 : 0;
             key.slots_sparse = r.slots_sparse;
             key.lin_gemv_max = skd::lin_gemv_max_m();
@@ -1217,8 +1432,8 @@ struct DFly2 {
             h_dargs->a = a;
             h_dargs->row = row;
             HCK(hipMemcpyAsync(d_dargs, h_dargs, sizeof(DevDraftArgs), hipMemcpyHostToDevice, st));
-            HCK(hipGraphLaunch(exec, st));
-            if (N > 0) HCK(hipMemcpyAsync(h_cand, d_cand, (size_t)K * N * 4, hipMemcpyDeviceToHost, st));
+            r.cg_launch(exec, st);
+            if (N > 0 && copy_cand_to_host) HCK(hipMemcpyAsync(h_cand, d_cand, (size_t)K * N * 4, hipMemcpyDeviceToHost, st));
             return true;
         }
 #endif
@@ -1226,7 +1441,7 @@ struct DFly2 {
             std::unique_ptr<Runner::PS> pl(new Runner::PS(&r, "dfly_layers"));
             emit_backbone(a, row, K, N, false);
         }
-        if (N > 0 && !(skip & 2)) HCK(hipMemcpyAsync(h_cand, d_cand, (size_t)K * N * 4, hipMemcpyDeviceToHost, st));
+        if (N > 0 && copy_cand_to_host && !(skip & 2)) HCK(hipMemcpyAsync(h_cand, d_cand, (size_t)K * N * 4, hipMemcpyDeviceToHost, st));
         return true;
     }
 
@@ -1251,7 +1466,7 @@ struct DFly2 {
                 HCK(hipGraphInstantiate(&dg_eval[j], gr, nullptr, nullptr, 0));
                 HCK(hipGraphDestroy(gr));
             }
-            HCK(hipGraphLaunch(dg_eval[j], st));
+            r.cg_launch(dg_eval[j], st);
             HCK(hipMemcpyAsync(h_cscore, d_cscore, (size_t)N * 4, hipMemcpyDeviceToHost, st));
             HCK(hipMemcpyAsync(h_conf, d_conf, 4, hipMemcpyDeviceToHost, st));
             HCK(hipStreamSynchronize(st));
@@ -1340,7 +1555,165 @@ struct DFly2 {
             return true;
         }
         int N = 0;
+#if !HY4_CUDA
+        static const bool dev_chain_env = !getenv("HY4_HIP_V2_DEV_CHAIN") || atoi(getenv("HY4_HIP_V2_DEV_CHAIN")) != 0;
+        int prob_npen = 0;
+        int32_t prob_pen_ids[128] = {};
+        int32_t prob_pen_cnt[128] = {};
+        bool prob_dev_ok = false;
+        if (prob_mode && dev_chain_env && is_v21 && rv > 0 && rv <= 256 && dev_chain.d_state != nullptr && dev_chain.d_args != nullptr && dev_chain.h_args != nullptr && d_slot_scale != nullptr && !r.prof && !r.prof2 && !r.dump && skip == 0 && rng != nullptr) {
+            if (!samp->penalties() || !tok_hist) {
+                prob_npen = 0;
+                prob_dev_ok = true;
+            } else {
+                prob_npen = build_penalty_table(*samp, *tok_hist, 128, prob_pen_ids, prob_pen_cnt);
+                prob_dev_ok = (prob_npen >= 0);
+            }
+        }
+        const bool use_dev_chain = dev_chain_env && !prob_mode && is_v21 && rv > 0 && dev_chain.d_state != nullptr && d_slot_scale != nullptr && !r.prof && !r.prof2 && !r.dump && skip == 0;
+        const bool use_dev_chain_any = use_dev_chain || prob_dev_ok;
+        if (!run_block_backbone(a, xa, K, N, !use_dev_chain_any)) return false;
+        if (prob_dev_ok && N > 0 && N <= 256) {
+            Runner::PS pc(&r, "dfly_dev_chain_prob");
+            const int max_nodes = std::min(K + 1, DFLY_BMAX);
+            hipv2::sam::DevPcalTable ptab{};
+            static constexpr float kMid[6] = {0.1f, 0.3f, 0.5f, 0.7f, 0.85f, 0.95f};
+            for (int b = 0; b < 6; ++b) ptab.pcal[b] = (float)std::clamp(pcal_fn(kMid[b]), 0.02, 0.995);
+            auto& ha = *dev_chain.h_args;
+            ha.xa = xa;
+            ha.pcal = ptab;
+            ha.early_cut = early_cut;
+            ha.enable_tree = enable_tree ? 1 : 0;
+            ha.prob_mode = 1;
+            ha.temperature = samp->temperature;
+            ha.top_p = samp->top_p;
+            ha.top_k = samp->top_k;
+            ha.min_p = samp->min_p;
+            ha.rep = samp->rep;
+            ha.freq = samp->freq;
+            ha.pres = samp->pres;
+            ha.rng_seed = (*rng)();
+            ha.n_pen = prob_npen;
+            for (int i = 0; i < prob_npen; ++i) { ha.pen_ids[i] = prob_pen_ids[i]; ha.pen_cnt[i] = prob_pen_cnt[i]; }
+            HCK(hipMemcpyAsync(dev_chain.d_args, dev_chain.h_args, sizeof(hipv2::sam::DevChainArgs), hipMemcpyHostToDevice, st));
+#if HY4_HAS_GRAPHS
+            if (r.cuda_graph_on && !r.prof && !r.prof2 && !r.dump) {
+                if (!dg_dev_chain_prob || dg_dcp_K != K || dg_dcp_N != N || dg_dcp_kv_gen != r.kv_gen) {
+                    if (dg_dev_chain_prob) { (void)hipGraphExecDestroy(dg_dev_chain_prob); dg_dev_chain_prob = nullptr; }
+                    hipGraph_t gr = nullptr;
+                    HCK(hipStreamBeginCapture(st, hipStreamCaptureModeThreadLocal));
+                    dev_chain.begin_tree_d(st);
+                    for (int step = 0; step < K; ++step) {
+                        emit_slot_dev(N);
+                        dev_chain.step_tree_prob_d(st, d_cand, d_cscore, N, K, max_nodes);
+                    }
+                    dev_chain.finalize_tree(st, nullptr, 999, max_nodes);
+                    HCK(hipStreamEndCapture(st, &gr));
+                    HCK(hipGraphInstantiate(&dg_dev_chain_prob, gr, nullptr, nullptr, 0));
+                    HCK(hipGraphDestroy(gr));
+                    dg_dcp_K = K; dg_dcp_N = N; dg_dcp_kv_gen = r.kv_gen;
+                }
+                hipv2::hip_v2_stats().dfly_dev_chain_steps.fetch_add((uint64_t)K, std::memory_order_relaxed);
+                r.cg_launch(dg_dev_chain_prob, st);
+            } else
+#endif
+            {
+                dev_chain.begin_tree_d(st);
+                for (int step = 0; step < K; ++step) {
+                    emit_slot_dev(N);
+                    dev_chain.step_tree_prob_d(st, d_cand, d_cscore, N, K, max_nodes);
+                }
+                dev_chain.finalize_tree(st, nullptr, 999, max_nodes);
+            }
+            hipv2::hip_v2_stats().dfly_prob_dev_chain.fetch_add(1, std::memory_order_relaxed);
+            if (!dev_chain.fetch_host_prob(st)) return false;
+            const auto& hs = *dev_chain.h_state;
+            tree = TreeSpec{};
+            tree.M = std::max(1, std::min(hs.M, max_nodes));
+            if (node_qdist) { node_qdist->clear(); node_qdist->resize((size_t)tree.M); }
+            for (int i = 0; i < tree.M; ++i) {
+                tree.tok[i] = hs.tok[i];
+                tree.parent[i] = hs.parent[i];
+                tree.depth[i] = hs.depth[i];
+                node_conf[i] = hs.node_conf[i];
+                node_reach[i] = hs.node_reach[i];
+                for (int dd = 0; dd < 8; ++dd) tree.anc[i][dd] = hs.anc[i][dd];
+                if (node_qdist && i > 0) {
+                    const int qn = std::max(0, std::min(hs.qdist_n[i], 64));
+                    auto& qd = (*node_qdist)[(size_t)i];
+                    qd.reserve((size_t)qn);
+                    for (int qi = 0; qi < qn; ++qi) qd.push_back({hs.qdist_id[i][qi], (double)hs.qdist_p[i][qi]});
+                }
+            }
+            n_chain_evals += K;
+            t_draft += now_s() - t0;
+            ++n_draft;
+            return true;
+        }
+        if (use_dev_chain && N > 0) {
+            Runner::PS pc(&r, "dfly_dev_chain");
+            const int max_nodes = std::min(K + 1, DFLY_BMAX);
+            hipv2::sam::DevPcalTable ptab{};
+            static constexpr float kMid[6] = {0.1f, 0.3f, 0.5f, 0.7f, 0.85f, 0.95f};
+            for (int b = 0; b < 6; ++b) ptab.pcal[b] = (float)std::clamp(pcal_fn(kMid[b]), 0.02, 0.995);
+            const bool sam_on = (sam.d_ring != nullptr && sam.d_res != nullptr);
+#if HY4_HAS_GRAPHS
+            if (r.cuda_graph_on && dev_chain.d_args && dev_chain.h_args && !r.prof && !r.prof2 && !r.dump) {
+                if (!dg_dev_chain || dg_dc_K != K || dg_dc_N != N || dg_dc_sam != (int)sam_on || dg_dc_kv_gen != r.kv_gen) {
+                    if (dg_dev_chain) { (void)hipGraphExecDestroy(dg_dev_chain); dg_dev_chain = nullptr; }
+                    hipGraph_t gr = nullptr;
+                    HCK(hipStreamBeginCapture(st, hipStreamCaptureModeThreadLocal));
+                    if (sam_on) sam.query_root_dev(4, K, sam.d_res, st);
+                    dev_chain.begin_tree_d(st);
+                    for (int step = 0; step < K; ++step) {
+                        emit_slot_dev(N);
+                        dev_chain.step_tree_d(st, d_cand, d_cscore, N, K, max_nodes);
+                    }
+                    dev_chain.finalize_tree(st, sam_on ? sam.d_res : nullptr, 4, max_nodes);
+                    HCK(hipStreamEndCapture(st, &gr));
+                    HCK(hipGraphInstantiate(&dg_dev_chain, gr, nullptr, nullptr, 0));
+                    HCK(hipGraphDestroy(gr));
+                    dg_dc_K = K; dg_dc_N = N; dg_dc_sam = (int)sam_on; dg_dc_kv_gen = r.kv_gen;
+                }
+                dev_chain.h_args->xa = xa;
+                dev_chain.h_args->pcal = ptab;
+                dev_chain.h_args->early_cut = early_cut;
+                dev_chain.h_args->enable_tree = enable_tree ? 1 : 0;
+                HCK(hipMemcpyAsync(dev_chain.d_args, dev_chain.h_args, sizeof(hipv2::sam::DevChainArgs), hipMemcpyHostToDevice, st));
+                if (sam_on) hipv2::hip_v2_stats().suffix_sam_queries.fetch_add(1, std::memory_order_relaxed);
+                hipv2::hip_v2_stats().dfly_dev_chain_steps.fetch_add((uint64_t)K, std::memory_order_relaxed);
+                r.cg_launch(dg_dev_chain, st);
+            } else
+#endif
+            {
+                if (sam_on) sam.query_root_dev(4, K, sam.d_res, st);
+                dev_chain.begin_tree(st, xa);
+                for (int step = 0; step < K; ++step) {
+                    emit_slot_dev(N);
+                    dev_chain.step_tree(st, d_cand, d_cscore, N, K, max_nodes, ptab, early_cut, enable_tree);
+                }
+                dev_chain.finalize_tree(st, sam_on ? sam.d_res : nullptr, 4, max_nodes);
+            }
+            if (!dev_chain.fetch_host(st)) return false;
+            const auto& hs = *dev_chain.h_state;
+            tree = TreeSpec{};
+            tree.M = std::max(1, std::min(hs.M, max_nodes));
+            for (int i = 0; i < tree.M; ++i) {
+                tree.tok[i] = hs.tok[i];
+                tree.parent[i] = hs.parent[i];
+                tree.depth[i] = hs.depth[i];
+                node_conf[i] = hs.node_conf[i];
+                node_reach[i] = hs.node_reach[i];
+                for (int dd = 0; dd < 8; ++dd) tree.anc[i][dd] = hs.anc[i][dd];
+            }
+            n_chain_evals += K;
+            t_draft += now_s() - t0;
+            ++n_draft;
+            return true;
+        }
+#else
         if (!run_block_backbone(a, xa, K, N)) return false;
+#endif
         Runner::PS pc(&r, "dfly_chain");
         tree = TreeSpec{};
         tree.M = 1;

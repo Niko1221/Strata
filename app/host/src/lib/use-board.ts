@@ -1,92 +1,52 @@
-import { useEffect, useMemo, useState } from 'react';
-import { api } from './client';
-import { boardCards, boardNeedCount, type BoardPending, type BoardResult } from './board';
-import { liveChatIds, loopChatIds, useStore } from './store';
-import type { Task } from './tasks';
+import { useEffect, useMemo, useSyncExternalStore } from 'react';
+import { boardCards, boardNeedCount, sameRequest, waitingCards, type BoardCard } from './board';
+import { boardSource, refreshApprovals, refreshLoops } from './board-source';
+import { answerChatTool, getState, liveChatIds, loopChatIds, useStore } from './store';
 
-/**
- * What the board and the sidebar's count read: the host's tasks and its waiting approvals (asked every few seconds, by one timer however
- * many parts of the page use them), turned into cards together with the chats in this browser.
- */
-interface Shared { tasks: Task[]; pending: BoardPending[] | null; ready: boolean; error: string }
-let shared: Shared = { tasks: [], pending: null, ready: false, error: '' };
-const listeners = new Set<() => void>();
-let timer: ReturnType<typeof setInterval> | null = null;
-let inFlight = false;
-const isHidden = () => typeof document !== 'undefined' && document.visibilityState === 'hidden';
-
-async function refresh() {
-  if (inFlight) return;
-  inFlight = true;
-  try {
-    const [tasks, waiting] = await Promise.all([
-      api.get<{ tasks: Task[] }>('/api/tasks'),
-      api.get<{ chats: { chatId: string; folder: string | null; pending: { callId: string; at: number }[] }[] }>('/api/agent/pending').catch(() => null),
-    ]);
-    shared = {
-      tasks: tasks.tasks,
-      // Unknown (the host did not answer) is not the same as "nothing waits": the chats' own cards are trusted then.
-      pending: waiting ? waiting.chats.map(c => ({ chatId: c.chatId, folder: c.folder, callIds: c.pending.map(p => p.callId), at: Math.min(...c.pending.map(p => p.at)) })) : null,
-      ready: true, error: '',
-    };
-  } catch (e) {
-    shared = { ...shared, ready: true, error: e instanceof Error ? e.message : String(e) };
-  } finally {
-    inFlight = false;
-    listeners.forEach(l => l());
-  }
-}
-
-/** Ask now (after an action), instead of waiting for the next tick. */
-export function refreshBoard() { void refresh(); }
-const pollBoard = () => { if (!isHidden()) void refresh(); };
-const onBoardVisibility = () => { if (!isHidden() && listeners.size) void refresh(); };
-
-function subscribe(listener: () => void) {
-  listeners.add(listener);
-  if (listeners.size === 1) {
-    if (!isHidden()) void refresh();
-    timer = setInterval(pollBoard, 4000);
-    window.addEventListener('strata:tasks', refreshBoard);
-    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onBoardVisibility);
-  }
-  return () => {
-    listeners.delete(listener);
-    if (!listeners.size && timer) {
-      clearInterval(timer);
-      timer = null;
-      window.removeEventListener('strata:tasks', refreshBoard);
-      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onBoardVisibility);
-    }
-  };
+export function useTaskSnapshot() {
+  return useSyncExternalStore(boardSource.subscribe, boardSource.getSnapshot, boardSource.getSnapshot);
 }
 
 /** Sidebar badge count only: skips plainLine() regexes and card construction during 11 Hz streaming. */
 export function useBoardNeed(): number {
-  const [, tick] = useState(0);
-  useEffect(() => subscribe(() => tick(n => n + 1)), []);
+  const shared = useTaskSnapshot();
   const sessions = useStore(s => s.sessions), live = useStore(s => s.liveChats);
-  const [minute, setMinute] = useState(() => Math.floor(Date.now() / 60_000));
-  useEffect(() => { const t = setInterval(() => { if (!isHidden()) setMinute(Math.floor(Date.now() / 60_000)); }, 30_000); return () => clearInterval(t); }, []);
   return useMemo(
-    () => boardNeedCount({ tasks: shared.tasks, sessions, liveChats: liveChatIds(), loopChats: loopChatIds(), pending: shared.pending, now: Date.now() }),
+    () => boardNeedCount({ tasks: shared.tasks, sessions, liveChats: liveChatIds(), loopChats: loopChatIds(), pending: shared.pending, goals: shared.goals, now: Date.now() }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [shared, sessions, live, minute],
+    [shared, sessions, live],
   );
 }
 
-export function useBoard(): { board: BoardResult; ready: boolean; error: string; tasks: Task[] } {
-  const [, tick] = useState(0);
-  useEffect(() => subscribe(() => tick(n => n + 1)), []);
+export function useBoard() {
+  const shared = useTaskSnapshot();
   const sessions = useStore(s => s.sessions), activeSession = useStore(s => s.activeSession), live = useStore(s => s.liveChats);
-  // The clock moves the "waiting 4 min" labels and the seven-day window on, without needing a new fetch.
-  const [minute, setMinute] = useState(() => Math.floor(Date.now() / 60_000));
-  useEffect(() => { const t = setInterval(() => setMinute(Math.floor(Date.now() / 60_000)), 30_000); return () => clearInterval(t); }, []);
   const board = useMemo(
-    () => boardCards({ tasks: shared.tasks, sessions, liveChats: liveChatIds(), loopChats: loopChatIds(), pending: shared.pending, activeSession, now: Date.now() }),
+    () => boardCards({ tasks: shared.tasks, sessions, liveChats: liveChatIds(), loopChats: loopChatIds(), lockedLoops: shared.lockedLoops, pending: shared.pending, goals: shared.goals, activeSession, now: Date.now() }),
     // `live` (how many chats are mid-turn) changes whenever a turn starts or ends; the shared snapshot changes by object identity.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [shared, sessions, activeSession, live, minute],
+    [shared, sessions, activeSession, live],
   );
-  return { board, ready: shared.ready, error: shared.error, tasks: shared.tasks };
+  // A loop that just started in another window would be shown as closed until the next look at the locks.
+  const unknown = sessions.filter(s => s.loop?.state === 'running' && !shared.lockedLoops.includes(s.id) && !loopChatIds().includes(s.id)).map(s => s.id).join();
+  useEffect(() => { if (unknown) void refreshLoops(); }, [unknown]);
+  return { board, ...shared };
+}
+
+/** Take a new host reading after the click, then compare the currently proposed
+ * tool with the one the person reviewed before dispatching the answer. */
+export async function answerBoardRequest(shown: BoardCard, approved: boolean, stillOpen: () => boolean) {
+  const reading = refreshApprovals();
+  if (!reading) return 'unverified';
+  await reading;
+  const { pending } = boardSource.getSnapshot();
+  if (!stillOpen() || !pending) return 'unverified';
+  const chat = getState().sessions.find(s => s.id === shown.id);
+  const held = pending.find(p => p.chatId === shown.id);
+  const current = chat && held && waitingCards(chat, held).find(card => card.key === shown.key);
+  if (!shown.approve || !sameRequest(shown, current)) return 'expired';
+  const { messageId, toolId } = shown.approve;
+  const received = await answerChatTool(shown.id, messageId, toolId, approved, shown.approve.at);
+  void refreshApprovals();
+  return received ? 'sent' : 'expired';
 }

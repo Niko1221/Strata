@@ -250,10 +250,10 @@ class Fetch(unittest.TestCase):
         src = {"kind": "http-parts", "base": f"http://127.0.0.1:{srv.server_address[1]}"}
         orig = setup.download
 
-        def rec(url, dst, what=None):
+        def rec(url, dst, what=None, **kw):
             if record is not None:
                 record.append((url.rsplit(".", 1)[-1], sorted(p.name for p in folder.iterdir() if re.search(r"\.part-\d\d$", p.name))))
-            return orig(url, dst, what)
+            return orig(url, dst, what, **kw)
         patches = [mock.patch.dict(os.environ, {}), mock.patch.object(ling32_family, "sources", lambda env=None, cfg=None, shipped=None: ling32_family._normalise(src)), mock.patch.object(setup, "download", rec)]
         if free is not None:
             patches.append(mock.patch.object(setup, "free_gb", lambda p: free))

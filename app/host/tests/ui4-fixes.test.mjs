@@ -43,20 +43,23 @@ test('item 4: the Monitor sentence is plain words; the screenshot leaves out the
   assert.equal(requestSummary({ requests: 18, output: 47.4, reading: 1332, reused: 91000 }, f), 'In 18 requests your average output was 47.4 tok/s and prompt reading 1,332 tok/s, reusing 91K tokens.');
   assert.equal(requestSummary({ requests: 3, output: 40 }, f), 'In 3 requests your average output was 40.0 tok/s.');
   assert.equal(requestSummary({ requests: 2 }, f), '2 requests so far.');
-  const monitor = await read('screens/Monitor.tsx');
-  assert.match(monitor, /monitor-state" aria-label=\{tr\("Model state"\)\} data-snapshot-skip/);
-  assert.match(monitor, /monitor-cache" data-snapshot-skip/);
-  assert.match(await read('lib/snapshot.ts'), /querySelectorAll\('\[data-snapshot-skip\]'\)/);
+  const { fixture, captureSnapshot, snapshotCard } = await import('./helpers/monitor-snapshot.mjs');
+  const snapshot = captureSnapshot(fixture());
+  assert.doesNotMatch(JSON.stringify(snapshot), /secret-state|secret-cache|secret-server|secret-error/);
+  assert.doesNotMatch(snapshotCard(snapshot, { model: true, gpu: true }).summary, /secret/);
 });
 
-test('items 6, 7, 8: Bypass permissions everywhere, no deleted-tasks list or suggestions, a + icon, and a plain "Task removed"', async () => {
-  const tasks = await read('screens/Tasks.tsx'), detail = await read('components/TaskDetail.tsx'), editor = await read('components/TaskEditor.tsx'), tree = await read('app/TaskTree.tsx'), lib = await read('lib/tasks.ts');
-  for (const [name, text] of [['Tasks', tasks], ['TaskDetail', detail], ['TaskEditor', editor], ['TaskTree', tree]]) assert.ok(!/Allowed to make changes/.test(text), `${name} still says it`);
-  assert.match(detail, /Bypass permissions/); assert.match(editor, /Bypass permissions/);
-  assert.match(lib, /mode:'bypass'/, 'a new task starts as Bypass permissions');
+test('items 6, 7, 8: explicit automatic access with read-only, paused defaults, no deleted-tasks list or suggestions, a + icon, and a plain "Task removed"', async () => {
+  const tasks = await read('screens/Tasks.tsx'), detail = await read('components/TaskDetail.tsx'), editor = await read('components/TaskEditor.tsx'), board = await read('components/TaskBoard.tsx'), lib = await read('lib/tasks.ts');
+  for (const [name, text] of [['Tasks', tasks], ['TaskDetail', detail], ['TaskEditor', editor], ['TaskBoard', board]]) assert.ok(!/Allowed to make changes/.test(text), `${name} still says it`);
+  assert.match(detail, /permissionLabel\(/);
+  assert.match(editor, /permissionLabel\(mode\)/);
+  assert.match(editor, /needsTaskAccessReview\(/);
+  assert.match(lib, /mode: 'plan', enabled: false/);
   assert.ok(!/Deleted tasks|task-templates|Restore/.test(tasks), 'no deleted list, suggestions or restore on the Tasks screen');
   assert.match(tasks, /icon="plus"|IconBtn name="plus"/);
-  assert.ok(!/back=\{/.test(tasks) && /titleDetail=\{currentTask \? undefined/.test(tasks), 'nothing on the left of the navbar of an opened task (the help lines show only on the list views)');
-  assert.ok(!/modelName|"Model"/.test(detail), 'no Model section');
-  assert.match(tree, /pushToast\('success', 'Task removed'\)/); assert.match(tasks, /pushToast\('success', 'Task removed'\)/);
+  assert.ok(!/back=\{/.test(tasks) && /titleDetail=\{/.test(tasks));
+  assert.match(detail, /task.modelLabel/, 'use the recorded model');
+  assert.match(board, /onManage\(task, e.currentTarget\)/);
+  assert.match(tasks, /pushToast\('success', 'Task removed', task.title\)/);
 });

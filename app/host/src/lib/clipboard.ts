@@ -24,11 +24,17 @@ function legacyCopy(text: string): boolean {
   finally { field.remove(); active?.focus?.(); }
 }
 
-export async function copyText(text: string, label: string, deps: ClipboardDeps): Promise<boolean> {
+// Dialogs with inline, selectable recovery text can provide their own feedback.
+export async function writeClipboardText(text: string, deps: Omit<ClipboardDeps, 'toast'> = {}): Promise<boolean> {
   const clipboard = deps.clipboard === undefined ? (typeof navigator === 'undefined' ? null : navigator.clipboard) : deps.clipboard;
   let done = false;
   try { if (clipboard) { await clipboard.writeText(text); done = true; } } catch { /* the fallback is next */ }
   if (!done) { try { done = (deps.legacyCopy ?? legacyCopy)(text); } catch { done = false; } }
+  return done;
+}
+
+export async function copyText(text: string, label: string, deps: ClipboardDeps): Promise<boolean> {
+  const done = await writeClipboardText(text, deps);
   if (done) deps.toast('success', 'Copied', label);
   else deps.toast('warn', 'Couldn’t copy', 'Select the text and copy it with Ctrl+C.');
   return done;

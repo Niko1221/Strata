@@ -229,12 +229,13 @@ void iq2_xxs_rows_neon(const std::uint8_t* w, std::size_t rb, std::int64_t k, co
             const std::uint8_t* row = w + static_cast<std::size_t>(r) * rb;
             for (int sb = 0; sb < nsb; ++sb) {
                 const std::uint8_t* blk = row + static_cast<std::size_t>(sb) * 66;
-                const float deff = half_to_float(rd16(blk)) * 0.125f;
+                const float d = half_to_float(rd16(blk));
                 const int sbl = sb & 3;
                 for (int ib = 0; ib < 8; ++ib) {
                     const std::uint8_t* qp = blk + 2 + 8 * ib;
                     const std::uint32_t aux = rd32(qp + 4);
-                    const int sc = 2 * static_cast<int>(aux >> 28) + 1;
+                    // D14: match exact GPU/scalar float rounding order (`db = (d * (0.5f + hi)) * 0.25f`).
+                    const float db = (d * (0.5f + static_cast<float>(aux >> 28))) * 0.25f;
                     alignas(16) std::int8_t q[32];
                     for (int l = 0; l < 4; ++l) {
                         const std::uint64_t g64 = iqtab::iq2xxs_grid[qp[l]];
@@ -248,7 +249,7 @@ void iq2_xxs_rows_neon(const std::uint8_t* w, std::size_t rb, std::int64_t k, co
                         const ActBlock& a = ab(act[t0 + t])[8 * sb + ib];
                         const int isum = dot32_s8(q, a.q);
                         float& acc = lane[t][8 * sbl + ib];
-                        acc = std::fmaf(static_cast<float>(isum * sc), deff * a.d, acc);
+                        acc = std::fmaf(static_cast<float>(isum), db * a.d, acc);
                     }
                 }
             }
@@ -267,12 +268,13 @@ void iq3_xxs_rows_neon(const std::uint8_t* w, std::size_t rb, std::int64_t k, co
             const std::uint8_t* row = w + static_cast<std::size_t>(r) * rb;
             for (int sb = 0; sb < nsb; ++sb) {
                 const std::uint8_t* blk = row + static_cast<std::size_t>(sb) * 98;
-                const float deff = half_to_float(rd16(blk)) * 0.25f;
+                const float d = half_to_float(rd16(blk));
                 const std::uint8_t* qs = blk + 2;
                 const int sbl = sb & 3;
                 for (int ib = 0; ib < 8; ++ib) {
                     const std::uint32_t aux = rd32(qs + 64 + 4 * ib);
-                    const int sc = 2 * static_cast<int>(aux >> 28) + 1;
+                    // D14: match exact GPU/scalar float rounding order (`db = (d * (0.5f + hi)) * 0.5f`).
+                    const float db = (d * (0.5f + static_cast<float>(aux >> 28))) * 0.5f;
                     alignas(16) std::int8_t q[32];
                     for (int l = 0; l < 4; ++l) {
                         const std::uint32_t g0 = iqtab::iq3xxs_grid[qs[8 * ib + 2 * l]];
@@ -289,7 +291,42 @@ void iq3_xxs_rows_neon(const std::uint8_t* w, std::size_t rb, std::int64_t k, co
                         const ActBlock& a = ab(act[t0 + t])[8 * sb + ib];
                         const int isum = dot32_s8(q, a.q);
                         float& acc = lane[t][8 * sbl + ib];
-                        acc = std::fmaf(static_cast<float>(isum * sc), deff * a.d, acc);
+                        acc = std::fmaf(static_cast<float>(isum), db * a.d, acc);
+                    }
+                }
+            }
+            for (int t = 0; t < nn; ++t) out[t0 + t][r] = butterfly32_neon(lane[t]);
+        }
+    }
+}
+
+void q1_0_rows_neon(const std::uint8_t* w, std::size_t rb, std::int64_t k, const void* const* act, int nt, int r0,
+                    int r1, float* const* out) {
+    const int nb = static_cast<int>(k / 128);
+    const uint8x16_t bit_mask = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+    const int8x16_t ones = vdupq_n_s8(1);
+    for (int t0 = 0; t0 < nt; t0 += kMaxTokens) {
+        const int nn = std::min(kMaxTokens, nt - t0);
+        for (int r = r0; r < r1; ++r) {
+            float lane[kMaxTokens][32] = {};
+            const std::uint8_t* row = w + static_cast<std::size_t>(r) * rb;
+            for (int b = 0; b < nb; ++b) {
+                const std::uint8_t* blk = row + static_cast<std::size_t>(b) * 18;
+                const float d = half_to_float(rd16(blk));
+                const std::uint8_t* qs = blk + 2;
+                const int bl = b & 7;
+                for (int g = 0; g < 4; ++g) {
+                    const uint8x16_t b0 = vcombine_u8(vdup_n_u8(qs[4 * g + 0]), vdup_n_u8(qs[4 * g + 1]));
+                    const uint8x16_t b1 = vcombine_u8(vdup_n_u8(qs[4 * g + 2]), vdup_n_u8(qs[4 * g + 3]));
+                    const uint8x16_t m0 = vtstq_u8(b0, bit_mask);
+                    const uint8x16_t m1 = vtstq_u8(b1, bit_mask);
+                    const int8x16_t sgn0 = vbslq_s8(m0, ones, vdupq_n_s8(-1));
+                    const int8x16_t sgn1 = vbslq_s8(m1, ones, vdupq_n_s8(-1));
+                    for (int t = 0; t < nn; ++t) {
+                        const ActBlock& a = ab(act[t0 + t])[4 * b + g];
+                        const int isum = dot16_s8(sgn0, vld1q_s8(a.q)) + dot16_s8(sgn1, vld1q_s8(a.q + 16));
+                        float& acc = lane[t][4 * bl + g];
+                        acc = std::fmaf(static_cast<float>(isum), d * a.d, acc);
                     }
                 }
             }
@@ -301,8 +338,15 @@ void iq3_xxs_rows_neon(const std::uint8_t* w, std::size_t rb, std::int64_t k, co
 }  // namespace
 
 const Kernels& neon_kernels() {
-    static const Kernels k = {Tier::Neon, "neon", quant_neon, q4k_rows_neon, q6k_rows_neon,
-                              q8_0_rows_neon, q3k_rows_neon, iq2_xxs_rows_neon, iq3_xxs_rows_neon};
+    const Kernels& sc = scalar_kernels();
+    static const Kernels k = {
+        Tier::Neon, "neon", quant_neon,
+        q4k_rows_neon, q6k_rows_neon, q8_0_rows_neon,
+        sc.q2k, q3k_rows_neon, sc.q5k,
+        iq2_xxs_rows_neon, sc.iq2_xs, sc.iq2_s,
+        iq3_xxs_rows_neon, sc.iq3_s, sc.iq4_xs,
+        sc.mxfp4, sc.nvfp4, q1_0_rows_neon,
+    };
     return k;
 }
 

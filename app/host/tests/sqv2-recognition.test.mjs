@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, rmSync, truncateSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, realpathSync, rmSync, truncateSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -17,7 +17,7 @@ function makeSizedFile(filePath, size) {
 }
 
 test('pickModelsDirectory recognizes .strata model files in legacy models dir', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'strata-weights-'));
+  const dir = mkdtempSync(join(realpathSync(tmpdir()), 'strata-weights-'));
   try {
     const home = join(dir, 'home');
     const sub = join(home, 'models', 'inkling-2-mini');
@@ -68,12 +68,12 @@ test('markLocalFilesOnDisk recognizes Inkling-2-Mini-SQv2-20.strata in Models/in
   }
 });
 
-test('Models UI labels On disk and Set up & load exist in VersionPicker and NativeModels', () => {
+test('Models UI labels On disk and Prepare locally exist in VersionPicker and NativeModels', () => {
   const vp = readFileSync(new URL('../src/components/VersionPicker.tsx', import.meta.url), 'utf8');
   const nm = readFileSync(new URL('../src/components/NativeModels.tsx', import.meta.url), 'utf8');
   assert.match(vp, /"On disk"|'On disk'/);
   assert.match(nm, /"Model files on disk"|'Model files on disk'/);
-  assert.match(nm, /"Set up & load"|'Set up & load'/);
+  assert.match(nm, /'Prepare locally'/);
 });
 
 test('installArgs wires local_files_path into gguf_dir when setting up unregistered on-disk files', () => {

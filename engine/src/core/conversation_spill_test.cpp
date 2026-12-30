@@ -617,6 +617,16 @@ int main() {
             const auto e = sp.find(m.serial);
             check(e && e->live.ids == std::vector<int32_t>({2, 3, 4}), "found by its serial");
             SavedConversation back;
+            // Q4-73 (#8357): default temporary tier also keeps entry + file intact when RAM refuses the read
+            {
+                SessionReadLimits tight;
+                tight.admit = [](uint64_t, std::string& w) { w = "short"; return false; };
+                bool ram_short = false;
+                std::string te;
+                check(!sp.take_serial(m.serial, id, tight, back, te, &ram_short) && ram_short && back.live.ids.empty(),
+                      "temporary tier RAM refusal: no read, reported as short of RAM");
+                check(sp.find(m.serial).has_value() && sp.size() == 6, "temporary tier RAM refusal: entry stays");
+            }
             check(sp.take_serial(m.serial, id, {}, back, err) && back.live.gdn == std::vector<uint8_t>(1 << 18, 2) &&
                   !sp.find(m.serial) && sp.size() == 5, "taken by its serial, byte for byte; it leaves the list");
             check(!sp.take_serial(m.serial, id, {}, back, err) && !sp.drop_serial(m.serial), "a gone serial: nothing");
