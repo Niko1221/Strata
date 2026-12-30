@@ -1862,6 +1862,8 @@ async function api(req, res, path, method, url) {
   /* Expert mode shows what will actually run: the saved tuning's values come with the settings (null when none applies or unreadable). */
   if(nativeSettings&&method==='GET'){const settings=native.settings(nativeSettings[1]);let tuned=null;try{const t=await native.tuneEffective({model:nativeSettings[1],resourceProfile:url.searchParams.get('resourceProfile')||undefined,vision:url.searchParams.get('vision')||undefined});tuned=t.applied?t:null;}catch{tuned=null;}return json(res,200,{...settings,tuned,hints:await native.settingsHints?.(nativeSettings[1])});}
   if(nativeSettings&&method==='PATCH'){const saved=native.save(nativeSettings[1],await readBody(req));Promise.resolve(native.refresh?.(true)).catch(()=>{/* the next poll reads it */});return json(res,200,saved);}   /* the Models page reads the saved choices (Draft layer, Expert skip) from the installed list: read it again, or it shows the old choice until the next poll */
+  const nativeRunSettings=/^\/api\/native\/models\/([a-z0-9_.-]+)\/run-settings$/.exec(path);
+  if(nativeRunSettings&&method==='PATCH'){const saved=native.saveRunSettings(nativeRunSettings[1],await readBody(req));await Promise.resolve(native.refresh?.(true)).catch(()=>{});return json(res,200,{...saved,state:native.state()});}
   const cacheModel=/^\/api\/native\/models\/([a-z0-9_.-]+)\/conversation-cache$/.exec(path);
   if(cacheModel&&method==='GET')return json(res,200,await native.conversationCache(cacheModel[1]));
   if(cacheModel&&method==='POST')return json(res,200,await native.conversationCache(cacheModel[1],await readBody(req)));
