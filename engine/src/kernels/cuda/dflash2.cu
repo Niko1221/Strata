@@ -3381,6 +3381,29 @@ bool df2_sm120_gemm_opt_on() {
     return on;
 }
 
+#ifdef STRATA_Q4_LITE
+bool df2_dev_is_sm89_hw(int dev) {
+    static strata::core::PerDeviceFlag<> sm89_hw;
+    return sm89_hw.get(dev, [](int d) {
+        int maj = 0, mnr = 0;
+        if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) != cudaSuccess ||
+            cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, d) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        return strata::cc_of(maj, mnr) == 89;
+    });
+}
+
+bool df2_sm89_gemm_opt_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_DF2_SM89_GEMM");
+        return e != nullptr && e[0] == '1';
+    }();
+    return on;
+}
+#endif
+
 bool df2_attn_split_opt_on() {
     static const bool on = [] {
         const char* e = std::getenv("STRATA_DF2_ATTN_SPLIT");
@@ -3690,6 +3713,13 @@ static int df2_q4_auto(int rows, int n_in) {
             // <=3072: v31 (down 2048: 10.2 vs 12.3 us), <=6144: v40, >6144: v41 (gate+up 12288: 12.2 vs 14.2/14.3 us).
             return rows <= 3072 ? 31 : rows <= 6144 ? 40 : 41;
         }
+#ifdef STRATA_Q4_LITE
+        if (df2_sm89_gemm_opt_on() && df2_dev_is_sm89_hw(dev)) {
+            // Opt-in STRATA_DF2_SM89_GEMM=1 (0-ULP bitwise identical to v17, STACK:0 LOCAL:0 on sm_89; RTX 4090):
+            // <=640: v21 (kv/akp/sel -25%..-28%), n_in>=6144: v31 (down/fc -19%..-22%), else: v40 (qkv/o/gate+up -6%..-10%).
+            return rows <= 640 ? 21 : n_in >= 6144 ? 31 : 40;
+        }
+#endif
         if (df2_dev_is_sm120(dev)) {
             // Measured RTX 5090 (sm_120) bitwise winners across all 16 Qwen4 & Flash-Next shapes:
             // <=3072: v31 (1w x 1r), <=6144: v40, >6144: v45 (1w x 8r).
@@ -3718,6 +3748,13 @@ static int df2_q8_auto(int rows) {
             // <=3072: v24 (down/qkv/o/akp/sel), >3072: v15 (gate+up 12288: 18.8 vs 21.6/20.4 us).
             return rows <= 3072 ? 24 : 15;
         }
+#ifdef STRATA_Q4_LITE
+        if (df2_sm89_gemm_opt_on() && df2_dev_is_sm89_hw(dev)) {
+            // Opt-in STRATA_DF2_SM89_GEMM=1 (0-ULP bitwise identical to default, STACK:0 LOCAL:0 on sm_89; RTX 4090):
+            // <=3072: v11 (kv/akp/down/qkv/o/fc -3%..-15%), >3072: v20 (gate+up 12288: 29.2 vs 31.1 us, 916 GB/s).
+            return rows <= 3072 ? 11 : 20;
+        }
+#endif
         if (df2_dev_is_sm120(dev)) {
             // Measured RTX 5090 (sm_120) bitwise winners across all 16 Qwen4 & Flash-Next shapes:
             // <=3072: v24 (1w x 1r u2, 0 spill), >3072: v26 (1w x 1r u8, 0 spill; eliminates 12288-row cliff).
