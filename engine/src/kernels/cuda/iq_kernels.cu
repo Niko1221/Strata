@@ -6883,6 +6883,35 @@ void iq_dequant_f16(int t, const void* src, int64_t n, uint16_t* dst, void* stre
 }
 
 namespace {
+#if !defined(__HIPCC__)
+// The IQ4_NL row layout packs sixteen low values and sixteen high
+// values around a shared half scale. Four adjacent lanes own a block.
+// PRMT implements the existing 16-entry lookup on four packed bytes,
+// and each aligned float4 store covers four consecutive output values.
+__device__ __forceinline__ float4 iq4nl_scale_four(unsigned v, float d) {
+    return make_float4(d * int8_t(v), d * int8_t(v >> 8),
+                       d * int8_t(v >> 16), d * int8_t(v >> 24));
+}
+
+__global__ void iq4nl_gather_vec_kernel(const uint8_t* __restrict__ table, size_t row_bytes,
+                                         const int32_t* __restrict__ tokens, int64_t n_embd,
+                                         float* __restrict__ y) {
+    static_assert(QK4_NL == 32 && QK_K == 8 * QK4_NL);
+    const int t = blockIdx.y;
+    const int32_t tok = tokens[t];
+    if (tok < 0) return;
+    const int lane = threadIdx.x;
+    const size_t b = size_t(blockIdx.x) * (QK_K / QK4_NL) + (lane >> 2);
+    const auto* row = reinterpret_cast<const block_iq4_nl*>(table + size_t(tok) * row_bytes);
+    const auto& src = row[b];
+    const int2 v = get_int_from_table_16(get_int_b2(src.qs, lane & 3), kvalues_iq4nl);
+    const float d = float(src.d);
+    auto* dst = reinterpret_cast<float4*>(y + size_t(t) * n_embd + b * QK4_NL);
+    dst[lane & 3] = iq4nl_scale_four(v.x, d);
+    dst[(lane & 3) + 4] = iq4nl_scale_four(v.y, d);
+}
+#endif
+
 __global__ void embed_rows_kernel(int ty, const uint8_t* __restrict__ table, size_t row_bytes,
                                   const int32_t* __restrict__ tokens, int64_t n_embd, float* __restrict__ y) {
     const int64_t t = (int64_t) blockIdx.y;
@@ -6920,6 +6949,16 @@ void iq_embed_rows(int t, const void* table, size_t row_bytes, const int32_t* to
     constexpr int64_t kMaxGridY = 65535;
     for (int64_t t0 = 0; t0 < n_tok; t0 += kMaxGridY) {
         const int64_t nt = std::min<int64_t>(kMaxGridY, n_tok - t0);
+#if !defined(__HIPCC__)
+        static const bool vector_gather = env_int_or("STRATA_IQ4NL_GATHER_VECTOR", 0) == 1;
+        if (vector_gather && t == 20 && (reinterpret_cast<uintptr_t>(out) % alignof(float4)) == 0 &&
+            ((reinterpret_cast<uintptr_t>(table) | row_bytes) % alignof(block_iq4_nl)) == 0) {
+            iq4nl_gather_vec_kernel<<<dim3(unsigned(n_embd / QK_K), unsigned(nt)), 32, 0, (cudaStream_t) stream>>>(
+                (const uint8_t*) table, row_bytes, tokens + t0, n_embd, out + size_t(t0) * size_t(n_embd));
+            check("iq_embed_rows");
+            continue;
+        }
+#endif
         embed_rows_kernel<<<dim3((unsigned) (n_embd / 256), (unsigned) nt), 32, 0, (cudaStream_t) stream>>>(
             t, (const uint8_t*) table, row_bytes, tokens + t0, n_embd, out + (size_t) t0 * (size_t) n_embd);
         check("iq_embed_rows");
