@@ -391,9 +391,10 @@ __global__ void __launch_bounds__(kThreads) hc_mix_split_kernel(const float* __r
     if (threadIdx.x == 0) cnt[t] = 0u;
 }
 
-__global__ void __launch_bounds__(1024, 1) hc_pre_norm_kernel(const float* __restrict__ h, const float* __restrict__ mix,
-                                                              const float* __restrict__ w, int dim, int hc, float eps,
-                                                              float* __restrict__ x) {
+// Keep the arithmetic and reduction order identical for standalone and paired launches.
+__device__ __forceinline__ void hc_pre_norm_body(const float* __restrict__ h, const float* __restrict__ mix,
+                                                  const float* __restrict__ w, int dim, int hc, float eps,
+                                                  float* __restrict__ x) {
     const int t = blockIdx.x;
     h += (size_t) t * hc * dim;
     mix += (size_t) t * 8;
@@ -433,6 +434,12 @@ __global__ void __launch_bounds__(1024, 1) hc_pre_norm_kernel(const float* __res
     }
 }
 
+__global__ void __launch_bounds__(1024, 1) hc_pre_norm_kernel(const float* __restrict__ h, const float* __restrict__ mix,
+                                                              const float* __restrict__ w, int dim, int hc, float eps,
+                                                              float* __restrict__ x) {
+    hc_pre_norm_body(h, mix, w, dim, hc, eps, x);
+}
+
 __global__ void __launch_bounds__(1024) split_norm4_kernel(const float* __restrict__ h, const float* __restrict__ mix,
                                                            const float* __restrict__ w, int dim, int hc, float eps,
                                                            float* __restrict__ x, const float* mixes,
@@ -446,21 +453,7 @@ __global__ void __launch_bounds__(1024) split_norm4_kernel(const float* __restri
             hc_split_body<true>(mixes + (size_t) t * 32, t, threadIdx.x, scale, base, 4, iters, hc_eps, pre, post, comb);
         return;
     }
-    h += (size_t) t * hc * dim;
-    mix += (size_t) t * 8;
-    x += (size_t) t * dim;
-    float r[5];
-    float ss = 0.0f;
-    int n = 0;
-    for (int e = threadIdx.x; e < dim; e += blockDim.x, ++n) {
-        float a = 0.0f;
-        for (int s = 0; s < hc; ++s) a += mix[s] * h[(size_t) s * dim + e];
-        r[n] = a;
-        ss += a * a;
-    }
-    const float inv = rsqrtf(block_sum(ss) / (float) dim + eps);
-    n = 0;
-    for (int e = threadIdx.x; e < dim; e += blockDim.x, ++n) x[e] = w != nullptr ? r[n] * inv * w[e] : r[n];
+    hc_pre_norm_body(h, mix, w, dim, hc, eps, x);
 }
 
 __global__ void hc_post_kernel(const float* __restrict__ y, const float* __restrict__ res,
