@@ -982,14 +982,35 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
         // the elastic K/V: every chunk mapped now; the K/V may later take some of them (and give them back)
         auto r = std::make_unique<VmmRange>();
         if (!r->reserve(want) || !r->map_range(0, r->chunks(), [] { return (VmmChunk) 0; })) {
+#if defined(STRATA_Q4_LITE) && defined(STRATA_USE_HIP)
+            // #12437 / #12569: on ROCm 7.x/10.x Linux gfx1100 (RX 7900 XTX / GRE), mapping thousands of 2 MiB
+            // hipMemCreate chunks can fail with hipErrorOutOfMemory despite plenty of free VRAM. Release any
+            // partial VMM reservation and fall back to a single contiguous hipMalloc so ExpertCache still fits
+            // (xcache.vmm_range() stays null, so --kv-grow cleanly grows from free VRAM without borrowing chunks).
+            r.reset();
+            (void) cudaGetLastError();
+            std::fprintf(stderr, "ExpertCache: HIP VMM mapping %.2f GiB failed (out of memory) with %.2f GiB VRAM free; "
+                                 "falling back to contiguous VRAM allocation (#12437)\n",
+                         (double) want / 1073741824.0, (double) free_b / 1073741824.0);
+            if (cudaMalloc((void**) &base_, (size_t) want) != cudaSuccess) {
+                base_ = nullptr;
+                char buf[256];
+                std::snprintf(buf, sizeof buf, "ExpertCache: cudaMalloc(%.2f GiB) failed after HIP VMM fallback: %s",
+                              (double) want / 1073741824.0, cudaGetErrorString(cudaGetLastError()));
+                err = buf;
+                return false;
+            }
+#else
             char buf[256];
             std::snprintf(buf, sizeof buf, "ExpertCache: mapping %.2f GiB of VRAM failed: out of memory",
                           (double) want / 1073741824.0);
             err = buf;
             return false;
+#endif
+        } else {
+            base_ = r->base();
+            vmm_ = std::move(r);
         }
-        base_ = r->base();
-        vmm_ = std::move(r);
     } else if (cudaMalloc((void**) &base_, (size_t) want) != cudaSuccess) {
         base_ = nullptr;
         char buf[256];
