@@ -195,6 +195,10 @@ __global__ void k_bf16_to_f32(const bf16* __restrict__ a, float* __restrict__ b,
         b[i] = __bfloat162float(a[i]);
 }
 
+#if defined(STRATA_USE_HIP)
+#include "ncx_hip_vision.cuh"
+#endif
+
 inline unsigned grid_for(size_t cnt) { return (unsigned)std::min<size_t>((cnt + 255) / 256, 65535 * 4); }
 
 double now_ms() {
@@ -225,7 +229,7 @@ struct GpuVision {
         QMat wq, wk, wv, wo, w1, w2, w3;
     };
     int dev = 0;
-    bool fp32 = false, tf32 = false;
+    bool fp32 = false, tf32 = false, one_kernel = false;   // one_kernel: the attention of ncx_hip_vision.cuh (RDNA3)
     cublasComputeType_t ctype() const { return (fp32 && tf32) ? CUBLAS_COMPUTE_32F_FAST_TF32 : CUBLAS_COMPUTE_32F; }
     cudaStream_t st = nullptr;
     cublasHandle_t cb = nullptr;
@@ -255,6 +259,9 @@ struct GpuVision {
 
     bool load(const ncx::Pack& pk, std::string& err) {
         VCK(cudaSetDevice(dev));
+#if defined(STRATA_USE_HIP)
+        one_kernel = attn_wmma_device(dev);
+#endif
         VCK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
         VCB(cublasCreate(&cb));
         VCB(cublasSetStream(cb, st));
@@ -403,7 +410,12 @@ struct GpuVision {
             };
             o_img = take((size_t)3 * h * w * 4); o_pt = take((size_t)n * 588 * E); o_hid = take(nd); o_xn = take(nd);
             o_q = take(nd); o_k = take(nd); o_v = take(nd); o_ao = take(nd); o_a = take(nf); o_b = take(nf);
-            o_s = take(nn * cur_hc * 4); o_p = take(nn * cur_hc * E); o_unf = take((size_t)nt * 4 * D * E);
+#if defined(STRATA_USE_HIP)
+            if (one_kernel) o_s = take(attn_pack_bytes(n));
+            else
+#endif
+            { o_s = take(nn * cur_hc * 4); o_p = take(nn * cur_hc * E); }
+            o_unf = take((size_t)nt * 4 * D * E);
             o_mg = take((size_t)nt * D * E); o_ai = take((size_t)nt * 3072 * E); o_yo = take((size_t)nt * 3072 * E);
             o_ob = take((size_t)nt * 3072 * 2);
         };
@@ -413,7 +425,7 @@ struct GpuVision {
             act = nullptr;
             act_bytes = 0;
             cudaError_t me = cudaMalloc(&act, off);
-            while (me == cudaErrorMemoryAllocation && hc > 1) {
+            while (me == cudaErrorMemoryAllocation && hc > 1 && !one_kernel) {
                 (void)cudaGetLastError();
                 hc /= 2;
                 while (hc > 1 && (16 % hc)) --hc;
@@ -457,6 +469,10 @@ struct GpuVision {
             if (!qlinear<T>(L.wq, xn, n, q, err) || !qlinear<T>(L.wk, xn, n, k, err) || !qlinear<T>(L.wv, xn, n, v, err)) return false;
             k_rope<T><<<(n * 1024 + 255) / 256, 256, 0, st>>>(q, n, wp, d_fr);
             k_rope<T><<<(n * 1024 + 255) / 256, 256, 0, st>>>(k, n, wp, d_fr);
+#if defined(STRATA_USE_HIP)
+            if (one_kernel) launch_attn_wmma<T>(q, k, v, n, scale, ao, S, st);
+            else
+#endif
             for (int h0 = 0; h0 < 16; h0 += hc) {
                 VCB(cublasGemmStridedBatchedEx(cb, CUBLAS_OP_T, CUBLAS_OP_N, n, n, 128, &one, k + h0 * 128, dt, 2048, 128, q + h0 * 128,
                                                dt, 2048, 128, &zero, S, CUDA_R_32F, n, (long long)nn, hc, ctype(),
@@ -653,4 +669,57 @@ void ncx_vision_image_tokens(int grid_h, int grid_w, std::vector<int>& ids, std:
         ids.push_back(r + 1 == grid_h ? 13 : 12);
         emb_row.push_back(-1);
     }
+}
+
+bool ncx_vision_attention_check(int dev, double* worst, std::string* why) {
+#if defined(STRATA_USE_HIP)
+    int nd = 0;
+    if (cudaGetDeviceCount(&nd) != cudaSuccess || nd <= dev || !attn_wmma_device(dev)) {
+        (void)cudaGetLastError();
+        *why = "no RDNA3 device";
+        return false;
+    }
+    // one more token than two of the kernel's groups, and scores that grow with the key, so that every block brings a new maximum
+    const int n = 257, D = 2048;
+    std::vector<float> q((size_t)n * D), k(q.size()), v(q.size()), y(q.size());
+    uint32_t s = 1;
+    auto rnd = [&] { s = s * 1664525u + 1013904223u; return (float)(int32_t)s / 2147483648.0f; };
+    for (int i = 0; i < n * D; ++i) q[(size_t)i] = rnd() + 0.2f, k[(size_t)i] = 2.0f * rnd() + 0.01f * (float)(i / D), v[(size_t)i] = 3.0f * rnd();
+    const size_t b = q.size() * 4;
+    float* d = nullptr;
+    cudaStream_t st = nullptr;
+    bool ok = cudaSetDevice(dev) == cudaSuccess && cudaMalloc((void**)&d, b * 4 + attn_pack_bytes(n)) == cudaSuccess && cudaStreamCreate(&st) == cudaSuccess;
+    const float* in[3] = {q.data(), k.data(), v.data()};
+    for (int i = 0; ok && i < 3; ++i) ok = cudaMemcpy(d + i * q.size(), in[i], b, cudaMemcpyHostToDevice) == cudaSuccess;
+    if (ok) {
+        const float scale = 1.0f / std::sqrt(128.0f);
+        launch_attn_wmma<float>(d, d + q.size(), d + 2 * q.size(), n, scale, d + 3 * q.size(), d + 4 * q.size(), st);
+        ok = cudaStreamSynchronize(st) == cudaSuccess && cudaMemcpy(y.data(), d + 3 * q.size(), b, cudaMemcpyDeviceToHost) == cudaSuccess && cudaGetLastError() == cudaSuccess;
+        *worst = 0;
+        std::vector<double> p((size_t)n);
+        for (int h = 0; ok && h < 16; ++h)
+            for (int r = 0; r < n; ++r) {
+                double mx = -1e300, sum = 0;
+                for (int j = 0; j < n; ++j) {
+                    double a = 0;
+                    for (int c = 0; c < 128; ++c) a += (double)q[(size_t)r * D + h * 128 + c] * k[(size_t)j * D + h * 128 + c];
+                    mx = std::max(mx, p[(size_t)j] = a * scale);
+                }
+                for (double& x : p) sum += x = std::exp(x - mx);
+                for (int c = 0; c < 128; ++c) {
+                    double a = 0;
+                    for (int j = 0; j < n; ++j) a += p[(size_t)j] * v[(size_t)j * D + h * 128 + c];
+                    *worst = std::max(*worst, std::fabs(a / sum - y[(size_t)r * D + h * 128 + c]));
+                }
+            }
+    }
+    if (d) cudaFree(d);
+    if (st) cudaStreamDestroy(st);
+    if (!ok) *worst = 1e300, *why = "device error";
+    return true;
+#else
+    (void)dev, (void)worst;
+    *why = "not a HIP build";
+    return false;
+#endif
 }

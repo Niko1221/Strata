@@ -91,6 +91,16 @@ int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "--threads-test") return threads_test();
     if (argc > 1 && std::string(argv[1]) == "--cap-test") return cap_test();
     if (argc > 1 && std::string(argv[1]) == "--attention-test") return attention_test();
+    if (argc > 1 && std::string(argv[1]) == "--gpu-attention-test") {
+        double worst = 0;
+        std::string why;
+        if (!ncx_vision_attention_check(0, &worst, &why)) {
+            std::printf("[gpu-attention-test] SKIP: %s\n", why.c_str());
+            return 77;
+        }
+        std::printf("[gpu-attention-test] largest difference %.2e (limit 5e-03)\n", worst);
+        return worst < 5e-3 ? 0 : 1;
+    }
     std::string pack, image, inf32, dump, dump_in, mode = "auto";
     int th = 0, tw = 0, threads = 0, reps = 3, dev = 0;
     bool fp32 = true, tf32 = false;
