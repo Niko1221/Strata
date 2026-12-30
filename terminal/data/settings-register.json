@@ -113766,6 +113766,39 @@
    "note": "Added via consolidated community Qwen4 PR stack.",
    "retire_after": "",
    "retired_in": ""
+  },
+  {
+   "name": "STRATA_ATTN_PRE75_F16",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/qsa_decode_attn.cu",
+     "line": 445,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "bool",
+   "default_state": false,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "b2074ea4b",
+   "first_date": "2026-12-22",
+   "since": null,
+   "last_commit": "b2074ea4b",
+   "last_date": "2026-12-29",
+   "status": "opt-in",
+   "owner": "",
+   "note": "Opt-in packed-FP16 Q4_0 decode and single-pass prompt attention on HIP (PR #10777).",
+   "retire_after": "",
+   "retired_in": ""
   }
  ],
  "launch_settings": [
