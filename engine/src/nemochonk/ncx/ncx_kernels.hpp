@@ -154,9 +154,9 @@ bool launch_topk_par(const float* scores, int stride, int32_t* topk_out, int pos
                      uint32_t* scratch, size_t scratch_words, cudaStream_t st);
 void launch_topk_det_fast(const float* scores, int stride, int32_t* topk_out, int pos_start, int T, int topk, cudaStream_t st);
 bool launch_topk_det_fast_mb(const float* scores, int stride, int32_t* topk_out, int pos_start, int T, int topk, cudaStream_t st);
-bool launch_mqa_prefill_whole_row(const __nv_bfloat16* q, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
+bool launch_mqa_prefill_whole_row(const __nv_bfloat16* q, const void* k_cache, const void* v_cache,
                                   const int32_t* sparse_idx, int topk, __nv_bfloat16* out,
-                                  int pos_start, int T, int n_heads, int sm_ver, cudaStream_t st);
+                                  int pos_start, int T, int n_heads, int sm_ver, int kv_fmt, cudaStream_t st);
 bool launch_mqa_prefill_whole_row_q8(const __nv_bfloat16* q, const uint8_t* k_cache, const uint8_t* v_cache,
                                      const int32_t* sparse_idx, int topk, __nv_bfloat16* out,
                                      int pos_start, int T, int n_heads, int sm_ver, cudaStream_t st);
