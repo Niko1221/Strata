@@ -142,7 +142,11 @@ StreamImpl* make_stream() {
     { std::lock_guard<std::mutex> lk(g_all_streams_mu); g_all_streams.push_back(s); }
 #endif
     s->q = rt().dev->newCommandQueue();
+#if defined(STRATA_Q4_LITE)
+    if (rt().rs) s->q->addResidencySet(rt().rs);
+#else
     s->q->addResidencySet(rt().rs);
+#endif
     s->tl = rt().dev->newSharedEvent();
     s->tl->setSignaledValue(0);
     return s;
@@ -457,8 +461,15 @@ Error new_alloc(void** p, size_t bytes, bool host) {
         std::lock_guard<std::mutex> lk(r.mu);
         r.by_gpu[a.gpu] = a;
         r.by_cpu[(uintptr_t) a.cpu] = a.gpu;
+#if defined(STRATA_Q4_LITE)
+        if (r.rs) {
+            r.rs->addAllocation(b);
+            r.rs->commit();
+        }
+#else
         r.rs->addAllocation(b);
         r.rs->commit();
+#endif
     }
     *p = host ? (void*) a.cpu : (void*) (uintptr_t) a.gpu;
     return kSuccess;
@@ -479,8 +490,15 @@ Error free_alloc(void* p) {
     const uint64_t g = a->gpu;
     r.by_cpu.erase((uintptr_t) a->cpu);
     r.by_gpu.erase(g);
+#if defined(STRATA_Q4_LITE)
+    if (r.rs) {
+        r.rs->removeAllocation(b);
+        r.rs->commit();
+    }
+#else
     r.rs->removeAllocation(b);
     r.rs->commit();
+#endif
     b->release();
     return kSuccess;
 }
@@ -528,12 +546,20 @@ uint64_t purge_device_allocations(size_t min_bytes) {
     uint64_t n = 0;
     for (auto& [gpu, a] : r.by_gpu) {
         if (a.host || a.purged || a.bytes < min_bytes) continue;
+#if defined(STRATA_Q4_LITE)
+        if (r.rs) r.rs->removeAllocation(a.buf);
+#else
         r.rs->removeAllocation(a.buf);
+#endif
         a.buf->setPurgeableState(MTL::PurgeableStateEmpty);
         a.purged = true;
         n += a.bytes;
     }
+#if defined(STRATA_Q4_LITE)
+    if (r.rs) r.rs->commit();
+#else
     r.rs->commit();
+#endif
     return n;
 }
 
@@ -623,8 +649,15 @@ Error host_register(void* p, size_t bytes, unsigned) {
     std::lock_guard<std::mutex> lk(r.mu);
     r.by_gpu[a.gpu] = a;
     r.by_cpu[(uintptr_t) a.cpu] = a.gpu;
+#if defined(STRATA_Q4_LITE)
+    if (r.rs) {
+        r.rs->addAllocation(b);
+        r.rs->commit();
+    }
+#else
     r.rs->addAllocation(b);
     r.rs->commit();
+#endif
     return kSuccess;
 }
 Error host_unregister(void* p) { return free_alloc(p); }
