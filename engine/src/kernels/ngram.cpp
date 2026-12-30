@@ -49,6 +49,14 @@ namespace {
 /// The A/B arm.  Host-token-path only, so it needs no atomics; see the note on `ple_prefetch_enable`.
 bool g_ple_prefetch = true;
 
+inline bool ple_dedup_enabled() noexcept {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_PLE_DEDUP");
+        return v == nullptr || v[0] != '0';
+    }();
+    return on;
+}
+
 inline void prefetch_row_lines(const uint8_t* p, size_t rb) {
 #if defined(_MSC_VER) && (defined(_M_IX86) || defined(_M_X64))
     _mm_prefetch((const char*) p, _MM_HINT_T0);
@@ -386,6 +394,75 @@ struct PleTable::Impl {
     std::vector<uint32_t> batch_rows;
     uint8_t* batch_out_raw = nullptr;
 #endif
+    // Reusable scratch buffers for gather_raw_direct() (guarded by `mu`): avoids per-chunk heap allocations.
+    std::vector<uint32_t> raw_unique_rows;
+    std::vector<uint32_t> raw_row_map;
+    std::vector<uint32_t> raw_ht_key;
+    std::vector<uint32_t> raw_ht_val;
+    std::vector<uint8_t> raw_dedup_buf;
+    // Builds deduplicated row list and index map in reusable scratch buffers (caller holds `mu`).
+    void build_raw_dedup(const uint32_t* rows, size_t n) {
+        raw_unique_rows.clear();
+        if (raw_unique_rows.capacity() < n) raw_unique_rows.reserve(n);
+        raw_row_map.resize(n);
+        size_t cap = 1024;
+        while (cap < n * 2) cap <<= 1;
+        const uint32_t mask = (uint32_t) (cap - 1);
+        raw_ht_key.assign(cap, 0xFFFFFFFFu);
+        raw_ht_val.assign(cap, 0u);
+        uint32_t sentinel_idx = 0xFFFFFFFFu;
+        for (size_t i = 0; i < n; ++i) {
+            const uint32_t r = rows[i];
+            if (r == 0xFFFFFFFFu) {
+                if (sentinel_idx == 0xFFFFFFFFu) {
+                    sentinel_idx = (uint32_t) raw_unique_rows.size();
+                    raw_unique_rows.push_back(r);
+                }
+                raw_row_map[i] = sentinel_idx;
+                continue;
+            }
+            uint32_t h = (r * 0x9e3779b1u) & mask;
+            for (;;) {
+                const uint32_t k = raw_ht_key[h];
+                if (k == 0xFFFFFFFFu) {
+                    const uint32_t idx = (uint32_t) raw_unique_rows.size();
+                    raw_ht_key[h] = r;
+                    raw_ht_val[h] = idx;
+                    raw_unique_rows.push_back(r);
+                    raw_row_map[i] = idx;
+                    break;
+                }
+                if (k == r) {
+                    raw_row_map[i] = raw_ht_val[h];
+                    break;
+                }
+                h = (h + 1u) & mask;
+            }
+        }
+    }
+    bool gather_raw_direct(const uint32_t* rows, size_t n, size_t row_b, uint8_t* out) {
+        std::string err;
+        if ((ple_dedup_enabled() || strata::core::rdna23_cpu_active()) && n >= 512) {
+            build_raw_dedup(rows, n);
+            raw_dedup_buf.resize(raw_unique_rows.size() * row_b);
+            const auto t = reader.issue(raw_unique_rows.data(), raw_unique_rows.size(), raw_dedup_buf.data());
+            if (!reader.collect(t, err)) {
+                std::fprintf(stderr, "PleTable::gather_raw: %s\n", err.c_str());
+                return false;
+            }
+            for (size_t i = 0; i < n; ++i)
+                std::memcpy(out + i * row_b, raw_dedup_buf.data() + (size_t) raw_row_map[i] * row_b, row_b);
+            bytes_read += (uint64_t) raw_unique_rows.size() * row_b;
+            return true;
+        }
+        const auto t = reader.issue(rows, n, out);
+        if (!reader.collect(t, err)) {
+            std::fprintf(stderr, "PleTable::gather_raw: %s\n", err.c_str());
+            return false;
+        }
+        bytes_read += (uint64_t) n * row_b;
+        return true;
+    }
     bool locked = false;
     bool faulted = false;   // true when --ple-io ram already touched/locked every page in RAM (skip per-row madvise!)
     // the table is shared by the prompt path and the decode windows; they can use it at once (one on a worker thread)
@@ -1338,8 +1415,18 @@ void prefetch_raw_rows(const uint8_t* data, uint64_t n_rows, size_t rb, const ui
 
 bool PleTable::gather_raw_q8_0(const uint32_t* rows, size_t n_tokens, uint8_t* out) const {
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
-    if (impl_->data == nullptr || impl_->fmt->id != PleFormat::Q8_0 || impl_->rb != PLE_ROW_BYTES_Q8_0) return false;
+    if (impl_->fmt->id != PleFormat::Q8_0 || impl_->rb != PLE_ROW_BYTES_Q8_0) return false;
     const size_t n = n_tokens * (size_t) PLE_N_HEADS;
+    if (impl_->mode == PleIo::Direct) {
+        if (n == 0) return true;
+        if (rows == nullptr || out == nullptr || impl_->pending || !impl_->reader.is_open()) return false;
+#if defined(STRATA_Q4_PLE_BATCH_BUILD)
+        if (impl_->batch_pending) return false;
+#endif
+        const_cast<PleTable*>(this)->wait_prefetches();
+        return impl_->gather_raw_direct(rows, n, PLE_ROW_BYTES_Q8_0, out);
+    }
+    if (impl_->data == nullptr) return false;
     if (g_ple_prefetch && !impl_->locked && !impl_->faulted)
         prefetch_raw_rows(impl_->data, impl_->n_rows, PLE_ROW_BYTES_Q8_0, rows, n);
     copy_raw_rows(impl_->data, impl_->n_rows, PLE_ROW_BYTES_Q8_0, rows, n, out);
@@ -1349,8 +1436,18 @@ bool PleTable::gather_raw_q8_0(const uint32_t* rows, size_t n_tokens, uint8_t* o
 
 bool PleTable::gather_raw_bf16(const uint32_t* rows, size_t n_tokens, uint8_t* out) const {
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
-    if (impl_->data == nullptr || impl_->fmt->id != PleFormat::BF16 || impl_->rb != PLE_ROW_BYTES_BF16) return false;
+    if (impl_->fmt->id != PleFormat::BF16 || impl_->rb != PLE_ROW_BYTES_BF16) return false;
     const size_t n = n_tokens * (size_t) PLE_N_HEADS;
+    if (impl_->mode == PleIo::Direct) {
+        if (n == 0) return true;
+        if (rows == nullptr || out == nullptr || impl_->pending || !impl_->reader.is_open()) return false;
+#if defined(STRATA_Q4_PLE_BATCH_BUILD)
+        if (impl_->batch_pending) return false;
+#endif
+        const_cast<PleTable*>(this)->wait_prefetches();
+        return impl_->gather_raw_direct(rows, n, PLE_ROW_BYTES_BF16, out);
+    }
+    if (impl_->data == nullptr) return false;
     if (g_ple_prefetch && !impl_->locked && !impl_->faulted)
         prefetch_raw_rows(impl_->data, impl_->n_rows, PLE_ROW_BYTES_BF16, rows, n);
     copy_raw_rows(impl_->data, impl_->n_rows, PLE_ROW_BYTES_BF16, rows, n, out);
