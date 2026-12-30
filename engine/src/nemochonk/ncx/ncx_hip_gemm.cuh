@@ -709,29 +709,32 @@ __global__ void __launch_bounds__(256, 2) k_gemm_fdot2_64_r2(
 #endif
 }
 
-// Persistent workspace for HIP trunk prefill GEMM
-static int8_t* g_ah = nullptr;
-static float* g_asc = nullptr;
-static _Float16* g_xh = nullptr;
-static size_t g_ah_cap = 0, g_asc_cap = 0, g_xh_cap = 0;
+// Per-device persistent workspace for HIP trunk prefill GEMM (multi-GPU safe for #12376)
+struct HipGemmWs {
+    int8_t* ah = nullptr;
+    float* asc = nullptr;
+    _Float16* xh = nullptr;
+    size_t ah_cap = 0, asc_cap = 0, xh_cap = 0;
+};
+static HipGemmWs g_gemm_ws[16];
 static int g_gemm_wmma_on = 0;  // controlled by arch table / NCX_WMMA_GEMM
-static int g_hip_arch_gen = 0;  // 12 = RDNA4, 11 = RDNA3/3.5, 10 = RDNA2
+static int g_hip_arch_gen[16] = {};  // per-device: 12 = RDNA4, 11 = RDNA3/3.5, 10 = RDNA2
 
 static int hip_arch_gen() {
-    if (g_hip_arch_gen != 0) return g_hip_arch_gen;
     int dev = 0;
-    cudaGetDevice(&dev);
+    if (cudaGetDevice(&dev) != cudaSuccess) return -1;
+    const int idx = dev & 15;
+    if (g_hip_arch_gen[idx] != 0) return g_hip_arch_gen[idx];
     cudaDeviceProp p{};
+    int gval = -1;
     if (cudaGetDeviceProperties(&p, dev) == cudaSuccess) {
         const std::string g = p.gcnArchName;
-        if (g.rfind("gfx120", 0) == 0) g_hip_arch_gen = 12;
-        else if (g.rfind("gfx11", 0) == 0) g_hip_arch_gen = 11;
-        else if (g.rfind("gfx103", 0) == 0) g_hip_arch_gen = 10;
-        else g_hip_arch_gen = -1;
-    } else {
-        g_hip_arch_gen = -1;
+        if (g.rfind("gfx120", 0) == 0) gval = 12;
+        else if (g.rfind("gfx11", 0) == 0) gval = 11;
+        else if (g.rfind("gfx103", 0) == 0) gval = 10;
     }
-    return g_hip_arch_gen;
+    g_hip_arch_gen[idx] = gval;
+    return gval;
 }
 
 template <int CODE, typename OutT>
@@ -739,49 +742,52 @@ static bool launch_hip_gemm_impl(
     const void* w_raw, const float* w_sc, const uint16_t* w_sd, const uint32_t* w_su,
     const __nv_bfloat16* x, int M, int N, int K, bool fwht, bool act, float clamp_scale, OutT* y, cudaStream_t st) {
     if (!g_gemm_wmma_on || M <= 8 || (K % 128) != 0 || (N % 16) != 0) return false;
+    int dev = 0;
+    (void)cudaGetDevice(&dev);
+    auto& ws = g_gemm_ws[dev & 15];
     const int gen = hip_arch_gen();
     if (gen == 12 || gen == 11) {
         const size_t need_a = (size_t)M * K;
         const size_t need_s = (size_t)M * (K >> 7) * sizeof(float);
-        if (need_a > g_ah_cap || need_s > g_asc_cap) {
-            if (g_ah) cudaFree(g_ah);
-            if (g_asc) cudaFree(g_asc);
-            g_ah = nullptr; g_asc = nullptr; g_ah_cap = g_asc_cap = 0;
-            if (cudaMalloc(&g_ah, need_a) != cudaSuccess || cudaMalloc(&g_asc, need_s) != cudaSuccess) {
+        if (need_a > ws.ah_cap || need_s > ws.asc_cap) {
+            if (ws.ah) cudaFree(ws.ah);
+            if (ws.asc) cudaFree(ws.asc);
+            ws.ah = nullptr; ws.asc = nullptr; ws.ah_cap = ws.asc_cap = 0;
+            if (cudaMalloc(&ws.ah, need_a) != cudaSuccess || cudaMalloc(&ws.asc, need_s) != cudaSuccess) {
                 (void)cudaGetLastError();
-                if (g_ah) { cudaFree(g_ah); g_ah = nullptr; }
-                if (g_asc) { cudaFree(g_asc); g_asc = nullptr; }
+                if (ws.ah) { cudaFree(ws.ah); ws.ah = nullptr; }
+                if (ws.asc) { cudaFree(ws.asc); ws.asc = nullptr; }
                 return false;
             }
-            g_ah_cap = need_a; g_asc_cap = need_s;
+            ws.ah_cap = need_a; ws.asc_cap = need_s;
         }
-        if (act) k_hip_xq_i8<true><<<dim3(K / 128, M), 32, 0, st>>>(x, K, fwht ? 1 : 0, clamp_scale, g_ah, g_asc);
-        else k_hip_xq_i8<false><<<dim3(K / 128, M), 32, 0, st>>>(x, K, fwht ? 1 : 0, clamp_scale, g_ah, g_asc);
+        if (act) k_hip_xq_i8<true><<<dim3(K / 128, M), 32, 0, st>>>(x, K, fwht ? 1 : 0, clamp_scale, ws.ah, ws.asc);
+        else k_hip_xq_i8<false><<<dim3(K / 128, M), 32, 0, st>>>(x, K, fwht ? 1 : 0, clamp_scale, ws.ah, ws.asc);
 
         if (M <= 16) {
             dim3 grid((unsigned)((N + 63) / 64), (unsigned)((M + 15) / 16));
-            k_gemm_i8_wmma_16x64<CODE, OutT><<<grid, 128, 0, st>>>(w_raw, w_sc, w_sd, w_su, g_ah, g_asc, M, N, K, y);
+            k_gemm_i8_wmma_16x64<CODE, OutT><<<grid, 128, 0, st>>>(w_raw, w_sc, w_sd, w_su, ws.ah, ws.asc, M, N, K, y);
         } else if (M >= 128 && N >= 128 && (((N + 127) / 128) * ((M + 127) / 128) >= 64)) {
             dim3 grid((unsigned)((N + 127) / 128), (unsigned)((M + 127) / 128));
-            k_gemm_i8_wmma_128<CODE, OutT><<<grid, 256, 0, st>>>(w_raw, w_sc, w_sd, w_su, g_ah, g_asc, M, N, K, y);
+            k_gemm_i8_wmma_128<CODE, OutT><<<grid, 256, 0, st>>>(w_raw, w_sc, w_sd, w_su, ws.ah, ws.asc, M, N, K, y);
         } else {
             dim3 grid((unsigned)((N + 63) / 64), (unsigned)((M + 63) / 64));
-            k_gemm_i8_wmma_64<CODE, OutT><<<grid, 128, 0, st>>>(w_raw, w_sc, w_sd, w_su, g_ah, g_asc, M, N, K, y);
+            k_gemm_i8_wmma_64<CODE, OutT><<<grid, 128, 0, st>>>(w_raw, w_sc, w_sd, w_su, ws.ah, ws.asc, M, N, K, y);
         }
         return true;
     }
     if (gen == 10) {
         const size_t need_h = (size_t)M * K * sizeof(_Float16);
-        if (need_h > g_xh_cap) {
-            if (g_xh) cudaFree(g_xh);
-            g_xh = nullptr; g_xh_cap = 0;
-            if (cudaMalloc(&g_xh, need_h) != cudaSuccess) { (void)cudaGetLastError(); return false; }
-            g_xh_cap = need_h;
+        if (need_h > ws.xh_cap) {
+            if (ws.xh) cudaFree(ws.xh);
+            ws.xh = nullptr; ws.xh_cap = 0;
+            if (cudaMalloc(&ws.xh, need_h) != cudaSuccess) { (void)cudaGetLastError(); return false; }
+            ws.xh_cap = need_h;
         }
-        if (act) k_hip_xh_f16<true><<<dim3(K / 128, M), 32, 0, st>>>(x, K, fwht ? 1 : 0, clamp_scale, g_xh);
-        else k_hip_xh_f16<false><<<dim3(K / 128, M), 32, 0, st>>>(x, K, fwht ? 1 : 0, clamp_scale, g_xh);
+        if (act) k_hip_xh_f16<true><<<dim3(K / 128, M), 32, 0, st>>>(x, K, fwht ? 1 : 0, clamp_scale, ws.xh);
+        else k_hip_xh_f16<false><<<dim3(K / 128, M), 32, 0, st>>>(x, K, fwht ? 1 : 0, clamp_scale, ws.xh);
         dim3 grid((unsigned)((N + 63) / 64), (unsigned)((M + 63) / 64));
-        k_gemm_fdot2_64_r2<CODE, OutT><<<grid, 256, 0, st>>>(w_raw, w_sc, w_sd, w_su, g_xh, M, N, K, y);
+        k_gemm_fdot2_64_r2<CODE, OutT><<<grid, 256, 0, st>>>(w_raw, w_sc, w_sd, w_su, ws.xh, M, N, K, y);
         return true;
     }
     return false;

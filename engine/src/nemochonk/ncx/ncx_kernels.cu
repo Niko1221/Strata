@@ -2651,10 +2651,11 @@ void hip_iq_init_act_buf() {
     hipiq::init_act_buf();
 }
 void hip_iq_dump_w2_zstat() {
-    if (!hipiq::g_act_buf.w2_zstat) return;
+    auto& ab = hipiq::cur_act_buf();
+    if (!ab.w2_zstat) return;
     uint64_t h[2] = {0, 0};
     cudaDeviceSynchronize();
-    cudaMemcpy(h, hipiq::g_act_buf.w2_zstat, sizeof(h), cudaMemcpyDeviceToHost);
+    cudaMemcpy(h, ab.w2_zstat, sizeof(h), cudaMemcpyDeviceToHost);
     if (h[1] > 0) {
         std::fprintf(stderr, "[p24] W2 activation zero-fraction: %llu / %llu = %.2f%%\n",
                      (unsigned long long)h[0], (unsigned long long)h[1], 100.0 * (double)h[0] / (double)h[1]);

@@ -1106,20 +1106,23 @@ __device__ __forceinline__ int dsa_wmma_row(int hi, int i) { return 2 * i + hi; 
 #endif
 
 inline int dsa_hip_arch_gen() {
-    static const int gen = []() -> int {
-        int dev = 0;
-        hipDeviceProp_t prop{};
-        if (hipGetDevice(&dev) != hipSuccess || hipGetDeviceProperties(&prop, dev) != hipSuccess) return 0;
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess) return 0;
+    const int idx = dev & 15;
+    static int gens[16] = {};
+    if (gens[idx] != 0) return gens[idx] > 0 ? gens[idx] : 0;
+    hipDeviceProp_t prop{};
+    int gval = -1;
+    if (hipGetDeviceProperties(&prop, dev) == hipSuccess && prop.gcnArchName) {
         const char* g = prop.gcnArchName;
-        if (!g) return 0;
         if (g[0] == 'g' && g[1] == 'f' && g[2] == 'x') {
-            if (g[3] == '1' && g[4] == '2') return 12;
-            if (g[3] == '1' && g[4] == '1') return 11;
-            if (g[3] == '1' && g[4] == '0') return 10;
+            if (g[3] == '1' && g[4] == '2') gval = 12;
+            else if (g[3] == '1' && g[4] == '1') gval = 11;
+            else if (g[3] == '1' && g[4] == '0') gval = 10;
         }
-        return 0;
-    }();
-    return gen;
+    }
+    gens[idx] = gval;
+    return gval > 0 ? gval : 0;
 }
 
 // High-throughput 32(Q) x 64(K) 4-warp Wave32 BF16 WMMA DSA indexer score kernel (gfx11 & gfx12).
@@ -1984,7 +1987,12 @@ struct HipFilterBuf {
         return true;
     }
 };
-static HipFilterBuf g_hip_flt;
+static HipFilterBuf g_hip_flt_devs[16];
+inline HipFilterBuf& cur_hip_flt() {
+    int dev = 0;
+    (void)hipGetDevice(&dev);
+    return g_hip_flt_devs[dev & 15];
+}
 #endif  // STRATA_USE_HIP
 
 static bool launch_dsa_indexer_topk_filtered_impl(
@@ -2003,24 +2011,25 @@ static bool launch_dsa_indexer_topk_filtered_impl(
     // Reuse score_scratch: cand_cap pairs of (uint32_t idx, uint32_t ord) per query row = 2 * cand_cap uint32_t/row
     const int cand_cap = (int)std::min<size_t>(32768u, score_scratch_elems / (size_t)(2 * T));
     if (cand_cap < 8192 || (size_t)T * (size_t)n_coarse > score_scratch_elems) return false;
-    if (!g_hip_flt.ensure(T)) return false;
+    auto& flt = cur_hip_flt();
+    if (!flt.ensure(T)) return false;
 
     const float w_scale = 1.0f / sqrtf((float)(idx_dim * idx_heads));
     // Stage 1: coarse 1/16th score scan + exact lower bound tau_ord[0..T-1]
     k_dsa_coarse_scores_hip_wmma<<<dim3((T + 31) / 32, (n_coarse + 63) / 64), 128, 0, st>>>(
         q_idx, w_idx, idx_k_cache, score_scratch, pos_start, T, n_coarse, idx_heads, w_scale);
-    k_dsa_coarse_bound<<<T, 256, 0, st>>>(score_scratch, n_coarse, pos_start, topk, g_hip_flt.tau, g_hip_flt.cnts);
+    k_dsa_coarse_bound<<<T, 256, 0, st>>>(score_scratch, n_coarse, pos_start, topk, flt.tau, flt.cnts);
     // Stage 2: filtered full WMMA scan emitting only score >= tau into score_scratch
     uint32_t* cand_idx = reinterpret_cast<uint32_t*>(score_scratch);
     uint32_t* cand_ord = cand_idx + (size_t)T * (size_t)cand_cap;
     k_dsa_scores_filter_hip_wmma<<<dim3((T + 31) / 32, (max_kv + 63) / 64), 128, 0, st>>>(
-        q_idx, w_idx, idx_k_cache, g_hip_flt.tau, cand_idx, cand_ord, g_hip_flt.cnts,
+        q_idx, w_idx, idx_k_cache, flt.tau, cand_idx, cand_ord, flt.cnts,
         cand_cap, pos_start, T, idx_heads, w_scale);
     // Stage 3: extract exact top-2048 from compact candidate lists
-    cudaMemsetAsync(g_hip_flt.ovf, 0, sizeof(uint32_t), st);
-    k_dsa_topk_from_cands<<<T, 256, 0, st>>>(cand_idx, cand_ord, g_hip_flt.cnts, cand_cap, topk, topk_out, g_hip_flt.ovf);
+    cudaMemsetAsync(flt.ovf, 0, sizeof(uint32_t), st);
+    k_dsa_topk_from_cands<<<T, 256, 0, st>>>(cand_idx, cand_ord, flt.cnts, cand_cap, topk, topk_out, flt.ovf);
     uint32_t ovf = 0;
-    cudaMemcpyAsync(&ovf, g_hip_flt.ovf, sizeof(uint32_t), cudaMemcpyDeviceToHost, st);
+    cudaMemcpyAsync(&ovf, flt.ovf, sizeof(uint32_t), cudaMemcpyDeviceToHost, st);
     cudaStreamSynchronize(st);
     return ovf == 0u;
 #else

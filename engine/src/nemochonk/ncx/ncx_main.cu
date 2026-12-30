@@ -7946,9 +7946,23 @@ void Engine::forward(const int* ids, int T) {
                 else bf16_linear(d_shortcut, l.down, d_latent, T, LAT, H);
             }
             if (peer) {
+#if defined(STRATA_USE_HIP)
+                if (pack.iq_experts()) {
+                    const auto& dm = h_tab_meta[(size_t)l.moe_slot * NEXP];
+                    ncx::set_gguf_iq_layer_codes(dm.c1, dm.c2, nullptr);
+                }
+#endif
                 peer->dispatch(l.moe_slot, T, d_topk_ids, d_topk_wts, d_latent, CLAMP, st);  // GPU1 starts now, finish() below joins it
                 if (!tier.full) run_moe_pool(l, T);
-                else peer->run_local(l.moe_slot, T, d_topk_ids, d_latent, CLAMP, d_e8p, xs, st);
+                else {
+#if defined(STRATA_USE_HIP)
+                    if (pack.iq_experts()) {
+                        const auto& dm = h_tab_meta[(size_t)l.moe_slot * NEXP];
+                        ncx::set_gguf_iq_layer_codes(dm.c1, dm.c2, hip_colw2_layer_ptrs(l.moe_slot));
+                    }
+#endif
+                    peer->run_local(l.moe_slot, T, d_topk_ids, d_latent, CLAMP, d_e8p, xs, st);
+                }
             } else if (layer_ov) {
                 if (!ncx::sm120::overlap_launch_layer(l.moe_slot, d_router, d_latent, d_zroute, st)) {
                     std::fprintf(stderr, "[ncx-sm120] OverlappedMoe launch failed on layer %d; falling back to pool path\n", l.moe_slot);

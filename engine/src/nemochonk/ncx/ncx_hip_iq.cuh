@@ -385,13 +385,19 @@ struct HipActBuf {
         return true;
     }
 };
-static HipActBuf g_act_buf;
+static HipActBuf g_act_bufs[16];
+inline HipActBuf& cur_act_buf() {
+    int dev = 0;
+    (void)cudaGetDevice(&dev);
+    return g_act_bufs[dev & 15];
+}
 
 inline void init_act_buf() {
-    (void)g_act_buf.ensure();
-    if (std::getenv("NCX_W2_ZERO_STAT") && std::atoi(std::getenv("NCX_W2_ZERO_STAT")) != 0 && !g_act_buf.w2_zstat) {
-        if (cudaMalloc(&g_act_buf.w2_zstat, 2 * sizeof(uint64_t)) == cudaSuccess) {
-            cudaMemset(g_act_buf.w2_zstat, 0, 2 * sizeof(uint64_t));
+    auto& ab = cur_act_buf();
+    (void)ab.ensure();
+    if (std::getenv("NCX_W2_ZERO_STAT") && std::atoi(std::getenv("NCX_W2_ZERO_STAT")) != 0 && !ab.w2_zstat) {
+        if (cudaMalloc(&ab.w2_zstat, 2 * sizeof(uint64_t)) == cudaSuccess) {
+            cudaMemset(ab.w2_zstat, 0, 2 * sizeof(uint64_t));
         } else {
             (void)cudaGetLastError();
         }
@@ -706,19 +712,20 @@ inline void dispatch_gemv_iq_mt(const uint8_t* raw, const __nv_bfloat16* x, int 
     const int ldy = ld_y > 0 ? ld_y : N;
     const dim3 grid(static_cast<unsigned>((N + 8 * RW - 1) / (8 * RW)));
     static const bool preq_on = !std::getenv("NCX_HIP_PREQ") || std::atoi(std::getenv("NCX_HIP_PREQ")) != 0;
-    if (preq_on && K <= 12288 && M <= 8 && g_act_buf.xq && g_act_buf.xsc) {
-        if (!x_prequant) k_quant_x_hip<ACT><<<M * (K >> 8), 32, 0, st>>>(x, M, K, cs, g_act_buf.xq, g_act_buf.xsc);
+    auto& ab = cur_act_buf();
+    if (preq_on && K <= 12288 && M <= 8 && ab.xq && ab.xsc) {
+        if (!x_prequant) k_quant_x_hip<ACT><<<M * (K >> 8), 32, 0, st>>>(x, M, K, cs, ab.xq, ab.xsc);
         if (K <= 3072) {
-            if (M == 1) k_gemv_iq_hip_fast3k<CODE, 1, RW, OutT><<<grid, 256, 0, st>>>(raw, g_act_buf.xq, g_act_buf.xsc, M, N, K, y, ldy, y_off);
-            else if (M == 2) k_gemv_iq_hip_fast3k<CODE, 2, RW, OutT><<<grid, 256, 0, st>>>(raw, g_act_buf.xq, g_act_buf.xsc, M, N, K, y, ldy, y_off);
-            else if (M <= 4) k_gemv_iq_hip_fast3k<CODE, 4, RW, OutT><<<grid, 256, 0, st>>>(raw, g_act_buf.xq, g_act_buf.xsc, M, N, K, y, ldy, y_off);
-            else k_gemv_iq_hip_fast3k<CODE, 8, RW, OutT><<<grid, 256, 0, st>>>(raw, g_act_buf.xq, g_act_buf.xsc, M, N, K, y, ldy, y_off);
+            if (M == 1) k_gemv_iq_hip_fast3k<CODE, 1, RW, OutT><<<grid, 256, 0, st>>>(raw, ab.xq, ab.xsc, M, N, K, y, ldy, y_off);
+            else if (M == 2) k_gemv_iq_hip_fast3k<CODE, 2, RW, OutT><<<grid, 256, 0, st>>>(raw, ab.xq, ab.xsc, M, N, K, y, ldy, y_off);
+            else if (M <= 4) k_gemv_iq_hip_fast3k<CODE, 4, RW, OutT><<<grid, 256, 0, st>>>(raw, ab.xq, ab.xsc, M, N, K, y, ldy, y_off);
+            else k_gemv_iq_hip_fast3k<CODE, 8, RW, OutT><<<grid, 256, 0, st>>>(raw, ab.xq, ab.xsc, M, N, K, y, ldy, y_off);
             return;
         }
-        if (M == 1) k_gemv_iq_hip_fast_tiled<CODE, 1, RW, OutT><<<grid, 256, 0, st>>>(raw, g_act_buf.xq, g_act_buf.xsc, M, N, K, y, ldy, y_off);
-        else if (M == 2) k_gemv_iq_hip_fast_tiled<CODE, 2, RW, OutT><<<grid, 256, 0, st>>>(raw, g_act_buf.xq, g_act_buf.xsc, M, N, K, y, ldy, y_off);
-        else if (M <= 4) k_gemv_iq_hip_fast_tiled<CODE, 4, RW, OutT><<<grid, 256, 0, st>>>(raw, g_act_buf.xq, g_act_buf.xsc, M, N, K, y, ldy, y_off);
-        else k_gemv_iq_hip_fast_tiled<CODE, 8, RW, OutT><<<grid, 256, 0, st>>>(raw, g_act_buf.xq, g_act_buf.xsc, M, N, K, y, ldy, y_off);
+        if (M == 1) k_gemv_iq_hip_fast_tiled<CODE, 1, RW, OutT><<<grid, 256, 0, st>>>(raw, ab.xq, ab.xsc, M, N, K, y, ldy, y_off);
+        else if (M == 2) k_gemv_iq_hip_fast_tiled<CODE, 2, RW, OutT><<<grid, 256, 0, st>>>(raw, ab.xq, ab.xsc, M, N, K, y, ldy, y_off);
+        else if (M <= 4) k_gemv_iq_hip_fast_tiled<CODE, 4, RW, OutT><<<grid, 256, 0, st>>>(raw, ab.xq, ab.xsc, M, N, K, y, ldy, y_off);
+        else k_gemv_iq_hip_fast_tiled<CODE, 8, RW, OutT><<<grid, 256, 0, st>>>(raw, ab.xq, ab.xsc, M, N, K, y, ldy, y_off);
         return;
     }
     if (M == 1) k_gemv_iq_hip<CODE, 1, RW, ACT, OutT><<<grid, 256, 0, st>>>(raw, x, M, N, K, cs, y, ldy, y_off);
@@ -730,11 +737,12 @@ inline void dispatch_gemv_iq_mt(const uint8_t* raw, const __nv_bfloat16* x, int 
 template <int CODE>
 inline void dispatch_gemv_iq_grp(const GdpIqGroup& grp, int M, int K, __nv_bfloat16* y, int ld_y, cudaStream_t st) {
     constexpr int RW = 2;
+    auto& ab = cur_act_buf();
     const dim3 grid(static_cast<unsigned>((grp.total_n + 8 * RW - 1) / (8 * RW)));
-    if (M == 1) k_gemv_iq_hip_fast3k_grp<CODE, 1, RW><<<grid, 256, 0, st>>>(grp, g_act_buf.xq, g_act_buf.xsc, M, K, y, ld_y);
-    else if (M == 2) k_gemv_iq_hip_fast3k_grp<CODE, 2, RW><<<grid, 256, 0, st>>>(grp, g_act_buf.xq, g_act_buf.xsc, M, K, y, ld_y);
-    else if (M <= 4) k_gemv_iq_hip_fast3k_grp<CODE, 4, RW><<<grid, 256, 0, st>>>(grp, g_act_buf.xq, g_act_buf.xsc, M, K, y, ld_y);
-    else k_gemv_iq_hip_fast3k_grp<CODE, 8, RW><<<grid, 256, 0, st>>>(grp, g_act_buf.xq, g_act_buf.xsc, M, K, y, ld_y);
+    if (M == 1) k_gemv_iq_hip_fast3k_grp<CODE, 1, RW><<<grid, 256, 0, st>>>(grp, ab.xq, ab.xsc, M, K, y, ld_y);
+    else if (M == 2) k_gemv_iq_hip_fast3k_grp<CODE, 2, RW><<<grid, 256, 0, st>>>(grp, ab.xq, ab.xsc, M, K, y, ld_y);
+    else if (M <= 4) k_gemv_iq_hip_fast3k_grp<CODE, 4, RW><<<grid, 256, 0, st>>>(grp, ab.xq, ab.xsc, M, K, y, ld_y);
+    else k_gemv_iq_hip_fast3k_grp<CODE, 8, RW><<<grid, 256, 0, st>>>(grp, ab.xq, ab.xsc, M, K, y, ld_y);
 }
 
 template <int CODE, int MT, int RW>
@@ -882,23 +890,25 @@ template <int CODE>
 inline void dispatch_gemv_iq_argmax_mt(const uint8_t* raw, const __nv_bfloat16* x, int M, int N, int K,
                                        float* scratch_f32, int32_t* out_id, float* out_val, cudaStream_t st) {
     constexpr int RW = 2;
+    auto& ab = cur_act_buf();
     const int n_blk = (N + 8 * RW - 1) / (8 * RW);
-    k_quant_x_hip<false><<<M * (K >> 8), 32, 0, st>>>(x, M, K, 0.0f, g_act_buf.xq, g_act_buf.xsc);
+    k_quant_x_hip<false><<<M * (K >> 8), 32, 0, st>>>(x, M, K, 0.0f, ab.xq, ab.xsc);
     float* blk_val = scratch_f32;
     int32_t* blk_id = reinterpret_cast<int32_t*>(scratch_f32 + static_cast<size_t>(M) * n_blk);
     const dim3 grid(static_cast<unsigned>(n_blk));
-    if (M == 1)      k_gemv_iq_hip_fast3k_argmax<CODE, 1, RW><<<grid, 256, 0, st>>>(raw, g_act_buf.xq, g_act_buf.xsc, M, N, K, blk_val, blk_id, n_blk);
-    else if (M == 2) k_gemv_iq_hip_fast3k_argmax<CODE, 2, RW><<<grid, 256, 0, st>>>(raw, g_act_buf.xq, g_act_buf.xsc, M, N, K, blk_val, blk_id, n_blk);
-    else if (M <= 4) k_gemv_iq_hip_fast3k_argmax<CODE, 4, RW><<<grid, 256, 0, st>>>(raw, g_act_buf.xq, g_act_buf.xsc, M, N, K, blk_val, blk_id, n_blk);
-    else if (M == 5) k_gemv_iq_hip_fast3k_argmax<CODE, 5, RW><<<grid, 256, 0, st>>>(raw, g_act_buf.xq, g_act_buf.xsc, M, N, K, blk_val, blk_id, n_blk);
-    else if (M == 6) k_gemv_iq_hip_fast3k_argmax<CODE, 6, RW><<<grid, 256, 0, st>>>(raw, g_act_buf.xq, g_act_buf.xsc, M, N, K, blk_val, blk_id, n_blk);
-    else             k_gemv_iq_hip_fast3k_argmax<CODE, 8, RW><<<grid, 256, 0, st>>>(raw, g_act_buf.xq, g_act_buf.xsc, M, N, K, blk_val, blk_id, n_blk);
+    if (M == 1)      k_gemv_iq_hip_fast3k_argmax<CODE, 1, RW><<<grid, 256, 0, st>>>(raw, ab.xq, ab.xsc, M, N, K, blk_val, blk_id, n_blk);
+    else if (M == 2) k_gemv_iq_hip_fast3k_argmax<CODE, 2, RW><<<grid, 256, 0, st>>>(raw, ab.xq, ab.xsc, M, N, K, blk_val, blk_id, n_blk);
+    else if (M <= 4) k_gemv_iq_hip_fast3k_argmax<CODE, 4, RW><<<grid, 256, 0, st>>>(raw, ab.xq, ab.xsc, M, N, K, blk_val, blk_id, n_blk);
+    else if (M == 5) k_gemv_iq_hip_fast3k_argmax<CODE, 5, RW><<<grid, 256, 0, st>>>(raw, ab.xq, ab.xsc, M, N, K, blk_val, blk_id, n_blk);
+    else if (M == 6) k_gemv_iq_hip_fast3k_argmax<CODE, 6, RW><<<grid, 256, 0, st>>>(raw, ab.xq, ab.xsc, M, N, K, blk_val, blk_id, n_blk);
+    else             k_gemv_iq_hip_fast3k_argmax<CODE, 8, RW><<<grid, 256, 0, st>>>(raw, ab.xq, ab.xsc, M, N, K, blk_val, blk_id, n_blk);
     k_reduce_blk_argmax<<<M, 256, 0, st>>>(blk_val, blk_id, n_blk, out_id, out_val);
 }
 
 inline bool launch_gemv_iq_argmax_hip(int code, const uint8_t* raw, const __nv_bfloat16* x, int M, int N, int K,
                                       float* scratch_f32, int32_t* out_id, float* out_val, cudaStream_t st) {
-    if (M < 1 || M > 8 || K > 3072 || (K & 255) != 0 || !scratch_f32 || !g_act_buf.xq || !g_act_buf.xsc) return false;
+    auto& ab = cur_act_buf();
+    if (M < 1 || M > 8 || K > 3072 || (K & 255) != 0 || !scratch_f32 || !ab.xq || !ab.xsc) return false;
     switch (code) {
         case DC_IQ1_S:     dispatch_gemv_iq_argmax_mt<DC_IQ1_S>(raw, x, M, N, K, scratch_f32, out_id, out_val, st);     return true;
         case DC_IQ1_M:     dispatch_gemv_iq_argmax_mt<DC_IQ1_M>(raw, x, M, N, K, scratch_f32, out_id, out_val, st);     return true;
@@ -993,8 +1003,9 @@ inline void launch_gdp_in_iq6_hip(
     const __nv_bfloat16* x, int M, int K, __nv_bfloat16* dst, cudaStream_t st) {
     const int ld_y = ns[0] + ns[1] + ns[2] + ns[3] + n_decay + n_beta;
     static const bool preq_on = !std::getenv("NCX_HIP_PREQ") || std::atoi(std::getenv("NCX_HIP_PREQ")) != 0;
-    const bool preq = preq_on && K <= 3072 && M <= 8 && g_act_buf.xq && g_act_buf.xsc;
-    if (preq) k_quant_x_hip<false><<<M * (K >> 8), 32, 0, st>>>(x, M, K, 0.0f, g_act_buf.xq, g_act_buf.xsc);
+    auto& ab = cur_act_buf();
+    const bool preq = preq_on && K <= 3072 && M <= 8 && ab.xq && ab.xsc;
+    if (preq) k_quant_x_hip<false><<<M * (K >> 8), 32, 0, st>>>(x, M, K, 0.0f, ab.xq, ab.xsc);
     const int offs[4] = {0, ns[0], ns[0] + ns[1], ns[0] + ns[1] + ns[2]};
     const bool aligned16 = ((ns[0] | ns[1] | ns[2] | ns[3]) & 15) == 0;
     if (preq && aligned16) {
@@ -2052,9 +2063,9 @@ __global__ void __launch_bounds__(256, 2) k_expert_iq_w2_r2_hip(
 // ============================================================================
 // 6. Host Dispatchers (per-layer compile-time code dispatch -> 0 runtime switch in kernels!)
 // ============================================================================
-static int g_iq_layer_c1 = 0;
-static int g_iq_layer_c2 = 0;
-static const uint8_t* const* g_iq_layer_colw2 = nullptr;
+static thread_local int g_iq_layer_c1 = 0;
+static thread_local int g_iq_layer_c2 = 0;
+static thread_local const uint8_t* const* g_iq_layer_colw2 = nullptr;
 
 inline void set_layer_codes(int c1, int c2, const uint8_t* const* colw2_ptrs = nullptr) {
     g_iq_layer_c1 = c1;
@@ -2217,7 +2228,12 @@ struct IqGrpBuf {
     int cap1 = 0;
     int cap2 = 0;
 };
-static IqGrpBuf g_iq_grp;
+static IqGrpBuf g_iq_grps[16];
+inline IqGrpBuf& cur_iq_grp() {
+    int dev = 0;
+    (void)cudaGetDevice(&dev);
+    return g_iq_grps[dev & 15];
+}
 
 inline bool try_launch_expert_pairs_iq_hip(
     const ExpDesc* tab, const int* d_ids, const int* d_pairs, int np, int K10, float clamp_scale,
@@ -2233,7 +2249,7 @@ inline bool try_launch_expert_pairs_iq_hip(
         c1 != DC_Q4_K && c2 != DC_Q4_K) {
         const int gen = hip_grouped_arch_gen();
         if (gen == 11 || gen == 12) {
-            auto& gs = g_iq_grp;
+            auto& gs = cur_iq_grp();
             const int need2 = 512 + (np + 15) / 16;
             if (np > gs.cap1) {
                 if (gs.order) cudaFree(gs.order);
@@ -2268,7 +2284,7 @@ inline bool try_launch_expert_pairs_iq_hip(
                 return true;
             }
         } else if (gen == 10) {
-            auto& gs = g_iq_grp;
+            auto& gs = cur_iq_grp();
             const int need2 = 512 + (np + 7) / 8;
             if (np > gs.cap1) {
                 if (gs.order) cudaFree(gs.order);
@@ -2333,17 +2349,18 @@ inline bool try_launch_expert_pairs_iq_hip(
     // A/B measured: RDNA4 (R9700) wins with pre-quantized zb (-0.095 ms/tok); RDNA3.5 (Strix Halo) wins without (+0.063 ms/tok).
     static const int xpreq_env = std::getenv("NCX_HIP_XPREQ") ? std::atoi(std::getenv("NCX_HIP_XPREQ")) : -1;
     const bool xpreq_on = (xpreq_env >= 0) ? (xpreq_env != 0) : (hip_grouped_arch_gen() >= 12);
+    auto& ab = cur_act_buf();
     if (mode != 2) {
-        if (xpreq_on && cur_T >= 1 && cur_T <= 8 && g_act_buf.zbq && g_act_buf.zbsc) {
-            k_quant_zb_hip<<<cur_T, 96, 0, st>>>(sc.z, cur_T, g_act_buf.zbq, g_act_buf.zbsc);
-            NCX_HIPIQ_SWITCH_ALL(c1, launch_w1_one_preq, tab, d_ids, d_pairs, np, g_act_buf.zbq, g_act_buf.zbsc, K10, clamp_scale, sc.h, st);
+        if (xpreq_on && cur_T >= 1 && cur_T <= 8 && ab.zbq && ab.zbsc) {
+            k_quant_zb_hip<<<cur_T, 96, 0, st>>>(sc.z, cur_T, ab.zbq, ab.zbsc);
+            NCX_HIPIQ_SWITCH_ALL(c1, launch_w1_one_preq, tab, d_ids, d_pairs, np, ab.zbq, ab.zbsc, K10, clamp_scale, sc.h, st);
         } else {
             NCX_HIPIQ_SWITCH_ALL(c1, launch_w1_one, tab, d_ids, d_pairs, np, sc.z, K10, clamp_scale, sc.h, st);
         }
     }
     if (g_probe) g_probe("x_w1");
     if (mode != 1) {
-        if (g_act_buf.w2_zstat && np > 0) k_w2_zstat_hip<<<np, 256, 0, st>>>(tab, d_ids, d_pairs, sc.h, g_act_buf.w2_zstat);
+        if (ab.w2_zstat && np > 0) k_w2_zstat_hip<<<np, 256, 0, st>>>(tab, d_ids, d_pairs, sc.h, ab.w2_zstat);
         if (g_iq_layer_colw2 != nullptr && cur_T <= 8 && colw2::is_supported_code(c2)) {
             colw2::launch_w2(c2, tab, g_iq_layer_colw2, d_ids, d_pairs, np, sc.h, sc.y, st);
         } else {
