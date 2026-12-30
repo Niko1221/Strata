@@ -102,7 +102,13 @@ static double now_s() {
 #ifdef PASCAL
 #undef PASCAL  // windows.h defines PASCAL as __stdcall, colliding with ncx::ArchClass::PASCAL
 #endif
-static void ncx_trim_working_set() {
+// With `pack`, only the pages of its mapped view leave the working set. Use this once the expert tiers are filled: EmptyWorkingSet would
+// drop them too, and each of their pages then faults again when a CPU expert first reads it.
+static void ncx_trim_working_set(const ncx::Pack* pack = nullptr) {
+    if (pack) {
+        if (pack->map && pack->size) (void)VirtualUnlock((LPVOID)pack->map, (SIZE_T)pack->size);  // FALSE + ERROR_NOT_LOCKED = the unlocked pages were trimmed
+        return;
+    }
     using TrimFn = BOOL (WINAPI *)(HANDLE);
     static const TrimFn fn = reinterpret_cast<TrimFn>(
         GetProcAddress(GetModuleHandleA("kernel32.dll"), "K32EmptyWorkingSet"));
@@ -127,7 +133,7 @@ static void ncx_prefetch_mmap(const void* ptr, size_t bytes) {
 }
 #else
 #include <sys/mman.h>
-static void ncx_trim_working_set() {}
+static void ncx_trim_working_set(const ncx::Pack* = nullptr) {}
 static void ncx_prefetch_mmap(const void* ptr, size_t bytes) {
     if (!ptr || !bytes) return;
     const uintptr_t p = reinterpret_cast<uintptr_t>(ptr);
@@ -3809,7 +3815,7 @@ void Engine::setup_experts() {
             const bool skip_uma = false;
 #endif
             if (!skip_uma) {
-                ncx_trim_working_set();
+                ncx_trim_working_set(&pack);
                 const double avail_now_gib = ncx_host_avail_bytes() / 1073741824.0;
                 const double pg_keep = std::getenv("NCX_RAM_KEEP_GIB") ? keep_gib : std::max(keep_gib, vision_loaded_cpu ? 6.0 : 4.0);
                 pageable_gib = std::max(0.0, avail_now_gib - pg_keep);
@@ -7457,7 +7463,7 @@ int main(int argc, char** argv) {
         if (g_serve_spec) gdp_hist_setup(e);
         if (conv_cache_mib_arg < 0) {
             // P09: auto RAM conversation cache (matching core/conversation_memory.hpp:140-148: 40% of free RAM up to 8 GiB, smaller on UMA, off below 1 GiB).
-            ncx_trim_working_set();
+            ncx_trim_working_set(&e.pack);
             const double avail_b = ncx_host_avail_bytes();
             const int64_t avail_mib = (int64_t)(avail_b / 1048576.0);
             const int64_t floor_mib = (e.arch.integrated ? 4096 : 2048) + (e.vision_loaded_cpu ? 2048 : 0);
