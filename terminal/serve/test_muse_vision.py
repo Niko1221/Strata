@@ -330,3 +330,58 @@ class MuseGlimmerServingVision(unittest.TestCase):
             self.assertEqual(muse_kind.normalize_image(good_png), good_png)
         finally:
             builtins.__import__ = real_import
+
+    def test_projected_rows_matches_glimmer_aspect_ratio_grid(self):
+        from serve import muse_kind
+        # Real (width, height) -> projected token counts emitted by strata-glimmer 0.1.97
+        cases = [
+            (482, 1048, 629),    # portrait phone screenshot: 17x37
+            (479, 915, 544),     # 17x32
+            (600, 1150, 924),    # 22x42
+            (1392, 132, 250),    # ultra-wide banner: 50x5
+            (1085, 170, 228),    # 38x6
+            (1085, 236, 304),    # 38x8
+            (1085, 341, 456),    # 38x12
+            (1086, 220, 312),    # 39x8
+            (1086, 420, 585),    # 39x15
+            (1086, 450, 624),    # 39x16
+            (590, 465, 374),     # 22x17
+            (599, 658, 483),     # 21x23
+            (655, 658, 576),     # 24x24
+            (831, 873, 960),     # 30x32
+            (966, 765, 918),     # 34x27
+            (1005, 849, 986),    # downscaled: 34x29
+            (1082, 1016, 1023),  # downscaled: 33x31
+            (1180, 930, 1008),   # downscaled: 36x28
+            (1211, 908, 972),    # downscaled: 36x27
+            (1468, 810, 989),    # downscaled: 43x23
+            (16, 16, 64),        # minimum floor: 8x8
+            (None, None, 1024),  # unknown dimensions fallback: 32x32
+        ]
+        for w, h, expected in cases:
+            with self.subTest(w=w, h=h):
+                self.assertEqual(muse_kind.projected_rows(w, h), expected)
+
+    def test_rectangular_images_do_not_overcount_budget_in_prepare(self):
+        import base64
+        from serve import server
+        png = self._png_bytes(482, 1048)
+        src = f"data:image/png;base64,{base64.b64encode(png).decode()}"
+        class _Eng:
+            muse_engine = True
+            max_context = 4096
+            info = {"images": 1}
+        class _Tok:
+            def encode(self, text, parse_special=False):
+                return [1, vision.PATCH, 2, vision.PATCH, 3] if parse_special else [99]
+        class _Tpl:
+            source = ""
+        svc = server.Service(_Eng(), _Tok(), _Tpl(), model_name="muse-glimmer")
+        svc._encode_prompt = lambda messages, tools, kwargs: ([1, vision.PATCH, 2, vision.PATCH, 3], False)
+        _, _, max_new = svc.prepare(
+            [{"role": "user", "content": [{"type": "image", "source": src}, {"type": "image", "source": src}]}],
+            None, {}, max_new=None,
+        )
+        # 5 base tokens + 2 * (629 rows + 1 boundary net) = 1265 positions (NOT 5 + 2*1025 = 2055)
+        self.assertEqual(max_new, 4096 - server.CTX_SLACK - (5 + 2 * (629 + 1)))
+        svc.drop_embeddings()

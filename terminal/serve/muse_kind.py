@@ -16,6 +16,7 @@ The sliding-window KV ring keeps 39 of the 52 layers at their window (2048), and
 from __future__ import annotations
 
 import io
+import math
 import re
 import struct
 from pathlib import Path
@@ -320,17 +321,40 @@ def projected_rows(width: int | None, height: int | None, *,
                    image_size: int = DEFAULT_IMAGE_SIZE,
                    patch_size: int = DEFAULT_PATCH_SIZE,
                    merge_size: int = DEFAULT_MERGE_SIZE) -> int:
-    """Projected embedding rows emitted by GlimmerVision::encode_image_file()."""
+    """Projected embedding rows emitted by GlimmerVision::encode_image_file().
+
+    Matches the engine's aspect-ratio-preserving grid selection (4 surrounding
+    `(floor, ceil)` aligned grid corners bounded by `(image_size // align)^2`,
+    choosing minimal relative aspect-ratio error and tie-breaking by larger
+    token count), instead of assuming a square `max(w, h)^2` grid.
+    """
     align = max(1, patch_size * merge_size)
+    max_side = (image_size // align) * align if image_size >= align else align
+    max_tokens = (max_side // align) ** 2
     if width is None or height is None or width <= 0 or height <= 0:
-        side = (image_size // align) * align if image_size >= align else align
-    else:
-        req = max(width, height)
-        rounded = ((req + align - 1) // align) * align
-        side = max(align * 8, min(image_size, rounded))
-    grid = side // max(1, patch_size)
-    nx = grid // max(1, merge_size)
-    return nx * nx
+        return max_tokens
+    min_side = min(max_side, align * 8)
+    min_pixels = min_side * min_side
+    max_pixels = max_side * max_side
+    pixels = float(width) * float(height)
+    scale = 1.0
+    if pixels > max_pixels:
+        scale = math.sqrt(max_pixels / pixels)
+    elif pixels < min_pixels:
+        scale = math.sqrt(min_pixels / pixels)
+    tw = (width * scale) / align
+    th = (height * scale) / align
+    ar_in = float(width) / float(height)
+    best = None
+    for nx in {max(1, math.floor(tw)), max(1, math.ceil(tw))}:
+        for ny in {max(1, math.floor(th)), max(1, math.ceil(th))}:
+            if nx * ny > max_tokens:
+                continue
+            ar_err = abs((nx / ny) - ar_in) / ar_in
+            key = (ar_err, -nx * ny)
+            if best is None or key < best[0]:
+                best = (key, nx * ny)
+    return best[1] if best is not None else max_tokens
 
 
 def extra_prompt_tokens(paths: list[str], *, patch_count: int, info: dict | None = None) -> int:
