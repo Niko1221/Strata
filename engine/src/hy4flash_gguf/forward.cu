@@ -11727,10 +11727,12 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                     if (wk.async_engram_rows.size() != (std::size_t) n_blocks) {
                         wk.async_engram_rows.resize(n_blocks); wk.async_engram_valid.resize(n_blocks);
                         wk.async_engram_rows_cap.resize(n_blocks, 0); wk.async_engram_valid_cap.resize(n_blocks, 0);
+                    }
+                    if (wk.async_engram_h_rows.size() != (std::size_t) n_blocks) {
                         wk.async_engram_h_rows.resize(n_blocks, nullptr); wk.async_engram_h_valid.resize(n_blocks, nullptr);
                         wk.async_engram_h_rows_cap.resize(n_blocks, 0); wk.async_engram_h_valid_cap.resize(n_blocks, 0);
+                        wk.async_engram_d_rows_mapped.resize(n_blocks, nullptr); wk.async_engram_d_valid_mapped.resize(n_blocks, nullptr);
                     }
-                    wk.async_engram_d_rows_mapped.resize(n_blocks, nullptr); wk.async_engram_d_valid_mapped.resize(n_blocks, nullptr);
                     const std::size_t rb_max = (std::size_t) kWindowTokens * columns * head_dim * 4, vb_max = (std::size_t) kWindowTokens * columns * 4;
                     bool ok_bufs = true;
                     for (int s = 0; s < n_slots && ok_bufs; ++s) {
