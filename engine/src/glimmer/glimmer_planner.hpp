@@ -442,8 +442,8 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
         plan.selector_on_host = true;
     }
 
-    // 3. Vision placement (CPU on < 23.5 GiB discrete, lazy GPU with 120 s unload otherwise).
-    const uint64_t vision_thresh = static_cast<uint64_t>(23.5 * static_cast<double>(kGiB));
+    // 3. Universal ALL-GPU Dynamic Elastic Vision placement (Auto -> GpuLazy on all GPUs + UMA; 0 MiB idle via
+    //    low-VRAM streaming on tight cards, auto Warm-Keep only when spare VRAM >= 1 GiB; CPU fallback on OOM or --vision-mode cpu).
     if (!req.has_vision) {
         plan.vision_mode = GlimmerVisionMode::Disabled;
     } else if (req.vision_policy == GlimmerVisionPolicy::Cpu) {
@@ -451,11 +451,7 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
     } else if (req.vision_policy == GlimmerVisionPolicy::Gpu) {
         plan.vision_mode = GlimmerVisionMode::GpuLazy;
     } else {
-        if (req.is_uma || req.vram_bytes[0] >= vision_thresh) {
-            plan.vision_mode = GlimmerVisionMode::GpuLazy;
-        } else {
-            plan.vision_mode = GlimmerVisionMode::Cpu;
-        }
+        plan.vision_mode = (req.is_uma || req.vram_bytes[0] > 0) ? GlimmerVisionMode::GpuLazy : GlimmerVisionMode::Cpu;
     }
     plan.vision_idle_unload_s = 120;
 

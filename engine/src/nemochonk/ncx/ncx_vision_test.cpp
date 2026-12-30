@@ -55,6 +55,7 @@ static int cap_test() {
 static int threads_test() {
     using ncxv::cpu_vision_threads;
     if (cpu_vision_threads(0, nullptr, 16) != 16 || cpu_vision_threads(0, nullptr, 0) != 1) return 1;
+    if (cpu_vision_threads(0, nullptr, 16, true) != 11 || cpu_vision_threads(0, nullptr, 10, true) != 7 || cpu_vision_threads(0, nullptr, 1, true) != 1) return 1;
     if (cpu_vision_threads(0, "8", 16) != 8 || cpu_vision_threads(0, "8", 4) != 4) return 1;
     if (cpu_vision_threads(3, "1", 16) != 3 || cpu_vision_threads(3, "bad", 16) != 3) return 1;
     for (const char* value : {"", "-1", "0", "4x", "1.5", "999999999999999"})

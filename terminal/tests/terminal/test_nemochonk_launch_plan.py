@@ -98,6 +98,9 @@ class Which(unittest.TestCase):
         p = fit.plan("Ultra", [48], 96, slots=4, vision=True, vision_device_choice="gpu", kv="Q8_0")
         self.assertEqual((p["vram_hold_gib"], p["kv"]), (0, "q8_0"))
         self.assertEqual(value(fit.pack_args(65536, kv="Q8_0"), "--kv"), "q8_0")
+        fp8 = fit.plan("Ultra", [48], 96, slots=2, ctx=65536, kv="e4m3")
+        self.assertEqual(fp8["kv"], "fp8")
+        self.assertEqual(fp8["kv_max_gib"], 2 * 8 * 65536 * 776 / 2**30)
 
     def test_each_slot_needs_state_and_context_space(self):
         from strata_control import nemochonk_fit as fit
@@ -110,7 +113,7 @@ class Which(unittest.TestCase):
 
 
 class ApplyChoices(unittest.TestCase):
-    def test_a_pack_takes_the_context_and_no_pr_engine_flag(self):
+    def test_a_pack_takes_the_context_kv_and_no_pr_engine_flag(self):
         out = R.apply_choices(BASE, S.LaunchSettings(family="nemochonk", context=262144, kv="q8_0"))
         a = out["args"]
         self.assertEqual(value(a, "--ctx"), "262144")
@@ -121,6 +124,8 @@ class ApplyChoices(unittest.TestCase):
             again = R.apply_choices(out, S.LaunchSettings(family="nemochonk", kv=choice))["args"]
             self.assertEqual(again.count("--kv"), 1)
             self.assertEqual(value(again, "--kv"), expected)
+        out_i8 = R.apply_choices(BASE, S.LaunchSettings(family="nemochonk", context=262144, kv="int8"))
+        self.assertEqual(value(out_i8["args"], "--kv"), "q8_0")            # #12280: int8 alias maps cleanly to q8_0
         self.assertEqual(BASE["args"][BASE["args"].index("--ctx") + 1], "131072")      # the input is not touched
 
     def test_gsqrco_uses_the_pack_runtime_in_choices_and_drafting_notes(self):
@@ -185,7 +190,7 @@ class Vision(unittest.TestCase):
         self.assertNotIn(F.VISION_DEVICE_KEY, off)
 
     def test_the_rule_by_computer(self):
-        for gb, unified, want in ((8, False, "cpu"), (12, False, "cpu"), (16, False, "cpu"), (20, False, "cpu"), (22, False, "cpu"), (24, False, "gpu"), (32, False, "gpu"), (48, False, "gpu"), (96, False, "gpu"), (0, True, "gpu")):
+        for gb, unified, want in ((0, False, "cpu"), (8, False, "gpu"), (12, False, "gpu"), (16, False, "gpu"), (20, False, "gpu"), (22, False, "gpu"), (24, False, "gpu"), (32, False, "gpu"), (48, False, "gpu"), (96, False, "gpu"), (0, True, "gpu")):
             r = runner_for("nemochonk")
             comp = mock.Mock(main_vram_gb=gb, usable_gpus=[{"vram_gb": gb, "unified_gb": 64.0 if unified else None}], gpus=[])
             r._catalog = mock.Mock()
@@ -439,6 +444,21 @@ class DraftingDefaultAtLaunch(unittest.TestCase):
             with patch:
                 self.assertEqual(r.nemochonk_dmtp5_default(base), want, gpus[0]["name"])
 
+    def test_the_card_this_start_runs_on_decides(self):
+        """Two cards of one make: the drafting default and "drafts here" follow the card this start runs on (--gpu, else the installed config's "gpu"), not the biggest card of the
+        computer.  An RX 7900 XTX drafts by default with the HIP engine, an RX 6900 XT does not draft."""
+        xtx = {"index": 0, "name": "AMD Radeon RX 7900 XTX", "arch": "gfx1100", "vram_gb": 24.0}
+        r6900 = {"index": 1, "name": "AMD Radeon RX 6900 XT", "arch": "gfx1030", "vram_gb": 16.0}
+        for kw, base, want in (({}, {"backend": "hip"}, True), ({"gpus": [0]}, {"backend": "hip"}, True), ({"gpus": [1]}, {"backend": "hip"}, False),
+                               ({}, {"backend": "hip", "gpu": 1}, False), ({}, {"backend": "hip", "gpu": [0]}, True), ({"gpus": [0]}, {"backend": "hip", "gpu": 1}, True),
+                               ({"gpus": [1, 0]}, {"backend": "hip"}, True), ({}, {"backend": "hip", "gpu": [1, 0]}, True)):          # both cards, named or saved: the biggest of them, whichever is listed first
+            with self.subTest(kw=kw, base=base):
+                r, patch = self.runner_on([xtx, r6900], "amd")
+                r.s.gpus = kw.get("gpus")
+                with patch:
+                    self.assertIs(r.nemochonk_dmtp5_default(base), want)
+                    self.assertIs(r.nemochonk_drafts_here(base), want)
+
     def test_mtp_on_is_refused_where_the_card_does_not_draft(self):
         r, patch = self.runner_on([{"name": "NVIDIA GeForce RTX 2080 Ti", "arch": "75", "vram_gb": 11.0}], mtp="on")
         with patch:
@@ -652,6 +672,38 @@ class DraftingFlagAlias(unittest.TestCase):
         self.assertNotIn("does not fit", texts)
         self.assertNotIn("SSD", texts)
         self.assertTrue(S._cards_unified(strix, "amd"))
+
+    def test_keep_saved_off_does_not_drop_nemochonk_dmtp5_on_placeholder_off(self):
+        """#12332: placeholder 'drafting': 'off' beside nemochonk_dmtp5 / --dmtp5 must not disable DMTP-5 on recreate."""
+        import json
+        with tempfile.TemporaryDirectory() as td:
+            ldir = Path(td) / "launch"
+            ldir.mkdir()
+            cat = mock.Mock()
+            cat.tag_of.return_value = "nemochonk-ultra"
+            cat.installed_config.return_value = None  # install config gone / recreated
+            r = runner_for("nemochonk", model="Ultra")
+            r._catalog = cat
+            # Legacy launch config written with placeholder "drafting": "off" while DMTP-5 was active
+            (ldir / f"{r.name}.json").write_text(json.dumps({
+                "arch": "nemochonk", "drafting": "off",
+                "args": ["--model", PACK, "--ctx", "131072", "--dmtp5", DM],
+                F.DMTP5_CONFIG_KEY: DM,
+            }), encoding="utf-8")
+            with mock.patch.object(R, "launch_dir", return_value=ldir):
+                r.keep_saved_off()
+            self.assertIsNone(r.s.drafting)
+
+            # Explicit off (no drafter shard/flag) is still preserved
+            r2 = runner_for("nemochonk", model="Ultra")
+            r2._catalog = cat
+            (ldir / f"{r2.name}.json").write_text(json.dumps({
+                "arch": "nemochonk", "drafting": "off", "mtp": False,
+                "args": ["--model", PACK, "--ctx", "131072"],
+            }), encoding="utf-8")
+            with mock.patch.object(R, "launch_dir", return_value=ldir):
+                r2.keep_saved_off()
+            self.assertEqual(r2.s.drafting, "off")
         # Discrete card beside an iGPU is not treated as UMA
         mixed = [
             {"index": 0, "name": "Ryzen iGPU", "vendor": "amd", "vram_gb": 0.5, "integrated": True, "usable": False},

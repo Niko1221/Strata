@@ -104,6 +104,12 @@ bool vit_geometry_from_gguf(const Gguf& gg, VitGeometry& g, std::string& err) {
     if (!shape_is(gg, "mm.0.bias", {g.merger_hidden}, err) || !shape_is(gg, "mm.2.weight", {g.merger_hidden, g.out_dim}, err) ||
         !shape_is(gg, "mm.2.bias", {g.out_dim}, err))
         return false;
+    // Qwen4 (and Qwen3.6, projection_dim=2048) follows the official HF preprocessor_config (ties-to-even smart_resize
+    // and direct bicubic resize with no black border padding). Legacy Qwen3.8-Flash-Next (out_dim=2560) stays unchanged.
+    std::string model_name;
+    gg.get_str("general.name", model_name);
+    const bool is_qwen4_name = model_name.find("Qwen4") != std::string::npos || model_name.find("qwen4") != std::string::npos;
+    g.hf_direct_resize = (g.projector == "qwen3vl_merger") && (g.out_dim == 2048 || is_qwen4_name);
     return true;
 }
 

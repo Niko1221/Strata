@@ -118,7 +118,7 @@ class Requests(FakeEngineCase):
         e = self.engine
         e.nemochonk_engine = True
         e.info["byield"] = 1
-        # The older 1536-token waiter is already blocked on ctl when the
+        # The older 768-token waiter is already blocked on ctl when the
         # 32-token request arrives. It must not take the latter's turn.
         lock = e.ctl
         older = threading.Event()
@@ -126,27 +126,27 @@ class Requests(FakeEngineCase):
         local = threading.local()
 
         def acquire(**kwargs):
-            if local.n == 1536:
+            if local.n == 768:
                 older.set()
             return lock.acquire(**kwargs)
 
         def run(n):
             local.n = n
             for _ in e.generate([n // 32] * n, 1, {}, threading.Event()):
-                if n == 2048:
+                if n == 1024:
                     active.set()
 
         with mock.patch.object(e, "ctl", wraps=lock) as ctl, ThreadPoolExecutor(3) as pool:
             ctl.acquire.side_effect = acquire
-            long = pool.submit(run, 2048)
+            long = pool.submit(run, 1024)
             self.assertTrue(active.wait(3))
-            medium = pool.submit(run, 1536)
+            medium = pool.submit(run, 768)
             self.assertTrue(older.wait(3))
             short = pool.submit(run, 32)
             for job in (long, medium, short):
                 job.result(timeout=6)
         reads = [int(r.split()[2]) for r in self.log.read_text().splitlines() if r.startswith("BGEN")]
-        self.assertEqual(reads[:2], [2048, 32])
+        self.assertEqual(reads[:2], [1024, 32])
 
     def test_cancel_waiter_after_two_nested_yields(self):
         self.start(3)
@@ -411,7 +411,7 @@ class Launch(unittest.TestCase):
                 self.assertIn("Conversation parking is off by default", notice.call_args.args[0])
 
     def test_parallel_keeps_one_growing_gpu_cache_per_slot(self):
-        cfg = {"args": ["--model", "Ultra.strata", "--ctx", "131072"], "backend": "cuda"}
+        cfg = {"args": ["--model", "Ultra.strata", "--ctx", "262144"], "backend": "cuda"}
         with mock.patch.object(nemochonk_kind, "_card_gib", return_value=12.0):
             self.assertIn("--kv-resident", nemochonk_kind.engine_args(cfg, announce=False))
             self.assertNotIn("--kv-resident", nemochonk_kind.engine_args(dict(cfg, parallel=2), announce=False))
@@ -427,7 +427,9 @@ class Launch(unittest.TestCase):
             single = nemochonk_kind.engine_args(cfg, announce=False)
             batch = nemochonk_kind.engine_args(dict(cfg, parallel=3), announce=False)
         self.assertIn("--vision", batch)
-        self.assertIn("--vram-gib", single)
+        # Elastic vision borrows memory on demand even for a single request.
+        self.assertIn("--vision", single)
+        self.assertNotIn("--vram-gib", single)
         self.assertNotIn("--vram-gib", batch)
 
     def test_parallel_is_explicit_and_skips_the_drafter(self):

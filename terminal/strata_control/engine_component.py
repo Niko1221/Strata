@@ -933,11 +933,9 @@ def _windows_adapters_cim_query() -> list[dict]:
     if not shell:
         return []
     if pwsh:
-        script = ("[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
-                  "Get-CimInstance Win32_VideoController | ForEach-Object { $_.PNPDeviceID + '|' + $_.Name + '|' + $_.AdapterRAM }")
+        script = "Get-CimInstance Win32_VideoController | ForEach-Object { $_.PNPDeviceID + '|' + $_.Name + '|' + $_.AdapterRAM }"
     else:
-        script = ("[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
-                  "$r = @(Get-WmiObject Win32_VideoController -ErrorAction SilentlyContinue); "
+        script = ("$r = @(Get-WmiObject Win32_VideoController -ErrorAction SilentlyContinue); "
                   "if (-not $r) { $r = @(Get-CimInstance Win32_VideoController) }; "
                   "$r | ForEach-Object { $_.PNPDeviceID + '|' + $_.Name + '|' + $_.AdapterRAM }")
     try:

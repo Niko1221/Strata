@@ -49,6 +49,12 @@ public:
                                  const std::vector<ImageSpanHash>& images = {},
                                  int32_t rope_delta = 0);
 
+    /// W2-6: Pin the 30 SWA rings (~10.16 MiB) at the `<|im_end|>` turn boundary so multi-turn
+    /// chats with stripped thinking or follow-up edits resume at the exact turn end with 0 re-prefill.
+    bool checkpoint_turn_end_rings(const ServeState& state, int pos, const std::vector<int32_t>& ids,
+                                   const std::vector<ImageSpanHash>& images = {},
+                                   int32_t rope_delta = 0);
+
     /// True if `system_ckpt_` already holds an exact match for `ids[0..pos)`.
     bool has_system_checkpoint_for(const std::vector<int32_t>& ids, int pos) const;
 
@@ -113,6 +119,7 @@ private:
     Session3TierManager tier_;
     RingCheckpoint prompt_ckpt_;
     RingCheckpoint system_ckpt_;
+    RingCheckpoint turn_end_ckpt_;
 
     // C2: Async debounced background SSD writer
     std::mutex bg_mu_;

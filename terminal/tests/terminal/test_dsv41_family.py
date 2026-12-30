@@ -216,7 +216,7 @@ class EngramDsparkVisionAndFit(unittest.TestCase):
 
             argv32 = fit.launch_plan(m, 32.0, 128.0)
             self.assertEqual(argv32[argv32.index("--vision-mode") + 1], "gpu")
-            self.assertIn("--vision-resident", argv32)
+            self.assertNotIn("--vision-resident", argv32)
 
     def test_fit_row_schema_keys(self):
         row = fit.fit_row("GSQ-RCO-IQ1_S", 12.0, 96.0)

@@ -759,8 +759,8 @@ int cmd_run(const RunOpts& o_in) {
             }
             if (qe != cudaSuccess || tot == 0 || fr == 0) { std::fprintf(stderr, "strata-ling32: the GPU reports no usable memory (cudaMemGetInfo: %s, free %zu of %zu bytes); not planning with 0 bytes\n", cudaGetErrorString(qe), fr, tot); return 1; }
         }
-        if (!o.vis.file.empty() && (o.vis.backend == "gpu" || (o.vis.backend == "auto" && vision_default_backend(tot)[0] == 'g')))
-            fr = fr > (1600ull << 20) ? fr - (1600ull << 20) : 0;   // the GPU picture encoder (829 MiB of weights + the activations of one picture) is not the planner's to give to experts
+        // Universal ALL-GPU Dynamic Elastic Vision: 0 MiB upfront VRAM reserve in planner; ExpertStore shrinks/regrows
+        // around image turns on demand so 100% of VRAM serves experts during text generation.
         cudaDeviceProp prop;
         const bool integrated = cudaGetDeviceProperties(&prop, o.device) == cudaSuccess && prop.integrated != 0;
         const bool asked = o.tier == "hybrid" || o.tier == "nvme";
@@ -893,8 +893,8 @@ int cmd_run(const RunOpts& o_in) {
     // (a card of 8 GB could not start at chunk 2048: the logits buffer of the chunk alone is 1.3 GiB)
     const int reserve_rows = (tiered && plan.kv_rows > 0 && o.regrow()) ? std::min(o.chunk, o.decode_rows_opt) : o.chunk;
     lo.reserve_bytes = (1ull << 30) + static_cast<uint64_t>(o.ctx) * 576 * 2 * 7 + static_cast<uint64_t>(reserve_rows) * 157184 * 4 + (700ull << 20);
-    if (!o.vis.file.empty() && (o.vis.backend == "gpu" || (o.vis.backend == "auto" && vision_default_backend(vision_gpu_total_bytes(o.device))[0] == 'g')))
-        lo.reserve_bytes += 1600ull << 20;   // the GPU picture encoder: ~830 MiB of weights plus the activations of one picture
+    // Universal ALL-GPU Dynamic Elastic Vision: 0 MiB upfront reserve when tiered (ExpertStore lends/regrows on demand);
+    // non-tiered Tier-A (all experts fit) keeps spare VRAM or unloads lazily.
     const double t0 = now_s();
     l32::trace("main: M.load starts (load_experts=%d)", lo.load_experts ? 1 : 0);
     if (!M.load(f, lo, err)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
@@ -1098,7 +1098,15 @@ int cmd_run(const RunOpts& o_in) {
             vo.images.clear();
             serve_vr.reset(new VisionRun(vo));
             if (!serve_vr->init(err)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
-            std::fprintf(stderr, "[vision] picture encoder: %s (idle unload %.0f s)\n", serve_vr->backend().c_str(), vo.idle_s);
+            if (store) {
+                serve_vr->set_lender(
+                    [&store](size_t need) { return store->release_bytes(need); },
+                    [&store]() { return store->grow_bytes(~static_cast<size_t>(0)); },
+                    [tiered]() { return !tiered; });
+            } else {
+                serve_vr->set_lender(nullptr, nullptr, []() { return true; });
+            }
+            std::fprintf(stderr, "[vision] picture encoder: %s (elastic 0 MiB idle, idle unload %.0f s)\n", serve_vr->backend().c_str(), vo.idle_s);
             sc.vision = serve_vr.get();
             sc.vopts = vo;
         }

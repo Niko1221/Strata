@@ -26,6 +26,7 @@
 #include "own/expert_mask_ops.cuh"
 #include "own/verify_dedup_v2.cuh"
 #include "own/sm120_backend.hpp"
+#include "own/sm120_v3_backend.hpp"
 #include "strata/kernels/mla_latent_attn.hpp"
 #include "strata/kernels/pdl.hpp"
 #include "strata/kernels/verify_kernels.hpp"
@@ -1922,7 +1923,7 @@ void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_c
                    int n_head, int n_tok, int n_kv, const int32_t* q_pos, const int32_t* kv_pos,
                    int causal_window, float kq_scale, float* out, void* scratch, void* stream,
                    int kv_stride, const int32_t* d_n_kv, const int32_t* sel, int n_sel, int max_sel,
-                   const MlaPerQuery* pq) {
+                   const MlaPerQuery* pq, bool sel_is_slots = false) {
     if (q_absorbed == nullptr || q_pe == nullptr || kv_cmpr == nullptr || k_pe == nullptr || wv_b == nullptr ||
         q_pos == nullptr || kv_pos == nullptr || out == nullptr || scratch == nullptr || stream == nullptr)
         throw std::invalid_argument("mla_attention: a stream and non-null buffers");
@@ -2046,7 +2047,12 @@ void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_c
         // inner loop's test is the register-cheap thing it already does for causality instead of a search
         // through n_sel ids a key. `sel_mask == nullptr` means this block is dense and nothing is launched.
         if (sel_list != nullptr) {
-            sel_slots(sel, n_sel, n_tok, kv_pos, n_kv_cap, sel_list, stream, d_n_kv, d_n_kv_q);
+            if (sel_is_slots) {
+                // W2-2: `sel` already contains compact local slot indices [0..n_unique) into the 3-zone VRAM slab.
+                sel_list = const_cast<int32_t*>(sel);
+            } else {
+                sel_slots(sel, n_sel, n_tok, kv_pos, n_kv_cap, sel_list, stream, d_n_kv, d_n_kv_q);
+            }
             // Cross-check gathered slots against the bitmask for the same sparse selection.
             static const bool diag = [] {
                 const char* v = std::getenv("STRATA_HY4_FLASH_SEL_DIAG");
@@ -2140,6 +2146,46 @@ void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_c
         }
         if (whole_row_done) {
             // Whole-row TC kernel wrote normalized `latent` directly (0 partials, 0 merge launch!).
+        } else if (mma && pq == nullptr && sel_mask == nullptr && kv_lora == 512 && n_rot == 64 &&
+                   (n_head & 15) == 0 && n_tok <= 32 &&
+                   (std::is_same<KvT, __half>::value || std::is_same<KvT, KvQ8>::value) &&
+                   strata::hy4_flash::own::compute_major() == 8 &&
+                   [] {
+                       const char* v = std::getenv("STRATA_HY4_FLASH_SM86_XOR_MLA");
+                       return v == nullptr || std::atoi(v) != 0;
+                   }()) {
+            // W2-5: Ampere (sm_80/sm_86) XOR-Swizzled cp.async.cg 2-stage + ldmatrix.x4.trans Split-KV MLA
+            // (16-row panel dequant for Q8_0, exact sinks, W8A8=OFF strictly preserved!).
+            own::MlaV2Args va{};
+            va.q_absorbed = q_absorbed;
+            va.q_pe = q_pe;
+            va.kv_cmpr = kv_cmpr;
+            va.k_pe = k_pe;
+            va.sinks = sinks;
+            va.kv_format = std::is_same<KvT, __half>::value ? own::kMlaV2FmtF16 : own::kMlaV2FmtQ8;
+            va.kv_lora = kv_lora;
+            va.n_rot = n_rot;
+            va.n_head = n_head;
+            va.n_tok = n_tok;
+            va.n_kv = n_kv_cap;
+            va.d_n_kv = d_n_kv;
+            va.q_pos = q_pos;
+            va.kv_pos = kv_pos;
+            va.causal_window = causal_window;
+            va.kq_scale = kq_scale;
+            va.sel_slots = sel_list;
+            va.n_sel = sel_list != nullptr ? n_sel : 0;
+            va.latent_out = latent;
+            va.part = part;
+            va.pmd = pmd;
+            va.n_split = n_split;
+            if (own::mla_ampere_sm86_xor_attend(va, stream)) {
+                whole_row_done = true;
+            } else {
+                mma_launch<KvT>(mla_mma_prec(q_tok), kv_stride, q_absorbed, q_pe, kv_cmpr, k_pe, kv_lora, n_rot, n_head, n_tok, n_kv, n_split,
+                                pq != nullptr ? d_n_kv_q : d_n_kv, q_pos, kv_pos, causal_window, kq_scale, part, pmd,
+                                stream, sel_mask, mask_words, sel_list, n_sel, pq != nullptr);
+            }
         } else if (mma) {
             mma_launch<KvT>(mla_mma_prec(q_tok), kv_stride, q_absorbed, q_pe, kv_cmpr, k_pe, kv_lora, n_rot, n_head, n_tok, n_kv, n_split,
                             pq != nullptr ? d_n_kv_q : d_n_kv, q_pos, kv_pos, causal_window, kq_scale, part, pmd,
@@ -2536,7 +2582,7 @@ void mla_attention(const float* q_absorbed, const float* q_pe, const void* kv_cm
                    int v_head, int n_head, int n_tok, int n_kv, const int32_t* q_pos, const int32_t* kv_pos,
                    int causal_window, float kq_scale, float* out, void* scratch, void* stream,
                    int kv_stride, const int32_t* d_n_kv, const int32_t* sel, int n_sel, int max_sel,
-                   const MlaPerQuery* per_query, const MlaSm120PlanarQ8* sm120_q8) {
+                   const MlaPerQuery* per_query, const MlaSm120PlanarQ8* sm120_q8, bool sel_is_slots) {
     // Task 18 (--kv fp8) & Task 18c (opt-in Blackwell planar Q8_0): dispatch through Blackwell Wave-2 MLA kernels!
     const bool want_fp8 = (kv_format == kKvFp8);
     const bool want_sm120_q8 = (kv_format == kKvQ8 && sm120_q8 != nullptr && sm120_q8->codes != nullptr &&
@@ -2558,7 +2604,11 @@ void mla_attention(const float* q_absorbed, const float* q_pe, const void* kv_cm
         if (sel != nullptr && n_sel > 0) {
             const int cap_sel = max_sel > 0 ? max_sel : n_sel;
             sel_list = static_cast<int32_t*>(take((std::size_t) n_tok * cap_sel * sizeof(int32_t)));
-            sel_slots(sel, n_sel, n_tok, kv_pos, n_kv_cap, sel_list, stream, d_n_kv, nullptr);
+            if (sel_is_slots) {
+                sel_list = const_cast<int32_t*>(sel);
+            } else {
+                sel_slots(sel, n_sel, n_tok, kv_pos, n_kv_cap, sel_list, stream, d_n_kv, nullptr);
+            }
         }
         void* q8 = take((std::size_t) n_head * n_tok * own::act_size(kv_lora, 1));
         void* vsc = static_cast<void*>(p);
@@ -2693,35 +2743,35 @@ void mla_attention(const float* q_absorbed, const float* q_pe, const void* kv_cm
         mla_attention_t<KvQ8>(q_absorbed, q_pe, static_cast<const KvQ8*>(kv_cmpr),
                               static_cast<const __half*>(k_pe), sinks, wv_b, wv_b_type, kv_lora, n_rot,
                               v_head, n_head, n_tok, n_kv, q_pos, kv_pos, causal_window, kq_scale, out,
-                              scratch, stream, kv_stride, d_n_kv, sel, n_sel, max_sel, per_query);
+                              scratch, stream, kv_stride, d_n_kv, sel, n_sel, max_sel, per_query, sel_is_slots);
     } else if (kv_format == kKvQ5) {
         if (kv_lora % 32 != 0) throw std::invalid_argument("mla_attention: a Q5_0 latent needs kv_lora % 32 == 0");
         mla_attention_t<KvQ5>(q_absorbed, q_pe, static_cast<const KvQ5*>(kv_cmpr),
                               static_cast<const __half*>(k_pe), sinks, wv_b, wv_b_type, kv_lora, n_rot,
                               v_head, n_head, n_tok, n_kv, q_pos, kv_pos, causal_window, kq_scale, out,
-                              scratch, stream, kv_stride, d_n_kv, sel, n_sel, max_sel, per_query);
+                              scratch, stream, kv_stride, d_n_kv, sel, n_sel, max_sel, per_query, sel_is_slots);
     } else if (kv_format == kKvQ4) {
         if (kv_lora % 32 != 0) throw std::invalid_argument("mla_attention: a Q4_0 latent needs kv_lora % 32 == 0");
         mla_attention_t<KvQ4>(q_absorbed, q_pe, static_cast<const KvQ4*>(kv_cmpr),
                               static_cast<const __half*>(k_pe), sinks, wv_b, wv_b_type, kv_lora, n_rot,
                               v_head, n_head, n_tok, n_kv, q_pos, kv_pos, causal_window, kq_scale, out,
-                              scratch, stream, kv_stride, d_n_kv, sel, n_sel, max_sel, per_query);
+                              scratch, stream, kv_stride, d_n_kv, sel, n_sel, max_sel, per_query, sel_is_slots);
     } else if (kv_format == kKvNvfp4) {
         if (kv_lora % 32 != 0) throw std::invalid_argument("mla_attention: an NVFP4 latent needs kv_lora % 32 == 0");
         mla_attention_t<KvNvfp4>(q_absorbed, q_pe, static_cast<const KvNvfp4*>(kv_cmpr),
                                  static_cast<const __half*>(k_pe), sinks, wv_b, wv_b_type, kv_lora, n_rot,
                                  v_head, n_head, n_tok, n_kv, q_pos, kv_pos, causal_window, kq_scale, out,
-                                 scratch, stream, kv_stride, d_n_kv, sel, n_sel, max_sel, per_query);
+                                 scratch, stream, kv_stride, d_n_kv, sel, n_sel, max_sel, per_query, sel_is_slots);
     } else if (kv_format == kKvF16) {
         mla_attention_t<__half>(q_absorbed, q_pe, static_cast<const __half*>(kv_cmpr),
                                 static_cast<const __half*>(k_pe), sinks, wv_b, wv_b_type, kv_lora, n_rot,
                                 v_head, n_head, n_tok, n_kv, q_pos, kv_pos, causal_window, kq_scale, out,
-                                scratch, stream, kv_stride, d_n_kv, sel, n_sel, max_sel, per_query);
+                                scratch, stream, kv_stride, d_n_kv, sel, n_sel, max_sel, per_query, sel_is_slots);
     } else {
         mla_attention_t<float>(q_absorbed, q_pe, static_cast<const float*>(kv_cmpr),
                                static_cast<const float*>(k_pe), sinks, wv_b, wv_b_type, kv_lora, n_rot,
                                v_head, n_head, n_tok, n_kv, q_pos, kv_pos, causal_window, kq_scale, out,
-                               scratch, stream, kv_stride, d_n_kv, sel, n_sel, max_sel, per_query);
+                               scratch, stream, kv_stride, d_n_kv, sel, n_sel, max_sel, per_query, sel_is_slots);
     }
 }
 
@@ -4088,8 +4138,29 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
         capture_probe(stream, "map_slots_k");
     }
     // Map each token's selected experts to slots even when all experts are resident.
+    bool sm120_v3_done = false;
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+    // Wave-3 sm120_v3 xl_sm120 direct-load IQ2/IQ3/IQ4_XS MoE (ActQ16, cos=1.00000000 vs FP32):
+    // Strictly scoped to plain AR decode (`n_tok == 1 && !w.verify_exact`) so DFly2.1 verify keeps
+    // uniform Rule-E Q8_1 arithmetic across w=1 and w=2..8 (100% lossless bit-exact parity + verify_dedup_v2!).
+    if (resident && !asynchronous && !fetched && trace == nullptr && !w.verify_exact &&
+        n_tok == 1 && k <= 16 &&
+        own::sm120_v3_xl_enabled() &&
+        own::sm120_v3_moe_supported(w.gate_exps_type, w.up_exps_type, w.down_exps_type)) {
+        sm120_v3_done = own::sm120_v3_moe_run(
+            w.gate_exps_type, w.up_exps_type, w.down_exps_type,
+            w.resident->gate, w.resident->gate_stride,
+            w.resident->up, w.resident->up_stride,
+            w.resident->down, w.resident->down_stride,
+            routed_in, slots, rw, latent,
+            expert_dim, expert_ff, k, n_tok, swiglu_clamp, stream);
+        if (sm120_v3_done && early_shared) {
+            shared_expert(stream, q8_sh);
+        }
+    }
+#endif
     bool window_striped = false;
-    if (resident && want_resident_window && k == kWindowTopK &&
+    if (!sm120_v3_done && resident && want_resident_window && k == kWindowTopK &&
         w.gate_exps_type == w.up_exps_type) {
         static const bool vdedup_on = [] {
             const char* e = std::getenv("STRATA_HY4_FLASH_VERIFY_DEDUP_V2");
@@ -4389,7 +4460,7 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
     if (window_striped)
         own::moe_combine_multi(parts, rw, nullptr, latent, expert_dim, k, n_tok, stream);
     capture_probe(stream, "the stripes decision / combine");
-    if (!staged_batched && !window_striped) {
+    if (!staged_batched && !window_striped && !sm120_v3_done) {
     const std::size_t q8_col = own::act_size(expert_ff, 1);
     if (window) {
         // Batch all token/expert pairs for exact window verification.
