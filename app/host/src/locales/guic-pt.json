@@ -122,6 +122,8 @@
   "guic121": "Clique em um atalho e pressione as teclas desejadas. As alterações são salvas neste dispositivo. Escape cancela a gravação.",
   "guic122": "Arquivos locais",
   "guic123": "Esta placa gráfica Intel integrada ao processador ainda não é compatível com o Windows. O motor Intel do Strata para Windows funciona em Arc Pro B70 / B65.",
+  "guic124": "Citações em linha",
+  "guic125": "Cada toque em Citar escreve uma passagem em sua própria linha dentro da caixa de mensagem, e você responde logo depois da seta. Cada passagem fica acima da sua própria resposta. A mensagem sai exatamente como você digitou. Desligado mantém o cartão de citação acima da caixa.",
   "tskr1": "Executar uma vez",
   "tskr2": "{0} · {1}",
   "tskr3": "Parar esta execução",

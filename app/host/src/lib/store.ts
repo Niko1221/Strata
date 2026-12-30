@@ -200,6 +200,8 @@ export interface Prefs {
   approvalNotify: boolean;
   /** Two or more quoted passages are numbered and say who wrote them. */
   numberQuotes: boolean;
+  /** #6334: Quote writes the passage and an arrow into the message box itself, and the answer follows it; off keeps the card above the box. */
+  inlineQuotes: boolean;
   /** Saved from the first choice on: until then the default (features.ts) applies, also when it changes. */
   hideFailedTools?: boolean;
   /** Opt-in: once a day, at the start. */
@@ -256,6 +258,7 @@ const PREFS_DEFAULTS: Prefs = {
   doneSound: false,
   approvalNotify: false,
   numberQuotes: false,
+  inlineQuotes: false,
   autoUpdateCheck: false,
   lastAutoUpdateCheckAt: 0,
   autoChatTitle: false,
@@ -332,6 +335,7 @@ function loadPrefs(): Prefs {
         doneSound: parsed.doneSound === true,
         approvalNotify: parsed.approvalNotify === true,
         numberQuotes: parsed.numberQuotes === true,
+        inlineQuotes: parsed.inlineQuotes === true,
         hideFailedTools: typeof parsed.hideFailedTools === 'boolean' ? parsed.hideFailedTools : undefined,
         autoUpdateCheck: parsed.autoUpdateCheck === true,
         lastAutoUpdateCheckAt: Number.isFinite(Number(parsed.lastAutoUpdateCheckAt)) ? Number(parsed.lastAutoUpdateCheckAt) : 0,
@@ -978,6 +982,7 @@ export function takeParked(sessionId: string, index = 0): WaitingInput | undefin
 export function setDoneSound(doneSound: boolean) { savePrefs({ doneSound }); }
 export function setApprovalNotify(approvalNotify: boolean) { savePrefs({ approvalNotify }); }
 export function setNumberQuotes(numberQuotes: boolean) { savePrefs({ numberQuotes }); }
+export function setInlineQuotes(inlineQuotes: boolean) { savePrefs({ inlineQuotes }); }
 export function setHideFailedTools(hideFailedTools: boolean) { savePrefs({ hideFailedTools }); }
 export function setAutoUpdateCheck(autoUpdateCheck: boolean) { savePrefs({ autoUpdateCheck }); }
 export function markAutoUpdateChecked(at = Date.now()) { savePrefs({ lastAutoUpdateCheckAt: at }); }

@@ -122,6 +122,8 @@
   "guic121": "Klicken Sie auf ein Kürzel und drücken Sie die gewünschte Tastenkombination. Änderungen werden auf diesem Gerät gespeichert. Escape bricht ab.",
   "guic122": "Lokale Dateien",
   "guic123": "Diese in den Prozessor eingebaute Intel-Grafik wird unter Windows noch nicht unterstützt. Strata-Engine für Intel unter Windows läuft auf Arc Pro B70 / B65.",
+  "guic124": "Inline-Zitate",
+  "guic125": "Jeder Druck auf „Zitieren“ schreibt eine Stelle als eigene Zeile direkt in das Nachrichtenfeld, und du antwortest direkt nach dem Pfeil. Jede Stelle steht über ihrer eigenen Antwort. Gesendet wird genau das, was du geschrieben hast. Aus lässt die Karte über dem Feld.",
   "tskr1": "Einmal ausführen",
   "tskr2": "{0} · {1}",
   "tskr3": "Diesen Lauf stoppen",

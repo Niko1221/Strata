@@ -66,7 +66,7 @@ import { ApprovalDock } from '../components/ApprovalCard';
 import { artifactFromUrl, type PreviewArtifact } from '../lib/artifacts';
 import { openExternal } from '../lib/open-external';
 import { busyPlan, isGoalCommand, isLiveFollowUp, leadsFiles } from '../lib/while-busy';
-import { composeNumbered, composeQuoted, parseQuoted, rememberQuoteSources, type Quote, type QuoteSource } from '../lib/quotes';
+import { composeNumbered, composeQuoted, inlineQuoteLine, insertInlineQuote, parseQuoted, rememberQuoteSources, type Quote, type QuoteSource } from '../lib/quotes';
 /** Chat: talk to the one loaded model. */
 import { memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Markdown } from '../components/Markdown';
@@ -104,6 +104,7 @@ export function ChatScreen() {
     const streaming = useStore((s) => s.streaming);
     const whileBusy = useStore(s => s.whileBusy);
     const numberQuotes = useStore(s => s.numberQuotes);
+    const inlineQuotes = useStore(s => s.inlineQuotes);
     const modelSheet = useStore(s => s.engineReviewOpen || s.modelHelpOpen);
     const loading = useStore(s => s.historyLoading);
     const offline = useStore(s => s.historyOffline);
@@ -468,6 +469,31 @@ export function ChatScreen() {
     }
     /* The message list is memoised: a streamed token changes one message, and drawing the others again ran out of memory in a long chat.
        These handlers keep one identity for the life of the screen and always call the newest functions above. */
+    /** Quote either fills the card above the box (the shipped form) or, with "Inline quotes" on (#6334), writes the passage into the box itself:
+        one line per press, label and passage and an arrow, the caret after the arrow so the answer follows it. The message goes out as typed. */
+    const toggleQuotes = (text: string, messageId: string, role: 'user' | 'assistant', clear?: () => void) => {
+        const id = session?.id;
+        if (!id) return;
+        const composer = inlineQuotes ? composerRef.current : null;
+        const box = textarea.current;
+        const draft = composer ? composer.getDraft() : '';
+        // The caret in the box decides where the line goes; a selection elsewhere on the page (words picked in an answer, or find-in-page) does not move it.
+        const sel = document.getSelection();
+        const inBox = !!box && box === document.activeElement && (!sel || !sel.rangeCount || sel.containsNode(box, false));
+        const caret = inBox ? box.selectionStart : draft.length;
+        clear?.();
+        if (!inlineQuotes) { addQuote(id, text, messageId, role); return; }
+        const line = inlineQuoteLine(tr(role === 'user' ? 'Quoting you' : 'Quoting the assistant'), text);
+        if (!line || !composer) return;
+        const next = insertInlineQuote(draft, caret, line);
+        composer.setDraft(next.draft);
+        requestAnimationFrame(() => {
+            const el = textarea.current;
+            if (!el) return;
+            el.focus({ preventScroll: true });
+            el.setSelectionRange(next.caret, next.caret);
+        });
+    };
     const handlers = {
         onEditPrompt: editPrompt,
         onFiles: () => selectPreview(FILES_ID),
@@ -479,6 +505,7 @@ export function ChatScreen() {
         onOpenFile: openInlineFile,
         onOpenFolder: openInlineFolder,
         onRequestBranch: requestBranch,
+        onQuote: toggleQuotes,
     };
     const latestHandlers = useRef(handlers);
     latestHandlers.current = handlers;
@@ -872,7 +899,7 @@ export function ChatScreen() {
       </>);
     }
     return (<>
-      {selection && session ? <button type="button" className="quote-selection" style={{ left: selection.x, top: selection.y }} onMouseDown={e => e.preventDefault()} onClick={() => { addQuote(session.id, selection.text, selection.messageId, selection.role); window.getSelection()?.removeAllRanges(); setSelection(null); }}>{tr("Quote")}</button> : null}
+      {selection && session ? <button type="button" className="quote-selection" style={{ left: selection.x, top: selection.y }} onMouseDown={e => e.preventDefault()} onClick={() => toggleQuotes(selection.text, selection.messageId, selection.role, () => { window.getSelection()?.removeAllRanges(); setSelection(null); })}>{tr("Quote")}</button> : null}
       {toolbar}
 
       {/* The composer belongs to the column of the conversation: over the whole window it would sit underneath an open panel. */}
@@ -1570,7 +1597,7 @@ function Composer({ blank, welcome, chooseFolder, composerRef, loaded, streaming
     </div>);
 }
 const Message = memo(MessageView);
-function MessageView({ message, branchDisabled, onReviewDraft, planApproval, retrySummary, isLast, onInspect, inspecting, onFiles, onEditPrompt, onPreview, onClosePreview, onOpenLink, onOpenFile, onOpenFolder, onRequestBranch, onOpenTimeSkip, timeSkipRun, }: {
+function MessageView({ message, branchDisabled, onReviewDraft, planApproval, retrySummary, isLast, onInspect, inspecting, onFiles, onEditPrompt, onPreview, onClosePreview, onOpenLink, onOpenFile, onOpenFolder, onRequestBranch, onOpenTimeSkip, onQuote, timeSkipRun, }: {
     message: ChatMessage;
     branchDisabled: boolean;
     onReviewDraft: (text: string) => void;
@@ -1588,6 +1615,7 @@ function MessageView({ message, branchDisabled, onReviewDraft, planApproval, ret
     onOpenFolder: (filePath: string, dirPath: string) => void;
     onRequestBranch: (messageId: string) => void;
     onOpenTimeSkip: (id: string) => void;
+    onQuote: (text: string, messageId: string, role: 'user' | 'assistant') => void;
     timeSkipRun?: TimeSkipRun;
 }) {
     const timeSkipDone = !!timeSkipRun?.completedAt, timeSkipReal = !!timeSkipRun?.job;
@@ -1635,7 +1663,7 @@ function MessageView({ message, branchDisabled, onReviewDraft, planApproval, ret
                 if (prompt !== null)
                     onEditPrompt();
             }}/>
-            {displayText && <IconBtn name="quote" title={tr("Quote")} onClick={() => activeSession && addQuote(activeSession, displayText, m.id, 'user')}/>}
+            {displayText && <IconBtn name="quote" title={tr("Quote")} onClick={() => onQuote(displayText, m.id, 'user')}/>}
             <IconBtn name="branch" title={tr("Branch from here")} disabled={branchDisabled} onClick={() => onRequestBranch(m.id)}/>
           </span>
         </div>
@@ -1742,7 +1770,7 @@ function MessageView({ message, branchDisabled, onReviewDraft, planApproval, ret
             {!hasRecovery && !(m.planRun && m.error) && (m.error || m.stopped ? <Btn icon="refresh" size="sm" disabled={streaming} onClick={() => void retryLast(m.id)}>{tr(retryLabel)}</Btn> :
                 <IconBtn name="refresh" title={tr(retryLabel)} size={16} disabled={streaming} onClick={() => void retryLast(m.id)}/>)}
             {answerText && <>
-                <IconBtn name="quote" title={tr("Quote")} size={16} onClick={() => activeSession && addQuote(activeSession, answerText, m.id, 'assistant')}/>
+                <IconBtn name="quote" title={tr("Quote")} size={16} onClick={() => onQuote(answerText, m.id, 'assistant')}/>
                 <IconBtn name="branch" title={tr("Branch from here")} size={16} disabled={branchDisabled} onClick={() => onRequestBranch(m.id)}/>
             </>}
           </span>

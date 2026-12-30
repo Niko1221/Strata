@@ -122,6 +122,8 @@
   "guic121": "Click a shortcut, then press your preferred keys. Changes are saved on this device. Escape cancels recording.",
   "guic122": "Local files",
   "guic123": "This Intel graphics built into the processor isn’t supported on Windows yet. Strata’s Windows Intel engine runs on Arc Pro B70 / B65.",
+  "guic124": "Inline quotes",
+  "guic125": "Each press of Quote writes one passage into the message box itself, on a line of its own, and you answer right after the arrow. Every passage sits above its own answer. The message goes out exactly as you typed it. Off keeps the quote card above the box.",
   "tskr1": "Run once",
   "tskr2": "{0} · {1}",
   "tskr3": "Stop this run",

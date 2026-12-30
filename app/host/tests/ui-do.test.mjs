@@ -435,7 +435,9 @@ test('#4785 a quoted message carries the quotes in one fixed form and reads back
 
 test('#4785 quoting is wired: the menu, the selection, the box above the composer, the sending and the sent bubble', () => {
   const chat = src('screens/Chat.tsx');
-  assert.equal((chat.match(/addQuote\(activeSession, (displayText|answerText), m\.id, '(user|assistant)'\)/g) ?? []).length, 2, 'a Quote item in the menu of both kinds of message');
+  // #6334: both menus still carry a Quote item; the call goes through one handler that keeps addQuote for the default (card) path.
+  assert.equal((chat.match(/onQuote\((displayText|answerText), m\.id, '(user|assistant)'\)/g) ?? []).length, 2, 'a Quote item in the menu of both kinds of message');
+  assert.match(chat, /if \(!inlineQuotes\) \{ addQuote\(id, text, messageId, role\); return; \}/, 'the card path still calls addQuote unchanged');
   assert.match(chat, /document\.addEventListener\('selectionchange', read\)/);
   assert.match(chat, /data-message-id=\{m\.id\}/);
   assert.match(chat, /if \(!quotes\.length \|\| text\.startsWith\('\/'\)\) return text;/, 'a command goes out as typed');

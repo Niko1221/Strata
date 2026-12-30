@@ -122,6 +122,8 @@
   "guic121": "Cliquez sur un raccourci puis appuyez sur les touches souhaitées. Les modifications sont enregistrées sur cet appareil. Échap annule l’enregistrement.",
   "guic122": "Fichiers locaux",
   "guic123": "Ce circuit graphique Intel intégré au processeur n’est pas encore pris en charge sous Windows. Le moteur Intel de Strata pour Windows fonctionne sur les Arc Pro B70 / B65.",
+  "guic124": "Citations en ligne",
+  "guic125": "Chaque appui sur Citation écrit un passage sur sa propre ligne dans la zone de message, et vous répondez juste après la flèche. Chaque passage se trouve au-dessus de sa propre réponse. Le message part exactement tel que vous l’avez écrit. Désactivé, la carte de citation reste au-dessus de la zone.",
   "tskr1": "Lancer une fois",
   "tskr2": "{0} · {1}",
   "tskr3": "Arrêter cette exécution",
