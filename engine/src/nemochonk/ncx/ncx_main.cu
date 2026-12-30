@@ -4756,13 +4756,14 @@ void Engine::shrink_hot_pool_for_kv(size_t want_free, const char* reason) {
     if (stc) CK(cudaStreamSynchronize(stc));
     std::fill(promo_pending.begin(), promo_pending.end(), 0);
     const int old_nhot = tier.nhot_active;
-    const size_t old_mapped = pool_arena.mapped_bytes();
     const size_t scratch_end = (size_t)tier.nscratch * tier.slot_bytes;
-    const int min_keep = std::min(tier.nhot_active, 2);
+    // PoolArena trims in whole mapped chunks (up to 64 MiB on HIP / 16 MiB coarse on CUDA): evict past
+    // enough chunk boundaries so trim_to() always frees >= want_free instead of 0.000 GiB.
+    const size_t max_keep_end = pool_arena.keep_limit_for_free(want_free);
     int nh = tier.nhot_active;
-    while (nh > min_keep) {
+    while (nh > 0) {
         const size_t cur_end = tier.slot_off[(size_t)nh - 1] + tier.slot_cap[(size_t)nh - 1];
-        if (old_mapped > cur_end && old_mapped - cur_end >= want_free) break;
+        if (cur_end <= max_keep_end) break;
         --nh;
         const int g = tier.slot_g[(size_t)nh];
         if (g >= 0) {
@@ -4772,20 +4773,7 @@ void Engine::shrink_hot_pool_for_kv(size_t want_free, const char* reason) {
             tab_dirty[(size_t)(g / NEXP)] = 1;
         }
     }
-    size_t new_end = nh > 0 ? (tier.slot_off[(size_t)nh - 1] + tier.slot_cap[(size_t)nh - 1]) : scratch_end;
-    if (old_mapped <= new_end || old_mapped - new_end < want_free) {
-        while (nh > 0) {
-            --nh;
-            const int g = tier.slot_g[(size_t)nh];
-            if (g >= 0) {
-                tier.res[(size_t)g] = -1;
-                tier.slot_g[(size_t)nh] = -1;
-                tier.last[(size_t)nh] = 0;
-                tab_dirty[(size_t)(g / NEXP)] = 1;
-            }
-        }
-        new_end = scratch_end;
-    }
+    const size_t new_end = nh > 0 ? (tier.slot_off[(size_t)nh - 1] + tier.slot_cap[(size_t)nh - 1]) : scratch_end;
     tier.nhot_active = nh;
     vlru.rebuild(tier.nhot_active, tier.slot_cap, tier.slot_g, tier.last);
     const size_t freed = pool_arena.trim_to(new_end);
@@ -5407,7 +5395,7 @@ bool Engine::ensure_kv_for(int tokens) {
         // When PoolArena uses uniform coarse chunks (e.g. HIP 64 MiB BOs) and cannot hand off 2 MiB handles directly,
         // proactively trim tail chunks before kv_arena.ensure_with() so hipMemCreate/cuMemCreate never hits mid-loop OOM.
         if (pool_elastic && !pp_on && !pool_arena.can_take_chunk(scratch_end) && fb < need_kv + margin) {
-            const size_t deficit = (need_kv + margin) - fb + pool_arena.chunk_size();
+            const size_t deficit = (need_kv + margin) - fb;
             shrink_hot_pool_for_kv(deficit);
             ncx_mem_info(&fb, &tb);
         }
@@ -5460,12 +5448,12 @@ bool Engine::ensure_kv_for(int tokens) {
             }
             if (!ok) {
                 const size_t rem_need = kv_arena.bytes_needed(eff_tokens);
-                shrink_hot_pool_for_kv(rem_need + (256ull << 20) + pool_arena.chunk_size());
+                shrink_hot_pool_for_kv(rem_need + (256ull << 20));
                 ok = kv_arena.ensure(eff_tokens);
             }
             if (!ok) {
                 const size_t rem_need = kv_arena.bytes_needed(eff_tokens);
-                shrink_hot_pool_for_kv(rem_need + (512ull << 20) + pool_arena.chunk_size());
+                shrink_hot_pool_for_kv(rem_need + (512ull << 20));
                 ok = kv_arena.ensure(eff_tokens);
             }
         }
