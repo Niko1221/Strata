@@ -5,10 +5,30 @@
  * "Details" for experts. Strings are fixed so every language has them.
  */
 import { tr } from './i18n';
+import { appModeKnown } from './app-mode';
 
 export interface PlainFailure { message: string; next?: string; detail?: string; kind: string }
+export interface PlainFailureOptions { platform?: string }
 
-interface Rule { kind: string; match: RegExp; message: string | ((m: RegExpMatchArray) => string); next?: string; detail?: (m: RegExpMatchArray, raw: string) => string | undefined }
+interface Rule {
+  kind: string;
+  match: RegExp;
+  message: string | ((m: RegExpMatchArray, opts?: PlainFailureOptions) => string);
+  next?: string | ((m: RegExpMatchArray, opts?: PlainFailureOptions) => string);
+  detail?: (m: RegExpMatchArray, raw: string) => string | undefined;
+}
+
+function isWindowsPlatform(override?: string): boolean {
+  const raw = String(
+    override
+    ?? appModeKnown()?.platform
+    ?? (typeof navigator !== 'undefined' ? (navigator.platform || navigator.userAgent) : '')
+    ?? (typeof process !== 'undefined' ? process.platform : '')
+  ).trim();
+  if (!raw) return true;
+  if (/darwin|macintosh|\bmac|linux|x11|freebsd/i.test(raw)) return false;
+  return /^(?:win32|win64|windows)\b|\bwindows\b/i.test(raw);
+}
 
 const MEMORY = 'The model stopped while starting, most likely because the PC ran low on memory.';
 const MEMORY_NEXT = 'Close other programs and try again, or choose “Leave room for my work”. In Expert mode you can also turn on the low-RAM option, so part of the model is read from the SSD.';
@@ -58,7 +78,17 @@ const RULES: Rule[] = [
   { kind: 'dll-bad', match: /0xC000007B|3221225595|-1073741701|0xC0000142|3221225794|0xC000012F|bad image/i, message: 'The engine could not start because one of its program files does not fit this computer or is damaged.', next: 'Reinstall Strata or press Repair. If it keeps happening, update your graphics driver.' },
   { kind: 'cpu-unsupported', match: /0xC000001D|3221225501|illegal instruction|SIGILL/i, message: 'The engine needs a newer processor feature than this computer has.', next: 'Open Details and share them when you ask for help.' },
   { kind: 'crash', match: /0xC0000005|3221225477|0xC0000409|3221226505|segmentation fault|SIGSEGV|exit code 139/i, message: 'The engine crashed while starting.', next: 'Restart the PC and try again. If it keeps happening, update your graphics driver and open Details when you ask for help.' },
-  { kind: 'blocked', match: /0xC0000022|3221225506|\bEACCES\b|\bEPERM\b|operation not permitted/i, message: 'Windows or your security software stopped the engine from starting.', next: 'Allow Strata in your security software, then try again.' },
+  { kind: 'blocked', match: /0xC0000022|3221225506/i, message: 'Windows or your security software stopped the engine from starting.', next: 'Allow Strata in your security software, then try again.' },
+  {
+    kind: 'blocked',
+    match: /\bEACCES\b|\bEPERM\b|operation not permitted/i,
+    message: (_m, opts) => isWindowsPlatform(opts?.platform)
+      ? 'Windows or your security software stopped the engine from starting.'
+      : 'The system did not allow Strata to run or access the engine files.',
+    next: (_m, opts) => isWindowsPlatform(opts?.platform)
+      ? 'Allow Strata in your security software, then try again.'
+      : 'Check file permissions and mount options for your Strata and model folders, then try again.',
+  },
   { kind: 'file-missing', match: /\bENOENT\b|no such file or directory|cannot find the (?:file|path)|0x80070002|exit code 127|file not found/i, message: 'Strata could not find a file it needs to start the engine.', next: 'Reinstall Strata or press Repair.' },
   // The engine says it in its own log (the start error carries the last lines): no room left on the card after the weights and the conversation cache (#3723).
   { kind: 'vram', match: /no VRAM is left|not enough (?:free )?(?:VRAM|graphics memory|GPU memory|video memory)|out of (?:VRAM|GPU memory|video memory)|VRAM (?:is )?(?:full|exhausted)/i, message: 'The model did not fit in your graphics card’s memory.', next: 'Lower the conversation context, or set Context memory to Q4 in Expert settings, then try again.' },
@@ -75,12 +105,14 @@ const RULES: Rule[] = [
 ];
 
 /** The message as a person should read it, its next step, and the original text for the Details disclosure. */
-export function plainFailure(raw: string | null | undefined): PlainFailure {
+export function plainFailure(raw: string | null | undefined, opts?: PlainFailureOptions): PlainFailure {
   const text = unwrapErrorPayload(String(raw ?? '').replace(/^\s*Fixture:\s*/i, '').trim());
   for (const rule of RULES) {
     const m = text.match(rule.match);
     if (!m) continue;
-    return { kind: rule.kind, message: typeof rule.message === 'function' ? rule.message(m) : rule.message, next: rule.next, detail: rule.detail ? rule.detail(m, text) : text };
+    const message = typeof rule.message === 'function' ? rule.message(m, opts) : rule.message;
+    const next = typeof rule.next === 'function' ? rule.next(m, opts) : rule.next;
+    return { kind: rule.kind, message, next, detail: rule.detail ? rule.detail(m, text) : text };
   }
   return { kind: 'plain', message: text.replace(/^./, c => c.toUpperCase()) };
 }
@@ -129,7 +161,7 @@ export function chatFailure(raw: string | null | undefined): PlainFailure {
 }
 
 /** Translated copy of a failure, ready to show. */
-export function plainFailureText(raw: string | null | undefined) {
-  const f = plainFailure(raw);
+export function plainFailureText(raw: string | null | undefined, opts?: PlainFailureOptions) {
+  const f = plainFailure(raw, opts);
   return { ...f, message: tr(f.message), next: f.next ? tr(f.next) : undefined };
 }

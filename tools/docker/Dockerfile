@@ -47,9 +47,9 @@ RUN test -f /opt/strata/terminal/third_party/strata-gguf-py/gguf/__init__.py
 #         bundled or belongs to the OS / GPU driver (packaging/binary_deps.py, the check the packager runs)
 FROM ${BASE_IMAGE} AS verify
 COPY --from=terminal /opt/strata/terminal /opt/strata/terminal
-# package_engine.py imports its sibling modules (binary_deps, lib_notices, elf_check) and lib_notices reads the licence texts from notices/ beside it:
+# package_engine.py imports its sibling modules (binary_deps, hip_runtime_check, lib_notices, elf_check) and lib_notices reads the licence texts from notices/ beside it:
 # every one of them has to be here (test_docker_files checks the list against the imports)
-COPY terminal-src/tools/packaging/package_engine.py terminal-src/tools/packaging/binary_deps.py terminal-src/tools/packaging/lib_notices.py terminal-src/tools/packaging/elf_check.py /opt/strata/terminal/packaging/
+COPY terminal-src/tools/packaging/package_engine.py terminal-src/tools/packaging/binary_deps.py terminal-src/tools/packaging/hip_runtime_check.py terminal-src/tools/packaging/lib_notices.py terminal-src/tools/packaging/elf_check.py /opt/strata/terminal/packaging/
 COPY terminal-src/tools/packaging/notices/ /opt/strata/terminal/packaging/notices/
 COPY engine/ /engine/
 COPY shapes/ /shapes/
