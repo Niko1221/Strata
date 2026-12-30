@@ -530,6 +530,7 @@ if(STRATA_HAVE_Q4S_BUILD AND NOT _sycl_with_spir64 AND
     src/core/verify.cpp src/kernels/cuda/native_mmvq.dp.cpp src/kernels/cuda/shared_expert.dp.cpp
     src/kernels/cuda/qsa_select.dp.cpp src/kernels/cuda/qsa_decode_attn.dp.cpp
     src/kernels/cuda/fused_gr.dp.cpp src/kernels/sycl_q4s_parity.cpp
+    src/kernels/qsa_topk_parity.cpp
     src/kernels/qwen4_packed_projection_parity.cpp
     src/kernels/cuda/dflash2.dp.cpp
     APPEND PROPERTY COMPILE_DEFINITIONS STRATA_Q4S_BMG_AOT=1)
@@ -921,6 +922,10 @@ if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU
   target_link_libraries(qsa_topk_parity PRIVATE strata_kernels)
   add_test(NAME qsa_topk_decode_parity COMMAND qsa_topk_parity 4101 8 1 8192 0)
   add_test(NAME qsa_topk_prefill_parity COMMAND qsa_topk_parity 4095 64 1 8192 1)
+  if(_q4s_gdn_c16 AND STRATA_GEOMETRY STREQUAL "q4_lite")
+    add_test(NAME qwen4_live_topk_parity COMMAND qsa_topk_parity --qwen4-live)
+    set_tests_properties(qwen4_live_topk_parity PROPERTIES SKIP_RETURN_CODE 77)
+  endif()
   # (upstream PR #413's gdn_rec_parity is an SM-holding NVIDIA bench - PTX timers, __nanosleep - not built here; the
   # key-head kernel is checked through the engine: output hashes with STRATA_GDN_KEYHEAD=1 and without)
   # the conversation snapshots (#216) against the engine, as upstream's STRATA_BUILD_CONVERSATION_TESTS
