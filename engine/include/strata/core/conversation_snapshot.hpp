@@ -46,9 +46,13 @@ bool conversation_kv_verify(const ConversationKv& image, const QsaState& state, 
 // conversation_kv_save).  Caller synchronizes the device first and keeps the state untouched while it is read.
 bool conversation_kv_source(SessionKvSource& source, const QsaState& state, const ModelGeometry& g,
                             int64_t upto, bool include_index, std::string& error);
-// The bytes of each K/V part (k, v, k_scale, v_scale, pooled) a snapshot of `upto` tokens holds: no state read.
+// The bytes of each K/V part (k, v, k_scale, v_scale, pooled, mean) a snapshot of `upto` tokens holds: no state read.
 bool conversation_kv_part_sizes(const QsaState& state, const ModelGeometry& g, int64_t upto, bool include_index,
-                                std::array<uint64_t, 5>& sizes, std::string& error);
+                                std::array<uint64_t, 6>& sizes, std::string& error);
+// Makes the ManifoldKV block-DC means final for a park at `upto`: complete committed blocks are flushed, then the
+// partial last block with its partial mean (leaving the block's flush cursor past it, so a resume never rewrites it
+// with a mean that misses the rows appended later).  No-op without block-DC.  Synchronizes the device.
+bool conversation_kv_finalize_means(const QsaState& state, const ModelGeometry& g, int64_t upto, std::string& error);
 // Disk sessions: the read limits this session can ever restore - its geometry and layer range, at most
 // min(max_tokens, its cells) tokens, `max_checkpoints` checkpoints, the exact running-state sizes and the K/V part
 // sizes at that many tokens - so session_file_read refuses an oversized or foreign file before it allocates.
@@ -61,6 +65,8 @@ bool conversation_session_read_limits(SessionReadLimits& limits, const SessionSt
 
 struct ConversationStateSizes {
     size_t gdn = 0, ple = 0, tail = 0, dead = 0, block_pos = 0;
+    // ManifoldKV block-DC (0 without it): mf_valid bytes per QSA layer, mf_flushed bytes per layer.
+    size_t mf_valid = 0, mf_flushed = 0;
 };
 /// Whole-model sizes: `gdn` covers every GDN layer, the indexer sizes are per QSA layer.
 bool conversation_state_sizes(const ModelGeometry& g, ConversationStateSizes& sizes, std::string& error);

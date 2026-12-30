@@ -180,7 +180,7 @@ bool session_file_write(const std::string& path, const SavedConversation& image,
 struct SessionKvSource {
     int format = 0;
     int64_t cells = 0, heads = 0, head_dim = 0, page_size = 0, pooled_rows = 0, idx_dim = 0;
-    std::array<size_t, 5> sizes{};
+    std::array<size_t, 6> sizes{};
     std::function<bool(size_t part, size_t offset, void* dst, size_t n)> read;
     std::function<std::string()> error;
 };
@@ -223,11 +223,13 @@ struct SessionReadLimits {
     // the runtime's geometry and layer range: a file with others is refused before its state arrays are read
     std::optional<std::array<int64_t, 18>> geometry;
     std::optional<std::pair<int64_t, int64_t>> layer_range;
-    // the most bytes of each running-state array (gdn, ple, tails, dead, block_pos), live and per checkpoint
-    std::array<uint64_t, 5> max_state_bytes{UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX};
-    // per K/V layer (the QSA layers, then the draft): the most bytes of each part (k, v, k_scale, v_scale, pooled).
-    // A layer past the end of the list is bounded by the payload only.
-    std::vector<std::array<uint64_t, 5>> max_kv_bytes;
+    // the most bytes of each running-state array (gdn, ple, tails, dead, block_pos, mf_valid, mf_flushed), live and
+    // per checkpoint
+    std::array<uint64_t, 7> max_state_bytes{UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX,
+                                            UINT64_MAX, UINT64_MAX};
+    // per K/V layer (the QSA layers, then the draft): the most bytes of each part (k, v, k_scale, v_scale, pooled,
+    // mean).  A layer past the end of the list is bounded by the payload only.
+    std::vector<std::array<uint64_t, 6>> max_kv_bytes;
     // the RAM PREFLIGHT: asked once the header and identity match and before any payload allocation, with what the
     // parse holds at its peak (session_read_peak_bytes); false refuses the file.  Not a reservation.
     std::function<bool(uint64_t need_bytes, std::string& why)> admit;
