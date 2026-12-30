@@ -56,6 +56,7 @@ enum KvFormat : int {
     kKvManifold4 = 5,
     kKvManifold3 = 6,
     kKvManifold5 = 7,
+    kKvManifold4S4d2 = 8,
 };
 
 /// K8V4's halves as the single-format append kernels see them, so a hybrid layer's host copy (and the prompt path's

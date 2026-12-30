@@ -531,6 +531,137 @@ int main() {
         }
     }
 
+    // 7. ManifoldKV v4/v5: manifold_4b_s4d2b, S4D-2b++ SWAR sign-XOR + cosine-optimal search,
+    //    online Value-Coherence c_b*, NoPE/high-gain Erasure-Zeroing guard, Causal Anchor-Page (P=16, M=4).
+    {
+        CHECK(k::kv_manifold_mode_valid(k::kManifoldMode4bS4d2b), "kManifoldMode4bS4d2b not valid");
+        CHECK(!k::kv_manifold_mode_valid(6), "unexpected mode 6 valid");
+        CHECK(k::kv_manifold_k_bytes_per_head(256, k::kManifoldMode4bS4d2b) == 132, "4b_s4d2b K bytes != 132");
+        CHECK(k::kv_manifold_v_bytes_per_head(256, k::kManifoldMode4bS4d2b) == 68, "4b_s4d2b V bytes != 68");
+        const k::QsaShapes s_real = k::qsa_real_shapes();
+        CHECK(k::kv_manifold_bytes_per_cell(s_real, k::kManifoldMode4bS4d2b) == 400, "4b_s4d2b bytes/cell != 400");
+        CHECK((2 * 4 * k::kv_manifold_k_bytes_per_head(256, k::kManifoldMode4bS4d2b)) % 16 == 0, "4b_s4d2b K page align");
+        CHECK((2 * 4 * k::kv_manifold_v_bytes_per_head(256, k::kManifoldMode4bS4d2b)) % 16 == 0, "4b_s4d2b V page align");
+
+        // 7a. Exhaustive S4D-2b++ 16-shape SWAR sign-XOR decoder exactness across all 256 bytes
+        for (int b = 0; b < 256; ++b) {
+            const int shape = b & 0x0F;
+            const int signs = (b >> 4) & 0x0F;
+            for (int j = 0; j < 4; ++j) {
+                const float mag = k::manifold_s4d_shape_coord(shape, j);
+                const float want = ((signs >> j) & 1) ? -mag : mag;
+                const float got = k::manifold_s4d_decode1((uint8_t) b, j);
+                CHECK(got == want, "S4D-2b decode mismatch byte=0x%02x j=%d: %.7g != %.7g", b, j, got, want);
+            }
+        }
+
+        // 7b. S4D-2b++ cosine-optimal Value MSE must strictly beat scalar 2-bit Lloyd-Max on rotated Gaussian rows
+        std::mt19937 v5_rng(54321);
+        std::normal_distribution<float> v5_nd(0.0f, 1.0f);
+        double mse_2b = 0.0, mse_s4d = 0.0, energy = 0.0;
+        for (int t = 0; t < 256; ++t) {
+            float x[256], out2[256], outs[256];
+            for (int i = 0; i < 256; ++i) x[i] = v5_nd(v5_rng);
+            x[0] *= 10.0f;
+            fwht256_host(x);
+            k::block_manifold_2b b2{}, bs{};
+            k::quantize_block_manifold_2b_host(x, b2, true);
+            k::dequantize_block_manifold_2b_host(b2, out2);
+            k::quantize_block_manifold_s4d2b_pp_host(x, bs, true);
+            k::dequantize_block_manifold_s4d2b_host(bs, outs);
+            for (int i = 0; i < 256; ++i) {
+                energy += (double) x[i] * x[i];
+                const double e2 = (double) x[i] - out2[i];
+                const double es = (double) x[i] - outs[i];
+                mse_2b += e2 * e2;
+                mse_s4d += es * es;
+            }
+        }
+        const double rel_2b = mse_2b / energy;
+        const double rel_s4d = mse_s4d / energy;
+        std::printf("  S4D-2b++ rel MSE=%.5f vs scalar 2b=%.5f\n", rel_s4d, rel_2b);
+        CHECK(rel_s4d < rel_2b, "S4D-2b++ rel MSE %.5f not better than scalar 2b %.5f", rel_s4d, rel_2b);
+        CHECK(rel_s4d < 0.102, "S4D-2b++ rel MSE %.5f exceeds 0.102", rel_s4d);
+
+        // 7c. Degenerate/hostile inputs: zero, NaN, Inf, antipodal Key Erasure-Zeroing
+        {
+            const float nan = std::numeric_limits<float>::quiet_NaN();
+            const float inf = std::numeric_limits<float>::infinity();
+            CHECK(k::manifold_optimal_scale(0.0f, 0.0f, 1.0f, 0.0f, false) == 0.0f, "zero key scale");
+            CHECK(k::manifold_optimal_scale(10.0f, -1.0f, 10.0f, 0.2f, false) == 0.0f, "antipodal key erasure-zeroing");
+            CHECK(k::manifold_optimal_scale(10.0f, 0.0f, 10.0f, 0.2f, false) == 0.0f, "orthogonal key erasure-zeroing");
+            CHECK(k::manifold_optimal_scale(nan, 1.0f, 1.0f, 1.0f, false) == 0.0f, "NaN key erasure-zeroing");
+            CHECK(k::manifold_optimal_scale(10.0f, nan, 10.0f, 0.2f, true) == 0.0f, "NaN value erasure-zeroing");
+
+            float bad_v[256] = {};
+            float out[256] = {};
+            k::block_manifold_2b bs{};
+            k::quantize_block_manifold_s4d2b_pp_host(bad_v, bs, true);
+            k::dequantize_block_manifold_s4d2b_host(bs, out);
+            for (int i = 0; i < 256; ++i) CHECK(out[i] == 0.0f && std::isfinite(out[i]), "S4D zero non-zero");
+
+            bad_v[0] = nan;
+            bad_v[1] = inf;
+            k::quantize_block_manifold_s4d2b_pp_host(bad_v, bs, true);
+            k::dequantize_block_manifold_s4d2b_host(bs, out);
+            for (int i = 0; i < 256; ++i) CHECK(out[i] == 0.0f && std::isfinite(out[i]), "S4D NaN/Inf not zeroed");
+        }
+
+        // 7d. Online Value-Coherence c_b* (Prop. 1(3)): decorrelated -> ~1.0, identical/coherent -> >1.0, zero/NaN -> 1.0
+        {
+            constexpr int P = 16, D = 256;
+            std::vector<float> y_id(P * D), h_id(P * D);
+            float base[D];
+            for (int d = 0; d < D; ++d) base[d] = v5_nd(v5_rng);
+            fwht256_host(base);
+            k::block_manifold_2b bs{};
+            k::quantize_block_manifold_s4d2b_pp_host(base, bs, true);
+            float dec[D];
+            k::dequantize_block_manifold_s4d2b_host(bs, dec);
+            for (int t = 0; t < P; ++t) {
+                std::memcpy(y_id.data() + t * D, base, sizeof(base));
+                std::memcpy(h_id.data() + t * D, dec, sizeof(dec));
+            }
+            const float c_id = k::manifold_online_value_coherence_scale_host(y_id.data(), h_id.data(), P, D);
+            CHECK(c_id >= 1.0f && std::isfinite(c_id), "c_b* identical out of bounds: %.6f", c_id);
+
+            std::vector<float> y_shared(P * D), h_shared(P * D);
+            for (int t = 0; t < P; ++t) {
+                float row[D], row_hat[D];
+                for (int d = 0; d < D; ++d) row[d] = base[d] + 0.15f * v5_nd(v5_rng);
+                fwht256_host(row);
+                k::quantize_block_manifold_s4d2b_pp_host(row, bs, true);
+                k::dequantize_block_manifold_s4d2b_host(bs, row_hat);
+                std::memcpy(y_shared.data() + t * D, row, sizeof(row));
+                std::memcpy(h_shared.data() + t * D, row_hat, sizeof(row_hat));
+            }
+            const float c_shared = k::manifold_online_value_coherence_scale_host(y_shared.data(), h_shared.data(), P, D);
+            CHECK(c_shared > 1.01f && c_shared < 1.25f, "c_b* coherent block unexpected: %.6f", c_shared);
+
+            std::vector<float> zeros(P * D, 0.0f);
+            CHECK(k::manifold_online_value_coherence_scale_host(zeros.data(), zeros.data(), P, D) == 1.0f, "c_b* zeros");
+            zeros[0] = std::numeric_limits<float>::quiet_NaN();
+            CHECK(k::manifold_online_value_coherence_scale_host(zeros.data(), zeros.data(), P, D) == 1.0f, "c_b* NaN");
+        }
+
+        // 7e. NoPE / high-gain sensitivity policy & Causal Anchor-Page (P=16, M=4)
+        {
+            const auto nope = k::manifold_detect_nope_high_gain_sensitivity(0.0, 1.0, 8.0, 256);
+            CHECK(nope.is_nope && nope.enforce_erasure_zeroing && nope.min_key_bits == 4, "NoPE policy");
+            const auto higain = k::manifold_detect_nope_high_gain_sensitivity(1000000.0, 4.0, 8.0, 128);
+            CHECK(!higain.is_nope && higain.is_high_gain && higain.enforce_erasure_zeroing && higain.min_key_bits == 4,
+                  "High-gain policy");
+            const auto std_rope = k::manifold_detect_nope_high_gain_sensitivity(1000000.0, 1.0, 12.0, 256);
+            CHECK(!std_rope.is_nope && !std_rope.is_high_gain && std_rope.min_key_bits == 2, "Standard RoPE policy");
+
+            constexpr k::ManifoldCausalAnchorConfig anc{};
+            CHECK(anc.macro_tokens() == 64, "anchor macro_tokens != 64");
+            CHECK(anc.is_anchor_page(0) && !anc.is_anchor_page(1) && !anc.is_anchor_page(3) && anc.is_anchor_page(4),
+                  "anchor page cadence");
+            CHECK(anc.anchor_page_index(7) == 4 && anc.anchor_page_index(8) == 8, "anchor page index");
+        }
+    }
+
     if (g_fail > 0) {
         std::fprintf(stderr, "kv_manifold_test FAILED (%d failures)\n", g_fail);
         return 1;

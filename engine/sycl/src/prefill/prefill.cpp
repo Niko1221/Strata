@@ -1203,11 +1203,14 @@ void take_stage(Alloc& o_borrowed, const core::SessionState& ss, const strata::k
         st.k_scale = o.take<uint16_t>(rows * (s.head_dim / 64), ok);
         st.v_q4 = o.take<uint8_t>(rows * strata::kernels::kv_q4_bytes_per_head((int) s.head_dim), ok);
     } else if (q0.kv_q4 || q0.kv_manifold_bits != 0) {   // manifold codes live in the k_q4/v_q4 arrays, at manifold row bytes
-        const size_t q4_row = q0.kv_manifold_bits != 0
-            ? (size_t) strata::kernels::kv_manifold_bytes_per_head((int) s.head_dim, q0.kv_manifold_bits)
+        const size_t q4_k_row = q0.kv_manifold_bits != 0
+            ? (size_t) strata::kernels::kv_manifold_k_bytes_per_head((int) s.head_dim, q0.kv_manifold_bits)
             : (size_t) strata::kernels::kv_q4_bytes_per_head((int) s.head_dim);
-        st.k_q4 = o.take<uint8_t>(rows * q4_row, ok);
-        st.v_q4 = o.take<uint8_t>(rows * q4_row, ok);
+        const size_t q4_v_row = q0.kv_manifold_bits != 0
+            ? (size_t) strata::kernels::kv_manifold_v_bytes_per_head((int) s.head_dim, q0.kv_manifold_bits)
+            : (size_t) strata::kernels::kv_q4_bytes_per_head((int) s.head_dim);
+        st.k_q4 = o.take<uint8_t>(rows * q4_k_row, ok);
+        st.v_q4 = o.take<uint8_t>(rows * q4_v_row, ok);
     } else if (q0.kv_int8) {
         st.k_q = o.take<int8_t>(rows * s.head_dim, ok);
         st.v_q = o.take<int8_t>(rows * s.head_dim, ok);

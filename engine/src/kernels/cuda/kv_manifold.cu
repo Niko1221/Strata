@@ -69,6 +69,98 @@ __device__ __forceinline__ void mf_tail_store(uint16_t* tail, int32_t* tag, long
     if (is_k && h == 0 && lane == 0 && tag != nullptr) tag[slot] = (int32_t) pos;
 }
 
+// S4D-2b++ warp encoder (cosine-optimal 5-gain + 2-polish radial search, optional block-DC + gate) into
+// `block_manifold_2b` (68 B/head, 0 extra wire bytes).
+__device__ __forceinline__ void manifold_store_s4d2b_pp_warp(uint8_t* pool, long long row, const float* x8,
+                                                             bool is_value, const uint16_t* mean, int lane) {
+    float x[8];
+    float local_yy = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        x[k] = x8[k];
+        local_yy += x[k] * x[k];
+    }
+    bool gate = false;
+    if (mean != nullptr) {
+        const uint16_t* mbase = mean + lane * 8;
+        float local_xmu = 0.0f;
+        float local_mumu = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const float m = f32_from_f16(mbase[k]);
+            local_xmu += x[k] * m;
+            local_mumu += m * m;
+        }
+        gate = 2.0f * mf_warp_sum(local_xmu) > mf_warp_sum(local_mumu);
+        if (gate) {
+            local_yy = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                x[k] -= f32_from_f16(mbase[k]);
+                local_yy += x[k] * x[k];
+            }
+        }
+    }
+    block_manifold_2b* blk = reinterpret_cast<block_manifold_2b*>(pool + row * (long long) sizeof(block_manifold_2b));
+    const float yy = mf_warp_sum(local_yy);
+    if (!(yy > 1e-12f) || !isfinite(yy)) {
+        if (lane == 0) {
+            blk->d = manifold_pack_scale(0.0f, gate);
+            blk->pad = 0;
+        }
+        blk->qs[lane * 2 + 0] = 0;
+        blk->qs[lane * 2 + 1] = 0;
+        return;
+    }
+    const float sigma = sqrtf(yy * (1.0f / (float) kManifoldDim));
+    const float inv_sigma = 1.0f / sigma;
+    float z[8];
+#pragma unroll
+    for (int k = 0; k < 8; ++k) z[k] = x[k] * inv_sigma;
+
+    constexpr float kInvGains[5] = {1.0f / 0.85f, 1.0f / 0.93f, 1.0f, 1.0f / 1.08f, 1.0f / 1.18f};
+    uint8_t best_b0 = 0, best_b1 = 0;
+    float best_score = -1.0f;
+    float best_cz = 0.0f, best_cc = 0.0f;
+    for (int it = 0; it < 7; ++it) {
+        float inv_lam = 1.0f;
+        if (it < 5) {
+            inv_lam = kInvGains[it];
+        } else {
+            const float lam_opt = best_cc > 1e-12f ? fminf(4.0f, fmaxf(0.25f, best_cz / best_cc)) : 1.0f;
+            inv_lam = 1.0f / lam_opt;
+        }
+        float c0[4], c1[4];
+        const uint8_t b0 = manifold_s4d_encode4(z[0] * inv_lam, z[1] * inv_lam, z[2] * inv_lam, z[3] * inv_lam, c0);
+        const uint8_t b1 = manifold_s4d_encode4(z[4] * inv_lam, z[5] * inv_lam, z[6] * inv_lam, z[7] * inv_lam, c1);
+        float local_cz = 0.0f, local_cc = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            local_cz += c0[j] * z[j] + c1[j] * z[4 + j];
+            local_cc += c0[j] * c0[j] + c1[j] * c1[j];
+        }
+        const float cz = mf_warp_sum(local_cz);
+        const float cc = mf_warp_sum(local_cc);
+        const float score = (cz > 0.0f && cc > 1e-12f) ? ((cz * cz) / cc) : 0.0f;
+        if (score > best_score) {
+            best_score = score;
+            best_cz = cz;
+            best_cc = cc;
+            best_b0 = b0;
+            best_b1 = b1;
+        }
+    }
+    const float cy = best_cz * sigma;
+    const float s = manifold_optimal_scale(yy, cy, best_cc, sigma, is_value);
+    const uint16_t d_bits = manifold_pack_scale(s, mean != nullptr && gate);
+    if (lane == 0) {
+        blk->d = d_bits;
+        blk->pad = 0;
+    }
+    blk->qs[lane * 2 + 0] = best_b0;
+    blk->qs[lane * 2 + 1] = best_b1;
+}
+
 // One warp (32 lanes) quantizes one 256-dim rotated head row: lane t owns consecutive elements [t*8 .. t*8+7].
 // Packs 2/3/4/5-bit codes (2/3/4/5 bytes/lane) directly with zero cross-lane packing shuffles.
 // When `mean` is non-null it is the FP16 block-DC mean of this row: gate g = 2<x,mu> > <mu,mu> (strict,
@@ -76,6 +168,14 @@ __device__ __forceinline__ void mf_tail_store(uint16_t* tail, int32_t* tag, long
 template <int BITS>
 __device__ __forceinline__ void manifold_store_warp(uint8_t* pool, long long row, const float* x8, bool is_value,
                                                     const uint16_t* mean, int lane) {
+    if constexpr (BITS == kManifoldMode4bS4d2b) {
+        if (is_value) {
+            manifold_store_s4d2b_pp_warp(pool, row, x8, true, mean, lane);
+        } else {
+            manifold_store_warp<4>(pool, row, x8, false, mean, lane);
+        }
+        return;
+    }
     float x[8];
     float local_yy = 0.0f;
 #pragma unroll
@@ -476,6 +576,13 @@ __global__ void kv_gather_manifold_kernel(const uint8_t* __restrict__ k_mf, cons
         const uint8_t vq = (t & 1) ? (uint8_t) (vbyte >> 4) : (uint8_t) (vbyte & 0x0Fu);
         kv = mf_dequant(kb->d, manifold_cb4(kq), k_mean, t, mean_ok);
         vv = mf_dequant(vb->d, manifold_cb4(vq), v_mean, t, mean_ok);
+    } else if constexpr (BITS == kManifoldMode4bS4d2b) {
+        const block_manifold_4b* kb = reinterpret_cast<const block_manifold_4b*>(k_mf + row * (long long) sizeof(block_manifold_4b));
+        const block_manifold_2b* vb = reinterpret_cast<const block_manifold_2b*>(v_mf + row * (long long) sizeof(block_manifold_2b));
+        const uint8_t kbyte = kb->qs[t >> 1];
+        const uint8_t kq = (t & 1) ? (uint8_t) (kbyte >> 4) : (uint8_t) (kbyte & 0x0Fu);
+        kv = mf_dequant(kb->d, manifold_cb4(kq), k_mean, t, mean_ok);
+        vv = mf_dequant(vb->d, manifold_s4d_decode1(vb->qs[t >> 2], t & 3), v_mean, t, mean_ok);
     } else {
         const block_manifold_5b* kb = reinterpret_cast<const block_manifold_5b*>(k_mf + row * (long long) sizeof(block_manifold_5b));
         const block_manifold_5b* vb = reinterpret_cast<const block_manifold_5b*>(v_mf + row * (long long) sizeof(block_manifold_5b));
@@ -562,8 +669,8 @@ void need_manifold_256(const QsaShapes& s, int bits, const char* what) {
         std::fprintf(stderr, "%s: head_dim must be %d (got %lld)\n", what, kManifoldDim, (long long) s.head_dim);
         std::exit(1);
     }
-    if (bits != 2 && bits != 3 && bits != 4 && bits != 5) {
-        std::fprintf(stderr, "%s: bits must be 2, 3, 4, or 5 (got %d)\n", what, bits);
+    if (!kv_manifold_mode_valid(bits)) {
+        std::fprintf(stderr, "%s: bits must be 2, 3, 4, 5, or %d (4b_s4d2b) (got %d)\n", what, kManifoldMode4bS4d2b, bits);
         std::exit(1);
     }
 }
@@ -665,6 +772,7 @@ void kv_append_manifold_steps(uint8_t* k_mf, uint8_t* v_mf, const int32_t* page_
     if (bits == 2) launch(std::integral_constant<int, 2>{});
     else if (bits == 3) launch(std::integral_constant<int, 3>{});
     else if (bits == 4) launch(std::integral_constant<int, 4>{});
+    else if (bits == kManifoldMode4bS4d2b) launch(std::integral_constant<int, kManifoldMode4bS4d2b>{});
     else launch(std::integral_constant<int, 5>{});
     check("kv_append_manifold launch");
     const MfRing r{mf_valid, mf_mean_k, mf_mean_v, mf_tail_k, mf_tail_v, mf_tail_tag, mf_flushed};
@@ -681,6 +789,7 @@ void kv_append_manifold_steps(uint8_t* k_mf, uint8_t* v_mf, const int32_t* page_
         if (bits == 2) dev(std::integral_constant<int, 2>{});
         else if (bits == 3) dev(std::integral_constant<int, 3>{});
         else if (bits == 4) dev(std::integral_constant<int, 4>{});
+        else if (bits == kManifoldMode4bS4d2b) dev(std::integral_constant<int, kManifoldMode4bS4d2b>{});
         else dev(std::integral_constant<int, 5>{});
     }
     // The host cursor: an explicit committed length also runs the eager catch-up (bulk prefill and the
@@ -695,6 +804,7 @@ void kv_append_manifold_steps(uint8_t* k_mf, uint8_t* v_mf, const int32_t* page_
     if (bits == 2) flush(std::integral_constant<int, 2>{});
     else if (bits == 3) flush(std::integral_constant<int, 3>{});
     else if (bits == 4) flush(std::integral_constant<int, 4>{});
+    else if (bits == kManifoldMode4bS4d2b) flush(std::integral_constant<int, kManifoldMode4bS4d2b>{});
     else flush(std::integral_constant<int, 5>{});
 }
 
@@ -739,6 +849,7 @@ void kv_append_manifold(uint8_t* k_mf, uint8_t* v_mf, const int32_t* page_table,
         if (bits == 2) fn(std::integral_constant<int, 2>{}, rest...);
         else if (bits == 3) fn(std::integral_constant<int, 3>{}, rest...);
         else if (bits == 4) fn(std::integral_constant<int, 4>{}, rest...);
+        else if (bits == kManifoldMode4bS4d2b) fn(std::integral_constant<int, kManifoldMode4bS4d2b>{}, rest...);
         else fn(std::integral_constant<int, 5>{}, rest...);
     };
     if (!mf_ring_ready(r)) {   // no staging ring: one launch for the whole call, exactly as before
@@ -777,6 +888,7 @@ void kv_manifold_flush(uint8_t* k_mf, uint8_t* v_mf, const int32_t* page_table, 
     if (bits == 2) flush(std::integral_constant<int, 2>{});
     else if (bits == 3) flush(std::integral_constant<int, 3>{});
     else if (bits == 4) flush(std::integral_constant<int, 4>{});
+    else if (bits == kManifoldMode4bS4d2b) flush(std::integral_constant<int, kManifoldMode4bS4d2b>{});
     else flush(std::integral_constant<int, 5>{});
 }
 
@@ -818,6 +930,7 @@ void kv_manifold_flush_partial(uint8_t* k_mf, uint8_t* v_mf, const int32_t* page
     if (bits == 2) flush(std::integral_constant<int, 2>{});
     else if (bits == 3) flush(std::integral_constant<int, 3>{});
     else if (bits == 4) flush(std::integral_constant<int, 4>{});
+    else if (bits == kManifoldMode4bS4d2b) flush(std::integral_constant<int, kManifoldMode4bS4d2b>{});
     else flush(std::integral_constant<int, 5>{});
     check("kv_manifold partial flush");
 }
@@ -838,6 +951,7 @@ void kv_gather_manifold_step(const uint8_t* k_mf, const uint8_t* v_mf, const int
     if (bits == 2) launch(std::integral_constant<int, 2>{});
     else if (bits == 3) launch(std::integral_constant<int, 3>{});
     else if (bits == 4) launch(std::integral_constant<int, 4>{});
+    else if (bits == kManifoldMode4bS4d2b) launch(std::integral_constant<int, kManifoldMode4bS4d2b>{});
     else launch(std::integral_constant<int, 5>{});
     check("kv_gather_manifold launch");
 }

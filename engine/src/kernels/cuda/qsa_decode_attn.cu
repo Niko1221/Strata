@@ -76,6 +76,10 @@ __device__ __forceinline__ float warp_max(float v) {
 // scoring: the lane-cell form of mode kKvModeFp8 spills by itself).
 constexpr int kKvModeFp8 = 8;
 constexpr int kKvModeBf16 = 9;
+constexpr int kKvModeManifold4bS4d2b = 10;
+__host__ __device__ constexpr bool kv_mode_is_manifold(int mode) {
+    return (mode >= 4 && mode <= 7) || mode == kKvModeManifold4bS4d2b;
+}
 
 // 8 consecutive values of one cell's key or value row for KV head `kvh`, dimensions [d0, d0+8).
 // Per-format bodies; `load8` below is the KV_MODE dispatcher. value=false is the K side, true the V side.
@@ -270,6 +274,24 @@ __device__ __forceinline__ void load8_mf5(const QsaAttnPools& p, bool value, lon
     out[6] = mf_mean_add(mean, mean_ok, cell, kvh, n_kv_heads, d0 + 6, blk->d, mf5_cb((uint8_t) (((lo >> 30) | (b4 << 2)) & 0x1Fu)));
     out[7] = mf_mean_add(mean, mean_ok, cell, kvh, n_kv_heads, d0 + 7, blk->d, mf5_cb((uint8_t) ((b4 >> 3) & 0x1Fu)));
 }
+__device__ __forceinline__ void load8_mf_s4d2(const QsaAttnPools& p, bool value, long long row, int cell, int kvh,
+                                              int n_kv_heads, int d0, float* out) {
+    if (mf_tail_load8(p, value, cell, kvh, n_kv_heads, d0, out)) return;
+    const block_manifold_2b* blk =
+        reinterpret_cast<const block_manifold_2b*>((value ? p.v_q4 : p.k_q4) + row * (long long) sizeof(block_manifold_2b));
+    const uint16_t* mean = value ? p.mf_mean_v : p.mf_mean_k;
+    const bool mean_ok = p.mf_valid == nullptr || __ldg(p.mf_valid + cell / kManifoldBlock) != 0;
+    const uint8_t b0 = blk->qs[(d0 >> 2) + 0];
+    const uint8_t b1 = blk->qs[(d0 >> 2) + 1];
+    out[0] = mf_mean_add(mean, mean_ok, cell, kvh, n_kv_heads, d0 + 0, blk->d, manifold_s4d_decode1(b0, 0));
+    out[1] = mf_mean_add(mean, mean_ok, cell, kvh, n_kv_heads, d0 + 1, blk->d, manifold_s4d_decode1(b0, 1));
+    out[2] = mf_mean_add(mean, mean_ok, cell, kvh, n_kv_heads, d0 + 2, blk->d, manifold_s4d_decode1(b0, 2));
+    out[3] = mf_mean_add(mean, mean_ok, cell, kvh, n_kv_heads, d0 + 3, blk->d, manifold_s4d_decode1(b0, 3));
+    out[4] = mf_mean_add(mean, mean_ok, cell, kvh, n_kv_heads, d0 + 4, blk->d, manifold_s4d_decode1(b1, 0));
+    out[5] = mf_mean_add(mean, mean_ok, cell, kvh, n_kv_heads, d0 + 5, blk->d, manifold_s4d_decode1(b1, 1));
+    out[6] = mf_mean_add(mean, mean_ok, cell, kvh, n_kv_heads, d0 + 6, blk->d, manifold_s4d_decode1(b1, 2));
+    out[7] = mf_mean_add(mean, mean_ok, cell, kvh, n_kv_heads, d0 + 7, blk->d, manifold_s4d_decode1(b1, 3));
+}
 __device__ __forceinline__ bool load8_mf_sink(const QsaAttnPools& p, bool value, int cell, int kvh, int n_kv_heads,
                                               int d0, float* out) {
     const uint16_t* src = value ? p.mf_sink_v : p.mf_sink_k;
@@ -303,6 +325,10 @@ __device__ __forceinline__ void load8(const QsaAttnPools& p, bool value, long lo
     else if constexpr (KV_MODE == 5) load8_mf2(p, value, row, cell, kvh, n_kv_heads, d0, out);
     else if constexpr (KV_MODE == 6) load8_mf3(p, value, row, cell, kvh, n_kv_heads, d0, out);
     else if constexpr (KV_MODE == 7) load8_mf5(p, value, row, cell, kvh, n_kv_heads, d0, out);
+    else if constexpr (KV_MODE == kKvModeManifold4bS4d2b) {
+        if (value) load8_mf_s4d2(p, true, row, cell, kvh, n_kv_heads, d0, out);
+        else load8_mf4(p, false, row, cell, kvh, n_kv_heads, d0, out);
+    }
     else load8_q4(p, value, row, d0, out);
 }
 
@@ -449,7 +475,7 @@ __device__ __forceinline__ void attn_chunk_body(const float* STRATA_PDL_RESTRICT
 #pragma unroll
             for (int l = 0; l < 32; ++l) {
                 float k8[8];
-                if constexpr (KV_MODE >= 4) {
+                if constexpr (kv_mode_is_manifold(KV_MODE)) {
                     if (!load8_mf_sink(p, false, scell[c], kvh, n_kv_heads, l * 8, k8))
                         load8<KV_MODE>(p, false, srow[c], l * 8, k8, scell[c], kvh, n_kv_heads);
                 } else {
@@ -482,7 +508,7 @@ __device__ __forceinline__ void attn_chunk_body(const float* STRATA_PDL_RESTRICT
         }
         if constexpr (REDUCE12) {
         float k8[8];
-        if constexpr (KV_MODE >= 4) {
+        if constexpr (kv_mode_is_manifold(KV_MODE)) {
             if (!load8_mf_sink(p, false, scell[c], kvh, n_kv_heads, lane * 8, k8))
                 load8<KV_MODE>(p, false, srow[c], lane * 8, k8, scell[c], kvh, n_kv_heads);
         } else {
@@ -505,7 +531,7 @@ __device__ __forceinline__ void attn_chunk_body(const float* STRATA_PDL_RESTRICT
         if ((lane & 1) == 0 && head < G) sp[head][c] = score * scale;
         } else {
         float k8[8];
-        if constexpr (KV_MODE >= 4) {
+        if constexpr (kv_mode_is_manifold(KV_MODE)) {
             if (!load8_mf_sink(p, false, scell[c], kvh, n_kv_heads, lane * 8, k8))
                 load8<KV_MODE>(p, false, srow[c], lane * 8, k8, scell[c], kvh, n_kv_heads);
         } else {
@@ -581,6 +607,12 @@ __device__ __forceinline__ void attn_chunk_body(const float* STRATA_PDL_RESTRICT
                 const int g = t >> 3, m = t & 7;
                 v = mf_mean_add(p.mf_mean_v, (p.mf_valid == nullptr || __ldg(p.mf_valid + scell[c] / kManifoldBlock) != 0), scell[c], kvh, n_kv_heads, t, blk->d, mf5_cb(mf5_code(blk->qs + g * 5, m)));
             }
+        } else if constexpr (KV_MODE == kKvModeManifold4bS4d2b) {   // manifold_4b_s4d2b: V is S4D-2b++
+            if (!load_v1_mf_sink(p, scell[c], kvh, n_kv_heads, t, v) && !mf_tail_load1(p, scell[c], kvh, n_kv_heads, t, v)) {
+                const block_manifold_2b* blk =
+                    reinterpret_cast<const block_manifold_2b*>(p.v_q4 + srow[c] * (long long) sizeof(block_manifold_2b));
+                v = mf_mean_add(p.mf_mean_v, (p.mf_valid == nullptr || __ldg(p.mf_valid + scell[c] / kManifoldBlock) != 0), scell[c], kvh, n_kv_heads, t, blk->d, manifold_s4d_decode1(blk->qs[t >> 2], t & 3));
+            }
         } else {   // modes 2 and 3: V is rotated Q4_0 (kv_q4.hpp); the caller rotates the output back
             constexpr int bytes_per_head = (HD / QK4_0) * sizeof(block_q4_0);
             const int b = t / QK4_0;
@@ -637,6 +669,7 @@ __device__ __forceinline__ QsaAttnPools unpack_attn_slot(const QsaAttnSlotPtrs& 
     else if constexpr (MODE == 5) { p.k_q4 = (const uint8_t*) x.k; p.v_q4 = (const uint8_t*) x.v; p.manifold_bits = 2; }
     else if constexpr (MODE == 6) { p.k_q4 = (const uint8_t*) x.k; p.v_q4 = (const uint8_t*) x.v; p.manifold_bits = 3; }
     else if constexpr (MODE == 7) { p.k_q4 = (const uint8_t*) x.k; p.v_q4 = (const uint8_t*) x.v; p.manifold_bits = 5; }
+    else if constexpr (MODE == kKvModeManifold4bS4d2b) { p.k_q4 = (const uint8_t*) x.k; p.v_q4 = (const uint8_t*) x.v; p.manifold_bits = kManifoldMode4bS4d2b; }
     else { p.k_q = (const int8_t*) x.k; p.v_q4 = (const uint8_t*) x.v; p.k_scale = x.ks; }
     return p;
 }
@@ -1194,7 +1227,7 @@ __device__ __forceinline__ int head_of_lane(int lane) {
 template <int KV_MODE>
 __device__ __forceinline__ float load_v1(const QsaAttnPools& p, long long row, int d, int cell = -1, int kvh = 0,
                                         int n_kv_heads = 0) {
-    if constexpr (KV_MODE >= 4) {   // manifold: the exact recent tail wins over the pool + mean
+    if constexpr (kv_mode_is_manifold(KV_MODE)) {   // manifold: the exact recent tail wins over the pool + mean
         float tail;
         if (mf_tail_load1(p, cell, kvh, n_kv_heads, d, tail)) return tail;
     }
@@ -1228,6 +1261,10 @@ __device__ __forceinline__ float load_v1(const QsaAttnPools& p, long long row, i
             reinterpret_cast<const block_manifold_5b*>(p.v_q4 + row * (long long) sizeof(block_manifold_5b));
         const int g = d >> 3, m = d & 7;
         return mf_mean_add(p.mf_mean_v, (p.mf_valid == nullptr || __ldg(p.mf_valid + cell / kManifoldBlock) != 0), cell, kvh, n_kv_heads, d, blk->d, mf5_cb(mf5_code(blk->qs + g * 5, m)));
+    } else if constexpr (KV_MODE == kKvModeManifold4bS4d2b) {
+        const block_manifold_2b* blk =
+            reinterpret_cast<const block_manifold_2b*>(p.v_q4 + row * (long long) sizeof(block_manifold_2b));
+        return mf_mean_add(p.mf_mean_v, (p.mf_valid == nullptr || __ldg(p.mf_valid + cell / kManifoldBlock) != 0), cell, kvh, n_kv_heads, d, blk->d, manifold_s4d_decode1(blk->qs[d >> 2], d & 3));
     } else {   // modes 2 and 3: V is rotated Q4_0 (kv_q4.hpp); the caller rotates the output back
         constexpr int bytes_per_head = (HD / QK4_0) * sizeof(block_q4_0);
         const int b = d / QK4_0;
@@ -3254,13 +3291,14 @@ bool lane_cell_attn() {
     return on;
 }
 
-// 0 fp16, 1 int8, 2 q4_0, 3 int8 K with q4_0 V, 4 manifold_4b, 5 manifold_2b, 6 manifold_3b, 7 manifold_5b
+// 0 fp16, 1 int8, 2 q4_0, 3 int8 K with q4_0 V, 4 manifold_4b, 5 manifold_2b, 6 manifold_3b, 7 manifold_5b, 10 manifold_4b_s4d2b
 int attn_kv_mode(const QsaAttnPools& p) {
     if (p.k_q4 != nullptr) {
         if (p.manifold_bits == 2) return 5;
         if (p.manifold_bits == 3) return 6;
         if (p.manifold_bits == 4) return 4;
         if (p.manifold_bits == 5) return 7;
+        if (p.manifold_bits == kManifoldMode4bS4d2b) return kKvModeManifold4bS4d2b;
         return 2;
     }
     return (p.k_q != nullptr && p.v_q4 != nullptr) ? 3 : (p.k_q != nullptr ? 1 : 0);
@@ -3618,7 +3656,8 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
 #endif
 #define STRATA_ATTN_LC(M) launch_pdl(attn_chunk_kernel<M, true>, grid, dim3(THREADS), 0, st, q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride)
     if (lane_cell) {
-        if (kv_mode == 7) STRATA_ATTN_LC(7);
+        if (kv_mode == kKvModeManifold4bS4d2b) STRATA_ATTN_LC(kKvModeManifold4bS4d2b);
+        else if (kv_mode == 7) STRATA_ATTN_LC(7);
         else if (kv_mode == 6) STRATA_ATTN_LC(6);
         else if (kv_mode == 5) STRATA_ATTN_LC(5);
         else if (kv_mode == 4) STRATA_ATTN_LC(4);
@@ -3708,7 +3747,7 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
     } else
 #endif
 #if defined(STRATA_ATTN_PRE75_BUILT)
-    if (kernel < 0 && pre && attn_pre75_pipe_mode() != 0) {
+    if (kernel < 0 && pre && attn_pre75_pipe_mode() != 0 && !kv_mode_is_manifold(kv_mode)) {
         const int pm = attn_pre75_pipe_mode();
         launch_pre75_pipe_batch(kv_mode, qsa_pools_fp8(pools), attn_pre75_pipe_use_lookahead(pm),
                                 attn_pre75_pipe_skip_dead_writes(pm, attn_merge_v2() != 0) ? 1 : 0, grid, st, q, pools,
@@ -3716,7 +3755,10 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
                                 n_chunks, (int) cap, stride);
     } else
 #endif
-    if (kv_mode == 7)
+    if (kv_mode == kKvModeManifold4bS4d2b)
+        launch_pdl(STRATA_ATTN_CHUNK_SEL(kKvModeManifold4bS4d2b, pre), grid, dim3(THREADS), 0, st, q, pools, ids, steps,
+                   (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+    else if (kv_mode == 7)
         launch_pdl(STRATA_ATTN_CHUNK_SEL(7, pre), grid, dim3(THREADS), 0, st, q, pools, ids, steps, (int) s.n_head_kv,
                    (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
     else if (kv_mode == 6)
@@ -4012,10 +4054,16 @@ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const 
         if (!use64) { legacy.p[z] = p; continue; }
         auto& d = compact.p[z];
         d.k = (kv_mode == 0 || kv_mode == kKvModeBf16) ? (const void*)p.k_pool
-            : (kv_mode == 2 || kv_mode >= 4) ? (const void*)p.k_q4 : (const void*)p.k_q;
+            : (kv_mode == 2 || kv_mode_is_manifold(kv_mode)) ? (const void*)p.k_q4 : (const void*)p.k_q;
         d.v = (kv_mode == 0 || kv_mode == kKvModeBf16) ? (const void*)p.v_pool
             : (kv_mode == 1 || kv_mode == kKvModeFp8) ? (const void*)p.v_q : (const void*)p.v_q4;
         d.ks = p.k_scale; d.vs = p.v_scale; d.pages = p.page_table;
+    }
+    if (use64 && kv_mode_is_manifold(kv_mode)) {
+        for (int64_t z = 0; z < n_q; ++z) {
+            const auto& p = pools.p[z];
+            if (p.mf_sink_k || p.mf_sink_v || p.mf_mean_k || p.mf_mean_v || p.mf_tail_k || p.mf_tail_v) return false;
+        }
     }
     const dim3 grid((unsigned) n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
     cudaStream_t st = (cudaStream_t) stream;
@@ -4026,7 +4074,7 @@ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const 
         if (fp8) {
             for (int64_t z = 0; z < n_q; ++z) all_fp8 &= qsa_pools_fp8(pools.p[z]);
         }
-        if (pm != 0 && (!fp8 || (all_fp8 && !use64))) {
+        if (pm != 0 && !kv_mode_is_manifold(kv_mode) && (!fp8 || (all_fp8 && !use64))) {
             launch_pre75_pipe_slots(kv_mode, use64, all_fp8, attn_pre75_pipe_use_lookahead(pm),
                                     attn_pre75_pipe_skip_dead_writes(pm, attn_merge_v2() != 0) ? 1 : 0, grid, st, q,
                                     legacy, compact, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc,
@@ -4037,7 +4085,8 @@ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const 
 #else
 #define STRATA_ATTN_SLOTS_PRE75(M) do { if (use64) launch_pdl(attn_chunk_slots64_pre75_kernel<M, 2, false>, grid, dim3(THREADS), 0, st, q, compact, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride); else launch_pdl(attn_chunk_slots_pre75_kernel<M, 2, false>, grid, dim3(THREADS), 0, st, q, legacy, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride); } while (0)
 #endif
-        if (kv_mode == 7) STRATA_ATTN_SLOTS_PRE75(7);
+        if (kv_mode == kKvModeManifold4bS4d2b) STRATA_ATTN_SLOTS_PRE75(kKvModeManifold4bS4d2b);
+        else if (kv_mode == 7) STRATA_ATTN_SLOTS_PRE75(7);
         else if (kv_mode == 6) STRATA_ATTN_SLOTS_PRE75(6);
         else if (kv_mode == 5) STRATA_ATTN_SLOTS_PRE75(5);
         else if (kv_mode == 4) STRATA_ATTN_SLOTS_PRE75(4);
@@ -4089,12 +4138,22 @@ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const 
         } else
 #endif
         if (lane_cell) {
-            if (kv_mode == 3) STRATA_ATTN_SLOTS(3, true);
+            if (kv_mode == kKvModeManifold4bS4d2b) STRATA_ATTN_SLOTS(kKvModeManifold4bS4d2b, true);
+            else if (kv_mode == 7) STRATA_ATTN_SLOTS(7, true);
+            else if (kv_mode == 6) STRATA_ATTN_SLOTS(6, true);
+            else if (kv_mode == 5) STRATA_ATTN_SLOTS(5, true);
+            else if (kv_mode == 4) STRATA_ATTN_SLOTS(4, true);
+            else if (kv_mode == 3) STRATA_ATTN_SLOTS(3, true);
             else if (kv_mode == 2) STRATA_ATTN_SLOTS(2, true);
             else if (kv_mode == 1) STRATA_ATTN_SLOTS(1, true);
             else STRATA_ATTN_SLOTS(0, true);
         } else {
-            if (kv_mode == 3) STRATA_ATTN_SLOTS(3, false);
+            if (kv_mode == kKvModeManifold4bS4d2b) STRATA_ATTN_SLOTS(kKvModeManifold4bS4d2b, false);
+            else if (kv_mode == 7) STRATA_ATTN_SLOTS(7, false);
+            else if (kv_mode == 6) STRATA_ATTN_SLOTS(6, false);
+            else if (kv_mode == 5) STRATA_ATTN_SLOTS(5, false);
+            else if (kv_mode == 4) STRATA_ATTN_SLOTS(4, false);
+            else if (kv_mode == 3) STRATA_ATTN_SLOTS(3, false);
             else if (kv_mode == 2) STRATA_ATTN_SLOTS(2, false);
             else if (kv_mode == 1) STRATA_ATTN_SLOTS(1, false);
 #if defined(STRATA_KV_FP8)
@@ -4157,7 +4216,8 @@ bool qsa_decode_attn_slots_indirect(const float* q, const QsaAttnPools* pools_d,
                steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, \
                stride)
 #endif
-        if (kv_mode == 7) STRATA_ATTN_INDIRECT_PRE75(7);
+        if (kv_mode == kKvModeManifold4bS4d2b) STRATA_ATTN_INDIRECT_PRE75(kKvModeManifold4bS4d2b);
+        else if (kv_mode == 7) STRATA_ATTN_INDIRECT_PRE75(7);
         else if (kv_mode == 6) STRATA_ATTN_INDIRECT_PRE75(6);
         else if (kv_mode == 5) STRATA_ATTN_INDIRECT_PRE75(5);
         else if (kv_mode == 4) STRATA_ATTN_INDIRECT_PRE75(4);
@@ -4173,12 +4233,8 @@ bool qsa_decode_attn_slots_indirect(const float* q, const QsaAttnPools* pools_d,
     launch_pdl(attn_chunk_slots_indirect_kernel<M, LC>, grid, dim3(THREADS), 0, st, q, pools_d, ids, steps, \
                (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride)
         if (lane_cell) {
-            if (kv_mode == 3) STRATA_ATTN_INDIRECT(3, true);
-            else if (kv_mode == 2) STRATA_ATTN_INDIRECT(2, true);
-            else if (kv_mode == 1) STRATA_ATTN_INDIRECT(1, true);
-            else STRATA_ATTN_INDIRECT(0, true);
-
-            if (kv_mode == 7) STRATA_ATTN_INDIRECT(7, true);
+            if (kv_mode == kKvModeManifold4bS4d2b) STRATA_ATTN_INDIRECT(kKvModeManifold4bS4d2b, true);
+            else if (kv_mode == 7) STRATA_ATTN_INDIRECT(7, true);
             else if (kv_mode == 6) STRATA_ATTN_INDIRECT(6, true);
             else if (kv_mode == 5) STRATA_ATTN_INDIRECT(5, true);
             else if (kv_mode == 4) STRATA_ATTN_INDIRECT(4, true);
@@ -4187,12 +4243,8 @@ bool qsa_decode_attn_slots_indirect(const float* q, const QsaAttnPools* pools_d,
             else if (kv_mode == 1) STRATA_ATTN_INDIRECT(1, true);
             else STRATA_ATTN_INDIRECT(0, true);
         } else {
-            if (kv_mode == 3) STRATA_ATTN_INDIRECT(3, false);
-            else if (kv_mode == 2) STRATA_ATTN_INDIRECT(2, false);
-            else if (kv_mode == 1) STRATA_ATTN_INDIRECT(1, false);
-            else STRATA_ATTN_INDIRECT(0, false);
-
-            if (kv_mode == 7) STRATA_ATTN_INDIRECT(7, false);
+            if (kv_mode == kKvModeManifold4bS4d2b) STRATA_ATTN_INDIRECT(kKvModeManifold4bS4d2b, false);
+            else if (kv_mode == 7) STRATA_ATTN_INDIRECT(7, false);
             else if (kv_mode == 6) STRATA_ATTN_INDIRECT(6, false);
             else if (kv_mode == 5) STRATA_ATTN_INDIRECT(5, false);
             else if (kv_mode == 4) STRATA_ATTN_INDIRECT(4, false);
@@ -4279,7 +4331,7 @@ void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, co
                 all_fp8 &= f;
             }
         }
-        if (pm != 0 && (!any_fp8 || all_fp8)) {
+        if (pm != 0 && !kv_mode_is_manifold(kv_mode) && (!any_fp8 || all_fp8)) {
             launch_pre75_pipe_rows(kv_mode, all_fp8, attn_pre75_pipe_use_lookahead(pm),
                                    attn_pre75_pipe_skip_dead_writes(pm, attn_merge_v2() != 0) ? 1 : 0, grid, st, q,
                                    rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m,
@@ -4290,7 +4342,8 @@ void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, co
 #else
 #define STRATA_ATTN_ROWS_PRE75(M) launch_pdl(attn_chunk_rows_pre75_kernel<M, 2, false>, grid, dim3(THREADS), 0, st, q, rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride)
 #endif
-        if (kv_mode == 7) STRATA_ATTN_ROWS_PRE75(7);
+        if (kv_mode == kKvModeManifold4bS4d2b) STRATA_ATTN_ROWS_PRE75(kKvModeManifold4bS4d2b);
+        else if (kv_mode == 7) STRATA_ATTN_ROWS_PRE75(7);
         else if (kv_mode == 6) STRATA_ATTN_ROWS_PRE75(6);
         else if (kv_mode == 5) STRATA_ATTN_ROWS_PRE75(5);
         else if (kv_mode == 4) STRATA_ATTN_ROWS_PRE75(4);
@@ -4309,7 +4362,8 @@ void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, co
     {
 #define STRATA_ATTN_ROWS(M) launch_pdl(attn_chunk_rows_kernel<M>, grid, dim3(THREADS), 0, st, q, rows, ids, steps, (int) s.n_head_kv, \
         (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride)
-        if (kv_mode == 7) STRATA_ATTN_ROWS(7);
+        if (kv_mode == kKvModeManifold4bS4d2b) STRATA_ATTN_ROWS(kKvModeManifold4bS4d2b);
+        else if (kv_mode == 7) STRATA_ATTN_ROWS(7);
         else if (kv_mode == 6) STRATA_ATTN_ROWS(6);
         else if (kv_mode == 5) STRATA_ATTN_ROWS(5);
         else if (kv_mode == 4) STRATA_ATTN_ROWS(4);
@@ -4346,7 +4400,7 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
     }
     const int kv_mode = attn_kv_mode(pools);
     if (kv_mode == 3 ? (!pools.k_scale || !pools.v_q4)
-                     : ((kv_mode == 2 || kv_mode >= 4)
+                     : ((kv_mode == 2 || kv_mode_is_manifold(kv_mode))
                             ? (!pools.v_q4)
                             : (kv_mode == 1 ? (!pools.v_q || !pools.k_scale || !pools.v_scale)
                                             : (!pools.k_pool || !pools.v_pool)))) {
@@ -4384,7 +4438,7 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
     else
 #endif
 #if defined(STRATA_ATTN_PRE75_BUILT)
-    if (pre75_attn() && attn_pre75_pipe_mode() != 0) {
+    if (pre75_attn() && attn_pre75_pipe_mode() != 0 && !kv_mode_is_manifold(kv_mode)) {
         const int pm = attn_pre75_pipe_mode();
         launch_pre75_pipe_batch(kv_mode, qsa_pools_fp8(pools), attn_pre75_pipe_use_lookahead(pm),
                                 attn_pre75_pipe_skip_dead_writes(pm, attn_merge_v2() != 0) ? 1 : 0, grid, st, q, pools,
@@ -4392,7 +4446,10 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
                                 n_chunks, 0, 0);
     } else
 #endif
-    if (kv_mode == 7)
+    if (kv_mode == kKvModeManifold4bS4d2b)
+        launch_pdl(STRATA_ATTN_CHUNK(kKvModeManifold4bS4d2b), grid, dim3(THREADS), 0, st, q, pools, ids, step,
+                   (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, 0, 0);
+    else if (kv_mode == 7)
         launch_pdl(STRATA_ATTN_CHUNK(7), grid, dim3(THREADS), 0, st, q, pools, ids, step, (int) s.n_head_kv,
                    (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, 0, 0);
     else if (kv_mode == 6)
@@ -5521,6 +5578,7 @@ bool qsa_decode_attn_verify_shared(const float* q, const QsaAttnPools& pools, co
         return false;
     }
     const int kv_mode = attn_kv_mode(pools);
+    if (kv_mode_is_manifold(kv_mode)) return false;
     if (kv_mode == 3 ? (!pools.k_scale || !pools.v_q4)
                      : (kv_mode == 2 ? (!pools.v_q4) : (kv_mode == 1 ? (!pools.v_q || !pools.k_scale || !pools.v_scale)
                                                                      : (!pools.k_pool || !pools.v_pool)))) {

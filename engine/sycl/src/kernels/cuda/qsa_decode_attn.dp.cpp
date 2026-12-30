@@ -181,6 +181,24 @@ __dpct_inline__ void load8_mf5(const QsaAttnPools &p, bool value, long long row,
     out[6] = manifold_cb5((uint8_t) (((lo >> 30) | (b4 << 2)) & 0x1Fu)) * sc;
     out[7] = manifold_cb5((uint8_t) ((b4 >> 3) & 0x1Fu)) * sc;
 }
+__dpct_inline__ void load8_mf_s4d2(const QsaAttnPools &p, bool value, long long row,
+                                   int d0, float *out) {
+    const block_manifold_2b* blk =
+        reinterpret_cast<const block_manifold_2b*>((value ? p.v_q4 : p.k_q4) + row * (long long) sizeof(block_manifold_2b));
+    const float sc = sycl::vec<sycl::half, 1>(
+                         sycl::bit_cast<sycl::half, unsigned short>(blk->d))
+                         .convert<float, sycl::rounding_mode::automatic>()[0];
+    const uint8_t b0 = blk->qs[(d0 >> 2) + 0];
+    const uint8_t b1 = blk->qs[(d0 >> 2) + 1];
+    out[0] = manifold_s4d_decode1(b0, 0) * sc;
+    out[1] = manifold_s4d_decode1(b0, 1) * sc;
+    out[2] = manifold_s4d_decode1(b0, 2) * sc;
+    out[3] = manifold_s4d_decode1(b0, 3) * sc;
+    out[4] = manifold_s4d_decode1(b1, 0) * sc;
+    out[5] = manifold_s4d_decode1(b1, 1) * sc;
+    out[6] = manifold_s4d_decode1(b1, 2) * sc;
+    out[7] = manifold_s4d_decode1(b1, 3) * sc;
+}
 __dpct_inline__ bool load8_mf_sink(const QsaAttnPools &p, bool value, int cell, int kvh, int n_kv_heads,
                                    int d0, float *out) {
     const uint16_t* src = value ? p.mf_sink_v : p.mf_sink_k;
@@ -217,6 +235,10 @@ __dpct_inline__ void load8(const QsaAttnPools &p, bool value, long long row,
     else if constexpr (KV_MODE == 5) load8_mf2(p, value, row, d0, out);
     else if constexpr (KV_MODE == 6) load8_mf3(p, value, row, d0, out);
     else if constexpr (KV_MODE == 7) load8_mf5(p, value, row, d0, out);
+    else if constexpr (KV_MODE == 10) {
+        if (value) load8_mf_s4d2(p, true, row, d0, out);
+        else load8_mf4(p, false, row, d0, out);
+    }
     else load8_q4(p, value, row, d0, out);
 }
 
@@ -511,6 +533,15 @@ attn_chunk_kernel(const float *__restrict__ q, QsaAttnPools p,
                                      .convert<float, sycl::rounding_mode::automatic>()[0];
                 const int g = t >> 3, m = t & 7;
                 v = manifold_cb5(mf5_code(blk->qs + g * 5, m)) * sc;
+            }
+        } else if constexpr (KV_MODE == 10) {   // manifold_4b_s4d2b: V is S4D-2b++
+            if (!load_v1_mf_sink(p, scell[c], kvh, n_kv_heads, t, v)) {
+                const block_manifold_2b* blk =
+                    reinterpret_cast<const block_manifold_2b*>(p.v_q4 + srow[c] * (long long) sizeof(block_manifold_2b));
+                const float sc = sycl::vec<sycl::half, 1>(
+                                     sycl::bit_cast<sycl::half, unsigned short>(blk->d))
+                                     .convert<float, sycl::rounding_mode::automatic>()[0];
+                v = manifold_s4d_decode1(blk->qs[t >> 2], t & 3) * sc;
             }
         } else {   // modes 2 and 3: V is rotated Q4_0 (kv_q4.hpp); the caller rotates the output back
             constexpr int bytes_per_head = (HD / QK4_0) * sizeof(block_q4_0);
@@ -1222,7 +1253,7 @@ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int3
         std::exit(1);
     }
     const int kv_mode = pools.k_q4 != nullptr
-                            ? (pools.manifold_bits == 2 ? 5 : (pools.manifold_bits == 3 ? 6 : (pools.manifold_bits == 4 ? 4 : (pools.manifold_bits == 5 ? 7 : 2))))
+                            ? (pools.manifold_bits == 2 ? 5 : (pools.manifold_bits == 3 ? 6 : (pools.manifold_bits == 4 ? 4 : (pools.manifold_bits == 5 ? 7 : (pools.manifold_bits == kManifoldMode4bS4d2b ? 10 : 2)))))
                             : (pools.k_q != nullptr && pools.v_q4 != nullptr ? 3 : (pools.k_q != nullptr ? 1 : 0));
     strata::workload_trace::Scope trace("decode.qsa_attention", stream, n_q, s.n_head, s.head_dim,
                                         cap, s.n_head_kv, kv_mode);
@@ -1335,7 +1366,8 @@ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int3
     // (bit-exact too, but -1.5% here: the score phase is not shuffle bound); =0 the layout before
     static const int rs_on = [] { const char* v = std::getenv("STRATA_ATTN_RS"); return v ? std::atoi(v) : 2; }();
     if (lane_cell) {
-        if (kv_mode == 7) { STRATA_ATTN_LC(7); }
+        if (kv_mode == 10) { STRATA_ATTN_LC(10); }
+        else if (kv_mode == 7) { STRATA_ATTN_LC(7); }
         else if (kv_mode == 6) { STRATA_ATTN_LC(6); }
         else if (kv_mode == 5) { STRATA_ATTN_LC(5); }
         else if (kv_mode == 4) { STRATA_ATTN_LC(4); }
@@ -1344,7 +1376,8 @@ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int3
         else if (kv_mode == 1) { STRATA_ATTN_LC(1); }
         else { STRATA_ATTN_LC(0); }
     } else if (rs_on == 1) {
-        if (kv_mode == 7) { STRATA_ATTN_RSK(7, 1); }
+        if (kv_mode == 10) { STRATA_ATTN_RSK(10, 1); }
+        else if (kv_mode == 7) { STRATA_ATTN_RSK(7, 1); }
         else if (kv_mode == 6) { STRATA_ATTN_RSK(6, 1); }
         else if (kv_mode == 5) { STRATA_ATTN_RSK(5, 1); }
         else if (kv_mode == 4) { STRATA_ATTN_RSK(4, 1); }
@@ -1353,7 +1386,8 @@ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int3
         else if (kv_mode == 1) { STRATA_ATTN_RSK(1, 1); }
         else { STRATA_ATTN_RSK(0, 1); }
     } else if (rs_on == 2) {
-        if (kv_mode == 7) { STRATA_ATTN_RSK(7, 2); }
+        if (kv_mode == 10) { STRATA_ATTN_RSK(10, 2); }
+        else if (kv_mode == 7) { STRATA_ATTN_RSK(7, 2); }
         else if (kv_mode == 6) { STRATA_ATTN_RSK(6, 2); }
         else if (kv_mode == 5) { STRATA_ATTN_RSK(5, 2); }
         else if (kv_mode == 4) { STRATA_ATTN_RSK(4, 2); }
@@ -1364,7 +1398,23 @@ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int3
     } else
 #undef STRATA_ATTN_LC
 #undef STRATA_ATTN_RSK
-    if (kv_mode == 7)
+    if (kv_mode == 10)
+    {
+        auto exp_props = sycl::ext::oneapi::experimental::properties{
+            sycl::ext::oneapi::experimental::use_root_sync};
+        dpct::has_capability_or_fail(st->get_device(), {sycl::aspect::fp16});
+
+        strata::kprof::kp(st, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class attn_chunk_kernel_mf4s4d2_batch,
+                                          dpct_kernel_scalar<10>>>(
+            sycl::nd_range<3>(grid * sycl::range(1, 1, THREADS),
+                              sycl::range(1, 1, THREADS)),
+            exp_props,
+            [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(32)]] {
+                attn_chunk_kernel<10>(q, pools, ids, steps, (int)s.n_head_kv,
+                                      (int)s.page_size, scale, part_acc, part_m,
+                                      part_l, n_chunks, (int)cap, stride);
+            });
+    } else if (kv_mode == 7)
     {
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
@@ -1568,7 +1618,7 @@ void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, co
         return;
     }
     const int kv_mode = pools.k_q4 != nullptr
-                            ? (pools.manifold_bits == 2 ? 5 : (pools.manifold_bits == 3 ? 6 : (pools.manifold_bits == 4 ? 4 : (pools.manifold_bits == 5 ? 7 : 2))))
+                            ? (pools.manifold_bits == 2 ? 5 : (pools.manifold_bits == 3 ? 6 : (pools.manifold_bits == 4 ? 4 : (pools.manifold_bits == 5 ? 7 : (pools.manifold_bits == kManifoldMode4bS4d2b ? 10 : 2)))))
                             : (pools.k_q != nullptr && pools.v_q4 != nullptr ? 3 : (pools.k_q != nullptr ? 1 : 0));
     const int n_chunks = (int) ((cap + CHUNK - 1) / CHUNK);
     float* part_acc = scratch;
@@ -1577,7 +1627,8 @@ void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, co
     const float scale = 1.0f / sqrtf((float) HD);
     const dpct::dim3 grid((unsigned)n_chunks, (unsigned)s.n_head_kv, (unsigned)n_q);
     dpct::queue_ptr st = strata::q_of(stream);
-    if (kv_mode == 7) attn_rows_chunks<7>(st, grid, q, pools, ids, steps, (int)s.n_head_kv, (int)s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int)cap, stride, rows);
+    if (kv_mode == 10) attn_rows_chunks<10>(st, grid, q, pools, ids, steps, (int)s.n_head_kv, (int)s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int)cap, stride, rows);
+    else if (kv_mode == 7) attn_rows_chunks<7>(st, grid, q, pools, ids, steps, (int)s.n_head_kv, (int)s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int)cap, stride, rows);
     else if (kv_mode == 6) attn_rows_chunks<6>(st, grid, q, pools, ids, steps, (int)s.n_head_kv, (int)s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int)cap, stride, rows);
     else if (kv_mode == 5) attn_rows_chunks<5>(st, grid, q, pools, ids, steps, (int)s.n_head_kv, (int)s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int)cap, stride, rows);
     else if (kv_mode == 4) attn_rows_chunks<4>(st, grid, q, pools, ids, steps, (int)s.n_head_kv, (int)s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int)cap, stride, rows);
@@ -1734,7 +1785,7 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
         std::exit(1);
     }
     const int kv_mode = pools.k_q4 != nullptr
-                            ? (pools.manifold_bits == 2 ? 5 : (pools.manifold_bits == 3 ? 6 : (pools.manifold_bits == 4 ? 4 : (pools.manifold_bits == 5 ? 7 : 2))))
+                            ? (pools.manifold_bits == 2 ? 5 : (pools.manifold_bits == 3 ? 6 : (pools.manifold_bits == 4 ? 4 : (pools.manifold_bits == 5 ? 7 : (pools.manifold_bits == kManifoldMode4bS4d2b ? 10 : 2)))))
                             : (pools.k_q != nullptr && pools.v_q4 != nullptr ? 3 : (pools.k_q != nullptr ? 1 : 0));
     if (kv_mode == 3 ? (!pools.k_scale || !pools.v_q4)
                      : ((kv_mode == 2 || kv_mode >= 4)
@@ -1754,7 +1805,23 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
     const float scale = 1.0f / sqrtf((float) HD);
     const dpct::dim3 grid((unsigned)n_chunks, (unsigned)s.n_head_kv);
     dpct::queue_ptr st = strata::q_of(stream);
-    if (kv_mode == 7)
+    if (kv_mode == 10)
+    {
+        auto exp_props = sycl::ext::oneapi::experimental::properties{
+            sycl::ext::oneapi::experimental::use_root_sync};
+        dpct::has_capability_or_fail(st->get_device(), {sycl::aspect::fp16});
+
+        strata::kprof::kp(st, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class attn_chunk_kernel_mf4s4d2_step,
+                                          dpct_kernel_scalar<10>>>(
+            sycl::nd_range<3>(grid * sycl::range(1, 1, THREADS),
+                              sycl::range(1, 1, THREADS)),
+            exp_props,
+            [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(32)]] {
+                attn_chunk_kernel<10>(q, pools, ids, step, (int)s.n_head_kv,
+                                      (int)s.page_size, scale, part_acc, part_m,
+                                      part_l, n_chunks, 0, 0);
+            });
+    } else if (kv_mode == 7)
     {
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
@@ -2132,6 +2199,15 @@ chunk_down_kernel(const float *__restrict__ q, QsaAttnPools p,
                                      .convert<float, sycl::rounding_mode::automatic>()[0];
                 const int g = t >> 3, m = t & 7;
                 v = manifold_cb5(mf5_code(blk->qs + g * 5, m)) * sc;
+            }
+        } else if constexpr (KV_MODE == 10) {   // manifold_4b_s4d2b: V is S4D-2b++
+            if (!load_v1_mf_sink(p, scell[c], kvh, n_kv_heads, t, v)) {
+                const block_manifold_2b* blk =
+                    reinterpret_cast<const block_manifold_2b*>(p.v_q4 + srow[c] * (long long) sizeof(block_manifold_2b));
+                const float sc = sycl::vec<sycl::half, 1>(
+                                     sycl::bit_cast<sycl::half, unsigned short>(blk->d))
+                                     .convert<float, sycl::rounding_mode::automatic>()[0];
+                v = manifold_s4d_decode1(blk->qs[t >> 2], t & 3) * sc;
             }
         } else {   // modes 2 and 3: V is rotated Q4_0 (kv_q4.hpp); the caller rotates the output back
             constexpr int bytes_per_head = (HD / QK4_0) * sizeof(block_q4_0);

@@ -41,8 +41,85 @@ __dpct_inline__ float mf_cb_scalar(uint8_t q) {
     else return manifold_cb5(q);
 }
 
+__dpct_inline__ void manifold_store_s4d2b_pp_warp(uint8_t* pool, long long row, int lane, const float* row_src,
+                                                  bool is_value) {
+    const float* base = row_src + lane * 8;
+    float x[8];
+    float local_yy = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        x[k] = base[k];
+        local_yy += x[k] * x[k];
+    }
+    block_manifold_2b* blk = reinterpret_cast<block_manifold_2b*>(pool + row * (long long) sizeof(block_manifold_2b));
+    const float yy = mf_warp_sum(local_yy);
+    if (!(yy > 1e-12f) || !sycl::isfinite(yy)) {
+        if (lane == 0) {
+            blk->d = manifold_pack_scale(0.0f, false);
+            blk->pad = 0;
+        }
+        blk->qs[lane * 2 + 0] = 0;
+        blk->qs[lane * 2 + 1] = 0;
+        return;
+    }
+    const float sigma = sycl::sqrt(yy * (1.0f / (float) kManifoldDim));
+    const float inv_sigma = 1.0f / sigma;
+    float z[8];
+#pragma unroll
+    for (int k = 0; k < 8; ++k) z[k] = x[k] * inv_sigma;
+
+    constexpr float kInvGains[5] = {1.0f / 0.85f, 1.0f / 0.93f, 1.0f, 1.0f / 1.08f, 1.0f / 1.18f};
+    uint8_t best_b0 = 0, best_b1 = 0;
+    float best_score = -1.0f;
+    float best_cz = 0.0f, best_cc = 0.0f;
+    for (int it = 0; it < 7; ++it) {
+        float inv_lam = 1.0f;
+        if (it < 5) {
+            inv_lam = kInvGains[it];
+        } else {
+            const float lam_opt = best_cc > 1e-12f ? sycl::fmin(4.0f, sycl::fmax(0.25f, best_cz / best_cc)) : 1.0f;
+            inv_lam = 1.0f / lam_opt;
+        }
+        float c0[4], c1[4];
+        const uint8_t b0 = manifold_s4d_encode4(z[0] * inv_lam, z[1] * inv_lam, z[2] * inv_lam, z[3] * inv_lam, c0);
+        const uint8_t b1 = manifold_s4d_encode4(z[4] * inv_lam, z[5] * inv_lam, z[6] * inv_lam, z[7] * inv_lam, c1);
+        float local_cz = 0.0f, local_cc = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            local_cz += c0[j] * z[j] + c1[j] * z[4 + j];
+            local_cc += c0[j] * c0[j] + c1[j] * c1[j];
+        }
+        const float cz = mf_warp_sum(local_cz);
+        const float cc = mf_warp_sum(local_cc);
+        const float score = (cz > 0.0f && cc > 1e-12f) ? ((cz * cz) / cc) : 0.0f;
+        if (score > best_score) {
+            best_score = score;
+            best_cz = cz;
+            best_cc = cc;
+            best_b0 = b0;
+            best_b1 = b1;
+        }
+    }
+    const float cy = best_cz * sigma;
+    const float s = manifold_optimal_scale(yy, cy, best_cc, sigma, is_value);
+    if (lane == 0) {
+        blk->d = manifold_pack_scale(s, false);
+        blk->pad = 0;
+    }
+    blk->qs[lane * 2 + 0] = best_b0;
+    blk->qs[lane * 2 + 1] = best_b1;
+}
+
 template <int BITS>
 __dpct_inline__ void manifold_store_warp(uint8_t* pool, long long row, int lane, const float* row_src, bool is_value) {
+    if constexpr (BITS == kManifoldMode4bS4d2b) {
+        if (is_value) {
+            manifold_store_s4d2b_pp_warp(pool, row, lane, row_src, true);
+        } else {
+            manifold_store_warp<4>(pool, row, lane, row_src, false);
+        }
+        return;
+    }
     const float* base = row_src + lane * 8;
     float x[8];
     float local_yy = 0.0f;
@@ -242,6 +319,13 @@ __dpct_inline__ void kv_gather_manifold_kernel(const uint8_t* __restrict__ k_mf,
         const uint8_t vq = (t & 1) ? (uint8_t) (vbyte >> 4) : (uint8_t) (vbyte & 0x0Fu);
         kv = manifold_cb4(kq) * f32_from_f16(kb->d);
         vv = manifold_cb4(vq) * f32_from_f16(vb->d);
+    } else if constexpr (BITS == kManifoldMode4bS4d2b) {
+        const block_manifold_4b* kb = reinterpret_cast<const block_manifold_4b*>(k_mf + row * (long long) sizeof(block_manifold_4b));
+        const block_manifold_2b* vb = reinterpret_cast<const block_manifold_2b*>(v_mf + row * (long long) sizeof(block_manifold_2b));
+        const uint8_t kbyte = kb->qs[t >> 1];
+        const uint8_t kq = (t & 1) ? (uint8_t) (kbyte >> 4) : (uint8_t) (kbyte & 0x0Fu);
+        kv = manifold_cb4(kq) * f32_from_f16(kb->d);
+        vv = manifold_s4d_decode1(vb->qs[t >> 2], t & 3) * f32_from_f16(vb->d);
     } else {
         const block_manifold_5b* kb = reinterpret_cast<const block_manifold_5b*>(k_mf + row * (long long) sizeof(block_manifold_5b));
         const block_manifold_5b* vb = reinterpret_cast<const block_manifold_5b*>(v_mf + row * (long long) sizeof(block_manifold_5b));
@@ -260,8 +344,8 @@ void need_manifold_256(const QsaShapes& s, int bits, const char* what) {
         std::fprintf(stderr, "%s: head_dim must be %d (got %lld)\n", what, kManifoldDim, (long long) s.head_dim);
         std::exit(1);
     }
-    if (bits != 2 && bits != 3 && bits != 4 && bits != 5) {
-        std::fprintf(stderr, "%s: bits must be 2, 3, 4, or 5 (got %d)\n", what, bits);
+    if (!kv_manifold_mode_valid(bits)) {
+        std::fprintf(stderr, "%s: bits must be 2, 3, 4, 5, or %d (4b_s4d2b) (got %d)\n", what, kManifoldMode4bS4d2b, bits);
         std::exit(1);
     }
 }
@@ -298,6 +382,7 @@ void kv_append_manifold_steps(uint8_t* k_mf, uint8_t* v_mf, const int32_t* page_
     if (bits == 2) launch(std::integral_constant<int, 2>{});
     else if (bits == 3) launch(std::integral_constant<int, 3>{});
     else if (bits == 4) launch(std::integral_constant<int, 4>{});
+    else if (bits == kManifoldMode4bS4d2b) launch(std::integral_constant<int, kManifoldMode4bS4d2b>{});
     else launch(std::integral_constant<int, 5>{});
 }
 
@@ -343,6 +428,7 @@ void kv_append_manifold(uint8_t* k_mf, uint8_t* v_mf, const int32_t* page_table,
     if (bits == 2) launch(std::integral_constant<int, 2>{});
     else if (bits == 3) launch(std::integral_constant<int, 3>{});
     else if (bits == 4) launch(std::integral_constant<int, 4>{});
+    else if (bits == kManifoldMode4bS4d2b) launch(std::integral_constant<int, kManifoldMode4bS4d2b>{});
     else launch(std::integral_constant<int, 5>{});
 }
 
@@ -372,6 +458,7 @@ void kv_gather_manifold_step(const uint8_t* k_mf, const uint8_t* v_mf, const int
     if (bits == 2) launch(std::integral_constant<int, 2>{});
     else if (bits == 3) launch(std::integral_constant<int, 3>{});
     else if (bits == 4) launch(std::integral_constant<int, 4>{});
+    else if (bits == kManifoldMode4bS4d2b) launch(std::integral_constant<int, kManifoldMode4bS4d2b>{});
     else launch(std::integral_constant<int, 5>{});
 }
 

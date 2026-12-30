@@ -424,7 +424,7 @@ bool qsa_kv_int8_rotate();
 /// PR #21: store K/V as Q4_0 after a Hadamard rotation (`--kv q4_0`): 576 B per cell, vs 1,056 in INT8.
 void qsa_set_kv_q4(bool enabled);
 bool qsa_kv_q4();
-/// ManifoldKV (`--kv manifold_2b | manifold_3b | manifold_4b | manifold_5b`, kv_manifold.hpp).
+/// ManifoldKV (`--kv manifold_2b | manifold_3b | manifold_4b | manifold_5b | manifold_4b_s4d2b`, kv_manifold.hpp).
 void qsa_set_kv_manifold(int bits);
 int qsa_kv_manifold();
 /// ManifoldKV block-DC + gate and its staging ring (`--kv-dc on|off`, default on): A/B knob, off leaves the plain
@@ -444,6 +444,7 @@ inline int qsa_kv_format(const QsaState& st) {
     if (st.kv_manifold_bits == 3) return strata::kernels::kKvManifold3;
     if (st.kv_manifold_bits == 4) return strata::kernels::kKvManifold4;
     if (st.kv_manifold_bits == 5) return strata::kernels::kKvManifold5;
+    if (st.kv_manifold_bits == 42) return strata::kernels::kKvManifold4S4d2;   // kManifoldMode4bS4d2b
     if (st.kv_hybrid) return strata::kernels::kKvHybrid;   // K8V4: its own three runs (kv_stream.cu)
     return st.kv_q4 ? strata::kernels::kKvQ4 : st.kv_int8 ? strata::kernels::kKvInt8 : strata::kernels::kKvF16;
 }

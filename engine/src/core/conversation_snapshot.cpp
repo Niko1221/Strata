@@ -118,7 +118,7 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
     }
     const int64_t eff_upto = st.kv_ring_cells > 0 ? std::min(upto, st.kv_ring_cells) : upto;
     const int64_t cells = ((eff_upto + s.page_size - 1) / s.page_size) * s.page_size;
-    const size_t per = is_mf ? (size_t) strata::kernels::kv_manifold_bytes_per_head((int) g.head_dim, st.kv_manifold_bits)
+    const size_t per = is_mf ? (size_t) strata::kernels::kv_manifold_k_bytes_per_head((int) g.head_dim, st.kv_manifold_bits)
                              : st.kv_q4 ? (size_t) strata::kernels::kv_q4_bytes_per_head((int) g.head_dim)
                                         : (size_t) g.head_dim * (int8_keys ? 1 : 2);
     // Include the moving spare row, not only completed blocks. The checkpoint
@@ -152,6 +152,13 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
         if (!product(l.value_data, {(uint64_t) cells, (uint64_t) g.n_head_kv,
                                    (uint64_t) strata::kernels::kv_q4_bytes_per_head((int) g.head_dim)})) {
             error = "conversation snapshot: hybrid V byte count overflow";
+            return false;
+        }
+        l.value_scales = 0;
+    } else if (is_mf && st.kv_manifold_bits == strata::kernels::kManifoldMode4bS4d2b) {
+        if (!product(l.value_data, {(uint64_t) cells, (uint64_t) g.n_head_kv,
+                                   (uint64_t) strata::kernels::kv_manifold_v_bytes_per_head((int) g.head_dim, st.kv_manifold_bits)})) {
+            error = "conversation snapshot: manifold_4b_s4d2b V byte count overflow";
             return false;
         }
         l.value_scales = 0;

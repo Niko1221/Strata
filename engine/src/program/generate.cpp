@@ -6474,16 +6474,18 @@ int main(int argc, char** argv) {
 #if defined(STRATA_KV_FP8)
     // --kv fp8 (lane Q4-KV, kv_fp8.hpp): the INT8 pools' layout with E4M3 bytes; the same process-wide switch every kernel reads
     if (o.kv != "fp16" && o.kv != "bf16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "k8v4" && o.kv != "fp8" &&
-        o.kv != "manifold_2b" && o.kv != "manifold_3b" && o.kv != "manifold_4b" && o.kv != "manifold_5b") {
-        std::fprintf(stderr, "strata generate: --kv must be fp16, bf16, int8, fp8, q4_0 or k8v4\n");
+        o.kv != "manifold_2b" && o.kv != "manifold_3b" && o.kv != "manifold_4b" && o.kv != "manifold_5b" &&
+        o.kv != "manifold_4b_s4d2b") {
+        std::fprintf(stderr, "strata generate: --kv must be fp16, bf16, int8, fp8, q4_0, k8v4, manifold_2b, manifold_3b, manifold_4b, manifold_5b or manifold_4b_s4d2b\n");
         return 2;
     }
     strata::kernels::kv_set_fp8(o.kv == "fp8");
     strata::core::qsa_set_kv_int8(o.kv == "int8" || o.kv == "fp8");
 #else
     if (o.kv != "fp16" && o.kv != "bf16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "k8v4" &&
-        o.kv != "manifold_2b" && o.kv != "manifold_3b" && o.kv != "manifold_4b" && o.kv != "manifold_5b") {
-        std::fprintf(stderr, "strata generate: --kv must be fp16, bf16, int8, q4_0 or k8v4\n");
+        o.kv != "manifold_2b" && o.kv != "manifold_3b" && o.kv != "manifold_4b" && o.kv != "manifold_5b" &&
+        o.kv != "manifold_4b_s4d2b") {
+        std::fprintf(stderr, "strata generate: --kv must be fp16, bf16, int8, q4_0, k8v4, manifold_2b, manifold_3b, manifold_4b, manifold_5b or manifold_4b_s4d2b\n");
         return 2;
     }
     strata::core::qsa_set_kv_int8(o.kv == "int8");
@@ -6492,7 +6494,7 @@ int main(int argc, char** argv) {
         strata::memory::kv_format(o.kv).value_or(o.kv == "fp8" ? strata::memory::KvFormat::Int8
                                                                : strata::memory::KvFormat::Fp16);
     strata::core::qsa_set_kv_q4(o.kv == "q4_0");   // PR #21: 4-bit codes after a Hadamard rotation (kv_q4.hpp)
-    strata::core::qsa_set_kv_manifold(o.kv == "manifold_2b" ? 2 : (o.kv == "manifold_3b" ? 3 : (o.kv == "manifold_4b" ? 4 : (o.kv == "manifold_5b" ? 5 : 0))));
+    strata::core::qsa_set_kv_manifold(o.kv == "manifold_2b" ? 2 : (o.kv == "manifold_3b" ? 3 : (o.kv == "manifold_4b" ? 4 : (o.kv == "manifold_5b" ? 5 : (o.kv == "manifold_4b_s4d2b" ? strata::kernels::kManifoldMode4bS4d2b : 0)))));
     strata::core::qsa_set_kv_dc(o.kv_dc);   // --kv-dc off: the A/B arm without block-DC + gate
     if (o.kv_cs_given) strata::core::qsa_set_kv_cs(o.kv_cs);   // --kv-cs; unset: STRATA_KV_CS supplies the default
     if (strata::core::qsa_kv_cs() && strata::core::qsa_kv_manifold() != 0)
@@ -38617,8 +38619,9 @@ int main(int argc, char** argv) {
                     const bool h = st.kv_mode != 0;
                     std::vector<std::pair<const void*, int64_t>> a;
                     if (st.kv_manifold_bits != 0) {
-                        const int64_t mfb = (int64_t) strata::kernels::kv_manifold_bytes_per_head((int) qs.head_dim, st.kv_manifold_bits);
-                        a = {{h ? st.host.k_q4 : st.k_q4, mfb}, {h ? st.host.v_q4 : st.v_q4, mfb}};
+                        const int64_t mfkb = (int64_t) strata::kernels::kv_manifold_k_bytes_per_head((int) qs.head_dim, st.kv_manifold_bits);
+                        const int64_t mfvb = (int64_t) strata::kernels::kv_manifold_v_bytes_per_head((int) qs.head_dim, st.kv_manifold_bits);
+                        a = {{h ? st.host.k_q4 : st.k_q4, mfkb}, {h ? st.host.v_q4 : st.v_q4, mfvb}};
                     } else if (st.kv_q4) {
                         const int64_t q4b = (int64_t) strata::kernels::kv_q4_bytes_per_head((int) qs.head_dim);
                         a = {{h ? st.host.k_q4 : st.k_q4, q4b}, {h ? st.host.v_q4 : st.v_q4, q4b}};

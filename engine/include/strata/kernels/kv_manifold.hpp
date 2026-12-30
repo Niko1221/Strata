@@ -19,8 +19,10 @@
 #include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/qsa.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <random>
 #include <vector>
 
@@ -33,6 +35,15 @@ inline constexpr int kManifoldBlock = 64;
 /// Rows of the per-sequence staging ring the block mean is taken from: two blocks, so a block's 64 rows are
 /// contiguous (64 divides 128) and are not overwritten before the block is flushed.
 inline constexpr int kManifoldTailSlots = 128;
+/// Asymmetric ManifoldKV v4/v5 preset: 4-bit Lloyd-Max Keys (132 B/head) + 2-bit S4D-2b++ Values (68 B/head).
+inline constexpr int kManifoldMode4bS4d2b = 42;
+/// APC-safe Causal Anchor-Page v4/v5 geometry (P=16, M=4 -> 64-token macro-block matching kManifoldBlock).
+inline constexpr int kManifoldAnchorPageSize = 16;
+inline constexpr int kManifoldAnchorMacroPeriod = 4;
+
+STRATA_HD inline bool kv_manifold_mode_valid(int mode) {
+    return (mode >= 2 && mode <= 5) || mode == kManifoldMode4bS4d2b;
+}
 
 /// 2-bit ManifoldKV block for one 256-dim rotated head: 68 bytes (4-byte aligned; 8 heads/page = 544 B, multiple of 16).
 struct block_manifold_2b {
@@ -66,7 +77,7 @@ struct block_manifold_5b {
 };
 static_assert(sizeof(block_manifold_5b) == 164, "block_manifold_5b must be 164 bytes");
 
-/// Bytes per head per plane (K or V) for `bits` in {2, 3, 4, 5} at `head_dim` (must be a multiple of 256).
+/// Bytes per head per plane (K or V) for symmetric `bits` in {2, 3, 4, 5} at `head_dim` (multiple of 256).
 inline uint64_t kv_manifold_bytes_per_head(int head_dim, int bits) {
     const uint64_t groups = (uint64_t) (head_dim / kManifoldDim);
     uint64_t blk = sizeof(block_manifold_4b);
@@ -76,9 +87,21 @@ inline uint64_t kv_manifold_bytes_per_head(int head_dim, int bits) {
     return groups * blk;
 }
 
-/// Bytes per cell (K + V across all KV heads) for `bits` in {2, 4}.
-inline uint64_t kv_manifold_bytes_per_cell(const QsaShapes& s, int bits) {
-    return (uint64_t) s.n_head_kv * kv_manifold_bytes_per_head((int) s.head_dim, bits) * 2;
+/// Bytes per head for the Key plane (132 B for manifold_4b and manifold_4b_s4d2b).
+inline uint64_t kv_manifold_k_bytes_per_head(int head_dim, int mode) {
+    return kv_manifold_bytes_per_head(head_dim, mode == kManifoldMode4bS4d2b ? 4 : mode);
+}
+
+/// Bytes per head for the Value plane (68 B S4D-2b++ for manifold_4b_s4d2b).
+inline uint64_t kv_manifold_v_bytes_per_head(int head_dim, int mode) {
+    return kv_manifold_bytes_per_head(head_dim, mode == kManifoldMode4bS4d2b ? 2 : mode);
+}
+
+/// Bytes per cell (K + V across all KV heads) for symmetric {2,3,4,5} or asymmetric `kManifoldMode4bS4d2b`.
+inline uint64_t kv_manifold_bytes_per_cell(const QsaShapes& s, int mode) {
+    return (uint64_t) s.n_head_kv *
+           (kv_manifold_k_bytes_per_head((int) s.head_dim, mode) +
+            kv_manifold_v_bytes_per_head((int) s.head_dim, mode));
 }
 
 /// Exact symmetric N(0, 1) 2-bit Lloyd-Max centroid lookup (Max 1960; delta_2 = 0.11748021).
@@ -202,14 +225,89 @@ STRATA_HD inline uint8_t manifold_quant_5b(float z) {
 }
 
 /// Asymmetric optimal scale from sufficient statistics (yy = ||y||^2, cy = <c, y>, cc = ||c||^2, sigma = sqrt(yy/256)).
+/// Enforces the ManifoldKV v5 NoPE / high-gain Erasure-Zeroing scale guard: degenerate, non-finite, or
+/// antipodal rows return 0.0f instead of injecting unaligned fallback noise.
 STRATA_HD inline float manifold_optimal_scale(float yy, float cy, float cc, float sigma, bool is_value) {
-    if (sigma <= 0.0f) return 0.0f;
+    if (!(yy > 1e-12f) || !(sigma > 0.0f) || !(yy == yy)) return 0.0f;
     if (!is_value) {
-        // Keys: exact finite-D projection scale s_t* = ||y||_2^2 / <c, y>
-        return (cy > 1e-12f * yy) ? (yy / cy) : sigma;
+        // Keys: exact finite-D projection scale s_t* = ||y||_2^2 / <c, y> (erasure-zeroing guard)
+        return (cy > 1e-12f * yy) ? (yy / cy) : 0.0f;
     }
-    // Values: MSE-optimal OLS scale <c, y> / ||c||_2^2
-    return (cc > 1e-12f) ? (cy / cc) : sigma;
+    // Values: MSE-optimal OLS scale <c, y> / ||c||_2^2 (0 on degenerate/non-finite inputs; never fallback to sigma)
+    return (cc > 1e-12f && cy == cy) ? (cy / cc) : 0.0f;
+}
+
+/// Signed-4D 16-shape (S4D-2b / S4D-2b++) positive-orthant 4D codebook (exact 2.00 bpw, 0 extra wire bytes).
+/// Byte code layout: `(sign_bits << 4) | shape_idx` where bit `4 + j` is 1 iff coordinate `j` is negative.
+STRATA_HD inline float manifold_s4d_shape_coord(int shape_idx, int coord) {
+    constexpr float kS4dShapes[16][4] = {
+        {0.3606643f, 0.3606643f, 0.3606643f, 0.3606643f}, // 0:  orbit 0
+        {1.1860672f, 0.4364638f, 0.4364638f, 0.4364638f}, // 1:  orbit 1 (0)
+        {0.4364638f, 1.1860672f, 0.4364638f, 0.4364638f}, // 2:  orbit 1 (1)
+        {0.4364638f, 0.4364638f, 1.1860672f, 0.4364638f}, // 3:  orbit 1 (2)
+        {0.4364638f, 0.4364638f, 0.4364638f, 1.1860672f}, // 4:  orbit 1 (3)
+        {1.4812199f, 1.4812199f, 0.5284678f, 0.5284678f}, // 5:  orbit 2 (0,1)
+        {1.4812199f, 0.5284678f, 1.4812199f, 0.5284678f}, // 6:  orbit 2 (0,2)
+        {1.4812199f, 0.5284678f, 0.5284678f, 1.4812199f}, // 7:  orbit 2 (0,3)
+        {0.5284678f, 1.4812199f, 1.4812199f, 0.5284678f}, // 8:  orbit 2 (1,2)
+        {0.5284678f, 1.4812199f, 0.5284678f, 1.4812199f}, // 9:  orbit 2 (1,3)
+        {0.5284678f, 0.5284678f, 1.4812199f, 1.4812199f}, // 10: orbit 2 (2,3)
+        {2.3034594f, 0.5920911f, 0.5920911f, 0.5920911f}, // 11: orbit 3 (0)
+        {0.5920911f, 2.3034594f, 0.5920911f, 0.5920911f}, // 12: orbit 3 (1)
+        {0.5920911f, 0.5920911f, 2.3034594f, 0.5920911f}, // 13: orbit 3 (2)
+        {0.5920911f, 0.5920911f, 0.5920911f, 2.3034594f}, // 14: orbit 3 (3)
+        {1.4932555f, 1.4932555f, 1.4932555f, 1.4932555f}, // 15: orbit 4
+    };
+    return kS4dShapes[shape_idx & 15][coord & 3];
+}
+
+/// 16-shape SWAR sign-XOR decode of coordinate `coord` (0..3) from an S4D-2b++ byte code.
+STRATA_HD inline float manifold_s4d_decode1(uint8_t byte_code, int coord) {
+    const float mag = manifold_s4d_shape_coord((int) (byte_code & 0x0Fu), coord);
+    const uint32_t sign_bit = (((uint32_t) byte_code >> (4 + (coord & 3))) & 1u) << 31;
+#if defined(__CUDA_ARCH__)
+    return __uint_as_float(__float_as_uint(mag) ^ sign_bit);
+#else
+    uint32_t u = 0u;
+    std::memcpy(&u, &mag, sizeof(u));
+    u ^= sign_bit;
+    float out = 0.0f;
+    std::memcpy(&out, &u, sizeof(out));
+    return out;
+#endif
+}
+
+/// Encode 4 normalized coordinates into one S4D-2b++ byte code and return the signed prototype in `c_out`.
+STRATA_HD inline uint8_t manifold_s4d_encode4(float z0, float z1, float z2, float z3, float c_out[4]) {
+    const float az0 = z0 < 0.0f ? -z0 : z0;
+    const float az1 = z1 < 0.0f ? -z1 : z1;
+    const float az2 = z2 < 0.0f ? -z2 : z2;
+    const float az3 = z3 < 0.0f ? -z3 : z3;
+    float best_d = 1e30f;
+    uint32_t best_s = 0u;
+    float b0 = 0.3606643f, b1 = 0.3606643f, b2 = 0.3606643f, b3 = 0.3606643f;
+    for (int s = 0; s < 16; ++s) {
+        const float s0 = manifold_s4d_shape_coord(s, 0);
+        const float s1 = manifold_s4d_shape_coord(s, 1);
+        const float s2 = manifold_s4d_shape_coord(s, 2);
+        const float s3 = manifold_s4d_shape_coord(s, 3);
+        const float sq = s0 * s0 + s1 * s1 + s2 * s2 + s3 * s3;
+        const float d = sq - 2.0f * (az0 * s0 + az1 * s1 + az2 * s2 + az3 * s3);
+        if (d < best_d) {
+            best_d = d;
+            best_s = (uint32_t) s;
+            b0 = s0; b1 = s1; b2 = s2; b3 = s3;
+        }
+    }
+    const uint32_t n0 = z0 < 0.0f ? 1u : 0u;
+    const uint32_t n1 = z1 < 0.0f ? 1u : 0u;
+    const uint32_t n2 = z2 < 0.0f ? 1u : 0u;
+    const uint32_t n3 = z3 < 0.0f ? 1u : 0u;
+    c_out[0] = n0 ? -b0 : b0;
+    c_out[1] = n1 ? -b1 : b1;
+    c_out[2] = n2 ? -b2 : b2;
+    c_out[3] = n3 ? -b3 : b3;
+    return (uint8_t) (((n0 | (n1 << 1) | (n2 << 2) | (n3 << 3)) << 4) | best_s);
 }
 
 /// Pack a ManifoldKV scale into the fp16 `d` field, with the DC gate in its sign bit (0 extra bytes):
@@ -719,5 +817,179 @@ void kv_gather_manifold_step(const uint8_t* k_mf, const uint8_t* v_mf, const int
                              const int32_t* step, int64_t cap, int bits, const QsaShapes& s, uint16_t* k_scratch,
                              uint16_t* v_scratch, void* stream, uint16_t* mf_mean_k = nullptr,
                              uint16_t* mf_mean_v = nullptr, const uint8_t* mf_valid = nullptr);
+
+// ---- ManifoldKV v4/v5 host helpers: S4D-2b++, Value-Coherence c_b*, NoPE guard, Causal Anchor-Page (P=16) ----
+
+/// Host reference S4D-2b++ (cosine-optimal 5-gain + 2-polish search, optional block-DC + gate) quantizer into
+/// `block_manifold_2b` (68 B/head, 0 extra wire bytes).
+inline void quantize_block_manifold_s4d2b_pp_dc_host(const float* x, const uint16_t* mu_fp16,
+                                                     block_manifold_2b& blk, bool is_value) {
+    float y[kManifoldDim];
+    bool gate = false;
+    if (mu_fp16 != nullptr) {
+        float xmu = 0.0f, mumu = 0.0f;
+        for (int i = 0; i < kManifoldDim; ++i) {
+            const float m = f32_from_f16(mu_fp16[i]);
+            xmu += x[i] * m;
+            mumu += m * m;
+        }
+        gate = 2.0f * xmu > mumu;
+        for (int i = 0; i < kManifoldDim; ++i) y[i] = gate ? (x[i] - f32_from_f16(mu_fp16[i])) : x[i];
+    } else {
+        for (int i = 0; i < kManifoldDim; ++i) y[i] = x[i];
+    }
+    float yy = 0.0f;
+    for (int i = 0; i < kManifoldDim; ++i) yy += y[i] * y[i];
+    if (!(yy > 1e-12f) || !std::isfinite(yy)) {
+        blk.d = manifold_pack_scale(0.0f, gate);
+        blk.pad = 0;
+        std::memset(blk.qs, 0, sizeof(blk.qs));
+        return;
+    }
+    const float sigma = std::sqrt(yy * (1.0f / (float) kManifoldDim));
+    const float inv_sigma = 1.0f / sigma;
+    float z[kManifoldDim];
+    for (int i = 0; i < kManifoldDim; ++i) z[i] = y[i] * inv_sigma;
+
+    constexpr float kInvGains[5] = {1.0f / 0.85f, 1.0f / 0.93f, 1.0f, 1.0f / 1.08f, 1.0f / 1.18f};
+    uint8_t best_qs[64]{};
+    float best_score = -1.0f;
+    float best_cz = 0.0f, best_cc = 0.0f;
+    for (int it = 0; it < 7; ++it) {
+        float inv_lam = 1.0f;
+        if (it < 5) {
+            inv_lam = kInvGains[it];
+        } else {
+            const float lam_opt = best_cc > 1e-12f ? std::clamp(best_cz / best_cc, 0.25f, 4.0f) : 1.0f;
+            inv_lam = 1.0f / lam_opt;
+        }
+        uint8_t cand_qs[64];
+        float cz = 0.0f, cc = 0.0f;
+        for (int g = 0; g < 64; ++g) {
+            float c4[4];
+            cand_qs[g] = manifold_s4d_encode4(z[g * 4 + 0] * inv_lam, z[g * 4 + 1] * inv_lam,
+                                              z[g * 4 + 2] * inv_lam, z[g * 4 + 3] * inv_lam, c4);
+            for (int j = 0; j < 4; ++j) {
+                cz += c4[j] * z[g * 4 + j];
+                cc += c4[j] * c4[j];
+            }
+        }
+        const float score = (cz > 0.0f && cc > 1e-12f) ? ((cz * cz) / cc) : 0.0f;
+        if (score > best_score) {
+            best_score = score;
+            best_cz = cz;
+            best_cc = cc;
+            std::memcpy(best_qs, cand_qs, sizeof(best_qs));
+        }
+    }
+    const float cy = best_cz * sigma;
+    const float s = manifold_optimal_scale(yy, cy, best_cc, sigma, is_value);
+    std::memcpy(blk.qs, best_qs, sizeof(best_qs));
+    blk.d = mu_fp16 != nullptr ? manifold_pack_scale(s, gate) : manifold_pack_scale(s, false);
+    blk.pad = 0;
+}
+
+inline void quantize_block_manifold_s4d2b_pp_host(const float* y, block_manifold_2b& blk, bool is_value) {
+    quantize_block_manifold_s4d2b_pp_dc_host(y, nullptr, blk, is_value);
+}
+
+inline void dequantize_block_manifold_s4d2b_dc_host(const block_manifold_2b& blk, const uint16_t* mu_fp16, float* out) {
+    const bool gate = mu_fp16 != nullptr && manifold_unpack_gate(blk.d);
+    const float d = f32_from_f16(mu_fp16 != nullptr ? manifold_unpack_scale_bits(blk.d) : blk.d);
+    for (int g = 0; g < 64; ++g) {
+        const uint8_t b = blk.qs[g];
+        for (int j = 0; j < 4; ++j) {
+            const int i = g * 4 + j;
+            out[i] = d * manifold_s4d_decode1(b, j) + (gate ? f32_from_f16(mu_fp16[i]) : 0.0f);
+        }
+    }
+}
+
+inline void dequantize_block_manifold_s4d2b_host(const block_manifold_2b& blk, float* out) {
+    dequantize_block_manifold_s4d2b_dc_host(blk, nullptr, out);
+}
+
+/// Online per-block Value-coherence scale c_b* (Prop. 1(3), 0 extra wire bytes).
+inline float manifold_online_value_coherence_scale_host(const float* y_v, const float* y_hat_ols, int n_tok, int dim) {
+    if (y_v == nullptr || y_hat_ols == nullptr || n_tok <= 0 || dim <= 0) return 1.0f;
+    std::vector<double> sum_y((size_t) dim, 0.0), sum_h((size_t) dim, 0.0);
+    double sig_e = 0.0, err_e = 0.0, hh_e = 0.0, hy_e = 0.0;
+    for (int t = 0; t < n_tok; ++t) {
+        for (int d = 0; d < dim; ++d) {
+            const float yf = y_v[(size_t) t * (size_t) dim + (size_t) d];
+            const float hf = y_hat_ols[(size_t) t * (size_t) dim + (size_t) d];
+            const double y = std::isfinite(yf) ? (double) yf : 0.0;
+            const double h = std::isfinite(hf) ? (double) hf : 0.0;
+            sig_e += y * y;
+            hh_e += h * h;
+            hy_e += h * y;
+            const double diff = y - h;
+            err_e += diff * diff;
+            sum_y[(size_t) d] += y;
+            sum_h[(size_t) d] += h;
+        }
+    }
+    if (!(sig_e > 1e-12)) return 1.0f;
+    const double delta_b = std::clamp(err_e / sig_e, 0.0, 0.99);
+    if (!(delta_b > 1e-9)) return 1.0f;
+    const double omd = 1.0 - delta_b;
+    const double eta_e = std::max(0.0, hh_e - 2.0 * omd * hy_e + omd * omd * sig_e);
+    double sum_y_sq = 0.0, sum_eta_sq = 0.0;
+    for (int d = 0; d < dim; ++d) {
+        sum_y_sq += sum_y[(size_t) d] * sum_y[(size_t) d];
+        const double se = sum_h[(size_t) d] - omd * sum_y[(size_t) d];
+        sum_eta_sq += se * se;
+    }
+    const double rho_v = sum_y_sq / sig_e;
+    const double rho_eta = eta_e > 1e-12 ? (sum_eta_sq / eta_e) : rho_v;
+    const double denom = omd + delta_b * (rho_eta / std::max(rho_v, 1.0));
+    const double max_gain = 1.0 / std::max(omd, 1e-2);
+    const double c_star = std::clamp(1.0 / std::max(denom, 1e-6), 1.0, max_gain);
+    return std::isfinite(c_star) ? (float) c_star : 1.0f;
+}
+
+/// ManifoldKV v5 NoPE / high-gain sensitivity policy (locks Keys >= 4 bits & enforces erasure-zeroing).
+struct ManifoldNoPEHighGainPolicy {
+    bool is_nope = false;
+    bool is_high_gain = false;
+    double gain_index = 1.0;
+    bool skip_fast_band_phase_alu = false;
+    bool enforce_erasure_zeroing = false;
+    int min_key_bits = 2;
+};
+
+inline ManifoldNoPEHighGainPolicy manifold_detect_nope_high_gain_sensitivity(
+    double rope_theta, double qk_scale_factor = 1.0, double gqa_ratio = 8.0, int head_dim = kManifoldDim,
+    double high_gain_threshold = 4.0) {
+    const double hd = std::max(1.0, (double) head_dim);
+    const double gqa = std::max(1.0, gqa_ratio);
+    const double gamma = std::isfinite(qk_scale_factor) ? qk_scale_factor : 1.0;
+    const bool is_nope = (rope_theta == 0.0);
+    const double gain_index = (gamma * gamma) * (gqa / 8.0) * (128.0 / hd);
+    const bool is_high_gain = gain_index > high_gain_threshold;
+    const bool protect = is_nope || is_high_gain;
+    return {is_nope, is_high_gain, gain_index, is_nope, protect, protect ? 4 : 2};
+}
+
+/// APC-safe Causal Anchor-Page (P=16, M=4) geometry: every macro_period-th logical page owns a rotated FP16 DC mean
+/// computed strictly from its own non-sink tokens, giving exact prefix invariance at P-token granularity while
+/// matching Strata's kManifoldBlock=64 DC amortization (P * M = 64).
+struct ManifoldCausalAnchorConfig {
+    int head_dim = kManifoldDim;
+    int page_size = kManifoldAnchorPageSize;
+    int macro_period = kManifoldAnchorMacroPeriod;
+
+    constexpr int macro_tokens() const { return page_size * macro_period; }
+    constexpr int anchor_page_index(int logical_page_idx) const {
+        return (logical_page_idx / macro_period) * macro_period;
+    }
+    constexpr bool is_anchor_page(int logical_page_idx) const {
+        return logical_page_idx >= 0 && (logical_page_idx % macro_period) == 0;
+    }
+    constexpr uint64_t dc_slab_bytes_per_head() const { return (uint64_t) head_dim * 4u; }
+    constexpr double dc_amortized_bytes_per_head_per_tok() const {
+        return (double) dc_slab_bytes_per_head() / (double) macro_tokens();
+    }
+};
 
 }  // namespace strata::kernels

@@ -188,7 +188,7 @@ void qsa_set_kv_int8_rotate(bool enabled) { g_kv_int8_rot = enabled; }
 bool qsa_kv_int8() { return g_kv_int8; }
 void qsa_set_kv_q4(bool enabled) { g_kv_q4 = enabled; }
 bool qsa_kv_q4() { return g_kv_q4; }
-void qsa_set_kv_manifold(int bits) { g_kv_manifold_bits = (bits >= 2 && bits <= 5) ? bits : 0; }
+void qsa_set_kv_manifold(int bits) { g_kv_manifold_bits = strata::kernels::kv_manifold_mode_valid(bits) ? bits : 0; }
 int qsa_kv_manifold() { return g_kv_manifold_bits; }
 void qsa_set_kv_hybrid(bool enabled) { g_kv_hybrid = enabled; }
 bool qsa_kv_hybrid() { return g_kv_hybrid; }
@@ -836,9 +836,12 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.shared_kv.reset();
     st.shared_kv_layer_idx = -1;
     const uint64_t rows = (uint64_t) p.slots * s.n_head_kv * s.page_size;   // VRAM rows: the slots
-    const uint64_t q4_row = st.kv_manifold_bits != 0
-                                ? strata::kernels::kv_manifold_bytes_per_head((int) s.head_dim, st.kv_manifold_bits)
-                                : strata::kernels::kv_q4_bytes_per_head((int) s.head_dim);
+    const uint64_t q4_k_row = st.kv_manifold_bits != 0
+                                  ? strata::kernels::kv_manifold_k_bytes_per_head((int) s.head_dim, st.kv_manifold_bits)
+                                  : strata::kernels::kv_q4_bytes_per_head((int) s.head_dim);
+    const uint64_t q4_v_row = st.kv_manifold_bits != 0
+                                  ? strata::kernels::kv_manifold_v_bytes_per_head((int) s.head_dim, st.kv_manifold_bits)
+                                  : strata::kernels::kv_q4_bytes_per_head((int) s.head_dim);
     st.kv_elastic = -1;
     const bool use_shared = (shared_arena != nullptr && p.mode == 0 && shared_layer_idx >= 0 &&
                              shared_layer_idx < shared_arena->n_qsa_layers);
@@ -854,8 +857,8 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         const uint64_t slot_rows = (uint64_t) s.n_head_kv * s.page_size;
         const uint64_t scale_row = (uint64_t) (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2;
         std::vector<uint64_t> per;   // bytes per page slot of each array, in the order they are assigned below
-        if (st.kv_hybrid) per = {slot_rows * s.head_dim, slot_rows * scale_row, slot_rows * q4_row};
-        else if (st.kv_q4 || st.kv_manifold_bits != 0) per = {slot_rows * q4_row, slot_rows * q4_row};
+        if (st.kv_hybrid) per = {slot_rows * s.head_dim, slot_rows * scale_row, slot_rows * q4_v_row};
+        else if (st.kv_q4 || st.kv_manifold_bits != 0) per = {slot_rows * q4_k_row, slot_rows * q4_v_row};
         else if (st.kv_int8) per = {slot_rows * s.head_dim, slot_rows * s.head_dim, slot_rows * scale_row, slot_rows * scale_row};
         else per = {slot_rows * s.head_dim * 2, slot_rows * s.head_dim * 2};
         auto pool = std::make_unique<ElasticPool>();
@@ -887,10 +890,10 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     } else if (st.kv_hybrid) {
         st.k_q = c.take<int8_t>(rows * s.head_dim);
         st.k_scale = c.take<uint16_t>(rows * (s.head_dim / strata::kernels::KV_Q8_GROUP));
-        st.v_q4 = c.take<uint8_t>(rows * q4_row);
+        st.v_q4 = c.take<uint8_t>(rows * q4_v_row);
     } else if (st.kv_q4 || st.kv_manifold_bits != 0) {
-        st.k_q4 = c.take<uint8_t>(rows * q4_row);
-        st.v_q4 = c.take<uint8_t>(rows * q4_row);
+        st.k_q4 = c.take<uint8_t>(rows * q4_k_row);
+        st.v_q4 = c.take<uint8_t>(rows * q4_v_row);
     } else if (st.kv_int8) {   // st, not the global: the drafter's ring is INT8 under --kv k8v4 too
         st.k_q = c.take<int8_t>(rows * s.head_dim);
         st.v_q = c.take<int8_t>(rows * s.head_dim);
@@ -1005,10 +1008,10 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         if (st.kv_hybrid) {
             st.host.k_q = hc.take<int8_t>(hrows * s.head_dim);
             st.host.k_scale = hc.take<uint16_t>(hrows * (s.head_dim / strata::kernels::KV_Q8_GROUP));
-            st.host.v_q4 = hc.take<uint8_t>(hrows * q4_row);
+            st.host.v_q4 = hc.take<uint8_t>(hrows * q4_v_row);
         } else if (st.kv_q4 || st.kv_manifold_bits != 0) {
-            st.host.k_q4 = hc.take<uint8_t>(hrows * q4_row);
-            st.host.v_q4 = hc.take<uint8_t>(hrows * q4_row);
+            st.host.k_q4 = hc.take<uint8_t>(hrows * q4_k_row);
+            st.host.v_q4 = hc.take<uint8_t>(hrows * q4_v_row);
         } else if (st.kv_int8) {
             st.host.k_q = hc.take<int8_t>(hrows * s.head_dim);
             st.host.v_q = hc.take<int8_t>(hrows * s.head_dim);
@@ -1077,9 +1080,10 @@ void qsa_state_zero(QsaState& st, const ModelGeometry& g, void* stream) {
                    rows *
                        strata::kernels::kv_q4_bytes_per_head((int)s.head_dim));
     } else if (st.kv_manifold_bits != 0) {
-        const size_t mf_row = (size_t) strata::kernels::kv_manifold_bytes_per_head((int) s.head_dim, st.kv_manifold_bits);
-        strata::big_fill_zero(*cs, st.k_q4, rows * mf_row);
-        strata::big_fill_zero(*cs, st.v_q4, rows * mf_row);
+        const size_t mf_k_row = (size_t) strata::kernels::kv_manifold_k_bytes_per_head((int) s.head_dim, st.kv_manifold_bits);
+        const size_t mf_v_row = (size_t) strata::kernels::kv_manifold_v_bytes_per_head((int) s.head_dim, st.kv_manifold_bits);
+        strata::big_fill_zero(*cs, st.k_q4, rows * mf_k_row);
+        strata::big_fill_zero(*cs, st.v_q4, rows * mf_v_row);
         if (st.mf_sink_mask != nullptr) cs->memset(st.mf_sink_mask, 0, sizeof(uint32_t));
         // a fresh sequence has an empty staging ring: every mean is invalid until a block is flushed again
         if (st.mf_tail_tag != nullptr) cs->memset(st.mf_tail_tag, 0xFF, (size_t) strata::kernels::kManifoldTailSlots * 4);
