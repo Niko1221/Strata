@@ -15,6 +15,9 @@
 #include "strata/kqp_b70.hpp"
 #include "strata/kprof.hpp"
 #include "strata/core/batch_rows.hpp"
+#ifdef STRATA_Q4_LITE
+#include "strata/core/batch_telemetry.hpp"
+#endif
 #include "strata/core/verify.hpp"
 #include "strata/core/tap_plan.hpp"
 #include "strata/core/verify_env.hpp"
@@ -4167,6 +4170,32 @@ bool Verifier::run(int T, const int32_t *tokens, int64_t pos0, PoolMultiFn pool,
         sync_handoff_out(0, T);
 #endif
         ++windows;
+#ifdef STRATA_Q4_LITE
+        static const bool pstat_on = [] {
+            const char* v = std::getenv("STRATA_BATCH_TELEMETRY");
+            return v != nullptr && v[0] == '1' && v[1] == '\0';
+        }();
+        if (pstat_on && next_ != nullptr) {
+            const Clock::time_point t_s0_end = Clock::now();
+            const Clock::time_point t_s1_start = t_s0_end;
+            const bool ok_next = next_->run(T, tokens, pos0, pool, next_user_, out, err);
+            const Clock::time_point t_s1_end = Clock::now();
+            static strata::core::StageInFlightSampler s_single_pstat(2, true);
+            if (lb_ == 0) {
+                s_single_pstat.launch(0, t0);
+                s_single_pstat.complete(0, t_s0_end);
+                s_single_pstat.launch(1, t_s1_start);
+                s_single_pstat.complete(1, t_s1_end);
+                if (const auto sample = s_single_pstat.sample(t_s1_end, false)) {
+                    std::printf("PSTAT %zu %lld", sample->in_flight_us.size(), (long long) sample->elapsed_us);
+                    for (const int64_t busy : sample->in_flight_us) std::printf(" %lld", (long long) busy);
+                    std::printf("\n");
+                    std::fflush(stdout);
+                }
+            }
+            return ok_next;
+        }
+#endif
         return next_ == nullptr || next_->run(T, tokens, pos0, pool, next_user_, out, err);
     }
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
