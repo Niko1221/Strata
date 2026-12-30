@@ -107,8 +107,7 @@ class Engine {
     Engine& operator=(const Engine&) = delete;
     void reset();
     void set_encoders(const std::string& image, const std::string& sound);
-    int prefill(const std::vector<int32_t>& ids, FILE* logits, const std::string& media,
-                const std::string& dump_media);
+    int prefill(const std::vector<int32_t>& ids, FILE* logits, const std::string& media);
     int step(int32_t token, FILE* logits = nullptr);
     void window(const int32_t* ids, int n, int32_t* predictions);
     void rewind(int n);

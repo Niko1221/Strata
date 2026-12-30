@@ -35,7 +35,7 @@ std::vector<int32_t> parse_ids(std::string_view s) {
     }
 }
 struct Options {
-    std::string model, dump, vision, audio, media, dump_media, draft;
+    std::string model, dump, vision, audio, media, draft;
     int width = 0;
     std::vector<int32_t> prompt, force;
     int ctx = 8192, chunk = 4096, n = 64;
@@ -47,7 +47,7 @@ void generate(Engine& e, const Options& opt, const std::vector<int32_t>& ids, in
     if (ids.empty() || int(ids.size()) + n > e.context())
         throw std::invalid_argument("Prompt and output do not fit in the context");
     auto start = Clock::now();
-    int token = e.prefill(ids, dump, media, opt.dump_media);
+    int token = e.prefill(ids, dump, media);
     const double prefill = ms(start);
     auto first = Clock::now();
     const char* reason = "length";
@@ -153,7 +153,7 @@ void serve(Engine& e, const Options& opts) {
 void usage() {
     std::fprintf(stderr, "strata-minicpmo --model FILE [--ctx N] [--chunk N] [--ignore-eos]\n"
                          "    [--dspark FILE [--spec 2..8]]\n"
-                         "    [--vision FILE] [--audio FILE] [--media FILE] [--dump-embeddings FILE]\n"
+                         "    [--vision FILE] [--audio FILE] [--media FILE]\n"
                          "    (--check | --serve | --tokens IDS [--n N] [--force IDS] [--dump-full-logits FILE])\n"
                          "    Use --tokens - to read a single comma-separated line from stdin.\n");
 }
@@ -177,7 +177,6 @@ int main(int argc, char** argv) try {
         else if (a == "--vision") o.vision = value();
         else if (a == "--audio") o.audio = value();
         else if (a == "--media") o.media = value();
-        else if (a == "--dump-embeddings") o.dump_media = value();
         else if (a == "--ctx") o.ctx = number(value(), 2, MaxContext);
         else if (a == "--chunk")
             o.chunk = number(value(), 1, 32768);
@@ -200,7 +199,6 @@ int main(int argc, char** argv) try {
         throw std::invalid_argument("--dspark is only available for greedy generation");
     if (o.width == 0) o.width = 6;
     if (o.model.empty() || o.serve + o.inspect + !o.prompt.empty() != 1 ||
-        (!o.dump_media.empty() && o.media.empty()) ||
         ((o.serve || o.inspect) && (!o.force.empty() || !o.dump.empty() || !o.media.empty()))) {
         usage();
         return 2;

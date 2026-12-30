@@ -5,7 +5,6 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
-#include <fstream>
 
 namespace strata::minicpmo {
 namespace k = strata::kernels;
@@ -319,8 +318,7 @@ void Engine::set_encoders(const std::string& image, const std::string& sound) {
     encoders = std::make_unique<Encoders>(q, image, sound);
 }
 
-int Engine::prefill(const std::vector<int32_t>& ids, FILE* dump, const std::string& media,
-                    const std::string& dump_media) {
+int Engine::prefill(const std::vector<int32_t>& ids, FILE* dump, const std::string& media) {
     if (ids.empty() || ids.size() > size_t(ctx)) throw std::invalid_argument("Invalid prompt length");
     for (int32_t t : ids)
         if (t < 0 || t >= Vocab) throw std::invalid_argument("Token outside vocabulary");
@@ -332,16 +330,6 @@ int Engine::prefill(const std::vector<int32_t>& ids, FILE* dump, const std::stri
     } else {
         if (!encoders) throw std::invalid_argument("No media encoder configured");
         batch = encoders->encode(media, ids, request);
-        if (!dump_media.empty()) {
-            std::ofstream file(dump_media, std::ios::binary);
-            for (const auto& b : batch.embeddings) {
-                std::vector<float> data(size_t(b.rows) * Width);
-                q.memcpy(data.data(), b.data, data.size() * sizeof(float)).wait_and_throw();
-                file.write(reinterpret_cast<char*>(data.data()), data.size() * sizeof(float));
-            }
-            file.close();
-            if (!file) throw std::runtime_error("Failed to write encoder output");
-        }
     }
     next_rope = batch.positions.back().t;
     reset();
