@@ -212,6 +212,86 @@ class IdleWarmupTests(unittest.TestCase):
         self.assertEqual(len(eng.calls), 1)
         self.assertEqual(eng.calls[0][0], prompt_a)
 
+    def _run_with_pre_acquire_hook(self, svc: Service, hook, *, now: float = 110.0) -> str:
+        """Pause the idle thread just before `self.fifo.acquire(blocking=False)` and run `hook()`."""
+        real_fifo = svc.fifo
+
+        class _HookedFifo:
+            def __init__(self):
+                self.fired = False
+
+            def acquire(self, blocking=True):
+                if not self.fired:
+                    self.fired = True
+                    hook()
+                return real_fifo.acquire(blocking=blocking)
+
+            def release(self):
+                return real_fifo.release()
+
+        svc.fifo = _HookedFifo()
+        try:
+            return svc._run_idle_warmup_once(now=now)
+        finally:
+            svc.fifo = real_fifo
+
+    def test_pre_acquire_handoff_multimodal_short_and_replacement_never_send_stale(self):
+        prompt_a = list(range(100, 132))   # 32 IDs
+        prompt_b = list(range(600, 632))   # different 32 IDs
+        prompt_short = list(range(700, 715))  # 15 IDs (< 16)
+
+        # 1. Multimodal request intervenes before fifo.acquire -> zero stale engine calls.
+        svc, eng = _make_service(gen=1)
+        svc.record_warmup_prompt(prompt_a, has_images=False)
+        res = self._run_with_pre_acquire_hook(
+            svc, lambda: (svc._cancel_idle_warmup(), svc.record_warmup_prompt(prompt_b, has_images=True))
+        )
+        self.assertEqual(res, "nothing")
+        self.assertEqual(eng.calls, [])
+
+        # 2. Short (<16) request intervenes before fifo.acquire -> zero stale engine calls.
+        svc, eng = _make_service(gen=1)
+        svc.record_warmup_prompt(prompt_a, has_images=False)
+        res = self._run_with_pre_acquire_hook(
+            svc, lambda: (svc._cancel_idle_warmup(), svc.record_warmup_prompt(prompt_short, has_images=False))
+        )
+        self.assertEqual(res, "nothing")
+        self.assertEqual(eng.calls, [])
+
+        # 3. Replacement text prompt B intervenes before fifo.acquire -> zero stale A calls,
+        #    and the next idle step warms B once cleanly.
+        svc, eng = _make_service(gen=1)
+        svc.record_warmup_prompt(prompt_a, has_images=False)
+        res = self._run_with_pre_acquire_hook(
+            svc, lambda: (svc._cancel_idle_warmup(), svc.record_warmup_prompt(prompt_b, has_images=False))
+        )
+        self.assertEqual(res, "cancelled")
+        self.assertEqual(eng.calls, [])
+        self.assertEqual(svc._run_idle_warmup_once(now=120.0), "warmed")
+        self.assertEqual(len(eng.calls), 1)
+        self.assertEqual(eng.calls[0][0], prompt_b)
+
+    def test_pre_acquire_handoff_warmed_or_reloaded_skips_stale_generate(self):
+        prompt_a = list(range(100, 132))
+
+        # 1. Same prompt A finishes and gets marked warm before fifo.acquire -> already_warm, 0 calls.
+        svc, eng = _make_service(gen=2)
+        svc.record_warmup_prompt(prompt_a, has_images=False)
+        res = self._run_with_pre_acquire_hook(
+            svc, lambda: svc.mark_warmup_prompt_warm(prompt_a, gen=2)
+        )
+        self.assertEqual(res, "already_warm")
+        self.assertEqual(eng.calls, [])
+
+        # 2. Engine reloads (gen changes) before fifo.acquire -> cancelled on old gen, warms on next tick.
+        svc, eng = _make_service(gen=2)
+        svc.record_warmup_prompt(prompt_a, has_images=False)
+        res = self._run_with_pre_acquire_hook(svc, lambda: setattr(eng, "gen", 3))
+        self.assertEqual(res, "cancelled")
+        self.assertEqual(eng.calls, [])
+        self.assertEqual(svc._run_idle_warmup_once(now=120.0), "warmed")
+        self.assertEqual(len(eng.calls), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

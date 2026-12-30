@@ -7623,24 +7623,42 @@ class Service:
         if not self.fifo.acquire(blocking=False):
             return "busy"
         cancel = threading.Event()
-        self._warmup_cancel = cancel
         try:
-            if not self.loaded() or cancel.is_set():
-                return "cancelled"
+            with self._warmup_lock():
+                self._warmup_cancel = cancel
+                if not self.loaded() or cancel.is_set():
+                    return "cancelled"
+                if self.status.get("busy") or self.status.get("queued"):
+                    return "busy"
+                t_recheck = time.time() if now is None else now
+                if t_recheck - (getattr(self, "last_request_at", 0.0) or 0.0) < self.idle_warmup_s:
+                    return "recent"
+                cur_prompt = getattr(self, "_last_warmup_prompt", None)
+                if not cur_prompt:
+                    return "nothing"
+                cur_gen2 = getattr(self.engine, "gen", 0)
+                if cur_prompt != prompt or cur_gen2 != cur_gen:
+                    return "cancelled"
+                if (getattr(self, "_last_warmup_gen", None) == cur_gen2
+                        and getattr(self, "_last_warmed_len", None) == len(cur_prompt)):
+                    return "already_warm"
             gen = self.engine.generate(list(prompt), 4, {"temperature": 0.0}, cancel)
             for _ in gen:
                 if cancel.is_set():
                     return "cancelled"
             with self._warmup_lock():
-                if self._last_warmup_prompt == prompt and getattr(self.engine, "gen", 0) == cur_gen:
+                if (not cancel.is_set()
+                        and self._last_warmup_prompt == prompt
+                        and getattr(self.engine, "gen", 0) == cur_gen):
                     self._last_warmup_gen = cur_gen
                     self._last_warmed_len = len(prompt)
             return "warmed"
         except Exception:  # noqa: BLE001 - warmup never crashes the server
             return "error"
         finally:
-            if self._warmup_cancel is cancel:
-                self._warmup_cancel = None
+            with self._warmup_lock():
+                if self._warmup_cancel is cancel:
+                    self._warmup_cancel = None
             self.fifo.release()
 
     def start_idle_warmup(self):
