@@ -6917,6 +6917,24 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 if (!wn || !wd || !wu || !wi) return false;
                 // STRATA_HC_Q8 without a bf16 copy: this path's GEMMs read bf16, so the matrices are dequantized per half
                 core::WeightRef wd_q8, wu_q8;
+#ifdef STRATA_Q4_LITE
+                // #12633: dequantize down/up independently so mixed residency (e.g. --direct-native split
+                // hc_*_down alongside add_hc_skip hc_*_up) never skips hc_bf16_view on the skipped side.
+                if (!wd->data && wd->hc_q8) {
+                    wd_q8 = *wd;
+                    wd_q8.data = core::NativeDense::hc_bf16_view(*wd, m.cs, 0, 0);
+                    if (!wd_q8.data) { err = "prefill: the Q8_0 hyper-connection projections could not be dequantized"; return false; }
+                    wd_q8.kind = core::WeightKind::Bf16InF32;
+                    wd = &wd_q8;
+                }
+                if (!wu->data && wu->hc_q8) {
+                    wu_q8 = *wu;
+                    wu_q8.data = core::NativeDense::hc_bf16_view(*wu, m.cs, 1, 0);
+                    if (!wu_q8.data) { err = "prefill: the Q8_0 hyper-connection projections could not be dequantized"; return false; }
+                    wu_q8.kind = core::WeightKind::Bf16InF32;
+                    wu = &wu_q8;
+                }
+#else
                 if (!wd->data && wd->hc_q8 && !wu->data && wu->hc_q8) {
                     wd_q8 = *wd; wu_q8 = *wu;
                     wd_q8.data = core::NativeDense::hc_bf16_view(*wd, m.cs, 0, 0);
@@ -6924,6 +6942,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (!wd_q8.data || !wu_q8.data) { err = "prefill: the Q8_0 hyper-connection projections could not be dequantized"; return false; }
                     wd = &wd_q8; wu = &wu_q8;
                 }
+#endif
                 pt.mark(kPfHc, cs);
                 if (gr_unfused()) {
                     gr_norm(m.R, (const float*) wn->data, EPS, m.xn, m.xn16, T, m.cs, m.xn16_lo, xf16);
@@ -7171,10 +7190,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                              m.mixed_bf_lo);
                 }
 
+#ifdef STRATA_Q4_LITE
+                if (wd_q8.data) core::NativeDense::hc_bf16_release(m.cs, 0, 0);
+                if (wu_q8.data) core::NativeDense::hc_bf16_release(m.cs, 1, 0);
+#else
                 if (wd_q8.data) {   // the HC GEMMs that read the scratch are enqueued: the next user waits for them
                     core::NativeDense::hc_bf16_release(m.cs, 0, 0);
                     core::NativeDense::hc_bf16_release(m.cs, 1, 0);
                 }
+#endif
                 m.gemm.invalidate_x_cache();   // New HC step output (m.mixed_h / m.mixed_bf): never share across mixer vs FFN HC steps!
 #if defined(STRATA_HAVE_DFLASH2)
 #ifdef STRATA_WITH_LOOP
@@ -12359,6 +12383,22 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err) {
                               *wu = need(v, su.c_str(), err), *wi = need(v, si.c_str(), err);
         if (!wn || !wd || !wu || !wi) return false;
         core::WeightRef wd_q8, wu_q8;
+#ifdef STRATA_Q4_LITE
+        if (!wd->data && wd->hc_q8) {
+            wd_q8 = *wd;
+            wd_q8.data = core::NativeDense::hc_bf16_view(*wd, cs, 0, 0);
+            if (!wd_q8.data) { err = "prefill (suffix batch): Q8_0 HC dequant failed"; return false; }
+            wd_q8.kind = core::WeightKind::Bf16InF32;
+            wd = &wd_q8;
+        }
+        if (!wu->data && wu->hc_q8) {
+            wu_q8 = *wu;
+            wu_q8.data = core::NativeDense::hc_bf16_view(*wu, cs, 1, 0);
+            if (!wu_q8.data) { err = "prefill (suffix batch): Q8_0 HC dequant failed"; return false; }
+            wu_q8.kind = core::WeightKind::Bf16InF32;
+            wu = &wu_q8;
+        }
+#else
         if (!wd->data && wd->hc_q8 && !wu->data && wu->hc_q8) {
             wd_q8 = *wd; wu_q8 = *wu;
             wd_q8.data = core::NativeDense::hc_bf16_view(*wd, cs, 0, 0);
@@ -12366,6 +12406,7 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err) {
             if (!wd_q8.data || !wu_q8.data) { err = "prefill (suffix batch): Q8_0 HC dequant failed"; return false; }
             wd = &wd_q8; wu = &wu_q8;
         }
+#endif
         const int64_t ldx = strata::prefill::hc_pad_active(hc_pad(), T_s, pf_switch_min_t(), gr_unfused(),
                                                            m.xn16_lo != nullptr, m.f16_io)
                                 ? D + XN_PAD
@@ -12421,10 +12462,15 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err) {
             if (gr_unfused()) gr_mix(m.xn, m.gated, mixed_out, mixed_bf_out, T_s, cs, mixed_h_out, mixed_bf_lo_out);
             else gr_mix_r(R_s, m.grs, (const float*) wn->data, m.gated, mixed_out, mixed_bf_out, T_s, cs, mixed_h_out, mixed_bf_lo_out);
         }
+#ifdef STRATA_Q4_LITE
+        if (wd_q8.data) core::NativeDense::hc_bf16_release(cs, 0, 0);
+        if (wu_q8.data) core::NativeDense::hc_bf16_release(cs, 1, 0);
+#else
         if (wd_q8.data) {
             core::NativeDense::hc_bf16_release(cs, 0, 0);
             core::NativeDense::hc_bf16_release(cs, 1, 0);
         }
+#endif
         m.gemm.invalidate_x_cache();   // New HC step output (mixed_h_out / mixed_bf_out): never share across slices or halves!
         return true;
     };
@@ -13984,6 +14030,22 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     // STRATA_HC_Q8 without a bf16 copy (0.2.2's run_impl): this path's GEMMs read bf16, so the matrices
                     // are dequantized per half
                     core::WeightRef wd_q8, wu_q8;
+#ifdef STRATA_Q4_LITE
+                    if (!wd->data && wd->hc_q8) {
+                        wd_q8 = *wd;
+                        wd_q8.data = core::NativeDense::hc_bf16_view(*wd, cs, 0, 0);
+                        if (!wd_q8.data) { err = "prefill: the Q8_0 hyper-connection projections could not be dequantized"; return false; }
+                        wd_q8.kind = core::WeightKind::Bf16InF32;
+                        wd = &wd_q8;
+                    }
+                    if (!wu->data && wu->hc_q8) {
+                        wu_q8 = *wu;
+                        wu_q8.data = core::NativeDense::hc_bf16_view(*wu, cs, 1, 0);
+                        if (!wu_q8.data) { err = "prefill: the Q8_0 hyper-connection projections could not be dequantized"; return false; }
+                        wu_q8.kind = core::WeightKind::Bf16InF32;
+                        wu = &wu_q8;
+                    }
+#else
                     if (!wd->data && wd->hc_q8 && !wu->data && wu->hc_q8) {
                         wd_q8 = *wd; wu_q8 = *wu;
                         wd_q8.data = core::NativeDense::hc_bf16_view(*wd, cs, 0, 0);
@@ -13991,6 +14053,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         if (!wd_q8.data || !wu_q8.data) { err = "prefill: the Q8_0 hyper-connection projections could not be dequantized"; return false; }
                         wd = &wd_q8; wu = &wu_q8;
                     }
+#endif
                     // the stream is not optional: under STRATA_HC_REQ8 bf16_proj expands the int8 codes into one static
                     // scratch per call site, on the stream it is given.  Omitted, the GEMMs below read it out of order.
                     pt.mark(kPfHc, cs);
@@ -14005,10 +14068,15 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     if (gr_unfused()) gr_mix(m.xn, m.gated, m.mixed, m.mixed_bf, T, cs, m.mixed_h, m.mixed_bf_lo);
                     else gr_mix_r(m.R, m.grs, (const float*) wn->data, m.gated, m.mixed, m.mixed_bf, T, cs, m.mixed_h,
                                   m.mixed_bf_lo);
+#ifdef STRATA_Q4_LITE
+                    if (wd_q8.data) core::NativeDense::hc_bf16_release(cs, 0, 0);
+                    if (wu_q8.data) core::NativeDense::hc_bf16_release(cs, 1, 0);
+#else
                     if (wd_q8.data) {   // the HC GEMMs that read the scratch are enqueued: the next user waits for them
                         core::NativeDense::hc_bf16_release(cs, 0, 0);
                         core::NativeDense::hc_bf16_release(cs, 1, 0);
                     }
+#endif
                     m.gemm.invalidate_x_cache();
 #if defined(STRATA_HAVE_DFLASH2)
                     if (tap_on && tap_block_ && half == 0 && tap_slot[(size_t) l] >= 0) {
