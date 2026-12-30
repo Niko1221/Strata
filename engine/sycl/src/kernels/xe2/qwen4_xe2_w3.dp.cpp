@@ -36,6 +36,9 @@ void qwen4_xe2_w3_gdn_get_counts(uint64_t& dec_hits, uint64_t& pf_hits, uint64_t
 void qwen4_xe2_w4_head_release_internal() noexcept;
 void qwen4_xe2_w4_head_get_counts(uint64_t& argmax_hits, uint64_t& logits_hits) noexcept;
 #ifdef STRATA_Q4_LITE
+bool qwen4_xe2_w4_head_is_active() noexcept;
+#endif
+#ifdef STRATA_Q4_LITE
 void qwen4_xe2_w4_moep_release_internal() noexcept;
 void qwen4_xe2_w4_moep_get_counts(uint64_t& hits, uint64_t& gave_up) noexcept;
 void qwen4_xe2_w4_stream_release_internal() noexcept;
@@ -459,7 +462,7 @@ void qwen4_xe2_w3_print_startup_features(void* stream) noexcept {
                  qwen4_xe2_w3_kvpack_enabled(stream) ? 1 : 0,
                  qwen4_xe2_w3_gemm_jobs_enabled(stream) ? 1 : 0,
                  qwen4_xe2_w3_l0_replay_enabled(stream) ? 1 : 0,
-                 qwen4_xe2_w4_head_enabled(stream) ? 1 : 0,
+                 qwen4_xe2_w4_head_is_active() ? 1 : 0,
                  qwen4_xe2_w4_moep_enabled(stream) ? 1 : 0,
                  qwen4_xe2_w4_stream_enabled(stream) ? 1 : 0);
 #else

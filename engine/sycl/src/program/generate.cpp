@@ -5129,6 +5129,9 @@ int main(int argc, char **argv) try {
     strata::core::NativeHead native_head;
     if (!o.native_head_gguf.empty() && !multi_gpu) {   // a layer split's head is on its last stage
         const auto head_t0 = std::chrono::steady_clock::now();
+#ifdef STRATA_Q4_LITE
+        if (!o.batch && o.spec >= 1 && o.spec <= 8) native_head.set_max_rows(o.spec);
+#endif
         if (!native_head.load(o.native_head_shards, g.n_embd, n_vocab, err)) {
             std::fprintf(stderr, "strata generate: %s%s\n", err.c_str(), vram_free_note().c_str());
             return 1;
@@ -11133,12 +11136,32 @@ int main(int argc, char **argv) try {
             if (free > keep) ver.prepare_q4s_hc(free - keep);
         }
 #endif
-        if (!multi_gpu && (xcache.slots() >= g.n_layers * g.n_expert || strata::qwen4_bmg::resident())) {
-            const size_t reserve = size_t(std::max(0, o.vram_reserve_mib)) << 20;
-            ver.pack_qwen4_hc_weights(reserve, o.no_prefill_borrow);
-            ver.pack_qwen4_decode_weights(reserve);
-        }
 #ifdef STRATA_Q4_LITE
+        const size_t pack_reserve = [&]() -> size_t {
+            const size_t base = size_t(std::max(0, o.vram_reserve_mib)) << 20;
+#if defined(__linux__)
+            // #11610 / #12646: on Linux oneAPI 2026.2+, ext_intel_free_memory returns Level Zero's
+            // currUsableMemSize (already excluding compute-runtime's 2-5% driver headroom, ~650-1633 MiB
+            // on a 32 GiB B70). All major allocations (KV, expert cache, prefill, verifier, drafter) are
+            // already resident here, and each pack function keeps a >= 512 MiB workspace floor.
+            if (!o.batch && dpct::get_current_device().has(sycl::aspect::ext_intel_free_memory)) {
+                size_t fb = 0, tb = 0;
+                dpct::get_current_device().get_memory_info(fb, tb);
+                if (tb > 0 && fb > 0 && fb + (16ull << 20) < tb) {
+                    const size_t extra = base > (size_t{1024} << 20) ? (base - (size_t{1024} << 20)) : 0;
+                    return std::min(base, size_t{512} << 20) + extra;
+                }
+            }
+#endif
+            return base;
+        }();
+        if (!multi_gpu && (xcache.slots() >= g.n_layers * g.n_expert || strata::qwen4_bmg::resident())) {
+            // #12646 priority order: shared experts (127.5 MiB, +9-10% fused decode) + greedy head FIRST,
+            // then HC slabs, then best-effort GDN Q8_0 (leaving 16 MiB headroom for #11970 deferred GDN).
+            ver.pack_qwen4_shared_and_head(pack_reserve);
+            ver.pack_qwen4_hc_weights(pack_reserve, o.no_prefill_borrow);
+            ver.pack_qwen4_gdn_decode_weights(pack_reserve);
+        }
         if (strata::qwen4_bmg::resident()) {
             bool planar = false;
 #ifdef STRATA_Q4S_BMG_AOT
@@ -11149,9 +11172,14 @@ int main(int argc, char **argv) try {
             // draft or suffix proposals, each decode step commits one row.
             const bool single = !use_df2 && !use_mtp && !o.suffix_draft;
             if (use_df2 || single)
-                ver.prepare_qwen4_gdn(size_t(std::max(0, o.vram_reserve_mib)) << 20, single);
+                ver.prepare_qwen4_gdn(pack_reserve, single);
         }
 #else
+        if (!multi_gpu && (xcache.slots() >= g.n_layers * g.n_expert || strata::qwen4_bmg::resident())) {
+            const size_t reserve = size_t(std::max(0, o.vram_reserve_mib)) << 20;
+            ver.pack_qwen4_hc_weights(reserve, o.no_prefill_borrow);
+            ver.pack_qwen4_decode_weights(reserve);
+        }
         if (strata::qwen4_bmg::resident()) strata::kernels::b60_build_dense_q8_caches();
 #endif
         {
@@ -16249,12 +16277,14 @@ int main(int argc, char **argv) try {
             print_start_refusal("strata generate", err);
             return 1;
         }
+#ifndef STRATA_Q4_LITE
         if (!multi_gpu && strata::qwen4_bmg::resident()) {
             const size_t reserve = size_t(std::max(0, o.vram_reserve_mib)) << 20;
             ver.pack_qwen4_hc_weights(reserve, o.no_prefill_borrow);
             ver.pack_qwen4_decode_weights(reserve);
             strata::kernels::b60_build_dense_q8_caches();
         }
+#endif
         const bool use_mtp = !o.mtp.empty();
         if (use_mtp && !mtp.bind(wt, &native_head, ver.final_R_all(), err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
@@ -16272,6 +16302,31 @@ int main(int argc, char **argv) try {
             }
             std::fprintf(stderr, "strata generate: DFlash2 drafter on (%s, graphs captured in %.0f ms), no MTP layer is loaded\n", o.draft_model.c_str(), df2.ms_capture);
         }
+#ifdef STRATA_Q4_LITE
+        if (!multi_gpu && strata::qwen4_bmg::resident()) {
+            const size_t pack_reserve = [&]() -> size_t {
+                const size_t base = size_t(std::max(0, o.vram_reserve_mib)) << 20;
+#if defined(__linux__)
+                if (!o.batch && dpct::get_current_device().has(sycl::aspect::ext_intel_free_memory)) {
+                    size_t fb = 0, tb = 0;
+                    dpct::get_current_device().get_memory_info(fb, tb);
+                    if (tb > 0 && fb > 0 && fb + (16ull << 20) < tb) {
+                        const size_t extra = base > (size_t{1024} << 20) ? (base - (size_t{1024} << 20)) : 0;
+                        return std::min(base, size_t{512} << 20) + extra;
+                    }
+                }
+#endif
+                return base;
+            }();
+            ver.pack_qwen4_shared_and_head(pack_reserve);
+            ver.pack_qwen4_hc_weights(pack_reserve, o.no_prefill_borrow);
+            ver.pack_qwen4_gdn_decode_weights(pack_reserve);
+            strata::kernels::b60_build_dense_q8_caches();
+            const bool single = !use_df2 && !use_mtp && !o.suffix_draft;
+            if (use_df2 || single)
+                ver.prepare_qwen4_gdn(pack_reserve, single);
+        }
+#endif
         const bool draft_on = use_mtp || use_df2;   // some drafter proposes
         mem_mark("the verifier and the drafter's binding");
         ver.set_sampling(sp);   // the CLI's own sampling (until 0.1.19 this loop was always greedy); no penalties here

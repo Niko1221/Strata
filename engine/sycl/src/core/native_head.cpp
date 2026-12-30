@@ -13,6 +13,7 @@
 
 #include <climits>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <algorithm>
@@ -320,6 +321,26 @@ bool NativeHead::load(const std::vector<std::string> &shards, int64_t n_in,
                 strata::kernels::native_q6_k_pack(weights_, n_in_, n_out_, "output head");
             }
         }
+#ifdef STRATA_Q4_LITE
+        // Wave-4 Intel Xe2 fused head + argmax (strictly q4_lite via #ifdef STRATA_Q4_LITE; inline no-op on flash_next).
+        // Skip Q8_0 (type_ == 8) because Battlemage already runs SyclBitplaneHead (vhead_bp_) by default on Q8_0.
+        // For single-request Qwen4 Q6_K (type_ == 14, V=248320, K=2048, max_rows_ in [1, 8]) with planar Q6 enabled
+        // and #11966 greedy head eligible, skip eager ~400 MiB Wave-4 packed Q6_K prewarm BEFORE expert cache, KV,
+        // prefill, and the 127.5 MiB shared-expert decode packs (#12646), unless STRATA_B70_W4_HEAD=1 is explicitly set.
+        const char* w4_env = std::getenv("STRATA_B70_W4_HEAD");
+        const bool w4_explicit_on = w4_env && w4_env[0] != '\0' && w4_env[0] != '0';
+        const char* gh_env = std::getenv("STRATA_QWEN4_BMG_GREEDY_HEAD");
+        const bool q6_greedy_preferred =
+            type_ == 14 && n_out_ == 248320 && n_in_ == 2048 && max_rows_ >= 1 && max_rows_ <= 8 &&
+            !w4_explicit_on && !(gh_env && gh_env[0] == '0') &&
+            !std::getenv("STRATA_B70_VHEAD") && !std::getenv("STRATA_B70_VHEAD_Q6") &&
+            !std::getenv("STRATA_LOGITS_DUMP") && !std::getenv("STRATA_DBG_NAN") &&
+            !strata::kernels::native_q6_k_packed_enabled() && strata::kernels::native_q6_k_planar_enabled();
+        if (host_ == nullptr && (type_ == 12 || type_ == 13 || (type_ == 14 && !q6_greedy_preferred))) {
+            strata::kernels::qwen4_xe2_w4_prewarm_head_host(
+                type_, src_ptr, weights_, n_out_, n_in_, 32, &dpct::get_in_order_queue());
+        }
+#else
         // Wave-4 Intel Xe2 fused head + argmax (strictly q4_lite via #ifdef STRATA_Q4_LITE; inline no-op on flash_next).
         // Skip Q8_0 (type_ == 8) because Battlemage already runs SyclBitplaneHead (vhead_bp_) by default on Q8_0.
         // Pack directly from host GGUF bytes BEFORE native_q6_k_planar_adopt rewrites weights_ in-place.
@@ -327,6 +348,7 @@ bool NativeHead::load(const std::vector<std::string> &shards, int64_t n_in,
             strata::kernels::qwen4_xe2_w4_prewarm_head_host(
                 type_, src_ptr, weights_, n_out_, n_in_, 32, &dpct::get_in_order_queue());
         }
+#endif
         if (type_ == 14 && !strata::kernels::native_q6_k_packed_enabled() && strata::kernels::native_q6_k_planar_enabled()) {  // STRATA_Q6_PLANAR: stored as planes (same bytes)
             void* old_w = weights_;
             weights_ = strata::kernels::native_q6_k_planar_adopt(weights_, n_in_, n_out_, "output head");

@@ -127,6 +127,8 @@ public:
     void pack_qwen4_hc_weights(size_t reserve_bytes, bool owned_prefill);
     void pack_qwen4_decode_weights(size_t reserve_bytes);
 #ifdef STRATA_Q4_LITE
+    void pack_qwen4_shared_and_head(size_t reserve_bytes);
+    void pack_qwen4_gdn_decode_weights(size_t reserve_bytes);
     void prepare_qwen4_gdn(size_t reserve_bytes, bool single);
 #endif
     bool qwen4_merged_down() const { return qwen4_shared_packed_; }

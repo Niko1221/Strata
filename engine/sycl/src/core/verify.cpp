@@ -884,7 +884,18 @@ void Verifier::pack_qwen4_greedy_head(size_t reserve_bytes) {
         !kernels::native_q6_k_is_planar(head_->weights()))
         return;
     constexpr size_t bytes = kernels::qwen4_greedy::bytes;
-    if (!kernels::qwen4_greedy::fits(device_free_bytes(), reserve_bytes)) return;
+    const size_t free_b = device_free_bytes();
+    if (!kernels::qwen4_greedy::fits(free_b, reserve_bytes)) {
+        constexpr size_t workspace = size_t{512} << 20;
+        const size_t keep = std::max(reserve_bytes, workspace);
+        std::fprintf(stderr,
+                     "strata verify: Qwen4 Q6_K greedy head skipped: %zu MiB free, "
+                     "%zu MiB needed with %zu MiB reserve\n",
+                     free_b >> 20,
+                     (bytes + keep + ((size_t{1} << 20) - 1)) >> 20,
+                     keep >> 20);
+        return;
+    }
     uint8_t* upper = nullptr;
     try {
         upper = sycl::aligned_alloc_device<uint8_t>(128, bytes, *cs_);
@@ -910,11 +921,163 @@ void Verifier::pack_qwen4_greedy_head(size_t reserve_bytes) {
 }
 
 #endif
+#ifdef STRATA_Q4_LITE
+void Verifier::pack_qwen4_shared_and_head(size_t reserve_bytes) {
+    if ((!all_resident_ && !qwen4_bmg::resident()) || !qwen4_bmg::verify(cs_->get_device())) return;
+    const char* shared_stream = std::getenv("STRATA_SH_STREAM");
+    const bool want_moe = qwen4_bmg::moe() && (!shared_stream || shared_stream[0] == '0');
+
+    // Pack the 120 shared-expert Q8_0 matrices (~127.5 MiB) FIRST before optional head/HC/GDN copies
+    // (#12646): this single pack unlocks the fused shared+routed K-quant decode path (+9-10% decode).
+    if (want_moe) {
+        if (kernels::native_q8_0_packed_enabled()) {
+            qwen4_shared_packed_ = true;
+        } else {
+            constexpr size_t workspace = size_t{512} << 20;
+            const size_t keep = std::max(reserve_bytes, workspace);
+            const size_t free = device_free_bytes();
+            size_t budget = free > keep ? free - keep : 0;
+            size_t shared_need = 0;
+            bool all_eligible = true;
+            for (int64_t l = 0; l < g_->n_layers && all_eligible; ++l) {
+                const LayerView v(*wt_, l);
+                for (const char* name : {"ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight"}) {
+                    const WeightRef* w = v.get(name);
+                    if (!w || !w->native_data || w->native_type != 8 ||
+                        kernels::b60_has_mtp_q8_cache(w->native_data) ||
+                        !kernels::native_q8_0_packed_eligible(w->ne0, w->ne1)) {
+                        all_eligible = false;
+                        break;
+                    }
+                    shared_need += kernels::native_mmvq_weight_bytes(8, w->ne0, w->ne1);
+                }
+            }
+            if (!all_eligible) {
+                qwen4_shared_packed_ = false;
+            } else if (shared_need > budget) {
+                qwen4_shared_packed_ = false;
+                std::fprintf(stderr,
+                             "strata verify: Qwen4 fused shared+routed expert decode skipped: "
+                             "%zu MiB free, %zu MiB needed with %zu MiB reserve\n",
+                             free >> 20,
+                             (shared_need + keep + ((size_t{1} << 20) - 1)) >> 20,
+                             keep >> 20);
+            } else {
+                const auto pack = [&](const WeightRef* w) {
+                    const size_t bytes = kernels::native_mmvq_weight_bytes(8, w->ne0, w->ne1);
+                    if (bytes > budget) return false;
+                    std::vector<uint8_t> original(bytes), packed(bytes);
+                    uint8_t* dev = nullptr;
+                    try {
+                        dev = sycl::aligned_alloc_device<uint8_t>(64, bytes, *cs_);
+                    } catch (const sycl::exception& e) {
+                        if (e.code() != sycl::errc::memory_allocation) throw;
+                    }
+                    if (!dev) return false;
+                    try {
+                        cs_->memcpy(original.data(), w->native_data, bytes).wait_and_throw();
+                        kernels::native_q8_0_pack_host(original.data(), packed.data(), w->ne0, w->ne1);
+                        cs_->memcpy(dev, packed.data(), bytes).wait_and_throw();
+                        qwen4_decode_packed_.emplace_back(w->native_data, dev);
+                        kernels::native_q8_0_packed_register(w->native_data, dev, w->ne0, w->ne1);
+                    } catch (...) {
+                        if (!qwen4_decode_packed_.empty() && qwen4_decode_packed_.back().second == dev)
+                            qwen4_decode_packed_.pop_back();
+                        sycl::free(dev, *cs_);
+                        throw;
+                    }
+                    budget -= bytes;
+                    return true;
+                };
+                qwen4_shared_packed_ = true;
+                for (int64_t l = 0; l < g_->n_layers; ++l) {
+                    const LayerView v(*wt_, l);
+                    if (!pack(v.get("ffn_gate_shexp.weight")) || !pack(v.get("ffn_up_shexp.weight")) ||
+                        !pack(v.get("ffn_down_shexp.weight"))) {
+                        qwen4_shared_packed_ = false;
+                        break;
+                    }
+                }
+                if (!qwen4_shared_packed_) {
+                    for (const auto& [native, packed] : qwen4_decode_packed_) {
+                        kernels::native_q8_0_packed_unregister(native);
+                        sycl::free(packed, *cs_);
+                    }
+                    qwen4_decode_packed_.clear();
+                    std::fprintf(stderr,
+                                 "strata verify: Qwen4 fused shared+routed expert decode skipped: "
+                                 "allocation failed (%zu MiB free, %zu MiB needed with %zu MiB reserve)\n",
+                                 free >> 20,
+                                 (shared_need + keep + ((size_t{1} << 20) - 1)) >> 20,
+                                 keep >> 20);
+                }
+            }
+        }
+    }
+
+    pack_qwen4_greedy_head(reserve_bytes);
+}
+
+void Verifier::pack_qwen4_gdn_decode_weights(size_t reserve_bytes) {
+    if ((!all_resident_ && !qwen4_bmg::resident()) || !qwen4_bmg::verify(cs_->get_device())) return;
+    const bool want_gdn = qwen4_bmg::dense_gdn();
+    if (want_gdn && !kernels::native_q8_0_packed_enabled()) {
+        constexpr size_t workspace = size_t{512} << 20;
+        // Leave 16 MiB headroom above keep so #11970 prepare_qwen4_gdn (~7.5 MiB) is never starved
+        // by packing one extra best-effort GDN projection layer (#12646).
+        constexpr size_t gdn_deferred_headroom = size_t{16} << 20;
+        const size_t keep = std::max(reserve_bytes, workspace) + gdn_deferred_headroom;
+        const size_t free = device_free_bytes();
+        size_t budget = free > keep ? free - keep : 0;
+        const auto pack = [&](const WeightRef* w) {
+            if (!w || !w->native_data || w->native_type != 8 || kernels::b60_has_mtp_q8_cache(w->native_data) ||
+                !kernels::native_q8_0_packed_eligible(w->ne0, w->ne1)) return false;
+            const size_t bytes = kernels::native_mmvq_weight_bytes(8, w->ne0, w->ne1);
+            if (bytes > budget) return false;
+            std::vector<uint8_t> original(bytes), packed(bytes);
+            uint8_t* dev = nullptr;
+            try {
+                dev = sycl::aligned_alloc_device<uint8_t>(64, bytes, *cs_);
+            } catch (const sycl::exception& e) {
+                if (e.code() != sycl::errc::memory_allocation) throw;
+            }
+            if (!dev) return false;
+            try {
+                cs_->memcpy(original.data(), w->native_data, bytes).wait_and_throw();
+                kernels::native_q8_0_pack_host(original.data(), packed.data(), w->ne0, w->ne1);
+                cs_->memcpy(dev, packed.data(), bytes).wait_and_throw();
+                qwen4_decode_packed_.emplace_back(w->native_data, dev);
+                kernels::native_q8_0_packed_register(w->native_data, dev, w->ne0, w->ne1);
+            } catch (...) {
+                if (!qwen4_decode_packed_.empty() && qwen4_decode_packed_.back().second == dev)
+                    qwen4_decode_packed_.pop_back();
+                sycl::free(dev, *cs_);
+                throw;
+            }
+            budget -= bytes;
+            return true;
+        };
+        for (int64_t l = 0; l < g_->n_layers; ++l) {
+            const LayerView v(*wt_, l);
+            const auto* qkv = v.get("attn_qkv.weight");
+            const auto* gate = v.get("attn_gate.weight");
+            if (!qkv || !gate || qkv->native_type != 8 || gate->native_type != 8) continue;
+            const size_t bytes = kernels::native_mmvq_weight_bytes(8, qkv->ne0, qkv->ne1) +
+                                 kernels::native_mmvq_weight_bytes(8, gate->ne0, gate->ne1);
+            if (bytes <= budget && pack(qkv)) pack(gate);
+        }
+    }
+    if (!qwen4_decode_packed_.empty())
+        std::fprintf(stderr, "strata: packed %zu resident Qwen4 Q8_0 decode projections\n", qwen4_decode_packed_.size());
+}
+
+void Verifier::pack_qwen4_decode_weights(size_t reserve_bytes) {
+    pack_qwen4_shared_and_head(reserve_bytes);
+    pack_qwen4_gdn_decode_weights(reserve_bytes);
+}
+#else
 void Verifier::pack_qwen4_decode_weights(size_t reserve_bytes) {
     if ((!all_resident_ && !qwen4_bmg::resident()) || !qwen4_bmg::verify(cs_->get_device())) return;
-#ifdef STRATA_Q4_LITE
-    pack_qwen4_greedy_head(reserve_bytes);
-#endif
     const char* shared_stream = std::getenv("STRATA_SH_STREAM");
     const bool want_moe = qwen4_bmg::moe() && (!shared_stream || shared_stream[0] == '0');
     const bool want_gdn = qwen4_bmg::dense_gdn();
@@ -990,6 +1153,7 @@ void Verifier::pack_qwen4_decode_weights(size_t reserve_bytes) {
     if (!qwen4_decode_packed_.empty())
         std::fprintf(stderr, "strata: packed %zu resident Qwen4 Q8_0 decode projections\n", qwen4_decode_packed_.size());
 }
+#endif
 
 void Verifier::pack_qwen4_hc_weights(size_t reserve_bytes, bool owned_prefill) {
     using namespace strata::qwen4_bmg;
@@ -1021,8 +1185,12 @@ void Verifier::pack_qwen4_hc_weights(size_t reserve_bytes, bool owned_prefill) {
     auto upload = [&]<bool Striped>(std::initializer_list<Matrix> matrices, size_t stride,
                                     Format format = Format::Exponents) -> uint8_t* {
         const size_t bytes = size_t(2 * g_->n_layers) * stride;
+#ifdef STRATA_Q4_LITE
+        const size_t free_bytes = device_free_bytes();
+#else
         size_t free_bytes = 0, total_bytes = 0;
         dpct::get_current_device().get_memory_info(free_bytes, total_bytes);
+#endif
         size_t keep = reserve_bytes + late_workspace;
         // Owned prefill, KV, verifier and drafter are already allocated at this call site, and when
         // Qwen4 Battlemage packed dense bytes were deducted before expert cache sizing, the reserve
