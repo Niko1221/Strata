@@ -8252,6 +8252,11 @@ struct GlimmerEngine::Impl {
         kv_pool.complete_release(batch_fence);
     }
 
+    void truncate_solo_pages(int pos) {
+        const int64_t kp = (static_cast<int64_t>(pos) + 63) / 64;
+        if (paged_batch_active && pos > 0 && kv_pool.active_pages[static_cast<size_t>(solo_slot)] > kp) release_slot_pages_sync(solo_slot, kp);
+    }
+
     int slot_kv_len(int s) const noexcept {
         if (s < 0 || s >= parallel_slots) return 0;
         if (s == solo_slot && !kv_corrupted && !cached_prompt.empty()) {
@@ -8344,8 +8349,7 @@ struct GlimmerEngine::Impl {
         if (best_m <= 0) return 0;
         reset_slot_meta(batch_slots_state[static_cast<size_t>(target)]);
         if (best_src != target) {
-            int64_t shared_pages = 0;
-            std::string share_err;
+            int64_t shared_pages = 0; std::string share_err;
             if (!kv_pool.share_prefix(best_src, target, best_m, shared_pages, share_err, batch_fence)) return 0;
             upload_slot_page_table_range(target, 0, shared_pages - 1);
             copy_slot_swa_prefix(best_src, target, best_m);
@@ -9580,7 +9584,7 @@ void GlimmerEngine::prefill_tokens(const int32_t* token_ids, int T, int pos0,
         throw std::runtime_error("Cannot run solo prefill_tokens while batch slots are active");
     }
     Impl::CacheInvalidateGuard inv_guard(impl_.get());
-    if (pos0 == 0) impl_->switch_solo_slot(impl_->pick_solo_victim_slot());
+    if (pos0 == 0) impl_->switch_solo_slot(impl_->pick_solo_victim_slot()); else impl_->truncate_solo_pages(pos0);
     impl_->cached_prompt.clear();
     if (pos0 == 0) {
         impl_->release_solo_paged_slot0();
@@ -9632,7 +9636,7 @@ void GlimmerEngine::ingest_embeddings(const float* emb_f32, int T, int pos0,
         throw std::runtime_error("Cannot run solo ingest_embeddings while batch slots are active");
     }
     Impl::CacheInvalidateGuard inv_guard(impl_.get());
-    if (pos0 == 0) impl_->switch_solo_slot(impl_->pick_solo_victim_slot());
+    if (pos0 == 0) impl_->switch_solo_slot(impl_->pick_solo_victim_slot()); else impl_->truncate_solo_pages(pos0);
     impl_->cached_prompt.clear();
     if (pos0 == 0) {
         impl_->release_solo_paged_slot0();
@@ -9861,7 +9865,7 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
     Impl::CacheInvalidateGuard inv_guard(impl_.get());
     int cached = 0;
     if (pos0_override < 0 && reuse_prefix) {
-        cached = match_target_prefix_ids(
+        cached = impl_->paged_batch_active ? impl_->adopt_solo_paged_prefix(prompt_ids, n_prompt - 1) : match_target_prefix_ids(
             impl_->cached_prompt, prompt_ids, !impl_->kv_corrupted, nullptr,
             impl_->target_sw_win, impl_->active_target_swa_ring_cap(), impl_->target_swa_oldest);
         if (cached == 0 && !impl_->kv_corrupted && !impl_->paged_batch_active) {
@@ -9888,9 +9892,6 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
             } else if (cached == 0 && !impl_->kv_corrupted && !impl_->cached_prompt.empty() && impl_->kv_valid_end > 0) {
                 impl_->park_live_solo_slot();
             }
-        }
-        if (impl_->paged_batch_active) {
-            cached = impl_->adopt_solo_paged_prefix(prompt_ids, n_prompt - 1);
         }
     } else if (pos0_override <= 0 && impl_->paged_batch_active) {
         impl_->switch_solo_slot(impl_->pick_solo_victim_slot());

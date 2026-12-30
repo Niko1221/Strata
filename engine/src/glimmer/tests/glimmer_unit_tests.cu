@@ -1450,7 +1450,7 @@ static void test_prefix_eviction_and_loader(const TempDir& tmp) {
                 std::vector<int32_t> dgen1, dsub_gen; int dr1 = -1, dr0 = -1;
                 run_pair(bdeng, 1, dchat_b, 3, 0, dsub, 2, dgen1, dsub_gen, dr1, dr0);
                 CHECK_EQ(dr1, static_cast<int>(dchat.size()), "DFlash 3b must reuse solo slot 0");
-                CHECK_EQ(static_cast<int>(dgen1.size()), 3, "DFlash 3b must emit 3 tokens");
+                CHECK_EQ(static_cast<int>(dgen1.size()), 3, "DFlash 3b tokens"); CHECK_EQ(static_cast<int>(dsub_gen.size()), 2, "DFlash 3c tokens");
                 const auto dchat2 = append_turn(dchat_b, dgen1, 13);
                 const auto d_out2 = bdeng.generate(dchat2, 6, greedy, true, ds2);
                 const int expected_d_cached = static_cast<int>(dchat_b.size() + dgen1.size()) - 1;
@@ -1468,8 +1468,8 @@ static void test_prefix_eviction_and_loader(const TempDir& tmp) {
                 const auto d_match = bmatch.generate({dchat2[353], dchat2[354]}, 6, greedy, false, dstep_st, nullptr, 353);
                 CHECK_TRUE(d_out2 == d_match, "DFlash 3d solo GEN continuation must match exact-boundary fresh greedy");
                 bmatch.invalidate_cache();
-                bmatch.prefill_tokens(dsub2.data(), 80, 0);
-                bmatch.prefill_tokens(dsub2.data() + 80, 1, 80);
+                bmatch.prefill_tokens(dsub2.data(), 79, 0);
+                for (int p = 79; p <= 80; ++p) bmatch.prefill_tokens(dsub2.data() + p, 1, p);
                 const auto dsub_match = bmatch.generate({dsub2[81], dsub2[82]}, 3, greedy, false, dstep_st, nullptr, 81);
                 CHECK_TRUE(dsub_out2 == dsub_match, "DFlash solo switch to slot 0 must match exact-boundary fresh greedy");
             }
