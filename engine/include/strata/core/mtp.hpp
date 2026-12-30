@@ -201,6 +201,11 @@ public:
     /// STRATA_SPEC_COST: called after each draft step with (index, probability) instead of the `min_p` test; false ends the chain.
     /// Also called once for the last step of a chain that reached its length (so the rule sees every draft). Empty: min_p decides.
     void set_chain_rule(std::function<bool(int, float)> f) { chain_rule_ = std::move(f); }
+    /// STRATA_MTP_LOOKUP_SKIP: called with the chain's first draft; true ends the chain there (the caller has a lookup window that agrees with it).
+    /// While it is set the steps are launched one by one.  Empty (the default): no call.  Metal's own chain does not call it.
+    void set_first_gate(std::function<bool(int32_t)> f) { first_gate_ = std::move(f); }
+    /// A round that drafts nothing: the K/V of the window's first `n` rows (cells p.., tokens[i] = the token after row i), as draft() writes it.
+    bool catch_up(int n, const int32_t* tokens, int64_t p, std::string& err);
 
     bool draft_first(int T, const float* R_row, int32_t token, int64_t cell, int32_t* drafts, std::string& err,
                      float* probs = nullptr, float min_p = 0.0f, int* n_drafts = nullptr, DraftResult* result = nullptr);
@@ -234,6 +239,7 @@ public:
     void set_ple_session(SessionState* s) { ple_ss_ = s; }
     SessionState* ple_session() const { return ple_ss_ ? ple_ss_ : ss_; }
     std::function<bool(int, float)> chain_rule_;
+    std::function<bool(int32_t)> first_gate_;
     bool coupled() const { return coupled_active_; }
     /// PROBABILISTIC DRAFT ACCEPTANCE (core/spec_prob.hpp, STRATA_SPEC_PROB=1): this request's drafts are SAMPLED from
     /// q and each draft j's distribution is in spec_q() + j * kSpecQStride (ids, -1 terminated; then float bits),

@@ -49,6 +49,43 @@ int main() {
         check(!p.choose(4, 5, 4).lookup, "buckets are separate: short matches still not taken");
         check(p.choose(4, 20, 30).t <= 6, "never beyond the window cap");
     }
+    {   // rank() (STRATA_MTP_LOOKUP_SKIP): choose()'s pick, and asking counts nothing
+        DraftPolicy p(6);
+        for (int i = 0; i < 50; ++i) p.observe(false, 4, 2, 0, cost(4));
+        for (int t = 2; t <= 6; ++t) p.observe(false, t, 0, 0, cost(t));
+        for (int i = 0; i < 40; ++i) p.observe(true, 6, 0, 4, cost(6));
+        for (int i = 0; i < 40; ++i) p.observe(true, 6, 5, 30, cost(6));
+        const DraftPolicy::Pick r = p.rank(4, 5, 30), k = p.choose(4, 5, 30);
+        check(r.lookup && r.t == k.t && k.lookup, "rank: the window choose() takes");
+        check(!p.rank(4, 0, 0).lookup && p.rank(4, 0, 0).t == 4, "rank: no proposal, the MTP window");
+        bool any = false;
+        for (int i = 0; i < 100; ++i) any = any || p.rank(4, 5, 4).lookup;
+        for (int i = 0; i < 23; ++i) any = any || p.choose(4, 5, 4).lookup;
+        check(!any, "rank: 100 declined questions bring no re-probe nearer");
+        p.note_taken(4);
+        for (int i = 0; i < 23; ++i) any = any || p.choose(4, 5, 4).lookup;
+        check(!any, "note_taken: the declined offers are counted from zero again");
+        check(p.choose(4, 5, 4).lookup, "... and the 24th in a row is still tried");
+        check(p.rank_any(4, 5, 30).lookup && p.rank_any(4, 5, 30).t == r.t, "rank_any: a lookup that wins against every MTP window");
+    }
+    {   // rank_any(): the MTP window's length is not known yet.  Windows of 4 are a waste here, windows of 2 always hold
+        DraftPolicy p(6);
+        for (int i = 0; i < 50; ++i) p.observe(false, 4, 0, 0, cost(4));
+        for (int i = 0; i < 50; ++i) p.observe(false, 2, 1, 0, cost(2));
+        for (int t = 2; t <= 6; ++t) p.observe(true, t, 0, 0, cost(t));      // every size has a cost of its own
+        for (int i = 0; i < 40; ++i) p.observe(true, 6, i % 2, 8, cost(6));  // a lookup that holds for half a token
+        check(p.rank(4, 5, 8).lookup && !p.rank(2, 5, 8).lookup, "rank_any: this lookup beats the window of 4 and not that of 2");
+        check(!p.rank_any(4, 5, 8).lookup && p.rank_any(4, 5, 8).t == 4, "rank_any: ... so it is not taken before the length is known");
+        bool same = true;
+        for (int k = 0; k <= 5; ++k)
+            for (int m : {0, 4, 8, 16, 30}) {
+                const DraftPolicy::Pick a = p.rank_any(4, k, m);
+                bool every = true;
+                for (int t = 1; t <= 4; ++t) { const DraftPolicy::Pick q = p.rank(t, k, m); every = every && q.lookup && (!a.lookup || q.t == a.t); }
+                same = same && (!a.lookup || every);
+            }
+        check(same, "rank_any: a lookup it takes is the one rank() takes for every length");
+    }
     {
         DraftPolicy p(8);
         for (int i = 0; i < 50; ++i) p.observe(false, 3, 2, 0, cost(3));      // a very good MTP: 3 of 3 tokens

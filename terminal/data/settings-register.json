@@ -64518,6 +64518,67 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_MTP_LOOKUP_SKIP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/program/runtime_config.hpp",
+     "line": 124,
+     "backend": "cuda-hip",
+     "fn": "number"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1366",
+    "docs/HOW_IT_WORKS.md:71"
+   ],
+   "status": "opt-in",
+   "owner": "spec",
+   "note": "Match length in tokens (0 or unset: off): when the prompt-lookup match is at least this long and the draft policy takes the lookup window, the MTP chain for that window ends after its first draft, which must still agree with the lookup. The windows can differ from a run without it (chosen before the last round is counted, and costs learned from round times): compare with STRATA_SPEC_FIXED=1 on both sides. Serial serve loop, deterministic proposals; not on Metal. Verified as always. Not measured yet.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MTP_LOOKUP_SKIP_FULL",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/program/runtime_config.hpp",
+     "line": 125,
+     "backend": "cuda-hip",
+     "fn": "number"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1366"
+   ],
+   "status": "opt-in",
+   "owner": "spec",
+   "note": "As STRATA_MTP_LOOKUP_SKIP, but no MTP draft at all: the accepted rows only update the draft layer's K/V, and nothing checks the lookup before the window runs. Match length in tokens, best longer than STRATA_MTP_LOOKUP_SKIP; 0 or unset: off. Verified as always. Not measured yet.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_MTP_MULTI_COPY",
    "backends": [
     "cuda-hip"

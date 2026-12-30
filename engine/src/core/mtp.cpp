@@ -3009,7 +3009,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     cudaGraphExec_t cond_exec = nullptr;
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && defined(CUDART_VERSION)
 #if CUDART_VERSION >= 12040
-    if (mtp_cond_graph_env() && !cond_disabled_ && max_steps >= 2 && !chain_rule_ && !force_on_ &&
+    if (mtp_cond_graph_env() && !cond_disabled_ && max_steps >= 2 && !chain_rule_ && !first_gate_ && !force_on_ &&
         !g_dt.on && !g_mp.on) {
         (void) capture_cond_chain(T, max_steps, cp, tier, cond_exec, err);
     }
@@ -3079,7 +3079,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     const bool r97_true_early = strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_MTP_EARLY_STOP", true);
     const bool halo_pipe_minp = (strata::core::halo_q4_active() || (strata::core::r9700_q4_draft_active() && !r97_true_early)) &&
                                 min_p > 0.0f && eff_tau <= 0.0f && !cp &&
-                                !chain_rule_ && max_steps > 0 && !g_dt.on && !g_mp.on;
+                                !chain_rule_ && !first_gate_ && max_steps > 0 && !g_dt.on && !g_mp.on;
     if (cond_exec != nullptr && max_steps > 0) {
         if (cudaGraphLaunch(cond_exec, cs_) != cudaSuccess) {
             err = std::string("mtp draft (cond): ") + cudaGetErrorString(cudaGetLastError());
@@ -3121,7 +3121,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
             // while any skipped conditional IF nodes drain asynchronously on cs_.
             cs_busy_ = true;
         }
-    } else if (((min_p <= 0.0f && eff_tau <= 0.0f) || halo_pipe_minp) && !chain_rule_ && max_steps > 0) {
+    } else if (((min_p <= 0.0f && eff_tau <= 0.0f) || halo_pipe_minp) && !chain_rule_ && !first_gate_ && max_steps > 0) {
         if (cudaGraphLaunch(cp ? round_exec_c_[tier][T] : round_exec_[tier][T], cs_) != cudaSuccess) {
             err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
             return false;
@@ -3204,7 +3204,8 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
             if (chain_rule_) return chain_rule_(prev_j, p_prev);
             return strata::spec::mtp_continue_draft(p_prev, min_p, eff_tau, cum_p);
         };
-        for (int j = 1; j < max_steps && keep_going(j - 1, pj); ++j) {
+        const bool gated = first_gate_ && first_gate_(drafts[0]);   // the next window comes from the lookup: the rest of the chain is not needed
+        for (int j = 1; !gated && j < max_steps && keep_going(j - 1, pj); ++j) {
             if (dt) cudaEventRecord(g_dt.eb[j], cs_);
             tl = Clock::now();
             if (cudaGraphLaunch(cp ? step_exec_c_[tier][j] : step_exec_[tier][j], cs_) != cudaSuccess) {
@@ -3281,6 +3282,12 @@ bool MtpDrafter::draft_long(int T, const int32_t* tokens, int64_t p, int a, int3
     const bool ok = draft(1, tokens + a, p + a, 0, drafts, err, probs, min_p, n_drafts, result);
     src_R_ = saved;
     return ok;
+}
+
+bool MtpDrafter::catch_up(int n, const int32_t* tokens, int64_t p, std::string& err) {
+    const float* rows = (src_R_ != nullptr && src_R_ != window_R_) ? src_R_ : window_R_;   // as draft_long()
+    if (rows == nullptr) { err = "mtp: no window rows bound"; return false; }
+    return prefill(rows, tokens, n, p, err);
 }
 
 bool MtpDrafter::stage_source_R(int T, std::string& err) {

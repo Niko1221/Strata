@@ -201,6 +201,14 @@ public:
     /// pad_cap > 0 (learning, a deterministic proposal): a window may be longer than the proposal, up to pad_cap drafts, its extra rows filler
     /// that the verifier will most likely reject; only a learning stretch asks for one (see explore below).
     Pick choose(int t_mtp, int lookup_k, int match, int pad_cap = 0) const;
+    /// What choose() takes on the costs and rates measured so far, with nothing counted: no learning stretch and no re-probe after declines.
+    /// For a caller that asks before it knows whether the window will run (STRATA_MTP_LOOKUP_SKIP).
+    Pick rank(int t_mtp, int lookup_k, int match) const;
+    /// rank() before the MTP window's length is known (it is 1 to t_mtp tokens; --spec-min-p and the cost rule read the drafts' probabilities):
+    /// a lookup window only when rank() takes that same window against every one of these lengths.
+    Pick rank_any(int t_mtp, int lookup_k, int match) const;
+    /// A lookup window that rank() took runs: the bucket's count of declined offers starts again, as in choose().
+    void note_taken(int match) const { declined_[(size_t) bucket(match)] = 0; }
     /// After the round: the window it used, the drafts accepted, and the round's time (verify + commit + draft).
     void observe(bool lookup, int t, int accepted, int match, double round_ms);
     /// The round of a window run for its size's sake (Pick::pad > 0): its time goes to the learner and the cost of that size, its outcome to no statistic.

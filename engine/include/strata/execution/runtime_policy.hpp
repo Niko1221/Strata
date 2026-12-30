@@ -14,6 +14,7 @@
 namespace strata::execution {
 struct SpecPolicy {
     std::optional<int> lookup_skip, shadow_skip;
+    int mtp_skip=0, mtp_skip_full=0;
     std::optional<bool> copy;
     float confidence=0, stochastic=0;
     std::string proposers;
