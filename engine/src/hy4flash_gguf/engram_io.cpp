@@ -186,12 +186,29 @@ bool read_runs_win_overlapped(HANDLE hFile, HANDLE hIocp, const std::vector<Page
         std::size_t run_idx = 0;
         bool active = false;
     };
+    static_assert(offsetof(Slot, ov) == 0, "Slot::ov must be at offset 0 for OVERLAPPED* cast");
     const std::size_t max_live = std::min<std::size_t>(runs.size(), kMaxOverlappedInflight);
     std::vector<Slot> slots(max_live);
     std::size_t next_submit = 0, inflight = 0;
+    bool failed = false;
+
+    auto cancel_active = [&]() {
+        for (auto& sl : slots) {
+            if (sl.active) {
+                (void) CancelIoEx(hFile, &sl.ov);
+            }
+        }
+    };
+    auto record_error = [&](std::string msg) {
+        if (!failed) {
+            failed = true;
+            err = std::move(msg);
+            cancel_active();
+        }
+    };
 
     auto submit_one = [&](std::size_t slot_id) -> bool {
-        while (next_submit < runs.size()) {
+        while (!failed && next_submit < runs.size()) {
             const std::size_t ri = next_submit++;
             uint8_t* dst = flat_buf.data() + run_offs[ri];
             Slot& s = slots[slot_id];
@@ -213,46 +230,82 @@ bool read_runs_win_overlapped(HANDLE hFile, HANDLE hIocp, const std::vector<Page
                 return true;
             }
             const DWORD gle = GetLastError();
-            if (gle != ERROR_IO_PENDING) {
-                err = "EngramRows(Win overlapped): ReadFile failed (err=" + std::to_string(gle) + ")";
-                return false;
+            if (gle == ERROR_IO_PENDING) {
+                ++inflight;
+                return true;
             }
-            ++inflight;
-            return true;
+            s.active = false;
+            if (gle == ERROR_HANDLE_EOF) {
+                std::memset(dst, 0, runs[ri].byte_len);
+                continue;
+            }
+            record_error("EngramRows(Win overlapped): ReadFile failed (err=" + std::to_string(gle) + ")");
+            return false;
         }
-        return true;
+        return !failed;
     };
 
-    for (std::size_t s = 0; s < max_live; ++s)
-        if (!submit_one(s)) return false;
+    for (std::size_t s = 0; s < max_live && !failed; ++s) {
+        if (!submit_one(s)) break;
+    }
 
     OVERLAPPED_ENTRY entries[64];
     while (inflight > 0) {
         ULONG removed = 0;
         if (!GetQueuedCompletionStatusEx(hIocp, entries, 64, &removed, INFINITE, FALSE)) {
             const DWORD gle = GetLastError();
-            if (gle != ERROR_HANDLE_EOF || removed == 0) {
-                err = "EngramRows(Win IOCP): completion failed (err=" + std::to_string(gle) + ")";
-                return false;
+            record_error("EngramRows(Win IOCP): GetQueuedCompletionStatusEx failed (err=" + std::to_string(gle) + ")");
+            // hFile uses FILE_SKIP_SET_EVENT_ON_HANDLE with ov.hEvent == nullptr, so never pass bWait=TRUE.
+            for (auto& sl : slots) {
+                if (sl.active) {
+                    DWORD dummy = 0;
+                    while (!GetOverlappedResult(hFile, &sl.ov, &dummy, FALSE) &&
+                           GetLastError() == ERROR_IO_INCOMPLETE) {
+                        Sleep(1);
+                    }
+                    sl.active = false;
+                    if (inflight > 0) --inflight;
+                }
             }
+            break;
         }
         for (ULONG k = 0; k < removed; ++k) {
             if (entries[k].lpOverlapped == nullptr) continue;
-            --inflight;
             const auto* slot_ptr = reinterpret_cast<const Slot*>(entries[k].lpOverlapped);
+            if (slot_ptr < slots.data() || slot_ptr >= slots.data() + slots.size()) continue;
             const std::size_t sid = (std::size_t) (slot_ptr - slots.data());
             const std::size_t ri = slots[sid].run_idx;
-            const DWORD transferred = entries[k].dwNumberOfBytesTransferred;
-            if (transferred < runs[ri].byte_len) {
-                // Tail page at EOF is zero-padded safely.
-                std::memset(flat_buf.data() + run_offs[ri] + transferred, 0,
-                            runs[ri].byte_len - transferred);
-            }
             slots[sid].active = false;
-            if (next_submit < runs.size() && !submit_one(sid)) return false;
+            if (inflight > 0) --inflight;
+            DWORD got = 0;
+            const BOOL entry_ok = GetOverlappedResult(hFile, entries[k].lpOverlapped, &got, FALSE);
+            if (!entry_ok) {
+                const DWORD io_err = GetLastError();
+                if (io_err == ERROR_HANDLE_EOF) {
+                    if (!failed) {
+                        const DWORD transferred = (got < runs[ri].byte_len) ? got : runs[ri].byte_len;
+                        if (transferred < runs[ri].byte_len) {
+                            std::memset(flat_buf.data() + run_offs[ri] + transferred, 0,
+                                        runs[ri].byte_len - transferred);
+                        }
+                    }
+                } else {
+                    record_error("EngramRows(Win IOCP): overlapped read failed (err=" + std::to_string(io_err) + ")");
+                }
+            } else if (!failed) {
+                const DWORD transferred = (got < runs[ri].byte_len) ? got : runs[ri].byte_len;
+                if (transferred < runs[ri].byte_len) {
+                    // Tail page at EOF is zero-padded safely.
+                    std::memset(flat_buf.data() + run_offs[ri] + transferred, 0,
+                                runs[ri].byte_len - transferred);
+                }
+            }
+            if (!failed && next_submit < runs.size()) {
+                (void) submit_one(sid);
+            }
         }
     }
-    return true;
+    return !failed;
 }
 #else
 // P3 / D3: Persistent multi-thread POSIX pread pool (16-32 concurrent NVMe reads instead of QD=1 loop!).
@@ -853,6 +906,7 @@ bool EngramRows::gather(const int64_t* ids, std::size_t n, uint8_t* out, std::st
         const ngram::PleReader::Ticket t = impl_->reader.issue(impl_->ids32.data(), n, out);
         return impl_->reader.collect(t, err);
     }
+    if (impl_->async_open) drain_worker();
     return impl_->execute_gather(ids, n, out, 0, err);
 }
 
