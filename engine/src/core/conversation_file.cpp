@@ -755,7 +755,8 @@ struct In {
         const uint64_t limit = kv_layer < limits.max_kv_bytes.size() ? limits.max_kv_bytes[kv_layer][part] : UINT64_MAX;
         if (!count(n, 1, limit)) return false;
         b = {};
-        b.resize((size_t) n);
+        // raw fills each segment before hashing it. A failed read discards the private image.
+        b.resize_for_overwrite((size_t) n);
         return b.visit(0, b.size(), [&](uint8_t* p, size_t c, size_t) { return raw(p, c); });
     }
 };
