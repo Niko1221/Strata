@@ -357,6 +357,55 @@ void test_prefill_type(int ggml_type, const char* name, int K, int N, int T, boo
     ck(cudaFree(d_ref), "f"); ck(cudaFree(d_got), "f");
 }
 
+#if defined(STRATA_Q4_LITE)
+// For each peak from 0 to 127 units of 2^-24, cover every signed magnitude
+// up to that peak. Each 32-element block has a +/- peak pair and zero sum.
+void test_prefill_tiny_q8(cudaStream_t s) {
+    constexpr int T = 128, K = 512, blocks = K / 32;
+    std::vector<uint16_t> input(T * K);
+    for (int peak = 0; peak < T; ++peak) {
+        for (int b = 0; b < blocks; ++b) {
+            auto* x = input.data() + peak * K + 32 * b;
+            for (int j = 0; j < 16; ++j) {
+                const int magnitude = j == 0 ? peak : (15 * b + j - 1) % (peak + 1);
+                x[2 * j] = uint16_t(magnitude);
+                x[2 * j + 1] = uint16_t(0x8000 | magnitude);
+            }
+        }
+    }
+    const size_t bytes = strata::kernels::dense_i8_tc_prefill_scratch_bytes(T, K);
+    std::vector<uint8_t> result(bytes);
+    uint16_t* dx = nullptr;
+    void* dq = nullptr;
+    ck(cudaMalloc(&dx, input.size() * 2), "tiny FP16");
+    ck(cudaMalloc(&dq, bytes), "tiny Q8_1");
+    ck(cudaMemcpyAsync(dx, input.data(), input.size() * 2, cudaMemcpyHostToDevice, s), "tiny upload");
+    const auto rc = strata::kernels::dense_i8_tc_prefill_quantize_x(dx, T, K, dq, bytes, s);
+    if (rc != strata::kernels::DenseI8PrefillStatus::Submitted || bytes != T * blocks * 36u) {
+        std::fprintf(stderr, "FAIL tiny Q8_1 quantization or block size\n");
+        std::exit(1);
+    }
+    ck(cudaMemcpyAsync(result.data(), dq, bytes, cudaMemcpyDeviceToHost, s), "tiny download");
+    ck(cudaStreamSynchronize(s), "tiny sync");
+    cudaFree(dx);
+    cudaFree(dq);
+    int bad = 0, lost = 0;
+    for (int i = 0; i < T * blocks; ++i) {
+        const auto* q = result.data() + 36 * i;
+        const int scale = q[0] | (q[1] << 8);
+        if (i >= blocks && scale == 0) ++lost;
+        if (scale != (i >= blocks ? 1 : 0) || q[2] != 0 || (q[3] & 0x7f) != 0) ++bad;
+        for (int j = 0; j < 32; ++j) {
+            const auto h = input[i * 32 + j];
+            const int expected = (h & 0x8000) ? -(h & 0x3ff) : (h & 0x3ff);
+            if (int8_t(q[4 + j]) != expected) ++bad;
+        }
+    }
+    std::printf("tiny Q8_1: %d nonzero blocks with zero scale, %d mismatched fields\n", lost, bad);
+    if (bad) std::exit(1);
+}
+#endif
+
 void test_prefill_qwen4_and_edges(bool bench, cudaStream_t s) {
     using strata::kernels::DenseI8PrefillStatus;
     struct Shape { const char* tag; int K; int N; int ggml_type; };
@@ -610,6 +659,14 @@ int main(int argc, char** argv) {
     const bool bench_l2act = argc > 1 && std::strcmp(argv[1], "--bench-l2act") == 0;
     cudaStream_t s = nullptr;
     ck(cudaStreamCreate(&s), "stream");
+
+#if defined(STRATA_Q4_LITE)
+    if (argc > 1 && std::strcmp(argv[1], "--tiny-q8") == 0) {
+        test_prefill_tiny_q8(s);
+        ck(cudaStreamDestroy(s), "destroy");
+        return 0;
+    }
+#endif
 
     if (argc > 1 && std::strcmp(argv[1], "--exact-cuda") == 0) {
         const bool do_bench = argc > 2 && std::strcmp(argv[2], "--bench") == 0;
@@ -1597,6 +1654,9 @@ int main(int argc, char** argv) {
         for (auto [ty, nm] : types) {
             test_prefill_type(ty, nm, 2560, 8192, bench ? 2048 : 131, bench, s);
         }
+#if defined(STRATA_Q4_LITE)
+        test_prefill_tiny_q8(s);
+#endif
         test_prefill_qwen4_and_edges(bench, s);
     }
     ck(cudaStreamDestroy(s), "destroy");
