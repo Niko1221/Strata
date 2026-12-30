@@ -17,6 +17,10 @@
 #include <utility>
 #include <vector>
 #ifndef _WIN32
+#if defined(__APPLE__) && defined(STRATA_Q4_LITE)
+#include <fcntl.h>
+#include <sys/mman.h>
+#endif
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -817,6 +821,65 @@ int main() {
         struct stat st {};
         check(::stat(link.c_str(), &st) == 0 && (st.st_mode & 0777) == 0600, "the session file is mode 0600");
     }
+#if defined(__APPLE__) && defined(STRATA_Q4_LITE)
+    // #11858: F_NOCACHE keeps macOS session spill payloads out of the unified buffer cache while
+    // STRATA_SESSION_BUFFERED=1 uses ordinary buffered I/O.
+    {
+        auto resident_pages = [](const fs::path& p, size_t& total_pages) -> size_t {
+            total_pages = 0;
+            const int fd = ::open(p.c_str(), O_RDONLY);
+            if (fd < 0) return 0;
+            struct stat st {};
+            if (::fstat(fd, &st) != 0 || st.st_size <= 0) { ::close(fd); return 0; }
+            const long ps = ::sysconf(_SC_PAGESIZE);
+            if (ps <= 0) { ::close(fd); return 0; }
+            const size_t sz = (size_t) st.st_size;
+            const size_t pages = (sz + (size_t) ps - 1) / (size_t) ps;
+            void* addr = ::mmap(nullptr, sz, PROT_READ, MAP_PRIVATE, fd, 0);
+            if (addr == MAP_FAILED) { ::close(fd); return 0; }
+            std::vector<char> vec(pages, 0);
+            size_t res = 0;
+            if (::mincore(addr, sz, vec.data()) == 0) {
+                total_pages = pages;
+                for (size_t i = 0; i < pages; ++i)
+                    if ((static_cast<unsigned char>(vec[i]) & 1u) != 0) ++res;
+            }
+            ::munmap(addr, sz);
+            ::close(fd);
+            return res;
+        };
+        const char* inherited = std::getenv("STRATA_SESSION_BUFFERED");
+        const std::string kept = inherited ? inherited : "";
+
+        set_env("STRATA_SESSION_BUFFERED", "1");
+        const fs::path buf_path = dir / "cache-buffered.bin";
+        check(session_file_write(buf_path.string(), original, id, written, error), "page cache: buffered write");
+        size_t total_pages = 0;
+        const size_t buf_res = resident_pages(buf_path, total_pages);
+
+        set_env("STRATA_SESSION_BUFFERED", nullptr);
+        const fs::path dir_path = dir / "cache-direct.bin";
+        check(session_file_write(dir_path.string(), original, id, written, error), "page cache: default write");
+        size_t dir_write_pages = 0;
+        const size_t write_res = resident_pages(dir_path, dir_write_pages);
+
+        SavedConversation back;
+        size_t read_bytes = 0;
+        check(session_file_read(dir_path.string(), id, back, read_bytes, error) && same(original, back),
+              "page cache: default read");
+        size_t dir_read_pages = 0;
+        const size_t read_res = resident_pages(dir_path, dir_read_pages);
+
+        set_env("STRATA_SESSION_BUFFERED", inherited ? kept.c_str() : nullptr);
+        std::printf("mincore pages: buffered=%zu/%zu direct_write=%zu/%zu direct_read=%zu/%zu\n",
+                    buf_res, total_pages, write_res, dir_write_pages, read_res, dir_read_pages);
+        if (total_pages > 0 && dir_write_pages == total_pages && dir_read_pages == total_pages &&
+            buf_res * 2 > total_pages) {
+            check(write_res * 16 < total_pages, "page cache: macOS write stays out of unified buffer cache");
+            check(read_res * 16 < total_pages, "page cache: macOS read stays out of unified buffer cache");
+        }
+    }
+#endif
 #endif
 
     fs::remove_all(dir);
