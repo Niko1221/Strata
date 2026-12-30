@@ -23,7 +23,7 @@ void Engine::stage_slots(const std::vector<std::pair<int, const ExpertEntry*>>& 
     std::vector<int> non_pin;
     for (int i = 0; i < static_cast<int>(slots.size()); ++i) {
         const int idx = static_cast<int>(slots[i].second - ents.data());
-        const bool direct = exp_host[idx] != nullptr && (!is_gguf || exp_host_soa);
+        const bool direct = exp_host[idx] != nullptr && (!is_gguf || exp_host_soa || gguf_dma_soa);
         if (!direct) non_pin.push_back(i);
     }
     if (!non_pin.empty()) {
@@ -41,7 +41,7 @@ void Engine::stage_slots(const std::vector<std::pair<int, const ExpertEntry*>>& 
     static const bool fake = std::getenv("NCSY_FAKE_STAGE") != nullptr;
     for (const auto& s : slots) {
         const int idx = static_cast<int>(s.second - ents.data());
-        const bool direct = exp_host[idx] != nullptr && (!is_gguf || exp_host_soa);
+        const bool direct = exp_host[idx] != nullptr && (!is_gguf || exp_host_soa || gguf_dma_soa);
         const uint8_t* src = direct ? exp_host[idx] : pin[s.first];
         const size_t bb = is_gguf ? static_cast<size_t>(layer_gpu_bytes[static_cast<size_t>(idx / 512)]) : static_cast<size_t>(s.second->body_bytes);
         if (!fake) *done = qc.memcpy(scratch[s.first], src, bb);
@@ -183,11 +183,14 @@ void Engine::moe_early_finish(int lid, int Tn) {
             if (tier <= 2) ++n_ram_hit;
             else ++n_disk_hit;
             CpuMoeJob& job = em.jobs[m];
+            const bool soa = gguf_dma_soa && tier == 1;
+            job.soa1 = soa ? cpu_soa16_kernel(e.w1_code) : nullptr;
+            job.soa2 = soa ? cpu_soa16_kernel(e.w2_code) : nullptr;
             if (is_gguf && tier == 3) {
                 gguf_split_ptrs(ei, job.slab, job.w2_ptr);
             } else {
                 job.slab = ptr;
-                job.w2_ptr = nullptr;
+                job.w2_ptr = soa ? ptr + layer_w2_off[slot] : nullptr;
             }
             job.w2_off = e.w2_off;
             job.w1_code = e.w1_code;

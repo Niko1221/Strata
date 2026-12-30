@@ -232,6 +232,9 @@ public:
     bool is_gguf = false;
     bool bmg = false;
     bool has_e8p = false;
+    // Staged GGUF can share the pinned layout with CPU miss workers
+    // while keeping explicit transfers and the original route selection.
+    bool gguf_dma_soa = false;
     bool exp_host_soa = false;          // true when GGUF Tier-1 pinned exp_host slabs are pre-transposed to SOA-16
     IqTables iq_tbl{};                  // 33 KB device USM GGUF IQ* codebook tables
     Xe2State xe2{};                     // Wave-3 Intel Arc Pro B70/B580 ESIMD adapters (strictly A/B-gated)

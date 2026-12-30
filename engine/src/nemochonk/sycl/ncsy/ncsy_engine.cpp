@@ -145,7 +145,7 @@ void Engine::gguf_split_ptrs(int ei, const uint8_t*& w1_out, const uint8_t*& w2_
 void Engine::gguf_stage_expert_host(int ei, uint8_t* dst) const {
     const ExpertEntry& e = ents[static_cast<size_t>(ei)];
     if (exp_host[static_cast<size_t>(ei)]) {
-        if (exp_host_soa) {
+        if (exp_host_soa || gguf_dma_soa) {
             std::memcpy(dst, exp_host[static_cast<size_t>(ei)], layer_gpu_bytes[static_cast<size_t>(ei / 512)]);
         } else {
             gguf_transpose_expert(ei, exp_host[static_cast<size_t>(ei)], exp_host[static_cast<size_t>(ei)] + e.w2_off, dst);
@@ -1201,7 +1201,22 @@ void Engine::load(const Opts& op) {
         cpu_moe_on = !async_ok || low_vram_host_spill;
         if (cpu_moe_on) async_ok = false;
     }
-    if (is_gguf && async_ok) {
+    // Keep the same device/CPU assignment. For early-routed GGUF the
+    // verify path stages the same experts repeatedly, so transpose once.
+    gguf_dma_soa = is_gguf && bmg && !async_ok && cpu_moe_on && cpu_moe->use_avx2 && stage_pinned == 1 &&
+                   uniform_flags && n_ram > 0 && !n_file && !n_page && !pp_arena && !std::getenv("NCSY_SIMPLE_MOE");
+    if (gguf_dma_soa) {
+        for (size_t i = 0; i < ents.size(); ++i) {
+            const auto& e = ents[i];
+            const size_t layer = i / 512;
+            if (layer_w1_code[layer] != soa_code_for(e.w1_code) || layer_w2_code[layer] != soa_code_for(e.w2_code) ||
+                !cpu_soa16_kernel(e.w1_code) || !cpu_soa16_kernel(e.w2_code)) {
+                gguf_dma_soa = false;
+                break;
+            }
+        }
+    }
+    if (is_gguf && (async_ok || gguf_dma_soa)) {
         // Pre-transpose Tier-1 pinned slabs to their active GPU layout (SOA-16 or R4_SOA16) in-place!
         std::vector<int> pin_ids;
         for (size_t i = 0; i < ents.size(); ++i) if (exp_host[i]) pin_ids.push_back(static_cast<int>(i));
@@ -1215,7 +1230,9 @@ void Engine::load(const Opts& op) {
                 std::memcpy(exp_host[static_cast<size_t>(ei)], tmp.data(), gbb);
             });
         }
-        exp_host_soa = true;
+        exp_host_soa = async_ok;
+        if (gguf_dma_soa)
+            std::fprintf(stderr, "[ncsy] GGUF staged SOA: %zu pinned slabs shared with CPU workers\n", pin_ids.size());
     }
     // Only immutable device slots can change layout. In particular,
     // CPU workers, the promotion clock and the borrowed arena all read
@@ -1658,7 +1675,7 @@ void Engine::restore_trimmed_expert_chunks() {
                 const size_t bb = is_gguf ? static_cast<size_t>(layer_gpu_bytes[static_cast<size_t>(id / 512)])
                                           : static_cast<size_t>(ents[static_cast<size_t>(id)].body_bytes);
                 if (is_gguf) {
-                    if (exp_host[static_cast<size_t>(id)] && exp_host_soa) {
+                    if (exp_host[static_cast<size_t>(id)] && (exp_host_soa || gguf_dma_soa)) {
                         q.memcpy(vs.ptr, exp_host[static_cast<size_t>(id)], bb);
                     } else {
                         gguf_stage_expert_host(id, pin[0]);
@@ -2810,7 +2827,7 @@ void Engine::launch_pending_promos() {
         exp_miss_cnt[victim] = 0;
         vs.owner = -1;
         const size_t bb = is_gguf ? static_cast<size_t>(layer_gpu_bytes[static_cast<size_t>(req.cand / 512)]) : static_cast<size_t>(ents[req.cand].body_bytes);
-        const uint8_t* src = (is_gguf && !exp_host_soa) ? nullptr : exp_host[req.cand];
+        const uint8_t* src = (is_gguf && !exp_host_soa && !gguf_dma_soa) ? nullptr : exp_host[req.cand];
         if (!src) {
             // Stage (and for GGUF, transpose to SOA-16) into a reserved pinned slot for async PCIe DMA
             uint8_t* pbuf = pin[kScratch - 1 - pslot];
