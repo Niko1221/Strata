@@ -2549,6 +2549,11 @@ struct Model::Impl {
         m.k = k;
         m.n = n;
         m.ld = (int) gg::type_row_bytes(ggt, k);
+#if defined(STRATA_DS4_SYCL)
+        if (ggt == gg::iq::kQ5_K) {
+            strata::ds4::sycl_w4::w4_prepack_q5k_device(d.st, dp, n, k);
+        }
+#endif
         return true;
     }
     // a GGUF's BF16 or Q8_0 matrix ([out][in]) onto the device, as mat() takes an EXL3 one: whole, or part `part` of its
@@ -5892,6 +5897,17 @@ struct Model::Impl {
                     cudaEventRecord(ek.e0, d.st);
                 }
                 if (sa.lay.fmt == gg::kFmtMXFP4) {
+#if defined(STRATA_DS4_SYCL)
+                    if (dump_y == nullptr && !ekp &&
+                        strata::ds4::sycl_w4::w4_prompt_moe_set_esimd(
+                            d.st, sa.wbase, sa.stride, sa.lay.trellis,
+                            gg::expert_type(sa.lay, 0), gg::expert_type(sa.lay, 2),
+                            sa.bounds, a, nrows, sa.n_exp, T, l.k_exp, D, FF, sa.limit,
+                            c.x, c.pos, c.rw, c.acc)) {
+                        i0 = j;
+                        continue;
+                    }
+#endif
                     gg::set_gate_up(sa, c.x, D, c.row_tok + a, c.h16, FF, d.st);
 #if DS4_HAS_SM120_WAVE2
                     for (const int i : sm120_pf) {
@@ -6352,6 +6368,9 @@ struct Model::Impl {
             bool charged = false;
             for (int m : groups[gi].mem) {
                 cudaSetDevice(devs[(size_t) m].id);
+#if defined(STRATA_DS4_SYCL)
+                strata::ds4::sycl_w4::w4_release_pack_scratch(devs[(size_t) m].id);
+#endif
                 size_t fr = 0, tot = 0;
                 CK(cudaMemGetInfo(&fr, &tot));
                 fr = uma_free(devs[(size_t) m].id, fr);
