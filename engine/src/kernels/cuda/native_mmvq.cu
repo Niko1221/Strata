@@ -1195,14 +1195,13 @@ struct IQ4XSTraits {
     [[maybe_unused]] static constexpr int TYPE = 23;   // ggml type
     static constexpr int DIV = 256, T = 8, KBY = 8, BPI = 4 * WARPS * WARP / 32;
     __device__ static int kqs(int tid) { return 4 * (tid % 8); }
-    struct W { int2 v[4]; int ls; float dw; float d; };
+    struct W { int2 v[4]; int ls; float dw; };
     __device__ static W load(const Block* __restrict__ w, int iqs) {
         W r;
 #pragma unroll
         for (int j = 0; j < 4; ++j) r.v[j] = iq4_table_lookup(reinterpret_cast<const int*>(w->qs)[iqs + j]);
         r.ls = ((w->scales_l[iqs / 8] >> (iqs & 0x04)) & 0x0f) | (((w->scales_h >> (iqs / 2)) & 0x03) << 4);
         r.dw = __half2float(w->d);
-        r.d = r.dw * (r.ls - 32);
         return r;
     }
     __device__ static float apply(const W& r, const Q81Block* STRATA_PDL_RESTRICT_SM90 x, int iqs) {
@@ -1214,7 +1213,10 @@ struct IQ4XSTraits {
             sumi = STRATA_DP4A(r.v[j].x, u0, sumi);
             sumi = STRATA_DP4A(r.v[j].y, u1, sumi);
         }
-        const float d = r.d * __low2float(x[iqs / 4].ds);
+        // Keep the signed sub-scale in the integer dot as in iq4_xs_q8_dot, B6 and IL.
+        // Folding it into dw rounds the product with the Q8_1 scale too early.
+        sumi *= r.ls - 32;
+        const float d = r.dw * __low2float(x[iqs / 4].ds);
         return d * sumi;
     }
 };
