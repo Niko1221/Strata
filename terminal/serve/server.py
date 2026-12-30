@@ -1458,6 +1458,7 @@ class StrataEngine:
         ready_window = ENGINE_READY_S                    # (read once: a config's engine_ready_s is applied before this start)
         ready_deadline = None if ready_window is None else ReadyDeadline(ready_window, self._ready_signs)
         timed_out = False
+        ready_err: list[str] = []
         while True:
             left = None if ready_deadline is None else ready_deadline.left()
             if left is not None and left <= 0:
@@ -1471,6 +1472,18 @@ class StrataEngine:
                 break
             if line.startswith("INFO "):
                 self._update_info(line)
+            elif line.startswith("ERR") or line.startswith(FATAL_PREFIXES):
+                # Capture fatal/init ERR stdout lines before READY into the per-model log and last_err so
+                # startup failures are never masked behind a benign stderr tail + exit code 1.
+                clean_line = line.rstrip()
+                ready_err.append(clean_line)
+                self.last_err = (clean_line[4:].strip() if clean_line.startswith("ERR") else clean_line)
+                if self.log not in (None, subprocess.DEVNULL):
+                    try:
+                        self.log.write(f"[strata] {time.strftime('%Y-%m-%d %H:%M:%S')} native {clean_line}\n")
+                        self.log.flush()
+                    except (OSError, ValueError):
+                        pass
             if line.startswith("READY"):
                 f = line.split()
                 self.max_context = int(f[1])
@@ -1495,6 +1508,8 @@ class StrataEngine:
                     pass
             try:                                        # its pipes and our handle on its log (the log stays)
                 proc.wait(timeout=5)
+                if proc.returncode is not None:
+                    self._last_exit_code = proc.returncode
                 proc.stdin.close()
                 proc.stdout.close()
                 if log:
@@ -1573,9 +1588,12 @@ class StrataEngine:
             note = "" if timed_out else start_exit_note(proc.returncode, exe)
             tail = start_log_tail(log, log_start)
             lines = [x for x in tail.split("\n")[2:] if x.strip()]
-            if tail and lines and all(x.strip().startswith("[strata]") for x in lines):
+            if tail and lines and all(x.strip().startswith("[strata]") for x in lines) and not ready_err:
                 tail += "\n  (those are the launcher's own lines: the engine itself wrote nothing)"
-            raise EngineDied(why + (f" (see {log})" if log else "") + note +
+            err_suffix = ""
+            if ready_err and ready_err[-1] not in tail:
+                err_suffix = f"\n  engine error: {ready_err[-1]}"
+            raise EngineDied(why + (f" (see {log})" if log else "") + note + err_suffix +
                              start_failure_hint(log, log_start) + tail)
         self.known_ctx = self.max_context   # survives a failed restart: requests keep their limit and restart it
         # (from PR #41, midhatn) a locally built engine can sit next to another release's BUILD.json: engines that
@@ -1728,14 +1746,19 @@ class StrataEngine:
         dsv41_rids = getattr(self, "_dsv41_rids", {})
         log = getattr(self, "log", None)                # retain this process's log across a restart
         line = None
+        last_stdout_err = None
         for line in proc.stdout:
             # stderr already reaches the log; native ERR diagnostics use the protocol pipe.
-            if line.startswith("ERR ") and log not in (None, subprocess.DEVNULL):
-                try:
-                    log.write(f"[strata] {time.strftime('%Y-%m-%d %H:%M:%S')} native {line.rstrip()}\n")
-                    log.flush()
-                except (OSError, ValueError):          # a closed/full log must not prevent EOF publication
-                    pass
+            if line.startswith("ERR"):
+                err_msg = line[4:].strip() if len(line) > 3 else line.strip()
+                if err_msg:
+                    last_stdout_err = err_msg
+                if log not in (None, subprocess.DEVNULL):
+                    try:
+                        log.write(f"[strata] {time.strftime('%Y-%m-%d %H:%M:%S')} native {line.rstrip()}\n")
+                        log.flush()
+                    except (OSError, ValueError):      # a closed/full log must not prevent EOF publication
+                        pass
             # checked before batch routing: a fatal line is never a slot's own
             if line.startswith(FATAL_PREFIXES):
                 # release_gpu_waits invalidates the verifier, even if the native
@@ -1783,11 +1806,13 @@ class StrataEngine:
             lines.put(line)
         if self.proc is proc:                           # a killed engine's pump must not mark its successor dead
             self.ended = True                           # its output closed: it is gone, even before the OS says so
-            rc = proc.poll() if hasattr(proc, "poll") else getattr(proc, "returncode", None)
-            if rc is not None:
-                self._last_exit_code = rc
+            # On Windows, stdout EOF can arrive microseconds before GetExitCodeProcess transitions from STILL_ACTIVE
+            # to the real crash status (e.g. 0xC0000005). Wait briefly so exit_code / engine-death report the real code.
+            rc = self.exit_code(proc=proc, timeout=2.0)
             if line and line.startswith("ERR"):         # #997 #890: why it exited, though no request may read it
                 self.last_err = line[4:].strip()        # (a failed batch window: every request reads its slot)
+            elif last_stdout_err and not getattr(self, "last_err", None):
+                self.last_err = last_stdout_err
             cb = getattr(self, "_on_death_cb", None)
             if callable(cb) and rc != 0 and not getattr(self, "unloaded", False) and not getattr(self, "closing", False) and not getattr(self, "starting", False):
                 try:
@@ -1867,7 +1892,7 @@ class StrataEngine:
         proc = self.proc                                 # read once: restart() / close() may set it to None meanwhile
         return proc is not None and not getattr(self, "ended", False) and proc.poll() is None
 
-    def exit_code(self, proc=None, timeout: float = 0.25):
+    def exit_code(self, proc=None, timeout: float = 1.0):
         """Return the engine's exit code/signal, waiting briefly when poll() is still None right as its pipes close."""
         p = self.proc if proc is None else proc
         if p is None:
@@ -7524,6 +7549,11 @@ class Service:
     def _record_engine_death(self, code) -> int:
         """A15: emit one structured diagnostic line per death and return the count of deaths in the last 24h."""
         eng = self.engine
+        if code is None and hasattr(eng, "exit_code"):
+            try:
+                code = eng.exit_code(timeout=1.0)
+            except TypeError:
+                code = eng.exit_code()
         pid = getattr(getattr(eng, "proc", None), "pid", None)
         seen = self.__dict__.setdefault("_death_24h_pids", set())
         times = self.__dict__.setdefault("_death_times_24h", [])

@@ -116,5 +116,90 @@ class TestMultiGpuVisionTargetDevice12644(unittest.TestCase):
             self.assertEqual(calls, [("hy4", True)])
 
 
+class TestEngineErrStdoutAndExitCodeReap(unittest.TestCase):
+    """Engine ERR stdout diagnosability (pre-READY & post-READY) and Windows 0xC0000005 exit_code race fix."""
+
+    def test_pre_ready_stdout_err_captured_in_log_and_engine_died(self):
+        import io
+        import tempfile
+        from unittest.mock import patch
+        from serve import server
+
+        class _FakeInitFailProc:
+            pid = 99911
+            returncode = 1
+            def __init__(self):
+                self.stdin = io.StringIO()
+                self.stdout = io.StringIO("INFO engine=0.1.99\nERR init: missing required tensor blk.0.attn_q.weight\n")
+            def poll(self):
+                return self.returncode
+            def wait(self, timeout=None):
+                return self.returncode
+            def kill(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as d:
+            log_file = Path(d) / "hy4.log"
+            log_file.write_text("benign stderr banner\n", encoding="utf-8")
+            with patch.object(server, "popen", return_value=_FakeInitFailProc()), \
+                 patch.object(server, "end_leftover_engines"), \
+                 patch.object(server.oomd_pacer, "make_room"), \
+                 patch.object(server.oomd_pacer, "start"), \
+                 patch.object(server, "START_RETRIES", 0):
+                with self.assertRaises(server.EngineDied) as ctx:
+                    server.StrataEngine("strata-hy4-gguf", ["--model", "m.gguf"], cwd=d, log=str(log_file))
+            msg = str(ctx.exception)
+            self.assertIn("ERR init: missing required tensor blk.0.attn_q.weight", msg)
+            log_text = log_file.read_text(encoding="utf-8")
+            self.assertIn("native ERR init: missing required tensor blk.0.attn_q.weight", log_text)
+
+    def test_pump_waits_briefly_for_windows_crash_exit_code_and_preserves_stdout_err(self):
+        import io
+        import queue
+        from serve import server
+
+        class _DelayedCrashProc:
+            """Simulates Windows 0xC0000005 where poll() is None right at stdout EOF but wait() returns 3221225477."""
+            pid = 99922
+            def __init__(self):
+                self.stdout = io.StringIO("ERR runtime: illegal memory access in layer 4\nSTAT done=0\n")
+                self.returncode = None
+                self.waited = False
+            def poll(self):
+                return self.returncode
+            def wait(self, timeout=None):
+                self.waited = True
+                self.returncode = 3221225477  # 0xC0000005
+                return self.returncode
+
+        eng = server.StrataEngine.__new__(server.StrataEngine)
+        proc = _DelayedCrashProc()
+        eng.proc = proc
+        eng.lines = queue.Queue()
+        eng.slot_q = []
+        eng.slot_busy = []
+        eng.log = io.StringIO()
+        eng.log_path = None
+        eng.last_err = None
+        eng._last_exit_code = None
+        eng.ended = False
+        eng.unloaded = False
+        eng.closing = False
+        eng.starting = False
+        seen_rc = []
+        eng._on_death_cb = lambda rc: seen_rc.append(rc)
+
+        eng._pump()
+
+        self.assertTrue(proc.waited)
+        self.assertEqual(seen_rc, [3221225477])
+        self.assertEqual(eng.exit_code(), 3221225477)
+        self.assertEqual(eng.last_err, "runtime: illegal memory access in layer 4")
+        self.assertIn("native ERR runtime: illegal memory access in layer 4", eng.log.getvalue())
+        died_msg = str(eng._engine_died())
+        self.assertIn("0xC0000005", died_msg)
+        self.assertIn("runtime: illegal memory access in layer 4", died_msg)
+
+
 if __name__ == "__main__":
     unittest.main()
