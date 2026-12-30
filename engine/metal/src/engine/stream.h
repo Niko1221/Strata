@@ -294,6 +294,9 @@ public:
     void hold();
     bool skip(int l) const { return (size_t) l < skip_.size() && skip_[(size_t) l] != 0; }
     bool holding() const { return held_on_; }
+#if defined(STRATA_Q4_LITE)
+    void note_window() { ++windows_; }
+#endif
     bool complete() const { return full_ && missing_ == 0 && shed_.empty(); }
     bool released() const { return released_; }
     // Between requests (STRATA_METAL_IDLE_RELEASE_MS, an arena that is not elastic): release() empties every slot,

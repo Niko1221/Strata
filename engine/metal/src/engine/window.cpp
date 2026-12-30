@@ -515,6 +515,17 @@ private:
         return (size_t) b;
     }
     int lib_ = -1, lgdn_ = -1, lqsa_ = -1, lsmp_ = -1, lple_ = -1;
+#if defined(STRATA_Q4_LITE)
+    struct SampArgs {
+        uint32_t n_vocab, parts, k, hist_len, pen_n, min_keep, flags;
+        float top_p, min_p, inv_t, rep, freq, pres;
+        uint32_t seed_lo, seed_hi, ctr_lo, ctr_hi;
+    };
+    bool samp_done_in_cb_ = false;
+    uint64_t same_cb_samp_hits_ = 0;
+    uint64_t zero_cut_windows_ = 0;
+    bool samp_prepare(int n, const strata::kernels::SamplerParams& sp, const int32_t* hist_in, int hl, SampArgs& a, std::string& err);
+#endif
     bool samp_on_ = false;
     strata::kernels::SamplerParams samp_;
     const int32_t* samp_hist_ = nullptr;
@@ -746,6 +757,9 @@ private:
         std::vector<int> cut_gx_gu;             // split_moe: per-layer indirect grid x for moe_gu
         std::vector<int> cut_gx_dn;             // split_moe: per-layer indirect grid x for moe_down
         bool split_moe = false;
+#if defined(STRATA_Q4_LITE)
+        int samp_idx = -1;                      // SAME_CB_SAMP (#10795): dispatch index of samp_part inside ds (-1 if separate CB)
+#endif
         std::vector<std::pair<int, int>> qsa;   // (dispatch, kind): 0 QsaArgs n_tok = T, 1 the merge (MAXT), 2 the scores
     };
     std::map<int, Cached> wcache_;
@@ -885,7 +899,11 @@ public:
     bool profile_saved_ = false;
     int win_n_[MAXT + 1] = {};
     double win_ms_[MAXT + 1] = {}, win_gpu_[MAXT + 1] = {};
+#if defined(STRATA_Q4_LITE)
+    std::vector<int> turn_cuts_, turn_waits_, turn_layer_;   // run_ds / run_segs active cuts, waits, and original indices
+#else
     std::vector<int> turn_cuts_, turn_layer_;   // run_segs' cuts and the layer of each
+#endif
     void at_cut(int s) {
 #if defined(STRATA_Q4_LITE)
         static const int raw_tail_r = [] {
@@ -3171,14 +3189,29 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
     }
     static const bool nfc_env = std::getenv("STRATA_METAL_NFCHECK") != nullptr;
     static const bool trace_env = std::getenv("STRATA_METAL_TRACE") != nullptr;
+#if defined(STRATA_Q4_LITE)
+    samp_done_in_cb_ = false;
+    static const bool same_cb_samp_env = !(std::getenv("STRATA_METAL_SAME_CB_SAMP") && std::string(std::getenv("STRATA_METAL_SAME_CB_SAMP")) == "0");
+    const bool same_cb_samp = same_cb_samp_env && head && !rows_ && samp_on_ && token_mask == nullptr && (int64_t) n_vocab_ <= 64 * 4096;
+    SampArgs sa{};
+    if (same_cb_samp && !samp_prepare(Tn, samp_, samp_hist_, samp_hist_len_, sa, err)) return false;
+#endif
     const bool use_vhead = head && vhead_on_ && Tn >= 3 && !(rows_ ? rows_need_logits_ : samp_on_) &&
                            token_mask == nullptr && !nfc_env && !trace_env && logpos_ == nullptr;
     last_vhead_ = use_vhead;
+#if defined(STRATA_Q4_LITE)
+    const int key = (rows_ ? 1000000 + (((Tn * 2 + (head ? 1 : 0)) * 2 + (sel ? 1 : 0)) * 2 + (rows_multi_ ? 1 : 0)) * 65
+                                + (rows_multi_ ? rows_ng_ : 0) + (int) (pend_fold_ * 100000)
+                           : (((((((Tn * 2 + (head ? 1 : 0)) * 2 + hp_) * (MAXT + 1)) + pend_fold_) * 2 + (sel ? 1 : 0)) * 2 +
+                                 (mrope_on() ? 1 : 0)) * 2 + (tk_split_now_ ? 1 : 0)) * 2 + (same_cb_samp ? 1 : 0))
+                    + (use_vhead ? 50000000 : 0);
+#else
     const int key = (rows_ ? 1000000 + (((Tn * 2 + (head ? 1 : 0)) * 2 + (sel ? 1 : 0)) * 2 + (rows_multi_ ? 1 : 0)) * 65
                                 + (rows_multi_ ? rows_ng_ : 0) + (int) (pend_fold_ * 100000)
                            : ((((((Tn * 2 + (head ? 1 : 0)) * 2 + hp_) * (MAXT + 1)) + pend_fold_) * 2 + (sel ? 1 : 0)) * 2 +
                                  (mrope_on() ? 1 : 0)) * 2 + (tk_split_now_ ? 1 : 0))
                     + (use_vhead ? 50000000 : 0);
+#endif
     mrope_sync(pos0, Tn);
     const int fold_n = pend_fold_;
     pend_fold_ = 0;
@@ -3197,6 +3230,16 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
             std::memcpy(qa->bytes.data(), &a, sizeof a);
             if (kind == 2) d.grid[0] = (uint32_t) (((pos0 + Tn) / 4 + 1 + 7) / 8);
         }
+#if defined(STRATA_Q4_LITE)
+        if (same_cb_samp && c.samp_idx >= 0) {
+            mtl::Dispatch& d1 = c.ds[(size_t) c.samp_idx];
+            mtl::Dispatch& d2 = c.ds[(size_t) c.samp_idx + 1];
+            d1.args[1] = mtl::Arg::B(sbias_);
+            d1.args[2] = mtl::Arg::B(shist_);
+            std::memcpy(d1.args[5].bytes.data(), &sa, sizeof sa);
+            std::memcpy(d2.args[3].bytes.data(), &sa, sizeof sa);
+        }
+#endif
         seg_T_ = Tn;
         if (!rows_ && Tn > 1) {
         solo_pos0_ = pos0;
@@ -3210,6 +3253,9 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
     }
     const double r0 = now_ms();
         last_gpu_ms_ = 1000.0 * run_ds(c);
+#if defined(STRATA_Q4_LITE)
+        if (same_cb_samp) { samp_done_in_cb_ = true; ++samp_windows_; ++same_cb_samp_hits_; }
+#endif
         {
             static const int kt = std::getenv("STRATA_METAL_KPROF") ? std::atoi(std::getenv("STRATA_METAL_KPROF")) : 0;
             static int seen = 0;
@@ -3319,6 +3365,37 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
         vhead_encode(ds, Tn);
     } else if (head) {
         gemv(ds, T("output.weight"), XA_, lm_, (size_t) n_vocab_, Tn);
+#if defined(STRATA_Q4_LITE)
+        if (same_cb_samp) {
+            cw.samp_idx = (int) ds.size();
+            mtl::Dispatch d1, d2;
+            d1.p = P(lsmp_, "samp_part", {}, "samp_part");
+            d1.args = {mtl::Arg::B(lm_), mtl::Arg::B(sbias_), mtl::Arg::B(shist_), mtl::Arg::B(scv_), mtl::Arg::B(sci_), mtl::Arg::V(sa)};
+            d1.grid[0] = 64u;
+            d1.grid[1] = (uint32_t) Tn;
+            d1.tg[0] = 256;
+            push(ds, d1);
+            d2.p = P(lsmp_, "samp_pick", {}, "samp_pick");
+            d2.args = {mtl::Arg::B(scv_), mtl::Arg::B(sci_), mtl::Arg::B(tokout_), mtl::Arg::V(sa)};
+            d2.grid[0] = (uint32_t) Tn;
+            d2.tg[0] = 256;
+            push(ds, d2);
+        } else {
+            ArgArgs a{(uint32_t) n_vocab_, 120};
+            mtl::Dispatch d1, d2;
+            d1.p = P(lsmp_, "argmax_part", {}, "argmax_part");
+            d1.args = {mtl::Arg::B(lm_), mtl::Arg::B(apv_), mtl::Arg::B(api_), mtl::Arg::V(a)};
+            d1.grid[0] = 120;
+            d1.grid[1] = Tn;
+            d1.tg[0] = 256;
+            push(ds, d1);
+            d2.p = P(lsmp_, "argmax_final", {}, "argmax_final");
+            d2.args = {mtl::Arg::B(apv_), mtl::Arg::B(api_), mtl::Arg::B(tokout_), mtl::Arg::V(a)};
+            d2.grid[0] = Tn;
+            d2.tg[0] = 256;
+            push(ds, d2);
+        }
+#else
         ArgArgs a{(uint32_t) n_vocab_, 120};
         mtl::Dispatch d1, d2;
         d1.p = P(lsmp_, "argmax_part", {}, "argmax_part");
@@ -3332,6 +3409,7 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
         d2.grid[0] = Tn;
         d2.tg[0] = 256;
         push(ds, d2);
+#endif
     }
     rec_ = nullptr;
     f16_enc_ = false;
@@ -3354,6 +3432,14 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
     }
     const double r0 = now_ms();
     last_gpu_ms_ = 1000.0 * run_ds(cw);
+#if defined(STRATA_Q4_LITE)
+    if (same_cb_samp) {
+        samp_done_in_cb_ = true;
+        ++samp_windows_;
+        if (++same_cb_samp_hits_ == 1)
+            std::fprintf(stderr, "strata metal: SAME_CB_SAMP fused decode+sample CB active (#10795)\n");
+    }
+#endif
     tp_rg_ = now_ms() - r0;
     last_n_disp_ = (int) ds.size();
     return rows_ ? finish_rows(Tn, tokens, head, out, t0) : finish(Tn, tokens, pos0, head, out, t0);
@@ -3546,9 +3632,63 @@ bool Window::commit_slot_prefixes(const int* keep, std::string& err) {
 double Window::run_ds(Cached& c) {
 #if defined(STRATA_Q4_LITE)
     if (!stream_ && !sx_stream_) return cx_->run_graph(c.ds);
+    if (st_ && st_->complete()) {
+        st_->note_window();
+        if (++zero_cut_windows_ == 1)
+            std::fprintf(stderr, "strata metal: stream complete(): single-CB zero-cut decode active (#10795)\n");
+        return cx_->run_graph(c.ds);
+    }
+    run_cut_l_ = c.cut_l.empty() ? nullptr : &c.cut_l;
+    run_split_moe_ = c.split_moe;
+    run_cut_gx_gu_ = c.split_moe ? &c.cut_gx_gu : nullptr;
+    run_cut_gx_dn_ = c.split_moe ? &c.cut_gx_dn : nullptr;
+    double r = 0.0;
+    if (st_ && st_->holding()) {
+        st_->hold();
+        turn_cuts_.clear();
+        turn_waits_.clear();
+        turn_layer_.clear();
+        for (size_t s = 0; s < c.cuts.size(); ++s) {
+            const int l = c.split_moe ? (c.cut_l[s] >> 1)
+                                      : (c.cut_l.empty() ? (int) s : c.cut_l[s]);
+            if (!st_->skip(l)) {
+                turn_cuts_.push_back(c.cuts[s]);
+                if (c.split_moe) turn_waits_.push_back(c.waits[s]);
+                turn_layer_.push_back((int) s);
+            }
+        }
+        if (st_->skip(0)) st_->note_window();
+        if (turn_cuts_.size() < c.cuts.size()) {
+            if (turn_cuts_.empty()) {
+                r = cx_->run_graph(c.ds);
+            } else if (c.split_moe) {
+                r = cx_->run_graph_seg(c.ds, turn_cuts_, turn_waits_, [](void* u, int s) {
+                    Window* w = (Window*) u;
+                    w->at_cut(w->turn_layer_[(size_t) s]);
+                }, this);
+            } else {
+                r = cx_->run_graph_seg(c.ds, turn_cuts_, [](void* u, int s) {
+                    Window* w = (Window*) u;
+                    w->at_cut(w->turn_layer_[(size_t) s]);
+                }, this);
+            }
+        } else {
+            r = c.split_moe
+                ? cx_->run_graph_seg(c.ds, c.cuts, c.waits, [](void* u, int s) { ((Window*) u)->at_cut(s); }, this)
+                : cx_->run_graph_seg(c.ds, c.cuts, [](void* u, int s) { ((Window*) u)->at_cut(s); }, this);
+        }
+    } else {
+        r = c.split_moe
+            ? cx_->run_graph_seg(c.ds, c.cuts, c.waits, [](void* u, int s) { ((Window*) u)->at_cut(s); }, this)
+            : cx_->run_graph_seg(c.ds, c.cuts, [](void* u, int s) { ((Window*) u)->at_cut(s); }, this);
+    }
+    run_cut_l_ = nullptr;
+    run_split_moe_ = false;
+    run_cut_gx_gu_ = nullptr;
+    run_cut_gx_dn_ = nullptr;
+    return r;
 #else
     if (!stream_) return cx_->run_graph(c.ds);
-#endif
     run_cut_l_ = c.cut_l.empty() ? nullptr : &c.cut_l;
     run_split_moe_ = c.split_moe;
     run_cut_gx_gu_ = c.split_moe ? &c.cut_gx_gu : nullptr;
@@ -3562,6 +3702,7 @@ double Window::run_ds(Cached& c) {
     run_cut_gx_dn_ = nullptr;
     return r;
     return run_segs(c.ds, c.cuts);
+#endif
 }
 
 // every expert in the arena (complete()): no host turn; otherwise a host turn only at the layers not held whole (cut s
@@ -6389,6 +6530,13 @@ void Window::set_sampling(const strata::kernels::SamplerParams* sp, const int32_
 }
 
 bool Window::sample_rows(int Tn, int32_t* out, std::string& err) {
+#if defined(STRATA_Q4_LITE)
+    if (samp_done_in_cb_) {
+        samp_done_in_cb_ = false;
+        for (int t = 0; t < Tn; ++t) out[t] = tokout_.as<int32_t>()[t];
+        return true;
+    }
+#endif
     if (!samp_on_ || Tn < 1 || Tn > MAXT) return true;
     if (!sample_run(0, Tn, samp_, samp_hist_, samp_hist_len_, err)) return false;
     for (int t = 0; t < Tn; ++t) out[t] = tokout_.as<int32_t>()[t];
@@ -6427,6 +6575,60 @@ bool Window::sample_slot_row(int row, const strata::kernels::SamplerParams& sp, 
     return true;
 }
 
+#if defined(STRATA_Q4_LITE)
+bool Window::samp_prepare(int n, const strata::kernels::SamplerParams& sp, const int32_t* hist_in, int hl, SampArgs& a, std::string& err) {
+    const int Tn = n;
+    const int64_t V = n_vocab_;
+    constexpr uint32_t PARTS = 64;
+    if (V > (int64_t) PARTS * 4096) { err = "metal sampler: the vocabulary is wider than 64 parts of 4096"; return false; }
+    if (!scv_.handle) {
+        scv_ = cx_->alloc(4 * (size_t) MAXT * PARTS * 64);
+        sci_ = cx_->alloc(4 * (size_t) MAXT * PARTS * 64);
+    }
+    const bool greedy = sp.greedy || strata::kernels::sampler_temperature_greedy(sp.temperature);
+    uint32_t flags = greedy ? 2u : 0u;
+    if (sp.logit_bias != nullptr) {
+        if (sbias_cap_ < 4 * (size_t) V) {
+            if (sbias_.handle) cx_->free(sbias_);
+            sbias_ = cx_->alloc(4 * (size_t) V);
+            sbias_cap_ = 4 * (size_t) V;
+        }
+        std::memcpy(sbias_.ptr, strata::gpu::host_view(sp.logit_bias), 4 * (size_t) V);
+        flags |= 1u;
+    } else if (!sbias_.handle) {
+        sbias_ = cx_->alloc(16);
+        sbias_cap_ = 16;
+    }
+    uint32_t pen_n = 0;
+    if (hist_in != nullptr && hl > 0 && sp.penalty_last_n > 0) {
+        pen_n = (uint32_t) std::min(sp.penalty_last_n, hl);
+        const size_t need_h = 4 * (size_t) MAXT * (size_t) hl;
+        if (shist_cap_ < need_h) { if (shist_.handle) cx_->free(shist_); shist_ = cx_->alloc(need_h); shist_cap_ = need_h; }
+        std::memcpy(shist_.ptr, strata::gpu::host_view(hist_in), 4 * (size_t) Tn * (size_t) hl);
+        flags |= 4u;
+    } else if (!shist_.handle) {
+        shist_ = cx_->alloc(16); shist_cap_ = 16;
+    }
+    a = SampArgs{};
+    a.n_vocab = (uint32_t) V;
+    a.parts = PARTS;
+    a.k = greedy ? 1u : (uint32_t) ((sp.top_k > 0 && sp.top_k < 64) ? sp.top_k : 64);
+    a.hist_len = (flags & 4u) ? (uint32_t) hl : 0u;
+    a.pen_n = pen_n;
+    a.min_keep = (uint32_t) std::max(1, sp.min_keep);
+    a.flags = flags;
+    a.top_p = sp.top_p;
+    a.min_p = sp.min_p;
+    a.inv_t = greedy ? 1.0f : 1.0f / sp.temperature;
+    a.rep = sp.penalty_repeat;
+    a.freq = sp.penalty_freq;
+    a.pres = sp.penalty_present;
+    a.seed_lo = (uint32_t) sp.seed; a.seed_hi = (uint32_t) (sp.seed >> 32);
+    a.ctr_lo = (uint32_t) sp.counter; a.ctr_hi = (uint32_t) (sp.counter >> 32);
+    return true;
+}
+#endif
+
 // the chain over logits rows [row0, row0 + n) of lm_, written to tokout_[row0 ..]; row r's draw is Philox(seed, counter + r - row0)
 bool Window::sample_run(int row0, int n, const strata::kernels::SamplerParams& sp, const int32_t* hist_in, int hl, std::string& err) {
     const int need = std::min(MAXT, std::max(last_head_T_, row0 + n));
@@ -6434,6 +6636,10 @@ bool Window::sample_run(int row0, int n, const strata::kernels::SamplerParams& s
     const int Tn = n;
     const int64_t V = n_vocab_;
     constexpr uint32_t PARTS = 64;
+#if defined(STRATA_Q4_LITE)
+    SampArgs a{};
+    if (!samp_prepare(n, sp, hist_in, hl, a, err)) return false;
+#else
     if (V > (int64_t) PARTS * 4096) { err = "metal sampler: the vocabulary is wider than 64 parts of 4096"; return false; }
     if (!scv_.handle) {
         scv_ = cx_->alloc(4 * (size_t) MAXT * PARTS * 64);
@@ -6484,6 +6690,7 @@ bool Window::sample_run(int row0, int n, const strata::kernels::SamplerParams& s
     a.pres = sp.penalty_present;
     a.seed_lo = (uint32_t) sp.seed; a.seed_hi = (uint32_t) (sp.seed >> 32);
     a.ctr_lo = (uint32_t) sp.counter; a.ctr_hi = (uint32_t) (sp.counter >> 32);
+#endif
     mtl::Dispatch d1, d2;
     d1.p = P(lsmp_, "samp_part", {}, "samp_part");
     const size_t cand_off = 4 * (size_t) row0 * PARTS * 64;
