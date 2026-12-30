@@ -34831,6 +34831,20 @@ int main(int argc, char** argv) {
             std::vector<int32_t> sbuf((size_t) S, 0);
             const bool sfx_on = o.suffix_draft > 0 || o.lookup_chain > 0;
 #if defined(STRATA_HAVE_DFLASH2)
+#if defined(STRATA_Q4_LITE)
+            // The GPU suffix index mirror runs on the verifier's stream: its per-window ingest used to be
+            // queued on a private non-blocking stream, whose kernel overlapped the verifier's asynchronous
+            // commit graph and intermittently faulted the Windows HIP runtime (#10781, PR #12520). On one
+            // stream the ingest is ordered after the commit like every other window step.
+            static thread_local strata::kernels::R9700GpuSuffixSam srv_gpu_sam;
+            static thread_local bool srv_gpu_sam_init_done = false;
+            const bool srv_gpu_sam_on = sfx_on && n_stages == 1 &&
+                strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_GPU_SAM", true);
+            if (srv_gpu_sam_on && !srv_gpu_sam_init_done) {
+                srv_gpu_sam_init_done = true;
+                (void) srv_gpu_sam.init(strata::kernels::R9700GpuSuffixSam::kDefaultCap, ver.stream());
+            }
+#else
             static thread_local strata::kernels::R9700GpuSuffixSam srv_gpu_sam;
             static thread_local cudaStream_t srv_gpu_sam_stream = nullptr;
             static thread_local bool srv_gpu_sam_init_done = false;
@@ -34846,6 +34860,7 @@ int main(int argc, char** argv) {
                 }
             }
 #endif
+#endif
             if (sfx_on) {
                 sfx.reset();
                 policy.reset_lookup_ema();
@@ -34853,11 +34868,19 @@ int main(int argc, char** argv) {
                     std::vector<int32_t> ids32(ids.size());
                     for (size_t i = 0; i < ids.size(); ++i) ids32[i] = (int32_t) ids[i];
 #if defined(STRATA_HAVE_DFLASH2)
+#if defined(STRATA_Q4_LITE)
+                    if (srv_gpu_sam_on && srv_gpu_sam.d_ring != nullptr) {
+                        srv_gpu_sam.reset(ver.stream());
+                        srv_gpu_sam.ingest_host(ids32.data(), (int) ids32.size(), ver.stream());
+                        (void) cudaStreamSynchronize(ver.stream());
+                    }
+#else
                     if (srv_gpu_sam_on && srv_gpu_sam.d_ring != nullptr && srv_gpu_sam_stream != nullptr) {
                         srv_gpu_sam.reset(srv_gpu_sam_stream);
                         srv_gpu_sam.ingest_host(ids32.data(), (int) ids32.size(), srv_gpu_sam_stream);
                         (void) cudaStreamSynchronize(srv_gpu_sam_stream);
                     }
+#endif
 #endif
                     sfx.append(ids32.data(), ids32.size());
                 } else {
@@ -38045,9 +38068,15 @@ int main(int argc, char** argv) {
                     eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outv[(size_t) i]) != o.eos_ids.end();
                 }
 #if defined(STRATA_HAVE_DFLASH2)
+#if defined(STRATA_Q4_LITE)
+                if (srv_gpu_sam_on && emit_n_gpu > 0 && srv_gpu_sam.d_ring != nullptr) {
+                    srv_gpu_sam.ingest_host_dyn(emit_toks_gpu, emit_n_gpu, ver.stream());
+                }
+#else
                 if (srv_gpu_sam_on && emit_n_gpu > 0 && srv_gpu_sam.d_ring != nullptr && srv_gpu_sam_stream != nullptr) {
                     srv_gpu_sam.ingest_host_dyn(emit_toks_gpu, emit_n_gpu, srv_gpu_sam_stream);
                 }
+#endif
 #endif
                 if(track_draft) {
                     const linear::Anchor at{0,1,p,window[0]};
