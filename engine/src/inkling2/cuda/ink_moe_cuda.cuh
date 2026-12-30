@@ -372,6 +372,98 @@ __global__ void __launch_bounds__(32) k_ink_router_select_topk8(
     }
 }
 
+// Fused M=1 Top-8 selector + lock-free single-warp binning (zero __syncthreads, zero atomics, eliminates k_ink_moe_bin launch).
+// Bit-identical to k_ink_router_select_topk8 + k_ink_moe_bin for M == 1 when tail skip and heat tracking are disabled.
+__global__ void __launch_bounds__(32) k_ink_router_select_topk8_bin_m1(
+    const float* __restrict__ r_logits, // [128]
+    const float* __restrict__ gate_b,   // [128]
+    const InkExpertDev* __restrict__ ex,
+    int32_t* __restrict__ topk_idx,     // [8]
+    float* __restrict__ topk_w,         // [8]
+    InkMoeTables tb,
+    float route_scale) {
+    INK_PDL_WAIT();   // PERF-STEP: first statement on every path (programmatic dependent launch)
+    const int lane = threadIdx.x;
+
+    float sc[4], pr[4];
+    int id[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int e = lane + 32 * j;
+        const float p = 1.0f / (1.0f + expf(-r_logits[e]));
+        id[j] = e;
+        pr[j] = p;
+        sc[j] = p + gate_b[e];
+    }
+
+    int best_id[kInkTopK];
+    float best_p[kInkTopK];
+    float psum = 0.0f;
+#pragma unroll
+    for (int k = 0; k < kInkTopK; ++k) {
+        float mv = -1e30f;
+        int mi = 1000000;
+        float mp = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            if (sc[j] > mv || (sc[j] == mv && id[j] < mi)) {
+                mv = sc[j]; mi = id[j]; mp = pr[j];
+            }
+        }
+#pragma unroll
+        for (int o = 16; o >= 1; o >>= 1) {
+            float ov = __shfl_xor_sync(0xFFFFFFFFu, mv, o);
+            int   oi = __shfl_xor_sync(0xFFFFFFFFu, mi, o);
+            float op = __shfl_xor_sync(0xFFFFFFFFu, mp, o);
+            if (ov > mv || (ov == mv && oi < mi)) { mv = ov; mi = oi; mp = op; }
+        }
+        best_id[k] = mi;
+        best_p[k] = mp;
+        psum += mp;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            if (id[j] == mi) sc[j] = -1e30f;
+        }
+    }
+
+    if (lane < kInkTopK) {
+        const float inv = route_scale / (psum + 1e-20f);
+        topk_idx[lane] = best_id[lane];
+        topk_w[lane] = best_p[lane] * inv;
+    }
+
+    // All 8 selected ids are strictly distinct (each masked to -1e30f after selection).
+    // Ascending expert-id order matches k_ink_moe_bin's prefix sum bit-for-bit.
+    const unsigned lower_mask = (1u << lane) - 1u;
+    int running = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int e = lane + 32 * j;
+        int slot = -1;
+#pragma unroll
+        for (int k = 0; k < kInkTopK; ++k) {
+            if (best_id[k] == e) slot = k;
+        }
+        const int is_act = (slot >= 0 && ex[e].tier <= 1) ? 1 : 0;
+        const unsigned mask = __ballot_sync(0xFFFFFFFFu, is_act != 0);
+        const int off_e = running + __popc(mask & lower_mask);
+        tb.cnt[e] = is_act;
+        tb.off[e] = off_e;
+        if (is_act) {
+            tb.active[off_e] = e;
+            tb.tiles[off_e] = make_int2(e, off_e);
+            tb.pairs[off_e] = slot;
+            tb.tok_idx[off_e] = 0;
+        }
+        running += __popc(mask);
+    }
+    if (lane == 0) {
+        tb.off[128] = running;
+        *tb.nact = running;
+        *tb.n_tiles = running;
+    }
+}
+
 // Single-block (128 threads) device-side counting sort + tile_rows-row tile list builder for 128 experts!
 // Zero host sync! Capturable inside CUDA Graphs!
 #ifdef INK_MOE_STATS
@@ -4382,7 +4474,8 @@ inline void launch_ink_moe_dispatch_only(
     int M,
     InkMoeWorkspace& ws,
     bool force_exact_dec,
-    bool quant_x_done = false) {
+    bool quant_x_done = false,
+    bool skip_bin = false) {
     // For 128-expert Top-8 MoE, M<=16 (all spec verify trees) averages ~1..1.5 tok/active-expert (fast decode kernel);
     // M>=24 (c=32, c=64, prefill) gets 2x-3x speedup from Blackwell sm_120a / INT8 / FP16 Tensor Cores!
     const bool use_sm120_tc = ((!force_exact_dec && M >= 24) || (ws.sm120_tc_smallm && M >= 4)) && sm120::available();
@@ -4398,7 +4491,7 @@ inline void launch_ink_moe_dispatch_only(
                         : use_wmma_tc ? ((M <= 128) ? 16 : 64)
                         : sm_sel.active ? sm_sel.tile_rows
                                       : ((M <= 128 || use_fp16_tc) ? 16 : 64);
-    {
+    if (!skip_bin) {
         const InkTailCfg& tcb = ink_tail_cfg();
         const int tvb = ink_tail_cur_visit();
         unsigned long long* tcnt = (tcb.on && tcb.stats && tvb >= 0 && tvb < kInkTailVisits) ? ink_tail_cnt_dev() : nullptr;
@@ -4612,11 +4705,26 @@ inline void launch_ink_moe(
     float route_scale = kInkRouteScale,
     bool force_exact_dec = false,
     bool run_reduce8 = true) {
-    // 1. Exact Top-8 / 128 sigmoid router
-    launch_ink_moe_router(st, cublas, gate_w, gate_b, x_f32, M, ws, route_scale, force_exact_dec, /*tail_ok=*/true, experts);
+    // 1. Exact Top-8 / 128 sigmoid router (+ lock-free fused bin for M=1 when tail/heat are off)
+    bool fused_bin_m1 = false;
+#ifndef INK_MOE_STATS
+    if (M == 1) {
+        const InkTailCfg& tcb = ink_tail_cfg();
+        const InkHeatCfg& hc = ink_heat_cfg();
+        if (!tcb.on && !tcb.stats && !hc.dev) {
+            k_ink_router_gemv_smallM<1><<<kInkExperts, 256, 0, st>>>(x_f32, gate_w, ws.r_logits, 1);
+            k_ink_router_select_topk8_bin_m1<<<1, 32, 0, st>>>(ws.r_logits, gate_b, experts, ws.topk_idx, ws.topk_w, ws.tb, route_scale);
+            ink_moe_mark(0);
+            fused_bin_m1 = true;
+        }
+    }
+#endif
+    if (!fused_bin_m1) {
+        launch_ink_moe_router(st, cublas, gate_w, gate_b, x_f32, M, ws, route_scale, force_exact_dec, /*tail_ok=*/true, experts);
+    }
 
     // 2. Dispatch GPU-resident experts
-    launch_ink_moe_dispatch_only(st, sec4_base, experts, info, x_f32, M, ws, force_exact_dec, false);
+    launch_ink_moe_dispatch_only(st, sec4_base, experts, info, x_f32, M, ws, force_exact_dec, false, fused_bin_m1);
     {   // tail-skip calibration (off unless the spec says calib=1)
         const InkTailCfg& tcc = ink_tail_cfg();
         const int tvc = ink_tail_cur_visit();
