@@ -1029,7 +1029,19 @@ def with_history_tools(tools, req) -> list:
 
 
 def _component_exe(reference: str, cfg: dict) -> str:
-    exe, _ = _component_exe_and_backend(reference, cfg)
+    try:
+        exe = engine_component.expand(reference, cfg)
+    except engine_component.EngineMissing as e:
+        print(f"[strata] {e}", file=sys.stderr, flush=True)
+        raise SystemExit(e.exit_code) from None
+    if isinstance(cfg, dict) and cfg.get("arch") == "hy4-flash":
+        try:
+            from strata_control import hy4_flash
+            sib = hy4_flash.gguf_sibling_of(exe)
+            if sib is not None:
+                return str(sib)
+        except Exception:  # noqa: BLE001
+            pass
     return exe
 
 

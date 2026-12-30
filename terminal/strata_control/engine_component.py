@@ -1844,7 +1844,7 @@ def expand_with_backend(value: str, cfg: dict | None = None, *, root: Path | Non
             found = resolve(root, backend=backend if backend in BACKEND_MATRIX else None, full=full, cuda_devices=cuda_devices_of_config(cfg))
             wanted = program_path(found.exe, program)
             if wanted.is_file():
-                return str(wanted)
+                return str(wanted), getattr(found, "backend", None)
             raise EngineMissing(f"the installed engine {found.version} has no {program}", root or components_dir())
         raise EngineMissing(f"the run config names a program {program!r} of the component {name or COMPONENT_ID!r}, which has only its own", root or components_dir())
     found = resolve(root, backend=backend if backend in BACKEND_MATRIX else None, full=full, cuda_devices=cuda_devices_of_config(cfg))

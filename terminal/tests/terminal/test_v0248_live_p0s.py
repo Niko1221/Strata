@@ -1,0 +1,92 @@
+"""Follow-up P0 & owner-approved regression tests for v0.2.48:
+- F22: UD-Q8_K_XL Dynamic v3.5 (e1bd2361) primary + normal v2 (252c8a4e / 85a51187) accepted with zero forced re-download
+- #12619: --conversation-spill-persist is opt-in (default off)
+- #12648: Linux Intel Arc A770 on `xe` driver classified as discrete `arc_a`, not `intel_igpu` (Auto -> MTP)
+- #12644: multi-GPU vision VRAM reserve maps physical cuda_device through ordered_gpus(cfg) stage order
+"""
+from __future__ import annotations
+
+import sys
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+TERMINAL = Path(__file__).resolve().parents[2]
+if str(TERMINAL) not in sys.path:
+    sys.path.insert(0, str(TERMINAL))
+
+from serve import qwen4_kind, server  # noqa: E402
+from strata_control import drafting, qwen4_family  # noqa: E402
+
+
+class TestF22UdQ8KxlDualVersion(unittest.TestCase):
+    def test_v35_is_primary_and_both_v35_and_v2_shas_verify_cleanly(self):
+        v35_size = 41_651_081_312
+        v35_sha = "2a199b175fe27557ead317ce53982960ea8c9d507fa35cee965664155fe572de"
+        v2_size = 40_530_169_952
+        v2_sha = "30782cc438e6bf541166a1794252426276413fcb038ad1acd742ebc543011ee8"
+        v2_dec4_sha = "fd55f4db710a8b485d1cbc9fdf251e3e66291c23b97c7215cd97f327687fa9c7"
+
+        # Primary download uses Dynamic v3.5 revision e1bd2361
+        self.assertEqual(qwen4_family.gguf_source("UD-Q8_K_XL", "shard1"), (qwen4_family.GGUF_REPO, qwen4_family.GGUF_REVISION))
+        self.assertEqual(qwen4_family.GGUF_QUANTS["UD-Q8_K_XL"]["shard1"][1:], (v35_size, v35_sha))
+
+        # Both v3.5 and v2 sizes & SHAs are accepted locally (zero forced re-download)
+        pin_v35 = qwen4_family.gguf_pin_for_size("UD-Q8_K_XL", "shard1", v35_size)
+        pin_v2 = qwen4_family.gguf_pin_for_size("UD-Q8_K_XL", "shard1", v2_size)
+        self.assertIsNotNone(pin_v35)
+        self.assertIsNotNone(pin_v2)
+        self.assertEqual(pin_v35[2], v35_sha)
+        self.assertEqual(pin_v2[2], v2_sha)
+
+        all_shas = {p[2] for p in qwen4_family.gguf_shard1_pins("UD-Q8_K_XL")}
+        self.assertIn(v35_sha, all_shas)
+        self.assertIn(v2_sha, all_shas)
+        self.assertIn(v2_dec4_sha, all_shas)
+        self.assertEqual(qwen4_family.build_for_shard1("Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf", v35_size), "UD-Q8_K_XL")
+        self.assertEqual(qwen4_family.build_for_shard1("Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf", v2_size), "UD-Q8_K_XL")
+
+
+class TestSpillPersistOptIn12619(unittest.TestCase):
+    def test_conversation_spill_persist_not_auto_injected_by_default(self):
+        cfg = {"arch": qwen4_family.ARCH, "model_name": "qwen4-35b-a3b-ud-q4_k_xl", "backend": "cuda"}
+        args = ["--native", "/m/s1.gguf", "--pack", "/data/packs/q4"]
+        out = qwen4_kind.conversation_spill_args(cfg, args, takes_flag=lambda f: True)
+        self.assertNotIn("--conversation-spill-persist", out)
+        out_on = qwen4_kind.conversation_spill_args({**cfg, "conversation_spill_persist": True}, args, takes_flag=lambda f: True)
+        self.assertIn("--conversation-spill-persist", out_on)
+
+
+class TestLinuxArcA770XeDriver12648(unittest.TestCase):
+    def test_a770_on_xe_driver_is_arc_a_and_auto_chooses_mtp(self):
+        self.assertEqual(drafting.sycl_arch_of_pci("xe", "0x56a0"), "arc_a")
+        self.assertEqual(drafting.sycl_arch_of_pci("i915", "0x56a0"), "arc_a")
+        self.assertEqual(drafting.sycl_arch_of_pci("xe", "0x56b1"), "arc_a_pro")
+        self.assertEqual(drafting.sycl_arch_of_pci("xe", "0xe223"), "arc_b")
+        self.assertEqual(drafting.sycl_arch_of_pci("xe", "0x7d55"), "intel_igpu")
+        self.assertFalse(drafting.qwen4_sycl_auto_dflash2("sycl", ["arc_a"]))
+        self.assertEqual(drafting.choice_of("auto", model_name="qwen4-35b-a3b-compact", backend="sycl", archs=["arc_a"], vram_mib=24576), "mtp")
+        self.assertNotEqual(drafting.choice_of("auto", model_name="qwen4-35b-a3b-ud-q4_k_xl", backend="sycl", archs=["arc_a"], vram_mib=16384), "dflash2")
+
+
+class TestMultiGpuVisionTargetDevice12644(unittest.TestCase):
+    def test_physical_cuda_device_maps_to_stage_ordinal(self):
+        svc = object.__new__(server.Service)
+        svc.vision = SimpleNamespace(cuda_device=2)
+        svc.gpus = [2, 1, 0, 3]
+        # Physical GPU 2 is stage ordinal 0 (CUDA0)
+        self.assertEqual(svc._vision_target_device(), 0)
+        # Physical GPU 0 is stage ordinal 2 (CUDA2)
+        svc.vision = SimpleNamespace(cuda_device=0)
+        self.assertEqual(svc._vision_target_device(), 2)
+        # Physical GPU not in engine's card list returns None (never shrinks wrong card)
+        svc.vision = SimpleNamespace(cuda_device=5)
+        self.assertIsNone(svc._vision_target_device())
+        # When engine gpus is empty (identity), preserves explicit physical index
+        svc.gpus = []
+        svc.vision = SimpleNamespace(cuda_device=1)
+        self.assertEqual(svc._vision_target_device(), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

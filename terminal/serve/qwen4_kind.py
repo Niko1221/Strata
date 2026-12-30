@@ -1150,9 +1150,11 @@ def conversation_spill_args(cfg: dict, args: list, *, takes_flag=None) -> list:
                 if spill_root is None:
                     spill_root = pack_p.parent / "conversation-spill"
                 out = [*out, "--conversation-spill-dir", str(spill_root)]
+    # #12619: --conversation-spill-persist stays opt-in (matching docs/DETAILS.md "Default off") so idle sessions
+    # do not trigger unsolicited 14-21 GB NVMe writes every 20s unless the user explicitly enabled persistence.
     if (
         "--conversation-spill-persist" not in out
-        and (cfg or {}).get("conversation_spill_persist") is not False
+        and (cfg or {}).get("conversation_spill_persist") is True
         and takes_flag("--conversation-spill-persist") is True
     ):
         out = [*out, "--conversation-spill-persist"]

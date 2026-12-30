@@ -1899,10 +1899,9 @@ GGUF_QUANTS = {
                    "shard1": ("Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf", 27_838_636_640, "22db74d363c3e30d1c5d6aee2a73cecbf845cb4d072119bafe2b942cd26639a3")},
     "UD-Q6_K_XL": {"title": "UD-Q6_K_XL (Unsloth GGUF)", "hint": "near-lossless, fits whole on 32-48 GB cards", "top1": 0.9783, "kl": 0.0122, "vram_min_gib": 30.4, "extra_gb": 32.5, "trunk_view": 29_535_837_312, "pack": 819_744_331, "ple": "Q8_0",
                    "shard1": ("Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf", 30_450_999_392, "106ea147064cf7844dd3c078c294542cdf71280bb71cd9fed33a3cfebbf41f33")},
-    # Keep 252c8a4e as download revision for UD-Q8_K_XL: Dynamic v3.5 uses BF16 output.weight rejected by 0.1.97 CUDA (#12236); v3.5 local pin is accepted in GGUF_SHARD1_ALT.
+    # F22: Unsloth Dynamic v3.5 (e1bd2361) for UD-Q8_K_XL; prior v2 (252c8a4e, 40.53 GB) and 85a51187 remain accepted in GGUF_SHARD1_ALT with zero re-download.
     "UD-Q8_K_XL": {"title": "UD-Q8_K_XL (Unsloth GGUF)", "hint": "the highest quality Unsloth publishes", "top1": 0.9797, "kl": 0.0120, "vram_min_gib": 38.8, "extra_gb": 44.5, "trunk_view": 38_811_802_752, "pack": 3_629_897_138, "ple": "Q8_0",
-                   "revision": "252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c",
-                   "shard1": ("Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf", 40_530_169_952, "30782cc438e6bf541166a1794252426276413fcb038ad1acd742ebc543011ee8")},
+                   "shard1": ("Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf", 41_651_081_312, "2a199b175fe27557ead317ce53982960ea8c9d507fa35cee965664155fe572de")},
     "UD-Q4_K_M": {"title": "UD-Q4_K_M (Unsloth GGUF)", "hint": "a little smaller than UD-Q4_K_XL", "top1": None, "kl": None, "vram_min_gib": 24.3, "extra_gb": 26.0, "trunk_view": 23_070_448_768, "pack": 819_997_076,
                   "shard1": ("Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf", 23_664_328_800, "d37d19099ff3c2eebc58c0bea9e0919fb4a1a4697d61e6081660762489b5f433")},
     # ISTA-DASLab's GSQ-RCO files (lane ISTA, 0.1.76; PR #8499's R9700 numbers: engine VRAM with all 10,240 experts 13.2 / 15.2 GiB without the drafter, +0.7 GiB with it).  Row keys the six UD rows do not have:
@@ -2222,7 +2221,8 @@ GGUF_SHARD1_ALT: dict[str, tuple[tuple[int, str], ...]] = {
         (17_214_963_808, "5dd9d1b30830d9573649aa1d2d2e5a6533e2f6c8eba27bd6e042c6a2adb50ecb"),
     ),
     "UD-Q8_K_XL": (
-        (41_651_081_312, "2a199b175fe27557ead317ce53982960ea8c9d507fa35cee965664155fe572de"),
+        (40_530_169_952, "30782cc438e6bf541166a1794252426276413fcb038ad1acd742ebc543011ee8"),
+        (40_530_169_952, "fd55f4db710a8b485d1cbc9fdf251e3e66291c23b97c7215cd97f327687fa9c7"),
     ),
     "UD-IQ1_S": (
         (9_752_076_384, "4356054864a5999aabbf931e13198f0c05bc3e9a65f95ab625caa412a2ce25ee"),

@@ -146,9 +146,9 @@ def sycl_arch_of_pci(driver: str, devid: str) -> str:
         return "intel_igpu"
     if driver == "xe" and 0xE200 <= n <= 0xE2FF:
         return "arc_b"
-    if driver == "i915" and (0x5690 <= n <= 0x56AF or n == 0x56BE):
+    if driver in ("i915", "xe") and (0x5690 <= n <= 0x56AF or n == 0x56BE):
         return "arc_a"
-    if driver == "i915" and 0x56B0 <= n <= 0x56BF:
+    if driver in ("i915", "xe") and 0x56B0 <= n <= 0x56BF:
         return "arc_a_pro"
     return "intel_igpu"
 

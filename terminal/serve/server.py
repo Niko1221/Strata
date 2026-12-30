@@ -7149,14 +7149,22 @@ class Service:
             return bool(fn(sources))
 
     def _vision_target_device(self) -> int | None:
-        """Target GPU device ordinal for multi-GPU single-device VRAM borrowing (None on single-GPU)."""
+        """Target GPU device ordinal (engine CUDA_VISIBLE_DEVICES / stage index) for multi-GPU single-device VRAM borrowing (#12644)."""
         v = self.vision
+        gpus = getattr(self, "gpus", None)
+        if not isinstance(gpus, (list, tuple)) or not gpus:
+            cfg = getattr(self, "cfg", None)
+            if isinstance(cfg, dict):
+                gpus = ordered_gpus(cfg)
         if v is not None and getattr(v, "cuda_device", None) is not None:
             try:
-                return int(v.cuda_device)
+                phys = int(v.cuda_device)
             except (TypeError, ValueError):
-                pass
-        gpus = getattr(self, "gpus", None)
+                phys = None
+            if phys is not None:
+                if isinstance(gpus, (list, tuple)) and gpus:
+                    return gpus.index(phys) if phys in gpus else None
+                return phys
         if isinstance(gpus, (list, tuple)) and len(gpus) > 1:
             return 0
         return None
@@ -14231,6 +14239,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                   model_name=default_model_name(cfg), vision=vision,
                   sampling_defaults=sampling_defaults,
                   fit_max_tokens=a.fit_max_tokens or (not a.no_fit_max_tokens and cfg.get("fit_max_tokens") is not False))
+    svc.gpus = ordered_gpus(cfg)
     svc.launch_attestation = launch_attestation
     hy4_backend = str(cfg.get("backend") or "").strip().lower()
     if cfg.get("arch") == "hy4-flash" and "--vision-shard" in cfg.get("args", []) and a.engine == "strata" and hy4_backend not in ("hip", "sycl"):

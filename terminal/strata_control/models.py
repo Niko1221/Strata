@@ -778,6 +778,14 @@ def _candidate_by_layout(shards: list[Path], tensors: int, payload: int, experts
     working file for not being on the list (recommend, never force)."""
     if tensors in _QWEN4_TENSOR_COUNTS and experts:
         from strata_control import qwen4_family
+        # #12639: multi-shard (>= 3) Qwen4 bundles require an embedded PLE table in shard 1 (single_file_bundle).
+        if len(shards) >= 3:
+            try:
+                hdr = qwen4_family.validate_gguf_header_before_copy(shards[0], "cuda")
+                if not (hdr.get("ok") and hdr.get("single_file_bundle")):
+                    return None
+            except Exception:  # noqa: BLE001
+                return None
         best_q4 = None
         for model, approx_bytes, have in _QWEN4_LAYOUT_ROWS:
             union = have | experts
