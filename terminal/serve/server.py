@@ -14055,6 +14055,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             try:
                 if _vis_ref_err is not None:
                     raise RuntimeError(str(_vis_ref_err))
+                gone = vision_reader.missing_file(vcfg)
+                if gone:
+                    raise FileNotFoundError(f"{gone} is not there")
                 reader_class = MuseVision if muse_kind.uses_muse_reader(cfg.get("exe")) else Vision
                 vision = reader_class(vcfg, log=appendlog.open_append(cfg["log"]) if cfg.get("log") else None,
                                 env=vision_env(cfg, env), lazy=lazy)
