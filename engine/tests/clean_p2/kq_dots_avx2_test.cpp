@@ -1,6 +1,10 @@
 // kq_dots_avx2_test: every token of the multi-token kernels (src/kernels/cpu/kq_dots_avx2.cpp) against the single-token Avx2 dot of the quant layer, bit for bit,
 // for n = 1, 2, 5, 8 tokens (and 3, 4, 6, 7, 9, 13 for the two groupable kernels) and nb = 1, 2, 7, 12 blocks, random rows and activations
 // (real quantiser output and raw random bytes, -128 included).
+#ifdef STRATA_Q4_LITE
+#include <algorithm>
+#include <cmath>
+#endif
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -73,6 +77,51 @@ int main(int argc, char** argv) {
     };
     const int nts[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 13};
     const int nbs[] = {1, 2, 7, 12};
+#ifdef STRATA_Q4_LITE
+    std::mt19937_64 q5_rng(5613);
+    // Q5_K's two expert projections against the single-token AVX2 dot.
+    const auto* q5 = dot_kernel(Type::Q5_K, Arith::Avx2, Isa::Avx2);
+    for (int n : {512, 2048}) for (int nt : {1, 2, 3, 4, 5}) for (int rows : {7, 8, 17}) {
+        const int nb = n / 256, stride = nb * 176 + 4;
+        const size_t up = n == 2048 ? (rows + 2) * stride : 0;
+        std::vector<uint8_t> w((rows + 2) * stride + up), acts(nt * nb * 292);
+        for (auto& v : w) v = (uint8_t)q5_rng();
+        for (size_t r = 0; r < w.size(); r += stride) for (int i = 0; i < nb; ++i) {
+            put_half(&w[r + 176 * i], rand_half(q5_rng, -10, -5));
+            put_half(&w[r + 176 * i + 2], rand_half(q5_rng, -10, -5));
+        }
+        std::vector<const void*> ap(nt);
+        std::vector<float*> out(nt);
+        std::vector<std::vector<float>> got(nt, std::vector<float>(rows + 2, -1.f)), ref = got;
+        for (int t = 0; t < nt; ++t) {
+            std::vector<float> x(n);
+            for (auto& v : x) v = float(int(q5_rng() & 4095) - 2048) / 2048.f;
+            if (!t) std::fill(x.begin(), x.begin() + 256, 0.f);
+            auto* a = acts.data() + t * nb * 292;
+            act_kernel(Type::Q8_K, Arith::Avx2)->fn(x.data(), a, n);
+            ap[t] = a;
+            out[t] = got[t].data();
+        }
+        const bool eligible = (nt >= 2 || (nt == 1 && n == 2048)) && nt <= 4 && rows >= 8;
+        const bool ran = kq::q5k_rows_zen3(w.data(), stride, up, n, ap.data(), nt, out.data(), 1, rows + 1);
+        if (ran != eligible) ++fail;
+        for (int t = 0; t < nt; ++t) {
+            if (eligible) for (int r = 1; r <= rows; ++r) {
+                float dot, other;
+                q5->fn(n, &dot, &w[r * stride], ap[t]);
+                if (up) {
+                    q5->fn(n, &other, &w[up + r * stride], ap[t]);
+                    dot = (dot / (1.f + std::exp(-dot))) * other;
+                }
+                ref[t][r] = dot;
+            }
+            if (std::memcmp(got[t].data(), ref[t].data(), (rows + 2) * sizeof(float))) {
+                printf("Q5_K mismatch n=%d nt=%d rows=%d token=%d\n", n, nt, rows, t);
+                ++fail;
+            }
+        }
+    }
+#endif
     for (const K& k : ks) {
         const DotKernel* single = dot_kernel(k.w, Arith::Avx2, Isa::Avx2);
         long bad = 0, total = 0;

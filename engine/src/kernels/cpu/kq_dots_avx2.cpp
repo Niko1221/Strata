@@ -12,6 +12,9 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#ifdef STRATA_Q4_LITE
+#include <type_traits>
+#endif
 
 namespace strata::kernels::cpu::kqd {
 
@@ -624,5 +627,120 @@ void q6k_rows_zen3(const uint8_t* w, size_t row_bytes, int n, const void* const*
         }
     }
 }
+
+#ifdef STRATA_Q4_LITE
+namespace {
+
+// For Q4 Lite expert rows (2048 gate/up or 512 down), decode each group of
+// Q5_K weights once per token group. Keep the AVX2 dot's scalar minimum.
+template<int NT, int NB>
+struct alignas(32) Q5KInputs {
+    static constexpr bool stage_codes = NT > 2;
+    __m256i codes[stage_codes ? NB : 1][stage_codes ? 8 : 1][NT];
+    __m128i pairs[NB][NT];
+    float scale[NB][NT];
+    const void* const* source;
+
+    explicit Q5KInputs(const void* const* act) : source(act) {
+        for (int i = 0; i < NB; ++i) {
+            for (int t = 0; t < NT; ++t) {
+                const auto* y = static_cast<const uint8_t*>(act[t]) + sizeof(block_q8_K) * i;
+                scale[i][t] = ldf(y);
+                // A zero block can have unspecified sums. A pair covers 32 signed bytes.
+                const auto sums = scale[i][t] == 0.f ? _mm256_setzero_si256() : ld256(y + 260);
+                const auto s = _mm256_madd_epi16(sums, _mm256_set1_epi16(1));
+                pairs[i][t] = _mm_packs_epi32(_mm256_castsi256_si128(s), _mm256_extracti128_si256(s, 1));
+                if constexpr (stage_codes)
+                    for (int g = 0; g < 8; ++g) codes[i][g][t] = ld256(y + 4 + g * 32);
+            }
+        }
+    }
+
+    __m256i code(int i, int g, int t) const {
+        if constexpr (stage_codes) return codes[i][g][t];
+        else return ld256(static_cast<const uint8_t*>(source[t]) + sizeof(block_q8_K) * i + 4 + 32 * g);
+    }
+};
+
+template<int NT, int NB>
+inline void q5k_dot_zen3(const uint8_t* row, const Q5KInputs<NT, NB>& y, float* result) {
+    static_assert(sizeof(block_q5_K) == 176);
+    __m256 acc[NT] = {};
+    float minimum[NT] = {};
+    const auto low = _mm256_set1_epi8(15), fifth = _mm256_set1_epi8(16);
+    for (int i = 0; i < NB; ++i) {
+        const auto* xb = row + size_t(i) * sizeof(block_q5_K);
+        // Unpack the 12 bytes into eight six-bit scales followed by eight minima.
+        const auto h = _mm_loadu_si128((const __m128i*)(xb + offsetof(block_q5_K, scales)));
+        const auto n = _mm_unpackhi_epi32(h, _mm_srli_epi16(h, 4));
+        const auto hi = _mm_or_si128(_mm_and_si128(n, _mm_set1_epi8(15)),
+                                    _mm_and_si128(_mm_srli_epi16(h, 2), _mm_set1_epi8(48)));
+        const auto sm = _mm_unpacklo_epi32(_mm_and_si128(h, _mm_set1_epi8(63)), hi);
+        const auto sc = _mm256_broadcastsi128_si256(sm);
+        const auto mm = _mm_cvtepu8_epi16(_mm_srli_si128(sm, 8));
+        const float dw = h2f(ld16(xb)), dmin = h2f(ld16(xb + 2));
+        __m256i s[NT] = {};
+        auto high = ld256(xb + offsetof(block_q5_K, qh));
+        for (int g = 0; g < 4; ++g) {
+            const auto q = ld256(xb + offsetof(block_q5_K, qs) + 32 * g);
+            const auto w0 = _mm256_or_si256(_mm256_and_si256(q, low), _mm256_and_si256(_mm256_slli_epi16(high, 4), fifth));
+            const auto w1 = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(q, 4), low),
+                                            _mm256_and_si256(_mm256_slli_epi16(high, 3), fifth));
+            high = _mm256_srli_epi16(high, 2);
+            const auto s0 = _mm256_shuffle_epi8(sc, _mm256_set1_epi16(short(0x8000 + g * 2)));
+            const auto s1 = _mm256_shuffle_epi8(sc, _mm256_set1_epi16(short(0x8001 + g * 2)));
+            for (int t = 0; t < NT; ++t) {
+                const auto a = madd_group(w0, y.code(i, 2 * g, t), s0);
+                const auto b = madd_group(w1, y.code(i, 2 * g + 1, t), s1);
+                s[t] = _mm256_add_epi32(s[t], _mm256_add_epi32(a, b));
+            }
+        }
+        for (int t = 0; t < NT; ++t) {
+            const float da = y.scale[i][t];
+            acc[t] = acc_step(acc[t], dw * da, s[t]);
+            const auto p = _mm_madd_epi16(y.pairs[i][t], mm);
+            const auto v = _mm_add_epi32(p, _mm_shuffle_epi32(p, 0x4e));
+            const int sum = _mm_cvtsi128_si32(_mm_add_epi32(v, _mm_shuffle_epi32(v, 0xb1)));
+            minimum[t] += (dmin * da) * float(sum);
+        }
+    }
+    for (int t = 0; t < NT; ++t) result[t] = tree8(acc[t]) - minimum[t];
+}
+
+template<int NT, int NB>
+void q5k_chunk_zen3(const uint8_t* blob, size_t stride, size_t up_off, const void* const* act,
+                    float* const* out, int r0, int r1) {
+    Q5KInputs<NT, NB> inputs(act);
+    for (int r = r0; r < r1; ++r) {
+        float dot[NT], up[NT];
+        const auto* row = blob + size_t(r) * stride;
+        q5k_dot_zen3(row, inputs, dot);
+        if constexpr (NB == 8) q5k_dot_zen3(row + up_off, inputs, up);
+        for (int t = 0; t < NT; ++t) {
+            if constexpr (NB == 8) out[t][r] = (dot[t] / (1.f + std::exp(-dot[t]))) * up[t];
+            else out[t][r] = dot[t];
+        }
+    }
+}
+
+}  // namespace
+
+bool q5k_rows_zen3(const uint8_t* blob, size_t stride, size_t up_off, int n, const void* const* act,
+                   int nt, float* const* out, int r0, int r1) {
+    if (n != (up_off ? 2048 : 512) || r1 - r0 < 8 || nt < (up_off ? 1 : 2) || nt > 4) return false;
+    auto run = [&](auto count) {
+        constexpr int width = decltype(count)::value;
+        if (up_off) q5k_chunk_zen3<width, 8>(blob, stride, up_off, act, out, r0, r1);
+        else q5k_chunk_zen3<width, 2>(blob, stride, 0, act, out, r0, r1);
+    };
+    switch (nt) {
+        case 1: q5k_chunk_zen3<1, 8>(blob, stride, up_off, act, out, r0, r1); break;
+        case 2: run(std::integral_constant<int, 2>{}); break;
+        case 3: run(std::integral_constant<int, 3>{}); break;
+        case 4: run(std::integral_constant<int, 4>{}); break;
+    }
+    return true;
+}
+#endif
 
 }  // namespace strata::kernels::cpu::kqd
