@@ -73,3 +73,8 @@ if(NCSY_EXTRA_FLAGS)
   target_compile_options(ncsy PRIVATE ${_x})
   target_link_options(ncsy PRIVATE ${_x})
 endif()
+
+option(NCSY_DG2 "Build a dedicated Intel Arc Alchemist (DG2) engine" OFF)
+if(NCSY_DG2)
+  target_compile_definitions(ncsy PRIVATE NCSY_DG2=1)
+endif()

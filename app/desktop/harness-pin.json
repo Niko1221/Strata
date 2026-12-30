@@ -22,10 +22,16 @@
       "afterSha256": "da0bec731f579facb3fb94e587be1acdb9396ed9d1ac7a823b63abc432f1baed"
     },
     {
-      "id": "strata-pwsh-command-v12",
+      "id": "strata-pwsh-command-v13",
       "package": "@deepseek-ai/dsh-pwsh-local",
       "file": "node_modules/@deepseek-ai/dsh-pwsh-local/lib/index.js",
-      "afterSha256": "04cb743f291783cca39a993fe3b614042b96ecbae38c806b9d2a617f0c170e8d"
+      "afterSha256": "3244d6da467924efa868231c1b3cea8c39e74fdef5501aa204f664d00f951850"
+    },
+    {
+      "id": "strata-session-link-eperm-v1",
+      "package": "@deepseek-ai/dsh-session-persistence-jsonl",
+      "file": "node_modules/@deepseek-ai/dsh-session-persistence-jsonl/lib/index.js",
+      "afterSha256": "d687c9b1fc8c558ead666656638bf79faae3bcc763a3175921285fe5640133e2"
     },
     {
       "id": "strata-fs-line-ends-v5",

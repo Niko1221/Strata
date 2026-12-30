@@ -44,6 +44,7 @@ struct VitGeometry {
     int max_tokens = 4096;
     int merger_in = 0;                // width * merge^2
     int merger_hidden = 0;            // mm.0's output width
+    bool hf_direct_resize = false;    // Qwen4 / Qwen3.6 HF preprocessor_config: ties-to-even smart_resize + direct bicubic resize (no black padding)
 
     // tokens a patch grid gives: (w / merge) * (h / merge) for a w x h patch grid
     int align() const { return patch * merge; }   // image sides are multiples of this

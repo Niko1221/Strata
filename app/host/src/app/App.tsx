@@ -322,7 +322,19 @@ function HelperWindow() {
         : agent ? <SubagentRow agent={agent} sessionId={sessionId} record={record} panel /> : <BootSkeleton />}
     </div></div></main>;
 }
+/** A popped-out floating native Monitor window (#12338). */
+function MonitorWindow() {
+    useStore(s => s.language);
+    useEffect(() => { bootOnce(); }, []);
+    const monitor = useAsyncScreen(screens.monitor);
+    const ScreenComp = monitor.module as ComponentType<{ popout?: boolean }> | undefined;
+    return <main className="main monitor-popout-window">
+      {ScreenComp ? <ScreenComp popout /> : <BootSkeleton />}
+    </main>;
+}
 export function App() {
-    const helper = new URLSearchParams(window.location.search).get('helperWindow') === '1';
-    return <AppBoundary>{helper ? <HelperWindow /> : <AppShell />}</AppBoundary>;
+    const params = new URLSearchParams(window.location.search);
+    const helper = params.get('helperWindow') === '1';
+    const monitorWindow = params.get('monitorWindow') === '1';
+    return <AppBoundary>{helper ? <HelperWindow /> : monitorWindow ? <MonitorWindow /> : <AppShell />}</AppBoundary>;
 }

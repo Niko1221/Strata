@@ -425,11 +425,26 @@ int serve_loop(const ServeState& s) {
         // BEFORE prefix matching so multi-turn chats never reset RESUME back to 0 on BPE boundary drift!
         if (exact_reply_on && reuse_prompt && !no_reuse && prompt_images.empty()) {
             int replaced_toks = 0;
-            const int splices = reply_ledger.canonicalize(ids, vocab_table, prompt_images, &replaced_toks);
+            const std::size_t max_prompt = s.max_context > 1 ? static_cast<std::size_t>(s.max_context - 1) : 0u;
+            const int splices = reply_ledger.canonicalize(ids, vocab_table, prompt_images, &replaced_toks, max_prompt);
             if (splices > 0) {
                 std::fprintf(stderr, "HY4_FLASH_EXACT_REPLY canonicalized spans=%d replaced_tokens=%d\n",
                              splices, replaced_toks);
             }
+        }
+        // Re-check and clamp max_new AFTER canonicalize() so token-length expansion from exact-reply
+        // splicing never causes DFly or plain decode to reject a valid request near the context ceiling.
+        if ((int) ids.size() >= s.max_context) {
+            std::printf("ERR the prompt needs %d of %d context positions\n", (int) ids.size(), s.max_context);
+            std::fflush(stdout);
+            continue;
+        }
+        const int max_room_after_canon = s.max_context - (int) ids.size();
+        if (max_new > max_room_after_canon) {
+            std::fprintf(stderr,
+                         "HY4_FLASH_EXACT_REPLY clamped max_new %d -> %d after canonicalize (prompt=%zu ctx=%d)\n",
+                         max_new, max_room_after_canon, ids.size(), s.max_context);
+            max_new = max_room_after_canon;
         }
 
         // ---- CONTINUE FROM THE LONGEST SHARED PREFIX (Plan 2 G3 exact reply tokens + G4 image hashes).
@@ -912,6 +927,10 @@ int serve_loop(const ServeState& s) {
             cached = std::move(history);
             cached_images = std::move(prompt_images);
             cached_vision_rope_delta = cached_images.empty() ? 0 : turn_rope_delta;
+            if (!cached.empty()) {
+                (void) conversations.checkpoint_turn_end_rings(s, (int) cached.size(), cached, cached_images,
+                                                               cached_vision_rope_delta);
+            }
             if (conversations.disk_enabled() && !cached.empty() && cached_images.empty()) {
                 try {
                     (void) conversations.schedule_background_disk_save(s, hidden.p, cached, cached_images, cached_vision_rope_delta);

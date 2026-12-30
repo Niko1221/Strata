@@ -521,8 +521,9 @@ class MacHy4Flash(unittest.TestCase):
             rows_128 = s.model_table(self._mac_hw(128.0))
             fam_128 = next(f for f in rows_128 if f["family"] == "hy4-flash")
             by_128 = {x["model"]: x for x in fam_128["sizes"]}
-            self.assertTrue(by_128["Q4_K_M"]["hy4"]["recommended"])
-            self.assertEqual(by_128["Q4_K_M"]["on_this_pc"], "fits")
+            self.assertTrue(by_128["IQ2_AH"]["hy4"]["recommended"])
+            self.assertEqual(by_128["IQ2_AH"]["on_this_pc"], "fits")
+            self.assertEqual(by_128["Q4_K_M"]["on_this_pc"], "may run slower")
             self.assertTrue(by_128["SQ-128"]["hy4"]["unified"])
             self.assertTrue(by_128["SQ-128"]["hy4"]["recommended"])
             self.assertEqual(by_128["SQ-128"]["hy4"]["mode"], "ram_vram_zero_ssd")

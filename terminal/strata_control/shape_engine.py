@@ -180,11 +180,10 @@ def exe_name(shape: str | None = None, *, target: str | None = None) -> str:
 
 
 #: Programs a shape's component holds besides its own `exe_name` (the manifest's exe): q4_lite carries `strata` (the qwen4exp engine at the q4_lite geometry: the Unsloth GGUF builds) and
-#: `strata-q4-lite` (the standalone host of the owner's .strata builds). A package without the second one still installs and runs the GGUF build; a .strata run config that names it is refused
-#: with missing_program_words (the newest packages no longer ship it).
-EXTRA_PROGRAMS = {"q4_lite": ("strata-q4-lite",)}
+#: `strata-q4-lite` (the standalone host of the owner's .strata builds); hy4 carries `strata-hy4` (legacy SQ `.strata` packs) and `strata-hy4-gguf` (Hy4.1-Flash GGUF-native engine, #12158).
+EXTRA_PROGRAMS = {"q4_lite": ("strata-q4-lite",), HY4_SHAPE: ("strata-hy4-gguf",)}
 #: The model a person reads in the "needs a newer engine" line of a shape whose run config carries no title (Qwen4-35B-A3B is the only one with extra programs; NemoChonk has its own name here too, so no list or line shows the geometry key).
-PROGRAM_TITLES = {"q4_lite": "Qwen4-35B-A3B", NEMOCHONK_SHAPE: "NemoChonk-Nano-95B-A7B", GLIMMER_SHAPE: "Muse-Glimmer 1.5 30B", DSV41_SHAPE: "DeepSeek-V4.1-Flash-1214"}          # NemoChonk: nemochonk_family.MODEL_NAME (a test pins the two)
+PROGRAM_TITLES = {"q4_lite": "Qwen4-35B-A3B", HY4_SHAPE: "Tencent Hy4.1-Flash", NEMOCHONK_SHAPE: "NemoChonk-Nano-95B-A7B", GLIMMER_SHAPE: "Muse-Glimmer 1.5 30B", DSV41_SHAPE: "DeepSeek-V4.1-Flash-1214"}          # NemoChonk: nemochonk_family.MODEL_NAME (a test pins the two)
 NEEDS_NEWER = ("{model} needs a newer engine than the one installed. Run `strata update` (or Download / repair in the app) to fetch the engine for it; "
                "the Strata engine and your other models are not changed.")
 
@@ -296,10 +295,13 @@ def status(components: Path | None = None) -> list[dict]:
 # ---------------------------------------------------------------------------------------------- fetching from the signed feed
 
 def _test_start(exe: Path, timeout: float = 120.0, shape: str | None = None) -> tuple[bool, str]:
-    """The new engine starts: ``strata --version`` runs, loads its libraries and names itself (it needs no graphics card and no model). The package's own folders go on the
-    library path first, as the start path does. With `shape`, ``strata --geometry`` (engine 0.2.13 and later) must name that shape: an engine compiled for another geometry than
-    the signed manifest says is refused here, not at its first load, and so is one that cannot answer the flag (NO_SHAPE_ANSWER, owner 11-09)."""
+    """The new engine starts: ``strata --version`` runs, loads its libraries and names itself (it needs no graphics card and no model),
+    and a fast safe GPU runtime init probe verifies bundled device/HIP runtimes do not crash on init (#12253, #12273, #12278).
+    The package's own folders go on the library path first, as the start path does. With `shape`, ``strata --geometry`` (engine 0.2.13 and later)
+    must name that shape: an engine compiled for another geometry than the signed manifest says is refused here, not at its first load, and so is
+    one that cannot answer the flag (NO_SHAPE_ANSWER, owner 11-09)."""
     import subprocess
+    from strata_control import updater
     from strata_control.childenv import quiet_crash_env
     env = quiet_crash_env(dict(os.environ))                  # no debugger when a program of the package crashes in the test (strata_control/childenv.py)
     var = "PATH" if sys.platform == "win32" else ("DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH")
@@ -312,6 +314,9 @@ def _test_start(exe: Path, timeout: float = 120.0, shape: str | None = None) -> 
         return False, f"it could not be started ({exc})"
     first = ((done.stdout or "").strip().splitlines() or [""])[0]
     if done.returncode != 0 or not first.startswith("strata"):
+        sig = updater.crash_signal_words(done.returncode)
+        if sig:
+            return False, f"it crashed on startup ({sig})"
         tail = ((done.stderr or "").strip().splitlines() or [first or f"exit {done.returncode}"])[-1]
         return False, tail[:160]
     if shape == HY4_SHAPE:
@@ -346,6 +351,9 @@ def _test_start(exe: Path, timeout: float = 120.0, shape: str | None = None) -> 
         ok, why = check_program(ec.program_path(Path(exe), program), program, env, timeout)
         if not ok:
             return False, why
+    probe_ok, probe_why = updater.probe_gpu_runtime(Path(exe).parent, env, timeout=min(float(timeout), 30.0))
+    if not probe_ok:
+        return False, probe_why
     return True, first
 
 
@@ -353,6 +361,7 @@ def check_program(path: Path, program: str, env: dict | None = None, timeout: fl
     """An extra program of a shape's component (EXTRA_PROGRAMS) that is in the package: ``<program> --version`` must name itself ("strata-q4-lite <version>"), the way Ling's engine does.
     A package without the program is fine (True): it is the GGUF-only engine, and a .strata build asks for the update. A program that does not answer is NO_SHAPE_ANSWER."""
     import subprocess
+    from strata_control import updater
     if not Path(path).is_file():
         return True, ""
     if env is None:
@@ -362,6 +371,9 @@ def check_program(path: Path, program: str, env: dict | None = None, timeout: fl
         done = subprocess.run([str(path), "--version"], capture_output=True, text=True, errors="replace", timeout=timeout, cwd=str(Path(path).parent), env=env)
     except (OSError, subprocess.SubprocessError):
         return False, NO_SHAPE_ANSWER
+    sig = updater.crash_signal_words(done.returncode)
+    if sig:
+        return False, f"{program} crashed on startup ({sig})"
     words = (((done.stdout or "").strip().splitlines() or [""])[0]).split()
     if done.returncode != 0 or not words or words[0] != program:
         return False, NO_SHAPE_ANSWER
@@ -372,10 +384,14 @@ def check_geometry(exe: Path, shape: str, env: dict | None = None, timeout: floa
     """Does ``strata --geometry`` name `shape`? (True, "") when it does; (False, plain reason) when it names another, or names none: every engine of a model shape is built
     after the flag existed (0.2.13, and the Intel engine since 0.2.14), so one that cannot say its shape is refused (owner, 11-09). The Strata engine is never asked."""
     import subprocess
+    from strata_control import updater
     try:
         done = subprocess.run([str(exe), "--geometry"], capture_output=True, text=True, errors="replace", timeout=timeout, cwd=str(Path(exe).parent), env=env)
     except (OSError, subprocess.SubprocessError):
         return False, NO_SHAPE_ANSWER
+    sig = updater.crash_signal_words(done.returncode)
+    if sig:
+        return False, f"it crashed on startup ({sig})"
     named = ((done.stdout or "").strip().splitlines() or [""])[0].strip()
     if done.returncode != 0 or not named or named.startswith("strata") or " " in named:
         return False, NO_SHAPE_ANSWER                     # an engine that does not know the flag (or answers something else)
@@ -432,9 +448,17 @@ def choose(feed, shape: str, hardware: dict, title: str | None = None):
 
 # ---------------------------------------------------------------------------------------------- N8: unproven promotion, auto-rollback, withdrawn check
 
-#: N8 (#10724/#11502): shapes that stay marked `unproven` after install/update until they complete a real answer
-#: to a prompt longer than `2 * prefill_chunk` tokens (e.g., > 8,192 tokens at 4,096 chunk).
-UNPROVEN_PROMOTION_SHAPES = frozenset({"q4_lite"})
+#: N8 (#10724/#11502/#12278): shape engines that stay marked `unproven` after install/update until they complete a
+#: real answer to a prompt longer than `2 * prefill_chunk` tokens (e.g., > 8,192 tokens at 4,096 chunk).
+UNPROVEN_PROMOTION_SHAPES = frozenset({
+    "q4_lite",
+    HY4_SHAPE,
+    INKLING_SHAPE,
+    LING32_SHAPE,
+    NEMOCHONK_SHAPE,
+    GLIMMER_SHAPE,
+    DSV41_SHAPE,
+})
 
 
 def _shape_state_path(shape: str, components: Path | None = None) -> Path:

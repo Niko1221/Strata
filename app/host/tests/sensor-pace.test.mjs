@@ -74,44 +74,44 @@ test('#7682: on Windows no drive is asked for its temperature (no PowerShell, no
   stopTemperatures();
 });
 
-test('#4661: the drive reader asks NVMe drives only, leaves a marker across a crash, and gives up a stuck first pass', async () => {
+test('#4661: the drive reader uses native NVMe bridge queries, leaves a marker across a crash, and gives up a stuck first pass', async () => {
   const { readFile } = await import('node:fs/promises');
-  const { EventEmitter } = await import('node:events');
   const { createWindowsSsdReader } = await import('../server/temperature-telemetry.mjs');
   const source = await readFile(new URL('../server/temperature-telemetry.mjs', import.meta.url), 'utf8');
-  assert.doesNotMatch(source, /foreach\(\$n in 0\.\.15\)/, 'no blind walk over PhysicalDrive0..15');
-  assert.match(source, /BusType -eq 'NVMe'/);
-  const fake = () => Object.assign(new EventEmitter(), { stdout: Object.assign(new EventEmitter(), { unref() {} }), unref() {}, kill() { this.killed = true; } });
+  assert.doesNotMatch(source, /Add-Type\s+-TypeDefinition/i, 'no inline C# compilation');
+  assert.doesNotMatch(source, /powershell\.exe|createPowerShellLoop/i, 'no PowerShell spawn');
   const marker = () => { const m = { has: false, exists: () => m.has, write: () => { m.has = true; }, remove: () => { m.has = false; } }; return m; };
   // a healthy first pass: the marker is there while the drives are asked and gone after the first answer
-  let clock = 1000, child = fake(), m = marker();
-  let reader = createWindowsSsdReader({ spawnFn: () => child, now: () => clock, sentinel: m });
+  let clock = 1000, m = marker(), resolveTemp;
+  let reader = createWindowsSsdReader({ fetchTemp: () => new Promise(r => { resolveTemp = r; }), now: () => clock, sentinel: m });
   assert.equal(reader.read(), null);
   assert.equal(m.has, true, 'the marker is left before the first question');
-  child.stdout.emit('data', 'ssd 44\r\n');
+  resolveTemp({ ok: true, ssdTempC: 44 });
+  await new Promise(r => setImmediate(r));
   assert.equal(m.has, false, 'the first answer clears it');
   assert.equal(reader.read(), 44);
+  reader.stop();
   // the host (or the PC) died in the middle of a question: the marker is still there at the next start, and the drives are never asked again
-  let spawned = 0;
+  let calls = 0;
   m = marker(); m.has = true;
-  reader = createWindowsSsdReader({ spawnFn: () => { spawned++; return fake(); }, now: () => clock, sentinel: m });
+  reader = createWindowsSsdReader({ fetchTemp: async () => { calls++; return { ok: true, ssdTempC: 40 }; }, now: () => clock, sentinel: m });
   assert.equal(reader.read(), null);
-  assert.equal(spawned, 0, 'a marker from a crashed question means nothing is started');
+  assert.equal(calls, 0, 'a marker from a crashed question means nothing is started');
   assert.equal(reader.off, true);
   // a first pass that never answers is ended for good and the marker stays
-  child = fake(); m = marker(); clock = 1000;
-  reader = createWindowsSsdReader({ spawnFn: () => child, now: () => clock, sentinel: m, firstPassMs: 45000 });
+  m = marker(); clock = 1000;
+  reader = createWindowsSsdReader({ fetchTemp: () => new Promise(() => {}), now: () => clock, sentinel: m, firstPassMs: 45000 });
   reader.read();
   clock += 46000;
   assert.equal(reader.read(), null);
-  assert.equal(child.killed, true);
   assert.equal(reader.off, true);
   assert.equal(m.has, true);
+  reader.stop();
   // a marker that cannot be written means no question either
-  spawned = 0;
-  reader = createWindowsSsdReader({ spawnFn: () => { spawned++; return fake(); }, now: () => clock, sentinel: { exists: () => false, write: () => { throw new Error('read-only'); }, remove() {} } });
+  calls = 0;
+  reader = createWindowsSsdReader({ fetchTemp: async () => { calls++; return { ok: true, ssdTempC: 40 }; }, now: () => clock, sentinel: { exists: () => false, write: () => { throw new Error('read-only'); }, remove() {} } });
   assert.equal(reader.read(), null);
-  assert.equal(spawned, 0);
+  assert.equal(calls, 0);
 });
 
 test('#4661: only the Monitor screen asks for the drives; the start-up fetch and the Models page do not', async () => {

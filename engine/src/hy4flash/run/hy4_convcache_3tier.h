@@ -106,6 +106,8 @@ public:
     std::string dir;
     int min_tokens = 1024;
     int ck_pos = -1;
+    int live_ring_min = 0;  // #12174: monotonic surviving physical SWA ring floor across consecutive rewinds
+    int ck_ring_min = 0;    // #12174: surviving physical SWA ring floor captured with `ck_pos`
 
     struct Pick {
         strata::hy4_flash::Session3TierManager::Tier tier =
@@ -135,6 +137,8 @@ public:
         ckbuf_.assign(ring_set_bytes_(), 0);
         rewind_on = !ckbuf_.empty();
         ck_pos = -1;
+        live_ring_min = 0;
+        ck_ring_min = 0;
 
         double eff_ram_mib = ram_mib;
         if (eff_ram_mib < 0.0) {
@@ -189,10 +193,23 @@ public:
 
     int rewind_limit() const noexcept { return std::max(0, ring_ - window_ - 32); }
 
-    int start_for(int n, int P, int T0) const noexcept {
+    void note_written(int end_pos) noexcept {
+        if (ring_ > 0 && end_pos > ring_) live_ring_min = std::max(live_ring_min, end_pos - ring_);
+    }
+
+    void reset_live(int ring_min = 0) noexcept {
+        live_ring_min = std::max(0, ring_min);
+        ck_pos = -1;
+        ck_ring_min = 0;
+    }
+
+    int start_for(int n, int P, int T0, int ring_min = 0) const noexcept {
         if (P <= 0) return -1;
         const int s = std::min(std::min(n, P), T0 - 1);
         if (s <= 0 || P - s > rewind_limit()) return -1;
+        // #12174: Never rewind to a position whose SWA predecessors [max(0, s - window_), s)
+        // were already overwritten in the physical ring by an earlier longer turn.
+        if (ring_min > 0 && s < ring_min + window_) return -1;
         return s;
     }
 
@@ -214,10 +231,11 @@ public:
             off += ring_b_();
         }
         ck_pos = pos;
+        ck_ring_min = std::max(live_ring_min, (ring_ > 0 && pos > ring_) ? (pos - ring_) : 0);
     }
 
     template <class RunnerT>
-    void restore_checkpoint(RunnerT& r) const {
+    void restore_checkpoint(RunnerT& r) {
         if (!rewind_on || ckbuf_.empty()) return;
         conv3tier_detail::stream_sync(r);
         std::size_t off = 0;
@@ -226,6 +244,7 @@ public:
             conv3tier_detail::copy_h2d(r.kcache[static_cast<std::size_t>(l)], ckbuf_.data() + off, ring_b_());
             off += ring_b_();
         }
+        live_ring_min = ck_ring_min;
     }
 
     /// Find best matching parked session across Tier-2 RAM and Tier-3 NVMe SSD.

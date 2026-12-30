@@ -479,38 +479,7 @@ inline void build_core_mtp_spec_tree(int32_t anchor_tok,
                                         sampled_mode, sfx_in, drawn_primary, no_graft, out, meta);
 }
 
-/// Exact ancestor-path penalty history rows for a rooted token tree (pure C++17).
-///
-/// Row `u in [0, T)` receives the last `hist_n` tokens of `consumed[0..n_consumed) + path(root -> u)`
-/// (strictly excluding sibling branch tokens), left-padded with `-1` when fewer than `hist_n` tokens
-/// exist. Mirrors `strata::kernels::penalty_rows` exactly on linear chains (`parent[u] == u - 1`).
-inline void tree_penalty_rows(const int32_t* consumed, int64_t n_consumed,
-                              const TreePlan16& tree, int T, int hist_n,
-                              int32_t* out) {
-    if (hist_n <= 0 || T <= 0 || out == nullptr) return;
-    const int n = std::clamp(T, 1, tree.T);
-    const int64_t c_len = (consumed != nullptr && n_consumed > 0) ? n_consumed : 0;
-
-    int32_t path_toks[TreePlan16::kMaxT];
-    for (int u = 0; u < n; ++u) {
-        int plen = 0;
-        for (int cur = u; cur >= 0 && plen < TreePlan16::kMaxT; cur = tree.parent[cur]) {
-            path_toks[plen++] = tree.tok[cur];
-        }
-        for (int i = 0; i < plen / 2; ++i) std::swap(path_toks[i], path_toks[plen - 1 - i]);
-
-        int32_t* dst = out + (size_t) u * (size_t) hist_n;
-        const int64_t total = c_len + (int64_t) plen;
-        const int64_t take = std::min<int64_t>((int64_t) hist_n, total);
-        const int pad = hist_n - (int) take;
-        for (int i = 0; i < pad; ++i) dst[i] = -1;
-        const int64_t start = total - take;
-        for (int64_t k = 0; k < take; ++k) {
-            const int64_t idx = start + k;
-            dst[pad + (int) k] = (idx < c_len) ? consumed[idx] : path_toks[(int) (idx - c_len)];
-        }
-    }
-}
+// `strata::spec::tree_penalty_rows` is provided by `strata/spec/ubtree.hpp` (included above).
 
 /// Unified lossless tree walk over verified target tokens `ver_out[0..active_T-1]`.
 /// Works identically for greedy (`temp == 0`), exact multi-child sampled (`temp > 0`), and

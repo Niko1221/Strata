@@ -114,9 +114,11 @@ class StaleAnswer(unittest.TestCase):
         self.assertEqual(seen, {"fresh": False, "stale_ok": True})
 
 
-ROWS = ("AMD Radeon AI PRO R9700|PCI\\VEN_1002&DEV_7551&SUBSYS_0000&REV_00\\4&1|4293918720|32.0.13031.3015|3840\r\n"
-        "Microsoft Basic Display Adapter|PCI\\VEN_1002&DEV_164E&SUBSYS_0000&REV_00\\4&2|536870912|10.0.19041.1|0\r\n"
-        "Remote Display||0||0\r\n")
+NATIVE_ROWS = [
+    {"name": "AMD Radeon AI PRO R9700", "pnp": "PCI\\VEN_1002&DEV_7551&SUBSYS_0000&REV_00\\4&1", "ram": 4293918720, "driver": "32.0.13031.3015", "res": 3840},
+    {"name": "Microsoft Basic Display Adapter", "pnp": "PCI\\VEN_1002&DEV_164E&SUBSYS_0000&REV_00\\4&2", "ram": 536870912, "driver": "10.0.19041.1", "res": 0},
+    {"name": "Remote Display", "pnp": "", "ram": 0, "driver": "", "res": 0},
+]
 
 
 class OneDisplayRead(unittest.TestCase):
@@ -125,10 +127,10 @@ class OneDisplayRead(unittest.TestCase):
         self.setup = setup
         self.calls = []
 
-        def out(cmd):
-            self.calls.append(cmd)
-            return ROWS
-        p = mock.patch.object(setup, "out", out)
+        def fake_native():
+            self.calls.append("native")
+            return [dict(r) for r in NATIVE_ROWS]
+        p = mock.patch.object(setup, "_win_video_rows_native", fake_native)
         p.start()
         self.addCleanup(p.stop)
 
@@ -163,15 +165,15 @@ class OneDisplayRead(unittest.TestCase):
             self.setup.win_video_rows()[0]["name"] = "changed"
             self.assertEqual(self.setup.win_video_rows()[0]["name"], "AMD Radeon AI PRO R9700")
 
-    def test_the_old_three_column_answer_still_parses(self):
-        with mock.patch.object(self.setup, "out", return_value="Some GPU|PCI\\VEN_10DE&DEV_0A60&SUBSYS|0\r\n"):
+    def test_no_powershell_is_spawned_for_display_adapters(self):
+        with mock.patch.object(self.setup, "out") as out_mock:
             found = self.setup._win_display_adapters()
-        self.assertEqual(len(found), 1)
-        self.assertIn("VEN_10DE", found[0]["pnp"])
+        out_mock.assert_not_called()
+        self.assertEqual(len(found), 2)
 
 
 class WindowsHardwareRead(unittest.TestCase):
-    """One hardware read on a Windows PC starts ONE process for the display adapters, not three."""
+    """One hardware read on a Windows PC performs ONE native Win32 display read (zero PowerShell), shared across all three consumers."""
 
     @mock.patch("strata_control.engine_component.status", lambda: {"usable": False})
     def test_the_three_consumers_share_one_read(self):
@@ -180,35 +182,42 @@ class WindowsHardwareRead(unittest.TestCase):
         s = cat.strata
         M = sys.modules[type(s).__module__]               # the Catalog loads strata_mcp under its own name
         S = s.setup_module()
-        calls = []
+        native_calls = []
 
-        def out(cmd):
-            calls.append(cmd)
-            return ROWS
+        def fake_native():
+            native_calls.append(1)
+            return [dict(r) for r in NATIVE_ROWS]
         card = {"index": 0, "name": "AMD Radeon AI PRO R9700", "vram_gb": 32.0, "arch": "gfx1201", "driver": "32.0", "pci_id": 0x7551}
 
         def amd_gpus():
             S._win_display_adapters()                       # what the real one does first on Windows (amd_gpus_windows)
             return [dict(card)]
         # the registry and the HIP runtime are not the point here; the display adapters are
-        with mock.patch.object(M, "WIN", True), mock.patch.object(S, "out", out), mock.patch.object(M, "run_quiet", lambda cmd, t=60: out(cmd)), \
+        with mock.patch.object(M, "WIN", True), mock.patch.object(S, "_win_video_rows_native", fake_native), \
+                mock.patch.object(S, "out") as out_mock, mock.patch.object(M, "run_quiet", return_value="") as rq_mock, \
                 mock.patch.object(S, "gpus", lambda: []), mock.patch.object(S, "amd_gpus", amd_gpus), \
                 mock.patch.object(S, "ram_gb", lambda: 63.6), mock.patch.object(S, "page_file_gb", lambda: 10.0), \
                 mock.patch.object(S, "cpu_info", lambda: ("AMD Ryzen 7 5700X", True, False)), \
                 mock.patch.object(S, "amd_problem", lambda g: None):
             hw = s._hardware()
-        self.assertEqual(len([c for c in calls if "Win32_VideoController" in " ".join(map(str, c))]), 1, calls)
+        self.assertEqual(len(native_calls), 1)
+        out_mock.assert_not_called()
+        rq_mock.assert_not_called()
         self.assertTrue(hw["gpus"][0]["drives_display"])                  # the desktop resolution came from the same read
         self.assertEqual([d["name"] for d in hw["display_adapters"]],
                          ["AMD Radeon AI PRO R9700", "Microsoft Basic Display Adapter", "Remote Display"])
         # the display answer is gone after the read: no stale rows for the next caller
         self.assertIsNone(M._hardware_video_rows())
 
-    def test_outside_a_read_the_old_readers_run_their_own_command(self):
+    def test_outside_a_read_the_readers_use_native_win_video_rows_without_powershell(self):
+        import setup as S
         import strata_mcp as M
-        with mock.patch.object(M, "run_quiet", return_value="{PNP}|1920\n") as rq:
+        with mock.patch.object(S, "_win_video_rows_native", return_value=[{"name": "GPU", "pnp": "{PNP}", "ram": 0, "driver": "1.0", "res": 1920}]) as native, \
+                mock.patch.object(M, "run_quiet") as rq:
             self.assertEqual(M.windows_desktop_adapters(), ["{PNP}"])
-        self.assertEqual(rq.call_count, 1)
+            self.assertEqual(M.windows_video_controllers(), [{"name": "GPU", "driver": "1.0"}])
+        self.assertEqual(native.call_count, 2)
+        rq.assert_not_called()
 
 
 class CpuNameFromRegistry(unittest.TestCase):
