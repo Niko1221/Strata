@@ -4366,6 +4366,363 @@ def repair_download(url: str, path: Path, total: int, label: str, conns: int):
     return len(stats["pieces"]), st.n
 
 
+# ---- delta update: bring a whole file up to a new pin without re-reading it all ---------------------------------------
+# Opt-in via STRATA_DELTA_UPDATE=1 (and STRATA_DELTA_LOCAL=1 for manifest-less client planning; --delta-dry-run /
+# STRATA_DELTA_DRY=1 reports what a delta would fetch without modifying files). Default behavior is byte-identical.
+
+#: {file name: manifest URL}.  Filled when Strata ships a delta (see terminal/tools/delta_manifest.py); it stays
+#: empty for every file without one, and download() then behaves exactly as it does today.
+DELTA_MANIFESTS: dict = {}
+_DELTA_MANIFEST_MAX_BYTES = 32 << 20
+
+
+def delta_allowed() -> bool:
+    """STRATA_DELTA_UPDATE=1: the opt-in.  Off by default, so an unattended launch never fetches anything extra."""
+    return os.environ.get("STRATA_DELTA_UPDATE", "") == "1"
+
+
+def delta_local_allowed() -> bool:
+    """STRATA_DELTA_LOCAL=1, on top of the delta opt-in: when no published manifest describes the file, ask the
+    pinned URL itself for its GGUF header and tensor table (a few MB of ranged reads) and plan the patch from that.
+    A separate flag because it reads the live file before deciding, which a manifest lookup never does."""
+    return delta_allowed() and os.environ.get("STRATA_DELTA_LOCAL", "") == "1"
+
+
+def delta_dry_run() -> bool:
+    """STRATA_DELTA_DRY=1 (or setup --delta-dry-run): build the update plan and say what it would fetch, and stop.
+    Nothing is downloaded, patched or marked; planning reads the same few MB a real plan reads."""
+    return os.environ.get("STRATA_DELTA_DRY", "") == "1"
+
+
+def _delta_fetch_range(url: str, start: int, end: int) -> bytes:
+    """The bytes [start, end) of a URL, from one ranged GET.  Anything but a 206 of exactly those bytes is a failure:
+    a partial, wrong-offset, or non-206 answer is rejected before touching any output file."""
+    want = int(end) - int(start)
+    if start < 0 or want <= 0:
+        raise ValueError(f"invalid byte range {start}-{end}")
+    req = urllib.request.Request(url, headers={"User-Agent": "strata-setup", "Range": f"bytes={start}-{end - 1}"})
+    with _open_net(req) as r:
+        if r.status != 206:
+            raise _NoRange(f"HTTP {r.status} for bytes {start}-{end - 1}")
+        cr = r.headers.get("Content-Range", "")
+        if cr and not cr.strip().lower().startswith(f"bytes {start}-{end - 1}/"):
+            raise _NoRange(f"unexpected Content-Range {cr!r} for bytes {start}-{end - 1}")
+        buf = bytearray()
+        while len(buf) < want:
+            chunk = r.read(want - len(buf))
+            if not chunk:
+                break
+            buf += chunk
+        if len(buf) != want:
+            raise OSError(f"the server sent {len(buf)} bytes of the range {start}-{end - 1}, not {want}")
+        return bytes(buf)
+
+
+def _delta_manifest(name: str) -> dict | None:
+    """The published manifest for the file `name`, or None when there is none or it cannot be read or does not
+    describe what Strata needs (the checks are strict: a manifest that names nothing applies to nothing)."""
+    url = DELTA_MANIFESTS.get(name)
+    if not url:
+        return None
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "strata-setup"})
+        with _urlopen(req, timeout=netpolicy.FIRST_CONNECT_S) as r:
+            raw = r.read(_DELTA_MANIFEST_MAX_BYTES + 1)
+            if len(raw) > _DELTA_MANIFEST_MAX_BYTES:
+                return None
+            man = json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    try:
+        fmt = man["format"]
+        total = int(man["total"])
+        if (total <= 0
+                or not re.fullmatch(r"[0-9a-f]{64}", str(man["from_sha256"]))
+                or not re.fullmatch(r"[0-9a-f]{64}", str(man["to_sha256"]))):
+            return None
+        if fmt == 2:
+            return _delta_tensor_manifest_ok(man, total)
+        if fmt != 1:
+            return None
+        piece, sub = int(man["piece"]), int(man["sub"])
+        if piece <= 0 or sub <= 0 or piece % sub:
+            return None
+        n = -(-total // piece)
+        if len(man["piece_from"]) != n or len(man["piece_to"]) != n:
+            return None
+        for k, s in man["sub_hashes"].items():
+            i = int(k)
+            pieces_of = -(-min(total - i * piece, piece) // sub)   # sub-blocks of piece i; the last piece may be short
+            if not (0 <= i < n) or len(s["from"]) != pieces_of or len(s["to"]) != pieces_of:
+                return None
+            for h in s["from"] + s["to"]:
+                if not re.fullmatch(r"[0-9a-f]{64}", str(h)):
+                    return None
+        return man
+    except (KeyError, ValueError, TypeError):
+        return None
+
+
+def _delta_tensor_manifest_ok(man: dict, total: int) -> dict | None:
+    """The strict read of a format-2 (tensor) manifest: the run list must cover [0, total) exactly, without gaps or
+    overlaps, every run carrying its SHA-256 and either a source range that fits inside the old file or a fetch of
+    at most one request's bytes.  A manifest that does not cover the file describes nothing and reads as None."""
+    src_total = int(man["src_total"])
+    cap = int(man["fetch_cap"])
+    if src_total <= 0 or cap <= 0 or not isinstance(man["runs"], list) or not man["runs"]:
+        return None
+    cursor = 0
+    for r in man["runs"]:
+        length = int(r["len"])
+        if (int(r["dst"]) != cursor or length <= 0
+                or not re.fullmatch(r"[0-9a-f]{64}", str(r["sha"]))):
+            return None
+        if r.get("src") is None:
+            if length > cap:
+                return None
+        else:
+            src_off = int(r["src"])
+            if src_off < 0 or src_off + length > src_total:
+                return None
+        cursor += length
+    return man if cursor == total else None
+
+
+def _delta_local_plan(url: str, dst: Path, pin: tuple) -> dict | None:
+    """A format-2 plan derived from the pinned URL when the release published no manifest (STRATA_DELTA_LOCAL=1)."""
+    if not (delta_local_allowed() or delta_dry_run()):   # a dry run may plan from the URL: planning reads, applying is the side effect
+        return None
+    try:
+        if str(ROOT / "tools") not in sys.path:                    # ROOT's tools dir is the one place local_delta lives
+            sys.path.insert(0, str(ROOT / "tools"))                # same module identity as test's `import local_delta`
+        import local_delta
+    except ImportError:
+        return None
+    try:
+        say(f"  reading {dst.name}'s pinned header to plan the update ...")
+        man = local_delta.plan(dst, lambda s, e: _delta_fetch_range(url, s, e), url,
+                               int(pin[0]), pin[1])
+    except (local_delta.Refused, _NoRange, _Changed, OSError, ValueError, http.client.HTTPException) as e:
+        say(f"  no local delta for {dst.name} ({e}); carrying on as before")
+        return None
+    if int(man["fetched_bytes"]) >= int(man["total"]):
+        return None                                # a plan that fetches the file is a download with extra requests
+    return man
+
+
+def _human_bytes(n: int) -> str:
+    """A size the way a person reads it (GB down to bytes), so a dry-run answer about a 37 GB file says GB."""
+    for unit, div in (("GB", 1e9), ("MB", 1e6), ("KB", 1e3)):
+        if n >= div:
+            return f"{n / div:.1f} {unit}"
+    return f"{n} B"
+
+
+def delta_check(url: str, dst: Path, pin: tuple) -> None:
+    """STRATA_DELTA_DRY=1 (--delta-dry-run): report whether this file at an older pin could be brought to the pinned
+    bytes by a delta, and what that would fetch — without downloading the payload or changing the file."""
+    man = _delta_manifest(dst.name)
+    if man and (int(man["total"]) != pin[0] or str(man["to_sha256"]) != pin[1]):
+        man = None                                 # the published manifest describes another version of the file
+    if man is None:
+        man = _delta_local_plan(url, dst, pin)     # nothing published: ask the pinned URL what it holds now
+    if not man:
+        say(f"  {dst.name}: no delta plan (no manifest, and the planner cannot settle the change): "
+            f"the update is a full re-download of {_human_bytes(pin[0])}")
+        return
+    fetched = int(man.get("fetched_bytes", 0))
+    if int(man["format"]) == 1:
+        ranges = delta_plan(dst, man)              # hashes the local file piece by piece: reads, no fetches
+        if ranges is None:
+            say(f"  {dst.name} is not the file the manifest updates from: the update is a full re-download")
+            return
+        fetched = sum(length for _, length in ranges)
+    total = int(man["total"])
+    say(f"  {dst.name}: delta update: would fetch {_human_bytes(fetched)} ({fetched / max(total, 1):.1%} of the file), "
+        f"reuse {_human_bytes(max(total - fetched, 0))} from the file on disk; a re-download would fetch {_human_bytes(total)}")
+
+
+def delta_plan(path: Path, man: dict) -> list | None:
+    """The ranges (offset, length) that must be fetched to turn the file at `path` into the manifest's TO file, or
+    None when it is not the FROM file."""
+    total, piece, sub = int(man["total"]), int(man["piece"]), int(man["sub"])
+    if piece <= 0 or sub <= 0 or path.stat().st_size != total:
+        return None
+    ranges = []
+    with open(path, "rb") as f:
+        for i in range(-(-total // piece)):
+            start = i * piece
+            ba = f.read(piece)
+            if hashlib.sha256(ba).hexdigest() != man["piece_from"][i]:
+                return None                            # the file on disk is not the file the manifest was built from
+            if man["piece_from"][i] == man["piece_to"][i]:
+                continue                               # the piece is identical in both versions
+            s = man["sub_hashes"].get(str(i))
+            if s is None:
+                return None                            # a manifest with a differing piece and no sub-blocks does not apply
+            run = None                                 # (start, end) of consecutive differing sub-blocks, absolute
+            for j in range(len(s["to"])):
+                a, b = start + j * sub, start + min((j + 1) * sub, len(ba))
+                if hashlib.sha256(ba[j * sub:min((j + 1) * sub, len(ba))]).hexdigest() == s["to"][j]:
+                    if run is not None:
+                        ranges.append((run[0], run[1] - run[0]))
+                        run = None
+                elif run is not None and run[1] == a:
+                    run = (run[0], b)                  # the run continues: one fetch instead of several
+                else:
+                    if run is not None:
+                        ranges.append((run[0], run[1] - run[0]))
+                    run = (a, b)
+            if run is not None:
+                ranges.append((run[0], run[1] - run[0]))
+    return ranges
+
+
+def _delta_clone(src: Path, dst: Path) -> bool:
+    """Copy `src` to `dst` (using reflink/copy_file_range where supported). Cleans up partial `dst` on OSError."""
+    try:
+        if hasattr(os, "reflink"):                     # removed in 3.14: the shutil path below is the one Linux now takes
+            os.reflink(dst, src)
+            return True
+        shutil.copyfile(src, dst)                      # 3.14: uses os.copy_file_range() on Linux, which clones on btrfs/XFS
+        return True
+    except OSError:
+        dst.unlink(missing_ok=True)
+        return False
+
+
+def delta_update(url: str, dst: Path, pin: tuple) -> bool:
+    """A complete file at an older pin updated to the pinned bytes, fetching only the differing sub-blocks named by
+    its manifest.  Returns False and touches nothing when the file is not the manifest's source, the manifest is
+    absent or does not name this pin, or the fetch fails part way (the copy is discarded); the caller then proceeds
+    exactly as it does today (repair against the server, or a full download)."""
+    if not delta_allowed():
+        return False
+    man = _delta_manifest(dst.name)
+    if man and (int(man["total"]) != pin[0] or str(man["to_sha256"]) != pin[1]):
+        man = None                                 # the published manifest describes another version of the file
+    if man is None:
+        man = _delta_local_plan(url, dst, pin)     # nothing published: ask the pinned URL what it holds now
+    if not man:
+        return False                               # no delta for this file at this pinned version
+    if int(man["format"]) == 2:
+        return delta_tensor_patch(url, dst, man)       # the size moved: copy the unchanged tensors, fetch the rest
+    say(f"  checking {dst.name} against its update manifest ...")
+    ranges = delta_plan(dst, man)
+    if ranges is None:
+        say(f"  {dst.name} is not the file the manifest updates from; carrying on as before")
+        return False
+    if not ranges:
+        return False                                   # nothing to fetch is not a delta (the builder rejects that too)
+    part = dst.with_name(dst.name + ".delta.part")
+    replaced = False
+    try:
+        if not _delta_clone(dst, part):
+            say(f"  {dst.name}: this disk cannot copy without duplicating it, no delta")
+            return False
+        src = _Source(url, int(man["total"]))
+        try:
+            src.resolve()                              # the redirect the download would use (a signed CDN address)
+        except (_NoRange, _Changed, OSError, http.client.HTTPException):
+            return False
+        piece, sub = int(man["piece"]), int(man["sub"])
+        want = {int(k): v["to"] for k, v in man["sub_hashes"].items()}
+        fetched = 0
+        total_diff = sum(r[1] for r in ranges)
+        with open(part, "r+b", buffering=0) as g:
+            for off, length in ranges:
+                data = _delta_fetch_range(src.get(), off, off + length)
+                i = off // piece
+                si, got = (off - i * piece) // sub, 0
+                while got < length:
+                    chunk = data[got: got + min(sub, length - got)]
+                    if hashlib.sha256(chunk).hexdigest() != want[i][si]:
+                        raise OSError(f"the bytes for {dst.name} at {off + got} are not the bytes the manifest names")
+                    _write_all(g, off + got, chunk)    # seeks, and takes every byte it is given on an unbuffered file
+                    got += len(chunk)
+                    si += 1
+                fetched += length
+                print(f"\r  {dst.name}: {fetched / 1e6:7.1f} MB fetched (of {total_diff / 1e6:.1f} MB differ)",
+                      end="", flush=True)
+            os.fsync(g.fileno())                       # fsync writable fd before close (Windows forbids fsync on "rb")
+        print()
+        if _hash_file(part, int(man["total"])) != man["to_sha256"]:
+            raise OSError("the whole file is not the pinned file after the update")
+        atomic.replace(part, dst, on_wait=lambda: say(f"  finishing {dst.name}: another program has it open; waiting ..."))
+        replaced = True
+        mark(dst, f"sha256 {man['to_sha256']}")
+        return True
+    except (_NoRange, _Changed, _DiskError, OSError, ValueError, KeyError, IndexError, http.client.HTTPException) as e:
+        warn(f"the delta update of {dst.name} did not finish ({e}); carrying on as before")
+        return False
+    finally:
+        if not replaced:
+            part.unlink(missing_ok=True)               # the original file was never opened for writing
+
+
+def delta_tensor_patch(url: str, dst: Path, man: dict) -> bool:
+    """A complete GGUF of the manifest's src size brought up to the manifest's TO file — format 2."""
+    if dst.stat().st_size != int(man["src_total"]):
+        say(f"  {dst.name} is not the file the manifest updates from; carrying on as before")
+        return False
+    total, fetched_bytes = int(man["total"]), int(man["fetched_bytes"])
+    src_total = int(man["src_total"])
+    say(f"  patching {dst.name} to the pinned version: {fetched_bytes / 1e9:.1f} GB fetched, "
+        f"{(total - fetched_bytes) / 1e9:.1f} GB reused from the file on disk")
+    part = dst.with_name(dst.name + ".delta.part")
+    replaced = False
+    try:
+        src = _Source(url, total)
+        try:
+            src.resolve()                              # the redirect the download would use (a signed CDN address)
+        except (_NoRange, _Changed, OSError, http.client.HTTPException):
+            return False
+        fetched = 0
+        with open(dst, "rb") as s, open(part, "wb", buffering=4 << 20) as g:
+            for r in man["runs"]:
+                off, length = int(r["dst"]), int(r["len"])
+                if length <= 0 or off < 0:
+                    raise OSError(f"invalid run at byte {off}")
+                h = hashlib.sha256()
+                if r.get("src") is None:
+                    data = _delta_fetch_range(src.get(), off, off + length)
+                    h.update(data)
+                    g.write(data)
+                    fetched += length
+                    print(f"\r  {dst.name}: {fetched / 1e6:7.1f} MB fetched (of {fetched_bytes / 1e6:.1f} MB differ)",
+                          end="", flush=True)
+                else:
+                    src_off = int(r["src"])
+                    if src_off < 0 or src_off + length > src_total:
+                        raise OSError(f"source range {src_off}+{length} outside {dst.name} ({src_total})")
+                    s.seek(src_off)
+                    left = length
+                    while left > 0:
+                        chunk = s.read(min(4 << 20, left))
+                        if not chunk:
+                            raise OSError(f"the file on disk ends inside the run at byte {off + length - left:,}")
+                        h.update(chunk)
+                        g.write(chunk)
+                        left -= len(chunk)
+                if r.get("sha") and h.hexdigest() != r["sha"]:
+                    raise OSError(f"the bytes for {dst.name} at {off:,} are not the bytes the manifest names")
+            g.flush()
+            os.fsync(g.fileno())                       # fsync writable fd before close (Windows forbids fsync on "rb")
+        print()
+        if _hash_file(part, total) != man["to_sha256"]:
+            raise OSError("the whole file is not the pinned file after the patch")
+        atomic.replace(part, dst, on_wait=lambda: say(f"  finishing {dst.name}: another program has it open; waiting ..."))
+        replaced = True
+        mark(dst, f"sha256 {man['to_sha256']}")
+        return True
+    except (_NoRange, _Changed, _DiskError, OSError, ValueError, KeyError, IndexError, http.client.HTTPException) as e:
+        warn(f"the tensor patch of {dst.name} did not finish ({e}); carrying on as before")
+        return False
+    finally:
+        if not replaced:
+            part.unlink(missing_ok=True)               # the original file was never opened for writing
+
+
 _SINGLE_IDLE_CAP = threading.local()
 
 
@@ -4609,13 +4966,22 @@ def download(url, dst: Path, what=None, mirrors: tuple = (), expect: tuple | Non
     `switch_below` (bytes/s): see parallel_download (SourceTooSlow).  `min_parallel`: the size from which the file comes over several connections (default DL_MIN_PARALLEL; a Hugging Face "cold" file read in one
     stream gave 1.7 MB/s where 5 pieces side by side gave 16: the Qwen4 repo files ask for REPO_MIN_PARALLEL)."""
     dst.parent.mkdir(parents=True, exist_ok=True)
-    if dst.exists() and done(dst):
-        _cleanup_stale_part(dst)
-        ok(f"{what or dst.name} already downloaded")
-        return
     pin_here = file_pin(url) if url.startswith(("http://", "https://")) else None
     if pin_here is None and expect and expect[0] and expect[1]:
         pin_here = (int(expect[0]), str(expect[1]))
+    if dst.exists() and done(dst):
+        kept = mark_text(dst) or ""
+        # Respect dual-version pins (`also`, e.g. UD-Q8_K_XL v2 + v3.5): a .done mark naming the current pin
+        # or any accepted `also` SHA-256 (or an older mark with no sha256) skips cleanly without network I/O.
+        alt_shas = {str(h[1] if isinstance(h, (tuple, list)) and len(h) > 1 else h) for h in (also or ())}
+        matches_alt = any(sha and f"sha256 {sha}" in kept for sha in alt_shas)
+        if (pin_here is None
+                or "sha256" not in kept
+                or f"sha256 {pin_here[1]}" in kept
+                or matches_alt):
+            _cleanup_stale_part(dst)
+            ok(f"{what or dst.name} already downloaded")
+            return
     if pin_here and dst.is_file() and dst.stat().st_size == pin_here[0]:
         # #8931/#10096/#9490: a file at the exact pinned size (even if a stale .part sits beside it from an interrupted run)
         # is verified by SHA-256 offline first so valid completed files are never re-downloaded.
@@ -4772,8 +5138,16 @@ def download(url, dst: Path, what=None, mirrors: tuple = (), expect: tuple | Non
         min_par = DL_MIN_PARALLEL if min_parallel is None else min_parallel
         fixed = pin if pin else (meta if meta is not None and meta[1] else None)
         again = (lambda: repair_download(cur_url, dst, total, label, conns)) if total >= min_par and conns > 1 else None
+        if delta_dry_run() and dst.exists() and fixed:      # --delta-dry-run: answer the worth-it question and stop
+            delta_check(cur_url, dst, fixed)
+            return
         if dst.exists() and total and dst.stat().st_size == total:    # finished by an older setup (no mark yet), or stopped before the check
             if fixed:                                      # a file that has a fixed hash is checked, not just marked
+                if delta_allowed() and delta_update(cur_url, dst, fixed):
+                    drop_bad(dst)
+                    _cleanup_stale_part(dst)
+                    ok(f"{what or dst.name} updated to the pinned version (only the changed parts fetched)")
+                    return
                 verify_sha256(dst, *fixed, repair=again, also=cand_also, also_note=cand_also_note)
                 drop_bad(dst)
             else:
@@ -4781,6 +5155,15 @@ def download(url, dst: Path, what=None, mirrors: tuple = (), expect: tuple | Non
             _cleanup_stale_part(dst)
             ok(f"{what or dst.name} already downloaded")
             return
+        if dst.exists() and fixed and total and dst.stat().st_size != total:
+            # a complete older version whose pinned replacement has a DIFFERENT size (a metadata change, a
+            # re-quantization): only a format-2 (tensor) manifest can bring it up, and delta_update says no — without
+            # touching anything — unless one names this exact size change and this exact new SHA-256.
+            if delta_allowed() and delta_update(cur_url, dst, fixed):
+                drop_bad(dst)
+                _cleanup_stale_part(dst)
+                ok(f"{what or dst.name} patched to the pinned version (only the changed parts fetched)")
+                return
         max_idle = 3 if has_fallback else None
         try:
             with next_source_follows(has_fallback):
@@ -19223,6 +19606,9 @@ def main() -> int:
                                                           "quantization) of a model Strata runs, under a name of your choice: they get their own settings "
                                                           "file and the official install of that model is left alone")
     ap.add_argument("--yes", action="store_true", help="accept the recommended answers")
+    ap.add_argument("--delta-dry-run", action="store_true",
+                    help="answer whether a re-pinned model file can be updated as a delta and what it would fetch "
+                         "instead of re-downloading (STRATA_DELTA_DRY=1); downloads nothing, changes nothing")
     ap.add_argument("--setup", action="store_true", help="install another model or change settings")
     ap.add_argument("--no-start", action="store_true", help="install only, do not start the model")
     ap.add_argument("--output", choices=("human", "jsonl"), default="human",
@@ -19342,6 +19728,8 @@ def main() -> int:
                          "sycl = Intel Arc, EXPERIMENTAL: Linux, built from source (docs/INTEL_ARC.md)")
     ap.add_argument("--skip-build", action="store_true", help=argparse.SUPPRESS)
     a = ap.parse_args()
+    if a.delta_dry_run:
+        os.environ["STRATA_DELTA_DRY"] = "1"
     if a.output == "jsonl":
         jsonl_start()
     move_over_old_layout()                             # a clone's first run after its pull to the 0.2.16 layout (Q7)
