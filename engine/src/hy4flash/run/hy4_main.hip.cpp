@@ -472,6 +472,11 @@ int main(int argc, char** argv) {
             printf("strata-hy4 %s\n", HY4_VERSION);
             return 0;
         }
+        if (a == "--geometry") {
+            printf("hy4\n");
+            fflush(stdout);
+            return 0;
+        }
         if (a == "--info") {  // answered after the whole command line is read, so `--info MODEL --vision SHARD` can check the shard
             info_file = nxt();
             continue;
