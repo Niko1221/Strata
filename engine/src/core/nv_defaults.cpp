@@ -209,7 +209,12 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"STRATA_KQP_CUDA_FAST", "1"},
             {"STRATA_HC_BF16TC", "1"},
             {"STRATA_K256_CPASYNC", "1"},
+#if !defined(STRATA_Q4_LITE)
+            // T17 / #12457: on Qwen4 (q4_lite) Ada sm_89, STRATA_PF_GEMM_W8A8=1 drops prompt top-1 to 90%
+            // (KL mean 0.03310, max 0.39568 on RTX 4090 Compact; 95% / 0.17620 on RTX 4060 #12457) for only
+            // ~4-8% prefill delta; keep opt-in on q4_lite (matching sm_86/GB10) while leaving flash_next untouched.
             {"STRATA_PF_GEMM_W8A8", "1"},
+#endif
             {"STRATA_PA_I8_TR", "1"},
             {"STRATA_DQ_FAST", "1"},
             {"STRATA_AD102_QSA", "1"},
