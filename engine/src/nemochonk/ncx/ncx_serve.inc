@@ -1074,9 +1074,9 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
 #else
         static const bool serve_super_env = !std::getenv("NCX_SERVE_SUPER") || std::atoi(std::getenv("NCX_SERVE_SUPER")) != 0;
 #endif
-        const bool allow_super_serve = serve_super_env && !has_new_img_tokens && (pp_main_end - o) > tmax;
+        const bool allow_super_serve = serve_super_env && (pp_main_end - o) > tmax;
         // P07/P15: pass allow_super=true ONLY when server super-batching can actually run (never waste ~1.96 GiB of hot experts on unused buffers).
-        const int ppc = has_new_img_tokens ? tmax : e.pp_begin(pp_main_end - o, tmax, allow_super_serve);
+        const int ppc = e.pp_begin(pp_main_end - o, tmax, allow_super_serve);
         auto publish_super_ckpt = [&](int pos_len, std::vector<uint8_t>&& blob, bool ck_mtp_ok, std::vector<uint16_t>&& ck_hprev) {
             if (!prefix_cache || pos_len < 16 || live.size() < (size_t)pos_len) return;
             std::vector<NcxImgSig> c_imgs;
@@ -1155,9 +1155,11 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                         }
                         return true;
                     };
+                    const size_t saved_img_next = e.img_next;
                     const bool ok = e.prefill_super_chunks(ids.data() + o, rchunks, /*want_last_logits=*/false, &ckpt_blobs, layer_cb);
                     if (!ok) {
                         // Mid-round STOP: drop unpublished checkpoints and restore clean recurrent state at round start `o`.
+                        e.img_next = saved_img_next;
                         if (o > 0) {
                             ncx_ckpt_restore(e, existing_start ? *existing_start : round_start_snap);
                         } else {
@@ -1248,6 +1250,8 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             }
             if (stop_req()) { stopped = true; break; }
         }
+        e.img_active = false;
+        e.img_next = 0;
         const double pp_ms = (now_s() - t0) * 1000.0;
         if (stopped) {
             if (e.pp_on) e.pp_end();
@@ -1420,6 +1424,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         }
         const double tg_ms = (now_s() - tg0) * 1000.0;
         add_ckpt(mtp_live && have_prev);  // end of generation (covers the prompt and every token fed back)
+        if (e.pp_on) e.pp_end();
         // DONE ... <expert_hits> <expert_lookups> <pred_drafted> <pred_accepted>  (the two last fields: tokens proposed from the request's
         // `predict=` ids and how many of them the target accepted; history-lookup drafts are counted on stderr)
         std::printf("DONE %d %d %.2f %.2f %s %llu %llu %d %llu %llu %llu %llu\n", gen_cnt, n, pp_ms, tg_ms, finish, mtp_accepted, mtp_drafted, reused,
