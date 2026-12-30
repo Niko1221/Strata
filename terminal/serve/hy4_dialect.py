@@ -85,7 +85,21 @@ KEY_TAGS = tuple(f"<arg_key{s}>" for s in HYTK_SUFFIXES)
 KEY_END_TAGS = tuple(f"</arg_key{s}>" for s in HYTK_SUFFIXES)
 VAL_TAGS = tuple(f"<arg_value{s}>" for s in HYTK_SUFFIXES)
 VAL_END_TAGS = tuple(f"</arg_value{s}>" for s in HYTK_SUFFIXES)
-TURN_TAGS = tuple(f"<｜hy_{p}{s}｜>" for s in HYTK_SUFFIXES for p in ("start", "middle", "pad", "end"))
+TURN_TAGS = (
+    tuple(f"<｜hy_{p}{s}｜>" for s in HYTK_SUFFIXES for p in ("start", "middle", "pad", "end"))
+    + tuple(f"<｜reasoning_mode{s}｜>" for s in HYTK_SUFFIXES)
+    + tuple(f"<｜hy_image▁{p}{s}｜>" for s in HYTK_SUFFIXES for p in ("start", "end", "pad", "newline"))
+    + tuple(f"<｜hy_video▁{p}{s}｜>" for s in HYTK_SUFFIXES for p in ("start", "end", "pad"))
+    + tuple(f"<tool_response{s}>" for s in HYTK_SUFFIXES)
+    + tuple(f"</tool_response{s}>" for s in HYTK_SUFFIXES)
+    + (
+        "<｜hy_EOT｜>",
+        "<｜hy_fim▁hole｜>",
+        "<｜hy_fim▁begin｜>",
+        "<｜hy_fim▁end｜>",
+        "<｜hy_place▁holder▁no▁120009｜>",
+    )
+)
 
 #: the tags each state looks for (anything else is text; a `<` in a value is part of the value)
 _TAGS = {
@@ -96,10 +110,35 @@ _TAGS = {
     "value": VAL_END_TAGS,
     "args": (*KEY_TAGS, *CALL_END_TAGS),
 }
+_TAGS_NO_TOOLS_TEXT = (*THINK_TAGS, *THINK_END_TAGS, *TURN_TAGS)
 _MAX_TAG = max(len(t) for ts in _TAGS.values() for t in ts)
 
 _HYTK_VAR_RE = re.compile(r"""set\s+HYTK\s*=\s*(['"])(.*?)\1""")
 _SUFFIX_NORM_RE = re.compile(r":(?:6124c78e|opensource)(?=[>｜])")
+_EFFORT_ALLOWLIST_RE = re.compile(r"reasoning_effort\s+not\s+in\s*[\[\(]([^\]\)]+)[\]\)]")
+_EFFORT_ORDER = ("no_think", "low", "medium", "high", "max")
+
+
+def detect_allowed_efforts(template_source: str | None) -> tuple[str, ...]:
+    """Return the canonical ordered tuple of `reasoning_effort` values accepted by a Hy4 template.
+    Parses the template's `reasoning_effort not in [...]` allowlist rather than scanning bare substrings:
+    - Official `tencent/Hy4.1-flash` / `ISTA-DASLab` / `Xylolabs`: `('no_think', 'high')`
+    - `AngelSlim/Hy4.1-flash-GGUF`: `('no_think', 'low', 'high', 'max')`
+    - Legacy Hy4.0: `('no_think', 'high', 'max')`"""
+    if not template_source:
+        return ("no_think", "high")
+    m = _EFFORT_ALLOWLIST_RE.search(template_source)
+    if m is not None:
+        found = set(re.findall(r"""['"]([a-z_]+)['"]""", m.group(1)))
+        ordered = tuple(e for e in _EFFORT_ORDER if e in found)
+        if ordered:
+            return ordered
+    found = {"no_think", "high"}
+    if "'low'" in template_source or '"low"' in template_source:
+        found.add("low")
+    if "'max'" in template_source or '"max"' in template_source:
+        found.add("max")
+    return tuple(e for e in _EFFORT_ORDER if e in found)
 
 
 def detect_suffix(template_source: str | None) -> str:
@@ -127,7 +166,7 @@ def normalize_control_tag(tag: str, target_suffix: str = "") -> str:
 class Hy4Dialect:
     """Stateful: one per reply. Accepts both `:6124c78e` (GGUF) and `:opensource` (HF base) markers seamlessly."""
 
-    def __init__(self):
+    def __init__(self, *, parse_tools: bool = True):
         self.state = "text"
         self.buf = ""
         self.name = ""
@@ -135,6 +174,7 @@ class Hy4Dialect:
         self.key = ""
         self.opened = False
         self.calls = 0
+        self.parse_tools = parse_tools
 
     # ------------------------------------------------------------------ helpers
     def _open(self) -> str:
@@ -165,7 +205,7 @@ class Hy4Dialect:
         self.buf += text
         out: list[str] = []
         while True:
-            tags = _TAGS[self.state]
+            tags = _TAGS_NO_TOOLS_TEXT if (self.state == "text" and not self.parse_tools) else _TAGS[self.state]
             i, tag, hold = self._split(tags)
             if tag is None:
                 end = len(self.buf) if (hold < 0 or final) else hold
@@ -258,15 +298,17 @@ EFFORT = {
 }
 
 
-def normalize_effort(value, *, allow_max: bool = True) -> str:
+def normalize_effort(value, *, allow_max: bool = True, allow_low: bool = False) -> str:
     """Clamp any client reasoning_effort / thinking_mode into Hy4's valid template modes.
-    Official Hy4.1-Flash `chat_template.jinja` strictly accepts ONLY `'high'` and `'no_think'`
-    (`allow_max=False`); legacy Hy4.0 templates also accept `'max'` (`allow_max=True`)."""
+    Official Hy4.1-Flash templates may accept {'high', 'no_think'}, {'max', 'high', 'no_think'},
+    or {'max', 'high', 'low', 'no_think'} (detected per template via allow_max / allow_low)."""
     if value is False:
         return "no_think"
     if value is True or value is None or value == "":
         return DEFAULT_REASONING_EFFORT
     key = str(value).strip().lower()
+    if allow_low and key in ("low", "minimal", "min"):
+        return "low"
     if key in EFFORT:
         mapped = EFFORT[key]
         if mapped is None:
@@ -284,10 +326,10 @@ def preserved_thinking_default(tools=None, reasoning_effort: str = DEFAULT_REASO
     return bool(tools)
 
 
-def template_kwargs(kwargs: dict, *, tools=None, allow_max: bool = True) -> dict:
+def template_kwargs(kwargs: dict, *, tools=None, allow_max: bool = True, allow_low: bool = False) -> dict:
     """The kwargs the Hy4 template reads, from the ones the frontends build (they say `enable_thinking: false` or `reasoning_effort: <level>`): thinking off is
     reasoning_effort=no_think; any external client effort (none, off, minimal, low, medium, xhigh, ...) is clamped before chat_template.jinja runs so
-    Hy4.1-Flash's strict {'high', 'no_think'} template never raises."""
+    strict Hy4 templates never raise."""
     out = dict(kwargs)
     if "thinking_mode" in out:
         tm = out.pop("thinking_mode")
@@ -296,7 +338,7 @@ def template_kwargs(kwargs: dict, *, tools=None, allow_max: bool = True) -> dict
     if out.get("enable_thinking") is False:
         out["reasoning_effort"] = "no_think"
     elif out.get("reasoning_effort") not in (None, ""):
-        out["reasoning_effort"] = normalize_effort(out["reasoning_effort"], allow_max=allow_max)
+        out["reasoning_effort"] = normalize_effort(out["reasoning_effort"], allow_max=allow_max, allow_low=allow_low)
     else:
         out.pop("reasoning_effort", None)
     if out.get("reasoning_effort") == "no_think":

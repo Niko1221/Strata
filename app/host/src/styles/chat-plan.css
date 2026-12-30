@@ -1,0 +1,277 @@
+/* One quiet current action directly above the input. The disclosure opens within the composer. */
+.plan-dock {
+  container: plan / inline-size;
+  background: var(--st-stage-bg, var(--st-surface));
+  border-radius: var(--st-r-md);
+  color: var(--st-ink-muted);
+  font-size: var(--st-fs-sm);
+  margin: 0 0 4px;
+  min-width: 0;
+}
+.plan-dock__line,
+.plan-dock__toggle,
+.plan-record > summary,
+.plan-goal > summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.plan-dock__toggle,
+.plan-add-detail,
+.queued-edit {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  border-radius: var(--st-r-item);
+}
+.plan-dock__toggle {
+  flex: 1;
+  padding: 6px 14px;
+  min-height: 34px;
+  text-align: start;
+}
+.plan-dock__count {
+  color: var(--st-ink-soft);
+  font-weight: 500;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.plan-dock__step,
+.plan-record > summary > span {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.plan-dock__toggle svg,
+.plan-record > summary svg { flex: none; }
+.plan-dock__toggle svg:last-child { margin-inline-start: auto; }
+.plan-dock__toggle[aria-expanded=true] svg:last-child { transform: rotate(180deg); }
+.plan-dock__toggle[aria-expanded=true] .plan-dock__step {
+  color: var(--st-ink-soft);
+  font-weight: 500;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+.plan-dock__line > .st-btn { flex: none; min-height: 32px; padding-inline: 8px; }
+@container plan (max-width: 355px) {
+  .plan-dock__line:has(.st-btn) .plan-dock__toggle {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 13px;
+    row-gap: 0;
+  }
+  .plan-dock__line:has(.st-btn) .plan-dock__toggle svg:first-child { display: none; }
+  .plan-dock__count { overflow: hidden; text-overflow: ellipsis; }
+  .plan-dock__line:has(.st-btn) .plan-dock__step { grid-row: 2; }
+  .plan-dock__line > .st-btn { max-width: 48%; white-space: normal; height: auto; }
+}
+.plan-dock__toggle:hover,
+.plan-add-detail:hover,
+.queued-edit:hover { background: var(--st-fill-hover); color: var(--st-ink); }
+.plan-dock[data-open=true] {
+  background: var(--st-surface);
+  box-shadow: inset 0 0 0 1px var(--st-hairline-strong), inset 0 2px var(--st-specular-soft);
+  margin-bottom: 8px;
+}
+.plan-dock__body {
+  max-height: min(32dvh, 300px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 4px 14px 8px;
+  scroll-padding-block: 8px;
+  border-top: 1px solid var(--st-line-soft);
+  overflow-wrap: anywhere;
+}
+
+.plan-dock .goalbar {
+  margin: 6px 0 0;
+  padding: 5px 0 0;
+  border: none;
+  border-top: 1px solid var(--st-line-soft);
+  border-radius: 0;
+  background: transparent;
+}
+
+/* Proposed plans use the text column. No second surface around the conversation. */
+.chatcol .st-bubble .plan-review {
+  padding: 0;
+  margin: 0;
+  background: transparent;
+  box-shadow: none;
+  border: 0;
+  max-width: min(100%, max(58ch, var(--st-measure)));
+  font-size: var(--st-fs-md);
+}
+:is(.plan-review, .plan-panel) .plan__head {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 0;
+  font-size: var(--st-fs-sm);
+}
+.plan-review .plan__head b {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--st-ink-muted);
+  font-weight: 500;
+  font-size: inherit;
+}
+.plan-review .plan__head > span { font-weight: 400; }
+.plan-review .plan__head > span::before {
+  content: '';
+  display: inline-block;
+  width: 3px;
+  height: 3px;
+  border-radius: 50%;
+  margin-inline-end: 8px;
+  vertical-align: middle;
+  background: currentColor;
+  opacity: .55;
+}
+.chatcol .st-bubble .plan-review h3.plan-title,
+.plan-panel .plan__goal {
+  margin: 12px 0 4px;
+  font-size: clamp(16px, calc(var(--st-content-fs, 17px) + 1px), 22px);
+  font-weight: 600;
+  color: var(--st-ink);
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+.chatcol .st-msg .st-bubble :is(.plan-record, .plan-review) .plan__steps,
+.plan-dock .plan__steps,
+.plan-panel .plan__steps {
+  display: grid;
+  min-width: 0;
+  gap: 0;
+  max-width: none;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+:is(.plan-review, .plan-dock, .plan-record, .plan-panel) .plan__step {
+  grid-template-columns: 16px minmax(0, 1fr);
+  gap: 12px;
+  padding: 8px 0;
+}
+:is(.plan-review, .plan-dock, .plan-record, .plan-panel) .plan__no {
+  width: 16px;
+  height: 20px;
+  font-variant-numeric: tabular-nums;
+  font-size: var(--st-fs-sm);
+  font-weight: 500;
+  border: none;
+  background: none;
+}
+:is(.plan-dock, .plan-panel, .plan-record) .plan__step[data-state=done] .plan__no { color: var(--st-ink-muted); }
+:is(.plan-dock, .plan-panel) .plan__step[data-state=running] .plan__no {
+  background: transparent;
+  color: var(--st-ink);
+  font-weight: 650;
+}
+:is(.plan-review, .plan-dock, .plan-record, .plan-panel) .plan__text {
+  color: var(--st-ink-soft);
+  font-size: var(--st-fs-md);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.plan-review .plan__text { font-size: max(15px, calc(var(--st-content-fs, 17px) - 1px)); }
+.plan-review .plan__step .plan__no { height: max(22px, calc((var(--st-content-fs, 17px) - 1px) * 1.45)); }
+:is(.plan-dock, .plan-panel) .plan__step[data-state='running'] .plan__text { color: var(--st-ink); font-weight: 600; }
+:is(.plan-review, .plan-dock, .plan-record, .plan-panel) .plan__text small {
+  font-size: var(--st-fs-sm);
+  margin-top: 2px;
+  line-height: 1.45;
+  color: var(--st-ink-muted);
+}
+.plan-review .plan-decision { border-top: 1px solid var(--st-line-soft); margin-top: 8px; padding-top: 12px; }
+.chatcol .st-msg .plan-review :is(.plan__note, .plan-goal p) {
+  padding: 0;
+  margin: 0 0 12px;
+  font-size: var(--st-fs-sm);
+  color: var(--st-ink-muted);
+  line-height: 1.45;
+}
+.plan-review .plan__acts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+.plan-review .st-btn {
+  min-height: 36px;
+  font-size: var(--st-fs-sm);
+  font-weight: 500;
+  height: auto;
+  white-space: normal;
+  padding: 8px 12px;
+}
+.plan-review .st-btn--primary { font-weight: 600; }
+.plan-goal, .plan-record { font-size: var(--st-fs-sm); color: var(--st-ink-muted); }
+.plan-goal { margin-top: 8px; }
+.plan-goal summary,
+.plan-record summary {
+  min-height: 32px;
+  width: fit-content;
+  max-width: 100%;
+  cursor: pointer;
+  list-style: none;
+  border-radius: 6px;
+}
+:is(.plan-goal,.plan-record) summary::-webkit-details-marker { display: none; }
+:is(.plan-goal,.plan-record) summary:hover { color: var(--st-ink); }
+:is(.plan-goal,.plan-record):not([open]) summary svg:last-child { transform: rotate(-90deg); }
+
+/* Keep editable execution details with the step they belong to. */
+.plan-review .plan__edit { padding: 12px 0 16px; gap: 12px; }
+.plan-review .plan__edit > .st-btn { align-self: flex-start; margin-inline-start: 24px; }
+.plan-review .plan__row { grid-template-columns: 16px minmax(0, 1fr) 32px; align-items: start; gap: 8px; }
+.plan-review .plan__fields { display: grid; min-width: 0; gap: 4px; }
+.plan-review .plan__row .st-input {
+  width: 100%;
+  min-width: 0;
+  min-height: 34px;
+  padding: 6px 10px;
+  font-family: var(--st-font);
+  font-size: var(--st-fs-md);
+  field-sizing: content;
+  resize: vertical;
+  height: auto;
+  line-height: 1.4;
+  max-height: 8em;
+}
+@supports (field-sizing: content) {
+  .plan-review .plan__row .st-input { resize: none; }
+}
+.plan-review .plan__row .plan__detail { font-size: var(--st-fs-sm); color: var(--st-ink-soft); }
+.plan-review .plan__row .plan__no { margin-top: 8px; }
+.plan-review .plan__row .st-btn--icon { width: 32px; padding: 4px; }
+.plan-review .plan-problem { color: var(--st-danger); font-size: var(--st-fs-sm); }
+.plan-add-detail,
+.queued-edit { color: var(--st-ink-muted); padding: 4px 6px; width: fit-content; min-height: 28px; font-size: var(--st-fs-sm); }
+.chatcol .queued .queued__bubble { overflow-wrap: anywhere; white-space: pre-wrap; }
+.queued .queued__line { flex-wrap: wrap; justify-content: flex-end; gap: 4px; }
+.queued .queued__line .st-btn--icon { width: 28px; height: 28px; }
+.chatsplit .plan-panel .plan__head { margin: 20px 20px 0; }
+.plan-panel .plan__steps { padding: 6px 20px; }
+.plan-panel > .st-btn { margin-inline: 12px; }
+:is(.plan-dock__toggle, .plan-add-detail, .queued-edit, .plan-record summary, .plan-goal summary):focus-visible {
+  outline: 2px solid var(--st-focus);
+  outline-offset: 2px;
+}
+@media (prefers-reduced-motion: no-preference) {
+  :is(.plan-goal summary, .plan-record summary, .plan-dock__toggle) svg:last-child {
+    transition: transform var(--st-t-control) var(--st-ease-standard);
+  }
+  .plan-dock__toggle { transition: background-color var(--st-t-control) ease, color var(--st-t-control) ease; }
+}

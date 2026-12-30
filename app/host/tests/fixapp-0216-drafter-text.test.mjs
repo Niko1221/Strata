@@ -1,3 +1,4 @@
+// Acquisition scenarios use the separate explicit preparation operation. Ordinary Load is covered by local-launch tests.
 /**
  * FIX-APP-0216 A3: the drafter (DFlash2, about 1.2 GB) is fetched while a model loads (the first "Tune & start chatting" included). The step used to say only
  * "Applying your resource preference and loading the model..." (the page never drew `details`). Now the job says what is downloaded, in plain words, with the size
@@ -41,7 +42,7 @@ function fixture({ plan, steps = [] }) {
     async draftingPlan(options) { return plan(options, state); },
     async draftingFetch(options) {
       state.fetches += 1;
-      const snap = () => { const job = native.state().jobs.find(j => j.kind === 'load'); seen.push({ summary: job.summary, details: job.details }); };
+      const snap = () => { const job = native.state().jobs.find(j => j.kind === 'prepare-load'); seen.push({ summary: job.summary, details: job.details }); };
       snap();                                                       // the moment the fetch starts, before Control's first progress event
       for (const event of steps) { options.onEvent(event); snap(); }
       return { ok: true, event: 'result', pack: null, skipped: false };
@@ -88,7 +89,7 @@ test('a load that fetches the drafter says so at once, with the size, and keeps 
     { event: 'progress', step: 'Making the drafter ready for this engine…', done: 0, total: 0 }] });
   try {
     await f.native.refresh(true);
-    const job = await finish(f.native, f.native.operation('load', { model: 'ud_q4_k_xl', downloadDrafter: true }).id);
+    const job = await finish(f.native, f.native.operation('prepare-load', { model: 'ud_q4_k_xl', downloadDrafter: true }).id);
     assert.equal(job.state, 'done', job.error);
     assert.equal(f.state.fetches, 1);
     assert.deepEqual(f.seen[0], { summary: DRAFTER_DOWNLOAD_SUMMARY, details: '1.2 GB' }, 'before the first figure');
@@ -102,7 +103,7 @@ test('no size in the plan: the line is still there, without a figure', async () 
   const f = fixture({ plan: needs(undefined) });
   try {
     await f.native.refresh(true);
-    const job = await finish(f.native, f.native.operation('load', { model: 'ud_q4_k_xl', downloadDrafter: true }).id);
+    const job = await finish(f.native, f.native.operation('prepare-load', { model: 'ud_q4_k_xl', downloadDrafter: true }).id);
     assert.equal(job.state, 'done', job.error);
     assert.deepEqual(f.seen[0], { summary: DRAFTER_DOWNLOAD_SUMMARY, details: undefined });
   } finally { await f.native.close(); f.cleanup(); }
@@ -110,19 +111,18 @@ test('no size in the plan: the line is still there, without a figure', async () 
 
 test('the tuning card shows the step\'s details line, so the sizes of the drafter download are visible', async () => {
   const { readFileSync } = await import('node:fs');
-  const w = readFileSync(new URL('../src/components/GuidedSetup.tsx', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
-  assert.match(w, /<strong>\{tr\(tuneJob\.summary\)\}<\/strong>\{tr\(tuneJob\.details \?/);
+  const w = readFileSync(new URL('../src/components/NativeProgress.tsx', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+  assert.match(w, /detailsText = \[job.details/);
+  assert.match(w, /<pre [^>]+>\{detailsText\}/);
   const en = JSON.parse(readFileSync(new URL('../src/locales/fixa-en.json', import.meta.url), 'utf8'));
   assert.ok(Object.values(en).includes(DRAFTER_DOWNLOAD_SUMMARY), 'the summary is a catalog string, so it is translated');
-  const css = readFileSync(new URL('../src/styles/onboarding.css', import.meta.url), 'utf8');
-  assert.match(css, /\.onboard-tuning-status>small\.onboard-tuning-details\{display:block/, 'the details line is on its own line, not run into "Your choice"');
 });
 
 test('a load with the drafter already here never says it is downloading', async () => {
   const f = fixture({ plan: options => options.configPath ? { ok: true, serves: true, split: false, choice: 'dflash2', drafter: 'dflash2', needed: false, gb: 0, mtp_needed: false, line: 'Drafting: DFlash2' } : { ok: true, serves: true, choice: 'dflash2', split: false } });
   try {
     await f.native.refresh(true);
-    const job = await finish(f.native, f.native.operation('load', { model: 'ud_q4_k_xl', downloadDrafter: true }).id);
+    const job = await finish(f.native, f.native.operation('prepare-load', { model: 'ud_q4_k_xl', downloadDrafter: true }).id);
     assert.equal(job.state, 'done', job.error);
     assert.equal(f.state.fetches, 0);
     assert.notEqual(job.summary, DRAFTER_DOWNLOAD_SUMMARY);
