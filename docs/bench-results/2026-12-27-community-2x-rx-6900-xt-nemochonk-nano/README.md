@@ -86,7 +86,7 @@ Each card had 15.2 to 15.6 GiB in use after loading.
 | `NCX_MQA_R2=1` (#12018) | prompt attention over the int8 K/V in a one-wave kernel, laid out after #10118 |
 | `NCX_IDX_R2=1` (#12017) | the prompt's indexer scores in a one-wave kernel |
 | `NCX_PP_AUTO=1` | with the layer split, the prompt chunk follows the number of new tokens (512, 1,024 or 2,048 rows); this is most of the 4K gain since 12-28 |
-| `NCX_TRUNK_I8=1` with the `STRATA_DENSE_I8_*` settings above | **lossy**: the FP16 trunk products of prompt chunks run as row-scaled W8A8 int8 (`v_dot4`), both operands rotated by 256-wide Hadamard blocks first; products with K = 1536, 4096 or 12288 stay on FP16 because they carried the largest error. `_WPAD` keeps the int8 weight rows at a row stride that is an odd multiple of 128 bytes; `_REUSE` quantizes activations that several products share once (same bytes) |
+| `NCX_TRUNK_I8=1` with the `STRATA_DENSE_I8_*` settings above | **lossy**: the FP16 trunk products of prompt chunks run as row-scaled W8A8 int8 (`v_dot4`), both operands rotated by 256-wide Hadamard blocks first; products with K = 1536, 4096 or 12288 stay on FP16 because they carried the largest error. `_WPAD` keeps the int8 weight rows in a side buffer (same values); `_REUSE` quantizes activations that several products share once (same bytes) |
 | `NCX_PF_CPU=4` | while a prompt is read, an expert that is not in VRAM and serves at most 4 (token, expert) pairs of the chunk is computed by the CPU pool and not uploaded |
 | `NCX_EKV_DRM=1`, `NCX_EKV_REMAP=1` | elastic K/V follows the driver's memory counters and maps its chunks again after the driver moves buffers to system memory (garbled output at a nearly full card otherwise) |
 
@@ -114,7 +114,7 @@ In the engine log of a branch run, look for `KV cache type: q8_0`, one `NCX_MQA_
 
 `data/main-1card` (2026-12-27), `data/branch-1card-overlap` (2026-12-28, the earlier build), `data/branch-1card`, `data/branch-2cards-1`, `data/branch-2cards-2` (2026-12-30): the runner's
 `results.json`, `outputs.jsonl`, `config.json` and `README.md` unchanged, the server configuration with the model and build folders replaced by `MODELS/` and
-`BUILD/`, and the engine's log with the same replacements and the run folder as `RUN/`. `data/rocblas-tuning-gfx1030-5.6.0.txt` is the table the branch runs used.
+`BUILD/`, and the engine's log with the same replacements and the run folder as `RUN/`. In the 12-30 logs the `STRATA_DENSE_I8_WPAD=1` start line is shortened. `data/rocblas-tuning-gfx1030-5.6.0.txt` is the table the branch runs used.
 
 ## Earlier versions of this report
 

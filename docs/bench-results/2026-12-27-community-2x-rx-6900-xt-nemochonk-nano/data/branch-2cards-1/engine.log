@@ -80,7 +80,7 @@ prefill gemm: STRATA_DENSE_I8_SKIP_K: 3 K value(s) kept on FP16
 prefill gemm: the dense projections run as W8A8 int8 (STRATA_DENSE_I8=1: per-row weight and per-token activation scales, sdot4 128x128 kernel; activation slices of 1024 rows; STRATA_DENSE_I8_ROT=1: both operands rotated by H128 blocks along K)
 prefill gemm: STRATA_DENSE_I8 options: Hadamard block up to 256 (the largest of 512/256/128 dividing K), clipping search off
 prefill gemm: STRATA_DENSE_I8_QV2=1: the rotated quantization runs one wave per row (quant_rows_v2)
-prefill gemm: STRATA_DENSE_I8_WPAD=1: int8 weight rows in a side buffer, row stride an odd multiple of 128 bytes
+prefill gemm: STRATA_DENSE_I8_WPAD=1: int8 weight rows in a side buffer
 prefill gemm: STRATA_HC_QF: a product takes its activations already quantized by the caller (first T=1024 N=9216 K=3072)
 [kv] elastic pool shrink: hot slots 5246 -> 5233 (freed 0.031 GiB VRAM for KV growth)
 [kv] pos 1024: mapped 0.047 GiB of 0.39 GiB reserved; device used 15.44 GiB
