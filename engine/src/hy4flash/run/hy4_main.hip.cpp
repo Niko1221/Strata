@@ -457,6 +457,7 @@ int main(int argc, char** argv) {
     std::string parity_list;
     bool det_flag = true, want_margins = false;
     int ab_rounds = 0, trace_m = 0, trace_off = 0, trace_mut = -1, dump_layer_arg = -1;
+    int peer_device_arg = -1;
     bool ab_sab = false, alloc_only = false, knobs16 = false, dfly_warm = false;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -492,10 +493,11 @@ int main(int argc, char** argv) {
         else if (a == "--model" || a == "--native" || a == "--gguf") model = nxt();
         else if (a == "--max-context" || a == "--context") max_ctx = atoi(nxt().c_str());
         else if (a == "--pack" || a == "--draft-window") (void)nxt();
-        else if (a == "--resident-experts") { /* accepted for CLI parity with CUDA */ }
+        else if (a == "--resident-experts" || a == "--no-resident-experts") { /* accepted for CLI parity with CUDA */ }
         else if (a == "--parallel") { (void)nxt(); }
         else if (a == "--mtp") { draft = "mtp"; }
-        else if (a == "--gpu") gpu = atoi(nxt().c_str());
+        else if (a == "--gpu" || a == "--hy4-device") gpu = atoi(nxt().c_str());
+        else if (a == "--hy4-peer-device") peer_device_arg = atoi(nxt().c_str());
         else if (a == "--gpus" || a == "--devices") gpus_csv = nxt();
         else if (a == "--layer-split") layer_split = nxt();
         else if (a == "--draft") draft = nxt();
@@ -725,6 +727,10 @@ int main(int argc, char** argv) {
                     peer_devs.push_back(ids[k]);
             gpu = primary_gpu;
         }
+    }
+    if (peer_device_arg >= 0 && peer_device_arg != primary_gpu &&
+        std::find(peer_devs.begin(), peer_devs.end(), peer_device_arg) == peer_devs.end()) {
+        peer_devs.push_back(peer_device_arg);
     }
     if (gpu >= 0) HCK(hipSetDevice(gpu));
 #if HY4_CUDA

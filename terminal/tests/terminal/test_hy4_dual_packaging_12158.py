@@ -93,3 +93,16 @@ def test_hy4_gguf_version_banner_matches_target_and_check_program(tmp_path):
 
     assert _run_stub("strata-hy4-gguf 0.1.99") == (True, "")
     assert _run_stub("strata-hy4 0.1.99") == (False, shape_engine.NO_SHAPE_ANSWER)
+
+
+def test_hy4_cli_compat_kv_aliases_and_peer_device_flags():
+    """#12599 / #12583: strata-hy4-gguf accepts legacy `--kv int8/i8/q8/fp16` aliases and
+    strata-hy4 accepts `--hy4-peer-device` / `--hy4-device` / `--no-resident-experts`."""
+    repo = Path(__file__).resolve().parents[3]
+    kv_src = (repo / "engine" / "src" / "hy4flash_gguf" / "kv_cache.cu").read_text(encoding="utf-8")
+    for alias in ('"int8"', '"INT8"', '"i8"', '"I8"', '"q8"', '"q8_0"', '"fp16"', '"FP16"', '"f16"'):
+        assert alias in kv_src, f"missing KV alias {alias} in kv_cache.cu"
+    sq_src = (repo / "engine" / "src" / "hy4flash" / "run" / "hy4_main.hip.cpp").read_text(encoding="utf-8")
+    assert '"--hy4-peer-device"' in sq_src
+    assert '"--hy4-device"' in sq_src
+    assert '"--no-resident-experts"' in sq_src
