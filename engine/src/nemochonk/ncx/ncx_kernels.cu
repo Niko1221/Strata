@@ -2613,7 +2613,7 @@ void launch_gemv_iq_bf16(int code, const uint8_t* raw, const __nv_bfloat16* x, i
     }
 #else
     static const int iq_fp32 = std::getenv("NCX_IQ_FP32") ? std::atoi(std::getenv("NCX_IQ_FP32")) : 0;
-    if (!iq_fp32 && M >= 1 && M <= 8 && K <= 12288 && (K & 255) == 0) {
+    if (!iq_fp32 && M >= 1 && M <= 16 && K <= 12288 && (K & 255) == 0) {
         iqtrunk::launch_gemv_iq_q8_impl<__nv_bfloat16>(code, raw, x, M, N, K, act, cs, y, st);
         return;
     }
@@ -2628,7 +2628,7 @@ void launch_gemv_iq_f32(int code, const uint8_t* raw, const __nv_bfloat16* x, in
     if (hip_iq_on && hipiq::launch_gemv_iq_hip<false, float>(code, raw, x, M, N, K, 0.0f, y, st)) return;
 #else
     static const int iq_fp32 = std::getenv("NCX_IQ_FP32") ? std::atoi(std::getenv("NCX_IQ_FP32")) : 0;
-    if (!iq_fp32 && M >= 1 && M <= 8 && K <= 12288 && (K & 255) == 0) {
+    if (!iq_fp32 && M >= 1 && M <= 16 && K <= 12288 && (K & 255) == 0) {
         iqtrunk::launch_gemv_iq_q8_impl<float>(code, raw, x, M, N, K, false, 0.0f, y, st);
         return;
     }

@@ -1287,6 +1287,8 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         const double tg0 = now_s();
         unsigned long long pred_drafted = 0, pred_accepted = 0, look_drafted = 0, look_accepted = 0;
         unsigned long long mtp_drafted = 0, mtp_accepted = 0, mtp_used = 0, mtp_cycles = 0, mtp_emitted = 0;
+        unsigned long long wide_cycles = 0;
+        int wide_max_t_used = 0;
         // Speculative decode: lossless Target Direct Sample Match for sampled requests when enabled by arch default or NCX_SPEC_SAMPLED=1.
         // Lossless: each verified row calls the exact same target sampler/RNG as plain decode and stops at the first mismatch.
         if (g_serve_spec && (temp <= 0.f || e.acfg.spec_sampled)) {
@@ -1355,10 +1357,19 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                     break;
                 }
                 S.cfg.max_t = std::max(1, std::min(std::min(e.acfg.spec_max_t, e.Tmax), e.max_ctx - e.pos - 1));
+                const int default_wide_t = std::getenv("NCX_SPEC_WIDE_T") ? std::max(S.cfg.max_t, std::min(Spec2::MAX_T, std::atoi(std::getenv("NCX_SPEC_WIDE_T")))) : std::min(Spec2::MAX_T, HIST_SLOTS);
+                S.cfg.wide_max_t = std::max(S.cfg.max_t, std::min({default_wide_t, e.Tmax, e.max_ctx - e.pos - 1}));
                 // P08: gracefully end with finish="length" if elastic KV cannot grow further during decode.
-                if (e.kv_elastic && !e.ensure_kv_for(e.pos + S.cfg.max_t)) {
-                    if (!e.ensure_kv_for(e.pos + 1)) { finish = "length"; break; }
-                    S.cfg.max_t = 1;
+                if (e.kv_elastic) {
+                    const int eff_w = S.effective_wide_t();
+                    if (eff_w > S.cfg.max_t && !e.ensure_kv_for(e.pos + eff_w)) {
+                        S.cfg.wide_max_t = S.cfg.max_t;
+                    }
+                    if (!e.ensure_kv_for(e.pos + S.cfg.max_t)) {
+                        if (!e.ensure_kv_for(e.pos + 1)) { finish = "length"; break; }
+                        S.cfg.max_t = 1;
+                        S.cfg.wide_max_t = 1;
+                    }
                 }
                 bool stop = false;
                 const int n = spec2_cycle(S, y, step_budget, emitted, stop, row_sampler, prepare_sampler);
@@ -1384,6 +1395,8 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             mtp_used = S.st.used[2];
             mtp_cycles = S.st.plain + S.st.used[0] + S.st.used[1] + S.st.used[2];
             mtp_emitted = S.st.emitted;
+            wide_cycles = S.st.wide_cycles;
+            wide_max_t_used = S.st.wide_max_t_used;
             next = -1;
             if (gen_cnt >= max_new && std::strcmp(finish, "stop") != 0 && std::strcmp(finish, "stopped") != 0 && std::strcmp(finish, "hold") != 0) finish = "length";
         }
@@ -1414,6 +1427,8 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         if (look_drafted || pred_drafted)
             std::fprintf(stderr, "[ncx] spec: pred %llu/%llu accepted, lookup %llu/%llu accepted, %d tokens in %.0f ms\n", pred_accepted, pred_drafted, look_accepted, look_drafted,
                          gen_cnt, tg_ms);
+        if (wide_cycles)
+            std::fprintf(stderr, "[ncx] E9_WIDE_VERIFY wide_cycles=%llu max_t=%d\n", wide_cycles, wide_max_t_used);
         std::fflush(stdout);
     }
     rd.detach();

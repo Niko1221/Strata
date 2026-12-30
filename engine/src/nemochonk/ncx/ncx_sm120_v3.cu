@@ -75,13 +75,15 @@ struct V3State {
     bool ok_iq1 = false, ok_iq4 = false;
     bool ok_iq[6]{};
 
-    // Routed experts workspace (T <= 8, TOPK = 10, LAT = 768, IDIM = 4096)
-    int16_t* d_lat_q16 = nullptr;      // [8 * 768] (also aliased as int8_t* when use_q8)
-    v3::Q81Meta* d_lat_meta = nullptr; // [8 * 24]
-    float* d_up_f32 = nullptr;         // [80 * 4096]
-    int16_t* d_act_q16 = nullptr;      // [80 * 4096] (also aliased as int8_t* when use_q8)
-    v3::Q81Meta* d_act_meta = nullptr; // [80 * 128]
-    float* d_out_f32 = nullptr;        // [8 * 768]
+    // Routed experts workspace (single launch up to T <= 16 / 160 slots; T = 17..32 runs in two <= 16 chunks)
+    static constexpr int kMaxRoutedTokens = 16;
+    static constexpr int kMaxRoutedSlots = kMaxRoutedTokens * 10;
+    int16_t* d_lat_q16 = nullptr;      // [16 * 768] (also aliased as int8_t* when use_q8)
+    v3::Q81Meta* d_lat_meta = nullptr; // [16 * 24]
+    float* d_up_f32 = nullptr;         // [160 * 4096]
+    int16_t* d_act_q16 = nullptr;      // [160 * 4096] (also aliased as int8_t* when use_q8)
+    v3::Q81Meta* d_act_meta = nullptr; // [160 * 128]
+    float* d_out_f32 = nullptr;        // [16 * 768]
     void* d_xl_work[2] = {nullptr, nullptr};
     size_t xl_work_bytes = 0;
     int work_idx = 0;
@@ -401,13 +403,13 @@ bool v3_init(int device) {
         return false;
     }
 
-    g_v3.xl_work_bytes = v3::xl::work_bytes(768, 80, 8);
-    if (cudaMalloc(&g_v3.d_lat_q16,  8u * 768u * sizeof(int16_t)) != cudaSuccess ||
-        cudaMalloc(&g_v3.d_lat_meta, 8u * (768u / 32u) * sizeof(v3::Q81Meta)) != cudaSuccess ||
-        cudaMalloc(&g_v3.d_up_f32,   80u * 4096u * sizeof(float)) != cudaSuccess ||
-        cudaMalloc(&g_v3.d_act_q16,  80u * 4096u * sizeof(int16_t)) != cudaSuccess ||
-        cudaMalloc(&g_v3.d_act_meta, 80u * (4096u / 32u) * sizeof(v3::Q81Meta)) != cudaSuccess ||
-        cudaMalloc(&g_v3.d_out_f32,  8u * 768u * sizeof(float)) != cudaSuccess ||
+    g_v3.xl_work_bytes = v3::xl::work_bytes(768, V3State::kMaxRoutedSlots, V3State::kMaxRoutedTokens);
+    if (cudaMalloc(&g_v3.d_lat_q16,  static_cast<size_t>(V3State::kMaxRoutedTokens) * 768u * sizeof(int16_t)) != cudaSuccess ||
+        cudaMalloc(&g_v3.d_lat_meta, static_cast<size_t>(V3State::kMaxRoutedTokens) * (768u / 32u) * sizeof(v3::Q81Meta)) != cudaSuccess ||
+        cudaMalloc(&g_v3.d_up_f32,   static_cast<size_t>(V3State::kMaxRoutedSlots) * 4096u * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&g_v3.d_act_q16,  static_cast<size_t>(V3State::kMaxRoutedSlots) * 4096u * sizeof(int16_t)) != cudaSuccess ||
+        cudaMalloc(&g_v3.d_act_meta, static_cast<size_t>(V3State::kMaxRoutedSlots) * (4096u / 32u) * sizeof(v3::Q81Meta)) != cudaSuccess ||
+        cudaMalloc(&g_v3.d_out_f32,  static_cast<size_t>(V3State::kMaxRoutedTokens) * 768u * sizeof(float)) != cudaSuccess ||
         cudaMalloc(&g_v3.d_xl_work[0], g_v3.xl_work_bytes) != cudaSuccess ||
         cudaMalloc(&g_v3.d_xl_work[1], g_v3.xl_work_bytes) != cudaSuccess ||
         cudaMalloc(&g_v3.d_sg_q16,   8u * 12288u * sizeof(int16_t)) != cudaSuccess ||
@@ -444,19 +446,33 @@ bool v3_launch_routed_experts(int c1, int c2,
                               float clamp_scale,
                               void* d_zroute_bf16,
                               cudaStream_t st) {
-    if (!g_v3.ready || T < 1 || T > 8 || !d_w1_ptrs || !d_w2_ptrs || !d_ids || !d_wts ||
+    if (!g_v3.ready || T < 1 || T > 32 || !d_w1_ptrs || !d_w2_ptrs || !d_ids || !d_wts ||
         !d_latent_bf16 || !d_zroute_bf16) {
         return false;
     }
     v3::iqd::Format f1{}, f2{};
     if (!to_v3_iq_fmt(c1, f1) || !to_v3_iq_fmt(c2, f2)) return false;
 
-    if (g_v3.use_q8) {
-        return run_routed_typed<int8_t, v3::ActQ81>(f1, f2, d_w1_ptrs, d_w2_ptrs, d_ids, d_wts,
-                                                    d_latent_bf16, T, clamp_scale, d_zroute_bf16, st);
+    const auto* lat_bf = reinterpret_cast<const __nv_bfloat16*>(d_latent_bf16);
+    auto* out_bf = reinterpret_cast<__nv_bfloat16*>(d_zroute_bf16);
+    for (int t0 = 0; t0 < T; t0 += V3State::kMaxRoutedTokens) {
+        const int tc = (T - t0 < V3State::kMaxRoutedTokens) ? (T - t0) : V3State::kMaxRoutedTokens;
+        const bool ok = g_v3.use_q8
+            ? run_routed_typed<int8_t, v3::ActQ81>(f1, f2, d_w1_ptrs, d_w2_ptrs,
+                                                   d_ids + static_cast<size_t>(t0) * 10u,
+                                                   d_wts + static_cast<size_t>(t0) * 10u,
+                                                   lat_bf + static_cast<size_t>(t0) * 768u,
+                                                   tc, clamp_scale,
+                                                   out_bf + static_cast<size_t>(t0) * 768u, st)
+            : run_routed_typed<int16_t, v3::ActQ16>(f1, f2, d_w1_ptrs, d_w2_ptrs,
+                                                    d_ids + static_cast<size_t>(t0) * 10u,
+                                                    d_wts + static_cast<size_t>(t0) * 10u,
+                                                    lat_bf + static_cast<size_t>(t0) * 768u,
+                                                    tc, clamp_scale,
+                                                    out_bf + static_cast<size_t>(t0) * 768u, st);
+        if (!ok) return false;
     }
-    return run_routed_typed<int16_t, v3::ActQ16>(f1, f2, d_w1_ptrs, d_w2_ptrs, d_ids, d_wts,
-                                                 d_latent_bf16, T, clamp_scale, d_zroute_bf16, st);
+    return true;
 }
 
 bool v3_launch_iq_single_bf16(int code, const uint8_t* raw, const void* x_bf16,

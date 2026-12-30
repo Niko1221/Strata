@@ -221,7 +221,7 @@ static uint16_t f2bf(float f) {
 namespace {
 
 constexpr int H = 3072, R = 3, VOCAB = 262144, LAT = 768, IDIM = 4096, NEXP = 512, TOPK = 10;
-constexpr int HIST_SLOTS = 8;  // nc-fastmtp: verify windows of up to 8 rows
+constexpr int HIST_SLOTS = 32;  // E9: lossless speculative verify windows of up to 32 rows
 constexpr int GDP_HEADS = 24, GDP_QK = 128, GDP_V = 64, GDP_HH = 3;
 constexpr int DQ = GDP_HEADS * GDP_QK, DK = GDP_HEADS * GDP_HH * GDP_QK, DV = GDP_HEADS * GDP_HH * GDP_V, DG = GDP_HEADS * GDP_V;
 constexpr int DD = GDP_HEADS, DB = GDP_HEADS * GDP_HH;
@@ -1575,6 +1575,14 @@ struct Engine {
 #endif
     }
     void bf16_linear(const bf16* x, const bf16* w, bf16* y, int M, int N, int K) {
+        // E9: keep wide verify windows (T = 9..32) 0-ULP bit-identical to T = 1 row-invariant GEMV.
+        if (record_hist && M > 8) {
+            for (int r0 = 0; r0 < M; r0 += 8) {
+                const int mm = std::min(8, M - r0);
+                bf16_linear(x + (size_t)r0 * K, w, y + (size_t)r0 * N, mm, N, K);
+            }
+            return;
+        }
 #if defined(STRATA_USE_HIP)
         static const bool hip_f16_bf = !(std::getenv("NCX_F16_TRUNK") && std::atoi(std::getenv("NCX_F16_TRUNK")) == 0);
         if (hip_f16_bf && arch.cls == ncx::ArchClass::RDNA2 && M > 8 && M <= Tcap && xs.h && (K & 7) == 0 && (size_t)N * (size_t)K <= wscratch_elems) {
@@ -1608,6 +1616,13 @@ struct Engine {
         nc_bf16_linear(cb, x, w, y, M, N, K, st, sc ? sc : trunk_f32_scratch(N, K, M));
     }
     void bf16_linear(const bf16* x, const bf16* w, float* y, int M, int N, int K) {
+        if (record_hist && M > 8) {
+            for (int r0 = 0; r0 < M; r0 += 8) {
+                const int mm = std::min(8, M - r0);
+                bf16_linear(x + (size_t)r0 * K, w, y + (size_t)r0 * N, mm, N, K);
+            }
+            return;
+        }
         nc_bf16_linear_f32(cb, x, w, y, M, N, K, st, bf16_f32_scratch(w, M, N, K, false));
     }
 
@@ -1712,6 +1727,23 @@ struct Engine {
     }
     // y[M,N] (bf16) = W x[M,K]
     void qlin(const QLin& w, const bf16* x, int M, bf16* y) {
+        if (record_hist && M > 8) {
+#if !defined(STRATA_USE_HIP)
+            // E9: CUDA IQ trunk GEMV supports MT=16 single-pass weight reads (0-ULP bit-exact with M=1).
+            if (w.is_iq() && !w.bf) {
+                for (int r0 = 0; r0 < M; r0 += 16) {
+                    const int mm = std::min(16, M - r0);
+                    ncx::launch_gemv_iq_bf16(w.code, w.raw, x + (size_t)r0 * w.K, mm, w.N, w.K, false, CLAMP, y + (size_t)r0 * w.N, st);
+                }
+                return;
+            }
+#endif
+            for (int r0 = 0; r0 < M; r0 += 8) {
+                const int mm = std::min(8, M - r0);
+                qlin(w, x + (size_t)r0 * w.K, mm, y + (size_t)r0 * w.N);
+            }
+            return;
+        }
         if (w.bf) { bf16_linear(x, w.bf, y, M, w.N, w.K); return; }
         if (w.is_iq()) {
             if (M <= 8) {
@@ -1767,6 +1799,22 @@ struct Engine {
     }
     // y = W relu2(x): the activation of the shared / dense expert middle layer fused into the GEMV when possible
     void qlin_act(const QLin& w, bf16* x, int M, bf16* y) {
+        if (record_hist && M > 8) {
+#if !defined(STRATA_USE_HIP)
+            if (w.is_iq()) {
+                for (int r0 = 0; r0 < M; r0 += 16) {
+                    const int mm = std::min(16, M - r0);
+                    ncx::launch_gemv_iq_bf16(w.code, w.raw, x + (size_t)r0 * w.K, mm, w.N, w.K, true, CLAMP, y + (size_t)r0 * w.N, st);
+                }
+                return;
+            }
+#endif
+            for (int r0 = 0; r0 < M; r0 += 8) {
+                const int mm = std::min(8, M - r0);
+                qlin_act(w, x + (size_t)r0 * w.K, mm, y + (size_t)r0 * w.N);
+            }
+            return;
+        }
         if (w.is_iq()) {
             if (M <= 8) {
                 if (sm120_v3_trunk_on &&
@@ -1841,6 +1889,22 @@ struct Engine {
     }
     // y[M,N] (float) = W x[M,K]
     void qlin_f32(const QLin& w, const bf16* x, int M, float* y) {
+        if (record_hist && M > 8) {
+#if !defined(STRATA_USE_HIP)
+            if (w.is_iq() && !w.bf) {
+                for (int r0 = 0; r0 < M; r0 += 16) {
+                    const int mm = std::min(16, M - r0);
+                    ncx::launch_gemv_iq_f32(w.code, w.raw, x + (size_t)r0 * w.K, mm, w.N, w.K, y + (size_t)r0 * w.N, st);
+                }
+                return;
+            }
+#endif
+            for (int r0 = 0; r0 < M; r0 += 8) {
+                const int mm = std::min(8, M - r0);
+                qlin_f32(w, x + (size_t)r0 * w.K, mm, y + (size_t)r0 * w.N);
+            }
+            return;
+        }
         if (w.bf) { bf16_linear(x, w.bf, y, M, w.N, w.K); return; }
         if (w.is_iq()) {
             if (M <= 8) {
@@ -2672,7 +2736,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     d_idx_scores = dalloc<float>(idx_scores_elems);
     idx_topk_scratch_words = std::max<size_t>((size_t)2052 + (size_t)max_ctx, (size_t)8 * (2048 + 8 + 2 * 256));
     d_idx_topk_scratch = dalloc<uint32_t>(idx_topk_scratch_words);
-    logit_rows = want_golden ? std::min(Tmax, 128) : 8;
+    logit_rows = want_golden ? std::min(Tmax, 128) : ((arch.vram_bytes >= (20ull << 30) && Tmax >= 16) ? 16 : 8);
     d_logits = dalloc<float>((size_t)logit_rows * VOCAB);
     d_xh = dalloc<float>((size_t)8 * 12288);
     wscratch_elems = std::max<size_t>(wscratch_elems, 1);
@@ -6567,12 +6631,23 @@ void Engine::run_gdp(Layer& l, int T, bool skip_wo) {
         if (g.split_in) {
             static const bool gdp6_on = (!std::getenv("NCX_HIP_GDP6") || std::atoi(std::getenv("NCX_HIP_GDP6")) != 0) &&
                                         (!std::getenv("NCX_HIP_IQ") || std::atoi(std::getenv("NCX_HIP_IQ")) != 0);
-            if (gdp6_on && !(sm120_v3_trunk_on && T <= 8) && !(sm120_iq_single_on && (T == 1 || T == 4 || T == 8)) && T <= 8 && g.w_in_parts[0].is_iq() && g.w_in_parts[1].is_iq() && g.w_in_parts[2].is_iq() &&
+            if (gdp6_on && !(sm120_v3_trunk_on && T <= 8) && !(sm120_iq_single_on && (T == 1 || T == 4 || T == 8)) &&
+                (T <= 8 || (record_hist && T <= HIST_SLOTS)) &&
+                g.w_in_parts[0].is_iq() && g.w_in_parts[1].is_iq() && g.w_in_parts[2].is_iq() &&
                 g.w_in_parts[3].is_iq() && g.w_in_parts[4].bf && g.w_in_parts[5].bf) {
                 const int codes[4] = {g.w_in_parts[0].code, g.w_in_parts[1].code, g.w_in_parts[2].code, g.w_in_parts[3].code};
                 const uint8_t* raws[4] = {g.w_in_parts[0].raw, g.w_in_parts[1].raw, g.w_in_parts[2].raw, g.w_in_parts[3].raw};
                 const int ns[4] = {DQ, DK, DV, DG};
-                ncx::launch_gdp_in_iq6(codes, raws, ns, g.w_in_parts[4].bf, DD, g.w_in_parts[5].bf, DB, d_normed, T, H, dst, st);
+#if defined(STRATA_USE_HIP)
+                const int step_g6 = 8;
+#else
+                const int step_g6 = 16;
+#endif
+                for (int r0 = 0; r0 < T; r0 += step_g6) {
+                    const int mm = std::min(step_g6, T - r0);
+                    ncx::launch_gdp_in_iq6(codes, raws, ns, g.w_in_parts[4].bf, DD, g.w_in_parts[5].bf, DB,
+                                           d_normed + (size_t)r0 * H, mm, H, dst + (size_t)r0 * GDP_FUSED, st);
+                }
             } else
             if (T == 1) {
                 qlin(g.w_in_parts[0], d_normed, 1, dst);
@@ -6834,12 +6909,21 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
                 dyn_tile = std::max(base_tile, (int)std::min<size_t>((size_t)T, fit));
                 if (dyn_tile > base_tile && dyn_tile >= 32) dyn_tile = std::max(base_tile, dyn_tile & ~31);
             }
+            // E9: wide verify windows (T = 9..32) use <= 8-row indexer/topk slices so sparse selection is 0-ULP identical to T = 1.
+            if (record_hist && T > 8) dyn_tile = std::min(dyn_tile, 8);
             static const bool idx_fast = !std::getenv("NCX_IDX_FAST") || std::atoi(std::getenv("NCX_IDX_FAST")) != 0;
             const int smv = nc_device_sm_version(0);
             const bool eff_ikc_is_host = kv_stream_on && (eff_ikc == d.ikc);
             for (int t0 = 0; t0 < T; t0 += dyn_tile) {
                 const int tc = std::min(dyn_tile, T - t0);
-                if (det_topk && idx_fast && tc >= 16 && p0 + t0 + tc >= 65536 &&
+                if (record_hist && T > 8 && sm120_idx_on && d.ikc_f16 != nullptr && (tc == 1 || tc == 4 || tc == 8) &&
+                    ncx::sm120::index_topk_fp16(d_idx_q + (size_t)t0 * IDX_HEADS * IDX_HD,
+                                                d_idx_w + (size_t)t0 * IDX_HEADS,
+                                                d.ikc_f16, p0 + t0, tc, DSA_TOPK, max_ctx,
+                                                d_idx_topk + (size_t)t0 * DSA_TOPK, st)) {
+                    continue;
+                }
+                if (det_topk && idx_fast && !record_hist && tc >= 16 && p0 + t0 + tc >= 65536 &&
                     ncx::launch_dsa_indexer_topk_filtered(d_idx_q + (size_t)t0 * IDX_HEADS * IDX_HD, d_idx_w + (size_t)t0 * IDX_HEADS,
                                                           eff_ikc, d_idx_scores, idx_scores_elems,
                                                           d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, IDX_HEADS, IDX_HD, DSA_TOPK, st)) {
@@ -6856,7 +6940,7 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
                                         !eff_ikc_is_host && smv >= 80, det_topk);
                 }
                 if (det_topk) {
-                    if (topk_fast && T <= 8 && ncx::launch_topk_par(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK,
+                    if (topk_fast && (T <= 8 || record_hist) && ncx::launch_topk_par(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK,
                                                                     d_idx_topk_scratch, idx_topk_scratch_words, st)) {}
                     else if (topk_fast) {
                         static const bool topk_mb = std::getenv("NCX_TOPK_MB") && std::atoi(std::getenv("NCX_TOPK_MB")) != 0;
@@ -6904,19 +6988,29 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
     const bool eff_kv_is_host = kv_stream_on && (eff_kc == d.kc || eff_vc == d.vc);
     static const bool mqa_wr = !std::getenv("NCX_MQA_WR") || std::atoi(std::getenv("NCX_MQA_WR")) != 0;
     if (use_planar) {
-        const bool ok_p = (kv_type == NcKvType::FP8)
-            ? ncx::sm120::kv_attention_fp8_planar(d_dsa_q, (const uint8_t*)d.kc, (const uint8_t*)d.vc,
-                                                  (const float*)d.ks, (const float*)d.vs,
-                                                  max_ctx, eff_sparse, DSA_TOPK, p0, T, d_dsa_o, st)
-            : ncx::sm120::kv_attention_q8_planar(d_dsa_q, (const int8_t*)d.kc, (const int8_t*)d.vc,
-                                                 d.ks, d.vs,
-                                                 max_ctx, eff_sparse, DSA_TOPK, p0, T, d_dsa_o, st);
-        if (!ok_p) {
-            std::fprintf(stderr, "[ncx-sm120] FATAL: planar %s DSA attention failed (p0=%d T=%d)\n",
-                         nc_kv_type_name(kv_type), p0, T);
-            std::exit(2);
+        const int step_p = (record_hist && T > 8) ? 8 : T;
+        for (int t0 = 0; t0 < T; t0 += step_p) {
+            const int tb = std::min(step_p, T - t0);
+            const bool ok_p = (kv_type == NcKvType::FP8)
+                ? ncx::sm120::kv_attention_fp8_planar(d_dsa_q + (size_t)t0 * ATT_HEADS * ATT_HD,
+                                                      (const uint8_t*)d.kc, (const uint8_t*)d.vc,
+                                                      (const float*)d.ks, (const float*)d.vs,
+                                                      max_ctx, eff_sparse ? eff_sparse + (size_t)t0 * DSA_TOPK : nullptr,
+                                                      DSA_TOPK, p0 + t0, tb,
+                                                      d_dsa_o + (size_t)t0 * ATT_HEADS * ATT_HD, st)
+                : ncx::sm120::kv_attention_q8_planar(d_dsa_q + (size_t)t0 * ATT_HEADS * ATT_HD,
+                                                     (const int8_t*)d.kc, (const int8_t*)d.vc,
+                                                     d.ks, d.vs,
+                                                     max_ctx, eff_sparse ? eff_sparse + (size_t)t0 * DSA_TOPK : nullptr,
+                                                     DSA_TOPK, p0 + t0, tb,
+                                                     d_dsa_o + (size_t)t0 * ATT_HEADS * ATT_HD, st);
+            if (!ok_p) {
+                std::fprintf(stderr, "[ncx-sm120] FATAL: planar %s DSA attention failed (p0=%d T=%d)\n",
+                             nc_kv_type_name(kv_type), p0 + t0, tb);
+                std::exit(2);
+            }
+            ++sm120_planar_kv_attn_hits;
         }
-        ++sm120_planar_kv_attn_hits;
     } else if (need_host_mqa_hot && T > 8) {
         // Fallback when 1-layer VRAM mirror did not fit (e.g., 1M ctx on 8 GB):
         // micro-batch through VRAM hot-page cache so adjacent prefill tokens share cached KV pages instead of
@@ -6944,6 +7038,24 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
                              d_dsa_o + (size_t)t0 * ATT_HEADS * ATT_HD,
                              d_split_o, d_split_ml, p0 + t0, tb, ATT_HEADS, ATT_HD, st, nullptr, kv_type, sm80);
         }
+    } else if (record_hist && T > 8) {
+        // E9: wide verify windows tile MQA in <= 8-token chunks so split-K reduction stays 0-ULP identical to T = 1.
+        const bool use_tc_mqa = !eff_kv_is_host && nc_device_sm_version(0) >= 80;
+        for (int t0 = 0; t0 < T; t0 += 8) {
+            const int tb = std::min(8, T - t0);
+            const size_t need_split_slots = (size_t)tb * 32;
+            if (!d_split_o || !d_split_ml || need_split_slots > split_slots_cap) {
+                std::fprintf(stderr, "[ncx] FATAL: MQA wide-verify split scratch insufficient (tb=%d, cap=%zu)\n", tb, split_slots_cap);
+                std::exit(2);
+            }
+            nc_mqa_attention(d_dsa_q + (size_t)t0 * ATT_HEADS * ATT_HD,
+                             eff_kc, eff_vc,
+                             eff_sparse ? eff_sparse + (size_t)t0 * DSA_TOPK : nullptr,
+                             DSA_TOPK,
+                             d_dsa_o + (size_t)t0 * ATT_HEADS * ATT_HD,
+                             d_split_o, d_split_ml, p0 + t0, tb, ATT_HEADS, ATT_HD, st, nullptr,
+                             kv_type, use_tc_mqa);
+        }
     } else if (!(mqa_wr && !eff_kv_is_host && kv_type == NcKvType::BF16 && T > 8 && ncx::launch_mqa_prefill_whole_row(d_dsa_q, (const bf16*)eff_kc, (const bf16*)eff_vc, eff_sparse, DSA_TOPK, d_dsa_o, p0, T, ATT_HEADS, nc_device_sm_version(0), st))) {
         const size_t need_split_slots = (T <= 8) ? (size_t)T * 32 : ((T <= 16 && p0 + T >= 512) ? (size_t)T * 4 : (size_t)T);
         if (!d_split_o || !d_split_ml || need_split_slots > split_slots_cap) {
@@ -6961,8 +7073,8 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
 }
 
 void Engine::forward(const int* ids, int T) {
-    if (pp_on && T <= 8) pp_end();  // decode steps / verify windows run on the captured graphs of the small scratch
-    if (T <= 8 && (d_tmp_kv_k || d_tmp_kv_ik)) {
+    if (pp_on && (T <= 8 || record_hist)) pp_end();  // decode steps / verify windows run on the captured graphs of the small scratch
+    if ((T <= 8 || record_hist) && (d_tmp_kv_k || d_tmp_kv_ik)) {
         CK(cudaStreamSynchronize(st));
         release_tmp_kv_mirror();
     }
@@ -7078,7 +7190,7 @@ void Engine::forward(const int* ids, int T) {
         // nc-fastmtp: the routed experts read the PRE-mixer residual (ShortcutMoE), so a decode window runs the mixer on a second stream
         // beside the router / host id round trip / experts / up projection (BW-big entry of the arch table; NCX_OVERLAP=0 turns it off)
         const bool ov = l.ffn == 2 && l.mixer && acfg.shortcut_overlap && st2 && T <= 8 && !prof && !sub_cb && !peer && ((!tier.full && !direct_pin_ok && !sm120_overlap_ok) || overlap_in_graphs);
-        const bool defer_pool = l.ffn == 2 && !tier.full && !direct_pin_ok && !sm120_overlap_ok && pool_overlap && !ov && (T <= 8 || (pp_defer && pp_cls_ok("NCX_PP_DEFER") && (std::getenv("NCX_PP_DEFER") || (double)arch.vram_bytes >= 7.5 * 1073741824.0))) && taps_dir.empty() && !sub_cb && !peer;
+        const bool defer_pool = l.ffn == 2 && !tier.full && !direct_pin_ok && !sm120_overlap_ok && pool_overlap && !ov && (T <= 8 || (!record_hist && pp_defer && pp_cls_ok("NCX_PP_DEFER") && (std::getenv("NCX_PP_DEFER") || (double)arch.vram_bytes >= 7.5 * 1073741824.0))) && taps_dir.empty() && !sub_cb && !peer;
         const bool near_res_p16 = !tier.full && !direct_pin_ok && !sm120_overlap_ok && tier.nhot_active > 0 && !pack.experts.empty() &&
                                   ((double)tier.nhot_active / (double)pack.experts.size() >= 0.98);
         const bool spec_active = spec_env_set ? spec_on : near_res_p16;
@@ -7225,7 +7337,7 @@ void Engine::forward(const int* ids, int T) {
                 }
 #endif
                 bool ran_sm120 = false;
-                if (tier.full && sm120_v3_routed_on && T <= 8 && d_sm120_w1_ptrs && d_sm120_w2_ptrs &&
+                if (tier.full && sm120_v3_routed_on && (T <= 8 || (record_hist && T <= HIST_SLOTS)) && d_sm120_w1_ptrs && d_sm120_w2_ptrs &&
                     (size_t)l.moe_slot < sm120_v3_layer_ok.size() && sm120_v3_layer_ok[(size_t)l.moe_slot]) {
                     const auto& dm = h_tab_meta[(size_t)l.moe_slot * NEXP];
                     ran_sm120 = ncx::sm120::v3_launch_routed_experts(
@@ -7245,8 +7357,21 @@ void Engine::forward(const int* ids, int T) {
                         layer_zs, d_topk_ids, d_topk_wts, d_latent, T, d_zroute, st);
                 }
                 if (!ran_sm120) {
-                    ncx::launch_routed_experts(d_exp + (size_t)l.moe_slot * NEXP, d_topk_ids, d_topk_wts, d_latent, T, TOPK, CLAMP, d_e8p, xs,
-                                               d_zroute, st);
+                    if (record_hist && T > 8) {
+                        // E9: wide verify chunks non-v3 routed experts in <= 8-token slices for 0-ULP parity with T = 1.
+                        for (int t0 = 0; t0 < T; t0 += 8) {
+                            const int tb = std::min(8, T - t0);
+                            ncx::launch_routed_experts(d_exp + (size_t)l.moe_slot * NEXP,
+                                                       d_topk_ids + (size_t)t0 * TOPK,
+                                                       d_topk_wts + (size_t)t0 * TOPK,
+                                                       d_latent + (size_t)t0 * LAT,
+                                                       tb, TOPK, CLAMP, d_e8p, xs,
+                                                       d_zroute + (size_t)t0 * LAT, st);
+                        }
+                    } else {
+                        ncx::launch_routed_experts(d_exp + (size_t)l.moe_slot * NEXP, d_topk_ids, d_topk_wts, d_latent, T, TOPK, CLAMP, d_e8p, xs,
+                                                   d_zroute, st);
+                    }
                 }
                 }
             } else if (defer_pool) {
@@ -7295,7 +7420,7 @@ void Engine::forward(const int* ids, int T) {
         if (l.ffn == 1) {
             if (!ffn_in_ready) nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, T, H, R, EPS, st, pack.is_gguf, nullptr);
             qlin(l.d_w1, d_ffn_in, T, d_dense_inter);
-            const bool fuse_dact = (T <= 8 && !l.d_w2.bf && !sub_cb);
+            const bool fuse_dact = ((T <= 8 || record_hist) && !l.d_w2.bf && !sub_cb);
             if (!fuse_dact) nc_clamped_relu2_inplace(d_dense_inter, (int64_t)T * 12288, CLAMP, st);
             if (use_wstep) {
                 if (fuse_dact) qlin_act(l.d_w2, d_dense_inter, T, d_ffn_out);
@@ -7352,9 +7477,9 @@ void Engine::forward(const int* ids, int T) {
         if (ov) tl(l, 3);
         if (pfw) pf_pending = true;
     };
-    // T <= graph_max_t decode in FULL, direct-mapped pinned RAM, or Task 15 OverlappedMoe mode: position-independent runs
-    // of layers (everything except DSA layers, whose kernels take KV position) are captured once as graphs and replayed.
-    const bool graphs = use_graph && acfg.graphs && T <= acfg.graph_max_t && (tier.full || direct_pin_ok || sm120_overlap_ok) && (!peer || peer->use_direct(T)) && taps_dir.empty() && !prof;
+    // T <= graph_max_t decode (and E9 wide verify checkpoints T = 16, 24, 32) in FULL, direct-mapped pinned RAM, or Task 15 OverlappedMoe mode:
+    // position-independent runs of layers (everything except DSA layers, whose kernels take KV position) are captured once as graphs and replayed.
+    const bool graphs = use_graph && acfg.graphs && (T <= acfg.graph_max_t || (record_hist && (T == 16 || T == 24 || T == 32))) && (tier.full || direct_pin_ok || sm120_overlap_ok) && (!peer || peer->use_direct(T)) && taps_dir.empty() && !prof;
     auto layer_graph_ok = [&](const Layer& ly) -> bool {
         if (ly.mixer == 2) return false;
         if (tier.full || direct_pin_ok) return true;
@@ -7365,7 +7490,7 @@ void Engine::forward(const int* ids, int T) {
         if (graphs && layer_graph_ok(L[(size_t)i])) {
             int j = i;
             while (j < nl && layer_graph_ok(L[(size_t)j])) ++j;
-            const uint64_t key = (((uint64_t)i * 1000 + (uint64_t)j) * 64 + (uint64_t)T * 2 + (record_hist ? 1u : 0u)) | (sm120_overlap_ok ? (1ull << 61) : 0ull);
+            const uint64_t key = (((uint64_t)i * 1000 + (uint64_t)j) * 128 + (uint64_t)T * 2 + (record_hist ? 1u : 0u)) | (sm120_overlap_ok ? (1ull << 61) : 0ull);
             cudaGraphExec_t ge = nullptr;
             for (auto& g : seg_graphs) if (g.first == key) ge = g.second;
             if (!ge) {
@@ -7535,19 +7660,33 @@ void Engine::logits(int row0, int n) {
     qlin_f32(lm_head, d_final_h + (size_t)row0 * H, n, d_logits);
 }
 void Engine::logits_argmax(int row0, int n, int* out) {
-    if (!d_amax_id) { d_amax_id = dalloc<int32_t>(8); d_amax_val = dalloc<float>(8); }
-#if defined(STRATA_USE_HIP)
-    if (lm_head.is_iq() && n >= 1 && n <= 8 &&
-        ncx::launch_gemv_iq_argmax_hip(lm_head.code, lm_head.raw, d_final_h + (size_t)row0 * H, n, lm_head.N, lm_head.K, d_logits, d_amax_id, d_amax_val, st)) {
-        int32_t r[8] = {};
-        CK(cudaMemcpyAsync(r, d_amax_id, (size_t)n * 4, cudaMemcpyDeviceToHost, st));
-        CK(cudaStreamSynchronize(st));
-        for (int i = 0; i < n; ++i) out[i] = (int)r[i];
-        return;
-    }
+    if (!d_amax_id) { d_amax_id = dalloc<int32_t>(64); d_amax_val = dalloc<float>(64); }
+#if !defined(STRATA_USE_HIP)
+    const int chunk_cap = (lm_head.is_iq() && !lm_head.bf) ? std::max(1, std::min(logit_rows, 16)) : std::max(1, std::min(logit_rows, 8));
+#else
+    const int chunk_cap = std::max(1, std::min(logit_rows, 8));
 #endif
-    logits(row0, n);
-    argmax_rows(n, out);
+    for (int o = 0; o < n; o += chunk_cap) {
+        const int m = std::min(chunk_cap, n - o);
+#if defined(STRATA_USE_HIP)
+        if (lm_head.is_iq() && m >= 1 && m <= 8 &&
+            ncx::launch_gemv_iq_argmax_hip(lm_head.code, lm_head.raw, d_final_h + (size_t)(row0 + o) * H, m, lm_head.N, lm_head.K, d_logits, d_amax_id, d_amax_val, st)) {
+            int32_t r[8] = {};
+            CK(cudaMemcpyAsync(r, d_amax_id, (size_t)m * 4, cudaMemcpyDeviceToHost, st));
+            CK(cudaStreamSynchronize(st));
+            for (int i = 0; i < m; ++i) out[o + i] = (int)r[i];
+            continue;
+        }
+#elif !defined(STRATA_USE_HIP)
+        if (lm_head.is_iq() && !lm_head.bf && m > 8) {
+            ncx::launch_gemv_iq_f32(lm_head.code, lm_head.raw, d_final_h + (size_t)(row0 + o) * H, m, lm_head.N, lm_head.K, d_logits, st);
+            argmax_rows(m, out + o);
+            continue;
+        }
+#endif
+        logits(row0 + o, m);
+        argmax_rows(m, out + o);
+    }
 }
 
 #include "ncx_dmtp.inc"
