@@ -234,10 +234,7 @@ inline AutoKvSpillResult plan_auto_kv_spill(const AutoKvSpillInput& in,
         in.n_qsa_layers <= 0 || in.total_experts <= 0 || in.avg_expert_blob == 0) {
 #else
     if (in.n_kv_sessions < 1 || !in.auto_cache || in.shared_kv_pool_active ||
-        in.slot_kv_elastic_active ||
-#if !defined(STRATA_Q4_LITE)
-        in.vram_elastic ||
-#endif
+        in.slot_kv_elastic_active || in.vram_elastic ||
         in.n_qsa_layers <= 0 || in.total_experts <= 0 || in.avg_expert_blob == 0) {
 #endif
         r.reason = "ineligible";

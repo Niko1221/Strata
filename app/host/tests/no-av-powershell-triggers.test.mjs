@@ -137,15 +137,14 @@ test('migrated Terminal Python modules spawn zero PowerShell processes and conta
   assert.deepEqual(hits, [], `Found PowerShell/AMSI violations in migrated Terminal modules:\n${hits.join('\n')}`);
 });
 
-test('all production Terminal Python sources contain zero high-severity AMSI triggers (#12270)', () => {
-  const SEVERE = FORBIDDEN_AMSI_PATTERNS.filter(p => p.name !== 'OutputEncoding preamble');
+test('all production Terminal Python sources contain zero AMSI/AV triggers including OutputEncoding preambles (#12270)', () => {
   const hits = [];
   for (const file of ALL_TERMINAL_PY) {
     const rel = relative(REPO_ROOT, file).replaceAll('\\', '/');
     const code = codeWithoutPureCommentLines(readFileSync(file, 'utf8'), '.py');
-    for (const { name, re } of SEVERE) {
+    for (const { name, re } of FORBIDDEN_AMSI_PATTERNS) {
       if (re.test(code)) hits.push(`${rel}: forbidden ${name}`);
     }
   }
-  assert.deepEqual(hits, [], `Found high-severity AMSI triggers in terminal/:\n${hits.join('\n')}`);
+  assert.deepEqual(hits, [], `Found AMSI/AV triggers in terminal/:\n${hits.join('\n')}`);
 });
