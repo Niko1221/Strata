@@ -290,6 +290,7 @@ class Tokenizer:
         self._bytes_cache: dict[int, bytes] = {}
         # How far a special-token match can look ahead of where it starts (PromptEncoder's margin).
         self.max_special_len = max((len(t) for t in self.special_tokens), default=1)
+        self._has_nl_special = any("\n" in t for t in self.special_tokens)
 
     @staticmethod
     def _alt(literals: list[str]):
@@ -434,7 +435,7 @@ class Tokenizer:
         """Drop cached piece encodings when a model unloads."""
         self._piece_ids.clear()
 
-    def _encode_plain(self, text: str) -> list[int]:
+    def _encode_plain(self, text: str, marks: list | None = None, base_off: int = 0, base_toks: int = 0) -> list[int]:
         out: list[int] = []
         if self.nfc:
             import unicodedata
@@ -442,6 +443,10 @@ class Tokenizer:
         # A piece's ids depend on the piece alone, so repeated pieces (most of a resent conversation) are looked up
         # instead of merged again.  The ids are the ones _bpe gives: this only skips the work.
         cache = self._piece_ids
+        emit_marks = (marks is not None) and (not self.nfc) and (not self._has_nl_special) and len(text) >= 1024
+        off = 0
+        last_mark = -512
+        n_text = len(text)
         for piece in self._split(text):
             got = cache.get(piece)
             if got is None:
@@ -458,6 +463,16 @@ class Tokenizer:
                 if len(piece) <= self.PIECE_CACHE_MAX_LEN and len(cache) < self.PIECE_CACHE_MAX:
                     cache[piece] = got
             out.extend(got)
+            if emit_marks:
+                off += len(piece)
+                # Exact pre-tokenizer resume boundary: a newline-terminated piece followed immediately by a
+                # non-whitespace ASCII character cannot merge across `off` in any supported pre-tokenizer regex
+                # (qwen35, qwen2, deepseek3, o200k, ling32 without NFC, nemochonk).
+                if (off - last_mark >= 512 and off < n_text and piece and piece[-1] == "\n"):
+                    nxt = text[off]
+                    if ord(nxt) < 128 and not nxt.isspace():
+                        marks.append((base_off + off, base_toks + len(out)))
+                        last_mark = off
         return out
 
     def _encode_matching(self, text: str, pat, plain=(), marks: list | None = None) -> list[int]:
@@ -472,7 +487,7 @@ class Tokenizer:
         the encoding of a longer text with the same beginning can resume (PromptEncoder).
         """
         if pat is None:
-            return self._encode_plain(text)
+            return self._encode_plain(text, marks, 0, 0)
         out: list[int] = []
         pos = 0
         # Matches arrive in text order. For reusable span sequences, consume each
@@ -495,13 +510,13 @@ class Tokenizer:
             elif plain and any(a <= start < b for a, b in plain):
                 continue
             if start > pos:
-                out.extend(self._encode_plain(text[pos:start]))
+                out.extend(self._encode_plain(text[pos:start], marks, pos, len(out)))
             out.append(self.special_tokens[m.group(0)])
             pos = m.end()
             if marks is not None:
                 marks.append((pos, len(out)))
         if pos < len(text):
-            out.extend(self._encode_plain(text[pos:]))
+            out.extend(self._encode_plain(text[pos:], marks, pos, len(out)))
         return out
 
     def encode(self, text: str, parse_special: bool = False, plain=()) -> list[int]:
@@ -609,19 +624,42 @@ class PromptEncoder:
         # (text, plain spans, ids, mark ends, mark counts)
         self.entries: list[tuple[str, tuple, list[int], list[int], list[int]]] = []
         self.lock = threading.Lock()
+        self._cold_lock = threading.Lock()
         self.last_reused = 0                            # characters taken from an earlier prompt (for tests)
 
-    def encode(self, text: str, plain=(), store: bool = True) -> list[int]:
-        plain = tuple(sorted(plain))
-        with self.lock:
-            entries = self.entries                      # replaced, never changed in place
-        margin = self.tok.max_special_len - 1
+    def _find_best(self, entries, text: str, plain: tuple, margin: int):
         src, cut_k = None, -1
+        n_text = len(text)
+        # Early-exit on large prompts once a kept entry leaves <= 2048 chars to encode.
+        good_enough = n_text - 2048 if n_text > 8192 else n_text
         for e in entries:
             same = plain_agree_until(e[1], plain, common_prefix_len(e[0], text))
             k = bisect.bisect_right(e[3], same - margin) - 1   # the last boundary c with c <= same - margin
             if k >= 0 and (src is None or e[3][k] > src[3][cut_k]):
                 src, cut_k = e, k
+                if e[3][k] >= good_enough:
+                    break
+        return src, cut_k
+
+    def encode(self, text: str, plain=(), store: bool = True) -> list[int]:
+        plain = tuple(sorted(plain))
+        with self.lock:
+            entries = self.entries                      # replaced, never changed in place
+        margin = max(1, self.tok.max_special_len - 1)
+        src, cut_k = self._find_best(entries, text, plain, margin)
+        # If a large prompt misses (or leaves a large uncached suffix), serialize the cold prefix encode so
+        # concurrent requests sharing a large prefix encode it once instead of redundantly under the GIL.
+        need_cold = len(text) > 8192 and (src is None or (len(text) - src[3][cut_k]) > 8192)
+        if need_cold and store:
+            with self._cold_lock:
+                with self.lock:
+                    entries = self.entries
+                src, cut_k = self._find_best(entries, text, plain, margin)
+                if src is None or (len(text) - src[3][cut_k]) > 8192:
+                    return self._encode_with(text, plain, store, src, cut_k)
+        return self._encode_with(text, plain, store, src, cut_k)
+
+    def _encode_with(self, text: str, plain: tuple, store: bool, src, cut_k: int) -> list[int]:
         if src is None:
             ids, marks = self.tok.encode_marked(text, parse_special=True, plain=plain)
             ends, counts = [m[0] for m in marks], [m[1] for m in marks]

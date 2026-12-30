@@ -159,5 +159,106 @@ class Served(unittest.TestCase):
         self.assertGreater(reused, 1000)
 
 
+
+class NewlineMarksAndColdBurst(unittest.TestCase):
+    """Newline-boundary resume marks reuse long plain prefixes (e.g. DeepSeek-V4.1 with no special token between
+    system and user) while staying bit-exact across all pre-tokenizer families, and cold-burst locking coalesces
+    concurrent initial encodes of a large shared prefix."""
+
+    @staticmethod
+    def _synth_tokenizer(pre: str, normalizer: str | None = None):
+        import strata_tokenizer as st
+        b2u = st.bytes_to_unicode()
+        tokens = [b2u[i] for i in range(256)]
+        merges = []
+        for a, b in [("a", "b"), ("t", "h"), ("h", "e"), ("i", "n"), (" ", "t"), (" ", "a"),
+                     ("\n", "\n"), ("!", "\n"), ("/", "\n"), ("1", "2"), ("2", "3")]:
+            pa = "".join(b2u[x] for x in a.encode())
+            pb = "".join(b2u[x] for x in b.encode())
+            if pa + pb not in tokens:
+                tokens.append(pa + pb)
+                merges.append(f"{pa} {pb}")
+        tokens.append("<|eos|>")
+        ttypes = [1] * (len(tokens) - 1) + [3]
+        return st.Tokenizer(tokens, merges, ttypes, pre=pre, normalizer=normalizer)
+
+    def test_newline_marks_reuse_and_parity_across_pre_tokenizers(self):
+        base = "".join(
+            f"def helper_{i}(x, y): return x + y  # line {i}\n" if i % 4 == 0 else
+            f"path/to/file_{i}!/\n" if i % 4 == 1 else
+            f"value = 1234567890!@#\r\n" if i % 4 == 2 else
+            f"alpha's beta're gamma've 中文 {i}\n"
+            for i in range(90)
+        )
+        for pre, norm in [("qwen35", None), ("qwen2", None), ("deepseek3", None),
+                          ("o200k", None), ("ling32", "nfc"), ("ling32", None), ("nemochonk", None)]:
+            with self.subTest(pre=pre, norm=norm):
+                tok = self._synth_tokenizer(pre, norm)
+                enc = PromptEncoder(tok, keep=16)
+                cases = [
+                    (base + "Alpha suffix 1", ()),
+                    (base + "Alpha suffix 2!", ()),
+                    (base + "/Slash after newline", ()),
+                    (base + "   Spaces after newline", ()),
+                    (base[:1800] + "EDITED\n" + base[1800:], ()),
+                    (base + "Alpha suffix 1", ((200, 900),)),
+                    (base + "Alpha suffix 2!", ((200, 900),)),
+                    (base + "Alpha suffix 2!", ((200, 1400),)),
+                    (base[:1500] + "<|eos|>" + base[1500:] + "end", ()),
+                ]
+                for txt, pl in cases:
+                    self.assertEqual(enc.encode(txt, plain=pl), tok.encode(txt, parse_special=True, plain=pl))
+                enc2 = PromptEncoder(tok, keep=8)
+                enc2.encode(base + "Alpha suffix 1")
+                enc2.encode(base + "Alpha suffix 2!")
+                if norm is None:
+                    self.assertGreater(enc2.last_reused, len(base) - 1024)
+
+    def test_cold_burst_coalesces_large_shared_prefix(self):
+        import concurrent.futures
+        from unittest import mock
+
+        tok = self._synth_tokenizer("deepseek3")
+        shared = "".join(f"Section {i:03d}: shared system instruction payload for concurrent workers.\n" for i in range(180))
+        prompts = [f"{shared}Worker {i:02d} task payload.\n" for i in range(16)]
+        expected = [tok.encode(s, parse_special=True) for s in prompts]
+
+        enc = PromptEncoder(tok, keep=16)
+        real_marked = tok.encode_marked
+        with mock.patch.object(tok, "encode_marked", wraps=real_marked) as marked:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
+                got = list(ex.map(enc.encode, prompts))
+        self.assertEqual(got, expected)
+        # First thread encodes the full shared prefix once; remaining 15 encode only their short suffix
+        full_calls = [c for c in marked.call_args_list if len(c.args[0]) > 4096]
+        self.assertEqual(len(full_calls), 1)
+
+    def test_short_interleaved_conversations_find_longest_prefix(self):
+        import strata_tokenizer as st
+        b2u = st.bytes_to_unicode()
+        tokens = [b2u[i] for i in range(256)] + ["<|im_start|>", "<|im_end|>"]
+        ttypes = [1] * 256 + [3, 3]
+        tok = st.Tokenizer(tokens, [], ttypes, pre="qwen35")
+        enc = PromptEncoder(tok, keep=4)
+        a = "<|im_start|>user\n" + ("hello world " * 80) + "<|im_end|>\n<|im_start|>assistant\nreply ok<|im_end|>\n"
+        b = "<|im_start|>user\nshort other chat<|im_end|>\n"
+        enc.encode(a)
+        enc.encode(b)
+        follow = a + "<|im_start|>assistant\nok<|im_end|>\n"
+        self.assertEqual(enc.encode(follow), tok.encode(follow, parse_special=True))
+        self.assertGreater(enc.last_reused, len(a) - 64)
+
+    def test_no_special_tokens_still_reuses_newline_marks(self):
+        import strata_tokenizer as st
+        b2u = st.bytes_to_unicode()
+        tokens = [b2u[i] for i in range(256)]
+        tok = st.Tokenizer(tokens, [], [1] * 256, pre="deepseek3")
+        enc = PromptEncoder(tok, keep=4)
+        base = "".join(f"Line {i:03d}: plain prompt content with no special tokens.\n" for i in range(50))
+        self.assertEqual(enc.encode(base + "Turn 1"), tok.encode(base + "Turn 1", parse_special=True))
+        self.assertEqual(enc.encode(base + "Turn 2"), tok.encode(base + "Turn 2", parse_special=True))
+        self.assertGreater(enc.last_reused, len(base) - 1024)
+
+
 if __name__ == "__main__":
     unittest.main()
