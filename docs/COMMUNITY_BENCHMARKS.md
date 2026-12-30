@@ -22,7 +22,7 @@ and their limits. Report what you actually measured and label estimates separate
 
 - [2026-12-27: 2x AMD Radeon RX 6900 XT 16 GB (gfx1030), Ryzen 5 5600X, 128 GB RAM, Linux](bench-results/2026-12-27-community-2x-rx-6900-xt-nemochonk-nano/README.md):
   NemoChonk Nano 95B-A7B GSQ-RCO IQ3_S with DMTP-5, standard-v1 at 131,072-token context: stock `main` `464a7bde8` on one card 618 / 575 tok/s prompt at 4K / 16K
-  and 58.7 tok/s decode; an unmerged opt-in branch (`979eb1d14`, not stock `main`, rerun 2026-12-28) 1,519 / 1,591 and 70.2 / 68.3 on one card, 2,063 / 2,896 and 98.0 / 95.6 on two.
+  and 58.7 tok/s decode; an unmerged opt-in branch (`4721ee8c2`, not stock `main`, rerun 2026-12-30, part of its prompt path is lossy int8) 1,963 / 1,817 and 71.2 / 67.2 on one card, 2,727 / 3,288 and 96.7 / 92.0 on two.
   Marked nonconforming by the runner (unhashed files, branch commit not detected); sanity checks 12/12 in every run.
 - [2026-12-06: AMD Radeon RX 7900 XTX 24 GB (gfx1100), Windows 11, 32 GB RAM](bench-results/2026-12-06-community-rx-7900-xtx-32gb-ram-qwen4-ud-q4-k-xl/README.md):
   official Strata desktop `0.2.28` (`strata-q4-lite` `0.1.75.1`, `windows-x86_64-hip-rdna3`), `Qwen4-35B-A3B` `UD-Q4_K_XL` (reported in #8330 by `@icocoon`; `--ram-keep-gib 4` restores the full lend region on 32 GB RAM).
