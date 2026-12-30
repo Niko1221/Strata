@@ -262,6 +262,21 @@ class TestHy4VisionShardHydration12610(unittest.TestCase):
             self.assertIn("--vision-mode", out["args"])
             self.assertEqual(out["args"][out["args"].index("--vision-mode") + 1], "gpu")
 
+    def test_12623_strip_draft_args_drops_prefill_head_alias(self):
+        """#12623: A15 cautious fallback dropping --mtp/--draft must also drop --prefill-head-alias so restart doesn't exit 2."""
+        from serve import server
+        argv = [
+            "--vision", "--expert-cache", "auto", "--prefill-head-alias",
+            "--mtp", "/m/mtp-rt", "--spec", "4", "--mtp-draft-vocab", "/m/draft_vocab.bin",
+            "--vram-elastic", "--max-context", "262144",
+        ]
+        stripped = server.strip_draft_args(argv, exe="strata", backend="cuda")
+        self.assertNotIn("--prefill-head-alias", stripped)
+        self.assertNotIn("--mtp", stripped)
+        self.assertNotIn("--mtp-draft-vocab", stripped)
+        self.assertIn("--vram-elastic", stripped)
+        self.assertIn("--expert-cache", stripped)
+
 
 if __name__ == "__main__":
     unittest.main()

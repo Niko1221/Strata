@@ -659,7 +659,8 @@ def strip_draft_args(args: list[str], *, exe: str | None = None, backend: str | 
     - Other dedicated engines (`ling32`, `nemochonk`, `muse`, `dsv41`, `inkling`): strips draft flags and appends no unknown flags.
     """
     raw = [str(a) for a in (args or ())]
-    drop_bool = {"--batch-mtp", "--spec-adaptive"}
+    # #12623: --prefill-head-alias requires --mtp or --draft dflash2 with --mtp-draft-vocab; strip it whenever A15 drops drafts.
+    drop_bool = {"--batch-mtp", "--spec-adaptive", "--prefill-head-alias"}
     drop_val = {
         "--mtp", "--mtp-auto", "--mtp-q4", "--mtp-hnorm", "--mtp-draft-vocab",
         "--draft", "--draft-model", "--draft-max", "--draft-window", "--draft-tokens",
