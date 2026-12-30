@@ -44,7 +44,11 @@
 #include <string>
 #include <vector>
 
+#ifdef STRATA_Q4_LITE
+namespace strata::kernels { class SyclBitplaneHead; struct GdnDeferredHead; }
+#else
 namespace strata::kernels { class SyclBitplaneHead; }
+#endif
 
 namespace strata::core {
 
@@ -116,6 +120,9 @@ public:
     /// Prepare the resident Qwen4 shared expert Q8_0 projections before graph capture.
     void pack_qwen4_hc_weights(size_t reserve_bytes, bool owned_prefill);
     void pack_qwen4_decode_weights(size_t reserve_bytes);
+#ifdef STRATA_Q4_LITE
+    void prepare_qwen4_gdn(size_t reserve_bytes, bool single);
+#endif
     bool qwen4_merged_down() const { return qwen4_shared_packed_; }
 
     /// One window: `tokens[0..T)` at positions pos0.., the pool served per layer; `out[t]` = argmax after token t.
@@ -515,7 +522,11 @@ private:
     bool copy_used_ = false;
     bool capture_commit(std::string& err);
     bool record_commit(dpct::queue_ptr cs, std::string& err);
+#ifdef STRATA_Q4_LITE
+    bool record_window(int T, dpct::queue_ptr cs, std::string &err, bool* gdn_rejected = nullptr);
+#else
     bool record_window(int T, dpct::queue_ptr cs, std::string &err);
+#endif
     // STRATA_VERIFY_STEPPED=1 (opt-in; Arc A-series / DG2): DG2 has no usm_atomic_host_allocations, so a running
     // kernel does not see the host's flag stores and the host sees the GPU's ring late (the doorbell wait is most of
     // a window there).  Stepped mode records the window as one graph per segment between host serves and serves each
@@ -546,6 +557,9 @@ private:
     bool qwen4_shared_packed_ = false;
     uint8_t* qwen4_hc_up_ = nullptr;           ///< device slab indexed by layer and half
     bool qwen4_hc_up_q6_ = false;
+#ifdef STRATA_Q4_LITE
+    bool qwen4_hc_columns_ = false;
+#endif
     uint8_t* qwen4_hc_down_ = nullptr;         ///< adjacent down and inject images per layer and half
     bool qwen4_hc_down_q8_ = false;
     const WeightTable* wt_ = nullptr;
@@ -572,7 +586,11 @@ private:
     dpct::experimental::command_graph_exec_ptr commit_exec_ = nullptr;
 
     // mapped staging (host pointer, device alias)
+#ifdef STRATA_Q4_LITE
+    int32_t* h_tok_ = nullptr;   int32_t* m_tok_ = nullptr;     // T + optional accepted GDN count
+#else
     int32_t* h_tok_ = nullptr;   int32_t* m_tok_ = nullptr;     // T
+#endif
     int32_t* h_step_ = nullptr;  int32_t* m_step_ = nullptr;    // T * kStepCount
     int32_t* h_pos_ = nullptr;   int32_t* m_pos_ = nullptr;     // T * n_head
     int32_t* h_tok_pos_ = nullptr; int32_t* m_tok_pos_ = nullptr; // T per-token positions (Wave-3 kvpack)
@@ -590,6 +608,14 @@ private:
         nullptr; // recorded after an async commit (set_commit_async); see
                  // wait_commit
     bool commit_pending_ = false;
+#ifdef STRATA_Q4_LITE
+    // Only [0, gdn_kept_) is live. Data after it belongs to speculative
+    // rows and will be overwritten, never replayed. wait_commit drains it.
+    kernels::GdnDeferredHead* gdn_history_ = nullptr;
+    int gdn_kept_ = 0;
+    bool gdn_single_ = false; // single-row decoder, no deferred records
+    bool gdn_tiled_ = false; // valid until wait_commit(), including after a self-commit
+#endif
     dpct::queue_ptr copy_ =
         &dpct::get_in_order_queue(); // the copy engine's stream (DMA of missed
                                      // experts)

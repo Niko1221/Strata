@@ -36,7 +36,17 @@ void b60_release_dense_q8_caches();
 // Expand a complete cached Q4S trunk projection directly into the GEMM scratch.
 bool q4s_prompt_q8(const void* weight, int rows, int cols, uint16_t* out, void* stream);
 #endif
+#ifdef STRATA_Q4_LITE
+struct Qwen4HcInputs {
+    const float *residual, *norm, *inject;
+};
+#endif
 #ifdef STRATA_Q4S_BMG_AOT
+#ifdef STRATA_Q4_LITE
+// The cached 4096 x 2048 Q8 projection immediately precedes the HC read.
+void qwen4_project_to_hc(const uint8_t* panel, const void* x, float* out, int tokens,
+                          Qwen4HcInputs inputs, void* stream);
+#endif
 // Private to the SYCL verifier and shared_expert_multi. Preserve the two
 // existing STRATA_LFUSE bits and the non-cached gate/up fallback.
 inline constexpr int kQ4sCachedSharedPair = 1 << 2;

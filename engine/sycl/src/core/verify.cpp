@@ -5,9 +5,15 @@
 #include "../qwen4_bmg.hpp"
 #ifdef STRATA_Q4_LITE
 #include "../kernels/qwen4_greedy_head.hpp"
+#ifdef STRATA_Q4_LITE
+#include "../kernels/qwen4_output_prefetch.hpp"
+#endif
 #endif
 #include "../qwen4_hc.hpp"
 #include "../qwen4_hc_up_q6.hpp"
+#ifdef STRATA_Q4_LITE
+#include "../kernels/qwen4_gdn_q5.hpp"
+#endif
 #include "../qwen4_hc_down_q8.hpp"
 // src/core/verify.cpp - see include/strata/core/verify.hpp.
 #include <sycl/sycl.hpp>
@@ -671,6 +677,9 @@ Verifier::~Verifier() {
         vhead_bp_.reset();
 #ifdef STRATA_Q4_LITE
         if (greedy_head_) { sycl::free(greedy_head_, *cs_); greedy_head_ = nullptr; }
+#ifdef STRATA_Q4_LITE
+        if (gdn_history_) { sycl::free(gdn_history_, *cs_); gdn_history_ = nullptr; }
+#endif
 #endif
         if (slot_hist_d_ != nullptr && cs_) { try { sycl::free(slot_hist_d_, *cs_); } catch (...) {} slot_hist_d_ = nullptr; }
         if (slot_hist_h_ != nullptr && cs_) { try { sycl::free(slot_hist_h_, *cs_); } catch (...) {} slot_hist_h_ = nullptr; }
@@ -944,6 +953,9 @@ void Verifier::pack_qwen4_hc_weights(size_t reserve_bytes, bool owned_prefill) {
         size_t columns, rows;
     };
     const bool down_q8_requested = qwen4_bmg::hc();
+#ifdef STRATA_Q4_LITE
+    const bool column_tiles = down_q8_requested && strata::kqp_b70::enabled(cs_->get_device());
+#endif
     int source_q8_matrices = 0;
     constexpr size_t late_workspace = size_t{512} << 20;
     enum class Format { Exponents, UpQ6, DownQ8 };
@@ -997,13 +1009,23 @@ void Verifier::pack_qwen4_hc_weights(size_t reserve_bytes, bool owned_prefill) {
                                                      packed.data() + offset);
                             source_q8_matrices += int(w->hc_q8 != nullptr);
                         } else if (format == Format::UpQ6)
+#ifdef STRATA_Q4_LITE
+                            encoded = pack_hc_up_q6(bf16.data(), elements, packed.data() + offset, column_tiles);
+#else
                             encoded = pack_hc_up_q6(bf16.data(), elements, packed.data() + offset);
+#endif
                         else
                             encoded = pack_hc_weight<Striped>(bf16.data(), elements, packed.data() + offset);
                         if (!encoded)
                             throw std::runtime_error("HC weight cannot be packed losslessly");
+#ifdef STRATA_Q4_LITE
+                        offset += format == Format::DownQ8 ? hc_q8_bytes(elements) :
+                            format == Format::UpQ6 ? (column_tiles ? hc_up_column_bytes : elements) :
+                            hc_packed_bytes(elements, Striped ? hc_down_exponent_group : hc_exponent_group);
+#else
                         offset += format == Format::DownQ8 ? hc_q8_bytes(elements) : format == Format::UpQ6 ? elements
                             : hc_packed_bytes(elements, Striped ? hc_down_exponent_group : hc_exponent_group);
+#endif
                     }
                     cs_->memcpy(device + (2 * l + half) * stride, packed.data(), stride).wait_and_throw();
                 }
@@ -1019,17 +1041,31 @@ void Verifier::pack_qwen4_hc_weights(size_t reserve_bytes, bool owned_prefill) {
         return device;
     };
 
+#ifdef STRATA_Q4_LITE
+    const size_t up_stride = column_tiles ? hc_up_column_bytes : hc_up_elements;
+#endif
     if (!qwen4_hc_up_) {
         const std::initializer_list<Matrix> up{{"hc_attn_up.weight", "hc_ffn_up.weight", hc_up_columns, hc_up_rows}};
         if (qwen4_bmg::iq4()) {
+#ifdef STRATA_Q4_LITE
+            qwen4_hc_up_ = upload.template operator()<false>(up, up_stride, Format::UpQ6);
+#else
             qwen4_hc_up_ = upload.template operator()<false>(up, hc_up_elements, Format::UpQ6);
+#endif
             qwen4_hc_up_q6_ = qwen4_hc_up_ != nullptr;
+#ifdef STRATA_Q4_LITE
+            qwen4_hc_columns_ = qwen4_hc_up_q6_ && column_tiles;
+#endif
         }
         if (!qwen4_hc_up_) qwen4_hc_up_ = upload.template operator()<false>(up, hc_up_packed_bytes);
         if (qwen4_hc_up_)
             std::fprintf(stderr, "strata verify: Qwen4 lossless HC up weights%s, %.1f MiB on the GPU\n",
                          qwen4_hc_up_q6_ ? " (6-bit coefficients)" : "",
+#ifdef STRATA_Q4_LITE
+                         double(2 * g_->n_layers * (qwen4_hc_up_q6_ ? up_stride : hc_up_packed_bytes)) / (1024.0 * 1024.0));
+#else
                          double(2 * g_->n_layers * (qwen4_hc_up_q6_ ? hc_up_elements : hc_up_packed_bytes)) / (1024.0 * 1024.0));
+#endif
     }
     // Check remaining capacity independently, preserving the up layout when
     // only one slab fits.
@@ -1119,7 +1155,12 @@ bool Verifier::init(const WeightTable &wt, const ModelGeometry &g,
     const int max_in = (int) std::max<uint64_t>(std::max<uint64_t>(N, ZV), NH * HD);
 
     // ---- mapped staging
+#ifdef STRATA_Q4_LITE
+    const auto token_words = T + size_t(!tap_req_.empty() && qwen4_bmg::resident());
+    bool ok = mapped(token_words * 4, (void**) &h_tok_, (void**) &m_tok_) &&
+#else
     bool ok = mapped(T * 4, (void**) &h_tok_, (void**) &m_tok_) &&
+#endif
               mapped(T * strata::kernels::kStepCount * 4, (void**) &h_step_, (void**) &m_step_) &&
               mapped(T * (NH + NKV + IQ) * 4, (void**) &h_pos_, (void**) &m_pos_) &&
               mapped(T * 4, (void**) &h_tok_pos_, (void**) &m_tok_pos_) &&
@@ -1219,7 +1260,11 @@ bool Verifier::init(const WeightTable &wt, const ModelGeometry &g,
     }
     // ---- the device arena: the same sequence counted, then carved
     auto carve = [&](Bump& b) {
+#ifdef STRATA_Q4_LITE
+        tok_ = b.take<int32_t>(token_words); step_ = b.take<int32_t>(T * strata::kernels::kStepCount);
+#else
         tok_ = b.take<int32_t>(T); step_ = b.take<int32_t>(T * strata::kernels::kStepCount);
+#endif
         pos_ = b.take<int32_t>(T * (NH + NKV + IQ)); tok_pos_ = b.take<int32_t>(T); commit_ = b.take<int32_t>(2 + T);
         ple_ = b.take<float>(T * N); emb_ = b.take<float>(T * N); R_ = b.take<float>(T * HC * N);
         mixed_ = b.take<float>(T * N); bo_ = b.take<float>(T * N);
@@ -1558,7 +1603,11 @@ const float* Verifier::final_R(int t) const { return R_ + (size_t) t * (size_t) 
 // so the CPU computes A's experts of layer l while the GPU runs B's mixer and router of layer l, and B's experts
 // while the GPU combines A and runs A's layer l+1.  B's mixer only needs A's mixer of the same layer (K/V, GDN
 // state), never A's experts, so nothing waits that did not wait before.  Every token's arithmetic is unchanged.
+#ifdef STRATA_Q4_LITE
+bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err, bool* gdn_rejected) {
+#else
 bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
+#endif
     strata::kernels::B60MainActorScope b60_actor_scope;
     using namespace strata::kernels;
     const ModelGeometry& g = *g_;
@@ -1627,7 +1676,11 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
         ep_bump(ep_ctr1_, ep_q_);
     }
     // ---- the window's inputs, from mapped staging
+#ifdef STRATA_Q4_LITE
+    copy_i32_from_mapped(tok_, m_tok_, T + int(gdn_history_ != nullptr), cs);
+#else
     copy_i32_from_mapped(tok_, m_tok_, T, cs);
+#endif
     copy_i32_from_mapped(step_, m_step_, (int64_t) T * kStepCount, cs);
     copy_i32_from_mapped(pos_, m_pos_, (int64_t) MT * (NH + NKV + IQ), cs);
     copy_i32_from_mapped(tok_pos_, m_tok_pos_, T, cs);
@@ -1827,6 +1880,9 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
         }
         const bool qwen4_hc_quantize = qwen4_bmg::hc();
         const bool fused_hc_quantize = qwen4_hc_quantize && strata::qwen4_bmg::verify(cs->get_device());
+#ifdef STRATA_Q4_LITE
+        HcGdnOutput gdn_input{};
+#endif
         auto gr_read_group = [&](int half, bool apply, float* inj_prev, float* inj_out) {
             strata::workload_trace::Scope gr_trace("decode.gr_read", cs, n, HC * N, g.hc_lr, HC, N, half);
             FusedGrArgs fa[kFusedGrWideT];
@@ -1859,16 +1915,81 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                 }
             }
 #endif
+#ifdef STRATA_Q4_LITE
+            const size_t up_stride = qwen4_hc_columns_ ? qwen4_bmg::hc_up_column_bytes :
+                qwen4_hc_up_q6_ ? qwen4_bmg::hc_up_elements : qwen4_bmg::hc_up_packed_bytes;
+            const uint8_t* packed_up = qwen4_hc_up_ ? qwen4_hc_up_ + (2 * l + half) * up_stride : nullptr;
+#else
             const uint8_t* packed_up = qwen4_hc_up_ ?
                 qwen4_hc_up_ + (2 * l + half) * (qwen4_hc_up_q6_ ? strata::qwen4_bmg::hc_up_elements
                                                                  : strata::qwen4_bmg::hc_up_packed_bytes) : nullptr;
+#endif
             const uint8_t* packed_down = qwen4_hc_down_ ?
                 qwen4_hc_down_ + (2 * l + half) * (qwen4_hc_down_q8_ ? strata::qwen4_bmg::hc_down_inject_q8_bytes
                                                                      : strata::qwen4_bmg::hc_down_inject_packed_bytes) : nullptr;
+#ifdef STRATA_Q4_LITE
+            HcUpLayout layout = HcUpLayout::Default;
+            if (qwen4_hc_up_q6_)
+                layout = qwen4_hc_columns_ ? HcUpLayout::Q6Columns : HcUpLayout::Q6Rows;
+            const uint8_t* next_weights = nullptr;
+            if (qwen4_hc_columns_ && qwen4_hc_down_q8_ && !prof_on_ && !batch_rec_ &&
+                tb == 0 && n == T && n >= 1 && n <= 8 && N == 2048) {
+                if (half == 0 && !is_qsa_layer(g, l) && fa[0].q8_mixed == xq_) {
+                    const auto* input = v.get("attn_qkv.weight");
+                    const auto* gate = v.get("attn_gate.weight");
+                    if (input && gate && input->native_type == 13 && gate->native_type == 13) {
+                        gdn_input.buffer = qwen4_gdn_q5_buffer(xq_, y_dummy_, size_t(n) * ZV * sizeof(float), N, C, ZV, n, cs);
+                        if (gdn_input.buffer && input->ne0 == N && input->ne1 == C)
+                            next_weights = static_cast<const uint8_t*>(input->native_data);
+                    }
+                } else if (half == 1 && NE == 256) {
+                    const auto* router = v.get("ffn_gate_inp.weight");
+                    if (router && router->ne0 == N && router->ne1 == NE)
+                        next_weights = static_cast<const uint8_t*>(router->data);
+                } else if (half == 0 && is_qsa_layer(g, l) && ID == 128 && IQ == 4) {
+                    const auto* query = v.get("indexer.q_proj.weight");
+                    if (query && query->ne0 == N && query->ne1 == ID * IQ)
+                        next_weights = static_cast<const uint8_t*>(query->data);
+                }
+            }
+#endif
             return fused_gr_read_multi_packed(fa, n, xn_ + (size_t) tb * HC * N, cs,
                 (prof_on_ && grp == 0) ? prof_ : nullptr, (int) (l * kProfPer + (half == 0 ? 27 : 30)),
+#ifdef STRATA_Q4_LITE
+                packed_up, packed_down, layout, qwen4_hc_down_q8_, half == 0 ? &gdn_input : nullptr, next_weights);
+#else
                 packed_up, packed_down, qwen4_hc_up_q6_, qwen4_hc_down_q8_);
+#endif
         };
+#ifdef STRATA_Q4_LITE
+        auto output_codes = [&](const WeightRef* w, int64_t input) -> const uint8_t* {
+            if (prof_on_ || batch_rec_ || tb != 0 || n != T || n < 1 || n > 8 ||
+                N != 2048 || input != 4096 || w->native_type != 8 || !w->native_data ||
+                reinterpret_cast<uintptr_t>(xq_) % 64 || !b60_mtp_q8_cache_requested() ||
+                !qwen4_bmg::resident() || !strata::kqp_b70::enabled(cs->get_device())) return nullptr;
+            size_t offset = 0;
+            const auto* panel = b60_cached_mtp_q8_weight(w->native_data, int(N), int(input), n,
+                                                        int(dpct::get_device_id(cs->get_device())), &offset);
+            if (offset != qwen4_output::code_bytes || reinterpret_cast<uintptr_t>(panel) % alignof(uint32_t)) return nullptr;
+            return static_cast<const uint8_t*>(panel);
+        };
+
+        auto project_output = [&](const WeightRef* w, int input) {
+#ifdef STRATA_Q4S_BMG_AOT
+            if (fused_hc_quantize && HC == 4 && qwen4_hc_columns_ && qwen4_hc_down_q8_) {
+                if (const auto* panel = output_codes(w, input)) {
+                    const auto* norm = static_cast<const float*>(wn[1]->data);
+                    if (norm && !(reinterpret_cast<uintptr_t>(norm) % alignof(uint64_t))) {
+                        qwen4_project_to_hc(panel, xq_, bo_, n, {Rt(0), norm, inj_}, cs);
+                        return;
+                    }
+                }
+            }
+#endif
+            native_mmvq(w->native_type, w->native_data, xq_, bo_ + tb * N, input, int(N), n, cs);
+        };
+
+#endif
         const bool q8_attn = gr_read_group(0, pending, inj2_, inj_);   // true: xq_ holds mixed's q8_1 (STRATA_QFUSE)
         if (tap_on_ && tap_block_ && !batch_rec_ && l >= 0 && l < (int64_t) tap_slot_.size() && tap_slot_[(size_t) l] >= 0) {
             const int64_t nt = (int64_t) tap_layers_.size();
@@ -1922,23 +2043,49 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                 // The dummy GDN output is idle during these two projections.
                 float* gdn_scratch = y_dummy_ + size_t(tb) * ZV;
                 const bool prepared_q5 = !paired && wqkv->native_type == 13 && wg->native_type == 13 &&
+#ifdef STRATA_Q4_LITE
+                    (gdn_input.prepared ||
+                     native_qwen4_prepare_gdn_q5(xq_, gdn_scratch, size_t(n) * ZV * sizeof(float), N, C, ZV, n, cs));
+#else
                     native_qwen4_prepare_gdn_q5(xq_, gdn_scratch, size_t(n) * ZV * sizeof(float), N, C, ZV, n, cs);
+#endif
                 // Keep individual timestamps when STRATA_VERIFY_PROFILE is active.
                 const bool paired_q5 = prepared_q5 && !prof_on_;
                 const bool paired_q8 = !paired && !prof_on_ && wqkv->native_type == 8 && wg->native_type == 8 &&
                     native_qwen4_gdn_q8_pair(wqkv->native_data, wg->native_data, xq_,
                                             qkv + size_t(tb) * C, z_ + size_t(tb) * ZV, n, cs);
+#ifdef STRATA_Q4_LITE
+                Qwen4GdnAB ab{};
+                if (paired_q5) {
+                    if (!batch_rec_ && n >= 1 && n <= 8 && HV == 32 &&
+                        strata::kqp_b70::enabled(cs->get_device()) && reinterpret_cast<uintptr_t>(xm) % 32 == 0) {
+                        ab = {xm, static_cast<const uint16_t*>(wa->data), static_cast<const uint16_t*>(wb->data),
+                              static_cast<const float*>(wdt->data), static_cast<const float*>(wsa->data),
+                              gate + size_t(tb) * HV, beta + size_t(tb) * HV};
+                    }
+#else
                 if (paired_q5)
+#endif
                     native_qwen4_gdn_q5_pair(wqkv->native_data, wg->native_data, gdn_scratch,
+#ifdef STRATA_Q4_LITE
+                                            qkv + size_t(tb) * C, z_ + size_t(tb) * ZV, n, cs, ab);
+                } else if (prepared_q5)
+#else
                                             qkv + size_t(tb) * C, z_ + size_t(tb) * ZV, n, cs);
                 else if (prepared_q5)
+#endif
                     native_qwen4_gdn_q5_mmvq(wqkv->native_data, gdn_scratch, qkv + size_t(tb) * C, C, n, cs);
                 else if (!paired && !paired_q8)
                     native_mmvq(wqkv->native_type, wqkv->native_data, xq_, qkv + (size_t) tb * C, (int) N, (int) C, n, cs);
                 stamp(l, 2, grp);
                 bool z_computed = paired || paired_q5 || paired_q8;
                 bool w3_gdn_done = false;
+#ifdef STRATA_Q4_LITE
+                if (!batch_rec_ && tb == 0 && !prof_on_ && !gdn_history_ && !gdn_single_ && !wave2_gdn &&
+                    qwen4_xe2_w3_gdn_decode_enabled(cs)) {
+#else
                 if (!batch_rec_ && tb == 0 && !prof_on_ && qwen4_xe2_w3_gdn_decode_enabled(cs)) {
+#endif
                     if (!z_computed) {
                         if (prepared_q5)
                             native_qwen4_gdn_q5_mmvq(wg->native_data, gdn_scratch, z_ + size_t(tb) * ZV, ZV, n, cs);
@@ -1954,6 +2101,9 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                 }
                 bool quantized_gdn_output = w3_gdn_done;
                 if (!w3_gdn_done) {
+#ifdef STRATA_Q4_LITE
+                Qwen4GdnConv local_conv{};
+#endif
                 if (batch_rec_ && b70_indirect_batch_) {
                     const SyclBatchMeta meta{d_brow_, d_gslot_, d_gfirst_, d_gntok_, d_ngrp_};
                     const int64_t gdn_off = (gi - ss.gdn_ord0) * (int64_t) gdn_floats;
@@ -1972,13 +2122,24 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                         gdn_conv_l2_multi(cx, qkv + (size_t) first * C, (const float*) wc->data,
                                           hb + (size_t) first * C, (int) C, (int) (2 * HK), EPS, t - first, cs, 0);
                     }
+#ifdef STRATA_Q4_LITE
+                } else if (gdn_history_ && !self_commit && tb == 0 && te == n && n > 1) {
+                    // The deferred path commits the raw QKV prefix after
+                    // verification. No later kernel needs the normalized rows.
+                    local_conv = {conv, qkv, static_cast<const float*>(wc->data)};
+#endif
                 } else {
                     // A one-token window advances its convolution history and state.
                     gdn_conv_l2_multi(conv, qkv, (const float*) wc->data, hb, (int) C, (int) (2 * HK), EPS, n, cs, tb,
                                       self_commit);
                 }
                 stamp(l, 3, grp);
+#ifdef STRATA_Q4_LITE
+                if (!ab.input)
+                    gdn_ab_multi(xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
+#else
                 gdn_ab_multi(xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
+#endif
                              (const float*) wsa->data, gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) N,
                              (int) HV, n, cs);
                 stamp(l, 4, grp);
@@ -2033,6 +2194,23 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                     const bool qwen4_gdn_q8 =
                         (qwen4_bmg::dense_gdn() || qwen4_bmg::a770_gdn16(cs->get_device())) && !g_qfuse();
 #ifdef STRATA_Q4_LITE
+                    const auto* codes = wave2_gdn && (n >= 2 || self_commit) ? output_codes(wout, ZV) : nullptr;
+                    const bool fuse = !wave2_gdn || codes;
+                    const bool prepared = qwen4_gdn_q8 && (!self_commit || codes) && tb == 0 &&
+                        gdn_try_qwen4_norm(state, hb, int(C), gate, beta, z_, (const float*) wnm->data,
+                                           EPS, y_, int(HK), int(HV), te, cs, fuse ? xq_ : nullptr,
+                                           codes, wave2_gdn, self_commit,
+                                           gdn_history_ ? gdn_history_ + gi * HV : nullptr, tok_ + T,
+                                           gdn_single_ && T == 1, local_conv);
+                    if ((gdn_history_ || (gdn_single_ && T == 1)) && !prepared) {
+                        if (gdn_rejected) *gdn_rejected = true;
+                        err = "verify: tiled GDN reader lost its output panel";
+                        return false;
+                    }
+                    quantized_gdn_output = prepared && fuse;
+                    if (!prepared)
+#else
+#ifdef STRATA_Q4_LITE
                     if (qwen4_gdn_q8 && !self_commit && !wave2_gdn && tb == 0)
 #else
                     if (qwen4_gdn_q8 && !self_commit && tb == 0)
@@ -2041,6 +2219,7 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                             state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS,
                             y_, (int) HK, (int) HV, te, cs, xq_);
                     if (!quantized_gdn_output)
+#endif
                         gdn_step_norm_multi(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_,
                                             (int) HK, (int) HV, te, self_commit ? one_ : nullptr, cs, tb,
                                             g_qfuse() ? (void*) xq_ : nullptr);
@@ -2056,7 +2235,11 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                     native_quantize_q8_1(y_ + (size_t) tb * ZV, xq_, (int) ZV, n, cs);
 #endif
                 }
+#ifdef STRATA_Q4_LITE
+                project_output(wout, int(ZV));
+#else
                 native_mmvq(wout->native_type, wout->native_data, xq_, bo_ + tb * N, (int) ZV, (int) N, n, cs);
+#endif
             } else {
                 // ======================= QSA =======================
                 const int64_t qi = qsa_idx[(size_t) l];
@@ -2532,7 +2715,11 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                     stamp(l, 14, grp);
                     native_quantize_q8_1(attn32_ + tb * NH * HD, xq_, (int) (NH * HD), n, cs);
                 }
+#ifdef STRATA_Q4_LITE
+                project_output(wo, int(NH * HD));
+#else
                 native_mmvq(wo->native_type, wo->native_data, xq_, bo_ + tb * N, (int) (NH * HD), (int) N, n, cs);
+#endif
             }
         } catch (const std::exception& e) {
             err = "verify layer " + std::to_string(l) + ": " + e.what();
@@ -3436,7 +3623,12 @@ bool Verifier::capture(int T, std::string &err) try {
         return false;
     }
     std::string rerr;
+#ifdef STRATA_Q4_LITE
+    bool gdn_rejected = false;
+    const bool ok = record_window(T, cs_, rerr, &gdn_rejected);
+#else
     const bool ok = record_window(T, cs_, rerr);
+#endif
     dpct::experimental::command_graph_ptr graph = nullptr;
     const dpct::err0 ce =
         DPCT_CHECK_ERROR(dpct::experimental::end_recording(cs_, &graph));
@@ -3445,6 +3637,23 @@ bool Verifier::capture(int T, std::string &err) try {
     if (!ok || ce1 != 0) {
         if (graph) delete (graph);
         if (graph1) delete (graph1);
+#ifdef STRATA_Q4_LITE
+        if (gdn_rejected && ce == 0 && !ep_on()) {
+            // No work from this capture has run. A previous width may still
+            // own accepted rows. Drain it before reverting the entire session.
+            if (!wait_commit(err)) return false;
+            cs_->wait_and_throw();
+            for (auto& e : exec_) { delete e; e = nullptr; }
+            for (auto& e : exec_nr_) { delete e; e = nullptr; }
+            delete commit_exec_;
+            commit_exec_ = nullptr;
+            if (gdn_history_) sycl::free(gdn_history_, *cs_);
+            gdn_history_ = nullptr;
+            gdn_single_ = false;
+            std::fprintf(stderr, "strata verify: Qwen4 tiled GDN unavailable, using the regular commit path\n");
+            return capture(T, err);
+        }
+#endif
         err = !ok ? rerr : "verify: expert parallel: end capture on the peer failed";
         return false;
     }
@@ -3579,7 +3788,11 @@ bool Verifier::record_commit(dpct::queue_ptr cs, std::string &err) {
                     state_floats, qkv_L_ + size_t(gdn_index) * MT * C, MT * C,
                     h_L_ + size_t(gdn_index) * MT * C, MT * C, gate_L_ + size_t(gdn_index) * MT * HV,
                     beta_L_ + size_t(gdn_index) * MT * HV, MT * HV,
+#ifdef STRATA_Q4_LITE
+                    int(C), int(g.ssm_k_heads), int(HV), int(MT), n_gdn, commit_, cs_, gdn_history_ != nullptr);
+#else
                     int(C), int(g.ssm_k_heads), int(HV), int(MT), n_gdn, commit_, cs_);
+#endif
             }
         }
         // the QSA layers' tail restore + indexer append, one launch for all of them (one block per layer)
@@ -3816,15 +4029,35 @@ bool Verifier::run(int T, const int32_t *tokens, int64_t pos0, PoolMultiFn pool,
     if (pos0 + T > ss.qsa_states[ss.qsa_primary()].max_cells) { err = "verify: the window runs past the context"; return false; }
     if (ss.shared_kv && !shared_kv_prepare_write(ss, pos0, T, (void*) cs_, err)) return false;
     refresh_ar();
+#ifdef STRATA_Q4_LITE
+    if (!gdn_history_ && !gdn_single_ && !gdn_tiled_ &&
+        strata::kernels::qwen4_xe2_w3_gdn_decode_enabled(cs_) && ss.gdn_state != nullptr) {
+#else
     if (strata::kernels::qwen4_xe2_w3_gdn_decode_enabled(cs_) && ss.gdn_state != nullptr) {
+#endif
         const uint64_t gf = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
                             (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
         strata::kernels::qwen4_xe2_w3_gdn_ensure_synced(ss.gdn_state, ss.gdn_ord0, gf, pos0, cs_);
     }
+#ifdef STRATA_Q4_LITE
+    // A multi-row prompt tail still uses the ordinary state representation.
+    if (gdn_single_ && gdn_tiled_ && T != 1 && !wait_commit(err)) return false;
+#endif
     if (!capture(T, err) || !capture_commit(err)) return false;
     VDBG("captured; staging\n");
     const Clock::time_point t0 = Clock::now();
     if (!staged_) stage_inputs(T, tokens, pos0);
+#ifdef STRATA_Q4_LITE
+    if (!gdn_tiled_ && (gdn_history_ || (gdn_single_ && T == 1))) {
+        // Keep this outside the captured graph. Consecutive windows share
+        // the tiled state until a session read or a request boundary.
+        const int64_t stride = g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
+                               g.ssm_conv_channels * (g.ssm_d_conv - 1);
+        gdn_qwen4_begin(ss.gdn_state, stride, int(g.n_gdn_layers()), cs_);
+        gdn_tiled_ = true;
+    }
+    if (gdn_history_) h_tok_[T] = gdn_kept_;
+#endif
     staged_ = false;
 #ifdef STRATA_Q4_LITE
     sync_handoff_in(0, T);
@@ -4338,6 +4571,11 @@ bool Verifier::run(int T, const int32_t *tokens, int64_t pos0, PoolMultiFn pool,
         return false;
     }
     if (ep_on() && !ep_check(err)) return false;
+#ifdef STRATA_Q4_LITE
+    // Mirror the reader's decision. A full buffer spills the accepted
+    // prefix before staging fresh proposals. A single row commits itself.
+    if (gdn_history_ && (T == 1 || gdn_kept_ + T > kGdnDeferredR)) gdn_kept_ = 0;
+#endif
     commit_pending_ = false;
     progress_at("verify window: waiting for the expert copies", (int64_t) T);
     if (copy_used_) {
@@ -4646,6 +4884,63 @@ bool Verifier::window_logprobs(const int32_t* targets, int T, int64_t pos0, int3
 namespace { bool g_commit_async = false; }
 void Verifier::set_commit_async(bool on) { g_commit_async = on && std::getenv("STRATA_COMMIT_SYNC") == nullptr; }
 
+#ifdef STRATA_Q4_LITE
+// Only single-session DFlash 2 can leave a recurrent update for the next
+// window. Every layer and every window width must use the same fused reader.
+// A missing panel, a diagnostic state reader or an allocation miss keeps the
+// existing commit graph for the entire session.
+void Verifier::prepare_qwen4_gdn(size_t reserve_bytes, bool single) {
+    using namespace strata::kernels;
+    if (gdn_history_ || gdn_single_ || (single ? tap_on_ : !tap_on_) ||
+        !g_commit_async || !cs_ || !cs_->is_in_order() ||
+        !qwen4_bmg::dense_gdn() || !qwen4_bmg::verify(cs_->get_device()) ||
+        !strata::kqp_b70::enabled(cs_->get_device()) || !b70_wave2_enabled() ||
+        !b60_mtp_q8_cache_requested() || !all_resident_ || !one_token_self_commit() ||
+        split_ || ep_on() || next_ || g_qfuse() || self_commit_off_ || prof_on_ || !g_ ||
+        lb_ != 0 || le_ != g_->n_layers || max_t_ > kGdnDeferredR || g_->n_embd != 2048 ||
+        g_->ssm_value_dim != 4096 || g_->ssm_conv_channels != 8192 ||
+        g_->ssm_k_heads != 16 || g_->ssm_v_heads != 32 || ss_->gdn_ord0 != 0 ||
+        ss_->gdn_alloc < g_->n_gdn_layers() || reinterpret_cast<uintptr_t>(xq_) % 64 ||
+        reinterpret_cast<uintptr_t>(h_L_) % alignof(sycl::float8)) return;
+    for (const char* key : {"STRATA_COMMIT_BATCH", "STRATA_SYCL_GDN_STATE_COMMIT",
+                            "STRATA_GDN_SPLIT", "STRATA_GDN_COMMIT_SPLIT", "STRATA_DBG_GDN",
+                            "STRATA_VERIFY_DEBUG", "STRATA_STATE_HASH_FILE", "STRATA_PIPELINE_DUMP",
+                            "STRATA_STATE_DUMP"})
+        if (std::getenv(key)) return;
+    for (int64_t l = 0; l < le_; ++l) {
+        if (is_qsa_layer(*g_, l)) continue;
+        const auto* w = LayerView(*wt_, l).get("ssm_out.weight");
+        if (!w || !w->native_data || w->native_type != 8) return;
+        for (int n = 1; n <= (single ? 1 : max_t_); ++n) {
+            size_t offset = 0;
+            const auto* panel = b60_cached_mtp_q8_weight(w->native_data, 2048, 4096, n,
+                int(dpct::get_device_id(cs_->get_device())), &offset);
+            if (!panel || offset != qwen4_output::code_bytes ||
+                reinterpret_cast<uintptr_t>(panel) % alignof(uint32_t)) return;
+        }
+    }
+    if (single) {
+        // A single-row step commits in place and never needs a replay buffer.
+        gdn_single_ = true;
+        std::fprintf(stderr, "strata verify: Qwen4 tiled GDN state for single-row decode\n");
+        return;
+    }
+    const size_t records = size_t(g_->n_gdn_layers()) * 32;
+    const size_t keep = std::max(reserve_bytes, size_t{512} << 20);
+    if (device_free_bytes() <= keep + records * sizeof(GdnDeferredHead)) return;
+    try {
+        gdn_history_ = sycl::malloc_device<GdnDeferredHead>(records, *cs_);
+    } catch (const std::bad_alloc&) {
+        return;
+    } catch (const sycl::exception& e) {
+        if (e.code() != sycl::errc::memory_allocation) throw;
+    }
+    if (gdn_history_)
+        std::fprintf(stderr, "strata verify: Qwen4 deferred GDN state, %d rows (%.2f MiB)\n",
+                     kGdnDeferredR, double(records * sizeof(GdnDeferredHead)) / (1 << 20));
+}
+
+#endif
 bool Verifier::commit(int n_keep, std::string &err) try {
     const OnDevice on_device(device_);
     if (n_keep < 1 || n_keep > last_t_) { err = "verify: commit count out of range"; return false; }
@@ -4730,6 +5025,9 @@ bool Verifier::commit(int n_keep, std::string &err) try {
             (void)DPCT_CHECK_ERROR(((cs_)->ext_oneapi_empty()));
             commit_pending_ = true;
         }
+#ifdef STRATA_Q4_LITE
+        if (gdn_history_) gdn_kept_ += n_keep;
+#endif
     }
     if (ple_stage())   // stages that share one session must advance it once
         for (int t = 0; t < n_keep; ++t) {
@@ -4749,6 +5047,17 @@ bool Verifier::wait_commit(std::string &err) try {
         const OnDevice on_device(device_);
         commit_pending_ = false;
         commit_done_->wait_and_throw();
+#ifdef STRATA_Q4_LITE
+    }
+    if (gdn_tiled_) {
+        const OnDevice on_device(device_);
+        const int64_t stride = g_->ssm_state_size * g_->ssm_v_heads * g_->ssm_state_size +
+                               g_->ssm_conv_channels * (g_->ssm_d_conv - 1);
+        kernels::gdn_qwen4_finish(ss_->gdn_state, stride, gdn_history_, int(g_->n_gdn_layers()), gdn_kept_, cs_);
+        cs_->wait_and_throw();
+        gdn_kept_ = 0;
+        gdn_tiled_ = false;
+#endif
     }
     return next_ == nullptr || next_->wait_commit(err);
 }

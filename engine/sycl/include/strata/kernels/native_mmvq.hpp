@@ -55,8 +55,25 @@ void native_swiglu_quantize_q8_1(const float* gate, const float* up, void* x_q8_
 bool native_qwen4_prepare_gdn_q5(const void* x_q8_1, void* scratch, std::size_t scratch_bytes,
                                  int n_in, int qkv_rows, int gate_rows, int ncols, void* stream);
 void native_qwen4_gdn_q5_mmvq(const void* weights, const void* prepared, float* y, int n_out, int ncols, void* stream);
+#ifdef STRATA_Q4_LITE
+// The paired projection can also compute the 32 decay gates and beta
+// values per token from the original (unquantized) 2048-wide input.
+struct Qwen4GdnAB {
+    const float* input;
+    const uint16_t* alpha;
+    const uint16_t* beta;
+    const float* dt;
+    const float* a;
+    float* decay;
+    float* update;
+};
+#endif
 void native_qwen4_gdn_q5_pair(const void* qkv_weights, const void* gate_weights, const void* prepared,
+#ifdef STRATA_Q4_LITE
+                             float* qkv, float* gate, int ncols, void* stream, const Qwen4GdnAB& ab = {});
+#else
                              float* qkv, float* gate, int ncols, void* stream);
+#endif
 void native_q5_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream);
 
