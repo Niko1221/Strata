@@ -1767,8 +1767,13 @@ bool ad102_b6_on() {
     if (supported[dev] == 0) {
         cudaDeviceProp p{};
         if (cudaGetDeviceProperties(&p, dev) != cudaSuccess) return false;
+#ifdef STRATA_Q4_LITE
+        supported[dev] = p.major == 8 && p.minor == 9 && p.multiProcessorCount >= 114 &&
+                         p.memoryBusWidth == 384 && p.l2CacheSize >= (72 << 20) ? 1 : -1;
+#else
         supported[dev] = p.major == 8 && p.minor == 9 && p.multiProcessorCount == 114 &&
                          p.memoryBusWidth == 384 && p.l2CacheSize >= (72 << 20) ? 1 : -1;
+#endif
     }
     return supported[dev] == 1;
 }
