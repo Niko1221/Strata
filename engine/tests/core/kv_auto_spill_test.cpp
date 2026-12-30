@@ -391,6 +391,51 @@ void test_10908_and_11275_unified_ram_rule() {
     }
 }
 
+#ifdef STRATA_Q4_LITE
+void test_f5_vram_elastic_allows_auto_kv_spill() {
+    // F5: 24 GB RTX 3090 running with --vram-elastic at 64K & 128K must still engage auto KV-spill
+    // so hot MoE experts are protected instead of starving under static full-context KV!
+    for (const int64_t ctx : {65536LL, 131072LL, 262144LL}) {
+        auto in = make_q4_case(24, ctx, 0, 48, 64, 20, false, true);
+        in.vram_elastic = true;
+        auto res = kas::plan_auto_kv_spill(in, [&](int64_t w) { return mock_q4lite_total_sessions(ctx, w, 0); });
+        CHECK(res.auto_enabled);
+        CHECK(res.chosen_kv_resident > 0 && res.chosen_kv_resident < ctx);
+        CHECK(res.chosen_expert_slots > res.full_kv_expert_slots);
+    }
+    // 32 GB RTX 5090 running Balanced-v3 (21 GiB) with --vram-elastic at 512K: auto-spill recovers hot experts!
+    {
+        auto in = make_q4_case(32, 524288, 0, 96, 128, 21, false, true);
+        in.vram_elastic = true;
+        auto res = kas::plan_auto_kv_spill(in, [&](int64_t w) { return mock_q4lite_total_sessions(524288, w, 0); });
+        CHECK(res.auto_enabled);
+        CHECK(res.chosen_expert_slots > res.full_kv_expert_slots);
+    }
+}
+
+void test_e12_cold_kv_ssd_spill() {
+    // E12: tight-RAM host (16 GB RAM, 8 GB available) with 16 GB GPU at 256K context:
+    // host pin ceiling is too tight for pure-RAM KV copy, so E12 enables SSD-backed cold KV spill
+    // when the spill volume has >= host_kv_full + 4 GiB free, and fails closed when disk is full.
+    auto in = make_q4_case(16, 262144, 0, 8, 16, 15, false, false);
+    in.host_ceiling.later_host_bytes = 15ull * GiB;
+    in.ssd_kv_spill_supported = true;
+    in.ssd_spill_free_bytes = 32ull * GiB;
+    auto res = kas::plan_auto_kv_spill(in, [&](int64_t w) { return mock_q4lite_total_sessions(262144, w, 0); });
+    CHECK(res.auto_enabled);
+    CHECK(res.enable_ssd_kv_spill);
+    CHECK(res.chosen_kv_resident > 0 && res.chosen_kv_resident < 262144);
+    CHECK(res.chosen_expert_slots > res.full_kv_expert_slots);
+
+    // Insufficient disk space -> fail closed (host_ram_insufficient)
+    in.ssd_spill_free_bytes = 1ull * GiB;
+    auto res_no_disk = kas::plan_auto_kv_spill(in, [&](int64_t w) { return mock_q4lite_total_sessions(262144, w, 0); });
+    CHECK(!res_no_disk.auto_enabled);
+    CHECK(!res_no_disk.enable_ssd_kv_spill);
+    CHECK(std::strcmp(res_no_disk.reason, "host_ram_insufficient") == 0);
+}
+#endif
+
 }  // namespace
 
 int main() {
@@ -399,6 +444,10 @@ int main() {
     test_dflash2_stream_opt_floor();
     test_4tier_host_ram_wddm_ttm_and_uma_guards();
     test_10908_and_11275_unified_ram_rule();
+#ifdef STRATA_Q4_LITE
+    test_f5_vram_elastic_allows_auto_kv_spill();
+    test_e12_cold_kv_ssd_spill();
+#endif
     std::printf("kv_auto_spill_test: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

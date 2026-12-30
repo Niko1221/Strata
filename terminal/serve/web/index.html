@@ -211,12 +211,13 @@
         </div>
         <div class="st-card req-card">
           <div class="req-head"><h2 class="card-title"><svg class="st-icon" aria-hidden="true"><use href="web/sprite.svg#i-clock"/></svg>Recent requests</h2>
+            <span class="req-filter" id="req-filter" hidden></span>
             <button class="st-btn st-btn--secondary" id="req-all" hidden>Show all</button></div>
           <div class="table-wrap" id="req-wrap" tabindex="0" role="region" aria-label="Recent requests">
             <table class="st-table">
-              <thead><tr><th>Time</th><th>Status</th><th class="num">Prompt</th><th class="num">Reused</th><th class="num">Output</th>
+              <thead><tr><th>Time</th><th data-i18n="caller.col">Caller</th><th>Status</th><th class="num">Prompt</th><th class="num">Reused</th><th class="num">Output</th>
                 <th class="num" title="New prompt tokens per second, excluding reused cache tokens (engine prompt time)">Prefill t/s</th><th class="num">Decode t/s</th><th class="num" id="req-hit" title="While writing the answer: the share of the experts looked up that were already in VRAM. Experts the GPU read over PCIe (--pcie-frac) are not counted in it; their share of all routed experts is shown after it (+N% PCIe)">VRAM hit rate</th><th class="num">Duration</th></tr></thead>
-              <tbody id="req-body"><tr><td colspan="9" class="muted">No requests yet</td></tr></tbody>
+              <tbody id="req-body"><tr><td colspan="10" class="muted">No requests yet</td></tr></tbody>
             </table>
           </div>
           <p class="muted req-totals" id="req-totals"></p>

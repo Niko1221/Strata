@@ -151,8 +151,19 @@
   --chat-text: color-mix(in srgb, var(--st-ink) 86%, var(--st-ink-muted));
   --turn-gap: 16px;
 }
-:root[data-measure='wide'] .chatcol { --chat-width: 1064px; --st-measure: 72ch; }
-:root[data-measure='full'] .chatcol { --chat-width: 100%; --st-measure: 400ch; }
+/* #12309: On wide conversation panes, scale the chat column cleanly and align prose with the wide/full column width. */
+@container conversation (min-width: 1120px) {
+  .chatcol .chat .chat__inner,
+  .chatcol .composer .composer__inner {
+    --chat-width: clamp(780px, 68cqi, 960px);
+  }
+  .chatcol .st-msg--assistant .st-bubble > p,
+  .chatcol .st-msg--assistant .st-bubble > :is(ol, ul, blockquote) {
+    max-width: min(100%, max(var(--st-measure), 72ch));
+  }
+}
+:root[data-measure='wide'] .chatcol { --chat-width: min(1160px, 88cqi); --st-measure: 100%; }
+:root[data-measure='full'] .chatcol { --chat-width: 100%; --st-measure: 100%; }
 :root[data-density='compact'] .chatcol { --turn-gap: 6px; }
 :root[data-contrast='increased'] .chatcol { --chat-text: var(--st-ink); --chat-edge: var(--st-ink-muted); }
 .chatcol > .main__body.chat {

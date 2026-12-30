@@ -140,6 +140,10 @@ struct Opts {
     bool spec = false;            // speculative decoding with Fast Partial-MTP (auto-enabled when --dmtp5 is given unless --spec 0)
     int mtp_depth = 0;            // chained MTP depth 1..3 (0 = default 3)
     float dcut = -1.f;            // confidence threshold for chaining depth 2..3 (<0 = default 0.45)
+    int dev_idx = 0;              // Level Zero GPU index (single-GPU or pipeline stage)
+    int layer_begin = 0;          // inclusive block index owned by this Engine stage
+    int layer_end = -1;           // exclusive block index (-1 = all blocks)
+    int parallel = 1;             // concurrent conversation slots (1..8, --parallel N)
     int kv_resident = -1;         // --kv-resident <cells>: -1=auto, 0=off, >0=VRAM resident hot window (floor 4096)
     int kv_grow = -1;             // --kv-grow (1) / --no-kv-grow (0) / auto (-1): elastic growable VRAM DSA KV
 };
@@ -211,7 +215,14 @@ struct Pool {
 
 class Engine {
 public:
+    static std::vector<sycl::device> enumerate_l0_gpus();
     sycl::queue q;
+    int dev_idx = 0;
+    int layer_begin = 0;
+    int layer_end = -1;
+    bool owns_layer_idx(int bi) const {
+        return bi >= layer_begin && (layer_end < 0 || bi < layer_end);
+    }
     Opts o;
     MappedFile mf;
     std::unique_ptr<ncx::Pack> gpack;   // kept alive for GGUF (owns mmap + synth_bufs + split expert pread)
@@ -386,6 +397,38 @@ public:
     void launch_pending_promos();
     void complete_active_promos();
 
+    // Adaptive expert cache (#11874, NCSY_ADAPTIVE_CACHE=0 restores the hits/tail policy above): every routed expert collects a
+    // decaying use count ("heat", half-life in tokens) seeded from the pack prior. After each decode pass the hottest
+    // missed experts replace colder resident ones; after a prompt one bulk exchange fits VRAM to what the prompt used.
+    bool adaptive_cache = true;
+    double heat_half = 2048.0;           // half-life in tokens (NCSY_HEAT_HALF)
+    int promo_step = 8;                  // swaps per decode pass, <= kPromoPin (NCSY_PROMO_STEP)
+    int promo_bulk = 512;                // swaps after a prompt (NCSY_PROMO_BULK)
+    std::vector<double> exp_heat;        // scaled by heat_gain, so an unused entry needs no update
+    double heat_gain = 1.0;              // weight of a use now: 2^(tokens / heat_half), renormalised before it overflows
+    double heat_time = 0.0;              // tokens since the last renormalisation
+    std::vector<int> miss_list;          // distinct experts missed in this pass
+    std::vector<uint8_t> miss_seen;
+    bool bulk_due = false;               // a prompt chunk ran since the last bulk exchange
+    static constexpr int kPromoPin = 16;
+    uint8_t* promo_pin[kPromoPin] = {};  // staging of candidates without a device-layout pinned copy
+    // Exchange (native packs): the victim is copied out into a spare pinned slab and the promoted expert's slab becomes the
+    // next spare, so the RAM tier does not grow. A GGUF expert has another layout in VRAM and needs its RAM copy instead.
+    std::unordered_map<uint32_t, std::vector<uint8_t*>> spare_slabs;  // per size class
+    bool backed(int i) const { return exp_host[static_cast<size_t>(i)] != nullptr || exp_page[static_cast<size_t>(i)] != nullptr; }
+    long n_bulk = 0, n_cpu_jobs = 0, n_staged = 0;
+    bool adaptive_on() const { return adaptive_cache && dyn_cache && !async_ok && !exp_heat.empty(); }
+    void heat_init();
+    void heat_advance(int tokens);
+    void heat_add(int i, double uses) { if (!exp_heat.empty()) exp_heat[static_cast<size_t>(i)] += uses * heat_gain; }
+    struct Swap { int cand; int slot_idx; uint32_t cls_key; double gain; };
+    void pick_swaps(std::vector<int>& cands, size_t max_n, bool idle, std::vector<Swap>& out);
+    sycl::event start_swap(const Swap& s, uint8_t* staged);
+    std::vector<uint8_t> moved;      // experts that changed place (NCSY_CACHE_VERIFY)
+    void verify_cache();             // compares every moved expert with the pack, byte by byte
+    std::vector<std::pair<uint32_t, uint8_t*>> swapped_out;  // slabs of promoted experts, spare again when their copy is done
+    void bulk_exchange();
+
     // Concurrent CPU miss compute + ring-buffered pinned host staging (zero q.wait() across verify/decode layers!)
     CpuMoePool* cpu_moe = nullptr;
     bool cpu_moe_on = true;
@@ -405,7 +448,7 @@ public:
     bool vbank_used[2] = {};
     int vbank_idx = 0;
     int32_t* am_h = nullptr;        // pinned host [16]
-    ExpDev* ed_upd_h = nullptr;     // pinned host [8] for dynamic ed_d updates
+    ExpDev* ed_upd_h = nullptr;     // pinned host [2 * kPromoPin] for dynamic ed_d updates
 
     // Borrowed pp-pool (CH_PP = 4096/2048 from tail VRAM expert slab during >=2048-token prefills, restored before decode!)
     int pp_chunk = 0;
@@ -433,8 +476,10 @@ public:
     // Early ShortcutMoE state for overlapped GPU/CPU miss compute during mixer+shared (T=1..8)
     struct EarlyMoeState {
         bool active = false;
+        bool has_ev_idx = false;
         int slot = 0;
         int Tn = 1;
+        sycl::event ev_idx;
         sycl::event ev_route;
         CpuMoeJob jobs[32];
         alignas(32) float z_rot[8][768]{};
@@ -443,10 +488,22 @@ public:
     void moe_early_finish(int lid, int Tn);
 
     // state
+    static constexpr int kMaxParallel = 8;
+    struct SlotState {
+        int past = 0;
+        std::vector<float*> gdp_S;
+        std::vector<float*> gdp_prev;
+        std::vector<uint16_t*> kc, vc, ikc;
+    };
     int past = 0;
     std::vector<float*> gdp_S, gdp_prev;
     std::vector<uint16_t*> kc, vc, ikc;  // BF16 per DSA layer (10 KiB/tok -> 5 GiB @ 512K, 10 GiB @ 1M)
     std::unordered_map<int, int> gdp_idx, dsa_idx;
+    std::vector<SlotState> slots;        // per-conversation state (slots[0] aliases default buffers)
+    int num_slots = 1;
+    int bound_slot = 0;
+    const int* multi_slots = nullptr;    // non-null during batched multi-slot decode (1 token per slot)
+    int multi_B = 0;
 
     // Streamed host-pinned DSA KV (--kv-resident) & elastic growable VRAM KV (--kv-grow)
     bool kv_stream_on = false;
@@ -509,6 +566,7 @@ public:
         return sycl::property_list{sycl::property::queue::in_order(), sycl::ext::intel::property::queue::immediate_command_list()};
     }
     Engine();
+    Engine(const sycl::device& dev, int dev_idx, int layer_begin, int layer_end);
     ~Engine();
 
     template <class T>
@@ -517,6 +575,14 @@ public:
         void* p = bytes > 0 ? sycl::aligned_alloc_device(64, bytes, q) : sycl::malloc_device(64, q);
         if (!p) throw std::runtime_error("device allocation failed (" + std::to_string(bytes / 1048576) + " MiB)");
         tracked_bytes += bytes;
+        return static_cast<T*>(p);
+    }
+
+    template <typename T>
+    T* halloc(size_t n) {
+        const size_t bytes = n * sizeof(T);
+        void* p = sycl::malloc_host(bytes > 0 ? bytes : 64u, q);
+        if (!p) throw std::runtime_error("host pinned allocation failed (" + std::to_string((bytes + 1048575u) / 1048576u) + " MiB)");
         return static_cast<T*>(p);
     }
 
@@ -568,9 +634,17 @@ public:
 
     void load(const Opts& op);
     void alloc_state();
+    void alloc_extra_slots();
     void reset();
+    void bind_slot(int s);
+    void reset_slot(int s);
     // returns logits of the last `nlog` positions (host, [nlog][V]) when out != nullptr
     void forward(const int32_t* ids, int n, std::vector<float>* out, int nlog);
+    void forward_stage0(const int32_t* ids, int n, float* host_cur_out);
+    void forward_stage1(const float* host_cur_in, int n, std::vector<float>* out, int nlog, bool want_logits = true);
+    void forward_multi(const int* slot_ids, const int32_t* ids, int B);
+    void forward_stage0_multi(const int* slot_ids, const int32_t* ids, int B, float* host_cur_out);
+    void forward_stage1_multi(const int* slot_ids, const float* host_cur_in, int B);
     void forward_prompt_mtp(const int32_t* ids, int n);  // prefill prompt + populate MTP 8K KV ring tail + 512 context arena
     int32_t next_token_greedy();  // argmax of the last logits row (device)
     int32_t next_token_greedy_from(const float* l) const {

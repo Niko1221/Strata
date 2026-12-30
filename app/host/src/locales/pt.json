@@ -3703,5 +3703,7 @@
   "s9010f": "A meta está pausada. Digite /goal resume para continuar.",
   "s9010g": "Não foi possível ler a meta, então eu a pausei. Digite /goal resume para continuar.",
   "s9010h": "Suas próprias regras são longas demais para este modelo. Ele lê os primeiros {0} de {1} caracteres e é informado de onde está o resto.",
-  "s9010i": "As regras em {0} são longas demais para este modelo. Ele lê os primeiros {1} de {2} caracteres e é informado de onde está o resto."
+  "s9010i": "As regras em {0} são longas demais para este modelo. Ele lê os primeiros {1} de {2} caracteres e é informado de onde está o resto.",
+  "s9010j": "O sistema não permitiu que o Strata executasse ou acessasse os arquivos do motor.",
+  "s9010k": "Verifique as permissões de arquivo e as opções de montagem das suas pastas do Strata e de modelos e tente novamente."
 }

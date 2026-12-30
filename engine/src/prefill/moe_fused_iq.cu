@@ -4166,6 +4166,11 @@ static void pp890_note(int gu_type, int d_type, bool own) {
 }
 #endif
 
+#if defined(__HIPCC__) && defined(STRATA_Q4_LITE)
+bool p1a_wanted();
+static bool p1a_l2();
+#endif
+
 bool native_supported(int gu_type, int d_type) {
 #if defined(STRATA_HIP_GFX1150) && !defined(STRATA_FUSED_GEO_N_EMBD)
     if (pp890_takes_pair(gu_type, d_type)) return true;   // the PP890 pairs; every other pair goes on to the rules below (the Control's STRATA_PF_FUSED=1: the int8 kernels)
@@ -4360,6 +4365,13 @@ bool native_supported(int gu_type, int d_type) {
         card.tq_geo_ok = (D_ROWS_K <= D_ROWS_N && D_ROWS_K % 128 == 0 && GU_ROWS_K % 128 == 0);
         card.has_x16 = true;
         card.req_dm16 = true;
+#if defined(STRATA_Q4_LITE)
+        card.p1a_on = p1a_wanted();
+        card.p1a_l2 = p1a_l2();
+#if defined(STRATA_HIP_GFX1150) && !defined(STRATA_FUSED_GEO_N_EMBD)
+        card.pp890_on = pp890_moe_on();
+#endif
+#endif
         card.r9700_moe = r9700_fused_moe_on();
         card.r9700_w12p = r9700_w12p_wanted();
         card.r9700_h12p = r9700_h12p_wanted();

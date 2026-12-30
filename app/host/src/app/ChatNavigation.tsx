@@ -3,6 +3,7 @@ import { Icon, IconBtn } from '../components/ui';
 import { tr } from '../lib/i18n';
 import { useAppMode } from '../lib/app-mode';
 import { runCommand } from '../lib/commands';
+import { focusChatComposer } from '../lib/composer-focus';
 import { getHistoryJump, observeHistoryJump, openChatHistory, setHistoryJump } from '../lib/chat-history';
 import { useStore } from '../lib/store';
 
@@ -31,7 +32,7 @@ export function SidebarOpener({ chat = false }: { chat?: boolean }) {
   if (mode === 'visible') return null;
   if (customChrome) {
     return chat ? <div className="sidebar-opener">
-      <IconBtn name="new-chat" title={tr('New chat')} onClick={() => runCommand('new')}/>
+      <IconBtn name="new-chat" title={tr('New chat')} onClick={() => { (document.activeElement as HTMLElement | null)?.blur?.(); runCommand('new'); requestAnimationFrame(() => focusChatComposer(document)); }}/>
     </div> : null;
   }
   const overlay = mode === 'overlay';
@@ -42,7 +43,7 @@ export function SidebarOpener({ chat = false }: { chat?: boolean }) {
         runCommand('sidebar');
         if (!overlay) focusNavigation('.nav__collapse');
       }}><Icon name="panel" size={19}/></button>
-    {chat && <IconBtn name="new-chat" title={tr('New chat')} onClick={() => runCommand('new')}/>}
+    {chat && <IconBtn name="new-chat" title={tr('New chat')} onClick={() => { (document.activeElement as HTMLElement | null)?.blur?.(); runCommand('new'); requestAnimationFrame(() => focusChatComposer(document)); }}/>}
   </div>;
 }
 

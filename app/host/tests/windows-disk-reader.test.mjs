@@ -1,38 +1,29 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { EventEmitter } from 'node:events';
 import { parseWindowsDiskLine, createWindowsDiskReader, diskRate } from '../server/system-telemetry.mjs';
 
-function fakeSpawn(log) {
-  return (cmd, args) => {
-    const proc = new EventEmitter();
-    proc.stdout = new EventEmitter();
-    proc.stdout.unref = () => {};
-    proc.unref = () => {};
-    proc.kill = () => { proc.killed = true; };
-    log.push({ cmd, args, proc });
-    return proc;
-  };
-}
-
-test('one PowerShell is started and reused for every sample (#3939)', () => {
-  const log = [];
-  const reader = createWindowsDiskReader({ spawnFn: fakeSpawn(log), now: () => 1000 });
-  assert.equal(reader.read(), null, 'nothing before the first line');
-  reader.read(); reader.read();
-  assert.equal(log.length, 1);
-  log[0].proc.stdout.emit('data', '1000 2');
-  log[0].proc.stdout.emit('data', '000\n');
-  assert.deepEqual(reader.read(), { read: 1000, write: 2000, at: 1000 });
-  assert.equal(log.length, 1);
+test('native Win32 bridge disk reader caches PDH counters and expires stale values (#12270)', async () => {
+  let clock = 1000, calls = 0;
+  const reader = createWindowsDiskReader({
+    fetchCounters: async () => { calls++; return { ok: true, read: 1000, write: 2000, at: clock }; },
+    intervalSec: 4,
+    now: () => clock,
+  });
+  try {
+    await reader.refresh();
+    assert.deepEqual(reader.read(), { read: 1000, write: 2000, at: 1000 });
+    assert.ok(calls >= 1);
+    clock += 25_000;
+    assert.equal(reader.read(), null, 'stale counter reading expires');
+  } finally { reader.stop(); }
 });
 
-test('after repeated early exits it stops starting processes', () => {
-  const log = [];
-  const reader = createWindowsDiskReader({ spawnFn: fakeSpawn(log), maxStarts: 3 });
-  for (let i = 0; i < 6; i++) { reader.read(); log.at(-1).proc.emit('exit'); }
-  assert.equal(log.length, 3);
-  assert.equal(reader.read(), null);
+test('unavailable bridge returns null without throwing', async () => {
+  const reader = createWindowsDiskReader({ fetchCounters: async () => null, now: () => 1000 });
+  try {
+    await reader.refresh();
+    assert.equal(reader.read(), null);
+  } finally { reader.stop(); }
 });
 
 test('garbage lines are ignored and a repeated reading gives no new rate', () => {
