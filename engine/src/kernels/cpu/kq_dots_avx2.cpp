@@ -637,13 +637,14 @@ void q5k_chunk_zen3(const uint8_t* blob, size_t stride, size_t up_off, const voi
 
 bool q5k_rows_zen3(const uint8_t* blob, size_t stride, size_t up_off, int n, const void* const* act,
                    int nt, float* const* out, int r0, int r1) {
-    if (n != (up_off ? 2048 : 512) || r1 - r0 < 8 || nt < 2 || nt > 4) return false;
+    if (n != (up_off ? 2048 : 512) || r1 - r0 < 8 || nt < (up_off ? 1 : 2) || nt > 4) return false;
     auto run = [&](auto count) {
         constexpr int width = decltype(count)::value;
         if (up_off) q5k_chunk_zen3<width, 8>(blob, stride, up_off, act, out, r0, r1);
         else q5k_chunk_zen3<width, 2>(blob, stride, 0, act, out, r0, r1);
     };
     switch (nt) {
+        case 1: q5k_chunk_zen3<1, 8>(blob, stride, up_off, act, out, r0, r1); break;
         case 2: run(std::integral_constant<int, 2>{}); break;
         case 3: run(std::integral_constant<int, 3>{}); break;
         case 4: run(std::integral_constant<int, 4>{}); break;

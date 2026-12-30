@@ -53,7 +53,7 @@ int main(int argc, char** argv) {
             ap[t] = a;
             out[t] = got[t].data();
         }
-        const bool eligible = nt >= 2 && nt <= 4 && rows >= 8;
+        const bool eligible = (nt >= 2 || (nt == 1 && n == 2048)) && nt <= 4 && rows >= 8;
         const bool ran = kq::q5k_rows_zen3(w.data(), stride, up, n, ap.data(), nt, out.data(), 1, rows + 1);
         if (ran != eligible) ++fail;
         for (int t = 0; t < nt; ++t) {
