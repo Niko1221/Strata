@@ -1,7 +1,8 @@
 import { tr } from '../lib/i18n';
-import { useRef, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { FloatingMenu } from './FloatingMenu';
-import { Icon } from './ui';
+import { useSelectedPreviewId } from '../lib/code-preview';
+import { ErrorNotice, Icon } from './ui';
 import { artifactIcon, artifactLabel, safePreviewUrl, type PreviewArtifact } from '../lib/artifacts';
 import { api } from '../lib/client';
 export function ArtifactCard({ artifact: a, onPreview }: {
@@ -10,8 +11,10 @@ export function ArtifactCard({ artifact: a, onPreview }: {
 }) {
     const [menu, setMenu] = useState(false), [busy, setBusy] = useState(false), [error, setError] = useState('');
     const trigger = useRef<HTMLButtonElement>(null);
-    const url = a.url ? safePreviewUrl(a.url) : null;
-    const localPath = url && new URL(url).origin === location.origin && new URL(url).pathname.startsWith('/examples/') ? new URL(url).pathname : null;
+    const selected = useSelectedPreviewId() === a.id;
+    const url = useMemo(() => a.url ? safePreviewUrl(a.url) : null, [a.url]);
+    const source = useMemo(() => url ? new URL(url) : null, [url]);
+    const localPath = source?.origin === location.origin && source.pathname.startsWith('/examples/') ? source.pathname : null;
     const canReveal = !!localPath || a.content !== undefined || !!url?.startsWith('blob:');
     async function open(action: 'open' | 'reveal') {
         setMenu(false);
@@ -43,12 +46,43 @@ export function ArtifactCard({ artifact: a, onPreview }: {
             setBusy(false);
         }
     }
-    const isLocalHtml = a.kind === 'website' && (a.content !== undefined || !!url?.startsWith('/'));
+    const isLocalHtml = a.kind === 'website' && (a.content !== undefined || !!localPath);
     const kindBadge = isLocalHtml ? 'HTML' : tr(artifactLabel(a.kind));
-    const lineCount = a.content ? a.content.replace(/\n$/, '').split('\n').length : 0;
-    const hostHint = !a.content && url && !url.startsWith('/') && !url.startsWith('blob:')
-        ? (() => { try { return new URL(url).hostname.replace(/^www\./, ''); } catch { return ''; } })()
-        : '';
+    const lineCount = useMemo(() => a.content ? a.content.replace(/\n$/, '').split('\n').length : 0, [a.content]);
+    const hostHint = source && source.origin !== location.origin && source.protocol !== 'blob:'
+        ? source.hostname.replace(/^www\./, '') : '';
     const subDetail = lineCount > 1 ? tr("{0} lines", [lineCount]) : hostHint;
-    return <div className="artifact-card-wrap"><div className="artifact-card"><button type="button" className="artifact-card__open" onClick={() => onPreview(a)} aria-label={tr("Open {0} in sidebar", [a.title])}><span className="artifact-card__icon"><Icon name={isLocalHtml ? 'computer' : artifactIcon(a)} size={16}/></span><span className="artifact-card__body"><strong>{a.title}</strong><small><span className="artifact-card__badge">{kindBadge}</span>{subDetail ? <span className="artifact-card__sub">{subDetail}</span> : null}</small></span><span className="artifact-card__cta" aria-hidden="true"><Icon name="panel" size={13}/><span>{tr("Open")}</span></span></button><button ref={trigger} type="button" className="st-btn st-btn--icon artifact-card__more" aria-label={tr("Options for {0}", [a.title])} title={tr("Options for {0}", [a.title])} aria-haspopup="menu" aria-expanded={menu} disabled={busy} onClick={() => setMenu(v => !v)}><Icon name="ellipsis" size={15}/></button></div>{tr(error ? <p className="xs inline-error" role="alert">{tr(error)}</p> : null)}{tr(menu ? <FloatingMenu anchor={trigger.current} title={tr("Open {0}", [a.title])} onClose={() => setMenu(false)}><button role="menuitem" className="menu__item" onClick={() => { setMenu(false); onPreview(a); }}><Icon name="panel"/>{tr("Open in sidebar")}</button><button role="menuitem" className="menu__item" disabled={!canReveal} title={tr(!canReveal ? 'This website has no local file' : undefined)} onClick={() => void open('reveal')}><Icon name="folder"/>{tr("Show in file explorer")}</button><button role="menuitem" className="menu__item" onClick={() => void open('open')}><Icon name="computer"/>{tr("Open in default app")}</button>{tr(!canReveal ? <p className="composer-menu-note xs muted">{tr("Websites open in your default browser.")}</p> : a.content !== undefined || a.url?.startsWith('blob:') ? <p className="composer-menu-note xs muted">{tr("Opens a local copy of this preview.")}</p> : null)}</FloatingMenu> : null)}</div>;
+    return <div className="artifact-card-wrap">
+        <div className="artifact-card" data-selected={selected || undefined}>
+            <button type="button" className="artifact-card__open" aria-current={selected || undefined} title={a.title}
+                onClick={() => onPreview(a)} aria-label={tr("Open {0} in sidebar", [a.title])}>
+                <span className="artifact-card__icon"><Icon name={isLocalHtml ? 'computer' : artifactIcon(a)} size={16}/></span>
+                <span className="artifact-card__body">
+                    <strong dir="auto">{a.title}</strong>
+                    <small>
+                        <span className="artifact-card__badge">{kindBadge}</span>
+                        {subDetail && <span className="artifact-card__sub">{subDetail}</span>}
+                    </small>
+                </span>
+                <span className="artifact-card__cta" aria-hidden="true"><Icon name="panel" size={13}/><span>{tr("Open")}</span></span>
+            </button>
+            <button ref={trigger} type="button" className="st-btn st-btn--icon artifact-card__more" aria-label={tr("Options for {0}", [a.title])}
+                title={tr("Options for {0}", [a.title])} aria-haspopup="menu" aria-expanded={menu} aria-busy={busy} disabled={busy}
+                onClick={() => setMenu(v => !v)}><Icon name={busy ? "refresh" : "ellipsis"} size={15}/></button>
+        </div>
+        {error && <ErrorNotice message="The file was not opened" detail={error} onDismiss={() => setError('')}/>}
+        {menu && <FloatingMenu anchor={trigger.current} title={tr("Open {0}", [a.title])} onClose={() => setMenu(false)}>
+            <button role="menuitem" className="menu__item" onClick={() => { setMenu(false); onPreview(a); }}>
+                <Icon name="panel"/>{tr("Open in sidebar")}
+            </button>
+            <button role="menuitem" className="menu__item" disabled={!canReveal} title={tr(!canReveal ? 'This website has no local file' : undefined)} onClick={() => void open('reveal')}>
+                <Icon name="folder"/>{tr("Show in file explorer")}
+            </button>
+            <button role="menuitem" className="menu__item" onClick={() => void open('open')}>
+                <Icon name="computer"/>{tr("Open in default app")}
+            </button>
+            {!canReveal ? <p className="composer-menu-note xs muted">{tr("Websites open in your default browser.")}</p>
+                : a.content !== undefined || a.url?.startsWith('blob:') ? <p className="composer-menu-note xs muted">{tr("Opens a local copy of this preview.")}</p> : null}
+        </FloatingMenu>}
+    </div>;
 }

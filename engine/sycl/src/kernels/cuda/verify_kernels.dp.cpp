@@ -2433,7 +2433,7 @@ bool gdn_try_qwen4_readonly_norm(const float* state, const float* h, int conv_ch
         const char* v = std::getenv("STRATA_SYCL_QWEN4_DENSE_GDN");
         return !v || v[0] != '0';
     }();
-    if (!env_ok || !qwen4_bmg::verify(q.get_device())) return false;
+    if (!env_ok || !(qwen4_bmg::verify(q.get_device()) || qwen4_bmg::a770_gdn16(q.get_device()))) return false;
     if (xq_out) {
         static const bool split = [] { const char* v = std::getenv("STRATA_GDN_SPLIT"); return v && v[0] == '1'; }();
         if (split) return false;

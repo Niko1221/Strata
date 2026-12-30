@@ -18,10 +18,10 @@ test('the question notice is the approval notice\'s title with no new sentence, 
 
 test('a new question notifies once; the same question again (a reload, a repeat frame) does not', () => {
   const store = src('lib/store.ts');
-  assert.match(store, /import \{ approvalNeeded, questionAsked, workFinished \} from '\.\/attention';/);
+  assert.match(store, /import \{ approvalNeeded, questionAsked, [^}]*workFinished \} from '\.\/attention';/);
   const at = store.indexOf('export function addAgentAsk(');
   const body = store.slice(at, store.indexOf('\n}\n', at));
-  assert.match(body, /if \(ask && loopScheduler\.isRunning\(sessionId\)\) \{[^\n]*return; \}/, 'a /loop question is skipped before anything else');
-  assert.match(body, /const known = \(state\.agentAsks\[sessionId\] \?\? \[\]\)\.some\(a => a\.callId === ask\.callId\);/);
-  assert.match(body, /if \(!known\) void questionAsked\(state\.approvalNotify\);/);
+  assert.match(body, /^[^\n]*\n  const ask = readAsk\(frame\);\s*if \(!ask\) return;\s*\/\/[^\n]*\n\s*if \(loopScheduler\.answering\(sessionId\)\) \{[^\n]*return; \}/, 'a /loop question is skipped before anything else');
+  assert.match(body, /const had = state\.agentAsks\[sessionId\] \?\? \[\], rest = had\.filter\(a => a\.callId !== ask\.callId\);/);
+  assert.match(body, /if \(rest\.length === had\.length\) void questionAsked\(state\.approvalNotify\);/);
 });

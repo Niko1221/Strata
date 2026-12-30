@@ -640,11 +640,13 @@ DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match, int pa
     const int t_full = fit(std::min(lookup_k, max_t_ - 1) + 1);
     const bool need_probe = !fixed_ && t_full > 1 &&
                             (cost_n_[bk_][t_full] - delayed_n_[bk_][t_full] + tried_[bk_][t_full] < kProbes || lookup_stale(t_full));
+    const int bkt = bucket(match);
     if (best_t > 0 && best > base * (1.0 + margin_)) {
         p.lookup = true;
         p.t = best_t;
         // a wider size that is unmeasured or whose cost has gone stale is measured, so a guessed prior or one slow stretch cannot price it out for good
         if (best_t < t_full && q >= 0.85 && need_probe) p.t = t_full;
+        declined_[(size_t) bkt] = 0;
         return p;
     }
     // a guessed cost can keep the policy from ever measuring a size: the first few times a confident lookup would
@@ -652,6 +654,19 @@ DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match, int pa
     if (t_full > p.t && need_probe && q >= 0.85) {
         p.lookup = true;
         p.t = t_full;
+        declined_[(size_t) bkt] = 0;
+        return p;
+    }
+    // D3 (#8501): re-probe suffix lookup after 24 consecutive declined offers in this match bucket so an early
+    // prose stretch cannot permanently disable lookup until restart when the session moves to edits/code.
+    if (!fixed_ && lookup_k >= 2 && ++declined_[(size_t) bkt] >= 24) {
+        const int probe_k = std::min(lookup_k, std::min(7, max_t_ - 1));
+        const int probe_t = fit(probe_k + 1);
+        if (probe_t > 1) {
+            declined_[(size_t) bkt] = 0;
+            p.lookup = true;
+            p.t = probe_t;
+        }
     }
     return p;
 }
@@ -704,6 +719,13 @@ void DraftPolicy::reset_learning() {
     learner_.reset();
     forced_total_ = 0;
     forced_.fill(0);
+}
+
+void DraftPolicy::reset_lookup_ema() {
+    ok_.fill(0.0);
+    bad_.fill(0.0);
+    cok_.fill(0.0);
+    cbad_.fill(0.0);
 }
 
 void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double round_ms) {

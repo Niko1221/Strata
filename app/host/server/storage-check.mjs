@@ -11,3 +11,11 @@ export function nativeUnloadPlan({ changed, unload, instances }) {
   if (unload !== true) return { refuse: 'Unload native models before changing the model folder.', ids: [] };
   return { refuse: null, ids: running.map(i => i.id) };
 }
+
+/** Older clients omit the snapshot. A supplied list must match the exact instances the user saw. */
+export function sameInstances(expected, current) {
+  if (!Array.isArray(expected) || expected.length !== current.length) return false;
+  const ids = new Set(current);
+  return expected.every(id => ids.delete(id)) && ids.size === 0;
+}
+export const instancesChanged = 'The loaded models changed. Review them before changing the folder.';

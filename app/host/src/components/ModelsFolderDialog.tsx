@@ -1,5 +1,7 @@
 import { tr, localeTag } from '../lib/i18n';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useLifecycle } from '../lib/store';
+import { useSettingsDraft } from '../lib/settings-drafts';
 import { Bar, Btn, Dialog, Icon } from './ui';
 import { api, ApiError } from '../lib/client';
 import { nativeAction, refreshNative, useNative, type NativeJob, type NativeState } from '../lib/native';
@@ -42,14 +44,19 @@ function Failure({ message, next, details }: { message: string; next?: string; d
 }
 
 /** Settings > Storage > Models folder: the card, the folder dialog with its three choices, the progress of a move and what came of it. */
-export function ModelsFolderCard({ blocked }: { blocked: boolean }) {
+export function ModelsFolderCard({ blocker }: { blocker: ReactNode }) {
+    const blocked = !!blocker;
+    const lifecycle = useLifecycle();
     const native = useNative();
+    const [expectedInstances, setExpectedInstances] = useState<string[]>([]);
+    const [reviewMove, setReviewMove] = useState<'resume' | 'leave' | null>(null);
     const [plan, setPlan] = useState<Plan | null>(null);
     const [stage, setStage] = useState<'issue' | 'drive' | 'choose' | null>(null);
     const [choice, setChoice] = useState<Choice>('move');
     const [pending, setPending] = useState(false);
     const [error, setError] = useState<{ message: string; details?: string } | null>(null);
     const [typing, setTyping] = useState(false), [typed, setTyped] = useState('');
+    const discard = useSettingsDraft(typing && !!typed.trim(), pending, !!error);
     const [jobId, setJobId] = useState<string | null>(null);
     const [outcome, setOutcome] = useState<{ job: NativeJob } | null>(null);
     const [notice, setNotice] = useState('');
@@ -58,12 +65,20 @@ export function ModelsFolderCard({ blocked }: { blocked: boolean }) {
     const [resumed, setResumed] = useState<{ from: string; to: string } | null>(null);
     const folder = native?.downloadDirectory ?? '';
     const free = native?.downloadFreeBytes ?? null;
-    const usage = native?.installed?.usage?.total_bytes ?? 0;
+    const usage = native?.installed?.usage?.total_bytes;
+    const instances = native?.instances ?? [];
+    const changed = instances.length !== expectedInstances.length || instances.some(i => !expectedInstances.includes(i.id));
+    const refusal = blocked ? tr('Wait for the current model operation to finish.')
+        : changed || (plan && (plan.running !== instances.length || plan.current !== folder))
+        ? tr('Your models or folder changed. Cancel and review the new selection.')
+        : instances.length && !lifecycle.allowed ? tr(lifecycle.reason) : '';
+    const impact = instances.length > 0 && <p className="storage-impact small"><Icon name="warning" size={16}/>
+        {tr('Will unload {0}.', [list(instances.map(i => i.label || i.model))])} {tr('Load a model again after switching.')}</p>;
     const moving = native?.jobs.find(j => j.kind === 'models-move' && j.state === 'running') ?? null;
     const finished = jobId ? native?.jobs.find(j => j.id === jobId && j.kind === 'models-move' && j.state !== 'running') : undefined;
     useEffect(() => { if (finished && !outcome) { setOutcome({ job: finished }); setStopping(false); void refreshNative(true); } }, [finished, outcome]);
     const total = native?.downloadTotalBytes ?? null;
-    const used = free !== null && total ? Math.min(100, Math.max(1, ((total - free) / total) * 100)) : 0;
+    const used = free !== null && total ? Math.min(100, Math.max(0, ((total - free) / total) * 100)) : 0;
     useEffect(() => { if (moving && !jobId) setJobId(moving.id); }, [moving, jobId]);
 
     /* A move that a crash or a stop left half done: found again at the next start, with its two choices. */
@@ -75,11 +90,13 @@ export function ModelsFolderCard({ blocked }: { blocked: boolean }) {
         return () => { live = false; };
     }, [moving, outcome, folder]);
     async function finishMove() {
-        if (!unfinished) return;
+        if (!unfinished || pending || refusal) return;
         setPending(true);
         setError(null);
         try {
-            const result = await api.post<NativeJob>('/api/native/models-folder/resume', { stopRunning: true });
+            const result = await api.post<NativeJob>('/api/native/models-folder/resume', { stopRunning: !!expectedInstances.length, expectedInstances });
+            if (!result.id) throw new Error(tr('Could not confirm the move. Check Storage again.'));
+            setReviewMove(null);
             setResumed(unfinished);
             setUnfinished(null);
             if (result.id) { setJobId(result.id); setOutcome(null); await refreshNative(true); }
@@ -88,11 +105,12 @@ export function ModelsFolderCard({ blocked }: { blocked: boolean }) {
         finally { setPending(false); }
     }
     async function leaveMove() {
-        if (!unfinished) return;
+        if (!unfinished || pending || blocked) return;
         setPending(true);
         setError(null);
         try {
             await api.post('/api/native/models-folder/leave', {});
+            setReviewMove(null);
             setNotice(tr('The partial copies were removed. Your models are in {0}.', [unfinished.from]));
             setUnfinished(null);
             await refreshNative(true);
@@ -101,8 +119,15 @@ export function ModelsFolderCard({ blocked }: { blocked: boolean }) {
         finally { setPending(false); }
     }
 
-    function leave() { setPlan(null); setStage(null); setError(null); setTyping(false); }
+    function leave() { setPlan(null); setStage(null); setError(null); }
+    function closeReview() { if (!pending) { setReviewMove(null); setError(null); } }
+    function review(action: 'resume' | 'leave') {
+        setError(null);
+        setExpectedInstances(instances.map(i => i.id));
+        setReviewMove(action);
+    }
     async function pick(path = '') {
+        if (blocked || pending || moving) return;
         setPending(true);
         setError(null);
         setNotice('');
@@ -110,10 +135,10 @@ export function ModelsFolderCard({ blocked }: { blocked: boolean }) {
             const result = await api.post<{ cancelled?: boolean; plan?: Plan }>('/api/native/models-folder/plan', { path });
             if (result.cancelled || !result.plan) return;
             const next = result.plan;
-            setTyping(false);
+            setExpectedInstances(instances.map(i => i.id));
             setPlan(next);
-            if (next.issue?.code === 'same') { setPlan(null); return; }
-            setChoice(next.choices.move.possible ? 'move' : 'keep');
+            if (next.issue?.code === 'same') { setPlan(null); setNotice(tr('This is your current models folder.')); return; }
+            setChoice(next.choices.move.possible ? 'move' : next.choices.keep.possible ? 'keep' : 'empty');
             setStage(next.issue ? 'issue' : next.wholeDrive ? 'drive' : 'choose');
         }
         catch (e) {
@@ -123,12 +148,15 @@ export function ModelsFolderCard({ blocked }: { blocked: boolean }) {
         finally { setPending(false); }
     }
     async function start() {
-        if (!plan) return;
+        if (!plan || refusal || pending || !plan.choices[choice].possible) return;
         setPending(true);
         setError(null);
         try {
-            const result = await api.post<NativeJob & { done?: boolean; setAside?: string[] }>('/api/native/models-folder/start', { path: plan.picked, choice, stopRunning: true });
-            if (result.id) { setJobId(result.id); setOutcome(null); setStage(null); await refreshNative(true); setPlan(prev => prev); return; }
+            const result = await api.post<NativeJob & { done?: boolean; setAside?: string[] }>('/api/native/models-folder/start', { path: plan.picked, choice, stopRunning: !!expectedInstances.length, expectedInstances });
+            if (!result.id && !result.done) throw new Error(tr('Could not confirm the move. Check Storage again.'));
+            setTyping(false);
+            setTyped('');
+            if (result.id) { setJobId(result.id); setOutcome(null); setStage(null); await refreshNative(true); return; }
             setNotice(choice === 'keep' ? tr('Strata now also uses {0}. New downloads go there, and your current models stay where they are.', [plan.shown])
                 : tr('Strata now uses {0}. Your old model files are still in {1}; Strata does not delete them.', [plan.shown, plan.current]));
             await refreshNative(true);
@@ -138,47 +166,72 @@ export function ModelsFolderCard({ blocked }: { blocked: boolean }) {
         finally { setPending(false); }
     }
     async function stop() {
-        if (!moving) return;
+        if (!moving || stopping) return;
+        setError(null);
         setStopping(true);
         try { await nativeAction(`operations/${moving.id}/cancel`); }
-        catch (e) { setError({ message: (e as Error).message }); }
+        catch (e) { setStopping(false); setError({ message: (e as Error).message }); }
     }
     function closeResult() { setOutcome(null); setJobId(null); setResumed(null); leave(); setNotice(''); }
 
     const progress = moving?.progress as { done: number; total: number; file: string; group: string; index: number; count: number; secondsLeft: number; sameDrive: boolean } | null | undefined;
     const percent = progress && progress.total > 0 ? Math.round((progress.done / progress.total) * 100) : 0;
     const planNames = useMemo(() => (plan?.models ?? []).map(m => ({ ...m, label: modelName(m.group, native) })).filter(m => m.label), [plan, native]);
-    const savedPlan = useMemo(() => plan, [plan]);
 
     return <>
     <section className="storage-directory" aria-labelledby="models-folder-title">
-      <div className="storage-directory__heading"><span><Icon name="folder" size={18}/><strong id="models-folder-title">{tr('Models folder')}</strong></span><Btn size="sm" disabled={!folder || blocked || pending || !!moving} onClick={() => void pick()}>{tr(pending && !plan ? 'Waiting for the folder…' : 'Change folder')}</Btn></div>
-      <p className="small muted">{tr('Strata saves the big model files here.')}</p>
-      <code className="storage-directory__path">{folder || tr('Reading model directory…')}</code>
-      {free !== null ? <div className="models-free"><Bar value={used} label={tr('Disk use')}/><div className="models-free__row small"><span><strong>{tr('{0} free', [gb(free)])}</strong> {tr('on this drive')}</span><span className="muted">{tr('Your models use {0}', [gb(usage)])}</span></div></div> : null}
-      {blocked && !moving ? <p className="small muted">{tr('Finish or stop the download to change the folder.')}</p> : null}
+      <div className="storage-directory__heading">
+        <div><strong id="models-folder-title">{tr('Models folder')}</strong>
+          <code className="storage-directory__path">{folder || tr('Reading model directory…')}</code></div>
+        <Btn size="sm" disabled={pending || (!typing && (!folder || blocked || !!moving))}
+          onClick={() => typing ? discard(() => { setTyping(false); setTyped(''); setError(null); }) : void pick()}>
+          {tr(typing ? 'Cancel' : pending && !plan ? 'Waiting for the folder…' : 'Change folder')}
+        </Btn>
+      </div>
+      {free !== null ? <div className="models-free">
+        {total ? <Bar value={used} label={tr('Disk use')}/> : null}
+        <div className="models-free__row small">
+          <span><strong>{tr('{0} free', [gb(free)])}</strong> {tr('on this drive')}</span>
+          {usage !== undefined && <span className="muted">{tr('Your models use {0}', [gb(usage)])}</span>}
+        </div>
+      </div> : null}
+      {!moving && blocker}
       {typing ? <form className="storage-directory__edit" onSubmit={e => { e.preventDefault(); if (typed.trim()) void pick(typed.trim()); }}>
         <label htmlFor="models-folder-path" className="small">{tr('Directory path')}</label>
-        <input id="models-folder-path" className="st-input" value={typed} onChange={e => setTyped(e.target.value)} placeholder={tr('Full path to an existing folder')} spellCheck={false} autoFocus/>
-        <div className="row"><Btn variant="primary" type="submit" disabled={pending || !typed.trim()}>{tr('Use this directory')}</Btn></div>
+        <input id="models-folder-path" className="st-input" value={typed} onChange={e => { setTyped(e.target.value); setError(null); }} readOnly={pending} placeholder={tr('Full path to an existing folder')} spellCheck={false} autoFocus/>
+        <div className="row"><Btn variant="primary" type="submit" disabled={pending || blocked || !typed.trim()}>{tr(pending ? 'Checking files…' : 'Review change…')}</Btn></div>
       </form> : null}
       {unfinished && !moving ? <div className="models-notice models-notice--info" role="alert"><Icon name="info" size={18}/><div>
         <strong>{tr('A move was interrupted. Finish it or leave it.')}</strong><br/>
         {tr('Strata was moving your models from {0} to {1} when it stopped. Nothing is lost.', [unfinished.from, unfinished.to])}
         <p className="small muted">{tr('Finishing puts all your models in {1}. Leaving it keeps them in {0} and removes the partial copies from {1}.', [unfinished.from, unfinished.to])}</p>
-        <div className="row"><Btn variant="primary" size="sm" disabled={pending || blocked} onClick={() => void finishMove()}>{tr('Finish the move')}</Btn><Btn size="sm" disabled={pending || blocked} onClick={() => void leaveMove()}>{tr('Leave it')}</Btn></div>
+        <div className="row"><Btn variant="primary" size="sm" disabled={pending || blocked} onClick={() => review('resume')}>{tr('Finish the move')}</Btn><Btn size="sm" disabled={pending || blocked} onClick={() => review('leave')}>{tr('Leave it')}</Btn></div>
       </div></div> : null}
       {notice ? <p className="small storage-directory__notice" role="status"><Icon name="check" size={15}/>{notice}</p> : null}
-      {error && !stage ? <Failure message={error.message} details={error.details}/> : null}
+      {error && !stage && !moving && !reviewMove ? <Failure message={error.message} details={error.details}/> : null}
     </section>
 
-    <Dialog className="models-dialog" open={stage === 'issue' && !!plan?.issue} compact title={tr(plan?.issue?.code === 'not_found' ? "That folder isn't there" : "That folder can't be used")} onClose={leave}
-      actions={<>{plan?.issue?.code === 'not_found' ? null : <Btn onClick={leave}>{tr('Cancel')}</Btn>}<Btn variant="primary" onClick={() => { leave(); void pick(); }}>{tr('Choose another folder')}</Btn></>}>
+    <Dialog className="settings-editor" open={!!reviewMove} compact noClose={pending}
+      title={tr(reviewMove === 'resume' ? 'Finish the move?' : 'Remove partial copies?')} onClose={closeReview}
+      actions={<><Btn data-initial-focus disabled={pending} onClick={closeReview}>{tr('Cancel')}</Btn>
+        <Btn variant={reviewMove === 'resume' ? 'primary' : 'danger'}
+          disabled={pending || blocked || (reviewMove === 'resume' && !!refusal)}
+          onClick={() => reviewMove === 'resume' ? void finishMove() : void leaveMove()}>
+          {tr(pending ? 'Working…' : reviewMove === 'resume' ? 'Finish the move' : 'Remove partial copies')}</Btn></>}>
+      {unfinished && <p className="storage-identity">{tr(reviewMove === 'resume' ? 'Move the remaining files from {0} to {1}.' :
+        'Keep your models in {0} and remove partial copies from {1}.', [unfinished.from, unfinished.to])}</p>}
+      {reviewMove === 'resume' && impact}
+      {!pending && (reviewMove === 'resume' ? refusal : blocked) && <p role="status">{refusal}</p>}
+      {error && <Failure message={error.message} details={error.details}/>}
+    </Dialog>
+
+    <Dialog className="models-dialog settings-editor" open={stage === 'issue' && !!plan?.issue} compact title={tr(plan?.issue?.code === 'not_found' ? "That folder isn't there" : "That folder can't be used")} onClose={leave}
+      actions={<>{plan?.issue?.code === 'not_found' ? null : <Btn onClick={leave}>{tr('Cancel')}</Btn>}<Btn variant="primary" onClick={() => { leave(); if (!typing) void pick(); }}>{tr('Choose another folder')}</Btn></>}>
       {plan?.issue ? <Failure message={plan.issue.message} details={plan.issue.details}
         next={plan.issue.code === 'not_writable' ? 'Choose a folder you own, for example one in Documents or on another drive.' : plan.issue.code === 'not_found' ? 'Check that the drive is plugged in, then pick the folder again. Your models were not touched.' : undefined}/> : null}
     </Dialog>
 
-    <Dialog className="models-dialog" open={stage === 'drive' && !!plan} compact title={tr('Use this folder for your models?')} onClose={leave}
+    <Dialog className="models-dialog settings-editor" open={stage === 'drive' && !!plan} compact title={tr('Use this folder for your models?')} onClose={leave}
       actions={<><Btn onClick={leave}>{tr('Cancel')}</Btn><Btn variant="primary" onClick={() => setStage('choose')}>{tr('Continue')}</Btn></>}>
       {plan ? <>
         <div className="models-picked"><span className="small muted">{tr('New folder')}</span><code className="storage-directory__path">{plan.shown}</code><span className="small muted">{tr('{0} free on this drive', [gb(plan.free_bytes)])}</span></div>
@@ -187,25 +240,28 @@ export function ModelsFolderCard({ blocked }: { blocked: boolean }) {
       </> : null}
     </Dialog>
 
-    <Dialog className="models-dialog" open={stage === 'choose' && !!plan} title={tr('Use this folder for your models?')} onClose={() => { if (!pending) leave(); }}
-      actions={plan ? <>{plan.choices.move.possible ? <Btn disabled={pending} onClick={leave}>{tr('Cancel')}</Btn> : <Btn disabled={pending} onClick={() => { leave(); void pick(); }}>{tr('Choose another folder')}</Btn>}<Btn variant="primary" disabled={pending} onClick={() => void start()}>{tr(pending ? 'Working…' : choice === 'move' ? 'Move my models' : choice === 'keep' ? 'Use both folders' : 'Start empty')}</Btn></> : null}>
-      {plan ? <ChooseBody plan={plan} choice={choice} setChoice={setChoice} names={planNames} error={error}/> : null}
+    <Dialog className="models-dialog settings-editor" open={stage === 'choose' && !!plan} noClose={pending} title={tr('Use this folder for your models?')} onClose={() => { if (!pending) leave(); }}
+      actions={plan ? <>{plan.choices.move.possible ? <Btn data-initial-focus disabled={pending} onClick={leave}>{tr('Cancel')}</Btn> : <Btn disabled={pending} onClick={() => { leave(); if (!typing) void pick(); }}>{tr('Choose another folder')}</Btn>}<Btn variant="primary" disabled={pending || !!refusal || !plan.choices[choice].possible} onClick={() => void start()}>{tr(pending ? 'Working…' : choice === 'move' ? 'Move my models' : choice === 'keep' ? 'Use both folders' : 'Start empty')}</Btn></> : null}>
+      {plan ? <ChooseBody plan={plan} choice={choice} setChoice={setChoice} names={planNames} error={error} pending={pending}/> : null}
+      {impact}
+      {!pending && refusal && <p className="small" role="alert">{refusal}</p>}
     </Dialog>
 
-    <Dialog className="models-dialog" open={!!moving && !outcome} compact noClose title={tr('Moving your models')} onClose={() => undefined}
+    <Dialog className="models-dialog settings-editor" open={!!moving && !outcome} compact noClose title={tr('Moving your models')} onClose={() => undefined}
       actions={<Btn disabled={stopping} onClick={() => void stop()}>{tr(stopping ? 'Stopping…' : 'Stop moving')}</Btn>}>
-      <div className="models-free"><Bar value={percent} label={tr('Progress')}/><div className="models-free__row small"><span><strong>{tr('{0} of {1} GB', [progress ? (progress.done / 1e9 >= 10 ? Math.round(progress.done / 1e9) : (progress.done / 1e9).toFixed(1)) : 0, Math.round((progress?.total ?? 0) / 1e9)])}</strong></span><span className="muted">{progress && !progress.sameDrive ? timeLeft(progress.secondsLeft) : null}</span></div></div>
+      {error && <Failure message={error.message} details={error.details}/>}
+      <div className="models-free"><Bar value={percent} indeterminate={!progress?.total} label={tr('Progress')}/><div className="models-free__row small"><span><strong>{progress?.total ? tr('{0} of {1}', [gb(progress.done), gb(progress.total)]) : tr('Preparing…')}</strong></span><span className="muted">{progress && !progress.sameDrive ? timeLeft(progress.secondsLeft) : null}</span></div></div>
       <p className="small">{tr('Keep Strata open. You can keep using other apps. Your models cannot be loaded until the move is done.')}</p>
       {progress ? <details className="models-details"><summary>{tr('Details')}</summary><ul>
         <li>{tr('Now copying: {0}, file {1} of {2}', [modelName(progress.group, native) ?? progress.group, progress.index, progress.count])}</li>
-        <li>{tr('From {0} to {1}', [savedPlan?.current ?? resumed?.from ?? '', savedPlan?.folder ?? resumed?.to ?? ''])}</li></ul></details> : null}
+        <li>{tr('From {0} to {1}', [plan?.current ?? resumed?.from ?? '', plan?.folder ?? resumed?.to ?? ''])}</li></ul></details> : null}
     </Dialog>
 
-    <ResultDialog outcome={outcome?.job ?? null} plan={savedPlan} native={native} onClose={closeResult} onAgain={() => { closeResult(); void pick(); }}/>
+    <ResultDialog outcome={outcome?.job ?? null} plan={plan} native={native} onClose={closeResult} onAgain={() => { closeResult(); void pick(); }}/>
     </>;
 }
 
-function ChooseBody({ plan, choice, setChoice, names, error }: { plan: Plan; choice: Choice; setChoice: (c: Choice) => void; names: (Plan['models'][number] & { label: string | null })[]; error: { message: string; details?: string } | null }) {
+function ChooseBody({ plan, choice, setChoice, names, error, pending }: { pending: boolean; plan: Plan; choice: Choice; setChoice: (c: Choice) => void; names: (Plan['models'][number] & { label: string | null })[]; error: { message: string; details?: string } | null }) {
     const none = plan.models_bytes === 0;
     const short = !none && !plan.choices.move.possible;
     const lacking = Math.max(0, plan.needed_bytes - plan.free_bytes);
@@ -216,18 +272,16 @@ function ChooseBody({ plan, choice, setChoice, names, error }: { plan: Plan; cho
         { id: 'empty', title: 'Start empty', text: 'Strata uses the new folder from now on and does not list your current models. Your old files are not deleted.', need: 'Needs no space now. Each model you download later needs its own space.' },
     ];
     const values = [gb(plan.models_bytes), gb(plan.free_bytes)];
-    const running = plan.running > 0;
     return <>
     <div className="models-picked"><span className="small muted">{tr('New folder')}</span><code className="storage-directory__path">{plan.shown}</code><span className="small muted">{tr('{0} free on this drive', [gb(plan.free_bytes)])}</span></div>
     {short ? <div className="models-notice models-notice--warn" role="alert"><Icon name="warning" size={18}/><div><strong>{tr('Your models need {0}, this drive has {1} free.', [gb(plan.needed_bytes), gb(plan.free_bytes)])}</strong><br/>{tr('Free up about {0} there, pick another folder, or choose one of the other two options.', [gb(lacking)])}</div></div> : null}
-    <fieldset className="models-choices" aria-label={tr('What should happen to your models')}>
+    <fieldset disabled={pending} className="models-choices" aria-label={tr('What should happen to your models')}>
       {options.map(o => { const possible = plan.choices[o.id].possible; return <label className="models-choice" key={o.id} data-disabled={!possible || undefined}>
         <input type="radio" name="models-folder-choice" checked={choice === o.id} disabled={!possible} onChange={() => setChoice(o.id)}/>
         <span><strong>{tr(o.title)}</strong>{o.id === 'move' && possible && !none ? <span className="models-choice__tag">{tr('Recommended')}</span> : null}<br/><span className="small">{tr(o.text, o.id === 'move' ? [gb(plan.models_bytes)] : undefined)}</span></span>
         {o.need ? <span className="models-choice__need">{tr(o.need, o.id === 'move' ? [gb(plan.needed_bytes), gb(plan.free_bytes)] : [values[0], values[1]])}</span> : null}
       </label>; })}
     </fieldset>
-    {running ? <p className="small muted">{tr('A running model is stopped first; load it again when the move is done.')}</p> : null}
     {error ? <Failure message={error.message} details={error.details}/> : null}
     <details className="models-details"><summary>{tr('Details')}</summary><ul>
       {names.length ? <li>{tr('{0} would move.', [list(names.map(m => `${m.label}, ${gb(m.bytes)}`))])}</li> : null}
@@ -247,7 +301,7 @@ function ResultDialog({ outcome, plan, native, onClose, onAgain }: { outcome: Na
         const full = result.code === 'disk_full';
         const where = driveOf(result.to ?? '');
         const some = (result.moved?.length ?? 0) > 0;
-        return <Dialog open compact title={tr(full ? 'The drive ran out of space' : 'The move stopped')} onClose={onClose}
+        return <Dialog open compact className="settings-editor" title={tr(full ? 'The drive ran out of space' : 'The move stopped')} onClose={onClose}
           actions={<><Btn onClick={onClose}>{tr('Close')}</Btn><Btn variant="primary" onClick={onAgain}>{tr('Choose another folder')}</Btn></>}>
           <div className="error-notice" role="alert"><Icon name="error" size={18}/><div>
             <strong>{full ? tr('{0} filled up after {1}, so the move stopped.', [where, gb(result.bytes ?? 0)]) : tr(outcome.error ?? 'The models could not be moved.')}</strong>
@@ -258,15 +312,15 @@ function ResultDialog({ outcome, plan, native, onClose, onAgain }: { outcome: Na
           </div></div>
         </Dialog>;
     }
-    if (result.stopped) {
+    if (result.stopped || outcome.state === 'cancelled' || !result.done) {
         const moved = sized(result.moved ?? []), left = sized(result.remaining ?? []);
-        return <Dialog open compact title={tr('Moving stopped')} onClose={onClose} actions={<Btn variant="primary" onClick={onClose}>{tr('Close')}</Btn>}>
+        return <Dialog open compact className="settings-editor" title={tr('Moving stopped')} onClose={onClose} actions={<Btn variant="primary" onClick={onClose}>{tr('Close')}</Btn>}>
           <div className="models-notice models-notice--info"><Icon name="info" size={18}/><div><strong>{tr('Nothing was lost.')}</strong><br/>
             {moved ? tr('{0} is in the new folder.', [moved]) + ' ' : ''}{left ? tr('{0} is still in the old folder.', [left]) + ' ' : ''}{moved && left ? tr('Both work.') : ''}</div></div>
           <p className="small muted">{tr('Models in both folders are listed as normal. You can finish moving later with Change folder.')}</p>
         </Dialog>;
     }
-    return <Dialog open compact title={tr('Your models are moved')} onClose={onClose} actions={<Btn variant="primary" onClick={onClose}>{tr('Done')}</Btn>}>
+    return <Dialog open compact className="settings-editor" title={tr('Your models are moved')} onClose={onClose} actions={<Btn variant="primary" onClick={onClose}>{tr('Done')}</Btn>}>
       <div className="models-ok"><span className="models-ok__mark"><Icon name="check" size={20}/></span><div><strong>{(() => { const [before, after] = tr('{0} now live in {1}', [gb(result.total ?? 0), '@@']).split('@@'); return <>{before}<code className="models-path">{plan?.shown ?? result.to ?? ''}</code>{after}</>; })()}</strong>
         {result.sameDrive ? null : <><br/><span className="small muted">{tr('The old copies were removed and {0} is free again on {1}.', [gb(result.total ?? 0), driveOf(result.from ?? '')])}</span></>}</div></div>
     </Dialog>;

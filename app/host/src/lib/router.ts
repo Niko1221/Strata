@@ -4,7 +4,6 @@ import { endPreviewDeferral } from './recovery';
 import { hydrateInitialUiResume, saveUiResumeSnapshot } from './ui-resume';
 
 export const ROUTES = [
-  'setup',
   'chat',
   'models',
   'tuning',
@@ -32,12 +31,25 @@ export function parseLocation(hash: string): Location {
   // bookmark) falls back to it rather than rendering nothing.
   const route: Route = first && (ROUTES as readonly string[]).includes(first) ? first : 'chat';
   const query = new URLSearchParams(queryPart ?? '');
+  // Explicit old setup links still provide help. The old step is never a chat ID.
+  if (segments[0] === 'setup') {
+    return { route: 'chat', param: null, query: new URLSearchParams({ modelHelp: segments[1] === 'engine' ? 'engine' : 'model' }) };
+  }
   if (route === 'settings') query.set('settings', '1');
   return {
     route: route === 'settings' ? 'chat' : route,
     param: segments[1] ?? null,
     query,
   };
+}
+
+// All subscribers must consult the same guard before the first page update can unmount an editor.
+// Window-level hashchange listeners can run in registration order even with capture enabled.
+type RouteGuard = (previous: URL, next: URL) => boolean;
+const routeGuards = new Set<RouteGuard>();
+export function guardRoute(guard: RouteGuard) {
+  routeGuards.add(guard);
+  return () => { routeGuards.delete(guard); };
 }
 
 export function useLocation(): Location {
@@ -48,7 +60,11 @@ export function useLocation(): Location {
     return initial;
   });
   useEffect(() => {
-    const onHash = () => {
+    const onHash = (event: HashChangeEvent) => {
+      if (event.oldURL && event.newURL && [...routeGuards].reverse().some(guard => guard(new URL(event.oldURL), new URL(event.newURL)))) {
+        event.stopImmediatePropagation();
+        return;
+      }
       const next = parseLocation(window.location.hash);
       normalise(next);
       saveUiResumeSnapshot({ hash: window.location.hash });
@@ -67,7 +83,7 @@ export function useLocation(): Location {
 function normalise(loc: Location): void {
   const raw = window.location.hash.replace(/^#\/?/, '');
   const first = raw.split('?')[0].split('/').filter(Boolean)[0];
-  if (first === 'settings') {
+  if (first === 'settings' || first === 'setup') {
     window.history.replaceState(null, '', locationHref(loc));
   } else if (first && !(ROUTES as readonly string[]).includes(first)) {
     window.history.replaceState(null, '', `#/${loc.route}`);
@@ -134,6 +150,15 @@ export function afterRouteUpdate(done: () => void, timeoutMs = 150): void {
 
 function navigateHash(next: string, morph = true) {
   if (window.location.hash === next) return;
+
+  // A chat click must update all route subscribers in the same input task.
+  // Native hashchange comes later, leaving the old draft editable meanwhile.
+  if (next.startsWith('#/chat/') && window.history?.pushState && typeof HashChangeEvent !== 'undefined') {
+    const oldURL = window.location.href;
+    window.history.pushState(null, '', next);
+    window.dispatchEvent(new HashChangeEvent('hashchange', { oldURL, newURL: window.location.href }));
+    return;
+  }
 
   const root = document.documentElement;
   const mayMorph =

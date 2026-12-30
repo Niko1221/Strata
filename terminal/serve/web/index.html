@@ -95,7 +95,7 @@
         <div id="composer-notices"></div>
         <form class="st-composer" id="composer">
           <div class="attachments" id="attachments" aria-live="polite" hidden></div>
-          <textarea id="input" rows="1" placeholder="Ask anything&hellip;" aria-label="Message" data-i18n-placeholder="composer.placeholder" data-i18n-label="composer.message"></textarea>
+          <textarea id="input" autocomplete="off" disabled rows="1" placeholder="Ask anything&hellip;" aria-label="Message" data-i18n-placeholder="composer.placeholder" data-i18n-label="composer.message"></textarea>
           <div id="image-unavailable" class="muted small" role="status" hidden data-i18n="image.unavailable">Image creation is unavailable. Switch back to a message or wait for a compatible model.</div>
           <div id="image-options" hidden>
             <label><span data-i18n="image.size">Size</span>
@@ -220,6 +220,7 @@
             </table>
           </div>
           <p class="muted req-totals" id="req-totals"></p>
+          <p class="muted small" data-i18n="chat.rateNote">The rate in Chat includes time waiting for tools.</p>
         </div>
       </div>
 
@@ -380,6 +381,7 @@
           <button type="button" role="radio" data-v="interject" data-i18n="drawer.busyInterject">Interrupt</button>
         </div>
         <span class="muted small" id="o-busy"></span>
+        <span class="muted small" data-i18n="draft.note">This browser keeps unsent messages and attachments until you send or remove them.</span>
       </div>
     </div>
 
@@ -397,6 +399,7 @@
 <script src="web/math-adapter.js"></script>
 <script src="web/history.js"></script>
 <script src="web/chatstore.js"></script>
+<script src="web/drafts.js"></script>
 <script src="web/ime.js"></script>
 <script src="web/experts.js"></script>
 <script src="web/chats-ui.js"></script>
