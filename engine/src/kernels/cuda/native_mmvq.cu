@@ -5886,11 +5886,19 @@ void native_iq4_xs_f32(const void* weights, const float* x, void* scratch_q8_1,
 void native_q4_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream) {
 #if !defined(__HIPCC__)
+#ifdef STRATA_Q4_LITE
+    if (q45_packed_mmvq_dispatch<false>(weights, x_q8_1, nullptr, y, n_in, n_out, ncols, stream)) return;
+    if (qwen4_sm120_ops_enabled() &&
+        qwen4_sm120_try_dense_q4_k(weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
+        return;
+    }
+#else
     if (qwen4_sm120_ops_enabled() &&
         qwen4_sm120_try_dense_q4_k(weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
         return;
     }
     if (q45_packed_mmvq_dispatch<false>(weights, x_q8_1, nullptr, y, n_in, n_out, ncols, stream)) return;
+#endif
     {
         static strata::core::PerDeviceFlag<> is_pascal;
         int dev = 0;
