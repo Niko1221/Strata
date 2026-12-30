@@ -4889,11 +4889,20 @@ bool Window::mtp_draft(int Tn, const int32_t* tokens, int64_t p, int a, int max_
     mrope_sync(p, a + max_steps + 1);
     int n = 0;
     int32_t tok = tokens[a];
+    auto first_step = [&](std::vector<mtl::Dispatch>& ds) {
+        // As in mtp_prefill, gr_read_m / gm use at most eight rows. Keep
+        // each chunk's embeddings distinct until the command buffer runs.
+        constexpr int chunk = strata::kernels::kVerifyNarrowT;
+        for (int c = 0; c < a; c += chunk) {
+            mtp_encode(ds, R_, (size_t) c * HC * N * 4, std::min(chunk, a - c),
+                       tokens + c, p + c, false, c);
+        }
+        mtp_encode(ds, R_, (size_t) a * HC * N * 4, 1, &tok, p + a, true, a, 0);
+    };
     if (chain_ && max_steps > 0) {
         auto add_step = [&](std::vector<mtl::Dispatch>& ds, int j) {
             if (j == 0) {
-                if (a > 0) mtp_encode(ds, R_, 0, a, tokens, p, false);
-                mtp_encode(ds, R_, (size_t) a * HC * N * 4, 1, &tok, p + a, true, a, 0);
+                first_step(ds);
             } else {
                 mtp_encode(ds, mR_, 0, 1, nullptr, p + a + j, true, 0, j);
             }
@@ -4933,8 +4942,7 @@ bool Window::mtp_draft(int Tn, const int32_t* tokens, int64_t p, int a, int max_
         std::vector<mtl::Dispatch> ds;
         nb_ = false;
         if (j == 0) {
-            if (a > 0) mtp_encode(ds, R_, 0, a, tokens, p, false);
-            mtp_encode(ds, R_, (size_t) a * HC * N * 4, 1, &tok, p + a, true, a, 0);
+            first_step(ds);
         } else {
             mtp_encode(ds, mR_, 0, 1, &tok, p + a + j, true);
         }
