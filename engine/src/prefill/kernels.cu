@@ -2756,11 +2756,12 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
                     cudaGetLastError();
                     return cudaErrorNotSupported;
                 }
-                // A card with an SM for every value head takes the one-buffer plan (gdn_tc_scan_kernel ONE: a block a head,
-                // one wave; the same bits as the 4-tile kernel, 64K / 172K prompts 1.9 / 2.3 % faster on a CMP 50HX with
-                // 56 SMs); a smaller one the 4-tile kernel, whose HV x 4 blocks fill it in several waves.
+                // The one-buffer plan (gdn_tc_scan_kernel ONE: a block a head, the same bits as the 4-tile kernel) needs an
+                // SM for every value head to run in one wave, and that wave costs about 2.2 of the 4-tile kernel's: it wins
+                // where the HV x 4 blocks take 3 waves or more (48 heads on 56 SMs: 64K / 172K prompts 1.9 / 2.3 % faster)
+                // and loses where they take 2 (32 heads on 68 SMs: recurrence 10 % slower).
                 const GdnProbe* pr75 = gdn_probe_get();
-                const bool one = (sms >= HV || (pr75 != nullptr && pr75->any_sms)) && (size_t) smem >= kTcScanSmemOne;
+                const bool one = ((sms >= HV && sms < 2 * HV) || (pr75 != nullptr && pr75->any_sms)) && (size_t) smem >= kTcScanSmemOne;
                 if (!one && (size_t) smem < kTcScanSmemSm75<4>) return cudaErrorNotSupported;
                 static int bin75_ok[64] = {};   // 0 = unchecked, 1 = ok, -1 = this binary has no sm_75 code
                 if (bin75_ok[dev] == 0) {
