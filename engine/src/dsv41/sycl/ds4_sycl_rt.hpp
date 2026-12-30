@@ -74,6 +74,7 @@ bool query_vram(int dev, size_t& free_bytes, size_t& total_bytes);
 void big_fill_zero(sycl::queue& q, void* ptr, size_t bytes);
 
 size_t audit_all_bundle_spills(int dev = 0, bool print_report = true);
+size_t audit_w3_bundle_spills(int dev = 0, size_t* w3_kernel_count_out = nullptr, bool print_report = true);
 
 void launch_pred_proj(int T, const float* x, int D, float* out, cudaStream_t s) noexcept;
 void launch_stream_fetch(void* pull, unsigned seq, unsigned* dflag, uint8_t* vram, size_t stride,

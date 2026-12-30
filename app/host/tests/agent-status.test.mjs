@@ -193,7 +193,7 @@ test('first chat on a fresh start waits for the Harness plugins instead of faili
   let calls = 0; let waits = 0;
   const create = async () => {
     calls++;
-    if (calls < 3) throw new Error('session/create: tool-bash (@deepseek-ai/dsh-tool-bash): waiting for shell\ntool-workflow: waiting for workflowEngine');
+    if (calls < 3) throw new Error(calls === 1 ? 'session/create: strata-compaction (file:///C:/x/strata-compaction.mjs): never started' : 'session/create: tool-bash (@deepseek-ai/dsh-tool-bash): waiting for shell\ntool-workflow: waiting for workflowEngine');
     return { sessionId: 's1' };
   };
   const r = await createSessionWhenReady(create, { readyMs: 5000, retryMs: 5, onWait: () => { waits++; } });

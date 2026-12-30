@@ -67,19 +67,25 @@ inline uint64_t compute_host_kv_pin_ceiling(const HostKvCeilingInput& h) noexcep
         ? h.os_reserve_bytes
         : ((h.total_phys_ram > 0 && h.total_phys_ram <= 34ull * kGiB) ? 4ull * kGiB : 6ull * kGiB);
 
-    // 4-tier spill aware RAM room:
-    // If full expert arena fits in RAM alongside os_res, account for it so KV doesn't evict the pinned expert arena.
-    // Otherwise experts already use bounded RAM LRU / pageable / SSD fallback: reserve os_res + 2 GiB bounce floor.
-    const uint64_t full_arena_need = kve3_auto::saturating_add(h.later_host_bytes, os_res);
+    // Unified expert-arena vs KV-spill RAM rule (#10908 + #11275 / Q4-74):
+    // - When full experts (+ explicit conversation cache) fit in available RAM alone (within ±1 GiB
+    //   measurement tolerance), KV gets only what remains beside them minus 2 GiB (or explicit OS reserve).
+    //   This guarantees KV spill never evicts a full expert arena on 48 GB PCs (#11275 -30% decode
+    //   regression) while still allowing 0.70 GiB KV on 32 GB laptops (#10908: 15 GiB experts, 18.4-19.0
+    //   GiB free -> 1.4-2.0 GiB KV room) with zero discontinuity across the full_arena_need boundary.
+    // - When full experts do NOT fit in RAM alone (4-tier spill to pageable/SSD), apply the bounded
+    //   40% share cap (`min(avail - (os_res + 2 GiB), 40% * (avail - os_res))`).
     uint64_t ram_cap = 0;
-    if (h.avail_host_ram > full_arena_need) {
-        ram_cap = h.avail_host_ram - full_arena_need;
+    if (h.later_host_bytes == 0) {
+        ram_cap = h.avail_host_ram > os_res ? (h.avail_host_ram - os_res) : 0;
+    } else if (kve3_auto::saturating_add(h.avail_host_ram, 1ull * kGiB) >= h.later_host_bytes) {
+        const uint64_t fit_reserve = h.os_reserve_bytes > 0 ? h.os_reserve_bytes : (2ull * kGiB);
+        const uint64_t need_with_res = kve3_auto::saturating_add(h.later_host_bytes, fit_reserve);
+        ram_cap = h.avail_host_ram > need_with_res ? (h.avail_host_ram - need_with_res) : 0;
     } else {
         const uint64_t spill_floor = kve3_auto::saturating_add(os_res, 2ull * kGiB);
         if (h.avail_host_ram > spill_floor) {
             ram_cap = h.avail_host_ram - spill_floor;
-            // Cap KV to at most 40% of remaining non-OS RAM when host is already spilling experts to SSD/pageable,
-            // so the OS page cache / bounce ring retains healthy headroom.
             const uint64_t share_cap = (h.avail_host_ram - os_res) * 2ull / 5ull;
             if (ram_cap > share_cap) ram_cap = share_cap;
         }
@@ -134,7 +140,8 @@ struct AutoKvSpillInput {
     bool batch_mtp = false;             ///< True when per-slot MTP or DFlash2 batch drafting is active
     int ntok_per_slot = 1;              ///< Max rows per slot per verify window (1 plain, 2 MTP, up to 8 DFlash2)
 
-    int64_t asked_kv_resident = 0;      ///< Explicit --kv-resident N (> 0 = user-specified)
+    int64_t asked_kv_resident = 0;      ///< Explicit --kv-resident N (> 0 = user-specified window)
+    bool kv_resident_given = false;     ///< True when user explicitly passed --kv-resident (0 = explicit disable)
     int64_t kv_resident_min = 4096;     ///< Engine kernel minimum (4096 on CUDA/HIP/SYCL)
     int64_t max_context = 0;
     int64_t selection_cap = 2051;
@@ -180,6 +187,13 @@ inline AutoKvSpillResult plan_auto_kv_spill(const AutoKvSpillInput& in,
 
     if (in.is_unified_or_metal || !in.single_gpu || in.split_same) {
         r.reason = in.is_unified_or_metal ? "uma_skip" : "ineligible";
+        return r;
+    }
+
+    // Explicit --kv-resident 0: user explicitly disabled KV streaming (keep full KV in VRAM).
+    if (in.kv_resident_given && in.asked_kv_resident <= 0) {
+        r.chosen_kv_resident = 0;
+        r.reason = "explicit_off";
         return r;
     }
 
@@ -336,7 +350,10 @@ inline AutoKvSpillResult plan_auto_kv_spill(const AutoKvSpillInput& in,
         const int64_t min_slots = kve3_auto::estimate_expert_slots(min_avail, in.avg_expert_blob, in.total_experts);
         const bool rescues_oom = full_avail < 0 && min_avail > full_avail && min_slots > 0;
         const bool rescues_floor = full_oom_or_starved && min_slots > full_slots;
-        const bool big_gain = (min_slots - full_slots) >= in.min_partial_gain_slots;
+        // A7: below 64K solo context, automatic KV streaming costs more in prefill than the small slot gain pays;
+        // only activate below 64K when rescuing OOM or cache-floor starvation.
+        const bool big_gain = (in.max_context >= 65536 || in.batch >= 2) &&
+                              (min_slots - full_slots) >= in.min_partial_gain_slots;
         if (rescues_oom || rescues_floor || big_gain) {
             // For C1 (solo), prefer 16384 (<=12 GiB free) or 32768 (>12 GiB free) when it still stays
             // within 128 experts of max recovery and avoids OOM/starvation; for batch (>=2), pick the

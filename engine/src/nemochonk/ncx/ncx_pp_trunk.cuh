@@ -442,6 +442,7 @@ static int g_pp_major = 0;
 static int g_pp_minor = 0;
 
 bool pp_trunk_init(int max_rows, int max_k, int x16) {
+    pp_trunk_pop_borrowed();
     int dev = 0, major = 0, minor = 0;
     cudaGetDevice(&dev);
     cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
@@ -541,7 +542,7 @@ static void pp_gemm_launch(const int8_t* q, const float* sc, int M, int N, int K
 
 void launch_pp_gemm_bf16(const int8_t* q, const float* sc, const __nv_bfloat16* x, int M, int N, int K, bool fwht, bool act, float cs,
                          __nv_bfloat16* y, cudaStream_t st) {
-    const int step = (int)std::max<size_t>(128, g_pp_rows);
+    const int step = (int)(g_pp_rows > 0 ? g_pp_rows : 128);
     for (int m0 = 0; m0 < M; m0 += step) {
         const int mc = std::min(step, M - m0);
         const __nv_bfloat16* xm = x + (size_t)m0 * K;

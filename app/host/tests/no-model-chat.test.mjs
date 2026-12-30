@@ -26,10 +26,20 @@ test('the composer\'s notice covers every state: downloading, loading, none, and
   const { noModelNotice } = await import(`data:text/javascript;base64,${Buffer.from((await transform(await readFile(new URL('../src/lib/no-model.ts', import.meta.url), 'utf8'), { loader: 'ts', format: 'esm' })).code).toString('base64')}`);
   const none = noModelNotice({ instances: [], jobs: [] });
   assert.deepEqual(none, { title: 'No model is loaded', message: 'No model is loaded. Load one in Models first.' });
-  assert.match(noModelNotice({ instances: [], jobs: [{ kind: 'install', state: 'running', result: { install: { download: { percent: 76 } } } }] }).message, /downloading \(76%\)\. You can chat when it has finished/);
+  assert.match(noModelNotice({ instances: [], jobs: [{ kind: 'install', state: 'running', result: { install: { download: { percent: 76 } } } }] }).message, /downloading \(76%\)\. Load it when the download finishes/);
   assert.match(noModelNotice({ instances: [{ status: 'loading' }], jobs: [] }).message, /still loading/);
   assert.match(noModelNotice({ instances: [{ status: 'error' }, { status: 'stopped' }], jobs: [] }).title, /No model is loaded/, 'a model that failed or stopped cannot answer');
   assert.equal(noModelNotice({ instances: [{ status: 'loading' }, { status: 'ready' }], jobs: [] }), null);
+  const local = { defaultId: 'selected', instances: [
+    { id: 'selected', status: 'ready', phase: 'unavailable' },
+    { id: 'other', status: 'ready', phase: 'idle' },
+  ] };
+  assert.match(noModelNotice(local, { libraryLoaded: true }).message, /reconnect/);
+  assert.match(noModelNotice({ ...local, defaultId: 'missing' }).message, /Choose a ready model/);
+  assert.equal(noModelNotice({ ...local, defaultId: 'other' }), null);
+  assert.match(noModelNotice(local, { remote: 'checking' }).message, /Checking/);
+  assert.match(noModelNotice(local, { remote: 'missing' }).message, /Reconnect/);
+  assert.equal(noModelNotice(local, { remote: true }), null);
 });
 
 test('sendMessage checks for a model before it adds the message, picks a chat or calls the host, and waits for the first read of the engine', async () => {
@@ -42,7 +52,7 @@ test('sendMessage checks for a model before it adds the message, picks a chat or
     const at = body.indexOf(later);
     assert.ok(at < 0 || at > guard, `${later} comes after the guard`);
   }
-  assert.match(body, /!nativeState\(\) && !state\.remoteModel && !state\.library\?\.loaded\) \{ pushToast\('info', 'Still starting up'/, 'before the first read of the engine nothing is claimed and nothing is sent');
+  assert.match(body, /!nativeState\(\) && !remoteModel && !state\.library\?\.loaded\) \{ pushToast\('info', 'Still starting up'/, 'before the first read of the engine nothing is claimed and nothing is sent');
 });
 
 test('over HTTP, a chat with no model loaded gets one plain error and no reply', async t => {

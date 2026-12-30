@@ -31,8 +31,93 @@ def test_single_gpu_and_slot_defaults_do_not_use_all_cards():
     assert 0 < s.expert_vram < 96
 
 
+def test_dual_gpu_peer_validation_order_and_single_fallback(tmp_path):
+    exe = tmp_path / "strata-hy4"
+    exe.write_bytes(GGUF_ENGINE)
+    exe.chmod(0o755)
+    m = tmp_path / "Hy4.1-flash-Q4_K_M-00001-of-00002.gguf"
+    m.touch()
+    (tmp_path / "Hy4.1-flash-Q4_K_M-00002-of-00002.gguf").touch()
+    pack = tmp_path / "pack"
+    pack.mkdir()
+    (pack / "tokenizer").mkdir()
+
+    asym = Computer(ram_gb=128, engine_vendor="nvidia", gpus=[
+        {"index": 0, "vendor": "nvidia", "usable": True, "vram_gb": 48},
+        {"index": 1, "vendor": "nvidia", "usable": True, "vram_gb": 96}])
+
+    with mock.patch.object(hy4_flash, "pack_path", return_value=pack), \
+         mock.patch.object(hy4_flash, "missing_pack", return_value=[]), \
+         mock.patch.object(hy4_flash, "mtp_model_layout", return_value=(False, 0)), \
+         mock.patch.object(hy4_flash, "header_fingerprint", return_value="fp"), \
+         mock.patch.object(ec, "detect_backend", return_value=("cuda", "test")):
+        # Forward order [0, 1]: primary is GPU 0 (48 GiB), peer ordinal is 1.
+        s01 = S.LaunchSettings(family="hy4-flash", model="Q4_K_M", model_path=str(m), engine_path=str(exe), gpus=[0, 1])
+        hy4_flash.defaults(s01, asym)
+        cfg01 = hy4_flash.config(s01, tmp_path)
+        assert s01.gpus == [0, 1] and cfg01["gpu"] == [0, 1]
+        assert cfg01["args"][cfg01["args"].index("--hy4-peer-device") + 1] == "1"
+
+        # Reversed order [1, 0]: primary is GPU 1 (96 GiB), peer ordinal is still 1.
+        s10 = S.LaunchSettings(family="hy4-flash", model="Q4_K_M", model_path=str(m), engine_path=str(exe), gpus=[1, 0])
+        hy4_flash.defaults(s10, asym)
+        cfg10 = hy4_flash.config(s10, tmp_path)
+        assert s10.gpus == [1, 0] and cfg10["gpu"] == [1, 0]
+        assert cfg10["args"][cfg10["args"].index("--hy4-peer-device") + 1] == "1"
+        assert s10.expert_vram > s01.expert_vram
+
+        # Default single-card fallback picks the largest card ([1]) and omits --hy4-peer-device.
+        s_def = S.LaunchSettings(family="hy4-flash", model="Q4_K_M", model_path=str(m), engine_path=str(exe))
+        hy4_flash.defaults(s_def, asym)
+        cfg_def = hy4_flash.config(s_def, tmp_path)
+        assert s_def.gpus == [1] and cfg_def["gpu"] == [1]
+        assert "--hy4-peer-device" not in cfg_def["args"]
+
+        # Explicit single-card selection ([0]) omits --hy4-peer-device.
+        s_one = S.LaunchSettings(family="hy4-flash", model="Q4_K_M", model_path=str(m), engine_path=str(exe), gpus=[0])
+        hy4_flash.defaults(s_one, asym)
+        cfg_one = hy4_flash.config(s_one, tmp_path)
+        assert s_one.gpus == [0] and cfg_one["gpu"] == [0]
+        assert "--hy4-peer-device" not in cfg_one["args"]
+
+        # A14: Dual-GPU AMD HIP peer mode is accepted and emits main-first `--gpus 0,1` (not CUDA's `--hy4-peer-device`).
+        amd_exe = tmp_path / "strata-hy4-hip"
+        amd_exe.write_bytes(b"\0arch=hy4flash format=gguf\0backend=hip\0HY4_KV_Q8\0")
+        amd_exe.chmod(0o755)
+        amd2 = Computer(ram_gb=128, engine_vendor="amd", gpus=[
+            {"index": 0, "vendor": "amd", "usable": True, "vram_gb": 32},
+            {"index": 1, "vendor": "amd", "usable": True, "vram_gb": 32}])
+        s_amd2 = S.LaunchSettings(family="hy4-flash", model="Q4_K_M", model_path=str(m), engine_path=str(amd_exe), gpus=[0, 1])
+        with mock.patch.object(ec, "detect_backend", return_value=("hip", "test")):
+            hy4_flash.defaults(s_amd2, amd2)
+            cfg_amd2 = hy4_flash.config(s_amd2, tmp_path)
+        assert s_amd2.gpus == [0, 1] and cfg_amd2["gpu"] == [0, 1]
+        assert cfg_amd2["args"][cfg_amd2["args"].index("--gpus") + 1] == "0,1"
+        assert "--hy4-peer-device" not in cfg_amd2["args"]
+
+        # I4: Dual-GPU Intel Arc stays rejected until two-card layout parity is repaired.
+        intel2 = Computer(ram_gb=128, engine_vendor="intel", gpus=[
+            {"index": 0, "vendor": "intel", "usable": True, "vram_gb": 32},
+            {"index": 1, "vendor": "intel", "usable": True, "vram_gb": 32}])
+        with pytest.raises(ValueError, match="NVIDIA CUDA or two AMD HIP"):
+            hy4_flash.defaults(S.LaunchSettings(family="hy4-flash", model="Q4_K_M", gpus=[0, 1]), intel2)
+
+        # Mixed vendor pair is rejected (peer not in NVIDIA cards list).
+        mixed = Computer(ram_gb=128, engine_vendor="nvidia", gpus=[
+            {"index": 0, "vendor": "nvidia", "usable": True, "vram_gb": 48},
+            {"index": 1, "vendor": "amd", "usable": True, "vram_gb": 48}])
+        with pytest.raises(ValueError, match="peer GPU 1"):
+            hy4_flash.defaults(S.LaunchSettings(family="hy4-flash", model="Q4_K_M", gpus=[0, 1]), mixed)
+
+
+def test_environment_defaults_leave_perf_knobs_to_cpp():
+    assert hy4_flash.environment() == {}
+    assert hy4_flash.serving_environment(False) == {}
+    assert hy4_flash.serving_environment(True) == {}
+
+
 @pytest.mark.parametrize("choices", [
-    {"parallel": 0}, {"parallel": 99}, {"vision": "bogus"}, {"gpus": [0, 1]}, {"gpus": [8]},
+    {"parallel": 0}, {"parallel": 99}, {"vision": "bogus"}, {"gpus": [0, 1, 2]}, {"gpus": [0, 0]}, {"gpus": [0, 8]}, {"gpus": [8]},
     {"draft_tokens": 0}, {"draft_tokens": 8}, {"mtp": "on", "drafting": "off"},
     {"drafting": "dflash2"}, {"kv": "q4_0"}, {"kv": "k8v4"}, {"tune": "quick"},
     {"expert_vram": float("nan")}, {"expert_vram": -1}, {"split_engine": "on"},
@@ -116,20 +201,25 @@ def test_q8_pool_savings_with_192k_mtp_and_prefill_loans(tmp_path):
     exe.chmod(0o755)
     machine = computer()
     machine.gpus[0].update(name="NVIDIA GeForce RTX 4090", vram_gb=48)
-    for kv, expected_kv, expected_pool in [(None, "int8", 27.56), ("fp16", "fp16", 26.41)]:
-        s = S.LaunchSettings(family="hy4-flash", model_path="model.gguf", gpus=[0], context=196608, kv=kv)
-        with mock.patch.object(hy4_flash, "available_vram_gib", return_value=48508/1024), \
-             mock.patch.object(hy4_flash, "mtp_model_layout", return_value=(True, 512)), \
-             mock.patch.object(hy4_flash, "model_file", return_value=tmp_path), \
-             mock.patch.object(hy4_flash, "mtp_weight_bytes", return_value=3980025984), \
-             mock.patch.dict(hy4_flash.os.environ, {"STRATA_BIN": ""}):
-            hy4_flash.defaults(s, machine, src=tmp_path)
-            cfg = {"backend": "cuda", "exe": str(exe), "env": hy4_flash.serving_environment(True),
-                   "mtp_resident_bytes": 3980025984}
-            hy4_flash.apply_runtime_defaults(cfg, s, machine)
-        assert (s.kv, s.mtp, s.draft_tokens, s.expert_vram) == (expected_kv, "on", 3, expected_pool)
-        assert cfg["env"]["STRATA_HY4_FLASH_PREFILL_BORROW"] == "1"
-        assert cfg["env"]["STRATA_HY4_FLASH_PREFILL_LM_R"] == "vram"
+    # F4: PREFILL_BORROW defaults OFF ("0"), so no phantom +3.5 GiB loan is added unless explicitly opted in.
+    for extra, expected in (
+        ({}, [(None, "int8", 24.06), ("fp16", "fp16", 22.91)]),
+        ({"STRATA_HY4_FLASH_PREFILL_BORROW": "1"}, [(None, "int8", 27.56), ("fp16", "fp16", 26.41)]),
+    ):
+        for kv, expected_kv, expected_pool in expected:
+            s = S.LaunchSettings(family="hy4-flash", model_path="model.gguf", gpus=[0], context=196608, kv=kv, extra=dict(extra))
+            with mock.patch.object(hy4_flash, "available_vram_gib", return_value=48508/1024), \
+                 mock.patch.object(hy4_flash, "mtp_model_layout", return_value=(True, 512)), \
+                 mock.patch.object(hy4_flash, "model_file", return_value=tmp_path), \
+                 mock.patch.object(hy4_flash, "mtp_weight_bytes", return_value=3980025984), \
+                 mock.patch.dict(hy4_flash.os.environ, {"STRATA_BIN": ""}):
+                hy4_flash.defaults(s, machine, src=tmp_path)
+                cfg = {"backend": "cuda", "exe": str(exe), "env": hy4_flash.serving_environment(True),
+                       "mtp_resident_bytes": 3980025984}
+                hy4_flash.apply_runtime_defaults(cfg, s, machine)
+            assert (s.kv, s.mtp, s.draft_tokens, s.expert_vram) == (expected_kv, "on", 3, expected_pool)
+            assert "STRATA_HY4_FLASH_PREFILL_BORROW" not in cfg["env"]
+            assert "STRATA_HY4_FLASH_PREFILL_LM_R" not in cfg["env"]
 
 
 def test_import_uses_architecture_and_expert_format(tmp_path, monkeypatch):
@@ -271,7 +361,7 @@ def test_dfly_selects_external_worker_and_budgets_its_weights(tmp_path):
         cfg = hy4_flash.config(s, tmp_path)
     hy4_flash.apply_runtime_defaults(cfg, s, computer())
     assert cfg["args"][-8:] == ["--draft", "dfly", "--draft-model", str(draft), "--draft-max", "3", "--draft-window", "confidence"]
-    assert cfg["env"]["STRATA_HY4_FLASH_WINDOW"] == "1" and cfg["env"]["STRATA_HY4_FLASH_MTP_GRAPH"] == "0"
+    assert cfg["env"] == {}
     assert S.LaunchSettings.from_dict(s.to_dict()).dfly_model == str(draft)
     s.draft_tokens = 5
     with pytest.raises(ValueError, match="Rebuild"):
@@ -400,48 +490,32 @@ def h20_computer():
 def test_measured_runtime_defaults_and_recomputation():
     s = S.LaunchSettings(family="hy4-flash", mtp="on", gpus=[0], model_path="fixture")
     cfg = {"exe": "fixture", "backend": "cuda", "env": hy4_flash.serving_environment(True)}
-    default_on = tuple(k for k in hy4_flash.RUNTIME_KEYS if k != "STRATA_HY4_FLASH_WINDOW_COMPACT_ROWS")
     with mock.patch.object(hy4_flash, "runtime_capabilities", return_value={"sample", "window", "draft", "conditional"}), \
          mock.patch.object(hy4_flash, "mtp_model_layout", return_value=(True, 512)):
         hy4_flash.apply_runtime_defaults(cfg, s, h20_computer())
-        assert all(cfg["env"][k] == "1" for k in default_on)
-        assert cfg["env"]["STRATA_HY4_FLASH_WINDOW_COMPACT_ROWS"] == "0"
+        assert all(cfg["env"][k] == "1" for k in hy4_flash.RUNTIME_KEYS)
+        assert "STRATA_HY4_FLASH_WINDOW_COMPACT_ROWS" not in cfg["env"]
+        assert "STRATA_HY4_FLASH_WINDOW_SKIP_EMPTY" not in cfg["env"]
         hy4_flash.apply_runtime_defaults(cfg, s, h20_computer())
-        assert all(cfg["env"][k] == "1" for k in default_on)
-        assert cfg["env"]["STRATA_HY4_FLASH_WINDOW_COMPACT_ROWS"] == "0"
-        # Changing a card recomputes card-specific defaults: SKIP_EMPTY is an H20 tuning.
-        s.gpus = [1]
-        hy4_flash.apply_runtime_defaults(cfg, s, h20_computer())
-        assert cfg["env"]["STRATA_HY4_FLASH_WINDOW_SKIP_EMPTY"] == "0"
-        assert cfg["env"]["STRATA_HY4_FLASH_WINDOW_COMPACT_ROWS"] == "0"
-        assert all(cfg["env"][k] == "1" for k in default_on if k != "STRATA_HY4_FLASH_WINDOW_SKIP_EMPTY")
-        # A card without CUDA engine features keeps none of them.
+        assert all(cfg["env"][k] == "1" for k in hy4_flash.RUNTIME_KEYS)
+        # Changing backend clears prior CUDA MTP runtime defaults cleanly.
         cfg["backend"] = "vulkan"
         hy4_flash.apply_runtime_defaults(cfg, s, h20_computer())
-        assert all(cfg["env"][k] == "0" for k in hy4_flash.RUNTIME_KEYS)
+        assert cfg["env"] == {}
 
 
 @pytest.mark.parametrize("mtp,extra,model_ok,caps,expected", [
-    ("off", {}, True, {"sample", "draft", "window", "conditional"}, {"GPU_SAMPLE"}),
+    ("off", {}, True, {"sample", "draft", "window", "conditional"}, set()),
     ("on", {"STRATA_HY4_FLASH_CPU_MISS_MAX": "8"}, True, {"sample", "draft", "window", "conditional"},
-     {"GPU_SAMPLE", "MTP_GRAPH", "MTP_CACHE_ONLY"}),
-    # The default CPU cap yields to an engine without CPU verify windows.
-    ("on", {}, True, {"sample", "draft", "window", "conditional"},
-     {"GPU_SAMPLE", "MTP_GRAPH", "MTP_CACHE_ONLY", "WINDOW", "WINDOW_GRAPH", "WINDOW_SKIP_EMPTY"}),
-    ("on", {"STRATA_HY4_FLASH_CPU_MISS_MAX": "8"}, True, {"sample", "draft", "window", "conditional", "window_cpu"},
-     {"GPU_SAMPLE", "MTP_GRAPH", "MTP_CACHE_ONLY", "WINDOW", "WINDOW_GRAPH", "WINDOW_SKIP_EMPTY"}),
-    ("on", {"STRATA_HY4_FLASH_WINDOW_COMPACT_ROWS": "1"}, True, {"sample", "draft", "window", "conditional"},
-     {"GPU_SAMPLE", "MTP_GRAPH", "MTP_CACHE_ONLY", "WINDOW", "WINDOW_GRAPH", "WINDOW_COMPACT_ROWS", "WINDOW_SKIP_EMPTY"}),
-    ("on", {"STRATA_HY4_FLASH_PREFILL_BORROW": "1"}, True, {"window", "draft", "window_cpu"},
      {"MTP_GRAPH", "MTP_CACHE_ONLY"}),
-    ("on", {"STRATA_HY4_FLASH_PREFILL_BORROW": "1"}, True, {"window", "draft", "window_cpu", "window_borrow"},
-     {"MTP_GRAPH", "MTP_CACHE_ONLY", "WINDOW", "WINDOW_GRAPH"}),
-    ("on", {"STRATA_HY4_FLASH_GPU_SAMPLE": "0", "STRATA_HY4_FLASH_WINDOW": "0"}, True,
-     {"sample", "draft", "window", "conditional"}, {"MTP_GRAPH", "MTP_CACHE_ONLY"}),
-    ("on", {}, False, {"sample", "draft", "window", "conditional"}, {"GPU_SAMPLE"}),
+    ("on", {}, True, {"sample", "draft", "window", "conditional"},
+     {"MTP_GRAPH", "MTP_CACHE_ONLY"}),
+    ("on", {"STRATA_HY4_FLASH_MTP_GRAPH": "0"}, True, {"sample", "draft", "window", "conditional"},
+     {"MTP_CACHE_ONLY"}),
+    ("on", {}, False, {"sample", "draft", "window", "conditional"}, set()),
     ("on", {}, True, set(), set()),
-    ("on", {}, True, {"sample", "draft", "window"},
-     {"GPU_SAMPLE", "MTP_GRAPH", "MTP_CACHE_ONLY", "WINDOW", "WINDOW_GRAPH"}),
+    ("on", {"STRATA_DF_PDL": "1"}, True, {"sample", "draft", "window"},
+     {"MTP_CACHE_ONLY"}),
 ])
 def test_runtime_capability_and_explicit_overrides(mtp, extra, model_ok, caps, expected):
     s = S.LaunchSettings(family="hy4-flash", mtp=mtp, gpus=[0], model_path="fixture", extra=extra)
@@ -449,7 +523,7 @@ def test_runtime_capability_and_explicit_overrides(mtp, extra, model_ok, caps, e
     with mock.patch.object(hy4_flash, "runtime_capabilities", return_value=caps), \
          mock.patch.object(hy4_flash, "mtp_model_layout", return_value=(model_ok, 512)):
         hy4_flash.apply_runtime_defaults(cfg, s, h20_computer())
-    actual = {k.removeprefix("STRATA_HY4_FLASH_") for k in hy4_flash.RUNTIME_KEYS if cfg["env"][k] == "1"}
+    actual = {k.removeprefix("STRATA_HY4_FLASH_") for k in hy4_flash.RUNTIME_KEYS if cfg["env"].get(k) == "1"}
     assert actual == expected
     for k, v in extra.items():
         assert cfg["env"][k] == v
@@ -494,11 +568,10 @@ def test_runner_default_config_matches_plan_and_keeps_overrides():
             cfg = read_config(path)
         assert "--resident-experts" not in cfg["args"] and "--expert-host" not in cfg["args"]
         assert cfg["env"]["STRATA_HY4_FLASH_CPU_NATIVE_Q8K"] == "1"
-        assert plan["hy4_flash_runtime"] == {k: cfg["env"][k] for k in hy4_flash.RUNTIME_KEYS}
+        assert plan["hy4_flash_runtime"] == {k: cfg["env"].get(k, "0") for k in hy4_flash.RUNTIME_KEYS}
         assert cfg["env"]["STRATA_HY4_FLASH_WINDOW_SKIP_EMPTY"] == "0"
-        assert cfg["env"]["STRATA_HY4_FLASH_WINDOW_COMPACT_ROWS"] == "0"
-        assert all(cfg["env"][k] == "1" for k in hy4_flash.RUNTIME_KEYS
-                   if k not in ("STRATA_HY4_FLASH_WINDOW_SKIP_EMPTY", "STRATA_HY4_FLASH_WINDOW_COMPACT_ROWS"))
+        assert "STRATA_HY4_FLASH_WINDOW_COMPACT_ROWS" not in cfg["env"]
+        assert all(cfg["env"][k] == "1" for k in hy4_flash.RUNTIME_KEYS)
         assert cfg["env"].get("STRATA_HY4_FLASH_WINDOW_GROUPED", "0") == "0"
 
 
@@ -534,22 +607,19 @@ def test_48g_4090_uses_three_drafts_with_cpu_windows_and_respects_explicit_width
                    "env":{**hy4_flash.serving_environment(True), **s.extra}}
             hy4_flash.apply_runtime_defaults(cfg,s,c)
             assert s.draft_tokens == expected
-            assert cfg["env"]["STRATA_HY4_FLASH_GPU_SAMPLE"] == "1"
-            assert cfg["env"]["STRATA_HY4_FLASH_WINDOW_GRAPH"] == "1"
-            assert cfg["env"]["STRATA_HY4_FLASH_WINDOW_SKIP_EMPTY"] == "0"
-            assert cfg["env"]["STRATA_HY4_FLASH_PREFILL_CHUNK"] == "1024"
+            assert cfg["env"]["STRATA_HY4_FLASH_MTP_GRAPH"] == "1"
+            assert cfg["env"]["STRATA_HY4_FLASH_MTP_CACHE_ONLY"] == "1"
+            assert "STRATA_HY4_FLASH_PREFILL_CHUNK" not in cfg["env"]
             s.extra["STRATA_HY4_FLASH_PREFILL_CHUNK"] = "512"
             cfg["env"]["STRATA_HY4_FLASH_PREFILL_CHUNK"] = "512"
             hy4_flash.apply_runtime_defaults(cfg,s,c)
             assert cfg["env"]["STRATA_HY4_FLASH_PREFILL_CHUNK"] == "512"
 
 
-def test_default_cpu_experts_use_every_slot_with_q81_activations():
+def test_default_cpu_experts_defer_to_cpp_defaults():
     plain, draft = hy4_flash.serving_environment(False), hy4_flash.serving_environment(True)
     for env in (plain, draft):
-        assert env["STRATA_HY4_FLASH_CPU_MISS_MAX"] == "16" and env["STRATA_HY4_FLASH_CPU_SPLIT"] == "auto"
-        assert env["STRATA_HY4_FLASH_CPU_NATIVE_Q8K"] == "0"
-        assert env["STRATA_HY4_FLASH_CPU_Q81_ALIGNED"] == "1"
+        assert env == {}
 
 
 @pytest.mark.parametrize("mtp", ["off", "on"])
@@ -557,10 +627,10 @@ def test_layer_major_prefill_at_minimum_pool_and_explicit_overrides(mtp):
     s = S.LaunchSettings(family="hy4-flash", mtp=mtp, expert_vram=0, gpus=[0])
     cfg = {"backend": "cuda", "env": hy4_flash.serving_environment(mtp == "on")}
     hy4_flash.apply_runtime_defaults(cfg, s, computer())
-    assert cfg["env"]["STRATA_HY4_FLASH_PREFILL_LAYER_MAJOR"] == "1"
-    assert cfg["env"]["STRATA_HY4_FLASH_PREFILL_CHUNK"] == "256"
-    assert cfg["env"]["STRATA_HY4_FLASH_PREFILL_SUPERCHUNK"] == "8192"
-    assert cfg["env"]["STRATA_HY4_FLASH_PREFILL_BORROW"] == "0"
+    assert "STRATA_HY4_FLASH_PREFILL_LAYER_MAJOR" not in cfg["env"]
+    assert "STRATA_HY4_FLASH_PREFILL_CHUNK" not in cfg["env"]
+    assert "STRATA_HY4_FLASH_PREFILL_SUPERCHUNK" not in cfg["env"]
+    assert "STRATA_HY4_FLASH_PREFILL_BORROW" not in cfg["env"]
     s.extra.update(STRATA_HY4_FLASH_PREFILL_LAYER_MAJOR="0", STRATA_HY4_FLASH_PREFILL_CHUNK="512")
     cfg["env"].update(s.extra)
     hy4_flash.apply_runtime_defaults(cfg, s, computer())
@@ -568,19 +638,19 @@ def test_layer_major_prefill_at_minimum_pool_and_explicit_overrides(mtp):
     assert cfg["env"]["STRATA_HY4_FLASH_PREFILL_CHUNK"] == "512"
 
 
-@pytest.mark.parametrize("pool_gib,host,mtp,expected", [
-    (3.58, "1", "on", "512"), (2.0, "1", "on", "512"),
-    (1.99, "1", "on", "256"), (1.34, "1", "on", "256"),
-    (3.58, "0", "on", "512"), (3.58, "1", "off", "512"),
+@pytest.mark.parametrize("pool_gib,host,mtp", [
+    (3.58, "1", "on"), (2.0, "1", "on"),
+    (1.99, "1", "on"), (1.34, "1", "on"),
+    (3.58, "0", "on"), (3.58, "1", "off"),
 ])
-def test_prefill_chunk_tracks_draft_placement_and_trunk_pool(pool_gib, host, mtp, expected):
+def test_prefill_chunk_preserves_explicit_override_and_leaves_default_to_cpp(pool_gib, host, mtp):
     key = "STRATA_HY4_FLASH_PREFILL_CHUNK"
     s = S.LaunchSettings(family="hy4-flash", mtp=mtp, expert_vram=pool_gib, gpus=[0],
                          extra={"STRATA_HY4_FLASH_MTP_HOST_EXPERTS": host})
     cfg = {"backend": "cuda", "env": {**hy4_flash.serving_environment(mtp == "on"), **s.extra}}
     with mock.patch.object(hy4_flash, "available_vram_gib", return_value=16):
         hy4_flash.apply_runtime_defaults(cfg, s, computer())
-    assert cfg["env"][key] == expected
+    assert key not in cfg["env"]
     s.extra[key] = cfg["env"][key] = "1024"
     hy4_flash.apply_runtime_defaults(cfg, s, computer())
     assert cfg["env"][key] == "1024"
@@ -590,37 +660,30 @@ def test_prefill_chunk_tracks_draft_placement_and_trunk_pool(pool_gib, host, mtp
     ("off", 16383, 5.49, 0),
     ("on", 24575, 9.04, 3980025984),
 ])
-def test_prefill_counts_context_expert_pool_and_gpu_draft_against_free_memory(mtp, free_mib, pool_gib, draft_bytes):
+def test_prefill_chunk_override_is_never_clobbered(mtp, free_mib, pool_gib, draft_bytes):
     key = "STRATA_HY4_FLASH_PREFILL_CHUNK"
     s = S.LaunchSettings(family="hy4-flash", mtp=mtp, expert_vram=pool_gib, context=33024, gpus=[0])
     cfg = {"backend": "cuda", "env": hy4_flash.serving_environment(mtp == "on"), "mtp_resident_bytes": draft_bytes}
     with mock.patch.object(hy4_flash, "available_vram_gib", return_value=free_mib / 1024):
         hy4_flash.apply_runtime_defaults(cfg, s, computer())
-        assert cfg["env"][key] == "512"
-        s.context = 8192
-        hy4_flash.apply_runtime_defaults(cfg, s, computer())
-        assert cfg["env"][key] == "512"
-        s.context, s.expert_vram = 33024, pool_gib - 1.44
-        hy4_flash.apply_runtime_defaults(cfg, s, computer())
-        assert cfg["env"][key] == ("512" if free_mib <= 16384 else "1024")
-        s.expert_vram = pool_gib
+        assert key not in cfg["env"]
         s.extra[key] = cfg["env"][key] = "256"
         hy4_flash.apply_runtime_defaults(cfg, s, computer())
         assert cfg["env"][key] == "256"
 
 
-@pytest.mark.parametrize("free_gib,requested_chunk,expected_chunk,expected_pool", [
-    (16, None, "512", 5.49),
-    (24575 / 1024, None, "1024", 8.04),
-    (24575 / 1024, "512", "512", 9.04),
-    (24575 / 1024, "2048", "2048", 5.54),
-    (32767 / 1024, None, "2048", 13.54),
-    (31.375, None, "2048", 12.92),
-    (32767 / 1024, "1024", "1024", 16.04),
-    (48508 / 1024, None, "2048", 28.91),
-    (48508 / 1024, "1024", "1024", 31.41),
+@pytest.mark.parametrize("free_gib,requested_chunk,expected_pool", [
+    (16, None, 5.49),
+    (24575 / 1024, None, 8.04),
+    (24575 / 1024, "512", 9.04),
+    (24575 / 1024, "2048", 5.54),
+    (32767 / 1024, None, 13.54),
+    (31.375, None, 12.92),
+    (32767 / 1024, "1024", 16.04),
+    (48508 / 1024, None, 28.91),
+    (48508 / 1024, "1024", 31.41),
 ])
-def test_automatic_pool_leaves_room_for_selected_chunk(free_gib, requested_chunk, expected_chunk, expected_pool):
+def test_automatic_pool_leaves_room_for_selected_chunk(free_gib, requested_chunk, expected_pool):
     key = "STRATA_HY4_FLASH_PREFILL_CHUNK"
     s = S.LaunchSettings(family="hy4-flash", model_path="model.gguf", context=33024, kv="fp16",
                          extra={key: requested_chunk} if requested_chunk else {})
@@ -635,19 +698,21 @@ def test_automatic_pool_leaves_room_for_selected_chunk(free_gib, requested_chunk
                "mtp_resident_bytes": gpu_draft_bytes if mtp else 0}
         hy4_flash.apply_runtime_defaults(cfg, s, computer())
     assert s.expert_vram == expected_pool
-    assert cfg["env"][key] == expected_chunk
+    assert cfg["env"].get(key) == requested_chunk
 
 
-@pytest.mark.parametrize("extra,capable,exclusive,expected_pool,expected_borrow", [
-    ({}, True, False, 32.41, "1"),
-    ({"STRATA_HY4_FLASH_PREFILL_LM_R": "host"}, True, False, 32.41, "1"),
-    ({"STRATA_HY4_FLASH_PREFILL_SUPERCHUNK": "16384"}, True, False, 32.41, "1"),
-    ({"STRATA_HY4_FLASH_PREFILL_BORROW": "0"}, True, False, 28.91, "0"),
-    ({"STRATA_HY4_FLASH_PREFILL_LAYER_MAJOR": "0"}, True, False, 28.91, "0"),
-    ({}, True, True, 28.91, "0"),
-    ({}, False, False, 28.91, "0"),
+@pytest.mark.parametrize("extra,capable,exclusive,expected_pool", [
+    # F4: loan defaults OFF (28.91) and activates ONLY with explicit STRATA_HY4_FLASH_PREFILL_BORROW="1" (32.41).
+    ({}, True, False, 28.91),
+    ({"STRATA_HY4_FLASH_PREFILL_BORROW": "1"}, True, False, 32.41),
+    ({"STRATA_HY4_FLASH_PREFILL_BORROW": "1", "STRATA_HY4_FLASH_PREFILL_LM_R": "host"}, True, False, 32.41),
+    ({"STRATA_HY4_FLASH_PREFILL_BORROW": "1", "STRATA_HY4_FLASH_PREFILL_SUPERCHUNK": "16384"}, True, False, 32.41),
+    ({"STRATA_HY4_FLASH_PREFILL_BORROW": "0"}, True, False, 28.91),
+    ({"STRATA_HY4_FLASH_PREFILL_BORROW": "1", "STRATA_HY4_FLASH_PREFILL_LAYER_MAJOR": "0"}, True, False, 28.91),
+    ({"STRATA_HY4_FLASH_PREFILL_BORROW": "1"}, True, True, 28.91),
+    ({"STRATA_HY4_FLASH_PREFILL_BORROW": "1"}, False, False, 28.91),
 ])
-def test_48g_4k_loan_budget_matches_runtime(tmp_path, extra, capable, exclusive, expected_pool, expected_borrow):
+def test_48g_4k_loan_budget_matches_runtime(tmp_path, extra, capable, exclusive, expected_pool):
     exe = tmp_path / "strata"
     exe.write_bytes(GGUF_ENGINE + (b"prefill borrow: verify window drain failed STRATA_HY4_FLASH_PREFILL_LM_R" if capable else b"old engine"))
     exe.chmod(0o755)
@@ -663,40 +728,38 @@ def test_48g_4k_loan_budget_matches_runtime(tmp_path, extra, capable, exclusive,
         cfg = {"backend": "cuda", "exe": str(exe), "env": {**hy4_flash.serving_environment(True), **s.extra}}
         hy4_flash.apply_runtime_defaults(cfg, s, machine)
     assert s.expert_vram == expected_pool
-    assert cfg["env"]["STRATA_HY4_FLASH_PREFILL_BORROW"] == expected_borrow
-    expect_device = expected_borrow == "1" and not extra
-    assert cfg["env"].get("STRATA_HY4_FLASH_PREFILL_LM_R", "host") == ("vram" if expect_device else "host")
+    assert cfg["env"]["STRATA_HY4_FLASH_PREFILL_CHUNK"] == "4096"
 
 
-@pytest.mark.parametrize("free_mib,chunk,pool,borrow", [
-    (12287, "512", 1.48, "0"),
-    (16383, "1024", 6.30, "1"),
-    (24575, "2048", 9.04, "1"),
-    (32767, "2048", 17.04, "1"),
-    (48508, "4096", 32.41, "1"),
+@pytest.mark.parametrize("free_mib,pool_off,pool_optin", [
+    (12287, 1.48, 1.48),
+    (16383, 5.48, 6.30),
+    (24575, 8.04, 9.04),
+    (32767, 13.54, 17.04),
+    (48508, 28.91, 32.41),
 ])
-def test_4090_default_prefill_loans(tmp_path, free_mib, chunk, pool, borrow):
+def test_4090_default_prefill_loans(tmp_path, free_mib, pool_off, pool_optin):
     exe = tmp_path / "strata"
     exe.write_bytes(GGUF_ENGINE + b"prefill borrow: verify window drain failed STRATA_HY4_FLASH_PREFILL_LM_R")
     exe.chmod(0o755)
     machine = computer()
     machine.gpus[0].update(name="NVIDIA GeForce RTX 4090", vram_gb=48)
-    settings = S.LaunchSettings(family="hy4-flash", model_path="model.gguf", context=33024,
-                                engine_path=str(exe), gpus=[0])
-    with mock.patch.object(hy4_flash, "available_vram_gib", return_value=free_mib/1024), \
-         mock.patch.object(hy4_flash, "mtp_model_layout", return_value=(True, 512)), \
-         mock.patch.object(hy4_flash, "model_file", return_value=tmp_path), \
-         mock.patch.object(hy4_flash, "mtp_weight_bytes", return_value=3980025984):
-        hy4_flash.defaults(settings, machine)
-        mtp = settings.mtp == "on"
-        cfg = {"backend": "cuda", "exe": str(exe), "env": hy4_flash.serving_environment(mtp),
-               "mtp_resident_bytes": 3980025984 if mtp else 0}
-        hy4_flash.apply_runtime_defaults(cfg, settings, machine)
-    assert mtp == (free_mib > 16384)
-    assert settings.expert_vram == pool
-    assert cfg["env"]["STRATA_HY4_FLASH_PREFILL_CHUNK"] == chunk
-    assert cfg["env"]["STRATA_HY4_FLASH_PREFILL_BORROW"] == borrow
-    assert cfg["env"].get("STRATA_HY4_FLASH_PREFILL_LM_R", "host") == ("vram" if borrow == "1" else "host")
+    for extra, want_pool in (({}, pool_off), ({"STRATA_HY4_FLASH_PREFILL_BORROW": "1"}, pool_optin)):
+        settings = S.LaunchSettings(family="hy4-flash", model_path="model.gguf", context=33024,
+                                    engine_path=str(exe), gpus=[0], extra=dict(extra))
+        with mock.patch.object(hy4_flash, "available_vram_gib", return_value=free_mib/1024), \
+             mock.patch.object(hy4_flash, "mtp_model_layout", return_value=(True, 512)), \
+             mock.patch.object(hy4_flash, "model_file", return_value=tmp_path), \
+             mock.patch.object(hy4_flash, "mtp_weight_bytes", return_value=3980025984):
+            hy4_flash.defaults(settings, machine)
+            mtp = settings.mtp == "on"
+            cfg = {"backend": "cuda", "exe": str(exe), "env": hy4_flash.serving_environment(mtp),
+                   "mtp_resident_bytes": 3980025984 if mtp else 0}
+            hy4_flash.apply_runtime_defaults(cfg, settings, machine)
+        assert mtp == (free_mib > 16384)
+        assert settings.expert_vram == want_pool
+        assert "STRATA_HY4_FLASH_PREFILL_CHUNK" not in cfg["env"]
+        assert "STRATA_HY4_FLASH_PREFILL_BORROW" not in cfg["env"]
 
 
 @pytest.mark.parametrize("vram_gb,mtp,expected,host", [
@@ -734,7 +797,8 @@ def test_any_cuda_card_mtp_enables_cpu_windows(name, vram_gb):
         cfg = {"backend": "cuda", "env": hy4_flash.serving_environment(True)}
         hy4_flash.apply_runtime_defaults(cfg, s, c)
     assert s.draft_tokens == 3
-    assert cfg["env"]["STRATA_HY4_FLASH_CPU_MISS_MAX"] == "16" and cfg["env"]["STRATA_HY4_FLASH_WINDOW"] == "1"
+    assert cfg["env"]["STRATA_HY4_FLASH_MTP_GRAPH"] == "1" and cfg["env"]["STRATA_HY4_FLASH_MTP_CACHE_ONLY"] == "1"
+    assert "STRATA_HY4_FLASH_CPU_MISS_MAX" not in cfg["env"]
 
 
 def _fake_engine(tmp_path, blob: bytes):

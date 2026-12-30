@@ -53,8 +53,8 @@ if(STRATA_BUILD_TESTS)
   add_executable(gfx12_extra_test src/core/gfx12_extra_test.cpp src/core/arch_defaults.cpp)   # gfx12 extra defaults and their off switches
   target_include_directories(gfx12_extra_test PRIVATE include)
   add_test(NAME gfx12_extra_test COMMAND gfx12_extra_test)
-  add_executable(r9700_switch_test src/core/r9700_switch_test.cpp)   # STRATA_R9700_Q4: unset = exact on a validated R9700 (strata), =0 off, =1 fast; q4-lite stays off
-  target_include_directories(r9700_switch_test PRIVATE include src/q4lite)
+  add_executable(r9700_switch_test src/core/r9700_switch_test.cpp)   # STRATA_R9700_Q4: unset = fast on a validated R9700 (strata), =0 off, =1 fast, _EXACT=1 exact
+  target_include_directories(r9700_switch_test PRIVATE include)
   add_test(NAME r9700_switch_test COMMAND r9700_switch_test)
   add_executable(rtx30_switch_test src/core/rtx30_switch_test.cpp)   # STRATA_RTX30_Q4: off by default, =1 fast, _EXACT=1 exact, guarded strictly on discrete NVIDIA sm_86
   target_include_directories(rtx30_switch_test PRIVATE include)
@@ -91,6 +91,12 @@ if(STRATA_BUILD_TESTS)
   add_executable(uma_cache_test src/core/uma_cache_test.cpp)
   target_include_directories(uma_cache_test PRIVATE include)
   add_test(NAME uma_cache_test COMMAND uma_cache_test)
+  add_executable(hip_preempt_verify_test tests/core/hip_preempt_verify_test.cpp)
+  target_include_directories(hip_preempt_verify_test PRIVATE include)
+  add_test(NAME hip_preempt_verify_test COMMAND hip_preempt_verify_test)
+  add_executable(hip_prompt_path_test tests/prefill/hip_prompt_path_test.cpp)
+  target_include_directories(hip_prompt_path_test PRIVATE include)
+  add_test(NAME hip_prompt_path_test COMMAND hip_prompt_path_test)
   add_executable(grid_pad_test src/kernels/grid_pad_test.cpp)
   target_include_directories(grid_pad_test PRIVATE include)
   add_test(NAME grid_pad_test COMMAND grid_pad_test)

@@ -6,6 +6,8 @@
 //   * Tree-8 speculative verification kernels (pool_tree, q_rope_tree, score_tree, select_tree, compact_ivg)
 #pragma once
 #include "sy_common.h"
+#include "sy_esimd_mla_q8.dp.hpp"
+#include "sy_xe2_esimd.hpp"
 
 namespace hy4s {
 namespace idx {
@@ -349,9 +351,14 @@ inline void score_xmx_sg16(const half* iq, const float* hw, const half* pooled, 
 }
 #endif
 
-// Standard IndexPool score (exact fp32 accumulation for decode/verify & non-XMX; dispatches to score_xmx / score_xmx_sg16 for prefill T >= 16)
+// Standard IndexPool score (Xe2 ESIMD XMX DPAS v2 on Battlemage, SG8/SG16 joint_matrix on Alchemist, exact fp32 fallback)
 inline void score(const half* iq, const float* hw, const half* pooled, float* sc, int p0, int G, int ldS, float hscale, int T) {
     const bool allow_xmx = !(std::getenv("HY4S_MLA_XMX") && std::getenv("HY4S_MLA_XMX")[0] == '0');
+    if (allow_xmx && xe2::esimd_enabled()) {
+        if (mla_v2::indexer_score_xmx_v2(Q(), iq, hw, pooled, nullptr, sc, p0, G, TreePos{}, nullptr, ldS, hscale, T)) {
+            return;
+        }
+    }
 #ifndef HY4S_DISABLE_SG8
     if (T >= 16 && allow_xmx && dev_caps().has_xmx_sg8) {
         score_xmx(iq, hw, pooled, sc, p0, G, ldS, hscale, T);
@@ -396,6 +403,21 @@ inline void score(const half* iq, const float* hw, const half* pooled, float* sc
 // Device-param fixed-grid score for command_graph replay (supports both linear and Tree-8 with tmp_pooled!)
 inline void score_dev_impl(const half* iq, const float* hw, const half* pooled, const half* tmp_pooled, float* sc,
                            int p0_host, TreePos tp_host, const StepParams* d_step, int ldS, float hscale, int T) {
+    const bool allow_xmx = !(std::getenv("HY4S_MLA_XMX") && std::getenv("HY4S_MLA_XMX")[0] == '0');
+    if (allow_xmx && xe2::esimd_enabled()) {
+        int G_host = 0;
+        if (!d_step) {
+            int max_d = T - 1;
+            if (tp_host.n > 0) {
+                max_d = 0;
+                for (int i = 0; i < tp_host.n; ++i) max_d = std::max(max_d, static_cast<int>(tp_host.depth[i]));
+            }
+            G_host = std::max(1, (p0_host + max_d + 1) >> 2);
+        }
+        if (mla_v2::indexer_score_xmx_v2(Q(), iq, hw, pooled, tmp_pooled, sc, p0_host, G_host, tp_host, d_step, ldS, hscale, T)) {
+            return;
+        }
+    }
     constexpr int NB_FIXED = 128;  // 128 groups/token covers 8K pools in 1 pass, 128K pools in 4 passes
     Q().parallel_for(NR((size_t)NB_FIXED * T, 64), [=](sycl::nd_item<1> it) REQD_SG32 {
         float* sq = lmem<float, 16 * 128>(it);

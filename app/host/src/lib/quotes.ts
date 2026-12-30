@@ -25,7 +25,7 @@ export interface Quote { id: string; text: string; messageId: string; role: 'use
 /** The quote as it is carried: trimmed, bounded, and with the corner brackets of the form turned into other brackets so a quote cannot end itself early. */
 export function cleanQuote(text: string): string {
   const flat = String(text ?? '').replace(/\r\n?/g, '\n').replace(/\n{3,}/g, '\n\n').trim().replace(/「/g, '『').replace(/」/g, '』');
-  return flat.length > MAX_QUOTE_CHARS ? `${flat.slice(0, MAX_QUOTE_CHARS - 1).trimEnd()}…` : flat;
+  return flat.length > MAX_QUOTE_CHARS ? `${flat.slice(0, MAX_QUOTE_CHARS - 1).replace(/[\ud800-\udbff]$/, '').trimEnd()}…` : flat;
 }
 
 export function composeQuoted(quotes: readonly string[], reply: string): string {

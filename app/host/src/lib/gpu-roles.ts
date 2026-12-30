@@ -8,23 +8,17 @@
  *
  * The engine takes the cards in stage order (`gpu: [helper, ..., main]`, `gpu_order: "as_given"`), so Main is the LAST one.
  */
+import { cardMemoryGb, engineCards, isBigUma, sharesMemory as shares, type RunCard } from './native-fit';
+import { gpuIdentityMatches, legacyIndexes, gpuShortName as shortName } from '../../server/model-devices.mjs';
+export { isBigUma, shortName };
 export type Role = 'main' | 'helper' | 'off';
 export const ROLES: Role[] = ['main', 'helper', 'off'];
 export type Roles = Record<number, Role>;
 
-export interface RoleCard {
-  index: number;
-  name: string;
-  vram_gb: number;
+export interface RoleCard extends RunCard {
   /** SMs x clock (or the AMD equivalent): only the order between cards matters. */
   speed?: number;
-  usable?: boolean;
   problem?: string | null;
-  vendor?: string;
-  arch?: string;
-  uma?: boolean;
-  integrated?: boolean;
-  unified_gb?: number;
   /** PCI bus id when known: used to notice a renumbering. */
   bus?: string;
 }
@@ -34,42 +28,19 @@ const SAME_SPEED = 1.05;
 const MEMORY_GUARD_SPEED = 0.5;
 const MIN_CARD_GB = 3.5;
 const SPLIT_CARD_OVERHEAD_GB = 2;
-export const CPU_ONLY_LINE = 'Performance is degraded on CPU only.';
 export const NO_CARD_LINE = 'This engine needs a graphics card to start. Turn one on.';
 
-const mem = (c: RoleCard) => Number(c.vram_gb) || 0;
+const mem = (c: RoleCard) => Number.isFinite(c.vram_gb) ? Math.max(0, c.vram_gb) : 0;
 const speed = (c: RoleCard) => (typeof c.speed === 'number' && c.speed > 0 ? c.speed : 0);
-const shares = (c: RoleCard) => !!(c.integrated || c.uma || c.unified_gb || c.vendor === 'apple');
 const canRun = (c: RoleCard) => c.usable !== false;
 const rnd = (n: number) => Math.round(n);
 
-/** High-memory unified-memory APU (e.g. Strix Halo 8060S / gfx1151 with 64-128 GB UMA): eligible as Main beside a discrete card (#6619). */
-export function isBigUma(c: RoleCard): boolean {
-  if (!shares(c)) return false;
-  const m = Math.max(mem(c), Number(c.unified_gb) || 0);
-  if (m >= 48) return true;
-  return /gfx1151|strix\s*halo|\b80[456]0s\b/i.test(`${c.name ?? ''} ${c.arch ?? ''}`) && m >= 32;
-}
-
-export function shortName(c: RoleCard): string {
-  let n = String(c.name || `GPU ${c.index + 1}`);
-  for (const junk of ['NVIDIA GeForce ', 'NVIDIA ', 'GeForce ', 'AMD Radeon ', 'AMD ', 'Intel(R) ', 'Intel ']) if (n.startsWith(junk)) { n = n.slice(junk.length); break; }
-  return n.trim();
-}
 /** The number the screens show: GPU 1 is card 0. */
 export const gpuLabel = (c: RoleCard) => `GPU ${c.index + 1}`;
 
 /** The cards shown as rows: every card the engine's make can name, in card order. */
 export function rows<T extends RoleCard>(cards: T[] | null | undefined, vendor?: string | null): T[] {
-  const list = cards ?? [];
-  const make = vendor || pickVendor(list);
-  const mine = make ? list.filter(c => !c.vendor || c.vendor === make) : list;
-  return [...mine].sort((a, b) => a.index - b.index);
-}
-function pickVendor(cards: RoleCard[]): string | null {
-  const makes = new Set(cards.filter(c => canRun(c) && c.vendor).map(c => c.vendor as string));
-  if (makes.size <= 1) return [...makes][0] ?? null;
-  return makes.has('nvidia') ? 'nvidia' : cards[0]?.vendor ?? null;
+  return engineCards(cards, vendor).sort((a, b) => a.index - b.index);
 }
 
 function eligible(cs: RoleCard[]): RoleCard[] {
@@ -148,7 +119,7 @@ const byNumber = (roles: Roles) => Object.keys(roles).map(Number).sort((a, b) =>
 export function normalize(roles: Roles, cards: RoleCard[]): Roles {
   const cs = new Map(cards.map(c => [c.index, c]));
   const out: Roles = {};
-  for (const i of byNumber(roles)) if (cs.has(i)) out[i] = ROLES.includes(roles[i]) ? roles[i] : 'off';
+  for (const c of cards) out[c.index] = canRun(c) && ROLES.includes(roles[c.index]) ? roles[c.index] : 'off';
   const onList = on(out), mains = onList.filter(i => out[i] === 'main');
   if (onList.length && !mains.length) {
     const best = [...onList].sort((a, b) => speed(cs.get(b)!) - speed(cs.get(a)!) || rnd(mem(cs.get(b)!)) - rnd(mem(cs.get(a)!)) || a - b)[0];
@@ -164,9 +135,10 @@ export interface RoleChange { roles: Roles; note: string | null }
 /** One click: the new roles and a code for the quiet line (old_main_helper:<i>, promoted:<i>, only_main). */
 export function setRole(roles: Roles, cards: RoleCard[], idx: number, role: Role): RoleChange {
   const cs = new Map(cards.map(c => [c.index, c]));
-  const out: Roles = { ...roles };
+  const out = normalize(roles, cards);
   let note: string | null = null;
-  if (!cs.has(idx) || !ROLES.includes(role)) return { roles: out, note };
+  if (!cs.has(idx) || !canRun(cs.get(idx)!) || !ROLES.includes(role)) return { roles: out, note };
+  if (role !== 'main' && out[idx] === 'main' && on(out).length === 1) return { roles: out, note: 'only_main' };
   const ids = byNumber(out);
   const fastest = (list: number[]) => [...list].sort((a, b) => speed(cs.get(b)!) - speed(cs.get(a)!) || a - b);
   if (role === 'main') {
@@ -176,7 +148,6 @@ export function setRole(roles: Roles, cards: RoleCard[], idx: number, role: Role
   } else if (role === 'helper') {
     if (out[idx] === 'main') {
       const others = fastest(ids.filter(i => i !== idx && out[i] === 'helper'));
-      if (!others.length) return { roles: out, note: 'only_main' };
       out[idx] = 'helper'; out[others[0]] = 'main'; note = `promoted:${others[0]}`;
     } else out[idx] = 'helper';
   } else {
@@ -214,8 +185,7 @@ export function mirror(roles: Roles, cards: RoleCard[]): RoleMirror {
 /** Roles of an old "gpu" setting, for display: the LAST card of the engine's order is Main, earlier ones Helpers, unlisted cards Off. */
 export function fromLegacy(gpu: unknown, cards: RoleCard[], gpuOrder?: string | null): Roles {
   const cs = new Map(cards.map(c => [c.index, c]));
-  let items: number[] = Array.isArray(gpu) ? gpu.map(Number) : gpu === null || gpu === undefined || gpu === '' ? [] : String(gpu).split(',').filter(x => x.trim() !== '').map(Number);
-  items = items.filter(i => cs.has(i));
+  let items = legacyIndexes(gpu).filter(i => cs.has(i) && canRun(cs.get(i)!));
   if (!items.length) return { ...recommend(cards).roles };
   if (items.length > 1 && gpuOrder !== 'as_given') {
     const sp = items.map(i => speed(cs.get(i)!));
@@ -237,19 +207,61 @@ export const sameRoles = (a: Roles, b: Roles) => { const ka = byNumber(a), kb = 
  */
 export function savedRoles(saved: Record<string, string> | null | undefined, cards: RoleCard[]): Roles | null {
   if (!saved || typeof saved !== 'object' || cards.length < 2) return null;
-  const roles: Roles = {};
-  for (const c of cards) {
-    const role = saved[c.index];
-    if (role !== 'main' && role !== 'helper' && role !== 'off') return null;
-    roles[c.index] = role;
-  }
-  return cards.filter(c => roles[c.index] === 'main').length === 1 ? normalize(roles, cards) : null;
+  if (cards.some(c => !(c.index in saved))) return null;
+  return rolesForConfig({ gpuRoles: saved }, cards).roles;
 }
 
-export interface RoleWarning { code: 'igpu_main' | 'cannot_run' | 'low_memory' | 'cpu_only'; card: number | null; text: string; fix: { card: number; role: Role } | null }
+interface SavedGpuConfig {
+  gpu?: unknown;
+  gpuOrder?: string | null;
+  gpuNone?: boolean;
+  gpuRoles?: Record<string, string> | null;
+  gpuCards?: Record<string, string> | null;
+}
+
+/** A manually edited GPU list overrides stale role metadata. Check the original
+ * card identities before allowing a saved selection to survive hardware changes. */
+export function rolesForConfig(config: SavedGpuConfig | null | undefined, cards: RoleCard[]): { roles: Roles | null; invalid: boolean } {
+  const invalid = { roles: null, invalid: true };
+  if (config?.gpuNone) return invalid;
+  const saved = parseSaved(config?.gpuRoles);
+  const selected = legacyIndexes(config?.gpu);
+  if (config?.gpu != null && !selected.length) return invalid;
+  if (!saved && !selected.length) return { roles: null, invalid: config?.gpuRoles != null };
+  const ids = selected.length ? selected : on(saved!);
+  if (!ids.length || new Set(ids).size !== ids.length) return invalid;
+  for (const id of ids) {
+    const c = cards.find(card => card.index === id);
+    if (!c || !canRun(c)) return invalid;
+    if (!gpuIdentityMatches(c, config?.gpuCards?.[id])) return invalid;
+  }
+  const edited = selected.length && (!saved || saved[selected.at(-1)!] !== 'main' ||
+    on(saved).length !== selected.length || selected.some(i => !saved[i] || saved[i] === 'off'));
+  if (edited) return { roles: fromLegacy(selected, cards, config?.gpuOrder), invalid: false };
+  if (!saved || !Object.values(saved).includes('main')) return invalid;
+  return { roles: normalize(saved, cards), invalid: false };
+}
+
+/** The native Flash-Next engine has 48 layers. N cards require N-1 split points. */
+export function layerSplitExample(count: number, format = (example: string) => 'auto or ' + example): string {
+  if (!Number.isInteger(count) || count < 2 || count > 48) return 'auto';
+  return format(Array.from({ length: count - 1 }, (_, i) => Math.round((i + 1) * 48 / count)).join(','));
+}
+
+export function layerSplitIssue(value: string, count: number): string | null {
+  if (value === 'auto') return null;
+  const points = value.split(',').map(p => /^\d+$/.test(p.trim()) ? Number(p) : NaN);
+  if (points.length !== count - 1) return 'Choose one layer split point between each pair of GPUs.';
+  if (points.some((n, i) => !Number.isInteger(n) || n < 1 || n >= 48 || (i > 0 && n <= points[i - 1]))) {
+    return 'Layer split points must increase from 1 to 47.';
+  }
+  return null;
+}
+
+export interface RoleWarning { code: 'igpu_main' | 'cannot_run' | 'low_memory' | 'no_gpu'; card: number | null; text: string; fix: { card: number; role: Role } | null }
 
 /** One short line each, only what a person could not know. Never blocking. */
-export function warnings(roles: Roles, cards: RoleCard[], opts: { spillGb?: number; engineRunsCpuOnly?: boolean } = {}): RoleWarning[] {
+export function warnings(roles: Roles, cards: RoleCard[], opts: { spillGb?: number } = {}): RoleWarning[] {
   const cs = new Map(cards.map(c => [c.index, c]));
   const out: RoleWarning[] = [];
   for (const i of byNumber(roles)) {
@@ -261,16 +273,17 @@ export function warnings(roles: Roles, cards: RoleCard[], opts: { spillGb?: numb
       out.push({ code: 'igpu_main', card: i, text: `${shortName(c)} is built-in graphics; it is slow as Main.`, fix: { card: real.index, role: 'main' } });
     }
   }
-  if (!on(roles).length) out.push({ code: 'cpu_only', card: null, text: opts.engineRunsCpuOnly ? CPU_ONLY_LINE : NO_CARD_LINE, fix: null });
+  if (!cards.some(c => canRun(c) && (roles[c.index] === 'main' || roles[c.index] === 'helper'))) {
+    out.push({ code: 'no_gpu', card: null, text: cards.some(canRun) ? NO_CARD_LINE : 'No graphics card that Strata can use was found.', fix: null });
+  }
   else if ((opts.spillGb ?? 0) >= 1) out.push({ code: 'low_memory', card: null, text: `Not enough memory for this setup: about ${Math.round(opts.spillGb!)} GB is read from the drive.`, fix: null });
   return out;
 }
 
 /** The graphics memory the cards that are on give for the model (an extra card costs its own dense layers); 0 when all are off. */
 export function vramOn(roles: Roles, cards: RoleCard[]): number {
-  const cs = new Map(cards.map(c => [c.index, c]));
-  const onCards = on(roles).map(i => cs.get(i)).filter((c): c is RoleCard => !!c && !shares(c));
-  return Math.max(0, onCards.reduce((n, c) => n + mem(c), 0) - SPLIT_CARD_OVERHEAD_GB * Math.max(0, onCards.length - 1));
+  const selected = cards.filter(c => canRun(c) && (roles[c.index] === 'main' || roles[c.index] === 'helper'));
+  return Math.max(0, selected.reduce((n, c) => n + cardMemoryGb(c), 0) - SPLIT_CARD_OVERHEAD_GB * Math.max(0, selected.length - 1));
 }
 
 export function noteText(code: string | null, cards: RoleCard[]): string {

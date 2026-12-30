@@ -178,9 +178,17 @@ export async function packageIsWhole(folder, manifest, { deep = false } = {}) {
  * Install the bundled engine when it is needed.
  * Returns { action: 'installed' | 'repaired' | 'kept' | 'none' | 'refused', folder?, version?, reason? }; never throws.
  */
+async function protectedChoice(components) {
+  try {
+    const state = JSON.parse((await readFile(join(components, '.updates', 'state.json'), 'utf8')).replace(/^\uFEFF/, ''));
+    return !!(state.engine?.pinned || Object.keys(state.engine?.selections ?? {}).length);
+  } catch (error) { return error?.code !== 'ENOENT'; }
+}
+
 export async function installBundledEngine({ bundleDir, components, platform = null, log = () => {}, driver = undefined, backend = undefined } = {}) {
   try {
     if (!bundleDir || !components || !existsSync(bundleDir)) return { action: 'none' };
+    if (await protectedChoice(components)) return { action: 'kept', reason: 'Engine choice protected' };
     let packages = [];
     for (const entry of await readdir(bundleDir, { withFileTypes: true })) {
       if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
@@ -263,6 +271,7 @@ export async function installBundledEngine({ bundleDir, components, platform = n
         }
         if (!(await packageIsWhole(temp, manifest, { deep: true }))) throw new Error('the copy does not match the manifest');
         const finalFolder = join(engineRoot, name);
+        if (await protectedChoice(components)) throw new Error('Engine choice changed during installation');
         if (repair) await rm(finalFolder, { recursive: true, force: true });
         await rename(temp, finalFolder);
       } catch (error) {
