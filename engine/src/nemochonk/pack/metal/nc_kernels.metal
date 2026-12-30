@@ -6563,3 +6563,163 @@ NC_INST_MOE_CODEC(37, "iq3s")
 NC_INST_MOE_CODEC(38, "iq4xs")
 NC_INST_MOE_CODEC(47, "mxfp4")
 #undef NC_INST_MOE_CODEC
+
+// =============================================================================
+// #12663: Pure Metal 3.2 Pixtral Vision Encoder Kernels (FP32, zero mpp::tensor_ops)
+// =============================================================================
+struct NcvIm2colP { uint h, w, wp, n; };
+struct NcvNormP   { uint D; float eps; };
+struct NcvRopeP   { uint n, wp; };
+struct NcvSoftP   { uint n, rows, sn_stride; float scale; };
+struct NcvCntP    { uint cnt; };
+struct NcvUnfoldP { uint wp, gw, D; };
+struct NcvDecS8P  { uint N, K, fwht, pad; };
+
+inline float nc_tg_max(float v, threadgroup float* sm, uint tid, uint nthr) {
+    v = simd_max(v);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if ((tid & 31u) == 0u) sm[tid >> 5] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float a = -INFINITY;
+    const uint nw = (nthr + 31u) >> 5;
+    for (uint i = 0; i < nw; ++i) a = max(a, sm[i]);
+    return a;
+}
+
+// patches [n, 588]: element c*196 + ky*14 + kx of patch (py, px)
+kernel void ncv_im2col(device const float* img [[buffer(0)]], device float* out [[buffer(1)]],
+                       constant NcvIm2colP& p [[buffer(2)]],
+                       uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    const uint py = tg / p.wp, px = tg % p.wp;
+    for (uint e = tid; e < 588u; e += 128u) {
+        const uint c = e / 196u, r = e % 196u, ky = r / 14u, kx = r % 14u;
+        out[ulong(tg) * 588ul + ulong(e)] =
+            img[(ulong(c) * ulong(p.h) + ulong(py * 14u + ky)) * ulong(p.w) + ulong(px * 14u + kx)];
+    }
+}
+
+// y = x * rsqrt(mean(x^2) + eps) * w, one threadgroup (256 threads) per row
+kernel void ncv_rmsnorm(device const float* x [[buffer(0)]], device const float* w [[buffer(1)]],
+                        device float* y [[buffer(2)]], constant NcvNormP& p [[buffer(3)]],
+                        uint r [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float sm[8];
+    const ulong base = ulong(r) * ulong(p.D);
+    float ss = 0.0f;
+    for (uint i = tid; i < p.D; i += 256u) {
+        const float v = x[base + i];
+        ss += v * v;
+    }
+    ss = nc_tg_sum(ss, sm, tid, 256u);
+    const float inv = rsqrt(ss / float(p.D) + p.eps);
+    for (uint i = tid; i < p.D; i += 256u) y[base + i] = x[base + i] * inv * w[i];
+}
+
+// 2D RoPE in place on [n, 16*128]: pair i < 32 uses row * fr[2i], i >= 32 uses col * fr[2(i-32)+1]
+kernel void ncv_rope2d(device float* t [[buffer(0)]], device const float* fr [[buffer(1)]],
+                       constant NcvRopeP& p [[buffer(2)]], uint idx [[thread_position_in_grid]]) {
+    if (idx >= p.n * 1024u) return;
+    const uint pt = idx >> 10, hh = (idx >> 6) & 15u, i = idx & 63u;
+    const float pos = (i < 32u) ? float(pt / p.wp) : float(pt % p.wp);
+    const float ang = pos * ((i < 32u) ? fr[2u * i] : fr[2u * (i - 32u) + 1u]);
+    const float s = sin(ang), c = cos(ang);
+    device float* e = t + ulong(pt) * 2048ul + ulong(hh) * 128ul + ulong(2u * i);
+    const float a = e[0], b = e[1];
+    e[0] = a * c - b * s;
+    e[1] = a * s + b * c;
+}
+
+// P[h, r, :] = softmax(scale * S[h, r, :]), one threadgroup (256 threads) per row
+kernel void ncv_softmax(device const float* S [[buffer(0)]], device float* P [[buffer(1)]],
+                        constant NcvSoftP& p [[buffer(2)]],
+                        uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float sm[8];
+    const uint h_idx = tg / p.rows;
+    const uint r_idx = tg % p.rows;
+    const ulong base = ulong(h_idx) * ulong(p.sn_stride) + ulong(r_idx) * ulong(p.n);
+    device const float* sr = S + base;
+    device float* pr = P + base;
+    float mx = -INFINITY;
+    for (uint j = tid; j < p.n; j += 256u) mx = max(mx, sr[j] * p.scale);
+    mx = nc_tg_max(mx, sm, tid, 256u);
+    float l = 0.0f;
+    for (uint j = tid; j < p.n; j += 256u) l += exp(sr[j] * p.scale - mx);
+    l = nc_tg_sum(l, sm, tid, 256u);
+    const float il = 1.0f / l;
+    for (uint j = tid; j < p.n; j += 256u) pr[j] = exp(sr[j] * p.scale - mx) * il;
+}
+
+kernel void ncv_add(device float* h [[buffer(0)]], device const float* y [[buffer(1)]],
+                    constant NcvCntP& p [[buffer(2)]], uint gid [[thread_position_in_grid]]) {
+    if (gid < p.cnt) h[gid] += y[gid];
+}
+
+kernel void ncv_swiglu(device float* a [[buffer(0)]], device const float* b [[buffer(1)]],
+                       constant NcvCntP& p [[buffer(2)]], uint gid [[thread_position_in_grid]]) {
+    if (gid >= p.cnt) return;
+    const float x = a[gid];
+    a[gid] = (x / (1.0f + exp(-x))) * b[gid];
+}
+
+kernel void ncv_gelu(device float* a [[buffer(0)]], constant NcvCntP& p [[buffer(1)]],
+                     uint gid [[thread_position_in_grid]]) {
+    if (gid >= p.cnt) return;
+    const float x = a[gid];
+    a[gid] = 0.5f * x * (1.0f + tanh(0.7978845608028654f * (x + 0.044715f * x * x * x)));
+}
+
+// 2x2 unfold of [hp, wp, D] -> [gh*gw, 4D], column c*4 + ky*2 + kx
+kernel void ncv_unfold(device const float* x [[buffer(0)]], device float* out [[buffer(1)]],
+                       constant NcvUnfoldP& p [[buffer(2)]],
+                       uint l [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    const uint i = l / p.gw, j = l % p.gw;
+    const uint D4 = 4u * p.D;
+    for (uint e = tid; e < D4; e += 256u) {
+        const uint c = e >> 2, ky = (e >> 1) & 1u, kx = e & 1u;
+        out[ulong(l) * ulong(D4) + ulong(e)] =
+            x[(ulong(2u * i + ky) * ulong(p.wp) + ulong(2u * j + kx)) * ulong(p.D) + ulong(c)];
+    }
+}
+
+kernel void ncv_bf16_to_f32(device const ushort* a [[buffer(0)]], device float* b [[buffer(1)]],
+                            constant NcvCntP& p [[buffer(2)]], uint gid [[thread_position_in_grid]]) {
+    if (gid < p.cnt) b[gid] = as_type<float>(uint(a[gid]) << 16);
+}
+
+kernel void ncv_f32_to_bf16(device const float* a [[buffer(0)]], device ushort* b [[buffer(1)]],
+                            constant NcvCntP& p [[buffer(2)]], uint gid [[thread_position_in_grid]]) {
+    if (gid >= p.cnt) return;
+    uint u = as_type<uint>(a[gid]);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) {
+        b[gid] = ushort((u >> 16) | 0x0040u);
+    } else {
+        u += 0x7FFFu + ((u >> 16) & 1u);
+        b[gid] = ushort(u >> 16);
+    }
+}
+
+// Decode S8_K [N, K] (K % 256 == 0, 262 B per 256 weights) to FP32 [N, K] + optional inverse FWHT128.
+// One simdgroup (32 lanes) per 128-weight block: dispatchThreads(ulong(N) * ulong(K >> 7) * 32ul).
+kernel void ncv_decode_s8k_f32(device const uchar* src [[buffer(0)]], device float* out [[buffer(1)]],
+                               constant NcvDecS8P& p [[buffer(2)]], uint gid [[thread_position_in_grid]]) {
+    const uint g_idx = gid >> 5;
+    const uint lane  = gid & 31u;
+    const uint n128  = p.K >> 7;
+    const uint row   = g_idx / n128;
+    const uint blk   = g_idx % n128;
+    if (row >= p.N) return;
+    const uint sb = blk >> 1;
+    const uint half_sb = blk & 1u;
+    device const uchar* bp = src + (ulong(row) * ulong(p.K >> 8) + ulong(sb)) * 262ul;
+    const uint grp = (half_sb << 1) | (lane >> 4);
+    const float D = float(as_type<half>(*(device const ushort*)bp));
+    const float eff = D * (float(bp[2u + grp]) * (1.0f / 255.0f));
+    const uint qoff = 6u + half_sb * 128u + lane * 4u;
+    float4 v = float4(
+        float(char(bp[qoff + 0u])),
+        float(char(bp[qoff + 1u])),
+        float(char(bp[qoff + 2u])),
+        float(char(bp[qoff + 3u]))
+    ) * eff;
+    if (p.fwht != 0u) v = nc_fwht128_sg(v, lane);
+    *(device float4*)(out + ulong(row) * ulong(p.K) + ulong(blk) * 128ul + ulong(lane) * 4ul) = v;
+}

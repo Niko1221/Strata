@@ -49,6 +49,7 @@
 #include "ncx_pack.hpp"
 #include "ncx_vision.hpp"
 #include "ncx_vision_cpu.hpp"
+#include "nc_vision_metal.inc"
 
 namespace iqtab {
 #define GGML_COMMON_IMPL_CPP
@@ -289,6 +290,12 @@ struct ExpertArena {
         owner.resize(keep);
         nslots = keep;
         chunks.pop_back();
+    }
+    void add_chunk(id<MTLBuffer> b, uint32_t added_slots) {
+        if (!b || added_slots == 0u) return;
+        chunks.push_back(b);
+        owner.resize(size_t(nslots) + size_t(added_slots), -1);
+        nslots += added_slots;
     }
     void fill(uint32_t moe, uint32_t tokens) {
         ++cur_stamp;
@@ -805,24 +812,260 @@ struct Engine {
     std::map<int, id<MTLBuffer>> kc, vc, ikc;
     std::map<int, int> gdp_idx;
     id<MTLBuffer> CONVALL = nil, RECALL = nil, CHIST = nil, RHIST = nil;
-    // #11505: macOS Metal Pixtral Vision encoder (portable CPU path -> shared Metal embedding patch buffer)
+    // #11505 / #12663: macOS Metal Pixtral Vision encoder (Universal ALL-GPU Dynamic Elastic Metal Vision + 70%-capped CPU fallback)
+    std::string vis_path;
+    std::string vis_mode = "auto";
+    bool vis_use_gpu = false;
+    bool vis_ondemand = false;
+    bool vis_warm_keep = false;
+    size_t vis_est_weight_bytes = 0;
     std::unique_ptr<ncx::Pack> vis_pack;
     std::unique_ptr<ncxv::CpuVision> vis_cpu;
+    std::unique_ptr<MetalVision> vis_mtl;
     bool vis_ok = false;
     id<MTLBuffer> IMG_EMB = nil, IMG_ROWS = nil;
     uint32_t img_patch_cap = 0, img_patch_n = 0;
 
-    bool load_vision(const std::string& path, std::string& err) {
-        vis_ok = false;
-        vis_pack.reset(new ncx::Pack());
-        if (!vis_pack->open(path, err)) { vis_pack.reset(); return false; }
-        vis_cpu.reset(new ncxv::CpuVision());
-        vis_cpu->round_bf16 = false;  // match ncx default fp32_activations=true precision
-        if (!vis_cpu->load(*vis_pack, err)) { vis_cpu.reset(); vis_pack.reset(); return false; }
-        vis_ok = true;
-        fprintf(stderr, "[metal] vision loaded: %s (CPU %.1f MiB, %d threads)\n",
-                path.c_str(), double(vis_cpu->ram_bytes()) / 1048576.0, vis_cpu->pool ? vis_cpu->pool->size() : 1);
+    const char* vision_label() const {
+        if (!vis_ok) return "off";
+        if (!vis_use_gpu) return "cpu";
+        return vis_ondemand ? "gpu-ondemand" : "gpu";
+    }
+
+    bool init_metal_only(const std::string& metallib, std::string& err) {
+        dev = MTLCreateSystemDefaultDevice();
+        if (!dev) { err = "no Metal device"; return false; }
+        q = [dev newCommandQueue];
+        NSError* ne = nil;
+        NSURL* u = [NSURL fileURLWithPath:[NSString stringWithUTF8String:metallib.c_str()]];
+        lib = [dev newLibraryWithURL:u error:&ne];
+        if (!lib) { err = std::string("metallib load failed: ") + (ne ? [[ne localizedDescription] UTF8String] : ""); return false; }
         return true;
+    }
+
+    std::unique_ptr<MetalVision> make_metal_vision() {
+        auto mv = std::make_unique<MetalVision>();
+        mv->dev = dev;
+        mv->q = q;
+        mv->get_pso = [this](const char* nm) -> id<MTLComputePipelineState> { return this->try_pso(nm); };
+        mv->alloc_buf = [this](size_t bytes) -> id<MTLBuffer> { return this->new_shared_buffer(bytes); };
+        return mv;
+    }
+
+    bool load_cpu_vision_from_pack(const ncx::Pack& pk, std::string& err) {
+        auto cpu = std::make_unique<ncxv::CpuVision>();
+        cpu->cap_70_default = true;
+        cpu->round_bf16 = false;  // match ncx default fp32_activations=true precision
+        if (!cpu->load(pk, err)) return false;
+        vis_cpu = std::move(cpu);
+        return true;
+    }
+
+    bool load_vision(const std::string& path, const std::string& mode_in, std::string& err) {
+        vis_ok = false;
+        vis_use_gpu = false;
+        vis_ondemand = false;
+        vis_warm_keep = false;
+        vis_est_weight_bytes = 0;
+        vis_mtl.reset();
+        vis_cpu.reset();
+        vis_pack.reset();
+        vis_path = path;
+
+        std::string mode = mode_in;
+        for (char& ch : mode) ch = char(std::tolower((unsigned char)ch));
+        if (mode.empty()) mode = "auto";
+        if (mode != "auto" && mode != "gpu" && mode != "cpu") {
+            fprintf(stderr, "[metal] WARNING: unknown --vision-mode '%s'; defaulting to auto (Metal GPU)\n", mode_in.c_str());
+            mode = "auto";
+        }
+        vis_mode = mode;
+
+        ncx::Pack pk;
+        if (!pk.open(path, err)) return false;
+        if (!MetalVision::inspect_pack(pk, vis_est_weight_bytes, err)) return false;
+
+        if (mode == "cpu") {
+            if (!load_cpu_vision_from_pack(pk, err)) return false;
+            vis_use_gpu = false;
+            vis_ok = true;
+            fprintf(stderr, "[metal] vision loaded: %s (CPU %.1f MiB, %d threads, mode=cpu)\n",
+                    path.c_str(), double(vis_cpu->ram_bytes()) / 1048576.0, vis_cpu->pool ? vis_cpu->pool->size() : 1);
+            return true;
+        }
+
+        // Universal ALL-GPU Dynamic Elastic Vision (#12663): default to Metal GPU for both auto and gpu.
+        // Warm-keep weights on GPU only when ample working-set headroom exists (>= ViT + 1 GiB free and not streaming);
+        // otherwise run Dynamic Elastic On-Demand (0.0 MiB idle, load/encode/unload per image turn).
+        const bool force_ondemand = getenv("STRATA_VISION_ONDEMAND") && atoi(getenv("STRATA_VISION_ONDEMAND")) != 0;
+        const uint64_t ws = effective_ws_bytes();
+        const uint64_t cur_alloc = uint64_t([dev currentAllocatedSize]);
+        const uint64_t avail_ws = (ws > cur_alloc) ? (ws - cur_alloc) : 0ull;
+        const bool can_warm_keep = !force_ondemand && !xa.on && !tight_ws && (ws > 0) &&
+                                   (avail_ws >= uint64_t(vis_est_weight_bytes) + (1ull << 30));
+
+        if (can_warm_keep) {
+            auto mv = make_metal_vision();
+            std::string merr;
+            if (mv->load(pk, merr)) {
+                vis_mtl = std::move(mv);
+                vis_use_gpu = true;
+                vis_warm_keep = true;
+                vis_ondemand = false;
+                vis_ok = true;
+                fprintf(stderr, "[metal] vision loaded: %s (Metal GPU %.1f MiB, warm-keep, mode=%s)\n",
+                        path.c_str(), double(vis_mtl->resident_bytes()) / 1048576.0, mode.c_str());
+                return true;
+            }
+            fprintf(stderr, "[metal] GPU vision warm-keep unavailable (%s); using on-demand dynamic elastic Metal GPU\n", merr.c_str());
+        }
+
+        // Verify all required Metal 3.2 vision PSOs exist before committing to GPU on-demand; fall back to CPU only if metallib lacks them.
+        static const char* kVisPsos[11] = {
+            "ncv_im2col", "ncv_rmsnorm", "ncv_rope2d", "ncv_softmax", "ncv_add",
+            "ncv_swiglu", "ncv_gelu", "ncv_unfold", "ncv_bf16_to_f32", "ncv_f32_to_bf16",
+            "ncv_decode_s8k_f32"
+        };
+        bool psos_ok = true;
+        for (const char* kn : kVisPsos) { if (!try_pso(kn)) { psos_ok = false; break; } }
+        if (!psos_ok) {
+            fprintf(stderr, "[metal] WARNING: Metal vision kernels missing from metallib; falling back to CPU vision (70%% cap)\n");
+            if (!load_cpu_vision_from_pack(pk, err)) return false;
+            vis_use_gpu = false;
+            vis_ok = true;
+            fprintf(stderr, "[metal] vision loaded: %s (CPU fallback %.1f MiB, %d threads)\n",
+                    path.c_str(), double(vis_cpu->ram_bytes()) / 1048576.0, vis_cpu->pool ? vis_cpu->pool->size() : 1);
+            return true;
+        }
+
+        vis_use_gpu = true;
+        vis_ondemand = true;
+        vis_warm_keep = false;
+        vis_ok = true;
+        fprintf(stderr, "[metal] vision ready: %s (Metal GPU dynamic elastic on-demand, 0.0 MiB idle, est %.1f MiB on turn, mode=%s)\n",
+                path.c_str(), double(vis_est_weight_bytes) / 1048576.0, mode.c_str());
+        return true;
+    }
+
+    bool encode_vision_image(const float* chw, int h, int w, std::vector<uint16_t>& out, double ms[4], std::string& err,
+                             const std::function<bool()>& cancel_fn = {}) {
+        err.clear();
+        if (!vis_ok) { err = "vision encoder not loaded"; return false; }
+        if (!vis_use_gpu) {
+            if (!vis_cpu) {
+                ncx::Pack pk;
+                if (!pk.open(vis_path, err)) return false;
+                if (!load_cpu_vision_from_pack(pk, err)) return false;
+            }
+            if (!vis_cpu->encode(chw, h, w, out, ms, err, cancel_fn)) return false;
+            fprintf(stderr, "[metal] vision encode (CPU): %dx%d -> %zu tokens in %.1f ms (pre=%.1f vit=%.1f proj=%.1f)\n",
+                    w, h, out.size() / 3072u, ms[3], ms[0], ms[1], ms[2]);
+            return true;
+        }
+
+        // On-demand elastic shedding of streamed expert arena chunks (if active and tight) before GPU vision encode.
+        std::vector<uint32_t> shed_slots;
+        uint64_t shed_bytes = 0;
+        const bool is_m1 = [dev supportsFamily:MTLGPUFamilyApple7] && ![dev supportsFamily:MTLGPUFamilyApple8];
+        if (vis_ondemand && xa.on) {
+            @autoreleasepool {
+                id<MTLCommandBuffer> drain = [q commandBuffer];
+                [drain commit];
+                [drain waitUntilCompleted];
+            }
+            const uint64_t ws = effective_ws_bytes();
+            const uint64_t cur_alloc = uint64_t([dev currentAllocatedSize]);
+            const uint64_t avail_ws = (ws > cur_alloc) ? (ws - cur_alloc) : 0ull;
+            const uint64_t need_vis = uint64_t(vis_est_weight_bytes) + uint64_t(MetalVision::estimate_act_bytes(h, w, is_m1)) + (256ull << 20);
+            const uint64_t want_more = (need_vis > avail_ws) ? (need_vis - avail_ws) : 0ull;
+            while (shed_bytes < want_more && xa.chunks.size() > 1 &&
+                   uint64_t(xa.chunks.size() - 1) * xa.chunk_slots >= 512ull) {
+                id<MTLBuffer> b = xa.chunks.back();
+                const uint64_t bsz = uint64_t([b length]);
+                const uint32_t keep = uint32_t((xa.chunks.size() - 1) * xa.chunk_slots);
+                const uint32_t dropped = (xa.nslots > keep) ? (xa.nslots - keep) : 0u;
+                xa.drop_chunk();
+                if (!sec4_chunks.empty() && sec4_chunks.back() == b) sec4_chunks.pop_back();
+                untrack_buf(b);
+                if (@available(macOS 15.0, *)) { if (resset) [resset removeAllocation:b]; }
+                shed_slots.push_back(dropped);
+                shed_bytes += bsz;
+            }
+            if (shed_bytes > 0) {
+                if (@available(macOS 15.0, *)) { if (resset && resset_committed) [resset commit]; }
+                fprintf(stderr, "[metal] elastic vision: shed %.1f MiB streamed expert arena for %dx%d GPU encode (%u experts stay)\n",
+                        double(shed_bytes) / 1048576.0, w, h, xa.nslots);
+            }
+        }
+
+        auto restore_shed_chunks = [&]() {
+            if (shed_slots.empty()) return;
+            uint64_t restored = 0;
+            for (auto it = shed_slots.rbegin(); it != shed_slots.rend(); ++it) {
+                const uint32_t sc = *it;
+                id<MTLBuffer> b = nb(size_t(sc) * xa.slot_bytes);
+                if (!b) break;
+                xa.add_chunk(b, sc);
+                sec4_chunks.push_back(b);
+                restored += uint64_t([b length]);
+            }
+            if (restored > 0) {
+                if (@available(macOS 15.0, *)) { if (resset && resset_committed) [resset commit]; }
+                fprintf(stderr, "[metal] elastic vision: restored %.1f MiB streamed expert arena (%u experts resident)\n",
+                        double(restored) / 1048576.0, xa.nslots);
+            }
+            shed_slots.clear();
+        };
+
+        bool ok = false;
+        std::string gerr;
+        @autoreleasepool {
+            if (!vis_mtl) {
+                ncx::Pack pk;
+                if (pk.open(vis_path, gerr)) {
+                    auto mv = make_metal_vision();
+                    if (mv->load(pk, gerr)) vis_mtl = std::move(mv);
+                }
+            }
+            if (vis_mtl) {
+                ok = vis_mtl->encode(chw, h, w, out, ms, gerr, cancel_fn);
+                vis_mtl->release_act();  // always 0.0 MiB activation scratch held at idle
+            }
+            if (vis_ondemand) {
+                vis_mtl.reset();  // 0.0 MiB GPU vision weights held at idle
+            }
+        }
+        restore_shed_chunks();
+        touch_commit();
+
+        if (ok) {
+            fprintf(stderr, "[metal] vision encode (Metal GPU%s): %dx%d -> %zu tokens in %.1f ms (pre=%.1f vit=%.1f proj=%.1f)\n",
+                    vis_ondemand ? " on-demand" : "", w, h, out.size() / 3072u, ms[3], ms[0], ms[1], ms[2]);
+            return true;
+        }
+        if (gerr == "cancelled") { err = gerr; return false; }
+
+        // Automatic 70%-capped CPU fallback on GPU OOM/runtime error (disable via NCX_VISION_NO_CPU_FALLBACK=1)
+        const bool no_cpu_fb = getenv("NCX_VISION_NO_CPU_FALLBACK") && atoi(getenv("NCX_VISION_NO_CPU_FALLBACK")) != 0;
+        if (!no_cpu_fb && !vis_path.empty()) {
+            fprintf(stderr, "[metal] GPU vision failed (%s); falling back to CPU vision (70%% cap) for %dx%d\n", gerr.c_str(), w, h);
+            std::string cerr;
+            ncx::Pack pk;
+            if (pk.open(vis_path, cerr)) {
+                ncxv::CpuVision tmp_cpu;
+                tmp_cpu.cap_70_default = true;
+                tmp_cpu.round_bf16 = false;
+                if (tmp_cpu.load(pk, cerr) && tmp_cpu.encode(chw, h, w, out, ms, cerr, cancel_fn)) {
+                    fprintf(stderr, "[metal] vision encode (CPU fallback): %dx%d -> %zu tokens in %.1f ms\n",
+                            w, h, out.size() / 3072u, ms[3]);
+                    return true;
+                }
+            }
+            err = cerr.empty() ? gerr : cerr;
+            return false;
+        }
+        err = gerr;
+        return false;
     }
 
     void set_img_patches(const std::vector<float>& embs, const std::vector<uint32_t>& rows) {
@@ -2110,6 +2353,24 @@ struct Engine {
         }
     }
 
+    id<MTLComputePipelineState> try_pso(const char* name) {
+        auto pit = pso_ptr.find(name);
+        if (pit != pso_ptr.end()) return pit->second;
+        auto it = pso.find(name);
+        if (it != pso.end()) {
+            pso_ptr.emplace(name, it->second);
+            return it->second;
+        }
+        if (!lib || !dev) return nil;
+        id<MTLFunction> f = [lib newFunctionWithName:[NSString stringWithUTF8String:name]];
+        if (!f) return nil;
+        NSError* ne = nil;
+        id<MTLComputePipelineState> p = [dev newComputePipelineStateWithFunction:f error:&ne];
+        if (!p) return nil;
+        pso[name] = p;
+        pso_ptr.emplace(name, p);
+        return p;
+    }
     id<MTLComputePipelineState> P(const char* name) {
         auto pit = pso_ptr.find(name);
         if (pit != pso_ptr.end()) return pit->second;
@@ -5436,10 +5697,10 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
         spec_label = "dmtp5-k" + std::to_string(k_greedy) + (spec_sampled_on ? "-sampled" : "-greedy");
         if (lookup_on) spec_label += "+lookup";
     }
-    printf("INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=metal gpus=1 blocks=%zu vocab=262144 chunk=%u vram_experts=%u/%zu mtp=%d spec=%s pack=%s images=%d prefix_cache=%d conversation_cache_mib=%d conversation_cache_slots=%d kv_resident=%u\n",
+    printf("INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=metal gpus=1 blocks=%zu vocab=262144 chunk=%u vram_experts=%u/%zu mtp=%d spec=%s pack=%s images=%d vision=%s prefix_cache=%d conversation_cache_mib=%d conversation_cache_slots=%d kv_resident=%u\n",
            eng.lids.size(), eng.TMAX, eng.xa.on ? eng.xa.nslots : 14336u, eng.xa.on ? (eng.xa.src.size() / 2) : size_t(14336),
            (spec_on && !spec_force_off) ? 1 : 0, spec_label.c_str(), pack_name.c_str(),
-           eng.vis_ok ? 1 : 0, prefix_cache ? 1 : 0, conv_on ? conv_cache_mib : 0, conv_on ? conv_cache_slots : 0,
+           eng.vis_ok ? 1 : 0, eng.vision_label(), prefix_cache ? 1 : 0, conv_on ? conv_cache_mib : 0, conv_on ? conv_cache_slots : 0,
            eng.kv_lazy ? eng.kv_resident_cells : 0u);
     printf("READY %u stop hold\n", ctx);
     fflush(stdout);
@@ -5647,7 +5908,7 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
         const bool has_img = !image_paths.empty();
         eng.img_patch_n = 0;
         if (has_img) {
-            if (!eng.vis_ok || !eng.vis_cpu) {
+            if (!eng.vis_ok) {
                 printf("ERR images_not_enabled (start with --vision PACK)\n");
                 fflush(stdout);
                 continue;
@@ -5683,7 +5944,7 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
                 }
                 std::vector<uint16_t> out_bf16;
                 double ms[4] = {};
-                if (!eng.vis_cpu->encode(chw.data(), ih, iw, out_bf16, ms, img_err, cancel_cb)) {
+                if (!eng.encode_vision_image(chw.data(), ih, iw, out_bf16, ms, img_err, cancel_cb)) {
                     if (!img_cancelled) img_failed = true;
                     break;
                 }
@@ -6282,7 +6543,7 @@ int main(int argc, char** argv) {
     int gen = 16;
     uint32_t ctx = 32768, arena_mib = 0;
     bool all_logits = false, kv_q8 = false;
-    std::string trace_path, bench_name; int max_blocks = 1000; uint32_t gemm_min = 16, bench_m = 512, fuse_max = 8, draft_k = 2, golden_chunk = 8; bool user_draft_k = false; std::string spec_pack, vision_pack, vision_mode = "auto"; bool no_mps = false, no_mpp = false, no_pipe = false, no_spec = false, no_vision = false; std::string golden_in, golden_out; bool serve = false; int eos_id = 2; int prefix_cache_arg = 1, max_ckpts_arg = 16, conv_cache_mib_arg = -1, conv_cache_slots_arg = 12, conv_cache_min_tokens_arg = 1024; int kv_resident_arg = -1, kv_grow_arg = -1;
+    std::string trace_path, bench_name, vision_test_img; int max_blocks = 1000; uint32_t gemm_min = 16, bench_m = 512, fuse_max = 8, draft_k = 2, golden_chunk = 8; bool user_draft_k = false; std::string spec_pack, vision_pack, vision_mode = "auto"; bool no_mps = false, no_mpp = false, no_pipe = false, no_spec = false, no_vision = false; std::string golden_in, golden_out; bool serve = false; int eos_id = 2; int prefix_cache_arg = 1, max_ckpts_arg = 16, conv_cache_mib_arg = -1, conv_cache_slots_arg = 12, conv_cache_min_tokens_arg = 1024; int kv_resident_arg = -1, kv_grow_arg = -1;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto nx = [&]() { return std::string(argv[++i]); };
@@ -6323,6 +6584,7 @@ int main(int argc, char** argv) {
         else if (a == "--vision") vision_pack = nx();
         else if (a == "--vision-mode") vision_mode = nx();
         else if (a == "--no-vision") no_vision = true;
+        else if (a == "--vision-test") vision_test_img = nx();
         else if (a == "--draft-k") { draft_k = uint32_t(atoi(nx().c_str())); user_draft_k = true; }
         else if (a == "--prefix-cache") prefix_cache_arg = atoi(nx().c_str());
         else if (a == "--max-ckpts") max_ckpts_arg = atoi(nx().c_str());
@@ -6366,6 +6628,61 @@ int main(int argc, char** argv) {
             metallib = (std::filesystem::path(exe).parent_path() / "nc_kernels.metallib").string();
         }
     }
+    if (!vision_test_img.empty()) {
+        if (vision_pack.empty() || metallib.empty()) {
+            fprintf(stderr, "--vision-test requires --vision PACK [--metallib LIB]\n");
+            return 1;
+        }
+        Engine eng;
+        std::string err;
+        if (!eng.init_metal_only(metallib, err)) { fprintf(stderr, "Metal init failed: %s\n", err.c_str()); return 1; }
+        std::vector<float> chw;
+        int ih = 0, iw = 0;
+        if (!ncx_load_image_rgb(vision_test_img, 0, 0, chw, &ih, &iw, 1540)) {
+            fprintf(stderr, "cannot load image: %s\n", vision_test_img.c_str());
+            return 1;
+        }
+        const uint64_t alloc0 = uint64_t([eng.dev currentAllocatedSize]);
+        if (!eng.load_vision(vision_pack, vision_mode, err)) { fprintf(stderr, "load_vision failed: %s\n", err.c_str()); return 1; }
+        const uint64_t alloc_loaded = uint64_t([eng.dev currentAllocatedSize]);
+        std::vector<uint16_t> g_out, c_out;
+        double gms[4] = {}, cms[4] = {};
+        if (!eng.encode_vision_image(chw.data(), ih, iw, g_out, gms, err)) { fprintf(stderr, "GPU vision encode failed: %s\n", err.c_str()); return 1; }
+        const uint64_t alloc_after = uint64_t([eng.dev currentAllocatedSize]);
+        double gms2[4] = {};
+        if (!eng.encode_vision_image(chw.data(), ih, iw, g_out, gms2, err)) { fprintf(stderr, "GPU vision encode 2 failed: %s\n", err.c_str()); return 1; }
+        const uint64_t alloc_after2 = uint64_t([eng.dev currentAllocatedSize]);
+        ncx::Pack pk;
+        if (!pk.open(vision_pack, err)) { fprintf(stderr, "open vision pack failed: %s\n", err.c_str()); return 1; }
+        ncxv::CpuVision ref;
+        ref.cap_70_default = true;
+        ref.round_bf16 = false;
+        if (!ref.load(pk, err) || !ref.encode(chw.data(), ih, iw, c_out, cms, err)) {
+            fprintf(stderr, "CPU ref vision failed: %s\n", err.c_str());
+            return 1;
+        }
+        auto bf_to_f = [](uint16_t u) { uint32_t x = uint32_t(u) << 16; float f; memcpy(&f, &x, 4); return f; };
+        double dot = 0, ng = 0, nc = 0, mad = 0, maxd = 0;
+        size_t exact = 0;
+        const size_t N = std::min(g_out.size(), c_out.size());
+        for (size_t i = 0; i < N; ++i) {
+            if (g_out[i] == c_out[i]) ++exact;
+            const double a = bf_to_f(g_out[i]), b = bf_to_f(c_out[i]);
+            dot += a * b; ng += a * a; nc += b * b;
+            const double d = std::abs(a - b);
+            mad += d; if (d > maxd) maxd = d;
+        }
+        const double cos_sim = (ng > 0 && nc > 0) ? (dot / (std::sqrt(ng) * std::sqrt(nc))) : 0.0;
+        printf("VISION_TEST device=%s mode=%s label=%s img=%dx%d tokens=%zu\n",
+               [[eng.dev name] UTF8String], vision_mode.c_str(), eng.vision_label(), iw, ih, N / 3072u);
+        printf("VISION_TIMING gpu_run1_ms=%.1f gpu_run2_ms=%.1f (pre=%.1f vit=%.1f proj=%.1f) cpu_ms=%.1f speedup=%.2fx\n",
+               gms[3], gms2[3], gms2[0], gms2[1], gms2[2], cms[3], gms2[3] > 0 ? cms[3] / gms2[3] : 0.0);
+        printf("VISION_PARITY cos=%.8f max_abs=%.6f mean_abs=%.7f bf16_exact=%.2f%%\n",
+               cos_sim, maxd, N ? mad / double(N) : 0.0, N ? 100.0 * double(exact) / double(N) : 0.0);
+        printf("VISION_MEM alloc0=%.1fMiB loaded=%.1fMiB after1=%.1fMiB after2=%.1fMiB\n",
+               double(alloc0) / 1048576.0, double(alloc_loaded) / 1048576.0, double(alloc_after) / 1048576.0, double(alloc_after2) / 1048576.0);
+        return (cos_sim >= 0.9999) ? 0 : 2;
+    }
     if (model.empty() || metallib.empty() || (prompts.empty() && !serve && bench_name.empty() && golden_in.empty())) {
         fprintf(stderr, "usage: %s --model PACK --metallib LIB --prompts FILE [--gen N] [--out F] [--ctx N] [--all-logits]\n", argv[0]);
         return 1;
@@ -6398,7 +6715,7 @@ int main(int argc, char** argv) {
     }
     if (!vision_pack.empty() && !no_vision) {
         std::string verr;
-        if (!eng.load_vision(vision_pack, verr)) {
+        if (!eng.load_vision(vision_pack, vision_mode, verr)) {
             fprintf(stderr, "[metal] WARNING: vision pack failed to load (%s: %s); continuing without vision\n",
                     vision_pack.c_str(), verr.c_str());
         }
