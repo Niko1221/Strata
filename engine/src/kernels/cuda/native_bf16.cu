@@ -380,9 +380,82 @@ __global__ void bf16_f32_mmvf_rows_kernel(const float* __restrict__ x, int64_t l
                     if (k < n_tok) y[(size_t) k * ldy + o0 + r] = acc[r][k];
 }
 
+// Mode 2 keeps the existing rows path for auxiliary projections and unsupported shapes.
+int mmvf_rows_mode() {
+    static const int mode = [] {
+        const char* v = std::getenv("STRATA_MMVF_ROWS");
+#if !defined(__HIPCC__)
+        if (v && v[0] == '2' && !v[1]) {
+            const char* check = std::getenv("STRATA_MMVF_CHECK");
+            return check && check[0] == '1' ? 1 : 2;
+        }
+#endif
+        return v && v[0] == '1' ? 1 : 0;
+    }();
+    return mode;
+}
+
+#if !defined(__HIPCC__)
+// Qwen4 K=2048 preserves the 256-thread pair order. Each CTA processes two rows
+// so both reuse the activation vector, with one inter-warp barrier. A group
+// of 8 lanes recovers the second XOR butterfly (the other 24 inputs are 0).
+template<int NT>
+__global__ void __launch_bounds__(256, 3)
+bf16_mmvf_2048_pair_kernel(const float* __restrict__ x, int64_t ldx, const uint16_t* __restrict__ w,
+                           float* __restrict__ y, int64_t ldy) {
+    constexpr int K = 2048;
+    static_assert(NT >= 2 && NT <= 8);
+    const int tid = threadIdx.x;
+    const int row = int(blockIdx.x) * 2;
+    const auto* w0 = reinterpret_cast<const uint32_t*>(w + size_t(row) * K);
+    const auto* w1 = w0 + K / 2;
+    float a[2][NT] = {};
+#pragma unroll
+    for (int q = 0; q < K / 512; ++q) {
+        const int p = tid + q * 256;
+        const uint32_t av = __ldg(w0 + p), bv = __ldg(w1 + p);
+        const float a0 = f32_from_bf16(uint16_t(av)), a1 = f32_from_bf16(uint16_t(av >> 16));
+        const float b0 = f32_from_bf16(uint16_t(bv)), b1 = f32_from_bf16(uint16_t(bv >> 16));
+#pragma unroll
+        for (int c = 0; c < NT; ++c) {
+            const float2 xv = __ldg(reinterpret_cast<const float2*>(x + c * ldx) + p);
+            a[0][c] = __fmaf_rn(a1, xv.y, __fmaf_rn(a0, xv.x, a[0][c]));
+            a[1][c] = __fmaf_rn(b1, xv.y, __fmaf_rn(b0, xv.x, a[1][c]));
+        }
+    }
+    __shared__ float partial[2 * NT * 8];
+#pragma unroll
+    for (int i = 0; i < 2 * NT; ++i) {
+        const float sum = mmvf_warp_sum(a[i / NT][i % NT]);
+        if ((tid & 31) == 0) partial[8 * i + tid / 32] = sum;
+    }
+    __syncthreads();
+    // Drop only whole warps. Lanes past the final group still participate in the shuffle.
+    if ((tid & ~31) >= 2 * NT * 8) return;
+    const int idx = tid / 8;
+    float sum = idx < 2 * NT ? __fadd_rn(partial[tid], 0.0f) : 0.0f;
+#pragma unroll
+    for (int d = 4; d; d >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, d, 8);
+    if ((tid & 7) == 0 && idx < 2 * NT) y[(idx % NT) * ldy + row + idx / NT] = sum;
+}
+#endif
+
 template <int B>
 void launch_rows(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy, int n_in, int n_out, int n_tok,
                  cudaStream_t st, const uint16_t* w_aux = nullptr, float* y_aux = nullptr, int64_t ldy_aux = 0) {
+#if !defined(__HIPCC__)
+    if constexpr (B == 256) {
+        if (!w_aux && n_in == 2048 && n_out >= 128 && (n_out & 1) == 0 && n_tok >= 2 && n_tok <= 8 &&
+            ldx >= n_in && ldy >= n_out && (reinterpret_cast<uintptr_t>(w) & 3u) == 0 && mmvf_rows_mode() == 2) {
+#define STRATA_MMVF_PAIR(T) case T: bf16_mmvf_2048_pair_kernel<T><<<n_out / 2, 256, 0, st>>>(x, ldx, w, y, ldy); return
+            switch (n_tok) {
+                STRATA_MMVF_PAIR(2); STRATA_MMVF_PAIR(3); STRATA_MMVF_PAIR(4); STRATA_MMVF_PAIR(5);
+                STRATA_MMVF_PAIR(6); STRATA_MMVF_PAIR(7); STRATA_MMVF_PAIR(8);
+            }
+#undef STRATA_MMVF_PAIR
+        }
+    }
+#endif
     constexpr int RPB = 4;
     const unsigned nb = (unsigned) ((n_out + RPB - 1) / RPB);
     static const bool ts = [] { const char* v = std::getenv("STRATA_TSUM"); return v && v[0] == '1'; }();
@@ -1499,7 +1572,7 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* 
         return true;
     }
 #endif
-    static const bool rows = [] { const char* v = std::getenv("STRATA_MMVF_ROWS"); return v && v[0] == '1'; }();
+    const bool rows = mmvf_rows_mode() != 0;
 #ifdef STRATA_Q4_OPT
     const int aux_max_t =
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
@@ -2346,7 +2419,7 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
         return;
     }
     const cudaStream_t st = (cudaStream_t) stream;
-    static const bool rows = [] { const char* v = std::getenv("STRATA_MMVF_ROWS"); return v && v[0] == '1'; }();
+    const bool rows = mmvf_rows_mode() != 0;
     if (rows && n_out >= 64 && n_tok <= 8) {   // (the opt-in rows kernels hold 8 columns: a wider window takes the switch below)
         const int ni = (int) n_in, no = (int) n_out;
         switch (mmvf_block_size(n_in)) {

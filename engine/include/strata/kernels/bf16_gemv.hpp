@@ -67,7 +67,9 @@ bool bf16_gemv_pair_r97(const float* x, int64_t ldx,
                         int64_t n_in, int n_tok, void* stream);
 /// S26 STRATA_LFUSE: bf16_gemv_fp32_mmvf_multi(x, ldx, w, y, ldy, n_in, n_out, n_tok) plus the 1-row
 /// bf16_gemv_fp32_mmvf_multi(x, ldx, w_aux, y_aux, ldy_aux, n_in, 1, n_tok) in ONE launch, every output bitwise the
-/// two calls'. Returns false (nothing launched) unless the rows path applies (STRATA_MMVF_ROWS=1, n_out >= 64, 2-8 rows).
+/// two calls'. Returns false (nothing launched) unless the rows path applies (n_out >= 64, 2-8 rows).
+/// STRATA_MMVF_ROWS=1 selects the rows path. CUDA mode 2 also pairs even output rows for the
+/// non-auxiliary 2048-column projection with at least 128 outputs.
 bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
                                    int64_t n_in, int64_t n_out, int n_tok, const uint16_t* w_aux, float* y_aux,
                                    int64_t ldy_aux, void* stream);
