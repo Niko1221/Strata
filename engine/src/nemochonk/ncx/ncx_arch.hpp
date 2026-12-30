@@ -51,6 +51,8 @@ struct ArchInfo {
     int dev = 0, sm = 0, sm_count = 0;
     size_t l2_bytes = 0, vram_bytes = 0;
     std::string name;
+    std::string pci_bus_id;
+    std::string uuid;
     bool integrated = false;
     ArchClass cls = ArchClass::UNKNOWN;
 };
@@ -78,6 +80,7 @@ struct ArchConfig {
     bool spec_sampled = false;   // serve: also draft requests with temperature > 0 (lossless Target Direct Sample Match); NCX_SPEC_SAMPLED=0|1
     double spec_gate_sampled = 0.0;  // for temperature > 0: pause MTP while measured speed ratio is below this
     double spec_rho0 = 0.29;     // prior cost of one more window row as a share of a plain step (the policy measures the real one); NCX_SPEC_RHO
+    bool spec_cpu_experts = false;  // drafting uses the CPU experts too where the start-up timing finds them faster than the slab copies
     float dcut = 0.35f;
     int mtp_max_depth = 3;       // Fast Partial-MTP chained autoregressive draft depth (1..3); NCX_MTP_DEPTH
     int max_draft_slots = 4;
@@ -87,6 +90,7 @@ struct ArchConfig {
     double cpu_off_pool_frac = 0;  // > 0: no CPU experts for the misses when the VRAM pool holds at least this share of all experts (user --cpu-experts / NCX_CPU_EXPERTS win)
     bool trunk_dp = false;      // dp4a single-token trunk GEMV with 16-bit activation planes (ncx_sm86_trunk.cuh)
     bool dm_global = true;      // sp-trunk: the dp4a trunk GEMV reads its activation planes from global memory (k_dm_prep + k_gemv_q8dg); false = the shared-memory kernel (NCX_DM_SMEM=1)
+    bool expert_f16 = false;    // sm_60 only: FP16 HFMA2 decode experts (ncx_s60_decode.cuh); opt-in, NCX_EXPERT_F16=1
     int expert_i8 = 0;          // 0 float kernels, 1 int8 activations, 2 16-bit activations (two int8 planes)
     // --- misc ---
     int grouped_dp4a = 0;          // CUDA sm_61+, grouped routed-expert prefill with DP4A X8 (1) or X16 (2); Pascal default = 2, NCX_GROUPED_DP4A=0|1|2
@@ -133,6 +137,33 @@ inline bool detect_arch(int dev, ArchInfo& a) {
     a.vram_bytes = p.totalGlobalMem;
     a.name = p.name;
     a.integrated = p.integrated != 0;
+    {
+        char bdf[32];
+        std::snprintf(bdf, sizeof(bdf), "%04x:%02x:%02x.0", p.pciDomainID, p.pciBusID, p.pciDeviceID);
+        a.pci_bus_id = bdf;
+    }
+#if !defined(STRATA_USE_HIP) && defined(CUDART_VERSION) && (CUDART_VERSION >= 10000)
+    {
+        const unsigned char* u = reinterpret_cast<const unsigned char*>(p.uuid.bytes);
+        char ub[64];
+        std::snprintf(ub, sizeof(ub), "GPU-%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+                      u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7],
+                      u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15]);
+        a.uuid = ub;
+    }
+#elif defined(STRATA_USE_HIP) && defined(HIP_VERSION_MAJOR) && (HIP_VERSION_MAJOR >= 5)
+    {
+        hipUUID hu{};
+        if (hipDeviceGetUuid(&hu, dev) == hipSuccess) {
+            const unsigned char* u = reinterpret_cast<const unsigned char*>(hu.bytes);
+            char ub[64];
+            std::snprintf(ub, sizeof(ub), "GPU-%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+                          u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7],
+                          u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15]);
+            a.uuid = ub;
+        }
+    }
+#endif
     a.cls = classify_arch(a.sm, a.sm_count, a.integrated);
 #if defined(STRATA_USE_HIP)
     // AMD: HIP reports gfx1201 as compute capability 12.0 and gfx1100 as 11.0, which the NVIDIA classes above would claim: classify by the gfx name
@@ -276,7 +307,8 @@ inline ArchConfig arch_table(ArchClass c) {
         // top-1 91.9-92.0% / KL 0.085-0.086, same as without (91.95% / 0.0859).
         case ArchClass::TURING:
             k.default_tmax = 1024; k.expert_int8 = true; k.measured = true;
-            k.grouped_f16 = true;  // sp-pp-old 12-19: FP16 wmma grouped experts + FP16 cuBLAS trunk for prefill
+            k.trunk_dp = true;  // Issue #10484: dp4a 16-bit-plane single-token trunk GEMV on sm_75
+            k.grouped_f16 = false; k.grouped_prefill = true; k.grouped_i8 = 1;  // sm_75 INT8 mma (4x m8n8k16) grouped prefill experts
             k.expert_i8 = 2;  // sp-fleet 05:15 (2080 Ti):16-bit-activation dp4a experts decode +6%, prefill +24%, golden 92.30 / 0.0846
             k.cpu_on_pool_frac = 0.40;  // sp-fleet 05:15: CPU experts (8 threads) decode +47% on a 12-thread host when the pool holds < 40% of the experts
             // GSQ-RCO GGUF (2.75.gguf): RTX 2080 Ti 11G (pool 3300 slots, 70.0% hit, 6t AVX-512 CPU misses, W2P=2, FP16 TC trunk + grouped dp4a PP) PP4096 493.1 / dec 66.00 tok/s.
@@ -333,6 +365,7 @@ inline ArchConfig arch_table(ArchClass c) {
             break;
         case ArchClass::RDNA3:
             k.gdp_wy = false;
+            k.spec_cpu_experts = true;
             k.trunk_dp = true;
             k.expert_i8 = 1;           // RX 7900 XT A/B: 1-plane int8 dp4a beats 2-plane (789.5/61.6 vs 778.9/61.2, golden 97.02% vs ref)
             k.wmma_gemm = true;        // native Wave32 INT8 WMMA 128x128x64 (kLdsStride=80, kGrpM=8) for S8_K & S4_K
@@ -351,6 +384,7 @@ inline ArchConfig arch_table(ArchClass c) {
             break;
         case ArchClass::RDNA35:
             k.gdp_wy = false;
+            k.spec_cpu_experts = true;
             k.trunk_dp = true;
             k.expert_i8 = 1;           // Strix Halo A/B: 1-plane int8 dp4a wins (spec2 43.2 vs 41.4, golden 96.72% vs ref)
             k.wmma_gemm = true;        // native Wave32 INT8 WMMA trunk GEMM (Ultra 4K PP 494 -> 1079 tok/s)
@@ -370,6 +404,7 @@ inline ArchConfig arch_table(ArchClass c) {
             break;
         case ArchClass::RDNA2:
             k.gdp_wy = false;
+            k.spec_cpu_experts = true;
             // gfx1030/1031/1032: no WMMA and no sudot4; uses v_dot4_i32_i8 (sdot4) + zero-spill v_dot2_f32_f16 (fdot2) GEMM & grouped prefill.
             k.trunk_dp = true;
             k.expert_i8 = 2;           // RX 6700 XT A/B: 2-plane sdot4 beats 1-plane (20.73 vs 20.25 tok/s, golden 97.28% vs ref)
@@ -416,11 +451,28 @@ inline void arch_vram_rules(ArchConfig& k, const ArchInfo& a, double vram_cap_gi
             // #11641: RX 9060 XT (16 GB gfx1201) runs in POOL mode (<50% experts resident): tighten scratch_max to 64
             // (saves ~156 MiB / +78 hot slots) and keep cpu_off_on_fast_link=true (native gfx1201 A/B: 82.6 vs 48.7 tok/s
             // on fast PCIe; slow <18 GB/s links still calibrate CPU experts automatically).
-            if (gib <= 16.5) { k.default_tmax = 1024; k.scratch_max = 64; }
+            // #11278: Windows WDDM discrete <=16 GB AMD GPUs need ~0.85 GiB DWM/compositor reserve to prevent shared-RAM thrash.
+            if (gib <= 16.5) {
+                k.default_tmax = 1024;
+                k.scratch_max = 64;
+#if defined(STRATA_USE_HIP) && defined(_WIN32)
+                if (!a.integrated && k.reserve_gib < 0.85) k.reserve_gib = 0.85;
+#endif
+            }
             if (gib >= 22.0) k.spec_sampled = true;
             break;
-        case ArchClass::RDNA3: if (gib <= 12.5) k.default_tmax = 1024; break;
-        case ArchClass::RDNA2: if (gib <= 8.5) k.default_tmax = 1024; break;
+        case ArchClass::RDNA3:
+            if (gib <= 12.5) k.default_tmax = 1024;
+#if defined(STRATA_USE_HIP) && defined(_WIN32)
+            if (!a.integrated && gib <= 16.5 && k.reserve_gib < 0.85) k.reserve_gib = 0.85;
+#endif
+            break;
+        case ArchClass::RDNA2:
+            if (gib <= 8.5) k.default_tmax = 1024;
+#if defined(STRATA_USE_HIP) && defined(_WIN32)
+            if (!a.integrated && gib <= 16.5 && k.reserve_gib < 0.85) k.reserve_gib = 0.85;
+#endif
+            break;
         default: break;
     }
 }
@@ -456,6 +508,7 @@ inline void arch_apply_env(ArchConfig& k) {
     k.trunk_dp = env_int("NCX_TRUNK_DP", k.trunk_dp ? 1 : 0) != 0;
     if (const char* v = std::getenv("NCX_DM_SMEM")) k.dm_global = std::atoi(v) == 0;
     if (const char* v = std::getenv("NCX_EXPERT_INT8")) k.expert_int8 = std::atoi(v) != 0;
+    if (const char* v = std::getenv("NCX_EXPERT_F16")) k.expert_f16 = std::atoi(v) != 0;
     if (const char* v = std::getenv("NCX_GROUPED_F16")) k.grouped_f16 = std::atoi(v) != 0;
     if (const char* v = std::getenv("NCX_BW")) k.bw_experts = std::atoi(v) != 0;
     if (const char* v = std::getenv("NCX_WY")) k.gdp_wy = std::atoi(v) != 0;
@@ -477,9 +530,11 @@ inline void arch_apply_env(ArchConfig& k) {
 
 inline void arch_print(const ArchInfo& a, const ArchConfig& k) {
     std::fprintf(stderr,
-                 "[ncx] ARCH %s: sm_%d, %d SMs, L2 %.0f MiB, VRAM %.1f GiB (%s) -> class %s, table: %s%s | w1 rows/warp %d, w2 passes %d, graphs %s (T<=%d), "
+                 "[ncx] ARCH dev%d %s [pci=%s%s%s]: sm_%d, %d SMs, L2 %.0f MiB, VRAM %.1f GiB (%s) -> class %s, table: %s%s | w1 rows/warp %d, w2 passes %d, graphs %s (T<=%d), "
                  "scratch 1/%d [%d..%d] slots, reserve %.3f GiB, drafting default %s, tmax %d, experts %s\n",
-                 a.name.c_str(), a.sm, a.sm_count, a.l2_bytes / 1048576.0, a.vram_bytes / 1073741824.0, a.integrated ? "UMA" : "discrete", arch_class_name(a.cls),
+                 a.dev, a.name.c_str(), a.pci_bus_id.empty() ? "?" : a.pci_bus_id.c_str(),
+                 a.uuid.empty() ? "" : " uuid=", a.uuid.empty() ? "" : a.uuid.c_str(),
+                 a.sm, a.sm_count, a.l2_bytes / 1048576.0, a.vram_bytes / 1073741824.0, a.integrated ? "UMA" : "discrete", arch_class_name(a.cls),
                  k.source, k.measured ? "" : " [UNMEASURED COPY]", k.w1_rows_per_warp, k.w2_passes, k.graphs ? "on" : "off", k.graph_max_t, k.scratch_div,
                  k.scratch_min, k.scratch_max, k.reserve_gib, (k.drafting_default_on || k.spec_mtp) ? "on" : "off", k.default_tmax,
                  k.expert_i8 >= 2 ? "int8 dp4a, 16-bit activations" : (k.expert_i8 == 1 ? "int8 dp4a, int8 activations" : (k.expert_int8 ? "int8 (nc-cuda path)" : "float")));

@@ -178,6 +178,7 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
     g.add_argument("--engine-path", metavar="FILE", help="hy4-flash: locally built Strata engine (default: build-local-h20/strata or build/strata)")
     g.add_argument("--pack-path", metavar="DIR", help="hy4-flash: prepared pack (default: pack beside the GGUF); missing packs are prepared locally")
     g.add_argument("--engram", dest="engram_path", metavar="GGUF", help="hy4-flash: separate Engram GGUF file (e.g. ngram.gguf; auto-discovered beside single-file trunks)")
+    g.add_argument("--engram-quant", choices=("bf16", "iq4_nl"), help="hy4-flash GSQ-RCO: Engram precision: bf16 (126.7 GB, default) or iq4_nl (35.6 GB / 33.2 GiB, saves ~91 GB)")
     g.add_argument("--expert-vram", type=float, metavar="GiB", help="hy4-flash: resident GPU expert budget")
     g.add_argument("--resident-experts", action=argparse.BooleanOptionalAction, default=None,
                    help="hy4-flash: split trunk experts across GPU and RAM (default: full host preload)")
@@ -374,7 +375,7 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
             s.draft_tokens = None
     elif s.dfly_model and (a.drafting not in (None, "dfly") or (a.mtp == "on" and a.drafting is None)):
         s.dfly_model = s.drafting = s.draft_tokens = s.mtp = None
-    for key in ("engine_path", "pack_path", "engram_path", "expert_vram", "resident_experts", "draft_tokens", "dfly_model", "kv_resident", "kv_grow"):
+    for key in ("engine_path", "pack_path", "engram_path", "engram_quant", "expert_vram", "resident_experts", "draft_tokens", "dfly_model", "kv_resident", "kv_grow"):
         value = getattr(a, key, None)
         if value is not None:
             setattr(s, key, value)
@@ -514,6 +515,7 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
             if warning:
                 notices.append(S.Notice("warn", warning, ""))
         s.extra = {**s.extra, **pairs}
+        s.set_keys = tuple(dict.fromkeys([*s.set_keys, *pairs]))    # the names --set supplied: the launch checks them against the engine's own flag list (an unknown name is warned and dropped, never fabricated into an engine flag)
     # #11387: refuse --effort medium once the model family is known to be Qwen4 (Muse-Glimmer keeps medium).
     if getattr(s, "effort", None) == "medium" and str(s.family or a.family or "").lower() in ("qwen4-35b-a3b", "qwen4"):
         from strata_control import qwen4_family

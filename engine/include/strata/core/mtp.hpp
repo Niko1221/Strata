@@ -251,6 +251,10 @@ public:
     void set_source_R(const float* rows) { src_R_ = rows; }
     /// Capture the round graphs for T = 1..max_t and every step graph now (a capture syncs the drafter's stream).
     bool prepare_chain(std::string& err);
+#ifdef STRATA_Q4_LITE
+    /// F20 (#12170): evict unused captured draft graphs on cudaGraphInstantiate OOM to reclaim VRAM before retrying.
+    int evict_unused_graphs(int keep_T = -1);
+#endif
     /// The catch-up over T cells from `p` (as draft()), then `n_out` outputs from row `a`: output j is the chain's
     /// own pick, and step j (1 <= j <= n_force) takes force[j - 1] as its input token instead of output j - 1.
     /// `n_early`: an event after each of the first `n_early` outputs (chain_outputs_ready).

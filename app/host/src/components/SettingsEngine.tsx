@@ -84,7 +84,7 @@ function jobProgressText(job: NativeJob | undefined, fallbackBytes?: number): st
  *  installed + last 3 available versions per engine, and two inline icon buttons (Use/Download & Delete). */
 export function SettingsEngine() {
   const native = useNative();
-  const { list, failed, reload } = useEngineList();
+  const { list, failed, failDetail, reload } = useEngineList();
   const [review, setReview] = useState<Review | null>(null);
   const [model, setModel] = useState('');
   const [pendingKey, setPendingKey] = useState('');
@@ -177,8 +177,8 @@ export function SettingsEngine() {
     setRefreshing(true);
     setError(null);
     try {
-      await reload();
-      if (list?.available && !jobsActive) {
+      const fresh = await reload();
+      if (fresh?.available && !jobsActive) {
         await api.post('/api/engines/check', {}).catch(() => undefined);
         await reload();
       }
@@ -423,7 +423,7 @@ export function SettingsEngine() {
     </div>
     {!list && !failed && <p className="small muted engine-loading-inline" role="status"><Icon name="refresh" size={15} className="engine-spin"/>{tr('Loading…')}</p>}
     {list && !list.available && <p className="small muted">{tr('Engines can be switched and deleted in the installed Strata app.')}</p>}
-    {failed && <p className="small inline-error" role="alert">{tr("The installed engines couldn't be read. Try again in a moment.")}</p>}
+    {failed && <ErrorNotice message={tr("The installed engines couldn't be read. Try again in a moment.")} detail={failDetail || undefined}/>}
     {list?.queued && <div className="section-toolbar st-card" role="status">
       <p className="small">{tr('Waiting to switch to {0}. Unload all models when ready.', [list.queued.version])}</p>
       <Btn size="sm" disabled={pending} onClick={() => void run('cancel')}>{tr('Cancel switch')}</Btn>

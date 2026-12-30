@@ -61,7 +61,15 @@ export function applyCompanionOptions(cfg, word, hardware, repo) {
     }
   }
   delete cfg.ling_mtp;
-  if (cfg.mtp === false || cfg.drafting === 'off') {
+  if (e === glimmer && cfg.drafting === 'off') {
+    // Legacy Glimmer configs written by setup.py set "drafting": "off" to mean "no Qwen Flash-Next draft pack".
+    // Never let that strip Glimmer's DFlash-2 drafter (--draft); only explicit cfg.mtp === false disables it (#12263).
+    delete cfg.drafting;
+  } else if (e === dsv41 && cfg.mtp === true && cfg.drafting === 'off') {
+    delete cfg.drafting;
+  }
+  const draftOff = e === glimmer ? cfg.mtp === false : (cfg.mtp === false || cfg.drafting === 'off');
+  if (draftOff) {
     delete cfg[e.draft];
     cfg.args = setFlag(cfg.args, e.flag, null);
     if (e === dsv41) cfg.args = setFlag(cfg.args, '--dspark', 'off');

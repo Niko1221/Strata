@@ -1044,6 +1044,147 @@ static void test_swa_causal_leak_and_wraparound(const TempDir& tmp) {
     std::printf("[PASS] test_swa_causal_leak_and_wraparound\n");
 }
 
+static void test_slot_cache_swap_budget(const TempDir& tmp) {
+    const auto path = tmp.path / "slot_cache.gguf";
+    write_synthetic_target_gguf(path, SynthTargetSpec{});
+    GlimmerEngineOptions opt{};
+    opt.target_gguf = path.string();
+    opt.max_context = 512;
+    opt.prefill_chunk = 256;
+    opt.kv_mode = opt.swa_kv_mode = KvMode::Fp16;
+    SampleOptions greedy;
+    greedy.temperature = 0.0f;
+
+    // Four FP16 layers at 4 KiB/token: A (640 KiB) and B (704 KiB) fit
+    // separately in 1 MiB. Both must fit before we can park B while restoring A.
+    std::vector<int32_t> a(160), b(176);
+    for (int i = 0; i < 160; ++i) a[i] = (i * 5 + 1) % 200;
+    for (int i = 0; i < 176; ++i) b[i] = (i * 7 + 3) % 200;
+    for (int mib : {1, 2}) {
+        opt.slot_cache_mib = mib;
+        GlimmerEngine eng(opt);
+        RunStats st{};
+        const auto want_a = eng.generate(a, 1, greedy, true, st);
+        const auto want_b = eng.generate(b, 1, greedy, true, st);
+        CHECK_TRUE(eng.generate(a, 1, greedy, true, st) == want_a, "Restored A must match cold A");
+        CHECK_EQ(st.cached_tokens, 159, "A must survive the swap");
+        CHECK_TRUE(eng.generate(b, 1, greedy, true, st) == want_b, "Returning to B must match cold B");
+        CHECK_EQ(st.cached_tokens, mib == 1 ? 0 : 175, "Only park B if it fits alongside A");
+    }
+    std::printf("[PASS] test_slot_cache_swap_budget\n");
+}
+
+// #12314: Multimodal expanded_ids parked by a text side-request must restore via prepare_cached_prefix!
+static void test_12314_multimodal_slot_cache_restore(const TempDir& tmp) {
+    const auto path = tmp.path / "slot_cache_mm.gguf";
+    write_synthetic_target_gguf(path, SynthTargetSpec{});
+    GlimmerEngineOptions opt{};
+    opt.target_gguf = path.string();
+    opt.max_context = 512;
+    opt.prefill_chunk = 256;
+    opt.kv_mode = opt.swa_kv_mode = KvMode::Fp16;
+    opt.slot_cache_mib = 8;
+    SampleOptions greedy;
+    greedy.temperature = 0.0f;
+
+    GlimmerEngine eng(opt);
+    // Simulate a multimodal conversation with expanded sentinel IDs cached via generate_with_prefix_cache.
+    std::vector<int32_t> mm_prompt(140);
+    std::vector<int32_t> mm_expanded(140);
+    for (int i = 0; i < 140; ++i) {
+        mm_prompt[i] = (i * 3 + 7) % 200;
+        mm_expanded[i] = (i >= 20 && i < 36) ? (-500 - i) : mm_prompt[i];
+    }
+    RunStats st{};
+    const auto out_t1 = eng.generate_with_prefix_cache(
+        mm_prompt, 2, greedy, false, st, nullptr, -1, nullptr, nullptr, &mm_expanded);
+    CHECK_TRUE(out_t1.size() == 2, "#12314 turn 1 generated");
+
+    // Text-only side request arrives -> parks the multimodal conversation into HostSlotCache!
+    std::vector<int32_t> side(40);
+    for (int i = 0; i < 40; ++i) side[i] = (i * 11 + 5) % 200;
+    const auto out_side = eng.generate(side, 1, greedy, true, st);
+    CHECK_TRUE(out_side.size() == 1, "#12314 side request completed");
+
+    // Multimodal turn 2 arrives -> prepare_cached_prefix MUST restore all 140 tokens from HostSlotCache!
+    std::vector<int32_t> mm_expanded_t2 = mm_expanded;
+    mm_expanded_t2.push_back(42);
+    mm_expanded_t2.push_back(43);
+    const int restored = eng.prepare_cached_prefix(
+        mm_expanded_t2, true, [](int m) { return (m > 20 && m < 36) ? 20 : m; });
+    CHECK_EQ(restored, 140, "#12314 prepare_cached_prefix must restore parked multimodal conversation");
+    std::printf("[PASS] test_12314_multimodal_slot_cache_restore\n");
+}
+
+// E7: Mixed chunked prefill + active decode interleaving in multi-slot Glimmer!
+static void test_e7_mixed_chunked_prefill_decode_interleave(const TempDir& tmp) {
+    const auto path = tmp.path / "e7_interleave.gguf";
+    write_synthetic_target_gguf(path, SynthTargetSpec{});
+    GlimmerEngineOptions opt{};
+    opt.target_gguf = path.string();
+    opt.max_context = 1024;
+    opt.prefill_chunk = 256;
+    opt.parallel_slots = 2;
+    opt.kv_mode = opt.swa_kv_mode = KvMode::Fp16;
+    SampleOptions greedy;
+    greedy.temperature = 0.0f;
+
+    std::vector<int32_t> p0(32), p1(640);
+    for (int i = 0; i < 32; ++i) p0[i] = (i * 5 + 2) % 200;
+    for (int i = 0; i < 640; ++i) p1[i] = (i * 7 + 13) % 200;
+
+    // Baseline: non-interleaved greedy outputs for p0 and p1.
+    std::vector<int32_t> ref0, ref1;
+    {
+        GlimmerEngine eng_ref(opt);
+        int32_t ft = 0; bool done = false; double pms = 0; int reused = 0; std::string err;
+        CHECK_TRUE(eng_ref.batch_admit(0, p0, 6, greedy, ft, done, pms, reused, err), "E7 ref admit p0");
+        ref0.push_back(ft);
+        while (eng_ref.batch_active_count() > 0) {
+            std::vector<BatchSlotStep> steps;
+            CHECK_TRUE(eng_ref.batch_step(steps), "E7 ref step p0");
+            for (const auto& s : steps) if (s.slot == 0) ref0.push_back(s.token_id);
+        }
+        CHECK_TRUE(eng_ref.batch_admit(1, p1, 4, greedy, ft, done, pms, reused, err), "E7 ref admit p1");
+        ref1.push_back(ft);
+        while (eng_ref.batch_active_count() > 0) {
+            std::vector<BatchSlotStep> steps;
+            CHECK_TRUE(eng_ref.batch_step(steps), "E7 ref step p1");
+            for (const auto& s : steps) if (s.slot == 1) ref1.push_back(s.token_id);
+        }
+    }
+
+    // Interleaved: admit p0 (slot 0 active), then admit long p1 (640 tok) with on_prefill_chunk stepping slot 0!
+    {
+        GlimmerEngine eng(opt);
+        int32_t ft0 = 0, ft1 = 0; bool d0 = false, d1 = false; double pms = 0; int reused = 0; std::string err;
+        CHECK_TRUE(eng.batch_admit(0, p0, 6, greedy, ft0, d0, pms, reused, err), "E7 admit p0");
+        std::vector<int32_t> got0 = {ft0}, got1;
+        int interleaved_ticks = 0;
+        CHECK_TRUE(eng.batch_admit(1, p1, 4, greedy, ft1, d1, pms, reused, err,
+            [&](int /*done*/, int /*total*/) {
+                std::vector<BatchSlotStep> steps;
+                if (eng.batch_step(steps) && !steps.empty()) {
+                    ++interleaved_ticks;
+                    for (const auto& s : steps) if (s.slot == 0) got0.push_back(s.token_id);
+                }
+            }), "E7 interleaved admit p1");
+        got1.push_back(ft1);
+        CHECK_TRUE(interleaved_ticks >= 2, "E7 must interleave >= 2 decode ticks during 640-tok prefill");
+        while (eng.batch_active_count() > 0) {
+            std::vector<BatchSlotStep> steps;
+            CHECK_TRUE(eng.batch_step(steps), "E7 drain remaining steps");
+            for (const auto& s : steps) {
+                if (s.slot == 0) got0.push_back(s.token_id);
+                if (s.slot == 1) got1.push_back(s.token_id);
+            }
+        }
+        CHECK_TRUE(got0 == ref0, "E7 interleaved slot 0 tokens must match non-interleaved reference bit-for-bit");
+        CHECK_TRUE(got1 == ref1, "E7 interleaved slot 1 tokens must match non-interleaved reference bit-for-bit");
+    }
+    std::printf("[PASS] test_e7_mixed_chunked_prefill_decode_interleave\n");
+}
+
 // ============================================================================
 // Test 2 & 3: Prefix-reuse eviction + real target+draft loader (selector_rank=65)
 // ============================================================================
@@ -1251,7 +1392,7 @@ static void test_prefix_eviction_and_loader(const TempDir& tmp) {
             auto run_bgen = [&](int slot, const std::vector<int32_t>& prompt, int max_toks,
                                 int& out_reused, bool reuse = true) -> std::vector<int32_t> {
                 int32_t first = 0; bool done = false; double pms = 0.0; std::string err;
-                CHECK_TRUE(beng.batch_admit(slot, prompt, max_toks, greedy, first, done, pms, out_reused, err, reuse), err);
+                CHECK_TRUE(beng.batch_admit(slot, prompt, max_toks, greedy, first, done, pms, out_reused, err, nullptr, reuse), err);
                 std::vector<int32_t> out{first}; std::vector<BatchSlotStep> steps;
                 while (!done && beng.batch_active_count() > 0) {
                     CHECK_TRUE(beng.batch_step(steps), "batch_step failed");
@@ -1310,28 +1451,20 @@ static void test_prefix_eviction_and_loader(const TempDir& tmp) {
             const auto out_l2 = run_bgen(1, long2, 4, r_l2);
             CHECK_EQ(r_l2, static_cast<int>(long1.size() + out_l1.size()) - 1, "Wrapped SWA slot-1 turn 2 reuse (#12155)");
             CHECK_TRUE(out_l2 == cold_greedy(long2, 4), "Wrapped SWA slot-1 turn 2 must match cold greedy");
-
-            std::vector<int32_t> long_rb(long2.begin(), long2.begin() + 320);
-            long_rb.push_back(199); long_rb.push_back(198);
+            std::vector<int32_t> long_rb(long2.begin(), long2.begin() + 320); long_rb.push_back(199); long_rb.push_back(198);
             const auto out_lrb = run_bgen(1, long_rb, 4, r_lrb);
             CHECK_EQ(r_lrb, 320, "Wrapped SWA self-rollback inside live window must reuse 320");
             CHECK_TRUE(out_lrb == cold_greedy(long_rb, 4), "Wrapped SWA self-rollback must match cold greedy");
-
-            std::vector<int32_t> long_ev(long_rb.begin(), long_rb.begin() + 80);
-            long_ev.push_back(197); long_ev.push_back(196);
+            std::vector<int32_t> long_ev(long_rb.begin(), long_rb.begin() + 80); long_ev.push_back(197); long_ev.push_back(196);
             const auto out_lev = run_bgen(1, long_ev, 4, r_lev);
             CHECK_EQ(r_lev, 0, "Prefix diverging before inherited wrapped SWA oldest must reuse 0");
             CHECK_TRUE(out_lev == cold_greedy(long_ev, 4), "Evicted wrapped SWA fallback must match cold greedy");
-
-            const auto chat1 = make_seq(350, 13, 7);
-            const auto side_req = make_seq(80, 3, 150);
+            const auto chat1 = make_seq(350, 13, 7), side_req = make_seq(80, 3, 150);
             RunStats c3a{}, c3d{}, c0b{};
-            const auto out_3a = beng.generate(chat1, 8, greedy, true, c3a,
-                                              [](const std::vector<int32_t>&) { return false; });
+            const auto out_3a = beng.generate(chat1, 8, greedy, true, c3a, [](const std::vector<int32_t>&) { return false; });
             CHECK_EQ(static_cast<int>(out_3a.size()), 1, "3a solo stop must emit 1 token");
             std::vector<int32_t> chat1_cont = chat1; chat1_cont.push_back(out_3a[0]);
-            std::vector<int32_t> chat_gen, side_gen;
-            int r_3b = -1, r_3c = -1, r_0a = -1;
+            std::vector<int32_t> chat_gen, side_gen; int r_3b = -1, r_3c = -1, r_0a = -1;
             run_pair(beng, 1, chat1_cont, 4, 0, side_req, 3, chat_gen, side_gen, r_3b, r_3c);
             CHECK_EQ(r_3b, static_cast<int>(chat1.size()), "3b BGEN 1 must reuse stopped solo prefix (#12155)");
             CHECK_EQ(r_3c, 0, "3c unrelated side request must reuse 0");
@@ -1339,7 +1472,6 @@ static void test_prefix_eviction_and_loader(const TempDir& tmp) {
             const auto out_3d = beng.generate(chat2, 4, greedy, true, c3d);
             CHECK_EQ(c3d.cached_tokens, static_cast<int>(chat1_cont.size() + chat_gen.size()) - 1, "3d solo adopt (#12155)");
             CHECK_TRUE(out_3d == cold_greedy(chat2, 4), "3d solo GEN continuation must match cold greedy");
-
             const auto chat3 = append_turn(chat2, out_3d, 37);
             const auto out_0a = run_bgen(0, chat3, 3, r_0a);
             CHECK_EQ(r_0a, static_cast<int>(chat2.size() + out_3d.size()) - 1, "BGEN 0 must reuse solo slot cache");
@@ -1366,7 +1498,7 @@ static void test_prefix_eviction_and_loader(const TempDir& tmp) {
                 int r_p1 = -1, r_p2 = -1, r_act = -1;
                 const auto out_p1 = run_bgen(0, p64, 1, r_p1);
                 int32_t a_tok = 0; bool a_done = false; double a_ms = 0.0; std::string a_err;
-                CHECK_TRUE(beng.batch_admit(1, side_req, 4, greedy, a_tok, a_done, a_ms, r_act, a_err, false), a_err);
+                CHECK_TRUE(beng.batch_admit(1, side_req, 4, greedy, a_tok, a_done, a_ms, r_act, a_err, nullptr, false), a_err);
                 CHECK_TRUE(!a_done, "slot 1 must remain active for full-pool replay check");
                 auto& fl = beng.impl_->kv_pool.free_list;
                 beng.impl_->kv_pool.evict_idle_cached(beng.impl_->kv_pool.total_pages + 1, 0);
@@ -1418,6 +1550,8 @@ static void test_prefix_eviction_and_loader(const TempDir& tmp) {
                     CHECK_EQ(beng.impl_->solo_slot, main_slot, "Solo main t3 must switch to main_slot");
                     CHECK_EQ(rs_main.cached_tokens, static_cast<int>(moved.size() + mgen.size()) - 1, "Solo main t3 survival (#12181)");
                     CHECK_TRUE(mout == cold_greedy(main2, 4), "Solo main t3 must match cold greedy");
+                    CHECK_EQ(beng.prepare_cached_prefix(append_turn(main2, mout, 47), true),
+                             static_cast<int>(main2.size() + mout.size()) - 1, "prepare_cached_prefix must check solo_slot pages");
                 };
                 check_side_solo(0, 1, 17, 19, 23, 29);
                 check_side_solo(1, 0, 31, 37, 41, 43);
@@ -1435,6 +1569,25 @@ static void test_prefix_eviction_and_loader(const TempDir& tmp) {
                 CHECK_EQ(feng.impl_->solo_slot, 0, "Main chat turn 2 must switch back to demoted slot 0");
                 CHECK_EQ(fr2.cached_tokens, static_cast<int>(fm1.size() + fmo1.size()) - 1, "Demoted main chat survival");
                 CHECK_TRUE(fmo2 == cold_greedy(fm2, 4), "Demoted main chat continuation must match cold greedy");
+
+                feng.batch_cancel(0); feng.batch_cancel(1);
+                const auto e0 = make_seq(64, 5, 11), e1 = make_seq(520, 7, 17);
+                int32_t ef0 = 0, ef1 = 0; bool ed0 = false, ed1 = false; double ems = 0.0; int er = 0; std::string eerr;
+                CHECK_TRUE(feng.batch_admit(0, e0, 4, greedy, ef0, ed0, ems, er, eerr), eerr);
+                int64_t admit_pages_seen = -1; bool e0_oom_len = false;
+                CHECK_TRUE(feng.batch_admit(1, e1, 3, greedy, ef1, ed1, ems, er, eerr, [&](int, int) {
+                    if (admit_pages_seen >= 0) return;
+                    feng.impl_->kv_pool.evict_idle_cached(feng.impl_->kv_pool.total_pages + 1, 0);
+                    auto saved = std::move(feng.impl_->kv_pool.free_list);
+                    std::vector<BatchSlotStep> st; (void)feng.batch_step(st);
+                    e0_oom_len = (st.size() == 1 && st[0].slot == 0 && st[0].finished && st[0].finish_reason == "length" && st[0].generated == 1);
+                    feng.batch_cancel(1); admit_pages_seen = feng.impl_->kv_pool.active_pages[1];
+                    feng.impl_->kv_pool.free_list.insert(feng.impl_->kv_pool.free_list.end(), saved.begin(), saved.end());
+                }, false), eerr);
+                std::vector<int32_t> e1_out{ef1}; std::vector<BatchSlotStep> est;
+                while (feng.batch_active_count() > 0 && feng.batch_step(est)) for (const auto& s : est) if (s.slot == 1) e1_out.push_back(s.token_id);
+                CHECK_TRUE(e0_oom_len && admit_pages_seen == 4, "E7 interleaved OOM step must finish slot 0 and keep admitting slot pages");
+                CHECK_TRUE(e1_out == cold_greedy(e1, 3), "E7 protected admitting slot must match cold greedy");
             }
 
             {
@@ -5463,6 +5616,9 @@ int main(int argc, char** argv) {
         run_if("test_dp4a_t16_and_pp_parity", [&]() { test_dp4a_t16_and_pp_parity(prop); });
         run_if("test_kv_flash_fp32_prefill_causal_isolation", [&]() { test_kv_flash_fp32_prefill_causal_isolation(prop); });
         run_if("test_swa_causal_leak_and_wraparound", [&]() { test_swa_causal_leak_and_wraparound(tmp); });
+        run_if("test_slot_cache_swap_budget", [&]() { test_slot_cache_swap_budget(tmp); });
+        run_if("test_12314_multimodal_slot_cache_restore", [&]() { test_12314_multimodal_slot_cache_restore(tmp); });
+        run_if("test_e7_mixed_chunked_prefill_decode_interleave", [&]() { test_e7_mixed_chunked_prefill_decode_interleave(tmp); });
         run_if("test_prefix_eviction_and_loader", [&]() { test_prefix_eviction_and_loader(tmp); });
         run_if("test_selector_and_topk16_edges", [&]() { test_selector_and_topk16_edges(); });
         run_if("test_verify_parity_with_and_without_drafts", [&]() { test_verify_parity_with_and_without_drafts(); });
