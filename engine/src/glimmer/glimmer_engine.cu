@@ -949,7 +949,7 @@ __global__ void k_hop_pack(const float* __restrict__ x, __half* __restrict__ y, 
     if (threadIdx.x == 0) {
         float a = 0.0f;
         for (int w = 0; w < 8; ++w) a = fmaxf(a, sm[w]);
-        const float s = (a > 60000.0f) ? a / 60000.0f : 1.0f;
+        const float s = (isfinite(a) && a > 60000.0f) ? a / 60000.0f : 1.0f;   // Inf/NaN pass through as before
         scale[r] = s;
         sm[0] = 1.0f / s;
     }
@@ -1818,16 +1818,30 @@ struct GlimmerEngine::Impl {
     };
     static constexpr int kWaveDeep = 2;          // steps handed out ahead of the cards
     CudaEventGuard ev_stage[kMaxGpus][kWaveDeep];
-    float* d_tap_out[kMaxGpus] = {};             // tap layer output in 16 bits, on its own card
+    float* d_tap_out[kMaxGpus] = {};             // tap layer output (16 bits with hop16), on its own card
     float* d_tap_in = nullptr;                   // the same on the drafter's card
-    static size_t hop_bytes(int T, int H) { return static_cast<size_t>(T) * (static_cast<size_t>(H) * sizeof(__half) + sizeof(float)); }
+    bool hop16 = false;                          // 16-bit hand-off between cards: only with 3+ cards, 1-2 cards keep fp32
+    size_t hop_bytes(int T, int H) const {
+        return hop16 ? static_cast<size_t>(T) * (static_cast<size_t>(H) * sizeof(__half) + sizeof(float))
+                     : static_cast<size_t>(T) * static_cast<size_t>(H) * sizeof(float);
+    }
     static float* hop_scale(float* buf, int T, int H) {   // the row scales behind the rows
         return reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(buf) + static_cast<size_t>(T) * static_cast<size_t>(H) * sizeof(__half));
     }
     void hop_pack(const float* x, float* buf, int T, int H, cudaStream_t s) {
+        if (!hop16) {
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(buf, x, hop_bytes(T, H), cudaMemcpyDeviceToDevice, s));
+            return;
+        }
         k_hop_pack<<<static_cast<unsigned>(T), 256, 0, s>>>(x, reinterpret_cast<__half*>(buf), hop_scale(buf, T, H), H);
     }
     void hop_unpack(float* buf, float* x, int T, int H, int stride, cudaStream_t s) {
+        if (!hop16) {
+            const size_t row = static_cast<size_t>(H) * sizeof(float);
+            GLIMMER_CUDA_CHECK(cudaMemcpy2DAsync(x, static_cast<size_t>(stride) * sizeof(float), buf, row, row, static_cast<size_t>(T),
+                                                 cudaMemcpyDeviceToDevice, s));
+            return;
+        }
         k_hop_unpack<<<static_cast<unsigned>(T), 256, 0, s>>>(reinterpret_cast<const __half*>(buf), hop_scale(buf, T, H), x, H, stride);
     }
     static constexpr int kAsyncHopTokens = 128;
@@ -2848,6 +2862,7 @@ struct GlimmerEngine::Impl {
 
         // 8. Dual-GPU peer access & events.
         if (model.num_gpus > 2) tap_pinned = true;   // every hop through host memory: no peer access needed
+        hop16 = model.num_gpus > 2;                  // 1-2 cards: unchanged fp32 hand-off, same numerics as before
         if (model.num_gpus == 2) {
             int can01 = 0, can10 = 0;
             cudaDeviceCanAccessPeer(&can01, 0, 1);
@@ -2901,8 +2916,9 @@ struct GlimmerEngine::Impl {
                     GLIMMER_CUDA_CHECK(cudaSetDevice(d));
                     for (auto& x : tapx[d]) x.create(d, model.draft_device, floats);
                     ws[d].dev = d; ws[model.draft_device].dev = model.draft_device;
-                    d_tap_out[d] = ws[d].alloc<float>(floats / 2 + kMaxChunk);
-                    if (!d_tap_in) d_tap_in = ws[model.draft_device].alloc<float>(floats / 2 + kMaxChunk);
+                    const size_t tap_floats = hop16 ? floats / 2 + kMaxChunk : floats;
+                    d_tap_out[d] = ws[d].alloc<float>(tap_floats);
+                    if (!d_tap_in) d_tap_in = ws[model.draft_device].alloc<float>(tap_floats);
                 }
             }
             ev_tap_done.create(model.draft_device, cudaEventDisableTiming);
