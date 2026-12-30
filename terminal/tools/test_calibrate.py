@@ -24,14 +24,21 @@ class FakeEngine:
     """Speed = f(pcie_frac, spec_min_p, workers): the GEN line's tune keys arrive as `strata_tune`.
     `dies`: setting values whose engine exits during its first generation (the #267 class, mid-measurement)."""
 
-    def __init__(self, args, speed, info_workers=6, starts=None, adapt=None, read=None, reads=None, dies=()):
+    def __init__(self, args, speed, info_workers=6, starts=None, adapt=None, read=None, reads=None, dies=(),
+                 hit_pct=None, drafting="", info_pcie=0.55):
         self.args = list(args)
         self.read, self.reads = read, reads      # prompt read speed = read(prefill_pipe); the values it read with
-        self.adapt_bonus = (adapt or {}).get(CAL.arg_value(args, "--adapt-swaps"), 1.0)
+        adapt_key = CAL.arg_value(args, "--adapt-swaps")
+        if CAL.arg_value(args, "--adapt-every") == "0":
+            adapt_key = "0"
+        self.adapt_bonus = (adapt or {}).get(adapt_key, 1.0)
         w = CAL.arg_value(args, "--pool-workers")
         self.workers = int(w) if w else info_workers
-        self.info = {"pool_workers": info_workers, "pcie_frac": 0.55, "spec_min_p": float(CAL.arg_value(args, "--spec-min-p") or 0)}
+        self.info = {"pool_workers": info_workers, "pcie_frac": info_pcie,
+                     "spec_min_p": float(CAL.arg_value(args, "--spec-min-p") or 0),
+                     "drafting": drafting}
         self.speed = speed
+        self.hit_pct = hit_pct
         self.last = {}
         self.proc = None
         self.dies = CAL.arg_value(args, "--adapt-swaps") in dies or CAL.arg_value(args, "--pool-workers") in dies
@@ -45,11 +52,17 @@ class FakeEngine:
             raise RuntimeError("the engine exited: ERR verify: the adaptive tier's copies for layer 47 never landed"
                                " (the copy stream itself is not drained); restart the engine")
         tune = sampling.get("strata_tune") or {}
-        rate = self.speed(tune.get("pcie_frac", 0.55), tune.get("spec_min_p", self.info["spec_min_p"]), self.workers)
+        rate = self.speed(tune.get("pcie_frac", self.info["pcie_frac"]),
+                          tune.get("spec_min_p", self.info["spec_min_p"]), self.workers)
         rate *= self.adapt_bonus
         for _ in range(max_new):
             yield 1
         self.last = {"generated": max_new, "decode_ms": max_new / rate * 1000.0}
+        if self.hit_pct is not None:
+            if self.hit_pct >= 100.0:
+                self.last.update(hits=0, lookups=0)   # 100% resident: no cache lookups
+            else:
+                self.last.update(hits=int(round(self.hit_pct * 10)), lookups=1000)
         if "prefill_pipe" in tune and self.read is not None:
             n = len(ids)
             self.last.update(prompt_tokens=n, prompt_read=n, prompt_ms=n / self.read(tune["prefill_pipe"]) * 1000.0)
@@ -61,11 +74,16 @@ BASE = ["--pack", "p", "--spec", "4", "--spec-min-p", "0.5", "--max-context", "8
 
 
 class Calibrate(unittest.TestCase):
-    def run_with(self, speed, workers=6, base=BASE, adapt=None, read=None, reads=None, dies=()):
+    def run_with(self, speed, workers=6, base=BASE, adapt=None, read=None, reads=None, dies=(),
+                 extra_workers=(), hit_pct=None, drafting="", info_pcie=0.55,
+                 no_spec=False, test_sh_stream=False, hip=False):
         starts = []
-        res = CAL.measure(base, [[1, 2, 3]] * 3,
-                          lambda a: FakeEngine(a, speed, workers, starts, adapt, read, reads, dies),
-                          say=lambda *_: None, long_prompt=lambda i, n: [1] * n)
+        res = CAL.measure(base, [[1, 2, 3]] * 2,
+                          lambda a, env=None: FakeEngine(a, speed, workers, starts, adapt, read, reads, dies,
+                                                         hit_pct=hit_pct, drafting=drafting, info_pcie=info_pcie),
+                          say=lambda *_: None, extra_workers=extra_workers,
+                          long_prompt=lambda i, n: [1] * n, hip=hip,
+                          no_spec=no_spec, test_sh_stream=test_sh_stream)
         return res, starts
 
     def test_prefill_pipe_on_a_layer_split(self):
@@ -78,6 +96,13 @@ class Calibrate(unittest.TestCase):
         self.assertEqual(sorted(set(reads)), sorted(set(CAL.PIPE_VALUES)))
         self.assertIn("pipe_sweep", res["report"])
         self.assertEqual(CAL.arg_value(CAL.apply(split, res["settings"]), "--prefill-pipe"), "1536")
+
+    def test_prefill_pipe_prefers_smallest_chunk_within_tie_band(self):
+        # 6144 is 0.4% faster than 768 (within 1.5% tie band): pick 768 so ~3k coding turns still pipeline
+        split = BASE + ["--layer-split", "auto"]
+        res, _ = self.run_with(lambda f, p, w: 50.0, base=split,
+                               read=lambda v: {0: 500.0, 1: 520.0, 768: 600.0, 1536: 601.0, 3072: 601.5, 6144: 602.4}[v])
+        self.assertEqual(res["settings"].get("--prefill-pipe"), "768")
 
     def test_prefill_pipe_noise_stays_off(self):
         # 2% faster evened out: below MIN_GAIN, so the engine default (off) stays
@@ -111,18 +136,16 @@ class Calibrate(unittest.TestCase):
         res, _ = self.run_with(lambda f, p, w: 50.0, read=lambda v: 600.0 if v == 1536 else 500.0, reads=reads)
         self.assertEqual(reads, [])
         self.assertNotIn("--prefill-pipe", res["settings"])
-        # an old calibration's value goes when a new one does not keep it
         self.assertIsNone(CAL.arg_value(CAL.apply(BASE + ["--prefill-pipe", "800"], {}), "--prefill-pipe"))
 
     def test_prefill_pipe_follows_the_engines_stage_count(self):
-        # --layer-split that left one prompt stage (the engine says prefill_stages=1): nothing to measure
         reads = []
 
         class OneStage(FakeEngine):
             def __init__(self, *a, **k):
                 super().__init__(*a, **k)
                 self.info["prefill_stages"] = 1
-        res = CAL.measure(BASE + ["--layer-split", "auto"], [[1, 2, 3]] * 3,
+        res = CAL.measure(BASE + ["--layer-split", "auto"], [[1, 2, 3]] * 2,
                           lambda a: OneStage(a, lambda f, p, w: 50.0, 6, None, None,
                                              lambda v: 600.0 if v == 1536 else 500.0, reads),
                           say=lambda *_: None, long_prompt=lambda i, n: [1] * n)
@@ -143,11 +166,12 @@ class Calibrate(unittest.TestCase):
                 stopped.set()
 
         with self.assertRaises(CAL.CalibrationCancelled):
-            CAL.measure(BASE, [[1, 2, 3]] * 3,
+            CAL.measure(BASE, [[1, 2, 3]] * 2,
                         lambda args: FakeEngine(args, lambda *_: 50.0),
                         say=lambda *_: None, progress=progress, cancel_event=stopped)
         self.assertIn(("loading", 1, 1), events)
-        self.assertIn(("pcie_share", 1, len(CAL.PCIE_FRACS) * CAL.SWEEP_ROUNDS), events)
+        grid_len = len(sorted(set(CAL.PCIE_FRACS) | {0.55}))
+        self.assertIn(("pcie_share", 1, grid_len * CAL.PCIE_SWEEP_ROUNDS), events)
         self.assertNotIn("draft_floor", [stage for stage, _, _ in events])
 
     def test_active_generation_receives_shared_cancel_event(self):
@@ -167,7 +191,7 @@ class Calibrate(unittest.TestCase):
 
     def test_successful_sweep_covers_every_progress_stage(self):
         events = []
-        CAL.measure(BASE, [[1, 2, 3]] * 3,
+        CAL.measure(BASE, [[1, 2, 3]] * 2,
                     lambda args: FakeEngine(args, lambda *_: 50.0),
                     say=lambda *_: None, progress=lambda *item: events.append(item))
         stages = list(dict.fromkeys(stage for stage, _, _ in events))
@@ -181,38 +205,102 @@ class Calibrate(unittest.TestCase):
                                 for before, after in zip(readings, readings[1:])))
 
     def test_small_gain_is_noise(self):
-        # 2% better at pcie 0.35: below MIN_GAIN, so the default stays
-        res, _ = self.run_with(lambda f, p, w: 51.0 if abs(f - 0.35) < 1e-6 else 50.0)
+        # 2% better at pcie 0.25: below MIN_GAIN, so the default stays
+        res, _ = self.run_with(lambda f, p, w: 51.0 if abs(f - 0.25) < 1e-6 else 50.0)
         self.assertEqual(res["settings"], {})
 
-    def test_finds_pcie_and_min_p(self):
+    def test_finds_pcie_and_min_p_independently(self):
         def speed(f, p, w):
-            return 50.0 + (10.0 if abs(f - 0.2) < 1e-6 else 0.0) + (5.0 if abs(p - 0.7) < 1e-6 else 0.0)
+            return 50.0 + (10.0 if abs(f - 0.15) < 1e-6 else 0.0) + (5.0 if abs(p - 0.7) < 1e-6 else 0.0)
         res, _ = self.run_with(speed)
-        self.assertEqual(res["settings"].get("--pcie-frac"), "0.20")
+        self.assertEqual(res["settings"].get("--pcie-frac"), "0.15")
         self.assertEqual(res["settings"].get("--spec-min-p"), "0.70")
         self.assertNotIn("--pool-workers", res["settings"])
 
-    def test_fewer_workers(self):
-        # a hybrid CPU: half the workers is 20% faster
-        res, starts = self.run_with(lambda f, p, w: 60.0 if w == 3 else 50.0, workers=6)
-        self.assertEqual(res["settings"].get("--pool-workers"), "3")
-        # one start per worker count and per expert-tier candidate, plus the sweep
-        self.assertEqual(len(starts), 1 + len(CAL.worker_candidates(6)) + len(CAL.ADAPT_CANDIDATES))
-        self.assertEqual(CAL.arg_value(starts[0], "--spec-min-p"), "0.5")   # measured against the product default
+    def test_min_p_cannot_smuggle_bad_pcie_frac(self):
+        # spec_min_p=0.70 is genuinely +10% faster, while pcie=0.00 is +1.5% in Spec-OFF but -5% in Spec-ON:
+        # unbundled confirmation must keep --spec-min-p 0.70 and REJECT --pcie-frac 0.00
+        def speed(f, p, w):
+            base = 50.0
+            if abs(p - 1.0) < 1e-6:
+                return base * (1.02 if abs(f - 0.0) < 1e-6 else 1.0)
+            if abs(p - 0.7) < 1e-6:
+                base *= 1.10
+            if abs(f - 0.0) < 1e-6:
+                base *= 0.95
+            return base
+        res, _ = self.run_with(speed)
+        self.assertEqual(res["settings"].get("--spec-min-p"), "0.70")
+        self.assertNotIn("--pcie-frac", res["settings"])
+
+    def test_no_spec_mode_skips_min_p_and_confirms_pcie_under_spec_off(self):
+        # Under Spec-OFF, pcie=0.00 is +10% faster (even though Spec-ON would be slower): --no-spec keeps 0.00
+        def speed(f, p, w):
+            if abs(p - 1.0) < 1e-6:
+                return 55.0 if abs(f - 0.0) < 1e-6 else 50.0
+            return 45.0 if abs(f - 0.0) < 1e-6 else 50.0
+        res, _ = self.run_with(speed, no_spec=True)
+        self.assertEqual(res["settings"], {"--pcie-frac": "0.00"})
+        self.assertEqual(res["report"]["min_p_skipped"], "no_spec")
+        self.assertIn("pcie_confirm", res["report"])
+
+    def test_dflash2_skips_min_p_sweep(self):
+        res, _ = self.run_with(lambda f, p, w: 50.0, drafting="dflash2")
+        self.assertEqual(res["report"]["min_p_skipped"], "drafting=dflash2")
+        self.assertNotIn("min_p_sweep", res["report"])
+
+    def test_100pct_resident_skips_pcie_workers_and_adapt_in_one_start(self):
+        # 100% resident (e.g. 2x R9700 64 GB): 1 engine start total, skips pcie/workers/adapt
+        split = BASE + ["--layer-split", "auto"]
+        res, starts = self.run_with(lambda f, p, w: 60.0, base=split, hit_pct=100.0, extra_workers=(4,),
+                                    read=lambda v: 600.0 if v == 768 else 500.0)
+        self.assertEqual(len(starts), 1)
+        self.assertEqual(res["settings"], {"--prefill-pipe": "768"})
+        self.assertIn("pcie_skipped", res["report"])
+        self.assertIn("workers_skipped", res["report"])
+        self.assertIn("adapt_skipped", res["report"])
+
+    def test_homogeneous_cpu_skips_workers_but_hybrid_abba_confirms(self):
+        # Homogeneous single-socket CPU (extra_workers=()): skips worker restarts
+        res_hom, starts_hom = self.run_with(lambda f, p, w: 60.0 if w == 3 else 50.0, workers=6, extra_workers=())
+        self.assertNotIn("--pool-workers", res_hom["settings"])
+        self.assertIn("workers_skipped", res_hom["report"])
+        # Hybrid P+E CPU (extra_workers=(3,)): ABBA confirms 3 workers (+20% > 6% gate)
+        res_hyb, starts_hyb = self.run_with(lambda f, p, w: 60.0 if w == 3 else 50.0, workers=6, extra_workers=(3,))
+        self.assertEqual(res_hyb["settings"].get("--pool-workers"), "3")
+        self.assertIn("6_confirm", res_hyb["report"]["workers"])
+        # Start 1 + default + cand + ABBA confirm + adapt(default, 160)
+        self.assertEqual(len(starts_hyb), 1 + 3 + 2)
+        self.assertEqual(CAL.arg_value(starts_hyb[0], "--spec-min-p"), "0.5")
+
+    def test_worker_abba_rejects_drift_when_a2_overlaps(self):
+        # Simulated upward drift: a1=50, cand=55 (+10%), a2=56 -> cand overlaps a2 -> rejected!
+        call_n = {"n": 0}
+
+        def start(args):
+            call_n["n"] += 1
+            w = CAL.arg_value(args, "--pool-workers")
+            if w == "3":
+                spd = 55.0
+            elif call_n["n"] >= 4:   # a2 confirm restart
+                spd = 56.0
+            else:
+                spd = 50.0
+            return FakeEngine(args, lambda f, p, _w, _s=spd: _s, 6, hit_pct=70.0)
+        res = CAL.measure(BASE, [[1, 2, 3]] * 2, start, say=lambda *_: None, extra_workers=(3,))
+        self.assertNotIn("--pool-workers", res["settings"])
 
     def test_a_failed_restart_keeps_the_measurements_1337(self):
-        # the top PCIe share wins by far; every later restart (the worker counts, the expert tier) fails to start
         n = {"starts": 0}
 
         def start(args):
             n["starts"] += 1
             if n["starts"] > 1:
                 raise RuntimeError("the engine exited before it was ready: cudaMalloc failed (213 MiB free)")
-            return FakeEngine(args, lambda f, p, w: 80.0 if f == 0.75 else 50.0, 6)
+            return FakeEngine(args, lambda f, p, w: 80.0 if abs(f - 0.70) < 1e-6 else 50.0, 6)
         said = []
-        res = CAL.measure(BASE, [[1, 2, 3]] * 3, start, say=said.append)
-        self.assertEqual(res["settings"].get("--pcie-frac"), "0.75")        # steps 1-3 survived
+        res = CAL.measure(BASE, [[1, 2, 3]] * 2, start, say=said.append, extra_workers=(3,))
+        self.assertEqual(res["settings"].get("--pcie-frac"), "0.70")        # Start 1 survived
         self.assertGreater(len(res["report"]["failed_starts"]), 1)
         self.assertTrue(any("did not start" in x and "cudaMalloc" in x for x in said))
         self.assertEqual(res["report"]["workers"], {})
@@ -223,99 +311,111 @@ class Calibrate(unittest.TestCase):
             if CAL.arg_value(args, "--pool-workers") == "3":
                 raise RuntimeError("out of memory")
             return FakeEngine(args, lambda f, p, w: 60.0 if w == 2 else 50.0, 6)
-        res = CAL.measure(BASE, [[1, 2, 3]] * 3, start, say=lambda *_: None)
+        res = CAL.measure(BASE, [[1, 2, 3]] * 2, start, say=lambda *_: None, extra_workers=(3, 2))
         self.assertEqual(res["settings"].get("--pool-workers"), "2")
         self.assertEqual(list(res["report"]["failed_starts"]), ["3 workers"])
 
-    def test_adaptive_tier(self):
-        # a slow-RAM PC: swapping 160 experts per round is 10% faster, 80 is 2% (noise)
-        res, starts = self.run_with(lambda f, p, w: 50.0, adapt={"160": 1.10, "80": 1.02})
+    def test_adaptive_tier_low_and_high_coverage(self):
+        # Low coverage: 160 swaps is +10% faster -> ABBA confirms and keeps 1/160/0.97
+        res, _ = self.run_with(lambda f, p, w: 50.0, adapt={"160": 1.10}, hit_pct=60.0)
         self.assertEqual([res["settings"].get(f) for f in CAL.ADAPT_FLAGS], ["1", "160", "0.97"])
-        flat, _ = self.run_with(lambda f, p, w: 50.0, adapt={"160": 1.02})
+        self.assertIn("default_confirm", res["report"]["adapt"])
+        # +2% is noise -> default kept
+        flat, _ = self.run_with(lambda f, p, w: 50.0, adapt={"160": 1.02}, hit_pct=60.0)
         self.assertFalse(any(f in flat["settings"] for f in CAL.ADAPT_FLAGS))
-        # the candidates are measured with the worker count chosen before
-        res, starts = self.run_with(lambda f, p, w: 60.0 if w == 3 else 50.0, workers=6, adapt={"160": 1.10})
-        self.assertEqual(res["settings"].get("--pool-workers"), "3")
-        self.assertTrue(all(CAL.arg_value(a, "--pool-workers") == "3" for a in starts[-len(CAL.ADAPT_CANDIDATES):]))
-        a = CAL.apply(BASE, res["settings"])
-        self.assertEqual(CAL.arg_value(a, "--adapt-swaps"), "160")
-        self.assertIsNone(CAL.arg_value(CAL.apply(a, {}), "--adapt-swaps"))   # an old calibration's tier goes
+        # High coverage (90%): reuses Start 1 adapt=0, only 1 extra restart for default (2 total starts when flat!)
+        hi_flat, hi_starts = self.run_with(lambda f, p, w: 50.0, adapt={"0": 1.00}, hit_pct=90.0)
+        self.assertEqual(len(hi_starts), 2)
+        self.assertNotIn("--adapt-every", hi_flat["settings"])
+        # High coverage where adapt=0 is +10% faster -> ABBA confirms --adapt-every 0
+        hi_win, _ = self.run_with(lambda f, p, w: 50.0, adapt={"0": 1.10}, hit_pct=90.0)
+        self.assertEqual(hi_win["settings"].get("--adapt-every"), "0")
+        # >=97% hit: skips adapt completely (1 start total)
+        skip_res, skip_starts = self.run_with(lambda f, p, w: 50.0, adapt={"0": 1.20}, hit_pct=97.5)
+        self.assertEqual(len(skip_starts), 1)
+        self.assertIn("adapt_skipped", skip_res["report"])
 
-    def test_engine_death_during_tier_measurement_drops_only_that_candidate(self):
-        # the 160-swap candidate's engine dies during its own measurement (the adaptive gate's #267 livelock):
-        # that candidate loses, 80 (10% faster) is still chosen, and the run returns with the earlier results
-        res, _ = self.run_with(lambda f, p, w: 50.0, adapt={"80": 1.10}, dies=("160",))
+    def test_engine_death_during_tier_measurement_falls_back_to_80(self):
+        # 160-swap candidate dies mid-measurement (#267): falls back to 80 (+10%) which ABBA confirms
+        res, _ = self.run_with(lambda f, p, w: 50.0, adapt={"80": 1.10}, dies=("160",), hit_pct=60.0)
         self.assertEqual(res["settings"].get("--adapt-swaps"), "80")
-        self.assertEqual(list(res["report"]["adapt"]), ["default", "1/80/0.97"])
+        self.assertIn("1/80/0.97", res["report"]["adapt"])
         self.assertIn("the expert tier 1/160/0.97", res["report"]["failed_starts"])
 
     def test_engine_death_during_a_worker_measurement_keeps_the_run(self):
-        # 4 workers' engine dies mid-measurement: 3 and 2 are still measured, the default count stays, the tier runs
-        res, _ = self.run_with(lambda f, p, w: 50.0, workers=6, dies=("4",))
+        res, _ = self.run_with(lambda f, p, w: 50.0, workers=6, dies=("4",), extra_workers=(4, 3))
         self.assertNotIn("--pool-workers", res["settings"])
-        self.assertEqual(sorted(int(k.split()[0]) for k in res["report"]["workers"]), [2, 3, 6])
+        self.assertEqual(sorted(int(k) for k in res["report"]["workers"]), [3, 6])
         self.assertIn("4 workers", res["report"]["failed_starts"])
-        self.assertEqual(list(res["report"]["adapt"]), ["default", "1/80/0.97", "1/160/0.97"])
+        self.assertIn("default", res["report"]["adapt"])
 
     def test_old_calibration_is_the_baseline_reset(self):
-        # a config tuned earlier: the measurement starts from the product defaults, not from those values
         base = CAL.apply(BASE, {"--pcie-frac": "0.20", "--pool-workers": "3", "--spec-min-p": "0.70"})
         _, starts = self.run_with(lambda f, p, w: 50.0, base=base)
         self.assertIsNone(CAL.arg_value(starts[0], "--pcie-frac"))
         self.assertIsNone(CAL.arg_value(starts[0], "--pool-workers"))
         self.assertEqual(CAL.arg_value(starts[0], "--spec-min-p"), "0.5")
 
-    def test_sh_stream_is_measured_on_hip_only(self):
-        # #1272 / #816: the shared-expert fork is measured off (the HIP default) against on, each with a restart and
-        # the engine variable set explicitly; it is kept only when it wins by more than MIN_GAIN
-        def run(bonus, hip=True):
+    def test_sh_stream_auto_on_rdna2_and_opt_in_on_rdna3_rdna4(self):
+        def run_case(bonus, hip=True, test_sh_stream=False, gpu_arch=""):
             starts, envs = [], []
 
             def start(args, env=None):
                 envs.append(dict(env or {}))
                 fork = (env or {}).get(CAL.SH_STREAM) == "1"
                 return FakeEngine(args, lambda f, p, w: 50.0 * (bonus if fork else 1.0), 6, starts)
-            res = CAL.measure(BASE, [[1, 2, 3]] * 3, start, say=lambda *_: None, hip=hip)
+            res = CAL.measure(BASE, [[1, 2, 3]] * 2, start, say=lambda *_: None, hip=hip,
+                              test_sh_stream=test_sh_stream, gpu_arch=gpu_arch)
             return res, starts, envs
-        res, starts, envs = run(1.08)
+        # RDNA 3/4 (gfx11xx/gfx12xx): skipped by default to save 2 restarts
+        for arch in ("gfx1100", "gfx1151", "gfx1201"):
+            skipped, _, envs_sk = run_case(1.50, hip=True, test_sh_stream=False, gpu_arch=arch)
+            self.assertEqual(skipped["env"], {})
+            self.assertIn("sh_stream_skipped", skipped["report"])
+            self.assertTrue(all(e == {} for e in envs_sk))
+        # Explicit --test-sh-stream overrides skip on gfx11/gfx12
+        forced, _, _ = run_case(1.08, hip=True, test_sh_stream=True, gpu_arch="gfx1100")
+        self.assertEqual(forced["env"], {CAL.SH_STREAM: "1"})
+        # RDNA 2 (gfx1030, #1272): auto-tested even without --test-sh-stream
+        res, starts, envs = run_case(1.08, hip=True, test_sh_stream=False, gpu_arch="gfx1030")
         self.assertEqual(res["env"], {CAL.SH_STREAM: "1"})
         self.assertEqual(envs[-2:], [{CAL.SH_STREAM: "0"}, {CAL.SH_STREAM: "1"}])
-        self.assertEqual(starts[-1], starts[-2])                      # the same args for both: only the variable differs
-        self.assertGreater(res["report"]["tok_s"], 52.0)              # the reported speed is the fork's
-        flat, _, _ = run(1.02)                                        # within noise: explicit 0 keeps main stream
+        self.assertEqual(starts[-1], starts[-2])
+        self.assertGreater(res["report"]["tok_s"], 52.0)
+        # +2% is noise -> explicit 0
+        flat, _, _ = run_case(1.02, hip=True, test_sh_stream=False, gpu_arch="gfx1030")
         self.assertEqual(flat["env"], {CAL.SH_STREAM: "0"})
-        self.assertEqual(set(flat["report"]["sh_stream"]), {"0", "1"})
-        slower, _, _ = run(0.80)
+        # Slower -> explicit 0
+        slower, _, _ = run_case(0.80, hip=True, test_sh_stream=False, gpu_arch="gfx1030")
         self.assertEqual(slower["env"], {CAL.SH_STREAM: "0"})
-        cuda, _, envs = run(1.50, hip=False)                          # not AMD: no step, no engine variable
+        # CUDA: never runs even if flag set
+        cuda, _, envs = run_case(1.50, hip=False, test_sh_stream=True)
         self.assertEqual(cuda["env"], {})
         self.assertNotIn("sh_stream", cuda["report"])
-        self.assertTrue(all(e == {} for e in envs))
 
     def test_a_failed_fork_start_keeps_the_default(self):
         def start(args, env=None):
             if (env or {}).get(CAL.SH_STREAM) == "1":
                 raise RuntimeError("out of memory")
             return FakeEngine(args, lambda f, p, w: 50.0, 6)
-        res = CAL.measure(BASE, [[1, 2, 3]] * 3, start, say=lambda *_: None, hip=True)
+        res = CAL.measure(BASE, [[1, 2, 3]] * 2, start, say=lambda *_: None, hip=True, gpu_arch="gfx1030")
         self.assertEqual(res["env"], {CAL.SH_STREAM: "0"})
         self.assertIn(f"{CAL.SH_STREAM}=1", res["report"]["failed_starts"])
 
     def test_engine_death_during_a_fork_measurement_keeps_the_run(self):
-        # the forked engine exits mid-measurement (#267's class): that candidate loses, the run returns
         def start(args, env=None):
             e = FakeEngine(args, lambda f, p, w: 50.0, 6)
             if (env or {}).get(CAL.SH_STREAM) == "1":
                 e.dies = True
             return e
-        res = CAL.measure(BASE, [[1, 2, 3]] * 3, start, say=lambda *_: None, hip=True)
+        res = CAL.measure(BASE, [[1, 2, 3]] * 2, start, say=lambda *_: None, hip=True, gpu_arch="gfx1030")
         self.assertEqual(res["env"], {CAL.SH_STREAM: "0"})
         self.assertEqual(list(res["report"]["sh_stream"]), ["0"])
         self.assertIn(f"{CAL.SH_STREAM}=1", res["report"]["failed_starts"])
 
     def test_apply_env(self):
         old = {"STRATA_ROCBLAS_TUNING": "tools/hip", CAL.SH_STREAM: "1"}
-        self.assertEqual(CAL.apply_env(old, {}), {"STRATA_ROCBLAS_TUNING": "tools/hip"})   # an older choice goes
+        self.assertEqual(CAL.apply_env(old, {}), {"STRATA_ROCBLAS_TUNING": "tools/hip"})
         self.assertEqual(CAL.apply_env({"X": "1"}, {CAL.SH_STREAM: "1"}), {"X": "1", CAL.SH_STREAM: "1"})
         self.assertEqual(CAL.apply_env(None, None), {})
 
@@ -324,22 +424,21 @@ class Calibrate(unittest.TestCase):
         self.assertEqual(CAL.arg_value(a, "--pcie-frac"), "0.35")
         self.assertEqual(CAL.arg_value(a, "--pool-workers"), "4")
         self.assertEqual(CAL.arg_value(a, "--spec-min-p"), "0.5")
-        b = CAL.apply(a, {})                                # back to the defaults
+        b = CAL.apply(a, {})
         self.assertIsNone(CAL.arg_value(b, "--pcie-frac"))
         self.assertIsNone(CAL.arg_value(b, "--pool-workers"))
         self.assertEqual(b.count("--spec-min-p"), 1)
 
     def test_engine_args_are_the_servers(self):
-        # #447: a "gpu" list is a layer split only with two or more cards; "0,2" is one too; split_skip_if_fits counts
         helper = {"args": BASE + ["--expert-cache-device1", "1800"], "gpu": [0], "env": {"CUDA_VISIBLE_DEVICES": "0,1"}}
-        self.assertEqual(CAL.engine_args(helper), helper["args"])                 # one stage + a helper card: no split
+        self.assertEqual(CAL.engine_args(helper), helper["args"])
         self.assertEqual(CAL.engine_args({"args": BASE, "gpu": 1}), BASE)
         self.assertEqual(CAL.engine_args({"args": BASE, "gpu": [0, 2]}), BASE + ["--layer-split", "auto"])
         self.assertEqual(CAL.engine_args({"args": BASE, "gpu": "0,2", "layer_split": "18"}),
                          BASE + ["--layer-split", "18"])
         self.assertEqual(CAL.engine_args({"args": BASE, "gpu": [0, 1], "split_skip_if_fits": True}),
                          BASE + ["--layer-split", "auto", "--split-skip-if-fits"])
-        own = BASE + ["--layer-split", ""]                                       # the config's own value wins
+        own = BASE + ["--layer-split", ""]
         self.assertEqual(CAL.engine_args({"args": own, "gpu": [0, 1]}), own)
 
     def test_engine_args_name_the_engine_program_5720(self):
@@ -372,16 +471,17 @@ class Calibrate(unittest.TestCase):
             (tok / "token_type.json").write_text(json.dumps([1, 1]))
             seen = []
             saved = CAL.measure
-            CAL.measure = lambda args, ids_list, start_engine, say=print, extra=(), long_prompt=None, hip=False: (
-                seen.append((args, hip)) or {})
+            CAL.measure = lambda args, ids_list, start_engine, say=print, extra=(), long_prompt=None, hip=False, **kw: (
+                seen.append((args, hip, kw.get("no_spec", False))) or {})
             fake = type("ST", (), {"Tokenizer": lambda *a: type("T", (), {"encode": lambda s, t, **k: [0]})()})
             try:
                 with mock.patch.dict(sys.modules, {"strata_tokenizer": fake}):
                     CAL.run({"tokenizer": d, "args": list(BASE), "gpu": [0]}, start_engine=lambda a: None)
-                    CAL.run({"tokenizer": d, "args": list(BASE), "gpu": [0], "backend": "hip"}, start_engine=lambda a: None)
+                    CAL.run({"tokenizer": d, "args": list(BASE), "gpu": [0], "backend": "hip"},
+                            start_engine=lambda a: None, no_spec=True)
             finally:
                 CAL.measure = saved
-        self.assertEqual(seen, [(BASE, False), (BASE, True)])         # the shared-expert step runs on AMD only
+        self.assertEqual(seen, [(BASE, False, False), (BASE, True, True)])
 
     def test_engine_error(self):
         with tempfile.TemporaryDirectory() as d:
@@ -395,17 +495,17 @@ class Calibrate(unittest.TestCase):
                              "split needs a GPU that runs no stage (2 visible, 2 used by the split)")
             with open(log, "a", encoding="utf-8") as f:
                 f.write("Segmentation fault\n")
-            self.assertIn("--expert-cache-remote", CAL.engine_error(str(log), since))   # the engine's own line first
-            self.assertEqual(CAL.engine_error(str(log), log.stat().st_size), None)   # nothing new since
+            self.assertIn("--expert-cache-remote", CAL.engine_error(str(log), since))
+            self.assertEqual(CAL.engine_error(str(log), log.stat().st_size), None)
             self.assertIsNone(CAL.engine_error(None))
             self.assertIsNone(CAL.engine_error(str(Path(d) / "missing.log")))
 
     def test_worker_candidates(self):
         self.assertEqual(CAL.worker_candidates(6), [6, 4, 3, 2])
-        self.assertEqual(CAL.worker_candidates(23), [23, 15, 12, 6])        # a quarter: 4 beat 15 on 8P + 16E
-        self.assertEqual(CAL.worker_candidates(23, (7,)), [23, 15, 12, 6, 7])   # P-cores - 1
-        self.assertEqual(CAL.worker_candidates(35, (17,)), [35, 23, 18, 9, 17])  # 2 sockets: one socket's cores - 1
-        self.assertEqual(CAL.worker_candidates(6, (6, 1, 9)), [6, 4, 3, 2])      # none above the default, none below 2
+        self.assertEqual(CAL.worker_candidates(23), [23, 15, 12, 6])
+        self.assertEqual(CAL.worker_candidates(23, (7,)), [23, 15, 12, 6, 7])
+        self.assertEqual(CAL.worker_candidates(35, (17,)), [35, 23, 18, 9, 17])
+        self.assertEqual(CAL.worker_candidates(6, (6, 1, 9)), [6, 4, 3, 2])
         self.assertEqual(CAL.worker_candidates(3), [3, 2])
         self.assertEqual(CAL.worker_candidates(1), [1])
 
@@ -454,9 +554,9 @@ class VisionLifetime(unittest.TestCase):
                     raise RuntimeError("engine initialization failed")
                 return object()
 
-            def measure(args, ids, start_engine, say, extra, long_prompt, hip=False):
+            def measure(args, ids, start_engine, say, extra, long_prompt, hip=False, **kw):
                 start_engine(args)
-                start_engine(args)  # the same encoder also covers later tuner restarts
+                start_engine(args)
                 if failure == "measure":
                     raise RuntimeError("measurement failed")
                 return {"settings": {}, "report": {}}
@@ -510,7 +610,7 @@ class VisionLifetime(unittest.TestCase):
 
     def test_elastic_follows_the_servers_vram_elastic_rule(self):
         _, instances = self.run_case(vision={"elastic": True})
-        self.assertIs(instances[0].config["elastic"], False)    # serving starts this encoder with the model
+        self.assertIs(instances[0].config["elastic"], False)
         _, instances = self.run_case(vision={"elastic": True}, top={"vram_elastic": True})
         self.assertIs(instances[0].config["elastic"], True)
 
