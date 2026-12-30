@@ -1561,6 +1561,7 @@ void print_usage() {
               << "                 [--host-selector auto|0|1] [--cpu-ffn auto|N] [--suffix auto|0|1]\n"
               << "                 [--draft-k 4|7|8|15] [--prefill-fp8 auto|0|1]\n"
               << "                 [--vision-mode auto|cpu|gpu] [--mmproj-ram 0|1]\n"
+              << "                 [--rank1-adapter PATH] [--rank1-scale FLOAT]\n"
               << "                 [--kv-spill-dir DIR] [--fast-exp2] [--no-tc16]\n"
               << "                 [--profile-ops] [--profile]\n"
               << "                 [--ids CSV_OR_FILE] [--max-tokens N] [--temp T]\n"
@@ -1674,6 +1675,15 @@ int main(int argc, char** argv) {
                     std::cerr << "Unknown --tp value: " << v << " (expected auto, 0, or 1)\n";
                     return 2;
                 }
+            } else if (a == "--rank1-adapter" && i + 1 < argc) {
+                opts.rank1_adapter_path = argv[++i];
+            } else if (a == "--rank1-scale" && i + 1 < argc) {
+                float fv = 1.0f;
+                if (!parse_strict_float(argv[++i], fv)) {
+                    std::cerr << "Invalid --rank1-scale value (expected float)\n";
+                    return 2;
+                }
+                opts.rank1_scale = fv;
             } else if (a == "--gpus" && i + 1 < argc) {
                 opts.gpus = std::stoi(argv[++i]);
             } else if ((a == "--capacity" || a == "--ctx" || a == "--max-context") && i + 1 < argc) {

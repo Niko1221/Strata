@@ -32,6 +32,7 @@
 #include "glimmer_planner.hpp"
 #include "glimmer_prefill70.cuh"
 #include "glimmer_protocol.hpp"
+#include "glimmer_rank1.cuh"
 #include "glimmer_runtime_flags.hpp"
 #include "glimmer_slot_cache.hpp"
 #include "glimmer_suffix.hpp"
@@ -2027,6 +2028,7 @@ struct GlimmerEngine::Impl {
     bool graph_tap_ingest16_tried = false;
     condloop::CondLoopRunner cond_loop;
     bool cond_loop_tried = false;
+    rank1::Rank1Bank rank1_bank;
     cudaGraphExec_t graph_batch_greedy[kBatchBucketCount] = {};
     uint8_t graph_batch_greedy_state[kBatchBucketCount] = {};
     cudaGraphExec_t graph_batch_raw[kBatchBucketCount] = {};
@@ -2535,6 +2537,20 @@ struct GlimmerEngine::Impl {
         // 4. Load target (+ optional DFlash-2 draft) weights with placement options.
         model.load(opts.target_gguf, opts.draft_gguf, opts.gpus, split_override, load_opts);
         tp_active = model.tp_mode;
+        if (!opts.rank1_adapter_path.empty()) {
+            if (tp_active) {
+                throw std::runtime_error("strata-glimmer: --rank1-adapter is not supported in 2-GPU tensor-parallel mode");
+            }
+            rank1::load_rank1_bank(
+                rank1_bank, opts.rank1_adapter_path, model.cfg.n_layers, opts.rank1_scale,
+                [&](int l, bool is_wo, int& dev, int& exp_in, int& exp_out) {
+                    const auto& lw = model.layers[static_cast<size_t>(l)];
+                    dev = lw.device;
+                    const auto& mat = is_wo ? lw.wo : lw.wgate;
+                    exp_in = mat.n_in;
+                    exp_out = mat.n_out;
+                });
+        }
         if (opts.slot_cache_mib > 0) {
             slot_cache.set_budget_mib(opts.slot_cache_mib);
         }
@@ -3547,6 +3563,7 @@ struct GlimmerEngine::Impl {
         }
         cudaSetDevice(0);
         cond_loop.reset();
+        rank1_bank.free_all();
         if (graph_verify16_raw) { cudaGraphDestroy(graph_verify16_raw); graph_verify16_raw = nullptr; }
         if (graph_draft_raw) { cudaGraphDestroy(graph_draft_raw); graph_draft_raw = nullptr; }
         if (graph_tap_ingest16_raw) { cudaGraphDestroy(graph_tap_ingest16_raw); graph_tap_ingest16_raw = nullptr; }
@@ -7014,6 +7031,10 @@ struct GlimmerEngine::Impl {
                 project(w, lw.wgate, w.x_norm, w.attn_gate, T, true);
             }
 
+            if (rank1_bank.has_wgate(l)) {
+                rank1::launch_rank1_add(w.x_norm, nullptr, w.attn_gate, rank1_bank.wgate(l), T, w.stream);
+            }
+
             const bool time_attn = prof_ops_active && ev_op0 && w.dev == 0 && T == prof_op_t_filter;
             if (time_attn) cudaEventRecord(ev_op0.get(), w.stream);
             run_solo_attention(w, l, lw, T, use_rope, sw_win, kv_cap, lkv, lfmt, kv_stacked, attn_scale);
@@ -7057,6 +7078,10 @@ struct GlimmerEngine::Impl {
 
             prof_op_cat = 2;
             project(w, lw.wo, w.attn_out, w.branch, T, reuse_wo);
+            if (rank1_bank.has_wo(l)) {
+                rank1::launch_rank1_add(w.attn_out, reuse_wo ? w.attn_gate : nullptr,
+                                        w.branch, rank1_bank.wo(l), T, w.stream);
+            }
 
             // Post-attention norm (post_norm_eps = 1e-8f) + FFN pre-norm (rms_eps = 1e-5f) + fused Q8_1!
             const bool ffn_in_q8 = !lw.host_ffn.active() && will_use_q8_1_proj(w, lw.wffn_gate, T, false);
@@ -8504,6 +8529,10 @@ struct GlimmerEngine::Impl {
                 kv_buf = w.attn_out;
             }
 
+            if (rank1_bank.has_wgate(l)) {
+                rank1::launch_rank1_add(w.x_norm, nullptr, w.attn_gate, rank1_bank.wgate(l), B, w.stream);
+            }
+
             // QK-norm + RoPE + paged/per-slot-ring KV write.
             kernels::launch_qk_norm_rope_kv_stacked_paged(
                 lfmt, w.q, kv_buf, lw.q_norm.d_ptr, lw.k_norm.d_ptr,
@@ -8543,6 +8572,9 @@ struct GlimmerEngine::Impl {
 
             // Output projection + post-attn residual norm (1e-8f) + FFN pre-norm (1e-5f) + fused Q8_1!
             project(w, lw.wo, w.attn_out, w.branch, B, false, is_batched_decode);
+            if (rank1_bank.has_wo(l)) {
+                rank1::launch_rank1_add(w.attn_out, nullptr, w.branch, rank1_bank.wo(l), B, w.stream);
+            }
             const bool ffn_in_q8 = !lw.host_ffn.active() && will_use_q8_1_proj(w, lw.wffn_gate, B, is_batched_decode);
             const bool ffn_is_w2 = !lw.host_ffn.active() && r4_tiled_ptr(lw.wffn_gate) == nullptr &&
                 w.sm120_w2.supports_decode(lw.wffn_gate.qtype, B, lw.wffn_gate.n_out, lw.wffn_gate.n_in, lw.wffn_gate.d_ptr);
