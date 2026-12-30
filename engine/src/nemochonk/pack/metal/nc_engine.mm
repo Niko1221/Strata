@@ -44,6 +44,9 @@
 #include <vector>
 
 #include "strata/nemochonk/nemochonk_file.hpp"
+#include "ncx_pack.hpp"
+#include "ncx_vision.hpp"
+#include "ncx_vision_cpu.hpp"
 
 namespace iqtab {
 #define GGML_COMMON_IMPL_CPP
@@ -299,11 +302,24 @@ struct Engine {
     id<MTLBuffer> ONES768 = nil;
 
     // scratch
+    static constexpr uint32_t kKvResidentMinCells = 4096u;  // 2x DSA top-k (2048) verify window floor
     uint32_t TMAX = getenv("NC_TMAX") ? uint32_t(atoi(getenv("NC_TMAX"))) : 4096u;
     uint32_t maxctx = 32768;
     uint32_t scores_bq = 256u;
     uint64_t est_base_bytes = 0;
     bool tight_ws = false;
+    int kv_resident_arg = -1;       // -1 = auto, 0 = force eager full maxctx, >0 = bounded resident cells
+    int kv_grow_arg = -1;           // -1 = auto, 0 = force off (--no-kv-grow), 1 = force lazy growth (--kv-grow)
+    bool kv_lazy = false;           // true when lazy grow-on-demand + shrink-on-reset KV is active
+    uint32_t kv_resident_cells = 0; // bounded active/initial KV pool cells when kv_lazy is true
+    uint32_t kv_cap = 0;            // currently allocated KV & SCORES capacity in cells (<= maxctx)
+    uint32_t kv_peak_cap = 0;       // peak allocated KV capacity observed
+    uint32_t kv_grow_count = 0;     // number of lazy growth expansions
+    uint32_t kv_shrink_count = 0;   // number of shrink-on-reset reclamations
+    bool kv_pinned_in_resset = false;
+    bool resset_committed = false;
+    const char* kv_plan_reason = "full KV";
+    std::vector<int> dsa_lids;
 
     // ---- GPU Keep-Alive (ported from engine/metal/src/mtl_rt.mm #6078) ----
     // Prevents macOS from dropping GPU allocation wiring after ~1-5s idle between serve turns (+475 ms TTFT stall).
@@ -384,17 +400,149 @@ struct Engine {
     }
     ~Engine() { stop_keepalive(); }
 
+    static uint64_t proc_phys_footprint_bytes() {
+        task_vm_info_data_t info{};
+        mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+        if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&info), &count) == KERN_SUCCESS) {
+            return uint64_t(info.phys_footprint);
+        }
+        return 0ull;
+    }
+    static uint64_t proc_rss_bytes() {
+        mach_task_basic_info_data_t info{};
+        mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+        if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, reinterpret_cast<task_info_t>(&info), &count) == KERN_SUCCESS) {
+            return uint64_t(info.resident_size);
+        }
+        return 0ull;
+    }
+    static uint32_t compute_scores_bq(uint32_t tmax, uint32_t cap) {
+        const uint64_t max_q_for_256m = (256ull << 20) / std::max<uint64_t>(1ull, uint64_t(cap) * 4ull);
+        return uint32_t(std::max<uint64_t>(1ull, std::min<uint64_t>({uint64_t(tmax), 256ull, max_q_for_256m})));
+    }
+    uint64_t kv_cache_alloc_bytes() const {
+        uint64_t sum = 0;
+        for (const auto& kv : kc) if (kv.second) sum += uint64_t([kv.second length]);
+        for (const auto& kv : vc) if (kv.second) sum += uint64_t([kv.second length]);
+        for (const auto& kv : ikc) if (kv.second) sum += uint64_t([kv.second length]);
+        return sum;
+    }
+    uint64_t scores_alloc_bytes() const {
+        return SCORES ? uint64_t([SCORES length]) : 0ull;
+    }
+    uint64_t kv_total_alloc_bytes() const {
+        return kv_cache_alloc_bytes() + scores_alloc_bytes();
+    }
+    uint64_t est_kv_plus_scores_bytes(uint32_t cap) const {
+        const uint64_t n_dsa = dsa_lids.empty() ? 8ull : uint64_t(dsa_lids.size());
+        const uint64_t kv_b = uint64_t(cap) * n_dsa * (256ull * 2ull + 256ull * 2ull + 128ull * 2ull);
+        const uint64_t sc_b = uint64_t(compute_scores_bq(TMAX, cap)) * uint64_t(cap) * 4ull;
+        return kv_b + sc_b;
+    }
+    void log_kv_startup() const {
+        const uint64_t cur_tot = kv_total_alloc_bytes();
+        const uint64_t cur_kv = kv_cache_alloc_bytes();
+        const uint64_t cur_sc = scores_alloc_bytes();
+        const uint64_t full_tot = est_kv_plus_scores_bytes(maxctx);
+        const uint64_t saved = (full_tot > cur_tot) ? (full_tot - cur_tot) : 0ull;
+        fprintf(stderr,
+                "[nc-metal] kv-resident=%u (%s, maxctx=%u, kv_cap=%u, kv_alloc=%.1f MiB [kv=%.1f + scores=%.1f], "
+                "full=%.1f MiB, saved=%.1f MiB, metal_alloc=%.1f MiB, footprint=%.1f MiB, rss=%.1f MiB)\n",
+                kv_lazy ? kv_resident_cells : 0u, kv_plan_reason, maxctx, kv_cap,
+                double(cur_tot) / 1048576.0, double(cur_kv) / 1048576.0, double(cur_sc) / 1048576.0,
+                double(full_tot) / 1048576.0, double(saved) / 1048576.0,
+                double([dev currentAllocatedSize]) / 1048576.0,
+                double(proc_phys_footprint_bytes()) / 1048576.0,
+                double(proc_rss_bytes()) / 1048576.0);
+    }
+
+    void plan_kv_mode(uint64_t model_bytes) {
+        const uint64_t ws = effective_ws_bytes();
+        int kr = kv_resident_arg;
+        if (kr < 0) {
+            if (const char* e = getenv("NC_KV_RESIDENT")) kr = atoi(e);
+            else if (const char* e2 = getenv("NCX_KV_RESIDENT")) kr = atoi(e2);
+        }
+        int kg = kv_grow_arg;
+        if (kg < 0) {
+            if (const char* e = getenv("NC_KV_GROW")) kg = (atoi(e) != 0) ? 1 : 0;
+            else if (const char* e2 = getenv("NCX_KV_GROW")) kg = (atoi(e2) != 0) ? 1 : 0;
+        }
+        kv_lazy = false;
+        kv_resident_cells = 0;
+        kv_cap = maxctx;
+        kv_plan_reason = "full KV";
+
+        if (maxctx <= kKvResidentMinCells) {
+            kv_plan_reason = "ctx <= 4096 (full KV)";
+            return;
+        }
+        if (kr == 0) {
+            if (kg > 0) {
+                kv_lazy = true;
+                kv_resident_cells = kKvResidentMinCells;
+                kv_cap = kv_resident_cells;
+                kv_plan_reason = "explicit (--kv-grow)";
+            } else {
+                kv_plan_reason = "disabled (--kv-resident 0)";
+            }
+            return;
+        }
+        if (kr > 0) {
+            const uint32_t rounded = (uint32_t(kr) + 255u) & ~255u;
+            const uint32_t cells = std::min<uint32_t>(maxctx, std::max<uint32_t>(kKvResidentMinCells, rounded));
+            if (cells < maxctx) {
+                kv_lazy = true;
+                kv_resident_cells = cells;
+                kv_cap = cells;
+                kv_plan_reason = "explicit (--kv-resident)";
+            } else {
+                kv_resident_cells = maxctx;
+                kv_cap = maxctx;
+                kv_plan_reason = "resident >= ctx (full KV)";
+            }
+            return;
+        }
+        if (kg > 0) {
+            kv_lazy = true;
+            kv_resident_cells = kKvResidentMinCells;
+            kv_cap = kv_resident_cells;
+            kv_plan_reason = "explicit (--kv-grow)";
+            return;
+        }
+        if (kg == 0) {
+            kv_plan_reason = "disabled (--no-kv-grow)";
+            return;
+        }
+        // Auto OOTB: engage bounded lazy KV on long contexts (>= 128K) or tight working set (> 85% ws)
+        const uint64_t need_full = model_bytes + est_scratch_bytes(TMAX, maxctx) + est_kv_bytes(maxctx);
+        const bool tight_full = (ws > 0 && need_full > (ws * 85ull) / 100ull);
+        if (maxctx >= 131072u || tight_full) {
+            uint32_t cells = (ws > 0 && ws < (64ull << 30)) ? 8192u : 16384u;
+            if (tight_full && maxctx <= 16384u) cells = kKvResidentMinCells;
+            cells = std::min<uint32_t>(maxctx, std::max<uint32_t>(kKvResidentMinCells, cells));
+            if (cells < maxctx) {
+                kv_lazy = true;
+                kv_resident_cells = cells;
+                kv_cap = cells;
+                kv_plan_reason = tight_full ? "auto (tight UMA)" : "auto (long-ctx UMA)";
+            }
+        }
+    }
+
     void apply_memory_guard(uint64_t model_bytes) {
+        plan_kv_mode(model_bytes);
         const uint64_t ws = effective_ws_bytes();
         const bool tmax_env = getenv("NC_TMAX") != nullptr;
-        uint64_t need = model_bytes + est_scratch_bytes(TMAX, maxctx) + est_kv_bytes(maxctx);
+        const uint32_t plan_kv_cells = kv_lazy ? kv_resident_cells : maxctx;
+        uint64_t need = model_bytes + est_scratch_bytes(TMAX, plan_kv_cells) + est_kv_bytes(plan_kv_cells);
         if (ws > 0 && !tmax_env && need > (ws * 90ull) / 100ull) {
             const uint32_t old_t = TMAX;
             const uint32_t steps[] = {1024u, 512u, 256u};
             for (uint32_t cand : steps) {
                 if (cand >= TMAX) continue;
                 TMAX = cand;
-                need = model_bytes + est_scratch_bytes(TMAX, maxctx) + est_kv_bytes(maxctx);
+                need = model_bytes + est_scratch_bytes(TMAX, plan_kv_cells) + est_kv_bytes(plan_kv_cells);
                 if (need <= (ws * 90ull) / 100ull) break;
             }
             if (TMAX < old_t) {
@@ -402,12 +550,13 @@ struct Engine {
                         double(ws) / double(1ull << 30), double(model_bytes) / double(1ull << 30), old_t, TMAX);
             }
         }
-        if (ws > 0 && need > (ws * 96ull) / 100ull && maxctx > 8192u) {
+        if (!kv_lazy && ws > 0 && need > (ws * 96ull) / 100ull && maxctx > 8192u) {
             const uint32_t old_ctx = maxctx;
             while (maxctx > 8192u && need > (ws * 96ull) / 100ull) {
                 maxctx = std::max<uint32_t>(8192u, maxctx / 2u);
                 need = model_bytes + est_scratch_bytes(TMAX, maxctx) + est_kv_bytes(maxctx);
             }
+            kv_cap = maxctx;
             if (maxctx < old_ctx) {
                 fprintf(stderr, "[metal] working set %.2f GiB: stepping down context %u -> %u to avoid Metal OOM\n",
                         double(ws) / double(1ull << 30), old_ctx, maxctx);
@@ -468,6 +617,37 @@ struct Engine {
     std::map<int, id<MTLBuffer>> kc, vc, ikc;
     std::map<int, int> gdp_idx;
     id<MTLBuffer> CONVALL = nil, RECALL = nil, CHIST = nil, RHIST = nil;
+    // #11505: macOS Metal Pixtral Vision encoder (portable CPU path -> shared Metal embedding patch buffer)
+    std::unique_ptr<ncx::Pack> vis_pack;
+    std::unique_ptr<ncxv::CpuVision> vis_cpu;
+    bool vis_ok = false;
+    id<MTLBuffer> IMG_EMB = nil, IMG_ROWS = nil;
+    uint32_t img_patch_cap = 0, img_patch_n = 0;
+
+    bool load_vision(const std::string& path, std::string& err) {
+        vis_ok = false;
+        vis_pack.reset(new ncx::Pack());
+        if (!vis_pack->open(path, err)) { vis_pack.reset(); return false; }
+        vis_cpu.reset(new ncxv::CpuVision());
+        vis_cpu->round_bf16 = false;  // match ncx default fp32_activations=true precision
+        if (!vis_cpu->load(*vis_pack, err)) { vis_cpu.reset(); vis_pack.reset(); return false; }
+        vis_ok = true;
+        fprintf(stderr, "[metal] vision loaded: %s (CPU %.1f MiB, %d threads)\n",
+                path.c_str(), double(vis_cpu->ram_bytes()) / 1048576.0, vis_cpu->pool ? vis_cpu->pool->size() : 1);
+        return true;
+    }
+
+    void set_img_patches(const std::vector<float>& embs, const std::vector<uint32_t>& rows) {
+        img_patch_n = uint32_t(rows.size());
+        if (img_patch_n == 0) return;
+        if (img_patch_n > img_patch_cap) {
+            img_patch_cap = std::max<uint32_t>(img_patch_n, 256u);
+            IMG_EMB = [dev newBufferWithLength:size_t(img_patch_cap) * 3072u * sizeof(float) options:MTLResourceStorageModeShared];
+            IMG_ROWS = [dev newBufferWithLength:size_t(img_patch_cap) * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+        }
+        memcpy([IMG_EMB contents], embs.data(), size_t(img_patch_n) * 3072u * sizeof(float));
+        memcpy([IMG_ROWS contents], rows.data(), size_t(img_patch_n) * sizeof(uint32_t));
+    }
 
     void init_e8f_and_iq_tables(const uint8_t* e8p_src_2048) {
         if (!E8F) E8F = nb(2048u + sizeof(HostDeviceIqTables));
@@ -1102,7 +1282,9 @@ struct Engine {
             [resset commit];
             [resset requestResidency];
             [q addResidencySet:resset];
+            resset_committed = true;
         }
+        log_kv_startup();
         return true;
     }
 
@@ -1192,7 +1374,9 @@ struct Engine {
             [resset commit];
             [resset requestResidency];
             [q addResidencySet:resset];
+            resset_committed = true;
         }
+        log_kv_startup();
         return true;
     }
 
@@ -1308,11 +1492,201 @@ struct Engine {
         return b;
     }
 
+    id<MTLBuffer> alloc_kv_buf(size_t bytes) {
+        if (bytes == 0 || uint64_t(bytes) > uint64_t([dev maxBufferLength])) return nil;
+        return [dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+    }
+
+    uint32_t kv_target_cap_for(uint32_t need_cells) const {
+        if (!kv_lazy) return maxctx;
+        uint32_t cap = std::max<uint32_t>(kv_resident_cells, kKvResidentMinCells);
+        while (cap < need_cells && cap < maxctx) {
+            const uint32_t step = std::min<uint32_t>(cap, 65536u);
+            cap = (cap > maxctx - step) ? maxctx : (cap + step);
+        }
+        return std::min<uint32_t>(maxctx, cap);
+    }
+
+    bool kv_reallocate_to(uint32_t new_cap, uint32_t copy_cells, bool log_event, const char* tag) {
+        if (new_cap == kv_cap && SCORES != nil && !kc.empty()) return true;
+        if (new_cap == 0u || new_cap > maxctx) return false;
+        const double t0 = now_s();
+        const uint32_t old_cap = kv_cap;
+        const uint64_t old_bytes = kv_total_alloc_bytes();
+        const uint32_t new_scores_bq = compute_scores_bq(TMAX, new_cap);
+        const size_t new_scores_bytes = size_t(new_scores_bq) * size_t(new_cap) * 4u;
+        const size_t new_k_bytes = size_t(new_cap) * 256u * 2u;
+        const size_t new_v_bytes = size_t(new_cap) * 256u * 2u;
+        const size_t new_ik_bytes = size_t(new_cap) * 128u * 2u;
+
+        // 1) Allocate all replacement buffers first so failure leaves live buffers intact.
+        id<MTLBuffer> new_scores = alloc_kv_buf(new_scores_bytes);
+        if (!new_scores) return false;
+        std::map<int, id<MTLBuffer>> new_kc, new_vc, new_ikc;
+        for (int lid : dsa_lids) {
+            id<MTLBuffer> bk = alloc_kv_buf(new_k_bytes);
+            id<MTLBuffer> bv = alloc_kv_buf(new_v_bytes);
+            id<MTLBuffer> bik = alloc_kv_buf(new_ik_bytes);
+            if (!bk || !bv || !bik) return false;
+            new_kc[lid] = bk;
+            new_vc[lid] = bv;
+            new_ikc[lid] = bik;
+        }
+
+        // 2) Copy valid prefix [0, ncopy) via GPU BlitCommandEncoder on the same command queue `q`.
+        //    Submitting on `q` and waiting drains any in-flight pipelined decode CB (e.g. `prev` in submit_decode)
+        //    strictly before copying or releasing old buffers — 100% race-free.
+        const uint32_t ncopy = std::min<uint32_t>(copy_cells, std::min<uint32_t>(old_cap, new_cap));
+        if (!kc.empty()) {
+            @autoreleasepool {
+                id<MTLCommandBuffer> cb = [q commandBuffer];
+                if (ncopy > 0u) {
+                    id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+                    const size_t ck = size_t(ncopy) * 256u * 2u;
+                    const size_t cv = size_t(ncopy) * 256u * 2u;
+                    const size_t cik = size_t(ncopy) * 128u * 2u;
+                    for (int lid : dsa_lids) {
+                        [bl copyFromBuffer:kc[lid] sourceOffset:0 toBuffer:new_kc[lid] destinationOffset:0 size:ck];
+                        [bl copyFromBuffer:vc[lid] sourceOffset:0 toBuffer:new_vc[lid] destinationOffset:0 size:cv];
+                        [bl copyFromBuffer:ikc[lid] sourceOffset:0 toBuffer:new_ikc[lid] destinationOffset:0 size:cik];
+                    }
+                    [bl endEncoding];
+                }
+                touch_commit();
+                [cb commit];
+                [cb waitUntilCompleted];
+                touch_commit();
+                if ([cb error]) {
+                    fprintf(stderr, "[nc-metal] %s blit error: %s\n", tag, [[[cb error] localizedDescription] UTF8String]);
+                    return false;
+                }
+            }
+            cur_cb = nil;
+        }
+
+        // 3) Synchronize with keep-alive thread & residency set, swap buffers, and drop all old references
+        //    so ARC immediately reclaims the old MTLBuffers.
+        const bool pin_new = !tight_ws && (!kv_lazy || new_cap <= kv_resident_cells);
+        @autoreleasepool {
+            std::lock_guard<std::mutex> lk_ka(ka_mu);
+            std::vector<id<MTLBuffer>> old_bufs;
+            old_bufs.reserve(dsa_lids.size() * 3u + 1u);
+            if (SCORES) old_bufs.push_back(SCORES);
+            for (int lid : dsa_lids) {
+                auto ik = kc.find(lid); if (ik != kc.end() && ik->second) old_bufs.push_back(ik->second);
+                auto iv = vc.find(lid); if (iv != vc.end() && iv->second) old_bufs.push_back(iv->second);
+                auto ii = ikc.find(lid); if (ii != ikc.end() && ii->second) old_bufs.push_back(ii->second);
+            }
+
+            if (@available(macOS 15.0, *)) {
+                if (resset) {
+                    if (kv_pinned_in_resset) {
+                        for (id<MTLBuffer> ob : old_bufs) [resset removeAllocation:ob];
+                    }
+                    if (pin_new) {
+                        [resset addAllocation:new_scores];
+                        for (int lid : dsa_lids) {
+                            [resset addAllocation:new_kc[lid]];
+                            [resset addAllocation:new_vc[lid]];
+                            [resset addAllocation:new_ikc[lid]];
+                        }
+                    }
+                    if (resset_committed) {
+                        [resset commit];
+                    }
+                }
+            }
+
+            {
+                std::lock_guard<std::mutex> lk(ka_buf_mu);
+                if (!old_bufs.empty()) {
+                    ka_bufs.erase(
+                        std::remove_if(ka_bufs.begin(), ka_bufs.end(), [&](id<MTLBuffer> x) {
+                            for (id<MTLBuffer> ob : old_bufs) if (x == ob) return true;
+                            return false;
+                        }),
+                        ka_bufs.end());
+                }
+                if (pin_new) {
+                    ka_bufs.push_back(new_scores);
+                    for (int lid : dsa_lids) {
+                        ka_bufs.push_back(new_kc[lid]);
+                        ka_bufs.push_back(new_vc[lid]);
+                        ka_bufs.push_back(new_ikc[lid]);
+                    }
+                }
+            }
+
+            SCORES = new_scores;
+            scores_bq = new_scores_bq;
+            kc.swap(new_kc);
+            vc.swap(new_vc);
+            ikc.swap(new_ikc);
+            kv_cap = new_cap;
+            kv_pinned_in_resset = (resset != nil) && pin_new;
+            for (auto& fl : flayers) {
+                if (fl.has_mix && !fl.is_gdp) {
+                    fl.kc_b = kc[fl.lid];
+                    fl.vc_b = vc[fl.lid];
+                    fl.ikc_b = ikc[fl.lid];
+                }
+            }
+            old_bufs.clear();
+            new_kc.clear();
+            new_vc.clear();
+            new_ikc.clear();
+            new_scores = nil;
+        }
+
+        if (log_event) {
+            const uint64_t new_bytes = kv_total_alloc_bytes();
+            const double delta_mib = (double(int64_t(new_bytes) - int64_t(old_bytes))) / 1048576.0;
+            fprintf(stderr,
+                    "[nc-metal] %s: %u -> %u cells (copied=%u, kv_alloc=%.1f MiB [%+.1f MiB], pinned=%s, "
+                    "metal_alloc=%.1f MiB, footprint=%.1f MiB, %.2f ms)\n",
+                    tag, old_cap, new_cap, ncopy, double(new_bytes) / 1048576.0, delta_mib,
+                    kv_pinned_in_resset ? "yes" : "no",
+                    double([dev currentAllocatedSize]) / 1048576.0,
+                    double(proc_phys_footprint_bytes()) / 1048576.0,
+                    (now_s() - t0) * 1e3);
+        }
+        return true;
+    }
+
+    bool ensure_kv_capacity(uint32_t need_cells, uint32_t valid_cells) {
+        if (need_cells <= kv_cap) return true;
+        if (need_cells > maxctx) {
+            fprintf(stderr, "[nc-metal] ERROR: requested KV position %u exceeds maxctx=%u\n", need_cells, maxctx);
+            return false;
+        }
+        const uint32_t new_cap = kv_target_cap_for(need_cells);
+        if (!kv_reallocate_to(new_cap, valid_cells, /*log_event=*/true, "kv-grow")) {
+            fprintf(stderr, "[nc-metal] ERROR: failed to grow KV cache %u -> %u cells (need=%u)\n", kv_cap, new_cap, need_cells);
+            return false;
+        }
+        ++kv_grow_count;
+        if (kv_cap > kv_peak_cap) kv_peak_cap = kv_cap;
+        return true;
+    }
+
+    bool kv_prepare_for_restore(uint32_t use_len) {
+        if (use_len > maxctx) return false;
+        if (use_len > kv_cap) {
+            return ensure_kv_capacity(use_len, 0u);
+        }
+        if (kv_lazy && kv_cap > kv_resident_cells) {
+            const uint32_t target = kv_target_cap_for(use_len);
+            if (target < kv_cap) {
+                if (kv_reallocate_to(target, 0u, /*log_event=*/true, "kv-shrink")) {
+                    ++kv_shrink_count;
+                }
+            }
+        }
+        return true;
+    }
+
     bool alloc_scratch(std::string& err) {
         const size_t T = TMAX;
-        // Cap SCORES scratch to <= 256 MiB across 128K..1M+ context windows
-        const uint64_t max_q_for_256m = (256ull << 20) / std::max<uint64_t>(1ull, uint64_t(maxctx) * 4ull);
-        scores_bq = uint32_t(std::max<uint64_t>(1ull, std::min<uint64_t>({uint64_t(TMAX), 256ull, max_q_for_256m})));
         Sa = nb(T * 3 * 3072 * 4); Sb = nb(T * 3 * 3072 * 4);
         X = nb(T * 3072 * 4); XH = nb(T * 3072 * 4); XS = nb(T * 3072 * 4);
         PROJ = nb(T * 18528 * 4); CO = nb(T * 16896 * 4);
@@ -1320,7 +1694,7 @@ struct Engine {
         OG = nb(T * 1536 * 4); U = nb(T * 1536 * 4); UH = nb(T * 1536 * 4); UPD = nb(T * 3072 * 4);
         QB = nb(T * 4096 * 4); KB = nb(T * 256 * 4); VB = nb(T * 256 * 4); IKR = nb(T * 128 * 4);
         QIN = nb(T * 3072 * 4); QI = nb(T * 512 * 4); WI = nb(T * 4 * 4);
-        SEL = nb(T * 2048 * 4); SCORES = nb(size_t(scores_bq) * size_t(maxctx) * 4u); ATT = nb(T * 4096 * 4); ATTH = nb(T * 4096 * 4);
+        SEL = nb(T * 2048 * 4); ATT = nb(T * 4096 * 4); ATTH = nb(T * 4096 * 4);
         RL = nb(T * 512 * 4); IDX = nb(T * 10 * 4); WGT = nb(T * 10 * 4);
         ZIN = nb(T * 768 * 4); ZINH = nb(T * 768 * 4);
         HQ = nb((T * 10 + 8) * 4096 * 4); AQ = nb((T * 10 + 8) * 4096 * 4); AHQ = nb((T * 10 + 8) * 4096 * 4); YQ = nb(T * 10 * 768 * 4);
@@ -1330,20 +1704,22 @@ struct Engine {
         MCNT = nb(512 * 4); MCUR = nb(512 * 4); MOFF = nb(513 * 4); MMETA = nb(16);
         MTILES = nb((size_t(512) + T * 10) * 16); MORD = nb(size_t(T) * 10 * 4);
         IDS = nb(T * 4); LOGITS = nb(size_t(8) * 262144 * 4); PV = nb(512 * 4); PI = nb(512 * 4); OUTTOK = nb(64);
+        dsa_lids.clear();
         for (int lid : lids) {
             const std::string pf = attn_pf(lid);
             if (tens.count(pf + "w_gdp_in.weight") || tens.count(pf + "wgate.weight")) {
                 gdp_idx[lid] = int(gdp_idx.size());
             } else if (tens.count(pf + "wq.weight")) {
-                kc[lid] = nb(size_t(maxctx) * 256 * 2);
-                vc[lid] = nb(size_t(maxctx) * 256 * 2);
-                ikc[lid] = nb(size_t(maxctx) * 128 * 2);
-                if (!kc[lid] || !vc[lid] || !ikc[lid]) {
-                    err = "KV/indexer cache allocation failed for maxctx=" + std::to_string(maxctx);
-                    return false;
-                }
+                dsa_lids.push_back(lid);
             }
         }
+        const uint32_t init_cap = (kv_cap > 0u) ? std::min<uint32_t>(kv_cap, maxctx) : maxctx;
+        kv_cap = 0u;
+        if (!kv_reallocate_to(init_cap, 0u, /*log_event=*/false, "kv-init")) {
+            err = "KV/indexer cache allocation failed for kv_cap=" + std::to_string(init_cap);
+            return false;
+        }
+        kv_peak_cap = kv_cap;
         CONVALL = nb(std::max<size_t>(1, gdp_idx.size()) * 16896 * 3 * 4);
         RECALL = nb(std::max<size_t>(1, gdp_idx.size()) * 196608 * 4);
         if (!Sa || !LOGITS || !SCORES || !CONVALL || !RECALL) { err = "scratch allocation failed"; return false; }
@@ -1355,6 +1731,11 @@ struct Engine {
         chain_ids = false;
         memset([CONVALL contents], 0, [CONVALL length]);
         memset([RECALL contents], 0, [RECALL length]);
+        if (kv_lazy && kv_cap > kv_resident_cells) {
+            if (kv_reallocate_to(kv_resident_cells, 0u, /*log_event=*/true, "kv-shrink")) {
+                ++kv_shrink_count;
+            }
+        }
     }
 
     id<MTLComputePipelineState> P(const char* name) {
@@ -1716,6 +2097,13 @@ struct Engine {
             set_u32(te.fwht ? 1 : 0, 5);
             [E dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(384, 1, 1)];
         }
+        if (img_patch_n > 0 && IMG_EMB != nil && IMG_ROWS != nil) {
+            PSO_SET("nc_embed_patch_img");
+            [E setBuffer:IMG_EMB offset:0 atIndex:0];
+            [E setBuffer:IMG_ROWS offset:0 atIndex:1];
+            [E setBuffer:Sa offset:0 atIndex:2];
+            [E dispatchThreadgroups:MTLSizeMake(img_patch_n, 1, 1) threadsPerThreadgroup:MTLSizeMake(384, 1, 1)];
+        }
         id<MTLBuffer> a = Sa, b = Sb;
         int nblk = 0;
         bool x_ready = false;  // X / XH already hold the next block-input read (produced by the preceding write_read)
@@ -1896,7 +2284,7 @@ struct Engine {
             gemv(T_(pf + "indexer.wq_b.weight"), QIN, 0, 3072, QI, 0, 512, T, false, true);
             gemv(T_(pf + "indexer.weights_proj.weight"), X, 0, 3072, WI, 0, 4, T, false, true);
             const uint32_t qfirst = (2048u > pos0 + 1u) ? (2048u - pos0 - 1u) : 0u;  // first chunk-local query with n > 2048
-            const uint32_t nstride = maxctx;
+            const uint32_t nstride = kv_cap;
             for (uint32_t q0 = qfirst; q0 < T;) {
                 const uint32_t bq = std::min<uint32_t>(T - q0, scores_bq);
                 PSO_SET("nc_dsa_scores");
@@ -2401,7 +2789,7 @@ struct Engine {
 
     void dsa_select_buf(id<MTLBuffer> ikc_b, uint32_t T, uint32_t pos0, id<MTLBuffer> qi, size_t qioff, id<MTLBuffer> wi, size_t wioff) {
         const uint32_t qfirst = (2048u > pos0 + 1u) ? (2048u - pos0 - 1u) : 0u;
-        const uint32_t nstride = maxctx;
+        const uint32_t nstride = kv_cap;
         for (uint32_t q0 = qfirst; q0 < T;) {
             const uint32_t bq = std::min<uint32_t>(T - q0, scores_bq);
             PSO_SET("nc_dsa_scores");
@@ -2759,6 +3147,13 @@ struct Engine {
             set_u32(t_embed.code, 4);
             set_u32(t_embed.fwht ? 1 : 0, 5);
             [E dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(384, 1, 1)];
+        }
+        if (img_patch_n > 0 && IMG_EMB != nil && IMG_ROWS != nil) {
+            PSO_SET("nc_embed_patch_img");
+            [E setBuffer:IMG_EMB offset:0 atIndex:0];
+            [E setBuffer:IMG_ROWS offset:0 atIndex:1];
+            [E setBuffer:Sa offset:0 atIndex:2];
+            [E dispatchThreadgroups:MTLSizeMake(img_patch_n, 1, 1) threadsPerThreadgroup:MTLSizeMake(384, 1, 1)];
         }
         id<MTLBuffer> a = Sa, b = Sb;
         const size_t nb_ = flayers.size();
@@ -3563,6 +3958,7 @@ struct Engine {
     // One suffix-lookup verify round (zero MTP draft-head cost!): restores GDP state, optionally catches up MTP KV ring,
     // and verifies IDS[0..k_look] in a single zero-sync command buffer.
     void run_lookup_verify_round(uint32_t Tc, uint32_t Lm, uint32_t pos, uint32_t k_look, bool catchup_mtp, bool want_argmax = true) {
+        if (!ensure_kv_capacity(pos + k_look + 1u, pos)) exit(6);
         run_cb([&]() {
             if (catchup_mtp) encode_mtp_flush_ctx();
             encode_restore_state();
@@ -3576,6 +3972,7 @@ struct Engine {
     // otherwise fuses catch-up + drafts + verify into a single zero-sync command buffer!
     uint32_t run_spec_round(uint32_t Tc, uint32_t Lm, uint32_t pos, uint32_t max_k, int eos_id = 2, bool want_argmax = true) {
         max_k = std::max(1u, std::min(max_k, 3u));
+        if (!ensure_kv_capacity(pos + max_k + 1u, pos)) exit(6);
         const bool adaptive = (max_k >= 2u && mtp_dcut > 0.0f && mtp_use_proxy && PROXY_CODES != nil);
         if (!adaptive) {
             run_cb([&]() {
@@ -3664,6 +4061,7 @@ struct Engine {
                 fprintf(stderr, "command buffer error: %s\n", [[[cur_cb error] localizedDescription] UTF8String]);
                 exit(5);
             }
+            cur_cb = nil;
             prof_collect();
             return now_s() - t0;
         }
@@ -3673,6 +4071,7 @@ struct Engine {
     int tok_slot = 0;
     bool chain_ids = false;
     id<MTLCommandBuffer> submit_decode(uint32_t pos0, int slot) {
+        if (!ensure_kv_capacity(pos0 + 1u, pos0)) exit(6);
         @autoreleasepool {
             tok_slot = slot;
             chain_ids = true;
@@ -3683,6 +4082,7 @@ struct Engine {
             E = nil;
             chain_ids = false;
             id<MTLCommandBuffer> cb = cur_cb;
+            cur_cb = nil;
             touch_commit();
             [cb commit];
             return cb;
@@ -3691,6 +4091,7 @@ struct Engine {
 
     // run one forward pass synchronously
     double run(uint32_t T, uint32_t pos0, uint32_t lrow0, uint32_t nlog, bool want_argmax) {
+        if (!ensure_kv_capacity(pos0 + T, pos0)) exit(6);
         @autoreleasepool {
             cur_cb = [q commandBuffer];
             E = new_encoder();
@@ -3707,6 +4108,7 @@ struct Engine {
                 fprintf(stderr, "command buffer error: %s\n", [[[cur_cb error] localizedDescription] UTF8String]);
                 exit(5);
             }
+            cur_cb = nil;
             prof_collect();
             return now_s() - t0;
         }
@@ -4385,6 +4787,10 @@ static size_t metal_park_save(const Engine& eng, MetalParkedConv& p, const std::
 static size_t metal_park_restore(Engine& eng, const MetalParkedConv& p, const MetalCkpt* ck, ServeSpec& ss) {
     const size_t total_len = p.toks.size();
     const size_t use_len = ck ? ck->toks.size() : total_len;
+    if (!eng.kv_prepare_for_restore(uint32_t(use_len))) {
+        fprintf(stderr, "[nc-metal] ERROR: failed to prepare KV capacity for parked conv restore (%zu tokens)\n", use_len);
+        return 0;
+    }
     const size_t src_k = total_len * 256u * 2u;
     const size_t src_v = total_len * 256u * 2u;
     const size_t src_ik = total_len * 128u * 2u;
@@ -4545,11 +4951,52 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
         spec_label = "dmtp5-k" + std::to_string(k_greedy) + (spec_sampled_on ? "-sampled" : "-greedy");
         if (lookup_on) spec_label += "+lookup";
     }
-    printf("INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=metal gpus=1 blocks=%zu vocab=262144 chunk=%u vram_experts=14336/14336 mtp=%d spec=%s pack=%s prefix_cache=%d conversation_cache_mib=%d conversation_cache_slots=%d\n",
+    printf("INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=metal gpus=1 blocks=%zu vocab=262144 chunk=%u vram_experts=14336/14336 mtp=%d spec=%s pack=%s images=%d prefix_cache=%d conversation_cache_mib=%d conversation_cache_slots=%d kv_resident=%u\n",
            eng.lids.size(), eng.TMAX, (spec_on && !spec_force_off) ? 1 : 0, spec_label.c_str(), pack_name.c_str(),
-           prefix_cache ? 1 : 0, conv_on ? conv_cache_mib : 0, conv_on ? conv_cache_slots : 0);
+           eng.vis_ok ? 1 : 0, prefix_cache ? 1 : 0, conv_on ? conv_cache_mib : 0, conv_on ? conv_cache_slots : 0,
+           eng.kv_lazy ? eng.kv_resident_cells : 0u);
     printf("READY %u stop hold\n", ctx);
     fflush(stdout);
+    struct MetalImgEmbEntry {
+        uint64_t hash = 0, bytes = 0, used = 0;
+        int n_tokens = 0;
+        std::vector<uint16_t> emb;
+    };
+    std::vector<MetalImgEmbEntry> img_cache;
+    size_t img_cache_bytes = 0;
+    uint64_t img_cache_clock = 0;
+    auto pct_decode = [](const std::string& s) -> std::string {
+        std::string out;
+        out.reserve(s.size());
+        auto hex = [](char c) -> int {
+            if (c >= '0' && c <= '9') return c - '0';
+            if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+            if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+            return -1;
+        };
+        for (size_t i = 0; i < s.size(); ++i) {
+            if (s[i] == '%' && i + 2 < s.size()) {
+                int hi = hex(s[i + 1]), lo = hex(s[i + 2]);
+                if (hi >= 0 && lo >= 0) { out.push_back(char((hi << 4) | lo)); i += 2; continue; }
+            }
+            out.push_back(s[i]);
+        }
+        return out;
+    };
+    auto hash_file = [](const std::string& path, uint64_t& h, uint64_t& nbytes) -> bool {
+        FILE* f = fopen(path.c_str(), "rb");
+        if (!f) return false;
+        h = 14695981039346656037ull;
+        nbytes = 0;
+        uint8_t buf[65536];
+        size_t r = 0;
+        while ((r = fread(buf, 1, sizeof(buf), f)) > 0) {
+            nbytes += r;
+            for (size_t i = 0; i < r; ++i) { h ^= buf[i]; h *= 1099511628211ull; }
+        }
+        fclose(f);
+        return true;
+    };
     std::vector<int> cached;  // tokens whose effect is in the engine state
     int live_prompt_len = 0;
     std::vector<MetalCkpt> cks;
@@ -4648,6 +5095,7 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
         SamplerCfg sc;
         int hold_n = -1, hold_id = -1;
         bool prefill_only = false;
+        std::vector<std::string> image_paths;
         std::string idstr;
         auto parse_hold = [](const std::string& val, int& out_n, int& out_id) -> bool {
             const size_t colon = val.find(':');
@@ -4684,6 +5132,7 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
                 if (endp != v.c_str() && *endp == '\0') { sc.seed = uint64_t(uv); sc.has_seed = true; }
             }
             else if (k == "prefill") prefill_only = atoi(v.c_str()) != 0;
+            else if (k == "image") image_paths.push_back(pct_decode(v));
             else if (k == "hold") parse_hold(v, hold_n, hold_id);
         }
         std::vector<int> ids;
@@ -4702,18 +5151,106 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
         if (n == 0) { printf("ERR empty prompt\n"); fflush(stdout); continue; }
         if (n + 1 >= ctx) { printf("ERR prompt of %u tokens does not fit the %u-token context\n", n, ctx); fflush(stdout); continue; }
         max_new = std::min<int>(max_new, int(ctx) - int(n) - 1);
+        // #11505: encode any attached images on CPU via portable Pixtral encoder (with LRU cache + STOP cancellation)
+        std::vector<uint16_t> all_img_bf16;
+        std::vector<int> img_slot_of_pos;
+        const bool has_img = !image_paths.empty();
+        eng.img_patch_n = 0;
+        if (has_img) {
+            if (!eng.vis_ok || !eng.vis_cpu) {
+                printf("ERR images_not_enabled (start with --vision PACK)\n");
+                fflush(stdout);
+                continue;
+            }
+            bool img_cancelled = false, img_failed = false;
+            std::string img_err;
+            auto cancel_cb = [&]() -> bool {
+                if (lq.take_stop()) { img_cancelled = true; return true; }
+                return img_cancelled;
+            };
+            int total_img_toks = 0;
+            for (const auto& ipath : image_paths) {
+                if (cancel_cb()) break;
+                uint64_t fh = 0, fb = 0;
+                const bool have_h = hash_file(ipath, fh, fb);
+                bool hit = false;
+                if (have_h) {
+                    for (auto& ce : img_cache) {
+                        if (ce.hash == fh && ce.bytes == fb) {
+                            ce.used = ++img_cache_clock;
+                            all_img_bf16.insert(all_img_bf16.end(), ce.emb.begin(), ce.emb.end());
+                            total_img_toks += ce.n_tokens;
+                            hit = true;
+                            break;
+                        }
+                    }
+                }
+                if (hit) continue;
+                std::vector<float> chw;
+                int ih = 0, iw = 0;
+                if (!ncx_load_image_rgb(ipath, 0, 0, chw, &ih, &iw, 1540)) {
+                    img_failed = true; img_err = "cannot_decode_image"; break;
+                }
+                std::vector<uint16_t> out_bf16;
+                double ms[4] = {};
+                if (!eng.vis_cpu->encode(chw.data(), ih, iw, out_bf16, ms, img_err, cancel_cb)) {
+                    if (!img_cancelled) img_failed = true;
+                    break;
+                }
+                const int n_tok = int(out_bf16.size() / 3072u);
+                total_img_toks += n_tok;
+                all_img_bf16.insert(all_img_bf16.end(), out_bf16.begin(), out_bf16.end());
+                if (have_h && !out_bf16.empty()) {
+                    const size_t eb = out_bf16.size() * sizeof(uint16_t);
+                    while ((img_cache.size() >= 16u || img_cache_bytes + eb > (128ull << 20)) && !img_cache.empty()) {
+                        size_t vic = 0;
+                        for (size_t i = 1; i < img_cache.size(); ++i)
+                            if (img_cache[i].used < img_cache[vic].used) vic = i;
+                        img_cache_bytes -= img_cache[vic].emb.size() * sizeof(uint16_t);
+                        img_cache.erase(img_cache.begin() + long(vic));
+                    }
+                    if (eb <= (128ull << 20)) {
+                        MetalImgEmbEntry ce;
+                        ce.hash = fh; ce.bytes = fb; ce.used = ++img_cache_clock;
+                        ce.n_tokens = n_tok; ce.emb = std::move(out_bf16);
+                        img_cache_bytes += eb;
+                        img_cache.push_back(std::move(ce));
+                    }
+                }
+            }
+            if (img_cancelled) {
+                printf("DONE 0 %u 0.0 0.0 stopped 0 0 0\n", n);
+                fflush(stdout);
+                continue;
+            }
+            if (img_failed) {
+                printf("ERR image_failed: %s\n", img_err.empty() ? "encode_error" : img_err.c_str());
+                fflush(stdout);
+                continue;
+            }
+            img_slot_of_pos.assign(n, -1);
+            int cur_img_tok = 0;
+            for (uint32_t i = 0; i < n; ++i) {
+                if (ids[i] == 10) img_slot_of_pos[i] = cur_img_tok++;
+            }
+            if (cur_img_tok != total_img_toks) {
+                printf("ERR image_token_mismatch (prompt=%d encoded=%d)\n", cur_img_tok, total_img_toks);
+                fflush(stdout);
+                continue;
+            }
+        }
         // Prefix reuse (#11148): pick the longest matching state among live KV, in-session GDP checkpoints,
         // and host-RAM parked conversations (always leaving >= 1 token to prefill for logits).
         uint32_t reused = 0;
         size_t live_match = 0;
-        if (prefix_cache && !cached.empty() && cached.size() < ids.size()) {
+        if (prefix_cache && !has_img && !cached.empty() && cached.size() < ids.size()) {
             if (metal_lcp(cached, ids, cached.size()) == cached.size()) live_match = cached.size();
         }
         MetalCkpt* best_ck = nullptr;
         MetalParkedConv* best_parked = nullptr;
         const MetalCkpt* best_parked_ck = nullptr;
         size_t best_parked_len = 0;
-        if (prefix_cache) {
+        if (prefix_cache && !has_img) {
             for (auto& c : cks) {
                 const size_t pc = c.toks.size();
                 if (pc >= ids.size()) continue;
@@ -4827,6 +5364,23 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
                 if (to4k < T) T = to4k;
             }
             memcpy([eng.IDS contents], ids.data() + pos, T * 4);
+            if (has_img) {
+                std::vector<float> patch_embs;
+                std::vector<uint32_t> patch_rows;
+                for (uint32_t r = 0; r < T; ++r) {
+                    const int slot = img_slot_of_pos[pos + r];
+                    if (slot >= 0) {
+                        patch_rows.push_back(r);
+                        const uint16_t* src = all_img_bf16.data() + size_t(slot) * 3072u;
+                        const size_t base = patch_embs.size();
+                        patch_embs.resize(base + 3072u);
+                        for (size_t e = 0; e < 3072u; ++e) patch_embs[base + e] = ncxv::bf16_to_f(src[e]);
+                    }
+                }
+                eng.set_img_patches(patch_embs, patch_rows);
+            } else {
+                eng.img_patch_n = 0;
+            }
             const bool last = (pos + T == n);
             const bool ckpt_here = prefix_cache && !last && (((pos + T) % 4096u == 0u) || (pre_tail > 0u && pos + T == pre_tail));
             const bool ckpt_mtp_ok = use_spec && ckpt_here && (pos + T - 1u >= first_cell);
@@ -4869,6 +5423,7 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
             fflush(stdout);
             if (!last && lq.take_stop()) { stopped = true; break; }
         }
+        eng.img_patch_n = 0;
         if (use_spec) {
             eng.save_h = false;
             eng.fuse_max_t = saved_fuse;
@@ -5199,18 +5754,21 @@ int main(int argc, char** argv) {
     int gen = 16;
     uint32_t ctx = 32768;
     bool all_logits = false;
-    std::string trace_path, bench_name; int max_blocks = 1000; uint32_t gemm_min = 16, bench_m = 512, fuse_max = 8, draft_k = 2, golden_chunk = 8; bool user_draft_k = false; std::string spec_pack; bool no_mps = false, no_mpp = false, no_pipe = false, no_spec = false; std::string golden_in, golden_out; bool serve = false; int eos_id = 2; int prefix_cache_arg = 1, max_ckpts_arg = 16, conv_cache_mib_arg = -1, conv_cache_slots_arg = 12, conv_cache_min_tokens_arg = 1024;
+    std::string trace_path, bench_name; int max_blocks = 1000; uint32_t gemm_min = 16, bench_m = 512, fuse_max = 8, draft_k = 2, golden_chunk = 8; bool user_draft_k = false; std::string spec_pack, vision_pack, vision_mode = "auto"; bool no_mps = false, no_mpp = false, no_pipe = false, no_spec = false, no_vision = false; std::string golden_in, golden_out; bool serve = false; int eos_id = 2; int prefix_cache_arg = 1, max_ckpts_arg = 16, conv_cache_mib_arg = -1, conv_cache_slots_arg = 12, conv_cache_min_tokens_arg = 1024; int kv_resident_arg = -1, kv_grow_arg = -1;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto nx = [&]() { return std::string(argv[++i]); };
         if (a == "--version") { printf("strata-nemochonk %s (metal)\n", NEMOCHONK_VERSION); return 0; }
-        else if (a == "--help" || a == "-h") { printf("strata-nemochonk %s (metal)\nusage: strata-nemochonk --model PACK [--metallib LIB] (--serve | --prompts FILE) [--gen N] [--ctx N]\n  --serve  the line protocol of serve/server.py on stdin / stdout\n", NEMOCHONK_VERSION); return 0; }
+        else if (a == "--help" || a == "-h") { printf("strata-nemochonk %s (metal)\nusage: strata-nemochonk --model PACK [--metallib LIB] (--serve | --prompts FILE) [--gen N] [--ctx N] [--kv-resident N] [--kv-grow | --no-kv-grow]\n  --serve  the line protocol of serve/server.py on stdin / stdout\n", NEMOCHONK_VERSION); return 0; }
         else if (a == "--model") model = nx();
         else if (a == "--metallib") metallib = nx();
         else if (a == "--prompts") prompts = nx();
         else if (a == "--out") outf = nx();
         else if (a == "--gen") gen = atoi(nx().c_str());
         else if (a == "--ctx") ctx = uint32_t(strtoull(nx().c_str(), nullptr, 10));
+        else if (a == "--kv-resident") kv_resident_arg = atoi(nx().c_str());
+        else if (a == "--kv-grow") kv_grow_arg = 1;
+        else if (a == "--no-kv-grow") kv_grow_arg = 0;
         else if (a == "--all-logits") all_logits = true;
         else if (a == "--trace") trace_path = nx();
         else if (a == "--max-blocks") max_blocks = atoi(nx().c_str());
@@ -5228,6 +5786,9 @@ int main(int argc, char** argv) {
         else if (a == "--golden-chunk") golden_chunk = uint32_t(atoi(nx().c_str()));
         else if (a == "--no-mpp") no_mpp = true;
         else if (a == "--spec-pack") spec_pack = nx();
+        else if (a == "--vision") vision_pack = nx();
+        else if (a == "--vision-mode") vision_mode = nx();
+        else if (a == "--no-vision") no_vision = true;
         else if (a == "--draft-k") { draft_k = uint32_t(atoi(nx().c_str())); user_draft_k = true; }
         else if (a == "--prefix-cache") prefix_cache_arg = atoi(nx().c_str());
         else if (a == "--max-ckpts") max_ckpts_arg = atoi(nx().c_str());
@@ -5249,6 +5810,20 @@ int main(int argc, char** argv) {
             }
         }
     }
+    if (serve && vision_pack.empty() && !no_vision && !model.empty()) {
+        std::error_code ec;
+        auto mdir = std::filesystem::path(model).parent_path();
+        const std::filesystem::path vcands[2] = {
+            mdir / "NemoChonk-Nano-95B-A7B-Vision.strata",
+            mdir.parent_path() / "NemoChonk-Nano-95B-A7B-Vision.strata"
+        };
+        for (const auto& c : vcands) {
+            if (std::filesystem::exists(c, ec) && std::filesystem::is_regular_file(c, ec)) {
+                vision_pack = c.string();
+                break;
+            }
+        }
+    }
     if (metallib.empty()) {  // the metallib sits next to the executable
         char buf[4096];
         uint32_t sz = sizeof(buf);
@@ -5262,6 +5837,8 @@ int main(int argc, char** argv) {
         return 1;
     }
     Engine eng;
+    eng.kv_resident_arg = kv_resident_arg;
+    eng.kv_grow_arg = kv_grow_arg;
     std::string err;
     double t0 = now_s();
     if (!eng.load(model, metallib, ctx, err)) { fprintf(stderr, "load failed: %s\n", err.c_str()); return 1; }
@@ -5286,6 +5863,13 @@ int main(int argc, char** argv) {
         eng.mtp.sec4_chunks.clear();
         eng.mtp.tens.clear();
         if (eng.mtp_map) { munmap(eng.mtp_map, eng.mtp_len); eng.mtp_map = nullptr; eng.mtp_len = 0; }
+    }
+    if (!vision_pack.empty() && !no_vision) {
+        std::string verr;
+        if (!eng.load_vision(vision_pack, verr)) {
+            fprintf(stderr, "[metal] WARNING: vision pack failed to load (%s: %s); continuing without vision\n",
+                    vision_pack.c_str(), verr.c_str());
+        }
     }
     if (serve) return run_serve_protocol(eng, eng.maxctx, eos_id, std::filesystem::path(model).filename().string(), eng.mtp_ok, std::min<uint32_t>(draft_k > 0 ? draft_k : 2u, 3u), user_draft_k, prefix_cache_arg != 0, max_ckpts_arg, conv_cache_mib_arg, conv_cache_slots_arg, conv_cache_min_tokens_arg);
     std::ifstream pf_file;

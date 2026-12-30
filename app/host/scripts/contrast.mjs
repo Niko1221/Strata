@@ -15,10 +15,8 @@
  *
  * Requires the dev server. Exits non-zero if anything falls below WCAG AA.
  */
+import { preparePage, visit } from './ui-fixture.mjs';
 import { chromium } from 'playwright-core';
-import { existsSync } from 'node:fs';
-import { join } from 'node:path';
-import { homedir } from 'node:os';
 import { requireChromium } from './browser.mjs';
 
 const BASE = process.env.STRATA_URL ?? 'http://localhost:5199';
@@ -101,7 +99,17 @@ const PROBE = () => {
     probe('accent badge', '.st-pill--accent, .st-badge--generating', 13),
     probe('table header', '.st-table th', 11),
     probe('mono code', '.mono', 13),
-    probe('file preview', '.filepreview__body', 13),
+    probe('message code', '.st-msg--assistant pre code'),
+    probe('model help', '.model-help p'),
+    probe('task summary', '.tasks-page h2'),
+    probe('model actions', '.library-row__buttons, .native-model-actions'),
+    probe('model detail', '.library-detail'),
+    probe('model tab', '.model-tabs button:not([aria-current])'),
+    probe('invitation', '.first-chat-start h2'),
+    probe('prompt hint', '.first-chat-start p'),
+    probe('starter', '.first-chat-starter'),
+    probe('usage', '.chat-usage'),
+    probe('model status', '.header-context-meter'),
     // The accent-filled surfaces. In dark mode these are a tinted material
     // rather than a solid fill, so the label and the fill both need checking.
     probe('accent fill label', '.st-btn--primary'),
@@ -135,29 +143,15 @@ const PROBE = () => {
  * The distinction matters because a probe that fails on things WCAG does not
  * require is a probe people learn to ignore — and then it catches nothing.
  */
-async function switchToDark(page) {
-  if ((await page.evaluate(() => document.documentElement.dataset.theme)) === 'dark') return;
-  const direct = await page.$('button[title="Dark mode"], button[title="Switch to dark mode"]');
-  if (direct) { await direct.click(); return; }
-  const more = await page.$('button.nav__more');
-  if (!more) return;
-  await more.click();
-  await page.click('button[role="menuitem"]:has-text("Dark mode")');
-}
-
 async function nonText(theme) {
   const page = await browser.newPage({ viewport: { width: 1512, height: 1110 } });
   const errors = [];
   page.on('pageerror', (e) => errors.push(e.message));
   const rows = [];
   const boundaries = [];
-  for (const route of ['chat', 'models', 'tuning', 'settings', 'serving', 'skills']) {
-    await page.goto(`${BASE}/#/${route}`, { waitUntil: 'domcontentloaded' });
-    await page.waitForTimeout(1000);
-    if (theme === 'dark') {
-      await switchToDark(page);
-      await page.waitForTimeout(350);
-    }
+  await preparePage(page, theme);
+  for (const route of ['chat', 'models', 'tuning', 'settings', 'serving', 'skills', 'tasks', 'monitor', 'setup']) {
+    await visit(page, BASE, route, theme);
     // Drive the keyboard so a real focus ring renders rather than a simulated one.
     await page.keyboard.press('Tab');
     await page.keyboard.press('Tab');
@@ -232,32 +226,9 @@ async function measure(theme, hoverSelector, view) {
   const page = await browser.newPage({ viewport: { width: 1512, height: 1110 } });
   const errors = [];
   page.on('pageerror', (e) => errors.push(e.message));
-  await page.goto(`${BASE}/#/chat`, { waitUntil: 'domcontentloaded' });
-  await page.waitForTimeout(1200);
-  if (theme === 'dark') {
-    await switchToDark(page);
-    await page.waitForTimeout(500);
-  }
-  if (view === 'conversation') {
-    await page.click('button.nav-new');
-    await page.waitForTimeout(300);
-    await page.fill('textarea', 'Show me everything');
-    await page.keyboard.press('Enter');
-    await page.waitForTimeout(6200);
-  }
-  if (view === 'workspace') {
-    /* The file preview renders on the kit's dark code surface. It inherited
-       that background but overrode the text colour with the light theme's ink,
-       giving #303030 on #1b1f23 — a ratio of 1.26, where body text needs 4.5.
-       Nothing measured it, because the probe only ever visited Chat. */
-    await page.goto(`${BASE}/#/workspace`, { waitUntil: 'domcontentloaded' });
-    await page.waitForTimeout(1600);
-    await page.evaluate(() => {
-      const file = [...document.querySelectorAll('.treerow')].find((r) => r.dataset.kind === 'file');
-      file?.click();
-    });
-    await page.waitForTimeout(1200);
-  }
+  await preparePage(page, theme, 12, view === 'conversation');
+  const route = view === 'conversation' ? 'chat/read_test' : view === 'chrome' ? 'chat' : view;
+  await visit(page, BASE, route, theme);
   if (hoverSelector) {
     await page.hover(hoverSelector);
     await page.waitForTimeout(350);
@@ -294,7 +265,7 @@ for (const theme of ['light', 'dark']) {
     console.log(`  page errors: ${nt.errors.join('; ')}`);
   }
 
-  for (const view of ['chrome', 'conversation', 'workspace']) {
+  for (const view of ['chrome', 'conversation', 'tasks', 'setup', 'tuning']) {
     const { results, errors } = await measure(theme, null, view);
     console.log(`\n${theme} · ${view}`);
     for (const r of results) {
@@ -322,12 +293,8 @@ for (const theme of ['light', 'dark']) {
  */
 async function fillVsPage(theme) {
   const page = await browser.newPage({ viewport: { width: 1512, height: 1110 } });
-  await page.goto(`${BASE}/#/chat`, { waitUntil: 'domcontentloaded' });
-  await page.waitForTimeout(1300);
-  if (theme === 'dark') {
-    await switchToDark(page);
-    await page.waitForTimeout(500);
-  }
+  await preparePage(page, theme);
+  await visit(page, BASE, 'chat', theme);
   const out = await page.evaluate(() => {
     const lum = ({ r, g, b }) => {
       const f = (v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; };
@@ -397,7 +364,7 @@ for (const theme of ['light', 'dark']) {
   }
 }
 
-const { results: hovered } = await measure('light', '.nav__rail-hide', 'chrome');
+const { results: hovered } = await measure('light', '.nav-new.st-btn--primary', 'chrome');
 const primary = hovered.find((r) => r.label === 'primary button');
 if (primary && !primary.pass) failures += 1;
 console.log(`\nlight · primary button hovered\n  ${String(primary?.ratio).padStart(6)}  need ${primary?.need}  ${primary?.pass ? 'PASS' : 'FAIL'}  primary button (hover)`);

@@ -57,16 +57,16 @@ class CrashLoop(unittest.TestCase):
                 pass                                   # a start that failed: the request fails, the next one finds it dead
         return refused
 
-    def test_an_engine_that_dies_every_time_is_started_twice_then_refused_with_its_last_words(self):
+    def test_an_engine_that_dies_every_time_is_started_three_times_then_refused_with_its_last_words(self):
         with tempfile.TemporaryDirectory() as d:
             log = str(Path(d) / "engine.log")
             eng = DyingEngine("verify: something else broke", log_path=log)
             svc = service(eng)
             refused = self.ask(svc, 50)
-            self.assertEqual(eng.restarts, 2, "restarted for the first two deaths, never again")
-            self.assertEqual(len(refused), 48)
+            self.assertEqual(eng.restarts, 3, "restarted for the first three deaths (A15: 4th stops)")
+            self.assertEqual(len(refused), 47)
             text = refused[0]
-            self.assertIn("The engine stopped 3 times in 10 minutes", text)
+            self.assertIn("The engine stopped 4 times in 10 minutes", text)
             self.assertIn("verify: something else broke", text)
             self.assertIn(log, text)
             self.assertNotIn("STRATA_HC_Q8_TC", text, "the workaround is for its own fault only")
@@ -75,8 +75,8 @@ class CrashLoop(unittest.TestCase):
     def test_a_start_that_itself_fails_is_limited_the_same_way(self):
         eng = DyingEngine("out of memory", fail_start=True)
         refused = self.ask(service(eng), 50)
-        self.assertEqual(eng.restarts, 2)
-        self.assertEqual(len(refused), 48)
+        self.assertEqual(eng.restarts, 3)
+        self.assertEqual(len(refused), 47)
 
     def test_the_q8_tensor_core_fault_names_the_way_out(self):
         for words in ("verify: layer 0 never rang (operation not supported on global/shared address space)",
@@ -100,10 +100,10 @@ class CrashLoop(unittest.TestCase):
         eng = DyingEngine("boom")
         svc = service(eng)
         self.ask(svc, 5)
-        self.assertEqual(eng.restarts, 2)
+        self.assertEqual(eng.restarts, 3)
         svc._crash_times[:] = [t - S.Service.CRASH_LOOP_WINDOW_S - 1 for t in svc._crash_times]
         self.ask(svc, 1)
-        self.assertEqual(eng.restarts, 3, "the old deaths aged out: this request starts it once more")
+        self.assertEqual(eng.restarts, 4, "the old deaths aged out: this request starts it once more")
 
     def test_deaths_far_apart_never_stop_a_working_engine(self):
         eng = DyingEngine("boom")

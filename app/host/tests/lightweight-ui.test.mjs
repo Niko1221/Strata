@@ -275,7 +275,7 @@ test('streaming Markdown segments keep immutable prefixes and render identical H
       setup(b) {
         b.onResolve({ filter: /^\.\/ui$/ }, () => ({ path: 'ui', namespace: 'stub' }));
         b.onLoad({ filter: /.*/, namespace: 'stub' }, () => ({
-          contents: 'export const IconBtn = () => null; export const Btn = () => null; export const Icon = () => null;',
+          contents: 'export const Dialog = () => null; export const IconBtn = () => null; export const Btn = () => null; export const Icon = () => null;',
         }));
       },
     }],
@@ -340,4 +340,46 @@ test('source contracts: conditional sourcemaps, scoped superellipse, hidden-wind
   const liquidCss = read('src/styles/liquid.css');
   assert.doesNotMatch(liquidCss, /^\.dialog-surface\s*\{[^}]*backdrop-filter:/m);
   assert.doesNotMatch(liquidCss, /^\.nav\s*\{[^}]*backdrop-filter:/m);
+});
+
+test('browser view changes ignore stale updates and cannot revive closed or unrelated tabs', async () => {
+  const mockClient = {
+    name: 'browser-controls',
+    setup(b) {
+      b.onResolve({ filter: /\/client$/ }, () => ({ path: 'client', namespace: 'controls' }));
+      b.onLoad({ filter: /.*/, namespace: 'controls' }, () => ({
+        contents: `export const api = { post: (path, body) => path.endsWith('close') ? Promise.resolve() :
+          new Promise(resolve => { globalThis.resolveBrowserView = state => resolve({state}); }) };`,
+      }));
+    },
+  };
+  const b = await bundle('../src/lib/browser-view.ts', [mockClient]);
+  const view = {sessionId: 'one', active: true, viewport: {preset:'desktop'}, updatedAt: 1};
+  const mobile = {...view, viewport:{preset:'mobile'}, updatedAt: 2};
+  try {
+    b.applyBrowserViewEvent(view);
+    const wrong = b.setBrowserViewport('one', 'mobile');
+    globalThis.resolveBrowserView({...mobile, sessionId:'two'});
+    await assert.rejects(wrong, /not confirmed/);
+    assert.equal(b.getBrowserViewState('two'), null);
+    assert.equal(b.getBrowserViewState('one').viewport.preset, 'desktop');
+    const changed = b.setBrowserViewport('one', 'mobile');
+    b.applyBrowserViewEvent({...view, updatedAt: 3});
+    globalThis.resolveBrowserView(mobile);
+    await changed;
+    assert.equal(b.getBrowserViewState('one').viewport.preset, 'desktop');
+    const pending = b.setBrowserViewport('one', 'mobile');
+    await b.closeBrowserSession('one');
+    globalThis.resolveBrowserView(mobile);
+    await pending;
+    assert.equal(b.getBrowserViewState('one'), null);
+    b.applyBrowserViewEvent(mobile);
+    b.applyBrowserViewEvent({...view, openedAt:1, updatedAt:4});
+    assert.equal(b.getBrowserViewState('one'), null, 'a newer frame of the closed browser stays hidden');
+    b.applyBrowserViewEvent({...view, active:false, updatedAt:5});
+    b.applyBrowserViewEvent({...view, updatedAt:4});
+    assert.equal(b.getBrowserViewState('one'), null, 'queued stream events stay closed');
+    b.applyBrowserViewEvent({...view, updatedAt:6});
+    assert.equal(b.hasActiveBrowserView('one'), true, 'new browser in the same chat can open');
+  } finally { delete globalThis.resolveBrowserView; }
 });

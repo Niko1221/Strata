@@ -19,8 +19,5 @@ export async function open({ theme = 'light', width = 1400, height = 900 } = {})
   const page = await context.newPage();
   await page.goto(BASE + '/');
   await page.waitForTimeout(1500);
-  const skip = page.getByText('Go straight to the app');
-  await skip.waitFor({ timeout: 10000 }).catch(() => {});
-  if (await skip.count()) { await skip.click(); await page.waitForTimeout(800); }
   return { browser, context, page };
 }
