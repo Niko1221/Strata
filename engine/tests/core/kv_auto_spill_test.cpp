@@ -391,6 +391,51 @@ void test_10908_and_11275_unified_ram_rule() {
     }
 }
 
+void test_windows_wddm_later_host_and_pin_reserve() {
+    // 32 GiB Windows 11 laptop (e.g. RTX 4060 8 GB, Qwen4 IQ3_XXS 11.28 GiB arena, 1.71 GiB pin_reserve,
+    // DXGI shared budget 15.8 GiB): auto KV-spill must NOT grab 1.29 GiB of WDDM pinned budget and starve
+    // arena cudaHostRegister / cuBLAS; it keeps full KV in VRAM (or preserves explicit --kv-grow).
+    {
+        auto in = make_q4_case(8, 131072, 0, 22, 32, 11, /*is_windows=*/true, /*lazy_linux=*/false);
+        in.kv_grow_effective = false;
+        in.host_ceiling.wddm_shared_budget = 15ull * GiB + 819ull * MiB;
+        in.host_ceiling.wddm_shared_usage = 0;
+        in.host_ceiling.later_host_bytes = 11ull * GiB + 287ull * MiB;
+        in.host_ceiling.pin_reserve_bytes = 1750ull * MiB;
+        const uint64_t ceil_b = kas::compute_host_kv_pin_ceiling(in.host_ceiling);
+        CHECK(ceil_b == 0);
+        const auto res = kas::plan_auto_kv_spill(in, [&](int64_t w) { return mock_q4lite_total_sessions(131072, w, 0); });
+        CHECK(!res.auto_enabled);
+        CHECK(std::strcmp(res.reason, "host_ram_insufficient") == 0);
+    }
+
+    // Fallback when DXGI budget is unavailable (total_phys_ram / 2 - headroom - pin_reserve - later_host_bytes).
+    {
+        kas::HostKvCeilingInput h{};
+        h.host_mem_known = true;
+        h.is_windows = true;
+        h.total_phys_ram = 64ull * GiB;
+        h.avail_host_ram = 50ull * GiB;
+        h.later_host_bytes = 21ull * GiB;
+        h.pin_reserve_bytes = 800ull * MiB;
+        // WDDM half = 32 GiB; minus 3 GiB headroom, 800 MiB pin reserve, 21 GiB experts = 7.22 GiB.
+        const uint64_t cap = kas::compute_host_kv_pin_ceiling(h);
+        const uint64_t expected = 32ull * GiB - 3ull * GiB - 800ull * MiB - 21ull * GiB;
+        CHECK(cap == expected);
+    }
+
+    // 64 GiB Windows host with ample WDDM headroom beside full experts still allows C1 256K KV spill.
+    {
+        auto in = make_q4_case(12, 262144, 0, 50, 64, 21, /*is_windows=*/true, /*lazy_linux=*/false);
+        in.host_ceiling.wddm_shared_budget = 31ull * GiB;
+        in.host_ceiling.wddm_shared_usage = 512ull * MiB;
+        in.host_ceiling.pin_reserve_bytes = 800ull * MiB;
+        const auto res = kas::plan_auto_kv_spill(in, [&](int64_t w) { return mock_q4lite_total_sessions(262144, w, 0); });
+        CHECK(res.auto_enabled);
+        CHECK(res.host_pin_ceiling_bytes >= 5ull * GiB);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -399,6 +444,7 @@ int main() {
     test_dflash2_stream_opt_floor();
     test_4tier_host_ram_wddm_ttm_and_uma_guards();
     test_10908_and_11275_unified_ram_rule();
+    test_windows_wddm_later_host_and_pin_reserve();
     std::printf("kv_auto_spill_test: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
