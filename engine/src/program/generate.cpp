@@ -20576,10 +20576,10 @@ int main(int argc, char** argv) {
             {
                 std::lock_guard<std::mutex> lk(spill_cost_mu);
                 if (!spill_cost.worth(tokens, bytes)) {
-                    std::fprintf(stderr, "strata serve: conversation cache: not spilling %lld tokens (%s): reading them again "
-                                         "(about %.0f ms here) costs less than the SSD round trip of %llu MiB (about %.0f ms)\n",
+                    std::fprintf(stderr, "strata serve: conversation cache: not spilling %lld tokens (%s): prompt reread about %.0f ms, "
+                                         "SSD round trip for %llu MiB about %.0f ms, reread must exceed %.0f ms with margin\n",
                                  (long long) tokens, why, spill_cost.reread_ms(tokens), (unsigned long long) (bytes >> 20),
-                                 spill_cost.round_trip_ms(bytes));
+                                 spill_cost.round_trip_ms(bytes), spill_cost.threshold_ms(bytes));
                     return false;
                 }
             }
@@ -21034,10 +21034,10 @@ int main(int argc, char** argv) {
             if (src.to_disk) {   // the cost rule before the capture: a short conversation is read again faster than written and read back
                 std::lock_guard<std::mutex> lk(spill_cost_mu);
                 if (!spill_cost.worth((int64_t) src.ids.size(), (uint64_t) estimate)) {
-                    std::fprintf(stderr, "strata serve: conversation cache: not writing %zu tokens%s to the SSD tier: reading them "
-                                         "again (about %.0f ms here) costs less than the SSD round trip of %zu MiB (about %.0f ms)\n",
+                    std::fprintf(stderr, "strata serve: conversation cache: not writing %zu tokens%s to the SSD tier: prompt reread about %.0f ms, "
+                                         "SSD round trip for %zu MiB about %.0f ms, reread must exceed %.0f ms with margin\n",
                                  src.ids.size(), src.what.c_str(), spill_cost.reread_ms((int64_t) src.ids.size()), estimate >> 20,
-                                 spill_cost.round_trip_ms((uint64_t) estimate));
+                                 spill_cost.round_trip_ms((uint64_t) estimate), spill_cost.threshold_ms((uint64_t) estimate));
                     return true;
                 }
             }
@@ -27061,12 +27061,18 @@ int main(int argc, char** argv) {
                             return slot_mtp[(size_t) b]->draft(nrow[t], outb + first[t], pos[first[t]], keep[b] - 1,
                                                                sl.draft.data(), err);
                         };
-                        if (cudaMemcpyAsync(slot_mtp_rows[(size_t) b].get(),
-                                            ver.final_R_all() + (size_t) first[t] * stride,
-                                            nrow[t] * stride * sizeof(float), cudaMemcpyDeviceToDevice,
-                                            slot_mtp[(size_t) b]->stream()) != cudaSuccess ||
-                            (!do_draft() && !mtp_batch_oom_recover(b, (int64_t) nrow[t] + 2, do_draft, mtp_skip))) {
-                            std::printf("ERR batch MTP slot %d: %s\n", b, err.c_str());
+                        const auto row_copy =
+                            cudaMemcpyAsync(slot_mtp_rows[(size_t) b].get(),
+                                ver.final_R_all() + (size_t) first[t] * stride,
+                                nrow[t] * stride * sizeof(float), cudaMemcpyDeviceToDevice,
+                                slot_mtp[(size_t) b]->stream());
+                        if (row_copy != cudaSuccess) {
+                            std::printf("ERR batch MTP slot %d: direct row copy failed: %s\n", b, cudaGetErrorString(row_copy));
+                            return false;
+                        }
+                        if (!do_draft() && !mtp_batch_oom_recover(b, (int64_t) nrow[t] + 2, do_draft, mtp_skip)) {
+                            std::printf("ERR batch MTP slot %d: %s\n", b,
+                                        err.empty() ? "the direct draft failed without a diagnostic" : err.c_str());
                             return false;
                         }
                         if (mtp_skip) sl.tainted = true;
@@ -27253,12 +27259,18 @@ int main(int argc, char** argv) {
                                         return slot_mtp[(size_t) pm.b]->draft(pm.nrow, outb + pm.first, pos[pm.first], pm.keep - 1,
                                                                               sl.draft.data(), err);
                                     };
-                                    if (cudaMemcpyAsync(slot_mtp_rows[(size_t) pm.b].get(),
-                                                        ver.final_R_all() + (size_t) pm.first * stride,
-                                                        pm.nrow * stride * sizeof(float), cudaMemcpyDeviceToDevice,
-                                                        slot_mtp[(size_t) pm.b]->stream()) != cudaSuccess ||
-                                        (!do_draft() && !mtp_batch_oom_recover(pm.b, (int64_t) pm.nrow + 2, do_draft, mtp_skip))) {
-                                        std::printf("ERR batch MTP slot %d: %s\n", pm.b, err.c_str());
+                                    const auto row_copy =
+                                        cudaMemcpyAsync(slot_mtp_rows[(size_t) pm.b].get(),
+                                            ver.final_R_all() + (size_t) pm.first * stride,
+                                            pm.nrow * stride * sizeof(float), cudaMemcpyDeviceToDevice,
+                                            slot_mtp[(size_t) pm.b]->stream());
+                                    if (row_copy != cudaSuccess) {
+                                        std::printf("ERR batch MTP slot %d: pending row copy failed: %s\n", pm.b, cudaGetErrorString(row_copy));
+                                        return false;
+                                    }
+                                    if (!do_draft() && !mtp_batch_oom_recover(pm.b, (int64_t) pm.nrow + 2, do_draft, mtp_skip)) {
+                                        std::printf("ERR batch MTP slot %d: %s\n", pm.b,
+                                                    err.empty() ? "the pending draft failed without a diagnostic" : err.c_str());
                                         return false;
                                     }
                                     if (mtp_skip) {
@@ -27585,7 +27597,11 @@ int main(int argc, char** argv) {
             if (!pm_drafting[(size_t) b]) return 1;
             for (;;) {
                 const int r = slot_mtp[(size_t) b]->chain_poll(err);
-                if (r < 0) { std::printf("ERR batch MTP slot %d: %s\n", b, err.c_str()); return -1; }
+                if (r < 0) {
+                    std::printf("ERR batch MTP slot %d: %s\n", b,
+                                err.empty() ? "proposal chain polling failed without a diagnostic" : err.c_str());
+                    return -1;
+                }
                 if (r == 1) break;
                 if (!wait) return 0;
             }
