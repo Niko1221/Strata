@@ -113766,6 +113766,39 @@
    "note": "Added via consolidated community Qwen4 PR stack.",
    "retire_after": "",
    "retired_in": ""
+  },
+  {
+   "name": "STRATA_DF2_HEAD_Q4",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/dflash2.cpp",
+     "line": 1005,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": 0,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "8683466e9",
+   "first_date": "2026-12-22",
+   "since": null,
+   "last_commit": "8683466e9",
+   "last_date": "2026-12-29",
+   "status": "opt-in",
+   "owner": "",
+   "note": "Opt-in Q4_0 DFlash2 draft head (1=packed, 2=planar Q4_0 via df2_gemm; PR #10819).",
+   "retire_after": "",
+   "retired_in": ""
   }
  ],
  "launch_settings": [
