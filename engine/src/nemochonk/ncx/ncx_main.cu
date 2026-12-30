@@ -6753,6 +6753,11 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
             CK(cudaStreamWaitEvent(st, ev_copy, 0));
         }
         run_group(grp);
+        if (cc && i < missing.size()) {
+            // #12560: serialize next missing-expert group's stc uploads after st finishes reading this group's slots.
+            CK(cudaEventRecord(ev_comp[0], st));
+            CK(cudaStreamWaitEvent(stc, ev_comp[0], 0));
+        }
         for (int ss : tmp_sc) {
             const int g = tier.slot_g[(size_t)ss];
             if (g >= 0) tier.res[(size_t)g] = -1;
