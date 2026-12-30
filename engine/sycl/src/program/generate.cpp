@@ -1914,6 +1914,9 @@ int main(int argc, char **argv) try {
     // pipe or a file is block-buffered, so a program that dies loses every line it had already printed - which
     // turns "it crashed at step 7" into "it crashed somewhere", and the difference is a debugging session.
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+#if defined(STRATA_Q4_LITE) && defined(__linux__) && defined(SYCL_LANGUAGE_VERSION)
+    strata::core::ensure_sysman_vram_init();   // before UR/zeInitDrivers(): Sysman needs zesInit(0) first
+#endif
     strata::ensure_sycl_env_init();
     // Avoid ~7.3x per-launch enable_profiling() overhead on normal inference; keep it on for GPU-event timing flags.
     {
@@ -5590,6 +5593,9 @@ int main(int argc, char **argv) try {
     std::vector<int64_t> sized_slots;
     uint64_t per_layer_bytes = 0;
     if (native_pack && o.expert_cache > 0 && o.expert_cache_per_layer) {
+#ifdef STRATA_Q4_LITE
+        const size_t free_b = strata::core::expert_cache_available_bytes();
+#else
         size_t free_b = 0, total_b = 0;
         /*
         DPCT1106: 'cudaMemGetInfo' was migrated with the Intel extensions
@@ -5597,6 +5603,7 @@ int main(int argc, char **argv) try {
         runtimes. You may need to adjust the code.
         */
         dpct::get_current_device().get_memory_info(free_b, total_b);
+#endif
         const auto& lay = strata::kernels::cpu::expert_layout();
         const int asked = o.expert_cache;
         const uint64_t budget = (uint64_t) asked * lay.max_blob;
