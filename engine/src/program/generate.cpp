@@ -1710,6 +1710,7 @@ struct Options {
     /// it there instead of the MTP's drafts, where the MTP's own first guess agrees and the draft policy expects it to
     /// pay (strata/spec/draft_policy.hpp).  On by default; 0 = MTP only.
     int suffix_draft = 3;
+    bool suffix_draft_set = false;   ///< --suffix-draft given on the command line (else STRATA_SUFFIX_DRAFT / the arch default decides)
     /// The MTP's own window cap (0 = --spec): with --spec 6 --mtp-max-t 4 the long windows come from suffix matches.
     int mtp_max_t = 0;
     bool mtp_max_t_set = false;
@@ -5026,7 +5027,7 @@ int main(int argc, char** argv) {
         }
         // Third chain segment to stay well below MSVC's 128 nested-block limit (C1061).
         if (!parsed) {
-        if (a == "--suffix-draft") o.suffix_draft = std::max(0, std::atoi(next("--suffix-draft")));
+        if (a == "--suffix-draft") { o.suffix_draft = std::max(0, std::atoi(next("--suffix-draft"))); o.suffix_draft_set = true; }
         else if (a == "--mtp-max-t") { o.mtp_max_t = std::max(0, std::atoi(next("--mtp-max-t"))); o.mtp_max_t_set = true; }
         else if (a == "--lookup-max-t") o.lookup_max_t = std::max(0, std::atoi(next("--lookup-max-t")));
         else if (a == "--lookup-sizes") o.lookup_sizes = next("--lookup-sizes");
@@ -5295,6 +5296,9 @@ int main(int argc, char** argv) {
 #endif
             }
             strata::core::apply_arch_defaults(ad.gcnArchName, all_igpu, o.batch, kMmqBuilt);
+            if (!o.suffix_draft_set) {   // STRATA_SUFFIX_DRAFT: the engine's own default, also what launch_default_env sets on Windows gfx12 (#10781)
+                if (const char* sd = std::getenv("STRATA_SUFFIX_DRAFT")) o.suffix_draft = std::max(0, std::atoi(sd));
+            }
 #if defined(_WIN32)
             const bool win_host = true;
 #else
@@ -12636,7 +12640,19 @@ int main(int argc, char** argv) {
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
         // Windows HIP under WDDM: enable pin-by-need by default on single-GPU discrete runs with a profile so ~10-15 GiB
         // of WDDM's ~RAM/2 pinned-memory quota is not wasted on experts that already reside in VRAM.
+        // Only engage automatically when the full expert arena would actually exceed Windows WDDM's comfortable
+        // single-pin budget (~45% of physical RAM, capped at 28 GiB): when the entire arena fits comfortably (e.g.
+        // 9-14 GiB IQ2_S/IQ3_XXS/IQ3_S on a 32 GB PC, or 20 GiB Q4_K_XL on 64-128 GB), whole-arena registration pins
+        // 100% of both non-resident and prefill-borrowed experts in one call instead of fragmenting ByNeed ranges
+        // past #11321's 256-range Windows WDDM registration cap (#12248, #12285).
+        const uint64_t pn_arena_b = strata::kernels::cpu::expert_layout().total;
+        const uint64_t pn_phys_b = strata::platform::total_physical_memory();
+        const uint64_t pn_wddm_whole_ok = (pn_phys_b > 0)
+            ? std::min<uint64_t>((pn_phys_b * 45ull) / 100ull, 28ull << 30)
+            : 0ull;
+        const bool pn_needs_by_need = (pn_wddm_whole_ok == 0) || (pn_arena_b > pn_wddm_whole_ok);
         const bool pn_wddm_hip_default = (pn_env == nullptr || pn_env[0] == '\0') && under_wddm() && spill_discrete_gpu() &&
+                                         pn_needs_by_need &&
                                          !strata::qwen_defaults_026() && !profile.empty() && !multi_gpu && !peer_on(o) &&
                                          !std::any_of(o.expert_cache_remote.begin(), o.expert_cache_remote.end(), [](int n) { return n > 0; });
 #else
@@ -28561,7 +28577,24 @@ int main(int argc, char** argv) {
                     }
                 }
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
-                hip_win_check_shared_spillover("before request", true, false);
+                // Avoid per-request LoadLibraryA("dxgi.dll") + CreateDXGIFactory1 + EnumAdapters1 + FreeLibrary
+                // overhead on back-to-back short requests (#12248): query immediately when free VRAM dips below
+                // reserve/safety thresholds or drops by >= 64 MiB since startup, otherwise at most every 30 s.
+                {
+                    static auto last_dxgi_check = std::chrono::steady_clock::time_point{};
+                    const auto now_dxgi = std::chrono::steady_clock::now();
+                    const int64_t vf_cur = g_req_vram_free_mib.load();
+                    const int64_t vf_start = g_startup_vram_free_mib.load();
+                    const bool vram_dipped = (vf_cur >= 0) &&
+                                             (vf_cur < kVramSafeMib ||
+                                              (o.vram_reserve_mib > 0 && vf_cur < (int64_t) o.vram_reserve_mib) ||
+                                              (vf_start > 0 && vf_cur + 64 < vf_start));
+                    if (vram_dipped || last_dxgi_check == std::chrono::steady_clock::time_point{} ||
+                        std::chrono::duration_cast<std::chrono::seconds>(now_dxgi - last_dxgi_check).count() >= 30) {
+                        last_dxgi_check = now_dxgi;
+                        hip_win_check_shared_spillover("before request", true, false);
+                    }
+                }
 #endif
             }
             // a STOP that arrived between requests is stale.  A GEN / GENI line had it cleared as it was queued (one
