@@ -718,10 +718,47 @@ def known_set_by_header(first_shard: Any) -> str | None:
         return None
 
 
+# L12: Layout-recognition rows for EXISTING Qwen4-35B-A3B GGUF builds (911/912/882 tensors = 40L trunk +/- blk.40 +/- PLE).
+# Lets fine-tunes, renamed files, and updated quantizations with Qwen4-35B-A3B layout be imported cleanly without adding
+# any new download catalog entries or altering any pinned GGUF URLs/revisions.
+_QWEN4_TENSOR_COUNTS = frozenset({882, 911, 912})
+_QWEN4_LAYOUT_ROWS: tuple[tuple[str, int, frozenset[str]], ...] = (
+    ("UD-IQ3_XXS", 25_000_000_000, frozenset({"IQ3_XXS", "IQ3_S", "IQ4_XS", "Q4_K"})),
+    ("GSQ-RCO-IQ2_S", 22_000_000_000, frozenset({"IQ2_S", "IQ2_XS", "IQ2_XXS", "Q2_0"})),
+    ("GSQ-RCO-IQ3_XXS", 26_000_000_000, frozenset({"IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_NL"})),
+    ("GSQ-RCO-Q3_K", 28_000_000_000, frozenset({"Q3_K", "Q4_K", "Q5_K"})),
+    ("GSQ-RCO-Q4_K_S", 32_000_000_000, frozenset({"Q4_K", "Q5_K"})),
+    ("UD-IQ4_XS", 32_025_533_952, frozenset({"IQ4_XS", "Q4_K", "Q5_K"})),
+    ("UD-Q4_K_M", 34_000_000_000, frozenset({"Q4_K", "Q5_K", "Q6_K"})),
+    ("UD-Q4_K_XL", 36_228_357_632, frozenset({"Q4_K", "Q5_K", "Q6_K"})),
+    ("UD-Q5_K_XL", 42_000_000_000, frozenset({"Q5_K", "Q6_K", "Q8_0"})),
+    ("UD-Q6_K_XL", 47_000_000_000, frozenset({"Q6_K", "Q8_0"})),
+    ("UD-Q8_K_XL", 55_000_000_000, frozenset({"Q8_0"})),
+)
+
+
 def _candidate_by_layout(shards: list[Path], tensors: int, payload: int, experts: set[str]) -> dict | None:
     """A qwen4exp file set that is no build Strata has tested (a fine-tune, a K-quant mix from another maker) but has the layout of one
-    (#3651 #3777): the closest row by expert formats, then by size. Strata uses the files as that model and says so; it never refuses a
+    (#3651 #3777, L12): the closest row by expert formats, then by size. Strata uses the files as that model and says so; it never refuses a
     working file for not being on the list (recommend, never force)."""
+    if tensors in _QWEN4_TENSOR_COUNTS and experts:
+        from strata_control import qwen4_family
+        best_q4 = None
+        for model, approx_bytes, have in _QWEN4_LAYOUT_ROWS:
+            union = have | experts
+            score = (len(have & experts) / len(union)) if union else 0.0
+            key = (-score, abs(approx_bytes - payload), model)
+            if score > 0 and (best_q4 is None or key < best_q4[0]):
+                best_q4 = (key, model, have)
+        if best_q4 is not None:
+            return {
+                "family": qwen4_family.FAMILY,
+                "model": best_q4[1],
+                "basis": "same_layout_other_build",
+                "expected_expert_types": sorted(best_q4[2] | experts),
+                "expected_tensor_count": tensors,
+                "setup_args_hint": ["--family", qwen4_family.FAMILY, "--model", best_q4[1], "--gguf-dir", str(shards[0].parent)],
+            }
     try:
         catalog = json.loads((ROOT / "data" / "gguf_fingerprints.json").read_text(encoding="utf-8"))
     except (OSError, UnicodeError, ValueError):
