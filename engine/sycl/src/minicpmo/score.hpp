@@ -70,33 +70,40 @@ inline void input(sycl::queue& q, const float* h, Matrix a, int n) {
 class HProject;
 inline void project(sycl::queue& q, Matrix m, Matrix a, float* z, int n) {
     using namespace sycl::ext::intel::esimd;
-    constexpr int Gs = Width / Group, N = 4;
-    q.parallel_for<HProject>(
-        sycl::nd_range<1>(size_t((padded / 16 + N - 1) / N) * N, N), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-            const int tile = int(it.get_global_linear_id());
-            if (tile >= padded / 16) return;
-            simd<float, 128> out = 0;
-#pragma unroll 4
-            for (int k = 0; k < Gs; k++) {
-                simd<int, 128> acc = 0;
-#pragma unroll
-                for (int j = 0; j < Group / 32; ++j) {
-                    const int off = k * (Group / 32) + j;
-                    auto w = block_load<int, 32>(m.blocks + (tile * (Width / 32) + off) * 32);
-                    auto x = block_load<int, 64>(a.blocks + off * 64);
-                    constexpr auto u2 = xmx::dpas_argument_type::u2, s8 = xmx::dpas_argument_type::s8;
-                    acc = xmx::dpas<8, 8, int, int, int, int, u2, s8>(acc, w, x);
-                }
-                auto wd = block_load<float, 16>(m.d + (tile * Gs + k) * 16);
-                auto xd = block_load<float, 16>(a.d + k * 16);
-#pragma unroll
-                for (int j = 0; j < 8; j++) {
-                    simd<float, 16> v = simd<int, 16>(acc.select<16, 1>(j * 16));
-                    out.select<16, 1>(j * 16) += (v - float(xd[8 + j])) * (wd * float(xd[j]));
-                }
+    constexpr int Gs = Width / Group;
+    q.parallel_for<HProject>(sycl::nd_range<1>(size_t(padded / 16), 1), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+        const int tile = int(it.get_global_linear_id());
+        simd<float, 128> out = 0;
+        // One group of 256 K positions for 16 output lanes is 1 KiB.
+        // Fetch two groups ahead without reading beyond this tile.
+        constexpr sycl::ext::oneapi::experimental::properties hints{cache_hint_L1<cache_hint::cached>,
+                                                                    cache_hint_L2<cache_hint::cached>, alignment<64>};
+#pragma unroll 2
+        for (int k = 0; k < Gs; k++) {
+            if (k + 2 < Gs) {
+                const auto* next = reinterpret_cast<const uint64_t*>(m.blocks + (tile * Gs + k + 2) * Group);
+                prefetch<uint64_t, 64>(next, hints);
+                prefetch<uint64_t, 64>(next + 64, hints);
             }
-            store_2d<float, 16, 8>(z, Vocab * 4 - 1, n - 1, Vocab * 4 - 1, tile * 16, 0, out);
-        });
+            simd<int, 128> acc = 0;
+#pragma unroll
+            for (int j = 0; j < Group / 32; ++j) {
+                const int off = k * (Group / 32) + j;
+                auto w = block_load<int, 32>(m.blocks + (tile * (Width / 32) + off) * 32);
+                auto x = block_load<int, 64>(a.blocks + off * 64);
+                constexpr auto u2 = xmx::dpas_argument_type::u2, s8 = xmx::dpas_argument_type::s8;
+                acc = xmx::dpas<8, 8, int, int, int, int, u2, s8>(acc, w, x);
+            }
+            auto wd = block_load<float, 16>(m.d + (tile * Gs + k) * 16);
+            auto xd = block_load<float, 16>(a.d + k * 16);
+#pragma unroll
+            for (int j = 0; j < 8; j++) {
+                simd<float, 16> v = simd<int, 16>(acc.select<16, 1>(j * 16));
+                out.select<16, 1>(j * 16) += (v - float(xd[8 + j])) * (wd * float(xd[j]));
+            }
+        }
+        store_2d<float, 16, 8>(z, Vocab * 4 - 1, n - 1, Vocab * 4 - 1, tile * 16, 0, out);
+    });
 }
 // Keep one id per strided set of 32-token panels. One subgroup
 // chooses the winner, then evaluates its original Q6_K row and the

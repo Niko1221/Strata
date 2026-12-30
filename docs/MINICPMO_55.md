@@ -182,7 +182,7 @@ tokens. Use `--ctx 33792` for 32,768 input tokens and up to 1,024 output tokens.
 also count toward the context. The performance tests cover up to 32K input.
 
 With `--ctx 33792` and `--chunk 32768`, the text engine allocates 27,970 MiB on the
-B70. DSpark adds 850 MiB. Allow space for the runtime, scratch buffers and any media encoders.
+B70. DSpark adds 849 MiB. Allow space for the runtime, scratch buffers and any media encoders.
 If the model does not fit, reduce the chunk size or load only the encoders you need.
 
 `--chunk 4096` is the default. With TLA the engine can group up to 32,768 input rows for

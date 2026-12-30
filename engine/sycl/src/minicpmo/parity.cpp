@@ -1,6 +1,7 @@
 // No download. Exercise the causal panel boundary, a partial decode split,
 // non-text RoPE, and both GGUF expert tile sizes including odd tails.
 #include "engine.hpp"
+#include "projection.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/sycl_queue.hpp"
 #ifdef STRATA_MINICPMO_TLA
@@ -66,6 +67,35 @@ struct Test {
         auto* p = arena.alloc<T>(values.size());
         q.memcpy(p, values.data(), values.size() * sizeof(T)).wait_and_throw();
         return p;
+    }
+
+    void draft_packing() {
+        // Compare the packed input, including the FP16 rounding, so a
+        // dropped intermediate cast cannot hide behind a greedy match.
+        constexpr int hidden = 6144, size = 16 * hidden;
+        std::vector<float> gu(2 * size);
+        for (auto& f : gu) f = 11.f * sample();
+        std::fill_n(gu.data(), 128, 0.f);
+        const auto* input = put(gu);
+        auto* x = arena.alloc<Half>(size);
+        q.parallel_for(sycl::range<1>(size), [=](sycl::id<1> i) {
+            const int j = int(i[0]) + int(i[0]) / hidden * hidden;
+            const float a = input[j];
+            x[i] = Half(a * input[j + hidden] / (1.f + sycl::exp(-a)));
+        });
+        auto old = draft_op::create(arena, hidden, 16, false);
+        auto fused = draft_op::create(arena, hidden, 16, false);
+        draft_op::pack<false>(q, old, x, 16);
+        draft_op::pack_swiglu(q, fused, input);
+        auto check = [&](const void* a, const void* b, size_t bytes) {
+            std::vector<uint8_t> wanted(bytes), actual(bytes);
+            q.memcpy(wanted.data(), a, bytes);
+            q.memcpy(actual.data(), b, bytes).wait_and_throw();
+            if (wanted != actual) throw std::runtime_error("DSpark activation packing mismatch");
+        };
+        check(old.code, fused.code, size);
+        check(old.scale, fused.scale, size / 128 * sizeof(float));
+        std::printf("DSpark activation codes and scales match for 16 rows\n");
     }
 
     void routing() {
@@ -497,6 +527,7 @@ int main() try {
     for (auto& dev : sycl::device::get_devices(sycl::info::device_type::gpu)) {
         if (intel_gpu_gen(dev) != IntelGpuGen::Battlemage || intel_gpu_xe3(dev)) continue;
         sycl::queue q(dev, sycl::property::queue::in_order{});
+        Test(q).draft_packing();
         Test(q).routing();
         for (bool recurrent : {true, false})
             for (bool mixed : {true, false}) Test(q).inputs(recurrent, mixed);

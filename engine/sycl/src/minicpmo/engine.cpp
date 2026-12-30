@@ -82,31 +82,50 @@ Engine::Engine(const std::string& path, int context, int chunk_size)
                  memory.bytes() >> 20, Layers * Experts);
 }
 
-void Engine::rms(const float* src, const float* skip, const float* weight, int rows, float* out) {
-    auto* residual = w.x;
-    auto* packed = w.input;
+template <bool Add, bool Pack>
+static void rms_rows(sycl::queue& q, const float* src, const float* skip, const float* weight, int rows, float* out,
+                     float* residual, Half* packed) {
     constexpr int lanes = 256;
-    q.parallel_for(sycl::nd_range<1>{size_t(rows) * lanes, lanes}, [=](sycl::nd_item<1> it) {
-        const int base = int(it.get_group(0)) * Width + int(it.get_local_linear_id());
-        float tmp[Width / lanes];
-        float sum = 0;
+    q.parallel_for(
+        sycl::nd_range<1>{size_t(rows) * lanes, lanes}, [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+            const int base = int(it.get_group(0)) * Width + int(it.get_local_linear_id());
+            float tmp[Width / lanes], scale[Width / lanes];
+            float sum = 0;
 #pragma unroll
-        for (int i = 0; i < Width / lanes; ++i) {
-            const int j = base + i * lanes;
-            float f = src[j];
-            if (skip) residual[j] = f = f + skip[j];
-            tmp[i] = f;
-            sum = sycl::fma(f, f, sum);
-        }
-        const float s = sycl::rsqrt(sycl::reduce_over_group(it.get_group(), sum, sycl::plus<float>()) / Width + Epsilon);
+            for (int i = 0; i < Width / lanes; ++i) {
+                const int j = base + i * lanes;
+                float f = src[j];
+                if constexpr (Add) residual[j] = f = f + skip[j];
+                tmp[i] = f;
+                // In small verification batches, overlap the independent
+                // scale loads with the squared norm and its reduction.
+                if constexpr (!Pack) scale[i] = weight[j % Width];
+                sum = sycl::fma(f, f, sum);
+            }
+            const float s =
+                sycl::rsqrt(sycl::reduce_over_group(it.get_group(), sum, sycl::plus<float>()) / Width + Epsilon);
 #pragma unroll
-        for (int i = 0; i < Width / lanes; ++i) {
-            const int j = base + i * lanes;
-            const float val = tmp[i] * s * weight[j % Width];
-            out[j] = val;
-            if (rows > 8) packed[j] = Half(val);
-        }
-    });
+            for (int i = 0; i < Width / lanes; ++i) {
+                const int j = base + i * lanes;
+                const float val = tmp[i] * s * (Pack ? weight[j % Width] : scale[i]);
+                out[j] = val;
+                if constexpr (Pack) packed[j] = Half(val);
+            }
+        });
+}
+
+void Engine::rms(const float* src, const float* skip, const float* weight, int rows, float* out) {
+    if (rows <= Draft::MaxStep) {
+        if (skip)
+            rms_rows<true, false>(q, src, skip, weight, rows, out, w.x, nullptr);
+        else
+            rms_rows<false, false>(q, src, nullptr, weight, rows, out, nullptr, nullptr);
+    } else {
+        if (skip)
+            rms_rows<true, true>(q, src, skip, weight, rows, out, w.x, w.input);
+        else
+            rms_rows<false, true>(q, src, nullptr, weight, rows, out, nullptr, w.input);
+    }
 }
 
 // Quantize one input once for all projections that share it. For prompt
