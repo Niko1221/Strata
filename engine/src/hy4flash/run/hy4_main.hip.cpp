@@ -554,7 +554,10 @@ int main(int argc, char** argv) {
         else if (a == "--mla-inv") g_mla_batch_invariant = atoi(nxt().c_str());
         else if (a == "--spec-exact") scfg.exact = atoi(nxt().c_str()) != 0;
         else if (a == "--parity-m") parity_list = nxt();
-        else if (a == "--session-reuse") session_reuse = atoi(nxt().c_str()) != 0;
+        else goto parse_args_part2;
+        continue;
+    parse_args_part2:
+        if (a == "--session-reuse") session_reuse = atoi(nxt().c_str()) != 0;
         else if (a == "--conversation-cache-dir" || a == "--session-cache-dir") {
             cc_dir = nxt();
             if (cc_dir.empty()) cc_dir = "off";  // F8: explicit empty dir disables SSD session cache instead of falling back to default!
