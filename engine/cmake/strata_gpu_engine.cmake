@@ -1448,6 +1448,12 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_include_directories(cvec_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(cvec_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME cvec_parity COMMAND cvec_parity)
+  # --lora: the adapter kernels against a double-precision host reference (GPU, synthetic, no model)
+  add_executable(lora_parity src/kernels/lora_parity.cpp)
+  target_include_directories(lora_parity PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(lora_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  add_test(NAME lora_parity COMMAND lora_parity)
+  set_tests_properties(lora_parity PROPERTIES SKIP_RETURN_CODE 77)
 
   # The rewritten per-hit and grouped expert kernels vs the previous ones, bitwise (GPU, synthetic, no model).
   # `--bench` adds previous/new timings on engine-like shapes.

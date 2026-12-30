@@ -940,6 +940,11 @@ if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU
   target_link_libraries(qsa_prompt_attn_union_parity PRIVATE strata_kernels)
   add_test(NAME qsa_prompt_attn_union_parity COMMAND qsa_prompt_attn_union_parity --selftest)
   set_tests_properties(qsa_prompt_attn_union_parity PROPERTIES SKIP_RETURN_CODE 77)
+  # --lora: the same source the CUDA/HIP engine builds
+  add_executable(lora_parity ${STRATA_ROOT}/src/kernels/lora_parity.cpp)
+  target_link_libraries(lora_parity PRIVATE strata_kernels)
+  add_test(NAME lora_parity COMMAND lora_parity)
+  set_tests_properties(lora_parity PROPERTIES SKIP_RETURN_CODE 77)
   # the hybrid K8V4 KV test (upstream 0.1.27) passes its appends, gathers and attention here and fails only its
   # last step, the same tensor-core prompt kernel. Built, not registered, until that kernel is ported.
   strata_resolve(_src src/kernels/kv_hybrid_parity.cpp)
