@@ -102,6 +102,71 @@ int main(int argc, char** argv) {
             fail = 1;
         }
     }
+#if defined(STRATA_Q4_LITE)
+    // Verify private chunked-allocation teardown frees the original MEM_RESERVE base (err=487 regression)
+    // and reports a nonzero piece count when large pages are available. Uses Deferred{} so no CUDA calls run.
+    {
+        const uint64_t lp_bytes = 4ull << 20;
+        const std::vector<uint64_t> lp_bounds{0, lp_bytes};
+        std::vector<void*> spacers;
+        bool saw_large = false;
+        bool saw_unaligned_rsv = false;
+        for (int attempt = 0; attempt < 8; ++attempt) {
+            void* alloc_base = nullptr;
+            bool is_large = false;
+            std::string arena_note;
+            {
+                strata::core::PinnedArena priv(lp_bytes, lp_bounds, strata::core::PinnedArena::Deferred{});
+                if (!priv.valid()) {
+                    std::fprintf(stderr, "private arena failed: %s\n", priv.note.c_str());
+                    fail = 1;
+                    break;
+                }
+                MEMORY_BASIC_INFORMATION mbi{};
+                if (VirtualQuery(priv.data(), &mbi, sizeof mbi) != sizeof mbi) {
+                    std::fprintf(stderr, "VirtualQuery(priv.data()) failed (error %lu)\n", GetLastError());
+                    fail = 1;
+                    break;
+                }
+                alloc_base = mbi.AllocationBase;
+                is_large = (priv.backing == strata::core::PageBacking::LargePages);
+                arena_note = priv.note;
+                if (priv.mapping_base != alloc_base) {
+                    std::fprintf(stderr, "mapping_base (%p) != AllocationBase (%p) for %s\n",
+                                 priv.mapping_base, alloc_base, arena_note.c_str());
+                    fail = 1;
+                }
+                if (is_large) {
+                    saw_large = true;
+                    if (priv.data() != alloc_base) saw_unaligned_rsv = true;
+                    if (arena_note.find(", 1 pieces)") == std::string::npos) {
+                        std::fprintf(stderr, "unexpected large-page piece count note: %s\n", arena_note.c_str());
+                        fail = 1;
+                    }
+                }
+            }
+            if (alloc_base != nullptr) {
+                MEMORY_BASIC_INFORMATION after{};
+                if (VirtualQuery(alloc_base, &after, sizeof after) != sizeof after || after.State != MEM_FREE) {
+                    std::fprintf(stderr, "private arena leaked VA at %p (state=0x%lx, large=%d, note=%s)\n",
+                                 alloc_base, (unsigned long) after.State, (int) is_large, arena_note.c_str());
+                    fail = 1;
+                }
+            }
+            if (!is_large || saw_unaligned_rsv) break;
+            // Rare 1-in-32 aligned rsv: hold a 64 KiB reservation so the next attempt shifts off the 2 MiB boundary.
+            void* sp = VirtualAlloc(nullptr, 64u << 10, MEM_RESERVE, PAGE_READWRITE);
+            if (sp == nullptr) break;
+            spacers.push_back(sp);
+        }
+        for (void* sp : spacers) VirtualFree(sp, 0, MEM_RELEASE);
+        std::printf("pinned_shared_win_test: private_release large=%d unaligned_rsv=%d\n",
+                    (int) saw_large, (int) saw_unaligned_rsv);
+        if (saw_large && !saw_unaligned_rsv) {
+            std::fprintf(stderr, "note: every large-page probe landed on a 2 MiB boundary; rsv != lbase was not exercised\n");
+        }
+    }
+#endif
     std::printf("pinned_shared_win_test: %s\n", fail ? "FAILED" : "OK");
     return fail;
 }
