@@ -36,7 +36,8 @@ int env_int(const char* n, int d) {
 }
 }  // namespace
 
-bool ExpertStream::wanted(const gguf::File& f, const mtl::Context& cx) {
+bool ExpertStream::wanted(const gguf::File& f, const mtl::Context& cx, int64_t max_cells) {
+    (void) max_cells;
     const char* e = std::getenv("STRATA_METAL_STREAM");
     if (e && std::string(e) == "1") return true;
     if (e && std::string(e) == "0") return false;
@@ -55,12 +56,27 @@ bool ExpertStream::wanted(const gguf::File& f, const mtl::Context& cx) {
         phys_f = std::atof(pe) * 1.0737418e9;
         ws_f = 0.78 * phys_f;
     }
+#if defined(STRATA_Q4_LITE)
+    // F16: context-aware overhead for q4_lite (10 QSA layers + 1 MTP KV layer: ~12.3 KiB/cell for INT8 K/V + scales +
+    // f16 pooled indexer, plus ~3.9 GiB non-KV prompt scratch, drafter, and runtime overhead; ~4.7 GiB at 64K,
+    // ~5.5 GiB at 128K, ~7.2 GiB at 256K). Prevents 32 GB Macs from OOMing on Q4_K_S at 256K context.
+    double overhead = 5.5 * (double) (1ull << 30);
+    if (max_cells > 0) {
+        const double kv_per_cell = (double) (strata_metal::geo::NQSA + 1) *
+                                   (double) (2 * strata_metal::geo::KV + 2 * strata_metal::geo::QKV * 4 * 2 +
+                                             (strata_metal::geo::ID * 2) / 4);
+        const double kv_bytes = (double) max_cells * kv_per_cell;
+        overhead = std::max(4.6 * (double) (1ull << 30), 3.9 * (double) (1ull << 30) + kv_bytes);
+    }
+    return !resident_fits(phys_f, ws_f, (double) all, overhead);
+#else
     // U4: q4_lite (40L, N=2048, 10 QSA layers) needs ~5.5 GiB for prompt scratch, KV, and drafter (vs 12 GiB for 67B Flash-Next),
     // letting 32 GB Macs keep Compact / Q3_K / Q3_K_XL / Q4_K_S resident instead of forcing SSD streaming.
     constexpr double kOverhead = (strata_metal::geo::N <= 2048 && strata_metal::geo::NL <= 40)
                                      ? (5.5 * (1ull << 30))
                                      : (12.0 * (1ull << 30));
     return !resident_fits(phys_f, ws_f, (double) all, kOverhead);
+#endif
 }
 
 ExpertStream::~ExpertStream() {
@@ -999,6 +1015,16 @@ void ExpertStream::at_layer(int l, int T, int topk, const int32_t* ids, const fl
     begin_layer(l, T, topk, ids, pred, pred2);
     finish_layer();
 }
+
+#if defined(STRATA_Q4_LITE)
+void ExpertStream::check_misses(int l, int n, const int32_t* ids, bool* is_miss) {
+    std::lock_guard<std::mutex> g(mu_);
+    for (int i = 0; i < n; ++i) {
+        const int e = ids[i];
+        is_miss[i] = (e >= 0 && e < NE && l >= 0 && l < nl_) ? (where_[(size_t) (l * NE + e)] < 0) : false;
+    }
+}
+#endif
 
 bool ExpertStream::pending(int l, int e) const {
     if (l != pend_l_) return false;

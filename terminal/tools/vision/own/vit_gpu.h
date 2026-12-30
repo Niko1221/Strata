@@ -66,6 +66,16 @@ public:
     // Same contract as VitRef::encode.
     bool encode(const PreparedImage& img, std::vector<float>& rows, int& nx, int& ny, std::string& err);
 
+    // Releases all GPU weight & work buffers immediately (keeping the process + mmproj open) so the LLM engine
+    // can reclaim VRAM right after an image turn.
+    void unload_device();
+
+    // Re-uploads weights from an already-open Gguf and sizes work buffers without respawning the process.
+    bool reload_device(const Gguf& gg, const VitGeometry& g, int max_patches, std::string& err);
+
+    // True when weights are currently resident on the GPU.
+    bool device_loaded() const;
+
     // Bytes of device memory held now (weights + work buffers).
     size_t device_bytes() const;
 

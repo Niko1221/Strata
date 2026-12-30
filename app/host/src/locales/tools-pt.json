@@ -50,5 +50,10 @@
  "tl38": "Ele também pode abrir {0}, que está fechado para o assistente.",
  "tl39": "Isto inclui {0}, que está fechado para o assistente.",
  "tl40": "Deixado de fora, porque está fechado para o assistente: {0}",
- "tl41": "Ele percorre links ou muitas pastas. Uma delas pode estar fechada para o assistente."
+ "tl41": "Ele percorre links ou muitas pastas. Uma delas pode estar fechada para o assistente.",
+ "tlsh01": "Shell de comandos",
+ "tlsh02": "Como o assistente executa comandos no Windows. Automático executa ferramentas de desenvolvimento diretamente ou via cmd.exe e usa o PowerShell apenas quando necessário.",
+ "tlsh03": "Automático (recomendado)",
+ "tlsh04": "Git Bash (quando instalado)",
+ "tlsh05": "Prompt de Comando (cmd.exe)"
 }

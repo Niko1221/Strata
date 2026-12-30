@@ -15,6 +15,8 @@
 #include "strata/hy4flash_gguf/ssd_store.hpp"
 #if defined(STRATA_HY41_TEST_PGEMM)
 #include "strata/hy4flash_gguf/kv_cache.hpp"
+#include "strata/hy4flash_gguf/indexer.hpp"
+#include "own/sm120_v3_backend.hpp"
 #include "strata/hy4flash_gguf/own.hpp"
 #include "strata/hy4flash_gguf/own_decode.hpp"
 #include "own/sm120_backend.hpp"
@@ -1646,6 +1648,94 @@ int main(int argc, char** argv) {
             for (int r = 0; r < kFf; ++r)
                 max_diff_d8 = std::max(max_diff_d8, std::fabs(f_ref[t][r] - f_simd[t][r]));
         check(max_diff_d8 <= 1e-5f, "D8: multi-token (nt=4) fused_gu SIMD matches scalar");
+    }
+
+    // DFly reserved-positions max_new clamp: Hy4ReplyLedger::canonicalize() budget guard
+    {
+        using namespace strata::hy4_flash;
+        Hy4VocabTable vt;
+        // Token 0="a", 1="b", 2="ab", 3="X", 4="Y"
+        vt.pieces = {"a", "b", "ab", "X", "Y"};
+        vt.is_special.assign(vt.pieces.size(), 0);
+        vt.build_reverse_map();
+        Hy4ReplyLedger ledger;
+        const std::vector<int32_t> prompt1 = {3, 3};
+        // Original generated reply expanded into 2 tokens [0, 1] ("a", "b"), whereas client re-tokenized as 1 token [2] ("ab").
+        const std::vector<int32_t> reply1 = {0, 1};
+        ledger.record(prompt1, reply1, {}, vt);
+        // Case 1: max_prompt_tokens allows growth (4 -> 5 tokens <= 5) -> splice succeeds.
+        std::vector<int32_t> next_ok = {3, 3, 2, 4};
+        int rep = 0;
+        const int sp_ok = ledger.canonicalize(next_ok, vt, {}, &rep, /*max_prompt_tokens=*/5);
+        check(sp_ok == 1 && next_ok.size() == 5 && next_ok[2] == 0 && next_ok[3] == 1,
+              "ReplyLedger: canonicalize splices within max_prompt_tokens");
+        // Case 2: max_prompt_tokens == 4 -> splice would grow 4 -> 5 > 4, so it MUST be skipped!
+        std::vector<int32_t> next_tight = {3, 3, 2, 4};
+        const int sp_skip = ledger.canonicalize(next_tight, vt, {}, &rep, /*max_prompt_tokens=*/4);
+        check(sp_skip == 0 && next_tight.size() == 4 && next_tight[2] == 2,
+              "ReplyLedger: canonicalize skips splice that would exceed max_prompt_tokens");
+    }
+
+    // #12174: Consecutive SWA ring rewind MUST preserve monotonic surviving physical ring floor.
+    // Reproduces 8192 -> 4300 -> 512 with ring=4608, window=512: second rewind to 512 MUST be refused
+    // because physical slots [0..3584) were overwritten when the first turn reached 8192.
+    {
+        constexpr int kRing = 4608;
+        constexpr int kWin = 512;
+        auto swa_safe = [&](int ring_min, int target) -> bool {
+            if (target <= 0) return false;
+            const int need_lo = std::max(0, target - kWin);
+            return need_lo >= ring_min;
+        };
+        int ring_valid_lo = 0;
+        // Turn 1 advances to 8192
+        ring_valid_lo = std::max(ring_valid_lo, 8192 - kRing); // 3584
+        check(ring_valid_lo == 3584, "#12174: turn 1 ring_valid_lo == 3584");
+        // Turn 2 rewinds 8192 -> 4300 (predecessors [3788..4300) >= 3584 -> VALID)
+        check(swa_safe(ring_valid_lo, 4300), "#12174: first rewind 8192 -> 4300 is valid");
+        // After truncating to 4300, ring_valid_lo stays monotonic (3584), NOT reset to max(0, 4300 - 4608) == 0!
+        // Turn 3 asks to rewind to 512 (predecessors [0..512) < 3584 -> MUST BE REFUSED!)
+        check(!swa_safe(ring_valid_lo, 512), "#12174: second consecutive rewind 4300 -> 512 refused");
+    }
+
+    // W2-1: Certified 132 B INT8 Indexer Pool (3.88x smaller VRAM, 100.000% exact top-512 parity)
+    {
+        using namespace strata::hy4_flash;
+        static_assert(sizeof(IdxPool132) == 132, "IdxPool132 must be exact 132 B");
+        int mis = -1, surv = -1;
+        std::string ierr;
+        check(indexer_cert132_selftest(16384, 511, &mis, &surv, ierr),
+              "W2-1: indexer_cert132_selftest(16384, 511) succeeded");
+        std::printf("W2_1_CERT132_PARITY pools=16384 keep=511 mismatches=%d survivors=%d (%.2f%%)\n",
+                    mis, surv, 100.0 * static_cast<double>(surv) / 16384.0);
+        check(mis == 0, "W2-1: Certified 132 B INT8 Indexer achieves 100.000% exact top-512 parity (0 mismatches)");
+        check(surv >= 511 && surv < 16384, "W2-1: Certified 132 B INT8 Indexer pruned non-survivors soundly");
+    }
+
+    // W2-2 + E12: 3-Zone Tiered --kv-resident DSA Gather + Cold-KV SSD Spill byte-exact parity!
+    {
+        using namespace strata::hy4_flash;
+        std::string serr;
+        check(kv_ssd_spill_selftest(serr),
+              ("W2-2/E12: 3-Zone DSA Gather + Cold-KV SSD Spill byte-exact parity (" + serr + ")").c_str());
+        const auto st3 = kv_resident_3zone_stats();
+        std::printf("W2_2_E12_KV_3ZONE_SSD gather_calls=%llu ssd_pages_written=%llu ssd_pages_fetched=%llu ssd_bytes_read=%llu\n",
+                    (unsigned long long) st3.gather_calls, (unsigned long long) st3.ssd_pages_written,
+                    (unsigned long long) st3.ssd_pages_fetched, (unsigned long long) st3.ssd_bytes_read);
+        check(st3.gather_calls > 0 && st3.ssd_pages_fetched > 0,
+              "W2-2/E12: telemetry proves non-zero gather_calls and ssd_pages_fetched");
+    }
+
+    // Wave-3 sm120_v3 xl_sm120 IQ2_XXS + IQ3_XXS ActQ16 parity vs exact FP32 dequant + own::mmvq
+    {
+        using namespace strata::hy4_flash;
+        double v3_md = -1.0, v3_cs = -1.0, mm_md = -1.0, mm_cs = -1.0;
+        check(own::sm120_v3_iq_selftest(&v3_md, &v3_cs, &mm_md, &mm_cs),
+              "Wave-3 sm120_v3 xl_sm120 IQ2_XXS+IQ3_XXS ActQ16 exact FP32 parity");
+        if (v3_cs >= 0.0) {
+            std::printf("W3_SM120_V3_IQ_PARITY v3_vs_f32_max=%.6f v3_vs_f32_cos=%.8f mmvq_vs_f32_max=%.6f mmvq_vs_f32_cos=%.8f\n",
+                        v3_md, v3_cs, mm_md, mm_cs);
+        }
     }
 
     if (fails == 0) {

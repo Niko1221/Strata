@@ -906,8 +906,12 @@ struct SuffixProposal {
     bool from_gen = false;      // true when matched in Table B (generated output)
 
     bool has_draft() const noexcept { return width >= 2 && static_cast<int>(ids.size()) == width; }
+    bool can_wide24() const noexcept {
+        return (matched_ctx_len >= 4 && cont_len >= 14) ||
+               ((from_cursor || matched_ctx_len >= 5) && cont_len >= 12);
+    }
     bool can_wide32() const noexcept {
-        return (matched_ctx_len >= 4 && cont_len >= 22) ||
+        return (matched_ctx_len >= 4 && cont_len >= 20) ||
                ((from_cursor || matched_ctx_len >= 5) && cont_len >= 18);
     }
     bool can_wide64() const noexcept {
@@ -930,8 +934,12 @@ struct SuffixPeekResult {
     bool has_draft() const noexcept {
         return draft_len >= 1 && static_cast<int>(draft_tokens.size()) == draft_len;
     }
+    bool can_wide24() const noexcept {
+        return (matched_ctx_len >= 4 && draft_len >= 14) ||
+               ((from_cursor || matched_ctx_len >= 5) && draft_len >= 12);
+    }
     bool can_wide32() const noexcept {
-        return (matched_ctx_len >= 4 && draft_len >= 22) ||
+        return (matched_ctx_len >= 4 && draft_len >= 20) ||
                ((from_cursor || matched_ctx_len >= 5) && draft_len >= 18);
     }
     bool can_wide64() const noexcept {
@@ -1098,6 +1106,8 @@ public:
             res.width = 64;
         } else if (res.can_wide32() && max_width >= 32) {
             res.width = 32;
+        } else if (res.can_wide24() && max_width >= 24) {
+            res.width = 24;
         } else {
             res.width = adaptive_width(1 + dlen, max_width);
         }

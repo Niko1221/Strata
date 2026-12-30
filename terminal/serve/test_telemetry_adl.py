@@ -409,12 +409,12 @@ class DmLinkMap(unittest.TestCase):
             setattr(t, name, value)
         self.addCleanup(lambda: [setattr(t, n, v) for n, v in (("_DM_LINK", None), ("_DM_LINK_RETRY", 0.0), ("_DM_LINK_STARTED", False))])
 
-    def test_query_never_shows_a_console(self):
-        with mock.patch.object(t.subprocess, "run") as run:
-            run.return_value = mock.Mock(returncode=0, stdout="")
+    def test_query_uses_native_cfgmgr32_and_never_spawns_subprocess(self):
+        with mock.patch.object(t, "_dm_link_native", return_value={}) as native, \
+                mock.patch.object(t.subprocess, "run") as run:
             t._dm_link_query()
-        self.assertEqual(run.call_args.kwargs["creationflags"], getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        self.assertEqual(run.call_args.kwargs["stdin"], subprocess.DEVNULL)
+        native.assert_called_once()
+        run.assert_not_called()
 
     def test_first_call_returns_empty_and_starts_the_query(self):
         with mock.patch.object(t.os, "name", "nt"), mock.patch.object(t.threading, "Thread") as thread:
@@ -422,7 +422,7 @@ class DmLinkMap(unittest.TestCase):
         thread.return_value.start.assert_called_once()
 
     def test_failure_retries_after_60_s(self):
-        with mock.patch.object(t.subprocess, "run", side_effect=OSError("no powershell")):
+        with mock.patch.object(t, "_dm_link_native", side_effect=OSError("cfgmgr32 unavailable")):
             t._dm_link_query()
         self.assertIsNone(t._DM_LINK)
         self.assertGreater(t._DM_LINK_RETRY, time.monotonic())
@@ -431,8 +431,7 @@ class DmLinkMap(unittest.TestCase):
         thread.return_value.start.assert_not_called()
 
     def test_success_caches_upper_case_codes(self):
-        with mock.patch.object(t.subprocess, "run") as run:
-            run.return_value = mock.Mock(returncode=0, stdout="DEV_744c 4 16 4 16\nDEV_7550 5 16 5 16 1\njunk\n")
+        with mock.patch.object(t, "_dm_link_native", return_value={"744c": (4, 16, 4, 16), "7550": (5, 16, 5, 16, 1)}):
             t._dm_link_query()
         self.assertEqual(t._DM_LINK, {"744C": (4, 16, 4, 16), "7550": (5, 16, 5, 16, 1)})
 

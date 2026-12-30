@@ -31,6 +31,22 @@ bool qwen4_sm120_try_dense_q8_0(const void* weights, const void* x_q8_1, float* 
 bool qwen4_sm120_try_dense_q4_k(const void* weights, const void* x_q8_1, float* y,
                                 int n_in, int n_out, int ncols, void* stream) noexcept;
 
+#ifdef STRATA_Q4_LITE
+/// Wave-3 sm120_v3 Qwen4 dense projections (Q5_K, Q6_K, IQ4_XS) using isolated sm120_v3/ headers
+/// (`q5k_sm120.cuh`, `dense_m_sm120.cuh`, `iqd_sm120.cuh`, `mma16_sm120.cuh`, `chain_settle_sm120.hpp`).
+bool qwen4_sm120_try_dense_q5_k(const void* weights, const void* x_q8_1, float* y,
+                                int n_in, int n_out, int ncols, void* stream) noexcept;
+
+bool qwen4_sm120_try_dense_q6_k(const void* weights, const void* x_q8_1, float* y,
+                                int n_in, int n_out, int ncols, void* stream) noexcept;
+
+bool qwen4_sm120_try_dense_iq4_xs(const void* weights, const void* x_q8_1, float* y,
+                                  int n_in, int n_out, int ncols, void* stream) noexcept;
+
+/// Total Wave-3 sm120_v3 kernel dispatches executed in this process (0-env telemetry proof).
+uint64_t qwen4_sm120_v3_total_hits() noexcept;
+#endif
+
 /// Try executing a Qwen4 dense BF16 projection via `qwen4_sm120.cuh` (M in {1, 4, 8},
 /// exact Qwen4 shapes only).
 bool qwen4_sm120_try_dense_bf16(const void* weights, const float* x_f32, float* y,

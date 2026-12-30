@@ -1280,6 +1280,74 @@ class OfficialGsqRcoFetchDedupDeleteTests(unittest.TestCase):
             last_remove = {Path(x).name for x in plan_last["disk_files"]}
             self.assertTrue({t2.name, engram.name, dfly.name, vis.name}.issubset(last_remove), last_remove)
 
+    def test_optional_iq4_nl_engram_choice_reduces_footprint_and_deduplicates(self):
+        import setup
+
+        # Spec & metadata verification: 33.2 GiB (35.64 GB) IQ4_NL vs 118.2 GiB (126.9 GB) BF16
+        self.assertEqual(hy4_gguf.normalize_engram_quant("iq4"), "iq4_nl")
+        self.assertEqual(hy4_gguf.normalize_engram_quant("compact"), "iq4_nl")
+        self.assertEqual(hy4_gguf.normalize_engram_quant("bf16"), "bf16")
+        self.assertEqual(hy4_gguf.normalize_engram_quant(None), "bf16")
+
+        bf16_spec = hy4_gguf.gsq_engram_spec("bf16")
+        iq4_spec = hy4_gguf.gsq_engram_spec("iq4_nl")
+        self.assertEqual(bf16_spec[0], hy4_gguf.GSQ_RCO_ENGRAM_FILE)
+        self.assertEqual(iq4_spec[0], hy4_gguf.GSQ_RCO_ENGRAM_IQ4_FILE)
+        self.assertEqual(iq4_spec[1], 35_640_346_656)
+        self.assertIn("Xylolabs/Hy4.1-flash-GGUF", hy4_gguf.url_of(hy4_gguf.GSQ_RCO_ENGRAM_IQ4_FILE))
+        self.assertEqual(hy4_gguf.url_of(hy4_gguf.GSQ_RCO_ENGRAM_IQ4_FILE), hy4_gguf.GSQ_RCO_ENGRAM_IQ4_URL)
+
+        # Files & download_gb drop by ~91 GB when iq4_nl is chosen
+        files_bf16 = hy4_gguf.files_of("GSQ-RCO-IQ2_XXS", vision=False, dfly=True, engram_quant="bf16")
+        files_iq4 = hy4_gguf.files_of("GSQ-RCO-IQ2_XXS", vision=False, dfly=True, engram_quant="iq4_nl")
+        self.assertIn(hy4_gguf.GSQ_RCO_ENGRAM_FILE, files_bf16)
+        self.assertIn(hy4_gguf.GSQ_RCO_ENGRAM_IQ4_FILE, files_iq4)
+        self.assertNotIn(hy4_gguf.GSQ_RCO_ENGRAM_FILE, files_iq4)
+        dl_bf16 = hy4_gguf.download_gb("GSQ-RCO-IQ2_XXS", vision=False, dfly=True, engram_quant="bf16")
+        dl_iq4 = hy4_gguf.download_gb("GSQ-RCO-IQ2_XXS", vision=False, dfly=True, engram_quant="iq4_nl")
+        self.assertGreater(dl_bf16 - dl_iq4, 85.0)
+
+        # gsq_rco_fit(build, ram_gb, vram_gb): 33.2 GiB iq4_nl fits RAM-resident on 64 GB RAM + 32 GB VRAM, whereas 118 GiB bf16 spills to hybrid/ssd
+        fit_bf16 = hy4_gguf.gsq_rco_fit("GSQ-RCO-IQ2_XXS", 64.0, 32.0, engram_quant="bf16", platform="linux")
+        fit_iq4 = hy4_gguf.gsq_rco_fit("GSQ-RCO-IQ2_XXS", 64.0, 32.0, engram_quant="iq4_nl", platform="linux")
+        self.assertEqual(fit_bf16["engram_quant"], "bf16")
+        self.assertEqual(fit_iq4["engram_quant"], "iq4_nl")
+        self.assertEqual(fit_iq4["engram_tier"], "ram_resident")
+        self.assertNotEqual(fit_bf16["engram_tier"], "ram_resident")
+
+        # Launch CLI & Runner forward --engram-quant cleanly
+        ap = argparse.ArgumentParser()
+        launch_cmd.add_parsers(ap.add_subparsers(dest="cmd"))
+        parsed = ap.parse_args(["launch", "--family", "hy4-flash", "--model", "GSQ-RCO-IQ2_XXS", "--engram-quant", "iq4_nl"])
+        self.assertEqual(parsed.engram_quant, "iq4_nl")
+        with Home():
+            cat = catalog()
+            s = S.LaunchSettings(family="hy4-flash", model="GSQ-RCO-IQ2_XXS", engram_quant="iq4_nl")
+            r = Runner(s, catalog=cat)
+            sargs = r.setup_args()
+            self.assertIn("--engram-quant", sargs)
+            self.assertEqual(sargs[sargs.index("--engram-quant") + 1], "iq4_nl")
+
+        # Deduplication reuses an existing Xylolabs Shard-2 IQ4_NL Engram without redownloading
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            engram_blob = make_engram_gguf(20)  # IQ4_NL
+            fake_pins = {hy4_gguf.GSQ_RCO_ENGRAM_IQ4_FILE: (len(engram_blob), hashlib.sha256(engram_blob).hexdigest())}
+            existing = root / "Hy4.1-flash-IQ2_M-00002-of-00002.gguf"
+            existing.write_bytes(engram_blob)
+            dst = root / hy4_gguf.GSQ_RCO_ENGRAM_IQ4_FILE
+            with mock.patch.object(hy4_gguf, "pins", return_value=fake_pins):
+                found = hy4_gguf.find_existing_gsq_engram(root, verify=False, expected_bytes=len(engram_blob), engram_quant="iq4_nl")
+                self.assertEqual(found, existing)
+                reused = hy4_gguf.deduplicate_gsq_engram(root, verify=False, expected_bytes=len(engram_blob), engram_quant="iq4_nl")
+                self.assertEqual(reused, dst)
+                self.assertTrue(dst.is_file())
+                # setup.hy4_gguf_fetch verifies & returns without invoking download
+                args = argparse.Namespace(gguf_dir=None, vision="auto", drafter=None, mtp=None, engram_quant="iq4_nl")
+                with mock.patch.object(setup, "download", side_effect=AssertionError("must not download")):
+                    got = setup.hy4_gguf_fetch(args, hy4_gguf.GSQ_RCO_ENGRAM_IQ4_FILE, root, own=False, build="GSQ-RCO-IQ2_XXS")
+                self.assertEqual(got, dst)
+
 
 if __name__ == "__main__":
     unittest.main()

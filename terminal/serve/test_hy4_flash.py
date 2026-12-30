@@ -389,6 +389,22 @@ def test_hy4_flash_does_not_run_qwen_argument_rewriters():
         assert engine_args({**cfg, "parallel": 2})[:2] == cfg["args"]
 
 
+@pytest.mark.parametrize("draft", [
+    ["--draft", "dfly", "--draft-model", "dfly.gguf", "--draft-window", "confidence"],
+    ["--draft", "dfly+suffix", "--draft-model", "dfly.gguf", "--draft-max", "3"],
+    ["--mtp", "--draft-tokens", "3"],
+])
+def test_hy4_flash_cautious_restart_disables_drafting(service, draft):
+    model = ["--native", "hy4.gguf", "--context", "131072", "--vision-mode", "cpu"]
+    cache = ["--session-cache-dir", "cache", "--conversation-cache-mib", "2816"]
+    service.engine = StrataEngine("strata-hy4", model + draft + cache, lazy=True)
+    service._apply_cautious_fallback(1)
+    assert service.engine.spawn[1] == model + draft + cache
+    for deaths in (2, 3):
+        service._apply_cautious_fallback(deaths)
+        assert service.engine.spawn[1] == model + cache + ["--draft", "off"]
+
+
 def png(size, color):
     from PIL import Image
 
