@@ -20,6 +20,10 @@ and their limits. Report what you actually measured and label estimates separate
 
 ## Community reports
 
+- [2026-12-27: 2x AMD Radeon RX 6900 XT 16 GB (gfx1030), Ryzen 5 5600X, 128 GB RAM, Linux](bench-results/2026-12-27-community-2x-rx-6900-xt-nemochonk-nano/README.md):
+  NemoChonk Nano 95B-A7B GSQ-RCO IQ3_S with DMTP-5, standard-v1 at 131,072-token context: stock `main` `464a7bde8` on one card 618 / 575 tok/s prompt at 4K / 16K
+  and 58.7 tok/s decode; an unmerged opt-in branch (`4721ee8c2`, not stock `main`, rerun 2026-12-30, part of its prompt path is lossy int8) 1,963 / 1,817 and 71.2 / 67.2 on one card, 2,727 / 3,288 and 96.7 / 92.0 on two.
+  Marked nonconforming by the runner (unhashed files, branch commit not detected); sanity checks 12/12 in every run.
 - [2026-12-24: NVIDIA TITAN RTX 24 GB (sm_75, PCIe 3.0 x16), Xeon E5-2680 v4, 70.6 GiB RAM, Linux](bench-results/2026-12-24-community-titan-rtx-nemochonk-nano-95b-a7b-ultra/README.md):
   stock `v0.2.41` (`b931c3063`, engine `0.1.93`, CUDA 13.0.88 `sm_75-real` source build), `NemoChonk-Nano-95B-A7B-Ultra` at `262,144`-token context (`--ram-gib 42.2 --cpu-experts 14 --spec 0`, 38% experts in VRAM / 23.17 GiB GPU used, 10 GiB host-RAM conversation cache); `tools/strata_bench.py --long`: short chat decode 48.5 tok/s (0.64 s TTFT), fresh 4K / 16K / 32K prompt 682.6 / 686.4 / 645.8 tok/s, 5-turn agent session 55.5 tok/s decode and 70.4% cache hit.
 - [2026-12-22: AMD Radeon RX 9070 XT 16 GB (gfx1201), Ryzen 7 9700X, 31.6 GB RAM, Windows 11](bench-results/2026-12-22-community-rx9070xt-qwen4-compact-v3/README.md):

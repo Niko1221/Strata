@@ -1,0 +1,51 @@
+{
+ "args": [
+  "--model",
+  "MODELS/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf",
+  "--ctx",
+  "131072",
+  "--dmtp5",
+  "MODELS/NemoChonk-Nano-95B-A7B-DMTP5.strata",
+  "--layer-split",
+  "20",
+  "--split-device",
+  "1",
+  "--vram-gib",
+  "16",
+  "--kv",
+  "q8",
+  "--copy-window",
+  "256"
+ ],
+ "env": {
+  "NCX_TMAX": "2048",
+  "NCX_SPEC_MTP": "1",
+  "NCX_SPEC_MTPGATE": "0",
+  "NCX_MQA_R2": "1",
+  "NCX_IDX_R2": "1",
+  "NCX_ELASTIC_POOL": "1",
+  "NCX_HIP_IQ_2D": "1",
+  "NCX_HIP_IQ_2D_COLWAVE": "1",
+  "NCX_ROCBLAS_TUNING": "BUILD/rocblas-tuning-gfx1030-5.6.0.txt",
+  "NCX_SPEC_SAMPLED": "1",
+  "NCX_OVERLAP": "1",
+  "NCX_EKV_DRM": "1",
+  "NCX_IDX_R2_MIN_T": "1",
+  "NCX_CW_PIPE": "1",
+  "NCX_CW_GEMM": "1",
+  "NCX_EKV_REMAP": "1",
+  "NCX_PP_AUTO": "1",
+  "NCX_TRUNK_I8": "1",
+  "STRATA_DENSE_I8_ROT": "1",
+  "STRATA_DENSE_I8_ROT_BLOCK": "256",
+  "STRATA_DENSE_I8_QV2": "1",
+  "STRATA_DENSE_I8_WPAD": "1",
+  "STRATA_DENSE_I8_SKIP_K": "1536,4096,12288",
+  "NCX_PF_CPU": "4",
+  "NCX_TRUNK_I8_REUSE": "1"
+ },
+ "gpu": [
+  0,
+  1
+ ]
+}
