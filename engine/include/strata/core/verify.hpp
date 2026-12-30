@@ -148,7 +148,19 @@ public:
         tp2_combined_d_res_ = combined_d_res;
     }
     bool tp2_on() const { return (tp2_rank_ == 0 || tp2_rank_ == 1) && tp2_comm_ != nullptr; }
-    bool tp2_prepare_capture(int T, int64_t pos0, std::string& err);
+    bool tp2_prepare_capture(int T, int64_t pos0, std::string& err,
+                             const strata::spec::TreePlan* tree = nullptr,
+                             const strata::spec::TreePlan16* tree16 = nullptr);
+    bool tree_graph_ready(int T, int sel = -1) const {
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        if (T < 1 || T > strata::spec::TreePlan16::kMaxT) return false;
+        const int s = (sel == 0 || sel == 1) ? sel : sel_long_;
+        return (ar_off_ ? exec_tree_nr_[s][T] : exec_tree_[s][T]) != nullptr;
+#else
+        (void) T; (void) sel;
+        return false;
+#endif
+    }
 #endif
 
     /// The watchdog's view of the window in flight (issue #31): the layer, the GPU's sequence, the flags.
@@ -179,12 +191,13 @@ public:
     /// Diagnostic (STRATA_UBTREE=4): use sequential gdn_step_norm_multi inside tree capture (linear chains only).
     void set_tree_seq_gdn(bool on) { tree_seq_gdn_ = on; }
     /// Returns true if the linear CUDA graph for width T (current sel_long_/ar_off_ mode) is already captured.
-    bool linear_graph_ready(int T) const {
+    bool linear_graph_ready(int T, int sel = -1) const {
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
         if (T < 1 || T > strata::kernels::kVerifyLongT) return false;
-        return (ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]) != nullptr;
+        const int s = (sel == 0 || sel == 1) ? sel : sel_long_;
+        return (ar_off_ ? exec_nr_[s][T] : exec_[s][T]) != nullptr;
 #else
-        (void) T;
+        (void) T; (void) sel;
         return false;
 #endif
     }

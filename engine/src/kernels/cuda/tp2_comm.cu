@@ -5,6 +5,7 @@
 
 #include <cuda_runtime.h>
 
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
@@ -32,71 +33,94 @@ struct ScopedDev {
     }
 };
 
-__device__ __forceinline__ uint32_t ld_sys_u32(const volatile uint32_t* p) {
+__device__ __forceinline__ uint32_t ld_acq_sys_u32(const uint32_t* p) {
     uint32_t v;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
     asm volatile("ld.volatile.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+    __threadfence_system();
+#else
+    asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+#endif
     return v;
 }
 
-__device__ __forceinline__ void st_sys_u32(volatile uint32_t* p, uint32_t v) {
+__device__ __forceinline__ void st_rel_sys_u32(uint32_t* p, uint32_t v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+    __threadfence_system();
     asm volatile("st.volatile.global.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory");
+#else
+    asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory");
+#endif
 }
 
-// Single-CTA 512-thread fused graph-capturable AllReduce for n_rows <= 32, cols <= 2048 (n_elems <= 65536, n4 <= 16384).
-// 1) Vectorized float4 copy local d_buf -> peer_mail[slot]
-// 2) __syncthreads() + __threadfence_system() -> thread 0 signals peer_flag[slot] = seq
-// 3) Thread 0 polls my_flag[slot] >= seq with 10s clock64() watchdog
-// 4) __syncthreads() + commutative __fadd_rn(d_buf, my_mail[slot]) -> bit-identical on both GPUs!
-// 5) Thread 0 advances *d_seq = seq + 1 and increments *d_hits.
-__global__ void __launch_bounds__(512) tp2_allreduce_graph_kernel(
+static constexpr int kRowFlagStrideU32 = 16;  // 64B cache line per row flag
+
+// Multi-CTA (1 CTA per row, 256 threads/CTA) fused graph-capturable AllReduce for n_rows <= 32, cols <= 2048.
+// 1) Vectorized float4 copy local row -> peer_mail[slot][row]
+// 2) __syncthreads() + __threadfence_system() + st.release.sys -> peer_flag[slot][row] = seq
+// 3) Thread 0 polls my_flag[slot][row] >= seq with nanosleep backoff on pinned host-bridge + 10s watchdog
+// 4) __syncthreads() + commutative __fadd_rn(d_buf, my_mail[slot][row]) -> bit-identical on both GPUs!
+// 5) Thread 0 advances d_seq[row] = seq + 1 and (blockIdx.x == 0) increments *d_hits.
+__global__ void __launch_bounds__(256) tp2_allreduce_graph_kernel(
     float* __restrict__ d_buf,
-    int n_elems,
+    int cols,
     float* __restrict__ my_mail0, float* __restrict__ my_mail1,
     float* __restrict__ peer_mail0, float* __restrict__ peer_mail1,
-    volatile uint32_t* __restrict__ my_flag0, volatile uint32_t* __restrict__ my_flag1,
-    volatile uint32_t* __restrict__ peer_flag0, volatile uint32_t* __restrict__ peer_flag1,
+    uint32_t* __restrict__ my_flag0, uint32_t* __restrict__ my_flag1,
+    uint32_t* __restrict__ peer_flag0, uint32_t* __restrict__ peer_flag1,
     uint32_t* __restrict__ d_seq,
     uint32_t* __restrict__ d_timeout,
     unsigned long long* __restrict__ d_hits,
-    uint64_t timeout_cycles) {
+    uint64_t timeout_cycles,
+    int backoff_ns) {
     __shared__ uint32_t s_seq;
     __shared__ uint32_t s_timed_out;
+    const int row = (int) blockIdx.x;
     const int tid = (int) threadIdx.x;
     if (tid == 0) {
-        s_seq = *d_seq;
-        s_timed_out = 0u;
+        s_seq = d_seq[row];
+        s_timed_out = *d_timeout;
     }
     __syncthreads();
+    if (s_timed_out != 0u) return;
 
     const uint32_t seq = s_seq;
     const int slot = (int) (seq & 1u);
-    float* const p_mail = slot == 0 ? peer_mail0 : peer_mail1;
-    const float* const m_mail = slot == 0 ? my_mail0 : my_mail1;
-    volatile uint32_t* const p_flag = slot == 0 ? peer_flag0 : peer_flag1;
-    const volatile uint32_t* const m_flag = slot == 0 ? my_flag0 : my_flag1;
+    const size_t row_off = (size_t) row * (size_t) Tp2Comm::kMaxGraphCols;
+    const size_t flg_off = (size_t) row * (size_t) kRowFlagStrideU32;
+    float* const p_mail = (slot == 0 ? peer_mail0 : peer_mail1) + row_off;
+    const float* const m_mail = (slot == 0 ? my_mail0 : my_mail1) + row_off;
+    uint32_t* const p_flag = (slot == 0 ? peer_flag0 : peer_flag1) + flg_off;
+    const uint32_t* const m_flag = (slot == 0 ? my_flag0 : my_flag1) + flg_off;
+    float* const r_buf = d_buf + (size_t) row * (size_t) cols;
 
-    const int n4 = n_elems >> 2;
-    const float4* __restrict__ src4 = reinterpret_cast<const float4*>(d_buf);
+    const int n4 = cols >> 2;
+    const float4* __restrict__ src4 = reinterpret_cast<const float4*>(r_buf);
     float4* __restrict__ dst4 = reinterpret_cast<float4*>(p_mail);
-    for (int i = tid; i < n4; i += 512) {
-        dst4[i] = src4[i];
+    for (int i = tid; i < n4; i += 256) {
+        __stwt(&dst4[i], src4[i]);
     }
     const int tail_base = n4 << 2;
-    for (int i = tail_base + tid; i < n_elems; i += 512) {
-        p_mail[i] = d_buf[i];
+    for (int i = tail_base + tid; i < cols; i += 256) {
+        __stwt(&p_mail[i], r_buf[i]);
     }
 
     __syncthreads();
     if (tid == 0) {
         __threadfence_system();
-        st_sys_u32(p_flag, seq);
-        __threadfence_system();
+        st_rel_sys_u32(p_flag, seq);
         const uint64_t t0 = clock64();
-        while (ld_sys_u32(m_flag) < seq) {
-            if ((uint64_t) (clock64() - t0) > timeout_cycles) {
-                s_timed_out = 1u;
-                *d_timeout = 1u;
-                break;
+        uint32_t iters = 0u;
+        while (ld_acq_sys_u32(m_flag) < seq) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+            if (backoff_ns > 0) __nanosleep((unsigned) backoff_ns);
+#endif
+            if ((++iters & 1023u) == 0u) {
+                if ((uint64_t) (clock64() - t0) > timeout_cycles) {
+                    s_timed_out = 1u;
+                    atomicOr(d_timeout, 1u);
+                    break;
+                }
             }
         }
         __threadfence_system();
@@ -104,91 +128,65 @@ __global__ void __launch_bounds__(512) tp2_allreduce_graph_kernel(
     __syncthreads();
 
     if (s_timed_out == 0u) {
-        float4* __restrict__ buf4 = reinterpret_cast<float4*>(d_buf);
+        float4* __restrict__ buf4 = reinterpret_cast<float4*>(r_buf);
         const float4* __restrict__ rcv4 = reinterpret_cast<const float4*>(m_mail);
-        for (int i = tid; i < n4; i += 512) {
+        for (int i = tid; i < n4; i += 256) {
             const float4 a = buf4[i];
-            const float4 b = rcv4[i];
+            const float4 b = __ldcv(&rcv4[i]);
             buf4[i] = make_float4(__fadd_rn(a.x, b.x), __fadd_rn(a.y, b.y),
                                   __fadd_rn(a.z, b.z), __fadd_rn(a.w, b.w));
         }
-        for (int i = tail_base + tid; i < n_elems; i += 512) {
-            d_buf[i] = __fadd_rn(d_buf[i], m_mail[i]);
+        for (int i = tail_base + tid; i < cols; i += 256) {
+            r_buf[i] = __fadd_rn(r_buf[i], __ldcv(&m_mail[i]));
         }
     }
 
     __syncthreads();
     if (tid == 0) {
-        *d_seq = seq + 1u;
-        if (d_hits != nullptr) *d_hits = (*d_hits) + 1ull;
+        d_seq[row] = seq + 1u;
+        if (row == 0 && d_hits != nullptr) *d_hits = (*d_hits) + 1ull;
     }
 }
 
-// High-bandwidth multi-CTA bulk copy + 1-thread handshake + multi-CTA commutative add for prefill chunks.
-__global__ void tp2_bulk_push_kernel(const float* __restrict__ src, float* __restrict__ peer_mail0,
-                                     float* __restrict__ peer_mail1, const uint32_t* __restrict__ d_bseq,
-                                     int n_elems) {
-    const uint32_t seq = *d_bseq;
-    float* const dst = (seq & 1u) == 0u ? peer_mail0 : peer_mail1;
+// Pure local VRAM-to-VRAM commutative IEEE-754 FP32 in-place add (bit-identical on both GPUs!).
+__global__ void tp2_add_dev_f32_kernel(float* __restrict__ dst, const float* __restrict__ peer, int n_elems) {
     const int n4 = n_elems >> 2;
     const int idx = (int) (blockIdx.x * blockDim.x + threadIdx.x);
     if (idx < n4) {
-        reinterpret_cast<float4*>(dst)[idx] = reinterpret_cast<const float4*>(src)[idx];
+        float4* const d4 = reinterpret_cast<float4*>(dst);
+        const float4 a = d4[idx];
+        const float4 b = reinterpret_cast<const float4*>(peer)[idx];
+        d4[idx] = make_float4(__fadd_rn(a.x, b.x), __fadd_rn(a.y, b.y),
+                              __fadd_rn(a.z, b.z), __fadd_rn(a.w, b.w));
     }
     const int tail_i = (n4 << 2) + idx;
-    if (tail_i < n_elems) dst[tail_i] = src[tail_i];
+    if (tail_i < n_elems) dst[tail_i] = __fadd_rn(dst[tail_i], peer[tail_i]);
 }
 
-__global__ void tp2_bulk_sync_kernel(volatile uint32_t* __restrict__ my_flag0, volatile uint32_t* __restrict__ my_flag1,
-                                     volatile uint32_t* __restrict__ peer_flag0, volatile uint32_t* __restrict__ peer_flag1,
-                                     const uint32_t* __restrict__ d_bseq, uint32_t* __restrict__ d_timeout,
-                                     uint64_t timeout_cycles) {
-    const uint32_t seq = *d_bseq;
-    const int slot = (int) (seq & 1u);
-    volatile uint32_t* const p_flag = slot == 0 ? peer_flag0 : peer_flag1;
-    const volatile uint32_t* const m_flag = slot == 0 ? my_flag0 : my_flag1;
-    __threadfence_system();
-    st_sys_u32(p_flag, seq);
-    __threadfence_system();
-    const uint64_t t0 = clock64();
-    while (ld_sys_u32(m_flag) < seq) {
-        if ((uint64_t) (clock64() - t0) > timeout_cycles) {
-            *d_timeout = 1u;
-            break;
+struct BulkSyncState {
+    std::mutex mu;
+    std::condition_variable cv;
+    int arrived = 0;
+    uint64_t gen = 0;
+    uint64_t seq[2] = {0, 0};
+    std::atomic<uint64_t> hits{0};
+    std::atomic<bool> timed_out{false};
+    float* h_stage[2][2] = {};
+
+    bool barrier_wait(int timeout_sec = 10) {
+        std::unique_lock<std::mutex> lk(mu);
+        const uint64_t my_gen = gen;
+        if (++arrived == 2) {
+            arrived = 0;
+            ++gen;
+            cv.notify_all();
+            return true;
         }
+        const bool ok = cv.wait_for(lk, std::chrono::seconds(timeout_sec), [&] { return gen != my_gen; });
+        if (!ok) timed_out.store(true, std::memory_order_release);
+        return ok;
     }
-    __threadfence_system();
-}
-
-__global__ void tp2_bulk_add_kernel(float* __restrict__ dst, const float* __restrict__ my_mail0,
-                                    const float* __restrict__ my_mail1, uint32_t* __restrict__ d_bseq,
-                                    const uint32_t* __restrict__ d_timeout, unsigned long long* __restrict__ d_bhits,
-                                    int n_elems) {
-    const uint32_t seq = *d_bseq;
-    const float* const rcv = (seq & 1u) == 0u ? my_mail0 : my_mail1;
-    const int idx = (int) (blockIdx.x * blockDim.x + threadIdx.x);
-    if (*d_timeout == 0u) {
-        const int n4 = n_elems >> 2;
-        if (idx < n4) {
-            float4* const d4 = reinterpret_cast<float4*>(dst);
-            const float4 a = d4[idx];
-            const float4 b = reinterpret_cast<const float4*>(rcv)[idx];
-            d4[idx] = make_float4(__fadd_rn(a.x, b.x), __fadd_rn(a.y, b.y),
-                                  __fadd_rn(a.z, b.z), __fadd_rn(a.w, b.w));
-        }
-        const int tail_i = (n4 << 2) + idx;
-        if (tail_i < n_elems) dst[tail_i] = __fadd_rn(dst[tail_i], rcv[tail_i]);
-    }
-    if (idx == 0) {
-        // Note: multi-CTA advance is safe only AFTER all reads finish; advance in a separate tiny finish kernel
-        // or use atomic? Better: advance seq in a dedicated 1-thread finish kernel below!
-    }
-}
-
-__global__ void tp2_bulk_advance_kernel(uint32_t* __restrict__ d_bseq, unsigned long long* __restrict__ d_bhits) {
-    *d_bseq = (*d_bseq) + 1u;
-    if (d_bhits != nullptr) *d_bhits = (*d_bhits) + 1ull;
-}
+};
 
 }  // namespace
 
@@ -248,6 +246,8 @@ void Tp2Comm::free_buffers() {
                 if (d_bmail_[r][s]) cudaFree(d_bmail_[r][s]);
                 if (d_bflag_[r][s]) cudaFree(d_bflag_[r][s]);
             }
+        } else if (transport_ == Transport::Pinned) {
+            if (d_bmail_[r][0]) cudaFree(d_bmail_[r][0]);
         }
         if (d_seq_[r]) cudaFree(d_seq_[r]);
         if (d_bseq_[r]) cudaFree(d_bseq_[r]);
@@ -267,7 +267,7 @@ void Tp2Comm::free_buffers() {
     if (h_mail_raw_) { cudaFreeHost(h_mail_raw_); h_mail_raw_ = nullptr; }
     if (h_flag_raw_) { cudaFreeHost(h_flag_raw_); h_flag_raw_ = nullptr; }
     if (h_bmail_raw_) { cudaFreeHost(h_bmail_raw_); h_bmail_raw_ = nullptr; }
-    if (h_bflag_raw_) { cudaFreeHost(h_bflag_raw_); h_bflag_raw_ = nullptr; }
+    if (h_bflag_raw_) { delete static_cast<BulkSyncState*>(h_bflag_raw_); h_bflag_raw_ = nullptr; }
     transport_ = Transport::None;
 }
 
@@ -296,12 +296,13 @@ bool Tp2Comm::init_peer(std::string& err) {
     }
     const size_t mail_bytes = (size_t) kMaxGraphRows * (size_t) kMaxGraphCols * sizeof(float);
     const size_t bmail_bytes = (size_t) kBulkSliceRows * (size_t) kBulkMaxCols * sizeof(float);
+    const size_t rflag_bytes = (size_t) kMaxGraphRows * (size_t) kRowFlagStrideU32 * sizeof(uint32_t);
     for (int r = 0; r < 2; ++r) {
         ScopedDev on(dev_[r]);
         for (int s = 0; s < 2; ++s) {
             if (cudaMalloc(&d_mail_[r][s], mail_bytes) != cudaSuccess ||
-                cudaMalloc(&d_flag_[r][s], sizeof(uint32_t)) != cudaSuccess ||
-                cudaMemset(d_flag_[r][s], 0, sizeof(uint32_t)) != cudaSuccess ||
+                cudaMalloc(&d_flag_[r][s], rflag_bytes) != cudaSuccess ||
+                cudaMemset(d_flag_[r][s], 0, rflag_bytes) != cudaSuccess ||
                 cudaMalloc(&d_bmail_[r][s], bmail_bytes) != cudaSuccess ||
                 cudaMalloc(&d_bflag_[r][s], sizeof(uint32_t)) != cudaSuccess ||
                 cudaMemset(d_bflag_[r][s], 0, sizeof(uint32_t)) != cudaSuccess) {
@@ -309,9 +310,10 @@ bool Tp2Comm::init_peer(std::string& err) {
                 return false;
             }
         }
+        std::vector<uint32_t> ones((size_t) kMaxGraphRows, 1u);
         const uint32_t one = 1u;
-        if (cudaMalloc(&d_seq_[r], sizeof(uint32_t)) != cudaSuccess ||
-            cudaMemcpy(d_seq_[r], &one, sizeof(uint32_t), cudaMemcpyHostToDevice) != cudaSuccess ||
+        if (cudaMalloc(&d_seq_[r], (size_t) kMaxGraphRows * sizeof(uint32_t)) != cudaSuccess ||
+            cudaMemcpy(d_seq_[r], ones.data(), (size_t) kMaxGraphRows * sizeof(uint32_t), cudaMemcpyHostToDevice) != cudaSuccess ||
             cudaMalloc(&d_bseq_[r], sizeof(uint32_t)) != cudaSuccess ||
             cudaMemcpy(d_bseq_[r], &one, sizeof(uint32_t), cudaMemcpyHostToDevice) != cudaSuccess ||
             cudaMalloc(&d_timeout_[r], sizeof(uint32_t)) != cudaSuccess ||
@@ -332,6 +334,7 @@ bool Tp2Comm::init_peer(std::string& err) {
             peer_bflag_[r][s] = d_bflag_[1 - r][s];
         }
     }
+    h_bflag_raw_ = new BulkSyncState();
     transport_ = Transport::Peer;
     return true;
 }
@@ -339,35 +342,37 @@ bool Tp2Comm::init_peer(std::string& err) {
 bool Tp2Comm::init_pinned(std::string& err) {
     const size_t mail_elems = (size_t) kMaxGraphRows * (size_t) kMaxGraphCols;
     const size_t bmail_elems = (size_t) kBulkSliceRows * (size_t) kBulkMaxCols;
+    const size_t rflag_bytes = (size_t) kMaxGraphRows * (size_t) kRowFlagStrideU32 * sizeof(uint32_t);
     const size_t mail_total_b = 4u * mail_elems * sizeof(float);
     const size_t bmail_total_b = 4u * bmail_elems * sizeof(float);
-    const size_t flag_total_b = 4u * 64u;  // 64B cache-line padded per slot
+    const size_t flag_total_b = 4u * rflag_bytes;
     {
         ScopedDev on0(dev_[0]);
         const unsigned flags = cudaHostAllocMapped | cudaHostAllocPortable;
         if (cudaHostAlloc(&h_mail_raw_, mail_total_b, flags) != cudaSuccess ||
             cudaHostAlloc(&h_flag_raw_, flag_total_b, flags) != cudaSuccess ||
-            cudaHostAlloc(&h_bmail_raw_, bmail_total_b, flags) != cudaSuccess ||
-            cudaHostAlloc(&h_bflag_raw_, flag_total_b, flags) != cudaSuccess) {
-            err = std::string("TP2 mapped pinned mailbox alloc failed: ") + cudaGetErrorString(cudaGetLastError());
+            cudaHostAlloc(&h_bmail_raw_, bmail_total_b, cudaHostAllocPortable) != cudaSuccess) {
+            err = std::string("TP2 pinned mailbox alloc failed: ") + cudaGetErrorString(cudaGetLastError());
             return false;
         }
         std::memset(h_flag_raw_, 0, flag_total_b);
-        std::memset(h_bflag_raw_, 0, flag_total_b);
     }
-    // Map device pointers on each GPU context (supports both UVA and non-UVA drivers cleanly).
+    auto* bs = new BulkSyncState();
+    h_bflag_raw_ = bs;
+    for (int own = 0; own < 2; ++own) {
+        for (int s = 0; s < 2; ++s) {
+            bs->h_stage[own][s] = reinterpret_cast<float*>(h_bmail_raw_) + (size_t) (own * 2 + s) * bmail_elems;
+        }
+    }
+    // Map graph mailbox pointers on each GPU context (supports both UVA and non-UVA drivers cleanly)
+    // and allocate a local VRAM landing buffer d_bmail_[vr][0] for hardware DMA bulk AllReduce.
     float* dm[2][2][2] = {};      // [viewing_rank][owner_rank][slot]
     uint32_t* df[2][2][2] = {};
-    float* dbm[2][2][2] = {};
-    uint32_t* dbf[2][2][2] = {};
     for (int vr = 0; vr < 2; ++vr) {
         ScopedDev on(dev_[vr]);
         void* p_mail = nullptr; void* p_flag = nullptr;
-        void* p_bmail = nullptr; void* p_bflag = nullptr;
         if (cudaHostGetDevicePointer(&p_mail, h_mail_raw_, 0) != cudaSuccess ||
-            cudaHostGetDevicePointer(&p_flag, h_flag_raw_, 0) != cudaSuccess ||
-            cudaHostGetDevicePointer(&p_bmail, h_bmail_raw_, 0) != cudaSuccess ||
-            cudaHostGetDevicePointer(&p_bflag, h_bflag_raw_, 0) != cudaSuccess) {
+            cudaHostGetDevicePointer(&p_flag, h_flag_raw_, 0) != cudaSuccess) {
             err = std::string("TP2 cudaHostGetDevicePointer failed: ") + cudaGetErrorString(cudaGetLastError());
             return false;
         }
@@ -375,14 +380,14 @@ bool Tp2Comm::init_pinned(std::string& err) {
             for (int s = 0; s < 2; ++s) {
                 const size_t idx = (size_t) (own * 2 + s);
                 dm[vr][own][s] = reinterpret_cast<float*>(p_mail) + idx * mail_elems;
-                df[vr][own][s] = reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(p_flag) + idx * 64u);
-                dbm[vr][own][s] = reinterpret_cast<float*>(p_bmail) + idx * bmail_elems;
-                dbf[vr][own][s] = reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(p_bflag) + idx * 64u);
+                df[vr][own][s] = reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(p_flag) + idx * rflag_bytes);
             }
         }
+        std::vector<uint32_t> ones((size_t) kMaxGraphRows, 1u);
         const uint32_t one = 1u;
-        if (cudaMalloc(&d_seq_[vr], sizeof(uint32_t)) != cudaSuccess ||
-            cudaMemcpy(d_seq_[vr], &one, sizeof(uint32_t), cudaMemcpyHostToDevice) != cudaSuccess ||
+        if (cudaMalloc(&d_bmail_[vr][0], bmail_elems * sizeof(float)) != cudaSuccess ||
+            cudaMalloc(&d_seq_[vr], (size_t) kMaxGraphRows * sizeof(uint32_t)) != cudaSuccess ||
+            cudaMemcpy(d_seq_[vr], ones.data(), (size_t) kMaxGraphRows * sizeof(uint32_t), cudaMemcpyHostToDevice) != cudaSuccess ||
             cudaMalloc(&d_bseq_[vr], sizeof(uint32_t)) != cudaSuccess ||
             cudaMemcpy(d_bseq_[vr], &one, sizeof(uint32_t), cudaMemcpyHostToDevice) != cudaSuccess ||
             cudaMalloc(&d_timeout_[vr], sizeof(uint32_t)) != cudaSuccess ||
@@ -401,10 +406,6 @@ bool Tp2Comm::init_pinned(std::string& err) {
             d_flag_[r][s] = df[r][r][s];
             peer_mail_[r][s] = dm[r][1 - r][s];
             peer_flag_[r][s] = df[r][1 - r][s];
-            d_bmail_[r][s] = dbm[r][r][s];
-            d_bflag_[r][s] = dbf[r][r][s];
-            peer_bmail_[r][s] = dbm[r][1 - r][s];
-            peer_bflag_[r][s] = dbf[r][1 - r][s];
         }
     }
     transport_ = Transport::Pinned;
@@ -527,41 +528,53 @@ void Tp2Comm::allreduce_f32_inplace(int rank, float* d_buf, int n_rows, int cols
         allreduce_f32_bulk(rank, d_buf, n_rows, cols, stream);
         return;
     }
-    const int n_elems = n_rows * cols;
     const uint64_t timeout_cycles = clock_khz_[rank] * 10000ull;  // 10s hardware watchdog
-    tp2_allreduce_graph_kernel<<<1, 512, 0, static_cast<cudaStream_t>(stream)>>>(
-        d_buf, n_elems,
+    const int backoff_ns = (transport_ == Transport::Pinned) ? 64 : 0;
+    tp2_allreduce_graph_kernel<<<(unsigned) n_rows, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        d_buf, cols,
         d_mail_[rank][0], d_mail_[rank][1],
         peer_mail_[rank][0], peer_mail_[rank][1],
         d_flag_[rank][0], d_flag_[rank][1],
         peer_flag_[rank][0], peer_flag_[rank][1],
-        d_seq_[rank], d_timeout_[rank], d_hits_[rank], timeout_cycles);
+        d_seq_[rank], d_timeout_[rank], d_hits_[rank], timeout_cycles, backoff_ns);
 }
 
 void Tp2Comm::allreduce_f32_bulk(int rank, float* d_buf, int n_rows, int cols, void* stream) const {
     if (!active() || (rank != 0 && rank != 1) || d_buf == nullptr || n_rows <= 0 || cols <= 0) return;
+    auto* bs = static_cast<BulkSyncState*>(h_bflag_raw_);
+    if (!bs || bs->timed_out.load(std::memory_order_acquire)) return;
     cudaStream_t st = static_cast<cudaStream_t>(stream);
-    const uint64_t timeout_cycles = clock_khz_[rank] * 10000ull;
     for (int r0 = 0; r0 < n_rows; r0 += kBulkSliceRows) {
         const int nr = (n_rows - r0) < kBulkSliceRows ? (n_rows - r0) : kBulkSliceRows;
         const int n_elems = nr * cols;
+        const size_t bytes = (size_t) n_elems * sizeof(float);
         float* ptr = d_buf + (size_t) r0 * (size_t) cols;
+        const int slot = (int) (bs->seq[rank] & 1u);
         const int n4 = n_elems >> 2;
         const int threads = 256;
         const int blocks = (n4 + threads - 1) / threads;
-        tp2_bulk_push_kernel<<<blocks > 0 ? blocks : 1, threads, 0, st>>>(
-            ptr, peer_bmail_[rank][0], peer_bmail_[rank][1], d_bseq_[rank], n_elems);
-        tp2_bulk_sync_kernel<<<1, 1, 0, st>>>(
-            d_bflag_[rank][0], d_bflag_[rank][1], peer_bflag_[rank][0], peer_bflag_[rank][1],
-            d_bseq_[rank], d_timeout_[rank], timeout_cycles);
-        tp2_bulk_add_kernel<<<blocks > 0 ? blocks : 1, threads, 0, st>>>(
-            ptr, d_bmail_[rank][0], d_bmail_[rank][1], d_bseq_[rank], d_timeout_[rank], d_bhits_[rank], n_elems);
-        tp2_bulk_advance_kernel<<<1, 1, 0, st>>>(d_bseq_[rank], d_bhits_[rank]);
+        if (transport_ == Transport::Peer) {
+            (void) cudaMemcpyPeerAsync(d_bmail_[1 - rank][slot], dev_[1 - rank], ptr, dev_[rank], bytes, st);
+            (void) cudaStreamSynchronize(st);
+            if (!bs->barrier_wait()) return;
+            tp2_add_dev_f32_kernel<<<blocks > 0 ? blocks : 1, threads, 0, st>>>(ptr, d_bmail_[rank][slot], n_elems);
+        } else {
+            (void) cudaMemcpyAsync(bs->h_stage[rank][slot], ptr, bytes, cudaMemcpyDeviceToHost, st);
+            (void) cudaStreamSynchronize(st);
+            if (!bs->barrier_wait()) return;
+            (void) cudaMemcpyAsync(d_bmail_[rank][0], bs->h_stage[1 - rank][slot], bytes, cudaMemcpyHostToDevice, st);
+            tp2_add_dev_f32_kernel<<<blocks > 0 ? blocks : 1, threads, 0, st>>>(ptr, d_bmail_[rank][0], n_elems);
+        }
+        ++bs->seq[rank];
+        if (rank == 0) bs->hits.fetch_add(1, std::memory_order_relaxed);
     }
 }
 
 bool Tp2Comm::timed_out() const {
     if (!active()) return false;
+    if (auto* bs = static_cast<BulkSyncState*>(h_bflag_raw_)) {
+        if (bs->timed_out.load(std::memory_order_acquire)) return true;
+    }
     for (int r = 0; r < 2; ++r) {
         ScopedDev on(dev_[r]);
         uint32_t v = 0;
@@ -580,11 +593,11 @@ uint64_t Tp2Comm::gpu_allreduce_hits() const {
 }
 
 uint64_t Tp2Comm::gpu_bulk_hits() const {
-    if (!active() || !d_bhits_[0]) return 0;
-    ScopedDev on0(dev_[0]);
-    unsigned long long v = 0;
-    (void) cudaMemcpy(&v, d_bhits_[0], sizeof(unsigned long long), cudaMemcpyDeviceToHost);
-    return (uint64_t) v;
+    if (!active()) return 0;
+    if (auto* bs = static_cast<BulkSyncState*>(h_bflag_raw_)) {
+        return bs->hits.load(std::memory_order_acquire);
+    }
+    return 0;
 }
 
 void Tp2Comm::print_startup_banner(const char* mode_reason) const {

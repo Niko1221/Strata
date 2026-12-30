@@ -18,6 +18,7 @@
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/native_qsa_indexer.hpp"
+#include "strata/kernels/ngram.hpp"
 #include "strata/kernels/ple.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
@@ -37,6 +38,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <numeric>
 #include <vector>
 
@@ -828,23 +830,35 @@ bool Tp2PrefillQ4::run_chunk_rank(const int64_t* tokens, int64_t c0, int64_t T, 
 
     for (int64_t l = 0; l < g.n_layers; ++l) {
         if (l == 1 && ple_on) {
-            const int32_t saved_prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
-            int32_t prev[2] = {saved_prev[0], saved_prev[1]};
+            std::vector<uint32_t> ple_rows((size_t) T * (size_t) strata::kernels::PLE_N_HEADS);
+            int32_t pv[2] = {ss.ple_prev[0], ss.ple_prev[1]};
             for (int64_t t = 0; t < T; ++t) {
-                ss.ple_prev[0] = prev[0];
-                ss.ple_prev[1] = prev[1];
-                ss.ple_token = (int32_t) tokens[c0 + t];
-                if (!core::ple_stage_token(ss.ple, m.cs, err)) return false;
+                const int32_t tok = (int32_t) tokens[c0 + t];
+                strata::kernels::ngram_rows(&tok, pv, 1, ss.ple.consts,
+                                            ple_rows.data() + (size_t) t * (size_t) strata::kernels::PLE_N_HEADS);
+                pv[0] = pv[1];
+                pv[1] = tok;
+            }
+            std::vector<float> ple_embs((size_t) T * (size_t) strata::kernels::NG_N_EMBD);
+            {
+                static std::mutex ple_gather_mu;
+                std::lock_guard<std::mutex> lk(ple_gather_mu);
+                if (!ss.ple.table->gather_batch(ple_rows.data(), (size_t) T, ple_embs.data(), err)) return false;
+            }
+            for (int64_t t = 0; t < T; ++t) {
+                if (cudaMemcpyAsync(ss.ple.emb_dev,
+                                    ple_embs.data() + (size_t) t * (size_t) strata::kernels::NG_N_EMBD,
+                                    (size_t) strata::kernels::NG_N_EMBD * sizeof(float),
+                                    cudaMemcpyHostToDevice, m.cs) != cudaSuccess) {
+                    err = "tp2_prefill: PLE H2D copy failed";
+                    return false;
+                }
                 strata::kernels::PleOut po;
                 po.normalized = m.ple_norm;
                 po.result = m.R + t * D;
                 strata::kernels::ple_block(ss.ple.emb_dev, m.R + t * D, ss.ple.hist, ss.ple.w, po, ss.ple.scratch, m.cs);
                 strata::kernels::ple_history_advance(ss.ple.hist, m.ple_norm, m.cs);
-                prev[0] = prev[1];
-                prev[1] = (int32_t) tokens[c0 + t];
             }
-            ss.ple_prev[0] = saved_prev[0];
-            ss.ple_prev[1] = saved_prev[1];
         }
 
         const std::string pfx = "blk." + std::to_string(l) + ".";

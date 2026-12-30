@@ -7067,18 +7067,32 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         ~Tp2RunGuard() { finish(); }
     } tp2_guard;
     if (tp2_rank_ == 0 && tp2_peer_ != nullptr && tp2_worker_ != nullptr) {
-        if (!tp2_peer_->linear_graph_ready(T)) {
+        const strata::spec::TreePlan* t_plan = active_tree_;
+        const strata::spec::TreePlan16* t_plan16 = active_tree16_;
+        const bool is_t = (t_plan != nullptr || t_plan16 != nullptr);
+        const bool ready1 = is_t ? tp2_peer_->tree_graph_ready(T, sel_long_) : tp2_peer_->linear_graph_ready(T, sel_long_);
+        if (!ready1) {
             bool cap_ok = false;
             std::string cap_err;
-            tp2_worker_->run([&] { cap_ok = tp2_peer_->tp2_prepare_capture(T, pos0, cap_err); });
+            tp2_worker_->run([&] { cap_ok = tp2_peer_->tp2_prepare_capture(T, pos0, cap_err, t_plan, t_plan16); });
             if (!cap_ok) { err = "verify TP2 rank 1 capture: " + cap_err; return false; }
         }
         tp2_guard.w = tp2_worker_;
         tp2_guard.submitted = true;
         Verifier* p1 = tp2_peer_;
-        tp2_worker_->submit([&tp2_guard, p1, T, tokens, pos0] {
-            tp2_guard.ok = p1->run(T, tokens, pos0, nullptr, nullptr, nullptr, tp2_guard.err1);
-        });
+        if (t_plan16 != nullptr) {
+            tp2_worker_->submit([&tp2_guard, p1, T, t_plan16, pos0] {
+                tp2_guard.ok = p1->run_tree16(T, *t_plan16, pos0, nullptr, nullptr, nullptr, tp2_guard.err1);
+            });
+        } else if (t_plan != nullptr) {
+            tp2_worker_->submit([&tp2_guard, p1, T, t_plan, pos0] {
+                tp2_guard.ok = p1->run_tree(T, *t_plan, pos0, nullptr, nullptr, nullptr, tp2_guard.err1);
+            });
+        } else {
+            tp2_worker_->submit([&tp2_guard, p1, T, tokens, pos0] {
+                tp2_guard.ok = p1->run(T, tokens, pos0, nullptr, nullptr, nullptr, tp2_guard.err1);
+            });
+        }
     }
 #endif
     const bool chain = chain_overlap();
@@ -7113,6 +7127,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                     prev[1] = tokens[p1];
                 }
                 ngram_rows(&tokens[u], prev, 1, ss.ple.consts, ple_rows + u * PLE_N_HEADS);
+#if defined(STRATA_Q4_LITE) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                if (tp2_rank_ != 1)
+#endif
                 ss.ple.table->prefetch_rows(ple_rows + u * PLE_N_HEADS);
             }
         } else {
@@ -7121,6 +7138,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                 ngram_rows(&tokens[t], prev, 1, ss.ple.consts, ple_rows + t * PLE_N_HEADS);
                 prev[0] = prev[1];
                 prev[1] = tokens[t];
+#if defined(STRATA_Q4_LITE) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                if (tp2_rank_ != 1)
+#endif
                 ss.ple.table->prefetch_rows(ple_rows + t * PLE_N_HEADS);
             }
         }
@@ -8261,6 +8281,22 @@ bool Verifier::commit_tree16(const int32_t* path, int n_keep, std::string& err) 
     err = "verify: commit_tree16 is not supported on Metal";
     return false;
 #else
+#if defined(STRATA_Q4_LITE) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    bool tp2_c1_sub = false, tp2_c1_ok = true;
+    std::string tp2_c1_err;
+    if (tp2_rank_ == 0 && tp2_peer_ != nullptr && tp2_worker_ != nullptr) {
+        Verifier* p1 = tp2_peer_;
+        tp2_c1_sub = true;
+        tp2_worker_->submit([&tp2_c1_ok, &tp2_c1_err, p1, path, n_keep] {
+            tp2_c1_ok = p1->commit_tree16(path, n_keep, tp2_c1_err);
+        });
+    }
+    struct Tp2Ct16Join {
+        Tp2Worker* w = nullptr;
+        bool* sub = nullptr;
+        ~Tp2Ct16Join() { if (sub && *sub && w) { w->wait(); *sub = false; } }
+    } tp2_cj16{tp2_worker_, &tp2_c1_sub};
+#endif
     const OnDevice on_device(device_);
 #if defined(STRATA_Q4_LITE) && defined(STRATA_RTX30_CUDA)
     if (!strata::core::r9700_q4_active() && !strata::core::kqp_draft_active() && !strata::core::rtx30_q4_active() && !strata::spec::df2_tree16_cal_enabled()) {
@@ -8326,6 +8362,13 @@ bool Verifier::commit_tree16(const int32_t* path, int n_keep, std::string& err) 
     }
 #endif
     ms_commit += ms_since(t0);
+#if defined(STRATA_Q4_LITE) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    if (tp2_c1_sub) {
+        tp2_worker_->wait();
+        tp2_c1_sub = false;
+        if (!tp2_c1_ok) { err = "verify TP2 rank 1 commit_tree16: " + tp2_c1_err; return false; }
+    }
+#endif
     return true;
 #endif
 }
@@ -8336,6 +8379,22 @@ bool Verifier::commit_tree(const int32_t* path, int n_keep, std::string& err) {
     err = "verify: commit_tree is not supported on Metal";
     return false;
 #else
+#if defined(STRATA_Q4_LITE) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    bool tp2_c1_sub = false, tp2_c1_ok = true;
+    std::string tp2_c1_err;
+    if (tp2_rank_ == 0 && tp2_peer_ != nullptr && tp2_worker_ != nullptr) {
+        Verifier* p1 = tp2_peer_;
+        tp2_c1_sub = true;
+        tp2_worker_->submit([&tp2_c1_ok, &tp2_c1_err, p1, path, n_keep] {
+            tp2_c1_ok = p1->commit_tree(path, n_keep, tp2_c1_err);
+        });
+    }
+    struct Tp2CtJoin {
+        Tp2Worker* w = nullptr;
+        bool* sub = nullptr;
+        ~Tp2CtJoin() { if (sub && *sub && w) { w->wait(); *sub = false; } }
+    } tp2_cjt{tp2_worker_, &tp2_c1_sub};
+#endif
     const OnDevice on_device(device_);
     if (n_keep < 1 || n_keep > last_t_ || n_keep > strata::spec::TreePlan::kMaxT || path == nullptr) {
         err = "verify: tree commit count out of range";
@@ -8390,17 +8449,33 @@ bool Verifier::commit_tree(const int32_t* path, int n_keep, std::string& err) {
     }
 #endif
     ms_commit += ms_since(t0);
+#if defined(STRATA_Q4_LITE) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    if (tp2_c1_sub) {
+        tp2_worker_->wait();
+        tp2_c1_sub = false;
+        if (!tp2_c1_ok) { err = "verify TP2 rank 1 commit_tree: " + tp2_c1_err; return false; }
+    }
+#endif
     return true;
 #endif
 }
 
 #if defined(STRATA_Q4_LITE) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-bool Verifier::tp2_prepare_capture(int T, int64_t pos0, std::string& err) {
+bool Verifier::tp2_prepare_capture(int T, int64_t pos0, std::string& err,
+                                   const strata::spec::TreePlan* tree,
+                                   const strata::spec::TreePlan16* tree16) {
     const OnDevice on_device(device_);
     refresh_ar();
     sel_long_ = select_graph(pos0, T, false);
+    active_tree_ = tree;
+    active_tree16_ = tree16;
+    struct ClearTree {
+        const strata::spec::TreePlan*& a;
+        const strata::spec::TreePlan16*& b;
+        ~ClearTree() { a = nullptr; b = nullptr; }
+    } clr{active_tree_, active_tree16_};
     if (!capture(T, err)) return false;
-    return capture_commit(err);
+    return (tree != nullptr || tree16 != nullptr) ? capture_commit_tree(err) : capture_commit(err);
 }
 #endif
 

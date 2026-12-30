@@ -76,6 +76,9 @@ __device__ __forceinline__ bool wait_flag_watchdog(const uint32_t* flag_ptr, uin
     const uint64_t t0 = clock64();
     uint32_t iters = 0;
     while (ld_acq_sys(flag_ptr) < want) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+        __nanosleep(64);
+#endif
         if ((++iters & 1023u) == 0u) {
             if ((uint64_t)(clock64() - t0) > timeout_cycles) {
                 atomicOr(status, 1u);
@@ -123,7 +126,7 @@ __global__ void __launch_bounds__(256) k_tp2_ar_f32_to_bf16(
     const int n4 = cols >> 2;
 
     for (int i = tid; i < n4; i += blockDim.x) {
-        dst4[i] = in4[i];
+        __stwt(&dst4[i], in4[i]);
     }
     __syncthreads();
 
@@ -141,7 +144,7 @@ __global__ void __launch_bounds__(256) k_tp2_ar_f32_to_bf16(
     uint2* out2 = reinterpret_cast<uint2*>(out_bf16 + (size_t)row * cols);
     for (int i = tid; i < n4; i += blockDim.x) {
         const float4 a = in4[i];
-        const float4 b = peer4[i];
+        const float4 b = __ldcv(&peer4[i]);
         const __nv_bfloat162 p0 = __floats2bfloat162_rn(__fadd_rn(a.x, b.x), __fadd_rn(a.y, b.y));
         const __nv_bfloat162 p1 = __floats2bfloat162_rn(__fadd_rn(a.z, b.z), __fadd_rn(a.w, b.w));
         uint2 packed;
@@ -189,7 +192,7 @@ __global__ void __launch_bounds__(256) k_tp2_ar_dual_f32_to_bf16(
     const int tot4 = na4 + nb4;
 
     for (int i = tid; i < tot4; i += blockDim.x) {
-        dst4[i] = (i < na4) ? in_a4[i] : in_b4[i - na4];
+        __stwt(&dst4[i], (i < na4) ? in_a4[i] : in_b4[i - na4]);
     }
     __syncthreads();
 
@@ -208,7 +211,7 @@ __global__ void __launch_bounds__(256) k_tp2_ar_dual_f32_to_bf16(
     uint2* out_b2 = reinterpret_cast<uint2*>(out_b + (size_t)row * cols_b);
     for (int i = tid; i < tot4; i += blockDim.x) {
         const float4 a = (i < na4) ? in_a4[i] : in_b4[i - na4];
-        const float4 b = peer4[i];
+        const float4 b = __ldcv(&peer4[i]);
         const __nv_bfloat162 p0 = __floats2bfloat162_rn(__fadd_rn(a.x, b.x), __fadd_rn(a.y, b.y));
         const __nv_bfloat162 p1 = __floats2bfloat162_rn(__fadd_rn(a.z, b.z), __fadd_rn(a.w, b.w));
         uint2 packed;

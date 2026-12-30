@@ -8359,6 +8359,9 @@ int main(int argc, char** argv) {
     strata::core::SessionState ss1;
     void* tp2_sbuf1 = nullptr;
     cudaStream_t tp2_cs1 = nullptr;
+    std::vector<float> tp2_ple_emb_host1;
+    float* tp2_ple_emb_dev1 = nullptr;
+    float* tp2_ple_scratch1 = nullptr;
     auto tp2_zero_rank1 = [&]() {
         if (!tp2_active || tp2_sbuf1 == nullptr) return;
         const strata::core::OnDevice on1(tp2_dev1);
@@ -8952,6 +8955,50 @@ int main(int argc, char** argv) {
             ss.ple.emb_dev = ple_emb_dev;
             ss.ple.scratch = ple_scratch;
         }
+#ifdef STRATA_Q4_TP2
+        if (tp2_active) {
+            const strata::core::WeightRef* wk1 = wt1.find("blk.1.ple_key.weight");
+            const strata::core::WeightRef* wv1 = wt1.find("blk.1.ple_value.weight");
+            const strata::core::WeightRef* wnk1 = wt1.find("blk.1.ple_norm_key.weight");
+            const strata::core::WeightRef* wnq1 = wt1.find("blk.1.ple_norm_query.weight");
+            const strata::core::WeightRef* wnc1 = wt1.find("blk.1.ple_norm_conv.weight");
+            const strata::core::WeightRef* wc1 = wt1.find("blk.1.ple_conv1d.weight");
+            if (!wk1 || !wv1 || !wnk1 || !wnq1 || !wnc1 || !wc1) {
+                std::fprintf(stderr, "strata generate: [strata-tp2] CUDA%d missing blk.1.ple_* tensors\n", tp2_dev1);
+                return 1;
+            }
+            if (!wk1->quantized()) {
+                ss1.ple.w.key_bf16 = (const uint16_t*) wk1->data;
+            } else if (wk1->data != nullptr) {
+                ss1.ple.w.key_codes = (const uint8_t*) wk1->data;
+                ss1.ple.w.key_scales = (const float*) ((const uint8_t*) wk1->data + wk1->codes_bytes);
+            }
+            if (o.native_ple_key && wk1->quantized()) {
+                ss1.ple.w.key_native_data = wk1->native_data;
+                ss1.ple.w.key_native_type = wk1->native_type;
+                ss1.ple.w.key_native_q8_1 = wk1->native_q8_1;
+            }
+            ss1.ple.w.value_bf16 = (const uint16_t*) wv1->data;
+            ss1.ple.w.norm_key = (const float*) wnk1->data;
+            ss1.ple.w.norm_query = (const float*) wnq1->data;
+            ss1.ple.w.norm_conv = (const float*) wnc1->data;
+            ss1.ple.w.conv1d_f16 = (const uint16_t*) wc1->data;
+            ss1.ple.consts = ple_consts_run;
+            ss1.ple.table = &ple_table;
+            ss1.ple.token = &ss1.ple_token;
+            ss1.ple.prev = ss1.ple_prev;
+            tp2_ple_emb_host1.assign((size_t) strata::kernels::NG_N_EMBD, 0.0f);
+            ss1.ple.emb_host = tp2_ple_emb_host1.data();
+            const strata::core::OnDevice on1(tp2_dev1);
+            if (cudaMalloc((void**) &tp2_ple_emb_dev1, (size_t) strata::kernels::NG_N_EMBD * 4) != cudaSuccess ||
+                cudaMalloc((void**) &tp2_ple_scratch1, strata::core::ple_run_scratch_bytes()) != cudaSuccess) {
+                std::fprintf(stderr, "strata generate: [strata-tp2] CUDA%d PLE buffers failed\n", tp2_dev1);
+                return 1;
+            }
+            ss1.ple.emb_dev = tp2_ple_emb_dev1;
+            ss1.ple.scratch = tp2_ple_scratch1;
+        }
+#endif
     } else {
         std::fprintf(stderr,
                      "strata generate: PLE OFF by explicit --no-ple diagnostic request.\n"
@@ -10995,14 +11042,20 @@ int main(int argc, char** argv) {
                                  tp2_dev1, (double) sb1 / 1048576.0);
                     return false;
                 }
+                ss1.ple.hist = ss1.ple_hist;
                 strata::core::session_zero(ss1, g_tp, nullptr, tp2_cs1);
                 if (cudaStreamSynchronize(tp2_cs1) != cudaSuccess) {
                     std::fprintf(stderr, "strata generate: [strata-tp2] CUDA%d session_zero failed\n", tp2_dev1);
                     return false;
                 }
-                std::fprintf(stderr, "[strata-tp2] CUDA%d (rank 1): session ready (%.1f MiB, context %lld, n_head_kv=%lld, ssm_v_heads=%lld)\n",
+                if (!o.ple_gguf.empty() && !ss1.ple.ready()) {
+                    std::fprintf(stderr, "strata generate: [strata-tp2] CUDA%d PLE run not ready after construction\n", tp2_dev1);
+                    return false;
+                }
+                std::fprintf(stderr, "[strata-tp2] CUDA%d (rank 1): session ready (%.1f MiB, context %lld, n_head_kv=%lld, ssm_v_heads=%lld, ple=%s)\n",
                              tp2_dev1, (double) sb1 / 1048576.0, (long long) o.max_context,
-                             (long long) g_tp.n_head_kv, (long long) g_tp.ssm_v_heads);
+                             (long long) g_tp.n_head_kv, (long long) g_tp.ssm_v_heads,
+                             ss1.ple.ready() ? "ON" : "OFF");
             }
 #endif
             if (!o.ple_gguf.empty()) {
@@ -12508,8 +12561,12 @@ int main(int argc, char** argv) {
         const auto head_t0 = std::chrono::steady_clock::now();
         native_head.set_max_rows(o.spec);
 #ifdef STRATA_Q4_TP2
-        if (!native_head.load(o.native_head_shards, g.n_embd, n_vocab, err, tp2_active ? tp2_dev1 : o.peer_device,
-                              /*defer_packed=*/true, /*force_split=*/tp2_active)) {
+        // Split the LM head across GPU 0 + GPU 1 only when direct P2P is active AND no drafter requires
+        // reading full head_->weights() on GPU 0. Over Pinned-host-bridge or with MTP/DFlash-2, keeping
+        // the full 515 MiB head on GPU 0 unlocks VHEAD_BITPLANE (2.5x faster LM head) and native drafters.
+        const bool tp2_split_head = tp2_active && tp2_comm.p2p() && o.mtp.empty() && o.draft != "dflash2" && o.draft != "auto";
+        if (!native_head.load(o.native_head_shards, g.n_embd, n_vocab, err, tp2_split_head ? tp2_dev1 : o.peer_device,
+                              /*defer_packed=*/true, /*force_split=*/tp2_split_head)) {
 #else
         if (!native_head.load(o.native_head_shards, g.n_embd, n_vocab, err, o.peer_device, /*defer_packed=*/true)) {
 #endif
@@ -12782,9 +12839,27 @@ int main(int argc, char** argv) {
         // CUDA driver-lock contention between cublasCreate/GemmEx and 20 GiB host page pinning.
         if (named) {
             if (strata::core::rtx30_sync_gemm_warmup_on(dev)) {
+#ifdef STRATA_Q4_TP2
+                if (tp2_active && tp2_worker) {
+                    const int d1 = tp2_dev1;
+                    tp2_worker->submit([d1] { strata::prefill::warm_gemm_libraries(d1); });
+                }
+#endif
                 strata::prefill::warm_gemm_libraries(dev);
+#ifdef STRATA_Q4_TP2
+                if (tp2_active && tp2_worker) tp2_worker->wait();
+#endif
             } else {
+#ifdef STRATA_Q4_TP2
+                const bool w_tp2 = tp2_active;
+                const int d1 = tp2_dev1;
+                g_warm_thr = std::thread([dev, w_tp2, d1] {
+                    strata::prefill::warm_gemm_libraries(dev);
+                    if (w_tp2) strata::prefill::warm_gemm_libraries(d1);
+                });
+#else
                 g_warm_thr = std::thread([dev] { strata::prefill::warm_gemm_libraries(dev); });
+#endif
             }
         }
 #else  // not STRATA_RTX30_CUDA: the base text
@@ -20200,6 +20275,9 @@ int main(int argc, char** argv) {
             vh1.blob = thits.blob;
             {
                 const strata::core::OnDevice on1(tp2_dev1);
+#if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
+                ver1_own->bind_providers(cuda_providers);
+#endif
                 ver1_own->bind_compiled_engine(&compiled_engine);
                 ver1_own->set_no_pcie_share(true);
                 ver1_own->set_tp2(1, &tp2_comm, nullptr, nullptr, tp2_all_combined, nullptr);
@@ -40597,6 +40675,9 @@ int main(int argc, char** argv) {
             vh1.blob = thits.blob;
             {
                 const strata::core::OnDevice on1(tp2_dev1);
+#if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
+                ver1_cli->bind_providers(cuda_providers);
+#endif
                 ver1_cli->bind_compiled_engine(&compiled_engine);
                 ver1_cli->set_no_pcie_share(true);
                 ver1_cli->set_tp2(1, &tp2_comm, nullptr, nullptr, tp2_all_combined, nullptr);
