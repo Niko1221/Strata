@@ -228,3 +228,59 @@ This runs the same CPU cases as `unified_cache_test`, including a simulated
 On a CUDA host run the Glimmer unit suite including `test_conversation_cache`.
 It compares greedy output for RAM and forced SSD reloads against uninterrupted
 generation and exercises image prompts, wrapped rings and constrained RAM.
+
+### Glimmer text restore on December 29, 2026
+
+The test checkout was `9dc357b0e034a2263dbde20a58ba747746a72340` on RHEL 8.10
+with a GeForce RTX 5070 Ti (16 GB). Its Glimmer and shared cache sources
+match `f9dd13e28411de6d1ec50e723a5af227b698e450`. All 23 Glimmer CUDA unit
+tests passed, including `test_conversation_cache`.
+
+Run each configuration in a fresh process. Set RAM to 4096 MiB for the
+first run. For the second, set RAM to 152 MiB and append
+`--conversation-cache-dir DIR --conversation-cache-disk-mib 4096` with an
+empty private directory.
+
+```sh
+strata-glimmer --serve --model Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf \
+  --draft dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf --ctx 8192 --parallel 1 \
+  --kv auto --conversation-cache-mib "$RAM"
+```
+
+After `READY`, send `GEN 2 cache_prompt=1 temperature=0 IDS` four times.
+Use comma-separated IDs given by `base + (i % 1024)` starting at zero.
+Use (base, length) pairs (3000, 2048), (6000, 2048), (9000, 16) and
+(3000, 2048). Append `42,43` to the final request. Wait for `DONE` and
+800 ms between requests. Send `QUIT` at the end.
+
+Both runs reported `RESUME 2048` and returned tokens `2946,40` on the
+last request. The second run created a 151,076,940-byte session file.
+This checks text restore with a warm filesystem cache. Physical disk reads,
+real images and ABBA performance were not measured in this run.
+
+### NCX text restore on the same checkout and GPU
+
+Use the same ID formula, wait times and SSD arguments as above. Start a
+fresh process for each row. Only the 4096 MiB runs omit the SSD arguments.
+
+```sh
+ncx serve --model NemoChonk-Nano-95B-A7B-Ultra.strata --ctx 4096 \
+  --kv bf16 --no-mtp --max-ckpts 1 --conversation-cache-slots 4 \
+  --conversation-cache-min-tokens 1024 --conversation-cache-mib "$RAM"
+```
+
+Each base supplies 2048 IDs. Append the suffix only to the final request.
+Use `GEN 1 temperature=0 IDS` for the first row and
+`GEN 2 cache_prompt=1 temperature=0 IDS` for the other rows.
+
+| RAM (MiB) | Bases in order | Suffix | Final resume | Output IDs |
+| --- | --- | --- | --- | --- |
+| 4096 and 64 | 3000, 6000, 9000, 3000 | 42,43 | 2048 | 1058 |
+| 4096 and 128 | 3000, 6000, 9000, 3000 | 42,43 | 0 | 1058,1032 |
+| 40 | 3000, 6000, 3000 | 3000,3001,42 | 2049 | 1010,4321 |
+
+In the second row the saved checkpoint included the first generated token,
+3000. The new suffix began with 42, so NCX ran prefill on the full prompt again.
+In the last row the suffix included both generated IDs. The log showed
+direct SSD capture and restore of 2049 tokens. All five processes exited
+with code zero. These cases did not cover MTP or cross-process restore.
