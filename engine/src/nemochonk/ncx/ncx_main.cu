@@ -1091,6 +1091,8 @@ struct Engine {
          *d_idx_k = nullptr, *d_idx_kn = nullptr, *d_idx_w = nullptr;
     float *d_idx_scores = nullptr, *d_split_o = nullptr, *d_split_ml = nullptr;
     size_t idx_scores_elems = 0;
+    float* pp_saved_idx_scores = nullptr;
+    size_t pp_saved_idx_scores_elems = 0;
     size_t split_slots_cap = 0, pp_saved_split_slots_cap = 0;
     uint32_t* d_idx_topk_scratch = nullptr;
     int32_t* d_idx_topk = nullptr;
@@ -5213,7 +5215,30 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
     }
     const bool use_multi = (super_T > T);
     const size_t lm_need = use_multi ? ((size_t)super_T * per_tok_lm + 4096) : (allow_super && lm_env ? zacc_s1_need : 0);
-    const size_t need = row_need + extra + (allow_super && lm_env ? tab_need : 0) + lm_need + kv_mir_need;
+    // Borrow a larger d_idx_scores from the prefill arena so k_dsa_indexer_scores_fast (64x64 mma.sync) stays active past 131K/262K
+    // instead of falling back to scores_tc (32x32) or non-TC scores_vec, and concurrent grid.y tiles share d.ikc in L2.
+    // Zero permanent VRAM cost; restored in pp_end().
+    static const int pp_idx_req = std::getenv("NCX_PP_IDX_TILE") ? std::atoi(std::getenv("NCX_PP_IDX_TILE")) : 256;
+    const size_t max_end = (size_t)std::min(max_ctx, pos + n_tokens);
+    const size_t base_need = row_need + extra + (allow_super && lm_env ? tab_need : 0) + lm_need + kv_mir_need;
+    int pp_idx_tile = 0;
+    size_t pp_idx_elems = 0, idx_need = 0;
+    if (pp_idx_req >= 32 && max_end > (size_t)DSA_TOPK) {
+        const size_t cur_fit = max_end ? (idx_scores_elems / max_end) : 0;
+        const int cap_tile = std::min(T, pp_idx_req);
+        for (int cand_tile : { cap_tile, 128, 64, 32 }) {
+            if (cand_tile < 32 || cand_tile > cap_tile || (size_t)cand_tile <= cur_fit) continue;
+            const size_t elems = (size_t)cand_tile * max_end;
+            const size_t bytes = elems * sizeof(float) + 256;
+            if ((double)(base_need + bytes) <= frac * (double)hot_span) {
+                pp_idx_tile = cand_tile;
+                pp_idx_elems = elems;
+                idx_need = bytes;
+                break;
+            }
+        }
+    }
+    const size_t need = base_need + idx_need;
 
     int k = tier.nhot_active - 1;
     while (k > 0 && hot_end - ((tier.slot_off[(size_t)k] + 255) & ~(size_t)255) < need) --k;
@@ -5285,6 +5310,12 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
     } else if (kv_ik_plan_cells > 0) {
         d_pp_kv_ik = dalloc<bf16>((size_t)kv_ik_plan_cells * IDX_HD);
         pp_kv_ik_cells = kv_ik_plan_cells;
+    }
+    pp_saved_idx_scores = d_idx_scores;
+    pp_saved_idx_scores_elems = idx_scores_elems;
+    if (pp_idx_elems > 0) {
+        d_idx_scores = dalloc<float>(pp_idx_elems);
+        idx_scores_elems = pp_idx_elems;
     }
     if (allow_super && lm_env) {
         // Allocate static ExpDesc tables + layer-major buffers inside the same borrowed arena
@@ -5429,6 +5460,10 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
                      pp_kv_mirror_cells > 0 ? pp_kv_mirror_cells : pp_kv_ik_cells,
                      kv_mir_need / 1048576.0);
     }
+    if (pp_idx_tile > 0) {
+        std::fprintf(stderr, "[pp-pool] indexer tile %d (%.1f MiB borrowed from arena for pos+n=%zu)\n",
+                     pp_idx_tile, (double)idx_need / 1048576.0, max_end);
+    }
     return T;
 }
 
@@ -5461,6 +5496,12 @@ void Engine::pp_end() {
     d_lm_zacc = nullptr;
     d_lm_ids = nullptr;
     d_lm_wts = nullptr;
+    if (pp_saved_idx_scores != nullptr) {
+        d_idx_scores = pp_saved_idx_scores;
+        idx_scores_elems = pp_saved_idx_scores_elems;
+        pp_saved_idx_scores = nullptr;
+        pp_saved_idx_scores_elems = 0;
+    }
     pp_stg_groups.clear();
     pp_on = false;
     pp_lm_on = false;
