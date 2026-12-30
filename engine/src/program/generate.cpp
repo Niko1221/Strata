@@ -186,6 +186,7 @@ bool conversation_session_zero_prefix(SessionState& s, const ModelGeometry& g, i
 #include "strata/program/batch_direct_slot.hpp"
 #if defined(STRATA_Q4_LITE)
 #include "strata/program/warmup_thread.hpp"
+#include "strata/program/side_hold_cap.hpp"
 #endif
 #include "strata/core/reference_placement.hpp"
 #include "strata/program/batch_read.hpp"
@@ -1722,6 +1723,10 @@ struct Options {
     /// past the resume point - the client's stripped answer.  The park is a 6-8 GB copy on the follow-up's critical
     /// path (4.7-5.0 s at 460K); the suffix is re-read only if that branch is ever revisited.  0 = park, as before.
     int64_t conversation_cache_rewind_keep = 0;
+#if defined(STRATA_Q4_LITE)
+    /// --serve (#12460): maximum prefix tokens saved in-place across a short side request (0 = auto up to 16,384).
+    int64_t conversation_cache_side_prefix = 0;
+#endif
     /// --memory-limit-mib N / STRATA_MEMORY_LIMIT_MIB: the total RAM this engine's container or cgroup may use, for a
     /// container that cannot see its real limit (0 or unset = none; the flag wins over the variable)
     int64_t memory_limit_mib = -1;
@@ -1962,6 +1967,10 @@ void usage() {
                  "                       of its live tokens are past that point (the answer a client that strips reasoning\n"
                  "                       did not send back), skip parking it (default 0 = park; the suffix is re-read only\n"
                  "                       if that branch is revisited)\n"
+#if defined(STRATA_Q4_LITE)
+                 "  --conversation-cache-side-prefix N  --serve: maximum in-place side-request hold prefix in tokens\n"
+                 "                       (default 0 = auto dynamic cap up to 16384 when free RAM permits)\n"
+#endif
                  "  --session-min-free-mib N  --serve: disk space a SAVE or an SSD tier write must leave free (default 4096; 0 = no check)\n"
                  "  --session-save-reclaim  --serve: reclaim unpinned host caches if SAVE needs RAM (opt-in)\n"
                  "  --vram-reserve-mib N  VRAM (MiB) kept free for other programs, graphs, and the head (default 700;\n"
@@ -5096,12 +5105,18 @@ int main(int argc, char** argv) {
                  a == "--conversation-cache-min-free-mib" || a == "--conversation-cache-min-tokens" ||
                  a == "--conversation-cache-park-gain" || a == "--conversation-spill-mib" ||
                  a == "--conversation-cache-rewind-keep" || a == "--conversation-spill-idle-s" ||
+#if defined(STRATA_Q4_LITE)
+                 a == "--conversation-cache-side-prefix" ||
+#endif
                  a == "--session-min-free-mib" || a == "--memory-limit-mib") {
             const std::string value = next(a.c_str());
             int64_t number = 0;
             const auto result = std::from_chars(value.data(), value.data() + value.size(), number);
             const int64_t limit = (a == "--conversation-cache-slots" || a == "--conversation-cache-min-tokens" ||
                                    a == "--conversation-cache-park-gain" || a == "--conversation-cache-rewind-keep" ||
+#if defined(STRATA_Q4_LITE)
+                                   a == "--conversation-cache-side-prefix" ||
+#endif
                                    a == "--conversation-spill-idle-s")
                                       ? INT32_MAX : INT64_MAX / (1024 * 1024);
             if (result.ec != std::errc{} || result.ptr != value.data() + value.size() || number < 0 || number > limit) {
@@ -5113,6 +5128,9 @@ int main(int argc, char** argv) {
             else if (a == "--conversation-cache-min-tokens") o.conversation_cache_min_tokens = number;
             else if (a == "--conversation-cache-park-gain") o.conversation_cache_park_gain = number;
             else if (a == "--conversation-cache-rewind-keep") o.conversation_cache_rewind_keep = number;
+#if defined(STRATA_Q4_LITE)
+            else if (a == "--conversation-cache-side-prefix") o.conversation_cache_side_prefix = number;
+#endif
             else if (a == "--session-min-free-mib") o.session_min_free_mib = number;
             else if (a == "--conversation-spill-mib") o.conversation_spill_mib = number;
             else if (a == "--conversation-spill-idle-s") o.conversation_spill_idle_s = number;
@@ -31341,7 +31359,7 @@ int main(int argc, char** argv) {
                 req_imgs.empty() && live_imgs.empty() && live_ok && (int64_t) live.size() >= 4096 &&
                 !from_live && resume == 0 && !incoming && !borrow && slot_source < 0 && !ss.shared_kv &&
 #ifdef STRATA_Q4_LITE
-                max_new > 0 && n + max_new <= 4096 - 32 && want_cvec == cvec_cached
+                max_new > 0 && want_cvec == cvec_cached
 #else
                 n < 4096 && want_cvec == cvec_cached
 #endif
@@ -31350,9 +31368,30 @@ int main(int argc, char** argv) {
 #endif
             ) {
                 const auto sp_t0 = Clock::now();
+#ifdef STRATA_Q4_LITE
+                // #12460: dynamically size the in-place side-request prefix (> 4096 up to 16384 or --conversation-cache-side-prefix)
+                // when free KV/RAM permits, guaranteeing side_end <= save_upto - 32.
+                strata::program::side_hold::PlanInput sh_in{};
+                sh_in.live_tokens = (int64_t) live.size();
+                sh_in.side_prompt_tokens = n;
+                sh_in.side_max_new = max_new;
+                sh_in.max_cells = ss.max_cells;
+                sh_in.configured_cap = o.conversation_cache_side_prefix;
+                const uint64_t kv_bpc = strata::program::kve3_auto::kv_bytes_per_cell_per_layer(
+                    g.n_head_kv, g.head_dim, o.kv == "q4_0", o.kv == "k8v4", o.kv == "int8") + 128ull;
+                sh_in.bytes_per_cell_total = (uint64_t) std::max<int64_t>(ss.qsa_alloc, 0) * kv_bpc;
+                sh_in.fixed_state_bytes = 96ull << 20;
+                const auto sh_mem = strata::core::sample_host_memory();
+                if (sh_mem) sh_in.avail_ram = sh_mem->available;
+                sh_in.ram_floor_bytes = (uint64_t) std::min<int64_t>(o.conversation_cache_min_free_mib, 512) << 20;
+                const auto sh_plan = strata::program::side_hold::plan_side_hold(sh_in);
+                const int64_t save_upto = sh_plan.hold ? sh_plan.save_upto : 0;
+                bool sp_ok = sh_plan.hold && (cudaDeviceSynchronize() == cudaSuccess);
+#else
                 const int64_t save_upto = std::min<int64_t>((int64_t) live.size(), 4096);
-                std::string sp_err;
                 bool sp_ok = (cudaDeviceSynchronize() == cudaSuccess);
+#endif
+                std::string sp_err;
                 if (sp_ok) {
                     if (ss.gdn_defer != nullptr) {
                         ss.flush_gdn_deferred(main_cs);
@@ -31400,8 +31439,14 @@ int main(int argc, char** argv) {
                                  std::chrono::duration<double, std::milli>(Clock::now() - sp_t0).count());
                 } else {
                     side_preserve = SidePreserve{};
+#ifdef STRATA_Q4_LITE
+                    if (sh_plan.hold)
+                        std::fprintf(stderr, "strata serve: conversation cache: in-place side-request preserve skipped (%s); falling back to normal park\n",
+                                     sp_err.empty() ? "sync failed" : sp_err.c_str());
+#else
                     std::fprintf(stderr, "strata serve: conversation cache: in-place side-request preserve skipped (%s); falling back to normal park\n",
                                  sp_err.empty() ? "sync failed" : sp_err.c_str());
+#endif
                 }
             }
             if (side_preserve.active) {
