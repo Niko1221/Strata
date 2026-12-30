@@ -835,6 +835,7 @@ __global__ void __launch_bounds__(256) k_gqa_attention_fp16_w(
 // GQA-tiled causal FlashAttention prefill for head_dim=128, n_head=32, n_kv=2 (group=16).
 // Grid: ((T + 3) / 4, 2 * n_kv), Block: 256 (8 warps).
 // Stages 32 KV tokens into shared memory once and reuses across 4 rows x 8 heads = 32 Q vectors.
+template <bool RegisterQ = false>
 __global__ void __launch_bounds__(256, 1) k_gqa_flash_prefill(
     const float* __restrict__ q,
     const __half* __restrict__ cache_k, const __half* __restrict__ cache_v,
@@ -858,8 +859,9 @@ __global__ void __launch_bounds__(256, 1) k_gqa_flash_prefill(
     const int h_sub = (warp & 1) * 4;
     const bool row_ok = (row < T);
 
-    // Stage Q in SMEM (16 KiB, disjoint per-thread lanes) to free 16 live registers.
+    // The register specialization removes the 16 KiB query tile from LDS.
     __shared__ float s_q[4][8][128];
+    float q_reg[4][4];
     float o0[4] = {0.f, 0.f, 0.f, 0.f};
     float o1[4] = {0.f, 0.f, 0.f, 0.f};
     float o2[4] = {0.f, 0.f, 0.f, 0.f};
@@ -871,10 +873,12 @@ __global__ void __launch_bounds__(256, 1) k_gqa_flash_prefill(
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const float* qr = q + (static_cast<size_t>(row) * n_head + (h_base + h_sub + j)) * head_dim;
-            s_q[w_row][h_sub + j][lane]      = qr[lane];
-            s_q[w_row][h_sub + j][lane + 32] = qr[lane + 32];
-            s_q[w_row][h_sub + j][lane + 64] = qr[lane + 64];
-            s_q[w_row][h_sub + j][lane + 96] = qr[lane + 96];
+#pragma unroll
+            for (int d = 0; d < 4; ++d) {
+                const int idx = lane + d * 32;
+                if constexpr (RegisterQ) q_reg[j][d] = qr[idx];
+                else s_q[w_row][h_sub + j][idx] = qr[idx];
+            }
         }
     }
 
@@ -920,10 +924,10 @@ __global__ void __launch_bounds__(256, 1) k_gqa_flash_prefill(
 
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    const float q0 = s_q[w_row][h_sub + j][lane];
-                    const float q1 = s_q[w_row][h_sub + j][lane + 32];
-                    const float q2 = s_q[w_row][h_sub + j][lane + 64];
-                    const float q3 = s_q[w_row][h_sub + j][lane + 96];
+                    const float q0 = RegisterQ ? q_reg[j][0] : s_q[w_row][h_sub + j][lane];
+                    const float q1 = RegisterQ ? q_reg[j][1] : s_q[w_row][h_sub + j][lane + 32];
+                    const float q2 = RegisterQ ? q_reg[j][2] : s_q[w_row][h_sub + j][lane + 64];
+                    const float q3 = RegisterQ ? q_reg[j][3] : s_q[w_row][h_sub + j][lane + 96];
                     float dot = q0 * k0 + q1 * k1 + q2 * k2 + q3 * k3;
 #pragma unroll
                     for (int d = 16; d > 0; d >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, d);
@@ -3843,7 +3847,7 @@ __global__ void __launch_bounds__(128) k_gqa_flash_tc_prefill_qad(
 
 // Non-TC FlashAttention prefill for Q4_1 / NVFP4 (SM70/SM75 compatible).
 // Grid: ((T + 3) / 4, 2 * n_kv), Block: 256 (8 warps).
-template <bool IS_NVFP4>
+template <bool IS_NVFP4, bool RegisterQ = false>
 __global__ void __launch_bounds__(256, 1) k_gqa_flash_prefill_qad(
     const float* __restrict__ q,
     const uint8_t* __restrict__ cache_k, const uint8_t* __restrict__ cache_v,
@@ -3869,8 +3873,9 @@ __global__ void __launch_bounds__(256, 1) k_gqa_flash_prefill_qad(
     const int stride = IS_NVFP4 ? kv_nvfp4_stride(n_kv, head_dim) : kv_q4_1_stride(n_kv, head_dim);
     const int b_base = IS_NVFP4 ? (kv_h * (head_dim >> 4)) : (kv_h * (head_dim >> 5));
 
-    // Stage Q in SMEM (16 KiB, disjoint per-thread lanes) to free 16 live registers.
+    // The register specialization removes the 16 KiB query tile from LDS.
     __shared__ float s_q[4][8][128];
+    float q_reg[4][4];
     float o0[4] = {0.f, 0.f, 0.f, 0.f};
     float o1[4] = {0.f, 0.f, 0.f, 0.f};
     float o2[4] = {0.f, 0.f, 0.f, 0.f};
@@ -3882,10 +3887,12 @@ __global__ void __launch_bounds__(256, 1) k_gqa_flash_prefill_qad(
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const float* qr = q + (static_cast<size_t>(row) * n_head + (h_base + h_sub + j)) * head_dim;
-            s_q[w_row][h_sub + j][lane]      = qr[lane];
-            s_q[w_row][h_sub + j][lane + 32] = qr[lane + 32];
-            s_q[w_row][h_sub + j][lane + 64] = qr[lane + 64];
-            s_q[w_row][h_sub + j][lane + 96] = qr[lane + 96];
+#pragma unroll
+            for (int d = 0; d < 4; ++d) {
+                const int idx = lane + d * 32;
+                if constexpr (RegisterQ) q_reg[j][d] = qr[idx];
+                else s_q[w_row][h_sub + j][idx] = qr[idx];
+            }
         }
     }
 
@@ -3944,10 +3951,10 @@ __global__ void __launch_bounds__(256, 1) k_gqa_flash_prefill_qad(
                 const float v3 = __half2float(s_v[lt][lane + 96]);
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    const float q0 = s_q[w_row][h_sub + j][lane];
-                    const float q1 = s_q[w_row][h_sub + j][lane + 32];
-                    const float q2 = s_q[w_row][h_sub + j][lane + 64];
-                    const float q3 = s_q[w_row][h_sub + j][lane + 96];
+                    const float q0 = RegisterQ ? q_reg[j][0] : s_q[w_row][h_sub + j][lane];
+                    const float q1 = RegisterQ ? q_reg[j][1] : s_q[w_row][h_sub + j][lane + 32];
+                    const float q2 = RegisterQ ? q_reg[j][2] : s_q[w_row][h_sub + j][lane + 64];
+                    const float q3 = RegisterQ ? q_reg[j][3] : s_q[w_row][h_sub + j][lane + 96];
                     float dot = q0 * k0 + q1 * k1 + q2 * k2 + q3 * k3;
 #pragma unroll
                     for (int d = 16; d > 0; d >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, d);
@@ -7053,10 +7060,83 @@ __global__ void __launch_bounds__(256) k_logits_epilogue_topk16(
     }
 }
 
+// Adapt NoTensorStrata's register-resident partial top-k to Glimmer's
+// scaled, soft-capped scores. Preserve the smaller-ID tie break and
+// distinguish valid -infinity from padding and NaNs.
+__device__ __forceinline__ void draft_wave_best(float& score, int& id, int first) {
+#pragma unroll
+    for (int step = first; step; step >>= 1) {
+        const float other = __shfl_xor_sync(0xffffffffu, score, step);
+        const int idx = __shfl_xor_sync(0xffffffffu, id, step);
+        if (other > score || (other == score && idx < id)) {
+            score = other;
+            id = idx;
+        }
+    }
+}
+
+template<int ITEMS>
+__global__ void __launch_bounds__(256) draft_top16_w32(
+    const float* logits, DraftCand* part, uint8_t* counts, int vocab, float scale, float cap) {
+    constexpr int invalid = 0x7fffffff;
+    const int tid = threadIdx.x, row = blockIdx.y, slice = blockIdx.x;
+    const int off = (row * 32 + slice);
+    const int base = slice * (256 * ITEMS);
+    __shared__ DraftCand best[8];
+    __shared__ int winner;
+    float values[ITEMS];
+#pragma unroll
+    for (int j = 0; j < ITEMS; ++j) {
+        const int id = base + tid + 256*j;
+        values[j] = id < vocab ? glimmer_logit_epilogue(logits[size_t(row)*vocab + id], scale, cap) : NAN;
+    }
+    int count = 0;
+    for (int k = 0; k < 16; ++k) {
+        float v = -INFINITY;
+        int idx = invalid;
+#pragma unroll
+        for (int j = 0; j < ITEMS; ++j) {
+            const int id = base + tid + j * 256;
+            if (values[j] > v || (values[j] == v && id < idx)) {
+                v = values[j];
+                idx = id;
+            }
+        }
+        draft_wave_best(v, idx, 16);
+        if ((tid & 31) == 0) best[tid >> 5] = {v, idx};
+        __syncthreads();
+        if (tid < 32) {
+            v = tid < 8 ? best[tid].score : -INFINITY;
+            idx = tid < 8 ? best[tid].id : invalid;
+            draft_wave_best(v, idx, 4);
+            if (!tid) {
+                winner = idx;
+                part[off * 16 + k] = {v, idx == invalid ? 0 : idx};
+                count += idx != invalid;
+            }
+        }
+        __syncthreads();
+        const int drop = winner;
+#pragma unroll
+        for (int j = 0; j < ITEMS; ++j)
+            if (drop == base + tid + j * 256) values[j] = NAN;
+    }
+    if (!tid) counts[off] = uint8_t(count);
+}
+
 inline void launch_logits_epilogue_topk16(
     const float* raw_logits, DraftCand* part_scratch, uint8_t* part_cnt_scratch,
     DraftCand* out_cands, uint8_t* out_cnt,
-    int T, int vocab, float logit_scale, float logit_softcap, cudaStream_t stream) {
+    int T, int vocab, float logit_scale, float logit_softcap, cudaStream_t stream, bool wave32 = false) {
+    if (wave32 && part_scratch && part_cnt_scratch && vocab <= 262144) {
+        const dim3 grid(32, unsigned(T));
+        if (vocab <= 131072)
+            draft_top16_w32<16><<<grid, 256, 0, stream>>>(raw_logits, part_scratch, part_cnt_scratch, vocab, logit_scale, logit_softcap);
+        else
+            draft_top16_w32<32><<<grid, 256, 0, stream>>>(raw_logits, part_scratch, part_cnt_scratch, vocab, logit_scale, logit_softcap);
+        k_topk16_s2<<<unsigned(T), 32, 0, stream>>>(part_scratch, part_cnt_scratch, out_cands, 32, vocab, out_cnt);
+        return;
+    }
     if ((vocab & 3) == 0 && part_scratch != nullptr && part_cnt_scratch != nullptr) {
         constexpr int kSplits = 16;
         k_logits_epilogue_topk16_s1<<<dim3(kSplits, static_cast<unsigned>(T)), 256, 0, stream>>>(

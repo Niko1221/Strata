@@ -33,6 +33,13 @@ elseif(NOT STRATA_GEOMETRY STREQUAL "flash_next")
   set(_strata_geo_label "${STRATA_GEOMETRY}")
 endif()
 
+# Qwen4-35B-A3B geometry fence (STRATA_Q4_LITE=1): defined ONLY when STRATA_GEOMETRY=q4_lite (and not
+# STRATA_GEOMETRY_FILE), so mature STRATA_GEOMETRY=flash_next (Qwen3.8-Flash-Next) compiles identically to v0.2.46
+# with zero functional changes when shared core/program/prefill/CUDA files carry Qwen4 v0.2.47+ paths.
+if(NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "q4_lite")
+  add_compile_definitions(STRATA_Q4_LITE=1)
+endif()
+
 # The looped-core adapter (--loop-adapter, the owner's Qwen4-35B-A3B-Loop.safetensors, community #7673) is compiled into the q4_lite shape only:
 # every other build (Flash-Next, Qwen3.6, Ling, Hy4, Inkling, SYCL ...) compiles the text it had before the adapter (STRATA_WITH_LOOP undefined).
 set(STRATA_WITH_LOOP_BUILD OFF)

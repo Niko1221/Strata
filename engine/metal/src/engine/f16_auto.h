@@ -12,6 +12,7 @@
 
 #include <cctype>
 #include <string>
+#include <vector>
 
 namespace strata::metal_engine {
 
@@ -31,6 +32,32 @@ inline bool f16_auto_for(const std::string& path, bool streaming, bool is_m5) {
         if (n.find(tag) != std::string::npos) return true;
     }
     return false;
+}
+
+// F16 (q4_lite): dtype-aware FP16 decode selection so renamed files like `trunk40.gguf` (UD-Q4_K_XL on Mac)
+// still get M1-M4 +10..19% FP16 decode instead of falling back to filename matching.
+// Expert tensor type codes match ggml/strata quant::Type: Q8_0=8, Q2_K=10, Q3_K=11, Q4_K=12, Q5_K=13, Q6_K=14,
+// IQ3_XXS=18, IQ3_S=21, IQ4_XS=23, Q2_0=29.
+inline bool f16_auto_for_dtypes(const std::string& path, const std::vector<int>& expert_types,
+                                bool streaming, bool is_m5) {
+    if (f16_auto_for(path, streaming, is_m5)) return true;
+    if (expert_types.empty()) return false;
+    size_t n_f16_k_iq3 = 0, n_iq4_xs = 0, n_iq3_s = 0, n_q2_0 = 0, n_q8_0 = 0;
+    for (int t : expert_types) {
+        if (t == 10 || t == 11 || t == 12 || t == 13 || t == 14 || t == 18 || t == 21 || t == 29) ++n_f16_k_iq3;
+        if (t == 23) ++n_iq4_xs;
+        if (t == 21) ++n_iq3_s;
+        if (t == 29) ++n_q2_0;
+        if (t == 8) ++n_q8_0;
+    }
+    const size_t total = expert_types.size();
+    if (streaming) return n_iq4_xs * 2 >= total;
+    if (is_m5) {
+        return (n_q2_0 * 2 >= total) || (n_iq3_s * 2 >= total);
+    }
+    // Resident M1-M4: enable when at least a quarter of routed expert layers are K-quant/IQ3_XXS/IQ3_S/Q2_0
+    // and the pack is not predominantly Q8_0 (UD-Q8_K_XL keeps FP32/FQ8).
+    return n_q8_0 * 2 < total && n_f16_k_iq3 * 4 >= total;
 }
 
 }  // namespace strata::metal_engine

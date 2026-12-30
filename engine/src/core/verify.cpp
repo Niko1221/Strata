@@ -1521,6 +1521,9 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     }
 #endif
     if (!ok) { err = "verify: mapped staging allocation failed " + strata::core::pin_exhausted_hint(); return false; }
+#if defined(STRATA_Q4_LITE) && !defined(STRATA_GPU_METAL)
+    h_null_hits_ = strata::kernels::native_expert_null_hits_mapped(device_);
+#endif
     if (h_mk_stall_ != nullptr) *h_mk_stall_ = 0u;
     if (g_megakernel() && mk_counters_ == nullptr) mk_counters_ = strata::kernels::mk_counters_alloc();
     // DFlash2 taps: set_taps (the drafter) or STRATA_TAP_FILE (the research dump); off, and nothing is allocated or captured, otherwise
@@ -3990,7 +3993,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         return;
                     }
 #if !defined(STRATA_GPU_METAL)
-#ifdef STRATA_RTX30_CUDA
+#if defined(STRATA_Q4_LITE) && defined(STRATA_RTX30_CUDA)
+                    if (tree_rec_ && (strata::core::r9700_q4_tree_exact() || strata::core::rtx30_q4_tree_exact() || strata::core::kqp_draft_exact() || strata::spec::df2_tree16_cal_enabled())) {
+#elif defined(STRATA_RTX30_CUDA)
                     if (tree_rec_ && (strata::core::r9700_q4_tree_exact() || strata::core::rtx30_q4_tree_exact() || strata::core::kqp_draft_exact())) {
 #else  // not STRATA_RTX30_CUDA: the base text
                     if (tree_rec_ && (strata::core::r9700_q4_tree_exact() || strata::core::kqp_draft_exact())) {
@@ -6043,6 +6048,21 @@ void Verifier::invalidate_solo_graphs() {
     solo_layer_ar_mask_ = 0;
 }
 
+#if defined(STRATA_Q4_LITE)
+void Verifier::refresh_slot_offsets(const uint64_t* slot_off, int64_t n_slots) {
+    hits_.slot_off = slot_off;
+    hits_.n_slots = n_slots;
+    if (device_ < 0) return;
+    const OnDevice on_dev(device_);
+    if (cs_) (void) cudaStreamSynchronize(cs_);
+    if (slot_off != nullptr && n_slots > 0 && slot_off_d_ != nullptr) {
+        (void) cudaMemcpy(slot_off_d_, slot_off, (size_t) n_slots * sizeof(unsigned long long), cudaMemcpyHostToDevice);
+    }
+    invalidate_solo_graphs();
+    refresh_ar();
+}
+#endif
+
 // #871: is the zero-doorbell graph right for the next window?  Only while every expert of [lb_, le_) is in VRAM now
 // (the host table is the one the device copy was uploaded from; a loan, a VRAM shrink or a swap in flight has
 // marked some -1).  Not: the doorbell graph, which asks the pool for what the device does not hold.
@@ -7494,8 +7514,34 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             err = "verify: proposal sampler unavailable or allocation/copy/launch failed";
             return false;
         }
+#ifdef STRATA_Q4_LITE
+        // Kept alive across cudaStreamSynchronize(cs_) because sample_tokens_slots copies asynchronously.
+        std::vector<SamplerSlotRow> tree_rows;
+        if (judged) ++spec_windows;
+        else if ((sampled || hist_d_ != nullptr) && (active_tree16_ != nullptr || active_tree_ != nullptr)) {
+            tree_rows.resize((size_t) T);
+            for (int u = 0; u < T; ++u) {
+                const int32_t depth_u = active_tree16_ ? active_tree16_->depth[u] : active_tree_->depth[u];
+                SamplerSlotRow& r = tree_rows[(size_t) u];
+                r.params = sp;
+                r.params.counter = (uint64_t) pos0 + (uint64_t) depth_u;
+                r.history = hist_d_ ? (hist_d_ + (size_t) u * (size_t) hist_len_) : nullptr;
+                r.history_len = hist_d_ ? hist_len_ : 0;
+                r.logits_row = u;
+                r.out_idx = u;
+            }
+            if (!sample_tokens_slots(head_logits_, (int) n_vocab_, tree_rows.data(), T, m_out_, cs_)) {
+                for (int u = 0; u < T; ++u) {
+                    const SamplerSlotRow& r = tree_rows[(size_t) u];
+                    sample_tokens(head_logits_ + (size_t) u * (size_t) n_vocab_, 1, (int) n_vocab_,
+                                  r.history, r.history_len, r.params, m_out_ + u, cs_);
+                }
+            }
+        } else sample_tokens(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, cs_);
+#else
         if (judged) ++spec_windows;
         else sample_tokens(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, cs_);
+#endif
         if (cudaStreamSynchronize(cs_) != cudaSuccess) {   // m_out_ is the mapped h_out_: synced, it is readable
             err = "verify: the head sampling failed";
             return false;
@@ -7544,6 +7590,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     for (int t = 0; t < T; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
     if (tap_file_ != nullptr && !batch_rec_) tap_write(T, tokens, pos0);
     note_nonfinite(T, nullptr);
+#if defined(STRATA_Q4_LITE) && !defined(STRATA_GPU_METAL)
+    if (!check_null_expert_hits(T, pos0, err)) return false;
+#endif
     // STRATA_LOGITS_DUMP=<path> (debug tap, off by default): the window's logits as the sampler saw them, written
     // AFTER the window (the stream is synchronised above and the graph capture is over, so a plain copy is legal -
     // the same place STRATA_DBG_NAN copies from).  One record is
@@ -8009,7 +8058,10 @@ bool Verifier::run_tree16(int T, const strata::spec::TreePlan16& tree, int64_t p
     err = "verify: run_tree16 is not supported on Metal";
     return false;
 #else
-#ifdef STRATA_RTX30_CUDA
+#if defined(STRATA_Q4_LITE) && defined(STRATA_RTX30_CUDA)
+    if (!strata::core::r9700_q4_active() && !strata::core::kqp_draft_active() && !strata::core::rtx30_q4_active() && !strata::spec::df2_tree16_cal_enabled()) {
+        err = "verify: run_tree16 requires STRATA_R9700_Q4=1 on gfx1201, STRATA_KQP_CUDA=1 on CUDA, STRATA_RTX30_Q4=1 on sm_86, or STRATA_DF2_TREE16_CAL=1 on CUDA";
+#elif defined(STRATA_RTX30_CUDA)
     if (!strata::core::r9700_q4_active() && !strata::core::kqp_draft_active() && !strata::core::rtx30_q4_active()) {
         err = "verify: run_tree16 requires STRATA_R9700_Q4=1 on gfx1201, STRATA_KQP_CUDA=1 on CUDA or STRATA_RTX30_Q4=1 on sm_86";
 #else  // not STRATA_RTX30_CUDA: the base text
@@ -8044,7 +8096,10 @@ bool Verifier::commit_tree16(const int32_t* path, int n_keep, std::string& err) 
     return false;
 #else
     const OnDevice on_device(device_);
-#ifdef STRATA_RTX30_CUDA
+#if defined(STRATA_Q4_LITE) && defined(STRATA_RTX30_CUDA)
+    if (!strata::core::r9700_q4_active() && !strata::core::kqp_draft_active() && !strata::core::rtx30_q4_active() && !strata::spec::df2_tree16_cal_enabled()) {
+        err = "verify: commit_tree16 requires STRATA_R9700_Q4=1 on gfx1201, STRATA_KQP_CUDA=1 on CUDA, STRATA_RTX30_Q4=1 on sm_86, or STRATA_DF2_TREE16_CAL=1 on CUDA";
+#elif defined(STRATA_RTX30_CUDA)
     if (!strata::core::r9700_q4_active() && !strata::core::kqp_draft_active() && !strata::core::rtx30_q4_active()) {
         err = "verify: commit_tree16 requires STRATA_R9700_Q4=1 on gfx1201, STRATA_KQP_CUDA=1 on CUDA or STRATA_RTX30_Q4=1 on sm_86";
 #else  // not STRATA_RTX30_CUDA: the base text
@@ -9367,6 +9422,29 @@ bool Verifier::instantiate_evicting(cudaGraphExec_t& ex, cudaGraph_t graph, cons
     // capture() reads as "captured" when it is not null)
     capture_oom_ = false;
     graphs_made_counter().fetch_add(1, std::memory_order_relaxed);
+#if defined(STRATA_Q4_LITE) && defined(_WIN32) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+    // #8817: On Windows WDDM CUDA, instantiating a new verify graph when < 192 MiB VRAM remains can push WDDM
+    // into page-out / nvlddmkm Event 153 TDR. Proactively evict older LRU graphs to keep safe WDDM headroom.
+    {
+        size_t fb_inst = 0, tb_inst = 0;
+        constexpr size_t kWddmGraphFloor = 192ULL << 20;
+        if (cudaMemGetInfo(&fb_inst, &tb_inst) == cudaSuccess && fb_inst < kWddmGraphFloor) {
+            bool ev = true;
+            while (ev && fb_inst < kWddmGraphFloor) {
+                if (!evict_batch_graph(key, ev, err, keep_single)) return false;
+                if (!ev && keep_t > 0) {
+                    if (!evict_window_graph(keep_t, ev, err)) return false;
+                }
+                if (ev && cudaMemGetInfo(&fb_inst, &tb_inst) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    break;
+                }
+            }
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
+#endif
     cudaGraphExec_t got = nullptr;
     cudaError_t ie = cudaGraphInstantiate(&got, graph, flags);
     // Never evict a working graph to instantiate the optional split top-k graph.
@@ -9670,6 +9748,9 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
         if (!sample_rows(S, err)) return false;
         for (int t = 0; t < S; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
         note_nonfinite(S, last_pos_b_);
+#if defined(STRATA_Q4_LITE) && !defined(STRATA_GPU_METAL)
+        if (!check_null_expert_hits(S, last_pos_b_[0], err)) return false;
+#endif
         progress_at("decode");
         progress_beat();
         return true;
@@ -9747,6 +9828,9 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     if (!sample_rows(S, err)) return false;
     for (int t = 0; t < S; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
     note_nonfinite(S, last_pos_b_);
+#if defined(STRATA_Q4_LITE) && !defined(STRATA_GPU_METAL)
+    if (!check_null_expert_hits(S, last_pos_b_[0], err)) return false;
+#endif
     progress_at("decode");
     progress_beat();
     return true;
@@ -10327,6 +10411,9 @@ int Verifier::batch_poll(PoolMultiFn pool, void* user, std::string& err) {
         for (int t = 0; t < S; ++t) b_out_[t] = ((volatile int32_t*) h_out_)[t];
         note_nonfinite(S, last_pos_b_);
     }
+#if defined(STRATA_Q4_LITE) && !defined(STRATA_GPU_METAL)
+    if (!check_null_expert_hits(S, last_pos_b_[0], err)) { b_running_ = false; return -1; }
+#endif
     ++windows;
     b_running_ = false;
     progress_beat();
@@ -10413,6 +10500,29 @@ void Verifier::note_nonfinite(int T, const int64_t* pos_b) {
         if (nf_rows_[t]) nf_row_ = t;
     if (nf_row_ >= 0) nf_pos_ = pos_b != nullptr ? pos_b[nf_row_] : last_pos0_ + nf_row_;
 }
+
+#ifdef STRATA_Q4_LITE
+bool Verifier::check_null_expert_hits(int T, int64_t pos0, std::string& err) {
+#if defined(STRATA_GPU_METAL)
+    (void) T; (void) pos0; (void) err;
+    return true;
+#else
+    if (h_null_hits_ == nullptr) return true;
+    const uint32_t hits = h_null_hits_[0];
+    if (hits == 0u) return true;
+    h_null_hits_[0] = 0u;
+    const uint32_t sym_hits = strata::kernels::native_expert_null_hits_take();
+    const uint32_t total_hits = sym_hits > hits ? sym_hits : hits;
+    std::fprintf(stderr, "strata verify ERR (F3): decode null-expert pointer guard tripped %u time(s) in window "
+                         "(T=%d, pos0=%lld, layers=[%lld..%lld), gpu=%d) — refusing silent zero output\n",
+                 total_hits, T, (long long) pos0, (long long) lb_, (long long) le_, device_);
+    err = "verify: null expert pointer encountered (" + std::to_string(total_hits) + " hit(s) at pos " +
+          std::to_string(pos0) + ", T=" + std::to_string(T) + ", layers [" + std::to_string(lb_) + "," +
+          std::to_string(le_) + "))";
+    return false;
+#endif
+}
+#endif
 
 void Verifier::ensure_full_logits(int T, bool sync) const {
 #if defined(STRATA_GPU_METAL)
@@ -10785,6 +10895,9 @@ bool Verifier::pl_finish(int32_t* out, std::string& err) {
     if (out != nullptr)
         for (int t = 0; t < T; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
     note_nonfinite(T, nullptr);
+#if defined(STRATA_Q4_LITE) && !defined(STRATA_GPU_METAL)
+    if (!check_null_expert_hits(T, last_pos0_, err)) return false;
+#endif
     progress_beat();
     return true;
 }

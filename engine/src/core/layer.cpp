@@ -54,6 +54,7 @@
 #include <limits>
 #include <type_traits>
 #ifndef _WIN32
+#include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #else
@@ -748,6 +749,10 @@ std::vector<strata::core::KvLazy> g_kv_lazy;
 uint64_t g_kv_lazy_reserved_bytes = 0;
 int64_t g_kv_lazy_min_cells = std::numeric_limits<int64_t>::max();
 int g_kv_host_lazy_auto = -1;
+#ifdef STRATA_Q4_LITE
+std::string g_kv_host_ssd_dir;
+uint64_t g_kv_host_ssd_bytes = 0;
+#endif
 
 void kv_lazy_refresh_min_cells() {
     if (g_kv_lazy.empty()) {
@@ -1202,6 +1207,12 @@ bool qsa_kv_host_ensure(int64_t cells) {
 
 void qsa_set_kv_host_lazy(bool enabled) { g_kv_host_lazy_auto = enabled ? 1 : 0; }
 
+#ifdef STRATA_Q4_LITE
+void qsa_set_kv_host_ssd_dir(const std::string& dir) { g_kv_host_ssd_dir = dir; }
+bool qsa_kv_host_ssd_active() { return g_kv_host_ssd_bytes > 0; }
+uint64_t qsa_kv_host_ssd_bytes() { return g_kv_host_ssd_bytes; }
+#endif
+
 bool qsa_kv_host_lazy() { return !g_kv_lazy.empty(); }
 
 int64_t qsa_kv_host_pinned_cells() { return g_kv_lazy_min_cells; }
@@ -1228,8 +1239,14 @@ void qsa_kv_host_release(QsaState& st) {
         const size_t n = g_kv_lazy[i].alloc_bytes;
         if (g_kv_host_bytes >= n) g_kv_host_bytes -= n;
         if (g_kv_lazy_reserved_bytes >= n) g_kv_lazy_reserved_bytes -= n;
+#if defined(STRATA_Q4_LITE) && defined(__linux__)
+        if (g_kv_lazy[i].ssd_fd >= 0 && g_kv_host_ssd_bytes >= n) g_kv_host_ssd_bytes -= n;
+#endif
 #if defined(__linux__)
         if (n > 0) (void) munmap(g_kv_lazy[i].base, n);
+#if defined(STRATA_Q4_LITE)
+        if (g_kv_lazy[i].ssd_fd >= 0) (void) close(g_kv_lazy[i].ssd_fd);
+#endif
 #endif
         g_kv_lazy.erase(g_kv_lazy.begin() + static_cast<std::ptrdiff_t>(i));
         st.host = strata::kernels::KvHostPools{};
@@ -1700,20 +1717,52 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
 #if defined(__linux__)
         if (lazy) {   // reserved, untouched: only pinned steps become resident
             const uint64_t lazy_bytes = (raw_bytes + 4 * pg + pg - 1) / pg * pg;
-#ifdef MAP_NORESERVE
-            constexpr int kLazyFlags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE;
-#else
-            constexpr int kLazyFlags = MAP_PRIVATE | MAP_ANONYMOUS;
+            int ssd_fd = -1;
+            void* m = MAP_FAILED;
+#ifdef STRATA_Q4_LITE
+            if (!g_kv_host_ssd_dir.empty()) {
+                std::error_code ec;
+                std::filesystem::create_directories(g_kv_host_ssd_dir, ec);
+                std::string tmpl = g_kv_host_ssd_dir + "/strata-kv-spill-XXXXXX";
+                std::vector<char> buf(tmpl.begin(), tmpl.end());
+                buf.push_back('\0');
+                ssd_fd = mkstemp(buf.data());
+                if (ssd_fd >= 0) {
+                    (void) unlink(buf.data());   // unlinked immediately: zero leaked files even on crash
+                    if (ftruncate(ssd_fd, static_cast<off_t>(lazy_bytes)) == 0) {
+                        m = mmap(nullptr, (size_t) lazy_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, ssd_fd, 0);
+                    }
+                    if (m == MAP_FAILED) {
+                        (void) close(ssd_fd);
+                        ssd_fd = -1;
+                    }
+                }
+            }
 #endif
-            void* m = mmap(nullptr, (size_t) lazy_bytes, PROT_READ | PROT_WRITE, kLazyFlags, -1, 0);
+            if (m == MAP_FAILED) {
+#ifdef MAP_NORESERVE
+                constexpr int kLazyFlags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE;
+#else
+                constexpr int kLazyFlags = MAP_PRIVATE | MAP_ANONYMOUS;
+#endif
+                m = mmap(nullptr, (size_t) lazy_bytes, PROT_READ | PROT_WRITE, kLazyFlags, -1, 0);
+            }
             uint8_t* lh = m == MAP_FAILED ? nullptr : static_cast<uint8_t*>(m);
             if (lh != nullptr) {
                 g_kv_host_bytes += lazy_bytes;
                 g_kv_lazy_reserved_bytes += lazy_bytes;
+#ifdef STRATA_Q4_LITE
+                if (ssd_fd >= 0) g_kv_host_ssd_bytes += lazy_bytes;
+#endif
                 st.host_cpu_base = lh;
                 st.host_device_base = lh;
                 st.host_allocation_bytes = (size_t) lazy_bytes;
+#ifdef STRATA_Q4_LITE
+                strata::core::KvLazy kv_ent{{}, {}, 0, pages, s.page_size, 0, lh, (size_t) lazy_bytes, ssd_fd};
+                g_kv_lazy.push_back(std::move(kv_ent));
+#else
                 g_kv_lazy.push_back(strata::core::KvLazy{{}, {}, 0, pages, s.page_size, 0, lh, (size_t) lazy_bytes});
+#endif
                 bind_host_arrays(lh, true);
                 if (kv_lazy_pin_state(g_kv_lazy.back(), strata::core::kKvLazyFirstCells)) {
                     kv_lazy_refresh_min_cells();
@@ -1723,11 +1772,15 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
                     g_kv_lazy.pop_back();
                     g_kv_host_bytes -= lazy_bytes;
                     g_kv_lazy_reserved_bytes -= lazy_bytes;
+#ifdef STRATA_Q4_LITE
+                    if (ssd_fd >= 0 && g_kv_host_ssd_bytes >= lazy_bytes) g_kv_host_ssd_bytes -= lazy_bytes;
+#endif
                     st.host = strata::kernels::KvHostPools{};
                     st.host_cpu_base = nullptr;
                     st.host_device_base = nullptr;
                     st.host_allocation_bytes = 0;
                     (void) munmap(lh, (size_t) lazy_bytes);
+                    if (ssd_fd >= 0) (void) close(ssd_fd);
                     kv_lazy_refresh_min_cells();
                     std::fprintf(stderr, "strata: KV streaming: lazy host pin failed; retrying eager full host pin (%.2f GiB)\n",
                                  static_cast<double>(eager_bytes) / 1073741824.0);

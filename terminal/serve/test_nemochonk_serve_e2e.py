@@ -271,6 +271,34 @@ class NemochonkServeE2E(unittest.TestCase):
             self.assertNotIn("<tool_call>", streamed)
             self.assertNotIn("[TOOL_CALLS]", streamed)
 
+    def test_an_extra_brace_in_array_tool_arguments_over_json_and_sse(self):
+        malformed = '[TOOL_CALLS]todo[ARGS]{"action":"create","tasks":[{"subject":"a"}},{"subject":"b"}]}'
+        expected = {"action": "create", "tasks": [{"subject": "a"}, {"subject": "b"}]}
+        body = {"messages": [{"role": "user", "content": "Create two tasks."}], "reasoning_effort": "high",
+                "tools": [{"type": "function", "function": {"name": "todo", "parameters": {"type": "object"}}}]}
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, Harness(
+                Path(td), [malformed + EOS] * 2, env={"STRATA_TOOL_MARKUP_RETRY": "1"}) as h:
+            url = f"{h.base}/v1/chat/completions"
+            reply = post_json(url, body)
+            choice = reply["choices"][0]
+            self.assertEqual(choice["finish_reason"], "tool_calls")
+            self.assertFalse(choice["message"]["content"])
+            (call,) = choice["message"]["tool_calls"]
+            self.assertEqual(call["function"]["name"], "todo")
+            self.assertEqual(json.loads(call["function"]["arguments"]), expected)
+            self.assertNotIn("strata_unread_tool_markup", reply)
+
+            events = post_sse(url, body)
+            choices = [e["choices"][0] for e in events if e.get("choices")]
+            self.assertEqual([c["finish_reason"] for c in choices if c.get("finish_reason")], ["tool_calls"])
+            self.assertFalse(any(c["delta"].get("content") for c in choices))
+            self.assertFalse(any("strata_unread_tool_markup" in e for e in events))
+            deltas = [tc for c in choices for tc in c["delta"].get("tool_calls", [])]
+            self.assertEqual({tc["index"] for tc in deltas}, {0})
+            self.assertEqual([tc["function"]["name"] for tc in deltas if tc["function"].get("name")], ["todo"])
+            self.assertEqual(json.loads("".join(tc["function"].get("arguments") or "" for tc in deltas)), expected)
+            self.assertEqual(len(h.gens()), 2)
+
     def test_an_explicit_min_p_of_zero_reaches_the_engine(self):
         """PR #10138 fork #87 (b): the card's min_p 0.005 is the default only for a request that names none; a request's own min_p=0 (no truncation) is sent as min_p=0.0."""
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, Harness(Path(td), ["Hi" + EOS] * 3) as h:
