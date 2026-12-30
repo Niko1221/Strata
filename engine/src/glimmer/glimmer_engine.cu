@@ -3538,6 +3538,8 @@ struct GlimmerEngine::Impl {
         if (!is_lane) repack_model_tiled_sm86();
 
         // 10c. Automatic lossless VRAM-headroom IQ* -> R4 TC-tile repacking (zero env vars, dynamically evictable).
+        // Not with lanes: the copies would fill the cards, and the lanes' KV could not take that memory back
+        // (evict_repacked_for_bytes cannot drop weights other lanes read), so a second long conversation would run out.
         if (!is_lane && opts.lanes <= 1) repack_model_iq_headroom(plan.arch);
 
         // 11. Populate EngineRuntimeInfo diagnostic summary.
@@ -9526,10 +9528,6 @@ GlimmerEngine::GlimmerEngine(const std::string& target_gguf, const std::string& 
 }
 
 GlimmerEngine::~GlimmerEngine() = default;
-
-void GlimmerEngine::finish_lanes() {
-    if (!impl_->is_lane && impl_->options.lanes > 1) impl_->repack_model_iq_headroom(impl_->saved_plan.arch);
-}
 
 const GlimmerConfig& GlimmerEngine::config() const { return impl_->model.cfg; }
 const DFlashConfig& GlimmerEngine::draft_config() const { return impl_->model.df_cfg; }

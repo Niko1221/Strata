@@ -483,13 +483,14 @@ private:
         } catch (const std::exception& e) {
             err = e.what();
             std::fprintf(stderr, "[glimmer] lane %d: %s\n", ln.slot, err.c_str());
+            try { ln.eng->invalidate_cache(); } catch (const std::exception&) {}   // nothing of the failed request is reused
         }
         const double dec_ms = ms_since(t_admit);
         std::lock_guard<std::mutex> lk(out_mu_);
         ln.admitting = false;
         ln.busy = false;   // before the line that hands the slot back
         if (admitted) {
-            const char* why = eos ? "stop" : (ln.cancel || !err.empty()) ? "cancel" : "length";
+            const char* why = !err.empty() ? "error" : eos ? "stop" : ln.cancel ? "cancel" : "length";
             std::printf("BDONE %d %d %s %.1f\n", ln.slot, produced, why, dec_ms);
             std::fprintf(stderr, "[glimmer] lane %d: prompt %zu (%d kept) %.0f ms, wrote %d in %.0f ms, drafts %d/%d, %s\n",
                          ln.slot, r.ids.size(), stats.cached_tokens, stats.pp_s * 1000.0, produced, dec_ms,
@@ -2045,8 +2046,12 @@ int main(int argc, char** argv) {
         GlimmerEngine engine(opts);
 #if GLIMMER_CUDA_ENGINE
         std::vector<std::unique_ptr<GlimmerEngine>> more_lanes;
-        for (int i = 1; i < n_lanes; ++i) more_lanes.push_back(std::make_unique<GlimmerEngine>(opts, engine));
-        engine.finish_lanes();
+        try {
+            for (int i = 1; i < n_lanes; ++i) more_lanes.push_back(std::make_unique<GlimmerEngine>(opts, engine));
+        } catch (const CudaError& e) {   // each lane holds its own KV, ring and scratch: say what to change, not only the CUDA call
+            throw std::runtime_error("not enough GPU memory for --parallel " + std::to_string(n_lanes) + " lanes (" + e.what() +
+                                     "); try --prefill-chunk 1024 or a smaller --ctx");
+        }
 #endif
         for (int d = 0; d < opts.gpus; ++d) {
             std::fprintf(stderr, "rank %d device bytes %zu (%.2f GiB)\n",

@@ -152,8 +152,6 @@ public:
                   int split_layer = 0);
     ~GlimmerEngine();
 
-    // With options.lanes > 1: after the last lane exists, gives the memory still free to faster weight copies.
-    void finish_lanes();
 
     const GlimmerConfig& config() const;
     const DFlashConfig& draft_config() const;
