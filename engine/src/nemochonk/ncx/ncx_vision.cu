@@ -268,6 +268,7 @@ struct GpuVision {
     uint8_t* arena_base = nullptr;
     size_t arena_bytes = 0;
     size_t arena_off = 0;
+    bool strict_arena = false;
 
     ~GpuVision() {
         cudaSetDevice(dev);
@@ -278,11 +279,17 @@ struct GpuVision {
     }
     bool dalloc(void** p, size_t bytes, std::string& err) {
         const size_t aligned = (bytes + 255u) & ~(size_t)255u;
-        if (arena_base && arena_off + aligned <= arena_bytes) {
-            *p = arena_base + arena_off;
-            arena_off += aligned;
-            weight_bytes += bytes;
-            return true;
+        if (arena_base) {
+            if (arena_off + aligned <= arena_bytes) {
+                *p = arena_base + arena_off;
+                arena_off += aligned;
+                weight_bytes += bytes;
+                return true;
+            }
+            if (strict_arena) {
+                err = "CUDA: out of memory (vision borrow arena exhausted)";
+                return false;
+            }
         }
         VCK(cudaMalloc(p, bytes));
         allocs.push_back(*p);
@@ -421,6 +428,9 @@ struct GpuVision {
                 act = arena_base + arena_off;
                 act_bytes = need;
                 act_from_arena = true;
+            } else if (strict_arena) {
+                err = "CUDA: out of memory (vision borrow arena activation overflow)";
+                return false;
             } else {
                 VCK(cudaMalloc(&act, need));
                 act_bytes = need;
@@ -644,6 +654,10 @@ struct GpuVision {
                 }
             }
             if (!act) {
+                if (strict_arena) {
+                    err = "CUDA: out of memory (vision borrow arena activation overflow)";
+                    return false;
+                }
                 cudaError_t me = cudaMalloc(&act, off);
                 while (me == cudaErrorMemoryAllocation && (hc > 1 || rc > 256)) {
                     (void)cudaGetLastError();
@@ -761,6 +775,7 @@ struct NcxVisionImpl {
     size_t est_weight_bytes = 0;
     uint8_t* borrow_base = nullptr;
     size_t borrow_bytes = 0;
+    bool borrow_strict = false;
     std::unique_ptr<GpuVision> g;
     std::unique_ptr<ncxv::CpuVision> c;
 };
@@ -810,20 +825,30 @@ bool NcxVision::ensure_gpu_loaded(std::string& err) {
     g->tf32 = allow_tf32;
     g->arena_base = impl->borrow_base;
     g->arena_bytes = impl->borrow_bytes;
+    g->strict_arena = impl->borrow_strict;
     if (!g->load(pk, err)) {
         (void)cudaGetLastError();
         return false;
     }
-    impl->est_weight_bytes = g->weight_bytes;
+    // Preserve aligned arena footprint including 32 MiB cuBLAS/hipBLAS workspace + 16 MiB slack so
+    // subsequent on-demand in-place borrows never under-size the arena and spill to cudaMalloc (#12592).
+    impl->est_weight_bytes = g->arena_base ? (g->arena_off + (16ull << 20))
+                                           : (g->weight_bytes + (48ull << 20));
     impl->g = std::move(g);
     impl->gpu = true;
     return true;
 }
 
-void NcxVision::set_borrow_arena(void* dev_ptr, size_t bytes) {
+void NcxVision::set_borrow_arena(void* dev_ptr, size_t bytes, bool strict) {
     if (!impl) return;
     impl->borrow_base = static_cast<uint8_t*>(dev_ptr);
     impl->borrow_bytes = dev_ptr ? bytes : 0;
+    impl->borrow_strict = (dev_ptr != nullptr) && strict;
+}
+
+size_t NcxVision::arena_act_capacity() const {
+    if (!impl || !impl->gpu || !impl->g || !impl->g->arena_base) return 0;
+    return (impl->g->arena_bytes > impl->g->arena_off) ? (impl->g->arena_bytes - impl->g->arena_off) : 0;
 }
 
 void NcxVision::unload_gpu() {
@@ -834,6 +859,7 @@ void NcxVision::unload_gpu() {
         }
         impl->borrow_base = nullptr;
         impl->borrow_bytes = 0;
+        impl->borrow_strict = false;
     }
 }
 

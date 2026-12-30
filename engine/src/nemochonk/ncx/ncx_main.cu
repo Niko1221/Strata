@@ -1155,7 +1155,21 @@ struct Engine {
     struct VisEvict { int slot; int g; uint64_t last; };
     std::vector<VisEvict> vis_ev;
     int vis_old_nhot = 0;
-    bool vision_borrow_vram(size_t want_bytes, void** out_ptr = nullptr, size_t* out_bytes = nullptr);
+    size_t budget_free_vram(size_t* raw_fb = nullptr, size_t* raw_tb = nullptr) const {
+        size_t fb = 0, tb = 0;
+        ncx_mem_info(&fb, &tb);
+        if (raw_fb) *raw_fb = fb;
+        if (raw_tb) *raw_tb = tb;
+        if (arch.integrated) return fb;
+        if (vram_cap_gib > 0.0) {
+            const size_t cap = std::min<size_t>(tb, (size_t)(vram_cap_gib * 1073741824.0));
+            const size_t used = (tb > fb) ? (tb - fb) : 0;
+            return (cap > used) ? std::min(fb, cap - used) : 0;
+        }
+        const size_t res = acfg.reserve_gib > 0.0 ? (size_t)(acfg.reserve_gib * 1073741824.0) : 0;
+        return (fb > res) ? (fb - res) : 0;
+    }
+    bool vision_borrow_vram(size_t want_bytes, void** out_ptr = nullptr, size_t* out_bytes = nullptr, bool force = false);
     void vision_restore_vram();
     struct VisionElasticScope {
         Engine& e;
@@ -4825,10 +4839,10 @@ void Engine::kv_ensure(int upto) {
         seg_graphs.clear();
 
         size_t fb = 0, tb = 0;
-        ncx_mem_info(&fb, &tb);
+        const size_t eff_fb = budget_free_vram(&fb, &tb);
 
-        // Path 1: direct hipMalloc when free VRAM headroom is ample (e.g. tier.full or large cards) and not already pool-borrowed.
-        if (!hip_dyn_kv_borrowed && fb >= total_need + (256ull << 20)) {
+        // Path 1: direct hipMalloc when budget-free VRAM headroom is ample (e.g. tier.full or large cards) and not already pool-borrowed.
+        if (!hip_dyn_kv_borrowed && eff_fb >= total_need + (256ull << 20)) {
             std::vector<void*> nkc_v(n_dsa, nullptr), nvc_v(n_dsa, nullptr);
             std::vector<bf16*> nikc_v(n_dsa, nullptr);
             bool ok = true;
@@ -5082,13 +5096,11 @@ void Engine::kv_trim() {
 #endif
 }
 
-bool Engine::vision_borrow_vram(size_t want_bytes, void** out_ptr, size_t* out_bytes) {
+bool Engine::vision_borrow_vram(size_t want_bytes, void** out_ptr, size_t* out_bytes, bool force) {
     if (out_ptr) *out_ptr = nullptr;
     if (out_bytes) *out_bytes = 0;
     if (arch.integrated || want_bytes == 0) return false;
-    size_t fb = 0, tb = 0;
-    ncx_mem_info(&fb, &tb);
-    if (fb >= want_bytes + (192ull << 20)) return false;
+    if (!force && budget_free_vram() >= want_bytes + (192ull << 20)) return false;
     if (tier.full || !tier.d_pool || tier.nhot_active <= 0) return false;
     if (pp_on) pp_end();
     CK(cudaStreamSynchronize(st));
@@ -5208,49 +5220,85 @@ bool Engine::encode_image_elastic(NcxVision& vis, const float* chw, int h, int w
         sc.borrowed_vmm = false;
     }
 
-    const size_t est_w = (ondemand && vis.vram_bytes() == 0) ? vis.estimated_weight_bytes() : 0;
     const size_t need_act = vis.scratch_bytes_for(h, w);
+    if (sc.borrowed_inplace && vis.vram_bytes() > 0 && need_act > vis.arena_act_capacity()) {
+        // Multi-image batch stepped up to a larger image: re-borrow a larger arena instead of spilling to cudaMalloc (#12592).
+        vis.unload_gpu();
+        vision_restore_vram();
+        sc.borrowed_inplace = false;
+    }
+
+    const size_t est_w = (ondemand && vis.vram_bytes() == 0) ? vis.estimated_weight_bytes() : 0;
     const size_t held_act = vis.scratch_bytes_held();
     const size_t margin = ondemand ? (256ull << 20) : (128ull << 20);
     const size_t need_extra = est_w + (need_act > held_act ? (need_act - held_act) : 0);
+    const size_t want_arena = vis.estimated_weight_bytes() + (need_act > 0 ? (need_act + (32ull << 20)) : (512ull << 20));
+    bool skip_budget_oom = false;
 
     if (need_extra > 0) {
         if (held_act > 0 && need_act > held_act) vis.release_scratch();
         size_t fb = 0, tb = 0;
-        ncx_mem_info(&fb, &tb);
-        if (fb < need_extra + margin) {
+        const size_t eff_fb = budget_free_vram(&fb, &tb);
+        if (eff_fb < need_extra + margin) {
             // Prefer zero-VMM-churn in-place expert-pool tail borrow when weights aren't loaded yet
-            // (works on BOTH CUDA and non-VMM AMD HIP, and re-seeds evicted tail experts from Host RAM on restore).
+            // (works on BOTH CUDA and non-VMM AMD HIP, respects --vram-gib / display reserve, and re-seeds on restore; #12592).
             if (ondemand && vis.vram_bytes() == 0 && !sc.borrowed_inplace && !sc.borrowed_vmm && !tier.full && tier.d_pool && tier.nhot_active > 0) {
                 void* vis_arena_ptr = nullptr;
                 size_t vis_arena_bytes = 0;
-                const size_t want_arena = vis.estimated_weight_bytes() + (need_act > 0 ? (need_act + (32ull << 20)) : (512ull << 20));
                 if (vision_borrow_vram(want_arena, &vis_arena_ptr, &vis_arena_bytes) && vis_arena_ptr && vis_arena_bytes > 0) {
-                    vis.set_borrow_arena(vis_arena_ptr, vis_arena_bytes);
-                    sc.borrowed_inplace = true;
+                    const bool strict = (vis_arena_bytes >= want_arena) || (eff_fb < (192ull << 20)) || (vram_cap_gib > 0.0);
+                    if (strict && vis_arena_bytes < vis.estimated_weight_bytes()) {
+                        // Even shedding the entire expert pool cannot fit ViT weights inside VRAM budget; avoid raiding display VRAM.
+                        vision_restore_vram();
+                    } else {
+                        vis.set_borrow_arena(vis_arena_ptr, vis_arena_bytes, strict);
+                        sc.borrowed_inplace = true;
+                    }
                 }
             }
             if (!sc.borrowed_inplace && pool_elastic && !pp_on) {
-                shrink_hot_pool_for_kv(need_extra + margin - fb, ondemand ? "Dynamic Elastic GPU vision" : "GPU vision");
+                shrink_hot_pool_for_kv(need_extra + margin - eff_fb, ondemand ? "Dynamic Elastic GPU vision" : "GPU vision");
                 if (pool_arena.mapped_bytes() < sc.prev_mapped) sc.borrowed_vmm = true;
+            }
+            if (!sc.borrowed_inplace && !sc.borrowed_vmm && ondemand && vis.vram_bytes() == 0 && vram_cap_gib > 0.0 && eff_fb < need_extra) {
+                // Respect --vram-gib strictly: never attempt doomed cudaMalloc into Linux desktop / display framebuffer headroom (#12592).
+                skip_budget_oom = true;
+                err = "out of memory (vision exceeds --vram-gib budget with no borrowable expert pool)";
             }
         }
     }
 
     if (ondemand && vis.vram_bytes() == 0) {
-        if (!vis.ensure_gpu_loaded(err)) {
+        if (skip_budget_oom || !vis.ensure_gpu_loaded(err)) {
             const bool oom = err.find("out of memory") != std::string::npos;
             if (sc.borrowed_inplace) {
                 vis.unload_gpu();
                 vision_restore_vram();
                 sc.borrowed_inplace = false;
+            } else if (oom && !skip_budget_oom && !tier.full && tier.d_pool && tier.nhot_active > 0) {
+                vis.unload_gpu();
+                void* vis_arena_ptr = nullptr;
+                size_t vis_arena_bytes = 0;
+                if (vision_borrow_vram(want_arena, &vis_arena_ptr, &vis_arena_bytes, /*force=*/true) &&
+                    vis_arena_ptr && vis_arena_bytes >= vis.estimated_weight_bytes()) {
+                    vis.set_borrow_arena(vis_arena_ptr, vis_arena_bytes, /*strict=*/true);
+                    sc.borrowed_inplace = true;
+                    err.clear();
+                    if (!vis.ensure_gpu_loaded(err)) {
+                        vis.unload_gpu();
+                        vision_restore_vram();
+                        sc.borrowed_inplace = false;
+                    }
+                } else if (vis_arena_ptr) {
+                    vision_restore_vram();
+                }
             }
-            if (oom && pool_elastic && !pp_on) {
+            if (vis.vram_bytes() == 0 && oom && pool_elastic && !pp_on) {
                 size_t fb = 0, tb = 0;
-                ncx_mem_info(&fb, &tb);
+                const size_t eff_fb = budget_free_vram(&fb, &tb);
                 const size_t want_w = vis.estimated_weight_bytes() + (512ull << 20);
                 const size_t before = pool_arena.mapped_bytes();
-                shrink_hot_pool_for_kv(fb < want_w ? (want_w - fb) : (512ull << 20), "Dynamic Elastic GPU vision weights retry");
+                shrink_hot_pool_for_kv(eff_fb < want_w ? (want_w - eff_fb) : (512ull << 20), "Dynamic Elastic GPU vision weights retry");
                 if (pool_arena.mapped_bytes() < sc.prev_mapped) sc.borrowed_vmm = true;
                 if (pool_arena.mapped_bytes() < before) {
                     err.clear();
@@ -5284,21 +5332,44 @@ bool Engine::encode_image_elastic(NcxVision& vis, const float* chw, int h, int w
         return true;
     }
 
-    if (err != "cancelled" && err.find("out of memory") != std::string::npos && pool_elastic && !pp_on && !sc.borrowed_inplace) {
-        vis.release_scratch();
-        size_t fb = 0, tb = 0;
-        ncx_mem_info(&fb, &tb);
-        const size_t extra = (need_act > 0 ? need_act : (512ull << 20)) + (256ull << 20);
-        const size_t want = fb < extra ? (extra - fb) : (256ull << 20);
-        const size_t before_retry = pool_arena.mapped_bytes();
-        shrink_hot_pool_for_kv(want, "Dynamic Elastic GPU vision retry");
-        if (pool_arena.mapped_bytes() < sc.prev_mapped) sc.borrowed_vmm = true;
-        if (pool_arena.mapped_bytes() < before_retry) {
-            err.clear();
-            if (vis.encode(chw, h, w, out, gh, gw, err, cancel_fn)) {
-                const size_t cur_v = vis.vram_bytes();
-                if (cur_v > sc.peak_vram_bytes) sc.peak_vram_bytes = cur_v;
-                return true;
+    if (err != "cancelled" && err.find("out of memory") != std::string::npos && !sc.borrowed_inplace) {
+        if (ondemand && !tier.full && tier.d_pool && tier.nhot_active > 0) {
+            vis.unload_gpu();
+            void* vis_arena_ptr = nullptr;
+            size_t vis_arena_bytes = 0;
+            if (vision_borrow_vram(want_arena, &vis_arena_ptr, &vis_arena_bytes, /*force=*/true) &&
+                vis_arena_ptr && vis_arena_bytes >= vis.estimated_weight_bytes()) {
+                vis.set_borrow_arena(vis_arena_ptr, vis_arena_bytes, /*strict=*/true);
+                sc.borrowed_inplace = true;
+                err.clear();
+                if (vis.ensure_gpu_loaded(err) && vis.encode(chw, h, w, out, gh, gw, err, cancel_fn)) {
+                    const size_t cur_v = vis.vram_bytes();
+                    if (cur_v > sc.peak_vram_bytes) sc.peak_vram_bytes = cur_v;
+                    return true;
+                }
+                vis.unload_gpu();
+                vision_restore_vram();
+                sc.borrowed_inplace = false;
+            } else if (vis_arena_ptr) {
+                vision_restore_vram();
+            }
+        }
+        if (pool_elastic && !pp_on) {
+            vis.release_scratch();
+            size_t fb = 0, tb = 0;
+            const size_t eff_fb = budget_free_vram(&fb, &tb);
+            const size_t extra = (need_act > 0 ? need_act : (512ull << 20)) + (256ull << 20);
+            const size_t want = eff_fb < extra ? (extra - eff_fb) : (256ull << 20);
+            const size_t before_retry = pool_arena.mapped_bytes();
+            shrink_hot_pool_for_kv(want, "Dynamic Elastic GPU vision retry");
+            if (pool_arena.mapped_bytes() < sc.prev_mapped) sc.borrowed_vmm = true;
+            if (pool_arena.mapped_bytes() < before_retry) {
+                err.clear();
+                if (vis.encode(chw, h, w, out, gh, gw, err, cancel_fn)) {
+                    const size_t cur_v = vis.vram_bytes();
+                    if (cur_v > sc.peak_vram_bytes) sc.peak_vram_bytes = cur_v;
+                    return true;
+                }
             }
         }
     }
@@ -8795,24 +8866,24 @@ int main(int argc, char** argv) {
     }
     if (!vision_pack.empty() && vision_enc.is_ondemand_gpu() && (cmd == "serve" || cmd == "image")) {
         size_t fb_v = 0, tb_v = 0;
-        ncx_mem_info(&fb_v, &tb_v);
+        const size_t eff_fb_v = e.budget_free_vram(&fb_v, &tb_v);
         const size_t warm_thresh = vision_enc.estimated_weight_bytes() + (1ull << 30);
-        // Auto Warm-Keep ONLY when 100% of experts already fit in VRAM AND >= ViT + 1 GiB remains free.
-        if (e.tier.full && fb_v >= warm_thresh) {
+        // Auto Warm-Keep ONLY when 100% of experts already fit in VRAM AND >= ViT + 1 GiB remains free inside budget.
+        if (e.tier.full && eff_fb_v >= warm_thresh) {
             std::string verr;
             const double tl = now_s();
             if (vision_enc.ensure_gpu_loaded(verr)) {
                 vision_load_s = now_s() - tl;
                 vision_enc.set_warm_keep(true);
                 e.vision_loaded_gpu = true;
-                std::fprintf(stderr, "[ncx] vision encoder: GPU Warm-Keep (100%% experts resident, %.2f GiB free; VRAM %.2f GiB, %.1fs)\n",
-                             fb_v / 1073741824.0, vision_enc.vram_bytes() / 1073741824.0, vision_load_s);
+                std::fprintf(stderr, "[ncx] vision encoder: GPU Warm-Keep (100%% experts resident, %.2f GiB budget-free / %.2f GiB raw-free; VRAM %.2f GiB, %.1fs)\n",
+                             eff_fb_v / 1073741824.0, fb_v / 1073741824.0, vision_enc.vram_bytes() / 1073741824.0, vision_load_s);
             } else {
                 std::fprintf(stderr, "[ncx] vision encoder: Dynamic Elastic GPU on-demand (Warm-Keep skipped: %s; 0.00 GiB idle VRAM)\n", verr.c_str());
             }
         } else {
-            std::fprintf(stderr, "[ncx] vision encoder: Dynamic Elastic GPU on-demand (0.00 GiB idle VRAM, %.2f GiB free, pool_elastic=%d; CPU fallback cap 70%%)\n",
-                         fb_v / 1073741824.0, e.pool_elastic ? 1 : 0);
+            std::fprintf(stderr, "[ncx] vision encoder: Dynamic Elastic GPU on-demand (0.00 GiB idle VRAM, %.2f GiB budget-free / %.2f GiB raw-free, pool_elastic=%d; CPU fallback cap 70%%)\n",
+                         eff_fb_v / 1073741824.0, fb_v / 1073741824.0, e.pool_elastic ? 1 : 0);
         }
     }
     if (cmd == "serve") {

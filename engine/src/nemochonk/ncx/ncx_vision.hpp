@@ -53,7 +53,9 @@ struct NcxVision {
     void unload_gpu();  // immediately releases 100% of GPU Vision weights + scratch + cuBLAS + borrowed arena
     // Optional borrowed in-place device arena (e.g. expert-pool tail) so tight GPUs (6-20 GB, CUDA & HIP)
     // run GPU Vision with 0 VMM churn and 0 cudaMalloc OOM; cleared automatically by unload_gpu().
-    void set_borrow_arena(void* dev_ptr, size_t bytes);
+    // When strict=true, allocations never spill to cudaMalloc outside the borrowed arena (#12592).
+    void set_borrow_arena(void* dev_ptr, size_t bytes, bool strict = false);
+    size_t arena_act_capacity() const;  // remaining activation bytes available inside the active borrow arena (0 if none)
     bool encode_cpu_fallback(const float* rgb_chw_normalized, int h, int w, std::vector<uint16_t>& out_bf16, int& grid_h,
                              int& grid_w, std::string& err, const std::function<bool()>& cancel_fn = {});
     bool is_ondemand_gpu() const;
