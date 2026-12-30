@@ -289,7 +289,7 @@ export function ManagedVersions({ native, families, currentId, busy, onUse, onDe
     const locale = localeTag();
     const versions = useMemo(() => new Map(families.flatMap(family => family.sizes.map(v =>
         [v.id, { family, v }] as const))), [families]);
-    const files = useMemo(() => native.installed?.models.filter(m => !m.retired && (m.ready || m.diskGb || m.custom)) ?? [], [native.installed]);
+    const files = useMemo(() => native.installed?.models.filter(m => !m.retired) ?? [], [native.installed]);
     const repeated = useMemo(() => duplicateCustomIds(files), [files]);
     const keys = useMemo(() => files.map(saved => {
         const item = versions.get(saved.model);
@@ -308,7 +308,7 @@ export function ManagedVersions({ native, families, currentId, busy, onUse, onDe
             : (v ? (catalogVersionLabel(v) || versionName(v)) : m.display_name || '');
         const pillParts = [
             quantLabel,
-            m.diskGb ? sizeGb(m.diskGb) : '',
+            m.diskGb ? sizeGb(m.diskGb) : (!m.ready && !m.custom ? tr('Missing files') : ''),
         ].filter(Boolean);
         const pillText = pillParts.join(' · ');
         const ariaTitle = m.custom ? modelName : [modelName, quantLabel && quantLabel !== modelName ? quantLabel : ''].filter(Boolean).join(' · ');
