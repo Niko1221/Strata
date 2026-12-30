@@ -3408,6 +3408,15 @@ struct InkCudaRunner {
         // Auto-fit max_ctx & split Global KV across VRAM + zero-copy mapped pinned host RAM (--kv-offload auto|on|off)!
         {
             size_t vfree = 0, vtot = 0;
+            if (!fp8_eng.cache_ready && !m.ls_active) {
+                size_t cr_later = 0;
+                if (m.man.has_dspark && df2_replaces_dspark(m.path)) {
+                    size_t vf_l = 0, vt_l = 0;
+                    if (ink_cuda_mem_info(&vf_l, &vt_l, m.primary_gpu) == cudaSuccess)
+                        cr_later = (df2_total_mib(df2_variant(vt_l < (24ull << 30)), max_slots, df2_planned_rings_here(max_slots, vt_l, m.all_sf4_vram)) + 256ull) << 20;
+                }
+                fp8_eng.init_ctrl_router_only(m, st, cr_later);
+            }
             INK_CK(ink_cuda_mem_info(&vfree, &vtot, m.primary_gpu));
             tree_cap = (max_slots <= 4 && vfree > (700ull << 20)) ? kInkMaxTree : 16;
             max_batch = std::max(max_batch, tree_cap);
@@ -4467,7 +4476,7 @@ struct InkCudaRunner {
         constexpr int D = kInkHidden;
         constexpr int D2 = 2 * D;
         const bool use_fp8 = (fp8_ci >= 0 && fp8_ci < 12 && fp8_ck >= 0 && fp8_ck < 4 &&
-                              fp8_eng.cache_ready && !m.ls_active && fp8_eng.w_ctrl_dn[fp8_ci][fp8_ck] != nullptr);
+                              (fp8_eng.cache_ready || fp8_eng.ctrl_router_ready) && !m.ls_active && fp8_eng.w_ctrl_dn[fp8_ci][fp8_ck] != nullptr);
         if (M > 16 && use_fp8 && fp8_eng.lt_ok) {
             if (fp8_eng.run_ctrl_fp8(fp8_ci, fp8_ck, cur, msg, norm_w, out, d_ctrl_gate, d_ctrl_cat, M, cat_ready, st, nullptr, nullptr, bf16_cur_msg)) {
                 return;
@@ -5301,7 +5310,7 @@ struct InkCudaRunner {
                 in_q = d_inp0; in_k = d_inp1; in_v = d_inp2;
             } else {
                 const int ci = ip - m.man.c.core_start;
-                const bool use_fp8_c = (!m.ls_active && ci >= 0 && ci < 12 && fp8_eng.cache_ready && fp8_eng.w_ctrl_dn[ci][0] != nullptr);
+                const bool use_fp8_c = (!m.ls_active && ci >= 0 && ci < 12 && (fp8_eng.cache_ready || fp8_eng.ctrl_router_ready) && fp8_eng.w_ctrl_dn[ci][0] != nullptr);
                 const int M_pad = (M <= 32) ? 32 : ((M + 31) & ~31);
                 const bool fuse_cat3_fp8 = (M > 16 && use_fp8_c && fp8_eng.lt_ok && fp8_eng.d_cat3_fp8 != nullptr && M_pad <= max_batch && M_pad <= fp8_eng.max_m);
                 const bool need_cat3 = (M <= 16) && !fuse_cat3_fp8;
@@ -6376,7 +6385,7 @@ struct InkCudaRunner {
                     moe_in_ptr, d_moe_raw, M, *cur_moe_ws,
                     d_ctrl_gain, reinterpret_cast<__half2*>(d_x_bf16),
                     m.man.c.route_scale, (mode == 2), !fuse_moe_sconv && !atomic_pf_moe, atomic_pf_moe,
-                    fp8_eng.cache_ready ? fp8_eng.w_router_h2[ip] : nullptr, (max_slots == 1));
+                    (fp8_eng.cache_ready || fp8_eng.ctrl_router_ready) ? fp8_eng.w_router_h2[ip] : nullptr, (max_slots == 1));
             } else {
                 launch_ink_moe(
                     st, cublas, m.sec4_stage(cur_stage), m.d_experts[ip], m.moe_info[ip],
