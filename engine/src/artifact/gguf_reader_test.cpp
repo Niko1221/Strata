@@ -13,6 +13,11 @@
 //   5. a tensor name whose length is near 2^64: refused as a truncated header.  The bounds check was
 //      `pos + n > size`, which wraps for such an n and let the read go on (std::string then threw
 //      length_error, so nothing was read out of bounds, but only by luck).
+//   6. general.alignment that is not an integer power of two: refused at open, and the error names the key
+//      and the value.  The value is the file's and feeds the data-start round-up: near 2^64 the round-up
+//      wrapped and the file opened with data_start() 0, inside its header; 3 put every tensor off its
+//      boundary; 0 and a float were taken as "no alignment" (32).  16384, what metal_repack.py and
+//      qwen4_mtp_strata_to_gguf.py write, still opens.
 //
 // The fixture is a minimal GGUF v3 written here (header, no metadata, two F32[8] tensors, 32-byte
 // alignment), so the test needs neither gguf-py nor a shard.  The file is closed before it is removed:
@@ -60,6 +65,30 @@ std::filesystem::path write_gguf(const std::vector<std::string>& names, bool hea
         put<uint64_t>(b, 32 * i);    // offset from data_start
     }
     if (!header_only) b.resize((b.size() + 31) / 32 * 32 + 32 * names.size(), 0);
+    const auto path = std::filesystem::temp_directory_path() / "strata_gguf_reader_test.gguf";
+    std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(b.data()), (std::streamsize)b.size());
+    return path;
+}
+
+// One F32[8] tensor after a single metadata entry, general.alignment, of value type `vtype` (4 = U32, 6 = F32,
+// 10 = U64) holding `v`; the data section starts at the next multiple of `pad`.
+std::filesystem::path write_aligned_gguf(uint32_t vtype, uint64_t v, uint64_t pad) {
+    std::vector<uint8_t> b;
+    put<uint32_t>(b, 0x46554747u);   // "GGUF"
+    put<uint32_t>(b, 3);
+    put<uint64_t>(b, 1);             // n_tensors
+    put<uint64_t>(b, 1);             // n_kv
+    put_str(b, "general.alignment");
+    put<uint32_t>(b, vtype);
+    if (vtype == 10) put<uint64_t>(b, v);
+    else if (vtype == 6) put<float>(b, (float)v);
+    else put<uint32_t>(b, (uint32_t)v);
+    put_str(b, "blk.0.attn_q.weight");
+    put<uint32_t>(b, 1);             // n_dims
+    put<uint64_t>(b, 8);
+    put<uint32_t>(b, 0);             // F32
+    put<uint64_t>(b, 0);             // offset from data_start
+    b.resize((b.size() + pad - 1) / pad * pad + 32, 0);
     const auto path = std::filesystem::temp_directory_path() / "strata_gguf_reader_test.gguf";
     std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(b.data()), (std::streamsize)b.size());
     return path;
@@ -147,6 +176,54 @@ int main() {
         check(err.find("unexpected end of file in header") != std::string::npos,
               "a name length near 2^64: refused as a truncated header");
         if (err.find("unexpected end of file in header") == std::string::npos) std::printf("  (%s)\n", err.c_str());
+    }
+    {
+        struct Bad {
+            uint32_t vtype;
+            uint64_t v;
+            const char* named;   // what the error must contain besides the key
+            const char* what;
+            const char* names;
+        };
+        const Bad bad[] = {
+            {10, UINT64_MAX, "18446744073709551615", "general.alignment 2^64-1 (U64): refused at open",
+             "  the error names the key and the value"},
+            {4, 3, "alignment 3 is", "general.alignment 3: refused at open", "  the error names the key and the value"},
+            {4, 0, "alignment 0 is", "general.alignment 0: refused at open (it was read as 32)",
+             "  the error names the key and the value"},
+            {6, 32, "not an integer", "general.alignment 32.0 (F32): refused at open",
+             "  the error names the key and says it is not an integer"},
+        };
+        for (const Bad& c : bad) {
+            const auto path = write_aligned_gguf(c.vtype, c.v, 32);
+            std::string err;
+            uint64_t start = 1;
+            try {
+                strata::GgufFile g(path.string());
+                start = g.data_start();
+            } catch (const std::exception& e) {
+                err = e.what();
+            }
+            std::filesystem::remove(path);
+            check(!err.empty(), c.what);
+            check(err.find("general.alignment") != std::string::npos && err.find(c.named) != std::string::npos, c.names);
+            if (err.empty()) std::printf("  (opened, data_start() %llu)\n", (unsigned long long)start);
+        }
+    }
+    {
+        const auto path = write_aligned_gguf(4, 16384, 16384);
+        std::string err;
+        uint64_t a = 0, start = 0;
+        try {
+            strata::GgufFile g(path.string());
+            a = g.alignment();
+            start = g.data_start();
+        } catch (const std::exception& e) {
+            err = e.what();
+        }
+        std::filesystem::remove(path);
+        check(err.empty() && a == 16384 && start == 16384, "general.alignment 16384 (metal_repack.py): opens, data at 16384");
+        if (!err.empty()) std::printf("  (%s)\n", err.c_str());
     }
     std::printf(g_fail ? "gguf_reader_test: %d FAILED\n" : "gguf_reader_test: all passed\n", g_fail);
     return g_fail ? 1 : 0;
