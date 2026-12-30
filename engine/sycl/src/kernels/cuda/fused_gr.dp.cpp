@@ -540,9 +540,33 @@ __dpct_inline__ void gr_norm_bounds_port_kernel(GrMulti m) {
     }
 }
 #ifdef STRATA_Q4_LITE
+#ifdef STRATA_Q4_LITE
+// Join the eight routed terms in rank order. Each stream reads the
+// shared projection before it applies its own residual gate.
+inline sycl::float4 qwen4_routed_update(const Qwen4RoutedTerms& terms, int tokens, int tok, int idx,
+                                         sycl::float4 shared) {
+    if (terms.counts[1] != tokens * 8) return shared;
+    constexpr int vectors = N / 4;
+    const auto* weights = terms.weights + tok * 8;
+    const auto* parts = reinterpret_cast<const sycl::float4*>(terms.partials) + tok * 8 * vectors + idx;
+    const float gate = sigmoidf_(terms.gates[tok]);
+    sycl::float4 sum = parts[0] * weights[0];
+#pragma unroll
+    for (int i = 1; i < 8; ++i)
+        sum = sycl::fma(parts[i * vectors], sycl::float4(weights[i]), sum);
+    const sycl::float4 projection = shared * gate;
+    return sum + projection;
+}
+#endif
 
+#ifdef STRATA_Q4_LITE
+template<class Rows, class Update = std::nullptr_t>
+void qwen4_normalize(sycl::queue* queue, float* xn, int tokens, Rows rows, const uint8_t* down = nullptr,
+                      Update update = nullptr) {
+#else
 template<class Rows>
 void qwen4_normalize(sycl::queue* queue, float* xn, int tokens, Rows rows, const uint8_t* down = nullptr) {
+#endif
 #else
 void launch_qwen4_gr_norm(sycl::queue* queue, const GrMulti& m) {
 #endif
@@ -595,6 +619,10 @@ void launch_qwen4_gr_norm(sycl::queue* queue, const GrMulti& m) {
                     if (a.apply) {
 #ifdef STRATA_Q4_LITE
                         auto bo = reinterpret_cast<const sycl::float4*>(a.bo_prev)[idx];
+#ifdef STRATA_Q4_LITE
+                        if constexpr (std::is_same_v<Update, Qwen4RoutedTerms>)
+                            bo = qwen4_routed_update(update, tokens, tok, idx, bo);
+#endif
 #else
                         const auto bo = reinterpret_cast<const sycl::float4*>(a.bo_prev)[idx];
 #endif
@@ -644,8 +672,39 @@ static bool qwen4_norm_strided(const GrMulti& m) {
     return true;
 }
 
+#ifdef STRATA_Q4_LITE
+template<class Update = std::nullptr_t>
+void launch_qwen4_gr_norm(sycl::queue* queue, const GrMulti& m, const uint8_t* down, Update update = nullptr) {
+#else
 void launch_qwen4_gr_norm(sycl::queue* queue, const GrMulti& m, const uint8_t* down) {
+#endif
     const auto& a = m.a[0];
+#ifdef STRATA_Q4_LITE
+    if constexpr (std::is_same_v<Update, std::nullptr_t>) {
+        // The initial layer and a completed PLE write have no pending update.
+        // Capture only the contiguous input planes in this case.
+        bool read_only = !a.apply && down && a.R && a.rs && a.w_norm;
+        for (int t = 1; read_only && t < m.T; ++t) {
+            const auto& b = m.a[t];
+            read_only = !b.apply && b.R == a.R + t * D && b.rs == a.rs + t * HC &&
+                        b.w_norm == a.w_norm && b.eps == a.eps;
+        }
+        if (read_only) {
+            qwen4_normalize(queue, m.xn, m.T, [R = a.R, norm = a.w_norm, rs = a.rs, eps = a.eps](int t) {
+                FusedGrArgs row{};
+                row.R = R + t * D;
+                row.w_norm = norm;
+                row.rs = rs + t * HC;
+                row.eps = eps;
+                return row;
+            }, down);
+            return;
+        }
+        if (!qwen4_norm_strided(m)) {
+            qwen4_normalize(queue, m.xn, m.T, [m](int t) -> const FusedGrArgs& { return m.a[t]; });
+            return;
+        }
+#else
     // The initial layer and a completed PLE write have no pending update.
     // Capture only the contiguous input planes in this case.
     bool read_only = !a.apply && down && a.R && a.rs && a.w_norm;
@@ -668,6 +727,7 @@ void launch_qwen4_gr_norm(sycl::queue* queue, const GrMulti& m, const uint8_t* d
     if (!qwen4_norm_strided(m)) {
         qwen4_normalize(queue, m.xn, m.T, [m](int t) -> const FusedGrArgs& { return m.a[t]; });
         return;
+#endif
     }
     qwen4_normalize(queue, m.xn, m.T,
         [R = a.R, out = a.R_out, bo = a.bo_prev, inj = a.inj_prev, norm = a.w_norm, rs = a.rs, eps = a.eps](int t) {
@@ -681,7 +741,11 @@ void launch_qwen4_gr_norm(sycl::queue* queue, const GrMulti& m, const uint8_t* d
             row.rs = rs + t * HC;
             row.eps = eps;
             return row;
+#ifdef STRATA_Q4_LITE
+        }, down, update);
+#else
         }, down);
+#endif
 #endif
 }
 // Cached normalized product with the original optional pending write.
@@ -5887,7 +5951,11 @@ bool fused_gr_read_multi_packed(const FusedGrArgs* a, int n_tok, float* xn_scrat
                                 unsigned long long* stamp_buf, int stamp_i0, const uint8_t* packed_up,
 #ifdef STRATA_Q4_LITE
                                 const uint8_t* packed_down, HcUpLayout layout, bool q8_down,
+#ifdef STRATA_Q4_LITE
+                                HcGdnOutput* gdn, const uint8_t* next_weights, const Qwen4RoutedTerms* routed) {
+#else
                                 HcGdnOutput* gdn, const uint8_t* next_weights) {
+#endif
     if (gdn) gdn->prepared = false;
     const bool columns = layout == HcUpLayout::Q6Columns;
 #else
@@ -5927,6 +5995,22 @@ bool fused_gr_read_multi_packed(const FusedGrArgs* a, int n_tok, float* xn_scrat
     m.xn = xn_scratch;
     m.T = n_tok;
     dpct::queue_ptr st = strata::q_of(stream);
+#ifdef STRATA_Q4_LITE
+    // The verifier passes routed terms only for an adjacent, in-place HC
+    // residual write. Consume the update exactly once before dispatch.
+    if (routed) {
+        // Only the verifier's contiguous residual and route planes can
+        // defer the combine. Reject invalid calls before touching either.
+        if (!qwen4_norm_strided(m) || !routed->partials || !routed->counts || !routed->weights ||
+            !routed->gates || !columns || !q8_down || !packed_down || N != 2048)
+            throw std::invalid_argument("invalid Qwen4 resident HC inputs");
+        launch_qwen4_gr_norm(st, m, packed_down, *routed);
+        for (int t = 0; t < n_tok; ++t) {
+            m.a[t].R = m.a[t].R_out;
+            m.a[t].apply = false;
+        }
+    }
+#endif
     // STRATA_HC_Q8=1: the Q8_0 projections native_dense loaded (null otherwise: the BF16 read below, as before)
     if (a[0].q8_down != nullptr && a[0].q8_up != nullptr && gr_q8::read(m, st)) return false;
     // STRATA_GR_FUSED=1: the two-kernel BF16 read above (another summation order - opt-in; unset: the reads below)
@@ -6098,8 +6182,14 @@ bool fused_gr_read_multi_packed(const FusedGrArgs* a, int n_tok, float* xn_scrat
     {
         if (qwen4_read && !cached_norm && !g_gr_lo_once) {
 #ifdef STRATA_Q4_LITE
+#ifdef STRATA_Q4_LITE
+            if (!routed)
+                launch_qwen4_gr_norm(st, m, columns && q8_down && strata::kqp_b70::enabled(st->get_device())
+                                           ? packed_down : nullptr);
+#else
             launch_qwen4_gr_norm(st, m, columns && q8_down && strata::kqp_b70::enabled(st->get_device())
                                        ? packed_down : nullptr);
+#endif
 #else
             launch_qwen4_gr_norm(st, m);
 #endif
