@@ -8038,7 +8038,23 @@ int main(int argc, char** argv) {
     if (hc_req8_env && multi_gpu)
         std::fprintf(stderr, "strata generate: WARNING: STRATA_HC_REQ8 does not support a layer split yet - the BF16 "
                              "projections are used\n");
+#if defined(STRATA_Q4_LITE)
+#if defined(STRATA_USE_HIP)
+    const bool hc_q8_requant = ::strata::program::RuntimeConfig::value("STRATA_HC_Q8_REQUANT") != nullptr &&
+                               std::atoi(::strata::program::RuntimeConfig::value("STRATA_HC_Q8_REQUANT")) != 0;
+    const bool hc_q8_native = !metal_window_slim && !o.native_dense_gguf.empty() && !multi_gpu &&
+                              strata::core::NativeDense::hc_q8_requested() &&
+                              (hc_q8_requant || strata::core::NativeDense::gguf_carries_q8_hc(o.native_dense_gguf));
+#else
+    const bool hc_q8_native = !metal_window_slim && !o.native_dense_gguf.empty() && !multi_gpu &&
+                              strata::core::NativeDense::hc_q8_requested();
+#endif
+    if (hc_req8_env && hc_q8_native)
+        std::fprintf(stderr, "strata generate: STRATA_HC_Q8=1 supersedes STRATA_HC_REQ8=1 (loading single Q8_0 HC copy)\n");
+    const bool hc_q8 = hc_req8_env && !multi_gpu && !hc_q8_native;
+#else
     const bool hc_q8 = hc_req8_env && !multi_gpu;
+#endif
     if (hc_q8) strata::core::WeightTable::hc_q8_names(g.n_layers, skip);
     uint64_t pool_bytes = 0;
     void* arena = nullptr;
