@@ -16,22 +16,30 @@ struct TrunkSlot {
     int8_t* xq = nullptr;   // [16][12288] quantized int8 activations (supports E9 wide verify M <= 16)
     float2* xd = nullptr;   // [16][384]   per-32 (d, d * sum_q)
 };
-static TrunkSlot g_slot[2];
-static cudaStream_t g_stream1 = nullptr;
+static TrunkSlot g_slot[16][2];
+static cudaStream_t g_stream1[16] = {};
+
+inline int cur_dev() {
+    int dev = 0;
+    cudaGetDevice(&dev);
+    return dev & 15;
+}
 
 inline void ensure_slots(cudaStream_t second_st) {
-    if (second_st) g_stream1 = second_st;
+    const int dev = cur_dev();
+    if (second_st) g_stream1[dev] = second_st;
     for (int i = 0; i < 2; ++i) {
-        if (!g_slot[i].xq) {
-            cudaMalloc(&g_slot[i].xq, (size_t)16 * 12288);
-            cudaMalloc(&g_slot[i].xd, (size_t)16 * 384 * sizeof(float2));
+        if (!g_slot[dev][i].xq) {
+            cudaMalloc(&g_slot[dev][i].xq, (size_t)16 * 12288);
+            cudaMalloc(&g_slot[dev][i].xd, (size_t)16 * 384 * sizeof(float2));
         }
     }
 }
 
 inline TrunkSlot& slot_for(cudaStream_t st) {
-    if (!g_slot[0].xq) ensure_slots(nullptr);
-    return (st == g_stream1 && g_stream1) ? g_slot[1] : g_slot[0];
+    const int dev = cur_dev();
+    if (!g_slot[dev][0].xq) ensure_slots(nullptr);
+    return (st == g_stream1[dev] && g_stream1[dev]) ? g_slot[dev][1] : g_slot[dev][0];
 }
 
 // Quantize x[M, K] (bf16, optional clamped relu^2) -> xq[M, K] + xd[M, K/32]. Grid: (K/128, M), Block: 32.

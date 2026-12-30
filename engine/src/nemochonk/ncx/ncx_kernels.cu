@@ -1562,14 +1562,18 @@ void launch_gemv_q8f_write(const int8_t* q, const float* sc, const __nv_bfloat16
 // sp-trunk: plane scratch of the dp4a trunk GEMV, one slot for `main_st` and one for `second_st` (the mixer branch); called once at load
 void dm_set_global(bool on) { sm86q::g_dm_global = on; }
 void dm_init_slots(cudaStream_t second_st) {
-    if (sm86q::dm_slots_ready()) return;
-    for (int i = 0; i < 2; ++i) {
-        sm86q::DmSlot& s = sm86q::g_dm_slot[i];
-        cudaMalloc(&s.xh, (size_t)8 * 12288);
-        cudaMalloc(&s.xl, (size_t)8 * 12288);
-        cudaMalloc(&s.xsc, (size_t)8 * 96 * sizeof(float));
+    const int dev = sm86q::dm_cur_dev();
+    if (second_st) sm86q::g_dm_stream1[dev] = second_st;
+    if (!sm86q::dm_slots_ready()) {
+        for (int i = 0; i < 2; ++i) {
+            sm86q::DmSlot& s = sm86q::g_dm_slot[dev][i];
+            if (!s.xh) {
+                cudaMalloc(&s.xh, (size_t)8 * 12288);
+                cudaMalloc(&s.xl, (size_t)8 * 12288);
+                cudaMalloc(&s.xsc, (size_t)8 * 96 * sizeof(float));
+            }
+        }
     }
-    sm86q::g_dm_stream1 = second_st;
 #if !defined(STRATA_USE_HIP)
     iqtrunk::ensure_slots(second_st);
 #endif

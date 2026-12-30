@@ -70,6 +70,20 @@ public:
                 cudaStream_t st0);
     bool sm120_allreduce() const { return sm120_ar_; }
 
+    // ---- 50/50 split LM head across GPU 0 and GPU 1 (#12512, NCX_PEER_HEAD_SPLIT) ----
+    // GPU 0 keeps the full lm_head (DMTP-5 proxy head + tkbench untouched) and runs rows [0, n_start),
+    // while GPU 1 holds rows [n_start, n_start + n_rows) and computes the upper half in parallel (P2P or host-staged).
+    static constexpr int kHeadMaxM = 16;
+    static size_t estimate_head_bytes(const Pack& pack, int n_rows, int K, bool r4_trunk);
+    bool init_head(const Pack& pack, int n_start, int n_rows, int K, bool r4_trunk, bool use_fused, bool sm120_v3_trunk, std::string& err);
+    bool head_split_on() const { return head_on_; }
+    int head_n_start() const { return head_n0_; }
+    int head_n_rows() const { return head_n1_; }
+    size_t head_bytes() const { return head_bytes_; }
+    void head_launch(const __nv_bfloat16* d_x0, int M, bool do_argmax, cudaStream_t st0);
+    void head_finish_logits(int M, float* d_logits0_full, int full_vocab, cudaStream_t st0);
+    void head_finish_argmax(int M, int32_t* h_id1, float* h_val1);
+
     // ---- direct mode (decode, T <= 8): no events, no host calls per layer. The two cards hand over through a mailbox in pinned
     // host memory and poll its flags from inside kernels, so the whole decode step is CUDA-graph capturable on both cards
     // (the PR engine's STRATA_PEER_DIRECT_SIGNAL idea). begin_token() launches the peer card's graph for the whole token and must
@@ -137,6 +151,32 @@ private:
     float *d_sum1_ = nullptr, *h_wts_ = nullptr;
     bool inited_ = false;
     size_t sz_ids_ = 0, sz_lat_ = 0, sz_y_ = 0;
+
+    // 50/50 split LM head state on peer GPU (#12512, CUDA-only)
+    bool head_on_ = false;
+    int head_n0_ = 0, head_n1_ = 0, head_K_ = 3072;
+    int head_code_ = 0;
+    bool head_fwht_ = false, head_use_fused_ = false, head_sm120_v3_ = false;
+    size_t head_bytes_ = 0;
+    int8_t* d_hq1_ = nullptr;
+    float* d_hsc1_ = nullptr;
+    uint8_t* d_hraw1_ = nullptr;
+    uint8_t* d_hhi1_ = nullptr;
+    uint16_t* d_hsd1_ = nullptr;
+    uint32_t* d_hsu1_ = nullptr;
+    __nv_bfloat16* d_hbf1_ = nullptr;
+    void* cb1_ = nullptr;  // cublasHandle_t on dev1_ (only allocated when head is BF16)
+    __nv_bfloat16* d_hx1_ = nullptr;
+    float* d_hxh1_ = nullptr;
+    float* d_hlog1_ = nullptr;
+    int32_t* d_hamax_id1_ = nullptr;
+    float* d_hamax_val1_ = nullptr;
+    __nv_bfloat16* h_hx_ = nullptr;
+    float* h_hlog_ = nullptr;
+    size_t h_hlog_cap_ = 0;
+    int32_t* h_hamax_id_ = nullptr;
+    float* h_hamax_val_ = nullptr;
+    cudaEvent_t ev_hin_ = nullptr, ev_hout_ = nullptr;
 };
 
 }  // namespace ncx

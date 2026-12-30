@@ -656,6 +656,8 @@ struct Engine {
     cublasHandle_t cb = nullptr;
     std::vector<Layer> L;
     QLin lm_head;
+    QLin lm_head_lo;  // zero-copy view of rows [0, VOCAB/2) for #12512 NCX_PEER_HEAD_SPLIT
+    int peer_head_check_rem = 0;
     bf16 *final_norm = nullptr, *ones768 = nullptr;
     std::vector<uint8_t> emb_host;
     const ncx::Tensor* embed_t = nullptr;  // embedding rows are decoded on demand (host gather -> GPU decode)
@@ -8090,11 +8092,82 @@ void Engine::split_commit(int rows, int new_pos) {
 void Engine::logits(int row0, int n) {
     static const int dbg_skip = std::getenv("NCX_DBG_SKIP") ? std::atoi(std::getenv("NCX_DBG_SKIP")) : 0;
     if ((dbg_skip & 2) && n == 1) return;
+#if !defined(STRATA_USE_HIP)
+    if (peer && peer->head_split_on() && n >= 1 && n <= ncx::PeerExperts::kHeadMaxM) {
+        const bf16* x = d_final_h + (size_t)row0 * H;
+        peer->head_launch(x, n, /*do_argmax=*/false, st);
+        qlin_f32(lm_head_lo, x, n, d_logits);
+        peer->head_finish_logits(n, d_logits, VOCAB, st);
+        if (peer_head_check_rem > 0) {
+            --peer_head_check_rem;
+            std::vector<float> h_split((size_t)n * VOCAB), h_ref((size_t)n * VOCAB);
+            CK(cudaStreamSynchronize(st));
+            CK(cudaMemcpy(h_split.data(), d_logits, h_split.size() * 4, cudaMemcpyDeviceToHost));
+            qlin_f32(lm_head, x, n, d_logits);
+            CK(cudaStreamSynchronize(st));
+            CK(cudaMemcpy(h_ref.data(), d_logits, h_ref.size() * 4, cudaMemcpyDeviceToHost));
+            float max_diff = 0.f;
+            bool am_ok = true;
+            for (int r = 0; r < n; ++r) {
+                int a0 = 0, a1 = 0;
+                for (int j = 0; j < VOCAB; ++j) {
+                    const float vs = h_split[(size_t)r * VOCAB + j];
+                    const float vr = h_ref[(size_t)r * VOCAB + j];
+                    const float d = std::fabs(vs - vr);
+                    if (d > max_diff) max_diff = d;
+                    if (vs > h_split[(size_t)r * VOCAB + a0]) a0 = j;
+                    if (vr > h_ref[(size_t)r * VOCAB + a1]) a1 = j;
+                }
+                if (a0 != a1) am_ok = false;
+            }
+            CK(cudaMemcpy(d_logits, h_split.data(), h_split.size() * 4, cudaMemcpyHostToDevice));
+            std::fprintf(stderr, "[ncx] peer-head-split check (logits n=%d): max_abs_diff=%.6g argmax_match=%s\n",
+                         n, max_diff, am_ok ? "OK" : "MISMATCH");
+        }
+        return;
+    }
+#endif
     qlin_f32(lm_head, d_final_h + (size_t)row0 * H, n, d_logits);
 }
 void Engine::logits_argmax(int row0, int n, int* out) {
     if (!d_amax_id) { d_amax_id = dalloc<int32_t>(64); d_amax_val = dalloc<float>(64); }
 #if !defined(STRATA_USE_HIP)
+    if (peer && peer->head_split_on()) {
+        const int chunk_cap = std::max(1, std::min(std::min(logit_rows, 16), ncx::PeerExperts::kHeadMaxM));
+        const int n0 = peer->head_n_start();
+        for (int o = 0; o < n; o += chunk_cap) {
+            const int m = std::min(chunk_cap, n - o);
+            const bf16* x = d_final_h + (size_t)(row0 + o) * H;
+            peer->head_launch(x, m, /*do_argmax=*/true, st);
+            if (lm_head_lo.is_iq() && !lm_head_lo.bf && m > 8) {
+                ncx::launch_gemv_iq_f32(lm_head_lo.code, lm_head_lo.raw, x, m, lm_head_lo.N, lm_head_lo.K, d_logits, st);
+            } else {
+                qlin_f32(lm_head_lo, x, m, d_logits);
+            }
+            for (int i = 0; i < m; ++i) {
+                nc_argmax_f32(d_logits + (size_t)i * n0, n0, d_amax_id + i, d_amax_val + i, st);
+            }
+            int32_t id0[16] = {}, id1[16] = {};
+            float val0[16] = {}, val1[16] = {};
+            CK(cudaMemcpyAsync(id0, d_amax_id, (size_t)m * 4, cudaMemcpyDeviceToHost, st));
+            CK(cudaMemcpyAsync(val0, d_amax_val, (size_t)m * 4, cudaMemcpyDeviceToHost, st));
+            CK(cudaStreamSynchronize(st));
+            peer->head_finish_argmax(m, id1, val1);
+            for (int i = 0; i < m; ++i) {
+                out[o + i] = (val1[i] > val0[i]) ? (int)id1[i] : (int)id0[i];
+            }
+            if (peer_head_check_rem > 0) {
+                --peer_head_check_rem;
+                qlin_f32(lm_head, x, m, d_logits);
+                int ref_out[16] = {};
+                argmax_rows(m, ref_out);
+                bool ok = true;
+                for (int i = 0; i < m; ++i) if (ref_out[i] != out[o + i]) ok = false;
+                std::fprintf(stderr, "[ncx] peer-head-split check (argmax m=%d): %s\n", m, ok ? "OK (0 diff)" : "MISMATCH");
+            }
+        }
+        return;
+    }
     const int chunk_cap = (lm_head.is_iq() && !lm_head.bf) ? std::max(1, std::min(logit_rows, 16)) : std::max(1, std::min(logit_rows, 8));
 #else
     const int chunk_cap = std::max(1, std::min(logit_rows, 8));
