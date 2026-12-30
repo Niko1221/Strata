@@ -379,10 +379,10 @@ export function NativeModels({ onOtherModels, onImport }: {
         vram_gb: Math.max(0, (chosenCards.length > 1 ? vramOn(effectiveRoles, roleCards) : pcVram) - keptVramOn(chosenCards))};
     const labelHardware0 = fitHardware;
     const nemoPictures = isNemoSelected && !!selectedSize?.images && !noReader && vision !== 'no' ? nemochonkPicturesDevice(pcGpu, vision, pcGpu ? sharesMemory(pcGpu) : selectedSize?.nemochonk?.unified, selectionExplicit ? undefined : selectedSize?.nemochonk?.vision_device) : null;
-    // the DMTP5 shard (1.00 GiB) is counted only while drafting is on: it is off by default (0.2.35), Auto is off
+    // Fast Partial-MTP uses 0.35 GiB when drafting is on. Auto follows the hardware default.
     // Full performance keeps 2 GiB of RAM free, Leave room for my work 20 % (5 to 8 GiB): the only memory held back from the fit (the card is the experts' whole); the reader and the draft shard count at their real sizes
     const labelHardwareKept = isNemoSelected ? nemochonkKeepFitHardware(labelHardware0, nemochonkRamKeepGib(resourceProfile, pcRam, null)) : labelHardware0;
-    const labelHardware = isNemoSelected ? nemochonkDraftFitHardware(nemoPictures ? nemochonkFitHardware(labelHardwareKept, nemoPictures) : labelHardwareKept, nemochonkDraftingWanted(lingMtp)) : labelHardware0;
+    const labelHardware = isNemoSelected ? nemochonkDraftFitHardware(nemoPictures ? nemochonkFitHardware(labelHardwareKept, nemoPictures) : labelHardwareKept, nemochonkDraftingWanted(lingMtp, selectedSize?.nemochonk?.dmtp5)) : labelHardware0;
     // the card's download total and memory line follow the chosen word table (lib/qwen4.ts withWordTable: Control's figures, the same plan as setup)
     const q4Figures = withWordTable({ downloadGb: selectedSize?.download_gb ?? null, remainingGb: selectedSize?.remaining_download_gb ?? null, fit: configuring && selectedSize && !isQ4Selected ? fitOn(selectedSize, labelHardware, true, { context, kv: q4Kv }) : null }, q4PleOptions, q4Ple);
     // Qwen4 supplies its own memory plan. Only show figures for the context and cache it planned.
