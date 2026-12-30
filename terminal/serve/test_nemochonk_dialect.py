@@ -265,8 +265,9 @@ class TemplateTest(unittest.TestCase):
         frontend.use_family(None)
 
     def test_caps(self):
+        # #11656: nemochonk-chat_template.jinja always renders [THINK] and ignores preserve_thinking=False.
         self.assertEqual(self.t.caps, {"supports_tools": True, "supports_tool_calls": True, "supports_system_role": True, "supports_parallel_tool_calls": True,
-                                       "supports_preserve_reasoning": True})
+                                       "supports_preserve_reasoning": False})
 
     def test_effort_levels_and_the_default(self):
         msgs = [{"role": "user", "content": "hi"}]

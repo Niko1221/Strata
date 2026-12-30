@@ -1,3 +1,6 @@
+import { engineCards, vendorName, sharesMemory } from '../../server/model-devices.mjs';
+export { engineCards, vendorName, sharesMemory };
+
 /**
  * What a model version asks of this computer, from the catalog's own figures and the hardware report.
  *
@@ -6,8 +9,39 @@
  * about 10 GB left for the system; whatever is left is read from the SSD. The same rules setup uses to choose its low-RAM mode
  * (setup.py: low_ram_gpu_gb, LOW_RAM_HEADROOM_GB), so the page and the engine agree.
  */
-export interface FitInput { ram_needed_gb?: number; experts_gb?: number | null; memory_gb?: number; mem_total?: boolean; /** the weight files without the lookup table, when the catalog states them */ fit_gb?: number | null; /** Qwen3.6: its own context rule (below) */ context_fit?: ContextFit | null; /** Tencent Hy4-Flash: the author's rank-cut verdict from the catalog (strata_control/hy4_fit.py) */ qwen4?: { mode: string } | null; /** Qwen4-35B-A3B: the catalog's verdict from qwen4_fit.py (mode short = too little memory) */ hy4?: { mode: string; gguf?: boolean; ram_need_gb?: number; fit?: { level: string; suggest: string | null } } | null; /** Inkling-2-Mini: hardware fit verdict from the catalog (strata_control/inkling_fit.py) */ inkling?: { mode: string } | null; /** inclusionAI Ling-3.2-Air: the memory tier verdict from the catalog (strata_control/ling32_fit.py): tier C reads part of the experts from the SSD */ ling32?: { mode: string } | null; /** NemoChonk-Nano-95B-A7B: nemochonk_fit.py's verdict (mode cross_tier_ssd = part of it is read from the SSD) */ nemochonk?: { mode: string; feasible?: boolean } | null }
-export interface FitHardware { ram_gb?: number | null; vram_gb?: number | null }
+export interface FitInput {
+  sourceFamily?: string;
+  model?: string;
+  ram_needed_gb?: number;
+  experts_gb?: number | null;
+  memory_gb?: number;
+  mem_total?: boolean;
+  fit_gb?: number | null;
+  download_gb?: number | null;
+  context_fit?: ContextFit | null;
+  qwen4?: {
+    mode: string;
+    build?: string;
+    unified?: boolean;
+    feasible?: boolean;
+    vram_need_gib?: number;
+    ram_need_gib?: number;
+    placement?: { vram_gb: number; ram_gb: number };
+  } | null;
+  glimmer?: import('./native').NativeSize['glimmer'];
+  dsv41?: import('./native').NativeSize['dsv41'];
+  hy4?: { mode: string; gguf?: boolean; gsq_rco?: boolean; engram_gb?: number; engram_type?: string; dfly_file?: string; ram_need_gb?: number; kv_gb?: number; kv_fp16_gb?: number; vision_mode?: string; fit?: { level: string; suggest: string | null } } | null;
+  inkling?: { mode: string } | null;
+  ling32?: { mode: string; feasible?: boolean } | null;
+  nemochonk?: { mode: string; feasible?: boolean } | null;
+}
+export interface FitHardware {
+  ram_gb?: number | null;
+  vram_gb?: number | null;
+  shared?: boolean;
+  /** A shared GPU can address less than system RAM. Its cap is never extra memory. */
+  gpuLimit?: number;
+}
 export interface Fit {
   /** RAM + VRAM the version needs (the n-gram table not counted). */
   memoryGb: number;
@@ -44,6 +78,12 @@ export const BASE_CONTEXT = 32768;
 export function cacheGb(context: number, kv = 'int8'): number {
   return (121 + context * KV_LAYERS * (KV_BYTES[String(kv).toLowerCase()] ?? KV_BYTES.int8) * KV_FACTOR / 2 ** 20) / 1024;   // 121 MiB fixed per session
 }
+/** Hy4.1-Flash 30x512 SWA ring KV footprint (GiB): 12 full-history sparse MLA layers + 30 fixed 512-slot SWA rings.
+ *  At 128K (131,072): 1.704 GiB FP16 / 0.994 GiB (< 1.0 GiB) Q8_0 (down from 5.91 GiB without SWA rings). */
+export function hy4SwaKvGib(context: number, kv = 'fp16'): number {
+  const rowB = /^(int8|q8|q8_0)$/i.test(String(kv)) ? 672 : 1152;
+  return Math.round(((12 * context + 30 * 512) * rowB / 2 ** 30) * 1000) / 1000;
+}
 /** Qwen3.6-35B-A3B (its own engine path, #5715): the catalog's figures from strata_control/own_path_fit.py, the rule setup's context menu uses. Its cache
  *  is fp32 for 11 layers, about 2.6x the Flash-Next int8 figure above, and fits a card when the fixed part plus the cache is at most the card's memory.
  *  Pinned to the Python by tests/own-path-fit.test.mjs. */
@@ -52,15 +92,24 @@ export function ownPathCacheGb(fit: ContextFit, context: number): number { retur
 export function ownPathFits(fit: ContextFit, vramGb: number, context: number): boolean { return fit.fixed_gb + ownPathCacheGb(fit, context) <= vramGb; }
 /** The conversation cache of this model at this context: its own rule where the catalog gives one, else the Flash-Next figure. */
 export function contextCacheGb(context: number, kv = 'int8', fit?: ContextFit | null): number { return fit ? ownPathCacheGb(fit, context) : cacheGb(context, kv); }
-export interface CacheChoice { context: number; kv?: string; /** the drafter this run loads (resolveDrafter in lib/drafting.ts); absent: the MTP, as the `mtp` argument says */ drafter?: string }
+export interface CacheChoice {
+  context: number;
+  kv?: string;
+  /** A manually selected word table belongs to exactly one version. */
+  ple?: string;
+  pleModel?: string;
+  /** The drafter this run loads. Without a choice, use the mtp argument. */
+  drafter?: string;
+}
 
 export function fitOn(v: FitInput, hw: FitHardware | null | undefined, mtp = true, cache?: CacheChoice | null): Fit {
   const memoryGb = memoryNeeded(v);
   // DENSE_GB already holds a 32K cache in the default format; the person's context and format replace it (#3832).
   const denseGb = cache && cache.context > 0 ? Math.max(DENSE_GB - cacheGb(BASE_CONTEXT), 0) + contextCacheGb(cache.context, cache.kv, v.context_fit) : DENSE_GB;
-  const ram = Number(hw?.ram_gb), vram = Number(hw?.vram_gb) || 0;
-  if (!Number.isFinite(ram) || ram <= 0) return { memoryGb, vramUseGb: 0, ramUseGb: 0, spillGb: 0, known: false };
-  const experts = Math.max(0, memoryNeeded(v) - DENSE_EXTRA_GB);
+  const ram = Number(hw?.ram_gb), vram = Number(hw?.vram_gb ?? 0);
+  if (!Number.isFinite(ram) || ram <= 0 || !Number.isFinite(vram) || vram < 0 || !Number.isFinite(memoryGb) || memoryGb < 0)
+    return { memoryGb, vramUseGb: 0, ramUseGb: 0, spillGb: 0, known: false };
+  const experts = Math.max(0, memoryGb - DENSE_EXTRA_GB);
   const drafterGb = cache?.drafter !== undefined ? (DRAFTER_VRAM_GB[cache.drafter] ?? 0) : mtp ? MTP_VRAM_GB : 0;
   const onGpu = Math.max(0, Math.min(experts, vram - denseGb - (vram > 0 ? drafterGb : 0)));
   const ramRoom = Math.max(0, ram - SYSTEM_ROOM_GB);
@@ -102,9 +151,9 @@ export const OTHER_NOTE = 'the other choice';
  * the page and `strata launch` agree. The pick comes first and is marked; when the engine names Gyro-M as the other choice (40 GB tier, NVIDIA and AMD only,
  * which the engine decides) that card follows it. Without a pick the list is the fixed four.
  */
-export function recommendedVersions<V extends { sourceFamily: string; model: string }>(versions: V[], pick?: PcPick | null): { r: typeof RECOMMENDED[number]; v: V }[] {
+export function recommendedVersions<V extends { sourceFamily: string; model: string; custom?: boolean; offered?: boolean }>(versions: V[], pick?: PcPick | null): { r: typeof RECOMMENDED[number]; v: V }[] {
   type Row = { r: typeof RECOMMENDED[number]; v: V };
-  const find = (family: string, model: string) => versions.find(v => v.sourceFamily === family && v.model === model && !(v as { custom?: boolean }).custom);   // a custom build never takes an official build's place
+  const find = (family: string, model: string) => versions.find(v => v.sourceFamily === family && v.model === model && !v.custom && v.offered !== false);   // a custom build never takes an official build's place
   const rows: Row[] = RECOMMENDED.map(r => ({ r, v: find(r.family, r.model) })).filter((x): x is Row => !!x.v);
   if (!pick?.family || !pick.model) return rows;
   const chosen = find(pick.family, pick.model);
@@ -147,97 +196,164 @@ export function versionFit(v: FitInput & { on_this_pc?: string | null }, hw: Fit
   const fit = fitOn(v, hw, true, cache);
   if (!fit.known) return 'unknown';
   // Tencent Hy4-Flash, Inkling-2-Mini & Ling-3.2-Air: catalog verdict from hy4_fit.py / inkling_fit.py / ling32_fit.py
-  if (v.hy4?.gguf) return v.hy4.fit?.level === 'tight' ? 'ssd' : 'fits';        // a Hy4-Flash GGUF build: the RAM it wants against this PC's (hy4_gguf.fit_words)
-  if (v.hy4) return v.hy4.mode === 'cross_tier_ssd' ? 'ssd' : 'fits';
-  if (v.inkling) return v.inkling.mode === 'cross_tier_ssd' ? 'ssd' : 'fits';
-  if (v.ling32) return v.ling32.mode === 'cross_tier_ssd' ? 'ssd' : 'fits';
-  if (v.nemochonk) return v.nemochonk.mode === 'cross_tier_ssd' || v.nemochonk.feasible === false ? 'ssd' : 'fits';        // NemoChonk-Nano-95B-A7B: nemochonk_fit.py (it starts on an 8 GB card: the rest sits in RAM, or on the SSD and then it is slower)
-  if (v.qwen4) return v.qwen4.mode === 'short' || v.qwen4.mode === 'drive' ? 'ssd' : 'fits';        // Qwen4-35B-A3B: terminal/strata_control/qwen4_fit.py (mode_of)
+  if (v.hy4?.gguf) return v.hy4.fit?.level === 'tight' ? 'ssd' : v.hy4.fit?.level === 'ok' ? 'fits' : 'unknown';
+  const companion = v.glimmer ?? v.dsv41;
+  if (companion) {
+    if (companion.build !== v.model || companion.shipped === false || companion.feasible !== true ||
+        (hw?.shared != null && hw.shared !== companion.unified)) return 'unknown';
+    const {ram_gb, vram_gb, ssd_gb} = companion.placement ?? {};
+    if (![ram_gb, vram_gb, ssd_gb].every(n => Number.isFinite(n) && n >= 0) || ram_gb + vram_gb <= 0) return 'unknown';
+    if (ssd_gb > 0) return 'ssd';
+    if (companion.unified) return ram_gb + vram_gb <= (hw?.ram_gb ?? 0) + (hw?.vram_gb ?? 0) ? 'fits' : 'unknown';
+    return ram_gb <= (hw?.ram_gb ?? 0) && vram_gb <= (hw?.vram_gb ?? 0) ? 'fits' : 'unknown';
+  }
+  const shape = v.hy4 ?? v.inkling ?? v.ling32 ?? v.nemochonk;
+  if (shape) {
+    if (shape.mode === 'cross_tier_ssd' || v.nemochonk?.feasible === false) return 'ssd';
+    if (shape.mode === 'ram_vram_zero_ssd' || (v.inkling && shape.mode === 'full_vram') ||
+        ((v.hy4 || v.inkling) && shape.mode === 'near_resident_ssd')) return 'fits';
+    return 'unknown';
+  }
+  if (v.qwen4) {
+    const q = v.qwen4;
+    if (q.mode === 'short') return 'ssd';
+    if (!['resident', 'hybrid', 'unified', 'drive'].includes(q.mode)) return 'unknown';
+    if (hw && (q.placement || q.ram_need_gib != null || q.vram_need_gib != null)) return qwen4Fit(q, hw);
+    // Older catalogs expose only a display label. Advice requires the figures below.
+    return q.mode === 'drive' ? 'ssd' : 'fits';
+  }
   const size = typeof v.fit_gb === 'number' && Number.isFinite(v.fit_gb) ? v.fit_gb : fit.memoryGb;
   return size <= Number(hw?.ram_gb) + (Number(hw?.vram_gb) || 0) ? 'fits' : 'ssd';
 }
 
-/** A card as the installer's hardware report lists it. */
-export interface RunCard { index: number; name: string; vram_gb: number; usable?: boolean; vendor?: string; arch?: string; uma?: boolean; integrated?: boolean; unified_gb?: number; /** a unified-memory chip: its BIOS carve-out (setup.py amd_apply_uma) */ dedicated_gb?: number }
+/** The catalog's estimate excludes the lookup table. Never derive a split from free hardware memory. */
+export function versionMemoryGb(v: FitInput): number | null {
+  const size = typeof v.fit_gb === 'number' && Number.isFinite(v.fit_gb) ? v.fit_gb
+    : (v.memory_gb || v.experts_gb || v.ram_needed_gb) ? memoryNeeded(v) : 0;
+  return Number.isFinite(size) && size > 0 ? size : null;
+}
 
-/**
- * The graphics memory that counts for the fit label, of the largest card: strata_control/fit_label.py card_room_gb, the same rule (the Terminal and the
- * catalog's “on_this_pc” use it). A chip that shares the PC’s memory (Strix Halo: uma) counts only its own carve-out, because its “shared” part is the
- * RAM, already counted (QAGUI-STRIX 11-09: Q8_0, 133.8 GB, against 63.6 GB RAM + 95.8 GB carve-out-plus-shared said nothing; Control says “may run slower”
- * against 63.6 + 64). Pinned to the Python by tests/fit-label-rule.test.mjs.
- */
-export function cardRoomGb(cards: readonly Pick<RunCard, 'vram_gb' | 'uma' | 'dedicated_gb'>[] | null | undefined): number {
+/** Single-line total VRAM + System RAM needed for a version, strictly excluding PLE / Engram lookup tables. */
+export function discoverMemoryGb(v: FitInput): number | null {
+  const direct = versionMemoryGb(v);
+  if (direct != null && direct > 0) return direct;
+  if (v.qwen4) {
+    const q = v.qwen4;
+    const vram = q.vram_need_gib ?? q.placement?.vram_gb;
+    const ram = q.ram_need_gib ?? q.placement?.ram_gb;
+    if (q.unified && typeof ram === 'number' && Number.isFinite(ram) && ram > 0) return round1(ram);
+    if (typeof vram === 'number' && Number.isFinite(vram) && vram > 0) return round1(vram);
+    if (typeof ram === 'number' && Number.isFinite(ram) && ram > 0) return round1(ram);
+  }
+  if (typeof v.hy4?.ram_need_gb === 'number' && Number.isFinite(v.hy4.ram_need_gb) && v.hy4.ram_need_gb > 0) {
+    return round1(v.hy4.ram_need_gb);
+  }
+  const placement = ((v.hy4 as { placement?: { vram_gb: number; ram_gb: number } } | null | undefined)
+    ?? (v.inkling as { placement?: { vram_gb: number; ram_gb: number } } | null | undefined)
+    ?? (v.ling32 as { placement?: { vram_gb: number; ram_gb: number } } | null | undefined)
+    ?? (v.nemochonk as { placement?: { vram_gb: number; ram_gb: number } } | null | undefined)
+    ?? v.glimmer
+    ?? v.dsv41)?.placement;
+  if (placement && Number.isFinite(placement.vram_gb) && Number.isFinite(placement.ram_gb) && placement.vram_gb + placement.ram_gb > 0) {
+    return round1(placement.vram_gb + placement.ram_gb);
+  }
+  if (typeof v.download_gb === 'number' && Number.isFinite(v.download_gb) && v.download_gb > 0) {
+    if (typeof v.hy4?.engram_gb === 'number' && Number.isFinite(v.hy4.engram_gb) && v.download_gb > v.hy4.engram_gb) {
+      return round1(v.download_gb - v.hy4.engram_gb);
+    }
+    return round1(v.download_gb);
+  }
+  return null;
+}
+
+/** Fit tier from total memory needed (excluding PLE) vs total (VRAM + System RAM, or unified RAM):
+ *  > 7 GB headroom => 'fits' ("Fits"), 0..7 GB headroom => 'likely' ("Likely to fit"), < 0 => 'slower' ("May run slower"). */
+export function discoverFitStatus(memoryGb: number | null, hardware: FitHardware | null | undefined): 'fits' | 'likely' | 'slower' | 'unknown' {
+  if (memoryGb == null || !Number.isFinite(memoryGb) || memoryGb <= 0 || !hardware) return 'unknown';
+  const ram = Number(hardware.ram_gb ?? 0);
+  const vram = hardware.shared ? 0 : Number(hardware.vram_gb ?? 0);
+  const total = (Number.isFinite(ram) && ram > 0 ? ram : 0) + (Number.isFinite(vram) && vram > 0 ? vram : 0);
+  if (total <= 0) return 'unknown';
+  const margin = total - memoryGb;
+  if (margin > 7) return 'fits';
+  if (margin >= 0) return 'likely';
+  return 'slower';
+}
+
+const positive = (n: unknown): n is number => typeof n === 'number' && Number.isFinite(n) && n > 0;
+
+/** Control reports the VRAM for full residency. The hybrid RAM estimate already
+ * includes spilled weights. A unified estimate describes the entire pool. */
+function qwen4Fit(q: NonNullable<FitInput['qwen4']>, hw: FitHardware): VersionFit {
+  const ram = q.ram_need_gib ?? q.placement?.ram_gb;
+  const gpu = q.vram_need_gib ?? q.placement?.vram_gb;
+  if (q.feasible === false || !positive(ram) || !positive(gpu) || !positive(hw.ram_gb) ||
+      (q.placement && (q.placement.ram_gb !== ram || q.placement.vram_gb !== gpu))) return 'unknown';
+  if (q.mode === 'drive') return q.unified != null && hw.shared != null && q.unified !== hw.shared ? 'unknown' : 'ssd';
+  const unified = q.mode === 'unified';
+  if ((hw.shared != null && unified !== hw.shared) || (q.unified != null && unified !== q.unified)) return 'unknown';
+  const vram = hw.vram_gb ?? 0;
+  if (unified) {
+    const pool = hw.ram_gb + vram;
+    return ram <= pool && gpu <= Math.min(pool, hw.gpuLimit ?? pool) ? 'fits' : 'unknown';
+  }
+  if (!positive(vram)) return 'unknown';
+  if (ram > hw.ram_gb) return 'ssd';
+  if (q.mode === 'resident') return gpu <= vram ? 'fits' : 'unknown';
+  return gpu <= vram + ram ? 'fits' : 'unknown';
+}
+
+/** A missing weight estimate must never default to a 1 GB recommendation. */
+export function estimatedFit(v: FitInput, hardware: FitHardware): VersionFit {
+  if ((v.sourceFamily === 'glimmer' && !v.glimmer) || (v.sourceFamily === 'deepseek41' && !v.dsv41)) return 'unknown';
+  if (v.sourceFamily === 'qwen4-35b-a3b' && !v.qwen4) return 'unknown';
+  if (v.qwen4 && ((!v.qwen4.placement && v.qwen4.ram_need_gib == null) ||
+      (v.model && v.qwen4.build !== v.model) || v.hy4 || v.inkling || v.ling32 || v.nemochonk)) return 'unknown';
+  if (!versionMemoryGb(v) && !v.hy4 && !v.inkling && !v.ling32 && !v.qwen4 && !v.nemochonk && !v.glimmer && !v.dsv41) return 'unknown';
+  const fit = versionFit(v, hardware);
+  return fit === 'fits' && v.ling32?.feasible === false ? 'unknown' : fit;
+}
+
+/** One adapter in Control's hardware report. Vendors have independent index spaces. */
+export interface RunCard {
+  index: number;
+  name: string;
+  vram_gb: number;
+  usable?: boolean;
+  vendor?: string;
+  arch?: string;
+  uma?: boolean;
+  integrated?: boolean;
+  unified_gb?: number;
+  dedicated_gb?: number;
+}
+
+const capacity = (n?: number) => n && Number.isFinite(n) && n > 0 ? n : 0;
+
+/** Control reports the BIOS carve-out separately from RAM. An iGPU's shared
+ * address space and a Mac's unified pool are already included in system RAM. */
+export function cardMemoryGb(card: Partial<RunCard>): number {
+  if (card.usable === false) return 0;
+  return capacity(sharesMemory(card) ? card.dedicated_gb : card.vram_gb);
+}
+
+export function cardRoomGb(cards: readonly Partial<RunCard>[] | null | undefined): number {
   let best = 0;
-  for (const c of cards ?? []) best = Math.max(best, c.uma ? Number(c.dedicated_gb) || 0 : Number(c.vram_gb) || 0);
+  for (const c of cards ?? []) best = Math.max(best, cardMemoryGb(c));
   return best;
 }
 
-/**
- * The cards a model can be placed on: the ones this engine can drive (strata_control/gpu_fit.py `usable_cards` and `for_vendor`, same rule).
- * A card the engine has no code for, a card of the other make (an engine drives one make; the report numbers each make from 0, so
- * two cards could share a number) and a chip that shares the system memory while the computer has a card of its own are left out.
- */
-export function runCards<T extends RunCard>(gpus: T[] | null | undefined, engineVendor?: string | null): T[] {
-  const sharesMemory = (g: RunCard) => !!(g.integrated || g.uma || g.unified_gb);
-  const isBigUmaCard = (g: RunCard) => {
-    if (!sharesMemory(g)) return false;
-    const mem = Math.max(Number(g.vram_gb) || 0, Number(g.unified_gb) || 0);
-    if (mem >= 48) return true;
-    return /gfx1151|strix\s*halo|\b80[456]0s\b/i.test(`${g.name ?? ''} ${g.arch ?? ''}`) && (mem === 0 || mem >= 32);
-  };
-  const mine = (gpus ?? []).filter(g => g.usable !== false && (!engineVendor || !g.vendor || g.vendor === engineVendor));
-  const hasReal = mine.some(g => !sharesMemory(g) && g.vram_gb >= 3.5);
-  return mine.filter(g => !(hasReal && sharesMemory(g) && !isBigUmaCard(g)));
+/** Some high-memory APUs can be preferable to the discrete GPU for a large model. */
+export function isBigUma(card: RunCard): boolean {
+  if (!sharesMemory(card)) return false;
+  const total = Math.max(capacity(card.vram_gb), capacity(card.unified_gb), capacity(card.dedicated_gb));
+  return total >= 48 || (total >= 32 && /gfx1151|strix\s*halo|\b80[456]0s\b/i.test([card.name, card.arch].join(' ')));
 }
 
-export type SsdStreamingMode = 'in_memory' | 'gpu_ssd_only' | 'cpu_ssd_only' | 'hybrid_ssd' | 'unknown';
-export interface SsdStreamingPlan {
-  mode: SsdStreamingMode;
-  runnable: boolean;
-  label: string;
-  bounceRingGb: number;
-  ramBudgetGb: number;
-  ssdGb: number;
-}
-
-/**
- * First-class `GPU + SSD` Only and `CPU + SSD` Only classification matching `strata_control/gpu_fit.py` `ssd_streaming_plan`.
- * Ensures the Desktop GUI never blocks or overcommits RAM on low-RAM GPU hosts or no-GPU hosts streaming big MoEs from NVMe.
- */
-export function ssdStreamingMode(fit: Fit, hw: FitHardware | null | undefined): SsdStreamingPlan {
-  if (!fit.known) {
-    return { mode: 'unknown', runnable: true, label: 'memory unknown', bounceRingGb: 0, ramBudgetGb: 0, ssdGb: 0 };
-  }
-  const ram = Number(hw?.ram_gb) || 0;
-  const vram = Number(hw?.vram_gb) || 0;
-  if (fit.spillGb <= 0.05) {
-    return {
-      mode: 'in_memory', runnable: true,
-      label: vram >= 4 ? 'GPU + RAM' : 'CPU + RAM',
-      bounceRingGb: 0, ramBudgetGb: fit.ramUseGb, ssdGb: 0,
-    };
-  }
-  const ramRoom = Math.max(0, ram - SYSTEM_ROOM_GB);
-  if (vram >= 4) {
-    if (ramRoom < 4) {
-      const bounce = round1(Math.min(2.0, Math.max(1.0, ram * 0.2)));
-      return {
-        mode: 'gpu_ssd_only', runnable: true,
-        label: `GPU + SSD (low RAM, ~${bounce} GB DMA ring)`,
-        bounceRingGb: bounce, ramBudgetGb: 0, ssdGb: round1(Math.max(0, fit.memoryGb - fit.vramUseGb)),
-      };
-    }
-    const rb = Math.max(1, Math.floor(ramRoom));
-    return {
-      mode: 'hybrid_ssd', runnable: true,
-      label: `GPU + ${rb} GB RAM + SSD`,
-      bounceRingGb: 1.5, ramBudgetGb: rb, ssdGb: fit.spillGb,
-    };
-  }
-  const lruGb = round1(Math.max(1.0, Math.min(ramRoom, Math.max(1.0, ram * 0.5))));
-  return {
-    mode: 'cpu_ssd_only', runnable: true,
-    label: `CPU + SSD (no GPU, ${lruGb} GB RAM LRU)`,
-    bounceRingGb: 0, ramBudgetGb: lruGb, ssdGb: round1(Math.max(0, fit.memoryGb - lruGb)),
-  };
+/** Automatic placement prefers a discrete card over small built-in graphics.
+ * A usable iGPU alone remains a GPU even if dedicated memory is zero. */
+export function runCards<T extends RunCard>(gpus: readonly T[] | null | undefined, engineVendor?: string | null): T[] {
+  const mine = engineCards(gpus, engineVendor).filter(c => c.usable !== false);
+  const hasDiscrete = mine.some(c => !sharesMemory(c) && cardMemoryGb(c) >= 3.5);
+  return hasDiscrete ? mine.filter(c => !sharesMemory(c) || isBigUma(c)) : mine;
 }

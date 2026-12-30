@@ -457,7 +457,7 @@ def measure(base_args: list[str], ids_list, start_engine, say=print, extra_worke
         by_fork = {}
         for v in ("0", "1"):
             _check_cancel(cancel_event)
-            say(f"  Measuring the shared expert {'on its own stream' if v == '1' else 'on the main stream (the AMD default)'}"
+            say(f"  Measuring the shared expert {'on its own stream' if v == '1' else 'on the main stream'}"
                 " (restarts the engine) ...")
             measure_candidate(lambda a: start_engine(a, {SH_STREAM: v}), tuned, f"{SH_STREAM}={v}", say, report,
                               by_fork, v, ids_list, cancel_event=cancel_event)
@@ -466,6 +466,7 @@ def measure(base_args: list[str], ids_list, start_engine, say=print, extra_worke
             env[SH_STREAM] = "1"
             base_rate = statistics.median(by_fork["1"])
         elif by_fork.get("0"):
+            env[SH_STREAM] = "0"
             base_rate = statistics.median(by_fork["0"])
     report["seconds"] = round(time.time() - t0)
     report["tok_s"] = round(base_rate, 1) if base_rate else None

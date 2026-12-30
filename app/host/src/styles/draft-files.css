@@ -1,0 +1,112 @@
+/* Keep long folder selections out of the editor's scroll path. */
+.st-composer .draft-files {
+  min-width: 0;
+  color: var(--st-ink-soft);
+  font-size: var(--st-fs-sm);
+}
+.draft-files .composer-attachments {
+  display: flex;
+  gap: 6px;
+  max-height: min(154px, 22dvh);
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  padding: 5px 5px 3px;
+  align-items: flex-start;
+}
+.draft-files .composer-attachments[hidden] { display: none; }
+.draft-files .composer-att {
+  min-width: 0;
+  max-width: min(100%, 286px);
+  min-height: 36px;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 12px;
+  color: var(--st-ink);
+  background: color-mix(in srgb, var(--st-surface) 86%, transparent);
+  font-size: var(--st-fs-sm);
+  animation: st-enter var(--st-t-micro) var(--st-ease-enter);
+}
+.draft-files .composer-att__btn {
+  gap: 5px;
+  padding-inline: 5px 1px;
+  font-weight: 500;
+  min-height: 28px;
+  border-radius: 8px;
+}
+.draft-files .composer-att__btn > svg { flex: none; color: var(--st-ink-muted); }
+.draft-files .composer-att[data-kind=pdf] .composer-att__btn > svg:first-child { color: var(--st-danger-text); }
+.draft-files .composer-att__btn small { font: inherit; color: var(--st-ink-muted); }
+.draft-files .composer-att .st-btn--icon, .draft-files__issue .st-btn--icon { flex: none; width: 27px; height: 27px; }
+.draft-files__summary, .draft-files__issue {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  gap: 7px;
+  flex-wrap: wrap;
+  border-radius: 11px;
+}
+.draft-files__issue {
+  padding: 4px 6px 4px 10px;
+  background: var(--st-warn-tint);
+  color: var(--st-warn-text);
+  line-height: 1.4;
+}
+.draft-files__issue > span { flex: 1 1 8em; overflow-wrap: anywhere; }
+.draft-files__issue strong { font-weight: 500; }
+.draft-files__reattach { scroll-margin-block: 6px; }
+.draft-files__issue > button:not(.st-btn), .draft-files__summary button {
+  display: inline-flex;
+  align-items: center;
+  padding: 5px 8px;
+  gap: 6px;
+  min-height: 30px;
+  border: none;
+  border-radius: 9px;
+  font: inherit;
+  font-weight: 500;
+  color: inherit;
+  background: transparent;
+  cursor: pointer;
+}
+.draft-files__issue > button:not(.st-btn) { background: color-mix(in srgb, currentColor 8%, transparent); }
+.draft-files__summary { justify-content: space-between; }
+.draft-files__summary button[aria-expanded=true] svg:last-child { transform: rotate(180deg); }
+.chatcol .draft-files button:enabled:hover { background: color-mix(in srgb, currentColor 9%, transparent); }
+.chatcol .draft-files button:focus-visible { outline: 2px solid var(--st-focus); outline-offset: 1px; }
+.composer .st-composer__bar .composer-followup {
+  width: auto;
+  padding-inline: 12px;
+  gap: 6px;
+  font: inherit;
+  font-size: var(--st-fs-sm);
+  font-weight: 500;
+}
+.menu .composer-menu-note {
+  padding: 10px;
+  margin: 4px 0 0;
+  border-top: 1px solid var(--st-line);
+  color: var(--st-ink-muted);
+  font-size: var(--st-fs-sm);
+}
+@media (prefers-reduced-motion: reduce) {
+  .draft-files .composer-att { animation: none; }
+}
+
+.draft-files__summary button[aria-controls] { min-width: 0; max-width: 100%; }
+.draft-files__summary button[aria-controls] svg { flex: none; }
+.draft-files__summary .draft-first {
+  min-width: 0;
+  max-width: 12em;
+  color: var(--st-ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.draft-files__summary [role=status] { flex: 0 1 auto; overflow-wrap: anywhere; }
+.draft-files__issue small { display: block; font-size: inherit; margin-block-start: 2px; }
+.draft-files .composer-attachments { scroll-padding-block: 4px; }
+.draft-files .draft-files__issue { background: var(--st-fill-hover); color: var(--st-ink-soft); }
+.draft-files__issue > svg { color: var(--st-warn-text); }
+.draft-files__issue strong { color: var(--st-ink); }
+.draft-files__issue > button:disabled { opacity: .6; cursor: default; }
