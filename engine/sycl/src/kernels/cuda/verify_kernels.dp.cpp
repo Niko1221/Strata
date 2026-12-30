@@ -2367,6 +2367,28 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
     check("gdn_ab_multi");
 }
 
+void gdn_ab_epilogue(const float* alpha, const float* beta_in, const float* dt, const float* ssm_a,
+                     float* gate, float* beta_out, int h_v, int n_tok, void* stream) {
+    if (n_tok < 1 || h_v < 1) return;
+    const int total = n_tok * h_v;
+    const unsigned blocks = (unsigned) ((total + 127) / 128);
+    auto exp_props = sycl::ext::oneapi::experimental::properties{sycl::ext::oneapi::experimental::use_root_sync};
+    strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
+        ->template parallel_for<dpct_kernel_name<class gdn_ab_epilogue_k>>(
+            sycl::nd_range<3>(sycl::range(1, 1, blocks * 128), sycl::range(1, 1, 128)),
+            exp_props, [=](sycl::nd_item<3> item_ct1) {
+                const int idx = (int) item_ct1.get_group(2) * 128 + (int) item_ct1.get_local_id(2);
+                if (idx >= total) return;
+                const int r = idx % h_v;
+                const float b = beta_in[idx];
+                beta_out[idx] = 1.0f / (1.0f + sycl::native::exp(-b));
+                const float v = alpha[idx] + dt[r];
+                const float sp = v > 20.0f ? v : sycl::log1p(sycl::native::exp(v));
+                gate[idx] = sp * ssm_a[r];
+            });
+    check("gdn_ab_epilogue");
+}
+
 void gdn_step_norm_groups(const GdnGroups& groups, const float* h, int conv_channels, const float* gate, const float* beta,
                           const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, bool commit,
                           void* stream, bool state_only) {

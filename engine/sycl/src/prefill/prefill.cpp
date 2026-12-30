@@ -54,6 +54,7 @@
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/cvec.hpp"
+#include "strata/kernels/lora.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/native_head.hpp"
@@ -4406,8 +4407,10 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                     };
                     pfh("mixed", m.mixed, T, N * 4);
                     if (!native_proj(m, wqkv, m.mixed_h, m.qkv, T, v.name("attn_qkv.weight"), err)) return false;
+                    strata::kernels::lora_apply_f16(strata::kernels::lora().slot(strata::kernels::LoraTarget::kGdnQkv, l), m.mixed_h, N, T, m.qkv, 0, m.cs);
                     pfh("qkv", m.qkv, T, C * 4);
                     if (!native_proj(m, wg, m.mixed_h, m.z, T, v.name("attn_gate.weight"), err)) return false;
+                    strata::kernels::lora_apply_f16(strata::kernels::lora().slot(strata::kernels::LoraTarget::kGdnZ, l), m.mixed_h, N, T, m.z, 0, m.cs);
                     pfh("z", m.z, T, ZV * 4);
                     bool gates_paired = false;
 #ifdef STRATA_HAS_QWEN4_GDN_C16
@@ -4426,6 +4429,8 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                         if (!bf16_proj(m.gemm, wa, m.mixed_bf, m.ab, T, v.name("ssm_alpha.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
                         if (!bf16_proj(m.gemm, wb, m.mixed_bf, m.ab + HV, T, v.name("ssm_beta.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
                     }
+                    strata::kernels::lora_apply_f16(strata::kernels::lora().slot(strata::kernels::LoraTarget::kGdnAlpha, l), m.mixed_h, N, T, m.ab, 2 * HV, m.cs);
+                    strata::kernels::lora_apply_f16(strata::kernels::lora().slot(strata::kernels::LoraTarget::kGdnBeta, l), m.mixed_h, N, T, m.ab + HV, 2 * HV, m.cs);
                     pfh("ab", m.ab, T, 2 * HV * 4);
                     const int64_t ld_y = pf_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) ? ZV + ZV_PAD : 0;
                     bool mixer = false;
@@ -4510,6 +4515,7 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                     }
                     pt.mark(kPfGdnOut, cs);
                     if (!native_proj(m, wo, m.y_h, m.bo, T, v.name("ssm_out.weight"), err, 0, ld_y)) return false;
+                    strata::kernels::lora_apply_f16(l, m.y_h, ld_y ? ld_y : ZV, T, m.bo, 0, m.cs);
                     ++gdn_index;
                 } else if (half == 0) {
                     // ======================= QSA =======================
@@ -4524,8 +4530,11 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                     if (!wq || !wk || !wv || !wo || !wik || !wiq || !wqn || !wkn || !wiqn || !wikn) return false;
                     pt.mark(kPfQsa, cs);
                     if (!native_proj(m, wk, m.mixed_h, m.Kc, T, v.name("attn_k.weight"), err)) return false;
+                    strata::kernels::lora_apply_f16(strata::kernels::lora().slot(strata::kernels::LoraTarget::kAttnK, l), m.mixed_h, N, T, m.Kc, 0, m.cs);
                     if (!native_proj(m, wv, m.mixed_h, m.Vc, T, v.name("attn_v.weight"), err)) return false;
+                    strata::kernels::lora_apply_f16(strata::kernels::lora().slot(strata::kernels::LoraTarget::kAttnV, l), m.mixed_h, N, T, m.Vc, 0, m.cs);
                     if (!native_proj(m, wq, m.mixed_h, m.Qf, T, v.name("attn_q.weight"), err)) return false;
+                    strata::kernels::lora_apply_f16(strata::kernels::lora().slot(strata::kernels::LoraTarget::kAttnQ, l), m.mixed_h, N, T, m.Qf, 0, m.cs);
                     if (!bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
                     // Below the sparse budget the selector emits every cell in order, independent of its scores.
                     // Indexer keys still append for later queries. Its FP16 diagnostic explicitly reads all query rows.
@@ -5068,6 +5077,7 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                     pt.mark(kPfQsa, cs);
                     if (!attention_gated) gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs, ld_a);
                     if (!native_proj(m, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err, 0, ld_a)) return false;
+                    strata::kernels::lora_apply_f16(l, m.attn_h, ld_a ? ld_a : ZV, T, m.bo, 0, m.cs);
                     ++qsa_index;
                     if (!kv_prefetch_after(l + 1, qsa_index)) return false;
                     }
@@ -5097,10 +5107,13 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                     route(m.logits, m.ids, out_w, T, m.g->n_expert, m.cs);
                     // the shared expert and its scalar gate
                     if (!native_proj(m, wsg, m.mixed_h, m.sgate, T, v.name("ffn_gate_shexp.weight"), err)) return false;
+                    strata::kernels::lora_apply_f16(strata::kernels::lora().slot(strata::kernels::LoraTarget::kShGate, l), m.mixed_h, N, T, m.sgate, 0, m.cs);
                     if (!native_proj(m, wsu, m.mixed_h, m.sup, T, v.name("ffn_up_shexp.weight"), err)) return false;
+                    strata::kernels::lora_apply_f16(strata::kernels::lora().slot(strata::kernels::LoraTarget::kShUp, l), m.mixed_h, N, T, m.sup, 0, m.cs);
                     swiglu_pair(m.sgate, m.sup, m.sh_h, T, m.cs);
                     if (!native_proj(m, wsd, m.sh_h, out_shared, T, v.name("ffn_down_shexp.weight"), err))
                         return false;
+                    strata::kernels::lora_apply_f16(strata::kernels::lora().slot(strata::kernels::LoraTarget::kShDown, l), m.sh_h, kFF, T, out_shared, 0, m.cs);
                     if (wgi->kind != core::WeightKind::Bf16InF32) { err = "prefill: shared gate is not BF16"; return false; }
                     m.gemm.bf16(m.mixed_bf, (const uint16_t*)wgi->data, out_sg, T, 1, N);
                     if (m.mixed_bf_lo)

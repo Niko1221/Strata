@@ -34,8 +34,10 @@
 #include "strata/kernels/gr.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
+#include "strata/kernels/lora.hpp"
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/qwen4_xe2_w3.hpp"
 #include "strata/kernels/native_qsa.hpp"
 #include "strata/kernels/native_rope.hpp"
@@ -1200,6 +1202,8 @@ bool MtpDrafter::bind(const WeightTable &wt, const NativeHead *head,
                 strata::kernels::native_q6_k_planar_enabled())   // STRATA_Q6_PLANAR
                 dhead_ = (uint8_t*) strata::kernels::native_q6_k_planar_adopt(dhead_, (int) (row_bytes / 210) * 256,
                                                                               (int) n_dvocab_, "MTP draft head");
+            if (!strata::kernels::lora_add_rows(strata::kernels::LoraTarget::kDraftHead, strata::kernels::LoraTarget::kHead,
+                                                dvocab_host_, err)) return false;
         }
     }
     if (coupled_draft_env() && cparams_ == nullptr && !setup_coupled(err)) return false;
@@ -1598,6 +1602,12 @@ bool MtpDrafter::record_rest(int step_row, dpct::queue_ptr cs,
         const int64_t nv = sub ? n_dvocab_ : n_vocab_;
         native_mmvq(sub ? dhead_type_ : head_->type(), sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N,
                     (int) nv, T, cs);
+        {
+            const strata::kernels::Lora& lr = strata::kernels::lora();
+            const int64_t slot = lr.slot(sub ? strata::kernels::LoraTarget::kDraftHead : strata::kernels::LoraTarget::kHead);
+            if (lr.covers(slot) && lr.n_out[(size_t) slot] == nv)
+                strata::kernels::lora_apply(slot, sample_, 0, T, head_logits_, 0, cs);
+        }
         if (coupled_rec_) {
             // coupled draft sampling: the target's chain and Philox draw for the row that will verify this draft
             // (counter = this cell + 1, from its step record), penalties over the ring; T == 1 (full layer)

@@ -32,6 +32,9 @@ void gdn_conv_ab_multi(const float* history, const float* qkv, const float* conv
                        int h_v, void* stream);
 void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_beta, const float* dt, const float* ssm_a,
                   float* gate, float* beta, int n_embd, int h_v, int n_tok, void* stream);
+/// gdn_ab_multi from its two projections: the caller ran alpha and beta (and added an adapter to them).
+void gdn_ab_epilogue(const float* alpha, const float* beta_in, const float* dt, const float* ssm_a,
+                     float* gate, float* beta_out, int h_v, int n_tok, void* stream);
 
 struct GdnGroups {
     float* state[kGdnGroupsMax] = {};
