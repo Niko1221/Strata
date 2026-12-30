@@ -3661,6 +3661,27 @@ double probe_pcie_h2d_gbps(std::string* samples = nullptr) {
     float ms[kBursts] = {};
     int ran = 0;
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
+#if defined(STRATA_Q4_LITE)
+    // Windows HIP events do not bracket H2D (PR #12467). Amortize per-sync overhead
+    // using a timed 8-copy train on the SAME bounded 32 MiB pinned/VRAM buffers.
+    // The numerator is total enqueued bytes, not the allocation size.
+    bool ok = cudaDeviceSynchronize() == cudaSuccess;
+    double bw_best = -1.0;
+    for (int b = 0; b < kBursts && ok; ++b) {
+        const Clock::time_point t0 = Clock::now();
+        for (int w = 0; w < kWakeCopies && ok; ++w)
+            ok = cudaMemcpyAsync(d, h, kBytes, cudaMemcpyHostToDevice) == cudaSuccess;
+        const bool synced = cudaDeviceSynchronize() == cudaSuccess;
+        ok = ok && synced;
+        if (!ok) break;
+        ms[b] = (float) std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        ++ran;
+        const double cur = ms[b] > 0.01f ? (double) (kBytes * kWakeCopies) / (ms[b] * 1e-3) / 1e9 : -1.0;
+        if (cur > bw_best) bw_best = cur;
+        if (b >= 1 && bw_best >= 10.0) break;
+        if (cur < 10.0 && b + 1 < kBursts) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+#else
     // Windows HIP: the events do not bracket the copies there, so time each burst on the host between two syncs.
     bool ok = cudaDeviceSynchronize() == cudaSuccess;
     double bw_best = -1.0;
@@ -3675,7 +3696,7 @@ double probe_pcie_h2d_gbps(std::string* samples = nullptr) {
         if (b >= 1 && bw_best >= 10.0) break;
         if (cur < 10.0 && b + 1 < kBursts) std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
-#else
+#endif
     // Light 32 MiB bursts (~1-2 ms on PCIe 4/5 x16; OOM-safe on 8 GB cards). When a cold P8/ASPM link reads
     // < 10 GB/s (e.g. Gen1/Gen2 1.7-3.4 GB/s on laptop dGPUs), sleeping idly lets the link stay downclocked;
     // pumping a continuous 256 MiB DMA train on the same 32 MiB buffer wakes P-state / PCIe Gen4 cleanly.
@@ -3703,8 +3724,13 @@ double probe_pcie_h2d_gbps(std::string* samples = nullptr) {
 #endif
     double bw = -1.0;
     if (samples != nullptr) samples->clear();
+#if defined(STRATA_Q4_LITE) && defined(STRATA_USE_HIP) && defined(_WIN32)
+    constexpr size_t timed_bytes = kBytes * kWakeCopies;
+#else
+    constexpr size_t timed_bytes = kBytes;
+#endif
     for (int b = 0; b < ran && ok; ++b) {
-        const double s = ms[b] > 0.01f ? (double) kBytes / (ms[b] * 1e-3) / 1e9 : -1.0;
+        const double s = ms[b] > 0.01f ? (double) timed_bytes / (ms[b] * 1e-3) / 1e9 : -1.0;
         bw = std::max(bw, s);
         if (samples != nullptr) {
             char buf[32];
