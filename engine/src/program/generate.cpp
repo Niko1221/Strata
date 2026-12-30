@@ -3697,6 +3697,7 @@ double probe_pcie_h2d_gbps(std::string* samples = nullptr) {
         if (cur < 10.0 && b + 1 < kBursts) std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
 #endif
+#else
     // Light 32 MiB bursts (~1-2 ms on PCIe 4/5 x16; OOM-safe on 8 GB cards). When a cold P8/ASPM link reads
     // < 10 GB/s (e.g. Gen1/Gen2 1.7-3.4 GB/s on laptop dGPUs), sleeping idly lets the link stay downclocked;
     // pumping a continuous 256 MiB DMA train on the same 32 MiB buffer wakes P-state / PCIe Gen4 cleanly.
