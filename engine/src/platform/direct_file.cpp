@@ -103,12 +103,16 @@ struct DirectFile::Impl {
         return r;
     }
 
+#if defined(STRATA_Q4_LITE)
+    void issue(const Pending& p, Req* r) {
+#else
     void issue(const Pending& p) {
         Req* r;
         {
             std::lock_guard<std::mutex> lk(mu);
             r = take();
         }
+#endif
         std::memset(&r->ov, 0, sizeof r->ov);
         r->ov.Offset = (DWORD) (p.offset & 0xFFFFFFFFull);
         r->ov.OffsetHigh = (DWORD) (p.offset >> 32);
@@ -132,8 +136,14 @@ struct DirectFile::Impl {
             if (stop && queue.empty()) return;
             const Pending p = queue.front();
             queue.pop_front();
+#if defined(STRATA_Q4_LITE)
+            Req* r = take();
+            lk.unlock();
+            issue(p, r);
+#else
             lk.unlock();
             issue(p);
+#endif
             lk.lock();
         }
     }

@@ -799,8 +799,76 @@ void ngq2_golden() {
     if (g_fail == 0) std::printf("ngq2 golden row vs the numpy decoder: OK\n");
 }
 
+#if defined(STRATA_Q4_LITE)
+void direct_raw_gather_matches_mmap(const std::string& dir) {
+    for (k::PleFormat kind : {k::PleFormat::Q8_0, k::PleFormat::BF16}) {
+        const k::PleFormatInfo& fmt = k::ple_format_info(kind);
+        const uint32_t rows = 512;
+        const std::string path = write_format_table(dir, fmt, rows);
+        CHECK(!path.empty(), "%s: cannot write direct raw gather table", fmt.name);
+        if (path.empty()) continue;
+
+        k::PleTable mapped, direct;
+        std::string err;
+        k::PleIoOptions mio, dio;
+        mio.mode = k::PleIo::Mmap;
+        dio.mode = k::PleIo::Direct;
+        dio.max_inflight = 16;
+        dio.cache_rows = 0;
+        CHECK(mapped.open(path, err, mio), "%s mapped open: %s", fmt.name, err.c_str());
+        CHECK(direct.open(path, err, dio), "%s direct open: %s", fmt.name, err.c_str());
+        if (mapped.is_open() && direct.is_open()) {
+            const auto gather_fn = [kind](const k::PleTable& t, const uint32_t* r, size_t nt, uint8_t* out) {
+                return kind == k::PleFormat::Q8_0 ? t.gather_raw_q8_0(r, nt, out) : t.gather_raw_bf16(r, nt, out);
+            };
+            const auto wrong_fn = [kind](const k::PleTable& t, const uint32_t* r, size_t nt, uint8_t* out) {
+                return kind == k::PleFormat::Q8_0 ? t.gather_raw_bf16(r, nt, out) : t.gather_raw_q8_0(r, nt, out);
+            };
+            uint8_t dummy[k::PLE_ROW_BYTES_MAX * k::PLE_N_HEADS] = {};
+            uint32_t zrows[k::PLE_N_HEADS] = {};
+            CHECK(!wrong_fn(direct, zrows, 1, dummy), "%s: wrong-format direct raw gather must return false", fmt.name);
+            CHECK(gather_fn(direct, nullptr, 0, nullptr), "%s: n_tokens==0 direct raw gather must return true", fmt.name);
+
+            // Small batch (flat direct path: 64 < 512 rows) and large batch (dedup path: 1024 >= 512 rows)
+            // with heavy duplicate token IDs and out-of-range rows including 0xFFFFFFFFu.
+            std::mt19937 rng(kind == k::PleFormat::Q8_0 ? 101u : 202u);
+            for (size_t nt : {(size_t) 4, (size_t) 64}) {
+                const size_t n = nt * (size_t) k::PLE_N_HEADS;
+                std::vector<uint32_t> req(n);
+                for (size_t i = 0; i < n; ++i) {
+                    if (i % 19 == 0) req[i] = 0xFFFFFFFFu;
+                    else if (i % 13 == 0) req[i] = rows + (uint32_t) (i % 7);
+                    else if (nt >= 64) req[i] = (uint32_t) (rng() % 37u);  // force heavy duplicates
+                    else req[i] = (uint32_t) (rng() % rows);
+                }
+                std::vector<uint8_t> a(n * fmt.row_bytes, 0xAA), b(n * fmt.row_bytes, 0x55);
+                const uint64_t bytes0 = direct.bytes_read();
+                CHECK(gather_fn(mapped, req.data(), nt, a.data()), "%s mapped gather_raw(%zu) failed", fmt.name, nt);
+                CHECK(gather_fn(direct, req.data(), nt, b.data()), "%s direct gather_raw(%zu) failed", fmt.name, nt);
+                CHECK(std::memcmp(a.data(), b.data(), a.size()) == 0,
+                      "%s direct gather_raw(%zu) bytes differ from mmap", fmt.name, nt);
+                const uint64_t delta = direct.bytes_read() - bytes0;
+                CHECK(delta > 0, "%s direct gather_raw(%zu) did not update bytes_read", fmt.name, nt);
+                if (nt >= 64)
+                    CHECK(delta < (uint64_t) n * fmt.row_bytes,
+                          "%s direct dedup gather_raw(%zu) read %llu B, expected < %llu B",
+                          fmt.name, nt, (unsigned long long) delta, (unsigned long long) ((uint64_t) n * fmt.row_bytes));
+            }
+        }
+        direct.close();
+        mapped.close();
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+    }
+    if (g_fail == 0) std::printf("direct raw Q8_0/BF16 gather vs mmap (flat + dedup + OOB): OK\n");
+}
+#endif
+
 void all_formats_round_trip(const std::string& dir) {
     ram_decode_batch_matches_mmap(dir);
+#if defined(STRATA_Q4_LITE)
+    direct_raw_gather_matches_mmap(dir);
+#endif
     row_hints_follow_the_lock(dir);
     ple_files_are_told_from_model_shards(dir);     // #6026: which --ple-gguf files stay out of the dense shard list
     bf16_widening_is_exact();                      // BF16's own claim: a shift, exact for every pattern
