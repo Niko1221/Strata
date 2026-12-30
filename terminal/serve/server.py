@@ -7556,10 +7556,20 @@ class Service:
         threading.Thread(target=loop, daemon=True).start()
 
     # ---- Z1: idle 2s speculative warmup of last client's system prompt + formatted history ----
-    def record_warmup_prompt(self, prompt_ids: list[int] | tuple[int, ...] | None) -> None:
-        """Z1: remember the last client's system prompt + formatted history tokens for idle speculative warmup."""
-        if prompt_ids and len(prompt_ids) >= 16:
+    def record_warmup_prompt(self, prompt_ids: list[int] | tuple[int, ...] | None, *,
+                             has_images: bool = False, already_warm_gen: int | None = None) -> None:
+        """Z1: remember the last client's system prompt + formatted history tokens for idle speculative warmup.
+        Multimodal requests clear the warmup prompt so idle warmup never replays text-only placeholder IDs over
+        cached vision embeddings. Requests already executing on `already_warm_gen` mark that engine generation warm
+        so idle warmup only fires after an engine reload rather than overwriting the just-generated reply KV."""
+        if has_images or not prompt_ids:
+            self._last_warmup_prompt = None
+            return
+        if len(prompt_ids) >= 16:
             self._last_warmup_prompt = list(prompt_ids)
+            if already_warm_gen is not None:
+                self._last_warmup_gen = already_warm_gen
+                self._last_warmed_len = len(prompt_ids)
 
     def _cancel_idle_warmup(self) -> None:
         """Z1: immediately cancel any in-flight speculative warmup when a real request arrives."""
@@ -9147,7 +9157,11 @@ class Service:
                     pass_n = 0      # (the passes of this request sent so far)
                     draft_downgraded = False
                     if hasattr(self, "record_warmup_prompt"):
-                        self.record_warmup_prompt(ids)
+                        self.record_warmup_prompt(
+                            ids,
+                            has_images=bool(emb or img_keys or hy4_images or inkling_images),
+                            already_warm_gen=getattr(self.engine, "gen", 0),
+                        )
                     while True:
                         segment_before = getattr(self.engine, "last", None)
                         segments_before = len(segments)     # (#879: a pass sent again leaves no segment)

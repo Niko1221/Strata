@@ -1,0 +1,89 @@
+"""Regression tests for Z1 idle speculative warmup (serve/server.py)."""
+
+from __future__ import annotations
+
+import threading
+import unittest
+from types import SimpleNamespace
+
+from serve.server import Service
+
+
+class _FakeEngine:
+    def __init__(self, gen: int = 1):
+        self.gen = gen
+        self.calls: list[tuple[list[int], int, dict]] = []
+
+    def generate(self, prompt_ids, max_new, sampling, cancel):
+        self.calls.append((list(prompt_ids), max_new, dict(sampling)))
+        yield 1
+        yield 2
+
+
+def _make_service(gen: int = 1) -> tuple[Service, _FakeEngine]:
+    svc = object.__new__(Service)
+    eng = _FakeEngine(gen=gen)
+    svc.engine = eng
+    svc.idle_warmup_enabled = True
+    svc.idle_warmup_s = 2.0
+    svc.last_request_at = 100.0
+    svc.status_lock = threading.Lock()
+    svc.status = {"busy": False, "queued": 0}
+    svc.fifo = threading.Lock()
+    svc._last_warmup_prompt = None
+    svc._last_warmup_gen = None
+    svc._last_warmed_len = None
+    svc._warmup_cancel = None
+    svc.loaded = lambda: True
+    return svc, eng
+
+
+class IdleWarmupTests(unittest.TestCase):
+    def test_multimodal_prompt_clears_warmup_and_skips_idle_run(self):
+        svc, eng = _make_service(gen=1)
+        text_prompt = list(range(100, 140))
+        mm_prompt = list(range(100, 160))
+
+        # Earlier text-only prompt remembered (e.g. before engine reload).
+        svc.record_warmup_prompt(text_prompt)
+        self.assertEqual(svc._last_warmup_prompt, text_prompt)
+
+        # A multimodal turn must clear any remembered prompt so idle warmup
+        # never replays text-only placeholder IDs over cached vision embeddings.
+        svc.record_warmup_prompt(mm_prompt, has_images=True, already_warm_gen=1)
+        self.assertIsNone(svc._last_warmup_prompt)
+        self.assertEqual(svc._run_idle_warmup_once(now=110.0), "nothing")
+        self.assertEqual(eng.calls, [])
+
+    def test_same_generation_already_warm_does_not_overwrite_reply_kv(self):
+        svc, eng = _make_service(gen=3)
+        prompt = list(range(1, 50))
+
+        # Live request running on engine gen=3 marks that generation warm.
+        svc.record_warmup_prompt(prompt, has_images=False, already_warm_gen=3)
+        self.assertEqual(svc._run_idle_warmup_once(now=110.0), "already_warm")
+        self.assertEqual(eng.calls, [])
+
+        # After an engine reload (gen advances to 4), idle warmup fires as designed.
+        eng.gen = 4
+        self.assertEqual(svc._run_idle_warmup_once(now=110.0), "warmed")
+        self.assertEqual(len(eng.calls), 1)
+        self.assertEqual(eng.calls[0][0], prompt)
+        self.assertEqual(eng.calls[0][1], 4)
+
+        # Second idle tick on gen=4 is a no-op.
+        self.assertEqual(svc._run_idle_warmup_once(now=120.0), "already_warm")
+        self.assertEqual(len(eng.calls), 1)
+
+    def test_legacy_record_warmup_prompt_without_gen_still_warms(self):
+        svc, eng = _make_service(gen=1)
+        prompt = list(range(10, 40))
+
+        svc.record_warmup_prompt(prompt)
+        self.assertEqual(svc._run_idle_warmup_once(now=110.0), "warmed")
+        self.assertEqual(len(eng.calls), 1)
+        self.assertEqual(svc._run_idle_warmup_once(now=120.0), "already_warm")
+
+
+if __name__ == "__main__":
+    unittest.main()
