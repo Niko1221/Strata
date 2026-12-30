@@ -17,7 +17,10 @@
 #ifdef STRATA_Q4_LITE
 #include <algorithm>
 #include <cmath>
+#include <memory>
+#include <mutex>
 #include <thread>
+#include <utility>
 #include <vector>
 #endif
 
@@ -271,16 +274,164 @@ catch (sycl::exception const &exc) {
 
 namespace {
 const NativeEmbed* g_embed = nullptr;
+#ifdef STRATA_Q4_LITE
+// #12566 (2x Arc B580 SYCL layer-split + MTP): On Level Zero each dpct device owns a separate
+// sycl::context, so a NativeEmbed table placed on GPU 0 (in GPU 0 VRAM or GPU 0's host USM context)
+// faults with UR_RESULT_ERROR_DEVICE_LOST when GPU 1's MtpDrafter calls gather_dev() on GPU 1's queue.
+// Mirror the table lazily (or via native_embed_ensure_context() before graph capture) into each
+// secondary (device, context), preferring pinned host USM so tight secondary cards spend 0 MiB VRAM.
+struct NativeEmbedReplica {
+    sycl::device dev;
+    sycl::context ctx;
+    std::unique_ptr<sycl::queue> own_q;
+    void* host = nullptr;
+    const void* dev_ptr = nullptr;
+};
+struct NativeEmbedState {
+    std::unique_ptr<sycl::queue> load_q;
+    void* primary_host = nullptr;
+    const void* primary_dev = nullptr;
+    uint64_t bytes = 0;
+    std::vector<NativeEmbedReplica> replicas;
+};
+std::mutex g_embed_ctx_mu;
+std::vector<std::pair<const NativeEmbed*, std::unique_ptr<NativeEmbedState>>> g_embed_states;
+
+NativeEmbedState* embed_state_find_locked(const NativeEmbed* self, bool create) {
+    for (auto& kv : g_embed_states) {
+        if (kv.first == self) return kv.second.get();
+    }
+    if (!create) return nullptr;
+    auto st = std::make_unique<NativeEmbedState>();
+    NativeEmbedState* raw = st.get();
+    g_embed_states.emplace_back(self, std::move(st));
+    return raw;
+}
+
+void embed_state_release_replicas_locked(NativeEmbedState* st) {
+    if (!st) return;
+    for (auto& rep : st->replicas) {
+        if (!rep.own_q) continue;
+        try {
+            if (rep.host) {
+                sycl::free(rep.host, *rep.own_q);
+            } else if (rep.dev_ptr) {
+                strata::device_alloc_unregister(const_cast<void*>(rep.dev_ptr));
+                sycl::free(const_cast<void*>(rep.dev_ptr), *rep.own_q);
+            }
+        } catch (...) {}
+        rep.host = nullptr;
+        rep.dev_ptr = nullptr;
+        rep.own_q.reset();
+    }
+    st->replicas.clear();
+}
+
+const void* resolve_embed_ptr(const NativeEmbed* self, const void* primary_dev, void* primary_host,
+                              uint64_t bytes, sycl::queue& q, bool* ok_out = nullptr) {
+    if (ok_out) *ok_out = true;
+    if (primary_dev == nullptr || bytes == 0) {
+        if (ok_out) *ok_out = false;
+        return primary_dev;
+    }
+    try {
+        if (sycl::get_pointer_type(primary_dev, q.get_context()) != sycl::usm::alloc::unknown) {
+            return primary_dev;
+        }
+    } catch (...) {}
+
+    std::lock_guard<std::mutex> lk(g_embed_ctx_mu);
+    NativeEmbedState* st = embed_state_find_locked(self, true);
+    const sycl::device dev = q.get_device();
+    const sycl::context ctx = q.get_context();
+    for (const auto& rep : st->replicas) {
+        if (rep.dev == dev && rep.ctx == ctx && rep.dev_ptr != nullptr) {
+            return rep.dev_ptr;
+        }
+    }
+
+    const uint8_t* src_bytes = nullptr;
+    std::vector<uint8_t> tmp;
+    if (primary_host != nullptr) {
+        src_bytes = static_cast<const uint8_t*>(primary_host);
+    } else if (st->load_q != nullptr) {
+        try {
+            tmp.resize((size_t) bytes);
+            st->load_q->memcpy(tmp.data(), primary_dev, (size_t) bytes).wait();
+            src_bytes = tmp.data();
+        } catch (...) {
+            if (ok_out) *ok_out = false;
+            return primary_dev;
+        }
+    } else {
+        if (ok_out) *ok_out = false;
+        return primary_dev;
+    }
+
+    try {
+        auto own_q = std::make_unique<sycl::queue>(ctx, dev, sycl::property::queue::in_order{});
+        NativeEmbedReplica rep{dev, ctx, std::move(own_q), nullptr, nullptr};
+        // Prefer pinned host USM in the secondary context (0 MiB secondary VRAM cost for MTP rows).
+        void* h = nullptr;
+        try { h = sycl::malloc_host((size_t) bytes, *rep.own_q); } catch (...) { h = nullptr; }
+        if (h != nullptr) {
+            std::memcpy(h, src_bytes, (size_t) bytes);
+            rep.host = h;
+            rep.dev_ptr = h;
+            std::fprintf(stderr, "strata: native embedding: mirrored %llu MiB into secondary SYCL context (pinned host)\n",
+                         (unsigned long long) (bytes >> 20));
+        } else {
+            void* d = strata::malloc_device_guarded((size_t) bytes, *rep.own_q, "native embedding (peer)");
+            if (d == nullptr) {
+                if (ok_out) *ok_out = false;
+                return primary_dev;
+            }
+            rep.own_q->memcpy(d, src_bytes, (size_t) bytes).wait();
+            rep.dev_ptr = d;
+            std::fprintf(stderr, "strata: native embedding: mirrored %llu MiB into secondary SYCL context (VRAM fallback)\n",
+                         (unsigned long long) (bytes >> 20));
+        }
+        const void* ret = rep.dev_ptr;
+        st->replicas.push_back(std::move(rep));
+        return ret;
+    } catch (...) {
+        if (ok_out) *ok_out = false;
+        return primary_dev;
+    }
+}
+#endif
 }
 void set_native_embed(const NativeEmbed* e) { g_embed = e; }
 const NativeEmbed* native_embed() { return g_embed; }
 
 NativeEmbed::~NativeEmbed() {
+#ifdef STRATA_Q4_LITE
+    std::unique_ptr<sycl::queue> primary_q;
+    {
+        std::lock_guard<std::mutex> lk(g_embed_ctx_mu);
+        for (auto it = g_embed_states.begin(); it != g_embed_states.end(); ++it) {
+            if (it->first == this) {
+                embed_state_release_replicas_locked(it->second.get());
+                primary_q = std::move(it->second->load_q);
+                g_embed_states.erase(it);
+                break;
+            }
+        }
+    }
+    sycl::queue& q = primary_q ? *primary_q : dpct::get_in_order_queue();
+    if (host_) {
+        try { sycl::free(host_, q); } catch (...) {}
+    } else if (dev_) {
+        strata::device_alloc_unregister((void *) dev_);
+        try { sycl::free((void *) dev_, q); } catch (...) {}
+    }
+#else
     if (host_) sycl::free(host_, dpct::get_in_order_queue());
     else if (dev_) {
         strata::device_alloc_unregister((void *) dev_);
         sycl::free((void *) dev_, dpct::get_in_order_queue()); // the VRAM fallback below
     }
+#endif
 }
 
 bool NativeEmbed::load(const std::vector<std::string> &shards, int64_t n_embd,
@@ -393,6 +544,19 @@ bool NativeEmbed::load(const std::vector<std::string> &shards, int64_t n_embd,
         type_ = (int) t->type;
         n_embd_ = n_embd;
         n_vocab_ = n_vocab;
+#ifdef STRATA_Q4_LITE
+        {
+            std::lock_guard<std::mutex> lk(g_embed_ctx_mu);
+            NativeEmbedState* st = embed_state_find_locked(this, true);
+            embed_state_release_replicas_locked(st);
+            sycl::queue& lq = dpct::get_in_order_queue();
+            st->load_q = std::make_unique<sycl::queue>(lq.get_context(), lq.get_device(),
+                                                       sycl::property::queue::in_order{});
+            st->primary_host = host_;
+            st->primary_dev = dev_;
+            st->bytes = bytes_;
+        }
+#endif
         return true;
     } catch (const std::exception& e) {
         err = std::string("native embedding: ") + e.what();
@@ -405,12 +569,51 @@ catch (sycl::exception const &exc) {
   std::exit(1);
 }
 
+#ifdef STRATA_Q4_LITE
+bool native_embed_ensure_context(void* stream) {
+    const NativeEmbed* ne = g_embed;
+    if (ne == nullptr || ne->bytes() == 0) return true;
+    sycl::queue* q = strata::q_of(stream);
+    if (q == nullptr) return true;
+    const void* pdev = nullptr;
+    void* phost = nullptr;
+    uint64_t pbytes = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_embed_ctx_mu);
+        NativeEmbedState* st = embed_state_find_locked(ne, false);
+        if (!st || st->primary_dev == nullptr || st->bytes == 0) return true;
+        pdev = st->primary_dev;
+        phost = st->primary_host;
+        pbytes = st->bytes;
+    }
+    bool ok = false;
+    (void) resolve_embed_ptr(ne, pdev, phost, pbytes, *q, &ok);
+    return ok;
+}
+#endif
+
 void NativeEmbed::gather_dev(const int32_t* tokens, int64_t n_tok, float* out, void* stream) const {
+#ifdef STRATA_Q4_LITE
+    const void* tbl = dev_;
+    if (sycl::queue* q = strata::q_of(stream)) {
+        tbl = resolve_embed_ptr(this, dev_, host_, bytes_, *q);
+    }
+    strata::kernels::iq_embed_rows(type_, tbl, row_, tokens, n_tok, n_embd_, out, stream);
+#else
     strata::kernels::iq_embed_rows(type_, dev_, row_, tokens, n_tok, n_embd_, out, stream);
+#endif
 }
 
 void NativeEmbed::gather_one(int64_t token, float* out, void* stream) const {
+#ifdef STRATA_Q4_LITE
+    const void* tbl = dev_;
+    if (sycl::queue* q = strata::q_of(stream)) {
+        tbl = resolve_embed_ptr(this, dev_, host_, bytes_, *q);
+    }
+    strata::kernels::iq_dequant_f32(type_, (const uint8_t*) tbl + (size_t) token * row_, n_embd_, out, stream);
+#else
     strata::kernels::iq_dequant_f32(type_, (const uint8_t*) dev_ + (size_t) token * row_, n_embd_, out, stream);
+#endif
 }
 
 }  // namespace strata::core

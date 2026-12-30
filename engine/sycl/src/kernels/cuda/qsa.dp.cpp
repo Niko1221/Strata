@@ -789,6 +789,20 @@ inline unsigned grid_for(long long n, int threads) {
 namespace {
 
 int32_t *step_scratch() try {
+#ifdef STRATA_Q4_LITE
+    static int32_t* d_step[64] = {};
+    int dev = dpct::get_current_device_id();
+    if (dev < 0 || dev >= 64) dev = 0;
+    if (d_step[dev] == nullptr) {
+        if (DPCT_CHECK_ERROR(
+                d_step[dev] = (int32_t *)sycl::malloc_device(
+                    qsa_step_bytes(), dpct::get_in_order_queue())) != 0) {
+            std::fprintf(stderr, "qsa: step upload: cudaMalloc failed\n");
+            std::exit(1);
+        }
+    }
+    return d_step[dev];
+#else
     static int32_t* d_step = nullptr;
     if (d_step == nullptr) {
         if (DPCT_CHECK_ERROR(
@@ -799,6 +813,7 @@ int32_t *step_scratch() try {
         }
     }
     return d_step;
+#endif
 }
 catch (sycl::exception const &exc) {
   std::cerr << exc.what() << "Exception caught at file:" << __FILE__
