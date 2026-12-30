@@ -8,11 +8,14 @@ bool launch_routed(const PreparedRoutedOp& op, const kernels::NativeExpertLayout
                    const int32_t* dst, const int32_t* tok, int64_t cap, int64_t entries,
                    const void* x, void* scratch, float* out, void* stream, int64_t grid) {
     using namespace strata::kernels;
+    const bool is_kq = (op.gu_type == 12 || op.gu_type == 13) && (op.down_type == 13 || op.down_type == 14) &&
+                       op.gu_type != op.down_type;
+    const bool is_nvfp4 = op.gu_type == 40 && op.down_type == 40;
     if (cap != op.capacity || entries != cap || cap <= 0 || grid != op.grid || grid < 0 ||
         op.gu_type != L.gu_type || op.down_type != L.d_type || L.n_ff != 512 || L.n_embd != 2048 ||
-        L.had_block || L.gu_nib || L.tail_off || !ptr || !start || !count || !dst || !tok ||
-        !x || !scratch || !out || !stream || (op.gu_type != 12 && op.gu_type != 13) ||
-        (op.down_type != 13 && op.down_type != 14)) return false;
+        L.had_block || L.gu_nib || !ptr || !start || !count || !dst || !tok ||
+        !x || !scratch || !out || !stream || (!is_kq && !is_nvfp4) ||
+        (is_kq && L.tail_off != 0) || (is_nvfp4 && L.tail_off == 0)) return false;
     const auto s = static_cast<cudaStream_t>(stream);
     const auto* X = static_cast<const block_q8_1*>(x);
     const size_t stride = (size_t(entries) * L.n_ff * sizeof(float) + 255) & ~size_t(255);
@@ -22,8 +25,44 @@ bool launch_routed(const PreparedRoutedOp& op, const kernels::NativeExpertLayout
     };
     mark(0);
     switch (op.path) {
+    case RoutedPath::nvfp4_tc_sm120: {
+#if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_GPU_METAL)
+        if (!is_nvfp4 || L.tail_off == 0 || op.threads != 256 || (grid && grid < cap) || op.streaming) return false;
+        if (nvfp4_decode_sm120_available() &&
+            nvfp4_decode_sm120_grouped(L, ptr, start, count, dst, tok, cap, entries, x, hq, out, stream)) {
+            mark(2);
+            return true;
+        }
+        // Fallback cleanly to subwarp_m8 when TC kernel declines the shape or device.
+        const dim3 gg(16, unsigned(cap)), gd(32, unsigned(cap)), nt(256);
+        const size_t sg = LDS_NT * 64 * sizeof(block_q8_1), sd = LDS_NT * 16 * sizeof(block_q8_1);
+        const int32_t* index = nullptr;
+        launch_pdl(native_gu_fused_kernel<40, 256, false, true>, gg, nt, sg, s, ptr, start, count, tok, X, L, hq, index);
+        check("routed/nvfp4_gu");
+        mark(1);
+        launch_pdl(native_down_lds_kernel<40, 256, false, true>, gd, nt, sd, s, ptr, start, count, dst, hq, L, out, index);
+        break;
+#else
+        return false;
+#endif
+    }
+    case RoutedPath::nvfp4_subwarp_m8: {
+#if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
+        if (!is_nvfp4 || L.tail_off == 0 || op.threads != 256 || (grid && grid < cap) || op.streaming) return false;
+        const dim3 gg(16, unsigned(cap)), gd(32, unsigned(cap)), nt(256);
+        const size_t sg = LDS_NT * 64 * sizeof(block_q8_1), sd = LDS_NT * 16 * sizeof(block_q8_1);
+        const int32_t* index = nullptr;
+        launch_pdl(native_gu_fused_kernel<40, 256, false, true>, gg, nt, sg, s, ptr, start, count, tok, X, L, hq, index);
+        check("routed/nvfp4_gu");
+        mark(1);
+        launch_pdl(native_down_lds_kernel<40, 256, false, true>, gd, nt, sd, s, ptr, start, count, dst, hq, L, out, index);
+        break;
+#else
+        return false;
+#endif
+    }
     case RoutedPath::fused_gu_m8: {
-        if (op.threads != 512 || (grid && grid < cap)) return false;
+        if (!is_kq || op.threads != 512 || (grid && grid < cap)) return false;
         if (op.streaming) return false;
         const dim3 gg(16, unsigned(cap)), gd(32, unsigned(cap)), nt(512);
         const size_t sg = LDS_NT * 64 * sizeof(block_q8_1), sd = LDS_NT * 16 * sizeof(block_q8_1);
@@ -41,7 +80,7 @@ bool launch_routed(const PreparedRoutedOp& op, const kernels::NativeExpertLayout
         break;
     }
     case RoutedPath::split_m0: {
-        if (op.threads != 256) return false;
+        if (!is_kq || op.threads != 256) return false;
         const unsigned y = unsigned(grid && grid < cap ? grid : cap);
         const dim3 gg(128,y), gd(256,y);
         float* gate = static_cast<float*>(scratch);

@@ -57,5 +57,5 @@ test('each Serving model row has the switch, wired to setMcpTools, with the appr
   assert.match(screen, /\{toolsSwitch\(i\.apiModelId\)\}/);
   assert.match(screen, /sw\.hint === 'help' \? <><label><input type="checkbox" role="switch" aria-label=\{tr\("Tools for apps on this computer"\)\} checked=\{sw\.checked\} disabled=\{sw\.disabled \|\| pending\} onChange=\{e => void operation\(\(\) => setMcpTools\(apiModelId, e\.target\.checked\)\)\}\/>\{bare \? null : tr\("Tools for apps on this computer"\)\}<\/label><small>\{tr\("When this is on, an app on this computer that sends your API key can let this model use its tools, such as reading and changing files\. Apps on other devices or through the internet link never can\."\)\}<\/small><\/> : <small className="serving-model__needs-key">\{tr\("Create an API key first\."\)\}<\/small>/);
   const store = readFileSync(fileURLToPath(new URL('../src/lib/store.ts', import.meta.url)), 'utf8');
-  assert.match(store, /export async function setMcpTools\(model: string, on: boolean\) \{\s*const result = await api\.patch<ServingState>\('\/api\/serving', mcpToolsPatch\(model, on\)\);/);
+  assert.match(store, /export async function setMcpTools\(model: string, on: boolean\) \{\s*receiveServing\(await api\.patch<ServingState>\('\/api\/serving', mcpToolsPatch\(model, on\)\)\);/);
 });

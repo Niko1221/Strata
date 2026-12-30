@@ -177,9 +177,21 @@ int main(int argc, char** argv) {
     {
         TempDir d;
         const auto paths = write_model(d.path, [](int i, auto& kv, auto&, uint64_t&) {
-            if (i == 3) kv = fixture::split_keys(3, 4, 9);    // another model's split.tensors.count
+            if (i == 3) kv = fixture::split_keys(3, 4, 9);    // stale per-shard split.tensors.count (#12271)
         });
-        check(!error_of(paths).empty(), "a shard of another model (split.tensors.count differs) is refused");
+        check(error_of(paths).empty(),
+              "a replacement shard with stale split.tensors.count is accepted when total tensors match shard 0 (#12271)");
+    }
+    {
+        TempDir d;
+        const auto paths = write_model(d.path, [](int i, auto& kv, auto& ts, uint64_t&) {
+            if (i == 3) {
+                kv = fixture::split_keys(3, 4, 9);
+                ts.clear();                                   // stale split.tensors.count AND wrong total
+            }
+        });
+        check(error_of(paths).find("split.tensors.count is 7") != std::string::npos,
+              "a replacement shard whose combined tensor count disagrees with shard 0 is still refused");
     }
     {
         TempDir d;

@@ -126,7 +126,7 @@ async function setup(t, beatMs) {
     await worker.close(); cleanup(home);
   });
   const base = `http://127.0.0.1:${port}`;
-  for (let i = 0; i < 100; i++) {
+  for (let i = 0; i < 600; i++) {   // up to a minute: a busy computer needs 15 s and more for the first start
     try { if ((await fetch(`${base}/api/health`)).ok) break; } catch { /* not up yet */ }
     if (child.exitCode !== null) throw new Error(`the host exited: ${log.slice(-500)}`);
     await sleep(100);
@@ -136,11 +136,11 @@ async function setup(t, beatMs) {
   const connectionId = (await saved.json()).connections[0].id;
   const remoteModel = { connectionId, modelId: 'cloud-model' };
   /** Open a chat stream; frames are handed to onFrame as they arrive; abort() drops the connection like a client that left. */
-  const chat = (sessionId, message, onFrame = () => {}) => {
+  const chat = (sessionId, message, onFrame = () => {}, requestId) => {
     const controller = new AbortController();
     const frames = [];
     const done = (async () => {
-      const res = await fetch(`${base}/api/chat/stream`, { method: 'POST', headers: { 'content-type': 'application/json' }, signal: controller.signal, body: JSON.stringify({ sessionId, message, remoteModel, history: [], agent: false }) });
+      const res = await fetch(`${base}/api/chat/stream`, { method: 'POST', headers: { 'content-type': 'application/json' }, signal: controller.signal, body: JSON.stringify({ sessionId, message, remoteModel, requestId, history: [], agent: false }) });
       assert.equal(res.status, 200);
       let buffer = '';
       const decoder = new TextDecoder();
@@ -159,7 +159,7 @@ async function setup(t, beatMs) {
 // failed now and then (0.2.16 INT runs). The limit only ends a test that would otherwise hang; the test's own timeout is longer.
 const until = async (fn, ms = 30_000) => { const end = Date.now() + ms; while (Date.now() < end) { if (fn()) return true; await sleep(25); } return false; };
 
-test('route: a silent API model gets beats; a client that leaves cancels the model request', { timeout: 90_000 }, async t => {
+test('route: a silent API model gets beats; a client that leaves cancels the model request', { timeout: 120_000 }, async t => {
   const s = await setup(t, 300);
   const quiet = s.chat('chat-beat-a', 'SCRIPT:hang');
   assert.ok(await until(() => quiet.frames.filter(f => f.type === 'beat').length >= 2), 'two beats while the model says nothing');
@@ -175,7 +175,7 @@ test('route: a silent API model gets beats; a client that leaves cancels the mod
   assert.ok(s.alive(), 'the host is alive');
 });
 
-test('route: a client that leaves cancels the model request at once, not when the next beat finds the connection closed', { timeout: 90_000 }, async t => {
+test('route: a client that leaves cancels the model request at once, not when the next beat finds the connection closed', { timeout: 120_000 }, async t => {
   // The beat is 20 s here and the wait below is shorter than that: no beat can reach the closed connection while the test waits, so a cancel can only come from the
   // connection's own close. (The version of this check that raced a 300 ms beat against a 1.5 s window failed on a loaded PC; this one has no clock in it.)
   const s = await setup(t, 20_000);
@@ -187,7 +187,7 @@ test('route: a client that leaves cancels the model request at once, not when th
   assert.equal(quiet.frames.filter(f => f.type === 'beat').length, 0, 'no beat had been sent: the cancel did not wait for one');
 });
 
-test('route: two chats at once are independent; leaving one does not touch the other', { timeout: 90_000 }, async t => {
+test('route: two chats at once are independent; leaving one does not touch the other', { timeout: 120_000 }, async t => {
   const s = await setup(t, 250);
   const a = s.chat('chat-beat-1', 'SCRIPT:hang');
   const b = s.chat('chat-beat-2', 'SCRIPT:hang');
@@ -207,7 +207,7 @@ test('route: two chats at once are independent; leaving one does not touch the o
   assert.ok(s.alive());
 });
 
-test('route: a normal answer is unchanged (beats only fill silence) and the stream still ends', { timeout: 40_000 }, async t => {
+test('route: a normal answer is unchanged (beats only fill silence) and the stream still ends', { timeout: 120_000 }, async t => {
   const s = await setup(t, 20_000);   // longer than the test: no beat should appear in a fast answer
   const frames = await s.chat('chat-beat-fast', 'SCRIPT:echo hello there').done;
   assert.equal(frames.filter(f => f.type === 'delta').map(f => f.text).join(''), 'hello there');
@@ -217,12 +217,38 @@ test('route: a normal answer is unchanged (beats only fill silence) and the stre
 
 test('the desktop consumer ignores a frame type it does not know (so beat changes nothing there)', () => {
   const store = readFileSync(resolve(import.meta.dirname, '..', 'src', 'lib', 'store.ts'), 'utf8');
-  const start = store.indexOf("if (type === 'delta' || type === 'reasoning') { queueText");
+  const start = store.indexOf("if (type === 'delta' || type === 'reasoning') {");
   const doneAt = store.indexOf("} else if (type === 'done') {", start);
   assert.ok(start > 0 && doneAt > start, 'found the frame handler');
   // the chain is if / else if only and its last branch is `done`: no final `else` follows it, so an unknown type falls through silently
-  assert.match(store.slice(doneAt, doneAt + 2500), /flushSessions\(\);\s*\}\s*\},/);
+  const end = store.indexOf('turnAbort.signal,', doneAt);
+  assert.ok(end > doneAt, 'found the end of the stream callback');
+  assert.match(store.slice(doneAt, end), /turnFinished = complete;\s*return 'terminal';\s*\}\s*\},\s*$/);
   assert.ok(!store.slice(start, doneAt).includes("type === 'beat'"), 'no special case is needed');
   const client = readFileSync(resolve(import.meta.dirname, '..', 'src', 'lib', 'client.ts'), 'utf8');
-  assert.match(client, /onFrame\(JSON\.parse\(line\)/);
+  assert.match(client, /frame = JSON\.parse\(line\)/);
+});
+
+test('route: an unreachable remote server reports the original request before any Serving handshake', { timeout: 90_000 }, async t => {
+  const s = await setup(t, 20_000);
+  await s.worker.close();
+  const frames = await s.chat('offline-chat', 'Example', undefined, 'req_original_offline').done;
+  assert.equal(frames.some(f=>f.type === 'start'),false);
+  assert.equal(frames.at(-1).type,'error');
+  assert.equal(frames.at(-1).requestId,'req_original_offline');
+  assert.equal(frames.at(-1).code,'remote-unavailable');
+  assert.match(frames.at(-1).message,/Could not reach the model API/);
+});
+
+test('route: a lost connection after the first token keeps its partial output and bound request ID', { timeout: 40_000 }, async t => {
+  const s = await setup(t, 20_000);
+  const frames = await s.chat('dropped-chat', 'SCRIPT:disconnect', undefined, 'req_original_disconnect').done;
+  const start = frames.find(f => f.type === 'start');
+  assert.ok(start?.requestId);
+  assert.equal(frames.filter(f => f.type === 'delta').map(f => f.text).join(''), 'Keep this partial answer');
+  assert.equal(frames.at(-1).type, 'error');
+  assert.equal(frames.at(-1).code, 'remote-unavailable');
+  assert.equal(frames.at(-1).interrupted, true);
+  assert.equal(frames.at(-1).requestId, start.requestId);
+  assert.equal(frames.some(f => f.type === 'done'), false);
 });

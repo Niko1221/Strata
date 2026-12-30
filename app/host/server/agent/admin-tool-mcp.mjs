@@ -12,6 +12,7 @@
  * the elevated PowerShell runs. Its output and whether it reported errors (PowerShell's non-terminating errors included, so a refused
  * write is not reported as done) come back through two files in that folder. 2 minutes per call; 20,000 characters of output.
  */
+import '../safe-rm.mjs';
 import { spawn } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';

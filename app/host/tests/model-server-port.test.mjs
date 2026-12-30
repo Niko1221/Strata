@@ -108,8 +108,8 @@ test('#6475 native-control persists modelPort, rejects bad ports, and passes por
 });
 
 test('#6475 Settings screen and host API expose Model server port', () => {
-  assert.match(read('server/index.mjs'), /path==='\/api\/native\/model-port'&&method==='GET'/);
-  assert.match(read('server/index.mjs'), /path==='\/api\/native\/model-port'&&method==='POST'/);
+  assert.match(read('server/index.mjs'), /path==='\/api\/native\/model-port'&&method==='GET'\)/);
+  assert.match(read('server/index.mjs'), /path==='\/api\/native\/model-port'&&method==='POST'\)/);
   assert.match(read('src/screens/Settings.tsx'), /label: 'Model server port'[\s\S]*?<ModelPortSetting \/>/);
   assert.match(read('src/components/ModelPortSetting.tsx'), /\/api\/native\/model-port/);
 });
