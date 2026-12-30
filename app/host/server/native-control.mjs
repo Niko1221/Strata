@@ -1407,6 +1407,7 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
    if(job.state==='running'){drafterDownloadStart(job,drafts);emit();}
    await control.draftingFetch({configPath:probe,mode:cfg.drafting??'auto',...(noSplit?{noSplit:true}:{}),...(unloadsRunning(args)?{unloading:true}:{}),signal:job.engineAbort.signal,onEvent:drafterProgress(job,emit)});
    if(job.state==='running'){job.summary='Loading the model…';job.details=undefined;emit();}
+   return true;
   }catch(error){if(job.state==='running'){job.drafterNote=error.message;job.summary=drafts.mtp_here===false?'The DFlash2 drafter could not be downloaded, so the model starts without a drafter. Loading the model…':'The DFlash2 drafter could not be downloaded. The model starts with the draft layer instead. Loading the model…';emit();}}
   finally{try{rmSync(probe,{force:true});}catch{/* best effort */}}
  }
@@ -1452,6 +1453,11 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
   if(!chosen)tryRemember(configFile,'ui_drafter_offer',null);
   if(drafts.needed!==true&&drafts.mtp_needed!==true){
    if(chosen&&drafts.drafter!==chosen)throw new Error('This drafter is unavailable for the selected model and cards.');
+   for(const instance of instances.values())if(instance.model===args.model){
+    if(!chosen||instance.drafterOffer?.kind===chosen)instance.drafterOffer=null;
+    if(!chosen||instance.drafterMissing?.kind===chosen)instance.drafterMissing=null;
+   }
+   emit();
    return {summary:'The draft layer is already on this computer.'};
   }
   let got=false;
@@ -1765,7 +1771,7 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
   ])).digest('hex'):null;
   if(keyOfLoad){
    const ready=[...instances.values()].find(i=>i.status==='ready'&&i.fingerprint&&i.requestKey===keyOfLoad);
-   if(ready&&!ready.unsavedNote&&!ready.held&&(args.multiple||instances.size===1))return {summary:`${ready.label} is already ready.`,instanceId:ready.id};
+   if(ready&&ready.drafterReadyKind!=='dflash2'&&ready.drafterMissing?.kind!=='dflash2'&&!ready.unsavedNote&&!ready.held&&(args.multiple||instances.size===1))return {summary:`${ready.label} is already ready.`,instanceId:ready.id};
   }
   const checkReplacements=(target=null)=>{
    if(Array.isArray(args.confirmedUnloads)&&[...instances.values()].some(i=>i.status!=='error'&&(!args.multiple||i===target)&&
@@ -1844,12 +1850,15 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
    if(drafts?.split===true&&drafts.mtp_needed===true){noSplit=true;job.drafterNote=job.drafterNote??'The MTP drafter could not be downloaded.';job.summary='Loading the model…';emit();drafts=await draftPlan(args,configFile,{noSplit:true});}}
   /* A plain load (the Models screen's own Load carries its choice and fetches below): Auto on a set that has the tuned drafter fetches it now, so the start uses it. Not on this computer and not reachable: the MTP or the stock drafter runs as before. */
   if(args.downloadDrafter===true&&args.values?.drafting===undefined&&drafts?.needed===true){const got=await fetchAutoDrafter(job,args,configFile,drafts,{noSplit,after:'Loading the model…'});if(job.state!=='running')return;if(got){drafts=await draftPlan(args,configFile,{noSplit});if(job.drafterNote===MTP_OFFLINE_NOTE){job.drafterNote=undefined;emit();}}}
-  const drafterOffer=drafterOfferOf(drafts,config,args),drafterMissing=drafterOfferOf(drafts,config,args,true);const {cfg,resources,visionPreferences,parallelChoice,parallelNote:chosenNote}=buildConfig(args,config,drafts?.choice??null);/* (a drafter that is not here and will not be fetched by this load: the MTP runs, and the request slots stay) */
+  const {cfg,resources,visionPreferences,parallelChoice,parallelNote:chosenNote}=buildConfig(args,config,drafts?.choice??null);/* (a drafter that is not here and will not be fetched by this load: the MTP runs, and the request slots stay) */
   let parallelNote=chosenNote;
   const preparing=prepareDrafter(job,args,cfg,configFile,drafts,{noSplit});
   // prepareDrafter persists choices synchronously before its first await.
   if(localOnly)prepared=savedText(configFile);
-  await preparing;if(job.state!=='running')return;
+  const fetched=await preparing;if(job.state!=='running')return;
+  // A download may change which pack is missing. Keep the previous plan if Control cannot recheck it.
+  if(fetched){drafts=await draftPlan(args,configFile,{noSplit})??drafts;if(job.state!=='running')return;}
+  const drafterOffer=drafterOfferOf(drafts,config,args),drafterMissing=drafterOfferOf(drafts,config,args,true);
   checkFiles();
   const fingerprint=createHash('sha256').update(JSON.stringify({...cfg,api_key:undefined,port:undefined})).digest('hex');
   const placement=Array.isArray(cfg.gpu)?cfg.gpu:cfg.gpu===undefined?[]:[cfg.gpu];const matching=[...instances.values()].find(i=>i.model===args.model&&JSON.stringify(i.gpus)===JSON.stringify(placement));
@@ -1863,7 +1872,17 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
     delete instance.unsavedNote;return '';
    }catch(error){instance.unsavedNote=CHOICES_UNSAVED;append(instance.id,`${CHOICES_UNSAVED} ${String(error?.message??error).slice(0,200)}`);return ' '+CHOICES_UNSAVED;}
   };
-  if(matching?.status==='ready'&&!matching.held&&matching.fingerprint===fingerprint&&(args.multiple||instances.size===1))return {summary:`${matching.label} is already ready.${matching.unsavedNote?keepChoices(matching):''}`,instanceId:matching.id};
+  // A pack on disk does not change the config fingerprint. Reload once when the running engine predates it.
+  const reloadDFlash=matching?.drafterReadyKind==='dflash2'||(!fetched&&matching?.drafterMissing?.kind==='dflash2'&&drafts?.drafter==='dflash2'&&drafts.needed===false);
+  if(matching?.status==='ready'&&!matching.held&&!reloadDFlash&&matching.fingerprint===fingerprint&&(args.multiple||instances.size===1)){
+   // A reused engine still has its original drafter until it is loaded again.
+   if(fetched){
+    matching.drafterOffer=drafterOffer;matching.drafterMissing=drafterMissing;
+    if(drafts.needed!==true&&drafts.mtp_needed!==true){matching.drafterReady=true;matching.drafterReadyKind='dflash2';}
+    emit();
+   }
+   return {summary:`${matching.label} is already ready.${matching.unsavedNote?keepChoices(matching):''}`,instanceId:matching.id};
+  }
   const wasDefault=matching?.id===defaultId;
   const id=matching?.id??randomUUID();let apiModelId=matching?.apiModelId??args.model,suffix=1;while(!matching&&[...instances.values()].some(i=>i.apiModelId===apiModelId))apiModelId=`${args.model}--${++suffix}`;
   cfg.aliases=[...new Set([...(Array.isArray(cfg.aliases)?cfg.aliases:typeof cfg.aliases==='string'?cfg.aliases.split(',').map(s=>s.trim()).filter(Boolean):[]),apiModelId])];
