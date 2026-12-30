@@ -3224,8 +3224,13 @@ void Engine::setup_experts() {
             const bool dxgi_budgeted = (!wb || wb[0] != '0');
             if (dxgi_budgeted) {
                 if (tb_gib <= 9.0) base_reserve_gib = std::min(base_reserve_gib, 0.20);
+                else if (arch.cls == ncx::ArchClass::RDNA2 && tb_gib >= 14.5) base_reserve_gib = std::max(base_reserve_gib, 2.75);
+                else if (arch.cls == ncx::ArchClass::RDNA2 && tb_gib >= 11.0) base_reserve_gib = std::max(base_reserve_gib, 1.50);
+                else if (tb_gib >= 11.0 && tb_gib <= 16.5) base_reserve_gib = std::max(base_reserve_gib, 0.85);
             } else {
-                const double wddm_floor = tb_gib >= 11.0 ? 1.15 : 0.75;
+                const double wddm_floor = (arch.cls == ncx::ArchClass::RDNA2 && tb_gib >= 14.5) ? 3.25
+                                        : (arch.cls == ncx::ArchClass::RDNA2 && tb_gib >= 11.0) ? 2.00
+                                        : (tb_gib >= 11.0 ? 1.15 : 0.75);
                 base_reserve_gib = std::max(base_reserve_gib, wddm_floor);
             }
 #else
@@ -4652,8 +4657,14 @@ void Engine::setup_experts() {
         // P13: rank-ordered seed age so coldest seeded slots are evicted first instead of tying with slot 0 (hottest).
         tier.last[(size_t)s] = (uint64_t)(n_seed - s);
 #if defined(STRATA_USE_HIP)
-        // Windows WDDM / RDNA2 (#10343): flush the seeding queue every 64 slabs so thousands of queued H2D copies never trip WDDM TDR / ULF.
-        if ((s & 63) == 63) CK(cudaStreamSynchronize(st));
+        // Windows WDDM / RDNA2 (#10343, #12671): flush the seeding queue periodically so thousands of queued
+        // H2D copies never trip WDDM TDR / ULF (tighter 32-slab cadence on Windows RDNA2).
+#if defined(_WIN32)
+        const int seed_flush_mask = (arch.cls == ncx::ArchClass::RDNA2) ? 31 : 63;
+#else
+        const int seed_flush_mask = 63;
+#endif
+        if ((s & seed_flush_mask) == seed_flush_mask) CK(cudaStreamSynchronize(st));
 #endif
     }
     if (tier.clock <= (uint64_t)n_seed + 1) tier.clock = (uint64_t)n_seed + 2;

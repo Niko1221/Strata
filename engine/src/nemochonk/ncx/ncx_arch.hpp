@@ -474,7 +474,14 @@ inline void arch_vram_rules(ArchConfig& k, const ArchInfo& a, double vram_cap_gi
         case ArchClass::RDNA2:
             if (gib <= 8.5) k.default_tmax = 1024;
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
-            if (!a.integrated && gib <= 16.5 && k.reserve_gib < 0.85) k.reserve_gib = 0.85;
+            // #12671: Windows WDDM on discrete 16 GB RDNA2 (RX 6800/6800 XT/6900 XT/6950 XT, gfx1030)
+            // commits ~2.38 GiB post-pool WDDM/GART overhead across 256 MiB pinned arenas + H2D seeding;
+            // 0.85 GiB overflows DXGI budget and trips H2D seeding ULF at ncx_main.cu:5995.
+            // 8 GB cards remain capped in setup_experts() (#10739); 12 GB needs 1.50 GiB; 16 GB needs 2.75 GiB.
+            if (!a.integrated && gib <= 16.5) {
+                const double win_r2_res = (gib >= 14.5) ? 2.75 : (gib >= 11.0 ? 1.50 : 0.85);
+                if (k.reserve_gib < win_r2_res) k.reserve_gib = win_r2_res;
+            }
 #endif
             break;
         default: break;
