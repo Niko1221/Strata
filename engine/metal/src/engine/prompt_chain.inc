@@ -75,7 +75,7 @@ bool Window::pc_setup(int C) {
     for (auto& buffer : b.owned) cx_->free(buffer);
     b = PromptBufs{b.lib, b.lgdn, b.lqsa, b.k4};   // (re)allocated below for the larger chunk
     // the v3 register-operand chain covers the ordinary quant types and the pair trellis (TQP5/6/7, 147-149, whose
-    // W8 shares one window between the lane's runs); the TQK trio (144-146) has the v2 kernels only
+    // W8 shares one window between the lane's runs); the trellis trio (144-146) defaults to v2
     const int egt = T("blk.0.ffn_gate_exps.weight").type;
     b.v3e = b.k4 && (egt < 144 || egt >= 147);
     b.C = C;
@@ -134,6 +134,24 @@ bool Window::pc_setup(int C) {
                 const bool vms_ok = all_q6k ? (vms == 4 || vms == 6 || vms == 8) : (vms == 4 || vms == 8);
                 if ((vg || vd) && vms_ok) { b.v7gu = vg; b.v7dn = vd; b.ms = vms; }
             }
+        }
+    } else if (b.k4 && !sx_on_ && egt == ref::TQ2_T && std::getenv("STRATA_PROMPT_V6") &&
+               std::string(std::getenv("STRATA_PROMPT_V6")) == "4" &&
+               !std::getenv("STRATA_PROMPT_GU") && !std::getenv("STRATA_PROMPT_DN")) {
+        // Gyro-M has just one v6 tile pair. Keep mixed files on v2.
+        bool all_tq2 = true;
+        for (int l = 0; l < G_NL && all_tq2; ++l) {
+            const std::string bl = "blk." + std::to_string(l) + ".";
+            all_tq2 = T(bl + "ffn_gate_exps.weight").type == ref::TQ2_T &&
+                      T(bl + "ffn_up_exps.weight").type == ref::TQ2_T &&
+                      T(bl + "ffn_down_exps.weight").type == ref::TQ2_T;
+        }
+        if (all_tq2) {
+            b.v3e = b.v6 = true;
+            b.ms = 4;
+            b.gu3[1] = 16;
+            b.dn3[1] = 32;
+            b.dn3[3] = 4;
         }
     } else if (!sx_on_ && cx_->supports_metal4() && !(std::getenv("STRATA_PROMPT_V6TG") && std::string(std::getenv("STRATA_PROMPT_V6TG")) == "0")) {
         // M1-M4 on Metal 4 (!k4): threadgroup-staged ragged-tile expert GEMMs (mm_gu6_tg / mm_down6_tg, MS=4 weight reuse; Metal 4 MPP only)
