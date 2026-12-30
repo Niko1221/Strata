@@ -70,6 +70,7 @@ namespace {
 #define GGML_TABLE_END() };
 #include "iq_tables.inc"
 #include "iq2xxs_grid.inc"
+#include "iq2xs_grid.inc"
 #undef GGML_TABLE_BEGIN
 #undef GGML_TABLE_END
 
@@ -79,22 +80,22 @@ using half = sycl::half;
 
 // ggml types handled
 constexpr int T_Q5_1 = 7, T_Q8_0 = 8, T_Q2K = 10, T_Q3K = 11, T_Q4K = 12, T_Q5K = 13, T_Q6K = 14;
-constexpr int T_IQ2XXS = 16, T_IQ3XXS = 18, T_IQ4NL = 20, T_IQ3S = 21, T_IQ2S = 22, T_IQ4XS = 23, T_Q2_0 = 42;
+constexpr int T_IQ2XXS = 16, T_IQ2XS = 17, T_IQ3XXS = 18, T_IQ4NL = 20, T_IQ3S = 21, T_IQ2S = 22, T_IQ4XS = 23, T_Q2_0 = 42;
 template <int F> constexpr int blk_bytes() {
     return F == T_Q6K ? 210 : F == T_Q5K ? 176 : F == T_Q4K ? 144 : F == T_IQ4XS ? 136 :
            F == T_Q3K ? 110 : F == T_Q2K ? 84 :
-           F == T_IQ2XXS ? 66 : F == T_IQ3S ? 110 : F == T_IQ3XXS ? 98 : F == T_IQ2S ? 82 :
+           F == T_IQ2XXS ? 66 : F == T_IQ2XS ? 74 : F == T_IQ3S ? 110 : F == T_IQ3XXS ? 98 : F == T_IQ2S ? 82 :
            F == T_Q8_0 ? 34 : F == T_Q5_1 ? 24 : 18;
 }
 constexpr int block_bytes_of(int f) {
     return f == T_Q6K ? 210 : f == T_Q5K ? 176 : f == T_Q4K ? 144 : f == T_IQ4XS ? 136 :
            f == T_Q3K ? 110 : f == T_Q2K ? 84 :
-           f == T_IQ2XXS ? 66 : f == T_IQ3S ? 110 : f == T_IQ3XXS ? 98 : f == T_IQ2S ? 82 :
+           f == T_IQ2XXS ? 66 : f == T_IQ2XS ? 74 : f == T_IQ3S ? 110 : f == T_IQ3XXS ? 98 : f == T_IQ2S ? 82 :
            f == T_Q8_0 ? 34 : f == T_Q5_1 ? 24 : 18;
 }
 constexpr int block_vals_of(int f) {
     return (f == T_Q2K || f == T_Q3K || f == T_Q4K || f == T_Q5K || f == T_Q6K || f == T_IQ4XS ||
-            f == T_IQ2XXS || f == T_IQ3S || f == T_IQ3XXS || f == T_IQ2S) ? 256
+            f == T_IQ2XXS || f == T_IQ2XS || f == T_IQ3S || f == T_IQ3XXS || f == T_IQ2S) ? 256
          : f == T_Q2_0 ? 64 : 32;
 }
 
@@ -107,6 +108,7 @@ constexpr int O_IQ4 = 2944;      // [256]: byte b -> kvalues_iq4nl[b & 15] in by
 constexpr int O_Q2 = 3200;       // [256]: byte b -> its four 2-bit codes minus 1, as four int8 (Q2_0 values)
 constexpr int N_TABLE = 3456;
 constexpr int O_IQ2XXS = N_TABLE; // 256 eight-byte grid entries, opt-in allocation only
+constexpr int O_IQ2XS = O_IQ2XXS + 512;   // 512 eight-byte grid entries, the same opt-in
 
 uint32_t* tables(sycl::queue& q) {
     static std::mutex mu;
@@ -114,7 +116,7 @@ uint32_t* tables(sycl::queue& q) {
     std::lock_guard<std::mutex> lk(mu);
     uint32_t*& t = per_dev[q.get_device()];
     if (!t) {
-        const int table_size = N_TABLE + (iq2_xxs_enabled() ? 512 : 0);
+        const int table_size = N_TABLE + (iq2_xxs_enabled() ? 512 + 1024 : 0);
         std::vector<uint32_t> h(table_size, 0);
         for (int i = 0; i < 512; ++i) h[O_IQ3S + i] = iq3s_grid[i];
         for (int i = 0; i < 256; ++i) h[O_IQ3XXS + i] = iq3xxs_grid[i];
@@ -130,6 +132,10 @@ uint32_t* tables(sycl::queue& q) {
             for (int i = 0; i < 256; ++i) {
                 h[O_IQ2XXS + 2 * i] = (uint32_t) iq2xxs_grid[i];
                 h[O_IQ2XXS + 2 * i + 1] = (uint32_t) (iq2xxs_grid[i] >> 32);
+            }
+            for (int i = 0; i < 512; ++i) {
+                h[O_IQ2XS + 2 * i] = (uint32_t) iq2xs_grid[i];
+                h[O_IQ2XS + 2 * i + 1] = (uint32_t) (iq2xs_grid[i] >> 32);
             }
         }
         uint32_t* d = sycl::malloc_device<uint32_t>(table_size, q);
@@ -424,6 +430,94 @@ SYCL_ESIMD_FUNCTION inline void decode_kq_ib(const uint8_t* We, simd<uint32_t, 1
     }
 }
 
+// ---- the low-bit IQ formats of the STRATA_SYCL_IQ2_XXS_I8 switch: one 256-value superblock's shared fields, then 32 values.
+// Every two-dword read is clamped to `lim`, the last dword of the matrix.  IQ2_XS / IQ2_S have a scale per 16 values: fr0 holds
+// the first half (dwords 0..3), fr1 the second (dwords 4..7), the rest zero, for two DPAS.
+template <int F> constexpr bool is_iq_low() { return F == T_IQ2XXS || F == T_IQ2XS || F == T_IQ2S || F == T_IQ3XXS; }
+template <int F>
+SYCL_ESIMD_FUNCTION inline void load_iq_sb(const uint8_t* We, simd<uint32_t, 16> ro, uint32_t lim, int sb, simd<float, 16>& d,
+                                           simd<uint32_t, 16>& w0, simd<uint32_t, 16>& w1, simd<uint32_t, 16>& w2,
+                                           simd<uint32_t, 16>& w3) {
+    const uint32_t P = (uint32_t) sb * blk_bytes<F>();
+    d = half_of(ld16(We, ro + P));
+    if constexpr (F == T_IQ2XS) {
+        w0 = ld32c(We, ro + (P + 66), lim);    // scales 0..3
+        w1 = ld32c(We, ro + (P + 70), lim);    // scales 4..7
+    } else if constexpr (F == T_IQ2S) {
+        w0 = ld32c(We, ro + (P + 74), lim);    // scales 0..3
+        w1 = ld32c(We, ro + (P + 78), lim);    // scales 4..7
+        w2 = ld32c(We, ro + (P + 66), lim);    // qh 0..3
+        w3 = ld32c(We, ro + (P + 70), lim);    // qh 4..7
+    }
+}
+template <int F>
+SYCL_ESIMD_FUNCTION inline void decode_iq_ib(const uint8_t* We, simd<uint32_t, 16> ro, uint32_t lim, int sb, int ib, const uint32_t* T,
+                                             simd<float, 16> d, simd<uint32_t, 16> w0, simd<uint32_t, 16> w1, simd<uint32_t, 16> w2,
+                                             simd<uint32_t, 16> w3, simd<uint32_t, 128>& fr0, simd<uint32_t, 128>& fr1,
+                                             simd<float, 16>& sw0, simd<float, 16>& sw1) {
+    const uint32_t P = (uint32_t) sb * blk_bytes<F>();
+    if constexpr (F == T_IQ3XXS) {
+        simd<uint32_t, 16> q0 = ld32c(We, ro + (P + 2 + 8 * ib), lim);
+        simd<uint32_t, 16> q1 = ld32c(We, ro + (P + 6 + 8 * ib), lim);
+        simd<uint32_t, 16> aux = ld32c(We, ro + (P + 66 + 4 * ib), lim);
+        sw0 = d * simd<float, 16>(simd<int, 16>((aux >> 28) * 2u + 1u)) * 0.25f;
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            simd<uint32_t, 16> sbyte = gather<uint32_t, 16>(T + O_KSIGNS, ((aux >> (7 * (r >> 1))) & 127u) << 2);
+            simd<uint32_t, 16> idx = ((r < 4 ? q0 : q1) >> (8 * (r & 3))) & 0xffu;
+            fr0.template select<16, 1>(16 * r) = apply_signs(gather<uint32_t, 16>(T + O_IQ3XXS, idx << 2), (sbyte >> (4 * (r & 1))) & 0xfu);
+        }
+    } else if constexpr (F == T_IQ2XXS) {
+        simd<uint32_t, 16> ids = ld32c(We, ro + (P + 2 + 8 * ib), lim);
+        simd<uint32_t, 16> aux = ld32c(We, ro + (P + 6 + 8 * ib), lim);
+        sw0 = d * simd<float, 16>(simd<int, 16>((aux >> 28) * 2u + 1u)) * 0.125f;
+#pragma unroll
+        for (int il = 0; il < 4; ++il) {
+            simd<uint32_t, 16> idx = (ids >> (8 * il)) & 0xffu;
+            simd<uint32_t, 16> sg = gather<uint32_t, 16>(T + O_KSIGNS, ((aux >> (7 * il)) & 127u) << 2);
+            fr0.template select<16, 1>(16 * (2 * il)) = apply_signs(gather<uint32_t, 16>(T + O_IQ2XXS, idx << 3), sg & 0xfu);
+            fr0.template select<16, 1>(16 * (2 * il + 1)) = apply_signs(gather<uint32_t, 16>(T + O_IQ2XXS, (idx << 3) + 4u), sg >> 4);
+        }
+    } else {   // IQ2_XS / IQ2_S
+        constexpr int GRID = F == T_IQ2XS ? O_IQ2XS : O_IQ2S;
+        simd<uint32_t, 16> scb = ((ib < 4 ? w0 : w1) >> (8 * (ib & 3))) & 0xffu;
+        sw0 = d * simd<float, 16>(simd<int, 16>((scb & 0xfu) * 2u + 1u)) * 0.125f;
+        sw1 = d * simd<float, 16>(simd<int, 16>((scb >> 4) * 2u + 1u)) * 0.125f;
+        simd<uint32_t, 16> a = 0u, b = 0u, qhb = 0u;
+        if constexpr (F == T_IQ2XS) {          // four 16-bit fields: a 9-bit grid ID, a 7-bit sign ID
+            a = ld32c(We, ro + (P + 2 + 8 * ib), lim);
+            b = ld32c(We, ro + (P + 6 + 8 * ib), lim);
+        } else {                               // four grid ID bytes, their high bits in qh, four sign bytes
+            a = ld32c(We, ro + (P + 2 + 4 * ib), lim);
+            b = ld32c(We, ro + (P + 34 + 4 * ib), lim);
+            qhb = ((ib < 4 ? w2 : w3) >> (8 * (ib & 3))) & 0xffu;
+        }
+#pragma unroll
+        for (int il = 0; il < 4; ++il) {
+            simd<uint32_t, 16> idx = 0u, sg = 0u;
+            if constexpr (F == T_IQ2XS) {
+                simd<uint32_t, 16> f = ((il < 2 ? a : b) >> (16 * (il & 1))) & 0xffffu;
+                idx = f & 511u;
+                sg = gather<uint32_t, 16>(T + O_KSIGNS, (f >> 9) << 2);
+            } else {
+                idx = ((a >> (8 * il)) & 0xffu) | ((qhb << (8 - 2 * il)) & 0x300u);
+                sg = (b >> (8 * il)) & 0xffu;
+            }
+            simd<uint32_t, 16> vl = apply_signs(gather<uint32_t, 16>(T + GRID, idx << 3), sg & 0xfu);
+            simd<uint32_t, 16> vh = apply_signs(gather<uint32_t, 16>(T + GRID, (idx << 3) + 4u), sg >> 4);
+            if (il < 2) {
+                fr0.template select<16, 1>(16 * (2 * il)) = vl;
+                fr0.template select<16, 1>(16 * (2 * il + 1)) = vh;
+            } else {
+                fr1.template select<16, 1>(16 * (2 * il)) = vl;
+                fr1.template select<16, 1>(16 * (2 * il + 1)) = vh;
+            }
+        }
+        fr0.template select<64, 1>(64) = 0u;
+        fr1.template select<64, 1>(0) = 0u;
+    }
+}
+
 struct GArgs {
     const uint8_t* blob[kMaxGroup];
     uint32_t sec_off;                 // gate/up: byte offset of the up rows; down: byte offset of the down rows
@@ -522,7 +616,7 @@ void launch_gu(sycl::queue& q, const GArgs a, int nrowblocks) {
     const uint32_t last_dword = a.lim;
     auto props = sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<G>};
     constexpr bool IS_KQ = (F == T_Q2K || F == T_Q3K || F == T_Q4K || F == T_Q5K || F == T_Q6K || F == T_Q8_0 || F == T_Q5_1);
-    constexpr int NS = (F == T_IQ2S || F == T_Q6K || F == T_Q3K) ? 2 : 1;
+    constexpr int NS = (F == T_IQ2S || F == T_IQ2XS || F == T_Q6K || F == T_Q3K) ? 2 : 1;
     constexpr bool HAS_MIN = (F == T_Q4K || F == T_Q5K || F == T_Q5_1);
     constexpr bool HAS_MIN2 = (F == T_Q2K);
     strata::kprof::kp(&q, __FILE__, __func__, __LINE__)->submit([&](sycl::handler& h) {
@@ -549,6 +643,8 @@ void launch_gu(sycl::queue& q, const GArgs a, int nrowblocks) {
                 simd<uint32_t, 128> qh_sb = 0, qs_pair = 0;
                 if constexpr (IS_KQ) {
                     load_kq_sb<F>(We, ro, last_dword, sb, d, dmin, w0, w1, w2, w3, qh_sb);
+                } else if constexpr (F == T_IQ2XS) {
+                    load_iq_sb<F>(We, ro, last_dword, sb, d, w0, w1, w2, w3);
                 } else if constexpr (F != T_Q2_0) {
                     d = half_of(ld16(We, ro + P));
                     if constexpr (F == T_IQ3S) {
@@ -575,6 +671,8 @@ void launch_gu(sycl::queue& q, const GArgs a, int nrowblocks) {
                             uint32_t limit = a.lim;
                             if constexpr (F == T_Q8_0 || F == T_Q3K) limit = last_dword;  // 34-byte / 110-byte blocks
                             decode_kq_ib<F>(We, ro, limit, sb, ib, d, dmin, w0, w1, w2, w3, qh_sb, qs_pair, fr0, fr1, sw0, sw1, mw0, mw1);
+                        } else if constexpr (F == T_IQ2XS) {
+                            decode_iq_ib<F>(We, ro, last_dword, sb, ib, T, d, w0, w1, w2, w3, fr0, fr1, sw0, sw1);
                         } else if constexpr (F == T_Q2_0) {
                             const uint32_t P2 = (uint32_t) (kb >> 1) * 18u;
                             const int hb = kb & 1;
@@ -751,7 +849,7 @@ void launch_dn(sycl::queue& q, const GArgs a, int nrowblocks) {
     const uint32_t last_dword = a.lim;
     auto props = sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<G>};
     constexpr bool IS_KQ = (F == T_Q2K || F == T_Q3K || F == T_Q4K || F == T_Q5K || F == T_Q6K || F == T_Q8_0 || F == T_Q5_1);
-    constexpr int NS = (F == T_Q6K || F == T_Q3K) ? 2 : 1;
+    constexpr int NS = (F == T_Q6K || F == T_Q3K || F == T_IQ2S || F == T_IQ2XS) ? 2 : 1;
     constexpr bool HAS_MIN = (F == T_Q4K || F == T_Q5K || F == T_Q5_1);
     constexpr bool HAS_MIN2 = (F == T_Q2K);
     strata::kprof::kp(&q, __FILE__, __func__, __LINE__)->submit([&](sycl::handler& h) {
@@ -784,6 +882,10 @@ void launch_dn(sycl::queue& q, const GArgs a, int nrowblocks) {
                         uint32_t limit = a.lim;
                         if constexpr (F == T_Q8_0 || F == T_Q3K) limit = last_dword;
                         decode_kq_ib<F>(We, ro, limit, sb, ib, d_sb, dmin_sb, w0_sb, w1_sb, w2_sb, w3_sb, qh_sb, qs_pair, fr0, fr1, sw0, sw1, mw0, mw1);
+                    } else if constexpr (is_iq_low<F>()) {
+                        const int sb = kb >> 3, ib = kb & 7;
+                        if (ib == 0) load_iq_sb<F>(We, ro, last_dword, sb, d_sb, w0_sb, w1_sb, w2_sb, w3_sb);
+                        decode_iq_ib<F>(We, ro, last_dword, sb, ib, T, d_sb, w0_sb, w1_sb, w2_sb, w3_sb, fr0, fr1, sw0, sw1);
                     } else if constexpr (F == T_IQ4XS) {
                         const int sb = kb >> 3, ib = kb & 7;
                         const uint32_t P = (uint32_t) sb * 136u;
@@ -1698,7 +1800,7 @@ bool gate_up(int gu_type, const uint8_t* const* blob, size_t up_off, int n_ff, c
              const float* dx, float* GU, void* stream) {
     if (lo.n == 0 || lo.tile0[lo.n] == 0) return true;
     const bool ok_iq = (gu_type == T_IQ3S || gu_type == T_IQ3XXS || gu_type == T_IQ2S) ||
-                       (gu_type == T_IQ2XXS && iq2_xxs_enabled()) ||
+                       ((gu_type == T_IQ2XXS || gu_type == T_IQ2XS) && iq2_xxs_enabled()) ||
                        (strata::core::kCompiledGeometry.n_embd != 2560 && gu_type == T_IQ4XS);
     const bool ok_kq = strata::core::kCompiledGeometry.n_embd != 2560 &&
                        (gu_type == T_Q4K || gu_type == T_Q5K || gu_type == T_Q6K || gu_type == T_Q8_0 || gu_type == T_Q5_1 ||
@@ -1729,6 +1831,8 @@ bool gate_up(int gu_type, const uint8_t* const* blob, size_t up_off, int n_ff, c
             // decoder until that variant has its own correctness measurements.
             if (grf_for(MT) == 128) launch_gu<T_IQ2XXS, MT, 128>(q, a, rb);
             else launch_gu<T_IQ2XXS, MT, 256>(q, a, rb);
+        } else if (gu_type == T_IQ2XS) {
+            launch_gu<T_IQ2XS, MT, 256>(q, a, rb);
         } else if ((wg_for() || gu_type == T_Q3K) && gu_type != T_IQ2S && a.nkb % 4 == 0 && a.ntiles % WGT == 0) {   // IQ2_S: its 8 KB codebook copied into local memory by every group costs more than it saves (35 vs 16 us)
             if (gu_type == T_IQ3S) launch_gu_wg<T_IQ3S, MT, 256>(q, a, rb);
             else if (gu_type == T_IQ3XXS) launch_gu_wg<T_IQ3XXS, MT, 256>(q, a, rb);
@@ -1782,7 +1886,8 @@ bool down(int d_type, const uint8_t* const* blob, size_t down_off, int n_embd, c
     const bool ok_kq = strata::core::kCompiledGeometry.n_embd != 2560 &&
                        (d_type == T_Q4K || d_type == T_Q5K || d_type == T_Q6K || d_type == T_Q8_0 || d_type == T_Q5_1 ||
                         (kq_i8_enabled() && (d_type == T_Q2K || d_type == T_Q3K)));
-    if ((!ok_iq && !ok_kq) || n_ff % block_vals_of(d_type) != 0 || n_embd % 16 != 0 || (down_off & 3) != 0 ||
+    const bool ok_low = strata::core::kCompiledGeometry.n_embd != 2560 && iq2_xxs_enabled() && iq_low_down(d_type);
+    if ((!ok_iq && !ok_kq && !ok_low) || n_ff % block_vals_of(d_type) != 0 || n_embd % 16 != 0 || (down_off & 3) != 0 ||
         lo.n > kMaxGroup)
         return false;
     if (d_type == T_Q3K && ((n_ff / 32) % 4 != 0 || (n_embd / 16) % WGT != 0))
@@ -1803,6 +1908,15 @@ bool down(int d_type, const uint8_t* const* blob, size_t down_off, int n_embd, c
     const int rb = fill_args_mt(a, lo, mt);
     return dispatch_mt(mt, [&](auto mtc) {
         constexpr int MT = decltype(mtc)::value;
+        if (ok_low) {
+            if constexpr (strata::core::kCompiledGeometry.n_embd != 2560) {
+                if (d_type == T_IQ2XXS) launch_dn<T_IQ2XXS, MT, 256>(q, a, rb);
+                else if (d_type == T_IQ2XS) launch_dn<T_IQ2XS, MT, 256>(q, a, rb);
+                else if (d_type == T_IQ2S) launch_dn<T_IQ2S, MT, 256>(q, a, rb);
+                else launch_dn<T_IQ3XXS, MT, 256>(q, a, rb);
+            }
+            return;
+        }
         const bool wg_ok = (wg_for() || d_type == T_Q3K) && a.nkb % 4 == 0 && a.ntiles % WGT == 0 &&
                            (ok_iq || d_type == T_Q5_1 || d_type == T_Q8_0 || n_ff % 256 == 0);
         if (wg_ok) {

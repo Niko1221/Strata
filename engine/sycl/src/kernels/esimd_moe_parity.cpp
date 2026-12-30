@@ -5,7 +5,8 @@
 //       activation quantization: only the float accumulation order differs),
 // for every gate/up x down type pair the kernels handle, and times both paths per expert.
 //   esimd_moe_parity [mean_rows=80] [experts=16] [reps=10] [seed=1] [gate_up_type down_type]
-//   types: gate/up 21 IQ3_S, 18 IQ3_XXS, 22 IQ2_S, 16 IQ2_XXS; down 20 IQ4_NL, 42 Q2_0.
+//   types: gate/up 21 IQ3_S, 18 IQ3_XXS, 22 IQ2_S, 16 IQ2_XXS, 17 IQ2_XS; down 20 IQ4_NL, 42 Q2_0.
+//   The Qwen4 shape also takes 16, 17, 18 and 22 for down with STRATA_SYCL_IQ2_XXS_I8=1.
 //   The Qwen4 shape also accepts 8 Q8_0 for both projections.
 // Exit status 1 when (c) is off by more than 2e-5 of the largest value or (b) exceeds the int8 activation error budget.
 #include "strata/kernels/iq_kernels.hpp"
@@ -31,6 +32,7 @@
 #define GGML_TABLE_END() };
 #include "../prefill/iq_tables.inc"
 #include "../prefill/iq2xxs_grid.inc"
+#include "../prefill/iq2xs_grid.inc"
 
 namespace i8 = strata::prefill::i8;
 static uint16_t f2h(float f) { return sycl::bit_cast<uint16_t>(sycl::half(f)); }
@@ -38,10 +40,10 @@ static float h2f(uint16_t h) { return (float) sycl::bit_cast<sycl::half>(h); }
 
 static int block_bytes(int t) {
     return t == 8 ? 34 : t == 10 ? 84 : t == 11 ? 110 : t == 12 ? 144 :
-           t == 16 ? 66 : t == 21 ? 110 : t == 18 ? 98 : t == 22 ? 82 : t == 23 ? 136 : 18;
+           t == 16 ? 66 : t == 17 ? 74 : t == 21 ? 110 : t == 18 ? 98 : t == 22 ? 82 : t == 23 ? 136 : 18;
 }
 static int block_vals(int t) {
-    return (t == 10 || t == 11 || t == 12 || t == 16 || t == 21 || t == 18 || t == 22 || t == 23) ? 256 : t == 42 ? 64 : 32;
+    return (t == 10 || t == 11 || t == 12 || t == 16 || t == 17 || t == 21 || t == 18 || t == 22 || t == 23) ? 256 : t == 42 ? 64 : 32;
 }
 
 // host decode of one row (K values) -> double
@@ -127,6 +129,15 @@ static void dec_row(int t, const uint8_t* row, int K, double* out) {
                         o[ib * 32 + il * 8 + j] = scale * ((signs >> j & 1) ? -(int) grid[j] : (int) grid[j]);
                 }
             }
+        } else if (t == 17) {
+            // IQ2_XS: half d, 32 x (9-bit grid ID | 7-bit sign ID << 9), a 4-bit scale per 16 values
+            for (int i = 0; i < 32; ++i) {
+                uint16_t f; std::memcpy(&f, blk + 2 + 2 * i, 2);
+                const double scale = d * (0.5 + ((blk[66 + i / 4] >> (4 * ((i % 4) / 2))) & 15)) * 0.25;
+                const auto* grid = (const uint8_t*) &iq2xs_grid[f & 511];
+                const uint8_t signs = ksigns_iq2xs[f >> 9];
+                for (int j = 0; j < 8; ++j) o[i * 8 + j] = scale * ((signs >> j & 1) ? -(int) grid[j] : (int) grid[j]);
+            }
         } else if (t == 21) {
             const uint8_t *qs = blk + 2, *qh = blk + 66, *sgn = blk + 74, *scl = blk + 106;
             for (int ib = 0; ib < 8; ++ib) {
@@ -181,7 +192,8 @@ using BlasHandle = dpct::blas::descriptor_ptr;
 #endif
 
 static Result run_case(sycl::queue* q, BlasHandle hd, int gt, int dt, int mean, int n, int reps, int seed) {
-    const bool qwen4 = (gt == 8 && dt == 8) || gt == 10 || gt == 11 || gt == 12 || gt == 42 || dt == 10 || dt == 11 || dt == 12;
+    const bool qwen4 = (gt == 8 && dt == 8) || gt == 10 || gt == 11 || gt == 12 || gt == 42 || dt == 10 || dt == 11 || dt == 12 ||
+                       gt == 17 || i8::iq_low_down(dt);
     const int K = qwen4 ? 2048 : 2560, NFF = qwen4 ? 512 : 640, NE = K;
     std::mt19937 rng(seed);
     std::vector<int32_t> cnt(n);

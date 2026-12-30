@@ -1060,6 +1060,14 @@ if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU
       SKIP_REGULAR_EXPRESSION "SKIP \\(no ESIMD")
   endforeach()
   if(NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "q4_lite")
+    foreach(pair IN ITEMS "16;17" "17;22" "22;18" "18;16")
+      list(GET pair 0 _gu)
+      list(GET pair 1 _dn)
+      add_test(NAME esimd_moe_iq_low_${_gu}_${_dn} COMMAND esimd_moe_parity 60 8 2 1 ${_gu} ${_dn})
+      set_tests_properties(esimd_moe_iq_low_${_gu}_${_dn} PROPERTIES
+        ENVIRONMENT "STRATA_SYCL_IQ2_XXS_I8=1;SYCL_CACHE_PERSISTENT=0"
+        SKIP_REGULAR_EXPRESSION "SKIP \\(no ESIMD")
+    endforeach()
     add_test(NAME esimd_moe_q8_0_no_wg COMMAND esimd_moe_parity 60 8 2 1 8 8)
     set_tests_properties(esimd_moe_q8_0_no_wg PROPERTIES
       ENVIRONMENT "STRATA_I8_WG=0;SYCL_CACHE_PERSISTENT=0"
