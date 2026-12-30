@@ -25,10 +25,23 @@ struct ImageRope {
     int delta = 0;
 };
 
+/// Plan 2 G4: content hash and token span of an encoded image in a prompt, used to verify
+/// prefix reuse across multi-turn vision chats without mistaking two same-sized images.
+struct ImageSpanHash {
+    int start = 0;
+    int rows = 0;
+    uint64_t hash = 0;
+    bool operator==(const ImageSpanHash& o) const noexcept {
+        return start == o.start && rows == o.rows && hash == o.hash;
+    }
+    bool operator!=(const ImageSpanHash& o) const noexcept { return !(*this == o); }
+};
+
 struct VisionPrompt {
     virtual ~VisionPrompt() = default;
     ImageRope rope;
     std::vector<uint8_t> image_mask;
+    std::vector<ImageSpanHash> image_hashes;
     virtual void embed(float* state, int base, int count, void* stream) = 0;
 };
 

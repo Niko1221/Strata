@@ -60,7 +60,7 @@ private:
     uint64_t full_row_bytes_ = 0;
     double ms_begin_ = 0, ms_wait_ = 0;
     ExpertCache cache_;
-    dpct::queue_ptr stream_ = &dpct::get_in_order_queue();
+    dpct::queue_ptr stream_ = nullptr; // open() creates it; never the device default queue (close() destroys it, #11285)
     float* h_x_ = nullptr;
     float* h_out_ = nullptr;
     void* h_meta_ = nullptr;

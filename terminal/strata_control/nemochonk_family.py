@@ -193,7 +193,7 @@ GSQRCO_BUILD_CREDIT = {
     for b in GSQRCO_BUILDS
 }
 BUILD_CREDIT.update(GSQRCO_BUILD_CREDIT)
-GSQRCO_VISION_GPU_MIN_GIB = 40.0    # match VISION_GPU_MIN_GIB (40 GiB): Vision defaults CPU (0 VRAM) on <=32 GB discrete cards to eliminate pool-mode GPU vision OOMs & maximize hot experts; >=40 GB workstation & UMA default GPU
+GSQRCO_VISION_GPU_MIN_GIB = 24.0    # unified with VISION_GPU_MIN_GIB (24 GiB; >=23 GiB w/ 1 GiB slack): CPU (0 VRAM) on <23 GiB discrete cards, GPU on >=24 GB / UMA (matches App & standing rule; #11378 auto CPU fallback protects GPU OOM)
 ALL_BUILDS = GSQRCO_BUILDS + BUILDS
 ALL_MODEL_FILES = {**GSQRCO_MODEL_FILES, **MODEL_FILES}
 ALL_FILES = {**GSQRCO_FILES, **FILES}
@@ -619,11 +619,11 @@ def vram_cap_gib(card_gib, reserve_mib=None, hold_gib=0.0):
         return None
     cap = card - max(0.0, mib) / 1024.0 - max(0.0, hold)
     return round(cap, 2) if cap >= VRAM_CAP_MIN_GIB else None
-#: Where the Vision shard (the Pixtral picture encoder, 1.62 GiB) runs (0.2.36 policy): discrete cards under VISION_GPU_MIN_GIB (40 GB) read pictures on the processor
-#: (saving ~1.6-2.0 GiB VRAM = +700-900 hot experts on 20/24/32 GB cards and eliminating GPU-vision OOMs), while unified-memory PCs (Strix Halo, Mac, DGX Spark) and 40-96 GB workstation cards
-#: default to GPU.  A person's own choice (`--vision gpu|cpu`, `--vision-mode gpu|cpu`, config key `nemochonk_vision_device` / `vision_device`, or STRATA_NEMOCHONK_VISION_DEVICE) always wins.
+#: Where the Vision shard (the Pixtral picture encoder, 1.62 GiB) runs: discrete cards under VISION_GPU_MIN_GIB (24 GiB, >=23 GiB with 1 GiB slack) read pictures on the processor
+#: (0 VRAM on 8/12/16/20/22 GB cards), while unified-memory PCs (Strix Halo, Mac, DGX Spark) and >=24 GB cards (RTX 3090/4090/5090, R9700, Arc B70, workstation cards)
+#: default to GPU (matching Desktop App and standing Strata Vision policy, with #11378 automatic CPU fallback on GPU vision OOM).  A person's own choice always wins.
 VISION_DEVICES = ("auto", "cpu", "gpu")
-VISION_GPU_MIN_GIB = 40.0
+VISION_GPU_MIN_GIB = 24.0
 VISION_DEVICE_KEY = "nemochonk_vision_device"          # the run config's word: "cpu" | "gpu" (what the plan decided or the person chose; the app reads it)
 VISION_RAM_KEY = "nemochonk_vision_ram_gib"            # the RAM the picture reader takes on the processor (0 on the card)
 VISION_DEVICE_ENV = "STRATA_NEMOCHONK_VISION_DEVICE"   # cpu | gpu: overrides the plan's choice for a start
@@ -808,9 +808,15 @@ SOURCE_ENV = "STRATA_NEMOCHONK_SOURCE"
 SHOW_ENV = "STRATA_NEMOCHONK_SHOW"
 
 
-def sources(env: dict | None = None, cfg: dict | None = None, shipped: Path | None = None) -> list[dict]:
+def _rehosted(src: dict, rehost) -> dict:
+    files = {k: ([rehost(u) for u in v] if isinstance(v, list) else rehost(v)) for k, v in (src.get("files") or {}).items()}
+    return {**src, "base": rehost(src["base"]) if src.get("base") else src.get("base", ""), "files": files}
+
+
+def sources(env: dict | None = None, cfg: dict | None = None, shipped: Path | None = None, rehost=None) -> list[dict]:
     """The download sources in the order they are tried: the config's "nemochonk_source", the environment's STRATA_NEMOCHONK_SOURCE (a base URL), then the shipped list when `released` is
-    true.  Each is {"kind": "http", "base": url, "site": name?, "files": {name: url}?}.  A file nobody lists falls back to base + "/" + name.  Never raises on a bad file."""
+    true.  Each is {"kind": "http", "base": url, "site": name?, "files": {name: url}?}.  A file nobody lists falls back to base + "/" + name.  Never raises on a bad file.
+    `rehost`: applied only to shipped Hugging Face sources (e.g. setup.hf_rehost for HF_ENDPOINT, #11548); custom sources stay as written."""
     env = os.environ if env is None else env
     out: list[dict] = []
     out += _normalise((cfg or {}).get("nemochonk_source"))
@@ -819,7 +825,8 @@ def sources(env: dict | None = None, cfg: dict | None = None, shipped: Path | No
     try:
         data = json.loads((shipped or SOURCES_FILE).read_text(encoding="utf-8"))
         if isinstance(data, dict) and data.get("released") is True:
-            out += _normalise(data.get("sources"))
+            shipped_srcs = _normalise(data.get("sources"))
+            out += [_rehosted(src, rehost) for src in shipped_srcs] if rehost else shipped_srcs
     except (OSError, ValueError):
         pass
     return out
@@ -912,7 +919,7 @@ def gsqrco_released(shipped: Path | None = None) -> bool:
         return False
 
 
-def gsqrco_sources(env: dict | None = None, cfg: dict | None = None, shipped: Path | None = None) -> list[dict]:
+def gsqrco_sources(env: dict | None = None, cfg: dict | None = None, shipped: Path | None = None, rehost=None) -> list[dict]:
     """Download sources for GSQ-RCO GGUF builds: config's `nemochonk_gsqrco_source`, env STRATA_NEMOCHONK_GSQRCO_SOURCE,
     then GSQRCO_SOURCE_BASE / data/nemochonk-sources.json `gsqrco_sources` when `gsqrco_released` is true."""
     env = os.environ if env is None else env
@@ -921,14 +928,16 @@ def gsqrco_sources(env: dict | None = None, cfg: dict | None = None, shipped: Pa
     if env.get(GSQRCO_SOURCE_ENV):
         out += _normalise(env[GSQRCO_SOURCE_ENV])
     if gsqrco_released(shipped):
+        shipped_srcs: list[dict] = []
         if shipped is None and GSQRCO_SOURCE_BASE:
-            out += _normalise(GSQRCO_SOURCE_BASE)
+            shipped_srcs += _normalise(GSQRCO_SOURCE_BASE)
         try:
             data = json.loads((shipped or SOURCES_FILE).read_text(encoding="utf-8"))
             if isinstance(data, dict) and data.get("gsqrco_released") is True:
-                out += _normalise(data.get("gsqrco_sources"))
+                shipped_srcs += _normalise(data.get("gsqrco_sources"))
         except (OSError, ValueError):
             pass
+        out += [_rehosted(src, rehost) for src in shipped_srcs] if rehost else shipped_srcs
     return out
 
 
@@ -954,7 +963,7 @@ def chips_released(shipped: Path | None = None) -> bool:
         return False
 
 
-def chips_sources(env: dict | None = None, cfg: dict | None = None, shipped: Path | None = None) -> list[dict]:
+def chips_sources(env: dict | None = None, cfg: dict | None = None, shipped: Path | None = None, rehost=None) -> list[dict]:
     """Download sources for Kujirachan's CHiPS-Abliterated .strata packs: config's `nemochonk_chips_source`, env STRATA_NEMOCHONK_CHIPS_SOURCE,
     then data/nemochonk-sources.json `chips_sources` when `chips_released` is true."""
     env = os.environ if env is None else env
@@ -965,17 +974,18 @@ def chips_sources(env: dict | None = None, cfg: dict | None = None, shipped: Pat
     try:
         data = json.loads((shipped or SOURCES_FILE).read_text(encoding="utf-8"))
         if isinstance(data, dict) and data.get("chips_released") is True:
-            out += _normalise(data.get("chips_sources"))
+            shipped_srcs = _normalise(data.get("chips_sources"))
+            out += [_rehosted(src, rehost) for src in shipped_srcs] if rehost else shipped_srcs
     except (OSError, ValueError):
         pass
     return out
 
 
-def sources_for_file(name: str, env: dict | None = None, cfg: dict | None = None, shipped: Path | None = None) -> list[dict]:
+def sources_for_file(name: str, env: dict | None = None, cfg: dict | None = None, shipped: Path | None = None, rehost=None) -> list[dict]:
     """The download sources for a single file: CHiPS-Abliterated .strata packs use `chips_sources`; GSQ-RCO GGUF files use `gsqrco_sources`; official .strata packs and tokenizer files use `sources`."""
     if is_chips_file(name):
         env_map = os.environ if env is None else env
-        out = chips_sources(env_map, cfg, shipped)
+        out = chips_sources(env_map, cfg, shipped, rehost=rehost)
         if not out:
             out += _normalise((cfg or {}).get("nemochonk_source"))
             if env_map.get(SOURCE_ENV):
@@ -983,14 +993,14 @@ def sources_for_file(name: str, env: dict | None = None, cfg: dict | None = None
         return out
     if name in GSQRCO_FILES or is_gsqrco_path(name):
         env_map = os.environ if env is None else env
-        out = gsqrco_sources(env_map, cfg, shipped)
+        out = gsqrco_sources(env_map, cfg, shipped, rehost=rehost)
         if not out:
             # custom manual base URL (config nemochonk_source / STRATA_NEMOCHONK_SOURCE) also works for local mirrors
             out += _normalise((cfg or {}).get("nemochonk_source"))
             if env_map.get(SOURCE_ENV):
                 out += _normalise(env_map[SOURCE_ENV])
         return out
-    return sources(env, cfg, shipped)
+    return sources(env, cfg, shipped, rehost=rehost)
 
 
 #: The folder serve reads for a NemoChonk .strata pack: the converted tokenizer (vocab.json, merges.txt, token_type.json, tokenizer.json, chat_template.jinja) that serve writes at its start

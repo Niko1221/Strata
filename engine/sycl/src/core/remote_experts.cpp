@@ -146,7 +146,7 @@ void RemoteExperts::close() {
         if (stream_) dpct::get_current_device().destroy_queue(stream_);
     }
     device_ = -1;
-    stream_ = &dpct::get_in_order_queue();
+    stream_ = nullptr;
     h_x_ = h_out_ = d_x_ = d_out_ = nullptr;
     h_meta_ = d_meta_ = nullptr;
     d_q8_ = nullptr;

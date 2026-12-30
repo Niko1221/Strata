@@ -70,6 +70,21 @@ class DrafterRow(unittest.TestCase):
         got, _r = self.part(applies=True, offered=False)                        # the feed lists none (a test feed): the launch fetches the standard one (the Strix finding)
         self.assertEqual((got["gb"], got["disk_gb"]), (1.2, 0.86))
 
+    def test_qwen4_lists_its_own_drafter(self):
+        # Qwen4-35B-A3B's drafter (RadixArk): 0.79 GB downloaded, its Q4_0 pack and selector pack on the disk; the plan said the Flash-Next drafter's 1.2 GB
+        tmp = Path(tempfile.mkdtemp())
+        data = tmp / "data"
+        cfg = tmp / "strata-qwen4-35b-a3b-ud-q4_k_xl.json"
+        cfg.write_text(json.dumps({"backend": "cuda", "model_name": "qwen4-35b-a3b-ud-q4_k_xl", "args": ["--pack", str(data / "packs" / "qwen4"), "--max-context", "32768"]}), encoding="utf-8")
+        with Home(), mock.patch.object(Runner, "installed_state", return_value=(cfg, {"model": "ud-q4_k_xl", "model_name": "qwen4-35b-a3b-ud-q4_k_xl"})), \
+                mock.patch.object(Runner, "other_copy", return_value=None), \
+                mock.patch.object(drafting, "hardware_for", return_value=("cuda", ["sm_120"])), \
+                mock.patch.object(drafting, "needs_pack", return_value=True):
+            r = Runner(S.LaunchSettings(family="qwen4-35b-a3b", model="UD-Q4_K_XL", context=32768, drafting="dflash2"), catalog=catalog(HW_12))
+            got = r.drafter_part()
+        self.assertEqual((got["gb"], got["disk_gb"]), (drafting.QWEN4_DOWNLOAD_GB, 0.63))
+        self.assertFalse(got["tuned"])
+
     def test_a_standard_pack_that_is_here_needs_nothing_when_the_feed_has_no_small_drafter(self):
         got, _r = self.part(applies=True, offered=False, have=(drafting.PACK_NAME,))
         self.assertIsNone(got)

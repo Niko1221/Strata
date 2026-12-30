@@ -35,11 +35,23 @@ bool wanted();
 void set_model_has_input_scale(bool has_scale);
 bool model_has_input_scale();
 
+/// Request/query FP16 `dm` output (DM16) for the next `experts()` call.
+/// Prefer passing `want_dm16` / `dm16_out` directly to `experts()`.
+void want_dm_f16(bool on);
+bool dm_f16_used();
+
+/// Override STRATA_PF_FP4_ROW_SCALE without re-reading env on hot launches: -1 = read env, 0 = off, 1 = on.
+void set_row_scale_override(int mode);
+
+/// Override STRATA_PF_FP4_V5 without re-reading env on hot launches: -1 = read env, 0 = off, 1 = on.
+void set_v5_override(int mode);
+
 /// Quantize x [rows][cols] FP32 (cols a multiple of 64) into `xa` (fused::act_bytes(rows, cols): 80 bytes per 64 values).
 void quantize_act(const float* x, int64_t rows, int64_t cols, void* xa, void* stream);
 
 /// Run gate+up (+ fused SwiGLU + NVFP4 H quantize into `ha`) and down (into `dm` [n][kMoeEmbd] FP32) for NVFP4 experts [b.e0, b.e1).
 void experts(const strata::prefill::fused::Batch& b, const strata::prefill::fused::NativeGeom& g, int n_expert,
-             int64_t n, const void* scratch, const void* xa, const int32_t* src, void* ha, float* dm, void* stream);
+             int64_t n, const void* scratch, const void* xa, const int32_t* src, void* ha, float* dm, void* stream,
+             bool want_dm16 = false, bool* dm16_out = nullptr);
 
 }  // namespace strata::prefill::fp4_tc

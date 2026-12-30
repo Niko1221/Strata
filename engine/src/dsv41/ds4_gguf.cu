@@ -8,6 +8,7 @@
 #endif
 
 #include "ds4_iq.cuh"
+#include "ds4_sm120_bridge.cuh"
 #if defined(STRATA_METAL)
 #include "ds4_gguf_cpu.hpp"   // gg_row_to_bf16 (the DS4_DBG_IQ check)
 #endif
@@ -169,12 +170,6 @@ __device__ __forceinline__ float swiglu(float gv, float uv, float limit) {
         uv = fminf(fmaxf(uv, -limit), limit);
     }
     return __fmul_rn(__fdiv_rn(gv, __fadd_rn(1.0f, expf(-gv))), uv);
-}
-__device__ __forceinline__ float combine(const float* plan_w, const float* p, int k, const float* cpu_part, float sh) {
-    float m = 0.0f;
-    for (int i = 0; i < k; ++i) m = __fmaf_rn(plan_w[i], p[i], m);
-    if (cpu_part != nullptr) m = __fadd_rn(m, *cpu_part);
-    return __fadd_rn(m, sh);
 }
 
 // a Q8_0 block's 32 values, exactly (an FP16 scale times an int8; the block is only 2-byte aligned)
@@ -713,15 +708,16 @@ struct CombArgs {
 __global__ void __launch_bounds__(128) mx_combine_kernel(const CombArgs a) {
     const int t = blockIdx.y, r = blockIdx.x * 128 + threadIdx.x;
     if (r >= a.n_embd) return;
-    float p[8];
+    float m = 0.0f;
+    const int base = t * 8;
     for (int i = 0; i < a.k; ++i) {
-        const int e = t * 8 + i;
-        p[i] = a.plan_ptr[e] != 0ull ? a.part[(size_t) e * a.n_embd + r] : 0.0f;
+        const int e = base + i;
+        const float pi = a.plan_ptr[e] != 0ull ? a.part[(size_t) e * a.n_embd + r] : 0.0f;
+        m = __fmaf_rn(a.plan_w[e], pi, m);
     }
-    a.out[(size_t) t * a.out_stride + r] =
-        combine(a.plan_w + t * 8, p, a.k,
-                a.cpu_flag != nullptr && a.cpu_flag[t] ? a.cpu_part + (size_t) t * a.cpu_stride + r : nullptr,
-                a.sh_out != nullptr ? a.sh_out[(size_t) t * a.n_embd + r] : 0.0f);
+    if (a.cpu_flag != nullptr && a.cpu_flag[t]) m = __fadd_rn(m, a.cpu_part[(size_t) t * a.cpu_stride + r]);
+    const float sh = a.sh_out != nullptr ? a.sh_out[(size_t) t * a.n_embd + r] : 0.0f;
+    a.out[(size_t) t * a.out_stride + r] = __fadd_rn(m, sh);
 }
 
 __global__ void mx_wait_kernel(const unsigned* p, unsigned v) {
@@ -757,6 +753,7 @@ struct SetK {
     float* y;             // down: F32 out
     int ldo;
     int skip_le;          // the experts of at most this many rows left out (the light kernels took them; ds4_iq.cuh)
+    int skip_ge;          // > 0: experts of at least this many rows left out (handled externally, e.g. sm120 prefill)
 };
 
 // one 32-value block of BN weight rows (rows c0 .., row bytes rb, block kb) -> ws[32][BN + 1]
@@ -784,7 +781,7 @@ __global__ void __launch_bounds__(kThreads) mx_set_kernel(const SetK a) {
     const int e = blockIdx.z;
     const int lo = a.bounds[e] - a.row0, hi = a.bounds[e + 1] - a.row0;
     const int r0 = lo + blockIdx.x * BM;
-    if (r0 >= hi || hi - lo <= a.skip_le) return;   // (uniform: before any barrier but lut_init's writes, which nobody
+    if (r0 >= hi || hi - lo <= a.skip_le || (a.skip_ge > 0 && hi - lo >= a.skip_ge)) return;   // (uniform: before any barrier but lut_init's writes, which nobody
                                                     // reads then; skip_le: the light kernels' experts)
     const int nr = min(BM, hi - r0);
     const int c0 = blockIdx.y * BN;
@@ -870,7 +867,7 @@ __global__ void __launch_bounds__(kThreads) mx_set_tc_kernel(const SetK a) {
     const int e = blockIdx.z;
     const int lo = a.bounds[e] - a.row0, hi = a.bounds[e + 1] - a.row0;
     const int r0 = lo + blockIdx.x * BM;
-    if (r0 >= hi || hi - lo <= a.skip_le) return;   // (uniform; skip_le: the light kernels' experts)
+    if (r0 >= hi || hi - lo <= a.skip_le || (a.skip_ge > 0 && hi - lo >= a.skip_ge)) return;   // (uniform; skip_le: the light kernels' experts)
     const int nr = min(BM, hi - r0);
     const int c0 = blockIdx.y * BN;
     const uint8_t* blob = a.wbase + (size_t) e * a.stride;
@@ -996,7 +993,7 @@ __global__ void __launch_bounds__(kThreads) mx_set_wmma_kernel(const SetK a) {
     const int e = blockIdx.z;
     const int lo = a.bounds[e] - a.row0, hi_r = a.bounds[e + 1] - a.row0;
     const int r0 = lo + blockIdx.x * BM;
-    if (r0 >= hi_r || hi_r - lo <= a.skip_le) return;   // (uniform; skip_le: the light kernels' experts)
+    if (r0 >= hi_r || hi_r - lo <= a.skip_le || (a.skip_ge > 0 && hi_r - lo >= a.skip_ge)) return;   // (uniform; skip_le: the light kernels' experts)
     const int nr = min(BM, hi_r - r0);
     const int c0 = blockIdx.y * BN;
     const uint8_t* blob = a.wbase + (size_t) e * a.stride;
@@ -1255,6 +1252,18 @@ x3::Mat view(const x3::Mat& m, int c0, int nc) {
 
 bool mv(const x3::MvJob* jobs, int n, cudaStream_t s) {
     if (n <= 0 || n > x3::kMaxMvJobs) return false;
+#if DS4_HAS_SM120_WAVE2
+    if (n == 1 && jobs[0].m != nullptr && jobs[0].bias == nullptr && jobs[0].alpha == 1.0f) {
+        const x3::MvJob& q = jobs[0];
+        const x3::Mat& m = *q.m;
+        const bool contig_io = (q.ncol == 1) || (q.xf_cs == (size_t) m.k && q.y_cs == (size_t) m.n);
+        const bool contig_w = (m.ld == 0) || ((size_t) m.ld == row_stride(m));
+        if (contig_io && contig_w && sm120::dense_mv(m.raw, m.fmt, m.K, m.n, m.k, q.xf, q.y, q.ncol, s)) {
+            check("mv");
+            return true;
+        }
+    }
+#endif
 #if defined(STRATA_METAL)
     if (ds4_dbg("DS4_MV_LOG")) {   // how the engine batches its matvec jobs (one call = one quantiser dispatch)
         static std::atomic<unsigned long long> calls{0}, jobsum{0};
@@ -1483,9 +1492,15 @@ void moe_gate_up(const x3::MoeArgs& a, const float* x, float* h, cudaStream_t s)
     if (!mx_geometry("moe_gate_up", a.k, a.n_embd, a.n_ff) || h == nullptr) return;
     Scratch* sc = scratch(s);
     if (sc == nullptr) return;
-    if (!mx_experts(a.lay)) {   // low-bit experts: ds4_iq's kernels
+    if (!mx_experts(a.lay)) {   // low-bit experts: Blackwell Wave 2 when available, else ds4_iq's kernels
         iq::Args ia;
         if (!iq_args(a.lay, a.n_embd, a.n_ff, a.limit, ia, "moe_gate_up")) return;
+#if DS4_HAS_SM120_WAVE2
+        if (sm120::moe_gate_up_t1(a.plan_ptr, a.lay.trellis, ia.tg, a.k, a.n_embd, a.n_ff, a.limit, x, h, s)) {
+            check("moe_gate_up");
+            return;
+        }
+#endif
         ia.plan_ptr = a.plan_ptr;
         ia.h = h;
         ia.xq = sc->xq;
@@ -1524,16 +1539,23 @@ void moe_down(const x3::MoeArgs& a, const float* h, const float* sh_out, float* 
     m.part = sc->part;
     m.hq = sc->hq;
     m.hd = sc->hd;
-    (mx_experts(a.lay) ? q8_quant : iq_act_quant)(h, (size_t) a.n_ff, a.k, a.n_ff, sc->hq, sc->hd, s);
-    if (!mx_experts(a.lay)) {   // low-bit experts: ds4_iq's down, then the same combine
+    if (!mx_experts(a.lay)) {   // low-bit experts: Blackwell Wave 2 or ds4_iq's down, then the same combine
         iq::Args ia;
         if (!iq_args(a.lay, a.n_embd, a.n_ff, a.limit, ia, "moe_down")) return;
-        ia.plan_ptr = a.plan_ptr;
-        ia.part = sc->part;
-        ia.hq = sc->hq;
-        ia.hd = sc->hd;
-        iq::down(ia, a.k, 1, s);
+        bool sm120_done = false;
+#if DS4_HAS_SM120_WAVE2
+        sm120_done = sm120::moe_down_t1(a.plan_ptr, a.lay.trellis, ia.td, a.k, a.n_embd, a.n_ff, h, sc->part, s);
+#endif
+        if (!sm120_done) {
+            iq_act_quant(h, (size_t) a.n_ff, a.k, a.n_ff, sc->hq, sc->hd, s);
+            ia.plan_ptr = a.plan_ptr;
+            ia.part = sc->part;
+            ia.hq = sc->hq;
+            ia.hd = sc->hd;
+            iq::down(ia, a.k, 1, s);
+        }
     } else {
+        q8_quant(h, (size_t) a.n_ff, a.k, a.n_ff, sc->hq, sc->hd, s);
 #if defined(STRATA_METAL)
         // mx_down_kernel on the Metal dispatch; the launch below is the fallback
         if (!::strata::dsv41::metal_host::mx_dn(a.plan_ptr, nullptr, nullptr, nullptr, nullptr, a.lay.trellis, a.n_embd,
@@ -1714,6 +1736,7 @@ void set_gate_up(const x3::SetArgs& sa, const float* x, int ldx, const int* row_
     }
     SetK k{};
     k.skip_le = skip;
+    k.skip_ge = sa.skip_ge;
     k.wbase = sa.wbase;
     k.stride = sa.stride;
     for (int r = 0; r < 3; ++r) k.tr[r] = sa.lay.trellis[r];
@@ -1773,6 +1796,7 @@ void set_down(const x3::SetArgs& sa, const uint16_t* h16, int ldh, float* y, int
     }
     SetK k{};
     k.skip_le = skip;
+    k.skip_ge = sa.skip_ge;
     k.wbase = sa.wbase;
     k.stride = sa.stride;
     for (int r = 0; r < 3; ++r) k.tr[r] = sa.lay.trellis[r];

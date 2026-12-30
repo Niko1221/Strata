@@ -9,8 +9,28 @@ import react from '@vitejs/plugin-react';
  * origin, exactly like the packaged app does.
  */
 export default defineConfig({
+  // All catalogs are consumed as dictionaries. Avoid a binding per translation.
+  json: { namedExports: false, stringify: false },
   plugins: [
     react(),
+    {
+      name: 'opening-before-app-styles',
+      apply: 'build',
+      transformIndexHtml: {
+        order: 'post',
+        handler(html) {
+          // Head stylesheets block both first paint and the inline Reload timer.
+          // Keep the links blocking for the deferred app module, after the fallback.
+          if (!html.includes('id="opening"')) return html;
+          const styles: string[] = [];
+          const shell = html.replace(/<link\b[^>]*\brel="stylesheet"[^>]*>/g, link => {
+            styles.push(link);
+            return '';
+          });
+          return shell.replace('</body>', () => styles.join('\n') + '\n  </body>');
+        },
+      },
+    },
     {
       // KaTeX's stylesheet names every font three times (woff2, woff, ttf). The app's webviews all read woff2, so the other two are
       // dropped before Vite copies the files: ~300 KB of fonts instead of ~1.1 MB, and none of it loads until an answer has math (#3268).
@@ -37,16 +57,5 @@ export default defineConfig({
     target: 'es2022',
     outDir: 'dist',
     sourcemap: process.env.STRATA_SOURCEMAP === '1',
-    rollupOptions: {
-      output: {
-        manualChunks(id) {
-          const norm = id.replace(/\\/g, '/');
-          if (norm.includes('/src/locales/') && (norm.endsWith('/en.json') || norm.endsWith('-en.json'))) {
-            return 'catalog-en';
-          }
-          return undefined;
-        },
-      },
-    },
   },
 });

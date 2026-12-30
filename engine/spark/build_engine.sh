@@ -1,11 +1,11 @@
 #!/bin/sh
-# Build the Strata CUDA engine for an NVIDIA DGX Spark (GB10, sm_121, arm64 Linux) into a ready-made engine folder.
+# Build the Strata CUDA engine for arm64 Linux — NVIDIA DGX Spark (GB10, sm_121) and Jetson AGX Thor (sm_110) — into a ready-made engine folder.
 #
-# Runs on arm64 Linux with a CUDA 13 toolkit (13.0 is the release toolkit), on the Spark itself.
+# Runs on arm64 Linux with a CUDA 13 toolkit (13.0 is the release toolkit), on the Spark or Thor itself.
 #
-#   engine/spark/build_engine.sh                    # engine + picture reader -> ./out-spark/engine
+#   engine/spark/build_engine.sh                    # engine + picture reader -> ./out-spark/engine (sm_110 + sm_121)
 #   BUILD_VISION=0 engine/spark/build_engine.sh     # text only (faster)
-#   ARCHS="121" OUT=/tmp/eng JOBS=8 engine/spark/build_engine.sh
+#   ARCHS="110;121" OUT=/tmp/eng JOBS=8 engine/spark/build_engine.sh
 #   SHAPE=q4_lite engine/spark/build_engine.sh      # the engine of a model shape (tools/packaging/shape_build.sh)
 #   SHAPE=nemochonk engine/spark/build_engine.sh    # standalone NemoChonk-Nano-95B-A7B CUDA engine (strata-nemochonk)
 #   STRATA_CMAKE_EXTRA="-DSTRATA_GEOMETRY_FILE=/abs/path/geometry.hpp"   more configure arguments for the engine build
@@ -17,7 +17,7 @@
 # host's, and both programs find the CUDA libraries beside themselves ($ORIGIN), never the toolkit they were built with.
 set -eu
 repo=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
-archs=${ARCHS:-121}
+archs=${ARCHS:-110;121}
 out=${OUT:-$repo/out-spark/engine}
 build=${BUILD:-$repo/build-spark}
 vision_dir=${BUILD_VISION_DIR:-$repo/build-vision-spark}
@@ -71,15 +71,24 @@ if [ "${SHAPE:-}" = "nemochonk" ]; then
 fi
 
 . "$repo/tools/packaging/shape_build.sh"; shape_setup "$repo"
+# A5 (#11491): q4_lite CUDA packages must be wide-window (W=128) so KQP/parallel defaults stay enabled.
+q4lite_window_cmake=""
+if [ "${SHAPE:-}" = q4_lite ]; then
+  case " ${STRATA_CMAKE_EXTRA:-} " in
+    *-DSTRATA_WINDOW_MAX_T*) ;;
+    *) q4lite_window_cmake="-DSTRATA_WINDOW_MAX_T=128" ;;
+  esac
+fi
 
 real=""; for a in $(echo "$archs" | tr ';,' '  '); do real="$real;${a}-real"; done; real=${real#;}
 last=$(echo "$archs" | tr ';,' '  ' | awk '{print $NF}')
 cd "$repo"
+# shellcheck disable=SC2086
 "$cmake" -G Ninja -S engine -B "$build" -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_TESTS=OFF \
     -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_PORTABLE=ON -DSTRATA_Q6K_EXPERTS=ON \
     -DSTRATA_BUILD_HY4_FLASH=ON \
     -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_SKIP_BUILD_RPATH=OFF '-DCMAKE_INSTALL_RPATH=$ORIGIN' \
-    "-DCMAKE_CUDA_ARCHITECTURES=${real};${last}-virtual" ${STRATA_CMAKE_EXTRA:-} $shape_cmake $sym_cmake
+    "-DCMAKE_CUDA_ARCHITECTURES=${real};${last}-virtual" ${STRATA_CMAKE_EXTRA:-} $q4lite_window_cmake $shape_cmake $sym_cmake
 # without llama.cpp's MMQ, as the x86 release builds since 0.2.14 (the MMQ build path left the tree in 0.2.16).
 # Such a build turns Strata's fused prompt kernels on for every layer they cover (engine/src/prefill/prefill.cpp, own_only_switches.hpp), on the
 # GB10 too: IQ3_S, UD-IQ4_XS and UD-Q4_K_XL ran 48 of 48 layers on them on a GB10 (par/RESULTS-SPARK-R1.md, 11-14 / 11-15), the rest
@@ -115,6 +124,37 @@ if [ "${BUILD_VISION:-1}" = 1 ] && [ -f "$vision_dir/bin/strata-vision" ]; then
 fi
 # the CUDA libraries the engine loads (cuBLAS, cuBLASLt, cudart) go beside it: the Spark needs only its driver
 "$py" tools/packaging/collect_libs.py --binary "$build/strata" --search /usr/local/cuda/lib64 --out "$out" --also 'libcublasLt.so*'
-echo "{\"version\": \"$ver\", \"source\": \"engine/spark/build_engine.sh\", \"platform\": \"linux-aarch64\", \"archs\": \"$archs\", \"ptx\": true, \"cuda\": \"$cudafull\", \"portable\": true$vision_json}" > "$out/BUILD.json"
+# A5 (#11491): populate BUILD.json verify_max_t, kv_stream_chunk_guard, and kqp_fix from `strata --build-info`
+binfo=$(env LD_LIBRARY_PATH="$out" "$out/strata" --build-info 2>/dev/null || true)
+wmax=$("$py" -c 'import json, sys
+try:
+    d = json.loads(sys.argv[1])
+    v = d.get("verify_max_t")
+    print(v if isinstance(v, int) and not isinstance(v, bool) and v > 0 else "")
+except Exception:
+    print("")' "$binfo")
+kv_guard=$("$py" -c 'import json, sys
+try:
+    d = json.loads(sys.argv[1])
+    g = d.get("kv_stream_chunk_guard")
+    ok = (g is True) or (isinstance(g, int) and not isinstance(g, bool) and g >= 1) or (isinstance(g, str) and g.strip().lower() in ("1", "true", "yes", "on"))
+    print("1" if ok else "0")
+except Exception:
+    print("0")' "$binfo")
+[ -n "$wmax" ] || wmax=$(printf '%s\n' ${STRATA_CMAKE_EXTRA:-} $q4lite_window_cmake | sed -n 's/^-DSTRATA_WINDOW_MAX_T\(:STRING\)\{0,1\}=\([0-9][0-9]*\)$/\2/p' | tail -1)
+if [ "${SHAPE:-}" = q4_lite ] && [ "${wmax:-0}" -lt 128 ]; then
+  echo "build_engine.sh: q4_lite CUDA package requires verify_max_t >= 128 (got ${wmax:-unset})" >&2
+  exit 1
+fi
+if [ "${SHAPE:-}" = q4_lite ] && [ "${wmax:-0}" -gt 8 ] && [ "${kv_guard:-0}" != "1" ]; then
+  echo "build_engine.sh: q4_lite wide-window package (verify_max_t=${wmax}) requires kv_stream_chunk_guard=1 from --build-info" >&2
+  exit 1
+fi
+window_json=""
+[ -z "$wmax" ] || window_json=", \"verify_max_t\": $wmax"
+[ "${kv_guard:-0}" != "1" ] || window_json="$window_json, \"kv_stream_chunk_guard\": true"
+fix=$("$py" tools/packaging/kqp_fix.py cuda --repo "$repo") || { echo "build_engine.sh: kqp_fix.py failed" >&2; exit 1; }
+[ -z "$fix" ] || window_json="$window_json, \"kqp_fix\": $fix"
+echo "{\"version\": \"$ver\", \"source\": \"engine/spark/build_engine.sh\", \"platform\": \"linux-aarch64\", \"archs\": \"$archs\", \"ptx\": true, \"cuda\": \"$cudafull\", \"portable\": true$vision_json$window_json}" > "$out/BUILD.json"
 "$out/strata" --version 2>/dev/null || true
 echo "built: $out"
