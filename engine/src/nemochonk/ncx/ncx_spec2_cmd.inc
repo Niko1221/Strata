@@ -82,6 +82,7 @@ static int cmd_spec2(Engine& e, const std::string& prompts, int first, int max_p
     }
     gdp_hist_setup(e);
     if (e.nxt) e.nxt_w->run([&] { gdp_hist_setup(*e.nxt); });
+    if (e.tp_peer) e.tp_w->run([&] { gdp_hist_setup(*e.tp_peer); });
     Spec2 S(e);
     S.cfg.use_mtp = !no_mtp && e.mtp.loaded;
     S.cfg.use_look = !no_look;

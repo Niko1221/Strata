@@ -23,7 +23,7 @@ static void gdp_hist_setup(Engine& e) {
     for (auto& L2 : e.L) {
         if (L2.mixer != 1) continue;
         Gdp& g = L2.gdp;
-        if (!g.ver_fused) g.ver_fused = e.dalloc<bf16>((size_t)HIST_SLOTS * GDP_FUSED, &e.bytes_state);
+        if (!g.ver_fused) g.ver_fused = e.dalloc<bf16>((size_t)HIST_SLOTS * (size_t)e.gdp_fused(), &e.bytes_state);
         cdesc.push_back({g.ver_fused, g.q_conv, g.k_conv, g.v_conv, g.conv_w, g.A_log, g.dt_bias, g.ssm});
     }
     m.n_gdp_commit = (int)cdesc.size();
@@ -748,8 +748,9 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
         }
     }
     if (n_acc > budget - 1) n_acc = std::max(0, budget - 1);
-    if (K > 0) ncx::launch_gdp_commit(m.d_gdp_commit, m.n_gdp_commit, n_acc + 1, GDP_HEADS, -1e30f, e.st);
+    if (K > 0) ncx::launch_gdp_commit(m.d_gdp_commit, m.n_gdp_commit, n_acc + 1, e.gdp_heads(), -1e30f, e.st);
     if (K > 0 && e.nxt) e.split_commit(n_acc + 1, pos0 + n_acc + 1);
+    if (K > 0 && e.tp_peer) e.tp_commit(n_acc + 1, pos0 + n_acc + 1);
     e.pos = pos0 + n_acc + 1;  // the window advanced pos by K + 1: back to "after y_cur + the accepted drafts"
     const double ms = 1e3 * (now_s() - tv0);
     S.st.t_verify += now_s() - tv0;

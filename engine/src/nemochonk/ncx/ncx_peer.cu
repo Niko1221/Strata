@@ -1,7 +1,7 @@
 // ncx_peer.cu - two-GPU routed experts for ncx (see ncx_peer.hpp)
 #include "ncx_peer.hpp"
 #include "ncx_sm120.hpp"
-#include "nc_kernels.hpp"
+#include "nc_kernels.cuh"
 
 #include <cublas_v2.h>
 
@@ -1077,7 +1077,7 @@ void PeerExperts::head_launch(const __nv_bfloat16* d_x0, int M, bool do_argmax, 
 
     // Run upper half [head_n0_, head_n0_ + head_n1_) GEMV -> d_hlog1_ [M, head_n1_]
     if (d_hbf1_) {
-        nc_bf16_linear_f32(reinterpret_cast<cublasHandle_t>(cb1_), d_hx1_, d_hbf1_, d_hlog1_, M, head_n1_, head_K_, s1_, nullptr);
+        strata::nemochonk::nc_bf16_linear_f32(reinterpret_cast<cublasHandle_t>(cb1_), d_hx1_, d_hbf1_, d_hlog1_, M, head_n1_, head_K_, s1_, nullptr);
     } else if (code_is_gguf_iq(head_code_)) {
         bool ran = false;
         if (head_sm120_v3_ && M <= 8) {
@@ -1111,7 +1111,7 @@ void PeerExperts::head_launch(const __nv_bfloat16* d_x0, int M, bool do_argmax, 
 
     if (do_argmax) {
         for (int i = 0; i < M; ++i) {
-            nc_argmax_f32(d_hlog1_ + (size_t)i * head_n1_, head_n1_, d_hamax_id1_ + i, d_hamax_val1_ + i, s1_);
+            strata::nemochonk::nc_argmax_f32(d_hlog1_ + (size_t)i * head_n1_, head_n1_, d_hamax_id1_ + i, d_hamax_val1_ + i, s1_);
         }
         PCK_FATAL(cudaMemcpyAsync(h_hamax_id_, d_hamax_id1_, (size_t)M * sizeof(int32_t), cudaMemcpyDeviceToHost, s1_));
         PCK_FATAL(cudaMemcpyAsync(h_hamax_val_, d_hamax_val1_, (size_t)M * sizeof(float), cudaMemcpyDeviceToHost, s1_));
