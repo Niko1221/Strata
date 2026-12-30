@@ -38,4 +38,8 @@ void q6k_gu_rows_zen3(const uint8_t* blob, size_t gu_row, size_t up_off, int n, 
 void q6k_rows_zen3(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
                    int r0, int r1);
 
+/// Q5_K gate/up (n=2048, nonzero up_off) or down (n=512, up_off=0). False leaves outputs untouched.
+bool q5k_rows_zen3(const uint8_t* blob, size_t stride, size_t up_off, int n, const void* const* act,
+                   int nt, float* const* out, int r0, int r1);
+
 }  // namespace strata::kernels::cpu::kqd
