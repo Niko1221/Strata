@@ -44,6 +44,49 @@ inline bool sliced_fallback_needs_wddm_cap(bool windows_host, bool already_cappe
 inline std::vector<std::pair<uint64_t, uint64_t>> coalesce_by_need_ranges(
     const std::vector<std::pair<uint64_t, uint64_t>>& ranges,
     size_t max_ranges = kByNeedMaxRegisterCalls) {
+#if defined(STRATA_Q4_LITE)
+    if (max_ranges == 0) return ranges;
+    // Coalesce physically adjacent / overlapping spans across the entire input while preserving
+    // the earliest (highest) routing priority seen in each merged span. This ensures >45% RAM
+    // arenas with thousands of contiguous expert ranges merge into a few large cudaHostRegister
+    // calls instead of truncating at 256 spans and leaving >90% of RAM experts unpinned (#12248).
+    struct Span {
+        uint64_t start;
+        uint64_t end;
+        size_t prio;
+    };
+    std::vector<Span> spans;
+    spans.reserve(ranges.size());
+    for (size_t i = 0; i < ranges.size(); ++i) {
+        if (ranges[i].second == 0) continue;
+        const uint64_t s = ranges[i].first;
+        const uint64_t e = s + ranges[i].second;
+        if (e < s) continue;
+        spans.push_back({s, e, i});
+    }
+    if (spans.empty()) return {};
+    std::sort(spans.begin(), spans.end(), [](const Span& a, const Span& b) {
+        return a.start != b.start ? a.start < b.start : a.end < b.end;
+    });
+    std::vector<Span> merged;
+    merged.reserve(spans.size());
+    for (const Span& sp : spans) {
+        if (!merged.empty() && sp.start <= merged.back().end) {
+            if (sp.end > merged.back().end) merged.back().end = sp.end;
+            if (sp.prio < merged.back().prio) merged.back().prio = sp.prio;
+        } else {
+            merged.push_back(sp);
+        }
+    }
+    std::sort(merged.begin(), merged.end(), [](const Span& a, const Span& b) {
+        return a.prio < b.prio;
+    });
+    if (merged.size() > max_ranges) merged.resize(max_ranges);
+    std::vector<std::pair<uint64_t, uint64_t>> out;
+    out.reserve(merged.size());
+    for (const Span& sp : merged) out.emplace_back(sp.start, sp.end - sp.start);
+    return out;
+#else
     if (ranges.size() <= max_ranges || max_ranges == 0) return ranges;
     // Keep the highest-priority prefix of ranges, then merge any physically adjacent spans in address order
     // while keeping total cudaHostRegister calls <= max_ranges.
@@ -54,6 +97,7 @@ inline std::vector<std::pair<uint64_t, uint64_t>> coalesce_by_need_ranges(
         out.push_back(ranges[i]);
     }
     return out;
+#endif
 }
 
 inline std::string format_pin_cap_gib(uint64_t bytes) {

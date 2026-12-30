@@ -24,14 +24,16 @@
 namespace strata::program::prefill_yield {
 
 /// The effective N: `--prefill-yield-tokens` when given (cli >= 0), else STRATA_PREFILL_YIELD_TOKENS when set, else 512
-/// when STRATA_Q4_ARCH=1 (arch_env non-zero), else 0 (off).  Anything below 0 (or not a number) is 0.
-inline int64_t tokens_setting(int64_t cli, const char* env, const char* arch_env = nullptr) {
+/// when STRATA_Q4_ARCH=1 (arch_env non-zero) or `default_on` is true (E7 q4_lite default), else 0 (off).
+/// Anything below 0 (or not a number) is 0.
+inline int64_t tokens_setting(int64_t cli, const char* env, const char* arch_env = nullptr, bool default_on = false) {
     if (cli >= 0) return cli;
     if (env != nullptr && env[0] != '\0') {
         const long long v = std::atoll(env);
         return v > 0 ? (int64_t) v : 0;
     }
     if (arch_env != nullptr && arch_env[0] != '\0' && std::atoi(arch_env) != 0) return 512;
+    if (default_on) return 512;
     return 0;
 }
 

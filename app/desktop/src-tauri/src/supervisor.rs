@@ -37,6 +37,8 @@ pub struct Options {
     pub window_child: bool,
     /// `--save-logs`: collect the logs into one file in Downloads and leave.
     pub save_logs: bool,
+    /// `--minimized` / `--start-minimized`: launch minimized to tray or taskbar (#12318).
+    pub minimized: bool,
     pub help: bool,
 }
 
@@ -48,6 +50,7 @@ pub fn parse_args(args: &[String], ui_env: Option<&str>) -> Options {
             "--quit" => o.quit = true,
             "--window-child" => o.window_child = true,
             "--save-logs" => o.save_logs = true,
+            "--minimized" | "--start-minimized" => o.minimized = true,
             "--help" | "-h" => o.help = true,
             _ => {}
         }
@@ -57,6 +60,7 @@ pub fn parse_args(args: &[String], ui_env: Option<&str>) -> Options {
 
 pub const HELP: &str = "Strata\n\
   (no option)  open the Strata app window\n\
+  --minimized  start Strata minimized to the tray or taskbar\n\
   --browser    open Strata in your default browser instead of the app window (same as STRATA_UI=browser)\n\
   --quit       stop a running Strata (its engine too) and leave\n\
   --save-logs  put the logs (including the log of an app window crash) into one file in your Downloads folder, to send to us\n\
@@ -563,6 +567,9 @@ pub fn run(opts: &Options) -> i32 {
             .env("STRATA_WINDOW_TOKEN", &window_token)
             .env(SHELL_PID_ENV, me.to_string())
             .stdin(Stdio::null());
+        if opts.minimized || prefs.start_minimized {
+            c.env("STRATA_START_MINIMIZED", "1");
+        }
         if force_cpu {
             c.env("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
         } else if crate::renderer_choice::dmabuf_env_override_here(user_dmabuf_env.is_some(), prefs.window_drawing, sys_path) == Some(true) {

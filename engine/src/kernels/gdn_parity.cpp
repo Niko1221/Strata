@@ -769,8 +769,17 @@ int main(int argc, char** argv) {
         if (launched)
             std::printf("  %-42s %s (%d cases, %d layers)\n", "gdn_commit_layers == per-layer commit", lb_bad ? "*** NO ***" : "bitwise",
                         lb_n, L);
-        else
+        else {
+#if defined(STRATA_Q4_LITE)
+            // #12091: only on request: a batch that is quietly off costs two launches a layer and window
+            const char *cs = std::getenv("STRATA_GDN_COMMIT_SPLIT"), *dbg = std::getenv("STRATA_DBG_GDN");
+            const bool asked = (cs && cs[0] == '0') || (dbg && dbg[0] == '1');
+            std::printf("  %-42s %s\n", "gdn_commit_layers", asked ? "skipped (the environment asks for the per-layer commit)" : "*** NOT LAUNCHED ***");
+            lb_bad += !asked;
+#else
             std::printf("  %-42s skipped (the per-layer commit is not the state-only kernel here)\n", "gdn_commit_layers");
+#endif
+        }
         bad += lb_bad;
     }
 

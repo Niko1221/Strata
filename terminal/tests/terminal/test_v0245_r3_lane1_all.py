@@ -67,10 +67,10 @@ class TestA1SafeCardEnvAllRules(unittest.TestCase):
         self.assertEqual(r["STRATA_SH_STREAM"], "0")
         self.assertEqual(r["STRATA_SIDE_MIXER"], "0")
 
-        # 2. a12: R9700 (gfx1201)
+        # 2. F15: a12 (R9700 lane-cell selector stopgap) retired — repaired in engine 0.1.97+.
         r = qwen4_card_env.safe_card_env({"backend": "hip"}, existing_env={}, platform="linux", archs=["gfx1201"])
-        self.assertEqual(r["STRATA_R9700_Q4_PF_SEL_H16"], "0")
-        self.assertEqual(r["STRATA_R9700_Q4_PF_SEL_F16"], "0")
+        self.assertNotIn("STRATA_R9700_Q4_PF_SEL_H16", r)
+        self.assertNotIn("STRATA_R9700_Q4_PF_SEL_F16", r)
 
         # 3. a13: RX 6800/7000/9000 when K packed copies spill
         r = qwen4_card_env.safe_card_env(
@@ -86,9 +86,9 @@ class TestA1SafeCardEnvAllRules(unittest.TestCase):
         self.assertEqual(r["HSA_USERPTR_FOR_PAGED_MEM"], "0")
         self.assertEqual(r["HSA_SVM_FOR_PAGED_MEM"], "0")
 
-        # 5. a17: 2+ Intel Arc cards
+        # 5. F15: a17 (multi-Arc SOA stopgap) retired — repaired in engine 0.1.97+.
         r = qwen4_card_env.safe_card_env({"backend": "sycl", "gpus": [0, 1]}, existing_env={}, platform="linux")
-        self.assertEqual(r["STRATA_PRIVATE_MTP_Q8_SOA"], "0")
+        self.assertNotIn("STRATA_PRIVATE_MTP_Q8_SOA", r)
 
         # 6. u6_xe3: Panther Lake Xe3 SYCL
         r = qwen4_card_env.safe_card_env({"backend": "sycl"}, existing_env={}, platform="linux", archs=["xe3-lpg"])

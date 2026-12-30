@@ -22,6 +22,11 @@ project(strata_sycl VERSION ${STRATA_SYCL_VERSION} LANGUAGES C CXX)
 include(${CMAKE_CURRENT_SOURCE_DIR}/../cmake/strata_symbols.cmake)   # -DSTRATA_KEEP_SYMBOLS=ON: host debug information, same machine code
 set(STRATA_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/..)
 include(${STRATA_ROOT}/cmake/strata_geometry.cmake)   # -DSTRATA_GEOMETRY=<name> (default flash_next, no flag added)
+set(_strata_is_q4_lite OFF)
+if(NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "q4_lite")
+  set(_strata_is_q4_lite ON)
+  add_compile_definitions(STRATA_Q4_LITE=1)
+endif()
 # The Qwen4 .strata (Q4S) expert route (Q4sExpertSource, q4s_expert.dp.cpp, the Q4S CPU rows, layout v6, MTP.strata): the q4_lite shape only,
 # as in the CUDA / HIP engines (cmake/strata_geometry.cmake, -DSTRATA_Q4S=OFF leaves it out).  Every other SYCL build - Flash-Next and the
 # other shapes - compiles the sources it had before: no q4lite files, no zstd, no .strata reader.
@@ -390,45 +395,52 @@ add_library(strata_kernels STATIC ${_kernels})
 target_include_directories(strata_kernels PRIVATE ${STRATA_ROOT}/third_party/ggml)
 target_link_libraries(strata_kernels PUBLIC strata_core)
 
-# Wave-3 Intel Arc Pro B70 (Xe2 / BMG) ESIMD kernels (GRF128, 0 B spills, /fp:precise).
-# Opt-in at runtime behind STRATA_B70_W3* until verified on real B70 silicon; stubbed on non-Xe2 AOT builds.
+# Wave-3 / Wave-4 Intel Arc Pro B70 (Xe2 / BMG) ESIMD kernels (GRF128, 0 B spills, /fp:precise).
+# Strictly fenced to STRATA_GEOMETRY STREQUAL "q4_lite" (STRATA_Q4_LITE=1): flash_next and all other
+# geometries compile zero Wave-3/Wave-4 sources and link zero Wave-3/Wave-4 targets (inline no-ops in
+# qwen4_xe2_w3.hpp), guaranteeing zero functional or binary changes to Qwen3.8-Flash-Next.
 set(_xe2_w3_enabled OFF)
-if(_i8_esimd AND (NOT _sycl_aot_devs OR _sycl_aot_devs MATCHES "bmg"))
-  set(_xe2_w3_enabled ON)
-endif()
-if(_xe2_w3_enabled)
-  set(_xe2_w3_srcs
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/xe2/xe2_gdn.dp.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/xe2/xe2_norm3.dp.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/xe2/xe2_kvpack.dp.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/xe2/xe2_replay.dp.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/xe2/xe2_router_qwen4.dp.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/xe2/xe2_moe3_raw.dp.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/xe2/xe2_iqx_raw.dp.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/xe2/qwen4_xe2_w3.dp.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/xe2/qwen4_xe2_w3_gdn.dp.cpp)
-  add_library(strata_xe2_w3 STATIC ${_xe2_w3_srcs})
-  target_include_directories(strata_xe2_w3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include/strata/xe2)
-  target_link_libraries(strata_xe2_w3 PUBLIC strata_core)
-  if(WIN32)
-    target_compile_options(strata_xe2_w3 PRIVATE /fp:precise)
-  else()
-    target_compile_options(strata_xe2_w3 PRIVATE -ffp-model=precise)
+if(_strata_is_q4_lite)
+  if(_i8_esimd AND (NOT _sycl_aot_devs OR _sycl_aot_devs MATCHES "bmg"))
+    set(_xe2_w3_enabled ON)
   endif()
-  add_executable(qwen4_xe2_w3_bench EXCLUDE_FROM_ALL
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/xe2/qwen4_xe2_w3_bench.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/xe2/qwen4_xe2_w3_bench_gdn.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/xe2/qwen4_xe2_w3_bench_kv.cpp)
-  target_include_directories(qwen4_xe2_w3_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include/strata/xe2)
-  target_link_libraries(qwen4_xe2_w3_bench PRIVATE strata_xe2_w3 strata_core)
-  target_link_options(qwen4_xe2_w3_bench PRIVATE ${_sycl_link})
-  message(STATUS "Strata SYCL: Wave-3 Xe2 B70 kernels compiled (strata_xe2_w3, GRF128)")
+  if(_xe2_w3_enabled)
+    set(_xe2_w3_srcs
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/xe2/xe2_gdn.dp.cpp
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/xe2/xe2_norm3.dp.cpp
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/xe2/xe2_kvpack.dp.cpp
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/xe2/xe2_replay.dp.cpp
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/xe2/xe2_router_qwen4.dp.cpp
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/xe2/xe2_moe3_raw.dp.cpp
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/xe2/xe2_iqx_raw.dp.cpp
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/xe2/qwen4_xe2_w3.dp.cpp
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/xe2/qwen4_xe2_w3_gdn.dp.cpp
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/xe2/qwen4_xe2_w4.dp.cpp)
+    add_library(strata_xe2_w3 STATIC ${_xe2_w3_srcs})
+    target_include_directories(strata_xe2_w3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include/strata/xe2)
+    target_link_libraries(strata_xe2_w3 PUBLIC strata_core)
+    if(WIN32)
+      target_compile_options(strata_xe2_w3 PRIVATE /fp:precise)
+    else()
+      target_compile_options(strata_xe2_w3 PRIVATE -ffp-model=precise)
+    endif()
+    add_executable(qwen4_xe2_w3_bench EXCLUDE_FROM_ALL
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/xe2/qwen4_xe2_w3_bench.cpp
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/xe2/qwen4_xe2_w3_bench_gdn.cpp
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/xe2/qwen4_xe2_w3_bench_kv.cpp)
+    target_include_directories(qwen4_xe2_w3_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include/strata/xe2)
+    target_link_libraries(qwen4_xe2_w3_bench PRIVATE strata_xe2_w3 strata_core)
+    target_link_options(qwen4_xe2_w3_bench PRIVATE ${_sycl_link})
+    message(STATUS "Strata SYCL: Wave-3 Xe2 B70 kernels compiled (strata_xe2_w3, GRF128, q4_lite)")
+  else()
+    add_library(strata_xe2_w3 STATIC ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/xe2/qwen4_xe2_w3_stub.cpp)
+    target_link_libraries(strata_xe2_w3 PUBLIC strata_core)
+    message(STATUS "Strata SYCL: Wave-3 Xe2 B70 kernels stubbed (q4_lite non-BMG target)")
+  endif()
+  target_link_libraries(strata_kernels PUBLIC strata_xe2_w3)
 else()
-  add_library(strata_xe2_w3 STATIC ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/xe2/qwen4_xe2_w3_stub.cpp)
-  target_link_libraries(strata_xe2_w3 PUBLIC strata_core)
-  message(STATUS "Strata SYCL: Wave-3 Xe2 B70 kernels stubbed (non-BMG target)")
+  message(STATUS "Strata SYCL: Wave-3/Wave-4 Xe2 kernels fenced off (STRATA_GEOMETRY=${STRATA_GEOMETRY})")
 endif()
-target_link_libraries(strata_kernels PUBLIC strata_xe2_w3)
 
 strata_resolve(_engine src/core/layer.cpp src/core/session.cpp src/core/expert_source.cpp src/core/remote_experts.cpp
                        src/core/expert_cache.cpp src/core/native_head.cpp src/core/native_dense.cpp src/core/verify.cpp
