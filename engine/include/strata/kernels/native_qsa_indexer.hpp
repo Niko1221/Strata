@@ -99,6 +99,22 @@ struct QsaIndexerLayers {
     const int32_t* page_table[kMax] = {};
     int64_t pooled_pages[kMax] = {};
 };
+
+#if defined(STRATA_Q4_LITE) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+// A rejected suffix may have completed the prefix's first unfinished block.
+// Lengths count cells. The verifier uses relative positions with pos_base zero.
+// Return -1 for no repair, -2 for an invalid span.
+constexpr int64_t qsa_rewind_row(int64_t first, int proposed, int kept, int64_t stride) {
+    if (first < 0 || proposed < 0 || kept < 0 || kept > proposed ||
+        stride <= 0 || first > INT64_MAX - proposed) return -2;
+    const int64_t live = first + kept;
+    return live > 0 && (first + proposed) / stride > live / stride ? live / stride : -1;
+}
+
+// Private, contiguous FP32 pools only. Only dead, pooled and block_pos are used.
+void native_qsa_restore_spare(const QsaIndexerLayers& layers, int count, int64_t row, void* stream);
+#endif
+
 void native_qsa_indexer_append_steps_layers(const float* raw0, int64_t raw_stride, const int32_t* relative_pos_device,
                                             int pos_stride, int n_steps, int32_t pos_base, float epsilon,
                                             const QsaIndexerLayers& layers, int n_layers, const QsaShapes& shapes,

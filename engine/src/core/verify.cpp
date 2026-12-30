@@ -8089,6 +8089,58 @@ bool Verifier::run_tree16(int T, const strata::spec::TreePlan16& tree, int64_t p
 #endif
 }
 
+#if defined(STRATA_Q4_LITE)
+// Replaying an accepted prefix restores the tail, but a prefix ending before
+// the next block boundary does not overwrite a pooled key from a rejected row.
+// Repair it on the commit stream before publishing completion.
+static bool rewind_qsa_prefix(SessionState& state, const ModelGeometry& g, int64_t first,
+                              int proposed, int kept, void* stream, std::string& err) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_USE_SYCL)
+    using namespace strata::kernels;
+    if (kept == proposed || !state.qsa_alloc || state.meta_only || g.idx_block != 4 || g.idx_key_dim != 128) return true;
+    const int64_t row = qsa_rewind_row(first, proposed, kept, g.idx_block);
+    if (row == -1) return true;
+    if (row < 0 || !state.qsa_states || first + kept > state.max_cells) {
+        err = "verify: invalid QSA rewind span";
+        return false;
+    }
+    QsaIndexerLayers layers{};
+    int count = 0;
+    try {
+        for (int64_t i = 0; i < state.qsa_alloc; ++i) {
+            const QsaState& st = state.qsa_states[state.qsa_ord0 + i];
+            // Paged scores already read a separate spare. Their physical rows are shared.
+            if (st.idx_pooled_shared || st.idx_pooled_f16) continue;
+            if (!st.idx_dead || !st.idx_pooled || !st.idx_block_pos || row >= st.idx_pooled_rows ||
+                (st.idx_pooled_q8 != nullptr) != (st.idx_pooled_q8_meta != nullptr)) {
+                err = "verify: invalid QSA spare row";
+                return false;
+            }
+            layers.dead[count] = st.idx_dead;
+            layers.pooled[count] = st.idx_pooled;
+            layers.block_pos[count] = st.idx_block_pos;
+            if (++count == QsaIndexerLayers::kMax) {
+                native_qsa_restore_spare(layers, count, row, stream);
+                count = 0;
+            }
+        }
+        if (count) native_qsa_restore_spare(layers, count, row, stream);
+        for (int64_t i = 0; i < state.qsa_alloc; ++i) {
+            const QsaState& st = state.qsa_states[state.qsa_ord0 + i];
+            if (!st.idx_pooled_shared && !st.idx_pooled_f16 && st.idx_pooled_q8)
+                e12_decode_quantize_pooled_rows(st.idx_pooled, st.idx_pooled_q8, st.idx_pooled_q8_meta, row, 1, stream);
+        }
+    } catch (const std::exception& ex) {
+        err = std::string("verify: restoring QSA spare row: ") + ex.what();
+        return false;
+    }
+#else
+    (void) state; (void) g; (void) first; (void) proposed; (void) kept; (void) stream; (void) err;
+#endif
+    return true;
+}
+#endif
+
 bool Verifier::commit_tree16(const int32_t* path, int n_keep, std::string& err) {
 #if defined(STRATA_GPU_METAL)
     (void) path; (void) n_keep;
@@ -8128,6 +8180,9 @@ bool Verifier::commit_tree16(const int32_t* path, int n_keep, std::string& err) 
         err = std::string("verify: tree16 commit launch: ") + cudaGetErrorString(le);
         return false;
     }
+#if defined(STRATA_Q4_LITE)
+    if (!rewind_qsa_prefix(*ss_, *g_, last_pos0_, last_t_, n_keep, cs_, err)) return false;
+#endif
     const bool non_linear_taps = (tap_dev_ != nullptr && !tap_layers_.empty() && path[n_keep - 1] != n_keep - 1);
     if (!g_commit_async || next_ != nullptr || non_linear_taps) {
         const cudaError_t se = cudaStreamSynchronize(cs_);
@@ -8192,6 +8247,9 @@ bool Verifier::commit_tree(const int32_t* path, int n_keep, std::string& err) {
         return false;
     }
     // If non-linear path compacted tap_dev_, sync before DFlash2's separate stream reads tap_dev_.
+#if defined(STRATA_Q4_LITE)
+    if (!rewind_qsa_prefix(*ss_, *g_, last_pos0_, last_t_, n_keep, cs_, err)) return false;
+#endif
     const bool non_linear_taps = (tap_dev_ != nullptr && !tap_layers_.empty() && path[n_keep - 1] != n_keep - 1);
     if (!g_commit_async || next_ != nullptr || non_linear_taps) {
         const cudaError_t se = cudaStreamSynchronize(cs_);
@@ -8271,6 +8329,9 @@ bool Verifier::commit(int n_keep, std::string& err) {
         const cudaError_t le = cudaGraphLaunch(commit_exec_, cs_);
         if (ct.on) { cudaEventRecord(ct.e, cs_); ct.pending = true; }
         if (le != cudaSuccess) { err = std::string("verify: commit launch: ") + cudaGetErrorString(le); return false; }
+#if defined(STRATA_Q4_LITE)
+        if (!rewind_qsa_prefix(*ss_, *g_, last_pos0_, last_t_, n_keep, cs_, err)) return false;
+#endif
         // set_commit_async: no wait here - the next window runs on the same stream after it, and the drafter (its own
         // stream) reads only this window's final rows and its own K/V. h_commit_ is next written after the next window's
         // results are read, i.e. after this graph has run.  Everything else waits on commit_done_ (wait_commit).
@@ -8339,6 +8400,9 @@ bool Verifier::drop_window(std::string& err) {
     }
 #endif
     if (ss.ple.ready() && ple_stage()) copy_from_mapped(ss.ple.hist, hist_snap_ + (size_t) max_t_ * HS, HS, cs_);
+#if defined(STRATA_Q4_LITE)
+    if (!last_batch_ && !rewind_qsa_prefix(ss, g, last_pos0_, last_t_, 0, cs_, err)) return false;
+#endif
     const cudaError_t e = cudaStreamSynchronize(cs_);
     if (e != cudaSuccess) { err = std::string("verify: drop window: ") + cudaGetErrorString(e); return false; }
     return next_ == nullptr || next_->drop_window(err);
@@ -9140,6 +9204,14 @@ bool Verifier::batch_commit_rows(const int* rows, int S, int hbase, const int* k
     std::atomic_thread_fence(std::memory_order_seq_cst);
     const cudaError_t le = cudaGraphLaunch(it->second, cs_);
     if (le != cudaSuccess) { err = std::string("verify: deferred commit launch: ") + cudaGetErrorString(le); return false; }
+#if defined(STRATA_Q4_LITE)
+    for (int t = 0; t < S;) {
+        const int first = t, slot = rows[first];
+        while (t < S && rows[t] == slot) ++t;
+        if (!rewind_qsa_prefix(*slots_[(size_t) slot], *g_, pos[first], t - first,
+                               keep[slot], cs_, err)) return false;
+    }
+#endif
     (void) cudaStreamQuery(cs_);
     if (ple_stage())   // the host's side of the commit (the hash's last two tokens), the accepted rows only
         for (int t = 0; t < S;) {
@@ -9939,6 +10011,14 @@ bool Verifier::commit_slot_prefixes_async(const int* keep, std::string& err) {
         }
         const cudaError_t le = cudaGraphLaunch(commit_exec, cs_);
         if (le != cudaSuccess) { err = std::string("verify: batch commit launch: ") + cudaGetErrorString(le); return false; }
+#if defined(STRATA_Q4_LITE)
+        for (int t = 0; t < S;) {
+            const int first = t, slot = last_rows_[first];
+            while (t < S && last_rows_[t] == slot) ++t;
+            if (!rewind_qsa_prefix(*slots_[(size_t) slot], *g_, last_pos_b_[first], t - first,
+                                   keep[slot], cs_, err)) return false;
+        }
+#endif
         (void) cudaStreamQuery(cs_);   // kick the command buffer so commit overlaps immediately with drafting
     }
     if (ple_stage())
@@ -10918,6 +10998,9 @@ bool Verifier::pl_commit_async(int n_keep, std::string& err) {
     std::atomic_thread_fence(std::memory_order_seq_cst);
     const cudaError_t le = cudaGraphLaunch(commit_exec_, cs_);
     if (le != cudaSuccess) { err = std::string("verify: commit launch: ") + cudaGetErrorString(le); return false; }
+#if defined(STRATA_Q4_LITE)
+    if (!rewind_qsa_prefix(*ss_, *g_, last_pos0_, last_t_, n_keep, cs_, err)) return false;
+#endif
     if (cudaEventRecord(ev_commit_, cs_) != cudaSuccess) { err = "verify: event record failed"; return false; }
     (void) cudaStreamQuery(cs_);
     commit_live_ = true;
