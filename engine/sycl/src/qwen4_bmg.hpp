@@ -45,7 +45,6 @@ inline bool supported(const sycl::device& device) {
     return intel_gpu_gen(device) == IntelGpuGen::Battlemage && !intel_gpu_xe3(device);
 }
 #ifdef STRATA_Q4_LITE
-#ifdef STRATA_Q4_LITE
 // A ranked cache has an offset table even when all experts occupy exactly
 // one stride. Check the actual offsets, including any alignment padding.
 inline bool uniform_slots(const uint64_t* offsets, int64_t count, int64_t stride) {
@@ -54,7 +53,6 @@ inline bool uniform_slots(const uint64_t* offsets, int64_t count, int64_t stride
         if (offsets[i] != uint64_t(i) * uint64_t(stride)) return false;
     return true;
 }
-#endif
 
 #endif
 // Set for single-device Battlemage Qwen4 GGUF serving with all experts resident, or when
@@ -68,9 +66,7 @@ inline bool resident() {
 // Q4S can use the dense kernels on one BMG device while the host still
 // plans nonresident experts. This does not enable resident-only routing.
 inline std::atomic<bool> partial_q4s_serving{false};
-#ifdef STRATA_Q4_LITE
 inline std::atomic<uint64_t> q4s_workspace_epoch{0};
-#endif
 inline bool partial_q4s() {
     return partial_q4s_serving.load(std::memory_order_relaxed);
 #endif

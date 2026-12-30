@@ -507,6 +507,20 @@ private:
     bool drain_failed_window(int timeout_ms);
     const int32_t* h_res_ = nullptr;      ///< the host residency table (VerifyHits::h_res)
     bool device_plan_ = false;            ///< E-6: resident-only layers planned on the device (STRATA_VERIFY_DEVICE_PLAN)
+#ifdef STRATA_Q4_LITE
+    uint32_t* skip_ = nullptr;            ///< E-6: per group, the ring whose plan the device built (0: the host's)
+    unsigned* qcnt_ = nullptr;             ///< S26 STRATA_QFUSE: the HC read's q8_1 group counters (n_embd / 32)
+    unsigned long long* slot_off_d_ = nullptr;   ///< E-6: the slot offsets on the device
+    int64_t lb_ = 0, le_ = -1;           ///< set_stage: the layers this verifier runs (-1: to the last)
+    const float* hand_in_ = nullptr;
+    float* hand_out_ = nullptr;
+    float* hand_in_local_ = nullptr;     ///< per-context pinned copy when hand_in_ belongs to another GPU's sycl::context
+    float* hand_out_local_ = nullptr;    ///< per-context pinned copy when hand_out_ belongs to another GPU's sycl::context
+    int b_hbase_ = 0;                    ///< batch_launch: handoff row offset for batch_poll sync
+    int b_hrows_ = 0;                    ///< batch_launch: handoff row count for batch_poll sync
+    void sync_handoff_in(int hrow0, int n_rows) const;
+    void sync_handoff_out(int hrow0, int n_rows) const;
+#else
     uint32_t* skip_ = nullptr;            ///< E-6: per group, the ring whose plan the device built (0: the host's)
     unsigned* qcnt_ = nullptr;             ///< S26 STRATA_QFUSE: the HC read's q8_1 group counters (n_embd / 32)
     unsigned long long* slot_off_d_ = nullptr;   ///< E-6: the slot offsets on the device
@@ -520,6 +534,7 @@ private:
     int b_hrows_ = 0;                    ///< batch_launch: handoff row count for batch_poll sync
     void sync_handoff_in(int hrow0, int n_rows) const;
     void sync_handoff_out(int hrow0, int n_rows) const;
+#endif
 #endif
     Verifier* next_ = nullptr;
     void* next_user_ = nullptr;

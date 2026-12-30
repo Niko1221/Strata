@@ -15,12 +15,10 @@ namespace strata::kernels {
 
 #ifdef STRATA_Q4S_BMG_AOT
 #ifdef STRATA_Q4_LITE
-#ifdef STRATA_Q4_LITE
 // Only the serving trunk stores panelled experts. Draft experts and
 // the source mappings retain their native Q4S headers and offsets.
 bool q4s_prepare_panel_cache(sycl::queue& queue, const uint8_t* const* slots, int count);
 bool q4s_panels_active();
-#endif
 void q4s_publish_rotated(sycl::queue& queue, const float* x, float* rotated, int rows, const int32_t* ids,
                          const int32_t* slots, float* host, int32_t* host_ids, uint32_t* sequence);
 #endif

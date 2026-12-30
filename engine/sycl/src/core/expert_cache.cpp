@@ -28,8 +28,10 @@
 #include <cstdlib>
 #include <utility>
 #include <cstring>
+#ifdef STRATA_Q4_LITE
 #if defined(STRATA_Q4_LITE) && defined(__linux__)
 #include <dlfcn.h>
+#endif
 #endif
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -280,6 +282,7 @@ size_t uma_free_bytes(size_t total_b) {
 // not to rely on cudaMemGetInfo alone but to count the memory the OS can reclaim.  Swap is not counted here (unlike
 // NVIDIA's reference snippet): an expert cache that pushes the system into swap would be far slower than a smaller one.
 // On an integrated GPU (#6448) the figure is uma_free_bytes(), capped at the device's global memory.
+#ifdef STRATA_Q4_LITE
 #if defined(STRATA_Q4_LITE) && defined(__linux__)
 // Level Zero Sysman local VRAM budget (#11911). On Arc / xe the UR adapter does not expose
 // ext_intel_free_memory, so get_memory_info reports 0 free (or the whole card on i915) and
@@ -421,6 +424,7 @@ void ensure_sysman_vram_init() noexcept { sysman_vram::ensure_init(); }
 #endif
 #endif
 
+#endif
 size_t device_free_bytes() try {
     size_t free_b = 0, total_b = 0;
     if (device_unified_memory())
@@ -431,6 +435,7 @@ size_t device_free_bytes() try {
     You may need to adjust the code.
     */
     dpct::get_current_device().get_memory_info(free_b, total_b);
+#ifdef STRATA_Q4_LITE
 #if defined(STRATA_Q4_LITE) && defined(__linux__)
     if (total_b > 0 && (free_b == 0 || free_b + (16ull << 20) >= total_b)) {
         const auto sm = sysman_vram::query();
@@ -443,6 +448,7 @@ size_t device_free_bytes() try {
             return (size_t) sm.free;
         }
     }
+#endif
 #endif
     // An Arc on the xe driver whose Level Zero has no ext_intel_free_memory reports 0 free (Arc A770 16 GB, xe, #1545):
     // --expert-cache auto then sized its caches from 0 bytes.  0 with a known total means "the driver does not know", so on
@@ -929,6 +935,18 @@ bool ExpertCache::open_banked(const std::vector<int64_t>& slot_strides, int64_t 
                           "(%.2f GiB of %.2f GiB total). Lower --expert-cache.",
                           (long long) n_slots, (double) want / 1073741824.0,
                           (double) free_b / 1073741824.0, (double) (total_b - free_b) / 1073741824.0,
+#ifdef STRATA_Q4_LITE
+                          (double) total_b / 1073741824.0);
+            err = buf;
+            return false;
+        }
+    }
+    int64_t eff_seg = seg_req_;
+    if (total_b > 0 && total_b <= ((12ull << 30) + (512ull << 20))) {
+        eff_seg = std::min<int64_t>(eff_seg, 256ll << 20);
+    }
+    const int64_t slab_cap = std::max<int64_t>(std::max<int64_t>(eff_seg, 64ll << 20), max_blob);
+#else
                           (double) total_b / 1073741824.0);
             err = buf;
             return false;
@@ -942,6 +960,7 @@ bool ExpertCache::open_banked(const std::vector<int64_t>& slot_strides, int64_t 
     const int64_t slab_cap = std::max<int64_t>(std::max<int64_t>(eff_seg, 64ll << 20), max_blob);
 #else
     const int64_t slab_cap = std::max<int64_t>(std::max<int64_t>(seg_req_, 64ll << 20), max_blob);
+#endif
 #endif
     slot_slab_.assign((size_t) n_slots, 0);
     slot_in_slab_.assign((size_t) n_slots, 0);

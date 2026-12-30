@@ -5,6 +5,16 @@
 
 #include "strata/kernels/window_limits.hpp"
 
+#ifdef STRATA_Q4_LITE
+#include <cstdint>
+
+namespace strata::kernels {
+
+// The Qwen4 verifier must use the same GDN output quantizer for
+// single-row state commits and for multi-row verification.
+bool b70_wave2_enabled();
+bool b70_esimd_quantize_q8_1(const float* x, void* x_q8_1, int n_total, void* stream);
+#else
 #include <cstdint>
 
 namespace strata::kernels {
@@ -14,6 +24,7 @@ namespace strata::kernels {
 // single-row state commits and for multi-row verification.
 bool b70_wave2_enabled();
 bool b70_esimd_quantize_q8_1(const float* x, void* x_q8_1, int n_total, void* stream);
+#endif
 #endif
 
 inline constexpr int kVerifyMaxT = kWindowMaxT;

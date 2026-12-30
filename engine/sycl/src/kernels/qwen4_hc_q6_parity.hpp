@@ -194,18 +194,12 @@ inline int qwen4_hc_q6_parity(const std::filesystem::path& pack, const char* q8_
         if (bank == 0) std::fprintf(stderr, "%s: first weight bank uploaded to device\n", name);
         for (int n = 1; n <= M; ++n) for (bool apply : {false, true}) for (bool quant : {false, true}) {
 #ifdef STRATA_Q4_LITE
-#ifdef STRATA_Q4_LITE
             const int modes = !paired ? 3 : apply && quant && n >= 2 ? 8 : 6;
-#else
-            const int modes = paired ? 6 : 3;
-#endif
             for (int mode = 0; mode < modes; ++mode) {
-#ifdef STRATA_Q4_LITE
                 if (mode >= 6) {
                     // A short plan must leave the original update alone.
                     q.fill(route_counts + 1, mode == 6 ? 8 * n : 0, 1);
                 }
-#endif
 #else
             for (int mode = 0; mode < 3; ++mode) {
 #endif
@@ -250,12 +244,8 @@ inline int qwen4_hc_q6_parity(const std::filesystem::path& pack, const char* q8_
 #endif
                 const bool produced = fused_gr_read_multi_packed(args, n, xn, &q, nullptr, 0,
 #ifdef STRATA_Q4_LITE
-#ifdef STRATA_Q4_LITE
                     mode >= 4 ? columns : use_q6 ? q6 : nullptr, use_q8 ? packed : nullptr, layout, use_q8, &gdn, next,
                     mode >= 6 ? &join : nullptr);
-#else
-                    mode >= 4 ? columns : use_q6 ? q6 : nullptr, use_q8 ? packed : nullptr, layout, use_q8, &gdn, next);
-#endif
                 if (gdn.prepared) {
                     if (n < 1 || !gdn.buffer || !produced ||
                         !native_qwen4_prepare_gdn_q5(q8, reference, M * prepared_bytes, N, 8192, 4096, n, &q))

@@ -797,21 +797,20 @@ int32_t *step_scratch() try {
         if (DPCT_CHECK_ERROR(
                 d_step[dev] = (int32_t *)sycl::malloc_device(
                     qsa_step_bytes(), dpct::get_in_order_queue())) != 0) {
-            std::fprintf(stderr, "qsa: step upload: cudaMalloc failed\n");
-            std::exit(1);
-        }
-    }
-    return d_step[dev];
 #else
     static int32_t* d_step = nullptr;
     if (d_step == nullptr) {
         if (DPCT_CHECK_ERROR(
                 d_step = (int32_t *)sycl::malloc_device(
                     qsa_step_bytes(), dpct::get_in_order_queue())) != 0) {
+#endif
             std::fprintf(stderr, "qsa: step upload: cudaMalloc failed\n");
             std::exit(1);
         }
     }
+#ifdef STRATA_Q4_LITE
+    return d_step[dev];
+#else
     return d_step;
 #endif
 }

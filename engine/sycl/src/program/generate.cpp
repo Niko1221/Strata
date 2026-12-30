@@ -1531,18 +1531,18 @@ void mem_mark(const char* where) {
 /// #463's A/B: STRATA_ADAPT_NOWAIT=1 lets a verify window start before the adaptive tier's copies have landed (0.1.37)
 bool adapt_nowait() {
     static const bool v = [] { const char* e = std::getenv("STRATA_ADAPT_NOWAIT"); return e && e[0] == '1'; }();
+#ifdef STRATA_Q4_LITE
     return v;
 }
 
-#ifdef STRATA_Q4_LITE
 /// STRATA_ADAPT_REQUEST_SCOPED=1 (opt-in, --serve, single GPU, non-pipelined, #12179): the adaptive tier swaps
 /// experts once at each request boundary from that request's own router counts plus the static profile's prior,
 /// then freezes residency for the whole request so identical prompts compute on identical expert placement.
 bool adapt_request_scoped() {
     static const bool v = [] { const char* e = std::getenv("STRATA_ADAPT_REQUEST_SCOPED"); return e && e[0] == '1'; }();
+#endif
     return v;
 }
-#endif
 
 /// #463 without the stall: a verify window takes the adaptive tier's previous swaps only once they are this many windows
 /// old, and then waits for their copies (which have landed by then).  The window that first computes a swapped-in expert on
@@ -1969,8 +1969,10 @@ int main(int argc, char **argv) try {
     // pipe or a file is block-buffered, so a program that dies loses every line it had already printed - which
     // turns "it crashed at step 7" into "it crashed somewhere", and the difference is a debugging session.
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+#ifdef STRATA_Q4_LITE
 #if defined(STRATA_Q4_LITE) && defined(__linux__) && defined(SYCL_LANGUAGE_VERSION)
     strata::core::ensure_sysman_vram_init();   // before UR/zeInitDrivers(): Sysman needs zesInit(0) first
+#endif
 #endif
     strata::ensure_sycl_env_init();
     // Avoid ~7.3x per-launch enable_profiling() overhead on normal inference; keep it on for GPU-event timing flags.
@@ -8302,12 +8304,10 @@ int main(int argc, char **argv) try {
             std::any_of(host_res.begin(), host_res.end(), [](int32_t slot) { return slot < 0; });
         strata::qwen4_bmg::partial_q4s_serving.store(partial_q4s, std::memory_order_relaxed);
         strata::kernels::cpu::q4s_use_short_rows(partial_q4s);
-#ifdef STRATA_Q4_LITE
         if (partial_q4s && !o.no_prefill_borrow && o.pipeline_windows == 0 &&
             !peer.valid() && !remote_opt && native_embed.map_for_prefill())
             std::fprintf(stderr, "strata: Q4S mapped embedding, %llu MiB for prefill\n",
                          (unsigned long long)(native_embed.bytes() >> 20));
-#ifdef STRATA_Q4_LITE
         // A cached panel can reach either the grouped prompt or the one- and
         // two-row trunk verifier. Exclude wider windows and alternate readers.
         if (partial_q4s && o.spec == 2 && !o.spec_split && !o.suffix_draft && !o.lookup_chain &&
@@ -8332,8 +8332,6 @@ int main(int argc, char **argv) try {
                     std::fprintf(stderr, "strata: Q4S panel layout active (%zu trunk slots)\n", slots.size());
             }
         }
-#endif
-#endif
         if (partial_q4s) std::fputs("strata: Q4S partial serving active\n", stderr);
 #endif
 #endif
@@ -10178,8 +10176,6 @@ int main(int argc, char **argv) try {
             }
             return true;
         };
-#endif
-#ifdef STRATA_Q4_LITE
         auto apply_pending = [&](bool wait, [[maybe_unused]] bool for_window = false) {
 #else
         auto apply_pending = [&](bool wait) {
@@ -11139,13 +11135,11 @@ int main(int argc, char **argv) try {
             planar = kqp_b70_slots && strata::qwen4_bmg::dense_gdn();
 #endif
             strata::kernels::b60_build_dense_q8_caches(planar);
-#ifdef STRATA_Q4_LITE
             // Resident serving already excludes batch scheduling. With no
             // draft or suffix proposals, each decode step commits one row.
             const bool single = !use_df2 && !use_mtp && !o.suffix_draft;
             if (use_df2 || single)
                 ver.prepare_qwen4_gdn(size_t(std::max(0, o.vram_reserve_mib)) << 20, single);
-#endif
         }
 #else
         if (strata::qwen4_bmg::resident()) strata::kernels::b60_build_dense_q8_caches();
@@ -12707,8 +12701,8 @@ int main(int argc, char **argv) try {
             if (!geni && line.rfind("GEN ", 0) != 0) {
                 std::printf("ERR expected: GEN <max_new> <id,id,...> or GENI <max_new> <file> <id,id,...>\n");
                 continue;
-            }
 #ifdef STRATA_Q4_LITE
+            }
             if (adapt_request_scoped()) {
                 apply_pending(true);
                 if (!restore_canonical()) {
@@ -12716,8 +12710,8 @@ int main(int argc, char **argv) try {
                     return 1;
                 }
                 std::fill(drive.d.usage.begin(), drive.d.usage.end(), 0.0f);
-            }
 #endif
+            }
             char* endp = nullptr;
             const long long max_new = std::strtoll(line.c_str() + (geni ? 5 : 4), &endp, 10);
             // optional sampling keys between max_new and the ids: temperature=F, top_p=F, top_k=N, min_p=F,

@@ -1394,11 +1394,10 @@ bool MtpDrafter::record_rest(int step_row, dpct::queue_ptr cs,
         const bool w3_kvq =
             (T == 1) && qwen4_xe2_w3_kvpack_enabled(cs) &&
             rope_scaling().type == RopeScalingType::None &&
-#ifdef STRATA_Q4_LITE
             qwen4_xe2_w3_prewarm_kvpack((int) s.n_rot, rope_scaling().freq_base,
+#ifdef STRATA_Q4_LITE
                                          (int) std::max<int64_t>(262144LL, std::max<int64_t>((int64_t) rope_scaling().orig_ctx, st_.max_cells)), cs) &&
 #else
-            qwen4_xe2_w3_prewarm_kvpack((int) s.n_rot, rope_scaling().freq_base,
                                          (int) std::max<double>(262144.0, rope_scaling().orig_ctx), cs) &&
 #endif
             qwen4_xe2_w3_try_kvpack_q(qfull_, (int) (NH * 2 * HD), (int) (2 * HD),
@@ -1923,8 +1922,6 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
                 cs_->ext_oneapi_graph(*prefill_dev_exec_[T]);
             } catch (const sycl::exception& ex) {
                 err = std::string("mtp prefill: ") + ex.what();
-                return false;
-            }
 #else
             /*
             DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy
@@ -1974,9 +1971,9 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
                 */
                 err = std::string("mtp prefill: ") +
                       dpct::get_error_string_dummy(0);
+#endif
                 return false;
             }
-#endif
         }
         if (!sync) {   // the caller orders on stream(); the records are staged (a pageable copy returns once taken)
             (void)DPCT_CHECK_ERROR(((cs_)->ext_oneapi_empty()));
@@ -1988,8 +1985,6 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
             cs_->wait_and_throw();
         } catch (const sycl::exception& ex) {
             err = std::string("mtp prefill: ") + ex.what();
-            return false;
-        }
 #else
         if (DPCT_CHECK_ERROR(cs_->wait()) != 0) {
             /*
@@ -2004,9 +1999,9 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
             */
             err =
                 std::string("mtp prefill: ") + dpct::get_error_string_dummy(0);
+#endif
             return false;
         }
-#endif
         ms_prefill += ms_since(t0);
         return true;
     }
@@ -2030,8 +2025,6 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
             cs_->wait_and_throw();
         } catch (const sycl::exception& ex) {
             err = std::string("mtp prefill: ") + ex.what();
-            return false;
-        }
 #else
         /*
         DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API.
@@ -2056,9 +2049,9 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
             */
             err =
                 std::string("mtp prefill: ") + dpct::get_error_string_dummy(0);
+#endif
             return false;
         }
-#endif
     }
     ms_prefill += ms_since(t0);
     return true;

@@ -92,7 +92,6 @@ namespace strata::kernels {
 struct FusedGrArgs;
 #ifdef STRATA_Q4_LITE
 struct Qwen4GdnQ5Input;
-#ifdef STRATA_Q4_LITE
 // Device planes kept live between a complete resident expert projection
 // and the next layer's pending residual write.
 struct Qwen4RoutedTerms {
@@ -101,7 +100,6 @@ struct Qwen4RoutedTerms {
     const float* weights = nullptr;
     const float* gates = nullptr;
 };
-#endif
 // A caller can lend the verifier's existing projection scratch for this
 // read only. A fallback leaves the ordinary conversion responsible for it.
 struct HcGdnOutput {
@@ -117,12 +115,8 @@ bool fused_gr_read_multi_packed(const FusedGrArgs* a, int n_tok, float* xn_scrat
                                 unsigned long long* stamp_buf, int stamp_i0, const uint8_t* packed_up,
 #ifdef STRATA_Q4_LITE
                                 const uint8_t* packed_down = nullptr, HcUpLayout layout = HcUpLayout::Default,
-#ifdef STRATA_Q4_LITE
                                 bool q8_down = false, HcGdnOutput* gdn = nullptr, const uint8_t* next_weights = nullptr,
                                 const Qwen4RoutedTerms* routed = nullptr);
-#else
-                                bool q8_down = false, HcGdnOutput* gdn = nullptr, const uint8_t* next_weights = nullptr);
-#endif
 #else
                                 const uint8_t* packed_down = nullptr, bool q6_up = false, bool q8_down = false);
 #endif
