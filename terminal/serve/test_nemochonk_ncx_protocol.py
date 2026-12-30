@@ -402,6 +402,14 @@ class Launch(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "between 1 and 4"):
             nemochonk_kind.engine_args({"args": model + ["--batch", "two"]}, announce=False)
 
+    def test_parallel_parking_is_a_default_and_keeps_the_requested_budget(self):
+        for budget in ("0", "512"):
+            with self.subTest(budget=budget), mock.patch("builtins.print") as notice:
+                cfg = {"args": ["--model", "Ultra.strata", "--conversation-cache-mib", budget], "parallel": 2}
+                args = nemochonk_kind.engine_args(cfg, announce=True)
+                self.assertEqual(args[args.index("--conversation-cache-mib") + 1], budget)
+                self.assertIn("Conversation parking is off by default", notice.call_args.args[0])
+
     def test_parallel_keeps_one_growing_gpu_cache_per_slot(self):
         cfg = {"args": ["--model", "Ultra.strata", "--ctx", "131072"], "backend": "cuda"}
         with mock.patch.object(nemochonk_kind, "_card_gib", return_value=12.0):
