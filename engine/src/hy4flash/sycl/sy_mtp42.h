@@ -279,18 +279,79 @@ struct SyMtp42 {
     }
 };
 
-// Auto-discover companion DFly2.1 GGUF in the same directory as Shard 1.
+// Auto-discover companion DFly2.1 GGUF in the same directory as trunk GGUF.
 inline std::string discover_dfly21_gguf(const std::string& shard1_path) {
     const std::filesystem::path dir = std::filesystem::path(shard1_path).parent_path();
     for (const char* name : {
              "Hy4.1-flash-DFly2.1-Q8_0.gguf",
              "Hy4.1-flash-DFly2.1-BF16.gguf",
              "Hy4.1-flash-DFly2.1-q8_0.gguf",
-             "Hy4.1-flash-DFly2.1-bf16.gguf"}) {
+             "Hy4.1-flash-DFly2.1-bf16.gguf",
+             "dfly-Hy4.1-flash-Q8_0.gguf",
+             "dfly-Hy4.1-flash-BF16.gguf",
+             "dfly-Q8_0.gguf",
+             "dfly-BF16.gguf",
+             "dfly-q8_0.gguf",
+             "dfly-bf16.gguf"}) {
         const std::filesystem::path p = dir / name;
         if (std::filesystem::exists(p)) return p.string();
     }
     return {};
+}
+
+// F13 + I6: Pure draft-mode resolver (unit-testable!):
+//   * Explicit `--draft off` / `--draft none` NEVER auto-discovers a sibling DFly2.1 file and ignores `--draft-model`.
+//   * `--draft auto` NEVER reserves/enables dead `sy_mtp42` (`want_mtp` is always false, I6).
+struct DraftResolution {
+    bool draft_off = false;
+    bool want_dfly = false;
+    bool want_mtp = false;
+    bool auto_discovered = false;
+    std::string resolved_dfly21;
+    std::string error;
+};
+
+inline DraftResolution resolve_draft_selection(const std::string& draft_flag,
+                                               const std::string& draft_model_arg,
+                                               const std::string& model_path,
+                                               bool is_gguf,
+                                               bool has_strata_dfly2,
+                                               int chunk) {
+    DraftResolution res;
+    std::string d = draft_flag.empty() ? "auto" : draft_flag;
+    if (d == "none") d = "off";
+    else if (d == "dfly" || d == "dfly2.1") d = "dfly21";
+
+    if (d == "off") {
+        res.draft_off = true;
+        return res;
+    }
+    if (d == "mtp") {
+        // I6: Built-in blk.42 MTP is not wired into decode and previously wasted ~500 MiB VRAM doing nothing.
+        res.error = "--draft mtp: blk.42 MTP drafting is disabled on SYCL (use --draft dfly21 or --draft off)";
+        return res;
+    }
+    if (d != "auto" && d != "dfly2" && d != "dfly21") {
+        res.error = "--draft " + d + ": expected off, none, dfly, dfly2, dfly21, dfly2.1, or auto";
+        return res;
+    }
+    res.resolved_dfly21 = draft_model_arg;
+    if (is_gguf && res.resolved_dfly21.empty()) {
+        res.resolved_dfly21 = discover_dfly21_gguf(model_path);
+        res.auto_discovered = !res.resolved_dfly21.empty();
+    }
+    const bool has_dfly21 = is_gguf && !res.resolved_dfly21.empty();
+    if ((d == "dfly2" && !has_strata_dfly2 && !has_dfly21) || (d == "dfly21" && !has_dfly21)) {
+        res.error = "--draft " + d + ": drafter weights not found (pass --draft-model Hy4.1-flash-DFly2.1-Q8_0.gguf)";
+        return res;
+    }
+    if ((d == "dfly2" || d == "dfly21") && chunk < 8) {
+        res.error = "--draft " + d + " needs --chunk >= 8";
+        return res;
+    }
+    res.want_dfly = (has_dfly21 || has_strata_dfly2) && chunk >= 8;
+    res.want_mtp = false;  // I6: never reserve dead blk.42 MTP VRAM
+    return res;
 }
 
 }  // namespace hy4s

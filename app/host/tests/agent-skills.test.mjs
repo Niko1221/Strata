@@ -10,6 +10,7 @@ import { join } from 'node:path';
 import { startScriptedWorker } from './helpers/scripted-worker.mjs';
 import { createAgentBridge } from '../server/agent/agent-bridge.mjs';
 import { resolveHarness } from '../server/agent/harness-runtime.mjs';
+import { apply } from '../server/agent/plugins/strata-gate.mjs';
 import { buildProfile } from '../server/agent/profile.mjs';
 import { materializeSkills, parseSkillFile, skillFileText, skillSlug, writeCreatedSkill } from '../server/skill-files.mjs';
 
@@ -46,6 +47,17 @@ test('writing a skill refuses a duplicate and an empty name, and materializing m
     materializeSkills(live, list.slice(0, 1));
     assert.ok(!existsSync(join(live, 'commit-messages')), 'a removed skill disappears from the agent folder');
     assert.ok(existsSync(join(live, 'old-one')), 'a folder the person put there is not Strata\'s to remove (#6857)');
+  } finally { cleanup(dir); }
+});
+
+test('an edit of a skill copy that Strata writes again is refused and names the lasting place; what the person put there may be changed', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'strata-skill-gate-'));
+  try {
+    materializeSkills(dir, [{ id: 'notes', name: 'Notes', description: 'd', body: 'b', enabled: true }]); mkdirSync(join(dir, 'own-one'));
+    let gate; apply({ on: (event, f) => { if (event === 'tools/pre-execute') gate = f; }, inject: () => {}, sessions: new Map(), permissionPresets: { current: () => 'strata-bypass' }, approval: { overrideOf: () => 'never' } }, { skillCopies: dir });
+    const ask = (name, ...path) => gate({ name, arguments: { file_path: join(dir, ...path) }, agent: { session: { header: { origin: 'user' }, log: [] } } }, async () => ({ kind: 'allow' }));
+    for (const name of ['write', 'edit']) { const no = await ask(name, 'notes', 'SKILL.md'); assert.equal(no.kind, 'deny', name); assert.match(no.reason, /\.agents\/skills\/<name>\/SKILL\.md/); }
+    for (const call of [['read', 'notes', 'SKILL.md'], ['write', 'own-one', 'SKILL.md'], ['write', 'notes', 'mine.txt']]) assert.equal((await ask(...call)).kind, 'allow', call.join(' '));
   } finally { cleanup(dir); }
 });
 

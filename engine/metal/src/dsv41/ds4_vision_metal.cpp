@@ -3,6 +3,7 @@
 // Uses raw GPU addresses (resident in strata::gpu's MTLResidencySet) over mtl::Context.
 // Zero ggml / zero llama.cpp / zero MMQ / zero MITNC-1.0.
 
+#include "ds4_msl.h"
 #include "ds4_vision_metal.h"
 #include "mtl_rt.h"
 
@@ -30,7 +31,7 @@ bool ensure_vis(mtl::Context& cx, std::string& err) {
         return false;
     }
     std::string why;
-    g_vis_lib = cx.compile_try({"../src/engine/msl/ds4_vision.metal"}, "#define NO_QUANT_COMMON 1\n", false, &why);
+    g_vis_lib = cx.compile_try({strata::dsv41::metal_host::engine_msl("ds4_vision.metal")}, "#define NO_QUANT_COMMON 1\n", false, &why);
     if (g_vis_lib < 0) {
         err = "vision metal: compiling ds4_vision.metal failed: " + why;
         return false;

@@ -1,0 +1,26 @@
+.app-update-review .app-review-body { font-size: var(--st-fs-md); gap: 14px; overflow-wrap: anywhere; }
+.app-review-body :is(p,ul) { margin: 0; line-height: 1.55; }
+.app-review-body ul { padding-inline-start: 1.3em; display: grid; gap: 6px; }
+.app-review-body details p { margin-block: 10px; white-space: pre-wrap; }
+.app-review-body summary { cursor: pointer; font-weight: 500; color: var(--st-ink-soft); }
+.app-review-whatsnew {
+  display: grid;
+  gap: 10px;
+  padding: 14px 16px;
+  border-radius: var(--st-r-md);
+  border: 1px solid color-mix(in srgb, var(--st-info) 22%, var(--st-line));
+  background: color-mix(in srgb, var(--st-info) 5%, var(--st-surface-2));
+}
+.app-review-whatsnew__head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.app-review-whatsnew__head .st-icon { color: var(--st-info-text); flex: none; }
+.app-review-whatsnew__head h3 { margin: 0; font-size: var(--st-fs-md); font-weight: 600; color: var(--st-ink); }
+.app-review-whatsnew__head > span { margin-inline-start: auto; }
+.app-review-parts { display: grid; gap: 9px; margin-top: 12px; }
+.app-review-parts > div { display: grid; align-items: center; grid-template-columns: auto auto minmax(0,1fr); gap: 10px; }
+.app-review-parts span { text-align: end; color: var(--st-ink-soft); }
+.app-update-review .dialog-actions { flex-wrap: wrap; gap: 8px; }
+.app-update-review .dialog-actions > :first-child { margin-inline-end: auto; }
