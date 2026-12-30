@@ -1159,6 +1159,222 @@ __device__ __forceinline__ bool ink_rco_tc_skips(int skip, uint32_t t) {
 }
 
 // Grouped GGUF_RAW Gate+Up+SITU DP4A kernel with multi-token activation reuse (MAX_M = 1, 4, 16)!
+// Fused Gate+Up single-token (M=1) IQ* row dot for GSQ-RCO types (16,17,18,19,21,22).
+// Loads xq[b*8+sub] once per 256-elem block and overlaps rg and ru loads/grid lookups in one loop.
+// Returns true if gtype was handled (100% bit-exact with calling ink_gguf_row_dot_multi twice).
+__device__ __forceinline__ bool ink_gguf_row_dot_iq_pair_m1(
+    uint32_t gtype,
+    const uint8_t* __restrict__ rg,
+    const uint8_t* __restrict__ ru,
+    const InkQ8_1_G32* __restrict__ xq,
+    int K, int lane, float& ga_out, float& ua_out) {
+    const int sub  = lane >> 2;
+    const int l4   = lane & 3;
+    const int in32 = l4 * 8;
+    float ga = 0.0f, ua = 0.0f;
+
+    if (gtype == 21u) {  // IQ3_S: 256 elems = 110 B
+        for (int b = 0; b < (K >> 8); ++b) {
+            const uint8_t* bg = rg + (size_t)b * 110u;
+            const uint8_t* bu = ru + (size_t)b * 110u;
+            const InkQ8_1_G32& xb = xq[b * 8 + sub];
+            const uint2 x2 = *reinterpret_cast<const uint2*>(xb.qs + in32);
+            const float xd = xb.d;
+
+            const float dg = f16_to_f32(ld16_u(bg));
+            const uint32_t qhg = bg[66 + sub];
+            const uint8_t* qsg = bg + 2 + sub * 8;
+            const uint32_t ig1 = (uint32_t)qsg[2 * l4]     | ((qhg << (8 - 2 * l4)) & 256u);
+            const uint32_t ig2 = (uint32_t)qsg[2 * l4 + 1] | ((qhg << (7 - 2 * l4)) & 256u);
+            const uint32_t sgg = bg[74 + sub * 4 + l4];
+            const float dlg = dg * (float)(1 + 2 * ((bg[106 + (sub >> 1)] >> (4 * (sub & 1))) & 0xFu));
+
+            const float du = f16_to_f32(ld16_u(bu));
+            const uint32_t qhu = bu[66 + sub];
+            const uint8_t* qsu = bu + 2 + sub * 8;
+            const uint32_t iu1 = (uint32_t)qsu[2 * l4]     | ((qhu << (8 - 2 * l4)) & 256u);
+            const uint32_t iu2 = (uint32_t)qsu[2 * l4 + 1] | ((qhu << (7 - 2 * l4)) & 256u);
+            const uint32_t sgu = bu[74 + sub * 4 + l4];
+            const float dlu = du * (float)(1 + 2 * ((bu[106 + (sub >> 1)] >> (4 * (sub & 1))) & 0xFu));
+
+            const uint32_t wg0 = ink_apply_signs4(kInkIq3SGrid[ig1], sgg & 0xFu);
+            const uint32_t wg1 = ink_apply_signs4(kInkIq3SGrid[ig2], sgg >> 4);
+            const uint32_t wu0 = ink_apply_signs4(kInkIq3SGrid[iu1], sgu & 0xFu);
+            const uint32_t wu1 = ink_apply_signs4(kInkIq3SGrid[iu2], sgu >> 4);
+            ga = fmaf(dlg * xd, (float)dp4a_i8(wg1, x2.y, dp4a_i8(wg0, x2.x, 0)), ga);
+            ua = fmaf(dlu * xd, (float)dp4a_i8(wu1, x2.y, dp4a_i8(wu0, x2.x, 0)), ua);
+        }
+    } else if (gtype == 19u) {  // IQ1_S: 256 elems = 50 B
+        for (int b = 0; b < (K >> 8); ++b) {
+            const uint8_t* bg = rg + (size_t)b * 50u;
+            const uint8_t* bu = ru + (size_t)b * 50u;
+            const InkQ8_1_G32& xb = xq[b * 8 + sub];
+            const uint2 x2 = *reinterpret_cast<const uint2*>(xb.qs + in32);
+            const float xd = xb.d;
+            const int32_t xsum = dp4a_i8(0x01010101u, x2.y, dp4a_i8(0x01010101u, x2.x, 0));
+
+            const float dg = f16_to_f32(ld16_u(bg));
+            const uint32_t qhg = ld16_u(bg + 34 + sub * 2);
+            const float dlg = dg * (float)(2 * ((qhg >> 12) & 7u) + 1);
+            const float delg = (qhg & 0x8000u) ? -0.125f : 0.125f;
+            const uint64_t gg = kInkIq1SGrid[(uint32_t)bg[2 + sub * 4 + l4] | (((qhg >> (3 * l4)) & 7u) << 8)];
+
+            const float du = f16_to_f32(ld16_u(bu));
+            const uint32_t qhu = ld16_u(bu + 34 + sub * 2);
+            const float dlu = du * (float)(2 * ((qhu >> 12) & 7u) + 1);
+            const float delu = (qhu & 0x8000u) ? -0.125f : 0.125f;
+            const uint64_t gu = kInkIq1SGrid[(uint32_t)bu[2 + sub * 4 + l4] | (((qhu >> (3 * l4)) & 7u) << 8)];
+
+            const int32_t ig = dp4a_i8((uint32_t)(gg >> 32), x2.y, dp4a_i8((uint32_t)gg, x2.x, 0));
+            const int32_t iu = dp4a_i8((uint32_t)(gu >> 32), x2.y, dp4a_i8((uint32_t)gu, x2.x, 0));
+            ga = fmaf(dlg * xd, fmaf(delg, (float)xsum, (float)ig), ga);
+            ua = fmaf(dlu * xd, fmaf(delu, (float)xsum, (float)iu), ua);
+        }
+    } else if (gtype == 16u) {  // IQ2_XXS: 256 elems = 66 B
+        for (int b = 0; b < (K >> 8); ++b) {
+            const uint8_t* bg = rg + (size_t)b * 66u;
+            const uint8_t* bu = ru + (size_t)b * 66u;
+            const InkQ8_1_G32& xb = xq[b * 8 + sub];
+            const uint2 x2 = *reinterpret_cast<const uint2*>(xb.qs + in32);
+            const float xd = xb.d;
+
+            const float dg = f16_to_f32(ld16_u(bg));
+            const uint8_t* qg = bg + 2 + sub * 8;
+            const uint32_t gig = ld32_u(qg), swg = ld32_u(qg + 4);
+            const float dlg = dg * (0.5f + (float)(swg >> 28)) * 0.25f;
+            const uint32_t sgg = kInkKsignsIq2[(swg >> (7 * l4)) & 127u];
+            const uint64_t gg = kInkIq2XxsGrid[(gig >> (8 * l4)) & 0xFFu];
+
+            const float du = f16_to_f32(ld16_u(bu));
+            const uint8_t* qu = bu + 2 + sub * 8;
+            const uint32_t giu = ld32_u(qu), swu = ld32_u(qu + 4);
+            const float dlu = du * (0.5f + (float)(swu >> 28)) * 0.25f;
+            const uint32_t sgu = kInkKsignsIq2[(swu >> (7 * l4)) & 127u];
+            const uint64_t gu = kInkIq2XxsGrid[(giu >> (8 * l4)) & 0xFFu];
+
+            const uint32_t wg0 = ink_apply_signs4((uint32_t)gg, sgg & 0xFu);
+            const uint32_t wg1 = ink_apply_signs4((uint32_t)(gg >> 32), sgg >> 4);
+            const uint32_t wu0 = ink_apply_signs4((uint32_t)gu, sgu & 0xFu);
+            const uint32_t wu1 = ink_apply_signs4((uint32_t)(gu >> 32), sgu >> 4);
+            ga = fmaf(dlg * xd, (float)dp4a_i8(wg1, x2.y, dp4a_i8(wg0, x2.x, 0)), ga);
+            ua = fmaf(dlu * xd, (float)dp4a_i8(wu1, x2.y, dp4a_i8(wu0, x2.x, 0)), ua);
+        }
+    } else if (gtype == 17u) {  // IQ2_XS: 256 elems = 74 B
+        for (int b = 0; b < (K >> 8); ++b) {
+            const uint8_t* bg = rg + (size_t)b * 74u;
+            const uint8_t* bu = ru + (size_t)b * 74u;
+            const InkQ8_1_G32& xb = xq[b * 8 + sub];
+            const uint2 x2 = *reinterpret_cast<const uint2*>(xb.qs + in32);
+            const float xd = xb.d;
+
+            const float dg = f16_to_f32(ld16_u(bg));
+            const uint32_t qvg = ld16_u(bg + 2 + sub * 8 + l4 * 2);
+            const float dlg = dg * (0.5f + (float)((bg[66 + sub] >> (4 * (l4 >> 1))) & 0xFu)) * 0.25f;
+            const uint32_t sgg = kInkKsignsIq2[qvg >> 9];
+            const uint64_t gg = kInkIq2XsGrid[qvg & 511u];
+
+            const float du = f16_to_f32(ld16_u(bu));
+            const uint32_t qvu = ld16_u(bu + 2 + sub * 8 + l4 * 2);
+            const float dlu = du * (0.5f + (float)((bu[66 + sub] >> (4 * (l4 >> 1))) & 0xFu)) * 0.25f;
+            const uint32_t sgu = kInkKsignsIq2[qvu >> 9];
+            const uint64_t gu = kInkIq2XsGrid[qvu & 511u];
+
+            const uint32_t wg0 = ink_apply_signs4((uint32_t)gg, sgg & 0xFu);
+            const uint32_t wg1 = ink_apply_signs4((uint32_t)(gg >> 32), sgg >> 4);
+            const uint32_t wu0 = ink_apply_signs4((uint32_t)gu, sgu & 0xFu);
+            const uint32_t wu1 = ink_apply_signs4((uint32_t)(gu >> 32), sgu >> 4);
+            ga = fmaf(dlg * xd, (float)dp4a_i8(wg1, x2.y, dp4a_i8(wg0, x2.x, 0)), ga);
+            ua = fmaf(dlu * xd, (float)dp4a_i8(wu1, x2.y, dp4a_i8(wu0, x2.x, 0)), ua);
+        }
+    } else if (gtype == 22u) {  // IQ2_S: 256 elems = 82 B
+        for (int b = 0; b < (K >> 8); ++b) {
+            const uint8_t* bg = rg + (size_t)b * 82u;
+            const uint8_t* bu = ru + (size_t)b * 82u;
+            const InkQ8_1_G32& xb = xq[b * 8 + sub];
+            const uint2 x2 = *reinterpret_cast<const uint2*>(xb.qs + in32);
+            const float xd = xb.d;
+
+            const float dg = f16_to_f32(ld16_u(bg));
+            const uint32_t qhg = bg[66 + sub];
+            const uint32_t gig = (uint32_t)bg[2 + sub * 4 + l4] | ((qhg << (8 - 2 * l4)) & 0x300u);
+            const uint32_t sgg = bg[34 + sub * 4 + l4];
+            const float dlg = dg * (0.5f + (float)((bg[74 + sub] >> (4 * (l4 >> 1))) & 0xFu)) * 0.25f;
+            const uint64_t gg = kInkIq2SGrid[gig];
+
+            const float du = f16_to_f32(ld16_u(bu));
+            const uint32_t qhu = bu[66 + sub];
+            const uint32_t giu = (uint32_t)bu[2 + sub * 4 + l4] | ((qhu << (8 - 2 * l4)) & 0x300u);
+            const uint32_t sgu = bu[34 + sub * 4 + l4];
+            const float dlu = du * (0.5f + (float)((bu[74 + sub] >> (4 * (l4 >> 1))) & 0xFu)) * 0.25f;
+            const uint64_t gu = kInkIq2SGrid[giu];
+
+            const uint32_t wg0 = ink_apply_signs4((uint32_t)gg, sgg & 0xFu);
+            const uint32_t wg1 = ink_apply_signs4((uint32_t)(gg >> 32), sgg >> 4);
+            const uint32_t wu0 = ink_apply_signs4((uint32_t)gu, sgu & 0xFu);
+            const uint32_t wu1 = ink_apply_signs4((uint32_t)(gu >> 32), sgu >> 4);
+            ga = fmaf(dlg * xd, (float)dp4a_i8(wg1, x2.y, dp4a_i8(wg0, x2.x, 0)), ga);
+            ua = fmaf(dlu * xd, (float)dp4a_i8(wu1, x2.y, dp4a_i8(wu0, x2.x, 0)), ua);
+        }
+    } else if (gtype == 18u) {  // IQ3_XXS: 256 elems = 98 B
+        for (int b = 0; b < (K >> 8); ++b) {
+            const uint8_t* bg = rg + (size_t)b * 98u;
+            const uint8_t* bu = ru + (size_t)b * 98u;
+            const InkQ8_1_G32& xb = xq[b * 8 + sub];
+            const uint2 x2 = *reinterpret_cast<const uint2*>(xb.qs + in32);
+            const float xd = xb.d;
+
+            const float dg = f16_to_f32(ld16_u(bg));
+            const uint32_t ag = ld32_u(bg + 66 + sub * 4);
+            const float dlg = dg * (0.5f + (float)(ag >> 28)) * 0.5f;
+            const uint32_t s7g = (ag >> (7 * l4)) & 127u;
+            const uint32_t sng = s7g | ((uint32_t)(__popc(s7g) & 1) << 7);
+            const uint32_t g1g = kInkIq3XxsGrid[bg[2 + sub * 8 + 2 * l4 + 0]];
+            const uint32_t g2g = kInkIq3XxsGrid[bg[2 + sub * 8 + 2 * l4 + 1]];
+
+            const float du = f16_to_f32(ld16_u(bu));
+            const uint32_t au = ld32_u(bu + 66 + sub * 4);
+            const float dlu = du * (0.5f + (float)(au >> 28)) * 0.5f;
+            const uint32_t s7u = (au >> (7 * l4)) & 127u;
+            const uint32_t snu = s7u | ((uint32_t)(__popc(s7u) & 1) << 7);
+            const uint32_t g1u = kInkIq3XxsGrid[bu[2 + sub * 8 + 2 * l4 + 0]];
+            const uint32_t g2u = kInkIq3XxsGrid[bu[2 + sub * 8 + 2 * l4 + 1]];
+
+            int8_t wgv[8], wuv[8];
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int8_t v1g = (int8_t)((g1g >> (8 * k)) & 0xFFu);
+                const int8_t v2g = (int8_t)((g2g >> (8 * k)) & 0xFFu);
+                wgv[k]     = ((sng >> k) & 1u) ? (int8_t)(-v1g) : v1g;
+                wgv[k + 4] = ((sng >> (k + 4)) & 1u) ? (int8_t)(-v2g) : v2g;
+                const int8_t v1u = (int8_t)((g1u >> (8 * k)) & 0xFFu);
+                const int8_t v2u = (int8_t)((g2u >> (8 * k)) & 0xFFu);
+                wuv[k]     = ((snu >> k) & 1u) ? (int8_t)(-v1u) : v1u;
+                wuv[k + 4] = ((snu >> (k + 4)) & 1u) ? (int8_t)(-v2u) : v2u;
+            }
+            const uint32_t wg0 = gguf_pack4_i8(wgv[0], wgv[1], wgv[2], wgv[3]);
+            const uint32_t wg1 = gguf_pack4_i8(wgv[4], wgv[5], wgv[6], wgv[7]);
+            const uint32_t wu0 = gguf_pack4_i8(wuv[0], wuv[1], wuv[2], wuv[3]);
+            const uint32_t wu1 = gguf_pack4_i8(wuv[4], wuv[5], wuv[6], wuv[7]);
+            int32_t ig = dp4a_i8(wg1, x2.y, dp4a_i8(wg0, x2.x, 0));
+            int32_t iu = dp4a_i8(wu1, x2.y, dp4a_i8(wu0, x2.x, 0));
+            ig += __shfl_xor_sync(0xFFFFFFFFu, ig, 2);
+            ig += __shfl_xor_sync(0xFFFFFFFFu, ig, 1);
+            iu += __shfl_xor_sync(0xFFFFFFFFu, iu, 2);
+            iu += __shfl_xor_sync(0xFFFFFFFFu, iu, 1);
+            if (l4 == 0) {
+                ga = fmaf(dlg * xd, (float)ig, ga);
+                ua = fmaf(dlu * xd, (float)iu, ua);
+            }
+        }
+    } else {
+        return false;
+    }
+
+    ga_out = warp_sum(ga);
+    ua_out = warp_sum(ua);
+    return true;
+}
+
 template <int MAX_M, int GT = 0>
 __global__ void __launch_bounds__(128) k_ink_moe_gu_gguf_dp4a(
     const uint8_t* __restrict__ sec4_base,
@@ -1201,6 +1417,15 @@ __global__ void __launch_bounds__(128) k_ink_moe_gu_gguf_dp4a(
             xf_ptrs[m] = x_f32  + (size_t)ti * kInkHidden;
         }
         float ga[MAX_M] = {}, ua[MAX_M] = {};
+        if constexpr (MAX_M == 1) {
+            if (ink_gguf_row_dot_iq_pair_m1(gtype, rg, ru, xq_ptrs[0], kInkHidden, lane, ga[0], ua[0])) {
+                if (lane == 0) {
+                    h_out[(size_t)(beg + k0) * kInkInter + f] =
+                        situ_f32(ga[0] * hdr->gate_scale, ua[0] * hdr->up_scale);
+                }
+                continue;
+            }
+        }
         ink_gguf_row_dot_multi<MAX_M>(gtype, rg, xq_ptrs, xf_ptrs, n_e, kInkHidden, lane, ga);
         ink_gguf_row_dot_multi<MAX_M>(gtype, ru, xq_ptrs, xf_ptrs, n_e, kInkHidden, lane, ua);
         if (lane == 0) {
