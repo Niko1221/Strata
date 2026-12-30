@@ -8085,6 +8085,9 @@ void ArenaExpertSource::close() {
     base_ = nullptr;
     blobs_ = 0;
     n_expert_ = 0;
+#if defined(STRATA_Q4_LITE)
+    pinned_bytes_ = 0;
+#endif
 }
 
 void ArenaExpertSource::prefetch(int64_t layer, int64_t expert) {

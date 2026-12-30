@@ -16480,6 +16480,40 @@ int main(int argc, char** argv) {
             (void) pf;
             rss_probe("after the prefetch hints");
         }
+#if defined(STRATA_Q4_LITE)
+        // B12: once 100% of experts are GPU-resident, release the redundant 11-20 GiB host RAM expert arena
+        // (and its pinned pages) and bind a zero-RSS lazy mapped FileExpertSource fallback for any later elastic
+        // vision / --vram-elastic / --kv-grow / prefill-borrow refill (STRATA_KEEP_RESIDENT_ARENA=1 opts out).
+        {
+            const char* keep_res_env = ::strata::program::RuntimeConfig::value("STRATA_KEEP_RESIDENT_ARENA");
+            const bool keep_res_arena = keep_res_env != nullptr && keep_res_env[0] != '\0' && keep_res_env[0] != '0';
+            if (!keep_res_arena && srcp == &arena_src && resident == g.n_layers * g.n_expert &&
+                o.shared_expert_arena.empty() && !peer.valid() && drive.d.remote_count == 0 &&
+                !fs_ahead && !la_stats) {
+                src.set_gguf(o.native_preset);
+                std::string fb_err;
+                if (src.open(o.pack, g.n_layers, g.n_expert, fb_err)) {
+                    const uint64_t freed_arena = (uint64_t) strata::kernels::cpu::expert_layout().total;
+                    const uint64_t freed_pinned = arena_src.pinned_arena_bytes();
+                    srcp = &src;
+                    drive.d.src = srcp;
+                    if (drive.l3_arena != nullptr) {
+                        drive.l3_arena = nullptr;
+                        drive.l3_src = &src;
+                    }
+                    arena_src.close();
+                    strata::core::pin_note_arena(0);
+                    strata::core::release_free_heap();
+                    std::fprintf(stderr, "strata generate: B12: 100%% of experts (%lld/%lld) are GPU-resident; "
+                                         "released %.2f GiB redundant host RAM arena (%.2f GiB pinned) with lazy file fallback "
+                                         "(STRATA_KEEP_RESIDENT_ARENA=1 keeps it)\n",
+                                 (long long) resident, (long long) (g.n_layers * g.n_expert),
+                                 (double) freed_arena / 1073741824.0, (double) freed_pinned / 1073741824.0);
+                    rss_probe("after B12 arena release");
+                }
+            }
+        }
+#endif
         for (auto& st : stages) {   // layer split across GPUs: the same table on every device
             const strata::core::OnDevice on(st->dev);
             if (cudaMalloc((void**) &st->d_res, host_res.size() * sizeof(int32_t)) != cudaSuccess ||
