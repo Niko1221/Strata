@@ -187,6 +187,13 @@ public:
     /// full - **it never evicts**, because eviction policy is a measured question (`R4.1`'s LFU-decay vs LRU
     /// sweep) and a placeholder policy would set the hit rate that everything downstream is then sized against.
     int32_t admit(int64_t layer, int64_t expert);
+#ifdef STRATA_Q4_LITE
+
+    /// Publish a whole residency table after its slot copies have completed (deterministic request-scoped tier, #12179).
+    void set_residency(const std::vector<int32_t>& res) {
+        if (res.size() == residency_.size()) residency_ = res;
+    }
+#endif
 
     /// Publish a same-layer replacement after its slot copy has completed.
     void replace(int64_t layer, int32_t old_expert, int32_t new_expert) {
