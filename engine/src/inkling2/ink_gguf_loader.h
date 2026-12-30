@@ -1106,7 +1106,7 @@ struct GgufAdapter {
         return true;
     }
 
-    bool read_expert_body(size_t dir_index, int n_experts, std::vector<uint8_t>& out, std::string& err) const {
+    bool read_expert_body_into(size_t dir_index, int n_experts, uint8_t* dst, size_t dst_cap, std::string& err) const {
         if (dir_index >= expert_dir.size()) {
             err = "GGUF: expert dir_index out of bounds";
             return false;
@@ -1114,12 +1114,15 @@ struct GgufAdapter {
         const int il = static_cast<int>(dir_index) / n_experts;
         const int e  = static_cast<int>(dir_index) % n_experts;
         const auto& lm = layers[il];
-        out.assign(lm.body_bytes, 0);
+        if (!dst || dst_cap < lm.body_bytes) {
+            err = "GGUF: expert destination buffer too small";
+            return false;
+        }
 
         if (lm.is_nvfp4_to_sf4) {
             // Zero-requantization bit-exact repack GGUF NVFP4 -> canonical .strata v1.1 SF4 (interleaved even=gate, odd=up)
             float hdr[4] = {lm.gate_scale[e], 1.0f, lm.dn_scale[e], 1.0f};
-            std::memcpy(out.data(), hdr, 16);
+            std::memcpy(dst, hdr, 16);
             const size_t D = static_cast<size_t>(lm.hidden);
             const size_t F = static_cast<size_t>(lm.inter);
             const size_t src_gu_row_b = (D / 64) * 36;
@@ -1130,7 +1133,7 @@ struct GgufAdapter {
                 : (lm.up_base + static_cast<size_t>(e) * lm.up_stride);
             const uint8_t* d_src = lm.dn_base + static_cast<size_t>(e) * lm.dn_stride;
 
-            uint8_t* w13_p = out.data() + 16;
+            uint8_t* w13_p = dst + 16;
             uint8_t* w13_s = w13_p + (2 * F) * (D / 2);
             for (size_t j = 0; j < F; ++j) {
                 gguf_detail::repack_gguf_nvfp4_row_to_sf4(
@@ -1145,7 +1148,7 @@ struct GgufAdapter {
                     static_cast<int64_t>(D));
             }
 
-            uint8_t* w2_p = out.data() + lm.dn_offset;
+            uint8_t* w2_p = dst + lm.dn_offset;
             uint8_t* w2_s = w2_p + D * (F / 2);
             for (size_t r = 0; r < D; ++r) {
                 gguf_detail::repack_gguf_nvfp4_row_to_sf4(
@@ -1171,19 +1174,29 @@ struct GgufAdapter {
         hdr.up_scale   = lm.up_scale[e];
         hdr.dn_scale   = lm.dn_scale[e];
         hdr.reserved   = 0u;
-        std::memcpy(out.data(), &hdr, sizeof(hdr));
+        std::memcpy(dst, &hdr, sizeof(hdr));
 
         if (lm.is_fused_gu) {
-            std::memcpy(out.data() + 32, lm.gu_base + static_cast<size_t>(e) * lm.gu_stride, lm.gu_stride);
+            std::memcpy(dst + 32, lm.gu_base + static_cast<size_t>(e) * lm.gu_stride, lm.gu_stride);
         } else {
-            std::memcpy(out.data() + 32, lm.gu_base + static_cast<size_t>(e) * lm.gu_stride, lm.gu_stride);
-            std::memcpy(out.data() + 32 + lm.gu_stride, lm.up_base + static_cast<size_t>(e) * lm.up_stride, lm.up_stride);
+            std::memcpy(dst + 32, lm.gu_base + static_cast<size_t>(e) * lm.gu_stride, lm.gu_stride);
+            std::memcpy(dst + 32 + lm.gu_stride, lm.up_base + static_cast<size_t>(e) * lm.up_stride, lm.up_stride);
         }
-        std::memcpy(out.data() + lm.dn_offset, lm.dn_base + static_cast<size_t>(e) * lm.dn_stride, lm.dn_stride);
+        std::memcpy(dst + lm.dn_offset, lm.dn_base + static_cast<size_t>(e) * lm.dn_stride, lm.dn_stride);
         strata::core::release_mapped_pages(lm.gu_base + static_cast<size_t>(e) * lm.gu_stride, lm.gu_stride);
         if (!lm.is_fused_gu) strata::core::release_mapped_pages(lm.up_base + static_cast<size_t>(e) * lm.up_stride, lm.up_stride);
         strata::core::release_mapped_pages(lm.dn_base + static_cast<size_t>(e) * lm.dn_stride, lm.dn_stride);
         return true;
+    }
+
+    bool read_expert_body(size_t dir_index, int n_experts, std::vector<uint8_t>& out, std::string& err) const {
+        if (dir_index >= expert_dir.size()) {
+            err = "GGUF: expert dir_index out of bounds";
+            return false;
+        }
+        const int il = static_cast<int>(dir_index) / n_experts;
+        out.resize(layers[il].body_bytes);
+        return read_expert_body_into(dir_index, n_experts, out.data(), out.size(), err);
     }
 };
 

@@ -2321,22 +2321,149 @@ struct InkCudaModel {
             layer_has_host[il] = false; layer_has_peer[il] = false;
         }
 
+        // Double-buffered pinned staging for fast GGUF all-VRAM mono-GPU upload (eliminates 9 GB zero-fill + 3072 sync pageable H2D copies).
+        const bool fast_gguf_upload = (!ls_active && !ep2_active && !tier_mode && mf.kind == ::ink2::ModelSourceKind::Gguf);
+        uint8_t* h_stage[2] = {nullptr, nullptr};
+        size_t stage_cap = 0;
+        cudaStream_t upload_st = nullptr;
+        cudaEvent_t ev_stage[2] = {nullptr, nullptr};
+        bool ev_armed[2] = {false, false};
+        auto cleanup_fast_upload = [&]() {
+            if (upload_st) { cudaStreamSynchronize(upload_st); }
+            for (int b = 0; b < 2; ++b) {
+                if (ev_stage[b]) { cudaEventDestroy(ev_stage[b]); ev_stage[b] = nullptr; }
+                if (h_stage[b]) { cudaFreeHost(h_stage[b]); h_stage[b] = nullptr; }
+            }
+            if (upload_st) { cudaStreamDestroy(upload_st); upload_st = nullptr; }
+        };
+        if (fast_gguf_upload) {
+            const int E_all = man.c.n_experts;
+            for (int il = 0; il < man.c.n_phys; ++il) {
+                size_t lb = 0;
+                for (int r = 0; r < E_all; ++r) lb += eff_bytes[il * E_all + r];
+                if (lb > stage_cap) stage_cap = lb;
+            }
+            if (stage_cap > 0) {
+                INK_CK(cudaSetDevice(primary_gpu));
+                if (cudaStreamCreateWithFlags(&upload_st, cudaStreamNonBlocking) == cudaSuccess &&
+                    cudaEventCreateWithFlags(&ev_stage[0], cudaEventDisableTiming) == cudaSuccess &&
+                    cudaEventCreateWithFlags(&ev_stage[1], cudaEventDisableTiming) == cudaSuccess &&
+                    cudaHostAlloc(&h_stage[0], stage_cap, cudaHostAllocDefault) == cudaSuccess &&
+                    cudaHostAlloc(&h_stage[1], stage_cap, cudaHostAllocDefault) == cudaSuccess) {
+                    // Ready
+                } else {
+                    (void)cudaGetLastError();
+                    cleanup_fast_upload();
+                }
+            }
+        }
+        const bool use_fast_gguf_loop = (h_stage[0] && h_stage[1] && upload_st);
+
         // Process layer-by-layer: sequential file read, then multi-threaded CPU repack for any exotic GGUF->SF4 experts!
         for (int il = 0; il < man.c.n_phys; ++il) {
             const int E = man.c.n_experts;
-            std::vector<std::vector<uint8_t>> layer_bodies(E);
             std::vector<uint32_t> layer_dn_off(E, 0);
             std::vector<uint8_t> layer_gu_code(E, 0), layer_dn_code(E, 0);
             bool any_repack = false;
+            bool all_gpu0 = true;
             for (int r = 0; r < E; ++r) {
                 const int di = il * E + r;
                 if (need_sf4_repack[di]) any_repack = true;
+                if (target_tier[di] != 0) all_gpu0 = false;
             }
+            auto mark_info = [](InkLayerMoeInfo& mi, uint8_t gu_code, uint8_t dn_code) {
+                if ((gu_code == FMT_SF4 || gu_code == FMT_MX8) && dn_code != gu_code) mi.mixed_gu_dn = true;
+                if (gu_code == FMT_SF4)           mi.has_sf4  = true;
+                else if (gu_code == FMT_MX8)      mi.has_mx8  = true;
+                else if (gu_code == FMT_GGUF_RAW) mi.has_gguf = true;
+                else {
+                    mi.has_sk = true;
+                    if (gu_code < 32) mi.sk_gu_mask |= (1u << gu_code);
+                }
+                if (dn_code != FMT_SF4 && dn_code != FMT_MX8 && dn_code != FMT_GGUF_RAW && dn_code < 32) {
+                    mi.has_sk = true;
+                    mi.sk_dn_mask |= (1u << dn_code);
+                }
+            };
+            if (use_fast_gguf_loop && !any_repack && all_gpu0 && E > 0) {
+                const int b = il & 1;
+                if (ev_armed[b]) {
+                    INK_CK(cudaEventSynchronize(ev_stage[b]));
+                    ev_armed[b] = false;
+                }
+                const size_t base_off = dst_off[il * E];
+                const size_t layer_bytes = (dst_off[il * E + E - 1] + eff_bytes[il * E + E - 1]) - base_off;
+                uint8_t* stage = h_stage[b];
+                std::atomic<int> next_r{0};
+                std::atomic<bool> par_ok{true};
+                std::mutex err_mu;
+                std::string par_err;
+                const unsigned n_thr = std::max(1u, std::min<unsigned>(16u, std::thread::hardware_concurrency()));
+                std::vector<std::thread> workers;
+                workers.reserve(n_thr);
+                for (unsigned t = 0; t < n_thr; ++t) {
+                    workers.emplace_back([&]() {
+                        while (true) {
+                            const int r = next_r.fetch_add(1, std::memory_order_relaxed);
+                            if (r >= E || !par_ok.load(std::memory_order_relaxed)) break;
+                            const int di = il * E + r;
+                            const auto& e = dir[di];
+                            const size_t rel = dst_off[di] - base_off;
+                            std::string lerr;
+                            if (!mf.read_expert_body_into(di, stage + rel, eff_bytes[di], lerr)) {
+                                std::lock_guard<std::mutex> lk(err_mu);
+                                par_ok.store(false, std::memory_order_relaxed);
+                                if (par_err.empty()) par_err = lerr;
+                                break;
+                            }
+                            layer_dn_off[r] = e.dn_offset;
+                            layer_gu_code[r] = e.gu_code_id;
+                            layer_dn_code[r] = e.dn_code_id;
+                        }
+                    });
+                }
+                for (auto& w : workers) w.join();
+                if (!par_ok.load()) { cleanup_fast_upload(); err = par_err; return false; }
+
+                INK_CK(cudaMemcpyAsync(d_sec4 + base_off, stage, layer_bytes, cudaMemcpyHostToDevice, upload_st));
+                INK_CK(cudaEventRecord(ev_stage[b], upload_st));
+                ev_armed[b] = true;
+
+                for (int r = 0; r < E; ++r) {
+                    const int di = il * E + r;
+                    const auto& e = dir[di];
+                    const int key = il * E + e.expert_id;
+                    InkExpertDev d0{}, d1{};
+                    d0.dn_off = d1.dn_off = layer_dn_off[r];
+                    d0.gu_code = d1.gu_code = layer_gu_code[r];
+                    d0.dn_code = d1.dn_code = layer_dn_code[r];
+                    d0.body_off = dst_off[di]; d0.tier = 0;
+                    d1.body_off = 0;           d1.tier = 3;
+                    mark_info(moe_info[il], layer_gu_code[r], layer_dn_code[r]);
+                    h_exp0[key] = d0;
+                    h_exp1[key] = d1;
+                }
+                if (moe_info[il].has_gguf) {
+                    uint32_t gt = 0, dt = 0; bool uni = true, first = true;
+                    for (int r = 0; r < E; ++r) {
+                        const int di = il * E + r;
+                        const size_t rel = dst_off[di] - base_off;
+                        if (layer_gu_code[r] != FMT_GGUF_RAW || eff_bytes[di] < sizeof(InkGgufExpertHeader)) { uni = false; break; }
+                        InkGgufExpertHeader gh{};
+                        std::memcpy(&gh, stage + rel, sizeof(gh));
+                        if (first) { gt = gh.gu_type; dt = gh.dn_type; first = false; }
+                        else if (gh.gu_type != gt || gh.dn_type != dt) { uni = false; break; }
+                    }
+                    if (uni && !first) { moe_info[il].gguf_gu_t = gt; moe_info[il].gguf_dn_t = dt; }
+                }
+                continue;
+            }
+            std::vector<std::vector<uint8_t>> layer_bodies(E);
             if (any_repack) {
                 std::vector<std::vector<uint8_t>> raw_bodies(E);
                 for (int r = 0; r < E; ++r) {
                     const int di = il * E + r;
-                    if (!mf.read_expert_body(di, raw_bodies[r], err)) return false;
+                    if (!mf.read_expert_body(di, raw_bodies[r], err)) { cleanup_fast_upload(); return false; }
                 }
                 std::atomic<int> next_r{0};
                 std::atomic<bool> par_ok{true};
@@ -2376,12 +2503,12 @@ struct InkCudaModel {
                     });
                 }
                 for (auto& w : workers) w.join();
-                if (!par_ok.load()) { err = par_err; return false; }
+                if (!par_ok.load()) { cleanup_fast_upload(); err = par_err; return false; }
             } else {
                 for (int r = 0; r < E; ++r) {
                     const int di = il * E + r;
                     const auto& e = dir[di];
-                    if (!mf.read_expert_body(di, layer_bodies[r], err)) return false;
+                    if (!mf.read_expert_body(di, layer_bodies[r], err)) { cleanup_fast_upload(); return false; }
                     layer_dn_off[r] = e.dn_offset;
                     layer_gu_code[r] = e.gu_code_id;
                     layer_dn_code[r] = e.dn_code_id;
@@ -2389,20 +2516,6 @@ struct InkCudaModel {
             }
 
             // Upload layer's experts to owning GPU stage / EP2 / Host hybrid (updating PR#6593 sk_gu_mask / sk_dn_mask!)
-            auto mark_info = [](InkLayerMoeInfo& mi, uint8_t gu_code, uint8_t dn_code) {
-                if ((gu_code == FMT_SF4 || gu_code == FMT_MX8) && dn_code != gu_code) mi.mixed_gu_dn = true;
-                if (gu_code == FMT_SF4)           mi.has_sf4  = true;
-                else if (gu_code == FMT_MX8)      mi.has_mx8  = true;
-                else if (gu_code == FMT_GGUF_RAW) mi.has_gguf = true;
-                else {
-                    mi.has_sk = true;
-                    if (gu_code < 32) mi.sk_gu_mask |= (1u << gu_code);
-                }
-                if (dn_code != FMT_SF4 && dn_code != FMT_MX8 && dn_code != FMT_GGUF_RAW && dn_code < 32) {
-                    mi.has_sk = true;
-                    mi.sk_dn_mask |= (1u << dn_code);
-                }
-            };
             const int own_s = ls_active ? layer_owner[il] : 0;
             const int own_gpu = ls_active ? stage_gpu[own_s] : primary_gpu;
             uint8_t* own_sec4 = ls_active ? stage_d_sec4[own_s] : d_sec4;
@@ -2465,6 +2578,7 @@ struct InkCudaModel {
                 if (uni && !first) { moe_info[il].gguf_gu_t = gt; moe_info[il].gguf_dn_t = dt; }
             }
         }
+        cleanup_fast_upload();
         INK_CK(cudaSetDevice(primary_gpu));
         if (n_host_experts > 0) {
             hybrid.start_workers(cpu_threads);
