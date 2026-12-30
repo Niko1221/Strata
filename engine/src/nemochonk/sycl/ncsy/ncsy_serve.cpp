@@ -165,12 +165,12 @@ double pipe_slice_ms() {
     return ms;
 }
 
-// Opt-in solo-decode DMTP-5 in --parallel > 1 mode (NCSY_SOLO_MTP=1, default OFF).
+// Solo-decode DMTP-5 in --parallel > 1 mode (default ON when DMTP-5 drafter is loaded; NCSY_SOLO_MTP=0 opts out).
 // Uses DMTP-5 whenever exactly 1 slot is decoding (B == 1) and seamlessly falls back to batched decode for B >= 2.
 bool solo_mtp_enabled() {
     static const bool on = []() {
         const char* v = std::getenv("NCSY_SOLO_MTP");
-        return v != nullptr && std::atoi(v) != 0;
+        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
     }();
     return on;
 }
@@ -1113,7 +1113,7 @@ int run_serve_multi(Engine& e0, Engine* e1, const ServeOpts& so, int num_slots) 
     std::printf("READY %d stop multi=%d\n", max_ctx, num_slots);
     std::fflush(stdout);
     if (solo_mtp) {
-        std::fprintf(stderr, "[ncsy] solo-decode DMTP-5 enabled in multi-slot serve (NCSY_SOLO_MTP=1)\n");
+        std::fprintf(stderr, "[ncsy] solo-decode DMTP-5 active in multi-slot serve (default ON; NCSY_SOLO_MTP=0 to disable)\n");
         std::fflush(stderr);
     }
 
