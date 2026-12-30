@@ -139,6 +139,15 @@ public:
     uint64_t physical_memory_bytes() const;      // Total host unified memory (hw.memsize)
     uint64_t recommended_working_set() const;
     uint64_t max_buffer_length() const;
+#if defined(STRATA_Q4_LITE)
+    uint64_t device_allocated_bytes() const;     // MTLDevice.currentAllocatedSize
+    // #12554: register a reclaimer invoked on Metal allocation failure or IOGPU kIOReturnNoMemory / kIOReturnNoResources
+    // to evict unused buffer-pool / arena allocations and retry gracefully instead of aborting.
+    using OomReclaimer = uint64_t (*)(void* user, size_t need_bytes);
+    void set_oom_reclaimer(OomReclaimer fn, void* user = nullptr);
+    uint64_t reclaim_iogpu_memory(size_t need_bytes);
+    uint64_t oom_recoveries() const { return oom_recoveries_; }
+#endif
     // Keeps the GPU out of its low-clock idle state while dispatches keep coming (DS4_KEEPALIVE=1).
     void start_keepalive();
     // Pauses/resumes the #6078 idle GPU keep-alive (window.cpp stream_release/stream_refill: do not re-wire
@@ -310,6 +319,12 @@ private:
     SegTiming seg_tm_;
     int cut_period_ = 0;
     bool safe_math_locked_ = false;
+#if defined(STRATA_Q4_LITE)
+    OomReclaimer oom_reclaimer_ = nullptr;
+    void* oom_reclaimer_user_ = nullptr;
+    uint64_t oom_recoveries_ = 0;
+    bool oom_reclaim_busy_ = false;
+#endif
 };
 
 double now_s();                                  // monotonic wall clock (seconds)

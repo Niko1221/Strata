@@ -80,7 +80,12 @@ namespace strata::gpu { void* host_view(const void* device_pointer); }
 #include <thread>
 #include <vector>
 
-namespace strata::gpu { uint64_t purge_device_allocations(size_t min_bytes); }   // metal/src/gpu/runtime.cpp
+namespace strata::gpu {
+uint64_t purge_device_allocations(size_t min_bytes);   // metal/src/gpu/runtime.cpp
+#if defined(STRATA_Q4_LITE)
+void set_oom_reclaimer(uint64_t (*fn)(void*, size_t), void* user);
+#endif
+}  // namespace strata::gpu
 
 namespace {
 std::string engine_msl_dir() { return strata_metal::resource("STRATA_METAL_ENGINE_KERNELS", "engine-msl", STRATA_METAL_ENGINE_KERNELS_DEFAULT); }
@@ -1416,6 +1421,26 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     }
     if (!f_.open(shard1, err)) return false;
     cx_ = std::make_unique<mtl::Context>();
+#if defined(STRATA_Q4_LITE)
+    {
+        auto reclaim_cb = [](void* u, size_t need) -> uint64_t {
+            Window* w = static_cast<Window*>(u);
+            uint64_t freed = strata::gpu::purge_device_allocations(1u << 20);
+            if (w->st_ && w->st_->ready()) {
+                const uint64_t ask = std::max<uint64_t>(need, 2ull << 30);
+                freed += w->st_->shrink(ask);
+                if (freed < ask) freed += w->st_->shed_prompt_band();
+            }
+            if (freed == 0 && !w->stream_) {
+                w->resident_purge();
+                freed += strata::gpu::purge_device_allocations(64u << 10);
+            }
+            return freed;
+        };
+        cx_->set_oom_reclaimer(reclaim_cb, this);
+        strata::gpu::set_oom_reclaimer(reclaim_cb, this);
+    }
+#endif
     if (const auto it = f_.meta_str.find("qwen4exp.strata_experts"); it != f_.meta_str.end()) {
         sx_on_ = true;
         uint64_t dense_bytes = 0;
@@ -3987,6 +4012,8 @@ void Window::stepprof(const std::vector<mtl::Dispatch>& ds, int Tn) {
 
 Window::~Window() {
 #if defined(STRATA_Q4_LITE)
+    strata::gpu::set_oom_reclaimer(nullptr, nullptr);
+    if (cx_) cx_->set_oom_reclaimer(nullptr, nullptr);
     if (sx_st_) sx_st_->report(stderr);
 #endif
     df2_free();
