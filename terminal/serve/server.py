@@ -7556,6 +7556,9 @@ class Service:
         threading.Thread(target=loop, daemon=True).start()
 
     # ---- Z1: idle 2s speculative warmup of last client's system prompt + formatted history ----
+    def _warmup_lock(self):
+        return getattr(self, "status_lock", None) or contextlib.nullcontext()
+
     def record_warmup_prompt(self, prompt_ids: list[int] | tuple[int, ...] | None, *,
                              has_images: bool = False, already_warm_gen: int | None = None) -> None:
         """Z1: remember the last client's system prompt + formatted history tokens for idle speculative warmup.
@@ -7563,26 +7566,33 @@ class Service:
         never replays a stale prompt or text-only placeholder IDs over cached vision embeddings. Changing the
         remembered token IDs also invalidates any prior warm marker (even when the new prompt has the same length)
         until `mark_warmup_prompt_warm` (or explicit `already_warm_gen`) confirms it is warm."""
-        if has_images or not prompt_ids or len(prompt_ids) < 16:
-            self._last_warmup_prompt = None
-            self._last_warmup_gen = None
-            self._last_warmed_len = None
-            return
-        new_prompt = list(prompt_ids)
-        if new_prompt != self._last_warmup_prompt:
-            self._last_warmup_prompt = new_prompt
-            self._last_warmup_gen = None
-            self._last_warmed_len = None
-        if already_warm_gen is not None:
-            self._last_warmup_gen = already_warm_gen
-            self._last_warmed_len = len(new_prompt)
+        with self._warmup_lock():
+            if has_images or not prompt_ids or len(prompt_ids) < 16:
+                self._last_warmup_prompt = None
+                self._last_warmup_gen = None
+                self._last_warmed_len = None
+                return
+            new_prompt = list(prompt_ids)
+            if new_prompt != self._last_warmup_prompt:
+                self._last_warmup_prompt = new_prompt
+                self._last_warmup_gen = None
+                self._last_warmed_len = None
+            if already_warm_gen is not None:
+                self._last_warmup_gen = already_warm_gen
+                self._last_warmed_len = len(new_prompt)
 
     def mark_warmup_prompt_warm(self, prompt_ids: list[int] | tuple[int, ...] | None, gen: int) -> None:
         """Z1: mark the remembered text-only prompt warm on `gen` once the first engine token arrives, so a
-        client cancel mid-prefill can still be warmed while idle, whereas a completed prefill will not be re-run."""
-        if self._last_warmup_prompt is not None and prompt_ids and len(prompt_ids) >= 16:
-            self._last_warmup_gen = gen
-            self._last_warmed_len = len(prompt_ids)
+        client cancel mid-prefill can still be warmed while idle, whereas a completed prefill will not be re-run.
+        Verifies `prompt_ids` matches the currently remembered prompt so an out-of-order parallel completion cannot
+        falsely mark a newer same-length prompt warm."""
+        if not prompt_ids or len(prompt_ids) < 16:
+            return
+        want = list(prompt_ids)
+        with self._warmup_lock():
+            if self._last_warmup_prompt == want:
+                self._last_warmup_gen = gen
+                self._last_warmed_len = len(want)
 
     def _cancel_idle_warmup(self) -> None:
         """Z1: immediately cancel any in-flight speculative warmup when a real request arrives."""
@@ -7595,11 +7605,14 @@ class Service:
         run a cancellable 4-token speculative warmup to prefill system prompt + history and warm decode kernels."""
         if not getattr(self, "idle_warmup_enabled", False) or getattr(self, "idle_warmup_s", 0.0) <= 0:
             return "disabled"
-        prompt = getattr(self, "_last_warmup_prompt", None)
+        with self._warmup_lock():
+            prompt = getattr(self, "_last_warmup_prompt", None)
+            warmed_gen = getattr(self, "_last_warmup_gen", None)
+            warmed_len = getattr(self, "_last_warmed_len", None)
         if not prompt or not self.loaded():
             return "nothing"
         cur_gen = getattr(self.engine, "gen", 0)
-        if getattr(self, "_last_warmup_gen", None) == cur_gen and getattr(self, "_last_warmed_len", None) == len(prompt):
+        if warmed_gen == cur_gen and warmed_len == len(prompt):
             return "already_warm"
         t_now = time.time() if now is None else now
         if t_now - (getattr(self, "last_request_at", 0.0) or 0.0) < self.idle_warmup_s:
@@ -7618,8 +7631,10 @@ class Service:
             for _ in gen:
                 if cancel.is_set():
                     return "cancelled"
-            self._last_warmup_gen = cur_gen
-            self._last_warmed_len = len(prompt)
+            with self._warmup_lock():
+                if self._last_warmup_prompt == prompt and getattr(self.engine, "gen", 0) == cur_gen:
+                    self._last_warmup_gen = cur_gen
+                    self._last_warmed_len = len(prompt)
             return "warmed"
         except Exception:  # noqa: BLE001 - warmup never crashes the server
             return "error"

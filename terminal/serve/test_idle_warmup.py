@@ -110,18 +110,27 @@ class IdleWarmupTests(unittest.TestCase):
 
     def test_short_prompt_clears_stale_remembered_prompt(self):
         svc, eng = _make_service(gen=2)
-        prompt_a = list(range(100, 132))  # 32 IDs
-        prompt_b = list(range(200, 215))  # 15 IDs (< 16)
+        prompt_a = list(range(100, 132))   # 32 IDs
+        prompt_b15 = list(range(200, 215)) # 15 IDs (< 16)
+        prompt_b16 = list(range(200, 216)) # 16 IDs (exact threshold)
 
-        # A is recorded and canceled before its first token; then short B runs and reaches first token.
+        # A is recorded and canceled before its first token; then short B (15 IDs) runs and reaches first token.
         svc.record_warmup_prompt(prompt_a, has_images=False)
-        svc.record_warmup_prompt(prompt_b, has_images=False)
-        svc.mark_warmup_prompt_warm(prompt_b, gen=2)
-
-        # Stale A must not be replayed.
+        svc.record_warmup_prompt(prompt_b15, has_images=False)
+        svc.mark_warmup_prompt_warm(prompt_b15, gen=2)
         self.assertIsNone(svc._last_warmup_prompt)
         self.assertEqual(svc._run_idle_warmup_once(now=110.0), "nothing")
         self.assertEqual(eng.calls, [])
+
+        # At exactly 16 IDs, B is recorded and marked warm on first token.
+        svc.record_warmup_prompt(prompt_b16, has_images=False)
+        svc.mark_warmup_prompt_warm(prompt_b16, gen=2)
+        self.assertEqual(svc._run_idle_warmup_once(now=120.0), "already_warm")
+
+        # Empty / None prompt also clears remembered state cleanly.
+        svc.record_warmup_prompt([], has_images=False)
+        self.assertIsNone(svc._last_warmup_prompt)
+        self.assertEqual(svc._run_idle_warmup_once(now=130.0), "nothing")
 
     def test_same_length_different_prompt_invalidates_warm_marker(self):
         svc, eng = _make_service(gen=2)
@@ -133,12 +142,75 @@ class IdleWarmupTests(unittest.TestCase):
         svc.mark_warmup_prompt_warm(prompt_a, gen=2)
         self.assertEqual(svc._run_idle_warmup_once(now=110.0), "already_warm")
 
+        # Re-recording the exact same A on the same gen keeps it warm (no redundant rerun).
+        svc.record_warmup_prompt(prompt_a, has_images=False)
+        self.assertEqual(svc._run_idle_warmup_once(now=115.0), "already_warm")
+
         # Record different B of the same length and cancel before its first token -> warm marker invalidated.
         svc.record_warmup_prompt(prompt_b, has_images=False)
         self.assertEqual(svc._run_idle_warmup_once(now=120.0), "warmed")
         self.assertEqual(len(eng.calls), 1)
         self.assertEqual(eng.calls[0][0], prompt_b)
         self.assertEqual(svc._run_idle_warmup_once(now=130.0), "already_warm")
+
+    def test_parallel_out_of_order_mark_warm_does_not_mark_newer_same_length_prompt(self):
+        svc, eng = _make_service(gen=2)
+        prompt_a = list(range(100, 132))  # 32 IDs
+        prompt_b = list(range(400, 432))  # different 32 IDs (same length)
+
+        # A starts, then B starts concurrently and cancels before first token; A reaches first token afterward.
+        svc.record_warmup_prompt(prompt_a, has_images=False)
+        svc.record_warmup_prompt(prompt_b, has_images=False)
+        svc.mark_warmup_prompt_warm(prompt_a, gen=2)
+
+        # A's first token must NOT mark B warm.
+        self.assertEqual(svc._run_idle_warmup_once(now=110.0), "warmed")
+        self.assertEqual(len(eng.calls), 1)
+        self.assertEqual(eng.calls[0][0], prompt_b)
+        self.assertEqual(svc._run_idle_warmup_once(now=120.0), "already_warm")
+
+    def test_mid_warmup_prompt_replacement_is_not_falsely_marked_warm(self):
+        svc, eng = _make_service(gen=3)
+        prompt_a = list(range(100, 132))  # 32 IDs
+        prompt_b = list(range(500, 532))  # different 32 IDs
+
+        orig_generate = eng.generate
+
+        def generate_with_interleaved_record(prompt_ids, max_new, sampling, cancel):
+            for tok in orig_generate(prompt_ids, max_new, sampling, cancel):
+                yield tok
+            # Simulate a newer same-length prompt B being recorded just before warmup finishes.
+            if prompt_ids == prompt_a:
+                svc.record_warmup_prompt(prompt_b, has_images=False)
+
+        eng.generate = generate_with_interleaved_record
+        svc.record_warmup_prompt(prompt_a, has_images=False)
+        self.assertEqual(svc._run_idle_warmup_once(now=110.0), "warmed")
+        # B must NOT have been marked warm by A's warmup finishing -> next idle tick warms B once.
+        self.assertEqual(svc._run_idle_warmup_once(now=120.0), "warmed")
+        self.assertEqual(len(eng.calls), 2)
+        self.assertEqual(eng.calls[1][0], prompt_b)
+        self.assertEqual(svc._run_idle_warmup_once(now=130.0), "already_warm")
+
+    def test_multimodal_between_identical_text_prompts_clears_warm_state(self):
+        svc, eng = _make_service(gen=4)
+        prompt_a = list(range(100, 132))
+        prompt_mm = list(range(100, 150))
+
+        # Complete A on gen=4 -> warm.
+        svc.record_warmup_prompt(prompt_a, has_images=False)
+        svc.mark_warmup_prompt_warm(prompt_a, gen=4)
+        self.assertEqual(svc._run_idle_warmup_once(now=110.0), "already_warm")
+
+        # Multimodal turn runs and clears remembered prompt + warm marker.
+        svc.record_warmup_prompt(prompt_mm, has_images=True)
+        self.assertEqual(svc._run_idle_warmup_once(now=120.0), "nothing")
+
+        # Later, same A is sent and canceled mid-prefill -> KV was replaced by multimodal, so A warms once.
+        svc.record_warmup_prompt(prompt_a, has_images=False)
+        self.assertEqual(svc._run_idle_warmup_once(now=130.0), "warmed")
+        self.assertEqual(len(eng.calls), 1)
+        self.assertEqual(eng.calls[0][0], prompt_a)
 
 
 if __name__ == "__main__":
