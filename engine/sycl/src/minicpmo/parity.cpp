@@ -11,6 +11,8 @@
 #include <cmath>
 #include <cstring>
 #include <random>
+#include <numeric>
+#include <type_traits>
 
 namespace {
 using namespace strata::minicpmo;
@@ -29,6 +31,74 @@ struct Test {
         auto* p = arena.alloc<T>(values.size());
         q.memcpy(p, values.data(), values.size() * sizeof(T)).wait_and_throw();
         return p;
+    }
+
+    void routing() {
+        constexpr int rows = Draft::MaxStep;
+        constexpr int n = rows * Routes;
+        constexpr int stride = 128;
+        auto* cache = arena.alloc<uint8_t>((Experts + 1) * stride);
+        Workspace w{};
+        std::vector<float> scores(rows * (Experts + 1));
+        w.scores = arena.alloc<float>(scores.size());
+        w.weights = arena.alloc<float>(n);
+        w.slots = arena.alloc<int>(n);
+        w.entry = arena.alloc<int>(n);
+        w.groups = arena.alloc<int>(2);
+        w.starts = arena.alloc<int>(n + 1);
+        w.blobs = arena.alloc<unsigned long long>(n);
+        for (int m = 2; m <= rows; ++m) {
+            for (int test = 0; test < 3; ++test) {
+                for (int i = 0; i < int(scores.size()); ++i) {
+                    const int row = i / (Experts + 1), expert = i % (Experts + 1);
+                    // Equal scores, disjoint runs, then shared and unique hits.
+                    scores[i] = test == 0   ? 0.f
+                                : test == 1 ? float((expert + row * Top) % Experts) / 64.f
+                                            : sample() + (expert % 31 == 0 ? 1.f : 0.f);
+                }
+                q.memcpy(w.scores, scores.data(), scores.size() * sizeof(float));
+                route_window(q, w, cache, stride, m);
+                auto get = [&](auto* p, int count) {
+                    using T = std::remove_pointer_t<decltype(p)>;
+                    std::vector<T> a(count);
+                    q.memcpy(a.data(), p, count * sizeof(T)).wait_and_throw();
+                    return a;
+                };
+                const auto groups = get(w.groups, 1).front();
+                if (groups < Routes || groups > m * Routes) throw std::runtime_error("Bad route count");
+                auto ptr = get(w.blobs, groups);
+                auto starts = get(w.starts, groups + 1);
+                auto slots = get(w.slots, m * Routes);
+                auto token = get(w.entry, m * Routes);
+                std::vector<std::vector<int>> hits(Experts + 1);
+                std::vector<int> order;
+                for (int row = 0; row < m; ++row) {
+                    std::array<int, Experts> ids;
+                    std::iota(ids.begin(), ids.end(), 0);
+                    const auto* z = scores.data() + row * (Experts + 1);
+                    std::stable_sort(ids.begin(), ids.end(), [z](int a, int b) { return z[a] > z[b]; });
+                    for (int j = 0; j < Routes; ++j) {
+                        const int e = j == Top ? Experts : ids[j];
+                        if (hits[e].empty()) order.push_back(e);
+                        hits[e].push_back(row * Routes + j);
+                    }
+                }
+                if (int(order.size()) != groups || starts.front() != 0) throw std::runtime_error("Bad route groups");
+                int at = 0;
+                for (int i = 0; i < groups; ++i) {
+                    const int e = order[i];
+                    if (ptr[i] != reinterpret_cast<unsigned long long>(cache + e * stride))
+                        throw std::runtime_error("Bad expert address");
+                    for (int slot : hits[e]) {
+                        if (slots[at] != slot || token[at] != slot / Routes)
+                            throw std::runtime_error("Bad destination");
+                        ++at;
+                    }
+                    if (starts[i + 1] != at) throw std::runtime_error("Bad run length");
+                }
+            }
+        }
+        std::puts("Resident routes match for 2..8 rows including ties and duplicate experts");
     }
 
     // Exercise equal, odd and even expert runs with reversed output ranks.
@@ -307,6 +377,7 @@ int main() try {
     for (auto& dev : sycl::device::get_devices(sycl::info::device_type::gpu)) {
         if (intel_gpu_gen(dev) != IntelGpuGen::Battlemage || intel_gpu_xe3(dev)) continue;
         sycl::queue q(dev, sycl::property::queue::in_order{});
+        Test(q).routing();
         for (int type : {12, 14}) {
             Test(q).dense(type, Width);
             for (int rows : {1, 3, 8}) Test(q).routed(type, rows);

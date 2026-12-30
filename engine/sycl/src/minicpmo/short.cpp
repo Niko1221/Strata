@@ -2,6 +2,7 @@
 // and apply each weight to a pair of rows when the expert was selected twice.
 #include "blocks.hpp"
 #include "engine.hpp"
+#include "../kernels/cuda/qwen4_route_device.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
 #include "strata/sycl_math.hpp"
 
@@ -191,6 +192,69 @@ void down(sycl::queue& q, const unsigned long long* ptr, const int* starts, cons
                    });
 }
 } // namespace
+
+// One subgroup routes one row. The top eight are distinct, so a bit per
+// row also gives the run length and an occurrence's rank within that run.
+// Group order remains the order in which experts first appeared.
+void route_window(sycl::queue& q, Workspace& w, const uint8_t* cache, size_t stride, int rows) {
+    constexpr int team = 32 * Draft::MaxStep;
+    constexpr int capacity = Routes * Draft::MaxStep;
+    static_assert(capacity < 256 && Draft::MaxStep <= 8);
+    const int n = rows * Routes;
+    auto* logits = w.scores;
+    auto* weights = w.weights;
+    auto* pointers = w.blobs;
+    auto* starts = w.starts;
+    auto* count = w.groups;
+    auto* slots = w.slots;
+    auto* tokens = w.entry;
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<int32_t> ids(capacity, h), marks(Experts + 1, h), offsets(Experts + 1, h);
+        h.parallel_for(sycl::nd_range<1>(team, team), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+            const int i = int(it.get_local_linear_id()), row = i / 32, lane = i % 32;
+            if (row < rows) {
+                const float* scores = logits + row * (Experts + 1);
+                kernels::router_device::route_row<Experts, Top>(scores, &ids[row * Routes], weights + row * Routes,
+                                                                lane);
+                if (lane == Top) {
+                    ids[row * Routes + Top] = Experts;
+                    weights[row * Routes + Top] = 1.f / (1.f + sycl::exp(-scores[Experts]));
+                }
+            }
+            for (int j = i; j <= Experts; j += team) marks[j] = 0;
+            it.barrier(sycl::access::fence_space::local_space);
+
+            using Mask = sycl::atomic_ref<int32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                                          sycl::access::address_space::local_space>;
+            const int e = i < n ? ids[i] : 0;
+            if (i < n) Mask(marks[e]).fetch_or(1 << (i / Routes));
+            it.barrier(sycl::access::fence_space::local_space);
+
+            // A single scan computes the group number and its starting
+            // offset. Both the offset and its final sum fit in eight bits.
+            const int mask = marks[e];
+            const int rank = i < n ? sycl::popcount(mask & ((1 << (i / Routes)) - 1)) : 0;
+            const bool first = i < n && rank == 0;
+            const int packed = first ? 256 + sycl::popcount(mask) : 0;
+            const int prefix = sycl::exclusive_scan_over_group(it.get_group(), packed, sycl::plus<int>());
+            const int group = prefix >> 8;
+            if (first) {
+                pointers[group] = reinterpret_cast<unsigned long long>(cache + stride * e);
+                starts[group] = offsets[e] = prefix & 255;
+            }
+            if (i == team - 1) {
+                starts[group] = n;
+                *count = group;
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+            if (i < n) {
+                const int dest = offsets[e] + rank;
+                slots[dest] = i;
+                tokens[dest] = i / Routes;
+            }
+        });
+    });
+}
 
 void expert_rows(sycl::queue& q, bool six, const unsigned long long* ptr, const int* starts, const int* count,
                  const int* slots, const int* tokens, const float* activation, uint8_t* scratch, Half* extra,

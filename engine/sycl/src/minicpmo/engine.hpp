@@ -54,6 +54,7 @@ void decode_heads(sycl::queue& q, const float* query, const float* norm, const H
 // use the media-aware (time, height, width) canvas.
 void attention(sycl::queue& q, Workspace& w, const Layer& l, State& s, int rows, int begin, int capacity);
 
+void route_window(sycl::queue&, Workspace&, const uint8_t* cache, size_t stride, int rows);
 void expert_rows(sycl::queue& q, bool six, const unsigned long long* ptr, const int* starts, const int* count,
                  const int* slots, const int* tokens, const float* activation, uint8_t* scratch, Half* workspace,
                  float* out, int rows);

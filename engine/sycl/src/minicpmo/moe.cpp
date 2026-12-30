@@ -1,5 +1,4 @@
 #include "engine.hpp"
-#include "strata/kernels/s2_expert_grouped.hpp"
 #include "../kernels/cuda/qwen4_route_device.hpp"
 #ifdef STRATA_MINICPMO_TLA
 #include "panels.hpp"
@@ -26,27 +25,27 @@ void Engine::experts(const Layer& layer, int n, const float* next) {
     const auto* cache = layer.experts;
     const auto stride = layer.layout.bytes;
 
-    q.parallel_for(sycl::nd_range<1>{size_t(n) * 32, 32}, [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
-        const int row = int(it.get_group(0)), lane = int(it.get_local_linear_id());
-        const float* logits = scores + (Experts + 1) * row;
-        k::router_device::route_row<Experts, Top>(logits, ids + row * (grouped ? Routes : Top), weights + row * Routes,
-                                                  lane);
-        sycl::group_barrier(it.get_sub_group());
-        if (lane == Top) weights[row * Routes + Top] = 1.f / (1.f + sycl::exp(-logits[Experts]));
-        if (panels) return;
-        if (grouped) {
-            if (lane == Top) ids[row * Routes + Top] = Experts;
-            return;
-        }
-        if (lane < Routes) {
-            const int which = lane == Top ? Experts : ids[row * Top + lane];
-            const int i = row * Routes + lane;
-            ptr[i] = reinterpret_cast<unsigned long long>(cache + stride * which);
-            starts[i] = slots[i] = i;
-            entries[i] = row;
-        }
-        if (row == 0 && lane == 0) *count = starts[n * Routes] = n * Routes;
-    });
+    if (grouped) {
+        route_window(q, w, cache, stride, n);
+    } else {
+        q.parallel_for(
+            sycl::nd_range<1>{size_t(n) * 32, 32}, [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+                const int row = int(it.get_group(0)), lane = int(it.get_local_linear_id());
+                const float* logits = scores + (Experts + 1) * row;
+                k::router_device::route_row<Experts, Top>(logits, ids + row * Top, weights + row * Routes, lane);
+                sycl::group_barrier(it.get_sub_group());
+                if (lane == Top) weights[row * Routes + Top] = 1.f / (1.f + sycl::exp(-logits[Experts]));
+                if (panels) return;
+                if (lane < Routes) {
+                    const int which = lane == Top ? Experts : ids[row * Top + lane];
+                    const int i = row * Routes + lane;
+                    ptr[i] = reinterpret_cast<unsigned long long>(cache + stride * which);
+                    starts[i] = slots[i] = i;
+                    entries[i] = row;
+                }
+                if (row == 0 && lane == 0) *count = starts[n * Routes] = n * Routes;
+            });
+    }
 
 #ifdef STRATA_MINICPMO_TLA
     if (panels) {
@@ -74,8 +73,6 @@ void Engine::experts(const Layer& layer, int n, const float* next) {
     } else
 #endif
     {
-        if (grouped)
-            k::moe_group_resident(ids, n * Routes, Routes, cache, stride, ptr, starts, count, slots, entries, &q);
         expert_rows(q, layer.layout.d_type == 14, ptr, starts, count, slots, entries, w.h, w.scratch, w.sorted, w.parts,
                     n);
     }

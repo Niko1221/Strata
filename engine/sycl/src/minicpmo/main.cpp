@@ -135,6 +135,9 @@ void serve(Engine& e, const Options& opts) {
         std::istringstream request(line);
         std::string cmd, count, input, extra, media;
         request >> cmd;
+        // The service sends STOP followed by QUIT on shutdown. On this
+        // single-stream pipe a queued stop is already idle when read.
+        if (cmd == "STOP") continue;
         if (cmd == "QUIT" || cmd == "EXIT") return;
         try {
             if ((cmd != "GEN" && cmd != "GENI") || !(request >> count) ||
