@@ -409,7 +409,11 @@ public:
     bool df2_context_ptr(const float* taps, int64_t n, int64_t pos0, std::string& err);
     bool df2_prepare(std::string& err);
     void df2_set_cap(int n);
+#if defined(STRATA_Q4_LITE)
+    void df2_set_floor(int64_t pos, int64_t hi = -1);
+#else
     void df2_set_floor(int64_t pos);
+#endif
     int64_t df2_restore_lineage(const std::vector<int32_t>& cur_hist, int64_t cur_hi, const int32_t* ids, int64_t resume, std::string& err);
     void df2_kv_list(std::vector<mtl::Dispatch>& ds, int n, const mtl::Buffer& pos, size_t pos_off, const mtl::Buffer& rt, size_t rt_off);
     int64_t df2_floor() const;
