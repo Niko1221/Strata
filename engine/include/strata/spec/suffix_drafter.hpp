@@ -131,6 +131,8 @@ public:
     /// Optional explicit single-digit token IDs ('0'..'9') for non-contiguous digit tables when ShadowCodec is absent.
     void set_series_digit_tokens(const int32_t ids[10]);
     int series_counter_cooldown() const;
+    /// A counter tail is part of a non-lookup round. The caller ticks the raw guard for that round.
+    void observe_series_tail(int proposed, int accepted);
     /// Opt-in Table A/B prompt vs generated suffix separation + miss-cooldown hysteresis (STRATA_SFX_RAW_GUARD=1, default off).
     static void set_raw_guard_default(bool on);
     static bool raw_guard_default();

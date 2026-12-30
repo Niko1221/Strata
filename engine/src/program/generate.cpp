@@ -37957,7 +37957,7 @@ int main(int argc, char** argv) {
                     if (sfx.series_counter_enabled() && srv_bw_prov.tail_src == strata::spec::kSourceSeriesCounter) {
                         const int sc_off = srv_bw_prov.pre_dc > 0 ? srv_bw_prov.b1 : (srv_bw_prov.b1 + srv_bw_prov.b2 + srv_bw_prov.b3);
                         const int sc_prop = srv_bw_prov.pre_dc > 0 ? srv_bw_prov.pre_dc : srv_bw_prov.tail;
-                        if (sc_prop > 0 && a >= sc_off) sfx.observe(sc_prop, std::min(sc_prop, a - sc_off), strata::spec::kSourceSeriesCounter);
+                        if (sc_prop > 0 && a >= sc_off) sfx.observe_series_tail(sc_prop, std::min(sc_prop, a - sc_off));
                     }
                     sfx.tick_raw_guard_round();
                 }
@@ -41796,7 +41796,7 @@ int main(int argc, char** argv) {
                 if (sfx.series_counter_enabled() && cli_win_prov_snap.tail_src == strata::spec::kSourceSeriesCounter) {
                     const int sc_off = cli_win_prov_snap.pre_dc > 0 ? cli_win_prov_snap.b1 : (cli_win_prov_snap.b1 + cli_win_prov_snap.b2 + cli_win_prov_snap.b3);
                     const int sc_prop = cli_win_prov_snap.pre_dc > 0 ? cli_win_prov_snap.pre_dc : cli_win_prov_snap.tail;
-                    if (sc_prop > 0 && a >= sc_off) sfx.observe(sc_prop, std::min(sc_prop, a - sc_off), strata::spec::kSourceSeriesCounter);
+                    if (sc_prop > 0 && a >= sc_off) sfx.observe_series_tail(sc_prop, std::min(sc_prop, a - sc_off));
                 }
                 sfx.tick_raw_guard_round();
             }

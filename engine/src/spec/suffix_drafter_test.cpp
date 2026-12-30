@@ -1068,6 +1068,19 @@ void unit_tests() {
             check(!d.raw_guard_enabled() && !d.long8_index_enabled() && d.raw_guard_cooldown() == 0,
                   "raw_guard and long8_index are default-off");
         }
+        // A counter tail belongs to the same verify round as the non-lookup draft.
+        {
+            SuffixDrafter d(3, 32, 4096);
+            d.set_raw_guard(true);
+            d.set_series_counter(true);
+            d.observe(6, 0, 1);
+            for (int remaining : {1, 0}) {
+                d.observe_series_tail(4, 0);
+                d.tick_raw_guard_round();
+                check(d.raw_guard_cooldown() == remaining, "counter tail advances the raw cooldown once per round");
+            }
+            check(d.series_counter_cooldown() > 0, "both counter misses still reach the counter learner");
+        }
         // 13b. Table A (prompt) bans noisy 3-grams while allowing >=4-grams with >=4 continuation tokens;
         //      Table B (generated) beats Table A on equal match length and allows 3-gram fast-lock (>=7 cont).
         {
