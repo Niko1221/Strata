@@ -433,9 +433,11 @@ struct Engine {
     uint64_t kv_total_alloc_bytes() const {
         return kv_cache_alloc_bytes() + scores_alloc_bytes();
     }
+    bool kv_q8 = false;
+    uint64_t kv_row_bytes(uint32_t n) const { return kv_q8 ? uint64_t(n + n / 16u) : uint64_t(n) * 2ull; }
     uint64_t est_kv_plus_scores_bytes(uint32_t cap) const {
         const uint64_t n_dsa = dsa_lids.empty() ? 8ull : uint64_t(dsa_lids.size());
-        const uint64_t kv_b = uint64_t(cap) * n_dsa * (256ull * 2ull + 256ull * 2ull + 128ull * 2ull);
+        const uint64_t kv_b = uint64_t(cap) * n_dsa * (2ull * kv_row_bytes(256) + kv_row_bytes(128));
         const uint64_t sc_b = uint64_t(compute_scores_bq(TMAX, cap)) * uint64_t(cap) * 4ull;
         return kv_b + sc_b;
     }
@@ -446,9 +448,9 @@ struct Engine {
         const uint64_t full_tot = est_kv_plus_scores_bytes(maxctx);
         const uint64_t saved = (full_tot > cur_tot) ? (full_tot - cur_tot) : 0ull;
         fprintf(stderr,
-                "[nc-metal] kv-resident=%u (%s, maxctx=%u, kv_cap=%u, kv_alloc=%.1f MiB [kv=%.1f + scores=%.1f], "
+                "[nc-metal] kv-resident=%u (%s, kv=%s, maxctx=%u, kv_cap=%u, kv_alloc=%.1f MiB [kv=%.1f + scores=%.1f], "
                 "full=%.1f MiB, saved=%.1f MiB, metal_alloc=%.1f MiB, footprint=%.1f MiB, rss=%.1f MiB)\n",
-                kv_lazy ? kv_resident_cells : 0u, kv_plan_reason, maxctx, kv_cap,
+                kv_lazy ? kv_resident_cells : 0u, kv_plan_reason, kv_q8 ? "q8_0" : "fp16", maxctx, kv_cap,
                 double(cur_tot) / 1048576.0, double(cur_kv) / 1048576.0, double(cur_sc) / 1048576.0,
                 double(full_tot) / 1048576.0, double(saved) / 1048576.0,
                 double([dev currentAllocatedSize]) / 1048576.0,
@@ -588,8 +590,8 @@ struct Engine {
         const uint64_t bq = std::max<uint64_t>(1ull, std::min<uint64_t>({t, 256ull, max_q}));
         return t * per_tok + bq * uint64_t(ctx) * 4ull + (96ull << 20);
     }
-    static uint64_t est_kv_bytes(uint32_t ctx) {
-        return uint64_t(ctx) * 8ull * (256ull * 2ull + 256ull * 2ull + 128ull * 2ull);  // 8 DSA layers * 1280 B/tok
+    uint64_t est_kv_bytes(uint32_t ctx) const {
+        return uint64_t(ctx) * 8ull * (2ull * kv_row_bytes(256) + kv_row_bytes(128));  // 8 DSA layers
     }
     id<MTLBuffer> Sa, Sb, X, XH, XS, PROJ, CO, QN, KN, BETA, DECAY, OG, U, UH, UPD;
     id<MTLBuffer> QB, KB, VB, IKR, QIN, QI, WI, SEL, SCORES, ATT, ATTH;
@@ -1538,9 +1540,9 @@ struct Engine {
         const uint64_t old_bytes = kv_total_alloc_bytes();
         const uint32_t new_scores_bq = compute_scores_bq(TMAX, new_cap);
         const size_t new_scores_bytes = size_t(new_scores_bq) * size_t(new_cap) * 4u;
-        const size_t new_k_bytes = size_t(new_cap) * 256u * 2u;
-        const size_t new_v_bytes = size_t(new_cap) * 256u * 2u;
-        const size_t new_ik_bytes = size_t(new_cap) * 128u * 2u;
+        const size_t new_k_bytes = size_t(new_cap) * size_t(kv_row_bytes(256));
+        const size_t new_v_bytes = size_t(new_cap) * size_t(kv_row_bytes(256));
+        const size_t new_ik_bytes = size_t(new_cap) * size_t(kv_row_bytes(128));
 
         // 1) Allocate all replacement buffers first so failure leaves live buffers intact.
         id<MTLBuffer> new_scores = alloc_kv_buf(new_scores_bytes);
@@ -1565,9 +1567,9 @@ struct Engine {
                 id<MTLCommandBuffer> cb = [q commandBuffer];
                 if (ncopy > 0u) {
                     id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
-                    const size_t ck = size_t(ncopy) * 256u * 2u;
-                    const size_t cv = size_t(ncopy) * 256u * 2u;
-                    const size_t cik = size_t(ncopy) * 128u * 2u;
+                    const size_t ck = size_t(ncopy) * size_t(kv_row_bytes(256));
+                    const size_t cv = size_t(ncopy) * size_t(kv_row_bytes(256));
+                    const size_t cik = size_t(ncopy) * size_t(kv_row_bytes(128));
                     for (int lid : dsa_lids) {
                         [bl copyFromBuffer:kc[lid] sourceOffset:0 toBuffer:new_kc[lid] destinationOffset:0 size:ck];
                         [bl copyFromBuffer:vc[lid] sourceOffset:0 toBuffer:new_vc[lid] destinationOffset:0 size:cv];
@@ -2308,7 +2310,7 @@ struct Engine {
         gemv_t(T_(pf + "wk.weight"), X, XH, 3072, KB, 256, T, false);
         gemv_t(T_(pf + "wv.weight"), X, XH, 3072, VB, 256, T, false);
         gemv(T_(pf + "indexer.wk.weight"), X, 0, 3072, IKR, 0, 128, T, false);
-        PSO_SET("nc_dsa_kv_write");
+        PSO_SET(kv_q8 ? "nc_dsa_kv_write_q8" : "nc_dsa_kv_write");
         [E setBuffer:KB offset:0 atIndex:0];
         [E setBuffer:VB offset:0 atIndex:1];
         [E setBuffer:IKR offset:0 atIndex:2];
@@ -2336,7 +2338,7 @@ struct Engine {
             const uint32_t nstride = kv_cap;
             for (uint32_t q0 = qfirst; q0 < T;) {
                 const uint32_t bq = std::min<uint32_t>(T - q0, scores_bq);
-                PSO_SET("nc_dsa_scores");
+                PSO_SET(kv_q8 ? "nc_dsa_scores_q8" : "nc_dsa_scores");
                 [E setBuffer:QI offset:0 atIndex:0];
                 [E setBuffer:WI offset:0 atIndex:1];
                 [E setBuffer:ikc[lid] offset:0 atIndex:2];
@@ -2356,7 +2358,7 @@ struct Engine {
                 q0 += bq;
             }
         }
-        PSO_SET("nc_dsa_attn");
+        PSO_SET(kv_q8 ? "nc_dsa_attn_q8" : "nc_dsa_attn");
         [E setBuffer:QB offset:0 atIndex:0];
         [E setBuffer:kc[lid] offset:0 atIndex:1];
         [E setBuffer:vc[lid] offset:0 atIndex:2];
@@ -2846,7 +2848,7 @@ struct Engine {
         const uint32_t nstride = kv_cap;
         for (uint32_t q0 = qfirst; q0 < T;) {
             const uint32_t bq = std::min<uint32_t>(T - q0, scores_bq);
-            PSO_SET("nc_dsa_scores");
+            PSO_SET(kv_q8 ? "nc_dsa_scores_q8" : "nc_dsa_scores");
             [E setBuffer:qi offset:qioff atIndex:0];
             [E setBuffer:wi offset:wioff atIndex:1];
             [E setBuffer:ikc_b offset:0 atIndex:2];
@@ -2943,7 +2945,7 @@ struct Engine {
         const FJob j4[4] = {{&fl.wq, fl.wq.fwht ? 1 : 0, oq, 4096}, {&fl.wk, fl.wk.fwht ? 1 : 0, ok, 256},
                             {&fl.wv, fl.wv.fwht ? 1 : 0, ov, 256}, {&fl.idx_wk, fl.idx_wk.fwht ? 1 : 0, oi, 128}};
         multi_gemv_arr(j4, 4, X, 0, 3072, XH, 3072, QKV, 0, T);
-        PSO_SET("nc_dsa_kv_write");
+        PSO_SET(kv_q8 ? "nc_dsa_kv_write_q8" : "nc_dsa_kv_write");
         [E setBuffer:QKV offset:size_t(ok) * 4 atIndex:0];
         [E setBuffer:QKV offset:size_t(ov) * 4 atIndex:1];
         [E setBuffer:QKV offset:size_t(oi) * 4 atIndex:2];
@@ -2970,7 +2972,7 @@ struct Engine {
         }
         // Unified split count across T=1..8 for bit-exact M=1 vs M=2..4 verify summation parity (P12.2)
         const uint32_t nsplit = 32u;
-        PSO_SET("nc_dsa_attn_part");
+        PSO_SET(kv_q8 ? "nc_dsa_attn_part_q8" : "nc_dsa_attn_part");
         [E setBuffer:QKV offset:0 atIndex:0];
         [E setBuffer:fl.kc_b offset:0 atIndex:1];
         [E setBuffer:fl.vc_b offset:0 atIndex:2];
@@ -4811,7 +4813,7 @@ static size_t metal_lcp(const std::vector<int>& a, const std::vector<int>& b, si
 }
 
 static size_t metal_kv_bytes_per_tok(const Engine& eng) {
-    return eng.kc.size() * (256u * 2u + 256u * 2u + 128u * 2u);
+    return eng.kc.size() * size_t(2ull * eng.kv_row_bytes(256) + eng.kv_row_bytes(128));
 }
 
 static void metal_ckpt_save(const Engine& eng, MetalCkpt& c, const ServeSpec& ss, bool save_mtp) {
@@ -4866,9 +4868,9 @@ static size_t metal_park_save(const Engine& eng, MetalParkedConv& p, const std::
                               const std::vector<MetalCkpt>& cks, const ServeSpec& ss) {
     const size_t len = live.size();
     p.toks = live;
-    const size_t k_b = len * 256u * 2u;
-    const size_t v_b = len * 256u * 2u;
-    const size_t ik_b = len * 128u * 2u;
+    const size_t k_b = len * size_t(eng.kv_row_bytes(256));
+    const size_t v_b = len * size_t(eng.kv_row_bytes(256));
+    const size_t ik_b = len * size_t(eng.kv_row_bytes(128));
     const size_t kv_tot = eng.kc.size() * (k_b + v_b + ik_b);
     p.kv_blob.resize(kv_tot);
     size_t off = 0;
@@ -4921,12 +4923,12 @@ static size_t metal_park_restore(Engine& eng, const MetalParkedConv& p, const Me
         fprintf(stderr, "[nc-metal] ERROR: failed to prepare KV capacity for parked conv restore (%zu tokens)\n", use_len);
         return 0;
     }
-    const size_t src_k = total_len * 256u * 2u;
-    const size_t src_v = total_len * 256u * 2u;
-    const size_t src_ik = total_len * 128u * 2u;
-    const size_t dst_k = use_len * 256u * 2u;
-    const size_t dst_v = use_len * 256u * 2u;
-    const size_t dst_ik = use_len * 128u * 2u;
+    const size_t src_k = total_len * size_t(eng.kv_row_bytes(256));
+    const size_t src_v = total_len * size_t(eng.kv_row_bytes(256));
+    const size_t src_ik = total_len * size_t(eng.kv_row_bytes(128));
+    const size_t dst_k = use_len * size_t(eng.kv_row_bytes(256));
+    const size_t dst_v = use_len * size_t(eng.kv_row_bytes(256));
+    const size_t dst_ik = use_len * size_t(eng.kv_row_bytes(128));
     size_t off = 0, copied = 0;
     for (const auto& kv : eng.kc) {
         const int lid = kv.first;
@@ -5937,13 +5939,13 @@ int main(int argc, char** argv) {
     std::string model, metallib, prompts, outf;
     int gen = 16;
     uint32_t ctx = 32768;
-    bool all_logits = false;
+    bool all_logits = false, kv_q8 = false;
     std::string trace_path, bench_name; int max_blocks = 1000; uint32_t gemm_min = 16, bench_m = 512, fuse_max = 8, draft_k = 2, golden_chunk = 8; bool user_draft_k = false; std::string spec_pack, vision_pack, vision_mode = "auto"; bool no_mps = false, no_mpp = false, no_pipe = false, no_spec = false, no_vision = false; std::string golden_in, golden_out; bool serve = false; int eos_id = 2; int prefix_cache_arg = 1, max_ckpts_arg = 16, conv_cache_mib_arg = -1, conv_cache_slots_arg = 12, conv_cache_min_tokens_arg = 1024; int kv_resident_arg = -1, kv_grow_arg = -1;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto nx = [&]() { return std::string(argv[++i]); };
         if (a == "--version") { printf("strata-nemochonk %s (metal)\n", NEMOCHONK_VERSION); return 0; }
-        else if (a == "--help" || a == "-h") { printf("strata-nemochonk %s (metal)\nusage: strata-nemochonk --model PACK [--metallib LIB] (--serve | --prompts FILE) [--gen N] [--ctx N] [--kv-resident N] [--kv-grow | --no-kv-grow]\n  --serve  the line protocol of serve/server.py on stdin / stdout\n", NEMOCHONK_VERSION); return 0; }
+        else if (a == "--help" || a == "-h") { printf("strata-nemochonk %s (metal)\nusage: strata-nemochonk --model PACK [--metallib LIB] (--serve | --prompts FILE) [--gen N] [--ctx N] [--kv bf16|q8_0] [--kv-resident N] [--kv-grow | --no-kv-grow]\n  --serve  the line protocol of serve/server.py on stdin / stdout\n  --kv q8_0  K/V cache in 8 bits\n", NEMOCHONK_VERSION); return 0; }
         else if (a == "--model") model = nx();
         else if (a == "--metallib") metallib = nx();
         else if (a == "--prompts") prompts = nx();
@@ -5970,6 +5972,11 @@ int main(int argc, char** argv) {
         else if (a == "--golden-chunk") golden_chunk = uint32_t(atoi(nx().c_str()));
         else if (a == "--no-mpp") no_mpp = true;
         else if (a == "--spec-pack") spec_pack = nx();
+        else if (a == "--kv") {
+            const std::string v = nx();
+            if (v != "bf16" && v != "fp16" && v != "f16" && v != "q8_0") { fprintf(stderr, "--kv takes bf16 or q8_0\n"); return 1; }
+            kv_q8 = (v == "q8_0");
+        }
         else if (a == "--vision") vision_pack = nx();
         else if (a == "--vision-mode") vision_mode = nx();
         else if (a == "--no-vision") no_vision = true;
@@ -6021,6 +6028,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     Engine eng;
+    eng.kv_q8 = kv_q8;
     eng.kv_resident_arg = kv_resident_arg;
     eng.kv_grow_arg = kv_grow_arg;
     std::string err;
