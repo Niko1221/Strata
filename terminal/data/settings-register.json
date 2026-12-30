@@ -14584,6 +14584,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_DS4_READ_PIECE_TOKS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_main.cpp",
+     "line": 2396,
+     "backend": "cuda-hip",
+     "fn": "env_count"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Prompt tokens per piece when a DSv4.1 prompt is read in pieces under --parallel. 0 (default): derived from the engine chunk size.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_DS4_READ_ROUNDS",
    "backends": [
     "cuda-hip"
