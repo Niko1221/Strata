@@ -748,9 +748,16 @@ __device__ __forceinline__ void mx_e2m1_unpack_f4(uint32_t tmp0, uint32_t tmp1, 
     const uint32_t perm = hi ? 0x3414u : 0x2404u;
     const uint32_t u01 = __byte_perm(tmp0, 0u, perm);
     const uint32_t u23 = __byte_perm(tmp1, 0u, perm);
+#if defined(__clang__)
     __half2 h01, h23;
-    std::memcpy(&h01, &u01, 4);
-    std::memcpy(&h23, &u23, 4);
+    __builtin_memcpy(&h01, &u01, 4);
+    __builtin_memcpy(&h23, &u23, 4);
+#else
+    const __half2 h01 = __halves2half2(__ushort_as_half((uint16_t) (u01 & 0xffffu)),
+                                       __ushort_as_half((uint16_t) (u01 >> 16)));
+    const __half2 h23 = __halves2half2(__ushort_as_half((uint16_t) (u23 & 0xffffu)),
+                                       __ushort_as_half((uint16_t) (u23 >> 16)));
+#endif
     f01 = __half22float2(h01);
     f23 = __half22float2(h23);
 }
