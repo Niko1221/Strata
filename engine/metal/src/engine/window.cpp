@@ -4519,15 +4519,32 @@ bool Window::commit(int n_keep, std::string& err) {
         }
     }
     strata::core::SessionState& ss = *ss_;
-    for (int t = 0; t < n_keep; ++t) {
-        if (ple_on_) {
-            const float* norm = normW_.as<float>() + (size_t) t * NG_HC_DIM;
+    if (ple_on_) {
+        // Each channel retains only the last NG_HIST rows, even for wider verification windows.
+        const float* norms = normW_.as<float>() + (size_t) std::max(0, n_keep - NG_HIST) * NG_HC_DIM;
+        float* hist = pleHist_.as<float>();
+        auto append = [&]<int K>() {
             for (int c = 0; c < NG_HC_DIM; ++c) {
-                float* col = pleHist_.as<float>() + (size_t) c * NG_HIST;
-                for (int r = 0; r + 1 < NG_HIST; ++r) col[r] = col[r + 1];
-                col[NG_HIST - 1] = norm[c];
+                float* col = hist + (size_t) c * NG_HIST;
+                for (int r = 0; r < NG_HIST - K; ++r) col[r] = col[r + K];
+                for (int r = 0; r < K; ++r) col[NG_HIST - K + r] = norms[r * NG_HC_DIM + c];
             }
+        };
+        // Keep the copy lengths constant so the compiler can unroll both loops.
+        static_assert(NG_HIST == 9);
+        switch (n_keep) {
+        case 1: append.template operator()<1>(); break;
+        case 2: append.template operator()<2>(); break;
+        case 3: append.template operator()<3>(); break;
+        case 4: append.template operator()<4>(); break;
+        case 5: append.template operator()<5>(); break;
+        case 6: append.template operator()<6>(); break;
+        case 7: append.template operator()<7>(); break;
+        case 8: append.template operator()<8>(); break;
+        default: append.template operator()<NG_HIST>(); break;
         }
+    }
+    for (int t = 0; t < n_keep; ++t) {
         ss.ple_prev[0] = ss.ple_prev[1];
         ss.ple_prev[1] = last_tokens_[t];
     }
