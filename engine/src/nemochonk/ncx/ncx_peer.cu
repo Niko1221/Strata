@@ -392,6 +392,7 @@ bool PeerExperts::init(const Pack& pack, int dev0, int dev1, int tmax, bool forc
     PCK(cudaDeviceCanAccessPeer(&c10, dev1, dev0));
     p2p_ = c01 && c10 && !force_staged;
     if (const char* v = std::getenv("NCX_PEER_STAGED")) if (std::atoi(v)) p2p_ = false;
+    if (const char* v = std::getenv("STRATA_PEER_NO_P2P")) if (std::atoi(v)) p2p_ = false;
     if (p2p_) {
         PCK(cudaSetDevice(dev0));
         cudaError_t e = cudaDeviceEnablePeerAccess(dev1, 0);
@@ -400,6 +401,46 @@ bool PeerExperts::init(const Pack& pack, int dev0, int dev1, int tmax, bool forc
         e = cudaDeviceEnablePeerAccess(dev0, 0);
         if (e != cudaSuccess && e != cudaErrorPeerAccessAlreadyEnabled) p2p_ = false;
         cudaGetLastError();
+    }
+    if (p2p_) {
+        // #11882: verify round-trip P2P data integrity (4 KiB pattern dev0 -> dev1 -> dev0) so consumer PCIe/IOMMU
+        // topologies where cudaDeviceCanAccessPeer reports true but peer transfers silently corrupt data fall back safely.
+        constexpr size_t kProbeWords = 1024;
+        constexpr size_t kProbeBytes = kProbeWords * sizeof(uint32_t);
+        std::vector<uint32_t> pat(kProbeWords), chk(kProbeWords, 0u);
+        for (size_t i = 0; i < kProbeWords; ++i) pat[i] = 0xA55A0001u ^ (uint32_t)(i * 2654435761u);
+        uint32_t *d_p0 = nullptr, *d_p1 = nullptr, *d_p0b = nullptr;
+        bool p2p_ok = true;
+        if (cudaSetDevice(dev0) != cudaSuccess ||
+            cudaMalloc(&d_p0, kProbeBytes) != cudaSuccess ||
+            cudaMalloc(&d_p0b, kProbeBytes) != cudaSuccess ||
+            cudaMemcpy(d_p0, pat.data(), kProbeBytes, cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemset(d_p0b, 0, kProbeBytes) != cudaSuccess) {
+            p2p_ok = false;
+        }
+        if (p2p_ok && (cudaSetDevice(dev1) != cudaSuccess ||
+                       cudaMalloc(&d_p1, kProbeBytes) != cudaSuccess ||
+                       cudaMemset(d_p1, 0, kProbeBytes) != cudaSuccess)) {
+            p2p_ok = false;
+        }
+        if (p2p_ok) {
+            if (cudaMemcpyPeer(d_p1, dev1, d_p0, dev0, kProbeBytes) != cudaSuccess ||
+                cudaMemcpyPeer(d_p0b, dev0, d_p1, dev1, kProbeBytes) != cudaSuccess ||
+                cudaSetDevice(dev0) != cudaSuccess ||
+                cudaMemcpy(chk.data(), d_p0b, kProbeBytes, cudaMemcpyDeviceToHost) != cudaSuccess ||
+                std::memcmp(pat.data(), chk.data(), kProbeBytes) != 0) {
+                p2p_ok = false;
+            }
+        }
+        if (d_p1) { (void)cudaSetDevice(dev1); (void)cudaFree(d_p1); }
+        if (d_p0) { (void)cudaSetDevice(dev0); (void)cudaFree(d_p0); }
+        if (d_p0b) { (void)cudaSetDevice(dev0); (void)cudaFree(d_p0b); }
+        (void)cudaGetLastError();
+        if (!p2p_ok) {
+            std::fprintf(stderr, "[ncx-peer] WARN: P2P integrity self-test failed between GPU%d and GPU%d; falling back to host-staged transport\n",
+                         dev0, dev1);
+            p2p_ = false;
+        }
     }
     sz_ids_ = (size_t)tmax * 10 * 4;
     sz_lat_ = (size_t)tmax * 768 * 2;
