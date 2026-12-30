@@ -342,6 +342,9 @@ class DraftingDefaultNote(unittest.TestCase):
         got_m = K.engine_args(metal_cfg, announce=False)
         self.assertEqual(got_m[got_m.index("--vision") + 1], "C:/m/V.strata")
         self.assertNotIn("--vision-mode", got_m)
+        for dev in ("gpu", "cpu"):
+            got_md = K.engine_args({**metal_cfg, "nemochonk_vision_device": dev}, announce=False)
+            self.assertEqual(got_md[got_md.index("--vision-mode") + 1], dev)
         self.assertEqual(got_m[got_m.index("--kv-resident") + 1], "0")
         self.assertIn("--no-kv-grow", got_m)
         # Metal with no nemochonk_vision strips any stale --vision / --vision-mode cleanly

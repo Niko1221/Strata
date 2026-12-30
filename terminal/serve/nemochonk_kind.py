@@ -199,8 +199,9 @@ def _pack_keys(args: list[str], cfg: dict, mine: list[str]) -> list[str]:
             if "--vision-mode" not in mine:
                 args = _drop(args, "--vision-mode")
             if isinstance(shard, str) and shard:
+                device = _vision_device_cfg(cfg)
                 args = [a for a in args if a != "--no-vision"]
-                args = [*args, "--vision", shard]
+                args = [*args, "--vision", shard, *(["--vision-mode", device] if ("--vision-mode" not in mine and device in ("cpu", "gpu")) else [])]
     else:
         if "--dmtp5" not in mine:
             args = _drop(args, "--dmtp5")
