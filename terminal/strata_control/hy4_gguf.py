@@ -1659,19 +1659,29 @@ def fit_words(build: str, ram_gb: float | None, vram_gb: float | None = None, *,
     vram = float(vram_gb or 0.0)
     effective_pool = ram if unified else (ram + max(0.0, vram - kv_gib - 2.0))
     trunk_gib = float(meta.get("shard1_gib") or meta["trunk_gib"])
+    candidates = ("GSQ-RCO-Q2_K_XL", "GSQ-RCO-IQ2_S", "GSQ-RCO-IQ2_XXS") if canon in GSQ_RCO_BUILDS else ("IQ2_AH", "IQ2_CH")
     # X2: On unified Macs (e.g. 128 GB), Metal's resident ceiling (~70-78% of RAM minus 12 GiB reserve)
-    # cannot hold Q4_K_M (97.8 GiB) resident; warn clearly and suggest a resident build.
+    # cannot hold Q4_K_M (97.8 GiB) resident. Only offer a smaller trunk inside the Mac budget.
     if unified and trunk_gib + 12.0 > ram * 0.78:
-        suggest = "GSQ-RCO-Q2_K_XL" if canon in GSQ_RCO_BUILDS else BALANCED_BUILD
-        if suggest == canon:
-            suggest = "GSQ-RCO-IQ2_S" if canon in GSQ_RCO_BUILDS else COMPACT_BUILD
+        suggest = None
+        # The Metal reserve grows beyond 128K, outside mac_fit's fixed overhead estimate.
+        if context <= DEFAULT_CONTEXT:
+            from strata_control import mac_fit
+
+            budget_gib = (mac_fit.gpu_budget_gb(ram) - mac_fit.OVERHEAD_GB) / mac_fit.GIB_GB
+            for cand in candidates:
+                size_gib = ALL_BUILDS[cand]["shard1_gib"]
+                if size_gib < trunk_gib and size_gib <= budget_gib:
+                    suggest = cand
+                    break
         text = (f"{canon} ({trunk_gib:.1f} GiB trunk) exceeds the resident unified memory ceiling on {ram:.0f} GB "
-                f"and will stream experts (slower). {suggest} stays resident in memory.")
+                f"and will stream experts (slower).")
+        if suggest:
+            text += f" {suggest} fits the estimated resident budget."
         return {"level": "tight", "text": text, "suggest": suggest, "kv_gib": kv_gib}
     if ram >= need - 4 or effective_pool >= trunk_gib + 6.0:
         return {"level": "ok", "text": "", "suggest": None, "kv_gib": kv_gib}
     suggest = None
-    candidates = ("GSQ-RCO-Q2_K_XL", "GSQ-RCO-IQ2_S", "GSQ-RCO-IQ2_XXS") if canon in GSQ_RCO_BUILDS else ("IQ2_AH", "IQ2_CH")
     for cand in candidates:
         if cand == canon:
             continue

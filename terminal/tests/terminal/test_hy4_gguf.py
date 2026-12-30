@@ -148,6 +148,26 @@ class Data(unittest.TestCase):
         self.assertEqual((mac128_q4["level"], mac128_q4["suggest"]), ("tight", "IQ2_AH"))
         self.assertEqual(hy4_gguf.recommend(64, 16), "IQ2_CH")
 
+    def test_unified_warning_does_not_offer_another_streaming_build(self):
+        for ram in (32, 64):
+            for build in ("GSQ-RCO-IQ2_XXS", "GSQ-RCO-IQ2_S", "IQ2_CH"):
+                with self.subTest(ram=ram, build=build):
+                    fit = hy4_gguf.fit_words(build, ram, unified=True)
+                    self.assertEqual(fit["level"], "tight")
+                    self.assertIn("stream", fit["text"])
+                    self.assertIsNone(fit["suggest"])
+                    self.assertNotIn("stays resident", fit["text"])
+
+        # At 96 GiB only Q2_K_XL of these two alternatives fits the estimated budget.
+        fit = hy4_gguf.fit_words("GSQ-RCO-Q3_K_S", 96, unified=True)
+        self.assertEqual(fit["suggest"], "GSQ-RCO-Q2_K_XL")
+        self.assertIn(fit["suggest"], fit["text"])
+        self.assertIsNone(hy4_gguf.fit_words("IQ2_AH", 96, unified=True)["suggest"])
+
+        # Metal reserves more than 12 GiB beyond 128K. Do not promise a fallback there.
+        long_fit = hy4_gguf.fit_words("GSQ-RCO-Q3_K_S", 80, unified=True, context=524288)
+        self.assertIsNone(long_fit["suggest"])
+
     def test_local_files_need_the_exact_size_and_no_part_file(self):
         with tempfile.TemporaryDirectory() as d:
             folder = Path(d)
