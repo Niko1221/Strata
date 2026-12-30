@@ -5625,7 +5625,8 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
     std::vector<int> resident, missing, cpu_list;
     if (use_cpu && async_promo) {
         std::vector<int> non_pinned, pinned_miss;
-        for (int e : pp.touched) {
+        for (int e = 0; e < NEXP; ++e) {
+            if (by_e[(size_t)e].empty()) continue;
             const int g = base_g + e;
             if (tier.res[(size_t)g] >= 0) { resident.push_back(e); continue; }
             if (source_home(g) == HOME_PINNED) pinned_miss.push_back(e);
@@ -5633,8 +5634,10 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         }
         // Coldest 1-token misses compute in place on CPU (zero PCIe stall); multi-token shared misses go to GPU dedup.
         std::sort(pinned_miss.begin(), pinned_miss.end(), [&](int a, int b) {
-            const size_t ca = by_e[(size_t)a].size(), cb = by_e[(size_t)b].size();
-            if (ca != cb) return ca < cb;
+            if (T > 1) {
+                const size_t ca = by_e[(size_t)a].size(), cb = by_e[(size_t)b].size();
+                if (ca != cb) return ca < cb;
+            }
             return tier.heat[(size_t)(base_g + a)] < tier.heat[(size_t)(base_g + b)];
         });
         for (int e : non_pinned) {
