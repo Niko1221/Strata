@@ -890,9 +890,8 @@ class ReasoningMetadataSources(unittest.TestCase):
 
     def test_published_levels_render_distinct_prompts(self):
         # #7539 review item 5: beyond building distinct kwargs, each published level must render a different
-        # prompt. Two families collapse a level inside the template, not in this server's request path, and the
+        # prompt. One family collapses a level inside the template, not in this server's request path, and the
         # fix is outside this change — documented here so a fix has to update this test on purpose:
-        #   hy4-flash  low renders as high    (hy4_dialect.normalize_effort clamps low->high for every _is_hy4 template)
         #   deepseek41 medium renders as high (the upstream template's effort_map gives medium and high the same budget)
         cases = [
             (None, "serve/chat_template.jinja", None),
@@ -902,7 +901,7 @@ class ReasoningMetadataSources(unittest.TestCase):
             ("ling32", "tests/data/ling32/chat_template.jinja", None),
             ("nemochonk", "tests/data/nemochonk/chat_template.jinja", None),
             ("muse", "tests/data/muse/chat_template.jinja", None),
-            ("hy4-flash", "serve/fixtures/hy4_flash/chat_template.jinja", ("low", "high")),
+            ("hy4-flash", "serve/fixtures/hy4_flash/chat_template.jinja", None),
             ("deepseek41", "serve/fixtures/deepseek41/chat_template.jinja", ("medium", "high")),
         ]
         self.addCleanup(frontend.use_family, None)

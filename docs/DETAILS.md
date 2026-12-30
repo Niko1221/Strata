@@ -569,8 +569,8 @@ trained with, not a hard token limit.
 `reasoning.supported_efforts`): Qwen3.8-Flash-Next `none, low, medium, high`; Qwen4-35B-A3B
 `none, low, high, xhigh`; Hy4 `none, high, max`; Hy4-Flash `none, low, high, max`; Inkling-2-Mini
 `none, minimal, low, medium, high, max`; Ling-3.2-Air `none, high`; NemoChonk `none, low, high, max`;
-Muse-Glimmer `low, medium, high, xhigh`; DeepSeek-V4.1 `none, low, medium, high, max`. Hy4-Flash `low` and
-DeepSeek-V4.1 `medium` currently render the same prompt as `high`. A template outside these families lists
+Muse-Glimmer `low, medium, high, xhigh`; DeepSeek-V4.1 `none, low, medium, high, max`. DeepSeek-V4.1 `medium`
+currently renders the same prompt as `high`. A template outside these families lists
 `none, low, medium, high` if it takes a level word, or `none, high` if it only switches thinking on and off.
 `meta.llamaswap.reasoning.default` (also top-level `reasoning.default_effort`) is the level for a request
 without an effort: the shared Chat setting, then the config's `reasoning_effort`, then the model's own default.
