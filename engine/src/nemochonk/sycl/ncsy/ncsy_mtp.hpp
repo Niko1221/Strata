@@ -10,6 +10,7 @@
 // =============================================================================
 #include "ncsy_mtp_kernels.hpp"
 
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -90,7 +91,11 @@ struct MtpState {
     int32_t *d_ctx_rows = nullptr, *d_ctx_toks = nullptr;
     int32_t *h_ctx_rows = nullptr, *h_ctx_toks = nullptr;  // pinned
     MtpProxyResult* d_proxy_out = nullptr;
-    MtpProxyResult* h_proxy_out = nullptr;  // pinned
+    MtpProxyResult* h_proxy_out = nullptr;  // pinned [4] for single or chained draft readback
+    // GPU-readable draft embedding rows [PROXY_ROWS * emb_row_bytes] (~104 MiB BF16) enabling chained draft graphs!
+    uint8_t* d_draft_emb = nullptr;
+    uint8_t* d_ctx_emb = nullptr;
+    uint8_t* h_ctx_emb = nullptr;           // pinned [PROXY_CTX * emb_row_bytes]
 
     // Activation scratch buffers (sized for scratch_rows=128 batched prefill & N=1 graph steps)
     int32_t* tok_d = nullptr;
@@ -117,20 +122,40 @@ struct MtpState {
     struct Graphs;
     std::unique_ptr<Graphs> graphs;
 
-    // Cleanroom 3-gram history LOOK drafter + adaptive cost gate
+    // Cleanroom history LOOK drafter + adaptive cost-based draft-length & OFF controller (ported from MIT ncx_spec2.inc)
     std::vector<int32_t> look_toks;
     std::vector<int32_t> look_htab;
-    double ewma_ver[HIST_SLOTS + 1]{};
-    double ewma_draft = 0.0012;
-    double ewma_acc = 0.50;
+    struct CostBin { double acc = 0.0, dr = 0.0; };
+    static constexpr int P_BINS = 8;
+    double cw[HIST_SLOTS + 1]{};       // measured verify time (ms) for window size t = 1..8
+    int cn[HIST_SLOTS + 1]{};          // count of steady-state measurements for t
+    int seen[HIST_SLOTS + 1]{};        // cold warmup skips per t
+    int64_t last_t[HIST_SLOTS + 1]{};  // last cost_tick when t was measured
+    int64_t cost_tick = 0;
+    int last_req_ctx = -1;
+    int cal_plain_left = 0;            // initial plain steps to measure exact c1 at current context depth
+    double mtp_draft_ms = 1.0;         // EWMA total draft time (ms)
+    double mtp_step_ms = 0.35;         // EWMA per-chained-step draft time (ms)
+    double rho0 = 0.25;                // prior marginal verify cost per extra row (fraction of c1)
+    double margin = 0.02;              // required rate margin above plain for LOOK
+    double mtp_gate = 0.96;            // pause MTP while measured rate ratio vs plain < mtp_gate (0 = never pause)
+    double mtp_gate_sampled = 0.96;    // pause threshold for sampled (T > 0) requests
+    int mtp_probe_every = 16;          // probe interval (cycles) while paused
+    double mtp_rate_ratio = 1.06;      // EMA of (MTP cycle tok/ms) / (plain tok/ms)
+    int since_mtp = 0;
+    CostBin lb[4];                     // LOOK acceptance bins by match length
+    CostBin mp[2][P_BINS];             // DMTP-5 greedy acceptance bins: [0=depth0, 1=chained][prob_bin 0..7]
+    CostBin mp_s[2][P_BINS];           // DMTP-5 sampled acceptance bins
+    int last_b[HIST_SLOTS]{};
+    int last_mtp_len = 0;
 
     // Stats (total + per-source LOOK vs DMTP-5)
-    uint64_t cycles = 0, drafted = 0, accepted = 0, emitted = 0;
+    uint64_t cycles = 0, drafted = 0, accepted = 0, emitted = 0, plain_cycles = 0;
     uint64_t look_cycles = 0, look_drafted = 0, look_accepted = 0;
     uint64_t mtp_cycles = 0, mtp_drafted = 0, mtp_accepted = 0;
     double t_draft = 0.0, t_verify = 0.0, t_post = 0.0;
     void reset_stats() {
-        cycles = drafted = accepted = emitted = 0;
+        cycles = drafted = accepted = emitted = plain_cycles = 0;
         look_cycles = look_drafted = look_accepted = 0;
         mtp_cycles = mtp_drafted = mtp_accepted = 0;
         t_draft = t_verify = t_post = 0.0;
@@ -147,6 +172,8 @@ void mtp_flush_ctx(Engine& E);
 void mtp_forward_batch(Engine& E, const int32_t* tok, const float* hidden, int N, bool commit);
 void mtp_prefill_tail(Engine& E, const int32_t* prompt, int Pn, const float* h_chunk, int chunk_off, int chunk_T, bool& have_prev);
 MtpProxyResult mtp_draft_step(Engine& E, int32_t tok, int cell_pos, int step_kind);
-int mtp_spec_cycle(Engine& E, int32_t y_cur, int budget, std::vector<int32_t>& emitted, bool& stop);
+int mtp_spec_cycle(Engine& E, int32_t y_cur, int budget, std::vector<int32_t>& emitted, bool& stop,
+                   const std::function<void(int)>& prep_sampler = nullptr,
+                   const std::function<int(int)>& sample_row = nullptr);
 
 }  // namespace ncsy

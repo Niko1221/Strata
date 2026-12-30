@@ -20,7 +20,7 @@ import { CONTEXT_TOKENS, VARIANTS, downloadUrl, footprint, localModels, refreshL
 export const REAL = process.env.STRATA_REAL_ENGINE === '1';
 import { MODELS_DIR, diskFreeGb, get as getStore, update } from './store.mjs';
 import * as supervisor from './supervisor.mjs';
-import { EventHub, nowIso, round, uid } from './util.mjs';
+import { nowIso, round } from './util.mjs';
 import { locateModelFile } from './model-files.mjs';
 
 /** In-memory runtime state that never needs persisting. */
@@ -53,7 +53,6 @@ export function diskUsage(id) {
 
 export function init(hub) {
   hubRef = hub;
-  supervisor.init(hub);
   if (!REAL) {
     const previous = getStore();
     const old = Object.keys(previous.installed ?? {}).filter(id => !id.startsWith('local-') && !VARIANTS.some(v=>v.id===id));
@@ -329,22 +328,12 @@ async function simulateLoad(v, hooks) {
   return library();
 }
 
-export function loadedVariant() {
-  const engine = supervisor.status();
-  const id = REAL ? (engine.running ? engine.modelId : null) : getStore().loaded;
-  return id ? variant(id) : null;
-}
-
 export function runtimeState(id) {
   return runtime.get(id)?.state ?? 'available';
 }
 
 export function directoryBusy() {
   return downloads.size > 0 || [...runtime.values()].some(r => ['loading', 'downloading'].includes(r.state)) || supervisor.status().status === 'starting';
-}
-
-export function newDownloadId() {
-  return uid('dl');
 }
 
 export { footprint, CONTEXT_TOKENS };

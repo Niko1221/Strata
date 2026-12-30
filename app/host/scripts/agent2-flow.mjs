@@ -13,7 +13,7 @@
  * LOOP_WAIT_MS (how long to wait for the second loop run, default 150000).
  */
 import { chromium } from 'playwright-core';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
 const BASE = process.env.STRATA_URL;
@@ -60,8 +60,6 @@ async function approveUntilIdle(label) {
 try {
   await page.goto(`${BASE}/#/chat`);
   await page.waitForTimeout(2000);
-  const skip = page.getByText('Go straight to the app');
-  if (await skip.count()) { await skip.click(); await page.waitForTimeout(600); }
   await page.getByRole('button', { name: 'New chat' }).first().click();
   await page.waitForTimeout(600);
   await page.getByRole('button', { name: /Choose model/ }).first().click();

@@ -1,13 +1,32 @@
 /** Optional diffusion weights have their own library; they never replace the chat model. */
 import { createHash } from 'node:crypto';
 import { createReadStream, createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, statfsSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { matchesGGUF } from './model-files.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 
 export const IMAGE_CATALOG = JSON.parse(readFileSync(new URL('./image-catalog.json', import.meta.url), 'utf8'));
+
+const MS_IMAGE_REPOS = new Set(['unsloth/Qwen-Image-2.1-Turbo-GGUF']);
+
+function effectiveDownloadSource(dataDir) {
+  const raw = String(process.env.STRATA_SOURCE ?? '').trim().toLowerCase();
+  const envWord = { ms: 'modelscope', hf: 'huggingface' }[raw] ?? raw;
+  if (envWord === 'auto' || envWord === 'huggingface' || envWord === 'modelscope') return envWord;
+  const dirs = [];
+  const settingsFile = String(process.env.STRATA_SETTINGS_FILE ?? '').trim();
+  if (settingsFile) dirs.push(dirname(settingsFile));
+  if (dataDir) dirs.push(dataDir);
+  for (const dir of dirs) {
+    try {
+      const saved = String(JSON.parse(readFileSync(join(dir, 'download-source.json'), 'utf8')).download_source ?? '').trim().toLowerCase();
+      if (saved === 'auto' || saved === 'huggingface' || saved === 'modelscope') return saved;
+    } catch { /* no saved download-source.json here */ }
+  }
+  return 'auto';
+}
 
 export function createImageModels({ dataDir, modelsDir, real = false, changed = () => {}, fetcher = fetch, catalog = IMAGE_CATALOG, demoDuration = 2800 }) {
   mkdirSync(dataDir, { recursive: true });
@@ -25,6 +44,16 @@ export function createImageModels({ dataDir, modelsDir, real = false, changed = 
   const entries = () => saved.installedByDirectory[directory()] ?? {};
   const fileFor = v => entries()[v.id]?.file && matchesGGUF(entries()[v.id].file, v.bytes, directory()) ? entries()[v.id].file : join(directory(), 'image', v.id, v.file);
   const persist = () => writeFileSync(stateFile, JSON.stringify(saved, null, 2));
+  function downloadUrlsFor(v) {
+    const hfBase = (process.env.HF_ENDPOINT || '').trim().replace(/\/+$/, '') || 'https://huggingface.co';
+    const hfUrl = `${hfBase}/${catalog.repo}/resolve/${catalog.revision}/${v.file}`;
+    if (effectiveDownloadSource(dataDir) === 'modelscope' && MS_IMAGE_REPOS.has(catalog.repo)) {
+      const msBase = (process.env.MODELSCOPE_ENDPOINT || '').trim().replace(/\/+$/, '') || 'https://www.modelscope.cn';
+      const msUrl = `${msBase}/models/${catalog.repo}/resolve/master/${v.file}`;
+      return [msUrl, hfUrl];
+    }
+    return [hfUrl];
+  }
   function installed(v) {
     const entry = entries()[v.id];
     if (!real) return entry?.simulated === true;
@@ -42,7 +71,7 @@ export function createImageModels({ dataDir, modelsDir, real = false, changed = 
       variants: catalog.variants.map(v => ({ ...v, downloadGb: v.bytes / 1e9,
         state: runtime.get(v.id)?.state ?? (installed(v) ? 'installed' : 'available'),
         progress: runtime.get(v.id)?.progress, error: runtime.get(v.id)?.error,
-        downloadUrl: `${(process.env.HF_ENDPOINT || '').trim().replace(/\/+$/, '') || 'https://huggingface.co'}/${catalog.repo}/resolve/${catalog.revision}/${v.file}` })),
+        downloadUrl: downloadUrlsFor(v)[0] })),
     };
   }
   const emit = () => changed(library());
@@ -69,7 +98,9 @@ export function createImageModels({ dataDir, modelsDir, real = false, changed = 
     if (real) {
       mkdirSync(directory(), { recursive: true });
       const disk = statfsSync(directory());
-      if (disk.bavail * disk.bsize < v.bytes + 512 * 1024 ** 2) throw new Error('There is not enough free storage for this image model.');
+      const partPath = fileFor(v) + '.part';
+      const existingPartBytes = existsSync(partPath) ? statSync(partPath).size : 0;
+      if (disk.bavail * disk.bsize + existingPartBytes < v.bytes + 512 * 1024 ** 2) throw new Error('There is not enough free storage for this image model.');
     }
     const controller = new AbortController();
     runtime.set(id, { state: 'downloading', progress: { pct: 0, stage: 'Downloading' } });
@@ -85,28 +116,41 @@ export function createImageModels({ dataDir, modelsDir, real = false, changed = 
           }
         } else {
           mkdirSync(join(directory(), 'image', v.id), { recursive: true });
-          const url = library().variants.find(row => row.id === id).downloadUrl;
-          const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(30 * 60 * 1000)]);
-          const response = await fetcher(url, { signal, redirect: 'follow' });
-          if (!response.ok || !response.body) throw new Error(`Image download failed (${response.status}).`);
-          const hash = createHash('sha256');
-          let received = 0, magic = Buffer.alloc(0), lastEmit = 0;
-          const verify = new Transform({ transform(chunk, encoding, callback) {
-            received += chunk.length;
-            if (magic.length < 4) magic = Buffer.concat([magic, chunk.subarray(0, 4 - magic.length)]);
-            if (received > v.bytes) return callback(new Error('The image model file is larger than expected.'));
-            hash.update(chunk);
-            if (Date.now() - lastEmit > 250) {
-              lastEmit = Date.now();
-              runtime.set(id, { state: 'downloading', progress: { pct: Math.min(99, received / v.bytes * 100), stage: 'Downloading' } });
-              emit();
+          const urls = downloadUrlsFor(v);
+          let lastError = null;
+          for (const url of urls) {
+            rmSync(part, { force: true });
+            try {
+              const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(30 * 60 * 1000)]);
+              const response = await fetcher(url, { signal, redirect: 'follow' });
+              if (!response.ok || !response.body) throw new Error(`Image download failed (${response.status}).`);
+              const hash = createHash('sha256');
+              let received = 0, magic = Buffer.alloc(0), lastEmit = 0;
+              const verify = new Transform({ transform(chunk, encoding, callback) {
+                received += chunk.length;
+                if (magic.length < 4) magic = Buffer.concat([magic, chunk.subarray(0, 4 - magic.length)]);
+                if (received > v.bytes) return callback(new Error('The image model file is larger than expected.'));
+                hash.update(chunk);
+                if (Date.now() - lastEmit > 250) {
+                  lastEmit = Date.now();
+                  runtime.set(id, { state: 'downloading', progress: { pct: Math.min(99, received / v.bytes * 100), stage: 'Downloading' } });
+                  emit();
+                }
+                callback(null, chunk);
+              } });
+              await pipeline(Readable.fromWeb(response.body), verify, createWriteStream(part), { signal });
+              if (received !== v.bytes || magic.toString() !== 'GGUF' || hash.digest('hex') !== v.sha256) throw new Error('The downloaded image model did not pass verification. Retry the download.');
+              signal.throwIfAborted();
+              renameSync(part, fileFor(v));
+              lastError = null;
+              break;
+            } catch (err) {
+              rmSync(part, { force: true });
+              if (controller.signal.aborted) throw err;
+              lastError = err;
             }
-            callback(null, chunk);
-          } });
-          await pipeline(Readable.fromWeb(response.body), verify, createWriteStream(part), { signal });
-          if (received !== v.bytes || magic.toString() !== 'GGUF' || hash.digest('hex') !== v.sha256) throw new Error('The downloaded image model did not pass verification. Retry the download.');
-          signal.throwIfAborted();
-          renameSync(part, fileFor(v));
+          }
+          if (lastError) throw lastError;
         }
         controller.signal.throwIfAborted();
         saved = { ...saved, installedByDirectory: { ...saved.installedByDirectory, [directory()]: { ...entries(), [id]: { simulated: !real, sha256: v.sha256, installedAt: new Date().toISOString() } } } };

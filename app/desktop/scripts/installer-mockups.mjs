@@ -6,7 +6,7 @@
  *
  *   node app/desktop/scripts/installer-mockups.mjs [--out <folder>]
  */
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -19,29 +19,29 @@ const dist = join(host, 'dist');
 const css = readdirSync(join(dist, 'assets')).filter(f => f.endsWith('.css')).map(f => readFileSync(join(dist, 'assets', f), 'utf8')).join('\n');
 const logo = theme => readFileSync(join(dist, 'brand', `strata-lockup-${theme}.svg`), 'utf8');
 const { chromium } = await import(pathToFileURL(join(host, 'node_modules/playwright-core/index.mjs')).href).catch(() => import('playwright-core'));
-const CHROME = process.env.CHROME ?? ['C:/Program Files/Google/Chrome/Application/chrome.exe', '/usr/bin/google-chrome'].find(existsSync);
+const CHROME = process.env.CHROME ?? ['C:/Program Files/Google/Chrome/Application/chrome.exe', '/usr/bin/google-chrome', '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'].find(existsSync);
 
 const check = '<svg class="st-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>';
 const folder = '<svg class="st-icon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>';
 
 const screens = {
-  welcome: theme => `<header class="onboard-header"><span class="mock-logo">${logo(theme)}</span></header>
-    <div class="onboard-welcome-copy"><h1>State of the art. At home.</h1><p>Strata runs AI on your own computer.<br>Setting it up takes a few minutes.</p>
-    <div class="onboard-benefits"><span>${check}Private</span><span>${check}Fast</span><span>${check}Easy to use</span></div></div>
-    <footer class="onboard-footer onboard-footer--welcome"><button class="st-btn st-btn--primary">Install Strata</button><small>Installs for you only. No administrator needed.</small></footer>`,
-  where: theme => `<header class="onboard-header"><span class="mock-logo">${logo(theme)}</span></header>
+  welcome: theme => `<header class="mock-header"><span class="mock-logo">${logo(theme)}</span></header>
+    <div class="mock-welcome-copy"><h1>State of the art. At home.</h1><p>Strata runs AI on your own computer.<br>Setting it up takes a few minutes.</p>
+    <div class="mock-benefits"><span>${check}Private</span><span>${check}Fast</span><span>${check}Easy to use</span></div></div>
+    <footer class="mock-footer mock-footer--welcome"><button class="st-btn st-btn--primary">Install Strata</button><small>Installs for you only. No administrator needed.</small></footer>`,
+  where: theme => `<header class="mock-header"><span class="mock-logo">${logo(theme)}</span></header>
     <div class="mock-body"><h2 class="mock-title">Where should Strata go?</h2><p class="mock-sub">This is the right place for most people.</p>
-    <div class="onboard-folder">${folder}<div><strong>Your Strata folder</strong><small>C:\\Users\\Alex\\AppData\\Local\\Strata</small></div><button class="st-btn st-btn--sm">Change</button></div>
+    <div class="mock-folder">${folder}<div><strong>Your Strata folder</strong><small>C:\\Users\\Alex\\AppData\\Local\\Strata</small></div><button class="st-btn st-btn--sm">Change</button></div>
     <p class="mock-note">About 310 MB. Your models and chats are kept somewhere else and are never removed by an update.</p></div>
-    <footer class="onboard-footer"><button class="st-btn st-btn--ghost">Back</button><span></span><button class="st-btn st-btn--primary">Install</button></footer>`,
-  installing: theme => `<header class="onboard-header"><span class="mock-logo">${logo(theme)}</span></header>
+    <footer class="mock-footer"><button class="st-btn st-btn--ghost">Back</button><span></span><button class="st-btn st-btn--primary">Install</button></footer>`,
+  installing: theme => `<header class="mock-header"><span class="mock-logo">${logo(theme)}</span></header>
     <div class="mock-body"><h2 class="mock-title">Installing Strata…</h2><p class="mock-sub">Copying the app and its engine room. You can keep working meanwhile.</p>
-    <div class="onboard-progress" style="--p:62%"><progress max="100" value="62"></progress></div>
-    <div class="onboard-progress-meta"><span>62% · 190 / 310 MB</span><div class="onboard-progress-actions"><span>About 1 min left</span><button>Cancel</button></div></div></div>
-    <footer class="onboard-footer"><span></span><span class="mock-hint">Next: choose your first model inside Strata.</span><button class="st-btn st-btn--primary" disabled>Installing…</button></footer>`,
-  done: theme => `<header class="onboard-header"><span class="mock-logo">${logo(theme)}</span></header>
-    <div class="onboard-welcome-copy"><h1>Strata is ready.</h1><p>Open it to pick your first model. Strata downloads it for you and gets it ready.</p></div>
-    <footer class="onboard-footer onboard-footer--welcome"><button class="st-btn st-btn--primary">Open Strata</button><small>A shortcut was added to your Start menu and desktop.</small></footer>`,
+    <div class="mock-progress" style="--p:62%"><progress max="100" value="62"></progress></div>
+    <div class="mock-progress-meta"><span>62% · 190 / 310 MB</span><div class="mock-progress-actions"><span>About 1 min left</span><button>Cancel</button></div></div></div>
+    <footer class="mock-footer"><span></span><span class="mock-hint">Choose a model when you open Chat.</span><button class="st-btn st-btn--primary" disabled>Installing…</button></footer>`,
+  done: theme => `<header class="mock-header"><span class="mock-logo">${logo(theme)}</span></header>
+    <div class="mock-welcome-copy"><h1>Strata is ready.</h1><p>Open Chat to choose a model. You can review any download before it starts.</p></div>
+    <footer class="mock-footer mock-footer--welcome"><button class="st-btn st-btn--primary">Open Strata</button><small>A shortcut was added to your Start menu and desktop.</small></footer>`,
 };
 
 const page = (name, theme) => `<!doctype html><html data-theme="${theme}"><head><meta charset="utf-8"><style>${css}
@@ -51,10 +51,22 @@ body{background:${theme === 'dark' ? '#0b0d0e' : '#e9edef'};margin:0;display:gri
 .mock-logo svg{height:22px;width:auto;display:block}
 .mock-body{padding:8px 36px 28px}.mock-title{font-size:28px;margin:16px 0 8px}.mock-sub{color:var(--st-ink-muted);margin:0 0 22px;line-height:1.6}
 .mock-note{color:var(--st-ink-muted);font-size:12px;margin-top:16px;line-height:1.6}.mock-hint{font-size:12px;color:var(--st-ink-muted)}
-.onboard-progress progress{width:100%}
-.guided-onboarding{min-height:430px;display:flex;flex-direction:column}.onboard-footer{margin-top:auto}
+.mock-content{min-height:430px;display:flex;flex-direction:column;color:var(--st-ink)}
+.mock-header{padding:26px 36px}
+.mock-welcome-copy{max-width:510px;margin:auto;text-align:center;padding:12px}
+.mock-welcome-copy h1{font-size:30px;letter-spacing:-.03em;margin:0 0 12px}
+.mock-welcome-copy p{font-size:15px;line-height:1.55;color:var(--st-ink-muted)}
+.mock-benefits,.mock-benefits span,.mock-folder,.mock-progress-actions,.mock-progress-meta{display:flex;align-items:center;gap:12px}
+.mock-benefits{justify-content:center;gap:24px;margin-top:24px}.mock-benefits span{gap:6px}
+.mock-folder{padding:14px 18px;border:1px solid var(--st-line);border-radius:12px}
+.mock-folder div{flex:1}.mock-folder small,.mock-footer small{display:block;color:var(--st-ink-muted);margin-top:4px}
+.mock-progress progress{width:100%;height:8px;accent-color:var(--st-accent)}
+.mock-progress-meta{justify-content:space-between;font-size:13px;color:var(--st-ink-muted);margin-top:6px}
+.mock-progress-actions button{background:none;color:var(--st-ink);border:0}
+.mock-footer{margin-top:auto;display:flex;align-items:center;justify-content:space-between;padding:18px 36px;border-top:1px solid var(--st-line-soft)}
+.mock-footer--welcome{flex-direction:column;border:0;gap:6px;padding-bottom:30px}
 </style></head><body><div class="mock-window"><div class="mock-titlebar"><span>Strata setup</span><span>–  ☐  ✕</span></div>
-<div class="setup guided-onboarding" data-step="${name === 'welcome' || name === 'done' ? 1 : 2}">${screens[name](theme)}</div></div></body></html>`;
+<div class="mock-content">${screens[name](theme)}</div></div></body></html>`;
 
 const browser = await chromium.launch({ executablePath: CHROME, headless: true });
 const written = [];

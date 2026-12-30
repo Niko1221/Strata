@@ -60,6 +60,13 @@ public:
     bool exchange_cached_expert(int64_t layer, int32_t incoming, int32_t outgoing,
                                 void* device_slot, void* stream, std::string& err);
     uint64_t mirrored_bytes() const { return mirror_bytes_; }
+    // #11528 (A770 --stream-experts mirror keep): recycle mirror buffers freed by swapped-in experts to hold evicted
+    // experts without extra RAM. `keep_spare` pops a free buffer of the layer's blob size; `keep_commit` transfers
+    // ownership after the in-order refill queue lands; `keep_verify` checks the kept bytes against the GGUF.
+    bool keep_possible() const;
+    uint8_t* keep_spare(int64_t layer);
+    void keep_commit(int64_t layer, int32_t in, int32_t out, uint8_t* out_buf);
+    bool keep_verify(int64_t layer, int32_t expert) const;
 
 private:
     int fd_of(int64_t layer, int role, std::string& err);
@@ -80,6 +87,7 @@ private:
                                                    ///< (Arc A-series) refuses a single host allocation past ~3 GiB
     uint64_t mirror_bytes_ = 0;
     std::vector<uint8_t*> mirror_ptr_;             ///< per (layer, expert): its blob in the chunks, null = not mirrored
+    std::unordered_map<uint64_t, std::vector<uint8_t*>> keep_free_;  ///< free mirror buffers by blob size (#11528)
     std::vector<const uint8_t*> layer_first_;      ///< per layer: its first mirrored blob, null = none
 };
 

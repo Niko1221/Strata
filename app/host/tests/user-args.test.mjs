@@ -10,6 +10,7 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createNativeControl } from '../server/native-control.mjs';
+import { packagedGpu } from './helpers/packaged-gpu.mjs';
 import { resourceSettings, explicitReserve } from '../server/native-resources.mjs';
 import { capture, merge, groups } from '../server/native-user-args.mjs';
 
@@ -32,7 +33,7 @@ function fixture(config = {}, { gpus = [{ index: 0, vram_gb: 12 }] } = {}) {
     async start() { return { ok: true, state: 'ready' }; },
     async stop() { return { ok: true }; },
   };
-  const native = createNativeControl({ control, hardwareProbe: () => gpus, directory: data, spawnProcess: () => { throw new Error('no process'); }, fetcher: async () => Response.json({ status: 'ok' }), requests: () => [] });
+  const native = createNativeControl({ control, ...packagedGpu({ gpus }), directory: data, fetcher: async () => Response.json({ status: 'ok' }), requests: () => [] });
   return { native, saved, path, read: () => JSON.parse(readFileSync(path, 'utf8')), write: c => writeFileSync(path, JSON.stringify(c)), cleanup: () => rmSync(root, { recursive: true, force: true }) };
 }
 const finish = async (native, id) => { for (let i = 0; i < 500; i++) { const job = native.state().jobs.find(j => j.id === id); if (job.state !== 'running') return job; await new Promise(r => setTimeout(r, 10)); } throw new Error('job did not finish'); };

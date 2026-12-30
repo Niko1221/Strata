@@ -58,6 +58,7 @@ class Entrypoint(unittest.TestCase):
         env = {k: v for k, v in os.environ.items() if k not in ("MODEL", "API_KEY", "CONTEXT", "VISION", "TUNE", "PORT", "GPU", "GPUS", "LOOP", "FAMILY")}
         env.update(STUB_LOG=str(self.log), STRATA_CPUINFO=str(self.tmp / "cpuinfo"), **extra)
         (self.tmp / "cpuinfo").write_text("flags : fpu avx2 sse4_2\n")
+        env["VISION_TOKENS"] = extra.get("VISION_TOKENS", "")
         return env
 
     def start(self, **extra) -> subprocess.Popen:
@@ -96,6 +97,15 @@ class Entrypoint(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertIn("launch --stop --preset office", self.log.read_text())
         self.assertIn("stopped", self.log.read_text())
+
+    def test_picture_budget_reaches_launch_with_an_existing_docker_preset(self):
+        p = self.start(STUB_PRESET="1", VISION_TOKENS="1024")
+        line = self.launch_line(self.wait_for("--show-key"))
+        self.assertIn("--preset docker", line)
+        self.assertIn("--vision-tokens 1024", line)
+        self.assertNotIn("--vision ", line)
+        code, _, err = self.stop(p)
+        self.assertEqual(code, 0, err)
 
     def test_drafting_and_draft_vocab_become_flags(self):
         """#5786: DRAFTING and DRAFT_VOCAB reach strata launch as --drafting / --draft-vocab."""
@@ -172,6 +182,7 @@ class Entrypoint(unittest.TestCase):
         log = self.wait_for("--show-key")
         self.assertIn("--save-preset docker", self.launch_line(log))
         self.assertNotIn("--model ", self.launch_line(log))
+        self.assertNotIn("--vision-tokens", self.launch_line(log))
         code, out, err = self.stop(p)
         self.assertIn("No MODEL was set", err)
         self.assertIn("made one", err)                                   # no API_KEY given: told how to show the generated key
