@@ -9178,6 +9178,36 @@ def engine_exe(eng: Path) -> str:
     return "component:strata-engine" if CONTROL else str(eng / EXE)
 
 
+def vision_component_ref(reader_path, eng: Path | None, *, exe_ref: str | None = None) -> str:
+    """#12278: write `vision.exe` / `vision.cpu_exe` as a dynamic component reference
+    (`component:<id>/<reader>`) when the engine is a managed component package (holding
+    `engine-component.json`) and `reader_path` is a strata-vision helper inside `eng`, so
+    engine updates and auto-rollbacks automatically switch the vision helper too.
+    Non-component / local-build / mock engine folders keep `str(reader_path)` unchanged."""
+    if reader_path is None:
+        return ""
+    raw = str(reader_path)
+    if engine_component.is_reference(raw) or eng is None:
+        return raw
+    eng_ref = exe_ref if exe_ref is not None else engine_exe(Path(eng))
+    if not engine_component.is_reference(eng_ref):
+        return raw
+    if not (Path(eng) / engine_component.MANIFEST).is_file():
+        return raw
+    p = Path(raw)
+    try:
+        same_dir = os.path.normcase(os.path.abspath(str(p.parent))) == os.path.normcase(os.path.abspath(str(Path(eng))))
+    except OSError:
+        same_dir = False
+    if not same_dir:
+        return raw
+    stem = p.name[:-4] if p.name.lower().endswith(".exe") else p.name
+    if stem.lower() not in ("strata-vision", "strata-vision-hip", "strata-vision-sycl"):
+        return raw
+    comp_id, _ = engine_component.split_reference(eng_ref)
+    return engine_component.program_reference(comp_id, stem)
+
+
 _CUSTOM: dict = {}                                     # --custom-label: what run_tag decided for this run's custom build (read by write_setup_config)
 _OWN_FIRST: Path | None = None                         # --gguf-dir FILE with --custom-label: the file the person picked (the first shard of a split set)
 
@@ -12082,11 +12112,14 @@ def install_own_path(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
         old_cfg = cfg_path if cfg_path.is_file() else adopted
         vt = vision_tokens(getattr(a, "vision_tokens", None), vision, old_cfg)
         cfg["args"].append("--vision")
-        cfg["vision"] = {"exe": str(eng / VEXE), "mmproj": str(mmproj), "model": str(gguf), "gpu": vision == "gpu",
+        cfg["vision"] = {"exe": vision_component_ref(eng / VEXE, eng), "mmproj": str(mmproj), "model": str(gguf), "gpu": vision == "gpu",
                          "max_tokens": vt}          # the text model, opened vocab-only
         if reader is not None:                      # AMD: the HIP reader with the CPU reader behind it, or the CPU reader
             from strata_control import vision_reader as VR
             cfg["vision"] = VR.vision_section(reader, cfg["vision"])
+            cfg["vision"]["exe"] = vision_component_ref(cfg["vision"]["exe"], eng)
+            if cfg["vision"].get("cpu_exe"):
+                cfg["vision"]["cpu_exe"] = vision_component_ref(cfg["vision"]["cpu_exe"], eng)
         if vision == "cpu":
             cfg["vision"]["threads"] = vision_threads()
     elif getattr(a, "vision_tokens", None) is not None:
@@ -12923,10 +12956,12 @@ QWEN4_FAMILIES = {
 
 
 def qwen4_folder(a) -> Path:
-    """Where the Qwen4-35B-A3B files live: --gguf-dir (the person's own folder or file), else <models>/qwen4-35b-a3b."""
+    """Where the Qwen4-35B-A3B files live: --gguf-dir (the person's own folder or file, unwinding any
+    trailing `main/<tier>` or `metal/<tier>` conversion subdir, #12220), else <models>/qwen4-35b-a3b."""
     if getattr(a, "gguf_dir", None):
         p = Path(a.gguf_dir)
-        return p.parent if p.is_file() else p
+        base = p.parent if p.is_file() else p
+        return qwen4_family.strip_conversion_subdir(base)
     return Path(getattr(a, "models_dir", None) or (home() / "models")) / qwen4_family.FAMILY
 
 
@@ -13174,8 +13209,8 @@ def qwen4_ms_url(role: str, build: str | None = None) -> str:
 _QWEN4_MS_META_UNAVAILABLE: set[str] = set()
 
 
-def qwen4_ms_mismatch(role: str, build: str | None, sha: str) -> str | None:
-    """A rolling ModelScope digest that differs from every pin, if its metadata is available."""
+def qwen4_ms_mismatch(role: str, build: str | None, sha: str, *, size: int | None = None) -> str | None:
+    """A rolling ModelScope digest (or size) that differs from every pin, if its metadata is available."""
     repo, _ = qwen4_family.gguf_source(build, role)
     if repo in _QWEN4_MS_META_UNAVAILABLE:
         return None
@@ -13185,7 +13220,9 @@ def qwen4_ms_mismatch(role: str, build: str | None, sha: str) -> str | None:
         if repo not in _ms_files:  # an unavailable listing, as opposed to a missing path in a listing
             _QWEN4_MS_META_UNAVAILABLE.add(repo)
         return None
-    digest = meta[1]
+    ms_size, digest = meta[0], meta[1]
+    if size and ms_size and int(ms_size) != int(size):
+        return digest if re.fullmatch(r"[0-9a-f]{64}", str(digest or "")) else f"size:{ms_size}"
     if re.fullmatch(r"[0-9a-f]{64}", digest) and digest not in (sha, *qwen4_family.gguf_earlier_shas(build, role)):
         return digest
     return None
@@ -13202,7 +13239,7 @@ def qwen4_auto_plan(urls: list, role: str, build: str | None, size: int | None, 
         return urls, (), None
     ms = qwen4_ms_url(role, build)
     if size and sha and (automatic or ms in urls):
-        mismatch = qwen4_ms_mismatch(role, build, sha)
+        mismatch = qwen4_ms_mismatch(role, build, sha, size=size)
         if mismatch:
             name = qwen4_family.gguf_files(build)[role][0]
             warn(f"{name}: ModelScope's published SHA-256 ({mismatch[:12]}…) differs from the pinned file. "
@@ -13326,14 +13363,18 @@ def qwen4_download(name: str, dst: Path, what: str | None = None, *, subdir: str
     fail(f"could not download {label}: " + (str(last) if last is not None else "every host gave up"), "check your internet connection and run it again (the download resumes where it stopped)")
 
 
-def qwen4_gguf_have(a, dst: Path, size) -> bool:
+def qwen4_gguf_have(a, dst: Path, size, *, build: str | None = None, role: str | None = None) -> bool:
     if not dst.is_file():
         return False
     if done(dst) or getattr(a, "gguf_dir", None):
         _cleanup_stale_part(dst)
         return True
-    if size is not None and dst.stat().st_size == size and not dst.with_name(dst.name + ".part").exists():
-        return True
+    actual = dst.stat().st_size
+    if not dst.with_name(dst.name + ".part").exists():
+        if size is not None and actual == size:
+            return True
+        if role == "shard1" and qwen4_family.gguf_pin_for_size(build, role, actual) is not None:
+            return True
     return False
 
 
@@ -13422,7 +13463,14 @@ def qwen4_gguf_fetch(a, role: str, folder: Path, own: bool, build: str | None = 
                 folder, own, dst = home_dir, False, home_dir / base
         else:
             folder, own, dst = home_dir, False, home_dir / base
-    if qwen4_gguf_have(a if own or role != "mmproj" else None, dst, size):
+    if qwen4_gguf_have(a if own or role != "mmproj" else None, dst, size, build=build, role=role):
+        # #12233: if an existing local shard 1 matches an alternate published Unsloth revision (e.g. pre-v3.5 252c8a4e or 85a51187),
+        # verify against that revision's size and SHA-256 without forcing a 17-40 GB re-download.
+        if role == "shard1" and dst.is_file():
+            matched_pin = qwen4_family.gguf_pin_for_size(build, role, dst.stat().st_size)
+            if matched_pin is not None and matched_pin[1] != size:
+                size, sha, earlier = matched_pin[1], matched_pin[2], matched_pin[3]
+                also_note = f"  {base} is an earlier published Unsloth revision; it is used as it is"
         ok(f"{base} already downloaded")
         if role == "shard1" and build in qwen4_family.GSQ_BUILDS and not own and sha:
             if not patch:                                           # the draft layer is OFF: nothing is fetched for it; the earlier published file is as good as the new one until it is turned on
@@ -13521,7 +13569,10 @@ def qwen4_gguf_prepare(folder: Path, shard1: Path, pack: Path, build: str | None
                  "choose a supported Qwen4 GGUF build or check the downloaded file")
     trunk = folder / qwen4_family.gguf_trunk_view(build)
     split_args = qwen4_family.gguf_split_args(build, backend=backend)       # the row's extra split arguments are part of the stamp: other arguments, another trunk (made again)
-    if direct_native and not split_args and not trunk.is_file() and qwen4_family.split_shards_complete(shard1):
+    split_mismatch = qwen4_family.split_shards_header_mismatch(shard1) if (direct_native and not split_args and not trunk.is_file()) else None
+    if split_mismatch:
+        say(f"  Split shard header mismatch ({split_mismatch}): falling back to single-file trunk view + --ple-gguf ...")
+    if direct_native and not split_args and not trunk.is_file() and not split_mismatch and qwen4_family.split_shards_complete(shard1):
         prepared_again(pack, "iq_pack")
         pack_there = (pack / "native_experts.txt").exists() and (pack / "tokenizer" / "vocab.json").exists()
         pack_from = prepared_files.source_state(pack, shard1, ["--direct-native"]) if pack_there else "unknown"
@@ -14686,7 +14737,7 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
         else:
             _vt = vision_tokens(None, "gpu", saved_vision)
         cfg["vision"] = {
-            "exe": str(reader_exe),
+            "exe": vision_component_ref(reader_exe, eng),
             "mmproj": str(mmproj),
             "model": str(trunk),
             "gpu": use_gpu,
@@ -14694,7 +14745,7 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
             "threads": vision_threads(),
         }
         if reader_cpu_fallback is not None:
-            cfg["vision"]["cpu_exe"] = str(reader_cpu_fallback)
+            cfg["vision"]["cpu_exe"] = vision_component_ref(reader_cpu_fallback, eng)
     if mtp_rt is not None:
         cfg[qwen4_family.MTP_CONFIG_KEY] = str(mtp_rt)
         cfg[qwen4_family.MTP_MODE_KEY] = "on" if mtp_mode == "on" else "auto"
@@ -15225,7 +15276,7 @@ def install_qwen4_metal(a, family, fam, gpu, port, adopted, *, model, ctx, tag, 
         cfg[qwen4_family.LOOP_CONFIG_KEY] = str(loop_path)                # absent = Loop off
         cfg[qwen4_family.LOOP_DIRECT_CONFIG_KEY] = True                    # the server bypasses the Loop for Effort Off itself (never an engine flag)
     if vision_ok:                                                       # pictures: strata-vision reads the converted mmproj with the Metal tower (the server adds --vision handling)
-        cfg["vision"] = qwen4_family.metal_vision_section(reader, mp, vision_tokens(getattr(a, "vision_tokens", None), "gpu", qwen4_saved_vision(tag, adopted)))
+        cfg["vision"] = qwen4_family.metal_vision_section(vision_component_ref(reader, eng), mp, vision_tokens(getattr(a, "vision_tokens", None), "gpu", qwen4_saved_vision(tag, adopted)))
     if a.host:
         cfg["host"] = a.host
     if a.api_key:
@@ -15572,7 +15623,8 @@ def qwen4_main_prepare_if_needed(
     if vision_ok:
         kept = cfg.get("vision") if isinstance(cfg.get("vision"), dict) else None          # the config being converted again (a v3 update, a re-prepare) keeps its picture budget
         rkind = qwen4_family.main_reader_kind(be, vram_gb=vram_gib)
-        out["vision"] = qwen4_family.main_vision_section(reader, mp, qwen4_main_vision_tokens(None, kept, rkind), gpu=rkind == "gpu")
+        reader_val = vision_component_ref(reader, Path(reader).parent, exe_ref=out["exe"]) if not engine_component.is_reference(str(reader)) else str(reader)
+        out["vision"] = qwen4_family.main_vision_section(reader_val, mp, qwen4_main_vision_tokens(None, kept, rkind), gpu=rkind == "gpu")
     return out
 
 
@@ -15754,7 +15806,13 @@ def install_qwen4_main(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
         cfg[qwen4_family.LOOP_DIRECT_CONFIG_KEY] = True
     if vision_ok:
         rkind = "gpu" if vision_gpu else "cpu"
-        cfg["vision"] = qwen4_family.main_vision_section(reader, mp, qwen4_main_vision_tokens(getattr(a, "vision_tokens", None), qwen4_saved_vision(tag, adopted), rkind), gpu=vision_gpu, cpu_exe=reader_cpu_fallback)
+        cfg["vision"] = qwen4_family.main_vision_section(
+            vision_component_ref(reader, eng),
+            mp,
+            qwen4_main_vision_tokens(getattr(a, "vision_tokens", None), qwen4_saved_vision(tag, adopted), rkind),
+            gpu=vision_gpu,
+            cpu_exe=vision_component_ref(reader_cpu_fallback, eng) if reader_cpu_fallback is not None else None,
+        )
     cfg.update(qwen4_card_keys(a, gpu, multi=multi))                   # G1 (#8011): persist all selected GPUs & layer_split
     if a.host:
         cfg["host"] = a.host
@@ -15839,7 +15897,7 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
         fail(qwen4_family.intel_tier_hidden(backend), "choose UD-Q4_K_XL")
     if not model:                                      # the build: asked (the recommended one is the default), or the recommended one with --yes
         if a.yes or getattr(a, "gguf_dir", None):
-            model = rec["build"] if not getattr(a, "gguf_dir", None) else (qwen4_family.build_of_file(a.gguf_dir) or qwen4_family.build_of_gguf_file(a.gguf_dir) or rec["build"])
+            model = rec["build"] if not getattr(a, "gguf_dir", None) else (qwen4_family.build_of_file(a.gguf_dir) or qwen4_family.build_of_converted_file(a.gguf_dir) or qwen4_family.build_of_gguf_file(a.gguf_dir) or rec["build"])
         else:
             say()
             say("  Builds (the PLE table and the other small files come with every one):")
@@ -18059,11 +18117,12 @@ def install_glimmer(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted
         draft_path=draft_path, mmproj_path=vis_path, draft=bool(draft_path), vision_mode=vis_choice or pl.vision_mode, kv=kv_word, data_dir=data,
         vision=vision,
     )
+    glimmer_drafting = ("dflash2" if drafting_arg in ("dflash2", "mtp", "on") else "auto") if (draft_path is not None and "--draft" in args) else "off"
     cfg = {
         "exe": engine_exe(eng), "args": args, "cwd": str(ROOT), "tokenizer": str(tokdir),
         "model_name": f"{glimmer_family.TAG}{model.lower()}", "arch": fam["arch"],
         "log": str(home() / f"strata-{tag.lower()}.log"), "lib_dirs": lib_dirs,
-        "port": port, "drafting": "off", "family": family,
+        "port": port, "drafting": glimmer_drafting, "family": family,
     }
     if backend != "cuda":
         cfg["backend"] = backend
