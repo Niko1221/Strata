@@ -14780,6 +14780,20 @@ int main(int argc, char **argv) try {
                     if (strata::device_is_lost() || strata::is_device_lost(err)) device_lost_exit(1);
                     return 1;
                 }
+                // Diagnostics, as in the CUDA / HIP serve loop: STRATA_DUMP_FIRST_LOGITS=<path> writes the logits of each
+                // request's first window to <path>.<n> (tools/quant_quality.py prompt reads them)
+                if (first_window) {
+                    static const char* fl = std::getenv("STRATA_DUMP_FIRST_LOGITS");
+                    static int fl_n = 0;
+                    if (fl != nullptr) {
+                        std::vector<float> row((size_t) ver.vocab());
+                        const std::string path = std::string(fl) + "." + std::to_string(fl_n++);
+                        std::FILE* f = ver.copy_logits(0, row.data()) ? std::fopen(path.c_str(), "wb") : nullptr;
+                        if (f == nullptr || std::fwrite(row.data(), sizeof(float), row.size(), f) != row.size())
+                            std::fprintf(stderr, "strata serve: STRATA_DUMP_FIRST_LOGITS: cannot write %s\n", path.c_str());
+                        if (f) std::fclose(f);
+                    }
+                }
                 int32_t fol_tgt[strata::kernels::kVerifyMaxT];
                 if (!fol.empty()) {   // STRATA_FOLLOW: the forced continuation stands in for the argmax
                     for (int i = 0; i < T && i < strata::kernels::kVerifyMaxT; ++i) {
