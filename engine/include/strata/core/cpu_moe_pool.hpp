@@ -49,6 +49,7 @@ struct CpuMoePolicyThresholds {
     double share_ceiling    = 0.95;   ///< Upper clamp for hybrid CPU+PCIe share before DMA-only jump
     double share_floor      = 0.10;   ///< Lower clamp for non-zero hybrid PCIe share
     int    batch_dma_max_rows = 4;    ///< Never drop CPU workers (pcie_frac=1.0) on wide batches where misses exceed staging_cap
+    bool   confirm_hybrid_step = false;  ///< Require two readings for a one-step hybrid adjustment after warmup.
 };
 
 struct CpuMoeActivationInput {
@@ -148,6 +149,7 @@ private:
     int     reprobe_countdown_ = 0;
     int     reprobe_interval_  = 256;
     double  prev_hybrid_frac_  = 0.55;
+    double  pending_hybrid_frac_ = -1.0;
 };
 
 }  // namespace strata::core

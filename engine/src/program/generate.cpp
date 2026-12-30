@@ -21510,6 +21510,7 @@ int main(int argc, char** argv) {
             }
             strata::core::CpuMoePolicyThresholds thr{};
             thr.share_ceiling = pcie_share_max();
+            thr.confirm_hybrid_step = strata::pcie_confirm_hybrid_step(pfd_serve);
             cpu_moe_pool.configure(
                 moe_plan, o.pcie_probe_gbps, avg_blob, o.batch,
                 drive.d.plan ? (int) drive.d.plan->staging_cap : 16,

@@ -294,6 +294,58 @@ int main() {
         CHECK(pool.calibrating());  // A10 (#11311): periodic 256..1024-window re-probe stays active
     }
 
+    // At 28.8 GB/s a small timing change can round 30% up to 35% between two admissions.
+    // One warmup and three batches, each with four admissions followed by 15 four-row windows.
+    {
+        CpuMoeActivationInput in;
+        in.pool_frac = 0.40;
+        in.link_gbs = 28.8;
+        in.cpu_workers = 16;
+        in.batch_slots = 4;
+        const auto plan = plan_cpu_moe_activation(in);
+        CHECK(near(plan.initial_pcie_frac, 0.20));
+        CpuMoeMissPool pool;
+        auto replay = [&](bool confirm, double second, double third, double at40, double at72) {
+            CpuMoePolicyThresholds thr;
+            thr.confirm_hybrid_step = confirm;
+            pool.configure(plan, in.link_gbs, 2.0e6, 4, 16, true, false, true, false, thr);
+            double ms = 0.0, share = plan.initial_pcie_frac;
+            int64_t jobs = 0;
+            for (int w = 1; w <= 76; ++w) {
+                const int rows = (w - 1) % 19 < 4 ? 1 : 4;
+                const double rate = w <= 8 ? 37.6 : w <= 40 ? second : third;
+                jobs += 32 * rows;
+                ms += 32 * rows * 2.0 / rate;
+                const double next = pool.on_window(ms, jobs, share, nullptr, nullptr, nullptr, rows);
+                if (next >= 0.0) share = next;
+                CHECK(near(share, w < 8 ? 0.20 : w < 40 ? 0.30 : w < 72 ? at40 : at72));
+                CHECK(near(pool.current_pcie_frac(), share));
+            }
+            CHECK(pool.updates() == 3 && !pool.calibrating());
+        };
+        replay(false, 32.2, 33.5, 0.35, 0.30);  // existing automatic policy
+        replay(true,  32.2, 33.5, 0.30, 0.30);  // isolated slow sample
+        replay(true,  31.0, 32.2, 0.30, 0.35);  // sustained change
+        replay(true,  33.5, 31.0, 0.30, 0.30);  // last reading alone
+        replay(true,  42.0, 43.0, 0.30, 0.25);  // one step down
+        replay(true,  31.0, 42.0, 0.30, 0.30);  // conflicting steps
+        replay(true,  25.0, 25.0, 0.45, 0.45);  // larger corrections still take effect immediately
+
+        // A stall must still switch to DMA, then re-probe and recover without a second confirmation.
+        CpuMoePolicyThresholds thr;
+        thr.confirm_hybrid_step = true;
+        pool.configure(plan, in.link_gbs, 2.0e6, 4, 16, true, false, true, false, thr);
+        for (int w = 1; w <= 3; ++w)
+            pool.on_window(600.0 * w, 12 * w, pool.current_pcie_frac(), nullptr, nullptr);
+        CHECK(near(pool.current_pcie_frac(), 1.0));
+        for (int w = 1; w <= 256; ++w)
+            pool.on_window(1800.0, 36, 1.0, nullptr, nullptr);
+        CHECK(near(pool.current_pcie_frac(), 0.20));
+        for (int w = 1; w <= 12; ++w)
+            pool.on_window(1800.0 + w * 2.0, 36 + w * 42, pool.current_pcie_frac(), nullptr, nullptr);
+        CHECK(near(pool.current_pcie_frac(), 0.25));
+    }
+
     if (fails == 0) std::printf("cpu_moe_pool_test: ok\n");
     return fails == 0 ? 0 : 1;
 }

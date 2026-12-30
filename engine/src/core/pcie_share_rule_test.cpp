@@ -59,7 +59,7 @@ int main() {
     CHECK(pcie_auto_split_default(false, false, false, "1"));
     CHECK(pcie_auto_split_default(false, true, false, ""));   // empty = unset
     // PcieAuto on HIP outside gfx12: on for discrete gfx103x and discrete RDNA3 (gfx1100/1101/1102), off for other parts,
-    // an integrated GPU and 026; =auto turns it on anywhere, any other value (old) leaves it off, empty = unset
+    // an integrated GPU and 026; =auto and =confirm opt in, =old leaves it off, empty = unset
     CHECK(pcie_auto_hip_default("gfx1030", true, false, nullptr));
     CHECK(pcie_auto_hip_default("gfx1031", true, false, nullptr));
     CHECK(pcie_auto_hip_default("gfx1030:xnack-", true, false, nullptr));
@@ -80,6 +80,11 @@ int main() {
     CHECK(!pcie_auto_hip_default(nullptr, true, false, nullptr));
     CHECK(pcie_auto_hip_default("gfx1100", true, false, "auto"));
     CHECK(pcie_auto_hip_default("gfx1036", false, true, "auto"));
+    CHECK(pcie_auto_hip_default("gfx1100", true, false, "confirm"));
+    CHECK(pcie_confirm_hybrid_step("confirm"));
+    CHECK(!pcie_confirm_hybrid_step(nullptr));
+    CHECK(!pcie_confirm_hybrid_step("auto"));
+    CHECK(!pcie_confirm_hybrid_step("old"));
     // STRATA_PCIE_FAST_LINK=1 (opt-in): fast discrete link (>= 20 GB/s) jumps to 1.0 when link >= 0.75 * r; slow links / APU / 026 / unset stay unchanged
     CHECK(!pcie_fast_link_on(true, false, nullptr));
     CHECK(!pcie_fast_link_on(true, false, "0"));

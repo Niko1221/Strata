@@ -37,6 +37,7 @@
 #include "strata/sycl_doorbell.hpp"
 #include "strata/core/arch_defaults.hpp"
 #include "strata/core/cpu_moe_pool.hpp"
+#include "strata/core/pcie_share_rule.hpp"
 #include "strata/core/dma_batch.hpp"
 #include "strata/core/device.hpp"
 #include "strata/core/geometry.hpp"
@@ -9869,11 +9870,13 @@ int main(int argc, char **argv) try {
             double sum = 0.0;
             for (int64_t l = 0; l < g.n_layers; ++l) sum += (double) pl.blob_bytes(l);
             const double avg_blob = g.n_layers > 0 ? sum / (double) g.n_layers : 0.0;
+            strata::core::CpuMoePolicyThresholds thr{};
+            thr.confirm_hybrid_step = strata::pcie_confirm_hybrid_step(pfd_sycl);
             cpu_moe_pool.configure(
                 moe_plan, o.pcie_probe_gbps, avg_blob, o.batch,
                 drive.d.plan ? (int) drive.d.plan->staging_cap : 16,
                 /*discrete=*/true, /*defaults_026=*/false, /*k_rule_on=*/true,
-                cpu_exp_cfg.mode == strata::core::CpuExpertsMode::Fixed);
+                cpu_exp_cfg.mode == strata::core::CpuExpertsMode::Fixed, thr);
             pcie_auto.sync();
         }
         auto pcie_auto_step = [&](double& req_pcie_frac, int active_rows = 1) {
