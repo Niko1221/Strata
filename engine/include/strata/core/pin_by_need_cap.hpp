@@ -23,17 +23,18 @@ struct ByNeedCapDecision {
 };
 
 /// #11321: when whole-arena `cudaHostRegister` already failed on a Windows host with <= 36 GiB RAM
-/// (e.g. 16-32 GB PC with a 6 GB RTX 2060) and `STRATA_ARENA_PIN_GIB` is unset (-1), cap the sliced
-/// fallback registration to WDDM's shared-memory budget (`sliced_pin_limit`) instead of pinning
-/// slices past the WDDM ceiling until the driver stalls in pagefile/working-set thrash.
+/// (e.g. 16-32 GB PC) and `STRATA_ARENA_PIN_GIB` is unset (-1), cap the sliced fallback registration to
+/// WDDM's shared-memory / commit budget (`sliced_pin_limit`) instead of pinning slices past the WDDM
+/// ceiling until the driver refuses (which can poison later CUDA/cuBLAS calls even when `arena_bytes <= RAM/2`
+/// because auto KV-spill and pin reserve already hold part of the WDDM budget).
 /// Leaves >= 64 GB PCs (which pin 30+ GiB without thrashing) and explicit `STRATA_ARENA_PIN_GIB=0/N` unchanged.
 inline bool sliced_fallback_needs_wddm_cap(bool windows_host, bool already_capped, int env_gib,
                                            uint64_t total_phys_ram, uint64_t arena_bytes) noexcept {
     if (!windows_host || already_capped) return false;
     if (env_gib == -2) return true;   // explicit STRATA_ARENA_PIN_GIB=auto
     if (env_gib != -1) return false;  // explicit 0 (uncapped) or N (numeric cap)
-    if (total_phys_ram == 0) return false;
-    return total_phys_ram <= kWinTightRamSlicedCapThreshold && arena_bytes > (total_phys_ram / 2ull);
+    if (total_phys_ram == 0 || arena_bytes == 0) return false;
+    return total_phys_ram <= kWinTightRamSlicedCapThreshold;
 }
 
 /// #11321: cap `PinnedArena::ByNeed` range fragmentation to at most `max_ranges` `cudaHostRegister` calls.
