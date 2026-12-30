@@ -1,0 +1,9 @@
+[strata] 2026-12-23 16:16:45 engine started: /home/<user>/Strata/build-nemochonk-stock/strata-nemochonk --serve --model /home/<user>/Strata-data/models/unsloth/NemoChonk-Nano-95B-A7B/UD-Q8_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL-00001-of-00002.gguf --mtp-gguf /home/<user>/Strata-data/models/unsloth/NemoChonk-Nano-95B-A7B/mtp/mtp/mtp-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf --mmproj /home/<user>/Strata-data/models/unsloth/NemoChonk-Nano-95B-A7B/mmproj-BF16.gguf --gpu-ids 0,1,2,3 --ctx 262144 --chunk 4096 --kv bf16 --mtp-depth 2 --mtp-adaptive 1 --mtp-sample 1 --lookup 3 --cuda-graph 1 --promote 0 --expert-profile off
+[nc] --cuda-graph: GDP decode / verify segments run as CUDA graphs
+[nc] Loading Mistral 5 NemoChonk [native GGUF] (40 blocks: 32 GDP, 8 DSA, 28 MoE, 4 Dense, H=3072) on 4 GPU(s)...
+[nc] Loaded in 19.35s | CPU=41 thr (mxfp4=avx2-fma, sk=avx2) | FP8=0 KQ_lin=0 KQ_exp=0 SK=0 | P2P=0 | overlap=1 | promote=0 | MTP=1 | eprof=0 | kv=bf16 | chunk=4096
+[nc]   GPU 0 (NVIDIA GeForce RTX 2080 Ti, sm_75 FP16-TC, blocks 0..9): dense=2.40 GiB, kv+scratch=1.76 GiB, experts=9.56 GiB (512/512 slots/MoE = 100.0%)
+[nc]   GPU 1 (NVIDIA GeForce RTX 2080 Ti, sm_75 FP16-TC, blocks 10..19): dense=2.25 GiB, kv+scratch=1.76 GiB, experts=12.75 GiB (512/512 slots/MoE = 100.0%)
+[nc]   GPU 2 (NVIDIA GeForce RTX 2080 Ti, sm_75 FP16-TC, blocks 20..29): dense=2.25 GiB, kv+scratch=1.76 GiB, experts=12.75 GiB (512/512 slots/MoE = 100.0%)
+[nc]   GPU 3 (NVIDIA GeForce RTX 2080 Ti, sm_75 FP16-TC, blocks 30..39): dense=4.49 GiB, kv+scratch=1.76 GiB, experts=11.16 GiB (512/512 slots/MoE = 100.0%)
+[nc]   Total VRAM experts: 14848/14848 (100.0%, peer=0) | Host RAM experts: 0.00 GiB
