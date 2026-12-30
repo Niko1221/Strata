@@ -109,6 +109,7 @@ void kq256_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void*
     if (kqd::kq256_zen3_enabled()) {
         if (type == 12) { kqd::q4k_rows_zen3(w, row_bytes, n, act, nt, out, r0, r1); return; }
         if (type == 14) { kqd::q6k_rows_zen3(w, row_bytes, n, act, nt, out, r0, r1); return; }
+        if (kqd::short_down_rows_zen3(type, w, row_bytes, n, act, nt, out, r0, r1)) return;
     }
     for (int t0 = 0; t0 < nt; t0 += MAXT) {
         const int m = nt - t0 < MAXT ? nt - t0 : MAXT;

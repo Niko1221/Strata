@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <type_traits>
 
 namespace strata::kernels::cpu::kqd {
 
@@ -185,12 +186,20 @@ inline void q6k_dot_zen3_t(const uint8_t* xr, int nb, const void* const* act, fl
     for (int t = 0; t < NT; ++t) res[t] = tree8(acc[t]);
 }
 
-template<int NT>
-inline void q5_1_dot_zen3_t(const uint8_t* xr, int nb, const void* const* act, float* res) {
+inline __m256i q5_1_codes_zen3(const uint8_t* xb) {
     const __m256i lowmask = _mm256_set1_epi8(0x0f);
     const __m256i bitsel = _mm256_set1_epi64x((long long)0x8040201008040201ull);
-    const __m256i ones = _mm256_set1_epi16(1);
     const __m256i sel = _mm256_set_epi8(3, 3, 3, 3, 3, 3, 3, 3, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0);
+    const __m128i raw = _mm_loadu_si128((const __m128i*)(xb + 8));
+    const __m256i nib = _mm256_and_si256(_mm256_set_m128i(_mm_srli_epi16(raw, 4), raw), lowmask);
+    const __m256i bits = _mm256_shuffle_epi8(_mm256_set1_epi32((int)ld32(xb + 4)), sel);
+    const __m256i fifth = _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(bits, bitsel), bitsel), _mm256_set1_epi8(0x10));
+    return _mm256_or_si256(nib, fifth);
+}
+
+template<int NT>
+inline void q5_1_dot_zen3_t(const uint8_t* xr, int nb, const void* const* act, float* res) {
+    const __m256i ones = _mm256_set1_epi16(1);
     __m256 acc[NT];
     float summs[NT];
     for (int t = 0; t < NT; ++t) {
@@ -200,11 +209,7 @@ inline void q5_1_dot_zen3_t(const uint8_t* xr, int nb, const void* const* act, f
     for (int i = 0; i < nb; ++i) {
         const uint8_t* xb = xr + (size_t)i * 24;
         if ((i & 3) == 0 && i + 8 < nb) _mm_prefetch((const char*)(xb + 8 * 24), _MM_HINT_T0);
-        const __m128i raw = _mm_loadu_si128((const __m128i*)(xb + 8));
-        const __m256i nib = _mm256_and_si256(_mm256_set_m128i(_mm_srli_epi16(raw, 4), raw), lowmask);
-        const __m256i bits = _mm256_shuffle_epi8(_mm256_set1_epi32((int)ld32(xb + 4)), sel);
-        const __m256i fifth = _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(bits, bitsel), bitsel), _mm256_set1_epi8(0x10));
-        const __m256i q5 = _mm256_or_si256(nib, fifth);
+        const __m256i q5 = q5_1_codes_zen3(xb);
         const float dw = h2f(ld16(xb)), mw = h2f(ld16(xb + 2));
         for (int t = 0; t < NT; ++t) {
             const uint8_t* yb = (const uint8_t*)act[t] + (size_t)i * 36;
@@ -445,6 +450,80 @@ void q5_1_dot_nt(const block_q5_1* x, int nb, const void* const* act, int nt, fl
 // ============================================================================================================================================
 // Q8_0 x Q8_0
 // ============================================================================================================================================
+namespace {
+
+// The 32-element down formats can keep a short projection's activation tile on
+// the worker's stack. Convert its scales and Q8_1 sums once for the row range.
+template<int NT, bool Q51>
+void down_tile(const uint8_t* w, size_t stride, int nb, const void* const* act, float* const* out, int r0, int r1) {
+    __m256i codes[32][NT];
+    float ds[32][NT], sums[32][NT];
+    for (int i = 0; i < nb; ++i) {
+        for (int t = 0; t < NT; ++t) {
+            const auto* a = static_cast<const uint8_t*>(act[t]) + (Q51 ? 36 : 34) * i;
+            ds[i][t] = h2f(ld16(a));
+            if constexpr (Q51) sums[i][t] = h2f(ld16(a + 2));
+            codes[i][t] = ld256(a + (Q51 ? 4 : 2));
+        }
+    }
+    auto block = [&](int r, auto width) {
+        constexpr int NR = decltype(width)::value;
+        __m256 acc[NR][NT] = {};
+        float m[NR][NT] = {};
+        for (int i = 0; i < nb; ++i) {
+            for (int k = 0; k < NR; ++k) {
+                const auto* b = w + size_t(r + k) * stride + i * (Q51 ? 24 : 34);
+                const float d = h2f(ld16(b));
+                __m256i weight, signed_w;
+                if constexpr (Q51) {
+                    weight = q5_1_codes_zen3(b);
+                } else {
+                    signed_w = ld256(b + 2);
+                    weight = _mm256_sign_epi8(signed_w, signed_w);
+                }
+                for (int t = 0; t < NT; ++t) {
+                    __m256i a = codes[i][t];
+                    if constexpr (Q51) m[k][t] += h2f(ld16(b + 2)) * sums[i][t];
+                    else a = _mm256_sign_epi8(a, signed_w);
+                    const auto lanes = madd_group(weight, a, _mm256_set1_epi16(1));
+                    acc[k][t] = acc_step(acc[k][t], d * ds[i][t], lanes);
+                }
+            }
+        }
+        for (int k = 0; k < NR; ++k) {
+            for (int t = 0; t < NT; ++t) {
+                float v = tree8(acc[k][t]);
+                if constexpr (Q51) v += m[k][t];
+                out[t][r + k] = v;
+            }
+        }
+    };
+    int r = r0;
+    // Two Q8_0 rows expose four independent accumulators at width two.
+    if constexpr (NT == 2 && !Q51) {
+        for (; r + 1 < r1; r += 2) block(r, std::integral_constant<int, 2>{});
+    }
+    for (; r < r1; ++r) block(r, std::integral_constant<int, 1>{});
+}
+
+}  // namespace
+
+bool short_down_rows_zen3(int type, const uint8_t* w, size_t stride, int n, const void* const* act, int nt,
+                          float* const* out, int r0, int r1) {
+    if ((type != 7 && type != 8) || n <= 0 || n > 1024 || n % 32 || nt < 2 || nt > 4 || r1 - r0 < 8) return false;
+    auto run = [&](auto count) {
+        constexpr int width = decltype(count)::value;
+        if (type == 7) down_tile<width, true>(w, stride, n / 32, act, out, r0, r1);
+        else down_tile<width, false>(w, stride, n / 32, act, out, r0, r1);
+    };
+    switch (nt) {
+        case 2: run(std::integral_constant<int, 2>{}); break;
+        case 3: run(std::integral_constant<int, 3>{}); break;
+        case 4: run(std::integral_constant<int, 4>{}); break;
+    }
+    return true;
+}
+
 void q8_0_dot_nt(const block_q8_0* x, int nb, const void* const* act, int nt, float* res) {
     const uint8_t* xr = (const uint8_t*)x;
     const __m256i ones = _mm256_set1_epi16(1);
