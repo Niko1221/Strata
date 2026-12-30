@@ -15,10 +15,56 @@
 using namespace strata::quant;
 namespace kq = strata::kernels::cpu::kqd;
 
+#ifdef STRATA_Q4_LITE
+// A worker may split the gate/up rows anywhere. Compare a complete range with
+// one row at a time, including the rows outside it, across the staging limits.
+static bool gate_up_ranges() {
+    std::mt19937_64 rng(256);
+    constexpr int rows = 19, tokens = 4;
+    for (int nb : {1, 8, 10, 16, 17}) {
+        const size_t stride = nb * sizeof(block_q4_K), up = rows * stride;
+        std::vector<uint8_t> weights(2 * up);
+        for (auto& b : weights) b = uint8_t(rng());
+        for (size_t i = 0; i < weights.size(); i += sizeof(block_q4_K)) {
+            put_half(&weights[i], rand_half(rng, -12, -8));
+            put_half(&weights[i + 2], rand_half(rng, -12, -8));
+        }
+        std::vector<uint8_t> act[tokens];
+        const void* input[tokens];
+        for (int t = 0; t < tokens; ++t) {
+            std::vector<float> x(nb * 256);
+            for (int i = 0; i < (int)x.size(); ++i)
+                x[i] = i / 256 == t ? 0.f : float(int(rng() % 257) - 128) / 128.f;
+            act[t].resize(nb * sizeof(block_q8_K), 0xa5);
+            act_kernel(Type::Q8_K, Arith::Avx2)->fn(x.data(), act[t].data(), nb * 256);
+            input[t] = act[t].data();
+        }
+        for (int nt : {1, 2, 3, 4}) for (int count : {7, 8, 17}) {
+            float got[tokens][rows] = {}, ref[tokens][rows] = {};
+            float* out[tokens] = {};
+            float* one[tokens] = {};
+            for (int t = 0; t < nt; ++t) { out[t] = got[t]; one[t] = ref[t]; }
+            kq::q4k_gu_rows_zen3(weights.data(), stride, up, nb * 256, input, nt, out, 1, count + 1);
+            for (int r = 1; r <= count; ++r)
+                kq::q4k_gu_rows_zen3(weights.data(), stride, up, nb * 256, input, nt, one, r, r + 1);
+            if (std::memcmp(got, ref, sizeof(got)) != 0) {
+                std::printf("Q4_K gate/up mismatch for %d blocks, %d tokens, %d rows\n", nb, nt, count);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+#endif
+
 int main(int argc, char** argv) {
     const long iters = argc > 1 ? atol(argv[1]) : 2000;
     std::mt19937_64 rng(777);
+#ifdef STRATA_Q4_LITE
+    int fail = gate_up_ranges() ? 0 : 1;
+#else
     int fail = 0;
+#endif
     struct K { const char* name; Type w; int wb, ab, elems; int maxnt; } ks[] = {
         {"q4_K x q8_K", Type::Q4_K, 144, 292, 256, 8},
         {"q6_K x q8_K", Type::Q6_K, 210, 292, 256, 8},

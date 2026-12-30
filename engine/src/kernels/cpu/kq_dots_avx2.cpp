@@ -216,10 +216,97 @@ inline void q5_1_dot_zen3_t(const uint8_t* xr, int nb, const void* const* act, f
     for (int t = 0; t < NT; ++t) res[t] = tree8(acc[t]) + summs[t];
 }
 
+#ifdef STRATA_Q4_LITE
+// Up to 16 blocks (4096 values) per token. Reuse the Q8_K scale,
+// pair sums and aligned codes for every gate/up row in this worker's strip.
+template<int NT>
+struct alignas(32) Zen3Q4KStrip {
+    static constexpr int max_blocks = 16;
+    __m256i codes[max_blocks][8][NT];
+    __m128i pairs[max_blocks][NT];
+    float da[max_blocks][NT];
+
+    void pack(int nb, const void* const* act) {
+        for (int i = 0; i < nb; ++i) {
+            for (int t = 0; t < NT; ++t) {
+                const auto* y = static_cast<const uint8_t*>(act[t]) + sizeof(block_q8_K) * i;
+                da[i][t] = ldf(y);
+                // A sum of 32 quantized bytes is in [-4096,4064].
+                // The Q8_K encoder leaves bsums unspecified on a zero block.
+                const auto sums = da[i][t] == 0.f ? _mm256_setzero_si256() : ld256(y + offsetof(block_q8_K, bsums));
+                const auto s = _mm256_madd_epi16(sums, _mm256_set1_epi16(1));
+                pairs[i][t] = _mm_packs_epi32(_mm256_castsi256_si128(s), _mm256_extracti128_si256(s, 1));
+                for (int g = 0; g < 8; ++g) codes[i][g][t] = ld256(y + offsetof(block_q8_K, qs) + g * 32);
+            }
+        }
+    }
+};
+
+template<int NT>
+inline void q4k_strip_dot_zen3(const uint8_t* xr, int nb, const Zen3Q4KStrip<NT>& y, float* result) {
+    __m256 acc[NT] = {};
+    __m128 corr[NT] = {};
+    const auto lowmask = _mm256_set1_epi8(15);
+    for (int i = 0; i < nb; ++i) {
+        const auto* xb = xr + size_t(i) * sizeof(block_q4_K);
+        // Expand the 12 packed bytes into eight scales followed by eight minima.
+        const auto h = _mm_loadu_si128((const __m128i*)(xb + offsetof(block_q4_K, scales)));
+        const auto n = _mm_unpackhi_epi32(h, _mm_srli_epi16(h, 4));
+        const auto hi = _mm_or_si128(_mm_and_si128(n, _mm_set1_epi8(15)),
+                                    _mm_and_si128(_mm_srli_epi16(h, 2), _mm_set1_epi8(48)));
+        const auto sm = _mm_unpacklo_epi32(_mm_and_si128(h, _mm_set1_epi8(63)), hi);
+        const auto sc = _mm256_broadcastsi128_si256(sm);
+        const auto mm = _mm_cvtepu8_epi16(_mm_srli_si128(sm, 8));
+        const auto dm = _mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(ld32(xb))));
+        const float dw = _mm_cvtss_f32(dm), dmin = _mm_cvtss_f32(_mm_movehdup_ps(dm));
+        __m256i s[NT] = {};
+        for (int g = 0; g < 4; ++g) {
+            const auto raw = ld256(xb + offsetof(block_q4_K, qs) + 32 * g);
+            const auto w0 = _mm256_and_si256(raw, lowmask);
+            const auto w1 = _mm256_and_si256(_mm256_srli_epi16(raw, 4), lowmask);
+            // Shuffle one scale into each low byte and zero the high byte.
+            const auto s0 = _mm256_shuffle_epi8(sc, _mm256_set1_epi16(short(0x8000 + g * 2)));
+            const auto s1 = _mm256_shuffle_epi8(sc, _mm256_set1_epi16(short(0x8001 + g * 2)));
+            for (int t = 0; t < NT; ++t) {
+                const auto a = madd_group(w0, y.codes[i][2 * g][t], s0);
+                const auto b = madd_group(w1, y.codes[i][2 * g + 1][t], s1);
+                s[t] = _mm256_add_epi32(s[t], _mm256_add_epi32(a, b));
+            }
+        }
+        for (int t = 0; t < NT; ++t) {
+            const float da = y.da[i][t];
+            acc[t] = acc_step(acc[t], dw * da, s[t]);
+            const auto p = _mm_madd_epi16(y.pairs[i][t], mm);
+            corr[t] = _mm_fmadd_ps(_mm_set1_ps(dmin * da), _mm_cvtepi32_ps(p), corr[t]);
+        }
+    }
+    for (int t = 0; t < NT; ++t) {
+        // Same reduction as tree4_even, with the four correction lanes packed together.
+        const auto m = _mm_add_ps(corr[t], _mm_movehl_ps(corr[t], corr[t]));
+        const float minimum = _mm_cvtss_f32(_mm_add_ss(m, _mm_movehdup_ps(m)));
+        result[t] = tree8(acc[t]) - minimum;
+    }
+}
+#endif
+
 template<int NT>
 inline void q4k_gu_chunk_zen3(const uint8_t* blob, size_t gu_row, size_t up_off, int nb, const void* const* act,
                               float* const* ff, int r0, int r1) {
     float g[NT], u[NT];
+#ifdef STRATA_Q4_LITE
+    if constexpr (NT <= 4) {
+        if (nb > 0 && nb <= Zen3Q4KStrip<NT>::max_blocks && r1 - r0 >= 8 && (NT > 1 || nb == 8)) {
+            Zen3Q4KStrip<NT> a;
+            a.pack(nb, act);
+            for (int r = r0; r < r1; ++r) {
+                q4k_strip_dot_zen3<NT>(blob + size_t(r) * gu_row, nb, a, g);
+                q4k_strip_dot_zen3<NT>(blob + up_off + size_t(r) * gu_row, nb, a, u);
+                for (int t = 0; t < NT; ++t) ff[t][r] = (g[t] / (1.f + std::exp(-g[t]))) * u[t];
+            }
+            return;
+        }
+    }
+#endif
     for (int r = r0; r < r1; ++r) {
         q4k_dot_zen3_t<NT>(blob + (size_t)r * gu_row, nb, act, g);
         q4k_dot_zen3_t<NT>(blob + up_off + (size_t)r * gu_row, nb, act, u);
