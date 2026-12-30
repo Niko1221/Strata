@@ -21,6 +21,7 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -45,8 +46,10 @@ struct NcxVision {
     bool load(const std::string& vision_pack, bool use_gpu, std::string& err);
     // rgb_chw_normalized: [3, h, w] float, already normalised; h, w multiples of 28.
     // out_bf16: n_tokens*3072 bf16 bit patterns; grid_h = h/28, grid_w = w/28 (merged grid).
+    // cancel_fn: optional callback polled at layer boundaries; returns true to abort promptly (#11394).
     bool encode(const float* rgb_chw_normalized, int h, int w, std::vector<uint16_t>& out_bf16, int& grid_h, int& grid_w,
-                std::string& err);
+                std::string& err, const std::function<bool()>& cancel_fn = {});
+    void release_scratch();
     size_t vram_bytes() const;  // weights + scratch held on the GPU
     size_t ram_bytes() const;   // weights + scratch held in host RAM
     bool on_gpu() const;

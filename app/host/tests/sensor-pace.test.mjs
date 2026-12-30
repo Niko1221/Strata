@@ -42,10 +42,14 @@ test('the monitor uses the pace, the Monitor screen asks while it is open, and /
   assert.match(monitor, /sensorPace\(/);
   assert.doesNotMatch(monitor, /sensorsAt>=3000/);
   const index = await readFile(new URL('../server/index.mjs', import.meta.url), 'utf8');
-  assert.match(index, /monitor\.watch\(\); if \(url\.searchParams\.get\('drives'\) === '1'\) monitor\.watchDrives\(\); return json\(res, 200, monitor\.snapshot\(\)\)/);
+  const route = index.match(/if \(path === '\/api\/monitor'\) \{([\s\S]*?)\n  \}/)?.[1];
+  assert.ok(route);
+  assert.match(route, /monitor\.watch\(\);\s+if \(param\('drives'\) === '1'\) monitor\.watchDrives\(\);/);
+  assert.match(route, /if \(param\('watch'\) === '1'\) return send\(\{\}\);\s+const snapshot = monitor\.snapshot\(\)/, 'the watch-only heartbeat skips snapshot work');
+  assert.match(route, /hub\.monitorSnapshot\(snapshot\) : snapshot/, 'regular readers still get the full snapshot');
   assert.match(index, /monitor\.setLiveProbe\(/);
   const screen = await readFile(new URL('../src/screens/Monitor.tsx', import.meta.url), 'utf8');
-  assert.match(screen, /api\.get\('\/api\/monitor\?drives=1'\)/);
+  assert.match(screen, /api\.get\('\/api\/monitor\?drives=1&watch=1', controller\.signal\)/);
 });
 
 test('the drive-temperature reader starts only while the Monitor is watched and ends after it is gone (#4661)', async () => {

@@ -13,8 +13,8 @@
  *   - when a source refuses (HTTP 202/403/429 or a challenge page) it is left alone for a cooldown that doubles every time it refuses
  *     again (1, 2, 4 ... up to 10 minutes; a Retry-After header is honoured) instead of being asked again, which only extends a block;
  *   - a refused DuckDuckGo page is not followed by the lite page (same refusal, one more strike): the next source is tried instead;
- *   - a timeout or a server error gets one retry after a short pause, then the next source;
- *   - when every source refuses the answer is one plain sentence that also tells the model not to retry (see LIMITED_MESSAGE).
+ *   - a network or server error gets one retry after a short pause, then the next source; a timeout gets none (four of them are longer than the tool may take);
+ *   - when every source refuses the answer says for how long, and what to do until then (see blockedMessage).
  * Results come from DuckDuckGo or Bing; they are not ranked or filtered here.
  *
  * Nothing in this file touches the Harness, so it can be tested alone. `strata-search.mjs` is the plugin that registers it.
@@ -34,6 +34,9 @@ const PER_MINUTE = 8;
 const COOLDOWN_MS = 60_000;
 const COOLDOWN_MAX_MS = 10 * 60_000;
 const RETRY_PAUSE_MS = 1500;
+const HOLD_MS = 45_000;                      // the tool may take 60 s
+/** The page says itself that nothing was found. Anything else without rows is a page we cannot read. */
+const SAYS_EMPTY = /class=['"][^'"]*\b(?:no-results|b_no)\b|No (?:more )?results\b/i;
 
 const ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ', '#39': "'", '#x27': "'", '#x2F': '/' };
 const decode = text => String(text).replace(/&(#x?[0-9a-f]+|[a-z]+);/gi, (whole, key) => {
@@ -122,11 +125,18 @@ export class SearchUnavailable extends Error {
   constructor(message, code = 'WEB_PROVIDER_ERROR', options) { super(message, options); this.name = 'WebError'; this.code = code; }
 }
 
-/** The one plain sentence for the person. The words "Settings → Tools → Web search" are where the key goes in the app. */
-export const LIMITED_SENTENCE = 'Web search is limited right now. Try again in a minute, or add a search key (Exa, Perplexity or DeepSeek) in Settings → Tools → Web search.';
-/** What the tool answers: the sentence, then what the model should do (it must not keep searching). */
-export const BLOCKED_MESSAGE = `${LIMITED_SENTENCE} Do not retry this search: go on with what you know and tell the person, in one plain sentence, that web search was limited.`;
-export const UNREACHABLE_MESSAGE = 'The search could not reach the internet. Check the connection and try again. Do not retry this search now: go on with what you know and say that search was unavailable.';
+/** What the tool answers. The model reads it, so it holds one order; the words "Settings → Tools → Web search" are where the key goes in the app. */
+export const blockedMessage = (minutes, tell = 'that a search key (Settings → Tools → Web search) avoids this') => `Web search is limited right now, for about ${minutes} min. Nothing was searched. Do other work first and search again after that time. If there is nothing else to do, go on with what you know and tell the person, in one plain sentence, that web search was limited and ${tell}.`;
+export const UNREADABLE_MESSAGE = 'The search page could not be read. This does not mean that there are no results. Go on with what you know and say that search was unavailable.';
+export const UNREACHABLE_MESSAGE = 'The search could not reach the internet. Do not search again now: go on with what you know and tell the person that search was unavailable and that the internet connection should be checked.';
+
+/** A wait that Stop ends at once. */
+export const untilAbort = (wait, signal) => (!signal ? wait : new Promise((resolve, reject) => {
+  const stop = () => reject(new SearchUnavailable('The search was cancelled.', 'WEB_ABORTED'));
+  if (signal.aborted) return stop();
+  signal.addEventListener('abort', stop, { once: true });
+  wait.then(resolve, reject).finally(() => signal.removeEventListener('abort', stop));
+}));
 
 /** One request at a time, spaced out with a little randomness, and at most PER_MINUTE a minute. */
 class Pacer {
@@ -143,8 +153,8 @@ class Pacer {
         while (this.starts.length && t - this.starts[0] > 60_000) this.starts.shift();
         const wait = this.last ? Math.max(spacing - (t - this.last), this.starts.length >= this.perMinute ? 60_000 - (t - this.starts[0]) : 0) : 0;
         if (wait <= 0) break;
-        if (wait > 30_000) throw new SearchUnavailable(LIMITED_SENTENCE, 'WEB_RATE_LIMITED');
-        await this.sleep(wait);
+        if (wait > 30_000) throw new SearchUnavailable(blockedMessage(1), 'WEB_RATE_LIMITED');
+        await untilAbort(this.sleep(wait), signal);
       }
       this.last = this.now();
       this.starts.push(this.last);
@@ -154,7 +164,6 @@ class Pacer {
   }
 }
 
-const REFUSED = Symbol('refused');
 const retryAfterMs = res => {
   const v = Number(res?.headers?.get?.('retry-after'));
   return Number.isFinite(v) && v > 0 ? Math.min(v * 1000, COOLDOWN_MAX_MS) : 0;
@@ -163,20 +172,20 @@ const serverError = status => status >= 500 && status < 600;
 const queryKey = query => query.toLowerCase().replace(/\s+/g, ' ').trim();
 
 /**
- * @param {{fetch?: typeof fetch, now?: () => number, sleep?: (ms: number) => Promise<void>, random?: () => number}} [deps]
+ * @param {{fetch?: typeof fetch, now?: () => number, sleep?: (ms: number) => Promise<void>, random?: () => number, tell?: string}} [deps]
  */
-export function createDuckDuckGoSearch({ fetch: fetchImpl = globalThis.fetch, now = Date.now, sleep = ms => new Promise(r => setTimeout(r, ms)), random = Math.random } = {}) {
+export function createDuckDuckGoSearch({ fetch: fetchImpl = globalThis.fetch, now = Date.now, sleep = ms => new Promise(r => setTimeout(r, ms)), random = Math.random, tell } = {}) {
   const cache = new Map();
 
   /** A source: its pacing, and what to do after it refuses. */
-  const source = (id, name) => ({ id, name, pacer: new Pacer({ now, sleep, random }), blockedUntil: 0, strikes: 0, refusals: 0 });
+  const source = (id, name) => ({ id, name, pacer: new Pacer({ now, sleep, random }), blockedUntil: 0, downUntil: 0, downs: 0, strikes: 0, refusals: 0 });
   const ddg = source('duckduckgo', 'DuckDuckGo');
   const bing = source('bing', 'Bing');
   const refuse = (s, res) => {
     s.strikes += 1; s.refusals += 1;
     s.blockedUntil = now() + Math.max(retryAfterMs(res), Math.min(COOLDOWN_MS * 2 ** (s.strikes - 1), COOLDOWN_MAX_MS));
   };
-  const accepted = s => { s.strikes = 0; s.blockedUntil = 0; };
+  const accepted = s => { s.strikes = 0; s.blockedUntil = 0; s.downs = 0; s.downUntil = 0; };
 
   const headers = (origin, extra = {}) => ({
     'user-agent': USER_AGENT, accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8', 'accept-language': 'en-US,en;q=0.9',
@@ -190,7 +199,7 @@ export function createDuckDuckGoSearch({ fetch: fetchImpl = globalThis.fetch, no
     return { res, status: res.status, html: await res.text() };
   }
 
-  /** One page request with one retry after a pause for a timeout, a network error or a server error. Throws SearchUnavailable only for cancel. */
+  /** One page request with one retry after a pause for a network error or a server error. Throws SearchUnavailable only for cancel. */
   async function ask(s, makeRequest, signal) {
     let failure;
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -202,8 +211,9 @@ export function createDuckDuckGoSearch({ fetch: fetchImpl = globalThis.fetch, no
       } catch (error) {
         if (signal?.aborted) throw new SearchUnavailable('The search was cancelled.', 'WEB_ABORTED', { cause: error });
         failure = error;
+        if (error.name === 'TimeoutError') break;
       }
-      if (attempt === 0) await sleep(RETRY_PAUSE_MS + Math.floor(random() * 1000));
+      if (attempt === 0) await untilAbort(sleep(RETRY_PAUSE_MS + Math.floor(random() * 1000)), signal);
     }
     return { failure };
   }
@@ -211,18 +221,18 @@ export function createDuckDuckGoSearch({ fetch: fetchImpl = globalThis.fetch, no
   async function searchDuckDuckGo(query, signal) {
     const form = new URLSearchParams({ q: query, b: '', kl: 'wt-wt', df: '' }).toString();
     const post = (url, origin) => () => [url, { method: 'POST', headers: headers(origin, { 'content-type': 'application/x-www-form-urlencoded' }), body: form }];
-    let reachedOnce = false;
+    let empty = false;
     for (const [url, origin, parse] of [[HTML_URL, 'https://html.duckduckgo.com', parseHtmlResults], [LITE_URL, 'https://lite.duckduckgo.com', parseLiteResults]]) {
       const page = await ask(ddg, post(url, origin), signal);
       if (page.failure) return { failure: page.failure };
-      reachedOnce = true;
       // A refusal on the first page is a refusal for the whole address: the lite page would only add one more strike.
       if (looksBlocked(page.status, page.html)) { refuse(ddg, page.res); return { refused: true }; }
       const sources = parse(page.html);
       if (sources.length) { accepted(ddg); return { sources }; }
+      empty ||= page.status === 200 && SAYS_EMPTY.test(page.html);
     }
-    if (reachedOnce) accepted(ddg);
-    return { sources: [] };
+    accepted(ddg);
+    return empty ? { sources: [] } : { unreadable: true };
   }
 
   async function searchBing(query, signal) {
@@ -231,7 +241,8 @@ export function createDuckDuckGoSearch({ fetch: fetchImpl = globalThis.fetch, no
     if (page.failure) return { failure: page.failure };
     if (bingLooksBlocked(page.status, page.html)) { refuse(bing, page.res); return { refused: true }; }
     accepted(bing);
-    return { sources: parseBingResults(page.html) };
+    const sources = parseBingResults(page.html);
+    return sources.length || (page.status === 200 && SAYS_EMPTY.test(page.html)) ? { sources } : { unreadable: true };
   }
 
   return {
@@ -246,19 +257,30 @@ export function createDuckDuckGoSearch({ fetch: fetchImpl = globalThis.fetch, no
       const want = request.maxResults ?? 10;
       const hit = cache.get(key);
       if (hit && now() - hit.at < CACHE_MS) return { sources: hit.sources.slice(0, want), truncated: false };
-      let limited = false, unreachable = false;
+      // Both sources refused a moment ago: wait here for the first to be free instead of failing at once, which only makes the model ask again.
+      const free = Math.min(ddg.blockedUntil, bing.blockedUntil) - now();
+      if (free > 0) await untilAbort(sleep(Math.min(free, HOLD_MS)), signal);
+      let limited = false, unreachable = false, unreadable = false; const down = [];
       for (const [s, run] of [[ddg, searchDuckDuckGo], [bing, searchBing]]) {
         if (s.blockedUntil > now()) { limited = true; continue; }    // asked again too soon: that only extends a block
-        const result = await run(query, signal);
+        if (s.downUntil > now()) { unreachable = true; continue; }
+        let result;
+        try { result = await run(query, signal); }
+        catch (e) { if (e.code !== 'WEB_RATE_LIMITED') throw e; limited = true; continue; }   // our own limit for this source: the next one may have room
         if (result.refused) { limited = true; continue; }
-        if (result.failure) { unreachable = true; continue; }
+        if (result.failure) { unreachable = true; down.push(s); continue; }
+        if (result.unreadable) { unreadable = true; continue; }
+        // Another source answered, so the connection is fine and it is this source that is out of reach: leave it alone for a while.
+        for (const d of down) d.downUntil = now() + Math.min(COOLDOWN_MS * 2 ** d.downs++, COOLDOWN_MAX_MS);
         if (!result.sources.length) return { sources: [], truncated: false };      // a real search with no results is an answer, not an error
         cache.set(key, { at: now(), sources: result.sources });
         if (cache.size > CACHE_SIZE) cache.delete(cache.keys().next().value);
         return { sources: result.sources.slice(0, want), truncated: false };
       }
-      if (limited) throw new SearchUnavailable(BLOCKED_MESSAGE, 'WEB_RATE_LIMITED');
-      throw new SearchUnavailable(unreachable ? UNREACHABLE_MESSAGE : BLOCKED_MESSAGE, unreachable ? 'WEB_PROVIDER_ERROR' : 'WEB_RATE_LIMITED');
+      const left = Math.ceil((Math.min(ddg.blockedUntil, bing.blockedUntil) - now()) / 60_000);
+      if (limited) throw new SearchUnavailable(blockedMessage(Math.max(1, left), tell), 'WEB_RATE_LIMITED');
+      if (unreadable) throw new SearchUnavailable(UNREADABLE_MESSAGE, 'WEB_PROVIDER_ERROR');
+      throw new SearchUnavailable(UNREACHABLE_MESSAGE, 'WEB_PROVIDER_ERROR');
     },
   };
 }

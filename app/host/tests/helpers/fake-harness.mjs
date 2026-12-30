@@ -5,11 +5,15 @@
  * `SCRIPT:bg` answers, ends its turn, and then, the way the Harness's job plugin does when a background command finishes, wakes the idle agent
  * with a completion notice and a turn of its own (no request id of the person's). That reply is streamed and committed at once, before anyone
  * could follow it; the turn ends a moment later, so a page can still take it over while it runs.
- * `FAKE_HARNESS_WAKE_MS` sets the pause before the wake (default 300).
+ * `SCRIPT:helper <route>` starts a helper on that model that works on after the reply of its parent; a message for it is its next task.
+ * `FAKE_HARNESS_WAKE_MS` sets the pause before the wake (default 300), `FAKE_HARNESS_MODE_MS` how long a change of the mode takes (default 0),
+ * `FAKE_HARNESS_NO_MODE` names a file: while it is there no mode is taken.
+ * `FAKE_HARNESS_CANCELLED` names a file that gets the session of every cancel, helpers too. `SCRIPT:fail` is a turn that ends with an error.
  * Modelled on DeepSeek Harness (dsh) commit fcc0ad462172522aaf5c93a7b2e01f6b9f0b0159.
  */
 import { createServer } from 'node:http';
 import { createHash, randomUUID } from 'node:crypto';
+import { appendFileSync, existsSync } from 'node:fs';
 
 const token = randomUUID().replace(/-/g, '');
 const wakeMs = Number(process.env.FAKE_HARNESS_WAKE_MS ?? 300);
@@ -52,12 +56,32 @@ async function turn(s, message, body) {
   append(s, 'turn/start', { turn: s.turn });
   append(s, 'user/message', message);
   append(s, 'step/start', { turn: s.turn, step: 1 });
-  await body();
+  const reason = await body();
   append(s, 'step/end', { turn: s.turn, step: 1 });
-  append(s, 'turn/end', { turn: s.turn, reason: { kind: 'completed' } });
+  append(s, 'turn/end', { turn: s.turn, reason: reason ?? { kind: 'completed' } });
+}
+
+/** A task of a helper: 16 pauses of FAKE_HARNESS_SLOW_MS, then its report, or an end by its parent's interrupt. Its first one names the model's route, as the Harness does. */
+async function help(child, id, text) {
+  child.halted = false;
+  append(child, 'turn/start', { turn: ++child.turn });
+  append(child, 'user/message', { id, source: { kind: 'user' }, content: [{ type: 'text', text }] });
+  if (child.turn === 1) append(child, 'request/header', { header: { config: { provider: child.route } } });
+  for (let i = 0; i < 16 && !child.halted; i++) await sleep(Number(process.env.FAKE_HARNESS_SLOW_MS ?? 200));
+  if (!child.halted) await reply(child, 'The report. ');
+  append(child, 'turn/end', { turn: child.turn, reason: { kind: child.halted ? 'interrupted' : 'completed' } });
 }
 
 async function play(s, requestId, text) {
+  const route = /^SCRIPT:helper (\S+)/.exec(text)?.[1];   // `SCRIPT:helper <route>`: starts a helper on that model
+  if (route) return turn(s, { source: { kind: 'user', rpcId: requestId }, content: [{ type: 'text', text }] }, async () => {
+    const childId = randomUUID(), child = { events: [], followers: new Set(), turn: 0, route };
+    sessions.set(childId, child);
+    append(s, 'subagent/catalog', { childId, label: 'look', mode: 'continuable' });
+    void help(child, 'first', 'Look.');
+    await reply(s, 'Started a helper. ');
+  });
+  if (/^SCRIPT:fail\b/.test(text)) return turn(s, { source: { kind: 'user', rpcId: requestId }, content: [{ type: 'text', text }] }, () => ({ kind: 'error', error: { message: 'The model gave an error.' } }));
   const bg = /^SCRIPT:bg2?\b/.test(text), jobs = /^SCRIPT:bg2\b/.test(text) ? 2 : 1;   // `SCRIPT:bg2`: two background jobs, each finishing with its own turn
   const slow = /^SCRIPT:slow\b/.test(text);   // `SCRIPT:slow`: eight words, one every FAKE_HARNESS_SLOW_MS (default 200)
   await turn(s, { source: { kind: 'user', rpcId: requestId }, content: [{ type: 'text', text }] }, () => slow ? reply(s, 'alpha bravo charlie delta echo foxtrot golf hotel ', Number(process.env.FAKE_HARNESS_SLOW_MS ?? 200)) : reply(s, bg ? 'Started the job in the background. ' : `Echo: ${text}`));
@@ -80,6 +104,7 @@ function rpc(method, args) {
     case 'session/projections': return { values: { permissions: { currentValue: session(r.sessionId)?.permission ?? null } } };
     case 'commands/execute': {
       const m = /^\/permission\s+(\S+)/.exec(args.line ?? '');
+      if (m && process.env.FAKE_HARNESS_NO_MODE && existsSync(process.env.FAKE_HARNESS_NO_MODE)) throw new Error('not now');
       if (m && session(args.agentId)) session(args.agentId).permission = m[1];
       return { result: { kind: 'success', text: /strata-gate/.test(args.line ?? '') ? 'strata-gate active' : '' } };
     }
@@ -89,7 +114,10 @@ function rpc(method, args) {
       void play(s, r.requestId, (r.content ?? []).map(p => p.text ?? '').join(''));
       return {};
     }
-    default: return null;   // session/selectModel, session/cancel, goals/get, $events/result: nothing to do
+    case 'session/cancel': if (process.env.FAKE_HARNESS_CANCELLED) appendFileSync(process.env.FAKE_HARNESS_CANCELLED, r.sessionId + '\n'); return null;
+    case 'subagents/prompt': { const child = session(r.childSessionId), messageId = randomUUID(); if (child) void help(child, messageId, 'More.'); return { messageId }; }
+    case 'subagents/interruptByParent': { const child = session(args.childSessionId); if (child) child.halted = true; if (process.env.FAKE_HARNESS_CANCELLED) appendFileSync(process.env.FAKE_HARNESS_CANCELLED, args.childSessionId + '\n'); return null; }
+    default: return null;   // session/selectModel, goals/get, $events/result: nothing to do
   }
 }
 
@@ -139,7 +167,7 @@ const server = createServer((req, res) => {
       let result;
       try { result = { ok: true, value: rpc(method, JSON.parse(body).payload?.args ?? {}) }; }
       catch (e) { result = { ok: false, error: { code: e.code ?? 'fake/error', message: e.message } }; }
-      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ result }));
+      setTimeout(() => res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ result })), body.includes('"/permission ') ? Number(process.env.FAKE_HARNESS_MODE_MS ?? 0) : 0);
     });
     return;
   }
@@ -159,7 +187,7 @@ server.on('upgrade', (req, socket) => {
     if (m.type !== 'open') return;
     const send = value => sendText(socket, JSON.stringify({ type: 'item', streamId: m.streamId, value }));
     if (m.endpoint !== 'session/follow') { open.set(m.streamId, () => {}); return; }
-    const s = session(m.payload?.args?.request?.address?.sessionId);
+    const address = m.payload?.args?.request?.address, s = session(address?.childSessionId ?? address?.sessionId);
     if (!s) { sendText(socket, JSON.stringify({ type: 'error', streamId: m.streamId, error: { code: 'session/not-found', message: 'no such session' } })); return; }
     send(snapshot(s));
     s.followers.add(send);
@@ -167,4 +195,5 @@ server.on('upgrade', (req, socket) => {
   });
 });
 
+server.keepAliveTimeout = 120_000;   // on a busy PC a call can meet a connection that is just being closed
 server.listen(0, '127.0.0.1', () => { process.stdout.write(`http://127.0.0.1:${server.address().port}/?token=${token}\n`); });

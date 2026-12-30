@@ -10,6 +10,7 @@ import net from 'node:net';
 import { fileURLToPath } from 'node:url';
 import { transform } from 'esbuild';
 import { createRequestGuard } from '../server/request-guard.mjs';
+import { CHANNEL_HEADER, STREAM_HEADER } from '../server/chat-channel.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const delay = ms => new Promise(r => setTimeout(r, ms));
@@ -146,6 +147,11 @@ test('guard rules in isolation: packaged accepts only its own origin, a developm
   assert.equal(packaged.refusal(req({ host: '127.0.0.1:47831', 'sec-fetch-site': 'none' }, 'GET'), '/', 'GET'), null);
 
   const dev = createRequestGuard({ port: 8791, bind: '127.0.0.1', env: {}, token: 't'.repeat(64) });
+  const checkpoint = dev.cors(req({ host: '127.0.0.1:8791', origin: 'http://localhost:5199' }, 'OPTIONS'), '/api/chats/s_saved');
+  for (const name of ['x-strata-base-rev', 'x-strata-save-mode', 'x-strata-window', 'x-strata-client']) {
+    assert.ok(checkpoint['access-control-allow-headers'].split(', ').includes(name), name);
+  }
+  assert.deepEqual(dev.cors(req({ host: '127.0.0.1:8791', origin: 'http://localhost:9999' }, 'OPTIONS'), '/api/chats/s_saved'), {});
   assert.equal(dev.refusal(req({ host: '127.0.0.1:8791', origin: 'http://localhost:5199' }), '/api/chat/mode', 'POST'), null, 'Vite through its proxy (no token in the dev page)');
   assert.equal(dev.refusal(req({ host: '127.0.0.1:8791', origin: 'http://localhost:9999' }), '/api/chat/mode', 'POST')?.code, 'bad-origin');
   const devExtra = createRequestGuard({ port: 8791, bind: '127.0.0.1', env: { STRATA_DEV_ORIGINS: 'http://localhost:6000' } });
@@ -211,4 +217,34 @@ test('#7425/#7426: /v1/* accepts host.docker.internal with Serving API key or ST
   });
   assert.equal(dockerOptIn.refusal(req({ host: 'host.docker.internal:47831' }, 'GET'), '/v1/models', 'GET'), null);
   assert.equal(dockerOptIn.refusal(req({ host: 'host.docker.internal:47831' }, 'GET'), '/api/models', 'GET')?.code, 'bad-host');
+});
+
+test('a development page on another port may send every header of a chat request', () => {
+  const guard = createRequestGuard({ port: 8000, bind: '127.0.0.1', env: {} });
+  const allowed = guard.cors({ headers: { host: '127.0.0.1:8000', origin: 'http://localhost:5199' } }, '/api/chat/stream')['access-control-allow-headers'].split(', ');
+  for (const name of ['content-type', CHANNEL_HEADER, STREAM_HEADER, 'x-strata-token']) assert.ok(allowed.includes(name), name);
+});
+
+test('with the secret of the window only the window may change things: no program, no page that was read, no development page', () => {
+  const secret = 's'.repeat(64), guard = createRequestGuard({ port: 47831, bind: '127.0.0.1', env: { STRATA_WINDOW_TOKEN: secret } }), host = '127.0.0.1:47831';
+  const code = (path, headers = {}, method = 'POST') => guard.refusal({ method, headers: { host, ...headers } }, path, method)?.code ?? 'passes';
+  for (const path of ['/api/chat/mode', '/api/chat/stream', '/api/chat/approval', '/api/model-providers']) {
+    assert.equal(code(path), 'bad-token', `a program: ${path}`); assert.equal(code(path, { 'x-strata-token': 'x'.repeat(64) }), 'bad-token'); assert.equal(code(path, { origin: 'http://localhost:5199' }), 'bad-origin');
+    assert.equal(code(path, { 'x-strata-token': secret }), 'passes', `the window: ${path}`);
+  }
+  assert.equal(guard.mayHaveToken({ headers: { host } }), false, 'the page that anybody can read does not hold it');
+  // These two have a secret of their own, which the tool servers of the agent send; looking changes nothing.
+  assert.equal(code('/api/internal/memory'), 'passes'); assert.equal(code('/api/visual-browser/call'), 'passes'); assert.equal(code('/api/chat/active', {}, 'GET'), 'passes');
+  // The calls of the desktop shell bring its own secret, which their routes ask for (index.mjs, fromShell).
+  for (const path of ['/api/control/shutdown', '/api/control/ui', '/api/app/drop']) assert.equal(code(path), 'passes', path); assert.equal(code('/api/app/quit'), 'bad-token'); assert.equal(code('/api/controls'), 'bad-token');
+  // The window could not start: an ordinary browser shows the page, and only the page can bring it the secret.
+  assert.equal(guard.strict, true); guard.toBrowser(); assert.equal(guard.strict, false); assert.equal(guard.mayHaveToken({ headers: { host } }), true); assert.match(guard.inject('<head></head>'), new RegExp(secret));
+  assert.equal(code('/api/chat/mode', { origin: 'http://127.0.0.1:47831' }), 'bad-token'); assert.equal(code('/api/chat/mode', { origin: 'http://127.0.0.1:47831', 'x-strata-token': secret }), 'passes'); assert.equal(code('/api/chat/mode', { origin: 'http://localhost:5199', 'x-strata-token': secret }), 'bad-origin', 'no development page either');
+});
+
+test('in the window of the app the page takes the secret that the shell gave it; one in the page itself goes first', async () => {
+  const { code } = await transform(await readFile(new URL('../src/lib/host-token.ts', import.meta.url), 'utf8'), { loader: 'ts', format: 'esm' }), mod = await import(`data:text/javascript;base64,${Buffer.from(code + '\n// window').toString('base64')}`), doc = token => ({ querySelector: () => (token ? { getAttribute: () => token } : null) });
+  assert.equal(mod.hostToken(doc()), ''); globalThis.__STRATA_WINDOW_TOKEN__ = 'of the shell'; try { assert.equal(mod.hostToken(doc()), 'of the shell'); assert.equal(mod.hostToken(doc('of the page')), 'of the page'); } finally { delete globalThis.__STRATA_WINDOW_TOKEN__; }
+  // The shell and the page use one name, and the shell gives it to the app's own address only.
+  const shell = await readFile(new URL('../../desktop/src-tauri/src/main.rs', import.meta.url), 'utf8'); assert.match(shell, /'__STRATA_WINDOW_TOKEN__'/); assert.match(shell, /location\.origin === 'http:\/\/127\.0\.0\.1:\{port\}' && window === window\.top/);
 });

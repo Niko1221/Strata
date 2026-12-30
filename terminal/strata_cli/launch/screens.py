@@ -98,15 +98,15 @@ def drafting_choice_available(ctx, family: str | None = None) -> bool:
     return drafting.hardware_support(backend, archs).can_run
 
 
-def flow_for(ctx, family: str | None = None) -> list[str]:
-    """The steps of this computer: the Cards step exists only when two or more graphics cards can be used; the Drafting step only for
-    Qwen3.8-Flash-Next on a computer that can run DFlash2; Tencent Hy4-Flash skips Qwen-only steps (drafting, parallel, tuning, advanced)."""
-    fam = family if family is not None else getattr(getattr(ctx, "settings", None), "family", None)
-    if fam == "hy4-flash":
+def flow_for(ctx, family: str | None = None, model: str | None = None) -> list[str]:
+    """The guided steps for the selected hardware and model, or for the model under the cursor."""
+    if family is None:
+        family, model = ctx.settings.family, ctx.settings.model
+    if family == "hy4-flash":
         if len(ctx.computer.usable_gpus) >= 2:
             return ["model", "cards", "folder", "context", "pictures", "access", "save"]
         return ["model", "folder", "context", "pictures", "access", "save"]
-    if fam == "inkling-2-mini":
+    if family == "inkling-2-mini":
         if len(ctx.computer.usable_gpus) >= 2:
             return ["model", "folder", "cards", "context", "pictures", "drafting", "parallel", "access", "save"]
         return ["model", "folder", "context", "pictures", "drafting", "parallel", "access", "save"]
@@ -115,6 +115,8 @@ def flow_for(ctx, family: str | None = None) -> list[str]:
         ids.remove("cards")
     if drafting_choice_available(ctx, family):
         ids.insert(ids.index("pictures") + 1, "drafting")
+    if not S.tuning_applies(family, model) and "tuning" in ids:
+        ids.remove("tuning")
     return ids
 
 
@@ -327,12 +329,13 @@ class StartScreen(Base):
         items: list[Item] = []
         for p in self.presets:
             sm = store.summary(p)
+            fam = str(sm.get("family") or p.family or "")
             is_hy4 = p.family == "hy4-flash"
             is_native_strata = p.family in ("hy4-flash", "inkling-2-mini")
             req = "1 request" if is_hy4 else ((f"{p.parallel} request" + ("s" if p.parallel != 1 else "")) if p.parallel else "fit to card")
             tuned = "built-in" if is_native_strata else (f"tuned {p.tuned_at[5:]}" if p.is_tuned and p.tuned_at else "not tuned")
             used = f"last used {p.last_used[5:10]}" if p.last_used else "not used yet"
-            cells = [p.name or "?", str(sm["model"]), S.context_label(p.context), req, Cell(tuned, MUTE if (not p.is_tuned and not is_native_strata) else ""), Cell(used, MUTE)]
+            cells = [p.name or "?", fam, str(sm["model"]), S.context_label(p.context), req, Cell(tuned, MUTE if (not p.is_tuned and not is_native_strata) else ""), Cell(used, MUTE)]
             items.append(Item(cells if with_used else cells[:-1], key=("preset", p.name)))
         items.append(Item([Cell("Set up from the beginning", "")], key=("new", None)))
         items.append(Item([Cell("Use model files I already have", "")], key=("own", None)))
@@ -345,10 +348,12 @@ class StartScreen(Base):
         """The preset row's columns for this window (0217 item 11: at 80 columns "tuned 10-16" and "last used 11-12" ran past the edge and ended in "not tu"): the name takes
         what is left, and "last used" is shown only where it fits whole."""
         room = self.width() - 2                          # (the two cells of the cursor)
-        fixed = [14, 7, 13, 13]                          # model, context, requests, tuned
+        fixed = [18, 14, 7, 13, 13]                      # family, model, context, requests, tuned
         used = 17
         if room - sum(fixed) - used >= 24:
             return [("", min(34, room - sum(fixed) - used)), *[("", w) for w in fixed], ("", 0)], True
+        if room - sum(fixed) < 16:                       # narrow (80-col) window: keep tuned/not tuned whole alongside family
+            fixed = [10, 12, 6, 12, 12]
         return [("", max(16, min(34, room - sum(fixed)))), *[("", w) for w in fixed]], False
 
     def on_resize(self, _e) -> None:
@@ -579,7 +584,7 @@ class ModelScreen(Base):
             col = {"fits": "", "slower": WARN, "tight": WARN, "no": BAD, "disk": WARN}[r.verdict]
             gsq_tag = ""
             if r.family == "nemochonk" and not r.custom and r.model.startswith("GSQ-RCO-"):
-                gsq_tag = " [Smartest GGUF]" if r.model == "GSQ-RCO-IQ3_S" else " [Smallest GGUF]" if r.model == "GSQ-RCO-IQ2_XXS" else " [Recommended GGUF]"
+                gsq_tag = " [Smartest GGUF]" if r.model == "GSQ-RCO-IQ3_S" else " [Balanced]" if r.model == "GSQ-RCO-IQ2_S" else " [Smallest GGUF]" if r.model == "GSQ-RCO-IQ2_XXS" else " [Recommended GGUF]"
             tag = gsq_tag + (" (recommended)" if r.recommended else "") + (" (installed)" if r.installed else "") + (" [experimental]" if r.experimental else "") + ("" if r.offered else " [no longer offered]") + (" [update available]" if r.update else "")
             if r.custom:                                     # the person's own build: its name, a Custom marker and the size of its files (no download)
                 tag = f" [{CUSTOM_BADGE}]"
@@ -814,7 +819,9 @@ class ModelScreen(Base):
         exists only for some families); it changes while the cursor moves, never after the model is chosen."""
         m = self.menu()
         cur = m.current if m is not None else None
-        return flow_for(self.ctx, cur.key[0] if cur is not None and isinstance(cur.key, tuple) else None)
+        if cur is not None and isinstance(cur.key, tuple):
+            return flow_for(self.ctx, *cur.key[:2])
+        return flow_for(self.ctx)
 
     def commit(self) -> None:
         if self.input_open():
@@ -1443,7 +1450,9 @@ class PicturesScreen(Base):
         if S.is_hy4_gguf(self.ctx.settings):
             from strata_control import hy4_flash
             exe = hy4_flash.find_engine(self.ctx.settings, self.ctx.catalog.src)
-            return "present" if exe and "vision" in hy4_flash.runtime_capabilities(str(exe)) else "missing"
+            if not exe:
+                return "unknown"
+            return "present" if "vision" in hy4_flash.runtime_capabilities(str(exe)) else "missing"
         if self.is_native_strata():
             return "present"
         return self.ctx.catalog.reader_state()
@@ -1452,7 +1461,7 @@ class PicturesScreen(Base):
         s = self.ctx.settings
         r = self.row()
         self.supported = True if r is None else r.images
-        self.not_on_card = False if self.is_native_strata() else self.ctx.catalog.pictures_not_on_card(s.family)        # the family exempts Qwen4 (strata-q4-lite reads pictures itself), Ling, Hy4 and Inkling: asked without it a Linux Intel Arc card said "not available on Intel Arc cards yet" for a Qwen4 tier (0.2.30 known issue)
+        self.not_on_card = False if (self.is_native_strata() or S.is_hy4_gguf(s)) else self.ctx.catalog.pictures_not_on_card(s.family)        # the family exempts Qwen4 (strata-q4-lite reads pictures itself), Ling, Hy4 and Inkling: asked without it a Linux Intel Arc card said "not available on Intel Arc cards yet" for a Qwen4 tier (0.2.30 known issue)
         items = [Item(["No pictures"], key="off")]
         if self.supported and self.not_on_card:              # T14: an Intel Arc card starts text-only for now: do not offer what does not work
             items.append(Item([Cell("Yes, read pictures: not available on Intel Arc cards yet", MUTE)], key="on", enabled=False))
@@ -1460,14 +1469,14 @@ class PicturesScreen(Base):
             items.append(Item(["Yes, read pictures" + ("  (this engine has no picture reader)" if self.reader() == "missing" else "")], key="on"))
         else:
             items.append(Item([Cell("Yes, read pictures: not available for this model yet", MUTE)], key="on", enabled=False))
-        sel = 1 if (s.vision is not None or not S.is_hy4_gguf(s)) and s.vision not in ("off", "no") and self.supported and not self.not_on_card and self.reader() != "missing" else 0       # pictures are on unless someone said off
+        sel = 1 if s.vision not in ("off", "no") and self.supported and not self.not_on_card and self.reader() != "missing" else 0       # pictures are on unless someone said off
         self.query_one(Menu).set_items(items, sel)
         self.paint()
 
     def explain(self) -> Text:
         if S.is_hy4_gguf(self.ctx.settings):
-            return Text("hy4-flash reads pictures with an optional CUDA encoder. Put the hy4-flash mmproj GGUF beside the language model. "
-                        "Turning pictures on sets aside 2 GiB of GPU memory.", style=MUTE)
+            return Text("Hy4.1-Flash reads pictures with mmproj-Hy4.1-flash-Q8_0.gguf (CPU default with 0 VRAM on < 22 GB GPUs, "
+                        "GPU on >= 24 GB / UMA; override with --vision-mode cpu|gpu). Cleanly skipped if absent.", style=MUTE)
         if not self.supported:
             return Text("This model cannot read pictures yet, so pictures stay off. Pick another model if you need them.", style=WARN)
         if self.is_hy4():
@@ -1498,7 +1507,7 @@ class PicturesScreen(Base):
     def commit(self) -> None:
         key = self.menu().current.key
         if key == "on":                                    # yes: the reader on the card (NVIDIA, AMD) or the CPU, as the default says
-            if self.is_native_strata():
+            if self.is_native_strata() or S.is_hy4_gguf(self.ctx.settings):
                 key = "on"
             else:
                 device = self.ctx.catalog.picture_default(True)
@@ -2219,7 +2228,7 @@ class SaveScreen(Base):
     step_id = "save"
     hints = "↑↓ choose   Enter do it   Tab rename   Esc back   ? help"
     BINDINGS = Base.BINDINGS + [Binding("tab", "rename", show=False)]
-    help_text = "Save remembers all your choices under a name so next time you start with one key. Launch downloads what is missing, tunes if you asked, and starts serving."
+    help_text = "Save remembers all your choices under a name so next time you start with one key. Launch downloads what is missing and starts serving."
 
     def body(self) -> ComposeResult:
         yield Static("", id="summary", markup=False)
@@ -2263,13 +2272,14 @@ class SaveScreen(Base):
                  *([("Cards", cards)] if cards else []),                       # T8: Main / Helper / Off of each card
                  ("Context", S.context_label(s.context) + ctx_kv),
                  ("Pictures", "on" if s.vision not in ("off", "no") else "off"),
-                 *([("Drafting", "off" if s.drafting == "off" else "DFly2 (built-in)")] if is_hy4 else
+                 *([("Drafting", "off" if s.drafting == "off" else ("DFly2.1" if S.is_hy4_gguf(s) else "DFly2 (built-in)"))] if is_hy4 else
                    [("Drafting", "off" if s.drafting == "off" else "DFlash 2")] if is_inkling else
                    [("Drafting", dict(DraftingScreen.CHOICES).get(s.drafting or ("off" if modelstate.layer_off_without_choice(self.ctx.base_config()) else "auto"), "Auto (recommended)"))] if drafting_choice_available(self.ctx) else []),
                  *([("Parallel", f"{s.parallel} at a time" if s.parallel else f"fit to your card ({8 if (self.ctx.computer.main_vram_gb or 0) >= 22 else 4 if (self.ctx.computer.main_vram_gb or 0) >= 15 else 1})")] if is_inkling else
                    [] if is_hy4 else [
                      ("Parallel", f"{s.parallel} at a time" if s.parallel else f"fit to your card ({fit_parallel_for(self.ctx.catalog, s, self.ctx.computer.main_vram_gb, engine_backend())})"),
-                     ("Tuning", {"quick": "quick (about 20 min)", "thorough": "thorough (up to 2 h)", "skip": "skipped"}[s.tune]),
+                     ("Tuning", {"quick": "quick (about 20 min)", "thorough": "thorough (up to 2 h)", "skip": "skipped"}[s.tune]
+                      if S.tuning_applies(s.family, s.model) else "not available for this build"),
                  ]),
                  ("Access", f"{S.ACCESS_WORDS[s.access]}, port {s.port}" + (", API key on" if s.api_key else ", no API key")),
                  # S9: with the person's own files, "Storage" was the folder ABOVE their model files and read like where the model is kept
@@ -2395,7 +2405,7 @@ class SaveScreen(Base):
             if s.family == "hy4-flash":
                 model = dict(lines)["Model"]
                 rows = [f"{model} \u00b7 {S.context_label(s.context)}",
-                        f"Pictures {'on' if s.vision not in ('off', 'no') else 'off'} \u00b7 Drafting {'off' if s.drafting == 'off' else 'DFly2'}",
+                        f"Pictures {'on' if s.vision not in ('off', 'no') else 'off'} \u00b7 Drafting {'off' if s.drafting == 'off' else ('DFly2.1' if S.is_hy4_gguf(s) else 'DFly2')}",
                         *self.compact_download_rows(),
                         f"Access {s.access}, port {s.port}"]
             elif s.family == "inkling-2-mini":
@@ -2469,7 +2479,8 @@ class SaveScreen(Base):
         else:
             st = self.ctx.model_state()
             fetch = "Nothing needs to be downloaded." if st.remaining_gb < 0.05 else f"Strata downloads about {st.remaining_gb:.0f} GB first."
-        tune = " It tunes first." if self.ctx.settings.tune != "skip" and self.ctx.settings.family not in ("hy4-flash", "inkling-2-mini") else ""
+        s = self.ctx.settings
+        tune = " It tunes first." if s.tune != "skip" and S.tuning_applies(s.family, s.model) else ""
         return Text(f"Press Enter on the first choice to save and start. {fetch}{tune} The Strata monitor opens in this window when it is serving; "
                     "no web page opens by itself.", style=MUTE)
 
