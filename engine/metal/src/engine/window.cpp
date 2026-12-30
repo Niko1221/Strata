@@ -3694,7 +3694,22 @@ bool Window::stream_arena(std::string& err) {
     std::string prof;
     if (const char* e = std::getenv("STRATA_METAL_EXPERT_PROFILE"); e && *e) prof = e;
     else if (!g_expert_profile.empty()) prof = g_expert_profile;
+#if defined(STRATA_Q4_LITE)
+    else {
+        const char* no_strp = std::getenv("STRATA_NO_STRP_PROFILE");
+        const bool strp_ok = !(no_strp && no_strp[0] != '\0' && no_strp[0] != '0');
+        const std::string data_dir = strata_metal::resource(nullptr, "data", STRATA_METAL_DATA_DEFAULT);
+        const std::string q4_strp = data_dir + "/qwen4_strp_ranks.bin";
+        if (strp_ok && std::FILE* tf = std::fopen(q4_strp.c_str(), "rb")) {
+            std::fclose(tf);
+            prof = q4_strp;
+        } else {
+            prof = data_dir + "/expert-profile.bin";
+        }
+    }
+#else
     else prof = strata_metal::resource(nullptr, "data", STRATA_METAL_DATA_DEFAULT) + "/expert-profile.bin";
+#endif
     if (const char* e = std::getenv("STRATA_METAL_PROFILE_SAVE"); e && *e) profile_save_path_ = e;
     else if (!g_expert_profile_save.empty()) profile_save_path_ = g_expert_profile_save;
     if (const char* e = std::getenv("STRATA_METAL_PROFILE_REPLACE"); e && std::atoi(e) != 0) profile_save_replace_ = true;

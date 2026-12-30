@@ -3,6 +3,9 @@
 #include "stream.h"
 
 #include "arena_budget.h"
+#if defined(STRATA_Q4_LITE)
+#include "qwen4_strp_ranks.inc"
+#endif
 
 #include <sys/sysctl.h>
 
@@ -583,9 +586,33 @@ bool ExpertStream::make_arena(mtl::Context& cx, uint64_t budget, const std::stri
             }
         }
         std::fclose(f);
+#if defined(STRATA_Q4_LITE)
+        if (!rank.empty() && nl_ == 40 && ne_ == 256) {
+            std::fprintf(stderr, "strata metal stream: L7: loaded calibrated Qwen4 STRP expert ranks (%zu pairs from %s)\n",
+                         rank.size(), profile.c_str());
+        }
+#endif
     } else {
         std::fprintf(stderr, "strata metal stream: no expert profile at %s: the arena starts layer-interleaved\n", profile.c_str());
     }
+#if defined(STRATA_Q4_LITE)
+    // L7: expert-profile.bin has 48x512 (Flash-Next) geometry and fails the 40x256 check above; if no calibrated
+    // 40x256 profile was loaded from disk, use the compiled-in Qwen4 STRP ranking unless STRATA_NO_STRP_PROFILE=1.
+    if (rank.empty() && nl_ == 40 && ne_ == 256) {
+        const char* no_strp = std::getenv("STRATA_NO_STRP_PROFILE");
+        if (!(no_strp && no_strp[0] != '\0' && no_strp[0] != '0')) {
+            for (uint16_t code : kQwen4StrpRanks) {
+                const int l = (int) (code >> 8), e = (int) (code & 0xFFu);
+                if (l < nl_ && e < ne_ && !seen[(size_t) l * NE + e]) {
+                    seen[(size_t) l * NE + e] = 1;
+                    rank.push_back({l, e});
+                }
+            }
+            std::fprintf(stderr, "strata metal stream: L7: loaded calibrated Qwen4 STRP expert ranks (%zu pairs, built-in fallback)\n",
+                         rank.size());
+        }
+    }
+#endif
     const size_t from_profile = rank.size();
     loaded_rank_ = rank;
     heat_.assign((size_t) nl_ * (size_t) ne_, 0);
