@@ -519,18 +519,41 @@ struct Engine {
         if (kv_stream_on) {
             release_tmp_kv_mirror();
             uint64_t tot_h = 0, tot_m = 0;
+            uint64_t ssd_w = 0, ssd_r = 0, ssd_calls = 0, ssd_full = 0;
+            size_t ssd_rb = 0;
             for (const auto& l : L) {
-                if (l.mixer != 2 || !l.dsa.kv_stream.hot_cache_ready) continue;
-                uint64_t h = 0, m = 0;
-                l.dsa.kv_stream.read_hot_stats(h, m);
-                tot_h += h;
-                tot_m += m;
+                if (l.mixer != 2) continue;
+                if (l.dsa.kv_stream.hot_cache_ready) {
+                    uint64_t h = 0, m = 0;
+                    l.dsa.kv_stream.read_hot_stats(h, m);
+                    tot_h += h;
+                    tot_m += m;
+                }
+                if (l.dsa.kv_stream.ssd_spill) {
+                    ssd_w += l.dsa.kv_stream.ssd_write_rows_cnt;
+                    ssd_r += l.dsa.kv_stream.ssd_read_rows_cnt;
+                    ssd_calls += l.dsa.kv_stream.ssd_read_calls_cnt;
+                    ssd_full += l.dsa.kv_stream.ssd_full_scan_rows_equiv;
+                    ssd_rb = l.dsa.kv_stream.kv_rb;
+                }
             }
             if (tot_h + tot_m > 0) {
                 std::fprintf(stderr, "[kv] hot-page VRAM cache stats: %llu hits, %llu misses (%.2f%% VRAM hit rate)\n",
                              (unsigned long long)tot_h, (unsigned long long)tot_m,
                              100.0 * (double)tot_h / (double)(tot_h + tot_m));
             }
+            if (kv_ssd_spill_on && (ssd_w > 0 || ssd_r > 0 || ssd_full > 0)) {
+                const double bytes_per_row = (double)(2u * ssd_rb);
+                const double w_mib = (double)ssd_w * bytes_per_row / 1048576.0;
+                const double r_mib = (double)ssd_r * bytes_per_row / 1048576.0;
+                const double f_mib = (double)ssd_full * bytes_per_row / 1048576.0;
+                const double red = (ssd_r > 0) ? ((double)ssd_full / (double)ssd_r) : (double)ssd_full;
+                std::fprintf(stderr,
+                             "[kv] E12_SSD_SPILL_STATS writes=%llu rows (%.1f MiB) selective_reads=%llu rows (%.1f MiB, %llu pread_runs) vs full_scan=%.1f MiB (%.1fx I/O reduction)\n",
+                             (unsigned long long)ssd_w, w_mib, (unsigned long long)ssd_r, r_mib,
+                             (unsigned long long)ssd_calls, f_mib, red);
+            }
+            kv_ssd_stage.release();
         }
 #if defined(STRATA_USE_HIP)
         ncx::hip_iq_dump_w2_zstat();
@@ -568,10 +591,13 @@ struct Engine {
     int kv_resident_arg = -1;   // --kv-resident <cells>: -1=auto, 0=off, >0=VRAM resident cells
     int kv_grow_arg = -1;       // --kv-grow / --no-kv-grow: -1=auto, 0=off, 1=force on
     bool kv_stream_on = false;  // true when --kv-resident streamed host-pinned DSA KV is active
+    bool kv_ssd_spill_on = false; // E12: true when cold KV rows [kv_ram_cells, max_ctx) spill to SSD with selective DSA top-K reads
     int kv_resident_cells = 0;  // compact VRAM resident cell count when kv_stream_on is true
+    int kv_ram_cells = 0;       // pinned Host RAM cell count when kv_stream_on is true (== max_ctx unless kv_ssd_spill_on)
     bool kv_host_dma = false;   // bulk stream-ordered prompt DMA unstage (CUDA default ON, HIP opt-in via NCX_KV_HOST_DMA=1)
     size_t kv_stream_host_bytes = 0;
     ncx::KvStreamStage kv_stage;
+    ncx::KvSsdStage kv_ssd_stage;
     NcKvType kv_type = parse_kv_type();
     bool kv_pinned = (std::getenv("NCX_KV_TYPE") != nullptr && std::getenv("NCX_KV_TYPE")[0] != '\0');
     const char* kv_source = (std::getenv("NCX_KV_TYPE") != nullptr && std::getenv("NCX_KV_TYPE")[0] != '\0') ? "from NCX_KV_TYPE" : "default";
@@ -2299,7 +2325,9 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
             std::fprintf(stderr, "[ncx] --kv fp8 requires Blackwell sm_120a; falling back to Q8_0 KV\n");
             kv_type = NcKvType::Q8_0;
         }
-        const uint64_t host_pin_cap = ncx::kv_host_pin_ceiling_bytes();
+        const uint64_t os_host_pin_cap = ncx::kv_host_pin_ceiling_bytes();
+        const uint64_t cap_ovr = ncx::kv_ssd_spill_cap_override_bytes();
+        const uint64_t host_pin_cap = (cap_ovr > 0 && (os_host_pin_cap == 0 || cap_ovr < os_host_pin_cap)) ? cap_ovr : os_host_pin_cap;
         const size_t kv_rb_init = nc_kv_row_bytes(ATT_HD, kv_type);
         const ncx::KvStreamDecision ksd = ncx::kv_stream_plan(eff_budget_gib, ctx, kv_rb_init, 8, is_uma != 0, host_pin_cap,
                                                               kv_resident_arg, kv_grow_arg);
@@ -2309,19 +2337,30 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
                 kv_type = NcKvType::Q8_0;
             }
             kv_stream_on = true;
+            kv_ssd_spill_on = ksd.ssd_spill;
             kv_resident_cells = ksd.resident_cells;
+            kv_ram_cells = ksd.ram_cells;
 #if defined(STRATA_USE_HIP)
             kv_host_dma = ncx::kv_host_dma_on(std::getenv("NCX_KV_HOST_DMA"), /*backend_default=*/false);
 #else
             kv_host_dma = ncx::kv_host_dma_on(std::getenv("NCX_KV_HOST_DMA"), /*backend_default=*/true);
 #endif
-            std::fprintf(stderr,
-                         "[ncx] streamed DSA KV ON (%s): full %d cells in pinned host RAM (%.2f GiB max, lazy=%s, pin cap %.2f GiB) + "
-                         "%d VRAM hot-page cells (%.1f MiB), bulk prompt DMA %s, kv=%s\n",
-                         ksd.reason, ctx, ksd.full_host_bytes / 1073741824.0,
-                         ncx::kv_host_lazy_on() ? "ON" : "off", host_pin_cap / 1073741824.0,
-                         kv_resident_cells, ksd.vram_res_bytes / 1048576.0, kv_host_dma ? "ON" : "off",
-                         nc_kv_type_name(kv_type));
+            if (kv_ssd_spill_on) {
+                std::fprintf(stderr,
+                             "[ncx] E12 DSA cold-KV SSD spill ON (%s): VRAM hot-ring=%d cells (%.1f MiB), Host RAM=%d cells (%.1f MiB, pin cap %.2f GiB), "
+                             "SSD cold tier=%d cells (%.2f GiB max, selective top-K reads), kv=%s\n",
+                             ksd.reason, kv_resident_cells, ksd.vram_res_bytes / 1048576.0,
+                             kv_ram_cells, ksd.ram_host_bytes / 1048576.0, host_pin_cap / 1073741824.0,
+                             ctx - kv_ram_cells, ksd.ssd_max_bytes / 1073741824.0, nc_kv_type_name(kv_type));
+            } else {
+                std::fprintf(stderr,
+                             "[ncx] streamed DSA KV ON (%s): full %d cells in pinned host RAM (%.2f GiB max, lazy=%s, pin cap %.2f GiB) + "
+                             "%d VRAM hot-page cells (%.1f MiB), bulk prompt DMA %s, kv=%s\n",
+                             ksd.reason, ctx, ksd.full_host_bytes / 1073741824.0,
+                             ncx::kv_host_lazy_on() ? "ON" : "off", host_pin_cap / 1073741824.0,
+                             kv_resident_cells, ksd.vram_res_bytes / 1048576.0, kv_host_dma ? "ON" : "off",
+                             nc_kv_type_name(kv_type));
+            }
             if (ncx::KvStreamLayer::idx_vram_on())
                 std::fprintf(stderr, "[ncx] streamed DSA KV: indexer keys of all %d cells in VRAM (%.1f MiB)\n", ctx, 8.0 * ctx * 256.0 / 1048576.0);
         } else if (kv_grow_arg > 0 || (kv_grow_arg != 0 && want_elastic_kv_budget(eff_budget_gib, ctx, is_uma != 0))) {
@@ -2567,14 +2606,18 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
                 const size_t planar_code_bpt = ATT_HD;  // 256 bytes/tok (int8 or fp8)
                 const size_t planar_scale_bpt = (kv_type == NcKvType::FP8) ? sizeof(float) : (size_t)(ATT_HD / 32) * 2u;  // 4 or 16 B/tok
                 if (kv_stream_on) {
-                    if (!d.kv_stream.init(max_ctx, kv_resident_cells, kv_rb, &bytes_state, &kv_stream_host_bytes)) {
-                        // Graceful non-fatal fallback if host pinning fails mid-load
-                        std::fprintf(stderr, "[ncx] streamed DSA KV: host pin allocation failed; falling back to VRAM KV\n");
+                    if (!d.kv_stream.init(max_ctx, kv_resident_cells, kv_rb, &bytes_state, &kv_stream_host_bytes,
+                                          kv_ssd_spill_on ? kv_ram_cells : -1)) {
+                        // Graceful non-fatal fallback if host pinning or SSD spill init fails mid-load
+                        std::fprintf(stderr, "[ncx] streamed DSA KV: host/SSD allocation failed; falling back to VRAM KV\n");
                         for (auto& prev_l : L) if (prev_l.mixer == 2) prev_l.dsa.kv_stream.release();
                         kv_stream_on = false;
+                        kv_ssd_spill_on = false;
                         kv_resident_cells = 0;
+                        kv_ram_cells = 0;
                         kv_stream_host_bytes = 0;
                         kv_stage.release();
+                        kv_ssd_stage.release();
                         for (auto& prev_l : L) {
                             if (prev_l.mixer == 2) {
                                 prev_l.dsa.kc = kv_alloc_bytes((size_t)max_ctx * kv_rb, kv_rb, &bytes_state);
@@ -2724,11 +2767,17 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
         std::fprintf(stderr, "ncx: gdp halo alloc failed\n");
         std::abort();
     }
-    if (kv_stream_on && kv_host_dma) {
+    if (kv_stream_on && (kv_host_dma || kv_ssd_spill_on)) {
         const int stg_rows = std::max(Tmax, pp_max > 0 ? pp_max : Tmax);
         if (!kv_stage.init(stg_rows, nc_kv_row_bytes(ATT_HD, kv_type), &bytes_state)) {
             std::fprintf(stderr, "[ncx] streamed DSA KV: VRAM staging pool alloc failed; falling back to direct mapped stores\n");
             kv_host_dma = false;
+        }
+    }
+    if (kv_stream_on && kv_ssd_spill_on) {
+        if (!kv_ssd_stage.init(2048, nc_kv_row_bytes(ATT_HD, kv_type), &bytes_state, &kv_stream_host_bytes)) {
+            std::fprintf(stderr, "[ncx] FATAL: E12 SSD staging pool allocation failed\n");
+            return false;
         }
     }
     ncx::prealloc_verify_scratch();
@@ -5497,7 +5546,8 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
         if (!use_kv && !use_ik) return false;
         if (pos > 0) {
             ly.dsa.kv_stream.copy_host_to_dev(0, pos, use_kv ? d_pp_kv_k : nullptr, use_kv ? d_pp_kv_v : nullptr,
-                                              use_ik ? d_pp_kv_ik : nullptr, st);
+                                              use_ik ? d_pp_kv_ik : nullptr, st,
+                                              kv_ssd_spill_on ? &kv_ssd_stage : nullptr);
         }
         dsa_mir_kc = use_kv ? d_pp_kv_k : nullptr;
         dsa_mir_vc = use_kv ? d_pp_kv_v : nullptr;
@@ -5510,7 +5560,8 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
         const uint8_t* src_k = dsa_mir_kc ? (static_cast<const uint8_t*>(dsa_mir_kc) + (size_t)pos * kv_rb) : nullptr;
         const uint8_t* src_v = dsa_mir_vc ? (static_cast<const uint8_t*>(dsa_mir_vc) + (size_t)pos * kv_rb) : nullptr;
         const uint8_t* src_ik = dsa_mir_ikc ? (reinterpret_cast<const uint8_t*>(dsa_mir_ikc) + (size_t)pos * 256u) : nullptr;
-        ly.dsa.kv_stream.copy_dev_to_host(pos, M_tot, src_k, src_v, src_ik, st);
+        ly.dsa.kv_stream.copy_dev_to_host(pos, M_tot, src_k, src_v, src_ik, st,
+                                          kv_ssd_spill_on ? &kv_ssd_stage : nullptr);
         if (!ly.dsa.kv_stream.hot_cache_engaged && pos < ly.dsa.kv_stream.res_cells) {
             const int rT = std::min(M_tot, ly.dsa.kv_stream.res_cells - pos);
             const size_t off_k = (size_t)pos * kv_rb;
@@ -6796,7 +6847,7 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
             void* mv = pp_kv_ok ? d_pp_kv_v : (mk ? d_tmp_kv_v : nullptr);
             bf16* mik = pp_ik_ok ? d_pp_kv_ik : ((!dsa_mir_ikc && d_tmp_kv_ik != nullptr && end_cells <= tmp_kv_ik_cells) ? d_tmp_kv_ik : nullptr);
             if ((mk || mik) && p0 > 0) {
-                d.kv_stream.copy_host_to_dev(0, p0, mk, mv, mik, st);
+                d.kv_stream.copy_host_to_dev(0, p0, mk, mv, mik, st, kv_ssd_spill_on ? &kv_ssd_stage : nullptr);
             }
             if (mk && mv) { local_mir_kc = mk; local_mir_vc = mv; }
             if (mik) { local_mir_ikc = mik; }
@@ -6811,7 +6862,7 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
             const size_t off_k = (size_t)p0 * d.kv_stream.kv_rb;
             const uint8_t* sk = static_cast<const uint8_t*>(local_mir_kc) + off_k;
             const uint8_t* sv = static_cast<const uint8_t*>(local_mir_vc) + off_k;
-            d.kv_stream.copy_dev_to_host(p0, T, sk, sv, nullptr, st);
+            d.kv_stream.copy_dev_to_host(p0, T, sk, sv, nullptr, st, kv_ssd_spill_on ? &kv_ssd_stage : nullptr);
             if (!d.kv_stream.hot_cache_engaged && p0 < d.kv_stream.res_cells) {
                 const int rT = std::min(T, d.kv_stream.res_cells - p0);
                 const size_t rkb = (size_t)rT * d.kv_stream.kv_rb;
@@ -6820,10 +6871,12 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
             }
             eff_kc = local_mir_kc;
             eff_vc = local_mir_vc;
-        } else if (kv_host_dma && kv_stage.valid() && T > 1 && T <= kv_stage.cap_rows) {
-            // Fast VRAM staging append + stream-ordered bulk DMA unstage to pinned host RAM (kv_host_dma)
+        } else if ((kv_host_dma || d.kv_stream.ssd_spill) && kv_stage.valid() &&
+                   (T > 1 || (d.kv_stream.ssd_spill && p0 + T > d.kv_stream.ram_cells)) && T <= kv_stage.cap_rows) {
+            // Fast VRAM staging append + stream-ordered bulk DMA unstage to pinned host RAM (and E12 SSD cold tier).
             nc_kv_cache_append(d_dsa_k, d_dsa_v, kv_stage.d_kc, kv_stage.d_vc, 0, T, ATT_HD, st, kv_type);
-            d.kv_stream.copy_dev_to_host(p0, T, kv_stage.d_kc, kv_stage.d_vc, nullptr, st);
+            d.kv_stream.copy_dev_to_host(p0, T, kv_stage.d_kc, kv_stage.d_vc, nullptr, st,
+                                         kv_ssd_spill_on ? &kv_ssd_stage : nullptr);
             if (!d.kv_stream.hot_cache_engaged && p0 < d.kv_stream.res_cells) {
                 const int rT = std::min(T, d.kv_stream.res_cells - p0);
                 const size_t off_k = (size_t)p0 * kv_stage.kv_rb;
@@ -6832,13 +6885,13 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
                 cudaMemcpyAsync(static_cast<uint8_t*>(d.kv_stream.d_res_vc) + off_k, kv_stage.d_vc, rkb, cudaMemcpyDeviceToDevice, st);
             }
         } else if (T > 1 && !d.kv_stream.hot_cache_engaged && p0 + T <= d.kv_stream.res_cells) {
-            // Prefix-mode multi-token append: write once to VRAM resident cache and bulk-DMA to pinned host RAM
+            // Prefix-mode multi-token append: write once to VRAM resident cache and bulk-DMA to pinned host RAM / SSD
             // instead of issuing redundant uncached zero-copy PCIe kernel stores (#12264).
             nc_kv_cache_append(d_dsa_k, d_dsa_v, d.kv_stream.d_res_kc, d.kv_stream.d_res_vc, p0, T, ATT_HD, st, kv_type);
             const size_t off_k = (size_t)p0 * d.kv_stream.kv_rb;
             const uint8_t* sk = static_cast<const uint8_t*>(d.kv_stream.d_res_kc) + off_k;
             const uint8_t* sv = static_cast<const uint8_t*>(d.kv_stream.d_res_vc) + off_k;
-            d.kv_stream.copy_dev_to_host(p0, T, sk, sv, nullptr, st);
+            d.kv_stream.copy_dev_to_host(p0, T, sk, sv, nullptr, st, kv_ssd_spill_on ? &kv_ssd_stage : nullptr);
         } else {
             nc_kv_cache_append(d_dsa_k, d_dsa_v, d.kc, d.vc, p0, T, ATT_HD, st, kv_type);
             if (!d.kv_stream.hot_cache_engaged && p0 < d.kv_stream.res_cells) {
@@ -6961,11 +7014,47 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
     if (sub_cb) { sub_cb("dsa_q", d_dsa_q, (size_t)T * ATT_HEADS * ATT_HD * 2); sub_cb("idx_scoresW", d_idx_w, (size_t)T * IDX_HEADS * 2); if (sparse) { sub_cb("idx_topk", d_idx_topk, (size_t)T * DSA_TOPK * 4); } }
 
     // Hot-selected-page VRAM cache/ring for --kv-resident when context exceeds res_cells (and no 1-layer VRAM mirror is active):
-    // keeps active DSA top-2048 pages cached in VRAM d_res_kc/d_res_vc with zero host syncs & bit-exact parity.
+    // keeps active DSA top-2048 pages cached in VRAM d_res_kc/d_res_vc with zero host syncs (RAM) or selective coalesced top-K reads (E12 SSD).
     static const bool kv_hot_on = !std::getenv("NCX_KV_HOT_CACHE") || std::atoi(std::getenv("NCX_KV_HOT_CACHE")) != 0;
+    auto run_hot_fetch = [&](const int32_t* topk_ptr, int tb, int p0_cur) {
+        if (!d.kv_stream.ssd_spill) {
+            ncx::launch_kv_hot_fetch(topk_ptr, d.kv_stream.d_remapped_topk, tb * DSA_TOPK,
+                                     d.kc, d.vc, d.kv_stream.d_res_kc, d.kv_stream.d_res_vc, d.kv_stream.kv_rb,
+                                     d.kv_stream.d_tok_to_slot, d.kv_stream.d_slot_tok, d.kv_stream.d_slot_epoch,
+                                     d.kv_stream.d_miss_tok, d.kv_stream.d_miss_slot, d.kv_stream.d_hot_meta,
+                                     d.kv_stream.res_cells, ncx::kKvHotSinkSlots, st);
+            return;
+        }
+        // E12 selective top-K SSD miss fetch: plan misses on GPU, pull ONLY missed cold rows from SSD (coalesced), scatter into VRAM ring.
+        ncx::launch_kv_hot_plan_only(topk_ptr, d.kv_stream.d_remapped_topk, tb * DSA_TOPK,
+                                     d.kv_stream.d_tok_to_slot, d.kv_stream.d_slot_tok, d.kv_stream.d_slot_epoch,
+                                     d.kv_stream.d_miss_tok, d.kv_stream.d_miss_slot, d.kv_stream.d_hot_meta,
+                                     d.kv_stream.res_cells, ncx::kKvHotSinkSlots, st);
+        d.kv_stream.ssd_full_scan_rows_equiv += (uint64_t)tb * (uint64_t)(p0_cur + tb);
+        CK(cudaMemcpyAsync(kv_ssd_stage.h_n_misses, &d.kv_stream.d_hot_meta->n_misses, sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+        CK(cudaStreamSynchronize(st));
+        const int n_misses = *kv_ssd_stage.h_n_misses;
+        if (n_misses <= 0) return;
+        CK(cudaMemcpyAsync(kv_ssd_stage.h_miss_tok, d.kv_stream.d_miss_tok, (size_t)n_misses * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+        CK(cudaStreamSynchronize(st));
+        const size_t kv_rb = d.kv_stream.kv_rb;
+        for (int m0 = 0; m0 < n_misses; m0 += kv_ssd_stage.cap_rows) {
+            const int mc = std::min(kv_ssd_stage.cap_rows, n_misses - m0);
+            if (!d.kv_stream.gather_misses_into_stage(kv_ssd_stage.h_miss_tok + m0, mc, kv_ssd_stage)) {
+                std::fprintf(stderr, "[kv] FATAL: E12 selective SSD gather failed (n_misses=%d m0=%d mc=%d)\n", n_misses, m0, mc);
+                std::exit(5);
+            }
+            CK(cudaMemcpyAsync(kv_ssd_stage.d_k, kv_ssd_stage.h_k, (size_t)mc * kv_rb, cudaMemcpyHostToDevice, st));
+            CK(cudaMemcpyAsync(kv_ssd_stage.d_v, kv_ssd_stage.h_v, (size_t)mc * kv_rb, cudaMemcpyHostToDevice, st));
+            ncx::launch_kv_hot_scatter_staged(kv_ssd_stage.d_k, kv_ssd_stage.d_v,
+                                              d.kv_stream.d_res_kc, d.kv_stream.d_res_vc,
+                                              d.kv_stream.d_miss_slot + m0, mc, kv_rb, st);
+            if (m0 + mc < n_misses) CK(cudaStreamSynchronize(st));
+        }
+    };
     const int32_t* eff_sparse = sparse;
     const bool eff_kv_is_host_pre = kv_stream_on && (eff_kc == d.kc || eff_vc == d.vc);
-    const bool need_host_mqa_hot = !use_planar && kv_stream_on && kv_hot_on && eff_kv_is_host_pre && d.kv_stream.hot_cache_ready &&
+    const bool need_host_mqa_hot = !use_planar && kv_stream_on && (kv_hot_on || d.kv_stream.ssd_spill) && eff_kv_is_host_pre && d.kv_stream.hot_cache_ready &&
                                    sparse != nullptr && (d.kv_stream.hot_cache_engaged || p0 + T > d.kv_stream.res_cells);
     if (need_host_mqa_hot && T <= 8) {
         if (!d.kv_stream.hot_cache_engaged) {
@@ -6975,11 +7064,7 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
             }
             d.kv_stream.hot_cache_engaged = true;
         }
-        ncx::launch_kv_hot_fetch(sparse, d.kv_stream.d_remapped_topk, T * DSA_TOPK,
-                                 d.kc, d.vc, d.kv_stream.d_res_kc, d.kv_stream.d_res_vc, d.kv_stream.kv_rb,
-                                 d.kv_stream.d_tok_to_slot, d.kv_stream.d_slot_tok, d.kv_stream.d_slot_epoch,
-                                 d.kv_stream.d_miss_tok, d.kv_stream.d_miss_slot, d.kv_stream.d_hot_meta,
-                                 d.kv_stream.res_cells, ncx::kKvHotSinkSlots, st);
+        run_hot_fetch(sparse, T, p0);
         eff_kc = d.kv_stream.d_res_kc;
         eff_vc = d.kv_stream.d_res_vc;
         eff_sparse = d.kv_stream.d_remapped_topk;
@@ -7027,11 +7112,7 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
         const bool sm80 = nc_device_sm_version(0) >= 80;
         for (int t0 = 0; t0 < T; t0 += sub_T) {
             const int tb = std::min(sub_T, T - t0);
-            ncx::launch_kv_hot_fetch(sparse + (size_t)t0 * DSA_TOPK, d.kv_stream.d_remapped_topk, tb * DSA_TOPK,
-                                     d.kc, d.vc, d.kv_stream.d_res_kc, d.kv_stream.d_res_vc, d.kv_stream.kv_rb,
-                                     d.kv_stream.d_tok_to_slot, d.kv_stream.d_slot_tok, d.kv_stream.d_slot_epoch,
-                                     d.kv_stream.d_miss_tok, d.kv_stream.d_miss_slot, d.kv_stream.d_hot_meta,
-                                     d.kv_stream.res_cells, ncx::kKvHotSinkSlots, st);
+            run_hot_fetch(sparse + (size_t)t0 * DSA_TOPK, tb, p0 + t0);
             nc_mqa_attention(d_dsa_q + (size_t)t0 * ATT_HEADS * ATT_HD,
                              d.kv_stream.d_res_kc, d.kv_stream.d_res_vc,
                              d.kv_stream.d_remapped_topk, DSA_TOPK,

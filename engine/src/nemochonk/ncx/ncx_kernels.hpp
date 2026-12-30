@@ -291,4 +291,12 @@ void launch_kv_hot_fetch(const int32_t* d_topk_in, int32_t* d_topk_out, int n_in
                          int32_t* d_tok_to_slot, int32_t* d_slot_tok, uint32_t* d_slot_epoch,
                          int32_t* d_miss_tok, int32_t* d_miss_slot, KvHotCacheMeta* d_meta,
                          int res_cells, int sink_slots, cudaStream_t st);
+// E12 cold-KV SSD spill helpers: plan misses on GPU, then scatter selectively fetched staged rows into VRAM hot cache
+void launch_kv_hot_plan_only(const int32_t* d_topk_in, int32_t* d_topk_out, int n_indices,
+                             int32_t* d_tok_to_slot, int32_t* d_slot_tok, uint32_t* d_slot_epoch,
+                             int32_t* d_miss_tok, int32_t* d_miss_slot, KvHotCacheMeta* d_meta,
+                             int res_cells, int sink_slots, cudaStream_t st);
+void launch_kv_hot_scatter_staged(const void* d_stg_k, const void* d_stg_v,
+                                  void* d_res_kc, void* d_res_vc,
+                                  const int32_t* d_miss_slot, int n_rows, size_t kv_rb, cudaStream_t st);
 }  // namespace ncx

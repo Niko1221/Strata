@@ -2862,4 +2862,47 @@ void launch_kv_hot_fetch(const int32_t* d_topk_in, int32_t* d_topk_out, int n_in
     k_kv_hot_copy<<<128, 128, 0, st>>>(d_kc_host, d_vc_host, d_res_kc, d_res_vc,
                                        d_miss_tok, d_miss_slot, d_meta, kv_rb);
 }
+
+__global__ void k_kv_hot_scatter_staged(const void* __restrict__ d_stg_k,
+                                        const void* __restrict__ d_stg_v,
+                                        void* __restrict__ d_res_kc,
+                                        void* __restrict__ d_res_vc,
+                                        const int32_t* __restrict__ miss_slot,
+                                        int n_rows, size_t kv_rb) {
+    const int row_u4 = (int)(kv_rb >> 4);
+    const int tid = threadIdx.x;
+    const uint8_t* ks = static_cast<const uint8_t*>(d_stg_k);
+    const uint8_t* vs = static_cast<const uint8_t*>(d_stg_v);
+    uint8_t* kr = static_cast<uint8_t*>(d_res_kc);
+    uint8_t* vr = static_cast<uint8_t*>(d_res_vc);
+    for (int idx = blockIdx.x; idx < n_rows; idx += gridDim.x) {
+        const size_t s_off = (size_t)idx * kv_rb;
+        const size_t r_off = (size_t)miss_slot[idx] * kv_rb;
+        if (tid < row_u4) {
+            reinterpret_cast<uint4*>(kr + r_off)[tid] = reinterpret_cast<const uint4*>(ks + s_off)[tid];
+        } else if (tid >= 64 && (tid - 64) < row_u4) {
+            const int j = tid - 64;
+            reinterpret_cast<uint4*>(vr + r_off)[j] = reinterpret_cast<const uint4*>(vs + s_off)[j];
+        }
+    }
+}
+
+void launch_kv_hot_plan_only(const int32_t* d_topk_in, int32_t* d_topk_out, int n_indices,
+                             int32_t* d_tok_to_slot, int32_t* d_slot_tok, uint32_t* d_slot_epoch,
+                             int32_t* d_miss_tok, int32_t* d_miss_slot, KvHotCacheMeta* d_meta,
+                             int res_cells, int sink_slots, cudaStream_t st) {
+    if (n_indices <= 0) return;
+    k_kv_hot_plan<<<1, 256, 0, st>>>(d_topk_in, d_topk_out, n_indices,
+                                     d_tok_to_slot, d_slot_tok, d_slot_epoch,
+                                     d_miss_tok, d_miss_slot, d_meta,
+                                     res_cells, sink_slots);
+}
+
+void launch_kv_hot_scatter_staged(const void* d_stg_k, const void* d_stg_v,
+                                  void* d_res_kc, void* d_res_vc,
+                                  const int32_t* d_miss_slot, int n_rows, size_t kv_rb, cudaStream_t st) {
+    if (n_rows <= 0) return;
+    const int blocks = (n_rows < 128) ? n_rows : 128;
+    k_kv_hot_scatter_staged<<<blocks, 128, 0, st>>>(d_stg_k, d_stg_v, d_res_kc, d_res_vc, d_miss_slot, n_rows, kv_rb);
+}
 }  // namespace ncx
