@@ -181,7 +181,14 @@ class NemochonkServeE2E(unittest.TestCase):
                 if count:
                     post_json(url, dict(body, lora=[{"id": 1, "scale": 0.5}]))
                     self.assertIn("head_lora=0.0,0.5", h.gens()[0][0])
-                self.assertEqual(post_error(url, dict(body, lora=[{"id": count or 0, "scale": 1}]))[0], 400)
+                invalid = [{"id": count or 0, "scale": 1}]
+                for api, data in (("chat/completions", body), ("responses", {"input": "Hi"}),
+                                  ("messages", dict(body, max_tokens=16)), ("completions", {"prompt": "Hi"})):
+                    for stream in (False, True):
+                        with self.subTest(api=api, stream=stream, count=count):
+                            status, error = post_error(f"{h.base}/v1/{api}", dict(data, stream=stream, lora=invalid))
+                            self.assertEqual(status, 400)
+                            self.assertIn("lora", error["error"]["message"])
                 for extra in ({"lora": None}, {"lora": []}, {}):
                     post_json(url, {**body, **extra})
                     self.assertNotIn("head_lora=", " ".join(h.gens()[-1][0]))

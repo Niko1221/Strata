@@ -90,8 +90,8 @@ class HeadLoRATest(unittest.TestCase):
             return subprocess.Popen([sys.executable, "-c", script], **kwargs)
 
         with patch.object(server, "popen", launch), patch.object(server, "end_leftover_engines"):
-            for reason in ("invalid adapter", ""):
-                script = f"print('ERR head_lora {reason}'); raise SystemExit(2)" if reason else "raise SystemExit(2)"
+            for reason, code in (("invalid adapter", 1), ("invalid flags", 2), ("", 2)):
+                script = (f"print('ERR head_lora {reason}'); " if reason else "") + f"raise SystemExit({code})"
                 with self.subTest(reason=reason), self.assertRaises(server.EngineDied) as raised:
                     server.StrataEngine("strata-nemochonk", ["--head-lora", "bad.gguf"])
                 self.assertEqual(server._should_rollback_unproven_start(raised.exception), not reason)

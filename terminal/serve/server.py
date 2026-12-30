@@ -11742,6 +11742,8 @@ def make_handler(svc: Service):
             self._watch_client(cancel)
             svc.validate_loop_request(req)
             svc.load()
+            if "lora" in req:
+                head_lora.keys(svc.engine, req)
             model = svc.model_for(req)
             cid, created = "cmpl-" + uuid.uuid4().hex[:24], int(time.time())
             max_new = max_new if max_new > 0 else None
@@ -12163,6 +12165,11 @@ def make_handler(svc: Service):
             except ValueError as e:                           # its message starts with the field's name: the param
                 raise ResponsesError(str(e), str(e).partition(":")[0]) from None
             svc.load()
+            if "lora" in req:
+                try:
+                    head_lora.keys(svc.engine, req)
+                except ValueError as e:
+                    raise ResponsesError(str(e), "lora") from None
             try:
                 svc.validate_loop_request(req)
             except ValueError as e:
@@ -12298,6 +12305,8 @@ def make_handler(svc: Service):
 
         def _anthropic(self, req):
             svc.load()
+            if "lora" in req:
+                head_lora.keys(svc.engine, req)
             # #6460: capture client's own thinking/effort/budget BEFORE with_shared injects server defaults
             raw_effort = (req.get("output_config") or {}).get("effort") if isinstance(req.get("output_config"), dict) else None
             asked_thinking = (req.get("thinking") is not None or bool(raw_effort)
