@@ -117,6 +117,29 @@ MongrelKvStatus mongrelkv_read_hmac_key_file(const std::string& path,
 bool mongrelkv_base64_decode(const std::string& b64, size_t max_bytes,
                              std::vector<uint8_t>& out, std::string& err);
 
+// Fast hardware-accelerated IEEE 802.3 CRC32 (reflected polynomial 0xEDB88320;
+// runtime-dispatched x86_64 PCLMULQDQ / ARM64 HW CRC32 / slicing-by-8 fallback).
+uint32_t mongrelkv_crc32_update(uint32_t crc, const uint8_t* data, size_t len) noexcept;
+uint32_t mongrelkv_crc32(const uint8_t* data, size_t len) noexcept;
+
+// Fast hardware-accelerated FIPS 180-4 SHA-256 (runtime-dispatched x86_64 SHA-NI /
+// ARM64 SHA2 / portable scalar fallback). Bit-exact parity with mk_sha256.
+struct MongrelKvSha256 {
+    uint32_t state[8] = {
+        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u,
+    };
+    uint64_t total_bits = 0;
+    uint8_t buf[64]{};
+    size_t buf_len = 0;
+
+    void reset() noexcept;
+    void update(const uint8_t* data, size_t len) noexcept;
+    void final(uint8_t out_digest[32]) noexcept;
+};
+
+void mongrelkv_sha256(const uint8_t* data, size_t len, uint8_t out_digest[32]) noexcept;
+
 // Cryptographic cache-isolation salt per spec/SECURITY.md section 5 ("mongrelkv:<64-hex>").
 std::string mongrelkv_compute_cache_salt(const std::string& tenant_id,
                                          int64_t pos_offset,

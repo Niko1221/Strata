@@ -17,11 +17,13 @@ macro(strata_mongrelkv)
     NO_CMAKE_FIND_ROOT_PATH)
 
   if(STRATA_MONGRELKV_INCLUDE_DIR AND (STRATA_BUILD_TESTS OR STRATA_BUILD_MONGRELKV))
+    find_package(Threads REQUIRED)
     add_library(strata_mongrelkv STATIC ${_strata_mongrelkv_root}/src/core/mongrelkv.cpp)
     target_include_directories(strata_mongrelkv
       PUBLIC  ${_strata_mongrelkv_root}/include
       PRIVATE "${STRATA_MONGRELKV_INCLUDE_DIR}" ${_strata_mongrelkv_root}/src/glimmer)
     target_compile_features(strata_mongrelkv PUBLIC cxx_std_20)
+    target_link_libraries(strata_mongrelkv PRIVATE Threads::Threads)
     if(TARGET strata_warnings)
       target_link_libraries(strata_mongrelkv PRIVATE strata_warnings)
     endif()

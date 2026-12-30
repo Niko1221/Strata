@@ -1289,6 +1289,689 @@ void test_pr_review_security_regressions(const fs::path& conf) {
     ++g_passed;
 }
 
+// ---- Group 8: Fast CRC32 & SHA-256 bit-exact parity vs upstream mk_crc32 / mk_sha256 ----
+
+void test_fast_crc32_and_sha256_parity() {
+    // IEEE 802.3 standard check value for "123456789" MUST be 0xCBF43926 (NOT Castagnoli 0xE3069283!).
+    {
+        const uint8_t check[9] = {'1', '2', '3', '4', '5', '6', '7', '8', '9'};
+        T_CHECK(mongrelkv_crc32(nullptr, 0) == 0u);
+        T_CHECK(mongrelkv_crc32(check, 0) == 0u);
+        T_CHECK(mongrelkv_crc32(check, 9) == 0xCBF43926u);
+        T_CHECK(mongrelkv_crc32(check, 9) == mk_crc32(check, 9));
+    }
+
+    // CRC32 parity across every length 0..513 + unaligned offsets 0..31.
+    std::vector<uint8_t> pattern(2048);
+    for (size_t i = 0; i < pattern.size(); ++i) {
+        pattern[i] = static_cast<uint8_t>((i * 173u + 37u) ^ (i >> 3));
+    }
+    for (size_t len = 0; len <= 513; ++len) {
+        const uint32_t fast = mongrelkv_crc32(pattern.data(), len);
+        const uint32_t ref = mk_crc32(pattern.data(), len);
+        T_CHECK_MSG(fast == ref, "CRC32 mismatch at len=" + std::to_string(len));
+    }
+    for (size_t off = 0; off < 32; ++off) {
+        for (size_t len : {size_t{0}, size_t{1}, size_t{7}, size_t{15}, size_t{16}, size_t{63},
+                           size_t{64}, size_t{65}, size_t{127}, size_t{128}, size_t{129},
+                           size_t{257}, size_t{1025}}) {
+            const uint32_t fast = mongrelkv_crc32(pattern.data() + off, len);
+            const uint32_t ref = mk_crc32(pattern.data() + off, len);
+            T_CHECK_MSG(fast == ref, "unaligned CRC32 mismatch off=" + std::to_string(off) +
+                                     " len=" + std::to_string(len));
+        }
+    }
+    // Incremental CRC32 update across awkward chunk splits.
+    {
+        uint32_t inc = 0u;
+        size_t pos = 0u;
+        const size_t chunks[] = {1, 3, 7, 15, 64, 13, 128, 63, 1, 257, 99, 512};
+        for (size_t ch : chunks) {
+            inc = mongrelkv_crc32_update(inc, pattern.data() + pos, ch);
+            pos += ch;
+        }
+        T_CHECK(inc == mongrelkv_crc32(pattern.data(), pos));
+        T_CHECK(inc == mk_crc32(pattern.data(), pos));
+    }
+
+    // SHA-256 NIST FIPS 180-4 golden vectors ("", "abc") + critical boundary lengths.
+    {
+        uint8_t d_empty[32]{}, d_abc[32]{};
+        char hex[65];
+        mongrelkv_sha256(nullptr, 0, d_empty);
+        mk_hex_encode(d_empty, 32, hex);
+        T_CHECK(std::string(hex) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+
+        const uint8_t abc[3] = {'a', 'b', 'c'};
+        mongrelkv_sha256(abc, 3, d_abc);
+        mk_hex_encode(d_abc, 32, hex);
+        T_CHECK(std::string(hex) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
+    for (size_t len : {size_t{0}, size_t{1}, size_t{54}, size_t{55}, size_t{56}, size_t{57},
+                       size_t{63}, size_t{64}, size_t{65}, size_t{119}, size_t{120}, size_t{127},
+                       size_t{128}, size_t{129}, size_t{191}, size_t{192}, size_t{257}, size_t{1025}}) {
+        for (size_t off : {size_t{0}, size_t{1}, size_t{3}, size_t{7}, size_t{15}}) {
+            uint8_t fast_d[32]{}, ref_d[32]{};
+            mongrelkv_sha256(pattern.data() + off, len, fast_d);
+            mk_sha256(pattern.data() + off, len, ref_d);
+            T_CHECK_MSG(std::memcmp(fast_d, ref_d, 32) == 0,
+                        "SHA-256 mismatch off=" + std::to_string(off) + " len=" + std::to_string(len));
+        }
+    }
+    // Incremental MongrelKvSha256::update + reset() reuse parity.
+    {
+        MongrelKvSha256 ctx;
+        size_t pos = 0u;
+        const size_t chunks[] = {1, 55, 1, 7, 64, 63, 1, 128, 5, 513};
+        for (size_t ch : chunks) {
+            ctx.update(pattern.data() + pos, ch);
+            pos += ch;
+        }
+        uint8_t inc_d[32]{}, ref_d[32]{};
+        ctx.final(inc_d);
+        mk_sha256(pattern.data(), pos, ref_d);
+        T_CHECK(std::memcmp(inc_d, ref_d, 32) == 0);
+
+        ctx.reset();
+        ctx.update(pattern.data() + 5, 193);
+        ctx.final(inc_d);
+        mk_sha256(pattern.data() + 5, 193, ref_d);
+        T_CHECK(std::memcmp(inc_d, ref_d, 32) == 0);
+    }
+
+    // Multi-MiB (4 MiB + 17 bytes) unaligned parity for both CRC32 and SHA-256.
+    {
+        const size_t n_big = 4u * 1024u * 1024u + 20u;
+        std::vector<uint8_t> big(n_big);
+        for (size_t i = 0; i < n_big; ++i) {
+            big[i] = static_cast<uint8_t>((i * 251u + 13u) ^ ((i >> 7) * 7u));
+        }
+        const uint8_t* ptr = big.data() + 3;
+        const size_t len = n_big - 3u;
+        T_CHECK(mongrelkv_crc32(ptr, len) == mk_crc32(ptr, len));
+
+        uint8_t fast_d[32]{}, ref_d[32]{}, inc_d[32]{};
+        mongrelkv_sha256(ptr, len, fast_d);
+        mk_sha256(ptr, len, ref_d);
+        T_CHECK(std::memcmp(fast_d, ref_d, 32) == 0);
+
+        MongrelKvSha256 ctx;
+        ctx.update(ptr, 12345u);
+        ctx.update(ptr + 12345u, len - 12345u);
+        ctx.final(inc_d);
+        T_CHECK(std::memcmp(inc_d, ref_d, 32) == 0);
+    }
+    ++g_passed;
+}
+
+// ---- Group 9: MHSP fused KV packing (F16/Q8_0 -> FP16/INT8-g64), parallel GDN/PLE transpose parity & negatives ----
+
+void test_mhsp_pack_and_transpose_parity_and_negatives(const fs::path& conf) {
+    auto f16_to_f32_ref = [](uint16_t h) -> float {
+        const uint32_t sign = static_cast<uint32_t>(h >> 15) << 31;
+        const uint32_t exp = (h >> 10) & 0x1Fu;
+        const uint32_t frac = h & 0x03FFu;
+        uint32_t bits = 0;
+        if (exp == 0) {
+            if (frac == 0) bits = sign;
+            else {
+                uint32_t f = frac;
+                int e = -14;
+                while ((f & 0x0400u) == 0) { f <<= 1; --e; }
+                f &= 0x03FFu;
+                bits = sign | (static_cast<uint32_t>(e + 127) << 23) | (f << 13);
+            }
+        } else if (exp == 0x1Fu) {
+            bits = sign | 0x7F800000u | (frac << 13);
+        } else {
+            bits = sign | ((exp + 112u) << 23) | (frac << 13);
+        }
+        float out = 0.0f;
+        std::memcpy(&out, &bits, sizeof(out));
+        return out;
+    };
+    auto f32_to_f16_ref = [](float x) -> uint16_t {
+        uint16_t out = 0;
+        if (mk_f32_to_f16_finite(x, &out) != MK_OK) return 0x7C00u;
+        return out;
+    };
+
+    auto run_case = [&](uint32_t n_gdn, uint32_t n_qsa, uint32_t n_pos, uint32_t conv_hist,
+                        bool row_head_col, bool pairing_tiled, bool with_mtp,
+                        uint8_t src_kv_type, int target_kv_fmt) {
+        strata::bridge::HybridGeometry geom{};
+        geom.n_layers = n_gdn + n_qsa;
+        geom.n_gdn = n_gdn;
+        geom.n_qsa = n_qsa;
+        geom.qsa_interval = n_qsa > 0 ? (geom.n_layers / n_qsa) : 4u;
+        geom.gdn_hk = 2;
+        geom.gdn_hv = 4;
+        geom.gdn_dk = 64;
+        geom.gdn_dv = 64;
+        geom.conv_channels = 2u * geom.gdn_hk * geom.gdn_dk + geom.gdn_hv * geom.gdn_dv; // 512
+        geom.conv_hist = conv_hist;
+        geom.qsa_kv_heads = 2;
+        geom.qsa_head_dim = 128;
+        geom.idx_dim = 32;
+        geom.idx_block = 4;
+        geom.d_embed = 256;
+        geom.ple_hist = 9;
+        geom.vocab = 32000;
+
+        const uint32_t hc = 4u;
+        const uint32_t vpk = geom.gdn_hv / geom.gdn_hk;
+        const int64_t ps = 4;
+        const int64_t cells = ((static_cast<int64_t>(n_pos) + ps - 1) / ps) * ps;
+
+        // Build canonical MHSP page directly so we know exact source tensors for bit-exact reference verification.
+        std::vector<int32_t> tok_hist(n_pos);
+        std::vector<uint8_t> tok_le(static_cast<size_t>(n_pos) * 4u);
+        for (uint32_t i = 0; i < n_pos; ++i) {
+            tok_hist[i] = static_cast<int32_t>((i * 97u + 11u) % geom.vocab);
+            const uint32_t u = static_cast<uint32_t>(tok_hist[i]);
+            tok_le[i * 4 + 0] = static_cast<uint8_t>(u & 0xFFu);
+            tok_le[i * 4 + 1] = static_cast<uint8_t>((u >> 8) & 0xFFu);
+            tok_le[i * 4 + 2] = static_cast<uint8_t>((u >> 16) & 0xFFu);
+            tok_le[i * 4 + 3] = static_cast<uint8_t>((u >> 24) & 0xFFu);
+        }
+
+        const size_t gdn_state_elems = static_cast<size_t>(geom.gdn_hv) * geom.gdn_dk * geom.gdn_dv;
+        const size_t gdn_conv_elems = static_cast<size_t>(geom.conv_channels) * geom.conv_hist;
+        const size_t kv_elems = static_cast<size_t>(n_pos) * geom.qsa_kv_heads * geom.qsa_head_dim;
+        const size_t kv_bytes = (src_kv_type == MK_HYBRID_KV_F16) ? (kv_elems * 2u) : ((kv_elems / 32u) * 34u);
+
+        std::vector<std::vector<float>> gdn_s_src(n_gdn), gdn_c_src(n_gdn);
+        const size_t total_kv_layers = n_qsa + (with_mtp ? 1u : 0u);
+        std::vector<std::vector<uint8_t>> k_src_all(total_kv_layers), v_src_all(total_kv_layers);
+        std::vector<std::vector<float>> ring_src(n_qsa), pool_src(n_qsa);
+        const uint32_t n_complete = n_pos / geom.idx_block;
+
+        for (uint32_t gi = 0; gi < n_gdn; ++gi) {
+            gdn_s_src[gi].resize(gdn_state_elems);
+            for (size_t i = 0; i < gdn_state_elems; ++i) {
+                gdn_s_src[gi][i] = static_cast<float>(static_cast<int>((i + gi * 31u) % 211u) - 105) * 0.025f;
+            }
+            gdn_c_src[gi].resize(gdn_conv_elems);
+            for (size_t i = 0; i < gdn_conv_elems; ++i) {
+                gdn_c_src[gi][i] = static_cast<float>(static_cast<int>((i + gi * 17u) % 199u) - 99) * 0.05f;
+            }
+        }
+        for (size_t qi = 0; qi < total_kv_layers; ++qi) {
+            k_src_all[qi].resize(kv_bytes);
+            v_src_all[qi].resize(kv_bytes);
+            if (src_kv_type == MK_HYBRID_KV_F16) {
+                for (size_t i = 0; i < kv_elems; ++i) {
+                    const uint16_t hk = static_cast<uint16_t>((((i + qi) & 1u) << 15) | ((11u + ((i + qi) % 6u)) << 10) |
+                                                              ((i * 41u + qi * 13u) & 0x3FFu));
+                    const uint16_t hv = static_cast<uint16_t>((((i + qi + 1u) & 1u) << 15) | ((11u + ((i + qi + 2u) % 6u)) << 10) |
+                                                              ((i * 53u + qi * 7u) & 0x3FFu));
+                    k_src_all[qi][i * 2u + 0u] = static_cast<uint8_t>(hk & 0xFFu);
+                    k_src_all[qi][i * 2u + 1u] = static_cast<uint8_t>(hk >> 8);
+                    v_src_all[qi][i * 2u + 0u] = static_cast<uint8_t>(hv & 0xFFu);
+                    v_src_all[qi][i * 2u + 1u] = static_cast<uint8_t>(hv >> 8);
+                }
+            } else {
+                const size_t n_blocks = kv_elems / 32u;
+                for (size_t b = 0; b < n_blocks; ++b) {
+                    const uint16_t sk = static_cast<uint16_t>((10u + ((b + qi) % 5u)) << 10 | ((b * 19u) & 0x3FFu));
+                    const uint16_t sv = static_cast<uint16_t>((10u + ((b + qi + 1u) % 5u)) << 10 | ((b * 23u) & 0x3FFu));
+                    k_src_all[qi][b * 34u + 0u] = static_cast<uint8_t>(sk & 0xFFu);
+                    k_src_all[qi][b * 34u + 1u] = static_cast<uint8_t>(sk >> 8);
+                    v_src_all[qi][b * 34u + 0u] = static_cast<uint8_t>(sv & 0xFFu);
+                    v_src_all[qi][b * 34u + 1u] = static_cast<uint8_t>(sv >> 8);
+                    for (size_t j = 0; j < 32u; ++j) {
+                        const int8_t qk = static_cast<int8_t>(static_cast<int>((b * 7u + j * 11u + qi) % 253u) - 126);
+                        const int8_t qv = static_cast<int8_t>(static_cast<int>((b * 13u + j * 5u + qi) % 253u) - 126);
+                        k_src_all[qi][b * 34u + 2u + j] = static_cast<uint8_t>(qk);
+                        v_src_all[qi][b * 34u + 2u + j] = static_cast<uint8_t>(qv);
+                    }
+                }
+            }
+            if (qi < n_qsa) {
+                ring_src[qi].resize(64u * geom.idx_dim);
+                for (size_t i = 0; i < ring_src[qi].size(); ++i) ring_src[qi][i] = static_cast<float>((i + qi) % 37u) * 0.1f;
+                pool_src[qi].resize(static_cast<size_t>(n_complete) * geom.idx_dim);
+                for (size_t i = 0; i < pool_src[qi].size(); ++i) pool_src[qi][i] = static_cast<float>((i + qi) % 53u) * 0.05f;
+            }
+        }
+
+        const uint32_t hc_dim = hc * geom.d_embed;
+        std::vector<float> ple_src(static_cast<size_t>(geom.ple_hist) * hc_dim);
+        for (size_t i = 0; i < ple_src.size(); ++i) {
+            ple_src[i] = static_cast<float>(static_cast<int>(i % 227u) - 113) * 0.01f;
+        }
+        std::vector<float> last_h(hc_dim, 0.25f);
+
+        mk_mhsp_page_t mp{};
+        mp.envelope.version = MK_HYBRID_VERSION_V1;
+        mp.envelope.n_pos = n_pos;
+        mp.envelope.tmax = n_pos;
+        std::memset(mp.envelope.model_fingerprint, 0x41, 32);
+        std::memset(mp.envelope.tokenizer_fingerprint, 0x42, 32);
+        std::memset(mp.envelope.adapter_fingerprint, 0x43, 32);
+        mongrelkv_sha256(tok_le.data(), tok_le.size(), mp.envelope.prefix_token_sha256);
+
+        mp.header.hidden = geom.d_embed;
+        mp.header.n_layers = geom.n_layers;
+        mp.header.n_qsa = geom.n_qsa;
+        mp.header.n_gdn = geom.n_gdn;
+        mp.header.n_kv_heads = geom.qsa_kv_heads;
+        mp.header.head_dim = geom.qsa_head_dim;
+        mp.header.idx_hd = geom.idx_dim;
+        mp.header.idx_kpool = geom.idx_block;
+        mp.header.ple_index = 1u;
+        mp.header.hc = hc;
+        mp.header.gdn_nk = geom.gdn_hk;
+        mp.header.gdn_nv = geom.gdn_hv;
+        mp.header.gdn_dk = geom.gdn_dk;
+        mp.header.gdn_dv = geom.gdn_dv;
+        mp.header.gdn_dconv = geom.conv_hist + 1u;
+        mp.header.ple_conv_k = 4u;
+        mp.header.ple_ngram = 3u;
+        mp.header.vocab = geom.vocab;
+        mp.header.kv_type = src_kv_type;
+        mp.header.has_mtp = with_mtp ? 1u : 0u;
+
+        std::vector<mk_mhsp_layer_t> rows;
+        uint32_t gi = 0, qi = 0;
+        for (uint32_t l = 0; l < geom.n_layers; ++l) {
+            mk_mhsp_layer_t lr{};
+            lr.row.layer_id = static_cast<uint16_t>(l);
+            const bool is_qsa = ((l + 1u) % geom.qsa_interval == 0u) && (qi < n_qsa);
+            if (!is_qsa && gi < n_gdn) {
+                lr.row.layer_type = MK_MHSP_LAYER_TYPE_GDN;
+                lr.row.presence = MK_MHSP_PRESENCE_GDN | MK_MHSP_PRESENCE_CONV;
+                lr.row.pool_stride = 1u;
+                lr.row.n_pool = n_pos;
+                lr.gdn_state = gdn_s_src[gi].data();
+                lr.gdn_state_len = gdn_s_src[gi].size();
+                lr.gdn_conv_state = gdn_c_src[gi].data();
+                lr.gdn_conv_len = gdn_c_src[gi].size();
+                ++gi;
+            } else {
+                lr.row.layer_type = MK_MHSP_LAYER_TYPE_QSA;
+                lr.row.presence = MK_MHSP_PRESENCE_KV | MK_MHSP_PRESENCE_INDEXER;
+                lr.row.pool_stride = geom.idx_block;
+                lr.row.n_pool = n_complete;
+                lr.k_bytes = k_src_all[qi].data();
+                lr.v_bytes = v_src_all[qi].data();
+                lr.kv_bytes_len = kv_bytes;
+                lr.indexer_ring = ring_src[qi].data();
+                lr.indexer_ring_len = ring_src[qi].size();
+                lr.indexer_pooled_keys = pool_src[qi].empty() ? nullptr : pool_src[qi].data();
+                lr.indexer_pooled_len = pool_src[qi].size();
+                ++qi;
+            }
+            rows.push_back(lr);
+        }
+        if (with_mtp) {
+            mk_mhsp_layer_t lr{};
+            lr.row.layer_id = static_cast<uint16_t>(geom.n_layers);
+            lr.row.layer_type = MK_MHSP_LAYER_TYPE_MTP;
+            lr.row.presence = MK_MHSP_PRESENCE_KV;
+            lr.row.pool_stride = 1u;
+            lr.row.n_pool = n_pos;
+            lr.k_bytes = k_src_all[n_qsa].data();
+            lr.v_bytes = v_src_all[n_qsa].data();
+            lr.kv_bytes_len = kv_bytes;
+            rows.push_back(lr);
+        }
+
+        mp.layers = rows.data();
+        mp.n_layer_rows = rows.size();
+        mp.ple_conv = ple_src.data();
+        mp.ple_conv_len = ple_src.size();
+        mp.tok_hist = tok_hist.data();
+        mp.tok_hist_len = tok_hist.size();
+        mp.last_h_nextn = last_h.data();
+        mp.last_h_nextn_len = last_h.size();
+
+        uint8_t* wire = nullptr;
+        size_t wire_len = 0;
+        T_CHECK(mk_mhsp_encode(&mp, MK_RECURRENT_FP32, &wire, &wire_len) == MK_OK);
+        struct WireGuard { uint8_t* p; ~WireGuard() { mk_free(p); } } wg{wire};
+
+        MongrelKvPolicy pol;
+        Qwen4MhspOptions opts;
+        opts.gdn_state_row_head_col = row_head_col;
+        opts.gdn_pairing_tiled = pairing_tiled;
+        opts.ple_hc_dim = hc_dim;
+        opts.ple_conv_k = 4u;
+        opts.ple_ngram = 3u;
+        opts.has_mtp = with_mtp;
+        opts.kv_page_size = ps;
+        opts.target_kv_format = target_kv_fmt;
+
+        SavedConversation conv;
+        Qwen4MhspHydrationMeta meta;
+        std::string err;
+        T_CHECK_MSG(mongrelkv_mhsp_to_saved_conversation(
+                        wire, wire_len, geom, opts, 0, pol, "mongrelkv:parity", conv, meta, err) == MongrelKvStatus::Ok,
+                    err);
+        T_CHECK(conv.kv.size() == total_kv_layers);
+
+        // 1. Bit-exact GDN state & conv transpose verification against independent scalar reference!
+        const size_t gdn_layer_floats = gdn_state_elems + gdn_conv_elems;
+        std::vector<float> got_gdn(n_gdn * gdn_layer_floats);
+        T_CHECK(conv.live.gdn.size() == got_gdn.size() * sizeof(float));
+        std::memcpy(got_gdn.data(), conv.live.gdn.data(), conv.live.gdn.size());
+        const uint32_t qk_ch = 2u * geom.gdn_hk * geom.gdn_dk;
+        for (uint32_t l = 0; l < n_gdn; ++l) {
+            const float* gs = got_gdn.data() + static_cast<size_t>(l) * gdn_layer_floats;
+            const float* gc = gs + gdn_state_elems;
+            for (uint32_t qh = 0; qh < geom.gdn_hk; ++qh) {
+                for (uint32_t v = 0; v < vpk; ++v) {
+                    const uint32_t src_vh = qh * vpk + v;
+                    const uint32_t dst_vh = pairing_tiled ? (v * geom.gdn_hk + qh) : (qh * vpk + v);
+                    for (uint32_t dk = 0; dk < geom.gdn_dk; ++dk) {
+                        for (uint32_t dv = 0; dv < geom.gdn_dv; ++dv) {
+                            const float exp_v = gdn_s_src[l][(static_cast<size_t>(src_vh) * geom.gdn_dv + dv) * geom.gdn_dk + dk];
+                            const size_t didx = row_head_col
+                                ? ((static_cast<size_t>(dk) * geom.gdn_hv + dst_vh) * geom.gdn_dv + dv)
+                                : ((static_cast<size_t>(dst_vh) * geom.gdn_dk + dk) * geom.gdn_dv + dv);
+                            T_CHECK(gs[didx] == exp_v);
+                        }
+                    }
+                }
+            }
+            for (uint32_t ch = 0; ch < qk_ch; ++ch) {
+                for (uint32_t t = 0; t < geom.conv_hist; ++t) {
+                    T_CHECK(gc[static_cast<size_t>(ch) * geom.conv_hist + t] ==
+                            gdn_c_src[l][static_cast<size_t>(t) * geom.conv_channels + ch]);
+                }
+            }
+            for (uint32_t qh = 0; qh < geom.gdn_hk; ++qh) {
+                for (uint32_t v = 0; v < vpk; ++v) {
+                    const uint32_t src_vh = qh * vpk + v;
+                    const uint32_t dst_vh = pairing_tiled ? (v * geom.gdn_hk + qh) : (qh * vpk + v);
+                    for (uint32_t dv = 0; dv < geom.gdn_dv; ++dv) {
+                        const uint32_t sc = qk_ch + src_vh * geom.gdn_dv + dv;
+                        const uint32_t dc = qk_ch + dst_vh * geom.gdn_dv + dv;
+                        for (uint32_t t = 0; t < geom.conv_hist; ++t) {
+                            T_CHECK(gc[static_cast<size_t>(dc) * geom.conv_hist + t] ==
+                                    gdn_c_src[l][static_cast<size_t>(t) * geom.conv_channels + sc]);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Bit-exact PLE transpose verification!
+        std::vector<float> got_ple(ple_src.size());
+        T_CHECK(conv.live.ple.size() == got_ple.size() * sizeof(float));
+        std::memcpy(got_ple.data(), conv.live.ple.data(), conv.live.ple.size());
+        for (uint32_t ch = 0; ch < hc_dim; ++ch) {
+            for (uint32_t r = 0; r < geom.ple_hist; ++r) {
+                T_CHECK(got_ple[static_cast<size_t>(ch) * geom.ple_hist + r] ==
+                        ple_src[static_cast<size_t>(r) * hc_dim + ch]);
+            }
+        }
+
+        // 3. Bit-exact KV packing verification (including zero-padding in [n_pos, cells))!
+        for (size_t li = 0; li < total_kv_layers; ++li) {
+            // Reference dequantize source layer K and V to FP32
+            std::vector<float> kf(kv_elems), vf(kv_elems);
+            T_CHECK(mk_hybrid_kv_dequantize(k_src_all[li].data(), kv_bytes, src_kv_type,
+                                            n_pos, geom.qsa_kv_heads, geom.qsa_head_dim, kf.data(), kv_elems) == MK_OK);
+            T_CHECK(mk_hybrid_kv_dequantize(v_src_all[li].data(), kv_bytes, src_kv_type,
+                                            n_pos, geom.qsa_kv_heads, geom.qsa_head_dim, vf.data(), kv_elems) == MK_OK);
+
+            const uint32_t kh = geom.qsa_kv_heads;
+            const uint32_t hd = geom.qsa_head_dim;
+            if (target_kv_fmt == 0) {
+                std::vector<uint16_t> exp_k(static_cast<size_t>(cells) * kh * hd, 0u);
+                std::vector<uint16_t> exp_v(static_cast<size_t>(cells) * kh * hd, 0u);
+                for (uint32_t pos = 0; pos < n_pos; ++pos) {
+                    const size_t pg = pos / static_cast<size_t>(ps);
+                    const size_t off = pos % static_cast<size_t>(ps);
+                    for (uint32_t h = 0; h < kh; ++h) {
+                        const size_t row = (pg * kh + h) * static_cast<size_t>(ps) + off;
+                        const size_t sbase = (static_cast<size_t>(pos) * kh + h) * hd;
+                        for (uint32_t d = 0; d < hd; ++d) {
+                            if (src_kv_type == MK_HYBRID_KV_F16) {
+                                const size_t si = (sbase + d) * 2u;
+                                exp_k[row * hd + d] = static_cast<uint16_t>(k_src_all[li][si]) |
+                                                      (static_cast<uint16_t>(k_src_all[li][si + 1u]) << 8);
+                                exp_v[row * hd + d] = static_cast<uint16_t>(v_src_all[li][si]) |
+                                                      (static_cast<uint16_t>(v_src_all[li][si + 1u]) << 8);
+                            } else {
+                                exp_k[row * hd + d] = f32_to_f16_ref(kf[sbase + d]);
+                                exp_v[row * hd + d] = f32_to_f16_ref(vf[sbase + d]);
+                            }
+                        }
+                    }
+                }
+                std::vector<uint8_t> got_k(exp_k.size() * 2u), got_v(exp_v.size() * 2u);
+                T_CHECK(conv.kv[li].k.size() == got_k.size() && conv.kv[li].v.size() == got_v.size());
+                T_CHECK(conv.kv[li].k.read(got_k.data(), 0, got_k.size()));
+                T_CHECK(conv.kv[li].v.read(got_v.data(), 0, got_v.size()));
+                T_CHECK(std::memcmp(got_k.data(), exp_k.data(), got_k.size()) == 0);
+                T_CHECK(std::memcmp(got_v.data(), exp_v.data(), got_v.size()) == 0);
+            } else {
+                const uint32_t groups = hd / 64u;
+                std::vector<int8_t> exp_kq(static_cast<size_t>(cells) * kh * hd, 0);
+                std::vector<int8_t> exp_vq(static_cast<size_t>(cells) * kh * hd, 0);
+                std::vector<uint16_t> exp_ks(static_cast<size_t>(cells) * kh * groups, 0u);
+                std::vector<uint16_t> exp_vs(static_cast<size_t>(cells) * kh * groups, 0u);
+                auto ref_q64 = [&](const float* src, int8_t* dst_q, uint16_t& dst_s) {
+                    float amax = 0.0f;
+                    for (uint32_t t = 0; t < 64u; ++t) amax = std::fmax(amax, std::fabs(src[t]));
+                    const uint16_t sb = f32_to_f16_ref(amax / 127.0f);
+                    dst_s = sb;
+                    const float sf = f16_to_f32_ref(sb);
+                    for (uint32_t t = 0; t < 64u; ++t) {
+                        int q = 0;
+                        if (sf > 0.0f) {
+                            const long r = std::lrintf(src[t] / sf);
+                            q = r < -127L ? -127 : (r > 127L ? 127 : static_cast<int>(r));
+                        }
+                        dst_q[t] = static_cast<int8_t>(q);
+                    }
+                };
+                for (uint32_t pos = 0; pos < n_pos; ++pos) {
+                    const size_t pg = pos / static_cast<size_t>(ps);
+                    const size_t off = pos % static_cast<size_t>(ps);
+                    for (uint32_t h = 0; h < kh; ++h) {
+                        const size_t row = (pg * kh + h) * static_cast<size_t>(ps) + off;
+                        const size_t sbase = (static_cast<size_t>(pos) * kh + h) * hd;
+                        for (uint32_t g = 0; g < groups; ++g) {
+                            ref_q64(&kf[sbase + g * 64u], &exp_kq[row * hd + g * 64u], exp_ks[row * groups + g]);
+                            ref_q64(&vf[sbase + g * 64u], &exp_vq[row * hd + g * 64u], exp_vs[row * groups + g]);
+                        }
+                    }
+                }
+                std::vector<uint8_t> got_kq(exp_kq.size()), got_vq(exp_vq.size());
+                std::vector<uint8_t> got_ks(exp_ks.size() * 2u), got_vs(exp_vs.size() * 2u);
+                T_CHECK(conv.kv[li].k.read(got_kq.data(), 0, got_kq.size()));
+                T_CHECK(conv.kv[li].v.read(got_vq.data(), 0, got_vq.size()));
+                T_CHECK(conv.kv[li].k_scale.read(got_ks.data(), 0, got_ks.size()));
+                T_CHECK(conv.kv[li].v_scale.read(got_vs.data(), 0, got_vs.size()));
+                T_CHECK(std::memcmp(got_kq.data(), exp_kq.data(), got_kq.size()) == 0);
+                T_CHECK(std::memcmp(got_vq.data(), exp_vq.data(), got_vq.size()) == 0);
+                T_CHECK(std::memcmp(got_ks.data(), exp_ks.data(), got_ks.size()) == 0);
+                T_CHECK(std::memcmp(got_vs.data(), exp_vs.data(), got_vs.size()) == 0);
+            }
+        }
+    };
+
+    // Single-layer sequential path (< 256 KiB threshold) across all 4 KV pack modes + alternate layout/conv_hist!
+    run_case(/*n_gdn=*/1, /*n_qsa=*/1, /*n_pos=*/7, /*conv_hist=*/5, false, false, false, MK_HYBRID_KV_F16, 0);
+    run_case(/*n_gdn=*/1, /*n_qsa=*/1, /*n_pos=*/7, /*conv_hist=*/3, true,  true,  false, MK_HYBRID_KV_Q8_0, 0);
+    run_case(/*n_gdn=*/1, /*n_qsa=*/1, /*n_pos=*/7, /*conv_hist=*/3, true,  false, true,  MK_HYBRID_KV_F16, 1);
+    run_case(/*n_gdn=*/1, /*n_qsa=*/1, /*n_pos=*/7, /*conv_hist=*/5, false, true,  true,  MK_HYBRID_KV_Q8_0, 1);
+
+    // Multi-layer parallel path (>> 256 KiB threshold: 8 GDN + 4 QSA + MTP, non-page-multiple n_pos=131) across ALL 4 KV modes!
+    run_case(/*n_gdn=*/8, /*n_qsa=*/4, /*n_pos=*/131, /*conv_hist=*/3, true,  true,  true,  MK_HYBRID_KV_F16, 0);
+    run_case(/*n_gdn=*/8, /*n_qsa=*/4, /*n_pos=*/131, /*conv_hist=*/3, false, false, false, MK_HYBRID_KV_Q8_0, 0);
+    run_case(/*n_gdn=*/8, /*n_qsa=*/4, /*n_pos=*/131, /*conv_hist=*/3, true,  false, true,  MK_HYBRID_KV_F16, 1);
+    run_case(/*n_gdn=*/8, /*n_qsa=*/4, /*n_pos=*/131, /*conv_hist=*/3, false, true,  false, MK_HYBRID_KV_Q8_0, 1);
+
+    // Negative 1: NaN F16 KV conformance fixture fails closed & leaves target untouched.
+    {
+        const auto nan_mhsp = read_raw_file(conf / "negative/mhsp_nan_f16_kv.mhsp");
+        T_CHECK(!nan_mhsp.empty());
+        strata::bridge::HybridGeometry geom{};
+        SavedConversation conv;
+        conv.live.ids = {777};
+        Qwen4MhspHydrationMeta meta;
+        std::string err;
+        T_CHECK(mongrelkv_mhsp_to_saved_conversation(
+                    nan_mhsp.data(), nan_mhsp.size(), geom, Qwen4MhspOptions{}, 0,
+                    MongrelKvPolicy{}, "mongrelkv:neg", conv, meta, err) != MongrelKvStatus::Ok);
+        T_CHECK(conv.live.ids == std::vector<int32_t>({777}));
+    }
+
+    // Negative 2: Q8_0 -> FP16 overflow inside parallel multi-layer worker fails closed cleanly & atomically!
+    {
+        strata::bridge::HybridGeometry geom{};
+        geom.n_layers = 8;
+        geom.n_gdn = 4;
+        geom.n_qsa = 4;
+        geom.qsa_interval = 2;
+        geom.gdn_hk = 2;
+        geom.gdn_hv = 4;
+        geom.gdn_dk = 64;
+        geom.gdn_dv = 64;
+        geom.conv_channels = 512;
+        geom.conv_hist = 3;
+        geom.qsa_kv_heads = 2;
+        geom.qsa_head_dim = 128;
+        geom.idx_dim = 0;
+        geom.idx_block = 4;
+        geom.d_embed = 128;
+        geom.ple_hist = 9;
+        geom.vocab = 1000;
+
+        const uint32_t n_pos = 128;
+        std::vector<int32_t> tok_hist(n_pos, 1);
+        std::vector<uint8_t> tok_le(static_cast<size_t>(n_pos) * 4u, 0u);
+        for (uint32_t i = 0; i < n_pos; ++i) tok_le[i * 4u] = 1u;
+
+        const size_t gdn_state_elems = static_cast<size_t>(geom.gdn_hv) * geom.gdn_dk * geom.gdn_dv;
+        const size_t gdn_conv_elems = static_cast<size_t>(geom.conv_channels) * geom.conv_hist;
+        std::vector<float> zero_s(gdn_state_elems, 0.0f), zero_c(gdn_conv_elems, 0.0f);
+        const size_t kv_elems = static_cast<size_t>(n_pos) * geom.qsa_kv_heads * geom.qsa_head_dim;
+        const size_t kv_bytes = (kv_elems / 32u) * 34u;
+        std::vector<uint8_t> ok_kv(kv_bytes, 0u), ovf_kv(kv_bytes, 0u);
+        // Scale 0x7BFF (max finite FP16 = 65504.0) * quant 2 = 131008.0 -> finite in FP32, overflows FP16!
+        ovf_kv[0] = 0xFFu;
+        ovf_kv[1] = 0x7Bu;
+        ovf_kv[2] = 2u;
+
+        std::vector<float> ple_zero(static_cast<size_t>(geom.ple_hist) * geom.d_embed, 0.0f);
+        std::vector<float> last_h(geom.d_embed, 0.0f);
+
+        mk_mhsp_page_t mp{};
+        mp.envelope.version = MK_HYBRID_VERSION_V1;
+        mp.envelope.n_pos = n_pos;
+        mp.envelope.tmax = n_pos;
+        mongrelkv_sha256(tok_le.data(), tok_le.size(), mp.envelope.prefix_token_sha256);
+        mp.header.hidden = geom.d_embed;
+        mp.header.n_layers = geom.n_layers;
+        mp.header.n_qsa = geom.n_qsa;
+        mp.header.n_gdn = geom.n_gdn;
+        mp.header.n_kv_heads = geom.qsa_kv_heads;
+        mp.header.head_dim = geom.qsa_head_dim;
+        mp.header.idx_hd = 0;
+        mp.header.idx_kpool = 4;
+        mp.header.ple_index = 1;
+        mp.header.hc = 1;
+        mp.header.gdn_nk = geom.gdn_hk;
+        mp.header.gdn_nv = geom.gdn_hv;
+        mp.header.gdn_dk = geom.gdn_dk;
+        mp.header.gdn_dv = geom.gdn_dv;
+        mp.header.gdn_dconv = 4;
+        mp.header.ple_conv_k = 4;
+        mp.header.ple_ngram = 3;
+        mp.header.vocab = geom.vocab;
+        mp.header.kv_type = MK_HYBRID_KV_Q8_0;
+
+        std::vector<mk_mhsp_layer_t> rows;
+        for (uint32_t l = 0; l < geom.n_layers; ++l) {
+            mk_mhsp_layer_t lr{};
+            lr.row.layer_id = static_cast<uint16_t>(l);
+            lr.row.pool_stride = 1u;
+            lr.row.n_pool = n_pos;
+            if ((l & 1u) == 0u) {
+                lr.row.layer_type = MK_MHSP_LAYER_TYPE_GDN;
+                lr.row.presence = MK_MHSP_PRESENCE_GDN | MK_MHSP_PRESENCE_CONV;
+                lr.gdn_state = zero_s.data();
+                lr.gdn_state_len = zero_s.size();
+                lr.gdn_conv_state = zero_c.data();
+                lr.gdn_conv_len = zero_c.size();
+            } else {
+                lr.row.layer_type = MK_MHSP_LAYER_TYPE_QSA;
+                lr.row.presence = MK_MHSP_PRESENCE_KV;
+                lr.k_bytes = (l == 5u) ? ovf_kv.data() : ok_kv.data();
+                lr.v_bytes = ok_kv.data();
+                lr.kv_bytes_len = kv_bytes;
+            }
+            rows.push_back(lr);
+        }
+        mp.layers = rows.data();
+        mp.n_layer_rows = rows.size();
+        mp.ple_conv = ple_zero.data();
+        mp.ple_conv_len = ple_zero.size();
+        mp.tok_hist = tok_hist.data();
+        mp.tok_hist_len = tok_hist.size();
+        mp.last_h_nextn = last_h.data();
+        mp.last_h_nextn_len = last_h.size();
+
+        uint8_t* wire = nullptr;
+        size_t wire_len = 0;
+        T_CHECK(mk_mhsp_encode(&mp, MK_RECURRENT_FP32, &wire, &wire_len) == MK_OK);
+        struct WireGuard { uint8_t* p; ~WireGuard() { mk_free(p); } } wg{wire};
+
+        SavedConversation conv;
+        conv.live.ids = {888};
+        Qwen4MhspHydrationMeta meta;
+        std::string err;
+        Qwen4MhspOptions opts;
+        opts.target_kv_format = 0; // FP16 must fail closed on 131008.0 overflow!
+        T_CHECK(mongrelkv_mhsp_to_saved_conversation(
+                    wire, wire_len, geom, opts, 0, MongrelKvPolicy{},
+                    "mongrelkv:ovf", conv, meta, err) == MongrelKvStatus::InvalidRequest);
+        T_CHECK(conv.live.ids == std::vector<int32_t>({888}));
+    }
+
+    // Negative 3: Corrupted CRC32 / SHA-256 / combined checksum / .raw content_hash in mongrelkv_load_and_verify.
+    {
+        DirGuard dg{make_temp_dir("corrupt_dig")};
+        T_CHECK(!dg.dir.empty());
+        const auto page_b = read_raw_file(conf / "security/bound_page.mkkv");
+        const auto raw_b = read_raw_file(conf / "security/bound_page.raw");
+        const auto mf_b = read_raw_file(conf / "security/bound_page.manifest.json");
+        T_CHECK(write_raw_file(dg.dir / "p.mkkv", page_b.data(), page_b.size()));
+        T_CHECK(write_raw_file(dg.dir / "p.raw", raw_b.data(), raw_b.size()));
+        T_CHECK(write_raw_file(dg.dir / "p.manifest.json", mf_b.data(), mf_b.size()));
+
+        MongrelKvPolicy pol;
+        pol.allowed_dirs = {dg.dir.string()};
+        pol.hmac_key = "mongrelkv-conformance-bundle-key";
+        pol.require_hmac = true;
+
+        MongrelKvLoadRequest req;
+        req.page_path = "p.mkkv";
+        req.check_crc32 = true;
+        req.expected_crc32 = mongrelkv_crc32(page_b.data(), page_b.size()) ^ 1u;
+        MongrelKvLoadedPage out;
+        std::string err;
+        T_CHECK(mongrelkv_load_and_verify(pol, req, out, err) == MongrelKvStatus::SecurityViolation);
+
+        req.check_crc32 = false;
+        req.expected_sha256 = std::string(64, '0');
+        T_CHECK(mongrelkv_load_and_verify(pol, req, out, err) == MongrelKvStatus::SecurityViolation);
+
+        // Corrupt .raw byte -> content_hash mismatch MUST fail closed with SecurityViolation!
+        std::vector<uint8_t> bad_raw = raw_b;
+        bad_raw[0] ^= 0x01u;
+        T_CHECK(write_raw_file(dg.dir / "p.raw", bad_raw.data(), bad_raw.size()));
+        req.expected_sha256.clear();
+        T_CHECK(mongrelkv_load_and_verify(pol, req, out, err) == MongrelKvStatus::SecurityViolation);
+    }
+    ++g_passed;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1307,6 +1990,8 @@ int main(int argc, char** argv) {
     test_sparse_mkkv_empty_swa_and_glimmer_isolation(conf);
     test_mhsp_saved_conversation_and_strata_cache_isolation(conf);
     test_pr_review_security_regressions(conf);
+    test_fast_crc32_and_sha256_parity();
+    test_mhsp_pack_and_transpose_parity_and_negatives(conf);
 
     std::printf("Strata MongrelKV tests: %s (%d groups passed, %d failed)\n",
                 g_failed == 0 ? "PASS" : "FAIL", g_passed, g_failed);

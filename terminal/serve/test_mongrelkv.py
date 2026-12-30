@@ -848,6 +848,256 @@ class TestStrataMongrelKVServer(unittest.TestCase):
                 httpd_c.shutdown()
                 httpd_c.server_close()
 
+    def test_fast_mkkv_validation_zero_fp32_materialization_positive_and_negative(self):
+        """Fast MKKV validator must match canonical parse_mkkv on all positive & negative fixtures without FP32 materialization."""
+        from unittest import mock
+        import hashlib
+        import zlib
+
+        conf = self._require_conf()
+        mk = mk_srv._import_mongrelkv()
+
+        # 1. Exact summary parity on every positive MKKV vector in conformance/positive/
+        pos_mkkv = sorted((conf / "positive").glob("*.mkkv"))
+        self.assertGreaterEqual(len(pos_mkkv), 5)
+        for p in pos_mkkv:
+            blob = p.read_bytes()
+            ref = mk.parse_mkkv(blob)
+            summary = mk_srv._validate_mkkv_summary(mk, blob)
+            self.assertEqual(summary.page_format, "mkkv", p.name)
+            self.assertEqual(summary.n_tokens, ref.n_tokens, p.name)
+            self.assertEqual(summary.n_layers, len(ref.layers), p.name)
+            self.assertEqual(summary.has_local_swa, mk.scope_has_local_layers(ref.scope), p.name)
+            self.assertEqual(summary.mkkv_layer_ids, ref.layer_ids, p.name)
+            self.assertEqual(summary.mkkv_is_mixed_v2, ref.is_mixed_v2, p.name)
+            self.assertEqual(summary.mkkv_page_quant, ref.page_quant, p.name)
+
+        # 2. Every structural negative MKKV fixture MUST fail closed (invalid_request)
+        neg_mkkv = sorted(p for p in (conf / "negative").glob("mkkv_*.mkkv") if p.name != "mkkv_corrupt_crc32.mkkv")
+        self.assertGreaterEqual(len(neg_mkkv), 14)
+        store = mk_srv.MongrelKVPageStore()
+        pol_in = mk_srv.MongrelKVPolicy(allow_inline_pages=True)
+        for p in neg_mkkv:
+            blob = p.read_bytes()
+            with self.assertRaises(mk_srv.MongrelKVRequestError, msg=f"put should reject {p.name}") as cm:
+                store.put(tenant_id="t", handle="bad", blob=blob)
+            self.assertEqual(cm.exception.code, "invalid_request", p.name)
+            with self.assertRaises(mk_srv.MongrelKVRequestError, msg=f"inline should reject {p.name}") as cm2:
+                mk_srv.validate_and_prepare_request(
+                    {"mongrel_kv_v2_b64": base64.b64encode(blob).decode("ascii")},
+                    policy=pol_in, store=store, model_arch="muse", family="muse", is_mock=True,
+                )
+            self.assertEqual(cm2.exception.code, "invalid_request", p.name)
+
+        # 3. Verify MKKV validation NEVER calls full FP32 mk.parse_mkkv / mk.parse_mongrelkv_page / mk.verify_page_security!
+        bound_sys = "You are a concise, faithful assistant answering from memory."
+        pol_bound = mk_srv.MongrelKVPolicy(
+            allowed_dirs=(str(conf),),
+            allow_inline_pages=True,
+            hmac_key=b"mongrelkv-conformance-bundle-key",
+            require_hmac=True,
+            expected_system_prompt_sha256="e72ee908c9e5a8f5a3f9ff0aa8f17df2d9a840a401d5358cf93d97c440b5ac1b",
+            require_system_prompt_sha256=True,
+            expected_base_fingerprint="19bc4da26d8ec113e3c5dc42dca2cc9227f249accc8e9dbc021266ee3687d420",
+            require_base_fingerprint=True,
+            expected_is_oscar_rv_folded=True,
+        )
+        mkkv_blob = (conf / "positive/mkkv_v2_mixed_l23q8_restq4.mkkv").read_bytes()
+        mkkv_crc = zlib.crc32(mkkv_blob) & 0xFFFFFFFF
+        mkkv_sha = hashlib.sha256(mkkv_blob).hexdigest()
+
+        with mock.patch.object(mk, "parse_mkkv", side_effect=AssertionError("must not materialize FP32 MKKV")), \
+             mock.patch.object(mk, "parse_mongrelkv_page", side_effect=AssertionError("must not call parse_mongrelkv_page for MKKV")), \
+             mock.patch.object(mk, "verify_page_security", side_effect=AssertionError("must not double-hash via verify_page_security")):
+            # Disk bound bundle (HMAC + .raw + combined checksum + CRC32)
+            meta_disk = mk_srv.validate_and_prepare_request(
+                {
+                    "messages": [{"role": "system", "content": bound_sys}, {"role": "user", "content": "hi"}],
+                    "mongrel_kv_page_path": "security/bound_page.mkkv",
+                    "mongrel_kv_crc32": 1280629799,
+                },
+                policy=pol_bound, store=None, model_arch="muse", family="muse", is_mock=True, endpoint="chat",
+            )
+            self.assertEqual(meta_disk["format"], "mkkv")
+
+            # PageStore.put(MKKV) + inline b64 MKKV
+            st_code, stored = store.put(
+                tenant_id="alice", handle="m1", blob=mkkv_blob, expected_crc32=mkkv_crc, expected_sha256=mkkv_sha
+            )
+            self.assertEqual(st_code, 200)
+            self.assertEqual(stored.page_format, "mkkv")
+
+            meta_in = mk_srv.validate_and_prepare_request(
+                {
+                    "mongrel_kv_v2_b64": base64.b64encode(mkkv_blob).decode("ascii"),
+                    "mongrel_kv_crc32": mkkv_crc,
+                    "mongrel_kv_sha256": mkkv_sha,
+                },
+                policy=pol_in, store=store, model_arch="muse", family="muse", is_mock=True,
+            )
+            self.assertEqual(meta_in["sha256"], mkkv_sha)
+
+        # 4. Corrupt CRC32 and manifest mismatch must fail closed with security_violation!
+        with tempfile.TemporaryDirectory(prefix="strata_mk_fastneg_") as td:
+            root = Path(td)
+            (root / "corrupt_crc.mkkv").write_bytes((conf / "negative/mkkv_corrupt_crc32.mkkv").read_bytes())
+            pol_d = mk_srv.MongrelKVPolicy(allowed_dirs=(str(root),))
+            with self.assertRaises(mk_srv.MongrelKVRequestError) as cm:
+                mk_srv.validate_and_prepare_request(
+                    {"mongrel_kv_page_path": "corrupt_crc.mkkv", "mongrel_kv_crc32": 1280629799},
+                    policy=pol_d, store=None, model_arch="muse", family="muse", is_mock=True,
+                )
+            self.assertEqual(cm.exception.code, "security_violation")
+
+            # MKKV manifest layer_set mismatch fails closed
+            (root / "bad_ls.mkkv").write_bytes(mkkv_blob)
+            (root / "bad_ls.manifest.json").write_text('{"layer_set":[5,11,17,22]}', encoding="utf-8")
+            with self.assertRaises(mk_srv.MongrelKVRequestError) as cm2:
+                mk_srv.validate_and_prepare_request(
+                    {"mongrel_kv_page_path": "bad_ls.mkkv"},
+                    policy=pol_d, store=None, model_arch="muse", family="muse", is_mock=True,
+                )
+            self.assertEqual(cm2.exception.code, "security_violation")
+
+    def test_cached_page_handle_skips_reparse_and_rehash_preserving_security(self):
+        """Cached page_handle hits skip blob re-parse, CRC32/SHA-256 re-hash, and base64 re-encode while enforcing all security checks."""
+        from unittest import mock
+        import hashlib
+
+        conf = self._require_conf()
+        mk = mk_srv._import_mongrelkv()
+        mhsp_blob = (conf / "positive/mhsp_v2_int8_g32.mhsp").read_bytes()
+        mkkv_blob = (conf / "positive/mkkv_v2_mixed_l23q8_restq4.mkkv").read_bytes()
+
+        store = mk_srv.MongrelKVPageStore()
+        _, stored_mhsp = store.put(tenant_id="alice", handle="q4_h", blob=mhsp_blob)
+        _, stored_mkkv = store.put(tenant_id="alice", handle="mk_h", blob=mkkv_blob)
+        self.assertIsNotNone(stored_mhsp.model_fingerprint)
+        self.assertIsNotNone(stored_mhsp.tokenizer_fingerprint)
+        self.assertIsNotNone(stored_mhsp.adapter_fingerprint)
+        self.assertIsNone(stored_mkkv.model_fingerprint)
+
+        pol_mhsp = mk_srv.MongrelKVPolicy(
+            allow_inline_pages=True,
+            expected_model_fingerprint=stored_mhsp.model_fingerprint,
+            expected_tokenizer_fingerprint=stored_mhsp.tokenizer_fingerprint,
+            expected_adapter_fingerprint=stored_mhsp.adapter_fingerprint,
+        )
+        pol_mkkv = mk_srv.MongrelKVPolicy(allow_inline_pages=True)
+
+        # Warm base64 cache on first hit, then assert second hit avoids parse, CRC32, blob SHA-256, AND base64 encode!
+        first_meta = mk_srv.validate_and_prepare_request(
+            {
+                "mongrel_kv_page_handle": "q4_h",
+                "mongrel_kv_tenant": "alice",
+                "mongrel_kv_crc32": stored_mhsp.crc32,
+                "mongrel_kv_sha256": stored_mhsp.sha256,
+            },
+            policy=pol_mhsp, store=store, model_arch="qwen4exp", family="qwen4", is_mock=False,
+        )
+
+        max_hashed_bytes = 0
+        real_sha256 = hashlib.sha256
+
+        def _tracking_sha256(data=b"", *args, **kwargs):
+            nonlocal max_hashed_bytes
+            if data:
+                max_hashed_bytes = max(max_hashed_bytes, len(data))
+            h = real_sha256(data, *args, **kwargs)
+
+            class _Wrap:
+                def update(self, b):
+                    nonlocal max_hashed_bytes
+                    max_hashed_bytes = max(max_hashed_bytes, len(b))
+                    return h.update(b)
+
+                def hexdigest(self):
+                    return h.hexdigest()
+
+                def digest(self):
+                    return h.digest()
+
+            return _Wrap()
+
+        with mock.patch.object(mk, "parse_mongrelkv_page", side_effect=AssertionError("cached handle must not re-parse")), \
+             mock.patch.object(mk, "verify_page_security", side_effect=AssertionError("cached handle must not re-verify blob")), \
+             mock.patch.object(mk_srv, "_validate_page_summary", side_effect=AssertionError("cached handle must not re-validate blob")), \
+             mock.patch.object(mk_srv.zlib, "crc32", side_effect=AssertionError("cached handle must not re-compute CRC32")), \
+             mock.patch.object(mk_srv.base64, "b64encode", side_effect=AssertionError("cached handle must reuse cached base64")), \
+             mock.patch.object(mk_srv.hashlib, "sha256", side_effect=_tracking_sha256):
+            second_meta = mk_srv.validate_and_prepare_request(
+                {
+                    "mongrel_kv_page_handle": "q4_h",
+                    "mongrel_kv_tenant": "alice",
+                    "mongrel_kv_crc32": f"{stored_mhsp.crc32:08x}",
+                    "mongrel_kv_sha256": stored_mhsp.sha256,
+                },
+                policy=pol_mhsp, store=store, model_arch="qwen4exp", family="qwen4", is_mock=False,
+            )
+            self.assertEqual(second_meta, first_meta)
+            # Only the small cache-salt transcript (<< len(mhsp_blob)) may be hashed!
+            self.assertLess(max_hashed_bytes, 256)
+
+            # Wrong CRC32 / SHA-256 pins MUST still fail closed with security_violation on cached hit!
+            with self.assertRaises(mk_srv.MongrelKVRequestError) as cm:
+                mk_srv.validate_and_prepare_request(
+                    {"mongrel_kv_page_handle": "q4_h", "mongrel_kv_tenant": "alice", "mongrel_kv_crc32": stored_mhsp.crc32 ^ 1},
+                    policy=pol_mhsp, store=store, model_arch="qwen4exp", family="qwen4", is_mock=False,
+                )
+            self.assertEqual(cm.exception.code, "security_violation")
+
+            with self.assertRaises(mk_srv.MongrelKVRequestError) as cm:
+                mk_srv.validate_and_prepare_request(
+                    {"mongrel_kv_page_handle": "q4_h", "mongrel_kv_tenant": "alice", "mongrel_kv_sha256": "00" * 32},
+                    policy=pol_mhsp, store=store, model_arch="qwen4exp", family="qwen4", is_mock=False,
+                )
+            self.assertEqual(cm.exception.code, "security_violation")
+
+            # Mismatched policy fingerprint on cached hit MUST still fail closed!
+            pol_bad_fp = mk_srv.MongrelKVPolicy(allow_inline_pages=True, expected_model_fingerprint="ff" * 32)
+            with self.assertRaises(mk_srv.MongrelKVRequestError) as cm:
+                mk_srv.validate_and_prepare_request(
+                    {"mongrel_kv_page_handle": "q4_h", "mongrel_kv_tenant": "alice"},
+                    policy=pol_bad_fp, store=store, model_arch="qwen4exp", family="qwen4", is_mock=False,
+                )
+            self.assertEqual(cm.exception.code, "security_violation")
+
+            # Cross-tenant isolation MUST still fail closed!
+            with self.assertRaises(mk_srv.MongrelKVRequestError):
+                mk_srv.validate_and_prepare_request(
+                    {"mongrel_kv_page_handle": "q4_h", "mongrel_kv_tenant": "bob"},
+                    policy=pol_mhsp, store=store, model_arch="qwen4exp", family="qwen4", is_mock=False,
+                )
+
+            # Lowered max_inline_bytes cap MUST still fail closed!
+            pol_tiny = mk_srv.MongrelKVPolicy(allow_inline_pages=True, max_inline_bytes=16)
+            with self.assertRaises(mk_srv.MongrelKVRequestError) as cm:
+                mk_srv.validate_and_prepare_request(
+                    {"mongrel_kv_page_handle": "q4_h", "mongrel_kv_tenant": "alice"},
+                    policy=pol_tiny, store=store, model_arch="qwen4exp", family="qwen4", is_mock=False,
+                )
+            self.assertEqual(cm.exception.code, "capacity_exceeded")
+
+        # Distinct pos_offset on cached MKKV handle produces distinct isolation salt!
+        m1 = mk_srv.validate_and_prepare_request(
+            {"mongrel_kv_page_handle": "mk_h", "mongrel_kv_tenant": "alice", "mongrel_kv_pos_offset": 0},
+            policy=pol_mkkv, store=store, model_arch="muse", family="muse", is_mock=True,
+        )
+        m2 = mk_srv.validate_and_prepare_request(
+            {"mongrel_kv_page_handle": "mk_h", "mongrel_kv_tenant": "alice", "mongrel_kv_pos_offset": 16},
+            policy=pol_mkkv, store=store, model_arch="muse", family="muse", is_mock=True,
+        )
+        self.assertNotEqual(m1["isolation_salt"], m2["isolation_salt"])
+
+        # Invalidation via erase() removes BOTH entry and b64 cache!
+        self.assertTrue(store.erase("alice", "q4_h"))
+        self.assertNotIn(("alice", "q4_h"), store._b64_cache)
+        with self.assertRaises(mk_srv.MongrelKVRequestError):
+            mk_srv.validate_and_prepare_request(
+                {"mongrel_kv_page_handle": "q4_h", "mongrel_kv_tenant": "alice"},
+                policy=pol_mhsp, store=store, model_arch="qwen4exp", family="qwen4", is_mock=False,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
