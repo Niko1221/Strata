@@ -229,7 +229,7 @@ struct GpuVision {
         QMat wq, wk, wv, wo, w1, w2, w3;
     };
     int dev = 0;
-    bool fp32 = false, tf32 = false, one_kernel = false;   // one_kernel: the attention of ncx_hip_vision.cuh (RDNA3)
+    bool fp32 = false, tf32 = false;
     cublasComputeType_t ctype() const { return (fp32 && tf32) ? CUBLAS_COMPUTE_32F_FAST_TF32 : CUBLAS_COMPUTE_32F; }
     cudaStream_t st = nullptr;
     cublasHandle_t cb = nullptr;
@@ -259,9 +259,6 @@ struct GpuVision {
 
     bool load(const ncx::Pack& pk, std::string& err) {
         VCK(cudaSetDevice(dev));
-#if defined(STRATA_USE_HIP)
-        one_kernel = attn_wmma_device(dev);
-#endif
         VCK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
         VCB(cublasCreate(&cb));
         VCB(cublasSetStream(cb, st));
@@ -328,6 +325,13 @@ struct GpuVision {
         for (int j = 0; j < 64; ++j) fr[j] = 1.0f / std::pow(10000.0f, (float)(2 * j) / 128.0f);
         if (!dalloc((void**)&d_fr, sizeof(fr), err)) return false;
         VCK(cudaMemcpy(d_fr, fr, sizeof(fr), cudaMemcpyHostToDevice));
+#if defined(STRATA_USE_HIP)
+        if (fp32 && attn_wmma_device(dev)) {   // the room for the largest picture now: the caller fills the rest of the card with experts
+            VCK(cudaMalloc(&act, small_bytes(kMaxPatches)));
+            act_bytes = small_bytes(kMaxPatches);
+            small = true;
+        }
+#endif
         VCK(cudaGetLastError());
         return true;
     }
@@ -357,6 +361,100 @@ struct GpuVision {
         return gemm<T>(w, m.N, m.K, X, M, ldx, Y, err);
     }
 
+#if defined(STRATA_USE_HIP)
+    // The encoder in little memory (RDNA3, fp32): the attention keeps no scores, q, k, v and the FFN are made kRows patches at a time and the
+    // buffers that are never live together share their place.  hid | xn | part, where part is: the picture and its patches, then q k v (FP16)
+    // and one matrix product, then two decoded matrices with the FFN's a, b and product, then the projector's buffers.
+    static constexpr int kRows = 1024, kMaxPatches = 110 * 110;   // 1540 x 1540, the most ncx_load_image_rgb makes
+    bool small = false;
+    static constexpr size_t up(size_t b) { return (b + 255) / 256 * 256; }
+    static constexpr size_t kWBytes = (size_t)6144 * 2048 * 4, kYBytes = (size_t)kRows * 2048 * 4;
+    static size_t small_bytes(int n) {
+        const size_t nd = up((size_t)n * 2048 * 4), nt = (size_t)n / 4;
+        return 2 * nd + std::max({(size_t)n * 588 * 2 * 4, 3 * attn_pack_bytes(n) + kYBytes, 2 * kWBytes + 7 * kYBytes, 3 * up(nt * 3072 * 4) + up(nt * 2048 * 4)});
+    }
+    bool encode_small(const float* chw, int h, int w, std::vector<uint16_t>& out, double ms[4], std::string& err, const std::function<bool()>& cancel_fn) {
+        VCK(cudaSetDevice(dev));
+        const int hp = h / 14, wp = w / 14, n = hp * wp, D = 2048, FF = 6144, gw = wp / 2, nt = hp / 2 * gw;
+        const float eps = 1e-5f;
+        if (small_bytes(n) > act_bytes) {
+            release_act();
+            VCK(cudaMalloc(&act, small_bytes(n)));
+            act_bytes = small_bytes(n);
+        }
+        float *hid = (float*)act, *xn = hid + up((size_t)n * D * 4) / 4, *part = xn + up((size_t)n * D * 4) / 4;
+        const double t0 = now_ms();
+        float* pt = part + (size_t)3 * h * w;   // as many values as the picture
+        VCK(cudaMemcpyAsync(part, chw, (size_t)3 * h * w * 4, cudaMemcpyHostToDevice, st));
+        k_im2col<float><<<n, 128, 0, st>>>(part, h, w, wp, pt);
+        if (!blinear<float>(patch, pt, n, 588, xn, err)) return false;
+        k_rmsnorm<float><<<n, 256, 0, st>>>(xn, ln_pre, D, eps, hid);
+        VCK(cudaGetLastError());
+        VCK(cudaStreamSynchronize(st));
+        const double t1 = now_ms();
+        const int np = (int)attn_rows(n);
+        _Float16* qkv = (_Float16*)part;
+        float *y3 = part + 3 * attn_pack_bytes(n) / 4;                                   // attention: a product
+        float *W2 = part, *W3 = W2 + kWBytes / 4, *a = W3 + kWBytes / 4, *b = a + (size_t)kRows * FF, *y = b + (size_t)kRows * FF;   // FFN
+        auto decode = [&](const QMat& m, float* to) { ncx::launch_decode_f32(ncx::C_S8_K, m.raw, m.N, m.K, m.fwht, nullptr, to, st); };
+        for (const Layer& L : layers) {
+            if (cancel_fn && cancel_fn()) {
+                (void)cudaStreamSynchronize(st);
+                (void)cudaGetLastError();
+                err = "cancelled";
+                return false;
+            }
+            float* W1 = (float*)wscr;
+            k_rmsnorm<float><<<n, 256, 0, st>>>(hid, L.attn_norm, D, eps, xn);
+            const QMat* in[3] = {&L.wq, &L.wk, &L.wv};
+            for (int i = 0; i < 3; ++i) {
+                decode(*in[i], W1);
+                for (int r = 0; r < n; r += kRows) {
+                    const int m = std::min(kRows, n - r);
+                    if (!gemm<float>(W1, D, D, xn + (size_t)r * D, m, D, y3, err)) return false;
+                    k_attn_pack<<<dim3(r + m == n ? np - r : m, 16), 128, 0, st>>>(y3, r, n, np, wp, i < 2 ? d_fr : nullptr, qkv + i * (size_t)np * D);
+                }
+            }
+            k_attn_wmma<<<dim3(np / 128, 16), 256, 0, st>>>(qkv, qkv + (size_t)np * D, qkv + 2 * (size_t)np * D, n, np, 1.0f / std::sqrt(128.0f), xn);
+            decode(L.wo, W1);
+            for (int r = 0; r < n; r += kRows) {
+                const int m = std::min(kRows, n - r);
+                if (!gemm<float>(W1, D, D, xn + (size_t)r * D, m, D, y3, err)) return false;
+                k_add<float><<<grid_for((size_t)m * D), 256, 0, st>>>(hid + (size_t)r * D, y3, (size_t)m * D);
+            }
+            k_rmsnorm<float><<<n, 256, 0, st>>>(hid, L.ffn_norm, D, eps, xn);
+            decode(L.w1, W1);
+            decode(L.w2, W2);
+            decode(L.w3, W3);
+            for (int r = 0; r < n; r += kRows) {
+                const int m = std::min(kRows, n - r);
+                const float* x = xn + (size_t)r * D;
+                if (!gemm<float>(W1, FF, D, x, m, D, a, err) || !gemm<float>(W3, FF, D, x, m, D, b, err)) return false;
+                k_swiglu<float><<<grid_for((size_t)m * FF), 256, 0, st>>>(a, b, (size_t)m * FF);
+                if (!gemm<float>(W2, D, FF, a, m, FF, y, err)) return false;
+                k_add<float><<<grid_for((size_t)m * D), 256, 0, st>>>(hid + (size_t)r * D, y, (size_t)m * D);
+            }
+        }
+        VCK(cudaGetLastError());
+        VCK(cudaStreamSynchronize(st));
+        const double t2 = now_ms();
+        k_rmsnorm<float><<<n, 256, 0, st>>>(hid, pre_mm, D, eps, xn);
+        float *mg = part, *ai = mg + up((size_t)nt * D * 4) / 4, *yo = ai + up((size_t)nt * 3072 * 4) / 4, *ob = yo + up((size_t)nt * 3072 * 4) / 4;
+        k_unfold<float><<<nt, 256, 0, st>>>(xn, wp, gw, D, hid);
+        if (!blinear<float>(merger, hid, nt, 8192, mg, err) || !blinear<float>(w_in, mg, nt, 2048, ai, err)) return false;
+        k_gelu<float><<<grid_for((size_t)nt * 3072), 256, 0, st>>>(ai, (size_t)nt * 3072);
+        if (!blinear<float>(w_out, ai, nt, 3072, yo, err)) return false;
+        ncxv_f32_to_bf16(yo, (bf16*)ob, (size_t)nt * 3072);
+        out.resize((size_t)nt * 3072);
+        VCK(cudaMemcpyAsync(out.data(), ob, out.size() * 2, cudaMemcpyDeviceToHost, st));
+        VCK(cudaStreamSynchronize(st));
+        VCK(cudaGetLastError());
+        const double t3 = now_ms();
+        ms[0] = t1 - t0, ms[1] = t2 - t1, ms[2] = t3 - t2, ms[3] = t3 - t0;
+        return true;
+    }
+#endif
+
     void release_act() {
         if (act) {
             (void)cudaSetDevice(dev);
@@ -369,6 +467,10 @@ struct GpuVision {
 
     bool encode(const float* chw, int h, int w, std::vector<uint16_t>& out, double ms[4], std::string& err,
                 const std::function<bool()>& cancel_fn = {}) {
+#if defined(STRATA_USE_HIP)
+        if (small && encode_small(chw, h, w, out, ms, err, cancel_fn)) return true;
+        if (small && err.find("out of memory") == std::string::npos) return false;
+#endif
         if (fp32) {
             if (encode_t<float>(chw, h, w, out, ms, err, cancel_fn)) return true;
             if (err == "cancelled") return false;
@@ -410,12 +512,7 @@ struct GpuVision {
             };
             o_img = take((size_t)3 * h * w * 4); o_pt = take((size_t)n * 588 * E); o_hid = take(nd); o_xn = take(nd);
             o_q = take(nd); o_k = take(nd); o_v = take(nd); o_ao = take(nd); o_a = take(nf); o_b = take(nf);
-#if defined(STRATA_USE_HIP)
-            if (one_kernel) o_s = take(attn_pack_bytes(n));
-            else
-#endif
-            { o_s = take(nn * cur_hc * 4); o_p = take(nn * cur_hc * E); }
-            o_unf = take((size_t)nt * 4 * D * E);
+            o_s = take(nn * cur_hc * 4); o_p = take(nn * cur_hc * E); o_unf = take((size_t)nt * 4 * D * E);
             o_mg = take((size_t)nt * D * E); o_ai = take((size_t)nt * 3072 * E); o_yo = take((size_t)nt * 3072 * E);
             o_ob = take((size_t)nt * 3072 * 2);
         };
@@ -425,7 +522,7 @@ struct GpuVision {
             act = nullptr;
             act_bytes = 0;
             cudaError_t me = cudaMalloc(&act, off);
-            while (me == cudaErrorMemoryAllocation && hc > 1 && !one_kernel) {
+            while (me == cudaErrorMemoryAllocation && hc > 1) {
                 (void)cudaGetLastError();
                 hc /= 2;
                 while (hc > 1 && (16 % hc)) --hc;
@@ -469,10 +566,6 @@ struct GpuVision {
             if (!qlinear<T>(L.wq, xn, n, q, err) || !qlinear<T>(L.wk, xn, n, k, err) || !qlinear<T>(L.wv, xn, n, v, err)) return false;
             k_rope<T><<<(n * 1024 + 255) / 256, 256, 0, st>>>(q, n, wp, d_fr);
             k_rope<T><<<(n * 1024 + 255) / 256, 256, 0, st>>>(k, n, wp, d_fr);
-#if defined(STRATA_USE_HIP)
-            if (one_kernel) launch_attn_wmma<T>(q, k, v, n, scale, ao, S, st);
-            else
-#endif
             for (int h0 = 0; h0 < 16; h0 += hc) {
                 VCB(cublasGemmStridedBatchedEx(cb, CUBLAS_OP_T, CUBLAS_OP_N, n, n, 128, &one, k + h0 * 128, dt, 2048, 128, q + h0 * 128,
                                                dt, 2048, 128, &zero, S, CUDA_R_32F, n, (long long)nn, hc, ctype(),
@@ -679,41 +772,60 @@ bool ncx_vision_attention_check(int dev, double* worst, std::string* why) {
         *why = "no RDNA3 device";
         return false;
     }
-    // one more token than two of the kernel's groups, and scores that grow with the key, so that every block brings a new maximum
-    const int n = 257, D = 2048;
-    std::vector<float> q((size_t)n * D), k(q.size()), v(q.size()), y(q.size());
+    // one patch more than two of the kernel's groups, packed in two parts, and scores that grow with the key: every block brings a new maximum
+    const int n = 257, D = 2048, wp = 16, np = (int)attn_rows(n), cut = 128;
+    const size_t cnt = (size_t)n * D, pk = (size_t)np * D;
+    std::vector<float> x[3], y(cnt);
     uint32_t s = 1;
     auto rnd = [&] { s = s * 1664525u + 1013904223u; return (float)(int32_t)s / 2147483648.0f; };
-    for (int i = 0; i < n * D; ++i) q[(size_t)i] = rnd() + 0.2f, k[(size_t)i] = 2.0f * rnd() + 0.01f * (float)(i / D), v[(size_t)i] = 3.0f * rnd();
-    const size_t b = q.size() * 4;
-    float* d = nullptr;
+    for (auto& t : x) t.resize(cnt);
+    for (size_t i = 0; i < cnt; ++i) x[0][i] = rnd() + 0.2f, x[1][i] = 2.0f * rnd() + 0.01f * (float)(i / D), x[2][i] = 3.0f * rnd();
+    float fr[64];
+    for (int j = 0; j < 64; ++j) fr[j] = 1.0f / std::pow(10000.0f, (float)(2 * j) / 128.0f);
+    const float scale = 1.0f / std::sqrt(128.0f);
+    float *d = nullptr, *dfr = nullptr;
+    _Float16* t = nullptr;
     cudaStream_t st = nullptr;
-    bool ok = cudaSetDevice(dev) == cudaSuccess && cudaMalloc((void**)&d, b * 4 + attn_pack_bytes(n)) == cudaSuccess && cudaStreamCreate(&st) == cudaSuccess;
-    const float* in[3] = {q.data(), k.data(), v.data()};
-    for (int i = 0; ok && i < 3; ++i) ok = cudaMemcpy(d + i * q.size(), in[i], b, cudaMemcpyHostToDevice) == cudaSuccess;
-    if (ok) {
-        const float scale = 1.0f / std::sqrt(128.0f);
-        launch_attn_wmma<float>(d, d + q.size(), d + 2 * q.size(), n, scale, d + 3 * q.size(), d + 4 * q.size(), st);
-        ok = cudaStreamSynchronize(st) == cudaSuccess && cudaMemcpy(y.data(), d + 3 * q.size(), b, cudaMemcpyDeviceToHost) == cudaSuccess && cudaGetLastError() == cudaSuccess;
-        *worst = 0;
-        std::vector<double> p((size_t)n);
-        for (int h = 0; ok && h < 16; ++h)
-            for (int r = 0; r < n; ++r) {
-                double mx = -1e300, sum = 0;
-                for (int j = 0; j < n; ++j) {
-                    double a = 0;
-                    for (int c = 0; c < 128; ++c) a += (double)q[(size_t)r * D + h * 128 + c] * k[(size_t)j * D + h * 128 + c];
-                    mx = std::max(mx, p[(size_t)j] = a * scale);
-                }
-                for (double& x : p) sum += x = std::exp(x - mx);
-                for (int c = 0; c < 128; ++c) {
-                    double a = 0;
-                    for (int j = 0; j < n; ++j) a += p[(size_t)j] * v[(size_t)j * D + h * 128 + c];
-                    *worst = std::max(*worst, std::fabs(a / sum - y[(size_t)r * D + h * 128 + c]));
-                }
-            }
+    bool ok = cudaSetDevice(dev) == cudaSuccess && cudaMalloc((void**)&d, cnt * 4) == cudaSuccess && cudaMalloc((void**)&t, 3 * attn_pack_bytes(n)) == cudaSuccess &&
+              cudaMalloc((void**)&dfr, sizeof fr) == cudaSuccess && cudaMemcpy(dfr, fr, sizeof fr, cudaMemcpyHostToDevice) == cudaSuccess && cudaStreamCreate(&st) == cudaSuccess;
+    for (int i = 0; ok && i < 3; ++i) {
+        ok = cudaMemcpy(d, x[i].data(), cnt * 4, cudaMemcpyHostToDevice) == cudaSuccess;
+        k_attn_pack<<<dim3(cut, 16), 128, 0, st>>>(d, 0, n, np, wp, i < 2 ? dfr : nullptr, t + i * pk);
+        k_attn_pack<<<dim3(np - cut, 16), 128, 0, st>>>(d + (size_t)cut * D, cut, n, np, wp, i < 2 ? dfr : nullptr, t + i * pk);
+        ok = ok && cudaStreamSynchronize(st) == cudaSuccess;
     }
-    if (d) cudaFree(d);
+    if (ok) {
+        k_attn_wmma<<<dim3(np / 128, 16), 256, 0, st>>>(t, t + pk, t + 2 * pk, n, np, scale, d);
+        ok = cudaStreamSynchronize(st) == cudaSuccess && cudaMemcpy(y.data(), d, cnt * 4, cudaMemcpyDeviceToHost) == cudaSuccess && cudaGetLastError() == cudaSuccess;
+    }
+    *worst = 0;
+    std::vector<double> p((size_t)n);
+    for (int i = 0; ok && i < 2; ++i)   // the RoPE of k_rope
+        for (int r = 0; r < n; ++r)
+            for (int j = 0; j < 1024; ++j) {
+                const int c = j & 63;
+                const double g = (c < 32 ? r / wp : r % wp) * (double)(c < 32 ? fr[2 * c] : fr[2 * (c - 32) + 1]);
+                float* e = &x[i][(size_t)r * D + 2 * j];
+                const double a = e[0], b = e[1];
+                e[0] = (float)(a * std::cos(g) - b * std::sin(g)), e[1] = (float)(a * std::sin(g) + b * std::cos(g));
+            }
+    for (int h = 0; ok && h < 16; ++h)
+        for (int r = 0; r < n; ++r) {
+            double mx = -1e300, sum = 0;
+            for (int j = 0; j < n; ++j) {
+                double a = 0;
+                for (int c = 0; c < 128; ++c) a += (double)x[0][(size_t)r * D + h * 128 + c] * x[1][(size_t)j * D + h * 128 + c];
+                mx = std::max(mx, p[(size_t)j] = a * scale);
+            }
+            for (double& v : p) sum += v = std::exp(v - mx);
+            for (int c = 0; c < 128; ++c) {
+                double a = 0;
+                for (int j = 0; j < n; ++j) a += p[(size_t)j] * x[2][(size_t)j * D + h * 128 + c];
+                *worst = std::max(*worst, std::fabs(a / sum - y[(size_t)r * D + h * 128 + c]));
+            }
+        }
+    for (void* m : {(void*)d, (void*)t, (void*)dfr})
+        if (m) cudaFree(m);
     if (st) cudaStreamDestroy(st);
     if (!ok) *worst = 1e300, *why = "device error";
     return true;

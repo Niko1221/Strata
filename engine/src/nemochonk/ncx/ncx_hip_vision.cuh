@@ -17,20 +17,25 @@ typedef float f8 __attribute__((ext_vector_type(8)));
 
 __device__ __forceinline__ _Float16 to_f16(float v) { return (_Float16)fminf(fmaxf(v, -65504.0f), 65504.0f); }
 
-// q, k, v [n, 16 * 128] -> FP16 tiles [16 heads][np / 16][8][2][16][8]: 16 rows by 16 values, the first 8 values of every row and then the
-// others, so that a wave's 16-byte reads of a tile fall on different banks of the shared memory.  q, k: rows are tokens, values the channels
-// of tile [8].  v: rows are the channels, values the 16 tokens in the order the weights leave the first product in (the even ones, then the
-// odd).  np: n rounded up to 128, the rest zeros.  grid (np, 16), block 128
-template <typename T>
-__global__ void k_attn_pack(const T* __restrict__ q, const T* __restrict__ k, const T* __restrict__ v, int n, int np, _Float16* __restrict__ qh,
-                            _Float16* __restrict__ kh, _Float16* __restrict__ vh) {
-    const int j = blockIdx.x, h = blockIdx.y, d = threadIdx.x, t = j & 15, c = d & 15;
-    const size_t s = (size_t)j * 2048 + h * 128 + d, o = ((size_t)h * np + (j & ~15)) * 128 + (d >> 4) * 256;
-    const bool in = j < n;
-    const int at = (c >> 3) * 128 + t * 8 + (c & 7);
-    qh[o + at] = in ? to_f16(ld<T>(q + s)) : (_Float16)0;
-    kh[o + at] = in ? to_f16(ld<T>(k + s)) : (_Float16)0;
-    vh[o + (t & 1) * 128 + c * 8 + (t >> 1)] = in ? to_f16(ld<T>(v + s)) : (_Float16)0;
+// rows [r0, r0 + grid) of q, k or v [n, 16 * 128] -> FP16 tiles [16 heads][np / 16][8][2][16][8]: 16 rows by 16 values, the first 8 values of
+// every row and then the others, so that a wave's 16-byte reads of a tile fall on different banks of the shared memory.  q, k (fr: the 2D
+// RoPE's frequencies, as in k_rope): rows are tokens, values the channels of tile [8].  v (fr null): rows are the channels, values the 16
+// tokens in the order the weights leave the first product in (the even ones, then the odd).  np: n rounded up to 128, the rest zeros.
+// grid (rows, 16), block 128
+__global__ void k_attn_pack(const float* __restrict__ x, int r0, int n, int np, int wp, const float* __restrict__ fr, _Float16* __restrict__ out) {
+    const int p = r0 + blockIdx.x, h = blockIdx.y, d = threadIdx.x, t = p & 15, c = d & 15, i = d >> 1;
+    float y = 0.0f;
+    if (p < n) {
+        const float* e = x + (size_t)blockIdx.x * 2048 + h * 128;
+        y = e[d];
+        if (fr) {
+            float s, co;
+            sincosf(i < 32 ? (float)(p / wp) * fr[2 * i] : (float)(p % wp) * fr[2 * (i - 32) + 1], &s, &co);
+            y = d & 1 ? e[d - 1] * s + y * co : y * co - e[d + 1] * s;
+        }
+    }
+    const size_t o = ((size_t)h * np + (p & ~15)) * 128 + (d >> 4) * 256;
+    out[o + (fr ? (c >> 3) * 128 + t * 8 + (c & 7) : (t & 1) * 128 + c * 8 + (t >> 1))] = to_f16(y);
 }
 __device__ __forceinline__ h16 tile_row(const uint4* t, int l16) {   // t: a tile of 32 uint4
     union {
@@ -42,9 +47,8 @@ __device__ __forceinline__ h16 tile_row(const uint4* t, int l16) {   // t: a til
     return r.v;
 }
 
-template <typename T>
 __global__ void __launch_bounds__(256) k_attn_wmma(const _Float16* __restrict__ qh, const _Float16* __restrict__ kh, const _Float16* __restrict__ vh, int n,
-                                                   int np, float scale, T* __restrict__ ao) {
+                                                   int np, float scale, float* __restrict__ ao) {
 #if NCXV_WMMA
     __shared__ __align__(16) uint4 sk[1024], sv[1024];
     const int tid = threadIdx.x, lane = tid & 31, l16 = lane & 15, hi = lane >> 4, h = blockIdx.y, r = blockIdx.x * 128 + (tid >> 5) * 16 + l16;
@@ -126,7 +130,7 @@ __global__ void __launch_bounds__(256) k_attn_wmma(const _Float16* __restrict__ 
 #pragma unroll
     for (int t = 0; t < 8; ++t)
 #pragma unroll
-        for (int k = 0; k < 8; ++k) ao[(size_t)r * 2048 + h * 128 + t * 16 + 2 * k + hi] = cv<T>(acc[t][k] * inv);
+        for (int k = 0; k < 8; ++k) ao[(size_t)r * 2048 + h * 128 + t * 16 + 2 * k + hi] = acc[t][k] * inv;
 #endif
 }
 
@@ -136,12 +140,4 @@ inline bool attn_wmma_device(int dev) {
     return cudaGetDeviceProperties(&p, dev) == cudaSuccess && std::strncmp(p.gcnArchName, "gfx11", 5) == 0;
 }
 constexpr size_t attn_rows(int n) { return ((size_t)n + 127) / 128 * 128; }
-constexpr size_t attn_pack_bytes(int n) { return attn_rows(n) * 2048 * 2 * 3; }   // q, k and v
-// ao = softmax(scale q k^T) v for the 16 heads, all [n, 16 * 128]; pack: attn_pack_bytes(n)
-template <typename T>
-void launch_attn_wmma(const T* q, const T* k, const T* v, int n, float scale, T* ao, void* pack, cudaStream_t st) {
-    const int np = (int)attn_rows(n);
-    _Float16 *qh = (_Float16*)pack, *kh = qh + (size_t)np * 2048, *vh = kh + (size_t)np * 2048;
-    k_attn_pack<T><<<dim3(np, 16), 128, 0, st>>>(q, k, v, n, np, qh, kh, vh);
-    k_attn_wmma<T><<<dim3(np / 128, 16), 256, 0, st>>>(qh, kh, vh, n, np, scale, ao);
-}
+constexpr size_t attn_pack_bytes(int n) { return attn_rows(n) * 2048 * 2; }   // of q, k or v
