@@ -24754,8 +24754,42 @@ int main(int argc, char** argv) {
         std::vector<std::pair<int32_t, int32_t>> vram_evicted;   // (residency index, slot) the shrinks took
         std::unordered_map<int32_t, std::vector<uint8_t>> vram_evicted_blobs;   // D2H host RAM backup for --resident-experts shrink/grow
         const int64_t chunk_full = o.prefill_chunk;              // the loan's chunk with the whole cache
+#ifdef STRATA_Q4_LITE
+        bool head_alias_needs_rebuild = false;                   // #12623: elastic shrink/grow changed live slots under --prefill-head-alias
+#endif
         auto relend = [&]() {   // the prompt path's loan: one chunk that fits every card, each part ending at its own slots left.
             if (pf_parts.empty()) return;
+#ifdef STRATA_Q4_LITE
+            if (o.prefill_head_alias) {
+                // #12623: --prefill-head-alias lays out a hybrid loan starting at slot 1 through the LIVE
+                // elastic cache tail. Never reset p.first_now = -1 (which made lend() match kNotResident == -1
+                // and crash refill with "slot outside the arena") and always refresh borrow_bytes to live slots.
+                for (PfPart& p : pf_parts) {
+                    if (!p.cache) continue;
+                    p.first = p.cache->slots() > 1 ? 1 : -1;
+                    p.first_now = p.first;
+                }
+                lend_first = pf_parts[0].first;
+                borrow = lend_first >= 0 ? xcache.device_slot(lend_first) : nullptr;
+                borrow_bytes = lend_first >= 0 ? part_bytes(pf_parts[0], lend_first) : 0;
+                size_t free_b = 0, total_b = 0;
+                if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) { (void) cudaGetLastError(); free_b = 0; }
+                const uint64_t avail = (uint64_t) free_b + borrow_bytes +
+                                       (native_head.loaded() ? native_head.weight_bytes() : uint64_t{0});
+                int64_t picked = 512;
+                static constexpr int64_t kAliasCands[] = {2048, 1536, 1024, 512};
+                for (const int64_t cand : kAliasCands) {
+                    if (cand > chunk_full) continue;
+                    if (strata::prefill::Prefill::bytes_needed(g, ss, cand) + (512ull << 20) <= avail) {
+                        picked = cand;
+                        break;
+                    }
+                }
+                o.prefill_chunk = std::min(chunk_full, picked);
+                head_alias_needs_rebuild = true;
+                return;
+            }
+#endif
             bool any_loan = false;
             for (const PfPart& p : pf_parts) if (p.first >= 0) any_loan = true;
             if (!any_loan) return;
@@ -30375,6 +30409,52 @@ int main(int argc, char** argv) {
                 return 0;
             };
             if (mtp_room_open && room_close("left open") != 0) return 1;
+#ifdef STRATA_Q4_LITE
+            if (o.prefill_head_alias && (native_head.loaded() || head_alias_needs_rebuild)) {
+                const auto head_t0 = Clock::now();
+                if (native_head.loaded()) native_head.unload();
+                sp.reset();
+                head_alias_needs_rebuild = false;
+                if (!pf_parts.empty()) {
+                    for (PfPart& p : pf_parts) {
+                        if (!p.cache) continue;
+                        p.first = p.cache->slots() > 1 ? 1 : -1;
+                        p.first_now = p.first;
+                    }
+                    lend_first = pf_parts[0].first;
+                    borrow = lend_first >= 0 ? xcache.device_slot(lend_first) : nullptr;
+                    borrow_bytes = lend_first >= 0 ? part_bytes(pf_parts[0], lend_first) : 0;
+                    size_t free_b = 0, total_b = 0;
+                    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) { (void) cudaGetLastError(); free_b = 0; }
+                    int64_t picked = 512;
+                    static constexpr int64_t kAliasCands[] = {2048, 1536, 1024, 512};
+                    for (const int64_t cand : kAliasCands) {
+                        if (cand > chunk_full) continue;
+                        if (strata::prefill::Prefill::bytes_needed(g, ss, cand) + (512ull << 20) <=
+                            (uint64_t) free_b + borrow_bytes) {
+                            picked = cand;
+                            break;
+                        }
+                    }
+                    o.prefill_chunk = std::min(chunk_full, picked);
+                }
+                int rebuild_rc = init_prompt_paths();
+                while (rebuild_rc == 2 && o.prefill_chunk > 512) {
+                    sp.reset();
+                    (void) cudaGetLastError();
+                    o.prefill_chunk = std::max<int64_t>(512, o.prefill_chunk / 2 / 256 * 256);
+                    err.clear();
+                    rebuild_rc = init_prompt_paths();
+                }
+                if (rebuild_rc != 0) {
+                    std::printf("ERR rebuilding the head-alias prompt path failed: %s\n", err.c_str());
+                    return 1;
+                }
+                arm_prompt_helpers();   // the rebuild above dropped them (they live inside the layout)
+                std::fprintf(stderr, "strata serve: --prefill-head-alias: prompt workspace rebuilt in %.1f ms\n",
+                             std::chrono::duration<double, std::milli>(Clock::now() - head_t0).count());
+            }
+#else
             if (o.prefill_head_alias && native_head.loaded()) {
                 const auto head_t0 = Clock::now();
                 native_head.unload();
@@ -30387,6 +30467,7 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata serve: --prefill-head-alias: prompt workspace rebuilt in %.1f ms\n",
                              std::chrono::duration<double, std::milli>(Clock::now() - head_t0).count());
             }
+#endif
             auto kv_quiesce = adapt_quiesce;
             if (slot_kv_elastic && o.batch > 0) {
                 reclaim_idle_slot_kv(-1);
@@ -32976,6 +33057,13 @@ int main(int argc, char** argv) {
                     int64_t want_p = want;
                     int64_t tail_p = -1;   // the tail the layout is laid out with (-1: floor - 1)
                     int32_t first = p.first_now;
+#ifdef STRATA_Q4_LITE
+                    if (o.prefill_head_alias && first < 0) {
+                        first = p.first;
+                        p.first_now = first;
+                        if (first < 0) continue;
+                    }
+#endif
                     // --prefill-head-alias: the loan laid out at start (slot 1 on) is kept; a hybrid layout cannot relayout.
                     // (STRATA_MTP_ROOM_MIN's room is not one: its slots are the drafter's own bytes, so a roomed
                     // request lends and is laid out exactly as any other - a relayout re-carves the room with it.)
@@ -33100,7 +33188,11 @@ int main(int argc, char** argv) {
                     for (int64_t l = p.lb; l < p.le; ++l)              // THIS participant's layers only
                         for (int64_t ex = 0; ex < g.n_expert; ++ex) {
                             const size_t i = (size_t) (l * g.n_expert + ex);
+#ifdef STRATA_Q4_LITE
+                            if (host_res[i] >= 0 && host_res[i] >= first && host_res[i] < p.cache->slots()) {
+#else
                             if (host_res[i] >= first) {
+#endif
                                 p.lent.emplace_back((int32_t) i, host_res[i]);
                                 host_res[i] = strata::core::kNotResident;
                                 any = true;
