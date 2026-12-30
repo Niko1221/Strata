@@ -3719,6 +3719,9 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
         OVERLAPPED& o = sc.ov[q];
         o.Offset = (DWORD) r.a0;
         o.OffsetHigh = (DWORD) (r.a0 >> 32);
+#if defined(STRATA_Q4_LITE)
+        ResetEvent(sc.ev[q]);
+#endif
         o.hEvent = sc.ev[q];
         if (!ReadFile(r.h, sc.buf + r.pos, (DWORD) r.size, nullptr, &o) && GetLastError() != ERROR_IO_PENDING) {
             ok = false;
