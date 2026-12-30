@@ -32,8 +32,13 @@ inline bool sliced_fallback_needs_wddm_cap(bool windows_host, bool already_cappe
     if (!windows_host || already_capped) return false;
     if (env_gib == -2) return true;   // explicit STRATA_ARENA_PIN_GIB=auto
     if (env_gib != -1) return false;  // explicit 0 (uncapped) or N (numeric cap)
+#if defined(STRATA_Q4_LITE)
+    if (total_phys_ram == 0 || arena_bytes == 0) return false;
+    return total_phys_ram <= kWinTightRamSlicedCapThreshold;
+#else
     if (total_phys_ram == 0) return false;
     return total_phys_ram <= kWinTightRamSlicedCapThreshold && arena_bytes > (total_phys_ram / 2ull);
+#endif
 }
 
 /// #11321: cap `PinnedArena::ByNeed` range fragmentation to at most `max_ranges` `cudaHostRegister` calls.

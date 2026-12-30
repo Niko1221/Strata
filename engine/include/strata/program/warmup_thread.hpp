@@ -18,7 +18,10 @@ inline std::thread& thread() {
 }
 
 inline void join() {
-    if (thread().joinable()) thread().join();
+    if (!thread().joinable()) return;
+    // Avoid self-join UB / std::terminate if warm_gemm_libraries calls std::exit on the warm-up thread.
+    if (thread().get_id() == std::this_thread::get_id()) thread().detach();
+    else thread().join();
 }
 
 struct Join {

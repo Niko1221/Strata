@@ -10523,6 +10523,9 @@ int main(int argc, char** argv) {
         }
 #if defined(_WIN32)
         ki.host_ceiling.is_windows = true;
+#if defined(STRATA_Q4_LITE)
+        ki.host_ceiling.pin_reserve_bytes = strata::core::pin_reserve_total_bytes();
+#endif
 #if !defined(STRATA_GPU_METAL)
         if (have_kas_prop) {
             uint64_t w_bud = 0, w_use = 0;
@@ -12602,7 +12605,11 @@ int main(int argc, char** argv) {
         }
         // Pre-warm cuBLAS BF16 & FP16 modules on a background thread while the expert arena loads
         // (eliminates ~210-490 ms of cold layer-0 cuBLAS load latency on the first prompt; STRATA_PREFILL_WARM=0 skips).
-#ifdef STRATA_RTX30_CUDA
+#if defined(_WIN32) && defined(STRATA_Q4_LITE)
+        // Same safety policy as Windows HIP (#6254): run cuBLAS warm-up synchronously before expert-arena
+        // cudaHostRegister to avoid WDDM driver-lock contention and teardown races on Windows.
+        if (named) strata::prefill::warm_gemm_libraries(dev);
+#elif defined(STRATA_RTX30_CUDA)
         // Under STRATA_RTX30_Q4 on validated sm_86, run synchronously BEFORE arena cudaHostRegister to avoid 9-19 s
         // CUDA driver-lock contention between cublasCreate/GemmEx and 20 GiB host page pinning.
         if (named) {
@@ -12616,13 +12623,13 @@ int main(int argc, char** argv) {
 #endif
             }
         }
-#else  // not STRATA_RTX30_CUDA: the base text
+#else  // not _WIN32+Q4_LITE / not STRATA_RTX30_CUDA: the base text
 #if defined(STRATA_Q4_LITE)
         if (named) strata::program::warmup::start([dev] { strata::prefill::warm_gemm_libraries(dev); });
 #else
         if (named) g_warm_thr = std::thread([dev] { strata::prefill::warm_gemm_libraries(dev); });
 #endif
-#endif  // STRATA_RTX30_CUDA
+#endif  // _WIN32+Q4_LITE / STRATA_RTX30_CUDA
 #endif
 #endif
         const std::string e = strata::core::device_code_error();

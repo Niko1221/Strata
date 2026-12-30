@@ -52,6 +52,9 @@ struct HostKvCeilingInput {
     bool is_sycl = false;
     uint64_t ttm_pages_limit = 0;       ///< Linux AMDGPU /sys/module/ttm/parameters/pages_limit (0 = N/A)
     uint64_t later_host_bytes = 0;      ///< Full expert arena + explicit conversation cache bytes
+#if defined(STRATA_Q4_LITE)
+    uint64_t pin_reserve_bytes = 0;     ///< Windows pinned-memory soft+hard reserve held during arena pinning
+#endif
     uint64_t os_reserve_bytes = 0;      ///< Minimum OS RAM reserve (0 = auto: 4 GiB on <=32 GiB RAM, 6 GiB otherwise)
     uint64_t wddm_headroom_bytes = 3ull << 30; ///< Headroom kept inside WDDM shared budget for staging/runtime
 };
@@ -99,6 +102,25 @@ inline uint64_t compute_host_kv_pin_ceiling(const HostKvCeilingInput& h) noexcep
 
     // Windows WDDM shared-memory pin ceiling (~50% RAM; DXGI non-local segment when queried).
     if (h.is_windows) {
+#if defined(STRATA_Q4_LITE)
+        // Deduct both `pin_reserve_bytes` and `later_host_bytes` (expert arena + explicit conversation cache) so
+        // auto KV-spill does not consume WDDM pinned budget reserved for the arena/staging and provoke driver refusals.
+        uint64_t wddm_total = (std::numeric_limits<uint64_t>::max)();
+        uint64_t wddm_used_plus_head = 0;
+        if (h.wddm_shared_budget > 0) {
+            wddm_total = h.wddm_shared_budget;
+            wddm_used_plus_head = kve3_auto::saturating_add(h.wddm_shared_usage, h.wddm_headroom_bytes);
+        } else if (h.total_phys_ram > 0) {
+            wddm_total = h.total_phys_ram / 2ull;
+            wddm_used_plus_head = h.is_sycl ? (4ull * kGiB) : h.wddm_headroom_bytes;
+        }
+        if (wddm_total != (std::numeric_limits<uint64_t>::max)()) {
+            const uint64_t reserved = kve3_auto::saturating_add(
+                kve3_auto::saturating_add(wddm_used_plus_head, h.pin_reserve_bytes), h.later_host_bytes);
+            const uint64_t wddm_cap = wddm_total > reserved ? (wddm_total - reserved) : 0;
+            if (wddm_cap < ram_cap) ram_cap = wddm_cap;
+        }
+#else
         uint64_t wddm_cap = (std::numeric_limits<uint64_t>::max)();
         if (h.wddm_shared_budget > 0) {
             const uint64_t used_plus_head = kve3_auto::saturating_add(h.wddm_shared_usage, h.wddm_headroom_bytes);
@@ -109,6 +131,7 @@ inline uint64_t compute_host_kv_pin_ceiling(const HostKvCeilingInput& h) noexcep
             wddm_cap = half > head ? (half - head) : 0;
         }
         if (wddm_cap < ram_cap) ram_cap = wddm_cap;
+#endif
     }
 
     // Linux AMDGPU TTM pinned GTT pages_limit (4 KiB pages): cap KV pinning to 75% of TTM limit
