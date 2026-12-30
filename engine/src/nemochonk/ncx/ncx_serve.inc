@@ -752,6 +752,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         std::string mn;
         if (!(iss >> mn)) { std::printf("ERR invalid_max_new\n"); std::fflush(stdout); continue; }
         max_new = std::max(0, std::atoi(mn.c_str()));
+        long long req_pin = 0;
         float temp = 0.f, top_p = 1.f, min_p = 0.005f;
         int top_k = 0;
         int hold_n = -1, hold_id = -1;
@@ -798,6 +799,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             else if (k == "image") image_paths.push_back(ncx_pct_decode(v));
             else if (k == "predict") predcsv = v;  // nc-fastmtp: predicted output (token ids): a draft source of the verify loop
             else if (k == "hold") parse_hold(v, hold_n, hold_id);
+            else if (k == "pin") req_pin = std::atoll(v.c_str());  // strata_prefix: a checkpoint after the first N prompt tokens
         }
         if (prefill_only) max_new = 0;
         std::vector<int> ids;
@@ -1067,6 +1069,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             if (pt > 0 && ids[(size_t)(pt - 1)] == 35) --pt;
             if (pt > 0 && ids[(size_t)(pt - 1)] == 34) --pt;
             if (pt < n && pt > reused && pt >= 16) pre_tail = pt;
+            if (req_pin >= 16 && req_pin > reused && req_pin < n) pre_tail = (int)req_pin;  // one extra cut per prompt: the client's comes first
         }
         const int pp_main_end = (pre_tail > 0 ? pre_tail : n);
 #if defined(STRATA_USE_HIP)

@@ -2204,6 +2204,10 @@ class StrataEngine:
                 keys += " predict=" + ",".join(str(t) for t in predict)
             for p in sampling.get("strata_hy4_images") or []:                  # the pictures of the request: files the engine reads, one key each, in prompt order
                 keys += " image=" + nemochonk_kind.encode_path(p)
+            prefix = sampling.get("strata_prefix")                              # a shared prefix (resolve_prefix): the engine keeps a checkpoint at its end
+            pn = prefix.get("tokens") if isinstance(prefix, dict) else None
+            if isinstance(pn, int) and not isinstance(pn, bool) and pn > 0:
+                keys += f" pin={pn}"
             hold = sampling.get(HOLD_KEY)
             if (isinstance(hold, tuple) and len(hold) == 2
                     and all(isinstance(x, int) and not isinstance(x, bool) for x in hold)
