@@ -1,5 +1,5 @@
-/** The default reading size and interface size (owner, 11-01: 12 px and 90%; they were 14 px and 100%). */
-export const DEFAULT_CONTENT_FS = 12;
+/** Match the chat design on first launch. Keep every explicitly saved reading size. */
+export const DEFAULT_CONTENT_FS = 17;
 export const DEFAULT_UI_SCALE = 0.9;
 export const UI_SCALE_CHOICES = [0.9, 1, 1.1, 1.25, 1.5, 1.75, 2] as const;
 /** Saves made while the old defaults were in force carry no `sizeDefaults` mark. */

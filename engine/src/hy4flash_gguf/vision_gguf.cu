@@ -1,14 +1,51 @@
-// CUDA image encoder for the hy4-flash mmproj GGUF.
+// CUDA + CPU-fallback image encoder for the hy4-flash mmproj GGUF.
+// Defaults to CPU (0 VRAM) on discrete GPUs < 22 GiB and GPU on >= 24 GiB / UMA (GB10),
+// with explicit --vision-mode cpu|gpu override.
 #include "strata/hy4flash_gguf/vision.hpp"
+#include "strata/hy4flash_gguf/arch_tuning.hpp"
 #include "strata/artifact/gguf_reader.hpp"
-#include <cuda_bf16.h>
 #include <cublas_v2.h>
 #include <math_constants.h>
 #include "vision_kernels.cuh"
+#include <algorithm>
 #include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
 #include <fstream>
+#include <list>
+#include <map>
+#include <mutex>
+#include <stdexcept>
 
 namespace strata::hy4_flash {
+
+const char* vision_mode_name(VisionMode m) {
+    switch (m) {
+        case VisionMode::Auto: return "auto";
+        case VisionMode::Cpu:  return "cpu";
+        case VisionMode::Gpu:  return "gpu";
+    }
+    return "auto";
+}
+
+bool parse_vision_mode(const char* s, VisionMode& out) {
+    if (!s) return false;
+    if (std::strcmp(s, "auto") == 0) { out = VisionMode::Auto; return true; }
+    if (std::strcmp(s, "cpu") == 0)  { out = VisionMode::Cpu;  return true; }
+    if (std::strcmp(s, "gpu") == 0)  { out = VisionMode::Gpu;  return true; }
+    return false;
+}
+
+VisionMode resolve_vision_mode(VisionMode requested) {
+    if (requested != VisionMode::Auto) return requested;
+    const ArchTuning at = detect_arch_tuning();
+    if (!at.unified_memory && at.vram_gib > 0.0 && at.vram_gib < at.vision_gpu_min_vram_gib) {
+        return VisionMode::Cpu;
+    }
+    return VisionMode::Gpu;
+}
+
 namespace {
 using namespace vision;
 
@@ -43,6 +80,28 @@ struct Blas {
 };
 
 int blocks(int size) { return (size + threads - 1) / threads; }
+
+__global__ void q8_0_to_half(const unsigned char* src, __half* dst, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    int blk = i >> 5;
+    int off = i & 31;
+    const unsigned char* p = src + size_t(blk) * 34;
+    unsigned short dh = static_cast<unsigned short>(p[0] | (unsigned(p[1]) << 8));
+    float d = __half2float(__ushort_as_half(dh));
+    int8_t q = static_cast<int8_t>(p[2 + off]);
+    dst[i] = __float2half_rn(d * static_cast<float>(q));
+}
+
+__global__ void f16_to_float(const __half* src, float* dst, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = __half2float(src[i]);
+}
+
+__global__ void bf16_u16_to_float(const uint16_t* src, float* dst, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = __uint_as_float(static_cast<uint32_t>(src[i]) << 16);
+}
 
 // A probe validates each operand's shape, storage and file extent before starting CUDA.
 struct Weights {
@@ -85,10 +144,20 @@ struct Weights {
 
         auto tensor = [&](const std::string& name, std::vector<uint64_t> dims, bool matrix = false) {
             auto t = file.find(name);
-            if (!t || t->shape != dims || (t->type != 0 && !(matrix && (t->type == 1 || t->type == 30))))
+            auto shape_match = [&]() {
+                if (!t) return false;
+                auto s = t->shape;
+                while (s.size() > dims.size() && s.back() == 1) s.pop_back();
+                return s == dims;
+            };
+            const int n = t ? static_cast<int>(t->elements()) : 0;
+            const bool type_ok = t && (t->type == 0 || t->type == 1 || t->type == 30 ||
+                                       (matrix && t->type == 8 && (n % 32 == 0)));
+            if (!shape_match() || !type_ok)
                 throw std::runtime_error("missing or incompatible mmproj tensor: " + name);
-            int n = static_cast<int>(t->elements());
-            size_t bytes = size_t(n) * (t->type == 0 ? 4 : 2);
+            size_t bytes = t->type == 0 ? size_t(n) * 4
+                         : t->type == 8 ? size_t(n / 32) * 34
+                                        : size_t(n) * 2;
             auto start = file.data_start(), size = file.file_size();
             if (start > size || t->offset > size - start || bytes > size - start - t->offset)
                 throw std::runtime_error("truncated mmproj tensor: " + name);
@@ -97,7 +166,17 @@ struct Weights {
             auto src = file.tensor_data(*t);
             if (!matrix) {
                 auto dst = std::make_unique<Buffer<float>>(n);
-                dst->upload(reinterpret_cast<const float*>(src), n);
+                if (t->type == 0) {
+                    dst->upload(reinterpret_cast<const float*>(src), n);
+                } else {
+                    Buffer<unsigned char> raw(bytes);
+                    raw.upload(src, bytes);
+                    if (t->type == 1)
+                        f16_to_float<<<blocks(n), threads>>>(reinterpret_cast<const __half*>(raw.ptr), dst->ptr, n);
+                    else
+                        bf16_u16_to_float<<<blocks(n), threads>>>(reinterpret_cast<const uint16_t*>(raw.ptr), dst->ptr, n);
+                    check(cudaGetLastError());
+                }
                 vectors.emplace(name, std::move(dst));
             } else {
                 auto dst = std::make_unique<Buffer<__half>>(n);
@@ -108,9 +187,11 @@ struct Weights {
                     raw.upload(src, bytes);
                     if (t->type == 0)
                         as_half<<<blocks(n), threads>>>(reinterpret_cast<const float*>(raw.ptr), dst->ptr, n);
+                    else if (t->type == 8)
+                        q8_0_to_half<<<blocks(n), threads>>>(raw.ptr, dst->ptr, n);
                     else
-                        as_half<<<blocks(n), threads>>>(reinterpret_cast<const __nv_bfloat16*>(raw.ptr), dst->ptr,
-                                                        n);
+                        bf16_u16_to_half<<<blocks(n), threads>>>(reinterpret_cast<const uint16_t*>(raw.ptr), dst->ptr,
+                                                                 n);
                     check(cudaGetLastError());
                 }
                 matrices.emplace(name, std::move(dst));
@@ -217,8 +298,75 @@ struct Encoder {
 struct Picture {
     int start, width, height;
     std::vector<unsigned char> rgb;
+    uint64_t content_hash = 0;
     int rows() const { return height / 32 * (width / 32 + 1); }
 };
+
+// Plan 2 G4: NemoChonk-style ImgEmbEntry content-hash LRU cache so repeated images across
+// multi-turn vision chats skip ViT encoding completely (0 ms) and carry verified span hashes.
+uint64_t hash_image_content(const std::string& shard, int width, int height,
+                            const std::vector<unsigned char>& rgb) noexcept {
+    uint64_t h = 14695981039346656037ULL;
+    auto mix = [&](const void* data, std::size_t n) {
+        const auto* p = static_cast<const unsigned char*>(data);
+        for (std::size_t i = 0; i < n; ++i) {
+            h ^= static_cast<uint64_t>(p[i]);
+            h *= 1099511628211ULL;
+        }
+    };
+    mix(shard.data(), shard.size());
+    mix(&width, sizeof(width));
+    mix(&height, sizeof(height));
+    mix(rgb.data(), rgb.size());
+    return h;
+}
+
+struct ImgEmbEntry {
+    uint64_t hash = 0;
+    int width = 0;
+    int height = 0;
+    int rows = 0;
+    std::vector<float> embeddings;  // [rows * output] host F32
+};
+
+class ImgEmbCache {
+public:
+    static constexpr std::size_t kMaxEntries = 16;
+
+    bool lookup(uint64_t hash, int width, int height, int rows, std::vector<float>& out) {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+            if (it->hash == hash && it->width == width && it->height == height && it->rows == rows) {
+                out = it->embeddings;
+                entries_.splice(entries_.end(), entries_, it);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void insert(uint64_t hash, int width, int height, int rows, std::vector<float> emb) {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+            if (it->hash == hash && it->width == width && it->height == height && it->rows == rows) {
+                it->embeddings = std::move(emb);
+                entries_.splice(entries_.end(), entries_, it);
+                return;
+            }
+        }
+        while (entries_.size() >= kMaxEntries) entries_.pop_front();
+        entries_.push_back(ImgEmbEntry{hash, width, height, rows, std::move(emb)});
+    }
+
+private:
+    std::mutex mu_;
+    std::list<ImgEmbEntry> entries_;
+};
+
+ImgEmbCache& img_emb_cache() {
+    static ImgEmbCache c;
+    return c;
+}
 
 template <class T> T read(std::istream& in) {
     T value;
@@ -284,18 +432,86 @@ bool probe_vision(const std::string& path, std::string& error) {
 }
 
 std::unique_ptr<VisionPrompt> encode_pictures(const std::string& shard, const std::string& path,
-                                              const std::vector<int32_t>& ids, std::string& error) {
+                                              const std::vector<int32_t>& ids, std::string& error,
+                                              VisionMode mode) {
     try {
         auto images = pictures(path, ids);
         int total = 0, n = static_cast<int>(ids.size());
-        for (const auto& image : images)
+        for (auto& image : images) {
+            image.content_hash = hash_image_content(shard, image.width, image.height, image.rgb);
             total += image.rows();
+        }
         auto result = std::make_unique<PicturePrompt>(n, total);
+        result->image_hashes.reserve(images.size());
+        for (const auto& image : images) {
+            result->image_hashes.push_back(ImageSpanHash{image.start, image.rows(), image.content_hash});
+        }
         std::vector<int> axes(size_t(n) * 3), indices(n, -1);
         result->image_mask.assign(n, 0);
         auto begin = std::chrono::steady_clock::now();
-        Weights weights(shard, true);
-        Encoder encoder{weights, {}};
+        const VisionMode resolved = resolve_vision_mode(mode);
+
+        // Plan 2 G4: check ImgEmbEntry LRU cache per image; only encode cache misses!
+        std::vector<float> all_host_rows(size_t(total) * output, 0.0f);
+        std::vector<std::size_t> miss_indices;
+        std::vector<int> img_row_off(images.size(), 0);
+        int cur_off = 0, cache_hits = 0;
+        for (std::size_t idx = 0; idx < images.size(); ++idx) {
+            img_row_off[idx] = cur_off;
+            const auto& p = images[idx];
+            std::vector<float> cached_emb;
+            if (img_emb_cache().lookup(p.content_hash, p.width, p.height, p.rows(), cached_emb) &&
+                cached_emb.size() == size_t(p.rows()) * output) {
+                std::memcpy(all_host_rows.data() + size_t(cur_off) * output,
+                            cached_emb.data(), cached_emb.size() * sizeof(float));
+                ++cache_hits;
+            } else {
+                miss_indices.push_back(idx);
+            }
+            cur_off += p.rows();
+        }
+
+        if (!miss_indices.empty()) {
+            if (resolved == VisionMode::Cpu) {
+                std::vector<CpuPictureInput> cpu_imgs;
+                cpu_imgs.reserve(miss_indices.size());
+                for (std::size_t idx : miss_indices) {
+                    const auto& p = images[idx];
+                    cpu_imgs.push_back(CpuPictureInput{p.width, p.height, p.rgb.data()});
+                }
+                std::vector<float> miss_rows;
+                if (!encode_pictures_cpu(shard, cpu_imgs, miss_rows, error)) {
+                    return nullptr;
+                }
+                std::size_t src_row = 0;
+                for (std::size_t idx : miss_indices) {
+                    const auto& p = images[idx];
+                    const std::size_t elems = size_t(p.rows()) * output;
+                    std::vector<float> one(miss_rows.begin() + (long)(src_row * output),
+                                           miss_rows.begin() + (long)(src_row * output + elems));
+                    std::memcpy(all_host_rows.data() + size_t(img_row_off[idx]) * output,
+                                one.data(), elems * sizeof(float));
+                    img_emb_cache().insert(p.content_hash, p.width, p.height, p.rows(), std::move(one));
+                    src_row += size_t(p.rows());
+                }
+            } else {
+                Weights weights(shard, true);
+                Encoder encoder{weights, {}};
+                for (std::size_t idx : miss_indices) {
+                    const auto& p = images[idx];
+                    const std::size_t elems = size_t(p.rows()) * output;
+                    Buffer<float> tmp(elems);
+                    encoder.image(p.rgb, p.width, p.height, tmp.ptr);
+                    std::vector<float> one(elems);
+                    check(cudaMemcpy(one.data(), tmp.ptr, elems * sizeof(float), cudaMemcpyDeviceToHost));
+                    std::memcpy(all_host_rows.data() + size_t(img_row_off[idx]) * output,
+                                one.data(), elems * sizeof(float));
+                    img_emb_cache().insert(p.content_hash, p.width, p.height, p.rows(), std::move(one));
+                }
+            }
+        }
+        result->rows.upload(all_host_rows.data(), all_host_rows.size());
+
         int i = 0, pos = 0, row = 0;
         auto text_until = [&](int end) {
             for (; i < end; ++i, ++pos)
@@ -303,7 +519,6 @@ std::unique_ptr<VisionPrompt> encode_pictures(const std::string& shard, const st
         };
         for (const auto& p : images) {
             text_until(p.start);
-            encoder.image(p.rgb, p.width, p.height, result->rows.ptr + size_t(row) * output);
             int cols = p.width / 32 + 1;
             for (int j = 0; j < p.rows(); ++j, ++i, ++row) {
                 axes[i] = pos;
@@ -319,8 +534,8 @@ std::unique_ptr<VisionPrompt> encode_pictures(const std::string& shard, const st
         result->indices.upload(indices.data(), indices.size());
         result->rope = {result->axes.ptr, n, pos - n};
         double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count();
-        std::fprintf(stderr, "HY4_FLASH_VISION encoded pictures=%zu rows=%d encode_s=%.3f format=gguf\n", images.size(),
-                     total, elapsed);
+        std::fprintf(stderr, "HY4_FLASH_VISION encoded pictures=%zu rows=%d cache_hits=%d encode_s=%.3f format=gguf backend=%s\n",
+                     images.size(), total, cache_hits, elapsed, vision_mode_name(resolved));
         return result;
     } catch (const std::exception& e) {
         error = e.what();

@@ -34,11 +34,7 @@ namespace hy4s {
 class SyPeerExperts {
 public:
     static bool xmx_overlap_optin() {
-        static const bool on = [] {
-            const char* v = std::getenv("STRATA_HY4_PEER_XMX");
-            return v != nullptr && std::strcmp(v, "1") == 0;
-        }();
-        return on;
+        return peer_xmx_overlap_on();
     }
     bool xmx_overlap_enabled() const { return active() && xmx_overlap_optin(); }
 

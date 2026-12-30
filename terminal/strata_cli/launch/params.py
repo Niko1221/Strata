@@ -228,6 +228,30 @@ def check_name(name: str, engine_flags: list[str] | None) -> str | None:
             + "It is kept as you typed it; a newer engine may know it, and this one may refuse to start with it.")
 
 
+def known_flags() -> list[str]:
+    """Known engine CLI flags used as a fallback for CLI `--set` spellchecking (#8069) when no engine binary is probed."""
+    flags = {
+        "--vram-reserve-mib", "--vram-reserve-later-mib", "--prefill", "--spec", "--spec-min-p",
+        "--spec-long-ctx", "--mtp", "--mtp-draft-vocab", "--mtp-q4", "--mtp-hnorm", "--batch-mtp",
+        "--kv", "--kv-resident", "--kv-grow", "--max-context", "--pool-workers", "--pool-cores",
+        "--expert-cache", "--resident-experts", "--resident-cpu-experts", "--mmap-experts",
+        "--resident-budget-gib", "--ram-keep-gib", "--batch", "--batch-groups", "--parallel",
+        "--draft", "--draft-model", "--draft-conf", "--draft-tap", "--draft-fallback",
+        "--vision", "--vision-mode", "--vision-tokens", "--prompt-cache-spread", "--prompt-cache-root",
+        "--conversation-cache-mib", "--conversation-cache-min-tokens", "--conversation-cache-min-free-mib",
+        "--conversation-spill-persist", "--suffix-draft", "--lookup-max-t", "--lookup-chain",
+        "--pcie-frac", "--adapt-async", "--adapt-swaps", "--adapt-every", "--deterministic",
+        "--no-prefill-borrow", "--ple-io", "--ple-gguf", "--skip-tau", "--cpu-coexec",
+        "--layer-split", "--peer-device", "--hy4-peer-device", "--vram-elastic", "--vram-segment-mib",
+    }
+    try:
+        from strata_control import tune_knobs, tuning
+        flags |= set(tuning.dimension_flags()) | set(tune_knobs.arm_flags())
+    except Exception:                                        # noqa: BLE001
+        pass
+    return sorted(flags)
+
+
 def flag_list(engine: str | Path | None) -> list[str] | None:
     """The engine's flags (the tuner's own read), or None when no engine can be run here."""
     if not engine:

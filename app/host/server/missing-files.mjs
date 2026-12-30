@@ -23,8 +23,8 @@ export function missingFilesError(model, names) {
   const list = names ?? [];
   const shown = list.slice(0, 4).join(', ') + (list.length > 4 ? ` and ${list.length - 4} more` : '');
   const error = new Error(list.length
-    ? `Some model files are missing: ${shown}. Use Download / repair to restore them.`
-    : 'Some model files are missing. Use Download / repair to restore them.');
+    ? `Some model files are missing: ${shown}. Open the model in Models and load it there to get them again.`
+    : 'Some model files are missing. Open the model in Models and load it there to get them again.');
   error.details = [list.length ? `Missing for ${model}: ${list.join(', ')}` : `Missing for ${model}: Strata could not tell which files`];
   return error;
 }

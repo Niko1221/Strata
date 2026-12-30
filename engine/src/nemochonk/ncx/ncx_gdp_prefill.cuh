@@ -1080,7 +1080,8 @@ static void launch_gdp_prefill_fused_impl(__nv_bfloat16* d_fused, __nv_bfloat16*
     k_gdp_save_halos<<<(QKV_C + 255) / 256, 256, 0, st>>>(d_fused, T, n_tiles, q_conv, k_conv, v_conv, halo);
     k_gdp_conv1d_silu_tiled_inplace<<<dim3((QKV_C + 127) / 128, n_tiles), 128, 0, st>>>(d_fused, conv_w, halo, T);
     if (g_probe) g_probe("g_conv");
-    static const int scan_mode = std::getenv("NCX_GDP_SCAN") ? std::atoi(std::getenv("NCX_GDP_SCAN")) : 0;
+    static const char* scan_env = std::getenv("NCX_GDP_SCAN");
+    static const int scan_mode = scan_env ? std::atoi(scan_env) : 0;
 #if !defined(STRATA_USE_HIP)
     static int s_sm_major[16] = {};
     if (s_sm_major[dev] == 0) {
@@ -1103,7 +1104,8 @@ static void launch_gdp_prefill_fused_impl(__nv_bfloat16* d_fused, __nv_bfloat16*
     } else
 #else
     (void)wy_ws; (void)wy_ws_bytes;
-    if (scan_mode == 0 && hip_grouped_arch_gen() == 10) {  // RDNA2: the chunk's system in registers; NCX_GDP_SCAN=2 = k_gdp_scan_prompt
+    static const bool scan_wave_off = scan_env && (scan_mode == 0 || scan_mode == 2);
+    if (!scan_wave_off && scan_mode != 1 && hip_grouped_arch_gen() >= 10) {  // RDNA2/3/3.5/4: register-resident chunk scan; NCX_GDP_SCAN=0|2 = k_gdp_scan_prompt
         k_gdp_scan_wave<<<dim3(H, 8), 128, 0, st>>>(d_fused, A_log, dt_bias, ssm, d_o, T, H, decay_lower_bound);
     } else
 #endif

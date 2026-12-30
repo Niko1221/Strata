@@ -10,7 +10,7 @@
 # building for a pre-Ampere arch would produce a binary that runs and is wrong about its own performance, which is
 # the worst of both outcomes.
 cmake_minimum_required(VERSION 3.24)
-project(strata VERSION 0.1.94 LANGUAGES CXX)
+project(strata VERSION 0.1.98 LANGUAGES CXX)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/strata_geometry.cmake)   # -DSTRATA_GEOMETRY=<name>: the model shape the kernels are compiled for (default flash_next, no flag added)
 # The build is cut by backend (cleanup 5.4): each file below only DEFINES macros (strata_<part>()), which run here, in this scope, at the place their
 # block used to be - so this file reads in the order the old single CMakeLists.txt evaluated.
@@ -560,6 +560,11 @@ if(STRATA_BUILD_TESTS)
   add_executable(split_rules_test tests/program/split_rules_test.cpp)
   target_include_directories(split_rules_test PRIVATE include)
   add_test(NAME split_rules_test COMMAND split_rules_test)
+
+  # N7: structured start summary, health warnings, and DONE/BDONE key=value telemetry formatting (header-only, no GPU)
+  add_executable(telemetry_test tests/program/telemetry_test.cpp)
+  target_include_directories(telemetry_test PRIVATE include)
+  add_test(NAME telemetry_test COMMAND telemetry_test)
 
   # #3797: the out-of-memory report at start (per card free/total, the largest other programs): the text is a pure
   # function; the driver query (NVML, loaded at run time) is only checked to be safe to call. No GPU needed.
@@ -1232,6 +1237,22 @@ if(STRATA_NATIVE_EXPERTS)
                              ENVIRONMENT "Q4KQ_PARITY_EMBD=2048;Q4KQ_PARITY_FF=512")
       endforeach()
     endforeach()
+    # N2: all 27 missing K-build (18) + Unsloth/other (9) + 2 C1 expert (gate/up, down) quant-pair tests at Qwen4 geometry (2048/512)
+    set(_strata_q4_missing_pairs
+        q2_0/q2_0 q2_0/q2_k q2_0/q3_k q2_0/q4_k
+        q2_k/q2_k q2_k/q3_k q2_k/iq4_xs
+        q3_k/q2_0 q3_k/q2_k q3_k/q3_k q3_k/q4_k q3_k/iq4_xs
+        q4_k/q4_k q4_k/iq4_xs
+        q5_k/q2_k
+        iq4_xs/q3_k iq4_xs/q4_k iq4_xs/iq4_xs
+        iq3_s/iq4_xs iq4_xs/q5_k q4_k/q5_k q4_k/q6_k q5_k/q5_k q5_k/q6_k q6_k/q6_k q8_0/q8_0 iq2_xxs/iq1_s
+        iq3_xxs/iq4_xs iq3_s/q4_k)
+    foreach(_pair ${_strata_q4_missing_pairs})
+      string(REPLACE "/" "_" _pname "${_pair}")
+      add_test(NAME native_expert_parity_q4k_${_pname} COMMAND native_expert_parity --synthetic ${_pair})
+      set_tests_properties(native_expert_parity_q4k_${_pname} PROPERTIES TIMEOUT 300
+                           ENVIRONMENT "Q4KQ_PARITY_EMBD=2048;Q4KQ_PARITY_FF=512")
+    endforeach()
     add_executable(native_dense_types_parity src/kernels/native_dense_types_parity.cpp)
     target_include_directories(native_dense_types_parity PRIVATE ${_strata_gpu_include_directories})
     target_link_libraries(native_dense_types_parity PRIVATE strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
@@ -1424,6 +1445,55 @@ if(STRATA_BUILD_TESTS)
     target_compile_options(runtime_policy_test PRIVATE -UNDEBUG)
   endif()
   add_test(NAME runtime_policy_test COMMAND runtime_policy_test)
+  add_executable(backend_provider_test src/core/backend_provider_test.cpp)
+  target_include_directories(backend_provider_test PRIVATE include src)
+  target_compile_features(backend_provider_test PRIVATE cxx_std_17)
+  add_test(NAME backend_provider_test COMMAND backend_provider_test)
+  add_executable(hip_provider_test src/core/hip_provider_test.cpp)
+  target_include_directories(hip_provider_test PRIVATE include src)
+  target_compile_features(hip_provider_test PRIVATE cxx_std_17)
+  add_test(NAME hip_provider_test COMMAND hip_provider_test)
+  add_executable(metal_provider_test src/core/metal_provider_test.cpp)
+  target_include_directories(metal_provider_test PRIVATE include src)
+  target_compile_features(metal_provider_test PRIVATE cxx_std_17)
+  add_test(NAME metal_provider_test COMMAND metal_provider_test)
+  add_executable(sycl_provider_test src/core/sycl_provider_test.cpp)
+  target_include_directories(sycl_provider_test PRIVATE include src)
+  target_compile_features(sycl_provider_test PRIVATE cxx_std_17)
+  add_test(NAME sycl_provider_test COMMAND sycl_provider_test)
+  add_executable(engine_builder_test src/core/engine_builder_test.cpp)
+  target_include_directories(engine_builder_test PRIVATE include src)
+  target_compile_features(engine_builder_test PRIVATE cxx_std_17)
+  add_test(NAME engine_builder_test COMMAND engine_builder_test)
+  add_executable(model_family_registry_test src/core/model_family_registry_test.cpp)
+  target_include_directories(model_family_registry_test PRIVATE include)
+  target_compile_features(model_family_registry_test PRIVATE cxx_std_17)
+  add_test(NAME model_family_registry_test COMMAND model_family_registry_test)
+  add_executable(qwen4_nvfp4_e2e_cpu_test tests/core/qwen4_nvfp4_e2e_cpu_test.cpp)
+  target_include_directories(qwen4_nvfp4_e2e_cpu_test PRIVATE include src)
+  target_link_libraries(qwen4_nvfp4_e2e_cpu_test PRIVATE strata_quant)
+  target_compile_features(qwen4_nvfp4_e2e_cpu_test PRIVATE cxx_std_17)
+  add_test(NAME qwen4_nvfp4_e2e_cpu_test COMMAND qwen4_nvfp4_e2e_cpu_test)
+  add_executable(prefill_workspace_plan_test tests/core/prefill_workspace_plan_test.cpp)
+  target_include_directories(prefill_workspace_plan_test PRIVATE include src)
+  target_compile_features(prefill_workspace_plan_test PRIVATE cxx_std_17)
+  add_test(NAME prefill_workspace_plan_test COMMAND prefill_workspace_plan_test)
+  add_executable(prefill_dispatch_plan_test tests/core/prefill_dispatch_plan_test.cpp)
+  target_include_directories(prefill_dispatch_plan_test PRIVATE include src)
+  target_compile_features(prefill_dispatch_plan_test PRIVATE cxx_std_17)
+  add_test(NAME prefill_dispatch_plan_test COMMAND prefill_dispatch_plan_test)
+  add_executable(prefill_moe_runner_test tests/core/prefill_moe_runner_test.cpp)
+  target_include_directories(prefill_moe_runner_test PRIVATE include src)
+  target_compile_features(prefill_moe_runner_test PRIVATE cxx_std_17)
+  add_test(NAME prefill_moe_runner_test COMMAND prefill_moe_runner_test)
+  add_executable(speculative_controller_test tests/core/speculative_controller_test.cpp)
+  target_include_directories(speculative_controller_test PRIVATE include src)
+  target_compile_features(speculative_controller_test PRIVATE cxx_std_17)
+  add_test(NAME speculative_controller_test COMMAND speculative_controller_test)
+  add_executable(window_width_graph_bank_test tests/core/window_width_graph_bank_test.cpp)
+  target_include_directories(window_width_graph_bank_test PRIVATE include src)
+  target_compile_features(window_width_graph_bank_test PRIVATE cxx_std_17)
+  add_test(NAME window_width_graph_bank_test COMMAND window_width_graph_bank_test)
 endif()
 
 # ---- strata-nemochonk: Mistral 5 NemoChonk-Nano-95B / Flash-422B native engine (src/nemochonk, CUDA + AVX2) ----

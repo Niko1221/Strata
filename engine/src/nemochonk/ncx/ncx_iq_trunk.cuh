@@ -193,16 +193,20 @@ inline void launch_gemv_iq_q8_impl(int code, const uint8_t* raw, const __nv_bflo
     dispatch_code<OutT>(code, raw, s.xq, s.xd, M, N, K, N, 0, y, st);
 }
 
-// Single-launch fused 6-way GDP w_in for R4 (Q, K, V, Gate) + BF16 (Decay, Beta) with K=3072 (12 SBs) and M=1..4/8!
-// Eliminates 4 separate GEMV launches + tail waves; stages 1024-elem Q8_1 tiles in shared memory across all 8 warps.
+// Single-launch fused 6-way GDP w_in for ANY GGUF IQ/Q4_K/Q8_0/R4 codecs (Q, K, V, Gate) + BF16 (Decay, Beta) with K%1024==0 and M=1..4/8!
+// Eliminates 4 separate GEMV launches + tail waves across ALL 32 GDP layers (including mixed Q4_K/Q8_0/IQ4_XS/R4 & raw IQ2_XXS).
 template <int CODE, int MT>
-__device__ __forceinline__ void gdp_r4_tile(const uint8_t* __restrict__ rowp, int sb0, int lane, int M,
+__device__ __forceinline__ void gdp_iq_tile(const uint8_t* __restrict__ base, int lrow, int nsb, int sb0, int lane, int M,
                                             const int8_t (&s_xq)[MT][1024], const float2 (&s_xd)[MT][32],
                                             float (&acc)[MT]) {
+    constexpr int SBB = (CODE == DC_IQ1_S) ? 50 : (CODE == DC_IQ1_M) ? 56 : (CODE == DC_IQ2_XXS) ? 66 : (CODE == DC_IQ2_XS) ? 74 :
+                        (CODE == DC_IQ2_S) ? 82 : (CODE == DC_IQ3_XXS) ? 98 : (CODE == DC_IQ3_S) ? 110 :
+                        (CODE == DC_IQ4_XS) ? 136 : (CODE == DC_Q4_K) ? 144 : (CODE == DC_Q8_0) ? 272 : 144;
+    const uint8_t* rowp = base + (size_t)lrow * (size_t)nsb * (size_t)SBB;
     #pragma unroll
     for (int u = 0; u < 4; ++u) {
         IqLaneW w;
-        iq_decode_lane<CODE>(rowp + (size_t)(sb0 + u) * 144u, lane, w);
+        iq_decode_lane<CODE>(rowp + (size_t)(sb0 + u) * (size_t)SBB, lane, w);
         #pragma unroll
         for (int m = 0; m < MT; ++m) {
             if (m < M) acc[m] += iq_lane_dot_q8<CODE>(w, s_xq[m] + u * 256, s_xd[m] + u * 8, lane);
@@ -211,7 +215,7 @@ __device__ __forceinline__ void gdp_r4_tile(const uint8_t* __restrict__ rowp, in
 }
 
 template <int MT>
-__global__ void __launch_bounds__(256) k_gdp_in_r4_fused(
+__global__ void __launch_bounds__(256) k_gdp_in_iq6_fused(
     int c0, const uint8_t* __restrict__ r0, int n0,
     int c1, const uint8_t* __restrict__ r1, int n1,
     int c2, const uint8_t* __restrict__ r2, int n2,
@@ -280,7 +284,6 @@ __global__ void __launch_bounds__(256) k_gdp_in_r4_fused(
 
     const int nsb  = K >> 8;
     const int nb32 = K >> 5;
-    const uint8_t* rowp = base + (size_t)lrow * (size_t)nsb * 144u;
 
     __shared__ __align__(16) int8_t s_xq[MT][1024];
     __shared__ __align__(16) float2 s_xd[MT][32];
@@ -304,12 +307,22 @@ __global__ void __launch_bounds__(256) k_gdp_in_r4_fused(
         __syncthreads();
 
         switch (code) {
-            case DC_R4_IQ3S_32:   gdp_r4_tile<DC_R4_IQ3S_32, MT>(rowp, sb0, lane, M, s_xq, s_xd, acc); break;
-            case DC_R4_IQ3XXS_32: gdp_r4_tile<DC_R4_IQ3XXS_32, MT>(rowp, sb0, lane, M, s_xq, s_xd, acc); break;
-            case DC_R4_IQ2_32:    gdp_r4_tile<DC_R4_IQ2_32, MT>(rowp, sb0, lane, M, s_xq, s_xd, acc); break;
-            case DC_R4_IQ1_32:    gdp_r4_tile<DC_R4_IQ1_32, MT>(rowp, sb0, lane, M, s_xq, s_xd, acc); break;
-            case DC_R4_IQ2_16:    gdp_r4_tile<DC_R4_IQ2_16, MT>(rowp, sb0, lane, M, s_xq, s_xd, acc); break;
-            case DC_R4_IQ1_16:    gdp_r4_tile<DC_R4_IQ1_16, MT>(rowp, sb0, lane, M, s_xq, s_xd, acc); break;
+            case DC_IQ1_S:        gdp_iq_tile<DC_IQ1_S, MT>(base, lrow, nsb, sb0, lane, M, s_xq, s_xd, acc); break;
+            case DC_IQ1_M:        gdp_iq_tile<DC_IQ1_M, MT>(base, lrow, nsb, sb0, lane, M, s_xq, s_xd, acc); break;
+            case DC_IQ2_XXS:      gdp_iq_tile<DC_IQ2_XXS, MT>(base, lrow, nsb, sb0, lane, M, s_xq, s_xd, acc); break;
+            case DC_IQ2_XS:       gdp_iq_tile<DC_IQ2_XS, MT>(base, lrow, nsb, sb0, lane, M, s_xq, s_xd, acc); break;
+            case DC_IQ2_S:        gdp_iq_tile<DC_IQ2_S, MT>(base, lrow, nsb, sb0, lane, M, s_xq, s_xd, acc); break;
+            case DC_IQ3_XXS:      gdp_iq_tile<DC_IQ3_XXS, MT>(base, lrow, nsb, sb0, lane, M, s_xq, s_xd, acc); break;
+            case DC_IQ3_S:        gdp_iq_tile<DC_IQ3_S, MT>(base, lrow, nsb, sb0, lane, M, s_xq, s_xd, acc); break;
+            case DC_IQ4_XS:       gdp_iq_tile<DC_IQ4_XS, MT>(base, lrow, nsb, sb0, lane, M, s_xq, s_xd, acc); break;
+            case DC_Q4_K:         gdp_iq_tile<DC_Q4_K, MT>(base, lrow, nsb, sb0, lane, M, s_xq, s_xd, acc); break;
+            case DC_Q8_0:         gdp_iq_tile<DC_Q8_0, MT>(base, lrow, nsb, sb0, lane, M, s_xq, s_xd, acc); break;
+            case DC_R4_IQ3S_32:   gdp_iq_tile<DC_R4_IQ3S_32, MT>(base, lrow, nsb, sb0, lane, M, s_xq, s_xd, acc); break;
+            case DC_R4_IQ3XXS_32: gdp_iq_tile<DC_R4_IQ3XXS_32, MT>(base, lrow, nsb, sb0, lane, M, s_xq, s_xd, acc); break;
+            case DC_R4_IQ2_32:    gdp_iq_tile<DC_R4_IQ2_32, MT>(base, lrow, nsb, sb0, lane, M, s_xq, s_xd, acc); break;
+            case DC_R4_IQ1_32:    gdp_iq_tile<DC_R4_IQ1_32, MT>(base, lrow, nsb, sb0, lane, M, s_xq, s_xd, acc); break;
+            case DC_R4_IQ2_16:    gdp_iq_tile<DC_R4_IQ2_16, MT>(base, lrow, nsb, sb0, lane, M, s_xq, s_xd, acc); break;
+            case DC_R4_IQ1_16:    gdp_iq_tile<DC_R4_IQ1_16, MT>(base, lrow, nsb, sb0, lane, M, s_xq, s_xd, acc); break;
             default: break;
         }
         __syncthreads();
@@ -375,7 +388,7 @@ __global__ void __launch_bounds__(256) k_gemv_bf16_pair_strided(
     }
 }
 
-// Fused 6-way GDP input for M=1..8: quantizes x[M, K] ONCE, then launches ALL 6 projections in ONE kernel when R4!
+// Fused 6-way GDP input for M=1..8: quantizes x[M, K] ONCE, then launches ALL 6 projections in ONE kernel across ALL IQ/Q4_K/Q8_0/R4 codecs!
 inline void launch_gdp_in_iq6_impl(
     const int codes[4], const uint8_t* const raws[4], const int ns[4],
     const __nv_bfloat16* w_decay, int n_decay, const __nv_bfloat16* w_beta, int n_beta,
@@ -383,16 +396,20 @@ inline void launch_gdp_in_iq6_impl(
     const int ld_y = ns[0] + ns[1] + ns[2] + ns[3] + n_decay + n_beta;
     TrunkSlot& s = slot_for(st);
     ncpdl::launch(k_iq_quant_act<false>, dim3(K / 128, M), dim3(32), 0, st, x, K, 0.0f, s.xq, s.xd);
+    static const bool mix_fuse = !std::getenv("NCX_IQ_GDP6_MIX") || std::atoi(std::getenv("NCX_IQ_GDP6_MIX")) != 0;
     const bool all_r4 = is_r4_iq_code(codes[0]) && is_r4_iq_code(codes[1]) &&
-                        is_r4_iq_code(codes[2]) && is_r4_iq_code(codes[3]) &&
-                        ((ns[0] | ns[1] | ns[2] | ns[3]) & 7) == 0 && (K & 1023) == 0;
-    if (all_r4) {
+                        is_r4_iq_code(codes[2]) && is_r4_iq_code(codes[3]);
+    const bool all_iq = is_gguf_iq_code(codes[0]) && is_gguf_iq_code(codes[1]) &&
+                        is_gguf_iq_code(codes[2]) && is_gguf_iq_code(codes[3]);
+    const bool can_fuse = (all_r4 || (mix_fuse && all_iq)) &&
+                          ((ns[0] | ns[1] | ns[2] | ns[3]) & 7) == 0 && (K & 1023) == 0;
+    if (can_fuse) {
         const dim3 grid((ld_y + 7) / 8);
-        if (M == 1)      ncpdl::launch(k_gdp_in_r4_fused<1>, grid, dim3(256), 0, st, codes[0], raws[0], ns[0], codes[1], raws[1], ns[1], codes[2], raws[2], ns[2], codes[3], raws[3], ns[3], w_decay, n_decay, w_beta, n_beta, x, s.xq, s.xd, M, K, dst);
-        else if (M == 2) ncpdl::launch(k_gdp_in_r4_fused<2>, grid, dim3(256), 0, st, codes[0], raws[0], ns[0], codes[1], raws[1], ns[1], codes[2], raws[2], ns[2], codes[3], raws[3], ns[3], w_decay, n_decay, w_beta, n_beta, x, s.xq, s.xd, M, K, dst);
-        else if (M == 3) ncpdl::launch(k_gdp_in_r4_fused<3>, grid, dim3(256), 0, st, codes[0], raws[0], ns[0], codes[1], raws[1], ns[1], codes[2], raws[2], ns[2], codes[3], raws[3], ns[3], w_decay, n_decay, w_beta, n_beta, x, s.xq, s.xd, M, K, dst);
-        else if (M == 4) ncpdl::launch(k_gdp_in_r4_fused<4>, grid, dim3(256), 0, st, codes[0], raws[0], ns[0], codes[1], raws[1], ns[1], codes[2], raws[2], ns[2], codes[3], raws[3], ns[3], w_decay, n_decay, w_beta, n_beta, x, s.xq, s.xd, M, K, dst);
-        else             ncpdl::launch(k_gdp_in_r4_fused<8>, grid, dim3(256), 0, st, codes[0], raws[0], ns[0], codes[1], raws[1], ns[1], codes[2], raws[2], ns[2], codes[3], raws[3], ns[3], w_decay, n_decay, w_beta, n_beta, x, s.xq, s.xd, M, K, dst);
+        if (M == 1)      ncpdl::launch(k_gdp_in_iq6_fused<1>, grid, dim3(256), 0, st, codes[0], raws[0], ns[0], codes[1], raws[1], ns[1], codes[2], raws[2], ns[2], codes[3], raws[3], ns[3], w_decay, n_decay, w_beta, n_beta, x, s.xq, s.xd, M, K, dst);
+        else if (M == 2) ncpdl::launch(k_gdp_in_iq6_fused<2>, grid, dim3(256), 0, st, codes[0], raws[0], ns[0], codes[1], raws[1], ns[1], codes[2], raws[2], ns[2], codes[3], raws[3], ns[3], w_decay, n_decay, w_beta, n_beta, x, s.xq, s.xd, M, K, dst);
+        else if (M == 3) ncpdl::launch(k_gdp_in_iq6_fused<3>, grid, dim3(256), 0, st, codes[0], raws[0], ns[0], codes[1], raws[1], ns[1], codes[2], raws[2], ns[2], codes[3], raws[3], ns[3], w_decay, n_decay, w_beta, n_beta, x, s.xq, s.xd, M, K, dst);
+        else if (M == 4) ncpdl::launch(k_gdp_in_iq6_fused<4>, grid, dim3(256), 0, st, codes[0], raws[0], ns[0], codes[1], raws[1], ns[1], codes[2], raws[2], ns[2], codes[3], raws[3], ns[3], w_decay, n_decay, w_beta, n_beta, x, s.xq, s.xd, M, K, dst);
+        else             ncpdl::launch(k_gdp_in_iq6_fused<8>, grid, dim3(256), 0, st, codes[0], raws[0], ns[0], codes[1], raws[1], ns[1], codes[2], raws[2], ns[2], codes[3], raws[3], ns[3], w_decay, n_decay, w_beta, n_beta, x, s.xq, s.xd, M, K, dst);
         return;
     }
     int off = 0;
@@ -456,6 +473,70 @@ inline bool try_launch_decode_r4(int code, const uint8_t* src, int n_sb, OutT* o
         case DC_R4_IQ1_32:    k_decode_r4_mat<DC_R4_IQ1_32, OutT><<<grid, 256, 0, st>>>(src, n_sb, out); return true;
         case DC_R4_IQ2_16:    k_decode_r4_mat<DC_R4_IQ2_16, OutT><<<grid, 256, 0, st>>>(src, n_sb, out); return true;
         case DC_R4_IQ1_16:    k_decode_r4_mat<DC_R4_IQ1_16, OutT><<<grid, 256, 0, st>>>(src, n_sb, out); return true;
+        default: return false;
+    }
+}
+
+// P18: Single-pass R4 -> (int8_t wq[N, K], float wsc[N, K/64]) decoder for direct INT8 Tensor Core prompt GEMM.
+// 1 warp = 1 superblock (256 weights = 4 x 64-weight blocks); 8 consecutive lanes cover 64 contiguous weights.
+template <int CODE>
+__global__ void __launch_bounds__(256) k_decode_r4_to_q8_64(
+    const uint8_t* __restrict__ src, int n_sb, int8_t* __restrict__ wq, float* __restrict__ wsc) {
+    const int sb_idx = (blockIdx.x * 8) + (threadIdx.x >> 5);
+    if (sb_idx >= n_sb) return;
+    const int lane = threadIdx.x & 31;
+    const int ib = lane >> 2;
+    const int sub = lane & 3;
+    const uint8_t* sb = src + (size_t)sb_idx * 144u;
+    const float d_sup = *reinterpret_cast<const float*>(sb);
+    const uint8_t scb = sb[4 + ib];
+    const uint32_t raw = *reinterpret_cast<const uint32_t*>(sb + 16 + ib * 16 + sub * 4);
+    const uint32_t w0 = iq_decode_r4_nib4<CODE>(raw);
+    const uint32_t w1 = iq_decode_r4_nib4<CODE>(raw >> 16);
+    float s0, s1;
+    if constexpr (CODE == DC_R4_IQ2_16 || CODE == DC_R4_IQ1_16) {
+        s0 = d_sup * static_cast<float>(1 + 2 * static_cast<int>(scb & 0x0Fu));
+        s1 = d_sup * static_cast<float>(1 + 2 * static_cast<int>(scb >> 4));
+    } else {
+        s0 = d_sup * static_cast<float>(static_cast<int>(scb));
+        s1 = s0;
+    }
+    float v0[4], v1[4];
+    float amax = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        v0[k] = s0 * static_cast<float>(static_cast<int8_t>((w0 >> (8 * k)) & 0xFFu));
+        v1[k] = s1 * static_cast<float>(static_cast<int8_t>((w1 >> (8 * k)) & 0xFFu));
+        amax = fmaxf(amax, fmaxf(fabsf(v0[k]), fabsf(v1[k])));
+    }
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+    const float sc64 = (amax > 0.0f) ? (amax * (1.0f / 127.0f)) : 0.0f;
+    const float inv  = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    uint32_t p0 = 0u, p1 = 0u;
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        int q0 = max(-127, min(127, __float2int_rn(v0[k] * inv)));
+        int q1 = max(-127, min(127, __float2int_rn(v1[k] * inv)));
+        p0 |= (static_cast<uint32_t>(q0 & 0xFF) << (8 * k));
+        p1 |= (static_cast<uint32_t>(q1 & 0xFF) << (8 * k));
+    }
+    int8_t* dst0 = wq + (size_t)sb_idx * 256 + ib * 32 + sub * 4;
+    *reinterpret_cast<uint32_t*>(dst0) = p0;
+    *reinterpret_cast<uint32_t*>(dst0 + 16) = p1;
+    if ((lane & 7) == 0) wsc[(size_t)sb_idx * 4 + (lane >> 3)] = sc64;
+}
+
+inline bool try_launch_decode_r4_q8_64(int code, const uint8_t* src, int n_sb, int8_t* wq, float* wsc, cudaStream_t st) {
+    const unsigned grid = static_cast<unsigned>((n_sb + 7) / 8);
+    switch (code) {
+        case DC_R4_IQ3S_32:   k_decode_r4_to_q8_64<DC_R4_IQ3S_32><<<grid, 256, 0, st>>>(src, n_sb, wq, wsc); return true;
+        case DC_R4_IQ3XXS_32: k_decode_r4_to_q8_64<DC_R4_IQ3XXS_32><<<grid, 256, 0, st>>>(src, n_sb, wq, wsc); return true;
+        case DC_R4_IQ2_32:    k_decode_r4_to_q8_64<DC_R4_IQ2_32><<<grid, 256, 0, st>>>(src, n_sb, wq, wsc); return true;
+        case DC_R4_IQ1_32:    k_decode_r4_to_q8_64<DC_R4_IQ1_32><<<grid, 256, 0, st>>>(src, n_sb, wq, wsc); return true;
+        case DC_R4_IQ2_16:    k_decode_r4_to_q8_64<DC_R4_IQ2_16><<<grid, 256, 0, st>>>(src, n_sb, wq, wsc); return true;
+        case DC_R4_IQ1_16:    k_decode_r4_to_q8_64<DC_R4_IQ1_16><<<grid, 256, 0, st>>>(src, n_sb, wq, wsc); return true;
         default: return false;
     }
 }
