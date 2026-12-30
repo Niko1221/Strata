@@ -1284,6 +1284,42 @@ struct WinPlan {
 }  // namespace
 
 // ------------------------------------------------------------------ the model
+#if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+// Opt-in DS4_CUDA_STACK_BYTES (default 0 = untouched): strict unsigned decimal parser clamped to [64, 65536] B.
+static size_t ds4_cuda_stack_bytes_env() {
+    const char* s = std::getenv("DS4_CUDA_STACK_BYTES");
+    if (s == nullptr || *s == '\0') return 0;
+    size_t v = 0;
+    for (const char* p = s; *p != '\0'; ++p) {
+        if (*p < '0' || *p > '9') return 0;
+        if (v > 65536) return 65536;
+        v = v * 10 + (size_t) (*p - '0');
+    }
+    if (v == 0) return 0;
+    if (v < 64) return 64;
+    if (v > 65536) return 65536;
+    return v;
+}
+static void ds4_apply_cuda_stack_limit(int dev_id, size_t target_bytes) {
+    if (target_bytes == 0) return;
+    size_t fr0 = 0, tot0 = 0, fr1 = 0, tot1 = 0, cur = 0, after = 0;
+    (void) cudaDeviceGetLimit(&cur, cudaLimitStackSize);
+    (void) cudaMemGetInfo(&fr0, &tot0);
+    const cudaError_t e = cudaDeviceSetLimit(cudaLimitStackSize, target_bytes);
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "ds4: CUDA%d DS4_CUDA_STACK_BYTES=%zu ignored: %s\n",
+                     dev_id, target_bytes, cudaGetErrorString(e));
+        (void) cudaGetLastError();
+        return;
+    }
+    (void) cudaDeviceGetLimit(&after, cudaLimitStackSize);
+    (void) cudaMemGetInfo(&fr1, &tot1);
+    const double delta_mib = ((double) fr1 - (double) fr0) / (1024.0 * 1024.0);
+    std::fprintf(stderr, "ds4: CUDA%d cudaLimitStackSize %zu -> %zu B (req %zu B, free %+.1f MiB)\n",
+                 dev_id, cur, after, target_bytes, delta_mib);
+}
+#endif
+
 struct Model::Impl {
     Options o;
     Pack pk;
@@ -3081,6 +3117,9 @@ struct Model::Impl {
             Dev& d = devs[i];
             d.id = ids[i];
             CK(cudaSetDevice(d.id));
+#if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+            ds4_apply_cuda_stack_limit(d.id, ds4_cuda_stack_bytes_env());
+#endif
             CK(cudaStreamCreateWithFlags(&d.st, cudaStreamNonBlocking));
             CK(cudaEventCreateWithFlags(&d.ev, cudaEventDisableTiming));
             CK(cudaEventCreateWithFlags(&d.ev2, cudaEventDisableTiming));
@@ -3097,6 +3136,9 @@ struct Model::Impl {
                 PeerDev& pd = peer_devs[pi];
                 pd.d.id = peer_ids[pi];
                 CK(cudaSetDevice(pd.d.id));
+#if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+                ds4_apply_cuda_stack_limit(pd.d.id, ds4_cuda_stack_bytes_env());
+#endif
                 CK(cudaStreamCreateWithFlags(&pd.d.st, cudaStreamNonBlocking));
                 CK(cudaEventCreateWithFlags(&pd.d.ev, cudaEventDisableTiming));
                 CK(cudaEventCreateWithFlags(&pd.d.ev2, cudaEventDisableTiming));
