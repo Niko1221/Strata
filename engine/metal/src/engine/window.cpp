@@ -1505,7 +1505,7 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
                 if (freed < ask) freed += w->st_->shed_prompt_band();
             }
             if (freed == 0 && !w->stream_) {
-                w->resident_purge();
+                resident_purge();
                 freed += strata::gpu::purge_device_allocations(64u << 10);
             }
             return freed;
@@ -3938,10 +3938,13 @@ bool Window::stream_arena(std::string& err) {
         const bool strp_ok = !(no_strp && no_strp[0] != '\0' && no_strp[0] != '0');
         const std::string data_dir = strata_metal::resource(nullptr, "data", STRATA_METAL_DATA_DEFAULT);
         const std::string q4_strp = data_dir + "/qwen4_strp_ranks.bin";
-        if (strp_ok && std::FILE* tf = std::fopen(q4_strp.c_str(), "rb")) {
-            std::fclose(tf);
-            prof = q4_strp;
-        } else {
+        if (strp_ok) {
+            if (std::FILE* tf = std::fopen(q4_strp.c_str(), "rb")) {
+                std::fclose(tf);
+                prof = q4_strp;
+            }
+        }
+        if (prof.empty()) {
             prof = data_dir + "/expert-profile.bin";
         }
     }
