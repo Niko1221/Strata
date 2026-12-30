@@ -3703,5 +3703,7 @@
   "s9010f": "El objetivo está en pausa. Escribe /goal resume para continuar.",
   "s9010g": "No se pudo leer el objetivo, así que lo pausé. Escribe /goal resume para continuar.",
   "s9010h": "Tus propias reglas son demasiado largas para este modelo. Lee los primeros {0} de {1} caracteres y se le indica dónde está el resto.",
-  "s9010i": "Las reglas de {0} son demasiado largas para este modelo. Lee los primeros {1} de {2} caracteres y se le indica dónde está el resto."
+  "s9010i": "Las reglas de {0} son demasiado largas para este modelo. Lee los primeros {1} de {2} caracteres y se le indica dónde está el resto.",
+  "s9010j": "El sistema no permitió que Strata ejecutara o accediera a los archivos del motor.",
+  "s9010k": "Comprueba los permisos de archivos y las opciones de montaje de tus carpetas de Strata y de modelos, y vuelve a intentarlo."
 }

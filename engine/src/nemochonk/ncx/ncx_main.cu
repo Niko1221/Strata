@@ -576,7 +576,8 @@ struct Engine {
         const int need = std::min(max_ctx, tokens);
         bool need_grow = false;
         for (const auto& l : L) {
-            if (l.mixer == 2 && l.dsa.kv_stream.lazy_host && need > l.dsa.kv_stream.pinned_cells) {
+            if (l.mixer == 2 && l.dsa.kv_stream.lazy_host &&
+                (need > l.dsa.kv_stream.pinned_cells || l.dsa.kv_stream.flush_pending_)) {
                 need_grow = true;
                 break;
             }
@@ -590,12 +591,13 @@ struct Engine {
         if (st3) CK(cudaStreamSynchronize(st3));
         if (stc) CK(cudaStreamSynchronize(stc));
         bool grew = false;
+        bool need_flush = false;
         size_t total_pinned = 0;
         for (auto& l : L) {
             if (l.mixer != 2 || !l.dsa.kv_stream.lazy_host) continue;
             const int before = l.dsa.kv_stream.pinned_cells;
-            if (need > before) {
-                if (!l.dsa.kv_stream.ensure_host_pinned(need)) {
+            if (need > before || l.dsa.kv_stream.flush_pending_) {
+                if (!l.dsa.kv_stream.ensure_host_pinned(need, /*verify_uva=*/false, &need_flush)) {
                     std::fprintf(stderr, "[kv] lazy host KV pin failed at %d tokens\n", need);
                     if (fatal) std::exit(5);
                     return false;
@@ -603,6 +605,16 @@ struct Engine {
                 if (l.dsa.kv_stream.pinned_cells > before) grew = true;
             }
             total_pinned += l.dsa.kv_stream.pinned_host_bytes();
+        }
+        if (need_flush) {
+            if (!ncx::kv_hip_flush_tlb()) {
+                std::fprintf(stderr, "[kv] lazy host KV GPU TLB flush failed at %d tokens\n", need);
+                if (fatal) std::exit(5);
+                return false;
+            }
+            for (auto& l : L) {
+                if (l.mixer == 2 && l.dsa.kv_stream.lazy_host) l.dsa.kv_stream.mark_flushed();
+            }
         }
         if (grew) {
             kv_stream_host_bytes = total_pinned;
@@ -1193,8 +1205,16 @@ struct Engine {
         if (!elastic_kv) return;
         // the attention / indexer kernels read whole split-KV tiles past the last valid position (masked): map a margin of rows (4096-row rounding + 8192), never past the reserved range
         const int upto_m = std::min(max_ctx, ((upto + 4095) / 4096) * 4096 + 8192);
+        bool need_flush = false;
         for (size_t i = 0; i < ekv.size(); ++i) {
-            if (!ekv[i].ensure(std::min((size_t)upto_m * ekv_bpt[i], ekv[i].reserved_bytes()))) { std::fprintf(stderr, "elastic KV: cannot map memory for %d tokens\n", upto_m); std::exit(2); }
+            if (!ekv[i].ensure(std::min((size_t)upto_m * ekv_bpt[i], ekv[i].reserved_bytes()), &need_flush)) { std::fprintf(stderr, "elastic KV: cannot map memory for %d tokens\n", upto_m); std::exit(2); }
+        }
+        if (need_flush) {
+            if (!ncx::ElasticBuf::flush_tlb()) {
+                std::fprintf(stderr, "elastic KV: cannot flush GPU TLB after remap for %d tokens\n", upto_m);
+                std::exit(2);
+            }
+            for (auto& b : ekv) b.mark_flushed();
         }
         size_t tot = 0;
         for (auto& b : ekv) tot += b.mapped_bytes();
@@ -3673,22 +3693,28 @@ void Engine::setup_experts() {
                 const double win_pin_cap = avail_gib >= 36.0 ? 22.0 : 14.0;
                 if (ram_budget_gib > win_pin_cap) ram_budget_gib = win_pin_cap;
             }
-#elif defined(STRATA_USE_HIP)
-            // Linux AMDGPU/TTM limits total pinned GTT pages via /sys/module/ttm/parameters/pages_limit (4 KiB pages).
-            // Cap auto pinned RAM to 85% of that limit so hipHostMalloc never stalls on Linux AMD hosts (overflow uses pageable RAM).
-            {
-                std::ifstream tf("/sys/module/ttm/parameters/pages_limit");
-                uint64_t pages = 0;
-                if (tf >> pages && pages > 0 && pages < (1ull << 48)) {
-                    const double ttm_cap_gib = 0.85 * (double)pages * 4096.0 / 1073741824.0;
-                    if (ram_budget_gib > ttm_cap_gib) {
-                        std::fprintf(stderr, "[ncx] Linux HIP TTM pages_limit: capping auto pinned RAM %.2f -> %.2f GiB\n", ram_budget_gib, ttm_cap_gib);
-                        ram_budget_gib = ttm_cap_gib;
-                    }
-                }
-            }
 #endif
         }
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+        // Linux AMDGPU/TTM limits total pinned GTT/userptr pages via /sys/module/ttm/parameters/pages_limit (4 KiB pages).
+        // Enforce 85% ceiling (reserving full streamed-KV host headroom when kv_stream_on) for both auto and explicit
+        // --ram-gib so pinned experts + lazy host KV never oversubscribe TTM (#12264); overflow stays in pageable RAM.
+        if (ram_budget_gib > 0.0) {
+            std::ifstream tf("/sys/module/ttm/parameters/pages_limit");
+            uint64_t pages = 0;
+            if (tf >> pages && pages > 0 && pages < (1ull << 48)) {
+                const double kv_headroom_gib = kv_stream_on
+                    ? (8.0 * (double)max_ctx * (2.0 * (double)nc_kv_row_bytes(ATT_HD, kv_type) + 256.0) / 1073741824.0)
+                    : 0.0;
+                const double ttm_cap_gib = std::max(0.0, 0.85 * (double)pages * 4096.0 / 1073741824.0 - kv_headroom_gib);
+                if (ram_budget_gib > ttm_cap_gib) {
+                    std::fprintf(stderr, "[ncx] Linux HIP TTM pages_limit: capping pinned RAM %.2f -> %.2f GiB (kv headroom %.2f GiB; overflow -> pageable RAM)\n",
+                                 ram_budget_gib, ttm_cap_gib, kv_headroom_gib);
+                    ram_budget_gib = ttm_cap_gib;
+                }
+            }
+        }
+#endif
         uint64_t budget = (uint64_t)(ram_budget_gib * 1073741824.0);
         if (budget > 0) {
             // Back off cleanly if cudaHostAlloc / cudaMallocHost fails at the initial budget (e.g. OS pin ceiling / RLIMIT_MEMLOCK).
@@ -6244,6 +6270,14 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
                 cudaMemcpyAsync(static_cast<uint8_t*>(d.kv_stream.d_res_kc) + off_k, kv_stage.d_kc, rkb, cudaMemcpyDeviceToDevice, st);
                 cudaMemcpyAsync(static_cast<uint8_t*>(d.kv_stream.d_res_vc) + off_k, kv_stage.d_vc, rkb, cudaMemcpyDeviceToDevice, st);
             }
+        } else if (T > 1 && !d.kv_stream.hot_cache_engaged && p0 + T <= d.kv_stream.res_cells) {
+            // Prefix-mode multi-token append: write once to VRAM resident cache and bulk-DMA to pinned host RAM
+            // instead of issuing redundant uncached zero-copy PCIe kernel stores (#12264).
+            nc_kv_cache_append(d_dsa_k, d_dsa_v, d.kv_stream.d_res_kc, d.kv_stream.d_res_vc, p0, T, ATT_HD, st, kv_type);
+            const size_t off_k = (size_t)p0 * d.kv_stream.kv_rb;
+            const uint8_t* sk = static_cast<const uint8_t*>(d.kv_stream.d_res_kc) + off_k;
+            const uint8_t* sv = static_cast<const uint8_t*>(d.kv_stream.d_res_vc) + off_k;
+            d.kv_stream.copy_dev_to_host(p0, T, sk, sv, nullptr, st);
         } else {
             nc_kv_cache_append(d_dsa_k, d_dsa_v, d.kc, d.vc, p0, T, ATT_HD, st, kv_type);
             if (!d.kv_stream.hot_cache_engaged && p0 < d.kv_stream.res_cells) {
@@ -6272,6 +6306,11 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
                 const size_t off_ik = (size_t)p0 * 256u;
                 cudaMemcpyAsync(static_cast<uint8_t*>(d.kv_stream.d_res_ikc) + off_ik, kv_stage.d_ikc, (size_t)rT * 256u, cudaMemcpyDeviceToDevice, st);
             }
+        } else if (T > 1 && !d.kv_stream.hot_cache_engaged && p0 + T <= d.kv_stream.res_cells) {
+            nc_idx_k_cache_append(d_idx_kn, (bf16*)d.kv_stream.d_res_ikc, p0, T, IDX_HD, st);
+            const size_t off_ik = (size_t)p0 * 256u;
+            const uint8_t* sik = static_cast<const uint8_t*>(d.kv_stream.d_res_ikc) + off_ik;
+            d.kv_stream.copy_dev_to_host(p0, T, nullptr, nullptr, sik, st);
         } else {
             nc_idx_k_cache_append(d_idx_kn, d.ikc, p0, T, IDX_HD, st);
             if (!d.kv_stream.hot_cache_engaged && p0 < d.kv_stream.res_cells) {
