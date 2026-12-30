@@ -3081,7 +3081,15 @@ struct GlimmerEngine::Impl {
                                                : (64ull * kMiB);
                 size_t free_amp = 0, total_amp = 0;
                 if (cudaMemGetInfo(&free_amp, &total_amp) == cudaSuccess) {
-                    if (free_amp >= 3072ull * kMiB && w.tile_deq_pool_bytes < target_pool) {
+                    // 3..8 cards: the last one also holds the drafter and easily misses the 3 GiB.  A 64 MiB pool there cuts every product
+                    // into four times as many jobs and holds up all the cards, so give it the large one whenever the rest still fits.
+                    const uint64_t n_req = static_cast<uint64_t>(std::max(1, options.lanes));
+                    int n_layers = 0;
+                    for (const auto& lw : model.layers) n_layers += (lw.device == d);
+                    const uint64_t work = glimmer_card_work_bytes(plan, n_layers, kMaxChunk, d == model.num_gpus - 1);
+                    const bool fits = model.num_gpus > 2 &&
+                                      free_amp >= n_req * (work + target_pool) + plan.vram_safety_reserve_bytes;
+                    if ((free_amp >= 3072ull * kMiB || fits) && w.tile_deq_pool_bytes < target_pool) {
                         w.tile_deq_pool_bytes = target_pool;
                     } else if (free_amp >= 1024ull * kMiB && w.tile_deq_pool_bytes < 64ull * kMiB) {
                         w.tile_deq_pool_bytes = 64ull * kMiB;
@@ -3092,6 +3100,11 @@ struct GlimmerEngine::Impl {
             // the same prompt would give different words in different lanes.
             if (primary) w.tile_deq_pool_bytes = primary->ws[d].tile_deq_pool_bytes;
             w.tile_deq_panel_bytes = w.tile_deq_pool_bytes / 2u;
+            if (!primary && model.num_gpus > 2) {
+                size_t free_d = 0, total_d = 0;
+                (void)cudaMemGetInfo(&free_d, &total_d);
+                std::fprintf(stderr, "[glimmer] card %d: %zu MiB free before its buffers, unpack pool %zu MiB\n", d, free_d >> 20, w.tile_deq_pool_bytes >> 20);
+            }
             w.tile_deq_buf = w.alloc<uint8_t>(w.tile_deq_pool_bytes);
             if ((mxfp8::available(w.sm_major, w.sm_minor) || nvfp4lt::available(w.sm_major, w.sm_minor)) &&
                 use_fp8_prefill) {

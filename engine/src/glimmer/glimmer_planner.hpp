@@ -435,6 +435,13 @@ inline uint64_t estimate_swa_kv_bytes(int swa_ring_tokens, int parallel,
     return static_cast<uint64_t>(bytes + 0.5);
 }
 
+// What one request still allocates on a card after the weights: KV cache of its layers, scratch, and the drafter's buffers on the last card.
+inline uint64_t glimmer_card_work_bytes(const GlimmerPlacementPlan& plan, int n_layers, int chunk, bool last_card) noexcept {
+    return plan.global_kv_vram_bytes / kGlimmerGlobalLayers * static_cast<uint64_t>(std::min(n_layers, kGlimmerGlobalLayers)) +
+           plan.swa_kv_bytes / kGlimmerSwaLayers * static_cast<uint64_t>(n_layers) + estimate_prefill_scratch_bytes(chunk) +
+           (last_card ? 256ull * kMiB : 0ull);
+}
+
 // Computes the whole-PC placement plan without silently shrinking ctx or parallel.
 inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest& req) {
     GlimmerPlacementPlan plan;
