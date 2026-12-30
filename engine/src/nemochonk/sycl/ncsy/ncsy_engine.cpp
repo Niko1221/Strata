@@ -758,11 +758,22 @@ void Engine::load(const Opts& op) {
     exp_miss_cnt.assign(ents.size(), 0);
     exp_in_promo.assign(ents.size(), 0);
 
+    const bool grid_candidate = grid_bmg && !is_gguf && i8pf && !no_xmx && uniform_flags && g_multi_lc && !ents.empty() &&
+                                !std::getenv("NCSY_SIMPLE_MOE") && !std::getenv("NCSY_LCR1") && !std::getenv("NCSY_LCR2") &&
+                                !std::getenv("NCSY_FAKE_STAGE") && !std::getenv("NCSY_ABL");
+    // The last expert chunk can consume the entire pool budget. Leave
+    // space under the VRAM cap for the optional device copy table.
+    constexpr size_t stage_entries = 512;
+    constexpr size_t stage_bytes = stage_entries * sizeof(StageCopy);
+    const size_t room = vram_cap_bytes > tracked_bytes ? vram_cap_bytes - tracked_bytes : 0;
+    const bool reserve_stage = native_bmg && grid_candidate && room >= stage_bytes;
+
     if (!ents.empty() && budget > 0.1) {
         std::vector<int> order(ents.size());
         std::iota(order.begin(), order.end(), 0);
         std::stable_sort(order.begin(), order.end(), density_cmp);
-        const size_t bud = static_cast<size_t>(budget * 1073741824.0);
+        size_t bud = static_cast<size_t>(budget * 1073741824.0);
+        if (reserve_stage) bud = std::min(bud, room - stage_bytes);
 
         if (!is_gguf && i8pf && !no_xmx && !std::getenv("NCSY_NO_PP_POOL")) {
             int want_pp = (CH < 4096 && budget >= 14.0) ? 4096 : ((CH < 2048 && budget >= 7.0) ? 2048 : 0);
@@ -1235,9 +1246,7 @@ void Engine::load(const Opts& op) {
     // Only immutable device slots can change layout. In particular,
     // CPU workers, the promotion clock and the borrowed arena all read
     // the ordinary pack layout. Do not change any of their inputs.
-    pinned_grid = grid_bmg && !is_gguf && i8pf && !no_xmx && uniform_flags && g_multi_lc && !ents.empty() &&
-                  !std::getenv("NCSY_SIMPLE_MOE") && !std::getenv("NCSY_LCR1") && !std::getenv("NCSY_LCR2") &&
-                  !std::getenv("NCSY_FAKE_STAGE") && !std::getenv("NCSY_ABL") && !n_file && !n_page;
+    pinned_grid = grid_candidate && !n_file && !n_page;
     if (pinned_grid) {
         auto supported = [](int code) { return code == C_E8P || code == C_S3K || code == C_MXFP4; };
         for (size_t i = 0; i < ents.size(); ++i) {
@@ -1280,11 +1289,11 @@ void Engine::load(const Opts& op) {
         try {
             auto release = [this](StageCopy* p) { sycl::free(p, q); };
             std::unique_ptr<StageCopy, decltype(release)> host(
-                native_bmg ? sycl::malloc_host<StageCopy>(512 * kPfring, q) : nullptr, release);
+                reserve_stage ? sycl::malloc_host<StageCopy>(stage_entries * kPfring, q) : nullptr, release);
             if (host) {
-                stage_list = sycl::aligned_alloc_device<StageCopy>(64, 512, q);
+                stage_list = sycl::aligned_alloc_device<StageCopy>(64, stage_entries, q);
                 if (stage_list) {
-                    tracked_bytes += 512 * sizeof(StageCopy);
+                    tracked_bytes += stage_bytes;
                     stage_host = host.release();
                 }
             }
