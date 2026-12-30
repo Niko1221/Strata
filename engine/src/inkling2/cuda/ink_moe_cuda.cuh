@@ -4554,44 +4554,82 @@ inline void launch_ink_moe_dispatch_only(
         static const int rco_tg = [] { const char* e = std::getenv("STRATA_INK_IQ_TG"); return e ? std::atoi(e) : 8; }();   // token groups per weight decode in the RCO tensor-core kernels
         static const unsigned rco_mask = [] { const char* e = std::getenv("STRATA_INK_IQ_TC_MASK"); return e ? (unsigned)std::strtoul(e, nullptr, 0) : 0x7Fu; }();
         const int skip_q80 = skip_tc ? (1 | (nl_tc_on ? 2 : 0) | (rco_tc_on ? 4 : 0) | (int)((rco_mask & 0x7Fu) << 8)) : 0;   // bit 0: Q8_0, bit 1: IQ4_NL, bit 2: the RCO types in bits 8..14
-        if (skip_q80) k_ink_moe_q80_tc<true><<<g_gu_tc, 128, 0, st>>>(sec4_base, experts, ws.tb, ws.xq_g32, nullptr, ws.h_f32);
-        if (skip_q80 & 2) k_ink_moe_q80_tc<true, 20><<<g_gu_tc, 128, 0, st>>>(sec4_base, experts, ws.tb, ws.xq_g32, nullptr, ws.h_f32);
-        if (skip_q80 & 4) {
-            if (rco_mask & 1u) launch_iq_tc<true, 16>(g_gu_tc, st, rco_tg, sec4_base, experts, ws.tb, ws.xq_g32, nullptr, ws.h_f32);
-            if (rco_mask & 2u) launch_iq_tc<true, 17>(g_gu_tc, st, rco_tg, sec4_base, experts, ws.tb, ws.xq_g32, nullptr, ws.h_f32);
-            if (rco_mask & 4u) launch_iq_tc<true, 18>(g_gu_tc, st, rco_tg, sec4_base, experts, ws.tb, ws.xq_g32, nullptr, ws.h_f32);
-            if (rco_mask & 8u) launch_iq_tc<true, 19>(g_gu_tc, st, rco_tg, sec4_base, experts, ws.tb, ws.xq_g32, nullptr, ws.h_f32);
-            if (rco_mask & 16u) launch_iq_tc<true, 21>(g_gu_tc, st, rco_tg, sec4_base, experts, ws.tb, ws.xq_g32, nullptr, ws.h_f32);
-            if (rco_mask & 32u) launch_iq_tc<true, 22>(g_gu_tc, st, rco_tg, sec4_base, experts, ws.tb, ws.xq_g32, nullptr, ws.h_f32);
+        bool gu_tc_done = false;
+        if (skip_q80 && info.gguf_gu_t != 0u) {
+            const uint32_t gt = info.gguf_gu_t;
+            if (gt == 8u) {
+                k_ink_moe_q80_tc<true><<<g_gu_tc, 128, 0, st>>>(sec4_base, experts, ws.tb, ws.xq_g32, nullptr, ws.h_f32);
+                gu_tc_done = true;
+            } else if ((skip_q80 & 2) && gt == 20u) {
+                k_ink_moe_q80_tc<true, 20><<<g_gu_tc, 128, 0, st>>>(sec4_base, experts, ws.tb, ws.xq_g32, nullptr, ws.h_f32);
+                gu_tc_done = true;
+            } else if (skip_q80 & 4) {
+                if (gt == 16u && (rco_mask & 1u))       { launch_iq_tc<true, 16>(g_gu_tc, st, rco_tg, sec4_base, experts, ws.tb, ws.xq_g32, nullptr, ws.h_f32); gu_tc_done = true; }
+                else if (gt == 17u && (rco_mask & 2u))  { launch_iq_tc<true, 17>(g_gu_tc, st, rco_tg, sec4_base, experts, ws.tb, ws.xq_g32, nullptr, ws.h_f32); gu_tc_done = true; }
+                else if (gt == 18u && (rco_mask & 4u))  { launch_iq_tc<true, 18>(g_gu_tc, st, rco_tg, sec4_base, experts, ws.tb, ws.xq_g32, nullptr, ws.h_f32); gu_tc_done = true; }
+                else if (gt == 19u && (rco_mask & 8u))  { launch_iq_tc<true, 19>(g_gu_tc, st, rco_tg, sec4_base, experts, ws.tb, ws.xq_g32, nullptr, ws.h_f32); gu_tc_done = true; }
+                else if (gt == 21u && (rco_mask & 16u)) { launch_iq_tc<true, 21>(g_gu_tc, st, rco_tg, sec4_base, experts, ws.tb, ws.xq_g32, nullptr, ws.h_f32); gu_tc_done = true; }
+                else if (gt == 22u && (rco_mask & 32u)) { launch_iq_tc<true, 22>(g_gu_tc, st, rco_tg, sec4_base, experts, ws.tb, ws.xq_g32, nullptr, ws.h_f32); gu_tc_done = true; }
+            }
+        }
+        if (!gu_tc_done) {
+            if (skip_q80) k_ink_moe_q80_tc<true><<<g_gu_tc, 128, 0, st>>>(sec4_base, experts, ws.tb, ws.xq_g32, nullptr, ws.h_f32);
+            if (skip_q80 & 2) k_ink_moe_q80_tc<true, 20><<<g_gu_tc, 128, 0, st>>>(sec4_base, experts, ws.tb, ws.xq_g32, nullptr, ws.h_f32);
+            if (skip_q80 & 4) {
+                if (rco_mask & 1u) launch_iq_tc<true, 16>(g_gu_tc, st, rco_tg, sec4_base, experts, ws.tb, ws.xq_g32, nullptr, ws.h_f32);
+                if (rco_mask & 2u) launch_iq_tc<true, 17>(g_gu_tc, st, rco_tg, sec4_base, experts, ws.tb, ws.xq_g32, nullptr, ws.h_f32);
+                if (rco_mask & 4u) launch_iq_tc<true, 18>(g_gu_tc, st, rco_tg, sec4_base, experts, ws.tb, ws.xq_g32, nullptr, ws.h_f32);
+                if (rco_mask & 8u) launch_iq_tc<true, 19>(g_gu_tc, st, rco_tg, sec4_base, experts, ws.tb, ws.xq_g32, nullptr, ws.h_f32);
+                if (rco_mask & 16u) launch_iq_tc<true, 21>(g_gu_tc, st, rco_tg, sec4_base, experts, ws.tb, ws.xq_g32, nullptr, ws.h_f32);
+                if (rco_mask & 32u) launch_iq_tc<true, 22>(g_gu_tc, st, rco_tg, sec4_base, experts, ws.tb, ws.xq_g32, nullptr, ws.h_f32);
+            }
         }
         static const int spec_on = [] { const char* e = std::getenv("STRATA_INK_GGUF_SPEC"); return !(e && e[0] == '0'); }();
-        if (gmt == 1) {
-            launch_gu_gguf_spec<1>(g_gu, st, spec_on ? info.gguf_gu_t : 0u, sec4_base, experts, ws.tb, ws.xq_g32, x_f32, ws.h_f32, skip_q80);
-        } else if (gmt == 2) {
-            launch_gu_gguf_spec<2>(g_gu, st, spec_on ? info.gguf_gu_t : 0u, sec4_base, experts, ws.tb, ws.xq_g32, x_f32, ws.h_f32, skip_q80);
-        } else if (gmt == 4) {
-            k_ink_moe_gu_gguf_dp4a<4><<<g_gu, 128, 0, st>>>(sec4_base, experts, ws.tb, ws.xq_g32, x_f32, ws.h_f32, skip_q80);
-        } else if (gmt == 8) {
-            k_ink_moe_gu_gguf_dp4a<8><<<g_gu, 128, 0, st>>>(sec4_base, experts, ws.tb, ws.xq_g32, x_f32, ws.h_f32, skip_q80);
-        } else {
-            k_ink_moe_gu_gguf_dp4a<16><<<g_gu, 128, 0, st>>>(sec4_base, experts, ws.tb, ws.xq_g32, x_f32, ws.h_f32, skip_q80);
+        if (!gu_tc_done) {
+            if (gmt == 1) {
+                launch_gu_gguf_spec<1>(g_gu, st, spec_on ? info.gguf_gu_t : 0u, sec4_base, experts, ws.tb, ws.xq_g32, x_f32, ws.h_f32, skip_q80);
+            } else if (gmt == 2) {
+                launch_gu_gguf_spec<2>(g_gu, st, spec_on ? info.gguf_gu_t : 0u, sec4_base, experts, ws.tb, ws.xq_g32, x_f32, ws.h_f32, skip_q80);
+            } else if (gmt == 4) {
+                k_ink_moe_gu_gguf_dp4a<4><<<g_gu, 128, 0, st>>>(sec4_base, experts, ws.tb, ws.xq_g32, x_f32, ws.h_f32, skip_q80);
+            } else if (gmt == 8) {
+                k_ink_moe_gu_gguf_dp4a<8><<<g_gu, 128, 0, st>>>(sec4_base, experts, ws.tb, ws.xq_g32, x_f32, ws.h_f32, skip_q80);
+            } else {
+                k_ink_moe_gu_gguf_dp4a<16><<<g_gu, 128, 0, st>>>(sec4_base, experts, ws.tb, ws.xq_g32, x_f32, ws.h_f32, skip_q80);
+            }
         }
         ink_moe_mark(4);
         const int nblk_h = P * (kInkInter / 32);
         k_ink_quant_q8_1_g32<<<(nblk_h + 7) / 8, 256, 0, st>>>(ws.h_f32, ws.hq_g32, P, kInkInter);
-        if (skip_q80) k_ink_moe_q80_tc<false><<<g_dn_tc, 128, 0, st>>>(sec4_base, experts, ws.tb, ws.hq_g32, ws.topk_w, ws.y_pair);
-        if (skip_q80 & 2) launch_iq_tc<false, 20>(g_dn_tc, st, rco_tg, sec4_base, experts, ws.tb, ws.hq_g32, ws.topk_w, ws.y_pair);
-        if ((skip_q80 & 4) && (rco_mask & 64u)) launch_iq_tc<false, 42>(g_dn_tc, st, rco_tg, sec4_base, experts, ws.tb, ws.hq_g32, ws.topk_w, ws.y_pair);
-        if (gmt == 1) {
-            launch_dn_gguf_spec<1>(g_dn, st, spec_on ? info.gguf_dn_t : 0u, sec4_base, experts, ws.tb, ws.hq_g32, ws.h_f32, ws.topk_w, ws.y_pair, skip_q80);
-        } else if (gmt == 2) {
-            launch_dn_gguf_spec<2>(g_dn, st, spec_on ? info.gguf_dn_t : 0u, sec4_base, experts, ws.tb, ws.hq_g32, ws.h_f32, ws.topk_w, ws.y_pair, skip_q80);
-        } else if (gmt == 4) {
-            k_ink_moe_dn_gguf_dp4a<4><<<g_dn, 128, 0, st>>>(sec4_base, experts, ws.tb, ws.hq_g32, ws.h_f32, ws.topk_w, ws.y_pair, skip_q80);
-        } else if (gmt == 8) {
-            k_ink_moe_dn_gguf_dp4a<8><<<g_dn, 128, 0, st>>>(sec4_base, experts, ws.tb, ws.hq_g32, ws.h_f32, ws.topk_w, ws.y_pair, skip_q80);
-        } else {
-            k_ink_moe_dn_gguf_dp4a<16><<<g_dn, 128, 0, st>>>(sec4_base, experts, ws.tb, ws.hq_g32, ws.h_f32, ws.topk_w, ws.y_pair, skip_q80);
+        bool dn_tc_done = false;
+        if (skip_q80 && info.gguf_dn_t != 0u) {
+            const uint32_t dt = info.gguf_dn_t;
+            if (dt == 8u) {
+                k_ink_moe_q80_tc<false><<<g_dn_tc, 128, 0, st>>>(sec4_base, experts, ws.tb, ws.hq_g32, ws.topk_w, ws.y_pair);
+                dn_tc_done = true;
+            } else if ((skip_q80 & 2) && dt == 20u) {
+                launch_iq_tc<false, 20>(g_dn_tc, st, rco_tg, sec4_base, experts, ws.tb, ws.hq_g32, ws.topk_w, ws.y_pair);
+                dn_tc_done = true;
+            } else if ((skip_q80 & 4) && (rco_mask & 64u) && dt == 42u) {
+                launch_iq_tc<false, 42>(g_dn_tc, st, rco_tg, sec4_base, experts, ws.tb, ws.hq_g32, ws.topk_w, ws.y_pair);
+                dn_tc_done = true;
+            }
+        }
+        if (!dn_tc_done) {
+            if (skip_q80) k_ink_moe_q80_tc<false><<<g_dn_tc, 128, 0, st>>>(sec4_base, experts, ws.tb, ws.hq_g32, ws.topk_w, ws.y_pair);
+            if (skip_q80 & 2) launch_iq_tc<false, 20>(g_dn_tc, st, rco_tg, sec4_base, experts, ws.tb, ws.hq_g32, ws.topk_w, ws.y_pair);
+            if ((skip_q80 & 4) && (rco_mask & 64u)) launch_iq_tc<false, 42>(g_dn_tc, st, rco_tg, sec4_base, experts, ws.tb, ws.hq_g32, ws.topk_w, ws.y_pair);
+            if (gmt == 1) {
+                launch_dn_gguf_spec<1>(g_dn, st, spec_on ? info.gguf_dn_t : 0u, sec4_base, experts, ws.tb, ws.hq_g32, ws.h_f32, ws.topk_w, ws.y_pair, skip_q80);
+            } else if (gmt == 2) {
+                launch_dn_gguf_spec<2>(g_dn, st, spec_on ? info.gguf_dn_t : 0u, sec4_base, experts, ws.tb, ws.hq_g32, ws.h_f32, ws.topk_w, ws.y_pair, skip_q80);
+            } else if (gmt == 4) {
+                k_ink_moe_dn_gguf_dp4a<4><<<g_dn, 128, 0, st>>>(sec4_base, experts, ws.tb, ws.hq_g32, ws.h_f32, ws.topk_w, ws.y_pair, skip_q80);
+            } else if (gmt == 8) {
+                k_ink_moe_dn_gguf_dp4a<8><<<g_dn, 128, 0, st>>>(sec4_base, experts, ws.tb, ws.hq_g32, ws.h_f32, ws.topk_w, ws.y_pair, skip_q80);
+            } else {
+                k_ink_moe_dn_gguf_dp4a<16><<<g_dn, 128, 0, st>>>(sec4_base, experts, ws.tb, ws.hq_g32, ws.h_f32, ws.topk_w, ws.y_pair, skip_q80);
+            }
         }
         ink_moe_mark(5);
     }
