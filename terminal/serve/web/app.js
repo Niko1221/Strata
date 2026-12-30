@@ -726,9 +726,11 @@ function renderConvCache(c) {
   if (c.enabled) {
     $("cc-slots-text").textContent = `${fmt(c.parked)} / ${fmt(c.slots)}`;
     $("cc-slots-bar").style.width = pct(c.parked, c.slots);
-    const budget = c.budget_mib * 1048576;
-    $("cc-mem-text").textContent = `${gb(c.bytes)} / ${gb(budget)} GB`;
-    $("cc-mem-bar").style.width = pct(c.bytes, budget);
+    const budget = c.budget_mib > 0 ? c.budget_mib * 1048576 : null;
+    $("cc-mem-text").textContent = budget ? `${gb(c.bytes)} / ${gb(budget)} GB` : `${gb(c.bytes)} GB`;
+    const memoryBar = $("cc-mem-bar");
+    memoryBar.parentElement.hidden = !budget;
+    memoryBar.style.width = pct(c.bytes, budget);
   }
   $("cc-sum").textContent = c.requests ? `${fmt(c.requests_reused)} of ${fmt(c.requests)} requests reused part of their prompt` : "";
   const share = c.prompt_tokens ? ` (${fmt((100 * c.reused_tokens) / c.prompt_tokens)}% of all prompt tokens)` : "";

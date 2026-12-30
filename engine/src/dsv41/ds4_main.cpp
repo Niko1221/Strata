@@ -741,7 +741,6 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         ram = disk = 0;
         for (const Slot& s : slots) (s.data ? ram : disk) += 1;
     };
-    // the folder's conversations (their .bin; a .meta beside each is a few KB: identity and tokens)
     // One snapshot per state change for ConvCacheLog. A restore keeps the slot. The budget caps
     // the folder, not RAM. Count live payloads without scanning the filesystem or rounding to GB.
     size_t slot_parks = 0, slot_restores = 0, slot_evictions = 0, slot_writes = 0, slot_reads = 0;
@@ -763,6 +762,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                      (unsigned long long) disk_bytes, (unsigned long long) slot_budget,
                      slot_parks, slot_restores, slot_evictions, slot_writes, slot_reads);
     };
+    // the folder's conversations (their .bin; a .meta beside each is a few KB: identity and tokens)
     const auto slot_folder_bytes = [&]() {
         uint64_t total = 0;
         std::error_code ec;
