@@ -166,6 +166,13 @@ void Engine::moe_early_finish(int lid, int Tn) {
 
     // Kick off CPU miss compute NOW so it runs completely in parallel with GPU mixer + shared + Tier 0/1 experts!
     if (nm_cpu > 0) {
+        // A separate index event means ev_route already copied the inputs.
+        // Otherwise fetch only the span assigned to CPU workers, in token order.
+        if (!em.has_ev_idx) {
+            const size_t start = static_cast<size_t>(cpu_p[0] / 10) * 768;
+            const size_t end = static_cast<size_t>(cpu_p[nm_cpu - 1] / 10 + 1) * 768;
+            qc.memcpy(zin_h + start, zin + start, (end - start) * sizeof(float)).wait_and_throw();
+        }
         for (int t = 0; t < Tn; ++t) {
             if (need_rot1[t]) {
                 std::memcpy(em.z_rot[t], zin_h + static_cast<size_t>(t) * 768, 768 * sizeof(float));
