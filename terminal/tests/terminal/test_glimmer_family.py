@@ -154,6 +154,11 @@ def test_primary_unsloth_quants_and_vision_device_rule():
     assert fam.vision_device(32, choice="cpu") == "cpu"
 
 
+def test_glimmer_kind_extra_prompt_tokens_forwards_patch_count_and_info():
+    from serve import glimmer_kind, muse_kind
+    assert glimmer_kind.extra_prompt_tokens([], patch_count=3, info=None) == muse_kind.extra_prompt_tokens([], patch_count=3, info=None)
+
+
 def test_mcp_catalog_pictures_and_cli_integration(tmp_path, monkeypatch):
     import importlib.util
     from strata_control import pictures
@@ -214,3 +219,106 @@ def test_packaging_glimmer_dry_run_all_platforms():
         assert pl["program"] == ("strata-glimmer.exe" if plat.startswith("windows") else "strata-glimmer")
         assert "--shape" in pl["package"] and "glimmer" in pl["package"]
         assert B.BUILD_ID_RE.match(pl["build_id"])
+
+
+def test_install_glimmer_multi_gpu_writes_gpu_list_matching_gpus_2(tmp_path, monkeypatch):
+    # #10990: multi-GPU install_glimmer must write cfg["gpu"] as a list matching --gpus 2
+    # so serve/server_parts/engines.child_env exposes both cards via CUDA_VISIBLE_DEVICES.
+    import json
+    import types
+    import setup as S
+    from serve import server as serve_mod
+    from serve.server_parts import engines
+
+    home_dir = tmp_path / "home"
+    data_dir = tmp_path / "data"
+    eng_dir = tmp_path / "eng"
+    model_file = tmp_path / "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf"
+    tok_dir = tmp_path / "tok"
+    home_dir.mkdir()
+    data_dir.mkdir()
+    eng_dir.mkdir()
+    tok_dir.mkdir()
+    model_file.write_bytes(b"GGUF")
+
+    monkeypatch.setattr(S, "home", lambda: home_dir)
+    monkeypatch.setattr(S, "data_folder_for", lambda a: (data_dir, False))
+    monkeypatch.setattr(S, "pip_install", lambda *a, **k: None)
+    monkeypatch.setattr(S, "engine_step", lambda *a, **k: (None, eng_dir, {}, [], a[1], "none"))
+    monkeypatch.setattr(S, "glimmer_fetch", lambda *a, **k: model_file)
+    monkeypatch.setattr(S, "glimmer_fetch_optional", lambda *a, **k: None)
+    monkeypatch.setattr(S, "glimmer_tokenizer_dir", lambda *a, **k: tok_dir)
+    monkeypatch.setattr(S, "write_run_script", lambda *a, **k: home_dir / "run.bat")
+    monkeypatch.setattr(S, "say", lambda *a, **k: None)
+    monkeypatch.setattr(S, "ok", lambda *a, **k: None)
+    monkeypatch.setattr(S, "step", lambda *a, **k: None)
+
+    cards = [
+        {"index": 0, "name": "RTX 3050 Ti", "vram_gb": 4.0, "arch": "86"},
+        {"index": 1, "name": "RTX 5060 Ti", "vram_gb": 16.0, "arch": "120"},
+        {"index": 2, "name": "RTX 4060 Ti", "vram_gb": 16.0, "arch": "89"},
+    ]
+    monkeypatch.setattr(S, "gpus", lambda: cards)
+
+    a = types.SimpleNamespace(
+        model="GSQ-RCO-IQ3_XXS", context=65536, parallel=1, kv="auto", vision="no",
+        vision_mode=None, mtp="off", effort=None, yes=True, gpu=None, host=None,
+        api_key=None, browser=False, backend=None, gguf_dir=None, models_dir=str(data_dir / "models"),
+        tag=None,
+    )
+    gpu = {**cards[2], "count": 3}
+
+    # Case 1: int index list [2, 1] (as passed by setup.main())
+    rc = S.install_glimmer(a, "glimmer", gpu, False, [], None, [2, 1], 8080, 64.0, None)
+    assert rc == 0
+    cfg_files = list(home_dir.glob("strata-*.json"))
+    assert len(cfg_files) == 1
+    cfg = json.loads(cfg_files[0].read_text(encoding="utf-8"))
+    assert "--gpus" in cfg["args"] and cfg["args"][cfg["args"].index("--gpus") + 1] == "2"
+    assert cfg["gpu"] == [2, 1]
+    assert cfg["gpu_order"] == "as_given"
+    assert cfg["gpus_asked"] is True
+    assert engines.gpu_list(cfg) == [2, 1]
+    env = serve_mod.child_env(cfg)
+    assert env["CUDA_VISIBLE_DEVICES"] == "2,1"
+
+    # Case 2: single GPU on multi-GPU host keeps scalar index
+    cfg_files[0].unlink()
+    rc = S.install_glimmer(a, "glimmer", gpu, False, [], None, [], 8080, 64.0, None)
+    assert rc == 0
+    cfg1 = json.loads(list(home_dir.glob("strata-*.json"))[0].read_text(encoding="utf-8"))
+    assert "--gpus" not in cfg1["args"]
+    assert cfg1["gpu"] == 2
+    assert engines.gpu_list(cfg1) == [2]
+
+
+def test_glimmer_slot_cache_mib_forwarding(tmp_path):
+    exe_with = tmp_path / "strata-glimmer"
+    exe_with.write_bytes(b"\x7fELF ... --slot-cache-mib ... end")
+    exe_without = tmp_path / "strata-glimmer-old"
+    exe_without.write_bytes(b"\x7fELF ... old binary ... end")
+
+    cfg = {"arch": fam.ARCH, "slot_cache_mib": 2048, "args": ["--model", "m.gguf"]}
+    # Supported binary receives --slot-cache-mib 2048
+    out = glimmer_kind.engine_args(cfg, str(exe_with), announce=False)
+    assert out == ["--model", "m.gguf", "--slot-cache-mib", "2048"]
+    # Older binary without flag is untouched
+    assert glimmer_kind.engine_args(cfg, str(exe_without), announce=False) == ["--model", "m.gguf"]
+    # Explicit CLI arg wins over runconfig key
+    cfg_exp = {"arch": fam.ARCH, "slot_cache_mib": 2048, "args": ["--model", "m.gguf", "--slot-cache-mib", "512"]}
+    assert glimmer_kind.engine_args(cfg_exp, str(exe_with), announce=False) == [
+        "--model", "m.gguf", "--slot-cache-mib", "512"
+    ]
+    # Zero / bool / non-int ignored
+    for bad in (0, -1, True, "1024", None):
+        c = {"arch": fam.ARCH, "args": ["--model", "m.gguf"]}
+        if bad is not None:
+            c["slot_cache_mib"] = bad
+        assert glimmer_kind.engine_args(c, str(exe_with), announce=False) == ["--model", "m.gguf"]
+    # glimmer_fit.launch_plan forwards slot_cache_mib when > 0
+    m = tmp_path / "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf"
+    m.write_bytes(b"GGUF")
+    lp = fit.launch_plan(m, 24.0, 64.0, slot_cache_mib=4096, vision=False)
+    assert lp[lp.index("--slot-cache-mib") + 1] == "4096"
+    lp_off = fit.launch_plan(m, 24.0, 64.0, slot_cache_mib=0, vision=False)
+    assert "--slot-cache-mib" not in lp_off

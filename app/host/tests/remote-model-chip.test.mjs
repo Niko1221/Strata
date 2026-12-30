@@ -43,16 +43,20 @@ test('with nothing picked and nothing loaded the line is shown for typed text or
 });
 
 test('a local model or a ready native instance alone is also a model to chat with', () => {
+  assert.equal(hasModelToChat({ remote: null, remoteSelected: true, localLoaded: { id: 'x' }, nativeReady: true }), false);
   assert.equal(hasModelToChat({ remote: null, localLoaded: { id: 'x' }, nativeReady: false }), true);
   assert.equal(hasModelToChat({ remote: null, localLoaded: null, nativeReady: true }), true);
 });
 
 test('the composer and the sidebar chip use the shared helpers', () => {
   const chat = src('screens/Chat.tsx'), side = src('app/Sidebar.tsx');
-  assert.ok(chat.includes('hasModelToChat({ remote: chosenRemote(remoteProviders, remotePick), localLoaded: loaded,'), 'the composer asks the picked API model itself');
+  assert.ok(chat.includes('const connection = chosenRemote(remoteProviders, remotePick);'));
+  assert.ok(!chat.includes('className="composer-destination"'), 'omits redundant external API destination banner inside chat');
+  assert.ok(chat.includes('hasModelToChat({ remote: connection, localLoaded: loaded,'), 'the composer asks the picked API model itself');
   assert.ok(chat.includes('showNoModelHint({ streaming, canChat,'), 'the line uses the helper');
+  assert.ok(side.includes('<NavLink route="models"'), 'the idle sidebar has one Models link');
   assert.ok(side.includes('const remoteChosen = !current && !nativeCurrent ? chosenRemote(remoteProviders, remoteChoice) : null;'));
-  assert.ok(side.includes('remoteChosen?.model.name ?? tr(\'No model loaded\')'), 'the chip names the picked model');
-  assert.ok(side.includes('remoteChosen?.connection.name ?? tr(\'View model versions\')'), 'and the connection under it');
+  assert.ok(side.includes('remoteChosen?.model.name ?? tr(\'Models\')'), 'the chip names the picked model');
+  assert.ok(side.includes('remoteChosen?.connection.name ?? tr(\'Browse models\')'), 'and the connection under it');
   assert.ok(side.includes("!current && !nativeCurrent && !remoteChosen ? 'No model loaded'"), 'the status is not "No model loaded" then');
 });

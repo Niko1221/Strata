@@ -77,7 +77,6 @@ std::vector<std::pair<std::string, std::string>> arch_default_env(const char* gc
         t.push_back({"STRATA_SMALL_UNR", "3"});
         t.push_back({"STRATA_GR_Q32_G", "2"});
         t.push_back({"STRATA_GR_Q8_PFS", "1"});
-        if (windows) t.push_back({"GPU_ENABLE_PAL_SDMA", "1"});
         return t;
     }
 #if defined(STRATA_HIP_GFX1150)
@@ -183,19 +182,15 @@ bool igpu_prompt_defaults_arch(const char* gcn_arch) {
            strata::kernels::gfx_arch_is(gcn_arch, "gfx1151");
 }
 
-bool igpu_prompt_set_enabled(const char* gcn_arch, bool windows) {
+bool igpu_prompt_set_enabled(const char* gcn_arch, bool windows, bool halo_active) {
     const char* off = std::getenv("STRATA_IGPU_DEFAULTS");
     if (off != nullptr && off[0] == '0') return false;
     const char* e = std::getenv("STRATA_IGPU_PROMPT_SET");
     if (e != nullptr && e[0] == '1') return true;
     if (e != nullptr && e[0] == '0') return false;
-    // 0.2.8: Strix Halo (gfx1151) gets the matrix-core prompt set on Windows by default.  Measured on the strix box
-    // (Qwen3.8-Flash-Next IQ3_S, engine 0.1.52, ids prompts of 4,095 / 8,191 tokens, interleaved pairs, one engine at a
-    // time): 4K 690 -> 1,090 and 8K 785 -> 1,183 on the f-024-strix-pp branch (0.2.3 engine, the same switches as
-    // environment variables), i.e. x1.58 / x1.51; the first-token KL against the accepted HC_Q8 bar was 0.0088 mean
-    // (0.0228 allowed), top-1 the same on every prompt.  Linux gfx1151 stays opt-in until it is measured there; gfx1103
-    // keeps its own rule below.
-    if ((windows || halo_q4_fast()) && strata::kernels::gfx_arch_is(gcn_arch, "gfx1151")) return true;
+    // 0.2.8 / #9633: Strix Halo (gfx1151) gets the matrix-core prompt set on Windows and whenever STRATA_HALO_Q4 is active
+    // on Linux (including exact mode STRATA_HALO_Q4_EXACT=1 used for .strata tiers).
+    if ((windows || halo_active) && strata::kernels::gfx_arch_is(gcn_arch, "gfx1151")) return true;
 #if defined(STRATA_HIP_GFX1150)
     // 0.2.34 (GFX1150, builds with gfx1150 only): the Radeon 890M on Windows gets the matrix-core prompt set by default.  Measured on the
     // 890M (EVO-X1, Qwen4-35B-A3B Compact v3 on the main strata, 3 rotated rounds): prompt 163.6 / 156.4 -> 349.2 / 341.5 tok/s at 4K / 16K
@@ -204,6 +199,10 @@ bool igpu_prompt_set_enabled(const char* gcn_arch, bool windows) {
     if (windows && strata::kernels::gfx_arch_is(gcn_arch, "gfx1150")) return true;
 #endif
     return kIgpuPromptSetDefaultOn && !windows && strata::kernels::gfx_arch_is(gcn_arch, "gfx1103");
+}
+
+bool igpu_prompt_set_enabled(const char* gcn_arch, bool windows) {
+    return igpu_prompt_set_enabled(gcn_arch, windows, halo_q4_active());
 }
 
 bool igpu_uma_arena_default(const char* gcn_arch, bool integrated, bool windows, bool on) {
@@ -238,15 +237,10 @@ bool igpu_fused_prompt_default(const char* gcn_arch, bool integrated, bool windo
     return igpu_prompt_defaults_arch(gcn_arch);
 }
 
-std::vector<std::pair<std::string, std::string>> igpu_default_env(const char* gcn_arch, bool integrated) {
+std::vector<std::pair<std::string, std::string>> igpu_default_env(const char* gcn_arch, bool integrated, bool win, bool halo_active) {
     std::vector<std::pair<std::string, std::string>> t;
     if (!integrated || !igpu_prompt_defaults_arch(gcn_arch)) return t;
-#if defined(_WIN32)
-    const bool win = true;
-#else
-    const bool win = false;
-#endif
-    if (!igpu_prompt_set_enabled(gcn_arch, win)) return t;
+    if (!igpu_prompt_set_enabled(gcn_arch, win, halo_active)) return t;
     // Measured on a Radeon 780M (gfx1103, P2006, Q2_0, notes-153-igpu.md / notes-148-amd.md): prompts 109.5 -> 214.7 tok/s
     // with the first four, 233 with HC_UPMIX, decode unchanged.  Dense projections are 63% of a prompt's GPU time there.
     t = {
@@ -254,12 +248,12 @@ std::vector<std::pair<std::string, std::string>> igpu_default_env(const char* gc
         {"STRATA_PF_GEMM", "1"},       // the prompt's FP16 projections on the 128 x 256 WMMA GEMM
         {"STRATA_PA_FAST", "1"},       // the prompt attention with single FP16 q and p
         {"STRATA_SELECT_WMMA", "1"},   // the block scorer on matrix cores
+        {"STRATA_SELECT_ALT_MIN_TOKENS", "28672"},
         {"STRATA_HC_UPMIX", "1"},      // the hyper-connection up projection with its epilogue
     };
-    // gfx1151 (Strix Halo) on Windows: SELECT_WMMA is in since 0.2.9 (x1.008 at 8K, x1.037 at 32K, x1.077 at 64K), and PF_FUSED (the
-    // fused int8 gate/up prompt experts, #136) measured x1.12 there and joins the set.  The 780M and the 890M keep the
-    // table above exactly as measured on them.
-    if ((win || halo_q4_fast()) && strata::kernels::gfx_arch_is(gcn_arch, "gfx1151")) {
+    // gfx1151 (Strix Halo) on Windows or Linux with STRATA_HALO_Q4 active (including exact mode, #9633): full 14-switch
+    // matrix-core prompt & Wave32 decode table.  The 780M and the 890M keep the table above exactly as measured on them.
+    if ((win || halo_active) && strata::kernels::gfx_arch_is(gcn_arch, "gfx1151")) {
         t = {
             {"STRATA_HIP_WMMA", "1"},
             {"STRATA_PF_GEMM", "1"},
@@ -269,6 +263,7 @@ std::vector<std::pair<std::string, std::string>> igpu_default_env(const char* gc
             {"STRATA_PF_FUSED", "1"},
             {"STRATA_SELECT_WMMA", "1"},   // 0.2.9: the block scorer on matrix cores; not bitwise (about 10 of 2,051 selected cells flip at the cutoff
                                            // for queries past ~5K tokens), x1.008 at 8K, x1.037 at 32K, x1.077 at 64K (STRIX-Q-RESULTS.md)
+            {"STRATA_SELECT_ALT_MIN_TOKENS", "28672"},
             // 0.2.19 (RDNA3 Wave-2): upgrade gfx1151 Windows prompt experts to native_h11p_kernel (STRATA_PF_F16=2, 128-tok FP16 WMMA),
             // cover Q5_K/Q8_0 layers with STRATA_PF_P1A_L2=1, and enable Wave32 WMMA DFlash2 (2.78x) + rdna_gr/rdna_mmvq (HIP_FAST_DEC=1).
             // Live Strix Halo IQ3_S: +7.5% decode (62.68 -> 67.41 tps), +2.9% pp4k, +1.7% pp8k, +7.6% short pp, KL 4.2e-11..7.6e-7, top1 EXACT.
@@ -283,6 +278,15 @@ std::vector<std::pair<std::string, std::string>> igpu_default_env(const char* gc
         };
     }
     return t;
+}
+
+std::vector<std::pair<std::string, std::string>> igpu_default_env(const char* gcn_arch, bool integrated) {
+#if defined(_WIN32)
+    const bool win = true;
+#else
+    const bool win = false;
+#endif
+    return igpu_default_env(gcn_arch, integrated, win, halo_q4_active());
 }
 
 static void set_default(const std::pair<std::string, std::string>& kv) {
@@ -375,6 +379,9 @@ std::vector<std::pair<std::string, std::string>> launch_default_env(const char* 
     const char* off = g12 ? std::getenv("STRATA_GFX12_DEFAULTS") : std::getenv("STRATA_GFX1151_DEFAULTS");
     if (off != nullptr && off[0] == '0') return t;
     t = {{"STRATA_VERIFY_ASYNC_LAUNCH", "1"}};
+    // #10781: gfx12 on Windows dies in amdhip64 (0xC0000005 in a runtime thread, or HIP 719) while prompt-lookup windows are in
+    // use; with --suffix-draft 0 (no lookup windows) the same load ran clean.  Off by default here, --suffix-draft N turns it on.
+    if (g12) t.push_back({"STRATA_SUFFIX_DRAFT", "0"});
     return t;
 }
 
@@ -569,8 +576,12 @@ std::vector<std::string> apply_arch_defaults(const char* gcn_arch, bool integrat
     }
     if (!lau.empty()) {
         const bool g12 = strata::kernels::gfx_arch_is_gfx12(gcn_arch);
+        bool sfx_default = false;
+        for (const auto& k : lau) if (k == "STRATA_SUFFIX_DRAFT") sfx_default = true;
         std::fprintf(stderr, "strata: %s: the verify window's graph is launched from a helper thread (the main thread serves the doorbells meanwhile; %s=0 or STRATA_VERIFY_ASYNC_LAUNCH=0 turns it off)\n",
                      g12 ? "gfx12 (RDNA4)" : "gfx1151 (Strix Halo)", g12 ? "STRATA_GFX12_DEFAULTS" : "STRATA_GFX1151_DEFAULTS");
+        if (sfx_default)
+            std::fprintf(stderr, "strata: gfx12 (RDNA4) on Windows: prompt-lookup drafts are off by default (#10781: amdhip64 crash with lookup windows); --suffix-draft N turns them on, STRATA_SUFFIX_DRAFT=0/3 sets it, STRATA_GFX12_DEFAULTS=0 keeps the old default\n");
         set.insert(set.end(), lau.begin(), lau.end());
     }
 #if defined(__linux__)

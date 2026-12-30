@@ -32,6 +32,7 @@
 #include "strata/core/layer.hpp"
 #include "strata/core/layer_ar_plan.hpp"
 #include "strata/core/session.hpp"
+#include "strata/core/verify_bitplane_state.hpp"
 #include "strata/program/batch_direct_slot.hpp"
 #ifdef STRATA_WITH_LOOP
 #include "strata/kernels/loop_adapter.hpp"
@@ -54,6 +55,7 @@
 
 namespace strata::cuda_provider { struct WindowPlan; class DeviceProviders; class Provider; }
 
+namespace strata::execution { struct CompiledEngine; }
 namespace strata::core {
 
 class PeerExperts;
@@ -115,6 +117,8 @@ public:
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
     void bind_providers(const cuda_provider::DeviceProviders& providers) { providers_ = &providers; }
 #endif
+    void bind_compiled_engine(const execution::CompiledEngine* engine) noexcept { compiled_engine_ = engine; }
+    const execution::CompiledEngine* compiled_engine() const noexcept { return compiled_engine_; }
     Verifier() = default;
     explicit Verifier(const execution::RuntimePolicy& policy):selector_op_(policy.selector){}
     ~Verifier();
@@ -188,7 +192,7 @@ public:
     /// Row t of the last window (a batch window: each slot's own rows) held a non-finite logit.
     bool nonfinite_in(int t) const {
         if (next_ != nullptr && !last_stage()) return next_->nonfinite_in(t);
-        return t >= 0 && t < 32 && ((nf_mask_ >> t) & 1u) != 0;
+        return t >= 0 && t < strata::kernels::kVerifyMaxT && nf_rows_[t] != 0;
     }
     static bool nan_guard_on();
     /// The most tokens one window holds (`init`'s `max_t`; 0 before it).
@@ -339,6 +343,9 @@ public:
     /// window that advanced the state itself (see commit), and on every stage of a chain.  serve_skip_stopped_window asks this
     /// before it drops a window nobody will read.
     bool commit_deferred() const;
+    /// Undo what a window did before its commit (the QSA indexer tails and the PLE history advance inside the window graph):
+    /// for a window that is dropped instead of committed.  Only while commit_deferred().
+    bool drop_window(std::string& err);
 
     // ================================ SEVERAL SEQUENCES IN ONE WINDOW ================================
     //
@@ -833,10 +840,9 @@ private:
     uint32_t* h_dev_skip_ = nullptr;      ///< mapped host per-step device-skip indicator (1 = device handled step k)
     uint32_t* m_dev_skip_ = nullptr;
     size_t dev_skip_n_ = 0;
-    bool head_bitplane_used_[strata::kernels::kVerifyLongT + 1] = {};   ///< per-T: captured graph ran vhead_bitplane_argmax into m_out_ (head_logits_ lazy)
+    strata::core::VerifyBitplaneState<strata::kernels::kVerifyLongT, strata::spec::TreePlan16::kMaxT> bp_state_;
     int last_rec_bitplane_ = -1;                                        ///< transient capture result from record_window(): -1 no head, 0 full, 1 bitplane
-    mutable bool bitplane_logits_materialized_ = false;                 ///< current window's head_logits_ already materialized from head_mixed_
-    void ensure_head_logits(int T, bool sync = false) const;            ///< materialize full head_logits_ from head_mixed_ on demand when head_bitplane_used_[T]
+    void ensure_head_logits(int T, bool sync = false) const;            ///< materialize full head_logits_ from head_mixed_ on demand when the last launched graph used bit-plane head
     uint32_t* skip_ = nullptr;            ///< E-6: per group, the ring whose plan the device built (0: the host's)
     unsigned* qcnt_ = nullptr;             ///< S26 STRATA_QFUSE: the HC read's q8_1 group counters (n_embd / 32)
     unsigned long long* slot_off_d_ = nullptr;   ///< E-6: the slot offsets on the device
@@ -869,6 +875,7 @@ private:
         cudaGraphExec_t exec_nr[2][strata::kernels::kVerifyLongT + 1] = {};
         bool launched[2][strata::kernels::kVerifyLongT + 1] = {};
         bool launched_nr[2][strata::kernels::kVerifyLongT + 1] = {};
+        strata::core::SoloBitplaneBank<strata::kernels::kVerifyLongT> bp_solo;
     };
     std::vector<strata::kernels::LoopVisit> cyc_visits_;
     std::vector<float*> cyc_out_;
@@ -908,6 +915,7 @@ private:
 #else
     bool record_window(int T, cudaStream_t cs, std::string& err);
 #endif
+    const execution::CompiledEngine* compiled_engine_ = nullptr;
     // #649: STRATA_VERIFY_TRACE=1 - a host event ring (trace_ev) and GPU breadcrumbs: the profiler's stamp points,
     // per layer and token group, written to mapped memory (null when the trace is off)
     void trace_ev(const char* what, int64_t step, int64_t layer, int64_t aux) const;
@@ -1027,10 +1035,10 @@ private:
     std::vector<float> tap_split_host_;           ///< [max_t][all taps][n_embd]
     void tap_write(int T, const int32_t* tokens, int64_t pos0);
     uint32_t* h_nf_ = nullptr;   uint32_t* m_nf_ = nullptr;     // #879: kVerifyMaxT * kNonfiniteBlocks flags
-    int nf_row_ = -1;                     ///< nonfinite_row()
-    int64_t nf_pos_ = -1;                 ///< nonfinite_pos()
-    uint32_t nf_mask_ = 0;                ///< nonfinite_in(): bit t = row t
-    void note_nonfinite(int T, const int64_t* pos_b);   ///< the window's flags (+ STRATA_NAN_INJECT) -> nf_row_
+    int nf_row_ = -1;                                          ///< nonfinite_row()
+    int64_t nf_pos_ = -1;                                      ///< nonfinite_pos()
+    uint8_t nf_rows_[strata::kernels::kVerifyMaxT] = {};       ///< nonfinite_in(): 1 per row (A20, supports >32 rows)
+    void note_nonfinite(int T, const int64_t* pos_b);          ///< the window's flags (+ STRATA_NAN_INJECT) -> nf_row_
     float* h_x_ = nullptr;       float* m_x_ = nullptr;         // doorbell payload: T * n_embd
     int32_t* h_ids_ = nullptr;   int32_t* m_ids_ = nullptr;     // T * k
     float* h_w_ = nullptr;       float* m_w_ = nullptr;         // T * k
@@ -1122,7 +1130,7 @@ private:
     uint8_t* arg_scratch_ = nullptr;   ///< argmax_rows' partials and counters
     int32_t* one_ = nullptr;           ///< device {1}: the n_keep of a one-token window, which commits itself
     float *sh_gate_ = nullptr, *sh_up_ = nullptr, *sh_g_ = nullptr;
-    float* hist_snap_ = nullptr;                              // T * NG_HIST * NG_HC_DIM
+    float* hist_snap_ = nullptr;                              // (T + 1) * NG_HIST * NG_HC_DIM: after each row, then before the window
     int64_t cap_ = 0, max_blocks_ = 0, attn_scratch_floats_ = 0;
 };
 

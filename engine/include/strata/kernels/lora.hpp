@@ -34,6 +34,20 @@ struct LoraLayerHost {
     bool stack(int64_t in, int64_t out, int64_t r, float s, const std::vector<float>& add_a, const std::vector<float>& add_b);
 };
 
+/// Feeds every loaded slot to a session identity builder (SessionIdentityBuilder).  The slot number goes in with the
+/// tables, so the same tensors on another target or layer give another identity.
+template <class Builder>
+void lora_identity(Builder& b, const std::vector<LoraLayerHost>& slots) {
+    for (size_t i = 0; i < slots.size(); ++i) {
+        const LoraLayerHost& h = slots[i];
+        if (h.rank == 0) continue;
+        b.u64("slot", (uint64_t) i);
+        b.i64("rank", h.rank);
+        b.bytes("a", h.a.data(), h.a.size() * sizeof(float));
+        b.bytes("b", h.b.data(), h.b.size() * sizeof(float));
+    }
+}
+
 /// Largest summed rank of one layer (a block holds a chunk of tokens' A x in shared memory).
 constexpr int64_t kLoraMaxRank = 512;
 /// Tokens a call may pass while its stream is being captured (the decode and verify windows); a longer call (the

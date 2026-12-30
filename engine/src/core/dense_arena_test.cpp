@@ -16,6 +16,10 @@ int main() {
     check(!dense_arena_enabled(""), "empty env keeps per-matrix cudaMalloc");
     check(!dense_arena_enabled("0"), "0 env keeps per-matrix cudaMalloc");
     check(dense_arena_enabled("1"), "1 env enables contiguous NativeDense arena");
+    check(dense_arena_enabled_or_default(nullptr, true), "unset env follows default_on=true");
+    check(dense_arena_enabled_or_default("", true), "empty env follows default_on=true");
+    check(!dense_arena_enabled_or_default("0", true), "0 env disables even when default_on=true");
+    check(dense_arena_enabled_or_default("1", false), "1 env enables even when default_on=false");
 
     check(dense_arena_align_up(0) == 0, "align_up(0) == 0");
     check(dense_arena_align_up(1) == 256, "align_up(1) == 256");

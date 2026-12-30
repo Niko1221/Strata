@@ -87,7 +87,7 @@ def plan(
     if not chosen_build:
         chosen_build = fam.DEFAULT_BUILD
 
-    # 12 GB planner gate: on ~12 GB cards, auto-draft ONLY on GSQ-RCO-IQ2_XS (IQ3_S + draft spills 11 FFN layers to CPU).
+    # 12 GB planner gate: on ~12 GB cards, auto-draft ONLY on IQ2_XS GSQ-RCO (IQ3_S + draft spills 11 FFN layers to CPU).
     if draft is not None:
         use_dflash = bool(draft)
     elif is_uma:
@@ -95,7 +95,7 @@ def plan(
     elif total_vram >= 15.0:
         use_dflash = True
     elif total_vram >= 11.5:
-        use_dflash = (chosen_build == "GSQ-RCO-IQ2_XS")
+        use_dflash = chosen_build in ("GSQ-RCO-IQ2_XS", "GSQ-RCO-CHiPS-IQ2_XS")
     else:
         use_dflash = False
 
@@ -161,8 +161,10 @@ def launch_plan(
     vision_mode: str | None = None,
     kv: str | None = None,
     data_dir: str | Path | None = None,
+    vision: bool = True,
+    slot_cache_mib: int | None = None,
 ) -> list[str]:
-    """Build the clean CLI argv for `strata-glimmer --serve` (zero user env vars)."""
+    """Build the clean CLI argv for `strata-glimmer --serve` (zero user env vars). vision=False: no picture reader, even when its file is beside the model."""
     p = plan(
         vram_gb,
         ram_gb,
@@ -184,10 +186,12 @@ def launch_plan(
     ]
     if p.gpus > 1:
         args += ["--gpus", str(p.gpus)]
+    if isinstance(slot_cache_mib, int) and not isinstance(slot_cache_mib, bool) and slot_cache_mib > 0:
+        args += ["--slot-cache-mib", str(slot_cache_mib)]
     resolved_draft = Path(draft_path) if draft_path else (fam.dflash_sidecar(model_path, data_dir) if p.use_dflash else None)
     if p.use_dflash and resolved_draft and resolved_draft.is_file():
         args += ["--draft", str(resolved_draft)]
-    resolved_mm = Path(mmproj_path) if mmproj_path else fam.mmproj_sidecar(model_path, data_dir)
+    resolved_mm = (Path(mmproj_path) if mmproj_path else fam.mmproj_sidecar(model_path, data_dir)) if vision else None
     if resolved_mm and resolved_mm.is_file():
         args += ["--mmproj", str(resolved_mm), "--vision-mode", vision_mode if vision_mode else "auto"]
     return args

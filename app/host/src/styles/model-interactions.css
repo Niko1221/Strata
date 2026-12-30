@@ -1,0 +1,106 @@
+/* Reserve the current label's width so choosing a tab never moves its neighbours. */
+.model-tabs button {
+  position: relative;
+  transition: color var(--st-t-micro) var(--st-ease-standard);
+}
+.model-tabs button > span {
+  display: inline-grid;
+  grid-template-areas: "label";
+}
+.model-tabs button > span::after {
+  content: attr(data-label);
+  grid-area: label;
+  font-weight: var(--st-fw-bold);
+  visibility: hidden;
+  height: 0;
+}
+.model-tabs button::before {
+  content: "";
+  position: absolute;
+  inset: auto 0 -2px;
+  height: 2px;
+  border-radius: var(--st-r-pill);
+  background: currentColor;
+  opacity: 0;
+  transition: opacity var(--st-t-control) var(--st-ease-standard);
+}
+.model-tabs button[aria-current]::before { opacity: 1; }
+.model-tabs .st-icon {
+  transition: transform var(--st-t-micro) var(--st-ease-standard);
+}
+.model-tabs button:active .st-icon { transform: scale(var(--st-press-scale)); }
+
+/* Keep the association between each model and its controls clear in long lists.
+   Filtered items appear immediately. Individual rows never animate on mount. */
+.native-manage-row {
+  transition: background-color var(--st-t-micro) var(--st-ease-standard);
+}
+@media (hover: hover) {
+  :is(.library-row:not([data-working]), .native-manage-row:not([data-selected])):hover {
+    background-color: var(--ui-soft);
+  }
+}
+:is(.library-row, .model-discover__row, .native-manage-row):is(:focus-visible, :has(:focus-visible)) {
+  background-color: var(--st-fill-hover);
+}
+.library-search > .st-icon { transition: color var(--st-t-micro) var(--st-ease-standard); }
+:is(.library-row__buttons, .model-discover__buttons) .st-btn--icon:is(:hover, :focus-visible):enabled {
+  color: var(--st-ink);
+  background: var(--st-fill-press);
+}
+:is(.library-row__buttons, .model-discover__buttons) .st-btn:not(.st-btn--icon):enabled:not(:hover, :active, :focus-visible) {
+  box-shadow: none;
+  border-color: transparent;
+}
+:is(.library-row__buttons, .model-discover__buttons) .st-btn--secondary {
+  font-weight: var(--st-fw-medium);
+}
+:is(.library-row__buttons, .model-discover__buttons) .st-btn--secondary:enabled:not(:hover, :focus-visible, :active) {
+  background: var(--ui-soft);
+  color: var(--st-ink);
+}
+:is(.models-content, .model-config, .model-confirm, .native-manage-dialog) button:focus-visible {
+  outline: 2px solid var(--st-focus);
+  outline-offset: 2px;
+}
+:is(.models-content, .model-config) :is(.version-trigger, .select__trigger) {
+  transition: background-color var(--st-t-micro) var(--st-ease-standard),
+              border-color var(--st-t-micro) var(--st-ease-standard);
+}
+:is(.models-content, .model-config) .version-trigger[aria-expanded=true]:not(:focus-visible) {
+  border-color: color-mix(in srgb, var(--st-ink) 30%, var(--ui-rule));
+}
+:is(.models-content, .model-config) .select__trigger[aria-expanded=true] {
+  border-color: var(--st-focus);
+}
+:is(.models-content, .model-config) :is(.version-trigger, .select__trigger):enabled:active {
+  background-color: var(--st-fill-press);
+}
+:is(.models-content, .model-config) :is(.version-trigger__chev, .select__trigger > .st-icon) {
+  transition: transform var(--st-t-control) var(--st-ease-standard);
+}
+:is(.models-content, .model-config) .select__trigger[aria-expanded=true] > .st-icon {
+  transform: rotate(180deg);
+}
+
+/* The editor comes in from its anchored edge. Confirmations remain centred.
+   Only opacity changes on the scrim, so the blur radius stays constant. */
+.dialog-layer > .model-config { --st-from-x: 12px; --st-from-y: 0px; }
+.dialog-layer:dir(rtl) > .model-config { --st-from-x: -12px; }
+@supports (transition-behavior: allow-discrete) {
+  .dialog-layer > .model-config { transition-duration: var(--st-t-control), var(--st-t-local); }
+  :is(.models-content, .model-config) :is(.error-notice, .native-progress, .native-engine-dirty, .native-engine-footer > [role=status]) {
+    transition: opacity var(--st-t-control) var(--st-ease-enter);
+  }
+  @starting-style {
+    :is(.models-content, .model-config) :is(.error-notice, .native-progress, .native-engine-dirty, .native-engine-footer > [role=status]) {
+      opacity: 0;
+    }
+  }
+}
+
+/* The global motion scale already collapses the entrance distances and timing
+   for both OS and Settings preferences. Also suppress the manual press scale. */
+[data-motion=reduced] :is(.model-tabs, .models-content, .model-config, .model-confirm, .native-manage-dialog) {
+  --st-press-scale: 1;
+}

@@ -10,6 +10,8 @@
 //
 //   hy4_own_quant_test [vector_dir]      exit 0 = all passed
 #include "own_quant.h"
+#include "iq3xxs_grid.h"
+#include "iq_grids.h"
 
 #include <algorithm>
 #include <cmath>
@@ -141,6 +143,142 @@ std::vector<double> oracle_q8_0(const uint8_t* b) {
     for (int i = 0; i < 32; ++i) y[i] = d * (double) (int8_t) b[2 + i];
     return y;
 }
+std::vector<double> oracle_q1_0(const uint8_t* b) {
+    const double d = half_d(b);
+    std::vector<double> y(128);
+    for (int i = 0; i < 128; ++i) y[i] = ((b[2 + (i >> 3)] >> (i & 7)) & 1) ? d : -d;
+    return y;
+}
+std::vector<double> oracle_q2k(const uint8_t* b) {
+    const double d = half_d(b + 80), dmin = half_d(b + 82);
+    std::vector<double> y(256);
+    for (int i = 0; i < 256; ++i) {
+        const int n = i / 128, r = i % 128, s = r / 32, h = (r % 32) / 16, l = r % 16;
+        const int sb = 8 * n + 2 * s + h;
+        const int q = (b[16 + 32 * n + 16 * h + l] >> (2 * s)) & 3;
+        y[i] = (d * (b[sb] & 15)) * q - (dmin * (b[sb] >> 4));
+    }
+    return y;
+}
+std::vector<double> oracle_q5k(const uint8_t* b) {
+    const double d = half_d(b), dmin = half_d(b + 2);
+    int sc[8], m[8];
+    for (int j = 0; j < 4; ++j) {
+        sc[j] = b[4 + j] & 63;
+        m[j] = b[4 + j + 4] & 63;
+    }
+    for (int j = 4; j < 8; ++j) {
+        sc[j] = (b[4 + j + 4] & 15) + 16 * (b[4 + j - 4] >> 6);
+        m[j] = (b[4 + j + 4] >> 4) + 16 * (b[4 + j] >> 6);
+    }
+    std::vector<double> y(256);
+    for (int g = 0; g < 4; ++g)
+        for (int h = 0; h < 2; ++h)
+            for (int l = 0; l < 32; ++l) {
+                const int j = 2 * g + h;
+                const int lo = h ? (b[48 + 32 * g + l] >> 4) : (b[48 + 32 * g + l] & 15);
+                const int hi = ((b[16 + l] >> j) & 1) ? 16 : 0;
+                y[64 * g + 32 * h + l] = (d * sc[j]) * (lo + hi) - (dmin * m[j]);
+            }
+    return y;
+}
+std::vector<double> oracle_iq2xs(const uint8_t* b) {
+    const double d = half_d(b);
+    std::vector<double> y(256);
+    for (int g = 0; g < 8; ++g) {
+        const double db[2] = {d * (0.5 + (b[66 + g] & 15)) * 0.25, d * (0.5 + (b[66 + g] >> 4)) * 0.25};
+        for (int l = 0; l < 4; ++l) {
+            const uint16_t q = (uint16_t) (b[2 + 8 * g + 2 * l] | (b[2 + 8 * g + 2 * l + 1] << 8));
+            const uint64_t g64 = hy4q::kIq2xsGrid[q & 511];
+            const int v = q >> 9;
+            const int S = (__builtin_popcount((unsigned) v) & 1) ? (v | 128) : v;
+            for (int j = 0; j < 8; ++j) {
+                const double mag = (double) ((g64 >> (8 * j)) & 255u);
+                y[32 * g + 8 * l + j] = db[l / 2] * mag * (((S >> j) & 1) ? -1.0 : 1.0);
+            }
+        }
+    }
+    return y;
+}
+std::vector<double> oracle_iq2s(const uint8_t* b) {
+    const double d = half_d(b);
+    std::vector<double> y(256);
+    for (int g = 0; g < 8; ++g) {
+        const double db[2] = {d * (0.5 + (b[74 + g] & 15)) * 0.25, d * (0.5 + (b[74 + g] >> 4)) * 0.25};
+        for (int l = 0; l < 4; ++l) {
+            const int idx = b[2 + 4 * g + l] | (((int) b[66 + g] << (8 - 2 * l)) & 0x300);
+            const uint64_t g64 = hy4q::kIq2sGrid[idx];
+            const int S = b[34 + 4 * g + l];
+            for (int j = 0; j < 8; ++j) {
+                const double mag = (double) ((g64 >> (8 * j)) & 255u);
+                y[32 * g + 8 * l + j] = db[l / 2] * mag * (((S >> j) & 1) ? -1.0 : 1.0);
+            }
+        }
+    }
+    return y;
+}
+std::vector<double> oracle_iq3xxs(const uint8_t* b) {
+    const double d = half_d(b);
+    std::vector<double> y(256);
+    for (int g = 0; g < 8; ++g) {
+        uint32_t aux = 0;
+        for (int k = 0; k < 4; ++k) aux |= (uint32_t) b[66 + 4 * g + k] << (8 * k);
+        const double db = d * (0.5 + (double) (aux >> 28)) * 0.5;
+        for (int l = 0; l < 4; ++l) {
+            const int v = (int) ((aux >> (7 * l)) & 127);
+            const int S = (__builtin_popcount((unsigned) v) & 1) ? (v | 128) : v;
+            const uint32_t g0 = hy4q::kIq3xxsGrid[b[2 + 8 * g + 2 * l]];
+            const uint32_t g1 = hy4q::kIq3xxsGrid[b[2 + 8 * g + 2 * l + 1]];
+            for (int j = 0; j < 4; ++j) {
+                y[32 * g + 8 * l + j] = db * (double) ((g0 >> (8 * j)) & 255u) * (((S >> j) & 1) ? -1.0 : 1.0);
+                y[32 * g + 8 * l + 4 + j] = db * (double) ((g1 >> (8 * j)) & 255u) * (((S >> (4 + j)) & 1) ? -1.0 : 1.0);
+            }
+        }
+    }
+    return y;
+}
+std::vector<double> oracle_iq3s(const uint8_t* b) {
+    const double d = half_d(b);
+    std::vector<double> y(256);
+    for (int g = 0; g < 8; ++g) {
+        const int sc = (g & 1) ? (b[106 + g / 2] >> 4) : (b[106 + g / 2] & 15);
+        const double db = d * (1.0 + 2.0 * sc);
+        for (int l = 0; l < 4; ++l) {
+            const int idx0 = b[2 + 8 * g + 2 * l] | (((int) b[66 + g] << (8 - 2 * l)) & 256);
+            const int idx1 = b[2 + 8 * g + 2 * l + 1] | (((int) b[66 + g] << (7 - 2 * l)) & 256);
+            const uint32_t g0 = hy4q::kIq3sGrid[idx0], g1 = hy4q::kIq3sGrid[idx1];
+            const int S = b[74 + 4 * g + l];
+            for (int j = 0; j < 4; ++j) {
+                y[32 * g + 8 * l + j] = db * (double) ((g0 >> (8 * j)) & 255u) * (((S >> j) & 1) ? -1.0 : 1.0);
+                y[32 * g + 8 * l + 4 + j] = db * (double) ((g1 >> (8 * j)) & 255u) * (((S >> (4 + j)) & 1) ? -1.0 : 1.0);
+            }
+        }
+    }
+    return y;
+}
+std::vector<double> oracle_iq4nl(const uint8_t* b) {
+    const double d = half_d(b);
+    std::vector<double> y(32);
+    for (int j = 0; j < 16; ++j) {
+        y[j] = d * (double) hy4q::kIq4nlValues[b[2 + j] & 15];
+        y[16 + j] = d * (double) hy4q::kIq4nlValues[b[2 + j] >> 4];
+    }
+    return y;
+}
+std::vector<double> oracle_iq4xs(const uint8_t* b) {
+    const double d = half_d(b);
+    const uint16_t sh = (uint16_t) (b[2] | (b[3] << 8));
+    std::vector<double> y(256);
+    for (int ib = 0; ib < 8; ++ib) {
+        const int ls = ((b[4 + ib / 2] >> (4 * (ib & 1))) & 15) | (((sh >> (2 * ib)) & 3) << 4);
+        const double dl = d * (ls - 32);
+        for (int j = 0; j < 16; ++j) {
+            y[32 * ib + j] = dl * (double) hy4q::kIq4nlValues[b[8 + 16 * ib + j] & 15];
+            y[32 * ib + 16 + j] = dl * (double) hy4q::kIq4nlValues[b[8 + 16 * ib + j] >> 4];
+        }
+    }
+    return y;
+}
 
 void synthetic(const char* name, int type, const std::vector<uint8_t>& blocks, size_t nblocks, std::vector<double> (*oracle)(const uint8_t*)) {
     const size_t bb = hy4q::block_bytes(type), be = hy4q::block_elems(type);
@@ -218,6 +356,93 @@ void synthetic_blocks() {
                 v.insert(v.end(), b.begin(), b.end());
             }
         synthetic("Q8_0 -128/127 + random", hy4q::Q8_0, v, v.size() / 34, oracle_q8_0);
+    }
+    // Q1_0 (18 B / 128)
+    {
+        std::vector<uint8_t> v;
+        for (uint16_t dh : kHalves)
+            for (int mode = 0; mode < 4; ++mode) {
+                std::vector<uint8_t> b(18);
+                put_half(b.data(), dh);
+                for (int i = 2; i < 18; ++i) b[i] = mode == 0 ? 0x00 : mode == 1 ? 0xff : mode == 2 ? 0xaa : (uint8_t) rng();
+                v.insert(v.end(), b.begin(), b.end());
+            }
+        synthetic("Q1_0 extremes + random", hy4q::Q1_0, v, v.size() / 18, oracle_q1_0);
+    }
+    // Q2_K (84 B / 256)
+    {
+        std::vector<uint8_t> v;
+        for (uint16_t dh : kHalves)
+            for (int mode = 0; mode < 4; ++mode) {
+                std::vector<uint8_t> b(84);
+                for (int i = 0; i < 80; ++i) b[i] = mode == 0 ? 0x00 : mode == 1 ? 0xff : (uint8_t) rng();
+                put_half(b.data() + 80, dh);
+                put_half(b.data() + 82, kHalves[(mode + 2) % 11]);
+                v.insert(v.end(), b.begin(), b.end());
+            }
+        synthetic("Q2_K extremes + random", hy4q::Q2_K, v, v.size() / 84, oracle_q2k);
+    }
+    // Q5_K (176 B / 256)
+    {
+        std::vector<uint8_t> v;
+        for (uint16_t dh : kHalves)
+            for (int mode = 0; mode < 4; ++mode) {
+                std::vector<uint8_t> b(176);
+                put_half(b.data(), dh);
+                put_half(b.data() + 2, kHalves[(mode + 5) % 11]);
+                for (int i = 4; i < 176; ++i) b[i] = mode == 0 ? 0x00 : mode == 1 ? 0xff : (uint8_t) rng();
+                v.insert(v.end(), b.begin(), b.end());
+            }
+        synthetic("Q5_K extremes + random", hy4q::Q5_K, v, v.size() / 176, oracle_q5k);
+    }
+    // IQ2_XS (74 B / 256), IQ2_S (82 B / 256), IQ3_XXS (98 B / 256), IQ3_S (110 B / 256)
+    auto gen_iq = [&](const char* label, int type, size_t bb, std::vector<double> (*oracle)(const uint8_t*)) {
+        std::vector<uint8_t> v;
+        for (uint16_t dh : kHalves)
+            for (int mode = 0; mode < 5; ++mode) {
+                std::vector<uint8_t> b(bb);
+                for (size_t i = 2; i < bb; ++i) b[i] = mode == 0 ? 0x00 : mode == 1 ? 0xff : (uint8_t) rng();
+                put_half(b.data(), dh);
+                v.insert(v.end(), b.begin(), b.end());
+            }
+        synthetic(label, type, v, v.size() / bb, oracle);
+    };
+    gen_iq("IQ2_XS extremes + random", hy4q::IQ2_XS, 74, oracle_iq2xs);
+    gen_iq("IQ2_S extremes + random", hy4q::IQ2_S, 82, oracle_iq2s);
+    gen_iq("IQ3_XXS extremes + random", hy4q::IQ3_XXS, 98, oracle_iq3xxs);
+    gen_iq("IQ3_S extremes + random", hy4q::IQ3_S, 110, oracle_iq3s);
+    // IQ4_NL (18 B / 32)
+    {
+        std::vector<uint8_t> v;
+        for (uint16_t dh : kHalves)
+            for (int mode = 0; mode < 4; ++mode) {
+                std::vector<uint8_t> b(18);
+                put_half(b.data(), dh);
+                for (int i = 0; i < 16; ++i)
+                    b[2 + i] = mode == 0 ? (uint8_t) ((i << 4) | i) : mode == 1 ? 0xff : (uint8_t) rng();
+                v.insert(v.end(), b.begin(), b.end());
+            }
+        synthetic("IQ4_NL all nibbles + rnd", hy4q::IQ4_NL, v, v.size() / 18, oracle_iq4nl);
+    }
+    // IQ4_XS (136 B / 256)
+    {
+        std::vector<uint8_t> v;
+        for (uint16_t dh : kHalves)
+            for (int mode = 0; mode < 5; ++mode) {
+                std::vector<uint8_t> b(136);
+                for (int i = 2; i < 136; ++i) b[i] = mode == 0 ? 0x00 : mode == 1 ? 0xff : (uint8_t) rng();
+                put_half(b.data(), dh);
+                v.insert(v.end(), b.begin(), b.end());
+            }
+        synthetic("IQ4_XS extremes + random", hy4q::IQ4_XS, v, v.size() / 136, oracle_iq4xs);
+    }
+    // F16 row dequant
+    {
+        uint8_t raw[22];
+        for (int i = 0; i < 11; ++i) put_half(raw + 2 * i, kHalves[i]);
+        float out[11];
+        CHECK(hy4q::dequant_row_try(hy4q::F16, raw, out, 11), "F16 dequant");
+        for (int i = 0; i < 11; ++i) CHECK(same_float(out[i], hy4q::f16_to_f32(kHalves[i])), "F16[%d]", i);
     }
 }
 
@@ -456,14 +681,25 @@ void half_tests() {
 
 void geometry_tests() {
     CHECK(hy4q::row_bytes(hy4q::Q8_0, 3072) == 3072 / 32 * 34, "Q8_0 row");
+    CHECK(hy4q::row_bytes(hy4q::Q1_0, 1536) == 12 * 18, "Q1_0 row");
+    CHECK(hy4q::row_bytes(hy4q::Q2_K, 1536) == 6 * 84, "Q2_K row");
     CHECK(hy4q::row_bytes(hy4q::Q4_K, 1536) == 6 * 144, "Q4_K row");
+    CHECK(hy4q::row_bytes(hy4q::Q5_K, 1536) == 6 * 176, "Q5_K row");
     CHECK(hy4q::row_bytes(hy4q::Q6_K, 1536) == 6 * 210, "Q6_K row");
     CHECK(hy4q::row_bytes(hy4q::Q3_K, 1536) == 6 * 110, "Q3_K row");
     CHECK(hy4q::row_bytes(hy4q::IQ2_XXS, 1536) == 6 * 66, "IQ2_XXS row");
+    CHECK(hy4q::row_bytes(hy4q::IQ2_XS, 1536) == 6 * 74, "IQ2_XS row");
+    CHECK(hy4q::row_bytes(hy4q::IQ2_S, 1536) == 6 * 82, "IQ2_S row");
+    CHECK(hy4q::row_bytes(hy4q::IQ3_XXS, 1536) == 6 * 98, "IQ3_XXS row");
+    CHECK(hy4q::row_bytes(hy4q::IQ3_S, 1536) == 6 * 110, "IQ3_S row");
+    CHECK(hy4q::row_bytes(hy4q::IQ4_NL, 96) == 3 * 18, "IQ4_NL row");
+    CHECK(hy4q::row_bytes(hy4q::IQ4_XS, 1536) == 6 * 136, "IQ4_XS row");
     CHECK(hy4q::row_bytes(hy4q::BF16, 3072) == 6144 && hy4q::row_bytes(hy4q::F32, 3072) == 12288 && hy4q::row_bytes(hy4q::F16, 8) == 16, "float rows");
     CHECK(hy4q::try_row_bytes(hy4q::Q8_0, 33) == 0 && hy4q::try_row_bytes(999, 32) == 0, "bad n / unknown type give 0");
     CHECK(hy4q::block_elems(hy4q::Q4_K) == 256 && hy4q::block_bytes(hy4q::Q4_K) == 144 && hy4q::block_elems(7) == 0, "block geometry");
-    CHECK(std::string(hy4q::type_name(hy4q::Q4_K)) == "q4_K" && std::string(hy4q::type_name(8)) == "q8_0", "names");
+    CHECK(hy4q::block_elems(hy4q::Q1_0) == 128 && hy4q::block_bytes(hy4q::Q1_0) == 18, "Q1_0 geometry");
+    CHECK(std::string(hy4q::type_name(hy4q::Q4_K)) == "q4_K" && std::string(hy4q::type_name(8)) == "q8_0" &&
+          std::string(hy4q::type_name(hy4q::Q1_0)) == "q1_0" && std::string(hy4q::type_name(hy4q::IQ4_XS)) == "iq4_xs", "names");
     // the float formats
     const uint8_t bf[8] = {0xa6, 0x3c, 0x7a, 0xbc, 0xa2, 0xbc, 0x0b, 0x3d};   // FORMAT-SPEC section 5
     float y[4];

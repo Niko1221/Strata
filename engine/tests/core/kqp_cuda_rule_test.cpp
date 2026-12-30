@@ -11,6 +11,7 @@
 int main() {
     using strata::core::kKqpCudaGiB;
     using strata::core::kqp_cuda_card_props_ok;
+    using strata::core::kqp_cuda_prompt_card_props_ok;
     using strata::core::kqp_cuda_resolve;
 
     // Default OFF when unset or empty
@@ -64,11 +65,27 @@ int main() {
     assert(!kqp_cuda_card_props_ok(9, 0, 0, 80ULL * kKqpCudaGiB, 132, 232448)); // H100 sm_90
     assert(!kqp_cuda_card_props_ok(12, 1, 0, 128ULL * kKqpCudaGiB, 48, 101376));// GB10 sm_121
 
-    // Integrated / low-SM / low-VRAM / low-SMEM refused cleanly
+    // Integrated / low-SM / low-VRAM / low-SMEM refused cleanly (decode gate keeps >=28 SMs, >=7 GiB)
     assert(!kqp_cuda_card_props_ok(8, 6, 1, 24ULL * kKqpCudaGiB, 82, 101376));  // integrated
-    assert(!kqp_cuda_card_props_ok(8, 6, 0, 24ULL * kKqpCudaGiB, 20, 101376));  // too few SMs
-    assert(!kqp_cuda_card_props_ok(8, 6, 0, 6ULL * kKqpCudaGiB, 82, 101376));   // <7 GiB VRAM
+    assert(!kqp_cuda_card_props_ok(8, 6, 0, 24ULL * kKqpCudaGiB, 20, 101376));  // too few SMs for decode
+    assert(!kqp_cuda_card_props_ok(8, 6, 0, 6ULL * kKqpCudaGiB, 82, 101376));   // <7 GiB VRAM for decode
     assert(!kqp_cuda_card_props_ok(8, 9, 0, 24ULL * kKqpCudaGiB, 128, 65536));  // <96 KiB opt-in SMEM
+
+    // R5: fused K-quant prompt gate allows small discrete RTX 30/40/50 cards (>=18 SMs, >=5.5 GiB, >=96 KiB SMEM)
+    const uint64_t vram_5_5_gib = (11ULL * kKqpCudaGiB) / 2ULL;
+    assert(kqp_cuda_prompt_card_props_ok(8, 6, 0, 6ULL * kKqpCudaGiB, 18, 98304));    // RTX 3050 6 GB (18 SMs)
+    assert(kqp_cuda_prompt_card_props_ok(8, 6, 0, 8ULL * kKqpCudaGiB, 20, 101376));   // RTX 3050 8 GB (20 SMs)
+    assert(kqp_cuda_prompt_card_props_ok(8, 6, 0, 6ULL * kKqpCudaGiB, 26, 101376));   // RTX A2000 6 GB (26 SMs)
+    assert(kqp_cuda_prompt_card_props_ok(8, 9, 0, 8ULL * kKqpCudaGiB, 24, 101376));   // RTX 4060 8 GB (24 SMs)
+    assert(kqp_cuda_prompt_card_props_ok(12, 0, 0, 8ULL * kKqpCudaGiB, 20, 101376));  // RTX 5050 8 GB (20 SMs)
+    assert(kqp_cuda_prompt_card_props_ok(8, 6, 0, vram_5_5_gib, 18, 98304));          // exact boundary
+    // Still refused below 18 SMs, below 5.5 GiB, integrated, <96 KiB SMEM, or non-consumer archs
+    assert(!kqp_cuda_prompt_card_props_ok(8, 6, 0, 8ULL * kKqpCudaGiB, 17, 101376));  // 17 SMs < 18
+    assert(!kqp_cuda_prompt_card_props_ok(8, 6, 0, vram_5_5_gib - 1, 24, 101376));    // <5.5 GiB
+    assert(!kqp_cuda_prompt_card_props_ok(8, 6, 1, 8ULL * kKqpCudaGiB, 24, 101376));  // integrated
+    assert(!kqp_cuda_prompt_card_props_ok(7, 5, 0, 11ULL * kKqpCudaGiB, 68, 65536));  // Turing sm_75
+    assert(!kqp_cuda_prompt_card_props_ok(8, 0, 0, 80ULL * kKqpCudaGiB, 108, 166912));// A100 sm_80
+    assert(!kqp_cuda_prompt_card_props_ok(12, 1, 0, 128ULL * kKqpCudaGiB, 48, 101376));// GB10 sm_121
 
     std::printf("kqp_cuda_rule_test: ok\n");
     return 0;

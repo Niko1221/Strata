@@ -52,17 +52,19 @@ class OffIsThePageFromBefore(unittest.TestCase):
 
     def test_the_browser_store_is_opened_only_for_the_list(self):
         self.assertEqual(self.ui.count("chatStore.start()"), 1)
-        self.assertRegex(self.ui, r"async function openChats\(fromScreen\) \{\s*await chatStore\.start\(\);")
+        self.assertRegex(self.ui, r"async function openChats\(fromScreen\) \{\s*if \(!openedChats\) \{\s*await chatStore\.start\(\);")
         self.assertEqual(len(re.findall(r"\bopenChats\(", self.ui)), 2)       # its definition and the one call, in setChatList
         self.assertNotIn("indexedDB", self.app, "the page's main script never touches the store")
         self.assertIn("if (settings.chatList) await setChatList(true, false);", self.app)
 
     def test_with_the_list_off_one_chat_is_kept_as_before(self):
-        self.assertIn('if (!listOn) { store.set("chat", H.cleanMessages(messages)); return; }', self.ui)
+        self.assertIn('store.set("chat", clean)', self.ui)
+        self.assertIn("if (!listOn)", self.ui)
         self.assertIn('$("new-btn").hidden = on;', self.ui)                  # only the list's own New chat shows while it is on
 
     def test_pictures_and_files_are_kept_as_names_only(self):
-        self.assertIn("chatStore.put(H.cleanChat(chat))", self.ui)
+        self.assertIn("persist(H.cleanChat(c))", self.ui)
+        self.assertIn("persist({...chat, messages: clean}, false, reserve)", self.ui)
         self.assertNotIn("chatStore.put(chat)", self.ui)
 
     def test_nothing_about_a_chat_goes_to_the_server(self):
@@ -78,7 +80,9 @@ class OffIsThePageFromBefore(unittest.TestCase):
     def test_an_interrupted_answer_keeps_what_was_written(self):
         self.assertIn("if (cut) m.interrupted = true;", self.app)
         self.assertIn("busy.cutAfterTool = true; return; }   // let the tool finish", self.app)
-        self.assertIn("settlePending(cut, !m.stopped && !m.error);", self.app)
+        self.assertIn("settlePending(committed && cut, committed && deliver);", self.app)
+        self.assertIn('if (finishReason === "length") throw', self.app)
+        self.assertIn('streamDone && !m.stopped && !m.interrupted && !m.error && !m.limit', self.app)
 
     def test_sending_while_busy_parks_nothing_unless_asked(self):
         self.assertIn('const parksWhileBusy = () => settings.whileBusy === "queue" || settings.whileBusy === "interject";', self.app)
@@ -99,7 +103,7 @@ class NothingOnTheServer(unittest.TestCase):
         cls.httpd.server_close()
 
     def test_the_scripts_are_served_and_there_is_no_chat_endpoint(self):
-        for name in ("history.js", "chatstore.js", "chats-ui.js"):
+        for name in ("history.js", "chatstore.js", "drafts.js", "chats-ui.js"):
             with urllib.request.urlopen(f"{self.base}/web/{name}", timeout=10) as r:
                 self.assertEqual(r.status, 200)
         for path in ("/chats", "/api/chats", "/history", "/api/history"):
@@ -113,7 +117,7 @@ class NothingOnTheServer(unittest.TestCase):
                      "set WEBTEST_MODULES (a folder with node_modules/puppeteer-core) to run the browser tests")
 class InABrowser(unittest.TestCase):
     def test_history_in_chrome(self):
-        for name in ("history", "list", "rewind", "branch", "regenerate", "edit answer", "while answering"):
+        for name in ("drafts", "history", "list", "rewind", "branch", "regenerate", "edit answer", "while answering"):
             with self.subTest(name=name):
                 r = subprocess.run([shutil.which("node"), str(ROOT / "tools" / "webtest" / "browser_test.mjs"), name],
                                    capture_output=True, text=True, timeout=300)

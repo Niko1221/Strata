@@ -9,8 +9,8 @@ import { createNativeControl } from '../server/native-control.mjs';
 
 /*
  * "Update available" starts loading, stops, and offers itself again, endlessly (0.2.26 -> 0.2.27 reports, 2026-12-04).
- * The seamless job downloads the app update, then updates Control and (when the feed has one) forces the engine update, and only then applies the app.
- * A failure of either earlier step ended the job and dropped the downloaded app update. These tests pin the repaired behaviour.
+ * App updates now install only the reviewed package. New engine and Control
+ * offers cannot trigger side effects or interfere with the verified installer.
  */
 
 const src = p => readFileSync(new URL(p, import.meta.url), 'utf8');
@@ -47,29 +47,53 @@ function fixture({ withReload = false, controlFails = false, engineFails = false
 const finish = async (native, id) => { for (let i = 0; i < 600; i++) { const job = native.state().jobs.find(j => j.id === id); if (job.state !== 'running') return job; await new Promise(r => setTimeout(r, 10)); } throw new Error('job did not finish'); };
 const press = async f => { await f.native.refresh(true); return finish(f.native, f.native.operation('update-strata', { seamless: true }).id); };
 
-test('a failing Control step no longer drops the downloaded app update: the installer still runs, and the summary says what was skipped', async () => {
+test('an app-only review never starts a separate Control update', async () => {
   const f = fixture({ controlFails: true });
   try {
     const job = await press(f);
     assert.equal(job.state, 'done', job.error);
-    assert.deepEqual(f.calls, ['app-download', 'control-update', 'app-apply']);
+    assert.deepEqual(f.calls, ['app-download', 'app-apply']);
     assert.match(job.summary, /app update is installed/);
-    assert.match(job.summary, /Control step: Control archive did not unpack/);
-    assert.match(job.summary, /Press Update again after the restart/);
+    assert.doesNotMatch(job.summary, /Control step|Press Update again/);
   } finally { await f.native.close(); f.cleanup(); }
 });
 
-test('a failing forced engine step (the feed offers an engine) no longer stops the app installer either', async () => {
+test('Control apply rechecks a reviewed package even if a replacement has the same version', async () => {
+  const f = fixture({ appAvailable: false });
+  try {
+    const identity = 'a'.repeat(64);
+    let advertised = 'b'.repeat(64);
+    f.control.updateCheck = async () => ({ control: { status:'available', offered:'0.1.74.4', identity:advertised } });
+    f.control.engines = async () => ({ families: [] });
+    const apply = f.control.update;
+    f.control.update = options => {
+      assert.equal(options.engine, false);
+      assert.equal(options.expectedControl, identity);
+      return apply(options);
+    };
+    const review = { component:'control', packageId:identity, target:'0.1.74.4', app:{current:'0.2.26'} };
+    const run = () => finish(f.native, f.native.operation('update-strata', { seamless:true, review, beforeApply:async()=>{} }).id);
+    await f.native.refresh(true);
+    assert.equal((await run()).state, 'error');
+    assert.deepEqual(f.calls, []);
+    advertised = identity;
+    const job=await run();
+    assert.equal(job.state, 'done', job.details || job.error);
+    assert.deepEqual(f.calls, ['control-update']);
+  } finally { await f.native.close(); f.cleanup(); }
+});
+
+test('a newer engine cannot force a change during an app update', async () => {
   const f = fixture({ engineOffered: true, engineFails: true });
   try {
     const job = await press(f);
     assert.equal(job.state, 'done', job.error);
-    assert.deepEqual(f.calls, ['app-download', 'control-update', 'engine-update', 'app-apply']);
-    assert.match(job.summary, /Engine step: engine test start failed/);
+    assert.deepEqual(f.calls, ['app-download', 'app-apply']);
+    assert.doesNotMatch(job.summary, /Engine step/);
   } finally { await f.native.close(); f.cleanup(); }
 });
 
-test('Control and engine both failing still reaches the installer; a failing installer names the earlier failures', async () => {
+test('the app job reports its own failure without attributing unrelated component failures', async () => {
   const f = fixture({ engineOffered: true, engineFails: true, controlFails: true });
   try {
     const job = await press(f);
@@ -80,10 +104,10 @@ test('Control and engine both failing still reaches the installer; a failing ins
   try {
     const job = await press(g);
     assert.equal(job.state, 'error');
-    // the job error is the plain sentence; the raw text (behind "Details" in the app) carries the installer failure and what failed before it
+    // The raw installer failure is available under Details.
     const raw = `${job.error} ${job.details ?? ''}`;
     assert.match(raw, /could not start the installer/);
-    assert.match(raw, /Before that: Control step: Control archive did not unpack/);
+    assert.doesNotMatch(raw, /Before that: Control step/);
   } finally { await g.native.close(); g.cleanup(); }
 });
 
@@ -97,11 +121,11 @@ test('without an app update waiting, a failing Control step is still the job err
 });
 
 test('an update lock that is held for a moment is waited for, then the update goes on', async () => {
-  const f = fixture({ lockBusyTimes: 2 });
+  const f = fixture({ lockBusyTimes: 2, appAvailable: false });
   try {
     const job = await press(f);
     assert.equal(job.state, 'done', job.error);
-    assert.deepEqual(f.calls, ['app-download', 'control-update', 'control-update', 'control-update', 'app-apply']);
+    assert.deepEqual(f.calls, ['control-update', 'control-update', 'control-update']);
     assert.doesNotMatch(job.summary, /Not everything was updated/);
   } finally { await f.native.close(); f.cleanup(); }
 });
@@ -133,15 +157,16 @@ test('the shell answering 409 "already running" is joined, not failed (a downloa
   await assert.rejects(refused.apply(), /No downloaded app update is staged/);
 });
 
-test('Settings > Update: the one-click job, errors shown inside the dialog, never disabled by a loaded model', () => {
+test('Settings opens the same review as the sidebar and only an explicit review decision stages a package', () => {
   const settings = src('../src/components/SettingsUpdates.tsx');
-  assert.match(settings, /startSeamlessUpdate\(\)/, 'Strata updates through the same job as the sidebar button');
-  assert.doesNotMatch(settings, /nativeAction\('operations', \{ kind \}\)\s*;\s*\n\s*setConfirm\(''\);/, 'no silent close after a plain job start');
-  const dialog = settings.slice(settings.indexOf('<Dialog open='));
-  assert.match(dialog, /confirmError \?/, 'a refused press is said in the dialog');
+  const dialog = src('../src/components/AppUpdateReview.tsx');
+  assert.match(settings, /openUpdateReview\(\)/);
+  assert.doesNotMatch(settings, /startSeamlessUpdate|nativeAction/);
   assert.match(dialog, /role="alert"/);
-  assert.match(dialog, /confirm !== 'update-strata' && \(native\?\.instances\.length \?\? 0\) > 0/, 'a loaded model only blocks the engine update, not Strata');
-  assert.match(dialog, /Another update is still running/, 'a running job is explained instead of a dead button');
+  assert.match(dialog, /Update when idle/);
+  assert.match(dialog, /Confirm update/);
+  assert.match(dialog, /disabled=\{!canStage \|\| busy\}/);
+  assert.match(dialog, /startSeamlessUpdate\(s.id\)/);
 });
 
 test('Settings-started Control-only update (the one-click job, no app update waiting): the running host moves to the new Control at once', async () => {

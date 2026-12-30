@@ -2,6 +2,7 @@
 // Built with -DSTRATA_BUILD_CONVERSATION_TESTS=ON; no CUDA, no model.
 #include "strata/core/conversation_file.hpp"
 #include "strata/core/session_save_reclaim.hpp"
+#include "strata/kernels/lora.hpp"
 
 #include <array>
 #include <cerrno>
@@ -818,6 +819,23 @@ int main() {
         check(::stat(link.c_str(), &st) == 0 && (st.st_mode & 0777) == 0600, "the session file is mode 0600");
     }
 #endif
+
+    // a LoRA adapter's identity: the slot counts, not only the tensors
+    {
+        const auto digest = [](size_t slot, float b0) {
+            std::vector<strata::kernels::LoraLayerHost> slots(8 * 13);
+            check(slots[slot].stack(2, 2, 1, 1.0f, {1.0f, 2.0f}, {b0, 4.0f}), "stack one adapter");
+            SessionIdentityBuilder b(0x4c4f5241ull);
+            strata::kernels::lora_identity(b, slots);
+            return b.digest();
+        };
+        const uint64_t q3 = digest(3 * 8 + 3, 3.0f);
+        check(q3 == digest(3 * 8 + 3, 3.0f), "the same adapter gives the same identity");
+        check(q3 != digest(5 * 8 + 3, 3.0f), "the same tensors on another target give another identity");
+        check(q3 != digest(3 * 8 + 7, 3.0f), "the same tensors on another layer give another identity");
+        check(q3 != digest(3, 3.0f), "the same tensors on the mixer output give another identity");
+        check(q3 != digest(3 * 8 + 3, 3.5f), "another value gives another identity");
+    }
 
     fs::remove_all(dir);
     std::printf("conversation_file_test: %d checks passed\n", checks);

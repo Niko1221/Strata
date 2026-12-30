@@ -72,6 +72,26 @@ def is_muse_model_path(path) -> bool:
     return bool(_MUSE_MODEL_RE.fullmatch(name))
 
 
+def slot_cache_args(args: list[str], cfg: dict, exe: str | None, *, announce: bool = True) -> list[str]:
+    """Forward run config `slot_cache_mib` (host RAM conversation KV cache, MiB; 0/absent = off) as
+    `--slot-cache-mib N` when the engine binary supports the flag (matching `inkling_kind.slot_cache_args`)."""
+    mib = cfg.get("slot_cache_mib")
+    if isinstance(mib, bool) or not isinstance(mib, int) or mib <= 0 or "--slot-cache-mib" in args:
+        return args
+    try:
+        with open(str(exe), "rb") as f:
+            known = b"--slot-cache-mib" in f.read()
+    except (OSError, TypeError):
+        known = False
+    if not known:
+        if announce:
+            print('[strata] "slot_cache_mib" is set, but this Muse Glimmer engine has no --slot-cache-mib: conversations are not parked (update Strata)', flush=True)
+        return args
+    if announce:
+        print(f"[strata] slot cache: up to {mib} MiB of RAM keep parked Muse Glimmer conversations across slot evictions", flush=True)
+    return args + ["--slot-cache-mib", str(mib)]
+
+
 def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> list[str]:
     """The arguments of a Muse Glimmer start: the config's and the options the person set by hand over them, and nothing else."""
     from strata_control import user_args
@@ -82,6 +102,9 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     if cfg.get("ui_vision_enabled") is False:
         from serve.server_parts.http_api import strip_vision_flags
         args = strip_vision_flags(args)
+    # #10827: strip --prompt-cache-spread from saved configs (strata-glimmer rejects it as an unknown flag in --serve mode).
+    args = [a for a in args if a != "--prompt-cache-spread"]
+    args = slot_cache_args(args, cfg, exe, announce=announce)
     return args
 
 
@@ -332,7 +355,7 @@ def extra_prompt_tokens(paths: list[str], *, patch_count: int, info: dict | None
 
 
 def encode_path(path: str) -> str:
-    return str(path)
+    return str(path).replace("%", "%25").replace(" ", "%20")
 
 
 def write_images(sources, load, normalize, cancel=None) -> list[str]:

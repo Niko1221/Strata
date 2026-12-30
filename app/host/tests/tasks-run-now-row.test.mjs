@@ -7,9 +7,10 @@ import { readFileSync } from 'node:fs';
 const tasks = readFileSync(new URL('../src/screens/Tasks.tsx', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
 
 test('the list row and the task page decide "Run now" by the same canRun, and a running task can always be stopped', () => {
-  assert.ok(/const canRun = !!loaded \|\| !!native\?\.instances\.some\(i => i\.status === 'ready'\);/.test(tasks));
-  const row = tasks.match(/<article key=\{t\.id\} className="task-row">[\s\S]*?<\/article>/)?.[0] ?? '';
-  assert.ok(row.includes("disabled={pending || !canRun && t.status !== 'running'}"), 'the row button');
-  assert.ok(!/disabled=\{pending \|\| !loaded\}/.test(row), 'the row no longer asks only the older runtime');
-  assert.ok(tasks.includes("disabled={pending || !canRun && currentTask.status !== 'running'}"), 'the task page button');
+  assert.match(tasks, /<TaskEditor[^>]*canRun=\{canRun\}/, 'drafting and running use the same local model');
+  assert.match(tasks, /<RunAction task=\{task\} operation=\{operation\} canRun=\{canRun\}/);
+  assert.match(tasks, /<RunAction\s+primary\s+task=\{currentTask\}\s+operation=\{operations.get\(currentTask.id!\)\}\s+canRun=\{canRun\}/);
+  assert.match(tasks, /const load = !running && !canRun/);
+  assert.match(tasks, /disabled=\{!!operation \|\| \(!!task.archived && !running\)\}/);
+  assert.match(tasks, /inflight.current.has\(id\)/, 'in-flight actions lock only one task');
 });

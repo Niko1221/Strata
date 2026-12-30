@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
+import { effortWord } from '../server/effort-word.mjs';
 import {
   isNemochonk, isNemochonkFamily, isNemochonkInstance, nemochonkVisionShard, withoutNemochonkVision, nemochonkEffortWord, nemochonkEffortChoice, nemochonkEffortPatch, nemochonkMtpChoice, nemochonkMtpPatch,
   NEMOCHONK_READY_S, NEMOCHONK_DRAIN_S, NEMOCHONK_MODELS, NEMOCHONK_FAMILY, NEMOCHONK_ARCH, NEMOCHONK_DMTP5_KEY, NEMOCHONK_VISION_KEY, NEMOCHONK_DMTP5_FILE, NEMOCHONK_VISION_FILE, NEMOCHONK_CONTEXTS,
@@ -18,7 +19,7 @@ import { runtimeVision, markPictures } from '../server/native-vision.mjs';
 import { checkRunConfig } from '../server/run-config-check.mjs';
 import { looksLikeStrataModelId, sameModelName } from '../server/model-ids.mjs';
 import { NATIVE_FIELDS, APP_OWNED_FIELDS, speedSwitchApplies } from '../server/native-settings.mjs';
-import { LOCAL_EFFORTS, NEMOCHONK_LOCAL_EFFORTS } from '../server/agent/profile.mjs';
+import { buildProfile, LOCAL_EFFORTS, NEMOCHONK_LOCAL_EFFORTS } from '../server/agent/profile.mjs';
 
 const root = join(import.meta.dirname, '..');
 const bundle = async entry => {
@@ -43,8 +44,9 @@ test('the names of the app are the names of the Python family module', () => {
   assert.equal(py('DMTP5_FILE'), NEMOCHONK_DMTP5_FILE);
   assert.equal(py('VISION_FILE'), NEMOCHONK_VISION_FILE);
   assert.equal(py('COMPONENT'), 'strata-nemochonk');
-  assert.match(python, /BUILDS = \("Ultra", "Compact"\)/);
-  assert.deepEqual(NEMOCHONK_MODELS, ['Ultra', 'Compact']);
+  assert.match(python, /OFFICIAL_BUILDS = \("Ultra", "Compact"\)/);
+  assert.match(python, /CHIPS_BUILDS = \("CHiPS-Ultra", "CHiPS-Compact"\)/);
+  assert.deepEqual(NEMOCHONK_MODELS, ['Ultra', 'Compact', 'CHiPS-Ultra', 'CHiPS-Compact']);
   assert.match(python, /DEFAULT_CONTEXT = 131_072/);
   assert.equal(NEMOCHONK_DEFAULT_CONTEXT, 131072);
   assert.match(python, /CONTEXTS = \(4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576\)/);
@@ -109,11 +111,12 @@ test('reasoning has three levels: Off sends none, Low low, Medium and High high,
   assert.match(composer, /isNemoActive \? nemoEfforts/);
   assert.match(composer, /isHy4Active \? 'High' : isNemoActive \? 'High'/);
   const bridge = src('server/agent/agent-bridge.mjs');
-  assert.match(bridge, /isNemoRoute \|\| isQwen4Route \? 'High'/);
-  const profile = src('server/agent/profile.mjs');
-  assert.match(profile, /isNemoModel \? NEMOCHONK_LOCAL_EFFORTS : isHy4Model/);
-  const index = src('server/index.mjs');
-  assert.equal(index.split('nemochonkEffortWord(thinkKey)').length, 3, 'the chat and the endpoint turn the menu level into the request the same way');
+  assert.match(bridge, /\[\/\^nemochonk\/i, 'nemochonk', 'High'\]/);
+  assert.deepEqual(['Off', 'Medium', 'xhigh'].map(level => effortWord({ arch: 'nemochonk' }, level)), ['none', 'high', 'max'], 'the direct chat sends the word of this family');
+  for (const model of [{ arch: 'nemochonk', modelId: 'renamed' }, { modelId: 'nemochonk-nano-95b-a7b' }]) {
+    const { patch } = buildProfile({ local: [{ id: 'a', baseUrl: 'http://127.0.0.1:9/v1', context: 32768, ...model }] });
+    assert.deepEqual(JSON.parse(patch.slice(patch.indexOf('\n'))).find(e => e.id === 'llm-pi-ai').config.providers['strata-local'].models[0].reasoningEfforts, NEMOCHONK_LOCAL_EFFORTS);
+  }
   assert.match(src('server/agent/llm-shape.mjs'), /nemochonk\|qwen4-35b-a3b/, 'it pins nothing through strata_prefix: its own prefix cache');
 });
 
@@ -180,7 +183,8 @@ test('the host installs and loads NemoChonk like the other native programs, with
   assert.ok(NEMOCHONK_DRAIN_S >= 60, 'stopping gives back the pinned expert memory: more than the 23 s the other models get');
   assert.match(control, /drafterOnly!==true&&!isNemochonkFamily\(args\.family\)&&.*&&!isLing32Family\(args\.family\)&&!isQwen4Family\(args\.family\)&&packaged/, 'the install job runs no Qwen engine step: setup fetches the shape engine itself');
   assert.match(control, /floor=isNemochonk\(config\)\?NEMOCHONK_READY_S:isLing32\(config\)\?LING32_READY_S:/, 'a tiered start waits up to the serve window');
-  assert.equal(control.split('drainSeconds:NEMOCHONK_DRAIN_S').length, 3, 'a start and a restart of a NemoChonk instance pass the longer drain');
+  assert.equal(control.split('...drainOf(instance)').length, 3, 'a start and a restart of a NemoChonk instance pass the longer drain');
+  assert.match(control, /\[NEMOCHONK_ARCH\]:NEMOCHONK_DRAIN_S/);
   assert.match(control, /if\(cfg\.mtp===false\)delete cfg\[NEMOCHONK_DMTP5_KEY\]/, 'Drafting off leaves the shard out of the start, the file keeps it');
   assert.match(control, /isNemochonk\(cfg\)\?NEMOCHONK_ARCH:/, 'the instance says arch nemochonk');
   assert.match(control, /const pictureFamily=isLing32\(config\)\?'ling-3\.2-air':isNemochonk\(config\)\?'nemochonk'/, 'a missing picture shard is fetched');
@@ -261,7 +265,8 @@ test('the Models panel treats NemoChonk like Ling for the engine and the draftin
   assert.match(models, /\{tr\(!isHy4Selected \|\| isLingSelected \|\| isQ4Selected \? <div className="native-choice__col"><span className="native-choice__label">\{tr\("Computer use"\)\}/, 'Computer use is offered for NemoChonk (owner rule 12-19: tests/nemochonk-reserve.test.mjs)');
   assert.match(models, /isNemoSelected \? \[\.\.\.NEMOCHONK_CONTEXTS\] : null/, 'the context menu goes up to 1M');
   assert.match(src('src/lib/native.ts'), /nemochonk\?:\{tier:'A'\|'B'\|'C'\|null;/);
-  assert.match(src('src/components/EngineWarning.tsx'), /'nemochonk': 'nemochonk'/);
+  assert.match(src('src/components/EngineWarning.tsx'), /!shapeEngineUsable\(native, family\)/);
+  assert.match(src('src/lib/model-pick.ts'), /'nemochonk': 'nemochonk'/);
   assert.match(src('src/lib/own-files-vision.ts'), /family === 'nemochonk'/);
 });
 

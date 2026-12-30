@@ -111,7 +111,9 @@ void mtp_quant_q4_0(const float* x, void* dst, int64_t n) { ggml_quantize_chunk(
 namespace strata::metal_engine {
 bool mtp_load(const std::string& rt_dir, int max_t, std::string& err);
 void mtp_bind_state(strata::core::QsaState& st);
-bool mtp_prefill(const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err);
+bool mtp_prefill(const int32_t* next_tokens, int64_t n, int64_t cell0, int64_t first_needed, std::string& err);
+int64_t mtp_attn_cells();   // the cells the draft layer's attention reads back from its own (geo::BUD)
+int64_t prompt_chunk_max();   // the most rows one prompt chunk (prompt_run's on_chunk) can have
 bool mtp_draft(int T, const int32_t* tokens, int64_t p, int a, int max_steps, int32_t* drafts, float* probs, float min_p,
                int* n_drafts, std::string& err);
 }  // namespace strata::metal_engine
@@ -437,10 +439,18 @@ bool MtpDrafter::make_q4_head(std::string& err) {
 bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, SessionState& ss, int max_t, std::string& err,
                       int64_t window, const MtpDrafter* shared, bool skip_kv) {
 #if defined(STRATA_GPU_METAL)
-    (void) window; (void) shared; (void) skip_kv;
+    (void) shared; (void) skip_kv;
     g_ = &g;
     ss_ = &ss;
     max_t_ = max_t;
+    // The Metal draft attention reads only the trailing mtp_attn_cells() cells, so prefill() skips the rows before them
+    // (first_needed_for(), #6415). Default ON out-of-the-box; STRATA_METAL_MTP_SKIP=0 computes every row.
+    static const bool skip_on = [] {
+        const char* e = std::getenv("STRATA_METAL_MTP_SKIP");
+        return !(e && std::string(e) == "0");
+    }();
+    // (--mtp-window is the CUDA drafter's attention window: a narrower one here would skip cells the Metal attention reads)
+    window_ = mtp_rows::metal_window(skip_on, window, strata::metal_engine::mtp_attn_cells());
     if (!strata::metal_engine::mtp_load(rt_dir, max_t, err)) return false;
     strata::metal_engine::mtp_bind_state(st_);   // the parked conversation's draft K/V is the window's own buffers
     return true;
@@ -1275,6 +1285,11 @@ uint64_t MtpDrafter::bind_bytes(uint64_t head_row_bytes, int64_t n_vocab) const 
             if (size >= 4 && size % 4 == 0) {
                 dvocab_n = (int64_t) (size / 4);
                 dhead_bytes = (uint64_t) dvocab_n * head_row_bytes + (uint64_t) size;
+                // STRATA_Q6_PACKED=1 (#11214): bind() keeps a packed copy beside the Q6_K rows. Not added where r9700_q4_draft_active():
+                // bind() then cuts the subset to about 50000 rows, so the default file's 106299 priced above cover both copies.
+                if (head_row_bytes == (uint64_t) (g_->n_embd / 256 * 210) && !q4_head_ &&
+                    strata::kernels::native_q6_k_packed_enabled() && !strata::core::r9700_q4_draft_active())
+                    dhead_bytes += strata::kernels::native_q6_k_packed_bytes((int) g_->n_embd, (int) dvocab_n);
             }
         }
     }
@@ -1498,7 +1513,7 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
             std::getenv("STRATA_RDNA23_NO_MTP_SUB") == nullptr) {
             size_t free_b = 0, total_b = 0;
             if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b >= (1600ull << 20)) {
-                const int64_t prefix_n = strata::core::rdna23_device_card(device_) == strata::core::Rdna23Card::Rx7900Xt
+                const int64_t prefix_n = strata::core::rdna23_is_navi31(strata::core::rdna23_device_card(device_))
                     ? int64_t(49152) : int64_t(32768);
                 const int64_t tail_start = std::min<int64_t>(248000, n_vocab_);
                 const int64_t p_end = std::min<int64_t>(prefix_n, tail_start);
@@ -1592,8 +1607,9 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
             if (q4_head_ && !make_q4_head(err)) return false;
             if (dhead_type_ == 14 && strata::kernels::native_q6_k_packed_enabled()) {   // STRATA_Q6_PACKED=1
                 dhead_plain_ = false;
-                strata::kernels::native_q6_k_pack(dhead_, (int) (row_bytes / 210) * 256, (int) n_dvocab_,
-                                                  "MTP draft head");
+                const int n_in = (int) (row_bytes / 210) * 256;
+                if (strata::kernels::native_q6_k_pack(dhead_, n_in, (int) n_dvocab_, "MTP draft head"))
+                    vram_ += strata::kernels::native_q6_k_packed_bytes(n_in, (int) n_dvocab_);
             }
             // STRATA_MTP_Q8_SM60=1: the subset on the Pascal GEMV like the main head, but packed in place - nothing but
             // record_rest's native_mmvq reads it (the prompt path never does), and a copy would cost its size again
@@ -2778,12 +2794,20 @@ bool MtpDrafter::reserve_prefill(int64_t n, std::string& err) {
     return true;
 }
 
+int64_t MtpDrafter::prompt_chunk_max() const {
+#if defined(STRATA_GPU_METAL)
+    return strata::metal_engine::prompt_chunk_max();
+#else
+    return 0;   // (the CUDA drafter keeps the prompt's last window only: first_needed())
+#endif
+}
+
 bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err,
                          bool sync) {
     if (kv_skipped_) { err = "mtp: this drafter owns shared weights only (no private K/V)"; return false; }
 #if defined(STRATA_GPU_METAL)
     (void) R_rows; (void) sync;   // the rows are the decode window's own (the Metal drafter reads them in place)
-    return strata::metal_engine::mtp_prefill(next_tokens, n, cell0, err);
+    return strata::metal_engine::mtp_prefill(next_tokens, n, cell0, this->first_needed_for(cell0, n), err);
 #endif
     const OnDevice on_device(device_);
     // Pure drafter: Verifier checks every draft token at 0-ULP exact, so running MTP in fast TC mode is 100% lossless.
