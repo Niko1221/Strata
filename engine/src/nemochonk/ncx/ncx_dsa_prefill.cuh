@@ -1695,8 +1695,9 @@ __global__ void __launch_bounds__(256, 2) k_dsa_indexer_scores_window(
 }
 
 #if !defined(STRATA_USE_HIP)
-// ---- #12075 Exact Stride-16 Filtered Deep-Context 64x64 mma.sync Indexer + Ordered Top-K (CUDA sm_80+) ----
-// Stage 1: Score every 16th key (j = 0, 16, 32, ...) into coarse_scores[t, c] (16x less compute & score memory).
+// ---- #12075 Exact Stride-8 Filtered Deep-Context 64x64 mma.sync Indexer + Ordered Top-K (CUDA sm_80+) ----
+// Stage 1: Score every 8th key (j = 0, 8, 16, ...) into coarse_scores[t, c] (8x less compute & score memory;
+// expected Stage-2 candidates = 8 * 2048 = 16,384 << cand_cap = 32,768 -> 0% overflow across 512-row batches!).
 __global__ void __launch_bounds__(128, 2) k_dsa_coarse_scores_cuda(
     const __nv_bfloat16* __restrict__ q_idx,
     const __nv_bfloat16* __restrict__ w_idx,
@@ -1734,7 +1735,7 @@ __global__ void __launch_bounds__(128, 2) k_dsa_coarse_scores_cuda(
         const int idx = tid + it * 128;
         const int jr = idx >> 4;
         const int kc = (idx & 15) << 3;
-        const int key_pos = (c0 + jr) * 16;
+        const int key_pos = (c0 + jr) * 8;
         const bool ok = (jr < cc) && (key_pos < max_kv);
         const uint32_t addr = (uint32_t)__cvta_generic_to_shared(&sK[jr][kc]);
         const __nv_bfloat16* src = idx_k_cache + (size_t)min(key_pos, max(max_kv - 1, 0)) * 128 + kc;
@@ -1795,13 +1796,13 @@ __global__ void __launch_bounds__(128, 2) k_dsa_coarse_scores_cuda(
         const int col1 = col0 + 1;
         if (qr0 < tc) {
             float* srow = coarse_scores + (size_t)(t0 + qr0) * n_coarse;
-            if (col0 < n_coarse) srow[col0] = (col0 * 16 <= lim0) ? tot[n][0] : -3.402823466e+38f;
-            if (col1 < n_coarse) srow[col1] = (col1 * 16 <= lim0) ? tot[n][1] : -3.402823466e+38f;
+            if (col0 < n_coarse) srow[col0] = (col0 * 8 <= lim0) ? tot[n][0] : -3.402823466e+38f;
+            if (col1 < n_coarse) srow[col1] = (col1 * 8 <= lim0) ? tot[n][1] : -3.402823466e+38f;
         }
         if (qr1 < tc) {
             float* srow = coarse_scores + (size_t)(t0 + qr1) * n_coarse;
-            if (col0 < n_coarse) srow[col0] = (col0 * 16 <= lim1) ? tot[n][2] : -3.402823466e+38f;
-            if (col1 < n_coarse) srow[col1] = (col1 * 16 <= lim1) ? tot[n][3] : -3.402823466e+38f;
+            if (col0 < n_coarse) srow[col0] = (col0 * 8 <= lim1) ? tot[n][2] : -3.402823466e+38f;
+            if (col1 < n_coarse) srow[col1] = (col1 * 8 <= lim1) ? tot[n][3] : -3.402823466e+38f;
         }
     }
 #else
@@ -2185,11 +2186,11 @@ __global__ void __launch_bounds__(128, 2) k_dsa_scores_filter_hip_wmma(
 
 // Stage 1b (portable CUDA + HIP): Exact 11+11+10-bit radix lower bound tau[t] = topk-th largest coarse score.
 __global__ void __launch_bounds__(256) k_dsa_coarse_bound(
-    const float* __restrict__ coarse_scores, int n_coarse, int pos_start, int topk,
+    const float* __restrict__ coarse_scores, int n_coarse, int coarse_stride, int pos_start, int topk,
     uint32_t* __restrict__ tau_ord_out, uint32_t* __restrict__ cand_cnts) {
     const int t = static_cast<int>(blockIdx.x);
     const int tid = threadIdx.x;
-    const int valid = min(n_coarse, (pos_start + t) / 16 + 1);
+    const int valid = min(n_coarse, (pos_start + t) / coarse_stride + 1);
     if (tid == 0) cand_cnts[t] = 0u;
     if (valid <= topk) {
         if (tid == 0) tau_ord_out[t] = 0u;
@@ -2371,8 +2372,15 @@ static bool launch_dsa_indexer_topk_filtered_impl(
     int pos_start, int T, int idx_heads, int idx_dim, int topk, int sm_ver, cudaStream_t st) {
     static const int flt_env = std::getenv("NCX_DSA_FILTER") ? std::atoi(std::getenv("NCX_DSA_FILTER")) : 1;
     const int max_kv = pos_start + T;
-    const int n_coarse = (max_kv + 15) / 16;
-    if (!flt_env || idx_dim != 128 || idx_heads <= 0 || idx_heads > 8 || topk != 2048 || max_kv < 65536 || n_coarse <= topk) {
+#if defined(STRATA_USE_HIP)
+    constexpr int COARSE_STRIDE = 16;
+    const int min_kv = 65536;
+#else
+    constexpr int COARSE_STRIDE = 8;  // expected Stage-2 candidates = 8 * 2048 = 16,384 << cand_cap = 32,768 (0% overflow!)
+    const int min_kv = 131072;
+#endif
+    const int n_coarse = (max_kv + COARSE_STRIDE - 1) / COARSE_STRIDE;
+    if (!flt_env || idx_dim != 128 || idx_heads <= 0 || idx_heads > 8 || topk != 2048 || max_kv < min_kv || n_coarse <= topk) {
         return false;
     }
 #if defined(STRATA_USE_HIP)
@@ -2383,7 +2391,7 @@ static bool launch_dsa_indexer_topk_filtered_impl(
 #endif
     // Reuse score_scratch: cand_cap pairs of (uint32_t idx, uint32_t ord) per query row = 2 * cand_cap uint32_t/row
     const int cand_cap = (int)std::min<size_t>(32768u, score_scratch_elems / (size_t)(2 * T));
-    if (cand_cap < 8192 || (size_t)T * (size_t)n_coarse > score_scratch_elems) return false;
+    if (cand_cap < 24576 || (size_t)T * (size_t)n_coarse > score_scratch_elems) return false;
     if (!g_dsa_flt.ensure(T)) return false;
 
     const float w_scale = 1.0f / sqrtf((float)(idx_dim * idx_heads));
@@ -2394,7 +2402,7 @@ static bool launch_dsa_indexer_topk_filtered_impl(
     k_dsa_coarse_scores_cuda<<<dim3((n_coarse + 63) / 64, (T + 63) / 64), 128, 0, st>>>(
         q_idx, w_idx, idx_k_cache, score_scratch, pos_start, T, n_coarse, max_kv, idx_heads, w_scale);
 #endif
-    k_dsa_coarse_bound<<<T, 256, 0, st>>>(score_scratch, n_coarse, pos_start, topk, g_dsa_flt.tau, g_dsa_flt.cnts);
+    k_dsa_coarse_bound<<<T, 256, 0, st>>>(score_scratch, n_coarse, COARSE_STRIDE, pos_start, topk, g_dsa_flt.tau, g_dsa_flt.cnts);
     uint32_t* cand_idx = reinterpret_cast<uint32_t*>(score_scratch);
     uint32_t* cand_ord = cand_idx + (size_t)T * (size_t)cand_cap;
 #if defined(STRATA_USE_HIP)

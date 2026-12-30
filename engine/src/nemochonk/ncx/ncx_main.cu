@@ -5277,9 +5277,9 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
             }
         }
         // Past 512K->1M on tighter arenas where dense 32*max_end exceeds budget, still borrow compact
-        // scratch for the stride-16 filtered 64x64 mma.sync indexer (16x smaller: max(max_end/16, 32K) floats/row).
-        if (pp_idx_tile == 0 && max_end >= 65536u) {
-            const size_t per_row_flt = std::max<size_t>((max_end + 15u) / 16u, 32768u);
+        // scratch for the stride-8 filtered 64x64 mma.sync indexer (8x smaller: max(max_end/8, 64K) floats/row).
+        if (pp_idx_tile == 0 && max_end >= 131072u) {
+            const size_t per_row_flt = std::max<size_t>((max_end + 7u) / 8u, 65536u);
             const size_t cur_flt_fit = idx_scores_elems / per_row_flt;
             const int flt_cap = std::min(T, std::max(pp_idx_req, 512));
             for (int cand_tile : { flt_cap, 256, 128, 64 }) {
@@ -7337,12 +7337,12 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
                     }
                 }
             };
-            // Stride-16 exact filtered indexer + top-k (#12075): sizes tile by compact coarse/candidate footprint
-            // (16x smaller than dense d_idx_scores) so 64x64 mma.sync stays active past 512K -> 1M even without large score buffers!
+            // Stride-8 exact filtered indexer + top-k (#12075): sizes tile by compact coarse/candidate footprint
+            // (8x smaller than dense d_idx_scores, 2x cand_cap headroom -> 0% overflow) so 64x64 mma.sync stays active past 512K -> 1M!
             int flt_tile = 0;
-            if (det_topk && idx_fast && !record_hist && !eff_ikc_is_host && p0 + T >= 65536 && idx_scores_elems > 0) {
-                const size_t n_coarse = ((size_t)(p0 + T) + 15u) / 16u;
-                const size_t per_row_flt = std::max<size_t>(n_coarse, 32768u);
+            if (det_topk && idx_fast && !record_hist && !eff_ikc_is_host && p0 + T >= 131072 && idx_scores_elems > 0) {
+                const size_t n_coarse = ((size_t)(p0 + T) + 7u) / 8u;
+                const size_t per_row_flt = std::max<size_t>(n_coarse, 65536u);
                 const size_t flt_fit = idx_scores_elems / per_row_flt;
                 if (flt_fit >= 32u) {
                     const int capped = (int)std::min<size_t>((size_t)T, std::min<size_t>(512u, flt_fit));
@@ -7352,7 +7352,7 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
             if (flt_tile >= 32) {
                 for (int t0 = 0; t0 < T; t0 += flt_tile) {
                     const int tc = std::min(flt_tile, T - t0);
-                    if (tc >= 32 && p0 + t0 + tc >= 65536 &&
+                    if (tc >= 32 && p0 + t0 + tc >= 131072 &&
                         ncx::launch_dsa_indexer_topk_filtered(d_idx_q + (size_t)t0 * IDX_HEADS * IDX_HD, d_idx_w + (size_t)t0 * IDX_HEADS,
                                                               eff_ikc, d_idx_scores, idx_scores_elems,
                                                               d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, IDX_HEADS, IDX_HD, DSA_TOPK, smv, st)) {
