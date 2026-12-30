@@ -4475,7 +4475,7 @@ void Engine::setup_experts() {
                         j.w2off = h_tab_meta[(size_t)g].w2off;
                         j.c1 = h_tab_meta[(size_t)g].c1;
                         j.c2 = h_tab_meta[(size_t)g].c2;
-                        j.flags = h_tab_meta[(size_t)g].flags;
+                        j.flags = h_tab_meta[(size_t)g].flags | ncx::NCX_CPUX_FLAG_IMMUTABLE_W1;
                         j.z = zt.data() + (size_t)k * LAT;
                         j.zh = nullptr;
                         j.y = yt.data() + (size_t)k * LAT;
@@ -6660,7 +6660,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
                 j.w2off = h_tab_meta[(size_t)g].w2off;
                 j.c1 = h_tab_meta[(size_t)g].c1;
                 j.c2 = h_tab_meta[(size_t)g].c2;
-                j.flags = h_tab_meta[(size_t)g].flags;
+                j.flags = h_tab_meta[(size_t)g].flags | ncx::NCX_CPUX_FLAG_IMMUTABLE_W1;
                 j.z = h_zf.data() + (size_t)(p / TOPK) * LAT;
                 j.zh = nullptr;
                 j.y = ((cpu_mapped && T <= 8) ? h_ycpu_m : h_ycpu.data()) + cjobs.size() * LAT;
