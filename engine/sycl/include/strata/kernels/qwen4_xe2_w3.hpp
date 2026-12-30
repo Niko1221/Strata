@@ -162,6 +162,15 @@ bool qwen4_xe2_w3_try_gdn_prefill(int gdn_idx, int Hk, int Hv, int Dv, int T,
                                   const float* norm_w, uint16_t* y_h, int ld_y, float eps,
                                   void* stream) noexcept;
 
+// --- Wave-4 Fused LM-Head + Argmax (`xe2_fused_head_sample`, Q6_K / Q5_K / Q8_0 / RawQ4_K) ---
+bool qwen4_xe2_w4_head_enabled(void* stream) noexcept;
+bool qwen4_xe2_w4_prewarm_head_host(int quant_type, const void* host_gguf, const void* dev_weights,
+                                    int V, int K, int max_t, void* stream) noexcept;
+void qwen4_xe2_w4_rebind_head_key(const void* old_dev_weights, const void* new_dev_weights) noexcept;
+bool qwen4_xe2_w4_head_ready(int quant_type, const void* dev_weights, int V, int K, int M, void* stream) noexcept;
+bool qwen4_xe2_w4_try_head_argmax(const float* x_f32, int M, int32_t* out_ids, void* stream) noexcept;
+bool qwen4_xe2_w4_try_head_logits(const float* x_f32, int M, float* logits_out, void* stream) noexcept;
+
 #else  // !STRATA_Q4_LITE — zero-touch inline no-ops for flash_next and all other geometries
 
 inline bool qwen4_xe2_w3_compiled() noexcept { return false; }
@@ -216,6 +225,12 @@ inline bool qwen4_xe2_w3_gdn_commit_all(const int32_t*, void*) noexcept { return
 inline bool qwen4_xe2_w3_try_gdn_prefill(int, int, int, int, int, float*, float*, const float*, const float*,
                                          const float*, const float*, const float*, const float*, const float*,
                                          uint16_t*, int, float, void*) noexcept { return false; }
+inline bool qwen4_xe2_w4_head_enabled(void*) noexcept { return false; }
+inline bool qwen4_xe2_w4_prewarm_head_host(int, const void*, const void*, int, int, int, void*) noexcept { return false; }
+inline void qwen4_xe2_w4_rebind_head_key(const void*, const void*) noexcept {}
+inline bool qwen4_xe2_w4_head_ready(int, const void*, int, int, int, void*) noexcept { return false; }
+inline bool qwen4_xe2_w4_try_head_argmax(const float*, int, int32_t*, void*) noexcept { return false; }
+inline bool qwen4_xe2_w4_try_head_logits(const float*, int, float*, void*) noexcept { return false; }
 
 #endif  // STRATA_Q4_LITE
 

@@ -6,6 +6,7 @@
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/qwen4_xe2_w3.hpp"
 #include "strata/platform/memory.hpp"
 #include "strata/core/geometry.hpp"
 
@@ -185,8 +186,18 @@ bool NativeHead::load(const std::vector<std::string> &shards, int64_t n_in,
                 strata::kernels::native_q6_k_pack(weights_, n_in_, n_out_, "output head");
             }
         }
-        if (type_ == 14 && !strata::kernels::native_q6_k_packed_enabled() && strata::kernels::native_q6_k_planar_enabled())   // STRATA_Q6_PLANAR: stored as planes (same bytes)
+        // Wave-4 Intel Xe2 fused head + argmax (strictly q4_lite via #ifdef STRATA_Q4_LITE; inline no-op on flash_next).
+        // Skip Q8_0 (type_ == 8) because Battlemage already runs SyclBitplaneHead (vhead_bp_) by default on Q8_0.
+        // Pack directly from host GGUF bytes BEFORE native_q6_k_planar_adopt rewrites weights_ in-place.
+        if (host_ == nullptr && (type_ == 14 || type_ == 13 || type_ == 12)) {
+            strata::kernels::qwen4_xe2_w4_prewarm_head_host(
+                type_, src_ptr, weights_, n_out_, n_in_, 32, &dpct::get_in_order_queue());
+        }
+        if (type_ == 14 && !strata::kernels::native_q6_k_packed_enabled() && strata::kernels::native_q6_k_planar_enabled()) {  // STRATA_Q6_PLANAR: stored as planes (same bytes)
+            void* old_w = weights_;
             weights_ = strata::kernels::native_q6_k_planar_adopt(weights_, n_in_, n_out_, "output head");
+            strata::kernels::qwen4_xe2_w4_rebind_head_key(old_w, weights_);
+        }
         return true;
     } catch (const std::exception& error) {
         err = std::string("native head: ") + error.what();

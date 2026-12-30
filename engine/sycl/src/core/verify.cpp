@@ -1452,7 +1452,7 @@ bool Verifier::init(const WeightTable &wt, const ModelGeometry &g,
         strata::kernels::rope_scaling().type == strata::kernels::RopeScalingType::None) {
         const auto& rs = strata::kernels::rope_scaling();
 #ifdef STRATA_Q4_LITE
-        const int64_t kv_cells = ss.qsa_states.empty() ? 0 : ss.qsa_states[ss.qsa_primary()].max_cells;
+        const int64_t kv_cells = (ss.qsa_states != nullptr) ? ss.qsa_states[ss.qsa_primary()].max_cells : 0;
         const int max_ctx = (int) std::max<int64_t>(262144LL, std::max<int64_t>((int64_t) rs.orig_ctx, kv_cells));
 #else
         const int max_ctx = (int) std::max<double>(262144.0, rs.orig_ctx);
@@ -2912,7 +2912,16 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
             const bool use_vhead_bp = vhead_bp_ && vhead_bp_->ready() &&
                                       std::getenv("STRATA_LOGITS_DUMP") == nullptr &&
                                       std::getenv("STRATA_DBG_NAN") == nullptr;
+            const bool use_w4_head = !use_vhead_bp &&
+                                     strata::kernels::qwen4_xe2_w4_head_ready(
+                                         head_->type(), head_->weights(), (int) n_vocab_, (int) N, T, cs) &&
+                                     std::getenv("STRATA_LOGITS_DUMP") == nullptr &&
+                                     std::getenv("STRATA_DBG_NAN") == nullptr;
             try {
+                if (use_w4_head && strata::kernels::qwen4_xe2_w4_try_head_argmax(head_mixed_, T, m_out_, cs)) {
+                    stamp(g.n_layers, 1, 0);
+                    return true;
+                }
                 if(!b60_head_q8)native_quantize_q8_1(head_mixed_, xq_, (int) N, T, cs);
                 if (use_vhead_bp) {
                     vhead_bp_->argmax(xq_, T, m_out_, cs);
@@ -4161,7 +4170,10 @@ bool Verifier::run(int T, const int32_t *tokens, int64_t pos0, PoolMultiFn pool,
         return next_ == nullptr || next_->run(T, tokens, pos0, pool, next_user_, out, err);
     }
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
-    if (vhead_bp_ && vhead_bp_->ready() && std::getenv("STRATA_LOGITS_DUMP") == nullptr && std::getenv("STRATA_DBG_NAN") == nullptr) {
+    const bool w4_head_used = !vhead_bp_ && head_ && head_->loaded() && g_ &&
+        strata::kernels::qwen4_xe2_w4_head_ready(head_->type(), head_->weights(), (int) n_vocab_, (int) g_->n_embd, T, cs_);
+    if (((vhead_bp_ && vhead_bp_->ready()) || w4_head_used) &&
+        std::getenv("STRATA_LOGITS_DUMP") == nullptr && std::getenv("STRATA_DBG_NAN") == nullptr) {
         vhead_logits_stale_ = true;
         vhead_last_t_ = T;
     } else {
@@ -5762,7 +5774,10 @@ int Verifier::batch_poll(PoolMultiFn pool, void *user, std::string &err) try {
     if (ep_on() && !ep_check(err)) { b_running_ = false; return -1; }
     if (prof_on_) collect_profile();
     if (last_stage()) {
-        if (vhead_bp_ && vhead_bp_->ready() && std::getenv("STRATA_LOGITS_DUMP") == nullptr && std::getenv("STRATA_DBG_NAN") == nullptr) {
+        const bool w4_head_used = !vhead_bp_ && head_ && head_->loaded() && g_ &&
+            strata::kernels::qwen4_xe2_w4_head_ready(head_->type(), head_->weights(), (int) n_vocab_, (int) g_->n_embd, S, cs_);
+        if (((vhead_bp_ && vhead_bp_->ready()) || w4_head_used) &&
+            std::getenv("STRATA_LOGITS_DUMP") == nullptr && std::getenv("STRATA_DBG_NAN") == nullptr) {
             vhead_logits_stale_ = true;
             vhead_last_t_ = S;
         } else {
@@ -5787,6 +5802,12 @@ catch (sycl::exception const &exc) {
 
 void Verifier::materialize_vhead_logits() const {
     if (!vhead_logits_stale_ || !head_ || !head_->loaded() || vhead_last_t_ <= 0 || !g_ || !cs_) return;
+    if (!vhead_bp_ &&
+        strata::kernels::qwen4_xe2_w4_head_ready(head_->type(), head_->weights(), (int) n_vocab_, (int) g_->n_embd, vhead_last_t_, cs_) &&
+        strata::kernels::qwen4_xe2_w4_try_head_logits(head_mixed_, vhead_last_t_, head_logits_, cs_)) {
+        vhead_logits_stale_ = false;
+        return;
+    }
     strata::kernels::native_mmvq(head_->type(), head_->weights(), xq_, head_logits_,
                                  (int) g_->n_embd, (int) n_vocab_, vhead_last_t_, cs_);
     vhead_logits_stale_ = false;
@@ -6161,7 +6182,10 @@ bool Verifier::pl_finish(int32_t *out, std::string &err) try {
 #endif
     const int T = fl_T_;
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
-    if (vhead_bp_ && vhead_bp_->ready() && std::getenv("STRATA_LOGITS_DUMP") == nullptr && std::getenv("STRATA_DBG_NAN") == nullptr) {
+    const bool w4_head_used = !vhead_bp_ && head_ && head_->loaded() && g_ &&
+        strata::kernels::qwen4_xe2_w4_head_ready(head_->type(), head_->weights(), (int) n_vocab_, (int) g_->n_embd, T, cs_);
+    if (((vhead_bp_ && vhead_bp_->ready()) || w4_head_used) &&
+        std::getenv("STRATA_LOGITS_DUMP") == nullptr && std::getenv("STRATA_DBG_NAN") == nullptr) {
         vhead_logits_stale_ = true;
         vhead_last_t_ = T;
     } else {
