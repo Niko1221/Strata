@@ -474,6 +474,16 @@ size_t MetalVision::scratch_bytes() const { return impl_->held_scratch_bytes(); 
 
 bool MetalVision::load(void* mtl_device, const ncx::Pack& pk, std::string& err) {
     @autoreleasepool {
+        err.clear();
+        *impl_ = MetalVisionImpl{};
+        struct LoadGuard {
+            MetalVisionImpl* impl;
+            bool ok = false;
+            ~LoadGuard() {
+                if (!ok) *impl = MetalVisionImpl{};
+            }
+        } load_guard{impl_.get()};
+
         impl_->dev = mtl_device ? (__bridge id<MTLDevice>)mtl_device : MTLCreateSystemDefaultDevice();
         if (!impl_->dev) { err = "Metal device unavailable"; return false; }
         impl_->queue = [impl_->dev newCommandQueue];
@@ -594,17 +604,28 @@ bool MetalVision::load(void* mtl_device, const ncx::Pack& pk, std::string& err) 
             if (L.ffn_norm) wb += [L.ffn_norm length];
         }
         impl_->total_weight_bytes = wb;
+        load_guard.ok = true;
         return true;
     }
 }
 
 bool MetalVision::encode(const float* chw, int h, int w, std::vector<uint16_t>& out_bf16, double ms[4],
                          std::string& err, const std::function<bool()>& cancel_fn) {
-    if (h <= 0 || w <= 0 || (h % 28) != 0 || (w % 28) != 0) { err = "image size must be a positive multiple of 28"; return false; }
-    if (!impl_->dev || !impl_->queue) { err = "MetalVision is not loaded"; return false; }
-    if (cancel_fn && cancel_fn()) { err = "cancelled"; return false; }
-
     @autoreleasepool {
+        err.clear();
+        struct ScratchGuard {
+            MetalVisionImpl* impl;
+            bool release;
+            ~ScratchGuard() {
+                if (release) impl->free_scratch();
+            }
+        } scratch_guard{impl_.get(), !keep_scratch || impl_->auto_release_scratch};
+
+        if (h <= 0 || w <= 0 || (h % 28) != 0 || (w % 28) != 0) { err = "image size must be a positive multiple of 28"; return false; }
+        if (!impl_->dev || !impl_->queue) { err = "MetalVision is not loaded"; return false; }
+        if (!chw) { err = "MetalVision input buffer is null"; return false; }
+        if (cancel_fn && cancel_fn()) { err = "cancelled"; return false; }
+
         const double t0 = now_ms();
         const int hp = h / 14, wp = w / 14, n = hp * wp, gh = hp / 2, gw = wp / 2, nt = gh * gw;
         const int D = 2048, FF = 6144, n_pad = (n + 127) / 128 * 128;
@@ -639,6 +660,11 @@ bool MetalVision::encode(const float* chw, int h, int w, std::vector<uint16_t>& 
         if (impl_->rope_hp != hp || impl_->rope_wp != wp || !impl_->b_rc || !impl_->b_rs) {
             id<MTLBuffer> b_rc = impl_->ensure_buf(impl_->b_rc, size_t(n) * 64u * sizeof(float));
             id<MTLBuffer> b_rs = impl_->ensure_buf(impl_->b_rs, size_t(n) * 64u * sizeof(float));
+            if (!b_rc || !b_rs) {
+                impl_->rope_hp = impl_->rope_wp = 0;
+                err = "MetalVision scratch allocation failed";
+                return false;
+            }
             float *rc = static_cast<float*>([b_rc contents]), *rs = static_cast<float*>([b_rs contents]), fr[64];
             for (int j = 0; j < 64; ++j) fr[j] = 1.0f / std::pow(10000.0f, float(2 * j) / 128.0f);
             for (int p = 0; p < n; ++p) {
@@ -676,6 +702,7 @@ bool MetalVision::encode(const float* chw, int h, int w, std::vector<uint16_t>& 
 
         {
             id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
+            if (!cb) { err = "MetalVision stage 0 command buffer creation failed"; return false; }
             {
                 id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
                 PatchParams pp{uint32_t(h), uint32_t(w), uint32_t(wp), uint32_t(n), uint32_t(impl_->patch.Kp)};
@@ -698,14 +725,15 @@ bool MetalVision::encode(const float* chw, int h, int w, std::vector<uint16_t>& 
                 [enc endEncoding];
             }
             [cb commit]; [cb waitUntilCompleted];
-            if (cb.status == MTLCommandBufferStatusError) { err = "MetalVision stage 0 error"; return false; }
+            if (cb.status != MTLCommandBufferStatusCompleted) { err = "MetalVision stage 0 error"; return false; }
         }
         const double t1 = now_ms();
 
         for (int l0 = 0; l0 < 30; l0 += 5) {
-            if (cancel_fn && cancel_fn()) { if (!keep_scratch || impl_->auto_release_scratch) impl_->free_scratch(); err = "cancelled"; return false; }
+            if (cancel_fn && cancel_fn()) { err = "cancelled"; return false; }
             @autoreleasepool {
                 id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
+                if (!cb) { err = "MetalVision transformer command buffer creation failed"; return false; }
                 for (int l = l0; l < l0 + 5; ++l) {
                     const GpuLayer& L = impl_->layers[size_t(l)];
                     {
@@ -841,17 +869,18 @@ bool MetalVision::encode(const float* chw, int h, int w, std::vector<uint16_t>& 
                     }
                 }
                 [cb commit]; [cb waitUntilCompleted];
-                if (cb.status == MTLCommandBufferStatusError) { err = "MetalVision transformer layer error"; return false; }
+                if (cb.status != MTLCommandBufferStatusCompleted) { err = "MetalVision transformer layer error"; return false; }
             }
         }
         const double t2 = now_ms();
-        if (cancel_fn && cancel_fn()) { if (!keep_scratch || impl_->auto_release_scratch) impl_->free_scratch(); err = "cancelled"; return false; }
+        if (cancel_fn && cancel_fn()) { err = "cancelled"; return false; }
 
         {
             MPSMatrixMultiplication* mm_merger = make_mm(NO, YES, nt, D, impl_->merger.Kp);
             MPSMatrixMultiplication* mm_win = make_mm(NO, YES, nt, 3072, D);
             MPSMatrixMultiplication* mm_wout = make_mm(NO, YES, nt, 3072, 3072);
             id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
+            if (!cb) { err = "MetalVision stage 2 command buffer creation failed"; return false; }
             {
                 id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
                 NormParams np{uint32_t(n), uint32_t(D), 1e-5f, 2u, 0u};
@@ -907,14 +936,13 @@ bool MetalVision::encode(const float* chw, int h, int w, std::vector<uint16_t>& 
                 [enc endEncoding];
             }
             [cb commit]; [cb waitUntilCompleted];
-            if (cb.status == MTLCommandBufferStatusError) { err = "MetalVision stage 2 error"; return false; }
+            if (cb.status != MTLCommandBufferStatusCompleted) { err = "MetalVision stage 2 error"; return false; }
         }
 
         out_bf16.resize(size_t(nt) * 3072u);
         std::memcpy(out_bf16.data(), [b_out contents], out_bf16.size() * sizeof(uint16_t));
-        if (!keep_scratch || impl_->auto_release_scratch) impl_->free_scratch();
         const double t3 = now_ms();
-        ms[0] = t1 - t0; ms[1] = t2 - t1; ms[2] = t3 - t2; ms[3] = t3 - t0;
+        if (ms) { ms[0] = t1 - t0; ms[1] = t2 - t1; ms[2] = t3 - t2; ms[3] = t3 - t0; }
         return true;
     }
 }
