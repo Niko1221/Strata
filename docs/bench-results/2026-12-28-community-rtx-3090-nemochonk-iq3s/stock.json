@@ -1,0 +1,45 @@
+{
+ "arch": "nemochonk",
+ "family": "nemochonk",
+ "backend": "cuda",
+ "exe": "ENGINE_STOCK/strata-nemochonk.exe",
+ "model": "MODELS/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf",
+ "model_name": "nemochonk-nano-95b-a7b-gsq-rco-iq3_s",
+ "strict_model": true,
+ "tokenizer": "MODELS/tokenizer",
+ "cwd": "STRATA_STOCK/terminal",
+ "lib_dirs": [
+  "ENGINE_STOCK"
+ ],
+ "host": "127.0.0.1",
+ "port": 8090,
+ "gpu": 1,
+ "reasoning_effort": "high",
+ "mtp": true,
+ "args": [
+  "--model",
+  "MODELS/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf",
+  "--ctx",
+  "1048576"
+ ],
+ "env": {},
+ "env_to_user": true,
+ "fit_max_tokens": true,
+ "nemochonk_vision": "MODELS/NemoChonk-Nano-95B-A7B-Vision.strata",
+ "nemochonk_vision_device": "cpu",
+ "nemochonk_vision_ram_gib": 1.62,
+ "nemochonk_tier": "auto",
+ "log": "OUT/stock.log",
+ "user_args": [
+  "--spec",
+  "1",
+  "--vram-reserve-mib",
+  "384",
+  "--vram-gib",
+  "0",
+  "--tmax",
+  "1024"
+ ],
+ "nemochonk_dmtp5": "MODELS/NemoChonk-Nano-95B-A7B-DMTP5.strata",
+ "gpu_order": "as_given"
+}
