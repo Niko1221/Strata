@@ -935,6 +935,37 @@ __global__ void k_f32_to_i8_rowscale(const float* __restrict__ x, int8_t* __rest
     }
 }
 
+// One row (token) of the residual as 16-bit floats, scaled down only if it would not fit; the row scales follow the rows.
+__global__ void k_hop_pack(const float* __restrict__ x, __half* __restrict__ y, float* __restrict__ scale, int K) {
+    const int r = static_cast<int>(blockIdx.x), lane = static_cast<int>(threadIdx.x) & 31, warp = static_cast<int>(threadIdx.x) >> 5;
+    const float* xr = x + static_cast<size_t>(r) * K;
+    __half* yr = y + static_cast<size_t>(r) * K;
+    float m = 0.0f;
+    for (int i = threadIdx.x; i < K; i += blockDim.x) m = fmaxf(m, fabsf(xr[i]));
+    for (int off = 16; off > 0; off >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, off));
+    __shared__ float sm[8];
+    if (lane == 0) sm[warp] = m;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float a = 0.0f;
+        for (int w = 0; w < 8; ++w) a = fmaxf(a, sm[w]);
+        const float s = (a > 60000.0f) ? a / 60000.0f : 1.0f;
+        scale[r] = s;
+        sm[0] = 1.0f / s;
+    }
+    __syncthreads();
+    const float inv = sm[0];
+    for (int i = threadIdx.x; i < K; i += blockDim.x) yr[i] = __float2half_rn(xr[i] * inv);
+}
+
+__global__ void k_hop_unpack(const __half* __restrict__ y, const float* __restrict__ scale, float* __restrict__ x, int K, int stride) {
+    const int r = static_cast<int>(blockIdx.x);
+    const __half* yr = y + static_cast<size_t>(r) * K;
+    float* xr = x + static_cast<size_t>(r) * stride;
+    const float s = scale[r];
+    for (int i = threadIdx.x; i < K; i += blockDim.x) xr[i] = __half2float(yr[i]) * s;
+}
+
 __global__ void k_bf16_to_i8_rowscale(const __nv_bfloat16* __restrict__ w_bf16, int8_t* __restrict__ w_i8,
                                       float* __restrict__ w_scale, int tile_n, int K) {
     const int r = blockIdx.x;
@@ -1787,16 +1818,17 @@ struct GlimmerEngine::Impl {
     };
     static constexpr int kWaveDeep = 2;          // steps handed out ahead of the cards
     CudaEventGuard ev_stage[kMaxGpus][kWaveDeep];
-    float* d_tap_out[kMaxGpus] = {};             // tap layer output, on its own card
+    float* d_tap_out[kMaxGpus] = {};             // tap layer output in 16 bits, on its own card
     float* d_tap_in = nullptr;                   // the same on the drafter's card
-    static size_t hop_bytes(int T, int H) { return static_cast<size_t>(T) * static_cast<size_t>(H) * sizeof(float); }
-    void hop_pack(const float* x, float* buf, int T, int H, cudaStream_t s) {
-        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(buf, x, hop_bytes(T, H), cudaMemcpyDeviceToDevice, s));
+    static size_t hop_bytes(int T, int H) { return static_cast<size_t>(T) * (static_cast<size_t>(H) * sizeof(__half) + sizeof(float)); }
+    static float* hop_scale(float* buf, int T, int H) {   // the row scales behind the rows
+        return reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(buf) + static_cast<size_t>(T) * static_cast<size_t>(H) * sizeof(__half));
     }
-    void hop_unpack(const float* buf, float* x, int T, int H, int stride, cudaStream_t s) {
-        const size_t row = static_cast<size_t>(H) * sizeof(float);
-        GLIMMER_CUDA_CHECK(cudaMemcpy2DAsync(x, static_cast<size_t>(stride) * sizeof(float), buf, row, row, static_cast<size_t>(T),
-                                             cudaMemcpyDeviceToDevice, s));
+    void hop_pack(const float* x, float* buf, int T, int H, cudaStream_t s) {
+        k_hop_pack<<<static_cast<unsigned>(T), 256, 0, s>>>(x, reinterpret_cast<__half*>(buf), hop_scale(buf, T, H), H);
+    }
+    void hop_unpack(float* buf, float* x, int T, int H, int stride, cudaStream_t s) {
+        k_hop_unpack<<<static_cast<unsigned>(T), 256, 0, s>>>(reinterpret_cast<const __half*>(buf), hop_scale(buf, T, H), x, H, stride);
     }
     static constexpr int kAsyncHopTokens = 128;
     StageXfer hop[kMaxGpus];
@@ -2869,8 +2901,8 @@ struct GlimmerEngine::Impl {
                     GLIMMER_CUDA_CHECK(cudaSetDevice(d));
                     for (auto& x : tapx[d]) x.create(d, model.draft_device, floats);
                     ws[d].dev = d; ws[model.draft_device].dev = model.draft_device;
-                    d_tap_out[d] = ws[d].alloc<float>(floats);
-                    if (!d_tap_in) d_tap_in = ws[model.draft_device].alloc<float>(floats);
+                    d_tap_out[d] = ws[d].alloc<float>(floats / 2 + kMaxChunk);
+                    if (!d_tap_in) d_tap_in = ws[model.draft_device].alloc<float>(floats / 2 + kMaxChunk);
                 }
             }
             ev_tap_done.create(model.draft_device, cudaEventDisableTiming);
