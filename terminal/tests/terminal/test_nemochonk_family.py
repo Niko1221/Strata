@@ -196,6 +196,9 @@ class Engine(unittest.TestCase):
 
     def test_manifest_words_name_the_family_before_the_size_guess(self):
         self.assertEqual(strata_manifest.family_of_manifest({"arch": "nemochonk_nano_v31"}), strata_manifest.NEMOCHONK)
+        # the released Compact / Ultra files (.strata v3.1): the model is named under "architecture" and nothing else names it
+        released = {"architecture": "nemochonk_mistral5_nano_95b_a7b", "format_version": "strata_v3.1_c1.2", "tier": "compact"}
+        self.assertEqual(strata_manifest.family_of_manifest(released), strata_manifest.NEMOCHONK)
         self.assertEqual(strata_manifest.family_from_hints("NemoChonk-Nano-95B-A7B-Ultra.strata", 50_699_124_736), strata_manifest.NEMOCHONK)
         self.assertEqual(strata_manifest.family_from_hints("something.strata", 50_699_124_736), strata_manifest.HY4)       # the old size guess is unchanged for other names
 

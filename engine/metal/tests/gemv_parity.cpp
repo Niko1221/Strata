@@ -71,10 +71,84 @@ int type_of(const std::string& s) {
 
 struct Shape { const char* name; int type, n_in, n_out, per_token; };   // per_token: calls per decoded token
 
+struct RepackQ8Args { uint32_t n_in, n_out, row_bytes, n_split; };
+int run_fq8_tail_parity(mtl::Context& cx) {
+    const int flib = cx.compile({"quant.metal", "units.metal", "gemv.metal"},
+                                "#define STRATA_Q4_LITE 1\n#define STRATA_KQP_METAL_ON 1\n#include <metal_simdgroup_matrix>\n");
+    mtl::Pipeline prp = cx.pipeline(flib, "repack_q8_frag");
+    const uint32_t n_in = 256u, nb = n_in >> 5;
+    const size_t rb = ref::row_bytes(ref::Q8_0, n_in);
+    const int max_out = 40, max_tok = 4;
+    const int max_nrt = (max_out + 7) >> 3;
+    mtl::Buffer Wq = cx.alloc(rb * max_out);
+    mtl::Buffer qw = cx.alloc(sizeof(uint32_t) * 2 * (size_t)max_nrt * nb * 32u);
+    mtl::Buffer sc = cx.alloc(sizeof(uint16_t) * (size_t)max_nrt * nb * 8u);
+    mtl::Buffer x = cx.alloc(sizeof(float) * (size_t)max_tok * n_in);
+    mtl::Buffer y = cx.alloc(sizeof(float) * (size_t)max_tok * (max_out + 8));
+    ref::random_blocks(ref::Q8_0, Wq.as<uint8_t>(), max_out, n_in, 137);
+    ref::Rng rng(41);
+    for (int i = 0; i < max_tok * (int)n_in; ++i) x.as<float>()[i] = rng.sym();
+    std::vector<float> wf((size_t)max_out * n_in);
+    ref::dequant(ref::Q8_0, Wq.ptr, wf.data(), wf.size());
+    struct FqCfg { const char* name; int rs, ks; };
+    const FqCfg cfgs[] = {{"gemv_fq8_1_4_2", 2, 2}, {"gemv_fq8_1_8_4", 2, 4}};
+    constexpr float kSentinel = 12345.0f;
+    int fails = 0;
+    for (const FqCfg& cfg : cfgs) {
+        for (int nt : {1, 4}) {
+            mtl::Pipeline pg = cx.pipeline(flib, cfg.name, mtl::Constants().i(0, nt));
+            for (int n_out : {0, 8, 24, 40}) {
+                const uint32_t nrt = ((uint32_t)n_out + 7u) >> 3;
+                std::memset(qw.ptr, 0, qw.bytes);
+                std::memset(sc.ptr, 0, sc.bytes);
+                if (n_out > 0) {
+                    RepackQ8Args ra{n_in, (uint32_t)n_out, (uint32_t)rb, 0u};
+                    mtl::Dispatch dr;
+                    dr.p = &prp;
+                    dr.args = {mtl::Arg::B(Wq), mtl::Arg::B(qw), mtl::Arg::B(sc), mtl::Arg::V(ra)};
+                    dr.grid[0] = nrt;
+                    dr.grid[1] = nb;
+                    dr.tg[0] = 32;
+                    cx.run({dr});
+                }
+                const uint32_t y_stride = (uint32_t)max_out + 8u;
+                for (size_t i = 0; i < (size_t)max_tok * y_stride; ++i) y.as<float>()[i] = kSentinel;
+                GemvArgs a{n_in, (uint32_t)n_out, (uint32_t)nt, (uint32_t)rb, n_in, y_stride};
+                const uint32_t grid_x = std::max(1u, (nrt + (uint32_t)cfg.rs - 1u) / (uint32_t)cfg.rs);
+                mtl::Dispatch dg;
+                dg.p = &pg;
+                dg.args = {mtl::Arg::B(qw), mtl::Arg::B(sc), mtl::Arg::B(x), mtl::Arg::B(y), mtl::Arg::V(a)};
+                dg.grid[0] = grid_x;
+                dg.grid[1] = 1;
+                dg.tg[0] = (uint32_t)(cfg.rs * cfg.ks * 32);
+                cx.run({dg});
+                double max_err = 0.0;
+                int bad = 0;
+                for (int tt = 0; tt < nt; ++tt) {
+                    for (int o = 0; o < n_out; ++o) {
+                        double refv = 0.0;
+                        for (uint32_t k = 0; k < n_in; ++k) refv += (double)wf[(size_t)o * n_in + k] * x.as<float>()[tt * n_in + k];
+                        const double err = std::fabs((double)y.as<float>()[tt * y_stride + o] - refv);
+                        if (err > max_err) max_err = err;
+                        if (!(err < 1e-4) || !std::isfinite(err)) ++bad;
+                    }
+                    for (uint32_t o = (uint32_t)n_out; o < y_stride; ++o)
+                        if (y.as<float>()[tt * y_stride + o] != kSentinel) ++bad;
+                }
+                fails += (bad != 0);
+                std::printf("fq8 %-14s n_out %2d (nrt %u) ntok %d: max_err %.2e  %s\n",
+                            cfg.name, n_out, nrt, nt, max_err, bad ? "FAIL" : "PASS");
+            }
+        }
+    }
+    cx.free(Wq); cx.free(qw); cx.free(sc); cx.free(x); cx.free(y);
+    return fails;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
-    bool bench = false, all = false;
+    bool bench = false, all = false, fq8 = false;
     double worst16 = -1;   // GEMV_F16: the worst tile
     int ntok = 1;
     std::string gguf_path;
@@ -84,6 +158,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--bench") bench = true;
+        else if (a == "--fq8") fq8 = true;
         else if (a == "--all") all = true;
         else if (a == "--ntok") ntok = std::atoi(argv[++i]);
         else if (a == "--nin") {
@@ -104,6 +179,11 @@ int main(int argc, char** argv) {
     const int lib = cx.compile({"quant.metal", "units.metal", "gemv.metal"}, std::string(std::getenv("GEMV_F16") ? "#define STRATA_METAL_F16 1\n" : "") +
                                                                                       (std::getenv("GEMV_DECODE_ONCE") ? "#define GEMV_DECODE_ONCE 1\n" : ""));
     std::printf("device %s\n", cx.device_name().c_str());
+    if (fq8) {
+        const int fails = run_fq8_tail_parity(cx);
+        std::printf("%s\n", fails ? "SOME FAILED" : "ALL PASS");
+        return fails ? 1 : 0;
+    }
     const int MAXT = 8;
     mtl::Pipeline pprep = cx.pipeline(lib, "xprep");
 
@@ -245,6 +325,7 @@ int main(int argc, char** argv) {
                 cx.free(xp);
             }
         }
+        fails += run_fq8_tail_parity(cx);
         std::printf("%s\n", fails ? "SOME FAILED" : "ALL PASS");
         return fails ? 1 : 0;
     }

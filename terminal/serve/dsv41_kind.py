@@ -135,8 +135,6 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         vdev = cfg.get(fam.VISION_DEVICE_KEY)
         if vdev in ("cpu", "gpu") and "--mmproj" in args and "--vision-mode" not in args:
             args += ["--vision-mode", vdev]
-            if vdev == "gpu" and "--vision-resident" not in args:
-                args += ["--vision-resident"]
 
     # #11095 / #11110: strata-dsv41 rejects --prompt-cache-spread as an unknown option; strip it from saved configs too.
     args = [a for a in args if a != "--prompt-cache-spread"]

@@ -6,6 +6,7 @@
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/qwen4_xe2_w3.hpp"
 #include "strata/platform/memory.hpp"
 #include "strata/core/geometry.hpp"
 
@@ -13,8 +14,67 @@
 #include <cstdio>
 #include <cstring>
 #include <exception>
+#ifdef STRATA_Q4_LITE
+#include <algorithm>
+#include <cmath>
+#include <thread>
+#include <vector>
+#endif
 
 namespace strata::core {
+
+#ifdef STRATA_Q4_LITE
+namespace {
+// F22 / #4741: IEEE 754 float32 -> float16 (round-to-nearest-even) and standard Q8_0 block layout (BF16 -> Q8_0),
+// matching engine/src/core/native_head.cpp (2a06cbcaba) so unquantized BF16 output.weight is served as Q8_0.
+uint16_t half_bits(float f) {
+    uint32_t x;
+    std::memcpy(&x, &f, 4);
+    const uint32_t sign = (x >> 16) & 0x8000u;
+    int32_t e = (int32_t) ((x >> 23) & 0xff) - 127 + 15;
+    uint32_t m = x & 0x7fffffu;
+    if (e <= 0) {
+        if (e < -10) return (uint16_t) sign;
+        m |= 0x800000u;
+        const uint32_t shift = (uint32_t) (14 - e);
+        uint32_t h = m >> shift;
+        const uint32_t rem = m & ((1u << shift) - 1), half = 1u << (shift - 1);
+        if (rem > half || (rem == half && (h & 1u))) ++h;
+        return (uint16_t) (sign | h);
+    }
+    if (e >= 31) return (uint16_t) (sign | 0x7c00u);
+    uint32_t h = ((uint32_t) e << 10) | (m >> 13);
+    const uint32_t rem = m & 0x1fffu;
+    if (rem > 0x1000u || (rem == 0x1000u && (h & 1u))) ++h;
+    return (uint16_t) (sign | h);
+}
+
+std::vector<uint8_t> q8_0_of_bf16(const uint16_t* x, uint64_t n) {
+    std::vector<uint8_t> out((size_t) (n / 32 * 34));
+    const uint64_t nb = n / 32;
+    auto work = [&](uint64_t b0, uint64_t b1) {
+        for (uint64_t b = b0; b < b1; ++b) {
+            float v[32], amax = 0.0f;
+            for (int j = 0; j < 32; ++j) {
+                const uint32_t u = (uint32_t) x[b * 32 + j] << 16;
+                std::memcpy(&v[j], &u, 4);
+                amax = (std::max)(amax, std::fabs(v[j]));
+            }
+            const float d = amax / 127.0f, id = d != 0.0f ? 1.0f / d : 0.0f;
+            uint8_t* o = out.data() + b * 34;
+            const uint16_t hb = half_bits(d);
+            std::memcpy(o, &hb, 2);
+            for (int j = 0; j < 32; ++j) o[2 + j] = (uint8_t) (int8_t) std::lround(v[j] * id);
+        }
+    };
+    const unsigned nt = (std::min)(8u, (std::max)(1u, std::thread::hardware_concurrency()));
+    std::vector<std::thread> pool;
+    for (unsigned i = 0; i < nt; ++i) pool.emplace_back(work, nb * i / nt, nb * (i + 1) / nt);
+    for (auto& th : pool) th.join();
+    return out;
+}
+}  // namespace
+#endif
 
 NativeHead::~NativeHead() {
     if (weights_) strata::kernels::native_q6_k_unpack(weights_);
@@ -40,17 +100,47 @@ bool NativeHead::load(const std::vector<std::string> &shards, int64_t n_in,
         size_t at = 0;
         const strata::TensorInfo* tensor = model.find("output.weight", &at);
         const strata::GgufFile& gguf = model.shard(at);
+#ifdef STRATA_Q4_LITE
+        const bool bf16_to_q8 = tensor != nullptr && tensor->type == 30;
+        if (!tensor || (!strata::kernels::native_mmvq_supported((int) tensor->type) && !bf16_to_q8) ||
+            tensor->shape.size() != 2 ||
+            tensor->shape[0] != (uint64_t) n_in || tensor->shape[1] != (uint64_t) n_out) {
+            err = "native head: expected a natively supported output.weight with the canonical head dimensions";
+            return false;
+        }
+        const int eff_type = bf16_to_q8 ? 8 : (int) tensor->type;
+        const uint64_t src_bytes = bf16_to_q8
+            ? (uint64_t) n_in * (uint64_t) n_out * sizeof(uint16_t)
+            : strata::kernels::native_mmvq_weight_bytes(eff_type, (int) n_in, (int) n_out);
+        const uint64_t payload = gguf.file_size() - gguf.data_start();
+        if (tensor->offset > payload || src_bytes > payload - tensor->offset) {
+            err = "native head: truncated output.weight payload";
+            return false;
+        }
+        const uint64_t bytes = strata::kernels::native_mmvq_weight_bytes(eff_type, (int) n_in, (int) n_out);
+        std::vector<uint8_t> q8_buf;
+        const void* src_ptr = gguf.tensor_data(*tensor);
+        if (bf16_to_q8) {
+            strata::platform::advise_willneed(src_ptr, src_bytes);
+            q8_buf = q8_0_of_bf16(static_cast<const uint16_t*>(src_ptr), (uint64_t) n_in * (uint64_t) n_out);
+            src_ptr = q8_buf.data();
+            std::fprintf(stderr, "native head: output.weight is BF16 in the file: served as Q8_0 (#4741)\n");
+        }
+#else
         if (!tensor || !strata::kernels::native_mmvq_supported((int) tensor->type) || tensor->shape.size() != 2 ||
             tensor->shape[0] != (uint64_t) n_in || tensor->shape[1] != (uint64_t) n_out) {
             err = "native head: expected a natively supported output.weight with the canonical head dimensions";
             return false;
         }
-        const uint64_t bytes = strata::kernels::native_mmvq_weight_bytes((int) tensor->type, (int) n_in, (int) n_out);
+        const int eff_type = (int) tensor->type;
+        const uint64_t bytes = strata::kernels::native_mmvq_weight_bytes(eff_type, (int) n_in, (int) n_out);
         const uint64_t payload = gguf.file_size() - gguf.data_start();
         if (tensor->offset > payload || bytes > payload - tensor->offset) {
             err = "native head: truncated output.weight payload";
             return false;
         }
+        const void* src_ptr = gguf.tensor_data(*tensor);
+#endif
         void* weights = nullptr;
         void* scratch = nullptr;
         std::string upload_err;
@@ -63,8 +153,12 @@ bool NativeHead::load(const std::vector<std::string> &shards, int64_t n_in,
                 if (!scratch) upload_err = "scratch VRAM allocation returned null";
             }
             if (upload_err.empty()) {
-                strata::platform::advise_willneed(gguf.tensor_data(*tensor), bytes);
-                dpct::get_in_order_queue().memcpy(weights, gguf.tensor_data(*tensor), bytes).wait();
+#ifdef STRATA_Q4_LITE
+                if (!bf16_to_q8) strata::platform::advise_willneed(src_ptr, bytes);
+#else
+                strata::platform::advise_willneed(src_ptr, bytes);
+#endif
+                dpct::get_in_order_queue().memcpy(weights, src_ptr, bytes).wait();
             }
         } catch (const std::exception& ex) {
             upload_err = ex.what();
@@ -83,7 +177,7 @@ bool NativeHead::load(const std::vector<std::string> &shards, int64_t n_in,
         bytes_ = bytes;
         n_in_ = (int) n_in;
         n_out_ = (int) n_out;
-        type_ = (int) tensor->type;
+        type_ = eff_type;
         deferred_q6_pack_ = false;
         if (type_ == 14 && strata::kernels::native_q6_k_packed_enabled()) {   // STRATA_Q6_PACKED=1
             if (defer_packed && host_ == nullptr) {
@@ -92,8 +186,18 @@ bool NativeHead::load(const std::vector<std::string> &shards, int64_t n_in,
                 strata::kernels::native_q6_k_pack(weights_, n_in_, n_out_, "output head");
             }
         }
-        if (type_ == 14 && !strata::kernels::native_q6_k_packed_enabled() && strata::kernels::native_q6_k_planar_enabled())   // STRATA_Q6_PLANAR: stored as planes (same bytes)
+        // Wave-4 Intel Xe2 fused head + argmax (strictly q4_lite via #ifdef STRATA_Q4_LITE; inline no-op on flash_next).
+        // Skip Q8_0 (type_ == 8) because Battlemage already runs SyclBitplaneHead (vhead_bp_) by default on Q8_0.
+        // Pack directly from host GGUF bytes BEFORE native_q6_k_planar_adopt rewrites weights_ in-place.
+        if (host_ == nullptr && (type_ == 14 || type_ == 13 || type_ == 12)) {
+            strata::kernels::qwen4_xe2_w4_prewarm_head_host(
+                type_, src_ptr, weights_, n_out_, n_in_, 32, &dpct::get_in_order_queue());
+        }
+        if (type_ == 14 && !strata::kernels::native_q6_k_packed_enabled() && strata::kernels::native_q6_k_planar_enabled()) {  // STRATA_Q6_PLANAR: stored as planes (same bytes)
+            void* old_w = weights_;
             weights_ = strata::kernels::native_q6_k_planar_adopt(weights_, n_in_, n_out_, "output head");
+            strata::kernels::qwen4_xe2_w4_rebind_head_key(old_w, weights_);
+        }
         return true;
     } catch (const std::exception& error) {
         err = std::string("native head: ") + error.what();

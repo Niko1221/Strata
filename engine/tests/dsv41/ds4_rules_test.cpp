@@ -5,6 +5,7 @@
 //   - #11373: Windows commit-aware auto RAM-store sizing & ExpertStore::grow() commit guard
 //   - #11284: tune_lane() multi-token probe, half hysteresis margin & sm_86 >= 20 GiB fat_rows_def
 #include "ds4_experts_rule.hpp"
+#include "ds4_slotmeta.hpp"
 #include "ds4_sm120_bridge.cuh"
 #include "ds4_store.hpp"
 
@@ -253,6 +254,65 @@ void test_sm120_wave2_bridge_invariants() {
           "sm_86 must never activate sm_120 Wave 2 dispatch");
 }
 
+// #12306: Slot metadata round-trip & prefix matching with pictures.
+void test_12306_slotmeta_with_pictures() {
+    using namespace strata::ds4::slotmeta;
+    const std::vector<int32_t> toks = {1, 2, 100, 100, 100, 3, 4, 100, 100, 5, 6, 7};
+    const std::vector<int64_t> cks = {6, 10};
+    const std::vector<Pic> pics = {{2, 0xAAA1ull, 3}, {7, 0xBBB2ull, 2}};
+
+    // Same tokens + same pictures -> full restore
+    {
+        std::vector<int> prompt = {1, 2, 100, 100, 100, 3, 4, 100, 100, 5, 6, 7, 8};
+        size_t len = 0;
+        const size_t idx = pick({{&toks, &cks, &pics}}, prompt, 0, &len, pics);
+        CHECK(idx == 0 && len == toks.size(), "#12306 matching pics must restore whole slot (got idx=%zu len=%zu)", idx, len);
+    }
+    // Second picture changed hash -> falls back to checkpoint 6 (before pic 2 at pos 7)
+    {
+        std::vector<int> prompt = {1, 2, 100, 100, 100, 3, 4, 100, 100, 5, 6, 7, 8};
+        const std::vector<Pic> changed = {{2, 0xAAA1ull, 3}, {7, 0xCCCCull, 2}};
+        size_t len = 0;
+        const size_t idx = pick({{&toks, &cks, &pics}}, prompt, 0, &len, changed);
+        CHECK(idx == 0 && len == 6, "#12306 changed 2nd pic must restore checkpoint before it (got len=%zu)", len);
+    }
+    // First picture changed hash -> no checkpoint before pos 2 -> miss
+    {
+        std::vector<int> prompt = {1, 2, 100, 100, 100, 3, 4, 100, 100, 5, 6, 7, 8};
+        const std::vector<Pic> changed = {{2, 0xDEADull, 3}, {7, 0xBBB2ull, 2}};
+        size_t len = 0;
+        const size_t idx = pick({{&toks, &cks, &pics}}, prompt, 0, &len, changed);
+        CHECK(idx == SIZE_MAX && len == 0, "#12306 changed 1st pic must miss");
+    }
+    // Disk meta write/read round-trip for DS4META3 with pictures
+    {
+        const std::string p = (std::filesystem::temp_directory_path() / "ds4_test_12306.meta").string();
+        CHECK(write(p, "test-id", toks, 4096, cks, pics), "#12306 DS4META3 write");
+        std::vector<int32_t> rtoks;
+        std::vector<int64_t> rcks;
+        std::vector<Pic> rpics;
+        uint64_t rbytes = 0;
+        CHECK(read(p, "test-id", 65536, rtoks, rbytes, rcks, &rpics), "#12306 DS4META3 read");
+        CHECK(rtoks == toks && rcks == cks && rbytes == 4096 && rpics.size() == 2 &&
+              rpics[0].start == 2 && rpics[0].hash == 0xAAA1ull && rpics[0].len == 3 &&
+              rpics[1].start == 7 && rpics[1].hash == 0xBBB2ull && rpics[1].len == 2,
+              "#12306 DS4META3 fields match");
+        std::error_code ec;
+        std::filesystem::remove(p, ec);
+    }
+}
+
+// #11365: CPU-vs-PCIe pre-probe decision before shrinking VRAM.
+void test_11365_stream_preprobe() {
+    using strata::ds4::stream_preprobe_loses;
+    // Slow PCIe (1.0 ms/expert) vs fast DDR5 (0.08 ms/expert x 8 picks = 0.64 ms) -> loses!
+    CHECK(stream_preprobe_loses(1.0, 0.08, 8), "#11365 slow PCIe vs fast DDR5 must disable pre-placement");
+    // Fast PCIe (0.45 ms/expert) vs slower RAM (0.12 ms/expert x 8 picks = 0.96 ms) -> proceed to lane_setup
+    CHECK(!stream_preprobe_loses(0.45, 0.12, 8), "#11365 fast PCIe must proceed to full calibration");
+    // Invalid/zero timings must never trigger false disable
+    CHECK(!stream_preprobe_loses(0.0, 0.1, 8) && !stream_preprobe_loses(1.0, 0.0, 8), "#11365 zero-safe");
+}
+
 }  // namespace
 
 int main() {
@@ -261,6 +321,8 @@ int main() {
     test_11375_11373_ram_store_budget_and_commit();
     test_11284_tune_lane_and_sm86();
     test_sm120_wave2_bridge_invariants();
+    test_12306_slotmeta_with_pictures();
+    test_11365_stream_preprobe();
     if (g_fail != 0) {
         std::fprintf(stderr, "ds4_rules_test: %d FAILURES\n", g_fail);
         return 1;

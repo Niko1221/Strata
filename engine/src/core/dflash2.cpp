@@ -241,6 +241,9 @@ Dflash2Drafter::~Dflash2Drafter() {
     for (int l = 0; l < kMaxLayers; ++l) { fr(kring_[l]); fr(vring_[l]); }
     fr(fcy_); fr(hctx_); fr(kc_); fr(vc_); fr(h_); fr(xn_); fr(xc_); fr(dyn_); fr(q_); fr(qn_); fr(k_); fr(v_); fr(kblk_); fr(ao_); fr(o_);
     fr(gate_); fr(up_); fr(mlp_); fr(part_); fr(fn_); fr(logits_); fr(topval_); fr(hsel_); fr(toptok_); fr(topscratch_);
+#if defined(STRATA_Q4_LITE) && defined(STRATA_RTX30_CUDA)
+    fr(tree_lattice_);
+#endif  // STRATA_Q4_LITE && STRATA_RTX30_CUDA
     if (!dhead_shared_ && !blob_shared_) {
         if (dhead_ != nullptr && head_type_ == 14) kernels::native_q6_k_unpack(dhead_);
         fr(dvocab_); fr(dhead_);
@@ -705,6 +708,9 @@ bool Dflash2Drafter::alloc(std::string& err) {
               dev(&kblk_, B_blk * NKV_ * HD_) && dev(&ao_, B_blk * NH_ * HD_) && dev(&o_, B_blk * N_) && dev(&gate_, B_blk * I_) && dev(&up_, B_blk * I_) && dev(&mlp_, B_blk * N_) &&
               dev(&part_, (size_t) (r97_2br ? 2u : 1u) * (size_t) attn_chunks_ * (NH_ / 4) * 32 * 130) && dev(&fn_, B_blk * N_) && dev(&topval_, D_blk * 16) && dev(&toptok_, D_blk * 16) &&
               dev(&hsel_, D_blk * rank_) && dev(&topscratch_, D_blk * kernels::kDf2TopBlocks * kernels::kDf2TopK * 2);
+#if defined(STRATA_Q4_LITE) && defined(STRATA_RTX30_CUDA)
+    ok = ok && dev(&tree_lattice_, (size_t) (r97_2br ? 28u : 14u) * 256u);
+#endif  // STRATA_Q4_LITE && STRATA_RTX30_CUDA
     if (ok && r97_2br) ok = dev(&fn_2br_, D_blk * N_);
     ok = ok && dev(&landing_, (size_t) std::max<int>(kRows, strata::kernels::kVerifyLongT) * std::max<size_t>(taps_.size(), 1) * (size_t) N_);
     ring_bf16_ = kernels::df2_bf16_ring_supported() ||
@@ -883,8 +889,16 @@ bool Dflash2Drafter::bind_raw(EmbedFn embed, const void* head_w, int head_type, 
     }
     if ((n_dvocab_ + kernels::kDf2TopBlocks - 1) / kernels::kDf2TopBlocks > 4096) { err = "dflash2: the head has too many rows for the top-k"; return false; }
     const size_t logits_rows = r9700_q4_draft_active() ? (size_t) (2 * kDrafts) : (size_t) kDrafts;
+#ifdef STRATA_Q4_LITE
+    if (!logits_) {
+        const size_t logits_bytes = logits_rows * (size_t) n_dvocab_ * sizeof(*logits_);
+        if (cudaMalloc((void**) &logits_, logits_bytes) != cudaSuccess) { err = "dflash2: the draft logits do not fit"; return false; }
+        vram_ += logits_bytes;
+    }
+#else
     if (!logits_ && cudaMalloc((void**) &logits_, logits_rows * (size_t) n_dvocab_ * 4) != cudaSuccess) { err = "dflash2: the draft logits do not fit"; return false; }
     vram_ += (uint64_t) kDrafts * (uint64_t) n_dvocab_ * 4;
+#endif
     if (df2_head_tc_v2_on() && head_type_ == GGML_Q8_0) {
         kernels::native_q8_0_tc_exact_v2_prepare(cs_);
         std::fprintf(stderr, "strata dflash2: STRATA_DF2_HEAD_TC_V2=1 active (0-ULP q8_0_tc_exact_v2 draft head over %lld tokens)\n",
@@ -1414,14 +1428,33 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
                                      tree_fork ? fn_ : reinterpret_cast<float*>(topscratch_));
             }
             if (tree16_mode_) {
-                df2_select_tree16(hsel_, topval_, toptok_,
-                                  reinterpret_cast<const uint16_t*>(blob_ + pred_t.off),
-                                  reinterpret_cast<const uint16_t*>(blob_ + succ_t.off),
-                                  rank_, ndraft_, std::min<int>(strata::spec::TreePlan16::kMaxT, strata::kernels::kWindowMaxT), d_meta_ + 16,
-                                  out_tok_ + 128, out_tok_ + 160, out_tok_ + 192,
-                                  reinterpret_cast<uint32_t*>(out_tok_ + 224),
-                                  reinterpret_cast<float*>(out_tok_ + 256),
-                                  tcs, cb_q4, d_lzt);
+                const int tree_budget = std::min<int>(strata::spec::TreePlan16::kMaxT, strata::kernels::kWindowMaxT);
+#if defined(STRATA_Q4_LITE) && defined(STRATA_RTX30_CUDA)
+                if (tree16_cal_) {
+                    const int cal_budget = std::min<int>(16, tree_budget);
+                    df2_select_tree16_calibrated(hsel_, topval_, toptok_,
+                                                 reinterpret_cast<const uint16_t*>(blob_ + pred_t.off),
+                                                 reinterpret_cast<const uint16_t*>(blob_ + succ_t.off),
+                                                 rank_, ndraft_, cal_budget, d_meta_ + 16,
+                                                 tree16_cal_params_.tau, tree16_cal_params_.beta0,
+                                                 tree16_cal_params_.beta_deep, tree16_cal_params_.gamma,
+                                                 tree_lattice_,
+                                                 out_tok_ + 128, out_tok_ + 160, out_tok_ + 192,
+                                                 reinterpret_cast<uint32_t*>(out_tok_ + 224),
+                                                 reinterpret_cast<float*>(out_tok_ + 256),
+                                                 tcs, cb_q4, d_lzt);
+                } else
+#endif  // STRATA_Q4_LITE && STRATA_RTX30_CUDA
+                {
+                    df2_select_tree16(hsel_, topval_, toptok_,
+                                      reinterpret_cast<const uint16_t*>(blob_ + pred_t.off),
+                                      reinterpret_cast<const uint16_t*>(blob_ + succ_t.off),
+                                      rank_, ndraft_, tree_budget, d_meta_ + 16,
+                                      out_tok_ + 128, out_tok_ + 160, out_tok_ + 192,
+                                      reinterpret_cast<uint32_t*>(out_tok_ + 224),
+                                      reinterpret_cast<float*>(out_tok_ + 256),
+                                      tcs, cb_q4, d_lzt);
+                }
             } else {
                 df2_select_tree(hsel_, topval_, toptok_,
                                 reinterpret_cast<const uint16_t*>(blob_ + pred_t.off),
@@ -3662,22 +3695,50 @@ bool Dflash2Drafter::record_block_2branch(cudaStream_t cs, int n_prefix, bool us
                                  m, d_lzt1, cs, reinterpret_cast<float*>(topscratch_));
         }
         const int tree_budget = std::min<int>(16, std::min<int>(strata::spec::TreePlan16::kMaxT, strata::kernels::kWindowMaxT));
-        df2_select_tree16(hsel_, topval_, toptok_,
-                          reinterpret_cast<const uint16_t*>(blob_ + pred_t.off),
-                          reinterpret_cast<const uint16_t*>(blob_ + succ_t.off),
-                          rank_, m, tree_budget, d_meta_ + 16,
-                          out_tok_ + 128, out_tok_ + 160, out_tok_ + 192,
-                          reinterpret_cast<uint32_t*>(out_tok_ + 224),
-                          reinterpret_cast<float*>(out_tok_ + 256),
-                          cs, cb_q4, d_lzt0);
-        df2_select_tree16(hsel_ + (size_t) m * (size_t) rank_, topval_ + (size_t) m * 16u, toptok_ + (size_t) m * 16u,
-                          reinterpret_cast<const uint16_t*>(blob_ + pred_t.off),
-                          reinterpret_cast<const uint16_t*>(blob_ + succ_t.off),
-                          rank_, m, tree_budget, d_meta_ + 23,
-                          out_tok_ + 512, out_tok_ + 544, out_tok_ + 576,
-                          reinterpret_cast<uint32_t*>(out_tok_ + 608),
-                          reinterpret_cast<float*>(out_tok_ + 640),
-                          cs, cb_q4, d_lzt1);
+#if defined(STRATA_Q4_LITE) && defined(STRATA_RTX30_CUDA)
+        if (tree16_cal_) {
+            df2_select_tree16_calibrated(hsel_, topval_, toptok_,
+                                         reinterpret_cast<const uint16_t*>(blob_ + pred_t.off),
+                                         reinterpret_cast<const uint16_t*>(blob_ + succ_t.off),
+                                         rank_, m, tree_budget, d_meta_ + 16,
+                                         tree16_cal_params_.tau, tree16_cal_params_.beta0,
+                                         tree16_cal_params_.beta_deep, tree16_cal_params_.gamma,
+                                         tree_lattice_,
+                                         out_tok_ + 128, out_tok_ + 160, out_tok_ + 192,
+                                         reinterpret_cast<uint32_t*>(out_tok_ + 224),
+                                         reinterpret_cast<float*>(out_tok_ + 256),
+                                         cs, cb_q4, d_lzt0);
+            df2_select_tree16_calibrated(hsel_ + (size_t) m * (size_t) rank_, topval_ + (size_t) m * 16u, toptok_ + (size_t) m * 16u,
+                                         reinterpret_cast<const uint16_t*>(blob_ + pred_t.off),
+                                         reinterpret_cast<const uint16_t*>(blob_ + succ_t.off),
+                                         rank_, m, tree_budget, d_meta_ + 23,
+                                         tree16_cal_params_.tau, tree16_cal_params_.beta0,
+                                         tree16_cal_params_.beta_deep, tree16_cal_params_.gamma,
+                                         tree_lattice_ + 14u * 256u,
+                                         out_tok_ + 512, out_tok_ + 544, out_tok_ + 576,
+                                         reinterpret_cast<uint32_t*>(out_tok_ + 608),
+                                         reinterpret_cast<float*>(out_tok_ + 640),
+                                         cs, cb_q4, d_lzt1);
+        } else
+#endif  // STRATA_Q4_LITE && STRATA_RTX30_CUDA
+        {
+            df2_select_tree16(hsel_, topval_, toptok_,
+                              reinterpret_cast<const uint16_t*>(blob_ + pred_t.off),
+                              reinterpret_cast<const uint16_t*>(blob_ + succ_t.off),
+                              rank_, m, tree_budget, d_meta_ + 16,
+                              out_tok_ + 128, out_tok_ + 160, out_tok_ + 192,
+                              reinterpret_cast<uint32_t*>(out_tok_ + 224),
+                              reinterpret_cast<float*>(out_tok_ + 256),
+                              cs, cb_q4, d_lzt0);
+            df2_select_tree16(hsel_ + (size_t) m * (size_t) rank_, topval_ + (size_t) m * 16u, toptok_ + (size_t) m * 16u,
+                              reinterpret_cast<const uint16_t*>(blob_ + pred_t.off),
+                              reinterpret_cast<const uint16_t*>(blob_ + succ_t.off),
+                              rank_, m, tree_budget, d_meta_ + 23,
+                              out_tok_ + 512, out_tok_ + 544, out_tok_ + 576,
+                              reinterpret_cast<uint32_t*>(out_tok_ + 608),
+                              reinterpret_cast<float*>(out_tok_ + 640),
+                              cs, cb_q4, d_lzt1);
+        }
     } catch (const std::exception& e) {
         err = e.what();
         return false;

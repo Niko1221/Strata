@@ -157,6 +157,12 @@ struct AutoKvSpillInput {
 
     HostKvCeilingInput host_ceiling{};
     int64_t min_partial_gain_slots = 256;
+#ifdef STRATA_Q4_LITE
+    // E12: active cold-KV SSD spill tier when host RAM is tight (<=16-24 GB RAM hosts).
+    bool ssd_kv_spill_supported = false;   ///< True when file-backed cold-KV SSD spill is available
+    bool ssd_kv_spill_force = false;       ///< Explicit STRATA_KV_SSD_SPILL=1 test/override flag
+    uint64_t ssd_spill_free_bytes = 0;     ///< Free disk bytes on the spill directory filesystem
+#endif
 };
 
 struct AutoKvSpillResult {
@@ -165,6 +171,9 @@ struct AutoKvSpillResult {
     bool lifted_explicit = false;       ///< True when explicit --kv-resident was lifted for batch stream_opt safety
     bool disable_kv_grow = false;       ///< True when C1 extreme-context spill overrides --kv-grow to protect hot experts
     bool enable_lazy_host = false;      ///< True when Linux lazy host KV pinning should be enabled automatically
+#ifdef STRATA_Q4_LITE
+    bool enable_ssd_kv_spill = false;   ///< E12: True when cold KV host store should be SSD file-backed
+#endif
     bool hits_all_resident = false;     ///< True when chosen plan achieves 100% VRAM expert residency (AR=1)
     int64_t full_kv_expert_slots = 0;
     int64_t chosen_expert_slots = 0;
@@ -217,9 +226,17 @@ inline AutoKvSpillResult plan_auto_kv_spill(const AutoKvSpillInput& in,
         r.reason = "disabled";
         return r;
     }
+#ifdef STRATA_Q4_LITE
+    // F5: allow universal auto KV-spill alongside --vram-elastic so trunk + chosen drafter stay pinned
+    // first, remaining VRAM fills 100% with hot experts, and elastic vision/KV resize cleanly.
+    if (in.n_kv_sessions < 1 || !in.auto_cache || in.shared_kv_pool_active ||
+        in.slot_kv_elastic_active ||
+        in.n_qsa_layers <= 0 || in.total_experts <= 0 || in.avg_expert_blob == 0) {
+#else
     if (in.n_kv_sessions < 1 || !in.auto_cache || in.shared_kv_pool_active ||
         in.slot_kv_elastic_active || in.vram_elastic ||
         in.n_qsa_layers <= 0 || in.total_experts <= 0 || in.avg_expert_blob == 0) {
+#endif
         r.reason = "ineligible";
         return r;
     }
@@ -291,11 +308,32 @@ inline AutoKvSpillResult plan_auto_kv_spill(const AutoKvSpillInput& in,
     const uint64_t effective_host_need = use_lazy ? host_kv_lazy_startup : host_kv_full;
     r.host_kv_startup_bytes = effective_host_need;
 
+#ifdef STRATA_Q4_LITE
+    bool use_ssd_kv = false;
+    const uint64_t ssd_need_with_headroom = kve3_auto::saturating_add(host_kv_full, 4ull << 30);
+    const bool ssd_has_room = in.ssd_kv_spill_supported && in.ssd_spill_free_bytes >= ssd_need_with_headroom;
+    const bool host_ram_short = !in.host_ceiling.host_mem_known || pin_ceiling < effective_host_need;
+    if (host_ram_short || in.ssd_kv_spill_force) {
+        // E12: when host RAM cannot safely hold the cold KV store (e.g. <=16-24 GB RAM hosts at long context),
+        // back the lazy host KV store with a sparse unlinked SSD spill file as long as >= host_kv_full + 4 GiB
+        // of free disk space is available and at least 2 GiB of available host RAM exists for the OS/hot slice.
+        const bool os_headroom_ok = !in.host_ceiling.host_mem_known ||
+                                    in.host_ceiling.avail_host_ram >= (2ull << 30);
+        if (ssd_has_room && os_headroom_ok) {
+            use_ssd_kv = true;
+            if (in.lazy_host_supported) use_lazy = true;
+        } else if (host_ram_short) {
+            r.reason = "host_ram_insufficient";
+            return r;
+        }
+    }
+#else
     if (!in.host_ceiling.host_mem_known || pin_ceiling < effective_host_need) {
         // Fail-closed if host RAM cannot safely hold even startup KV copies.
         r.reason = "host_ram_insufficient";
         return r;
     }
+#endif
 
     // Build strictly descending deduplicated candidate ladder in [min_cells, max_context).
     const int64_t raw_cands[6] = {65536, 32768, 16384, 8192, min_cells, in.kv_resident_min};
@@ -330,6 +368,9 @@ inline AutoKvSpillResult plan_auto_kv_spill(const AutoKvSpillInput& in,
             r.auto_enabled = true;
             r.disable_kv_grow = in.kv_grow_effective;
             r.enable_lazy_host = use_lazy;
+#ifdef STRATA_Q4_LITE
+            r.enable_ssd_kv_spill = use_ssd_kv;
+#endif
             r.hits_all_resident = true;
             r.chosen_expert_slots = cand_slots;
             r.vram_saved_bytes = full_kv_total - cand_total;
@@ -382,6 +423,9 @@ inline AutoKvSpillResult plan_auto_kv_spill(const AutoKvSpillInput& in,
             r.auto_enabled = true;
             r.disable_kv_grow = in.kv_grow_effective;
             r.enable_lazy_host = use_lazy;
+#ifdef STRATA_Q4_LITE
+            r.enable_ssd_kv_spill = use_ssd_kv;
+#endif
             r.hits_all_resident = false;
             r.chosen_expert_slots = pick_slots;
             r.vram_saved_bytes = full_kv_total - pick_total;

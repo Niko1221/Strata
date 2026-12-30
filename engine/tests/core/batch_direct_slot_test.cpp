@@ -619,6 +619,19 @@ void test_blocking3_slot_host_kv_reserve() {
     CHECK(bds::resolve_slot_host_kv_bytes(true, 0ull, 0ull) == 0ull);
 }
 
+#ifdef STRATA_Q4_LITE
+void test_slot_ram_later_counts_a_tight_arena() {
+    constexpr uint64_t kGiB = 1024ull * 1024ull * 1024ull;
+    const uint64_t arena = 16ull * kGiB, cache = 4ull * kGiB, reserve = 8ull * kGiB, need = arena + 1;
+    CHECK(bds::slot_ram_later_bytes(41ull * kGiB, arena, cache, reserve, need) == arena + cache);
+    CHECK(bds::slot_ram_later_bytes(28ull * kGiB, arena, cache, reserve, need) == arena + cache);
+    CHECK(bds::slot_ram_later_bytes(22ull * kGiB, arena, cache, reserve, need) == arena);
+    CHECK(bds::slot_ram_later_bytes(need, arena, cache, reserve, need) == arena);
+    CHECK(bds::slot_ram_later_bytes(need - 1, arena, cache, reserve, need) == 0);
+    CHECK(bds::slot_ram_later_bytes(22ull * kGiB, arena, cache, reserve, UINT64_MAX) == 0);
+}
+#endif
+
 void test_blocking4_commit_deferred_batch_parity() {
     // No window ran yet: never deferred.
     CHECK(!bds::commit_is_deferred(0, false, false, false, true));
@@ -1002,6 +1015,9 @@ int main() {
     test_blocking1_scratch_session_fallback();
     test_blocking2_pad_protection_mid_prefill();
     test_blocking3_slot_host_kv_reserve();
+#ifdef STRATA_Q4_LITE
+    test_slot_ram_later_counts_a_tight_arena();
+#endif
     test_blocking4_commit_deferred_batch_parity();
     test_v3_byield_src_ids_and_coupled_reset();
     test_v4_single_slot_graph_reuse_policy();

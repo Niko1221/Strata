@@ -49,7 +49,9 @@ def install_xe_reader():
     name from the registry."""
     orig = T.gpu_reader
 
-    def gpu_reader(index=0, amd=False):
+    def gpu_reader(index=0, amd=False, intel=False):
+        # `intel` is accepted and ignored (#9823): this reader IS the Intel one, whatever the caller's backend says, but it
+        # must take the arguments serve/telemetry.py now calls it with or the Monitor dies with a TypeError.
         if os.name == "nt":
             win = _XeWin(index)
             return win if win.ok() else _XeGpu(index)

@@ -189,6 +189,7 @@ add_library(strata_dsv41_sycl STATIC
   "${CMAKE_CURRENT_SOURCE_DIR}/ds4_sycl_q10_esimd.dp.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/ds4_sycl_w2_esimd.dp.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/ds4_sycl_w3_esimd.dp.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/ds4_sycl_w4_esimd.dp.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/xe2_w3/xe2_replay.dp.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/ds4_sycl_kernels.dp.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/ds4_sycl_engine.dp.cpp"
