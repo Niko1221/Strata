@@ -188,12 +188,20 @@ def _pack_keys(args: list[str], cfg: dict, mine: list[str]) -> list[str]:
     if not _is_ncx_model(model):
         return args
     drafter = cfg.get("nemochonk_dmtp5")
-    if str(cfg.get("backend") or "").lower() == "metal":          # the Mac engine: the drafter is `--spec-pack FILE` (nemochonk_fit.METAL_ENGINE_FLAGS); no pictures
+    if str(cfg.get("backend") or "").lower() == "metal":          # the Mac engine: `--spec-pack FILE` for DMTP5, `--vision FILE [--vision-mode cpu|gpu]` for pictures (#11505, #12287)
         if "--spec-pack" not in mine and "--dmtp5" not in mine:
             args = _drop(_drop(args, "--dmtp5"), "--spec-pack")
             if isinstance(drafter, str) and drafter:
                 args = [*args, "--spec-pack", drafter]
-        args = _drop(_drop(args, "--vision"), "--vision-mode")
+        shard = cfg.get("nemochonk_vision")
+        if "--vision" not in mine:
+            args = _drop(args, "--vision")
+            if "--vision-mode" not in mine:
+                args = _drop(args, "--vision-mode")
+            if isinstance(shard, str) and shard:
+                args = [a for a in args if a != "--no-vision"]
+                device = _vision_device_cfg(cfg)
+                args = [*args, "--vision", shard, *(["--vision-mode", device] if ("--vision-mode" not in mine and device in ("cpu", "gpu")) else [])]
     else:
         if "--dmtp5" not in mine:
             args = _drop(args, "--dmtp5")

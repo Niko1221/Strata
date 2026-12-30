@@ -382,14 +382,10 @@ def other_engines(own_pids: set[int] | None = None) -> list[str]:
     found: list[str] = []
     try:
         if os.name == "nt":
-            text = _run(["powershell", "-NoProfile", "-Command",
-                         "Get-CimInstance Win32_Process -Filter \"Name='strata.exe'\" | "
-                         "Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress"], timeout=20)
-            if text and text.strip():
-                data = json.loads(text)
-                for row in data if isinstance(data, list) else [data]:
-                    if int(row.get("ProcessId", 0)) not in own and "--serve" in (row.get("CommandLine") or ""):
-                        found.append((row.get("CommandLine") or "")[:160])
+            from strata_control import winproc
+            for pid, cmd in winproc.iter_process_cmdlines("strata.exe"):
+                if pid not in own and "--serve" in cmd:
+                    found.append(cmd[:160])
         else:
             text = _run(["ps", "-eo", "pid=,args="]) or ""
             for line in text.splitlines():

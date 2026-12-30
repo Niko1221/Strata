@@ -336,8 +336,6 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
         serve_tok = nemochonk_family.serve_tokenizer_dir(tokenizer, data_dir=data_dir) if (nemochonk_family.is_ncx_model_path(native) and tokenizer.name == nemochonk_family.TOKENIZER_DIR) else tokenizer
         cfg = {"exe": f"component:{nemochonk_family.COMPONENT}", "args": ["--model", str(native), *pl["args"]], "cwd": str(src), "tokenizer": str(serve_tok),
                "model_name": model_name, "arch": nemochonk_family.ARCH, "log": str(log), "lib_dirs": [], "port": 8080, "drafting": "off", "family": nemochonk_family.FAMILY}
-        if mac:
-            vis = None
         if dm is not None and pl["dmtp5"]:
             cfg[nemochonk_family.DMTP5_CONFIG_KEY] = str(dm)
         if vis is not None:
