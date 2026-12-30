@@ -525,6 +525,7 @@ RAM_KEEP_MIN_GIB = 5
 RAM_KEEP_MAX_GIB = 8
 VRAM_RESERVE_WORK_MIB = 1536
 VRAM_RESERVE_WORK_LARGE_MIB = 1024
+VRAM_RESERVE_PERF_DISPLAY_MIB = 512                    # NC-02 (#11611): Linux/CUDA display-card floor in Full performance (0 when headless)
 RAM_KEEP_ENV = "STRATA_RAM_KEEP_GIB"                   # the person's own RAM reserve (GiB; the app's work profile writes its number here too)
 RESOURCE_PROFILE_KEY = "ui_resource_profile"           # the run config's Computer use choice: "work" | "performance"
 RAM_PROFILES = ("performance", "work")
@@ -541,9 +542,10 @@ def resource_profile(value) -> str:
 
 
 def vram_reserve_mib(profile=None, vram_gib: float | None = None, user_mib: float | None = None, *,
-                     headless: bool = False, unified: bool = False) -> int:
-    """Display-aware VRAM reserve (MiB) for NemoChonk (#10666): explicit user_mib wins; 'work' holds back
-    1536 MiB on <= 16 GB display GPUs (1024 MiB above 16 GB); 'performance', headless, and unified hold 0."""
+                     headless: bool = False, unified: bool = False, display_floor: bool = False) -> int:
+    """Display-aware VRAM reserve (MiB) for NemoChonk (#10666, #11611): explicit user_mib wins; 'work' holds back
+    1536 MiB on <= 16 GB display GPUs (1024 MiB above 16 GB); 'performance' holds VRAM_RESERVE_PERF_DISPLAY_MIB (512 MiB)
+    when `display_floor=True` and not headless/unified, else 0."""
     if user_mib is not None:
         try:
             u = float(user_mib)
@@ -551,8 +553,10 @@ def vram_reserve_mib(profile=None, vram_gib: float | None = None, user_mib: floa
                 return int(round(u))
         except (TypeError, ValueError):
             pass
-    if resource_profile(profile) != "work" or headless or unified:
+    if headless or unified:
         return 0
+    if resource_profile(profile) != "work":
+        return VRAM_RESERVE_PERF_DISPLAY_MIB if display_floor else 0
     if vram_gib is not None and float(vram_gib) > 16.5:
         return VRAM_RESERVE_WORK_LARGE_MIB
     return VRAM_RESERVE_WORK_MIB

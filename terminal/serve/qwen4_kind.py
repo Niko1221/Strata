@@ -1014,7 +1014,8 @@ def with_batch_slot_env(cfg: dict, args: list, env: dict, *, announce: bool = Tr
 
 
 def drop_multi_chat_kv_resident(cfg: dict, args: list, *, vram_gib: float | None = None, mine=None) -> list:
-    """S4-serve: drop `--kv-resident N` on >= 2 chats and >= 24 GB VRAM unless explicitly set by the user in user_args."""
+    """S4-serve: drop `--kv-resident N` on >= 2 chats and >= 24 GB per-card VRAM unless explicitly set by the user in user_args.
+    #12406: never drop `--kv-resident` on multi-GPU setups with smaller individual cards (e.g. 2x16 GB)."""
     if not is_qwen4(cfg):
         return args
     out = [str(a) for a in (args or ())]
@@ -1026,6 +1027,8 @@ def drop_multi_chat_kv_resident(cfg: dict, args: list, *, vram_gib: float | None
     if mine and "--kv-resident" in [str(a) for a in mine]:
         return out
     if vram_gib is None:
+        if not _is_single_gpu_cfg(cfg, out):
+            return out
         vram_gib = windows_card_gib(cfg)
     if vram_gib is None or float(vram_gib) < 24.0:
         return out

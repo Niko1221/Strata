@@ -5781,7 +5781,9 @@ def ordered_gpus(cfg: dict, scores=None, vrams=None, archs=None) -> list[int]:
     the driver - injected scores without injected vrams means no VRAM check (a test seam is a test seam)."""
     gl = gpu_list(cfg)
     args = cfg.get("args") or []
-    if len(gl) >= 2 and ("--peer-device" in args or "--hy4-peer-device" in args or "--peer-pool" in args) and gpu_roles_active(cfg):
+    is_main_first_peer = ("--peer-device" in args or "--hy4-peer-device" in args
+                          or "--peer-pool" in args or nemochonk_kind.is_nemochonk(cfg))
+    if len(gl) >= 2 and is_main_first_peer and gpu_roles_active(cfg):
         roles = cfg.get("gpu_roles") or {}
         mains = [g for g in gl if roles.get(str(g)) == "main"]
         if len(mains) == 1:
@@ -14104,8 +14106,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                 raise SystemExit(f"[strata] config {e}")
             print(f"[strata] layer split across GPUs {gpu_list(cfg)} ({split})", flush=True)
         elif not groups and len(gpu_list(cfg)) > 1:
-            print(f"[strata] GPUs {gpu_list(cfg)}: the later card(s) serve as the peer expert tier (--peer-device)",
-                  flush=True)
+            _resolved_args = engine_args(cfg, announce=False) if "args" in cfg else []
+            if "--peer-device" in _resolved_args or "--hy4-peer-device" in _resolved_args:
+                print(f"[strata] GPUs {ordered_gpus(cfg)}: the later card(s) serve as the peer expert tier (--peer-device)",
+                      flush=True)
         # a relative "exe" is the config's cwd's: Windows' CreateProcess resolves "engine/strata.exe" against nothing
         # it is told about (WinError 2), so it is made absolute here
         if engine_component.is_reference(cfg["exe"]):      # "component:strata-engine": the engine package for this PC

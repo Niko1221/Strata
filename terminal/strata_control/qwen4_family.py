@@ -3531,19 +3531,23 @@ def write_uniform_profile(path, n_layer: int = 40, n_expert: int = 256, *, backe
 KV_RESIDENT_MIN_CTX = 65536
 
 
-def kv_resident_args(vram_gb, ram_gb, ctx, *, unified: bool = False, kv: str = "fp16", backend=None, parallel: int = 1) -> list[str]:
+def kv_resident_args(vram_gb, ram_gb, ctx, *, unified: bool = False, kv: str = "fp16", backend=None, parallel: int = 1,
+                     gpu_count: int = 1, per_card_vram_gb: float | None = None) -> list[str]:
     """Q4-ELASTIC + universal multi-slot KV spill: on a discrete card with at least 16 GB of RAM the older KV pages
     of a long context (C1 >= 64K) or high-concurrency multi-slot run stream to pinned RAM (`--kv-resident N`), so VRAM
     stays with the hot MoE expert cache across CUDA, HIP, and Intel SYCL.
-    S4-serve: on >= 2 chats and >= 24 GB VRAM, drop `--kv-resident` so the shared K/V pool stays on GPU.
-    Nothing when the card or the RAM is unknown, on a unified-memory PC, or for C1 below 64K."""
+    S4-serve: on >= 2 chats and >= 24 GB per-card VRAM, drop `--kv-resident` so the shared K/V pool stays on GPU.
+    #12406: checks per-card VRAM (not summed aggregate multi-GPU VRAM) so 2x16 GB 1M configs keep --kv-resident 32768."""
     p = max(1, int(parallel or 1))
     if not vram_gb or not ram_gb or not ctx or (p <= 1 and int(ctx) < KV_RESIDENT_MIN_CTX):
         return []
-    if p >= 2 and float(vram_gb) >= 24.0:
+    cards_n = max(1, int(gpu_count or 1))
+    card_vram = float(per_card_vram_gb) if per_card_vram_gb is not None else (float(vram_gb) / float(cards_n) if cards_n > 1 else float(vram_gb))
+    if p >= 2 and card_vram >= 24.0:
         return []
     from strata_control import gpu_fit
-    n = gpu_fit.unsloth_kv_resident_default(float(vram_gb), float(ram_gb), int(ctx), kv=kv, uma=bool(unified), parallel=p)
+    n = gpu_fit.unsloth_kv_resident_default(float(vram_gb), float(ram_gb), int(ctx), kv=kv, uma=bool(unified), parallel=p,
+                                            gpu_count=cards_n, per_card_vram_gb=card_vram)
     return ["--kv-resident", str(int(n))] if n else []
 
 
@@ -3844,7 +3848,7 @@ def find_reusable_ple_table(search_dirs, preferred_kind: str | None = None, *, p
     return None
 
 
-def gguf_engine_args(trunk, ple_shard, *, pack=None, profile=None, mtp_rt=None, vision=None, loop=None, ctx=None, kv=None, spec_k=None, vram_gb=None, ram_gb=None, unified: bool = False, backend=None, parallel: int = 1, direct_native: bool = False, dense_gguf=None) -> list[str]:
+def gguf_engine_args(trunk, ple_shard, *, pack=None, profile=None, mtp_rt=None, vision=None, loop=None, ctx=None, kv=None, spec_k=None, vram_gb=None, ram_gb=None, unified: bool = False, backend=None, parallel: int = 1, direct_native: bool = False, dense_gguf=None, gpu_count: int = 1, per_card_vram_gb: float | None = None) -> list[str]:
     """The engine's arguments of the GGUF build: `--native <model>` (plus `--native-dense-gguf` when using a split trunk view
     or explicit W1 light dense file; C4 drops `--native-dense-gguf` when `direct_native=True` and `dense_gguf is None`),
     `--ple-gguf <shard 2>`, `--mtp <rt> --spec K`, and `--kv-resident N` (dropped on >=2 chats & >=24 GB per S4)."""
@@ -3866,7 +3870,7 @@ def gguf_engine_args(trunk, ple_shard, *, pack=None, profile=None, mtp_rt=None, 
     if ctx:
         out += ["--max-context", str(int(ctx))]
         if not gguf_kv_grow(backend):          # R9700-DEC: where the K/V grows on the card (--kv-grow), it is not streamed to RAM: the engine turns --kv-grow off beside --kv-resident N
-            out += kv_resident_args(vram_gb, ram_gb, ctx, unified=unified, kv=kv if kv in KV_CHOICES["gguf"] else KV_DEFAULT["gguf"], backend=backend, parallel=parallel)
+            out += kv_resident_args(vram_gb, ram_gb, ctx, unified=unified, kv=kv if kv in KV_CHOICES["gguf"] else KV_DEFAULT["gguf"], backend=backend, parallel=parallel, gpu_count=gpu_count, per_card_vram_gb=per_card_vram_gb)
     return out
 
 #: every file the family knows (any build, the PLE tables, the sidecar, the Vision shard, the Loop file)

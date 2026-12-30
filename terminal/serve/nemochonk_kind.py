@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import os
 import re
+import sys
 from pathlib import Path
 
 from strata_control import nemochonk_family
@@ -362,6 +363,7 @@ def _lead_card(cfg: dict, amd: bool = False) -> dict | None:
 
 
 def _gpu_indices(cfg: dict) -> list[int]:
+    """GPU indices in NemoChonk launch order (NC-04 #10475/#8339: Main GPU FIRST when gpu_roles names one)."""
     raw = cfg.get("gpu")
     raw = raw if isinstance(raw, (list, tuple)) else ([raw] if raw is not None else [0])
     out = []
@@ -370,7 +372,41 @@ def _gpu_indices(cfg: dict) -> list[int]:
             out.append(int(v))
         except (TypeError, ValueError):
             pass
-    return out or [0]
+    out = out or [0]
+    if len(out) >= 2:
+        roles = cfg.get("gpu_roles")
+        if isinstance(roles, dict):
+            mains = [g for g in out if str(roles.get(str(g)) or "").strip().lower() == "main"]
+            if len(mains) == 1:
+                return [mains[0]] + [g for g in out if g != mains[0]]
+    return out
+
+
+def _linux_ttm_gib() -> float | None:
+    """NC-01 (#10807, #10528): read Linux AMDGPU TTM pages_limit (/sys/module/ttm/parameters/pages_limit) in GiB."""
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        raw = Path("/sys/module/ttm/parameters/pages_limit").read_text(encoding="utf-8").strip()
+        pages = int(raw)
+        return (pages * 4096.0) / float(1 << 30) if pages > 0 else None
+    except (OSError, ValueError):
+        return None
+
+
+def _is_headless(cfg: dict, environ=None) -> bool:
+    """NC-02 (#11611): True when headless is explicitly configured on the run config."""
+    return cfg.get("headless") is True
+
+
+def _has_linux_display(cfg: dict, environ=None) -> bool:
+    """NC-02 (#11611): True on a non-headless Linux desktop session (DISPLAY or WAYLAND_DISPLAY active)."""
+    if cfg.get("headless") is True:
+        return False
+    if cfg.get("headless") is False:
+        return True
+    env = os.environ if environ is None else environ
+    return sys.platform.startswith("linux") and bool(env.get("DISPLAY") or env.get("WAYLAND_DISPLAY"))
 
 
 def person_vram_reserve_mib(cfg: dict, mine: list[str]) -> float | None:
@@ -437,6 +473,10 @@ def memory_args(args: list[str], cfg: dict, mine: list[str], *, environ=None, ex
                     pass
             gib = nemochonk_family.pinned_ram_gib(need_gib, total, avail, profile=profile, user_reserve_gib=person_ram_reserve_gib(cfg, environ),
                                                   extra_gib=vision_ram + embd_ram + (reserve_mib / 1024.0 if apu else 0.0))
+            if str(cfg.get("backend") or "").lower() in ("hip", "rocm"):
+                ttm_gib = _linux_ttm_gib()
+                if ttm_gib is not None and ttm_gib > 0:
+                    gib = round(min(gib, max(0.0, ttm_gib - 2.0)), 2)
             args = [*args, "--ram-gib", f"{gib:g}"]
     amd = str(cfg.get("backend") or "").lower() in ("hip", "rocm")          # an AMD card is read through the amdgpu files / ADL2, NVML has nothing for it
     hip_names = _hip_names_for(cfg, exe) if amd else None
@@ -449,12 +489,15 @@ def memory_args(args: list[str], cfg: dict, mine: list[str], *, environ=None, ex
             print(f"[strata] {nemochonk_family.DRAFT_NOT_ON_THIS_CARD_WORDS}", flush=True)
     vision_gpu = "--vision" in args and _flag_value(args, "--vision-mode") != "cpu" and (_vision_device_cfg(cfg) or "gpu") != "cpu"
     hold = nemochonk_family.drafting_hold_gib(vision_gpu) if drafting else ((_plain_vision_hold(cfg, args, model, amd, hip_names=hip_names) if hip_names is not None else _plain_vision_hold(cfg, args, model, amd)) if (vision_gpu and not _amd_apu(cfg) and not cfg.get("unified")) else 0.0)      # DMTP-5 room (and the GPU picture reader room) beside the engine plan (3090 OOM with drafting; 5090 plain + pictures OOM)
-    work_vram = profile == "work" and reserve_mib is None and not apu and not _amd_apu(cfg) and not cfg.get("unified")
-    if (reserve_mib or work_vram or hold) and "--vram-gib" not in args and not apu and str(cfg.get("backend") or "").lower() != "sycl":
+    headless = _is_headless(cfg, environ)
+    display_floor = (profile == "performance" and not headless and _has_linux_display(cfg, environ) and reserve_mib is None and not apu and not _amd_apu(cfg) and not cfg.get("unified"))
+    work_vram = profile == "work" and not headless and reserve_mib is None and not apu and not _amd_apu(cfg) and not cfg.get("unified")
+    if (reserve_mib or work_vram or display_floor or hold) and "--vram-gib" not in args and not apu and str(cfg.get("backend") or "").lower() != "sycl":
         cards = _gpu_indices(cfg)
         lead_gib = _card_gib(cards[0], amd, hip_names=hip_names) if hip_names is not None else _card_gib(cards[0], amd)
         eff_reserve = reserve_mib if reserve_mib is not None else (
-            nemochonk_family.vram_reserve_mib(profile, lead_gib) if work_vram and lead_gib else None
+            nemochonk_family.vram_reserve_mib(profile, lead_gib, headless=headless, display_floor=display_floor)
+            if (work_vram or display_floor) and lead_gib else None
         )
         lead = nemochonk_family.vram_cap_gib(lead_gib, eff_reserve, hold)
         if lead:
@@ -464,7 +507,8 @@ def memory_args(args: list[str], cfg: dict, mine: list[str], *, environ=None, ex
             if len(cards) > 1 and "--vram-gib1" not in args:
                 sec_gib = _card_gib(cards[1], amd, hip_names=hip_names) if hip_names is not None else _card_gib(cards[1], amd)
                 sec_reserve = reserve_mib if reserve_mib is not None else (
-                    nemochonk_family.vram_reserve_mib(profile, sec_gib) if work_vram and sec_gib else None
+                    nemochonk_family.vram_reserve_mib(profile, sec_gib, headless=headless, display_floor=display_floor)
+                    if (work_vram or display_floor) and sec_gib else None
                 )
                 second = nemochonk_family.vram_cap_gib(sec_gib, sec_reserve)
                 if second:
@@ -494,18 +538,19 @@ PARALLEL_MAX = 8
 
 
 def _peer_pool_args(args: list[str], cfg: dict) -> list[str]:
-    """Two AMD (HIP/ROCm) cards on a pack start: `--peer-device 1 --peer-pool`. The launcher's launch_plan writes the same
-    pair for CLI starts; this covers starts whose args came from the app or a saved config. The device number is a logical
-    index into the visible devices (serve sets HIP_VISIBLE_DEVICES from the config's gpu order, Main first for ncx), so 1 is the
-    second card whatever its system index. A person's own --peer-device / --peer-pool stays as it is."""
+    """Two-card AMD (HIP/ROCm) pack start (or explicit CUDA peer_pool): `--peer-device 1 --peer-pool`.
+    The device number is a logical index into the visible devices (serve sets CUDA_VISIBLE_DEVICES / HIP_VISIBLE_DEVICES
+    from ordered_gpus, Main first for ncx), so 1 is the second card whatever its system index. Explicit --peer-device,
+    --peer-pool, or --layer-split stays as it is."""
     model = next((str(args[i + 1]) for i, a in enumerate(args[:-1]) if a == "--model"), "")
-    if not _is_ncx_model(model) or "--peer-device" in args or "--peer-pool" in args:
+    if not _is_ncx_model(model) or "--peer-device" in args or "--peer-pool" in args or "--layer-split" in args:
         return args
-    if str(cfg.get("backend") or "").lower() not in ("hip", "rocm") or cfg.get("unified"):
+    backend_l = str(cfg.get("backend") or "cuda").lower()
+    if cfg.get("unified") or len(_gpu_indices(cfg)) < 2:
         return args
-    if len(_gpu_indices(cfg)) < 2:
-        return args
-    return [*args, "--peer-device", "1", "--peer-pool"]
+    if backend_l in ("hip", "rocm") or (backend_l == "cuda" and cfg.get("peer_pool") is True):
+        return [*args, "--peer-device", "1", "--peer-pool"]
+    return args
 
 
 def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> list[str]:

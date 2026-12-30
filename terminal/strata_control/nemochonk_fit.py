@@ -202,7 +202,15 @@ def auto_kv_resident_cells(vram_gib: float | None, ctx: int, *, unified: bool = 
         )
     )
     full_kv_gib = (c * row_tot) / float(1 << 30)
-    vram_tight = (full_kv_gib >= 0.18 * v) or (v <= 8.5 and full_kv_gib >= 1.25)
+    # #12530: 10-12 GB cards (9.0 <= v <= 12.5) at 256K (2.5 GiB) keep elastic/full VRAM KV (0.28 threshold)
+    # to avoid -36% decode regression on RTX 3080 10 GB / 12 GB cards, while <=8.5 GB engages at >=1.25 GiB (128K+)
+    # and >12.5 GB keeps the 0.18 threshold (24 GB @ 512K -> 16384, 32 GB @ 1M -> 16384).
+    if v <= 8.5:
+        vram_tight = full_kv_gib >= 1.25
+    elif v <= 12.5:
+        vram_tight = full_kv_gib >= 0.28 * v
+    else:
+        vram_tight = full_kv_gib >= 0.18 * v
     if not vram_tight:
         return None
     cells = 8192 if v <= 12.5 else 16384
@@ -747,12 +755,19 @@ def launch_plan(build: str, gpus: list[dict], ram_gib: float, *, backend: str = 
     # card in config order, whatever its system index. Peer-pool keeps a pool + pinned RAM on the lead card and a resident expert
     # shard on the peer card, so it needs no "vram" tier: two 20 GiB cards plus RAM hold Ultra's 42.2 GiB expert pack.
     total_pair_gib = sum(_vram_gib(g) for g in chosen_gpus[:2])
+    # NC-13 (#10981, #11976): on CUDA with 2+ cards (>=36 GiB combined, e.g. 2x20 GB+, 2x24 GB, 3x3090),
+    # use pure VRAM peer when all experts fit (`tier == "vram"`), else `--peer-device <peer> --peer-pool` across
+    # hybrid AND nvme tiers (including 1M ctx on 3x3090); smaller pairs (2x12 GB RTX 3060) stay single-GPU (#10329).
     use_peer = (
         backend_l == "cuda"
         and len(chosen_gpus) >= 2
-        and (p["tier"] == "vram" or (p["tier"] == "hybrid" and total_pair_gib >= 36.0))
+        and not unified
+        and (p["tier"] == "vram" or total_pair_gib >= 36.0)
     )
-    use_peer_pool = backend_l in ("hip", "rocm") and len(chosen_gpus) >= 2 and not unified
+    use_peer_pool = (
+        (backend_l in ("hip", "rocm") and len(chosen_gpus) >= 2 and not unified)
+        or (use_peer and p["tier"] != "vram")
+    )
     peer = None
     peer_gpu = None
     if use_peer:
