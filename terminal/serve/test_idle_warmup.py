@@ -108,6 +108,38 @@ class IdleWarmupTests(unittest.TestCase):
         self.assertEqual(len(eng.calls), 2)
         self.assertEqual(eng.calls[1][0], prompt_finished)
 
+    def test_short_prompt_clears_stale_remembered_prompt(self):
+        svc, eng = _make_service(gen=2)
+        prompt_a = list(range(100, 132))  # 32 IDs
+        prompt_b = list(range(200, 215))  # 15 IDs (< 16)
+
+        # A is recorded and canceled before its first token; then short B runs and reaches first token.
+        svc.record_warmup_prompt(prompt_a, has_images=False)
+        svc.record_warmup_prompt(prompt_b, has_images=False)
+        svc.mark_warmup_prompt_warm(prompt_b, gen=2)
+
+        # Stale A must not be replayed.
+        self.assertIsNone(svc._last_warmup_prompt)
+        self.assertEqual(svc._run_idle_warmup_once(now=110.0), "nothing")
+        self.assertEqual(eng.calls, [])
+
+    def test_same_length_different_prompt_invalidates_warm_marker(self):
+        svc, eng = _make_service(gen=2)
+        prompt_a = list(range(100, 132))  # 32 IDs
+        prompt_b = list(range(300, 332))  # different 32 IDs (same length)
+
+        # Complete A on gen=2 -> marked warm.
+        svc.record_warmup_prompt(prompt_a, has_images=False)
+        svc.mark_warmup_prompt_warm(prompt_a, gen=2)
+        self.assertEqual(svc._run_idle_warmup_once(now=110.0), "already_warm")
+
+        # Record different B of the same length and cancel before its first token -> warm marker invalidated.
+        svc.record_warmup_prompt(prompt_b, has_images=False)
+        self.assertEqual(svc._run_idle_warmup_once(now=120.0), "warmed")
+        self.assertEqual(len(eng.calls), 1)
+        self.assertEqual(eng.calls[0][0], prompt_b)
+        self.assertEqual(svc._run_idle_warmup_once(now=130.0), "already_warm")
+
 
 if __name__ == "__main__":
     unittest.main()

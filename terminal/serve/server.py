@@ -7559,17 +7559,23 @@ class Service:
     def record_warmup_prompt(self, prompt_ids: list[int] | tuple[int, ...] | None, *,
                              has_images: bool = False, already_warm_gen: int | None = None) -> None:
         """Z1: remember the last client's system prompt + formatted history tokens for idle speculative warmup.
-        Multimodal requests clear the warmup prompt so idle warmup never replays text-only placeholder IDs over
-        cached vision embeddings. Requests that finish reading their prompt mark `already_warm_gen` warm so idle
-        warmup only fires after an engine reload rather than overwriting the just-generated reply KV."""
-        if has_images or not prompt_ids:
+        Multimodal or too-short (<16 token) requests clear any remembered prompt and warm marker so idle warmup
+        never replays a stale prompt or text-only placeholder IDs over cached vision embeddings. Changing the
+        remembered token IDs also invalidates any prior warm marker (even when the new prompt has the same length)
+        until `mark_warmup_prompt_warm` (or explicit `already_warm_gen`) confirms it is warm."""
+        if has_images or not prompt_ids or len(prompt_ids) < 16:
             self._last_warmup_prompt = None
+            self._last_warmup_gen = None
+            self._last_warmed_len = None
             return
-        if len(prompt_ids) >= 16:
-            self._last_warmup_prompt = list(prompt_ids)
-            if already_warm_gen is not None:
-                self._last_warmup_gen = already_warm_gen
-                self._last_warmed_len = len(prompt_ids)
+        new_prompt = list(prompt_ids)
+        if new_prompt != self._last_warmup_prompt:
+            self._last_warmup_prompt = new_prompt
+            self._last_warmup_gen = None
+            self._last_warmed_len = None
+        if already_warm_gen is not None:
+            self._last_warmup_gen = already_warm_gen
+            self._last_warmed_len = len(new_prompt)
 
     def mark_warmup_prompt_warm(self, prompt_ids: list[int] | tuple[int, ...] | None, gen: int) -> None:
         """Z1: mark the remembered text-only prompt warm on `gen` once the first engine token arrives, so a
