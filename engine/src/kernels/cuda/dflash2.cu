@@ -22,6 +22,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#ifdef STRATA_Q4_LITE
+#include <atomic>
+#endif
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -3715,7 +3718,17 @@ static int df2_q4_auto(int rows, int n_in) {
         }
 #ifdef STRATA_Q4_LITE
         if (df2_sm89_gemm_opt_on() && df2_dev_is_sm89_hw(dev)) {
-            // Opt-in STRATA_DF2_SM89_GEMM=1 (0-ULP bitwise identical to v17, STACK:0 LOCAL:0 on sm_89; RTX 4090):
+            static std::atomic<uint64_t> g_df2_sm89_q4_hits{0};
+            static const bool reg = [] {
+                std::atexit([] {
+                    const uint64_t h = g_df2_sm89_q4_hits.load(std::memory_order_relaxed);
+                    if (h > 0) std::fprintf(stderr, "strata q4-dispatch: df2_sm89_gemm_q4=%llu\n", (unsigned long long) h);
+                });
+                return true;
+            }();
+            (void) reg;
+            g_df2_sm89_q4_hits.fetch_add(1, std::memory_order_relaxed);
+            // STRATA_DF2_SM89_GEMM=1 (default-ON on sm_89 Ada under STRATA_Q4_LITE; 0-ULP bitwise identical to v17):
             // <=640: v21 (kv/akp/sel -25%..-28%), n_in>=6144: v31 (down/fc -19%..-22%), else: v40 (qkv/o/gate+up -6%..-10%).
             return rows <= 640 ? 21 : n_in >= 6144 ? 31 : 40;
         }
@@ -3750,7 +3763,17 @@ static int df2_q8_auto(int rows) {
         }
 #ifdef STRATA_Q4_LITE
         if (df2_sm89_gemm_opt_on() && df2_dev_is_sm89_hw(dev)) {
-            // Opt-in STRATA_DF2_SM89_GEMM=1 (0-ULP bitwise identical to default, STACK:0 LOCAL:0 on sm_89; RTX 4090):
+            static std::atomic<uint64_t> g_df2_sm89_q8_hits{0};
+            static const bool reg = [] {
+                std::atexit([] {
+                    const uint64_t h = g_df2_sm89_q8_hits.load(std::memory_order_relaxed);
+                    if (h > 0) std::fprintf(stderr, "strata q4-dispatch: df2_sm89_gemm_q8=%llu\n", (unsigned long long) h);
+                });
+                return true;
+            }();
+            (void) reg;
+            g_df2_sm89_q8_hits.fetch_add(1, std::memory_order_relaxed);
+            // STRATA_DF2_SM89_GEMM=1 (default-ON on sm_89 Ada under STRATA_Q4_LITE; 0-ULP bitwise identical to default):
             // <=3072: v11 (kv/akp/down/qkv/o/fc -3%..-15%), >3072: v20 (gate+up 12288: 29.2 vs 31.1 us, 916 GB/s).
             return rows <= 3072 ? 11 : 20;
         }

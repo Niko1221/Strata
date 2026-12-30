@@ -4757,6 +4757,18 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
                 else launch<T_Q6_K, false>(1, down, b, g, tb, ha, src, nullptr, dm, s);
                 ck(cudaGetLastError(), "experts_native 32-row K-quant");
                 strata::dispatch::Stats::get().note("routed_kq32");
+                {
+                    static std::atomic<uint64_t> g_pf_kq32_hits{0};
+                    static const bool reg = [] {
+                        std::atexit([] {
+                            const uint64_t h = g_pf_kq32_hits.load(std::memory_order_relaxed);
+                            if (h > 0) std::fprintf(stderr, "strata q4-dispatch: pf_fused_tile32=%llu\n", (unsigned long long) h);
+                        });
+                        return true;
+                    }();
+                    (void) reg;
+                    g_pf_kq32_hits.fetch_add(1, std::memory_order_relaxed);
+                }
                 return;
             }
         }

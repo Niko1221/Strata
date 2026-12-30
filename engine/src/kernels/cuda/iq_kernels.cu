@@ -6967,6 +6967,16 @@ void iq_embed_rows(int t, const void* table, size_t row_bytes, const int32_t* to
         static const bool vector_gather = env_int_or("STRATA_IQ4NL_GATHER_VECTOR", 0) == 1;
         if (vector_gather && t == 20 && (reinterpret_cast<uintptr_t>(out) % alignof(float4)) == 0 &&
             ((reinterpret_cast<uintptr_t>(table) | row_bytes) % alignof(block_iq4_nl)) == 0) {
+            static std::atomic<uint64_t> g_iq4nl_vec_hits{0};
+            static const bool reg = [] {
+                std::atexit([] {
+                    const uint64_t h = g_iq4nl_vec_hits.load(std::memory_order_relaxed);
+                    if (h > 0) std::fprintf(stderr, "strata q4-dispatch: iq4nl_gather_vec=%llu\n", (unsigned long long) h);
+                });
+                return true;
+            }();
+            (void) reg;
+            g_iq4nl_vec_hits.fetch_add(1, std::memory_order_relaxed);
             iq4nl_gather_vec_kernel<<<dim3(unsigned(n_embd / QK_K), unsigned(nt)), 32, 0, (cudaStream_t) stream>>>(
                 (const uint8_t*) table, row_bytes, tokens + t0, n_embd, out + size_t(t0) * size_t(n_embd));
             check("iq_embed_rows");

@@ -773,7 +773,15 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
     // Unsloth UD-Q4_K_XL's Q4_K gate/up: the multi-token kernel is bit-exact against ggml's per-token dot (any group
     // size, no #152 rule).  Opt-in, STRATA_KQ256=1: measured no faster in the engine (a window's expert groups hold
     // ~1.4 tokens and the weights stay in L1 across ggml's per-token calls; 1.01-1.13x in native_expert_parity).
+#ifdef STRATA_Q4_LITE
+    static const bool kq = [] {
+        const char* v = std::getenv("STRATA_KQ256");
+        if (v != nullptr && v[0] != '\0') return cpu_avx2_ok() && std::atoi(v) != 0;
+        return cpu_avx2_ok() && !cpu_avx512_ok();
+    }();
+#else
     static const bool kq = [] { const char* v = std::getenv("STRATA_KQ256"); return cpu_avx2_ok() && v != nullptr && std::atoi(v) != 0; }();
+#endif
     // BW-4 (0.2.17): on an AVX-512 VNNI CPU the same rows in 512-bit lanes (kq_avx512.cpp): the integer part of a Q4_K block on vpdpbusd / vpdpwssd, the weights decoded once per row
     // for every token of the group.  Bit-exact against the per-token dot (kq512_ok checks that on first use, per build); STRATA_NO_KQ512=1 never takes them, STRATA_KQ512_MIN=N: from N tokens on (default 8 = the prompt share's jobs; 1 under STRATA_RDNA23=1 on Zen 5 full-width AVX-512 VNNI).
     const bool rdna23_cpu = strata::core::rdna23_cpu_active();
@@ -957,7 +965,15 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
     // block instead of once per token; ggml-cpu's dot is single-token.  STRATA_NO_IQ4NL falls back to it.
     static const bool iq4nl_mt = std::getenv("STRATA_NO_IQ4NL") == nullptr;
     static const int mt_min = [] { const char* e = std::getenv("STRATA_IQ_MT_MIN"); return e ? std::atoi(e) : 2; }();
+#ifdef STRATA_Q4_LITE
+    static const bool kq = [] {
+        const char* v = std::getenv("STRATA_KQ256");
+        if (v != nullptr && v[0] != '\0') return std::atoi(v) != 0;
+        return cpu_avx2_ok() && !cpu_avx512_ok();
+    }();
+#else
     static const bool kq = [] { const char* v = std::getenv("STRATA_KQ256"); return v != nullptr && std::atoi(v) != 0; }();
+#endif
     // Both multi-token kernels below are /arch:AVX2 translation units (kq_avx2.cpp and iq_avx2.cpp),
     // so a CPU without AVX2 has to reach ggml-cpu's vec_dot instead - same reasoning as the gate/up
     // rows above, where `avx512` tested cpu_avx512_ok() and `avx2` did not.

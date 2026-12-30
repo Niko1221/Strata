@@ -23777,13 +23777,20 @@ int main(int argc, char** argv) {
         // tells the server it can request this per turn.
         const bool slot_read_cap = [&] {
             const char* e = ::strata::program::RuntimeConfig::value("STRATA_SLOT_READ");
+#ifdef STRATA_Q4_LITE
+            const bool explicit_off = (e != nullptr && e[0] == '0');
+            const bool explicit_on  = (e != nullptr && e[0] != '\0' && e[0] != '0');
+            if (explicit_off) return false;
+            // (the read restores and asks the slot's own MTP drafter: with STRATA_BATCH_DF2 there are none, slot_mtp is empty)
+            if (batch_df2 || slot_mtp.size() != (size_t) o.batch) return false;
+            // Single-GPU fixed-KV --batch-mtp (#11079): default-ON unless STRATA_SLOT_READ=0.
+            if (o.batch > 0 && batch_mtp && !kqp_ring_batch_mtp && stages.empty() && o.batch_groups <= 1 &&
+                shared_kv_arenas.empty() && !slot_kv_elastic) return true;
+            if (!explicit_on) return false;
+#else
             if (e == nullptr || e[0] == '\0' || e[0] == '0') return false;
             // (the read restores and asks the slot's own MTP drafter: with STRATA_BATCH_DF2 there are none, slot_mtp is empty)
             if (batch_df2 || slot_mtp.size() != (size_t) o.batch) return false;
-#ifdef STRATA_Q4_LITE
-            // The ring scheduler can substitute suffix drafts for a slot's pair.
-            if (o.batch > 0 && batch_mtp && !kqp_ring_batch_mtp && stages.empty() && o.batch_groups <= 1 &&
-                shared_kv_arenas.empty() && !slot_kv_elastic) return true;
 #endif
             if (!(o.batch > 0 && o.batch_groups > 1 && !stages.empty() && piped_mtp && ver.deferred_commit_on())) return false;
             return (o.batch / o.batch_groups) * pm_slot_rows() <= batch_max_t();

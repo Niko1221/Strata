@@ -2410,6 +2410,18 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
                            ((reinterpret_cast<uintptr_t>(w_alpha) & 15u) == 0) &&
                            ((reinterpret_cast<uintptr_t>(w_beta) & 15u) == 0);
     if ((n_tok > 8 || (kburst_narrow && n_tok >= 4 && aligned16)) && (n_embd & 255) == 0) {
+        if (kburst_narrow && n_tok >= 4 && n_tok <= 8) {
+            static std::atomic<uint64_t> g_gdn_kburst_hits{0};
+            static const bool reg = [] {
+                std::atexit([] {
+                    const uint64_t h = g_gdn_kburst_hits.load(std::memory_order_relaxed);
+                    if (h > 0) std::fprintf(stderr, "strata q4-dispatch: gdn_ab_kburst=%llu\n", (unsigned long long) h);
+                });
+                return true;
+            }();
+            (void) reg;
+            g_gdn_kburst_hits.fetch_add(1, std::memory_order_relaxed);
+        }
         const dim3 grid((unsigned) ((2 * h_v + 7) / 8), (unsigned) ((n_tok + 3) / 4));
         gdn_ab_wide_kburst_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(
             x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok);

@@ -1794,6 +1794,20 @@ bool ad102_b6_launch(const typename F::Block* w, const Q81Block* x, float* y, in
         // Match only the measured, even output widths. No padded rows or
         // speculative evaluation of adjacent addresses on a tail.
         if (n_in == 2048 && (q6 ? n_out == 248320 : n_out == 4096 || n_out == 8192) && ad102_b6_on()) {
+#ifdef STRATA_Q4_LITE
+            if constexpr (extra) {
+                static std::atomic<uint64_t> g_ad102_b6_extra_hits{0};
+                static const bool reg = [] {
+                    std::atexit([] {
+                        const uint64_t h = g_ad102_b6_extra_hits.load(std::memory_order_relaxed);
+                        if (h > 0) std::fprintf(stderr, "strata q4-dispatch: ad102_b6_extra=%llu\n", (unsigned long long) h);
+                    });
+                    return true;
+                }();
+                (void) reg;
+                g_ad102_b6_extra_hits.fetch_add(1, std::memory_order_relaxed);
+            }
+#endif
             const dim3 block(WARP, ad102_warps<F, 2048>);
             ad102_b6_kernel<F, 2048, NCOLS><<<n_out / 2, block, 0, s>>>(w, x, y, n_out);
             return true;

@@ -28,6 +28,10 @@
 #include <cuda_fp16.h>
 #include <cmath>
 #include <cstddef>
+#ifdef STRATA_Q4_LITE
+#include <atomic>
+#include <cstdio>
+#endif
 #include <cstdint>
 #ifdef STRATA_Q4_LITE
 #include <cstdlib>
@@ -439,6 +443,16 @@ void native_ple_postops_batch(float* key, float* hidden, const float* value, flo
         return v && v[0] == '1' && v[1] == 0;
     }();
     if (N == 2048 && fused) {
+        static std::atomic<uint64_t> g_ple_fused_hits{0};
+        static const bool reg = [] {
+            std::atexit([] {
+                const uint64_t h = g_ple_fused_hits.load(std::memory_order_relaxed);
+                if (h > 0) std::fprintf(stderr, "strata q4-dispatch: ple_batch_fused=%llu\n", (unsigned long long) h);
+            });
+            return true;
+        }();
+        (void) reg;
+        g_ple_fused_hits.fetch_add(1, std::memory_order_relaxed);
         ple_rms_rows_kernel<false><<<dim3(rows, 2), 1024, 0, st>>>(
             key, w.norm_key, key, hidden, w.norm_query, query_norm, nullptr, nullptr);
         gate_kernel<<<rows, 512, 0, st>>>(key, query_norm, gate, 1.0f / std::sqrt(float(N)));

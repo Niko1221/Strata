@@ -13,15 +13,39 @@
 #include <cstdlib>
 #include <cstring>
 #ifdef STRATA_Q4_LITE
+#include <atomic>
+#include <cstdio>
 #include <type_traits>
 #endif
 
 namespace strata::kernels::cpu::kqd {
 
+#ifdef STRATA_Q4_LITE
+namespace {
+std::atomic<uint64_t> g_zen3_avx2_hits{0};
+inline void note_zen3_avx2_hit() {
+    static const bool reg = [] {
+        std::atexit([] {
+            const uint64_t h = g_zen3_avx2_hits.load(std::memory_order_relaxed);
+            if (h > 0) std::fprintf(stderr, "strata q4-dispatch: zen3_avx2_kq256=%llu\n", (unsigned long long) h);
+        });
+        return true;
+    }();
+    (void) reg;
+    g_zen3_avx2_hits.fetch_add(1, std::memory_order_relaxed);
+}
+}  // namespace
+#endif
+
 bool kq256_zen3_enabled() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_KQ256_ZEN3");
+#ifdef STRATA_Q4_LITE
+        if (v != nullptr && v[0] != '\0') return v[0] == '1';
+        return true;
+#else
         return v != nullptr && v[0] == '1';
+#endif
     }();
     return on;
 }
@@ -797,10 +821,12 @@ void down_tile(const uint8_t* w, size_t stride, int nb, const void* const* act, 
 bool short_down_rows_zen3(int type, const uint8_t* w, size_t stride, int n, const void* const* act, int nt,
                           float* const* out, int r0, int r1) {
     if (nt == 1 && type == 7 && n == 512 && r1 - r0 >= 8) {
+        note_zen3_avx2_hit();
         down_tile<1, true>(w, stride, n / 32, act, out, r0, r1);
         return true;
     }
     if ((type != 7 && type != 8) || n <= 0 || n > 1024 || n % 32 || nt < 2 || nt > 4 || r1 - r0 < 8) return false;
+    note_zen3_avx2_hit();
     auto run = [&](auto count) {
         constexpr int width = decltype(count)::value;
         if (type == 7) down_tile<width, true>(w, stride, n / 32, act, out, r0, r1);
@@ -839,6 +865,7 @@ void q8_0_dot_nt(const block_q8_0* x, int nb, const void* const* act, int nt, fl
 #ifdef STRATA_Q4_LITE
 void q2k_gu_rows_zen3(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
                       float* const* ff, int r0, int r1) {
+    note_zen3_avx2_hit();
     const int nb = n / QK_K;
     for (int t0 = 0; t0 < nt; t0 += 8) {
         const int m = (nt - t0) < 8 ? (nt - t0) : 8;
@@ -875,6 +902,7 @@ void q2k_rows_zen3(const uint8_t* w, size_t row_bytes, int n, const void* const*
 
 void q3k_gu_rows_zen3(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
                       float* const* ff, int r0, int r1) {
+    note_zen3_avx2_hit();
     const int nb = n / QK_K;
     for (int t0 = 0; t0 < nt; t0 += 8) {
         const int m = (nt - t0) < 8 ? (nt - t0) : 8;
@@ -912,6 +940,9 @@ void q3k_rows_zen3(const uint8_t* w, size_t row_bytes, int n, const void* const*
 
 void q4k_gu_rows_zen3(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
                       float* const* ff, int r0, int r1) {
+#ifdef STRATA_Q4_LITE
+    note_zen3_avx2_hit();
+#endif
     const int nb = n / QK_K;
     for (int t0 = 0; t0 < nt; t0 += 8) {
         const int m = (nt - t0) < 8 ? (nt - t0) : 8;
@@ -930,6 +961,9 @@ void q4k_gu_rows_zen3(const uint8_t* blob, size_t gu_row, size_t up_off, int n, 
 
 void q4k_rows_zen3(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
                    int r0, int r1) {
+#ifdef STRATA_Q4_LITE
+    note_zen3_avx2_hit();
+#endif
     const int nb = n / QK_K;
     for (int t0 = 0; t0 < nt; t0 += 8) {
         const int m = (nt - t0) < 8 ? (nt - t0) : 8;
@@ -1082,6 +1116,7 @@ void q5k_chunk_zen3(const uint8_t* blob, size_t stride, size_t up_off, const voi
 bool q5k_rows_zen3(const uint8_t* blob, size_t stride, size_t up_off, int n, const void* const* act,
                    int nt, float* const* out, int r0, int r1) {
     if (n != (up_off ? 2048 : 512) || r1 - r0 < 8 || nt < (up_off ? 1 : 2) || nt > 4) return false;
+    note_zen3_avx2_hit();
     auto run = [&](auto count) {
         constexpr int width = decltype(count)::value;
         if (up_off) q5k_chunk_zen3<width, 8>(blob, stride, up_off, act, out, r0, r1);
