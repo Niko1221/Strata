@@ -31,6 +31,11 @@
 #include "strata/core/q4s_header.hpp"
 #include "strata/kernels/cpu/pool.hpp"
 #include "strata/kernels/q4s_expert_sycl.hpp"
+#ifdef STRATA_Q4_LITE
+#ifdef STRATA_Q4S_BMG_AOT
+#include "../q4s_bmg_pack.hpp"
+#endif
+#endif
 #ifdef STRATA_HAS_QWEN4_GDN_C16
 #include "b60_mtp_q8_cache.hpp"
 #include "strata/core/vmm.hpp"
@@ -631,6 +636,23 @@ struct Stager {
     struct Job {
         const uint8_t* src; size_t bytes; core::ExpertSource* from = nullptr; int32_t l = 0, e = 0;
         const core::GgufExpertSource* gsrc = nullptr;
+#ifdef STRATA_Q4_LITE
+        bool panels = false;
+        bool supply(uint8_t* dst) const {
+#ifdef STRATA_Q4S_BMG_AOT
+            if (panels) {
+                core::BlobPart parts[4];
+                if (from->blob_parts(l, e, parts) == 2 && parts[0].at == 0 && parts[0].n == core::kQ4sHeaderBytes &&
+                    parts[1].at == parts[0].n && parts[1].n + parts[0].n == bytes && parts[0].p && parts[1].p) {
+                    core::Q4sBlobHeader header;
+                    std::memcpy(&header, parts[0].p, sizeof(header));
+                    if (header.body_bytes == parts[1].n && kernels::q4s_bmg::pack_avx2(header, parts[1].p, dst)) return true;
+                }
+            }
+#endif
+            return from->copy_blob(l, e, dst);
+        }
+#endif
     };
     std::vector<uint8_t*> buf;
     std::vector<char> pinned;
@@ -790,7 +812,11 @@ struct Stager {
                     }
                 } else if (jb.from == nullptr) {
                     std::memcpy(buf[b], jb.src, jb.bytes);
+#ifdef STRATA_Q4_LITE
+                } else if (!jb.supply(buf[b])) {
+#else
                 } else if (!jb.from->copy_blob(jb.l, jb.e, buf[b])) {
+#endif
                     std::fprintf(stderr, "prefill: the expert source could not copy expert %d of layer %d\n", jb.e, jb.l);
                     std::abort();
                 }
@@ -3481,6 +3507,11 @@ bool Prefill::refill_q4s(core::ExpertCache& cache, int32_t first,
         const size_t offset = size_t(dest - base);
         if (touched_only && !borrow_slot_touched(offset, offset + cache.slot_capacity(slot))) continue;
         jobs.push_back({nullptr, size_t(layout.blob_bytes(l, e)), m.src, l, e});
+#ifdef STRATA_Q4_LITE
+#ifdef STRATA_Q4S_BMG_AOT
+        jobs.back().panels = kernels::q4s_panels_active();
+#endif
+#endif
         slots.push_back(slot);
     }
     if (jobs.empty()) return true;

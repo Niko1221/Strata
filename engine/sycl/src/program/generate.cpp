@@ -90,6 +90,12 @@ namespace strata::prefill { void set_nonresident_share(double share); }   // SYC
 #include "../qwen4_bmg.hpp"
 #include "../qwen4_hc.hpp"
 #include "strata/core/sycl_hc_q8.hpp"
+#ifdef STRATA_Q4_LITE
+#ifdef STRATA_Q4S_BMG_AOT
+#include "../q4s_bmg_pack.hpp"
+#include "strata/kernels/q4s_expert_sycl.hpp"
+#endif
+#endif
 #include "b60_mtp_q8_cache.hpp"
 #include "strata/program/adapt_decay.hpp"
 #include "strata/program/split_rules.hpp"
@@ -8301,6 +8307,32 @@ int main(int argc, char **argv) try {
             !peer.valid() && !remote_opt && native_embed.map_for_prefill())
             std::fprintf(stderr, "strata: Q4S mapped embedding, %llu MiB for prefill\n",
                          (unsigned long long)(native_embed.bytes() >> 20));
+#ifdef STRATA_Q4_LITE
+        // A cached panel can reach either the grouped prompt or the one- and
+        // two-row trunk verifier. Exclude wider windows and alternate readers.
+        if (partial_q4s && o.spec == 2 && !o.spec_split && !o.suffix_draft && !o.lookup_chain &&
+            !o.no_prefill_borrow && !o.pipeline_windows && !peer.valid() && !remote_opt && !o.adapt_async &&
+            ss.q4s_loan_cut < 0 && strata::kernels::cpu::cpu_avx2_ok() &&
+            !std::getenv("STRATA_Q4S_DEC_SG16") && !std::getenv("STRATA_Q4S_EXACT") &&
+            !std::getenv("STRATA_Q4_ARCH_EXACT") && !std::getenv("STRATA_Q4S_XMX") &&
+            !std::getenv("STRATA_Q4S_XMX_MIN") && !std::getenv("STRATA_Q4S_GRF") &&
+            !std::getenv("STRATA_Q4S_XMX_1PASS") && !std::getenv("STRATA_DBG_NAN")) {
+            const auto& meta = strata::kernels::cpu::expert_layout().q4s_meta;
+            if (meta.size() == host_res.size() && std::all_of(meta.begin(), meta.end(), [](const auto& entry) {
+                    return strata::kernels::q4s_bmg::supports_panels(entry);
+                })) {
+                std::vector<const uint8_t*> slots;
+                std::vector<uint8_t> seen(xcache.slots());
+                for (const int32_t slot : host_res) {
+                    if (slot < 0 || slot >= xcache.slots() || seen[slot]) continue;
+                    if (const auto* addr = xcache.device_slot(slot)) slots.push_back(addr);
+                    seen[slot] = 1;
+                }
+                if (strata::kernels::q4s_prepare_panel_cache(dpct::get_in_order_queue(), slots.data(), int(slots.size())))
+                    std::fprintf(stderr, "strata: Q4S panel layout active (%zu trunk slots)\n", slots.size());
+            }
+        }
+#endif
 #endif
         if (partial_q4s) std::fputs("strata: Q4S partial serving active\n", stderr);
 #endif
