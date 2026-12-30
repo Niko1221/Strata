@@ -32065,12 +32065,12 @@ int main(int argc, char** argv) {
                 // residency changed between requests, so every request after the first runs on a
                 // different expert set.  Put the residency the first request saw back before a new
                 // request starts (STRATA_Q4_TIER_RESET=0 turns it off).
-                if (!multi_gpu && xcache.live_slots() > 0 && !drive.d.usage.empty() &&
+                if (!multi_gpu && xcache.slots() > 0 && !drive.d.usage.empty() &&
                     host_res.size() == (size_t) (g.n_layers * g.n_expert)) {
                     const char* tre = ::strata::program::RuntimeConfig::value("STRATA_Q4_TIER_RESET");
                     const bool tier_reset_on = tre == nullptr || tre[0] == '\0' || std::atoi(tre) != 0;
                     if (tier_reset_on) {
-                        const int64_t cur_slots = xcache.live_slots();
+                        const int64_t cur_slots = xcache.slots();
                         if (tier_res0.empty() || tier_slots0 != cur_slots) {
                             tier_res0 = host_res;
                             tier_usage0 = drive.d.usage;
