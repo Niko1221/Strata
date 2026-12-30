@@ -268,6 +268,23 @@ When comparing versions or settings, run both on the same machine and workload
 and list every changed setting. Preserve the per-run results: output text and
 draft acceptance can change speed even when the input is identical.
 
+## When an optimization shows no gain
+
+Before repeating an experiment, search [past reports](bench-results/) for the
+flag or kernel name. Compare the model, quantization, GPU and workload with
+yours. If a report covers the same case, link it and say what changed.
+
+Use the exact flag or kernel name in the heading so others can find the result.
+Keep the comparison with its per-run data. Say whether the change slowed the
+run, showed no measurable gain, or left the question open. A failed correctness
+check or a run that never used the new path leaves the speed question open.
+
+For example, the [IQ4_XS report on an RTX 5060 Ti](bench-results/2026-10-01-iq4xs-64gb/README.md#what-each-number-came-from)
+found no measurable benefit from routing prefetch (`STRATA_LOOKAHEAD`) with a
+40 GiB resident budget and little data left to read. A pack that needs many
+more reads per step would be a reason to test again. Link the new result back
+to the first so readers can see where the conclusion holds.
+
 ## Optional correctness checks
 
 Speed measurements alone do not establish answer quality. Include a small check
@@ -348,6 +365,9 @@ prompt reuse, expert-cache state, timing boundaries, and memory measurement.
 
 Link per-run data and logs. Include total latency and memory observations when
 measured, with units and timing boundaries. List failures and skipped cases.
+
+For a comparison, name the change and link any earlier run. What did you
+observe for prefill and decode? What would make the test worth repeating?
 
 ## Correctness and limitations
 
