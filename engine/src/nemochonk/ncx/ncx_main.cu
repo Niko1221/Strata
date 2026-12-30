@@ -182,6 +182,265 @@ static double ncx_host_avail_bytes() {
 }
 #endif
 
+#if defined(__linux__) && defined(STRATA_USE_HIP) && defined(MADV_HUGEPAGE)
+#include <cerrno>
+#include <cstdint>
+#include <system_error>
+
+static void ncx_free_pinned_host(uint8_t*& ptr, size_t& mmap_bytes) {
+    uint8_t* const p = ptr;
+    const size_t sz = mmap_bytes;
+    ptr = nullptr;
+    mmap_bytes = 0;
+    if (!p) return;
+    if (sz > 0) {
+        const hipError_t rc = hipHostUnregister(p);
+        if (rc != hipSuccess) {
+            (void)hipGetLastError();
+            std::fprintf(stderr,
+                         "[ncx] pinned RAM tier: hipHostUnregister(%p, %.2f MiB) failed (%s); "
+                         "retaining mapping to avoid unmapping GPU-registered memory\n",
+                         static_cast<const void*>(p), sz / 1048576.0, hipGetErrorString(rc));
+            return;
+        }
+        if (munmap(p, sz) != 0) {
+            std::fprintf(stderr,
+                         "[ncx] pinned RAM tier: munmap(%p, %.2f MiB) failed (%s)\n",
+                         static_cast<const void*>(p), sz / 1048576.0, std::strerror(errno));
+        }
+        return;
+    }
+    (void)cudaFreeHost(p);
+    (void)cudaGetLastError();
+}
+
+struct NcxMmapGuard {
+    void* ptr = nullptr;
+    size_t len = 0;
+    NcxMmapGuard(void* p, size_t n) noexcept : ptr(p), len(n) {}
+    NcxMmapGuard(const NcxMmapGuard&) = delete;
+    NcxMmapGuard& operator=(const NcxMmapGuard&) = delete;
+    void reset(void* p, size_t n) noexcept {
+        ptr = p;
+        len = n;
+    }
+    void release() noexcept {
+        ptr = nullptr;
+        len = 0;
+    }
+    ~NcxMmapGuard() {
+        if (ptr && len > 0) {
+            if (munmap(ptr, len) != 0) {
+                std::fprintf(stderr,
+                             "[ncx] pinned RAM tier: munmap(%p, %.2f MiB) failed (%s)\n",
+                             ptr, len / 1048576.0, std::strerror(errno));
+            }
+        }
+    }
+};
+
+struct NcxThreadJoinGuard {
+    std::vector<std::thread>& threads;
+    explicit NcxThreadJoinGuard(std::vector<std::thread>& t) noexcept : threads(t) {}
+    NcxThreadJoinGuard(const NcxThreadJoinGuard&) = delete;
+    NcxThreadJoinGuard& operator=(const NcxThreadJoinGuard&) = delete;
+    ~NcxThreadJoinGuard() {
+        for (auto& t : threads) {
+            if (t.joinable()) t.join();
+        }
+    }
+};
+
+// Free contiguous >=2 MiB blocks (/proc/buddyinfo, order >= 9), matching core/pinned.cu (#2126).
+static uint64_t ncx_free_huge_bytes() {
+    uint64_t total = 0;
+    if (std::FILE* f = std::fopen("/proc/buddyinfo", "r")) {
+        char line[512];
+        while (std::fgets(line, sizeof line, f) != nullptr) {
+            const char* z = std::strstr(line, "zone");
+            if (!z) continue;
+            const char* q = z + 4;
+            while (*q == ' ') ++q;
+            while (*q != '\0' && *q != ' ') ++q;
+            unsigned long long c[11] = {0};
+            int n = 0;
+            for (; n < 11; ++n) {
+                char* e = nullptr;
+                const unsigned long long v = std::strtoull(q, &e, 10);
+                if (e == q) break;
+                c[n] = v;
+                q = e;
+            }
+            for (int o = 9; o < n; ++o) total += c[o] * (4096ull << o);
+        }
+        std::fclose(f);
+    }
+    return total;
+}
+
+static std::string ncx_read_thp_mode() {
+    std::string mode;
+    if (std::FILE* f = std::fopen("/sys/kernel/mm/transparent_hugepage/enabled", "r")) {
+        char line[128] = {0};
+        if (std::fgets(line, sizeof line, f) != nullptr) {
+            const char* open = std::strchr(line, '[');
+            const char* close = open ? std::strchr(open, ']') : nullptr;
+            if (open && close) mode.assign(open + 1, close);
+        }
+        std::fclose(f);
+    }
+    return mode;
+}
+
+// Allocate a 2 MiB-aligned anonymous mapping, advise MADV_HUGEPAGE when safe (matching core/pinned.cu),
+// fault every page under THP before HIP registration, and register with hipHostRegister.
+// Returns nullptr on skip or failure (caller falls back to cudaHostAlloc / cudaMallocHost).
+static uint8_t* ncx_alloc_pinned_thp(size_t bytes, const ncx::ArchInfo& arch, bool want_mapped,
+                                     size_t& out_mmap_bytes, bool& out_mapped,
+                                     bool* out_abort_further = nullptr) {
+    out_mmap_bytes = 0;
+    out_mapped = false;
+    constexpr size_t kHuge = 2ull << 20;
+    if (bytes < kHuge || bytes > SIZE_MAX - 2 * kHuge) return nullptr;
+
+    const char* no_lp = std::getenv("STRATA_NO_LARGEPAGES");
+    if (no_lp != nullptr && no_lp[0] != '\0' && std::strcmp(no_lp, "0") != 0) {
+        if (out_abort_further) *out_abort_further = true;
+        return nullptr;
+    }
+    const char* no_thp = std::getenv("STRATA_NO_ARENA_THP");
+    const bool explicit_allow_thp = (no_thp != nullptr && std::strcmp(no_thp, "0") == 0);
+    if (no_thp != nullptr && no_thp[0] != '\0' && !explicit_allow_thp) {
+        if (out_abort_further) *out_abort_further = true;
+        return nullptr;
+    }
+    // Integrated gfx11 Linux iGPUs (including gfx1152/gfx1153 classified as UNKNOWN) can reset on huge-page moves
+    // inside a registered arena (core/pinned.cu, core/arch_defaults.cpp). STRATA_NO_ARENA_THP=0 explicitly opts in.
+    const bool igpu_gfx11 = arch.integrated &&
+                            (arch.cls == ncx::ArchClass::RDNA3 || arch.cls == ncx::ArchClass::RDNA35 ||
+                             arch.name.find("(gfx11") != std::string::npos);
+    if (igpu_gfx11 && !explicit_allow_thp) {
+        if (out_abort_further) *out_abort_further = true;
+        return nullptr;
+    }
+    const std::string thp_mode = ncx_read_thp_mode();
+    if (thp_mode != "madvise" && thp_mode != "always") {
+        if (out_abort_further) *out_abort_further = true;
+        return nullptr;
+    }
+    const char* force_thp_env = std::getenv("STRATA_ARENA_THP");
+    const bool force_thp = (force_thp_env != nullptr && force_thp_env[0] != '\0' && std::strcmp(force_thp_env, "0") != 0);
+    if (!force_thp && ncx_free_huge_bytes() < bytes / 2) return nullptr;
+
+    const size_t alloc_sz = (bytes + kHuge - 1) & ~(kHuge - 1);
+    void* raw = mmap(nullptr, alloc_sz + kHuge, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (raw == MAP_FAILED) {
+        if (out_abort_further) *out_abort_further = true;
+        return nullptr;
+    }
+    NcxMmapGuard map_guard(raw, alloc_sz + kHuge);
+
+    const uintptr_t start = reinterpret_cast<uintptr_t>(raw);
+    const uintptr_t aligned = (start + kHuge - 1) & ~(uintptr_t)(kHuge - 1);
+    const uintptr_t end = aligned + alloc_sz;
+    const uintptr_t raw_end = start + alloc_sz + kHuge;
+    if (aligned > start) {
+        if (munmap(raw, aligned - start) != 0) {
+            std::fprintf(stderr, "[ncx] pinned RAM tier: THP leading trim munmap failed (%s); falling back\n",
+                         std::strerror(errno));
+            if (out_abort_further) *out_abort_further = true;
+            return nullptr;
+        }
+        map_guard.reset(reinterpret_cast<void*>(aligned), raw_end - aligned);
+    }
+    if (raw_end > end) {
+        if (munmap(reinterpret_cast<void*>(end), raw_end - end) != 0) {
+            std::fprintf(stderr, "[ncx] pinned RAM tier: THP trailing trim munmap failed (%s); falling back\n",
+                         std::strerror(errno));
+            if (out_abort_further) *out_abort_further = true;
+            return nullptr;
+        }
+        map_guard.reset(reinterpret_cast<void*>(aligned), alloc_sz);
+    }
+    uint8_t* p = reinterpret_cast<uint8_t*>(aligned);
+
+    // #771: when THP is "always", the kernel already backs aligned anonymous mappings with THP; skip
+    // MADV_HUGEPAGE to avoid direct reclaim/compaction stalls under defrag=[madvise].
+    if (thp_mode == "madvise") {
+        if (madvise(p, alloc_sz, MADV_HUGEPAGE) != 0) {
+            std::fprintf(stderr,
+                         "[ncx] pinned RAM tier: madvise(MADV_HUGEPAGE, %.2f MiB) failed (%s); falling back\n",
+                         alloc_sz / 1048576.0, std::strerror(errno));
+            if (out_abort_further) *out_abort_further = true;
+            return nullptr;
+        }
+    }
+
+    // Fault every page under THP before GPU registration so Linux commits 2 MiB THPs (and no unfaulted pte_none
+    // pages remain when AMDKFD userptr / hmm_range_fault pins the range).
+    const size_t hw_th = std::max<size_t>(1u, static_cast<size_t>(std::thread::hardware_concurrency()));
+    const size_t nth = (alloc_sz >= (512ull << 20)) ? std::min<size_t>(6u, hw_th) : 1u;
+    auto fault_range = [p](size_t lo, size_t hi) {
+        for (size_t off = lo; off < hi; off += 4096u) static_cast<volatile uint8_t*>(p)[off] = 0;
+    };
+    if (nth == 1u) {
+        fault_range(0, alloc_sz);
+    } else {
+        const size_t blocks = alloc_sz / kHuge;
+        size_t faulted_end = 0;
+        bool spawn_failed = false;
+        try {
+            std::vector<std::thread> th;
+            NcxThreadJoinGuard join_guard(th);
+            th.reserve(nth);
+            for (size_t t = 0; t < nth; ++t) {
+                const size_t b0 = (blocks * t) / nth;
+                const size_t b1 = (blocks * (t + 1)) / nth;
+                if (b0 < b1) {
+                    th.emplace_back(fault_range, b0 * kHuge, b1 * kHuge);
+                    faulted_end = b1 * kHuge;
+                }
+            }
+        } catch (const std::system_error& e) {
+            spawn_failed = true;
+            std::fprintf(stderr,
+                         "[ncx] pinned RAM tier: parallel THP fault thread spawn failed (%s); "
+                         "finishing remaining %.2f MiB single-threaded\n",
+                         e.what(), (alloc_sz - faulted_end) / 1048576.0);
+        } catch (const std::bad_alloc&) {
+            spawn_failed = true;
+            std::fprintf(stderr,
+                         "[ncx] pinned RAM tier: parallel THP fault allocation failed; "
+                         "finishing remaining %.2f MiB single-threaded\n",
+                         (alloc_sz - faulted_end) / 1048576.0);
+        }
+        if (spawn_failed && faulted_end < alloc_sz) {
+            fault_range(faulted_end, alloc_sz);
+        }
+    }
+
+    const unsigned int rflags = want_mapped ? hipHostRegisterMapped : hipHostRegisterDefault;
+    hipError_t rc = hipHostRegister(p, alloc_sz, rflags);
+    if (rc == hipSuccess) {
+        out_mapped = want_mapped;
+    } else if (want_mapped) {
+        (void)hipGetLastError();
+        rc = hipHostRegister(p, alloc_sz, hipHostRegisterDefault);
+        out_mapped = false;
+    }
+    if (rc != hipSuccess) {
+        (void)hipGetLastError();
+        std::fprintf(stderr, "[ncx] pinned RAM tier: THP hipHostRegister %.2f GiB failed (%s); falling back\n",
+                     alloc_sz / 1073741824.0, hipGetErrorString(rc));
+        if (out_abort_further) *out_abort_further = true;
+        return nullptr;
+    }
+    map_guard.release();
+    out_mmap_bytes = alloc_sz;
+    return p;
+}
+#endif
+
 // cudaMemGetInfo, made right for unified memory (nc-spark lane). On the GB10 (DGX Spark) the GPU's "free" memory is the system's
 // MemFree: the page cache of the pack just read (47 GiB) counts as used, so the planner saw 54 of 122 GiB, picked a 20 GiB expert
 // POOL and then read experts from SSD. The cache is reclaimable, so on an integrated GPU free = max(cudaMemGetInfo, MemAvailable).
@@ -379,6 +638,10 @@ struct Tier {
     uint8_t* h_pin = nullptr;     // pinned copy of the hottest slabs (legacy monolithic mode)
     uint8_t* d_pin_dev = nullptr; // device-mapped pointer to h_pin (zero-sync Tier-1 direct PCIe reads when direct_pin is active)
     std::vector<uint8_t*> pin_arenas; // chunked pinned arenas (256 MiB each, pipelined alloc + O_DIRECT read)
+#if defined(__linux__) && defined(STRATA_USE_HIP) && defined(MADV_HUGEPAGE)
+    size_t pin_mmap_bytes = 0;                 // > 0 when h_pin is 2 MiB-aligned mmap + hipHostRegister
+    std::vector<size_t> pin_arena_mmap_bytes;  // parallel to pin_arenas: > 0 when backed by 2 MiB THP mmap + hipHostRegister
+#endif
     std::vector<uint8_t*> pin_ptrs;   // global expert -> pinned host ptr (nullptr if not pinned)
     bool direct_pin = false;      // true when 100% of experts reside in VRAM hot slots + device-mapped pinned RAM (unlocks hipGraph!)
     std::vector<int64_t> pin_off; // global expert -> offset in h_pin (-1 not pinned; 0 when using pin_ptrs)
@@ -574,9 +837,23 @@ struct Engine {
         if (h_ycpu_m) { (void)cudaFreeHost(h_ycpu_m); h_ycpu_m = nullptr; d_ycpu_m = nullptr; }
         if (h_cpidx_m) { (void)cudaFreeHost(h_cpidx_m); h_cpidx_m = nullptr; d_cpidx_m = nullptr; }
         if (h_emb_raw) { (void)cudaFreeHost(h_emb_raw); h_emb_raw = nullptr; }
+#if defined(__linux__) && defined(STRATA_USE_HIP) && defined(MADV_HUGEPAGE)
+        if (tier.h_pin) {
+            ncx_free_pinned_host(tier.h_pin, tier.pin_mmap_bytes);
+            tier.d_pin_dev = nullptr;
+            d_pin_base = nullptr;
+        }
+        for (size_t i = 0; i < tier.pin_arenas.size(); ++i) {
+            size_t msz = i < tier.pin_arena_mmap_bytes.size() ? tier.pin_arena_mmap_bytes[i] : 0;
+            if (tier.pin_arenas[i]) ncx_free_pinned_host(tier.pin_arenas[i], msz);
+        }
+        tier.pin_arenas.clear();
+        tier.pin_arena_mmap_bytes.clear();
+#else
         if (tier.h_pin) { (void)cudaFreeHost(tier.h_pin); tier.h_pin = nullptr; tier.d_pin_dev = nullptr; }
         for (uint8_t* pa : tier.pin_arenas) { if (pa) (void)cudaFreeHost(pa); }
         tier.pin_arenas.clear();
+#endif
         if (tier.h_stage) { (void)cudaFreeHost(tier.h_stage); tier.h_stage = nullptr; }
     }
     ncx::Pack pack;
@@ -4132,6 +4409,25 @@ void Engine::setup_experts() {
         }
 #endif
         uint64_t budget = (uint64_t)(ram_budget_gib * 1073741824.0);
+#if defined(__linux__) && defined(STRATA_USE_HIP) && defined(MADV_HUGEPAGE)
+        if (tier.h_pin) {
+            ncx_free_pinned_host(tier.h_pin, tier.pin_mmap_bytes);
+            tier.d_pin_dev = nullptr;
+            d_pin_base = nullptr;
+            tier.pin_bytes = 0;
+        }
+        if (!tier.pin_arenas.empty()) {
+            for (size_t i = 0; i < tier.pin_arenas.size(); ++i) {
+                size_t msz = i < tier.pin_arena_mmap_bytes.size() ? tier.pin_arena_mmap_bytes[i] : 0;
+                if (tier.pin_arenas[i]) ncx_free_pinned_host(tier.pin_arenas[i], msz);
+            }
+            tier.pin_arenas.clear();
+            tier.pin_arena_mmap_bytes.clear();
+            tier.pin_ptrs.clear();
+            d_pin_base = nullptr;
+            tier.pin_bytes = 0;
+        }
+#endif
         if (budget > 0) {
 #if defined(STRATA_USE_HIP)
             const int pin_chunk_mb = std::getenv("NCX_PIN_CHUNK_MB") ? std::atoi(std::getenv("NCX_PIN_CHUNK_MB")) : (acfg.direct_pin ? 0 : 256);
@@ -4155,6 +4451,9 @@ void Engine::setup_experts() {
                     std::vector<int64_t> offs;
                     uint64_t bytes = 0;
                     uint8_t* ptr = nullptr;
+#if defined(__linux__) && defined(STRATA_USE_HIP) && defined(MADV_HUGEPAGE)
+                    size_t mmap_bytes = 0;
+#endif
                     bool alloc_ok = false;
                 };
                 const uint64_t chunk_cap = (uint64_t)pin_chunk_mb << 20;
@@ -4173,7 +4472,19 @@ void Engine::setup_experts() {
                 size_t alloc_done = 0;
                 size_t read_done = 0;
                 bool alloc_stop = false;
+#if defined(__linux__) && defined(STRATA_USE_HIP) && defined(MADV_HUGEPAGE)
+                // Pre-reserve host tracking vectors before launching alloc_th so assign/push_back
+                // cannot throw mid-pipeline; NcxAllocThreadGuard handles any other early unwind.
+                tier.pin_arena_mmap_bytes.reserve(nch);
+                tier.pin_arenas.reserve(nch);
+                tier.pin_ptrs.reserve(total_experts);
+                tier.pin_off.reserve(total_experts);
+#endif
                 std::thread alloc_th([&]() {
+#if defined(__linux__) && defined(STRATA_USE_HIP) && defined(MADV_HUGEPAGE)
+                    (void)hipSetDevice(arch.dev);
+                    bool thp_active = true;
+#endif
                     for (size_t ci = 0; ci < nch; ++ci) {
                         {
                             std::unique_lock<std::mutex> lk(qmu);
@@ -4181,12 +4492,32 @@ void Engine::setup_experts() {
                             if (alloc_stop) break;
                         }
                         uint8_t* p = nullptr;
+#if defined(__linux__) && defined(STRATA_USE_HIP) && defined(MADV_HUGEPAGE)
+                        cudaError_t rc = cudaSuccess;
+                        size_t chunk_mmap_bytes = 0;
+                        if (thp_active) {
+                            bool chunk_mapped = false;
+                            bool abort_thp = false;
+                            p = ncx_alloc_pinned_thp((size_t)chunks[ci].bytes, arch, /*want_mapped=*/true,
+                                                     chunk_mmap_bytes, chunk_mapped, &abort_thp);
+                            if (abort_thp) thp_active = false;
+                        }
+                        if (!p) {
+                            rc = cudaHostAlloc((void**)&p, (size_t)chunks[ci].bytes, cudaHostAllocMapped);
+                            if (rc != cudaSuccess) {
+                                (void)cudaGetLastError();
+                                p = nullptr;
+                                rc = cudaMallocHost(&p, (size_t)chunks[ci].bytes);
+                            }
+                        }
+#else
                         cudaError_t rc = cudaHostAlloc((void**)&p, (size_t)chunks[ci].bytes, cudaHostAllocMapped);
                         if (rc != cudaSuccess) {
                             (void)cudaGetLastError();
                             p = nullptr;
                             rc = cudaMallocHost(&p, (size_t)chunks[ci].bytes);
                         }
+#endif
                         if (rc != cudaSuccess || !p) {
                             if (p) { (void)cudaFreeHost(p); p = nullptr; }
                             (void)cudaGetLastError();
@@ -4200,6 +4531,9 @@ void Engine::setup_experts() {
                         {
                             std::lock_guard<std::mutex> lk(qmu);
                             chunks[ci].ptr = p;
+#if defined(__linux__) && defined(STRATA_USE_HIP) && defined(MADV_HUGEPAGE)
+                            chunks[ci].mmap_bytes = chunk_mmap_bytes;
+#endif
                             chunks[ci].alloc_ok = true;
                             alloc_done = ci + 1;
                         }
@@ -4209,10 +4543,43 @@ void Engine::setup_experts() {
                     alloc_done = nch;
                     qcv.notify_all();
                 });
+#if defined(__linux__) && defined(STRATA_USE_HIP) && defined(MADV_HUGEPAGE)
+                struct NcxAllocThreadGuard {
+                    std::thread& th_;
+                    std::mutex& mu_;
+                    std::condition_variable& cv_;
+                    bool& stop_;
+                    std::vector<PinChunk>& chunks_;
+                    bool active_ = true;
+                    NcxAllocThreadGuard(std::thread& t, std::mutex& m, std::condition_variable& c,
+                                        bool& s, std::vector<PinChunk>& ch) noexcept
+                        : th_(t), mu_(m), cv_(c), stop_(s), chunks_(ch) {}
+                    NcxAllocThreadGuard(const NcxAllocThreadGuard&) = delete;
+                    NcxAllocThreadGuard& operator=(const NcxAllocThreadGuard&) = delete;
+                    void dismiss() noexcept { active_ = false; }
+                    ~NcxAllocThreadGuard() {
+                        if (!active_) return;
+                        {
+                            std::lock_guard<std::mutex> lk(mu_);
+                            stop_ = true;
+                            cv_.notify_all();
+                        }
+                        if (th_.joinable()) th_.join();
+                        for (auto& chunk : chunks_) {
+                            if (chunk.ptr) ncx_free_pinned_host(chunk.ptr, chunk.mmap_bytes);
+                        }
+                    }
+                };
+                NcxAllocThreadGuard alloc_guard(alloc_th, qmu, qcv, alloc_stop, chunks);
+#endif
                 std::vector<int64_t> local_off(total_experts, -1);
                 tier.pin_ptrs.assign(total_experts, nullptr);
                 tier.pin_off.assign(total_experts, -1);
                 tier.pin_arenas.reserve(nch);
+#if defined(__linux__) && defined(STRATA_USE_HIP) && defined(MADV_HUGEPAGE)
+                size_t thp_arenas = 0;
+                uint64_t thp_mmap_bytes = 0;
+#endif
                 uint64_t total_ok_bytes = 0;
                 bool all_read_ok = true;
                 for (size_t ci = 0; ci < nch; ++ci) {
@@ -4227,19 +4594,34 @@ void Engine::setup_experts() {
                     for (int g : ch.ids) local_off[(size_t)g] = -1;
                     if (!rok) {
                         all_read_ok = false;
+#if defined(__linux__) && defined(STRATA_USE_HIP) && defined(MADV_HUGEPAGE)
+                        ncx_free_pinned_host(ch.ptr, ch.mmap_bytes);
+#else
                         (void)cudaFreeHost(ch.ptr);
                         ch.ptr = nullptr;
+#endif
                         std::lock_guard<std::mutex> lk(qmu);
                         alloc_stop = true;
                         qcv.notify_all();
                         break;
                     }
                     tier.pin_arenas.push_back(ch.ptr);
+#if defined(__linux__) && defined(STRATA_USE_HIP) && defined(MADV_HUGEPAGE)
+                    tier.pin_arena_mmap_bytes.push_back(ch.mmap_bytes);
+                    if (ch.mmap_bytes > 0) {
+                        ++thp_arenas;
+                        thp_mmap_bytes += ch.mmap_bytes;
+                    }
+#endif
                     for (size_t j = 0; j < ch.ids.size(); ++j) {
                         const int g = ch.ids[j];
                         tier.pin_ptrs[(size_t)g] = ch.ptr + ch.offs[j];
                         tier.pin_off[(size_t)g] = 0;
                     }
+#if defined(__linux__) && defined(STRATA_USE_HIP) && defined(MADV_HUGEPAGE)
+                    ch.ptr = nullptr;
+                    ch.mmap_bytes = 0;
+#endif
                     total_ok_bytes += ch.bytes;
                     {
                         std::lock_guard<std::mutex> lk(qmu);
@@ -4253,6 +4635,12 @@ void Engine::setup_experts() {
                 }
                 qcv.notify_all();
                 alloc_th.join();
+#if defined(__linux__) && defined(STRATA_USE_HIP) && defined(MADV_HUGEPAGE)
+                for (auto& ch : chunks) {
+                    if (ch.ptr) ncx_free_pinned_host(ch.ptr, ch.mmap_bytes);
+                }
+                alloc_guard.dismiss();
+#endif
                 tier.pin_bytes = total_ok_bytes;
                 tier.h_pin = nullptr;
                 tier.d_pin_dev = nullptr;
@@ -4261,12 +4649,22 @@ void Engine::setup_experts() {
                              total_ok_bytes / 1073741824.0, tier.pin_arenas.size(), pin_chunk_mb, t_done - t0,
                              (t_done > t0) ? (double)total_ok_bytes / ((t_done - t0) * 1e9) : 0.0,
                              all_read_ok ? "" : " [partial]");
+#if defined(__linux__) && defined(STRATA_USE_HIP) && defined(MADV_HUGEPAGE)
+                if (thp_arenas > 0) {
+                    std::fprintf(stderr,
+                                 "[ncx] pinned RAM tier: %zu/%zu arenas (%.2f GiB) backed by 2 MiB THP (mmap + hipHostRegister)\n",
+                                 thp_arenas, tier.pin_arenas.size(), thp_mmap_bytes / 1073741824.0);
+                }
+#endif
             } else
 #endif
             {
             // Back off cleanly if cudaHostAlloc / cudaMallocHost fails at the initial budget (e.g. OS pin ceiling / RLIMIT_MEMLOCK).
             uint8_t* pin = nullptr;
             bool pin_mapped = false;
+#if defined(__linux__) && defined(STRATA_USE_HIP) && defined(MADV_HUGEPAGE)
+            size_t pin_mmap_bytes = 0;
+#endif
             std::vector<int> pinned;
             std::vector<int64_t> offsets;
             uint64_t off = 0;
@@ -4281,6 +4679,10 @@ void Engine::setup_experts() {
                     pinned.push_back(g);
                 }
                 if (off == 0) break;
+#if defined(__linux__) && defined(STRATA_USE_HIP) && defined(MADV_HUGEPAGE)
+                pin = ncx_alloc_pinned_thp((size_t)off, arch, /*want_mapped=*/true, pin_mmap_bytes, pin_mapped);
+                if (pin) break;
+#endif
                 cudaError_t alloc_rc = cudaHostAlloc((void**)&pin, (size_t)off, cudaHostAllocMapped);
                 if (alloc_rc == cudaSuccess) { pin_mapped = true; break; }
                 (void)cudaGetLastError();
@@ -4323,9 +4725,20 @@ void Engine::setup_experts() {
                     });
                 for (auto& x : th) x.join();
                 if (!read_ok.load()) {
+#if defined(__linux__) && defined(STRATA_USE_HIP) && defined(MADV_HUGEPAGE)
+                    ncx_free_pinned_host(pin, pin_mmap_bytes);
+#else
                     (void)cudaFreeHost(pin);
+#endif
                     std::fprintf(stderr, "[ncx] pinned RAM tier: pack read failed; its experts remain on PACK/pageable\n");
                 } else {
+#if defined(__linux__) && defined(STRATA_USE_HIP) && defined(MADV_HUGEPAGE)
+                    if (pin_mmap_bytes > 0) {
+                        std::fprintf(stderr, "[ncx] pinned RAM tier: %.2f GiB backed by 2 MiB THP (mmap + hipHostRegister)\n",
+                                     pin_mmap_bytes / 1073741824.0);
+                    }
+                    tier.pin_mmap_bytes = pin_mmap_bytes;
+#endif
                     tier.h_pin = pin;
                     tier.pin_off.swap(offsets);
                     tier.pin_bytes = off;
