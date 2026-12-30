@@ -443,7 +443,7 @@ __global__ void __launch_bounds__(1024) split_norm4_kernel(const float* __restri
     // depend only on mixes, so their Sinkhorn iteration can run concurrently.
     if (blockIdx.y) {
         if (threadIdx.x < 32)
-            hc_split_body(mixes + (size_t)t * 32, t, threadIdx.x, scale, base, 4, iters, hc_eps, pre, post, comb);
+            hc_split_body<true>(mixes + (size_t) t * 32, t, threadIdx.x, scale, base, 4, iters, hc_eps, pre, post, comb);
         return;
     }
     h += (size_t) t * hc * dim;
