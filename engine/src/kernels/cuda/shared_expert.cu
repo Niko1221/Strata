@@ -1179,6 +1179,10 @@ static bool launch(int n_tok, const NativeSharedWeights& nw, const void* x_q8_1,
     if (!strata::core::r9700_q4_sh_wmma()) return false;
     if (n_tok < strata::core::r9700_q4_dense_wmma_min_t() || n_tok > 64 || n_embd != 2048 || n_ff != 512) return false;
     if (nw.gate_type != 8 || nw.up_type != 8 || nw.down_type != 8) return false;
+#ifdef STRATA_Q4_LITE
+    if (native_q8_0_is_inplace(nw.gate_data) || native_q8_0_is_inplace(nw.up_data) ||
+        native_q8_0_is_inplace(nw.down_data)) return false;
+#endif
     const auto* xq_all = static_cast<const ShQ81Block*>(x_q8_1);
     if (n_tok > 16 && n_tok <= 64) {
         for (int t0 = 0; t0 < n_tok; t0 += 32) {
@@ -1812,6 +1816,10 @@ bool router_shared_coop_r97(const RouterSharedCoopArgsR97& a, int n_tok, void* s
     if (!a.x || !a.x_q8_1 || !a.w_router || !a.w_sgi || !a.w_sh_gate || !a.w_sh_up || !a.w_sh_down ||
         !a.logits || !a.ids || !a.weights || !a.res_layer || !a.plan || !a.sh_g || !a.sh_gate || !a.sh_up || !a.sh_hq || !a.sh_out)
         return false;
+#ifdef STRATA_Q4_LITE
+    if (native_q8_0_is_inplace(a.w_sh_gate) || native_q8_0_is_inplace(a.w_sh_up) ||
+        native_q8_0_is_inplace(a.w_sh_down)) return false;
+#endif
     if ((reinterpret_cast<uintptr_t>(a.x) & 15u) != 0 || (reinterpret_cast<uintptr_t>(a.w_router) & 15u) != 0)
         return false;
     int dev = 0;

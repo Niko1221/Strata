@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import net from 'node:net';
 import { fileURLToPath } from 'node:url';
 import { transform } from 'esbuild';
-import { createRequestGuard } from '../server/request-guard.mjs';
+import { createRequestGuard, writeApiTokenFile } from '../server/request-guard.mjs';
 import { CHANNEL_HEADER, STREAM_HEADER } from '../server/chat-channel.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
@@ -247,4 +247,34 @@ test('in the window of the app the page takes the secret that the shell gave it;
   assert.equal(mod.hostToken(doc()), ''); globalThis.__STRATA_WINDOW_TOKEN__ = 'of the shell'; try { assert.equal(mod.hostToken(doc()), 'of the shell'); assert.equal(mod.hostToken(doc('of the page')), 'of the page'); } finally { delete globalThis.__STRATA_WINDOW_TOKEN__; }
   // The shell and the page use one name, and the shell gives it to the app's own address only.
   const shell = await readFile(new URL('../../desktop/src-tauri/src/main.rs', import.meta.url), 'utf8'); assert.match(shell, /'__STRATA_WINDOW_TOKEN__'/); assert.match(shell, /location\.origin === 'http:\/\/127\.0\.0\.1:\{port\}' && window === window\.top/);
+});
+
+test('#12310: sanctioned opt-in escape hatch (STRATA_ALLOW_LOCAL_SCRIPTS=1 and STRATA_API_TOKEN_FILE) keeps strict ON by default and browsers blocked', async () => {
+  const secret = 'a'.repeat(64);
+  const host = '127.0.0.1:47831';
+  const guard = createRequestGuard({ port: 47831, bind: '127.0.0.1', env: { STRATA_WINDOW_TOKEN: secret, STRATA_ALLOW_LOCAL_SCRIPTS: '1' } });
+  assert.equal(guard.strict, true, 'strict stays ON even when local scripts are opted in');
+  assert.equal(guard.mayHaveToken({ headers: { host } }), false, 'page still never leaks token');
+  // Non-browser loopback script succeeds without x-strata-token
+  assert.equal(guard.refusal({ method: 'POST', headers: { host }, socket: { remoteAddress: '127.0.0.1' } }, '/api/chat/mode', 'POST'), null);
+  assert.equal(guard.refusal({ method: 'POST', headers: { host }, socket: { remoteAddress: '::1' } }, '/api/chat/mode', 'POST'), null);
+  // Non-loopback peer is STILL rejected without token
+  assert.equal(guard.refusal({ method: 'POST', headers: { host }, socket: { remoteAddress: '192.168.1.99' } }, '/api/chat/mode', 'POST')?.code, 'bad-token');
+  // Browser requests (Origin or Sec-Fetch-Site) STILL require the token!
+  assert.equal(guard.refusal({ method: 'POST', headers: { host, origin: 'http://127.0.0.1:47831' }, socket: { remoteAddress: '127.0.0.1' } }, '/api/chat/mode', 'POST')?.code, 'bad-token');
+  assert.equal(guard.refusal({ method: 'POST', headers: { host, 'sec-fetch-site': 'same-origin' }, socket: { remoteAddress: '127.0.0.1' } }, '/api/chat/mode', 'POST')?.code, 'bad-token');
+  assert.equal(guard.refusal({ method: 'POST', headers: { host, origin: 'https://evil.example' }, socket: { remoteAddress: '127.0.0.1' } }, '/api/chat/mode', 'POST')?.code, 'bad-origin');
+  // Active goal check STILL returns 423 without token
+  guard.check(true);
+  assert.equal(guard.refusal({ method: 'POST', headers: { host }, socket: { remoteAddress: '127.0.0.1' } }, '/api/chat/mode', 'POST')?.code, 'check-running');
+  guard.check(false);
+  // STRATA_API_TOKEN_FILE writes an owner-only file and cleans up on exit
+  const dir = await mkdtemp(join(tmpdir(), 'strata-tokfile-'));
+  try {
+    const tokFile = join(dir, 'sub', 'api.token');
+    const cleanup = writeApiTokenFile(tokFile, secret);
+    assert.equal((await readFile(tokFile, 'utf8')).trim(), secret);
+    cleanup();
+    await assert.rejects(readFile(tokFile, 'utf8'));
+  } finally { await rm(dir, { recursive: true, force: true }); }
 });

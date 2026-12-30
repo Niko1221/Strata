@@ -105,4 +105,25 @@ bool peer_ar_launch(int rank, const float* d_part_f32, float* d_sum_f32, int M, 
 bool peer_ar_ok();
 void peer_ar_destroy();
 
+// ---- Wave-3 Isolated Blackwell sm_120a Decode Suite (`sm120_v3/ncx/`, `ncx_sm120_v3.cu`) ----
+// Strictly discrete sm_120a (excludes GB10 & prompt_nemochonk_sm120.cuh); ActQ16 direct-load xl + iqd + iqm.
+bool v3_init(int device = 0);
+bool v3_supports_iq_code(int code);
+bool v3_launch_routed_experts(int c1, int c2,
+                              const uint8_t* const* d_w1_ptrs,
+                              const uint8_t* const* d_w2_ptrs,
+                              const int32_t* d_ids,
+                              const float* d_wts,
+                              const void* d_latent_bf16,
+                              int T,
+                              float clamp_scale,
+                              void* d_zroute_bf16,
+                              cudaStream_t st);
+bool v3_launch_iq_single_bf16(int code, const uint8_t* raw, const void* x_bf16,
+                              int M, int N, int K, bool act, float cs,
+                              void* y_bf16, cudaStream_t st);
+bool v3_launch_iq_single_f32(int code, const uint8_t* raw, const void* x_bf16,
+                             int M, int N, int K, float* y_f32, cudaStream_t st);
+void v3_print_dispatch_summary();
+
 }  // namespace ncx::sm120

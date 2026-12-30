@@ -12,6 +12,7 @@ import { HARNESS_BUDGET_PATCH, patchStagedHarnessBudget } from '../../desktop/sc
 import { HARNESS_SEARCH_PATCH, patchStagedHarnessSearch } from '../../desktop/scripts/harness-search-partial.mjs';
 import { HARNESS_MCP_SESSION_PATCH, patchStagedHarnessMcpSession } from '../../desktop/scripts/harness-mcp-session.mjs';
 import { HARNESS_SHELL_PATCH, patchStagedHarnessShell } from '../../desktop/scripts/harness-shell-command.mjs';
+import { HARNESS_SESSION_LINK_PATCH, patchStagedHarnessSessionLink } from '../../desktop/scripts/harness-session-link.mjs';
 import { HARNESS_LINE_ENDS_PATCH, patchStagedHarnessLineEnds } from '../../desktop/scripts/harness-line-ends.mjs';
 import { HARNESS_WEB_FETCH_PATCH, patchStagedHarnessWebFetch } from '../../desktop/scripts/harness-web-fetch.mjs';
 import { HARNESS_WEB_PAGE_PATCH, patchStagedHarnessWebPage } from '../../desktop/scripts/harness-web-page.mjs';
@@ -27,6 +28,7 @@ const cases = [
   [HARNESS_SEARCH_PATCH, patchStagedHarnessSearch, 'dsh-tool-fs-search-0.2.1-alpha.3-index.js.fixture'],
   [HARNESS_MCP_SESSION_PATCH, patchStagedHarnessMcpSession, 'dsh-mcp-client-0.2.1-alpha.3-index.js.fixture'],
   [HARNESS_SHELL_PATCH, patchStagedHarnessShell, 'dsh-pwsh-local-0.2.1-alpha.3-index.js.fixture'],
+  [HARNESS_SESSION_LINK_PATCH, patchStagedHarnessSessionLink, 'dsh-session-persistence-jsonl-0.2.1-alpha.3-index.js.fixture'],
   [HARNESS_LINE_ENDS_PATCH, patchStagedHarnessLineEnds, 'dsh-fs-local-0.2.1-alpha.3-index.js.fixture'],
   [HARNESS_WEB_FETCH_PATCH, patchStagedHarnessWebFetch, 'dsh-web-fetch-http-0.2.1-alpha.3-index.js.fixture'],
   [HARNESS_WEB_PAGE_PATCH, patchStagedHarnessWebPage, 'dsh-tool-web-0.2.1-alpha.3-index.js.fixture'],

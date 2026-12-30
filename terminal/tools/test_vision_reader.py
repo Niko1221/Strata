@@ -31,13 +31,11 @@ class InklingRule(unittest.TestCase):
     the engine keeps in engine/src/inkling2/ink_vision_policy.h."""
 
     def test_nvidia_and_amd_by_card_memory(self):
-        for gb, want in ((8, "cpu"), (12, "cpu"), (16, "cpu"), (20, "cpu"), (22, "cpu"), (23, "gpu"), (24, "gpu"), (32, "gpu"), (48, "gpu")):
+        # Universal ALL-GPU Dynamic Elastic Vision (v0.2.47): all VRAM sizes default to GPU (0 MiB idle VRAM).
+        for gb in (6, 8, 12, 16, 20, 22, 22.99, 23, 23.48, 23.99, 24, 32, 48, 96):
             for make in ("nvidia", "amd", ""):
-                self.assertEqual(VR.inkling_reader(None, gb, make), want, (gb, make))
-                self.assertEqual(VR.inkling_reader("yes", gb, make), want, (gb, make))
-        self.assertEqual(VR.inkling_reader(None, 23.48), "gpu")                # #7327: 24 GB cards (e.g. Quadro RTX 6000 / ECC) can report ~23.48 GiB
-        self.assertEqual(VR.inkling_reader(None, 23.0), "gpu")
-        self.assertEqual(VR.inkling_reader(None, 22.99), "cpu")
+                self.assertEqual(VR.inkling_reader(None, gb, make), "gpu", (gb, make))
+                self.assertEqual(VR.inkling_reader("yes", gb, make), "gpu", (gb, make))
 
     def test_the_card_is_unknown(self):
         """Nothing is written then (None): the engine's own rule decides at start."""
@@ -61,19 +59,21 @@ class InklingRule(unittest.TestCase):
             self.assertEqual(VR.inkling_reader(None, gb, mac=True), "gpu", gb)
             self.assertEqual(VR.inkling_reader("yes", gb, "apple", mac=True), "gpu", gb)
 
-    def test_an_intel_arc_defaults_to_the_cpu_and_gpu_is_asked_for(self):
+    def test_an_intel_arc_defaults_to_gpu_and_cpu_is_asked_for(self):
+        self.assertTrue(VR.INTEL_GPU_READER_BY_DEFAULT)
         for gb in (None, 0, 8, 16, 24, 32):
-            self.assertEqual(VR.inkling_reader(None, gb, "intel"), "cpu", gb)
+            self.assertEqual(VR.inkling_reader(None, gb, "intel"), "gpu", gb)
             self.assertEqual(VR.inkling_reader("gpu", gb, "intel"), "gpu", gb)
-        with mock.patch.object(VR, "INTEL_GPU_READER_BY_DEFAULT", True):
-            self.assertEqual(VR.inkling_reader(None, 32, "intel"), "gpu")
+            self.assertEqual(VR.inkling_reader("cpu", gb, "intel"), "cpu", gb)
+        with mock.patch.object(VR, "INTEL_GPU_READER_BY_DEFAULT", False):
+            self.assertEqual(VR.inkling_reader(None, 32, "intel"), "cpu")
             self.assertEqual(VR.inkling_reader(None, 8, "intel"), "cpu")
 
     def test_machines_whose_gpu_shares_the_ram_use_the_pool_they_report(self):
-        """Strix Halo and DGX Spark: setup passes the shared pool as the card's memory, as it does for the Qwen path: far above 24 GB, so the GPU."""
+        """Strix Halo, DGX Spark, and small carve-outs all run elastic GPU Vision by default."""
         self.assertEqual(VR.inkling_reader(None, 96, "amd"), "gpu")
         self.assertEqual(VR.inkling_reader(None, 121, "nvidia"), "gpu")
-        self.assertEqual(VR.inkling_reader(None, 16, "amd"), "cpu")           # a small BIOS carve-out is read like any small card
+        self.assertEqual(VR.inkling_reader(None, 16, "amd"), "gpu")
 
     def test_the_screen_lines(self):
         def lines(asked, mode, gb, make="", mac=False, backend="cuda"):
@@ -87,13 +87,11 @@ class InklingRule(unittest.TestCase):
         (warn, text), = lines(None, "gpu", 32)
         self.assertFalse(warn)
         self.assertIn("on the GPU", text)
-        self.assertIn("2 minutes without one", text)                          # NVIDIA: the on-demand reader
+        self.assertIn("0 idle VRAM", text)
         (warn, text), = lines(None, "gpu", 32, backend="hip")
-        self.assertNotIn("without one", text)
-        (warn, text), = lines("gpu", "gpu", 12)                               # asked for on a small card: kept, with a warning
-        self.assertTrue(warn)
-        self.assertIn("kept as you chose", text)
-        self.assertIn("--vision cpu", text)
+        self.assertIn("0 idle VRAM", text)
+        (warn, text), = lines("gpu", "gpu", 12)                               # elastic GPU on 12 GB: no small-card warning
+        self.assertFalse(warn)
         (warn, text), = lines("gpu", "gpu", 32)
         self.assertFalse(warn)
         (warn, text), = lines("cpu", "cpu", 32)
@@ -105,7 +103,7 @@ class InklingRule(unittest.TestCase):
         (warn, text), = lines("cpu", "cpu", None, mac=True, backend="metal")
         self.assertEqual(text, VR.MAC_CPU_NOTE)
         (warn, text), = lines(None, None, None)
-        self.assertIn("by the card's memory", text)
+        self.assertIn("0 idle VRAM", text)
 
     def test_the_flag_in_an_argument_list(self):
         a = ["--native", "m", "--vision", "v"]
@@ -125,37 +123,40 @@ class InklingRule(unittest.TestCase):
         gib = float(re.search(r"kVisionGpuMinGiB\s*=\s*([0-9.]+)", text).group(1))
         idle = int(re.search(r"kVisionIdleSecondsDefault\s*=\s*(\d+)", text).group(1))
         intel = re.search(r"kVisionIntelGpuByDefault\s*=\s*(true|false)", text).group(1) == "true"
-        # ink_vision_policy.h stays frozen at 23.5 under the Qwen4 release fence while VR.GPU_MIN_VRAM_GB
-        # lowered to 23.0 (#7359) for 24 GB WDDM cards; verify VR stays <= inkling's bound and >= 23.0.
-        self.assertGreaterEqual(VR.GPU_MIN_VRAM_GB, 23.0)
-        self.assertLessEqual(VR.GPU_MIN_VRAM_GB, gib)
+        self.assertEqual(VR.GPU_MIN_VRAM_GB, 0.0)
+        self.assertEqual(gib, 0.0)
         self.assertEqual(idle, VR.ELASTIC_IDLE_S_DEFAULT)
         self.assertEqual(intel, VR.INTEL_GPU_READER_BY_DEFAULT)
+        self.assertTrue(intel)
 
 
 class Choose(unittest.TestCase):
     def test_the_default_reader_by_card_memory_is_one_rule_for_every_make(self):
-        self.assertEqual(VR.default_mode(12), "cpu")
-        self.assertEqual(VR.default_mode(16), "cpu")
-        self.assertEqual(VR.default_mode(23.5), "gpu")
-        self.assertEqual(VR.default_mode(24), "gpu")
-        self.assertEqual(VR.default_mode(32), "gpu")
-        self.assertEqual(VR.default_mode(None), "gpu")                  # memory unknown: the GPU reader falls back by itself
-        for asked, vram, want in ((None, 16, "cpu"), ("yes", 12, "cpu"), ("on", 32, "gpu"), ("gpu", 12, "gpu"), ("cpu", 32, "cpu"),
+        # Active v0.2.47 engines: ALL GPUs default to GPU Vision (0 MiB idle VRAM via elastic swap).
+        for gb in (6, 8, 12, 16, 22, 23.5, 23.99, 24, 32, 96, None):
+            self.assertEqual(VR.default_mode(gb), "gpu", gb)
+        for asked, vram, want in ((None, 16, "gpu"), ("yes", 12, "gpu"), ("on", 32, "gpu"), ("gpu", 12, "gpu"), ("cpu", 32, "cpu"),
                                   ("no", 32, "none"), ("off", 12, "none")):
             self.assertEqual(VR.wanted(asked, vram), want, (asked, vram))
+        # Mature Qwen3.8-Flash-Next (flash_next=True) preserves its exact 23.0 GiB cutoff untouched!
+        self.assertEqual(VR.default_mode(12, flash_next=True), "cpu")
+        self.assertEqual(VR.default_mode(16, flash_next=True), "cpu")
+        self.assertEqual(VR.default_mode(22.9, flash_next=True), "cpu")
+        self.assertEqual(VR.default_mode(23.0, flash_next=True), "gpu")
+        self.assertEqual(VR.default_mode(24, flash_next=True), "gpu")
+        self.assertEqual(VR.default_mode(32, "intel", flash_next=True), "cpu")
 
-    def test_an_intel_arc_keeps_the_cpu_reader_by_default_and_gpu_is_asked_for(self):
-        """The one exception to the 24 GB rule: the SYCL reader has run on a 8 GB A750 only (INTEL_GPU_READER_BY_DEFAULT)."""
-        self.assertFalse(VR.INTEL_GPU_READER_BY_DEFAULT)
-        for vram in (8, 16, 24, 32):
-            self.assertEqual(VR.default_mode(vram, "intel"), "cpu")
-            self.assertEqual(VR.wanted("yes", vram, "intel"), "cpu")
-            self.assertEqual(VR.wanted("gpu", vram, "intel"), "gpu")
-        self.assertEqual(VR.wanted("yes", 32), "gpu")                        # other makes: unchanged
-        with mock.patch.object(VR, "INTEL_GPU_READER_BY_DEFAULT", True):
-            self.assertEqual(VR.default_mode(32, "intel"), "gpu")
-            self.assertEqual(VR.default_mode(8, "intel"), "cpu")              # with the exception off, the 24 GB rule is the same as for every make
+    def test_an_intel_arc_defaults_to_gpu_and_cpu_is_asked_for(self):
+        """Universal ALL-GPU Elastic Vision (v0.2.47): Intel Arc defaults to GPU Vision on active engines."""
+        self.assertTrue(VR.INTEL_GPU_READER_BY_DEFAULT)
+        for vram in (8, 12, 16, 24, 32):
+            self.assertEqual(VR.default_mode(vram, "intel"), "gpu")
+            self.assertEqual(VR.wanted("yes", vram, "intel"), "gpu")
+            self.assertEqual(VR.wanted("cpu", vram, "intel"), "cpu")
+        self.assertEqual(VR.wanted("yes", 32), "gpu")
+        with mock.patch.object(VR, "INTEL_GPU_READER_BY_DEFAULT", False):
+            self.assertEqual(VR.default_mode(32, "intel"), "cpu")
+            self.assertEqual(VR.default_mode(8, "intel"), "cpu")
 
     def test_the_sycl_reader_is_the_gpu_reader_of_an_intel_folder(self):
         d = folder("strata-vision", "strata-vision-sycl")
@@ -252,7 +253,8 @@ class MacReader(unittest.TestCase):
             self.assertEqual(VR.wanted("yes", ram, unified=True), "gpu", ram)
         self.assertEqual(VR.wanted("cpu", 32, unified=True), "cpu")             # asked for: kept
         self.assertEqual(VR.wanted("off", 32, unified=True), "none")
-        self.assertEqual(VR.default_mode(16), "cpu")                           # a 16 GB card of a PC still follows the 24 GB rule
+        self.assertEqual(VR.default_mode(16), "gpu")                           # v0.2.47 active engines: ALL GPUs default to GPU
+        self.assertEqual(VR.default_mode(16, flash_next=True), "cpu")          # mature Flash-Next keeps its 23 GiB rule untouched
 
     def test_the_one_program_is_both_readers_and_its_own_fallback(self):
         d = folder("strata", "strata-vision")

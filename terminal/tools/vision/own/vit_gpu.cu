@@ -37,6 +37,7 @@
 #define cudaMemset hipMemset
 #define cudaGetLastError hipGetLastError
 #define cudaDeviceSynchronize hipDeviceSynchronize
+#define cudaDeviceReset hipDeviceReset
 #define cudaMemGetInfo hipMemGetInfo
 #define cudaDataType_t hipDataType
 #define cublasHandle_t hipblasHandle_t
@@ -684,13 +685,42 @@ struct VitGpuImpl {
         return true;
     }
 
-    ~VitGpuImpl() {
-        (void) cudaSetDevice(device);
+    void release_device_buffers() {
+        const bool had_ctx = !allocs.empty() || blas != nullptr || !layers.empty()
 #if defined(STRATA_VIT_HIPBLASLT)
-        lt_close();
+            || lt != nullptr || lt_ws != nullptr
 #endif
-        for (void* p : allocs) (void) cudaFree(p);
-        if (blas) cublasDestroy(blas);
+            ;
+        if (had_ctx) {
+            (void) cudaSetDevice(device);
+            (void) cudaDeviceSynchronize();
+#if defined(STRATA_VIT_HIPBLASLT)
+            lt_close();
+#endif
+            for (void* p : allocs) (void) cudaFree(p);
+            allocs.clear();
+            if (blas) { cublasDestroy(blas); blas = nullptr; }
+        }
+        layers.clear();
+        f16_notes.clear();
+        patch_w = patch_b = pos = post_w = post_b = mm0_b = mm2_b = nullptr;
+        mm0 = DevW{};
+        mm2 = DevW{};
+        d_x = d_y = d_ctx = d_out = nullptr;
+        d_a = d_f16 = d_q16 = d_k16 = d_v16 = d_S = d_q8_f16 = nullptr;
+#if defined(STRATA_VIT_HIP)
+        d_y16 = d_pv16 = nullptr;
+        y16_elems = pv16_elems = 0;
+#endif
+        bytes = work_bytes = 0;
+        n_weight_allocs = 0;
+        q8_scratch_elems = 0;
+        cap_patches = 0;
+        sp_elems = 0;
+    }
+
+    ~VitGpuImpl() {
+        release_device_buffers();
     }
     template <class T> bool alloc(T*& p, size_t n, std::string& err, bool weight) {
         void* q = nullptr;
@@ -898,6 +928,19 @@ static cudaError_t set_device_retrying(int device) {
 VitGpu::VitGpu() : impl_(new VitGpuImpl()) {}
 VitGpu::~VitGpu() = default;
 size_t VitGpu::device_bytes() const { return impl_->bytes; }
+bool VitGpu::device_loaded() const { return !impl_->layers.empty(); }
+void VitGpu::unload_device() {
+    const bool had_ctx = device_loaded() || !impl_->allocs.empty() || impl_->blas != nullptr;
+    impl_->release_device_buffers();
+    if (had_ctx) {
+        (void) cudaSetDevice(impl_->device);
+        (void) cudaDeviceReset();
+    }
+}
+bool VitGpu::reload_device(const Gguf& gg, const VitGeometry& g, int max_patches, std::string& err) {
+    if (device_loaded()) return true;
+    return load(gg, g, impl_->device, max_patches, err);
+}
 
 bool VitGpu::available(std::string& why) {
     int n = 0;
@@ -920,6 +963,7 @@ std::string VitGpu::arch_name() {
 
 bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patches, std::string& err) {
     VitGpuImpl& m = *impl_;
+    m.release_device_buffers();
     std::string why;
     if (!vit_geometry_supported(g, why)) { err = "this tower is not supported: " + why; return false; }
     m.g = g;

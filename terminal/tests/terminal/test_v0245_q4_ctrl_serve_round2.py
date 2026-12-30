@@ -111,8 +111,9 @@ class TestA15FaultClassificationAndFallback(unittest.TestCase):
                          {"STRATA_RDNA2_PERF": "0", "STRATA_GFX103_DEFAULTS": "0"})
         stripped = server.strip_draft_args(["--native", "m.gguf", "--mtp", "/rt", "--spec", "3", "--suffix-draft", "1"])
         self.assertNotIn("--mtp", stripped)
-        self.assertEqual(stripped[stripped.index("--spec") + 1], "1")
+        self.assertEqual(stripped[stripped.index("--spec") + 1], "2")
         self.assertEqual(stripped[stripped.index("--suffix-draft") + 1], "0")
+        self.assertNotIn("--lookup-max-t", stripped)
         self.assertIn("--native", stripped)
 
     def test_second_death_applies_cautious_fallback(self):
@@ -125,7 +126,7 @@ class TestA15FaultClassificationAndFallback(unittest.TestCase):
             model_path="/m/q4.gguf",
             last_err="ERR unspecified launch failure",
             starting=False,
-            spawn=("/bin/strata", ["--native", "/m/q4.gguf", "--mtp", "/rt", "--spec", "3"], "/cwd", {}),
+            spawn=("/bin/strata", ["--native", "/m/q4.gguf", "--mtp", "/rt", "--spec", "3"], "/cwd", "/tmp/engine.log", {}, False, None),
         )
         d1 = svc._record_engine_death(1)
         self.assertEqual(d1, 1)
@@ -136,12 +137,17 @@ class TestA15FaultClassificationAndFallback(unittest.TestCase):
         st = svc._apply_cautious_fallback(d2)
         self.assertEqual(st["env"], {"STRATA_R9700_Q4_EXACT": "1"})
         self.assertFalse(st["no_drafts"])
+        self.assertEqual(svc.engine.spawn[3], "/tmp/engine.log")
+        self.assertEqual(svc.engine.spawn[4].get("STRATA_R9700_Q4_EXACT"), "1")
         svc.engine.proc = SimpleNamespace(pid=103)
         d3 = svc._record_engine_death(1)
         st3 = svc._apply_cautious_fallback(d3)
         self.assertEqual(st3["env"], {"STRATA_R9700_Q4": "0"})
         self.assertTrue(st3["no_drafts"])
+        self.assertEqual(svc.engine.spawn[3], "/tmp/engine.log")
+        self.assertEqual(svc.engine.spawn[4].get("STRATA_R9700_Q4"), "0")
         self.assertNotIn("--mtp", svc.engine.spawn[1])
+        self.assertEqual(svc.engine.spawn[1][svc.engine.spawn[1].index("--spec") + 1], "2")
 
 
 class TestA21A22A23(unittest.TestCase):
