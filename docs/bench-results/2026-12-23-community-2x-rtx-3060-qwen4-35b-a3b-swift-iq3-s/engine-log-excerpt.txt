@@ -1,0 +1,7 @@
+[strata] layer split across GPUs [0, 1] (auto)
+[strata] note: config args has --spec 2, overridden to --spec 4 by qwen4_mtp_spec=4 (set --spec in user_args or via `strata launch --set spec=...` to pin it)
+[strata] loading the experts into RAM (about 16 GB) and locking part of them for the GPU.
+         Please wait and don't close this window; the server says when it is ready.
+[strata] filling the GPU's expert cache (5120 experts, 5.86 GiB of VRAM) ...
+[strata] almost ready ...
+ready: http://127.0.0.1:18126/v1  (OpenAI: /v1/chat/completions, Anthropic: /v1/messages, context 524288 tokens, images on)
