@@ -7707,7 +7707,9 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo, bool x_prequant) {
                              kv_type, use_tc_mqa);
         }
     } else if (mqa_r2_ok && ncx::launch_mqa_prefill_r2_q8(d_dsa_q, eff_kc, eff_vc, eff_sparse, DSA_TOPK, d_dsa_o, p0, T, ATT_HEADS, st)) {
-    } else if (!(mqa_wr && !eff_kv_is_host && kv_type == NcKvType::BF16 && T > 8 && ncx::launch_mqa_prefill_whole_row(d_dsa_q, (const bf16*)eff_kc, (const bf16*)eff_vc, eff_sparse, DSA_TOPK, d_dsa_o, p0, T, ATT_HEADS, nc_device_sm_version(0), st))) {
+    } else if (!(mqa_wr && !eff_kv_is_host && T > 8 && (
+            (kv_type == NcKvType::BF16 && ncx::launch_mqa_prefill_whole_row(d_dsa_q, (const bf16*)eff_kc, (const bf16*)eff_vc, eff_sparse, DSA_TOPK, d_dsa_o, p0, T, ATT_HEADS, nc_device_sm_version(0), st)) ||
+            (kv_type == NcKvType::Q8_0 && ncx::launch_mqa_prefill_whole_row_q8(d_dsa_q, (const uint8_t*)eff_kc, (const uint8_t*)eff_vc, eff_sparse, DSA_TOPK, d_dsa_o, p0, T, ATT_HEADS, st))))) {
         const size_t need_split_slots = (T <= 8) ? (size_t)T * 32 : ((T <= 16 && p0 + T >= 512) ? (size_t)T * 4 : (size_t)T);
         if (!d_split_o || !d_split_ml || need_split_slots > split_slots_cap) {
             std::fprintf(stderr, "[ncx] FATAL: MQA fallback split scratch insufficient (T=%d, p0=%d, pp_on=%d, need=%zu, cap=%zu, ptrs=%p/%p)\n",
