@@ -171,7 +171,7 @@ def kind(exc: BaseException | None) -> str:
         return "no_answer"
     if isinstance(exc, ssl.SSLError) and "timed out" in str(exc).lower():
         return "no_answer"
-    if isinstance(exc, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, http.client.HTTPException)):
+    if isinstance(exc, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, ssl.SSLEOFError, http.client.HTTPException)):
         return "retry"
     return "other"
 
@@ -581,37 +581,40 @@ class _ReuseMixin:
         else:
             pool_key = (scheme, host.lower(), None, None, None)
 
-        conn = pool.get(pool_key)
-        if conn is None:
-            conn = http_class(host, timeout=req.timeout, **http_conn_args)
-            conn.set_debuglevel(self._debuglevel)
-            pool[pool_key] = conn
-        else:
-            conn.timeout = req.timeout
-            if conn.sock is not None:                       # bound send + header wait like a connect phase
+        for _attempt in range(2):
+            conn = pool.get(pool_key)
+            reused = conn is not None and conn.sock is not None
+            if conn is None:
+                conn = http_class(host, timeout=req.timeout, **http_conn_args)
+                conn.set_debuglevel(self._debuglevel)
+                pool[pool_key] = conn
+            else:
+                conn.timeout = req.timeout
+                if conn.sock is not None:                   # bound send + header wait like a connect phase
+                    try:
+                        conn.sock.settimeout(req.timeout if req.timeout else None)
+                    except Exception:
+                        pass
+            # set_tunnel only on a connection whose socket is not yet established: a reused,
+            # already-connected socket already carries its tunnel, and HTTPSConnection.set_tunnel
+            # raises RuntimeError("Can't set up tunnel for established connection") on one.
+            if tunnel is not None and conn.sock is None:
+                conn.set_tunnel(tunnel[0], headers=tunnel[1])
+            try:
+                conn.request(req.get_method(), req.selector, req.data, headers,
+                             encode_chunked=req.has_header("Transfer-encoding"))
+                resp = conn.getresponse()
+                break
+            except (OSError, http.client.HTTPException) as exc:
+                pool.pop(pool_key, None)
                 try:
-                    conn.sock.settimeout(req.timeout if req.timeout else None)
+                    conn.close()
                 except Exception:
                     pass
-        # set_tunnel only on a connection whose socket is not yet established: a reused,
-        # already-connected socket already carries its tunnel, and HTTPSConnection.set_tunnel
-        # raises RuntimeError("Can't set up tunnel for established connection") on one.
-        if tunnel is not None and conn.sock is None:
-            conn.set_tunnel(tunnel[0], headers=tunnel[1])
-        try:
-            conn.request(req.get_method(), req.selector, req.data, headers,
-                         encode_chunked=req.has_header("Transfer-encoding"))
-            resp = conn.getresponse()
-        except (OSError, http.client.HTTPException) as exc:
-            # A reused socket may have gone stale (the server closed it). Drop it so the next attempt
-            # opens a fresh connection, and let netpolicy's own retry (its urlopen) drive the retry:
-            # an extra retry here would double-count against netpolicy's connection budget.
-            pool.pop(pool_key, None)
-            try:
-                conn.close()
-            except Exception:
-                pass
-            raise urllib.error.URLError(exc) from exc
+                if reused and req.data is None and _attempt == 0:
+                    # Transparently replace a stale pooled socket once without consuming open_url's retry budget.
+                    continue
+                raise urllib.error.URLError(exc) from exc
         resp.url = req.get_full_url()
         resp.msg = resp.reason
         return _ReuseResponse(resp, conn, pool_key, pool)
