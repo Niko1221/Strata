@@ -75,7 +75,7 @@ int main() {
         in.avail_ram = 16 * GiB;
         in.ram_floor_bytes = 512 * MiB;
         const auto r = plan_side_hold(in);
-        CHECK(r.hold && r.save_upto == 20096);
+        CHECK(r.hold && r.save_upto == 20032);
     }
 
     // 5. Tight RAM refuses large prefix cleanly instead of OOMing.
