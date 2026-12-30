@@ -9,6 +9,9 @@
 #include "strata/core/dflash2.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/dflash2.hpp"
+#ifdef STRATA_Q4_LITE
+#include "../qwen4_bmg.hpp"
+#endif
 
 #include <algorithm>
 #include <cstdio>
@@ -22,6 +25,33 @@ namespace strata::core {
 // Copy the same quantized codes and scales as rebuild(), without exposing
 // the ring's private log to callers of the inference API.
 struct Dflash2RingProbe {
+#ifdef STRATA_Q4_LITE
+    static bool round_positions(Dflash2Drafter& d) {
+        if (!d.q4s_prompt_) return true;
+        constexpr int ctx = Dflash2Drafter::kMaxCtxRows, block = Dflash2Drafter::kRows;
+        int32_t pos[ctx + block];
+        float wanted[(ctx + block) * 128], actual[(ctx + block) * 128];
+        const bool previous = qwen4_bmg::resident_serving.exchange(true);
+        bool equal = true;
+        // Reuse one through eight rows. Cross the ring boundary, jump
+        // forward, rewind and follow a context-only update.
+        for (int start : {0, 2047, 32768, 1}) {
+            int p = start;
+            for (int n : {3, 1, 2, 3, 4, 5, 6, 7, 8, ctx, 2}) {
+                for (int i = 0; i < ctx; ++i) pos[i] = p + std::min(i, n - 1);
+                for (int i = 0; i < block; ++i) pos[ctx + i] = p + n + i;
+                d.stage(n, p, n == ctx ? 0 : block, p + n, 117);
+                d.cs_->memcpy(actual, d.rt_ctx_, sizeof(actual)).wait_and_throw();
+                kernels::df2_rope_table_cpu(pos, ctx + block, d.theta_, wanted);
+                equal &= std::memcmp(actual, wanted, sizeof(actual)) == 0;
+                p += n;
+            }
+        }
+        qwen4_bmg::resident_serving.store(previous);
+        return equal;
+    }
+
+#endif
     static bool rows(const Dflash2Drafter& d, int start, int n, std::vector<uint8_t>& bytes) {
         const size_t codes = d.N_, scales = (d.N_ / 32) * sizeof(float);
         bytes.resize(n * (codes + scales));
@@ -55,6 +85,12 @@ int main(int argc, char** argv) {
     if (width == 2048) d.enable_q4s_prompt();
     if (!d.load(argv[1], 0, err)) { std::fprintf(stderr, "load: %s\n", err.c_str()); return 1; }
     if (d.n_embd() != width) return 2;
+#ifdef STRATA_Q4_LITE
+    if (!strata::core::Dflash2RingProbe::round_positions(d)) {
+        std::fprintf(stderr, "draft RoPE mismatch after a window slide or position change\n");
+        return 1;
+    }
+#endif
     const int HR = 4096, RB = width / 32 * 34;
     std::vector<uint8_t> hw((size_t) HR * RB);
     for (auto& b : hw) b = (uint8_t) (rs = rs * 1664525u + 1013904223u, rs >> 12);

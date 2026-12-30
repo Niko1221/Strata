@@ -367,6 +367,9 @@ set(_kernel_cu dequant_s2 s2_gemv s_gemv s2_gemv_quads s2_gemv_fast router_top10
     native_gdn native_gr_postops native_router native_gdn_preprocess native_qsa native_rope native_ple_postops
     native_flash_attn native_qsa_indexer native_qsa_score ple kv_q8 kv_stream kv_q4 fused_gr cvec qsa_decode_attn
     qsa_prompt_attn fused_gdn dequant_bf16 qsa_select verify_kernels iq_kernels dflash2)
+if(_strata_is_q4_lite)
+  list(APPEND _kernel_cu qwen4_draft_head)
+endif()
 if(STRATA_HAVE_Q4S_BUILD)   # the Qwen4 .strata (Q4S) experts' kernels (q4_lite only); their FWHT / dot parity needs contraction off
   list(APPEND _kernel_cu q4s_expert)
   if(WIN32)
@@ -982,6 +985,11 @@ if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU
   add_test(NAME qwen4_packed_projection_parity COMMAND qwen4_packed_projection_parity)
   set_tests_properties(qwen4_packed_projection_parity PROPERTIES SKIP_RETURN_CODE 77)
   if(_strata_is_q4_lite)
+    add_executable(qwen4_draft_head_parity src/kernels/qwen4_draft_head_parity.cpp)
+    target_link_libraries(qwen4_draft_head_parity PRIVATE strata_kernels)
+    add_test(NAME qwen4_draft_head_parity COMMAND qwen4_draft_head_parity)
+    set_tests_properties(qwen4_draft_head_parity PROPERTIES SKIP_RETURN_CODE 77)
+
     add_executable(qwen4_greedy_head_parity src/kernels/qwen4_greedy_head_parity.cpp)
     target_link_libraries(qwen4_greedy_head_parity PRIVATE strata_kernels)
     add_test(NAME qwen4_greedy_head_parity COMMAND qwen4_greedy_head_parity)
