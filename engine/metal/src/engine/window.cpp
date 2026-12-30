@@ -3647,8 +3647,13 @@ bool Window::stream_arena(std::string& err) {
         mach_msg_type_number_t cnt = HOST_VM_INFO64_COUNT;
         if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t) &vs, &cnt) == KERN_SUCCESS) {
             const double pg = (double) vm_page_size;
+#if defined(STRATA_Q4_LITE)
+            return (double) mac_available_pages(vs.free_count, vs.purgeable_count, vs.inactive_count,
+                                                vs.speculative_count, vs.external_page_count) * pg;
+#else
             return arena_avail(vs.free_count * pg, vs.purgeable_count * pg, vs.inactive_count * pg, vs.speculative_count * pg,
                                vs.external_page_count * pg);
+#endif
         }
         return (double) phys - (double) cx_->allocated();
     };
@@ -3779,8 +3784,13 @@ bool Window::stream_refill() {
         mach_msg_type_number_t cnt = HOST_VM_INFO64_COUNT;
         if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t) &vs, &cnt) == KERN_SUCCESS) {
             const double pg = (double) vm_page_size;
+#if defined(STRATA_Q4_LITE)
+            return (double) mac_available_pages(vs.free_count, vs.purgeable_count, vs.inactive_count,
+                                                vs.speculative_count, vs.external_page_count) * pg;
+#else
             return arena_avail(vs.free_count * pg, vs.purgeable_count * pg, vs.inactive_count * pg, vs.speculative_count * pg,
                                vs.external_page_count * pg);
+#endif
         }
         return am.phys - (double) cx_->allocated();
     };

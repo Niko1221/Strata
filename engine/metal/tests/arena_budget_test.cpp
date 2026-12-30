@@ -137,6 +137,32 @@ int main() {
           "inactive file cache counts", arena_avail(6.3 * kGB, 0.07 * kGB, 10.4 * kGB, 0.1 * kGB, 14.1 * kGB));
     check(std::fabs(arena_avail(6.3 * kGB, 0.07 * kGB, 10.4 * kGB, 0.1 * kGB, 2.0 * kGB) - 8.37 * kGB) < 1e6,
           "inactive anonymous memory does not (only 2 GB file-backed)", arena_avail(6.3 * kGB, 0.07 * kGB, 10.4 * kGB, 0.1 * kGB, 2.0 * kGB));
+    // #10944: HOST_VM_INFO64 already counts speculative pages inside free_count; count them once.
+    {
+        constexpr uint64_t page = 16384;
+        const auto inactive_bound = mac_available_pages(630, 7, 1040, 10, 1410);
+        const auto file_bound = mac_available_pages(630, 7, 1040, 10, 200);
+        const auto no_file_credit = mac_available_pages(10, 0, 20, 10, 8);
+        check(inactive_bound == 1677, "inactive file cache counts (#10944)", inactive_bound * page);
+        check(file_bound == 827, "speculative file pages counted once (#10944)", file_bound * page);
+        check(no_file_credit == 10, "no file pages left to credit (#10944)", no_file_credit * page);
+        const double avail16 = mac_available_pages(366211, 0, 122071, 61036, 244141) * page;
+        ArenaMem m16_avail = m16;
+        m16_avail.from_avail = true;
+        check(!arena_grow(m16_avail, avail16, 1.5 * kGB), "FROM_AVAIL (zero add-back): next step crosses 7.5 GB reserve", avail16);
+        const double avail16_floor = mac_available_pages(152588, 0, 61036, 61036, 91554) * page;
+        check(!arena_grow(m16, avail16_floor, 1.5 * kGB), "< 64 GB floor with zero GPU reserve: next step crosses 2.5 GB reserve", avail16_floor);
+        constexpr double step_1536m = (double) (1536ull << 20);
+        const double avail16_ab = mac_available_pages(305176, 0, 122071, 61036, 244141) * page;
+        check(!arena_grow(m16_avail, avail16_ab, step_1536m, step_1536m), "FROM_AVAIL (default add-back): next step crosses 7.5 GB reserve", avail16_ab);
+        const double avail16_floor_ab = mac_available_pages(91553, 0, 61036, 61036, 91554) * page;
+        check(!arena_grow(m16, avail16_floor_ab, step_1536m, step_1536m), "< 64 GB floor (default add-back): next step crosses 2.5 GB reserve", avail16_floor_ab);
+        ArenaMem refill = m16;
+        refill.gpu_reserve = 2.0 * 1073741824.0;
+        const double refill_avail = mac_available_pages(196608, 0, 57344, 32768, 90112) * page;
+        check(!arena_grow(refill, refill_avail, step_1536m, 0.0), "16 GB refill with 2 GiB GPU reserve stops before reserve + PLE", refill_avail);
+        check(arena_grow(m16, refill_avail, step_1536m, 0.0), "16 GB refill with zero GPU reserve fits above 2.5 GB floor", refill_avail);
+    }
     // #7849: a 32 GB M1 Max, Qwen4 UD-Q4_K_XL (24.7 GB of experts): 34.4 GB RAM, 26.8 GB working set, 6.58 GB held before the arena
     {
         ArenaMem m1{34.4 * kGB, 26.8 * kGB, 3.23 * kGB, 12.3 * kGB};

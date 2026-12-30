@@ -115,6 +115,14 @@ inline double arena_avail(double free_b, double purgeable_b, double inactive_b, 
     return free_b + purgeable_b + std::min(inactive_b + speculative_b, file_b);
 }
 
+/// HOST_VM_INFO64 counts speculative file pages in free_count (#10944). Only the remaining
+/// file-backed pages can contribute to the estimate for the inactive queue.
+inline uint64_t mac_available_pages(uint64_t free, uint64_t purgeable, uint64_t inactive,
+                                    uint64_t speculative, uint64_t file_backed) {
+    const uint64_t other_file_pages = file_backed - std::min(file_backed, speculative);
+    return free + purgeable + std::min(inactive, other_file_pages);
+}
+
 inline double arena_ple_reserve(const ArenaMem& m) { return m.ple_mapped > 0 ? m.ple_mapped : 0.5 * kGB; }
 
 /// The arena's bytes (at least 1 GB: a smaller arena still runs, at a low hit rate).
