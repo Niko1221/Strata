@@ -5470,13 +5470,14 @@ int strata::qwen35::run(int argc, char** argv) {
         std::fprintf(stderr, "strata-q36: %s\n", e.what());
         return 1;
     }
+    const bool want_batch_mtp = strata::qwen35::batch_mtp_requested(batch_mtp, std::getenv("STRATA_BATCH_MTP"));
     if (engine_builder) {
 #if defined(__HIPCC__) || defined(STRATA_USE_HIP)
         constexpr auto backend = strata::execution::Backend::hip;
 #else
         constexpr auto backend = strata::execution::Backend::cuda;
 #endif
-        const auto plan = strata::qwen35::serve_plan(backend, std::max(1, batch), m.has_mtp, mtp_d, batch_mtp);
+        const auto plan = strata::qwen35::serve_plan(backend, std::max(1, batch), m.has_mtp, mtp_d, want_batch_mtp);
         if (!plan) {
             std::fprintf(stderr, "strata-q36: EngineBuilder: %s\n", plan.error);
             return 2;
@@ -5577,7 +5578,7 @@ int strata::qwen35::run(int argc, char** argv) {
     E.mtp_d = m.has_mtp ? mtp_d : 0;
     if (draft_vocab < 0 && std::getenv("STRATA_Q36_DRAFT_VOCAB") != nullptr) draft_vocab = std::atoi(std::getenv("STRATA_Q36_DRAFT_VOCAB"));
     E.draft_n = std::max(0, draft_vocab);
-    E.bmtp = (batch_mtp || (std::getenv("STRATA_BATCH_MTP") != nullptr && std::string(std::getenv("STRATA_BATCH_MTP")) != "0")) && E.n_sess > 1 && E.mtp_d > 0;
+    E.bmtp = want_batch_mtp && E.n_sess > 1 && E.mtp_d > 0;
     if (batch_mtp && !E.bmtp) std::fprintf(stderr, "strata-q36: --batch-mtp needs --batch N (2 or more) and --mtp N: ignored\n");
     if (warm) E.warmup();
     if (serve_mode) return serve(E);

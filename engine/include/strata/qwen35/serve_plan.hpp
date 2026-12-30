@@ -1,10 +1,15 @@
 #pragma once
 
 #include "strata/execution/engine_builder.hpp"
+#include <string_view>
 
 namespace strata::qwen35 {
 
 inline constexpr int verify_rows = 8;
+
+inline bool batch_mtp_requested(bool cli, const char* env) {
+    return cli || (env && std::string_view(env) != "0");
+}
 
 // One forward advances every occupied session. A batched MTP proposal
 // uses a spare row only when one is available. Eight sessions remain legal

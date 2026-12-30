@@ -42,6 +42,10 @@ strata::qwen35::OneSessionInput rtx3060ti(size_t ctx, bool staging_counted) {
 
 int main() {
     using strata::qwen35::serve_plan;
+    using strata::qwen35::batch_mtp_requested;
+    check(!batch_mtp_requested(false, nullptr), "batch MTP defaults off");
+    check(!batch_mtp_requested(false, "0"), "disabled by environment");
+    check(batch_mtp_requested(true, "0"), "CLI enables batch MTP even with environment off");
     using strata::execution::Backend;
     for (auto device : {Backend::cuda, Backend::hip}) {
         for (int n = 1; n <= 8; ++n) {
@@ -51,6 +55,7 @@ int main() {
         check(!serve_plan(device, 9, true, 0, false), "cannot slice this window");
         check(!serve_plan(device, 2, false, 1, true), "MTP block missing");
         check(!serve_plan(device, 2, true, 0, true), "MTP disabled");
+        check(!serve_plan(device, 4, true, 0, batch_mtp_requested(false, "1")), "environment also requires MTP depth");
         check(!serve_plan(device, 1, true, 1, true), "batch MTP needs two sessions");
         check(bool(serve_plan(device, 4, true, 3, false)), "solo MTP can coexist with plain batch decode");
         check(!serve_plan(device, 4, true, 8, true), "invalid GEN depth in batch mode");
