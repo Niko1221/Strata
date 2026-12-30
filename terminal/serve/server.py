@@ -8990,7 +8990,7 @@ class Service:
             owner._encode_pending = getattr(owner, "_encode_pending", 0) + 1
         try:
             with self._encode_lock:
-                return self._encode_prompt_locked(messages, tools, kwargs, store, as_array=as_array)
+                return self._encode_prompt_locked(messages, tools, kwargs, store, **({"as_array": True} if as_array else {}))
         finally:
             with lock:
                 owner._encode_pending = max(0, getattr(owner, "_encode_pending", 1) - 1)
