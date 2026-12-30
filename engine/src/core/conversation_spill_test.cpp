@@ -767,6 +767,23 @@ int main() {
             check(threw && one.size() == 1 && !one.entry(0).leaving && one.budget().reserved == 0, "replace: an exception leaves nothing promised");
             wo.progress = {};
         }
+        {   // the same on the default temporary tier, full with the older entry
+            ConversationSpill tmp;
+            check(tmp.open(croot / "tmp", 5 * MiB / 2, e) && !tmp.persistent() && tmp.put(older, id, e), "temporary: a tier for one");
+            bool there = false, past = false;
+            SessionWriteOptions w;
+            w.progress = [&](uint64_t, uint64_t) { there = tmp.best(prompt, {}, true).tokens == 5; past = tmp.budget().over(); };
+            w.fault = [](const char* step) { return std::string(step) == "rename" ? EIO : 0; };
+            check(!tmp.put(grown, id, e, nullptr, w) && there && past && tmp.size() == 1 && tmp.budget().reserved == 0 && !tmp.budget().over(),
+                  "temporary: a failed write leaves the older entry, and the tier is under its cap again");
+            SavedConversation back;
+            check(tmp.take(0, id, {}, back, e) && back.live.ids == older.live.ids && back.live.gdn == older.live.gdn &&
+                      back.checkpoints.size() == older.checkpoints.size() && tmp.put(older, id, e), "temporary: it reads back in full");
+            w.fault = {};
+            there = past = false;
+            check(tmp.put(grown, id, e, nullptr, w) && there && past && tmp.size() == 1 && !tmp.budget().over() && tmp.take(0, id, {}, back, e) &&
+                      back.live.ids == grown.live.ids, "temporary: past its cap only for the write, then the grown one alone");
+        }
         {   // the disk and the older entry: there until the grown one is, where the disk has room for both
             const fs::path at = croot / "disk";
             ConversationSpill t;
