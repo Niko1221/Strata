@@ -24,7 +24,11 @@ public:
     NativeHead& operator=(const NativeHead&) = delete;
 
     bool load(const std::vector<std::string>& shards, int64_t n_in, int64_t n_out, std::string& err, int peer_device = -1,
-              bool defer_packed = false);
+              bool defer_packed = false
+#ifdef STRATA_Q4_LITE
+              , bool force_split = false
+#endif
+              );
     /// A13 (Q4-46 / #11588): materialize deferred STRATA_Q6_PACKED output head copy (~398 MiB) only when all experts
     /// fit in VRAM (with reserve headroom). Best-effort: never fails startup if declined.
     void materialize_packed_decode(bool all_experts_resident, uint64_t reserve_bytes);
@@ -98,6 +102,14 @@ private:
     float *max_val0_ = nullptr, *max_val1_ = nullptr, *peer_max_val_ = nullptr;
     int32_t *max_idx0_ = nullptr, *max_idx1_ = nullptr, *peer_max_idx_ = nullptr;
     uint32_t *nf1_ = nullptr, *peer_nf_ = nullptr;
+#ifdef STRATA_Q4_LITE
+    bool split_p2p_ = true;
+    uint8_t* h_split_xq_ = nullptr;
+    float* h_split_val_ = nullptr;
+    int32_t* h_split_idx_ = nullptr;
+    uint32_t* h_split_nf_ = nullptr;
+    float* h_split_logits_ = nullptr;
+#endif
 };
 
 /// Plan v0.3 P6: `token_embd.weight` in its GGUF form (the IQ model files), in mapped pinned host memory: a row
