@@ -13729,8 +13729,17 @@ int main(int argc, char **argv) try {
                     if (want != p.sp->chunk() || first != p.first_now) {
                         if (!p.sp->relayout(want, p.cache->device_slot(first), part_bytes(p, first), e)) return false;
                         p.first_now = first;
+#ifdef STRATA_Q4_LITE
+                    }
+#if defined(STRATA_HAVE_Q4S) && defined(STRATA_XMX_SG16)
+                    if (p.sp != nullptr) p.sp->begin_q4s_loan(first);
+#else
+                    if (p.sp != nullptr) p.sp->reset_borrow_tracking();
+#endif
+#else
                     }
                     if (p.sp != nullptr) p.sp->reset_borrow_tracking();
+#endif
                     for (int64_t l = p.lb; l < p.le; ++l)              // THIS participant's layers only
                         for (int64_t ex = 0; ex < g.n_expert; ++ex) {
                             const size_t i = (size_t) (l * g.n_expert + ex);

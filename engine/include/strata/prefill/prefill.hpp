@@ -246,6 +246,11 @@ public:
 #endif
     /// Clear touched-slot tracking after `refill()` has finished restoring all dirty lent slots.
     void reset_borrow_tracking();
+#ifdef STRATA_Q4_LITE
+#if defined(STRATA_HAVE_Q4S) && defined(STRATA_XMX_SG16)
+    void begin_q4s_loan(int32_t first);
+#endif
+#endif
     /// Highest staging slot index + 1 written since last reset (for diagnostics/telemetry).
     int pp_stg_used_hi() const;
 
