@@ -514,6 +514,7 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
             if warning:
                 notices.append(S.Notice("warn", warning, ""))
         s.extra = {**s.extra, **pairs}
+        s.set_keys = tuple(dict.fromkeys([*s.set_keys, *pairs]))    # the names --set supplied: the launch checks them against the engine's own flag list (an unknown name is warned and dropped, never fabricated into an engine flag)
     # #11387: refuse --effort medium once the model family is known to be Qwen4 (Muse-Glimmer keeps medium).
     if getattr(s, "effort", None) == "medium" and str(s.family or a.family or "").lower() in ("qwen4-35b-a3b", "qwen4"):
         from strata_control import qwen4_family

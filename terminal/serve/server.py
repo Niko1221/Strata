@@ -376,6 +376,7 @@ from serve.frontend import (CALL_END, CALL_START, FUNC_END, FUNC_START, THINK_EN
                             continuation_of, CONTINUE_KEY)
 from serve.mcp import McpCancelled, hub_from_config, resolve_image_results  # noqa: E402
 from serve import appendlog  # noqa: E402
+from serve.fifo_lock import FifoLock  # noqa: E402
 from serve.hy4_flash_pictures import Hy4FlashPictures
 from serve import runconfig  # noqa: E402
 from serve import expert_heat  # noqa: E402
@@ -450,6 +451,9 @@ GPU_FATAL_PHRASES = (
     "launch timed out",
     "device-side assert",
     "device lost",
+    "device_lost",
+    "ur_result_error_device_lost",
+    "ccs job timeout",
     "chat state copy failed",
     "failed to copy chat state",
     "slot copy failed",
@@ -609,19 +613,84 @@ def cautious_env_for_arch(archs: list[str] | tuple[str, ...] | None, stage: int 
     return out
 
 
-def strip_draft_args(args: list[str]) -> list[str]:
-    """A15: remove drafting flags (`--mtp`, `--draft`, `--dflash2`, `--spec`, `--suffix-draft`, `--lookup-max-t`) for safe restart."""
-    out: list[str] = []
-    drop_val = {"--mtp", "--mtp-auto", "--draft", "--dflash2", "--spec", "--spec-min-p", "--suffix-draft", "--lookup-max-t"}
+def _spawn_env_index(parts) -> int:
+    """Index of the `env` dict inside a `StrataEngine.spawn` tuple `(exe, args, cwd, log, env, lazy, cpus)`.
+    Returns 4 for real 7-tuples (and any tuple of length >= 5), or 3 for legacy 4-tuple mocks `(exe, args, cwd, env)`."""
+    if len(parts) > 4:
+        return 4
+    if len(parts) == 4 and isinstance(parts[3], dict):
+        return 3
+    return -1
+
+
+def _launcher_gpu_archs(cfg: dict | None) -> list[str]:
+    """F1: resolve real GPU architecture strings (`gfx1201`, `sm_120`, etc.) from the launcher/hardware probe so
+    `_apply_cautious_fallback()` and death logs always know the card architecture even when the engine prints no INFO arch."""
+    if not isinstance(cfg, dict):
+        return []
+    be = str(cfg.get("backend") or "cuda").strip().lower()
+    found: list[str] = []
+    try:
+        if be == "hip":
+            linux_archs = qwen4_kind.engine_card_archs(cfg)
+            if linux_archs:
+                found = [str(a).strip().lower() for a in linux_archs if str(a).strip()]
+        if not found:
+            _b, hw_archs = drafting.hardware_of_config(cfg)
+            if hw_archs:
+                found = [str(a).strip().lower() for a in hw_archs if str(a).strip()]
+        if not found and be == "hip":
+            hip_a = engine_component.hip_archs_present()
+            if hip_a:
+                found = [str(a).strip().lower() for a in hip_a if str(a).strip()]
+    except Exception:  # noqa: BLE001 - best-effort hardware arch lookup
+        return []
+    return list(dict.fromkeys(found))
+
+
+def strip_draft_args(args: list[str], *, exe: str | None = None, backend: str | None = None) -> list[str]:
+    """A15/F1 (#12317/#12337): remove drafting flags for safe cautious restart, tailored to each engine's CLI contract.
+
+    - Main engine (`strata` / `strata-q4-lite`): strips MTP/DFlash2/lookup flags and passes `--spec 2 --suffix-draft 0`
+      (NEVER `--spec 1`, which native IQ packs and `--serve` reject with exit 2; NEVER `--lookup-max-t`, which Arc rejects).
+    - Hy4.1-Flash (`strata-hy4` / `--engram`): strips `--draft`, `--draft-model`, `--draft-max`, and passes `--draft off`.
+    - Other dedicated engines (`ling32`, `nemochonk`, `muse`, `dsv41`, `inkling`): strips draft flags and appends no unknown flags.
+    """
     raw = [str(a) for a in (args or ())]
+    drop_bool = {"--batch-mtp", "--spec-adaptive"}
+    drop_val = {
+        "--mtp", "--mtp-auto", "--mtp-q4", "--mtp-hnorm", "--mtp-draft-vocab",
+        "--draft", "--draft-model", "--draft-max", "--dflash2", "--draft-conf", "--draft-fallback",
+        "--draft-costs", "--draft-costs-key",
+        "--spec", "--spec-min-p", "--spec-long-ctx",
+        "--suffix-draft", "--lookup-max-t", "--lookup-chain",
+    }
+    out: list[str] = []
     i = 0
     while i < len(raw):
-        if raw[i] in drop_val:
+        tok = raw[i]
+        if tok in drop_bool:
+            i += 1
+            continue
+        if tok in drop_val:
             i += 2 if i + 1 < len(raw) and not raw[i + 1].startswith("--") else 1
             continue
-        out.append(raw[i])
+        out.append(tok)
         i += 1
-    out += ["--spec", "1", "--suffix-draft", "0", "--lookup-max-t", "0"]
+    is_hy4 = bool((exe and hy4_kind.is_hy4_exe(exe)) or "--engram" in raw)
+    if is_hy4:
+        out += ["--draft", "off"]
+        return out
+    is_other_engine = bool(exe and (
+        ling32_kind.is_ling32_exe(exe)
+        or nemochonk_kind.is_nemochonk_exe(exe)
+        or muse_kind.is_muse_exe(exe)
+        or dsv41_kind.is_dsv41_exe(exe)
+        or inkling_kind.is_inkling_exe(exe)
+    ))
+    if is_other_engine:
+        return out
+    out += ["--spec", "2", "--suffix-draft", "0"]
     return out
 
 
@@ -2685,15 +2754,16 @@ class StrataEngine:
         return max(1, len(prompt) - best)
 
     def _take_control(self, cancel, plen: int, after_epoch: int | None = None, new: bool = False, prompt=None,
-                      arrival=None):
+                      arrival=None, text_ids=None):
         """Waits for the control lines (one prompt read at a time), yielding None heartbeats; False when cancelled.
         `after_epoch`: a request whose read gave way lets the requests waiting then go first.
         `new`: the request's first admission, including retries with the original `arrival` until it gets a slot.
+        `text_ids`: the prompt when a slot's K/V can serve its start (None: read whole, `_waiter_reads`).
         S4 (#11324 / #11411): tracks unread token count for yield decisions and enforces FIFO arrival order in _admit_next."""
         # A read returning after a give-way keeps its slot. A retry after finding no slot does not.
         parked = after_epoch is not None
         unread = self._unread_tokens(prompt, plen) if prompt is not None else int(plen)
-        entry = [unread, time.monotonic() if arrival is None else arrival, new, prompt, cancel, parked]
+        entry = [unread, time.monotonic() if arrival is None else arrival, new, prompt, cancel, parked, text_ids]
         with self.slot_cv:
             self.waiting += 1
             self.wait_lens.append(entry)
@@ -2969,13 +3039,42 @@ class StrataEngine:
                                                     self.slot_used[b]))
             return 0
 
-    def _shorter_waiting(self, plen: int) -> bool:
-        """Give way to a prompt at most half as long that can use a slot (#656, #9741)."""
+    def _reads_in_slot(self, slot: int, ids: list[int]) -> int:
+        """The tokens of `ids` a BGEN into this slot reads: all but the start it holds (the caller holds slot_cv)."""
+        if self._is_glimmer_engine():
+            return len(ids)     # strata-glimmer does not go on from what the slot itself holds
+        return len(ids) - self._slot_prefix(slot, ids, {})
+
+    def _waiter_reads(self, entry, reader=None) -> int:
+        """The prompt tokens a waiting request would read if it were let in now (the caller holds slot_cv). The slot is
+        chosen as its admission chooses it, on what is free at this moment. `reader`: the prompt of a solo read that
+        would give way; its part takes a slot first."""
+        length = entry[0]
+        request = entry[4]
+        parked = entry[5]
+        ids = entry[6] if len(entry) > 6 else None
+        if ids is None or parked or getattr(request, "_strata_preslot", None) is not None:
+            return length
+        first = self.pick_slot(reader) if reader is not None else None
+        if reader is not None and first is None:
+            return length
+        if first is not None:
+            self.slot_busy[first] = True
+        try:
+            slot = self.pick_slot(ids)
+            return length if slot is None else self._reads_in_slot(slot, ids)
+        finally:
+            if first is not None:
+                self.slot_busy[first] = False
+
+    def _shorter_waiting(self, plen: int, reader=None) -> bool:
+        """Give way to a waiting request that reads at most half as many tokens as this one (`plen`) and can use a slot
+        (#656, #9741, #11324). The next turn of a conversation counts with what is new in it, not with its history."""
         with self.slot_cv:
             # Parking this read won't free a slot. A coalesced follower can be assigned one while waiting.
             free = not all(self.slot_busy)
-            return any(length * 2 <= plen and (free or parked or getattr(request, "_strata_preslot", None) is not None)
-                       for length, _, _, _, request, parked in self.wait_lens)
+            return any((free or e[5] or getattr(e[4], "_strata_preslot", None) is not None)
+                       and (e[0] * 2 <= plen or self._waiter_reads(e, reader) * 2 <= plen) for e in self.wait_lens)
 
     def generate_batched(self, ids, max_new, sampling, cancel, embeddings=None):
         """--batch.  Alone (no slot busy, nobody waiting): the solo path (GEN, with drafts: the fastest stream)
@@ -3027,7 +3126,8 @@ class StrataEngine:
         yielded_legs = []    # prompt reads that gave way before producing output
         arrival = time.monotonic()
         ok = yield from self._take_control(cancel, len(prompt), new=True, arrival=arrival,
-                                           prompt=prompt if (not embeddings and not getattr(self, "muse_engine", False)) else None)
+                                           prompt=prompt if (not embeddings and not getattr(self, "muse_engine", False)) else None,
+                                           text_ids=None if embeddings else prompt)
         if not ok:
             self._release_preslot(cancel)
             return
@@ -3036,6 +3136,7 @@ class StrataEngine:
         #                                                 of the old process must never read (or answer on) the new ones
         btrace("ctl acquired")
         slot, gen0, reserved = None, None, None
+        reads = len(prompt)     # the tokens its read is worth when others wait (`_shorter_waiting`)
         pre = getattr(cancel, "_strata_preslot", None)
         if pre is not None:                             # STRATA_COALESCE_PREFILL: a request before this one read the prompt into this slot
             slot, cancel._strata_preslot = pre, None
@@ -3049,7 +3150,7 @@ class StrataEngine:
         try:
             while True:   # a request in a slot that is left alone goes back to the solo path
                 if not holding:
-                    ok = yield from self._take_control(cancel, len(prompt))
+                    ok = yield from self._take_control(cancel, len(prompt), text_ids=None if embeddings else prompt)
                     if not ok:
                         return
                     holding, born = True, self.gen                  # (the engine it now has the control lines of)
@@ -3131,7 +3232,7 @@ class StrataEngine:
                         done_tok = self.progress[0] if isinstance(self.progress, tuple) and self.progress else 0
                         remaining_unread = max(1, len(prompt) - done_tok)
                         if (self._supports_byield() and reserved is None and not out and not embeddings
-                                and yields < self.YIELDS_MAX and self._shorter_waiting(remaining_unread)):
+                                and yields < self.YIELDS_MAX and self._shorter_waiting(remaining_unread, reader=prompt)):
                             with self.slot_cv:          # the slot the part read will wait in
                                 reserved = self.pick_slot(prompt)
                                 if reserved is not None:
@@ -3202,6 +3303,7 @@ class StrataEngine:
                             with self.slot_cv:
                                 slot = self.pick_slot(prompt, patience_until=patience)
                                 if slot is not None:
+                                    reads = len(prompt) if embeddings else self._reads_in_slot(slot, prompt)
                                     self.slot_busy[slot] = True
                                     self.slot_claims.add(slot)
                                     if admit_wait:
@@ -3239,7 +3341,8 @@ class StrataEngine:
                             if cancel.is_set():
                                 return
                             if not holding:
-                                ok = yield from self._take_control(cancel, len(prompt), new=arrival is not None, arrival=arrival)
+                                ok = yield from self._take_control(cancel, len(prompt), new=arrival is not None, arrival=arrival,
+                                                                   text_ids=None if embeddings else prompt)
                                 if not ok:
                                     return
                                 holding, born = True, self.gen
@@ -3311,7 +3414,7 @@ class StrataEngine:
                     def ask():        # as give_way above, for the slot this admission reads into
                         nonlocal asked
                         if (self._supports_byield() and not asked and not embeddings and yields < self.YIELDS_MAX and
-                                self._shorter_waiting(len(prompt))):
+                                self._shorter_waiting(reads)):
                             self._send_for(born, f"BYIELD {slot}")
                             asked = True
 
@@ -5237,13 +5340,20 @@ def nodraft_retry_args(cfg: dict, exe: str | None, extra: list[str] | None = Non
     was not Auto (the person named a drafter: that start fails with the engine's reason), when the first start has no drafter anyway, or when nothing differs."""
     if hy4_kind.is_hy4(cfg) or inkling_kind.is_inkling(cfg) or ling32_kind.is_ling32(cfg) or nemochonk_kind.is_nemochonk(cfg) or muse_kind.is_muse(cfg) or dsv41_kind.is_dsv41(cfg):
         return None
-    if drafting.normalize(cfg.get("drafting")) != "auto" or "args" not in cfg or drafting.q4_lite_draft_mode(cfg) == "dflash2":
+    is_q4 = qwen4_kind.is_qwen4(cfg)
+    auto_ok = drafting.normalize(cfg.get("drafting")) == "auto" or (is_q4 and qwen4_kind.mtp_auto_asked(cfg))
+    if not auto_ok or "args" not in cfg or drafting.q4_lite_draft_mode(cfg) == "dflash2":
         return None
     try:
         first = engine_args(cfg, exe, announce=False)
         if "--draft" not in first and "--mtp" not in first:
             return None
-        alt = engine_args({**cfg, "drafting": "off"}, exe, announce=False) + list(extra or [])
+        off_cfg = {**cfg, "drafting": "off"}
+        if is_q4:
+            from strata_control import qwen4_family
+            off_cfg["mtp"] = False
+            off_cfg[qwen4_family.MTP_MODE_KEY] = "off"
+        alt = engine_args(off_cfg, exe, announce=False) + list(extra or [])
     except Exception:                                  # noqa: BLE001 - a retry that cannot be worked out is no retry
         return None
     return alt if alt != first + list(extra or []) else None
@@ -5403,7 +5513,9 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     args = conversation_cache_min_tokens_args(args, exe or cfg.get("exe"))
     if qwen4_kind.is_qwen4(cfg):                            # #8413: a Windows PC keeps RAM free from the parked conversations too (the GGUF build's engine; any other start is as it was)
         engine_exe = exe or cfg.get("exe")
-        args = qwen4_kind.ram_floor_args(cfg, args, takes_flag=(lambda flag: engine_has_text(engine_exe, flag.encode())) if engine_exe else None)
+        _takes = (lambda flag: engine_has_text(engine_exe, flag.encode())) if engine_exe else None
+        args = qwen4_kind.ram_floor_args(cfg, args, takes_flag=_takes)
+        args = qwen4_kind.conversation_spill_args(cfg, args, takes_flag=_takes)
     args = conversation_cache_budget_args(args, exe or cfg.get("exe"), announce, cwd=cfg.get("cwd"))
     return draft_costs_args(cfg, learned_profile_args(cfg, args), exe or cfg.get("exe"))
 
@@ -6206,7 +6318,7 @@ class Service:
         self.config_effort = None                     # #1641: the config's "reasoning_effort": the level for requests with none
         self.config_output_cap = None                 # the config's "max_tokens": the cap a request that asks for none gets, and /v1/models' limit.output
         self.keep_awake = None                        # #1727 (opt-in): serve.keepawake.KeepAwake, the config's "prevent_sleep"
-        self.fifo = threading.Lock()
+        self.fifo = FifoLock()                        # the engine's single turn, in arrival order
         self.slot_save_path = None                    # --slot-save-path: /slots/0?action=save|restore (off when None)
         self.embeddings = threading.local()           # the current request's image embeddings file (GENI)
         self.api_key = ""                              # when set, /v1/* needs it (Bearer or x-api-key)
@@ -6546,13 +6658,14 @@ class Service:
             with self.fifo:
                 yield
             return
+        since = time.perf_counter()
         while True:
             if cancel is not None and cancel.is_set():
                 raise QueueCancelled("the client disconnected while waiting for the engine")
             left = deadline - time.monotonic()
             if left <= 0:
                 raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
-            if self.fifo.acquire(timeout=min(0.1, left)):
+            if self.fifo.acquire(timeout=min(0.1, left), since=since):
                 break
         try:
             if cancel is not None and cancel.is_set():
@@ -7041,11 +7154,13 @@ class Service:
         info = getattr(eng, "info", None) or {}
         last_log = self._engine_last_words() if hasattr(self, "_engine_last_words") else str(getattr(eng, "last_err", "") or "")
         spawn = getattr(eng, "spawn", None)
-        env_map = spawn[3] if isinstance(spawn, tuple) and len(spawn) > 3 and isinstance(spawn[3], dict) else {}
+        env_idx = _spawn_env_index(spawn) if isinstance(spawn, tuple) else -1
+        env_map = spawn[env_idx] if env_idx >= 0 and isinstance(spawn[env_idx], dict) else {}
         switches = " ".join(f"{k}={v}" for k, v in sorted(env_map.items()) if k.startswith("STRATA_"))[:240]
+        launcher_archs = getattr(self, "_launcher_archs", None) or ()
         record = {
             "engine": info.get("version") or getattr(eng, "exe", None) or "unknown",
-            "card": info.get("gpu") or info.get("arch") or getattr(self, "backend", None) or "unknown",
+            "card": info.get("gpu") or info.get("arch") or (launcher_archs[0] if launcher_archs else None) or getattr(self, "backend", None) or "unknown",
             "driver": info.get("driver") or "unknown",
             "file": getattr(eng, "model_path", None) or "unknown",
             "exit_code": code,
@@ -7065,7 +7180,7 @@ class Service:
         return len(times)
 
     def _apply_cautious_fallback(self, deaths_24h: int, *, archs=None) -> dict | None:
-        """A15: on 2nd death in 24h, switch spawn env/args to per-arch cautious preset (or no-drafts if card has no preset);
+        """A15/F1: on 2nd death in 24h, switch spawn env/args to per-arch cautious preset (or no-drafts if card has no preset);
         on 3rd+ death, escalate to stage 2 preset AND disable drafts."""
         if deaths_24h < 2:
             return None
@@ -7075,19 +7190,19 @@ class Service:
             return None
         if archs is None:
             info = getattr(eng, "info", None) or {}
-            a = info.get("arch") or info.get("archs") or ()
+            a = info.get("arch") or info.get("archs") or getattr(self, "_launcher_archs", None) or ()
             archs = [a] if isinstance(a, str) else list(a or ())
         stage = 1 if deaths_24h == 2 else 2
         cautious_env = cautious_env_for_arch(archs, stage=stage)
         drop_drafts = (not cautious_env) or (deaths_24h >= 3)
         parts = list(spawn)
         if drop_drafts and isinstance(parts[1], list):
-            parts[1] = strip_draft_args(parts[1])
+            parts[1] = strip_draft_args(parts[1], exe=str(parts[0]) if parts[0] else None, backend=getattr(self, "backend", None))
         if cautious_env:
-            if len(parts) > 3 and isinstance(parts[3], dict):
-                parts[3] = {**parts[3], **cautious_env}
-            elif len(parts) > 3:
-                parts[3] = dict(cautious_env)
+            env_idx = _spawn_env_index(parts)
+            if env_idx >= 0:
+                base_env = parts[env_idx] if isinstance(parts[env_idx], dict) else {}
+                parts[env_idx] = {**base_env, **cautious_env}
         eng.spawn = tuple(parts)
         state = {"level": stage, "deaths_24h": deaths_24h, "env": dict(cautious_env), "no_drafts": bool(drop_drafts)}
         self.cautious_state = state
@@ -7133,8 +7248,9 @@ class Service:
             if isinstance(spawn, tuple) and len(spawn) >= 1:
                 parts = list(spawn)
                 parts[0] = old_exe
-                if len(parts) > 3 and isinstance(parts[3], dict):
-                    parts[3] = _env_after_rollback(parts[3], res.get("from_folder"), Path(old_exe).parent)
+                env_idx = _spawn_env_index(parts)
+                if env_idx >= 0 and isinstance(parts[env_idx], dict):
+                    parts[env_idx] = _env_after_rollback(parts[env_idx], res.get("from_folder"), Path(old_exe).parent)
                 eng.spawn = tuple(parts)
             if hasattr(eng, "exe"):
                 eng.exe = old_exe
@@ -7592,11 +7708,16 @@ class Service:
                     print(f"[strata] idle unload: {e}", flush=True)
         threading.Thread(target=loop, daemon=True).start()
 
-    # ---- Z1: idle 2s speculative warmup of last client's system prompt + formatted history ----
+    # ---- Z1: idle 2s speculative warmup of last client's system prompt + formatted history (fresh engine start ONLY, F2) ----
     def record_warmup_prompt(self, prompt_ids: list[int] | tuple[int, ...] | None) -> None:
-        """Z1: remember the last client's system prompt + formatted history tokens for idle speculative warmup."""
+        """Z1/F2: remember the last client's prompt tokens for fresh-engine warmup after a restart/reload,
+        and mark the current engine generation as having served a real turn so idle warmup NEVER replays the
+        prompt without the assistant's reply and wipes the live KV state."""
         if prompt_ids and len(prompt_ids) >= 16:
             self._last_warmup_prompt = list(prompt_ids)
+        eng = getattr(self, "engine", None)
+        if eng is not None:
+            self._last_real_turn_gen = getattr(eng, "gen", 0)
 
     def _cancel_idle_warmup(self) -> None:
         """Z1: immediately cancel any in-flight speculative warmup when a real request arrives."""
@@ -7605,15 +7726,19 @@ class Service:
             ev.set()
 
     def _run_idle_warmup_once(self, *, now: float | None = None) -> str:
-        """Z1: if idle >= idle_warmup_s with a remembered prompt not yet warmed on this engine generation,
-        run a cancellable 4-token speculative warmup to prefill system prompt + history and warm decode kernels."""
+        """Z1/F2: if idle >= idle_warmup_s on a FRESH engine generation (never after a completed turn on this
+        engine generation), run a cancellable 4-token speculative warmup once to warm decode kernels."""
         if not getattr(self, "idle_warmup_enabled", False) or getattr(self, "idle_warmup_s", 0.0) <= 0:
             return "disabled"
         prompt = getattr(self, "_last_warmup_prompt", None)
         if not prompt or not self.loaded():
             return "nothing"
         cur_gen = getattr(self.engine, "gen", 0)
-        if getattr(self, "_last_warmup_gen", None) == cur_gen and getattr(self, "_last_warmed_len", None) == len(prompt):
+        # F2: NEVER replay the previous prompt on an engine generation that already served a real turn
+        # (doing so rolls the engine's KV state back to before the assistant's reply and drops the reply!).
+        if getattr(self, "_last_real_turn_gen", None) == cur_gen:
+            return "already_warm"
+        if getattr(self, "_last_warmup_gen", None) == cur_gen:
             return "already_warm"
         t_now = time.time() if now is None else now
         if t_now - (getattr(self, "last_request_at", 0.0) or 0.0) < self.idle_warmup_s:
@@ -7628,6 +7753,8 @@ class Service:
         try:
             if not self.loaded() or cancel.is_set():
                 return "cancelled"
+            if getattr(self, "_last_real_turn_gen", None) == cur_gen:
+                return "already_warm"
             gen = self.engine.generate(list(prompt), 4, {"temperature": 0.0}, cancel)
             for _ in gen:
                 if cancel.is_set():
@@ -8221,7 +8348,8 @@ class Service:
         if cancel is None:
             self.fifo.acquire()
         else:
-            while not self.fifo.acquire(timeout=0.25):
+            since = time.perf_counter()                 # its place in line, kept between two tries
+            while not self.fifo.acquire(timeout=0.25, since=since):
                 if cancel.is_set():
                     raise ClientGone()
         try:
@@ -9114,7 +9242,7 @@ class Service:
                     left = deadline - time.monotonic() if deadline is not None else QUEUE_BEAT_S
                     if left <= 0:
                         raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
-                    got = self.fifo.acquire(timeout=min(QUEUE_BEAT_S, left))
+                    got = self.fifo.acquire(timeout=min(QUEUE_BEAT_S, left), since=waiting)     # keeps its place between two beats
                     if got:
                         if cancel.is_set():
                             self.fifo.release()
@@ -13768,6 +13896,12 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         svc.model_arch = cfg.get("arch") or "qwen4exp"
         svc._engine_shape = _shape_of_config(getattr(engine, "_rolled_back_cfg", cfg), getattr(engine, "exe", exe))
         svc._component_exe_ref = cfg.get("_component_exe_ref")
+        _l_archs = _launcher_gpu_archs(cfg)
+        if _l_archs:
+            svc._launcher_archs = list(_l_archs)
+            if isinstance(getattr(engine, "info", None), dict):
+                engine.info.setdefault("archs", list(_l_archs))
+                engine.info.setdefault("arch", _l_archs[0])
         svc.set_family("hy4-flash" if svc.model_arch == "hy4-flash" else "hy4" if svc.hy4 else "inkling2" if svc.inkling else "ling32" if svc.ling32 else "nemochonk" if svc.nemochonk
                        else "muse" if svc.muse else "qwen4" if (qwen4_kind.is_qwen4(cfg) or getattr(svc.template, "_is_qwen4", False)) else None)
         if svc.hy4 and svc.family != "hy4-flash":

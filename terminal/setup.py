@@ -934,6 +934,7 @@ MS_UNAVAILABLE_REPOS.update({
 })
 MS_EXTRA_REPOS.update({
     dsv41_family.GSQ_REPO,                                       # #11924: 19/19 shards + companions verified on modelscope.cn
+    dsv41_family.OFFICIAL_REPO,                                  # #12187: DeepSeek-V4.1 official BF16 Engram shards on modelscope.cn
     inkling_family.STRATA_REPO,                                  # strata-engine/Inkling-2-Mini-Strata
     inkling_family.GSQ_REPO,                                     # ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF
     inkling_family.UNSLOTH_REPO,                                 # unsloth/Inkling-2-Mini-GGUF
@@ -14595,10 +14596,14 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
         # C4 (#11305/#10943): reuse / hard-link an existing pinned PLE table already on disk across model folders
         # so we never store a second 10.7-21.4 GB copy.
         _ple_want_name = files[ple_role][0].rsplit("/", 1)[-1]
+        _ple_want_size = int(files[ple_role][1] or 0) or None
+        _ple_want_kind = qwen4_family.gguf_ple_kind(model) if ple_role == "shard2" else qwen4_family.PLE_CHOICE_KIND.get(ple_choice)
         _ple_target = folder / _ple_want_name
         if not own and not qwen4_gguf_have(a, _ple_target, files[ple_role][1]):
             _ple_search = [folder, qwen4_strata_folder(a), data0 / "models" / qwen4_family.FAMILY]
-            _reused_ple = qwen4_family.find_reusable_ple_table(_ple_search, preferred_name=_ple_want_name)
+            _reused_ple = qwen4_family.find_reusable_ple_table(
+                _ple_search, preferred_kind=_ple_want_kind, preferred_name=_ple_want_name, want_size=_ple_want_size
+            )
             if _reused_ple is not None and _reused_ple.resolve() != _ple_target.resolve():
                 _linked = qwen4_family.link_or_use_ple(_reused_ple, _ple_target)
                 ok(f"reusing shared PLE table {_reused_ple.name} ({'hard-linked' if _linked == _ple_target else 'in-place'}, 0 extra GB)")
@@ -14680,7 +14685,8 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     spec_k = qwen4_fit.mtp_spec_k((gpu or {}).get("name"))                  # K = 3 on every card (Q4-SMALL's matrix), a per-card override in qwen4_fit.MTP_SPEC_BY_CARD
     args = qwen4_family.gguf_engine_args(trunk, shard2, pack=pack, profile=profile, vision=mmproj, loop=loop_path, ctx=ctx, kv=kv, vram_gb=None if unified else vram_gib, ram_gb=ram_gib, unified=unified, backend=backend, direct_native=(trunk == shard1 and use_direct_native))         # the MTP runtime is a config key, turned into --mtp <rt> --spec 4 --spec-min-p 0.5 (in place of --spec 2) at the start
     cfg = {"exe": engine_exe(eng), "args": args, "cwd": str(ROOT), "tokenizer": str(tokdir), "model_name": qwen4_family.model_key(model), "arch": fam["arch"],
-           "log": str(home() / f"strata-{tag.lower()}.log"), "lib_dirs": lib_dirs, "port": port, "drafting": "off",
+           "log": str(home() / f"strata-{tag.lower()}.log"), "lib_dirs": lib_dirs, "port": port,
+           "drafting": "off" if mtp_rt is None else ("mtp" if mtp_mode == "on" else "auto"),
            **qwen4_family.effort_keys(effort)}
     if backend != "cuda":
         cfg["backend"] = backend
@@ -14725,8 +14731,8 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
                 asked_vis != "cpu"
                 and (
                     asked_vis == "gpu"
-                    or (saved_vision is not None and saved_vision.get("gpu") is True)
-                    or (saved_vision is None and (unified or _vis_vram >= 24.0))
+                    or (asked_vis is None and saved_vision is not None and saved_vision.get("gpu") is True)
+                    or ((asked_vis in ("on", "auto") or (asked_vis is None and saved_vision is None)) and (unified or _vis_vram >= 24.0))
                 )
             )
         _asked_vt = getattr(a, "vision_tokens", None)
@@ -14753,6 +14759,8 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
         if sidecar_path is not None:
             cfg[qwen4_family.MTP_SIDECAR_CONFIG_KEY] = str(sidecar_path)
     cfg.update(qwen4_card_keys(a, gpu, multi=multi))
+    if isinstance(cfg.get("gpu"), list) and len(cfg["gpu"]) > 1:
+        ok(f"layer split across GPUs {', '.join(str(i) for i in cfg['gpu'])} ({cfg.get('layer_split', 'auto')})")
     if a.host:
         cfg["host"] = a.host
     if a.api_key:
@@ -15264,7 +15272,8 @@ def install_qwen4_metal(a, family, fam, gpu, port, adopted, *, model, ctx, tag, 
     if getattr(a, "kv", None):
         warn("--kv is not used on a Mac: its engine keeps the K/V cache in int8 whatever is asked")
     cfg = {"exe": engine_exe(eng), "args": qwen4_family.metal_engine_args(mp, ple_path, ctx, vision_ok, loop_path, model), "cwd": str(ROOT), "tokenizer": str(mp["pack"] / "tokenizer"), "model_name": qwen4_family.model_key(model),
-           "arch": fam["arch"], "log": str(home() / f"strata-{tag.lower()}.log"), "lib_dirs": lib_dirs, "port": port, "drafting": "off", "backend": "metal", "env": dict(qwen4_family.METAL_ENV),
+           "arch": fam["arch"], "log": str(home() / f"strata-{tag.lower()}.log"), "lib_dirs": lib_dirs, "port": port,
+           "drafting": "off" if not mtp_ok else ("mtp" if mtp_mode == "on" else "auto"), "backend": "metal", "env": dict(qwen4_family.METAL_ENV),
            **qwen4_family.effort_keys(effort)}
     if mtp_ok:
         cfg[qwen4_family.MTP_CONFIG_KEY] = str(mtp_rt_out)
@@ -15789,7 +15798,7 @@ def install_qwen4_main(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
         "log": str(home() / f"strata-{tag.lower()}.log"),
         "lib_dirs": lib_dirs,
         "port": port,
-        "drafting": "off",
+        "drafting": "off" if not mtp_ok else ("mtp" if qwen4_explicit_mtp(a, mtp_mode) else "auto"),
         "env": dict(qwen4_family.MAIN_ENV),
         **qwen4_family.effort_keys(effort),
     }
@@ -15867,7 +15876,8 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
     multi_cards = _multi_gpu_cards(multi, gpu, hip, amd) if not unified else []
     named_multi = bool(getattr(a, "gpus", None) or getattr(a, "_roles", None))
     vram_gib, multi_cards = qwen4_multi_vram_gib(multi_cards, vram_gib, named=named_multi)
-    q4_multi = [int(c["index"]) for c in multi_cards] if len(multi_cards) > 1 else None
+    q4_multi_cards = multi_cards if len(multi_cards) > 1 else None
+    q4_multi = [int(c["index"]) for c in multi_cards] if q4_multi_cards else None
     if q4_multi:
         say(f"  Multi-GPU pool: {len(multi_cards)} cards ({', '.join(str(i) for i in q4_multi)}), effective VRAM ~{vram_gib:.1f} GiB.")
     vision = qwen4_vision_wanted(a)
@@ -15906,8 +15916,8 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
             tier_lines = [f"{r['build']:9s} {qwen4_family.BUILD_ABOUT[r['build']]}; download {r['download_gb']:.0f} GB   <- {qwen4_fit.MODE_WORDS[r['mode']]}"
                           + ("   (recommended)" if r["recommended"] else "") + (f"   {qwen4_family.INTEL_TIER_NOTE}" if backend == "sycl" else "") for r in menu_rows]
             gguf_menu = [g for g in qwen4_family.GGUF_BUILDS if not qwen4_family.gsq_hidden(g, backend)]          # (a GSQ-RCO build only where the engine holds its types)
-            gguf_lines = [f"{g:9s} {qwen4_family.build_about(g, backend)}; download about {qwen4_gguf_download_gb(build=g):.0f} GB" + ("   (recommended)" if backend == "sycl" and g == rec["build"] else "")
-                          for g in gguf_menu]                                           # Unsloth's and ISTA-DASLab's quants are offered, never recommended (except on Intel Arc, where UD-Q4_K_XL is)
+            gguf_lines = [f"{g:9s} {qwen4_family.build_about(g, backend)}; download about {qwen4_gguf_download_gb(build=g):.0f} GB" + ("   (recommended)" if g == rec["build"] else "")
+                          for g in gguf_menu]                                           # Unsloth's and ISTA-DASLab's quants are offered, never recommended (except on Intel Arc, or 16 GB Mac F23)
             menu = (gguf_menu + tier_menu) if backend == "sycl" else (tier_menu + gguf_menu)          # Intel Arc: the UD builds first, the tiers after as options
             lines = (gguf_lines + tier_lines) if backend == "sycl" else (tier_lines + gguf_lines)
             for i, line in enumerate(lines, 1):
@@ -15960,7 +15970,7 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
     own = bool(getattr(a, "gguf_dir", None))
     if qwen4_family.is_gguf_build(model):              # the fourth build: Unsloth's GGUF, prepared at install (its own steps 2-7 below)
         return install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, model=model, ctx=ctx, tag=tag, folder=folder, own=own, backend=backend, vram_gib=vram_gib, ram_gib=ram_gib,
-                                  unified=unified, vision=vision, mtp_mode=mtp_mode, effort=effort, loop_on=loop_on, ple_asked=ple_asked, kv=kv, multi=q4_multi)
+                                  unified=unified, vision=vision, mtp_mode=mtp_mode, effort=effort, loop_on=loop_on, ple_asked=ple_asked, kv=kv, multi=q4_multi_cards)
     if qwen4_family.uses_metal_converter(model, backend):         # a .strata tier on a Mac: converted at install, runs on `strata` (Q4-METAL's flow: install_qwen4_metal)
         return install_qwen4_metal(a, family, fam, gpu, port, adopted, model=model, ctx=ctx, tag=tag, folder=folder, own=own, vram_gib=vram_gib, ram_gib=ram_gib, unified=unified, mtp_mode=mtp_mode,
                                    effort=effort, ple_asked=ple_asked, kv=kv, vision=vision, loop_on=loop_on)
@@ -15968,7 +15978,7 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
     tier_bytes = tier_now.stat().st_size if (tier_now is not None and tier_now.is_file()) else None
     if qwen4_family.uses_main_converter(model, backend, vram_gib=0.0 if unified else vram_gib, ctx=ctx, model_bytes=tier_bytes, ram_gib=ram_gib, pictures=vision):          # a .strata tier on CUDA/SYCL main `strata` (STRATA_QWEN4_ON_MAIN=1/0 forces; else the default rule: it does not fit the card and the engine declares strata_on_main): falls back cleanly to strata-q4-lite when disk is short
         return install_qwen4_main(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, model=model, ctx=ctx, tag=tag, folder=folder, own=own, backend=backend, vram_gib=vram_gib,
-                                  ram_gib=ram_gib, unified=unified, mtp_mode=mtp_mode, effort=effort, ple_asked=ple_asked, kv=kv, vision=vision, loop_on=loop_on, multi=q4_multi)
+                                  ram_gib=ram_gib, unified=unified, mtp_mode=mtp_mode, effort=effort, ple_asked=ple_asked, kv=kv, vision=vision, loop_on=loop_on, multi=q4_multi_cards)
     fail(f"{fam['title']} {model} has no engine for this card ({backend})", "the .strata builds run on NVIDIA, AMD, Intel Arc and Apple GPUs")      # (0.2.34: the standalone strata-q4-lite install that stood here is gone; no route reached it)
 
 

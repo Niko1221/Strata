@@ -2059,6 +2059,26 @@ def vocab_ids_fit(path: Path, n_vocab: int | None = None) -> bool:
     return min(ids) >= 0 and max(ids) < (n_vocab or PACK_TARGET["vocab"])
 
 
+def locale_unsupported_script(signals: dict[str, list[str]] | None = None) -> bool:
+    """F7/D1: True when the computer's primary UI language is a real non-English script that none of Strata's
+    short draft vocabularies cover (e.g. Thai, Hindi, Hebrew, Greek), so MTP should score the full vocab instead
+    of restricting to an English/CJK shortlist."""
+    try:
+        sig = signals if signals is not None else computer_language_signals()
+    except Exception:  # noqa: BLE001
+        return False
+    ui = list((sig or {}).get("ui") or ())
+    if not ui:
+        return False
+    first = str(ui[0] or "").strip().lower()
+    if not first or first in ("c", "posix") or first.startswith(("c.", "posix.")):
+        return False
+    if script_of_language(first):
+        return False
+    lang = first.replace("_", "-").split(".", 1)[0].split("@", 1)[0].split("-", 1)[0]
+    return bool(lang) and lang != "en"
+
+
 def auto_vocab(cfg: dict, args: list[str], current: Path | None, form: str | None, data_dir: str | Path | None = None,
                signals: dict[str, list[str]] | None = None, pack: str | Path | None = None) -> tuple[Path | None, str]:
     """(file, line) for a DFlash2 start: the draft vocabulary file and one log line saying which and why. The person's own choice always wins and is kept as it was: ``draft_vocab`` saved in the run config (setup

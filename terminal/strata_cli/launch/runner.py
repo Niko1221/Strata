@@ -1147,6 +1147,9 @@ def carry_settings(cfg: dict, prev: dict | None, effort_asked: bool = False, bas
         if key == "lazy_load" and prev[key] and cfg.get("vision"):
             continue                                         # lazy loading is text-only; the page itself refuses it for a picture model
         cfg[key] = prev[key]
+    # #11947: a hand-edited server setting with no Settings-view control.
+    if isinstance(prev.get("think_eos_ban"), bool):
+        cfg["think_eos_ban"] = prev["think_eos_ban"]
     if not effort_asked and not effort_moved(prev, base):    # this launch says nothing about the thinking level: the one the last start ran with stays (unless the installed config's level was changed since, #8146)
         for key in EFFORT_KEYS:
             if key in prev and not untouched_default(key):
@@ -1195,11 +1198,14 @@ def dmtp5_default_note(base: dict, cfg: dict, s: S.LaunchSettings, dmtp5_default
 
 
 def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str], log: str | None = None, gpus: "list[int] | dict | None" = None,
-                  prev: dict | None = None, defaults: dict | None = None, expert_skip_ok: bool = False, dmtp5_default: bool = False, dmtp5_allowed: bool = True) -> dict:
+                  prev: dict | None = None, defaults: dict | None = None, expert_skip_ok: bool = False, dmtp5_default: bool = False, dmtp5_allowed: bool = True,
+                  extra: dict[str, str] | None = None) -> dict:
     """The private run config of this launch: the installed one plus the choices that are not setup's (host, port, key, cards, advanced).
     `prev` is the config this launch wrote last time: its calibrated values, hand edits and the values the Settings view
     saved (serve/runconfig.py, carry_settings) are kept (strata_control/arg_layers.py: explicit launch values, then
-    persisted overrides, then calibrated values, then Auto)."""
+    persisted overrides, then calibrated values, then Auto). `extra`: the Advanced entries to apply (Runner.build_config
+    passes the --set names it kept — the ones the engine's flag list does not have are dropped there, never fabricated
+    into engine flags); None: everything the person saved."""
     from strata_control import arg_layers, tune_knobs
     cfg = json.loads(json.dumps(base))
     cfg["host"] = acc.host_for(s.access, s.listen)
@@ -1289,7 +1295,7 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
         elif "--prompt-cache-spread" not in cfg["args"]:
             cfg["args"] = [*cfg["args"], "--prompt-cache-spread"]
     word_flags = S.WORD_VALUE_FLAGS
-    extra = s.extra
+    extra = s.extra if extra is None else extra
     if is_ling32:                                            # --thinking is serve's (the chat template's switch), the rest are the engine's flags (strata_control/ling32_fit.py tier_args)
         from strata_control import ling32_fit
         if s.thinking:
@@ -3435,6 +3441,21 @@ class Runner:
             self.key_written = True
             self.emit("config", self.key_written_notice, None, level="warn")
 
+    def _set_flag_surface(self, base: dict) -> list[str] | None:
+        """The engine's own flag list for this launch's run config — the read `strata tune` uses (params.flag_list) — or None when the config
+        names no engine or its list cannot be read here: then no --set name is checked (the engine's own "unknown argument" error stays the
+        backstop)."""
+        ref = base.get("exe")
+        if not ref:
+            return None
+        from strata_control import engine_component as ec
+        from strata_cli.launch import params
+        try:
+            exe = ec.expand(str(ref), base, full=False) if ec.is_reference(ref) else str(ref)
+        except Exception:                                    # noqa: BLE001  a missing or unreadable engine means no check, never a refusal to start
+            return None
+        return params.flag_list(exe)
+
     def build_config(self, base_path: Path) -> Path:
         from strata_control import tune_knobs
         base = read_config(base_path)
@@ -3452,11 +3473,23 @@ class Runner:
         for note in notes:
             self.emit("config", note, None, level="warn")
         nm_mtp = S.nemochonk_mtp_choice(self.s)
+        # The documented `--set` promise: unknown names get a warning, not a refusal. A name the engine's own list does not have
+        # would be fabricated into an engine flag it does not know ("unknown argument" at start): say it, name it, and drop it
+        # before the engine arguments are built. Only the names --set and the Advanced screen supplied are checked; Strata's
+        # own flags for the family and the server options ride on.
+        extra, set_notes = self.s.extra, []
+        if self.s.set_keys:
+            extra, set_notes = S.split_set_flags(self.s.extra, self.s.set_keys, self._set_flag_surface(base),
+                                                 frozenset(SERVER_CONFIG_OPTIONS))
+        for note in set_notes:
+            self.notices.append(note)
+            self.emit("config", note, None, level="warn")
         cfg = derive_config(base, self.s, bool_flags=tune_knobs.BOOL_FLAGS,
                             log=str(launch_dir() / f"{self.name}.engine.log"), gpus=cards_for_launch(self.s, self.catalog, base=base),
                             prev=previous, defaults=defaults, expert_skip_ok=S.expert_skip_applies(self.s, self.catalog.computer()),
                             dmtp5_default=self.is_nemochonk() and self.nemochonk_dmtp5_default(base),
-                            dmtp5_allowed=(not self.is_nemochonk()) or nm_mtp != "on" or self.nemochonk_drafts_here(base))
+                            dmtp5_allowed=(not self.is_nemochonk()) or nm_mtp != "on" or self.nemochonk_drafts_here(base),
+                            extra=extra)
         if self.is_nemochonk():
             if nm_mtp == "on" and not self.nemochonk_drafts_here(base):
                 from strata_control import nemochonk_family as _NF2
