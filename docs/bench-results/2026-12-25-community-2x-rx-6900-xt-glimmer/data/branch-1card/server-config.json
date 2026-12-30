@@ -1,0 +1,28 @@
+{
+ "args": [
+  "--model",
+  "MODELS/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf",
+  "--draft",
+  "MODELS/dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf",
+  "--ctx",
+  "131072",
+  "--parallel",
+  "1",
+  "--gpus",
+  "1",
+  "--kv",
+  "q8_0",
+  "--draft-k",
+  "7"
+ ],
+ "env": {
+  "DEBUG_HIP_GRAPH_SEGMENT_SCHEDULING": "0",
+  "STRATA_GLIMMER_I8_PREFILL": "2",
+  "STRATA_GLIMMER_PA_RDNA2": "2",
+  "STRATA_GLIMMER_DP": "0",
+  "STRATA_GLIMMER_TP": "0"
+ },
+ "gpu": 0,
+ "drafting": "dflash2",
+ "family": "glimmer"
+}
