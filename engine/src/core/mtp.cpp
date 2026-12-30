@@ -3043,7 +3043,13 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     {
         if (strata::spec::mtp_conf_tau_env() > 0.0f || strata::spec::mtp_stoch_tau_env() > 0.0f)
             strata::spec::mtp_round_cum_tau() = 0.0f;
+#if defined(STRATA_Q4_LITE)
+        // #12415 (#12372, #12423): the Metal window owns the previous verify rows. A lookup can accept
+        // more rows than this drafter can predict; max_t_ still caps the output below.
+        if (T < 1 || T > strata::kernels::kWindowMaxT || a < 0 || a >= T) { err = "mtp: draft arguments out of range"; return false; }
+#else
         if (T < 1 || T > max_t_ || a < 0 || a >= T) { err = "mtp: draft arguments out of range"; return false; }
+#endif
         const int max_steps = (int) std::min<int64_t>(std::min(max_t_ - 1, max_drafts_), (int64_t) 1 << 30);
         const Clock::time_point t0 = Clock::now();
         int n = 0;
@@ -3367,6 +3373,11 @@ bool MtpDrafter::draft_long(int T, const int32_t* tokens, int64_t p, int a, int3
         err = "mtp: draft arguments out of range";
         return false;
     }
+#if defined(STRATA_GPU_METAL) && defined(STRATA_Q4_LITE)
+    // #12415 (#12372, #12423): Metal catches up directly from Window::R_, including row a. There is
+    // no separate CUDA-style residual buffer to bind or stage here.
+    return draft(a + 1, tokens, p, a, drafts, err, probs, min_p, n_drafts, result);
+#else
     if (a < max_t_) return draft(std::min(T, max_t_), tokens, p, a, drafts, err, probs, min_p, n_drafts, result);
     // the window's rows: the bound buffer, or the rows draft() would stage from
     const float* rows = (src_R_ != nullptr && src_R_ != window_R_) ? src_R_ : window_R_;
@@ -3380,6 +3391,7 @@ bool MtpDrafter::draft_long(int T, const int32_t* tokens, int64_t p, int a, int3
     const bool ok = draft(1, tokens + a, p + a, 0, drafts, err, probs, min_p, n_drafts, result);
     src_R_ = saved;
     return ok;
+#endif
 }
 
 bool MtpDrafter::stage_source_R(int T, std::string& err) {
