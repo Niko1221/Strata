@@ -1044,6 +1044,14 @@ bool conversation_kv_restore_prefix_inplace(const ConversationKv& image, const Q
 // leaving [prefix_cells, long_tokens) of the live long conversation completely untouched in-place.
 bool conversation_session_zero_prefix(SessionState& s, const ModelGeometry& g, int64_t prefix_cells,
                                       void* stream, std::string& error) {
+#if defined(STRATA_GPU_METAL)
+    // The Metal window owns both the recurrent state and the K/V buffers.
+    // Its normal new-sequence reset clears the running state without touching
+    // K/V: each cell is written before use. This preserves the long suffix.
+    // The window's shared pointers are not cudaMemsetAsync allocations.
+    session_zero(s, g, nullptr, stream);
+    return true;
+#endif
     cudaStream_t cs = static_cast<cudaStream_t>(stream);
     if (s.gdn_state != nullptr && session_gdn_elastic_is_mapped(s)) {
         const size_t gdn_b = (size_t) s.gdn_alloc *
