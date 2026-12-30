@@ -100,6 +100,7 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"STRATA_PLE_COMPACT", "1"},
             {"STRATA_PLE_COPY_STREAM", "1"},
             {"STRATA_PF_FUSED_KQ", "1"},
+            {"STRATA_PF_FUSED_KQD", "1"},
             {"STRATA_PREFILL_CPU_SHARE_NT", "32"},
             {"STRATA_HC_BF16TC", "1"},
             {"STRATA_K256_CPASYNC", "1"},
@@ -143,18 +144,28 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
         }
 #endif
         if (!defaults026) {
-            t.push_back({"STRATA_RTX30_Q4", "1"});
             t.push_back({"STRATA_KQP_CUDA", "1"});
             t.push_back({"STRATA_KQP_CUDA_FAST", "1"});
             t.push_back({"STRATA_HC_BF16TC", "1"});
             t.push_back({"STRATA_K256_CPASYNC", "1"});
             // #10804: STRATA_PF_GEMM_W8A8=1 breaks 128K deep-context needle recall on sm_86 (4/5 vs 5/5); keep opt-in only.
+            t.push_back({"STRATA_PF_FUSE_COMBINE_WRITE", "1"});
+            t.push_back({"STRATA_PF_FUSE_INJECT", "1"});
             t.push_back({"STRATA_PA_I8_TR", "1"});
             t.push_back({"STRATA_DQ_FAST", "1"});
             t.push_back({"STRATA_Q8_V70", "1"});
             t.push_back({"STRATA_MMVQ_IL_86Q", "1"});
             t.push_back({"STRATA_ATTN_PF", "1"});
             t.push_back({"STRATA_UC_SWZ", "1"});
+            // D2 (v0.2.45): cost-aware adaptive MTP window (+2.6..+9.8% measured on Ampere sm_86).
+            t.push_back({"STRATA_SPEC_COST", "1"});
+#if defined(_WIN32)
+            // R3: bring Windows CUDA >=64-SM cards (RTX 3080/3090/A6000) to Linux GDN_TC parity (+4.4..+5.7%, R2 20/20 needles).
+            if (main_sm_count >= 64) {
+                t.push_back({"STRATA_GDN_TC", "1"});
+                t.push_back({"STRATA_GDN_CONVL2", "2"});
+            }
+#endif
             if (main_vram_bytes >= kVheadMinVramBytes) t.push_back({"STRATA_VHEAD_BITPLANE", "1"});
         }
         if (!defaults026 && adapt_fetch_default_card(major, minor, main_vram_bytes)) t.push_back({"STRATA_ADAPT_FETCH", "2"});
@@ -199,6 +210,9 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"STRATA_AD102_QSA", "1"},
             {"STRATA_AD102_OPT", "1"},
             {"STRATA_NV8211", "1"},
+            // D2 (v0.2.45): cost-aware adaptive MTP window (+1.3% s3, +5.3% vs s4_cost0) & 2-tier draft vocab (+4.3..+5.4%, 0 MiB VRAM) on sm_89 Ada.
+            {"STRATA_SPEC_COST", "1"},
+            {"STRATA_MTP_2TIER_VOCAB", "1"},
         };
 #ifdef STRATA_Q4_OPT
         if (strata::core::q4_opt_enabled()) {
@@ -207,6 +221,13 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
         }
 #endif
         if (main_vram_bytes >= kVheadMinVramBytes) t.push_back({"STRATA_VHEAD_BITPLANE", "1"});
+#if defined(_WIN32)
+        // R3: bring Windows CUDA >=64-SM Ada cards (RTX 4080/4090/L40S; excludes <64-SM 4060/4070) to Linux GDN_TC parity.
+        if (main_sm_count >= 64) {
+            t.push_back({"STRATA_GDN_TC", "1"});
+            t.push_back({"STRATA_GDN_CONVL2", "2"});
+        }
+#endif
         if (adapt_fetch_default_card(major, minor, main_vram_bytes)) t.push_back({"STRATA_ADAPT_FETCH", "2"});
         else if (main_vram_bytes > kAdaptFetchMaxVramBytes) t.push_back({"STRATA_VERIFY_DEVICE_HITS", "1"});
     } else if (ac == NvArchClass::Hopper) {
@@ -222,6 +243,8 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"STRATA_LFUSE", "1"},
             {"STRATA_PLE_COMPACT", "1"},
             {"STRATA_PLE_COPY_STREAM", "1"},
+            {"STRATA_PF_FUSED_KQ", "1"},
+            {"STRATA_PF_FUSED_KQD", "1"},
             {"STRATA_PREFILL_CPU_SHARE_NT", "32"},
             {"STRATA_HC_BF16TC", "1"},
             {"STRATA_K256_CPASYNC", "1"},
@@ -252,7 +275,6 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"STRATA_PLE_COPY_STREAM", "1"},
             {"STRATA_PF_FUSED_KQ", "1"},
             {"STRATA_PREFILL_CPU_SHARE_NT", "32"},
-            {"STRATA_PREFILL_NVFP4", "w4a4"},
             {"STRATA_HC_BF16TC", "1"},
             {"STRATA_K256_CPASYNC", "1"},
             {"STRATA_PF_GEMM_W8A8", "1"},
@@ -293,6 +315,11 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"STRATA_PA_I8_TR", "1"},
             {"STRATA_DQ_FAST", "1"},
             {"STRATA_NV8211", "1"},
+            {"STRATA_HC_Q8_FAST", "2"},
+            {"STRATA_MMVQ_WIDE_EXACT", "1"},
+            // D2 (v0.2.45): cost-aware adaptive MTP window (+2.6..+9.8%) & 2-tier draft vocab (+2.4..+3.6%) on sm_120.
+            {"STRATA_SPEC_COST", "1"},
+            {"STRATA_MTP_2TIER_VOCAB", "1"},
         };
         if (bw_big && main_vram_bytes > kAdaptFetchMaxVramBytes) {
             // BW_BIG (RTX 5090 / RTX PRO 6000, >= 160 SMs, > 16 GiB): Golden-36-verified MXFP8 prefill + fused combine-write + PDL.
@@ -305,7 +332,32 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             t.push_back({"STRATA_PF_DM16", "1"});
             t.push_back({"STRATA_PF_FUSE_COMBINE_WRITE", "1"});
             t.push_back({"STRATA_DF_PDL", "1"});
+            // Full-VRAM BW_BIG without --expert-profile: raise owned prefill chunk from 2048 to 8192 (headroom-checked, >= 4 GiB kept free).
+            t.push_back({"STRATA_PF_OWN_CHUNK", "8192"});
+            // v0.2.45 (#11014) RTX 5090 silicon-verified 0-ULP winners (128/128 bit-exact, net-faster prefill + decode):
+            t.push_back({"STRATA_HC_BF16TC_PDL", "1"});
+            t.push_back({"STRATA_HC_BF16TC_NG", "4"});
+            // v0.2.45 PRO 6000 Blackwell BW_BIG silicon-verified 0-ULP winner (+1.65% Plain TG, +1.25% DFlash-2 TG, 64/64 exact):
+            t.push_back({"STRATA_HC_BF16TC_SM120", "1"});
+            t.push_back({"STRATA_PF_GDN_PIPE", "1"});
+            t.push_back({"STRATA_PF_PRUNE_39", "1"});
+            // CUDA 13.0 sm_120 (170 SMs): double-stage fused GDN conv+scan (strictly guarded by qualify_schedule).
+            if (cudart_version >= 13000) t.push_back({"STRATA_PF_GDN_DOUBLE_STAGE", "1"});
+        } else if (!bw_big) {
+            // BW_SMALL (RTX 5080 / 5070 Ti / 5070 / 5060 Ti / PRO 5000, < 160 SMs): strictly separate from BW_BIG.
+            // R3 RTX 5080 silicon-verified (+3.6..+4.3% at 4K/16K on Q3_K_XXS and UD-IQ4_XS, lower KL vs FP16, 0 extra VRAM);
+            // PF_MXFP8 / PF_MXFP8_MOE stay OFF on BW_SMALL (slower at 4K + 3 GiB VRAM cost on 16 GB cards).
+            t.push_back({"STRATA_PF_R16", "1"});
+            t.push_back({"STRATA_PF_FUSE_COMBINE_WRITE", "1"});
+            t.push_back({"STRATA_PF_FUSE_INJECT", "1"});
         }
+#if defined(_WIN32)
+        // R3: bring Windows CUDA >=64-SM Blackwell cards (RTX 5070 Ti/5080/5090/PRO 5000/6000) to Linux GDN_TC parity.
+        if (main_sm_count >= 64) {
+            t.push_back({"STRATA_GDN_TC", "1"});
+            t.push_back({"STRATA_GDN_CONVL2", "2"});
+        }
+#endif
 #ifdef STRATA_Q4_OPT
         if (strata::core::q4_opt_enabled()) {
             t.push_back({"STRATA_Q4_D_PDL", "1"});
@@ -322,15 +374,14 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
         if (strata::df_ple_default(cudart_version, is_hip_build(), major, minor)) {
             t.push_back({"STRATA_DF_PLE", "1"});
         }
-        // High-VRAM Blackwell (PRO 6000 / 5090 / PRO 5000 >= 22 GiB): enable exact 2-stage bit-plane LM head.
-        // BW_SMALL <= 16 GiB (5080 / 5070 Ti / 5070 / 5060 Ti) keeps that 286 MiB for hot routed experts.
-        if (main_vram_bytes >= kVheadMinVramBytes) {
-            t.push_back({"STRATA_VHEAD_BITPLANE", "1"});
-        }
+        // Blackwell sm_120: direct Q8_0/Q6_K/Q5_K LM head beats STRATA_VHEAD_BITPLANE=1 across T=1, 3, 8
+        // (+1.4% to +3.1% greedy, 100% bit-exact) and keeps 286 MiB of VRAM free; keep bit-plane opt-in on sm_120.
         if (adapt_fetch_default_card(major, minor, main_vram_bytes)) t.push_back({"STRATA_ADAPT_FETCH", "2"});
         else if (main_vram_bytes > kAdaptFetchMaxVramBytes) t.push_back({"STRATA_VERIFY_DEVICE_HITS", "1"});
     } else if (ac == NvArchClass::Turing) {
-        // Turing with FP16 tensor cores (RTX 20 / TITAN RTX / Quadro RTX / Tesla T; sm_75).
+        // Turing with FP16/INT8 tensor cores (RTX 20 / TITAN RTX / Quadro RTX / Tesla T; sm_75, excludes GTX 16).
+        // R4: #9285 fused IMMA downs (+16% @ 4K / +5.4% @ 16K vs FP16 TC and +38..+40% vs int8 on UD-IQ3_XXS, lower KL);
+        // Q2_K/Q3_K stay on HMMA_GROUPED FP16 TC (EXPERT_I8_KQUANTS=2 measured 2.2x slower at 16K on RTX 2080 Ti).
         if (!sm75_tensor_cores || off("STRATA_SM75_PERF") || defaults026) return t;
         t = {
             {"STRATA_BF16_TC", "1"},
@@ -339,7 +390,30 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"STRATA_DQ_FAST", "1"},
             {"STRATA_Q8_V70", "1"},
             {"STRATA_HMMA_GROUPED", "1"},
+            {"STRATA_EXP_MODE", "8"},
+            {"STRATA_PF_FUSED", "1"},
+            {"STRATA_PF_FUSED_SM75", "1"},
+            {"STRATA_PF_FUSED_KQ", "1"},
         };
+#ifdef STRATA_Q4_OPT
+        // #9116 (Q4-26): 13 parity-verified decode/prefill switches for Qwen4 on RTX 20 / Quadro RTX (sm_75).
+        // Guarded under STRATA_Q4_OPT so Qwen3.8-Flash-Next stays untouched.
+        if (strata::core::q4_opt_enabled()) {
+            t.push_back({"STRATA_ADAPT_LAG", "2"});
+            t.push_back({"STRATA_CPU_IQ_ALL_EXACT1", "1"});
+            t.push_back({"STRATA_SIDE_MIXER", "2"});
+            t.push_back({"STRATA_ATTN_DAILY", "1"});
+            t.push_back({"STRATA_GR_UP75", "1"});
+            t.push_back({"STRATA_GU_SWIGLU", "1"});
+            t.push_back({"STRATA_QSA_ROWS", "1"});
+            t.push_back({"STRATA_DEQUANT_SIDE", "1"});
+            t.push_back({"STRATA_LFUSE", "1"});
+            t.push_back({"STRATA_PLE_COMPACT", "1"});
+            t.push_back({"STRATA_PLE_COPY_STREAM", "1"});
+            t.push_back({"STRATA_HC_UPMIX", "1"});
+            t.push_back({"STRATA_Q80_ROWS1", "1"});
+        }
+#endif
     } else if (ac == NvArchClass::Volta) {
         // Volta (Tesla V100 / Titan V / Quadro GV100, sm_70).
         if (off("STRATA_SM70_PERF") || defaults026) return t;
@@ -397,13 +471,18 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"STRATA_PLE_COMPACT", "1"},
             {"STRATA_PASCAL_DP4A", "1"},
             {"STRATA_DQ_FAST", "1"},
+            {"STRATA_EXPERT_I8_KQUANTS", "2"},
         };
     } else if (ac == NvArchClass::Gb10) {
-        // GB10 (NVIDIA DGX Spark, 48 SMs, unified memory, sm_121).
+        // GB10 (NVIDIA DGX Spark, 48 SMs, unified memory, sm_121): strictly separate from BW_BIG/BW_SMALL.
+        // U5 + R5: tile-3 int8 experts (bit-exact +2%) and fused KQ downs (Q4_K/Q5_K/Q6_K + R5c IQ3_S/Q4_K, IQ4_XS/Q5_K).
+        // EXPERT_I8_KQUANTS=2 and PF_GEMM_W8A8=1 stay opt-in (FP16 TC beat dp4a at 16K on Blackwell without KQP; R2 KL gate on W8A8).
         if (off("STRATA_SM121_PERF") || defaults026) return t;
         t = {
             {"STRATA_PF_FUSED", "1"},
             {"STRATA_PF_FUSED_KQ", "1"},
+            {"STRATA_PF_FUSED_KQD", "1"},
+            {"STRATA_I8_TM", "3"},
             {"STRATA_HC_UPMIX", "1"},
             {"STRATA_SIDE_MIXER", "2"},
             {"STRATA_SPEC_COST", "1"},

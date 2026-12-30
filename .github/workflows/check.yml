@@ -19,9 +19,12 @@ on:
       - engine/cmake/**
       - engine/src/**
       - engine/include/**
+      - engine/tests/**
       - engine/bench/micro/**
       - engine/third_party/**
       - tests/**
+      - terminal/tests/**
+      - terminal/data/**
       - terminal/serve/**
       - terminal/strata.py
       - terminal/setup.py
@@ -47,9 +50,12 @@ on:
       - engine/cmake/**
       - engine/src/**
       - engine/include/**
+      - engine/tests/**
       - engine/bench/micro/**
       - engine/third_party/**
       - tests/**
+      - terminal/tests/**
+      - terminal/data/**
       - terminal/serve/**
       - terminal/strata.py
       - terminal/setup.py
@@ -68,8 +74,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: checks-${{ github.ref }}
-  cancel-in-progress: true
+  group: checks-${{ github.ref }}-${{ github.event_name == 'push' && github.sha || 'pr' }}
+  cancel-in-progress: ${{ github.event_name != 'push' || github.ref != 'refs/heads/main' }}
 
 jobs:
   cleanroom:
@@ -143,15 +149,22 @@ jobs:
           from pathlib import Path
 
           expected = {
-              "all-chats-delete-browser.test.mjs": "the All chats dialog deletes any chat it lists",
+              "all-chats-delete-browser.test.mjs": "the chat search moves any chat it lists to the trash, and Restore brings it back",
               "chat-bidi-browser.test.mjs": "chat paragraphs follow their text in either UI direction",
               "new-chat-reasoning-browser.test.mjs": "new Qwen4 chats show the effort that the Max preference sends",
               "picture-feedback-browser.test.mjs": "picture attachment errors describe the actual reason and keep other files",
           }
-          for case in ET.parse(sys.argv[1]).iter("testcase"):
+          # Empty skip and todo reasons can leave a bare testcase in Node's JUnit output.
+          parser = ET.XMLParser(target=ET.TreeBuilder(insert_comments=True))
+          root = ET.parse(sys.argv[1], parser).getroot()
+          counts = {node.text.strip() for node in root if node.tag is ET.Comment}
+          required = {f"tests {len(expected)}", f"pass {len(expected)}", "fail 0", "cancelled 0", "skipped 0", "todo 0"}
+          if not required <= counts:
+              sys.exit(f"Incomplete browser run: {sorted(counts)}")
+          for case in root.iter("testcase"):
               file = Path(case.get("file", "")).name
               name = case.get("name")
-              if len(case) or expected.pop(file, None) != name:
+              if len(case) or file not in expected or expected.pop(file) != name:
                   sys.exit(f"Skipped, failed or unexpected browser case: {ET.tostring(case, encoding='unicode')}")
           if expected:
               sys.exit(f"Missing browser cases: {list(expected)}")
