@@ -3427,6 +3427,15 @@ struct InkCudaRunner {
         // Auto-fit max_ctx & split Global KV across VRAM + zero-copy mapped pinned host RAM (--kv-offload auto|on|off)!
         {
             size_t vfree = 0, vtot = 0;
+            if (rtx5090::fp8_trunk_on() && !fp8_eng.cache_ready && !m.ls_active) {
+                size_t fp8_later = 0;
+                if (m.man.has_dspark && df2_replaces_dspark(m.path)) {
+                    size_t vf_l = 0, vt_l = 0;
+                    if (ink_cuda_mem_info(&vf_l, &vt_l, m.primary_gpu) == cudaSuccess)
+                        fp8_later = (df2_total_mib(df2_variant(vt_l < (24ull << 30)), max_slots, df2_planned_rings_here(max_slots, vt_l, m.all_sf4_vram)) + 256ull) << 20;
+                }
+                fp8_eng.init(m, max_batch, st, fp8_later);
+            }
             INK_CK(ink_cuda_mem_info(&vfree, &vtot, m.primary_gpu));
             tree_cap = (max_slots <= 4 && vfree > (700ull << 20)) ? kInkMaxTree : 16;
             max_batch = std::max(max_batch, tree_cap);
@@ -3900,7 +3909,7 @@ struct InkCudaRunner {
             }
             INK_CK(cudaStreamSynchronize(st));
         }
-        if (rtx5090::fp8_trunk_on() && !m.ls_active) {
+        if (rtx5090::fp8_trunk_on() && !fp8_eng.cache_ready && !m.ls_active) {
             // the FP8 copy is built only when what comes after it still fits: DFlash 2's weights, rings and scratch (the drafter is built after the runner) and a 256 MiB crash margin
             size_t fp8_later = 0;
             if (m.man.has_dspark && df2_replaces_dspark(m.path)) {
