@@ -148,7 +148,12 @@
 .chatcol .composer-add[aria-busy=true],
 .chatcol .composer-stop[aria-busy=true] { cursor: progress; opacity: 1; }
 
-.menu .chat-model-option > span:not(.model-logo) {
+.menu .chat-model-option {
+    height: auto;
+    min-height: 36px;
+    padding-block: 5px;
+}
+.menu .chat-model-option > span:not(.model-logo, .model-picker-state) {
     flex: 1;
     min-width: 0;
     overflow-wrap: anywhere;
