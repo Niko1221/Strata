@@ -4,6 +4,7 @@
 // owns a share of the routed experts; GPU 1 owns the rest of them and holds nothing else. Per MoE layer the primary sends the
 // router ids and the latent [T,768] bf16 (1.5 KiB per row) to GPU 1, both cards compute only the pairs of the experts they own,
 // GPU 1 sends its pair rows back and the primary combines in the original k order (so the result is bit-identical to one GPU).
+// NCX_PEER_SUM=1 (opt-in): for prompt chunks GPU 1 returns one weighted sum per row instead of 10 pair rows (rounding differs).
 // The routed branch reads the PRE-mixer residual (shortcut MoE), so GPU 1's work overlaps the mixer and the shared expert of the
 // same layer on GPU 0.
 //
@@ -73,8 +74,16 @@ public:
     // host memory and poll its flags from inside kernels, so the whole decode step is CUDA-graph capturable on both cards
     // (the PR engine's STRATA_PEER_DIRECT_SIGNAL idea). begin_token() launches the peer card's graph for the whole token and must
     // be called once at the start of every forward() before the first dispatch(); it does nothing when use_direct(T) is false.
-    bool use_direct(int T) const { return direct_ && T <= kDirectMaxT; }
+    bool use_direct(int T) const {
+#if defined(STRATA_USE_HIP)
+        (void)T;
+        return false;  // direct-mode mailboxes use CUDA PTX; HIP uses the host-staged/P2P transport
+#else
+        return direct_ && T <= kDirectMaxT;
+#endif
+    }
     void begin_token(int T, float clamp);
+    bool use_sum(int T) const { return sum_ && T > kDirectMaxT; }
     static constexpr int kDirectMaxT = 8;
 
 private:
@@ -110,8 +119,22 @@ private:
     // staging (no P2P)
     uint8_t* h_disp_ = nullptr;  // [T*10 ids | T*768 bf16]
     float* h_ret_ = nullptr;     // [T*10, 768]
+#if defined(STRATA_USE_HIP)
+    // HIP host-staged transport ring. HIP event re-recording cannot be assumed to snapshot
+    // an outstanding cross-device wait the way the CUDA path is written against. The input
+    // event makes the next layer's shared id/latent writes wait until the peer has consumed
+    // the current layer's inputs.
+    static constexpr int kPipeSlots = 256;
+    cudaEvent_t ev_in_[kPipeSlots] = {}, ev_out_[kPipeSlots] = {};
+    cudaEvent_t ev_yp_[kPipeSlots] = {}, ev_merge_[kPipeSlots] = {}, ev_rd_[kPipeSlots] = {};
+    unsigned long long pipe_seq_ = 0;
+    int cur_slot_ = 0;
+#else
     cudaEvent_t ev_in_ = nullptr, ev_out_ = nullptr, ev_yp_ = nullptr, ev_merge_ = nullptr;
     bool merge_recorded_ = false;
+#endif
+    bool sum_ = false;
+    float *d_sum1_ = nullptr, *h_wts_ = nullptr;
     bool inited_ = false;
     size_t sz_ids_ = 0, sz_lat_ = 0, sz_y_ = 0;
 };

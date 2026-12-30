@@ -180,11 +180,10 @@ def exe_name(shape: str | None = None, *, target: str | None = None) -> str:
 
 
 #: Programs a shape's component holds besides its own `exe_name` (the manifest's exe): q4_lite carries `strata` (the qwen4exp engine at the q4_lite geometry: the Unsloth GGUF builds) and
-#: `strata-q4-lite` (the standalone host of the owner's .strata builds). A package without the second one still installs and runs the GGUF build; a .strata run config that names it is refused
-#: with missing_program_words (the newest packages no longer ship it).
-EXTRA_PROGRAMS = {"q4_lite": ("strata-q4-lite",)}
+#: `strata-q4-lite` (the standalone host of the owner's .strata builds); hy4 carries `strata-hy4` (legacy SQ `.strata` packs) and `strata-hy4-gguf` (Hy4.1-Flash GGUF-native engine, #12158).
+EXTRA_PROGRAMS = {"q4_lite": ("strata-q4-lite",), HY4_SHAPE: ("strata-hy4-gguf",)}
 #: The model a person reads in the "needs a newer engine" line of a shape whose run config carries no title (Qwen4-35B-A3B is the only one with extra programs; NemoChonk has its own name here too, so no list or line shows the geometry key).
-PROGRAM_TITLES = {"q4_lite": "Qwen4-35B-A3B", NEMOCHONK_SHAPE: "NemoChonk-Nano-95B-A7B", GLIMMER_SHAPE: "Muse-Glimmer 1.5 30B", DSV41_SHAPE: "DeepSeek-V4.1-Flash-1214"}          # NemoChonk: nemochonk_family.MODEL_NAME (a test pins the two)
+PROGRAM_TITLES = {"q4_lite": "Qwen4-35B-A3B", HY4_SHAPE: "Tencent Hy4.1-Flash", NEMOCHONK_SHAPE: "NemoChonk-Nano-95B-A7B", GLIMMER_SHAPE: "Muse-Glimmer 1.5 30B", DSV41_SHAPE: "DeepSeek-V4.1-Flash-1214"}          # NemoChonk: nemochonk_family.MODEL_NAME (a test pins the two)
 NEEDS_NEWER = ("{model} needs a newer engine than the one installed. Run `strata update` (or Download / repair in the app) to fetch the engine for it; "
                "the Strata engine and your other models are not changed.")
 

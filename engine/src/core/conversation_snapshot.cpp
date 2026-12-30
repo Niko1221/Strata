@@ -24,6 +24,12 @@
 #include <thread>
 #include <vector>
 
+#if defined(STRATA_GPU_METAL)
+namespace strata::metal_engine {
+void window_reset(const strata::core::SessionState* ss);
+}
+#endif
+
 namespace strata::core {
 namespace {
 struct Layout {
@@ -1044,6 +1050,36 @@ bool conversation_kv_restore_prefix_inplace(const ConversationKv& image, const Q
 // leaving [prefix_cells, long_tokens) of the live long conversation completely untouched in-place.
 bool conversation_session_zero_prefix(SessionState& s, const ModelGeometry& g, int64_t prefix_cells,
                                       void* stream, std::string& error) {
+#if defined(STRATA_GPU_METAL) && defined(STRATA_Q4_LITE)
+    // #12336: on Metal, QsaState pointers reference unified-memory mtl::Buffer::ptr (not registered in
+    // strata::gpu::Runtime's pointer table), and GDN/PLE/tail/dead live inside the Metal Window.
+    // Sync the GPU, reset Metal running state without touching K/V, and std::memset only the [0, prefix_cells)
+    // K/V and pooled indexer ranges so [prefix_cells, long_tokens) stays intact in-place.
+    (void) stream;
+    (void) cudaDeviceSynchronize();
+    strata::metal_engine::window_reset(&s);
+    s.ple_prev[0] = -1;
+    s.ple_prev[1] = -1;
+    s.ple_token = -1;
+    for (int64_t j = 0; j < s.qsa_alloc; ++j) {
+        const QsaState& st = s.qsa_states[s.qsa_ord0 + j];
+        if (st.shared_kv) {
+            error = "conversation snapshot: prefix zero does not support shared_kv";
+            return false;
+        }
+        Layout l{};
+        if (!layout(st, g, prefix_cells, true, l, error)) return false;
+        const auto p = pools(st, true);
+        const std::array<size_t, 4> sz = {l.data, l.value_data, l.scales, l.value_scales};
+        for (size_t i = 0; i < 4; ++i) {
+            if (sz[i] > 0 && p[i] != nullptr) std::memset(p[i], 0, sz[i]);
+        }
+        if (l.pooled > 0 && st.idx_pooled != nullptr) {
+            std::memset(st.idx_pooled, 0, l.pooled);
+        }
+    }
+    return true;
+#else
     cudaStream_t cs = static_cast<cudaStream_t>(stream);
     if (s.gdn_state != nullptr && session_gdn_elastic_is_mapped(s)) {
         const size_t gdn_b = (size_t) s.gdn_alloc *
@@ -1114,6 +1150,7 @@ bool conversation_session_zero_prefix(SessionState& s, const ModelGeometry& g, i
         }
     }
     return true;
+#endif
 }
 
 bool conversation_kv_part_sizes(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index,
