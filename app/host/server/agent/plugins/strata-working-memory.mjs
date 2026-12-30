@@ -1,132 +1,81 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, readFileSync, statSync } from 'node:fs';
-import { isAbsolute } from 'node:path';
+import { existsSync, readFileSync, statSync, realpathSync } from 'node:fs';
+import { isAbsolute, relative } from 'node:path';
 import { parseArguments } from '../events.mjs';
+import { APP_PROMPT } from '../tool-fix.mjs';
 
 export const name = 'strata-working-memory';
 export const inject = ['jobs'];
 
 const HISTORY_EVENTS = 2048;
 const MAX_BRIEF_BYTES = 3000;
+const HEAD = 'Strata working state from this chat (historical evidence). Use it if the current request continues this work. Follow the current user request first.';
 const FILE_TOOLS = new Set(['read', 'edit', 'write']);
 const WORK_TOOLS = new Set([...FILE_TOOLS, 'bash', 'pwsh', 'job_output', 'job_kill']);
 
 const clip = (text, limit) => typeof text === 'string' ? text.slice(0, limit).replace(/\s+/g, ' ').trim() : '';
 const at = time => Number.isFinite(time) && Math.abs(time) <= 8.64e15 ? new Date(time).toISOString() : '';
-const human = message => message?.source?.kind === 'user' && typeof message.source.rpcId === 'string';
-const firstText = message => Array.isArray(message?.content) ? message.content.find(part => part?.type === 'text')?.text : '';
+const human = message => message?.source?.kind === 'user' && typeof message.source.rpcId === 'string' && !APP_PROMPT.test(message.source.rpcId);
 
 function pathKey(path) {
-  const key = path.replace(/^@/u, '').replaceAll('\\', '/').replace(/^\.\//u, '');
+  const key = path.replaceAll('\\', '/');
   return process.platform === 'win32' ? key.toLowerCase() : key;
 }
 
-/** Match paths already observed in this session. A short name shared by
- * different observed paths does not identify evidence for either file. */
-function referencedPaths(paths, texts) {
-  const matched = new Set();
-  for (const text of texts) {
-    if (typeof text !== 'string') continue;
-    for (const match of text.slice(0, 8000).matchAll(/(["'\x60])([^\r\n]+?)\1|[^\s"'\x60<>(){}[\],;!?]+/gu)) {
-      const reference = pathKey(match[2] ?? match[0].replace(/[.:]+$/u, ''));
-      if (!reference) continue;
-      const candidates = paths.filter(path => path === reference || path.endsWith('/' + reference));
-      if (candidates.length === 1) matched.add(candidates[0]);
-    }
-  }
-  return matched;
+/** File names for the model, as many as fit in `room` characters, and how many more there are; inside `cwd` without that folder. */
+export function shortNames(paths, cwd, room = 400) {
+  // A folder can have two names (C:\Users\ADMINI~1, a link): then the real ones are compared.
+  const real = p => { try { return realpathSync.native(p); } catch { return p; } }, inside = (from, path) => { const short = relative(from, path); return short && !short.startsWith('..') && !isAbsolute(short) ? short : null; }; let top;
+  const near = path => (cwd ? inside(cwd, path) ?? inside(top ??= real(cwd), real(path)) ?? path : path);
+  const names = paths.filter(path => !/[\r\n<>]/.test(path)).map(near).filter(name => (room -= name.length + 2) >= 0), left = paths.length - names.length;
+  return names.join(', ') + (!left ? '' : names.length ? ` and ${left} more` : `${left} file${left > 1 ? 's' : ''} whose name does not fit here`);
 }
 
-/** A small view of the current session's durable events. Never carry raw command lines,
- * file contents, model reasoning, or a tool's stdout into the working brief. */
-export function workingBrief(log, jobs = [], currentDirections = [], externalChanges = []) {
+/** What this chat does not show by itself: news about files and commands, open tasks, a turn that broke off. Facts only: the order to read every touched
+ * file again made the model do so when nothing had changed. The requests and the ended calls stand in the chat, or behind a summary in its notes
+ * (carriedFacts, task-continuity.mjs). Never raw command lines, file contents, reasoning or a tool's output.
+ * `externalChanges`: the changes not told yet. `unchanged`: the names of the files that were looked at and are as the chat saw them. Only these: a file
+ * that a command showed, or that was read long ago, may have changed. */
+export function workingBrief(log, jobs = [], externalChanges = [], unchanged = '', cwd = '') {
   if (!Array.isArray(log)) return '';
-  const requests = [];
+  const checklist = log.findLast(e => e.type === 'todo/write'), ended = log.findLast(e => e.type === 'turn/end');
+  const items = Array.isArray(checklist?.data?.todos) ? checklist.data.todos : [];
+  const openTasks = [...items.filter(item => item?.status === 'in_progress'), ...items.filter(item => item?.status === 'pending')].slice(0, 4);
   const calls = new Map();
-  const outcomes = new Map();
-  let checklist;
-  let ended;
-  // A long tool run may fill the tail without a new human instruction or
-  // checklist. Look those up in the full log without replaying tool payloads.
-  for (let index = log.length - 1; index >= 0; index--) {
-    const { type, data = {}, seq, time } = log[index];
-    if (type === 'user/message' && requests.length < 2 && human(data)) {
-      const text = clip(firstText(data), 360);
-      if (text) requests.unshift({ text, at: at(time), seq });
-    }
-    if (type === 'todo/write' && !checklist) {
-      checklist = { items: Array.isArray(data.todos) ? data.todos : [], seq, at: at(time) };
-    }
-    if (type === 'turn/end' && !ended) ended = { status: clip(data.reason?.kind, 32), at: at(time), seq };
-    if (requests.length === 2 && checklist && ended) break;
+  for (const { type, data = {}, time } of log.slice(-HISTORY_EVENTS)) {
+    if (type === 'tool/result') calls.delete(data.message?.toolCallId);
+    if (type !== 'tool/call' || !WORK_TOOLS.has(data.name) || typeof data.callId !== 'string') continue;
+    const args = parseArguments(data.arguments);
+    calls.set(data.callId, { tool: data.name, target: clip(FILE_TOOLS.has(data.name) ? args.file_path ?? args.path : args.job_id ?? args.description, 200), at: at(time) });
   }
-  const items = checklist?.items ?? [];
-  const inProgress = items.filter(item => item?.status === 'in_progress');
-  const openTasks = [...inProgress, ...items.filter(item => item?.status === 'pending')].slice(0, 4);
-  for (const event of log.slice(-HISTORY_EVENTS)) {
-    const data = event.data ?? {};
-    switch (event.type) {
-      case 'tool/call': {
-        if (!WORK_TOOLS.has(data.name) || typeof data.callId !== 'string') break;
-        const args = parseArguments(data.arguments);
-        const target = FILE_TOOLS.has(data.name) ? args.file_path ?? args.path : args.job_id ?? args.description;
-        calls.set(data.callId, { tool: data.name, target: clip(target, 200), seq: event.seq, at: at(event.time) });
-        break;
-      }
-      case 'tool/result': {
-        const callId = data.message?.toolCallId;
-        const call = calls.get(callId);
-        if (!call) break;
-        calls.delete(callId);
-        const isError = data.message.isError === true;
-        const label = FILE_TOOLS.has(call.tool) ? call.tool + ':' + call.target : callId;
-        outcomes.delete(label);
-        outcomes.set(label, { ...call, result: isError ? 'error' : 'returned', seq: event.seq, at: at(event.time) });
-        break;
-      }
-    }
-  }
-
-  if (outcomes.size === 0 && calls.size === 0 && openTasks.length === 0 && jobs.length === 0 && externalChanges.length === 0) return '';
-  const recent = [...outcomes.values()].reverse();
-  const fileOutcomes = recent.filter(outcome => FILE_TOOLS.has(outcome.tool) && outcome.target);
-  const paths = [...new Set(fileOutcomes.map(outcome => pathKey(outcome.target)))];
-  const requested = referencedPaths(paths, currentDirections);
-  const focus = requested.size ? requested : referencedPaths(paths, inProgress.map(task => task.content));
-  const focusedOutcomes = fileOutcomes.filter(outcome => focus.has(pathKey(outcome.target)));
-  const rows = [
-    'Strata working state from this chat (historical evidence). Use it if the current request continues this work. Follow the current user request first.',
-    'Before changing a previously touched file, use read on its current contents. Use new file text to construct edits. Check whether an unfinished action already took effect before retrying it.',
-  ];
-  const add = (label, value) => {
-    const row = '\n' + label + ' ' + JSON.stringify(value);
-    if (Buffer.byteLength(rows.join('\n') + row, 'utf8') <= MAX_BRIEF_BYTES) rows.push(row.slice(1));
+  const rows = [];
+  const fits = (row, limit = MAX_BRIEF_BYTES) => Buffer.byteLength([HEAD, ...rows, row].join('\n'), 'utf8') <= limit;
+  const add = (label, value, limit) => {
+    const row = label + ' ' + JSON.stringify(value);
+    return fits(row, limit) && rows.push(row) > 0;
   };
-  for (const change of externalChanges.slice(0, 4)) add('External file change on disk', change);
-  for (const request of requests) add('Prior user request', request);
-  for (const item of openTasks) {
-    add('Open task', { text: clip(item.content, 160), status: item.status, seq: checklist.seq, at: checklist.at });
-  }
-  for (const outcome of focusedOutcomes.slice(0, 6)) add('Earlier tool outcome', outcome);
-  if (ended?.status) add('Last recorded turn', ended);
+  // A change is told once: what gets no row of its own is named or counted in the line behind them, which keeps 400 bytes.
+  const rest = externalChanges.filter(({ read, ...change }, i) => i > 3 || !add(change.by ? 'File changed since you last read it' : 'External file change on disk', change, MAX_BRIEF_BYTES - 400));
+  if (rest.length) [400, 200, 80, 0].some(room => add('More files changed on disk', shortNames(rest.map(change => change.path), cwd, room)));
+  for (const item of openTasks) add('Open task', { text: clip(item.content, 160), status: item.status });
   for (const job of jobs.slice(-3)) {
     add('Active job in this session', { id: clip(job.id, 64), label: clip(job.label, 120), status: job.status, at: at(job.startedAt) });
   }
-  for (const call of [...calls.values()].slice(-3)) add('Tool call without a recorded result', call);
-  if (!focusedOutcomes.length) {
-    for (const outcome of recent.slice(0, 6)) add('Earlier tool outcome', outcome);
-  }
-
-  return rows.join('\n');
+  for (const call of [...calls.values()].slice(-3)) add('Tool call without a recorded result (look whether it took effect before you repeat it)', call);
+  if (!rows.length) return '';
+  const same = `Not changed since you last read or wrote them: ${unchanged}. What you saw of them still holds.`;
+  if (unchanged && fits(same)) rows.unshift(same);
+  if (ended?.data?.reason?.kind) add('Last recorded turn', { status: clip(ended.data.reason.kind, 32), at: at(ended.time) });
+  return [HEAD, ...rows].join('\n');
 }
 
 const XML_READ_BLOCK = /<path>([^<\r\n]+)<\/path>\s*<type>file<\/type>\s*<content>\r?\n([\s\S]*?)<\/content>/u;
 
-function extractObservedFile(data) {
+export function extractObservedFile(data) {
   if (typeof data?.meta?.path === 'string' && isAbsolute(data.meta.path)) {
-    const rawLines = Array.isArray(data.meta.lines)
-      ? data.meta.lines.map(l => (typeof l === 'string' ? l : typeof l?.text === 'string' ? l.text : ''))
-      : null;
+    // A read with an offset starts further down: each line keeps its own number.
+    const rawLines = Array.isArray(data.meta.lines) && data.meta.lines.every(l => typeof (l?.text ?? l) === 'string')
+      ? data.meta.lines.map((l, i) => [Number.isSafeInteger(l.number) ? l.number : i + 1, l.text ?? l]) : null;
     return { path: data.meta.path, lines: rawLines };
   }
   const content = data?.message?.content;
@@ -137,8 +86,8 @@ function extractObservedFile(data) {
       if (m && isAbsolute(m[1])) {
         const numbered = [];
         for (const rawLine of m[2].split(/\r?\n/)) {
-          const lm = /^\d+:\s?(.*)$/.exec(rawLine);
-          if (lm) numbered.push(lm[1]);
+          const lm = /^(\d+):\s?(.*)$/.exec(rawLine);
+          if (lm) numbered.push([Number(lm[1]), lm[2]]);
         }
         return { path: m[1], lines: numbered.length ? numbered : null };
       }
@@ -147,67 +96,88 @@ function extractObservedFile(data) {
   return null;
 }
 
-/** Detect files read/written earlier in this session whose mtime moved externally between turns. */
-export function detectExternalChanges(log) {
+const CUT = /\.\.\. \(line truncated to \d+ chars\)$/;   // how the read tool ends a line that is too long
+/** Detect files read/written earlier in this session that changed externally between turns (`read`: when the chat last saw the file).
+ * The files that are certainly the same go into `same`, the newest last. */
+export function detectExternalChanges(log, same = []) {
   if (!Array.isArray(log)) return [];
   const seen = new Map();
+  let shell = 0;   // the end of the agent's newest own command
+  const commands = new Set();
   for (const event of log.slice(-HISTORY_EVENTS)) {
-    if (event.type !== 'tool/result') continue;
+    if (event.type === 'tool/call' && ['bash', 'pwsh'].includes(event.data?.name)) commands.add(event.data.callId);
+    if (event.type !== 'tool/result' || event.surfaceOp?.op === 'replace') continue;   // shortened later: not a new read
+    if (commands.has(event.data?.message?.toolCallId)) shell = event.time;
     const data = event.data ?? {};
     if (data.message?.isError === true || !Number.isFinite(event.time)) continue;
     const observed = extractObservedFile(data);
     if (!observed) continue;
-    seen.set(pathKey(observed.path), { path: observed.path, time: event.time, lines: observed.lines });
+    seen.delete(pathKey(observed.path)); seen.set(pathKey(observed.path), { path: observed.path, time: event.time, lines: observed.lines });
   }
   const changes = [];
   for (const entry of seen.values()) {
     try {
       if (!existsSync(entry.path)) {
-        changes.push({ path: clip(entry.path, 200), status: 'deleted' });
+        changes.push({ path: entry.path, status: 'deleted', read: entry.time, ...(shell > entry.time ? { by: 'maybe your own command' } : {}) });
         continue;
       }
       const st = statSync(entry.path);
-      if (!st.isFile() || !(st.mtimeMs > entry.time + 50)) continue;
+      const newer = st.mtimeMs > entry.time + 50, moved = st.ctimeMs > entry.time + 50;   // put back from a backup, a file has its old time but not its old ctime
+      if (!st.isFile()) continue;
+      if (!newer && !moved) { same.push(entry.path); continue; }
       let diff = '';
-      if (st.size <= 65536 && entry.lines?.length) {
-        const nowLines = readFileSync(entry.path, 'utf8').split(/\r?\n/);
+      const compared = st.size <= 65536 && entry.lines?.length;
+      if (compared) {
+        const nowLines = readFileSync(entry.path, 'utf8').replace(/^\uFEFF/, '').split(/\r?\n/);   // the read tool does not show the mark
         const diffs = [];
-        const max = Math.max(entry.lines.length, nowLines.length);
-        for (let i = 0; i < max && diffs.length < 6; i++) {
-          if (entry.lines[i] !== nowLines[i]) {
-            diffs.push(`L${i + 1}: ${clip(nowLines[i] ?? '(removed)', 90)}`);
-          }
+        for (const [number, text] of entry.lines) {
+          if (diffs.length >= 6) break;
+          const now = nowLines[number - 1], shown = text.replace(CUT, '');
+          if (shown === text ? text !== now : !now?.startsWith(shown)) diffs.push(`L${number}: ${clip(now ?? '(removed)', 90)}`);
         }
         diff = diffs.join(' | ');
       }
-      changes.push({ path: clip(entry.path, 200), status: 'modified', mtime: at(st.mtimeMs), ...(diff ? { summary: clip(diff, 360) } : {}) });
+      if (!newer && !diff) { if (compared) same.push(entry.path); continue; }   // touched, perhaps only renamed: without its lines nothing is certain
+      const when = newer ? st.mtimeMs : st.ctimeMs;
+      changes.push({ path: entry.path, status: 'modified', read: entry.time, mtime: at(when), ...(when <= shell + 50 ? { by: 'maybe your own command' } : {}), ...(diff ? { summary: clip(diff, 360) } : {}) });
     } catch { /* ignore unreadable paths */ }
   }
   return changes;
 }
 
 export function apply(ctx) {
+  const reported = new WeakMap();   // session -> the changes already told
   ctx.on('agent/pre-step', async ({ agent, step, signal }, next) => {
     const decision = await next();
-    // Only attach memory to a turn the user is already starting. A memory note
-    // never wakes the agent or starts a new model request at the end of a turn.
+    // Only attach memory to a turn the user is already starting, or to a goal round: after a Pause it would call finished what the person changed
+    // meanwhile. A memory note never wakes the agent or starts a new model request at the end of a turn.
     if (decision.kind !== 'enter' || signal.aborted || step !== 1) return decision;
-    const directions = decision.messages.filter(human);
-    if (!directions.length) return decision;
+    const round = !decision.messages.some(human);
+    if (round && !decision.messages.some(m => m.source?.kind === 'goal')) return decision;
     const session = agent.session;
     // A fork or helper may inherit another session's log. Recalling it here
     // would promote the parent's work to evidence for the child's task.
     if (session.header?.parentSession || session.header?.origin === 'subagent') return decision;
     const jobs = ctx.jobs.list(session.id).filter(job => job.owner === session.id && ['running', 'stopping'].includes(job.status));
-    const external = detectExternalChanges(session.log);
-    const text = workingBrief(session.log, jobs, directions.map(firstText), external);
+    const told = reported.get(session) ?? new Set(), keyOf = c => c.path + '|' + (c.mtime ?? c.status), seenOf = c => [c.path, c.status, c.read].join('|');
+    // A round hears only what somebody else changed. A server or watcher of the goal writes all the time: such a file is told once until it is read again.
+    const again = c => told.has(seenOf(c)) && (jobs.length > 0 || /\.log$/i.test(c.path));
+    const same = [], external = detectExternalChanges(session.log, same).filter(c => !told.has(keyOf(c)) && !(round && (c.by || again(c)))), others = external.filter(c => !c.by);
+    if (round && !external.length) return decision;
+    for (const c of external) told.add(keyOf(c));
+    for (const c of others) told.add(seenOf(c));
+    reported.set(session, told);
+    // What the chat still holds, or its summary, needs no copy: only news and a turn that broke off.
+    const log = session.log;
+    if (!external.length && !jobs.length && log.findLast(e => e.type === 'turn/end')?.data?.reason?.kind === 'completed') return decision;
+    const cwd = session.header?.cwd, text = round ? workingBrief([], [], external, '', cwd) : workingBrief(log, jobs, external, shortNames(same.reverse(), cwd), cwd);
     if (!text) return decision;
-    const note = {
+    const brief = {
       id: randomUUID(),
       role: 'user',
-      source: { kind: name, form: 'recall' },
+      source: { kind: name, form: 'recall', ...(others.length ? { changed: others.map(c => c.path) } : {}) },   // changed: for GoalProof
       content: [{ type: 'text', text }],
     };
-    return { ...decision, messages: [note, ...decision.messages] };
+    return { ...decision, messages: [brief, ...decision.messages] };
   });
 }

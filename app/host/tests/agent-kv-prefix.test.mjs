@@ -17,7 +17,7 @@ describe('KV prefix stability & Chat-only fast path (Step 5)', () => {
     assert.equal(a, b);
   });
 
-  it('omits tool-skill when materialized skillsDir has zero enabled skills, unless overridden (#H-4)', () => {
+  it('keeps tool-skill whatever skills are enabled, so the tool list and the prefix stay the same (#H-4)', () => {
     const dir = mkdtempSync(join(tmpdir(), 'strata-skills-off-'));
     try {
       mkdirSync(join(dir, 'disabled-one'), { recursive: true });
@@ -27,18 +27,7 @@ describe('KV prefix stability & Chat-only fast path (Step 5)', () => {
       );
       const entriesOff = parseProfile({ local: [], connections: [], skillsDir: dir });
       const pluginsOff = entriesOff.find(e => e.id === 'preset-standard').config.plugins;
-      assert.equal(pluginsOff.some(p => p.id === 'tool-skill'), false);
-
-      const prev = process.env.STRATA_AGENT_ALL_TOOLS;
-      process.env.STRATA_AGENT_ALL_TOOLS = '1';
-      try {
-        const entriesOverride = parseProfile({ local: [], connections: [], skillsDir: dir });
-        const pluginsOverride = entriesOverride.find(e => e.id === 'preset-standard').config.plugins;
-        assert.equal(pluginsOverride.some(p => p.id === 'tool-skill'), true);
-      } finally {
-        if (prev === undefined) delete process.env.STRATA_AGENT_ALL_TOOLS;
-        else process.env.STRATA_AGENT_ALL_TOOLS = prev;
-      }
+      assert.equal(pluginsOff.some(p => p.id === 'tool-skill'), true);
 
       mkdirSync(join(dir, 'enabled-one'), { recursive: true });
       writeFileSync(
@@ -47,7 +36,7 @@ describe('KV prefix stability & Chat-only fast path (Step 5)', () => {
       );
       const entriesOn = parseProfile({ local: [], connections: [], skillsDir: dir });
       const pluginsOn = entriesOn.find(e => e.id === 'preset-standard').config.plugins;
-      assert.equal(pluginsOn.some(p => p.id === 'tool-skill'), true);
+      assert.deepEqual(pluginsOn, pluginsOff);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

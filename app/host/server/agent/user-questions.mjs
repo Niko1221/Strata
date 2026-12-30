@@ -26,6 +26,10 @@ export function parseQuestions(raw) {
   return out;
 }
 
+/** What the model reads when the person skips the questions. */
+export const SKIPPED = 'The person skipped this question. Decide yourself what is safe, or leave it out and say so.';
+export const skippedAnswer = questions => ({ answers: questions.map(q => ({ id: q.id, selected: [], custom: SKIPPED })) });
+
 /**
  * The answer the person gave, checked against the questions that were asked: every question answered, only the offered labels (or the person's own
  * words), one choice for a single-select question. Throws a plain Error with a code on the first thing that does not fit.

@@ -1,9 +1,11 @@
 #pragma once
 // Run DFly proposal, target verification and rollback against one shared target cache.
+#include "strata/hy4flash_gguf/cost_learner.hpp"
 #include "strata/hy4flash_gguf/dfly.hpp"
 #include "strata/hy4flash_gguf/dfly_policy.hpp"
 #include "strata/hy4flash_gguf/forward.hpp"
 #include "strata/hy4flash_gguf/sampler.hpp"
+#include "strata/hy4flash_gguf/suffix_sam.hpp"
 
 #include <cstdint>
 #include <functional>
@@ -27,6 +29,8 @@ struct DflyStats {
                            ///< fallback, or kv = 0 by the window
     long fallbacks = 0;    ///< proposals that came back safe_fallback
     long kv0_chosen = 0;   ///< of `ar_steps`: k > 0 drafts were made and the window verified none
+    long suffix_proposed = 0;  ///< Plan 2 E2-E4: tokens proposed by zero-VRAM SuffixLookupDrafter
+    long suffix_accepted = 0;  ///< Plan 2 E2-E4: suffix-proposed tokens accepted losslessly
     std::vector<long> k_rounds;                ///< committed rounds by the kv they verified (0..kMaxK)
     std::vector<long> reach, hit;              ///< per draft position: compared, matched
     std::map<std::pair<int, int>, long> kr;    ///< (kv, r) of each counted round
@@ -41,6 +45,10 @@ struct DflyRuntime {
     DflyDrafter drafter;
     DflyCapture tail;      ///< one row, the prompt's last position
     DflyCapture win;       ///< up to kMaxK + 1 rows, a verify window
+    /// Stage W2 / T1.4: 128K Incremental Suffix-SAM + polynomial numeric + lazy shadow drafter (0 B VRAM).
+    SuffixSamDrafter suffix;
+    /// Per-context-bucket trimmed-mean CostLearner (0..6K, 6K..24K, 24K+).
+    CostLearner cost_learner;
     /// The confidence window's measured cost of a round minus its proposal, by kv. It describes the card, so
     /// requests share it.
     DflyWindowCosts verify_costs;
@@ -67,9 +75,26 @@ struct DflyRequest {
     /// The rows `pick` and `emit` are given live on the device (`ForwardOptions::device_logits_out`) and
     /// are valid until the next pass; false: host copies.
     bool device_logits = false;
+    /// True iff `emit` reads its `const float* row` argument (e.g. `HY4_FLASH_LOGITS_DIR`); when false,
+    /// greedy rounds use single-launch GPU argmax+accept (C8/C11) with zero full-vocab D2H logits copy!
+    bool emit_uses_logits = false;
     /// The final prompt row supplies the first token's logits.
     bool tail_last_row_only = false;
-    std::string draft_path;                                      ///< loaded and bound after the first prefill
+    std::string draft_path;                                      ///< loaded and bound after the first prefill (empty = standalone suffix-only E2)
+    /// Plan 2 E2-E4: enable zero-VRAM suffix lookup drafter (chained after DFly2.1 or standalone when draft_path is empty).
+    bool enable_suffix = false;
+    /// Plan 2 E3: max copy verify span (up to 32 tokens, verified in <= 8-row GPU graph chunks).
+    int suffix_copy_max = 16;
+    /// Plan 2 E4: optional predicted output tokens (e.g. OpenAI `prediction` field) seeded into suffix drafter.
+    const std::vector<int32_t>* prediction = nullptr;
+    /// C6: Optional tokenizer digit '0' token ID + shadow codec for SuffixSamDrafter numeric/JSON/diff helpers.
+    int32_t vocab_digit0_id = -1;
+    SuffixShadowCodec suffix_codec{};
+    bool has_suffix_codec = false;
+    /// T1.1 / 18A: optional picture prompt for multimodal GENI prefill + scalar RoPE position offset
+    /// (`pos_rope = a + rope_delta + j`) for post-image multimodal text decode!
+    VisionPrompt* picture = nullptr;
+    int32_t rope_delta = 0;
     /// One committed token and the target logits row it was picked from (see `device_logits`). false: the
     /// caller wants to stop.
     std::function<bool(int32_t, const float*)> emit;
@@ -77,6 +102,12 @@ struct DflyRequest {
     std::function<bool()> should_stop;
     /// After each whole prompt chunk before the last: the positions now in the cache and the prompt's length.
     std::function<void(int, int)> on_prompt_chunk;
+    /// C1: Optional system-prompt checkpoint boundary (aligned to kpool, > reuse and < prompt.size()).
+    int system_checkpoint_pos = 0;
+    /// C1: Called right after prefilling up to `system_checkpoint_pos` so the server can snapshot SWA rings.
+    std::function<void(int)> on_system_checkpoint;
+    /// C1: Called right after the prompt's final chunk finishes prefilling (at `cache.len == N`), before decode.
+    std::function<void(int)> on_prefill_done;
 };
 
 /// Reuse only a pool-aligned prefix shorter than the prompt. Replay the final prompt token to obtain its
@@ -84,5 +115,13 @@ struct DflyRequest {
 DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::string& pack,
                          const ForwardOptions& fo, DenseResidency& dense, KvCache& cache, DflyRuntime& rt,
                          const DflyRequest& req, std::vector<int32_t>& produced, DflyStats& st, std::string& err);
+
+/// Zero-env Stage W2 DFly telemetry counters (SuffixSamDrafter 128K + CostLearner).
+struct DflyV2Telemetry {
+    std::uint64_t sam128k_queries = 0;
+    std::uint64_t sam128k_hits = 0;
+    std::uint64_t cost_learner_rounds = 0;
+};
+DflyV2Telemetry dfly_v2_telemetry() noexcept;
 
 }  // namespace strata::hy4_flash

@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Version 0.2.44, engine 0.1.96. Shipped public model families include
+Version 0.2.46, engine 0.1.98. Shipped public model families include
 NemoChonk-Nano-95B-A7B, Qwen4-35B-A3B, Qwen3.8-Flash-Next, Tencent Hy4-Flash,
 Qwen3.6-35B-A3B / Ornith-1.5, Inkling 2 Mini, and Ling-3.2-Air across NVIDIA
 (Pascal through Blackwell + DGX Spark), AMD (RDNA2/3/3.5/4 on Windows and Linux),
@@ -18,7 +18,7 @@ Strata has three parts:
 
 - **The app** (`app/desktop`, the Tauri shell; `app/host`, the Node host and the web UI). It is for people who do
   not want a terminal. One installer per system ([latest release](https://github.com/Niko1221/Strata/releases/latest)):
-  `Strata-0.2.44-windows-x64-setup.exe`, `Strata-0.2.44-linux-x86_64.AppImage`, `Strata-0.2.44-macos-arm64.dmg`.
+  `Strata-0.2.46-windows-x64-setup.exe`, `Strata-0.2.46-linux-x86_64.AppImage`, `Strata-0.2.46-macos-arm64.dmg`.
   The Windows and Linux installers carry no engine: the app downloads the engine for the graphics card on first
   start, or installs a file the user already has. The Mac dmg keeps its small Metal engine inside.
 - **The Terminal** (`strata.py`, `strata_cli/`, `strata_control/`): the `strata` command. It sets up a model, serves
@@ -103,7 +103,7 @@ follow it whether a person or an agent writes the text. The short version:
   measurements (reporting both decode and prefill).
 - Build every backend a file touches (CUDA, HIP, SYCL, Metal) before asking for review, or keep the PR as Draft and
   name what was not built or run on hardware.
-- Numerics and quantization changes need full Golden-36 KLD/top-1 and lossless greedy/speculative parity results.
+- Numerics and quantization changes need quality and parity proof using the public contributor suites (`terminal/tools/quant_quality.py run` with `--gpu-experts auto`, `terminal/tools/force_check.py gate` on neutral text where `"inconclusive"` is not a pass, or the 454-question paired suite — pass `--env STRATA_VHEAD_BITPLANE=0` on `>= 22 GB` NVIDIA cards) plus greedy/speculative lossless parity (maintainers also run Golden-36 before changing defaults).
 - Never submit measurements, logs or reproduction steps you did not produce. Mark a finding from reading code as
   unconfirmed static analysis.
 - A report from hardware the maintainers do not have is welcome. Follow
@@ -127,8 +127,8 @@ below without exception:
 - **Sanity-check and flag odd numbers before posting.** Compare reported speeds against the GPU's memory bandwidth and
   check run-to-run variance. Report outliers, regressions, and decode numbers alongside prefill — never cherry-pick one
   peak run.
-- **Never claim ABBA, Golden-36 KLD, parity, or hardware tests passed without verifiable output** tied to exact baseline
-  and candidate commit SHAs, hardware/OS, and exact commands. Keep compilation separate from real-GPU execution, and
+- **Never claim ABBA, `quant_quality.py`, `force_check.py gate`, 454-question, Golden-36 KLD, parity, or hardware tests passed without verifiable output** tied to exact baseline
+  and candidate commit SHAs, hardware/OS, and exact commands (`"inconclusive"` from `force_check.py gate` is not a pass). Keep compilation separate from real-GPU execution, and
   keep the PR as Draft if any touched backend or target GPU was not run.
 - **Enforce 100% cleanroom and clean git hygiene.** Zero `ggml`, `llama.cpp`, `MMQ`, copied codebooks, or `MITNC-1.0`
   code (verify with `python tools/check_no_ggml.py --sources` and `python tools/check_no_mmq.py <binary>`). Never edit

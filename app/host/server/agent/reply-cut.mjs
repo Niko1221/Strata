@@ -11,6 +11,8 @@
  *   - `cutNotice(...)`        the plain sentence for the chat, and `cutNudge(...)` the message that lets the agent carry on in smaller pieces.
  */
 
+import { fill, line } from './say.mjs';
+
 /** Half the window, at most 64K tokens, and never less than the budget compaction reserves. The Harness clamps it to the room left (window minus prompt). */
 export function replyCap(window, reserved = 0) {
   const w = Number.isFinite(window) && window > 0 ? Math.floor(window) : 32768;
@@ -78,6 +80,7 @@ export class ToolDraft {
   }
 }
 
+const isCommand = call => /^(?:bash|pwsh)$/.test(call?.name ?? '');
 const kb = n => (n >= 10_000 ? `${Math.round(n / 1000)} KB` : `${(n / 1000).toFixed(1)} KB`);
 
 /** Calls the model was still writing when its reply was cut: [{ name, target, bytes }]. */
@@ -85,20 +88,20 @@ export function cutCalls(drafts) {
   return [...drafts].filter(d => d.bytes > 0).map(d => ({ name: d.name, target: d.target, bytes: d.bytes }));
 }
 
-const withTokens = tokens => (tokens > 0 ? ` (${Number(tokens).toLocaleString('en-US')} tokens)` : '');
+const withTokens = tokens => (tokens > 0 ? line(' ({0} tokens)', Number(tokens).toLocaleString('en-US')) : '');
 
 /** The sentence for the person, with the catalog slots it needs: { text, key, values }. `again` is true when the agent was already asked to carry on. */
 export function cutNotice({ calls = [], tokens = 0, again = false, retrying = false } = {}) {
   const call = calls.find(c => c.target) ?? calls[0] ?? null;
   const file = call?.target ? String(call.target).split(/[\\/]/).filter(Boolean).at(-1) : '';
-  const what = file || (/^(write|edit)$/.test(call?.name ?? '') ? 'a file' : call?.name);
+  const what = file || (/^(write|edit)$/.test(call?.name ?? '') ? line('a file') : isCommand(call) ? line('a command') : call?.name);
   if (call && retrying) {
-    const key = 'That reply reached its length limit{0} while writing {1} ({2}), so that write did not happen. I asked the assistant to look at what is on disk and write the rest in smaller parts.';
+    const key = 'That reply reached its length limit{0} while writing {1} ({2}), so that write did not happen. I asked the assistant to write it again in smaller parts.';
     const values = [withTokens(tokens), what, kb(call.bytes)];
     return { key, values, text: fill(key, values) };
   }
   if (call) {
-    const key = 'The reply reached its length limit{0} while writing {1} ({2}), so that write did not happen. Say “continue” and it will look at what is on disk and go on in smaller parts.';
+    const key = 'The reply reached its length limit{0} while writing {1} ({2}), so that write did not happen. Say “continue” and it will write it again in smaller parts.';
     const values = [withTokens(tokens), what, kb(call.bytes)];
     return { key, values, text: fill(key, values) };
   }
@@ -110,14 +113,20 @@ export function cutNotice({ calls = [], tokens = 0, again = false, retrying = fa
   return { key, values: [withTokens(tokens)], text: fill(key, [withTokens(tokens)]) };
 }
 
-export function fill(template, values) { return String(template).replace(/\{(\d+)\}/g, (_, i) => String(values[Number(i)] ?? '')); }
+/** How a call that was too long is made again. The app knows that it did not run, so only a file that earlier calls began is looked at first. */
+const PARTS = {
+  write: 'Write it again in smaller parts of about 150 lines: the first part with write, then add each further part at the end with edit. If an earlier call already wrote a part of this file, read its end and go on from there instead.',
+  edit: 'Make the change again in several smaller edits of about 150 lines or fewer each.',
+};
 
+/** How that message begins: written-calls.mjs knows by it that the reply before it was cut. */
+export const CUT_OFF = 'Your last reply was cut off by the output limit';
 /** The message sent to the assistant so it carries on. It is not shown as the person's message. */
 export function cutNudge({ calls = [], tokens = 0 } = {}) {
   const call = calls.find(c => c.target) ?? calls[0] ?? null;
   if (!call) {
-    return 'Your last reply was cut off by the output limit before it was finished. Carry on from where it stopped without repeating what you already wrote, and keep your thinking short.';
+    return `${CUT_OFF} before it was finished. Carry on from where it stopped without repeating what you already wrote, and keep your thinking short.`;
   }
-  const file = call.target || 'the file';
-  return `Your last reply was cut off by the output limit${tokens > 0 ? ` (${Number(tokens).toLocaleString('en-US')} tokens)` : ''} while you were writing ${file} in one tool call, so that call did not run and nothing was changed by it. First look at what is on disk now (list the folder, read the end of the file). Do not delete or start over a file that is already complete. If it is not complete, write what is missing in several smaller parts (about 150 lines or fewer each) with edits or appends, and read the end of the file back when you are done. Keep your thinking short.`;
+  const file = call.target || (isCommand(call) ? 'a command' : 'the file');
+  return `${CUT_OFF}${tokens > 0 ? ` (${Number(tokens).toLocaleString('en-US')} tokens)` : ''} while you were writing ${file} in one tool call, so that call did not run and nothing was changed by it. ${PARTS[call.name] ?? (isCommand(call) ? 'Put a long script or text into a file with write, in parts of about 150 lines, and then run a short command.' : null) ?? 'Do it again in several smaller parts.'} Do not delete or start over a file that is already complete. Keep your thinking short.`;
 }

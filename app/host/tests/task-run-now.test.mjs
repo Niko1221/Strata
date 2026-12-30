@@ -9,11 +9,14 @@ import { fileURLToPath } from 'node:url';
 const src = readFileSync(fileURLToPath(new URL('../src/screens/Tasks.tsx', import.meta.url)), 'utf8');
 
 test('Run now is enabled by a ready native model as well as by the older runtime', () => {
-  assert.match(src, /const canRun = !!loaded \|\| !!native\?\.instances\.some\(i => i\.status === 'ready'\);/);
-  assert.match(src, /disabled=\{pending \|\| !canRun && currentTask\.status !== 'running'\}/);
+  assert.match(src, /if \(!n\?\.instances\.length\) return null;/, 'fall back only without native instances');
+  assert.match(src, /const selected = chatInstance\(n\);\s+return !!selected && instanceReady\(selected\);/);
+  assert.match(src, /const canRun = nativeReady \?\? !!loaded;/);
+  assert.ok(src.indexOf("if (task.status === 'running') return void act(task, 'stop')") >= 0);
+  assert.match(src, /if \(task.status === 'running'\).*'stop'\);\s+if \(!canRun\) return go\('models'\)/);
   assert.doesNotMatch(src, /disabled=\{pending \|\| !loaded && currentTask\.status/, 'never the older runtime alone');
 });
 
 test('the board and the task header ask the same question', () => {
-  assert.match(src, /<TaskBoard query=\{query\} canRun=\{canRun\}/);
+  assert.match(src, /<TaskBoard\s+query=\{query\}\s+canRun=\{canRun\}/);
 });
