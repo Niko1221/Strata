@@ -193,7 +193,11 @@ void b60_release_weight_cache(const void* original,int kind,int device,void* str
 #include "b60_mtp_q8_cache.hpp"
 namespace strata::kernels {
 namespace {
+#ifdef STRATA_Q4_LITE
+struct B60MtpQ8Cache {void* allocation;void* packed;int rows,cols,device;unsigned token_mask; size_t scale_offset = 0;};
+#else
 struct B60MtpQ8Cache {void* allocation;void* packed;int rows,cols,device;unsigned token_mask;};
+#endif
 struct B60DenseQ8Cand {const void* raw;int rows,cols,device;};
 std::mutex b60_mtp_q8_mutex;
 std::map<uintptr_t,B60MtpQ8Cache> b60_mtp_q8_caches;
@@ -203,17 +207,38 @@ std::vector<uintptr_t> b60_dense_q8_keys;
 class B60MtpQ8ByteCache;
 class B60DenseQ8SlabByteCache;
 }
+#ifdef STRATA_Q4_LITE
+bool b60_has_mtp_q8_cache(const void* raw, size_t* scale_offset){
+#else
 bool b60_has_mtp_q8_cache(const void* raw){
+#endif
  std::lock_guard<std::mutex> lock(b60_mtp_q8_mutex);
+#ifdef STRATA_Q4_LITE
+ auto it=b60_mtp_q8_caches.find(reinterpret_cast<uintptr_t>(raw));
+ if(it==b60_mtp_q8_caches.end())return false;
+ if(scale_offset)*scale_offset=it->second.scale_offset;
+ return true;
+#else
  return b60_mtp_q8_caches.count(reinterpret_cast<uintptr_t>(raw))!=0;
+#endif
 }
+#ifdef STRATA_Q4_LITE
+const void* b60_cached_mtp_q8_weight(const void* raw,int rows,int cols,int tokens,int device,size_t* scale_offset){
+#else
 const void* b60_cached_mtp_q8_weight(const void* raw,int rows,int cols,int tokens,int device){
+#endif
  std::lock_guard<std::mutex> lock(b60_mtp_q8_mutex);
  auto it=b60_mtp_q8_caches.find(reinterpret_cast<uintptr_t>(raw));
  if(it==b60_mtp_q8_caches.end())return nullptr;
  const auto& c=it->second;
  if(c.rows!=rows||c.cols!=cols||c.device!=device)throw std::logic_error("B60 MTP Q8 cached pointer geometry/device");
+#ifdef STRATA_Q4_LITE
+ if(tokens<1||tokens>8||!(c.token_mask&(1u<<tokens)))return nullptr;
+ if(scale_offset)*scale_offset=c.scale_offset;
+ return c.packed;
+#else
  return tokens>=1&&tokens<=8&&(c.token_mask&(1u<<tokens))?c.packed:nullptr;
+#endif
 }
 void b60_make_mtp_q8_cache(const void* raw,int rows,int cols,unsigned mask,int device,void* stream){
  const bool shape=(cols==2560&&(rows==2560||rows==12288||rows==512||rows==640))||
@@ -263,7 +288,11 @@ void b60_register_dense_q8_candidate(const void* raw,int rows,int cols,int devic
  std::lock_guard<std::mutex> lock(b60_mtp_q8_mutex);
  b60_dense_q8_cands.push_back(B60DenseQ8Cand{raw,rows,cols,device});
 }
+#ifdef STRATA_Q4_LITE
+void b60_build_dense_q8_caches(bool planar){
+#else
 void b60_build_dense_q8_caches(){
+#endif
  if(!b60_mtp_q8_cache_requested()||strata::core::kCompiledGeometry.n_embd==2560)return;
  std::vector<B60DenseQ8Cand> cands;
  {
@@ -308,6 +337,11 @@ void b60_build_dense_q8_caches(){
   try{
    for(const auto& c:cands){
     if(c.device!=dev)continue;
+#ifdef STRATA_Q4_LITE
+    const bool shape = (c.cols == 4096 && c.rows == 2048) ||
+                       (c.cols == 2048 && c.rows == 8192);
+    const size_t scale_offset = planar && shape ? size_t(c.rows) * c.cols : 0;
+#endif
     const size_t bytes=size_t(c.rows)*(c.cols/32)*34;
     auto* dst=static_cast<uint8_t*>(const_cast<void*>(c.raw));
     const int blocks=c.cols/32;
@@ -317,12 +351,23 @@ void b60_build_dense_q8_caches(){
      const size_t i=it.get_global_id(0);
      if(i<bytes){
       const size_t row=i/(size_t(blocks)*34),kb=(i/34)%blocks,x=i%34,r=row%16;
+#ifdef STRATA_Q4_LITE
+      const size_t tile=(row/16)*size_t(blocks)+kb;
+      const size_t scales=scale_offset ? scale_offset+tile*32 : tile*544;
+      const size_t codes=scale_offset ? tile*512 : tile*544+32;
+      const size_t out_idx=x<2?scales+r*2+x:codes+((x-2)/4)*64+r*4+(x-2)%4;
+#else
       const size_t base=(row/16)*size_t(blocks)*544+kb*544;
       const size_t out_idx=x<2?base+r*2+x:base+32+((x-2)/4)*64+r*4+(x-2)%4;
+#endif
       dst[out_idx]=src[i];
      }
     });
+#ifdef STRATA_Q4_LITE
+    built.emplace_back(reinterpret_cast<uintptr_t>(c.raw),B60MtpQ8Cache{nullptr,dst,c.rows,c.cols,c.device,0x1FEu,scale_offset});
+#else
     built.emplace_back(reinterpret_cast<uintptr_t>(c.raw),B60MtpQ8Cache{nullptr,dst,c.rows,c.cols,c.device,0x1FEu});
+#endif
     total_bytes+=bytes;
    }
    q.wait_and_throw();

@@ -609,6 +609,42 @@ void launch_qwen4_mmvf(const float* x, int64_t ldx, const uint16_t* w, float* y,
 
 }  // namespace
 
+#ifdef STRATA_Q4_LITE
+bool qwen4_ple_window_supported(void* stream) {
+    auto* queue = strata::q_of(stream);
+    return qwen4_mmvf_shape(2048, 8192, queue) && qwen4_mmvf_shape(2048, 2048, queue);
+}
+
+bool qwen4_indexer_supported(const Qwen4IndexPair& pair, int tokens, void* stream) {
+    const auto [x, key, query, k, q] = pair;
+    if (tokens < 1 || tokens > 8 || !stream || !x || !key || !query || !k || !q ||
+        (reinterpret_cast<uintptr_t>(x) & 7u) ||
+        ((reinterpret_cast<uintptr_t>(key) | reinterpret_cast<uintptr_t>(query)) & 3u) ||
+        std::getenv("STRATA_MMVF_ROWS") || !strata::qwen4_bmg::qsa()) return false;
+    return qwen4_mmvf_shape(2048, 128, strata::q_of(stream));
+}
+
+bool qwen4_indexer_pair(const float* x, const uint16_t* key, const uint16_t* query,
+                        float* k, float* q, int tokens, void* stream) {
+    if (!qwen4_indexer_supported({x, key, query, k, q}, tokens, stream)) return false;
+    auto* st = strata::q_of(stream);
+    auto launch = [&]<int T>() {
+        launch_qwen4_mmvf<T, true>(x, 2048, key, k, 128, 128, st, query, q, 512);
+    };
+    switch (tokens) {
+        case 1: launch.template operator()<1>(); break;
+        case 2: launch.template operator()<2>(); break;
+        case 3: launch.template operator()<3>(); break;
+        case 4: launch.template operator()<4>(); break;
+        case 5: launch.template operator()<5>(); break;
+        case 6: launch.template operator()<6>(); break;
+        case 7: launch.template operator()<7>(); break;
+        case 8: launch.template operator()<8>(); break;
+    }
+    return true;
+}
+
+#endif
 bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
                                    int64_t n_in, int64_t n_out, int n_tok, const uint16_t* w_aux, float* y_aux,
                                    int64_t ldy_aux, void* stream) {
