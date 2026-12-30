@@ -58,6 +58,14 @@ enum class VisionDeviceMode {
     Gpu = 2
 };
 
+// More than two cards, --layer-split and request lanes are in glimmer_engine.cu only; the HIP, SYCL and Metal engines share
+// this header and glimmer_main.cpp.
+#if defined(STRATA_GLIMMER_HIP) || defined(STRATA_GLIMMER_SYCL) || defined(STRATA_GLIMMER_METAL)
+#define GLIMMER_CUDA_ENGINE 0
+#else
+#define GLIMMER_CUDA_ENGINE 1
+#endif
+
 struct GlimmerEngineOptions {
     std::string target_gguf;
     std::string draft_gguf;
@@ -74,6 +82,7 @@ struct GlimmerEngineOptions {
     int suffix_mode = -1;                   // -1 = auto (ON standalone & chained), 0 = off, 1 = force on
     int draft_offer_k = 15;                 // 4, 7, 8, or 15 proposals verified per DFlash-2 round
     int split_layer = 0;                    // 0 = auto byte-balanced dual-GPU layer cut
+    std::vector<int> layer_counts;          // layers per card (--layer-split a,b,c...), empty = auto
     int prefill_fp8 = -1;                   // -1 = auto (ON on SM89/120/121), 0 = force BF16/FP16, 1 = force FP8
     bool fast_exp2 = false;
     bool disable_tc16 = false;
@@ -120,7 +129,7 @@ struct EngineRuntimeInfo {
     int slot_cache_mib = 0;
     uint64_t kv_tier2_ssd_bytes = 0;
     std::string kv_spill_dir;
-    size_t vram_bytes[2] = {0, 0};
+    size_t vram_bytes[8] = {};
     size_t host_ffn_bytes = 0;
 };
 

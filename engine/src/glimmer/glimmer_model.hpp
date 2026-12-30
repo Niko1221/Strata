@@ -145,6 +145,7 @@ struct HostEmbedding {
 };
 
 struct GlimmerLoadOptions {
+    std::vector<int> layer_dev;   // 3..8 cards (or an explicit split): the card of each layer
     bool host_selector = false;     // keep DFlash-2 pred/succ tables in pinned host RAM
     int cpu_ffn_groups[52] = {};    // per-layer FFN intermediate groups (x256) kept on CPU before upload
     bool pack_q4k_sm70 = true;      // GLIMMER_PACK_Q4K (read in GlimmerEngine::Impl init list)
@@ -212,26 +213,26 @@ public:
     int num_gpus = 1;
     bool tp_mode = false;
     int split_layer = 52; // layers [0..split_layer) on GPU 0, [split_layer..n_layers) on GPU 1
-    size_t vram_bytes[2] = {0, 0};
+    static constexpr int kMaxGpus = 8;
+    size_t vram_bytes[kMaxGpus] = {};
 
     ~GlimmerModelData() { free_all(); }
 
     void free_all() {
-        for (void* p : allocs_dev0_) { cudaSetDevice(0); cudaFree(p); }
-        for (void* p : allocs_dev1_) { cudaSetDevice(1); cudaFree(p); }
-        allocs_dev0_.clear();
-        allocs_dev1_.clear();
+        for (int d = 0; d < kMaxGpus; ++d) {
+            for (void* p : allocs_[d]) { cudaSetDevice(d); cudaFree(p); }
+            allocs_[d].clear();
+        }
         if (h_sel_pred) { cudaFreeHost(h_sel_pred); h_sel_pred = nullptr; }
         if (h_sel_succ) { cudaFreeHost(h_sel_succ); h_sel_succ = nullptr; }
         h_sel_pred_bytes = 0;
         h_sel_succ_bytes = 0;
         selector_on_host = false;
-        vram_bytes[0] = 0;
-        vram_bytes[1] = 0;
+        for (size_t& b : vram_bytes) b = 0;
     }
 
     void* gpu_alloc_upload(int dev, const void* host_ptr, size_t bytes) {
-        auto& vec = (dev == 0) ? allocs_dev0_ : allocs_dev1_;
+        auto& vec = allocs_[dev];
         vec.reserve(vec.size() + 1);
         GLIMMER_CUDA_CHECK(cudaSetDevice(dev));
         void* d = nullptr;
@@ -245,7 +246,7 @@ public:
     }
 
     void replace_gpu_alloc(int dev, void* old_ptr, void* new_ptr, size_t old_bytes, size_t new_bytes) {
-        auto& vec = (dev == 0) ? allocs_dev0_ : allocs_dev1_;
+        auto& vec = allocs_[dev];
         GLIMMER_CUDA_CHECK(cudaSetDevice(dev));
         bool replaced = false;
         for (void*& p : vec) {
@@ -811,7 +812,7 @@ public:
 
     void load(const std::string& target_gguf, const std::string& draft_gguf, int gpus,
               int split_override = 0, const GlimmerLoadOptions& opts = {}) {
-        if (gpus != 1 && gpus != 2) throw std::runtime_error("Supported --gpus: 1 or 2");
+        if (gpus < 1 || gpus > kMaxGpus) throw std::runtime_error("Supported --gpus: 1 to 8");
         num_gpus = gpus;
 
         auto gm = GgufReader::open(target_gguf);
@@ -890,6 +891,22 @@ public:
 
         if (num_gpus == 1 || tp_mode) {
             split_layer = cfg.n_layers;
+        } else if (!opts.layer_dev.empty()) {
+            if (static_cast<int>(opts.layer_dev.size()) != cfg.n_layers || opts.layer_dev.front() != 0 ||
+                opts.layer_dev.back() != num_gpus - 1) {
+                throw std::runtime_error("layer split does not cover all layers and cards");
+            }
+            for (int l = 1; l < cfg.n_layers; ++l) {
+                const int step = opts.layer_dev[static_cast<size_t>(l)] - opts.layer_dev[static_cast<size_t>(l - 1)];
+                if (step != 0 && step != 1) throw std::runtime_error("layer split must give every card consecutive layers");
+            }
+            split_layer = 0;
+            while (opts.layer_dev[static_cast<size_t>(split_layer)] == 0) ++split_layer;
+            std::string cuts;
+            for (int d = 0; d < num_gpus; ++d) {
+                cuts += (d ? "," : "") + std::to_string(std::count(opts.layer_dev.begin(), opts.layer_dev.end(), d));
+            }
+            std::fprintf(stderr, "[glimmer] layers per card: %s\n", cuts.c_str());
         } else if (split_override > 0 && split_override < cfg.n_layers) {
             split_layer = split_override;
         } else {
@@ -905,7 +922,7 @@ public:
             std::fprintf(stderr, "[glimmer] auto asymmetric split_layer=%d/%d (bw0=%.0f bw1=%.0f)\n",
                          split_layer, cfg.n_layers, bw0, bw1);
         }
-        const int tail_dev = (num_gpus == 1 || tp_mode) ? 0 : 1;
+        const int tail_dev = tp_mode ? 0 : num_gpus - 1;
 
         layers.resize(static_cast<size_t>(cfg.n_layers));
         tp_peer_layers.clear();
@@ -942,7 +959,7 @@ public:
                          q_half, kv_half, ff_half);
         } else {
             for (int l = 0; l < cfg.n_layers; ++l) {
-                const int dev = (l < split_layer) ? 0 : 1;
+                const int dev = opts.layer_dev.empty() ? ((l < split_layer) ? 0 : 1) : opts.layer_dev[static_cast<size_t>(l)];
                 auto& lw = layers[l];
                 lw.device = dev;
                 const std::string p = "blk." + std::to_string(l) + ".";
@@ -988,7 +1005,7 @@ public:
 
     int pick_draft_device(const std::string& draft_gguf, const GgufReader& gm, int tail_dev,
                           bool host_selector = false) const {
-        if (num_gpus < 2 || tail_dev == 0) return tail_dev;
+        if (num_gpus != 2 || tail_dev == 0) return tail_dev;
         const char* env = std::getenv("GLIMMER_DRAFT_DEVICE");
         if (env && std::strcmp(env, "tail") == 0) return tail_dev;
         if (env && std::strcmp(env, "0") == 0) return 0;
@@ -1119,8 +1136,7 @@ public:
     }
 
 private:
-    std::vector<void*> allocs_dev0_;
-    std::vector<void*> allocs_dev1_;
+    std::vector<void*> allocs_[kMaxGpus];
 };
 
 } // namespace strata::glimmer

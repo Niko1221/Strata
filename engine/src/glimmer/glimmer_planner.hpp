@@ -22,6 +22,7 @@ namespace strata::glimmer {
 
 inline constexpr int kGlimmerLayers = 52;
 inline constexpr int kGlimmerGlobalLayers = 13;
+inline constexpr int kGlimmerMaxGpus = 8;
 inline constexpr int kGlimmerSwaLayers = 39;
 inline constexpr int kGlimmerFfnGroups = 78;
 inline constexpr int kGlimmerKvHeads = 2;
@@ -296,7 +297,7 @@ inline uint64_t glimmer_vram_safety_reserve(uint64_t vram_bytes, bool is_uma, bo
 }
 
 struct GlimmerPlacementRequest {
-    uint64_t vram_bytes[2] = {0, 0};
+    uint64_t vram_bytes[kGlimmerMaxGpus] = {};
     int n_gpus = 1;
     int sm_major = 12;
     int sm_minor = 0;
@@ -343,7 +344,7 @@ struct GlimmerPlacementPlan {
     uint64_t vram_safety_reserve_bytes = 0;
     uint64_t pinned_soft_reserve_bytes = 640ull * kMiB;
     uint64_t pinned_hard_reserve_bytes = 160ull * kMiB;
-    uint64_t usable_vram_bytes[2] = {0, 0};
+    uint64_t usable_vram_bytes[kGlimmerMaxGpus] = {};
 
     // KV configuration.
     GlimmerKvFormat swa_kv_format = GlimmerKvFormat::Fp16;
@@ -376,6 +377,8 @@ struct GlimmerPlacementPlan {
 
     // Dual-GPU byte-balanced layer cut: GPU 0 holds [0, split_layer), GPU 1 holds [split_layer, 52).
     int split_layer = kGlimmerLayers;
+    // 3..8 cards: the card of each layer (consecutive layers, every card at least one).
+    std::array<int, kGlimmerLayers> layer_dev{};
 
     // Human-readable diagnostic summary.
     std::string note;
@@ -405,7 +408,7 @@ inline uint64_t estimate_swa_kv_bytes(int swa_ring_tokens, int parallel,
 // Computes the whole-PC placement plan without silently shrinking ctx or parallel.
 inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest& req) {
     GlimmerPlacementPlan plan;
-    const int n_gpus = std::clamp(req.n_gpus, 1, 2);
+    const int n_gpus = std::clamp(req.n_gpus, 1, kGlimmerMaxGpus);
     plan.ctx = std::clamp(req.requested_ctx, 4096, 1048576);
     plan.parallel = std::clamp(req.requested_parallel, 1, 64);
 
@@ -435,7 +438,8 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
             plan.usable_vram_bytes[d] = (req.vram_bytes[d] > res) ? (req.vram_bytes[d] - res) : 0;
         }
     }
-    const uint64_t total_usable_vram = plan.usable_vram_bytes[0] + plan.usable_vram_bytes[1];
+    uint64_t total_usable_vram = 0;
+    for (int d = 0; d < n_gpus; ++d) total_usable_vram += plan.usable_vram_bytes[d];
 
     // 2. Host Selector placement (<= 16 GB VRAM discrete).
     if (!req.is_uma && req.vram_bytes[0] > 0 && req.vram_bytes[0] <= 16ull * kGiB + 512ull * kMiB) {
@@ -817,6 +821,32 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
         plan.split_layer = best_cut;
     } else {
         plan.split_layer = kGlimmerLayers;
+    }
+    if (n_gpus > 2) {
+        // Equal layer counts keep the pipeline balanced; the tail also holds the head and the drafter, so it takes fewer when short.
+        const uint64_t tail_overhead = req.head_and_norms_bytes + (plan.draft_enabled ? req.draft_bytes : 0) + 1ull * kGiB;
+        double share[kGlimmerMaxGpus] = {}, total = 0.0;
+        for (int d = 0; d < n_gpus; ++d) {
+            uint64_t u = plan.usable_vram_bytes[d];
+            if (d == n_gpus - 1) u = (u > tail_overhead) ? (u - tail_overhead) : 0ull;
+            share[d] = static_cast<double>(u);
+            total += share[d];
+        }
+        for (int pass = 0; pass < n_gpus; ++pass) {   // no card above the mean of the rest: spare memory does not make a card faster
+            const double mean = total / n_gpus;
+            total = 0.0;
+            for (int d = 0; d < n_gpus; ++d) { share[d] = std::min(share[d], mean); total += share[d]; }
+        }
+        int start = 0;
+        double acc = 0.0;
+        for (int d = 0; d < n_gpus; ++d) {
+            acc += share[d];
+            int end = (d == n_gpus - 1) ? kGlimmerLayers
+                                        : static_cast<int>(acc / std::max(1.0, total) * kGlimmerLayers + 0.5);
+            end = std::clamp(end, start + 1, kGlimmerLayers - (n_gpus - 1 - d));
+            for (int l = start; l < end; ++l) plan.layer_dev[static_cast<size_t>(l)] = d;
+            start = end;
+        }
     }
 
     plan.note = std::string("arch=") + glimmer_arch_name(plan.arch) +

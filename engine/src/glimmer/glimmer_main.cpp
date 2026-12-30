@@ -1553,7 +1553,7 @@ void print_usage() {
               << "  strata-glimmer --info MODEL.gguf [--kv]\n"
               << "  strata-glimmer --export-tokenizer MODEL.gguf DIR\n"
               << "  strata-glimmer --model MODEL.gguf [--draft DRAFT.gguf] [--mmproj PATH]\n"
-              << "                 [--gpus 1|2] [--tp auto|0|1] [--capacity|--ctx N] [--split-layer N]\n"
+              << "                 [--gpus N] [--tp auto|0|1] [--capacity|--ctx N] [--split-layer N] [--layer-split A,B,..]\n"
               << "                 [--slot-cache-mib N]\n"
               << "                 [--kv auto|fp16|q8_0|q5_0|q4_0|q4_1|nvfp4]\n"
               << "                 [--kv-swa auto|fp16|q8_0] [--elastic 0|1] [--kv-init N]\n"
@@ -1678,6 +1678,13 @@ int main(int argc, char** argv) {
                 opts.gpus = std::stoi(argv[++i]);
             } else if ((a == "--capacity" || a == "--ctx" || a == "--max-context") && i + 1 < argc) {
                 opts.max_context = std::stoi(argv[++i]);
+#if GLIMMER_CUDA_ENGINE
+            } else if (a == "--layer-split" && i + 1 < argc) {
+                std::stringstream ss(argv[++i]);
+                std::string part;
+                opts.layer_counts.clear();
+                while (std::getline(ss, part, ',')) opts.layer_counts.push_back(std::stoi(part));
+#endif
             } else if (a == "--split-layer" && i + 1 < argc) {
                 opts.split_layer = std::max(0, std::stoi(argv[++i]));
             } else if (a == "--kv") {
