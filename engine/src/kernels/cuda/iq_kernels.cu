@@ -1944,7 +1944,9 @@ template<> struct Split<14> {   // Q6_K: exact same operations & order as vec_do
             r.sc[i] = scales[4 * i];
             const int vil = (vl >> (4 * i)) & 0x0F0F0F0F;
             const int vih = ((vh >> (4 * i)) << 4) & 0x30303030;
-            r.vi[i] = __vsubss4(vil | vih, 0x20202020);
+            // Each code is in [0, 63]. Adding 96 cannot carry between bytes, and flipping
+            // the high bit then gives the signed byte for code - 32.
+            r.vi[i] = int((uint32_t(vil | vih) + 0x60606060u) ^ 0x80808080u);
         }
         r.d = __half2float(bq6_K->d);
         return r;
