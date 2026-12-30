@@ -1,0 +1,36 @@
+// q4_tier_reset: serving answers repeat without giving up the adaptive tier.
+//
+// The adaptive tier changes the VRAM residency (and the fetch admissions change it too), so every
+// request after the first runs its tokens on a different set of experts than the first one did and
+// the greedy text drifts.  Taking the residency table the first request saw as a snapshot and
+// putting it back before a new request starts (resume == 0) makes every request repeat the first
+// one's answer at the adaptive tier's speed.
+#pragma once
+
+#include <cstdint>
+#include <vector>
+
+namespace strata::core {
+
+struct TierResetFill {
+    int32_t slot;    ///< the snapshot slot to refill
+    int32_t layer;   ///< the snapshot's (layer, expert) that lived in that slot
+    int32_t expert;
+};
+
+/// The slots that must be refilled with the snapshot's expert: every (layer, expert) that was
+/// resident in `snap` and is now away from its snapshot slot (evicted, swapped for another expert,
+/// or its slot taken).  False when the current table already equals the snapshot: nothing to do.
+/// The table itself is the snapshot's: the caller adopts `snap` after the fills.
+inline bool tier_reset_plan(const std::vector<int32_t>& cur, const std::vector<int32_t>& snap,
+                            int64_t n_expert, std::vector<TierResetFill>& fills) {
+    fills.clear();
+    if (cur.size() != snap.size() || snap.empty() || n_expert <= 0) return false;
+    for (size_t i = 0; i < snap.size(); ++i) {
+        if (snap[i] < 0 || cur[i] == snap[i]) continue;
+        fills.push_back(TierResetFill{snap[i], (int32_t) (i / (size_t) n_expert), (int32_t) (i % (size_t) n_expert)});
+    }
+    return !fills.empty();
+}
+
+}  // namespace strata::core
