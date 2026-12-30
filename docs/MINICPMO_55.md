@@ -185,9 +185,10 @@ With `--ctx 33792` and `--chunk 32768`, the text engine allocates 27,970 MiB on 
 B70. DSpark adds 850 MiB. Allow space for the runtime, scratch buffers and any media encoders.
 If the model does not fit, reduce the chunk size or load only the encoders you need.
 
-`--chunk 4096` is the default. With TLA the engine can group up to 32,768 input rows for the experts and
-keeps dense projections and recurrent state updates in 1,024-row panels. A final partial panel
-runs separately. Use `--chunk 1024` to reduce the prefill workspace. Chunks smaller than 1,024
+`--chunk 4096` is the default. With TLA the engine can group up to 32,768 input rows for
+the experts. Recurrent state updates and FP32 projections use 1,024-row panels. The FP16
+projections with 512 and 2,048 output channels can group 2,048 and 8,192 rows respectively.
+The other projections and partial panels use at most 1,024 rows. Use `--chunk 1024` to reduce the prefill workspace. Chunks smaller than 1,024
 can change output tokens. Switching the attention implementation can also change rounding
 and greedy replies. Compare speculative output against greedy output from the same build and
 prompt configuration.

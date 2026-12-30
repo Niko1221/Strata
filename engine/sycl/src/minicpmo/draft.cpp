@@ -342,13 +342,17 @@ void Draft::tap(int layer, const float* src, int rows, int offset) {
     if (layer % 8 != 3) return;
     const auto history = impl->history;
     const int first = history.before(offset);
-    rows = history.before(offset + rows) - first;
-    if (!rows) return;
+    const int kept = history.before(offset + rows) - first;
+    if (!kept) return;
     Half* out = impl->taps + (layer / 8) * Width;
-    impl->q.parallel_for(sycl::range<1>(size_t(rows) * Width), [=](sycl::id<1> idx) {
-        const int i = int(idx[0]);
-        const int original = history.absolute(first + i / Width);
-        out[(i / Width) * BaseWidth + i % Width] = Half(src[(original - offset) * Width + i % Width]);
+    // All generated rows and any prompt panel inside one contiguous run
+    // copy directly. No sampled-row lookup is needed for those panels.
+    const auto* in = reinterpret_cast<const sycl::float4*>(src);
+    auto* packed = reinterpret_cast<sycl::half4*>(out);
+    impl->q.parallel_for(sycl::range<1>(size_t(kept) * Width / 4), [=](sycl::id<1> idx) {
+        const int row = int(idx[0]) / (Width / 4), col = int(idx[0]) % (Width / 4);
+        const int r = rows == kept ? row : history.absolute(first + row) - offset;
+        packed[row * (BaseWidth / 4) + col] = in[r * (Width / 4) + col].convert<Half>();
     });
 }
 

@@ -95,6 +95,8 @@ void attention(sycl::queue& q, Workspace& w, const Layer& l, State& s, int rows,
     auto* out = w.mix;
     auto* parts = w.partial;
     if (rows > 8) {
+        // The query panel has been consumed when its attention epilogue
+        // runs. Reuse it for the FP16 input of the output projection.
         using T = oneapi::mkl::transpose;
         using oneapi::mkl::blas::column_major::gemm;
         constexpr int repeat = QHeads / KVHeads;
@@ -106,7 +108,7 @@ void attention(sycl::queue& q, Workspace& w, const Layer& l, State& s, int rows,
                 const int i = int(idx[0]), row = i / (QHeads * Dim);
                 const int head = i / Dim % QHeads;
                 const float g = query[(2 * (i / Dim) + 1) * Dim + i % Dim];
-                out[i] = float(heads[(head * rows + row) * Dim + i % Dim]) / (1.f + sycl::exp(-g));
+                packed[i] = Half(float(heads[(head * rows + row) * Dim + i % Dim]) / (1.f + sycl::exp(-g)));
             });
             return;
         }
@@ -144,7 +146,7 @@ void attention(sycl::queue& q, Workspace& w, const Layer& l, State& s, int rows,
             const int head = i / Dim % QHeads;
             const int packed_head = (head / repeat * rows + row) * repeat + head % repeat;
             const float g = query[(2 * (i / Dim) + 1) * Dim + i % Dim];
-            out[i] = qf[packed_head * Dim + i % Dim] / (1.f + sycl::exp(-g));
+            packed[i] = Half(qf[packed_head * Dim + i % Dim] / (1.f + sycl::exp(-g)));
         });
         return;
     }

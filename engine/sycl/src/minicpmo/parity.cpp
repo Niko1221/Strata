@@ -193,7 +193,20 @@ struct Test {
         q.memset(y0, 0x55, m * Width * 4);
         q.memset(y1, 0x84, m * Width * 4);
         k::native_expert_grouped(l, g0, begin, count, dest, tok, m, m, input, tmp, y0, &q);
-        expert_rows(q, type == 14, g1, begin, count, dest, tok, norm, tmp1, pack, y1, rows);
+        if (rows <= Draft::MaxStep) {
+            constexpr int cols = Experts + 1;
+            std::vector<float> router(cols * Width);
+            for (auto& f : router) f = sample();
+            const auto* weights = put(router);
+            auto *a = arena.alloc<float>(rows * cols), *b = arena.alloc<float>(rows * cols);
+            q.parallel_for(sycl::nd_range<1>(rows * cols * 128, 128), [=](sycl::nd_item<1> it) {
+                project_coefficients(it, norm, weights, a, int(it.get_group(0)), cols);
+            });
+            router_inputs(q, norm, weights, b, pack, rows);
+            equal(a, b, rows * cols);
+        }
+        expert_rows(q, type == 14, g1, begin, count, dest, tok, rows <= Draft::MaxStep ? nullptr : norm, tmp1, pack, y1,
+                    rows);
         equal(y0, y1, m * Width);
         std::printf("Q4_K gate/up with Q%d_K down matches at rows=%d (%d expert groups)\n", type == 14 ? 6 : 4, rows,
                     ng);
@@ -337,7 +350,13 @@ struct Test {
         w.input = arena.alloc<Half>(out.size());
         w.partial = arena.alloc<float>(size_t(rows) * QHeads * ((cap + KeyTile - 1) / KeyTile) * (Dim + 2));
         attention(q, w, l, s, rows, begin, cap);
-        q.memcpy(out.data(), w.mix, out.size() * sizeof(float)).wait_and_throw();
+        if (rows <= Draft::MaxStep) {
+            q.memcpy(out.data(), w.mix, out.size() * sizeof(float)).wait_and_throw();
+        } else {
+            std::vector<Half> panel(out.size());
+            q.memcpy(panel.data(), w.input, panel.size() * sizeof(Half)).wait_and_throw();
+            std::copy(panel.begin(), panel.end(), out.begin());
+        }
 
         if (rows > 1 && rows <= Draft::MaxStep) {
             auto* single = arena.alloc<float>(rows * StateWidth);
@@ -483,7 +502,7 @@ int main() try {
             for (bool mixed : {true, false}) Test(q).inputs(recurrent, mixed);
         for (int type : {12, 14}) {
             Test(q).dense(type, Width);
-            for (int rows : {1, 3, 8}) Test(q).routed(type, rows);
+            for (int rows : {1, 2, 3, 8, 9}) Test(q).routed(type, rows);
         }
         Test(q).dense(12, StateWidth);
         Test(q).gqa(1, 0);

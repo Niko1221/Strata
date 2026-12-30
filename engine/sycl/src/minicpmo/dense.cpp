@@ -125,7 +125,7 @@ template <bool Six, int M, int K> void project(sycl::queue& q, const uint8_t* w,
 template <bool Recurrent, bool Mixed, int M> void input_tiles(sycl::queue& q, const Layer& l, const Workspace& w) {
     constexpr int N = Recurrent ? Channels : 2 * QHeads * Dim;
     constexpr int Tail = Recurrent ? StateWidth : KVHeads * Dim;
-    constexpr int First = N * 32 / channels < Recurrent && Mixed, M, Width > ();
+    constexpr int First = N * 32 / channels<(Recurrent && Mixed), M, Width>();
     constexpr int Second = Tail * 32 / channels<false, M, Width>();
     constexpr int Third = Recurrent ? 0 : Tail * 32 / channels<Mixed, M, Width>();
     static_assert(First % 128 == 0 && Second % 128 == 0 && Third % 128 == 0);

@@ -13,7 +13,12 @@ void Engine::experts(const Layer& layer, int n, const float* next) {
 #else
     constexpr bool panels = false;
 #endif
-    const bool grouped = n > 1 && n <= 8;
+    const bool short_step = n <= Draft::MaxStep;
+    const bool grouped = n > 1 && short_step;
+    if (short_step)
+        router_inputs(q, w.h, layer.router, w.scores, w.sorted, n);
+    else
+        project_f32(w.h, layer.router, w.scores, n, Experts + 1);
     const auto* scores = w.scores;
     auto* ids = w.indices;
     auto* weights = w.weights;
@@ -73,8 +78,8 @@ void Engine::experts(const Layer& layer, int n, const float* next) {
     } else
 #endif
     {
-        expert_rows(q, layer.layout.d_type == 14, ptr, starts, count, slots, entries, w.h, w.scratch, w.sorted, w.parts,
-                    n);
+        expert_rows(q, layer.layout.d_type == 14, ptr, starts, count, slots, entries, short_step ? nullptr : w.h,
+                    w.scratch, w.sorted, w.parts, n);
     }
 
     const auto* parts = w.parts;

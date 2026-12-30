@@ -50,13 +50,15 @@ inline constexpr int cache_pitch(int ctx) {
 void prepare_keys(sycl::queue& q, State& state, int length, int pitch);
 void decode_heads(sycl::queue& q, const float* query, const float* norm, const Half* k, const Half* v, float* out,
                   float* tmp, int rows, int begin, int capacity, bool packed);
-// KV cache addresses use absolute prompt positions. Only rotary embeddings
+// Prompts produce a packed FP16 projection input in w.input. Short
+// steps write w.mix for Q8_1 quantization. KV addresses use absolute positions. Only rotary embeddings
 // use the media-aware (time, height, width) canvas.
 void attention(sycl::queue& q, Workspace& w, const Layer& l, State& s, int rows, int begin, int capacity);
 
+void router_inputs(sycl::queue&, const float*, const float*, float*, Half*, int);
 void route_window(sycl::queue&, Workspace&, const uint8_t* cache, size_t stride, int rows);
 void expert_rows(sycl::queue& q, bool six, const unsigned long long* ptr, const int* starts, const int* count,
-                 const int* slots, const int* tokens, const float* activation, uint8_t* scratch, Half* workspace,
+                 const int* slots, const int* tokens, const float* unpacked, uint8_t* scratch, Half* workspace,
                  float* out, int rows);
 inline void project_coefficients(sycl::nd_item<1> it, const float* x, const float* weight, float* out, int row,
                                  int cols) {

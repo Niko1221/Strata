@@ -51,7 +51,7 @@ inline void gate_up(const uint8_t* base, const Q4Input* act, int first, int row,
     float g[Rows]{}, u[Rows]{};
     const uint8_t* data = base + 1152 * row;
     const int id[2] = {tok[first], tok[Rows == 2 ? first + 1 : first]};
-#pragma unroll 2
+#pragma unroll
     for (int k = 0; k < 8; ++k) {
         const Q4Weight a = get_q4(data + 144 * k, lane);
         const Q4Weight b = get_q4(data + GateBytes + 144 * k, lane);
@@ -99,16 +99,16 @@ inline float dot(const Q6Weight& w, const Q6Input& a) {
     return w.d * sycl::fma(a.e, float(dp4a(w.hi, a.y, 0) * w.s1), a.d * (dp4a(w.lo, a.x, 0) * w.s0));
 }
 
-template <bool Six, int Rows>
-inline void down_pair(const uint8_t* base, const Q4Input* act, int first, int row, int lane, const int* slots,
+template <bool Six, int Rows, int Cols>
+inline void down_tile(const uint8_t* base, const Q4Input* act, int first, int row, int lane, const int* slots,
                       float* out, sycl::sub_group sg) {
 #pragma clang fp contract(off)
-    float sum[2][Rows]{};
+    float sum[Cols][Rows]{};
     const auto* data = base + 2 * GateBytes;
 #pragma unroll 2
     for (int k = 0; k < (Six ? 4 : 2); ++k) {
 #pragma unroll
-        for (int c = 0; c < 2; ++c) {
+        for (int c = 0; c < Cols; ++c) {
             if constexpr (Six) {
                 const auto w = get_q6(data, row + c, k / 2, lane + 16 * (k % 2));
                 const auto* input = reinterpret_cast<const Q6Input*>(act);
@@ -123,7 +123,7 @@ inline void down_pair(const uint8_t* base, const Q4Input* act, int first, int ro
         }
     }
 #pragma unroll
-    for (int c = 0; c < 2; ++c)
+    for (int c = 0; c < Cols; ++c)
 #pragma unroll
         for (int e = 0; e < Rows; ++e) {
             const float v = reduce(sg, sum[c][e]);
@@ -133,65 +133,88 @@ inline void down_pair(const uint8_t* base, const Q4Input* act, int first, int ro
 
 // Form the lane records directly from the two halves of a 32-value
 // activation block. SwiGLU and the quantizer retain their native order.
-template <bool Swish, bool Six> void records(sycl::queue& q, const float* x, const float* up, Q4Input* y, int size) {
-    q.parallel_for(
-        sycl::nd_range<1>(size_t(size) / 4, 128), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
-            const int i = int(it.get_global_linear_id());
-            const int lane = i % 32;
-            auto sg = it.get_sub_group();
-            sycl::float4 v = reinterpret_cast<const sycl::float4*>(x)[i];
-            if constexpr (Swish) {
-                const sycl::float4 z = reinterpret_cast<const sycl::float4*>(up)[i];
+template <bool Swish, bool Six>
+inline void record(sycl::nd_item<1> it, int i, const float* x, const float* up, Q4Input* y) {
+    const int lane = i % 32;
+    auto sg = it.get_sub_group();
+    sycl::float4 v = reinterpret_cast<const sycl::float4*>(x)[i];
+    if constexpr (Swish) {
+        const sycl::float4 z = reinterpret_cast<const sycl::float4*>(up)[i];
 #pragma unroll
-                for (int j = 0; j < 4; j++) v[j] = (v[j] / (1.f + sycl::native::exp(-v[j]))) * z[j];
-            }
-            float high = 0.f;
+        for (int j = 0; j < 4; j++) v[j] = (v[j] / (1.f + sycl::native::exp(-v[j]))) * z[j];
+    }
+    float high = 0.f;
 #pragma unroll
-            for (int j = 0; j < 4; j++) high = sycl::fmax(high, sycl::fabs(v[j]));
+    for (int j = 0; j < 4; j++) high = sycl::fmax(high, sycl::fabs(v[j]));
 #pragma unroll
-            for (int shift = 4; shift; shift /= 2) high = sycl::fmax(high, sycl::permute_group_by_xor(sg, high, shift));
-            const float d = kernels::q8_1_finite(high / 127.f);
-            sycl::vec<int8_t, 4> codes;
+    for (int shift = 4; shift; shift /= 2) high = sycl::fmax(high, sycl::permute_group_by_xor(sg, high, shift));
+    const float d = kernels::q8_1_finite(high / 127.f);
+    sycl::vec<int8_t, 4> codes;
 #pragma unroll
-            for (int j = 0; j < 4; j++) codes[j] = kernels::q8_1_quant(v[j], d, high);
-            const int a = sycl::bit_cast<int>(codes);
-            const float dx = float(Half(d));
-            if constexpr (Six) {
-                const int b = sycl::permute_group_by_xor(sg, a, 16);
-                const float dy = sycl::permute_group_by_xor(sg, dx, 16);
-                if (lane < 16) reinterpret_cast<Q6Input*>(y)[i / 64 * 32 + 2 * lane + i / 32 % 2] = {a, b, dx, dy};
-            } else {
-                const int b = sycl::permute_group_by_xor(sg, a, 4);
-                const int c = sycl::permute_group_by_xor(sg, a, 8);
-                const int e = sycl::permute_group_by_xor(sg, a, 12);
-                const float dy = sycl::permute_group_by_xor(sg, dx, 8);
-                if (lane % 16 < 4) {
-                    constexpr int ones = 0x01010101;
-                    y[i / 16 * 4 + lane % 4] = {
-                        a, b, c, e, dx, dy, dp4a(ones, b, dp4a(ones, a, 0)), dp4a(ones, e, dp4a(ones, c, 0))};
-                }
-            }
-        });
+    for (int j = 0; j < 4; j++) codes[j] = kernels::q8_1_quant(v[j], d, high);
+    const int a = sycl::bit_cast<int>(codes);
+    const float dx = float(Half(d));
+    if constexpr (Six) {
+        const int b = sycl::permute_group_by_xor(sg, a, 16);
+        const float dy = sycl::permute_group_by_xor(sg, dx, 16);
+        if (lane < 16) reinterpret_cast<Q6Input*>(y)[i / 64 * 32 + 2 * lane + i / 32 % 2] = {a, b, dx, dy};
+    } else {
+        const int b = sycl::permute_group_by_xor(sg, a, 4);
+        const int c = sycl::permute_group_by_xor(sg, a, 8);
+        const int e = sycl::permute_group_by_xor(sg, a, 12);
+        const float dy = sycl::permute_group_by_xor(sg, dx, 8);
+        if (lane % 16 < 4) {
+            constexpr int ones = 0x01010101;
+            y[i / 16 * 4 + lane % 4] = {
+                a, b, c, e, dx, dy, dp4a(ones, b, dp4a(ones, a, 0)), dp4a(ones, e, dp4a(ones, c, 0))};
+        }
+    }
 }
 
-template <bool Six>
+template <bool Swish, bool Six> void records(sycl::queue& q, const float* x, const float* up, Q4Input* y, int size) {
+    q.parallel_for(sycl::nd_range<1>(size_t(size) / 4, 128),
+                   [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+                       record<Swish, Six>(it, int(it.get_global_linear_id()), x, up, y);
+                   });
+}
+
+// A 16-lane reduction owns a small run of output columns. A larger
+// run amortizes the extra Q6_K scale and activation reads for a panel.
+template <bool Six, int Cols, int Subgroup>
 void down(sycl::queue& q, const unsigned long long* ptr, const int* starts, const int* count, const int* slots,
           const float* gate, const float* up, Q4Input* act, float* out, int rows) {
     records<true, Six>(q, gate, up, act, rows * Routes * Hidden);
-    q.parallel_for(sycl::nd_range<2>{{size_t(rows * Routes), Width * 8}, {1, 128}},
-                   [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(32)]] {
+    q.parallel_for(sycl::nd_range<2>{{size_t(rows * Routes), Width * 16 / Cols}, {1, 128}},
+                   [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(Subgroup)]] {
                        const int id = int(it.get_global_id(0));
                        if (id >= *count) return;
-                       const int i = int(it.get_global_id(1)), row = i / 16 * 2, lane = i % 16;
+                       const int i = int(it.get_global_id(1)), row = i / 16 * Cols, lane = i % 16;
                        const uint8_t* w = reinterpret_cast<const uint8_t*>(ptr[id]);
                        const int end = starts[id + 1];
                        int j = starts[id];
                        for (; j + 1 < end; j += 2)
-                           down_pair<Six, 2>(w, act, j, row, lane, slots, out, it.get_sub_group());
-                       if (j < end) down_pair<Six, 1>(w, act, j, row, lane, slots, out, it.get_sub_group());
+                           down_tile<Six, 2, Cols>(w, act, j, row, lane, slots, out, it.get_sub_group());
+                       if (j < end) down_tile<Six, 1, Cols>(w, act, j, row, lane, slots, out, it.get_sub_group());
                    });
 }
 } // namespace
+
+// Give the router and its Q8 activation packer disjoint workgroups in
+// the same launch. Both read the normalized row, neither needs route IDs.
+void router_inputs(sycl::queue& q, const float* x, const float* router, float* scores, Half* scratch, int rows) {
+    constexpr int cols = Experts + 1;
+    const int buffers = rows * (Width / 4);
+    auto* y = reinterpret_cast<Q4Input*>(scratch);
+    const int router_size = rows * cols * 128;
+    q.parallel_for(sycl::nd_range<1>(router_size + buffers, 128),
+                   [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+                       const int i = it.get_global_linear_id();
+                       if (i < buffers)
+                           record<false, false>(it, i, x, nullptr, y);
+                       else
+                           project_coefficients(it, x, router, scores, (i - buffers) / 128, cols);
+                   });
+}
 
 // One subgroup routes one row. The top eight are distinct, so a bit per
 // row also gives the run length and an occurrence's rank within that run.
@@ -257,13 +280,14 @@ void route_window(sycl::queue& q, Workspace& w, const uint8_t* cache, size_t str
 }
 
 void expert_rows(sycl::queue& q, bool six, const unsigned long long* ptr, const int* starts, const int* count,
-                 const int* slots, const int* tokens, const float* activation, uint8_t* scratch, Half* extra,
-                 float* out, int n) {
+                 const int* slots, const int* tokens, const float* unpacked, uint8_t* scratch, Half* extra, float* out,
+                 int n) {
     const int units = n * Routes * Hidden;
     auto* gate = reinterpret_cast<float*>(scratch);
     auto* up = gate + units;
     auto* act = reinterpret_cast<Q4Input*>(extra);
-    records<false, false>(q, activation, nullptr, act, n * Width);
+    // A short request already produced records alongside the router.
+    if (unpacked) records<false, false>(q, unpacked, nullptr, act, n * Width);
     q.parallel_for(sycl::nd_range<2>{{size_t(n * Routes), Hidden * 16}, {1, 128}},
                    [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(16)]] {
                        const int id = int(it.get_global_id(0));
@@ -276,9 +300,14 @@ void expert_rows(sycl::queue& q, bool six, const unsigned long long* ptr, const 
                            gate_up<2>(w, act, j, row, lane, tokens, gate, up, it.get_sub_group());
                        if (j < end) gate_up<1>(w, act, j, row, lane, tokens, gate, up, it.get_sub_group());
                    });
-    if (six)
-        down<true>(q, ptr, starts, count, slots, gate, up, act, out, n);
+    if (six) {
+        if (n <= 2)
+            down<true, 2, 16>(q, ptr, starts, count, slots, gate, up, act, out, n);
+        else
+            down<true, 4, 16>(q, ptr, starts, count, slots, gate, up, act, out, n);
+    } else if (n == 1)
+        down<false, 2, 16>(q, ptr, starts, count, slots, gate, up, act, out, n);
     else
-        down<false>(q, ptr, starts, count, slots, gate, up, act, out, n);
+        down<false, 2, 32>(q, ptr, starts, count, slots, gate, up, act, out, n);
 }
 } // namespace strata::minicpmo

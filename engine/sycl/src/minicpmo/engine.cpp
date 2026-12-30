@@ -127,9 +127,15 @@ void Engine::prepare(const float* src, int n, int cols) {
 
 void Engine::project(const Matrix& m, int n, float* out) {
     if (n > 8) {
-        for (int i = 0; i < n; i += DenseRows) {
-            blas::gemm(q, Op::trans, Op::nontrans, m.out, std::min(n - i, DenseRows), m.in, 1.f,
-                       m.panel, m.in, w.input + i * m.in, m.in, 0.f, out + i * m.out, m.out);
+        // Amortize oneMKL dispatch for the narrow KV/shared products
+        // and the output projections. Keep the 512-wide panel under
+        // the GEMM kernel switch at 4K and preserve the old tail shape.
+        const int tile = m.out == Hidden ? 2048 : m.out == Width ? 8192 : DenseRows;
+        for (int i = 0; i < n;) {
+            const int count = n - i >= tile ? tile : std::min(n - i, DenseRows);
+            blas::gemm(q, Op::trans, Op::nontrans, m.out, count, m.in, 1.f, m.panel, m.in, w.input + i * m.in, m.in,
+                       0.f, out + i * m.out, m.out);
+            i += count;
         }
     } else {
         dense_rows(q, m, w.activation, out, n);
@@ -138,18 +144,10 @@ void Engine::project(const Matrix& m, int n, float* out) {
 
 // Keep the recurrence coefficients and router in FP32.
 void Engine::project_f32(const float* x, const float* weight, float* out, int n, int cols) {
-    if (n > 8) {
-        for (int i = 0; i < n; i += DenseRows) {
-            blas::gemm(q, Op::trans, Op::nontrans, cols, std::min(n - i, DenseRows), Width, 1.f,
-                       weight, Width, x + i * Width, Width, 0.f, out + i * cols, cols);
-        }
-        return;
+    for (int i = 0; i < n; i += DenseRows) {
+        blas::gemm(q, Op::trans, Op::nontrans, cols, std::min(n - i, DenseRows), Width, 1.f, weight, Width,
+                   x + i * Width, Width, 0.f, out + i * cols, cols);
     }
-    constexpr int wg = 128;
-    q.parallel_for(sycl::nd_range<1>(size_t(n) * cols * wg, wg), [=](sycl::nd_item<1> it) {
-        const int row = int(it.get_group(0));
-        project_coefficients(it, x, weight, out, row, cols);
-    });
 }
 
 void Engine::forward(const int32_t* ids, const Position* pos, int n, int output_rows, const Media* media) {
@@ -194,10 +192,9 @@ void Engine::forward(const int32_t* ids, const Position* pos, int n, int output_
         } else {
             mix(l, state[i], n);
         }
-        prepare(w.mix, n, StateWidth);
+        if (!l.attention() || n <= 8) prepare(w.mix, n, StateWidth);
         project(l.projection, n, w.temp);
         rms(w.x, w.temp, l.post, n, w.h);
-        project_f32(w.h, l.router, w.scores, n, Experts + 1);
         experts(l, n, grouped && i + 1 < Layers ? model.layers[i + 1].pre : nullptr);
         if (use_draft) draft->tap(i, w.x, n, position);
     }

@@ -13,7 +13,11 @@ template <int Tile, bool Drafting, bool Packed = false>
 void grouped_attention(sycl::queue& q, const float* query, const float* norm, const Half* queries, const Half* kc,
                        const Half* vc, float* out, Half* draft_out, float* tmp, int rows, int begin, int capacity) {
     static_assert(QHeads == 16 && KVHeads == 2 && Dim == 256);
-    constexpr int Copies = Drafting ? 2 : 1, N = 4;
+    constexpr int Copies = Drafting ? 2 : 1, N = Packed ? 8 : 4;
+    // Reuse each pair of probability vectors for two independent value
+    // bands. Bound the unrolled part of the long-context accumulation.
+    constexpr int Bands = Packed ? 2 : 1;
+    constexpr int QUnroll = Packed ? 4 : 16, VUnroll = Packed ? 2 : 16;
     // Retain the residual of the FP16 query and of the attention
     // probability. Short panels have room for two separate accumulation
     // chains. For larger tiles, accumulate the low part immediately.
@@ -44,7 +48,7 @@ void grouped_attention(sycl::queue& q, const float* query, const float* norm, co
             for (int t = 0; t < Copies; ++t)
 #pragma unroll
                 for (int j = 0; j < Slice; ++j) scores[t][j] = tiny[t][j] = 0.f;
-#pragma unroll
+#pragma unroll QUnroll
             for (int d = 0; d < Dim; d += 16) {
                 simd<int, R * 8> hi[Copies], lo[Copies];
 #pragma unroll
@@ -128,31 +132,41 @@ void grouped_attention(sycl::queue& q, const float* query, const float* norm, co
                     }
                 }
             }
+#pragma unroll VUnroll
+            for (int band = 0; band < Dim / 16; band += Bands) {
+                simd<float, R * 16> y[Bands][Copies], yl[Bands][Copies];
 #pragma unroll
-            for (int band = 0; band < Dim / 16; ++band) {
-                simd<float, R * 16> y[Copies], yl[Copies];
+                for (int u = 0; u < Bands; ++u)
 #pragma unroll
-                for (int t = 0; t < Copies; t++) y[t] = yl[t] = 0.f;
+                    for (int t = 0; t < Copies; t++) y[u][t] = yl[u][t] = 0.f;
 #pragma unroll
                 for (int j = 0; j < Slice; ++j) {
-                    auto load = load_2d<uint16_t, 16, 16, 1, false, true>(v, W, stop - 1, W, 16 * band, pos + 16 * j);
-                    simd<int, 128> b = load.template bit_cast_view<int>();
 #pragma unroll
-                    for (int t = 0; t < Copies; t++) {
-                        y[t] = xmx::dpas<8, R, float, float, int, int, fp, fp>(y[t], b, hi[t][j]);
-                        if constexpr (separate)
-                            yl[t] = xmx::dpas<8, R, float, float, int, int, fp, fp>(yl[t], b, lo[t][j]);
-                        else if constexpr (!Drafting)
-                            y[t] = xmx::dpas<8, R, float, float, int, int, fp, fp>(y[t], b, lo[t][j]);
+                    for (int u = 0; u < Bands; ++u) {
+                        auto load =
+                            load_2d<uint16_t, 16, 16, 1, false, true>(v, W, stop - 1, W, 16 * (band + u), pos + 16 * j);
+                        simd<int, 128> b = load.template bit_cast_view<int>();
+#pragma unroll
+                        for (int t = 0; t < Copies; t++) {
+                            auto& acc = y[u][t];
+                            acc = xmx::dpas<8, R, float, float, int, int, fp, fp>(acc, b, hi[t][j]);
+                            if constexpr (separate)
+                                yl[u][t] = xmx::dpas<8, R, float, float, int, int, fp, fp>(yl[u][t], b, lo[t][j]);
+                            else if constexpr (!Drafting)
+                                acc = xmx::dpas<8, R, float, float, int, int, fp, fp>(acc, b, lo[t][j]);
+                        }
                     }
                 }
 #pragma unroll
                 for (int t = 0; t < Copies; t++) {
                     int tileid = ((index + (Drafting ? R : Q) * t) / R) * pieces + piece;
-                    if constexpr (separate) y[t] += yl[t] * (1.f / 4096.f);
-                    if (block + t < size)
-                        store_2d<float, 16, R>(tmp + size_t(tileid) * Dim * R, Dim * 4 - 1, R - 1, Dim * 4 - 1,
-                                               16 * band, 0, y[t]);
+#pragma unroll
+                    for (int u = 0; u < Bands; ++u) {
+                        if constexpr (separate) y[u][t] += yl[u][t] * (1.f / 4096.f);
+                        if (block + t < size)
+                            store_2d<float, 16, R>(tmp + size_t(tileid) * Dim * R, Dim * 4 - 1, R - 1, Dim * 4 - 1,
+                                                   16 * (band + u), 0, y[u][t]);
+                    }
                 }
             }
         });
