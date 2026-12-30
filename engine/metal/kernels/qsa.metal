@@ -295,88 +295,99 @@ static inline uint okey(float f) {
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
 kernel void qsa_topk(device const float* scores [[buffer(0)]], device int* ids [[buffer(1)]],
-                     constant QsaArgs& a [[buffer(2)]],
-                     uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
-                     ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
-    threadgroup atomic_uint hist[256];
-    threadgroup uint sel[4];
-    threadgroup uint pref[32];
+                      constant QsaArgs& a [[buffer(2)]],
+                      uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
+                      ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    // Stripe the 32 SIMD groups across four histograms to reduce bin contention.
+    threadgroup atomic_uint hist[1024];
+    threadgroup uint sgs[32], sgs2[32];
+    threadgroup uint sel[3];
     const int t = int(tg.x);
-    const uint n_kv = a.pos0 + uint(t) + 1, n_bid = n_kv >> 2, nb = n_bid + 1;
+    const uint n_kv = (a.pos0 + uint(t)) + 1, n_bid = n_kv >> 2, nb = n_bid + 1;
     device int* out = ids + t * QBUDGET;
     device const float* sc = scores + uint(t) * (a.max_cells / 4 + 2);
     if (n_kv <= QBUDGET) {
         for (uint c = tid; c < n_kv; c += 1024) out[c] = int(c);
         return;
     }
-    // radix select of the `need`-th largest cell key
     uint prefix = 0, pmask = 0, need = QBUDGET;
     for (int pass = 0; pass < 4; ++pass) {
         const int shift = 24 - 8 * pass;
-        if (tid < 256) atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
+        atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint b = tid; b < nb; b += 1024) {
             const uint k = okey(sc[b]);
             if ((k & pmask) == prefix) {
                 const uint w = b < n_bid ? 4u : (n_kv & 3u);
-                if (w) atomic_fetch_add_explicit(&hist[(k >> shift) & 255u], w, memory_order_relaxed);
+                if (w) atomic_fetch_add_explicit(&hist[((sg & 3u) * 256u) + ((k >> shift) & 255u)], w, memory_order_relaxed);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid == 0) {
-            uint acc = 0, d = 0;
-            for (int v = 255; v >= 0; --v) {
-                const uint h = atomic_load_explicit(&hist[v], memory_order_relaxed);
-                if (acc + h >= need) { d = uint(v); break; }
-                acc += h;
-            }
-            sel[0] = d;
-            sel[1] = need - acc;
+        // thread i < 256 holds bin 255 - i: an exclusive prefix over i = the cells of the higher digits
+        uint cnt = 0, ex = 0;
+        if (tid < 256) {
+            for (uint i = 255 - tid; i < 1024; i += 256)
+                cnt += atomic_load_explicit(&hist[i], memory_order_relaxed);
+            ex = simd_prefix_exclusive_sum(cnt);
+            if (lane == 31) sgs[sg] = ex + cnt;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < 256) {
+            uint above = ex;
+            for (int i = 0; i < int(sg); ++i) above += sgs[i];
+            if (above < need && above + cnt >= need) { sel[0] = 255u - tid; sel[1] = need - above; sel[2] = cnt; }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         prefix |= sel[0] << shift;
         pmask |= 255u << shift;
         need = sel[1];
+        // At most one short block exists. A bin with <=4 cells contains
+        // just one nonempty block. A fully selected bin needs no ordering.
+        const bool done = (sel[2] <= 4 || sel[2] == need);
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (done) break;
     }
-    // T = prefix; take every cell with key > T and the first `need` cells (lowest index) with key == T, ascending.
-    // Pass over blocks in order of index with a prefix scan of each block's selected cell count.
     const uint T = prefix;
-    uint base = 0, eq_taken = 0;
-    for (uint b0 = 0; b0 < nb; b0 += 1024) {
-        const uint b = b0 + tid;
-        uint w = 0, weq = 0;
-        if (b < nb) {
-            const uint k = okey(sc[b]);
-            const uint cells = b < n_bid ? 4u : (n_kv & 3u);
-            if (k > T) w = cells;
-            else if (k == T) weq = cells;
-        }
-        // equal-key cells: the lowest first, `need` of them in total
-        const uint eq_before = simd_prefix_exclusive_sum(weq);
-        if (lane == 31) pref[sg] = eq_before + weq;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        uint eq_sg = 0;
-        for (int i = 0; i < int(sg); ++i) eq_sg += pref[i];
-        uint eq_tot = 0;
-        for (int i = 0; i < 32; ++i) eq_tot += pref[i];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        const uint eq0 = eq_taken + eq_sg + eq_before;
-        uint take_eq = 0;
-        if (weq && eq0 < need) take_eq = min(weq, need - eq0);
-        const uint mine = w + take_eq;
-        const uint before = simd_prefix_exclusive_sum(mine);
-        if (lane == 31) pref[sg] = before + mine;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        uint off = base;
-        for (int i = 0; i < int(sg); ++i) off += pref[i];
-        uint tot = 0;
-        for (int i = 0; i < 32; ++i) tot += pref[i];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        off += before;
-        for (uint c = 0; c < mine; ++c) out[off + c] = int(4 * b + c);
-        base += tot;
-        eq_taken += eq_tot;
+    const uint per = (nb + 1023) / 1024, b0 = min(nb, uint(tid) * per), b1 = min(nb, b0 + per);
+    // For up to 96 blocks per lane, remember which scores can contribute
+    // so the emission pass only revisits those blocks in ascending order.
+    uint gt = 0, eq = 0;
+    uint3 keep = uint3(0);
+    for (uint b = b0; b < b1; ++b) {
+        const uint k = okey(sc[b]) & pmask;
+        const uint cells = b < n_bid ? 4u : (n_kv & 3u);
+        if (per <= 96 && k >= T) keep[(b - b0) >> 5] |= 1u << ((b - b0) & 31);
+        if (k > T) gt += cells;
+        else if (k == T) eq += cells;
+    }
+    const uint eqb = simd_prefix_exclusive_sum(eq);
+    if (lane == 31) sgs2[sg] = eqb + eq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint eq_before = eqb;
+    for (int i = 0; i < int(sg); ++i) eq_before += sgs2[i];
+    const uint eq_take = eq_before >= need ? 0u : min(eq, need - eq_before);
+    const uint mine = gt + eq_take;
+    const uint mb = simd_prefix_exclusive_sum(mine);
+    if (lane == 31) sgs[sg] = mb + mine;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint off = mb;
+    for (int i = 0; i < int(sg); ++i) off += sgs[i];
+    uint left = eq_take;
+    auto emit = [&](uint b) {
+        const uint k = okey(sc[b]) & pmask;
+        const uint cells = b < n_bid ? 4u : (n_kv & 3u);
+        uint take = 0;
+        if (k > T) take = cells;
+        else if (k == T) { take = min(cells, left); left -= take; }
+        for (uint c = 0; c < take; ++c) out[off + c] = int(4 * b + c);
+        off += take;
+    };
+    if (per > 96) {
+        for (uint b = b0; b < b1; ++b) emit(b);
+    } else {
+        for (uint word = 0; word < 3; ++word)
+            for (uint bits = keep[word]; bits; bits &= bits - 1u)
+                emit(b0 + 32 * word + ctz(bits));
     }
 }
 
