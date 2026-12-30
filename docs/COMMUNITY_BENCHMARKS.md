@@ -20,6 +20,11 @@ and their limits. Report what you actually measured and label estimates separate
 
 ## Community reports
 
+- [2026-12-27: AMD Radeon RX 7700 XT 12 GB (gfx1101), Ryzen 7 5800X, 64 GB RAM, Windows 10](bench-results/2026-12-27-community-rx7700xt-qwen4-compact/README.md):
+  Strata desktop with `strata-q4-lite` `0.1.94-windows-x86_64-hip`, `Qwen4-35B-A3B` Compact at 262,144-token context (`--kv int8 --kv-grow --spec 2 --vram-reserve-mib 1536`);
+  live serving logs: decode 60–74 tok/s (~68 average over 15 requests), cold prefill ~1,136 tok/s, MTP draft acceptance ~79%, expert-cache hit 84–91%, engine ~8.6 GB working set.
+  Same machine also lists a `Qwen3.8-Flash-Next` IQ3_XXS 128K preset (engine 0.1.55): decode 23.8 tok/s, 4K prompt 259.0 tok/s, ~45.8 GiB RSS.
+  Observational report from serving logs and one tuning run; not the standard `strata bench run` protocol.
 - [2026-12-27: 2x AMD Radeon RX 6900 XT 16 GB (gfx1030), Ryzen 5 5600X, 128 GB RAM, Linux](bench-results/2026-12-27-community-2x-rx-6900-xt-nemochonk-nano/README.md):
   NemoChonk Nano 95B-A7B GSQ-RCO IQ3_S with DMTP-5, standard-v1 at 131,072-token context: stock `main` `464a7bde8` on one card 618 / 575 tok/s prompt at 4K / 16K
   and 58.7 tok/s decode; an unmerged opt-in branch (`4721ee8c2`, not stock `main`, rerun 2026-12-30, part of its prompt path is lossy int8) 1,963 / 1,817 and 71.2 / 67.2 on one card, 2,727 / 3,288 and 96.7 / 92.0 on two.
