@@ -1894,6 +1894,18 @@ __global__ void k_topk_det(const float* __restrict__ scores, int stride, int32_t
 void launch_topk_det(const float* scores, int stride, int32_t* topk_out, int pos_start, int T, int topk, cudaStream_t st) {
     k_topk_det<<<T, 256, 0, st>>>(scores, stride, topk_out, pos_start, topk);
 }
+}  // namespace ncx
+#include "ncx_hip_mqa_r2.cuh"  // RDNA2: one-wave dot2 prompt attention over a Q8_0 K/V cache (default ON on gfx103x, #12018)
+namespace ncx {
+bool launch_mqa_prefill_r2_q8(const __nv_bfloat16* q, const void* k_cache, const void* v_cache, const int32_t* sparse_idx, int topk, __nv_bfloat16* out,
+                              int pos_start, int T, int n_heads, cudaStream_t st) {
+#if defined(STRATA_USE_HIP)
+    return mqar2::launch_impl(q, k_cache, v_cache, sparse_idx, topk, out, pos_start, T, n_heads, st);
+#else
+    (void)q; (void)k_cache; (void)v_cache; (void)sparse_idx; (void)topk; (void)out; (void)pos_start; (void)T; (void)n_heads; (void)st;
+    return false;
+#endif
+}
 
 #include "ncx_mtp_kernels.cuh"
 

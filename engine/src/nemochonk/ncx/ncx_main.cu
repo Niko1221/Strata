@@ -7638,6 +7638,9 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo, bool x_prequant) {
 
     const bool eff_kv_is_host = kv_stream_on && (eff_kc == d.kc || eff_vc == d.vc);
     static const bool mqa_wr = !std::getenv("NCX_MQA_WR") || std::atoi(std::getenv("NCX_MQA_WR")) != 0;
+    // #12018: RDNA2 (gfx103x) one-wave dot2 Q8_0 MQA prefill (default ON; NCX_MQA_R2=0 disables).
+    static const bool mqa_r2 = !std::getenv("NCX_MQA_R2") || std::atoi(std::getenv("NCX_MQA_R2")) != 0;
+    const bool mqa_r2_ok = mqa_r2 && !use_planar && !eff_kv_is_host && eff_sparse == sparse && kv_type == NcKvType::Q8_0 && T > 8;
     if (use_planar) {
         const int step_p = (record_hist && T > 8) ? 8 : T;
         for (int t0 = 0; t0 < T; t0 += step_p) {
@@ -7703,6 +7706,7 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo, bool x_prequant) {
                              d_split_o, d_split_ml, p0 + t0, tb, ATT_HEADS, ATT_HD, st, nullptr,
                              kv_type, use_tc_mqa);
         }
+    } else if (mqa_r2_ok && ncx::launch_mqa_prefill_r2_q8(d_dsa_q, eff_kc, eff_vc, eff_sparse, DSA_TOPK, d_dsa_o, p0, T, ATT_HEADS, st)) {
     } else if (!(mqa_wr && !eff_kv_is_host && kv_type == NcKvType::BF16 && T > 8 && ncx::launch_mqa_prefill_whole_row(d_dsa_q, (const bf16*)eff_kc, (const bf16*)eff_vc, eff_sparse, DSA_TOPK, d_dsa_o, p0, T, ATT_HEADS, nc_device_sm_version(0), st))) {
         const size_t need_split_slots = (T <= 8) ? (size_t)T * 32 : ((T <= 16 && p0 + T >= 512) ? (size_t)T * 4 : (size_t)T);
         if (!d_split_o || !d_split_ml || need_split_slots > split_slots_cap) {
