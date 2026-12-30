@@ -1019,10 +1019,11 @@ class Catalog:
         if not images or self.reader_state() == "missing" or self.pictures_not_on_card():
             return "off"
         if self.is_mac():
-            return VR.default_mode(None, unified=True)           # a Mac (unified memory): the Metal reader, nothing to keep free for a card
+            return VR.default_mode(None, unified=True, flash_next=True)  # a Mac (unified memory): the Metal reader, nothing to keep free for a card
         comp = self.computer()
         vram = comp.main_vram_gb
-        return VR.default_mode(vram, "intel" if comp.engine_vendor == "intel" else "") if vram > 0 else "cpu"      # no usable card: nothing to read on, the CPU reader
+        # Mature Qwen3.8-Flash-Next (the only family reaching here; active v0.2.47 families returned above) keeps its untouched 23 GiB / Intel CPU rule.
+        return VR.default_mode(vram, "intel" if comp.engine_vendor == "intel" else "", flash_next=True) if vram > 0 else "cpu"
 
     def pictures_not_on_card(self, family: str | None = None) -> bool:
         """T14: an Intel Arc card on Linux whose engine does not carry the picture reader (the engine route that builds the model's pack from the files itself
