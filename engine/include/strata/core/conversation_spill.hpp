@@ -391,7 +391,7 @@ public:
     /// than the whole tier, or the write failed; nothing of this call is then left on the disk.  The file is written outside the
     /// lock, under a budget reserved for it.
     /// The entries `image` replaces stay until it is complete: for that time the tier may pass its cap by their size.  Where the
-    /// disk has no room for both, or does not say, they go before the write.
+    /// disk has room only without them, they go before the write.
     /// `write_opts`: of the file write (tests: `fault`, `progress`)
     bool put(const SavedConversation& image, const SessionFileIdentity& id, std::string& error,
              uint64_t* serial_out = nullptr, const SessionWriteOptions& write_opts = {}) {
@@ -793,12 +793,15 @@ private:
             go[victim] = kEvicted;
             freed += entries_[victim].bytes;
         }
-        // the disk takes the file, its index and the writes in flight beside what stays; else the replaced entries go first (the
-        // write itself finds out whether that is enough)
+        // the disk takes the file, its index and the writes in flight beside what stays; else the replaced entries go first, but
+        // only where that makes the room: too little even then, or free space unknown, they stay and the write itself finds out
         const uint64_t want = need + index_bytes(image) + budget_.reserved;
         const std::optional<uint64_t> have = disk_free();
-        for (size_t i = 0; i < go.size() && (!have || *have + freed < want); ++i)
-            if (go[i] == kReplaced && !entries_[i].leaving) {   // (another write still counts on a leaving one)
+        uint64_t first = 0;   // what they would free (another write still counts on a leaving one)
+        for (size_t i = 0; i < go.size(); ++i) if (go[i] == kReplaced && !entries_[i].leaving) first += entries_[i].bytes;
+        if (!have || *have + freed + first < want) return true;
+        for (size_t i = 0; i < go.size() && *have + freed < want; ++i)
+            if (go[i] == kReplaced && !entries_[i].leaving) {
                 go[i] = kEvicted;
                 freed += entries_[i].bytes;
             }

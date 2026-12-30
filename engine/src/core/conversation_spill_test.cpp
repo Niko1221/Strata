@@ -810,18 +810,25 @@ int main() {
             check(t.put(grown, id, e, nullptr, w) && !there && t.size() == 2 && t.best(prompt, {}, true).tokens == 4,
                   "disk: room for one: the older one goes first, no other entry, and the write succeeds");
             check(again(), "disk: again");
-            room = 0;
-            check(t.can_put(t.states(grown), need, e) && t.put(grown, id, e, nullptr, w) && !there && t.size() == 2,
-                  "disk: too little even for one: the older one goes first and the write decides, never a refusal");
-            check(again(), "disk: again");
-            readable = false;
-            check(t.can_put(t.states(grown), need, e) && t.put(grown, id, e, nullptr, w) && !there && t.size() == 2,
-                  "disk: free space unknown: the older one goes first, never a refusal");
-            readable = true;
-            check(again(), "disk: again");
+            room = file;
             w.fault = [](const char* step) { return std::string(step) == "file_flush" ? ENOSPC : 0; };
             check(!t.put(grown, id, e, nullptr, w) && t.size() == 1 && t.best(prompt, {}, true).tokens == 0 && t.budget().reserved == 0,
                   "disk: it went first and the write fails: both are gone, as before");
+            for (const bool known : {true, false}) {   // deleting it would not make the room, or nobody knows: it stays, the write decides
+                readable = known;
+                room = 0;
+                check(again(), "disk: again");
+                there = false;
+                check(t.can_put(t.states(grown), need, e) && !t.put(grown, id, e, nullptr, w) && there && t.size() == 2 &&
+                          t.best(prompt, {}, true).tokens == 5 && t.budget().reserved == 0,
+                      "disk: too little even without it, or free space unknown: a failed write leaves the older one");
+                w.fault = {};
+                check(t.put(grown, id, e, nullptr, w) && there && t.size() == 2 && t.best(prompt, {}, true).tokens == 4,
+                      "disk: ...and never a refusal: a write that succeeds replaces it");
+                w.fault = [](const char* step) { return std::string(step) == "file_flush" ? ENOSPC : 0; };
+            }
+            readable = true;
+            for (size_t k = t.size(); k-- > 0;) if (t.entry(k).live.ids[0] == 1) t.drop(k);
             // a second write while the first one is under way
             check(t.put(older, id, e) && t.put(img({700, 1}, {}), id, e) && t.size() == 3, "disk: the older copy and one more");
             bool nested = false, both = false, first_gone = false, kept_older = false;
@@ -832,10 +839,9 @@ int main() {
             w.progress = [&](uint64_t, uint64_t) {
                 if (nested) return;
                 nested = true;
-                room = file + tables;   // enough for one more, but not beside the write under way
+                room = 2 * file - MiB / 2;   // enough for one more, but beside the write under way only without what it replaces
                 std::string e2;
                 both = t.put(img({700, 1, 2}, {}), id, e2, nullptr, in) && first_gone && t.best(prompt, {}, true).tokens == 5;
-                room = file;
                 both = both && t.put(twin, id, e2, nullptr, in2) && kept_older && t.size() == 3;
             };
             room = UINT64_MAX / 2;
