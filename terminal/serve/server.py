@@ -1381,6 +1381,7 @@ class StrataEngine:
         ready_window = ENGINE_READY_S                    # (read once: a config's engine_ready_s is applied before this start)
         ready_deadline = None if ready_window is None else ReadyDeadline(ready_window, self._ready_signs)
         timed_out = False
+        adapter_error = None
         while True:
             left = None if ready_deadline is None else ready_deadline.left()
             if left is not None and left <= 0:
@@ -1392,6 +1393,8 @@ class StrataEngine:
                 continue
             if line is None:
                 break
+            if self.nemochonk_engine and line.startswith("ERR head_lora "):
+                adapter_error = line[len("ERR head_lora "):].strip()
             if line.startswith("INFO "):
                 self._update_info(line)
             if line.startswith("READY"):
@@ -1427,6 +1430,8 @@ class StrataEngine:
                     self.log.close()
             except (OSError, subprocess.TimeoutExpired):
                 pass
+            if adapter_error and proc.returncode in (1, 2):
+                raise EngineDied(f"ncx: output LoRA configuration: {adapter_error}")
             if not timed_out and _attempt < START_RETRIES and \
                     transient_start_failure(log, log_start, time.monotonic() - spawned_at, proc.returncode):
                 wait_s = 2.0 * (2 ** _attempt)              # 2, 4, 8 s: the previous process's GPU queues go away
@@ -12637,7 +12642,7 @@ _NON_ROLLBACK_START_REFUSAL = re.compile(
     r"did not report READY within|timed?[ -]?out|killed by signal 9\b|\bsigkill\b|oom-killer|systemd-oomd|"
     r"unknown argument|unknown option|unrecognized option|missing required|no such file|"
     r"cannot open|failed to open|permission denied|bad magic|split\.tensors\.count|"
-    r"address already in use|port .*in use",
+    r"address already in use|port .*in use|^ncx: output LoRA configuration:",
     re.I,
 )
 

@@ -81,6 +81,23 @@ class ContextMemoryError(unittest.TestCase):
 
 
 class HeadLoRATest(unittest.TestCase):
+    def test_adapter_refusal_does_not_roll_back_the_engine(self):
+        import subprocess
+        from unittest.mock import patch
+
+        # No log file: a bad adapter must be distinguishable from a crash even without stderr.
+        def launch(_, cmd, **kwargs):
+            return subprocess.Popen([sys.executable, "-c", script], **kwargs)
+
+        with patch.object(server, "popen", launch), patch.object(server, "end_leftover_engines"):
+            for reason in ("invalid adapter", ""):
+                script = f"print('ERR head_lora {reason}'); raise SystemExit(2)" if reason else "raise SystemExit(2)"
+                with self.subTest(reason=reason), self.assertRaises(server.EngineDied) as raised:
+                    server.StrataEngine("strata-nemochonk", ["--head-lora", "bad.gguf"])
+                self.assertEqual(server._should_rollback_unproven_start(raised.exception), not reason)
+                if reason:
+                    self.assertIn(reason, str(raised.exception))
+
     def test_legacy_and_future_engines(self):
         engine = object.__new__(server.StrataEngine)
         req = {"lora": [{"id": 0, "scale": 1}]}

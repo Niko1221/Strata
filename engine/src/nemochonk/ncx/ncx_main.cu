@@ -89,6 +89,12 @@ using bf16 = __nv_bfloat16;
 // --vram-reserve-mib N: VRAM left free for other programs (the app's "GPU memory for other apps"); < 0 = the arch table default (0.375 GiB)
 static double g_vram_reserve_mib = -1;
 
+// Also report on the serve pipe: stderr can be disabled before READY.
+static void refuse_head_lora(const char* reason) {
+    std::fprintf(stderr, "ncx: %s\n", reason);
+    std::printf("ERR head_lora %s\n", reason);
+}
+
 static double now_s() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
@@ -2493,7 +2499,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     d_logits = dalloc<float>((size_t)logit_rows * VOCAB);
 #if !defined(STRATA_USE_HIP)
     if (!head_loras.load<NcGgufDir>(head_lora_paths, "nemochonk", H, VOCAB, logit_rows, true)) {
-        std::fprintf(stderr, "ncx: unable to load output LoRA (check format, dimensions and free VRAM)\n");
+        refuse_head_lora("unable to load output LoRA (check format, dimensions and free VRAM)");
         return false;
     }
 #endif
@@ -7289,11 +7295,11 @@ int main(int argc, char** argv) {
         else if (a == "--vision-mode") vision_mode = nx();
         else if (a == "--head-lora" || a == "--head-loras") {
 #if defined(STRATA_USE_HIP)
-            std::fprintf(stderr, "ncx: --head-lora requires CUDA\n");
+            refuse_head_lora("--head-lora requires CUDA");
             return 2;
 #else
             if (cmd != "serve" || !head_files.append(nx(), a == "--head-loras")) {
-                std::fprintf(stderr, "ncx: with --serve use --head-lora FILE repeatedly or one --head-loras A,B (max 8), not both\n");
+                refuse_head_lora("with --serve use --head-lora FILE repeatedly or one --head-loras A,B (max 8), not both");
                 return 2;
             }
 #endif
