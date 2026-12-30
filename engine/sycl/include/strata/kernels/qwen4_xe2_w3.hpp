@@ -68,10 +68,11 @@ bool qwen4_xe2_w3_prewarm_moe(int n_layers, int n_expert, int top_k, int n_embd,
                               const uint8_t* cache_base, const uint64_t* slot_off, int64_t blob_stride,
                               void* stream) noexcept;
 
-/// Re-upload expert device pointers if any resident slot moved (e.g. after refresh_ar() returns to 100% resident).
-/// Zero-cost no-op when h_res is unchanged; safe without graph re-capture because dexperts pointers stay fixed.
+/// Re-upload expert device pointers if any resident slot moved (e.g. after refresh_ar() returns to 100% resident
+/// or after BankedSlabs regrow changes slab base addresses when force=true).
 void qwen4_xe2_w3_refresh_moe_slots(const int32_t* h_res, const uint8_t* cache_base,
-                                    const uint64_t* slot_off, int64_t blob_stride, void* stream) noexcept;
+                                    const uint64_t* slot_off, int64_t blob_stride, void* stream,
+                                    bool force = false) noexcept;
 
 /// True if Wave-3 MoE is prewarmed and ready for this layer/shape (O(1) query for skipping redundant router/plan).
 bool qwen4_xe2_w3_layer_ready(int layer, int gu_type, int d_type, int n_tok, int n_embd, int n_ff,
@@ -191,7 +192,7 @@ inline bool qwen4_xe2_w3_prewarm_moe(int, int, int, int, int, int, const Qwen4W3
                                      const int32_t*, const uint8_t*, const uint64_t*, int64_t,
                                      void*) noexcept { return false; }
 inline void qwen4_xe2_w3_refresh_moe_slots(const int32_t*, const uint8_t*, const uint64_t*, int64_t,
-                                           void*) noexcept {}
+                                           void*, bool = false) noexcept {}
 inline bool qwen4_xe2_w3_layer_ready(int, int, int, int, int, int, int, int, void*) noexcept { return false; }
 inline void qwen4_xe2_w3_release() noexcept {}
 inline bool qwen4_xe2_w3_try_moe_layer(int, int, int, int, int, int, int, int, const float*,

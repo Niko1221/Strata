@@ -27,7 +27,7 @@ bool qwen4_xe2_w3_prewarm_moe(int, int, int, int, int, int, const Qwen4W3MoeLaye
     return false;
 }
 
-void qwen4_xe2_w3_refresh_moe_slots(const int32_t*, const uint8_t*, const uint64_t*, int64_t, void*) noexcept {}
+void qwen4_xe2_w3_refresh_moe_slots(const int32_t*, const uint8_t*, const uint64_t*, int64_t, void*, bool) noexcept {}
 
 bool qwen4_xe2_w3_layer_ready(int, int, int, int, int, int, int, int, void*) noexcept { return false; }
 

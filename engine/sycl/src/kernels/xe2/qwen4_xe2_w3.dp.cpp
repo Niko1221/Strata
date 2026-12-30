@@ -547,12 +547,14 @@ bool qwen4_xe2_w3_prewarm_moe(int n_layers, int n_expert, int top_k, int n_embd,
 }
 
 void qwen4_xe2_w3_refresh_moe_slots(const int32_t* h_res, const uint8_t* cache_base,
-                                    const uint64_t* slot_off, int64_t blob_stride, void* stream) noexcept {
+                                    const uint64_t* slot_off, int64_t blob_stride, void* stream,
+                                    bool force) noexcept {
     if (!h_res || !cache_base || !stream) return;
     std::lock_guard<std::mutex> lk(g_w3_mu);
     if (!g_w3.ready || !g_w3.q || g_w3.q != strata::q_of(stream)) return;
     const size_t total = (size_t) g_w3.n_layers * (size_t) g_w3.n_expert;
-    if (g_w3.h_res_snap.size() == total && std::memcmp(g_w3.h_res_snap.data(), h_res, total * sizeof(int32_t)) == 0)
+    if (!force && g_w3.h_res_snap.size() == total &&
+        std::memcmp(g_w3.h_res_snap.data(), h_res, total * sizeof(int32_t)) == 0)
         return;
     try {
         std::vector<Moe3Expert> hexp((size_t) g_w3.n_expert);

@@ -312,6 +312,10 @@ public:
     /// STRATA_VERIFY_PROFILE=1 - GPU stage times of the windows since the last call (ms per
     /// window), as one line; empty when off.
     std::string profile_report();
+#if defined(STRATA_Q4_LITE)
+    /// Re-upload device slot offsets and refresh Wave-3 MoE device pointers after BankedSlabs shrink/grow.
+    void refresh_slot_offsets(const uint64_t* slot_off, int64_t n_slots);
+#endif
 
 private:
     RemoteExpertOpt* remote_opt_ = nullptr;

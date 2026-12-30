@@ -6335,6 +6335,11 @@ void Verifier::refresh_slot_offsets(const uint64_t* slot_off, int64_t n_slots) {
             .memcpy(slot_off_d_, slot_off, (size_t) n_slots * sizeof(unsigned long long))
             .wait();
     }
+    refresh_ar();
+    if (ar_on() && !ep_on() && cs_ != nullptr && strata::kernels::qwen4_xe2_w3_moe_enabled(cs_)) {
+        strata::kernels::qwen4_xe2_w3_refresh_moe_slots(h_res_, hits_.cache_base, hits_.slot_off, hits_.blob, cs_,
+                                                        /*force=*/true);
+    }
 }
 #endif
 
