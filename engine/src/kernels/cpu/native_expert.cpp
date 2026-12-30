@@ -9,6 +9,9 @@
 #include "strata/kernels/cpu/iq_avx2.hpp"
 #include "strata/kernels/cpu/iq_avx1.hpp"
 #include "strata/kernels/cpu/kq_avx2.hpp"
+#if defined(__x86_64__) || defined(_M_X64)
+#include "kq_dots_avx2.hpp"
+#endif
 #include "strata/kernels/cpu/kq_avx512.hpp"
 #include "strata/kernels/cpu/nvfp4_avx2.hpp"
 #include "strata/kernels/cpu/nvfp4_avx512.hpp"
@@ -974,6 +977,12 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
         q50_512_down_rows(blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
         return;
     }
+#if defined(__x86_64__) || defined(_M_X64)
+    // The Q5_1 down rows of one token still share the same Q8_1 scales and sums.
+    if (nt == 1 && kq && f.d_type == 7 && !f.tail_off && cpu_avx2_ok() && kqd::kq256_zen3_enabled() &&
+        (Arithmetic == NativeArithmetic::Default || flavour_avx2()) &&
+        kqd::short_down_rows_zen3(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1)) return;
+#endif
     if (cpu_avx2_ok() && nt >= mt_min && f.d_type == 20 && iq4nl_mt) {   // #152: the same rule as the gate/up rows
         if (Arithmetic == NativeArithmetic::Default || mt_min <= 1) {
             iq4nl256_down_rows(blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);

@@ -111,7 +111,8 @@ int main(int argc, char** argv) {
                     else p[2] = 0x80;
                 }
             }
-            const bool eligible = nt >= 2 && nt <= 4 && nr >= 8 && nb <= 32;
+            const bool single_q51 = nt == 1 && type == 7 && nb == 16;
+            const bool eligible = (single_q51 || (nt >= 2 && nt <= 4)) && nr >= 8 && nb <= 32;
             const bool ran = kq::short_down_rows_zen3(type, w.data(), stride, nb * 32, ap.data(), nt, out.data(), 1, nr + 1);
             if (ran != eligible) ++fail;
             for (int t = 0; t < nt; ++t) {

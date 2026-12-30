@@ -510,6 +510,10 @@ void down_tile(const uint8_t* w, size_t stride, int nb, const void* const* act, 
 
 bool short_down_rows_zen3(int type, const uint8_t* w, size_t stride, int n, const void* const* act, int nt,
                           float* const* out, int r0, int r1) {
+    if (nt == 1 && type == 7 && n == 512 && r1 - r0 >= 8) {
+        down_tile<1, true>(w, stride, n / 32, act, out, r0, r1);
+        return true;
+    }
     if ((type != 7 && type != 8) || n <= 0 || n > 1024 || n % 32 || nt < 2 || nt > 4 || r1 - r0 < 8) return false;
     auto run = [&](auto count) {
         constexpr int width = decltype(count)::value;
