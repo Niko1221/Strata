@@ -7081,15 +7081,31 @@ void Engine::reset() {
     if (kv_stream_on) {
         release_tmp_kv_mirror();
         size_t freed_host = 0, pinned_now = 0;
+        bool rotated_any = false;
         for (auto& l : L) {
             if (l.mixer != 2 || !l.dsa.kv_stream.h_kc) continue;
-            freed_host += l.dsa.kv_stream.reset_host_tail();
+            bool rotated = false;
+            freed_host += l.dsa.kv_stream.reset_host_tail(&rotated);
+            if (rotated) {
+                l.dsa.kc = l.dsa.kv_stream.d_kc_host;
+                l.dsa.vc = l.dsa.kv_stream.d_vc_host;
+                l.dsa.ikc = (bf16*)l.dsa.kv_stream.d_ikc_host;
+                rotated_any = true;
+            }
             pinned_now += l.dsa.kv_stream.pinned_host_bytes();
+        }
+        if (rotated_any) {
+            for (auto& g : seg_graphs) (void)cudaGraphExecDestroy(g.second);
+            seg_graphs.clear();
+            (void)ncx::kv_hip_flush_tlb();
+            for (auto& l : L) {
+                if (l.mixer == 2 && l.dsa.kv_stream.lazy_host) l.dsa.kv_stream.mark_flushed();
+            }
         }
         kv_stream_host_bytes = pinned_now;
         if (freed_host > 0) {
-            std::fprintf(stderr, "[kv] reset: unpinned %.2f MiB lazy host KV tail (pinned now %.2f MiB)\n",
-                         freed_host / 1048576.0, pinned_now / 1048576.0);
+            std::fprintf(stderr, "[kv] reset: unpinned %.2f MiB lazy host KV tail%s (pinned now %.2f MiB)\n",
+                         freed_host / 1048576.0, rotated_any ? " (rotated host VAs)" : "", pinned_now / 1048576.0);
         }
     }
     kv_trim();
