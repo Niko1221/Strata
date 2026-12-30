@@ -4788,10 +4788,16 @@ struct MetalParkedConv {
     std::vector<uint8_t> kv_blob;
     std::vector<uint8_t> live_conv;
     std::vector<uint8_t> live_rec;
+    bool live_has_mtp = false;
+    ServeSpec live_ss;
+    uint32_t live_mtp_mpos_lo = 0;
+    std::vector<uint8_t> live_mtp_kc, live_mtp_vc, live_mtp_ks, live_mtp_vs, live_hrows, live_idsm;
     std::vector<MetalCkpt> ckpts;
     uint64_t used = 0;
     size_t total_bytes() const {
-        size_t b = toks.size() * sizeof(int) + kv_blob.size() + live_conv.size() + live_rec.size();
+        size_t b = toks.size() * sizeof(int) + kv_blob.size() + live_conv.size() + live_rec.size() +
+                   live_mtp_kc.size() + live_mtp_vc.size() + live_mtp_ks.size() + live_mtp_vs.size() +
+                   live_hrows.size() + live_idsm.size();
         for (const auto& c : ckpts) b += c.total_bytes();
         return b;
     }
@@ -4857,7 +4863,7 @@ static void metal_ckpt_restore(Engine& eng, const MetalCkpt& c, ServeSpec& ss) {
 }
 
 static size_t metal_park_save(const Engine& eng, MetalParkedConv& p, const std::vector<int>& live,
-                              const std::vector<MetalCkpt>& cks) {
+                              const std::vector<MetalCkpt>& cks, const ServeSpec& ss) {
     const size_t len = live.size();
     p.toks = live;
     const size_t k_b = len * 256u * 2u;
@@ -4878,6 +4884,27 @@ static size_t metal_park_save(const Engine& eng, MetalParkedConv& p, const std::
     p.live_rec.resize(rbytes);
     memcpy(p.live_conv.data(), [eng.CONVALL contents], cbytes);
     memcpy(p.live_rec.data(), [eng.RECALL contents], rbytes);
+    p.live_has_mtp = eng.mtp_ok && ss.valid && ss.next == len &&
+                     eng.MTP_KC != nil && eng.MTP_VC != nil && eng.MTP_KS != nil && eng.MTP_VS != nil;
+    if (p.live_has_mtp) {
+        p.live_ss = ss;
+        p.live_mtp_mpos_lo = eng.mtp_mpos_lo;
+        auto cp_buf = [](id<MTLBuffer> buf, size_t nbytes, std::vector<uint8_t>& dst) {
+            dst.resize(nbytes);
+            if (nbytes > 0) memcpy(dst.data(), [buf contents], nbytes);
+        };
+        cp_buf(eng.MTP_KC, size_t([eng.MTP_KC length]), p.live_mtp_kc);
+        cp_buf(eng.MTP_VC, size_t([eng.MTP_VC length]), p.live_mtp_vc);
+        cp_buf(eng.MTP_KS, size_t([eng.MTP_KS length]), p.live_mtp_ks);
+        cp_buf(eng.MTP_VS, size_t([eng.MTP_VS length]), p.live_mtp_vs);
+        const size_t hb = std::min(size_t([eng.HROWS length]), size_t(ss.Tc) * 3072u * 4u);
+        const size_t ib = std::min(size_t([eng.IDSM length]), size_t(ss.Tc) * 4u);
+        cp_buf(eng.HROWS, hb, p.live_hrows);
+        cp_buf(eng.IDSM, ib, p.live_idsm);
+    } else {
+        p.live_mtp_kc.clear(); p.live_mtp_vc.clear(); p.live_mtp_ks.clear(); p.live_mtp_vs.clear();
+        p.live_hrows.clear(); p.live_idsm.clear();
+    }
     p.ckpts.clear();
     for (const auto& c : cks) {
         if (c.toks.size() <= len && metal_lcp(c.toks, live, c.toks.size()) == c.toks.size()) {
@@ -4915,7 +4942,19 @@ static size_t metal_park_restore(Engine& eng, const MetalParkedConv& p, const Me
         eng.chain_ids = false;
         memcpy([eng.CONVALL contents], p.live_conv.data(), std::min(p.live_conv.size(), size_t([eng.CONVALL length])));
         memcpy([eng.RECALL contents], p.live_rec.data(), std::min(p.live_rec.size(), size_t([eng.RECALL length])));
-        ss.valid = false;
+        if (p.live_has_mtp && eng.mtp_ok && eng.MTP_KC != nil) {
+            ss = p.live_ss;
+            eng.mtp_mpos_lo = p.live_mtp_mpos_lo;
+            memcpy([eng.MTP_KC contents], p.live_mtp_kc.data(), std::min(p.live_mtp_kc.size(), size_t([eng.MTP_KC length])));
+            memcpy([eng.MTP_VC contents], p.live_mtp_vc.data(), std::min(p.live_mtp_vc.size(), size_t([eng.MTP_VC length])));
+            memcpy([eng.MTP_KS contents], p.live_mtp_ks.data(), std::min(p.live_mtp_ks.size(), size_t([eng.MTP_KS length])));
+            memcpy([eng.MTP_VS contents], p.live_mtp_vs.data(), std::min(p.live_mtp_vs.size(), size_t([eng.MTP_VS length])));
+            if (!p.live_hrows.empty()) memcpy([eng.HROWS contents], p.live_hrows.data(), std::min(p.live_hrows.size(), size_t([eng.HROWS length])));
+            if (!p.live_idsm.empty()) memcpy([eng.IDSM contents], p.live_idsm.data(), std::min(p.live_idsm.size(), size_t([eng.IDSM length])));
+            copied += p.live_mtp_kc.size() + p.live_mtp_vc.size() + p.live_mtp_ks.size() + p.live_mtp_vs.size();
+        } else {
+            ss.valid = false;
+        }
         copied += p.live_conv.size() + p.live_rec.size();
     }
     return copied;
@@ -5158,6 +5197,10 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
             }
         }
         size_t need = len * metal_kv_bytes_per_tok(eng) + size_t([eng.CONVALL length]) + size_t([eng.RECALL length]) + len * sizeof(int);
+        if (eng.mtp_ok && ss_.valid && ss_.next == len && eng.MTP_KC != nil && eng.MTP_VC != nil && eng.MTP_KS != nil && eng.MTP_VS != nil) {
+            need += size_t([eng.MTP_KC length]) + size_t([eng.MTP_VC length]) + size_t([eng.MTP_KS length]) + size_t([eng.MTP_VS length]) +
+                    std::min(size_t([eng.HROWS length]), size_t(ss_.Tc) * 3072u * 4u) + std::min(size_t([eng.IDSM length]), size_t(ss_.Tc) * 4u);
+        }
         for (const auto& c : cks) {
             if (c.toks.size() <= len && metal_lcp(c.toks, cached, c.toks.size()) == c.toks.size()) need += c.total_bytes();
         }
@@ -5175,7 +5218,7 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
         }
         const double tp0 = now_s();
         std::unique_ptr<MetalParkedConv> p(new MetalParkedConv());
-        const size_t pb = metal_park_save(eng, *p, cached, cks);
+        const size_t pb = metal_park_save(eng, *p, cached, cks, ss_);
         p->prompt_len = (live_prompt_len > 0 && size_t(live_prompt_len) <= len) ? live_prompt_len : int(len);
         p->used = ++park_clock;
         const size_t n_ck = p->ckpts.size();
@@ -5370,17 +5413,45 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
                     }
                     for (const auto& c : pp->ckpts) {
                         const size_t pc = c.toks.size();
-                        if (pc >= ids.size() || pc <= best_parked_len) continue;
+                        if (pc >= ids.size() || pc < best_parked_len) continue;
                         if (metal_lcp(c.toks, ids, pc) < pc) continue;
-                        best_parked = pp.get();
-                        best_parked_ck = &c;
-                        best_parked_len = pc;
+                        // #11800: on an equal-length match for the same parked conversation, prefer an aligned end checkpoint carrying valid MTP state
+                        const bool eq_upgrade = (pc == best_parked_len && best_parked == pp.get() &&
+                                                 best_parked_ck == nullptr && c.has_mtp && c.ss.valid && c.ss.next == pc);
+                        if (pc > best_parked_len || eq_upgrade) {
+                            best_parked = pp.get();
+                            best_parked_ck = &c;
+                            best_parked_len = pc;
+                        }
                     }
                 }
             }
         }
         const size_t ck_len = best_ck ? best_ck->toks.size() : 0;
         const bool greedy = sc.temperature <= 0.0;
+        static const bool prefix_debug = getenv("NC_PREFIX_DEBUG") != nullptr && atoi(getenv("NC_PREFIX_DEBUG")) != 0;
+        if (prefix_debug) {
+            const size_t live_lcp = metal_lcp(cached, ids, ids.size());
+            size_t parked_lcp = 0;
+            if (conv_on) {
+                for (const auto& pp : parked) parked_lcp = std::max(parked_lcp, metal_lcp(pp->toks, ids, ids.size()));
+            }
+            const char* sel = "cold";
+            size_t sel_len = 0;
+            const char* has_mtp_str = "n/a";
+            if (live_match > 0 && live_match >= ck_len && live_match >= best_parked_len) {
+                sel = "live"; sel_len = live_match;
+                has_mtp_str = (ss_.valid && ss_.next == live_match) ? "1" : "0";
+            } else if (best_ck && ck_len >= best_parked_len) {
+                sel = "active-ckpt"; sel_len = ck_len;
+                has_mtp_str = best_ck->has_mtp ? "1" : "0";
+            } else if (best_parked && best_parked_len > 0) {
+                sel = best_parked_ck ? "parked-ckpt" : "parked"; sel_len = best_parked_len;
+                has_mtp_str = best_parked_ck ? (best_parked_ck->has_mtp ? "1" : "0") : (best_parked->live_has_mtp ? "1" : "0");
+            }
+            fprintf(stderr, "[metal] prefix-debug: prefix_cache=%d conv_on=%d ids=%zu cached=%zu live_lcp=%zu parked_lcp=%zu active_ckpt=%zu best_parked=%zu selected=%s reused=%zu ckpt_has_mtp=%s\n",
+                    prefix_cache ? 1 : 0, conv_on ? 1 : 0, ids.size(), cached.size(), live_lcp, parked_lcp, ck_len, best_parked_len, sel, sel_len, has_mtp_str);
+        }
         if (live_match > 0 && live_match >= ck_len && live_match >= best_parked_len) {
             reused = uint32_t(live_match);
         } else if (best_ck && ck_len >= best_parked_len) {
@@ -5422,7 +5493,9 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
             ss_.valid = false;
         }
         // Speculative drafting: enabled for both greedy (T=0) and sampled (T>0, Target Direct Sample Match) when
-        // drafter state is in step with the conversation cache and context has verify-window headroom.
+        // context has verify-window headroom. If reused > 0 and MTP state was invalidated (e.g., prior turn ended
+        // during backoff cooldown or at final plain token, #11800), recover the MTP sliding ring over the new
+        // prompt suffix [reused, n) during prefill instead of permanently disabling drafting.
         const uint32_t req_k = greedy ? k_greedy : k_sampled;
         const char* skip_reason = nullptr;
         if (!spec_on) skip_reason = "no_drafter";
@@ -5431,7 +5504,7 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
         else if (prefill_only) skip_reason = "prefill_only";
         else if (max_new <= 0) skip_reason = "max_new<=0";
         else if (uint64_t(n) + uint64_t(max_new) + 4u + 2u >= uint64_t(ctx)) skip_reason = "ctx_tight";
-        else if (reused > 0 && !(ss_.valid && ss_.next == reused)) skip_reason = "mtp_state_invalid";
+        const bool mtp_recover = (skip_reason == nullptr && reused > 0 && !(ss_.valid && ss_.next == reused));
         const bool use_spec = (skip_reason == nullptr);
         if (spec_on && !use_spec && !prefill_only && max_new > 0) {
             fprintf(stderr, "[serve spec] skipped drafting (T=%.2f, reused=%u): %s\n", sc.temperature, reused, skip_reason);
@@ -5443,10 +5516,18 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
         uint32_t pos = reused;
         bool stopped = false;
         const uint32_t saved_fuse = eng.fuse_max_t;
-        const uint32_t first_cell = (use_spec && reused == 0 && n > 1u + eng.mtp_W) ? (n - 1u - eng.mtp_W) : 0u;
-        if (use_spec && reused == 0) eng.mtp_reset_ring(first_cell);
+        const uint32_t first_cell = (use_spec && (reused == 0 || mtp_recover))
+            ? ((n - reused > 1u + eng.mtp_W) ? (n - 1u - eng.mtp_W) : reused)
+            : 0u;
+        if (use_spec && (reused == 0 || mtp_recover)) {
+            eng.mtp_reset_ring(first_cell);
+            if (mtp_recover && (prefix_debug || getenv("NC_SERVE_STATS"))) {
+                fprintf(stderr, "[serve spec] recovering MTP ring over %u new prompt tokens (reused=%u, ring_lo=%u)\n",
+                        n - reused, reused, first_cell);
+            }
+        }
         if (use_spec) ((uint32_t*)[eng.MBUF contents])[0] = 0xFFFFFFFFu;
-        if (use_spec && reused > 0 && ss_.Tc > 0) {
+        if (use_spec && reused > 0 && !mtp_recover && ss_.Tc > 0) {
             // the pairs left pending by the previous request: the last one's next token is the first token of this prompt
             ((int*)[eng.IDSM contents])[ss_.Tc - 1] = ids[reused];
             eng.run_cb([&]() { eng.encode_mtp(ss_.Tc, ss_.Lm, eng.HROWS, 0, true); });
@@ -5656,7 +5737,7 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
                 uint32_t cur_k = req_k;
                 const double* be_tbl = greedy ? be_greedy : be_sampled;
                 ModeSpecStats& mstat = greedy ? st_greedy : st_sampled;
-                if (reused == 0) eng.mtp_begin_request(ids.data(), n);
+                if (reused == 0 || mtp_recover) eng.mtp_begin_request(ids.data(), n);
                 else eng.mtp_note_tokens(ids.data() + reused, n - reused);
                 std::vector<int> hist = ids;
                 MetalSuffixDrafter look;
