@@ -686,9 +686,9 @@ int serve_loop(const ServeState& s) {
         try {
         if(request_mtp)request_mtp->rewind((int)reuse);
 
-        // #521 P0 Vision OOM fix: opt.picture bypasses layer-major prefill, so never feed a
-        // 16K-32K superchunk into monolithic activation scratch on picture prompts; cap <= 512 tokens.
-        const int chunk = picture ? std::min(prefill_compute_chunk(), 512) : prefill_chunk_max();
+        // Picture prompts use layer-major prefill when eligible; forward_prefill_impl still caps non-layer-major
+        // picture calls at <= 512 tokens (#521).
+        const int chunk = prefill_chunk_max();
         std::size_t done = reuse;
         // C1: System-prompt SWA ring checkpoint in plain/MTP path too!
         if (sys_ckpt_pos > static_cast<int>(done) && sys_ckpt_pos < static_cast<int>(ids.size())) {
@@ -717,7 +717,7 @@ int serve_loop(const ServeState& s) {
         }
         // P10: Absorb a tiny tail (<= 256 tokens beyond a >= 4096 superchunk) into the superchunk
         // instead of triggering a whole second 41-layer weight streaming pass!
-        const std::size_t tail_merge_pad = (!picture && chunk >= 4096) ? 256u : 0u;
+        const std::size_t tail_merge_pad = (chunk >= 4096) ? 256u : 0u;
         while (!failed && std::strcmp(finish, "cancel") != 0 &&
                ids.size() - done > (std::size_t) chunk + tail_merge_pad) {
             if (control()) { finish="cancel"; break; }

@@ -5713,6 +5713,7 @@ struct DenseResidency::Work {
     std::unique_ptr<Pool> engram_pool;
     /// One captured attention half per trunk block, built on the first decode step and replayed after.
     std::vector<cudaGraphExec_t> attn_graph;
+    int attn_rope_delta = 0;
     /// Graphs embed scratch addresses. Invalidate them when the captured layout changes.
     int graph_nt = 0;
     int captured_nt() const { return graph_nt > 0 ? graph_nt : 1; }
@@ -5731,6 +5732,7 @@ struct DenseResidency::Work {
     int window_kv_format=-1;
     int window_stagger_mid=0;
     int window_vhead_active=0;
+    int window_rope_delta=0;
     std::vector<void*> window_kv,window_pe;
     std::vector<const void*> window_dfly_addresses;
     std::vector<int> window_dfly_shape;
@@ -5746,6 +5748,7 @@ struct DenseResidency::Work {
     int token_kv_stride = 0;
     int token_kv_format = -1;
     int token_vhead_active = 0;
+    int token_rope_delta = 0;
     std::vector<void*> token_kv, token_pe;
     void invalidate_token_graph() {
         if (token_graph) { cudaGraphExecDestroy(token_graph); token_graph = nullptr; }
@@ -8412,60 +8415,11 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                      const ForwardOptions& opt) try {
     // A capture is only ever valid after a pass that finished; every early return below leaves it false.
     if (opt.dfly != nullptr) opt.dfly->valid = false;
-    // #521 P0 Vision OOM safety net: opt.picture bypasses layer-major prefill, so never allow a
-    // monolithic >512-token activation arena pass on a picture prompt; chunk cleanly at <= 512 tokens.
-    if (opt.picture != nullptr && !g_layer_major && tokens.size() > 512 && opt.cache != nullptr &&
-        (!opt.want_logits || opt.logits_last_only)) {
-        const int pic_chunk = std::min(prefill_compute_chunk(), 512);
-        const int original = opt.cache->len;
-        std::vector<int32_t> pic_hist;
-        if (opt.history == nullptr || opt.history->size() < (std::size_t) original + tokens.size()) {
-            if (original > 0) {
-                if (opt.history == nullptr || opt.history->size() < (std::size_t) original) {
-                    err = "vision prefill chunking: cached prefix requires token history";
-                    logits_out.clear();
-                    return false;
-                }
-                pic_hist.assign(opt.history->begin(), opt.history->begin() + original);
-            }
-            pic_hist.insert(pic_hist.end(), tokens.begin(), tokens.end());
-        }
-        for (std::size_t at = 0; at < tokens.size(); at += (std::size_t) pic_chunk) {
-            if (opt.cancel && opt.cancel()) {
-                if (opt.cancelled_out) *opt.cancelled_out = true;
-                opt.cache->len = original;
-                err = "prefill cancelled";
-                logits_out.clear();
-                return false;
-            }
-            const std::size_t n = std::min((std::size_t) pic_chunk, tokens.size() - at);
-            const bool is_last = (at + n == tokens.size());
-            std::vector<int32_t> part(tokens.begin() + (std::ptrdiff_t) at,
-                                      tokens.begin() + (std::ptrdiff_t) (at + n));
-            ForwardOptions co = opt;
-            if (!pic_hist.empty()) co.history = &pic_hist;
-            co.want_logits = is_last ? opt.want_logits : false;
-            co.logits_last_only = is_last ? (opt.logits_last_only || n > (std::size_t) kGemmT) : true;
-            co.dfly = is_last ? opt.dfly : nullptr;
-            co.hidden_out = nullptr;
-            if (opt.hidden_out != nullptr) {
-                if (opt.hidden_all_rows) co.hidden_out = opt.hidden_out + at * (std::size_t) g.hidden_dim;
-                else if (is_last) co.hidden_out = opt.hidden_out;
-            }
-            std::vector<float> sub_logits;
-            if (!forward_prefill_impl(gguf_path, g, pack_dir, part, is_last ? logits_out : sub_logits, err, co)) {
-                opt.cache->len = original;
-                logits_out.clear();
-                return false;
-            }
-        }
-        return true;
-    }
     const bool loan_active = opt.dense && opt.dense->work && opt.dense->work->borrow_phase == 1;
     const bool borrow_len_ok = loan_active || (g_layer_major && g_layer_major->borrow_eligible) ||
                                tokens.size() >= (std::size_t) prefill_borrow_min_tokens();
     const bool allow_borrow = prefill_borrow_on() && !opt.resident_experts && borrow_len_ok;
-    const bool lm_eligible = !opt.exact_columns && !opt.picture && opt.cache && opt.dense &&
+    const bool lm_eligible = !opt.exact_columns && opt.cache && opt.dense &&
                              (!opt.want_logits || opt.logits_last_only) &&
                              !opt.on_block && !opt.teacher_state && !opt.on_routing && !opt.poison_scratch;
     const bool lm_env_set = std::getenv("STRATA_HY4_FLASH_PREFILL_LAYER_MAJOR") != nullptr;
@@ -8726,7 +8680,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             !opt.dense->work->peer && !opt.dense->work->slices.complete &&
             !opt.dense->work->slices.pools_full && !opt.dense->work->slices.ssd_active &&
             opt.dense->work->slices.tier.p != nullptr &&
-            !opt.on_block && !opt.teacher_state && !opt.on_routing && !opt.poison_scratch && !opt.picture) {
+            !opt.on_block && !opt.teacher_state && !opt.on_routing && !opt.poison_scratch) {
             auto& wk_8k = *opt.dense->work;
             auto& gg_8k = opt.dense->file->gg;
             auto& sl_8k = wk_8k.slices;
@@ -8930,7 +8884,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         // for the entire superchunk BEFORE Layer 0 starts (hides all 4 NVMe reads behind 10 layers each!).
         if (!opt.no_engram && opt.dense && opt.dense->file && opt.dense->work &&
             !opt.dense->file->no_engram && engram_io_mode() == EngramIo::AsyncSsd &&
-            tokens.size() > (std::size_t)chunk && !opt.picture) {
+            tokens.size() > (std::size_t)chunk) {
             auto& gg_eg = opt.dense->file->gg;
             auto& wk_eg = *opt.dense->work;
             const TensorInfo* tbl_eg = gg_eg.info("per_layer_token_embd.weight");
@@ -8979,6 +8933,8 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                                         prev_all[(std::size_t)(i * n_prev_eg + sp2)] = history[(std::size_t)abs];
                                 }
                             }
+                            const uint8_t* mask_eg = (opt.picture && original + nt_all <= static_cast<int>(opt.picture->image_mask.size()))
+                                ? opt.picture->image_mask.data() + original : nullptr;
                             for (int s = 0; s < eplan.n_engram_slots && all_ids_ok; ++s) {
                                 const int eb = eplan.engram_blocks[(std::size_t)s];
                                 lm.lm_engram_blocks[(std::size_t)s] = eb;
@@ -8994,7 +8950,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                                 hp.token_map = opt.dense->token_map.data();
                                 hp.token_map_len = (int64_t)opt.dense->token_map.size();
                                 std::string herr;
-                                if (!engram_row_ids(hp, tokens.data(), pos_all.data(), prev_all.data(), nullptr,
+                                if (!engram_row_ids(hp, tokens.data(), pos_all.data(), prev_all.data(), mask_eg,
                                                     nt_all, s_ids[(std::size_t)s], lm.lm_engram_valid[(std::size_t)s], herr)) {
                                     all_ids_ok = false;
                                 }
@@ -9769,7 +9725,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                 lm.compute_stream &&
                 il < nb - 1 && g.layers[il].expert_ordinal >= 0 &&
                 opt.dense && opt.dense->work && opt.dense->file &&
-                !opt.on_block && !opt.teacher_state && !opt.on_routing && !opt.poison_scratch && !opt.picture) {
+                !opt.on_block && !opt.teacher_state && !opt.on_routing && !opt.poison_scratch) {
                 auto& wk_s = *opt.dense->work;
                 auto& gg_s = opt.dense->file->gg;
                 super_peer_layer = (wk_s.peer != nullptr && wk_s.peer->has_block(il));
@@ -10704,6 +10660,56 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             (unsigned long long) (mla_leg.sm75_launches + mla_leg.sm70_launches));
         return true;
     }
+    // #521 P0 Vision OOM safety net: whenever layer-major prefill is skipped (e.g. disabled via env,
+    // full-resident non-layer-major, or ineligible options), never allow a monolithic >512-token
+    // activation arena pass on a picture prompt; chunk cleanly at <= 512 tokens.
+    if (opt.picture != nullptr && !g_layer_major && tokens.size() > 512 && opt.cache != nullptr &&
+        (!opt.want_logits || opt.logits_last_only)) {
+        const int pic_chunk = std::min(prefill_compute_chunk(), 512);
+        const int original = opt.cache->len;
+        std::vector<int32_t> pic_hist;
+        if (opt.history == nullptr || opt.history->size() < (std::size_t) original + tokens.size()) {
+            if (original > 0) {
+                if (opt.history == nullptr || opt.history->size() < (std::size_t) original) {
+                    err = "vision prefill chunking: cached prefix requires token history";
+                    logits_out.clear();
+                    return false;
+                }
+                pic_hist.assign(opt.history->begin(), opt.history->begin() + original);
+            }
+            pic_hist.insert(pic_hist.end(), tokens.begin(), tokens.end());
+        }
+        for (std::size_t at = 0; at < tokens.size(); at += (std::size_t) pic_chunk) {
+            if (opt.cancel && opt.cancel()) {
+                if (opt.cancelled_out) *opt.cancelled_out = true;
+                opt.cache->len = original;
+                err = "prefill cancelled";
+                logits_out.clear();
+                return false;
+            }
+            const std::size_t n = std::min((std::size_t) pic_chunk, tokens.size() - at);
+            const bool is_last = (at + n == tokens.size());
+            std::vector<int32_t> part(tokens.begin() + (std::ptrdiff_t) at,
+                                      tokens.begin() + (std::ptrdiff_t) (at + n));
+            ForwardOptions co = opt;
+            if (!pic_hist.empty()) co.history = &pic_hist;
+            co.want_logits = is_last ? opt.want_logits : false;
+            co.logits_last_only = is_last ? (opt.logits_last_only || n > (std::size_t) kGemmT) : true;
+            co.dfly = is_last ? opt.dfly : nullptr;
+            co.hidden_out = nullptr;
+            if (opt.hidden_out != nullptr) {
+                if (opt.hidden_all_rows) co.hidden_out = opt.hidden_out + at * (std::size_t) g.hidden_dim;
+                else if (is_last) co.hidden_out = opt.hidden_out;
+            }
+            std::vector<float> sub_logits;
+            if (!forward_prefill_impl(gguf_path, g, pack_dir, part, is_last ? logits_out : sub_logits, err, co)) {
+                opt.cache->len = original;
+                logits_out.clear();
+                return false;
+            }
+        }
+        return true;
+    }
     g_poison = opt.poison_scratch;
     // Measure host-side work with wall-clock time.
     PhaseTime* pt = opt.timing;
@@ -10803,12 +10809,13 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         // Invalidate per-layer attn_graph before multi-token scratch growth can change device addresses.
         // D5 + D9: Keep whole-token token_graph alive across prompts; its sc_pool.generation + KV +
         // vhead address check at capture/replay invalidates it automatically only if anything moved!
-        if ((int) tokens.size() != res->work->captured_nt()) {
+        if ((int) tokens.size() != res->work->captured_nt() || opt.rope_delta != res->work->attn_rope_delta) {
             for (cudaGraphExec_t& g : res->work->attn_graph)
                 if (g != nullptr) {
                     cudaGraphExecDestroy(g);
                     g = nullptr;
                 }
+            res->work->attn_rope_delta = opt.rope_delta;
         }
     } else {
         own_gg.reset(new Gguf(gguf_path, opt.engram_path, opt.no_engram));
@@ -10912,7 +10919,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     const bool verify_prepare = dfly_graph_option && graphs_enabled() && opt.exact_columns &&
         opt.dfly != nullptr && opt.dfly->mode == DflyCapture::Mode::verify_window && nt >= 1 && nt <= DflyDrafter::kMaxK + 1 &&
         res != nullptr && opt.cache != nullptr && kv_format(*opt.cache) != kKvF32 && !g_layer_major &&
-        !opt.picture && opt.rope_delta == 0 &&
+        !opt.picture &&
         !opt.on_block && !opt.on_attn && !opt.on_routing && !opt.teacher_state && !pt && !opt.poison_scratch;
     // C7: Do NOT unconditionally throw away verify graphs on base_pos==0; verify_addr + verify_shape +
     // sc_pool.generation + rope_delta checks already invalidate whenever any device address/shape changes!
@@ -12055,7 +12062,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     const bool peer_tier_active = (wk.peer != nullptr && wk.peer->active());
     const bool ssd_kv_active = (opt.cache != nullptr && opt.cache->ssd_spill);
     const bool resident_token_graph_eligible = wk.slices.complete && !peer_active && !ssd_kv_active &&
-        !g_layer_major && nt == 1 && base_pos > 0 && !opt.picture && opt.rope_delta == 0 &&
+        !g_layer_major && nt == 1 && base_pos > 0 && !opt.picture &&
         !opt.speculative && opt.dfly == nullptr && res != nullptr && opt.cache != nullptr &&
         opt.want_logits && wk.warm && !engram_deferred_wait &&
         opt.on_routing == nullptr && opt.on_routing_top32 == nullptr && opt.on_early_routing == nullptr &&
@@ -12079,10 +12086,10 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     }
     const bool dfly_window_ok = (opt.dfly == nullptr) || verify_geometry;
     const bool window_graph_path=window_decode && window_graph_option && graphs_enabled() &&
-        wk.warm && opt.want_logits && !opt.logits_last_only && dfly_window_ok && opt.rope_delta == 0;
+        wk.warm && opt.want_logits && !opt.logits_last_only && dfly_window_ok;
     const bool token_path = window_graph_path ||
                             (graphs_enabled() && resident_token_graph_eligible) ||
-                            (!opt.picture && opt.rope_delta == 0 && !opt.speculative && token_graph_option && graphs_enabled() && async_decode &&
+                            (!opt.picture && !opt.speculative && token_graph_option && graphs_enabled() && async_decode &&
                              opt.dfly == nullptr && res != nullptr && opt.cache != nullptr && opt.want_logits && wk.warm);
     const int head_rows = opt.hidden_all_rows ? nt : opt.logits_last_only ? 1 : nt;
     const int logit_rows = opt.want_logits ? (opt.logits_last_only ? 1 : nt) : 0;
@@ -12157,6 +12164,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         const bool changed = wk.token_scratch_generation != sc_pool.generation ||
                              wk.token_kv_stride != kv_stride || wk.token_kv_format != kv_format(*opt.cache) ||
                              wk.token_vhead_active != (use_vhead_pass ? 1 : 0) ||
+                             wk.token_rope_delta != opt.rope_delta ||
                              wk.token_kv != opt.cache->kv_cmpr || wk.token_pe != opt.cache->k_pe;
         if (changed) {
             wk.invalidate_token_graph();
@@ -12164,6 +12172,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             wk.token_kv_stride = kv_stride;
             wk.token_kv_format = kv_format(*opt.cache);
             wk.token_vhead_active = use_vhead_pass ? 1 : 0;
+            wk.token_rope_delta = opt.rope_delta;
             wk.token_kv = opt.cache->kv_cmpr;
             wk.token_pe = opt.cache->k_pe;
         }
@@ -12198,12 +12207,14 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         if(wk.window_generation!=sc_pool.generation || wk.window_kv_stride!=kv_stride ||
            wk.window_kv_format!=kv_format(*opt.cache) || wk.window_stagger_mid!=wk.slices.window_exec.stagger_mid ||
            wk.window_vhead_active!=(use_vhead_pass?1:0) ||
+           wk.window_rope_delta!=opt.rope_delta ||
            wk.window_kv!=opt.cache->kv_cmpr || wk.window_pe!=opt.cache->k_pe ||
            wk.window_dfly_addresses!=w_dfly_addr || wk.window_dfly_shape!=w_dfly_shape) {
             wk.invalidate_window_graphs();wk.window_generation=sc_pool.generation;
             wk.window_kv_format=kv_format(*opt.cache);
             wk.window_stagger_mid=wk.slices.window_exec.stagger_mid;
             wk.window_vhead_active=use_vhead_pass?1:0;
+            wk.window_rope_delta=opt.rope_delta;
             wk.window_kv_stride=kv_stride;wk.window_kv=opt.cache->kv_cmpr;wk.window_pe=opt.cache->k_pe;
             wk.window_dfly_addresses=std::move(w_dfly_addr);wk.window_dfly_shape=std::move(w_dfly_shape);
         }
@@ -12767,7 +12778,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                              graphs_enabled() ? 1 : 0, wk.warm ? 1 : 0, wk.spec_warm_nt, verify_graph_max_nt, token_path ? 1 : 0,
                              g_layer_major ? 1 : 0, opt.cache != nullptr ? 1 : 0, base_pos);
         }
-        const bool can_capture = !opt.picture && opt.rope_delta == 0 && (!opt.speculative || spec_capture) && !g_layer_major && !token_path && opt.dfly == nullptr && res != nullptr && opt.cache != nullptr && (nt == 1 || spec_capture) && base_pos > 0 &&
+        const bool can_capture = !opt.picture && (!opt.speculative || spec_capture) && !g_layer_major && !token_path && opt.dfly == nullptr && res != nullptr && opt.cache != nullptr && (nt == 1 || spec_capture) && base_pos > 0 &&
                                  opt.on_block == nullptr && opt.teacher_state == nullptr &&
                                  opt.on_attn == nullptr &&
                                  opt.on_routing == nullptr && opt.on_routing_top32 == nullptr && opt.on_early_routing == nullptr &&
