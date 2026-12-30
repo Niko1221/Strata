@@ -9362,7 +9362,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             static const bool ws_dbg = std::getenv("STRATA_DBG_NAN") != nullptr;
                             const double ws_u = n > 0 ? (double) rows_local / (double) n : 0.0;
                             if (ws::mode() != 0 && m.xoff_dev != nullptr && m.ws_chunks != nullptr && n > 0 && !ws_dbg &&
-                                lay.native && m.cache != nullptr && m.host_res != nullptr && !wmma_l &&
+                                lay.native && m.cache != nullptr &&
+#if defined(STRATA_Q4_LITE)
+                                !m.cache->banked() &&
+#endif
+                                m.host_res != nullptr && !wmma_l &&
                                 !mmq_plan().direct[(size_t) l] && lay.fmt[(size_t) l].up_off == mmq_gub / 2 &&
                                 order_peer.empty() && rows_cpu == 0 && rows_local == T * K && !m.fused_bufs && m.group_cap == 0 &&
 #ifdef STRATA_WITH_LOOP

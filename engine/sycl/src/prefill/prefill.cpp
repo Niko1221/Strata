@@ -5154,6 +5154,9 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                         if constexpr (N != 2048 || kFF != 512 || K != 8 || NE != 256) return false;
                         if (!gpu_routes || !m.q4s_active_groups || T < min_routes || T > 262144 ||
                             m.shared == m.mixed || !m.GU || !lay.sk || m.g->n_expert != NE ||
+#if defined(STRATA_Q4_LITE)
+                            m.cache->banked() ||
+#endif
                             m.cache->slots() < m.g->n_layers * NE) return false;
                         kernels::Q4sResidentLayer layer{m.cache->device_slot(0), {}};
                         const auto* slots = m.host_res + l * NE;
@@ -5192,6 +5195,9 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                             return !v || v[0] != '0';
                         }();
                         if (!gguf_dev_i8 || !all_cached || m.borrowed || m.pp || m.pair_live || !m.host_res ||
+#if defined(STRATA_Q4_LITE)
+                            m.cache->banked() ||
+#endif
                             !m.q4s_active_groups || !m.q4s_ptr_dev || !m.q4s_start_dev || !m.q4s_tok_dev || !m.GU ||
                             !m.cs->is_in_order() || std::getenv("STRATA_DBG_NAN") || !lay.native || lay.sk ||
                             use_mmq || fused_l || had_gu || had_d || m.g->n_expert != NE ||
@@ -5255,6 +5261,9 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                         const auto device_experts_tla = [&] {
                             if constexpr (N != 2048 || kFF != 512 || K != 8) return false;
                             if (!qwen4_bmg::grouped_prefill() || !all_cached || m.borrowed || m.pp || m.pair_live || !m.host_res ||
+#if defined(STRATA_Q4_LITE)
+                                m.cache->banked() ||
+#endif
                                 !m.cs->is_in_order() || std::getenv("STRATA_DBG_NAN") || !qwen4_bmg::supported(m.cs->get_device()) ||
                                 !strata::bmg::experts_enabled() || strata::prefill::xmx::mode() != 0 ||
                                 strata::bmg::env_tri("STRATA_SYCL_QWEN4_EXPERTS") == strata::bmg::Mode::Disabled ||

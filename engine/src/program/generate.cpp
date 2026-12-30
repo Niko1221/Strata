@@ -10193,7 +10193,11 @@ int main(int argc, char** argv) {
         const bool kv_grow_eff = kv_grow_want && !multi_gpu && o.kv_resident <= 0 &&
                                  !o.expert_profile.empty() && !o.resident_cpu_experts && o.expert_cache != 0 &&
                                  !any_remote && strata::core::vmm_available() &&
+#if defined(STRATA_Q4_LITE)
+                                 o.batch == 0 && o.peer_device < 0;
+#else
                                  o.batch == 0 && !o.vram_elastic && o.peer_device < 0;
+#endif
 
         int64_t kas_slot_kv_init = 0;
         const char* skv_el_env = ::strata::program::RuntimeConfig::value("STRATA_SLOT_KV_ELASTIC");
@@ -10652,7 +10656,11 @@ int main(int argc, char** argv) {
                             !o.expert_profile.empty() && !o.resident_cpu_experts && o.expert_cache != 0 && !remote &&
                             strata::core::vmm_available() &&
                             // the batch slots carve their own K/V and --vram-elastic's cache is not one VMM range
+#if defined(STRATA_Q4_LITE)
+                            o.batch == 0 && o.peer_device < 0;
+#else
                             o.batch == 0 && !o.vram_elastic && o.peer_device < 0;
+#endif
 #if defined(STRATA_USE_HIP)
             // #11426: clear o.kv_grow when elastic K/V is declined (e.g. --kv-resident N --kv-grow or Windows HIP
             // where VMM is unavailable) so downstream prompt-buffer sizing does not treat --kv-grow as active and
@@ -11048,8 +11056,13 @@ int main(int argc, char** argv) {
         if (asked && !shared_kv_arenas.empty()) {
             if (!slot_kv_default) std::fprintf(stderr, "strata generate: STRATA_SLOT_KV_ELASTIC is off (superseded by STRATA_SHARED_KV_POOL=1)\n");
         } else {
+#if defined(STRATA_Q4_LITE)
+            slot_kv_elastic = asked && !multi_gpu && o.kv_resident <= 0 && o.peer_device < 0 &&
+                              strata::core::vmm_available() && !strata::core::qsa_kv_elastic();
+#else
             slot_kv_elastic = asked && !multi_gpu && o.kv_resident <= 0 && !o.vram_elastic && o.peer_device < 0 &&
                               strata::core::vmm_available() && !strata::core::qsa_kv_elastic();
+#endif
             if (asked && !slot_kv_elastic && !slot_kv_default)
                 std::fprintf(stderr, "strata generate: STRATA_SLOT_KV_ELASTIC is off (requires one GPU, resident KV, VMM, no --vram-elastic/--peer-device)\n");
         }
@@ -11059,8 +11072,13 @@ int main(int argc, char** argv) {
             bool gdn_explicit = false;
             const bool gdn_req = strata::core::slot_gdn_elastic_requested(slot_gdn_env, strata::core::kqp_parallel_active());
             (void) strata::core::slot_gdn_elastic_parse(slot_gdn_env, gdn_explicit);
+#if defined(STRATA_Q4_LITE)
+            slot_gdn_elastic = gdn_req && !multi_gpu && stages.empty() && o.peer_device < 0 &&
+                               strata::core::vmm_available() && !strata::core::qsa_kv_elastic();
+#else
             slot_gdn_elastic = gdn_req && !multi_gpu && stages.empty() && !o.vram_elastic && o.peer_device < 0 &&
                                strata::core::vmm_available() && !strata::core::qsa_kv_elastic();
+#endif
             if (gdn_req && !slot_gdn_elastic && gdn_explicit)
                 std::fprintf(stderr, "strata generate: STRATA_SLOT_GDN_ELASTIC is off (requires single-GPU CUDA with VMM and no --vram-elastic/--peer-device)\n");
         }
@@ -13871,7 +13889,7 @@ int main(int argc, char** argv) {
                         : std::any_of(o.expert_cache_remote.begin(), o.expert_cache_remote.end(),
                                       [](int n) { return n > 0; }) ? "the helper caches on other GPUs"
                         : o.vram_segment_mib < 64 ? "--vram-segment-mib is below 64" : nullptr;
-#if defined(STRATA_USE_HIP)
+#if defined(STRATA_USE_HIP) && !defined(STRATA_Q4_LITE)
         if (why == nullptr) why = "it is NVIDIA-only for now";
 #endif
         if (why != nullptr) {
@@ -13984,7 +14002,11 @@ int main(int argc, char** argv) {
                 return 1;
             }
             if (!auto_cache || attempt - failed >= 6) break;
+#if defined(STRATA_Q4_LITE)
+            (void) xcache.zero_all();
+#else
             cudaMemset(xcache.device_slot(0), 0, (size_t) xcache.bytes());
+#endif
             cudaDeviceSynchronize();
             size_t free_b = 0, total_b = 0;
             free_b = strata::core::device_free_bytes(); (void) total_b;
@@ -15353,7 +15375,11 @@ int main(int argc, char** argv) {
         drive.d.cache_stream = main_cs;
         drive.d.cache_base = (const uint8_t*) xcache.device_slot(0);
         drive.d.cache_blob = (int64_t) strata::kernels::cpu::expert_layout().max_blob;
+#if defined(STRATA_Q4_LITE)
+        drive.d.cache_slot_off = xcache.device_slot_offsets();
+#else
         drive.d.cache_slot_off = xcache.slot_offsets();
+#endif
         drive.d.hit_scratch = hit_scratch;
         drive.d.parts_out = d_parts;
         drive.d.hit_out = d_hit_out;
@@ -16720,6 +16746,28 @@ int main(int argc, char** argv) {
             const int64_t c1 = (int64_t) (xcache.slot_offset(kvg.top) / G);
             const int64_t c0 = (int64_t) (xcache.slot_offset(kvg.lo) / G);
             int64_t cend = c0, need = (int64_t) kvg.spare.size();
+#if defined(STRATA_Q4_LITE)
+            while (cend < c1 && need > 0) {
+                const bool skip = r.mapped(cend) || xcache.vmm_chunk_shrunk(cend);
+                if (!skip) --need;
+                ++cend;
+            }
+            bool map_ok = true;
+            for (int64_t c = c0; c < cend && !kvg.spare.empty(); ++c) {
+                if (r.mapped(c) || xcache.vmm_chunk_shrunk(c)) continue;
+                if (!r.map_range(c, c + 1, [&]() -> strata::core::VmmChunk {
+                        if (kvg.spare.empty()) return 0;
+                        const strata::core::VmmChunk h = kvg.spare.back();
+                        kvg.spare.pop_back();
+                        return h;
+                    })) {
+                    map_ok = false;
+                    break;
+                }
+            }
+            if (!map_ok)
+                std::fprintf(stderr, "strata: the expert cache could not take its VRAM back from slot K/V\n");
+#else
             while (cend < c1 && need > 0) need -= r.mapped(cend++) ? 0 : 1;
             if (cend > c0 && !r.map_range(c0, cend, [&]() -> strata::core::VmmChunk {
                     if (kvg.spare.empty()) return 0;
@@ -16728,6 +16776,7 @@ int main(int argc, char** argv) {
                     return h;
                 }))
                 std::fprintf(stderr, "strata: the expert cache could not take its VRAM back from slot K/V\n");
+#endif
             const int64_t lo0 = kvg.lo;
             while (kvg.lo < kvg.top) {
                 const int64_t a = (int64_t) (xcache.slot_offset(kvg.lo) / G);
@@ -18059,7 +18108,11 @@ int main(int argc, char** argv) {
         // a cache too small to lend the prompt path its buffers would make it allocate them on top - on a card
         // whose cache already filled its reserve, that is the over-subscription the auto sizing avoids - so the
         // chunk is the largest one EVERY participant can lend (a smaller chunk only reads slower)
+#if defined(STRATA_Q4_LITE)
+        if (pf_borrow && d_res != nullptr && xcache.slots() > 0 && !xcache.banked()) {
+#else
         if (pf_borrow && d_res != nullptr && xcache.slots() > 0) {
+#endif
             pf_parts.push_back({&xcache, &ss, &sp, -1, 0, multi_gpu ? split_at[0] : g.n_layers, -1, -1, 0, {}});
             for (auto& st : stages)
                 pf_parts.push_back({&st->cache, &st->ss, &st->sp, st->dev, st->lb, st->le, -1, -1, 0, {}});
@@ -18969,7 +19022,11 @@ int main(int argc, char** argv) {
         vh.h_res = host_res.empty() ? nullptr : host_res.data();
         vh.cache_base = thits.cache_base;
         vh.blob = thits.blob;
+#if defined(STRATA_Q4_LITE)
+        vh.slot_off = xcache.device_slot_offsets();   // E-6: the device plan's pointers
+#else
         vh.slot_off = xcache.slot_offsets();   // E-6: the device plan's pointers
+#endif
         vh.n_slots = xcache.slots();
         vh.leaves = kvg.slot_borrow;
         // Layer split: `ver` runs layers [0, K1) and hands its residual to the next stage's verifier, and so on; the
@@ -19197,7 +19254,11 @@ int main(int argc, char** argv) {
                     vs.h_res = host_res.empty() ? nullptr : host_res.data();
                     vs.cache_base = gs.cache.device_slot(0);
                     vs.blob = thits.blob;
+#if defined(STRATA_Q4_LITE)
+                    vs.slot_off = gs.cache.device_slot_offsets();
+#else
                     vs.slot_off = gs.cache.slot_offsets();
+#endif
                     vs.n_slots = gs.cache.slots();
                     gs.ver.set_remote_expert_opt(remote_opt.get());
                     // --batch-mtp: every stage runs the same 2-rows-per-slot windows as the first (up to kVerifyMaxT
@@ -19212,7 +19273,11 @@ int main(int argc, char** argv) {
                     gs.ver.bind_compiled_engine(&compiled_engine);
                     ok_s = gs.ver.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr, batch_max_t(), err);
                     split_drive.cache_base[st] = gs.cache.device_slot(0);
+#if defined(STRATA_Q4_LITE)
+                    split_drive.cache_slot_off[st] = gs.cache.device_slot_offsets();
+#else
                     split_drive.cache_slot_off[st] = gs.cache.slot_offsets();
+#endif
                     split_drive.pcie_num[st] = pcie_num_of(gs.pcie_frac);
                 }
                 if (!ok_s) {
@@ -19262,7 +19327,11 @@ int main(int argc, char** argv) {
                 vs.h_res = host_res.empty() ? nullptr : host_res.data();
                 vs.cache_base = gs.cache.device_slot(0);
                 vs.blob = thits.blob;
+#if defined(STRATA_Q4_LITE)
+                vs.slot_off = gs.cache.device_slot_offsets();
+#else
                 vs.slot_off = gs.cache.slot_offsets();
+#endif
                 vs.n_slots = gs.cache.slots();
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
                 gs.ver_b.bind_providers(cuda_providers);
@@ -23838,7 +23907,11 @@ int main(int argc, char** argv) {
                 dev_sel = (int) std::strtoll(tk[1].c_str(), nullptr, 10);
             } else { e = "expected: VRAM [reserve_mib] [dev]"; return false; }
             if (!xcache.segmented()) {
+#if defined(STRATA_Q4_LITE)
+                e = "VRAM needs an engine started with --vram-elastic (--serve)";
+#else
                 e = "VRAM needs an engine started with --vram-elastic (NVIDIA GPU, --serve)";
+#endif
                 return false;
             }
             if (peer.valid()) { e = "VRAM: not with --peer-device"; return false; }
@@ -24002,6 +24075,19 @@ int main(int argc, char** argv) {
             }
             relend();
             res_upload();
+#if defined(STRATA_Q4_LITE)
+            if (xcache.banked()) {
+                drive.d.cache_slot_off = xcache.device_slot_offsets();
+                ver.refresh_slot_offsets(xcache.device_slot_offsets(), xcache.full_slots());
+            }
+            for (size_t si = 0; si < stages.size(); ++si) {
+                if (stages[si]->cache.banked()) {
+                    split_drive.cache_slot_off[si + 1] = stages[si]->cache.device_slot_offsets();
+                    stages[si]->ver.refresh_slot_offsets(stages[si]->cache.device_slot_offsets(), stages[si]->cache.full_slots());
+                    if (pipe) stages[si]->ver_b.refresh_slot_offsets(stages[si]->cache.device_slot_offsets(), stages[si]->cache.full_slots());
+                }
+            }
+#endif
             cudaMemGetInfo(&free_b, &total_b);
             long long sum_slots = 0, sum_full = 0;
             int64_t sum_mapped = 0, sum_bytes = 0;
@@ -38812,6 +38898,8 @@ int main(int argc, char** argv) {
             const int64_t blob = (int64_t) strata::kernels::cpu::expert_layout().max_blob;
 #if defined(STRATA_GPU_METAL)
             k = 0;   // Metal: no loan of expert-cache slots (the prompt buffers are the Metal window's own); the refill after it copied into given-back allocations
+#elif defined(STRATA_Q4_LITE)
+            if (xcache.banked()) k = 0;
 #endif
             if (k > 0) {   // the lent slots are refilled after the prompt
                 // Skip borrowing & refilling expert cache slots when the GPU already has ample free VRAM for the
@@ -39307,7 +39395,11 @@ int main(int argc, char** argv) {
         vh.h_res = host_res.empty() ? nullptr : host_res.data();
         vh.cache_base = thits.cache_base;
         vh.blob = thits.blob;
+#if defined(STRATA_Q4_LITE)
+        vh.slot_off = xcache.device_slot_offsets();   // E-6: the device plan's pointers
+#else
         vh.slot_off = xcache.slot_offsets();   // E-6: the device plan's pointers
+#endif
         vh.n_slots = xcache.slots();
         if (pcie_balance()) ver.set_pcie_balance(&drive.d.pcie_model);
 #if defined(STRATA_HAVE_DFLASH2)

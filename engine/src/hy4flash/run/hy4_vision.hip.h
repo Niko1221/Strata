@@ -619,17 +619,18 @@ struct VisionEncoder {
         return (uint16_t)(sign | ((uint32_t)exp << 10) | ((mant + 0x1000u) >> 13));
     }
 
-    // Policy: CPU (0 VRAM) by default on discrete AMD GPUs < 22 GiB (e.g. 8/12/16/20 GB cards);
-    // GPU by default on >= 22 GiB discrete GPUs (24/32 GB) and UMA APUs (Strix Halo 128 GB).
-    static bool should_use_cpu(VisionMode mode, uint64_t need_bytes = (1024ull << 20)) {
+    // Universal ALL-GPU Dynamic Elastic Vision (v0.2.47): all AMD GPUs (6-96 GB + UMA) run GPU Vision
+    // on demand (reclaiming tail vcache slabs first and releasing Vision immediately after encode);
+    // CPU mode activates only if --vision-mode cpu, HY4_VIT_CPU=1, or GPU hipMalloc/encode OOMs.
+    static bool should_use_cpu(VisionMode mode, uint64_t /*need_bytes*/ = (1024ull << 20), bool check_free = false) {
         if (mode == VisionMode::Cpu) return true;
         if (mode == VisionMode::Gpu) return false;
         if (const char* ec = getenv("HY4_VIT_CPU")) return atoi(ec) != 0;
-        const bool is_uma = gpu_is_uma();
-        size_t vfr = 0, vtot = 0;
-        gpu_mem_avail(vfr, vtot);
-        if (!is_uma && vtot > 0 && vtot < ((size_t)22 << 30)) return true;
-        if (vfr > 0 && vfr < (size_t)need_bytes + ((size_t)512 << 20)) return true;
+        if (check_free) {
+            size_t vfr = 0, vtot = 0;
+            gpu_mem_avail(vfr, vtot);
+            if (vtot == 0) return true;
+        }
         return false;
     }
 
@@ -729,7 +730,7 @@ struct VisionEncoder {
             loaded = true;
             fprintf(stderr, "[vision] %s loaded on CPU (0 VRAM, mode=%s): %.2f GB in %.2f s\n",
                     vi.is_gguf ? "mmproj GGUF" : "shard",
-                    vmode == VisionMode::Cpu ? "cpu" : (vmode == VisionMode::Gpu ? "gpu->cpu-oom" : "auto<22GB"),
+                    vmode == VisionMode::Cpu ? "cpu" : "gpu->cpu-oom",
                     vi.sec1_len / 1e9, t_load);
             return true;
         }

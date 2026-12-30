@@ -163,14 +163,12 @@ def route_ram_gib() -> float | None:
 #: still runs the tier on the main `strata`, with pictures OFF (vision_ready says no for it: no `--vision`, no reader, the existing "pictures are off" lines) until the engine is updated to a package that holds the reader.
 MAIN_ROUTE_PICTURES = {"cuda": True, "hip": True, "sycl": True}
 MAIN_ROUTE_PICTURES_NEEDS_FLAG = ("sycl",)
-#: the picture reader of the main route on these backends always runs on the CPU (Intel Arc stays on the CPU reader by default).
-#: NVIDIA (cuda) and AMD (hip) follow the standard 23 GB / UMA rule (vision_reader.default_mode): GPU on >= 23 GB discrete cards
-#: (e.g. RTX 3090/4090/5090/PRO 6000, R9700 32 GB) and UMA (Mac, Strix Halo, GB10), and CPU (0 VRAM) on < 23 GB discrete cards
-#: (e.g. RTX 5070 12 GB, RTX 5060 Ti 16 GB, RTX 3060 12 GB, RTX 4060 8 GB, RX 7900 XT, RX 6700 XT), with explicit
-#: `--vision gpu|cpu` / `--vision-mode gpu|cpu` always honored (#10504).
-MAIN_ROUTE_CPU_READER = ("sycl",)
-#: the AMD GPU reader of an engine package and the CPU reader beside it (the same program without a GPU runtime); Intel's are left as they were
-GPU_TO_CPU_READER = {"strata-vision-hip": "strata-vision"}
+#: Universal ALL-GPU Dynamic Elastic Vision (v0.2.47): all backends (CUDA, HIP, SYCL, Metal) default to GPU Vision
+#: on demand (0 MiB idle VRAM, immediate post-encode release), falling back to CPU automatically if the package only
+#: carries CPU `strata-vision` or if GPU OOMs. Explicit `--vision cpu` / `--vision-mode cpu` is always honored.
+MAIN_ROUTE_CPU_READER = ()
+#: the AMD/Intel GPU reader of an engine package and the CPU reader beside it (the same program without a GPU runtime)
+GPU_TO_CPU_READER = {"strata-vision-hip": "strata-vision", "strata-vision-sycl": "strata-vision"}
 
 
 def cpu_reader_of(exe):
@@ -202,15 +200,15 @@ def main_route_reads_pictures(backend=None, components=None) -> bool:
 
 def main_reader_kind(backend=None, *, vram_gb: float | None = None, unified: bool = False) -> str:
     """"cpu" or "gpu": the reader the "vision" section of a main-route config starts (setup's VISION table has the picture budget of each).
-    Intel Arc stays on CPU; Apple Metal (unified) uses GPU; NVIDIA (cuda) and AMD (hip) follow vision_reader.default_mode:
-    GPU on >= 23 GB discrete cards and UMA (Mac/Strix/GB10), and CPU (0 VRAM) on discrete cards < 23 GB (#10504)."""
+    Universal ALL-GPU Dynamic Elastic Vision (v0.2.47): CUDA, HIP, SYCL, and Metal all default to GPU via vision_reader.default_mode
+    (setup falls back cleanly to CPU `strata-vision` if a HIP/SYCL engine folder does not ship the GPU reader binary)."""
     be = str(backend or "cuda").strip().lower()
     if be in MAIN_ROUTE_CPU_READER:
         return "cpu"
     if be == "metal":
         return "gpu"
     from strata_control import vision_reader
-    make = "amd" if be == "hip" else "nvidia" if be == "cuda" else ""
+    make = "amd" if be == "hip" else "intel" if be == "sycl" else "nvidia" if be == "cuda" else ""
     return vision_reader.default_mode(vram_gb, make, unified=unified)
 
 

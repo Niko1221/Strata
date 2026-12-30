@@ -685,10 +685,13 @@ inline int hy4_serve_main(const ServeOpts& o) {
             if (encoded_pics > 0) {
                 fprintf(stderr, "[vision] %d/%zu picture(s) encoded (%d image rows, %zu cached) in %.2f s%s\n",
                         encoded_pics, recs.size(), vctx.n_rows, recs.size() - (size_t)encoded_pics, vctx.t_encode, venc.cpu_mode ? " (CPU)" : "");
-                // A3: Unload Vision weights after encoding whenever slabs were evicted (or tight VRAM / CPU) and reclaim evicted vcache slots!
+                // Universal ALL-GPU Elastic Vision: unload Vision weights immediately after encoding and restore
+                // vcache slabs unless all experts are VRAM-resident with >= ViT + 1 GiB spare VRAM (or UMA).
                 size_t vf = 0, vt = 0;
                 gpu_mem_avail(vf, vt);
-                if (released_for_vision || venc.cpu_mode || (!gpu_is_uma() && vt < ((size_t)22 << 30)) || vf < ((size_t)4 << 30)) {
+                const bool warm_keep = !released_for_vision && !venc.cpu_mode &&
+                                       (gpu_is_uma() || (!r.has_cold && vf >= venc.vi.sec1_len + (1ull << 30)));
+                if (!warm_keep) {
                     cleanup_vision_and_reclaim();
                 }
             } else {

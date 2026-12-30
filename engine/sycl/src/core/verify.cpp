@@ -6193,4 +6193,17 @@ void Verifier::set_expert_usage_counter(std::vector<float>* usage) {
     expert_usage_counter_ = usage;
 }
 
+#if defined(STRATA_Q4_LITE)
+void Verifier::refresh_slot_offsets(const uint64_t* slot_off, int64_t n_slots) {
+    hits_.slot_off = slot_off;
+    hits_.n_slots = n_slots;
+    if (cs_) cs_->wait_and_throw();
+    if (slot_off != nullptr && n_slots > 0 && slot_off_d_ != nullptr) {
+        dpct::get_in_order_queue()
+            .memcpy(slot_off_d_, slot_off, (size_t) n_slots * sizeof(unsigned long long))
+            .wait();
+    }
+}
+#endif
+
 }  // namespace strata::core

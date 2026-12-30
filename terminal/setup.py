@@ -7216,13 +7216,11 @@ def build_engine_hip(gpu, llama, vision="none") -> Path:
     return eng
 
 
-def hip_vision(asked, vram_gb: float = 0.0) -> str:
-    """The picture reader wanted with the AMD backend (--vision): when nothing was asked or "yes" (pictures are on by default) the
-    default of strata_control/vision_reader.py for this card - the CPU reader under 24 GB, the GPU reader from 24 GB (owner decision
-    2026-10-18, every make of card); "gpu" / "cpu" as asked (#304), "none" for no.  "gpu" is a wish: hip_reader() settles it against
-    what the engine folder carries (the HIP reader, else the CPU one) once the engine is known."""
+def hip_vision(asked, vram_gb: float = 0.0, *, flash_next: bool = True) -> str:
+    """The picture reader wanted with the AMD backend (--vision): defaults to Flash-Next's 23.0 GiB rule (flash_next=True)
+    so Qwen3.8-Flash-Next stays untouched; active v0.2.47 engines pass flash_next=False for Universal ALL-GPU Elastic Vision."""
     from strata_control import vision_reader as VR
-    return VR.wanted(asked, vram_gb)
+    return VR.wanted(asked, vram_gb, flash_next=flash_next)
 
 
 def reader_archs(eng: Path) -> list:
@@ -14853,13 +14851,15 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
         _vis_vram = float((gpu or {}).get("vram_gb") or 0.0)
         reader_exe = reader
         reader_cpu_fallback = None
-        # A22 (#7947, #8880): default Qwen4 GGUF vision encoder to GPU on >= 24 GB discrete or UMA,
-        # CPU (0 VRAM) on < 24 GB discrete, with explicit --vision-mode cpu|gpu override and 1,024 image tokens.
-        if backend == "hip":
-            asked_hip = vision_reader.wanted(asked_vis, _vis_vram, "amd", unified=unified)
-            if asked_vis is None and saved_vision is not None and saved_vision.get("gpu") is True:
-                asked_hip = "gpu"
-            chosen_vis = vision_reader.choose(eng, asked_hip, windows=WIN, gpu_arch=str(gpu.get("arch") or "") if isinstance(gpu, dict) else "", archs=meta.get("vision_archs") or meta.get("archs"))
+        # Universal ALL-GPU Dynamic Elastic Vision (v0.2.47) + F32 fix (23.99 GiB RTX 4090 / 3090 Ti):
+        # All GPUs (6-96 GB + UMA) default to GPU Vision on demand (0 MiB idle VRAM), honoring explicit
+        # --vision-mode cpu|gpu and saved user choice, and falling back to CPU reader when GPU reader binary is absent.
+        if backend in ("hip", "sycl"):
+            make = "amd" if backend == "hip" else "intel"
+            asked_be = vision_reader.wanted(asked_vis, _vis_vram, make, unified=unified)
+            if asked_vis is None and saved_vision is not None and isinstance(saved_vision.get("gpu"), bool):
+                asked_be = "gpu" if saved_vision["gpu"] else "cpu"
+            chosen_vis = vision_reader.choose(eng, asked_be, windows=WIN, gpu_arch=str(gpu.get("arch") or "") if isinstance(gpu, dict) else "", archs=meta.get("vision_archs") or meta.get("archs"))
             if chosen_vis.mode != "none" and chosen_vis.exe is not None:
                 reader_exe = chosen_vis.exe
                 reader_cpu_fallback = chosen_vis.cpu_exe
@@ -14867,12 +14867,13 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
             else:
                 use_gpu = False
         else:
+            default_gpu = vision_reader.wanted(asked_vis, _vis_vram, "nvidia", unified=unified) == "gpu"
             use_gpu = (
                 asked_vis != "cpu"
                 and (
                     asked_vis == "gpu"
                     or (asked_vis is None and saved_vision is not None and saved_vision.get("gpu") is True)
-                    or ((asked_vis in ("on", "auto") or (asked_vis is None and saved_vision is None)) and (unified or _vis_vram >= 24.0))
+                    or ((asked_vis in ("yes", "on", "auto") or (asked_vis is None and saved_vision is None)) and default_gpu)
                 )
             )
         _asked_vt = getattr(a, "vision_tokens", None)
@@ -15770,10 +15771,22 @@ def qwen4_main_prepare_if_needed(
         out[qwen4_family.MTP_CONFIG_KEY] = str(mp["mtp_rt"])
         out[qwen4_family.MTP_MODE_KEY] = cfg.get(qwen4_family.MTP_MODE_KEY) or "auto"
     if vision_ok:
+        from strata_control import vision_reader
         kept = cfg.get("vision") if isinstance(cfg.get("vision"), dict) else None          # the config being converted again (a v3 update, a re-prepare) keeps its picture budget
         rkind = qwen4_family.main_reader_kind(be, vram_gb=vram_gib)
-        reader_val = vision_component_ref(reader, Path(reader).parent, exe_ref=out["exe"]) if not engine_component.is_reference(str(reader)) else str(reader)
-        out["vision"] = qwen4_family.main_vision_section(reader_val, mp, qwen4_main_vision_tokens(None, kept, rkind), gpu=rkind == "gpu")
+        reader_path = Path(reader)
+        cpu_fallback_val = None
+        if be in ("hip", "sycl") and rkind == "gpu":
+            chosen = vision_reader.choose(reader_path.parent, "gpu", windows=reader_path.suffix.lower() == ".exe" or WIN)
+            if chosen.mode != "none" and chosen.exe is not None:
+                reader_path = chosen.exe
+                rkind = chosen.mode
+                if chosen.cpu_exe is not None:
+                    cpu_fallback_val = vision_component_ref(chosen.cpu_exe, chosen.cpu_exe.parent, exe_ref=out["exe"])
+            else:
+                rkind = "cpu"
+        reader_val = vision_component_ref(reader_path, reader_path.parent, exe_ref=out["exe"]) if not engine_component.is_reference(str(reader_path)) else str(reader_path)
+        out["vision"] = qwen4_family.main_vision_section(reader_val, mp, qwen4_main_vision_tokens(None, kept, rkind), gpu=rkind == "gpu", cpu_exe=cpu_fallback_val)
     return out
 
 
@@ -15904,8 +15917,9 @@ def install_qwen4_main(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     reader_cpu_fallback = None
     asked_vis_raw = getattr(a, "vision_mode", None) or getattr(a, "vision", None)
     vision_gpu = qwen4_family.main_reader_kind(backend, vram_gb=vram_gib, unified=unified) == "gpu"
-    if vision_ok and backend == "hip":
-        asked_vis = vision_reader.wanted(asked_vis_raw, vram_gib, "amd", unified=unified)
+    if vision_ok and backend in ("hip", "sycl"):
+        make = "amd" if backend == "hip" else "intel"
+        asked_vis = vision_reader.wanted(asked_vis_raw, vram_gib, make, unified=unified)
         chosen = vision_reader.choose(eng, asked_vis, windows=WIN, gpu_arch=str(gpu.get("arch") or "") if isinstance(gpu, dict) else "", archs=meta.get("vision_archs") or meta.get("archs"))
         if chosen.mode == "none" or chosen.exe is None:
             warn(f"the picture reader program ({VEXE}) is not in the engine package yet: pictures are off for now")

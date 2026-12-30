@@ -639,6 +639,10 @@ public:
     std::string profile_by_t_report();
     /// STRATA_ROUTE_STATS=1: per window size, the routed experts per layer: distinct, and new per row (not in the rows before it). Resets.
     std::string route_stats_report();
+#if defined(STRATA_Q4_LITE)
+    /// Re-upload device slot offsets and invalidate captured graphs after BankedSlabs shrink/grow changes slab pointers.
+    void refresh_slot_offsets(const uint64_t* slot_off, int64_t n_slots);
+#endif
 
 private:
     const GreenPartition* green_ = nullptr;

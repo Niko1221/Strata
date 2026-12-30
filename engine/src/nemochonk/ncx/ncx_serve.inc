@@ -847,6 +847,21 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             size_t total_new = 0;
             bool bad = false;
             bool cancelled_img = false;
+            bool vis_borrowed = false;
+            bool vis_ran_gpu = false;
+            auto vis_release_elastic = [&]() {
+                if (!vis || !vis->on_gpu()) return;
+                if (!vis_ran_gpu && !vis_borrowed) return;
+                const size_t peak_b = vis->vram_bytes();
+                if (vis_borrowed || !e.vision_warm_keep_ok(peak_b)) {
+                    vis->unload_gpu();
+                    if (vis_borrowed) e.vision_restore_vram();
+                } else {
+                    vis->release_scratch();
+                }
+                vis_borrowed = false;
+                vis_ran_gpu = false;
+            };
             for (size_t k = img_skip; k < image_paths.size(); ++k) {
                 if (stop_req()) { cancelled_img = true; break; }
                 // Check in-engine encoded embedding cache first (#11394)
@@ -873,6 +888,13 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                         std::printf("ERR image_failed cannot_load_image\n");
                         bad = true;
                         break;
+                    }
+                    if (vis->on_gpu() && !vis_ran_gpu) {
+                        void* vis_arena_ptr = nullptr;
+                        size_t vis_arena_bytes = 0;
+                        vis_borrowed = e.vision_borrow_vram(vis->est_vram_bytes() + (512ull << 20), &vis_arena_ptr, &vis_arena_bytes);
+                        if (vis_borrowed && vis_arena_ptr && vis_arena_bytes > 0) vis->set_borrow_arena(vis_arena_ptr, vis_arena_bytes);
+                        vis_ran_gpu = true;
                     }
                     if (!vis->encode(chw.data(), ih, iw, emb, gh, gw, verr, stop_req)) {
                         (void)cudaGetLastError();  // Issue #11586: clear sticky CUDA/HIP error
@@ -913,6 +935,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                     img_emb_cache_bytes += eb;
                 }
             }
+            vis_release_elastic();
             if (cancelled_img) {
                 (void)cudaGetLastError();
                 std::printf("DONE 0 0 0 0 0 0 stopped\n");

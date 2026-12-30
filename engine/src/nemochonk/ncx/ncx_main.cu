@@ -1068,6 +1068,12 @@ struct Engine {
     bool ensure_kv_for(int tokens);
     void shrink_hot_pool_for_kv(size_t want_free);
     void restore_hot_pool_after_kv();
+    struct VisEvict { int slot; int g; uint64_t last; };
+    std::vector<VisEvict> vis_ev;
+    int vis_old_nhot = 0;
+    bool vision_borrow_vram(size_t want_bytes, void** out_ptr = nullptr, size_t* out_bytes = nullptr);
+    void vision_restore_vram();
+    bool vision_warm_keep_ok(size_t vit_bytes);
     int cpu_threads = -1, cpu_admit = 3;
     double link_gbs = 0;  // measured pinned H2D bandwidth at load (CPU-expert policy, nc-vast)
     double cpu_calib_ratio = std::getenv("NCX_CPU_CALIB_RATIO") ? std::atof(std::getenv("NCX_CPU_CALIB_RATIO")) : 1.0;
@@ -4205,6 +4211,125 @@ void Engine::restore_hot_pool_after_kv() {
         tier.nhot_active = nh;
         vlru.rebuild(tier.nhot_active, tier.slot_cap, tier.slot_g, tier.last);
     }
+}
+
+bool Engine::vision_borrow_vram(size_t want_bytes, void** out_ptr, size_t* out_bytes) {
+    if (out_ptr) *out_ptr = nullptr;
+    if (out_bytes) *out_bytes = 0;
+    if (arch.integrated || want_bytes == 0) return false;
+    size_t fb = 0, tb = 0;
+    ncx_mem_info(&fb, &tb);
+    if (fb >= want_bytes + (192ull << 20)) return false;
+    if (tier.full || !tier.d_pool || tier.nhot_active <= 0) return false;
+    if (pp_on) pp_end();
+    CK(cudaStreamSynchronize(st));
+    if (st2) CK(cudaStreamSynchronize(st2));
+    if (st3) CK(cudaStreamSynchronize(st3));
+    if (stc) CK(cudaStreamSynchronize(stc));
+    std::fill(promo_pending.begin(), promo_pending.end(), 0);
+    vis_ev.clear();
+    const int old_nhot = tier.nhot_active;
+    const size_t tail_end = tier.slot_off[(size_t)old_nhot - 1] + tier.slot_cap[(size_t)old_nhot - 1];
+    const int min_keep = std::min(old_nhot, 2);
+    int nh = old_nhot;
+    size_t borrow_lo = tail_end;
+    while (nh > min_keep) {
+        --nh;
+        const int g = tier.slot_g[(size_t)nh];
+        if (g >= 0) {
+            vis_ev.push_back(VisEvict{nh, g, tier.last[(size_t)nh]});
+            tier.res[(size_t)g] = -1;
+            tier.slot_g[(size_t)nh] = -1;
+            tier.last[(size_t)nh] = 0;
+            tab_dirty[(size_t)(g / NEXP)] = 1;
+        }
+        borrow_lo = tier.slot_off[(size_t)nh];
+        if (tail_end > borrow_lo && tail_end - borrow_lo >= want_bytes + 256u) break;
+    }
+    if (tail_end <= borrow_lo || tail_end - borrow_lo < want_bytes + 256u) {
+        while (nh > 0 && (tail_end <= borrow_lo || tail_end - borrow_lo < want_bytes + 256u)) {
+            --nh;
+            const int g = tier.slot_g[(size_t)nh];
+            if (g >= 0) {
+                vis_ev.push_back(VisEvict{nh, g, tier.last[(size_t)nh]});
+                tier.res[(size_t)g] = -1;
+                tier.slot_g[(size_t)nh] = -1;
+                tier.last[(size_t)nh] = 0;
+                tab_dirty[(size_t)(g / NEXP)] = 1;
+            }
+            borrow_lo = tier.slot_off[(size_t)nh];
+        }
+    }
+    if (nh >= old_nhot || tail_end <= borrow_lo) {
+        vis_ev.clear();
+        return false;
+    }
+    vis_old_nhot = old_nhot;
+    tier.nhot_active = nh;
+    vlru.rebuild(tier.nhot_active, tier.slot_cap, tier.slot_g, tier.last);
+    if (d_tab_all) {
+        for (size_t sl = 0; sl < tab_dirty.size(); ++sl)
+            if (tab_dirty[sl]) tab_flush((int)sl);
+        CK(cudaStreamSynchronize(st));
+    }
+    if (sm120_overlap_on) sm120_overlap_dirty = true;
+    const uintptr_t raw_p = reinterpret_cast<uintptr_t>(tier.d_pool + borrow_lo);
+    const uintptr_t aligned_p = (raw_p + 255u) & ~static_cast<uintptr_t>(255u);
+    const uintptr_t end_p = reinterpret_cast<uintptr_t>(tier.d_pool + tail_end);
+    const size_t avail = (end_p > aligned_p) ? static_cast<size_t>(end_p - aligned_p) : 0;
+    if (out_ptr) *out_ptr = reinterpret_cast<void*>(aligned_p);
+    if (out_bytes) *out_bytes = avail;
+    std::fprintf(stderr, "[ncx] elastic vision in-place borrow: hot slots %d -> %d (lent %.0f MiB of expert pool, 0 VMM churn)\n",
+                 old_nhot, nh, avail / 1048576.0);
+    return true;
+}
+
+void Engine::vision_restore_vram() {
+    if (vis_old_nhot <= tier.nhot_active && vis_ev.empty()) return;
+    const double t0 = now_s();
+    const int before = tier.nhot_active;
+    if (vis_old_nhot > tier.nhot_active) tier.nhot_active = std::min(vis_old_nhot, tier.nhot);
+    std::vector<int> r_gs, r_slots;
+    r_gs.reserve(vis_ev.size());
+    r_slots.reserve(vis_ev.size());
+    for (const VisEvict& v : vis_ev) {
+        if (v.slot >= 0 && v.slot < tier.nhot_active && v.g >= 0) {
+            tier.res[(size_t)v.g] = v.slot;
+            tier.slot_g[(size_t)v.slot] = v.g;
+            tier.last[(size_t)v.slot] = v.last;
+            tab_dirty[(size_t)(v.g / NEXP)] = 1;
+            r_gs.push_back(v.g);
+            r_slots.push_back(v.slot);
+        }
+    }
+    const size_t fb = tier.fetch_bytes;
+    if (!r_gs.empty()) {
+        fetch_experts_batch(r_gs.data(), r_slots.data(), (int)r_gs.size(), stc);
+        CK(cudaEventRecord(ev_copy, stc));
+        CK(cudaStreamWaitEvent(st, ev_copy, 0));
+        CK(cudaStreamSynchronize(stc));
+    }
+    tier.fetch_bytes = fb;
+    if (d_tab_all) {
+        for (size_t sl = 0; sl < tab_dirty.size(); ++sl)
+            if (tab_dirty[sl]) tab_flush((int)sl);
+        CK(cudaStreamSynchronize(st));
+    }
+    vlru.rebuild(tier.nhot_active, tier.slot_cap, tier.slot_g, tier.last);
+    if (sm120_overlap_on) sm120_overlap_dirty = true;
+    const size_t n_restored = r_gs.size();
+    vis_ev.clear();
+    vis_old_nhot = 0;
+    std::fprintf(stderr, "[ncx] elastic vision restore: hot slots %d -> %d (re-seeded %zu experts from Host RAM in %.1f ms)\n",
+                 before, tier.nhot_active, n_restored, (now_s() - t0) * 1000.0);
+}
+
+bool Engine::vision_warm_keep_ok(size_t vit_bytes) {
+    if (arch.integrated) return true;
+    if (!tier.full) return false;
+    size_t fb = 0, tb = 0;
+    ncx_mem_info(&fb, &tb);
+    return fb >= vit_bytes + (1ull << 30);
 }
 
 bool Engine::ensure_kv_for(int tokens) {
@@ -7376,32 +7501,22 @@ int main(int argc, char** argv) {
     NcxVision vision_enc;
     double vision_load_s = 0;
     {
-        // owner rule: the vision encoder runs on the CPU below 24 GB of VRAM (22 GiB cut: a 24 GB card reports ~23.5 GiB), on the GPU above
-        size_t fb = 0, tb = 0;
+        // Universal ALL-GPU Dynamic Elastic Vision (v0.2.47): ALL GPUs (6-96 GB + UMA) run GPU Vision on demand
+        // with 0 MiB upfront VRAM reservation (all VRAM stays with hot experts until an image arrives),
+        // then immediately release Vision VRAM and restore experts after encoding unless Warm-Keep eligible.
         CK(cudaSetDevice(0));
-        cudaMemGetInfo(&fb, &tb);
-        const double budget = (vram_cap > 0 ? std::min(vram_cap, tb / 1073741824.0) : tb / 1073741824.0);
-        vision_gpu = vision_mode == "gpu" || (vision_mode == "auto" && budget >= 22.0);
+        std::string vwhy;
+        vision_gpu = ncx_vision_pick_gpu(vision_mode, 0, &vwhy);
         if (!vision_pack.empty() && (cmd == "serve" || cmd == "image")) {
-            // PR #10403: load vision before e.load() so setup_experts() sizes the pool against its real GPU footprint.
             std::string verr;
-            size_t vf0 = 0, vt0 = 0, vf1 = 0, vt1 = 0;
-            ncx_mem_info(&vf0, &vt0);
             const double tl = now_s();
-            if (!vision_enc.load(vision_pack, vision_gpu, verr)) { std::fprintf(stderr, "vision load: %s\n", verr.c_str()); return 1; }
+            if (!vision_enc.prepare_lazy(vision_pack, vision_gpu, verr)) { std::fprintf(stderr, "vision load: %s\n", verr.c_str()); return 1; }
             vision_load_s = now_s() - tl;
-            ncx_mem_info(&vf1, &vt1);
-            if (vision_enc.on_gpu()) {
-                e.vision_loaded_gpu = true;
-                const size_t vused = std::max(vf0 > vf1 ? vf0 - vf1 : (size_t)0, vision_enc.vram_bytes());
-                e.vision_gib_plan = (double)vused / 1073741824.0;
-            } else {
-                e.vision_loaded_cpu = true;
-            }
+            e.vision_loaded_gpu = false;
+            e.vision_gib_plan = 0.0;  // 0 MiB idle VRAM at startup!
+            e.vision_loaded_cpu = !vision_gpu;
             if (cmd == "serve")
-                std::fprintf(stderr, "[ncx] vision encoder on %s: VRAM %.2f GiB, RAM %.2f GiB (%.1fs)\n", vision_enc.on_gpu() ? "GPU" : "CPU", vision_enc.vram_bytes() / 1073741824.0, vision_enc.ram_bytes() / 1073741824.0, vision_load_s);
-        } else if (!vision_pack.empty() && vision_gpu) {
-            e.vision_gib_plan = 1.9;
+                std::fprintf(stderr, "[ncx] vision encoder: %s (0.00 GiB idle VRAM, lazy elastic load)\n", vwhy.c_str());
         }
     }
     if (!dmtp_path.empty()) {
@@ -7489,11 +7604,23 @@ int main(int argc, char** argv) {
         if (!ncx_load_image_rgb(image_path, 0, 0, chw, &ih, &iw)) { std::fprintf(stderr, "cannot read image %s\n", image_path.c_str()); return 1; }
         int gh = 0, gw = 0;
         double te = now_s();
-        if (!vision_enc.encode(chw.data(), ih, iw, e.img_emb, gh, gw, err)) { std::fprintf(stderr, "vision encode: %s\n", err.c_str()); return 1; }
+        void* vis_arena_ptr = nullptr;
+        size_t vis_arena_bytes = 0;
+        const bool vis_borrowed = vision_enc.on_gpu() ? e.vision_borrow_vram(vision_enc.est_vram_bytes() + (512ull << 20), &vis_arena_ptr, &vis_arena_bytes) : false;
+        if (vis_borrowed && vis_arena_ptr && vis_arena_bytes > 0) vision_enc.set_borrow_arena(vis_arena_ptr, vis_arena_bytes);
+        const bool vis_ok = vision_enc.encode(chw.data(), ih, iw, e.img_emb, gh, gw, err);
+        const size_t vis_vram_peak = vision_enc.vram_bytes();
+        if (vision_enc.on_gpu() && (vis_borrowed || !e.vision_warm_keep_ok(vis_vram_peak))) {
+            vision_enc.unload_gpu();
+            if (vis_borrowed) e.vision_restore_vram();
+        } else if (vision_enc.on_gpu()) {
+            vision_enc.release_scratch();
+        }
+        if (!vis_ok) { std::fprintf(stderr, "vision encode: %s\n", err.c_str()); return 1; }
         size_t n10 = 0;
         for (int t : ids) n10 += (t == 10);
-        std::fprintf(stderr, "[ncx] vision %s: image %dx%d -> %dx%d merged grid = %d tokens in %.3fs (load %.1fs); vision VRAM %.2f GiB RAM %.2f GiB; prompt has %zu [IMG] tokens\n",
-                     vision_enc.on_gpu() ? "GPU" : "CPU", ih, iw, gh, gw, gh * gw, now_s() - te, vision_load_s, vision_enc.vram_bytes() / 1073741824.0, vision_enc.ram_bytes() / 1073741824.0, n10);
+        std::fprintf(stderr, "[ncx] vision %s: image %dx%d -> %dx%d merged grid = %d tokens in %.3fs (load %.1fs); vision VRAM %.2f GiB (peak %.2f GiB) RAM %.2f GiB; prompt has %zu [IMG] tokens\n",
+                     vision_enc.on_gpu() ? "GPU" : "CPU", ih, iw, gh, gw, gh * gw, now_s() - te, vision_load_s, vision_enc.vram_bytes() / 1073741824.0, vis_vram_peak / 1073741824.0, vision_enc.ram_bytes() / 1073741824.0, n10);
         if (n10 != (size_t)gh * gw) { std::fprintf(stderr, "prompt [IMG] count %zu != %d image tokens\n", n10, gh * gw); return 1; }
         e.img_count = (size_t)gh * gw;
         e.img_next = 0;

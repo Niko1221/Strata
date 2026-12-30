@@ -38,8 +38,8 @@ endif()
 set(STRATA_WITH_LOOP_BUILD OFF)
 if(NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "q4_lite")
   set(STRATA_WITH_LOOP_BUILD ON)
-  add_compile_definitions(STRATA_WITH_LOOP=1)
-  message(STATUS "strata: looped-core adapter compiled in (STRATA_WITH_LOOP)")
+  add_compile_definitions(STRATA_WITH_LOOP=1 STRATA_Q4_LITE=1)
+  message(STATUS "strata: looped-core adapter compiled in (STRATA_WITH_LOOP, STRATA_Q4_LITE)")
 endif()
 
 # The Qwen4-35B-A3B decode / prefill speed-ups (include/strata/core/q4_opt.hpp, ported from alesha-pro/Strata qwen4-opt): the q4_lite shape only,
