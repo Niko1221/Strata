@@ -13,8 +13,8 @@ void require(bool ok, const std::string& name) {
 
 class Weights {
     GgufModel file;
-    Memory& memory;
-    sycl::queue& q;
+    Memory* memory;
+    sycl::queue* q;
     bool image;
     int d, f;
 
@@ -24,11 +24,11 @@ class Weights {
         const auto* t = file.find(name, &shard);
         require(t && t->shape == shape && t->type == (sizeof(T) == 2 ? 1u : 0u) && file.in_bounds(*t, shard),
                 "wrong or missing weight " + name);
-        q.memcpy(target, file.shard(shard).tensor_data(*t), tensor_payload_bytes(*t));
+        if (q) q->memcpy(target, file.shard(shard).tensor_data(*t), tensor_payload_bytes(*t));
     }
 public:
-    Weights(sycl::queue& queue, Tower& t, const std::string& path)
-        : file(GgufModel::open(path)), memory(t.mem), q(queue), image(t.image), d(t.width), f(t.intermediate) {
+    Weights(sycl::queue* queue, Tower& t, const std::string& path)
+        : file(GgufModel::open(path)), memory(t.mem.get()), q(queue), image(t.image), d(t.width), f(t.intermediate) {
         auto check = [&](std::string name, int expected) {
             const auto* m = file.meta().get(name);
             require(m && m->num() == expected, "mismatched " + name);
@@ -51,13 +51,17 @@ public:
             check("encoder_attention_heads", 16);
             check("audio_pool_step", 5);
             check("n_mel", 80);
+            check("n_fft", 201);
+            const auto* filters = file.meta().get("filters");
+            require(filters && filters->type == MetaType::ARRAY && filters->elem == MetaType::F32 &&
+                    filters->count == 80 * 201, "expected 80 by 201 mel filters");
         }
     }
-    ~Weights() { q.wait(); }
+    ~Weights() { if (q) q->wait(); }
     template <class T> T* tensor(const std::string& name, std::vector<uint64_t> shape) {
         size_t count = 1;
         for (auto v : shape) count *= v;
-        auto* p = memory.alloc<T>(count);
+        auto* p = memory ? memory->alloc<T>(count) : nullptr;
         upload(name, shape, p);
         return p;
     }
@@ -75,15 +79,15 @@ public:
                 tensor<float>(name + ".bias", {1, uint64_t(d)})};
     }
     Linear qkv(const std::string& name) {
-        auto* w = memory.alloc<Half>(size_t(3) * d * d);
-        auto* b = memory.alloc<float>(3 * d);
+        auto* w = memory ? memory->alloc<Half>(size_t(3) * d * d) : nullptr;
+        auto* b = memory ? memory->alloc<float>(3 * d) : nullptr;
         constexpr const char* vis[3] = {"attn_q", "attn_k", "attn_v"};
         constexpr const char* aud[3] = {"attn.query", "attn.key", "attn.value"};
         for (int i = 0; i < 3; ++i) {
             std::string key = name + (image ? vis[i] : aud[i]);
-            upload(key + ".weight", {uint64_t(d), uint64_t(d)}, w + size_t(i) * d * d);
-            if (image || i != 1) upload(key + ".bias", {uint64_t(d)}, b + i * d);
-            else q.memset(b + i * d, 0, d * sizeof(float));
+            upload(key + ".weight", {uint64_t(d), uint64_t(d)}, w ? w + size_t(i) * d * d : nullptr);
+            if (image || i != 1) upload(key + ".bias", {uint64_t(d)}, b ? b + i * d : nullptr);
+            else if (q) q->memset(b + i * d, 0, d * sizeof(float));
         }
         return {d, 3 * d, w, b};
     }
@@ -103,8 +107,9 @@ void read_bytes(std::istream& file, void* dest, size_t n) {
 }
 } // namespace
 
-Tower::Tower(sycl::queue& q, const std::string& path, bool vision)
-    : mem(q), image(vision), width(image ? 1152 : 1024), intermediate(image ? 4304 : 4096) {
+Tower::Tower(sycl::queue* q, const std::string& path, bool vision)
+    : mem(q ? std::make_unique<Memory>(*q) : nullptr), image(vision), width(image ? 1152 : 1024),
+      intermediate(image ? 4304 : 4096) {
     Weights w(q, *this, path);
     const uint64_t d = width;
     if (image) {
@@ -126,7 +131,7 @@ Tower::Tower(sycl::queue& q, const std::string& path, bool vision)
         project = w.projection("audio_projector.linear1", width, Width);
         project_out = w.projection("audio_projector.linear2", Width, Width);
     }
-    q.wait_and_throw();
+    if (q) q->wait_and_throw();
 }
 
 struct Encoders::Impl {
@@ -135,10 +140,15 @@ struct Encoders::Impl {
     explicit Impl(sycl::queue& queue) : q(queue) {}
 };
 
+void Encoders::check(const std::string& vision, const std::string& audio) {
+    if (!vision.empty()) Tower(nullptr, vision, true);
+    if (!audio.empty()) Tower(nullptr, audio, false);
+}
+
 Encoders::Encoders(sycl::queue& q, const std::string& vision, const std::string& audio)
     : impl(std::make_unique<Impl>(q)) {
-    if (!vision.empty()) impl->image = std::make_unique<Tower>(q, vision, true);
-    if (!audio.empty()) impl->audio = std::make_unique<Tower>(q, audio, false);
+    if (!vision.empty()) impl->image = std::make_unique<Tower>(&q, vision, true);
+    if (!audio.empty()) impl->audio = std::make_unique<Tower>(&q, audio, false);
 }
 Encoders::~Encoders() = default;
 

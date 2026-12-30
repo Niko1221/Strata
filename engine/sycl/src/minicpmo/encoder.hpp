@@ -20,7 +20,7 @@ struct Block {
     Linear qkv, output, up, down;
 };
 struct Tower {
-    Memory mem;
+    std::unique_ptr<Memory> mem;
     bool image;
     int width, intermediate;
     Linear stem{}, conv{}, project{}, project_out{};
@@ -30,7 +30,8 @@ struct Tower {
     Block merger{};
     Norm final{}, project_norm{};
 
-    Tower(sycl::queue& q, const std::string& path, bool image);
+    // A null queue walks the same metadata and tensor checks without a device.
+    Tower(sycl::queue* q, const std::string& path, bool image);
     void encode(sycl::queue& q, const float* data, int h, int w, float* target) const;
 };
 

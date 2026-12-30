@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import base64
+import http.client
 import io
+import json
 from pathlib import Path
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -166,9 +169,114 @@ class MediaTests(unittest.TestCase):
             output.unlink()
 
 
+class PromptTests(unittest.TestCase):
+    def setUp(self):
+        from minicpmo import ChatTemplate, Tokenizer
+        from strata_tokenizer import BYTE_TO_UNICODE
+
+        # Exercise the real template and tokenizer with just byte and control tokens.
+        special = ["<image>", "</image>", "<|audio_start|>", "<|audio_end|>", "<unk>", "<|im_end|>"]
+        self.tok = Tokenizer(list(BYTE_TO_UNICODE.values()) + special, [], [1] * 256 + [3] * len(special))
+        self.tags = {mm.IMAGE: (256, 257), mm.SOUND: (258, 259)}
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        path = Path(folder.name) / "template.jinja"
+        path.write_text("{% for m in messages %}{{ m.content }}\n{% endfor %}", encoding="utf-8")
+        self.template = ChatTemplate(path)
+
+    def test_cli_literals_and_media_order(self):
+        from minicpmo import render
+
+        system = "The <image> tag marks the picture."
+        question = "Explain <|audio_start|>, <unk> and <image>."
+        self.assertTrue(all(i < 256 for i in render(self.template, self.tok, question, system)))
+        picture = mm.Block(mm.IMAGE, 4, 4, np.empty(0))
+        audio = mm.Block(mm.SOUND, 10, 80, np.empty(0))
+        for order in ([picture, audio], [audio, picture]):
+            ids = render(self.template, self.tok, question, system, [b.placeholder() for b in order])
+            with mock.patch.object(mm, "START_END", self.tags), mock.patch.object(mm, "UNK", 260):
+                mm.locate(ids, order)
+            self.assertLess(order[0].start, order[1].start)
+            self.assertEqual([i for i in ids if i >= 256],
+                             [i for b in order for i in (self.tags[b.kind][0], 260, self.tags[b.kind][1])])
+
+    def test_chat_sampling_and_token_counts(self):
+        from serve import server
+
+        engine = server.MockEngine(self.tok, "ok")
+        svc = server.Service(engine, self.tok, self.template, sampling_defaults={"seed": 42, "top_p": 0.95})
+        svc.model_arch = "minicpmo55"
+        svc.minicpmo_args = ["--vision", "v", "--audio", "a"]
+        httpd = server.serve(svc, port=0)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+
+        def post(body, path="/v1/chat/completions", expected=200):
+            conn = http.client.HTTPConnection("127.0.0.1", httpd.server_port, timeout=10)
+            try:
+                conn.request("POST", path, json.dumps(body), {"Content-Type": "application/json"})
+                response = conn.getresponse()
+                text = response.read().decode()
+                self.assertEqual(response.status, expected, text)
+                if expected == 200 and path.endswith("/completions") and body.get("stream"):
+                    self.assertIn("data: [DONE]", text)
+                    self.assertNotIn('"error"', text)
+                    return
+                self.assertEqual(response.headers.get_content_type(), "application/json")
+                return json.loads(text)
+            finally:
+                conn.close()
+
+        png = io.BytesIO()
+        Image.new("RGB", (448, 448)).save(png, format="PNG")
+        image = {"type": "image_url", "image_url": {"url": "data:image/png;base64," +
+                 base64.b64encode(png.getvalue()).decode()}}
+        wav = pcm(np.zeros((16000, 2))).read()
+        audio = {"type": "input_audio", "input_audio": {"format": "wav", "data": base64.b64encode(wav).decode()}}
+        text = {"type": "text", "text": "Hi <image>"}
+        with mock.patch.object(mm, "START_END", self.tags), mock.patch.object(mm, "UNK", 260), \
+                mock.patch.object(mm, "mel_filters", return_value=np.zeros((80, 201))), \
+                mock.patch.object(engine, "generate", wraps=engine.generate) as generate:
+            for content in ("Hi", [image, text], [audio, text], [audio, image, text], [image, audio, text]):
+                body = {"messages": [{"role": "user", "content": content}], "max_tokens": 4,
+                        "temperature": 0, "top_k": 0, "chat_template_kwargs": {"enable_thinking": False}}
+                with mock.patch.object(mm.ChatMedia, "write", side_effect=AssertionError("count wrote media")):
+                    a = post(body, "/tokenize")
+                    b = post(body, "/v1/tokenize")
+                self.assertEqual(a, b)
+                self.assertEqual(a["count"], len(a["tokens"]))
+                for stream in (False, True):
+                    body["stream"] = stream
+                    for key, value in (("temperature", 0.5), ("logprobs", True), ("presence_penalty", 0.2),
+                                       ("n", 2), ("best_of", 2)):
+                        calls = generate.call_count
+                        error = post({**body, key: value}, expected=400)
+                        self.assertIn(key, error["error"]["message"])
+                        self.assertEqual(generate.call_count, calls)
+                    post(body)
+                    self.assertEqual(generate.call_args.args[2], {})
+                    self.assertEqual(engine.last_prompt, a["tokens"])
+            svc.shared = {"temperature": 0.8, "presence_penalty": 0.2}
+            self.assertIn("temperature", post({**body, "temperature": None}, expected=400)["error"]["message"])
+            self.assertIn("presence_penalty", post(body, expected=400)["error"]["message"])
+            post({**body, "presence_penalty": 0})
+
+
 class SpeculationConfigTests(unittest.TestCase):
+    def test_failed_check_creates_no_tokenizer_or_config(self):
+        import minicpmo
+
+        with tempfile.TemporaryDirectory() as root:
+            out = Path(root) / "config"
+            args = ["engine", "--model", "model.gguf", "--dspark", "draft", "--chunk", "4"]
+            with mock.patch.object(minicpmo, "extract_dir") as extract, \
+                    mock.patch.object(subprocess, "run", side_effect=subprocess.CalledProcessError(1, args)):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    minicpmo.write_config(out, args)
+                extract.assert_not_called()
+            self.assertFalse(out.exists())
+
     def test_config_checks_and_saves_the_same_draft(self):
-        import json
         import minicpmo
 
         with tempfile.TemporaryDirectory() as root:

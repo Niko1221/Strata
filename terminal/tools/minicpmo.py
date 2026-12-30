@@ -14,7 +14,7 @@ sys.path.insert(0, str(TOOLS.parent))
 sys.path.insert(0, str(TOOLS))
 from gguf_reader import GGUFFile
 from strata_tokenizer import Tokenizer, extract_dir
-from serve.frontend import ChatTemplate
+from serve.frontend import ChatTemplate, literal_tags, mark_think_literals, unmark_think_literals
 
 
 def check_file(model: Path) -> str:
@@ -27,12 +27,12 @@ def check_file(model: Path) -> str:
 def write_config(directory: Path, args: list[str]) -> None:
     """Generate a local server config. Never change the active Control model."""
     directory = directory.resolve()
-    directory.mkdir(parents=True, exist_ok=True)
     target = directory / "minicpmo.json"
     tokens = directory / "tokenizer"
     if target.exists() or tokens.exists():
         raise ValueError("Choose a new directory for the config and tokenizer")
     subprocess.run([*args, "--check"], check=True)
+    directory.mkdir(parents=True, exist_ok=True)
     extract_dir(Path(args[args.index("--model") + 1]), tokens)
     config = {"exe": args[0], "args": args[1:], "tokenizer": str(tokens),
               "arch": "minicpmo55", "backend": "sycl", "model_name": "MiniCPM-o-5_5", "env": {}}
@@ -40,12 +40,21 @@ def write_config(directory: Path, args: list[str]) -> None:
     print(target)
 
 
-def render(template: ChatTemplate, tokenizer: Tokenizer, question: str, system: str) -> list[int]:
+def render(template: ChatTemplate, tokenizer: Tokenizer, question: str, system: str,
+           prefix: list[str] | None = None) -> list[int]:
     messages = []
     if system:
         messages.append({"role": "system", "content": system})
     messages.append({"role": "user", "content": question})
+    # Protect caller text before inserting the controls that describe real media.
+    tags = literal_tags(tokenizer.control_tokens)
+    messages, _, changed = mark_think_literals(messages, None, tags)
+    if prefix:
+        messages[-1]["content"] = "\n".join([*prefix, messages[-1]["content"]])
     text = template.render(messages, enable_thinking=False)
+    if changed:
+        text, plain = unmark_think_literals(text, tags)
+        return tokenizer.encode(text, parse_special=True, plain=plain)
     return tokenizer.encode(text, parse_special=True)
 
 
@@ -77,8 +86,10 @@ def main() -> int:
     parser.add_argument("--dspark", type=Path, help="Official VL-only DSpark safetensors for text and images")
     parser.add_argument("--spec", type=int, choices=range(2, 9), help="Maximum verification rows with DSpark")
     parser.add_argument("--system", default="")
-    parser.add_argument("--image", type=Path, action="append", default=[], help="Image to prepend to each prompt")
-    parser.add_argument("--audio", type=Path, action="append", default=[], help="PCM WAV, up to 30 seconds per clip")
+    parser.add_argument("--image", dest="media", metavar="FILE", type=lambda s: ("image", Path(s)),
+                        action="append", help="Image to prepend to each prompt")
+    parser.add_argument("--audio", dest="media", metavar="FILE", type=lambda s: ("audio", Path(s)),
+                        action="append", help="PCM WAV, up to 30 seconds per clip")
     parser.add_argument("--vision-model", type=Path, help="Default: vision/MiniCPM-o-5_5-vision-F16.gguf next to model")
     parser.add_argument("--audio-model", type=Path, help="Default: audio/MiniCPM-o-5_5-audio-F16.gguf next to model")
     parser.add_argument("--max-slices", type=int, default=9, choices=range(1, 10),
@@ -99,7 +110,7 @@ def main() -> int:
             args.extend(["--spec", str(opt.spec)])
     source = check_file(opt.model)
     if opt.write_config:
-        if opt.image or opt.audio:
+        if opt.media:
             parser.error("Pass media to --prompt or the HTTP service. Use encoder paths with --write-config.")
         for flag, path in (("--vision", opt.vision_model), ("--audio", opt.audio_model)):
             if path:
@@ -110,22 +121,27 @@ def main() -> int:
     prefix = []
     pictures = []
     sounds = []
-    if opt.image or opt.audio:
+    order = []
+    if opt.media:
         import minicpmo_media as mm
-        if opt.image:
-            vision = opt.vision_model or opt.model.parent / "vision/MiniCPM-o-5_5-vision-F16.gguf"
-            args.extend(["--vision", str(vision)])
-            for i, image in enumerate(opt.image):
-                parts = mm.image_blocks(image, opt.max_slices)
+        filters = None
+        for kind, path in opt.media:
+            if kind == "image":
+                if not pictures:
+                    vision = opt.vision_model or opt.model.parent / "vision/MiniCPM-o-5_5-vision-F16.gguf"
+                    args.extend(["--vision", str(vision)])
+                parts = mm.image_blocks(path, opt.max_slices)
+                prefix.append(mm.image_text(len(pictures), *parts))
                 pictures.append(parts)
-                prefix.append(mm.image_text(i, *parts))
-        if opt.audio:
-            audio = opt.audio_model or opt.model.parent / "audio/MiniCPM-o-5_5-audio-F16.gguf"
-            args.extend(["--audio", str(audio)])
-            filters = mm.mel_filters(audio)
-            for path in opt.audio:
+                order.extend(parts[0])
+            else:
+                if filters is None:
+                    audio = opt.audio_model or opt.model.parent / "audio/MiniCPM-o-5_5-audio-F16.gguf"
+                    args.extend(["--audio", str(audio)])
+                    filters = mm.mel_filters(audio)
                 block = mm.speech(mm.read_pcm(path), filters)
                 sounds.append(block)
+                order.append(block)
                 prefix.append(block.placeholder())
     with tempfile.TemporaryDirectory(prefix="minicpmo-") as folder:
         path = Path(folder) / "chat_template.jinja"
@@ -137,12 +153,11 @@ def main() -> int:
                 raise RuntimeError("Engine did not become ready")
             try:
                 for prompt in opt.prompt:
-                    content = "\n".join([*prefix, prompt])
-                    ids = render(template, tok, content, opt.system)
+                    ids = render(template, tok, prompt, opt.system, prefix)
                     media = None
                     if prefix:
                         media = Path(folder) / "input.mco"
-                        mm.save(media, ids, pictures, sounds)
+                        mm.save(media, ids, pictures, sounds, order)
                     tokens = reply(engine, ids, opt.n, media)
                     if tokens and tokens[-1] in (248044, 248046, 248101):
                         tokens.pop()

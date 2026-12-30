@@ -118,8 +118,8 @@ void generate(Engine& e, const Options& opt, const std::vector<int32_t>& ids, in
         std::fprintf(stderr, "DSpark cycles %d proposed %d accepted %d draft %.5f verify %.5f ms\n", cycles, proposed,
                      accepted, proposal_ms / cycles, verify_ms / cycles);
     if (opt.serve)
-        std::printf("DONE %d %zu %.3f %.3f %s 0 0 0 0 0 0 0 0.0 %zu 0\n", emitted, ids.size(),
-                    prefill, decode, reason, ids.size());
+        std::printf("DONE %d %zu %.3f %.3f %s %d %d 0 0 0 0 0 0.0 %zu 0\n", emitted, ids.size(),
+                    prefill, decode, reason, accepted, proposed, ids.size());
     else
         std::printf("\n");
     std::fflush(stdout);
@@ -206,13 +206,16 @@ int main(int argc, char** argv) try {
         return 2;
     }
     if (!o.force.empty()) o.n = int(o.force.size()) + 1;
+    const int rows = std::min(o.chunk, o.ctx);
+    if (!o.draft.empty()) Draft::check_rows(rows);
     if (o.inspect) {
         check_model(o.model);
+        Encoders::check(o.vision, o.audio);
         if (!o.draft.empty()) Draft::check(o.draft);
         std::printf("MiniCPM-o 5.5 Q4_K_M: %d layers, %d tokens, %d experts per layer\n", Layers, Vocab, Experts);
         return 0;
     }
-    Engine engine(o.model, o.ctx, std::min(o.chunk, o.ctx));
+    Engine engine(o.model, o.ctx, rows);
     if (!o.draft.empty()) {
         engine.set_draft(o.draft);
         std::fprintf(stderr, "DSpark verification limit %d rows (anchor included)\n", o.width);

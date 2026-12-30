@@ -11,6 +11,9 @@ class Draft {
   public:
     static constexpr int MaxStep = 8;
     static constexpr int History = 8192;
+    static void check_rows(int rows) {
+        if (rows < MaxStep) throw std::invalid_argument("DSpark needs --chunk and --ctx of at least 8 rows");
+    }
     static void check(const std::string& path);
     void prompt(int n);
     Draft(sycl::queue& q, const Model& model, const std::string& path, int ctx, int chunk);

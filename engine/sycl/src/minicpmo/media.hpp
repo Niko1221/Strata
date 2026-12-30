@@ -22,6 +22,7 @@ class Encoders {
     struct Impl;
     std::unique_ptr<Impl> impl;
 public:
+    static void check(const std::string& vision, const std::string& audio);
     Encoders(sycl::queue& q, const std::string& vision, const std::string& audio);
     ~Encoders();
     Media encode(const std::string& path, const std::vector<int32_t>& ids, Memory& request);

@@ -92,7 +92,8 @@ python3 terminal/tools/minicpmo.py --engine "$exe" --model "$model" \
     --audio speech.wav --prompt 'Transcribe the recording.'
 ```
 
-You can pass both `--image` and `--audio` in one request. Use `--max-slices 1` to send just an overview.
+The CLI prepends images and audio in argument order. Text such as `<image>` in `--system` or
+`--prompt` stays literal. Use `--max-slices 1` to send just an overview.
 The default includes up to nine detail crops. Inputs can be JPEG, PNG, WebP or BMP. Audio must be integer
 PCM WAV, 8 to 192 kHz and up to 30 seconds per clip. Use at least nine 10 ms frames.
 For more than one independent question, repeat `--prompt`.
@@ -131,6 +132,8 @@ request can use DSpark again. Without `--dspark` no draft file or draft memory i
 
 Write a separate configuration. Include only the encoders the service should load.
 To enable speculative decoding, add `--dspark "$draft"` to the configuration command.
+Before writing the tokenizer or configuration, `--write-config` runs `--check` on the exact
+engine arguments. This validates the supplied weights and DSpark row limits without a GPU.
 
 ```sh
 config="$PWD/mco-config"
@@ -172,7 +175,16 @@ print(response.json()["choices"][0]["message"]["content"])
 ```
 
 The server takes inline data only. It accepts `stream: true` for text output. Run one greedy request at a
-time. Each request starts with fresh model state. This target has no cross-request prompt cache,
+time. Use `temperature: 0`. The greedy path ignores `seed`, `top_k`, `top_p` and `min_p`.
+Requests for sampling, non-neutral penalties, logit bias, multiple choices or log probabilities
+return HTTP 400 before streaming begins.
+
+Pass the same `messages` to `/tokenize` or `/v1/tokenize` to get the full prompt IDs and count,
+including image and audio rows. The server writes a media file only for generation.
+`/metrics` includes accepted and offered drafts, including suffix proposals. Audio requests
+contribute zero to both counters.
+
+Each request starts with fresh model state. This target has no cross-request prompt cache,
 speech synthesis, video or full-duplex conversation.
 
 ## Context and memory

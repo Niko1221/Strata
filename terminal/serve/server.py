@@ -8927,10 +8927,7 @@ class Service:
             self.model_arch, thinking,
             greedy=asks_greedy(sampling, self.shared, self.sampling_defaults),
         )
-        defaults = {**card, **self.sampling_defaults, **self.shared}
-        if defaults:                   # the request's own fields win (explicit 0 stays greedy)
-            req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
-            sampling = {**defaults, **req_values}
+        sampling = _merge_sampling(sampling, {**card, **self.sampling_defaults, **self.shared})
         if self.loop_direct_t1 and not thinking and not req_explicit_loop_passes:
             loaded_passes = int(((getattr(self.engine, "info", None) or {}).get("loop_passes")) or 0)
             if loaded_passes >= 2:
@@ -9219,6 +9216,10 @@ class Service:
                             pass_sampling = {**(pass_sampling or {}), "logit_bias": merged_bias}
                         if draft_downgraded:
                             pass_sampling = {**(pass_sampling or {}), "spec": 0}
+                        if self.model_arch == "minicpmo55":
+                            # Greedy GEN/GENI has no key=value arguments. Stop strings and
+                            # other server-side settings stay on the original request.
+                            pass_sampling = {}
                         pass_n += 1
                         pass_max = 1 if was_banned_step else (max_new - n)
                         if emb and self.inkling:
@@ -10426,7 +10427,45 @@ class _ChunkedWriter:
         self._raw.flush()
 
 
+def _merge_sampling(request, defaults):
+    """A null value inherits the default. An explicit zero overrides it."""
+    if not defaults:
+        return request
+    return {**defaults, **{k: v for k, v in (request or {}).items() if v is not None}}
+
+
 def make_handler(svc: Service):
+    def check_generation_sampling(req):
+        check_request_sampling(req)
+        if getattr(svc, "model_arch", None) != "minicpmo55":
+            return
+        # Check the effective settings before sending SSE headers. A seed and
+        # top-k/top-p/min-p filtering cannot change a greedy choice.
+        effective = _merge_sampling(req, {**svc.sampling_defaults, **svc.shared})
+        for key in ("n", "best_of"):
+            if effective.get(key) not in (None, 1):
+                raise ValueError(f"{key}: MiniCPM-o generates one sequence per request")
+        for key, neutral in (("temperature", 0), ("presence_penalty", 0),
+                             ("frequency_penalty", 0), ("repetition_penalty", 1)):
+            if effective.get(key) not in (None, neutral):
+                raise ValueError(f"{key}: MiniCPM-o supports only greedy decoding ({key}={neutral})")
+        if top_logprobs(effective) is not None:
+            raise ValueError("logprobs: unsupported by the MiniCPM-o engine")
+        for key in ("top_logprobs", "allowed_token_ids", "logit_bias", "strata_prefix", "strata_tune",
+                    "loop_cd_omega", "loop_cd_thinking", "experimental_speed_projection"):
+            if effective.get(key):
+                raise ValueError(f"{key}: unsupported by the MiniCPM-o engine")
+
+    def chat_input(req):
+        media = None
+        if getattr(svc, "model_arch", None) == "minicpmo55":
+            from minicpmo_media import prepare_chat
+            req, media = prepare_chat(req, svc.minicpmo_args)
+        messages, tools, kw = openai_to_messages(req)
+        if media:
+            kw = {**kw, "_minicpmo_expand": media.expand}
+        return req, messages, tools, kw, media
+
     class Handler(BaseHTTPRequestHandler):
         timeout = PEER_STALL_S
         protocol_version = "HTTP/1.0"                       # non-SSE stays HTTP/1.0; _sse() upgrades per-response to HTTP/1.1 chunked (#8121)
@@ -11736,7 +11775,7 @@ def make_handler(svc: Service):
             bias_api.validate_request(req, svc.engine, len(getattr(svc.tok, "tokens", ())) or None)
             svc.reasoning_budget(req)
             stop_strings(req)
-            check_request_sampling(req)
+            check_generation_sampling(req)
             cancel = threading.Event()
             self._watch_client(cancel)
             svc.validate_loop_request(req)
@@ -11835,19 +11874,13 @@ def make_handler(svc: Service):
 
         def _openai(self, req):
             req = svc.with_shared(req, "openai")
-            media = None
-            if getattr(svc, "model_arch", None) == "minicpmo55":
-                from minicpmo_media import prepare_chat
-                if req.get("temperature", 0) not in (0, None):
-                    raise ValueError("MiniCPM-o currently supports greedy decoding (temperature 0)")
-                req, media = prepare_chat(req, svc.minicpmo_args)
             if req.get("grammar") is not None:                # #10623: native engines have no GBNF grammar decoder; refuse loudly instead of silently generating unconstrained text
                 raise ValueError("grammar is not supported; use response_format with json_object or json_schema instead")
             ck = req.get("prompt_cache_key")                  # OpenAI: a string the client groups requests by: checked and otherwise ignored (a slot is chosen by what it holds of the prompt, never by a key)
             if ck is not None and (not isinstance(ck, str) or len(ck) > 1024):
                 raise ValueError("prompt_cache_key must be a string of at most 1024 characters")
             bias_api.normalize(req.get("logit_bias"), len(getattr(svc.tok, "tokens", ())) or None)
-            messages, tools, kw = openai_to_messages(req)
+            req, messages, tools, kw, media = chat_input(req)
             require_messages(messages)                # an empty conversation is a 400, as OpenAI answers it, not a reply to nothing
             self._no_local_images(messages)
             # #8649 / #7546: tool_choice "none" keeps the request's tools in the prompt (the conversation's cached prefix,
@@ -11900,7 +11933,7 @@ def make_handler(svc: Service):
                 raise ValueError("a forced tool_choice with MCP tools is not supported")
             svc.reasoning_budget(req)                         # a bad value is a 400 before anything is sent
             stop_strings(req)                                 # ... and so is a bad stop / stop_sequences
-            check_request_sampling(req)                       # ... and a sampling field of the wrong type
+            check_generation_sampling(req)
             if getattr(svc, "nemochonk", False) or getattr(svc, "hy4", False) or getattr(svc, "model_arch", None) == "hy4-flash":              # a predicted output (OpenAI `prediction`): a malformed one is a 400; nemochonk sends `predict=`, hy4-flash sends `prediction=` (Plan 2 E4)
                 predict = nemochonk_kind.predict_ids(svc.tok, req)
                 if predict:
@@ -11908,8 +11941,6 @@ def make_handler(svc: Service):
             svc.validate_loop_request(req)                    # ... and an unsupported loop_passes value
             cancel = threading.Event()
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
-            if media:
-                kw = {**kw, "_minicpmo_expand": media.expand}
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req, cancel=cancel)
             if media:
                 svc.embeddings.path = media.write(ids)  # GENI consumes the file. The normal request cleanup removes it.
@@ -12164,7 +12195,7 @@ def make_handler(svc: Service):
             except ValueError as e:
                 raise ResponsesError(str(e), "stop") from None
             try:
-                check_request_sampling(req)                   # the request is also the sampling dict (see below)
+                check_generation_sampling(req)
                 if getattr(svc, "nemochonk", False) or getattr(svc, "hy4", False) or getattr(svc, "model_arch", None) == "hy4-flash":              # a predicted output (OpenAI `prediction`): a malformed one is a 400; nemochonk sends `predict=`, hy4-flash sends `prediction=` (Plan 2 E4)
                     predict = nemochonk_kind.predict_ids(svc.tok, req)
                     if predict:
@@ -12246,7 +12277,7 @@ def make_handler(svc: Service):
                 # into the prompt before generation. Counting either request without these transformations gives
                 # clients a prompt length different from the one the engine reads.
                 req = svc.with_shared(req, "openai")
-                messages, tools, kw = openai_to_messages(req)
+                req, messages, tools, kw, media = chat_input(req)
                 require_messages(messages)
                 no_tools = tool_choice_of(req.get("tool_choice"))[0] == "none"
                 if (not no_tools) and req.get("strata_mcp") is True and svc.mcp is not None:
@@ -12262,7 +12293,7 @@ def make_handler(svc: Service):
                 ids = svc.encode_prompt(messages, tools, kw, store=False)
                 if force and not thinking_enabled(kw):
                     ids = ids + svc.tok.encode(force, parse_special=True)
-                images = images_of(messages)
+                images = [] if media else images_of(messages)
                 if images:
                     ids, _ = svc.expand_image_tokens(images, ids, count_only=True)
             self._json(200, {"count": len(ids), "tokens": ids,
@@ -12325,7 +12356,7 @@ def make_handler(svc: Service):
             max_new = token_limit(req.get("max_tokens"), "max_tokens") or 0   # 0/-1: the rest of the context
             svc.reasoning_budget(req)                         # a bad value is a 400 before anything is sent
             stop_strings(req)                                 # ... and so is a bad stop / stop_sequences
-            check_request_sampling(req)                       # ... and a sampling field of the wrong type
+            check_generation_sampling(req)
             svc.validate_loop_request(req)                    # ... and an unsupported loop_passes value
             cancel = threading.Event()
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)

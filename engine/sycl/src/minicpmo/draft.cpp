@@ -316,7 +316,7 @@ struct Draft::Impl {
 
     Impl(sycl::queue& queue, const Model& base, const std::string& path, int ctx, int rows)
         : q(queue), target(base), memory(q), pitch((std::min(History, ctx) + Queries + 31) & ~31) {
-        if (rows < MaxStep) throw std::invalid_argument("DSpark needs at least 8 rows");
+        check_rows(rows);
         load(q, memory, path, model);
         for (auto& l : model.layers) {
             l.key = memory.alloc<Half>(size_t(KV) * pitch);
