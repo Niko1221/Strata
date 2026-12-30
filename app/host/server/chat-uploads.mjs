@@ -8,7 +8,7 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, extname, join } from 'node:path';
 
 export const IMAGE_TYPES = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp' };
@@ -56,7 +56,7 @@ export function createUploads({ dir, folderOf, attachments }) {
   };
 
   /** Store one file; returns what the page needs to show it. */
-  function saveOne(chatId, f) {
+  function saveOne(chatId, f, stage) {
     if (f.bytes.length > MAX_UPLOAD_BYTES) throw Object.assign(new Error(`"${safeName(f.name)}" is bigger than ${MAX_UPLOAD_BYTES / 1024 / 1024} MB.`), { code: 'too-big' });
     // A picture is recognised by its first bytes, not by the name or the type the sender claimed.
     const real = typeFromBytes(f.bytes);
@@ -72,18 +72,34 @@ export function createUploads({ dir, folderOf, attachments }) {
     if (/^image\//i.test(f.type)) throw Object.assign(new Error(`"${safeName(f.name)}" is a picture type the model cannot read. Use PNG, JPEG or WebP.`), { code: 'bad-image' });
     const root = folderOf(chatId);
     const target = join(root, '.strata', 'attachments');
-    mkdirSync(target, { recursive: true });
-    let name = safeName(f.name), n = 1;
-    while (existsSync(join(target, name))) name = `${basename(f.name, extname(f.name))}-${++n}${extname(f.name)}`.replace(/[\\/:*?"<>|]/g, '_');
+    for (const folder of [join(root, '.strata'), target]) {
+      const current = lstatSync(folder, { throwIfNoEntry: false });
+      if (current && !current.isDirectory()) throw new Error('Choose a workspace with a writable attachments folder.');
+      if (!current) mkdirSync(folder, { mode: 0o700 });
+    }
+    const clean = safeName(f.name);
+    const original = stage && /\.pdf$/i.test(f.name) && !/\.pdf$/i.test(clean) ? clean.slice(0, 116) + '.pdf' : clean;
+    let name = original, n = 1;
+    for (;;) {
+      const path = join(target, name);
+      const old = lstatSync(path, { throwIfNoEntry: false });
+      if (!old) break;
+      if (stage && old.isFile() && old.size === f.bytes.length && readFileSync(path).equals(f.bytes))
+        return { id: null, kind: 'file', name, type: f.type, size: f.bytes.length, path, staged: true };
+      name = `${basename(original, extname(original))}-${++n}${extname(original)}`;
+    }
     const path = join(target, name);
-    writeFileSync(path, f.bytes);
-    attachments.add(chatId, path);
-    return { id: null, kind: 'file', name, type: f.type, size: f.bytes.length, path, attached: true };
+    if (folderOf(chatId) !== root) throw new Error('The workspace changed. Attach this file again.');
+    writeFileSync(path, f.bytes, { flag: 'wx', mode: 0o600 });
+    // Staged drafts name the saved file explicitly on Send. Queueing it as well
+    // would send a removed chip (or a pending draft) with an unrelated turn.
+    if (!stage) attachments.add(chatId, path);
+    return { id: null, kind: 'file', name, type: f.type, size: f.bytes.length, path, ...(stage ? { staged: true } : { attached: true }) };
   }
 
   return {
     /** Accept a request body in any of the three forms. */
-    accept(chatId, { body, contentType, name }) {
+    accept(chatId, { body, contentType, name, stage = false }) {
       const ct = String(contentType ?? '');
       let files;
       if (/^multipart\/form-data/i.test(ct)) files = parseMultipart(body, ct);
@@ -97,7 +113,7 @@ export function createUploads({ dir, folderOf, attachments }) {
         });
       } else files = [{ name: name ?? 'file', type: ct || 'application/octet-stream', bytes: body }];
       if (files.length > 10) throw new Error('Drop up to ten files at a time.');
-      return files.map(f => saveOne(chatId, f));
+      return files.map(f => saveOne(chatId, f, stage));
     },
     /** The picture of an upload as { bytes, type, name }, for the page and for the model. */
     image(id) {

@@ -44,6 +44,9 @@
 
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
+#ifndef STRATA_DS4_SYCL
+#define STRATA_DS4_SYCL 1
+#endif
 
 // CUDA qualifier macros for parsing ds4_model.cu's pred_proj_k and ds4_pcie.cuh's stream_fetch_kernel
 #define __shared__ static

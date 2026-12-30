@@ -42,7 +42,7 @@ bool dfly_context_from_capture(const DflyCapture& cap, int row, const std::array
 class DflyDrafter {
 public:
     static constexpr int kLayers = 5;
-    static constexpr int kMaxK = 5;   ///< the scratch is sized for the anchor and these candidates
+    static constexpr int kMaxK = 7;   ///< DFly2.1 block_size=8 (anchor + up to 7 draft candidates; also supports DFly2.0 k<=5)
 
     DflyDrafter();
     ~DflyDrafter();
@@ -67,8 +67,15 @@ public:
     /// Propose `k` (0..kMaxK) tokens after `anchor`, which sits at position `a` == `cache.len`. `draft` and
     /// `confidence` take k entries. `confidence` is read only by `--draft-window confidence` (dfly_policy.hpp),
     /// which decides from it how many of the drafts the verify takes.
+    /// Optional `rope_delta` shifts RoPE positions (`d_pos_rope[j] = a + rope_delta + j`) while keeping KV slot
+    /// and sparse indexer positions unshifted (`a + j`) for post-image multimodal text continuations (T1.1).
     DflyResult propose(int32_t anchor, int a, const DflyContext& ctx, int k, int32_t* draft, float* confidence,
-                       std::string& err);
+                       std::string& err, int rope_delta = 0);
+
+    /// T2.2 Dynamic Active-Vocab Shortlist hooks (no-op when shortlist is inactive).
+    void reset_shortlist_for_prompt(const int32_t* prompt, std::size_t n_prompt);
+    void observe_output_tokens(const int32_t* tokens, std::size_t n_tokens);
+    void observe_round_outcome(int kv, int accepted);
 
     /// A successful proposal (a, w) that the same-window verify has not consumed yet. `w` is the rows the
     /// proposal wrote, [a, a+w) of the five layers.
@@ -86,14 +93,40 @@ public:
     bool bound() const;
     const std::array<int, 5>& target_layers() const;   ///< as bound (reversed under the negative control)
     int max_drafts() const;
+    int schema_version() const;
     int mask_id() const;
     int vocab() const;
     std::size_t weight_bytes() const;
     std::size_t scratch_bytes() const;
+    bool iq4_nl_active() const;
+    std::size_t vram_saved_bytes() const;
+    double load_ms() const;
+    int shortlist_size() const;
 
 private:
     struct Impl;
     std::unique_ptr<Impl> p_;
 };
+
+/// Zero-env telemetry counters for DFly2.1 Head Turbo v3 (ARCH-13).
+struct DflyTurboV3Stats {
+    int iq4_nl_active = 0;
+    double vram_saved_mib = 0.0;
+    double load_ms = 0.0;
+    uint64_t rv512_hits = 0;
+    uint64_t engaged0_clamp_hits = 0;
+    uint64_t suffix_bypass_rounds = 0;
+    int capture_blocks = 0;
+    uint64_t think_gate_updates = 0;
+    uint64_t answer_gate_updates = 0;
+    int shortlist_k = 0;
+    uint64_t shortlist_tier0_hits = 0;
+    uint64_t shortlist_tier1_fallbacks = 0;
+    uint64_t rope_delta_rounds = 0;
+};
+DflyTurboV3Stats dfly_turbo_v3_stats() noexcept;
+void dfly_turbo_v3_stats_reset() noexcept;
+void dfly_turbo_v3_record_loop_stats(uint64_t suffix_bypass_delta, int capture_blocks,
+                                     uint64_t think_updates_delta, uint64_t answer_updates_delta) noexcept;
 
 }  // namespace strata::hy4_flash

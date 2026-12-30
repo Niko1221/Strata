@@ -92,6 +92,22 @@ test('downloads: the list, adding what a scan says is missing, pause, resume, ca
   assert.ok(calls[4].args.includes('--discard'));
 });
 
+test('locate reviews one pinned queue slot, never accepts a renderer destination, and cannot acquire over the network', async () => {
+  const key = 'b'.repeat(64), confirm = 'a'.repeat(64);
+  const { calls, control: c } = control(async args => ({ code:0, json:{ok:true,
+    ...(args.includes('--confirm') ? {item:{id:'d1'}} : {review:{key:confirm}})} }));
+  const files = createDownloads({control:c});
+  const request = {path:'/models/my own.gguf',index:1,key,to:'/unexpected'};
+  assert.throws(() => files.locate('d1',{...request,index:-1}), /Review/);
+  assert.throws(() => files.locate('d1',{...request,key:''}), /Review/);
+  assert.throws(() => files.locate('d1',{...request,path:'relative'}), /full path/);
+  assert.equal((await files.locate('d1',request)).review.key,confirm);
+  assert.equal((await files.locate('d1',{...request,confirm})).item.id,'d1');
+  const args = ['downloads','locate','d1','1',request.path,'--key',key];
+  assert.deepEqual(calls.map(c=>c.args),[[...args,'--output','json'],[...args,'--confirm',confirm,'--output','json']]);
+  assert.ok(calls.every(c=>!c.options.acquire));
+});
+
 test('a download id that is not a plain word never reaches Control', async () => {
   const { calls, control: c } = control(async () => ({ code: 0, json: { ok: true, item: {} }, stderr: '' }));
   await assert.rejects(() => createDownloads({ control: c }).pause('d1; rm -rf'), /not known/);

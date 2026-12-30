@@ -388,5 +388,69 @@ class ReasoningLoopRecovery(unittest.TestCase):
                     self.assertIn('<|im_start|>system\nQuote: Reasoning effort is set to xhigh.<|im_end|>', second)
 
 
+class NemochonkTokenizer(Tokenizer):
+    SPECIALS = ['</s>', '[THINK]', '[/THINK]', '[TOOL_CALLS]', '[ARGS]']
+
+
+class NemochonkReasoningGuards(unittest.TestCase):
+    def setUp(self):
+        self.tok = NemochonkTokenizer()
+        self.ids = self.tok.encode('Solve this task', parse_special=False)
+        self.loop = '[THINK]' + ('Need maybe Agent support agent seven b. ' * 700)
+
+    def _service(self, scripts):
+        from serve.frontend import NemochonkOutputParser
+        engine = RecordingEngine(self.tok, scripts)
+        service = Service(engine, self.tok, None)
+        service.parser_cls = NemochonkOutputParser
+        service.nemochonk = True
+        service.stop_ids = {256}
+        service.answer_room = False
+        return engine, service
+
+    def test_nemochonk_stop_mode_ends_reasoning_loop(self):
+        engine, service = self._service([self.loop])
+        service.reasoning_loop_recovery = 'stop'
+        events = list(service.run(self.ids, True, [], 40000, {}, threading.Event()))
+        self.assertEqual(len(engine.calls), 1)
+        self.assertEqual(events[-1][1]['finish'], 'length')
+        self.assertLess(events[-1][1]['completion_tokens'], 20000)
+
+    def test_budget_wrap_up_takes_precedence_over_loop_stop(self):
+        # At n=2560, reasoning_loop_recovery="stop" triggers on self.loop (coverage=1.0).
+        # With reasoning_budget_tokens=2560, the thinking budget must wrap up cleanly instead of aborting.
+        engine, service = self._service([self.loop, 'Final answer.</s>'])
+        service.reasoning_loop_recovery = 'stop'
+        service.reasoning_budget_tokens = 2560
+        events = list(service.run(self.ids, True, [], 40000, {}, threading.Event()))
+        self.assertEqual(len(engine.calls), 2)
+        self.assertEqual(events[-1][1]['finish'], 'stop')
+        content = ''.join(e.text or '' for kind, e in events if kind == 'event' and e.kind == 'content')
+        self.assertEqual(content, 'Final answer.')
+        self.assertIn('[/THINK]', self.tok.decode(engine.calls[1][0]))
+
+    def test_nemochonk_reasoning_close_retry_uses_nemochonk_tag_without_blank_lines(self):
+        engine, service = self._service(['[THINK]Partial thought before eos</s>', 'Direct answer.</s>'])
+        service.reasoning_close_retry = True
+        events = list(service.run(self.ids, True, [], 4096, {}, threading.Event()))
+        self.assertEqual(len(engine.calls), 2)
+        self.assertEqual(events[-1][1]['finish'], 'stop')
+        content = ''.join(e.text or '' for kind, e in events if kind == 'event' and e.kind == 'content')
+        self.assertEqual(content, 'Direct answer.')
+        resumed = self.tok.decode(engine.calls[1][0])
+        self.assertTrue(resumed.endswith('\n[/THINK]'))
+        self.assertNotIn('</think>', resumed)
+
+    def test_nemochonk_length_in_thinking_logs_530_hint(self):
+        import contextlib
+        import io
+        engine, service = self._service(['[THINK]' + 'still thinking ' * 30])
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            events = list(service.run(self.ids, True, [], 64, {}, threading.Event()))
+        self.assertEqual(events[-1][1]['finish'], 'length')
+        self.assertIn('reached max tokens while still thinking', buf.getvalue())
+
+
 if __name__ == '__main__':
     unittest.main()

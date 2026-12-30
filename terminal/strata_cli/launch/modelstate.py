@@ -185,7 +185,21 @@ def assess(catalog, family: str | None, model: str | None, *, vision: str = "off
             fam_mod = inkling_family if family == "inkling-2-mini" else ling32_family if family == "ling-3.2-air" else nemochonk_family if family == "nemochonk" else qwen4_family if family == "qwen4-35b-a3b" else glimmer_family if family == "glimmer" else hy4_family
             p = Path(model_path)
             own_dir = p if p.is_dir() else p.parent
-            if wants_pictures and not reader_present(catalog, family, [data, *data_places(catalog, data)], own=own_dir):
+            if family == "qwen4-35b-a3b" and qwen4_family.is_gguf_build(model) and wants_pictures:
+                name, size, _ = qwen4_family.gguf_files(model)["mmproj"]
+                cache_folder = qwen4_family.gguf_reader_folder(data or Path(catalog.data_dir()), own_dir, Path(name).name)
+                cached = [cache_folder / Path(name).name] if cache_folder else []
+                reader, parent = qwen4_family.gguf_local_reader(own_dir, model)
+                own_reader = reader is not None
+                if parent:
+                    st.notes.append("The picture reader beside the model folder will be checked before use; if it differs from the pinned file, Strata will download the reader.")
+                cache_reader = any(f.is_file() and f.stat().st_size == size and not f.with_name(f.name + ".part").exists() for f in cached)
+                if not (own_reader or cache_reader):
+                    if cache_folder is None:
+                        st.notes.append("Pictures are off: the data folder is inside your model folder, so the picture reader cannot be downloaded there. Choose another --data-dir or put the reader beside the model files.")
+                    else:
+                        st.parts.append(Part("mmproj", "the picture reader", round(size / 1e9, 2)))
+            elif wants_pictures and not reader_present(catalog, family, [data, *data_places(catalog, data)], own=own_dir):
                 vis_bytes = fam_mod.size_of(fam_mod.VISION_FILE) if family == "glimmer" else fam_mod.FILES[fam_mod.VISION_FILE][0]
                 st.parts.append(Part("mmproj", "the picture reader", round((vis_bytes or 0) / 1e9, 2)))
             if family == "nemochonk":
@@ -285,22 +299,146 @@ def assess(catalog, family: str | None, model: str | None, *, vision: str = "off
                 have = (base / mmproj_name(catalog, family)) if base else None
                 if have is None or not have.exists():
                     st.parts.append(Part("mmproj", "the picture reader", MMPROJ_GB))
+        if family == "qwen4-35b-a3b" and loop == "on" and backend and model:
+            # The installed config names no Loop adapter, so setup fetches it when this launch runs #10126's check. The plan has to say so
+            # (report on #10047): the missing Loop file is a download the plan left out, and the cache check (find_file) counts here too.
+            from strata_control import qwen4_family as q4
+            if q4.loop_ready(model, backend) and q4.find_file(q4.LOOP_FILE, q4.model_arg(cfg.get("args"))) is None:
+                st.parts.append(Part("loop", "the Loop file", round(q4.size_of(q4.LOOP_FILE) / 1e9, 2)))
         return st
     # not installed: whatever of the weights is in the model's folder counts
     if family and model:
         base = data or Path(catalog.data_dir())
         folder = catalog.model_folder(base, family, model)
+        if family == "deepseek41":
+            from strata_control import dsv41_family
+            canon = dsv41_family.resolve_build(model) or model
+            want_files = list(dsv41_family.shards_of(canon))
+            want_files.append(dsv41_family.ENGRAM_IQ4_FILE)
+            if mtp != "off":
+                want_files.append(dsv41_family.DSPARK_FILE)
+            got_b, miss_b = 0, 0
+            for n in want_files:
+                expected = dsv41_family.size_of(n) or 0
+                p = folder / n
+                part = folder / (n + ".part")
+                try:
+                    if p.is_file():
+                        got_b += min(p.stat().st_size, expected) if expected else p.stat().st_size
+                        if expected and p.stat().st_size < expected:
+                            miss_b += max(0, expected - p.stat().st_size)
+                    elif part.is_file():
+                        sz = part.stat().st_size
+                        got_b += min(sz, expected) if expected else sz
+                        miss_b += max(0, expected - sz)
+                    else:
+                        miss_b += expected
+                except OSError:
+                    miss_b += expected
+            v_size = dsv41_family.size_of(dsv41_family.MMPROJ_FILE) or 0
+            v_have = False
+            if wants_pictures:
+                vp = folder / dsv41_family.MMPROJ_FILE
+                vpart = folder / (dsv41_family.MMPROJ_FILE + ".part")
+                try:
+                    if vp.is_file():
+                        v_have = True
+                        got_b += min(vp.stat().st_size, v_size) if v_size else vp.stat().st_size
+                    elif vpart.is_file():
+                        got_b += min(vpart.stat().st_size, v_size)
+                except OSError:
+                    pass
+            st.on_disk_gb = got_b / 1e9
+            if miss_b > 0:
+                v_rem = 0 if (not wants_pictures or v_have) else max(0, v_size - ((folder / (dsv41_family.MMPROJ_FILE + ".part")).stat().st_size if (folder / (dsv41_family.MMPROJ_FILE + ".part")).is_file() else 0))
+                st.parts.append(Part("weights", "the model", round((miss_b + v_rem) / 1e9, 1)))
+            elif wants_pictures and not v_have:
+                st.parts.append(Part("mmproj", "the picture reader", round(v_size / 1e9, 2)))
+            return st
+        if family == "glimmer":
+            from strata_control import glimmer_family
+            canon = glimmer_family.resolve_build(model) or model
+            want_files = list(glimmer_family.files_of(canon, vision=False, dflash=mtp != "off"))
+            got_b, miss_b = 0, 0
+            for n in want_files:
+                expected = glimmer_family.size_of(n) or 0
+                p = folder / n
+                part = folder / (n + ".part")
+                try:
+                    if p.is_file():
+                        got_b += min(p.stat().st_size, expected) if expected else p.stat().st_size
+                    elif part.is_file():
+                        sz = part.stat().st_size
+                        got_b += min(sz, expected) if expected else sz
+                        miss_b += max(0, expected - sz)
+                    else:
+                        miss_b += expected
+                except OSError:
+                    miss_b += expected
+            v_size = glimmer_family.size_of(glimmer_family.MMPROJ_FILE) or 0
+            v_have = (folder / glimmer_family.MMPROJ_FILE).is_file()
+            if wants_pictures and v_have:
+                got_b += v_size
+            st.on_disk_gb = got_b / 1e9
+            if miss_b > 0:
+                st.parts.append(Part("weights", "the model", round((miss_b + (0 if (not wants_pictures or v_have) else v_size)) / 1e9, 1)))
+            elif wants_pictures and not v_have:
+                st.parts.append(Part("mmproj", "the picture reader", round(v_size / 1e9, 2)))
+            return st
         if family in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "nemochonk", "qwen4-35b-a3b"):
-            from strata_control import hy4_family, inkling_family, ling32_family, nemochonk_family, qwen4_family
+            from strata_control import hy4_family, hy4_gguf, inkling_family, ling32_family, nemochonk_family, qwen4_family
+            if family == "hy4-flash" and hy4_gguf.is_build(model):
+                canon = hy4_gguf.canonical(model) or model
+                shards = hy4_gguf.shard_names(canon)
+                have_local = hy4_gguf.local_files(folder, canon)
+                got_b, miss_b = 0, 0
+                for n in shards:
+                    expected = hy4_gguf.size_of(n) or 0
+                    if n in have_local:
+                        got_b += expected
+                    else:
+                        part = folder / (n + ".part")
+                        try:
+                            if part.is_file():
+                                got_b += min(part.stat().st_size, expected)
+                                miss_b += max(0, expected - part.stat().st_size)
+                            else:
+                                miss_b += expected
+                        except OSError:
+                            miss_b += expected
+                v_size = hy4_gguf.VISION_BYTES
+                v_have = hy4_gguf.VISION_FILE in have_local
+                if wants_pictures and v_have:
+                    got_b += v_size
+                st.on_disk_gb = got_b / 1e9
+                if miss_b > 0:
+                    st.parts.append(Part("weights", "the model", round(miss_b / 1e9, 1)))
+                elif wants_pictures and not v_have and hy4_gguf.companion_sources():
+                    st.parts.append(Part("mmproj", "the picture reader", round(v_size / 1e9, 2)))
+                return st
             fam_mod = inkling_family if family == "inkling-2-mini" else ling32_family if family == "ling-3.2-air" else nemochonk_family if family == "nemochonk" else qwen4_family if family == "qwen4-35b-a3b" else hy4_family
             if family == "qwen4-35b-a3b" and fam_mod.is_gguf_build(model):      # a GGUF build (UD-Q4_K_XL, UD-IQ4_XS, UD-IQ3_XXS): Unsloth's file, in two shards (shard 2 holds the PLE table), the MTP gguf, the picture reader
                 from strata_control import qwen4_fit
                 gfiles = fam_mod.gguf_files(model)
                 disk_ple = next((r for r in ("shard2", fam_mod.gguf_ple_role(model, "bf16")) if (folder / gfiles[r][0]).is_file()), "shard2")
-                st.on_disk_gb = sum(p.stat().st_size for p in (folder / gfiles[r][0] for r in ("shard1", disk_ple)) if p.is_file()) / 1e9
+                def _q4_role_bytes(role_name: str) -> tuple[int, int]:
+                    fname, exp = gfiles[role_name][0].rsplit("/", 1)[-1], int(gfiles[role_name][1])
+                    p = folder / fname
+                    part = folder / (fname + ".part")
+                    try:
+                        if p.is_file():
+                            return (min(p.stat().st_size, exp), 0)
+                        if part.is_file():
+                            sz = part.stat().st_size
+                            return (min(sz, exp), max(0, exp - sz))
+                    except OSError:
+                        pass
+                    return (0, exp)
+                got_q4 = sum(_q4_role_bytes(r)[0] for r in ("shard1", disk_ple))
+                st.on_disk_gb = got_q4 / 1e9
                 # The shared table's size belongs to that file alone. Setup fetches shard 1 and the selected table.
                 roles = ("shard1", "shard2") if fam_mod.gguf_ple_role(model, ple) == "shard2" else ("shard1",)
-                missing = sum(gfiles[r][1] for r in roles if not (folder / gfiles[r][0]).is_file())
+                missing = sum(_q4_role_bytes(r)[1] for r in roles)
                 if missing:
                     st.parts.append(Part("weights", "the model", round(missing / 1e9, 1)))
                 full = qwen4_ple_part(model, ple, [folder])
@@ -319,10 +457,12 @@ def assess(catalog, family: str | None, model: str | None, *, vision: str = "off
                 return st
             weight_names = (fam_mod.files_of(model, False, mtp=mtp != "off", ple=str(ple).upper() if ple else None, loop=loop == "on" and fam_mod.loop_ready(model, backend)) if family == "qwen4-35b-a3b"
                             else fam_mod.files_of(model, False))
+            all_f = getattr(fam_mod, "ALL_FILES", None)
+            fam_files = all_f if isinstance(all_f, dict) else fam_mod.FILES
             got_weights = 0
             missing_weights = 0
             for n in weight_names:
-                expected = fam_mod.FILES[n][0]
+                expected = fam_files[n][0]
                 p = folder / n
                 part = folder / (n + ".part")
                 try:
@@ -358,7 +498,12 @@ def assess(catalog, family: str | None, model: str | None, *, vision: str = "off
             return st
         got = 0
         try:
-            got = sum(f.stat().st_size for f in folder.glob("*.gguf") if not f.name.lower().startswith("mmproj"))
+            done_names = {f.name for f in folder.glob("*.gguf") if not f.name.lower().startswith("mmproj")}
+            got = sum((folder / n).stat().st_size for n in done_names)
+            for p in folder.glob("*.gguf.part"):
+                base_name = p.name[:-5]
+                if not base_name.lower().startswith("mmproj") and base_name not in done_names:
+                    got += p.stat().st_size
         except OSError:
             pass
         st.on_disk_gb = got / 1e9

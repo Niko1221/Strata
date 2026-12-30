@@ -9,9 +9,11 @@
 
 #include <immintrin.h>
 #include <omp.h>
+#ifndef _WIN32
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -23,9 +25,15 @@
 #include <cstring>
 
 #include "strata/artifact/strata_reader.hpp"
+#include "strata/quant/act.hpp"
+#include "strata/quant/dot.hpp"
+#include "strata/quant/selfcheck.hpp"
+#include "strata/quant/types.hpp"
 
 #if !defined(__AVX2__) || !defined(__BMI2__) || !defined(__F16C__)
-#error "hy4s_cpuexp needs AVX2 + BMI2 + F16C (compile with -march=native on a Zen3 / Haswell+ CPU)"
+#if !defined(_MSC_VER)
+#error "hy4s_cpuexp needs AVX2 + BMI2 + F16C (compile with -march=native or /arch:AVX2)"
+#endif
 #endif
 
 namespace hy4s {
@@ -824,6 +832,50 @@ void CpuExperts::run(int L, int T, const float* z, const int32_t* idx, const flo
     st_.calls++;
     st_.bytes += bytes;
     st_.pairs += (uint64_t)acc;
+}
+
+bool hy4s_gguf_cpu_dot_rows(int gguf_type, const uint8_t* W, int nrows, int K,
+                            const float* x_f32, float* out) {
+    if (!W || !x_f32 || !out || nrows <= 0 || K <= 0) return false;
+    if (gguf_type == 30) {  // BF16
+        for (int r = 0; r < nrows; ++r) {
+            const uint16_t* row = reinterpret_cast<const uint16_t*>(W + static_cast<size_t>(r) * K * 2);
+            float acc = 0.0f;
+            for (int k = 0; k < K; ++k) {
+                uint32_t u = static_cast<uint32_t>(row[k]) << 16;
+                float wv;
+                std::memcpy(&wv, &u, 4);
+                acc += wv * x_f32[k];
+            }
+            out[r] = acc;
+        }
+        return true;
+    }
+    namespace sq = strata::quant;
+    const sq::TypeInfo* ti = sq::type_info(gguf_type);
+    if (!ti || !ti->has_dot) return false;
+    const sq::Arith arith = sq::default_arith();
+    const sq::DotKernel* dk = sq::checked_dot_kernel(ti->type, arith);
+    const sq::DotX4Kernel* dk4 = sq::dot_x4_kernel(ti->type, arith);
+    const sq::TypeInfo* ai = sq::type_info(static_cast<int>(ti->act));
+    const sq::ActKernel* ak = (ai && ai->is_act) ? sq::checked_act_kernel(ai->type, arith) : nullptr;
+    if (!dk || !dk->fn || !ak || !ak->fn) return false;
+
+    const size_t act_bytes = (static_cast<size_t>(K) / static_cast<size_t>(ai->block_elems)) * static_cast<size_t>(ai->block_bytes);
+    const size_t row_bytes = (static_cast<size_t>(K) / static_cast<size_t>(ti->block_elems)) * static_cast<size_t>(ti->block_bytes);
+    std::vector<uint8_t> act_buf(act_bytes);
+    ak->fn(x_f32, act_buf.data(), K);
+
+    int r = 0;
+    if (dk4 && dk4->fn) {
+        for (; r + 4 <= nrows; r += 4) {
+            dk4->fn(K, out + r, W + static_cast<size_t>(r) * row_bytes, row_bytes, act_buf.data());
+        }
+    }
+    for (; r < nrows; ++r) {
+        dk->fn(K, out + r, W + static_cast<size_t>(r) * row_bytes, act_buf.data());
+    }
+    return true;
 }
 
 }  // namespace hy4s

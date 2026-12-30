@@ -12,6 +12,12 @@ inline bool dense_arena_enabled(const char* env) {
     return env != nullptr && env[0] != '\0' && !(env[0] == '0' && env[1] == '\0');
 }
 
+/// Default-aware gate for STRATA_NATIVE_DENSE_ARENA: unset/empty follows `default_on` (true on CUDA & HIP),
+/// while explicit "0" disables and non-"0" enables.
+inline bool dense_arena_enabled_or_default(const char* env, bool default_on) {
+    return (env == nullptr || env[0] == '\0') ? default_on : dense_arena_enabled(env);
+}
+
 /// Round `bytes` up to a multiple of `align` (power of two). Returns 0 on overflow.
 inline uint64_t dense_arena_align_up(uint64_t bytes, uint64_t align = kDenseArenaAlign) {
     if (bytes == 0 || align <= 1) return bytes;

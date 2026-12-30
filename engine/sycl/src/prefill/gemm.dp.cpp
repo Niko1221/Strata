@@ -10,6 +10,7 @@
 #include "strata/prefill/gemm.hpp"
 #include "strata/workload_trace.hpp"
 #include "strata/kernels/dequant_bf16.hpp"
+#include "strata/kernels/qwen4_xe2_w3.hpp"
 #ifndef STRATA_SYCL_NO_ONEMKL
 #include <dpct/blas_utils.hpp>
 #endif
@@ -1222,6 +1223,11 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
     if (T <= 0 || N <= 0) return;
     if (ldy <= 0) ldy = N;
     if (ldx <= 0) ldx = K;
+    if (beta == 0.0f && ldx == K && ldy == N && T >= 64 &&
+        strata::kernels::qwen4_xe2_w3_try_iq_gemm_f16(ggml_type, static_cast<const uint8_t*>(W_blocks),
+                                                      X, Y, (int) T, (int) N, (int) K, stream_)) {
+        return;
+    }
     auto multiply = [&](int64_t first, int64_t n, float* out) {
         const uint16_t* weights = scratch_;
         if (ggml_type == 1) {

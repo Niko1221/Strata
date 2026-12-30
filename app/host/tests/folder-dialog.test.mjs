@@ -127,13 +127,20 @@ test('the host accepts a typed folder path for the picker and for adding a skill
     r = await post('/api/workspaces/pick', { path: join(skill, 'nope') });
     assert.equal(r.status, 400);
     assert.match((await r.json()).error, /does not exist/);
-    r = await post('/api/skills/add', { path: skill });
+    r = await post('/api/skills/preview', { path: skill });
     assert.equal(r.status, 400);
     assert.match((await r.json()).error, /no SKILL\.md/);
     await writeFile(join(skill, 'SKILL.md'), '---\nname: Typed\n---\nbody\n');
-    r = await post('/api/skills/add', { path: skill });
+    r = await post('/api/skills/preview', { path: skill });
     assert.equal(r.status, 200);
-    assert.ok((await r.json()).added);
+    const preview = await r.json();
+    assert.equal(preview.folder, skill);
+    assert.equal(preview.body, 'body');
+    r = await post('/api/skills/add', { token: preview.token });
+    assert.equal(r.status, 200);
+    const result = await r.json();
+    assert.ok(result.added);
+    assert.equal(result.skills.find(s => s.id === result.id).enabled, false);
   } finally {
     child.kill();
     await rm(skill, { recursive: true, force: true });
