@@ -595,7 +595,7 @@
    "last_date": "2026-12-21",
    "status": "default",
    "owner": "cuda",
-   "note": "Default-on on AD102 sm_89 via nv_defaults: fused QSA gate+quantize & segmented top-k (PR #9747).",
+   "note": "Mode 1 (Ada preset) enables fused QSA gate+quantize and segmented top-k on 114-SM AD102 (#9747). Mode 2 also enables them on 66-SM sm_89 with a 256-bit bus and at least 48 MiB of L2.",
    "retire_after": "",
    "retired_in": ""
   },

@@ -4,21 +4,24 @@
 #include <cstdlib>
 #include <cstring>
 namespace strata::kernels {
-// Off by default. Do not key on the GPU name or reuse one device's decision on another.
+// Mode 1 is the Ada preset. Mode 2 also admits the 66-SM configuration.
 inline bool ad102_qsa_enabled() {
-    static const bool enabled = [] {
+    static const int mode = [] {
         const char* p = std::getenv("STRATA_AD102_QSA");
-        return p && std::strcmp(p, "1") == 0;
+        if (!p) return 0;
+        if (std::strcmp(p, "2") == 0) return 2;
+        return std::strcmp(p, "1") == 0 ? 1 : 0;
     }();
-    if (!enabled) return false;
+    if (!mode) return false;
     int d = -1;
     if (cudaGetDevice(&d) != cudaSuccess || d < 0 || d >= 16) return false;
     static thread_local signed char cached[16] = {};
     if (!cached[d]) {
         cudaDeviceProp p{};
         if (cudaGetDeviceProperties(&p, d) != cudaSuccess) return false;
-        cached[d] = p.major == 8 && p.minor == 9 && p.multiProcessorCount == 114 &&
-                    p.memoryBusWidth == 384 && p.l2CacheSize >= (72 << 20) ? 1 : -1;
+        const bool ad102 = p.multiProcessorCount == 114 && p.memoryBusWidth == 384 && p.l2CacheSize >= (72 << 20);
+        const bool ada66 = mode == 2 && p.multiProcessorCount == 66 && p.memoryBusWidth == 256 && p.l2CacheSize >= (48 << 20);
+        cached[d] = p.major == 8 && p.minor == 9 && (ad102 || ada66) ? 1 : -1;
     }
     return cached[d] > 0;
 }
