@@ -341,7 +341,7 @@ cudaError_t launch_xl_by_idx(int book_idx, const v3::GroupedGemv<Act>& g,
 bool sm120_v3_xl_enabled() noexcept {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_HY4_FLASH_SM120_V3_XL");
-        return v == nullptr || std::atoi(v) != 0;
+        return v != nullptr && std::atoi(v) != 0;
     }();
     return on;
 }

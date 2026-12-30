@@ -468,8 +468,8 @@ def dmtp5_wanted(choice, vram_gib: float | None = None, unified: bool = False, b
 
 def vision_device(choice=None, vram_gib: float | None = None, unified: bool = False, env=None, *, build: str | None = None) -> str:
     """"cpu" or "gpu": where the picture encoder (the Vision shard) runs.  The person's word wins (`--vision gpu|cpu`, `--vision-mode gpu|cpu`, then STRATA_NEMOCHONK_VISION_DEVICE);
-    with none: unified-memory PCs (Strix Halo, DGX Spark, Mac) and >=24 GiB cards (with VISION_SLACK_GIB=1.0 -> >=23 GiB) default to gpu;
-    discrete cards <23 GiB (8/12/16/20/22 GB) default to cpu (0 VRAM) to maximize hot experts and avoid tight-card GPU vision OOMs."""
+    with none: unified-memory PCs (Strix Halo, DGX Spark, Mac) and ALL discrete GPUs default to gpu via v0.2.47 Dynamic Elastic Vision (0.00 GiB idle VRAM, automatic CPU fallback on tight OOM);
+    only GPU-less CPU-only PCs default to cpu."""
     import os
     word = str(choice or "").strip().lower()
     if word not in ("cpu", "gpu"):
@@ -589,9 +589,7 @@ def plan(build: str, cards, ram_gib: float, *, ctx: int = F.DEFAULT_CONTEXT, slo
     kv_on_card = (kv_gib(min(want_ctx, kv_res_explicit), kv, use_dmtp5) if (kv_res_explicit and kv_res_explicit > 0)
                   else kv_gib(min(want_ctx, ELASTIC_KV_INIT_CTX), kv, use_dmtp5) if elastic else kv_total)
     vision_gib = F.gib_of(F.VISION_FILE) if vision else 0.0
-    vision_ram = vision_gib if (vision and vdev == "cpu") else 0.0           # on the processor the shard's weights sit in RAM; on the card (or the shared pool) they are part of the card's use
-    if discrete and vision and vdev == "gpu":
-        fixed += vision_gib
+    vision_ram = vision_gib if (vision and vdev == "cpu") else 0.0           # on the processor the shard's weights sit in RAM; on discrete GPUs dynamic elastic Vision uses 0.00 GiB idle VRAM
     if discrete:
         per_fixed = fixed + kv_on_card
         second = sum(c - SECOND_CARD_RESERVE_GIB for c in used_cards[1:])         # the second card holds experts only
@@ -629,10 +627,8 @@ def plan(build: str, cards, ram_gib: float, *, ctx: int = F.DEFAULT_CONTEXT, slo
         return plan(build, cards, ram_gib, ctx=ctx, slots=slots, vision=vision, dmtp5="off", kv=kv, tier=tier, unified=unified, mac=mac, disk_free_gib=disk_free_gib,
                     vram_budget_gib=vram_budget_gib, vision_device_choice=vision_device_choice, backend=backend, profile=profile, ram_reserve_gib=ram_reserve_gib,
                     ram_available_gib=ram_available_gib, vram_reserve_gib=vram_reserve_gib, card=card, kv_resident=kv_resident, kv_grow=kv_grow)
-    if (not use_dmtp5 and not vision_hold and discrete and vision and vdev == "gpu" and backend != "metal"
+    if (F.DRAFT_HOLD_VISION_GIB > 0.0 and not use_dmtp5 and not vision_hold and discrete and vision and vdev == "gpu" and backend != "metal"
             and resident_pct * ENGINE_RESIDENT_FACTOR >= 100.0 * F.DRAFT_MIN_RESIDENT):
-        # a plain start that keeps 40 % of the experts in VRAM turns the engine's speculative decoding on, whose state history is allocated after READY; with pictures on the card the engine's
-        # pool had filled it and the picture reader then failed to allocate (live 0.2.35 engine, RTX 5090, 12-19): its 1.9 GiB are kept out of the budget too (serve's --vram-gib)
         return plan(build, cards, ram_gib, ctx=ctx, slots=slots, vision=vision, dmtp5=dmtp5, kv=kv, tier=tier, unified=unified, mac=mac, disk_free_gib=disk_free_gib,
                     vram_budget_gib=vram_budget_gib, vision_device_choice=vision_device_choice, backend=backend, profile=profile, ram_reserve_gib=ram_reserve_gib,
                     ram_available_gib=ram_available_gib, vram_reserve_gib=vram_reserve_gib, card=card, vision_hold=True, kv_resident=kv_resident, kv_grow=kv_grow)

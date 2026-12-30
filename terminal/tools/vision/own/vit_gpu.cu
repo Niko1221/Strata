@@ -37,6 +37,7 @@
 #define cudaMemset hipMemset
 #define cudaGetLastError hipGetLastError
 #define cudaDeviceSynchronize hipDeviceSynchronize
+#define cudaDeviceReset hipDeviceReset
 #define cudaMemGetInfo hipMemGetInfo
 #define cudaDataType_t hipDataType
 #define cublasHandle_t hipblasHandle_t
@@ -685,14 +686,21 @@ struct VitGpuImpl {
     }
 
     void release_device_buffers() {
-        (void) cudaSetDevice(device);
-        (void) cudaDeviceSynchronize();
+        const bool had_ctx = !allocs.empty() || blas != nullptr || !layers.empty()
 #if defined(STRATA_VIT_HIPBLASLT)
-        lt_close();
+            || lt != nullptr || lt_ws != nullptr
 #endif
-        for (void* p : allocs) (void) cudaFree(p);
-        allocs.clear();
-        if (blas) { cublasDestroy(blas); blas = nullptr; }
+            ;
+        if (had_ctx) {
+            (void) cudaSetDevice(device);
+            (void) cudaDeviceSynchronize();
+#if defined(STRATA_VIT_HIPBLASLT)
+            lt_close();
+#endif
+            for (void* p : allocs) (void) cudaFree(p);
+            allocs.clear();
+            if (blas) { cublasDestroy(blas); blas = nullptr; }
+        }
         layers.clear();
         f16_notes.clear();
         patch_w = patch_b = pos = post_w = post_b = mm0_b = mm2_b = nullptr;
@@ -921,7 +929,14 @@ VitGpu::VitGpu() : impl_(new VitGpuImpl()) {}
 VitGpu::~VitGpu() = default;
 size_t VitGpu::device_bytes() const { return impl_->bytes; }
 bool VitGpu::device_loaded() const { return !impl_->layers.empty(); }
-void VitGpu::unload_device() { impl_->release_device_buffers(); }
+void VitGpu::unload_device() {
+    const bool had_ctx = device_loaded() || !impl_->allocs.empty() || impl_->blas != nullptr;
+    impl_->release_device_buffers();
+    if (had_ctx) {
+        (void) cudaSetDevice(impl_->device);
+        (void) cudaDeviceReset();
+    }
+}
 bool VitGpu::reload_device(const Gguf& gg, const VitGeometry& g, int max_patches, std::string& err) {
     if (device_loaded()) return true;
     return load(gg, g, impl_->device, max_patches, err);

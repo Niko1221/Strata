@@ -448,7 +448,7 @@ public:
     bool vbank_used[2] = {};
     int vbank_idx = 0;
     int32_t* am_h = nullptr;        // pinned host [16]
-    ExpDev* ed_upd_h = nullptr;     // pinned host [8] for dynamic ed_d updates
+    ExpDev* ed_upd_h = nullptr;     // pinned host [2 * kPromoPin] for dynamic ed_d updates
 
     // Borrowed pp-pool (CH_PP = 4096/2048 from tail VRAM expert slab during >=2048-token prefills, restored before decode!)
     int pp_chunk = 0;

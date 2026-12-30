@@ -754,7 +754,9 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
             co.dfly = want_capture ? &rt.win : nullptr;
             co.speculative = (offload_verify && (w > 1 || want_capture)) || (!want_capture && w > 1);
             co.decode_equivalent = (offload_verify && (w > 1 || want_capture)) || is_wide_chunk;
-            co.exact_columns = (w > 1) || want_capture;
+            // Always keep exact_columns=true inside dfly_generate (including w==1 fallback steps) so
+            // mw.verify_exact stays uniform Rule-E Q8_1 even if STRATA_HY4_FLASH_SM120_V3_XL=1 is set manually.
+            co.exact_columns = true;
             co.wide_verify = is_wide_chunk;
             if (want_capture) rt.win.mode = DflyCapture::Mode::verify_window;
             dlg = nullptr;

@@ -1054,7 +1054,7 @@ class MacCatalog(unittest.TestCase):
         hy4_128 = {x["model"]: x["on_this_pc"] for f in table_128 if f["family"] == "hy4-flash" for x in f["sizes"]}
         self.assertEqual(hy4_128, {
             "GSQ-RCO-IQ2_XXS": "fits", "GSQ-RCO-IQ2_S": "fits", "GSQ-RCO-Q2_K_XL": "fits", "GSQ-RCO-Q3_K_S": "fits",
-            "IQ2_CH": "fits", "IQ2_AH": "fits", "Q4_K_M": "fits",
+            "IQ2_CH": "fits", "IQ2_AH": "fits", "Q4_K_M": "may run slower",
             "IQ2_M": "fits", "IQ3_XXS": "fits", "IQ3_S": "fits", "IQ4_XS": "fits",
         })
         s, hw = self.hw(8)

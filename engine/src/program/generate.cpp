@@ -5531,6 +5531,15 @@ int main(int argc, char** argv) {
     strata::spec::SuffixDrafter::set_sam_default(strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_SAM", true) || strata::core::kqp_amd_active());     // 128K Incremental SAM (off unless STRATA_R9700_Q4=1 or STRATA_KQP_R9700/STRIX)
 #endif  // STRATA_GPU_METAL / STRATA_RTX30_CUDA
     const bool user_device_hits_env = (std::getenv("STRATA_VERIFY_DEVICE_HITS") != nullptr);
+#if defined(STRATA_Q4_LITE) && defined(STRATA_RTX30_CUDA)
+    // Capture whether STRATA_DF2_TREE16_CAL was explicitly set by the user BEFORE nv_defaults populates it,
+    // so auto DF2_TREE16_CAL can be gated off under --draft-conf > 0 or --spec < 8 while explicit =1 always works.
+    const bool user_df2_tree16_cal_env = (std::getenv("STRATA_DF2_TREE16_CAL") != nullptr);
+    const auto df2_tree16_cal_allowed = [&]() -> bool {
+        const int req_spec = (o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec);
+        return user_df2_tree16_cal_env || (o.draft_conf <= 0.0 && req_spec >= 8);
+    };
+#endif
     bool auto_device_hits_env = false;
     (void) auto_device_hits_env;
     bool kq_line_fused = false;
@@ -6492,14 +6501,20 @@ int main(int argc, char** argv) {
 #endif
     if (o.suffix_draft > 0 && o.spec >= 2 && o.mtp_max_t == 0) {
         o.mtp_max_t = o.spec;
+#if defined(STRATA_Q4_LITE) && defined(STRATA_GPU_METAL)
+        const int s_lim = strata::core::kqp_metal_enabled()
+            ? std::min<int>((int) strata::kernels::kVerifyLongT, (int) strata::kernels::kWindowMaxT)
+            : 8;
+#else
         const int s_lim = (strata::core::r9700_q4_active() || strata::core::kqp_draft_active()
 #if defined(STRATA_Q4_LITE) && defined(STRATA_RTX30_CUDA)
-                           || (o.draft == "dflash2" && strata::spec::df2_tree16_cal_enabled())
+                           || (o.draft == "dflash2" && strata::spec::df2_tree16_cal_enabled() && df2_tree16_cal_allowed())
 #endif  // STRATA_Q4_LITE && STRATA_RTX30_CUDA
 #if defined(STRATA_GPU_METAL)
                            || strata::core::kqp_metal_enabled()
 #endif
                           ) ? (int) strata::kernels::kVerifyLongT : 8;
+#endif
         o.spec = std::min(o.spec + 2, s_lim);   // kVerifyMaxT
     }
     // --lookup-max-t N: lookup windows up to N tokens, the MTP's stay at --spec.  Not given: 12 where the pr-nv2 runs measured it (serve, one GPU, the 8-row
@@ -6564,10 +6579,17 @@ int main(int argc, char** argv) {
     }
     {
 #if defined(STRATA_GPU_METAL)
+#if defined(STRATA_Q4_LITE)
+        const int df2_max_row = std::min<int>(strata::core::Dflash2Drafter::kRows, (int) strata::kernels::kWindowMaxT);
+        const int capped = strata::core::kqp_metal_enabled()
+            ? std::min<int>(o.lookup_max_t, (int) strata::kernels::kWindowMaxT)
+            : strata::core::dflash2_lookup_cap(o.draft == "dflash2", o.lookup_max_t, df2_max_row);
+#else
         const int df2_max_row = strata::core::Dflash2Drafter::kRows;
         const int capped = strata::core::kqp_metal_enabled()
             ? o.lookup_max_t
             : strata::core::dflash2_lookup_cap(o.draft == "dflash2", o.lookup_max_t, df2_max_row);
+#endif
 #else
         const int df2_max_row = (strata::kernels::kVerifyMaxT >= 17 && strata::spec::BwDeepSpec::enabled_env())
                                     ? (int) strata::kernels::kVerifyLongT
@@ -6616,15 +6638,21 @@ int main(int argc, char** argv) {
     // A speculative (solo) window holds at most kVerifyNarrowT rows: the hand-offs, the penalty history and the drafters'
     // buffers are sized for that.  Only a plain --batch forms the wider windows of a build with kVerifyMaxT > 8.
     // (--lookup-max-t: a prompt-lookup window may be longer, up to kVerifyLongT; the MTP drafts stay at mtp_max_t)
+#if defined(STRATA_Q4_LITE) && defined(STRATA_GPU_METAL)
+    const int spec_cap = strata::core::kqp_metal_enabled()
+        ? std::min<int>((int) strata::kernels::kVerifyLongT, (int) strata::kernels::kWindowMaxT)
+        : (int) strata::kernels::kVerifyNarrowT;
+#else
     const int spec_cap = ((o.lookup_max_t > 0 && o.suffix_draft > 0) || strata::core::r9700_q4_active() || strata::core::kqp_draft_active() ||
                           (o.draft == "dflash2" && strata::kernels::kVerifyMaxT >= 17 && strata::spec::BwDeepSpec::enabled_env())
 #if defined(STRATA_Q4_LITE) && defined(STRATA_RTX30_CUDA)
-                          || (o.draft == "dflash2" && strata::spec::df2_tree16_cal_enabled())
+                          || (o.draft == "dflash2" && strata::spec::df2_tree16_cal_enabled() && df2_tree16_cal_allowed())
 #endif  // STRATA_Q4_LITE && STRATA_RTX30_CUDA
 #if defined(STRATA_GPU_METAL)
                           || strata::core::kqp_metal_enabled()
 #endif
                          ) ? (int) strata::kernels::kVerifyLongT : (int) strata::kernels::kVerifyNarrowT;
+#endif
     if (o.spec > spec_cap) {
         std::fprintf(stderr, "strata generate: --spec %d: a speculative window holds 2..%d tokens\n", o.spec, spec_cap);
         return 1;
@@ -12129,8 +12157,14 @@ int main(int argc, char** argv) {
 #endif
                         const int cap = o.draft_cap > 0 ? o.draft_cap
 #if defined(STRATA_GPU_METAL)
+#if defined(STRATA_Q4_LITE)
+                            : (strata::core::kqp_metal_enabled() && o.spec > 8
+                                   ? std::min<int>((int) strata::kernels::kVerifyLongT, (int) strata::kernels::kWindowMaxT)
+                                   : strata::core::dflash2_auto_cap(uma, cc_major, cc_minor, card_bytes));
+#else
                             : (strata::core::kqp_metal_enabled() && o.spec > 8 ? (int) strata::kernels::kVerifyLongT
                                : strata::core::dflash2_auto_cap(uma, cc_major, cc_minor, card_bytes));
+#endif
 #else
                             : (o.bw_deep_spec
                                    ? (spec_series_counter_from_env() && o.suffix_draft > 0
@@ -12139,7 +12173,7 @@ int main(int argc, char** argv) {
                                           : std::min<int>((int) strata::kernels::kWindowMaxT, strata::spec::SpeculativeController::kMaxTrackedT))
                                : ((strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_DF2_CHAIN", strata::kernels::kWindowMaxT >= 16)
 #if defined(STRATA_Q4_LITE) && defined(STRATA_RTX30_CUDA)
-                                   || (strata::spec::df2_tree16_cal_enabled() && strata::kernels::kWindowMaxT >= 16)
+                                   || (strata::spec::df2_tree16_cal_enabled() && df2_tree16_cal_allowed() && strata::kernels::kWindowMaxT >= 16)
 #endif  // STRATA_Q4_LITE && STRATA_RTX30_CUDA
                                   ) && o.spec > 8 ? (int) strata::kernels::kWindowMaxT
                                   : ((strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_DF2", true) || strata::core::kqp_amd_active()) ? 8
@@ -19760,9 +19794,14 @@ int main(int argc, char** argv) {
             return 1;
         }
         // the slots' drafts keep the verifier at kVerifyNarrowT rows (batch_max_t): a wider --lookup-max-t ended the server on its first wide window
-        if (ver.max_t() < o.spec) {
-            std::fprintf(stderr, "strata serve: the batch slots' drafts keep the windows at %d tokens (%d asked for: --spec or --lookup-max-t)\n", ver.max_t(), o.spec);
-            const auto w = strata::program::batch_groups::fit_solo_windows({o.spec, o.lookup_max_t, o.mtp_max_t}, ver.max_t());
+#if defined(STRATA_Q4_LITE) && defined(STRATA_GPU_METAL)
+        const int srv_ver_max_t = std::min<int>(ver.max_t(), (int) strata::kernels::kWindowMaxT);
+#else
+        const int srv_ver_max_t = ver.max_t();
+#endif
+        if (srv_ver_max_t < o.spec) {
+            std::fprintf(stderr, "strata serve: the batch slots' drafts keep the windows at %d tokens (%d asked for: --spec or --lookup-max-t)\n", srv_ver_max_t, o.spec);
+            const auto w = strata::program::batch_groups::fit_solo_windows({o.spec, o.lookup_max_t, o.mtp_max_t}, srv_ver_max_t);
             o.spec = w.spec, o.lookup_max_t = w.lookup_max_t, o.mtp_max_t = w.mtp_max_t;
             if (!o.lookup_sizes.empty()) o.lookup_sizes += "," + std::to_string(o.spec);   // (the listed sizes may all be wider)
         }
@@ -19888,7 +19927,7 @@ int main(int argc, char** argv) {
 #endif  // STRATA_RTX30_CUDA
 #if defined(STRATA_Q4_LITE) && defined(STRATA_RTX30_CUDA)
             const bool df2_cal_want = ::strata::spec::df2_tree16_cal_env_truthy(
-                ::strata::program::RuntimeConfig::value("STRATA_DF2_TREE16_CAL"));
+                ::strata::program::RuntimeConfig::value("STRATA_DF2_TREE16_CAL")) && df2_tree16_cal_allowed();
             if (df2_cal_want && !multi_gpu && n_stages == 1 && ple_tree_ok && strata::kernels::kWindowMaxT >= 16) {
                 df2.set_tree16_mode(true, false);
                 df2.set_tree16_calibrated(true, {});
@@ -39985,6 +40024,16 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
+#if defined(STRATA_Q4_LITE) && defined(STRATA_GPU_METAL)
+        {
+            const int hard_max_t = std::min<int>(ver.max_t(), (int) strata::kernels::kWindowMaxT);
+            if (o.spec > hard_max_t) {
+                o.spec = hard_max_t;
+                if (o.lookup_max_t > hard_max_t) o.lookup_max_t = hard_max_t;
+                if (o.mtp_max_t > hard_max_t) o.mtp_max_t = hard_max_t;
+            }
+        }
+#endif
         const bool use_mtp = !o.mtp.empty();
         if (peer.valid()) {
             peer.set_target_flag(ver.h_flag());
@@ -40050,7 +40099,7 @@ int main(int argc, char** argv) {
             const bool ple_tree_ok = !ss.ple.ready() || ((ss.ple.w.key_bf16 != nullptr || ss.ple.w.key_native_data != nullptr) && ss.ple.w.value_bf16 != nullptr);
 #if defined(STRATA_Q4_LITE) && defined(STRATA_RTX30_CUDA)
             const bool df2_cal_cli_want = ::strata::spec::df2_tree16_cal_env_truthy(
-                ::strata::program::RuntimeConfig::value("STRATA_DF2_TREE16_CAL"));
+                ::strata::program::RuntimeConfig::value("STRATA_DF2_TREE16_CAL")) && df2_tree16_cal_allowed();
             if (df2_cal_cli_want && use_df2 && !multi_gpu && ple_tree_ok && strata::kernels::kWindowMaxT >= 16 &&
                 o.spec_corrupt <= 0 && follow.empty() && o.spec_oracle.empty()) {
                 df2_tree16_cal_cli = true;

@@ -301,8 +301,10 @@ class Plan(unittest.TestCase):
         self.assertGreater(perf["experts_ram_gib"], work["experts_ram_gib"])
         self.assertEqual(perf["experts_vram_gib"], work["experts_vram_gib"])                    # the card is the same: the work profile holds no video memory back
         self.assertEqual((perf["ram_reserve_gib"], work["ram_reserve_gib"]), (2.0, 7.0))
-        self.assertEqual(perf["ram_budget_gib"], 24.38)                                       # 28 free less 2, less the picture reader (a 12 GB card reads pictures on the processor: 1.62 GiB)
-        self.assertEqual(work["ram_budget_gib"], 19.38)
+        self.assertEqual(perf["ram_budget_gib"], 26.0)                                        # 28 free less 2 (ALL-GPU dynamic elastic vision uses 0.00 GiB RAM and 0.00 GiB idle VRAM)
+        self.assertEqual(work["ram_budget_gib"], 21.0)
+        perf_cpu_v = N.plan("Ultra", [12.0], 32.0, profile="performance", ram_available_gib=28.0, vision_device_choice="cpu")
+        self.assertEqual(perf_cpu_v["ram_budget_gib"], 24.38)                                 # explicit --vision-mode cpu still reserves the 1.62 GiB picture reader in RAM
 
     def test_more_memory_is_a_better_tier(self):
         order = {"nvme": 0, "hybrid": 1, "vram": 2}
@@ -317,7 +319,7 @@ class Plan(unittest.TestCase):
     def test_the_card_gives_all_but_the_engines_margin(self):
         p = N.plan("Ultra", [24.0], 64.0, profile="performance")
         kv_now = N.kv_gib(min(p["ctx"], N.ELASTIC_KV_INIT_CTX) if p["elastic"] else p["ctx"], p["kv"], p["dmtp5"])
-        per_fixed = N.fixed_gib(1, p["dmtp5"], 24.0) + kv_now + (F.gib_of(F.VISION_FILE) if p["vision_device"] == "gpu" else 0.0)
+        per_fixed = N.fixed_gib(1, p["dmtp5"], 24.0) + kv_now
         self.assertAlmostEqual(p["experts_vram_gib"], round(24.0 - per_fixed - F.ENGINE_VRAM_MARGIN_GIB, 2), delta=0.01)
 
     def test_the_persons_gpu_number_shrinks_the_card_only_then(self):

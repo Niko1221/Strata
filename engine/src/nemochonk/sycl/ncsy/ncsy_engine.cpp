@@ -581,7 +581,7 @@ void Engine::load(const Opts& op) {
         eo_cpu_ring_h[r] = halloc<float>(32 * 768);
     }
     am_h = halloc<int32_t>(16);
-    ed_upd_h = halloc<ExpDev>(8);
+    ed_upd_h = halloc<ExpDev>(2 * kPromoPin);
     cpu_moe = new CpuMoePool(has_e8p ? tens.at("sq.e8p_tables").host : nullptr);
     dyn_cache = std::getenv("NCSY_NO_DYN_CACHE") == nullptr;
     if (const char* e = std::getenv("NCSY_ADAPTIVE_CACHE")) adaptive_cache = std::atoi(e) != 0;
@@ -1509,6 +1509,8 @@ bool Engine::trim_one_expert_chunk() {
             async_ok = false;
             cpu_moe_on = true;
         } else if (async_ok && ed_d && !evicted_ids.empty()) {
+            std::vector<ExpDev> staged;
+            staged.reserve(evicted_ids.size());
             for (int id : evicted_ids) {
                 const ExpertEntry& e = ents[static_cast<size_t>(id)];
                 const size_t sl = static_cast<size_t>(id / 512);
@@ -1520,7 +1522,10 @@ bool Engine::trim_one_expert_chunk() {
                 d.rot1 = is_gguf ? 0 : (((e.flags & 1) && e.w1_code != C_MXFP4) ? 1 : 0);
                 d.rot2 = is_gguf ? 0 : (((e.flags & 2) && e.w2_code != C_MXFP4) ? 1 : 0);
                 d.vram = 0;
-                q.memcpy(ed_d + id, &d, sizeof(ExpDev));
+                staged.push_back(d);
+            }
+            for (size_t i = 0; i < evicted_ids.size(); ++i) {
+                q.memcpy(ed_d + evicted_ids[i], &staged[i], sizeof(ExpDev));
             }
             q.wait();
         }
@@ -1539,6 +1544,8 @@ void Engine::restore_trimmed_expert_chunks() {
     int n_chunks_restored = 0, n_exps_restored = 0;
     size_t bytes_restored = 0;
     bool any_still_trimmed = false;
+    std::vector<int> restored_ed_ids;
+    std::vector<ExpDev> restored_ed_staged;
     for (size_t ci = 0; ci < exp_pool_chunks.size(); ++ci) {
         ExpPoolChunk& c = exp_pool_chunks[ci];
         if (!c.trimmed) continue;
@@ -1595,7 +1602,8 @@ void Engine::restore_trimmed_expert_chunks() {
                     d.rot1 = is_gguf ? 0 : (((e.flags & 1) && e.w1_code != C_MXFP4) ? 1 : 0);
                     d.rot2 = is_gguf ? 0 : (((e.flags & 2) && e.w2_code != C_MXFP4) ? 1 : 0);
                     d.vram = 1;
-                    q.memcpy(ed_d + id, &d, sizeof(ExpDev));
+                    restored_ed_ids.push_back(id);
+                    restored_ed_staged.push_back(d);
                 }
             } else {
                 vs.owner = -1;
@@ -1604,6 +1612,9 @@ void Engine::restore_trimmed_expert_chunks() {
         c.saved_slots.clear();
     }
     if (n_chunks_restored > 0) {
+        for (size_t i = 0; i < restored_ed_ids.size(); ++i) {
+            q.memcpy(ed_d + restored_ed_ids[i], &restored_ed_staged[i], sizeof(ExpDev));
+        }
         q.wait();
         if (!any_still_trimmed && kv_grow_paused_async && ed_d) {
             bool all_backed = true;
@@ -2730,6 +2741,8 @@ void Engine::launch_pending_promos() {
 
 void Engine::complete_active_promos() {
     if (active_promos.empty()) return;
+    size_t ed_upd_n = 0;
+    const size_t ed_upd_cap = static_cast<size_t>(2 * kPromoPin);
     for (auto& ap : active_promos) {
         ap.ev.wait();
         auto& vec = vram_classes.at(ap.cls_key);
@@ -2756,12 +2769,18 @@ void Engine::complete_active_promos() {
                 d.vram = exp_dev[id] ? 1 : 0;
                 return d;
             };
-            ed_upd_h[0] = fill_ed(ap.victim);
-            ed_upd_h[1] = fill_ed(ap.cand);
-            q.memcpy(ed_d + ap.victim, &ed_upd_h[0], sizeof(ExpDev));
-            q.memcpy(ed_d + ap.cand, &ed_upd_h[1], sizeof(ExpDev));
+            if (ed_upd_n + 2 > ed_upd_cap) {
+                q.wait();
+                ed_upd_n = 0;
+            }
+            ed_upd_h[ed_upd_n] = fill_ed(ap.victim);
+            ed_upd_h[ed_upd_n + 1] = fill_ed(ap.cand);
+            q.memcpy(ed_d + ap.victim, &ed_upd_h[ed_upd_n], sizeof(ExpDev));
+            q.memcpy(ed_d + ap.cand, &ed_upd_h[ed_upd_n + 1], sizeof(ExpDev));
+            ed_upd_n += 2;
         }
     }
+    if (ed_upd_n > 0) q.wait();
     active_promos.clear();
     for (const auto& p : swapped_out) spare_slabs[p.first].push_back(p.second);
     swapped_out.clear();

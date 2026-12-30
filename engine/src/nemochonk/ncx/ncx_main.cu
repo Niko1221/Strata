@@ -588,6 +588,7 @@ struct Engine {
     ncx::PoolArena pool_arena;  // VMM backing for tier.d_pool when kv_elastic is on: unmaps tail hot slots to feed long-ctx KV growth
     bool kv_elastic = false;
     bool pool_elastic = false;
+    bool force_pool_for_elastic_kv = false;  // FULL + elastic KV would overflow budget at full max_ctx -> use shrinkable VMM POOL
     int kv_resident_arg = -1;   // --kv-resident <cells>: -1=auto, 0=off, >0=VRAM resident cells
     int kv_grow_arg = -1;       // --kv-grow / --no-kv-grow: -1=auto, 0=off, 1=force on
     bool kv_stream_on = false;  // true when --kv-resident streamed host-pinned DSA KV is active
@@ -2390,7 +2391,9 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
             const char* idx120 = std::getenv("NCX_SM120_IDX");
             const char* sg120 = std::getenv("NCX_SM120_IQ_SINGLE");
             const char* pf120 = std::getenv("NCX_SM120_PREFILL");
-            sm120_kv_planar = !kv_stream_on && (kv_type == NcKvType::FP8 || (kv_type == NcKvType::Q8_0 && (!kv120 || std::atoi(kv120) != 0)));
+            // Q8_0 planar KV is opt-in (NCX_SM120_KV=1): RTX 5060 Ti silicon showed T==1 launch_gqa vs T>1 scalar prefill
+            // broke DMTP-5 parity (0/2) and regressed -6.5%..-13.2% vs unified exact Q8_0 KV; FP8 KV still uses planar.
+            sm120_kv_planar = !kv_stream_on && (kv_type == NcKvType::FP8 || (kv_type == NcKvType::Q8_0 && kv120 && std::atoi(kv120) != 0));
             sm120_idx_on = !kv_stream_on && (idx120 && std::atoi(idx120) != 0);
             sm120_iq_single_on = (sg120 && std::atoi(sg120) != 0);
             sm120_prefill_on = (pf120 && std::atoi(pf120) != 0);
@@ -2489,11 +2492,53 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
                 p = plan(plan_base_gib, vram_cap_gib);
             }
         }
+        // Guard FULL mode + elastic long-context KV: non-shrinkable FULL expert allocation cannot shed VRAM to KvArena,
+        // so when FULL + DMTP + full max_ctx KV exceeds budget (e.g., IQ2_XXS @ 512K on 32 GB RTX 5090), auto-engage
+        // streamed --kv-resident (preserving FULL VRAM experts & short-chat speed) or fall back to shrinkable VMM POOL.
+        if (p.full && kv_elastic && !kv_stream_on && !arch.integrated && peer_dev < 0 &&
+            (p.total + p.kv_max + acfg.reserve_gib > p.budget)) {
+            bool switched_to_stream = false;
+            if (kv_resident_arg < 0 && kv_grow_arg <= 0) {
+                const uint64_t os_pin = ncx::kv_host_pin_ceiling_bytes();
+                const uint64_t ovr_pin = ncx::kv_ssd_spill_cap_override_bytes();
+                const uint64_t eff_pin = (ovr_pin > 0 && (os_pin == 0 || ovr_pin < os_pin)) ? ovr_pin : os_pin;
+                const size_t kv_rb_cur = nc_kv_row_bytes(ATT_HD, kv_type == NcKvType::FP8 ? NcKvType::Q8_0 : kv_type);
+                const int want_res_cells = (p.budget <= 12.5) ? 8192 : 16384;
+                const ncx::KvStreamDecision ksd_full = ncx::kv_stream_plan(p.budget, max_ctx, kv_rb_cur, 8, false, eff_pin,
+                                                                           want_res_cells, 0);
+                if (ksd_full.enabled) {
+                    if (kv_type == NcKvType::FP8) kv_type = NcKvType::Q8_0;
+                    kv_arena.release_all();
+                    kv_elastic = false;
+                    kv_stream_on = true;
+                    kv_ssd_spill_on = ksd_full.ssd_spill;
+                    kv_resident_cells = ksd_full.resident_cells;
+                    kv_ram_cells = ksd_full.ram_cells;
+#if defined(STRATA_USE_HIP)
+                    kv_host_dma = ncx::kv_host_dma_on(std::getenv("NCX_KV_HOST_DMA"), /*backend_default=*/false);
+#else
+                    kv_host_dma = ncx::kv_host_dma_on(std::getenv("NCX_KV_HOST_DMA"), /*backend_default=*/true);
+#endif
+                    p = plan(plan_base_gib, vram_cap_gib);
+                    switched_to_stream = true;
+                    std::fprintf(stderr,
+                                 "[ncx] FULL+long-ctx: auto-engaged --kv-resident %d (used+kv %.2f > budget %.2f GiB; full %d cells in pinned RAM%s, kv=%s)\n",
+                                 kv_resident_cells, p.total + p.kv_max, p.budget, max_ctx,
+                                 kv_ssd_spill_on ? "+SSD" : "", nc_kv_type_name(kv_type));
+                }
+            }
+            if (!switched_to_stream) {
+                force_pool_for_elastic_kv = true;
+                std::fprintf(stderr,
+                             "[ncx] FULL+long-ctx: switching experts to shrinkable elastic VMM POOL (used+kv %.2f > budget %.2f GiB)\n",
+                             p.total + p.kv_max, p.budget);
+            }
+        }
         if (sm120_ready) {
-            // Recompute sm120_kv_planar AFTER tight-VRAM auto-stepdown may have switched kv_type (BF16 -> Q8_0 -> Q4_0),
-            // BEFORE KV allocation, so Blackwell planar Q8_0 KV activates automatically with 0 env vars (P0-2 fix).
+            // Recompute sm120_kv_planar AFTER tight-VRAM auto-stepdown / FULL+long-ctx kv_stream adjustments.
+            // Q8_0 planar KV remains opt-in (NCX_SM120_KV=1) for 100% lossless DMTP-5 parity and faster RTX 5060 Ti decode.
             const char* kv120 = std::getenv("NCX_SM120_KV");
-            sm120_kv_planar = !kv_stream_on && (kv_type == NcKvType::FP8 || (kv_type == NcKvType::Q8_0 && (!kv120 || std::atoi(kv120) != 0)));
+            sm120_kv_planar = !kv_stream_on && (kv_type == NcKvType::FP8 || (kv_type == NcKvType::Q8_0 && kv120 && std::atoi(kv120) != 0));
             std::fprintf(stderr, "[ncx-sm120] ACTIVE_FEATURES arch=sm_120 planar_kv=%s(%s) idx_fp16=%s iq_single=%s prefill=%s\n",
                          sm120_kv_planar ? "ON" : "off", nc_kv_type_name(kv_type),
                          sm120_idx_on ? "ON" : "off",
@@ -3090,7 +3135,7 @@ void Engine::setup_experts() {
     uint32_t max_slab = 0;
     for (auto& x : pack.experts) max_slab = std::max(max_slab, x.bytes);
     tier.slot_bytes = max_slab;
-    tier.full = !peer && (n4 + (64ull << 20) <= avail);
+    tier.full = !peer && !force_pool_for_elastic_kv && (n4 + (64ull << 20) <= avail);
     // the table of every slab
     std::vector<ncx::ExpDesc> tab(total_experts);
     auto fix_flags = [&](const ncx::Expert& x) {

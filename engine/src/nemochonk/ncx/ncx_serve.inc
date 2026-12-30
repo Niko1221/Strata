@@ -1357,7 +1357,10 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                     break;
                 }
                 S.cfg.max_t = std::max(1, std::min(std::min(e.acfg.spec_max_t, e.Tmax), e.max_ctx - e.pos - 1));
-                const int default_wide_t = std::getenv("NCX_SPEC_WIDE_T") ? std::max(S.cfg.max_t, std::min(Spec2::MAX_T, std::atoi(std::getenv("NCX_SPEC_WIDE_T")))) : std::min(Spec2::MAX_T, HIST_SLOTS);
+                const char* wide_env = std::getenv("NCX_SPEC_WIDE_T");
+                const int default_wide_t = wide_env
+                    ? std::max(S.cfg.max_t, std::min(Spec2::MAX_T, std::atoi(wide_env)))
+                    : (e.arch.cls == ncx::ArchClass::GB10 ? S.cfg.max_t : std::min(Spec2::MAX_T, HIST_SLOTS));
                 S.cfg.wide_max_t = std::max(S.cfg.max_t, std::min({default_wide_t, e.Tmax, e.max_ctx - e.pos - 1}));
                 // P08: gracefully end with finish="length" if elastic KV cannot grow further during decode.
                 if (e.kv_elastic) {

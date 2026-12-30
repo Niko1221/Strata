@@ -17,7 +17,8 @@ struct Sm120V3Stats {
 
 #if defined(STRATA_HY4_FLASH_HAVE_SM120) && STRATA_HY4_FLASH_HAVE_SM120
 
-/// True when `STRATA_HY4_FLASH_SM120_V3_XL` is enabled (default ON = 1 on Blackwell sm_120a).
+/// True when `STRATA_HY4_FLASH_SM120_V3_XL=1` is explicitly enabled (opt-in OFF by default: rejected on
+/// Blackwell PRO 6000 silicon due to ActQ16 logit drift mean_kld=0.0129, top1=91.07%, and DFly2.1 1-row parity divergence).
 bool sm120_v3_xl_enabled() noexcept;
 
 /// True when all three expert quant types are supported by Wave-3 `xl_sm120.cuh`

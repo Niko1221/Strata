@@ -193,7 +193,7 @@ GSQRCO_BUILD_CREDIT = {
     for b in GSQRCO_BUILDS
 }
 BUILD_CREDIT.update(GSQRCO_BUILD_CREDIT)
-GSQRCO_VISION_GPU_MIN_GIB = 24.0    # unified with VISION_GPU_MIN_GIB (24 GiB; >=23 GiB w/ 1 GiB slack): CPU (0 VRAM) on <23 GiB discrete cards, GPU on >=24 GB / UMA (matches App & standing rule; #11378 auto CPU fallback protects GPU OOM)
+GSQRCO_VISION_GPU_MIN_GIB = 0.0     # v0.2.47 ALL-GPU Dynamic Elastic Vision (0.00 GiB idle VRAM): GPU default on all GPUs + UMA; explicit --vision-mode cpu always wins
 ALL_BUILDS = GSQRCO_BUILDS + BUILDS
 ALL_MODEL_FILES = {**GSQRCO_MODEL_FILES, **MODEL_FILES}
 ALL_FILES = {**GSQRCO_FILES, **FILES}
@@ -405,9 +405,9 @@ DRAFT_DEFAULT_MIN_VRAM_GIB = {
 DRAFT_BW_BIG_MIN_SMS = 160                       # ncx_arch.hpp classify_arch: sm_120 with >= 160 SMs is BW_BIG
 DRAFT_BW_BIG_NAMES = ("rtx 5090", "rtx pro 6000")   # the GB202 cards (170 / 188 SMs): nvidia-smi gives no SM count, the name does
 DRAFT_MIN_RESIDENT = 0.40                        # legacy plain-start speculative vision hold threshold
-#: the video memory a drafting start keeps free beside the engine's own plan: Fast Partial-MTP (0.31-0.34 GiB) -> 0.35 GiB, and when pictures are read on the card, 1.9 GiB.
+#: the video memory a drafting start keeps free beside the engine's own plan: Fast Partial-MTP (0.31-0.34 GiB) -> 0.35 GiB; dynamic elastic Vision uses 0.00 GiB idle VRAM.
 DRAFT_HOLD_DMTP5_GIB = 0.35
-DRAFT_HOLD_VISION_GIB = 1.9
+DRAFT_HOLD_VISION_GIB = 0.0
 #: what a start says when drafting would be on by default but the shard is not on the disk (a model installed by 0.2.35, before drafting was a default): it starts plain, never fails
 DRAFT_NOT_DOWNLOADED_WORDS = ("Drafting: off for this start - this model was set up before drafting was on by default on this card; "
                               "`strata launch --mtp on` (or installing the model again) turns it on and downloads the 1 GiB drafter file once if it is not there.")
@@ -619,11 +619,10 @@ def vram_cap_gib(card_gib, reserve_mib=None, hold_gib=0.0):
         return None
     cap = card - max(0.0, mib) / 1024.0 - max(0.0, hold)
     return round(cap, 2) if cap >= VRAM_CAP_MIN_GIB else None
-#: Where the Vision shard (the Pixtral picture encoder, 1.62 GiB) runs: discrete cards under VISION_GPU_MIN_GIB (24 GiB, >=23 GiB with 1 GiB slack) read pictures on the processor
-#: (0 VRAM on 8/12/16/20/22 GB cards), while unified-memory PCs (Strix Halo, Mac, DGX Spark) and >=24 GB cards (RTX 3090/4090/5090, R9700, Arc B70, workstation cards)
-#: default to GPU (matching Desktop App and standing Strata Vision policy, with #11378 automatic CPU fallback on GPU vision OOM).  A person's own choice always wins.
+#: Where the Vision shard (the Pixtral picture encoder, 1.62 GiB) runs: v0.2.47 ALL-GPU Dynamic Elastic Vision defaults to GPU on ALL discrete GPUs and unified-memory PCs
+#: (0.00 GiB idle VRAM, borrowing expert-tail VRAM on demand and restoring immediately; #11378 automatic 70%-capped CPU fallback on GPU OOM). A person's own choice always wins.
 VISION_DEVICES = ("auto", "cpu", "gpu")
-VISION_GPU_MIN_GIB = 24.0
+VISION_GPU_MIN_GIB = 0.0
 VISION_DEVICE_KEY = "nemochonk_vision_device"          # the run config's word: "cpu" | "gpu" (what the plan decided or the person chose; the app reads it)
 VISION_RAM_KEY = "nemochonk_vision_ram_gib"            # the RAM the picture reader takes on the processor (0 on the card)
 VISION_DEVICE_ENV = "STRATA_NEMOCHONK_VISION_DEVICE"   # cpu | gpu: overrides the plan's choice for a start

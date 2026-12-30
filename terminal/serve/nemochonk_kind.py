@@ -294,8 +294,10 @@ def _flag_value(args: list[str], flag: str) -> str | None:
 
 
 def _plain_vision_hold(cfg: dict, args: list[str], model: str, amd: bool = False, *, hip_names: list[str] | None = None) -> float:
-    """The GPU picture reader's room for a start WITHOUT the drafter (nemochonk_fit.plan vision_hold): when the plan keeps 40 % of the experts in VRAM the engine turns its speculative decoding on
-    and allocates its state history after READY, and with the pool filling the card the picture reader then failed to allocate (live 0.2.35 engine, RTX 5090, 12-19).  0 when the card cannot be read."""
+    """Dynamic elastic Vision (v0.2.47) uses 0.00 GiB idle VRAM by borrowing expert-tail VRAM on demand and restoring
+    immediately; no permanent static Vision VRAM holdback is subtracted from --vram-gib."""
+    if nemochonk_family.DRAFT_HOLD_VISION_GIB <= 0.0:
+        return 0.0
     try:
         from strata_control import nemochonk_fit
         gib = _card_gib(_gpu_indices(cfg)[0], amd, hip_names=hip_names) if hip_names is not None else _card_gib(_gpu_indices(cfg)[0], amd)

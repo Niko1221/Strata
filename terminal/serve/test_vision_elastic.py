@@ -517,7 +517,7 @@ class V0247AllGpuElastic(unittest.TestCase):
         v_fn = Vision({"exe": "e", "mmproj": "m", "model": "t", "gpu": True, "elastic": True, "max_tokens": 1024}, lazy=True)
         self.assertEqual(v_fn.elastic_mib, 2048)
         v_q4 = Vision({"exe": "e", "mmproj": "m", "model": "t", "gpu": True, "elastic": True, "_elastic_v0247": True, "max_tokens": 1024}, lazy=True)
-        self.assertEqual(v_q4.elastic_mib, 1345)            # 870 + 283 + 192
+        self.assertEqual(v_q4.elastic_mib, 1537)            # 870 + 283 + 384
         v_q4_big = Vision({"exe": "e", "mmproj": "m", "model": "t", "gpu": True, "elastic": True, "_elastic_v0247": True, "max_tokens": 16384}, lazy=True)
         self.assertEqual(v_q4_big.elastic_mib, 3674)
 
@@ -577,6 +577,25 @@ class V0247AllGpuElastic(unittest.TestCase):
         svc.prepare([{"role": "user", "content": [{"type": "text", "text": "hi3"}, IMAGE]}], None, {})
         self.assertFalse(v.gpu_unloaded)                    # auto Warm-Keep kept ViT loaded!
         self.assertTrue(svc.vision_held)
+
+    def test_engine_reserve_falls_back_to_cli_vram_reserve_mib(self):
+        d = tempfile.mkdtemp()
+        tok = ByteTokenizer()
+        engine = VramEngine(tok)
+        engine.loaded = True
+        engine.spawn = ("strata", ["--serve", "--vram-reserve-mib", "4096"], None, None, None, False, None)
+        v = ElasticVision(d)
+        v.elastic_mib = 1537
+        svc = Service(engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"), vision=v)
+        svc.free_vram_mib = lambda: None
+        self.assertEqual(svc._engine_reserve(), 4096)
+        svc._vision_up()
+        self.assertEqual(engine.calls, [4096 + 1537])       # borrows on top of CLI reserve, not 0
+        svc.last_image_at = 0
+        self.assertEqual(svc._vision_idle_down(), "down")
+        self.assertEqual(engine.calls[-1], 4096)            # restores to CLI reserve, not 0
+        svc.vram(1024)                                      # explicit POST /v1/vram overrides CLI reserve
+        self.assertEqual(svc._engine_reserve(), 1024)
 
 
 if __name__ == "__main__":

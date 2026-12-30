@@ -4506,7 +4506,7 @@ class Vision:
     @staticmethod
     def elastic_ask_mib(cfg: dict, max_tokens: int) -> int:
         """The VRAM the expert cache keeps free for an elastic reader: the config's elastic_mib when the person set one;
-        for active v0.2.47 elastic vision (_elastic_v0247), dynamic mmproj_mib + act(max_tokens) + 192 MiB (~1,345 MiB at
+        for active v0.2.47 elastic vision (_elastic_v0247), dynamic mmproj_mib + act(max_tokens) + 384 MiB (~1,537 MiB at
         1,024 tokens, scaling to 3,674 MiB at 16,384 tokens); for Flash-Next (untouched), max(2048, reader_needs_mib)."""
         if cfg.get("elastic_mib"):
             return int(cfg["elastic_mib"])
@@ -4527,7 +4527,7 @@ class Vision:
             act_mib = 283.0 + max(0, limit - reader_room.READER_LIMIT_DEFAULT) * (2612.0 - 283.0) / (
                 reader_room.READER_LIMIT_LARGEST - reader_room.READER_LIMIT_DEFAULT
             )
-            return max(1024, min(reader_room.READER_NEEDS_AT_LIMIT_MIB, math.ceil(mmproj_mib + act_mib + 192.0)))
+            return max(1024, min(reader_room.READER_NEEDS_AT_LIMIT_MIB, math.ceil(mmproj_mib + act_mib + 384.0)))
         return max(2048, math.ceil(reader_room.reader_needs_mib(max_tokens)))
 
     @staticmethod
@@ -7061,11 +7061,25 @@ class Service:
         return (self.vision is not None and hasattr(self.vision, "alive") and not self.vision.alive()
                 and not getattr(self.vision, "elastic", False))
 
+    def _cli_vram_reserve_mib(self) -> int:
+        """Configured CLI --vram-reserve-mib of the running engine (0 when unset)."""
+        spawn = getattr(self.engine, "spawn", None)
+        args = spawn[1] if isinstance(spawn, (list, tuple)) and len(spawn) > 1 and isinstance(spawn[1], (list, tuple)) else ()
+        for i in range(len(args) - 1):
+            if str(args[i]) == "--vram-reserve-mib":
+                try:
+                    val = int(float(args[i + 1]))
+                    if val > 0:
+                        return val
+                except (TypeError, ValueError):
+                    pass
+        return 0
+
     def _engine_reserve(self) -> int | None:
         """The VRAM the engine keeps free for other programs outside an elastic encoder's turn: the last POST /v1/vram
-        reserve, or 0 when none was asked (the cache grows back to its full size; None would leave the reserve the engine
-        started with, a segment or more below the size it had)."""
-        return self.vram_reserve if self.vram_reserve_asked else 0
+        reserve, or the engine's configured CLI --vram-reserve-mib (0 when unset) so elastic vision borrows on top of
+        any CLI reserve instead of overriding it to 0."""
+        return self.vram_reserve if self.vram_reserve_asked else self._cli_vram_reserve_mib()
 
     def _engine_has_vram_command(self) -> bool:
         """Does the running engine know the VRAM command?  The Strata engine says so in its INFO line (vram_elastic=0 or 1, every engine

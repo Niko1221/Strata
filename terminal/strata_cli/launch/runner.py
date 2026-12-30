@@ -2121,7 +2121,7 @@ class Runner:
         if s.vision is None and S.is_hy4_gguf_local(s):
             s.vision = "off"
         if s.vision is None:
-            row = pick_row(self.catalog.rows(), s)
+            row = self.row()
             images = bool(row.images) if row is not None else False
             s.vision = ("on" if images else "off") if self.is_native_strata_family() else self.catalog.picture_default(images)
         if self.is_nemochonk() and self.nemochonk_on_mac():
@@ -2567,7 +2567,7 @@ class Runner:
             mtp = "on"
         data_dir = s.data_dir or (self.existing_data_dir() if s.model_path and self.is_qwen4() else None)
         return modelstate.assess(self.catalog, s.family, s.model, vision=s.vision, model_path=s.model_path, data_dir=data_dir,
-                                 config=path, desc=desc, mtp=mtp, drafting=self.resolved_drafting(s.family), use_installed=installed, custom_id=s.custom_id, loop=s.loop, ple=s.ple,
+                                 config=path, desc=desc, rows=getattr(self, "_plan_rows", None), mtp=mtp, drafting=self.resolved_drafting(s.family), use_installed=installed, custom_id=s.custom_id, loop=s.loop, ple=s.ple,
                                  backend=self.loop_backend() if s.loop == "on" and self.is_qwen4() else None)
 
     def loop_backend(self) -> str | None:
@@ -4326,7 +4326,26 @@ class Runner:
     def row(self):
         """The catalog row of the chosen model (None for a model the list does not carry)."""
         s = self.s
-        return pick_row(self.catalog.rows(), s)
+        cached = getattr(self, "_plan_rows", None)
+        return pick_row(cached if cached is not None else self.catalog.rows(), s)
+
+    def _plan_engine_status(self):
+        """engine_component.status() memoized strictly across a single plan() call (reusing catalog.engine_report() when components_dir is default)."""
+        from strata_control import engine_component as ec
+        memo = getattr(self, "_plan_ec_cache", None)
+        key = str(self.components_dir) if self.components_dir else ""
+        if memo is not None and key in memo:
+            return memo[key]
+        if not self.components_dir and hasattr(self.catalog, "engine_report"):
+            rep = self.catalog.engine_report()
+            if isinstance(rep, dict) and rep:
+                if memo is not None:
+                    memo[key] = rep
+                return rep
+        rep = ec.status(Path(self.components_dir) if self.components_dir else None)
+        if memo is not None:
+            memo[key] = rep
+        return rep
 
     def drafter_part(self) -> dict | None:
         """The DFlash2 drafter's row of the download plan, or None when nothing of it comes. ONE rule, the one the launch follows (ensure_drafter -> drafting_fetch.ensure_for), read from the
@@ -4443,7 +4462,7 @@ class Runner:
                 except engine_component.EngineMissing:
                     engine, here = False, []                     # none for this model's shape here: the plan says it is downloaded first (it used to say nothing: the error left engine True)
             else:
-                report = engine_component.status(Path(self.components_dir) if self.components_dir else None)
+                report = self._plan_engine_status()
                 engine = bool(report.get("usable"))
                 here = [str(i.get("version")) for i in report.get("installed") or [] if i.get("version")]
         except Exception:                                    # noqa: BLE001 - the plan must not fail on this
@@ -4562,8 +4581,7 @@ class Runner:
         place of a clean one, files that are not the model that was named. Nothing is changed."""
         out: list[str] = list(self.identity_notes)
         try:
-            from strata_control import engine_component as ec
-            report = ec.status(Path(self.components_dir) if self.components_dir else None)
+            report = self._plan_engine_status()
             if report.get("usable"):
                 stale = self.stale_engine(report["engine"].get("version"))
                 if stale:
@@ -4578,43 +4596,70 @@ class Runner:
 
     def plan(self) -> dict:
         s = self.s
-        self.keep_saved_off()                                # the plan names the drafter the start will run
-        self.keep_saved_word()
-        self.check_own_files()
-        if S.is_hy4_gguf_local(s):
-            from strata_control import hy4_flash
-            hy4_flash.defaults(s, self.catalog.computer(), self.catalog.src)
-            hy4_flash.engine_path(s, self.catalog.src)
-        warns = [n.line() for n in (*S.check_access(s),)]
-        warns += self.preflight_words()
-        row = self.row()
+        self._plan_rows = None
+        self._plan_ec_cache = {}
+        cat = self.catalog
+        set_dd = hasattr(cat, "data_dir_choice") and getattr(cat, "_plan_data_dir_choice", None) is None
+        set_tbl = hasattr(cat, "tables") and getattr(cat, "_plan_tables", None) is None
+        if set_dd:
+            try:
+                cat._plan_data_dir_choice = cat.data_dir_choice()
+            except Exception:                                    # noqa: BLE001
+                set_dd = False
+        if set_tbl:
+            try:
+                cat._plan_tables = cat.tables()
+            except Exception:                                    # noqa: BLE001
+                set_tbl = False
         try:
-            self.resolved_vision()
-        except Exception:                                    # noqa: BLE001
-            pass
-        try:
-            state = self.model_state() if s.model_path and self.is_qwen4() else None
-            download = self.download_plan(state)
-        except Exception:                                    # noqa: BLE001 - a plan that cannot count the download still shows the rest
-            download = {"gb": None, "parts": [], "engine_missing": None, "own_files": bool(s.model_path),
-                        "text": "How much would be downloaded could not be worked out here."}
-        title = row.title if row is not None else (f"{s.family} {s.model}" if s.model else None)
-        model = {"title": title, "family": s.family, "model": s.model, "model_gb": row.download_gb if row is not None else None,
-                 "own_files": bool(s.model_path), "folder": s.model_path}
-        out = {"profile": self.profile, "settings": s.to_dict(with_key=False), "warnings": warns,
-               "flags": S.flags_text(s), "steps": list(STAGES), "model": model, "download": download, "drafting": self.drafting_plan_line()}
-        if S.is_hy4_gguf_local(s):
-            from strata_control import tune_knobs
-            preview = {"arch": "hy4-flash", "backend": "cuda", "exe": s.engine_path,
-                       "env": hy4_flash.serving_environment(s.mtp == "on" or bool(s.dfly_model))}
-            _, overrides = S.as_argv_changes(s.extra, tune_knobs.BOOL_FLAGS)
-            preview["env"] = tune_knobs.apply_to_env(preview["env"], overrides)
-            hy4_flash.apply_runtime_defaults(preview, s, self.catalog.computer())
-            out["hy4_flash_runtime"] = {k: preview["env"].get(k, "0") for k in hy4_flash.RUNTIME_KEYS}
-            out["hy4_flash_prefill"] = {"chunk": preview["env"].get("STRATA_HY4_FLASH_PREFILL_CHUNK", "512"),
-                                  "borrow": preview["env"].get("STRATA_HY4_FLASH_PREFILL_BORROW") == "1",
-                                  "residual": preview["env"].get("STRATA_HY4_FLASH_PREFILL_LM_R", "host")}
-        return out
+            self.keep_saved_off()                                # the plan names the drafter the start will run
+            self.keep_saved_word()
+            self.check_own_files()
+            if S.is_hy4_gguf_local(s):
+                from strata_control import hy4_flash
+                hy4_flash.defaults(s, self.catalog.computer(), self.catalog.src)
+                hy4_flash.engine_path(s, self.catalog.src)
+            try:
+                self._plan_rows = self.catalog.rows()
+            except Exception:                                    # noqa: BLE001
+                self._plan_rows = None
+            warns = [n.line() for n in (*S.check_access(s),)]
+            warns += self.preflight_words()
+            row = self.row()
+            try:
+                self.resolved_vision()
+            except Exception:                                    # noqa: BLE001
+                pass
+            try:
+                state = self.model_state() if s.model_path and self.is_qwen4() else None
+                download = self.download_plan(state)
+            except Exception:                                    # noqa: BLE001 - a plan that cannot count the download still shows the rest
+                download = {"gb": None, "parts": [], "engine_missing": None, "own_files": bool(s.model_path),
+                            "text": "How much would be downloaded could not be worked out here."}
+            title = row.title if row is not None else (f"{s.family} {s.model}" if s.model else None)
+            model = {"title": title, "family": s.family, "model": s.model, "model_gb": row.download_gb if row is not None else None,
+                     "own_files": bool(s.model_path), "folder": s.model_path}
+            out = {"profile": self.profile, "settings": s.to_dict(with_key=False), "warnings": warns,
+                   "flags": S.flags_text(s), "steps": list(STAGES), "model": model, "download": download, "drafting": self.drafting_plan_line()}
+            if S.is_hy4_gguf_local(s):
+                from strata_control import tune_knobs
+                preview = {"arch": "hy4-flash", "backend": "cuda", "exe": s.engine_path,
+                           "env": hy4_flash.serving_environment(s.mtp == "on" or bool(s.dfly_model))}
+                _, overrides = S.as_argv_changes(s.extra, tune_knobs.BOOL_FLAGS)
+                preview["env"] = tune_knobs.apply_to_env(preview["env"], overrides)
+                hy4_flash.apply_runtime_defaults(preview, s, self.catalog.computer())
+                out["hy4_flash_runtime"] = {k: preview["env"].get(k, "0") for k in hy4_flash.RUNTIME_KEYS}
+                out["hy4_flash_prefill"] = {"chunk": preview["env"].get("STRATA_HY4_FLASH_PREFILL_CHUNK", "512"),
+                                      "borrow": preview["env"].get("STRATA_HY4_FLASH_PREFILL_BORROW") == "1",
+                                      "residual": preview["env"].get("STRATA_HY4_FLASH_PREFILL_LM_R", "host")}
+            return out
+        finally:
+            self._plan_rows = None
+            self._plan_ec_cache = None
+            if set_dd:
+                cat._plan_data_dir_choice = None
+            if set_tbl:
+                cat._plan_tables = None
 
     def feed_without_draft_layer(self, family: str | None = None) -> bool:
         """A model of the signed feed whose entry says `drafter: none` (strata_control/feed_models.py puts it on the family): nothing drafts, whatever Auto would pick for a Flash-Next model.

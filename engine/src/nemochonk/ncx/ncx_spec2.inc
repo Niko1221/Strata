@@ -250,7 +250,9 @@ struct Spec2 {
         cfg.mtp_gate = e.acfg.spec_gate;  // per-class policy (ncx_arch.hpp); the env overrides below win
         cfg.rho0 = e.acfg.spec_rho0;
         cfg.max_t = e.acfg.spec_max_t;
-        cfg.wide_max_t = std::min(MAX_T, HIST_SLOTS);
+        // DGX Spark GB10 (sm_121a): T=16 wide verify diverges from T=1/T=8 parity and is net-slower (T16=118ms vs T8=61ms).
+        // Clamp default wide_max_t to cfg.max_t (8) on GB10 while preserving T=32 on desktop sm_120 (RTX 5090).
+        cfg.wide_max_t = (e.arch.cls == ncx::ArchClass::GB10) ? cfg.max_t : std::min(MAX_T, HIST_SLOTS);
         if (const char* v = std::getenv("NCX_SPEC_WIDE_T")) {
             cfg.wide_max_t = std::max(cfg.max_t, std::min(MAX_T, std::atoi(v)));
         }
@@ -264,6 +266,7 @@ struct Spec2 {
     int effective_wide_t() const {
         int w = std::max(cfg.max_t, cfg.wide_max_t);
         if ((!e.tier.full && !e.tier.direct_pin) || e.peer != nullptr) w = cfg.max_t;
+        if (e.arch.cls == ncx::ArchClass::GB10 && !std::getenv("NCX_SPEC_WIDE_T")) w = cfg.max_t;
         w = std::min({w, MAX_T, HIST_SLOTS, e.Tmax, std::max(1, e.max_ctx - e.pos - 1)});
         return std::max(1, w);
     }

@@ -777,7 +777,15 @@ bool ExpertCache::open_banked(const std::vector<int64_t>& slot_strides, int64_t 
             return false;
         }
     }
+#ifdef STRATA_Q4_LITE
+    int64_t eff_seg = seg_req_;
+    if (total_b > 0 && total_b <= ((12ull << 30) + (512ull << 20))) {
+        eff_seg = std::min<int64_t>(eff_seg, 256ll << 20);
+    }
+    const int64_t slab_cap = std::max<int64_t>(std::max<int64_t>(eff_seg, 64ll << 20), max_blob);
+#else
     const int64_t slab_cap = std::max<int64_t>(std::max<int64_t>(seg_req_, 64ll << 20), max_blob);
+#endif
     slot_slab_.assign((size_t) n_slots, 0);
     slot_in_slab_.assign((size_t) n_slots, 0);
     slab_bytes_.clear();

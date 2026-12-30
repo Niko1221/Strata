@@ -295,7 +295,7 @@ class DraftingDefaultNote(unittest.TestCase):
         self.assertEqual(got[got.index("--vram-gib") + 1], "31.05")                       # 31.4 - 0.35 Fast Partial-MTP (no pictures)
         vis = {**dm, "nemochonk_vision": "C:/m/V.strata", "nemochonk_vision_device": "gpu"}
         got, _ = self.args({"args": list(self.PACK_ARGS), **vis}, self.RTX5090, 31.4)
-        self.assertEqual(got[got.index("--vram-gib") + 1], "29.15")                       # 31.4 - 0.35 - 1.9 for GPU picture reader
+        self.assertEqual(got[got.index("--vram-gib") + 1], "31.05")                       # 31.4 - 0.35 Fast Partial-MTP (0.00 GiB idle elastic Vision)
         cpu = {**vis, "nemochonk_vision_device": "cpu"}
         got, _ = self.args({"args": list(self.PACK_ARGS), **cpu}, self.RTX5090, 31.4)
         self.assertEqual(got[got.index("--vram-gib") + 1], "31.05")
@@ -308,7 +308,7 @@ class DraftingDefaultNote(unittest.TestCase):
         self.assertNotIn("--vram-gib", plain)                                              # no drafter, no pictures: ALL the card
         pics = {"nemochonk_vision": "C:/m/V.strata", "nemochonk_vision_device": "gpu"}
         plainpic, _ = self.args({"args": list(self.PACK_ARGS), **pics}, self.RTX5090, 31.4)
-        self.assertEqual(plainpic[plainpic.index("--vram-gib") + 1], "29.5")               # no drafter, pictures on the card, 40 % resident: the picture room
+        self.assertNotIn("--vram-gib", plainpic)                                           # no drafter, dynamic elastic GPU pictures: 0.00 GiB idle holdback
         cpupic, _ = self.args({"args": list(self.PACK_ARGS), **pics, "nemochonk_vision_device": "cpu"}, self.RTX5090, 31.4)
         self.assertNotIn("--vram-gib", cpupic)
         mine, _ = self.args({"args": list(self.PACK_ARGS), **dm, "user_args": ["--vram-gib", "20"]}, self.RTX5090, 31.4)
