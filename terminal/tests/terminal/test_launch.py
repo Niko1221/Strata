@@ -375,7 +375,7 @@ class RunConfig(unittest.TestCase):
         self.assertNotIn("idle_unload_s", plain)
         lazy = derive_config({**self.BASE, "vision": True}, S.LaunchSettings(), bool_flags=frozenset(),
                              prev={**self.BASE, "lazy_load": True})
-        self.assertNotIn("lazy_load", lazy)                                       # lazy loading is text-only; the page itself refuses it for a picture model
+        self.assertIs(lazy["lazy_load"], True)                                    # a picture model too: the page saves it since #9115
 
     Q4_BASE = {"exe": "component:strata-q4-lite/strata-q4-lite", "arch": "qwen4exp_q4_lite", "model_name": "qwen4-35b-a3b-compact", "port": 8095, "env": {}, "drafting": "off",
                "args": ["--model", "Qwen4-35B-A3B-Compact.strata", "--max-ctx", "32768", "--kv", "int8"], "effort": "high", "thinking": "on"}

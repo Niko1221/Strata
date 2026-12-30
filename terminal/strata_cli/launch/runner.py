@@ -1119,8 +1119,6 @@ def apply_user_defaults(cfg: dict, base: dict, defaults: dict) -> dict:
             merged = dict(cfg["sampling"]) if isinstance(cfg.get("sampling"), dict) else {}
             merged[key.split(".", 1)[1]] = value
             cfg["sampling"] = merged
-        elif key == "lazy_load" and value and cfg.get("vision"):
-            continue                                         # lazy loading is text-only
         else:
             cfg[key] = value
         applied[key] = value
@@ -1160,8 +1158,6 @@ def carry_settings(cfg: dict, prev: dict | None, effort_asked: bool = False, bas
     for key in WEB_SETTINGS_KEYS:
         if key not in prev or untouched_default(key):
             continue
-        if key == "lazy_load" and prev[key] and cfg.get("vision"):
-            continue                                         # lazy loading is text-only; the page itself refuses it for a picture model
         cfg[key] = prev[key]
     # #11947: a hand-edited server setting with no Settings-view control.
     if isinstance(prev.get("think_eos_ban"), bool):
