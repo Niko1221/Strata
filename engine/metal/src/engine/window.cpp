@@ -47,6 +47,9 @@
 #include "strata/kernels/rope.hpp"
 #include "strata/kernels/rope_scaling.hpp"
 #include "strata/kernels/sampler.hpp"
+#if defined(STRATA_Q4_LITE)
+#include "strata/kernels/cvec.hpp"
+#endif
 namespace strata::gpu { void* host_view(const void* device_pointer); }
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
@@ -92,6 +95,11 @@ std::string engine_msl_dir() { return strata_metal::resource("STRATA_METAL_ENGIN
 }  // namespace
 
 namespace strata::metal_engine {
+#if defined(STRATA_Q4_LITE)
+void metal_cvec_bind(int* on_gpu_ptr, float* s_gpu_ptr);
+uint64_t metal_cvec_gen();
+void metal_cvec_copy_tables(std::vector<float>& dir, std::vector<float>& s, int& on);
+#endif
 
 // The prompt GDN scan kernel, chosen by chip and prompt length (gdn_prompt.metal, gdn_scan_r<IB, TB>; every choice is
 // bit-identical to gdn_scanr_4: the token order and the arithmetic are the same, only the staged block size TB changes, which
@@ -540,6 +548,14 @@ private:
     LoopA* lp_ = nullptr;
     int pass_ = 0;          // the core pass of the layer being encoded (0: the stock pass)
     bool r_live_ = false;   // R_ already holds the last sublayer's write: the next read applies nothing
+#if defined(STRATA_Q4_LITE)
+    // #11166: control vector (ESP / --control-vector-scaled): unified-memory tables + live on/off flag
+    mtl::Buffer cvec_dir_, cvec_s_, cvec_on_;
+    uint64_t cvec_gen_ = 0;
+    bool cvec_sync(std::string& err);
+    void cvec_dispatch(std::vector<mtl::Dispatch>& ds, int lib, const std::string& pfx, int l, const mtl::Buffer& R,
+                       const mtl::Buffer& bo, const mtl::Buffer& inj, int ntok, bool write);
+#endif
     std::vector<int>* cut_l_ = nullptr;             // encoding: the physical layer of each streaming cut
     const std::vector<int>* run_cut_l_ = nullptr;   // running: the same, read by at_cut
     bool loop_open(std::string& err);
@@ -3118,6 +3134,12 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
     }
     loop_lora(ds, l, kMlp, XF_.b, N, bo_, 0, N, ntok);   // (strata_dual_coda_loop_v1: the MoE input to the MoE output)
     if (taps_on_ && !tap_block_input_ && tap_slot_[l] >= 0 && loop_tap_here(l)) tap_dispatch(ds, l, R_, bo_, inj_[cur_inj_], tap_dec_, ntok);   // DFlash2: the layers completed output (dflash2.inc)
+#if defined(STRATA_Q4_LITE)
+    if (strata::kernels::cvec().covers(l)) {
+        cvec_dispatch(ds, lib_, "", l, R_, bo_, inj_[cur_inj_], ntok, true);
+        r_live_ = true;
+    }
+#endif
 }
 
 namespace {
@@ -3274,6 +3296,9 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
     const int fold_n = pend_fold_;
     pend_fold_ = 0;
     win_head_ = head;
+#if defined(STRATA_Q4_LITE)
+    if (strata::kernels::cvec().loaded() && !cvec_sync(err)) return false;
+#endif
     auto hit = wcache_.find(key);
     if (hit != wcache_.end()) {
         // the same window shape: only the positions change (QSA's cells, the score grid)
@@ -3418,7 +3443,12 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
     }
     loop_layers(ds, Tn, pos0);   // layers 1..NL-1 (the looped core visited T times when --loop-adapter)
     // ---- the final mixer and the head
+#if defined(STRATA_Q4_LITE)
+    gr_read(ds, "output_hc", !r_live_, XA_, true, Tn);
+    r_live_ = false;
+#else
     gr_read(ds, "output_hc", true, XA_, true, Tn);
+#endif
     if (head && use_vhead) {
         vhead_encode(ds, Tn);
     } else if (head) {
@@ -4238,8 +4268,60 @@ void Window::stepprof(const std::vector<mtl::Dispatch>& ds, int Tn) {
     std::fflush(stderr);
 }
 
+#if defined(STRATA_Q4_LITE)
+bool Window::cvec_sync(std::string& err) {
+    const uint64_t g = metal_cvec_gen();
+    if (g == cvec_gen_ && cvec_on_.handle) return true;
+    const auto& cv = strata::kernels::cvec();
+    if (cv.n_embd != N || cv.hc != HC) {
+        err = "metal control vector: geometry mismatch";
+        std::fprintf(stderr, "strata metal: %s (expected n_embd=%d hc=%d, got %lld/%lld)\n",
+                     err.c_str(), N, HC, (long long) cv.n_embd, (long long) cv.hc);
+        return false;
+    }
+    std::vector<float> dir, s;
+    int on = 0;
+    metal_cvec_copy_tables(dir, s, on);
+    if (dir.empty() || s.empty()) return true;
+    if (cvec_on_.handle || cvec_s_.handle) metal_cvec_bind(nullptr, nullptr);
+    if (cvec_dir_.handle) cx_->free(cvec_dir_);
+    if (cvec_s_.handle) cx_->free(cvec_s_);
+    if (cvec_on_.handle) cx_->free(cvec_on_);
+    cvec_dir_ = cx_->alloc(dir.size() * sizeof(float));
+    cvec_s_ = cx_->alloc(s.size() * sizeof(float));
+    cvec_on_ = cx_->alloc(sizeof(int));
+    if (!cvec_dir_.ptr || !cvec_s_.ptr || !cvec_on_.ptr) {
+        err = "metal control vector: buffer allocation failed";
+        return false;
+    }
+    std::memcpy(cvec_dir_.ptr, dir.data(), dir.size() * sizeof(float));
+    std::memcpy(cvec_s_.ptr, s.data(), s.size() * sizeof(float));
+    *cvec_on_.as<int>() = on;
+    metal_cvec_bind(cvec_on_.as<int>(), cvec_s_.as<float>());
+    cvec_gen_ = g;
+    wcache_.clear();
+    return true;
+}
+
+void Window::cvec_dispatch(std::vector<mtl::Dispatch>& ds, int lib, const std::string& pfx, int l, const mtl::Buffer& R,
+                           const mtl::Buffer& bo, const mtl::Buffer& inj, int ntok, bool write) {
+    struct CvecArgs { uint32_t n_embd, hc, layer, mode, write; };
+    CvecArgs a{(uint32_t) N, (uint32_t) HC, (uint32_t) l, (uint32_t) strata::kernels::cvec().mode, write ? 1u : 0u};
+    mtl::Dispatch d;
+    d.p = P(lib, "cvec_apply", {}, pfx + "cvec_apply");
+    d.args = {mtl::Arg::B(R), mtl::Arg::B(bo), mtl::Arg::B(inj), mtl::Arg::B(cvec_dir_), mtl::Arg::B(cvec_s_),
+              mtl::Arg::B(cvec_on_), mtl::Arg::V(a)};
+    d.grid[0] = HC;
+    d.grid[1] = (uint32_t) ntok;
+    d.tg[0] = 256;
+    nb_ = false;
+    push(ds, d);
+}
+#endif
+
 Window::~Window() {
 #if defined(STRATA_Q4_LITE)
+    metal_cvec_bind(nullptr, nullptr);
     strata::gpu::set_oom_reclaimer(nullptr, nullptr);
     if (cx_) cx_->set_oom_reclaimer(nullptr, nullptr);
     if (sx_st_) sx_st_->report(stderr);
@@ -6397,9 +6479,18 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
     }
     const int MB = (int) max_cells_ / 4 + 2;
     (void) MB;
+#if defined(STRATA_Q4_LITE)
+    if (strata::kernels::cvec().loaded() && !cvec_sync(err)) return false;
+    bool p_r_live = false;
+#endif
     for (int l = 0; l < G_NL; ++l) {
         const std::string b = "blk." + std::to_string(l) + ".";
+#if defined(STRATA_Q4_LITE)
+        hc_read(b + "hc_attn", l > 0 && !(l == 1 && ple_on_) && !p_r_live);
+        p_r_live = false;
+#else
         hc_read(b + "hc_attn", l > 0 && !(l == 1 && ple_on_));
+#endif
         if (taps_on_ && tap_block_input_ && tap_slot_[l] >= 0) tap_block_dispatch(ds, l, p.mixed, N, tap_pro_buf(std::max(p.MT, T) + MAXT), T);   // DFlash2 block-input
         if (l % 4 != 3) {
             const int gi = l - l / 4;
@@ -6621,6 +6712,12 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
               (T * N + 255) / 256, 1, 256);
         }
         if (taps_on_ && !tap_block_input_ && tap_slot_[l] >= 0) tap_dispatch(ds, l, p.R, p.bo, p.inj[ci], tap_pro_buf(std::max(p.MT, T) + MAXT), T);   // DFlash2
+#if defined(STRATA_Q4_LITE)
+        if (strata::kernels::cvec().covers(l)) {
+            cvec_dispatch(ds, lib_, "", l, p.R, p.bo, p.inj[ci], T, true);
+            p_r_live = true;
+        }
+#endif
         if (l == 0 && ple_on_) {
             // layer 0's FFN write applied to R, then the PLE block (as the window, for T rows)
             const gguf::Tensor& tn = TN("blk.1.hc_attn_norm.weight");
@@ -6645,7 +6742,11 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
     // the last layer's write applied to R (the draft layer's K/V read the final residual rows)
     {
         const gguf::Tensor& tn = TN("output_hc_norm.weight");
+#if defined(STRATA_Q4_LITE)
+        GrArgs a{N, HC, LR, (uint32_t) T, p_r_live ? 0u : 1u, eps_};
+#else
         GrArgs a{N, HC, LR, (uint32_t) T, 1u, eps_};
+#endif
         D(P(lib_, "gr_norm", {}, "gr_norm"), {mtl::Arg::B(p.R), mtl::Arg::B(p.bo), mtl::Arg::B(p.inj[ci]), mtl::Arg::B(W_, tn.offset),
                                               mtl::Arg::B(p.YE), mtl::Arg::V(a)}, HC, T, 256);
     }
@@ -7185,6 +7286,11 @@ void window_flush_archives() {
 }  // namespace strata::metal_engine
 void strata_metal_window_flush_archives() { strata::metal_engine::window_flush_archives(); }
 namespace strata::metal_engine {
+#if defined(STRATA_Q4_LITE)
+void metal_cvec_bind(int* on_gpu_ptr, float* s_gpu_ptr);
+uint64_t metal_cvec_gen();
+void metal_cvec_copy_tables(std::vector<float>& dir, std::vector<float>& s, int& on);
+#endif
 void window_reset(const strata::core::SessionState* ss) {
     if (g_the_window == nullptr || !g_the_window->ready()) return;
     g_the_window->activate(g_the_window->set_of(ss));
@@ -7411,5 +7517,10 @@ void mrope_table_set(const int32_t* device_table) {
 const int32_t* mrope_table() { return strata::metal_engine::g_mrope_dev; }
 }  // namespace strata::kernels
 namespace strata::metal_engine {
+#if defined(STRATA_Q4_LITE)
+void metal_cvec_bind(int* on_gpu_ptr, float* s_gpu_ptr);
+uint64_t metal_cvec_gen();
+void metal_cvec_copy_tables(std::vector<float>& dir, std::vector<float>& s, int& on);
+#endif
 
 }  // namespace strata::metal_engine
