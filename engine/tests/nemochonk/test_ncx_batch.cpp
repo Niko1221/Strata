@@ -127,7 +127,7 @@ static void test_builder_window() {
         assert(result.plan.runtime_policy.kv_format() == strata::memory::KvFormat::Bf16);
         assert(!result.plan.all_resident);
     }
-    assert(!ncx::build_bf16_batch_plan(2, budget, 1, 10, false));
+    assert(!ncx::build_bf16_batch_plan(2, budget, 8, 10, false));
     ExecutionRequest req{};
     req.backend = Backend::cuda;
     req.sequences = 2;
@@ -138,13 +138,17 @@ static void test_builder_window() {
     req.drafter = DrafterKind::dmtp;
     req.draft_tokens = 1;
     assert(!resolve_execution(caps, req, 4));
+    // A partial placement must leave space for the allocator's minimum pool.
+    for (int slots = 0; slots < 8; ++slots)
+        assert(!ncx::build_bf16_batch_plan(4, budget, slots, total_experts, true));
+    assert(ncx::build_bf16_batch_plan(4, budget, 8, total_experts, true));
     const auto whole = ncx::build_bf16_batch_plan(2, budget, total_experts, total_experts, true);
     assert(whole && whole.plan.all_resident);
-    assert(!ncx::build_bf16_batch_plan(1, budget, 1, 10, true));
-    assert(!ncx::build_bf16_batch_plan(5, budget, 1, 10, true));
+    assert(!ncx::build_bf16_batch_plan(1, budget, 8, 10, true));
+    assert(!ncx::build_bf16_batch_plan(5, budget, 8, 10, true));
     assert(!ncx::build_bf16_batch_plan(2, budget, 11, 10, true));
-    assert(ncx::build_bf16_batch_plan(4, {3, 10, 8}, 1, 10, true).error == BuildError::unsupported_execution);
-    assert(ncx::build_bf16_batch_plan(4, {4, 10, 11}, 1, 10, true).error == BuildError::budget_exhausted);
+    assert(ncx::build_bf16_batch_plan(4, {3, 10, 8}, 8, 10, true).error == BuildError::unsupported_execution);
+    assert(ncx::build_bf16_batch_plan(4, {4, 10, 11}, 8, 10, true).error == BuildError::budget_exhausted);
 }
 
 int main() {

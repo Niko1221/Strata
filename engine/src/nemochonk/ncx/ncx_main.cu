@@ -1912,7 +1912,7 @@ struct Engine {
     // Metadata-only plan of the start VRAM (no GPU needed): trunk + state + scratch + expert tier + CUDA context.
     // Calibrated against the measured READY footprint on the PRO 6000 (see logs-nc-cuda/plan_vs_ready.txt).
     struct Plan { double ctx_gib = 0, trunk = 0, state = 0, kv_max = 0, scratch = 0, experts = 0, total = 0; bool full = true, elastic_kv = false; int nslots = 0; double budget = 0; };
-    static constexpr int MIN_POOL_SLOTS = 8;
+    static constexpr int MIN_POOL_SLOTS = ncx::min_expert_pool_slots;
     bool apply_batch_plan(const Plan& p, bool growing_kv) {
         if (!use_engine_builder) return true;
         if (pack.is_gguf || kv_type != NcKvType::BF16) {
@@ -1931,9 +1931,9 @@ struct Engine {
             std::fprintf(stderr, "ncx: EngineBuilder rejected the batch plan (%s)\n", result.reason);
             return false;
         }
-        // This is the width used for allocation, the READY handshake and
-        // NcxBatch admission. The builder rejects partial decode windows.
-        batch_slots = result.plan.execution.decode_rows;
+        // Allocate and advertise the resident count. This route also requires
+        // a decode row for every active slot, enforced by the builder.
+        batch_slots = result.plan.execution.sequences;
         std::fprintf(stderr, "[ncx] EngineBuilder: %d indexed rows, BF16 KV, %s experts\n",
                      batch_slots, result.plan.all_resident ? "resident" : "pooled");
         return true;

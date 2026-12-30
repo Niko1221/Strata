@@ -6,6 +6,7 @@
 namespace ncx {
 
 inline constexpr int max_request_slots = 4;
+inline constexpr int min_expert_pool_slots = 8;
 
 // All active text slots share one forward. Prefill can yield between
 // chunks, but it never shares a forward with another prompt or a decode.
@@ -32,6 +33,11 @@ inline strata::execution::BuildResult build_bf16_batch_plan(
         return {BuildError::invalid_contract, "expected two to four request slots", {}};
     if (resident_experts < 0 || total_experts <= 0 || resident_experts > total_experts)
         return {BuildError::invalid_runtime_policy, "invalid NCX expert placement", {}};
+
+    // A pooled load must fit at least one minimum allocation. The allocator
+    // checks the realized pool again after mapping the other buffers.
+    if (resident_experts < total_experts && resident_experts < min_expert_pool_slots)
+        return {BuildError::budget_exhausted, "NCX expert pool needs at least eight slots", {}};
 
     ExecutionContract contract{};
     contract.numerical.profile.backend = Backend::cuda;
