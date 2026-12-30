@@ -484,7 +484,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         uint64_t total = 0, hc_q8_bytes = 0, allocated = 0, hc_q8_skipped_bytes = 0, hc_q8_skipped = 0;
         size_t hc_q8_count = 0;
         std::vector<uint64_t> per_layer;
-        uint64_t split_count = 0, split_tensors = 0;
+        uint64_t split_count = 0, split_tensors = 0, split_listed_tensors = 0;
         std::set<uint64_t> split_numbers;
         bool have_architecture = false;
         // Pack NativeDense into one contiguous 256 B-aligned arena by default on both CUDA and HIP
@@ -610,12 +610,14 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     split_count = count->u;
                     split_tensors = tensors->u;
                 }
-            } else if (!have_architecture || !split_count || !count || !number || !tensors ||
-                       count->u != split_count || number->u == 0 || number->u >= split_count ||
-                       tensors->u != split_tensors) {
+            } else if (!have_architecture || !split_count || !count || !number ||
+                       count->u != split_count || number->u == 0 || number->u >= split_count) {
+                // #12271: tolerate stale per-shard split.tensors.count (e.g. Unsloth BF16 engram shard updated
+                // by set_split.py); the combined tensor count across all shards is verified below against shard 0.
                 err = "native dense: additional shard must match the architecture-validated first shard's split metadata";
                 return false;
             }
+            split_listed_tensors += gguf.listed_tensors();
             if (number && !split_numbers.insert(number->u).second) {
                 err = "native dense: duplicate split shard number"; return false;
             }
@@ -883,6 +885,11 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     strata::core::manifest::instance().tensors("dense_hc_q8_copy", f32_inject ? "F32->Q8_0" : "Q8_0", 1, bytes);
                 }
             }
+        }
+        if (split_count > 1 && split_tensors > 0 && split_numbers.size() == split_count &&
+            split_listed_tensors != split_tensors) {
+            err = "native dense: split shards carry a different tensor count than shard 0";
+            return false;
         }
 #if defined(STRATA_USE_HIP)
         // X1 (#8345): on HIP, never silently requantize non-Q8_0 GGUF HC matrices (e.g. UD-IQ4_XS Q4_K/Q6_K/BF16 hc_*_up)

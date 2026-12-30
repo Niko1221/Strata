@@ -135,8 +135,8 @@ bool Window::pc_setup(int C) {
                 if ((vg || vd) && vms_ok) { b.v7gu = vg; b.v7dn = vd; b.ms = vms; }
             }
         }
-    } else if (!sx_on_ && !(std::getenv("STRATA_PROMPT_V6TG") && std::string(std::getenv("STRATA_PROMPT_V6TG")) == "0")) {
-        // M1-M4 (!k4): threadgroup-staged ragged-tile expert GEMMs (mm_gu6_tg / mm_down6_tg, MS=4 weight reuse)
+    } else if (!sx_on_ && cx_->supports_metal4() && !(std::getenv("STRATA_PROMPT_V6TG") && std::string(std::getenv("STRATA_PROMPT_V6TG")) == "0")) {
+        // M1-M4 on Metal 4 (!k4): threadgroup-staged ragged-tile expert GEMMs (mm_gu6_tg / mm_down6_tg, MS=4 weight reuse; Metal 4 MPP only)
         auto kq_ok = [](int t) { return t == ref::Q4_K || t == ref::Q5_K || t == ref::Q6_K; };
         bool ok = true;
         for (int l = 0; l < G_NL && ok; ++l) {
