@@ -20,6 +20,8 @@ and their limits. Report what you actually measured and label estimates separate
 
 ## Community reports
 
+- [2026-12-24: NVIDIA TITAN RTX 24 GB (sm_75, PCIe 3.0 x16), Xeon E5-2680 v4, 70.6 GiB RAM, Linux](bench-results/2026-12-24-community-titan-rtx-nemochonk-nano-95b-a7b-ultra/README.md):
+  stock `v0.2.41` (`b931c3063`, engine `0.1.93`, CUDA 13.0.88 `sm_75-real` source build), `NemoChonk-Nano-95B-A7B-Ultra` at `262,144`-token context (`--ram-gib 42.2 --cpu-experts 14 --spec 0`, 38% experts in VRAM / 23.17 GiB GPU used, 10 GiB host-RAM conversation cache); `tools/strata_bench.py --long`: short chat decode 48.5 tok/s (0.64 s TTFT), fresh 4K / 16K / 32K prompt 682.6 / 686.4 / 645.8 tok/s, 5-turn agent session 55.5 tok/s decode and 70.4% cache hit.
 - [2026-12-22: AMD Radeon RX 9070 XT 16 GB (gfx1201), Ryzen 7 9700X, 31.6 GB RAM, Windows 11](bench-results/2026-12-22-community-rx9070xt-qwen4-compact-v3/README.md):
   Control `0.1.90`, Qwen4-35B-A3B engine `0.1.89` (q4_lite shape), `Qwen4-35B-A3B` **Compact v3** `.strata` pack + PLE-Q4 + MTP, 131,072-token context, int8 KV, MTP drafting on; 14/14 clean at stock `--vram-reserve-mib 1536` with no environment overrides (the #8387 crash does not reproduce on this engine), prefill 2,878–3,126 tok/s from 12K to 117K and decode 103.8–153.6; with `--vram-reserve-mib 768` plus `STRATA_ATTN_LANECELL=0` — **not a default, it has to be set explicitly, and on gfx1201 the useful value is 0** — the same pack reaches 4,402 tok/s prefill and 14.5 s TTFT at 64K; coding decode 112.3 tok/s.
 - [2026-12-22: NVIDIA RTX 5060 Ti 16 GB (sm_120), Ryzen 7 7700X, ~32 GB RAM, Windows 11](bench-results/2026-12-22-community-moongate-nemochonk/README.md):
