@@ -10,7 +10,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from strata_cli.launch import harness  # noqa: E402
-from strata_control import ling32_family, qwen4_family  # noqa: E402
+from strata_control import dsv41_family, ling32_family, qwen4_family  # noqa: E402
 
 URL = "http://127.0.0.1:8095"
 
@@ -25,6 +25,14 @@ class DisplayNames(unittest.TestCase):
             name = harness._display_name(self.target(qwen4_family.model_key(build)))
             self.assertEqual(name, "Qwen4-35B-A3B (Strata, local)", build)
 
+    def test_every_dsv41_build_is_named_deepseek_v41_flash(self):
+        expected = "DeepSeek-V4.1-Flash-1214 (Strata, local)"
+        for build in dsv41_family.ALL_BUILDS:
+            for model in (f"{dsv41_family.TAG}{build.lower()}", f"deepseek-v4.1-flash-1214-{build.lower()}"):
+                self.assertEqual(harness._display_name(self.target(model)), expected, model)
+        for alias in ("deepseek-v4.1-flash", "deepseek-v4.1-flash-1214", "deepseek41", "dsv41", "  DeepSeek-V4.1-Flash-1214  "):
+            self.assertEqual(harness._display_name(self.target(alias)), expected, alias)
+
     def test_ling_is_named_ling_and_the_others_keep_their_names(self):
         self.assertEqual(harness._display_name(self.target(ling32_family.model_key("SQ-96"))), "Ling-3.2-Air (Strata, local)")
         self.assertEqual(harness._display_name(self.target("hy4-flash-sq-64")), "Tencent Hy4-Flash (Strata, local)")
@@ -35,6 +43,17 @@ class DisplayNames(unittest.TestCase):
         t = self.target("qwen4-35b-a3b-balanced")
         cfg = json.loads(harness.render(harness.find("opencode"), t)["files"][0]["text"])
         self.assertEqual(cfg["providers"]["strata"]["models"]["qwen4-35b-a3b-balanced"]["name"], "Qwen4-35B-A3B (Strata, local)")
+
+    def test_agent_configs_for_dsv41_carry_the_name(self):
+        model = f"{dsv41_family.TAG}{dsv41_family.DEFAULT_BUILD.lower()}"
+        expected = "DeepSeek-V4.1-Flash-1214 (Strata, local)"
+        t = self.target(model)
+        opencode_cfg = json.loads(harness.render(harness.find("opencode"), t)["files"][0]["text"])
+        self.assertEqual(opencode_cfg["providers"]["strata"]["models"][model]["name"], expected)
+        omp_text = harness.render(harness.find("omp"), t)["files"][0]["text"]
+        self.assertIn(f"name: {expected}", omp_text)
+        pi_cfg = json.loads(harness.render(harness.find("pi"), t)["files"][0]["text"])
+        self.assertEqual(pi_cfg["providers"]["strata"]["models"][0]["name"], expected)
 
 
 if __name__ == "__main__":
