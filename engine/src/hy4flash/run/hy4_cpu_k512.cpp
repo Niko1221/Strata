@@ -895,7 +895,8 @@ static inline void row_dot_fp16bf16_k512(const uint8_t* row, const GgufActRow* c
 
 template <int M>
 static inline void row_dot_q10_k512(const uint8_t* row, const GgufActRow* const* X, float* out) {
-    float acc[M] = {};
+    __m512 acc[M];
+    for (int t = 0; t < M; ++t) acc[t] = _mm512_setzero_ps();
     const __m512i zero = _mm512_setzero_si512();
     const __m512i ones8 = _mm512_set1_epi8(1);
     for (int s = 0; s < 6; ++s) {
@@ -914,11 +915,49 @@ static inline void row_dot_q10_k512(const uint8_t* row, const GgufActRow* const*
                 const __m512i xs1 = _mm512_mask_sub_epi8(x1, km1, zero, x1);
                 __m512i p = _mm512_dpbusd_epi32(zero, ones8, xs0);
                 p = _mm512_dpbusd_epi32(p, ones8, xs1);
-                acc[t] += wd * xb.d * (float)_mm512_reduce_add_epi32(p);
+                acc[t] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(p), _mm512_set1_ps(wd * xb.d), acc[t]);
             }
         }
     }
-    for (int t = 0; t < M; ++t) out[t] = acc[t];
+    for (int t = 0; t < M; ++t) out[t] = _mm512_reduce_add_ps(acc[t]);
+}
+
+template <int M>
+static inline void row_dot_q10_2rows_k512(const uint8_t* row0, const uint8_t* row1,
+                                          const GgufActRow* const* X, float* out0, float* out1) {
+    __m512 acc0[M], acc1[M];
+    for (int t = 0; t < M; ++t) acc0[t] = acc1[t] = _mm512_setzero_ps();
+    const __m512i zero = _mm512_setzero_si512();
+    const __m512i ones8 = _mm512_set1_epi8(1);
+    for (int s = 0; s < 6; ++s) {
+        for (int h = 0; h < 2; ++h) {
+            const uint8_t* blk0 = row0 + (size_t)(s * 2 + h) * 18;
+            const uint8_t* blk1 = row1 + (size_t)(s * 2 + h) * 18;
+            const float wd0 = cvt_f16_f32(gcpu::ld16(blk0));
+            const float wd1 = cvt_f16_f32(gcpu::ld16(blk1));
+            uint64_t a0 = 0, a1 = 0, c0 = 0, c1 = 0;
+            std::memcpy(&a0, blk0 + 2, 8);
+            std::memcpy(&a1, blk0 + 10, 8);
+            std::memcpy(&c0, blk1 + 2, 8);
+            std::memcpy(&c1, blk1 + 10, 8);
+            const __mmask64 km00 = ~a0, km01 = ~a1, km10 = ~c0, km11 = ~c1;
+            for (int t = 0; t < M; ++t) {
+                const Q8KBlk& xb = X[t]->blk[s];
+                const __m512i x0 = _mm512_loadu_si512((const void*)(xb.qs + h * 128));
+                const __m512i x1 = _mm512_loadu_si512((const void*)(xb.qs + h * 128 + 64));
+                __m512i p0 = _mm512_dpbusd_epi32(zero, ones8, _mm512_mask_sub_epi8(x0, km00, zero, x0));
+                p0 = _mm512_dpbusd_epi32(p0, ones8, _mm512_mask_sub_epi8(x1, km01, zero, x1));
+                __m512i p1 = _mm512_dpbusd_epi32(zero, ones8, _mm512_mask_sub_epi8(x0, km10, zero, x0));
+                p1 = _mm512_dpbusd_epi32(p1, ones8, _mm512_mask_sub_epi8(x1, km11, zero, x1));
+                acc0[t] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(p0), _mm512_set1_ps(wd0 * xb.d), acc0[t]);
+                acc1[t] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(p1), _mm512_set1_ps(wd1 * xb.d), acc1[t]);
+            }
+        }
+    }
+    for (int t = 0; t < M; ++t) {
+        out0[t] = _mm512_reduce_add_ps(acc0[t]);
+        out1[t] = _mm512_reduce_add_ps(acc1[t]);
+    }
 }
 
 template <int M>
@@ -1205,7 +1244,7 @@ template <int CODE, int M>
 static void rows_m_gguf_k512(const uint8_t* W, int nrows, const GgufActRow* const* X, float* out, int pf) {
     const size_t rb = gguf_cpu_row_bytes(CODE, 1536);
     int r = 0;
-    if constexpr (CODE == GCPU_IQ2_XXS || CODE == GCPU_IQ2_XS || CODE == GCPU_IQ2_S) {
+    if constexpr (CODE == GCPU_Q1_0 || CODE == GCPU_IQ2_XXS || CODE == GCPU_IQ2_XS || CODE == GCPU_IQ2_S) {
         for (; r + 1 < nrows; r += 2) {
             if (pf && r + pf + 1 < nrows) {
                 const char* pp = (const char*)(W + (size_t)(r + pf) * rb);
@@ -1214,9 +1253,10 @@ static void rows_m_gguf_k512(const uint8_t* W, int nrows, const GgufActRow* cons
             float o0[M], o1[M];
             const uint8_t* r0 = W + (size_t)r * rb;
             const uint8_t* r1 = r0 + rb;
-            if constexpr (CODE == GCPU_IQ2_XXS)     row_dot_iq2xxs_2rows_k512<M>(r0, r1, X, o0, o1);
-            else if constexpr (CODE == GCPU_IQ2_XS) row_dot_iq2_xs_s_2rows_k512<M, false>(r0, r1, X, o0, o1);
-            else                                    row_dot_iq2_xs_s_2rows_k512<M, true>(r0, r1, X, o0, o1);
+            if constexpr (CODE == GCPU_Q1_0)         row_dot_q10_2rows_k512<M>(r0, r1, X, o0, o1);
+            else if constexpr (CODE == GCPU_IQ2_XXS) row_dot_iq2xxs_2rows_k512<M>(r0, r1, X, o0, o1);
+            else if constexpr (CODE == GCPU_IQ2_XS)  row_dot_iq2_xs_s_2rows_k512<M, false>(r0, r1, X, o0, o1);
+            else                                     row_dot_iq2_xs_s_2rows_k512<M, true>(r0, r1, X, o0, o1);
             for (int i = 0; i < M; ++i) {
                 out[(size_t)i * nrows + r]     = o0[i];
                 out[(size_t)i * nrows + r + 1] = o1[i];
