@@ -4938,7 +4938,8 @@ struct GlimmerEngine::Impl {
                     w.x_f16_fmt = ActBufFormat::Int8Row;
                     w.q8_1_valid = false;
                 }
-                const bool direct_q4k = (qt == 12 && (K & 255) == 0 && mat.d_repack == nullptr);
+                const bool direct_q6k = ((K & 255) == 0 && mat.d_repack == nullptr && mat.sm86_tiled_kind == tiled86::kQ6K);
+                const bool direct_q4k = direct_q6k || (qt == 12 && (K & 255) == 0 && mat.d_repack == nullptr);   // straight to INT8
                 const size_t panel_cap = direct_q4k ? w.tile_deq_pool_bytes : w.tile_deq_panel_bytes;
                 int max_tile_rows = static_cast<int>(
                     (panel_cap / (direct_q4k ? sizeof(int8_t) : sizeof(__nv_bfloat16))) / static_cast<size_t>(K));
@@ -4954,7 +4955,12 @@ struct GlimmerEngine::Impl {
                     const int32_t beta_i32 = 0;
                     for (int row0 = 0; row0 < N; row0 += max_tile_rows) {
                         const int tile_n = std::min(max_tile_rows, N - row0);
-                        if (direct_q4k) {
+                        if (direct_q6k) {
+                            if (!tiled86::launch_dequant_q6k_tiled_i8_rowscale(
+                                    mat.d_ptr, panel_i8, s_w, row0, tile_n, K, w.stream)) {
+                                throw std::runtime_error("tiled86::launch_dequant_q6k_tiled_i8_rowscale failed");
+                            }
+                        } else if (direct_q4k) {
                             if (mat.sm86_tiled_kind == tiled86::kQ4K) {
                                 if (!tiled86::launch_dequant_q4k_tiled_i8_rowscale(
                                         mat.d_ptr, panel_i8, s_w, row0, tile_n, K, w.stream)) {
