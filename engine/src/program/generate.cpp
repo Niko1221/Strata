@@ -87,6 +87,7 @@
 #include "strata/core/mtp_slim.hpp"
 #include "strata/core/expert_source.hpp"
 #include "strata/core/foresight_swap.hpp"
+#include "strata/core/q4_tier_reset.hpp"
 #include "strata/core/pinned.hpp"
 #include "strata/core/pin_budget.hpp"
 #include "strata/core/uma_cache.hpp"
@@ -15943,6 +15944,11 @@ int main(int argc, char** argv) {
     // Plan v0.3 P4: with a PROFILE-filled cache the residency is static, so the hit decision moves onto the
     // device and the token graph keeps it.  (A cache filled on demand still needs the per-layer host path.)
     std::vector<int32_t> host_res;
+    // q4_tier_reset: the VRAM residency the first request saw (a snapshot taken at its resume == 0);
+    // a new request starts from it again when the adaptive tier is on (see the reset in the serve loop).
+    std::vector<int32_t> tier_res0;
+    std::vector<float> tier_usage0;   // its usage counters: the tier's swaps fall on the same rounds
+    int64_t tier_rounds0 = 0;         // and the round counter restarts from the same phase
     // The residency table is read by kernels on non-blocking streams, which do not wait for the legacy stream a plain
     // cudaMemcpy runs on, and a pageable copy can return before its DMA has landed: each upload waits for its own copy
     // (the current device's legacy stream, stream 0 - nothing else; HIP has no cudaStreamLegacy name, #550).
@@ -30963,6 +30969,52 @@ int main(int argc, char** argv) {
             }
             int64_t reread_to = -1;   // STRATA_CKPT_REREAD only: read [0, reread_to) again instead of restoring
             if (resume == 0) {
+                // q4_tier_reset: the adaptive tier's swaps (and the fetch admissions) leave the VRAM
+                // residency changed between requests, so every request after the first runs on a
+                // different expert set.  Put the residency the first request saw back before a new
+                // request starts (STRATA_Q4_TIER_RESET=0 turns it off).
+                if (!drive.d.usage.empty() && host_res.size() == (size_t) (g.n_layers * g.n_expert)) {
+                    const char* tre = ::strata::program::RuntimeConfig::value("STRATA_Q4_TIER_RESET");
+                    const bool tier_reset_on = tre == nullptr || tre[0] == '\0' || std::atoi(tre) != 0;
+                    if (tier_reset_on) {
+                        if (tier_res0.empty()) {
+                            tier_res0 = host_res;
+                            tier_usage0 = drive.d.usage;
+                            tier_rounds0 = rounds;
+                        } else if (tier_res0.size() == host_res.size()) {
+                            std::vector<strata::core::TierResetFill> tf;
+                            if (strata::core::tier_reset_plan(host_res, tier_res0, g.n_expert, tf)) {
+                                cudaStreamSynchronize(main_stream);
+                                const auto& tlay = strata::kernels::cpu::expert_layout();
+                                std::string terr;
+                                int tfail = 0;
+                                for (const strata::core::TierResetFill& f : tf) {
+                                    const uint8_t* tb = srcp != nullptr ? srcp->blob_stable(f.layer, f.expert) : nullptr;
+#if defined(STRATA_HAVE_Q4S)
+                                    const int64_t tbytes = (int64_t) tlay.blob_bytes(f.layer, f.expert);
+#else
+                                    const int64_t tbytes = (int64_t) tlay.blob_bytes(f.layer);
+#endif
+                                    if (tb == nullptr || !xcache.fill_slot_blocking(f.slot, tb, terr, tbytes)) ++tfail;
+                                }
+                                host_res = tier_res0;
+                                if (d_res != nullptr) {
+                                    const cudaError_t tre_err = res_put(d_res);
+                                    if (tre_err != cudaSuccess)
+                                        std::fprintf(stderr, "strata serve: q4 tier reset: residency table upload failed: %s\n",
+                                                     cudaGetErrorString(tre_err));
+                                }
+                                cudaStreamSynchronize(main_stream);
+                                std::fprintf(stderr, "strata serve: q4 tier reset: %zu slots refilled to the first request's residency (%d failed)%s\n",
+                                             tf.size(), tfail, tfail ? " - answers may still differ" : "");
+                            }
+                            if (tier_usage0.size() == drive.d.usage.size()) drive.d.usage = tier_usage0;
+                            rounds = tier_rounds0;
+                            if (!drive.d.fetch_avail.empty()) drive.d.fetch_avail.assign(drive.d.fetch_avail.size(), 0);
+                            if (!drive.d.in_flight.empty()) drive.d.in_flight.assign(drive.d.in_flight.size(), 0);
+                        }
+                    }
+                }
                 if (side_preserve.active) {
                     std::string zerr;
                     if (!strata::core::conversation_session_zero_prefix(active_ss(0), g, side_preserve.save_upto, main_cs, zerr) ||
