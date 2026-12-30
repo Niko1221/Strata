@@ -110,10 +110,11 @@ public:
     /// Call after each decode or batch window (C1, DFlash2/MTP verify, or C8/C16/C32 batch).
     /// Returns updated pcie_frac in [0.0, 1.0] when the split should change, or -1.0 when unchanged.
     /// `out_dma_won` is set true when self-calibration determined pure PCIe DMA beats CPU-miss on a fast link.
+    /// A request with its own share advances the counter baseline without training the automatic split.
     double on_window(double ms_run, int64_t jobs, double cur_frac,
                      double* out_tc_us, double* out_cpu_gbs,
                      bool* out_dma_won = nullptr,
-                     int active_batch_rows = 1) noexcept;
+                     int active_batch_rows = 1, bool request_override = false) noexcept;
 
     void force_share(double pcie_frac) noexcept;
     void stop_calibration() noexcept { calib_on_ = false; }

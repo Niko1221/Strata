@@ -37,6 +37,7 @@
 #include "strata/sycl_doorbell.hpp"
 #include "strata/core/arch_defaults.hpp"
 #include "strata/core/cpu_moe_pool.hpp"
+#include "strata/core/pcie_share_rule.hpp"
 #include "strata/core/dma_batch.hpp"
 #include "strata/core/device.hpp"
 #include "strata/core/geometry.hpp"
@@ -9861,6 +9862,7 @@ int main(int argc, char **argv) try {
             strata::core::CpuMoeMissPool* impl = nullptr;
             bool on = false;
             double link_gbps = 0.0;
+            bool request_override = false;  // tracks the share installed on the drive, including interleaved windows
             void sync() { on = impl != nullptr && impl->calibrating(); link_gbps = impl ? impl->link_gbs() : 0.0; }
             void mark(double ms_run, int64_t jobs) { if (impl) impl->mark(ms_run, jobs); }
         } pcie_auto{&cpu_moe_pool, false, o.pcie_probe_gbps};
@@ -9876,13 +9878,12 @@ int main(int argc, char **argv) try {
                 cpu_exp_cfg.mode == strata::core::CpuExpertsMode::Fixed);
             pcie_auto.sync();
         }
-        auto pcie_auto_step = [&](double& req_pcie_frac, int active_rows = 1) {
+        auto pcie_auto_step = [&](int active_rows = 1) {
             if (!pcie_auto.on) return;
             double tc_us = 0.0, rate = 0.0;
             bool dma_won = false;
-            const double nf = req_pcie_frac == o.pcie_frac
-                                  ? cpu_moe_pool.on_window(drive.d.ms_run, drive.d.multi_misses, o.pcie_frac, &tc_us, &rate, &dma_won, active_rows)
-                                  : (cpu_moe_pool.mark(drive.d.ms_run, drive.d.multi_misses), -1.0);
+            const double nf = cpu_moe_pool.on_window(drive.d.ms_run, drive.d.multi_misses, o.pcie_frac,
+                                                     &tc_us, &rate, &dma_won, active_rows, pcie_auto.request_override);
             pcie_auto.sync();
             if (nf < 0.0) return;
             std::fprintf(stderr, "strata serve: CpuMoeMissPool: CPU pool takes %.0f us/expert (%.1f GB/s), "
@@ -9890,7 +9891,6 @@ int main(int argc, char **argv) try {
                          tc_us, rate, pcie_auto.link_gbps, active_rows, nf, o.pcie_frac,
                          dma_won ? "; fast PCIe DMA won" : "; --pcie-frac N or STRATA_CPU_EXPERTS=0|N overrides");
             o.pcie_frac = nf;
-            req_pcie_frac = nf;
             std::printf("INFO pcie_frac=%.2f\n", nf);
             drive.d.pcie_num = std::max(0, std::min(256, (int) (nf * 256.0 + 0.5)));
         };
@@ -11659,7 +11659,7 @@ int main(int argc, char **argv) try {
                 return false;
             }
             const Clock::time_point w1 = Clock::now();
-            pcie_auto_step(o.pcie_frac, S);   // Universal CpuMoeMissPool calibration under C8/C16/C32 batched spill
+            pcie_auto_step(S);   // Universal CpuMoeMissPool calibration under C8/C16/C32 batched spill
             // Accept each slot's longest matching speculative prefix while room remains to emit it.
             std::vector<int> keep(bs.size(), 0);
             for (int a = 0; a < A; ++a) {
@@ -12428,6 +12428,7 @@ int main(int argc, char **argv) try {
             std::vector<uint64_t> req_img_keys;
             bool req_aux_cpus = aux_start;
             double req_pcie_frac = o.pcie_frac, req_spec_min_p = o.spec_min_p;
+            bool req_pcie_set = false;
             if (endp != nullptr) {   // GENI takes the same keys (#75: image requests were always greedy); its
                                      // embedding file path is the first token without an =
                 for (;;) {
@@ -12465,7 +12466,7 @@ int main(int argc, char **argv) try {
                         }
                     }
                     else if (key == "aux_cpus") req_aux_cpus = std::atoi(tok.c_str() + eq + 1) != 0;
-                    else if (key == "pcie_frac") req_pcie_frac = std::clamp((double) fv, 0.0, 1.0);
+                    else if (key == "pcie_frac") { req_pcie_frac = std::clamp((double) fv, 0.0, 1.0); req_pcie_set = true; }
                     else if (key == "spec_min_p") req_spec_min_p = std::clamp((double) fv, 0.0, 1.0);
                     else if (key == "img_keys") {
                         req_img_keys.clear();
@@ -13542,10 +13543,15 @@ int main(int argc, char **argv) try {
             ver.set_sampling(req_sp);
             if (pipe) ver_b.set_sampling(req_sp);   // (reaches the later stage's odd verifier)
             if (use_mtp) mtp.set_draft_sampling(req_sp);   // STRATA_SPEC_COUPLED=1: sampled drafts (a no-op otherwise)
+            std::optional<strata::ScopedPcieOverride> request_pcie;
+            if (req_pcie_set)
+                request_pcie.emplace(pcie_auto.request_override, drive.d.pcie_num, split_drive.pcie_num, split_drive_b.pcie_num);
+            else
+                req_pcie_frac = o.pcie_frac;  // another slot may have advanced since parsing
             drive.d.pcie_num = std::max(0, std::min(256, (int) (req_pcie_frac * 256.0 + 0.5)));
             // a layer split: CUDA0's share as asked; a later GPU keeps its own (its link) unless the request sets one
             for (int st = 0; st < split_drive.n; ++st)
-                split_drive.pcie_num[st] = (st == 0 || split_same || req_pcie_frac != o.pcie_frac)
+                split_drive.pcie_num[st] = (st == 0 || split_same || req_pcie_set)
                                                ? drive.d.pcie_num : pcie_num_of(stages[(size_t) st - 1]->pcie_frac);
             if (pipe) for (int st = 0; st < split_drive.n; ++st) split_drive_b.pcie_num[st] = split_drive.pcie_num[st];
             const int hist_n = std::min(req_sp.penalty_last_n, kPenaltyWindowCap);
@@ -14912,7 +14918,7 @@ int main(int argc, char **argv) try {
                     dt_run += msd(tw0, tw1); dt_commit += msd(tw1, tw2); dt_draft += msd(tw2, tw3);
                     ++dec_windows; dec_T += T;
                 }
-                pcie_auto_step(req_pcie_frac);   // PcieAuto (opt-in): the share refined from the CPU pool's speed
+                pcie_auto_step();   // PcieAuto (opt-in): the share refined from the CPU pool's speed
                 if (adapt_thr.joinable()) adapt_thr.join();
                 if (!adapt_ok) {
                     std::printf("ERR an adaptive refill failed\n");

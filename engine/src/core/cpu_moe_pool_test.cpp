@@ -271,6 +271,27 @@ int main() {
         CHECK(pool.current_pcie_frac() >= 0.40 && pool.current_pcie_frac() <= 0.75);
     }
 
+    // A request can pin the current share. Skip its windows and exclude its counters from the next reading.
+    {
+        CpuMoeActivationInput in;
+        in.pool_frac = 0.4;
+        in.link_gbs = 28.8;
+        in.cpu_workers = 12;
+        const auto plan = plan_cpu_moe_activation(in);
+        CHECK(near(plan.initial_pcie_frac, 0.25));
+        CpuMoeMissPool pool;
+        pool.configure(plan, in.link_gbs, 2.0e6, 0, 16, true, false, true, false);
+        for (int w = 1; w <= 11; ++w)
+            pool.on_window(w * 2.0, w * 34, 0.25, nullptr, nullptr);
+        for (int w = 1; w <= 12; ++w)
+            CHECK(pool.on_window(22.0 + w * 500.0, (11 + w) * 34, 0.25, nullptr, nullptr, nullptr,
+                                 1, /*request_override=*/true) < 0.0);
+        CHECK(pool.updates() == 0 && near(pool.current_pcie_frac(), 0.25));
+        double rate = 0.0;
+        CHECK(near(pool.on_window(6024.0, 24 * 34, 0.25, nullptr, &rate), 0.30));
+        CHECK(near(rate, 34.0));
+    }
+
     // 13. #11304: Severe CPU miss stall (e.g. 2.6 tok/s on RX 6800 XT, ~500 ms/win) triggers fast DMA switch
     //     after 3 windows (~1.5 s) instead of waiting 12 windows / 240 jobs (~48 s).
     {
