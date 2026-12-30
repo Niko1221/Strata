@@ -4855,6 +4855,7 @@ void Engine::shrink_hot_pool_for_kv(size_t want_free, const char* reason, int mi
         CK(cudaStreamSynchronize(st));
     }
     if (nh < old_nhot) {
+        if (sm120_overlap_on) sm120_overlap_dirty = true;
         std::fprintf(stderr, "[kv] elastic pool shrink: hot slots %d -> %d (freed %.3f GiB VRAM for %s)\n",
                      old_nhot, nh, freed / 1073741824.0, reason ? reason : "KV growth");
     }
@@ -4881,6 +4882,7 @@ void Engine::restore_hot_pool_after_kv(size_t target_bytes) {
                      tier.nhot_active, nh, mapped / 1073741824.0);
         tier.nhot_active = nh;
         vlru.rebuild(tier.nhot_active, tier.slot_cap, tier.slot_g, tier.last);
+        if (sm120_overlap_on) sm120_overlap_dirty = true;
     }
 }
 
