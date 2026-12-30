@@ -122,7 +122,7 @@ class AmdOneEngineRoute(unittest.TestCase):
     names strata-q4-lite (not moved yet) keeps its program.  (0.2.33: the gated classes of QWEN4_HIP_MAIN_CLASSES only, several requests and =0 on strata-q4-lite.)"""
 
     def setUp(self):
-        self.p = mock.patch.object(F, "engine_declares", lambda flag, components=None: flag == "strata_on_main")
+        self.p = mock.patch.object(F, "engine_declares", lambda flag, components=None, backend=None: flag == "strata_on_main")
         self.p.start()
 
     def tearDown(self):
