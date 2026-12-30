@@ -375,9 +375,21 @@ void q10_rows_lut(const uint8_t* w, size_t rb, int n,
     }
 }
 
+#if defined(DS4_Q10_X86)
+void q10_gate_up_lut_avx2_impl(const uint8_t* gate, const uint8_t* up, size_t rb, int n,
+                               const void* const* luts, int nt, float* const* ff, int r0, int r1, float limit) noexcept;
+#endif
+
 void q10_gate_up_lut(const uint8_t* gate, const uint8_t* up, size_t rb, int n,
                      const void* const* luts, int nt, float* const* ff, int r0, int r1, float limit) noexcept {
     if (r0 >= r1 || nt <= 0) return;
+#if defined(DS4_Q10_X86)
+    const Q10CpuTier tier = q10_cpu_tier();
+    if (tier == Q10CpuTier::Avx2 && q10_cpu_tier_ok(Q10CpuTier::Avx2)) {
+        q10_gate_up_lut_avx2_impl(gate, up, rb, n, luts, nt, ff, r0, r1, limit);
+        return;
+    }
+#endif
     constexpr int kMaxTok = 64;
     if (nt > kMaxTok) {
         for (int t0 = 0; t0 < nt; t0 += kMaxTok) {

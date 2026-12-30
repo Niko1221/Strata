@@ -1,6 +1,6 @@
-"""Standing invariant: Qwen4 Vision defaults to CPU (0 VRAM) on discrete NVIDIA CUDA cards < 23 GB,
-GPU on >= 23 GB discrete cards and UMA (Mac / Strix / GB10), and always honors explicit
-`--vision-mode gpu|cpu` / `--vision gpu|cpu` overrides."""
+"""Standing invariant (v0.2.47): Universal ALL-GPU Dynamic Elastic Vision defaults Qwen4 Vision to GPU
+across ALL GPUs (6-96 GB discrete + UMA, with 0 MiB idle VRAM via elastic swap), while always honoring
+explicit `--vision-mode cpu|gpu` / `--vision cpu|gpu` overrides."""
 from __future__ import annotations
 
 import contextlib
@@ -18,11 +18,8 @@ from strata_control import qwen4_family as F
 
 class TestQwen4CudaVisionDefault(unittest.TestCase):
     def test_main_reader_kind_respects_vram_and_uma(self):
-        # Discrete NVIDIA CUDA < 23 GB -> CPU Vision (0 VRAM)
-        for vram in (8.0, 12.0, 16.0, 20.0, 22.9):
-            self.assertEqual(F.main_reader_kind("cuda", vram_gb=vram), "cpu", vram)
-        # Discrete NVIDIA CUDA >= 23 GB -> GPU Vision
-        for vram in (23.0, 24.0, 32.0, 48.0, 96.0):
+        # Universal ALL-GPU Dynamic Elastic Vision (v0.2.47): ALL GPUs default to GPU Vision (0 MiB idle VRAM)
+        for vram in (6.0, 8.0, 12.0, 16.0, 20.0, 22.9, 23.0, 23.99, 24.0, 32.0, 48.0, 96.0):
             self.assertEqual(F.main_reader_kind("cuda", vram_gb=vram), "gpu", vram)
         # Unknown VRAM (legacy callers passing no vram_gb) -> GPU default
         self.assertEqual(F.main_reader_kind("cuda"), "gpu")
@@ -32,8 +29,9 @@ class TestQwen4CudaVisionDefault(unittest.TestCase):
         self.assertEqual(F.main_reader_kind("metal", vram_gb=16.0, unified=True), "gpu")
         self.assertEqual(F.main_reader_kind("cuda", vram_gb=16.0, unified=True), "gpu")
         self.assertEqual(F.main_reader_kind("hip", vram_gb=16.0, unified=True), "gpu")
-        # Intel Arc stays on CPU
-        self.assertEqual(F.main_reader_kind("sycl", vram_gb=32.0), "cpu")
+        # Intel Arc defaults to GPU Vision (setup falls back to CPU if package lacks strata-vision-sycl)
+        self.assertEqual(F.main_reader_kind("sycl", vram_gb=32.0), "gpu")
+        self.assertEqual(F.main_reader_kind("sycl", vram_gb=12.0), "gpu")
 
     def _run_main_install(self, *, vram_gib: float, unified: bool = False, backend: str = "cuda",
                           vision=None, vision_mode=None):
@@ -85,11 +83,15 @@ class TestQwen4CudaVisionDefault(unittest.TestCase):
             self.assertEqual(rc, 0)
             return written["cfg"]
 
-    def test_12gb_nvidia_cuda_defaults_to_cpu_vision_zero_vram(self):
+    def test_12gb_nvidia_cuda_defaults_to_elastic_gpu_vision_zero_idle_vram(self):
         cfg = self._run_main_install(vram_gib=12.0, unified=False, backend="cuda")
-        self.assertIs(cfg["vision"]["gpu"], False)
-        self.assertFalse(S.vision_on_demand_by_default(cfg))
-        self.assertNotIn("--gpu", S.Vision.reader_args(cfg["vision"]))
+        self.assertIs(cfg["vision"]["gpu"], True)
+        self.assertIn("--gpu", S.Vision.reader_args(cfg["vision"]))
+        self.assertTrue(S.vision_on_demand_by_default(cfg))
+        applied = S.apply_vision_defaults(dict(cfg))
+        self.assertIs(applied["vision"]["elastic"], True)
+        self.assertIs(applied["vram_elastic"], True)
+        self.assertNotIn("--vram-reserve-mib", applied["args"])
 
     def test_24gb_nvidia_cuda_defaults_to_gpu_vision(self):
         cfg = self._run_main_install(vram_gib=24.0, unified=False, backend="cuda")

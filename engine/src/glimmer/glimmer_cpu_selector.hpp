@@ -221,6 +221,19 @@ public:
     }
 
     template <typename CandT>
+    void select_chain(
+        const CandT* cand,
+        const float* gate,
+        int32_t* out_ids,
+        float* out_cand_q,
+        int32_t anchor_id,
+        const uint8_t* cand_cnt, int steps) const noexcept {
+        cpu_dflash_selector_chain<CandT>(
+            pred_, succ_, cand, gate, out_ids, out_cand_q,
+            anchor_id, rank_, vocab_, cand_cnt, steps);
+    }
+
+    template <typename CandT>
     void select_chain15(
         const CandT* cand,
         const float* gate,

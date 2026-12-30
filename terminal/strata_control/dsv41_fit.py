@@ -231,15 +231,13 @@ def launch_plan(
         if p.dspark_mode == "auto":
             args += ["--dspark", "auto"]
 
-    # Vision encoder: --mmproj + --vision-mode cpu|gpu (explicit override or 24 GB / UMA rule)
+    # Vision encoder: --mmproj + --vision-mode cpu|gpu (lazy 0 MiB Elastic Vision default unless --vision-resident is passed explicitly)
     if not vision:
         args += ["--vision", "off"]
     else:
         resolved_mm = Path(mmproj_path) if mmproj_path else fam.mmproj_sidecar(model_path, data_dir)
         if resolved_mm is not None and resolved_mm.is_file():
             args += ["--mmproj", str(resolved_mm), "--vision-mode", p.vision_mode]
-            if p.vision_mode == "gpu":
-                args += ["--vision-resident"]
 
     return args
 

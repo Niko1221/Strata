@@ -158,6 +158,35 @@ Size2 smart_resize(int w, int h, int align, int min_pixels, int max_pixels) {
     return Size2{w_bar, h_bar};
 }
 
+namespace {
+// Exact IEEE-754 / Python 3 round(n / align) ties-to-even for positive integers.
+inline int round_ties_to_even_div(int n, int align) {
+    const int q = n / align;
+    const int r = n % align;
+    const int twice = r * 2;
+    if (twice > align || (twice == align && (q & 1) != 0)) return q + 1;
+    return q;
+}
+}  // namespace
+
+Size2 smart_resize_hf(int w, int h, int align, int min_pixels, int max_pixels) {
+    if (w <= 0 || h <= 0 || align <= 0) return Size2{0, 0};
+    const double wd = (double)w, hd = (double)h, ad = (double)align;
+    int w_bar = std::max(align, round_ties_to_even_div(w, align) * align);
+    int h_bar = std::max(align, round_ties_to_even_div(h, align) * align);
+    const int64_t area = (int64_t)h_bar * (int64_t)w_bar;
+    if (max_pixels > 0 && area > (int64_t)max_pixels) {
+        const double beta = std::sqrt((hd * wd) / (double)max_pixels);
+        h_bar = std::max(align, (int)std::floor(hd / beta / ad) * align);
+        w_bar = std::max(align, (int)std::floor(wd / beta / ad) * align);
+    } else if (min_pixels > 0 && area < (int64_t)min_pixels) {
+        const double beta = std::sqrt((double)min_pixels / (hd * wd));
+        h_bar = std::max(align, (int)std::ceil(hd * beta / ad) * align);
+        w_bar = std::max(align, (int)std::ceil(wd * beta / ad) * align);
+    }
+    return Size2{w_bar, h_bar};
+}
+
 void resize_bicubic(const ImageU8& src, ImageU8& dst, int target_w, int target_h) {
     if (src.w <= 0 || src.h <= 0 || target_w <= 0 || target_h <= 0 || src.rgb.size() < (size_t)src.w * src.h * 3) {
         dst.w = dst.h = 0;

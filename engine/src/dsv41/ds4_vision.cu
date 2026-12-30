@@ -669,15 +669,49 @@ bool VisionTower::load(const VisionGeo& g, int device, const Reader& read, std::
         for (size_t i = 0; i < pew_n; ++i)
             small_host_[pe_w_off_ + i] = host_f32_to_f16(host_bf16_to_f32(small_host_[pe_w_off_ + i]));
     }
-    // the device side once: it is what stays (not lazy), or what a lazy tower's size is measured by
+    // Analytical device-memory footprint of acquire() so lazy towers reserve 0 MiB at startup (ALL GPUs 6..96 GB).
+    auto estimate_need_bytes = [&]() -> size_t {
+        const int L = cells_, hd = D / g.heads;
+        const int rb_e = 2048;
+        const int qb_e = std::max(16, (int) ((48u << 20) / ((size_t) max_n_ * 4)) / 16 * 16);
+        const size_t slot_e = std::max(block_n_, (size_t) 1 << 22);
+        const size_t y_n = (size_t) rb_e * std::max({3 * D, 2 * I, D});
+        const size_t qkv_n = std::max({(size_t) max_n_ * 3 * D,
+                                       (size_t) max_n_ * 3 * P * P + ((size_t) max_n_ * 3 * P * P + 1) / 2,
+                                       (size_t) L * D * M * M + (size_t) 2 * L * g.out});
+        auto a256 = [](size_t b) { return (b + 255u) & ~(size_t) 255u; };
+        size_t tot = a256(small_host_.size() * 2) + a256((size_t) (hd / 4) * 4);
+        tot += a256((size_t) max_n_ * D * sizeof(float));
+        tot += a256((size_t) max_n_ * D * sizeof(uint16_t));
+        tot += a256(qkv_n * sizeof(uint16_t));
+        tot += a256(y_n * sizeof(float));
+        tot += a256((size_t) max_n_ * D * sizeof(uint16_t));
+        tot += a256((size_t) rb_e * I * sizeof(uint16_t));
+        tot += a256((size_t) qb_e * max_n_ * sizeof(float));
+        tot += a256((size_t) qb_e * max_n_ * sizeof(uint16_t));
+        tot += 2 * a256(slot_e * sizeof(uint16_t));
+        tot += a256(kWs);
+        if (use_fp32_) {
+            const size_t fw = std::max({(size_t) 3 * D * D, (size_t) 2 * I * D, (size_t) D * 3 * P * P, slot_e});
+            const size_t fx = std::max({(size_t) max_n_ * 3 * P * P, (size_t) rb_e * std::max(D, I),
+                                        (size_t) L * D * M * M, (size_t) L * g.out, (size_t) qb_e * max_n_});
+            tot += a256(fw * sizeof(float)) + a256(fx * sizeof(float));
+        }
+        return tot + (4ull << 20);  // alignment slack across small tensors
+    };
+    if (lazy_reserve_mib >= 0) {
+        // Universal ALL-GPU elastic lazy mode: 0 MiB VRAM at startup; acquire() or expert-tail lend runs on demand.
+        dev_ = device;
+        lazy_ = true;
+        need_bytes_ = estimate_need_bytes();
+        dev_bytes_ = need_bytes_;
+        return true;
+    }
+    // Non-lazy (UMA or explicit --vision-resident): acquire once up front.
     if (!acquire(err)) return false;
     dev_ = device;
     lazy_ = false;
     need_bytes_ = dev_bytes_;
-    if (lazy_reserve_mib >= 0 && lazy_reserve_mib >= (int64_t) (dev_bytes_ >> 20) + kLazyMargin) {
-        free_device();   // (dev_bytes_ stays: what an encode will take)
-        lazy_ = true;
-    }
     return true;
 }
 
@@ -957,8 +991,8 @@ bool VisionTower::encode(const uint8_t* rgb, int width, int height, std::vector<
         err = "vision: not loaded";
         return false;
     }
-    // a lazy tower takes its graphics memory now (a card another program just filled gets a few tries; the caller gives
-    // it back with release_device when the picture turn is over)
+    // a lazy tower takes its graphics memory now (or borrows expert-tail VRAM via lend_); if neither fits,
+    // falls back cleanly to multi-threaded CPU vision (70% CPU cap) instead of failing the request.
     for (int tries = 0; !ready_; ++tries) {
         if (acquire(err)) break;
         if (lend_ && !lent_) {   // no free graphics memory: the experts' slots lend the room for this picture turn
@@ -982,12 +1016,49 @@ bool VisionTower::encode(const uint8_t* rgb, int width, int height, std::vector<
                 err += " (lending the experts' slots: " + e2 + ")";
             }
         }
-        if (tries >= 3) {
+        if (tries >= 2) {
+            // Automatic CPU fallback when free VRAM + lendable tail < ViT_min (never OOMs on tight 6 GB cards)
+            if (host_ != nullptr) {
+                std::fprintf(stderr, "ds4: GPU vision could not acquire %.0f MiB (%s); falling back to CPU vision\n",
+                             (double) need_bytes_ / 1048576.0, err.c_str());
+                const size_t host_n = al2_off_ + (size_t) g_.out * (size_t) g_.out;
+                if (host_cpu_.empty()) {
+                    host_cpu_.resize(host_n);
+                    if (use_fp16_) {
+                        auto f16_to_bf16 = [](uint16_t h) -> uint16_t {
+                            const uint32_t sign = ((uint32_t) (h & 0x8000u)) << 16;
+                            const uint32_t exp = (h >> 10) & 0x1Fu;
+                            const uint32_t man = h & 0x3FFu;
+                            float f = 0.0f;
+                            if (exp == 0) {
+                                f = std::ldexp((float) man, -24) * (sign ? -1.0f : 1.0f);
+                            } else if (exp == 31) {
+                                const uint32_t u = sign | 0x7F800000u | (man << 13);
+                                std::memcpy(&f, &u, 4);
+                            } else {
+                                const uint32_t u = sign | ((exp + 112u) << 23) | (man << 13);
+                                std::memcpy(&f, &u, 4);
+                            }
+                            return host_f32_to_bf16(f);
+                        };
+                        for (size_t i = 0; i < host_n; ++i) host_cpu_[i] = f16_to_bf16(host_[i]);
+                    } else {
+                        std::memcpy(host_cpu_.data(), host_, host_n * sizeof(uint16_t));
+                    }
+                }
+                std::string cerr;
+                if (encode_cpu(rgb, width, height, rows, n_h, n_w, cerr)) {
+                    err.clear();
+                    return true;
+                }
+                err = cerr;
+                return false;
+            }
             err = "vision: no graphics memory free for the picture tower (it takes " + std::to_string(need_bytes_ >> 20) +
                   " MiB for a picture turn: " + err + "); --vision-resident keeps it on the card";
             return false;
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
     }
     const VisionGeo& g = g_;
     const int D = g.dim, I = g.inter, P = g.patch, M = g.merge, hd = D / g.heads, H3 = 3 * D;
