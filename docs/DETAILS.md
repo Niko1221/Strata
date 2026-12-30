@@ -1481,7 +1481,8 @@ Choose a positive threshold up to the context capacity. Unset it or use `0` to d
 `STRATA_SELECT_LONG_AT` controls the [separate long-context selector](OLDER_GPUS.md), which also changes the scorer.
 
 The second graph costs VRAM and capture time. If instantiation runs out of memory, the verifier disables adaptation
-and retries the original graph once. Use one verifier at a time per GPU because the split kernel shares scratch space.
+and retries the original graph once. An original window that finds no VRAM frees the split graphs first.
+Use one verifier at a time per GPU because the split kernel shares scratch space.
 `STRATA_TOPK_SPLIT_TRACE=1` logs graph switches and split captures to stderr.
 
 ### The native Q2_0 pack's prompt experts on the fused int8 kernels (`STRATA_PF_FUSED_Q2N=1`, opt-in, sm_80+)

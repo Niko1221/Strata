@@ -9370,6 +9370,28 @@ bool Verifier::drop_window_graphs(int& dropped, std::string& err) {
 bool Verifier::evict_window_graph(int keep_t, bool& evicted, std::string& err) {
     evicted = false;
     if (no_window_eviction_ || keep_t < 1) return true;
+#if defined(STRATA_Q4_LITE)
+    const int top = std::min<int>(max_t_, strata::kernels::kWindowMaxT);
+    auto pick = [&](int bank, int keep) {
+        bool have[strata::kernels::kWindowMaxT + 1] = {};
+        for (int t = 1; t <= top; ++t) have[t] = (ar_off_ ? exec_nr_[bank][t] : exec_[bank][t]) != nullptr;
+        return strata::core::pick_window_victim(have, top, keep, prelaunched_);
+    };
+    // An ordinary graph takes the VRAM of the optional split graphs (STRATA_TOPK_SPLIT_AT) before another ordinary one's.
+    int bank = split_topk_at_ && !sel_long_ ? 1 : sel_long_;
+    int victim = pick(bank, bank == sel_long_ ? keep_t : 0);
+    if (victim == 0 && bank != sel_long_) victim = pick(bank = sel_long_, keep_t);
+    if (victim == 0) return true;
+    if (cudaStreamSynchronize(cs_) != cudaSuccess) {
+        err = "verify: synchronizing before window graph eviction failed";
+        return false;
+    }
+    cudaGraphExec_t& e = ar_off_ ? exec_nr_[bank][victim] : exec_[bank][victim];
+    cudaGraphExecDestroy(e);
+    e = nullptr;
+    (ar_off_ ? launched_nr_ : launched_)[bank][victim] = false;   // the next graph of that size is a cold first launch again
+    bp_state_.clear_solo_entry(ar_off_, bank, victim);
+#else
     bool have[strata::kernels::kWindowMaxT + 1] = {};
     const int top = std::min<int>(max_t_, strata::kernels::kWindowMaxT);
     for (int t = 1; t <= top; ++t) have[t] = (ar_off_ ? exec_nr_[sel_long_][t] : exec_[sel_long_][t]) != nullptr;
@@ -9384,6 +9406,7 @@ bool Verifier::evict_window_graph(int keep_t, bool& evicted, std::string& err) {
     e = nullptr;
     (ar_off_ ? launched_nr_ : launched_)[sel_long_][victim] = false;   // the next graph of that size is a cold first launch again
     bp_state_.clear_solo_entry(ar_off_, sel_long_, victim);
+#endif
     evicted = true;
     return true;
 }
