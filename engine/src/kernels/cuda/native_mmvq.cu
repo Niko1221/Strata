@@ -3284,8 +3284,13 @@ struct IlQ6K {
         const int vi1 = sub32_bytes(((r.vl >> 4) & 0x0f0f0f0f) | (r.vh & 0x30303030));
 #pragma unroll
         for (int c = 0; c < NC; ++c) {
+#if defined(STRATA_Q4_LITE)
+            const float p0 = d8[0][c] * float(__mul24(STRATA_DP4A(vi0, u[0][c], 0), r.sc0));
+            const float sumf = __fmaf_rn(d8[1][c], float(__mul24(STRATA_DP4A(vi1, u[1][c], 0), r.sc1)), p0);
+#else
             float sumf = d8[0][c] * float(__mul24(STRATA_DP4A(vi0, u[0][c], 0), r.sc0));
             sumf += d8[1][c] * float(__mul24(STRATA_DP4A(vi1, u[1][c], 0), r.sc1));
+#endif
             out[c] = r.d * sumf;
         }
 #else
