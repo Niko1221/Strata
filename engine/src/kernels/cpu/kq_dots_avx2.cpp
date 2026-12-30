@@ -291,8 +291,8 @@ template<int NT>
 inline void q4k_gu_chunk_zen3(const uint8_t* blob, size_t gu_row, size_t up_off, int nb, const void* const* act,
                               float* const* ff, int r0, int r1) {
     float g[NT], u[NT];
-    if constexpr (NT >= 2 && NT <= 4) {
-        if (nb > 0 && nb <= Zen3Q4KStrip<NT>::max_blocks && r1 - r0 >= 8) {
+    if constexpr (NT <= 4) {
+        if (nb > 0 && nb <= Zen3Q4KStrip<NT>::max_blocks && r1 - r0 >= 8 && (NT > 1 || nb == 8)) {
             Zen3Q4KStrip<NT> a;
             a.pack(nb, act);
             for (int r = r0; r < r1; ++r) {

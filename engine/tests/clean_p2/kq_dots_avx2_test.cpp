@@ -38,7 +38,7 @@ static bool gate_up_ranges() {
             act_kernel(Type::Q8_K, Arith::Avx2)->fn(x.data(), act[t].data(), nb * 256);
             input[t] = act[t].data();
         }
-        for (int nt : {2, 3, 4}) for (int count : {7, 8, 17}) {
+        for (int nt : {1, 2, 3, 4}) for (int count : {7, 8, 17}) {
             float got[tokens][rows] = {}, ref[tokens][rows] = {};
             float* out[tokens] = {};
             float* one[tokens] = {};

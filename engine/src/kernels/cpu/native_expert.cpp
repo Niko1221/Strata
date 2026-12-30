@@ -9,6 +9,9 @@
 #include "strata/kernels/cpu/iq_avx2.hpp"
 #include "strata/kernels/cpu/iq_avx1.hpp"
 #include "strata/kernels/cpu/kq_avx2.hpp"
+#if defined(__x86_64__) || defined(_M_X64)
+#include "kq_dots_avx2.hpp"
+#endif
 #include "strata/kernels/cpu/kq_avx512.hpp"
 #include "strata/kernels/cpu/nvfp4_avx2.hpp"
 #include "strata/kernels/cpu/nvfp4_avx512.hpp"
@@ -788,10 +791,17 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
     }
     // KQ matches the ggml AVX2/FMA dot; other builds keep their own singleton arithmetic.
     if (kq && (f.gu_type == 12 || f.gu_type == 14) && nt >= 2 &&
-        (Arithmetic == NativeArithmetic::Default || (flavour_avx2()))) {   // one token: ggml's own dot below (the same bits, less overhead)
+        (Arithmetic == NativeArithmetic::Default || (flavour_avx2()))) {
         kq256_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
         return;
     }
+#if defined(__x86_64__) || defined(_M_X64)
+    if (nt == 1 && kq && f.gu_type == 12 && f.n_embd == 2048 && !f.tail_off && r1 - r0 >= 8 &&
+        kqd::kq256_zen3_enabled() && (Arithmetic == NativeArithmetic::Default || flavour_avx2())) {
+        kqd::q4k_gu_rows_zen3(blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
+        return;
+    }
+#endif
     // The trellis types (TQ2_T / TQK6 / TQK7): Strata's own kernels (tq_cpu.hpp), for every group size - they decode
     // a block once for all the tokens and give each token the same bits whatever the group (no #152 rule needed).
     if (tq_rows_own(f.gu_type)) {
