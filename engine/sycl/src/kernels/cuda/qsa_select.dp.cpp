@@ -3067,7 +3067,11 @@ bool q4s_block_scores(const float* pooled, const float* dead, const float* query
     auto run = [&]<int Rows>() {
         q4s_select_detail::qwen4_decode_scores16<Rows>(queue, pooled, dead, query, steps, int(nq), stride, out);
     };
+#ifdef STRATA_Q4_LITE
+    if (nq <= 8 && ((qwen4_bmg::resident() && strata::kqp_b70::enabled(q->get_device())) || qwen4_bmg::partial_q4s())) {
+#else
     if (nq <= 8 && qwen4_bmg::resident() && strata::kqp_b70::enabled(q->get_device())) {
+#endif
         switch (nq) {
         case 1: run.template operator()<1>(); break;
         case 2: run.template operator()<2>(); break;
@@ -3107,8 +3111,14 @@ bool q4s_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
     else if (bound <= 2048) q4s_select_detail::qwen4_topk<8>(q, scores, steps, int(nq), stride, cap, out);
     else if (bound <= 4096) q4s_select_detail::qwen4_topk<16>(q, scores, steps, int(nq), stride, cap, out);
 #ifdef STRATA_Q4_LITE
+#ifdef STRATA_Q4_LITE
+    else if (!active_blocks && nq <= 8 &&
+             ((qwen4_bmg::resident() && strata::kqp_b70::enabled(strata::q_of(stream)->get_device())) ||
+              qwen4_bmg::partial_q4s()) &&
+#else
     else if (!active_blocks && nq <= 8 && qwen4_bmg::resident() &&
              strata::kqp_b70::enabled(strata::q_of(stream)->get_device()) &&
+#endif
              strata::q_of(stream)->get_device().get_info<sycl::info::device::max_work_group_size>() >= 1024)
         q4s_select_detail::qwen4_topk<9, 1024>(q, scores, steps, int(nq), stride, cap, out);
 #endif
