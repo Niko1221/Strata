@@ -1985,7 +1985,8 @@ class Runner:
 
     def is_native_strata_family(self) -> bool:
         """A custom native engine family (Hy4-Flash, Inkling-2-Mini, Ling-3.2-Air, NemoChonk, Qwen4-35B-A3B, or Muse-Glimmer 1.5)."""
-        return self.is_hy4() or self.is_inkling() or self.is_ling32() or self.is_nemochonk() or self.is_qwen4() or self.is_glimmer()
+        return (self.is_hy4() or S.is_hy4_gguf_local(self.s) or self.is_inkling() or self.is_ling32()
+                or self.is_nemochonk() or self.is_qwen4() or self.is_glimmer())
 
     def model_title(self) -> str | None:
         """The chosen model's title ("Q4 Lite Shape"), which the lines about its engine name instead of the geometry's name; None when the table has none."""
@@ -2294,6 +2295,8 @@ class Runner:
             args += ["--ple", str(s.ple)]                    # setup's PLE table choice (q4 | q8); nothing said: the fit rule (strata_control/qwen4_fit.py)
         if self.is_qwen4() and s.loop:
             args += ["--loop", str(s.loop)]                  # setup's Loop choice (on fetches the 0.15 GB file; off is the default)
+        if getattr(s, "engram_quant", None) and fam == "hy4-flash":
+            args += ["--engram-quant", str(s.engram_quant)]  # Hy4.1 GSQ-RCO Engram precision choice (bf16 | iq4_nl)
         if mtp_word in ("on", "off") and (fam in modelstate.HELPER_FAMILIES or self.is_ling32() or self.is_qwen4() or self.is_nemochonk() or self.is_glimmer()):
             args += ["--mtp", mtp_word]                      # round 8, N3: "--mtp off" never reached setup, which then fetched the 5.2 GB draft layer (NemoChonk 0.2.35.1: the 1 GiB DMTP5 shard, on by default on big cards)
         if self.is_glimmer() and s.effort:

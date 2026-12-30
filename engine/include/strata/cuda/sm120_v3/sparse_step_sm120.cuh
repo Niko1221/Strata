@@ -1,4 +1,3 @@
-#include <cmath>
 #pragma once
 // sparse_step_sm120.cuh — one decode or verify step of a sparse attention layer, from the raw projections to the attention output, for sm_120a.
 //

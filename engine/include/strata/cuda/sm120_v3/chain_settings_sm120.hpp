@@ -62,7 +62,7 @@
 namespace strata::cuda::sm120_v3::chain {
 
 // Versions of the decoders that the rows were measured with (chain_versions.py): Qwen4, NemoChonk, Hy4.1; empty: no rows
-inline constexpr const char* kMeasuredWith[] = {"c7407c99eec9", "", ""};  // Qwen4 host-ported from 62456aed2426 (0 SASS diff)
+inline constexpr const char* kMeasuredWith[] = {"8dfbc2a4868f", "72ce5eb89268", "3b8594501211"};  // host-ported from 62456aed2426 / fe970d44c382 / 812e421589e2 (0 SASS diff)
 
 inline constexpr Row kRows[] = {
     {0, 0, {Model::kQwen4, 0, "", 0u, 0, 0}, {}},  // no card has 0 SMs: keeps the array from being empty

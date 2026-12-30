@@ -14,6 +14,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -24,6 +25,11 @@
 #else
 #define STRATA_SM120_V3_EXPECT(expr, val) (expr)
 #endif
+#endif
+
+#ifndef STRATA_V3_LIKELY
+#define STRATA_V3_LIKELY(x)   STRATA_SM120_V3_EXPECT(!!(x), 1)
+#define STRATA_V3_UNLIKELY(x) STRATA_SM120_V3_EXPECT(!!(x), 0)
 #endif
 
 namespace strata::cuda::sm120_v3 {
@@ -40,10 +46,15 @@ struct Card {
     int l2_bytes = 0;
     int cc_minor = 0;
     bool integrated = false;
+    bool is_gb10 = false;
     bool is_laptop = false;  // disambiguates RTX 5070 Laptop (36 SM / 8 GB) from desktop RTX 5060 Ti 8 GB
 };
 
-inline bool is_gb10(const Card& c) { return c.integrated || c.cc_minor == 1; }
+inline bool is_gb10_device(int major, int minor, bool integrated) noexcept {
+    return (major == 12 && minor == 1) || (major == 12 && integrated);
+}
+
+inline bool is_gb10(const Card& c) noexcept { return c.is_gb10 || c.integrated || c.cc_minor == 1; }
 
 inline Card classify_card(int sm_count, std::size_t memory_bytes, int l2_bytes,
                           bool integrated = false, int cc_minor = 0, bool is_laptop = false) {
@@ -52,6 +63,7 @@ inline Card classify_card(int sm_count, std::size_t memory_bytes, int l2_bytes,
     c.l2_bytes = l2_bytes;
     c.cc_minor = cc_minor;
     c.integrated = integrated;
+    c.is_gb10 = integrated || (cc_minor == 1);
     c.is_laptop = is_laptop;
     const double gib = static_cast<double>(memory_bytes) / (1024.0 * 1024.0 * 1024.0);
     c.vram_gb = 128;
@@ -64,7 +76,7 @@ inline Card classify_card(int sm_count, std::size_t memory_bytes, int l2_bytes,
     if (is_gb10(c)) {
         c.tier = Tier::BW_SMALL;
     } else {
-        c.tier = sm_count >= 140 || gib >= 28.0 ? Tier::BW_BIG : sm_count >= 64 ? Tier::BW_MID : Tier::BW_SMALL;
+        c.tier = sm_count >= 140 || (gib >= 28.0 && sm_count >= 80) ? Tier::BW_BIG : sm_count >= 64 ? Tier::BW_MID : Tier::BW_SMALL;
     }
     return c;
 }

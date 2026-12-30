@@ -837,7 +837,11 @@ class OverlappedMoe {
         if (cond) {
             cudaStreamCaptureStatus status;
             cudaGraph_t g = nullptr;
+#if CUDART_VERSION >= 13000
+            if ((e = cudaStreamGetCaptureInfo(s, &status, nullptr, &g, nullptr, nullptr, nullptr)) != cudaSuccess) return e;
+#else
             if ((e = cudaStreamGetCaptureInfo(s, &status, nullptr, &g)) != cudaSuccess) return e;
+#endif
             if (status != cudaStreamCaptureStatusActive) return cudaErrorInvalidValue;
             if ((e = cudaGraphConditionalHandleCreate(&r.cond, g, 0, cudaGraphCondAssignDefault)) != cudaSuccess) return e;
             r.use_cond = true;
@@ -952,7 +956,7 @@ class OverlappedMoe {
         cudaStreamCaptureStatus status;
         const cudaGraphNode_t* deps = nullptr;
         std::size_t n = 0;
-        #if CUDART_VERSION >= 13000
+#if CUDART_VERSION >= 13000
         const cudaError_t e = cudaStreamGetCaptureInfo(s, &status, nullptr, nullptr, &deps, nullptr, &n);
 #else
         const cudaError_t e = cudaStreamGetCaptureInfo(s, &status, nullptr, nullptr, &deps, &n);
@@ -971,7 +975,7 @@ class OverlappedMoe {
         return cudaSuccess;
     }
     static cudaError_t set_tails(cudaStream_t s, std::vector<cudaGraphNode_t> nodes) {
-        #if CUDART_VERSION >= 13000
+#if CUDART_VERSION >= 13000
         return cudaStreamUpdateCaptureDependencies(s, nodes.data(), nullptr, nodes.size(), cudaStreamSetCaptureDependencies);
 #else
         return cudaStreamUpdateCaptureDependencies(s, nodes.data(), nodes.size(), cudaStreamSetCaptureDependencies);
@@ -1059,14 +1063,18 @@ class OverlappedMoe {
         if (e != cudaSuccess) return e;
         cudaStreamCaptureStatus status;
         cudaGraph_t g = nullptr;
+#if CUDART_VERSION >= 13000
+        if ((e = cudaStreamGetCaptureInfo(s, &status, nullptr, &g, nullptr, nullptr, nullptr)) != cudaSuccess) return e;
+#else
         if ((e = cudaStreamGetCaptureInfo(s, &status, nullptr, &g)) != cudaSuccess) return e;
+#endif
         cudaGraphNodeParams p = {};
         p.type = cudaGraphNodeTypeConditional;
         p.conditional.handle = handle;
         p.conditional.type = cudaGraphCondTypeIf;
         p.conditional.size = size;
         cudaGraphNode_t node;
-        #if CUDART_VERSION >= 13000
+#if CUDART_VERSION >= 13000
         if ((e = cudaGraphAddNode(&node, g, deps.data(), nullptr, deps.size(), &p)) != cudaSuccess) return e;
 #else
         if ((e = cudaGraphAddNode(&node, g, deps.data(), deps.size(), &p)) != cudaSuccess) return e;

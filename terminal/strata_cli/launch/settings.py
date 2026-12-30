@@ -188,6 +188,7 @@ class LaunchSettings:
     engine_path: str | None = None           # hy4-flash source build, kept in saved launch presets
     pack_path: str | None = None
     engram_path: str | None = None            # hy4-flash separate Engram GGUF (e.g. GSQ-RCO ngram.gguf)
+    engram_quant: str | None = None           # hy4-flash GSQ-RCO Engram choice: "bf16" (126.7 GB) or "iq4_nl" (35.6 GB / 33.2 GiB)
     expert_vram: float | None = None           # hy4-flash resident expert budget, GiB
     resident_experts: bool = False             # split hy4-flash trunk experts across GPU and RAM
     kv_resident: int | None = None             # --kv-resident N: resident KV cells in VRAM (0=off, >0=cells; Qwen4, NemoChonk, Hy4.1)
@@ -1035,6 +1036,8 @@ def flags_text(s: LaunchSettings, *, preset: str | None = None) -> str:
                 parts.append(f'--{key.replace("_", "-")} "{value}"')
         if s.engram_path:
             parts.append(f'--engram "{s.engram_path}"')
+        if s.engram_quant:
+            parts.append(f"--engram-quant {s.engram_quant}")
         if s.resident_experts:
             parts.append("--resident-experts")
         if s.kv_resident is not None:

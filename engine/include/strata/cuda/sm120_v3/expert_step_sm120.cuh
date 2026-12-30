@@ -939,7 +939,7 @@ class OffloadStep {
         cudaStreamCaptureStatus status;
         const cudaGraphNode_t* deps = nullptr;
         std::size_t n = 0;
-        #if CUDART_VERSION >= 13000
+#if CUDART_VERSION >= 13000
         const cudaError_t e = cudaStreamGetCaptureInfo(s, &status, nullptr, nullptr, &deps, nullptr, &n);
 #else
         const cudaError_t e = cudaStreamGetCaptureInfo(s, &status, nullptr, nullptr, &deps, &n);
@@ -950,7 +950,7 @@ class OffloadStep {
         return cudaSuccess;
     }
     static cudaError_t set_tails(cudaStream_t s, std::vector<cudaGraphNode_t> nodes) {
-        #if CUDART_VERSION >= 13000
+#if CUDART_VERSION >= 13000
         return cudaStreamUpdateCaptureDependencies(s, nodes.data(), nullptr, nodes.size(), cudaStreamSetCaptureDependencies);
 #else
         return cudaStreamUpdateCaptureDependencies(s, nodes.data(), nodes.size(), cudaStreamSetCaptureDependencies);

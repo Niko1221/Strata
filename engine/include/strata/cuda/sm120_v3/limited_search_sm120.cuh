@@ -1,4 +1,3 @@
-#include <cmath>
 #pragma once
 // limited_search_sm120.cuh — exact top-k over cached index keys, with a limit of visible entries per token and forced entries, for sm_120a.
 //
@@ -1053,7 +1052,7 @@ __global__ __maxnreg__(64) void select_kernel(Args a) {
     // Very many entries around the cut: all blocks count their scores again in kFine steps. The work is claimed batch by batch, and a block only waits for
     // batches that running blocks have claimed, so calls in other streams cannot block it.
     // SPLIT: always. On the way the scores that can lie on either side of the cut are replaced by those of the complete keys, the others by +-infinity.
-    const bool split = kSplit ? n > a.k : STRATA_SM120_V3_EXPECT(sm.near > kLight && sm.hi - sm.lo > 16.0f * margin && sm.hi < INFINITY && sm.lo > -INFINITY, 0);
+    const bool split = kSplit ? n > a.k : STRATA_V3_UNLIKELY(sm.near > kLight && sm.hi - sm.lo > 16.0f * margin && sm.hi < INFINITY && sm.lo > -INFINITY);
     if (split) {
         const float lo = sm.lo, up_to = sm.hi, up = static_cast<float>(kFine - 1) / (up_to - lo);
         const auto fine_of = [&](float s) { return min(max(round_to_int((s - lo) * up), 0), kFine - 1); };
@@ -1230,7 +1229,7 @@ __global__ __maxnreg__(64) void select_kernel(Args a) {
     }
 
     const float lo = sm.lo, hi = sm.hi;
-    const bool light = STRATA_SM120_V3_EXPECT(sm.near <= kLight && (sm.near == 0u || (hi < INFINITY && lo > -INFINITY)), 1);
+    const bool light = STRATA_V3_LIKELY(sm.near <= kLight && (sm.near == 0u || (hi < INFINITY && lo > -INFINITY)));
     u32 own_n = 0u, turn = 0u;  // certain entries of this block so far
 #pragma unroll 1
     for (int first = ticket < share ? kPiece * ticket : n; first < n; first += share * kBatch) {  // first entry of the block in this pass
@@ -1441,7 +1440,7 @@ __global__ __maxnreg__(64) void select_kernel(Args a) {
         const u32 above = sm.taken_n, left = need - above;
         rank_close(sm, close, tolerance);
         __syncthreads();
-        if (STRATA_SM120_V3_EXPECT(sm.unclear != 0u, 0)) {
+        if (STRATA_V3_UNLIKELY(sm.unclear != 0u)) {
             // Two of them are closer than the pairs can tell: FP64 for all of them
             for (int i = tid; i < close; i += kSelectThreads) sm.pair[i].x = sm.close[sm.edge[i]].x;
             __syncthreads();

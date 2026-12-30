@@ -16374,7 +16374,8 @@ def hy4_gguf_fetch(a, name: str, folder: Path, own: bool, *, build: str | None =
     dst = folder / name
     size, sha = hy4_gguf.pins()[name]
     is_comp = name in hy4_gguf.COMPANION_FILES or name in (hy4_gguf.GSQ_RCO_DFLY_FILE, hy4_gguf.VISION_FILE)
-    is_gsq_engram = name == hy4_gguf.GSQ_RCO_ENGRAM_FILE
+    is_gsq_engram = name in (hy4_gguf.GSQ_RCO_ENGRAM_FILE, hy4_gguf.GSQ_RCO_ENGRAM_IQ4_FILE)
+    gsq_eq = "iq4_nl" if name == hy4_gguf.GSQ_RCO_ENGRAM_IQ4_FILE else "bf16"
     is_s2 = hy4_gguf.is_shard2_name(name)
     if name == hy4_gguf.VISION_FILE and not dst.is_file():
         legacy_vis = folder / hy4_gguf.VISION_BF16_FILE
@@ -16383,9 +16384,10 @@ def hy4_gguf_fetch(a, name: str, folder: Path, own: bool, *, build: str | None =
             return legacy_vis
     if is_gsq_engram and not own:
         try:
-            deduped = hy4_gguf.deduplicate_gsq_engram(folder, verify=True, expected_bytes=size, expected_sha256=sha)
+            deduped = hy4_gguf.deduplicate_gsq_engram(folder, verify=True, expected_bytes=size, expected_sha256=sha, engram_quant=gsq_eq)
             if deduped is not None and dst.is_file():
-                ok(f"{name} ready (shared Hy4.1 BF16 Engram verified)")
+                label_eq = "IQ4_NL (33.2 GiB)" if gsq_eq == "iq4_nl" else "BF16"
+                ok(f"{name} ready (shared Hy4.1 {label_eq} Engram verified)")
                 return dst
         except ValueError as exc:
             fail(str(exc), "delete or move the corrupted/incompatible Engram file and retry")
@@ -16467,8 +16469,21 @@ def install_hy4_flash_gguf(a, family, model, gpu, hip, amd, cuda_tk, multi, port
     if not gpu or (not unified and not float(gpu.get("vram_gb") or 0)):
         fail(hy4_gguf.ENGINE_NOTE + " This computer has no usable GPU.", "pick another model, or use a computer with a supported GPU")
     multi = () if isinstance(multi, bool) or multi is None else multi
-    if len(multi) >= 2 or (getattr(a, "gpus", None) and len(str(a.gpus).split(",")) > 1):
-        warn("Hy4.1-Flash GGUF uses one card by default: the first one is used")
+    multi_cards = _multi_gpu_cards(multi, gpu, hip, amd) if not unified else []
+    selected_gpus = [int(gpu.get("index") or 0)]
+    if len(multi_cards) >= 2:
+        main_idx = int(gpu.get("index") or 0)
+        peers = [int(c.get("index") or 0) for c in multi_cards if int(c.get("index") or 0) != main_idx]
+        if peers:
+            selected_gpus = [main_idx, peers[0]]
+            if len(multi_cards) > 2:
+                warn("Hy4.1-Flash GGUF uses up to two GPUs (primary + peer): using the main card and first helper")
+            else:
+                ok(f"GPUs: primary GPU {selected_gpus[0]} + peer GPU {selected_gpus[1]} (peer expert/dense tier)")
+    elif getattr(a, "gpus", None) and len(str(a.gpus).split(",")) > 1:
+        parsed_g = [int(x.strip()) for x in str(a.gpus).split(",") if x.strip().isdigit()]
+        if len(parsed_g) >= 2:
+            selected_gpus = parsed_g[:2]
     vision_req = a.vision not in ("no", "none")
     own = bool(getattr(a, "gguf_dir", None))
     folder = hy4_folder(a)
@@ -16477,17 +16492,34 @@ def install_hy4_flash_gguf(a, family, model, gpu, hip, amd, cuda_tk, multi, port
     fit = hy4_gguf.fit_words(model, ram_total, vram_total, unified=unified)
     if fit["text"]:
         warn(fit["text"])
+    engram_quant = "bf16"
     if is_gsq:
-        shard2_present = hy4_gguf.find_existing_gsq_engram(folder, verify=False) is not None
+        raw_eq = getattr(a, "engram_quant", None)
+        if raw_eq:
+            engram_quant = hy4_gguf.normalize_engram_quant(raw_eq)
+        elif own:
+            if (hy4_gguf.find_existing_gsq_engram(folder, verify=False, engram_quant="bf16") is None
+                    and hy4_gguf.find_existing_gsq_engram(folder, verify=False, engram_quant="iq4_nl") is not None):
+                engram_quant = "iq4_nl"
+        elif not a.yes:
+            say()
+            say("  Engram table precision (shared across all GSQ-RCO builds, downloaded once):")
+            say(f"  1) BF16 Engram ({hy4_gguf.GSQ_RCO_ENGRAM_GB:.1f} GB / {hy4_gguf.GSQ_RCO_ENGRAM_GIB:.1f} GiB) - full precision   (default)")
+            say(f"  2) IQ4_NL Engram ({hy4_gguf.GSQ_RCO_ENGRAM_IQ4_GB:.1f} GB / {hy4_gguf.GSQ_RCO_ENGRAM_IQ4_GIB:.1f} GiB) - saves ~91 GB download & RAM/SSD")
+            pick_eq = ask("Which Engram?", ["1", "2"], "1", a.yes)
+            engram_quant = "iq4_nl" if pick_eq == "2" else "bf16"
+        engram_file_name = hy4_gguf.gsq_engram_spec(engram_quant)[0]
+        shard2_present = hy4_gguf.find_existing_gsq_engram(folder, verify=False, engram_quant=engram_quant) is not None
     else:
+        engram_file_name = None
         eb, es = hy4_gguf.engram_pin_of(model)
         shard2_present = hy4_gguf.find_existing_shard2(folder, verify=False, expected_bytes=eb, expected_sha256=es) is not None
     dfly_req = getattr(a, "drafter", None) not in ("off", "mtp") and getattr(a, "mtp", None) != "off"
-    files = hy4_gguf.files_of(model, vision_req, dfly=dfly_req, shard2_present=False)
+    files = hy4_gguf.files_of(model, vision_req, dfly=dfly_req, shard2_present=False, engram_quant=engram_quant)
     left = 0.0
     if not own:
         for n in files:
-            if (hy4_gguf.is_shard2_name(n) or n == hy4_gguf.GSQ_RCO_ENGRAM_FILE) and shard2_present:
+            if (hy4_gguf.is_shard2_name(n) or n in (hy4_gguf.GSQ_RCO_ENGRAM_FILE, hy4_gguf.GSQ_RCO_ENGRAM_IQ4_FILE)) and shard2_present:
                 continue
             p = folder / n
             if not (p.is_file() and p.stat().st_size == hy4_gguf.size_of(n) and not p.with_name(p.name + ".part").exists()):
@@ -16497,7 +16529,7 @@ def install_hy4_flash_gguf(a, family, model, gpu, hip, amd, cuda_tk, multi, port
     left += 40.0                                       # the prepared pack beside the model data (dense weights, the expert index, the tokenizer)
     if free_gb(folder) < left:
         fail(f"not enough free disk space in {folder}: need ~{left:.0f} GB, {free_gb(folder):.0f} GB free", "use --data-dir on a bigger drive")
-    ok(f"download: {hy4_gguf.download_gb(model, vision_req, dfly=dfly_req, shard2_present=shard2_present):.0f} GB in {folder} ({max(0.0, left - 40.0):.0f} GB still to fetch)")
+    ok(f"download: {hy4_gguf.download_gb(model, vision_req, dfly=dfly_req, shard2_present=shard2_present, engram_quant=engram_quant):.0f} GB in {folder} ({max(0.0, left - 40.0):.0f} GB still to fetch)")
 
     step(3, "Python packages")
     pip_install(runtime_packages(), "numpy, jinja2, regex, pyyaml, tqdm, requests, cmake, ninja, pillow, psutil, textual (the screens)")
@@ -16508,8 +16540,11 @@ def install_hy4_flash_gguf(a, family, model, gpu, hip, amd, cuda_tk, multi, port
     llama, eng, meta, lib_dirs, gpu, _vision = engine_step(a, gpu, hip, amd, cuda_tk, "none")
     if meta.get("component") == "missing":
         fail("no Strata Hy4.1-Flash engine is installed yet", "update the engine (the app: Settings, Engine; the Terminal: strata update), then set this model up again")
+    hy4_gguf_exe_name = "strata-hy4-gguf.exe" if os.name == "nt" else "strata-hy4-gguf"
     hy4_exe_name = "strata-hy4.exe" if os.name == "nt" else "strata-hy4"
-    engine_program = Path(eng) / hy4_exe_name
+    engine_program = Path(eng) / hy4_gguf_exe_name
+    if not engine_program.is_file():
+        engine_program = Path(eng) / hy4_exe_name
     if not engine_program.is_file():
         engine_program = Path(eng) / EXE
     why = hy4_flash.gguf_refusal(engine_program) if engine_program.is_file() else None
@@ -16520,7 +16555,7 @@ def install_hy4_flash_gguf(a, family, model, gpu, hip, amd, cuda_tk, multi, port
     step(5, f"downloading {fam['title']} {model}")
     paths = {n: hy4_gguf_fetch(a, n, folder, own, build=model) for n in files}
     first = paths[hy4_gguf.first_shard_name(model)]
-    engram_local = paths.get(hy4_gguf.GSQ_RCO_ENGRAM_FILE) if is_gsq else None
+    engram_local = paths.get(engram_file_name) if (is_gsq and engram_file_name) else None
     ok(f"model file: {first}")
     if engram_local is not None:
         ok(f"Engram file: {engram_local}")
@@ -16541,7 +16576,26 @@ def install_hy4_flash_gguf(a, family, model, gpu, hip, amd, cuda_tk, multi, port
     vision_active = vision_req and (vision_local is not None)
     vmode = a.vision if getattr(a, "vision", None) in ("cpu", "gpu") else hy4_gguf.default_vision_mode(vram_total, unified=unified)
     dfly_local = hy4_gguf.find_local_dfly(folder, exclude=first, prefer=hy4_gguf.dfly_file_of(model))
-    vendor = "apple" if sys.platform == "darwin" else ("amd" if (hip or amd) else ("intel" if getattr(a, "backend", None) == "sycl" else str(gpu.get("vendor") or "nvidia")))
+    # #12308: Derive vendor strictly from the SELECTED GPU + `hip` (never from `bool(amd)`, which is truthy
+    # on any Linux machine with an unused Ryzen Radeon iGPU alongside NVIDIA RTX 5090/5080 cards!).
+    def _hy4_card_vendor(g: dict) -> str:
+        if sys.platform == "darwin":
+            return "apple"
+        if getattr(a, "backend", None) == "sycl":
+            return "intel"
+        explicit = str(g.get("vendor") or "").strip().lower()
+        if explicit in ("nvidia", "amd", "intel", "apple"):
+            return explicit
+        gname = str(g.get("name") or "").lower()
+        if "nvidia" in gname or "geforce" in gname or "rtx" in gname or "gtx" in gname or "quadro" in gname or "tesla" in gname:
+            return "nvidia"
+        if hip or "radeon" in gname or "amd" in gname or "instinct" in gname:
+            return "amd"
+        if "intel" in gname or "arc" in gname:
+            return "intel"
+        return "nvidia"
+
+    vendor = _hy4_card_vendor(gpu)
     s = LS.LaunchSettings(family="hy4-flash", model=model, model_path=str(first),
                           engram_path=str(engram_local) if engram_local is not None else None,
                           pack_path=str(pack), data_dir=str(data),
@@ -16549,23 +16603,37 @@ def install_hy4_flash_gguf(a, family, model, gpu, hip, amd, cuda_tk, multi, port
                           vision=(vmode if vision_active else "off"),
                           kv=a.kv if getattr(a, "kv", None) in hy4_gguf.KV_CHOICES else None,
                           dfly_model=str(dfly_local) if dfly_local and getattr(a, "drafter", None) != "off" and getattr(a, "mtp", None) != "off" else None,
-                          gpus=[int(gpu.get("index") or 0)], engine_path=str(engine_program))
+                          gpus=selected_gpus, engine_path=str(engine_program))
     if getattr(a, "kv", None) and s.kv is None:
         warn(f"--kv {a.kv} is not a Hy4-Flash format (int8 or fp16): the engine's default is used")
     if getattr(a, "mtp", None) == "off" or getattr(a, "drafter", None) == "off":
         s.mtp, s.drafting, s.dfly_model = "off", "off", None
     elif getattr(a, "mtp", None) == "on" or getattr(a, "drafter", None) == "mtp":
         s.mtp, s.drafting = "on", "mtp"
-    card = {"vendor": vendor, "index": int(gpu.get("index") or 0), "name": gpu_name(gpu), "vram_gb": vram_total,
-            "driver": True, "uma": unified, **({"unified_gb": ram_total} if unified else {})}
+    usable_cards: list[dict] = []
+    seen_idx: set[int] = set()
+    for cg in ([gpu] + list(multi_cards)):
+        cidx = int(cg.get("index") or 0)
+        if cidx in seen_idx:
+            continue
+        seen_idx.add(cidx)
+        c_vram = float(cg.get("vram_gb") or 0)
+        c_dict = {"vendor": _hy4_card_vendor(cg), "index": cidx, "name": gpu_name(cg), "vram_gb": c_vram,
+                  "driver": True, "uma": unified, **({"unified_gb": ram_total} if unified else {})}
+        if cg.get("own_strata_vram_gb"):
+            c_dict["own_strata_vram_gb"] = float(cg["own_strata_vram_gb"])
+        usable_cards.append(c_dict)
+    # If --gpus named a peer index not in multi_cards, keep single-card fallback cleanly if absent.
+    if len(s.gpus) == 2 and not any(c["index"] == s.gpus[1] for c in usable_cards):
+        s.gpus = [s.gpus[0]]
     try:
-        hy4_flash.defaults(s, types.SimpleNamespace(usable_gpus=[card], engine_vendor=vendor), ROOT)
+        hy4_flash.defaults(s, types.SimpleNamespace(usable_gpus=usable_cards, engine_vendor=vendor), ROOT)
         cfg = hy4_flash.config(s, ROOT)
     except ValueError as e:
         fail(str(e))
     ok(f"context: {s.context:,} tokens; K/V {s.kv}; drafting {s.drafting}; pictures {s.vision}; expert pool {s.expert_vram} GiB")
     cfg.update({"exe": engine_exe(eng), "model_name": tag, "port": port, "log": str(home() / f"strata-{tag}.log"), "lib_dirs": lib_dirs,
-                "hy4_gguf_build": model})
+                "hy4_gguf_build": model, **({"hy4_engram_quant": engram_quant} if is_gsq else {})})
     if a.host:
         cfg["host"] = a.host
     if a.api_key:
@@ -19010,6 +19078,8 @@ def main() -> int:
     ap.add_argument("--kv", choices=["int8", "q4_0", "k8v4", "fp16", "fp8", "k8v8", "bf16", "q8_0", "auto", "q5_0", "q4_1", "nvfp4"],
                     help="KV cache precision above 8K context: int8 (default), q4_0 (half the memory, a little less "
                          "precise) k8v4 (hybrid: INT8 K + 4-bit V, 816 B/cell) or fp16 (16-bit, twice the memory of int8)")
+    ap.add_argument("--engram-quant", choices=["bf16", "iq4_nl"], default=None,
+                    help="Hy4.1-Flash GSQ-RCO Engram table precision: bf16 (126.7 GB, default) or iq4_nl (35.6 GB / 33.2 GiB, saves ~91 GB download & RAM)")
     ap.add_argument("--vision", choices=["yes", "no", "none", "gpu", "cpu"],
                     help="let the model read images (on by default where the model can; yes = the best reader for this card: NemoChonk uses CPU "
                          "under 40 GB discrete and GPU on 40 GB+ / unified memory; other models use CPU under 24 GB; gpu / cpu = that reader; no = text only)")
