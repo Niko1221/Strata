@@ -1598,6 +1598,74 @@ struct BatchMultiItem {
     int32_t cnt;  // 1..4
 };
 
+// The native MXFP4 input is already in model order. Keep the same 16
+// products per lane, FP32 scale after the dot, and SG16 reduction as step_lc.
+template <int N, int Rows, int Count>
+inline void mx4_rows(sycl::sub_group sg, int row, const uint8_t* weights, const float* const* x, float* const* y) {
+    constexpr int K = N == 4096 ? 768 : 4096;
+    constexpr int Tile = Count == 1 ? Rows : 1;
+    const int lane = static_cast<int>(sg.get_local_linear_id());
+    for (int base = row; base < row + Rows; base += Tile) {
+        float sums[Tile][Count] = {};
+#pragma unroll 1
+        for (int block = 0; block < K / 256; ++block) {
+            const int col = block * 256 + lane * 16;
+            float a[Count][16];
+#pragma unroll
+            for (int c = 0; c < Count; ++c) ld_x16(x[c] + col, a[c]);
+#pragma unroll
+            for (int r = 0; r < Tile; ++r) {
+                const int p = (base + r) * K + col;
+                const auto bits = *reinterpret_cast<const sycl::uint2*>(weights + p / 2);
+                const unsigned e = weights[N * K / 2 + p / 32];
+                // ue8m0(e) * 2^14, including the overflow to +inf.
+                const float scale = sycl::bit_cast<float>(sycl::min(e + 14u, 255u) << 23);
+                float dot[Count] = {};
+#pragma unroll
+                for (int j = 0; j < 16; ++j) {
+                    const uint32_t v = bits[j >> 3] >> (4 * (j & 7));
+                    const uint16_t h = static_cast<uint16_t>(((v & 7u) << 9) | ((v & 8u) << 12));
+                    const float w = static_cast<float>(sycl::bit_cast<sycl::half>(h));
+#pragma unroll
+                    for (int c = 0; c < Count; ++c) dot[c] += w * a[c][j];
+                }
+#pragma unroll
+                for (int c = 0; c < Count; ++c) sums[r][c] += dot[c] * scale;
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < Tile; ++r) {
+#pragma unroll
+            for (int c = 0; c < Count; ++c) {
+                const float v = sycl::reduce_over_group(sg, sums[r][c], sycl::plus<float>());
+                if (lane == 0) y[c][base + r] = v;
+            }
+        }
+    }
+}
+
+template <int N, int Rows, typename Item>
+inline void mx4_experts(sycl::queue& q, const Item* items, int count) {
+    constexpr int groups = N / Rows;
+    static_assert((N == 4096 || N == 768) && groups * 16 % 64 == 0);
+    q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(count) * groups * 16, 64), [=](sycl::nd_item<1> it) NCSY_SG16 {
+        const int group = static_cast<int>(it.get_global_id(0)) >> 4;
+        const int row = (group % groups) * Rows;
+        const auto& item = items[group / groups];
+        const auto sg = it.get_sub_group();
+        if constexpr (std::is_same_v<Item, MultiItem>) {
+            mx4_rows<N, Rows, 1>(sg, row, item.W, &item.x, &item.y);
+        } else {
+            switch (item.cnt) {
+                case 1: mx4_rows<N, Rows, 1>(sg, row, item.W, item.x, item.y); break;
+                case 2: mx4_rows<N, Rows, 2>(sg, row, item.W, item.x, item.y); break;
+                case 3: mx4_rows<N, Rows, 3>(sg, row, item.W, item.x, item.y); break;
+                case 4: mx4_rows<N, Rows, 4>(sg, row, item.W, item.x, item.y); break;
+            }
+        }
+    });
+}
+
 // Decode each weight block once for all rows using this expert. Change
 // only the address calculation for four-channel storage. A repeated expert
 // must keep the batch product and accumulation in the same expression.

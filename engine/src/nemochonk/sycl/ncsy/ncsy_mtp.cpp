@@ -165,9 +165,11 @@ void mtp_step_body(Engine& E, const float* h_in, float* h_out, MtpProxyResult* d
     if (m.down.fwht) fwht128(E.q, m.x_sc, static_cast<size_t>(D / 128));
     gemv(E.q, m.down.code, m.down.dev, 768, D, m.x_sc, m.zin, 1, E.e8p);
     mtp_prep_items(E.q, m.idx_d, m.d_exp, m.items_d, m.zin, m.h_exp, m.eo, m.topk);
-    gemv_multi(E.q, m.items_d, m.topk, 4096, 768, E.e8p);
+    if (m.bmg_mx4) mx4_experts<4096, 2>(E.q, m.items_d, m.topk);
+    else gemv_multi(E.q, m.items_d, m.topk, 4096, 768, E.e8p);
     relu2(E.q, m.h_exp, static_cast<size_t>(m.topk) * 4096);
-    gemv_multi(E.q, m.items_d + m.topk, m.topk, 768, 4096, E.e8p);
+    if (m.bmg_mx4) mx4_experts<768, 4>(E.q, m.items_d + m.topk, m.topk);
+    else gemv_multi(E.q, m.items_d + m.topk, m.topk, 768, 4096, E.e8p);
     mtp_combine_rms(E.q, m.eo, m.wts, m.zn, 1, m.topk, 1e-5f);
     if (m.up.fwht) fwht128(E.q, m.zn, 768 / 128);
     gemv(E.q, m.up.code, m.up.dev, D, 768, m.zn, m.routed_out, 1, E.e8p);
@@ -297,6 +299,9 @@ bool mtp_load(Engine& E, const std::string& dmtp5_path) {
         for (size_t k = 0; k < keep.size(); ++k) {
             const int e = keep[k];
             const ncx::Expert& x = pk.experts[static_cast<size_t>(e)];
+            constexpr size_t matrix = 4096u * 768u / 32u * 17u;
+            if ((x.w2off & 7u) || x.w2off < matrix || x.w2off > x.bytes || x.bytes - x.w2off < matrix)
+                m.bmg_mx4 = false;
             hb.resize(x.bytes);
             if (!pk.pread_all(hb.data(), x.off, x.bytes)) { std::fprintf(stderr, "[ncsy] dmtp5 hot expert read failed\n"); return false; }
             E.q.memcpy(m.d_sec4 + offs[k], hb.data(), x.bytes).wait();
@@ -304,6 +309,7 @@ bool mtp_load(Engine& E, const std::string& dmtp5_path) {
             h_mask[static_cast<size_t>(e)] = 1;
         }
         n_loaded_exp = static_cast<int>(keep.size());
+        if (n_loaded_exp < m.topk) m.bmg_mx4 = false;
         m.d_res_mask = E.dalloc<uint8_t>(512);
         m.d_exp = E.dalloc<ExpDev>(512);
         E.q.memcpy(m.d_res_mask, h_mask.data(), 512);

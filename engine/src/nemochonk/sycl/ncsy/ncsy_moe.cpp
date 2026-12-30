@@ -219,6 +219,8 @@ void Engine::moe_early_finish(int lid, int Tn) {
                 iq_esimd_moe_multi(q, c2, items_d + 10, ngpu, 768, 4096, iq_qraw, false, iq_tbl);
             } else {
                 uint32_t m1 = 0, m2 = 0;
+                bool mx1 = bmg_mx4, mx2 = bmg_mx4;
+                const int second = bmg_mx4 ? ngpu : 10;
                 for (int k = 0; k < ngpu; ++k) {
                     const int j = ord_gpu[k];
                     const int ei = slot * 512 + idx_h[j];
@@ -227,18 +229,36 @@ void Engine::moe_early_finish(int lid, int Tn) {
                     if (!slab) throw std::runtime_error("null expert slab on GPU dispatch (ei=" + std::to_string(ei) + ")");
                     if ((e.flags & 1) && e.w1_code != C_MXFP4) m1 |= 1u << k;
                     if ((e.flags & 2) && e.w2_code != C_MXFP4) m2 |= 1u << k;
+                    mx1 &= e.w1_code == C_MXFP4;
+                    mx2 &= e.w2_code == C_MXFP4;
                     ih[k] = MultiItem{slab, xin10 + k * 768, h10 + k * 4096, e.w1_code, 0};
-                    ih[10 + k] = MultiItem{slab + e.w2_off, h10 + k * 4096, eo + static_cast<size_t>(j) * 768, e.w2_code, 0};
+                    ih[second + k] = MultiItem{slab + e.w2_off, h10 + k * 4096, eo + static_cast<size_t>(j) * 768, e.w2_code, 0};
                 }
-                sycl::event ev_it1 = q.memcpy(items_d, ih, static_cast<size_t>(ngpu) * sizeof(MultiItem));
-                sycl::event ev_it2 = q.memcpy(items_d + 10, ih + 10, static_cast<size_t>(ngpu) * sizeof(MultiItem));
-                q.ext_oneapi_submit_barrier({ev_it1, ev_it2});
-                replicate_row(q, zin, xin10, ngpu, 768);
-                fwht128(q, xin10, static_cast<size_t>(ngpu) * 6, m1, 6);
-                gemv_multi(q, items_d, ngpu, 4096, 768, e8p);
+                if (mx1) {
+                    for (int k = 0; k < ngpu; ++k) ih[k].x = zin;
+                }
+                if (bmg_mx4) {
+                    sycl::event ev_it = q.memcpy(items_d, ih, 2 * ngpu * sizeof(MultiItem));
+                    q.ext_oneapi_submit_barrier({ev_it});
+                } else {
+                    sycl::event ev_it1 = q.memcpy(items_d, ih, static_cast<size_t>(ngpu) * sizeof(MultiItem));
+                    sycl::event ev_it2 = q.memcpy(items_d + 10, ih + 10, static_cast<size_t>(ngpu) * sizeof(MultiItem));
+                    q.ext_oneapi_submit_barrier({ev_it1, ev_it2});
+                }
+                if (mx1) {
+                    mx4_experts<4096, 2>(q, items_d, ngpu);
+                } else {
+                    replicate_row(q, zin, xin10, ngpu, 768);
+                    fwht128(q, xin10, static_cast<size_t>(ngpu) * 6, m1, 6);
+                    gemv_multi(q, items_d, ngpu, 4096, 768, e8p);
+                }
                 relu2(q, h10, static_cast<size_t>(ngpu) * 4096);
-                fwht128(q, h10, static_cast<size_t>(ngpu) * 32, m2, 32);
-                gemv_multi(q, items_d + 10, ngpu, 768, 4096, e8p);
+                if (mx2) {
+                    mx4_experts<768, 4>(q, items_d + ngpu, ngpu);
+                } else {
+                    fwht128(q, h10, static_cast<size_t>(ngpu) * 32, m2, 32);
+                    gemv_multi(q, items_d + second, ngpu, 768, 4096, e8p);
+                }
             }
         }
     } else if (ngpu > 0 || novf > 0) {
@@ -255,7 +275,8 @@ void Engine::moe_early_finish(int lid, int Tn) {
         int seen_ei[80], nu_gpu = 0, nu_ovf = 0;
         auto append_item = [&](int base_off, int& nu, int ei, const uint8_t* slab, int p) {
             const ExpertEntry& e = ents[ei];
-            const float* xp1 = is_gguf ? (zin + static_cast<size_t>(p / 10) * 768) : (xin10 + static_cast<size_t>(p) * 768);
+            const bool raw = is_gguf || (bmg_mx4 && e.w1_code == C_MXFP4);
+            const float* xp1 = raw ? (zin + static_cast<size_t>(p / 10) * 768) : (xin10 + static_cast<size_t>(p) * 768);
             f1h[p] = is_gguf ? 0 : (((e.flags & 1) && e.w1_code != C_MXFP4) ? 1 : 0);
             f2h[p] = is_gguf ? 0 : (((e.flags & 2) && e.w2_code != C_MXFP4) ? 1 : 0);
             for (int u = 0; u < nu; ++u) {
@@ -338,9 +359,25 @@ void Engine::moe_early_finish(int lid, int Tn) {
         }
 
         const int nu_tot = nu_gpu + nu_ovf;
-        sycl::event ev_bt1 = q.memcpy(bitems_d, bh, static_cast<size_t>(nu_tot) * sizeof(BatchMultiItem));
-        sycl::event ev_bt2 = q.memcpy(bitems_d + ntot, bh + ntot, static_cast<size_t>(nu_tot) * sizeof(BatchMultiItem));
-        q.ext_oneapi_submit_barrier({ev_bt1, ev_bt2});
+        // The resident and staged lists can have different codecs. Test
+        // each W1 launch and the combined W2 independently after dedup.
+        auto only_mx = [&](int start, int n) {
+            return bmg_mx4 && std::all_of(bh + start, bh + start + n,
+                                          [](const BatchMultiItem& item) { return item.code == C_MXFP4; });
+        };
+        const bool mx_hot = only_mx(0, nu_gpu);
+        const bool mx_cold = only_mx(nu_gpu, nu_ovf);
+        const bool mx_out = only_mx(ntot, nu_tot);
+        const int second = bmg_mx4 ? nu_tot : ntot;
+        if (bmg_mx4) {
+            if (nu_tot < ntot) std::memmove(bh + nu_tot, bh + ntot, nu_tot * sizeof(BatchMultiItem));
+            sycl::event ev_bt = q.memcpy(bitems_d, bh, 2 * nu_tot * sizeof(BatchMultiItem));
+            q.ext_oneapi_submit_barrier({ev_bt});
+        } else {
+            sycl::event ev_bt1 = q.memcpy(bitems_d, bh, static_cast<size_t>(nu_tot) * sizeof(BatchMultiItem));
+            sycl::event ev_bt2 = q.memcpy(bitems_d + ntot, bh + ntot, static_cast<size_t>(nu_tot) * sizeof(BatchMultiItem));
+            q.ext_oneapi_submit_barrier({ev_bt1, ev_bt2});
+        }
         if (is_gguf) {
             iq_quant_x(q, zin, Tn, 768, iq_qraw, nullptr, nullptr);
             if (nu_gpu > 0) iq_esimd_moe_batch(q, gg_c1, bitems_d, nu_gpu, nullptr, 4096, 768, zin, iq_qraw, iq_tbl);
@@ -353,18 +390,25 @@ void Engine::moe_early_finish(int lid, int Tn) {
             iq_relu2_quant_x(q, h10, ntot, 4096, iq_qraw, nullptr, nullptr);
             iq_esimd_moe_batch(q, gg_c2, bitems_d + ntot, nu_tot, nullptr, 768, 4096, h10, iq_qraw, iq_tbl);
         } else {
-            q.memcpy(rf1_d, f1h, static_cast<size_t>(ntot));
+            if (!mx_hot || !mx_cold) q.memcpy(rf1_d, f1h, static_cast<size_t>(ntot));
             q.memcpy(rf2_d, f2h, static_cast<size_t>(ntot));
-            fwht128_verify_in(q, zin, xin10, Tn, rf1_d);
-            if (nu_gpu > 0) gemv_multi_batch(q, bitems_d, nu_gpu, nullptr, 4096, 768, e8p);
+            if (!mx_hot || !mx_cold) fwht128_verify_in(q, zin, xin10, Tn, rf1_d);
+            auto first = [&](const BatchMultiItem* list, int n, bool mx) {
+                if (mx) mx4_experts<4096, 4>(q, list, n);
+                else gemv_multi_batch(q, list, n, nullptr, 4096, 768, e8p);
+            };
+            if (nu_gpu > 0) first(bitems_d, nu_gpu, mx_hot);
             if (nu_ovf > 0) {
                 sycl::event ev_st;
                 stage_slots(st, 0, &ev_st);
                 q.ext_oneapi_submit_barrier({ev_st});
-                gemv_multi_batch(q, bitems_d + nu_gpu, nu_ovf, nullptr, 4096, 768, e8p);
+                first(bitems_d + nu_gpu, nu_ovf, mx_cold);
             }
+            // The vectorized verify activation and scalar relu2 can round
+            // differently, even if all the transform flags are zero.
             fwht128_flagged_src<true>(q, h10, 4096, h10, ntot, 32, rf2_d);
-            gemv_multi_batch(q, bitems_d + ntot, nu_tot, nullptr, 768, 4096, e8p);
+            if (mx_out) mx4_experts<768, 2>(q, bitems_d + second, nu_tot);
+            else gemv_multi_batch(q, bitems_d + second, nu_tot, nullptr, 768, 4096, e8p);
         }
         if (nu_ovf > 0) {
             sycl::event ev_done = q.ext_oneapi_submit_barrier();

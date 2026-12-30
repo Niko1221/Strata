@@ -631,6 +631,8 @@ void Engine::load(const Opts& op) {
         std::string mtp_err;
         try {
             hfin_raw = dalloc<float>(static_cast<size_t>(CH) * D);
+            mtp.bmg_mx4 = bmg && !std::getenv("NCSY_OLD_MULTI") &&
+                          !std::getenv("NCSY_LCR1") && !std::getenv("NCSY_LCR2");
             mtp_ok = mtp_load(*this, o.dmtp5);
             if (!mtp_ok) mtp_err = "unsupported or invalid drafter pack";
         } catch (const std::exception& ex) {
@@ -1260,6 +1262,8 @@ void Engine::load(const Opts& op) {
             }
         }
     }
+    // Only dispatch the native MXFP4 products for validated, aligned slabs.
+    bmg_mx4 = native_bmg && pinned_grid;
     if (pinned_grid) {
         unsigned count = 0;
         auto pack = [&](uint8_t* weight, uint8_t& tag, int k) {
