@@ -94,7 +94,7 @@ static void ncx_ckpt_save(Engine& e, NcxCkpt& c, bool mtp_has_prev = true) {
     CK(cudaStreamSynchronize(e.st));
 }
 
-static void ncx_ckpt_restore(Engine& e, const NcxCkpt& c) {
+static void ncx_ckpt_restore(Engine& e, const NcxCkpt& c, int keep_tokens = -1) {
     size_t off = 0;
     for (auto& l : e.L) {
         if (l.mixer != 1) continue;
@@ -121,6 +121,9 @@ static void ncx_ckpt_restore(Engine& e, const NcxCkpt& c) {
     }
     CK(cudaStreamSynchronize(e.st));
     e.pos = (int)c.toks.size();
+    // Preserve KV needed by the incoming prompt when requested; otherwise release
+    // physical pages left mapped beyond the restored checkpoint position.
+    if (e.kv_elastic && !e.pp_on) e.trim_kv_for(std::max(e.pos, keep_tokens));
 }
 
 static size_t ncx_lcp(const std::vector<int>& a, const std::vector<int>& b, size_t lim) {
@@ -1015,7 +1018,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             std::printf("RESUME %d\n", reused);
         } else if (best) {
             if (conv_on && live.size() > best->toks.size() && (int)(live.size() - ncx_lcp(live, ids, live.size())) >= conv_min_tokens) park_live();
-            ncx_ckpt_restore(e, *best);
+            ncx_ckpt_restore(e, *best, (int)ids.size());
             reused = (int)best->toks.size();
             if (best->mtp_ok) {
                 have_prev = true;
@@ -1253,6 +1256,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             if (e.pp_on) e.pp_end();
             live.resize((size_t)o);
             prune();
+            if (e.kv_elastic) e.trim_kv_for(std::max(e.pos, (int)live.size()));
             std::printf("DONE 0 %d %.2f 0.00 stopped 0 0 %d 0 0\n", n, pp_ms, reused);
             std::fflush(stdout);
             continue;

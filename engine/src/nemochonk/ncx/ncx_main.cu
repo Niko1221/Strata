@@ -1150,6 +1150,7 @@ struct Engine {
     double peer_share0 = -1, vram_cap1_gib = 0;
     void setup_experts_peer();
     bool ensure_kv_for(int tokens);
+    size_t trim_kv_for(int keep_tokens);
     void shrink_hot_pool_for_kv(size_t want_free, const char* reason = "KV growth");
     void restore_hot_pool_after_kv(size_t target_bytes = 0);
     struct VisEvict { int slot; int g; uint64_t last; };
@@ -4877,8 +4878,7 @@ void Engine::shrink_hot_pool_for_kv(size_t want_free, const char* reason) {
 void Engine::restore_hot_pool_after_kv(size_t target_bytes) {
     if (!pool_elastic || tier.nhot_active >= tier.nhot) return;
     const size_t goal = target_bytes > 0 ? std::min(target_bytes, pool_arena.reserved_bytes()) : pool_arena.reserved_bytes();
-    if (goal <= pool_arena.mapped_bytes()) return;
-    const size_t mapped = pool_arena.grow_to(goal);
+    const size_t mapped = (goal > pool_arena.mapped_bytes()) ? pool_arena.grow_to(goal) : pool_arena.mapped_bytes();
     int nh = tier.nhot_active;
     while (nh < tier.nhot && tier.slot_off[(size_t)nh] + tier.slot_cap[(size_t)nh] <= mapped) ++nh;
     if (nh > tier.nhot_active) {
@@ -5449,6 +5449,62 @@ bool Engine::encode_image_elastic(NcxVision& vis, const float* chw, int h, int w
     }
     return false;
 }
+size_t Engine::trim_kv_for(int keep_tokens) {
+    if (!kv_elastic || pp_on || kv_arena.granule() == 0) return 0;
+    const size_t raw_keep = (size_t)std::max(pos, std::max(0, keep_tokens));
+    // Preserve the same +256 split-KV / indexer tile alignment margin as ensure_kv_for() when keeping live tokens.
+    const size_t safe_keep = raw_keep > 0 ? std::min<size_t>((size_t)max_ctx, raw_keep + 256u) : 0u;
+    const size_t before = kv_arena.mapped_bytes();
+    if (before == 0 || kv_arena.bytes_reclaimable(safe_keep) == 0) return 0;
+
+    // A checkpoint rewind can leave physical KV pages mapped beyond the restored position.
+    // Synchronize every stream before unmapping them, and return borrowed granules to the
+    // expert pool when the pool can accept them directly.
+    CK(cudaStreamSynchronize(st));
+    if (st2) CK(cudaStreamSynchronize(st2));
+    if (st3) CK(cudaStreamSynchronize(st3));
+    if (stc) CK(cudaStreamSynchronize(stc));
+    std::fill(promo_pending.begin(), promo_pending.end(), 0);
+    const size_t ret_before = kv_arena.returned_chunks();
+    if (pool_elastic && tier.nhot_active < tier.nhot &&
+        pool_arena.chunk_size() == pool_arena.granule()) {
+        kv_arena.shrink_with(safe_keep, [&](auto h) { return pool_arena.give_chunk(h); });
+    } else {
+        kv_arena.shrink(safe_keep);
+    }
+    const size_t after = kv_arena.mapped_bytes();
+#if defined(STRATA_USE_HIP)
+    if (before > 0 && after == 0 && kv_arena.rotate_vas()) {
+        const bool use_planar = sm120_kv_planar && (kv_type == NcKvType::Q8_0 || kv_type == NcKvType::FP8);
+        size_t ridx = 0;
+        for (auto& ly : L) {
+            if (ly.mixer != 2) continue;
+            Dsa& d = ly.dsa;
+            d.kc = kv_arena.region_va(ridx++);
+            d.vc = kv_arena.region_va(ridx++);
+            if (use_planar) {
+                d.ks = kv_arena.region_va(ridx++);
+                d.vs = kv_arena.region_va(ridx++);
+            }
+            d.ikc = (bf16*)kv_arena.region_va(ridx++);
+            if (sm120_idx_on) d.ikc_f16 = kv_arena.region_va(ridx++);
+        }
+        for (auto& g : seg_graphs) (void)cudaGraphExecDestroy(g.second);
+        seg_graphs.clear();
+    }
+#endif
+    const size_t freed = before - after;
+    if (freed > 0) {
+        const size_t returned = kv_arena.returned_chunks() - ret_before;
+        kv_logged = after;
+        std::fprintf(stderr, "[kv] elastic trim: pos %d (keep %zu) freed %.3f GiB (mapped %.3f -> %.3f GiB, returned %zu chunks)\n",
+                     pos, safe_keep, freed / 1073741824.0, before / 1073741824.0, after / 1073741824.0, returned);
+        restore_hot_pool_after_kv();
+        if (sm120_overlap_on) refresh_sm120_overlap_tables();
+    }
+    return freed;
+}
+
 bool Engine::ensure_kv_for(int tokens) {
     if (!kv_elastic) return true;
     // Small margin covers split-KV / indexer tile alignment past the last valid position without overshooting max_ctx.
