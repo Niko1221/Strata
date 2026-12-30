@@ -339,6 +339,19 @@ void test_sm100_w4a4_defense_in_depth_and_invalid_inputs() {
     CHECK(!plan_prefill_dispatch(r).valid);
 }
 
+void test_required_qwen4_operations() {
+    const auto layers = make_layers(false);
+    const auto provider = cuda_contract(120, 170);
+    CHECK(make_engine(provider, layers, {}).ok());
+    for (const auto op : backends::kAllOperations) {
+        auto missing = provider;
+        missing.operations[static_cast<std::size_t>(op)].supported = false;
+        CHECK(missing.consistent());
+        const auto compiled = make_engine(missing, layers, {});
+        CHECK(!compiled.ok() && compiled.error == execution::BuildError::backend_mismatch);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -346,6 +359,7 @@ int main() {
     test_qsa_unified_dispatch_no_shadowing();
     test_all_exec_modes_and_dense_fp4_and_batch_width();
     test_sm100_w4a4_defense_in_depth_and_invalid_inputs();
+    test_required_qwen4_operations();
     std::printf("prefill_dispatch_plan_test: %d checks passed\n", g_pass);
     return 0;
 }
