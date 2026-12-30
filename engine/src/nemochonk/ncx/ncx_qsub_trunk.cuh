@@ -694,20 +694,27 @@ static void pp_qsub_launch_code(const uint8_t* raw, const uint8_t* hi, const uin
 template <typename OutT>
 static void pp_qsub_dispatch(int code, const uint8_t* raw, const uint8_t* hi, const uint16_t* sd, const uint32_t* su,
                              const __nv_bfloat16* x, int M, int N, int K, bool fwht, bool act, float cs, OutT* y, cudaStream_t st) {
-    const long long items = (long long)M * (K / 128);
-    const unsigned blocks = (unsigned)std::min<long long>((items + 7) / 8, 1 << 20);
-    if (g_pp_x16) {
-        if (act) pptrunk::k_pp_xq<true, true><<<blocks, 256, 0, st>>>(x, M, K, fwht ? 1 : 0, cs, g_pp_ah, g_pp_al, g_pp_xs);
-        else pptrunk::k_pp_xq<true, false><<<blocks, 256, 0, st>>>(x, M, K, fwht ? 1 : 0, cs, g_pp_ah, g_pp_al, g_pp_xs);
-        if (code == DC_S4) pp_qsub_launch_code<DC_S4, true, OutT>(raw, hi, sd, su, M, N, K, y, st);
-        else if (code == DC_S3) pp_qsub_launch_code<DC_S3, true, OutT>(raw, hi, sd, su, M, N, K, y, st);
-        else if (code == DC_MX) pp_qsub_launch_code<DC_MX, true, OutT>(raw, hi, sd, su, M, N, K, y, st);
-    } else {
-        if (act) pptrunk::k_pp_xq<false, true><<<blocks, 256, 0, st>>>(x, M, K, fwht ? 1 : 0, cs, g_pp_ah, g_pp_al, g_pp_xs);
-        else pptrunk::k_pp_xq<false, false><<<blocks, 256, 0, st>>>(x, M, K, fwht ? 1 : 0, cs, g_pp_ah, g_pp_al, g_pp_xs);
-        if (code == DC_S4) pp_qsub_launch_code<DC_S4, false, OutT>(raw, hi, sd, su, M, N, K, y, st);
-        else if (code == DC_S3) pp_qsub_launch_code<DC_S3, false, OutT>(raw, hi, sd, su, M, N, K, y, st);
-        else if (code == DC_MX) pp_qsub_launch_code<DC_MX, false, OutT>(raw, hi, sd, su, M, N, K, y, st);
+    if (!g_pp_ah || g_pp_rows == 0) return;
+    const int step = (int)g_pp_rows;
+    for (int m0 = 0; m0 < M; m0 += step) {
+        const int mc = std::min(step, M - m0);
+        const __nv_bfloat16* xm = x + (size_t)m0 * K;
+        OutT* ym = y + (size_t)m0 * N;
+        const long long items = (long long)mc * (K / 128);
+        const unsigned blocks = (unsigned)std::min<long long>((items + 7) / 8, 1 << 20);
+        if (g_pp_x16) {
+            if (act) pptrunk::k_pp_xq<true, true><<<blocks, 256, 0, st>>>(xm, mc, K, fwht ? 1 : 0, cs, g_pp_ah, g_pp_al, g_pp_xs);
+            else pptrunk::k_pp_xq<true, false><<<blocks, 256, 0, st>>>(xm, mc, K, fwht ? 1 : 0, cs, g_pp_ah, g_pp_al, g_pp_xs);
+            if (code == DC_S4) pp_qsub_launch_code<DC_S4, true, OutT>(raw, hi, sd, su, mc, N, K, ym, st);
+            else if (code == DC_S3) pp_qsub_launch_code<DC_S3, true, OutT>(raw, hi, sd, su, mc, N, K, ym, st);
+            else if (code == DC_MX) pp_qsub_launch_code<DC_MX, true, OutT>(raw, hi, sd, su, mc, N, K, ym, st);
+        } else {
+            if (act) pptrunk::k_pp_xq<false, true><<<blocks, 256, 0, st>>>(xm, mc, K, fwht ? 1 : 0, cs, g_pp_ah, g_pp_al, g_pp_xs);
+            else pptrunk::k_pp_xq<false, false><<<blocks, 256, 0, st>>>(xm, mc, K, fwht ? 1 : 0, cs, g_pp_ah, g_pp_al, g_pp_xs);
+            if (code == DC_S4) pp_qsub_launch_code<DC_S4, false, OutT>(raw, hi, sd, su, mc, N, K, ym, st);
+            else if (code == DC_S3) pp_qsub_launch_code<DC_S3, false, OutT>(raw, hi, sd, su, mc, N, K, ym, st);
+            else if (code == DC_MX) pp_qsub_launch_code<DC_MX, false, OutT>(raw, hi, sd, su, mc, N, K, ym, st);
+        }
     }
 }
 #endif
