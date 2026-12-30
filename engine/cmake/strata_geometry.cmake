@@ -62,7 +62,7 @@ endif()
 # on every backend.  Every other build (Flash-Next, Hy4-Flash GGUF, Ling, Inkling ...) compiles ngram.cpp, ngram.hpp and ple_reader.cpp as they were
 # before (STRATA_Q4_PLE_BATCH_BUILD undefined: PleReader keeps its 64-row stack path).
 if(NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "q4_lite")
-  add_compile_definitions(STRATA_Q4_PLE_BATCH_BUILD=1)
+  add_compile_definitions(STRATA_Q4_LITE=1 STRATA_Q4_PLE_BATCH_BUILD=1)
 endif()
 # Strix Halo (owner/gpu-strixhalo-q4): -DSTRATA_HALO_Q4_BUILD=ON lets q4_opt_enabled() ask the Strix Halo switch (include/strata/core/halo_q4.hpp) on a HIP q4_lite build
 # (STRATA_Q4_OPT itself is already defined for every HIP q4_lite build above).  OFF by default: every build without it compiles the text it had.  With it ON nothing

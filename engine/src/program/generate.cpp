@@ -4234,7 +4234,8 @@ static double ple_direct_rows_per_s(strata::kernels::PleTable& t) {
 //   decode 2 to 3.6% and two expert slots, four normal ones did not even fix the starts.
 //   STRATA_HIP_QUEUE_PRIME unset: gfx1200 / gfx1201 on Linux only, "nn" (not when GPU_MAX_HW_QUEUES is 1 or 2, #3480); "0": off; any other string is a spec
 //   ('n' = a stream at the default priority, 'h' = at the highest) for experiments on other cards.
-static void prime_hw_queues() {
+static void prime_hw_queues(int argc, char** argv) {
+    (void) argc; (void) argv;
     const char* env = ::strata::program::RuntimeConfig::value("STRATA_HIP_QUEUE_PRIME");
     if (env != nullptr && std::strcmp(env, "0") == 0) return;
     const char* pv = ::strata::program::RuntimeConfig::value("STRATA_PRIMARY_DEVICE");
@@ -4246,6 +4247,24 @@ static void prime_hw_queues() {
 #if defined(_WIN32)
         return;
 #else
+#if defined(STRATA_Q4_LITE)
+        // F29 (#12038): on Linux gfx12 multi-GPU (--layer-split / >1 visible card) or concurrent multi-chat
+        // (--batch > 1 / --parallel > 1), pre-primed MES queues race with concurrent copy_i32 prefills (IMA).
+        bool multi_or_batch = (n_dev > 1);
+        for (int i = 1; !multi_or_batch && i < argc; ++i) {
+            if (std::strcmp(argv[i], "--layer-split") == 0) {
+                multi_or_batch = true;
+            } else if ((std::strcmp(argv[i], "--batch") == 0 || std::strcmp(argv[i], "--parallel") == 0) &&
+                       i + 1 < argc && std::atoi(argv[i + 1]) > 1) {
+                multi_or_batch = true;
+            }
+        }
+        if (multi_or_batch) {
+            std::fprintf(stderr, "strata generate: GPU queues not primed on multi-GPU or concurrent batch run (#12038; "
+                                 "STRATA_HIP_QUEUE_PRIME=nn forces priming)\n");
+            return;
+        }
+#endif
         cudaDeviceProp prop{};
         if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess || !strata::kernels::gfx_arch_is_gfx12(prop.gcnArchName)) {
             (void) cudaGetLastError();
@@ -4788,7 +4807,7 @@ int main(int argc, char** argv) {
 #endif
         }
     }
-    prime_hw_queues();
+    prime_hw_queues(argc, argv);
 #endif
     Options o;
     bool have_tokens = false;
@@ -9115,6 +9134,30 @@ int main(int argc, char** argv) {
         if (kqp_spill_on && !strata::core::kqp_profile_is_uniform(profile, g.n_layers, g.n_expert)) {
             kqp_spill_calibrated_strp = true;
         }
+#ifdef STRATA_Q4_LITE
+        // L7: automatically upgrade uniform 40x256 Qwen4 expert profiles to the calibrated STRP ranking
+        // (`qwen4_strp_ranks.bin`) with 0 env vars unless STRATA_NO_STRP_PROFILE=1 opts out.
+        const bool strp_auto_ok = [] {
+            const char* v = ::strata::program::RuntimeConfig::value("STRATA_NO_STRP_PROFILE");
+            return v == nullptr || v[0] == '\0' || v[0] == '0';
+        }();
+        if ((kqp_spill_on || strp_auto_ok) && strata::core::kqp_profile_is_uniform(profile, g.n_layers, g.n_expert) &&
+            g.n_layers == 40 && g.n_expert == 256) {
+            const std::string strp_path = strata::core::kqp_find_strp_profile(o.expert_profile, o.pack, argc > 0 && argv[0] ? argv[0] : "");
+            if (!strp_path.empty()) {
+                std::vector<std::pair<int32_t, int32_t>> cal;
+                int64_t cslots = 0;
+                std::string cerr;
+                if (strata::core::read_expert_profile(strp_path, g.n_layers, g.n_expert, cal, cslots, cerr) && !cal.empty()) {
+                    profile.swap(cal);
+                    pslots = cslots;
+                    kqp_spill_calibrated_strp = true;
+                    std::fprintf(stderr, "strata generate: L7: upgraded uniform expert profile -> calibrated STRP (%s)\n",
+                                 strp_path.c_str());
+                }
+            }
+        }
+#else
         if (kqp_spill_on && strata::core::kqp_profile_is_uniform(profile, g.n_layers, g.n_expert) &&
             g.n_layers == 40 && g.n_expert == 256) {
             const std::string strp_path = strata::core::kqp_find_strp_profile(o.expert_profile, o.pack, argc > 0 && argv[0] ? argv[0] : "");
@@ -9131,6 +9174,7 @@ int main(int argc, char** argv) {
                 }
             }
         }
+#endif
         // An explicit number truncates the ranked list ("what would 2,000 slots give" without rebuilding the
         // file).  `--expert-cache 0` used to take the count the profile was built for; the profile now ranks
         // every pair (issue #46: a card that holds more than the old 8,000 used to stop there), so it means auto.
@@ -16233,7 +16277,9 @@ int main(int argc, char** argv) {
     // A14 (#11025): on HIP, pipelined decode or STRATA_SPLIT_OWN=1 uploads the table while the next window is in flight
     // and waits for this thread's CPU experts. A plain synchronous hipMemcpy on stream 0 can deadlock on dual-GPU setups
     // (7/7 hangs on 2x RX 6900 XT), so each device uses its own non-blocking stream and portable page-locked mirror.
-    auto res_put = [&host_res](int32_t* dst) -> cudaError_t {
+    // Layer split only (#12248, #12304): on one RX 6900 XT the extra stream stalled ~90 expert uploads per 25K prompt
+    // for ~10 ms each (Qwen4 prompt -10%); a single card keeps the plain copy.
+    auto res_put = [&host_res, multi_gpu](int32_t* dst) -> cudaError_t {
 #if defined(STRATA_USE_HIP)
         struct Lane {
             cudaStream_t stream = nullptr;
@@ -16243,7 +16289,12 @@ int main(int argc, char** argv) {
         static std::mutex mu;
         static std::map<int, Lane> lanes;   // by device, kept for the process
         int dev = 0;
+#if defined(STRATA_Q4_LITE)
+        if (multi_gpu && cudaGetDevice(&dev) == cudaSuccess) {
+#else
+        (void) multi_gpu;
         if (cudaGetDevice(&dev) == cudaSuccess) {
+#endif
             const std::lock_guard<std::mutex> lock(mu);
             Lane& l = lanes[dev];
             const size_t n = host_res.size();

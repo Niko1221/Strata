@@ -5031,7 +5031,13 @@ void Prefill::arm_cpu_share(bool applies, bool by_default) {
             const bool rx7900 = strata::core::rdna23_is_navi31(strata::core::rdna23_device_card(dev));
             const bool force_7900_share = std::getenv("STRATA_RDNA23_FORCE_7900_SHARE") != nullptr &&
                                           std::getenv("STRATA_RDNA23_FORCE_7900_SHARE")[0] == '1';
+#if defined(STRATA_Q4_LITE)
+            // F6: under STRATA_RDNA23_EXACT=1, cpu_maybe is disabled for almost all layers, so arming an 8193-token
+            // share window only raises g_stream_min_share and blocks stream_all while running 0 CPU experts.
+            if (strata::core::rdna23_active_for(dev) && !strata::core::rdna23_exact() && !no_pf_share && (!rx7900 || force_7900_share)) {
+#else
             if (strata::core::rdna23_active_for(dev) && !no_pf_share && (!rx7900 || force_7900_share)) {
+#endif
                 g_share_default = true;
                 g_share_limit_arch = 8193;
                 g_share_nt_arch = 384;

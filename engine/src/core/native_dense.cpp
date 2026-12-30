@@ -78,6 +78,15 @@ bool hc_q8_env() {
                                  !p11.integrated && strata::kernels::gfx_arch_is_discrete_rdna3(p11.gcnArchName);
                 (void) cudaGetLastError();
                 if (g11) {
+#if defined(STRATA_Q4_LITE) && defined(_WIN32)
+                    // F30 (#11936 adapted): on Windows HIP gfx1101 (RX 7700/7800 XT), Q8_0 HC verify read triggers
+                    // warm-up failure at the first non-v2k grouped expert layer. Keep Linux RDNA3 and gfx1100 fast.
+                    if (strata::kernels::gfx_arch_is(p11.gcnArchName, "gfx1101")) {
+                        std::fprintf(stderr, "strata: Windows gfx1101 (RX 7700/7800 XT): keeping bf16 hyper-connection read "
+                                             "by default (#11936); STRATA_HC_Q8=1 forces Q8_0\n");
+                        return false;
+                    }
+#endif
                     std::fprintf(stderr, "strata: gfx11 (RDNA3): 8-bit hyper-connection weights are on (quantized at load, "
                                          "decode faster, answers can differ slightly); STRATA_HC_Q8=0 or STRATA_GFX11_DEFAULTS=0 keeps the bf16 read\n");
                     return true;

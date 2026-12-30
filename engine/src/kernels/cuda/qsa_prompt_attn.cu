@@ -7019,7 +7019,14 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_wmma_halo_kv_kernel(const
                     }
                 }
             } else {
+#ifdef STRATA_Q4_LITE
+                // Gate #3 fix: Q4_0 block scales (d = max / -8.0f) are signed; without fabsf(), a chunk
+                // with mixed-sign or negative scales makes vmax tiny or <= 0, overflowing (vs * 16384 / vmax)
+                // to +-Inf in FP16 and producing NaN in WMMA (caught live on Strix Halo gfx1151 --kv q4_0).
+                float vmax = fmaxf(fabsf(S.vs[warp][0][lane]), fabsf(S.vs[warp][1][lane]));
+#else
                 float vmax = fmaxf(S.vs[warp][0][lane], S.vs[warp][1][lane]);
+#endif
 #pragma unroll
                 for (int o = 16; o > 0; o >>= 1) vmax = fmaxf(vmax, __shfl_xor_sync(0xffffffffu, vmax, o));
                 const float vup = vmax > 0.0f ? 16384.0f / vmax : 0.0f;
