@@ -167,6 +167,17 @@ int main() {
     }
     assert(b.running == 0);
 
+    // The fake sampler adds the same seeded offset to each row's last token.
+    // Use different prompts so taking both samples from row zero is visible.
+    start(0, {30}, 4, {}, 1);
+    start(2, {80}, 4, {}, 1);
+    for (int n = 1; n < 4; ++n) {
+        b.step();
+        assert(e.widths.back() == 2);
+        assert(b.slots[2].last == b.slots[0].last + 50);
+    }
+    assert(b.running == 0);
+
     // The first chunk of an interrupted prompt must not reserve the rest. Nothing
     // from the abandoned read may be visible when another request takes the slot.
     std::vector<int> prompt(811, 66);
