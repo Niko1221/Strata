@@ -648,7 +648,8 @@ def _launcher_gpu_archs(cfg: dict | None) -> list[str]:
     return list(dict.fromkeys(found))
 
 
-def strip_draft_args(args: list[str], *, exe: str | None = None, backend: str | None = None, hy4_flash: bool = False) -> list[str]:
+def strip_draft_args(args: list[str], *, exe: str | None = None, backend: str | None = None,
+                     hy4_flash: bool = False, model_arch: str | None = None) -> list[str]:
     """A15/F1 (#12317/#12337/#12319): remove drafting flags for safe cautious restart, tailored to each engine's CLI contract.
 
     - Main engine (`strata` / `strata-q4-lite`): strips MTP/DFlash2/lookup flags and passes `--spec 2 --suffix-draft 0`
@@ -667,6 +668,11 @@ def strip_draft_args(args: list[str], *, exe: str | None = None, backend: str | 
         "--spec", "--spec-min-p", "--spec-long-ctx",
         "--suffix-draft", "--lookup-max-t", "--lookup-chain",
     }
+    # MiniCPM-o has no suffix flag and accepts --spec only with DSpark.
+    # Use the configured architecture even when the executable was renamed.
+    if model_arch == "minicpmo55":
+        drop_bool = set()
+        drop_val = {"--dspark", "--spec"}
     out: list[str] = []
     i = 0
     while i < len(raw):
@@ -679,6 +685,8 @@ def strip_draft_args(args: list[str], *, exe: str | None = None, backend: str | 
             continue
         out.append(tok)
         i += 1
+    if model_arch == "minicpmo55":
+        return out
     # Hy4 rejects an orphaned DFly model and can rediscover it unless explicitly disabled.
     is_hy4 = bool(hy4_flash or (exe and hy4_kind.is_hy4_exe(exe)) or "--engram" in raw)
     if is_hy4:
@@ -7376,6 +7384,7 @@ class Service:
                 exe=str(parts[0]) if parts[0] else None,
                 backend=getattr(self, "backend", None),
                 hy4_flash=getattr(self, "family", None) == "hy4-flash",
+                model_arch=getattr(self, "model_arch", None),
             )
         if cautious_env:
             env_idx = _spawn_env_index(parts)
@@ -10831,6 +10840,11 @@ def make_handler(svc: Service):
             if effective.get(key):
                 raise ValueError(f"{key}: unsupported by the MiniCPM-o engine")
 
+    def omit_tool_list(no_tools):
+        # These standalone engines cannot ban the call opener using logit_bias.
+        return no_tools and (getattr(svc, "model_arch", None) == "minicpmo55" or
+                             (getattr(svc, "nemochonk", False) and not svc._supports_logit_bias()))
+
     def chat_input(req):
         media = None
         if getattr(svc, "model_arch", None) == "minicpmo55":
@@ -12327,7 +12341,7 @@ def make_handler(svc: Service):
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
             # #12326: standalone NemoChonk engines do not implement logit_bias, so keeping tools in the prompt under
             # tool_choice="none" leaves nothing to ban [TOOL_CALLS] while parse_tools=False dumps raw markup as text.
-            prompt_tools = None if (no_tools and getattr(svc, "nemochonk", False) and not svc._supports_logit_bias()) else tools
+            prompt_tools = None if omit_tool_list(no_tools) else tools
             ids, thinking, max_new = svc.prepare(messages, prompt_tools, kw, max_new, force=force, req=req, cancel=cancel)
             if media:
                 svc.embeddings.path = media.write(ids)  # GENI consumes the file. The normal request cleanup removes it.
@@ -12596,8 +12610,8 @@ def make_handler(svc: Service):
                 raise ResponsesError(str(e), str(e).partition(":")[0]) from None
             # #924 (opt-in): a Codex compaction request is rendered with its conversation's tools, so its prompt
             # starts as the cached one did; the parser and the response keep the request's own tools.
-            # #12326: on NemoChonk without logit_bias, omit tools from the prompt under tool_choice="none".
-            hide_prompt_tools = bool(no_tools and getattr(svc, "nemochonk", False) and not svc._supports_logit_bias())
+            # Never restore cached declarations when this request omits the tool list.
+            hide_prompt_tools = omit_tool_list(no_tools)
             prompt_tools = None if hide_prompt_tools else tools
             shown = responses_api.prompt_tools(req, prompt_tools) if (svc.codex_compaction_cache and not hide_prompt_tools) else prompt_tools
             try:
@@ -12680,7 +12694,7 @@ def make_handler(svc: Service):
                 if validator is not None and req.get("strata_mcp"):
                     raise ValueError("structured response_format with MCP is not supported")   # as the chat route says it
                 kw["add_generation_prompt"] = bool(req.get("add_generation_prompt", True))
-                prompt_tools = None if (no_tools and getattr(svc, "nemochonk", False) and not svc._supports_logit_bias()) else tools
+                prompt_tools = None if omit_tool_list(no_tools) else tools
                 ids = svc.encode_prompt(messages, prompt_tools, kw, store=False)
                 if force and not thinking_enabled(kw):
                     ids = ids + svc.tok.encode(force, parse_special=True)
@@ -12717,6 +12731,8 @@ def make_handler(svc: Service):
             messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked)
             stop_strings(req)                                 # the same 400 as the request itself would get
             check_request_sampling(req)                       # ... likewise a sampling field of the wrong type
+            if getattr(svc, "model_arch", None) == "minicpmo55" and tool_choice_of(req.get("tool_choice"))[0] == "none":
+                tools = None
             ids = svc.encode_prompt(messages, tools, kw, store=False)
             ctx_limit = int(getattr(svc.engine, "max_context", 0) or 0)
             near_limit = bool(ctx_limit >= 32768 and len(ids) >= int(ctx_limit * 0.85))
@@ -12751,7 +12767,7 @@ def make_handler(svc: Service):
             svc.validate_loop_request(req)                    # ... and an unsupported loop_passes value
             cancel = threading.Event()
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
-            prompt_tools = None if (no_tools and getattr(svc, "nemochonk", False) and not svc._supports_logit_bias()) else tools
+            prompt_tools = None if omit_tool_list(no_tools) else tools
             try:
                 ids, thinking, max_new = svc.prepare(messages, prompt_tools, kw, max_new, force=force, req=req, cancel=cancel)
             except ContextOverflow as e:

@@ -181,7 +181,8 @@ class PromptTests(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         path = Path(folder.name) / "template.jinja"
-        path.write_text("{% for m in messages %}{{ m.content }}\n{% endfor %}", encoding="utf-8")
+        path.write_text("{% if tools %}tools available\n{% endif %}"
+                        "{% for m in messages %}{{ m.content }}\n{% endfor %}", encoding="utf-8")
         self.template = ChatTemplate(path)
 
     def test_cli_literals_and_media_order(self):
@@ -212,7 +213,26 @@ class PromptTests(unittest.TestCase):
             engine.spawn = ("strata-minicpmo", svc.minicpmo_args + args)
             self.assertEqual(svc.metrics()["engine"]["drafting"], expected)
 
-    def test_chat_sampling_and_token_counts(self):
+    def test_cautious_restart_uses_model_architecture(self):
+        from serve import server
+
+        svc = server.Service(server.MockEngine(self.tok, "ok"), self.tok, self.template)
+        svc.model_arch = "minicpmo55"
+        core = ["--model", "m.gguf", "--ctx", "33792", "--chunk", "4096"]
+        media = ["--vision", "v.gguf", "--audio", "a.gguf"]
+        for draft in ([], ["--dspark", "draft"], ["--dspark", "draft", "--spec", "6"]):
+            with self.subTest(draft=draft):
+                svc.minicpmo_args = core + draft + media
+                svc.engine = server.StrataEngine("custom-name", svc.minicpmo_args, lazy=True)
+                original = svc.engine.spawn
+                svc._apply_cautious_fallback(1, archs=["bmg-g31"])
+                self.assertEqual(svc.engine.spawn, original)
+                for deaths in (2, 3):
+                    svc._apply_cautious_fallback(deaths, archs=["bmg-g31"])
+                    self.assertEqual(svc.engine.spawn, ("custom-name", core + media, *original[2:]))
+                    self.assertEqual(svc.metrics()["engine"]["drafting"], "off")
+
+    def _chat_server(self):
         from serve import server
 
         engine = server.MockEngine(self.tok, "ok")
@@ -239,6 +259,64 @@ class PromptTests(unittest.TestCase):
             finally:
                 conn.close()
 
+        return svc, engine, post
+
+    def test_disabled_tools_stay_hidden_during_prompt_retries(self):
+        from serve import server
+
+        svc, engine, post = self._chat_server()
+        svc.codex_compaction_cache = True
+        function = {"name": "lookup", "parameters": {"type": "object", "properties": {}}}
+        with mock.patch.object(server.responses_api, "prompt_tools", side_effect=AssertionError("cached tools")), \
+                mock.patch.object(svc, "prepare", wraps=svc.prepare) as prepare:
+            post({"model": "m", "input": "Hi", "max_output_tokens": 8, "tool_choice": "none",
+                  "tools": [{"type": "function", **function}]}, "/v1/responses")
+            self.assertIsNone(prepare.call_args.args[1])
+
+        # Unrequested thinking near the context limit causes a second render.
+        engine.max_context = 32768
+        body = {"model": "m", "messages": [{"role": "user", "content": "Hi"}],
+                "max_tokens": 8, "tool_choice": {"type": "none"},
+                "tools": [{"name": "lookup", "input_schema": function["parameters"]}]}
+        with mock.patch.object(svc, "prepare", side_effect=[([1] * 30000, True, 8), ([2], False, 8)]) as prepare:
+            post(body, "/v1/messages")
+            self.assertEqual([call.args[1] for call in prepare.call_args_list], [None, None])
+        count = post(body, "/v1/messages/count_tokens")
+        self.assertEqual(count, post({**body, "tools": []}, "/v1/messages/count_tokens"))
+
+    def test_media_is_cleaned_up_on_completion_cancellation_and_failure(self):
+        from serve import server
+
+        _, engine, post = self._chat_server()
+        buf = io.BytesIO()
+        Image.new("RGB", (448, 448)).save(buf, format="PNG")
+        url = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+        content = [{"type": "image_url", "image_url": {"url": url}}, {"type": "text", "text": "Hi"}]
+        body = {"messages": [{"role": "user", "content": content}], "temperature": 0, "max_tokens": 4}
+        paths = []
+        generate = engine.generate
+
+        def run(ids, count, sampling, cancel, embeddings):
+            path = Path(embeddings)
+            paths.append(path)
+            self.assertEqual(path.read_bytes()[:4], b"MCO1")
+            if outcome == "failure":
+                raise server.EngineDied("test exit")
+            if outcome == "cancellation":
+                cancel.set()
+            yield from generate(ids, count, sampling, cancel, embeddings=embeddings)
+
+        with mock.patch.object(mm, "START_END", self.tags), mock.patch.object(mm, "UNK", 260), \
+                mock.patch.object(engine, "generate", run):
+            for outcome in ("cancellation", "failure", "completion"):
+                with self.subTest(outcome=outcome):
+                    paths.clear()
+                    post(body, expected=503 if outcome == "failure" else 200)
+                    self.assertEqual(len(paths), 1)
+                    self.assertFalse(paths[0].exists())
+
+    def test_chat_sampling_and_token_counts(self):
+        svc, engine, post = self._chat_server()
         png = io.BytesIO()
         Image.new("RGB", (448, 448)).save(png, format="PNG")
         image = {"type": "image_url", "image_url": {"url": "data:image/png;base64," +
@@ -257,6 +335,14 @@ class PromptTests(unittest.TestCase):
                     b = post(body, "/v1/tokenize")
                 self.assertEqual(a, b)
                 self.assertEqual(a["count"], len(a["tokens"]))
+                tool = {"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}
+                for choice in ("none", "auto"):
+                    request = {**body, "tools": [tool], "tool_choice": choice}
+                    tokens = post(request, "/tokenize")["tokens"]
+                    self.assertEqual(tokens, post(request, "/v1/tokenize")["tokens"])
+                    self.assertEqual(tokens == a["tokens"], choice == "none")
+                    post(request)
+                    self.assertEqual(engine.last_prompt, tokens)
                 for stream in (False, True):
                     body["stream"] = stream
                     for key, value in (("temperature", 0.5), ("logprobs", True), ("presence_penalty", 0.2),
