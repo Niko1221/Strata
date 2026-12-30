@@ -81,6 +81,9 @@ struct NcxVision {
 // (with elastic expert-tail borrow/shed + immediate unload and automatic 70%-capped CPU fallback on OOM); "cpu" forces CPU.
 bool ncx_vision_pick_gpu(const std::string& mode, int cuda_device, std::string* why = nullptr);
 
+// (tests) The one-kernel WMMA attention of RDNA3/RDNA4 against a plain loop on the CPU: false when it cannot run here (why), else the largest difference.
+bool ncx_vision_attention_check(int cuda_device, double* worst, std::string* why);
+
 // Load an image file (PNG/JPEG/BMP/... via stb_image), composite alpha on white, resize (bicubic, PIL-style
 // antialiased support when shrinking) to target_h x target_w and normalise with the Pixtral/CLIP mean/std.
 // target_h/target_w <= 0: keep the aspect, shrink so the longer side <= max_side (1540), round each side up to a

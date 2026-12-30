@@ -5224,7 +5224,7 @@ bool Engine::encode_image_elastic(NcxVision& vis, const float* chw, int h, int w
             if (ondemand && vis.vram_bytes() == 0 && !sc.borrowed_inplace && !sc.borrowed_vmm && !tier.full && tier.d_pool && tier.nhot_active > 0) {
                 void* vis_arena_ptr = nullptr;
                 size_t vis_arena_bytes = 0;
-                const size_t want_arena = vis.estimated_weight_bytes() + std::max(need_act, (size_t)(512ull << 20));
+                const size_t want_arena = vis.estimated_weight_bytes() + (need_act > 0 ? (need_act + (32ull << 20)) : (512ull << 20));
                 if (vision_borrow_vram(want_arena, &vis_arena_ptr, &vis_arena_bytes) && vis_arena_ptr && vis_arena_bytes > 0) {
                     vis.set_borrow_arena(vis_arena_ptr, vis_arena_bytes);
                     sc.borrowed_inplace = true;
