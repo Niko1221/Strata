@@ -1275,8 +1275,24 @@ void Engine::load(const Opts& op) {
             }
         }
         q.wait_and_throw();
-        stage_host = native_bmg ? sycl::malloc_host<StageCopy>(512 * kPfring, q) : nullptr;
-        if (stage_host) stage_list = dalloc<StageCopy>(512);
+        // Both tables are optional. Keep the bucket kernels and explicit
+        // copies available if either allocation fails.
+        try {
+            auto release = [this](StageCopy* p) { sycl::free(p, q); };
+            std::unique_ptr<StageCopy, decltype(release)> host(
+                native_bmg ? sycl::malloc_host<StageCopy>(512 * kPfring, q) : nullptr, release);
+            if (host) {
+                stage_list = sycl::aligned_alloc_device<StageCopy>(64, 512, q);
+                if (stage_list) {
+                    tracked_bytes += 512 * sizeof(StageCopy);
+                    stage_host = host.release();
+                }
+            }
+        } catch (const sycl::exception& ex) {
+            if (ex.code() != sycl::errc::memory_allocation) throw;
+        } catch (const std::bad_alloc&) {
+            // The host allocation can also report exhaustion by exception.
+        }
         std::fprintf(stderr, "[ncsy] BMG four-channel resident matrices: %u, pinned grid: %s\n",
                      count, stage_host ? "enabled" : "off");
     }
