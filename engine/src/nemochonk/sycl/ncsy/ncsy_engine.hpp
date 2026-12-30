@@ -138,6 +138,7 @@ struct Opts {
     double vram_gib = 0;          // total VRAM budget cap (0: the whole card): the expert pool gets what is left of it after the trunk and state
     bool prof = false;
     bool spec = false;            // speculative decoding with Fast Partial-MTP (auto-enabled when --dmtp5 is given unless --spec 0)
+    bool alloc_rb = false;        // allocate GDP rollback history without loading drafter weights (GPU 0 in dual-GPU MTP)
     int mtp_depth = 0;            // chained MTP depth 1..3 (0 = default 3)
     float dcut = -1.f;            // confidence threshold for chaining depth 2..3 (<0 = default 0.45)
     int dev_idx = 0;              // Level Zero GPU index (single-GPU or pipeline stage)

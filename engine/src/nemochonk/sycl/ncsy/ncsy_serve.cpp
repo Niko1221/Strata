@@ -149,6 +149,16 @@ double pipe_slice_ms() {
     return ms;
 }
 
+// Opt-in solo-decode DMTP-5 in --parallel > 1 mode (NCSY_SOLO_MTP=1, default OFF).
+// Uses DMTP-5 whenever exactly 1 slot is decoding (B == 1) and seamlessly falls back to batched decode for B >= 2.
+bool solo_mtp_enabled() {
+    static const bool on = []() {
+        const char* v = std::getenv("NCSY_SOLO_MTP");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    return on;
+}
+
 int choose_pipe_chunk(int rem, int max_ch) {
     static const int env_ch = []() {
         const char* v = std::getenv("NCSY_PIPE_CHUNK");
@@ -1037,11 +1047,16 @@ int run_serve_multi(Engine& e0, Engine* e1, const ServeOpts& so, int num_slots) 
     const int n_gpus = e1 ? 2 : 1;
     const int vram_exps = e1 ? (e0.n_resident + e1->n_resident) : e0.n_resident;
     const int cache_mib = static_cast<int>(((e0.ram_bytes + e0.page_bytes) + (e1 ? (e1->ram_bytes + e1->page_bytes) : 0ull)) >> 20);
-    std::printf("INFO engine=ncsy-serve-0 arch=nemochonk backend=sycl gpus=%d blocks=%d vocab=%d chunk=%d vram_experts=%d/%d expert_slots=%d experts=%d expert_cache_mib=%d mtp=0 images=0 prefix_cache=%d\n",
+    const bool solo_mtp = solo_mtp_enabled() && e_out.mtp.loaded && e_out.mtp.rb_ready && (!e1 || e0.mtp.rb_ready);
+    std::printf("INFO engine=ncsy-serve-0 arch=nemochonk backend=sycl gpus=%d blocks=%d vocab=%d chunk=%d vram_experts=%d/%d expert_slots=%d experts=%d expert_cache_mib=%d mtp=%d images=0 prefix_cache=%d\n",
                 n_gpus, static_cast<int>(e0.lids.size()), V, e0.CH, vram_exps, static_cast<int>(e0.ents.size()),
-                vram_exps, static_cast<int>(e0.ents.size()), cache_mib, so.prefix_cache ? 1 : 0);
+                vram_exps, static_cast<int>(e0.ents.size()), cache_mib, solo_mtp ? 1 : 0, so.prefix_cache ? 1 : 0);
     std::printf("READY %d stop multi=%d\n", max_ctx, num_slots);
     std::fflush(stdout);
+    if (solo_mtp) {
+        std::fprintf(stderr, "[ncsy] solo-decode DMTP-5 enabled in multi-slot serve (NCSY_SOLO_MTP=1)\n");
+        std::fflush(stderr);
+    }
 
     struct SlotCkpt {
         Ckpt c0, c1;
@@ -1069,6 +1084,7 @@ int run_serve_multi(Engine& e0, Engine* e1, const ServeOpts& so, int num_slots) 
         double t_tg0 = 0.0;
         int gen_cnt = 0;
         int32_t next_tok = 0;
+        uint64_t mtp_accepted = 0, mtp_drafted = 0;
     };
 
     std::vector<ServeSlot> slots(static_cast<size_t>(num_slots));
@@ -1091,6 +1107,8 @@ int run_serve_multi(Engine& e0, Engine* e1, const ServeOpts& so, int num_slots) 
 
     uint64_t tick = 0;
     uint64_t admit_seq = 0;
+    int mtp_owner_slot = -1;
+    std::vector<int32_t> mtp_em;
     const int ckpt_cap_per_slot = std::max(2, std::min(so.max_ckpts, 4));
 
     auto prune_slot = [&](ServeSlot& sl) {
@@ -1133,13 +1151,18 @@ int run_serve_multi(Engine& e0, Engine* e1, const ServeOpts& so, int num_slots) 
         } else if (sl.state == ServeSlot::DECODE) {
             add_ckpt_slot(sl);
         }
-        std::printf("DONE %lld %d %d %.2f %.2f %s 0 0 %d 0 0 0 0\n",
+        std::printf("DONE %lld %d %d %.2f %.2f %s %llu %llu %d 0 0 0 0\n",
                     sl.rid, sl.gen_cnt, static_cast<int>(sl.prompt_ids.size()),
-                    sl.pp_ms, tg_ms, reason, sl.reused);
+                    sl.pp_ms, tg_ms, reason,
+                    static_cast<unsigned long long>(sl.mtp_accepted),
+                    static_cast<unsigned long long>(sl.mtp_drafted), sl.reused);
         std::fflush(stdout);
+        if (mtp_owner_slot == sl.idx) mtp_owner_slot = -1;
         sl.state = ServeSlot::IDLE;
         sl.rid = -1;
         sl.prompt_ids.clear();
+        sl.mtp_accepted = 0;
+        sl.mtp_drafted = 0;
         sl.last_used = ++tick;
     };
 
@@ -1303,6 +1326,8 @@ int run_serve_multi(Engine& e0, Engine* e1, const ServeOpts& so, int num_slots) 
                 sl.rng.seed(has_seed ? seed : ncsy_random_seed());
                 sl.prompt_ids = std::move(ids);
                 sl.gen_cnt = 0;
+                sl.mtp_accepted = 0;
+                sl.mtp_drafted = 0;
                 sl.pp_ms = 0.0;
                 sl.t_pp0 = now_s();
                 sl.t_last_pp = sl.t_pp0;
@@ -1502,10 +1527,66 @@ int run_serve_multi(Engine& e0, Engine* e1, const ServeOpts& so, int num_slots) 
                     if (sl.state != ServeSlot::DECODE) continue;
                     dec_slots[B] = sl.idx;
                     dec_toks[B] = sl.next_tok;
-                    sl.live.push_back(sl.next_tok);
                     ++B;
                 }
                 if (B == 0) break;
+                if (solo_mtp && B == 1 && !slice_expired) {
+                    ServeSlot& sl = slots[static_cast<size_t>(dec_slots[0])];
+                    e0.bind_slot(sl.idx);
+                    if (e1) e1->bind_slot(sl.idx);
+                    const int cur_past = e0.slots[static_cast<size_t>(sl.idx)].past;
+                    const int budget = std::min(sl.max_new - sl.gen_cnt, max_ctx - cur_past - 1);
+                    if (budget <= 0) {
+                        finish_slot(sl, "length");
+                        break;
+                    }
+                    if (mtp_owner_slot != sl.idx) {
+                        e_out.mtp.reset_ring(0);
+                        mtp_begin_request(e_out, sl.live.data(), static_cast<int>(sl.live.size()));
+                        e_out.sync();
+                        mtp_note_tokens(e_out, &sl.next_tok, 1);
+                        e_out.mtp.cal_plain_left = std::max(e_out.mtp.cal_plain_left, 1);
+                        mtp_owner_slot = sl.idx;
+                    }
+                    const uint64_t acc0 = e_out.mtp.accepted;
+                    const uint64_t dr0 = e_out.mtp.drafted;
+                    mtp_em.clear();
+                    bool stop = false;
+                    bool batch_ok = false;
+                    std::function<void(int)> prep_fn;
+                    std::function<int(int)> sample_fn;
+                    if (sl.temp > 0.f) {
+                        prep_fn = [&](int T) {
+                            batch_ok = gsampler.prepare_batch(e_out, T, sl.temp, sl.top_p, sl.min_p, sl.top_k);
+                        };
+                        sample_fn = [&](int r) {
+                            return batch_ok
+                                ? gsampler.sample_prepared_row(e_out, r, sl.temp, sl.top_p, sl.min_p, sl.top_k, sl.rng)
+                                : gsampler.sample_row_cpu(e_out, r, sl.temp, sl.top_p, sl.min_p, sl.top_k, sl.rng);
+                        };
+                    }
+                    mtp_spec_cycle(e_out, sl.next_tok, budget, mtp_em, stop, prep_fn, sample_fn,
+                                   e1 ? &e0 : nullptr, e1 ? h_stage.data() : nullptr);
+                    sl.mtp_accepted += (e_out.mtp.accepted - acc0);
+                    sl.mtp_drafted += (e_out.mtp.drafted - dr0);
+                    for (int32_t tk : mtp_em) {
+                        sl.live.push_back(sl.next_tok);
+                        std::printf("T %lld %d\n", sl.rid, tk);
+                        ++sl.gen_cnt;
+                        sl.next_tok = tk;
+                    }
+                    std::fflush(stdout);
+                    if (stop) {
+                        finish_slot(sl, "stop");
+                    } else if (sl.gen_cnt >= sl.max_new || e0.slots[static_cast<size_t>(sl.idx)].past + 1 >= max_ctx) {
+                        finish_slot(sl, "length");
+                    }
+                    break;
+                }
+                mtp_owner_slot = -1;
+                for (int b = 0; b < B; ++b) {
+                    slots[static_cast<size_t>(dec_slots[b])].live.push_back(dec_toks[b]);
+                }
                 if (e1) {
                     e0.forward_stage0_multi(dec_slots, dec_toks, B, h_stage.data());
                     e1->forward_stage1_multi(dec_slots, h_stage.data(), B);

@@ -605,6 +605,11 @@ void Engine::load(const Opts& op) {
             mtp.loaded = false;
             if (hfin_raw) { sycl::free(hfin_raw, q); hfin_raw = nullptr; }
         }
+    } else if (o.alloc_rb) {
+        if (mtp_init_rollback(*this)) {
+            std::fprintf(stderr, "[ncsy] GPU%d GDP rollback buffers ready (%d tensors, %d slots)\n",
+                         dev_idx, mtp.n_rb, MtpState::HIST_SLOTS);
+        }
     }
     {
         size_t bad_al = 0;
@@ -1438,6 +1443,7 @@ void Engine::alloc_extra_slots() {
     if (num_slots < want) {
         std::fprintf(stderr, "[ncsy] --parallel %d: reduce --ctx to fit more concurrent slots\n", want);
     }
+    if (mtp.rb_ready) mtp_refresh_rollback_slots(*this);
 }
 
 void Engine::bind_slot(int s) {
@@ -2140,7 +2146,7 @@ void Engine::gdp_layer(int lid, int Tn) {
             }
             tick("gdp_scan", tt); tt = now_s();
         } else {
-            const bool rec = record_hist && mtp.loaded && Tn <= MtpState::HIST_SLOTS;
+            const bool rec = record_hist && mtp.rb_ready && Tn <= MtpState::HIST_SLOTS;
             if (rec) {
                 if (wc.code == C_F32) gdp_conv_hist_f32(q, proj, 18528, gdp_prev[gi], mtp.gdp_prev_hist[gi], reinterpret_cast<const float*>(wc.dev), co, Tn, 16896);
                 else gdp_conv_hist(q, proj, 18528, gdp_prev[gi], mtp.gdp_prev_hist[gi], reinterpret_cast<const uint16_t*>(wc.dev), co, Tn, 16896);

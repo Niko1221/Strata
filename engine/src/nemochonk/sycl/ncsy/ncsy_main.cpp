@@ -1136,6 +1136,7 @@ static int strata_entry(int argc, char** argv) {
         if (gpus.size() >= 2 && std::getenv("NCSY_SINGLE_GPU") == nullptr) {
             const int split = std::getenv("NCSY_SPLIT") ? std::atoi(std::getenv("NCSY_SPLIT")) : 20;
             Opts o0 = o; o0.dev_idx = 0; o0.layer_begin = 0; o0.layer_end = split; o0.spec = false; o0.dmtp5.clear();
+            o0.alloc_rb = (o.spec && !o.dmtp5.empty());
             Opts o1 = o; o1.dev_idx = 1; o1.layer_begin = split; o1.layer_end = 40;
             Engine E0(gpus[0], 0, 0, split);
             Engine E1(gpus[1], 1, split, 40);
