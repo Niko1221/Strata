@@ -48,18 +48,26 @@ inline bool exact_requested() {
     return on;
 }
 
+// STRATA_KQP_XE2=1: any other Xe2 GPU (Lunar Lake Arc 140V / 130V, Arc B580 / B570 / Pro B50) takes this path too.
+// Off by default.
+inline bool xe2_requested() {
+    static const bool on = env_flag("STRATA_KQP_XE2");
+    return on;
+}
+
 inline bool device_matches(const sycl::device& d) {
     if (!d.is_gpu()) return false;
     try {
         if (d.get_info<sycl::info::device::vendor_id>() != 0x8086u) return false;
         if (strata::intel_gpu_gen(d) != strata::IntelGpuGen::Battlemage) return false;
-        if (strata::intel_gpu_bmg_g21(d)) return false;
         if (strata::intel_gpu_xe3(d)) return false;
+        const bool any_xe2 = xe2_requested();
+        if (!any_xe2 && strata::intel_gpu_bmg_g21(d)) return false;
         const uint64_t vram = d.get_info<sycl::info::device::global_mem_size>();
         constexpr uint64_t kMinVramBytes = 28ULL << 30;  // Arc Pro B70 32 GB (~31.2 GiB usable)
-        if (vram < kMinVramBytes) return false;
+        if (!any_xe2 && vram < kMinVramBytes) return false;
         const uint32_t cus = d.get_info<sycl::info::device::max_compute_units>();
-        if (cus < 128u) return false;
+        if (!any_xe2 && cus < 128u) return false;
         const auto sgs = d.get_info<sycl::info::device::sub_group_sizes>();
         bool has_sg16 = false;
         for (size_t sg : sgs) {
@@ -88,7 +96,7 @@ inline bool enabled(const sycl::device& d) {
     try { cus = d.get_info<sycl::info::device::max_compute_units>(); } catch (...) {}
     if (ok) {
         std::fprintf(stderr,
-                     "strata: Arc Pro B70 Xe2 optimizations active on %s (%.2f GiB VRAM, %u CUs, %s)\n",
+                     "strata: Arc Pro B70 / Xe2 optimizations active on %s (%.2f GiB VRAM, %u CUs, %s)\n",
                      name.c_str(), (double) vram / 1073741824.0, (unsigned) cus,
                      exact_requested() ? "STRATA_KQP_B70_EXACT=1" : "default exact");
     } else if (env_explicitly_set()) {
