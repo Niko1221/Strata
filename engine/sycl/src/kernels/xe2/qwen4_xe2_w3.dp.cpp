@@ -35,6 +35,13 @@ void qwen4_xe2_w3_gdn_release_internal() noexcept;
 void qwen4_xe2_w3_gdn_get_counts(uint64_t& dec_hits, uint64_t& pf_hits, uint64_t& commit_hits) noexcept;
 void qwen4_xe2_w4_head_release_internal() noexcept;
 void qwen4_xe2_w4_head_get_counts(uint64_t& argmax_hits, uint64_t& logits_hits) noexcept;
+#ifdef STRATA_Q4_LITE
+void qwen4_xe2_w4_moep_release_internal() noexcept;
+void qwen4_xe2_w4_moep_get_counts(uint64_t& hits, uint64_t& gave_up) noexcept;
+void qwen4_xe2_w4_stream_release_internal() noexcept;
+void qwen4_xe2_w4_stream_get_counts(uint64_t& layer_hits, uint64_t& vram_hits,
+                                    uint64_t& pcie_reads, uint64_t& swaps) noexcept;
+#endif
 
 namespace {
 
@@ -440,6 +447,22 @@ bool qwen4_xe2_w3_l0_replay_enabled(void* stream) noexcept {
 
 void qwen4_xe2_w3_print_startup_features(void* stream) noexcept {
     const bool bmg = is_bmg_stream(stream);
+#ifdef STRATA_Q4_LITE
+    std::fprintf(stderr,
+                 "QWEN4_SYCL_ACTIVE_FEATURES bmg=%d w3_moe=%d w3_gdn_dec=%d w3_gdn_pf=%d w3_iq_dpas=%d w3_norm3=%d w3_kvpack=%d w3_jobs=%d w3_l0_replay=%d w4_head=%d w4_moep=%d w4_stream=%d\n",
+                 bmg ? 1 : 0,
+                 qwen4_xe2_w3_moe_enabled(stream) ? 1 : 0,
+                 qwen4_xe2_w3_gdn_decode_enabled(stream) ? 1 : 0,
+                 qwen4_xe2_w3_gdn_prefill_enabled(stream) ? 1 : 0,
+                 qwen4_xe2_w3_iq_dpas_enabled(stream) ? 1 : 0,
+                 qwen4_xe2_w3_rmsnorm_q81_enabled(stream) ? 1 : 0,
+                 qwen4_xe2_w3_kvpack_enabled(stream) ? 1 : 0,
+                 qwen4_xe2_w3_gemm_jobs_enabled(stream) ? 1 : 0,
+                 qwen4_xe2_w3_l0_replay_enabled(stream) ? 1 : 0,
+                 qwen4_xe2_w4_head_enabled(stream) ? 1 : 0,
+                 qwen4_xe2_w4_moep_enabled(stream) ? 1 : 0,
+                 qwen4_xe2_w4_stream_enabled(stream) ? 1 : 0);
+#else
     std::fprintf(stderr,
                  "QWEN4_SYCL_ACTIVE_FEATURES bmg=%d w3_moe=%d w3_gdn_dec=%d w3_gdn_pf=%d w3_iq_dpas=%d w3_norm3=%d w3_kvpack=%d w3_jobs=%d w3_l0_replay=%d w4_head=%d\n",
                  bmg ? 1 : 0,
@@ -452,6 +475,7 @@ void qwen4_xe2_w3_print_startup_features(void* stream) noexcept {
                  qwen4_xe2_w3_gemm_jobs_enabled(stream) ? 1 : 0,
                  qwen4_xe2_w3_l0_replay_enabled(stream) ? 1 : 0,
                  qwen4_xe2_w4_head_enabled(stream) ? 1 : 0);
+#endif
 }
 
 void qwen4_xe2_w3_print_dispatch_stats() noexcept {
@@ -459,6 +483,30 @@ void qwen4_xe2_w3_print_dispatch_stats() noexcept {
     qwen4_xe2_w3_gdn_get_counts(gdn_dec, gdn_pf, gdn_com);
     uint64_t w4_head = 0, w4_head_lg = 0;
     qwen4_xe2_w4_head_get_counts(w4_head, w4_head_lg);
+#ifdef STRATA_Q4_LITE
+    uint64_t w4_moep = 0, w4_moep_gu = 0;
+    qwen4_xe2_w4_moep_get_counts(w4_moep, w4_moep_gu);
+    uint64_t w4_st = 0, w4_st_vram = 0, w4_st_pcie = 0, w4_st_swaps = 0;
+    qwen4_xe2_w4_stream_get_counts(w4_st, w4_st_vram, w4_st_pcie, w4_st_swaps);
+    std::fprintf(stderr,
+                 "QWEN4_SYCL_W3_DISPATCH_STATS w3_moe=%llu w3_gdn_dec=%llu w3_gdn_pf=%llu w3_gdn_commit=%llu w3_iq_dpas=%llu w3_norm3=%llu w3_kvpack=%llu w3_jobs=%llu w4_head=%llu w4_head_logits=%llu w4_moep=%llu w4_moep_gave_up=%llu w4_stream=%llu w4_stream_vram=%llu w4_stream_pcie=%llu w4_stream_swaps=%llu\n",
+                 (unsigned long long) g_w3_moe_hits.load(std::memory_order_relaxed),
+                 (unsigned long long) gdn_dec,
+                 (unsigned long long) gdn_pf,
+                 (unsigned long long) gdn_com,
+                 (unsigned long long) g_w3_iq_dpas_hits.load(std::memory_order_relaxed),
+                 (unsigned long long) g_w3_norm3_hits.load(std::memory_order_relaxed),
+                 (unsigned long long) g_w3_kvpack_hits.load(std::memory_order_relaxed),
+                 (unsigned long long) g_w3_jobs_hits.load(std::memory_order_relaxed),
+                 (unsigned long long) w4_head,
+                 (unsigned long long) w4_head_lg,
+                 (unsigned long long) w4_moep,
+                 (unsigned long long) w4_moep_gu,
+                 (unsigned long long) w4_st,
+                 (unsigned long long) w4_st_vram,
+                 (unsigned long long) w4_st_pcie,
+                 (unsigned long long) w4_st_swaps);
+#else
     std::fprintf(stderr,
                  "QWEN4_SYCL_W3_DISPATCH_STATS w3_moe=%llu w3_gdn_dec=%llu w3_gdn_pf=%llu w3_gdn_commit=%llu w3_iq_dpas=%llu w3_norm3=%llu w3_kvpack=%llu w3_jobs=%llu w4_head=%llu w4_head_logits=%llu\n",
                  (unsigned long long) g_w3_moe_hits.load(std::memory_order_relaxed),
@@ -471,6 +519,7 @@ void qwen4_xe2_w3_print_dispatch_stats() noexcept {
                  (unsigned long long) g_w3_jobs_hits.load(std::memory_order_relaxed),
                  (unsigned long long) w4_head,
                  (unsigned long long) w4_head_lg);
+#endif
 }
 
 bool qwen4_xe2_w3_moe_pair_supported(int gu_type, int d_type) noexcept {
@@ -660,6 +709,10 @@ void qwen4_xe2_w3_release() noexcept {
     }
     qwen4_xe2_w3_gdn_release_internal();
     qwen4_xe2_w4_head_release_internal();
+#ifdef STRATA_Q4_LITE
+    qwen4_xe2_w4_moep_release_internal();
+    qwen4_xe2_w4_stream_release_internal();
+#endif
 }
 
 bool qwen4_xe2_w3_try_moe_layer(int layer, int gu_type, int d_type, int n_tok, int n_embd, int n_ff,

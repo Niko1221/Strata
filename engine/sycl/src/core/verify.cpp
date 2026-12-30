@@ -1640,6 +1640,30 @@ bool Verifier::init(const WeightTable &wt, const ModelGeometry &g,
                                                       hits.h_res, hits.cache_base, hits.slot_off, hits.blob, cs_);
         }
     }
+#ifdef STRATA_Q4_LITE
+    w4_stream_active_ = false;
+    if (!all_resident_ && !ep_on() && !remote_opt_ && lb_ == 0 && le_ == g.n_layers &&
+        hits.h_res != nullptr && hits.host_alias != nullptr && !expert_usage_counts_d_ &&
+        strata::kernels::cpu::expert_layout().native && !strata::kernels::cpu::expert_layout().sk &&
+        strata::kernels::qwen4_xe2_w4_stream_enabled(cs_)) {
+        const auto& lay = strata::kernels::cpu::expert_layout();
+        if ((int64_t) lay.fmt.size() >= g.n_layers) {
+            bool any_had = false;
+            std::vector<strata::kernels::Qwen4W3MoeLayerDesc> w4_descs((size_t) g.n_layers);
+            for (int64_t l = 0; l < g.n_layers; ++l) {
+                if (lay.fmt[(size_t) l].had_gu || lay.fmt[(size_t) l].had_d) { any_had = true; break; }
+                w4_descs[(size_t) l] = {lay.fmt[(size_t) l].gu_type, lay.fmt[(size_t) l].d_type,
+                                        (size_t) lay.fmt[(size_t) l].up_off, (size_t) lay.fmt[(size_t) l].down_off};
+            }
+            if (!any_had) {
+                w4_stream_active_ = strata::kernels::qwen4_xe2_w4_prewarm_stream(
+                    (int) g.n_layers, (int) g.n_expert, (int) g.n_expert_used, (int) g.n_embd, (int) g.n_ff,
+                    max_t, w4_descs.data(), hits.h_res, hits.cache_base, hits.slot_off, hits.blob,
+                    hits.host_alias, cs_);
+            }
+        }
+    }
+#endif
     if (strata::kernels::qwen4_xe2_w3_gdn_decode_enabled(cs_) && lb_ == 0 && le_ == g.n_layers && g.ssm_d_conv == 4) {
         std::vector<strata::kernels::Qwen4W3GdnLayerDesc> gdn_descs;
         bool gdn_ok = true;
@@ -2959,6 +2983,11 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
             return qwen4_xe2_w3_layer_ready((int) l, f.gu_type, f.d_type, n, (int) N, (int) g.n_ff, (int) NE, (int) K, cs);
         }();
         const bool w3_skip_old_plan = w3_moe_on && !expert_usage_counts_d_ && g_route_prior() <= 0.0f;
+#ifdef STRATA_Q4_LITE
+        const bool w4_stream_on = !ar_on() && w4_stream_active_ && !batch_rec_ && !ep_on() && !remote_opt_ &&
+                                  !step_hook_ && !always_publish_ && !expert_usage_counts_d_ && g_route_prior() <= 0.0f &&
+                                  qwen4_xe2_w4_stream_ready(cs);
+#endif
         const bool fuse_route = qwen4_bmg::moe();
         const bool route_planned = !w3_skip_old_plan && fuse_route && (n == 1 || (dec_batch && n <= 8)) && NE == 256 && K == 8 &&
             ar_on() && !ep_on() && w_router && m_plan_err_ && native_router_enabled() &&
@@ -3022,7 +3051,11 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
             }
         };
 #endif
+#ifdef STRATA_Q4_LITE
+        if ((w3_skip_old_plan || w4_stream_on) && w_router != nullptr) {
+#else
         if (w3_skip_old_plan && w_router != nullptr) {
+#endif
             try {
                 if (n == 1) {
                     project_router_logits(xm, ss.moe.x_bf16, static_cast<const uint16_t*>(w_router->data),
@@ -3117,6 +3150,13 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
             if (!route_planned && !w3_skip_old_plan) resident_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
                           hits_.cache_base, slot_off_d_, (long long) hits_.blob,
                           plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, nullptr, 0, cs, m_plan_err_);
+#ifdef STRATA_Q4_LITE
+        } else if (w4_stream_on) {
+            if (sh_fork_late) {
+                dpct::sync_barrier(ev_fork_, cs);
+                (sh_cs_)->ext_oneapi_submit_barrier({*ev_fork_});
+            }
+#endif
         } else {
             if (device_plan_)   // E-6: every routed expert resident: this group's plan without the host
                 resident_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
@@ -3438,6 +3478,22 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                 ep_wait(ep_ret0_ + (size_t) ring * 16, ep_ctr0_, ep_spin_, ep_err0_, ring, cs);
             }
             stamp(l, 20, grp);
+#ifdef STRATA_Q4_LITE
+        } else if (w4_stream_on && lay.native && (size_t) l < lay.fmt.size() &&
+                   !lay.fmt[(size_t) l].had_gu && !lay.fmt[(size_t) l].had_d) {
+            stamp(l, 19, grp);
+            const auto& f = lay.fmt[(size_t) l];
+            w3_moe_done = qwen4_xe2_w4_try_stream_moe_layer(
+                (int) l, f.gu_type, f.d_type, n, (int) N, (int) g.n_ff, (int) NE, (int) K,
+                logits_ + tb * NE, mixed_ + tb * N, shared_ + tb * N,
+                sg_gated_[grp] ? (sh_g_ + tb) : nullptr, bo_ + tb * N, cs,
+                wait_sh_join ? (void*) ev_join_ : nullptr);
+            if (!w3_moe_done) {
+                err = "verify: Wave-4 partial-VRAM expert stream dispatch failed";
+                return false;
+            }
+            stamp(l, 20, grp);
+#endif
         } else {
             if (device_plan_) {   // E-6: skipped when the device planned this group (all its experts resident)
                 if (!lean) wait_flag_ge_or(m_flagA_, ring, skip_ + grp, cs, m_wrec_, kWaitDevicePlan);
@@ -3813,6 +3869,11 @@ std::string Verifier::profile_report() {
 // (the host table is the one the device copy was uploaded from; a loan, a VRAM shrink or a swap in flight has
 // marked some -1).  Not: the doorbell graph, which asks the pool for what the device does not hold.
 void Verifier::refresh_ar() {
+#ifdef STRATA_Q4_LITE
+    if (w4_stream_active_ && h_res_ != nullptr && cs_ != nullptr) {
+        strata::kernels::qwen4_xe2_w4_stream_refresh_slots(h_res_, hits_.cache_base, hits_.slot_off, hits_.blob, cs_);
+    }
+#endif
     if (!all_resident_ || h_res_ == nullptr || g_ == nullptr) return;
     const int64_t ne = g_->n_expert;
     const int32_t* r = h_res_ + lb_ * ne;
@@ -4568,8 +4629,14 @@ bool Verifier::run(int T, const int32_t *tokens, int64_t pos0, PoolMultiFn pool,
     // queue boundaries between them (no mid-kernel host signalling); the all-resident graph (and #7869 device-planned
     // STRATA_VERIFY_NO_HOST host-mirror windows, which skip the host loop below) get their PLE rows and initial flag
     // raised here before launch.
+#ifdef STRATA_Q4_LITE
+    const bool w4_stream_run = !ar_on() && w4_stream_active_ && strata::kernels::qwen4_xe2_w4_stream_ready(cs_);
+    const bool stepped_run = g_stepped && !ar_on() && !w4_stream_run && !verify_eager_on() && !seg_[T].empty();
+    const bool stepped_ar = g_stepped && (ar_on() || w4_stream_run) && !(g_test_stall > 0 && windows + 1 == g_test_stall);
+#else
     const bool stepped_run = g_stepped && !ar_on() && !verify_eager_on() && !seg_[T].empty();
     const bool stepped_ar = g_stepped && ar_on() && !(g_test_stall > 0 && windows + 1 == g_test_stall);
+#endif
     static const bool nh_pre = [] { const char* v = std::getenv("STRATA_VERIFY_NO_HOST"); return v && *v && std::strcmp(v, "0") != 0; }();
     if (stepped_ar || (nh_pre && device_plan_ && !stepped_run && !ar_on())) {
         if (do_ple) {
@@ -4715,7 +4782,11 @@ bool Verifier::run(int T, const int32_t *tokens, int64_t pos0, PoolMultiFn pool,
     const bool test_stall = g_test_stall > 0 && windows + 1 == g_test_stall;   // #267 test hook (off: false)
     if (stepped_run || stepped_ar) {
         // the stepped window already served every layer (or the all-resident one had its flag before launch)
+#ifdef STRATA_Q4_LITE
+    } else if ((ar_on() || w4_stream_run) && !test_stall) {
+#else
     } else if (ar_on() && !test_stall) {
+#endif
         if (do_ple) {
             const Clock::time_point tp = Clock::now();
             if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;
@@ -4874,6 +4945,11 @@ bool Verifier::run(int T, const int32_t *tokens, int64_t pos0, PoolMultiFn pool,
         return false;
     }
     if (wait_failed(pos0, T, G, false, err)) return false;   // #5160: a wait ran out: the window's tokens are not used
+#ifdef STRATA_Q4_LITE
+    if (w4_stream_run) {
+        strata::kernels::qwen4_xe2_w4_stream_note_step(T, cs_);
+    }
+#endif
     if (expert_usage_counts_d_) {
         if (!expert_usage_counter_ || expert_usage_counter_->size() != expert_usage_counts_h_.size())
             throw std::runtime_error("mirror adaptive expert usage is unbound");
@@ -7379,6 +7455,10 @@ void Verifier::refresh_slot_offsets(const uint64_t* slot_off, int64_t n_slots) {
     if (ar_on() && !ep_on() && cs_ != nullptr && strata::kernels::qwen4_xe2_w3_moe_enabled(cs_)) {
         strata::kernels::qwen4_xe2_w3_refresh_moe_slots(h_res_, hits_.cache_base, hits_.slot_off, hits_.blob, cs_,
                                                         /*force=*/true);
+    }
+    if (w4_stream_active_ && h_res_ != nullptr && cs_ != nullptr) {
+        strata::kernels::qwen4_xe2_w4_stream_refresh_slots(h_res_, hits_.cache_base, hits_.slot_off, hits_.blob, cs_,
+                                                           /*force=*/true);
     }
 }
 #endif

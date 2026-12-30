@@ -5750,6 +5750,9 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                     size_t n_order = 0;                   // the routed experts (the debug report; unknown when fused)
                     bool peer_now = false;                // multi-GPU: the peer computed rows of this layer (MMQ path only)
                     bool device_projected = false;
+#ifdef STRATA_Q4_LITE
+                    bool w4_moep_done = false;
+#endif
 #if defined(STRATA_HAS_QWEN4_GDN_C16) && !defined(STRATA_W_NO_COMB)
                     auto resident_q4s = [&] {
                         if constexpr (N != 2048 || kFF != 512 || K != 8 || NE != 256) return false;
@@ -5789,6 +5792,40 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                         half_down = true;
                         device_projected = true;
                     }
+#ifdef STRATA_Q4_LITE
+                    auto resident_w4_moep = [&] {
+                        if constexpr (N != 2048 || kFF != 512 || K != 8 || NE != 256) return false;
+                        if (!all_cached || m.borrowed || m.pp || m.pair_live || !m.host_res ||
+                            !m.cs->is_in_order() || std::getenv("STRATA_DBG_NAN") || !lay.native || lay.sk ||
+                            use_mmq || fused_l || had_gu || had_d || m.g->n_expert != NE ||
+                            T < 64 || m.shared == m.mixed || m.shared == m.bo || m.mixed == m.bo ||
+                            !strata::kernels::qwen4_xe2_w4_moep_enabled(m.cs))
+                            return false;
+                        const auto& f = lay.fmt[size_t(l)];
+                        if (f.tail_off || !strata::kernels::qwen4_xe2_w4_moep_pair_supported(f.gu_type, f.d_type))
+                            return false;
+                        std::array<const uint8_t*, NE> ptrs{};
+                        const auto* slots = m.host_res + l * NE;
+                        for (int e = 0; e < NE; ++e) {
+                            const int slot = slots[e];
+                            if (slot < 0 || slot >= m.cache->slots()) return false;
+                            ptrs[size_t(e)] = m.cache->device_slot(slot);
+                            if (!ptrs[size_t(e)]) return false;
+                        }
+                        pt.mark(kPfGemmGU, cs);
+                        if (!strata::kernels::qwen4_xe2_w4_try_prompt_moe(
+                                f.gu_type, f.d_type, ptrs.data(), size_t(f.up_off), size_t(f.down_off),
+                                int(NE), int(K), int(N), int(kFF), int(T),
+                                m.logits, m.mixed, out_shared, out_sg, m.bo, m.cs))
+                            return false;
+                        stats_.experts_resident += NE;
+                        return true;
+                    };
+                    if (!device_projected && resident_w4_moep()) {
+                        device_projected = true;
+                        w4_moep_done = true;
+                    }
+#endif
                     auto resident_gguf = [&] {
                         if constexpr (N != 2048 || kFF != 512 || K != 8 || NE != 256) return false;
                         static const bool gguf_dev_i8 = [] {
@@ -8190,6 +8227,9 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                     }
                     // debug: STRATA_DBG_NAN=1 reports the first layer of a chunk whose MoE produced non-finite values
                     static const bool dbg = std::getenv("STRATA_DBG_NAN") != nullptr;
+#ifdef STRATA_Q4_LITE
+                    if (!w4_moep_done) {
+#endif
 #if defined(STRATA_HAS_QWEN4_GDN_C16) && !defined(STRATA_W_NO_COMB)
                     if constexpr (N == 2048 && K == 8 && HC == 4)
                         combine_pending = T >= 256 && ss.q4s_loan_cut >= 0 && !m.pp && !m.f16_io &&
@@ -8210,6 +8250,9 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                         else
                             moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs);
                     }
+#ifdef STRATA_Q4_LITE
+                    }
+#endif
                     if (dbg) {
                         m.cs->wait();
                         auto bad = [&](const float *d, int64_t n) {

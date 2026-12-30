@@ -79,6 +79,9 @@ struct VerifyHits {
     const uint64_t* slot_off = nullptr;   ///< E-6: host per-slot offsets when slots differ in size (null: slot * blob)
     int64_t n_slots = 0;                  ///< E-6: how many (for the device copy)
     int64_t blob = 0;
+#ifdef STRATA_Q4_LITE
+    const uint8_t* const* host_alias = nullptr;  ///< optional [n_layers * n_expert] pinned host-USM aliases (Wave-4 xe2_expert_stream)
+#endif
 };
 
 class Verifier {
@@ -706,6 +709,9 @@ private:
     uint32_t* expert_usage_counts_d_ = nullptr;
     std::vector<uint32_t> expert_usage_counts_h_;
     std::vector<float>* expert_usage_counter_ = nullptr;
+#ifdef STRATA_Q4_LITE
+    bool w4_stream_active_ = false;
+#endif
 };
 
 }  // namespace strata::core

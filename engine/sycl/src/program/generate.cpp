@@ -8892,6 +8892,16 @@ int main(int argc, char **argv) try {
         vh.blob = thits.blob;
 #if defined(STRATA_Q4_LITE)
         vh.slot_off = xcache.device_slot_offsets();   // E-6: the device plan's pointers
+        std::vector<const uint8_t*> w4_srv_host_aliases;
+        if (srcp == &gguf_src && gguf_src.mirrored_bytes() > 0 && !multi_gpu) {
+            w4_srv_host_aliases.assign((size_t) (g.n_layers * g.n_expert), nullptr);
+            for (int64_t l = 0; l < g.n_layers; ++l)
+                for (int64_t e = 0; e < g.n_expert; ++e)
+                    if (gguf_src.pinned(l, e))
+                        w4_srv_host_aliases[(size_t) (l * g.n_expert + e)] =
+                            static_cast<const uint8_t*>(gguf_src.device_alias(l, e));
+            vh.host_alias = w4_srv_host_aliases.data();
+        }
 #else
         vh.slot_off = xcache.slot_offsets();   // E-6: the device plan's pointers
 #endif
@@ -16219,6 +16229,16 @@ int main(int argc, char **argv) try {
         vh.blob = thits.blob;
 #if defined(STRATA_Q4_LITE)
         vh.slot_off = xcache.device_slot_offsets();   // E-6: the device plan's pointers
+        std::vector<const uint8_t*> w4_gen_host_aliases;
+        if (srcp == &gguf_src && gguf_src.mirrored_bytes() > 0 && !multi_gpu) {
+            w4_gen_host_aliases.assign((size_t) (g.n_layers * g.n_expert), nullptr);
+            for (int64_t l = 0; l < g.n_layers; ++l)
+                for (int64_t e = 0; e < g.n_expert; ++e)
+                    if (gguf_src.pinned(l, e))
+                        w4_gen_host_aliases[(size_t) (l * g.n_expert + e)] =
+                            static_cast<const uint8_t*>(gguf_src.device_alias(l, e));
+            vh.host_alias = w4_gen_host_aliases.data();
+        }
 #else
         vh.slot_off = xcache.slot_offsets();   // E-6: the device plan's pointers
 #endif
