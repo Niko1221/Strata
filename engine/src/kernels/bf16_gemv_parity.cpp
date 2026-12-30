@@ -226,7 +226,8 @@ int main(int argc, char** argv) {
     }
 #endif
 
-#if !defined(__HIPCC__) && (STRATA_VERIFY_MAX_T >= 16)
+// DSM clusters are CUDA-only; a .cpp built for HIP defines STRATA_USE_HIP, not __HIPCC__
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && (STRATA_VERIFY_MAX_T >= 16)
     {
         auto set_env_var = [](const char* k, const char* v) {
 #if defined(_WIN32)
