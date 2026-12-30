@@ -4865,6 +4865,23 @@ def mark_whole_unless_pinned(shards, hf: str | None, own: bool) -> None:
 SHARD_NAME = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$")
 
 
+def own_first_shard(folder: Path, model: str | None = None) -> Path | None:
+    """The unique renamed first shard of a custom GGUF set in `folder`, if one can be identified."""
+    try:
+        found = sorted(p for p in Path(folder).glob("*-00001-of-*.gguf")
+                       if p.is_file() and SHARD_NAME.search(p.name))
+    except OSError:
+        return None
+    if model:
+        found = [p for p in found if not ((c := gguf_choice(p.name)) is not None and c[1] != model
+                                          and model_quant(c[1]).lower() == model_quant(model).lower())]
+        mine = [p for p in found if model.lower() in p.name.lower() or model_quant(model).lower() in p.name.lower()]
+        if len(mine) == 1:
+            return mine[0]
+        found = mine or found
+    return found[0] if len(found) == 1 else None
+
+
 def gguf_dir_shards(folder: Path, fam: dict, model: str) -> list[Path]:
     """--gguf-dir's shards (#305): every -0000i-of-0000N file of the model, N read from the first shard's name as the
     engine and tools/iq_pack.py do.  The published name first; else the one first shard in the folder whose name has
@@ -13591,6 +13608,11 @@ def own_file_map(a) -> dict:
         if role.strip() in ("shard1", "shard2", "mmproj", "mtp") and p.is_file():
             out[role.strip()] = p
             own_files_in(p)                                        # its finish mark is kept in Strata's marks/, never beside the file
+    own_dir = getattr(a, "gguf_dir", None)
+    if (own_dir and _OWN_FIRST is not None and "shard1" not in out
+            and Path(own_dir).resolve() == _OWN_FIRST.parent.resolve()):
+        out["shard1"] = _OWN_FIRST
+        own_files_in(_OWN_FIRST)
     return out
 
 
@@ -13735,17 +13757,19 @@ def qwen4_gguf_prepare(folder: Path, shard1: Path, pack: Path, build: str | None
             _is_gguf = _fh.read(4) == b"GGUF"
     except OSError:
         _is_gguf = False
+    hdr = {}
     if _is_gguf:
         hdr = qwen4_family.validate_gguf_header_before_copy(shard1, backend or "cuda")
         if not hdr.get("ok"):
             fail(str(hdr.get("error") or f"invalid Qwen4 GGUF header in {shard1.name}"),
                  "choose a supported Qwen4 GGUF build or check the downloaded file")
     trunk = folder / qwen4_family.gguf_trunk_view(build)
+    numbered_bundle = bool(hdr.get("single_file_bundle") and SHARD_NAME.search(shard1.name))
     split_args = qwen4_family.gguf_split_args(build, backend=backend)       # the row's extra split arguments are part of the stamp: other arguments, another trunk (made again)
     split_mismatch = qwen4_family.split_shards_header_mismatch(shard1) if (direct_native and not split_args and not trunk.is_file()) else None
     if split_mismatch:
         say(f"  Split shard header mismatch ({split_mismatch}): falling back to single-file trunk view + --ple-gguf ...")
-    if direct_native and not split_args and not trunk.is_file() and not split_mismatch and qwen4_family.split_shards_complete(shard1):
+    if direct_native and not numbered_bundle and not split_args and not trunk.is_file() and not split_mismatch and qwen4_family.split_shards_complete(shard1):
         prepared_again(pack, "iq_pack")
         pack_there = (pack / "native_experts.txt").exists() and (pack / "tokenizer" / "vocab.json").exists()
         pack_from = prepared_files.source_state(pack, shard1, ["--direct-native"]) if pack_there else "unknown"
@@ -19334,13 +19358,16 @@ def main() -> int:
             ap.error(f"--custom-label is for the model families Strata's engines run, not {a.family}: " + ", ".join(sorted(custom_models.SUPPORTED_FAMILIES)))
         a.custom_label = custom_models.clean_label(a.custom_label)
         a.custom_source = os.path.abspath(os.path.expanduser(str(a.gguf_dir)))
+        global _OWN_FIRST                          # the picked GGUF file itself (its first shard): the file set is this one, not the one under a published name
+        _OWN_FIRST = None
         if Path(a.gguf_dir).is_file() and Path(a.gguf_dir).suffix.lower() == ".gguf" and a.family not in INKLING_FAMILIES:
-            global _OWN_FIRST                          # the picked GGUF file itself (its first shard): the file set is this one, not the one under a published name
             _OWN_FIRST = Path(a.custom_source)
             _shard = re.match(r"^(.+)-\d{5}-of-(\d{5})\.gguf$", _OWN_FIRST.name, re.I)
             if _shard and (_OWN_FIRST.with_name(f"{_shard.group(1)}-00001-of-{_shard.group(2)}.gguf")).is_file():
                 _OWN_FIRST = _OWN_FIRST.with_name(f"{_shard.group(1)}-00001-of-{_shard.group(2)}.gguf")
             a.gguf_dir = str(_OWN_FIRST.parent)
+        else:
+            _OWN_FIRST = own_first_shard(Path(a.custom_source), a.model)
     if getattr(a, "gguf_dir", None):                   # the person's own files: their finish marks go to Strata's marks/, never beside them
         own_files_in(a.gguf_dir)
     if getattr(a, "dsv41_package", None):              # DeepSeek's engine package: no longer offered (strata_control/retired.py)

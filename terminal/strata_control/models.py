@@ -376,6 +376,7 @@ _QWEN4_HEADERS = {
     ),
     "UD-IQ4_XS": (
         (912, 32_025_533_952, frozenset({"IQ4_XS", "Q4_K", "Q5_K"})),  # Unsloth 252c8a4e / e1bd2361, both shard headers
+        (912, 32_036_540_960, frozenset({"IQ4_XS", "Q4_K", "Q5_K"})),  # ThinkingCap's three-shard single-file bundle
     ),
 }
 
@@ -412,6 +413,40 @@ def _qwen4_published_gguf(shards: list[Path], tensors: int, payload: int, expert
         "expected_expert_types": sorted(matched[2]),
         "expected_tensor_count": matched[0],
         "setup_args_hint": ["--family", qwen4_family.FAMILY, "--model", model, "--gguf-dir", str(shards[0].parent)],
+    }
+
+
+def _qwen4_bundle_gguf(shards: list[Path], tensors: int, payload: int, experts: set[str]) -> dict | None:
+    """Recognize a complete, renamed Qwen4 single-file bundle such as ThinkingCap's three shards.
+
+    Unsloth's published GGUF layout has a separate PLE shard, while these community files keep the PLE table in
+    shard 1 and distribute the remaining tensors over all shards.  The exact header fingerprint prevents a
+    different model with the same family being adopted; the PLE and split checks make sure setup can use the
+    bundle without inventing a second shard.
+    """
+    if len(shards) < 3:
+        return None
+    from strata_control import qwen4_family
+    matches = [model for model, rows in _QWEN4_HEADERS.items()
+               if (tensors, payload, frozenset(experts)) in rows]
+    if len(matches) != 1:
+        return None
+    try:
+        header = qwen4_family.validate_gguf_header_before_copy(shards[0], "cuda")
+    except Exception:                                         # noqa: BLE001 - an unreadable header is not a candidate
+        return None
+    if not header.get("ok") or not header.get("single_file_bundle"):
+        return None
+    if not qwen4_family.split_shards_complete(shards[0]):
+        return None
+    model = matches[0]
+    return {
+        "family": qwen4_family.FAMILY,
+        "model": model,
+        "basis": "same_layout_other_build",
+        "expected_expert_types": sorted(experts),
+        "expected_tensor_count": tensors,
+        "setup_args_hint": ["--family", qwen4_family.FAMILY, "--model", model, "--gguf-dir", str(shards[0])],
     }
 
 
@@ -1543,6 +1578,11 @@ def plan_import(raw_path: str) -> dict:
             messages.append(f'Hy4.1-Flash GGUF ({candidate["model"]}) ready: strata launch --family hy4-flash --model-path "{shards[0]}"{engram_flag}')
     if candidate is None and metadata is not None and not issues and metadata["architecture"] == "qwen4exp":
         candidate = _qwen4_published_gguf(shards, observed_tensor_count, observed_payload, observed_experts)
+        if candidate is None:
+            candidate = _qwen4_bundle_gguf(shards, observed_tensor_count, observed_payload, observed_experts)
+            if candidate is not None:
+                messages.append(f"These files are a Qwen4 single-file bundle with the layout of {candidate['family']} "
+                                f"{candidate['model']}, so Strata uses them as that model. Check a few answers before you rely on them.")
         if candidate is None:
             # A file set that is exactly one of the builds the install flow pins, adopted from a folder the person downloaded it
             # into (shard 1 by name and size): the pins are the source of truth, not a second fingerprint table.
