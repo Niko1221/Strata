@@ -6356,6 +6356,9 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (o.kv == "q4") o.kv = "q4_0";
+#if defined(STRATA_GPU_METAL)
+    if (o.engine_builder && !o.kv_given) o.kv = "int8";
+#endif
 #if defined(STRATA_KV_FP8)
     // --kv fp8 (lane Q4-KV, kv_fp8.hpp): the INT8 pools' layout with E4M3 bytes; the same process-wide switch every kernel reads
     if (o.kv != "fp16" && o.kv != "bf16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "k8v4" && o.kv != "fp8") {
@@ -10967,6 +10970,16 @@ int main(int argc, char** argv) {
 #endif
         return (int) strata::kernels::kVerifyMaxT;
     }();
+    auto planner_window_rows = [&](bool active) {
+        constexpr int compiled = (int) strata::kernels::kVerifyMaxT;
+        const int cap = active ? strata::program::batch_window_planner::configured_window_cap(compiled) : 0;
+        const int rows = strata::program::serve_window_rows(batch_win_cap, compiled, active, cap);
+#if defined(STRATA_GPU_METAL)
+        return std::min(rows, batch_win_cap);
+#else
+        return rows;
+#endif
+    };
     auto slots_in_windows = [&](int n) {
         const int cap = batch_win_cap;
         if (batch_mtp || n <= cap) return n;
@@ -11476,12 +11489,16 @@ int main(int argc, char** argv) {
     if (o.engine_builder) {
         // The allocator has now applied the stage and group constraints.
         const int allocated = std::max(1, int(o.batch));
-        const bool waves = stages.empty() && (strata::program::batch_window_planner::planner_enabled() ||
-                           strata::core::halo_q4_active() || strata::core::kqp_parallel_active() ||
-                           strata::core::kqp_amd_batch());
-        const bool can_split = batch_mtp || o.batch_groups > 1 || waves;
-        const auto schedule = strata::program::serve_execution(compiled_engine.plan, requested_sessions,
-                                                               allocated, batch_win_cap, can_split);
+        const bool planner = stages.empty() && strata::program::batch_window_planner::planner_enabled();
+        const bool waves = stages.empty() && (strata::core::halo_q4_active() || strata::core::kqp_parallel_active() ||
+                                              strata::core::kqp_amd_batch());
+        const bool can_split = batch_mtp || o.batch_groups > 1 || planner || waves;
+        const auto& session = o.batch > 0 && !bslot_ss.empty() && !bslot_ss.front().empty()
+                                  ? *bslot_ss.front().front() : ss;
+        const auto* state = session.qsa_states ? &session.qsa_states[session.qsa_primary()] : nullptr;
+        const auto actual_kv = strata::program::serve_kv(compiled_engine.plan.backend, state, strata::kernels::kv_fp8_enabled());
+        const auto schedule = strata::program::serve_execution(compiled_engine.plan, requested_sessions, allocated,
+                                                               planner_window_rows(planner), can_split, o.kv, actual_kv);
         if (!schedule) {
             std::fprintf(stderr, "strata generate: EngineBuilder rejected %d sessions (%d fit): %s\n",
                          requested_sessions, allocated, schedule.error);
@@ -25452,11 +25469,7 @@ int main(int argc, char** argv) {
             int A = 0;
             // Wide DFlash2+Suffix batch uses the full kVerifyMaxT window (up to 16, 32, 64, or 128 rows across active slots!)
             const bool planner_active = strata::program::batch_window_planner::planner_enabled() && stages.empty();
-            const int planner_win_cap = planner_active
-                ? strata::program::batch_window_planner::effective_window_cap(
-                      (int) strata::kernels::kVerifyMaxT,
-                      strata::program::batch_window_planner::configured_window_cap((int) strata::kernels::kVerifyMaxT))
-                : batch_win_cap;
+            const int planner_win_cap = planner_window_rows(planner_active);
             int win_cap = batch_df2
                             ? std::min(batch_df2_win_cap, batch_wide_df2 ? (planner_active ? planner_win_cap : (int) strata::kernels::kVerifyMaxT) : batch_max_t())
                             : batch_mtp ? std::min(batch_max_t(), planner_active ? planner_win_cap : (int) strata::kernels::kVerifyMaxT) : planner_win_cap;
