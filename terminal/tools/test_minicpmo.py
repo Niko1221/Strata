@@ -200,6 +200,18 @@ class PromptTests(unittest.TestCase):
             self.assertEqual([i for i in ids if i >= 256],
                              [i for b in order for i in (self.tags[b.kind][0], 260, self.tags[b.kind][1])])
 
+    def test_metrics_report_the_loaded_companion(self):
+        from serve import server
+
+        engine = server.MockEngine(self.tok, "ok")
+        engine.info = {"drafting": "off"}
+        svc = server.Service(engine, self.tok, self.template)
+        svc.model_arch = "minicpmo55"
+        svc.minicpmo_args = ["--vision", "vision.gguf"]
+        for args, expected in (([], "off"), (["--dspark", "draft.safetensors"], "dspark")):
+            engine.spawn = ("strata-minicpmo", svc.minicpmo_args + args)
+            self.assertEqual(svc.metrics()["engine"]["drafting"], expected)
+
     def test_chat_sampling_and_token_counts(self):
         from serve import server
 
