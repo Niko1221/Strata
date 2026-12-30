@@ -1797,8 +1797,14 @@ def expand(value: str, cfg: dict | None = None, *, root: Path | None = None, ful
     """The engine path for `value`: unchanged when it is a path, resolved when it is a component reference. This is the
     start path, so every file's SHA-256 is checked (`full`): a changed file refuses the start instead of running.
     "component:<id>/<program>" resolves the component the same way (hashes, signature) and returns that program from the same folder."""
+    exe, _ = expand_with_backend(value, cfg, root=root, full=full)
+    return exe
+
+
+def expand_with_backend(value: str, cfg: dict | None = None, *, root: Path | None = None, full: bool = True) -> tuple[str, str | None]:
+    """The executable path and the selected component's backend, if a component was resolved."""
     if not is_reference(value):
-        return value
+        return value, None
     name, program = split_reference(value)
     backend = (cfg or {}).get("backend")
     if program and not PROGRAM_RE.fullmatch(program):
@@ -1820,10 +1826,10 @@ def expand(value: str, cfg: dict | None = None, *, root: Path | None = None, ful
             raise shape_engine.ShapeEngineMissing(shape, exc.reason, shape_engine.root(shape, root), problems=exc.problems, title=(cfg or {}).get("shape_title"),
                                                   plain=plain) from None
         if not program:
-            return str(found.exe)
+            return str(found.exe), found.backend
         wanted = program_path(found.exe, program)
         if wanted.is_file():
-            return str(wanted)
+            return str(wanted), found.backend
         raise shape_engine.ShapeEngineMissing(shape, f"the installed engine {found.version} has no {program}", shape_engine.root(shape, root),
                                               title=(cfg or {}).get("shape_title"), plain=shape_engine.missing_program_words(shape, (cfg or {}).get("shape_title"), program))
     if program:
@@ -1834,7 +1840,8 @@ def expand(value: str, cfg: dict | None = None, *, root: Path | None = None, ful
                 return str(wanted)
             raise EngineMissing(f"the installed engine {found.version} has no {program}", root or components_dir())
         raise EngineMissing(f"the run config names a program {program!r} of the component {name or COMPONENT_ID!r}, which has only its own", root or components_dir())
-    return str(resolve(root, backend=backend if backend in BACKEND_MATRIX else None, full=full, cuda_devices=cuda_devices_of_config(cfg)).exe)
+    found = resolve(root, backend=backend if backend in BACKEND_MATRIX else None, full=full, cuda_devices=cuda_devices_of_config(cfg))
+    return str(found.exe), found.backend
 
 
 def status(root: Path | None = None, *, backend: str | None = None, full: bool = False) -> dict:

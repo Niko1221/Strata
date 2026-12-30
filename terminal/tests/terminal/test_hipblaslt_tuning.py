@@ -267,9 +267,9 @@ class Apply(TempDir):
         from serve import server
         pkg = fake_package(self.root)
         (pkg / "strata").write_text("x", encoding="utf-8")
-        cfg = {"exe": "component:strata-engine", "backend": "hip"}
+        cfg = {"exe": "component:strata-engine"}
         out = io.StringIO()
-        with mock.patch.object(server.engine_component, "expand", return_value=str(pkg / "strata")), \
+        with mock.patch.object(server.engine_component, "expand_with_backend", return_value=(str(pkg / "strata"), "hip")), \
                 mock.patch.object(ht, "present_archs", return_value=["gfx1201"]), \
                 mock.patch.dict(os.environ, {}, clear=False), contextlib.redirect_stdout(out):
             os.environ.pop(ht.SWITCH, None)
