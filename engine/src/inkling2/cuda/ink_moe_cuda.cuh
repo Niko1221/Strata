@@ -1546,26 +1546,27 @@ __global__ void __launch_bounds__(128) k_ink_moe_iq_tc(
     }
     const int beg = tb.off[e];
     const int cnt = tb.cnt[e];
+    constexpr int BS = 4;  // NB=72 (18*4) for GU, NB=36 (9*4) for DN
+    __shared__ int      s_src[8 * TG];
+    __shared__ uint32_t s_xq[BS][8 * TG][8];
+    __shared__ float    s_xd[BS][8 * TG];
+    __shared__ float    s_xs[DELTA ? BS : 1][8 * TG];
+    const int tid = threadIdx.x;
     for (int k0 = 0; k0 < cnt; k0 += 8 * TG) {
         const int n_e = min(8 * TG, cnt - k0);
         const int ngrp = (n_e + 7) >> 3;   // the groups of this step that hold tokens (warp-uniform)
-        auto arow = [&](int m) -> const InkQ8_1_G32* {
-            const int slot = beg + k0 + m;
-            return aq + (size_t)(GU ? tb.tok_idx[slot] : slot) * NB;
-        };
+        if (tid < n_e) {
+            const int slot = beg + k0 + tid;
+            s_src[tid] = GU ? tb.tok_idx[slot] : slot;
+        }
+        __syncthreads();
         bool vb[TG], v0[TG], v1[TG];
-        const InkQ8_1_G32* pb[TG];
-        const InkQ8_1_G32* pc0[TG];
-        const InkQ8_1_G32* pc1[TG];
 #pragma unroll
         for (int t = 0; t < TG; ++t) {
             const int ne_t = min(8, max(0, n_e - 8 * t));
             vb[t] = g < ne_t;
             v0[t] = (2 * tig) < ne_t;
             v1[t] = (2 * tig + 1) < ne_t;
-            pb[t]  = arow(8 * t + (vb[t] ? g : 0));
-            pc0[t] = arow(8 * t + (v0[t] ? 2 * tig : 0));
-            pc1[t] = arow(8 * t + (v1[t] ? 2 * tig + 1 : 0));
         }
         float acc[NMAT][TG][4];
 #pragma unroll
@@ -1574,51 +1575,75 @@ __global__ void __launch_bounds__(128) k_ink_moe_iq_tc(
             for (int t = 0; t < TG; ++t)
 #pragma unroll
                 for (int i = 0; i < 4; ++i) acc[mt][t][i] = 0.0f;
-#pragma unroll 2
-        for (int b = 0; b < NB; ++b) {
-            uint32_t w0l[NMAT], w0h[NMAT], w1l[NMAT], w1h[NMAT];
-            float d0l[NMAT], d0h[NMAT], d1l[NMAT], d1h[NMAT], t0[NMAT], t1[NMAT];
-#pragma unroll
-            for (int mt = 0; mt < NMAT; ++mt) {
-                ink_iq_wfrag<WT>(wr[mt][0], b, tig, w0l[mt], w0h[mt], d0l[mt], d0h[mt], t0[mt]);
-                ink_iq_wfrag<WT>(wr[mt][1], b, tig, w1l[mt], w1h[mt], d1l[mt], d1h[mt], t1[mt]);
+        for (int b0 = 0; b0 < NB; b0 += BS) {
+            // Cooperative load of BS x n_e activation blocks into shared memory (shared by all 4 warps!)
+            for (int idx = tid; idx < n_e * BS; idx += 128) {
+                const int m = idx / BS;
+                const int bb = idx - m * BS;
+                const InkQ8_1_G32* xb = aq + (size_t)s_src[m] * NB + (b0 + bb);
+                const uint2* qs2 = reinterpret_cast<const uint2*>(xb->qs);
+                uint2* ds2 = reinterpret_cast<uint2*>(&s_xq[bb][m][0]);
+                ds2[0] = qs2[0];
+                ds2[1] = qs2[1];
+                ds2[2] = qs2[2];
+                ds2[3] = qs2[3];
+                s_xd[bb][m] = xb->d;
+                if constexpr (DELTA) s_xs[bb][m] = xb->s;
             }
+            __syncthreads();
 #pragma unroll
-            for (int t = 0; t < TG; ++t) {
-                if (t >= ngrp) break;
-                const InkQ8_1_G32* xb = pb[t] + b;
-                const uint32_t bw0 = vb[t] ? *reinterpret_cast<const uint32_t*>(xb->qs + 4 * tig) : 0u;
-                const uint32_t bw1 = vb[t] ? *reinterpret_cast<const uint32_t*>(xb->qs + 16 + 4 * tig) : 0u;
-                const float xd0 = v0[t] ? pc0[t][b].d : 0.0f;
-                const float xd1 = v1[t] ? pc1[t][b].d : 0.0f;
-                float xs0 = 0.0f, xs1 = 0.0f;
-                if constexpr (DELTA) { xs0 = v0[t] ? pc0[t][b].s : 0.0f; xs1 = v1[t] ? pc1[t][b].s : 0.0f; }
+            for (int bb = 0; bb < BS; ++bb) {
+                const int b = b0 + bb;
+                uint32_t w0l[NMAT], w0h[NMAT], w1l[NMAT], w1h[NMAT];
+                float d0l[NMAT], d0h[NMAT], d1l[NMAT], d1h[NMAT], t0[NMAT], t1[NMAT];
 #pragma unroll
                 for (int mt = 0; mt < NMAT; ++mt) {
-                    int32_t c[4] = {0, 0, 0, 0};
-                    if constexpr (DUAL) {
-                        int32_t e2[4] = {0, 0, 0, 0};
-                        mma_m16n8k32_s8(c, w0l[mt], w1l[mt], 0u, 0u, bw0, bw1);
-                        mma_m16n8k32_s8(e2, 0u, 0u, w0h[mt], w1h[mt], bw0, bw1);
-                        acc[mt][t][0] = fmaf(d0l[mt] * xd0, (float)c[0], fmaf(d0h[mt] * xd0, (float)e2[0], acc[mt][t][0]));
-                        acc[mt][t][1] = fmaf(d0l[mt] * xd1, (float)c[1], fmaf(d0h[mt] * xd1, (float)e2[1], acc[mt][t][1]));
-                        acc[mt][t][2] = fmaf(d1l[mt] * xd0, (float)c[2], fmaf(d1h[mt] * xd0, (float)e2[2], acc[mt][t][2]));
-                        acc[mt][t][3] = fmaf(d1l[mt] * xd1, (float)c[3], fmaf(d1h[mt] * xd1, (float)e2[3], acc[mt][t][3]));
-                    } else {
-                        mma_m16n8k32_s8(c, w0l[mt], w1l[mt], w0h[mt], w1h[mt], bw0, bw1);
-                        acc[mt][t][0] = fmaf(d0l[mt] * xd0, (float)c[0], acc[mt][t][0]);
-                        acc[mt][t][1] = fmaf(d0l[mt] * xd1, (float)c[1], acc[mt][t][1]);
-                        acc[mt][t][2] = fmaf(d1l[mt] * xd0, (float)c[2], acc[mt][t][2]);
-                        acc[mt][t][3] = fmaf(d1l[mt] * xd1, (float)c[3], acc[mt][t][3]);
-                        if constexpr (DELTA) {
-                            acc[mt][t][0] = fmaf(d0l[mt] * t0[mt], xs0, acc[mt][t][0]);
-                            acc[mt][t][1] = fmaf(d0l[mt] * t0[mt], xs1, acc[mt][t][1]);
-                            acc[mt][t][2] = fmaf(d1l[mt] * t1[mt], xs0, acc[mt][t][2]);
-                            acc[mt][t][3] = fmaf(d1l[mt] * t1[mt], xs1, acc[mt][t][3]);
+                    ink_iq_wfrag<WT>(wr[mt][0], b, tig, w0l[mt], w0h[mt], d0l[mt], d0h[mt], t0[mt]);
+                    ink_iq_wfrag<WT>(wr[mt][1], b, tig, w1l[mt], w1h[mt], d1l[mt], d1h[mt], t1[mt]);
+                }
+#pragma unroll
+                for (int t = 0; t < TG; ++t) {
+                    if (t >= ngrp) break;
+                    const int m_b = 8 * t + g;
+                    const int m_0 = 8 * t + 2 * tig;
+                    const int m_1 = m_0 + 1;
+                    const uint32_t bw0 = vb[t] ? s_xq[bb][m_b][tig]     : 0u;
+                    const uint32_t bw1 = vb[t] ? s_xq[bb][m_b][4 + tig] : 0u;
+                    const float xd0 = v0[t] ? s_xd[bb][m_0] : 0.0f;
+                    const float xd1 = v1[t] ? s_xd[bb][m_1] : 0.0f;
+                    float xs0 = 0.0f, xs1 = 0.0f;
+                    if constexpr (DELTA) {
+                        xs0 = v0[t] ? s_xs[bb][m_0] : 0.0f;
+                        xs1 = v1[t] ? s_xs[bb][m_1] : 0.0f;
+                    }
+#pragma unroll
+                    for (int mt = 0; mt < NMAT; ++mt) {
+                        int32_t c[4] = {0, 0, 0, 0};
+                        if constexpr (DUAL) {
+                            int32_t e2[4] = {0, 0, 0, 0};
+                            mma_m16n8k32_s8(c, w0l[mt], w1l[mt], 0u, 0u, bw0, bw1);
+                            mma_m16n8k32_s8(e2, 0u, 0u, w0h[mt], w1h[mt], bw0, bw1);
+                            acc[mt][t][0] = fmaf(d0l[mt] * xd0, (float)c[0], fmaf(d0h[mt] * xd0, (float)e2[0], acc[mt][t][0]));
+                            acc[mt][t][1] = fmaf(d0l[mt] * xd1, (float)c[1], fmaf(d0h[mt] * xd1, (float)e2[1], acc[mt][t][1]));
+                            acc[mt][t][2] = fmaf(d1l[mt] * xd0, (float)c[2], fmaf(d1h[mt] * xd0, (float)e2[2], acc[mt][t][2]));
+                            acc[mt][t][3] = fmaf(d1l[mt] * xd1, (float)c[3], fmaf(d1h[mt] * xd1, (float)e2[3], acc[mt][t][3]));
+                        } else {
+                            mma_m16n8k32_s8(c, w0l[mt], w1l[mt], w0h[mt], w1h[mt], bw0, bw1);
+                            acc[mt][t][0] = fmaf(d0l[mt] * xd0, (float)c[0], acc[mt][t][0]);
+                            acc[mt][t][1] = fmaf(d0l[mt] * xd1, (float)c[1], acc[mt][t][1]);
+                            acc[mt][t][2] = fmaf(d1l[mt] * xd0, (float)c[2], acc[mt][t][2]);
+                            acc[mt][t][3] = fmaf(d1l[mt] * xd1, (float)c[3], acc[mt][t][3]);
+                            if constexpr (DELTA) {
+                                acc[mt][t][0] = fmaf(d0l[mt] * t0[mt], xs0, acc[mt][t][0]);
+                                acc[mt][t][1] = fmaf(d0l[mt] * t0[mt], xs1, acc[mt][t][1]);
+                                acc[mt][t][2] = fmaf(d1l[mt] * t1[mt], xs0, acc[mt][t][2]);
+                                acc[mt][t][3] = fmaf(d1l[mt] * t1[mt], xs1, acc[mt][t][3]);
+                            }
                         }
                     }
                 }
             }
+            __syncthreads();
         }
 #pragma unroll
         for (int t = 0; t < TG; ++t) {
