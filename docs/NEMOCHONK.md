@@ -117,6 +117,8 @@ Or integrated into the main Strata engine build (`-DSTRATA_BUILD_NEMOCHONK=ON`).
   --port 8081 --host 127.0.0.1 --served-model-name nemochonk-nano-95b-q4km
 ```
 
+For JSON mode, use Strata's Python server (`strata serve`). The standalone `--port` endpoint accepts tool calls but returns HTTP 400 for `response_format` types `json_object` and `json_schema`. The Python server validates the generated output; this is not constrained decoding.
+
 In **Strata Web UI**, add an OpenAI-compatible connection pointing to `http://127.0.0.1:8081/v1` (or launch via Strata TUI / `strata serve`, which speaks the native `--serve` stdin/stdout protocol wired in `terminal/serve/nemochonk_kind.py`).
 
 ### 3. Choosing the primary GPU in Peer-Direct
