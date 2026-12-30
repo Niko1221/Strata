@@ -1057,6 +1057,20 @@ bool park_async_env() {   // STRATA_PARK_ASYNC (strata/core/conversation_snapsho
     static const bool on = [] { const char* v = ::strata::program::RuntimeConfig::value("STRATA_PARK_ASYNC"); return v != nullptr && v[0] == '1'; }();
     return on;
 }
+#if defined(STRATA_Q4_LITE)
+// Q4-73 (#8357 / #12412): chunked direct-to-SSD streaming is ON by default under q4_lite (STRATA_SPILL_STREAM=0 opts out).
+static bool spill_stream_enabled() {
+    static const bool on = [] {
+        const char* v = ::strata::program::RuntimeConfig::value("STRATA_SPILL_STREAM");
+        return v == nullptr || v[0] == '\0' || v[0] != '0';
+    }();
+    return on;
+}
+static bool ckpt_async_env() {
+    static const bool on = [] { const char* v = ::strata::program::RuntimeConfig::value("STRATA_CKPT_ASYNC"); return v != nullptr && v[0] == '1'; }();
+    return on;
+}
+#endif
 // STRATA_CKPT_POOL: unset = the engine's default (on in a single-stage serve with a conversation cache: park_pool_plan), 0 = off, any
 // other value = on.  -1 unset, 0 off, 1 on (read once)
 int ckpt_pool_env_state() {
@@ -21040,6 +21054,137 @@ int main(int argc, char** argv) {
 #endif
             return spill.can_put({src.ids, src.imgs, src.checks, src.cvec, loop_key}, bytes, why);
         };
+        // Q4-73 (#8357 / #12412): stream a conversation straight from VRAM / pinned KV pool to the SSD tier without
+        // allocating a full multi-GiB host-RAM snapshot copy (uses ~16 MiB write buffer + running state + deepest checkpoint).
+        // Default-ON under q4_lite (STRATA_SPILL_STREAM=0 opts out); single-stage without async ckpt/park copies.
+        auto spill_stream = [&](const ParkSource& src, size_t estimate, const char* why,
+                                uint64_t* out_serial = nullptr, strata::core::SessionError* out_kind = nullptr) -> bool {
+            if (out_serial) *out_serial = 0;
+            if (out_kind) *out_kind = strata::core::SessionError::none;
+            if (!spill_stream_enabled() || !spill.enabled() || !stages.empty() || !src.stage_sessions.empty() || src.ids.empty()) return false;
+            if (ckpt_async_env() || park_async_env()) return false;
+            const int64_t tokens = (int64_t) src.ids.size();
+            {
+                std::lock_guard<std::mutex> lk(spill_cost_mu);
+                if (!spill_cost.worth(tokens, (uint64_t) estimate)) {
+                    std::fprintf(stderr, "strata serve: conversation cache: not streaming %lld tokens to the SSD tier (%s): reading "
+                                         "them again (about %.0f ms here) costs less than the SSD round trip of %zu MiB (about %.0f ms)\n",
+                                 (long long) tokens, why, spill_cost.reread_ms(tokens), estimate >> 20,
+                                 spill_cost.round_trip_ms((uint64_t) estimate));
+                    return false;
+                }
+            }
+            const auto t0 = Clock::now();
+            try {
+                if (!spill_id) {
+                    std::string e;
+                    strata::core::SessionFileIdentity id;
+                    if (!session_identity(id, e, {})) {
+                        std::fprintf(stderr, "strata serve: conversation cache: could not stream %lld tokens to the SSD tier (%s): "
+                                             "no model fingerprint (%s)\n", (long long) tokens, why, e.c_str());
+                        return false;
+                    }
+                    spill_id = id;
+                }
+                if (cudaDeviceSynchronize() != cudaSuccess) return false;
+                strata::core::SessionSaveLive sl;
+                {
+                    strata::core::ConversationStateSizes z;
+                    std::string zwhy;
+                    uint64_t state = UINT64_MAX;
+                    if (strata::core::conversation_session_sizes(g, src.session, z, zwhy)) {
+                        const uint64_t q = (uint64_t) std::max<int64_t>(src.session.qsa_alloc, 0);
+                        const uint64_t per = (uint64_t) z.tail + z.dead + z.block_pos;
+                        if (q == 0 || per <= (UINT64_MAX - z.gdn - z.ple) / q) state = z.gdn + z.ple + q * per;
+                    }
+                    sl.state_bytes = state;
+                    sl.tokens = src.ids.size();
+                    sl.images = src.imgs.size();
+                    sl.kv_layers = (uint64_t) std::max<int64_t>(src.session.qsa_alloc, 0) + (src.draft0 ? 1 : 0);
+                }
+                const int64_t stream_floor_mib = std::min<int64_t>(o.conversation_cache_min_free_mib, 512);
+                const uint64_t floor = (uint64_t) stream_floor_mib << 20;
+                pools_budget.shrink((size_t) -1);
+                strata::core::release_free_heap();
+                auto admit = [&](uint64_t need, std::string& w) {
+                    const auto mem = strata::core::sample_host_memory();
+                    if (strata::core::conversation_memory_admit(mem ? std::optional<uint64_t>(mem->available) : std::nullopt,
+                                                                need, floor)) return true;
+                    w = "not enough RAM even to stream to SSD (" +
+                        (need == UINT64_MAX ? std::string("unknown") : std::to_string(need >> 20)) +
+                        " MiB plus " + std::to_string((long long) stream_floor_mib) + " MiB SSD floor, " + ram_note(mem) + ")";
+                    return false;
+                };
+                std::vector<ConvCheckpoint> disk_checks;
+                std::string w;
+                if (!strata::core::session_save_checkpoints(src.checks, sl, admit, disk_checks, w)) {
+                    std::fprintf(stderr, "strata serve: conversation cache: could not stream %lld tokens to the SSD tier (%s): %s\n",
+                                 (long long) tokens, why, w.c_str());
+                    return false;
+                }
+#ifdef STRATA_WITH_LOOP
+                const strata::core::ConversationView view{src.ids, src.imgs, disk_checks, src.cvec, src.loop_key};
+#else
+                const strata::core::ConversationView view{src.ids, src.imgs, disk_checks, src.cvec};
+#endif
+                strata::core::SavedConversation meta;
+                std::vector<strata::core::SessionKvSource> sources;
+                std::string e;
+                if (!strata::core::conversation_snapshot_sources(meta, sources, view, src.session, g, src.draft0, e)) {
+                    std::fprintf(stderr, "strata serve: conversation cache: could not stream %lld tokens to the SSD tier (%s): %s\n",
+                                 (long long) tokens, why, e.c_str());
+                    return false;
+                }
+                strata::core::SessionWriteOptions wopts;
+                wopts.min_free_bytes = (uint64_t) std::max<int64_t>(o.session_min_free_mib, 0) << 20;
+                const char* prev_where = strata::core::progress().where.load(std::memory_order_relaxed);
+                wopts.progress = [&](uint64_t done, uint64_t) {
+                    spill_flush_bytes.store(0, std::memory_order_release);
+                    strata::core::progress_at("request: streaming parked conversation to SSD, MiB", (int64_t) (done >> 20));
+                    strata::core::progress_allow(0);
+                };
+                wopts.phase = [&](const char* phase, uint64_t bytes) {
+                    spill_flush_bytes.store(bytes, std::memory_order_release);
+                    strata::core::progress_at(phase);
+                    strata::core::progress_allow(strata::core::session_phase_limit_s(bytes));
+                };
+                uint64_t serial = 0;
+                strata::core::SessionError kind = strata::core::SessionError::none;
+                const bool ok = spill.put_sources(meta, sources, *spill_id, e, &serial, wopts, &kind);
+                spill_flush_bytes.store(0, std::memory_order_release);
+                strata::core::progress_allow(0);
+                strata::core::progress_at(prev_where ? prev_where : "request");
+                if (out_kind) *out_kind = kind;
+                const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+                if (!ok) {
+                    std::fprintf(stderr, "strata serve: conversation cache: could not stream %lld tokens to the SSD tier (%s): %s\n",
+                                 (long long) tokens, why, e.c_str());
+                    return false;
+                }
+#ifdef STRATA_WITH_LOOP
+                const uint64_t key = spill_key_of(src.ids, src.imgs, src.cvec, src.loop_key);
+#else
+                const uint64_t key = spill_key_of(src.ids, src.imgs, src.cvec, 0);
+#endif
+                spill_guard.written(key, serial);
+                if (const auto en = spill.find(serial)) {
+                    std::lock_guard<std::mutex> lk(spill_cost_mu);
+                    spill_cost.saw_write(en->bytes, ms);
+                }
+                if (out_serial) *out_serial = serial;
+                std::fprintf(stderr, "strata serve: conversation cache: streamed %lld tokens%s to the SSD tier (%s) in %.1f ms, "
+                                     "%zu of %zu checkpoints, no RAM copy of the K/V; on SSD %zu, %llu MiB\n",
+                             (long long) tokens, src.what.c_str(), why, ms, disk_checks.size(), src.checks.size(), spill.size(),
+                             (unsigned long long) (spill.bytes() >> 20));
+                return true;
+            } catch (const std::bad_alloc&) {
+                spill_flush_bytes.store(0, std::memory_order_release);
+                strata::core::progress_allow(0);
+                std::fprintf(stderr, "strata serve: conversation cache: could not stream %lld tokens to the SSD tier (%s): out of memory\n",
+                             (long long) tokens, why);
+                return false;
+            }
+        };
 #endif
         auto park_source = [&](const ParkSource& src, size_t held) -> bool {
             // #2049: parking copies the outgoing conversation's running checkpoints and K/V into host memory, which
@@ -21228,12 +21373,35 @@ int main(int argc, char** argv) {
                 return true;
             }
 #endif
+#if defined(STRATA_Q4_LITE)
+            // Q4-73 (#8357 / #12412): try chunked direct-to-SSD streaming without holding a multi-GiB RAM K/V copy.
+            auto try_stream_to_ssd = [&](const char* why) -> bool {
+                if (n_st != 0) return false;
+                if (conversations.guarding() && conversations.guard_blocked()) return false;
+                if (spill_stream_enabled() && spill.enabled() && !reuse.kv.empty()) {
+                    reuse = {};
+                    strata::core::release_free_heap();
+                }
+                uint64_t streamed_serial = 0;
+                strata::core::SessionError skind = strata::core::SessionError::none;
+                if (!spill_stream(src, estimate, why, &streamed_serial, &skind)) {
+                    spill_direct_kind = skind;
+                    return false;
+                }
+                drop_older(older.release());
+                drop_ssd_superseded(streamed_serial);
+                return true;
+            };
+#endif
             if (!disk_only && !conversations.make_room(estimate, held)) {
                 if (!spill_direct) {
                     std::fprintf(stderr, "strata serve: conversation cache: skip parking (snapshot %zu MiB exceeds available budget)\n",
                                  estimate >> 20);
                     return true;
                 }
+#if defined(STRATA_Q4_LITE)
+                if (try_stream_to_ssd(conversations.enabled() ? "larger than the RAM budget" : "RAM cache budget is 0")) return true;
+#endif
                 disk_only = true;
                 std::fprintf(stderr, "strata serve: conversation cache: %s; writing %zu MiB snapshot directly to the SSD tier\n",
                              conversations.enabled() ? "snapshot exceeds the RAM budget" : "RAM cache budget is 0",
@@ -21356,11 +21524,23 @@ int main(int argc, char** argv) {
                     }
                 }
                 if (!fits) {
+#if defined(STRATA_Q4_LITE)
+                    if (spill_direct && try_stream_to_ssd(disk_only ? "physical RAM short for direct-to-SSD RAM copy"
+                                                                     : "physical RAM short for a RAM copy")) return true;
+                    const int64_t eff_floor_mib = (int64_t) (capture_floor >> 20);
+                    std::fprintf(stderr, "strata serve: conversation cache: %s (physical RAM admission; need %zu MiB plus %lld MiB floor, %s; evicted %zu, %zu still parked%s%s)\n",
+                                 disk_only ? "skip direct-to-SSD spill" : "skip parking",
+                                 additional >> 20, (long long) eff_floor_mib, ram_note(mem).c_str(),
+                                 evicted, conversations.size(),
+                                 no_progress ? "; the last eviction gave no memory back, so the rest stay parked" : "",
+                                 cannot_help_note.c_str());
+#else
                     std::fprintf(stderr, "strata serve: conversation cache: skip parking (physical RAM admission; need %zu MiB plus %lld MiB floor, %s; evicted %zu, %zu still parked%s%s)\n",
                                  additional >> 20, (long long) o.conversation_cache_min_free_mib, ram_note(mem).c_str(),
                                  evicted, conversations.size(),
                                  no_progress ? "; the last eviction gave no memory back, so the rest stay parked" : "",
                                  cannot_help_note.c_str());
+#endif
                     return true;
                 }
                 if (evicted)
@@ -30706,6 +30886,14 @@ int main(int argc, char** argv) {
                     const uint64_t sp_bytes = sp_entry->bytes;
                     strata::core::SavedConversation image;
                     std::string why;
+#if defined(STRATA_Q4_LITE)
+                    // Shield the SSD entry we are about to read back so RAM evictions pushed into spill_writer cannot evict it.
+                    struct SsdReadGuard {
+                        strata::core::ConversationSpill& s;
+                        explicit SsdReadGuard(strata::core::ConversationSpill& sp_ref, uint64_t sn) : s(sp_ref) { s.guard(sn); }
+                        ~SsdReadGuard() { s.guard(0); }
+                    } ssd_read_guard(spill, sp.serial);
+#endif
                     try {
                         strata::core::SessionReadLimits limits;
                         // S1 + Q4-73: reading back from SSD tier (temporary or persistent) uses a 512 MiB RAM floor (matching write floor).

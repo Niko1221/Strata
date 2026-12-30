@@ -570,6 +570,9 @@ public:
     void guard(uint64_t serial) { guarded_ = serial; last_guarded_ = serial; guard_blocked_ = false; }
     void unguard() { guarded_ = 0; }
     bool guard_blocked() const { return guard_blocked_; }
+#if defined(STRATA_Q4_LITE)
+    bool guarding() const { return guarded_ != 0; }
+#endif
     size_t borrowed() const { return borrowed_; }
     void count_borrow(uint64_t serial = 0) {
         ++borrowed_;

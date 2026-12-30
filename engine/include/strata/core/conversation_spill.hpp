@@ -345,6 +345,9 @@ public:
         budget_ = SpillBudget{cap, 0, 0};
         tick_ = 0;
         next_serial_ = 1;
+#if defined(STRATA_Q4_LITE)
+        guarded_ = 0;
+#endif
         if (adopted) *adopted = 0;
         const bool ok = ns_.open(root, error, cleaned, persist ? &persist->model : nullptr);
         if (ok && ns_.persistent()) {
@@ -426,8 +429,39 @@ public:
     bool put(const SavedConversation& image, const SessionFileIdentity& id, std::string& error,
              uint64_t* serial_out = nullptr, const SessionWriteOptions& write_opts = {},
              SessionError* kind = nullptr, uint64_t keep = 0) {
-        if (kind) *kind = SessionError::none;
         const uint64_t need = (uint64_t) image.bytes() + kFileTables;
+        return put_with(image, need, [&](const std::string& path, size_t& written, std::string& e,
+                                         const SessionWriteOptions& o, SessionStatus* st) {
+            return session_file_write(path, image, id, written, e, o, st);
+        }, id, error, serial_out, write_opts, kind, keep);
+    }
+
+    /// Q4-73 (#8357 / #12412 / #9521): stream an entry directly from VRAM / pinned KV pool (`kv`) without making
+    /// a full host-RAM copy of the K/V (`meta.kv` must be empty). File bytes are identical to `put()`.
+    bool put_sources(const SavedConversation& meta, const std::vector<SessionKvSource>& kv, const SessionFileIdentity& id,
+                     std::string& error, uint64_t* serial_out = nullptr, const SessionWriteOptions& write_opts = {},
+                     SessionError* kind = nullptr, uint64_t keep = 0) {
+        if (kind) *kind = SessionError::none;
+        if (!meta.kv.empty()) { error = "put_sources: the K/V comes from the sources, not from meta"; return false; }
+        uint64_t need = (uint64_t) meta.bytes() + kFileTables;
+        for (const auto& s : kv)
+            for (const size_t n : s.sizes) need += (uint64_t) n + 64;
+        return put_with(meta, need, [&](const std::string& path, size_t& written, std::string& e,
+                                        const SessionWriteOptions& o, SessionStatus* st) {
+            return session_file_write(path, meta, kv, id, written, e, o, st);
+        }, id, error, serial_out, write_opts, kind, keep);
+    }
+
+    /// Protect entry `serial` from eviction / supersession while a restore is making room to read it back (0 clears).
+    void guard(uint64_t serial) { std::lock_guard<std::mutex> lk(mu_); guarded_ = serial; }
+
+private:
+    template <class WriteFn>
+    bool put_with(const SavedConversation& image, uint64_t need, WriteFn&& write_fn,
+                  const SessionFileIdentity& id, std::string& error,
+                  uint64_t* serial_out, const SessionWriteOptions& write_opts,
+                  SessionError* kind, uint64_t keep) {
+        if (kind) *kind = SessionError::none;
         const States st_img = states(image);
         uint64_t beside = 0;
         uint64_t serial = 0;
@@ -452,7 +486,7 @@ public:
         SessionWriteOptions o = write_opts;
         if (o.min_free_bytes) o.min_free_bytes += beside;
         SessionStatus st;
-        if (!session_file_write(f.string(), image, id, written, error, o, &st)) {
+        if (!write_fn(f.string(), written, error, o, &st)) {
             if (kind) *kind = st.error;
             return false;
         }
@@ -477,7 +511,9 @@ public:
         pending.listed = true;
         // the same conversation grown: an entry whose tokens are a prefix of this one's is served by this one in full
         for (size_t i = entries_.size() - 1; i-- > 0;)   // (all but the new one, the last)
-            if ((keep == 0 || entries_[i].serial != keep) && superseded_by(entries_[i], st_img)) drop_locked(i);
+            if ((keep == 0 || entries_[i].serial != keep) &&
+                (guarded_ == 0 || entries_[i].serial != guarded_) &&
+                superseded_by(entries_[i], st_img)) drop_locked(i);
         while (budget_.used + budget_.reserved > budget_.cap + leaving_locked()) {   // (a file larger than its estimate)
             const size_t victim = lru_locked({}, keep);
             if (victim == SIZE_MAX || victim + 1 == entries_.size()) break;   // (never the new one)
@@ -486,6 +522,8 @@ public:
         if (serial_out) *serial_out = serial;
         return true;
     }
+
+public:
 #else
     bool put(const SavedConversation& image, const SessionFileIdentity& id, std::string& error,
              uint64_t* serial_out = nullptr, const SessionWriteOptions& write_opts = {}) {
@@ -659,7 +697,12 @@ public:
         if (entries_.empty()) return {};
         std::vector<size_t> out;
         for (size_t i = entries_.size(); i-- > 0;)
+#if defined(STRATA_Q4_LITE)
+            if ((keep_serial != 0 && entries_[i].serial == keep_serial) ||
+                (guarded_ != 0 && entries_[i].serial == guarded_)) continue;
+#else
             if (keep_serial != 0 && entries_[i].serial == keep_serial) continue;
+#endif
             else
 #ifdef STRATA_WITH_LOOP
             if (!(ns_.persistent() && same_live(entries_[i], ids, imgs, cvec, loop_key)) &&
@@ -700,6 +743,9 @@ public:
     }
     void close() {
         std::lock_guard<std::mutex> lk(mu_);
+#if defined(STRATA_Q4_LITE)
+        guarded_ = 0;
+#endif
         if (!ns_.persistent()) while (!entries_.empty()) drop_locked(entries_.size() - 1);   // (a stable folder keeps its entries)
         entries_.clear();
         peers_.clear();
@@ -798,7 +844,8 @@ private:
         size_t b = SIZE_MAX;
         for (size_t i = 0; i < entries_.size(); ++i) {
             const Entry& e = entries_[i];
-            if (e.peer || e.leaving || (keep != 0 && e.serial == keep) || (!go.empty() && go[i])) continue;
+            if (e.peer || e.leaving || (keep != 0 && e.serial == keep) ||
+                (guarded_ != 0 && e.serial == guarded_) || (!go.empty() && go[i])) continue;
             if (b == SIZE_MAX || e.used < entries_[b].used) b = i;
         }
         return b;
@@ -874,7 +921,9 @@ private:
         uint64_t replaced = 0, freed = 0;
         for (size_t i = 0; i < entries_.size(); ++i) {
             if (entries_[i].peer) continue;
-            if ((keep == 0 || entries_[i].serial != keep) && superseded_by(entries_[i], image)) go[i] = kReplaced;
+            if ((keep == 0 || entries_[i].serial != keep) &&
+                (guarded_ == 0 || entries_[i].serial != guarded_) &&
+                superseded_by(entries_[i], image)) go[i] = kReplaced;
             if (go[i] == kReplaced || entries_[i].leaving) replaced += entries_[i].bytes;
         }
         while (budget_.used - replaced - freed + budget_.reserved > budget_.cap - need) {
@@ -1144,6 +1193,9 @@ private:
     SpillBudget budget_;
     std::vector<Entry> entries_;
     uint64_t next_serial_ = 1, tick_ = 0;
+#if defined(STRATA_Q4_LITE)
+    uint64_t guarded_ = 0;   // entry protected while restore makes room to read it back
+#endif
 };
 
 /// The best prefix a parked image gives `prompt`, by the RAM cache's rule (its live state or a checkpoint, same pictures, same
