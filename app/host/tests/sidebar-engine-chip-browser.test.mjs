@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { createServer as createViteServer } from 'vite';
 import { chromium } from 'playwright-core';
 
-test('the engine status follows the secondary line and remains visible in the rail', {skip: !process.env.STRATA_TEST_CHROME && 'set STRATA_TEST_CHROME to run browser test'}, async t => {
+test('the engine status follows the secondary line when the sidebar is open', {skip: !process.env.STRATA_TEST_CHROME && 'set STRATA_TEST_CHROME to run browser test'}, async t => {
   const vite = await createViteServer({
     root: fileURLToPath(new URL('..', import.meta.url)),
     server: {middlewareMode: true, hmr: false, proxy: {}},
@@ -21,19 +21,31 @@ test('the engine status follows the secondary line and remains visible in the ra
   t.after(() => browser.close());
   const page = await browser.newPage({viewport: {width: 1400, height: 900}});
   page.setDefaultTimeout(7500);
-  await page.route('**/api/**', route => new URL(route.request().url()).pathname === '/api/workspaces'
-    ? route.fulfill({json: {id: 'root', name: 'Work', path: ''}}) : route.fulfill({status: 404, json: {}}));
+  await page.route('**/api/**', route => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === '/api/workspaces') return route.fulfill({json: {id: 'root', name: 'Work', path: ''}});
+    if (path === '/api/local-models') {
+      const model = {id: 'demo', local: true, name: 'Long name '.repeat(20), quant: '长会话'.repeat(30)};
+      return route.fulfill({json: {variantId: model.id, library: {loaded: model.id, variants: [model]}}});
+    }
+    return route.fulfill({status: 404, json: {}});
+  });
   await page.goto(`http://127.0.0.1:${server.address().port}/tests/fixtures/all-chats.html`, {timeout: 60000});
 
   const chip = page.locator('.enginechip');
-  await chip.waitFor();
+  await page.locator('.nav a[title="Models"]').waitFor();
+  assert.equal(await chip.count(), 0);
   // The fixture renders Sidebar without the app shell.
-  await page.locator('#root').evaluate(root => { root.className = 'app'; });
-  await chip.evaluate(button => {
-    button.dataset.state = 'busy';
-    button.querySelector('.enginechip__title').textContent = 'Long name '.repeat(20);
-    button.querySelector('.enginechip__sub').textContent = 'Working · ' + '长会话'.repeat(30);
+  await page.locator('#root').evaluate(async root => {
+    await import('/src/styles/navigation.css');
+    root.className = 'app';
+    root.dataset.layout = 'desktop';
+    const {addLocalModel, refreshMonitor} = await import('/src/lib/store.ts');
+    await addLocalModel('demo');
+    await refreshMonitor(async () => ({phase: 'generating', history: []}));
+    await document.fonts.ready;
   });
+  await page.locator('.enginechip[data-state="busy"]').waitFor();
   const dot = chip.locator('.enginechip__dot');
   assert.equal(await dot.count(), 1);
   const title = await chip.locator('.enginechip__title').boundingBox();
@@ -43,14 +55,15 @@ test('the engine status follows the secondary line and remains visible in the ra
   assert.ok(mark.x - (sub.x + sub.width) >= 4, 'space for the halo');
   assert.ok(Math.abs(mark.x + mark.width - title.x - title.width) < 1);
 
-  await page.locator('#root').evaluate(async root => {
-    root.dataset.rail = 'true';
-    await Promise.all(root.getAnimations().map(animation => animation.finished));
-  });
-  assert.equal(await chip.locator('.enginechip__sub').isVisible(), false);
-  assert.ok(await dot.isVisible());
-  const rail = await chip.boundingBox();
-  const light = await dot.boundingBox();
-  assert.ok(light.x >= rail.x + 4 && light.x + light.width <= rail.x + rail.width - 4);
-  assert.ok(light.y >= rail.y + 4 && light.y + light.height <= rail.y + rail.height - 4);
+  for (const hidden of [true, false]) {
+    await page.locator('#root').evaluate(async (root, hide) => {
+      const {toggleRail} = await import('/src/lib/store.ts');
+      toggleRail();
+      root.dataset.sidebarHidden = String(hide);
+    }, hidden);
+    await page.locator(hidden ? '.nav[inert]' : '.nav:not([inert])').waitFor({state: 'attached'});
+    await dot.waitFor({state: hidden ? 'hidden' : 'visible'});
+  }
+  await chip.press('Enter');
+  await page.waitForURL(/models/);
 });

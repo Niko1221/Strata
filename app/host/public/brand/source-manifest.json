@@ -1,5 +1,5 @@
 {
-  "source_root": "/Users/nikoveit/Documents/Strata-Design/design-iteration/Strata-Logo-DesignFiles",
+  "source_root": "../Strata-Logo-DesignFiles",
   "preparation": "scripts/prepare-brand-assets.py",
   "font": "public/fonts/GTWalsheimPro-Bold.woff2",
   "font_sha256": "041cee9382bcbbc2e42bbbf5ef33c1efafd0bb4074554c5e861c9b1c7991b95d",

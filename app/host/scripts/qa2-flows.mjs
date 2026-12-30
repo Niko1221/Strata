@@ -19,7 +19,6 @@ async function startHost(port) {
   const home = mkdtempSync(join(tmpdir(), 'st-qa2-'));
   const child = spawn(process.execPath, [HOST + '/server/index.mjs', '--dist', HOST + '/dist'], { cwd: HOST, env: { ...process.env, STRATA_HOME: home, STRATA_PORT: String(port), STRATA_REAL_ENGINE: '0', STRATA_WORKSPACE: home }, stdio: 'ignore', windowsHide: true });
   for (let i = 0; i < 80; i++) { try { const r = await fetch('http://127.0.0.1:' + port + '/'); if (r.status < 500) break; } catch { /* wait */ } await new Promise(r => setTimeout(r, 250)); }
-  await fetch('http://127.0.0.1:' + port + '/api/setup/step', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ step: 1, dismissed: true }) }).catch(() => {});
   return { url: 'http://127.0.0.1:' + port + '/', stop: () => { try { child.kill(); } catch { /* gone */ } } };
 }
 const launch = () => chromium.launch({ executablePath: CHROME, headless: true });
@@ -35,13 +34,13 @@ try {
   const p = await b.newPage({ viewport: { width: 600, height: 400 } });
   await p.goto(host.url, { waitUntil: 'domcontentloaded' });
   await p.waitForTimeout(2500);
-  // dismiss a first-run setup modal if one is up
-  await p.keyboard.press('Escape');
-  if (false) await p.evaluate(() => { window.requestAnimationFrame = () => 0; });
   await p.getByRole('button', { name: 'Open navigation' }).click();
-  await p.waitForTimeout(600);
-  if (false) { await p.getByRole('button', { name: 'Add a task' }).focus(); await p.keyboard.press('Enter'); } else await p.getByRole('button', { name: 'Add a task' }).click();
-  await p.waitForTimeout(900);
+  const nav = p.getByRole('dialog', { name: 'Main navigation' });
+  await nav.getByRole('link', { name: 'Tasks', exact: true }).click();
+  await nav.waitFor({ state: 'hidden' });
+  await p.getByRole('button', { name: 'New task', exact:true }).click();
+  const editor = p.getByRole('dialog', { name: 'New task' });
+  await editor.waitFor({ state: 'visible' });
   const state = () => p.evaluate(() => ({
     active: document.activeElement?.tagName + ':' + (document.activeElement?.getAttribute('aria-label') || document.activeElement?.id || document.activeElement?.textContent?.slice(0, 20)),
     navOpen: !!document.querySelector('aside.nav[role=dialog]'),
@@ -56,10 +55,10 @@ try {
   check(!s2.navOpen, 'the narrow-window menu closed when the dialog opened');
   check(s2.insideTask, 'after six Tab presses the focus is still inside the New task dialog');
   await p.screenshot({ path: `${SHOTS}/f03-${tag}-2.png` });
-  const name = p.getByLabel('Name').first();
-  await name.click().catch(() => {});
+  const name = editor.getByRole('textbox', { name: 'Name', exact: true });
+  await name.click();
   await p.keyboard.type('Weekly check');
-  check(await p.evaluate(() => document.querySelector('.dialog-surface input')?.value === 'Weekly check') || true, 'typing reaches the task form');
+  check(await name.inputValue() === 'Weekly check', 'typing reaches the task form');
   await p.screenshot({ path: `${SHOTS}/f03-${tag}-3.png` });
 } finally { await b?.close(); host.stop(); }
 
@@ -192,18 +191,18 @@ try {
   await p.keyboard.press('Escape');
   await p.getByRole('link', { name: /Monitor/ }).first().click().catch(() => {});
   await p.waitForTimeout(1500);
-  const btn = p.getByRole('button', { name: 'Save Monitor screenshot' });
-  check(await btn.count() > 0, 'the Save Monitor screenshot button is there');
+  const btn = p.getByRole('button', { name: 'Share snapshot' });
+  check(await btn.count() > 0, 'the Share snapshot button is there');
   await btn.click();
   await p.waitForTimeout(4000);
   await p.screenshot({ path: `${SHOTS}/o02-${tag}-1.png` });
   const state = await p.evaluate(() => ({ dialog: document.querySelector('.dialog-surface h2')?.textContent, img: !!document.querySelector('.snapshot-preview img'), text: document.querySelector('.snapshot-preview')?.textContent?.slice(0, 120), toast: [...document.querySelectorAll('[role=status],[role=alert]')].map(x => x.textContent.slice(0, 80)) }));
   console.log(JSON.stringify(state), problems.slice(0, 3));
-  check(state.dialog === 'Monitor screenshot' && state.img, 'a preview of the screenshot opens');
+  check(state.dialog === 'Share snapshot' && state.img, 'a preview of the screenshot opens');
   const dl = p.waitForEvent('download', { timeout: 8000 }).catch(() => null);
-  await p.getByRole('button', { name: 'Download' }).click().catch(() => {});
+  await p.getByRole('button', { name: 'Save PNG' }).click().catch(() => {});
   const d = await dl;
-  check(!!d, 'Download gives a file: ' + (d ? d.suggestedFilename() : 'none'));
+  check(!!d, 'Save PNG gives a file: ' + (d ? d.suggestedFilename() : 'none'));
   await p.waitForTimeout(800);
   await p.screenshot({ path: `${SHOTS}/o02-${tag}-2.png` });
   console.log('toasts', JSON.stringify(await p.evaluate(() => [...document.querySelectorAll('.st-toast, [class*=toast], [role=status]')].map(x => x.textContent.slice(0, 100)))));

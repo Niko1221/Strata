@@ -1,0 +1,656 @@
+#pragma once
+// Cleanroom backend-agnostic 3-Tier Session Cache Core (VRAM/UMA <-> Host RAM <-> NVMe SSD)
+// for Hy4.1-Flash across CUDA, HIP, SYCL, and Metal (ARCH-15).
+//
+// Architecture:
+//   - Tier 1: Live GPU / UMA KV + SWA ring + IndexPool state (owned by backend runner).
+//   - Tier 2: Host RAM LRU cache bounded by `ram_budget_bytes` & `ram_max_slots`.
+//   - Tier 3: NVMe SSD `SessionDiskStore` (STHY4PK2, default 32 GiB / 64 sessions, >= 4 GiB disk floor).
+//
+// Invariants:
+//   1. True Spill-on-Eviction Cascade: evicting an LRU entry from Tier-2 RAM spills it to Tier-3 SSD
+//      instead of dropping it; oversized chats (or RAM-tight chats) spill directly to Tier-3 SSD.
+//   2. Copy-on-Restore + Sub-Agent Protection: restoring a Tier-2 RAM donor promotes it to MRU and
+//      never deletes it; passing `protect_ram_id` prevents a short sub-agent/title prompt from evicting
+//      the active main chat's parked KV state.
+//   3. Tier-3 -> Tier-2 Promotion: restoring from SSD checksum-verifies via STHY4PK2/STHY4PK1 and
+//      promotes the session back into Tier-2 RAM (if it fits & RAM admits) while carrying 42 KB expert
+//      heat and verified vision ImageSpanHash records.
+//   4. Zero-Env Telemetry: tracks exact counters for RAM/SSD parks, spills, restores, evictions, and bytes.
+
+#include "strata/hy4flash_gguf/session_disk.hpp"
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <functional>
+#include <list>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace strata::hy4_flash {
+
+/// Resolve a safe out-of-the-box default spill directory respecting sandbox env vars (`STRATA_HOME`,
+/// `STRATA_DATA_DIR`, `LOCALAPPDATA`, `XDG_STATE_HOME`, `HOME`, or `temp_directory_path`).
+inline std::string default_session_cache_dir() {
+    auto non_empty_env = [](const char* k) -> std::string {
+        return session_disk_detail::session_getenv(k);
+    };
+    if (const std::string data = non_empty_env("STRATA_DATA_DIR"); !data.empty()) {
+        return (std::filesystem::path(data) / "sessions" / "hy4-flash").string();
+    }
+    if (const std::string shome = non_empty_env("STRATA_HOME"); !shome.empty()) {
+        return (std::filesystem::path(shome) / "sessions" / "hy4-flash").string();
+    }
+#ifdef _WIN32
+    if (const std::string local = non_empty_env("LOCALAPPDATA"); !local.empty()) {
+        return (std::filesystem::path(local) / "Strata" / "sessions" / "hy4-flash").string();
+    }
+    if (const std::string up = non_empty_env("USERPROFILE"); !up.empty()) {
+        return (std::filesystem::path(up) / "AppData" / "Local" / "Strata" / "sessions" / "hy4-flash").string();
+    }
+#else
+    if (const std::string xdg = non_empty_env("XDG_STATE_HOME"); !xdg.empty()) {
+        return (std::filesystem::path(xdg) / "strata" / "sessions" / "hy4-flash").string();
+    }
+    if (const std::string home = non_empty_env("HOME"); !home.empty()) {
+        return (std::filesystem::path(home) / ".local" / "state" / "strata" / "sessions" / "hy4-flash").string();
+    }
+#endif
+    std::error_code ec;
+    const auto tmp = std::filesystem::temp_directory_path(ec);
+    if (!ec && !tmp.empty()) return (tmp / "strata-sessions" / "hy4-flash").string();
+    return {};
+}
+
+/// Complete parked session image exchanged between backend Tier-1 GPU/UMA and the 3-tier manager.
+struct SessionPayload {
+    uint32_t kv_format = 0;
+    uint64_t model_key = 0;
+    uint64_t geometry_key = 0;
+    int32_t  ring_min_pos = 0;
+    int32_t  rope_delta = 0;
+    std::vector<int32_t> ids;
+    std::vector<SessionImageSpan> image_spans;
+    std::vector<uint8_t> rows;
+    std::vector<uint8_t> rings;
+    std::vector<uint16_t> heat;
+    std::vector<uint8_t> meta;
+
+    std::size_t memory_bytes() const noexcept {
+        return ids.size() * sizeof(int32_t) +
+               image_spans.size() * sizeof(SessionImageSpan) +
+               rows.size() + rings.size() +
+               heat.size() * sizeof(uint16_t) + meta.size();
+    }
+
+    SessionDiskRecord to_disk_record() const {
+        SessionDiskRecord r;
+        r.kv_format = kv_format;
+        r.model_key = model_key;
+        r.geometry_key = geometry_key;
+        r.ring_min_pos = ring_min_pos;
+        r.rope_delta = rope_delta;
+        r.ids = ids;
+        r.image_spans = image_spans;
+        r.rows = rows;
+        r.rings = rings;
+        r.heat = heat;
+        r.meta = meta;
+        return r;
+    }
+
+    static SessionPayload from_disk_record(SessionDiskRecord&& r) {
+        SessionPayload p;
+        p.kv_format = r.kv_format;
+        p.model_key = r.model_key;
+        p.geometry_key = r.geometry_key;
+        p.ring_min_pos = r.ring_min_pos;
+        p.rope_delta = r.rope_delta;
+        p.ids = std::move(r.ids);
+        p.image_spans = std::move(r.image_spans);
+        p.rows = std::move(r.rows);
+        p.rings = std::move(r.rings);
+        p.heat = std::move(r.heat);
+        p.meta = std::move(r.meta);
+        return p;
+    }
+};
+
+struct Session3TierConfig {
+    std::size_t ram_budget_bytes = 0;
+    std::size_t ram_max_slots = 4;
+    std::string ssd_dir;
+    uint64_t ssd_max_bytes = SessionDiskStore::kDefaultMaxBytes;       ///< 32 GiB
+    int ssd_max_files = SessionDiskStore::kDefaultMaxFiles;            ///< 64 sessions
+    uint64_t ssd_min_free_bytes = SessionDiskStore::kDefaultMinFreeBytes; ///< 4 GiB disk floor
+};
+
+struct Session3TierStats {
+    uint64_t ram_parks = 0;
+    uint64_t ram_restores = 0;
+    uint64_t ram_evict_to_ssd = 0;
+    uint64_t ram_evict_dropped = 0;
+    uint64_t ssd_direct_parks = 0;
+    uint64_t ssd_restores = 0;
+    uint64_t ssd_promote_to_ram = 0;
+    uint64_t ssd_evictions = 0;
+    uint64_t ssd_floor_rejects = 0;
+    uint64_t ssd_bytes_used = 0;
+    uint64_t ram_bytes_used = 0;
+    std::size_t ram_entries = 0;
+    std::size_t ssd_entries = 0;
+};
+
+class Session3TierManager {
+public:
+    enum class Tier { None, Ram, Ssd };
+
+    struct Match {
+        Tier tier = Tier::None;
+        int matched_tokens = 0;
+        uint64_t ram_id = 0;
+        std::filesystem::path ssd_path;
+        int32_t ring_min_pos = 0;
+        int stored_tokens = 0;
+    };
+
+    enum class ParkOutcome { Skipped, AlreadyParked, ParkedRam, SpilledDirectSsd };
+
+    using SwaCheckFn = std::function<bool(int32_t ring_min_pos, int stored_tokens, int target_tokens)>;
+    using RamAdmitFn = std::function<bool(std::size_t need_bytes)>;
+
+    Session3TierManager() = default;
+    explicit Session3TierManager(const Session3TierConfig& cfg) { configure(cfg); }
+
+    void configure(const Session3TierConfig& cfg) {
+        ram_.clear();
+        ssd_index_.clear();
+        scanned_ = false;
+        scanned_model_key_ = 0;
+        scanned_geom_key_ = 0;
+        scanned_kv_format_ = 0;
+        ram_budget_ = cfg.ram_budget_bytes;
+        ram_max_slots_ = cfg.ram_max_slots;
+        ram_used_ = 0;
+        stats_ = Session3TierStats{};
+        const std::string clean_dir = is_session_dir_disabled(cfg.ssd_dir) ? std::string() : cfg.ssd_dir;
+        ssd_ = SessionDiskStore(clean_dir, static_cast<std::size_t>(cfg.ssd_max_bytes),
+                                cfg.ssd_max_files, cfg.ssd_min_free_bytes);
+        sync_counters();
+    }
+
+    bool ram_enabled() const noexcept { return ram_budget_ > 0 && ram_max_slots_ > 0; }
+    bool ssd_enabled() const noexcept { return ssd_.enabled(); }
+    bool enabled() const noexcept { return ram_enabled() || ssd_enabled(); }
+
+    std::size_t ram_budget_bytes() const noexcept { return ram_budget_; }
+    std::size_t ram_max_slots() const noexcept { return ram_max_slots_; }
+    const SessionDiskStore& ssd_store() const noexcept { return ssd_; }
+    SessionDiskStore& ssd_store_mut() noexcept { return ssd_; }
+
+    const Session3TierStats& stats() const noexcept { return stats_; }
+
+    /// Format mandatory zero-env startup telemetry line.
+    std::string telemetry_info_line() const {
+        char buf[512];
+        const std::size_t ram_mib = ram_budget_ >> 20;
+        const double ssd_gib = ssd_enabled() ? (static_cast<double>(ssd_.max_bytes()) / double(1ull << 30)) : 0.0;
+        std::snprintf(buf, sizeof(buf),
+                      "INFO session_3tier_spill=%d ram_mib=%zu ram_slots=%zu ssd_dir=%s ssd_max_gib=%.1f ssd_max_files=%d",
+                      ssd_enabled() ? 1 : 0, ram_mib, ram_max_slots_,
+                      ssd_enabled() ? ssd_.dir().c_str() : "off",
+                      ssd_gib, ssd_enabled() ? ssd_.max_files() : 0);
+        return std::string(buf);
+    }
+
+    /// Clear Tier-2 RAM entries (for example after nonfinite logits); keeps Tier-3 configuration intact.
+    void clear_ram() {
+        ram_.clear();
+        ram_used_ = 0;
+        sync_counters();
+    }
+
+    /// Check if an identical `(ids, image_spans)` with equal-or-older `ring_min_pos` is already parked in Tier-2 RAM.
+    /// If found, promotes it to MRU (unless it matches `skip_ram_id`, which will be promoted on restore) and returns true.
+    bool touch_if_parked_in_ram(const std::vector<int32_t>& ids, std::size_t n_tokens,
+                                const std::vector<SessionImageSpan>& spans, int32_t live_ring_min,
+                                uint64_t skip_ram_id = 0) {
+        for (auto it = ram_.begin(); it != ram_.end(); ++it) {
+            if (it->payload.ids.size() == n_tokens &&
+                it->payload.ring_min_pos <= live_ring_min &&
+                it->payload.image_spans == spans &&
+                std::equal(it->payload.ids.begin(), it->payload.ids.end(), ids.begin())) {
+                if (it->id != skip_ram_id) ram_.splice(ram_.end(), ram_, it);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// Search Tier-2 RAM and Tier-3 SSD for the longest aligned, image-span-safe, SWA-reusable prefix
+    /// strictly exceeding `min_prefix`. Ties favor Tier-2 RAM (zero disk I/O).
+    Match find_best(uint64_t model_key, uint64_t geom_key, uint32_t kv_format,
+                    const std::vector<int32_t>& prompt,
+                    const std::vector<SessionImageSpan>& prompt_images,
+                    int align_group, int min_prefix,
+                    const SwaCheckFn& swa_check = nullptr) {
+        Match best;
+        best.matched_tokens = min_prefix;
+        if (prompt.size() < 2) return best;
+
+        const int group = std::max(1, align_group);
+        const int last = static_cast<int>(prompt.size()) - 1;
+        auto align_down = [group](int n) { return n - (n % group); };
+
+        // 1. Scan Tier-2 Host RAM entries (preferring most recent on exact tie).
+        for (auto it = ram_.begin(); it != ram_.end(); ++it) {
+            const auto& p = it->payload;
+            if (p.model_key != model_key || p.geometry_key != geom_key || p.kv_format != kv_format) continue;
+            const int lim = std::min(static_cast<int>(p.ids.size()), last);
+            int raw = 0;
+            while (raw < lim && p.ids[static_cast<std::size_t>(raw)] == prompt[static_cast<std::size_t>(raw)]) ++raw;
+            const int safe = align_down(image_safe_prefix_spans(raw, p.image_spans, prompt_images));
+            if (safe > best.matched_tokens &&
+                (!swa_check || swa_check(p.ring_min_pos, static_cast<int>(p.ids.size()), safe))) {
+                best.tier = Tier::Ram;
+                best.matched_tokens = safe;
+                best.ram_id = it->id;
+                best.ssd_path.clear();
+                best.ring_min_pos = p.ring_min_pos;
+                best.stored_tokens = static_cast<int>(p.ids.size());
+            }
+        }
+
+        // 2. Scan Tier-3 NVMe SSD index (lazy-adopts cross-restart .stpark files on first query).
+        if (ssd_.enabled()) {
+            ensure_ssd_scanned(model_key, geom_key, kv_format);
+            for (const auto& se : ssd_index_) {
+                if (se.model_key != model_key || se.geometry_key != geom_key || se.kv_format != kv_format) continue;
+                const int lim = std::min(static_cast<int>(se.ids.size()), last);
+                int raw = 0;
+                while (raw < lim && se.ids[static_cast<std::size_t>(raw)] == prompt[static_cast<std::size_t>(raw)]) ++raw;
+                const int safe = align_down(image_safe_prefix_spans(raw, se.image_spans, prompt_images));
+                if (safe > best.matched_tokens &&
+                    (!swa_check || swa_check(se.ring_min_pos, static_cast<int>(se.ids.size()), safe))) {
+                    best.tier = Tier::Ssd;
+                    best.matched_tokens = safe;
+                    best.ram_id = 0;
+                    best.ssd_path = se.path;
+                    best.ring_min_pos = se.ring_min_pos;
+                    best.stored_tokens = static_cast<int>(se.ids.size());
+                }
+            }
+        }
+        return best;
+    }
+
+    /// Promote a RAM entry to MRU (copy-on-restore) and return a pointer to its payload, or nullptr if gone.
+    const SessionPayload* restore_ram(uint64_t ram_id) {
+        for (auto it = ram_.begin(); it != ram_.end(); ++it) {
+            if (it->id == ram_id) {
+                ram_.splice(ram_.end(), ram_, it);
+                ++stats_.ram_restores;
+                sync_counters();
+                return &it->payload;
+            }
+        }
+        return nullptr;
+    }
+
+    /// Checksum-verified restore from Tier-3 SSD, automatically promoting the session back into
+    /// Tier-2 RAM (if it fits & RAM admits, spilling any evicted RAM victim back to SSD!).
+    bool restore_ssd(const std::filesystem::path& path, uint64_t model_key, uint64_t geom_key,
+                     uint32_t kv_format, SessionPayload& out,
+                     const RamAdmitFn& ram_admit = nullptr, uint64_t protect_ram_id = 0) {
+        if (!ssd_.enabled() || path.empty()) return false;
+        SessionDiskRecord rec;
+        if (!SessionDiskStore::load_verified(path, model_key, geom_key, kv_format, rec)) {
+            remove_ssd_index_path(path);
+            sync_counters();
+            return false;
+        }
+        SessionDiskStore::touch_file(path);
+        touch_ssd_index_path(path);
+        ++stats_.ssd_restores;
+
+        SessionPayload loaded = SessionPayload::from_disk_record(std::move(rec));
+        // Promote back into Tier-2 RAM when RAM tier is enabled and admits a copy (copy-on-restore).
+        if (ram_enabled()) {
+            const std::size_t need = loaded.memory_bytes();
+            if (!touch_if_parked_in_ram(loaded.ids, loaded.ids.size(), loaded.image_spans, loaded.ring_min_pos)) {
+                if (make_ram_room(need, protect_ram_id) && (!ram_admit || ram_admit(need))) {
+                    SessionPayload copy = loaded;
+                    RamEntry entry{++next_ram_id_, std::move(copy), need};
+                    ram_.push_back(std::move(entry));
+                    ram_used_ += need;
+                    ++stats_.ssd_promote_to_ram;
+                }
+            }
+        }
+        out = std::move(loaded);
+        sync_counters();
+        return true;
+    }
+
+    /// Park a live GPU/UMA session into Tier-2 RAM with true LRU -> Tier-3 SSD spill-on-eviction cascade.
+    /// Oversized sessions (or RAM-disabled / RAM-admit-denied sessions) spill directly to Tier-3 SSD!
+    ParkOutcome park(SessionPayload&& payload, uint64_t protect_ram_id = 0,
+                     const RamAdmitFn& ram_admit = nullptr) {
+        if (payload.ids.empty() || !enabled()) return ParkOutcome::Skipped;
+        const std::size_t need = payload.memory_bytes();
+
+        if (touch_if_parked_in_ram(payload.ids, payload.ids.size(), payload.image_spans,
+                                   payload.ring_min_pos, protect_ram_id)) {
+            return ParkOutcome::AlreadyParked;
+        }
+
+        // First try Tier-2 RAM (spilling evicted LRU victims cleanly to Tier-3 SSD!).
+        if (ram_enabled() && make_ram_room(need, protect_ram_id) && (!ram_admit || ram_admit(need))) {
+            RamEntry entry{++next_ram_id_, std::move(payload), need};
+            ram_.push_back(std::move(entry));
+            ram_used_ += need;
+            ++stats_.ram_parks;
+            sync_counters();
+            return ParkOutcome::ParkedRam;
+        }
+
+        // Oversized or RAM unavailable -> spill directly to Tier-3 NVMe SSD!
+        if (ssd_.enabled()) {
+            if (spill_payload_to_ssd(payload)) {
+                ++stats_.ssd_direct_parks;
+                sync_counters();
+                return ParkOutcome::SpilledDirectSsd;
+            }
+        }
+        sync_counters();
+        return ParkOutcome::Skipped;
+    }
+
+    /// Directly persist a session to Tier-3 SSD (e.g. turn-end snapshot or shutdown save) while keeping
+    /// the in-memory Tier-3 index completely consistent.
+    bool park_ssd_direct(const SessionPayload& payload) {
+        if (!ssd_.enabled() || payload.ids.empty()) return false;
+        const bool ok = spill_payload_to_ssd(payload);
+        if (ok) ++stats_.ssd_direct_parks;
+        sync_counters();
+        return ok;
+    }
+
+    /// Inspect all currently indexed Tier-3 SSD paths (for diagnostics/tests).
+    std::size_t ssd_entry_count() const noexcept { return ssd_index_.size(); }
+    std::size_t ram_entry_count() const noexcept { return ram_.size(); }
+    std::size_t ram_used_bytes() const noexcept { return ram_used_; }
+
+private:
+    struct RamEntry {
+        uint64_t id = 0;
+        SessionPayload payload;
+        std::size_t bytes = 0;
+    };
+
+    struct SsdIndexEntry {
+        std::filesystem::path path;
+        uint64_t model_key = 0;
+        uint64_t geometry_key = 0;
+        uint32_t kv_format = 0;
+        int32_t  ring_min_pos = 0;
+        int32_t  rope_delta = 0;
+        uint64_t file_bytes = 0;
+        uint64_t lru_tick = 0;
+        std::vector<int32_t> ids;
+        std::vector<SessionImageSpan> image_spans;
+    };
+
+    /// Evict oldest non-protected Tier-2 RAM entries until `need` fits in `(ram_max_slots_, ram_budget_)`.
+    /// Every evicted RAM victim spills cleanly to Tier-3 SSD instead of being dropped!
+    bool make_ram_room(std::size_t need, uint64_t protect_ram_id) {
+        if (!ram_enabled()) return false;
+        std::size_t protected_bytes = 0;
+        std::size_t protected_count = 0;
+        if (protect_ram_id != 0) {
+            for (const auto& e : ram_) {
+                if (e.id == protect_ram_id) {
+                    protected_bytes = e.bytes;
+                    protected_count = 1;
+                    break;
+                }
+            }
+        }
+        if (protected_count >= ram_max_slots_ || need > ram_budget_ - protected_bytes) return false;
+
+        while (!ram_.empty() && (ram_.size() >= ram_max_slots_ || ram_used_ + need > ram_budget_)) {
+            auto victim = ram_.end();
+            for (auto it = ram_.begin(); it != ram_.end(); ++it) {
+                if (it->id != protect_ram_id) {
+                    victim = it;
+                    break;
+                }
+            }
+            if (victim == ram_.end()) return false;
+
+            if (ssd_.enabled()) {
+                if (spill_payload_to_ssd(victim->payload)) {
+                    ++stats_.ram_evict_to_ssd;
+                } else {
+                    ++stats_.ram_evict_dropped;
+                }
+            } else {
+                ++stats_.ram_evict_dropped;
+            }
+            ram_used_ -= victim->bytes;
+            ram_.erase(victim);
+        }
+        return ram_.size() < ram_max_slots_ && ram_used_ + need <= ram_budget_;
+    }
+
+    bool spill_payload_to_ssd(const SessionPayload& payload) {
+        if (!ssd_.enabled() || payload.ids.empty()) return false;
+        ensure_ssd_scanned(payload.model_key, payload.geometry_key, payload.kv_format);
+
+        const SessionDiskRecord rec = payload.to_disk_record();
+        const uint64_t need_disk = SessionDiskStore::serialized_bytes(rec);
+        const std::filesystem::path target_path = ssd_.path_for_record(rec);
+        if (need_disk > ssd_.max_bytes()) return false;
+
+        // Deterministic LRU eviction using monotonic `lru_tick` before writing (immune to coarse FS mtime).
+        uint64_t target_existing = 0;
+        for (const auto& e : ssd_index_) {
+            if (e.path == target_path) { target_existing = e.file_bytes; break; }
+        }
+        const bool replacing = (target_existing > 0);
+        uint64_t cur_bytes = 0;
+        for (const auto& e : ssd_index_) cur_bytes += e.file_bytes;
+
+        while (!ssd_index_.empty() &&
+               ((!replacing && static_cast<int>(ssd_index_.size()) >= ssd_.max_files()) ||
+                (cur_bytes - target_existing + need_disk > ssd_.max_bytes()))) {
+            auto oldest = ssd_index_.end();
+            for (auto it = ssd_index_.begin(); it != ssd_index_.end(); ++it) {
+                if (it->path == target_path) continue;
+                if (oldest == ssd_index_.end() || it->lru_tick < oldest->lru_tick) oldest = it;
+            }
+            if (oldest == ssd_index_.end()) break;
+            std::error_code ec;
+            std::filesystem::remove(oldest->path, ec);
+            cur_bytes -= oldest->file_bytes;
+            ssd_index_.erase(oldest);
+            ++stats_.ssd_evictions;
+        }
+
+        std::string out_path_str;
+        bool floor_rejected = false;
+        std::vector<std::filesystem::path> fs_evicted;
+        const bool ok = ssd_.save(rec, &out_path_str, &floor_rejected, &fs_evicted);
+        for (const auto& ep : fs_evicted) {
+            if (remove_ssd_index_path(ep)) ++stats_.ssd_evictions;
+        }
+        if (!ok) {
+            if (floor_rejected) ++stats_.ssd_floor_rejects;
+            return false;
+        }
+
+        const std::filesystem::path final_path(out_path_str);
+        std::error_code ec;
+        const uint64_t fsz = std::filesystem::file_size(final_path, ec);
+        const uint64_t actual_bytes = ec ? need_disk : fsz;
+
+        // C2: Replace superseded older SSD files from the SAME chat (strict prefix of payload.ids
+        // with matching image spans) so multi-turn agent loops keep 1 latest file per chat instead
+        // of accumulating tens of GB of older turn snapshots.
+        for (auto it = ssd_index_.begin(); it != ssd_index_.end();) {
+            if (it->path != final_path &&
+                it->model_key == payload.model_key &&
+                it->geometry_key == payload.geometry_key &&
+                it->kv_format == payload.kv_format &&
+                !it->ids.empty() && it->ids.size() < payload.ids.size() &&
+                std::equal(it->ids.begin(), it->ids.end(), payload.ids.begin())) {
+                const bool spans_match = it->image_spans.size() <= payload.image_spans.size() &&
+                    std::equal(it->image_spans.begin(), it->image_spans.end(), payload.image_spans.begin());
+                if (spans_match) {
+                    std::error_code rm_ec;
+                    std::filesystem::remove(it->path, rm_ec);
+                    it = ssd_index_.erase(it);
+                    continue;
+                }
+            }
+            ++it;
+        }
+
+        for (auto& e : ssd_index_) {
+            if (e.path == final_path) {
+                e.model_key = payload.model_key;
+                e.geometry_key = payload.geometry_key;
+                e.kv_format = payload.kv_format;
+                e.ring_min_pos = payload.ring_min_pos;
+                e.rope_delta = payload.rope_delta;
+                e.file_bytes = actual_bytes;
+                e.lru_tick = ++ssd_tick_;
+                e.ids = payload.ids;
+                e.image_spans = payload.image_spans;
+                return true;
+            }
+        }
+        SsdIndexEntry ne;
+        ne.path = final_path;
+        ne.model_key = payload.model_key;
+        ne.geometry_key = payload.geometry_key;
+        ne.kv_format = payload.kv_format;
+        ne.ring_min_pos = payload.ring_min_pos;
+        ne.rope_delta = payload.rope_delta;
+        ne.file_bytes = actual_bytes;
+        ne.lru_tick = ++ssd_tick_;
+        ne.ids = payload.ids;
+        ne.image_spans = payload.image_spans;
+        ssd_index_.push_back(std::move(ne));
+        return true;
+    }
+
+    void ensure_ssd_scanned(uint64_t model_key, uint64_t geom_key, uint32_t kv_format) {
+        if (!ssd_.enabled()) return;
+        if (scanned_ && scanned_model_key_ == model_key && scanned_geom_key_ == geom_key &&
+            scanned_kv_format_ == kv_format) {
+            return;
+        }
+        scanned_ = true;
+        scanned_model_key_ = model_key;
+        scanned_geom_key_ = geom_key;
+        scanned_kv_format_ = kv_format;
+
+        std::error_code ec;
+        if (!std::filesystem::exists(ssd_.dir(), ec)) return;
+
+        struct Discovered {
+            std::filesystem::path path;
+            std::filesystem::file_time_type mtime;
+            SessionDiskMeta meta;
+            std::vector<int32_t> ids;
+            std::vector<SessionImageSpan> spans;
+        };
+        std::vector<Discovered> found;
+        for (const auto& entry : std::filesystem::directory_iterator(ssd_.dir(), ec)) {
+            if (ec) break;
+            std::error_code e2;
+            if (!entry.is_regular_file(e2) || entry.path().extension() != ".stpark") continue;
+            bool already = false;
+            for (const auto& ex : ssd_index_) {
+                if (ex.path == entry.path()) { already = true; break; }
+            }
+            if (already) continue;
+            SessionDiskMeta meta{};
+            std::vector<int32_t> ids;
+            std::vector<SessionImageSpan> spans;
+            if (!SessionDiskStore::peek_metadata(entry.path(), model_key, geom_key, kv_format, meta, ids, spans))
+                continue;
+            const auto mt = entry.last_write_time(e2);
+            found.push_back({entry.path(), mt, meta, std::move(ids), std::move(spans)});
+        }
+        std::sort(found.begin(), found.end(), [](const Discovered& a, const Discovered& b) {
+            return a.mtime < b.mtime;
+        });
+        for (auto& d : found) {
+            SsdIndexEntry ne;
+            ne.path = std::move(d.path);
+            ne.model_key = d.meta.model_key;
+            ne.geometry_key = d.meta.geometry_key;
+            ne.kv_format = d.meta.kv_format;
+            ne.ring_min_pos = d.meta.ring_min_pos;
+            ne.rope_delta = d.meta.rope_delta;
+            ne.file_bytes = d.meta.file_bytes;
+            ne.lru_tick = ++ssd_tick_;
+            ne.ids = std::move(d.ids);
+            ne.image_spans = std::move(d.spans);
+            ssd_index_.push_back(std::move(ne));
+        }
+        sync_counters();
+    }
+
+    bool remove_ssd_index_path(const std::filesystem::path& path) {
+        for (auto it = ssd_index_.begin(); it != ssd_index_.end(); ++it) {
+            if (it->path == path) {
+                ssd_index_.erase(it);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void touch_ssd_index_path(const std::filesystem::path& path) {
+        for (auto& e : ssd_index_) {
+            if (e.path == path) {
+                e.lru_tick = ++ssd_tick_;
+                return;
+            }
+        }
+    }
+
+    void sync_counters() noexcept {
+        stats_.ram_bytes_used = ram_used_;
+        stats_.ram_entries = ram_.size();
+        uint64_t sb = 0;
+        for (const auto& e : ssd_index_) sb += e.file_bytes;
+        stats_.ssd_bytes_used = sb;
+        stats_.ssd_entries = ssd_index_.size();
+    }
+
+    std::list<RamEntry> ram_;
+    std::size_t ram_budget_ = 0;
+    std::size_t ram_max_slots_ = 4;
+    std::size_t ram_used_ = 0;
+    uint64_t next_ram_id_ = 0;
+
+    SessionDiskStore ssd_;
+    std::vector<SsdIndexEntry> ssd_index_;
+    uint64_t ssd_tick_ = 0;
+    bool scanned_ = false;
+    uint64_t scanned_model_key_ = 0;
+    uint64_t scanned_geom_key_ = 0;
+    uint32_t scanned_kv_format_ = 0;
+
+    Session3TierStats stats_{};
+};
+
+} // namespace strata::hy4_flash
