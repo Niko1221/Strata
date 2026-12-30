@@ -129,6 +129,51 @@ static size_t ncx_lcp(const std::vector<int>& a, const std::vector<int>& b, size
     return i;
 }
 
+// Uninitialized host buffer for parked DSA KV snapshots (#12645): avoids single-threaded zero-fill
+// page faults in std::vector<uint8_t>::resize() (up to ~130-200 ms on 16K prompts) and requests
+// 2 MiB Transparent Huge Pages on Linux for large snapshots.
+struct NcxRawBuf {
+    uint8_t* ptr = nullptr;
+    size_t len = 0;
+    NcxRawBuf() = default;
+    ~NcxRawBuf() { clear(); }
+    NcxRawBuf(const NcxRawBuf&) = delete;
+    NcxRawBuf& operator=(const NcxRawBuf&) = delete;
+    NcxRawBuf(NcxRawBuf&& o) noexcept : ptr(o.ptr), len(o.len) { o.ptr = nullptr; o.len = 0; }
+    NcxRawBuf& operator=(NcxRawBuf&& o) noexcept {
+        if (this != &o) { clear(); ptr = o.ptr; len = o.len; o.ptr = nullptr; o.len = 0; }
+        return *this;
+    }
+    void clear() noexcept {
+        if (ptr) { std::free(ptr); ptr = nullptr; }
+        len = 0;
+    }
+    void resize(size_t n) {
+        if (n == len) return;
+        clear();
+        if (n == 0) return;
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+        if (n >= (4u << 20)) {
+            void* p = nullptr;
+            const size_t n_al = (n + 4095u) & ~size_t{4095u};
+            if (posix_memalign(&p, 2u << 20, n_al) == 0 && p != nullptr) {
+                ptr = static_cast<uint8_t*>(p);
+                (void)madvise(ptr, n_al, MADV_HUGEPAGE);
+                len = n;
+                return;
+            }
+        }
+#endif
+        ptr = static_cast<uint8_t*>(std::malloc(n));
+        if (!ptr) throw std::bad_alloc();
+        len = n;
+    }
+    uint8_t* data() noexcept { return ptr; }
+    const uint8_t* data() const noexcept { return ptr; }
+    size_t size() const noexcept { return len; }
+    bool empty() const noexcept { return len == 0; }
+};
+
 // Opt-in host-RAM conversation parking (--conversation-cache-mib): snapshots all live GDP recurrent checkpoints
 // (NcxCkpt) and the 8 DSA attention KV layers [0, saved_len) + Fast Partial-MTP INT8 ring so switching chats
 // restores any matching checkpoint prefix over PCIe instead of re-prefilling from token 0.
@@ -136,7 +181,7 @@ struct NcxParkedConv {
     std::vector<int> toks;
     std::vector<NcxImgSig> imgs;
     std::vector<NcxCkpt> ckpts;
-    std::vector<uint8_t> dsa_kv;  // per DSA layer: kc [saved_len, kv_rb], vc [saved_len, kv_rb], ikc [saved_len, IDX_HD * 2]
+    NcxRawBuf dsa_kv;  // per DSA layer: kc [saved_len, kv_rb], vc [saved_len, kv_rb], ikc [saved_len, IDX_HD * 2]
     std::vector<uint8_t> mtp_ring;  // Fast Partial-MTP bounded INT8 KV ring (kc_i8, vc_i8, ks_f32, vs_f32)
     int saved_len = 0;
     int prompt_len = 0;  // token length of the turn's prompt so thinking-turn follow-ups supersede prior snapshots (#10551)
@@ -183,18 +228,19 @@ static size_t ncx_park_need_bytes(const Engine& e, int len, const std::vector<in
 }
 
 static void ncx_park_save(Engine& e, NcxParkedConv& p, const std::vector<int>& live, const std::vector<NcxImgSig>& live_imgs,
-                          const std::vector<NcxCkpt>& cks) {
+                          std::vector<NcxCkpt>& cks, bool consume_cks = false) {
     const int len = e.pos;
     p.saved_len = len;
     p.toks.assign(live.begin(), live.begin() + len);
     p.imgs = live_imgs;
     p.ckpts.clear();
     bool has_end = false;
-    for (const auto& c : cks) {
+    for (auto& c : cks) {
         if (c.toks.size() < 16 || c.toks.size() > (size_t)len) continue;
         if (ncx_lcp(c.toks, p.toks, c.toks.size()) < c.toks.size() || !ncx_imgs_match_live(c.imgs, live_imgs)) continue;
-        p.ckpts.push_back(c);
         if (c.toks.size() == (size_t)len) has_end = true;
+        if (consume_cks) p.ckpts.push_back(std::move(c));
+        else p.ckpts.push_back(c);
     }
     if (!has_end) {
         NcxCkpt end_c;
@@ -217,6 +263,14 @@ static void ncx_park_save(Engine& e, NcxParkedConv& p, const std::vector<int>& l
     const size_t lb = kc_b + vc_b + ikc_b + ks_b + vs_b + ikc16_b;
     p.dsa_kv.resize(n_dsa * lb);
     if (e.kv_stream_on) CK(cudaStreamSynchronize(e.st));
+    struct ParkHostCopy {
+        uint8_t* dst;
+        const uint8_t* kc;
+        const uint8_t* vc;
+        const uint8_t* ikc;
+    };
+    std::vector<ParkHostCopy> host_copies;
+    if (e.kv_stream_on) host_copies.reserve(n_dsa);
     size_t off = 0;
     for (const auto& l : e.L) {
         if (l.mixer != 2) continue;
@@ -224,9 +278,9 @@ static void ncx_park_save(Engine& e, NcxParkedConv& p, const std::vector<int>& l
         if (e.kv_stream_on && l.dsa.kv_stream.h_kc) {
             // Authoritative streamed KV already lives in contiguous host VA [0, len) across lazy chunks;
             // plain std::memcpy avoids cudaMemcpyDeviceToHost invalid-argument across separate cudaHostRegister regions.
-            std::memcpy(b, l.dsa.kv_stream.h_kc, kc_b);
-            std::memcpy(b + kc_b, l.dsa.kv_stream.h_vc, vc_b);
-            std::memcpy(b + kc_b + vc_b, l.dsa.kv_stream.h_ikc, ikc_b);
+            host_copies.push_back(ParkHostCopy{b, static_cast<const uint8_t*>(l.dsa.kv_stream.h_kc),
+                                               static_cast<const uint8_t*>(l.dsa.kv_stream.h_vc),
+                                               static_cast<const uint8_t*>(l.dsa.kv_stream.h_ikc)});
         } else {
             CK(cudaMemcpyAsync(b, l.dsa.kc, kc_b, cudaMemcpyDeviceToHost, e.st));
             CK(cudaMemcpyAsync(b + kc_b, l.dsa.vc, vc_b, cudaMemcpyDeviceToHost, e.st));
@@ -242,6 +296,34 @@ static void ncx_park_save(Engine& e, NcxParkedConv& p, const std::vector<int>& l
             CK(cudaMemcpyAsync(b + xoff, l.dsa.ikc_f16, ikc16_b, cudaMemcpyDeviceToHost, e.st));
         }
         off += lb;
+    }
+    if (!host_copies.empty()) {
+        const size_t total_hc = host_copies.size() * (kc_b + vc_b + ikc_b);
+        const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+        const size_t nth = (total_hc >= (8u << 20)) ? std::min<size_t>(host_copies.size(), (size_t)std::min<unsigned>(8u, hw)) : 1u;
+        auto do_copy = [&](size_t i) {
+            const ParkHostCopy& c = host_copies[i];
+            std::memcpy(c.dst, c.kc, kc_b);
+            std::memcpy(c.dst + kc_b, c.vc, vc_b);
+            std::memcpy(c.dst + kc_b + vc_b, c.ikc, ikc_b);
+        };
+        if (nth <= 1) {
+            for (size_t i = 0; i < host_copies.size(); ++i) do_copy(i);
+        } else {
+            std::atomic<size_t> next_i{0};
+            std::vector<std::thread> th;
+            th.reserve(nth);
+            for (size_t t = 0; t < nth; ++t) {
+                th.emplace_back([&]() {
+                    for (;;) {
+                        const size_t i = next_i.fetch_add(1, std::memory_order_relaxed);
+                        if (i >= host_copies.size()) break;
+                        do_copy(i);
+                    }
+                });
+            }
+            for (auto& t : th) t.join();
+        }
     }
     const bool mtp_valid = e.mtp.loaded && e.mtp.mpos == len - 1 && len > 1 && e.mtp.kc_i8 != nullptr;
     bool any_mtp = false;
@@ -300,15 +382,22 @@ static bool ncx_park_restore(Engine& e, const NcxParkedConv& p, const NcxCkpt& c
     const size_t copy_vs_b = copy_ks_b;
     const size_t copy_ikc_b = (size_t)pc * IDX_HD * 2;
     const size_t copy_ikc16_b = e.sm120_idx_on ? copy_ikc_b : 0u;
+    struct RestoreHostCopy {
+        const uint8_t* src;
+        uint8_t* kc;
+        uint8_t* vc;
+        uint8_t* ikc;
+    };
+    std::vector<RestoreHostCopy> rhost_copies;
     size_t h2d_bytes = 0;
     size_t off = 0;
     for (auto& l : e.L) {
         if (l.mixer != 2) continue;
         const uint8_t* b = p.dsa_kv.data() + off;
         if (e.kv_stream_on && l.dsa.kv_stream.h_kc) {
-            std::memcpy(l.dsa.kv_stream.h_kc, b, copy_kc_b);
-            std::memcpy(l.dsa.kv_stream.h_vc, b + saved_kc_b, copy_vc_b);
-            std::memcpy(l.dsa.kv_stream.h_ikc, b + saved_kc_b + saved_vc_b, copy_ikc_b);
+            rhost_copies.push_back(RestoreHostCopy{b, static_cast<uint8_t*>(l.dsa.kv_stream.h_kc),
+                                                   static_cast<uint8_t*>(l.dsa.kv_stream.h_vc),
+                                                   static_cast<uint8_t*>(l.dsa.kv_stream.h_ikc)});
         } else {
             CK(cudaMemcpyAsync(l.dsa.kc, b, copy_kc_b, cudaMemcpyHostToDevice, e.st));
             CK(cudaMemcpyAsync(l.dsa.vc, b + saved_kc_b, copy_vc_b, cudaMemcpyHostToDevice, e.st));
@@ -337,6 +426,34 @@ static bool ncx_park_restore(Engine& e, const NcxParkedConv& p, const NcxCkpt& c
         }
         h2d_bytes += copy_kc_b + copy_vc_b + copy_ikc_b;
         off += saved_lb;
+    }
+    if (!rhost_copies.empty()) {
+        const size_t total_rc = rhost_copies.size() * (copy_kc_b + copy_vc_b + copy_ikc_b);
+        const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+        const size_t nth = (total_rc >= (8u << 20)) ? std::min<size_t>(rhost_copies.size(), (size_t)std::min<unsigned>(8u, hw)) : 1u;
+        auto do_rcopy = [&](size_t i) {
+            const RestoreHostCopy& c = rhost_copies[i];
+            std::memcpy(c.kc, c.src, copy_kc_b);
+            std::memcpy(c.vc, c.src + saved_kc_b, copy_vc_b);
+            std::memcpy(c.ikc, c.src + saved_kc_b + saved_vc_b, copy_ikc_b);
+        };
+        if (nth <= 1) {
+            for (size_t i = 0; i < rhost_copies.size(); ++i) do_rcopy(i);
+        } else {
+            std::atomic<size_t> next_i{0};
+            std::vector<std::thread> th;
+            th.reserve(nth);
+            for (size_t t = 0; t < nth; ++t) {
+                th.emplace_back([&]() {
+                    for (;;) {
+                        const size_t i = next_i.fetch_add(1, std::memory_order_relaxed);
+                        if (i >= rhost_copies.size()) break;
+                        do_rcopy(i);
+                    }
+                });
+            }
+            for (auto& t : th) t.join();
+        }
     }
     if (e.mtp.loaded && ck.mtp_ok && p.mtp_w == e.mtp.W_mtp && !p.mtp_ring.empty()) {
         const size_t kb = (size_t)p.mtp_w * ATT_HD;
@@ -656,7 +773,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         }
         return acc == n10;
     };
-    auto park_live = [&](const NcxParkedConv* protect = nullptr) {
+    auto park_live = [&](const NcxParkedConv* protect = nullptr, bool consume_cks = false) {
         if (!conv_on || e.pos < conv_min_tokens || live.size() < (size_t)e.pos) return;
         std::vector<NcxImgSig> cur_imgs;
         if (!imgs_at_pos((size_t)e.pos, cur_imgs)) return;
@@ -699,7 +816,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         }
         const double tp0 = now_s();
         std::unique_ptr<NcxParkedConv> p(new NcxParkedConv());
-        ncx_park_save(e, *p, live, cur_imgs, cks);
+        ncx_park_save(e, *p, live, cur_imgs, cks, consume_cks);
         p->prompt_len = (live_prompt_len > 0 && (size_t)live_prompt_len <= len) ? live_prompt_len : (int)len;
         p->used = ++park_clock;
         const size_t pb = p->total_bytes();
@@ -822,6 +939,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         if ((int)ids.size() >= e.max_ctx) { std::printf("ERR prompt_exceeds_ctx\n"); std::fflush(stdout); continue; }
         std::mt19937_64 rng(has_seed ? seed : strata::nemochonk::nc_random_seed());
         const uint64_t h0 = e.tier.hits, m0 = e.tier.misses;
+        const uint64_t cs_l0 = e.tier.cpu_short_layers, cs_e0 = e.tier.cpu_short_experts, cs_p0 = e.tier.cpu_short_pairs;
 
         // ---- choose the checkpoint to resume from (Issue #10386: supports image prefix reuse + PR #10417 conv-cache) ----
         int reused = 0;
@@ -973,7 +1091,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         bool have_prev = false;
         if (use_parked) {
             best_parked->used = ++park_clock;
-            park_live(best_parked);
+            park_live(best_parked, /*consume_cks=*/true);
             const double tr0 = now_s();
             size_t h2d_bytes = 0;
             if (!ncx_park_restore(e, *best_parked, *best_parked_ckpt, h2d_bytes)) {
@@ -1031,7 +1149,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             prune();
             std::printf("RESUME %d\n", reused);
         } else {
-            park_live();
+            park_live(nullptr, /*consume_cks=*/true);
             e.reset();
             e.mtp.reset_ring(0);
             live.clear();
@@ -1438,6 +1556,11 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                          gen_cnt, tg_ms);
         if (wide_cycles)
             std::fprintf(stderr, "[ncx] E9_WIDE_VERIFY wide_cycles=%llu max_t=%d\n", wide_cycles, wide_max_t_used);
+        if (e.tier.cpu_short_layers > cs_l0)
+            std::fprintf(stderr, "[ncx] SHORT_PREFILL_HYBRID layers=%llu cpu_experts=%llu cpu_pairs=%llu\n",
+                         (unsigned long long)(e.tier.cpu_short_layers - cs_l0),
+                         (unsigned long long)(e.tier.cpu_short_experts - cs_e0),
+                         (unsigned long long)(e.tier.cpu_short_pairs - cs_p0));
         std::fflush(stdout);
     }
     rd.detach();

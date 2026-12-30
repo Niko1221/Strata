@@ -446,6 +446,7 @@ struct Tier {
     std::vector<int64_t> pageable_off; // global expert -> offset in h_pageable (-1 not pageable; empty when the tier is off or setup failed)
     uint64_t pageable_bytes = 0;
     uint64_t hits = 0, misses = 0, fetch_bytes = 0, ssd_reads = 0, scratch_fetch = 0, cpu_expert_calls = 0;
+    uint64_t cpu_short_layers = 0, cpu_short_experts = 0, cpu_short_pairs = 0;
     std::vector<float> heat;        // decayed use count per expert (seeded from the pack prior): admission into the pool
     std::vector<uint8_t> miss_heat;  // consecutive CPU-served misses per expert (promotion into VRAM at cpu_admit)
     static constexpr int NSTAGE = 16;  // pinned staging ring for pageable-RAM and PACK slabs (never pass pageable homes to cudaMemcpyAsync)
@@ -1239,6 +1240,12 @@ struct Engine {
     bool encode_image_elastic(NcxVision& vis, const float* chw, int h, int w, std::vector<uint16_t>& out, int& gh, int& gw,
                               std::string& err, const std::function<bool()>& cancel_fn = {}, VisionElasticScope* batch_scope = nullptr);
     int cpu_threads = -1, cpu_admit = 3;
+    static constexpr int CPU_SHORT_MAX_T = 128;
+    static constexpr size_t CPU_SHORT_MAX_JOBS = 512;
+    int cpu_short_max_t = [] { const char* v = std::getenv("NCX_CPU_SHORT_T"); return v ? std::max(0, std::min(256, std::atoi(v))) : CPU_SHORT_MAX_T; }();
+    size_t cpu_jobs_cap = 8 * TOPK;
+    double cpu_short_job_s = 0.0;      // measured amortized CPU wall seconds per 1-token expert in batch mode
+    double cpu_short_ref_bytes = 0.0;  // mean slab bytes of the short-prefill calibration batch
     double link_gbs = 0;  // measured pinned H2D bandwidth at load (CPU-expert policy, nc-vast)
     double cpu_calib_ratio = std::getenv("NCX_CPU_CALIB_RATIO") ? std::atof(std::getenv("NCX_CPU_CALIB_RATIO")) : 1.0;
     bool cpu_calib = false;  // sp-itl: fast link, CPU experts kept only if the timed CPU path beats the copy path
@@ -4123,17 +4130,23 @@ void Engine::setup_experts() {
         if (cpu_env) thr = std::atoi(cpu_env);
         if (const char* v = std::getenv("NCX_CPU_ADMIT")) cpu_admit = std::max(1, std::atoi(v));
         if (thr > 0) {
-            const size_t cpu_t = (size_t)std::max(1, std::min(Tmax, 8));  // CPU experts only run on decode_like (T <= 8): saves ~60 MiB VRAM vs sizing to Tmax=2048
+            const size_t cpu_t = (size_t)std::max(1, std::min(Tmax, 8));
+            const size_t cpu_t_alloc = (cpu_short_max_t > 8 && !arch.integrated)
+                ? (size_t)std::max<int>((int)cpu_t, std::min(Tmax, cpu_short_max_t))
+                : cpu_t;
+            cpu_jobs_cap = (cpu_t_alloc > 8)
+                ? std::max<size_t>(cpu_t * TOPK, (size_t)std::min<int>((int)cpu_t_alloc * TOPK, (cpu_short_max_t > 128) ? 1024 : (int)CPU_SHORT_MAX_JOBS))
+                : (cpu_t * TOPK);
             cpool.reset(new ncx::NcxCpuExpertPool(thr, pack.e8p));
-            h_lat.assign(cpu_t * LAT, 0);
-            h_zf.assign(cpu_t * LAT, 0.f);
-            h_ycpu.assign(cpu_t * TOPK * LAT, 0.f);
+            h_lat.assign(cpu_t_alloc * LAT, 0);
+            h_zf.assign(cpu_t_alloc * LAT, 0.f);
+            h_ycpu.assign(cpu_jobs_cap * LAT, 0.f);
             // P13 (#11142): pin h_lat and h_ycpu on BOTH CUDA and HIP so async D2H/H2D never stalls the host thread.
             h_lat_registered = (cudaHostRegister(h_lat.data(), h_lat.size() * 2, cudaHostRegisterPortable) == cudaSuccess);
             h_ycpu_registered = (cudaHostRegister(h_ycpu.data(), h_ycpu.size() * 4, cudaHostRegisterPortable) == cudaSuccess);
             if (!h_lat_registered || !h_ycpu_registered) (void)cudaGetLastError();
-            d_ycpu = dalloc<float>(cpu_t * TOPK * LAT);
-            d_cpidx = dalloc<int>(cpu_t * TOPK);
+            d_ycpu = dalloc<float>(cpu_jobs_cap * LAT);
+            d_cpidx = dalloc<int>(cpu_jobs_cap);
             if (cpu_mapped) {
                 const size_t nm = (size_t)8 * TOPK;
                 if (cudaHostAlloc((void**)&h_ycpu_m, nm * LAT * 4, cudaHostAllocMapped) != cudaSuccess || cudaHostGetDevicePointer((void**)&d_ycpu_m, h_ycpu_m, 0) != cudaSuccess ||
@@ -4703,6 +4716,55 @@ void Engine::setup_experts() {
         } else {
             std::fprintf(stderr, "[ncx] split miss policy: cpu_max_pinned=%d cpu_max_pageable=%d async_promo=%s promo_budget=%d admit_margin=%.2f\n",
                          cpu_max_pinned, cpu_max_pageable, async_promo ? "on" : "off", promo_budget, admit_margin);
+            // #12645: Calibrate amortized batch CPU throughput (whole-unit mode) so short prefills (T = 9..cpu_short_max_t)
+            // self-balance missing RAM-backed experts across CPU cores and PCIe+GPU in parallel with zero env vars.
+            if (!arch.integrated && link_gbs > 0.0 && cpu_short_max_t > 8 && h_lat.size() >= (size_t)9 * LAT) {
+                const int nb_target = std::min(24, std::max(8, cpool->threads() * 2));
+                std::vector<int> spick;
+                spick.reserve((size_t)nb_target);
+                for (int g : ram_order) {
+                    if ((int)spick.size() >= nb_target) break;
+                    const TierHome hm = source_home(g);
+                    if ((hm == HOME_PINNED || hm == HOME_PAGEABLE) && pack.experts[(size_t)g].bytes > 0) spick.push_back(g);
+                }
+                const int nb = (int)spick.size();
+                if (nb >= 4) {
+                    std::vector<float> zs((size_t)nb * LAT), ys((size_t)nb * LAT);
+                    for (size_t i = 0; i < zs.size(); ++i) zs[i] = 0.01f * (float)((int)(i % 37) - 18);
+                    std::vector<ncx::NcxCpuExpertJob> js;
+                    js.reserve((size_t)nb);
+                    double sum_b = 0.0;
+                    for (int k = 0; k < nb; ++k) {
+                        const int g = spick[(size_t)k];
+                        const TierHome hm = source_home(g);
+                        ncx::NcxCpuExpertJob j;
+                        j.slab = (hm == HOME_PINNED) ? tier.pin_host_ptr(g) : (tier.h_pageable.data() + tier.pageable_off[(size_t)g]);
+                        j.w2off = h_tab_meta[(size_t)g].w2off;
+                        j.c1 = h_tab_meta[(size_t)g].c1;
+                        j.c2 = h_tab_meta[(size_t)g].c2;
+                        j.flags = h_tab_meta[(size_t)g].flags;
+                        j.z = zs.data() + (size_t)k * LAT;
+                        j.zh = nullptr;
+                        j.y = ys.data() + (size_t)k * LAT;
+                        js.push_back(j);
+                        sum_b += (double)pack.experts[(size_t)g].bytes;
+                    }
+                    cpool->run(js.data(), nb);  // 2 warmup reps
+                    cpool->run(js.data(), nb);
+                    double dts[5] = {};
+                    for (int r = 0; r < 5; ++r) {
+                        const double t0s = now_s();
+                        cpool->run(js.data(), nb);
+                        dts[r] = now_s() - t0s;
+                    }
+                    std::sort(dts, dts + 5);
+                    cpu_short_job_s = std::max(1e-6, dts[1] / (double)nb);  // 25th-percentile (robust to OS scheduler spikes)
+                    cpu_short_ref_bytes = sum_b / (double)nb;
+                    std::fprintf(stderr, "[ncx] short-prefill hybrid CPU+GPU ON (T=9..%d, max_jobs=%zu): %.0f us/expert on %d CPU threads (%s) vs %.0f us/slab PCIe (%.1f GB/s)\n",
+                                 cpu_short_max_t, cpu_jobs_cap, 1e6 * cpu_short_job_s, cpool->threads(), cpool->isa(),
+                                 1e6 * cpu_short_ref_bytes / (link_gbs * 1e9), link_gbs);
+                }
+            }
         }
     }
     // seed the hot slots (everything but the scratch region) in descending prior order
@@ -6586,6 +6648,11 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
     const int P = T * TOPK;
     const bool decode_like = (T <= 8);
     const bool use_cpu = cpool && decode_like && cpu_experts_on && (cpu_max_pinned > 0 || cpu_max_pageable > 0);  // nc-fastmtp: off while drafting
+    const bool use_cpu_short = cpool && !decode_like && T > 8 && T <= cpu_short_max_t &&
+                               (size_t)T * LAT <= h_lat.size() && cpu_short_job_s > 0.0 &&
+                               cpu_experts_on && (cpu_max_pinned > 0 || cpu_max_pageable > 0) &&
+                               !peer && !record_hist && !arch.integrated && link_gbs > 0.0 &&
+                               taps_dir.empty() && !sub_cb;
     const double ht_a = prof ? now_s() : 0;
     if (phase != 3 && phase != 5) {
         if ((size_t)l.moe_slot < promo_pending.size() && promo_pending[(size_t)l.moe_slot]) {
@@ -6597,7 +6664,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         }
         pp.early = early_on && d_tab_all && decode_like && !peer && taps_dir.empty() && !sub_cb;
         CK(cudaMemcpyAsync(h_ids, d_topk_ids, (size_t)P * 4, cudaMemcpyDeviceToHost, st));
-        if (use_cpu) CK(cudaMemcpyAsync(h_lat.data(), d_latent, (size_t)T * LAT * 2, cudaMemcpyDeviceToHost, st));
+        if (use_cpu || use_cpu_short) CK(cudaMemcpyAsync(h_lat.data(), d_latent, (size_t)T * LAT * 2, cudaMemcpyDeviceToHost, st));
         ncx::launch_expert_prep(d_latent, T, xs, st);
         CK(cudaEventRecord(ev_ids, st));  // the host waits for the ids on this event, not for the whole stream: the early expert launch below is queued behind it
 #if defined(STRATA_USE_HIP)
@@ -6699,6 +6766,63 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         for (int e : pinned_miss) {
             if (pin_cpu < cpu_max_pinned) { cpu_list.push_back(e); ++tier.miss_heat[(size_t)(base_g + e)]; ++pin_cpu; }
             else missing.push_back(e);
+        }
+    } else if (use_cpu_short) {
+        // #12645: Short-prefill (T = 9..128) self-balancing parallel CPU+GPU hybrid dispatch.
+        // Assign lowest-fanout RAM-backed missing experts to CPU while reducing max(est_cpu, est_gpu),
+        // keeping high-fanout experts on GPU where 1 PCIe slab upload serves multiple tokens.
+        std::vector<int> ram_miss;
+        ram_miss.reserve(pp.touched.size());
+        double est_gpu = 0.0;
+        const double inv_link_bps = 1.0 / (link_gbs * 1e9);
+        for (int e : pp.touched) {
+            const int g = base_g + e;
+            if (tier.res[(size_t)g] >= 0) { resident.push_back(e); continue; }
+            const TierHome home = source_home(g);
+            const double b = (double)pack.experts[(size_t)g].bytes;
+            const double t_pcie = b * inv_link_bps * (home == HOME_PAGEABLE ? 1.15 : 1.0);
+            if ((home == HOME_PINNED || home == HOME_PAGEABLE) && cpu_can_read(g)) {
+                ram_miss.push_back(e);
+                est_gpu += t_pcie;
+            } else {
+                missing.push_back(e);
+                est_gpu += t_pcie * 1.5;
+            }
+        }
+        std::sort(ram_miss.begin(), ram_miss.end(), [&](int a, int b) {
+            const size_t ka = by_e[(size_t)a].size(), kb = by_e[(size_t)b].size();
+            if (ka != kb) return ka < kb;
+            const int ha = (source_home(base_g + a) == HOME_PAGEABLE) ? 0 : 1;
+            const int hb = (source_home(base_g + b) == HOME_PAGEABLE) ? 0 : 1;
+            if (ha != hb) return ha < hb;
+            return pack.experts[(size_t)(base_g + a)].bytes > pack.experts[(size_t)(base_g + b)].bytes;
+        });
+        const double pair_slope = cpool->int8() ? 1.0 : 0.40;
+        const double inv_ref_b = 1.0 / std::max(1.0, cpu_short_ref_bytes);
+        double est_cpu = 150e-6;  // wakeup + h_zf + h_ycpu H2D fixed overhead
+        size_t cpu_pairs = 0;
+        for (int e : ram_miss) {
+            const int g = base_g + e;
+            const size_t k = by_e[(size_t)e].size();
+            const TierHome home = source_home(g);
+            const double b = (double)pack.experts[(size_t)g].bytes;
+            const double t_pcie = b * inv_link_bps * (home == HOME_PAGEABLE ? 1.15 : 1.0);
+            const double t_cpu = cpu_short_job_s * (b * inv_ref_b) * (1.0 + pair_slope * (double)(k - 1));
+            const double cost_before = cpu_list.empty() ? est_gpu : std::max(est_cpu, est_gpu);
+            const double cost_after = std::max(est_cpu + t_cpu, std::max(0.0, est_gpu - t_pcie));
+            if (cpu_pairs + k <= cpu_jobs_cap && cost_after < cost_before) {
+                cpu_list.push_back(e);
+                est_cpu += t_cpu;
+                est_gpu = std::max(0.0, est_gpu - t_pcie);
+                cpu_pairs += k;
+            } else {
+                missing.push_back(e);
+            }
+        }
+        if (!cpu_list.empty()) {
+            ++tier.cpu_short_layers;
+            tier.cpu_short_experts += cpu_list.size();
+            tier.cpu_short_pairs += cpu_pairs;
         }
     } else {
         for (int e = 0; e < NEXP; ++e) {
