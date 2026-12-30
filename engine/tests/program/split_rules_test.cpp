@@ -282,6 +282,35 @@ int main() {
         CHECK(stage_gpu_index(2, false, 1) == -1);   // an index past the list
         CHECK(stage_gpu_index(1, false, 0) == -1);
     }
+    // G2 (#8107, #9166): pick_by_experts_held ranks by (1) max experts held, (2) >=512 MiB headroom on the
+    // fullest card, (3) smallest bottleneck stage (stage_max_ms), (4) lowest window_ms.
+    {
+        const int64_t MiB = 1 << 20;
+        // #8107 / #9166: 2x RTX 3090 holding all 10,240 experts: lopsided 3+37 leaves little spare & slow bottleneck
+        // vs balanced 20+20 with >= 512 MiB spare and half the bottleneck time.
+        const std::vector<ExpertsHeldCandidate> equal_pair = {
+            {{3}, 10240, 200 * MiB, 37.0, 20.0},
+            {{16}, 10240, 1200 * MiB, 24.0, 20.0},
+            {{20}, 10240, 2400 * MiB, 20.0, 20.0},
+            {{24}, 10240, 1200 * MiB, 24.0, 20.0},
+        };
+        CHECK(pick_by_experts_held(equal_pair) == 2);   // K=20 wins on bottleneck among >=512 MiB headroom
+        // #9166 mixed pair: K=16 holds 9,365 experts vs legacy K=3 holding 7,726 -> K=16 wins on experts held.
+        const std::vector<ExpertsHeldCandidate> mixed_pair = {
+            {{3}, 7726, 2000 * MiB, 18.0, 22.0},
+            {{16}, 9365, 900 * MiB, 21.0, 23.0},
+            {{20}, 9365, 250 * MiB, 19.0, 21.5},   // same max held, but < 512 MiB spare -> loses to K=16
+        };
+        CHECK(pick_by_experts_held(mixed_pair) == 1);   // K=16 wins over K=20 (headroom) and K=3 (more experts)
+        // Tight rig where no max-held candidate hits 512 MiB spare -> pick largest min_spare among max-held.
+        const std::vector<ExpertsHeldCandidate> tight_pair = {
+            {{18}, 8500, 128 * MiB, 22.0, 25.0},
+            {{20}, 8500, 384 * MiB, 20.0, 25.0},
+            {{22}, 8500, 256 * MiB, 19.0, 24.0},
+        };
+        CHECK(pick_by_experts_held(tight_pair) == 1);
+        CHECK(pick_by_experts_held({}) == 0);
+    }
     if (failed == 0) std::printf("split_rules_test: ok\n");
     return failed ? 1 : 0;
 }

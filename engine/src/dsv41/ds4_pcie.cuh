@@ -13,6 +13,7 @@
 #endif
 
 #include "ds4_launch.h"   // strata_ds4_launch
+#include "ds4_sm120_bridge.cuh"
 
 namespace strata::ds4::pcie {
 
@@ -159,5 +160,42 @@ inline void stream_fetch_win(Pull* p, unsigned seq, unsigned* dflag, uint8_t* vr
                              bool copy, unsigned long long* wplan, int T, int blocks, cudaStream_t s) {
     strata_ds4_launch(stream_fetch_kernel, blocks, 256, 0, s, p, seq, dflag, vram, stride, m, copy ? 1 : 0, nullptr, nullptr, kSlots, wplan, T * 8);
 }
+
+// Task 20 Dual-Blackwell Fused AllReduce (`allreduce_sm120.cuh` via `ds4_sm120_ops.cu` sm_120a bridge).
+// Active strictly on 2x sm_120 (Blackwell) TP groups; cleanly bypassed (active() == false) on older GPUs / HIP / Metal.
+struct TpAllReduce {
+    strata::ds4::sm120::TpChannel* ch = nullptr;
+
+    bool init(int dev0, int dev1, int max_rows = 64) {
+        destroy();
+        ch = strata::ds4::sm120::tp_create(dev0, dev1, max_rows);
+        return ch != nullptr;
+    }
+
+    void destroy() {
+        if (ch != nullptr) {
+            strata::ds4::sm120::tp_destroy(ch);
+            ch = nullptr;
+        }
+    }
+
+    bool active() const noexcept { return ch != nullptr; }
+
+    const char* transport_name() const noexcept {
+        return strata::ds4::sm120::tp_transport_name(ch);
+    }
+
+    bool run(int rank, float* x, int M, int D, cudaStream_t s, bool pdl = false) const {
+        return ch != nullptr && strata::ds4::sm120::tp_allreduce_f32(ch, rank, x, M, D, s, pdl);
+    }
+
+    bool check_ok(int* bad_rank = nullptr, uint32_t* bad_code = nullptr) const {
+        return ch == nullptr || strata::ds4::sm120::tp_check_ok(ch, bad_rank, bad_code);
+    }
+
+    bool reset() const {
+        return ch != nullptr && strata::ds4::sm120::tp_reset(ch);
+    }
+};
 
 }  // namespace strata::ds4::pcie

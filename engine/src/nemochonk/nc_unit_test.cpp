@@ -3108,7 +3108,7 @@ static bool test_iq1s_codec_parity() {
     ok &= ncx::is_gguf_iq_code(ncx::DC_IQ1_S);
     ok &= (ncx::iq_sb_bytes(ncx::DC_IQ1_S) == 50);
     ok &= (ncx::iq_sb_bytes(ncx::DC_R4_IQ1_32) == 144);
-#if !defined(__CUDACC__) && !defined(STRATA_USE_HIP)
+#if !defined(__CUDACC__) && !defined(__HIP__)
     std::mt19937 rng(0x191919u);
     std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
     double max_err = 0.0;
@@ -3151,6 +3151,134 @@ static bool test_iq1s_codec_parity() {
     std::printf("[%s] IQ1_S (type 19) codec metadata check: %s\n",
                 ok ? "PASS/CHECK" : "FAIL", ok ? "OK" : "FAIL");
 #endif
+    return ok;
+}
+
+static bool test_gdp_recurrence_block_11642() {
+    // Issue #11642: verify cleanroom 8-token blocked Gram-coupled k_gdp_recurrence_block
+    // against exact sequential CPU reference across T=8, 13, 64 and all (hh_outer, prebaked) modes.
+    std::mt19937 rng(11642u);
+    std::normal_distribution<float> nd(0.0f, 0.25f);
+    std::uniform_real_distribution<float> ud(-1.5f, 0.5f);
+    const int H = 4, DK = 128, DV = 64, NHH = 3;
+    const int Ts[3] = {8, 13, 64};
+    bool ok = true;
+    double worst_o_err = 0.0, worst_s_err = 0.0;
+
+    for (int ti = 0; ti < 3; ++ti) {
+        const int T = Ts[ti];
+        for (int mode = 0; mode < 4; ++mode) {
+            const bool hh_outer = (mode & 1) != 0;
+            const bool prebaked = (mode & 2) != 0;
+
+            std::vector<uint16_t> hq((size_t)T * H * DK), hk((size_t)T * H * NHH * DK), hv((size_t)T * H * NHH * DV);
+            std::vector<uint16_t> hdec((size_t)T * H), hbet((size_t)T * H * NHH);
+            std::vector<float> hA((size_t)H), hdt((size_t)H), hS0((size_t)H * DV * DK);
+            for (auto& x : hq)   x = f32_to_bf16(nd(rng));
+            for (auto& x : hk)   x = f32_to_bf16(nd(rng));
+            for (auto& x : hv)   x = f32_to_bf16(nd(rng));
+            for (auto& x : hdec) x = f32_to_bf16(ud(rng));
+            for (auto& x : hbet) x = f32_to_bf16(ud(rng));
+            for (int h = 0; h < H; ++h) {
+                hA[h] = prebaked ? -std::exp(ud(rng) * 0.5f) : (ud(rng) * 0.5f);
+                hdt[h] = ud(rng) * 0.25f;
+            }
+            for (auto& x : hS0) x = nd(rng) * 0.2f;
+
+            // Exact sequential CPU reference
+            std::vector<float> ref_S = hS0;
+            std::vector<float> ref_O((size_t)T * H * DV, 0.0f);
+            for (int t = 0; t < T; ++t) {
+                for (int h = 0; h < H; ++h) {
+                    const float neg_ea = prebaked ? hA[h] : -std::exp(hA[h]);
+                    const float x_d = bf16_to_f32(hdec[(size_t)t * H + h]) + hdt[h];
+                    const float sp = (x_d > 20.0f) ? x_d : std::log1p(std::exp(x_d));
+                    const float d_log = std::max(neg_ea * sp, -1e30f);
+                    const float decay = std::exp(d_log);
+                    float* Sh = ref_S.data() + (size_t)h * DV * DK;
+                    for (int i = 0; i < DV * DK; ++i) Sh[i] *= decay;
+                    for (int p = 0; p < NHH; ++p) {
+                        const float b_in = bf16_to_f32(hbet[(size_t)t * H * NHH + (hh_outer ? (p * H + h) : (h * NHH + p))]);
+                        const float beta = 1.0f / (1.0f + std::exp(-b_in));
+                        const uint16_t* kptr = hk.data() + ((size_t)t * H * NHH + (hh_outer ? (p * H + h) : (h * NHH + p))) * DK;
+                        const uint16_t* vptr = hv.data() + ((size_t)t * H * NHH + (hh_outer ? (p * H + h) : (h * NHH + p))) * DV;
+                        double kn2 = 0.0;
+                        float k_norm[DK];
+                        for (int j = 0; j < DK; ++j) {
+                            const float kf = bf16_to_f32(kptr[j]);
+                            k_norm[j] = kf;
+                            kn2 += (double)kf * (double)kf;
+                        }
+                        const float kinv = 1.0f / std::sqrt((float)kn2 + 1e-6f);
+                        for (int j = 0; j < DK; ++j) k_norm[j] *= kinv;
+                        for (int v = 0; v < DV; ++v) {
+                            double sk = 0.0;
+                            for (int j = 0; j < DK; ++j) sk += (double)Sh[v * DK + j] * (double)k_norm[j];
+                            const float diff = bf16_to_f32(vptr[v]) - (float)sk;
+                            const float upd = beta * diff;
+                            for (int j = 0; j < DK; ++j) Sh[v * DK + j] += upd * k_norm[j];
+                        }
+                    }
+                    const uint16_t* qptr = hq.data() + ((size_t)t * H + h) * DK;
+                    double qn2 = 0.0;
+                    float q_norm[DK];
+                    for (int j = 0; j < DK; ++j) {
+                        const float qf = bf16_to_f32(qptr[j]);
+                        q_norm[j] = qf;
+                        qn2 += (double)qf * (double)qf;
+                    }
+                    const float qinv = (1.0f / std::sqrt((float)qn2 + 1e-6f)) * (1.0f / std::sqrt((float)DK));
+                    for (int j = 0; j < DK; ++j) q_norm[j] *= qinv;
+                    for (int v = 0; v < DV; ++v) {
+                        double acc = 0.0;
+                        for (int j = 0; j < DK; ++j) acc += (double)Sh[v * DK + j] * (double)q_norm[j];
+                        ref_O[((size_t)t * H + h) * DV + v] = bf16_to_f32(f32_to_bf16((float)acc));
+                    }
+                }
+            }
+
+            // GPU blocked recurrence (k_gdp_recurrence_block dispatched by nc_gdp_recurrence for T >= 8)
+            __nv_bfloat16 *dq, *dk, *dv, *ddec, *dbet, *dout;
+            float *dA, *ddt, *dS;
+            cudaMalloc(&dq, hq.size() * 2);
+            cudaMalloc(&dk, hk.size() * 2);
+            cudaMalloc(&dv, hv.size() * 2);
+            cudaMalloc(&ddec, hdec.size() * 2);
+            cudaMalloc(&dbet, hbet.size() * 2);
+            cudaMalloc(&dA, hA.size() * 4);
+            cudaMalloc(&ddt, hdt.size() * 4);
+            cudaMalloc(&dS, hS0.size() * 4);
+            cudaMalloc(&dout, ref_O.size() * 2);
+            cudaMemcpy(dq, hq.data(), hq.size() * 2, cudaMemcpyHostToDevice);
+            cudaMemcpy(dk, hk.data(), hk.size() * 2, cudaMemcpyHostToDevice);
+            cudaMemcpy(dv, hv.data(), hv.size() * 2, cudaMemcpyHostToDevice);
+            cudaMemcpy(ddec, hdec.data(), hdec.size() * 2, cudaMemcpyHostToDevice);
+            cudaMemcpy(dbet, hbet.data(), hbet.size() * 2, cudaMemcpyHostToDevice);
+            cudaMemcpy(dA, hA.data(), hA.size() * 4, cudaMemcpyHostToDevice);
+            cudaMemcpy(ddt, hdt.data(), hdt.size() * 4, cudaMemcpyHostToDevice);
+            cudaMemcpy(dS, hS0.data(), hS0.size() * 4, cudaMemcpyHostToDevice);
+
+            nc_gdp_recurrence(dq, dk, dv, ddec, dbet, dA, ddt, dS, dout,
+                              T, H, DK, DV, NHH, -1e30f, 0, nullptr, prebaked, hh_outer);
+            cudaDeviceSynchronize();
+
+            std::vector<uint16_t> got_Ob(ref_O.size());
+            std::vector<float> got_S(hS0.size());
+            cudaMemcpy(got_Ob.data(), dout, got_Ob.size() * 2, cudaMemcpyDeviceToHost);
+            cudaMemcpy(got_S.data(), dS, got_S.size() * 4, cudaMemcpyDeviceToHost);
+
+            cudaFree(dq); cudaFree(dk); cudaFree(dv); cudaFree(ddec); cudaFree(dbet);
+            cudaFree(dA); cudaFree(ddt); cudaFree(dS); cudaFree(dout);
+
+            for (size_t i = 0; i < ref_O.size(); ++i)
+                worst_o_err = std::max(worst_o_err, std::fabs((double)bf16_to_f32(got_Ob[i]) - (double)ref_O[i]));
+            for (size_t i = 0; i < ref_S.size(); ++i)
+                worst_s_err = std::max(worst_s_err, std::fabs((double)got_S[i] - (double)ref_S[i]));
+        }
+    }
+    ok &= (worst_o_err < 2e-2 && worst_s_err < 2e-3);
+    std::printf("[%s] k_gdp_recurrence_block (#11642) 8-tok Gram parity (T=8,13,64 x 4 modes): max_o=%.3e max_s=%.3e\n",
+                ok ? "PASS/CHECK" : "FAIL", worst_o_err, worst_s_err);
     return ok;
 }
 
@@ -3204,6 +3332,7 @@ int main() {
     ok &= test_random_default_seed();
     ok &= test_ncx_tmax_clamp_11238();
     ok &= test_iq1s_codec_parity();
+    ok &= test_gdp_recurrence_block_11642();
     std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

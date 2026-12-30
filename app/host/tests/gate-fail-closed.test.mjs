@@ -10,6 +10,7 @@ function gate(current) {
   return handler;
 }
 const session = { header: { origin: 'user' } };
+const windows = process.platform !== 'win32' && 'only Windows';
 const allow = async () => ({ kind: 'allow' });
 const quiet = async fn => { const warn = console.warn; const lines = []; console.warn = (...a) => lines.push(a.join(' ')); try { return [await fn(), lines]; } finally { console.warn = warn; } };
 
@@ -33,4 +34,11 @@ test('with a readable preset nothing changes: Bypass runs, Manual asks', async (
   assert.equal((await bypass({ name: 'write', agent: { session }, input: { file_path: 'x' } }, allow)).kind, 'allow');
   const manual = gate(() => MANUAL_PRESET);
   assert.equal((await manual({ name: 'write', agent: { session }, input: { file_path: 'x' } }, allow)).kind, 'ask');
+});
+
+test('Windows starts no program in a folder with a long path: the model reads that, and not that PowerShell is missing', { skip: windows }, async () => {
+  const folder = 'C:\\' + 'a'.repeat(100) + '\\' + 'b'.repeat(100) + '\\', call = (name, length, args = {}) => gate(() => 'strata-bypass')({ name, agent: { session: { header: { origin: 'user', cwd: folder + 'c'.repeat(length - folder.length) } } }, arguments: { command: 'echo x', file_path: 'x', ...args } }, allow);
+  assert.equal((await call('pwsh', 258)).kind, 'allow'); assert.equal((await call('write', 300)).kind, 'allow');
+  const no = await call('pwsh', 259); assert.equal(no.kind, 'deny'); assert.match(no.reason ?? no.message, /^Nothing ran\. Windows starts no program in a folder whose path has more than 258 characters, and this one has 259\. /);
+  assert.equal((await call('pwsh', 300, { workdir: 'C:\\' })).kind, 'allow'); assert.equal((await call('bash', 250, { workdir: 'one-more-folder' })).kind, 'deny');
 });

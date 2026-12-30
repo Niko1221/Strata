@@ -544,6 +544,314 @@ static inline void row_dot_fp16bf16_k512(const uint8_t* row, const GgufActRow* c
     for (int t = 0; t < M; ++t) out[t] = _mm512_reduce_add_ps(acc[t]);
 }
 
+template <int M>
+static inline void row_dot_q10_k512(const uint8_t* row, const GgufActRow* const* X, float* out) {
+    float acc[M] = {};
+    const __m512i zero = _mm512_setzero_si512();
+    const __m512i ones8 = _mm512_set1_epi8(1);
+    for (int s = 0; s < 6; ++s) {
+        for (int h = 0; h < 2; ++h) {
+            const uint8_t* blk = row + (size_t)(s * 2 + h) * 18;
+            const float wd = cvt_f16_f32(gcpu::ld16(blk));
+            uint64_t b0 = 0, b1 = 0;
+            std::memcpy(&b0, blk + 2, 8);
+            std::memcpy(&b1, blk + 10, 8);
+            const __mmask64 km0 = ~b0, km1 = ~b1;
+            for (int t = 0; t < M; ++t) {
+                const Q8KBlk& xb = X[t]->blk[s];
+                const __m512i x0 = _mm512_loadu_si512((const void*)(xb.qs + h * 128));
+                const __m512i x1 = _mm512_loadu_si512((const void*)(xb.qs + h * 128 + 64));
+                const __m512i xs0 = _mm512_mask_sub_epi8(x0, km0, zero, x0);
+                const __m512i xs1 = _mm512_mask_sub_epi8(x1, km1, zero, x1);
+                __m512i p = _mm512_dpbusd_epi32(zero, ones8, xs0);
+                p = _mm512_dpbusd_epi32(p, ones8, xs1);
+                acc[t] += wd * xb.d * (float)_mm512_reduce_add_epi32(p);
+            }
+        }
+    }
+    for (int t = 0; t < M; ++t) out[t] = acc[t];
+}
+
+template <int M>
+static inline void row_dot_q2k_k512(const uint8_t* row, const GgufActRow* const* X, float* out) {
+    float acc[M] = {};
+    const __m256i m03 = _mm256_set1_epi8(0x03);
+    for (int s = 0; s < 6; ++s) {
+        const uint8_t* b = row + (size_t)s * 84;
+        const float wd = cvt_f16_f32(gcpu::ld16(b + 80));
+        const float wm = cvt_f16_f32(gcpu::ld16(b + 82));
+        int32_t sum_pos[M] = {}, sum_min[M] = {};
+        for (int n = 0; n < 2; ++n) {
+            const __m256i qsv = _mm256_loadu_si256((const __m256i*)(b + 16 + n * 32));
+            for (int pair = 0; pair < 2; ++pair) {
+                const int j0 = pair * 2, j1 = pair * 2 + 1;
+                const __m256i q0 = _mm256_and_si256(_mm256_srli_epi16(qsv, 2 * j0), m03);
+                const __m256i q1 = _mm256_and_si256(_mm256_srli_epi16(qsv, 2 * j1), m03);
+                const __m512i q64 = _mm512_inserti64x4(_mm512_castsi256_si512(q0), q1, 1);
+                const int is0 = 8 * n + pair * 4;
+                const int32_t s0 = b[is0 + 0] & 0x0F, m0 = b[is0 + 0] >> 4;
+                const int32_t s1 = b[is0 + 1] & 0x0F, m1 = b[is0 + 1] >> 4;
+                const int32_t s2 = b[is0 + 2] & 0x0F, m2 = b[is0 + 2] >> 4;
+                const int32_t s3 = b[is0 + 3] & 0x0F, m3 = b[is0 + 3] >> 4;
+                for (int t = 0; t < M; ++t) {
+                    const Q8KBlk& xb = X[t]->blk[s];
+                    const __m512i x64 = _mm512_loadu_si512((const void*)(xb.qs + n * 128 + pair * 64));
+                    const __m512i p = _mm512_dpbusd_epi32(_mm512_setzero_si512(), q64, x64);
+                    const int32_t d0 = hsum_epi32_128_k512(_mm512_castsi512_si128(p));
+                    const int32_t d1 = hsum_epi32_128_k512(_mm512_extracti32x4_epi32(p, 1));
+                    const int32_t d2 = hsum_epi32_128_k512(_mm512_extracti32x4_epi32(p, 2));
+                    const int32_t d3 = hsum_epi32_128_k512(_mm512_extracti32x4_epi32(p, 3));
+                    sum_pos[t] += s0 * d0 + s1 * d1 + s2 * d2 + s3 * d3;
+                    sum_min[t] += m0 * (int32_t)xb.bsums[is0 + 0] + m1 * (int32_t)xb.bsums[is0 + 1]
+                                + m2 * (int32_t)xb.bsums[is0 + 2] + m3 * (int32_t)xb.bsums[is0 + 3];
+                }
+            }
+        }
+        for (int t = 0; t < M; ++t) acc[t] += (wd * (float)sum_pos[t] - wm * (float)sum_min[t]) * X[t]->blk[s].d;
+    }
+    for (int t = 0; t < M; ++t) out[t] = acc[t];
+}
+
+template <int M>
+static inline void row_dot_q5k_k512(const uint8_t* row, const GgufActRow* const* X, float* out) {
+    float acc[M] = {};
+    const __m256i m0f = _mm256_set1_epi8(0x0F);
+    const __m256i m10 = _mm256_set1_epi8(0x10);
+    for (int s = 0; s < 6; ++s) {
+        const uint8_t* b = row + (size_t)s * 176;
+        const float wd = cvt_f16_f32(gcpu::ld16(b));
+        const float wm = cvt_f16_f32(gcpu::ld16(b + 2));
+        const uint8_t* sc12 = b + 4;
+        const __m256i qhv = _mm256_loadu_si256((const __m256i*)(b + 16));
+        const uint8_t* qs = b + 48;
+        uint8_t sc[8], mn[8];
+        for (int ib = 0; ib < 8; ++ib) gcpu::q4k_sc_min(ib, sc12, sc[ib], mn[ib]);
+        int32_t sum_pos[M] = {}, sum_min[M] = {};
+        for (int g = 0; g < 4; ++g) {
+            const __m256i qraw = _mm256_loadu_si256((const __m256i*)(qs + g * 32));
+            const __m256i hb0 = _mm256_and_si256(_mm256_slli_epi16(_mm256_srli_epi16(qhv, 2 * g), 4), m10);
+            const __m256i hb1 = _mm256_and_si256(_mm256_slli_epi16(_mm256_srli_epi16(qhv, 2 * g + 1), 4), m10);
+            const __m256i qlo = _mm256_or_si256(_mm256_and_si256(qraw, m0f), hb0);
+            const __m256i qhi = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(qraw, 4), m0f), hb1);
+            const __m512i q64 = _mm512_inserti64x4(_mm512_castsi256_si512(qlo), qhi, 1);
+            const int32_t s0 = sc[2 * g], s1 = sc[2 * g + 1];
+            const int32_t m0 = mn[2 * g], m1 = mn[2 * g + 1];
+            for (int t = 0; t < M; ++t) {
+                const Q8KBlk& xb = X[t]->blk[s];
+                const __m512i x64 = _mm512_loadu_si512((const void*)(xb.qs + g * 64));
+                const __m512i d512 = _mm512_dpbusd_epi32(_mm512_setzero_si512(), q64, x64);
+                const int32_t d0 = hsum_epi32_256_k512(_mm512_castsi512_si256(d512));
+                const int32_t d1 = hsum_epi32_256_k512(_mm512_extracti64x4_epi64(d512, 1));
+                sum_pos[t] += s0 * d0 + s1 * d1;
+                sum_min[t] += m0 * ((int32_t)xb.bsums[4 * g] + (int32_t)xb.bsums[4 * g + 1])
+                            + m1 * ((int32_t)xb.bsums[4 * g + 2] + (int32_t)xb.bsums[4 * g + 3]);
+            }
+        }
+        for (int t = 0; t < M; ++t) acc[t] += (wd * (float)sum_pos[t] - wm * (float)sum_min[t]) * X[t]->blk[s].d;
+    }
+    for (int t = 0; t < M; ++t) out[t] = acc[t];
+}
+
+template <int M>
+static inline void row_dot_iq2xs_k512(const uint8_t* row, const GgufActRow* const* X, float* out) {
+    float acc[M] = {};
+    const __m512i zero = _mm512_setzero_si512();
+    for (int s = 0; s < 6; ++s) {
+        const uint8_t* b = row + (size_t)s * 74;
+        const float wd = cvt_f16_f32(gcpu::ld16(b)) * 0.25f;
+        float sb_sum[M] = {};
+        for (int ib = 0; ib < 8; ib += 2) {
+            alignas(64) uint64_t mag8[8];
+            uint32_t sm0 = 0, sm1 = 0;
+            for (int l = 0; l < 4; ++l) {
+                const uint16_t va = gcpu::ld16(b + 2 + (ib * 4 + l) * 2);
+                const uint16_t vb = gcpu::ld16(b + 2 + ((ib + 1) * 4 + l) * 2);
+                mag8[l] = gcpu_tab::iq2xs_grid[va & 511u];
+                mag8[4 + l] = gcpu_tab::iq2xs_grid[vb & 511u];
+                sm0 |= gcpu::ksigns_even8(va >> 9) << (8 * l);
+                sm1 |= gcpu::ksigns_even8(vb >> 9) << (8 * l);
+            }
+            const __m512i mag = _mm512_load_si512((const void*)mag8);
+            const __mmask64 km = (uint64_t)sm0 | ((uint64_t)sm1 << 32);
+            const float sc0 = 0.5f + (float)(b[66 + ib] & 0xFu);
+            const float sc1 = 0.5f + (float)(b[66 + ib] >> 4);
+            const float sc2 = 0.5f + (float)(b[66 + ib + 1] & 0xFu);
+            const float sc3 = 0.5f + (float)(b[66 + ib + 1] >> 4);
+            for (int t = 0; t < M; ++t) {
+                const __m512i x64 = _mm512_loadu_si512((const void*)(X[t]->blk[s].qs + ib * 32));
+                const __m512i xs = _mm512_mask_sub_epi8(x64, km, zero, x64);
+                const __m512i p = _mm512_dpbusd_epi32(zero, mag, xs);
+                const int32_t d0 = hsum_epi32_128_k512(_mm512_castsi512_si128(p));
+                const int32_t d1 = hsum_epi32_128_k512(_mm512_extracti32x4_epi32(p, 1));
+                const int32_t d2 = hsum_epi32_128_k512(_mm512_extracti32x4_epi32(p, 2));
+                const int32_t d3 = hsum_epi32_128_k512(_mm512_extracti32x4_epi32(p, 3));
+                sb_sum[t] += sc0 * (float)d0 + sc1 * (float)d1 + sc2 * (float)d2 + sc3 * (float)d3;
+            }
+        }
+        for (int t = 0; t < M; ++t) acc[t] += wd * X[t]->blk[s].d * sb_sum[t];
+    }
+    for (int t = 0; t < M; ++t) out[t] = acc[t];
+}
+
+template <int M>
+static inline void row_dot_iq2s_k512(const uint8_t* row, const GgufActRow* const* X, float* out) {
+    float acc[M] = {};
+    const __m512i zero = _mm512_setzero_si512();
+    for (int s = 0; s < 6; ++s) {
+        const uint8_t* b = row + (size_t)s * 82;
+        const float wd = cvt_f16_f32(gcpu::ld16(b)) * 0.25f;
+        float sb_sum[M] = {};
+        for (int ib = 0; ib < 8; ib += 2) {
+            const uint32_t qh0 = (uint32_t)b[66 + ib], qh1 = (uint32_t)b[66 + ib + 1];
+            const uint8_t* qp0 = b + 2 + ib * 4;
+            const uint8_t* qp1 = qp0 + 4;
+            alignas(64) uint64_t mag8[8] = {
+                gcpu_tab::iq2s_grid[(uint32_t)qp0[0] | ((qh0 << 8) & 0x300u)],
+                gcpu_tab::iq2s_grid[(uint32_t)qp0[1] | ((qh0 << 6) & 0x300u)],
+                gcpu_tab::iq2s_grid[(uint32_t)qp0[2] | ((qh0 << 4) & 0x300u)],
+                gcpu_tab::iq2s_grid[(uint32_t)qp0[3] | ((qh0 << 2) & 0x300u)],
+                gcpu_tab::iq2s_grid[(uint32_t)qp1[0] | ((qh1 << 8) & 0x300u)],
+                gcpu_tab::iq2s_grid[(uint32_t)qp1[1] | ((qh1 << 6) & 0x300u)],
+                gcpu_tab::iq2s_grid[(uint32_t)qp1[2] | ((qh1 << 4) & 0x300u)],
+                gcpu_tab::iq2s_grid[(uint32_t)qp1[3] | ((qh1 << 2) & 0x300u)]};
+            const __m512i mag = _mm512_load_si512((const void*)mag8);
+            const uint32_t sm0 = gcpu::ld32(b + 34 + ib * 4);
+            const uint32_t sm1 = gcpu::ld32(b + 34 + (ib + 1) * 4);
+            const __mmask64 km = (uint64_t)sm0 | ((uint64_t)sm1 << 32);
+            const float sc0 = 0.5f + (float)(b[74 + ib] & 0xFu);
+            const float sc1 = 0.5f + (float)(b[74 + ib] >> 4);
+            const float sc2 = 0.5f + (float)(b[74 + ib + 1] & 0xFu);
+            const float sc3 = 0.5f + (float)(b[74 + ib + 1] >> 4);
+            for (int t = 0; t < M; ++t) {
+                const __m512i x64 = _mm512_loadu_si512((const void*)(X[t]->blk[s].qs + ib * 32));
+                const __m512i xs = _mm512_mask_sub_epi8(x64, km, zero, x64);
+                const __m512i p = _mm512_dpbusd_epi32(zero, mag, xs);
+                const int32_t d0 = hsum_epi32_128_k512(_mm512_castsi512_si128(p));
+                const int32_t d1 = hsum_epi32_128_k512(_mm512_extracti32x4_epi32(p, 1));
+                const int32_t d2 = hsum_epi32_128_k512(_mm512_extracti32x4_epi32(p, 2));
+                const int32_t d3 = hsum_epi32_128_k512(_mm512_extracti32x4_epi32(p, 3));
+                sb_sum[t] += sc0 * (float)d0 + sc1 * (float)d1 + sc2 * (float)d2 + sc3 * (float)d3;
+            }
+        }
+        for (int t = 0; t < M; ++t) acc[t] += wd * X[t]->blk[s].d * sb_sum[t];
+    }
+    for (int t = 0; t < M; ++t) out[t] = acc[t];
+}
+
+template <int M>
+static inline void row_dot_iq3s_k512(const uint8_t* row, const GgufActRow* const* X, float* out) {
+    float acc[M] = {};
+    const __m512i zero = _mm512_setzero_si512();
+    for (int s = 0; s < 6; ++s) {
+        const uint8_t* b = row + (size_t)s * 110;
+        const float wd = cvt_f16_f32(gcpu::ld16(b));
+        int32_t isum[M] = {};
+        for (int ib = 0; ib < 8; ib += 2) {
+            const uint32_t qh0 = (uint32_t)b[66 + ib], qh1 = (uint32_t)b[66 + ib + 1];
+            const uint8_t* qp0 = b + 2 + ib * 8;
+            const uint8_t* qp1 = qp0 + 8;
+            alignas(64) uint32_t mag16[16];
+            for (int l = 0; l < 4; ++l) {
+                mag16[2 * l + 0]     = gcpu_tab::iq3s_grid[(uint32_t)qp0[2 * l + 0] | ((qh0 << (8 - 2 * l)) & 256u)];
+                mag16[2 * l + 1]     = gcpu_tab::iq3s_grid[(uint32_t)qp0[2 * l + 1] | ((qh0 << (7 - 2 * l)) & 256u)];
+                mag16[8 + 2 * l + 0] = gcpu_tab::iq3s_grid[(uint32_t)qp1[2 * l + 0] | ((qh1 << (8 - 2 * l)) & 256u)];
+                mag16[8 + 2 * l + 1] = gcpu_tab::iq3s_grid[(uint32_t)qp1[2 * l + 1] | ((qh1 << (7 - 2 * l)) & 256u)];
+            }
+            const __m512i mag = _mm512_load_si512((const void*)mag16);
+            const uint32_t sm0 = gcpu::ld32(b + 74 + ib * 4);
+            const uint32_t sm1 = gcpu::ld32(b + 74 + (ib + 1) * 4);
+            const __mmask64 km = (uint64_t)sm0 | ((uint64_t)sm1 << 32);
+            const uint8_t scb = b[106 + (ib >> 1)];
+            const int32_t sc0 = 1 + 2 * (int)(scb & 0xFu);
+            const int32_t sc1 = 1 + 2 * (int)(scb >> 4);
+            for (int t = 0; t < M; ++t) {
+                const __m512i x64 = _mm512_loadu_si512((const void*)(X[t]->blk[s].qs + ib * 32));
+                const __m512i xs = _mm512_mask_sub_epi8(x64, km, zero, x64);
+                const __m512i p = _mm512_dpbusd_epi32(zero, mag, xs);
+                const int32_t d0 = hsum_epi32_256_k512(_mm512_castsi512_si256(p));
+                const int32_t d1 = hsum_epi32_256_k512(_mm512_extracti64x4_epi64(p, 1));
+                isum[t] += sc0 * d0 + sc1 * d1;
+            }
+        }
+        for (int t = 0; t < M; ++t) acc[t] += wd * X[t]->blk[s].d * (float)isum[t];
+    }
+    for (int t = 0; t < M; ++t) out[t] = acc[t];
+}
+
+template <int M>
+static inline void row_dot_iq4xs_k512(const uint8_t* row, const GgufActRow* const* X, float* out) {
+    float acc[M] = {};
+    const __m128i lut = _mm_xor_si128(_mm_loadu_si128((const __m128i*)gcpu_tab::kvalues_iq4nl), _mm_set1_epi8((char)0x80));
+    const __m128i m0f = _mm_set1_epi8(0x0F);
+    for (int s = 0; s < 6; ++s) {
+        const uint8_t* b = row + (size_t)s * 136;
+        const float wd = cvt_f16_f32(gcpu::ld16(b));
+        const uint16_t sh = gcpu::ld16(b + 2);
+        int32_t isum[M] = {};
+        for (int ib = 0; ib < 8; ib += 2) {
+            const uint8_t sl = b[4 + (ib >> 1)];
+            const int32_t ls0 = ((int)(sl & 0xFu) | (int)(((sh >> (2 * ib)) & 3u) << 4)) - 32;
+            const int32_t ls1 = ((int)(sl >> 4)   | (int)(((sh >> (2 * (ib + 1))) & 3u) << 4)) - 32;
+            const __m128i raw0 = _mm_loadu_si128((const __m128i*)(b + 8 + ib * 16));
+            const __m128i raw1 = _mm_loadu_si128((const __m128i*)(b + 8 + (ib + 1) * 16));
+            const __m256i w0 = _mm256_inserti128_si256(
+                _mm256_castsi128_si256(_mm_shuffle_epi8(lut, _mm_and_si128(raw0, m0f))),
+                _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(raw0, 4), m0f)), 1);
+            const __m256i w1 = _mm256_inserti128_si256(
+                _mm256_castsi128_si256(_mm_shuffle_epi8(lut, _mm_and_si128(raw1, m0f))),
+                _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(raw1, 4), m0f)), 1);
+            const __m512i q64 = _mm512_inserti64x4(_mm512_castsi256_si512(w0), w1, 1);
+            for (int t = 0; t < M; ++t) {
+                const Q8KBlk& xb = X[t]->blk[s];
+                const __m512i x64 = _mm512_loadu_si512((const void*)(xb.qs + ib * 32));
+                const __m512i p = _mm512_dpbusd_epi32(_mm512_setzero_si512(), q64, x64);
+                const int32_t v0 = hsum_epi32_256_k512(_mm512_castsi512_si256(p))
+                                 - 128 * ((int32_t)xb.bsums[2 * ib] + (int32_t)xb.bsums[2 * ib + 1]);
+                const int32_t v1 = hsum_epi32_256_k512(_mm512_extracti64x4_epi64(p, 1))
+                                 - 128 * ((int32_t)xb.bsums[2 * ib + 2] + (int32_t)xb.bsums[2 * ib + 3]);
+                isum[t] += ls0 * v0 + ls1 * v1;
+            }
+        }
+        for (int t = 0; t < M; ++t) acc[t] += wd * X[t]->blk[s].d * (float)isum[t];
+    }
+    for (int t = 0; t < M; ++t) out[t] = acc[t];
+}
+
+template <int M>
+static inline void row_dot_iq4nl_k512(const uint8_t* row, const GgufActRow* const* X, float* out) {
+    float acc[M] = {};
+    const __m128i lut = _mm_xor_si128(_mm_loadu_si128((const __m128i*)gcpu_tab::kvalues_iq4nl), _mm_set1_epi8((char)0x80));
+    const __m128i m0f = _mm_set1_epi8(0x0F);
+    for (int s = 0; s < 6; ++s) {
+        for (int ib = 0; ib < 8; ib += 2) {
+            const uint8_t* b0 = row + (size_t)(s * 8 + ib) * 18;
+            const uint8_t* b1 = b0 + 18;
+            const float d0 = cvt_f16_f32(gcpu::ld16(b0));
+            const float d1 = cvt_f16_f32(gcpu::ld16(b1));
+            const __m128i raw0 = _mm_loadu_si128((const __m128i*)(b0 + 2));
+            const __m128i raw1 = _mm_loadu_si128((const __m128i*)(b1 + 2));
+            const __m256i w0 = _mm256_inserti128_si256(
+                _mm256_castsi128_si256(_mm_shuffle_epi8(lut, _mm_and_si128(raw0, m0f))),
+                _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(raw0, 4), m0f)), 1);
+            const __m256i w1 = _mm256_inserti128_si256(
+                _mm256_castsi128_si256(_mm_shuffle_epi8(lut, _mm_and_si128(raw1, m0f))),
+                _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(raw1, 4), m0f)), 1);
+            const __m512i q64 = _mm512_inserti64x4(_mm512_castsi256_si512(w0), w1, 1);
+            for (int t = 0; t < M; ++t) {
+                const Q8KBlk& xb = X[t]->blk[s];
+                const __m512i x64 = _mm512_loadu_si512((const void*)(xb.qs + ib * 32));
+                const __m512i p = _mm512_dpbusd_epi32(_mm512_setzero_si512(), q64, x64);
+                const int32_t v0 = hsum_epi32_256_k512(_mm512_castsi512_si256(p))
+                                 - 128 * ((int32_t)xb.bsums[2 * ib] + (int32_t)xb.bsums[2 * ib + 1]);
+                const int32_t v1 = hsum_epi32_256_k512(_mm512_extracti64x4_epi64(p, 1))
+                                 - 128 * ((int32_t)xb.bsums[2 * ib + 2] + (int32_t)xb.bsums[2 * ib + 3]);
+                acc[t] += xb.d * (d0 * (float)v0 + d1 * (float)v1);
+            }
+        }
+    }
+    for (int t = 0; t < M; ++t) out[t] = acc[t];
+}
+
 template <int CODE, int M>
 static void rows_m_gguf_k512(const uint8_t* W, int nrows, const GgufActRow* const* X, float* out, int pf) {
     const size_t rb = gguf_cpu_row_bytes(CODE, 1536);
@@ -554,11 +862,19 @@ static void rows_m_gguf_k512(const uint8_t* W, int nrows, const GgufActRow* cons
         }
         float o[M];
         const uint8_t* rp = W + (size_t)r * rb;
-        if constexpr (CODE == GCPU_Q4_K)         row_dot_q4k_k512<M>(rp, X, o);
-        else if constexpr (CODE == GCPU_Q6_K)    row_dot_q6k_k512<M>(rp, X, o);
+        if constexpr (CODE == GCPU_Q1_0)         row_dot_q10_k512<M>(rp, X, o);
+        else if constexpr (CODE == GCPU_Q2_K)    row_dot_q2k_k512<M>(rp, X, o);
         else if constexpr (CODE == GCPU_Q3_K)    row_dot_q3k_k512<M>(rp, X, o);
+        else if constexpr (CODE == GCPU_Q4_K)    row_dot_q4k_k512<M>(rp, X, o);
+        else if constexpr (CODE == GCPU_Q5_K)    row_dot_q5k_k512<M>(rp, X, o);
+        else if constexpr (CODE == GCPU_Q6_K)    row_dot_q6k_k512<M>(rp, X, o);
         else if constexpr (CODE == GCPU_IQ2_XXS) row_dot_iqxxs_k512<M, false>(rp, X, o);
+        else if constexpr (CODE == GCPU_IQ2_XS)  row_dot_iq2xs_k512<M>(rp, X, o);
+        else if constexpr (CODE == GCPU_IQ2_S)   row_dot_iq2s_k512<M>(rp, X, o);
         else if constexpr (CODE == GCPU_IQ3_XXS) row_dot_iqxxs_k512<M, true>(rp, X, o);
+        else if constexpr (CODE == GCPU_IQ3_S)   row_dot_iq3s_k512<M>(rp, X, o);
+        else if constexpr (CODE == GCPU_IQ4_NL)  row_dot_iq4nl_k512<M>(rp, X, o);
+        else if constexpr (CODE == GCPU_IQ4_XS)  row_dot_iq4xs_k512<M>(rp, X, o);
         else if constexpr (CODE == GCPU_Q8_0)    row_dot_q80_k512<M>(rp, X, o);
         else if constexpr (CODE == GCPU_BF16)    row_dot_fp16bf16_k512<M, true>(rp, X, o);
         else if constexpr (CODE == GCPU_F16)     row_dot_fp16bf16_k512<M, false>(rp, X, o);
@@ -589,11 +905,19 @@ static void rows_fmt_gguf_k512(const uint8_t* W, int nrows, const GgufActRow* co
 
 void rows_gemm_gguf(int code, const uint8_t* W, int nrows, const GgufActRow* const* X, int m, float* out, int pf_rows) {
     switch (code) {
-        case GCPU_Q4_K:    rows_fmt_gguf_k512<GCPU_Q4_K>(W, nrows, X, m, out, pf_rows); break;
-        case GCPU_Q6_K:    rows_fmt_gguf_k512<GCPU_Q6_K>(W, nrows, X, m, out, pf_rows); break;
+        case GCPU_Q1_0:    rows_fmt_gguf_k512<GCPU_Q1_0>(W, nrows, X, m, out, pf_rows); break;
+        case GCPU_Q2_K:    rows_fmt_gguf_k512<GCPU_Q2_K>(W, nrows, X, m, out, pf_rows); break;
         case GCPU_Q3_K:    rows_fmt_gguf_k512<GCPU_Q3_K>(W, nrows, X, m, out, pf_rows); break;
+        case GCPU_Q4_K:    rows_fmt_gguf_k512<GCPU_Q4_K>(W, nrows, X, m, out, pf_rows); break;
+        case GCPU_Q5_K:    rows_fmt_gguf_k512<GCPU_Q5_K>(W, nrows, X, m, out, pf_rows); break;
+        case GCPU_Q6_K:    rows_fmt_gguf_k512<GCPU_Q6_K>(W, nrows, X, m, out, pf_rows); break;
         case GCPU_IQ2_XXS: rows_fmt_gguf_k512<GCPU_IQ2_XXS>(W, nrows, X, m, out, pf_rows); break;
+        case GCPU_IQ2_XS:  rows_fmt_gguf_k512<GCPU_IQ2_XS>(W, nrows, X, m, out, pf_rows); break;
+        case GCPU_IQ2_S:   rows_fmt_gguf_k512<GCPU_IQ2_S>(W, nrows, X, m, out, pf_rows); break;
         case GCPU_IQ3_XXS: rows_fmt_gguf_k512<GCPU_IQ3_XXS>(W, nrows, X, m, out, pf_rows); break;
+        case GCPU_IQ3_S:   rows_fmt_gguf_k512<GCPU_IQ3_S>(W, nrows, X, m, out, pf_rows); break;
+        case GCPU_IQ4_NL:  rows_fmt_gguf_k512<GCPU_IQ4_NL>(W, nrows, X, m, out, pf_rows); break;
+        case GCPU_IQ4_XS:  rows_fmt_gguf_k512<GCPU_IQ4_XS>(W, nrows, X, m, out, pf_rows); break;
         case GCPU_Q8_0:    rows_fmt_gguf_k512<GCPU_Q8_0>(W, nrows, X, m, out, pf_rows); break;
         case GCPU_BF16:    rows_fmt_gguf_k512<GCPU_BF16>(W, nrows, X, m, out, pf_rows); break;
         case GCPU_F16:     rows_fmt_gguf_k512<GCPU_F16>(W, nrows, X, m, out, pf_rows); break;

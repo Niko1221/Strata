@@ -29,13 +29,17 @@ async function startHost(extraEnv = {}) {
   };
   const host = spawn(process.execPath, ['server/index.mjs'], { cwd: root, stdio: 'ignore', env });
   const exit = new Promise(r => host.once('exit', (code, signal) => r({ code, signal })));
-  const done = async () => { host.kill('SIGKILL'); await exit; await rm(home, { recursive: true, force: true }).catch(() => {}); };
-  let up = false;
-  for (let i = 0; i < 150 && !up; i++) { try { up = (await fetch(`http://127.0.0.1:${port}/api/health`)).ok; } catch { await delay(100); } }
-  // End a host that comes up late, or it keeps this test file from exiting.
-  if (!up) await done();
-  assert.ok(up, 'host started');
-  return { host, port, sharePort, exit, done };
+  try {
+    let up = false;
+    for (let i = 0; i < 150 && !up; i++) { try { up = (await fetch(`http://127.0.0.1:${port}/api/health`)).ok; } catch { await delay(100); } }
+    assert.ok(up, 'host started');
+  } catch (err) {
+    host.kill('SIGKILL');
+    await exit.catch(() => {});
+    await rm(home, { recursive: true, force: true }).catch(() => {});
+    throw err;
+  }
+  return { host, port, sharePort, exit, done: async () => { host.kill('SIGKILL'); await exit; await rm(home, { recursive: true, force: true }).catch(() => {}); } };
 }
 
 /** One raw HTTP request on its own socket: the bytes are sent as written and the first response is returned. */

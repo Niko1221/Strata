@@ -1,10 +1,11 @@
 /** Pure parts of the agent bridge: profile generation, environment scrubbing, event projection. No Harness needed. */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildProfile, outputBudget, compactionHeadroom, routeFor, ASSUMED_API_CONTEXT } from '../server/agent/profile.mjs';
+import { buildProfile, outputBudget, compactionHeadroom, compactionThreshold, routeFor, ASSUMED_API_CONTEXT } from '../server/agent/profile.mjs';
 import { agentEnvironment, redact } from '../server/agent/harness-runtime.mjs';
 import { TurnProjector, presentTool, toolScope, toolVerb, friendlyFailure, baselineItems } from '../server/agent/events.mjs';
 import { withEarlierConversation } from '../server/agent/agent-bridge.mjs';
+import { countTokens as aboutTokens } from '../server/agent/context-budget.mjs';
 
 const local = [{ id: 'inst-1', label: 'Qwen', baseUrl: 'http://127.0.0.1:8095/v1', modelId: 'qwen', context: 32768, key: 'local-secret-key-1' }];
 const conn = { id: 'c0nn-1234-abcd', name: 'Cloud', baseUrl: 'https://api.example.com/v1', protocol: 'openai-chat', apiKey: 'sk-live-ABCDEFGH', models: [{ id: 'm1', name: 'M1', contextMax: 64000 }, { id: 'm2', name: 'M2', contextMax: null }] };
@@ -18,7 +19,7 @@ test('the generated profile names credentials, never carries them, and declares 
   const providers = entries.find(e => e.id === 'llm-pi-ai').config.providers;
   assert.deepEqual(Object.keys(providers).sort(), ['api-c0nn-1234-ab', 'strata-local']);
   assert.equal(providers['strata-local'].models[0].contextWindow, 32768);
-  assert.equal(providers['strata-local'].models[0].maxTokens, 9830, 'a local model gets 30 percent of its window for a reply (it was 8192, which cut big answers off) and the rest stays for the conversation, so the Harness can compact it');
+  assert.equal(providers['strata-local'].models[0].maxTokens, 8192, 'a quarter of a small window is set aside for the reply of a local model (one reply may be longer, replyCap) and the rest stays for the conversation, so the Harness can compact it');
   assert.equal(providers['strata-local'].models[0].reasoning, true);
   assert.equal(providers['strata-local'].compat.thinkingFormat, 'chat-template');
   assert.equal(providers['api-c0nn-1234-ab'].models[1].contextWindow, ASSUMED_API_CONTEXT, 'an unknown API window is a stated assumption, not a catalog default');
@@ -52,9 +53,9 @@ test('routeFor picks the chat\'s own choice', () => {
   assert.equal(outputBudget(2048), 1536, 'a small window keeps a quarter for the prompt');
   assert.equal(outputBudget(1_000_000), 32768, 'a big window with no known maximum gets a generous 32K, not 8K');
   assert.equal(outputBudget(128_000), 32768); assert.equal(outputBudget(null), 32768);
-  assert.equal(outputBudget(16_384), 16_384 - 4096, 'never more than the window minus room for the prompt');
+  assert.equal(outputBudget(16_384), 4096, 'a small window keeps the share of a local model');
   assert.equal(outputBudget(200_000, 64_000), 64_000, 'the connection own maximum is used when known');
-  assert.equal(outputBudget(8192, 64_000), 8192 - 2048, 'a known maximum is still bounded by the window');
+  assert.equal(outputBudget(8192, 64_000), 4096, 'a known maximum is still bounded by the window');
   assert.equal(outputBudget(200_000, 4096), 4096, 'a small known maximum is respected');
   assert.equal(outputBudget(200_000, 512), 512, 'a provider maximum below 1K is still respected');
   assert.equal(outputBudget(512), 384, 'an advertised tiny window still reserves prompt room');
@@ -62,7 +63,7 @@ test('routeFor picks the chat\'s own choice', () => {
 
 test('the agent environment keeps what a shell needs and drops ambient credentials', () => {
   const env = agentEnvironment({ PATH: '/bin', HOME: '/h', OPENAI_API_KEY: 'x', GITHUB_TOKEN: 'y', AWS_SECRET_ACCESS_KEY: 'z', SSH_AUTH_SOCK: 's', SystemRoot: 'C:\\Windows' }, { STRATA_API_KEY_X: 'k' });
-  assert.deepEqual(Object.keys(env).sort(), ['DSH_PERMISSION_MODE', 'DSH_TELEMETRY_DISABLED', 'HOME', 'NODE_USE_SYSTEM_CA', 'PATH', 'STRATA_API_KEY_X', 'SystemRoot']);
+  assert.deepEqual(Object.keys(env).sort(), ['DSH_PERMISSION_MODE', 'DSH_TELEMETRY_DISABLED', 'HOME', 'NODE_USE_SYSTEM_CA', 'PATH', ...(process.platform === 'win32' ? ['PSExecutionPolicyPreference', 'PYTHONUTF8'] : []), 'STRATA_API_KEY_X', 'SystemRoot']);
 });
 
 test('redact removes secret values and launch tokens from log text', () => {
@@ -83,6 +84,12 @@ test('a tool call walks running -> proposed -> done with its approval, and carri
   assert.equal(decided[0].tool.state, 'running');
   const done = p.consume(ev('tool/result', { message: { toolCallId: 'c1', content: [{ type: 'text', text: 'ok' }] } }, 3, 1500));
   assert.equal(done[0].tool.state, 'done'); assert.equal(done[0].tool.result, 'ok'); assert.equal(done[0].tool.durationMs, 500);
+});
+
+test('a web page that answered with an error is a failed step with its number, any other page is opened', () => {
+  const p = new TurnProjector({ startedAt: 0 });
+  const open = status => { const callId = 'w' + status; p.consume(ev('tool/call', { callId, name: 'web_fetch', arguments: '{"url":"https://a.example/x"}' })); const { state, http } = p.consume(ev('tool/result', { message: { toolCallId: callId, content: [{ type: 'text', text: `Fetched https://a.example/x (HTTP ${status})\n\nSome words.` }] } })).at(-1).tool; return [state, http]; };
+  assert.deepEqual([200, 404, 503].map(open), [['done', 200], ['error', 404], ['error', 503]]);
 });
 
 test('a rejected approval ends as denied even though the Harness returns an error result', () => {
@@ -176,12 +183,66 @@ test('tool scopes and previews', () => {
   assert.equal(friendlyFailure({ message: 'No API key' }), 'The model rejected the credentials. Check the connection in Settings.');
 });
 
+test('an error of the model server is told in a sentence, its raw text is a detail', () => {
+  const raw = '429: {"message":"Rate limit reached","type":"error"}', p = new TurnProjector();
+  p.consume(ev('turn/start', { turn: 1 })); p.consume(ev('turn/end', { turn: 1, reason: { kind: 'error', error: { message: raw, code: 'RATE_LIMIT', status: 429 } } }));
+  const [{ type, message, code, details }] = p.finish({ model: 'm' });
+  assert.deepEqual([type, message, code, details], ['error', 'The model server gave an error. It said: “Rate limit reached”.', 'RATE_LIMIT', raw]);
+});
+
+test('a refused request is told with the words of the model server, and as credentials only when it is about them', () => {
+  const KEY = 'The model rejected the credentials. Check the connection in Settings.', json = (status, message) => `${status}: ${JSON.stringify({ message, type: 'x', code: null })}`;
+  for (const [code, message, said] of [
+    ['RATE_LIMIT', json(429, 'Request too large: Limit 30000, Requested 40133.'), 'Request too large: Limit 30000, Requested 40133.'],
+    ['SERVER', json(500, 'The server had an error. Request ID req_7f24031c.'), 'The server had an error. Request ID req_7f24031c.'],
+    ['AUTH', json(403, 'Country, region, or territory not supported'), 'Country, region, or territory not supported'],
+    ['INVALID_REQUEST', json(400, "Invalid schema for function 'connect_calendar'"), "Invalid schema for function 'connect_calendar'"],
+    ['INVALID_REQUEST', 'api-8f37e769-f5e API error (404): {"message":"The model `m` does not exist."}', 'The model `m` does not exist.'],
+    ['RATE_LIMIT', '429: [{"error":{"code":429,"message":"Resource has been exhausted."}}]', 'Resource has been exhausted.'],
+    ['SERVER', '503 <html><head><title>503 Service Unavailable</title></head><body>x</body></html>', '503 Service Unavailable'],
+    ['AUTH', json(401, 'Invalid token'), KEY], ['AUTH', 'api-8f37e769-f5e API error (401): {"message":"no"}', KEY], ['AUTH', '403 status code (no body)', KEY],
+    ['SERVER', '502 "The model server could not be reached: connect ECONNREFUSED 127.0.0.1:1"', 'The model is not reachable. 502 "The model server could not be reached: connect ECONNREFUSED 127.0.0.1:1"'],
+    ['RATE_LIMIT', json(429, 'Rate limit reached for your API key'), 'Rate limit reached for your API key'], ['AUTH', json(403, 'Your API key does not have access to the model'), 'Your API key does not have access to the model'],
+    ['AUTH', '403: "The team of this API key does not have any credits yet"', 'The team of this API key does not have any credits yet'], ['SERVER', '500 "no memory for \\"m\\""', 'no memory for "m"'],
+    ['INVALID_REQUEST', '400: {"message":"Provider returned error","metadata":{"raw":"..."}}\n{"error":{"message":"No pictures here."}}', 'No pictures here.'],
+    ['INVALID_REQUEST', json(400, 'The image at the given address could not be reached'), 'The image at the given address could not be reached'], ['PI_AI_ERROR', '422: {"detail":[{"loc":["body"],"msg":"Field required"}]}', 'Field required'],
+    ['TRANSPORT', 'Connection error.', 'The model is not reachable. Connection error.'],
+    ['AUTH', json(403, 'Access to the 1M context window is not enabled for your account'), 'Access to the 1M context window is not enabled for your account'],
+    ['CONTEXT_WINDOW_EXCEEDED', json(429, 'Too many tokens per minute'), 'Too many tokens per minute'],   // the code that pi-ai gives for these words
+  ]) assert.equal(friendlyFailure({ code, message }), said);
+});
+
 test('a chat that existed before the agent carries a bounded summary into its first agent turn', () => {
   const history = Array.from({ length: 30 }, (_, i) => ({ role: i % 2 ? 'assistant' : 'user', content: `m${i}`.padEnd(2000, 'x') }));
   const prompt = withEarlierConversation(history, 'NOW');
   assert.match(prompt, /Current message:\nNOW$/);
   assert.ok(prompt.length < 12 * 1600 + 200, 'bounded');
   assert.equal(withEarlierConversation([], 'NOW'), 'NOW');
+  // An answer that was cut off with the app: its end counts, the model goes on from there.
+  assert.match(withEarlierConversation([{ role: 'assistant', content: 'START ' + 'x '.repeat(12000) + 'and then the king', interrupted: true }], 'NOW'), /^(?![^]*START)[^]*\[… omitted …\]\n[^]*x and then the king \[the app ended here, in the middle of this answer\]\n/);
+});
+
+test('the agent gets the first wish and the whole plan of the talk before it, in a sixth of the window, and hears what is left out', () => {
+  const plan = 'PLAN ' + Array.from({ length: 40 }, (_, i) => `${i + 1}. POINT-${i + 1}: the page must accept at most ${i + 3} entries and show "FULL-${i * 7 + 11}" when it is full.`).join('\n');
+  const talk = [{ role: 'user', content: 'WISH a shop for bicycles, all texts in Danish.' }, { role: 'assistant', content: 'Fine.' }, ...Array.from({ length: 7 }, (_, i) => [{ role: 'user', content: `TALK-${i} And that?` }, { role: 'assistant', content: `REPLY-${i} ` + 'some words about it. '.repeat(90) }]).flat(), { role: 'user', content: 'Now the plan.' }, { role: 'assistant', content: plan }];
+  const has = text => Array.from({ length: 40 }, (_, i) => i + 1).filter(i => text.includes(`POINT-${i}:`)).length;
+  for (const window of [16384, 32768, 131072]) {
+    const text = withEarlierConversation(talk, 'Build it by this plan.', window);
+    assert.deepEqual([has(text), /^[^\n]*\n(?:\[Partial history[^\n]*\n)?user: WISH a shop for bicycles, all texts in Danish\.\n/.test(text)], [40, true], String(window));
+    assert.ok(aboutTokens(text) < window / 6 + 200, `${aboutTokens(text)} tokens at ${window}`);
+    for (let i = 0; i < 7; i++) assert.match(text, new RegExp(`user: TALK-${i} And that\\?`), 'something of each message goes along'); assert.equal(/\[… omitted …\]/.test(text), window < 32768); assert.equal(/\[Partial history/.test(text), window < 32768, 'and it is said when something is missing');
+  }
+  const many = withEarlierConversation([...talk.slice(0, 2), ...Array.from({ length: 60 }, (_, i) => ({ role: i % 2 ? 'assistant' : 'user', content: 'MORE-' + i })), ...talk.slice(-2)], 'Build it.', 16384);
+  assert.match(many, /user: WISH[^\n]*\n\[\d+ messages are left out here to save room\]\n/); assert.ok(!/MORE-1\b/.test(many) && /MORE-59\b/.test(many)); assert.equal(has(many), 40);
+  const long = withEarlierConversation([{ role: 'user', content: 'WISH ' + plan.repeat(6) + ' END-WISH' }, { role: 'assistant', content: plan.repeat(6) + ' END-PLAN' }], 'Go.', 16384);
+  assert.match(long, /WISH[^]*\[… omitted …\][^]*END-WISH\nassistant: PLAN[^]*\[… omitted …\][^]*END-PLAN/);
+});
+
+test('an agent that starts without the earlier work reads the words of a message with a picture and what was done, and is not told that there were no tools', () => {
+  const prompt = withEarlierConversation([{ role: 'user', content: [{ type: 'text', text: 'Build the page like this drawing.' }, { type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } }] },
+    { role: 'assistant', content: 'It is ready.', agentTools: [{ name: 'created', preview: 'page.html', state: 'done' }] }], 'NOW');
+  assert.match(prompt, /user: \[Earlier picture pixels omitted\. Ask to reattach if needed\.\] Build the page like this drawing\./); assert.match(prompt, /created page\.html \(done\)/);
+  assert.doesNotMatch(prompt, /before you were given tools|AAAA/);
 });
 
 test('the browser and the person\'s own tools have plain sentences, translated in every language', async () => {
@@ -217,16 +278,16 @@ test('the browser and the person\'s own tools have plain sentences, translated i
 });
 
 test('an API model\'s route gets a generous answer room, or the connection\'s own maximum when the provider listed one', () => {
-  const profile = buildProfile({ local: [], connections: [{ id: 'c1', name: 'C', baseUrl: 'https://x/v1', protocol: 'openai-chat', apiKey: 'k', models: [
+  const profile = buildProfile({ local: [], connections: [{ id: 'c1', name: 'C', baseUrl: 'https://api.example.com/v1', protocol: 'openai-chat', apiKey: 'k', models: [
     { id: 'unknown', contextMax: null }, { id: 'big', contextMax: 200_000, maxOutput: 64_000 }, { id: 'small', contextMax: 16_384 }] }] });
   const providers = JSON.parse(profile.patch.split('\n').slice(1).join('\n')).find(e => e.id === 'llm-pi-ai').config.providers;
   const models = Object.values(providers)[0].models;
   const by = Object.fromEntries(models.map(m => [m.id, m.maxTokens]));
-  assert.equal(by.unknown, 32768); assert.equal(by.big, 64_000); assert.equal(by.small, 16_384 - 4096);
+  assert.equal(by.unknown, 32768); assert.equal(by.big, 64_000); assert.equal(by.small, 4096, 'a small window keeps the share of a local model');
 });
 
 // #5011: a cloud model whose provider says it may write as much as its window (128K window, 128K maximum output) reserved almost the whole
-// window for every reply, so the conversation was compacted after about 4K tokens of prompt. The reply keeps the larger of 32K and half the window.
+// window for every reply, so the conversation was compacted after about 4K tokens of prompt. The reply keeps at most half of a large window.
 test('a provider maximum as large as the window does not leave the prompt a few thousand tokens before compaction (#5011)', () => {
   assert.equal(outputBudget(131_072, 131_072), 65_536);
   const promptRoom = 131_072 - outputBudget(131_072, 131_072) - compactionHeadroom(131_072, outputBudget(131_072, 131_072));
@@ -234,4 +295,11 @@ test('a provider maximum as large as the window does not leave the prompt a few 
   assert.equal(outputBudget(1_000_000, 128_000), 128_000, 'a very large window keeps a large known maximum');
   assert.equal(outputBudget(200_000, 64_000), 64_000);
   assert.equal(outputBudget(null, 100_000), 100_000, 'an unknown window: the known maximum as before');
+});
+
+test('a provider model with a window up to 64K works in most of it before a summary comes, whatever its longest reply is', () => {
+  for (const window of [16_384, 32_768, 40_960, 65_536]) for (const most of [null, window]) {
+    const reply = outputBudget(window, most), starts = compactionThreshold(window, reply, {});
+    assert.ok(starts > window * 0.6, `${window} with a longest reply of ${most}: a summary at ${starts}`); assert.ok(starts + reply <= window, 'prompt and reply fit');
+  }
 });
