@@ -83,6 +83,7 @@ struct GlimmerEngineOptions {
     int draft_offer_k = 15;                 // 4, 7, 8, or 15 proposals verified per DFlash-2 round
     int split_layer = 0;                    // 0 = auto byte-balanced dual-GPU layer cut
     std::vector<int> layer_counts;          // layers per card (--layer-split a,b,c...), empty = auto
+    int lanes = 1;                          // engines that will share the weights: > 1 leaves the spare memory to them
     int prefill_fp8 = -1;                   // -1 = auto (ON on SM89/120/121), 0 = force BF16/FP16, 1 = force FP8
     bool fast_exp2 = false;
     bool disable_tc16 = false;
@@ -136,6 +137,8 @@ struct EngineRuntimeInfo {
 class GlimmerEngine {
 public:
     explicit GlimmerEngine(const GlimmerEngineOptions& options);
+    // A lane: its own KV, streams and work memory on the weights `primary` loaded.  One thread at a time per engine.
+    GlimmerEngine(const GlimmerEngineOptions& options, const GlimmerEngine& primary);
 
     // Backward-compatible constructor forwarding to GlimmerEngineOptions
     GlimmerEngine(const std::string& target_gguf, const std::string& draft_gguf,
@@ -148,6 +151,9 @@ public:
                   int image_cache_disk_days = 30,
                   int split_layer = 0);
     ~GlimmerEngine();
+
+    // With options.lanes > 1: after the last lane exists, gives the memory still free to faster weight copies.
+    void finish_lanes();
 
     const GlimmerConfig& config() const;
     const DFlashConfig& draft_config() const;

@@ -1444,7 +1444,10 @@ struct GlimmerEngine::Impl {
     GlimmerEngineOptions options;
     GlimmerRuntimeFlags flags;
     static constexpr int kMaxGpus = GlimmerModelData::kMaxGpus;
-    GlimmerModelData model;
+    std::shared_ptr<GlimmerModelData> model_owner;   // lanes share the weights of the engine that loaded them
+    GlimmerModelData& model;
+    const bool is_lane;
+    GlimmerPlacementPlan saved_plan{};
     EngineRuntimeInfo rt_info;
 
     int max_ctx = 4096;
@@ -1754,6 +1757,34 @@ struct GlimmerEngine::Impl {
         void reset() { ev_out.reset(); ev_in.reset(); h.reset(); pending = false; }
     };
     static constexpr int kTapRing = 3;
+    // The queue of each card, shared by all requests: a turn starts on the card when the one handed out before it is over.
+    struct CardQueue { std::mutex m; cudaEvent_t last = nullptr; };
+    struct CardQueues { CardQueue q[kMaxGpus][3]; };   // 0 writing, 1 reading, 2 the drafter
+    std::shared_ptr<CardQueues> queues;
+    CudaEventGuard ev_turn[kMaxGpus][3];
+    struct Turn {
+        Impl* im = nullptr;
+        int dev = 0, kind = 0;
+        cudaStream_t s = nullptr;
+        std::unique_lock<std::mutex> hold;
+        void take(Impl* i, int d, int k, cudaStream_t stream) {
+            give();
+            if (!i->queues || !i->ev_turn[d][k]) return;
+            im = i; dev = d; kind = k; s = stream;
+            auto& q = i->queues->q[d][k];
+            hold = std::unique_lock<std::mutex>(q.m);
+            if (q.last && q.last != i->ev_turn[d][k].get()) GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(s, q.last, 0));
+        }
+        void give() {
+            if (!hold.owns_lock()) return;
+            (void)cudaSetDevice(dev);
+            const cudaError_t e = cudaEventRecord(im->ev_turn[dev][kind].get(), s);
+            if (e == cudaSuccess) im->queues->q[dev][kind].last = im->ev_turn[dev][kind].get();
+            hold.unlock();
+            GLIMMER_CUDA_CHECK(e);
+        }
+        ~Turn() { if (hold.owns_lock()) { (void)cudaSetDevice(dev); if (cudaEventRecord(im->ev_turn[dev][kind].get(), s) == cudaSuccess) im->queues->q[dev][kind].last = im->ev_turn[dev][kind].get(); } }
+    };
     static constexpr int kWaveDeep = 2;          // steps handed out ahead of the cards
     CudaEventGuard ev_stage[kMaxGpus][kWaveDeep];
     float* d_tap_out[kMaxGpus] = {};             // tap layer output, on its own card
@@ -2308,8 +2339,11 @@ struct GlimmerEngine::Impl {
         }
     }
 
-    explicit Impl(const GlimmerEngineOptions& opts)
-        : options(opts),
+    explicit Impl(const GlimmerEngineOptions& opts, const Impl* primary = nullptr)
+        : model_owner(primary ? primary->model_owner : std::make_shared<GlimmerModelData>()),
+          model(*model_owner),
+          is_lane(primary != nullptr),
+          options(opts),
           flags(GlimmerRuntimeFlags::from_process_env()),
           max_ctx(std::max(64, opts.max_context)),
           parallel_slots(std::clamp(opts.parallel_slots, 1, 64)),
@@ -2431,7 +2465,9 @@ struct GlimmerEngine::Impl {
 
         bool selector_bf16_ok = false;
         prescan_gguf_for_planner(opts.target_gguf, opts.draft_gguf, preq, selector_bf16_ok);
-        const GlimmerPlacementPlan plan = plan_glimmer_placement(preq);
+        // A lane follows the plan made before the weights took the memory.
+        const GlimmerPlacementPlan plan = primary ? primary->saved_plan : plan_glimmer_placement(preq);
+        saved_plan = plan;
         arch_class = plan.arch;
         kv_resident_layers = std::clamp(plan.kv_resident_layers, 0, kGlimmerGlobalLayers);
 
@@ -2568,7 +2604,7 @@ struct GlimmerEngine::Impl {
         load_opts.tiles70_sm70 = volta_tiles70;
         // Decide 2-GPU Tensor Parallelism (`--tp 1` or auto on identical 2x sm_120 without CPU FFN split).
         bool want_tp = false;
-        if (opts.gpus == 2 && parallel_slots == 1 && opts.split_layer == 0 && opts.layer_counts.empty()) {
+        if (opts.gpus == 2 && parallel_slots == 1 && opts.lanes <= 1 && opts.split_layer == 0 && opts.layer_counts.empty()) {
             if (opts.tp_mode == 1) {
                 want_tp = true;
             } else if (opts.tp_mode < 0 && plan.total_cpu_ffn_bytes == 0) {
@@ -2583,10 +2619,10 @@ struct GlimmerEngine::Impl {
         }
         load_opts.tp_mode = want_tp;
         // 4. Load target (+ optional DFlash-2 draft) weights with placement options.
-        model.load(opts.target_gguf, opts.draft_gguf, opts.gpus, split_override, load_opts);
+        if (!is_lane) model.load(opts.target_gguf, opts.draft_gguf, opts.gpus, split_override, load_opts);
         tp_active = model.tp_mode;
         if (opts.slot_cache_mib > 0) {
-            slot_cache.set_budget_mib(opts.slot_cache_mib);
+            slot_cache.set_budget_mib(std::max(1, opts.slot_cache_mib / std::max(1, opts.lanes)));   // the lanes share it
         }
 
         // 5. Validate loaded model dimensions & contracts.
@@ -2802,11 +2838,13 @@ struct GlimmerEngine::Impl {
             }
         }
         if (model.num_gpus >= 2) {
+            queues = primary ? primary->queues : std::make_shared<CardQueues>();
             const size_t floats = static_cast<size_t>(kMaxChunk) * static_cast<size_t>(H);
             const int td = model.num_gpus - 1;
             for (int d = 0; d < model.num_gpus; ++d) {
                 ev_tap[d].create(d, cudaEventDisableTiming);
                 for (auto& e : ev_stage[d]) e.create(d, cudaEventDisableTiming | cudaEventBlockingSync);
+                for (auto& e : ev_turn[d]) e.create(d, cudaEventDisableTiming);
                 GLIMMER_CUDA_CHECK(cudaSetDevice(d));
                 if (d < td) hop[d].create(d, d + 1, floats);
             }
@@ -2999,6 +3037,9 @@ struct GlimmerEngine::Impl {
                     }
                 }
             }
+            // The size decides how a matrix product is cut, and so its rounding: every lane takes the size of the first one, or
+            // the same prompt would give different words in different lanes.
+            if (primary) w.tile_deq_pool_bytes = primary->ws[d].tile_deq_pool_bytes;
             w.tile_deq_panel_bytes = w.tile_deq_pool_bytes / 2u;
             w.tile_deq_buf = w.alloc<uint8_t>(w.tile_deq_pool_bytes);
             if ((mxfp8::available(w.sm_major, w.sm_minor) || nvfp4lt::available(w.sm_major, w.sm_minor)) &&
@@ -3387,7 +3428,9 @@ struct GlimmerEngine::Impl {
         h_out_ids.alloc(static_cast<size_t>(std::max(kMaxSoloVerify, 64)));
         h_out_acc.alloc(static_cast<size_t>(kMaxSoloVerify));
         {
-            if (embed_qtype_gpu_supported(model.tok_embd.qtype, cfg.n_embd) && !model.tok_embd.data.empty()) {
+            if (is_lane) {
+                d_emb_table = primary->d_emb_table;   // the engine that loaded the model registered it
+            } else if (embed_qtype_gpu_supported(model.tok_embd.qtype, cfg.n_embd) && !model.tok_embd.data.empty()) {
                 int can_map = 0;
                 if (cudaDeviceGetAttribute(&can_map, cudaDevAttrCanMapHostMemory, 0) == cudaSuccess && can_map) {
                     void* host_ptr = const_cast<uint8_t*>(model.tok_embd.data.data());
@@ -3445,7 +3488,7 @@ struct GlimmerEngine::Impl {
         }
 
         // 10a. Load-time zero-overhead NVFP4 (qtype=40) pre-repack to cuBLASLt layout on Blackwell (SM120/SM121).
-        repack_model_nvfp4_weights_blackwell();
+        if (!is_lane) repack_model_nvfp4_weights_blackwell();
 
         // 10-tp. Task 20 Dual-Blackwell Fused AllReduce channel + fallback bounce buffers.
         if (tp_active) {
@@ -3477,7 +3520,10 @@ struct GlimmerEngine::Impl {
                 bphead::supports_qtype(model.output_weight.qtype) &&
                 bphead::is_beneficial_for_qtype(model.output_weight.qtype)) {
                 GLIMMER_CUDA_CHECK(cudaSetDevice(lm_dev));
-                if (bp_head.build(model.output_weight.qtype, model.output_weight.d_ptr,
+                if (is_lane) {
+                    use_bitplane_head = primary->use_bitplane_head && bp_head.share(primary->bp_head);
+                    ws[lm_dev].alloc_bytes += bp_head.bytes();
+                } else if (bp_head.build(model.output_weight.qtype, model.output_weight.d_ptr,
                                   cfg.n_embd, cfg.vocab_size, model.output_weight.nvfp4_scale,
                                   (1536ull << 20), ws[lm_dev].stream)) {
                     use_bitplane_head = true;
@@ -3489,10 +3535,10 @@ struct GlimmerEngine::Impl {
         }
 
         // 10b2. Load-time zero-overhead sm_86 in-place 16-row MMA-tiled repack for Q4_K / Q6_K (0 extra VRAM).
-        repack_model_tiled_sm86();
+        if (!is_lane) repack_model_tiled_sm86();
 
         // 10c. Automatic lossless VRAM-headroom IQ* -> R4 TC-tile repacking (zero env vars, dynamically evictable).
-        repack_model_iq_headroom(plan.arch);
+        if (!is_lane && opts.lanes <= 1) repack_model_iq_headroom(plan.arch);
 
         // 11. Populate EngineRuntimeInfo diagnostic summary.
         rt_info.arch_class = glimmer_arch_name(plan.arch);
@@ -3662,7 +3708,7 @@ struct GlimmerEngine::Impl {
             pen_param_cap = 0;
         }
         host_ffn_pool.reset();
-        evict_all_repacked();
+        if (!is_lane) evict_all_repacked();
         for (int d = 0; d < model.num_gpus; ++d) {
             if (ws[d].volta_tables_init) {
                 tiles70::release_device_tables(d);
@@ -3679,6 +3725,10 @@ struct GlimmerEngine::Impl {
         for (int d = 0; d < kMaxGpus; ++d) {
             ev_tap[d].reset();
             for (auto& e : ev_stage[d]) e.reset();
+            for (int k = 0; k < 3; ++k) {
+                if (queues) { std::lock_guard<std::mutex> g(queues->q[d][k].m); if (queues->q[d][k].last == ev_turn[d][k].get()) queues->q[d][k].last = nullptr; }
+                ev_turn[d][k].reset();
+            }
             for (cudaStream_t* s : {&hop[d].cs_out, &hop[d].cs_in}) {
                 if (*s) {
                     (void)cudaSetDevice(s == &hop[d].cs_out ? d : d + 1);
@@ -3992,6 +4042,7 @@ struct GlimmerEngine::Impl {
     }
 
     size_t evict_repacked_for_bytes(int dev, size_t need_bytes) {
+        if (is_lane || options.lanes > 1) return 0;   // other lanes read these weights
         if (repacked_entries.empty() || need_bytes == 0) return 0;
         size_t freed = 0;
         int evicted = 0;
@@ -6886,7 +6937,10 @@ struct GlimmerEngine::Impl {
         const float attn_scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
         const bool compute_logits = (logit_mode != LogitMode::None);
 
+        const int kind = (T > 64) ? 1 : 0;
+        Turn turn;
         if (only_layer < 0) {
+            turn.take(this, 0, kind, ws[0].stream);
             GLIMMER_CUDA_CHECK(cudaSetDevice(0));
             if (ws[0].sm120_w2.has(sm120w2::kPdlGlue) && (T == 4 || T == 8) &&
                 ws[0].sm120_w2.rmsnorm_q8(ws[0].res, model.layers[0].attn_norm.d_ptr, ws[0].x_norm,
@@ -6906,7 +6960,9 @@ struct GlimmerEngine::Impl {
             auto& w = ws[d];
 
             if (only_layer < 0 && l > 0 && model.layers[static_cast<size_t>(l - 1)].device != d) {
+                turn.give();   // the card before is free for the next request; its copy to the host goes on beside that
                 hop_to_card(d, T);
+                turn.take(this, d, kind, w.stream);
                 first_norm(d, l, T);
             } else {
                 GLIMMER_CUDA_CHECK(cudaSetDevice(d));
@@ -7415,9 +7471,11 @@ struct GlimmerEngine::Impl {
         const int n_cards = model.num_gpus, hi = std::min(n_cards - 1, s), lo = std::max(0, s - n_chunks + 1);
         const auto pos_of = [&](int d) { return pos0 + (s - d) * T; };
         for (int d = hi; d >= std::max(lo, 1); --d) hop_to_card(d, T);
+        Turn turn[kMaxGpus];
         int next[kMaxGpus], end[kMaxGpus];
         for (int d = lo; d <= hi; ++d) {
             auto& w = ws[d];
+            turn[d].take(this, d, 1, w.stream);
             for (next[d] = 0; model.layers[static_cast<size_t>(next[d])].device != d;) ++next[d];
             for (end[d] = next[d]; end[d] < model.cfg.n_layers && model.layers[static_cast<size_t>(end[d])].device == d;) ++end[d];
             if (d == 0) {
@@ -7445,6 +7503,7 @@ struct GlimmerEngine::Impl {
                 more = more || next[d] < end[d];
             }
         }
+        for (int d = lo; d <= hi; ++d) turn[d].give();
     }
 
     void ensure_kv_mapped(int needed_tokens) {
@@ -8297,12 +8356,17 @@ struct GlimmerEngine::Impl {
         auto draft_propose_body = [&]() {
             draft_propose_body_gpu(w, gpu_anchor_emb, gpu_sel_in_graph);
         };
+        Turn turn;
+        turn.take(this, model.draft_device, 2, w.stream);
+        GLIMMER_CUDA_CHECK(cudaSetDevice(model.draft_device));
 
         cudaGraph_t* raw_draft_out = (gpu_anchor_emb && gpu_sel_in_graph) ? &graph_draft_raw : nullptr;
         if (!run_or_capture_graph(model.draft_device, w.stream, graph_draft, graph_draft_state,
                                   draft_propose_body, raw_draft_out, /*warmup_first=*/true)) {
             draft_propose_body();
         }
+        turn.give();
+        GLIMMER_CUDA_CHECK(cudaSetDevice(model.draft_device));
 
         if (model.selector_on_host && host_selector.ready()) {
             // Host-RAM rank-256 chain selector (~17 KiB D2H, ~1 KiB H2D, saves ~197.3 MiB VRAM!).
@@ -9433,6 +9497,9 @@ struct GlimmerEngine::Impl {
 GlimmerEngine::GlimmerEngine(const GlimmerEngineOptions& options)
     : impl_(std::make_unique<Impl>(options)) {}
 
+GlimmerEngine::GlimmerEngine(const GlimmerEngineOptions& options, const GlimmerEngine& primary)
+    : impl_(std::make_unique<Impl>(options, primary.impl_.get())) {}
+
 GlimmerEngine::GlimmerEngine(const std::string& target_gguf, const std::string& draft_gguf,
                              int gpus, int max_context, KvMode kv_mode,
                              bool elastic, int kv_init_tokens,
@@ -9459,6 +9526,10 @@ GlimmerEngine::GlimmerEngine(const std::string& target_gguf, const std::string& 
 }
 
 GlimmerEngine::~GlimmerEngine() = default;
+
+void GlimmerEngine::finish_lanes() {
+    if (!impl_->is_lane && impl_->options.lanes > 1) impl_->repack_model_iq_headroom(impl_->saved_plan.arch);
+}
 
 const GlimmerConfig& GlimmerEngine::config() const { return impl_->model.cfg; }
 const DFlashConfig& GlimmerEngine::draft_config() const { return impl_->model.df_cfg; }

@@ -3380,7 +3380,8 @@ class StrataEngine:
                 elif getattr(self, "inkling_engine", False) and self.batch > 1:
                     solo = alone and left > 1 and not embeddings and self._inkling_route(prompt) == 0
                 else:
-                    solo = alone and left > 1 and not (not embeddings and self._turn_in_slot(prompt))
+                    solo = (alone and left > 1 and not (not embeddings and self._turn_in_slot(prompt))
+                            and not (not embeddings and (self.info or {}).get("lanes")))   # strata-glimmer lanes: a slot drafts as well
                 if solo and not exclusive_images and c is None and getattr(self, "muse_engine", False) and self.batch > 1:
                     # PR #11650: Muse burst grace — concurrent arrivals encode prompts a few ms apart.
                     if self._get_encode_pending() <= 0:
@@ -3974,6 +3975,9 @@ class StrataEngine:
             # A history can omit the empty thinking suffix of the last request.
             n = self.slot_turn[b]
             return n if 0 < n < len(prompt) and n <= len(h) and prompt[:n] == h[:n] else 0
+        if (getattr(self, "info", None) or {}).get("lanes"):   # lanes: the engine rolls back up to 2,048 tokens
+            lo = self._slot_agree(b, prompt, agreed)
+            return lo if len(h) - lo <= 2048 and 2 * lo >= len(h) else 0
         if getattr(self, "inkling_engine", False):
             # the engine's prompt-end checkpoint (ink_serve.h prompt_ckpt_prefix): the previous prompt but its last token, or, with
             # --tail-role-token (effort_position "end", the app's default) and a prompt that ends with a level turn, the prompt up to the
@@ -4018,7 +4022,8 @@ class StrataEngine:
         """A free slot for `prompt` (the caller holds slot_cv): the one whose held tokens are the longest start of the
         prompt (the engine then reads only the rest), else an empty one, else the one used longest ago - so the
         conversations other slots hold stay for their next turns.  None: every slot is busy."""
-        if patience_until is not None and getattr(self, "inkling_engine", False) and time.monotonic() < patience_until:
+        if (patience_until is not None and time.monotonic() < patience_until
+                and (getattr(self, "inkling_engine", False) or (getattr(self, "info", None) or {}).get("lanes"))):   # lanes: each slot holds its own text
             # a second pass of a request (the thinking budget's wrap-up: the prompt plus what the first pass wrote plus the wrap-up) arrives while
             # the first pass's slot is still being released: it waits for that slot, instead of taking the only free one (the chat's) and wiping it
             for b in range(self.batch):
