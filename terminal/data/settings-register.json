@@ -76416,6 +76416,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PLE_BATCH_FUSED",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/native_ple_postops.cu",
+     "line": 436,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Set to 1 for fused CUDA prompt PLE normalization at 2048 columns when batching is enabled.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PLE_BONUS_EARLY",
    "backends": [
     "cuda-hip"

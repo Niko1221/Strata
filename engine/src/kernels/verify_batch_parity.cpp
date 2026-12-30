@@ -6,7 +6,8 @@
 // 1. native_gr_post_multi against n native_gr_post calls (the hyper-connection write before the PLE block).
 // 2. native_ple_postops_batch_snap (STRATA_DF_PLE) against the per-token loop of the verify window: per token
 //    native_ple_postops, ple_history_advance and a copy of the history (the commit's snapshot); the results, the final
-//    history and every snapshot, for windows of 2..8 tokens.
+//    history and every snapshot, including windows spanning the nine history rows.
+//    Also check the prompt path at 2048 columns, where dividing by N is exact for these inputs.
 //    Skipped where the engine switches the batched PLE post-ops off itself (an engine built with CUDA 12.8 on a compute
 //    capability 12.0 card: sm120_series.hpp ple_batch_resolve, the rule the prompt path uses; STRATA_PLE_BATCH=1 runs it anyway).
 // GPU, synthetic, no model.
@@ -118,7 +119,7 @@ void ple(cudaStream_t s) {
     w.conv1d_f16 = upload(conv);
     std::vector<float> hist0((size_t) HS);
     for (auto& x : hist0) x = nd(rng);
-    for (int n : {2, 3, 4, 8}) {
+    for (int n : {1, 2, 3, 4, 8, 9, 17}) {
         std::vector<float> key((size_t) n * D), hid((size_t) n * D), val((size_t) n * N);
         for (auto& x : key) x = 4.f * nd(rng);
         for (auto& x : hid) x = nd(rng);
@@ -154,6 +155,20 @@ void ple(cudaStream_t s) {
         report(what, read(hist_a, (size_t) HS) == read(hist_b, (size_t) HS));
         std::snprintf(what, sizeof what, "native_ple_postops_batch_snap, %d tokens: snapshots", n);
         report(what, read(snap_a, (size_t) n * HS) == read(snap_b, (size_t) n * HS));
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        if constexpr (N == 2048) {
+            ck(cudaMemcpyAsync(key1, key.data(), key.size() * sizeof(float), cudaMemcpyHostToDevice, s), "reset key");
+            ck(cudaMemcpyAsync(hid1, hid.data(), hid.size() * sizeof(float), cudaMemcpyHostToDevice, s), "reset hidden");
+            ck(cudaMemcpyAsync(hist_b, hist0.data(), HS * sizeof(float), cudaMemcpyHostToDevice, s), "reset history");
+            k::native_ple_postops_batch(key1, hid1, val1, hist_b, w, qn, gated, gate, n, s);
+            ck(cudaStreamSynchronize(s), "prompt PLE");
+            const auto ref = read(hid0, hid.size()), got = read(hid1, hid.size());
+            const auto ha = read(hist_a, HS), hb = read(hist_b, HS);
+            std::snprintf(what, sizeof what, "native_ple_postops_batch, %d tokens: results and history", n);
+            report(what, std::memcmp(ref.data(), got.data(), hid.size() * sizeof(float)) == 0 &&
+                         std::memcmp(ha.data(), hb.data(), HS * sizeof(float)) == 0);
+        }
+#endif
         for (float* p : {key0, hid0, val0, hist_a, snap_a, q, nrm, g, gd, cv, key1, hid1, val1, hist_b, snap_b, qn, gated,
                          gate})
             cudaFree(p);
