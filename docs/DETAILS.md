@@ -1371,6 +1371,7 @@ them on your own card.
 | `STRATA_HOST_CORE=last\|sibling` (or `--host-core`) | Windows | `last` puts the host thread on the last physical core, away from the core that gets the GPU's interrupts. `sibling` keeps it on the first core's other hardware thread, so the workers keep every core. The default `first` leaves a hybrid CPU as it is. | One layer-split box went from a ±6% swing to steady and 8% faster. |
 | `--pool-affinity measure` | Hybrid CPUs, native packs | Times the `all` and `p-cores` layouts at start (about a second) and takes the faster. The measurement is taken once; where the E-cores' speed changes while the engine runs, `--pool-affinity p-cores` is the steady choice. | |
 | `STRATA_KEEP_EMPTY_TURNS=1`, `STRATA_TOPK_STREAM=0` | | See [TROUBLESHOOTING.md](TROUBLESHOOTING.md). | |
+| `STRATA_NEMOCHONK_THINK_FIRST=1` | NemoChonk-Nano-95B-A7B, the server's environment | Ends the prompt with the opening of the thinking block, so that the model thinks before every reply. Left to itself it decides with its first token, and on a long prompt it often answers without. | Compact, three hidden lines to find, three wordings of 10 requests each: at 240k tokens of prompt 24 of 30 right without and 30 of 30 with it, at 500k 14 and 28 (RTX 4090). |
 | HIP `STRATA_DENSE_MMQ=1`, `STRATA_HIP_ADAPT_KERNEL_COPY=1` | HIP | See [AMD_HIP.md](AMD_HIP.md#model-and-serving-configuration). | |
 
 ### CUDA opt-in kernels (sm_80 and newer)

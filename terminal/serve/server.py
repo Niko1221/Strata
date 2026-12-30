@@ -9310,6 +9310,8 @@ class Service:
             parser = self.parser_cls(thinking=thinking, tools=with_history_tools(tools, sampling), stream_tools=True,
                                      recover=self.tool_call_recovery, declared_only=declared_only,
                                      deferred=deferred or self.undeclared_tool_calls == "call")   # #4622: opt-in, as for a deferred tool
+        if self.nemochonk and not raw and nemochonk_dialect.THINK_FIRST and list(ids[-1:]) == self.tok.encode(nemochonk_dialect.THINK, parse_special=True):
+            parser.open_thinking()
         if self.opencc is not None and not raw:
             parser.display_filter = ToolArgDisplayFilter(self.opencc)
         inkling_special_ids = None

@@ -4479,6 +4479,10 @@ class NemochonkOutputParser(JsonOutputParser):
         self.wrap_up = nemochonk_dialect.WRAP_UP                     # what closes the thinking when its budget is spent
         self.wrap_up_short = nemochonk_dialect.WRAP_UP_SHORT
 
+    def open_thinking(self) -> None:
+        """The prompt ended with `[THINK]` (nemochonk_dialect.THINK_FIRST): the reply starts inside the block."""
+        self._dialect.state = "think"
+
     @classmethod
     def tool_call_openers(cls) -> tuple[str, ...]:               # the dialect's own opener ([TOOL_CALLS])
         from serve import nemochonk_dialect                      # (imported here, as in __init__: no eager cycle)
