@@ -718,11 +718,145 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                               conv_disk.count(), conv_disk.total_bytes() / 1048576.0, conv_disk.cap() / 1048576.0, conv_disk.dropped());
         }
     }
-    // The conversation goes to a file only when it leaves memory: the RAM park cache drops it, it does not fit that cache, or the engine stops (with no RAM park cache: when its slot is
-    // overwritten). While the engine runs the RAM park is enough (REPROC's e2e: a write per title or summary request cost 0.5 s and 770 MiB at 43K tokens). A conversation that is already
-    // in a file, or is a prefix of a longer file of the same chat, is not written again; a longer turn written later removes the shorter files (ConvDisk::save).
+    // 0.2.25 item 1: background writer for evicted/oversized conversations (offloads serialize + O_DIRECT NVMe write off the serving thread).
+    struct BgDiskJob {
+        std::vector<int32_t> prefix;
+        std::vector<PicSpan> pics;
+        std::unique_ptr<InkBackend::ParkedState> st;
+        int slot = -1;
+        std::string why;
+    };
+    struct BgDiskWorker {
+        ConvDisk& disk;
+        std::mutex disk_mu;
+        std::mutex q_mu;
+        std::condition_variable q_cv;
+        std::deque<BgDiskJob> queue;
+        bool active = false;
+        std::vector<int32_t> active_prefix;
+        std::vector<PicSpan> active_pics;
+        bool stop = false;
+        std::thread thr;
+
+        explicit BgDiskWorker(ConvDisk& d) : disk(d) {}
+        ~BgDiskWorker() { shutdown(); }
+
+        void start() {
+            if (thr.joinable()) return;
+            thr = std::thread([this] { loop(); });
+        }
+        void shutdown() {
+            if (!thr.joinable()) return;
+            {
+                std::lock_guard<std::mutex> lk(q_mu);
+                stop = true;
+            }
+            q_cv.notify_all();
+            thr.join();
+        }
+        void drain() {
+            if (!thr.joinable()) return;
+            std::unique_lock<std::mutex> lk(q_mu);
+            q_cv.wait(lk, [&] { return queue.empty() && !active; });
+        }
+        void enqueue(BgDiskJob&& job) {
+            {
+                std::lock_guard<std::mutex> lk(q_mu);
+                queue.push_back(std::move(job));
+            }
+            q_cv.notify_all();
+        }
+        // Rescue a matching conversation still queued for NVMe write before it hits disk (0 disk I/O, exclusive ownership).
+        bool steal_queued_best(const std::vector<int32_t>& ids, const std::vector<PicSpan>& pics,
+                               int min_prefix, ParkedConv& out) {
+            std::lock_guard<std::mutex> lk(q_mu);
+            int bi = -1, bl = min_prefix;
+            for (size_t i = 0; i < queue.size(); ++i) {
+                const int n = static_cast<int>(queue[i].prefix.size());
+                if (n > bl && n < static_cast<int>(ids.size()) &&
+                    std::equal(queue[i].prefix.begin(), queue[i].prefix.end(), ids.begin()) &&
+                    pics_match(queue[i].pics, n, pics) && pics_match(pics, n, queue[i].pics)) {
+                    bi = static_cast<int>(i); bl = n;
+                }
+            }
+            if (bi < 0) return false;
+            BgDiskJob stolen = std::move(queue[static_cast<size_t>(bi)]);
+            queue.erase(queue.begin() + bi);
+            out.prefix = std::move(stolen.prefix);
+            out.pics = std::move(stolen.pics);
+            out.bytes = stolen.st ? stolen.st->bytes() : 0;
+            out.st = std::move(stolen.st);
+            return out.st != nullptr;
+        }
+        // Wait only if the currently-writing background job itself is a better prefix match for `ids`.
+        void wait_if_active_matches(const std::vector<int32_t>& ids, const std::vector<PicSpan>& pics, int min_prefix) {
+            std::unique_lock<std::mutex> lk(q_mu);
+            auto matches = [&]() {
+                if (!active) return false;
+                const int n = static_cast<int>(active_prefix.size());
+                return n > min_prefix && n < static_cast<int>(ids.size()) &&
+                       std::equal(active_prefix.begin(), active_prefix.end(), ids.begin()) &&
+                       pics_match(active_pics, n, pics) && pics_match(pics, n, active_pics);
+            };
+            q_cv.wait(lk, [&] { return !matches(); });
+        }
+        void loop() {
+            for (;;) {
+                BgDiskJob job;
+                {
+                    std::unique_lock<std::mutex> lk(q_mu);
+                    q_cv.wait(lk, [&] { return stop || !queue.empty(); });
+                    if (queue.empty()) { if (stop) return; continue; }
+                    job = std::move(queue.front());
+                    queue.pop_front();
+                    active = true;
+                    active_prefix = job.prefix;
+                    active_pics = job.pics;
+                }
+                const double t0 = now_s();
+                std::vector<uint8_t> bytes;
+                std::string derr;
+                char who[24] = "";
+                if (job.slot >= 0) std::snprintf(who, sizeof who, "slot %d: ", job.slot);
+                bool covered = false;
+                {
+                    std::lock_guard<std::mutex> dlk(disk_mu);
+                    covered = disk.covered(job.prefix, job.pics);
+                }
+                if (!covered && job.st && job.st->serialize(bytes)) {
+                    ConvDisk::SavePlan plan;
+                    {
+                        std::lock_guard<std::mutex> dlk(disk_mu);
+                        plan = disk.prepare_save(job.prefix, job.pics, bytes.size(), derr);
+                    }
+                    if (plan.ok && ConvDisk::write_planned_unlocked(plan, job.prefix, job.pics, bytes.data(), bytes.size(), derr)) {
+                        std::lock_guard<std::mutex> dlk(disk_mu);
+                        disk.commit_save(plan, job.prefix, job.pics);
+                        std::fprintf(stderr, "[ink-serve] %sconversation of %zu tokens written to the conversation cache (%s; %.0f MiB, %.2f s; %zu file(s), %.0f of %.0f MiB)\n",
+                                     who, job.prefix.size(), job.why.c_str(), bytes.size() / 1048576.0, now_s() - t0,
+                                     disk.count(), disk.total_bytes() / 1048576.0, disk.cap() / 1048576.0);
+                    } else {
+                        std::fprintf(stderr, "[ink-serve] %sconversation of %zu tokens not written to the conversation cache (%s)%s%s\n",
+                                     who, job.prefix.size(), job.why.c_str(), derr.empty() ? "" : ": ", derr.c_str());
+                    }
+                }
+                {
+                    std::lock_guard<std::mutex> lk(q_mu);
+                    active = false;
+                    active_prefix.clear();
+                    active_pics.clear();
+                }
+                q_cv.notify_all();
+            }
+        }
+    };
+    BgDiskWorker bg_disk(conv_disk);
+    if (disk_on) bg_disk.start();
+
     auto disk_write = [&](const std::vector<int32_t>& prefix, const std::vector<PicSpan>& pics, const InkBackend::ParkedState& st, int slot, const char* why) {
-        if (!disk_on || conv_disk.covered(prefix, pics)) return;
+        if (!disk_on) return;
+        std::lock_guard<std::mutex> dlk(bg_disk.disk_mu);
+        if (conv_disk.covered(prefix, pics)) return;
         const double t0 = now_s();
         std::vector<uint8_t> bytes;
         std::string derr;
@@ -734,13 +868,27 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         else
             std::fprintf(stderr, "[ink-serve] %sconversation of %zu tokens not written to the conversation cache (%s)%s%s\n", who, prefix.size(), why, derr.empty() ? "" : ": ", derr.c_str());
     };
+    auto disk_write_async = [&](std::vector<int32_t> prefix, std::vector<PicSpan> pics, std::unique_ptr<InkBackend::ParkedState> st, int slot, const char* why) {
+        if (!disk_on || !st) return;
+        // Small payloads (< 4 MiB, e.g. mock tests / tiny chats) complete in <1 ms synchronously so immediate post-turn visibility stays exact;
+        // multi-hundred-MiB / multi-GB conversations offload serialize + O_DIRECT NVMe write off the serving thread.
+        if (st->bytes() < (4u << 20)) {
+            disk_write(prefix, pics, *st, slot, why);
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> dlk(bg_disk.disk_mu);
+            if (conv_disk.covered(prefix, pics)) return;
+        }
+        bg_disk.enqueue(BgDiskJob{std::move(prefix), std::move(pics), std::move(st), slot, why});
+    };
     auto park_forget = [&](size_t i) { parked_bytes -= parked[i].bytes; parked.erase(parked.begin() + static_cast<std::ptrdiff_t>(i)); };
     auto park_make_room = [&](size_t need) {
         while (!parked.empty() && parked_bytes + need > park_budget) {
             size_t lru = 0;
             for (size_t i = 1; i < parked.size(); ++i) if (parked[i].used < parked[lru].used) lru = i;
             std::fprintf(stderr, "[ink-serve] parked conversation of %zu tokens dropped (the budget is full)\n", parked[lru].prefix.size());
-            if (parked[lru].st) disk_write(parked[lru].prefix, parked[lru].pics, *parked[lru].st, -1, "dropped from the RAM park cache");
+            if (parked[lru].st) disk_write_async(std::move(parked[lru].prefix), std::move(parked[lru].pics), std::move(parked[lru].st), -1, "dropped from the RAM park cache");
             park_forget(lru);
         }
     };
@@ -749,17 +897,20 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         const int n = static_cast<int>(rq.prompt_ckpt_prefix.size());
         if ((park_budget == 0 && !disk_on) || n < kParkMinTokens) return false;
         for (auto& p : parked) if (p.prefix == rq.prompt_ckpt_prefix && pics_match(p.pics, n, rq.ckpt_pics) && pics_match(rq.ckpt_pics, n, p.pics)) { p.used = now_s(); return false; }   // already parked
-        if (park_budget == 0 && conv_disk.covered(rq.prompt_ckpt_prefix, rq.ckpt_pics)) return false;                              // disk only: already in a file
+        if (park_budget == 0) {
+            std::lock_guard<std::mutex> dlk(bg_disk.disk_mu);
+            if (conv_disk.covered(rq.prompt_ckpt_prefix, rq.ckpt_pics)) return false;
+        }
         auto st = backend.park_slot(rq.slot, n);
         if (!st) return false;
-        if (park_budget == 0) {      // disk only (no RAM park cache): the file is the only place the conversation can go before its slot is overwritten
-            disk_write(rq.prompt_ckpt_prefix, rq.ckpt_pics, *st, rq.slot, "slot overwritten");
+        if (park_budget == 0) {      // disk only (no RAM park cache): offload write to background writer
+            disk_write_async(rq.prompt_ckpt_prefix, rq.ckpt_pics, std::move(st), rq.slot, "slot overwritten");
             return true;
         }
         const size_t b = st->bytes();
         if (b > park_budget) {
             std::fprintf(stderr, "[ink-serve] a conversation of %d tokens (%.0f MiB) does not fit the %.0f MiB slot cache: not parked\n", n, b / 1048576.0, park_budget / 1048576.0);
-            disk_write(rq.prompt_ckpt_prefix, rq.ckpt_pics, *st, rq.slot, "does not fit the RAM park cache");
+            disk_write_async(rq.prompt_ckpt_prefix, rq.ckpt_pics, std::move(st), rq.slot, "does not fit the RAM park cache");
             return false;
         }
         park_make_room(b);
@@ -931,29 +1082,41 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                         std::equal(parked[i].prefix.begin(), parked[i].prefix.end(), rq.prompt_ids.begin()) &&
                         pics_match(parked[i].pics, n, rq.prompt_pics) && pics_match(rq.prompt_pics, n, parked[i].pics)) { pi = static_cast<int>(i); pl = n; }
                 }
-                // 0.2.25 item 1: nothing in memory is better than what the slot has: a conversation file may be (the first turn after a restart)
+                // 0.2.25 item 1: first try rescuing a queued background eviction from DRAM (0 disk I/O), else read from disk.
                 ParkedConv from_file;
                 bool have_file = false;
                 if (pi < 0 && disk_on) {
-                    std::vector<uint8_t> payload;
-                    std::string fnote;
-                    int fn = 0;
-                    const double t0 = now_s();
-                    if (conv_disk.load_best(rq.prompt_ids, rq.prompt_pics, payload, fn, fnote, std::max(best_here, pl))) {
-                        auto st = backend.parked_from_bytes(payload.data(), payload.size());
-                        if (st && static_cast<int>(rq.prompt_ids.size()) > fn) {
-                            from_file.prefix.assign(rq.prompt_ids.begin(), rq.prompt_ids.begin() + fn);
-                            for (const PicSpan& ps : rq.prompt_pics) if (ps.start < fn) from_file.pics.push_back(ps);
-                            from_file.bytes = payload.size();
-                            from_file.st = std::move(st);
-                            have_file = true;
-                            pl = fn;
-                            std::fprintf(stderr, "[ink-serve] slot %d: conversation of %d tokens read from the conversation cache (%.0f MiB, %.2f s)\n", rq.slot, fn, payload.size() / 1048576.0, now_s() - t0);
-                        } else {
-                            std::fprintf(stderr, "[ink-serve] slot %d: the conversation file of %d tokens does not fit this engine's layout: not used\n", rq.slot, fn);
+                    const int min_p = std::max(best_here, pl);
+                    if (bg_disk.steal_queued_best(rq.prompt_ids, rq.prompt_pics, min_p, from_file)) {
+                        have_file = true;
+                        pl = static_cast<int>(from_file.prefix.size());
+                    } else {
+                        bg_disk.wait_if_active_matches(rq.prompt_ids, rq.prompt_pics, min_p);
+                        std::vector<uint8_t> payload;
+                        std::string fnote;
+                        int fn = 0;
+                        const double t0 = now_s();
+                        bool loaded = false;
+                        {
+                            std::lock_guard<std::mutex> dlk(bg_disk.disk_mu);
+                            loaded = conv_disk.load_best(rq.prompt_ids, rq.prompt_pics, payload, fn, fnote, min_p);
                         }
-                    } else if (!fnote.empty()) {
-                        std::fprintf(stderr, "[ink-serve] %s\n", fnote.c_str());
+                        if (loaded) {
+                            auto st = backend.parked_from_bytes(payload.data(), payload.size());
+                            if (st && static_cast<int>(rq.prompt_ids.size()) > fn) {
+                                from_file.prefix.assign(rq.prompt_ids.begin(), rq.prompt_ids.begin() + fn);
+                                for (const PicSpan& ps : rq.prompt_pics) if (ps.start < fn) from_file.pics.push_back(ps);
+                                from_file.bytes = payload.size();
+                                from_file.st = std::move(st);
+                                have_file = true;
+                                pl = fn;
+                                std::fprintf(stderr, "[ink-serve] slot %d: conversation of %d tokens read from the conversation cache (%.0f MiB, %.2f s)\n", rq.slot, fn, payload.size() / 1048576.0, now_s() - t0);
+                            } else {
+                                std::fprintf(stderr, "[ink-serve] slot %d: the conversation file of %d tokens does not fit this engine's layout: not used\n", rq.slot, fn);
+                            }
+                        } else if (!fnote.empty()) {
+                            std::fprintf(stderr, "[ink-serve] %s\n", fnote.c_str());
+                        }
                     }
                 }
                 if (pi >= 0 || have_file) {
@@ -1750,10 +1913,12 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
     // it back instead of the prompt. (A hard kill leaves nothing new: the files written at a park stay.)
     // At most one cap's worth is written in this pass: with many slots the later files would only evict the earlier ones (a 128K conversation is about 2.4 GB).
     if (disk_on) {
+        bg_disk.drain();
         const uint64_t w0 = conv_disk.written_bytes();
         for (int s = 0; s < P && conv_disk.written_bytes() - w0 < conv_disk.cap(); ++s) {
             if (!reqs[s].active) park_current(reqs[s]);          // with a RAM park cache this parks it; without one it writes the file
         }
+        bg_disk.drain();
         // what the RAM park cache holds goes to files now (most recently used first)
         std::vector<size_t> order(parked.size());
         for (size_t i = 0; i < order.size(); ++i) order[i] = i;
@@ -1762,6 +1927,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             if (conv_disk.written_bytes() - w0 >= conv_disk.cap()) break;
             if (parked[i].st) disk_write(parked[i].prefix, parked[i].pics, *parked[i].st, -1, "engine stopping");
         }
+        bg_disk.shutdown();
     }
     return 0;
 }

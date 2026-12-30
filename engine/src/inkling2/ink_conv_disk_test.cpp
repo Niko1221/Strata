@@ -165,6 +165,25 @@ int main() {
         CHECK(d2.load_best(ids, {}, out, n, note) && n == 200 && out == blob(45000, 3));
         CHECK(d.written_bytes() > 0);
     }
+    // large unaligned multi-MiB payload exercising O_DIRECT + <4 KiB tail + O_DIRECT read + decoupled 3-phase save
+    {
+        const fs::path r4 = root / "direct_large";
+        const size_t kBigLen = (5u << 20) + 137u;
+        const std::vector<uint8_t> big = blob(kBigLen, 0x2A);
+        ink2::ConvDisk d;
+        CHECK(d.open(r4.string(), 32u << 20, ID, err));
+        auto plan = d.prepare_save(seq(10, 320), {pic(5, 8, 0x77)}, big.size(), err);
+        CHECK(plan.ok);
+        CHECK(ink2::ConvDisk::write_planned_unlocked(plan, seq(10, 320), {pic(5, 8, 0x77)}, big.data(), big.size(), err));
+        d.commit_save(plan, seq(10, 320), {pic(5, 8, 0x77)});
+        CHECK(d.count() == 1);
+        auto ids = seq(10, 320); ids.push_back(9999);
+        CHECK(d.load_best(ids, {pic(5, 8, 0x77)}, out, n, note) && n == 320 && out == big);
+        // Flip a byte in the unaligned tail and verify checksum catches it cleanly
+        const fs::path fp = only_file(r4);
+        damage(fp, static_cast<size_t>(fs::file_size(fp)) - 1);
+        CHECK(!d.load_best(ids, {pic(5, 8, 0x77)}, out, n, note) && d.count() == 0);
+    }
     fs::remove_all(root);
     if (failed) { std::fprintf(stderr, "ink_conv_disk_test: %d failed\n", failed); return 1; }
     std::printf("ink_conv_disk_test: ok\n");
