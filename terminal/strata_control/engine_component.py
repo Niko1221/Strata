@@ -648,9 +648,11 @@ def detect_backend(environ=None) -> tuple[str | None, str]:
     key = (environ.get(ENV_BACKEND, ""), chosen, host_platform(), os.name)
     if key in _BACKEND_CACHE:
         return _BACKEND_CACHE[key]
-    result = _backend_disk_read(key, environ) or _detect_backend_probes()
+    result = _backend_disk_read(key, environ)
+    if result is None:                                   # only a real probe writes the disk entry: a hit must not
+        result = _detect_backend_probes()                # slide the timestamp forward and keep the answer (even a
+        _backend_disk_write(key, result, environ)        # transient "no GPU tool answered") alive indefinitely
     _BACKEND_CACHE[key] = result
-    _backend_disk_write(key, result, environ)
     return result
 
 

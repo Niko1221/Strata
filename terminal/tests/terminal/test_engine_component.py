@@ -262,12 +262,42 @@ class Where(unittest.TestCase):
         def fake_run(command, **kw):
             calls.append(Path(command[0]).stem.lower())
             return subprocess.CompletedProcess(command, 0, stdout="NVIDIA GeForce RTX 3060\n", stderr="")
-        with mock.patch.object(ec.shutil, "which", lambda name: name), \
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(ec.shutil, "which", lambda name: name), \
                 mock.patch.object(ec.subprocess, "run", fake_run), \
                 mock.patch.object(ec, "host_platform", return_value="linux-x86_64"):
-            self.assertEqual(ec.detect_backend({}), ("cuda", "nvidia-smi"))
-            self.assertEqual(ec.detect_backend({}), ("cuda", "nvidia-smi"))   # the probe is not re-run in the same command
+            ec._BACKEND_CACHE.clear()
+            self.assertEqual(ec.detect_backend({"STRATA_COMPONENTS_DIR": tmp}), ("cuda", "nvidia-smi"))
+            self.assertEqual(ec.detect_backend({"STRATA_COMPONENTS_DIR": tmp}), ("cuda", "nvidia-smi"))   # the probe is not re-run in the same command
         self.assertEqual(calls, ["nvidia-smi"])
+
+    def test_disk_hit_does_not_slide_the_timestamp(self):
+        # A disk hit populates the in-process cache only: re-writing the entry would slide its timestamp forward and
+        # keep a (possibly transient) answer alive indefinitely, past the 24 h TTL.
+        import json, time
+        calls = []
+
+        def fake_run(command, **kw):
+            calls.append(command[0])
+            return subprocess.CompletedProcess(command, 0, stdout="NVIDIA GeForce RTX 3060\n", stderr="")
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {"STRATA_COMPONENTS_DIR": tmp}
+            with mock.patch.object(ec.shutil, "which", lambda name: name), \
+                    mock.patch.object(ec.subprocess, "run", fake_run), \
+                    mock.patch.object(ec, "host_platform", return_value="linux-x86_64"):
+                ec._BACKEND_CACHE.clear()
+                self.assertEqual(ec.detect_backend(env), ("cuda", "nvidia-smi"))
+                cache_file = Path(tmp) / ".backend-cache.json"
+                first_ts = json.loads(cache_file.read_text())["ts"]
+                ec._BACKEND_CACHE.clear()                                   # a new launch: memory cache empty
+                self.assertEqual(ec.detect_backend(env), ("cuda", "nvidia-smi"))
+                self.assertEqual(len(calls), 1)                             # disk hit, no re-probe
+                self.assertEqual(json.loads(cache_file.read_text())["ts"], first_ts)   # ... and no sliding write
+                data = json.loads(cache_file.read_text())                   # past the TTL from the original probe
+                data["ts"] = time.time() - ec._BACKEND_DISK_TTL_S - 1
+                cache_file.write_text(json.dumps(data))
+                ec._BACKEND_CACHE.clear()
+                self.assertEqual(ec.detect_backend(env), ("cuda", "nvidia-smi"))
+                self.assertEqual(len(calls), 2)                             # expired: probed again
 
 
 class WindowsAmd(unittest.TestCase):
