@@ -122,6 +122,61 @@ class TestSetFlags12784(unittest.TestCase):
         self.assertEqual(notes, [])
         self.assertEqual(len(kept), 4)
 
+    def test_12766_spill_mib_zero_and_idle_zero_pass_through_and_disable_persist(self):
+        """#12766: `--set conversation-spill-mib=0` and `--set conversation-spill-idle-s=0` pass through launch
+        undropped and prevent Qwen4's spill helper from adding `--conversation-spill-dir` / `--conversation-spill-persist`."""
+        from serve import qwen4_kind
+
+        accepted = {"--conversation-spill-mib", "--conversation-spill-idle-s"}
+
+        def fake_run(cmd, **_kw):
+            m = mock.Mock()
+            if "--help" in cmd:
+                m.stdout = ""
+                m.stderr = self.FAKE_HELP
+            else:
+                flag = cmd[-1]
+                m.stdout = ""
+                m.stderr = f"{flag} needs a value" if flag in accepted else f"unknown argument: {flag}"
+            return m
+
+        with mock.patch("subprocess.run", side_effect=fake_run), \
+             mock.patch.object(tuning, "engine_command", side_effect=lambda p: [str(p)]), \
+             mock.patch.object(tuning, "engine_env", return_value={}):
+            inv = tuning.engine_flag_inventory(Path("/fake/strata-q4-lite"))
+        self.assertIsNotNone(inv)
+        for flag in ("--conversation-spill-mib", "--conversation-spill-idle-s"):
+            self.assertIn(flag, inv)
+        kept, notes = S.split_set_flags(
+            {"--conversation-spill-mib": "0", "--conversation-spill-idle-s": "0"},
+            ("--conversation-spill-mib", "--conversation-spill-idle-s"),
+            inv,
+        )
+        self.assertEqual(notes, [])
+        self.assertEqual(kept, {"--conversation-spill-mib": "0", "--conversation-spill-idle-s": "0"})
+
+        base = {
+            "exe": "component:strata-q4-lite",
+            "arch": "qwen4exp_q4_lite",
+            "model_name": "qwen4-35b-a3b-compact",
+            "args": ["--pack", "/models/qwen4-35b-a3b/main/compact", "--max-context", "65536"],
+        }
+        s = S.LaunchSettings(
+            family="qwen4-35b-a3b",
+            model="Compact",
+            extra=dict(kept),
+            set_keys=("--conversation-spill-mib", "--conversation-spill-idle-s"),
+        )
+        cfg = runner.derive_config(base, s, bool_flags=tune_knobs.BOOL_FLAGS)
+        argv = [str(a) for a in cfg["args"]]
+        self.assertIn("--conversation-spill-mib", argv)
+        self.assertEqual(argv[argv.index("--conversation-spill-mib") + 1], "0")
+        self.assertIn("--conversation-spill-idle-s", argv)
+        self.assertEqual(argv[argv.index("--conversation-spill-idle-s") + 1], "0")
+        final_args = qwen4_kind.conversation_spill_args(cfg, argv, takes_flag=lambda _f: True)
+        self.assertNotIn("--conversation-spill-dir", final_args)
+        self.assertNotIn("--conversation-spill-persist", final_args)
+
 
 class TestPreparedShaDiskCache12792(unittest.TestCase):
     """#12792: `prepared_files.full_sha256` persists fingerprints on disk across processes and invalidates on rewrite."""

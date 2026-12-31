@@ -3785,10 +3785,16 @@ class OutputParser:
         close reasoning directly without running the text-quoting heuristic on that token."""
         if not is_special or THINK_END not in piece:
             return self.feed(piece)
+        # #12756: flush any buffered _prefixed() tail before a real special </think> token and skip _prefixed()
+        # re-holding on this call so the special </think> is never tucked back into _held with is_special stripped.
+        if self._held:
+            self.buf += self._held
+            self._held = ""
+        self.buf += piece
         prev = self._special_think_tail
         self._special_think_tail = len(piece) - piece.index(THINK_END)
         try:
-            return self.feed(piece)
+            return self._feed()
         finally:
             self._special_think_tail = prev
 

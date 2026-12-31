@@ -9820,7 +9820,11 @@ class Service:
                                 + parser.feed_token(tok_text, is_special=True))
                 return parser.feed_token(piece, is_special=is_sp)
             if think_end_special_id is not None:
-                return parser.feed_token(piece, is_special=(tid == think_end_special_id))
+                is_sp = (tid == think_end_special_id)
+                if is_sp and isinstance(self.think_end, str) and piece != self.think_end and piece.endswith(self.think_end):
+                    return (parser.feed_token(piece[:-len(self.think_end)], is_special=False)
+                            + parser.feed_token(self.think_end, is_special=True))
+                return parser.feed_token(piece, is_special=is_sp)
             return parser.feed(piece)
         detok, n, finish = Detokenizer(self.tok), 0, "length"
         run_tok, run_len, repeated = None, 0, False     # #606: the current run of one repeated token
