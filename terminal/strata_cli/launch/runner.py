@@ -545,7 +545,7 @@ def _set_flag_value(args: list[str], flag: str, value: str) -> None:
     args[:] = out
 
 
-def apply_choices(cfg: dict, s: S.LaunchSettings) -> dict:
+def apply_choices(cfg: dict, s: S.LaunchSettings, *, glimmer_draft: str | None = None) -> dict:
     """A copy of the installed run config with this launch's context, memory format and picture choice on its engine command, so the command
     the Advanced step shows is the one these choices run (the installed config only holds the choices it was installed with). Only the command
     preview and the comparison use this; the start itself goes through setup, which writes the same values."""
@@ -589,7 +589,10 @@ def apply_choices(cfg: dict, s: S.LaunchSettings) -> dict:
                 i = args.index("--draft")
                 del args[i:i + (2 if i + 1 < len(args) and not args[i + 1].startswith("--") else 1)]
         drafting_word = str(s.drafting or "").strip().lower()
-        if drafting_word == "off":
+        if glimmer_draft and s.mtp != "off":
+            cfg[GF.DRAFT_CONFIG_KEY] = glimmer_draft
+            put("--draft", glimmer_draft)
+        elif drafting_word == "off":
             cfg.pop(GF.DRAFT_CONFIG_KEY, None)
             while "--draft" in args:
                 i = args.index("--draft")
@@ -1624,11 +1627,12 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
                 cargs_n += [_fl["mmproj"], str(vshard)]
                 cfg[_NF.VISION_CONFIG_KEY] = str(vshard)
         apply_nemochonk_choices(cfg, cargs_n, s)
-    is_glimmer = s.family == "glimmer" or str(cfg.get("arch") or "").lower() == "muse-glimmer"
     if "--draft" in extra and not is_inkling:
-        # Inkling-2-Mini uses `--draft on|off|dflash2|dspark`; Muse-Glimmer (and other engines) pass a drafter file path via `--draft <file>` (#12789).
-        draft_val = str(extra.get("--draft") or "").strip().lower()
-        if not is_glimmer and draft_val in ("", "on", "off", "auto", "dflash2", "dspark"):
+        # Glimmer takes a file path, while Inkling takes the words on and off (#12789, #12853).
+        draft_file = str(extra.get("--draft") or "").strip()
+        if is_muse and s.mtp != "off" and draft_file.lower() not in ("", "on", "off", "yes", "no", "true", "false", "none", "auto", "dflash2", "dspark"):
+            word_flags = word_flags - {"--draft"}     # Keep filename casing on case-sensitive filesystems.
+        else:
             extra = {k: v for k, v in extra.items() if k != "--draft"}
     a_changes, e_changes = S.as_argv_changes(extra, bool_flags, word_flags) if extra else ({}, {})
     if is_dsv41:
@@ -1657,22 +1661,8 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
         vision = cfg.get("vision")
         if isinstance(vision, dict) and vision:
             vision["max_tokens"] = s.vision_tokens
-    if is_glimmer:
-        cfg = apply_choices(cfg, s)
-        if "--draft" in a_changes:
-            # #12789: explicit `--set draft=<file>` (or Advanced extra `--draft`) wins over `--drafting off`.
-            from strata_control import glimmer_family as _GF
-            raw_d = a_changes["--draft"]
-            gargs = [str(a) for a in (cfg.get("args") or [])]
-            while "--draft" in gargs:
-                di = gargs.index("--draft")
-                del gargs[di:di + (2 if di + 1 < len(gargs) and not gargs[di + 1].startswith("--") else 1)]
-            if raw_d and str(raw_d).strip().lower() not in ("off", "false", "no", "none"):
-                gargs.extend(["--draft", str(raw_d)])
-                cfg[_GF.DRAFT_CONFIG_KEY] = str(raw_d)
-            else:
-                cfg.pop(_GF.DRAFT_CONFIG_KEY, None)
-            cfg["args"] = gargs
+    if is_muse:
+        cfg = apply_choices(cfg, s, glimmer_draft=a_changes.get("--draft"))
     if str(cfg.get("arch") or "").lower() == "hy4-flash" and s.vision in ("on", "gpu", "cpu", "off"):
         cargs_h = [str(a) for a in cfg.get("args") or []]
         if s.vision == "off":
@@ -1697,7 +1687,7 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
                     cargs_h += ["--vision-mode", s.vision]
         cfg["args"] = cargs_h
     if getattr(s, "tp", None) and "--tp" not in a_changes and isinstance(cfg.get("args"), list):
-        tp_val = _tp_engine_value(s.tp, is_muse=is_glimmer)
+        tp_val = _tp_engine_value(s.tp, is_muse=is_muse)
         if tp_val is not None:
             cargs_tp = [str(a) for a in cfg["args"]]
             _set_flag_value(cargs_tp, "--tp", tp_val)
