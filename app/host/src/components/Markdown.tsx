@@ -2,10 +2,11 @@ import { tr } from '../lib/i18n';
 import { useStore } from '../lib/store';
 import { CopyBtn } from './CopyBtn';
 /** Safe, dependency-free rendering of the Markdown structures used in answers. */
-import { Fragment, memo, useMemo, useState, type ReactNode } from 'react';
+import { Fragment, Suspense, lazy, memo, useMemo, useState, type ReactNode } from 'react';
 import { CodePreviewBtn } from './CodePreviewBtn';
 import { codePreview } from '../lib/code-preview';
 import { codeLanguageLabel } from '../lib/code-language';
+import { isMermaidLanguage } from '../lib/mermaid-diagram';
 import type { PreviewArtifact } from '../lib/artifacts';
 import { SyntaxCode } from './SyntaxCode';
 import { Dialog, Icon, IconBtn } from './ui';
@@ -14,6 +15,8 @@ import { displayBlock, hasMath, splitMath } from '../lib/math';
 import { imagePlan } from '../lib/markdown-images';
 import { inlineParts, splitLinks } from '../lib/autolink';
 import { closesFence, openFence, type MarkdownFence } from '../lib/markdown-fence';
+
+const LazyMermaidDiagram = lazy(() => import('./MermaidDiagram'));
 const FILE_BADGES: Record<string, string> = {
     ts: 'TS', tsx: 'TS', mts: 'TS', cts: 'TS',
     js: 'JS', jsx: 'JS', mjs: 'JS', cjs: 'JS',
@@ -444,6 +447,12 @@ const MarkdownSegment = memo(function MarkdownSegment({ text, onOpenLink, previe
             i++;
             const code = body.join('\n');
             const partial = i > lines.length;
+            if (isMermaidLanguage(language)) {
+                nodes.push(<Suspense key={key} fallback={<CodeFenceBlock incomplete={partial} language={language} code={code} lineCount={body.length} preview={null}/>}>
+                    <LazyMermaidDiagram incomplete={partial} language={language} code={code} lineCount={body.length}/>
+                </Suspense>);
+                continue;
+            }
             const preview = !partial && previewId && onPreview ? codePreview(previewId, language, code) : null;
             nodes.push(<CodeFenceBlock key={key} incomplete={partial} language={language} code={code} lineCount={body.length} preview={preview} onPreview={onPreview} onClosePreview={onClosePreview}/>);
             continue;
