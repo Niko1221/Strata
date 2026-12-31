@@ -91,6 +91,12 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     mine = user_args.capture(cfg)
     if mine:
         args = user_args.merge(args, mine)
+    # A bare --vision (no following value) swallows the next token in strata-dsv41 (--vision on|off).
+    # It reaches here via Advanced extra --vision on, which as_argv_changes turns into a valueless
+    # True and which then persists in user_args. Vision is wired below from --mmproj/--vision-mode,
+    # so drop only the bare form and keep an explicit --vision on|off pair.
+    args = [a for i, a in enumerate(args)
+            if not (a == "--vision" and (i + 1 >= len(args) or str(args[i + 1]).startswith("--")))]
 
     mpath = model_path(cfg)
 

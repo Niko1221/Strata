@@ -1492,6 +1492,8 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
     if "--draft" in extra and not is_inkling:                # --draft on|off is Inkling-2-Mini's engine option: the other engines do not take it
         extra = {k: v for k, v in extra.items() if k != "--draft"}
     a_changes, e_changes = S.as_argv_changes(extra, bool_flags, word_flags) if extra else ({}, {})
+    if is_dsv41:
+        a_changes.pop("--vision", None)                      # strata-dsv41 takes --vision on|off; an Advanced extra --vision on becomes a bare flag that swallows the next token. Vision comes from the vision choice + dsv41_fit.
     server_set = take_server_options(a_changes)              # a server setting (--set idle-unload=...) never rides to the engine
     if is_qwen4 and s.vision in ("off", "no"):
         cfg.pop("vision", None)                             # Serve adds --vision whenever it finds the reader section.
