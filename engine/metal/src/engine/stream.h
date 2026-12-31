@@ -294,6 +294,9 @@ public:
     void hold();
     bool skip(int l) const { return (size_t) l < skip_.size() && skip_[(size_t) l] != 0; }
     bool holding() const { return held_on_; }
+#if defined(STRATA_Q4_LITE)
+    void note_window() { ++windows_; }
+#endif
     bool complete() const { return full_ && missing_ == 0 && shed_.empty(); }
     bool released() const { return released_; }
     // Between requests (STRATA_METAL_IDLE_RELEASE_MS, an arena that is not elastic): release() empties every slot,
@@ -326,7 +329,11 @@ private:
     bool wired_ = false, released_ = false;
     struct Gone { int slot, layer, e; };   // a shed slot and what it held (layer -1: was empty)
     std::vector<Gone> shed_;   // shrink()'s slots, coldest first (grow() takes them from the back)
+#if defined(STRATA_Q4_LITE)
+    struct DenseRead { uint64_t dst, len, src; bool narrow_bf16 = false; };
+#else
     struct DenseRead { uint64_t dst, len, src; };
+#endif
     std::vector<DenseRead> dense_reads_;   // load_dense's reads, for reload_dense
     uint64_t shed_bytes_ = 0;
     int min_slots_ = 64;

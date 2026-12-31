@@ -602,6 +602,10 @@ struct KvStreamLayer {
         return VirtualAlloc(p, len, MEM_COMMIT, PAGE_READWRITE) != nullptr;
 #else
         if (mprotect(p, len, PROT_READ | PROT_WRITE) != 0) return false;
+#if defined(MADV_NOHUGEPAGE)
+        // Re-assert MADV_NOHUGEPAGE on every newly committed slice so THP=always never promotes split VMAs (#12387).
+        (void)madvise(p, len, MADV_NOHUGEPAGE);
+#endif
         // Fault every 4 KiB page into CPU page tables before cudaHostRegister/hipHostRegister so AMDKFD userptr /
         // hmm_range_fault never binds unfaulted pte_none / zero-page entries after mprotect(RW) or MADV_DONTNEED (#12264).
         volatile uint8_t* vp = static_cast<volatile uint8_t*>(p);
@@ -759,8 +763,59 @@ struct KvStreamLayer {
         return true;
     }
 
-    size_t reset_host_tail() {
+    size_t reset_host_tail(bool* rotated_out = nullptr) {
+        if (rotated_out) *rotated_out = false;
         if (!lazy_host) return 0;
+        if (lazy_chunks.size() <= 1) {
+            flush_pending_ = false;
+            return 0;
+        }
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+        // Issue #12387: on Linux AMDKFD (especially THP=always / kernel 7.x), unregistering + MADV_DONTNEED +
+        // mprotect(PROT_NONE) on chunks 1..N and later re-registering the exact same VA inside the same mmap VMA
+        // triggers deterministic SDMA1 RW page faults (Page not present) on the first long prompt after reset().
+        // Mirror kv_arena.rotate_vas(): reserve brand-new non-overlapping host VAs BEFORE munmap()ing the old VAs
+        // (full VMA teardown via kernel mmu_notifier, zero in-place VMA reuse), then re-pin only chunk 0.
+        size_t freed_rot = 0;
+        for (size_t i = 1; i < lazy_chunks.size(); ++i) {
+            freed_rot += 2 * lazy_chunks[i].kc_len + lazy_chunks[i].ikc_len;
+        }
+        void* new_kc = va_reserve(va_kc_bytes);
+        void* new_vc = new_kc ? va_reserve(va_kc_bytes) : nullptr;
+        void* new_ikc = new_vc ? va_reserve(va_ikc_bytes) : nullptr;
+        if (new_kc && new_vc && new_ikc) {
+            for (const auto& c : lazy_chunks) {
+                (void)cudaHostUnregister(static_cast<uint8_t*>(h_kc) + c.kc_off);
+                (void)cudaHostUnregister(static_cast<uint8_t*>(h_vc) + c.kc_off);
+                (void)cudaHostUnregister(static_cast<uint8_t*>(h_ikc) + c.ikc_off);
+            }
+            lazy_chunks.clear();
+            va_free(h_kc, va_kc_bytes);
+            va_free(h_vc, va_kc_bytes);
+            va_free(h_ikc, va_ikc_bytes);
+            h_kc = new_kc;
+            h_vc = new_vc;
+            h_ikc = new_ikc;
+            d_kc_host = h_kc;
+            d_vc_host = h_vc;
+            d_ikc_host = h_ikc;
+            pinned_cells = 0;
+            unreg_hi_chunks_ = 0;
+            flush_pending_ = false;
+            const int init_cells = std::min(max_ctx, kKvLazyChunkCells);
+            bool defer_flush = false;
+            if (!ensure_host_pinned(init_cells, /*verify_uva=*/true, &defer_flush)) {
+                std::fprintf(stderr, "[kv] FATAL: failed to re-pin rotated lazy host KV chunk 0 after reset()\n");
+                std::exit(5);
+            }
+            base_pinned_cells = pinned_cells;
+            if (rotated_out) *rotated_out = true;
+            return freed_rot;
+        }
+        if (new_kc) va_free(new_kc, va_kc_bytes);
+        if (new_vc) va_free(new_vc, va_kc_bytes);
+        if (new_ikc) va_free(new_ikc, va_ikc_bytes);
+#endif
         if (lazy_chunks.size() > 1 && lazy_chunks.size() > unreg_hi_chunks_) {
             unreg_hi_chunks_ = lazy_chunks.size();
         }

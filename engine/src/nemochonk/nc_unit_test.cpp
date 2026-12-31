@@ -110,6 +110,60 @@ static bool test_mxfp4_cpu_gpu_parity() {
     return cos_sim > 0.99999;
 }
 
+#if !defined(STRATA_USE_HIP)
+static bool test_gdp_batch_slots() {
+    // Compare compact rows against separate convolution, recurrence and normalization
+    // launches. Slot 1 is idle. Slot 3 supplies the first row, not the last.
+    constexpr int H = 4, Q = H * 128, K = Q * 3, V = H * 64 * 3, G = H * 64;
+    constexpr int C = Q + K + V, stride = C + G + 4 * H, state = G * 128;
+    const NcGdpRows rows{3, stride, {3, 0, 2}};
+    constexpr int conv = 4 * C * 3, outputs = 4 * G, ssm = 4 * state;
+    std::mt19937 rng(943);
+    std::uniform_real_distribution<float> dist(-0.4f, 0.4f);
+    std::vector<uint16_t> data(conv + outputs + 3 * stride + 4 * C + G);
+    std::vector<float> recurrent(ssm + 2 * H);
+    for (auto& x : data) x = f32_to_bf16(dist(rng));
+    for (auto& x : recurrent) x = dist(rng);
+
+    __nv_bfloat16* buf = nullptr;
+    float* mem = nullptr;
+    if (cudaMalloc(&buf, (data.size() + C + G) * 2) != cudaSuccess) return false;
+    if (cudaMalloc(&mem, recurrent.size() * sizeof(float)) != cudaSuccess) { cudaFree(buf); return false; }
+    auto qs = buf, ks = qs + 4 * Q * 3, vs = ks + 4 * K * 3, out = buf + conv;
+    auto x = out + outputs, w = x + 3 * stride, norm = w + 4 * C, tmp = norm + G;
+    auto a = mem + ssm, bias = a + H;
+    std::vector<uint16_t> reference(conv + outputs), actual(conv + outputs);
+    std::vector<float> ref_state(ssm), got_state(ssm);
+    auto run = [&](bool batch, std::vector<uint16_t>& y, std::vector<float>& s) {
+        if (cudaMemcpy(buf, data.data(), data.size() * 2, cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(mem, recurrent.data(), recurrent.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) return false;
+        if (batch) {
+            nc_gdp_t1_fused(x, qs, w, x + Q, ks, w + 4 * Q, x + Q + K, vs, w + 4 * (Q + K),
+                            x + C + G, x + C + G + H, a, bias, mem, x + C, norm, out, H, -1e30f, 1e-5f, nullptr, rows);
+        } else {
+            for (int r = 0; r < rows.count; ++r) {
+                const int i = rows.slot[r];
+                auto p = x + r * stride;
+                nc_gdp_conv1d_silu_qkv(p, tmp, qs + i * Q * 3, w, Q,
+                                       p + Q, tmp + Q, ks + i * K * 3, w + 4 * Q, K,
+                                       p + Q + K, tmp + Q + K, vs + i * V * 3, w + 4 * (Q + K), V, 1, nullptr);
+                nc_gdp_recurrence(tmp, tmp + Q, tmp + Q + K, p + C + G, p + C + G + H, a, bias, mem + i * state,
+                                  tmp + C, 1, H, 128, 64, 3, -1e30f, nullptr);
+                nc_gdp_o_norm_gated(tmp + C, p + C, norm, out + r * G, 1, H, 64, 1e-5f, nullptr);
+            }
+        }
+        return cudaMemcpy(y.data(), buf, y.size() * 2, cudaMemcpyDeviceToHost) == cudaSuccess &&
+               cudaMemcpy(s.data(), mem, s.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess;
+    };
+    bool ok = run(false, reference, ref_state) && run(true, actual, got_state);
+    cudaFree(mem);
+    cudaFree(buf);
+    ok = ok && reference == actual && ref_state == got_state;
+    std::printf("[%s] GDP compact rows vs independent slots (output, convolution and recurrent state)\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+#endif
+
 static bool test_gdp_recurrence_parity() {
     // Compare GPU k_gdp_recurrence_128x16 against exact FP32 CPU reference on T=5, H=24, dk=128, dv=64, hh=3
     const int T = 5, H = 24, dk = 128, dv = 64, hh = 3;
@@ -1890,6 +1944,71 @@ static bool test_mmproj_gguf() {
     return pass;
 }
 
+#if !defined(STRATA_USE_HIP)
+// Test the score-only interface directly. A single nonzero BF16 component
+// per head gives an independent reference, including negative dot products.
+static bool test_dsa_score_tiles() {
+    if (!nc_device_has_bf16_tc(0)) return true;
+    constexpr int H = 4, D = 128, rows = 32, depth = 65537;
+    const float scale = 1.0f / std::sqrt(float(H * D));
+    std::vector<uint16_t> q(rows * H * D), w(rows * H), k(depth * D);
+    std::vector<float> scores(rows * depth);
+    for (int r = 0; r < rows; ++r) {
+        for (int h = 0; h < H; ++h) {
+            const int d = (r * 13 + h * 37) % D;
+            q[(r * H + h) * D + d] = f32_to_bf16(float((r + h) % 4 + 1));
+            w[r * H + h] = f32_to_bf16(float(h + 1) * (r % 2 ? -0.5f : 0.25f));
+        }
+    }
+    for (int c = 0; c < depth; ++c)
+        for (int d = 0; d < D; ++d)
+            k[c * D + d] = f32_to_bf16(float((c * 19 + d * 17) % 31 - 15) / 8.0f);
+
+    __nv_bfloat16 *dq = nullptr, *dw = nullptr, *dk = nullptr;
+    float* ds = nullptr;
+    bool ok = cudaMalloc(&dq, 2 * q.size()) == cudaSuccess &&
+              cudaMalloc(&dw, 2 * w.size()) == cudaSuccess &&
+              cudaMalloc(&dk, 2 * k.size()) == cudaSuccess &&
+              cudaMalloc(&ds, sizeof(float) * scores.size()) == cudaSuccess &&
+              cudaMemcpy(dq, q.data(), 2 * q.size(), cudaMemcpyHostToDevice) == cudaSuccess &&
+              cudaMemcpy(dw, w.data(), 2 * w.size(), cudaMemcpyHostToDevice) == cudaSuccess &&
+              cudaMemcpy(dk, k.data(), 2 * k.size(), cudaMemcpyHostToDevice) == cudaSuccess;
+    // Both sides of the grid-order boundary, plus partial query and key tiles.
+    const int cases[][2] = {{16, 16}, {17, 83}, {31, 4095}, {32, 65536}, {32, 65537}};
+    for (const auto& shape : cases) {
+        const int t = shape[0], ld = shape[1], start = ld - t;
+        const size_t bytes = size_t(t) * ld * sizeof(float);
+        if (!ok || cudaMemset(ds, 0xff, bytes) != cudaSuccess) { ok = false; break; }
+        nc_dsa_indexer_topk(dq, dw, dk, ds, nullptr, start, t, H, D, 2048,
+                            nullptr, nullptr, true, true);
+        if (cudaGetLastError() != cudaSuccess ||
+            cudaMemcpy(scores.data(), ds, bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+            ok = false;
+            break;
+        }
+        for (int r = 0; ok && r < t; ++r) {
+            for (int c = 0; c < ld; ++c) {
+                const float v = scores[size_t(r) * ld + c];
+                float expected = 0.0f;
+                for (int h = 0; h < H; ++h) {
+                    const int d = (r * 13 + h * 37) % D;
+                    const float dot = bf16_to_f32(q[(r * H + h) * D + d]) * bf16_to_f32(k[c * D + d]);
+                    expected = std::fma(bf16_to_f32(w[r * H + h]) * scale, std::max(dot, 0.0f), expected);
+                }
+                if (c > start + r ? !std::isnan(v) : (!std::isfinite(v) || std::abs(v - expected) > 3e-6f)) {
+                    std::fprintf(stderr, "DSA scores: T=%d ld=%d r=%d c=%d got=%g expected=%g\n", t, ld, r, c, v, expected);
+                    ok = false;
+                    break;
+                }
+            }
+        }
+    }
+    cudaFree(ds); cudaFree(dk); cudaFree(dw); cudaFree(dq);
+    std::printf("[%s] DSA score-only BF16 reference and causal mask\n", ok ? "PASS/CHECK" : "FAIL");
+    return ok;
+}
+#endif
+
 static bool test_dsa_indexer_tc_parity() {
     int cc_major = 0;
     cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, 0);
@@ -3099,6 +3218,18 @@ static bool test_ncx_tmax_clamp_11238() {
         ok &= (o == n);
     }
 
+    // Single-pass 5K prompt when borrowed pool cap >= n: must not split at 4096 (avoids double PCIe expert upload).
+    {
+        const int T = ncx::next_serve_prefill_chunk(0, 5051, -1, 8192, 512, true, 8192, 512);
+        ok &= (T == 5051);
+        // Agent turn crossing 4096 boundary within one chunk also stays single-pass.
+        const int T2 = ncx::next_serve_prefill_chunk(3600, 4600, -1, 4096, 512, true, 4096, 512);
+        ok &= (T2 == 1000);
+        // Long prompt exceeding one chunk still aligns intermediate checkpoints to ckpt_stride (8192).
+        const int T3 = ncx::next_serve_prefill_chunk(0, 16384, -1, 8192, 512, true, 8192, 512);
+        ok &= (T3 == 8192);
+    }
+
     std::printf("[%s] ncx clamped Tmax prefill chunking (#11238): %s\n",
                 ok ? "PASS/CHECK" : "FAIL", ok ? "OK" : "FAIL");
     return ok;
@@ -3378,6 +3509,9 @@ int main() {
     ok &= test_grouped_gpu_vs_cpu_mxfp4();
     ok &= test_gdp_recurrence_parity();
     ok &= test_gdp_warp_fast_paths();
+#if !defined(STRATA_USE_HIP)
+    ok &= test_gdp_batch_slots();
+#endif
     ok &= test_gdp_wy_prefill_parity();
     ok &= test_dsa_radix_topk_and_mqa();
     ok &= test_fp8_block32_linear();
@@ -3399,6 +3533,9 @@ int main() {
     ok &= test_gumbel_top_draw_clamp();
     ok &= test_mxfp4_tc_grouped_parity();
     ok &= test_mmproj_gguf();
+#if !defined(STRATA_USE_HIP)
+    ok &= test_dsa_score_tiles();
+#endif
     ok &= test_dsa_indexer_tc_parity();
     ok &= test_dense_bf16_prefill_cache();
     ok &= test_dsa_kv_quant_parity();

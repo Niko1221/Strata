@@ -379,20 +379,25 @@ export function createControl({ control = findControl(), env = process.env, run 
       lastCheck = attempt;
       return attempt;
     },
-    async update({ feed = env.STRATA_UPDATE_FEED ?? readDownloadSourceConfig({ env }).updateFeed ?? null, engine = true, control: withControl = true, appVersion = env.STRATA_APP_VERSION ?? null, force = false, stopModel = false, wantEngine = false, stageEngine = null, stageControl = null, expectedControl = null, onEvent = null, signal = null } = {}) {
+    async update({ feed = env.STRATA_UPDATE_FEED ?? readDownloadSourceConfig({ env }).updateFeed ?? null, engine = true, control: withControl = true, appVersion = env.STRATA_APP_VERSION ?? null, force = false, stopModel = false, wantEngine = false, wantShape = null, stageEngine = null, stageControl = null, expectedControl = null, onEvent = null, signal = null } = {}) {
       if (stageControl !== null || expectedControl !== null) {
         const identity = stageControl ?? expectedControl;
         if (engine || !withControl || stageEngine || stopModel || (stageControl !== null && expectedControl !== null) ||
             typeof identity !== 'string' || !/^[a-f0-9]{64}$/.test(identity)) throw new Error('Review the Control offer again.');
       }
-      const args = ['update', '--output', 'jsonl', ...feedArgs(feed), ...(engine ? (wantEngine ? ['--want-engine'] : []) : ['--no-engine']), ...(withControl ? [] : ['--no-control']),
+      const shapeArg = typeof wantShape === 'string' && /^[a-z][a-z0-9_]{1,21}[a-z0-9]$/.test(wantShape) ? wantShape : null;
+      const args = ['update', '--output', 'jsonl', ...feedArgs(feed), ...(engine ? (wantEngine ? ['--want-engine'] : []) : ['--no-engine']), ...(engine && shapeArg ? ['--want-shape', shapeArg] : []), ...(withControl ? [] : ['--no-control']),
         ...(stageControl ? ['--stage-control', stageControl] : []), ...(expectedControl ? ['--expected-control', expectedControl] : []),
         ...(appVersion ? ['--app-version', appVersion] : []), ...(stageEngine ? ['--stage-engine', stageEngine] : []), ...(force ? ['--force'] : []), ...(stopModel ? ['--stop-model'] : [])];
       let result = await callWantingEngine(args, { timeoutMs: 3 * 3600_000, acquire: true, onLine: onEvent ?? (() => {}), signal });
       if (stageEngine && result.code === 2 && /unrecognized arguments?:?[^\n]*--stage-engine/i.test(`${result.stderr ?? ''}\n${result.text ?? ''}`)) {
         const fallbackArgs = args.filter((a, i, arr) => a !== '--stage-engine' && arr[i - 1] !== '--stage-engine');
-        if (engine && !fallbackArgs.includes('--want-engine')) fallbackArgs.push('--want-engine');
+        if (engine && !shapeArg && !fallbackArgs.includes('--want-engine')) fallbackArgs.push('--want-engine');
         if (!fallbackArgs.includes('--force')) fallbackArgs.push('--force');
+        result = await callWantingEngine(fallbackArgs, { timeoutMs: 3 * 3600_000, acquire: true, onLine: onEvent ?? (() => {}), signal });
+      }
+      if (shapeArg && result.code === 2 && /unrecognized arguments?:?[^\n]*--want-shape/i.test(`${result.stderr ?? ''}\n${result.text ?? ''}`)) {
+        const fallbackArgs = args.filter((a, i, arr) => a !== '--want-shape' && arr[i - 1] !== '--want-shape');
         result = await callWantingEngine(fallbackArgs, { timeoutMs: 3 * 3600_000, acquire: true, onLine: onEvent ?? (() => {}), signal });
       }
       if (result.json?.ok) { invalidateEngineStatus(); return result.json; }
