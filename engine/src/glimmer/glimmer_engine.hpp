@@ -73,6 +73,7 @@ struct GlimmerEngineOptions {
     int cpu_ffn_groups = -1;                // -1 = auto from planner (0 on >=12-16G, 16..36 on 8-10G), 0..78 explicit
     int suffix_mode = -1;                   // -1 = auto (ON standalone & chained), 0 = off, 1 = force on
     int draft_offer_k = 15;                 // 4, 7, 8, or 15 proposals verified per DFlash-2 round
+    bool draft_offer_k_explicit = false;    // true when user explicitly passed --draft-k
     int split_layer = 0;                    // 0 = auto byte-balanced dual-GPU layer cut
     int prefill_fp8 = -1;                   // -1 = auto (ON on SM89/120/121), 0 = force BF16/FP16, 1 = force FP8
     bool fast_exp2 = false;

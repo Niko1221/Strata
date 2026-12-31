@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <stdexcept>
@@ -113,6 +114,11 @@ struct HostFfnLayer {
     size_t gate_row_stride = 0; // bytes per intermediate channel in gate (n_embd cols)
     size_t up_row_stride = 0;   // bytes per intermediate channel in up (n_embd cols)
     size_t down_row_stride = 0; // bytes per output row in down (cpu_ff cols)
+#if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_GLIMMER_HIP)
+    float gate_nvfp4_scale = 1.0f;
+    float up_nvfp4_scale = 1.0f;
+    float down_nvfp4_scale = 1.0f;
+#endif
     std::vector<uint8_t> gate;  // [cpu_ff, n_embd] packed
     std::vector<uint8_t> up;    // [cpu_ff, n_embd] packed
     std::vector<uint8_t> down;  // [n_embd, cpu_ff] packed
@@ -150,6 +156,14 @@ struct GlimmerLoadOptions {
     bool pack_q4k_sm70 = true;      // GLIMMER_PACK_Q4K (read in GlimmerEngine::Impl init list)
     bool tiles70_sm70 = true;       // GLIMMER_TILES70 (read in GlimmerEngine::Impl init list)
     bool tp_mode = false;           // 2-GPU Tensor Parallelism (shard all 52 layers 50/50 across GPU 0 & GPU 1)
+#if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_GLIMMER_HIP)
+    // Optional load-time direct GPU repack callback (#11065: IQ* -> RP_Q* via a single staging buffer,
+    // avoiding hundreds of post-load hipMalloc+hipFree cycles and WDDM suballocator heap retention).
+    using DirectRepackFn = std::function<bool(int dev, const std::string& name, int src_qt,
+                                              int n_in, int n_out, const uint8_t* raw_data, size_t raw_bytes,
+                                              void*& out_d_ptr, int& out_qt, size_t& out_bytes)>;
+    DirectRepackFn direct_repack_fn;
+#endif
 };
 
 struct CudaError : std::runtime_error {
@@ -368,6 +382,24 @@ public:
         (void)max_pack_elems;
         (void)pack_q4k_on;
         (void)tiles70_on;
+#endif
+#if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_GLIMMER_HIP)
+        if (active_direct_repack_ && qt != 40) {
+            void* rep_ptr = nullptr;
+            int rep_qt = 0;
+            size_t rep_bytes = 0;
+            if (active_direct_repack_(dev, name, qt, n_in, n_out, raw.data(), raw.size(),
+                                      rep_ptr, rep_qt, rep_bytes) &&
+                rep_ptr != nullptr && rep_qt != 0 && rep_bytes > 0) {
+                auto& vec = (dev == 0) ? allocs_dev0_ : allocs_dev1_;
+                vec.push_back(rep_ptr);
+                vram_bytes[dev] += rep_bytes;
+                m.d_ptr = rep_ptr;
+                m.qtype = rep_qt;
+                m.bytes = rep_bytes;
+                return m;
+            }
+        }
 #endif
         m.bytes = raw.size();
         m.d_ptr = gpu_alloc_upload(dev, raw.data(), raw.size());
@@ -617,6 +649,11 @@ public:
         hf.gate_row_stride = g_row;
         hf.up_row_stride = u_row;
         hf.down_row_stride = d_cpu_row;
+#if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_GLIMMER_HIP)
+        hf.gate_nvfp4_scale = (g_ti->qtype == 40) ? probe_nvfp4_scale(gm, g_name) : 1.0f;
+        hf.up_nvfp4_scale   = (u_ti->qtype == 40) ? probe_nvfp4_scale(gm, u_name) : 1.0f;
+        hf.down_nvfp4_scale = (d_ti->qtype == 40) ? probe_nvfp4_scale(gm, d_name) : 1.0f;
+#endif
 
         // Read CPU slices directly into host_ffn buffers.
         hf.gate.resize(static_cast<size_t>(cpu_ff) * g_row);
@@ -907,6 +944,13 @@ public:
         }
         const int tail_dev = (num_gpus == 1 || tp_mode) ? 0 : 1;
 
+#if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_GLIMMER_HIP)
+        active_direct_repack_ = opts.direct_repack_fn;
+        struct DirectRepackGuard {
+            GlimmerLoadOptions::DirectRepackFn& fn;
+            ~DirectRepackGuard() { fn = nullptr; }
+        } repack_guard{active_direct_repack_};
+#endif
         layers.resize(static_cast<size_t>(cfg.n_layers));
         tp_peer_layers.clear();
         const size_t max_pack_elems = static_cast<size_t>(cfg.n_ff) * static_cast<size_t>(cfg.n_embd);
@@ -971,6 +1015,9 @@ public:
         const char* out_name = gm.find_tensor("output.weight") ? "output.weight" : "token_embd.weight";
         output_weight = load_mat(gm, out_name, tail_dev, cfg.n_embd, cfg.vocab_size, true, max_pack_elems,
                                  opts.pack_q4k_sm70, opts.tiles70_sm70);
+#if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_GLIMMER_HIP)
+        active_direct_repack_ = nullptr;
+#endif
 
         if (!draft_gguf.empty()) {
             const int chosen_draft_dev = pick_draft_device(draft_gguf, gm, tail_dev, opts.host_selector);
@@ -1121,6 +1168,9 @@ public:
 private:
     std::vector<void*> allocs_dev0_;
     std::vector<void*> allocs_dev1_;
+#if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_GLIMMER_HIP)
+    GlimmerLoadOptions::DirectRepackFn active_direct_repack_;
+#endif
 };
 
 } // namespace strata::glimmer

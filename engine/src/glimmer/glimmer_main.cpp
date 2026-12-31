@@ -1744,6 +1744,7 @@ int main(int argc, char** argv) {
                     return 2;
                 }
                 opts.draft_offer_k = dk;
+                opts.draft_offer_k_explicit = true;
             } else if (a == "--prefill-fp8" && i + 1 < argc) {
                 const std::string v = argv[++i];
                 if (!parse_tri_mode(v, opts.prefill_fp8)) {
@@ -1819,11 +1820,11 @@ int main(int argc, char** argv) {
         if (bench_batch > 0 && opts.parallel_slots < bench_batch) {
             opts.parallel_slots = bench_batch;
         }
-#if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_GLIMMER_HIP) || defined(STRATA_GLIMMER_SYCL) || defined(STRATA_GLIMMER_METAL)
+#if defined(STRATA_GLIMMER_SYCL) || defined(STRATA_GLIMMER_METAL)
         if (opts.slot_cache_mib > 0) {
             std::fprintf(stderr,
                          "[glimmer] note: --slot-cache-mib %d requested, but host RAM slot cache is currently "
-                         "supported on NVIDIA CUDA builds only; running with slot_cache_mib=0\n",
+                         "supported on NVIDIA CUDA and AMD HIP builds only; running with slot_cache_mib=0\n",
                          opts.slot_cache_mib);
         }
 #endif
