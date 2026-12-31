@@ -924,12 +924,21 @@ std::atomic<Verifier*> g_live[kLiveMax];
 void release_live_verifiers(std::FILE* f) {
     for (auto& slot : g_live)
         if (Verifier* v = slot.load()) {
+#ifdef STRATA_Q4_LITE
+            const bool was_active = v->in_flight();
+#endif
             const Clock::time_point t0 = Clock::now();
             const bool done = v->release_gpu_waits(5000);
-            if (f != nullptr)
+            if (f != nullptr) {
+#ifdef STRATA_Q4_LITE
+                if (!was_active && done) {
+                    std::fprintf(f, "strata: no verify window was in flight (#267; stall occurred outside Verifier, e.g. during prompt prefill)\n");
+                } else
+#endif
                 std::fprintf(f, "strata: released the verify window's GPU waits (#267): the GPU %s\n",
                              done ? ("finished in " + std::to_string((long long) ms_since(t0)) + " ms").c_str()
                                   : "did not finish within 5 s");
+            }
         }
     if (f != nullptr) std::fflush(f);
 }
@@ -10346,16 +10355,20 @@ bool Verifier::instantiate_evicting(cudaGraphExec_t& ex, cudaGraph_t graph, cons
     capture_oom_ = false;
     graphs_made_counter().fetch_add(1, std::memory_order_relaxed);
 #if defined(STRATA_Q4_LITE) && defined(_WIN32) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
-    // #8817: On Windows WDDM CUDA, instantiating a new verify graph when < 192 MiB VRAM remains can push WDDM
-    // into page-out / nvlddmkm Event 153 TDR. Proactively evict older LRU graphs to keep safe WDDM headroom.
+    // #8817 / #12833: On Windows WDDM CUDA, proactively evict older LRU *batch* graphs when < 192 MiB VRAM remains
+    // so batch layouts do not push WDDM into page-out / TDR. Never proactively evict core solo MTP graphs (keep_t <= 4)
+    // — on tight-VRAM cards (e.g. 8 GB with --vram-reserve-mib 0), evicting solo graphs on every T change causes
+    // continuous graph re-capture thrashing (-20..25% decode, GPU util dropping to 75-85%); only evict wide solo
+    // lookup graphs (keep_t > 4) below 96 MiB, and let the OOM-retry loop below handle real cudaErrorMemoryAllocation.
     {
         size_t fb_inst = 0, tb_inst = 0;
         constexpr size_t kWddmGraphFloor = 192ULL << 20;
+        constexpr size_t kWddmWideSoloFloor = 96ULL << 20;
         if (cudaMemGetInfo(&fb_inst, &tb_inst) == cudaSuccess && fb_inst < kWddmGraphFloor) {
             bool ev = true;
             while (ev && fb_inst < kWddmGraphFloor) {
                 if (!evict_batch_graph(key, ev, err, keep_single)) return false;
-                if (!ev && keep_t > 0) {
+                if (!ev && keep_t > 4 && fb_inst < kWddmWideSoloFloor) {
                     if (!evict_window_graph(keep_t, ev, err)) return false;
                 }
                 if (ev && cudaMemGetInfo(&fb_inst, &tb_inst) != cudaSuccess) {

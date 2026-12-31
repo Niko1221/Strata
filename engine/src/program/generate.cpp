@@ -128,6 +128,7 @@ bool conversation_session_zero_prefix(SessionState& s, const ModelGeometry& g, i
 #if defined(STRATA_Q4_LITE) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
 #define STRATA_Q4_TP2 1
 #include "strata/core/tp2_comm.hpp"
+#include "strata/kernels/fused_gr.hpp"
 #include "strata/prefill/tp2_prefill_q4.hpp"
 #endif
 #if defined(STRATA_GPU_METAL)
@@ -35805,10 +35806,10 @@ int main(int argc, char** argv) {
                     // expert-cache slots on 1M-context / 30K-prompt runs: 434 -> 1,650 tok/s).
                     const bool part_kv_streamed = p.ses != nullptr && g.n_qsa_layers() > 0 &&
                                                   p.ses->qsa_states[p.ses->qsa_primary()].kv_mode == 1;
-                    const int64_t kv_stage_p = (part_kv_streamed && kv_stage_end > 0)
+                    int64_t kv_stage_p = (part_kv_streamed && kv_stage_end > 0)
                         ? std::min<int64_t>(o.max_context, kv_stage_end) : 0;
-                    const bool kv_stage_ok = !part_kv_streamed || kv_stage_p == 0 ||
-                                             p.sp->kv_stage_cells() >= kv_stage_p;
+                    bool kv_stage_ok = !part_kv_streamed || kv_stage_p == 0 ||
+                                       p.sp->kv_stage_cells() >= kv_stage_p;
                     if (!p.lent.empty()) {
                         // its current loan already covers this: the chunk, the prompt-sized KV stage, and (a fused layout) the tail
 #ifdef STRATA_RTX30_CUDA
@@ -35904,6 +35905,28 @@ int main(int argc, char** argv) {
                             tail_p = tail_for(want_p);
                             need_p = part_slots(p, want_p, tail_p, kv_stage_p);
                         }
+#ifdef STRATA_Q4_LITE
+                        // #12874: on tight-VRAM cards (e.g. 4 GB RTX A2000 with 64K FP16 streamed KV and a 16K+ prompt),
+                        // the prompt-sized KV staging buffer alone can push even chunk=256 above `lendable`. Drop borrowed
+                        // KV staging (`kv_stage_p = -1`, resolving KV pages on demand during attention) and retry!
+                        if ((need_p <= 0 || need_p > lendable) && part_kv_streamed && kv_stage_p >= 0) {
+                            kv_stage_p = -1;
+                            kv_stage_ok = (p.sp->kv_stage_cells() == 0);
+                            want_p = want_cut;
+                            tail_p = tail_for(want_p);
+                            need_p = part_slots(p, want_p, tail_p, kv_stage_p);
+                            while ((need_p <= 0 || need_p > lendable) && want_p > 256) {
+                                want_p = std::max<int64_t>(256, want_p / 2 / 256 * 256);
+                                tail_p = tail_for(want_p);
+                                need_p = part_slots(p, want_p, tail_p, kv_stage_p);
+                            }
+                            if (need_p > 0 && need_p <= lendable) {
+                                std::fprintf(stderr, "strata serve: tight VRAM (%lld lendable slots): disabling borrowed KV staging "
+                                                     "for this %lld-token prompt (chunk %lld) and resolving KV pages on demand (#12874)\n",
+                                             (long long) lendable, (long long) tokens, (long long) want_p);
+                            }
+                        }
+#endif
                         if (need_p <= 0 || need_p > lendable) {
                             e = "prefill: no chunk of this request fits the slots that can be lent (#2090)";
                             return false;
