@@ -8,6 +8,7 @@ import { quantFit, type QuantGoal } from '../lib/quant-recommendations';
 import type { NativeState } from '../lib/native';
 import { hy4VersionBadge, hy4VersionHint, versionNote, type CatalogVersion } from '../lib/native-catalog';
 import { discoverFitStatus, discoverMemoryGb, versionMemoryGb, type CacheChoice, type FitHardware } from '../lib/native-fit';
+import { estimateModelSpeed } from '../../server/speed-estimate.mjs';
 import { cx } from '../lib/format';
 import { Icon, IconBtn } from './ui';
 import { FloatingMenu } from './FloatingMenu';
@@ -324,6 +325,7 @@ function VersionChoices({ versions, familyId, selectedId, selectedPle, native, h
       : v.sourceFamily === 'hy4-flash' ? hy4VersionBadge(v.model) : null;
     const tech = expanded && [...new Set([v.format, groupLabel(versionSource(v)), v.id].filter(Boolean))].join(' · ');
     const cacheNote = expanded && cache ? [tr('Conversation context'), cache.context, cache.kv, cache.drafter].filter(Boolean).join(' · ') : '';
+    const speedEst = expanded && hardware ? estimateModelSpeed(v, { ...hardware, gpuName: native?.hardware?.gpus?.[0]?.name ?? '' }, { drafter: cache?.drafter }) : null;
     return <button key={v.id} type="button" className={cx('version-row', selected && 'is-on')}
       data-id={v.id} data-goal={goal} data-rank={rank} aria-pressed={selected} disabled={!!reason} aria-disabled={!!reason}
       aria-describedby={groupedReason} onClick={() => choose(v)}>
@@ -345,6 +347,7 @@ function VersionChoices({ versions, familyId, selectedId, selectedPle, native, h
             : goal === 'quality' ? tr('Higher precision within this group uses more memory.')
             : tr('Recommended for this computer')}</span>}
           {cacheNote && <span>{cacheNote}</span>}
+          {speedEst ? <span>{tr('Est. speed') + ' · ' + speedEst.summary}</span> : null}
           {note && <span>{tr(note)}</span>}
           {v.credit ? <span>{tr(v.credit)}</span> : null}
           <bdi>{highlight(tech || '', words)}</bdi>

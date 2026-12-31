@@ -16,6 +16,7 @@ import { chooseFolder, chooserUnavailable, typedFolder } from './folder-dialog.m
 import { createLocalShare } from './local-share.mjs';
 import { workspaceBases } from './model-directory-default.mjs';
 import { createTaskService, nextRun, validateTask } from './tasks.mjs';
+import { listSnapshots, restoreSnapshot } from './agent/snapshot-undo.mjs';
 import { createAgentTaskRunner } from './agent/task-run.mjs';
 import { askModel, createGoalRunner } from './agent/goal-turn.mjs';
 import { sameGoal } from './agent/goal-view.mjs';
@@ -2050,6 +2051,18 @@ async function api(req, res, path, method, url) {
       return json(res, result.conflict ? 409 : 400, { error: result.error, conflict: Boolean(result.conflict) });
     }
     return send({ apply: result.apply });
+  }
+  if (is('GET', '/api/snapshots')) {
+    const filePath = param('path') || null;
+    const limit = Number(param('limit') || 50);
+    return send({ snapshots: listSnapshots({ filePath, limit }) });
+  }
+  if (is('POST', '/api/snapshots/restore')) {
+    const body = await readBody(req);
+    if (!body || typeof body.id !== 'string' || !body.id.trim()) {
+      return error(res, 400, 'Missing snapshot id.');
+    }
+    return answer(() => restoreSnapshot(String(body.id).trim()));
   }
   if (is('GET', '/api/tasks')) return send({ tasks: tasks.list() });
   // With the time zone rules of a saved schedule.

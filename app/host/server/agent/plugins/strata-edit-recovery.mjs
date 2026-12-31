@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
 import { kept } from '../command-texts.mjs';
+import { snapshotFile } from '../snapshot-undo.mjs';
 import { REMOVED, storedPreview } from './strata-results.mjs';
 
 export const name = 'strata-edit-recovery';
@@ -216,6 +217,9 @@ export function apply(ctx) {
         asked.set(target, { lines: new Set([...told.lines, ...lines]), at: session.log.length });
         return { kind: 'deny', reason: why + 'Nothing was written. Use edit to change a part, or read the file and keep what is still needed. If the whole file must be replaced, send the same write again.' };
       }
+    }
+    if (existsSync(target)) {
+      snapshotFile(target, { reason: exec.name });
     }
     return next();
   });
