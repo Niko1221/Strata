@@ -150,6 +150,7 @@ struct GlimmerLoadOptions {
     bool pack_q4k_sm70 = true;      // GLIMMER_PACK_Q4K (read in GlimmerEngine::Impl init list)
     bool tiles70_sm70 = true;       // GLIMMER_TILES70 (read in GlimmerEngine::Impl init list)
     bool tp_mode = false;           // 2-GPU Tensor Parallelism (shard all 52 layers 50/50 across GPU 0 & GPU 1)
+    std::string projection_overlay;
 };
 
 struct CudaError : std::runtime_error {
@@ -814,7 +815,7 @@ public:
         if (gpus != 1 && gpus != 2) throw std::runtime_error("Supported --gpus: 1 or 2");
         num_gpus = gpus;
 
-        auto gm = GgufReader::open(target_gguf);
+        auto gm = GgufReader::open_target(target_gguf, opts.projection_overlay);
         const std::string arch = gm.get_str("general.architecture");
         if (arch != "muse-glimmer") {
             throw std::runtime_error("Expected GGUF general.architecture='muse-glimmer'");

@@ -361,6 +361,16 @@ strata launch --family hy4-flash --model GSQ-RCO-IQ2_S
 strata launch --family glimmer --model GSQ-RCO-IQ3_S
 ```
 
+For a Glimmer attention LoRA on Linux with one NVIDIA GPU, append
+`"--inner-lora", "agent.gguf", "--inner-lora-scales", "0.625"` to the server profile's `args`.
+For a stack, use `"--inner-loras", "a.gguf,b.gguf", "--inner-lora-scales", "1,0.5"` instead.
+Supply up to eight GGUF adapters with F16 or F32 factors for Q, K, V or attention output.
+Scales default to 1 and range from 0 to 2. A zero skips that file.
+
+The server builds the changed matrices in RAM at startup and uploads them as F16.
+Allow extra RAM and VRAM. All chats share this stack until restart. The base file stays
+unchanged. Use a single model file and leave persistent KV spill off.
+
 <a id="ling-32-air"></a>
 
 ## Ling 3.2 Air

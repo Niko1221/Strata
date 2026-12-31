@@ -700,6 +700,33 @@ public:
         return r;
     }
 
+    // The planner and uploader must see exactly the same replacement tensors.
+    static GgufReader open_target(const std::string& path, const std::string& overlay) {
+        auto r = open(path);
+        if (overlay.empty()) return r;
+        auto sh = GgufShard::open(overlay);
+        auto arch = sh->meta().find("general.architecture");
+        if (arch == sh->meta().end() || arch->second.s != "muse-glimmer" || sh->tensors().empty())
+            throw std::runtime_error("expected a Glimmer projection overlay");
+        const size_t ov_idx = r.shards_.size();
+        const auto& tensors = sh->tensors();
+        r.shards_.push_back(std::move(sh));
+        for (size_t i = 0; i < tensors.size(); ++i) {
+            const auto& t = tensors[i];
+            size_t base_shard = 0;
+            auto* base = r.find_tensor(t.name, &base_shard);
+            const auto dot = t.name.find('.', 4);
+            const auto role = dot == std::string::npos ? std::string() : t.name.substr(dot + 1);
+            if (!base || base_shard == ov_idx || t.name.rfind("blk.", 0) != 0 ||
+                (role != "attn_q.weight" && role != "attn_k.weight" &&
+                 role != "attn_v.weight" && role != "attn_output.weight") ||
+                base->dims != t.dims || t.dims.size() != 2 || t.qtype != 1 || !r.shards_[ov_idx]->in_bounds(t))
+                throw std::runtime_error("invalid Glimmer projection overlay: " + t.name);
+            r.tensor_map_.at(t.name) = TensorLoc{ov_idx, i};
+        }
+        return r;
+    }
+
     size_t shard_count() const noexcept { return shards_.size(); }
     const GgufShard& shard(size_t idx) const { return *shards_.at(idx); }
     const std::map<std::string, GgufMetaValue>& meta() const noexcept { return meta_; }

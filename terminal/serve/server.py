@@ -1441,12 +1441,17 @@ class StrataEngine:
                   "STRATA_ENGINE_NICE=0 turns it off)", flush=True)
         end_leftover_engines(exe)                        # one an earlier run lost still holds the GPU and the memory
         oomd_pacer.make_room(args)                       # Linux desktop: the file cache an earlier start left is dropped first, so the engine's RAM is free (serve/oomd_pacer.py)
-        spawned_at = time.monotonic()
         try:
-            self.proc = popen("the Strata engine", [exe, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE,
-                              stdout=subprocess.PIPE, stderr=self.log, text=True, encoding="utf-8", errors="replace",
-                              bufsize=1, env=env, **pin)    # (#5044: a byte that is not UTF-8 killed the reader thread)
-        except OSError:                                  # nothing started: the narrator stops, the log handle goes back
+            launch = contextlib.nullcontext((args, {}))
+            if self.muse_engine and any(k in args for k in ("--inner-lora", "--inner-loras", "--inner-lora-scales")):
+                from serve.server_parts import glimmer_lora
+                launch = glimmer_lora.prepare(args, cwd)
+            with launch as (engine_args, handles):
+                spawned_at = time.monotonic()
+                self.proc = popen("the Strata engine", [exe, "--serve", *engine_args], cwd=cwd, stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, stderr=self.log, text=True, encoding="utf-8", errors="replace",
+                                  bufsize=1, env=env, **pin, **handles)
+        except BaseException:                            # preparation or process creation failed
             loading.set()
             if log:
                 self.log.close()

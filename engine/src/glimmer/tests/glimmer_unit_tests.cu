@@ -565,6 +565,76 @@ static void write_synthetic_target_gguf(const std::filesystem::path& path, const
     gw.write_to(path);
 }
 
+static void test_projection_overlay(const TempDir& tmp) {
+    SynthTargetSpec spec{};
+    spec.mat_type = 12; // Q4_K base replaced by F16 attention projections
+    const auto target = tmp.path / "ov_target.gguf";
+    const auto overlay = tmp.path / "ov_attn.gguf";
+    write_synthetic_target_gguf(target, spec);
+
+    const int q_dim = spec.n_head * spec.head_dim;
+    const int kv_dim = spec.n_kv * spec.head_dim;
+    SplitMix64 rng(0x9E3779B9ULL);
+    auto add = [&](GgufWriter& w, const std::string& role, int cols, int rows, uint32_t type = 1) {
+        w.add_tensor("blk.3." + role + ".weight", {uint64_t(cols), uint64_t(rows)}, type,
+                     make_matrix_bytes(type, cols, rows, rng, 0.35f));
+    };
+    GgufWriter ov;
+    ov.add_str("general.architecture", "muse-glimmer");
+    add(ov, "attn_q", spec.n_embd, q_dim);
+    add(ov, "attn_k", spec.n_embd, kv_dim);
+    add(ov, "attn_v", spec.n_embd, kv_dim);
+    add(ov, "attn_output", q_dim, spec.n_embd);
+    ov.write_to(overlay);
+
+    auto run_engine = [&](const std::string& ov_path) {
+        GlimmerEngineOptions opts;
+        opts.target_gguf = target.string();
+        opts.projection_overlay = ov_path;
+        opts.max_context = 256;
+        opts.suffix_mode = 0;
+        GlimmerEngine engine(opts);
+        SampleOptions req;
+        RunStats stats;
+        const auto a = engine.generate({1, 2, 3, 4}, 8, req, false, stats);
+        const auto b = engine.generate({1, 2, 3, 4}, 8, req, false, stats);
+        CHECK_TRUE(a == b && a.size() == 8, "projection overlay generation must be deterministic");
+        return a;
+    };
+    const auto base_out = run_engine("");
+    const auto ov_out = run_engine(overlay.string());
+    CHECK_TRUE(ov_out != base_out, "F16 projection overlay must affect generation");
+
+    auto expect_throw = [](auto&& fn, const char* msg) {
+        bool threw = false;
+        try { fn(); } catch (const std::exception&) { threw = true; }
+        CHECK_TRUE(threw, msg);
+    };
+    auto reject = [&](const char* arch, const char* role, int rows, uint32_t type, bool duplicate = false) {
+        GgufWriter w;
+        w.add_str("general.architecture", arch);
+        add(w, role, spec.n_embd, rows, type);
+        if (duplicate) add(w, role, spec.n_embd, rows, type);
+        w.write_to(overlay);
+        expect_throw([&]() { GgufReader::open_target(target.string(), overlay.string()); },
+                     "invalid projection was accepted");
+    };
+    reject("other", "attn_q", q_dim, 1);
+    reject("muse-glimmer", "ffn_gate", spec.n_ff, 1);
+    reject("muse-glimmer", "attn_q", q_dim, 0);
+    reject("muse-glimmer", "attn_q", q_dim + 1, 1);
+    reject("muse-glimmer", "attn_q", q_dim, 1, true);
+    ov.write_to(overlay);
+    expect_throw([&]() {
+        GlimmerEngineOptions opts;
+        opts.target_gguf = target.string();
+        opts.projection_overlay = overlay.string();
+        opts.kv_spill_dir = tmp.path.string();
+        opts.max_context = 256;
+        GlimmerEngine engine(opts);
+    }, "overlay must reject persistent kv_spill_dir");
+}
+
 struct SynthDraftSpec {
     int n_embd = 6656;
     int n_ff = 64;
@@ -5362,6 +5432,7 @@ int main(int argc, char** argv) {
             ++ran;
             fn();
         };
+        run_if("test_projection_overlay", [&]() { test_projection_overlay(tmp); });
         run_if("test_image_placeholder_policy", [&]() { test_image_placeholder_policy(); });
         run_if("test_vision_cuda_parity", [&]() { test_vision_cuda_parity(); });
         run_if("test_vision_tower_parity", [&]() { test_vision_tower_parity(); });

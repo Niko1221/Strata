@@ -1614,6 +1614,14 @@ int main(int argc, char** argv) {
                 return export_tokenizer(argv[i + 1], argv[i + 2]);
             } else if (a == "--model" && i + 1 < argc) {
                 opts.target_gguf = argv[++i];
+            } else if (a == "--projection-overlay") {
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_GLIMMER_HIP) && !defined(STRATA_GLIMMER_METAL) && !defined(STRATA_GLIMMER_SYCL)
+                if (i + 1 >= argc || !opts.projection_overlay.empty() || !argv[i + 1][0])
+                    throw std::runtime_error("invalid --projection-overlay");
+                opts.projection_overlay = argv[++i];
+#else
+                throw std::runtime_error("projection overlays require CUDA");
+#endif
             } else if (a == "--draft" && i + 1 < argc) {
                 const std::string v = argv[++i];
                 if (v == "off" || v == "OFF" || v == "none" || v == "NONE" || v == "0") {
