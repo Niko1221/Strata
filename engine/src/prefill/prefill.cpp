@@ -2538,6 +2538,9 @@ uint64_t qsa_set_bytes(size_t T, int64_t cap, int64_t max_blocks, int64_t sel_ba
             (uint64_t) sel_batch, (uint64_t) max_blocks, (uint64_t) attn_batch,
             strata::kernels::qsa_decode_attn_scratch_floats(cap, s));
         a.take<uint8_t>((size_t) ul.union_bytes, ok);
+#if defined(STRATA_Q4_LITE) && defined(STRATA_USE_HIP) && defined(STRATA_Q4_OPT)
+        if (strata::kernels::qsa_prompt_attn_rdna2_enabled()) a.take<int16_t>(T * kQW, ok);
+#endif
         return a.used;
     }
     a.take<float>(T * kKvW, ok); a.take<float>(T * kKvW, ok); a.take<float>(T * kQFull, ok); a.take<float>(T * kQW, ok);
@@ -2546,6 +2549,9 @@ uint64_t qsa_set_bytes(size_t T, int64_t cap, int64_t max_blocks, int64_t sel_ba
     a.take<int32_t>(T * (size_t) cap, ok);
     a.take<float>((size_t) sel_batch * (size_t) max_blocks, ok);
     a.take<float>((size_t) attn_batch * strata::kernels::qsa_decode_attn_scratch_floats(cap, s), ok);
+#if defined(STRATA_Q4_LITE) && defined(STRATA_USE_HIP) && defined(STRATA_Q4_OPT)
+    if (strata::kernels::qsa_prompt_attn_rdna2_enabled()) a.take<int16_t>(T * kQW, ok);
+#endif
     return a.used;
 }
 // Step 2b: which layers' experts go through MMQ (both weight types covered; the Strata Q2_0 pack always - its blob
@@ -8279,6 +8285,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         }
 #endif
                         if (!pattn_done) {
+#if defined(STRATA_USE_HIP) && defined(STRATA_Q4_LITE)
+                            if (qsa_fuse_gate() && strata::kernels::qsa_prompt_attn_q4_f16_batch(
+                                    m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.attn, T, m.cs,
+                                    m.Qf, m.attn_h, ld_a, st.kv_rot || st.kv_hybrid)) {
+                                gated = true;
+                            } else if (!strata::kernels::qsa_prompt_attn_q4_f16_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.attn, T, m.cs))
+#endif
                             for (int64_t t0 = 0; t0 < T; t0 += m.attn_batch) {
                                 const int64_t nb = std::min(m.attn_batch, T - t0);
                                 strata::kernels::qsa_decode_attn_batch(m.q + t0 * kQW, pools, m.sel_ids + t0 * m.cap,
@@ -8287,7 +8300,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             }
                         }
                     }
+#if defined(STRATA_Q4_LITE)
+                    if (!gated && (st.kv_rot || st.kv_hybrid)) strata::kernels::fwht256_inplace_cuda(m.attn, T * kNHead, m.cs);
+#else
                     if (st.kv_rot || st.kv_hybrid) strata::kernels::fwht256_inplace_cuda(m.attn, T * kNHead, m.cs);
+#endif
                     pt.mark(kPfQsa, cs);
                     if (!gated) gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs, ld_a);
                     if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err, 0, ld_a, qsa_o_bf16 ? m.attn_h : nullptr)) return false;

@@ -3823,6 +3823,27 @@ double probe_pcie_h2d_gbps(std::string* samples = nullptr) {
     float ms[kBursts] = {};
     int ran = 0;
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
+#if defined(STRATA_Q4_LITE)
+    // Windows HIP events do not bracket H2D (PR #12467). Amortize per-sync overhead
+    // using a timed 8-copy train on the SAME bounded 32 MiB pinned/VRAM buffers.
+    // The numerator is total enqueued bytes, not the allocation size.
+    bool ok = cudaDeviceSynchronize() == cudaSuccess;
+    double bw_best = -1.0;
+    for (int b = 0; b < kBursts && ok; ++b) {
+        const Clock::time_point t0 = Clock::now();
+        for (int w = 0; w < kWakeCopies && ok; ++w)
+            ok = cudaMemcpyAsync(d, h, kBytes, cudaMemcpyHostToDevice) == cudaSuccess;
+        const bool synced = cudaDeviceSynchronize() == cudaSuccess;
+        ok = ok && synced;
+        if (!ok) break;
+        ms[b] = (float) std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        ++ran;
+        const double cur = ms[b] > 0.01f ? (double) (kBytes * kWakeCopies) / (ms[b] * 1e-3) / 1e9 : -1.0;
+        if (cur > bw_best) bw_best = cur;
+        if (b >= 1 && bw_best >= 10.0) break;
+        if (cur < 10.0 && b + 1 < kBursts) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+#else
     // Windows HIP: the events do not bracket the copies there, so time each burst on the host between two syncs.
     bool ok = cudaDeviceSynchronize() == cudaSuccess;
     double bw_best = -1.0;
@@ -3837,6 +3858,7 @@ double probe_pcie_h2d_gbps(std::string* samples = nullptr) {
         if (b >= 1 && bw_best >= 10.0) break;
         if (cur < 10.0 && b + 1 < kBursts) std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
+#endif
 #else
     // Light 32 MiB bursts (~1-2 ms on PCIe 4/5 x16; OOM-safe on 8 GB cards). When a cold P8/ASPM link reads
     // < 10 GB/s (e.g. Gen1/Gen2 1.7-3.4 GB/s on laptop dGPUs), sleeping idly lets the link stay downclocked;
@@ -3865,8 +3887,13 @@ double probe_pcie_h2d_gbps(std::string* samples = nullptr) {
 #endif
     double bw = -1.0;
     if (samples != nullptr) samples->clear();
+#if defined(STRATA_Q4_LITE) && defined(STRATA_USE_HIP) && defined(_WIN32)
+    constexpr size_t timed_bytes = kBytes * kWakeCopies;
+#else
+    constexpr size_t timed_bytes = kBytes;
+#endif
     for (int b = 0; b < ran && ok; ++b) {
-        const double s = ms[b] > 0.01f ? (double) kBytes / (ms[b] * 1e-3) / 1e9 : -1.0;
+        const double s = ms[b] > 0.01f ? (double) timed_bytes / (ms[b] * 1e-3) / 1e9 : -1.0;
         bw = std::max(bw, s);
         if (samples != nullptr) {
             char buf[32];
@@ -8216,7 +8243,23 @@ int main(int argc, char** argv) {
     if (hc_req8_env && multi_gpu)
         std::fprintf(stderr, "strata generate: WARNING: STRATA_HC_REQ8 does not support a layer split yet - the BF16 "
                              "projections are used\n");
+#if defined(STRATA_Q4_LITE)
+#if defined(STRATA_USE_HIP)
+    const bool hc_q8_requant = ::strata::program::RuntimeConfig::value("STRATA_HC_Q8_REQUANT") != nullptr &&
+                               std::atoi(::strata::program::RuntimeConfig::value("STRATA_HC_Q8_REQUANT")) != 0;
+    const bool hc_q8_native = !metal_window_slim && !o.native_dense_gguf.empty() && !multi_gpu &&
+                              strata::core::NativeDense::hc_q8_requested() &&
+                              (hc_q8_requant || strata::core::NativeDense::gguf_carries_q8_hc(o.native_dense_gguf));
+#else
+    const bool hc_q8_native = !metal_window_slim && !o.native_dense_gguf.empty() && !multi_gpu &&
+                              strata::core::NativeDense::hc_q8_requested();
+#endif
+    if (hc_req8_env && hc_q8_native)
+        std::fprintf(stderr, "strata generate: STRATA_HC_Q8=1 supersedes STRATA_HC_REQ8=1 (loading single Q8_0 HC copy)\n");
+    const bool hc_q8 = hc_req8_env && !multi_gpu && !hc_q8_native;
+#else
     const bool hc_q8 = hc_req8_env && !multi_gpu;
+#endif
     if (hc_q8) strata::core::WeightTable::hc_q8_names(g.n_layers, skip);
     uint64_t pool_bytes = 0;
     void* arena = nullptr;
@@ -11520,6 +11563,10 @@ int main(int argc, char** argv) {
             env_headroom = (uint64_t) (std::atof(v) * 1073741824.0);
         return strata::core::fallback_headroom(env_headroom, o.ram_keep, strata::core::fallback_safety_headroom(kWindowsHost));
     }();
+    // #12545: capture pre-slot GPU free VRAM before --batch allocates per-slot KV pools so Linux gfx1151
+    // 96/32 BIOS carve-out detection (>= 60 GiB GPU pool, < 40 GiB host RAM) still recognizes the carve-out
+    // even when multi-slot KV allocation drops post-slot free VRAM slightly below 60 GiB.
+    const uint64_t pre_slot_gpu_free = strata::core::device_free_bytes();
 #endif
     if (o.batch > 0) {
         bslot_ss.resize(1 + stages.size());
@@ -12578,9 +12625,33 @@ int main(int argc, char** argv) {
             const long size = std::ftell(f);
             std::fclose(f);
             if (size >= 4 && size % 4 == 0) {
+#if defined(STRATA_Q4_LITE)
+                const int64_t n_rows = (int64_t) (size / 4);
+                int64_t est_bytes = n_rows * (int64_t) native_head.row_bytes();
+                bool hq4_active = false;
+#if defined(STRATA_Q4_OPT)
+                const char* hq4 = std::getenv("STRATA_DF2_HEAD_Q4");
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+                const int hq4_default = strata::qwen_defaults_026() ? 0 : 2;
+#else
+                constexpr int hq4_default = 0;
+#endif
+                const int hq4_mode = (hq4 != nullptr && hq4[0] != '\0') ? std::atoi(hq4) : hq4_default;
+                if ((hq4_mode == 1 || hq4_mode == 2) && (g.n_embd % 32) == 0) {
+                    const int64_t q4_rb = (g.n_embd / 32) * 18;
+                    const int64_t eff_rows = (hq4_mode == 2) ? ((n_rows + 15) & ~15ll) : n_rows;
+                    const int64_t q4_bytes = eff_rows * q4_rb;
+                    if (q4_bytes < est_bytes) { est_bytes = q4_bytes; hq4_active = true; }
+                }
+#endif
+                bytes += est_bytes + (int64_t) size;
+                if (!hq4_active && native_head.type() == 14 && strata::kernels::native_q6_k_packed_enabled() && !strata::core::r9700_q4_draft_active())   // the packed copy, as MtpDrafter::bind_bytes (#11214)
+                    bytes += (int64_t) strata::kernels::native_q6_k_packed_bytes((int) g.n_embd, (int) n_rows);
+#else
                 bytes += (int64_t) (size / 4) * (int64_t) native_head.row_bytes() + (int64_t) size;
                 if (native_head.type() == 14 && strata::kernels::native_q6_k_packed_enabled() && !strata::core::r9700_q4_draft_active())   // the packed copy, as MtpDrafter::bind_bytes (#11214)
                     bytes += (int64_t) strata::kernels::native_q6_k_packed_bytes((int) g.n_embd, (int) (size / 4));
+#endif
             }
         }
         return bytes;
@@ -12936,8 +13007,18 @@ int main(int argc, char** argv) {
                                cv_prop.integrated != 0 &&
                                strata::kernels::gfx_arch_is_gfx1151(cv_prop.gcnArchName);
         if (!igpu_1151) (void) cudaGetLastError();
-        // A19 (#9719): apply the 96/32 BIOS carve-out all-VRAM rule on BOTH Windows and Linux gfx1151
-        // (>= 60 GiB GPU free, < 40 GiB host RAM, experts + 16 GiB fit in GPU pool; 64/64 keeps shared-RAM rule).
+        // A19 (#9719, #12545): apply the 96/32 BIOS carve-out all-VRAM rule on BOTH Windows and Linux gfx1151
+        // (>= 60 GiB GPU free or pre-slot GPU pool, < 40 GiB host RAM, experts + 16 GiB fit in GPU pool; 64/64 keeps shared-RAM rule).
+#if defined(STRATA_Q4_LITE)
+        if (strata::core::uma_carveout_all_vram_default(igpu_1151, o.no_prefill_borrow, !o.shared_expert_arena.empty(),
+                                                        host_tot, gpu_free, exp_tot, pre_slot_gpu_free)) {
+            skip_dup_arena = true;
+            skip_tag = "gfx1151 96/32 carve-out mode";
+#if !defined(_WIN32)
+            linux_gfx1151_carveout = true;
+#endif
+        } else if (strata::core::uma_carveout_skip_host_ram_clamp(igpu_1151, host_tot, gpu_free, exp_tot, pre_slot_gpu_free)) {
+#else
         if (strata::core::uma_carveout_all_vram_default(igpu_1151, o.no_prefill_borrow, !o.shared_expert_arena.empty(),
                                                         host_tot, gpu_free, exp_tot)) {
             skip_dup_arena = true;
@@ -12946,6 +13027,7 @@ int main(int argc, char** argv) {
             linux_gfx1151_carveout = true;
 #endif
         } else if (strata::core::uma_carveout_skip_host_ram_clamp(igpu_1151, host_tot, gpu_free, exp_tot)) {
+#endif
 #if !defined(_WIN32)
             // Even without --no-prefill-borrow, a 96/32 Linux BIOS carve-out is dedicated VRAM, not shared with host MemAvailable.
             linux_gfx1151_carveout = true;
@@ -13610,7 +13692,11 @@ int main(int argc, char** argv) {
                     linux_gfx1151_carveout ||
                     strata::core::uma_carveout_skip_host_ram_clamp(
                         !(d1151 != nullptr && d1151[0] == '0') && strata::kernels::gfx_arch_is_gfx1151(up.gcnArchName),
-                        host_tot_uma, (uint64_t) free_b, exp_tot_uma);
+                        host_tot_uma, (uint64_t) free_b, exp_tot_uma
+#if defined(STRATA_Q4_LITE)
+                        , pre_slot_gpu_free
+#endif
+                    );
 #else
                     false;
 #endif
@@ -13878,7 +13964,11 @@ int main(int argc, char** argv) {
                     linux_gfx1151_carveout ||
                     strata::core::uma_carveout_skip_host_ram_clamp(
                         !(d1151_w != nullptr && d1151_w[0] == '0') && strata::kernels::gfx_arch_is_gfx1151(apu_prop.gcnArchName),
-                        host_tot_w, (uint64_t) free_b, exp_tot_w);
+                        host_tot_w, (uint64_t) free_b, exp_tot_w
+#if defined(STRATA_Q4_LITE)
+                        , pre_slot_gpu_free
+#endif
+                    );
 #else
                     false;
 #endif
@@ -36500,6 +36590,20 @@ int main(int argc, char** argv) {
             std::vector<int32_t> sbuf((size_t) S, 0);
             const bool sfx_on = o.suffix_draft > 0 || o.lookup_chain > 0;
 #if defined(STRATA_HAVE_DFLASH2)
+#if defined(STRATA_Q4_LITE)
+            // The GPU suffix index mirror runs on the verifier's stream: its per-window ingest used to be
+            // queued on a private non-blocking stream, whose kernel overlapped the verifier's asynchronous
+            // commit graph and intermittently faulted the Windows HIP runtime (#10781, PR #12520). On one
+            // stream the ingest is ordered after the commit like every other window step.
+            static thread_local strata::kernels::R9700GpuSuffixSam srv_gpu_sam;
+            static thread_local bool srv_gpu_sam_init_done = false;
+            const bool srv_gpu_sam_on = sfx_on && n_stages == 1 &&
+                strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_GPU_SAM", true);
+            if (srv_gpu_sam_on && !srv_gpu_sam_init_done) {
+                srv_gpu_sam_init_done = true;
+                (void) srv_gpu_sam.init(strata::kernels::R9700GpuSuffixSam::kDefaultCap, ver.stream());
+            }
+#else
             static thread_local strata::kernels::R9700GpuSuffixSam srv_gpu_sam;
             static thread_local cudaStream_t srv_gpu_sam_stream = nullptr;
             static thread_local bool srv_gpu_sam_init_done = false;
@@ -36514,6 +36618,7 @@ int main(int argc, char** argv) {
                     srv_gpu_sam_stream = nullptr;
                 }
             }
+#endif
 #endif
 #if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
             st_lap(StartPart::setup);
@@ -36534,11 +36639,19 @@ int main(int argc, char** argv) {
                     std::vector<int32_t> ids32(ids.size());
                     for (size_t i = 0; i < ids.size(); ++i) ids32[i] = (int32_t) ids[i];
 #if defined(STRATA_HAVE_DFLASH2)
+#if defined(STRATA_Q4_LITE)
+                    if (srv_gpu_sam_on && srv_gpu_sam.d_ring != nullptr) {
+                        srv_gpu_sam.reset(ver.stream());
+                        srv_gpu_sam.ingest_host(ids32.data(), (int) ids32.size(), ver.stream());
+                        (void) cudaStreamSynchronize(ver.stream());
+                    }
+#else
                     if (srv_gpu_sam_on && srv_gpu_sam.d_ring != nullptr && srv_gpu_sam_stream != nullptr) {
                         srv_gpu_sam.reset(srv_gpu_sam_stream);
                         srv_gpu_sam.ingest_host(ids32.data(), (int) ids32.size(), srv_gpu_sam_stream);
                         (void) cudaStreamSynchronize(srv_gpu_sam_stream);
                     }
+#endif
 #endif
                     sfx.append(ids32.data(), ids32.size());
                 } else {
@@ -39811,9 +39924,15 @@ int main(int argc, char** argv) {
                     eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outv[(size_t) i]) != o.eos_ids.end();
                 }
 #if defined(STRATA_HAVE_DFLASH2)
+#if defined(STRATA_Q4_LITE)
+                if (srv_gpu_sam_on && emit_n_gpu > 0 && srv_gpu_sam.d_ring != nullptr) {
+                    srv_gpu_sam.ingest_host_dyn(emit_toks_gpu, emit_n_gpu, ver.stream());
+                }
+#else
                 if (srv_gpu_sam_on && emit_n_gpu > 0 && srv_gpu_sam.d_ring != nullptr && srv_gpu_sam_stream != nullptr) {
                     srv_gpu_sam.ingest_host_dyn(emit_toks_gpu, emit_n_gpu, srv_gpu_sam_stream);
                 }
+#endif
 #endif
                 if(track_draft) {
                     const linear::Anchor at{0,1,p,window[0]};
