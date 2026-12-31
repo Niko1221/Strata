@@ -2658,6 +2658,225 @@ public:
         return n_emit;
     }
 
+    // INK-26 part (a) (audited from #11631): Default-ON lossless on-GPU top-128 sampled speculative verification
+    // for the existing DFlash 2 / DSpark chain! Eliminates 6.4 MB full-logits D2H copy & CPU top-K scan per step.
+    // STRATA_INK_SAMPLED_SPEC=0 disables and falls back to the general full-logits loop.
+    static bool sampled_spec_enabled() noexcept {
+        static const bool en = [] {
+            const char* e = std::getenv("STRATA_INK_SAMPLED_SPEC");
+            return !(e && e[0] == '0');
+        }();
+        return en;
+    }
+    static std::atomic<uint64_t>& sampled_spec_hits() noexcept {
+        static std::atomic<uint64_t> n{0};
+        return n;
+    }
+
+    bool supports_sampled_spec() const noexcept override {
+        return initialized_ && sampled_spec_enabled() && dspark_ && dspark_->ready;
+    }
+
+    int dspark_spec_step_sampled(
+        int slot,
+        int32_t anchor_tok,
+        int anchor_pos,
+        int max_emit,
+        float temperature,
+        int top_k,
+        float top_p,
+        float min_p,
+        uint64_t rng_seed,
+        uint64_t rng_offset,
+        int32_t* out_emitted,
+        int* out_drafted,
+        std::string& /*err*/) override {
+        if (!initialized_ || !sampled_spec_enabled() || !dspark_ || !dspark_->ready || slot != 0 || dspark_slot_ != 0) return 0;
+        if (max_emit < 1 || !out_emitted || temperature <= 0.0f) return 0;
+        if (strata::core::ink_draft_plain_step(draft_hybrid_now(), anchor_pos, draft_forced_, dev_cc_)) return 0;
+        if (dspark_->df2 && dspark_->df2_plain_ctx(anchor_pos)) return 0;
+        const int max_nodes = std::min(max_emit, std::min(8, runner_->tree_cap));
+        if (max_nodes < 2) return 0;
+        const int need_pos = anchor_pos + max_nodes + 1;
+        if (anchor_pos <= 0 || need_pos >= eff_max_ctx_ || need_pos >= dspark_->max_ctx) return 0;
+        if (!runner_->ensure_global_kv_cap(need_pos) || !dspark_->ensure_ctx_cap(need_pos)) return 0;
+        if (!topk_.ensure(max_nodes)) return 0;
+
+        // 1. Draft linear chain using existing DFlash 2 / DSpark chain predictor
+        strata::ink::InkTreeSpec tr{};
+        if (dspark_->df2) {
+            const float ad_cost = dspark_->adapt.on ? dspark_->adapt.cost() : spec_cfg_.cost;
+            const float pl_margin = dspark_->adapt.on ? dspark_->adapt.plain(spec_cfg_.plain) : spec_cfg_.plain;
+            dspark_->draft_chain_tree_df2(anchor_tok, anchor_pos, max_nodes, tr, ad_cost, pl_margin);
+        } else {
+            int32_t ids[8] = {};
+            float conf[8] = {};
+            dspark_->draft_block8(anchor_tok, anchor_pos, ids, conf);
+            tr.M = max_nodes;
+            tr.tok[0] = anchor_tok;
+            tr.parent[0] = -1;
+            tr.depth[0] = 0;
+            for (int i = 0; i < max_nodes - 1; ++i) {
+                tr.tok[i + 1] = ids[i];
+                tr.parent[i + 1] = (int8_t)i;
+                tr.depth[i + 1] = (uint8_t)(i + 1);
+            }
+            tr.build();
+        }
+        const int V = model_.man.c.vocab_unpadded;
+        const int K_want = std::min(std::max(1, top_k > 0 ? top_k : strata::ink::kTopkCand), std::min(V, strata::ink::kTopkCand));
+
+        // Deterministic SplitMix64 uniform [0, 1) matching exact rejection sampling semantics
+        uint64_t rng_st = rng_seed ^ (rng_offset * 0x9e3779b97f4a7c15ULL);
+        auto next_u01 = [&]() -> double {
+            rng_st += 0x9e3779b97f4a7c15ULL;
+            uint64_t z = rng_st;
+            z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+            z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+            z = z ^ (z >> 31);
+            return static_cast<double>(z >> 11) * (1.0 / 9007199254740992.0);
+        };
+
+        auto sample_verify_row = [&](int row, int32_t draft_tok, bool has_draft, bool& accepted) -> int32_t {
+            accepted = false;
+            const uint64_t* keys = topk_.h_out + (size_t)row * strata::ink::kTopkCand;
+            int32_t idx[strata::ink::kTopkCand];
+            double p[strata::ink::kTopkCand];
+            for (int k = 0; k < K_want; ++k) idx[k] = strata::ink::ink_topk_key_index(keys[k]);
+            const double mx = static_cast<double>(strata::ink::ink_topk_key_value(keys[0]));
+            double sum = 0.0;
+            const double inv_t = 1.0 / static_cast<double>(temperature);
+            for (int k = 0; k < K_want; ++k) {
+                p[k] = std::exp((static_cast<double>(strata::ink::ink_topk_key_value(keys[k])) - mx) * inv_t);
+                sum += p[k];
+            }
+            if (!(sum > 0.0)) return idx[0];
+            for (int k = 0; k < K_want; ++k) p[k] /= sum;
+            int keep = K_want;
+            if (min_p > 0.0f) {
+                const double thr = static_cast<double>(min_p) * p[0];
+                keep = 1;
+                while (keep < K_want && p[keep] >= thr) ++keep;
+            }
+            if (top_p < 1.0f) {
+                double c = 0.0;
+                int k2 = 0;
+                while (k2 < keep) {
+                    c += p[k2++];
+                    if (c >= static_cast<double>(top_p)) break;
+                }
+                keep = std::max(1, k2);
+            }
+            double z = 0.0;
+            int draft_pos = -1;
+            for (int k = 0; k < keep; ++k) {
+                z += p[k];
+                if (has_draft && idx[k] == draft_tok) draft_pos = k;
+            }
+            if (!(z > 0.0)) return idx[0];
+            if (!has_draft) {
+                const double r = next_u01() * z;
+                double c = 0.0;
+                for (int k = 0; k < keep; ++k) {
+                    c += p[k];
+                    if (r <= c) return idx[k];
+                }
+                return idx[keep - 1];
+            }
+            const double p_draft = (draft_pos >= 0) ? (p[draft_pos] / z) : 0.0;
+            if (draft_pos >= 0 && (keep == 1 || next_u01() < p_draft)) {
+                accepted = true;
+                return draft_tok;
+            }
+            const double z_rem = z - (draft_pos >= 0 ? p[draft_pos] : 0.0);
+            if (!(z_rem > 0.0)) {
+                accepted = (draft_pos >= 0);
+                return (draft_pos >= 0) ? draft_tok : idx[0];
+            }
+            const double r = next_u01() * z_rem;
+            double c = 0.0;
+            int32_t last_valid = idx[0];
+            for (int k = 0; k < keep; ++k) {
+                if (k == draft_pos) continue;
+                last_valid = idx[k];
+                c += p[k];
+                if (r <= c) return idx[k];
+            }
+            return last_valid;
+        };
+
+        // 2. Plain M == 1 bypass when drafter chose a 1-token step
+        if (tr.M <= 1) {
+            sconv_snap_copy_all48(0, true);
+            runner_->forward_seq(&anchor_tok, anchor_pos, 1, 0, true);
+            runner_->head_logits_full(1);
+            if (topk_.run(runner_->d_logits, 1, V, runner_->st) != cudaSuccess) {
+                cudaGetLastError();
+                sconv_snap_copy_all48(0, false);
+                return 0;
+            }
+            INK_CK(cudaStreamSynchronize(runner_->st));
+            if (topk_.h_fin[0] == 0) {
+                sconv_snap_copy_all48(0, false);
+                return 0;
+            }
+            bool acc = false;
+            out_emitted[0] = sample_verify_row(0, -1, false, acc);
+            dspark_->ingest_taps(anchor_pos, 1);
+            sampled_spec_hits().fetch_add(1, std::memory_order_relaxed);
+            if (out_drafted) *out_drafted = 0;
+            return 1;
+        }
+
+        // 3. Tree verify + GPU Top-128 extraction (~8 KiB D2H instead of 6.4 MiB!)
+        runner_->forward_tree_verify(tr, anchor_pos, 0, true);
+        runner_->head_logits_full(tr.M);
+        if (topk_.run(runner_->d_logits, tr.M, V, runner_->st) != cudaSuccess) {
+            cudaGetLastError();
+            return 0;
+        }
+        INK_CK(cudaStreamSynchronize(runner_->st));
+        for (int r = 0; r < tr.M; ++r) {
+            if (topk_.h_fin[r] == 0) return 0;  // fall back so caller reports nonfinite cleanly
+        }
+
+        // 4. Lossless Leviathan et al. rejection sampling along the verified chain
+        int32_t path[strata::ink::kInkMaxTree] = {};
+        int n_emit = 0;
+        for (int i = 0; i < tr.M && n_emit < max_emit; ++i) {
+            path[n_emit] = i;
+            const bool has_next = (i + 1 < tr.M) && (n_emit + 1 < max_emit);
+            bool accepted = false;
+            const int32_t tok = sample_verify_row(i, has_next ? tr.tok[i + 1] : -1, has_next, accepted);
+            out_emitted[n_emit++] = tok;
+            if (!has_next || !accepted) break;
+        }
+
+        // 5. Snapshot ShortConv (for early EOS/hold/repeat rollback), commit accepted path, ingest accepted taps!
+        sconv_snap_copy_all48(0, true);
+        strata::ink::ink_commit_tree_all48(*runner_, path, n_emit, anchor_pos, 0, true);
+        if (dspark_->df2) {
+            int32_t ing_sl[strata::ink::kInkMaxTree] = {};
+            int32_t ing_ps[strata::ink::kInkMaxTree] = {};
+            for (int i = 0; i < n_emit; ++i) { ing_sl[i] = 0; ing_ps[i] = anchor_pos + i; }
+            dspark_->df2->ingest(runner_->d_taps, path, ing_sl, ing_ps, n_emit);
+        } else {
+            for (int t = 0; t < 4; ++t) {
+                strata::ink::k_ink_compact_taps<<<n_emit, 256, 0, runner_->st>>>(
+                    runner_->d_taps[t], runner_->d_taps_compact[t], runner_->d_acc_path, n_emit);
+            }
+            dspark_->ingest_taps_from(runner_->d_taps_compact, anchor_pos, n_emit);
+        }
+
+        tree_snap_ready_ = true;
+        tree_snap_p0_ = anchor_pos;
+        tree_snap_M_ = n_emit;
+        for (int i = 0; i < n_emit; ++i) tree_snap_path_[i] = path[i];
+        sampled_spec_hits().fetch_add(1, std::memory_order_relaxed);
+        if (out_drafted) *out_drafted = tr.M - 1;
+        return n_emit;
+    }
+
     // ---- The one multi-user (C2..C64) drafting hook (ink_backend.h). The card table picks the implementation:
     //      the 5090-family Mode-3 batched spec (bspec_) or the 5060 Ti-family K8V4 multi-slot DSpark chain verify. ----
     bool c64_k8v4_ready() const noexcept {
