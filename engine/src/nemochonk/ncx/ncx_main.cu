@@ -10783,7 +10783,7 @@ static int ncx_main_impl(int argc, char** argv) {
         if (req_n == 1 && !tp_explicit) tp_arg = 1;  // --gpus 1 pins single-GPU execution
         if (req_n == 2 && peer_dev_arg == -1 && split_k == 0) {  // --layer-split picks the second card itself
             if (req_ids.size() == 2 && req_ids[0] == 0) tp_dev = req_ids[1];
-            if (tp_arg == 1) {
+            if (tp_arg == 1 || !vision_pack.empty()) {
                 if (req_ids.size() == 2 && req_ids[0] == 0) peer_dev_arg = req_ids[1];
                 else peer_dev_arg = -2;
             }
@@ -10825,6 +10825,26 @@ static int ncx_main_impl(int argc, char** argv) {
                 }
             } else if (tp_arg == 2) {
                 std::fprintf(stderr, "[ncx-tp2] --tp 2 requested but %d CUDA device(s) visible; running single-GPU\n", nd);
+            }
+        }
+        // #12887 / #12880: when --vision is enabled (default in Strata) on 2+ CUDA GPUs (>= 36 GiB combined,
+        // e.g. 2x Quadro P6000 48 GB or 2x/3x RTX 3090) and single-GPU was not pinned (--gpus 1 / --tp 1),
+        // TP=2 is skipped for vision, so auto-enable --peer-device (which auto-switches EP-2 -> PEER-POOL
+        // if full experts do not fit) instead of leaving helper GPUs completely empty.
+        if (cmd_tp_ok && slots <= 1 && !peer_or_split_explicit && !vision_pack.empty() && tp_arg != 1 && gpus_arg != 1 && !use_tp2 && peer_dev_arg == -1) {
+            int nd = 0;
+            if (cudaGetDeviceCount(&nd) == cudaSuccess && nd >= 2 && tp_dev >= 0 && tp_dev < nd && tp_dev != 0) {
+                ncx::ArchInfo a0, a1;
+                if (ncx::detect_arch(0, a0) && ncx::detect_arch(tp_dev, a1) && !a0.integrated && !a1.integrated) {
+                    const double v0 = (vram_cap > 0) ? std::min(vram_cap * 1073741824.0, (double)a0.vram_bytes) : (double)a0.vram_bytes;
+                    const double v1 = (vram_cap1 > 0) ? std::min(vram_cap1 * 1073741824.0, (double)a1.vram_bytes) : (double)a1.vram_bytes;
+                    const double sum_gib = (v0 + v1) / 1073741824.0;
+                    if (user_wants_multi || sum_gib >= 36.0) {
+                        peer_dev_arg = tp_dev;
+                        std::fprintf(stderr, "[ncx] auto-enabled --peer-device %d with --vision (dev0 %s %.1f GiB + dev%d %s %.1f GiB = %.1f GiB)\n",
+                                     tp_dev, a0.name.c_str(), v0 / 1073741824.0, tp_dev, a1.name.c_str(), v1 / 1073741824.0, sum_gib);
+                    }
+                }
             }
         }
     }
