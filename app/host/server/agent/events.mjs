@@ -731,6 +731,7 @@ export function friendlyFailure(failure) {
   if (online) return fill(PAID_LINE, [online]);
   if (/ECONNREFUSED|fetch failed|model server could not be reached|^connection error/i.test(message)) return `The model is not reachable. ${clip(message, 200)}`;
   if (failure?.code === 'QUOTA') return 'The account of this model has no credit left. Add credit at the provider, then continue.';
+  if (/Local model route unavailable/.test(message)) return 'The local model stopped or reloaded during this turn. Send your message again to continue.';   // llm-shape.mjs (#12866)
   if (/Unknown model route/.test(message)) return 'This API model is no longer available. Choose another model in the chat picker.';   // llm-shape.mjs
   if (/idle timeout/.test(message)) return GUARD_NOTES['silent-model'];
   const said = saidBy(message);

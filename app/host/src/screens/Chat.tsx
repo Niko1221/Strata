@@ -1,5 +1,5 @@
 import { webSummary } from '../lib/chat-sources';
-import { visibleAnswer, visiblePrompt } from '../lib/chat-visible';
+import { partitionStageBlocks, visibleAnswer, visiblePrompt } from '../lib/chat-visible';
 import { inWords } from '../lib/app-lines';
 import { localeTag, tr } from '../lib/i18n';
 import { sessionTitle } from '../lib/session-title';
@@ -12,6 +12,8 @@ import { lastChatReply } from '../lib/chat-metrics';
 import { StrataCharacter } from '../components/StrataCharacter';
 import { ContextDisclosure, WorkspaceRules } from '../components/WorkspaceRules';
 import { ChatToolbar } from '../components/ChatToolbar';
+import { FindBar } from '../components/FindBar';
+import { applyFindHighlights, clearFindHighlights, FIND_EVENT, findChatMatches, wrapIndex } from '../lib/find-in-chat';
 import { ArtifactTabs } from '../components/ArtifactTabs';
 import { ChatArtifacts, SentAttachments } from '../components/ChatArtifacts';
 import { FILES_ID, useChatFiles } from '../lib/chat-files';
@@ -66,7 +68,7 @@ import { ApprovalDock } from '../components/ApprovalCard';
 import { artifactFromUrl, type PreviewArtifact } from '../lib/artifacts';
 import { openExternal } from '../lib/open-external';
 import { busyPlan, isGoalCommand, isLiveFollowUp, leadsFiles } from '../lib/while-busy';
-import { composeNumbered, composeQuoted, parseQuoted, rememberQuoteSources, type Quote, type QuoteSource } from '../lib/quotes';
+import { composeNumbered, composeQuoted, inlineQuoteLine, insertInlineQuote, parseQuoted, rememberQuoteSources, type Quote, type QuoteSource } from '../lib/quotes';
 /** Chat: talk to the one loaded model. */
 import { memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Markdown } from '../components/Markdown';
@@ -104,6 +106,7 @@ export function ChatScreen() {
     const streaming = useStore((s) => s.streaming);
     const whileBusy = useStore(s => s.whileBusy);
     const numberQuotes = useStore(s => s.numberQuotes);
+    const inlineQuotes = useStore(s => s.inlineQuotes);
     const modelSheet = useStore(s => s.engineReviewOpen || s.modelHelpOpen);
     const loading = useStore(s => s.historyLoading);
     const offline = useStore(s => s.historyOffline);
@@ -136,10 +139,24 @@ export function ChatScreen() {
             const { scale, viewport } = measureFrame();
             setSelection({ text, messageId: host.getAttribute('data-message-id') ?? '', role: host.classList.contains('st-msg--user') ? 'user' : 'assistant', x: Math.min(viewport.width - 96 * scale, Math.max(8, rect.left)) / scale, y: Math.max(8, rect.top - 40 * scale) / scale });
         };
-        document.addEventListener('selectionchange', read);
-        return () => document.removeEventListener('selectionchange', read);
+        // Coalesce selectionchange reads to one layout measurement per animation frame (#11893).
+        let frame = 0;
+        const onSelectionChange = () => {
+            if (frame)
+                return;
+            frame = requestAnimationFrame(() => { frame = 0; read(); });
+        };
+        document.addEventListener('selectionchange', onSelectionChange);
+        return () => { document.removeEventListener('selectionchange', onSelectionChange); if (frame) cancelAnimationFrame(frame); };
     }, [session?.id]);
     const composerRef = useRef<ComposerHandle | null>(null);
+    const chatInnerRef = useRef<HTMLDivElement | null>(null);
+    const findInputRef = useRef<HTMLInputElement | null>(null);
+    const findRangesRef = useRef<Range[]>([]);
+    const [findOpen, setFindOpen] = useState(false);
+    const [findQuery, setFindQuery] = useState<string>(() => '');
+    const [findTotal, setFindTotal] = useState(0);
+    const [findIndex, setFindIndex] = useState(0);
     const chooseFolder = useCallback(() => {
         const owner = composerRef.current;
         return chooseChatFolder(session?.id ?? (() => {
@@ -468,6 +485,31 @@ export function ChatScreen() {
     }
     /* The message list is memoised: a streamed token changes one message, and drawing the others again ran out of memory in a long chat.
        These handlers keep one identity for the life of the screen and always call the newest functions above. */
+    /** Quote either fills the card above the box (the shipped form) or, with "Inline quotes" on (#6334), writes the passage into the box itself:
+        one line per press, label and passage and an arrow, the caret after the arrow so the answer follows it. The message goes out as typed. */
+    const toggleQuotes = (text: string, messageId: string, role: 'user' | 'assistant', clear?: () => void) => {
+        const id = session?.id;
+        if (!id) return;
+        const composer = inlineQuotes ? composerRef.current : null;
+        const box = textarea.current;
+        const draft = composer ? composer.getDraft() : '';
+        // The caret in the box decides where the line goes; a selection elsewhere on the page (words picked in an answer, or find-in-page) does not move it.
+        const sel = document.getSelection();
+        const inBox = !!box && box === document.activeElement && (!sel || !sel.rangeCount || sel.containsNode(box, false));
+        const caret = inBox ? box.selectionStart : draft.length;
+        clear?.();
+        if (!inlineQuotes) { addQuote(id, text, messageId, role); return; }
+        const line = inlineQuoteLine(tr(role === 'user' ? 'Quoting you' : 'Quoting the assistant'), text);
+        if (!line || !composer) return;
+        const next = insertInlineQuote(draft, caret, line);
+        composer.setDraft(next.draft);
+        requestAnimationFrame(() => {
+            const el = textarea.current;
+            if (!el) return;
+            el.focus({ preventScroll: true });
+            el.setSelectionRange(next.caret, next.caret);
+        });
+    };
     const handlers = {
         onEditPrompt: editPrompt,
         onFiles: () => selectPreview(FILES_ID),
@@ -479,6 +521,7 @@ export function ChatScreen() {
         onOpenFile: openInlineFile,
         onOpenFolder: openInlineFolder,
         onRequestBranch: requestBranch,
+        onQuote: toggleQuotes,
     };
     const latestHandlers = useRef(handlers);
     latestHandlers.current = handlers;
@@ -505,6 +548,25 @@ export function ChatScreen() {
         const botClearance = parseFloat(el.closest<HTMLElement>('.chatcol')?.style.getPropertyValue('--st-composer-clearance') ?? '') || 24;
         return mr.bottom < vr.top + topPad + 20 ? 'up' : mr.top > vr.bottom - botClearance ? 'down' : null;
     };
+    const promptOffsetRef = useRef(promptOffset);
+    promptOffsetRef.current = promptOffset;
+    const pageNewerRef = useRef(page.newer);
+    pageNewerRef.current = page.newer;
+    // Coalesce scroll/pill geometry reads to at most once per animation frame (#11893).
+    const scrollStateFrame = useRef(0);
+    const scheduleScrollState = useCallback(() => {
+        if (scrollStateFrame.current)
+            return;
+        scrollStateFrame.current = requestAnimationFrame(() => {
+            scrollStateFrame.current = 0;
+            const el = scroller.current;
+            if (!el)
+                return;
+            setAwayFromBottom(pageNewerRef.current || distanceFromBottom(el) > PILL_DISTANCE);
+            setLastPromptOff(promptOffsetRef.current(el));
+        });
+    }, []);
+    useEffect(() => () => { if (scrollStateFrame.current) cancelAnimationFrame(scrollStateFrame.current); }, []);
     /* A reply that ends while the reader is further up stops arriving out of sight: the pill pulses once, on opacity alone. */
     const [justFinished, setJustFinished] = useState(false);
     const wasStreaming = useRef(false);
@@ -565,7 +627,7 @@ export function ChatScreen() {
                 el.scrollTop = el.scrollHeight;
             else
                 setAwayFromBottom(page.newer || distanceFromBottom(el) > PILL_DISTANCE);
-            setLastPromptOff(promptOffset(el));
+            scheduleScrollState();
         });
         ro.observe(inner);
         // The scroller shrinks when a question appears above the message box: keep the end in view then too.
@@ -590,8 +652,8 @@ export function ChatScreen() {
         if (!sent) letGo(el);
         if (sent || (pinned.current && !page.newer))
             scrollToLatest();
-        setLastPromptOff(promptOffset(el));
-    }, [session?.messages.length, session?.messages.at(-1)?.content, scrollToLatest]);
+        scheduleScrollState();
+    }, [session?.messages.length, session?.messages.at(-1)?.content, scrollToLatest, scheduleScrollState]);
     // Coming back to a conversation shows the place where it was left.
     useEffect(() => {
         const el = scroller.current;
@@ -846,6 +908,88 @@ export function ChatScreen() {
               <Btn icon="new-chat" onClick={() => go('chat', newSession().id)}>{tr('New chat')}</Btn></div>
         </section></>;
     }
+    const scrollToFindMatch = useCallback((range: Range | undefined) => {
+        if (!range) return;
+        pinned.current = false;
+        const container = scroller.current;
+        const rect = range.getBoundingClientRect();
+        if (container && (rect.width || rect.height)) {
+            const box = container.getBoundingClientRect();
+            const targetTop = container.scrollTop + (rect.top - box.top) - Math.max(48, (box.height - rect.height) / 2);
+            container.scrollTo({ top: Math.max(0, targetTop), behavior: scrollBehavior() });
+            return;
+        }
+        const host = range.startContainer instanceof Element ? range.startContainer : range.startContainer.parentElement;
+        host?.scrollIntoView({ block: 'center', behavior: scrollBehavior() });
+    }, []);
+    const closeFind = useCallback(() => {
+        setFindOpen(false);
+        setFindTotal(0);
+        setFindIndex(0);
+        findRangesRef.current = [];
+        clearFindHighlights();
+    }, []);
+    const navigateFind = useCallback((delta: number) => {
+        const ranges = findRangesRef.current;
+        if (!ranges.length) return;
+        setFindIndex(prev => {
+            const next = wrapIndex(prev, delta, ranges.length);
+            applyFindHighlights(ranges, next);
+            scrollToFindMatch(ranges[next]);
+            return next;
+        });
+    }, [scrollToFindMatch]);
+    useEffect(() => {
+        const openFind = () => {
+            if (page.older || page.newer) page.shift('all', false);
+            setFindOpen(true);
+            requestAnimationFrame(() => {
+                findInputRef.current?.focus();
+                findInputRef.current?.select();
+            });
+        };
+        window.addEventListener(FIND_EVENT, openFind);
+        return () => window.removeEventListener(FIND_EVENT, openFind);
+    }, [page.older, page.newer, page.shift]);
+    useEffect(() => {
+        if (!findOpen) {
+            clearFindHighlights();
+            findRangesRef.current = [];
+            return;
+        }
+        const root = chatInnerRef.current;
+        if (!root) return;
+        const trimmed = findQuery.trim();
+        let raf = 0;
+        const recompute = (jumpFirst: boolean) => {
+            const ranges = trimmed ? findChatMatches(root, trimmed) : [];
+            findRangesRef.current = ranges;
+            setFindTotal(ranges.length);
+            setFindIndex(prev => {
+                const next = !ranges.length ? 0 : jumpFirst ? 0 : Math.min(prev, ranges.length - 1);
+                applyFindHighlights(ranges, ranges.length ? next : -1);
+                if (jumpFirst && ranges[next]) scrollToFindMatch(ranges[next]);
+                return next;
+            });
+        };
+        recompute(true);
+        const schedule = () => {
+            if (raf) return;
+            raf = requestAnimationFrame(() => {
+                raf = 0;
+                recompute(false);
+            });
+        };
+        const observer = new MutationObserver(schedule);
+        observer.observe(root, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['open', 'hidden'] });
+        root.addEventListener('toggle', schedule, true);
+        return () => {
+            if (raf) cancelAnimationFrame(raf);
+            observer.disconnect();
+            root.removeEventListener('toggle', schedule, true);
+        };
+    }, [findOpen, findQuery, session?.id, session?.messages.length, scrollToFindMatch]);
+    useEffect(() => () => clearFindHighlights(), []);
     const toolbar = <ChatToolbar key="toolbar" languageChoice={blank && welcome} performance={performance} chooseChatFolder={chooseFolder} fileCount={files.length} fileSummary={fileSummary} onPauseForUpdate={pauseForUpdate} onResumeAfterUpdate={resumeAfterUpdate}
         previewWidth={paneWidth} extraTabs={extraTabs} session={session} items={previewTabs} onCloseTab={closeTab} selected={modelSheet ? null : resolvedPreview} onSelect={selectPreview} onClose={closePanel} inline={inlinePreview} expanded={expanded} onExpand={() => setExpanded(v => !v)}/>;
     const composer = <Composer key="composer" blank={blank} welcome={welcome} chooseFolder={chooseFolder} composerRef={composerRef} loaded={!!loaded} streaming={streaming} onSubmit={submit} session={session} onPreview={openPreview} textareaRef={textarea}/>;
@@ -860,7 +1004,7 @@ export function ChatScreen() {
          <DropZone className="chatcol">
           <div className="main__body chat" ref={scroller}>
             {toLatest}
-            <div className="chat__inner">
+            <div className="chat__inner" ref={chatInnerRef}>
             </div>
           </div>
           {composer}
@@ -872,12 +1016,23 @@ export function ChatScreen() {
       </>);
     }
     return (<>
-      {selection && session ? <button type="button" className="quote-selection" style={{ left: selection.x, top: selection.y }} onMouseDown={e => e.preventDefault()} onClick={() => { addQuote(session.id, selection.text, selection.messageId, selection.role); window.getSelection()?.removeAllRanges(); setSelection(null); }}>{tr("Quote")}</button> : null}
+      {selection && session ? <button type="button" className="quote-selection" style={{ left: selection.x, top: selection.y }} onMouseDown={e => e.preventDefault()} onClick={() => toggleQuotes(selection.text, selection.messageId, selection.role, () => { window.getSelection()?.removeAllRanges(); setSelection(null); })}>{tr("Quote")}</button> : null}
       {toolbar}
 
       {/* The composer belongs to the column of the conversation: over the whole window it would sit underneath an open panel. */}
       <div key="split" {...split}>
         <DropZone className="chatcol">
+          <FindBar
+            open={findOpen}
+            query={findQuery}
+            total={findTotal}
+            current={findIndex}
+            inputRef={findInputRef}
+            onQuery={setFindQuery}
+            onNext={() => navigateFind(1)}
+            onPrev={() => navigateFind(-1)}
+            onClose={closeFind}
+          />
           <div className="main__body chat" ref={scroller} onScroll={(e) => {
             const el = e.currentTarget;
             // With some slack: the estimated height moves while turns are drawn, and the pill would flicker.
@@ -886,8 +1041,7 @@ export function ChatScreen() {
             page.remember();
             if (distance <= FOLLOW_SLACK && pinned.current) scrollPositions.current.delete(session.id);
             else scrollPositions.current.set(session.id, el.scrollTop);
-            setAwayFromBottom(page.newer || distance > PILL_DISTANCE);
-            setLastPromptOff(promptOffset(el));
+            scheduleScrollState();
         }} onWheel={(e) => {
             readerInput.current = Date.now();
             if (wheelLeavesBottom(e.deltaY) && e.currentTarget.scrollTop > 0) pinned.current = false;
@@ -897,7 +1051,7 @@ export function ChatScreen() {
             if (KEYS_UP.has(e.key) && e.target === e.currentTarget && e.currentTarget.scrollTop > 0) pinned.current = false;
         }}>
 
-            <div className="chat__inner">
+            <div className="chat__inner" ref={chatInnerRef}>
               {page.older && <div className="chat-page">
                 <button type="button" onClick={e => page.shift(-page.olderRows, e.detail === 0)}><Icon name="arrow-up" size={14}/>{tr('Show earlier messages')}</button>
                 <button type="button" onClick={e => page.shift('all', e.detail === 0)}>{tr('Show all {0} messages', [messageCount])}</button>
@@ -1570,7 +1724,7 @@ function Composer({ blank, welcome, chooseFolder, composerRef, loaded, streaming
     </div>);
 }
 const Message = memo(MessageView);
-function MessageView({ message, branchDisabled, onReviewDraft, planApproval, retrySummary, isLast, onInspect, inspecting, onFiles, onEditPrompt, onPreview, onClosePreview, onOpenLink, onOpenFile, onOpenFolder, onRequestBranch, onOpenTimeSkip, timeSkipRun, }: {
+function MessageView({ message, branchDisabled, onReviewDraft, planApproval, retrySummary, isLast, onInspect, inspecting, onFiles, onEditPrompt, onPreview, onClosePreview, onOpenLink, onOpenFile, onOpenFolder, onRequestBranch, onOpenTimeSkip, onQuote, timeSkipRun, }: {
     message: ChatMessage;
     branchDisabled: boolean;
     onReviewDraft: (text: string) => void;
@@ -1588,6 +1742,7 @@ function MessageView({ message, branchDisabled, onReviewDraft, planApproval, ret
     onOpenFolder: (filePath: string, dirPath: string) => void;
     onRequestBranch: (messageId: string) => void;
     onOpenTimeSkip: (id: string) => void;
+    onQuote: (text: string, messageId: string, role: 'user' | 'assistant') => void;
     timeSkipRun?: TimeSkipRun;
 }) {
     const timeSkipDone = !!timeSkipRun?.completedAt, timeSkipReal = !!timeSkipRun?.job;
@@ -1635,7 +1790,7 @@ function MessageView({ message, branchDisabled, onReviewDraft, planApproval, ret
                 if (prompt !== null)
                     onEditPrompt();
             }}/>
-            {displayText && <IconBtn name="quote" title={tr("Quote")} onClick={() => activeSession && addQuote(activeSession, displayText, m.id, 'user')}/>}
+            {displayText && <IconBtn name="quote" title={tr("Quote")} onClick={() => onQuote(displayText, m.id, 'user')}/>}
             <IconBtn name="branch" title={tr("Branch from here")} disabled={branchDisabled} onClick={() => onRequestBranch(m.id)}/>
           </span>
         </div>
@@ -1647,11 +1802,10 @@ function MessageView({ message, branchDisabled, onReviewDraft, planApproval, ret
     const toolRows = m.tools?.filter(t => t.state !== 'proposed' && (t.name !== 'todo_write' || t.state === 'error') && shownToolCard(t, grouped, hideFailedTools)) ?? [];
     const hasStage = !!stageSummary && !planCard && !m.timeSkipId;
     const outsideStageTool = (t: ToolCall) => !hasStage || (!!m.streaming && (t.state === 'denied' || !!t.background));
-    const lastBlockIsText = grouped && m.blocks?.at(-1)?.kind === 'text';
-    // Keep one consistent block partitioning across live streaming and completion so intermediate steps
-    // stay inside StageChecklist instead of flashing open in the bubble and suddenly disappearing on done.
-    const finalBlock = hasStage && lastBlockIsText ? m.blocks!.length - 1 : -1;
-    const stagePriorBlocks = hasStage && grouped ? (finalBlock >= 0 ? m.blocks!.slice(0, finalBlock) : m.blocks!) : [];
+    // Partition grouped blocks between StageChecklist and the visible reply bubble (#12726, #12511, #12507):
+    // keeps intermediate work folded while streaming, and ensures finished replies always render their
+    // final text outside the collapsed checklist even when followed by a file sweep, tool group, or notice.
+    const { stage: stagePriorBlocks, answer: stageAnswerBlocks } = grouped ? partitionStageBlocks(m, hasStage) : { stage: [], answer: [] };
     const split = hasStage && !grouped && m.finalTextAt && m.content.slice(m.finalTextAt).trim() ? m.finalTextAt : 0;
     const activeDraftTargets = m.streaming && m.drafts?.length
         ? new Set(m.drafts.map(d => (d.target ?? '').split(/[\\/]/).filter(Boolean).at(-1)?.toLowerCase()).filter(Boolean))
@@ -1667,7 +1821,8 @@ function MessageView({ message, branchDisabled, onReviewDraft, planApproval, ret
     const renderBlock = (b: NonNullable<ChatMessage['blocks']>[number], i: number) => b.kind === 'group'
         ? <ActivityLine key={b.id} group={b} sessionId={sessionId} onPreview={onPreview}/>
         : <Markdown key={i} incomplete={recoverable} text={b.text} {...links} previewId={`${m.id}-b${i}`} onPreview={onPreview} onClosePreview={onClosePreview}/>;
-    const hasVisibleBlocks = grouped && !planCard && !m.timeSkipId && (hasStage ? finalBlock >= 0 : visibleUngroupedBlocks.length > 0);
+    const fallbackAnswerText = grouped && !planCard && !m.timeSkipId && hasStage && !m.streaming && stageAnswerBlocks.length === 0 ? answerText.trim() : '';
+    const hasVisibleBlocks = grouped && !planCard && !m.timeSkipId && (hasStage ? (stageAnswerBlocks.length > 0 || !!fallbackAnswerText) : visibleUngroupedBlocks.length > 0);
     const hasVisibleMarkdown = !!m.content && !planCard && !grouped;
     const hasWorkLogRow = !stageSummary && !waiting && !m.reasoning && !!workLog && hasMeaningfulWorkSteps(workLog.steps);
     if (m.unsent && activeSession) return <UnsentMessage owner={activeSession} messageId={m.id} last={isLast} onReview={onReviewDraft}/>;
@@ -1680,7 +1835,7 @@ function MessageView({ message, branchDisabled, onReviewDraft, planApproval, ret
         <StageChecklist summary={stageSummary} streaming={!!m.streaming}
           startedAt={m.streaming ? (Date.parse(m.at) || undefined) : undefined}
           finishedDurationMs={!m.streaming ? (m.durationMs ?? workLog?.totalDurationMs) : undefined}>
-          {stagePriorBlocks.length > 0 && stagePriorBlocks.map(renderBlock)}
+          {stagePriorBlocks.length > 0 && stagePriorBlocks.map(({ block, index }) => renderBlock(block, index))}
           {split > 0 && <Markdown text={m.content.slice(0, split)} onOpenLink={onOpenLink} imageSession={activeSession}/>}
           {toolRows.filter(t => !outsideStageTool(t) && (t.state === 'error' || t.state === 'denied' || t.unsure || !!t.background)).map(t => <ToolCard key={t.id} tool={t}/>)}
         </StageChecklist>}
@@ -1701,7 +1856,13 @@ function MessageView({ message, branchDisabled, onReviewDraft, planApproval, ret
         {m.error && !m.planRun && (failedRemote || !recoverable) && (failedRemote ? <RemoteFailure message={m}/> : isLast ? <ErrorNotice message={m.error} detail={m.errorDetail} {...contextRecovery(m.errorCode, chatMode)}/> :
             <ErrorNotice message={m.error} detail={m.errorDetail}/>)}
         {!stageSummary && !waiting && !m.reasoning && workLog && hasMeaningfulWorkSteps(workLog.steps) ? <details className="activity-history"><summary className="worklog-summary" data-live={m.streaming || undefined}><span className="worklog-summary__label">{tr('Work log')}</span>{workLog.totalDurationMs >= 500 ? <span className="worklog-summary__time">{formatStepDuration(workLog.totalDurationMs)}</span> : null}<Icon name="chevron" size={12} className="worklog-summary__chev"/><span className="worklog-summary__count">{tr(workLog.steps.length === 1 ? '1 step' : '{0} steps', [workLog.steps.length])}</span></summary><ol className="worklog-list">{workLog.steps.map(step => <li key={step.key} className="worklog-step" data-kind={step.kind} data-live={step.live || undefined}><span className="worklog-step__dot" aria-hidden="true"><Icon name={step.icon} size={12}/></span><span className="worklog-step__body"><span className="worklog-step__title">{stepWords(step)}</span>{step.badge ? <span className="worklog-step__badge">{tr(step.badge)}</span> : null}</span>{step.durationMs ? <span className="worklog-step__dur">{formatStepDuration(step.durationMs)}</span> : null}</li>)}</ol></details> : null}
-        {grouped && !planCard && !m.timeSkipId && (hasStage ? (finalBlock >= 0 ? renderBlock(m.blocks![finalBlock], finalBlock) : null) : visibleUngroupedBlocks.map(renderBlock))}
+        {grouped && !planCard && !m.timeSkipId && (hasStage
+          ? (stageAnswerBlocks.length > 0
+              ? stageAnswerBlocks.map(({ block, index }) => renderBlock(block, index))
+              : fallbackAnswerText
+                ? <Markdown incomplete={recoverable || !!m.error} text={answerText} {...links} previewId={m.id} onPreview={onPreview} onClosePreview={onClosePreview}/>
+                : null)
+          : visibleUngroupedBlocks.map(renderBlock))}
         {m.content && !planCard && !grouped ? <Markdown incomplete={recoverable || !!m.error} text={m.timeSkipId && !timeSkipReal ? hostLive ? tr('This was a sample run made while the app could not reach its host.') : timeSkipDone ? tr('The result is ready. Switch between Original and Updated, or compare them side by side. This example uses sample outputs and simulated checks.') : tr('Revising the saved draft. Follow the result in the sidebar. This example uses sample outputs and simulated checks.') : split ? m.content.slice(split) : m.content} {...links} previewId={m.id} onPreview={onPreview} onClosePreview={onClosePreview}/> : null}
         {/* what the model is writing right now: name, growing size and (when not cycling multi-step tools) the last lines */}
         {m.streaming && m.drafts?.length && !planCard ? <DraftLines drafts={m.drafts} sessionId={sessionId} onPreview={onPreview} compact={hasStage || !!m.reasoning}/> : null}
@@ -1742,7 +1903,7 @@ function MessageView({ message, branchDisabled, onReviewDraft, planApproval, ret
             {!hasRecovery && !(m.planRun && m.error) && (m.error || m.stopped ? <Btn icon="refresh" size="sm" disabled={streaming} onClick={() => void retryLast(m.id)}>{tr(retryLabel)}</Btn> :
                 <IconBtn name="refresh" title={tr(retryLabel)} size={16} disabled={streaming} onClick={() => void retryLast(m.id)}/>)}
             {answerText && <>
-                <IconBtn name="quote" title={tr("Quote")} size={16} onClick={() => activeSession && addQuote(activeSession, answerText, m.id, 'assistant')}/>
+                <IconBtn name="quote" title={tr("Quote")} size={16} onClick={() => onQuote(answerText, m.id, 'assistant')}/>
                 <IconBtn name="branch" title={tr("Branch from here")} size={16} disabled={branchDisabled} onClick={() => onRequestBranch(m.id)}/>
             </>}
           </span>

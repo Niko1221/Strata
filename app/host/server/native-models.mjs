@@ -15,7 +15,7 @@ export function nativeModelEntries(instances) {
       id: i.apiModelId,
       object: 'model',
       owned_by: 'strata',
-      status: { value: 'loaded' },
+      status: { value: (i.metrics?.live?.state === 'unloaded' || i.phase === 'unloaded') ? 'unloaded' : 'loaded' },
       architecture: { input_modalities: i.vision ? ['text', 'image'] : ['text'], output_modalities: ['text'] },
       ...(n_ctx ? { context_length: n_ctx } : {}),
       meta: { instanceId: i.id, gpus: i.gpus, label: i.label, aliases: i.aliases, ...(n_ctx ? { n_ctx } : {}) },

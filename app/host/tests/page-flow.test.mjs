@@ -347,7 +347,7 @@ test('a chat is named after the words of the person, not after the text of a fil
   const { createElement } = document, names = []; t.after(() => { document.createElement = createElement; });
   document.createElement = tag => Object.assign(createElement(tag), { click() { names.push(this.download); } });
   for (const title of ['家計簿を作る', 'Übersicht für Bücher', 'a/b: "c"?', '???']) { w.renameSession(id, title); w.exportConversation(); }
-  assert.deepEqual(names, ['家計簿を作る.md', 'Übersicht für Bücher.md', 'a b c.md', 'Chat.md']);
+  assert.deepEqual(names, ['家計簿を作る.md', 'Übersicht-für-Bücher.md', 'a-b-c.md', 'chat.md']);
 });
 
 test('in German: the age of a chat in the list and in the search, and the steps of an answer right after a change of the language', async t => {

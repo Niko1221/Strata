@@ -29,6 +29,7 @@ import os
 import subprocess
 import sys
 import threading
+import urllib.parse
 from pathlib import Path
 
 #: Where the feed is read when nothing else is set: the files of the latest GitHub release of Niko1221/Strata (the same folder the
@@ -199,14 +200,34 @@ def _feed_source(a, root: Path) -> str:
     return feed_plan(a, root)[0]
 
 
+def _is_pinned_project_release_feed(source: str) -> bool:
+    """True when `source` points to a tag-specific upstream GitHub release feed URL
+    (e.g. `https://github.com/Niko1221/Strata/releases/download/v0.2.41/strata-feed.json`).
+    Reusing such a remembered URL in automatic mode locks future checks to that old release (#12388)."""
+    try:
+        parsed = urllib.parse.urlparse(source)
+    except ValueError:
+        return False
+    if parsed.scheme.lower() != "https" or (parsed.hostname or "").lower() != "github.com":
+        return False
+    parts = [p for p in parsed.path.split("/") if p]
+    return (
+        len(parts) >= 6
+        and parts[0].lower() == "niko1221"
+        and parts[1].lower() == "strata"
+        and parts[2].lower() == "releases"
+        and parts[3].lower() == "download"
+    )
+
+
 def _may_be_remembered(source) -> bool:
     """Only an https address that is NOT a version-specific official GitHub release feed (#12388) is carried over to
     later runs. A loopback address or a folder is what a test of an update feed uses, and a version-pinned
     `.../releases/download/v.../strata-feed*.json` would trap automatic checks on an older release forever."""
-    if not (isinstance(source, str) and source.lower().startswith("https://")):
+    if not isinstance(source, str) or not source.lower().startswith("https://"):
         return False
     from tools import download_source as ds
-    return not ds.is_pinned_official_release_feed(source)
+    return not (_is_pinned_project_release_feed(source) or ds.is_pinned_official_release_feed(source))
 
 
 def _source_version() -> str | None:

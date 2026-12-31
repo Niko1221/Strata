@@ -23,7 +23,7 @@ import { setArchived } from './strata-runtime.mjs';
 import { GatewayClient } from './gateway-client.mjs';
 import { keysIn } from './check-runner.mjs';
 import { serveGoals } from './goal-link.mjs';
-import { HarnessProcess, resolveHarness, redact, stopStaleAgent, settleStaleAgent, confirmedOffline } from './harness-runtime.mjs';
+import { HarnessProcess, resolveHarness, redact, removeRecordFile, stopStaleAgent, settleStaleAgent, confirmedOffline } from './harness-runtime.mjs';
 import { StatusReporter } from './status.mjs';
 import { shippedCatalog } from './shipped-models.mjs';
 import { checkRuleFiles } from './rule-files.mjs';
@@ -3585,11 +3585,10 @@ export function createAgentBridge({ dataDir, lifecycle = () => null, componentsD
         const entry = projector.tools.get(callId);
         if (!entry || entry.seq < seq || entry.card.state === 'proposed') break;
         if (entry.seq !== seq || entry.claimed || entry.card.name !== name || entry.card.state !== 'running') return null;
-        // A broad tool policy never grants consent to write durable memory.
-        // Consume only the arguments of the exact one-time approval, never
-        // a second copy supplied by the MCP transport.
+        // Consume only the arguments of the exact tool event, never a second copy supplied by the MCP transport.
+        // Manual mode requires explicit card approval; Auto (bypass) mode permits workspace memory mutations (#12384, #12749).
         const mutatesMemory = name === 'mcp__strata-memory__memory_remember' || name === 'mcp__strata-memory__memory_forget';
-        if (mutatesMemory && !entry.card.approved) break;
+        if (mutatesMemory && !entry.card.approved && turn.mode !== 'bypass') break;
         entry.claimed = true;
         return {
           ...(mutatesMemory ? { memoryArgs: entry.card.args ?? {} } : {}),
@@ -3690,7 +3689,7 @@ export function createAgentBridge({ dataDir, lifecycle = () => null, componentsD
     try { await preparation; } catch { /* a stop that was never confirmed ends here too */ }
     updatePaused = false;
     preparation = undefined;
-    try { rmSync(pauseMarker, { force: true }); } catch (e) { log(`agent · the update pause marker could not be removed: ${e?.message ?? e}`); }
+    try { removeRecordFile(pauseMarker); } catch (e) { log(`agent · the update pause marker could not be removed: ${e?.message ?? e}`); }
     // A turn that ended in the pause settles now (armSettle did nothing then).
     for (const c of chats.values()) if (c.turn && !c.turn.finished && !c.turn.parentOpen) c.turn.rearm?.();
     log('agent · work resumed: the update did not restart Strata');
@@ -3950,11 +3949,12 @@ export function withEarlierConversation(history, message, window = 0) {
 
 /** Local routes precede network providers in the profile and its key table. */
 export function activeLocalTarget(profile, key, instances) {
-  const index = profile.routes.findIndex(r => r.kind === 'local' &&
-    (r.route === key || Object.values(r.shaped ?? {}).includes(key)));
+  const localRoutes = profile.routes.filter(r => r.kind === 'local');
+  const index = localRoutes.findIndex(r =>
+    r.route === key || Object.values(r.shaped ?? {}).includes(key));
   if (index < 0) return null;
-  const route = profile.routes[index];
-  const base = profile.shapeTargets[route.shaped?.[0]];
+  const route = localRoutes[index];
+  const base = profile.shapeTargets[key] ?? profile.shapeTargets[route.shaped?.[0]];
   if (!base) return null;
   const live = instances.find(i => i.id === route.instanceId);
   return live && live.modelId === route.modelId && live.baseUrl === base &&

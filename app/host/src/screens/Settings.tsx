@@ -18,7 +18,7 @@ import { AboutVersions, SettingsUpdates } from '../components/SettingsUpdates';
 import { NativeOperations } from '../components/NativeOperations';
 import { FontChoice } from '../components/FontChoice';
 import { ElectricityPrice } from '../components/ElectricityPrice';
-import { ApprovalNotifySetting, AutoChatTitleSetting, AutoLoadModelSetting, AutoStartSetting, AutoUpdateCheckSetting, DoneSoundSetting, GoalEngineSetting, GoalNightSetting, HideFailedToolsSetting, NumberQuotesSetting, PortSetting, MinimizeSetting, StartMinimizedSetting, TraySetting, WindowDrawingSetting, useGoalEngine, useGoalNight, useShellState } from '../components/ShellSettings';
+import { ApprovalNotifySetting, AutoChatTitleSetting, AutoLoadModelSetting, AutoStartSetting, AutoUpdateCheckSetting, DoneSoundSetting, GoalEngineSetting, GoalNightSetting, HideFailedToolsSetting, InlineQuotesSetting, NumberQuotesSetting, PortSetting, MinimizeSetting, StartMinimizedSetting, TraySetting, WindowDrawingSetting, useGoalEngine, useGoalNight, useShellState } from '../components/ShellSettings';
 import { ModelPortSetting } from '../components/ModelPortSetting';
 import { DownloadSourceSetting } from '../components/DownloadSourceSetting';
 import { PromptCacheSpreadSetting } from '../components/PromptCacheSpreadSetting';
@@ -26,6 +26,7 @@ import { CompactionSetting } from '../components/CompactionSetting';
 import { ContextOptimizerSetting } from '../components/ContextOptimizerSetting';
 import { RamReserveSetting } from '../components/RamReserveSetting';
 import { HelperLimitSetting } from '../components/HelperLimitSetting';
+import { TaskLimitSetting } from '../components/TaskLimitSetting';
 import { ChatDefaultsSetting } from '../components/ChatDefaultsSetting';
 import { LANGUAGES } from '../lib/i18n';
 import { setLanguage, setWhileBusy } from '../lib/store';
@@ -133,6 +134,7 @@ function SettingsView() {
         { section: 'Local models', label: 'Download source', hint: 'Automatic checks available sources for model downloads and Strata updates.', aliases: 'modelscope hugging face huggingface mirror hf-mirror update feed download china russia eu speed slow source', control: <DownloadSourceSetting /> },
         { section: 'Local models', label: 'Model server port', hint: 'The starting port local model servers use (default 18500). Leave empty for automatic; Strata avoids probing port 8080 so it does not conflict with other local apps such as Spring Boot. Applies the next time a model loads.', aliases: '8080 18500 spring boot port conflict engine model server localhost api', advanced: true, control: <ModelPortSetting /> },
         { section: 'All chats', label: 'Number quotes', hint: 'When one message quotes several passages, each gets a number and says who wrote it, so the assistant can tell them apart. Start a line with [1] or [2] to answer one of them.', aliases: 'quote quoting numbered reference passages', advanced: true, control: <NumberQuotesSetting /> },
+        { section: 'All chats', label: 'Inline quotes', hint: 'Each press of Quote writes one passage into the message box itself, on a line of its own, and you answer right after the arrow. Every passage sits above its own answer. The message goes out exactly as you typed it. Off keeps the quote card above the box.', aliases: 'quote quoting inline passage arrow answer reply box lines continuous', advanced: true, control: <InlineQuotesSetting /> },
         { section: 'All chats', label: 'Hide failed steps', hint: 'A step the assistant tried that did not work, such as a page that would not open, is left out of the conversation. The assistant still sees the error and can try again. A step that was refused, or that needs your answer, is always shown.', aliases: 'tool call failed error row cross red hide steps noise', advanced: true, control: <HideFailedToolsSetting /> },
         { section: 'All chats', label: 'Your rules', hint: 'Rules the assistant follows in every chat, for example "Answer in German" or "Keep answers short". New answers use them right away.', aliases: 'instructions system prompt agents.md custom global always reply language', control: <UserRulesSetting /> },
         { section: 'General', label: 'Electricity price', hint: 'Price of one kilowatt-hour. The Monitor then shows what your graphics card has cost since Strata started. Leave it empty to hide the cost.', aliases: 'cost power energy kwh currency money', advanced: true, control: <ElectricityPrice /> },
@@ -140,6 +142,7 @@ function SettingsView() {
         { section: 'Chat context', label: 'Spread prompt cache checkpoints', hint: 'Passes --prompt-cache-spread to local models so saved checkpoints thin out back through long conversations instead of clustering at the end. Uses the same RAM and cuts compaction re-read time on hybrid models. Applies the next time a model loads.', aliases: 'prompt cache spread compaction hybrid gyro prefill checkpoints memory', advanced: true, control: <PromptCacheSpreadSetting /> },
         { section: 'Chat context', label: 'Context Optimizer (experimental)', hint: 'Let a small local model select excerpts from older assistant messages and tool results when the coding assistant makes room. Off by default. Standard summarization takes over if the selection fails.', aliases: 'compaction context window history memory local model', advanced: true, control: <ContextOptimizerSetting /> },
         { section: 'System RAM', label: 'RAM to keep free (GiB) (experimental)', hint: 'Keep system RAM available when loading local models. Applies to all profiles the next time they load.', aliases: 'ram headroom free memory model weights cache keep reserve', control: <RamReserveSetting /> },
+        { section: 'General', label: 'Scheduled task time limit', hint: 'Default limit for one scheduled task run. Individual tasks can override this in their schedule.', aliases: 'task scheduled run limit timeout duration minutes hours no limit', control: <TaskLimitSetting /> },
         { section: 'General', label: 'Helper time limit', hint: 'Stops a helper that keeps working longer than this. Off lets helpers run as long as they need.', aliases: 'helper subagent agent time limit timeout stop long running minutes hours', advanced: true, control: <HelperLimitSetting /> },
         { section: 'Appearance', label: 'Theme', hint: 'System follows your computer by default.', aliases: 'theme light dark system automatic', control: <div className="settings-theme">
             <Seg value={prefs.theme} ariaLabel={tr("Theme")} options={[

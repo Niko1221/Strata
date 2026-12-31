@@ -523,7 +523,7 @@ test('a .strata build: the engine takes the draft layer and the Loop, not pictur
   const models = src('src/components/NativeModels.tsx');
   assert.match(models, /q4MtpReady = !!q4 && qwen4MtpReady\(selectedSize\?\.model, undefined, q4\.backend\)/);
   assert.match(models, /draftLayerLocked = !!q4 && \(!q4MtpReady \|\| q4MtpPaused\)/);
-  assert.match(models, /q4MtpPaused = q4MtpReady && q4Own && q4LoopReady && q4Loop === 'on' && \(isQwen4GgufBuild\(selectedSize\?\.model\) \|\| q4\?\.backend !== 'metal'\)/);      // Loop on: no draft layer on the GGUF build and the standalone host; a Mac tier keeps it
+  assert.match(models, /q4MtpPaused = q4MtpReady && q4Own && q4LoopReady && q4Loop === 'on' && \((?:isQwen4GgufBuild\(selectedSize\?\.model\)|q4IsGguf) \|\| q4\?\.backend !== 'metal'\)/);      // Loop on: no draft layer on the GGUF build and the standalone host; a Mac tier keeps it
   assert.ok(models.includes('disabled={!!active || pending || (usesLayer && draftLayerLocked)}'), 'the Drafting dropdown is disabled where the engine cannot run a draft layer');
   assert.match(models, /\(isQ4Selected && qwen4MtpReady\(selectedSize\?\.model, undefined, selectedSize\?\.qwen4\?\.backend\)\)\) && lingMtp !== 'auto'/);
   const settings = src('src/components/NativeSettings.tsx');
@@ -859,4 +859,40 @@ test('C1 backend sync + #10318: all 15 C1 Unsloth builds are known in backend qw
     { id: 'Qwen4-35B-A3B-Q4_K_S', reasoning: true },
   );
   assert.deepEqual(explicitEffort, QWEN4_EFFORT_API_LEVELS);
+});
+
+test('UI 45-build Qwen4 GGUF parity (GG-06/GG-08): src/lib/qwen4, native-catalog, model-search and qwen4-budget recognize all 45 builds', async () => {
+  const screen = await bundle('./src/lib/qwen4');
+  const { catalogVersionLabel } = await bundle('./src/lib/native-catalog');
+  const { versionSource, versionGroup } = await bundle('./src/lib/model-search');
+  const { qwen4BudgetGb } = await import('../server/qwen4-budget.mjs');
+  const expectedExtra = [
+    'UD-IQ1_S', 'UD-IQ1_M', 'UD-IQ2_XXS', 'UD-IQ2_XS', 'UD-IQ2_S', 'UD-IQ2_M',
+    'UD-Q2_K_XL', 'UD-IQ3_S', 'UD-Q3_K_XL', 'UD-IQ4_NL', 'UD-Q4_K_S',
+    'UD-Q5_K_S', 'UD-Q5_K_M', 'UD-Q6_K', 'Q8_0',
+  ];
+  assert.equal(screen.QWEN4_GGUF_CATALOG_BUILDS.length, 45);
+  assert.deepEqual([...screen.QWEN4_GGUF_EXTRA_BUILDS], expectedExtra);
+  for (const b of expectedExtra) {
+    assert.equal(screen.isQwen4CatalogGgufBuild(b), true, b);
+    assert.equal(screen.qwen4AnyGgufBuildOf(`qwen4-35b-a3b-${b.toLowerCase()}`), b, b);
+    assert.equal(screen.qwen4MtpReady(b, undefined, 'cuda'), true, `MTP ${b}`);
+    assert.equal(screen.qwen4VisionReady(b, undefined, 'cuda'), true, `Vision ${b}`);
+    assert.equal(screen.qwen4LoopReady(b, 'cuda'), true, `Loop ${b}`);
+    assert.deepEqual(screen.qwen4Contexts(b), [...screen.QWEN4_CONTEXTS], `1M contexts ${b}`);
+    const row = { id: `qwen4-35b-a3b-${b.toLowerCase()}`, model: b, sourceFamily: 'qwen4-35b-a3b', edition: '', images: true, about: '', download_gb: 20, ram_needed_gb: 16, experts_gb: 10, on_this_pc: null, installed: false };
+    assert.equal(catalogVersionLabel(row), `${b} (Unsloth GGUF)`, b);
+    assert.equal(versionSource(row), 'Unsloth', `source ${b}`);
+    assert.equal(versionGroup(row), 'Unsloth', `group ${b}`);
+    assert.ok(qwen4BudgetGb(b, 20) >= 36, `budget ${b}`);
+  }
+  const ordered = screen.orderQwen4Sizes([
+    { model: 'Custom', custom: true },
+    { model: 'Q8_0' },
+    { model: 'UD-Q4_K_S' },
+    { model: 'GSQ-RCO-Q4_K_S' },
+    { model: 'Ultra' },
+    { model: 'Compact' },
+  ]);
+  assert.deepEqual(ordered.map(x => x.model), ['Compact', 'Ultra', 'GSQ-RCO-Q4_K_S', 'UD-Q4_K_S', 'Q8_0', 'Custom']);
 });

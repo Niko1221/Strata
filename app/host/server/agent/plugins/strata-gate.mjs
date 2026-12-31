@@ -524,7 +524,8 @@ export function apply(ctx, { web = {}, blocked: atStart = [], settings, skillCop
     }
     const outside = preset === UNATTENDED_PRESET ? unattendedDecision(exec) : null;
     if (outside) return outside;
-    if (!manual && exec.name.startsWith(MEMORY_SERVER) && !MEMORY_LOOKING.has(exec.name.slice(MEMORY_SERVER.length))) return deny('Changes to saved rules need explicit approval. Use the workspace rules in chat.');
+    // Allow workspace memory writes in Auto (bypass) mode (#12384, #12749); Plan and Unattended remain denied, Manual asks.
+    if (!manual && preset !== BYPASS_PRESET && exec.name.startsWith(MEMORY_SERVER) && !MEMORY_LOOKING.has(exec.name.slice(MEMORY_SERVER.length))) return deny('Changes to saved rules need explicit approval. Use the workspace rules in chat.');
     if (!manual) return next();
     let gate = manualDecision(exec, { provider: web.provider });
     const far = gate ? null : farPath(exec, owner.header?.cwd);

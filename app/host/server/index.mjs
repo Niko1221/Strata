@@ -15,7 +15,7 @@ import { resolvePython } from './python-resolver.mjs';
 import { chooseFolder, chooserUnavailable, typedFolder } from './folder-dialog.mjs';
 import { createLocalShare } from './local-share.mjs';
 import { workspaceBases } from './model-directory-default.mjs';
-import { createTaskService, nextRun, validateTask } from './tasks.mjs';
+import { createTaskService, nextRun, normalizeDefaultTaskTimeout, TASK_DEFAULT_LIMIT_CHOICES_MS, TASK_LIMIT_MS, validateTask } from './tasks.mjs';
 import { createAgentTaskRunner } from './agent/task-run.mjs';
 import { askModel, createGoalRunner } from './agent/goal-turn.mjs';
 import { sameGoal } from './agent/goal-view.mjs';
@@ -179,21 +179,36 @@ const resolveWorkspaceId = ws => {
 };
 onFileNotice(notice => { hub.send('file-notice', notice); return hub.size > 0; });   // no page is open yet: the first one asks (/api/file-notices)
 const server = http.createServer();
+let listenRetries = 0;
+const MAX_LISTEN_RETRIES = 8;
 server.on('error', error => {
   if (server.listening) { console.error(`[strata] ${error.message}`); return; }
-  console.error(`[strata] ${listenProblem(error, PORT, HOST)}`);
   if (error?.code === 'EADDRINUSE') {
     // A host that an earlier session left behind answers on this port: leave it running and exit with 0, then the shell attaches to it (desktop start_host).
+    // If no Strata host answers, retry listen briefly to ride out transient OS socket/probe races (#12475).
     void appHostAnswers(PORT, HOST).then(answers => {
       if (answers === 'own-window' && guard.strict) {   // its window has another secret, so a second window could change nothing
         console.error(`[strata] Strata is still running from before on port ${PORT}. Wait until it has stopped, or end it, then start Strata again.`);
         process.exit(1);
       }
-      if (answers) console.error(`[strata] A Strata host already answers on port ${PORT}: not starting a second one, the app attaches to it.`);
-      process.exit(answers ? 0 : 1);
+      if (answers) {
+        console.error(`[strata] ${listenProblem(error, PORT, HOST)}`);
+        console.error(`[strata] A Strata host already answers on port ${PORT}: not starting a second one, the app attaches to it.`);
+        process.exit(0);
+      }
+      if (listenRetries < MAX_LISTEN_RETRIES) {
+        listenRetries += 1;
+        const delayMs = 20 + Math.floor(Math.random() * 40) + listenRetries * 20;
+        console.warn(`[strata] Port ${PORT} transiently busy (attempt ${listenRetries}/${MAX_LISTEN_RETRIES}); retrying in ${delayMs}ms.`);
+        setTimeout(() => { if (!server.listening) server.listen(PORT, HOST); }, delayMs);
+        return;
+      }
+      console.error(`[strata] ${listenProblem(error, PORT, HOST)}`);
+      process.exit(1);
     });
     return;
   }
+  console.error(`[strata] ${listenProblem(error, PORT, HOST)}`);
   process.exit(1);
 });
 const startup = libraryStartup(server, { port: PORT, host: HOST, packaged: process.env.STRATA_PACKAGED === '1' });
@@ -1268,10 +1283,12 @@ const runAgentTask = createAgentTaskRunner({
     return connectionId && rest.length ? { connectionId, modelId: rest.join(':') } : null;
   },
 });
+const defaultTaskTimeoutMs = () => normalizeDefaultTaskTimeout(store.get().tasksDefaultTimeoutMs);
 const tasks = createTaskService({
   read: () => store.get().tasks ?? [],
   write: records => store.update({ tasks: records }),
   notify: notice => hub.send('task', notice),
+  defaultTimeoutMs: defaultTaskTimeoutMs,
   run: async (task, signal) => {
     if (agent.status().state !== 'unavailable') { const agentResult = await runAgentTask(task, signal); if (agentResult) return agentResult; }
     let text = '', failure = null, demo = !models.REAL, modelLabel = null;
@@ -2054,6 +2071,17 @@ async function api(req, res, path, method, url) {
     return send({ apply: result.apply });
   }
   if (is('GET', '/api/tasks')) return send({ tasks: tasks.list() });
+  if (is('GET', '/api/tasks/limit')) return send({ defaultTimeoutMs: defaultTaskTimeoutMs() });
+  if (is('POST', '/api/tasks/limit')) {
+    const body = await readBody(req);
+    const raw = body?.defaultTimeoutMs;
+    const next = raw === null || raw === undefined ? TASK_LIMIT_MS : Number(raw);
+    if (!TASK_DEFAULT_LIMIT_CHOICES_MS.includes(next)) {
+      return error(res, 400, 'defaultTimeoutMs must be 0 (no limit) or one of the supported minute/hour durations.');
+    }
+    store.update({ tasksDefaultTimeoutMs: next });
+    return send({ defaultTimeoutMs: next });
+  }
   // With the time zone rules of a saved schedule.
   if (is('GET', '/api/tasks/next')) {
     return answer(() => ({ nextRunAt: nextRun(validateTask({ title: 'Preview', prompt: 'Preview', ...Object.fromEntries(['frequency', 'at', 'weekday', 'timeZone'].map(k => [k, param(k)])) })) }), 400);
@@ -2202,7 +2230,13 @@ async function api(req, res, path, method, url) {
       throw err;
     }
   }
-  if (path === '/api/updates/check' && method === 'GET' && control?.updateCheck) return json(res, 200, updateReviews.register(await checkComponentUpdates({ control, appUpdater, appVersion: process.env.STRATA_APP_VERSION || null })));
+  if (path === '/api/updates/check' && method === 'GET' && control?.updateCheck) {
+    const report = updateReviews.register(await checkComponentUpdates({ control, appUpdater, appVersion: process.env.STRATA_APP_VERSION || null }));
+    if (report?.engine?.confirmedCurrent === true) {
+      native.reconcileEngineJobs?.({ checkedAt: report.checkedAt, engineCurrent: true });
+    }
+    return json(res, 200, report);
+  }
   if (path === '/api/updates/blocker' && method === 'GET') return json(res,200,{ reason: await updateBlocker() });
   if (path === '/api/updates/status' && method === 'GET') return json(res,200,await updateReviews.status());
   if (path === '/api/updates/stage' && method === 'POST') {
@@ -2384,6 +2418,15 @@ async function api(req, res, path, method, url) {
   }
   if (is('GET', '/api/serving')) return send(serving.state());
   if (is('PATCH', '/api/serving')) return send(serving.patch(await readBody(req)));
+  // #12197: Return the saved API key ONLY on explicit loopback click (never in GET /api/serving or /api/state).
+  if (is('POST', '/api/serving/key')) {
+    if (!serving.isLoopbackAddress(req.socket?.remoteAddress) || serving.foreignOrigin(req.headers?.origin)) {
+      return error(res, 403, 'API key copy is only available from this computer.');
+    }
+    const apiKey = serving.readApiKey();
+    if (!apiKey) return error(res, 404, 'No API key is set.');
+    return send({ apiKey });
+  }
   const cancelMatch = /^\/api\/serving\/requests\/([^/]+)\/cancel$/.exec(path);
   if (cancelMatch && method === 'POST') return send(serving.cancel(cancelMatch[1]));
 
@@ -2846,9 +2889,16 @@ async function api(req, res, path, method, url) {
   if (is('POST', '/api/file-notices')) return send({ notices: takeFileNotices() });
   if (path === '/api/shell/tray' && method === 'POST') {
     const b = await readBody(req);
+    const engineState = ['stopped', 'loading', 'running', 'error'].includes(b.engineState) ? b.engineState : 'stopped';
+    const rawModel = typeof b.engineModel === 'string' ? b.engineModel.trim() : '';
+    const engineModel = rawModel && !/[\\/]|\.\.|:\/\//.test(rawModel) ? rawModel.replace(/[\r\n\t\x00-\x1f]/g, '').slice(0, 48).trim() : '';
     const flags = typeof b.quit === 'string' ? { quit: b.quit.slice(0, 128) } : {
       latest: typeof b.latest === 'string' ? b.latest.slice(0, 200) : '',
       update: b.update === true ? '1' : '0', downloads: b.downloads === true ? '1' : '0',
+      engine_state: engineState,
+      engine_model: engineModel,
+      can_load_last: b.canLoadLast === true ? '1' : '0',
+      can_unload: b.canUnload === true ? '1' : '0',
     };
     const result = await appUi.tray(flags);
     if (result.action?.[0] === 'latest') {
@@ -2860,8 +2910,33 @@ async function api(req, res, path, method, url) {
   }
   if (path === '/api/shell/prefs' && method === 'POST') {
     const b = await readBody(req);
-    try { writeShellPrefs(b); } catch (e) { return error(res, 400, e.message); }
-    if ('autoStart' in (b ?? {}) && shellNotifier) void shellNotifier.setAutoStart(b.autoStart === true).catch(() => {});
+    const wantsAutoStart = Boolean(b && typeof b === 'object' && 'autoStart' in b);
+    const prevPrefs = wantsAutoStart ? readShellPrefs() : null;
+    if (wantsAutoStart) {
+      // Route login autostart through the active shell bridge (including dynamically registered Linux AppImage window bridge)
+      // and verify registration succeeded before persisting autoStart in shell-prefs.json (#12754).
+      const want = b.autoStart === true;
+      if (appUi.mode === 'window') {
+        let reg;
+        try { reg = await appUi.setAutoStart(want); }
+        catch (e) { return error(res, 500, e?.message || 'Could not update the login startup setting.'); }
+        if (reg?.available === false && shellNotifier) {
+          try { reg = await shellNotifier.setAutoStart(want); }
+          catch (e) { return error(res, 500, e?.message || 'Could not update the login startup setting.'); }
+        }
+        if (reg?.available === false) return error(res, 503, 'The desktop shell bridge is not ready yet. Try again in a moment.');
+        if (reg && reg.updated === false) return error(res, 500, reg.error || 'Could not update the login startup setting.');
+      } else if (shellNotifier) {
+        try {
+          const reg = await shellNotifier.setAutoStart(want);
+          if (reg && reg.updated === false) return error(res, 500, reg.error || 'Could not update the login startup setting.');
+        } catch (e) { return error(res, 500, e?.message || 'Could not update the login startup setting.'); }
+      }
+    }
+    try { writeShellPrefs(b); } catch (e) {
+      if (wantsAutoStart && prevPrefs && appUi.mode === 'window') void appUi.setAutoStart(prevPrefs.autoStart === true).catch(() => {});
+      return error(res, 400, e.message);
+    }
     return json(res, 200, await shellState());
   }
   if (is('POST', '/api/shell/notify')) {
@@ -3075,6 +3150,9 @@ async function api(req, res, path, method, url) {
         res.end();
         return;
       }
+      // Always notify when the Agent Harness is unavailable — even if the standalone visual browser
+      // handles a web prompt — so shell/hardware turns never appear silently bypassed (#12731).
+      res.write(`${JSON.stringify({ type: 'notice', code: 'agent-unavailable', message: `${capability.reason}`, ...(capability.detail ? { details: capability.detail } : {}) })}\n`);
       let priorArtifactHtml = null;
       try { priorArtifactHtml = ((await savedChat(chatId))?.messages ?? []).flatMap(m => m?.artifacts ?? []).findLast(a => a?.kind === 'website' && typeof a.content === 'string' && a.content.trim())?.content ?? null; } catch { /* none */ }
       const wantsVisual = visualBrowser.available().found && shouldUseVisualBrowser({
@@ -3159,7 +3237,6 @@ async function api(req, res, path, method, url) {
           return;
         }
       }
-      res.write(`${JSON.stringify({ type: 'notice', code: 'agent-unavailable', message: `${capability.reason}`, ...(capability.detail ? { details: capability.detail } : {}) })}\n`);
     } else if (agentSkip && chatId && body.agent !== false && body.tools !== false && !chatOnlyMode && process.env.STRATA_AGENT !== 'off') {
       res.write(`${JSON.stringify({ type: 'notice', code: 'agent-skipped', message: agentSkip })}\n`);
     }

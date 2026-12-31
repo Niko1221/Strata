@@ -184,9 +184,14 @@ export function EngineRequiredDialog({
 
   const vendorKey = engineVendorKey(candidate?.backend);
   const meta = candidate ? formatEngineMeta(candidate, localeTag()) : '';
+  const phase = typeof activeJob?.progress?.phase === 'string' ? activeJob.progress.phase : '';
+  const postDownload = !!phase && phase !== 'download';
   const pct = typeof activeJob?.progress?.percent === 'number' ? activeJob.progress.percent : undefined;
-  const doneMb = typeof activeJob?.progress?.done === 'number' && activeJob.progress.done > 0
+  const doneMb = !postDownload && typeof activeJob?.progress?.done === 'number' && activeJob.progress.done > 0
     ? `${Math.max(1, Math.round(activeJob.progress.done / 1e6))} MB` : '';
+  const statusLine = postDownload
+    ? tr(activeJob?.summary || 'Installing engine files…')
+    : [tr('Downloading engine…'), doneMb, pct != null ? `${Math.round(pct)}%` : ''].filter(Boolean).join(' · ');
 
   return <Dialog
     open={!!entry}
@@ -201,7 +206,7 @@ export function EngineRequiredDialog({
         className={downloading ? 'engine-btn--spinning' : undefined}
         disabled={loadingInfo || downloading || !candidate}
         onClick={() => void startDownloadAndLoad()}>
-        {downloading ? tr('Downloading…') : tr('Download & Load')}
+        {downloading ? (postDownload ? tr('Installing…') : tr('Downloading…')) : tr('Download & Load')}
       </Btn>
     </>}>
     <div className="stack">
@@ -222,9 +227,7 @@ export function EngineRequiredDialog({
       )}
       {downloading && <div className="stack">
         <Bar value={pct ?? 0} indeterminate={pct == null}/>
-        <p className="small muted" role="status">
-          {[tr('Downloading engine…'), doneMb, pct != null ? `${Math.round(pct)}%` : ''].filter(Boolean).join(' · ')}
-        </p>
+        <p className="small muted" role="status">{statusLine}</p>
       </div>}
       {error && <ErrorNotice message={error} onDismiss={() => setError('')}/>}
     </div>

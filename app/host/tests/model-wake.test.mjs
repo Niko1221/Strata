@@ -13,6 +13,19 @@ async function load(t, readMetrics) {
   return [c,job.result.instanceId];
 }
 
+test('/v1/models keeps a lazy model and its alias listed across load and idle unload (#12761)', async t => {
+  let state = 'unloaded';
+  const [c] = await load(t, () => metrics('first', state));
+  for (const [live, expected] of [['unloaded', 'unloaded'], ['generating', 'loaded'], ['idle', 'loaded'], ['unloaded', 'unloaded']]) {
+    state = live;
+    await c.poll();
+    const rows = nativeModelEntries(c.readyInstances());
+    assert.deepEqual(rows.map(r => r.id), ['iq2_xs', 'chat']);
+    assert.equal(rows[1].alias_of, rows[0].id);
+    for (const row of rows) assert.deepEqual(row.status, { value: expected });
+  }
+});
+
 test('resume preserves an idle-unloaded worker and blocks a replacement even on the same model and port', async t => {
   let payload = metrics('first');
   const [c,id] = await load(t,()=>payload);

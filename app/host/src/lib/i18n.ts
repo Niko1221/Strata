@@ -1,4 +1,4 @@
-export const LANGUAGES=[{value:'en',label:'English'},{value:'zh',label:'中文（简体）'},{value:'ja',label:'日本語'},{value:'de',label:'Deutsch'},{value:'fr',label:'Français'},{value:'es',label:'Español'},{value:'ru',label:'Русский'},{value:'pt',label:'Português'},{value:'ko',label:'한국어'},{value:'he',label:'עברית'}] as const;
+export const LANGUAGES=[{value:'en',label:'English'},{value:'zh',label:'中文（简体）'},{value:'ja',label:'日本語'},{value:'de',label:'Deutsch'},{value:'fr',label:'Français'},{value:'es',label:'Español'},{value:'it',label:'Italiano'},{value:'sv',label:'Svenska'},{value:'ru',label:'Русский'},{value:'pt',label:'Português'},{value:'ko',label:'한국어'},{value:'he',label:'עברית'},{value:'ar',label:'العربية'}] as const;
 export type Language=typeof LANGUAGES[number]['value'];
 type Catalog=Record<string,string>;
 const entities:Record<string,string>={amp:'&',lt:'<',gt:'>',quot:'"',apos:"'",nbsp:'\u00a0'};
@@ -18,14 +18,14 @@ function ensureEnglish():Promise<void>{
   ids=new Map(Object.entries(merged).map(([id,value])=>[decode(value),id]));
   patterns=Object.entries(merged).filter(([,value])=>/\{\d+\}/.test(value)).map(([id,value])=>{
    const slots:number[]=[];let expression='',at=0;
-   for(const match of value.matchAll(/\{(\d+)\}/g)){expression+=escape(value.slice(at,match.index))+'([\\s\\S]*?)';slots.push(Number(match[1]));at=match.index!+match[0].length;}
+   for(const match of value.matchAll(/\{(\d+)\}/g)){const slot=Number(match[1]);const capture=numericTemplateSlots[id]?.includes(slot)?'(\\d(?:[\\d,.\'\\u00a0\\u202f\\-\\u2013]| (?=\\d))*)':'([\\s\\S]*?)';expression+=escape(value.slice(at,match.index))+capture;slots.push(slot);at=match.index!+match[0].length;}
    expression+=escape(value.slice(at));
    return{id,slots,pattern:new RegExp('^'+expression+'$'),specificity:value.replace(/\{\d+\}/g,'').length};
   }).sort((a,b)=>b.specificity-a.specificity);
  },()=>{englishLoading=null;});
  return englishLoading;
 }
-const loaders:Record<Exclude<Language,'en'>,()=>Promise<{default:Catalog}>>={zh:()=>import('./catalog-zh'),ja:()=>import('./catalog-ja'),de:()=>import('./catalog-de'),fr:()=>import('./catalog-fr'),es:()=>import('./catalog-es'),ru:()=>import('./catalog-ru'),pt:()=>import('./catalog-pt'),ko:()=>import('./catalog-ko'),he:()=>import('./catalog-he')};
+const loaders:Record<Exclude<Language,'en'>,()=>Promise<{default:Catalog}>>={zh:()=>import('./catalog-zh'),ja:()=>import('./catalog-ja'),de:()=>import('./catalog-de'),fr:()=>import('./catalog-fr'),es:()=>import('./catalog-es'),it:()=>import('./catalog-it'),sv:()=>import('./catalog-sv'),ru:()=>import('./catalog-ru'),pt:()=>import('./catalog-pt'),ko:()=>import('./catalog-ko'),he:()=>import('./catalog-he'),ar:()=>import('./catalog-ar')};
 const catalogs:Partial<Record<Language,Catalog>>={};
 const loading=new Map<Language,Promise<void>>();
 export const catalogLoaded=(value:Language)=>value==='en'||(!!english&&!!catalogs[value]);
@@ -45,6 +45,8 @@ export function setTranslationLanguage(value:Language):Promise<void>{language=va
 /** Resolves when the current language's strings are in. */
 export const translationsReady=()=>loadCatalog(language);
 const localizedTemplateSlots:Record<string,number[]>={s1242:[0],s2473:[1,2],s0825:[0,1],s2455:[0],s2456:[0],s7400:[1],goalcheck1:[0],goal085:[0],modes08:[0],word089:[0]};
+/** Count-unit templates whose regex fallback should only capture numeric counts, not arbitrary English prose (e.g. "Getting the model files" -> "Getting the model 个文件"). */
+const numericTemplateSlots:Record<string,number[]>={gf06:[0],r3_06:[0],s2462:[0],s2951:[0],s3081:[0],s8202:[0],s8203:[0],s8204:[0],s8225:[0]};
 /** These hold numbers and names. Words in a slot say that the text is another sentence ("The rest of the file is gone"). */
 const bareSlots=new Set(['fl40','goalrun18','goalcheck9']);
 const words=(id:string,slot:string)=>/[a-z] [a-z]/i.test(slot)&&!(id==='goalcheck9'&&/^(?!The |A |No ).*[\\/]/.test(slot));   // "my tools/run.exe was not found."
