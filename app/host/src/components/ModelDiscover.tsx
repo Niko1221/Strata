@@ -128,6 +128,8 @@ export function ModelDiscover({ native, families, pending, multiple, onLoad, onU
     </>;
   }
   const ready = useMemo(() => quantReadyIds(native), [native]);
+  const loadedIds = useMemo(() => new Set(native.instances.filter(i => i.status === 'ready').map(i => i.model)), [native.instances]);
+  const loadingIds = useMemo(() => new Set(native.instances.filter(i => i.status === 'loading').map(i => i.model)), [native.instances]);
   const hardware = modelHardware(native);
   const alternative = useMemo(() => {
     const option = modelSuggestion(native, families)?.alternative;
@@ -256,7 +258,7 @@ export function ModelDiscover({ native, families, pending, multiple, onLoad, onU
             </div>
           </div>
           {current && <VersionPicker familyId={family.family} familyTitle={cleanTitle} versions={versions} selectedId={current.id}
-            native={native} hardware={hardware} downloaded={ready} goals={goals} fullVersions={family.sizes}
+            native={native} hardware={hardware} downloaded={ready} loaded={loadedIds} loading={loadingIds} goals={goals} fullVersions={family.sizes}
             duplicateIds={repeated} unavailable={v => quantUnavailable(v, native)}
             onSelect={id => {
               const next = versions.find(v => v.id === id);

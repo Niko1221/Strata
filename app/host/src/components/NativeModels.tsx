@@ -318,6 +318,8 @@ export function NativeModels({ onOtherModels, onImport }: {
         return version ? [group?.title, versionName(version)].filter(Boolean).join(' · ') : '';
     };
     const running = native?.instances.filter(i => i.status === 'ready') ?? [];
+    const loadedIds = useMemo(() => new Set(running.map(i => i.model)), [native?.instances]);
+    const loadingIds = useMemo(() => new Set((native?.instances ?? []).filter(i => i.status === 'loading').map(i => i.model)), [native?.instances]);
     const loadedSelected = running.find(i => i.model === selectedSize?.id && i.id === native?.defaultId)
         ?? running.find(i => i.model === selectedSize?.id);
     const loadedCommit = commitWarning(loadedSelected?.metrics?.engine);   // #1607: the engine says the Windows commit limit is close
@@ -1084,7 +1086,7 @@ export function NativeModels({ onOtherModels, onImport }: {
           ? <small className="muted" role="status">{tr('Waiting for the local model to reconnect.')}</small>
           : multiple && native.defaultId !== i.id && streaming && <small className="muted">{tr('Finish or stop the current reply to switch.')}</small>}
       {inUse(i) && <small className="muted">{workNotice(i)}</small>}{tr(i.error ? <small className="inline-error">{tr(plainFailureText(i.error).message)}</small> : null)}</span>{tr(expert && multiple && native.defaultId !== i.id ? <Btn size="sm" variant="ghost" disabled={pending || !!active || streaming || !instanceReady(i)} onClick={() => void loadedAction(`instances/${i.id}/default`)}>{tr("Use in chat")}</Btn> : null)}<Btn size="sm" disabled={pending || !!active || inUse(i)} onClick={() => void loadedAction(`instances/${i.id}/unload`)}>{tr("Unload")}</Btn></div>))}{tr(loadedError ? <ErrorNotice message={loadedError} next={tr("Stop or answer the chat that is still using this model, then try again.")} onDismiss={() => setLoadedError('')}/> : null)}</section> : null)}
-    <section className="st-card native-choice">{tr(tuningPage && families.length ? <div className="native-family-block"><div className="native-choice__head"><span className="native-choice__label">{tr("Model")}</span></div><FamilySwitch families={families} selected={selectedFamily?.family} onPick={f => {
+    <section className="st-card native-choice">{tr(tuningPage && families.length ? <div className="native-family-block"><div className="native-choice__head"><span className="native-choice__label">{tr("Model")}</span></div><FamilySwitch families={families} selected={selectedFamily?.family} downloaded={readyIds} loaded={loadedIds} loading={loadingIds} onPick={f => {
         const first = openingVersion([f]);
         if (!first) { setError(tr(f.unavailable_reason || quantUnavailable(f.sizes[0], native) || 'This version is no longer available.')); return; }
         setFamily(f.family); setSize(first.id); setVision('yes'); setError(''); setLoadedError('');
@@ -1116,7 +1118,7 @@ export function NativeModels({ onOtherModels, onImport }: {
         const pickerVersions = scopedForInstalled ? localVersions : allFamilyVersions;
         return <VersionPicker native={native} versions={pickerVersions} fullVersions={allFamilyVersions}
           showRecommended={!scopedForInstalled}
-          familyId={selectedFamily?.family} familyTitle={selectedFamily?.title} selectedId={selectedSize.id} selectedPle={q4Ple} details={expert} downloaded={readyIds}
+          familyId={selectedFamily?.family} familyTitle={selectedFamily?.title} selectedId={selectedSize.id} selectedPle={q4Ple} details={expert} downloaded={readyIds} loaded={loadedIds} loading={loadingIds}
           hardware={labelHardware} cache={{ context, kv: q4Kv, drafter: fitDrafter, ple:q4Ple, pleModel:selectedSize.id }}
           goals={quantRecommendations(pickerVersions, native, { context, kv: q4Kv, drafter: fitDrafter, ple:q4Ple, pleModel:selectedSize.id }, deviceError ? null : labelHardware)}
           unavailable={v => quantUnavailable(v, native)}
