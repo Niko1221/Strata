@@ -348,5 +348,9 @@
   "guic162": "You can restore these chats for seven days. Original files stay on your computer.",
   "guic163": "Model load failed",
   "guic164": "Copy API key",
-  "guic165": "No API key is set."
+  "guic165": "No API key is set.",
+  "guic166": "Reveal in folder",
+  "guic167": "Show in Finder",
+  "guic168": "Copy selection",
+  "guic169": "Couldn’t open folder"
 }

@@ -348,5 +348,9 @@
   "guic162": "Você pode restaurar estes chats por sete dias. Os arquivos originais continuam no seu computador.",
   "guic163": "Falha ao carregar o modelo",
   "guic164": "Copiar chave de API",
-  "guic165": "Nenhuma chave de API está definida."
+  "guic165": "Nenhuma chave de API está definida.",
+  "guic166": "Mostrar na pasta",
+  "guic167": "Mostrar no Finder",
+  "guic168": "Copiar seleção",
+  "guic169": "Não foi possível abrir a pasta"
 }
