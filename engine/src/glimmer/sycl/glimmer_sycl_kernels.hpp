@@ -112,7 +112,9 @@ void launch_gqa_paged_batched_decode(sycl::queue& q, KvCacheFmt fmt,
                                      const int32_t* d_page_tables, int max_pages_per_slot, int page_size,
                                      int B, int n_head, int n_kv, int head_dim,
                                      int sw_win, int swa_cap, float scale,
-                                     Q81BlockRaw* fused_out_q8_1 = nullptr);
+                                     Q81BlockRaw* fused_out_q8_1 = nullptr,
+                                     float* part_o = nullptr, float* part_m = nullptr, float* part_l = nullptr,
+                                     int num_splits = 1);
 
 // Fetch a live span of the two-head FP16 KV cache (128 elements per head).
 void launch_bmg_prefetch_kv(sycl::queue& q, const void* cache_k, const void* cache_v,
