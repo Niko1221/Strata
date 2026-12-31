@@ -24,6 +24,7 @@ struct Qwen4Iq4nlCodes {
 };
 
 using RawIQ4_NL_Q4 = RawIQ4_NL<Qwen4Iq4nlCodes>;
+using RawIQ4_XS_Q4 = RawIQ4_XS<Qwen4Iq4nlCodes>;
 using IQ4_NL_Q4 = Iq4Logic<IQ4_NL, Qwen4Iq4nlCodes>;
 
 // Raw GGUF Q8_0 (32 weights = 2B fp16 d + 32B int8 qs = 34 B; 2 blocks = 64 weights = 68 B = 17 dwords).

@@ -1982,7 +1982,7 @@ struct ExpertSlices {
         return cudaSuccess;
     }
 
-    bool register_ram_pool(size_t total) {
+    bool register_ram_pool(size_t total, size_t max_pin_bytes = std::numeric_limits<size_t>::max()) {
 #ifndef _WIN32
         const long page = ::sysconf(_SC_PAGESIZE);
         if (page <= 0 || total == 0) return false;
@@ -1993,18 +1993,21 @@ struct ExpertSlices {
             return false;
         ram_pool.reset(new uint8_t[aligned_total + static_cast<size_t>(page)]);
         const uintptr_t base = (reinterpret_cast<uintptr_t>(ram_pool.get()) + pmask) & ~static_cast<uintptr_t>(pmask);
+        const size_t pin_cap = std::min(aligned_total, max_pin_bytes & ~pmask);
         // Plan 3 R4: stepped page-lock probing (512 MiB -> 256 MiB -> 64 MiB -> 32 MiB).
         // Keep whatever prefix locked cleanly so partial page-locking still works under tight ulimit!
         size_t step = 512u << 20;
         size_t off = 0;
+        bool hit_limit = false;
         std::vector<std::pair<uintptr_t, uintptr_t>> done;
-        while (off < aligned_total) {
-            const size_t n = std::min(step, aligned_total - off);
+        while (off < pin_cap) {
+            const size_t n = std::min(step, pin_cap - off);
             const auto st = cudaHostRegister(reinterpret_cast<void*>(base + off), n, cudaHostRegisterPortable);
             if (st == cudaSuccess) {
                 done.emplace_back(base + off, base + off + n);
                 off += n;
             } else {
+                hit_limit = true;
                 (void) cudaGetLastError();
                 if (step > (32u << 20)) {
                     step >>= 1;
@@ -2013,6 +2016,20 @@ struct ExpertSlices {
                                  off >> 20, aligned_total >> 20, cudaGetErrorString(st));
                     break;
                 }
+            }
+        }
+        // If we bumped against the OS pin limit, release up to 1.5 GiB of tail chunks so host-pinned
+        // token_embd (~740 MiB), exchange staging, and CUDA graphs always have guaranteed pin headroom.
+        if (hit_limit) {
+            size_t released = 0;
+            constexpr size_t kReservePinBytes = 1536u << 20;
+            while (!done.empty() && released < kReservePinBytes) {
+                const auto back = done.back();
+                (void) cudaHostUnregister(reinterpret_cast<void*>(back.first));
+                const size_t len = static_cast<size_t>(back.second - back.first);
+                off = off >= len ? (off - len) : 0;
+                released += len;
+                done.pop_back();
             }
         }
         if (done.empty()) {
@@ -2025,23 +2042,40 @@ struct ExpertSlices {
         ram_total_bytes = aligned_total;
         return true;
 #else
-        // Plan 3 R4 Windows: stepped VirtualLock/cudaHostRegister probe (2 GiB -> 512 MiB -> 128 MiB).
+        // Plan 3 R4 Windows: stepped VirtualLock/cudaHostRegister probe (2 GiB -> 512 MiB -> 128 MiB),
+        // bounded by `max_pin_bytes` and reserving >= 1.5 GiB pinned headroom when WDDM pin limit is hit
+        // so host-pinned token_embd (~740 MiB) and exchange staging never fail dense arena init.
         if (total == 0) return false;
         ram_pool.reset(new uint8_t[total + 4096]);
         const uintptr_t base = (reinterpret_cast<uintptr_t>(ram_pool.get()) + 4095u) & ~uintptr_t(4095u);
+        const size_t pin_cap = std::min(total, max_pin_bytes & ~size_t(4095u));
         size_t step = 2048u << 20;
         size_t off = 0;
+        bool hit_limit = false;
         std::vector<std::pair<uintptr_t, uintptr_t>> done;
-        while (off < total) {
-            const size_t n = std::min(step, total - off);
+        while (off < pin_cap) {
+            const size_t n = std::min(step, pin_cap - off);
             const auto st = cudaHostRegister(reinterpret_cast<void*>(base + off), n, cudaHostRegisterPortable);
             if (st == cudaSuccess) {
                 done.emplace_back(base + off, base + off + n);
                 off += n;
             } else {
+                hit_limit = true;
                 (void) cudaGetLastError();
                 if (step > (128u << 20)) step >>= 1;
                 else break;
+            }
+        }
+        if (hit_limit) {
+            size_t released = 0;
+            constexpr size_t kReservePinBytes = 1536u << 20;
+            while (!done.empty() && released < kReservePinBytes) {
+                const auto back = done.back();
+                (void) cudaHostUnregister(reinterpret_cast<void*>(back.first));
+                const size_t len = static_cast<size_t>(back.second - back.first);
+                off = off >= len ? (off - len) : 0;
+                released += len;
+                done.pop_back();
             }
         }
         if (done.empty()) {
@@ -7203,13 +7237,25 @@ bool prepare_experts(const std::string& path, const Geometry& g, const ForwardOp
                   std::to_string(memory.available) + " bytes available; increase --expert-vram or provide more RAM";
             return false;
         }
+#ifdef _WIN32
+        // Respect Windows WDDM/working-set pin ceiling: keep >= 12 GiB free RAM and cap pinned expert
+        // pool at <= 50% of available physical RAM so OS + host-pinned token_embd (~740 MiB) stay healthy.
+        const size_t pin_budget = (have_mem && memory.available > (12ull << 30))
+            ? std::min<size_t>(static_cast<size_t>(memory.available / 2),
+                               static_cast<size_t>(memory.available - (12ull << 30)))
+            : std::size_t(0);
+#else
+        const size_t pin_budget = std::numeric_limits<size_t>::max();
+#endif
         if (spare_bytes) {
             size_t total = ram_bytes;
             for (int i = 0; i < s.n_pools; ++i) {
                 s.pools[i].ram_spare = total;
                 total += s.pools[i].slot_bytes;
             }
-            const auto status = cudaHostAlloc((void**)&s.pinned_ram, total, strata::hy4_flash::own::host_alloc_flags(cudaHostAllocDefault));
+            const auto status = (total <= pin_budget)
+                ? cudaHostAlloc((void**)&s.pinned_ram, total, strata::hy4_flash::own::host_alloc_flags(cudaHostAllocDefault))
+                : cudaErrorMemoryAllocation;
             if (status == cudaSuccess) {
                 const bool overlap = [] {
                     if (const char* v3 = std::getenv("STRATA_HY4_FLASH_3STREAM_DMA"))
@@ -7231,15 +7277,16 @@ bool prepare_experts(const std::string& path, const Geometry& g, const ForwardOp
                 std::fprintf(stderr, "HY4_FLASH_RESIDENT transport=direct pinned_bytes=%zu spare_bytes=%zu\n",
                              total, total - ram_bytes);
             } else {
-                std::fprintf(stderr, "HY4_FLASH_RESIDENT host pin failed: %s; using pageable pool\n",
-                             cudaGetErrorString(status));
+                std::fprintf(stderr, "HY4_FLASH_RESIDENT host pin %s; using pageable pool (pin_budget=%zu MiB)\n",
+                             (total <= pin_budget) ? cudaGetErrorString(status) : "capped by Windows pin budget",
+                             pin_budget >> 20);
                 cudaGetLastError();
             }
         }
         if (!s.pinned_ram) {
-            if (ExpertSlices::direct_swap_enabled() && s.register_ram_pool(ram_bytes + spare_bytes)) {
-                std::fprintf(stderr, "HY4_FLASH_RESIDENT transport=registered pageable_bytes=%zu spare_bytes=%zu\n",
-                             ram_bytes, spare_bytes);
+            if (ExpertSlices::direct_swap_enabled() && s.register_ram_pool(ram_bytes + spare_bytes, pin_budget)) {
+                std::fprintf(stderr, "HY4_FLASH_RESIDENT transport=registered pageable_bytes=%zu pinned_bytes=%zu spare_bytes=%zu\n",
+                             ram_bytes, s.ram_pinned_bytes, spare_bytes);
             } else {
                 s.ram_pool.reset(new uint8_t[ram_bytes]);
                 std::fprintf(stderr, "HY4_FLASH_RESIDENT transport=staged pageable_bytes=%zu\n", ram_bytes);
@@ -14007,6 +14054,15 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                              nt, n_blocks, nodes, partial_attn_graph ? 0 : 1);
             }
             cudaGraphDestroy(g);
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
+            // Pre-upload async mailbox graphs while host service workers are idle so the first
+            // cudaGraphLaunch does not run cuGraphUpload under the CUDA context SRWLock while
+            // async_loop calls cuMemcpyHtoDAsync_v2 (Windows WDDM AB-BA deadlock).
+            if (async_decode) {
+                (void) cudaGraphUpload(graph, stream);
+                (void) cudaStreamSynchronize(stream);
+            }
+#endif
             wk.attn_graph[(std::size_t) il] = graph;
         }
         // Capture RECORDS rather than runs, so the launch is what executes this block - on the pass that
@@ -14054,9 +14110,16 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         indexer_advance(*wk.idx, nt, stream);
 
     // Drain the last asynchronous layer before the head consumes its output.
-    if (!token_capturing && async_last_layer >= 0 && !slices.wait_async_layer(async_last_layer, async_last_expected)) {
-        err = "forward_prefill: the async expert service did not complete its last layer";
-        return false;
+    // Flush WDDM user-mode batch queues after warm per-layer graph replay so the GPU begins
+    // executing before the host spins on the final async mailbox.
+    if (!token_capturing && async_last_layer >= 0) {
+        (void)cudaStreamQuery(stream);
+        if (!slices.wait_async_layer(async_last_layer, async_last_expected)) {
+            if (!slices.async_error()) slices.async_fail(9, "async last-layer wait failed");
+            cudaStreamSynchronize(stream);
+            err = "forward_prefill: the async expert service did not complete its last layer";
+            return false;
+        }
     }
     if (!token_capturing && !slices.drain_async()) {
         err = "forward_prefill: the async expert service could not be drained";
@@ -14216,6 +14279,15 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             err = "forward_prefill: token graph instantiate failed";
             return false;
         }
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
+        // Pre-upload whole-pass mailbox graphs before launching so the first cudaGraphLaunch
+        // does not invoke cuGraphUpload under the CUDA context SRWLock while window_loop /
+        // async_loop issues cuMemcpyHtoDAsync_v2 (Windows WDDM AB-BA deadlock).
+        if (window_graph_path || (token_path && async_decode)) {
+            (void) cudaGraphUpload(*destination, stream);
+            (void) cudaStreamSynchronize(stream);
+        }
+#endif
         if (verify_capturing || (token_path && !window_graph_path))
         std::fprintf(stderr, "%s captured T=%d carry=%d nodes=%zu scratch_generation=%llu capture_ms=%.3f instantiate_ms=%.3f\n",
                      window_graph_path?"HY4_FLASH_WINDOW_GRAPH":"HY4_FLASH_TOKEN_GRAPH",nt,base_pos%4,nodes,(unsigned long long)sc_pool.generation,
@@ -14238,12 +14310,15 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             verify_entry->replay_reported = true;
         }
         if(window_graph_path) {
+            (void)cudaStreamQuery(stream);
             if(window_last<0 || !slices.wait_window_layer(window_last,window_epoch,window_epoch_b) || !slices.drain_window()) {
                 slices.window_fail("graph completion");cudaStreamSynchronize(stream);
                 err="window graph expert service failed";return false;
             }
-        } else if (token_path && async_decode && (async_last_layer < 0 || !slices.wait_async_layer(async_last_layer, async_last_expected) ||
-            !slices.drain_async() || slices.async_error())) {
+        } else if (token_path && async_decode) {
+            (void)cudaStreamQuery(stream);
+            if (async_last_layer < 0 || !slices.wait_async_layer(async_last_layer, async_last_expected) ||
+                !slices.drain_async() || slices.async_error()) {
             // Release every layer's wait even if completion itself timed out, then finish all
             // already submitted readers before caller teardown or a possible retry. Destroying a
             // CUDA stream alone is asynchronous and is not a lifetime barrier.
@@ -14252,6 +14327,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             err = "forward_prefill: token graph expert service failed; output not committed";
             logits_out.clear();
             return false;
+            }
         }
     }
     if(window_graph_path && opt.dfly == nullptr && opt.hidden_out &&
