@@ -6934,6 +6934,7 @@ class Service:
                 engine._model_eos_ids = self.stop_ids.copy()
             self.literals = literal_tags(list(getattr(tokenizer, "control_tokens", ())) + nemochonk_kind.literal_tags(tokenizer))
         self.muse = getattr(engine, "muse_engine", False) is True      # the Muse Glimmer engine: <|eot|> ends a turn; its tagged texts stay text in a message
+        self.glimmer_image_max_side = 0
         if self.muse:
             self.stop_ids = set(self.stop_ids) | muse_kind.end_ids(tokenizer)
             if isinstance(engine, StrataEngine):
@@ -9188,7 +9189,9 @@ class Service:
                     pass
 
             def picture(data, _cap=ink_cap if self.inkling else 0, _cpu=ink_cpu):
-                data = muse_kind.normalize_image(data) if getattr(self, "muse", False) else Vision.normalize(data)
+                if getattr(self, "muse", False):
+                    return muse_kind.normalize_image(data, max_side=self.glimmer_image_max_side)
+                data = Vision.normalize(data)
                 if _cap:
                     data, note = inkling_kind.cap_picture(data, _cap, cpu=_cpu)
                     if note:
@@ -14882,6 +14885,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             _meff = muse_kind.default_effort(cfg)
             _mstr = muse_dialect.STRENGTH_FOR_EFFORT.get(_meff)
             print(f"[strata] Muse-Glimmer: reasoning effort is {_meff}" + (f" (strength {_mstr})" if _mstr else "") + " for requests that name none", flush=True)
+            try:
+                svc.glimmer_image_max_side = muse_kind.cpu_image_max_side(cfg)
+            except ValueError as e:
+                raise SystemExit(f"[strata] config {e}")
         elif svc.dsv41 or dsv41_kind.is_dsv41(cfg):
             svc.set_family("deepseek41")
             if svc.vision is None:
