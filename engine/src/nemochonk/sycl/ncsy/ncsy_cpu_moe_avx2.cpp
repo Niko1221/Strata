@@ -985,6 +985,112 @@ inline void rows_mx_sparse_avx2(const CpuMoeTables& T, const uint8_t* w0, const 
 }
 
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
+#define NCSY_TARGET_SOA16 __attribute__((target("avx512f,avx512dq,avx512bw")))
+
+NCSY_TARGET_SOA16 inline __m512i iq_soa_word(const uint8_t* p, int u) { return _mm512_loadu_si512(p + 32 + u * 64); }
+
+// Each lane owns a different output. The eight accumulators keep the same
+// order as the eight AVX2 lanes of each row in the original CPU matrix.
+template <int Code>
+NCSY_TARGET_SOA16 void cpu_soa16(const uint8_t* weights, int K, int r0, int count, const float* x, float* out,
+                                 const uint8_t* nz) {
+    const auto& t = iq_host_tables();
+    constexpr bool three = Code == C_GG_IQ3_S || Code == C_GG_IQ3_XXS;
+    constexpr bool small = Code == C_GG_IQ3_S || Code == C_GG_IQ2_S;
+    constexpr int bytes = three ? (small ? 110 : 98) : (small ? 82 : 66);
+    const int nsb = K / 256;
+    for (int rr = 0; rr < count; rr += 16) {
+        __m512 acc[8] = {};
+        for (int s = 0; s < nsb; ++s) {
+            const auto* p = weights + (size_t(r0 + rr) * nsb + 16 * s) * bytes;
+            __m512 d = _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p)));
+            if constexpr (Code != C_GG_IQ3_S) d = _mm512_mul_ps(d, _mm512_set1_ps(three ? .5f : .25f));
+            for (int i = 0; i < 8; ++i) {
+                if (nz && !nz[s * 8 + i]) continue;
+                __m512i hi, signs, sc;
+                // SOA-16 has 16 fp16 scales followed by transposed 32-bit
+                // words. IQ3_S and IQ2_S carry explicit high and sign bits.
+                if constexpr (small) {
+                    hi = _mm512_srli_epi32(iq_soa_word(p, 16 + i / 4), (i % 4) * 8);
+                    signs = iq_soa_word(p, (three ? 18 : 8) + i);
+                    sc = _mm512_srli_epi32(iq_soa_word(p, three ? 26 : 18 + i / 4), three ? i * 4 : (i % 4) * 8);
+                } else {
+                    signs = iq_soa_word(p, three ? 16 + i : i * 2 + 1);
+                    sc = _mm512_srli_epi32(signs, 28);
+                }
+                __m512 v[8] = {};
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    __m512i a, b;
+                    if constexpr (three) {
+                        const auto bits = iq_soa_word(p, i * 2 + j / 2);
+                        auto lo_idx = _mm512_and_si512(_mm512_srli_epi32(bits, (j % 2) * 16), _mm512_set1_epi32(255));
+                        auto hi_idx = _mm512_and_si512(_mm512_srli_epi32(bits, (j % 2) * 16 + 8), _mm512_set1_epi32(255));
+                        if constexpr (small) {
+                            lo_idx = _mm512_or_si512(
+                                lo_idx, _mm512_and_si512(_mm512_slli_epi32(hi, 8 - 2 * j), _mm512_set1_epi32(256)));
+                            hi_idx = _mm512_or_si512(
+                                hi_idx, _mm512_and_si512(_mm512_slli_epi32(hi, 7 - 2 * j), _mm512_set1_epi32(256)));
+                        }
+                        const uint32_t* grid = small ? t.iq3s_grid : t.iq3xxs_grid;
+                        a = _mm512_i32gather_epi32(lo_idx, grid, 4);
+                        b = _mm512_i32gather_epi32(hi_idx, grid, 4);
+                    } else {
+                        auto idx = _mm512_and_si512(_mm512_srli_epi32(iq_soa_word(p, small ? i : i * 2), j * 8),
+                                                    _mm512_set1_epi32(255));
+                        if constexpr (small)
+                            idx = _mm512_or_si512(
+                                idx, _mm512_and_si512(_mm512_slli_epi32(hi, 8 - 2 * j), _mm512_set1_epi32(768)));
+                        const auto* grid = reinterpret_cast<const uint8_t*>(small ? t.iq2s_grid : t.iq2xxs_grid);
+                        a = _mm512_i32gather_epi32(idx, grid, 8);
+                        b = _mm512_i32gather_epi32(idx, grid + 4, 8);
+                    }
+                    auto sg = _mm512_srli_epi32(signs, (small ? 8 : 7) * j);
+                    if constexpr (!small) {
+                        // The eighth XXS sign is the parity of the lower seven.
+                        sg = _mm512_and_si512(sg, _mm512_set1_epi32(127));
+                        auto q = _mm512_xor_si512(sg, _mm512_srli_epi32(sg, 4));
+                        q = _mm512_xor_si512(q, _mm512_srli_epi32(q, 2));
+                        q = _mm512_xor_si512(q, _mm512_srli_epi32(q, 1));
+                        sg = _mm512_or_si512(sg, _mm512_slli_epi32(q, 7));
+                    }
+#pragma unroll
+                    for (int l = 0; l < 8; ++l) {
+                        auto bits = l < 4 ? a : b;
+                        const auto positive = _mm512_cvtepi32_ps(
+                            _mm512_and_si512(_mm512_srli_epi32(bits, (l % 4) * 8), _mm512_set1_epi32(255)));
+                        // XOR exactly one sign bit, including signed zero.
+                        const auto mask = _mm512_slli_epi32(sg, 31 - l);
+                        const auto w = _mm512_castsi512_ps(_mm512_ternarylogic_epi32(_mm512_castps_si512(positive), mask,
+                                                                                     _mm512_set1_epi32(INT32_MIN), 0x78));
+                        v[l] = _mm512_fmadd_ps(w, _mm512_set1_ps(x[s * 256 + i * 32 + j * 8 + l]), v[l]);
+                    }
+                    // IQ2_S scales each group of 16 separately.
+                    if (j == 3 || (Code == C_GG_IQ2_S && j == 1)) {
+                        const int shift = (Code == C_GG_IQ2_S && j == 3) ? 4 : 0;
+                        auto mult =
+                            _mm512_cvtepi32_ps(_mm512_and_si512(_mm512_srli_epi32(sc, shift), _mm512_set1_epi32(15)));
+                        if constexpr (Code == C_GG_IQ3_S)
+                            mult = _mm512_fmadd_ps(mult, _mm512_set1_ps(2), _mm512_set1_ps(1));
+                        else mult = _mm512_add_ps(mult, _mm512_set1_ps(.5f));
+                        auto scale = _mm512_mul_ps(d, mult);
+#pragma unroll
+                        for (int l = 0; l < 8; ++l) {
+                            acc[l] = _mm512_fmadd_ps(v[l], scale, acc[l]);
+                            v[l] = _mm512_setzero_ps();
+                        }
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (int stride = 4; stride; stride /= 2)
+            for (int l = 0; l < stride; ++l) acc[l] = _mm512_add_ps(acc[l], acc[l + stride]);
+        _mm512_storeu_ps(out + rr, acc[0]);
+    }
+}
+#undef NCSY_TARGET_SOA16
+
 // Share the activation loads across 8 output rows. Each 32-value dot
 // keeps the AVX2 lane order and the two independent even/odd accumulators.
 __attribute__((target("avx512f,avx512dq")))
@@ -1219,6 +1325,25 @@ void cpu_post128_relu2_fwht(float* h, bool do_fwht) {
 // =============================================================================
 // Persistent async thread pool for overlapped GPU/CPU MoE execution
 // =============================================================================
+
+CpuSoaDot cpu_soa16_kernel(int code) {
+#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__) && defined(__x86_64__) && \
+    (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
+    static const bool supported = __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512dq") &&
+                                  __builtin_cpu_supports("avx512bw");
+    if (!supported) return nullptr;
+    switch (code) {
+        case C_GG_IQ2_XXS: return cpu_soa16<C_GG_IQ2_XXS>;
+        case C_GG_IQ2_S:   return cpu_soa16<C_GG_IQ2_S>;
+        case C_GG_IQ3_XXS: return cpu_soa16<C_GG_IQ3_XXS>;
+        case C_GG_IQ3_S:   return cpu_soa16<C_GG_IQ3_S>;
+    }
+#else
+    (void)code;
+#endif
+    return nullptr;
+}
+
 CpuMoePool::CpuMoePool(const uint8_t* e8p_table, int threads) {
     T.build(e8p_table);
     use_avx2 = cpu_supports_avx2();
@@ -1258,7 +1383,9 @@ void CpuMoePool::run_item(int item) {
         const CpuMoeJob& job = jobs_[j];
         float* hm = h_buf_.data() + (size_t)j * W1_N + (size_t)b * P1_BLK;
         const float* x1 = job.rot1 ? job.x_rot : job.x_raw;
-        if (use_avx2) cpu_rows_dot_avx2(T, job.w1_code, job.slab, W1_N, W1_K, b * P1_BLK, P1_BLK, x1, hm, nullptr, -1, nullptr);
+        static_assert(P1_BLK % 16 == 0 && P2_BLK % 16 == 0);
+        if (job.soa1) job.soa1(job.slab, W1_K, b * P1_BLK, P1_BLK, x1, hm, nullptr);
+        else if (use_avx2) cpu_rows_dot_avx2(T, job.w1_code, job.slab, W1_N, W1_K, b * P1_BLK, P1_BLK, x1, hm, nullptr, -1, nullptr);
         else cpu_rows_dot_scalar(T, job.w1_code, job.slab, W1_N, W1_K, b * P1_BLK, P1_BLK, x1, hm, nullptr, -1, nullptr);
         cpu_post128_relu2_fwht(hm, job.rot2 != 0);
         if (p1_left_[j].fetch_sub(1, std::memory_order_acq_rel) == 1) {
@@ -1308,7 +1435,8 @@ void CpuMoePool::run_item(int item) {
         }
         const float* hj = h_buf_.data() + (size_t)j * W1_N;
         const uint8_t* w2_base = job.w2_ptr ? job.w2_ptr : (job.slab + job.w2_off);
-        if (use_avx2) cpu_rows_dot_avx2(T, job.w2_code, w2_base, W2_N, W2_K, b * P2_BLK, P2_BLK, hj, job.out + b * P2_BLK, nz, nnz, nz32);
+        if (job.soa2) job.soa2(w2_base, W2_K, b * P2_BLK, P2_BLK, hj, job.out + b * P2_BLK, nz32);
+        else if (use_avx2) cpu_rows_dot_avx2(T, job.w2_code, w2_base, W2_N, W2_K, b * P2_BLK, P2_BLK, hj, job.out + b * P2_BLK, nz, nnz, nz32);
         else cpu_rows_dot_scalar(T, job.w2_code, w2_base, W2_N, W2_K, b * P2_BLK, P2_BLK, hj, job.out + b * P2_BLK, nz, nnz, nz32);
     }
     done_items_.fetch_add(1, std::memory_order_release);

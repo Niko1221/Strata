@@ -302,16 +302,14 @@ void iq_quant_moe_tiles_impl(sycl::queue& q, const float* X, const int32_t* gath
 // =============================================================================
 SYCL_ESIMD_FUNCTION ESIMD_INLINE es::simd<uint32_t, 16> apply_4signs_16(
     es::simd<uint32_t, 16> g, es::simd<uint32_t, 16> nib4) {
-    es::simd<uint32_t, 16> m = ((nib4 * 0x4081u) & 0x00010101u) | ((nib4 & 8u) << 21);
+    // The four low bits go to bits 0, 8, 16 and 24.
+    es::simd<uint32_t, 16> m = (nib4 * 0x204081u) & 0x01010101u;
     es::simd<uint32_t, 16> mask = (m << 8) - m;
     return (g ^ mask) + m;
 }
 
 SYCL_ESIMD_FUNCTION ESIMD_INLINE es::simd<uint32_t, 16> ksigns_7bit_16(es::simd<uint32_t, 16> s) {
-    es::simd<uint32_t, 16> p = s ^ (s >> 4);
-    p ^= (p >> 2);
-    p ^= (p >> 1);
-    return s | ((p & 1u) << 7);
+    return s | ((es::cbit(s) & 1u) << 7);
 }
 
 SYCL_ESIMD_FUNCTION ESIMD_INLINE void slm_gather_u64_16(
@@ -945,17 +943,76 @@ void launch_esimd_dense_v2(sycl::queue& q, const uint8_t* W, int N, int K, int M
 }
 
 // =============================================================================
-// 6. Wave-2 MoE Decode (T=1) & Verify (T=2..8) — Hoisted Headers + Shared SLM Grids
-//    - W1 (N=4096, K=768, nsb=3):  ROWS=32, SPLIT=1, WG=32 (2x fewer SLM grid loads!)
-//    - W2 (N=768, K=4096, nsb=16): ROWS=4,  SPLIT=8, WG=32 (4x fewer SLM grid loads + zero-skip!)
-//    Both T=1 and T=2..8 use the EXACT same SPLIT & reduction order -> 100% BIT-EXACT!
+// 6. MoE decode and verification, with identical split-K and summation order.
 // =============================================================================
+
+// A single routed row occurs both during decode and in verification
+// batches where no other token chose the same expert. Keep its split-K
+// reduction contiguous and independent of the four-row accumulator.
+template <int CODE, int ROWS, int SPLIT, bool ZERO_SKIP>
+SYCL_ESIMD_FUNCTION ESIMD_INLINE void moe_one_row(const uint8_t* weights, const Q81Blk* xr, float* y,
+                                                int lid, int nw, int n_tiles_n, int nsb) {
+    constexpr uint32_t kGB = code_grid_bytes<CODE>();
+    constexpr size_t kTileBytes = iq_soa16_tile_bytes(CODE);
+    const int row_in_wg = (SPLIT > 1) ? (lid / SPLIT) : lid;
+    const int part = (SPLIT > 1) ? (lid % SPLIT) : 0;
+    const int nt = nw * ROWS + row_in_wg;
+    const bool valid_nt = (nt < n_tiles_n);
+
+    es::simd<float, 16> acc[1];
+    acc[0] = 0.0f;
+
+    if (valid_nt) {
+        const uint8_t* w_tile_base = weights + static_cast<size_t>(nt) * static_cast<size_t>(nsb) * kTileBytes;
+        const int sb_beg = (SPLIT > 1) ? ((nsb * part) / SPLIT) : 0;
+        const int sb_end = (SPLIT > 1) ? ((nsb * (part + 1)) / SPLIT) : nsb;
+
+        for (int sb = sb_beg; sb < sb_end; ++sb) {
+            const uint8_t* tp = w_tile_base + static_cast<size_t>(sb) * kTileBytes;
+            bool hdr_loaded = false;
+            SbHeader<CODE> hdr{};
+            for (int ib = 0; ib < 8; ++ib) {
+                const int kb32 = sb * 8 + ib;
+                const float dx = xr[kb32].d;
+                if constexpr (ZERO_SKIP) {
+                    if (dx == 0.0f) continue;
+                }
+                if (!hdr_loaded) {
+                    hdr = load_sb_header<CODE>(tp);
+                    hdr_loaded = true;
+                }
+                es::simd<uint32_t, 128> bw;
+                es::simd<float, 16> dw0, dw1, mn0;
+                decode_sub32_hdr<CODE>(tp, ib, hdr, bw, dw0, dw1, mn0);
+                es::simd<int, 8> aw1 = ld_cached<int, 8, 16>(xr[kb32].qs);
+                es::simd<float, 1> vd1(dx), vs1(0.0f);
+                if constexpr (code_has_min<CODE>()) vs1[0] = xr[kb32].s;
+                dpas_accum_r<CODE, 1>(bw, dw0, dw1, mn0, aw1, vd1, vs1, acc, 1);
+            }
+        }
+    }
+
+    if constexpr (SPLIT > 1) {
+        const uint32_t base = kGB + static_cast<uint32_t>(row_in_wg * SPLIT) * 64u;
+        es::slm_block_store<float, 16>(base + static_cast<uint32_t>(part) * 64u, acc[0]);
+        es::barrier();
+        if (part == 0 && valid_nt) {
+            es::simd<float, 16> sum = es::slm_block_load<float, 16>(base);
+            urange<SPLIT - 1>([&](auto p) SYCL_ESIMD_FUNCTION {
+                sum += es::slm_block_load<float, 16>(base + static_cast<uint32_t>(p + 1) * 64u);
+            });
+            st_vec<float, 16, 16>(y + nt * 16, sum);
+        }
+    } else {
+        if (valid_nt) st_vec<float, 16, 16>(y + nt * 16, acc[0]);
+    }
+}
+
 template <int CODE, int ROWS, int SPLIT, bool ZERO_SKIP>
 void launch_esimd_moe_multi_v2(sycl::queue& q, const MultiItem* items_d, int nitems, int N, int K,
                                const Q81Blk* q_raw, bool shared_x, const IqTables& tbl) {
     constexpr int WG = ROWS * SPLIT;
     constexpr uint32_t kGB = code_grid_bytes<CODE>();
-    constexpr size_t kTileBytes = iq_soa16_tile_bytes(CODE);
     const int nsb = K >> 8;
     const int nb32 = K >> 5;
     const int n_tiles_n = N >> 4;
@@ -986,58 +1043,7 @@ void launch_esimd_moe_multi_v2(sycl::queue& q, const MultiItem* items_d, int nit
                 const MultiItem m = items_d[idx];
                 if (!m.W || !m.y) return;
                 const Q81Blk* xr = shared_x ? q_raw : (q_raw + static_cast<size_t>(idx) * static_cast<size_t>(nb32));
-                const int row_in_wg = (SPLIT > 1) ? (lid / SPLIT) : lid;
-                const int part = (SPLIT > 1) ? (lid % SPLIT) : 0;
-                const int nt = nw * ROWS + row_in_wg;
-                const bool valid_nt = (nt < n_tiles_n);
-
-                es::simd<float, 16> acc[1];
-                acc[0] = 0.0f;
-
-                if (valid_nt) {
-                    const uint8_t* w_tile_base = m.W + static_cast<size_t>(nt) * static_cast<size_t>(nsb) * kTileBytes;
-                    const int sb_beg = (SPLIT > 1) ? ((nsb * part) / SPLIT) : 0;
-                    const int sb_end = (SPLIT > 1) ? ((nsb * (part + 1)) / SPLIT) : nsb;
-
-                    for (int sb = sb_beg; sb < sb_end; ++sb) {
-                        const uint8_t* tp = w_tile_base + static_cast<size_t>(sb) * kTileBytes;
-                        bool hdr_loaded = false;
-                        SbHeader<CODE> hdr{};
-                        for (int ib = 0; ib < 8; ++ib) {
-                            const int kb32 = sb * 8 + ib;
-                            const float dx = xr[kb32].d;
-                            if constexpr (ZERO_SKIP) {
-                                if (dx == 0.0f) continue;
-                            }
-                            if (!hdr_loaded) {
-                                hdr = load_sb_header<CODE>(tp);
-                                hdr_loaded = true;
-                            }
-                            es::simd<uint32_t, 128> bw;
-                            es::simd<float, 16> dw0, dw1, mn0;
-                            decode_sub32_hdr<CODE>(tp, ib, hdr, bw, dw0, dw1, mn0);
-                            es::simd<int, 8> aw1 = ld_cached<int, 8, 16>(xr[kb32].qs);
-                            es::simd<float, 1> vd1(dx), vs1(0.0f);
-                            if constexpr (code_has_min<CODE>()) vs1[0] = xr[kb32].s;
-                            dpas_accum_r<CODE, 1>(bw, dw0, dw1, mn0, aw1, vd1, vs1, acc, 1);
-                        }
-                    }
-                }
-
-                if constexpr (SPLIT > 1) {
-                    const uint32_t base = kGB + static_cast<uint32_t>(row_in_wg * SPLIT) * 64u;
-                    es::slm_block_store<float, 16>(base + static_cast<uint32_t>(part) * 64u, acc[0]);
-                    es::barrier();
-                    if (part == 0 && valid_nt) {
-                        es::simd<float, 16> sum = es::slm_block_load<float, 16>(base);
-                        urange<SPLIT - 1>([&](auto p) SYCL_ESIMD_FUNCTION {
-                            sum += es::slm_block_load<float, 16>(base + static_cast<uint32_t>(p + 1) * 64u);
-                        });
-                        st_vec<float, 16, 16>(m.y + nt * 16, sum);
-                    }
-                } else {
-                    if (valid_nt) st_vec<float, 16, 16>(m.y + nt * 16, acc[0]);
-                }
+                moe_one_row<CODE, ROWS, SPLIT, ZERO_SKIP>(m.W, xr, m.y, lid, nw, n_tiles_n, nsb);
             });
     });
 }
@@ -1081,6 +1087,14 @@ void launch_esimd_moe_batch_v2(sycl::queue& q, const BatchMultiItem* bitems_d, i
 
                 load_grid_slm_any<CODE>(lid, WG, tbl);
 
+                // cnt is uniform across the work-group, including the barrier in moe_one_row.
+                if (cnt == 1) {
+                    const size_t row = static_cast<size_t>(m.x[0] - x_base) / static_cast<size_t>(K);
+                    const Q81Blk* x = q_raw + row * static_cast<size_t>(nb32);
+                    moe_one_row<CODE, ROWS, SPLIT, ZERO_SKIP>(m.W, x, m.y[0], lid, nw, n_tiles_n, nsb);
+                    return;
+                }
+
                 const Q81Blk* xr[4];
                 urange<4>([&](auto c) SYCL_ESIMD_FUNCTION {
                     const int cc = (c < cnt) ? c : 0;
@@ -1101,27 +1115,7 @@ void launch_esimd_moe_batch_v2(sycl::queue& q, const BatchMultiItem* bitems_d, i
                     const int sb_beg = (SPLIT > 1) ? ((nsb * part) / SPLIT) : 0;
                     const int sb_end = (SPLIT > 1) ? ((nsb * (part + 1)) / SPLIT) : nsb;
 
-                    if (cnt == 1) {
-                        const Q81Blk* xr0 = xr[0];
-                        for (int sb = sb_beg; sb < sb_end; ++sb) {
-                            const uint8_t* tp = w_tile_base + static_cast<size_t>(sb) * kTileBytes;
-                            bool hdr_loaded = false;
-                            SbHeader<CODE> hdr{};
-                            for (int ib = 0; ib < 8; ++ib) {
-                                const int kb32 = sb * 8 + ib;
-                                const float d0 = xr0[kb32].d;
-                                if constexpr (ZERO_SKIP) { if (d0 == 0.0f) continue; }
-                                if (!hdr_loaded) { hdr = load_sb_header<CODE>(tp); hdr_loaded = true; }
-                                es::simd<uint32_t, 128> bw;
-                                es::simd<float, 16> dw0, dw1, mn0;
-                                decode_sub32_hdr<CODE>(tp, ib, hdr, bw, dw0, dw1, mn0);
-                                es::simd<int, 8> aw1 = ld_cached<int, 8, 16>(xr0[kb32].qs);
-                                es::simd<float, 1> vd1(d0), vs1(0.0f);
-                                if constexpr (code_has_min<CODE>()) vs1[0] = xr0[kb32].s;
-                                dpas_accum_r<CODE, 1>(bw, dw0, dw1, mn0, aw1, vd1, vs1, acc, 1);
-                            }
-                        }
-                    } else if (cnt == 2) {
+                    if (cnt == 2) {
                         const Q81Blk* xr0 = xr[0];
                         const Q81Blk* xr1 = xr[1];
                         for (int sb = sb_beg; sb < sb_end; ++sb) {
@@ -1738,12 +1732,95 @@ void gdp_scan_esimd_short(sycl::queue& q, float* S, float* S_hist, const float* 
     });
 }
 
+// One 16-output tile per group and one superblock per work item, as in
+// choose_verify_split for these widths. Only the local reduction is shared.
+template <int CODE, int NT, int Parts>
+void launch_bmg_dense(sycl::queue& q, const uint8_t* W, int N, int M,
+                      const Q81Blk* raw, const Q81Tile8* tile, float* Y) {
+    static_assert(code_grid_bytes<CODE>() == 0 && (NT == 1 || NT == 2 || NT == 4));
+    constexpr size_t bytes = iq_soa16_tile_bytes(CODE);
+#if NCSY_HAVE_GRF_PROPS
+    auto props = sx::properties{sycl::ext::intel::experimental::grf_size<128>};
+#endif
+    q.submit([&](sycl::handler& h) {
+        h.parallel_for(
+            sycl::nd_range<1>(static_cast<size_t>(N / 16) * Parts, Parts),
+#if NCSY_HAVE_GRF_PROPS
+            props,
+#endif
+            [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+                es::slm_init<Parts * NT * 64u>();
+                const int part = static_cast<int>(it.get_local_id(0));
+                const int n = static_cast<int>(it.get_group(0)) * 16;
+                const uint8_t* wp = W + it.get_global_id(0) * bytes;
+                const SbHeader<CODE> hdr = load_sb_header<CODE>(wp);
+                es::simd<float, 16> acc[NT];
+                urange<NT>([&](auto t) SYCL_ESIMD_FUNCTION { acc[t] = 0.0f; });
+#pragma unroll 8
+                for (int ib = 0; ib < 8; ++ib) {
+                    const int k = part * 8 + ib;
+                    es::simd<uint32_t, 128> bw;
+                    es::simd<float, 16> d0, d1, mn;
+                    decode_sub32_hdr<CODE>(wp, ib, hdr, bw, d0, d1, mn);
+                    es::simd<int, 8 * NT> x;
+                    es::simd<float, NT> d, s(0.0f);
+                    if constexpr (NT == 1) {
+                        x = ld_cached<int, 8, 16>(raw[k].qs);
+                        d[0] = raw[k].d;
+                        if constexpr (code_has_min<CODE>()) s[0] = raw[k].s;
+                    } else {
+                        x = ld_cached<int, 8 * NT, 64>(tile[k].qs);
+                        d = ld_cached<float, 4, 16>(tile[k].d).template select<NT, 1>(0);
+                        if constexpr (code_has_min<CODE>()) s = ld_cached<float, 4, 16>(tile[k].s).template select<NT, 1>(0);
+                    }
+                    dpas_accum_r<CODE, NT>(bw, d0, d1, mn, x, d, s, acc, NT);
+                }
+                urange<NT>([&](auto t) SYCL_ESIMD_FUNCTION {
+                    es::slm_block_store<float, 16>((part * NT + t) * 64u, acc[t]);
+                });
+                es::barrier();
+                // Match the generic kernel's ascending FP32 addition order.
+                for (int t = part; t < M; t += Parts) {
+                    auto sum = es::slm_block_load<float, 16>(t * 64u);
+#pragma unroll
+                    for (int p = 1; p < Parts; ++p)
+                        sum += es::slm_block_load<float, 16>((p * NT + t) * 64u);
+                    store_rows16(Y + static_cast<size_t>(t) * N, sum, n, N);
+                }
+            });
+    });
+}
+
 template <int CODE>
 void dispatch_dense_code(sycl::queue& q, const uint8_t* W, int N, int K, int M,
                          const Q81Blk* q_raw, const Q81Tile8* q_tile8,
-                         float* Y, const IqTables& tbl) {
+                         float* Y, const IqTables& tbl, bool bmg) {
     if (M <= 8) {
         const int S = choose_verify_split(N, K);
+        // Use the original path for partial output tiles, codebooks in
+        // local memory and any split with more than one block per thread.
+        constexpr bool q4 = CODE == C_SOA_IQ4_XS || CODE == C_SOA_Q4_K;
+        constexpr bool q8 = CODE == C_SOA_Q8_0;
+        constexpr bool iq3 = CODE == C_R4_IQ3S;
+        if constexpr (q4 || q8 || iq3 || CODE == C_R4_IQ3XXS || CODE == C_R4_IQ2_16) {
+            if (bmg && M <= 4 && N % 16 == 0 && S * 256 == K && (M > 1 || q_tile8 == nullptr)) {
+                auto launch = [&]<int Parts>() {
+                    if (M == 1) return launch_bmg_dense<CODE, 1, Parts>(q, W, N, M, q_raw, q_tile8, Y);
+                    if (M == 2) return launch_bmg_dense<CODE, 2, Parts>(q, W, N, M, q_raw, q_tile8, Y);
+                    return launch_bmg_dense<CODE, 4, Parts>(q, W, N, M, q_raw, q_tile8, Y);
+                };
+                if (S == 12) return launch.template operator()<12>();
+                if constexpr (q8) {
+                    if (S == 3) return launch.template operator()<3>();
+                }
+                if constexpr (q4 || iq3) {
+                    if (S == 6) return launch.template operator()<6>();
+                }
+                if constexpr (q4 || q8 || iq3) {
+                    if (S == 16) return launch.template operator()<16>();
+                }
+            }
+        }
         if (M == 1) {
             if (S > 1) launch_esimd_dense_v2<CODE, 1, true>(q, W, N, K, M, q_raw, q_tile8, Y, tbl, S);
             else       launch_esimd_dense_v2<CODE, 1, false>(q, W, N, K, M, q_raw, q_tile8, Y, tbl, 1);
@@ -1819,9 +1896,9 @@ void iq_quant_moe_tiles(sycl::queue& q, const float* X, const int32_t* gather_ro
 
 bool iq_esimd_dense(sycl::queue& q, int code, const uint8_t* W, int N, int K, int M,
                     const Q81Blk* q_raw, const Q81Tile8* q_tile8, const Q81Tile8Split*,
-                    float* Y, const IqTables& tbl) {
+                    float* Y, const IqTables& tbl, bool bmg) {
     if (N <= 0 || (K & 255) != 0 || M <= 0) return false;
-#define DO_DENSE(C) dispatch_dense_code<C>(q, W, N, K, M, q_raw, q_tile8, Y, tbl)
+#define DO_DENSE(C) dispatch_dense_code<C>(q, W, N, K, M, q_raw, q_tile8, Y, tbl, bmg)
     NCSY_DISPATCH_IQ_CODE(code, DO_DENSE)
 #undef DO_DENSE
 }
@@ -1885,18 +1962,23 @@ bool bf16_esimd_dense(sycl::queue& q, const uint16_t* W, int N, int K, int M,
     return true;
 }
 
+// Leave the K partitions unchanged. The smaller group shares the
+// dictionary across fewer tiles and reduces the per-group SLM footprint.
+template <int C>
+constexpr int moe_rows(int n) {
+    return C == C_SOA_IQ3_S || C == C_SOA_IQ3_XXS || C == C_SOA_IQ2_S ? n / 2 : n;
+}
+
 bool iq_esimd_moe_multi(sycl::queue& q, int code, const MultiItem* items_d, int nitems, int N, int K,
                         const Q81Blk* q_raw, bool shared_x, const IqTables& tbl) {
     if (nitems <= 0 || (N & 15) != 0 || (K & 255) != 0) return false;
     const int nsb = K >> 8;
     if (nsb >= 8) {
-        // W2 (N=768, K=4096, nsb=16): ROWS=2, SPLIT=16 (WG=32, 1 sb/thread, 240 WGs saturating all 32 Xe2 cores!)
-#define DO_MULTI_W2(C) launch_esimd_moe_multi_v2<C, 2, 16, true>(q, items_d, nitems, N, K, q_raw, shared_x, tbl)
+#define DO_MULTI_W2(C) launch_esimd_moe_multi_v2<C, moe_rows<C>(2), 16, true>(q, items_d, nitems, N, K, q_raw, shared_x, tbl)
         NCSY_DISPATCH_IQ_CODE(code, DO_MULTI_W2)
 #undef DO_MULTI_W2
     } else {
-        // W1 (N=4096, K=768, nsb=3): ROWS=16, SPLIT=1 (WG=16, zero reduction barrier, 160 WGs = 5 WGs/core!)
-#define DO_MULTI_W1(C) launch_esimd_moe_multi_v2<C, 16, 1, false>(q, items_d, nitems, N, K, q_raw, shared_x, tbl)
+#define DO_MULTI_W1(C) launch_esimd_moe_multi_v2<C, moe_rows<C>(16), 1, false>(q, items_d, nitems, N, K, q_raw, shared_x, tbl)
         NCSY_DISPATCH_IQ_CODE(code, DO_MULTI_W1)
 #undef DO_MULTI_W1
     }
@@ -1908,11 +1990,11 @@ bool iq_esimd_moe_batch(sycl::queue& q, int code, const BatchMultiItem* bitems_d
     if (max_items <= 0 || (N & 15) != 0 || (K & 255) != 0) return false;
     const int nsb = K >> 8;
     if (nsb >= 8) {
-#define DO_BATCH_W2(C) launch_esimd_moe_batch_v2<C, 2, 16, true>(q, bitems_d, max_items, d_nitems, N, K, x_base, q_raw, tbl)
+#define DO_BATCH_W2(C) launch_esimd_moe_batch_v2<C, moe_rows<C>(2), 16, true>(q, bitems_d, max_items, d_nitems, N, K, x_base, q_raw, tbl)
         NCSY_DISPATCH_IQ_CODE(code, DO_BATCH_W2)
 #undef DO_BATCH_W2
     } else {
-#define DO_BATCH_W1(C) launch_esimd_moe_batch_v2<C, 16, 1, false>(q, bitems_d, max_items, d_nitems, N, K, x_base, q_raw, tbl)
+#define DO_BATCH_W1(C) launch_esimd_moe_batch_v2<C, moe_rows<C>(16), 1, false>(q, bitems_d, max_items, d_nitems, N, K, x_base, q_raw, tbl)
         NCSY_DISPATCH_IQ_CODE(code, DO_BATCH_W1)
 #undef DO_BATCH_W1
     }

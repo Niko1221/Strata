@@ -17,9 +17,14 @@
 
 namespace ncsy {
 
+// A packed CPU worker consumes the GPU's SOA-16 weights directly. The
+// caller checks both projections before converting the pinned slab.
+using CpuSoaDot = void (*)(const uint8_t*, int, int, int, const float*, float*, const uint8_t*);
+CpuSoaDot cpu_soa16_kernel(int code);
+
 struct CpuMoeJob {
     const uint8_t* slab = nullptr;
-    const uint8_t* w2_ptr = nullptr; // non-null for split GGUF Tier-3 file mmap (else slab + w2_off)
+    const uint8_t* w2_ptr = nullptr; // optional W2 address for split GGUF or SOA-16
     uint32_t w2_off = 0;
     uint8_t w1_code = 0;
     uint8_t w2_code = 0;
@@ -28,6 +33,7 @@ struct CpuMoeJob {
     const float* x_raw = nullptr;   // [768] unrotated latent input
     const float* x_rot = nullptr;   // [768] FWHT128-rotated latent input
     float* out = nullptr;           // [768] output buffer
+    CpuSoaDot soa1 = nullptr, soa2 = nullptr;
 };
 
 struct CpuMoeTables {
