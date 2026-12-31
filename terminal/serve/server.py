@@ -8658,6 +8658,12 @@ class Service:
                   # KV cache is gone and the Context gauge must not show it as cached
                   "gen": getattr(self.engine, "gen", None),
                   **dict(getattr(self.engine, "info", {}) or {})}
+        if "tp" in engine and engine.get("tp") is not None:
+            _tp_s = str(engine.get("tp")).strip().lower()
+            _tp_on = (_tp_s in ("1", "2", "true", "on")) if getattr(self.engine, "muse_engine", False) else (_tp_s in ("2", "true", "on"))
+            engine["tp_active"] = _tp_on
+            if _tp_on:
+                engine["tp"] = 2
         if getattr(self.engine, "ling32_engine", False) is True:     # Ling-3.2-Air: the memory tier, experts per tier, the lookahead hit rate, tok/s (serve/ling32_kind.py)
             engine["ling32"] = ling32_kind.stats_view(getattr(self.engine, "info", None), getattr(self.engine, "last", None), getattr(self.engine, "stat", None), self.totals, args=(getattr(self.engine, "spawn", None) or (None, []))[1])
         if getattr(self.engine, "nemochonk_engine", False) is True:   # NemoChonk-Nano-95B-A7B: the memory tier, experts per tier, tok/s (serve/nemochonk_kind.py)

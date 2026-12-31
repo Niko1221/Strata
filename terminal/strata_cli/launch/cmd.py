@@ -101,6 +101,13 @@ def _tier(value: str) -> str:
     raise argparse.ArgumentTypeError(f"'{value}' is not a memory tier. Choose one of: {', '.join(S.TIER_MODES)}.")
 
 
+def _tp(value: str) -> str:
+    try:
+        return S.normalize_tp(value)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e)) from None
+
+
 def _positive_float(value: str) -> float:
     try:
         v = float(value)
@@ -219,6 +226,9 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
                    help="NVIDIA, two or more cards: the engine that splits every layer across the cards (faster answers). auto (the default) uses it by itself "
                         "where it is supported and starts the normal layer split everywhere else; on asks for it and says in one line why it cannot run; "
                         "off never uses it. Your choice is saved with the preset")
+    g.add_argument("--tp", type=_tp, metavar="auto|on|off|2|1",
+                   help="Two identical cards: tensor parallelism across both GPUs (auto = engine decides, on/2 = enable TP=2, off/1 = disable TP). "
+                        "Translated to each engine's native --tp syntax and saved with the preset")
     g.add_argument("--thinking", type=_choice("a thinking setting", S.THINKING_MODES), metavar="on|off",
                    help="Ling-3.2-Air, Qwen4-35B-A3B, and Hy4.1-Flash (same as --effort high | off): whether it thinks before it answers. off answers at once; on shows its thinking as reasoning_content first. "
                         "A request can still ask the other way (enable_thinking or reasoning_effort)")
@@ -446,6 +456,8 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
         s.draft_vocab = a.draft_vocab
     if getattr(a, "split_engine", None):
         s.split_engine = a.split_engine
+    if getattr(a, "tp", None):
+        s.tp = a.tp
     if getattr(a, "thinking", None):                         # Ling-3.2-Air (strata_control/ling32_family.py): the chat template's thinking switch, serve's default
         s.thinking = a.thinking
     if getattr(a, "effort", None):                           # Qwen4-35B-A3B: the thinking effort (strata_control/qwen4_family.py EFFORTS)

@@ -148,12 +148,12 @@ class CatalogRules(unittest.TestCase):
             rows = {r.model: r for r in cat.rows()}
             from strata_control import dsv41_family, glimmer_family, ling32_family, nemochonk_family, qwen4_family
             kq = set(qwen4_family.KQ_BUILDS) if qwen4_family.KQ_PUBLIC else set()          # ISTA-DASLab's kquants, once their repo is public (they run on a Mac too)
-            # Keep the expected Mac catalog synced with current offered families (no hidden C1 builds should appear).
-            for hidden_c1 in ("UD-IQ1_S", "UD-IQ1_M", "UD-IQ2_XXS", "UD-IQ2_XS", "UD-IQ2_S", "UD-IQ2_M",
-                              "UD-Q2_K_XL", "UD-IQ3_S", "UD-Q3_K_XL", "UD-IQ4_NL", "UD-Q4_K_S",
-                              "UD-Q5_K_S", "UD-Q5_K_M", "UD-Q6_K", "Q8_0"):
-                if hidden_c1 in rows:
-                    self.assertNotEqual(rows[hidden_c1].family, "qwen4-35b-a3b")
+            # GG-06 (#12678): all 15 Unsloth Dynamic v3.5 Qwen4 builds are now offered in the catalog menu.
+            q4_models = {r.model for r in cat.rows() if r.family == "qwen4-35b-a3b"}
+            for promoted in ("UD-IQ1_S", "UD-IQ1_M", "UD-IQ2_XXS", "UD-IQ2_XS", "UD-IQ2_S", "UD-IQ2_M",
+                             "UD-Q2_K_XL", "UD-IQ3_S", "UD-Q3_K_XL", "UD-IQ4_NL", "UD-Q4_K_S",
+                             "UD-Q5_K_S", "UD-Q5_K_M", "UD-Q6_K", "Q8_0"):
+                self.assertIn(promoted, q4_models)
             for core in ("Q2_0", "IQ3_XXS", "IQ3_S", "Gyro-S", "Gyro-M", "Compact", "Balanced", "Ultra", "UD-IQ4_XS", "UD-Q4_K_XL", "UD-Q4_K_M"):
                 self.assertIn(core, rows)
             self.assertLessEqual(kq, set(rows))

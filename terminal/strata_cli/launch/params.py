@@ -51,6 +51,7 @@ PLAIN = {
     "--gpu": "Which graphics card to use.",
     "--gpu-roles": "A role for each graphics card: main, helper or off.",
     "--gpus": "Which graphics cards to use together.",
+    "--tp": "Tensor parallelism across two identical GPUs (auto, on/2, or off/1).",
 }
 _CODE = re.compile(r"\b[RTS]\d{1,2}\b[:,)]?\s*")
 
@@ -259,7 +260,7 @@ def known_flags() -> list[str]:
         "--conversation-spill-persist", "--suffix-draft", "--lookup-max-t", "--lookup-chain",
         "--pcie-frac", "--adapt-async", "--adapt-swaps", "--adapt-every", "--deterministic",
         "--no-prefill-borrow", "--ple-io", "--ple-gguf", "--skip-tau", "--cpu-coexec",
-        "--layer-split", "--peer-device", "--hy4-peer-device", "--vram-elastic", "--vram-segment-mib",
+        "--layer-split", "--peer-device", "--hy4-peer-device", "--tp", "--vram-elastic", "--vram-segment-mib",
     }
     try:
         from strata_control import tune_knobs, tuning
@@ -275,7 +276,7 @@ def flag_list(engine: str | Path | None) -> list[str] | None:
         return None
     try:
         from strata_control import tune_knobs, tuning
-        wanted = tuning.dimension_flags() | tune_knobs.arm_flags() | {"--vram-reserve-mib", "--vram-reserve-later-mib"}
+        wanted = tuning.dimension_flags() | tune_knobs.arm_flags() | {"--vram-reserve-mib", "--vram-reserve-later-mib", "--tp"}
         return tuning.engine_flag_inventory(Path(engine), wanted=wanted)
     except Exception:                                        # noqa: BLE001
         return None

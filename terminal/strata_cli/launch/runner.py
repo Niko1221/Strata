@@ -515,6 +515,32 @@ def apply_nemochonk_choices(cfg: dict, args: list, s: S.LaunchSettings) -> dict:
     return cfg
 
 
+def _tp_engine_value(tp: str | None, *, is_muse: bool = False) -> str | None:
+    """Translate LaunchSettings.tp (`auto|on|off`) into the engine binary's native `--tp` value.
+    Muse-Glimmer (`strata-glimmer`) takes `auto|1|0`; Qwen4 / NemoChonk / Flash-Next take `auto|2|1`."""
+    if not tp:
+        return None
+    norm = S.normalize_tp(tp)
+    if norm == "auto":
+        return "auto"
+    if is_muse:
+        return "1" if norm == "on" else "0"
+    return "2" if norm == "on" else "1"
+
+
+def _set_flag_value(args: list[str], flag: str, value: str) -> None:
+    out: list[str] = []
+    i = 0
+    while i < len(args):
+        if args[i] == flag:
+            i += 2 if i + 1 < len(args) and not str(args[i + 1]).startswith("--") else 1
+            continue
+        out.append(args[i])
+        i += 1
+    out.extend([flag, value])
+    args[:] = out
+
+
 def apply_choices(cfg: dict, s: S.LaunchSettings) -> dict:
     """A copy of the installed run config with this launch's context, memory format and picture choice on its engine command, so the command
     the Advanced step shows is the one these choices run (the installed config only holds the choices it was installed with). Only the command
@@ -575,6 +601,9 @@ def apply_choices(cfg: dict, s: S.LaunchSettings) -> dict:
                 put("--draft", str(resolved))
         if s.effort:
             cfg["reasoning_effort"] = GF.reasoning_level(s.effort)
+        tp_val = _tp_engine_value(getattr(s, "tp", None), is_muse=True)
+        if tp_val is not None:
+            put("--tp", tp_val)
         cfg["args"] = args
         return cfg
     if s.family in ("ling-3.2-air", "qwen4-35b-a3b") or str(cfg.get("arch") or "").lower() in ("ling32", "qwen4exp_q4_lite"):     # Ling-3.2-Air and Qwen4-35B-A3B: `--ctx`, and the Vision shard (`--vision FILE`, the encoder's `--vision-device`)
@@ -616,6 +645,9 @@ def apply_choices(cfg: dict, s: S.LaunchSettings) -> dict:
         elif getattr(s, "kv_grow", None) is False:
             args[:] = [a for a in args if a not in ("--kv-grow", "--no-kv-grow")]
             args.append("--no-kv-grow")
+        tp_val = _tp_engine_value(getattr(s, "tp", None), is_muse=False)
+        if tp_val is not None:
+            put("--tp", tp_val)
         cfg["args"] = args
         return cfg
     if s.context:
@@ -1303,6 +1335,8 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
         cfg["drafting"] = chosen
     if s.split_engine:                                       # strata_control/split_engine.py: read by apply_split_engine; "off" survives every update
         cfg["split_engine"] = s.split_engine
+    if getattr(s, "tp", None):
+        cfg["tp"] = s.tp
     cfg.setdefault("exe", "component:strata-engine")
     cfg["open_browser"] = False                              # strata launch never opens a browser by itself (only `--open` does, after the start)
     if isinstance(cfg.get("args"), list):
@@ -1627,6 +1661,18 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
                 else:
                     cargs_h += ["--vision-mode", s.vision]
         cfg["args"] = cargs_h
+    if getattr(s, "tp", None) and "--tp" not in a_changes and isinstance(cfg.get("args"), list):
+        tp_val = _tp_engine_value(s.tp, is_muse=is_glimmer)
+        if tp_val is not None:
+            cargs_tp = [str(a) for a in cfg["args"]]
+            _set_flag_value(cargs_tp, "--tp", tp_val)
+            if is_nemochonk and tp_val in ("2", "auto") and "--peer-device" not in a_changes:
+                # TP=2 and --peer-device are mutually exclusive in ncx; strip auto peer flags when TP is requested.
+                for pflag in ("--peer-device", "--peer-pool"):
+                    while pflag in cargs_tp:
+                        pi = cargs_tp.index(pflag)
+                        del cargs_tp[pi:pi + (2 if pi + 1 < len(cargs_tp) and not cargs_tp[pi + 1].startswith("--") else 1)]
+            cfg["args"] = cargs_tp
     stamp = _effort_of(base)
     if stamp:
         cfg[EFFORT_BASE_KEY] = stamp                            # what the installed config said when this copy was made (effort_moved)
