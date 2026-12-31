@@ -1476,10 +1476,11 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                             err = "native dense: HC residency recovery upload " + tensor.name + ": " + cudaGetErrorString(st);
                             return false;
                         }
-                        it->second.data = hown.release();
+                        void* dev = hown.release();
+                        it->second.data = dev;
                         it->second.resident = true;
                         it->second.bytes = hb;
-                        weights_.push_back(it->second.data);
+                        weights_.push_back(dev);
                         total += hb;
                         separate += alloc_bytes(hb);
                     }
@@ -1501,10 +1502,11 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                             err = "native dense: HC pack recovery upload " + name + ": " + cudaGetErrorString(st);
                             return false;
                         }
-                        it->second.data = hown.release();
+                        void* dev = hown.release();
+                        it->second.data = dev;
                         it->second.resident = true;
                         it->second.bytes = hb;
-                        weights_.push_back(it->second.data);
+                        weights_.push_back(dev);
                         total += hb;
                         separate += alloc_bytes(hb);
                     }

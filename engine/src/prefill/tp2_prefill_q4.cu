@@ -1421,7 +1421,7 @@ bool Tp2PrefillQ4::run(const int64_t* tokens, int64_t n, int64_t pos0,
         // #12799: invoke on_chunk only after both ranks have synchronized this chunk so
         // periodic conversation checkpoints capture consistent Rank 0 (ss) + Rank 1 (ss1) state.
         if (on_chunk) {
-            const core::OnDevice on0(p_->dev);
+            ScopedCudaDev on0(p_->device);
             if (!on_chunk(p_->R, T, p0, err)) return false;
         }
     }
