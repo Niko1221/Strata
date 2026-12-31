@@ -2132,13 +2132,18 @@ void nc_gdp_recurrence(const __nv_bfloat16* q, const __nv_bfloat16* k, const __n
                        const float* A_log, const float* dt_bias,
                        float* ssm_state, __nv_bfloat16* out,
                        int T, int n_heads, int dk, int dv, int n_hh, float decay_lower_bound, cudaStream_t stream,
-                       float* ssm_hist, bool neg_exp_a_prebaked, bool hh_outer) {
+                       float* ssm_hist, bool neg_exp_a_prebaked, bool hh_outer, bool force_block) {
     dim3 grid(n_heads, dv / 8);
     const bool aligned =
         ((((uintptr_t)ssm_state | (ssm_hist ? (uintptr_t)ssm_hist : 0u)) & 15u) == 0u) &&
         ((((uintptr_t)q | (uintptr_t)k) & 7u) == 0u) &&
         ((((uintptr_t)v | (uintptr_t)out) & 3u) == 0u);
-    static const bool block_on = !std::getenv("NC_GDP_BLOCK") || std::atoi(std::getenv("NC_GDP_BLOCK")) != 0;
+    // Issue #12786: k_gdp_recurrence_block (#11642) was measured 3.5x-4.1x slower than k_gdp_recurrence_warp128x8
+    // across sm_86 (-6-8% E2E prefill), sm_120 (RTX 5070 1.59ms vs 0.41ms; PRO 6000 1.65ms vs 0.47ms),
+    // gfx1100 (RX 7900 XT 2.69-3.18ms vs 0.68-0.74ms), and gfx1031 (RX 6700 XT 6.09ms vs 1.73-1.78ms).
+    // Default OFF across all architectures; opt-in via NC_GDP_BLOCK=1 or force_block=true for unit testing.
+    static const bool block_env = std::getenv("NC_GDP_BLOCK") && std::atoi(std::getenv("NC_GDP_BLOCK")) != 0;
+    const bool block_on = force_block || block_env;
     if (block_on && T >= 8 && ssm_hist == nullptr && dk == 128 && (dv & 7) == 0 && n_hh == 3 && aligned) {
         k_gdp_recurrence_block<<<grid, 128, 0, stream>>>(
             q, k, v, decay_raw, beta_raw, A_log, dt_bias, ssm_state, out, T, n_heads, dv,
