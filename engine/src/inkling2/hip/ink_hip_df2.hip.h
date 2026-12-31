@@ -1984,6 +1984,7 @@ struct HipDf2Hooks {
     bool r9700_fast = false;          // Opt-in R9700 FAST mode only (strictly false everywhere else!)
     bool compact_rings = false;       // Opt-in R9700 C16..C64 compact 1088-token context rings
     std::function<void(const float* d_hd_rows, const int8_t* d_aq_rows, const float* d_as_rows, int n_rows, int32_t* d_cand_out, float* d_tail_out)> head_top16;
+    std::function<bool(size_t&, size_t&)> vram_info;  // #12156: true free VRAM (accounts for other apps on Linux amdgpu)
 };
 
 struct InkHipDFlash2 {
@@ -2393,7 +2394,8 @@ struct InkHipDFlash2 {
         if (s >= 1) {
             size_t vf = 0, vt = 0;
             const size_t min_free = h.compact_rings ? (640ull << 20) : (1024ull << 20);
-            room = hipMemGetInfo(&vf, &vt) == hipSuccess && vf > 2 * one + min_free;
+            const bool have_vf = h.vram_info ? h.vram_info(vf, vt) : (hipMemGetInfo(&vf, &vt) == hipSuccess);
+            room = have_vf && vf > 2 * one + min_free;
         }
         if (!room || hipMalloc((void**)&k, one) != hipSuccess || hipMalloc((void**)&v, one) != hipSuccess) {
             (void)hipGetLastError();

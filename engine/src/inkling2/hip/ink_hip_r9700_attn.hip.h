@@ -716,6 +716,7 @@ __global__ void __launch_bounds__(256) k_r9700_logits_topk128(
     __shared__ float s_wmax[8];
     __shared__ int32_t s_wid[8];
     __shared__ int32_t s_wpos[8];
+    __shared__ int32_t s_win;
 
 #pragma unroll
     for (int k = 0; k < kLoc; ++k) {
@@ -751,10 +752,10 @@ __global__ void __launch_bounds__(256) k_r9700_logits_topk128(
             }
             out_val[static_cast<size_t>(row) * 128 + out_k] = gv;
             out_idx[static_cast<size_t>(row) * 128 + out_k] = gi;
-            s_wpos[0] = gp;
+            s_win = gp;
         }
         __syncthreads();
-        if (tid == s_wpos[0]) ++cur_k;
+        if (tid == s_win) ++cur_k;
     }
     if (tid == 0) out_finite[row] = static_cast<uint8_t>(s_fin != 0 ? 1 : 0);
 #else

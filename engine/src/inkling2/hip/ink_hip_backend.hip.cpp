@@ -69,6 +69,88 @@ struct DeviceMemoryInfo {
     uint64_t reserve_bytes = 0;
 };
 
+// #12156: On Linux discrete amdgpu, hipMemGetInfo() does not reflect VRAM held by other processes
+// (desktop compositor, browser, other engines). Read the kernel's true VRAM counters from sysfs
+// (/sys/bus/pci/devices/<bus_id>/mem_info_vram_{total,used}) and take min(hip_free, sysfs_free).
+static bool query_linux_amdgpu_sysfs_vram(int dev, size_t& out_free, size_t& out_total) noexcept {
+#if defined(__linux__)
+    if (dev < 0) {
+        if (hipGetDevice(&dev) != hipSuccess) {
+            (void)hipGetLastError();
+            return false;
+        }
+    }
+    char bus_id[64]{};
+    if (hipDeviceGetPCIBusId(bus_id, static_cast<int>(sizeof(bus_id)), dev) != hipSuccess || !bus_id[0]) {
+        (void)hipGetLastError();
+        return false;
+    }
+    for (char* p = bus_id; *p; ++p) {
+        if (*p >= 'A' && *p <= 'F') *p = static_cast<char>(*p - 'A' + 'a');
+    }
+    auto read_u64 = [](const char* path, uint64_t& val) -> bool {
+        std::FILE* f = std::fopen(path, "r");
+        if (!f) return false;
+        unsigned long long v = 0;
+        const bool ok = (std::fscanf(f, "%llu", &v) == 1);
+        std::fclose(f);
+        if (ok) val = static_cast<uint64_t>(v);
+        return ok;
+    };
+    char p_tot[160], p_used[160];
+    std::snprintf(p_tot, sizeof(p_tot), "/sys/bus/pci/devices/%s/mem_info_vram_total", bus_id);
+    std::snprintf(p_used, sizeof(p_used), "/sys/bus/pci/devices/%s/mem_info_vram_used", bus_id);
+    uint64_t stot = 0, sused = 0;
+    if (!read_u64(p_tot, stot) || !read_u64(p_used, sused) || stot == 0) return false;
+    out_total = static_cast<size_t>(stot);
+    out_free = (stot > sused) ? static_cast<size_t>(stot - sused) : 0u;
+    return true;
+#else
+    (void)dev; (void)out_free; (void)out_total;
+    return false;
+#endif
+}
+
+static bool query_hip_vram_info(int dev, bool is_uma, size_t& fr, size_t& tot) noexcept {
+    fr = 0;
+    tot = 0;
+    const bool hip_ok_flag = (hipMemGetInfo(&fr, &tot) == hipSuccess);
+    if (!hip_ok_flag) (void)hipGetLastError();
+#if defined(__linux__)
+    if (!is_uma) {
+        size_t sfr = 0, stot = 0;
+        if (query_linux_amdgpu_sysfs_vram(dev, sfr, stot)) {
+            if (!hip_ok_flag) {
+                fr = sfr;
+                tot = stot;
+                return true;
+            }
+            if (sfr < fr) fr = sfr;
+            if (tot == 0) tot = stot;
+            return true;
+        }
+    }
+#else
+    (void)dev; (void)is_uma;
+#endif
+    return hip_ok_flag;
+}
+
+static bool vram_guard_hip_driver_mem(void* ctx, size_t* free_b, size_t* total_b) noexcept {
+    if (!free_b || !total_b) return false;
+    const int want_dev = static_cast<int>(reinterpret_cast<intptr_t>(ctx));
+    int prev = -1;
+    (void)hipGetDevice(&prev);
+    const bool switched = (want_dev >= 0 && prev >= 0 && prev != want_dev && hipSetDevice(want_dev) == hipSuccess);
+    size_t fr = 0, tot = 0;
+    const bool ok = query_hip_vram_info(want_dev, false, fr, tot);
+    if (switched) (void)hipSetDevice(prev);
+    if (!ok) return false;
+    *free_b = fr;
+    *total_b = tot;
+    return true;
+}
+
 static DeviceMemoryInfo query_device_memory(int gpu_index) noexcept {
     DeviceMemoryInfo info{};
     hipDeviceProp_t dp{};
@@ -80,7 +162,7 @@ static DeviceMemoryInfo query_device_memory(int gpu_index) noexcept {
         info.is_uma = (dp.integrated != 0) || is_known_amd_igpu_arch(dp.gcnArchName);
     }
     size_t fr = 0, tot = 0;
-    if (hipMemGetInfo(&fr, &tot) == hipSuccess) {
+    if (query_hip_vram_info(gpu_index, info.is_uma, fr, tot)) {
         info.carveout_free_bytes = fr;
         info.carveout_total_bytes = tot;
     }
@@ -471,7 +553,7 @@ struct VisitKvPool {
 
         int new_cap = std::min(max_total_pages, std::max(min_pages, std::max(16, cap_pages * 2)));
         size_t vfree = 0, vtot = 0;
-        const bool have_vinfo = (!is_uma && !host_offload && hipMemGetInfo(&vfree, &vtot) == hipSuccess);
+        const bool have_vinfo = (!is_uma && !host_offload && query_hip_vram_info(-1, is_uma, vfree, vtot));
         bool force_spill = false;
         if (have_vinfo) {
             // Avoid 3x doubling OOM spike on tight-VRAM 16 GB discrete GPUs (#6613 / #6621):
@@ -1111,11 +1193,13 @@ public:
                         const int cap_c = std::min(rcfg.prefill_chunk, r9700::detail::env_set("STRATA_INK_R9700_CHUNK") ? 16384 : 2048);
                         r9700_->cfg.prefill_chunk = cap_c;
                         guard_.max_prefill_chunk = std::max(guard_.max_prefill_chunk, cap_c);
+                        if (!r9700_chunk_explicit && cap_c > 512) r9700_chunk_pending_ = cap_c;
                     }
                 } else if (rcfg.prefill_chunk > 0) {
                     const int cap_c = (opts.parallel > 1) ? std::min(rcfg.prefill_chunk, 2048) : rcfg.prefill_chunk;
                     r9700_->cfg.prefill_chunk = cap_c;
                     guard_.max_prefill_chunk = std::max(guard_.max_prefill_chunk, cap_c);
+                    if (!r9700_chunk_explicit && cap_c > 512) r9700_chunk_pending_ = cap_c;
                 }
                 std::fprintf(stderr,
                              "[ink-hip] R9700 opt-in active (mode=%s, q8_trunk=%d, gqa4=%d, kcoal=%d, q4_scr=%d, df2_fast=%d, fp8_moe=%d, chunk=%d)\n",
@@ -1959,7 +2043,7 @@ public:
             // reporter's R9700 with 29 GB free), so the single arena allocation failed "out of memory" before any model line. What is free NOW (the trunk is
             // already in it) bounds the arena as well, like the CUDA backend's free-VRAM sizing.
             size_t fr_now = 0, tot_now = 0;
-            if (hipMemGetInfo(&fr_now, &tot_now) == hipSuccess) {
+            if (query_hip_vram_info(gpu0_id_, mem_info_.is_uma, fr_now, tot_now)) {
                 uint64_t eff_fr = fr_now, eff_tot = tot_now;
                 effective_uma_memory(mem_info_.is_uma, fr_now, tot_now, eff_fr, eff_tot);
                 // The OS / desktop reserve stays in (it was 0 for R9700 FAST at --parallel >= 16): on a card that other programs share, the arena must leave it free. The KV estimate
@@ -2573,7 +2657,7 @@ public:
         // is tight (e.g. 16 GB RX 9070 XT running 14.35 GB SQ-15 at 32K or Windows RX 9060 XT 16 GB SQ-10 at 256K).
         if (!mem_info_.is_uma) {
             size_t post_free = 0, post_tot = 0;
-            if (hipMemGetInfo(&post_free, &post_tot) == hipSuccess) {
+            if (query_hip_vram_info(gpu0_id_, mem_info_.is_uma, post_free, post_tot)) {
                 const size_t fp16_page_kv_b = static_cast<size_t>(kKvPageTokens) * kv_dim * 2u * 2u;  // K + V in FP16
                 const size_t fp16_kv_need =
                     (static_cast<size_t>(c_.n_swa_visits) * max_slots_ * max_swa_pages +
@@ -2608,21 +2692,37 @@ public:
                                      tight_chunk, post_free / 1048576.0);
                     }
                 }
-                // R9700 default-set VRAM guard: the big prefill chunk needs more scratch than the 512 one (measured 5.66 GiB at chunk 8192, one slot, 32K prompt: peak 26.21 against 20.55 GiB;
-                // about 0.9 GiB at chunk 2048 and 4 slots). Keep it only when the free VRAM after start-up covers that extra scratch (5.7 GiB scaled by the extra tokens) plus 2 GiB.
+                // R9700 default-set and --fast-kernels VRAM guard (#7678/#7679): step down big prefill chunks
+                // (16384 -> 8192 -> 2048 -> 512) so scratch + KV reserve never pushes VRAM into OOM or amdgpu faults.
                 if (r9700_ && r9700_chunk_pending_ > 0) {
                     const int big = r9700_chunk_pending_;
                     r9700_chunk_pending_ = 0;
                     const double free_gib = static_cast<double>(post_free) / 1073741824.0;
-                    const double need_gib = 5.7 * static_cast<double>(big - 512) / (8192.0 - 512.0) + 2.0;
-                    if (free_gib < need_gib) {
-                        r9700_->cfg.prefill_chunk = 512;
-                        guard_.max_prefill_chunk = std::min(guard_.max_prefill_chunk, 512);
-                        std::fprintf(stderr, "[ink-hip] R9700 prefill chunk 512 per step (VRAM guard: %.2f GiB free after start-up, the chunk of %d needs %.2f GiB; STRATA_INK_R9700_CHUNK=N written out overrides); %s\n",
-                                     free_gib, big, need_gib, r9700_cand_note_.c_str());
+                    const double kv_est_gib = (default_kv_dtype_ == KvDtype::FP8_E4M3 ? 0.55 : 1.0) *
+                                              static_cast<double>(fp16_kv_need + sconv_need) / 1073741824.0;
+                    auto chunk_need_gib = [&](int ch) -> double {
+                        const double scratch_g = 5.7 * static_cast<double>(std::max(0, ch - 512)) / (8192.0 - 512.0);
+                        return scratch_g + 2.0 + (r9700_->cfg.v2 ? std::min(kv_est_gib, 4.0) : 0.0);
+                    };
+                    int chosen = big;
+                    if (free_gib < chunk_need_gib(chosen)) {
+                        const int steps[3] = {8192, 2048, 512};
+                        chosen = 512;
+                        for (int st : steps) {
+                            if (st < big && free_gib >= chunk_need_gib(st)) {
+                                chosen = st;
+                                break;
+                            }
+                        }
+                    }
+                    if (chosen < big) {
+                        r9700_->cfg.prefill_chunk = chosen;
+                        guard_.max_prefill_chunk = std::min(guard_.max_prefill_chunk, chosen);
+                        std::fprintf(stderr, "[ink-hip] R9700 prefill chunk %d per step (VRAM guard: %.2f GiB free after start-up, chunk %d needs %.2f GiB; STRATA_INK_R9700_CHUNK=N overrides); %s\n",
+                                     chosen, free_gib, big, chunk_need_gib(big), r9700_cand_note_.c_str());
                     } else {
-                        std::fprintf(stderr, "[ink-hip] R9700 prefill chunk %d per step (default rule: %d parallel slot%s, %.2f GiB free after start-up, needs %.2f GiB); %s\n",
-                                     big, opts.parallel, opts.parallel == 1 ? "" : "s", free_gib, need_gib, r9700_cand_note_.c_str());
+                        std::fprintf(stderr, "[ink-hip] R9700 prefill chunk %d per step (%s rule: %d parallel slot%s, %.2f GiB free after start-up, needs %.2f GiB); %s\n",
+                                     big, r9700_->cfg.v2 ? "fast-kernels" : "default", opts.parallel, opts.parallel == 1 ? "" : "s", free_gib, chunk_need_gib(big), r9700_cand_note_.c_str());
                     }
                 }
             }
@@ -2721,7 +2821,7 @@ public:
 
             // 2. Native FP8_E4M3FN dense trunk (legacy fallback only when Q8_g32 trunk is disabled)
             size_t free_now = 0, tot_now = 0;
-            (void)hipMemGetInfo(&free_now, &tot_now);
+            (void)query_hip_vram_info(gpu0_id_, mem_info_.is_uma, free_now, tot_now);
             if (!r9700_->q8_trunk_ready && r9700_->cfg.fp8_trunk && free_now >= (1536ULL << 20)) {
                 if (r9700_->fp8_blaslt.init(stream_)) {
                     std::fprintf(stderr, "[ink-hip] R9700 FP8 hipBLASLt Tensile GEMM active (233 TFLOP/s gfx1201)\n");
@@ -2795,7 +2895,7 @@ public:
                     } else {
                         (void)hipGetLastError();
                     }
-                    (void)hipMemGetInfo(&free_now, &tot_now);
+                    (void)query_hip_vram_info(gpu0_id_, mem_info_.is_uma, free_now, tot_now);
                     if (max_slots_ <= 16 && free_now >= (128ULL << 20)) {
                         (void)r9700_->ensure_pass_msgs(16);
                     } else if (max_slots_ > 16 && free_now >= (512ULL << 20)) {
@@ -2806,7 +2906,7 @@ public:
 
             // 4. WinPath16 buffers (used by both DSpark AND DFlash 2 on-GPU tree verify!)
             if (r9700_->cfg.spec_opt && (has_dspark_ || has_df2_)) {
-                (void)hipMemGetInfo(&free_now, &tot_now);
+                (void)query_hip_vram_info(gpu0_id_, mem_info_.is_uma, free_now, tot_now);
                 const int V = c_.vocab_unpadded;
                 const int D = c_.hidden;
                 const char* scr_env = std::getenv("STRATA_INK_R9700_INT4_SCREEN");
@@ -2840,8 +2940,9 @@ public:
                 }
             }
             // 5. Pre-grow SWA & Global KV pools at init on single/low-concurrency R9700 so grow_pool NEVER stalls mid-prefill or mid-decode!
+            // #7678/#7679: Always reserve room for the active prefill chunk scratch + 2.5 GiB headroom so 256K never fills the card at init.
             if (r9700_v2() && max_slots_ <= 4 && !mem_info_.is_uma) {
-                (void)hipMemGetInfo(&free_now, &tot_now);
+                (void)query_hip_vram_info(gpu0_id_, mem_info_.is_uma, free_now, tot_now);
                 const size_t elem_b = is_fp8 ? 1u : 2u;
                 const size_t sc_b   = is_fp8 ? (static_cast<size_t>(kKvPageTokens) * sizeof(float) * 2u) : 0u;
                 const size_t page_tot_b = static_cast<size_t>(kKvPageTokens) * kv_dim * elem_b * 2u + sc_b;
@@ -2849,7 +2950,9 @@ public:
                     static_cast<size_t>(c_.n_swa_visits) * max_slots_ * max_swa_pages +
                     static_cast<size_t>(c_.n_global_visits) * max_slots_ * max_glob_pages;
                 const size_t full_kv_b = tot_pages * page_tot_b;
-                if (free_now >= full_kv_b + (2560ULL << 20)) {
+                const int eff_ch = std::max(512, r9700_->cfg.prefill_chunk > 0 ? r9700_->cfg.prefill_chunk : guard_.max_prefill_chunk);
+                const size_t scratch_reserve = static_cast<size_t>(eff_ch) * (512ULL << 10);
+                if (free_now >= full_kv_b + scratch_reserve + (2560ULL << 20)) {
                     std::string gerr;
                     for (auto& p : swa_pools_)  (void)p.grow_pool(max_slots_ * max_swa_pages, stream_, gerr, 0);
                     for (auto& p : glob_pools_) (void)p.grow_pool(max_slots_ * max_glob_pages, stream_, gerr, 0);
@@ -3231,24 +3334,49 @@ public:
         }
     }
 
+    bool ensure_slot_sconv_snap(GpuSlotMeta& sl) noexcept {
+        if (sl.sconv_snap_k.dev_ptr && sl.sconv_snap_v.dev_ptr &&
+            sl.sconv_snap_attn.dev_ptr && sl.sconv_snap_mlp.dev_ptr &&
+            sl.sconv_rec_k.dev_ptr && sl.sconv_rec_v.dev_ptr &&
+            sl.sconv_rec_attn.dev_ptr && sl.sconv_rec_mlp.dev_ptr) {
+            return true;
+        }
+        free_gpu_buffer(sl.sconv_snap_k); free_gpu_buffer(sl.sconv_snap_v);
+        free_gpu_buffer(sl.sconv_snap_attn); free_gpu_buffer(sl.sconv_snap_mlp);
+        free_gpu_buffer(sl.sconv_rec_k); free_gpu_buffer(sl.sconv_rec_v);
+        free_gpu_buffer(sl.sconv_rec_attn); free_gpu_buffer(sl.sconv_rec_mlp);
+        const int kv_dim = c_.n_kv * c_.head_dim;
+        const size_t kv_one = 3u * kv_dim * sizeof(uint16_t);
+        const size_t h_one  = 3u * c_.hidden * sizeof(uint16_t);
+        const size_t kv_rec = 8u * kv_dim * sizeof(uint16_t);
+        const size_t h_rec  = 8u * c_.hidden * sizeof(uint16_t);
+        const bool ok =
+            alloc_gpu_buffer(sl.sconv_snap_k, static_cast<size_t>(c_.n_visits) * kv_one, mem_info_.is_uma) == hipSuccess &&
+            alloc_gpu_buffer(sl.sconv_snap_v, static_cast<size_t>(c_.n_visits) * kv_one, mem_info_.is_uma) == hipSuccess &&
+            alloc_gpu_buffer(sl.sconv_snap_attn, static_cast<size_t>(c_.n_visits) * h_one, mem_info_.is_uma) == hipSuccess &&
+            alloc_gpu_buffer(sl.sconv_snap_mlp, static_cast<size_t>(c_.n_visits) * h_one, mem_info_.is_uma) == hipSuccess &&
+            alloc_gpu_buffer(sl.sconv_rec_k, static_cast<size_t>(c_.n_visits) * kv_rec, mem_info_.is_uma) == hipSuccess &&
+            alloc_gpu_buffer(sl.sconv_rec_v, static_cast<size_t>(c_.n_visits) * kv_rec, mem_info_.is_uma) == hipSuccess &&
+            alloc_gpu_buffer(sl.sconv_rec_attn, static_cast<size_t>(c_.n_visits) * h_rec, mem_info_.is_uma) == hipSuccess &&
+            alloc_gpu_buffer(sl.sconv_rec_mlp, static_cast<size_t>(c_.n_visits) * h_rec, mem_info_.is_uma) == hipSuccess;
+        if (!ok) {
+            (void)hipGetLastError();
+            free_gpu_buffer(sl.sconv_snap_k); free_gpu_buffer(sl.sconv_snap_v);
+            free_gpu_buffer(sl.sconv_snap_attn); free_gpu_buffer(sl.sconv_snap_mlp);
+            free_gpu_buffer(sl.sconv_rec_k); free_gpu_buffer(sl.sconv_rec_v);
+            free_gpu_buffer(sl.sconv_rec_attn); free_gpu_buffer(sl.sconv_rec_mlp);
+            sl.has_snap = false;
+            sl.sconv_rec_n = 0;
+            return false;
+        }
+        return true;
+    }
+
     void snapshot_slot(int slot) override {
         if (slot < 0 || slot >= max_slots_ || !slots_[slot].allocated) return;
         auto& sl = slots_[slot];
         const int kv_dim = c_.n_kv * c_.head_dim;
-        const size_t kv_one = 3u * kv_dim * sizeof(uint16_t);
-        const size_t h_one  = 3u * c_.hidden * sizeof(uint16_t);
-        if (!sl.sconv_snap_k.dev_ptr) {
-            hip_ign(alloc_gpu_buffer(sl.sconv_snap_k, static_cast<size_t>(c_.n_visits) * kv_one, mem_info_.is_uma));
-            hip_ign(alloc_gpu_buffer(sl.sconv_snap_v, static_cast<size_t>(c_.n_visits) * kv_one, mem_info_.is_uma));
-            hip_ign(alloc_gpu_buffer(sl.sconv_snap_attn, static_cast<size_t>(c_.n_visits) * h_one, mem_info_.is_uma));
-            hip_ign(alloc_gpu_buffer(sl.sconv_snap_mlp, static_cast<size_t>(c_.n_visits) * h_one, mem_info_.is_uma));
-            const size_t kv_rec = 8u * kv_dim * sizeof(uint16_t);
-            const size_t h_rec  = 8u * c_.hidden * sizeof(uint16_t);
-            hip_ign(alloc_gpu_buffer(sl.sconv_rec_k, static_cast<size_t>(c_.n_visits) * kv_rec, mem_info_.is_uma));
-            hip_ign(alloc_gpu_buffer(sl.sconv_rec_v, static_cast<size_t>(c_.n_visits) * kv_rec, mem_info_.is_uma));
-            hip_ign(alloc_gpu_buffer(sl.sconv_rec_attn, static_cast<size_t>(c_.n_visits) * h_rec, mem_info_.is_uma));
-            hip_ign(alloc_gpu_buffer(sl.sconv_rec_mlp, static_cast<size_t>(c_.n_visits) * h_rec, mem_info_.is_uma));
-        }
+        if (!ensure_slot_sconv_snap(sl)) return;
         // 2 batched launches across all 48 visits instead of 192 hipMemcpyAsync calls!
         k_sconv_snapshot_pair<<<dim3((kv_dim + 255) / 256, c_.n_visits), 256, 0, stream_>>>(
             reinterpret_cast<const uint16_t*>(d_sconv_k_all_.dev_ptr),
@@ -3744,19 +3872,22 @@ public:
                                      (d_aq_rows != nullptr && d_as_rows != nullptr), d_aq_rows, d_as_rows);
             };
         }
+        d->h.vram_info = [this](size_t& vf, size_t& vt) -> bool {
+            return query_hip_vram_info(gpu0_id_, mem_info_.is_uma, vf, vt);
+        };
         if (const char* e = std::getenv("STRATA_INK_DFLASH2_RATIO"); e && *e && std::atof(e) > 0.0) { df2_ratio_ = std::atof(e); df2_ratio_set_ = true; }
         else if (opts.spec_cost > 0.0) { df2_ratio_ = opts.spec_cost; df2_ratio_set_ = true; }
         if (opts.spec_plain > 0.0) df2_plain_ = opts.spec_plain;
         if (const char* e = std::getenv("STRATA_INK_DFLASH2_PLAIN"); e && *e) df2_plain_ = std::atof(e);
         size_t f0 = 0, t0 = 0, f1 = 0, t1 = 0;
-        (void)hipMemGetInfo(&f0, &t0);
+        (void)query_hip_vram_info(gpu0_id_, mem_info_.is_uma, f0, t0);
         std::string e2;
         if (!d->load(path, e2)) {
             std::fprintf(stderr, "[ink-hip] DFlash 2 could not start (%s): no drafter\n", e2.c_str());
             d->free_all();
             return;
         }
-        (void)hipMemGetInfo(&f1, &t1);
+        (void)query_hip_vram_info(gpu0_id_, mem_info_.is_uma, f1, t1);
         std::fprintf(stderr, "[ink-hip] DFlash 2 drafter: %s (weights %.0f MiB, scratch %.0f MiB, %.0f MiB of the card; block weights %s, codebooks %s, window ratio %.2f)\n", path.c_str(),
                      d->bytes_weights / 1048576.0, d->bytes_scratch / 1048576.0, (f0 > f1 ? f0 - f1 : 0) / 1048576.0,
                      d->L[0].kg == 3 ? "pre-quantized mix (Q8 attention, SF4 feed-forward)" : (d->L[0].kg == 0 ? "bf16" : (d->L[0].kg == 2 ? (d->L[0].kq == 2 ? "4-bit" : "Q8 attention, 4-bit feed-forward") : "Q8")), d->host_codebooks ? "host (mapped)" : "GPU", df2_ratio_);
@@ -3820,7 +3951,7 @@ public:
     // tokens, never over what the SWA ring allows), and later batches are cut that small from the start. False when the piece is already small or carries image rows.
     bool shrink_cuts_after_oom(const StepBatch& batch, const StepBatch& sub, int off, std::vector<int>& cuts, size_t ci) {
         const int sub_n = sub.n_tokens;
-        if (!scratch_oom_ || sub_n <= 256 || batch.img_embeds != nullptr || ci >= cuts.size()) return false;
+        if (!scratch_oom_ || sub_n <= 256 || ci >= cuts.size()) return false;
         const int cap2 = std::min(std::max(256, sub_n / 2), batch_token_cap(sub));
         if (cap2 >= sub_n) return false;
         scratch_cap_limit_ = cap2;
@@ -4207,20 +4338,10 @@ public:
                 for (double& v : df2_->pst) v = 0.0;
             }
             auto& sl = slots_[0];
-            if (!sl.sconv_snap_k.dev_ptr) {
-                const int trunk_kvd = c_.n_kv * c_.head_dim;
-                const size_t kv_one = 3u * trunk_kvd * sizeof(uint16_t);
-                const size_t h_one  = 3u * c_.hidden * sizeof(uint16_t);
-                const size_t kv_rec = 8u * trunk_kvd * sizeof(uint16_t);
-                const size_t h_rec  = 8u * c_.hidden * sizeof(uint16_t);
-                (void)alloc_gpu_buffer(sl.sconv_snap_k, static_cast<size_t>(c_.n_visits) * kv_one, mem_info_.is_uma);
-                (void)alloc_gpu_buffer(sl.sconv_snap_v, static_cast<size_t>(c_.n_visits) * kv_one, mem_info_.is_uma);
-                (void)alloc_gpu_buffer(sl.sconv_snap_attn, static_cast<size_t>(c_.n_visits) * h_one, mem_info_.is_uma);
-                (void)alloc_gpu_buffer(sl.sconv_snap_mlp, static_cast<size_t>(c_.n_visits) * h_one, mem_info_.is_uma);
-                (void)alloc_gpu_buffer(sl.sconv_rec_k, static_cast<size_t>(c_.n_visits) * kv_rec, mem_info_.is_uma);
-                (void)alloc_gpu_buffer(sl.sconv_rec_v, static_cast<size_t>(c_.n_visits) * kv_rec, mem_info_.is_uma);
-                (void)alloc_gpu_buffer(sl.sconv_rec_attn, static_cast<size_t>(c_.n_visits) * h_rec, mem_info_.is_uma);
-                (void)alloc_gpu_buffer(sl.sconv_rec_mlp, static_cast<size_t>(c_.n_visits) * h_rec, mem_info_.is_uma);
+            if (!ensure_slot_sconv_snap(sl)) {
+                reset_slot(0);
+                (void)hipStreamSynchronize(stream_);
+                return;
             }
             sl.seq_len = 1;
             uint64_t kv_gen_sum = ((1ULL + dspark_ptr_gen_) ^ (r9700_attn_tier(1) << 58)) ^ r9700_scratch_gen_mix();
@@ -4310,9 +4431,18 @@ public:
         if (need_q8 && !r9700_->ensure_q8_act(B_act)) { err = "[ink-hip] r9700 q8_act alloc failed"; return false; }
         if (need_gqa_part) {
             if (B_act <= 256) {
-                if (!r9700_->ensure_gqa_part(B_act, c_.n_head)) { err = "[ink-hip] r9700 gqa_part alloc failed"; return false; }
+                if (!r9700_->ensure_gqa_part(B_act, c_.n_head)) {
+                    // #7679: Gracefully fall back to standard attention instead of fatally aborting on tight VRAM!
+                    std::fprintf(stderr, "[ink-hip] R9700 gqa_part alloc failed for B=%d: disabling gqa4_attn and falling back to standard attention\n", B_act);
+                    r9700_->cfg.gqa4_attn = false;
+                    invalidate_graph();
+                }
             } else {
-                if (!r9700_->ensure_r_clip(B_act, c_.n_head)) { err = "[ink-hip] r9700 r_clip alloc failed"; return false; }
+                if (!r9700_->ensure_r_clip(B_act, c_.n_head)) {
+                    std::fprintf(stderr, "[ink-hip] R9700 r_clip alloc failed for B=%d: disabling gqa4_attn and falling back to standard attention\n", B_act);
+                    r9700_->cfg.gqa4_attn = false;
+                    invalidate_graph();
+                }
             }
         }
         if (n_scr_rows > 0 && r9700_->screen_q4_full_vocab > 0 && !r9700_->ensure_scr_cand(n_scr_rows)) {
@@ -5183,23 +5313,7 @@ public:
 
         if (!ensure_batch_scratch(kTreeMaxM, err)) return 0;
         if (!ensure_tree_scratch(err)) return 0;
-        if (!sl.sconv_snap_k.dev_ptr) {
-            const int trunk_kvd = c_.n_kv * c_.head_dim;
-            const size_t kv_one = 3u * trunk_kvd * sizeof(uint16_t);
-            const size_t h_one  = 3u * c_.hidden * sizeof(uint16_t);
-            const size_t kv_rec = 8u * trunk_kvd * sizeof(uint16_t);
-            const size_t h_rec  = 8u * c_.hidden * sizeof(uint16_t);
-            if (!hip_ok(alloc_gpu_buffer(sl.sconv_snap_k, static_cast<size_t>(c_.n_visits) * kv_one, mem_info_.is_uma), "df2 snap k", err) ||
-                !hip_ok(alloc_gpu_buffer(sl.sconv_snap_v, static_cast<size_t>(c_.n_visits) * kv_one, mem_info_.is_uma), "df2 snap v", err) ||
-                !hip_ok(alloc_gpu_buffer(sl.sconv_snap_attn, static_cast<size_t>(c_.n_visits) * h_one, mem_info_.is_uma), "df2 snap a", err) ||
-                !hip_ok(alloc_gpu_buffer(sl.sconv_snap_mlp, static_cast<size_t>(c_.n_visits) * h_one, mem_info_.is_uma), "df2 snap m", err) ||
-                !hip_ok(alloc_gpu_buffer(sl.sconv_rec_k, static_cast<size_t>(c_.n_visits) * kv_rec, mem_info_.is_uma), "df2 rec k", err) ||
-                !hip_ok(alloc_gpu_buffer(sl.sconv_rec_v, static_cast<size_t>(c_.n_visits) * kv_rec, mem_info_.is_uma), "df2 rec v", err) ||
-                !hip_ok(alloc_gpu_buffer(sl.sconv_rec_attn, static_cast<size_t>(c_.n_visits) * h_rec, mem_info_.is_uma), "df2 rec a", err) ||
-                !hip_ok(alloc_gpu_buffer(sl.sconv_rec_mlp, static_cast<size_t>(c_.n_visits) * h_rec, mem_info_.is_uma), "df2 rec m", err)) {
-                return 0;
-            }
-        }
+        if (!ensure_slot_sconv_snap(sl)) return 0;
 
         TreeMetaDev h_tmeta{};
         h_tmeta.base_pos = anchor_pos;
@@ -5478,23 +5592,7 @@ public:
         if (!ensure_tree_scratch(err)) return 0;
 
         // Ensure slot snapshot & record buffers exist so rollback_slot() stays 100% exact on early EOS!
-        if (!sl.sconv_snap_k.dev_ptr) {
-            const int trunk_kvd = c_.n_kv * c_.head_dim;
-            const size_t kv_one = 3u * trunk_kvd * sizeof(uint16_t);
-            const size_t h_one  = 3u * c_.hidden * sizeof(uint16_t);
-            const size_t kv_rec = 8u * trunk_kvd * sizeof(uint16_t);
-            const size_t h_rec  = 8u * c_.hidden * sizeof(uint16_t);
-            if (!hip_ok(alloc_gpu_buffer(sl.sconv_snap_k, static_cast<size_t>(c_.n_visits) * kv_one, mem_info_.is_uma), "tree snap k", err) ||
-                !hip_ok(alloc_gpu_buffer(sl.sconv_snap_v, static_cast<size_t>(c_.n_visits) * kv_one, mem_info_.is_uma), "tree snap v", err) ||
-                !hip_ok(alloc_gpu_buffer(sl.sconv_snap_attn, static_cast<size_t>(c_.n_visits) * h_one, mem_info_.is_uma), "tree snap a", err) ||
-                !hip_ok(alloc_gpu_buffer(sl.sconv_snap_mlp, static_cast<size_t>(c_.n_visits) * h_one, mem_info_.is_uma), "tree snap m", err) ||
-                !hip_ok(alloc_gpu_buffer(sl.sconv_rec_k, static_cast<size_t>(c_.n_visits) * kv_rec, mem_info_.is_uma), "tree rec k", err) ||
-                !hip_ok(alloc_gpu_buffer(sl.sconv_rec_v, static_cast<size_t>(c_.n_visits) * kv_rec, mem_info_.is_uma), "tree rec v", err) ||
-                !hip_ok(alloc_gpu_buffer(sl.sconv_rec_attn, static_cast<size_t>(c_.n_visits) * h_rec, mem_info_.is_uma), "tree rec a", err) ||
-                !hip_ok(alloc_gpu_buffer(sl.sconv_rec_mlp, static_cast<size_t>(c_.n_visits) * h_rec, mem_info_.is_uma), "tree rec m", err)) {
-                return 0;
-            }
-        }
+        if (!ensure_slot_sconv_snap(sl)) return 0;
 
         // Pre-ensure DSpark context capacity for anchor_pos + 8 before capturing/launching graphs!
         const int old_ds_cap = sl.dspark_cap;
@@ -6304,7 +6402,10 @@ public:
 
         // ---- STAGE 2: Snapshot all n_slots + ONE 48-Visit Batched Verify (B = n_slots * L) ----
         // Uses on-GPU k_logits_argmax_rows_halo (768 B D2H instead of 77.2 MB D2H + CPU argmax!)
-        for (int i = 0; i < n_slots; ++i) snapshot_slot(slots[i]);
+        for (int i = 0; i < n_slots; ++i) {
+            snapshot_slot(slots[i]);
+            if (!slots_[slots[i]].has_snap) return 0;
+        }
 
         StepBatch vbatch;
         vbatch.capture_taps = true;
@@ -6384,23 +6485,7 @@ public:
         if (!ensure_dspark_scratch(B_ds, D, q_dim, kv_dim, inter, err)) return 0;
         if (!ensure_batch_scratch(kTreeMaxM, err)) return 0;
         if (!ensure_tree_scratch(err)) return 0;
-        if (!sl.sconv_snap_k.dev_ptr) {
-            const int trunk_kvd = c_.n_kv * c_.head_dim;
-            const size_t kv_one = 3u * trunk_kvd * sizeof(uint16_t);
-            const size_t h_one  = 3u * c_.hidden * sizeof(uint16_t);
-            const size_t kv_rec = 8u * trunk_kvd * sizeof(uint16_t);
-            const size_t h_rec  = 8u * c_.hidden * sizeof(uint16_t);
-            if (!hip_ok(alloc_gpu_buffer(sl.sconv_snap_k, static_cast<size_t>(c_.n_visits) * kv_one, false), "st snap k", err) ||
-                !hip_ok(alloc_gpu_buffer(sl.sconv_snap_v, static_cast<size_t>(c_.n_visits) * kv_one, false), "st snap v", err) ||
-                !hip_ok(alloc_gpu_buffer(sl.sconv_snap_attn, static_cast<size_t>(c_.n_visits) * h_one, false), "st snap a", err) ||
-                !hip_ok(alloc_gpu_buffer(sl.sconv_snap_mlp, static_cast<size_t>(c_.n_visits) * h_one, false), "st snap m", err) ||
-                !hip_ok(alloc_gpu_buffer(sl.sconv_rec_k, static_cast<size_t>(c_.n_visits) * kv_rec, false), "st rec k", err) ||
-                !hip_ok(alloc_gpu_buffer(sl.sconv_rec_v, static_cast<size_t>(c_.n_visits) * kv_rec, false), "st rec v", err) ||
-                !hip_ok(alloc_gpu_buffer(sl.sconv_rec_attn, static_cast<size_t>(c_.n_visits) * h_rec, false), "st rec a", err) ||
-                !hip_ok(alloc_gpu_buffer(sl.sconv_rec_mlp, static_cast<size_t>(c_.n_visits) * h_rec, false), "st rec m", err)) {
-                return 0;
-            }
-        }
+        if (!ensure_slot_sconv_snap(sl)) return 0;
         const int old_ds_cap = sl.dspark_cap;
         if (!ensure_dspark_slot_cap(sl, anchor_pos + kTreeMaxM, err)) return 0;
         if (!d_ds_k_ptrs_[0].dev_ptr || sl.dspark_cap != old_ds_cap) {
@@ -7010,7 +7095,7 @@ public:
         if (!vision_.loaded) {
             if (!mem_info_.is_uma && elastic_.active() && !elastic_off_) {
                 size_t vf = 0, vt = 0;
-                if (hipMemGetInfo(&vf, &vt) == hipSuccess) {
+                if (query_hip_vram_info(gpu0_id_, mem_info_.is_uma, vf, vt)) {
                     const size_t est_need = 1024ull << 20;
                     if (vf < est_need) {
                         const uint64_t gran = strata::core::vmm_granularity();
@@ -7148,8 +7233,13 @@ public:
         const int merged_dim = merge * merge * D;
         const size_t vit_xbf_need = static_cast<size_t>(std::max(S, n_tok)) * std::max({D, vc.inter, merged_dim, vc.proj_hidden}) * sizeof(uint16_t);
         if (blaslt_.ready() && sc_x_bf16_.bytes < vit_xbf_need) {
+            // #8878: Sync stream and invalidate all captured graphs (incl. DFlash 2 g_draft!) before reallocating sc_x_bf16_.
+            (void)hipStreamSynchronize(stream_);
+            invalidate_graph();
             free_gpu_buffer(sc_x_bf16_);
-            (void)alloc_gpu_buffer(sc_x_bf16_, vit_xbf_need, mem_info_.is_uma);
+            if (alloc_gpu_buffer(sc_x_bf16_, vit_xbf_need, mem_info_.is_uma) != hipSuccess) {
+                (void)hipGetLastError();
+            }
         }
         (void)hipMemsetAsync(cur, 0, static_cast<size_t>(D) * 4, stream_);
         launch_bf16_opt(vit_bf16("model.visual.backbone.embeddings.patch_embedding.weight"),
@@ -7215,7 +7305,7 @@ public:
         for (const auto& kv : vision_.w_bf16) vis_bytes += kv.second.bytes;
         for (const auto& kv : vision_.w_f32) vis_bytes += kv.second.bytes;
         size_t vf_post = 0, vt_post = 0;
-        const bool have_mem = (hipMemGetInfo(&vf_post, &vt_post) == hipSuccess);
+        const bool have_mem = query_hip_vram_info(gpu0_id_, mem_info_.is_uma, vf_post, vt_post);
         const bool all_res = (vram_experts_loaded_ == adj_dir_.size()) && (elastic_n_evicted_ == 0);
         const bool warm_keep = ok && borrowed_chunks == 0 &&
                                (mem_info_.is_uma || (all_res && have_mem && vf_post >= vis_bytes + (1ull << 30)));
@@ -7769,6 +7859,10 @@ private:
 
     bool ensure_batch_scratch_impl(int B, std::string& err) {
         if (B <= scratch_B_) return true;
+        // #8878/#7332: Captured graphs (target + DFlash 2 g_draft) embed raw scratch addresses (incl. sc_x_bf16_).
+        // Sync and destroy every captured graph BEFORE freeing any scratch buffer!
+        (void)hipStreamSynchronize(stream_);
+        invalidate_graph();
         if (r9700_v2()) {
             B = std::max(B, std::min(max_ctx_, 512));
         }
@@ -7810,7 +7904,7 @@ private:
             !re(sc_sinks_, static_cast<size_t>(B) * c_.n_head * 4) || !re(sc_gate_a_, static_cast<size_t>(B) * q_dim * 4) ||
             !re(sc_k_dyn_, static_cast<size_t>(B) * c_.n_kv * 4 * 4) || !re(sc_v_dyn_, static_cast<size_t>(B) * c_.n_kv * 4 * 4) ||
             !re(sc_attn_out_, static_cast<size_t>(B) * q_dim * 4) ||
-            !re(sc_splitkv_part_, static_cast<size_t>(std::max(B, 4)) * c_.n_head * 4 * 130 * 4) ||
+            !re(sc_splitkv_part_, static_cast<size_t>(std::max(B, 4)) * c_.n_head * 4 * 132 * 4) ||
             !re(sc_o_proj_, static_cast<size_t>(B) * D * 4) ||
             !re(sc_a_sconv_, static_cast<size_t>(B) * D * 4) || !re(sc_mlp_in_, static_cast<size_t>(B) * D * 4) ||
             !re(sc_mlp_f16_, static_cast<size_t>(moe_gu_cap) * D * sizeof(half_t)) ||
@@ -8000,8 +8094,8 @@ private:
         }
 
         // Pre-ensure KV pages exist for all tokens in batch across all 40 SWA & 8 Global pools
-        // Keep >= 768 MiB free headroom on R9700 so amdgpu TTM never crosses the 31.8 GiB eviction cliff!
-        const size_t kv_headroom = r9700_ ? (768ULL << 20) : 0u;
+        // #6835: Keep >= 768 MiB free headroom on ALL discrete GPUs (not just R9700) so amdgpu TTM never crosses the eviction cliff!
+        const size_t kv_headroom = !mem_info_.is_uma ? (768ULL << 20) : 0u;
         if (elastic_.active() && max_slots_ == 1) elastic_guard_poll();   // other programs' memory: shed or take back experts (one clock read between samples)
         if (elastic_test_evict_mib_ > 0 && B == 1 && elastic_.active()) {
             // test hook (STRATA_INK_ELASTIC_TEST_EVICT_MIB=N): the first decode step gives N MiB of the coldest experts away, so decode runs on a layer table with cold experts
@@ -11513,7 +11607,8 @@ private:
                                                 r9700_->screen_q4_full_vocab > 0 && logits_out == nullptr && !batch.sampled_rows);
                 const size_t lbytes = static_cast<size_t>(n_want) * V * sizeof(float);
                 if (!use_r9700_q4_head && sc_logits_.bytes < lbytes) {
-                    if (r9700_ || halo_) invalidate_graph();
+                    (void)hipStreamSynchronize(stream_);
+                    invalidate_graph();
                     free_gpu_buffer(sc_logits_);
                     hipError_t le = alloc_gpu_buffer(sc_logits_, lbytes, mem_info_.is_uma);
                     if (le != hipSuccess && r9700_) {
@@ -13439,23 +13534,7 @@ private:
         if (!ensure_batch_scratch(kTreeMaxM, err)) return 0;
         if (!ensure_tree_scratch(err)) return 0;
 
-        if (!sl.sconv_snap_k.dev_ptr) {
-            const int trunk_kvd = c_.n_kv * c_.head_dim;
-            const size_t kv_one = 3u * trunk_kvd * sizeof(uint16_t);
-            const size_t h_one  = 3u * c_.hidden * sizeof(uint16_t);
-            const size_t kv_rec = 8u * trunk_kvd * sizeof(uint16_t);
-            const size_t h_rec  = 8u * c_.hidden * sizeof(uint16_t);
-            if (!hip_ok(alloc_gpu_buffer(sl.sconv_snap_k, static_cast<size_t>(c_.n_visits) * kv_one, mem_info_.is_uma), "halo snap k", err) ||
-                !hip_ok(alloc_gpu_buffer(sl.sconv_snap_v, static_cast<size_t>(c_.n_visits) * kv_one, mem_info_.is_uma), "halo snap v", err) ||
-                !hip_ok(alloc_gpu_buffer(sl.sconv_snap_attn, static_cast<size_t>(c_.n_visits) * h_one, mem_info_.is_uma), "halo snap a", err) ||
-                !hip_ok(alloc_gpu_buffer(sl.sconv_snap_mlp, static_cast<size_t>(c_.n_visits) * h_one, mem_info_.is_uma), "halo snap m", err) ||
-                !hip_ok(alloc_gpu_buffer(sl.sconv_rec_k, static_cast<size_t>(c_.n_visits) * kv_rec, mem_info_.is_uma), "halo rec k", err) ||
-                !hip_ok(alloc_gpu_buffer(sl.sconv_rec_v, static_cast<size_t>(c_.n_visits) * kv_rec, mem_info_.is_uma), "halo rec v", err) ||
-                !hip_ok(alloc_gpu_buffer(sl.sconv_rec_attn, static_cast<size_t>(c_.n_visits) * h_rec, mem_info_.is_uma), "halo rec a", err) ||
-                !hip_ok(alloc_gpu_buffer(sl.sconv_rec_mlp, static_cast<size_t>(c_.n_visits) * h_rec, mem_info_.is_uma), "halo rec m", err)) {
-                return 0;
-            }
-        }
+        if (!ensure_slot_sconv_snap(sl)) return 0;
 
         const int old_ds_cap = sl.dspark_cap;
         if (!ensure_dspark_slot_cap(sl, anchor_pos + 8, err)) return 0;
@@ -14855,7 +14934,7 @@ private:
         int64_t need = n - static_cast<int64_t>(kv_spare_.size());
         const size_t floor_b = std::max(kv_free_floor_bytes(), headroom);
         size_t fr = 0, tot = 0;
-        if (hipMemGetInfo(&fr, &tot) == hipSuccess && fr > floor_b) {
+        if (query_hip_vram_info(gpu0_id_, mem_info_.is_uma, fr, tot) && fr > floor_b) {
             int64_t spare = static_cast<int64_t>((fr - floor_b) / gran);
             if (elastic_.active()) {
                 // the guard sees what the driver's number does not (other programs' memory on WDDM) and keeps its own low watermark
@@ -14913,7 +14992,7 @@ private:
             kv_have += static_cast<uint64_t>(p.cap_pages) * per_page;
         }
         size_t fr = 0, tot = 0;
-        (void)hipMemGetInfo(&fr, &tot);
+        (void)query_hip_vram_info(gpu0_id_, mem_info_.is_uma, fr, tot);
         const uint64_t floor_b = kv_free_floor_bytes();
         const uint64_t free_above = fr > floor_b ? fr - floor_b : 0;
         const uint64_t deficit = kv_full > kv_have + free_above ? kv_full - kv_have - free_above : 0;
@@ -15121,7 +15200,10 @@ private:
     // back into chunks taken from the OS again. Polled once per batch (one clock read between samples).
     void elastic_guard_init() {
         if (!elastic_.active()) return;
-        strata::platform::VramGuardConfig c = strata::platform::make_hip_config(gpu0_id_ >= 0 ? gpu0_id_ : 0);
+        const int dev_id = gpu0_id_ >= 0 ? gpu0_id_ : 0;
+        strata::platform::VramGuardConfig c = strata::platform::make_hip_config(dev_id);
+        c.driver_mem = &vram_guard_hip_driver_mem;
+        c.driver_ctx = reinterpret_cast<void*>(static_cast<intptr_t>(dev_id));
         c.chunk_bytes = strata::core::vmm_granularity();
         if (vram_guard_.init(c)) {
             std::fprintf(stderr, "[ink-hip] VRAM guard on: %s (low %llu MiB, target %llu MiB, high %llu MiB)\n", vram_guard_.status(),
@@ -15534,7 +15616,7 @@ private:
         bool alloc_dev(size_t kvb, size_t scb) noexcept {
             if (on_dev && kvb == kv_bytes && scb == sc_bytes && d_k.dev_ptr && d_v.dev_ptr) return true;
             size_t vfree = 0, vtot = 0;
-            if (hipMemGetInfo(&vfree, &vtot) != hipSuccess || vfree < kvb * 2u + scb * 2u + (1536ULL << 20)) return false;
+            if (!query_hip_vram_info(-1, false, vfree, vtot) || vfree < kvb * 2u + scb * 2u + (1536ULL << 20)) return false;
             host_free(h_k); host_free(h_v); host_free(h_ks); host_free(h_vs);
             free_gpu_buffer(d_k); free_gpu_buffer(d_v); free_gpu_buffer(d_ks); free_gpu_buffer(d_vs);
             on_dev = false;
