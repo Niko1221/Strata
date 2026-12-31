@@ -281,8 +281,13 @@ bool restore_device_payload(const ServeState& s, const SessionPayload& payload,
         if (s.fo && s.fo->dense && !payload.heat.empty())
             forward_import_heat(*s.fo->dense, payload.heat);
         set_position(*s.cache, target_idx, best);
+        if (target_idx && !indexer_cache_rebuild(*target_idx))
+            throw std::runtime_error("could not rebuild restored indexer keys");
         if (s.mtp) {
-            set_position(s.mtp->kv_cache(), &s.mtp->indexer_cache(), best);
+            auto& draft_idx = s.mtp->indexer_cache();
+            set_position(s.mtp->kv_cache(), &draft_idx, best);
+            if (!indexer_cache_rebuild(draft_idx))
+                throw std::runtime_error("could not rebuild restored MTP indexer keys");
             s.mtp->forget_speculation();
         }
     } catch (const std::exception& e) {
