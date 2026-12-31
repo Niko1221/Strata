@@ -2463,7 +2463,7 @@ export function createAgentBridge({ dataDir, lifecycle = () => null, componentsD
             continuationCount += 1;
             recoveryPrompts += 1;
             logTurnGuard(`continue-${announcementColonStop ? 'announcement-colon' : projector.tools.size > 0 ? 'work-only' : 'empty'}`);
-            emit({ type: 'delta', own: true, text: '\n\nAsking the assistant to finish…\n\n', key: 'Asking the assistant to finish…', noteReason: 'continue' });
+            emit({ type: 'delta', own: true, text: '\n\nAsking the assistant to finish…\n\n', noteReason: 'continue' });
             reporter.set({ phase: 'waiting', code: 'continuing-turn', text: 'Asking the assistant to finish…', urgent: true });
             turn.continuationWaiting = true;
             turn.continuationSentAt = Date.now();

@@ -98,12 +98,12 @@ export async function checkComponentUpdates({ control, appUpdater = null, appVer
   } else if (engine.status === 'not-used' && shapes.length && shapes.every(row => row.status === 'current')) {
     Object.assign(engineView, { status: 'current', message: 'The engine is up to date.' });
   }
-  const allShapesCurrent = shapes.every(row => row.status === 'current');
+  const allShapesCurrent = shapes.every(row => row.status === 'current' || row.status === 'none-for-this-pc' || row.status === 'not-in-feed');
   const confirmedCurrent = engineView.status === 'current'
     && !offers.length
     && !damaged.length
     && allShapesCurrent
-    && (engine.status === 'current' || (engine.status === 'not-used' && shapes.length > 0));
+    && (engine.status === 'current' || (engine.status === 'not-used' && shapes.some(row => row.status === 'current')));
   if (confirmedCurrent) engineView.confirmedCurrent = true;
   const control_ = report.control ?? {};
   const app = report.app ?? {};

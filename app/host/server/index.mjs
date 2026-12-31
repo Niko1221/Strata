@@ -192,6 +192,7 @@ server.on('error', error => {
         process.exit(1);
       }
       if (answers) {
+        console.error(`[strata] ${listenProblem(error, PORT, HOST)}`);
         console.error(`[strata] A Strata host already answers on port ${PORT}: not starting a second one, the app attaches to it.`);
         process.exit(0);
       }

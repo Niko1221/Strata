@@ -58,7 +58,7 @@ const SessionRow = memo(function SessionRow({ session: s, visibleChat, current, 
     onSelect: (id: string) => void;
     onMenu: (id: string, trigger: HTMLElement) => void;
 }) {
-    useStore(state => state.language);
+    useStore(s => s.language);
     return <div>
       <div className="ws__session row"><a className="navsession" href={href('chat', s.id)} data-working={working || undefined} aria-current={current ? 'page' : undefined} onClick={e => { if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) { e.preventDefault(); onSelect(s.id); } }}
           onKeyDown={e => {

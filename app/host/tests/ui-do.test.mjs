@@ -244,7 +244,7 @@ test('#4722 paragraphs, lists and quotes share one measure; tables and code bloc
   assert.doesNotMatch(css, /\.st-bubble[^{]*(table|\.md-table|\.st-code)[^{]*\{[^}]*max-width: var\(--st-measure\)/);
   // The renderer really emits bare lists, which is what the rule now targets.
   const md = src('components/Markdown.tsx');
-  assert.match(md, /ordered \? <ol key=\{key\}>\{tr\(items\)\}<\/ol> : <ul key=\{key\}>/);
+  assert.match(md, /ordered\s*\?\s*<ol key=\{key\}(?: start=\{[^}]+\})?>\{tr\(items\)\}<\/ol>\s*:\s*<ul key=\{key\}>/);
   assert.doesNotMatch(md, /className="md-li"/);
 });
 

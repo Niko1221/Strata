@@ -1335,16 +1335,12 @@ fn run_embedded() {
         .on_window_event(|window, event| {
             tray::window_event(window, event);
             if window.label() == "main"
-                && matches!(
-                    event,
-                    tauri::WindowEvent::Moved(_)
-                        | tauri::WindowEvent::Resized(_)
-                        | tauri::WindowEvent::Focused(true)
-                )
+                && matches!(event, tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_))
             {
                 shell::on_window_geometry_event(window);
             }
             if window.label() == "main" && matches!(event, tauri::WindowEvent::Focused(true)) {
+                shell::on_window_geometry_event(window);
                 if let Some(webview) = window.app_handle().get_webview_window("main") {
                     let _ = webview.eval(WINDOW_FOCUS_SCRIPT);
                 }
@@ -1755,16 +1751,12 @@ fn run_window_process() -> ! {
         .on_window_event(|window, event| {
             tray::window_event(window, event);
             if window.label() == "main"
-                && matches!(
-                    event,
-                    tauri::WindowEvent::Moved(_)
-                        | tauri::WindowEvent::Resized(_)
-                        | tauri::WindowEvent::Focused(true)
-                )
+                && matches!(event, tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_))
             {
                 shell::on_window_geometry_event(window);
             }
             if window.label() == "main" && matches!(event, tauri::WindowEvent::Focused(true)) {
+                shell::on_window_geometry_event(window);
                 if let Some(webview) = window.app_handle().get_webview_window("main") {
                     let _ = webview.eval(WINDOW_FOCUS_SCRIPT);
                 }

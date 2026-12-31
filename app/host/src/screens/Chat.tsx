@@ -589,6 +589,8 @@ export function ChatScreen() {
             letGo(el);
             if (pinned.current)
                 el.scrollTop = el.scrollHeight;
+            else
+                setAwayFromBottom(page.newer || distanceFromBottom(el) > PILL_DISTANCE);
             scheduleScrollState();
         });
         ro.observe(inner);
