@@ -1966,7 +1966,8 @@ class Strata:
             ts, hw = float(data["ts"]), data["hw"]
         except (OSError, ValueError, KeyError, TypeError):
             return None
-        if not isinstance(hw, dict) or time.time() - ts >= self.HW_DISK_TTL_S:
+        # A future ts (negative age) or "NaN" would otherwise pass `age >= TTL` and be served as a hit.
+        if not isinstance(hw, dict) or not (0 <= time.time() - ts < self.HW_DISK_TTL_S):
             return None
         return ts, hw
 

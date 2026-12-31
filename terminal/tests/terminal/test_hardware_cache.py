@@ -68,6 +68,25 @@ class HardwareCacheFile(unittest.TestCase):
             with mock.patch.object(s, "_refresh_hardware_later", return_value=None):
                 self.assertEqual(s.hardware()["os"], "Fresh")
 
+    def test_future_and_nan_timestamps_are_not_served(self):
+        # A future ts gives a negative age and a "NaN" ts a NaN age; both passed `age >= TTL` and were served as hits.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            s = self.make_strata(root)
+            path = s._hw_cache_file()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            s._hardware = lambda: {"os": "Fresh"}
+            for ts in (time.time() + M.Strata.HW_DISK_TTL_S + 1, float("nan"), float("inf")):
+                path.write_text(json.dumps({"ts": ts, "hw": {"os": "Old"}}), encoding="utf-8")
+                with mock.patch.object(s, "_refresh_hardware_later", return_value=None):
+                    self.assertEqual(s.hardware()["os"], "Fresh", f"ts={ts} must miss")
+            path.write_text(json.dumps({"ts": time.time() - 100, "hw": {"os": "Old"}}), encoding="utf-8")
+            s._hw_cache = None                             # a new launch: no in-memory answer to serve
+            s._hardware = lambda: (_ for _ in ()).throw(AssertionError("a 100 s old answer must hit"))
+            with mock.patch.object(s, "_refresh_hardware_later", return_value=None) as refresh:
+                self.assertEqual(s.hardware()["os"], "Old")
+            refresh.assert_called_once()
+
     def test_fresh_true_bypasses_the_on_disk_answer(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
