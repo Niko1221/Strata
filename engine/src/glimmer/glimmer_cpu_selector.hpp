@@ -8,6 +8,8 @@
 // k_dflash_selector_chain15 bit-for-bit, tie-breaking by lowest token ID and
 // handling empty, out-of-range, or NaN candidate rows safely.
 
+#include "glimmer_tree.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -185,6 +187,117 @@ inline void cpu_dflash_selector_chain15(
     cpu_dflash_selector_chain<CandT>(
         h_sel_pred, h_sel_succ, cand, gate, out_ids, out_cand_q,
         anchor_id, rank, vocab, cand_cnt, 15);
+}
+
+// Compute full 15x16 bilinear transition scores from BF16 codebooks using exact 32-lane butterfly dot.
+template <typename CandT>
+inline void cpu_dflash_compute_all_scores(
+    const uint16_t* h_sel_pred,
+    const uint16_t* h_sel_succ,
+    const CandT* cand,
+    const float* gate,
+    int32_t anchor_id,
+    int rank,
+    int vocab,
+    const uint8_t* cand_cnt,
+    float* out_scores0,        // [16]
+    float* out_scores_pair,    // [14 * 16 * 16]
+    float beta0 = 1.0f,
+    float beta_deep = 1.0f) noexcept
+{
+    const float neg_inf = -std::numeric_limits<float>::infinity();
+    const int32_t safe_anchor = (anchor_id >= 0 && anchor_id < vocab) ? anchor_id : 0;
+    const uint16_t* a_row = (h_sel_pred && rank > 0)
+        ? (h_sel_pred + static_cast<size_t>(safe_anchor) * static_cast<size_t>(rank))
+        : nullptr;
+    const float* g0 = (gate && rank > 0) ? gate : nullptr;
+    const int cnt0 = cand_cnt ? static_cast<int>(cand_cnt[0]) : 16;
+    for (int c = 0; c < 16; ++c) {
+        const bool ok = cand && c < cnt0 && cand[c].id >= 0 && cand[c].id < vocab && !std::isnan(cand[c].score);
+        if (!ok) {
+            out_scores0[c] = neg_inf;
+            continue;
+        }
+        const uint16_t* s_row = (h_sel_succ && rank > 0)
+            ? (h_sel_succ + static_cast<size_t>(cand[c].id) * static_cast<size_t>(rank))
+            : nullptr;
+        out_scores0[c] = cand[c].score + beta0 * cpu_dflash_bilinear_dot32(a_row, s_row, g0, rank);
+    }
+    for (int r = 1; r < 15; ++r) {
+        const int cnt_prev = cand_cnt ? static_cast<int>(cand_cnt[r - 1]) : 16;
+        const int cnt_cur = cand_cnt ? static_cast<int>(cand_cnt[r]) : 16;
+        const float* gr = (gate && rank > 0) ? (gate + static_cast<size_t>(r) * static_cast<size_t>(rank)) : nullptr;
+        for (int p = 0; p < 16; ++p) {
+            const bool p_ok = cand && p < cnt_prev && cand[(r - 1) * 16 + p].id >= 0 &&
+                              cand[(r - 1) * 16 + p].id < vocab && !std::isnan(cand[(r - 1) * 16 + p].score);
+            const uint16_t* p_row = (p_ok && h_sel_pred && rank > 0)
+                ? (h_sel_pred + static_cast<size_t>(cand[(r - 1) * 16 + p].id) * static_cast<size_t>(rank))
+                : nullptr;
+            for (int c = 0; c < 16; ++c) {
+                float* dst = out_scores_pair + ((r - 1) * 16 + p) * 16 + c;
+                const bool c_ok = cand && c < cnt_cur && cand[r * 16 + c].id >= 0 &&
+                                  cand[r * 16 + c].id < vocab && !std::isnan(cand[r * 16 + c].score);
+                if (!p_ok || !c_ok) {
+                    *dst = neg_inf;
+                    continue;
+                }
+                const uint16_t* s_row = (h_sel_succ && rank > 0)
+                    ? (h_sel_succ + static_cast<size_t>(cand[r * 16 + c].id) * static_cast<size_t>(rank))
+                    : nullptr;
+                *dst = cand[r * 16 + c].score + beta_deep * cpu_dflash_bilinear_dot32(p_row, s_row, gr, rank);
+            }
+        }
+    }
+}
+
+template <typename CandT>
+inline void cpu_dflash_selector_bellman15(
+    const uint16_t* h_sel_pred,
+    const uint16_t* h_sel_succ,
+    const CandT* cand,
+    const float* gate,
+    int32_t* out_ids,
+    float* out_cand_q,
+    float* out_surv,
+    int32_t anchor_id,
+    int rank,
+    int vocab,
+    float tau,
+    bool viterbi_log,
+    const uint8_t* cand_cnt = nullptr,
+    float beta0 = 1.0f,
+    float beta_deep = 1.0f) noexcept {
+    float s0[16];
+    float sp[14 * 16 * 16];
+    cpu_dflash_compute_all_scores(h_sel_pred, h_sel_succ, cand, gate, anchor_id, rank, vocab, cand_cnt, s0, sp,
+                                  beta0, beta_deep);
+    cpu_dflash_bellman_from_scores(cand, cand_cnt, s0, sp, anchor_id, vocab, tau, viterbi_log,
+                                   out_ids, out_cand_q, out_surv);
+}
+
+template <typename CandT>
+inline DFlashTreePlan cpu_dflash_tree_select16(
+    const uint16_t* h_sel_pred,
+    const uint16_t* h_sel_succ,
+    const CandT* cand,
+    const float* gate,
+    int32_t anchor_id,
+    int rank,
+    int vocab,
+    float tau,
+    const uint8_t* cand_cnt = nullptr,
+    float beta0 = 1.0f,
+    float beta_deep = 1.0f,
+    float gamma = 1.0f,
+    const float* row_alpha = nullptr,
+    float tau_ramp = 0.0f,
+    float logz_power = 0.0f) noexcept {
+    float s0[16];
+    float sp[14 * 16 * 16];
+    cpu_dflash_compute_all_scores(h_sel_pred, h_sel_succ, cand, gate, anchor_id, rank, vocab, cand_cnt, s0, sp,
+                                  beta0, beta_deep);
+    return cpu_dflash_build_tree16_from_scores(cand, cand_cnt, s0, sp, anchor_id, vocab, tau, gamma,
+                                               row_alpha, tau_ramp, logz_power);
 }
 
 // Lightweight stateful Host-RAM selector holding non-owning or owned BF16 tables.
