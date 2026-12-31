@@ -79,6 +79,55 @@ class MuseGlimmerServingVision(unittest.TestCase):
         good = self._png_bytes()
         self.assertEqual(muse_kind.normalize_image(good), good)
 
+    def test_11880_mpo_phone_jpeg_accepted_in_normalize_and_rgb(self):
+        """#11880: Phone JPEGs with embedded secondary gain-map/depth image (MPO, is_animated=True) must be accepted."""
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Pillow not installed")
+        from serve import muse_kind, muse_vision
+        buf1, buf2 = io.BytesIO(), io.BytesIO()
+        Image.new("RGB", (24, 16), (200, 40, 20)).save(buf1, "JPEG")
+        Image.new("RGB", (12, 8), (10, 20, 30)).save(buf2, "JPEG")
+        j1, j2 = buf1.getvalue(), buf2.getvalue()
+        # Construct a valid 2-frame MPO with APP2 MPF header right after SOI (FF D8) so Pillow detects format == "MPO"
+        mpf_body = (
+            b"II\x2a\x00" + struct.pack("<I", 8)
+            + struct.pack("<H", 3)
+            + struct.pack("<HHII", 0xB000, 7, 4, int.from_bytes(b"0100", "little"))
+            + struct.pack("<HHII", 0xB001, 4, 1, 2)
+            + struct.pack("<HHII", 0xB002, 7, 32, 50)
+            + struct.pack("<I", 0)
+            + struct.pack("<IIII", 0x00030000, len(j1), 0, 0)
+            + struct.pack("<IIII", 0x00000000, len(j2), 0, 0)
+        )
+        # Recompute offsets relative to MPF TIFF header start (index 10 after SOI+FF E2+len+MPF\0)
+        app2_hdr_len = 2 + 2 + 4 + len(mpf_body)
+        img1_size = len(j1) + app2_hdr_len
+        img2_offset = img1_size - (2 + 2 + 2 + 4)  # relative to II* header inside APP2
+        mpf_body = (
+            b"II\x2a\x00" + struct.pack("<I", 8)
+            + struct.pack("<H", 3)
+            + struct.pack("<HHII", 0xB000, 7, 4, int.from_bytes(b"0100", "little"))
+            + struct.pack("<HHII", 0xB001, 4, 1, 2)
+            + struct.pack("<HHII", 0xB002, 7, 32, 50)
+            + struct.pack("<I", 0)
+            + struct.pack("<IIII", 0x00030000, img1_size, 0, 0)
+            + struct.pack("<IIII", 0x00000000, len(j2), img2_offset, 0)
+        )
+        app2 = b"\xff\xe2" + struct.pack(">H", 2 + 4 + len(mpf_body)) + b"MPF\x00" + mpf_body
+        mpo = j1[:2] + app2 + j1[2:] + j2
+        with Image.open(io.BytesIO(mpo)) as check_im:
+            self.assertEqual(check_im.format, "MPO")
+            self.assertTrue(getattr(check_im, "is_animated", False))
+        out_png = muse_kind.normalize_image(mpo)
+        self.assertTrue(out_png.startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertEqual(muse_kind._header_dims(out_png), (24, 16))
+        rgb = muse_vision.rgb(mpo)
+        w, h = struct.unpack_from("<II", rgb, 0)
+        self.assertEqual((w, h), (24, 16))
+        self.assertEqual(len(rgb), 8 + 24 * 16 * 3)
+
     def test_tool_image_validation_replaces_gif_and_truncated_png_with_omission(self):
         import base64
         from serve import server

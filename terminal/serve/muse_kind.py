@@ -368,14 +368,15 @@ def normalize_image(data: bytes) -> bytes:
         raise ValueError("unsupported image format for Muse Glimmer (install pillow for conversion)") from None
     try:
         with Image.open(io.BytesIO(raw), formats=_NATIVE_FORMATS) as im:
-            if getattr(im, "is_animated", False):
+            fmt = (im.format or "").upper()
+            # #11880: Phone JPEGs with embedded depth/gain-map frames (MPO) set is_animated=True; use primary frame 0.
+            if fmt != "MPO" and getattr(im, "is_animated", False):
                 raise ValueError("Muse Glimmer requires a still image")
             _check_dims_limit(im.size)
-            fmt = (im.format or "").upper()
             if fmt == "PNG" and not _has_complete_png_iend(raw):
                 raise ValueError("truncated PNG image")
             im.load()
-            exif_rot = fmt == "JPEG" and im.getexif().get(0x0112, 1) not in (None, 0, 1)
+            exif_rot = fmt in ("JPEG", "MPO") and im.getexif().get(0x0112, 1) not in (None, 0, 1)
             bmp_unsupported = fmt == "BMP" and (
                 _bmp_compression(raw) != 0 or _bmp_bpp(raw) not in (24, 32)
             )
