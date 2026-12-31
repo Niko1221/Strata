@@ -6628,7 +6628,7 @@
    "last_date": "2026-11-17",
    "status": "opt-in",
    "owner": "core",
-   "note": "[auto] documented for users (docs/DETAILS.md:1605)",
+   "note": "With STRATA_CKPT_ASYNC=1, -1 reuses the current device stage for the latest checkpoint, 0 disables device restore, and 1 to 16 allocate separate slots.",
    "retire_after": "",
    "retired_in": ""
   },
