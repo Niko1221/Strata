@@ -921,6 +921,12 @@ public:
             std::fprintf(stderr, "[glimmer] TP=2 requested but model dims not 256-aligned; falling back to layer-split\n");
         }
 
+        if (!opts.layer_dev.empty() &&
+            (static_cast<int>(opts.layer_dev.size()) != cfg.n_layers ||
+             *std::min_element(opts.layer_dev.begin(), opts.layer_dev.end()) < 0 ||
+             *std::max_element(opts.layer_dev.begin(), opts.layer_dev.end()) >= num_gpus)) {
+            throw std::runtime_error("layer split does not match the layer and card count");
+        }
         if (num_gpus == 1 || tp_mode) {
             split_layer = cfg.n_layers;
         } else if (!opts.layer_dev.empty()) {
