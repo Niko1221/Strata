@@ -2104,7 +2104,7 @@ public:
         int max_draft,
         int32_t* out_draft_ids,
         std::string& /*err*/) override {
-        if (!initialized_ || model_.ls_active || !dspark_ || !dspark_->ready || slot != 0 || dspark_slot_ != 0) return 0;
+        if (!initialized_ || !dspark_ || !dspark_->ready || slot != 0 || dspark_slot_ != 0) return 0;
         if (anchor_pos <= 0 || anchor_pos + 8 >= eff_max_ctx_ || anchor_pos + 8 >= dspark_->max_ctx) return 0;
         if (!runner_->ensure_global_kv_cap(anchor_pos + 8) || !dspark_->ensure_ctx_cap(anchor_pos + 8)) return 0;
         int32_t ids7[8] = {};
@@ -2154,7 +2154,7 @@ public:
         int32_t* out_emitted,
         int* out_drafted,
         std::string& /*err*/) override {
-        if (!initialized_ || model_.ls_active || !dspark_ || !dspark_->ready || slot != 0 || dspark_slot_ != 0) return 0;
+        if (!initialized_ || !dspark_ || !dspark_->ready || slot != 0 || dspark_slot_ != 0) return 0;
         // the ONE drafter rule, principle 2 (strata/core/ink_draft_rule.hpp): on a hybrid card (experts in host memory) a step from kDraftPlainCtxHybrid tokens of context on is a plain step.
         // Per step, so it follows every request; `--draft on` turns it off; with all experts in VRAM the window governor decides alone.
         if (strata::core::ink_draft_plain_step(draft_hybrid_now(), anchor_pos, draft_forced_, dev_cc_)) return 0;
@@ -2288,8 +2288,7 @@ public:
             }
 
             // Snapshot ShortConv ONLY when tr.M >= 2 (mid-tree EOS rollback cannot occur at M == 1)
-            strata::ink::k_ink_sconv_slot_copy<<<dim3(strata::ink::kInkVisits, 4), 256, 0, runner_->st>>>(
-                runner_->d_sconv_pool_arr, d_sconv_snap_, 0, runner_->max_slots, true);
+            sconv_snap_copy_all48(0, true);
 
             runner_->forward_tree_verify(tr, anchor_pos, 0, true);
             if (sp_log) INK_CK(cudaStreamSynchronize(runner_->st));
@@ -2374,8 +2373,7 @@ public:
         }
 
         // 1. Snapshot slot-0 ShortConv pre-verify state (2.5 us) for exact mid-tree EOS rollback if needed!
-        strata::ink::k_ink_sconv_slot_copy<<<dim3(strata::ink::kInkVisits, 4), 256, 0, runner_->st>>>(
-            runner_->d_sconv_pool_arr, d_sconv_snap_, 0, runner_->max_slots, true);
+        sconv_snap_copy_all48(0, true);
 
         // 2. Build the verify tree. The card table picks the builder: the 5090-family one (Root-PLD-First spine, leaf graft, 2-block chain)
         //    when dspark_opt, otherwise the generic / 5060 Ti one. With every switch off the second branch is exactly the shipped code path.

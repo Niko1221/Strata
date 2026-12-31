@@ -3840,7 +3840,7 @@ struct InkCudaRunner {
                 }
                 fp8_eng.init(m, max_batch, st, fp8_later);
             }
-            if (!fp8_eng.cache_ready && !m.ls_active) {
+            if (!fp8_eng.cache_ready && !m.ls_active && !rtx5090::exact_mode_on()) {
                 size_t cr_later = 0;
                 if (m.man.has_dspark && df2_replaces_dspark(m.path)) {
                     size_t vf_l = 0, vt_l = 0;
