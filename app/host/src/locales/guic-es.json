@@ -352,5 +352,6 @@
   "guic166": "Mostrar en la carpeta",
   "guic167": "Mostrar en el Finder",
   "guic168": "Copiar selección",
-  "guic169": "No se pudo abrir la carpeta"
+  "guic169": "No se pudo abrir la carpeta",
+  "guic170": "Arrastra para mover · Doble clic para restablecer la posición"
 }

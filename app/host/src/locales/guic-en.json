@@ -352,5 +352,6 @@
   "guic166": "Reveal in folder",
   "guic167": "Show in Finder",
   "guic168": "Copy selection",
-  "guic169": "Couldn’t open folder"
+  "guic169": "Couldn’t open folder",
+  "guic170": "Drag to move · Double-click to reset position"
 }
