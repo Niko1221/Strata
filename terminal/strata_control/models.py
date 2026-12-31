@@ -168,8 +168,10 @@ def context_flags(arch) -> tuple[str, ...]:
     """The flags a run config of this engine spells its context with, in the order they are tried (each engine spells it its own way).  The Qwen4-35B-A3B engine (`qwen4exp_q4_lite`) takes it three ways:
     `--max-ctx` (the .strata tiers, qwen4_family.STRATA_BUILD_FLAGS), `--max-context` (the GGUF builds and the main route) and `--ctx`; it was read as `--ctx` only, so the app saw no context for any of
     them and its Load model ran the whole setup again (W1-14: a re-run that also fetched a newer engine).  The ONE table of both readers (this file and tools/strata_mcp.py)."""
-    if arch == "hy4-flash":
-        return ("--context",)
+    if arch in ("hy4-flash", "hy4flash"):
+        return ("--context", "--max-context")
+    if arch in ("deepseek41", "dsv41"):
+        return ("--max-context", "--ctx")
     if arch == "ling32":
         return ("--ctx",)
     if arch == "nemochonk":
@@ -368,22 +370,32 @@ def _candidate_by_header(shards: list[Path], tensors: int, payload: int, experts
 
 
 _QWEN4_HEADERS = {
-    "UD-Q4_K_XL": (912, 36_228_357_632, frozenset({"Q4_K", "Q5_K", "Q6_K"})),  # Unsloth 85a51187 / 252c8a4e, both shard headers
-    "UD-IQ4_XS": (912, 32_025_533_952, frozenset({"IQ4_XS", "Q4_K", "Q5_K"})),  # Unsloth 252c8a4e, both shard headers
+    "UD-Q4_K_XL": (
+        (912, 36_605_804_032, frozenset({"Q4_K", "Q5_K", "Q6_K"})),  # Unsloth Dynamic v3.5 (e1bd2361), both shard headers (#12233)
+        (912, 36_228_357_632, frozenset({"Q4_K", "Q5_K", "Q6_K"})),  # Unsloth 85a51187 / 252c8a4e, both shard headers
+    ),
+    "UD-IQ4_XS": (
+        (912, 32_025_533_952, frozenset({"IQ4_XS", "Q4_K", "Q5_K"})),  # Unsloth 252c8a4e / e1bd2361, both shard headers
+    ),
 }
 
 
 def _qwen4_published_gguf(shards: list[Path], tensors: int, payload: int, experts: set[str]) -> dict | None:
-    """Recognize a pinned Qwen4 pair by its names, sizes and validated header layout, not by checksum."""
+    """Recognize a pinned Qwen4 pair (Dynamic v3.5 or earlier Unsloth revision) by its names, sizes and validated header layout, not by checksum."""
     from strata_control import qwen4_family
     if len(shards) != 2:
         return None
     model = qwen4_family.build_of_gguf_file(shards[0].name)
-    header = _QWEN4_HEADERS.get(model)
-    if header is None or (tensors, payload, frozenset(experts)) != header:
+    raw_header = _QWEN4_HEADERS.get(model)
+    if raw_header is None:
+        return None
+    headers = (raw_header,) if (len(raw_header) == 3 and isinstance(raw_header[0], int)) else raw_header
+    matched = next((h for h in headers if (tensors, payload, frozenset(experts)) == h), None)
+    if matched is None:
         return None
     files = qwen4_family.gguf_files(model)
     shard1_name, shard1_size = files["shard1"][:2]
+    shard1_sizes = {shard1_size} | {pin[1] for pin in qwen4_family.gguf_shard1_pins(model) if pin[0] == shard1_name}
     # files["shard2"][0] is the shared XL PLE name; derive the split shard 2 name from shard 1.
     shard2_name = shard1_name.replace("-00001-of-00002.gguf", "-00002-of-00002.gguf")
     try:
@@ -391,14 +403,14 @@ def _qwen4_published_gguf(shards: list[Path], tensors: int, payload: int, expert
     except OSError:
         return None
     # build_of_gguf_file also maps the trunk view to model, so require the exact shard 1 name.
-    if actual != [(shard1_name, shard1_size), (shard2_name, files["shard2"][1])]:
+    if actual[0][0] != shard1_name or actual[0][1] not in shard1_sizes or actual[1] != (shard2_name, files["shard2"][1]):
         return None
     return {
         "family": qwen4_family.FAMILY,
         "model": model,
         "basis": "header_size_and_tensors",
-        "expected_expert_types": sorted(header[2]),
-        "expected_tensor_count": header[0],
+        "expected_expert_types": sorted(matched[2]),
+        "expected_tensor_count": matched[0],
         "setup_args_hint": ["--family", qwen4_family.FAMILY, "--model", model, "--gguf-dir", str(shards[0].parent)],
     }
 

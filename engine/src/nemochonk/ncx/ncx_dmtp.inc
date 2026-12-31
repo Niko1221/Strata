@@ -40,6 +40,7 @@ bool Engine::load_dmtp(const std::string& path) {
     Mtp& m = mtp;
     std::string err;
     if (!m.pack.open(path, err)) { std::fprintf(stderr, "dmtp5 open: %s\n", err.c_str()); return false; }
+    if (m.pack.is_gguf && m.pack.gguf_kind != ncx::Pack::GGUF_MTP) { std::fprintf(stderr, "dmtp5 open: %s is not an MTP draft layer file\n", path.c_str()); return false; }
     if (!m.pack.read_sec1(err)) { std::fprintf(stderr, "dmtp5 read: %s\n", err.c_str()); return false; }
     if (m.pack.have_e8p && !pack.have_e8p && d_e8p) {
         CK(cudaMemcpy(d_e8p, m.pack.e8p, 2048, cudaMemcpyHostToDevice));
@@ -50,7 +51,7 @@ bool Engine::load_dmtp(const std::string& path) {
     const size_t used_before = tb_before - fb_before;
 
     const double budget_gib = (vram_cap_gib > 0 ? std::min(vram_cap_gib, tb_before / 1073741824.0) : tb_before / 1073741824.0);
-    m.hot_experts = default_mtp_hot_experts(budget_gib);
+    m.hot_experts = default_mtp_hot_experts(budget_gib, m.pack.is_gguf);
     m.router_mode = std::getenv("NCX_MTP_ROUTER_MODE") ? std::atoi(std::getenv("NCX_MTP_ROUTER_MODE")) : 0;
     m.topk = std::getenv("NCX_MTP_TOPK") ? std::max(1, std::min(TOPK, std::atoi(std::getenv("NCX_MTP_TOPK"))))
                                          : ((m.hot_experts >= NEXP || m.router_mode == 1) ? TOPK : 6);
@@ -162,7 +163,7 @@ bool Engine::load_dmtp(const std::string& path) {
                 const int e = keep[k];
                 const ncx::Expert& x = m.pack.experts[(size_t)e];
                 hb.resize(x.bytes);
-                if (!m.pack.pread_all(hb.data(), x.off, x.bytes)) { std::fprintf(stderr, "dmtp5 hot expert read failed\n"); return false; }
+                if (!m.pack.pread_expert(x, hb.data())) { std::fprintf(stderr, "dmtp5 hot expert read failed\n"); return false; }
                 CK(cudaMemcpy(m.d_sec4 + offs[k], hb.data(), x.bytes, cudaMemcpyHostToDevice));
                 uint16_t fl = x.flags;
                 if (x.c1 == ncx::C_MXFP4) fl &= (uint16_t)~1u;
@@ -183,10 +184,19 @@ bool Engine::load_dmtp(const std::string& path) {
             mtp_exp_bytes = (size_t)n4;
             const size_t CH = 128ull << 20;
             std::vector<uint8_t> hb;
-            for (uint64_t o = 0; o < n4; o += CH) {
+            uint64_t gguf_slab = m.pack.is_gguf ? n4 / (uint64_t)NEXP : 0;  // GGUF experts: equal slabs, up and down matrices joined at read time
+            for (size_t i = 0; gguf_slab && i < (size_t)NEXP; ++i) {
+                hb.resize((size_t)gguf_slab);
+                if (!m.pack.pread_expert(m.pack.experts[i], hb.data())) { std::fprintf(stderr, "dmtp5 expert read failed\n"); return false; }
+                CK(cudaMemcpy(m.d_sec4 + i * gguf_slab, hb.data(), hb.size(), cudaMemcpyHostToDevice));
+            }
+            for (uint64_t o = 0; !gguf_slab && o < n4; o += CH) {
                 const size_t n = (size_t)std::min<uint64_t>(CH, n4 - o);
                 hb.resize(n);
                 if (!m.pack.pread_all(hb.data(), m.pack.sec_off[4] + o, n)) { std::fprintf(stderr, "dmtp5 expert read failed\n"); return false; }
+#if !defined(_WIN32) && defined(POSIX_FADV_DONTNEED)
+                if (m.pack.fd >= 0) (void)::posix_fadvise(m.pack.fd, (off_t)(m.pack.sec_off[4] + o), (off_t)n, POSIX_FADV_DONTNEED);
+#endif
                 CK(cudaMemcpy(m.d_sec4 + o, hb.data(), n, cudaMemcpyHostToDevice));
             }
             for (size_t i = 0; i < tab.size(); ++i) {
@@ -194,7 +204,7 @@ bool Engine::load_dmtp(const std::string& path) {
                 uint16_t fl = x.flags;
                 if (x.c1 == ncx::C_MXFP4) fl &= (uint16_t)~1u;
                 if (x.c2 == ncx::C_MXFP4) fl &= (uint16_t)~2u;
-                tab[i].base = m.d_sec4 + (x.off - m.pack.sec_off[4]);
+                tab[i].base = m.d_sec4 + (gguf_slab ? i * gguf_slab : x.off - m.pack.sec_off[4]);
                 tab[i].w2off = x.w2off;
                 tab[i].c1 = x.c1;
                 tab[i].c2 = x.c2;
@@ -277,6 +287,7 @@ bool Engine::load_dmtp(const std::string& path) {
         CK(cudaFree(d_base_toks));
     }
     m.pack.release_sec1();
+    m.pack.release_synth();
     m.scratch_rows = std::max(8, std::min(Tmax, 128));
     const size_t T = (size_t)m.scratch_rows;
     m.pe = dalloc<bf16>(T * H);
@@ -309,7 +320,7 @@ bool Engine::load_dmtp(const std::string& path) {
     m.n_gdp_commit = (int)cdesc.size();
     m.d_gdp_commit = dalloc<ncx::GdpCommitDesc>(cdesc.size());
     CK(cudaMemcpy(m.d_gdp_commit, cdesc.data(), cdesc.size() * sizeof(ncx::GdpCommitDesc), cudaMemcpyHostToDevice));
-    if (!d_amax_id) { d_amax_id = dalloc<int32_t>(8); d_amax_val = dalloc<float>(8); }
+    if (!d_amax_id) { d_amax_id = dalloc<int32_t>(64); d_amax_val = dalloc<float>(64); }
     m.dcut = acfg.dcut;
     m.loaded = true;
     size_t fb_after = 0, tb_after = 0;
@@ -438,7 +449,7 @@ void Engine::mtp_step_graph_body(const bf16* h_in, bf16* h_out, bool reuse_row) 
         nc_bf16_linear(cb, d_shortcut, l.down, d_latent, 1, LAT, H, st2);
         ncx::set_gguf_iq_experts(false);
         ncx::launch_routed_experts(m.d_exp, d_topk_ids, d_topk_wts, d_latent, 1, m.topk, CLAMP, d_e8p, xs, d_zroute, st2);
-        ncx::set_gguf_iq_experts(pack.is_gguf);
+        ncx::set_gguf_iq_experts(pack.iq_experts());
         nc_rmsnorm_bf16(d_zroute, ones768, d_znorm, 1, LAT, EPS, st2);
         nc_bf16_linear(cb, d_znorm, l.up, d_routed_out, 1, H, LAT, st2);
         CK(cudaEventRecord(ev_join, st2));
@@ -470,7 +481,7 @@ void Engine::mtp_step_graph_body(const bf16* h_in, bf16* h_out, bool reuse_row) 
         nc_bf16_linear(cb, d_shortcut, l.down, d_latent, 1, LAT, H, st);
         ncx::set_gguf_iq_experts(false);
         ncx::launch_routed_experts(m.d_exp, d_topk_ids, d_topk_wts, d_latent, 1, m.topk, CLAMP, d_e8p, xs, d_zroute, st);
-        ncx::set_gguf_iq_experts(pack.is_gguf);
+        ncx::set_gguf_iq_experts(pack.iq_experts());
         nc_rmsnorm_bf16(d_zroute, ones768, d_znorm, 1, LAT, EPS, st);
         nc_bf16_linear(cb, d_znorm, l.up, d_routed_out, 1, H, LAT, st);
     }
@@ -565,7 +576,7 @@ void Engine::mtp_forward(const int* tok, const bf16* hidden, int N, const bf16* 
     bf16_linear(d_shortcut, l.down, d_latent, N, LAT, H);
     ncx::set_gguf_iq_experts(false);
     ncx::launch_routed_experts(m.d_exp, d_topk_ids, d_topk_wts, d_latent, N, m.topk, CLAMP, d_e8p, xs, d_zroute, st);
-    ncx::set_gguf_iq_experts(pack.is_gguf);
+    ncx::set_gguf_iq_experts(pack.iq_experts());
     nc_rmsnorm_bf16(d_zroute, ones768, d_znorm, N, LAT, EPS, st);
     bf16_linear(d_znorm, l.up, d_routed_out, N, H, LAT);
     qlin(l.sh_w1, d_ffn_in, N, d_shared_inter);
@@ -576,7 +587,7 @@ void Engine::mtp_forward(const int* tok, const bf16* hidden, int N, const bf16* 
 
 void Engine::argmax_rows(int n, int* out) {
     for (int i = 0; i < n; ++i) nc_argmax_f32(d_logits + (size_t)i * VOCAB, VOCAB, d_amax_id + i, d_amax_val + i, st);
-    int32_t r[8] = {};
+    int32_t r[64] = {};
     CK(cudaMemcpyAsync(r, d_amax_id, (size_t)n * 4, cudaMemcpyDeviceToHost, st));
     CK(cudaStreamSynchronize(st));
     for (int i = 0; i < n; ++i) out[i] = (int)r[i];
@@ -667,9 +678,8 @@ int Engine::spec_generate(const std::vector<int>& prompt, int max_new, std::vect
         record_hist = true;
         forward(vt.data(), K + 1);
         record_hist = false;
-        logits(0, K + 1);
         int am[8];
-        argmax_rows(K + 1, am);
+        logits_argmax(0, K + 1, am);
         int n_acc = 0;
         while (n_acc < K && am[n_acc] == chain[(size_t)n_acc]) ++n_acc;
         // emit accepted drafts and the bonus target token

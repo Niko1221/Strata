@@ -60,3 +60,18 @@ export function loadsAsIs(installed: LoadInstalled | undefined, c: LoadChoices):
     && !(c.q4Own && c.q4Loop === 'on' && installed.q4Loop !== 'on')
     && !(c.q4Ple !== undefined && c.q4Ple !== (installed.q4Ple ?? 'default'));
 }
+
+/**
+ * True when an installed model's requested changes are purely runtime configuration parameters
+ * (conversation context, KV cache format, low-RAM mode, resource profile, drafter toggle, etc.)
+ * that can be saved directly into the run config and applied on reload without re-preparing weight files (#12262).
+ */
+export function canApplyRuntimeSettings(installed: LoadInstalled | undefined, c: LoadChoices): boolean {
+  return !!installed?.ready && (installed.readiness ? installed.readiness.action === 'load' : !installed.settings_epoch?.refresh)
+    && !movesToMain(installed)
+    && (!c.imagesOffered || c.vision === 'no' || (installed.visionPrepared !== false &&
+        ((!!installed.images && installed.images !== 'off') || (installed.visionPrepared === true && c.picturesByLoad && !c.isQ4Selected))))
+    && !((c.isLingSelected || c.isQ4Selected) && c.lingMtp === 'on' && installed.draftLayer === false)
+    && !(c.q4Own && c.q4Loop === 'on' && installed.q4Loop !== 'on')
+    && !(c.q4Ple !== undefined && c.q4Ple !== (installed.q4Ple ?? 'default'));
+}

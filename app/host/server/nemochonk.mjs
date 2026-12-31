@@ -118,8 +118,8 @@ export function withoutNemochonkVision(args) {
 export const NEMOCHONK_VISION_DEVICE_KEY = 'nemochonk_vision_device';
 export const NEMOCHONK_VISION_DEVICES = Object.freeze(['cpu', 'gpu']);
 export const NEMOCHONK_VISION_GIB = 1.62;
-export const NEMOCHONK_VISION_GPU_MIN_GB = 24;
-const REPORTED_SLACK_GB = 1.0;      // a "24 GB" card reports a little under 24
+export const NEMOCHONK_VISION_GPU_MIN_GB = 0;
+const REPORTED_SLACK_GB = 1.0;      // reporting slack for discrete VRAM floors
 export const isUnifiedCard = sharesMemory;
 /** The biggest usable card of a hardware report (the one the picture reader would run on). */
 export function nemochonkPicturesCard(hardware, config) {
@@ -127,12 +127,12 @@ export function nemochonkPicturesCard(hardware, config) {
   const main = Array.isArray(config?.gpu) ? config.gpu.at(-1) : config?.gpu;
   return cards.find(g => g.index === main) ?? cards.sort((a,b) => b.vram_gb - a.vram_gb)[0] ?? null;
 }
-/** "cpu" or "gpu": the choice (cpu / gpu) wins; Automatic (anything else): unified memory or a card of 24 GB or more reads on the card, the rest on the processor. */
+/** "cpu" or "gpu": the choice (cpu / gpu) wins; Automatic (anything else): unified memory or any discrete GPU reads on the card (v0.2.47 dynamic elastic Vision); GPU-less systems fall back to cpu. */
 export function nemochonkVisionDevice(card, choice) {
   if (choice === 'cpu' || choice === 'gpu') return choice;
   if (isUnifiedCard(card)) return 'gpu';
   const vram = Number(card?.vram_gb);
-  return Number.isFinite(vram) && vram >= NEMOCHONK_VISION_GPU_MIN_GB - REPORTED_SLACK_GB ? 'gpu' : 'cpu';
+  return Number.isFinite(vram) && vram > 0 && vram >= NEMOCHONK_VISION_GPU_MIN_GB - REPORTED_SLACK_GB ? 'gpu' : 'cpu';
 }
 /** What the reader takes: RAM on the processor, video memory on the card. */
 export const nemochonkVisionCost = device => device === 'cpu' ? { ram_gb: NEMOCHONK_VISION_GIB, vram_gb: 0 } : { ram_gb: 0, vram_gb: NEMOCHONK_VISION_GIB };

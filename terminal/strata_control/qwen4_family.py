@@ -163,14 +163,12 @@ def route_ram_gib() -> float | None:
 #: still runs the tier on the main `strata`, with pictures OFF (vision_ready says no for it: no `--vision`, no reader, the existing "pictures are off" lines) until the engine is updated to a package that holds the reader.
 MAIN_ROUTE_PICTURES = {"cuda": True, "hip": True, "sycl": True}
 MAIN_ROUTE_PICTURES_NEEDS_FLAG = ("sycl",)
-#: the picture reader of the main route on these backends always runs on the CPU (Intel Arc stays on the CPU reader by default).
-#: NVIDIA (cuda) and AMD (hip) follow the standard 23 GB / UMA rule (vision_reader.default_mode): GPU on >= 23 GB discrete cards
-#: (e.g. RTX 3090/4090/5090/PRO 6000, R9700 32 GB) and UMA (Mac, Strix Halo, GB10), and CPU (0 VRAM) on < 23 GB discrete cards
-#: (e.g. RTX 5070 12 GB, RTX 5060 Ti 16 GB, RTX 3060 12 GB, RTX 4060 8 GB, RX 7900 XT, RX 6700 XT), with explicit
-#: `--vision gpu|cpu` / `--vision-mode gpu|cpu` always honored (#10504).
-MAIN_ROUTE_CPU_READER = ("sycl",)
-#: the AMD GPU reader of an engine package and the CPU reader beside it (the same program without a GPU runtime); Intel's are left as they were
-GPU_TO_CPU_READER = {"strata-vision-hip": "strata-vision"}
+#: Universal ALL-GPU Dynamic Elastic Vision (v0.2.47): all backends (CUDA, HIP, SYCL, Metal) default to GPU Vision
+#: on demand (0 MiB idle VRAM, immediate post-encode release), falling back to CPU automatically if the package only
+#: carries CPU `strata-vision` or if GPU OOMs. Explicit `--vision cpu` / `--vision-mode cpu` is always honored.
+MAIN_ROUTE_CPU_READER = ()
+#: the AMD/Intel GPU reader of an engine package and the CPU reader beside it (the same program without a GPU runtime)
+GPU_TO_CPU_READER = {"strata-vision-hip": "strata-vision", "strata-vision-sycl": "strata-vision"}
 
 
 def cpu_reader_of(exe):
@@ -202,15 +200,15 @@ def main_route_reads_pictures(backend=None, components=None) -> bool:
 
 def main_reader_kind(backend=None, *, vram_gb: float | None = None, unified: bool = False) -> str:
     """"cpu" or "gpu": the reader the "vision" section of a main-route config starts (setup's VISION table has the picture budget of each).
-    Intel Arc stays on CPU; Apple Metal (unified) uses GPU; NVIDIA (cuda) and AMD (hip) follow vision_reader.default_mode:
-    GPU on >= 23 GB discrete cards and UMA (Mac/Strix/GB10), and CPU (0 VRAM) on discrete cards < 23 GB (#10504)."""
+    Universal ALL-GPU Dynamic Elastic Vision (v0.2.47): CUDA, HIP, SYCL, and Metal all default to GPU via vision_reader.default_mode
+    (setup falls back cleanly to CPU `strata-vision` if a HIP/SYCL engine folder does not ship the GPU reader binary)."""
     be = str(backend or "cuda").strip().lower()
     if be in MAIN_ROUTE_CPU_READER:
         return "cpu"
     if be == "metal":
         return "gpu"
     from strata_control import vision_reader
-    make = "amd" if be == "hip" else "nvidia" if be == "cuda" else ""
+    make = "amd" if be == "hip" else "intel" if be == "sycl" else "nvidia" if be == "cuda" else ""
     return vision_reader.default_mode(vram_gb, make, unified=unified)
 
 
@@ -1069,6 +1067,10 @@ def exact_default_env(backend=None, *, env: dict | None = None, archs=None, comp
         if not detected:
             return {}
         if all(a == STRIX_HALO_ARCH for a in detected):
+            # F4: Strix Halo GGUFs run in the engine's fast default mode (fast K-build prompt kernels, int8 Q4_K_S,
+            # fast router, +1.67 GiB memory); only `.strata` tiers request HALO_EXACT_ENV.
+            if is_gguf:
+                return {}
             return {} if any(k in have for k in HALO_EXACT_ENV) or not _strix_halo_cards_ok() else dict(HALO_EXACT_ENV)
         rdna_names = (*RDNA23_EXACT_ENV, *XTX_Q4_ENV)
         if all(a == RDNA3_EXACT_ARCH for a in detected):
@@ -1843,8 +1845,8 @@ GGUF_BUILD = "UD-Q4_K_XL"                                     # the default GGUF
 GGUF_TITLE = "UD-Q4_K_XL (Unsloth GGUF)"
 ALL_BUILDS = BUILDS + GGUF_BUILDS
 GGUF_REPO = "unsloth/Qwen4-35B-A3B-GGUF"                   # public Hugging Face, never re-hosted
-GGUF_REVISION = "252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c"   # 2026-12-07 Unsloth MTP update (blk.40.* updated; blk.0..39, PLE shard 2, mmproj byte-identical to 85a51187); setup.py builds the file addresses from the repo, this revision and the path
-#: THE per-quant table (all six Unsloth rows at GGUF_REVISION 252c8a4e; earlier 2026-12-04 85a51187 shard 1 hashes are accepted in GGUF_FILES_EARLIER without re-downloading).  Only shard 1 differs per quant: (local name, bytes, sha256 = the HF LFS oid, checked after the download).  `trunk_view` is the
+GGUF_REVISION = "e1bd2361e113c6445bcacb4f1f9c8b99e46a2dda"   # 2026-12-29 Unsloth Dynamic v3.5 update (PLE shard 2 and mmproj byte-identical to 252c8a4e / 85a51187; earlier 252c8a4e and 85a51187 shard 1 files remain accepted locally via GGUF_SHARD1_ALT / GGUF_FILES_EARLIER); setup.py builds the file addresses from the repo, this revision and the path
+#: THE per-quant table (Unsloth rows at Dynamic v3.5 GGUF_REVISION e1bd2361, except UD-Q8_K_XL which pins revision 252c8a4e because v3.5 uses BF16 output.weight (#12236); earlier 252c8a4e and 2026-12-04 85a51187 shard 1 files remain accepted in GGUF_SHARD1_ALT / GGUF_FILES_EARLIER without re-downloading).  Only shard 1 differs per quant: (local name, bytes, sha256 = the HF LFS oid, checked after the download).  `trunk_view` is the
 #: size of the prepared trunk view (qwen4_split_gguf) and `pack` the iq_pack output, `extra_gb` the disk the install writes beyond the download (trunk view + pack + the drafter runtime), `vram_min_gib` the
 #: card that holds the trunk (below it the rest streams from RAM: a warning, never a block), `top1`/`kl` the golden probe against BF16.  trunk_view for UD-IQ4_XS is an ESTIMATE (not run); every other number was measured.
 GGUF_QUANTS = {
@@ -1881,17 +1883,19 @@ GGUF_QUANTS = {
         "repo": "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF", "revision": "c2fc3f679f1b67e461fb304a25985f73804dfbf5",
         "shard1": ("Qwen4-35B-A3B-Uncensored-Q8_0-00001-of-00002.gguf", 38_232_744_224, "66e3792b6bfccd284bc29cf8d59f436e01962caef4c3bb77940f2a4e09c14e98"), "remote": "Qwen4-35B-A3B-Uncensored-Q8_0-00001-of-00002.gguf"},
     "UD-Q4_K_XL": {"title": "UD-Q4_K_XL (Unsloth GGUF)", "hint": "the default Unsloth pick", "top1": 0.9769, "kl": 0.0153, "vram_min_gib": 25.4, "extra_gb": 27.0, "trunk_view": 24_125_226_112, "pack": 782_000_000,
-                   "shard1": ("Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", 24_719_106_144, "df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6")},
+                   "shard1": ("Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", 25_096_552_544, "a890a0e126b81d9718d67d35f848c6e92d63d25e34984d4d2d663cedb40fd9ce")},
     "UD-IQ4_XS": {"title": "UD-IQ4_XS (Unsloth GGUF)", "hint": "faster, fits fully on a 24 GB card", "top1": 0.9705, "kl": 0.0207, "vram_min_gib": 21.4, "extra_gb": 23.0, "trunk_view": 20_000_000_000, "pack": 800_000_000,
                   "shard1": ("Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", 20_516_282_464, "9ac1d6d207656af457571f7acd06896f0af1a71c40cd14ea1c99d2c1d2bd1832")},
     "UD-IQ3_XXS": {"title": "UD-IQ3_XXS (Unsloth GGUF)", "hint": "compact 3-bit Unsloth build, fits whole on 20 GB cards", "top1": 0.9644, "kl": 0.0337, "vram_min_gib": 18.5, "extra_gb": 19.5, "trunk_view": 16_728_177_792, "pack": 819_744_211,
-                   "shard1": ("Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf", 17_214_963_808, "baf836c679dd4613b4a91948a70e9aa7ca7ce4f5195083f9e46b60b6c0cd9f30")},
+                   "shard1": ("Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf", 17_301_864_544, "0a55bfdb706aef740d138c4d1c4c0ac19ca4d715eaf5c37523bb0a028edc20e4")},
     # 0.2.27 (Q4-UD) / C2: corrected real VRAM hints from GGUF metadata (Section 3: UD-Q5_K_XL 28.0, UD-Q6_K_XL 30.4, UD-Q8_K_XL 38.8, UD-Q4_K_M 24.3).
     "UD-Q5_K_XL": {"title": "UD-Q5_K_XL (Unsloth GGUF)", "hint": "higher quality, fits whole on 32 GB cards", "top1": 0.9792, "kl": 0.0128, "vram_min_gib": 28.0, "extra_gb": 30.0, "trunk_view": 27_130_969_216, "pack": 819_744_320, "ple": "Q5_1",
                    "shard1": ("Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf", 27_838_636_640, "22db74d363c3e30d1c5d6aee2a73cecbf845cb4d072119bafe2b942cd26639a3")},
     "UD-Q6_K_XL": {"title": "UD-Q6_K_XL (Unsloth GGUF)", "hint": "near-lossless, fits whole on 32-48 GB cards", "top1": 0.9783, "kl": 0.0122, "vram_min_gib": 30.4, "extra_gb": 32.5, "trunk_view": 29_535_837_312, "pack": 819_744_331, "ple": "Q8_0",
                    "shard1": ("Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf", 30_450_999_392, "106ea147064cf7844dd3c078c294542cdf71280bb71cd9fed33a3cfebbf41f33")},
+    # Keep 252c8a4e as download revision for UD-Q8_K_XL: Dynamic v3.5 uses BF16 output.weight rejected by 0.1.97 CUDA (#12236); v3.5 local pin is accepted in GGUF_SHARD1_ALT.
     "UD-Q8_K_XL": {"title": "UD-Q8_K_XL (Unsloth GGUF)", "hint": "the highest quality Unsloth publishes", "top1": 0.9797, "kl": 0.0120, "vram_min_gib": 38.8, "extra_gb": 44.5, "trunk_view": 38_811_802_752, "pack": 3_629_897_138, "ple": "Q8_0",
+                   "revision": "252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c",
                    "shard1": ("Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf", 40_530_169_952, "30782cc438e6bf541166a1794252426276413fcb038ad1acd742ebc543011ee8")},
     "UD-Q4_K_M": {"title": "UD-Q4_K_M (Unsloth GGUF)", "hint": "a little smaller than UD-Q4_K_XL", "top1": None, "kl": None, "vram_min_gib": 24.3, "extra_gb": 26.0, "trunk_view": 23_070_448_768, "pack": 819_997_076,
                   "shard1": ("Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf", 23_664_328_800, "d37d19099ff3c2eebc58c0bea9e0919fb4a1a4697d61e6081660762489b5f433")},
@@ -2013,26 +2017,26 @@ GGUF_QUANTS = {
                                    "ple_extra": ("BF16",), "ple_options": ("BF16",), "credit": "abliterated by Abiray from ISTA-DASLab GSQ-RCO Q4_K_S",
                                    "shard1": ("Qwen4-35B-A3B-Uncensored-GSQ-RCO-Q4_K_S-00001-of-00002.gguf", 21_058_601_312, "de83b22e482e4c86be8ced560180c8e177bca1e5a4c06b07ba148cc7d8d47c89"),
                                    "remote": "Qwen4-35B-A3B-Uncensored-GSQ-RCO-Q4_K_S-00001-of-00002.gguf"},
-    # C1 (Wave 1): 15 additional official Unsloth builds at GGUF_REVISION 252c8a4e (menu: False so menus stay compact; known/adoptable via --model / --gguf-dir).
+    # C1 (Wave 1) / #12233: 15 additional official Unsloth builds updated to Dynamic v3.5 GGUF_REVISION e1bd2361 (prior 252c8a4e pins accepted in GGUF_SHARD1_ALT).
     "UD-IQ1_S": {"title": "UD-IQ1_S (Unsloth GGUF)", "hint": "ultra-compact 1-bit Unsloth build", "menu": False, "top1": None, "kl": None, "vram_min_gib": 11.6, "extra_gb": 11.0, "ple": "IQ4_NL",
                  "metal_split_args": ["--iq1s-as-iq1m"], "backends": ("cuda", "hip", "sycl", "metal"),
-                 "shard1": ("Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf", 9_752_076_384, "4356054864a5999aabbf931e13198f0c05bc3e9a65f95ab625caa412a2ce25ee")},
+                 "shard1": ("Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf", 10_373_881_952, "defe6c22cfd4134054eb8fdd157834f01c69e6c8855b124a170f429f1496c053")},
     "UD-IQ1_M": {"title": "UD-IQ1_M (Unsloth GGUF)", "hint": "compact 1-bit Unsloth build", "menu": False, "top1": None, "kl": None, "vram_min_gib": 12.5, "extra_gb": 12.0, "ple": "IQ4_NL",
-                 "shard1": ("Qwen4-35B-A3B-UD-IQ1_M-00001-of-00002.gguf", 10_825_818_208, "0853d8fb30bf39283ae641ace1a882db3525618c7a3e08c0dd56c9d4655810fe")},
+                 "shard1": ("Qwen4-35B-A3B-UD-IQ1_M-00001-of-00002.gguf", 11_463_876_704, "f531de246bfa3f7d1a5b4a3c8e5782a6637ca29b50d2cdef93287eb86ca8e83e")},
     "UD-IQ2_XXS": {"title": "UD-IQ2_XXS (Unsloth GGUF)", "hint": "compact 2-bit Unsloth build", "menu": False, "top1": None, "kl": None, "vram_min_gib": 13.5, "extra_gb": 13.5, "ple": "IQ4_NL",
-                   "shard1": ("Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf", 11_876_524_128, "a3279790ac5ed52479275f9d7877f473f98261620541184d51a46d4414e2cc3b")},
+                   "shard1": ("Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf", 12_396_617_824, "ec9685f94d5e0340e5a13c1064d6aaaf0b595fc7720ac4c2bc808fc5a5d5fa80")},
     "UD-IQ2_XS": {"title": "UD-IQ2_XS (Unsloth GGUF)", "hint": "compact 2-bit Unsloth build", "menu": True, "top1": 0.9401, "kl": 0.0718, "vram_min_gib": 14.6, "extra_gb": 14.5, "ple": "IQ4_NL",
-                  "shard1": ("Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf", 12_954_108_000, "790e2aa968be66f52fd0a0c0d34d41f7f4c1695e63bdb6e72212027076a2b155")},
+                  "shard1": ("Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf", 12_999_819_360, "b8c795d710b3c5c52a2546948237c2816d2b968ac1555ff6e357e85b265fbbad")},
     "UD-IQ2_S": {"title": "UD-IQ2_S (Unsloth GGUF)", "hint": "2-bit Unsloth build", "menu": False, "top1": None, "kl": None, "vram_min_gib": 15.6, "extra_gb": 15.5, "ple": "IQ4_NL",
                  "shard1": ("Qwen4-35B-A3B-UD-IQ2_S-00001-of-00002.gguf", 14_020_075_616, "b3564a9210e118b22a3062d741ab28a8e1038f6a94ae9b8e0ae3217cb368f8c4")},
     "UD-IQ2_M": {"title": "UD-IQ2_M (Unsloth GGUF)", "hint": "2-bit Unsloth build", "menu": False, "top1": None, "kl": None, "vram_min_gib": 16.5, "extra_gb": 16.5, "ple": "IQ4_NL",
                  "shard1": ("Qwen4-35B-A3B-UD-IQ2_M-00001-of-00002.gguf", 15_092_736_096, "8d1e8959bfc6d8311ddb67caf71b3334fccff0d74550abccf89b92babd1327cd")},
     "UD-Q2_K_XL": {"title": "UD-Q2_K_XL (Unsloth GGUF)", "hint": "2-bit K-quant Unsloth build", "menu": True, "top1": 0.9604, "kl": 0.0382, "vram_min_gib": 17.5, "extra_gb": 17.5, "ple": "IQ4_NL",
-                   "shard1": ("Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf", 16_161_538_144, "f24fad17c2c44302e95b501338790ab60b71da283e91460c4222a420cf01d406")},
+                   "shard1": ("Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf", 16_161_538_144, "ba1ed0ef5fb65487e798b3cda07960e525329a6de4f99370507962f0cf124e70")},
     "UD-IQ3_S": {"title": "UD-IQ3_S (Unsloth GGUF)", "hint": "3-bit Unsloth build", "menu": False, "top1": None, "kl": None, "vram_min_gib": 19.5, "extra_gb": 19.5, "ple": "IQ4_NL",
-                 "shard1": ("Qwen4-35B-A3B-UD-IQ3_S-00001-of-00002.gguf", 18_288_935_008, "f90fbe8b2910dab37fb5302320f68282c760370834011f3b914f07641f02380b")},
+                 "shard1": ("Qwen4-35B-A3B-UD-IQ3_S-00001-of-00002.gguf", 18_365_120_608, "2a4b83f05d1f335012f9dc1368c8ddfc7ab409d4a00361c6fe8931e075be80bf")},
     "UD-Q3_K_XL": {"title": "UD-Q3_K_XL (Unsloth GGUF)", "hint": "3-bit K-quant Unsloth build", "menu": False, "top1": None, "kl": None, "vram_min_gib": 20.5, "extra_gb": 21.0, "ple": "IQ4_NL",
-                   "shard1": ("Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf", 19_360_743_520, "8f74f0d5a9dda914c5dc2046249002d529cdbb84155559514921779d68b61810")},
+                   "shard1": ("Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf", 19_360_743_520, "00a6fed8ad4548162940ba7e112ab9150f416fd452da5b78394bfc043aa9b5be")},
     "UD-IQ4_NL": {"title": "UD-IQ4_NL (Unsloth GGUF)", "hint": "4-bit IQ4_NL Unsloth build (#8340)", "menu": False, "top1": None, "kl": None, "vram_min_gib": 22.5, "extra_gb": 23.0, "ple": "IQ4_NL",
                   "shard1": ("Qwen4-35B-A3B-UD-IQ4_NL-00001-of-00002.gguf", 21_581_766_752, "4bf992f33edca0846495fd2ca4cf2ebd1bebca039447bebeb0d990d816b6d119")},
     "UD-Q4_K_S": {"title": "UD-Q4_K_S (Unsloth GGUF)", "hint": "4-bit K-quant Unsloth build", "menu": False, "top1": None, "kl": None, "vram_min_gib": 23.5, "extra_gb": 24.0, "ple": "IQ4_NL",
@@ -2042,7 +2046,7 @@ GGUF_QUANTS = {
     "UD-Q5_K_M": {"title": "UD-Q5_K_M (Unsloth GGUF)", "hint": "5-bit K-quant Unsloth build", "menu": False, "top1": None, "kl": None, "vram_min_gib": 27.4, "extra_gb": 28.5, "ple": "Q5_1",
                   "shard1": ("Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf", 27_017_822_816, "c771c1adb2327a9948a272853e727b2e416a2e8f05b1f2dd4dfc73a9cb05db5d")},
     "UD-Q6_K": {"title": "UD-Q6_K (Unsloth GGUF)", "hint": "6-bit K-quant Unsloth build", "menu": False, "top1": None, "kl": None, "vram_min_gib": 29.1, "extra_gb": 31.0, "ple": "Q8_0",
-                "shard1": ("Qwen4-35B-A3B-UD-Q6_K-00001-of-00002.gguf", 29_186_981_984, "7a514ffeccea084e8e3713aac9b63f0df1d14c39b2aa806b845ae2645d4d550a")},
+                "shard1": ("Qwen4-35B-A3B-UD-Q6_K-00001-of-00002.gguf", 29_186_981_984, "803fa804febe849e9a649f688b158fd1aeaf2a47e4a2a73379987f08e8948745")},
     "Q8_0": {"title": "Q8_0 (Unsloth GGUF)", "hint": "8-bit Unsloth build", "menu": False, "top1": None, "kl": None, "vram_min_gib": 37.5, "extra_gb": 40.5, "ple": "Q8_0",
              "shard1": ("Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf", 38_232_743_776, "6c05843b3969dfe5cddd363859390cbd3c945442feee71928c03a15ac539ba04")},
 }
@@ -2199,6 +2203,46 @@ GGUF_FILES_EARLIER = {
     "Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf": ("e726deb276e49404c7f4c9f9b095755f658504fc7a2debd81c23f50be45f7d76",),
     "mtp-Qwen4-35B-A3B-Q8_0.gguf": ("397b01d27efe1fc0f3f53bafb33f9d4f065cb1c22d7e4b5d042823e03b571f89",),
 }
+#: #12233: alternate published Unsloth shard-1 pins (bytes, sha256) accepted for already-downloaded local files without re-downloading.
+#: Includes pre-v3.5 (2026-12-07 rev 252c8a4e and 2026-12-04 rev 85a51187) pins for builds updated in Dynamic v3.5 (e1bd2361),
+#: plus the v3.5 pin for UD-Q8_K_XL (which keeps 252c8a4e as its download revision until CUDA supports BF16 output.weight, #12236).
+GGUF_SHARD1_ALT: dict[str, tuple[tuple[int, str], ...]] = {
+    "UD-Q4_K_XL": (
+        (24_719_106_144, "df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6"),
+        (24_719_106_144, "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8"),
+    ),
+    "UD-IQ3_XXS": (
+        (17_214_963_808, "baf836c679dd4613b4a91948a70e9aa7ca7ce4f5195083f9e46b60b6c0cd9f30"),
+        (17_214_963_808, "5dd9d1b30830d9573649aa1d2d2e5a6533e2f6c8eba27bd6e042c6a2adb50ecb"),
+    ),
+    "UD-Q8_K_XL": (
+        (41_651_081_312, "2a199b175fe27557ead317ce53982960ea8c9d507fa35cee965664155fe572de"),
+    ),
+    "UD-IQ1_S": (
+        (9_752_076_384, "4356054864a5999aabbf931e13198f0c05bc3e9a65f95ab625caa412a2ce25ee"),
+    ),
+    "UD-IQ1_M": (
+        (10_825_818_208, "0853d8fb30bf39283ae641ace1a882db3525618c7a3e08c0dd56c9d4655810fe"),
+    ),
+    "UD-IQ2_XXS": (
+        (11_876_524_128, "a3279790ac5ed52479275f9d7877f473f98261620541184d51a46d4414e2cc3b"),
+    ),
+    "UD-IQ2_XS": (
+        (12_954_108_000, "790e2aa968be66f52fd0a0c0d34d41f7f4c1695e63bdb6e72212027076a2b155"),
+    ),
+    "UD-Q2_K_XL": (
+        (16_161_538_144, "f24fad17c2c44302e95b501338790ab60b71da283e91460c4222a420cf01d406"),
+    ),
+    "UD-IQ3_S": (
+        (18_288_935_008, "f90fbe8b2910dab37fb5302320f68282c760370834011f3b914f07641f02380b"),
+    ),
+    "UD-Q3_K_XL": (
+        (19_360_743_520, "8f74f0d5a9dda914c5dc2046249002d529cdbb84155559514921779d68b61810"),
+    ),
+    "UD-Q6_K": (
+        (29_186_981_984, "7a514ffeccea084e8e3713aac9b63f0df1d14c39b2aa806b845ae2645d4d550a"),
+    ),
+}
 #: where a file is in the repo (the local name is the last part: every file lands beside the others).  Shard 2 is fetched from the UD-Q4_K_XL folder for every quant (identical bytes, one local name).
 GGUF_REMOTE = {"shard1": GGUF_BUILD + "/" + GGUF_FILES["shard1"][0], "shard2": GGUF_BUILD + "/" + GGUF_FILES["shard2"][0], "mtp": "MTP/" + GGUF_FILES["mtp"][0], "mmproj": GGUF_FILES["mmproj"][0]}
 #: extra disk the install needs beyond the download of the default build (see GGUF_QUANTS[...]["extra_gb"]): the trunk view 24.1 GB, the pack 0.78 GB and the MTP runtime
@@ -2316,9 +2360,34 @@ HF_DIR_LAYOUT = {"tokenizer.json": "tokenizer-compat/tokenizer.json", "tokenizer
                  "chat_template.jinja": "tokenizer-compat/chat_template.jinja", "generation_config.json": "generation_config.json"}
 
 
+def strip_conversion_subdir(folder, build: str | None = None, *, subdirs: tuple[str, ...] | None = None) -> Path:
+    """#12220: unwind any trailing `main/<tier>` or `metal/<tier>` (including `main/<tier>-<source_id>`)
+    conversion directory segments so re-preparing an already-converted config never nests
+    `main/balanced/main/balanced`."""
+    p = Path(folder)
+    tiers = {b.lower() for b in BUILDS}
+    if build:
+        tiers.add(str(build).strip().lower())
+    sub_set = {s.lower() for s in (subdirs if subdirs is not None else (MAIN_SUBDIR, METAL_SUBDIR))}
+    while True:
+        parent = p.parent
+        if parent == p:
+            break
+        leaf = p.name.lower()
+        tier_match = leaf in tiers or any(leaf.startswith(t + "-") for t in tiers)
+        if parent.name.lower() in sub_set and tier_match:
+            grand = parent.parent
+            if grand == parent:
+                break
+            p = grand
+        else:
+            break
+    return p
+
+
 def metal_paths(models_folder, build: str) -> dict:
     """Every file of the Mac install of one tier, as paths: {"dir", "gguf", "pack", "profile", "mtp_dir", "mtp_gguf", "mtp_rt", "hf"}."""
-    d = Path(models_folder) / METAL_SUBDIR / build.lower()
+    d = strip_conversion_subdir(models_folder, build) / METAL_SUBDIR / build.lower()
     return {"dir": d, "gguf": d / (build + ".gguf"), "pack": d / "pack", "profile": d / METAL_PROFILE_FILE, "mtp_dir": d / "mtp", "mtp_gguf": d / "mtp" / METAL_MTP_GGUF,
             "mtp_rt": d / "mtp" / "rt", "hf": d / "hf", "vision_dir": d / "vision", "mmproj": d / "vision" / METAL_VISION_GGUF}
 
@@ -2440,7 +2509,8 @@ def main_paths(models_folder, build: str, *, out_dir=None, source_id: str | None
     """Every file of the CUDA/HIP/SYCL main-engine conversion of one `.strata` tier:
     {"dir", "hf", "gguf", "pack", "profile", "mtp_dir", "mtp_rt", "vision_dir", "mmproj"}."""
     leaf = f"{build.lower()}-{source_id}" if (out_dir is not None and source_id) else build.lower()
-    d = (Path(out_dir) if out_dir is not None else Path(models_folder)) / MAIN_SUBDIR / leaf
+    base = Path(out_dir) if out_dir is not None else strip_conversion_subdir(models_folder, build)
+    d = base / MAIN_SUBDIR / leaf
     return {
         "dir": d,
         "hf": d / "hf",
@@ -2901,22 +2971,26 @@ def unsloth_has_post_dec7_blk40(path: str | os.PathLike, build: str | None = Non
         return True
     name, expected_size, expected_sha = row["shard1"]
     earlier = set(GGUF_FILES_EARLIER.get(name, ()))
+    valid_shas = {s for _n, _sz, s in gguf_shard1_pins(q) if s and s not in earlier}
+    if expected_sha:
+        valid_shas.add(expected_sha)
     # Check a sidecar .done / mark file first (fast path, avoids hashing 20-40 GB unnecessarily)
     try:
         mark = p.with_name(p.name + ".done")
         if mark.is_file():
             mtxt = mark.read_text(encoding="utf-8", errors="ignore")
-            if expected_sha and expected_sha in mtxt:
+            if any(h in mtxt for h in valid_shas):
                 return True
             if any(h in mtxt for h in earlier):
                 return False
     except OSError:
         pass
-    # If earlier pre-Dec-7 hashes exist for this filename and size matches, compute SHA-256 to be certain.
+    # If earlier pre-Dec-7 hashes exist for this filename and size matches a pre-Dec-7/252c8a4e size, compute SHA-256 to be certain.
     if earlier:
         try:
             st = p.stat()
-            if expected_size and st.st_size == expected_size:
+            earlier_sizes = {expected_size} | {sz for sz, h in GGUF_SHARD1_ALT.get(q, ()) if h in earlier}
+            if st.st_size in earlier_sizes:
                 import hashlib as _hl
                 h = _hl.sha256()
                 with open(p, "rb") as f:
@@ -2928,10 +3002,52 @@ def unsloth_has_post_dec7_blk40(path: str | os.PathLike, build: str | None = Non
                 digest = h.hexdigest()
                 if digest in earlier:
                     return False
-                return not expected_sha or digest == expected_sha
+                return not valid_shas or digest in valid_shas
         except OSError:
             return False
     return True
+
+
+def gguf_shard1_pins(build=None) -> list[tuple[str, int, str]]:
+    """Every accepted `(name, size, sha256)` pin for shard 1 of `build`: the current download pin first,
+    followed by any alternate published Unsloth revisions in `GGUF_SHARD1_ALT` (#12233)."""
+    q = _quant(build)
+    primary = gguf_files(q)["shard1"]
+    name = primary[0]
+    out: list[tuple[str, int, str]] = [primary]
+    seen = {(primary[1], primary[2])}
+    for alt_size, alt_sha in GGUF_SHARD1_ALT.get(q, ()):
+        if (alt_size, alt_sha) not in seen:
+            out.append((name, alt_size, alt_sha))
+            seen.add((alt_size, alt_sha))
+    return out
+
+
+def gguf_pin_for_size(build=None, role: str = "shard1", actual_size: int | None = None) -> tuple[str, int, str, tuple[str, ...]] | None:
+    """Resolve `(name, size, sha256, alt_shas)` for an on-disk GGUF file of `actual_size` bytes:
+    matches the primary pin first, then any size-matched alternate revision in `GGUF_SHARD1_ALT` (#12233).
+    Returns None when `actual_size` does not match any pinned revision for `role`."""
+    q = _quant(build)
+    entry = gguf_files(q).get(role)
+    if not entry or actual_size is None:
+        return None
+    name, psize, psha = entry
+    if psize is not None and int(actual_size) == int(psize):
+        same_size_alts = list(gguf_earlier_shas(q, role))
+        if role == "shard1":
+            for alt_size, alt_sha in GGUF_SHARD1_ALT.get(q, ()):
+                if alt_size == psize and alt_sha != psha and alt_sha not in same_size_alts:
+                    same_size_alts.append(alt_sha)
+        return name, psize, psha, tuple(same_size_alts)
+    if role == "shard1":
+        matches = [(sz, h) for sz, h in GGUF_SHARD1_ALT.get(q, ()) if int(sz) == int(actual_size)]
+        if matches:
+            alt_shas = [h for _sz, h in matches[1:]]
+            for h in GGUF_FILES_EARLIER.get(name.rsplit("/", 1)[-1], ()):
+                if h != matches[0][1] and h not in alt_shas:
+                    alt_shas.append(h)
+            return name, matches[0][0], matches[0][1], tuple(alt_shas)
+    return None
 
 
 def gguf_files(build=None) -> dict:
@@ -2947,14 +3063,20 @@ def gguf_files(build=None) -> dict:
 
 
 def gguf_earlier_shas(build=None, role="shard1") -> tuple[str, ...]:
-    """Earlier published SHA-256 values accepted for one role of a Qwen4 GGUF build (Unsloth's 2026-12-04 shard 1 whose blk.0..39 trunk is byte-identical to 2026-12-07).  Empty for GSQ-RCO shard 1 (which upgrades blk.40 via mtp_patch) and for unchanged shared files."""
+    """Earlier published SHA-256 values accepted for one role of a Qwen4 GGUF build (Unsloth's 2026-12-04 shard 1 whose blk.0..39 trunk is byte-identical to 2026-12-07, plus same-size prior Unsloth revisions).  Empty for GSQ-RCO shard 1 (which upgrades blk.40 via mtp_patch) and for unchanged shared files."""
     q = _quant(build)
     if q in GSQ_BUILDS and role == "shard1":
         return ()
     entry = gguf_files(q).get(role)
     if not entry:
         return ()
-    return tuple(GGUF_FILES_EARLIER.get(entry[0].rsplit("/", 1)[-1], ()))
+    out = list(GGUF_FILES_EARLIER.get(entry[0].rsplit("/", 1)[-1], ()))
+    if role == "shard1":
+        psize, psha = entry[1], entry[2]
+        for alt_size, alt_sha in GGUF_SHARD1_ALT.get(q, ()):
+            if alt_size == psize and alt_sha != psha and alt_sha not in out:
+                out.append(alt_sha)
+    return tuple(out)
 
 
 def mtp_sidecar_choice(cli_path=None, *, env: dict | None = None, own_mtp=None) -> tuple[Path | None, str | None]:
@@ -3055,11 +3177,11 @@ def gguf_remote(build=None) -> dict:
 
 
 def gguf_source(build=None, role="shard1") -> tuple[str, str]:
-    """(repo, revision) a file of a GGUF build is fetched from: a row's own for its shard 1 (the GSQ-RCO builds: ISTA-DASLab's repo), Unsloth's GGUF_REPO / GGUF_REVISION for everything else (the PLE table and the
+    """(repo, revision) a file of a GGUF build is fetched from: a row's own for its shard 1 (the GSQ-RCO builds: ISTA-DASLab's repo, or a build pinned to an earlier Unsloth revision), Unsloth's GGUF_REPO / GGUF_REVISION for everything else (the PLE table and the
     picture reader are Unsloth's files for every build)."""
     row = GGUF_QUANTS[_quant(build)]
-    if role == "shard1" and row.get("repo"):
-        return row["repo"], row.get("revision") or "main"
+    if role == "shard1" and (row.get("repo") or row.get("revision")):
+        return row.get("repo") or GGUF_REPO, row.get("revision") or ("main" if row.get("repo") else GGUF_REVISION)
     for opt in GGUF_PLE_OPTIONS.values():                            # a PLE table chosen in place of the build's own (BF16: ISTA-DASLab's public repo)
         if role == opt["role"]:
             return opt["repo"], opt["revision"]
@@ -3102,17 +3224,20 @@ RUN_ENV_KEYS = frozenset(k for _row in GGUF_QUANTS.values() for k in (_row.get("
 
 
 def build_for_shard1(name: str, size: int | None = None):
-    """The GGUF build whose published shard 1 is this file: its name, and its pinned size when both are known. The install
-    flow already pins every shard; an adopted folder is matched against the same pins instead of a second table."""
+    """The GGUF build whose published shard 1 is this file: its name, and any pinned size (current or
+    earlier published Unsloth revision) when both are known. The install flow already pins every shard;
+    an adopted folder is matched against the same pins instead of a second table."""
     for build in GGUF_QUANTS:
         try:
-            shard1 = gguf_files(build)["shard1"]
+            pins = gguf_shard1_pins(build)
         except Exception:                                         # noqa: BLE001 - a build without a pin is simply not a match
             continue
-        if not shard1 or shard1[0] != name:
+        if not pins or pins[0][0] != name:
             continue
-        if size and shard1[1] and int(size) != int(shard1[1]):
-            continue
+        if size:
+            known_sizes = {int(p[1]) for p in pins if p[1]}
+            if known_sizes and int(size) not in known_sizes:
+                continue
         return build
     return None
 
@@ -3503,12 +3628,103 @@ def supports_direct_native(backend: str | None) -> bool:
     return str(backend or "cuda").strip().lower() in ("cuda", "hip", "sycl")
 
 
+def read_gguf_split_meta(path: str | os.PathLike) -> dict | None:
+    """Bounded, header-only read of a GGUF file's split metadata (`split.no`, `split.count`,
+    `split.tensors.count`) and header `tensor_count`. Decodes all GGUF integer scalar types
+    (including UINT16 for `split.no`/`split.count` and INT32/UINT32/UINT64 for `split.tensors.count`).
+    Returns None when the file cannot be parsed as a full GGUF header (e.g. missing or stub file)."""
+    import struct as _struct
+    p = Path(path)
+    try:
+        from strata_control.gguf_preflight import _Reader, MAX_METADATA_KEYS, MAX_TENSORS
+        with open(p, "rb") as stream:
+            size = os.fstat(stream.fileno()).st_size
+            if size < 24:
+                return None
+            r = _Reader(stream, size)
+            if r.take(4) != b"GGUF":
+                return None
+            version, tensors, keys = r.u32(), r.u64(), r.u64()
+            if version not in (2, 3) or tensors > MAX_TENSORS or keys > MAX_METADATA_KEYS:
+                return None
+            want_int = {"split.no", "split.count", "split.tensors.count"}
+            int_fmts = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i", 10: "<Q", 11: "<q"}
+            meta: dict[str, int] = {}
+            for _ in range(keys):
+                key = r.string(capture=True)
+                kind = r.u32()
+                if key in want_int and kind in int_fmts:
+                    fmt = int_fmts[kind]
+                    meta[key] = int(_struct.unpack(fmt, r.take(_struct.calcsize(fmt)))[0])
+                else:
+                    r.value(kind)
+            return {
+                "tensor_count": int(tensors),
+                "split_no": meta.get("split.no"),
+                "split_count": meta.get("split.count"),
+                "split_tensors_count": meta.get("split.tensors.count"),
+            }
+    except Exception:                                        # noqa: BLE001 - unreadable / tiny stub file
+        return None
+
+
+def split_shards_header_mismatch(shard1: str | os.PathLike) -> str | None:
+    """#12271: verify that sibling split GGUF shards (`...-00001-of-MMMMM.gguf` .. `MMMMM`) have
+    consistent split metadata matching the C++ loader (`gguf_reader.hpp`).
+
+    Unsloth's `engram/set_split.py` sets `split.no=1`, `split.count=2` on standalone BF16 PLE/engram
+    shards while leaving a stale `split.tensors.count` (e.g. 882 vs shard-1's 912) or omitting it,
+    which causes `--direct-native` multi-shard open to fail in `GgufModel::open`.
+    Returns a plain mismatch description if shards disagree, else None."""
+    p = Path(shard1)
+    name = p.name
+    m = re.search(r"-(\d{5})-of-(\d{5})\.gguf$", name)
+    if not m:
+        return None
+    no, total = int(m.group(1)), int(m.group(2))
+    if total < 2 or no < 1 or no > total:
+        return None
+    prefix = name[: m.start()]
+    suffix = f"-of-{total:05d}.gguf"
+    sibs = [p.parent / f"{prefix}-{i:05d}{suffix}" for i in range(1, total + 1)]
+    if not all(s.is_file() for s in sibs):
+        return None
+    metas = [read_gguf_split_meta(s) for s in sibs]
+    if any(meta is None for meta in metas):
+        return None
+    for idx, (sib, meta) in enumerate(zip(sibs, metas)):
+        sc = meta.get("split_count")
+        if sc is not None and sc != total:
+            return f"{sib.name} declares split.count={sc} (expected {total})"
+        sn = meta.get("split_no")
+        if sn is not None and sn != idx:
+            return f"{sib.name} declares split.no={sn} (expected {idx})"
+    t0 = metas[0].get("split_tensors_count")
+    if t0 is not None:
+        for sib, meta in zip(sibs[1:], metas[1:]):
+            ti = meta.get("split_tensors_count")
+            if ti is None or ti != t0:
+                return (
+                    f"split.tensors.count mismatch between {sibs[0].name} ({t0}) and "
+                    f"{sib.name} ({'missing' if ti is None else ti})"
+                )
+        total_listed = sum(int(meta["tensor_count"]) for meta in metas)
+        if total_listed != t0:
+            return f"split tensor count sum mismatch (shards list {total_listed} tensors vs split.tensors.count={t0})"
+    else:
+        non_null = [(sib.name, meta["split_tensors_count"]) for sib, meta in zip(sibs, metas) if meta.get("split_tensors_count") is not None]
+        if non_null and len({v for _, v in non_null}) > 1:
+            return f"inconsistent split.tensors.count across shards ({', '.join(f'{n}={v}' for n, v in non_null)})"
+    return None
+
+
 def split_shards_complete(shard1: str | os.PathLike, *, planned_names=None) -> bool:
-    """Match engine `strata::gguf_split_paths` (`gguf_split.hpp:23-49`): a GGUF named
-    `...-NNNNN-of-MMMMM.gguf` requires every sibling `00001..MMMMM` beside it on disk.
-    When the user selects a standalone PLE table (e.g. `ngram-BF16.gguf`) instead of
-    `...-00002-of-00002.gguf`, direct-native loading would fail with `missing model shard`,
-    so install falls back to `qwen4_split_gguf.py` (single-file `trunk40-*.gguf`)."""
+    """Match engine `strata::gguf_split_paths` (`gguf_split.hpp:23-49`) and `GgufModel::open`
+    (`gguf_reader.hpp:755-761`): a GGUF named `...-NNNNN-of-MMMMM.gguf` requires every sibling
+    `00001..MMMMM` beside it on disk AND matching split metadata (`split.tensors.count`, `split.no`,
+    `split.count`). When a sibling is missing or carries a mismatched `split.tensors.count` (e.g.
+    Unsloth's `engram/set_split.py` BF16 engram shard, #12271), direct-native loading would fail,
+    so install falls back cleanly to `qwen4_split_gguf.py` (single-file `trunk40-*.gguf` + `--ple-gguf`)."""
     p = Path(shard1)
     name = p.name
     m = re.search(r"-(\d{5})-of-(\d{5})\.gguf$", name)
@@ -3526,6 +3742,8 @@ def split_shards_complete(shard1: str | os.PathLike, *, planned_names=None) -> b
             continue
         if not (p.parent / sib).is_file():
             return False
+    if split_shards_header_mismatch(p) is not None:
+        return False
     return True
 
 
@@ -3545,17 +3763,28 @@ def link_or_use_ple(src_ple: str | os.PathLike, dst_ple: str | os.PathLike) -> P
         return src
 
 
-def find_reusable_ple_table(search_dirs, preferred_kind: str | None = None, *, preferred_name: str | None = None, verify_hash: bool = False) -> Path | None:
-    """C4 (#11305/#10943): locate any existing pinned PLE table (IQ4_NL, Q5_1, Q8_0, BF16) across model folders
-    by pinned size (and optional SHA-256) so 11.5-21.8 GB is never downloaded twice."""
+def find_reusable_ple_table(search_dirs, preferred_kind: str | None = None, *, preferred_name: str | None = None, want_size: int | None = None, verify_hash: bool = False) -> Path | None:
+    """C4/F12 (#11305/#10943): locate an existing pinned PLE table (IQ4_NL, Q5_1, Q8_0, BF16) across model folders
+    by exact pinned size (and optional SHA-256) so 11.5-21.8 GB is never downloaded twice — and NEVER hard-link a
+    wrong-size table (e.g., an 11.5 GB IQ4_NL table under a 21.8 GB Q8_0 filename)."""
     order = []
+    target_size = int(want_size) if want_size and int(want_size) > 0 else None
     if preferred_name:
         for v in (*GGUF_PLE_SHARDS.values(), *GGUF_PLE_EXTRA.values()):
             if v[0] == preferred_name:
                 order.append(v[:3])
+                if target_size is None and v[1]:
+                    target_size = int(v[1])
     if preferred_kind and preferred_kind in GGUF_PLE_SHARDS:
         if GGUF_PLE_SHARDS[preferred_kind][:3] not in order:
             order.append(GGUF_PLE_SHARDS[preferred_kind][:3])
+        if target_size is None and GGUF_PLE_SHARDS[preferred_kind][1]:
+            target_size = int(GGUF_PLE_SHARDS[preferred_kind][1])
+    elif preferred_kind and preferred_kind in GGUF_PLE_EXTRA:
+        if GGUF_PLE_EXTRA[preferred_kind][:3] not in order:
+            order.append(GGUF_PLE_EXTRA[preferred_kind][:3])
+        if target_size is None and GGUF_PLE_EXTRA[preferred_kind][1]:
+            target_size = int(GGUF_PLE_EXTRA[preferred_kind][1])
     for k, v in GGUF_PLE_SHARDS.items():
         if v[:3] not in order:
             order.append(v[:3])
@@ -3563,6 +3792,12 @@ def find_reusable_ple_table(search_dirs, preferred_kind: str | None = None, *, p
         if v[:3] not in order:
             order.append(v[:3])
     by_size = {int(sz): (name, sha) for name, sz, sha in order if sz}
+    if target_size is not None:
+        # F12: strictly require exact target byte size whenever kind, name, or size was requested.
+        if target_size in by_size:
+            by_size = {target_size: by_size[target_size]}
+        else:
+            by_size = {target_size: (preferred_name or "", "")}
     candidates: list[Path] = []
     for d in search_dirs or ():
         if not d:
@@ -3583,14 +3818,14 @@ def find_reusable_ple_table(search_dirs, preferred_kind: str | None = None, *, p
                 continue
     if not candidates:
         return None
-    # Prefer matching preferred_kind size first
-    pref_sz = int(GGUF_PLE_SHARDS[preferred_kind][1]) if preferred_kind in GGUF_PLE_SHARDS else None
-    candidates.sort(key=lambda p: (0 if (pref_sz and p.stat().st_size == pref_sz) else 1, p.name.lower()))
+    candidates.sort(key=lambda p: (0 if (preferred_name and p.name == preferred_name) else 1, p.name.lower()))
     if not verify_hash:
         return candidates[0]
     import hashlib as _hl
     for p in candidates:
         exp_sha = by_size[p.stat().st_size][1]
+        if not exp_sha:
+            continue
         h = _hl.sha256()
         with open(p, "rb") as f:
             while True:
@@ -4100,20 +4335,21 @@ def local_files(folder: str | os.PathLike) -> dict[str, Path]:
 
 
 def local_gguf_files(folder: str | os.PathLike) -> dict[str, Path]:
-    """The family's GGUF shard 1 files that are already in `folder` at their pinned size."""
+    """The family's GGUF shard 1 files that are already in `folder` at any pinned size (current or earlier Unsloth revision)."""
     found: dict[str, Path] = {}
     base = Path(folder)
     for build in GGUF_QUANTS:
-        shard1 = gguf_files(build).get("shard1")
-        if not shard1:
+        pins = gguf_shard1_pins(build)
+        if not pins:
             continue
-        raw_name, size = shard1[0], shard1[1]
+        raw_name = pins[0][0]
+        sizes = {int(pin[1]) for pin in pins if pin[1] is not None}
         name = raw_name.rsplit("/", 1)[-1]
-        if not name or size is None:
+        if not name or not sizes:
             continue
         p = base / name
         try:
-            if p.is_file() and p.stat().st_size == size:
+            if p.is_file() and p.stat().st_size in sizes:
                 found[name] = p
         except OSError:
             continue

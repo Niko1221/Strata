@@ -183,7 +183,7 @@ uruchomieniu aplikacja pobiera silnik dla twojej karty graficznej. [Pomoc z inst
 winget install Niko1221.Strata
 ```
 
-<sub>Pliki: `Strata-0.2.45-windows-x64-setup.exe` · `Strata-0.2.45-linux-x86_64.AppImage` · `Strata-0.2.45-macos-arm64.dmg`</sub>
+<sub>Pliki: `Strata-0.2.47-windows-x64-setup.exe` · `Strata-0.2.47-linux-x86_64.AppImage` · `Strata-0.2.47-macos-arm64.dmg`</sub>
 
 <p align="center">
   <img src="../media/app-chat.png" width="900" alt="Aplikacja Strata na komputer: czat i podgląd kodu na żywo obok siebie">

@@ -2,6 +2,7 @@
 #include "strata/core/foresight_swap.hpp"
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
+#include "strata/platform/memory.hpp"
 
 #if defined(STRATA_NATIVE_EXPERTS)
 #include "strata/kernels/cpu/native_expert.hpp"
@@ -1176,6 +1177,171 @@ void test_replace_resident(bool pin) {
     std::cout << "replace_resident: pinned=" << pin << " exact_bytes=PASS\n";
 }
 
+#if defined(_WIN32) && !defined(STRATA_USE_HIP) && defined(STRATA_Q4_LITE)
+void test_wddm_split_complement() {
+    using namespace strata::core;
+    using namespace strata::kernels::cpu;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        std::cout << "wddm split complement: no CUDA device, SKIPPED\n";
+        return;
+    }
+    auto query_left_mib = [&]() -> std::tuple<bool, uint64_t, int> {
+        int count = 0;
+        if (cudaGetDeviceCount(&count) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return {false, 0, 0};
+        }
+        uint64_t left = std::numeric_limits<uint64_t>::max();
+        for (int d = 0; d < count; ++d) {
+            cudaDeviceProp prop{};
+            uint64_t seg_budget = 0, seg_usage = 0;
+            std::string why;
+            if (cudaGetDeviceProperties(&prop, d) == cudaSuccess &&
+                strata::platform::gpu_shared_memory_budget(prop.luid, seg_budget, seg_usage, why))
+                left = std::min(left, seg_budget > seg_usage ? seg_budget - seg_usage : 0);
+        }
+        (void) cudaGetLastError();
+        if (left == std::numeric_limits<uint64_t>::max()) return {false, 0, count};
+        return {true, left >> 20, count};
+    };
+    const auto [ok0, left0_mib, dev_count] = query_left_mib();
+    const size_t bytes = (size_t) BLOB;
+    const uint64_t allow_mib = ((2ull * bytes) >> 20) + 1;
+    const int n_comp = (int) ((((allow_mib + 3ull) << 20) + bytes - 1) / bytes);
+    const int n_exp = n_comp + 1;
+    if (!ok0 || left0_mib <= allow_mib + 4) {
+        std::cout << "wddm split complement: DXGI budget unavailable or too small, SKIPPED\n";
+        return;
+    }
+    struct EnvRestore {
+        const char* name;
+        bool had = false;
+        std::string value;
+        explicit EnvRestore(const char* env_name) : name(env_name) {
+            char* raw = nullptr;
+            size_t len = 0;
+            if (_dupenv_s(&raw, &len, name) == 0 && raw != nullptr) {
+                had = true;
+                value = raw;
+                std::free(raw);
+            }
+        }
+        ~EnvRestore() { set_env(name, had ? value.c_str() : nullptr); }
+    };
+    EnvRestore restore_reserve("STRATA_WDDM_SHARED_RESERVE_MIB");
+    EnvRestore restore_rotate("STRATA_EXCHANGE_ROTATE");
+
+    TempDirectory dir;
+    std::string err;
+    require(expert_layout_load(dir.path.string(), 1, n_exp, err), err);
+    std::vector<std::vector<uint8_t>> truth((size_t) n_exp, std::vector<uint8_t>(bytes));
+    {
+        std::ofstream out(dir.path / "experts.bin", std::ios::binary);
+        for (size_t e = 0; e < truth.size(); ++e) {
+            for (size_t i = 0; i < bytes; ++i) truth[e][i] = (uint8_t) ((i * 97u + e * 53u) ^ (i >> 7));
+            out.write((const char*) truth[e].data(), (std::streamsize) bytes);
+        }
+        require((bool) out, "fixture write failed");
+    }
+    ExpertCache cache;
+    require(cache.open(1, 1, n_exp, BLOB, err), err);
+    const int slot = cache.admit(0, n_comp);
+    require(slot >= 0 && cache.fill_slot_blocking(slot, truth[(size_t) n_comp].data(), err), err);
+    std::vector<std::pair<int32_t, int32_t>> rank;
+    rank.reserve((size_t) n_exp);
+    for (int e = 0; e < n_exp; ++e) rank.emplace_back(0, e);
+    const uint64_t budget = (uint64_t) n_comp * bytes;
+
+    auto verify_all_resident = [&](FileExpertSource& src, const char* label) {
+        require(src.resident_bytes() == budget, std::string(label) + ": resident_bytes shrunk from " +
+                std::to_string(budget) + " to " + std::to_string(src.resident_bytes()));
+        for (int e = 0; e < n_comp; ++e) {
+            require(src.has_resident(0, e), std::string(label) + ": missing resident expert " + std::to_string(e));
+            const uint8_t* p = src.blob(0, e);
+            require(p != nullptr && std::memcmp(p, truth[(size_t) e].data(), bytes) == 0,
+                    std::string(label) + ": wrong bytes for expert " + std::to_string(e));
+        }
+    };
+
+    {
+        const std::string res = std::to_string(left0_mib + 1024);
+        set_env("STRATA_WDDM_SHARED_RESERVE_MIB", res.c_str());
+        FileExpertSource src;
+        require(src.open(dir.path.string(), 1, n_exp, err), err);
+        require(src.pin_cache_complement(cache, err, true, {}, -1, 0, budget, &rank), err);
+        verify_all_resident(src, "wddm_zero");
+        require(src.pinned_bytes() == 0 && !src.complement_pinned(), "wddm_zero: unexpectedly pinned");
+        for (int e = 0; e < n_comp; ++e)
+            require(!src.pinned(0, e) && src.device_alias(0, e) == nullptr, "wddm_zero: expert reported pinned");
+        src.close();
+        require(cudaGetLastError() == cudaSuccess, "wddm_zero: CUDA error on close");
+        std::cout << "wddm zero-room complement: resident=" << budget << " pinned=0 exact_bytes=PASS\n";
+    }
+    {
+        const auto [ok1, left1_mib, count1] = query_left_mib();
+        (void) count1;
+        require(ok1 && left1_mib > allow_mib + 4, "wddm_split: DXGI budget dropped unexpectedly");
+        const std::string res = std::to_string(left1_mib - allow_mib);
+        set_env("STRATA_WDDM_SHARED_RESERVE_MIB", res.c_str());
+        set_env("STRATA_EXCHANGE_ROTATE", "1");
+        FileExpertSource src;
+        require(src.open(dir.path.string(), 1, n_exp, err), err);
+        require(src.pin_cache_complement(cache, err, true, {}, -1, 0, budget, &rank), err);
+        verify_all_resident(src, "wddm_split");
+        const uint64_t pinned = src.pinned_bytes();
+        require(src.complement_pinned() && pinned > 0 && pinned < budget && pinned % bytes == 0,
+                "wddm_split: expected partial pinned prefix, got " + std::to_string(pinned));
+        require(pinned % 4096 == 0, "wddm_split: pinned prefix is not page-aligned: " + std::to_string(pinned));
+        const int first_pageable = (int) (pinned / bytes);
+        require(first_pageable > 0 && first_pageable < n_comp, "wddm_split: invalid split boundary");
+        require(src.pinned(0, 0) && src.device_alias(0, 0) != nullptr, "wddm_split: hot expert 0 not pinned");
+        std::vector<uint8_t> back(bytes);
+        require(cudaMemcpy(back.data(), src.device_alias(0, 0), bytes, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                back == truth[0], "wddm_split: device alias read mismatch");
+        require(!src.pinned(0, first_pageable) && src.device_alias(0, first_pageable) == nullptr,
+                "wddm_split: first pageable expert reported pinned");
+        const uint8_t* tail_ptr = src.blob_stable(0, first_pageable);
+        require(tail_ptr != nullptr, "wddm_split: first pageable expert missing stable pointer");
+        cudaStream_t stream = nullptr;
+        require(cudaStreamCreate(&stream) == cudaSuccess, "wddm_split: cudaStreamCreate failed");
+        const cudaError_t h2d = cudaMemcpyAsync(cache.device_slot(slot), tail_ptr, bytes, cudaMemcpyHostToDevice, stream);
+        const cudaError_t sync = cudaStreamSynchronize(stream);
+        (void) cudaStreamDestroy(stream);
+        require(h2d == cudaSuccess && sync == cudaSuccess, "wddm_split: async H2D of first pageable expert failed");
+        require(cudaMemcpy(back.data(), cache.device_slot(slot), bytes, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                back == truth[(size_t) first_pageable], "wddm_split: first pageable expert H2D byte mismatch");
+        require(src.reserve_exchanges(1, err) && !src.exchange_rotation(), "wddm_split: rotation enabled on partial pin");
+        src.close();
+        require(cudaGetLastError() == cudaSuccess, "wddm_split: CUDA error on close");
+        std::cout << "wddm split complement: resident=" << budget << " pinned=" << pinned
+                  << " first_pageable=" << first_pageable << " exact_bytes=PASS\n";
+    }
+    {
+        set_env("STRATA_WDDM_SHARED_RESERVE_MIB", nullptr);
+        const auto [ok2, left2_mib, count2] = query_left_mib();
+        const uint64_t default_reserve_mib = (count2 >= 2 ? 2048ull : 1536ull);
+        const uint64_t need_mib = default_reserve_mib + ((budget + (1ull << 20) - 1) >> 20) + 64;
+        if (ok2 && left2_mib > need_mib) {
+            FileExpertSource src;
+            require(src.open(dir.path.string(), 1, n_exp, err), err);
+            require(src.pin_cache_complement(cache, err, true, {}, -1, 0, budget, &rank), err);
+            verify_all_resident(src, "wddm_fit");
+            require(src.pinned_bytes() == budget && src.pinned(0, n_comp - 1) &&
+                    src.device_alias(0, n_comp - 1) != nullptr, "wddm_fit: full complement not pinned");
+            std::vector<uint8_t> back(bytes);
+            require(cudaMemcpy(back.data(), src.device_alias(0, n_comp - 1), bytes, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                    back == truth[(size_t) (n_comp - 1)], "wddm_fit: device alias read mismatch");
+            src.close();
+            require(cudaGetLastError() == cudaSuccess, "wddm_fit: CUDA error on close");
+            std::cout << "wddm fitting complement: resident=" << budget << " pinned=" << budget << " exact_bytes=PASS\n";
+        }
+    }
+    (void) dev_count;
+}
+#endif
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1205,6 +1371,11 @@ int main(int argc, char** argv) {
             test_replace_resident(true);
             test_replace_resident(false);
         }
+#if defined(_WIN32) && !defined(STRATA_USE_HIP) && defined(STRATA_Q4_LITE)
+        if (argc == 2 && std::string(argv[1]) == "--wddm-gpu") {
+            test_wddm_split_complement();
+        }
+#endif
         std::cout << "file_expert_source_test: PASS\n";
         return 0;
     } catch (const std::exception& error) {

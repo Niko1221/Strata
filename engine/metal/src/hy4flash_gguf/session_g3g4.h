@@ -335,9 +335,12 @@ public:
     }
 
     /// Canonicalize re-tokenized assistant replies inside `model_ids` and `key_ids` (equal length).
+    /// When `max_prompt_tokens > 0`, any splice that would grow `model_ids.size()` past `max_prompt_tokens`
+    /// is skipped so canonicalization never overflows the context window.
     /// Returns the number of reply spans spliced back to their exact original generated tokens.
     int canonicalize(std::vector<int32_t>& model_ids, std::vector<int32_t>& key_ids,
-                     const VocabTable& vocab, int32_t vocab_size, int* out_replaced_tokens = nullptr) const {
+                     const VocabTable& vocab, int32_t vocab_size, int* out_replaced_tokens = nullptr,
+                     size_t max_prompt_tokens = 0) const {
         if (out_replaced_tokens) *out_replaced_tokens = 0;
         if (!vocab.ready() || recs_.empty() || model_ids.size() != key_ids.size()) return 0;
 
@@ -384,6 +387,9 @@ public:
             }
             if (!aborted && j > pos && decoded == rec.reply_text) {
                 const size_t old_span = j - pos;
+                if (max_prompt_tokens > 0 && model_ids.size() + rlen > max_prompt_tokens + old_span) {
+                    continue;
+                }
                 model_ids.erase(model_ids.begin() + (long) pos, model_ids.begin() + (long) j);
                 model_ids.insert(model_ids.begin() + (long) pos, rec.reply_ids.begin(), rec.reply_ids.end());
                 key_ids.erase(key_ids.begin() + (long) pos, key_ids.begin() + (long) j);

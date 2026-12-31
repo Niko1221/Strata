@@ -478,9 +478,36 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                 double prompt_ms = 0.0;
                 int reused = 0;
                 std::string berr;
+                // E7: Interleave 1 active-decode batch_step tick between prefill chunks so live
+                // streaming slots never stall for the entire incoming prompt prefill (~27ms vs ~215ms).
+                auto on_chunk_interleave = [&](int /*done*/, int /*total*/) {
+                    if (engine.batch_active_count() <= 0) return;
+                    std::vector<BatchSlotStep> isteps;
+                    if (engine.batch_step(isteps) && !isteps.empty()) {
+                        for (const auto& step : isteps) {
+                            if (step.slot < 0 || step.slot >= n_slots) continue;
+                            auto& ast = slots[static_cast<size_t>(step.slot)];
+                            std::printf("BT %d %d\n", step.slot, static_cast<int>(step.token_id));
+                            ast.generated = (step.generated > 0) ? step.generated : (ast.generated + 1);
+                            const bool is_eos_i = !ast.ignore_eos &&
+                                                  (step.token_id == cfg.eos_id || step.token_id == cfg.eot_id);
+                            if (step.finished || is_eos_i) {
+                                const char* reason = is_eos_i ? "stop"
+                                                   : (!step.finish_reason.empty() ? step.finish_reason.c_str() : "length");
+                                if (!step.finished && is_eos_i) {
+                                    engine.batch_cancel(step.slot);
+                                }
+                                const double dms = (step.decode_ms > 0.0) ? step.decode_ms : elapsed_ms_since(ast.start_tp);
+                                std::printf("BDONE %d %d %s %.1f\n", step.slot, ast.generated, reason, dms);
+                                ast = ServeBatchSlot{};
+                            }
+                        }
+                        std::fflush(stdout);
+                    }
+                };
                 const bool admitted = engine.batch_admit(
                     bg.slot, r.ids, r.max_new, to_sample_options(r.smp),
-                    first_tok, done, prompt_ms, reused, berr);
+                    first_tok, done, prompt_ms, reused, berr, on_chunk_interleave);
                 if (!admitted) {
                     const std::string msg = berr.empty() ? "slot rejected" : berr;
                     std::fprintf(stderr, "[glimmer] BGEN slot %d rejected: %s\n", bg.slot, msg.c_str());
@@ -785,7 +812,7 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                 reported_prompt_tokens = static_cast<size_t>(mm_total_tokens);
                 const bool can_mm_cache = (r.pos0_override < 0 && r.cache_prompt && mm_plan.tail_is_text);
                 if (can_mm_cache) {
-                    mm_cached = engine.match_cached_prefix(
+                    mm_cached = engine.prepare_cached_prefix(
                         mm_plan.expanded_ids, true,
                         [&](int m) { return clamp_multimodal_prefix_reuse(mm_plan, m); });
                 }

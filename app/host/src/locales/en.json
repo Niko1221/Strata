@@ -3703,5 +3703,7 @@
   "s9010f": "The goal is paused. Type /goal resume to go on.",
   "s9010g": "The goal could not be read, so I paused it. Type /goal resume to go on.",
   "s9010h": "Your own rules are too long for this model. It reads the first {0} of {1} characters and is told where the rest stands.",
-  "s9010i": "The rules in {0} are too long for this model. It reads the first {1} of {2} characters and is told where the rest stands."
+  "s9010i": "The rules in {0} are too long for this model. It reads the first {1} of {2} characters and is told where the rest stands.",
+  "s9010j": "The system did not allow Strata to run or access the engine files.",
+  "s9010k": "Check file permissions and mount options for your Strata and model folders, then try again."
 }
