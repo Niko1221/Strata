@@ -21671,6 +21671,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_GLIMMER_HOP16",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/glimmer/glimmer_engine.cu",
+     "line": 2867,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "glimmer",
+   "note": "Muse-Glimmer CUDA, 3+ cards only: send activations between cards as FP16 (per-row scale if needed) instead of FP32. Off by default; changes numerics (greedy wording can differ). Helps slow links such as PCIe x1.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_GLIMMER_KV_HEADMAJOR",
    "backends": [
     "cuda",

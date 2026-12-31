@@ -220,6 +220,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_GFX906_QSA_PA` | on / off | NVIDIA and AMD | - |
 | `STRATA_GFX906_QSA_PA_MIN_NQ` | number | NVIDIA and AMD | - |
 | `STRATA_GLIMMER_CPU_FFN_PREFILL` | number | NVIDIA and AMD | - |
+| `STRATA_GLIMMER_HOP16` | number | NVIDIA and AMD | - |
 | `STRATA_GLIMMER_KV_HEADMAJOR` | number | NVIDIA and AMD | - |
 | `STRATA_GLIMMER_NO_W2_KV5` | on / off | Intel Arc | - |
 | `STRATA_GLIMMER_NO_W2_NORM` | on / off | Intel Arc | - |
