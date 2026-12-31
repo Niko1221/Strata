@@ -259,6 +259,14 @@ export function createEngineLibrary({ control, native, otherWork = () => false, 
           ...(row.variant ? { variant: row.variant } : {}),
           ...(row.released_at ? { released_at: row.released_at } : {}),
         }));
+      const installedShapes = Array.isArray(report.shape_engines) ? report.shape_engines.filter(row => row?.shape && row.installed) : [];
+      const engineCurrent = offers.length === 0
+        && !(Array.isArray(main.damaged) && main.damaged.length > 0)
+        && installedShapes.every(row => row.status === 'current')
+        && (main.status === 'current' || (main.status === 'not-used' && installedShapes.length > 0));
+      if (engineCurrent) {
+        native.reconcileEngineJobs?.({ checkedAt: new Date().toISOString(), engineCurrent: true });
+      }
       return reply({ offers });
     } catch { return fail('Could not check the signed engine feed. Try again later.', 503); }
   }

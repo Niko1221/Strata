@@ -7,7 +7,7 @@ import type { SoftwareUpdate, UpdateCheckResult } from '../lib/types';
 import { useNative } from '../lib/native';
 import { NativeProgress } from './NativeProgress';
 import { navigate } from '../lib/router';
-import { currentUpdateFailure, jobErrorText, updateFinishedAfter } from '../lib/native-job-diagnostics';
+import { currentUpdateFailure, jobErrorText, pendingEngineNotice, updateFinishedAfter } from '../lib/native-job-diagnostics';
 import { appVersionLabel, releaseVersionBadge } from '../lib/app-version';
 import { fetchUpdateCheck, publishUpdateCheck, useInstalledVersions, useLastUpdateCheck } from '../lib/update-check';
 import { openUpdateReview } from '../lib/start-update';
@@ -89,11 +89,8 @@ export function SettingsUpdates() {
         </div>;
     }
     const modelEngines = native?.engine?.shapes?.map(s => s.version ? `${s.shape} ${s.version}` : s.shape).join(' · ');
-    const failure = currentUpdateFailure(native?.jobs ?? []);
-    const pendingEngineAfterControl = native?.jobs
-        ?.slice()
-        .reverse()
-        .find(j => j.kind === 'update-strata' && j.state === 'done' && (j.result?.enginePending === true || j.result?.result?.enginePending === true));
+    const failure = currentUpdateFailure(native?.jobs ?? [], result);
+    const pendingEngineAfterControl = pendingEngineNotice(native?.jobs ?? [], result);
     const rawFailureText = failure ? jobErrorText(failure, native?.jobs ?? []) : '';
     const failureText = /^A model is running, so nothing was changed\. Unload the model in Models, then press Update (?:Strata|engine) in Settings\.$/.test(rawFailureText)
         ? 'A model is running. Unload it in Models first, then try again.'

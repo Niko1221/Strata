@@ -98,6 +98,13 @@ export async function checkComponentUpdates({ control, appUpdater = null, appVer
   } else if (engine.status === 'not-used' && shapes.length && shapes.every(row => row.status === 'current')) {
     Object.assign(engineView, { status: 'current', message: 'The engine is up to date.' });
   }
+  const allShapesCurrent = shapes.every(row => row.status === 'current');
+  const confirmedCurrent = engineView.status === 'current'
+    && !offers.length
+    && !damaged.length
+    && allShapesCurrent
+    && (engine.status === 'current' || (engine.status === 'not-used' && shapes.length > 0));
+  if (confirmedCurrent) engineView.confirmedCurrent = true;
   const control_ = report.control ?? {};
   const app = report.app ?? {};
   // The signed feed can publish a release for other platforms while keeping this app on its current version.

@@ -29,6 +29,7 @@ import os
 import subprocess
 import sys
 import threading
+import urllib.parse
 from pathlib import Path
 
 #: Where the feed is read when nothing else is set: the files of the latest GitHub release of Niko1221/Strata (the same folder the
@@ -179,11 +180,34 @@ def _feed_source(a, root: Path) -> str:
     return feed_plan(a, root)[0]
 
 
+def _is_pinned_project_release_feed(source: str) -> bool:
+    """True when `source` points to a tag-specific upstream GitHub release feed URL
+    (e.g. `https://github.com/Niko1221/Strata/releases/download/v0.2.41/strata-feed.json`).
+    Reusing such a remembered URL in automatic mode locks future checks to that old release (#12388)."""
+    try:
+        parsed = urllib.parse.urlparse(source)
+    except ValueError:
+        return False
+    if parsed.scheme.lower() != "https" or (parsed.hostname or "").lower() != "github.com":
+        return False
+    parts = [p for p in parsed.path.split("/") if p]
+    return (
+        len(parts) >= 6
+        and parts[0].lower() == "niko1221"
+        and parts[1].lower() == "strata"
+        and parts[2].lower() == "releases"
+        and parts[3].lower() == "download"
+    )
+
+
 def _may_be_remembered(source) -> bool:
-    """Only an https address is carried over to later runs. A loopback address or a folder is what a test of an update feed uses; once
-    one such run had been made on a PC, every later check (the app's Settings included) tried that dead address and said "No internet
-    connection". Those runs name their feed again each time (--feed or STRATA_UPDATE_FEED)."""
-    return isinstance(source, str) and source.lower().startswith("https://")
+    """Only an https address is carried over to later runs, excluding tag-pinned official GitHub release URLs (#12388).
+    A loopback address or a folder is what a test of an update feed uses; once one such run had been made on a PC, every
+    later check (the app's Settings included) tried that dead address and said "No internet connection". Those runs name
+    their feed again each time (--feed or STRATA_UPDATE_FEED)."""
+    if not isinstance(source, str) or not source.lower().startswith("https://"):
+        return False
+    return not _is_pinned_project_release_feed(source)
 
 
 def _source_version() -> str | None:

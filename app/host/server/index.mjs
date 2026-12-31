@@ -2202,7 +2202,13 @@ async function api(req, res, path, method, url) {
       throw err;
     }
   }
-  if (path === '/api/updates/check' && method === 'GET' && control?.updateCheck) return json(res, 200, updateReviews.register(await checkComponentUpdates({ control, appUpdater, appVersion: process.env.STRATA_APP_VERSION || null })));
+  if (path === '/api/updates/check' && method === 'GET' && control?.updateCheck) {
+    const report = updateReviews.register(await checkComponentUpdates({ control, appUpdater, appVersion: process.env.STRATA_APP_VERSION || null }));
+    if (report?.engine?.confirmedCurrent === true) {
+      native.reconcileEngineJobs?.({ checkedAt: report.checkedAt, engineCurrent: true });
+    }
+    return json(res, 200, report);
+  }
   if (path === '/api/updates/blocker' && method === 'GET') return json(res,200,{ reason: await updateBlocker() });
   if (path === '/api/updates/status' && method === 'GET') return json(res,200,await updateReviews.status());
   if (path === '/api/updates/stage' && method === 'POST') {

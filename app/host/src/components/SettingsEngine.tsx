@@ -2,6 +2,7 @@ import '../styles/engine-tab.css';
 import { useEffect, useRef, useState } from 'react';
 import { localeTag, tr } from '../lib/i18n';
 import { useNative, refreshNative, type NativeJob } from '../lib/native';
+import { currentEngineTabError } from '../lib/native-job-diagnostics';
 import {
   type EngineGroup,
   type EngineOffer,
@@ -95,8 +96,11 @@ export function SettingsEngine() {
   const [activateAfter, setActivateAfter] = useState<{ family: string; version: string; identity: string; jobId?: string } | null>(null);
   const autoChecked = useRef(false);
 
-  const job = (activateAfter?.jobId ? native?.jobs.find(j => j.id === activateAfter.jobId) : undefined)
+  const trackedJob = activateAfter?.jobId ? native?.jobs.find(j => j.id === activateAfter.jobId) : undefined;
+  const job = trackedJob
     ?? native?.jobs.slice().reverse().find(j => ['engine-choice', 'update-engine', 'compare-engines'].includes(j.kind));
+  const bannerErrorJob = (trackedJob?.state === 'error' ? trackedJob : undefined)
+    ?? currentEngineTabError(native?.jobs ?? []);
   const jobsActive = !!native?.jobs.some(j => j.state === 'running');
   const running = !!native?.instances.some(i => i.status !== 'error');
   const busy = jobsActive || running || !!list?.busy;
@@ -428,7 +432,7 @@ export function SettingsEngine() {
       <p className="small">{tr('Waiting to switch to {0}. Unload all models when ready.', [list.queued.version])}</p>
       <Btn size="sm" disabled={pending} onClick={() => void run('cancel')}>{tr('Cancel switch')}</Btn>
     </div>}
-    {job?.state === 'error' && <ErrorNotice message={job.error || job.summary} detail={job.details}/>}
+    {bannerErrorJob && <ErrorNotice message={bannerErrorJob.error || bannerErrorJob.summary} detail={bannerErrorJob.details}/>}
     {error && <ErrorNotice message={error.message} detail={error.detail}/>}
     <div role="status" className="small muted engine-message">{said || list?.notice || (job?.state === 'done' && tr(job.summary))}</div>
     {job?.result?.comparison && <Comparison report={job.result.comparison}/>}

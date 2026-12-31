@@ -16,6 +16,8 @@ export interface SoftwareUpdate {
   details?: string;
   /** Windows desktop update path / custom-launcher profile warning surfaced before updating (#6573). */
   installPathWarning?: string;
+  /** True only when the signed feed explicitly confirmed all installed engines are current (not skipped or missing) (#12695). */
+  confirmedCurrent?: boolean;
 }
 export interface UpdateCheckResult { checkedAt: string; strata: SoftwareUpdate; engine: SoftwareUpdate }
 
