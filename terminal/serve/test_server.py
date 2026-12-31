@@ -2356,6 +2356,8 @@ class SamplingKeys(unittest.TestCase):
         a, b = fresh(), fresh()
         self.assertGreater(int(a.split("=")[1]), 0, a)
         self.assertNotEqual(a, b)
+        with mock.patch("serve.server.time.time_ns", return_value=1_798_000_000_000_000_000):     # two requests in one clock tick (about 15 ms on Windows)
+            self.assertNotEqual(fresh(), fresh())
         for keep in ({}, {"seed": 0}, {"seed": -2}, {"seed": "-1"}):
             self.assertFalse([x for x in self.keys(temperature=0.7, **keep) if x.startswith("seed=")], keep)
 
