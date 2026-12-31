@@ -98,7 +98,7 @@ test('video memory holds display-aware reserve on Leave room for my work (#10666
 
 test('the Computer use choice reaches the engine start as STRATA_RAM_KEEP_GIB (the key Qwen4 and Flash-Next use), and the person\'s own choice stays', () => {
   const control = src('server/native-control.mjs');
-  assert.match(control, /const launch=withRamReserve\(cfg,ramReserve\(\)\.gib\);\n  if\(isNemochonk\(cfg\)&&!nemochonkOwnRamKeep\(cfg\)\)Object\.assign\(launch,withRamReserve\(cfg,nemochonkRamKeepGib\(args\.resourceProfile,snapshot\.hardware\?\.ram_gb,ramReserve\(\)\.gib\)\)\);/);
+  assert.match(control, /const launch=withRamReserve\(cfg,ramReserve\(\)\.gib\);\r?\n  if\(isNemochonk\(cfg\)&&!nemochonkOwnRamKeep\(cfg\)\)Object\.assign\(launch,withRamReserve\(cfg,nemochonkRamKeepGib\(args\.resourceProfile,snapshot\.hardware\?\.ram_gb,ramReserve\(\)\.gib\)\)\);/);
   for (const [profile, ram, want] of [['performance', 64, '2'], [undefined, 64, '2'], ['work', 64, '8'], ['work', 32, '7'], ['work', 16, '5']]) {
     const launch = withRamReserve(cfg(), nemochonkRamKeepGib(profile, ram, null));
     assert.equal(launch.env.STRATA_RAM_KEEP_GIB, want, `${profile} ${ram}`);
