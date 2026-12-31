@@ -25884,7 +25884,27 @@ int main(int argc, char** argv) {
                 const uint64_t ram_exp_b = o.mmap_experts ? src.resident_bytes() : strata::kernels::cpu::expert_layout().total;
                 const uint64_t tot_exp_b = strata::kernels::cpu::expert_layout().total;
                 stsum.experts_ram_gib = (double) ram_exp_b / 1073741824.0;
+#ifdef STRATA_Q4_LITE
+                uint64_t file_exp_b = tot_exp_b > ram_exp_b ? tot_exp_b - ram_exp_b : 0;
+                if (o.mmap_experts && srcp == &src && src.complement_ready() && !multi_gpu && !peer.valid() &&
+                    g.n_expert > 0 && host_res.size() == size_t(total_experts_all)) {
+                    const auto& layout = strata::kernels::cpu::expert_layout();
+                    file_exp_b = strata::program::telemetry::file_only_expert_bytes(
+                        host_res, g.n_expert,
+                        [&](int64_t l, int64_t e) { return src.has_resident(l, e); },
+                        [&](int64_t l, int64_t e) {
+#if defined(STRATA_HAVE_Q4S)
+                            return layout.blob_bytes(l, e);
+#else
+                            (void) e;
+                            return layout.blob_bytes(l);
+#endif
+                        });
+                }
+                stsum.experts_ssd_gib = double(file_exp_b) / 1073741824.0;
+#else
                 stsum.experts_ssd_gib = tot_exp_b > ram_exp_b ? (double) (tot_exp_b - ram_exp_b) / 1073741824.0 : 0.0;
+#endif
                 stsum.pcie_frac = o.pcie_frac;
                 stsum.link_gbps = o.pcie_probe_gbps;
                 // Class baseline H2D PCIe bandwidth for power-saving/narrow-lane warning (#9394): PCIe 4.0 x16 ~24 GB/s (sm_86+/sm_89+/sm_120+), PCIe 3.0 x16 ~12 GB/s.
