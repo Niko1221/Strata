@@ -1,4 +1,4 @@
-[strata] 2026-12-30 11:39:56 engine started: BUILD/strata-nemochonk --serve --model MODELS/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf --ctx 131072 --dmtp5 MODELS/NemoChonk-Nano-95B-A7B-DMTP5.strata --layer-split 20 --split-device 1 --vram-gib 16 --kv q8 --copy-window 256 --ram-gib 33.16
+[strata] 2026-12-30 19:50:01 engine started: BUILD/strata-nemochonk --serve --model MODELS/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf --ctx 131072 --dmtp5 MODELS/NemoChonk-Nano-95B-A7B-DMTP5.strata --layer-split 20 --split-device 1 --vram-gib 16 --kv q8 --copy-window 256 --ram-gib 33.16
 [ncx] KV cache type: q8_0 (from --kv)
 [ncx] NCX_ELASTIC_POOL: the K/V follows the context and borrows from the expert pool on GPU 0 (K/V chunks 2 MiB, ctx=131072)
 [ncx] GGUF opened: 40 blocks (28 MoE x 512 experts = 33.16 GiB packed experts, routing prior: Strata 28x512)
@@ -7,13 +7,15 @@
 [ncx] KV cache: plain allocation
 [ncx] PLAN: context 0.78 + trunk 2.45 + state 0.04 (kv_max 0.78 elastic) + scratch 1.09 + experts 10.89 (pool 4325) = 15.61 GiB of budget 15.98 GiB
 [ncx] layer split: GPU 0 runs blocks 0..19 of 40
-[ncx] trunk uploaded: 1.46 GiB in 5.4s
+[ncx] trunk uploaded: 1.46 GiB in 1.8s
+[ncx] expert activation row strides (build option): intermediate 4224 B, input 896 B
+[ncx] expert activation row strides (build option): intermediate 4224 B, input 896 B
 [ncx] pinned H2D probe: 14.1 GB/s
 [ncx] NCX_PF_CPU=4: GPU 0, prompt chunks hand the CPU pool (6 threads) the missed experts of at most 4 pairs, up to 512 pairs per layer (host buffers: latent 6.0 MiB, rows 1.5 MiB)
 [ncx] CPU experts: 6 threads (avx2), misses of decode steps are computed in place from RAM; promotion after 2 misses
 [ncx] split miss policy: cpu_max_pinned=8 cpu_max_pageable=8 async_promo=on promo_budget=3 admit_margin=1.00
-[ncx] experts: POOL 5327 exact-size hot slots + 128 scratch x 2.58 MiB (12.34 GiB VRAM, elastic VMM), pinned RAM 16.31 GiB, pageable RAM 0.00 GiB, seeded 5327 hot experts in 15.0s
-[ncx] READY: trunk 1.46 GiB + experts 12.34 GiB (pool) + state 0.01 GiB; GPU used 15.26 GiB of 15.98 GiB (plan 15.61 GiB, delta -358 MiB); load 20.4s
+[ncx] experts: POOL 5327 exact-size hot slots + 128 scratch x 2.58 MiB (12.34 GiB VRAM, elastic VMM), pinned RAM 16.31 GiB, pageable RAM 0.00 GiB, seeded 5327 hot experts in 10.8s
+[ncx] READY: trunk 1.46 GiB + experts 12.34 GiB (pool) + state 0.01 GiB; GPU used 15.26 GiB of 15.98 GiB (plan 15.61 GiB, delta -358 MiB); load 12.6s
 [ncx] KV cache type: q8_0 (from --kv)
 [ncx] NCX_ELASTIC_POOL: the K/V follows the context and borrows from the expert pool on GPU 1 (K/V chunks 2 MiB, ctx=131072)
 [ncx] GGUF opened: 40 blocks (28 MoE x 512 experts = 33.16 GiB packed experts, routing prior: Strata 28x512)
@@ -22,16 +24,18 @@
 [ncx] KV cache: plain allocation
 [ncx] PLAN: context 0.78 + trunk 2.45 + state 0.04 (kv_max 0.78 elastic) + scratch 1.09 + experts 11.25 (pool 4468) = 15.61 GiB of budget 15.98 GiB
 [ncx] layer split: GPU 1 runs blocks 20..39 of 40
-[ncx] trunk uploaded: 1.10 GiB in 1.4s
+[ncx] trunk uploaded: 1.10 GiB in 0.6s
+[ncx] expert activation row strides (build option): intermediate 4224 B, input 896 B
+[ncx] expert activation row strides (build option): intermediate 4224 B, input 896 B
 [ncx] pinned H2D probe: 14.1 GB/s
 [ncx] NCX_PF_CPU=4: GPU 1, prompt chunks hand the CPU pool (6 threads) the missed experts of at most 4 pairs, up to 512 pairs per layer (host buffers: latent 6.0 MiB, rows 1.5 MiB)
 [ncx] CPU experts: 6 threads (avx2), misses of decode steps are computed in place from RAM; promotion after 2 misses
 [ncx] split miss policy: cpu_max_pinned=8 cpu_max_pageable=8 async_promo=on promo_budget=3 admit_margin=1.00
-[ncx] experts: POOL 5400 exact-size hot slots + 128 scratch x 2.58 MiB (13.02 GiB VRAM, elastic VMM), pinned RAM 16.85 GiB, pageable RAM 0.00 GiB, seeded 5400 hot experts in 17.0s
-[ncx] READY: trunk 1.10 GiB + experts 13.02 GiB (pool) + state 0.01 GiB; GPU used 15.62 GiB of 15.98 GiB (plan 15.61 GiB, delta 6 MiB); load 18.5s
+[ncx] experts: POOL 5400 exact-size hot slots + 128 scratch x 2.58 MiB (13.02 GiB VRAM, elastic VMM), pinned RAM 16.85 GiB, pageable RAM 0.00 GiB, seeded 5400 hot experts in 10.0s
+[ncx] READY: trunk 1.10 GiB + experts 13.02 GiB (pool) + state 0.01 GiB; GPU used 15.62 GiB of 15.98 GiB (plan 15.61 GiB, delta 6 MiB); load 10.6s
 [ncx] routing prior: Section 2 strp_prior_f32
-[ncx] DMTP-5 loaded: 64/512 experts (204.0 MiB, top_k=6, rmode=0), 2b proxy 32768+512 (30.5 MiB), INT8 KV ring W=8192 (4.1 MiB), zero-history gdp_commit (16 GDP layers, 4.5 MiB), total delta 364.0 MiB (0.355 GiB) in 0.3s
-[ncx] serve: auto conversation cache = 8192 MiB (free RAM 78.0 GiB)
+[ncx] DMTP-5 loaded: 64/512 experts (204.0 MiB, top_k=6, rmode=0), 2b proxy 32768+512 (30.5 MiB), INT8 KV ring W=8192 (4.1 MiB), zero-history gdp_commit (16 GDP layers, 4.5 MiB), total delta 364.0 MiB (0.355 GiB) in 0.1s
+[ncx] serve: auto conversation cache = 8192 MiB (free RAM 77.2 GiB)
 [ncx] NCX_CW_GEMM: long windows are verified with FP16 products of the output head (greedy requests)
 [ncx] copy windows: up to 256 drafts on GPU 0 (16 GDP layers, 36 MiB VRAM, 291 MiB pinned RAM; 328 MiB of VRAM left free)
 [ncx] NCX_CW_PIPE: after a full long window the next two run as a pipeline over the two stages
@@ -40,7 +44,7 @@
 [ncx] serve: host-RAM conversation cache ON (8192 MiB, 12 slots, min 1024 tokens)
 [kv] elastic pool shrink: hot slots 5327 -> 5205 (freed 0.281 GiB VRAM for KV growth)
 [kv] NCX_EKV_REMAP: GPU 0 maps its elastic chunks again when the driver moves buffers to system memory (GTT 20 MiB now)
-[kv] NCX_EKV_DRM: GPU 0 free memory and the elastic margin follow the driver's counters (free 386 MiB, GTT 20 MiB, margin 384 MiB)
+[kv] NCX_EKV_DRM: GPU 0 free memory and the elastic margin follow the driver's counters (free 206 MiB, GTT 20 MiB, margin 384 MiB)
 [kv] pos 36: mapped 0.047 GiB of 0.39 GiB reserved; device used 15.43 GiB
 [ncx] NCX_PP_AUTO=1: layer-split prompt chunks follow the new tokens (under 1536: 512 rows, under 12288: 1024 rows)
 [ncx] NCX_TRUNK_I8=1: FP16 trunk products of prompt chunks run as row-scaled W8A8 int8 (lossy)
@@ -50,23 +54,23 @@
 [ncx] NCX_HIP_IQ_2D_COLWAVE=1: 2D expert kernels skip the dot products of all-padding waves
 [kv] elastic pool shrink: hot slots 5400 -> 5284 (freed 0.266 GiB VRAM for KV growth)
 [kv] NCX_EKV_REMAP: GPU 1 maps its elastic chunks again when the driver moves buffers to system memory (GTT 14 MiB now)
-[kv] NCX_EKV_DRM: GPU 1 free memory and the elastic margin follow the driver's counters (free 199 MiB, GTT 14 MiB, margin 384 MiB)
+[kv] NCX_EKV_DRM: GPU 1 free memory and the elastic margin follow the driver's counters (free 215 MiB, GTT 14 MiB, margin 384 MiB)
 [kv] pos 36: mapped 0.047 GiB of 0.39 GiB reserved; device used 15.44 GiB
 [ncx] NCX_ROCBLAS_TUNING: FP16 trunk products follow the table (218 rows, 186 with a solution, gfx1030, rocBLAS 5.6.0.8d1ae90e, device 1)
 [ncx] NCX_MQA_R2: prompt attention over the Q8_0 K/V runs the RDNA2 one-wave kernel on GPU 1 (query scratch 8.0 MiB; the calling thread's device is 1)
-[ncx] MTP_STATS used=60 accepted=53 drafted=116 cycles=69 emitted=127
-[ncx] spec: pred 0/0 accepted, lookup 5/11 accepted, 128 tokens in 1185 ms
+[ncx] MTP_STATS used=60 accepted=52 drafted=113 cycles=70 emitted=127
+[ncx] spec: pred 0/0 accepted, lookup 5/11 accepted, 128 tokens in 1193 ms
 [kv] elastic pool restore: hot slots 5284 -> 5286 (pool mapped 12.75 GiB)
 [kv] elastic pool: 1 shrinks on GPU 1 took 1 ms (plus 0 ms waiting for queued work) and 116 slots since the last restore (0 recent tail experts kept)
 [kv] reset: unmapped 0.047 GiB (mapped now 0.000 GiB); device used 15.52 GiB
-[kv] elastic pool: 1 shrinks on GPU 0 took 5 ms (plus 0 ms waiting for queued work) and 122 slots since the last restore (0 recent tail experts kept)
+[kv] elastic pool: 1 shrinks on GPU 0 took 1 ms (plus 0 ms waiting for queued work) and 122 slots since the last restore (0 recent tail experts kept)
 [kv] reset: unmapped 0.047 GiB (mapped now 0.000 GiB); device used 15.52 GiB
 [kv] elastic pool shrink: hot slots 5205 -> 5152 (freed 0.109 GiB VRAM for KV growth)
 [kv] pos 39: mapped 0.047 GiB of 0.39 GiB reserved; device used 15.46 GiB
 [kv] elastic pool shrink: hot slots 5286 -> 5233 (freed 0.125 GiB VRAM for KV growth)
 [kv] pos 39: mapped 0.047 GiB of 0.39 GiB reserved; device used 15.44 GiB
-[ncx] MTP_STATS used=240 accepted=204 drafted=495 cycles=301 emitted=511
-[ncx] spec: pred 0/0 accepted, lookup 6/13 accepted, 512 tokens in 5004 ms
+[ncx] MTP_STATS used=250 accepted=206 drafted=508 cycles=299 emitted=511
+[ncx] spec: pred 0/0 accepted, lookup 6/11 accepted, 512 tokens in 5051 ms
 [kv] elastic pool restore: hot slots 5233 -> 5246 (pool mapped 12.66 GiB)
 [kv] elastic pool: 1 shrinks on GPU 1 took 1 ms (plus 0 ms waiting for queued work) and 53 slots since the last restore (0 recent tail experts kept)
 [kv] reset: unmapped 0.047 GiB (mapped now 0.000 GiB); device used 15.42 GiB
@@ -87,9 +91,9 @@ prefill gemm: STRATA_HC_QF: a product takes its activations already quantized by
 [ncx] NCX_IDX_R2: the prompt indexer scores run the RDNA2 one-wave kernel on GPU 0 (up to 1024 rows a launch)
 [ncx] NCX_IDX_R2: the prompt indexer scores run the RDNA2 one-wave kernel on GPU 1 (up to 1024 rows a launch)
 [ncx] NCX_IDX_R2_MIN_T=1: decode / verify windows (first seen T=2) score with the RDNA2 one-wave kernel
-[ncx] MTP_STATS used=275 accepted=200 drafted=490 cycles=298 emitted=511
-[ncx] spec: pred 0/0 accepted, lookup 13/34 accepted, 512 tokens in 5203 ms
-[ncx] conv-cache: parked 3510 tokens (2 ckpts, 79.7 MiB) in 50.7 ms; slots=1/12 used=79.7/8192 MiB evictions=0
+[ncx] MTP_STATS used=245 accepted=182 drafted=469 cycles=317 emitted=511
+[ncx] spec: pred 0/0 accepted, lookup 12/36 accepted, 512 tokens in 5472 ms
+[ncx] conv-cache: parked 3510 tokens (2 ckpts, 79.7 MiB) in 53.1 ms; slots=1/12 used=79.7/8192 MiB evictions=0
 [kv] elastic pool: 1 shrinks on GPU 1 took 1 ms (plus 3 ms waiting for queued work) and 13 slots since the last restore (0 recent tail experts kept)
 [kv] reset: unmapped 0.047 GiB (mapped now 0.000 GiB); device used 15.44 GiB
 [kv] elastic pool restore: hot slots 5152 -> 5157 (pool mapped 11.95 GiB)
@@ -103,78 +107,36 @@ prefill gemm: STRATA_HC_QF: a product takes its activations already quantized by
 [kv] elastic pool shrink: hot slots 5208 -> 5205 (freed 0.016 GiB VRAM for KV growth)
 [kv] elastic pool shrink: hot slots 5124 -> 5117 (freed 0.031 GiB VRAM for KV growth)
 [kv] elastic pool shrink: hot slots 5205 -> 5198 (freed 0.016 GiB VRAM for KV growth)
-[ncx] MTP_STATS used=308 accepted=184 drafted=532 cycles=316 emitted=511
-[ncx] spec: pred 0/0 accepted, lookup 11/21 accepted, 512 tokens in 5633 ms
-[ncx] conv-cache: parked 12568 tokens (4 ckpts, 189.4 MiB) in 112.7 ms; slots=2/12 used=269.1/8192 MiB evictions=0
-[kv] elastic pool restore: hot slots 5198 -> 5220 (pool mapped 12.59 GiB)
-[kv] elastic pool: 4 shrinks on GPU 1 took 3 ms (plus 8 ms waiting for queued work) and 35 slots since the last restore (0 recent tail experts kept)
-[kv] reset: unmapped 0.086 GiB (mapped now 0.000 GiB); device used 15.40 GiB
-[kv] elastic pool restore: hot slots 5117 -> 5144 (pool mapped 11.92 GiB)
-[kv] elastic pool: 2 shrinks on GPU 0 took 1 ms (plus 0 ms waiting for queued work) and 40 slots since the last restore (0 recent tail experts kept)
+[ncx] MTP_STATS used=272 accepted=183 drafted=482 cycles=303 emitted=511
+[ncx] spec: pred 0/0 accepted, lookup 25/37 accepted, 512 tokens in 5340 ms
+[ncx] conv-cache: parked 12568 tokens (4 ckpts, 189.4 MiB) in 112.2 ms; slots=2/12 used=269.1/8192 MiB evictions=0
+[kv] elastic pool restore: hot slots 5198 -> 5226 (pool mapped 12.61 GiB)
+[kv] elastic pool: 4 shrinks on GPU 1 took 2 ms (plus 8 ms waiting for queued work) and 35 slots since the last restore (0 recent tail experts kept)
 [kv] reset: unmapped 0.086 GiB (mapped now 0.000 GiB); device used 15.42 GiB
-[kv] elastic pool shrink: hot slots 5144 -> 5134 (freed 0.016 GiB VRAM for KV growth)
-[kv] pos 39: mapped 0.047 GiB of 0.39 GiB reserved; device used 15.45 GiB
-[kv] elastic pool shrink: hot slots 5220 -> 5215 (freed 0.000 GiB VRAM for KV growth)
-[kv] pos 39: mapped 0.047 GiB of 0.39 GiB reserved; device used 15.45 GiB
-[ncx] MTP_STATS used=287 accepted=212 drafted=485 cycles=293 emitted=511
-[ncx] spec: pred 0/0 accepted, lookup 6/13 accepted, 512 tokens in 4906 ms
-[kv] elastic pool restore: hot slots 5215 -> 5233 (pool mapped 12.62 GiB)
-[kv] elastic pool: 1 shrinks on GPU 1 took 0 ms (plus 0 ms waiting for queued work) and 5 slots since the last restore (0 recent tail experts kept)
-[kv] reset: unmapped 0.047 GiB (mapped now 0.000 GiB); device used 15.44 GiB
-[kv] elastic pool restore: hot slots 5134 -> 5144 (pool mapped 11.92 GiB)
-[kv] elastic pool: 1 shrinks on GPU 0 took 0 ms (plus 0 ms waiting for queued work) and 10 slots since the last restore (0 recent tail experts kept)
-[kv] reset: unmapped 0.047 GiB (mapped now 0.000 GiB); device used 15.42 GiB
-[kv] elastic pool shrink: hot slots 5144 -> 5134 (freed 0.016 GiB VRAM for KV growth)
-[kv] pos 2999: mapped 0.047 GiB of 0.39 GiB reserved; device used 15.45 GiB
-[kv] elastic pool shrink: hot slots 5233 -> 5215 (freed 0.031 GiB VRAM for KV growth)
-[kv] pos 1024: mapped 0.047 GiB of 0.39 GiB reserved; device used 15.45 GiB
-[ncx] MTP_STATS used=299 accepted=194 drafted=479 cycles=307 emitted=511
-[ncx] spec: pred 0/0 accepted, lookup 10/26 accepted, 512 tokens in 5293 ms
-[ncx] conv-cache: parked 3510 tokens (2 ckpts, 79.7 MiB) in 17.4 ms; slots=3/12 used=348.8/8192 MiB evictions=0
-[kv] elastic pool restore: hot slots 5215 -> 5226 (pool mapped 12.61 GiB)
-[kv] elastic pool: 1 shrinks on GPU 1 took 1 ms (plus 3 ms waiting for queued work) and 18 slots since the last restore (0 recent tail experts kept)
-[kv] reset: unmapped 0.047 GiB (mapped now 0.000 GiB); device used 15.42 GiB
-[kv] elastic pool restore: hot slots 5134 -> 5144 (pool mapped 11.92 GiB)
-[kv] elastic pool: 1 shrinks on GPU 0 took 0 ms (plus 0 ms waiting for queued work) and 10 slots since the last restore (0 recent tail experts kept)
-[kv] reset: unmapped 0.047 GiB (mapped now 0.000 GiB); device used 15.42 GiB
-[kv] elastic pool shrink: hot slots 5144 -> 5124 (freed 0.031 GiB VRAM for KV growth)
-[kv] pos 12057: mapped 0.070 GiB of 0.39 GiB reserved; device used 15.46 GiB
-[kv] elastic pool shrink: hot slots 5226 -> 5215 (freed 0.016 GiB VRAM for KV growth)
-[kv] pos 1024: mapped 0.047 GiB of 0.39 GiB reserved; device used 15.45 GiB
-[kv] elastic pool shrink: hot slots 5215 -> 5208 (freed 0.016 GiB VRAM for KV growth)
-[kv] elastic pool shrink: hot slots 5208 -> 5205 (freed 0.016 GiB VRAM for KV growth)
-[kv] elastic pool shrink: hot slots 5124 -> 5117 (freed 0.031 GiB VRAM for KV growth)
-[kv] elastic pool shrink: hot slots 5205 -> 5198 (freed 0.016 GiB VRAM for KV growth)
-[ncx] MTP_STATS used=309 accepted=193 drafted=537 cycles=314 emitted=511
-[ncx] spec: pred 0/0 accepted, lookup 4/14 accepted, 512 tokens in 5565 ms
-[ncx] conv-cache: parked 12568 tokens (4 ckpts, 189.4 MiB) in 106.0 ms; slots=4/12 used=538.2/8192 MiB evictions=0
-[kv] elastic pool restore: hot slots 5198 -> 5220 (pool mapped 12.59 GiB)
-[kv] elastic pool: 4 shrinks on GPU 1 took 3 ms (plus 8 ms waiting for queued work) and 28 slots since the last restore (0 recent tail experts kept)
-[kv] reset: unmapped 0.086 GiB (mapped now 0.000 GiB); device used 15.40 GiB
 [kv] elastic pool restore: hot slots 5117 -> 5137 (pool mapped 11.91 GiB)
-[kv] elastic pool: 2 shrinks on GPU 0 took 1 ms (plus 0 ms waiting for queued work) and 27 slots since the last restore (0 recent tail experts kept)
+[kv] elastic pool: 2 shrinks on GPU 0 took 1 ms (plus 0 ms waiting for queued work) and 40 slots since the last restore (0 recent tail experts kept)
 [kv] reset: unmapped 0.086 GiB (mapped now 0.000 GiB); device used 15.41 GiB
-[kv] elastic pool shrink: hot slots 5137 -> 5130 (freed 0.016 GiB VRAM for KV growth)
+[kv] elastic pool shrink: hot slots 5137 -> 5128 (freed 0.016 GiB VRAM for KV growth)
 [kv] pos 39: mapped 0.047 GiB of 0.39 GiB reserved; device used 15.44 GiB
-[kv] elastic pool shrink: hot slots 5220 -> 5215 (freed 0.000 GiB VRAM for KV growth)
+[kv] elastic pool shrink: hot slots 5226 -> 5215 (freed 0.016 GiB VRAM for KV growth)
 [kv] pos 39: mapped 0.047 GiB of 0.39 GiB reserved; device used 15.45 GiB
-[ncx] MTP_STATS used=276 accepted=223 drafted=489 cycles=281 emitted=511
-[ncx] spec: pred 0/0 accepted, lookup 7/13 accepted, 512 tokens in 4705 ms
-[kv] elastic pool restore: hot slots 5215 -> 5226 (pool mapped 12.61 GiB)
-[kv] elastic pool: 1 shrinks on GPU 1 took 0 ms (plus 0 ms waiting for queued work) and 5 slots since the last restore (0 recent tail experts kept)
-[kv] reset: unmapped 0.047 GiB (mapped now 0.000 GiB); device used 15.42 GiB
-[kv] elastic pool restore: hot slots 5130 -> 5150 (pool mapped 11.94 GiB)
-[kv] elastic pool: 1 shrinks on GPU 0 took 0 ms (plus 0 ms waiting for queued work) and 7 slots since the last restore (0 recent tail experts kept)
+[ncx] MTP_STATS used=291 accepted=207 drafted=520 cycles=299 emitted=511
+[ncx] spec: pred 0/0 accepted, lookup 5/16 accepted, 512 tokens in 5062 ms
+[kv] elastic pool restore: hot slots 5215 -> 5233 (pool mapped 12.62 GiB)
+[kv] elastic pool: 1 shrinks on GPU 1 took 1 ms (plus 0 ms waiting for queued work) and 11 slots since the last restore (0 recent tail experts kept)
+[kv] reset: unmapped 0.047 GiB (mapped now 0.000 GiB); device used 15.44 GiB
+[kv] elastic pool restore: hot slots 5128 -> 5150 (pool mapped 11.94 GiB)
+[kv] elastic pool: 1 shrinks on GPU 0 took 0 ms (plus 0 ms waiting for queued work) and 9 slots since the last restore (0 recent tail experts kept)
 [kv] reset: unmapped 0.047 GiB (mapped now 0.000 GiB); device used 15.44 GiB
 [kv] elastic pool shrink: hot slots 5150 -> 5134 (freed 0.031 GiB VRAM for KV growth)
 [kv] pos 2999: mapped 0.047 GiB of 0.39 GiB reserved; device used 15.45 GiB
-[kv] elastic pool shrink: hot slots 5226 -> 5215 (freed 0.016 GiB VRAM for KV growth)
+[kv] elastic pool shrink: hot slots 5233 -> 5215 (freed 0.031 GiB VRAM for KV growth)
 [kv] pos 1024: mapped 0.047 GiB of 0.39 GiB reserved; device used 15.45 GiB
-[ncx] MTP_STATS used=282 accepted=196 drafted=468 cycles=312 emitted=511
-[ncx] spec: pred 0/0 accepted, lookup 3/10 accepted, 512 tokens in 5365 ms
-[ncx] conv-cache: parked 3510 tokens (2 ckpts, 79.7 MiB) in 15.8 ms; slots=5/12 used=617.9/8192 MiB evictions=0
+[ncx] MTP_STATS used=260 accepted=187 drafted=475 cycles=307 emitted=511
+[ncx] spec: pred 0/0 accepted, lookup 17/33 accepted, 512 tokens in 5351 ms
+[ncx] conv-cache: parked 3510 tokens (2 ckpts, 79.7 MiB) in 18.3 ms; slots=3/12 used=348.8/8192 MiB evictions=0
 [kv] elastic pool restore: hot slots 5215 -> 5226 (pool mapped 12.61 GiB)
-[kv] elastic pool: 1 shrinks on GPU 1 took 1 ms (plus 3 ms waiting for queued work) and 11 slots since the last restore (0 recent tail experts kept)
+[kv] elastic pool: 1 shrinks on GPU 1 took 1 ms (plus 3 ms waiting for queued work) and 18 slots since the last restore (0 recent tail experts kept)
 [kv] reset: unmapped 0.047 GiB (mapped now 0.000 GiB); device used 15.42 GiB
 [kv] elastic pool restore: hot slots 5134 -> 5144 (pool mapped 11.92 GiB)
 [kv] elastic pool: 1 shrinks on GPU 0 took 0 ms (plus 0 ms waiting for queued work) and 16 slots since the last restore (0 recent tail experts kept)
@@ -187,57 +149,75 @@ prefill gemm: STRATA_HC_QF: a product takes its activations already quantized by
 [kv] elastic pool shrink: hot slots 5208 -> 5205 (freed 0.016 GiB VRAM for KV growth)
 [kv] elastic pool shrink: hot slots 5124 -> 5117 (freed 0.031 GiB VRAM for KV growth)
 [kv] elastic pool shrink: hot slots 5205 -> 5198 (freed 0.016 GiB VRAM for KV growth)
-[ncx] MTP_STATS used=287 accepted=185 drafted=452 cycles=321 emitted=511
-[ncx] spec: pred 0/0 accepted, lookup 5/7 accepted, 512 tokens in 5496 ms
-[ncx] conv-cache: parked 12568 tokens (4 ckpts, 189.4 MiB) in 108.1 ms; slots=6/12 used=807.2/8192 MiB evictions=0
-[kv] elastic pool restore: hot slots 5198 -> 5220 (pool mapped 12.59 GiB)
-[kv] elastic pool: 4 shrinks on GPU 1 took 3 ms (plus 8 ms waiting for queued work) and 28 slots since the last restore (0 recent tail experts kept)
-[kv] reset: unmapped 0.086 GiB (mapped now 0.000 GiB); device used 15.40 GiB
-[kv] elastic pool restore: hot slots 5117 -> 5144 (pool mapped 11.92 GiB)
-[kv] elastic pool: 2 shrinks on GPU 0 took 1 ms (plus 0 ms waiting for queued work) and 27 slots since the last restore (0 recent tail experts kept)
+[ncx] MTP_STATS used=267 accepted=172 drafted=461 cycles=313 emitted=511
+[ncx] spec: pred 0/0 accepted, lookup 26/41 accepted, 512 tokens in 5444 ms
+[ncx] conv-cache: parked 12568 tokens (4 ckpts, 189.4 MiB) in 105.6 ms; slots=4/12 used=538.2/8192 MiB evictions=0
+[kv] elastic pool restore: hot slots 5198 -> 5226 (pool mapped 12.61 GiB)
+[kv] elastic pool: 4 shrinks on GPU 1 took 2 ms (plus 8 ms waiting for queued work) and 28 slots since the last restore (0 recent tail experts kept)
 [kv] reset: unmapped 0.086 GiB (mapped now 0.000 GiB); device used 15.42 GiB
-[kv] elastic pool shrink: hot slots 5144 -> 5130 (freed 0.031 GiB VRAM for KV growth)
-[kv] pos 45: mapped 0.047 GiB of 0.39 GiB reserved; device used 15.44 GiB
-[kv] elastic pool shrink: hot slots 5220 -> 5215 (freed 0.000 GiB VRAM for KV growth)
-[kv] pos 45: mapped 0.047 GiB of 0.39 GiB reserved; device used 15.45 GiB
-[ncx] MTP_STATS used=51 accepted=39 drafted=101 cycles=59 emitted=114
-[ncx] spec: pred 0/0 accepted, lookup 16/28 accepted, 115 tokens in 1010 ms
+[kv] elastic pool restore: hot slots 5117 -> 5137 (pool mapped 11.91 GiB)
+[kv] elastic pool: 2 shrinks on GPU 0 took 1 ms (plus 0 ms waiting for queued work) and 27 slots since the last restore (0 recent tail experts kept)
+[kv] reset: unmapped 0.086 GiB (mapped now 0.000 GiB); device used 15.41 GiB
+[kv] elastic pool shrink: hot slots 5137 -> 5132 (freed 0.000 GiB VRAM for KV growth)
+[kv] pos 39: mapped 0.047 GiB of 0.39 GiB reserved; device used 15.45 GiB
+[kv] elastic pool shrink: hot slots 5226 -> 5215 (freed 0.016 GiB VRAM for KV growth)
+[kv] pos 39: mapped 0.047 GiB of 0.39 GiB reserved; device used 15.45 GiB
+[ncx] MTP_STATS used=273 accepted=216 drafted=487 cycles=291 emitted=511
+[ncx] spec: pred 0/0 accepted, lookup 4/10 accepted, 512 tokens in 4859 ms
 [kv] elastic pool restore: hot slots 5215 -> 5226 (pool mapped 12.61 GiB)
-[kv] elastic pool: 1 shrinks on GPU 1 took 0 ms (plus 0 ms waiting for queued work) and 5 slots since the last restore (0 recent tail experts kept)
+[kv] elastic pool: 1 shrinks on GPU 1 took 1 ms (plus 0 ms waiting for queued work) and 11 slots since the last restore (0 recent tail experts kept)
 [kv] reset: unmapped 0.047 GiB (mapped now 0.000 GiB); device used 15.42 GiB
-[kv] elastic pool restore: hot slots 5130 -> 5144 (pool mapped 11.92 GiB)
-[kv] elastic pool: 1 shrinks on GPU 0 took 0 ms (plus 0 ms waiting for queued work) and 14 slots since the last restore (0 recent tail experts kept)
+[kv] elastic pool restore: hot slots 5132 -> 5144 (pool mapped 11.92 GiB)
+[kv] elastic pool: 1 shrinks on GPU 0 took 0 ms (plus 0 ms waiting for queued work) and 5 slots since the last restore (0 recent tail experts kept)
 [kv] reset: unmapped 0.047 GiB (mapped now 0.000 GiB); device used 15.42 GiB
 [kv] elastic pool shrink: hot slots 5144 -> 5134 (freed 0.016 GiB VRAM for KV growth)
-[kv] pos 53: mapped 0.047 GiB of 0.39 GiB reserved; device used 15.45 GiB
+[kv] pos 2999: mapped 0.047 GiB of 0.39 GiB reserved; device used 15.45 GiB
 [kv] elastic pool shrink: hot slots 5226 -> 5215 (freed 0.016 GiB VRAM for KV growth)
-[kv] pos 53: mapped 0.047 GiB of 0.39 GiB reserved; device used 15.45 GiB
-[ncx] MTP_STATS used=38 accepted=50 drafted=75 cycles=40 emitted=93
-[ncx] spec: pred 0/0 accepted, lookup 3/6 accepted, 94 tokens in 684 ms
+[kv] pos 1024: mapped 0.047 GiB of 0.39 GiB reserved; device used 15.45 GiB
+[ncx] MTP_STATS used=275 accepted=201 drafted=463 cycles=303 emitted=511
+[ncx] spec: pred 0/0 accepted, lookup 7/20 accepted, 512 tokens in 5202 ms
+[ncx] conv-cache: parked 3510 tokens (2 ckpts, 79.7 MiB) in 16.4 ms; slots=5/12 used=617.9/8192 MiB evictions=0
+[kv] elastic pool restore: hot slots 5215 -> 5226 (pool mapped 12.61 GiB)
+[kv] elastic pool: 1 shrinks on GPU 1 took 1 ms (plus 3 ms waiting for queued work) and 11 slots since the last restore (0 recent tail experts kept)
+[kv] reset: unmapped 0.047 GiB (mapped now 0.000 GiB); device used 15.42 GiB
+[kv] elastic pool restore: hot slots 5134 -> 5150 (pool mapped 11.94 GiB)
+[kv] elastic pool: 1 shrinks on GPU 0 took 0 ms (plus 0 ms waiting for queued work) and 10 slots since the last restore (0 recent tail experts kept)
+[kv] reset: unmapped 0.047 GiB (mapped now 0.000 GiB); device used 15.44 GiB
+[kv] elastic pool shrink: hot slots 5150 -> 5124 (freed 0.047 GiB VRAM for KV growth)
+[kv] pos 12057: mapped 0.070 GiB of 0.39 GiB reserved; device used 15.46 GiB
+[kv] elastic pool shrink: hot slots 5226 -> 5215 (freed 0.016 GiB VRAM for KV growth)
+[kv] pos 1024: mapped 0.047 GiB of 0.39 GiB reserved; device used 15.45 GiB
+[kv] elastic pool shrink: hot slots 5215 -> 5208 (freed 0.016 GiB VRAM for KV growth)
+[kv] elastic pool shrink: hot slots 5208 -> 5205 (freed 0.016 GiB VRAM for KV growth)
+[kv] elastic pool shrink: hot slots 5124 -> 5117 (freed 0.031 GiB VRAM for KV growth)
+[kv] elastic pool shrink: hot slots 5205 -> 5198 (freed 0.016 GiB VRAM for KV growth)
+[ncx] MTP_STATS used=271 accepted=190 drafted=475 cycles=301 emitted=511
+[ncx] spec: pred 0/0 accepted, lookup 20/35 accepted, 512 tokens in 5333 ms
+[ncx] conv-cache: parked 12568 tokens (4 ckpts, 189.4 MiB) in 106.5 ms; slots=6/12 used=807.2/8192 MiB evictions=0
+[kv] elastic pool restore: hot slots 5198 -> 5226 (pool mapped 12.61 GiB)
+[kv] elastic pool: 4 shrinks on GPU 1 took 2 ms (plus 8 ms waiting for queued work) and 28 slots since the last restore (0 recent tail experts kept)
+[kv] reset: unmapped 0.086 GiB (mapped now 0.000 GiB); device used 15.42 GiB
+[kv] elastic pool restore: hot slots 5117 -> 5137 (pool mapped 11.91 GiB)
+[kv] elastic pool: 2 shrinks on GPU 0 took 1 ms (plus 0 ms waiting for queued work) and 33 slots since the last restore (0 recent tail experts kept)
+[kv] reset: unmapped 0.086 GiB (mapped now 0.000 GiB); device used 15.41 GiB
+[kv] elastic pool shrink: hot slots 5137 -> 5134 (freed 0.000 GiB VRAM for KV growth)
+[kv] pos 45: mapped 0.047 GiB of 0.39 GiB reserved; device used 15.45 GiB
+[kv] elastic pool shrink: hot slots 5226 -> 5215 (freed 0.016 GiB VRAM for KV growth)
+[kv] pos 45: mapped 0.047 GiB of 0.39 GiB reserved; device used 15.45 GiB
+[ncx] MTP_STATS used=51 accepted=41 drafted=91 cycles=58 emitted=114
+[ncx] spec: pred 0/0 accepted, lookup 15/23 accepted, 115 tokens in 981 ms
 [kv] elastic pool restore: hot slots 5215 -> 5226 (pool mapped 12.61 GiB)
 [kv] elastic pool: 1 shrinks on GPU 1 took 1 ms (plus 0 ms waiting for queued work) and 11 slots since the last restore (0 recent tail experts kept)
 [kv] reset: unmapped 0.047 GiB (mapped now 0.000 GiB); device used 15.42 GiB
 [kv] elastic pool restore: hot slots 5134 -> 5144 (pool mapped 11.92 GiB)
-[kv] elastic pool: 1 shrinks on GPU 0 took 0 ms (plus 0 ms waiting for queued work) and 10 slots since the last restore (0 recent tail experts kept)
+[kv] elastic pool: 1 shrinks on GPU 0 took 0 ms (plus 0 ms waiting for queued work) and 3 slots since the last restore (0 recent tail experts kept)
 [kv] reset: unmapped 0.047 GiB (mapped now 0.000 GiB); device used 15.42 GiB
 [kv] elastic pool shrink: hot slots 5144 -> 5134 (freed 0.016 GiB VRAM for KV growth)
-[kv] pos 47: mapped 0.047 GiB of 0.39 GiB reserved; device used 15.45 GiB
+[kv] pos 53: mapped 0.047 GiB of 0.39 GiB reserved; device used 15.45 GiB
 [kv] elastic pool shrink: hot slots 5226 -> 5215 (freed 0.016 GiB VRAM for KV growth)
-[kv] pos 47: mapped 0.047 GiB of 0.39 GiB reserved; device used 15.45 GiB
-[ncx] MTP_STATS used=40 accepted=43 drafted=78 cycles=46 emitted=112
-[ncx] spec: pred 0/0 accepted, lookup 23/24 accepted, 113 tokens in 787 ms
-[kv] elastic pool restore: hot slots 5215 -> 5226 (pool mapped 12.61 GiB)
-[kv] elastic pool: 1 shrinks on GPU 1 took 0 ms (plus 0 ms waiting for queued work) and 11 slots since the last restore (0 recent tail experts kept)
-[kv] reset: unmapped 0.047 GiB (mapped now 0.000 GiB); device used 15.42 GiB
-[kv] elastic pool restore: hot slots 5134 -> 5144 (pool mapped 11.92 GiB)
-[kv] elastic pool: 1 shrinks on GPU 0 took 0 ms (plus 0 ms waiting for queued work) and 10 slots since the last restore (0 recent tail experts kept)
-[kv] reset: unmapped 0.047 GiB (mapped now 0.000 GiB); device used 15.42 GiB
-[kv] elastic pool shrink: hot slots 5144 -> 5134 (freed 0.016 GiB VRAM for KV growth)
-[kv] pos 35: mapped 0.047 GiB of 0.39 GiB reserved; device used 15.45 GiB
-[kv] elastic pool shrink: hot slots 5226 -> 5215 (freed 0.016 GiB VRAM for KV growth)
-[kv] pos 35: mapped 0.047 GiB of 0.39 GiB reserved; device used 15.45 GiB
-[ncx] MTP_STATS used=18 accepted=15 drafted=33 cycles=18 emitted=33
-[ncx] spec: pred 0/0 accepted, lookup 0/0 accepted, 34 tokens in 301 ms
+[kv] pos 53: mapped 0.047 GiB of 0.39 GiB reserved; device used 15.45 GiB
+[ncx] MTP_STATS used=39 accepted=46 drafted=81 cycles=42 emitted=93
+[ncx] spec: pred 0/0 accepted, lookup 5/9 accepted, 94 tokens in 724 ms
 [kv] elastic pool restore: hot slots 5215 -> 5226 (pool mapped 12.61 GiB)
 [kv] elastic pool: 1 shrinks on GPU 1 took 1 ms (plus 0 ms waiting for queued work) and 11 slots since the last restore (0 recent tail experts kept)
 [kv] reset: unmapped 0.047 GiB (mapped now 0.000 GiB); device used 15.42 GiB
@@ -245,30 +225,54 @@ prefill gemm: STRATA_HC_QF: a product takes its activations already quantized by
 [kv] elastic pool: 1 shrinks on GPU 0 took 0 ms (plus 0 ms waiting for queued work) and 10 slots since the last restore (0 recent tail experts kept)
 [kv] reset: unmapped 0.047 GiB (mapped now 0.000 GiB); device used 15.44 GiB
 [kv] elastic pool shrink: hot slots 5150 -> 5134 (freed 0.031 GiB VRAM for KV growth)
-[kv] pos 2995: mapped 0.047 GiB of 0.39 GiB reserved; device used 15.45 GiB
+[kv] pos 47: mapped 0.047 GiB of 0.39 GiB reserved; device used 15.45 GiB
 [kv] elastic pool shrink: hot slots 5226 -> 5215 (freed 0.016 GiB VRAM for KV growth)
-[kv] pos 1024: mapped 0.047 GiB of 0.39 GiB reserved; device used 15.45 GiB
-[ncx] MTP_STATS used=27 accepted=33 drafted=50 cycles=29 emitted=62
-[ncx] spec: pred 0/0 accepted, lookup 0/4 accepted, 63 tokens in 517 ms
-[ncx] conv-cache: parked 3057 tokens (2 ckpts, 77.0 MiB) in 15.7 ms; slots=7/12 used=884.2/8192 MiB evictions=0
+[kv] pos 47: mapped 0.047 GiB of 0.39 GiB reserved; device used 15.45 GiB
+[ncx] MTP_STATS used=50 accepted=47 drafted=94 cycles=57 emitted=131
+[ncx] spec: pred 0/0 accepted, lookup 27/28 accepted, 132 tokens in 967 ms
 [kv] elastic pool restore: hot slots 5215 -> 5226 (pool mapped 12.61 GiB)
-[kv] elastic pool: 1 shrinks on GPU 1 took 1 ms (plus 3 ms waiting for queued work) and 11 slots since the last restore (0 recent tail experts kept)
+[kv] elastic pool: 1 shrinks on GPU 1 took 1 ms (plus 0 ms waiting for queued work) and 11 slots since the last restore (0 recent tail experts kept)
 [kv] reset: unmapped 0.047 GiB (mapped now 0.000 GiB); device used 15.42 GiB
 [kv] elastic pool restore: hot slots 5134 -> 5144 (pool mapped 11.92 GiB)
-[kv] elastic pool: 1 shrinks on GPU 0 took 1 ms (plus 0 ms waiting for queued work) and 16 slots since the last restore (0 recent tail experts kept)
+[kv] elastic pool: 1 shrinks on GPU 0 took 0 ms (plus 0 ms waiting for queued work) and 16 slots since the last restore (0 recent tail experts kept)
+[kv] reset: unmapped 0.047 GiB (mapped now 0.000 GiB); device used 15.42 GiB
+[kv] elastic pool shrink: hot slots 5144 -> 5134 (freed 0.016 GiB VRAM for KV growth)
+[kv] pos 35: mapped 0.047 GiB of 0.39 GiB reserved; device used 15.45 GiB
+[kv] elastic pool shrink: hot slots 5226 -> 5215 (freed 0.016 GiB VRAM for KV growth)
+[kv] pos 35: mapped 0.047 GiB of 0.39 GiB reserved; device used 15.45 GiB
+[ncx] MTP_STATS used=18 accepted=15 drafted=35 cycles=18 emitted=33
+[ncx] spec: pred 0/0 accepted, lookup 0/0 accepted, 34 tokens in 303 ms
+[kv] elastic pool restore: hot slots 5215 -> 5226 (pool mapped 12.61 GiB)
+[kv] elastic pool: 1 shrinks on GPU 1 took 1 ms (plus 0 ms waiting for queued work) and 11 slots since the last restore (0 recent tail experts kept)
+[kv] reset: unmapped 0.047 GiB (mapped now 0.000 GiB); device used 15.42 GiB
+[kv] elastic pool restore: hot slots 5134 -> 5144 (pool mapped 11.92 GiB)
+[kv] elastic pool: 1 shrinks on GPU 0 took 0 ms (plus 0 ms waiting for queued work) and 10 slots since the last restore (0 recent tail experts kept)
 [kv] reset: unmapped 0.047 GiB (mapped now 0.000 GiB); device used 15.42 GiB
 [kv] elastic pool shrink: hot slots 5144 -> 5134 (freed 0.016 GiB VRAM for KV growth)
 [kv] pos 2995: mapped 0.047 GiB of 0.39 GiB reserved; device used 15.45 GiB
 [kv] elastic pool shrink: hot slots 5226 -> 5215 (freed 0.016 GiB VRAM for KV growth)
 [kv] pos 1024: mapped 0.047 GiB of 0.39 GiB reserved; device used 15.45 GiB
-[ncx] MTP_STATS used=27 accepted=27 drafted=47 cycles=28 emitted=55
-[ncx] spec: pred 0/0 accepted, lookup 0/0 accepted, 56 tokens in 482 ms
-[ncx] conv-cache: parked 3050 tokens (2 ckpts, 76.9 MiB) in 37.8 ms; slots=8/12 used=961.1/8192 MiB evictions=0
+[ncx] MTP_STATS used=33 accepted=36 drafted=63 cycles=39 emitted=76
+[ncx] spec: pred 0/0 accepted, lookup 1/11 accepted, 77 tokens in 691 ms
+[ncx] conv-cache: parked 3071 tokens (2 ckpts, 77.0 MiB) in 15.8 ms; slots=7/12 used=884.3/8192 MiB evictions=0
 [kv] elastic pool restore: hot slots 5215 -> 5226 (pool mapped 12.61 GiB)
 [kv] elastic pool: 1 shrinks on GPU 1 took 1 ms (plus 3 ms waiting for queued work) and 11 slots since the last restore (0 recent tail experts kept)
 [kv] reset: unmapped 0.047 GiB (mapped now 0.000 GiB); device used 15.42 GiB
 [kv] elastic pool restore: hot slots 5134 -> 5144 (pool mapped 11.92 GiB)
-[kv] elastic pool: 1 shrinks on GPU 0 took 1 ms (plus 0 ms waiting for queued work) and 10 slots since the last restore (0 recent tail experts kept)
+[kv] elastic pool: 1 shrinks on GPU 0 took 0 ms (plus 0 ms waiting for queued work) and 10 slots since the last restore (0 recent tail experts kept)
+[kv] reset: unmapped 0.047 GiB (mapped now 0.000 GiB); device used 15.42 GiB
+[kv] elastic pool shrink: hot slots 5144 -> 5134 (freed 0.016 GiB VRAM for KV growth)
+[kv] pos 2995: mapped 0.047 GiB of 0.39 GiB reserved; device used 15.45 GiB
+[kv] elastic pool shrink: hot slots 5226 -> 5215 (freed 0.016 GiB VRAM for KV growth)
+[kv] pos 1024: mapped 0.047 GiB of 0.39 GiB reserved; device used 15.45 GiB
+[ncx] MTP_STATS used=53 accepted=50 drafted=113 cycles=58 emitted=108
+[ncx] spec: pred 0/0 accepted, lookup 0/7 accepted, 109 tokens in 1041 ms
+[ncx] conv-cache: parked 3103 tokens (2 ckpts, 77.2 MiB) in 38.1 ms; slots=8/12 used=961.5/8192 MiB evictions=0
+[kv] elastic pool restore: hot slots 5215 -> 5226 (pool mapped 12.61 GiB)
+[kv] elastic pool: 1 shrinks on GPU 1 took 1 ms (plus 3 ms waiting for queued work) and 11 slots since the last restore (0 recent tail experts kept)
+[kv] reset: unmapped 0.047 GiB (mapped now 0.000 GiB); device used 15.42 GiB
+[kv] elastic pool restore: hot slots 5134 -> 5144 (pool mapped 11.92 GiB)
+[kv] elastic pool: 1 shrinks on GPU 0 took 0 ms (plus 0 ms waiting for queued work) and 10 slots since the last restore (0 recent tail experts kept)
 [kv] reset: unmapped 0.047 GiB (mapped now 0.000 GiB); device used 15.42 GiB
 [kv] elastic pool shrink: hot slots 5144 -> 5124 (freed 0.031 GiB VRAM for KV growth)
 [kv] pos 12053: mapped 0.070 GiB of 0.39 GiB reserved; device used 15.46 GiB
@@ -276,9 +280,9 @@ prefill gemm: STRATA_HC_QF: a product takes its activations already quantized by
 [kv] pos 1024: mapped 0.047 GiB of 0.39 GiB reserved; device used 15.45 GiB
 [kv] elastic pool shrink: hot slots 5215 -> 5208 (freed 0.016 GiB VRAM for KV growth)
 [kv] elastic pool shrink: hot slots 5208 -> 5205 (freed 0.016 GiB VRAM for KV growth)
-[ncx] MTP_STATS used=45 accepted=49 drafted=86 cycles=49 emitted=101
-[ncx] spec: pred 0/0 accepted, lookup 3/3 accepted, 102 tokens in 875 ms
-[ncx] conv-cache: parked 12154 tokens (4 ckpts, 186.8 MiB) in 113.1 ms; slots=9/12 used=1147.9/8192 MiB evictions=0
+[ncx] MTP_STATS used=31 accepted=34 drafted=64 cycles=32 emitted=66
+[ncx] spec: pred 0/0 accepted, lookup 0/0 accepted, 67 tokens in 580 ms
+[ncx] conv-cache: parked 12119 tokens (4 ckpts, 186.6 MiB) in 109.3 ms; slots=9/12 used=1148.1/8192 MiB evictions=0
 [kv] elastic pool restore: hot slots 5205 -> 5226 (pool mapped 12.61 GiB)
 [kv] elastic pool: 3 shrinks on GPU 1 took 2 ms (plus 8 ms waiting for queued work) and 21 slots since the last restore (0 recent tail experts kept)
 [kv] reset: unmapped 0.070 GiB (mapped now 0.000 GiB); device used 15.42 GiB
@@ -291,45 +295,45 @@ prefill gemm: STRATA_HC_QF: a product takes its activations already quantized by
 [kv] pos 1024: mapped 0.047 GiB of 0.39 GiB reserved; device used 15.45 GiB
 [kv] elastic pool shrink: hot slots 5215 -> 5208 (freed 0.016 GiB VRAM for KV growth)
 [kv] elastic pool shrink: hot slots 5208 -> 5205 (freed 0.016 GiB VRAM for KV growth)
-[ncx] MTP_STATS used=42 accepted=53 drafted=81 cycles=50 emitted=113
-[ncx] spec: pred 0/0 accepted, lookup 10/18 accepted, 114 tokens in 901 ms
-[ncx] conv-cache: parked 12174 tokens (4 ckpts, 187.0 MiB) in 113.2 ms; slots=10/12 used=1334.9/8192 MiB evictions=0
+[ncx] MTP_STATS used=34 accepted=43 drafted=68 cycles=41 emitted=98
+[ncx] spec: pred 0/0 accepted, lookup 14/27 accepted, 99 tokens in 764 ms
+[ncx] conv-cache: parked 12159 tokens (4 ckpts, 186.9 MiB) in 109.6 ms; slots=10/12 used=1335.0/8192 MiB evictions=0
 [kv] elastic pool restore: hot slots 5205 -> 5226 (pool mapped 12.61 GiB)
 [kv] elastic pool: 3 shrinks on GPU 1 took 2 ms (plus 8 ms waiting for queued work) and 21 slots since the last restore (0 recent tail experts kept)
 [kv] reset: unmapped 0.070 GiB (mapped now 0.000 GiB); device used 15.42 GiB
 [kv] elastic pool restore: hot slots 5124 -> 5144 (pool mapped 11.92 GiB)
 [kv] elastic pool: 1 shrinks on GPU 0 took 0 ms (plus 0 ms waiting for queued work) and 20 slots since the last restore (0 recent tail experts kept)
 [kv] reset: unmapped 0.070 GiB (mapped now 0.000 GiB); device used 15.42 GiB
-[kv] elastic pool shrink: hot slots 5144 -> 5130 (freed 0.031 GiB VRAM for KV growth)
-[kv] pos 102: mapped 0.047 GiB of 0.39 GiB reserved; device used 15.44 GiB
+[kv] elastic pool shrink: hot slots 5144 -> 5133 (freed 0.016 GiB VRAM for KV growth)
+[kv] pos 102: mapped 0.047 GiB of 0.39 GiB reserved; device used 15.45 GiB
 [kv] elastic pool shrink: hot slots 5226 -> 5215 (freed 0.016 GiB VRAM for KV growth)
 [kv] pos 102: mapped 0.047 GiB of 0.39 GiB reserved; device used 15.45 GiB
-[ncx] MTP_STATS used=32 accepted=30 drafted=61 cycles=33 emitted=63
-[ncx] spec: pred 0/0 accepted, lookup 0/0 accepted, 64 tokens in 558 ms
+[ncx] MTP_STATS used=32 accepted=30 drafted=68 cycles=33 emitted=63
+[ncx] spec: pred 0/0 accepted, lookup 0/0 accepted, 64 tokens in 560 ms
 [kv] elastic pool restore: hot slots 5215 -> 5226 (pool mapped 12.61 GiB)
 [kv] elastic pool: 1 shrinks on GPU 1 took 1 ms (plus 0 ms waiting for queued work) and 11 slots since the last restore (0 recent tail experts kept)
 [kv] reset: unmapped 0.047 GiB (mapped now 0.000 GiB); device used 15.42 GiB
-[kv] elastic pool restore: hot slots 5130 -> 5144 (pool mapped 11.92 GiB)
-[kv] elastic pool: 1 shrinks on GPU 0 took 0 ms (plus 0 ms waiting for queued work) and 14 slots since the last restore (0 recent tail experts kept)
+[kv] elastic pool restore: hot slots 5133 -> 5144 (pool mapped 11.92 GiB)
+[kv] elastic pool: 1 shrinks on GPU 0 took 0 ms (plus 0 ms waiting for queued work) and 11 slots since the last restore (0 recent tail experts kept)
 [kv] reset: unmapped 0.047 GiB (mapped now 0.000 GiB); device used 15.42 GiB
 [kv] elastic pool shrink: hot slots 5144 -> 5133 (freed 0.016 GiB VRAM for KV growth)
 [kv] pos 114: mapped 0.047 GiB of 0.39 GiB reserved; device used 15.45 GiB
 [kv] elastic pool shrink: hot slots 5226 -> 5215 (freed 0.016 GiB VRAM for KV growth)
 [kv] pos 114: mapped 0.047 GiB of 0.39 GiB reserved; device used 15.45 GiB
-[ncx] MTP_STATS used=38 accepted=42 drafted=72 cycles=39 emitted=82
-[ncx] spec: pred 0/0 accepted, lookup 1/2 accepted, 83 tokens in 685 ms
+[ncx] MTP_STATS used=83 accepted=81 drafted=172 cycles=85 emitted=167
+[ncx] spec: pred 0/0 accepted, lookup 1/2 accepted, 168 tokens in 1476 ms
 [kv] elastic pool restore: hot slots 5215 -> 5226 (pool mapped 12.61 GiB)
 [kv] elastic pool: 1 shrinks on GPU 1 took 1 ms (plus 0 ms waiting for queued work) and 11 slots since the last restore (0 recent tail experts kept)
 [kv] reset: unmapped 0.047 GiB (mapped now 0.000 GiB); device used 15.42 GiB
 [kv] elastic pool restore: hot slots 5133 -> 5150 (pool mapped 11.94 GiB)
-[kv] elastic pool: 1 shrinks on GPU 0 took 1 ms (plus 0 ms waiting for queued work) and 11 slots since the last restore (0 recent tail experts kept)
+[kv] elastic pool: 1 shrinks on GPU 0 took 0 ms (plus 0 ms waiting for queued work) and 11 slots since the last restore (0 recent tail experts kept)
 [kv] reset: unmapped 0.047 GiB (mapped now 0.000 GiB); device used 15.44 GiB
 [kv] elastic pool shrink: hot slots 5150 -> 5133 (freed 0.031 GiB VRAM for KV growth)
 [kv] pos 130: mapped 0.047 GiB of 0.39 GiB reserved; device used 15.45 GiB
 [kv] elastic pool shrink: hot slots 5226 -> 5215 (freed 0.016 GiB VRAM for KV growth)
 [kv] pos 130: mapped 0.047 GiB of 0.39 GiB reserved; device used 15.45 GiB
-[ncx] MTP_STATS used=41 accepted=52 drafted=89 cycles=42 emitted=96
-[ncx] spec: pred 0/0 accepted, lookup 2/4 accepted, 97 tokens in 752 ms
+[ncx] MTP_STATS used=42 accepted=51 drafted=88 cycles=43 emitted=96
+[ncx] spec: pred 0/0 accepted, lookup 2/4 accepted, 97 tokens in 751 ms
 [kv] elastic pool restore: hot slots 5215 -> 5226 (pool mapped 12.61 GiB)
 [kv] elastic pool: 1 shrinks on GPU 1 took 1 ms (plus 0 ms waiting for queued work) and 11 slots since the last restore (0 recent tail experts kept)
 [kv] reset: unmapped 0.047 GiB (mapped now 0.000 GiB); device used 15.42 GiB
@@ -340,5 +344,5 @@ prefill gemm: STRATA_HC_QF: a product takes its activations already quantized by
 [kv] pos 116: mapped 0.047 GiB of 0.39 GiB reserved; device used 15.45 GiB
 [kv] elastic pool shrink: hot slots 5226 -> 5215 (freed 0.016 GiB VRAM for KV growth)
 [kv] pos 116: mapped 0.047 GiB of 0.39 GiB reserved; device used 15.45 GiB
-[ncx] MTP_STATS used=31 accepted=34 drafted=69 cycles=31 emitted=65
-[ncx] spec: pred 0/0 accepted, lookup 0/0 accepted, 66 tokens in 535 ms
+[ncx] MTP_STATS used=29 accepted=35 drafted=62 cycles=30 emitted=65
+[ncx] spec: pred 0/0 accepted, lookup 0/0 accepted, 66 tokens in 511 ms
