@@ -28413,7 +28413,9 @@ int main(int argc, char** argv) {
                         }
                     }
                 } else if (batch_mtp) {
-                    extra = (q.draft_ready || (!q.tainted && slot_mtp_shared_binding(b) == nullptr)) ? 1 : 0;
+                    // A K/V-only slot may legitimately have no proposal after fused drafting is skipped.
+                    extra = (q.draft_ready || (!slot_mtp[(size_t) b]->kv_only_slot() && !q.tainted &&
+                                               slot_mtp_shared_binding(b) == nullptr)) ? 1 : 0;
                 } else if (kqp_batch_sfx_on && kqp_spec_budget > 0) {
                     const int64_t rem_tok = std::min<int64_t>(
                         std::max<int64_t>(0, strata::core::slot_cap(q.max_new, q.hold) - q.produced - 1),
@@ -29620,6 +29622,14 @@ int main(int argc, char** argv) {
                             } else {
                                 for (const PendingSlotMtp& pm : mtp_targets) {
                                     BSlot& sl = bs[(size_t) pm.b];
+                                    float* const rows = slot_mtp_rows[(size_t) pm.b].get();
+                                    if (rows == nullptr) {
+                                        // K/V-only slots have no standalone draft workspace. Resume drafting from the next row.
+                                        slot_mtp[(size_t) pm.b]->set_cell_floor(sl.p);
+                                        sl.n_drafts = 0;
+                                        sl.draft_ready = false;
+                                        continue;
+                                    }
                                     const auto mtp_t0 = std::chrono::steady_clock::now();
                                     const strata::core::OnDevice on_slot_mtp(slot_mtp[(size_t) pm.b]->device());
                                     bool mtp_skip = false;
@@ -29628,7 +29638,7 @@ int main(int argc, char** argv) {
                                                                               sl.draft.data(), err);
                                     };
                                     const auto row_copy =
-                                        cudaMemcpyAsync(slot_mtp_rows[(size_t) pm.b].get(),
+                                        cudaMemcpyAsync(rows,
                                             ver.final_R_all() + (size_t) pm.first * stride,
                                             pm.nrow * stride * sizeof(float), cudaMemcpyDeviceToDevice,
                                             slot_mtp[(size_t) pm.b]->stream());
