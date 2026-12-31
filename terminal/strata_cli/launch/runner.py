@@ -847,7 +847,8 @@ def apply_cards(cfg: dict, gpus: "list[int] | dict | None") -> None:
                  or exe_low.startswith(("strata-hy4", "strata-inkling")))
     q36 = cfg.get("arch") == "qwen35moe"               # its own engine path (OWN_PATH_FAMILIES): --peer-device, not --layer-split
     hy4f = cfg.get("arch") == "hy4-flash"              # Hy4.1-Flash direct-GGUF: --hy4-peer-device 1, not --layer-split
-    non_split_multi = q36 or hy4f or cfg.get("arch") in ("nemochonk", "muse-glimmer")
+    ncx = cfg.get("arch") == "nemochonk"               # NemoChonk ncx: --peer-device 1, never --layer-split (#12880/#12887/#12841)
+    non_split_multi = q36 or hy4f or ncx or cfg.get("arch") == "muse-glimmer"
     if isinstance(gpus, dict):
         prev_gpu = cfg.get("gpu")
         prev_ordinal = cfg.get("hip_ordinal")
@@ -885,6 +886,8 @@ def apply_cards(cfg: dict, gpus: "list[int] | dict | None") -> None:
             apply_q36_peer(cfg, on if isinstance(on, list) else None)
         if hy4f:
             apply_hy4_peer(cfg, on if isinstance(on, list) else None)
+        if ncx:
+            apply_nemochonk_peer(cfg, on if isinstance(on, list) else None)
         return
     if not gpus:
         return
@@ -899,7 +902,7 @@ def apply_cards(cfg: dict, gpus: "list[int] | dict | None") -> None:
         resolved = _resolve_single_hip_ordinal({**cfg, "gpu_cards": saved_cards}, gpus[0])
         if resolved is not None:
             cfg["hip_ordinal"] = resolved
-    if len(gpus) > 1 and not native_ep and not q36 and not hy4f:
+    if len(gpus) > 1 and not native_ep and not non_split_multi:
         cfg["layer_split"] = cfg.get("layer_split") or "auto"
     else:
         cfg.pop("layer_split", None)
@@ -907,6 +910,34 @@ def apply_cards(cfg: dict, gpus: "list[int] | dict | None") -> None:
         apply_q36_peer(cfg, gpus if len(gpus) > 1 else None)
     if hy4f:
         apply_hy4_peer(cfg, gpus if len(gpus) > 1 else None)
+    if ncx:
+        apply_nemochonk_peer(cfg, gpus if len(gpus) > 1 else None)
+
+
+def apply_nemochonk_peer(cfg: dict, gpus: "list[int] | None") -> None:
+    """NemoChonk ncx uses `--peer-device 1` (visible ordinal 1, plus `--peer-pool` on HIP) on 2+ discrete GPUs
+    instead of `--layer-split`, and strips stale peer flags when reduced to 1 GPU (#12841, #12880, #12887)."""
+    from strata_control import nemochonk_family as _NF
+    backend_l = str(cfg.get("backend") or "cuda").lower()
+    if backend_l == "metal" or cfg.get("unified"):
+        return
+    args = [str(a) for a in cfg.get("args") or []]
+    model = args[args.index("--model") + 1] if "--model" in args[:-1] else ""
+    if not (str(model).lower().endswith(".strata") or _NF.is_gsqrco_path(model)):
+        return
+    # Preserve explicit --tp 2 / --tp auto without clashing peer flags.
+    tp_val = args[args.index("--tp") + 1].lower() if "--tp" in args[:-1] else ""
+    want_tp = tp_val in ("2", "auto", "on")
+    had_pool = "--peer-pool" in args
+    while "--peer-device" in args:
+        i = args.index("--peer-device")
+        del args[i:i + (2 if i + 1 < len(args) and not args[i + 1].startswith("--") else 1)]
+    args = [a for a in args if a != "--peer-pool"]
+    if gpus and len(gpus) >= 2 and not want_tp and int(cfg.get("parallel") or 1) <= 1:
+        args += ["--peer-device", "1"]
+        if backend_l in ("hip", "rocm") or cfg.get("peer_pool") is True or had_pool:
+            args.append("--peer-pool")
+    cfg["args"] = args
 
 
 def apply_hy4_peer(cfg: dict, gpus: "list[int] | None") -> None:

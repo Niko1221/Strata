@@ -19447,6 +19447,19 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
             roles = {int(c["index"]): roles.get(int(c["index"]), "off") for c in rcards}
         cfg.update(GR.mirror(roles, rcards))
         cfg["gpus_asked"] = True
+        # #12841 / #12880: serve exposes only cfg["gpu"] via CUDA_VISIBLE_DEVICES / HIP_VISIBLE_DEVICES with Main at
+        # visible ordinal 0 and the first Helper at ordinal 1. Rewrite any physical --peer-device index to "1" when
+        # 2+ cards are active, or strip stale peer flags when only 1 card is active.
+        if pack and "--peer-device" in args:
+            pi = args.index("--peer-device") + 1
+            active_gpus = cfg.get("gpu")
+            if isinstance(active_gpus, list) and len(active_gpus) >= 2:
+                if pi < len(args):
+                    args[pi] = "1"
+            else:
+                del args[pi - 1:pi + (1 if pi < len(args) and not str(args[pi]).startswith("--") else 0)]
+                while "--peer-pool" in args:
+                    args.remove("--peer-pool")
     elif "--peer-device" in args and len(cards) >= 2:
         pi = args.index("--peer-device") + 1
         if backend in ("hip", "rocm") and "--peer-pool" in args:
@@ -19454,12 +19467,16 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
             # planner's physical order: --gpus 1,3 and --gpus 3,1 must not both be saved as [3, 1].
             cfg["gpu"] = [int(c["index"]) for c in cards]
         else:
-            peer_idx = int(args[pi])
-            lead_idx = next((int(c["index"]) for c in cards if int(c["index"]) != peer_idx), int(gpu.get("index", 0)))
-            cfg["gpu"] = [lead_idx, peer_idx]
+            peer_idx = plan.get("peer_gpu_index")
+            if peer_idx is None:
+                peer_idx = int(args[pi])
+            lead_idx = plan.get("lead_gpu_index")
+            if lead_idx is None or lead_idx == peer_idx:
+                lead_idx = next((int(c["index"]) for c in cards if int(c["index"]) != peer_idx), int(gpu.get("index", 0)))
+            cfg["gpu"] = [int(lead_idx), int(peer_idx)]
         cfg["gpus_asked"] = True
-        # #10732: serve exposes only cfg["gpu"] with lead first; ncx interprets --peer-device as a visible CUDA ordinal (1),
-        # even for non-contiguous physical indices like [0, 2].
+        # #10732 / #12841: serve exposes only cfg["gpu"] with lead first; ncx interprets --peer-device as a visible CUDA ordinal (1),
+        # even for non-contiguous physical indices like [2, 1] or [0, 2].
         if pack:
             args[pi] = "1"
     elif gpu.get("count", 1) > 1 or a.gpu is not None or len(cards) > 1:
