@@ -27,6 +27,9 @@ export function ChatVaultSetting() {
   const [status, setStatus] = useState<VaultStatus>(DEFAULT_STATUS);
   const [pin, setPin] = useState('');
   const [confirmPin, setConfirmPin] = useState('');
+  const [oldPin, setOldPin] = useState('');
+  const [newPin, setNewPin] = useState('');
+  const [confirmNewPin, setConfirmNewPin] = useState('');
   const [autoLockMin, setAutoLockMin] = useState('15');
   const [panicWipe, setPanicWipe] = useState(false);
   const [maxFails, setMaxFails] = useState('5');
@@ -94,6 +97,27 @@ export function ChatVaultSetting() {
     try {
       setStatus(await api.post<VaultStatus>('/api/vault/lock', {}));
       setMessage(tr('Vault locked.'));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPending(false);
+    }
+  }
+
+  async function changePin() {
+    if (!oldPin) return setError(tr('Enter your current PIN.'));
+    if (newPin.length < 4) return setError(tr('New PIN must be 4–128 characters.'));
+    if (newPin !== confirmNewPin) return setError(tr('New PINs do not match.'));
+    setPending(true);
+    setError('');
+    setMessage('');
+    try {
+      const res = await api.post<VaultStatus & { ok: boolean; reencryptedCount?: number }>('/api/vault/rekey', { oldPin, newPin });
+      setStatus(res);
+      setOldPin('');
+      setNewPin('');
+      setConfirmNewPin('');
+      setMessage(tr(`PIN updated (${res.reencryptedCount ?? 0} chat${res.reencryptedCount === 1 ? '' : 's'} re-encrypted).`));
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -186,6 +210,22 @@ export function ChatVaultSetting() {
         <span className="small">{tr('Unlocked')}</span>
         <Btn size="sm" disabled={pending} onClick={() => void lockVault()}>{tr('Lock now')}</Btn>
       </div>
+      <details className="disclosure">
+        <summary className="xs">{tr('Change PIN')}</summary>
+        <div className="stack stack--xs" style={{ marginTop: '6px' }}>
+          <div className="row" style={{ gap: '8px', flexWrap: 'wrap' }}>
+            <input type="password" className="st-input" placeholder={tr('Current PIN')} aria-label={tr('Current PIN for change')}
+              value={oldPin} disabled={pending} onChange={e => setOldPin(e.target.value)} />
+            <input type="password" className="st-input" placeholder={tr('New PIN (4+ chars)')} aria-label={tr('New PIN for change')}
+              value={newPin} disabled={pending} onChange={e => setNewPin(e.target.value)} />
+            <input type="password" className="st-input" placeholder={tr('Confirm new PIN')} aria-label={tr('Confirm new PIN for change')}
+              value={confirmNewPin} disabled={pending} onChange={e => setConfirmNewPin(e.target.value)} />
+          </div>
+          <div>
+            <Btn size="sm" disabled={pending || !oldPin || !newPin} onClick={() => void changePin()}>{tr('Update PIN')}</Btn>
+          </div>
+        </div>
+      </details>
       <details className="disclosure">
         <summary className="xs">{tr('Disable vault')}</summary>
         <div className="row" style={{ gap: '8px', marginTop: '6px' }}>

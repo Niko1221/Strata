@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { api } from '../lib/client';
 import { tr } from '../lib/i18n';
 import { ErrorNotice } from './ui';
@@ -31,17 +31,24 @@ const DEFAULT_CONFIG: PersonalizeConfig = {
 
 export function DrafterPersonalizeSetting() {
   const [config, setConfig] = useState<PersonalizeConfig>(DEFAULT_CONFIG);
+  const configRef = useRef<PersonalizeConfig>(DEFAULT_CONFIG);
   const [telemetry, setTelemetry] = useState<PersonalizeResponse['telemetry'] | null>(null);
   const [note, setNote] = useState('');
   const [saving, setSaving] = useState(false);
+  const [savedNotice, setSavedNotice] = useState('');
   const [error, setError] = useState('');
+
+  const updateConfig = (next: PersonalizeConfig) => {
+    configRef.current = next;
+    setConfig(next);
+  };
 
   useEffect(() => {
     let alive = true;
     api.get<PersonalizeResponse>('/api/drafter-personalize')
       .then(res => {
         if (!alive || !res) return;
-        setConfig(res.config ?? DEFAULT_CONFIG);
+        updateConfig(res.config ?? DEFAULT_CONFIG);
         setTelemetry(res.telemetry ?? null);
         setNote(res.empiricalNote ?? '');
       })
@@ -52,13 +59,17 @@ export function DrafterPersonalizeSetting() {
   }, []);
 
   async function save(next: PersonalizeConfig) {
+    configRef.current = next;
+    setConfig(next);
     setSaving(true);
     setError('');
+    setSavedNotice('');
     try {
       const res = await api.post<PersonalizeResponse>('/api/drafter-personalize', next);
-      if (res?.config) setConfig(res.config);
+      if (res?.config) updateConfig(res.config);
       if (res?.telemetry) setTelemetry(res.telemetry);
       if (res?.empiricalNote) setNote(res.empiricalNote);
+      setSavedNotice(tr('Saved'));
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -76,9 +87,10 @@ export function DrafterPersonalizeSetting() {
           aria-checked={config.enabled}
           aria-label={tr('Personalize drafter when idle')}
           disabled={saving}
-          onClick={() => void save({ ...config, enabled: !config.enabled })}
+          onClick={() => void save({ ...configRef.current, enabled: !configRef.current.enabled })}
         />
         <span className="small">{tr(config.enabled ? 'Scheduled (awaiting logit-KL backend)' : 'Off')}</span>
+        {savedNotice && <span className="xs muted" role="status">{savedNotice}</span>}
       </div>
       <div className="row" style={{ gap: '12px', flexWrap: 'wrap', alignItems: 'center' }}>
         <label className="row xs" style={{ gap: '6px' }}>
@@ -91,10 +103,11 @@ export function DrafterPersonalizeSetting() {
             step={5}
             value={Math.round(config.dutyCycle * 100)}
             disabled={saving}
-            onChange={e => setConfig(c => ({ ...c, dutyCycle: Number(e.target.value) / 100 }))}
-            onMouseUp={() => void save(config)}
-            onTouchEnd={() => void save(config)}
-            onBlur={() => void save(config)}
+            onChange={e => updateConfig({ ...configRef.current, dutyCycle: Number(e.target.value) / 100 })}
+            onMouseUp={() => void save(configRef.current)}
+            onTouchEnd={() => void save(configRef.current)}
+            onKeyUp={() => void save(configRef.current)}
+            onBlur={() => void save(configRef.current)}
           />
           <output>{Math.round(config.dutyCycle * 100)}%</output>
         </label>
@@ -108,8 +121,8 @@ export function DrafterPersonalizeSetting() {
             max={120}
             value={config.minIdleMinutes}
             disabled={saving}
-            onChange={e => setConfig(c => ({ ...c, minIdleMinutes: Math.max(1, Math.min(120, Number(e.target.value) || 10)) }))}
-            onBlur={() => void save(config)}
+            onChange={e => updateConfig({ ...configRef.current, minIdleMinutes: Math.max(1, Math.min(120, Number(e.target.value) || 10)) })}
+            onBlur={() => void save(configRef.current)}
           />
         </label>
       </div>

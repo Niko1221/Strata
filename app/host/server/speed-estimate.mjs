@@ -101,12 +101,15 @@ function parseActiveParamsB(model) {
   if (activeMatch) return Number(activeMatch[1]);
 
   if (/qwen4/i.test(text)) return 3.0;
+  if (/qwen3\.?8|flash-next|\bqwen\b|\bcoder\b|\bunsloth\b|\bgyro\b|\bswift\b/i.test(text)) return 3.0;
+  if (/qwen3\.?6|ornith/i.test(text)) return 3.0;
   if (/nemochonk/i.test(text)) return 7.0;
   if (/glimmer/i.test(text)) return 30.0;
   if (/hy4/i.test(text)) return 3.5;
   if (/dsv41|deepseek/i.test(text)) return 12.0;
   if (/ling/i.test(text)) return 3.2;
   if (/inkling/i.test(text)) return 3.0;
+  if (Number(model?.experts_gb) > 0) return 3.0;
 
   const totalMatch = /(?:^|[\s_-])(\d+(?:\.\d+)?)B\b/i.exec(String(model?.params ?? text));
   const totalB = totalMatch ? Number(totalMatch[1]) : 14.0;

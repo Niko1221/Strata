@@ -152,7 +152,13 @@ function Schedule({ editor, change, disabled, showErrors, allTasks, currentTaskI
 }) {
   const id = useId();
   const { frequency, weekday, at, timeZone, enabled } = editor;
-  const query = new URLSearchParams({ frequency, weekday: String(weekday), at, timeZone }).toString();
+  const query = new URLSearchParams({
+    frequency,
+    weekday: String(weekday),
+    at,
+    timeZone,
+    ...(frequency === 'monthly' ? { monthDay: String(editor.monthDay ?? 1) } : {}),
+  }).toString();
   const invalidTime = !validTaskTime(at);
   const chainOptions = [
     { value: '', label: 'None (stop after this task)' },

@@ -1291,8 +1291,9 @@ const tasks = createTaskService({
       title: `Task summary: ${task.title}`.slice(0, 120),
       content: content.slice(0, 800),
       kind: 'convention',
+      tags: ['task-cycle'],
       workspacePath: WORKSPACE,
-      source: 'task-cycle',
+      source: 'approved-tool',
     });
   },
   run: async (task, signal) => {
@@ -2126,6 +2127,21 @@ async function api(req, res, path, method, url) {
     const body = await readBody(req);
     return answer(() => chatVault.disable(body?.pin));
   }
+  if (is('GET', '/api/vault/chats')) {
+    return answer(() => ({ chats: chatVault.listPrivateChats() }));
+  }
+  const vaultChatMatch = path.match(/^\/api\/vault\/chats\/([^/]+)$/);
+  if (vaultChatMatch) {
+    let chatId;
+    try { chatId = decodeURIComponent(vaultChatMatch[1]); } catch { return error(res, 400, 'Invalid private chat id.'); }
+    if (method === 'GET') {
+      return answer(() => ({ chatId, payload: chatVault.loadPrivateChat(chatId) }));
+    }
+    if (method === 'PUT') {
+      const body = await readBody(req);
+      return answer(() => chatVault.savePrivateChat(chatId, body?.payload ?? body));
+    }
+  }
   if (is('GET', '/api/drafter-personalize')) {
     const config = { ...DEFAULT_PERSONALIZE_CONFIG, ...(store.get().drafterPersonalize ?? {}) };
     return send({
@@ -2151,7 +2167,9 @@ async function api(req, res, path, method, url) {
   if (is('GET', '/api/tasks')) return send({ tasks: tasks.list() });
   // With the time zone rules of a saved schedule.
   if (is('GET', '/api/tasks/next')) {
-    return answer(() => ({ nextRunAt: nextRun(validateTask({ title: 'Preview', prompt: 'Preview', ...Object.fromEntries(['frequency', 'at', 'weekday', 'timeZone'].map(k => [k, param(k)])) })) }), 400);
+    const rawMonthDay = param('monthDay');
+    const monthDayExtra = rawMonthDay ? { monthDay: Number(rawMonthDay) } : {};
+    return answer(() => ({ nextRunAt: nextRun(validateTask({ title: 'Preview', prompt: 'Preview', ...Object.fromEntries(['frequency', 'at', 'weekday', 'timeZone'].map(k => [k, param(k)])), ...monthDayExtra })) }), 400);
   }
   if (is('POST', '/api/tasks/draft')) {
     const body = await readBody(req);

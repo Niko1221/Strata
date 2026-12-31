@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { api } from '../lib/client';
 import { tr } from '../lib/i18n';
 import { ErrorNotice, Select } from './ui';
@@ -25,17 +25,24 @@ const DEFAULT_PREFS: AdapterPrefs = {
 
 export function ReasoningAdapterSetting() {
   const [prefs, setPrefs] = useState<AdapterPrefs>(DEFAULT_PREFS);
+  const prefsRef = useRef<AdapterPrefs>(DEFAULT_PREFS);
   const [discovered, setDiscovered] = useState<AdapterResponse['discovered']>([]);
   const [sm120, setSm120] = useState<AdapterResponse['sm120Status'] | null>(null);
   const [saving, setSaving] = useState(false);
+  const [savedNotice, setSavedNotice] = useState('');
   const [error, setError] = useState('');
+
+  const updatePrefs = (next: AdapterPrefs) => {
+    prefsRef.current = next;
+    setPrefs(next);
+  };
 
   useEffect(() => {
     let alive = true;
     api.get<AdapterResponse>('/api/adapters')
       .then(res => {
         if (!alive || !res) return;
-        setPrefs(res.prefs ?? DEFAULT_PREFS);
+        updatePrefs(res.prefs ?? DEFAULT_PREFS);
         setDiscovered(Array.isArray(res.discovered) ? res.discovered : []);
         setSm120(res.sm120Status ?? null);
       })
@@ -46,13 +53,17 @@ export function ReasoningAdapterSetting() {
   }, []);
 
   async function save(next: AdapterPrefs) {
+    prefsRef.current = next;
+    setPrefs(next);
     setSaving(true);
     setError('');
+    setSavedNotice('');
     try {
       const res = await api.post<AdapterResponse>('/api/adapters', next);
-      if (res?.prefs) setPrefs(res.prefs);
+      if (res?.prefs) updatePrefs(res.prefs);
       if (Array.isArray(res?.discovered)) setDiscovered(res.discovered);
       if (res?.sm120Status) setSm120(res.sm120Status);
+      setSavedNotice(tr('Saved'));
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -75,9 +86,10 @@ export function ReasoningAdapterSetting() {
           aria-checked={prefs.enabled}
           aria-label={tr('Enable rank-1 reasoning adapter')}
           disabled={saving}
-          onClick={() => void save({ ...prefs, enabled: !prefs.enabled })}
+          onClick={() => void save({ ...prefsRef.current, enabled: !prefsRef.current.enabled })}
         />
         <span className="small">{tr(prefs.enabled ? 'Enabled for Muse-Glimmer' : 'Off')}</span>
+        {savedNotice && <span className="xs muted" role="status">{savedNotice}</span>}
       </div>
       {prefs.enabled && (
         <div className="stack stack--xs">
@@ -90,7 +102,7 @@ export function ReasoningAdapterSetting() {
               { value: 'high-xhigh', label: 'High & XHigh only (recommended)' },
               { value: 'always', label: 'Always' },
             ]}
-            onChange={v => void save({ ...prefs, effortGate: v as AdapterPrefs['effortGate'] })}
+            onChange={v => void save({ ...prefsRef.current, effortGate: v as AdapterPrefs['effortGate'] })}
           />
           {discovered.length > 0 && (
             <Select
@@ -98,19 +110,20 @@ export function ReasoningAdapterSetting() {
               value={discovered.some(d => d.path === prefs.adapterPath) ? (prefs.adapterPath ?? '') : ''}
               disabled={saving}
               options={adapterOptions}
-              onChange={v => void save({ ...prefs, adapterPath: v || null })}
+              onChange={v => void save({ ...prefsRef.current, adapterPath: v || null })}
             />
           )}
-          <div className="row" style={{ gap: '8px', alignItems: 'center' }}>
+          <div className="row" style={{ gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
             <input
               type="text"
               className="st-input"
+              style={{ flex: 1, minWidth: '220px' }}
               aria-label={tr('Adapter safetensors path')}
               placeholder={tr('Path to adapter_model.safetensors')}
               value={prefs.adapterPath ?? ''}
               disabled={saving}
-              onChange={e => setPrefs(p => ({ ...p, adapterPath: e.target.value || null }))}
-              onBlur={() => void save(prefs)}
+              onChange={e => updatePrefs({ ...prefsRef.current, adapterPath: e.target.value || null })}
+              onBlur={() => void save(prefsRef.current)}
             />
             <input
               type="number"
@@ -122,8 +135,8 @@ export function ReasoningAdapterSetting() {
               step={0.1}
               value={prefs.scale}
               disabled={saving}
-              onChange={e => setPrefs(p => ({ ...p, scale: Number(e.target.value) }))}
-              onBlur={() => void save(prefs)}
+              onChange={e => updatePrefs({ ...prefsRef.current, scale: Number(e.target.value) })}
+              onBlur={() => void save(prefsRef.current)}
             />
           </div>
         </div>

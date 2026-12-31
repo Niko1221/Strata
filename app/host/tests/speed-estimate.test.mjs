@@ -74,3 +74,13 @@ test('estimateModelSpeed marks calibratedFactor runs as measured', () => {
   assert.equal(est.confidence, 'measured');
   assert.ok(est.chatTokS > 0 && est.prefillTokS > 0);
 });
+
+test('estimateModelSpeed treats Qwen3.8 Flash Next native MoE rows as ~3B active', () => {
+  const est = estimateModelSpeed(
+    { id: 'qwen-iq3_s', sourceFamily: 'qwen', model: 'IQ3_S', experts_gb: 50, fit_gb: 54.8 },
+    { ram_gb: 62, vram_gb: 16, gpuName: 'NVIDIA GeForce RTX 5080' },
+    { drafter: 'mtp' },
+  );
+  assert.equal(est.bottleneck, 'pcie');
+  assert.ok(est.chatTokS >= 40, `expected realistic MoE estimate >= 40 tok/s, got ${est.chatTokS}`);
+});
