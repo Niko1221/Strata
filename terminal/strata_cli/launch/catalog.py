@@ -9,13 +9,16 @@ words instead of guessing.
 
 from __future__ import annotations
 
+import contextlib
 import copy
+import functools
 import hashlib
 import importlib.util
 import json
 import os
 import re
 import sys
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -24,6 +27,13 @@ from strata_cli.launch import settings as S
 
 
 def _merge_families(cat: Any, families: dict) -> dict:
+    """_merged_families, worked out once per list (Catalog.one_look); a stand-in catalog without that merges every time."""
+    if getattr(type(cat), "_looked", None) is None:
+        return _merged_families(cat, families)
+    return dict(cat._looked("families", lambda: _merged_families(cat, families)))
+
+
+def _merged_families(cat: Any, families: dict) -> dict:
     """Flash-Next families plus own-path families (Qwen3.6, Hy4-Flash) so CLI/plan/resolve handle every family setup knows (works with StubCatalog and monkeypatched Catalog)."""
     all_fams = dict(families)
     try:
@@ -38,6 +48,15 @@ def _merge_families(cat: Any, families: dict) -> dict:
     except Exception:                                  # noqa: BLE001
         pass
     return all_fams
+
+
+def _one_look(method):
+    """A Catalog method that asks for the tables and the data folder once per model: they are read once for the whole call (Catalog.one_look)."""
+    @functools.wraps(method)
+    def held(self, *args, **kw):
+        with self.one_look():
+            return method(self, *args, **kw)
+    return held
 
 
 class CatalogUnavailable(RuntimeError):
@@ -459,11 +478,35 @@ class Catalog:
                 sys.stdout = real
         self.mcp = mod
         self.strata = mod.Strata(self.root, self.src)
+        self._look = threading.local()                # one_look: the answers of the list being made on this thread
         self._mcp_data_dir = self.strata.data_dir
         self.strata.data_dir = self.data_dir          # one answer to "where is the data folder" for every caller, the app's included
         self._hardware_override = hardware
         self._engine_report: dict | None = None       # the last engine_component.status(), kept until the components folder says otherwise (engine_report below)
         self._engine_world: tuple | None = None       # what that report was read from (engine_world below)
+
+    # ---- one look at the disk for one list
+    @contextlib.contextmanager
+    def one_look(self):
+        """While this is open, the tables, the merged families and the data folder are worked out once and that answer is used again.  Each of them reads
+        the settings files and every family's data/*-sources.json, and the model list asks for them several times per model: about 1,400 times for one list.
+        Only this thread, and only until the outermost block ends: the next list reads the files again, so a changed setting is seen."""
+        if getattr(self._look, "seen", None) is not None:     # inside another list: that one's answers
+            yield
+            return
+        self._look.seen = {}
+        try:
+            yield
+        finally:
+            self._look.seen = None
+
+    def _looked(self, key: str, read):
+        seen = getattr(self._look, "seen", None)
+        if seen is None:
+            return read()
+        if key not in seen:
+            seen[key] = read()
+        return seen[key]
 
     # ---- the computer
     def hardware(self, fresh: bool = False) -> dict:
@@ -595,8 +638,8 @@ class Catalog:
         cached = getattr(self, "_plan_tables", None)
         if cached is not None:
             return cached
-        models, families, contexts, source = self.strata.tables()
-        return models, families, list(contexts), source
+        models, families, contexts, source = self._looked("tables", self.strata.tables)
+        return models, dict(families), list(contexts), source
 
     def contexts(self) -> list[int]:
         return [int(c) for c in self.tables()[2]]
@@ -629,6 +672,7 @@ class Catalog:
     def recommendation(self, hw: dict | None = None) -> dict:
         return self.strata.recommend(hw or self.hardware())
 
+    @_one_look
     def rows(self, hw: dict | None = None, own: tuple[str, str] | None = None) -> list[ModelRow]:
         """The model list for this computer. `own`: (family, model) of the files in the person's own folder (apply_disk: no download for it)."""
         own_dd = getattr(self, "_plan_data_dir_choice", None) is None
@@ -701,6 +745,7 @@ class Catalog:
         rows.sort(key=lambda r: (order.get(r.family, 99), r.display_name.lower()))
         return rows
 
+    @_one_look
     def apply_disk(self, rows: list[ModelRow], hw: dict, own: tuple[str, str] | None = None) -> None:
         """T10: "fits" said nothing about the disk. A model that is not on this computer yet and whose download (what is still missing, plus room
         to work) is more than the free space of the data folder's drive gets the verdict `disk`, whatever its memory verdict (T10b: "may run slower"
@@ -1112,7 +1157,7 @@ class Catalog:
         if cached is not None:
             return cached
         from strata_control import discovery
-        return discovery.data_dir(Path(self._mcp_data_dir()))
+        return self._looked("data_dir", lambda: discovery.data_dir(Path(self._mcp_data_dir())))
 
     def data_dir(self) -> Path:
         return self.data_dir_choice()[0]
