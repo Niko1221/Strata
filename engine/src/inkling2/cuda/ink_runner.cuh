@@ -308,6 +308,7 @@ struct InkCudaModel {
     bool layer_has_peer[24] = {};
     InkHybridEngine hybrid;
     std::string gguf_cold_tmp_path;   // INK-15 (#7169): temporary cold-expert file beside GGUF (removed on free_all)
+    static std::atomic<uint64_t>& gguf_async_upload_layers() noexcept { static std::atomic<uint64_t> n{0}; return n; }
     // Elastic expert pool (ink_elastic_sec4.hpp): d_sec4 in virtual memory, the coldest tail goes to the K/V when it grows. The hybrid engine
     // is not started until the first expert leaves the card (elastic_arm); until then the card holds all 3072 experts exactly as before.
     InkElasticSec4Pool elastic_sec4;
@@ -2511,22 +2512,157 @@ struct InkCudaModel {
             layer_has_host[il] = false; layer_has_peer[il] = false;
         }
 
+        // #12571 (@cobra91): Double-buffered pinned async staging for fast GGUF mono-GPU upload
+        // (eliminates 9 GB zero-fill + 3072 sync pageable H2D copies, 3.5-4.2x faster load; compatible with INK-15 elastic VMM!).
+        const bool fast_gguf_upload = (!ls_active && !ep2_active && !tier_mode && mf.kind == ::ink2::ModelSourceKind::Gguf);
+        uint8_t* h_stage[2] = {nullptr, nullptr};
+        size_t stage_cap = 0;
+        cudaStream_t upload_st = nullptr;
+        cudaEvent_t ev_stage[2] = {nullptr, nullptr};
+        bool ev_armed[2] = {false, false};
+        auto cleanup_fast_upload = [&]() {
+            if (upload_st) { cudaStreamSynchronize(upload_st); }
+            for (int b = 0; b < 2; ++b) {
+                if (ev_stage[b]) { cudaEventDestroy(ev_stage[b]); ev_stage[b] = nullptr; }
+                if (h_stage[b]) { cudaFreeHost(h_stage[b]); h_stage[b] = nullptr; }
+            }
+            if (upload_st) { cudaStreamDestroy(upload_st); upload_st = nullptr; }
+        };
+        if (fast_gguf_upload) {
+            const int E_all = man.c.n_experts;
+            for (int il = 0; il < man.c.n_phys; ++il) {
+                size_t lb = 0;
+                for (int r = 0; r < E_all; ++r) lb += eff_bytes[il * E_all + r];
+                if (lb > stage_cap) stage_cap = lb;
+            }
+            if (stage_cap > 0) {
+                INK_CK(cudaSetDevice(primary_gpu));
+                if (cudaStreamCreateWithFlags(&upload_st, cudaStreamNonBlocking) == cudaSuccess &&
+                    cudaEventCreateWithFlags(&ev_stage[0], cudaEventDisableTiming) == cudaSuccess &&
+                    cudaEventCreateWithFlags(&ev_stage[1], cudaEventDisableTiming) == cudaSuccess &&
+                    cudaHostAlloc(&h_stage[0], stage_cap, cudaHostAllocDefault) == cudaSuccess &&
+                    cudaHostAlloc(&h_stage[1], stage_cap, cudaHostAllocDefault) == cudaSuccess) {
+                    // Ready
+                } else {
+                    (void)cudaGetLastError();
+                    cleanup_fast_upload();
+                }
+            }
+        }
+        const bool use_fast_gguf_loop = (h_stage[0] && h_stage[1] && upload_st);
+
         // Process layer-by-layer: sequential file read, then multi-threaded CPU repack for any exotic GGUF->SF4 experts!
         for (int il = 0; il < man.c.n_phys; ++il) {
             const int E = man.c.n_experts;
-            std::vector<std::vector<uint8_t>> layer_bodies(E);
             std::vector<uint32_t> layer_dn_off(E, 0);
             std::vector<uint8_t> layer_gu_code(E, 0), layer_dn_code(E, 0);
             bool any_repack = false;
+            bool all_gpu0 = true;
             for (int r = 0; r < E; ++r) {
                 const int di = il * E + r;
                 if (need_sf4_repack[di]) any_repack = true;
+                if (target_tier[di] != 0) all_gpu0 = false;
             }
+            auto mark_info = [](InkLayerMoeInfo& mi, uint8_t gu_code, uint8_t dn_code) {
+                if ((gu_code == FMT_SF4 || gu_code == FMT_MX8) && dn_code != gu_code) mi.mixed_gu_dn = true;
+                if (gu_code == FMT_SF4)           mi.has_sf4  = true;
+                else if (gu_code == FMT_MX8)      mi.has_mx8  = true;
+                else if (gu_code == FMT_GGUF_RAW) mi.has_gguf = true;
+                else {
+                    mi.has_sk = true;
+                    if (gu_code < 32) mi.sk_gu_mask |= (1u << gu_code);
+                }
+                if (dn_code != FMT_SF4 && dn_code != FMT_MX8 && dn_code != FMT_GGUF_RAW && dn_code < 32) {
+                    mi.has_sk = true;
+                    mi.sk_dn_mask |= (1u << dn_code);
+                }
+            };
+            if (use_fast_gguf_loop && !any_repack && all_gpu0 && E > 0) {
+                const int b = il & 1;
+                if (ev_armed[b]) {
+                    INK_CK(cudaEventSynchronize(ev_stage[b]));
+                    ev_armed[b] = false;
+                }
+                const size_t base_off = dst_off[il * E];
+                const size_t layer_bytes = (dst_off[il * E + E - 1] + eff_bytes[il * E + E - 1]) - base_off;
+                uint8_t* stage = h_stage[b];
+                std::atomic<int> next_r{0};
+                std::atomic<bool> par_ok{true};
+                std::mutex err_mu;
+                std::string par_err;
+                const unsigned n_thr = std::max(1u, std::min<unsigned>(16u, std::thread::hardware_concurrency()));
+                std::vector<std::thread> workers;
+                workers.reserve(n_thr);
+                for (unsigned t = 0; t < n_thr; ++t) {
+                    workers.emplace_back([&]() {
+                        while (true) {
+                            const int r = next_r.fetch_add(1, std::memory_order_relaxed);
+                            if (r >= E || !par_ok.load(std::memory_order_relaxed)) break;
+                            const int di = il * E + r;
+                            const auto& e = dir[di];
+                            const size_t rel = dst_off[di] - base_off;
+                            std::string lerr;
+                            if (!mf.read_expert_body_into(di, stage + rel, eff_bytes[di], lerr)) {
+                                std::lock_guard<std::mutex> lk(err_mu);
+                                par_ok.store(false, std::memory_order_relaxed);
+                                if (par_err.empty()) par_err = lerr;
+                                break;
+                            }
+                            layer_dn_off[r] = e.dn_offset;
+                            layer_gu_code[r] = e.gu_code_id;
+                            layer_dn_code[r] = e.dn_code_id;
+                        }
+                    });
+                }
+                for (auto& w : workers) w.join();
+                if (!par_ok.load()) { cleanup_fast_upload(); err = par_err; return false; }
+
+                INK_CK(cudaMemcpyAsync(d_sec4 + base_off, stage, layer_bytes, cudaMemcpyHostToDevice, upload_st));
+                INK_CK(cudaEventRecord(ev_stage[b], upload_st));
+                ev_armed[b] = true;
+                gguf_async_upload_layers().fetch_add(1, std::memory_order_relaxed);
+
+                for (int r = 0; r < E; ++r) {
+                    const int di = il * E + r;
+                    const auto& e = dir[di];
+                    const int key = il * E + e.expert_id;
+                    InkExpertDev d0{}, d1{};
+                    d0.dn_off = d1.dn_off = layer_dn_off[r];
+                    d0.gu_code = d1.gu_code = layer_gu_code[r];
+                    d0.dn_code = d1.dn_code = layer_dn_code[r];
+                    d0.body_off = dst_off[di]; d0.tier = 0;
+                    d1.body_off = 0;           d1.tier = 3;
+                    mark_info(moe_info[il], layer_gu_code[r], layer_dn_code[r]);
+                    if (used_elastic_vmm_mf) {
+                        elastic_src[(size_t)key].body_bytes = (uint32_t)eff_bytes[di];
+                        elastic_src[(size_t)key].dn_off     = layer_dn_off[r];
+                        elastic_src[(size_t)key].gu_code    = layer_gu_code[r];
+                        elastic_src[(size_t)key].dn_code    = layer_dn_code[r];
+                    }
+                    h_exp0[key] = d0;
+                    h_exp1[key] = d1;
+                }
+                if (moe_info[il].has_gguf) {
+                    uint32_t gt = 0, dt = 0; bool uni = true, first = true;
+                    for (int r = 0; r < E; ++r) {
+                        const int di = il * E + r;
+                        const size_t rel = dst_off[di] - base_off;
+                        if (layer_gu_code[r] != FMT_GGUF_RAW || eff_bytes[di] < sizeof(InkGgufExpertHeader)) { uni = false; break; }
+                        InkGgufExpertHeader gh{};
+                        std::memcpy(&gh, stage + rel, sizeof(gh));
+                        if (first) { gt = gh.gu_type; dt = gh.dn_type; first = false; }
+                        else if (gh.gu_type != gt || gh.dn_type != dt) { uni = false; break; }
+                    }
+                    if (uni && !first) { moe_info[il].gguf_gu_t = gt; moe_info[il].gguf_dn_t = dt; }
+                }
+                continue;
+            }
+            std::vector<std::vector<uint8_t>> layer_bodies(E);
             if (any_repack) {
                 std::vector<std::vector<uint8_t>> raw_bodies(E);
                 for (int r = 0; r < E; ++r) {
                     const int di = il * E + r;
-                    if (!mf.read_expert_body(di, raw_bodies[r], err)) return false;
+                    if (!mf.read_expert_body(di, raw_bodies[r], err)) { cleanup_fast_upload(); return false; }
                 }
                 std::atomic<int> next_r{0};
                 std::atomic<bool> par_ok{true};
@@ -2566,12 +2702,12 @@ struct InkCudaModel {
                     });
                 }
                 for (auto& w : workers) w.join();
-                if (!par_ok.load()) { err = par_err; return false; }
+                if (!par_ok.load()) { cleanup_fast_upload(); err = par_err; return false; }
             } else {
                 for (int r = 0; r < E; ++r) {
                     const int di = il * E + r;
                     const auto& e = dir[di];
-                    if (!mf.read_expert_body(di, layer_bodies[r], err)) return false;
+                    if (!mf.read_expert_body(di, layer_bodies[r], err)) { cleanup_fast_upload(); return false; }
                     layer_dn_off[r] = e.dn_offset;
                     layer_gu_code[r] = e.gu_code_id;
                     layer_dn_code[r] = e.dn_code_id;
@@ -2579,20 +2715,6 @@ struct InkCudaModel {
             }
 
             // Upload layer's experts to owning GPU stage / EP2 / Host hybrid (updating PR#6593 sk_gu_mask / sk_dn_mask!)
-            auto mark_info = [](InkLayerMoeInfo& mi, uint8_t gu_code, uint8_t dn_code) {
-                if ((gu_code == FMT_SF4 || gu_code == FMT_MX8) && dn_code != gu_code) mi.mixed_gu_dn = true;
-                if (gu_code == FMT_SF4)           mi.has_sf4  = true;
-                else if (gu_code == FMT_MX8)      mi.has_mx8  = true;
-                else if (gu_code == FMT_GGUF_RAW) mi.has_gguf = true;
-                else {
-                    mi.has_sk = true;
-                    if (gu_code < 32) mi.sk_gu_mask |= (1u << gu_code);
-                }
-                if (dn_code != FMT_SF4 && dn_code != FMT_MX8 && dn_code != FMT_GGUF_RAW && dn_code < 32) {
-                    mi.has_sk = true;
-                    mi.sk_dn_mask |= (1u << dn_code);
-                }
-            };
             const int own_s = ls_active ? layer_owner[il] : 0;
             const int own_gpu = ls_active ? stage_gpu[own_s] : primary_gpu;
             uint8_t* own_sec4 = ls_active ? stage_d_sec4[own_s] : d_sec4;
@@ -2691,6 +2813,7 @@ struct InkCudaModel {
                 if (uni && !first) { moe_info[il].gguf_gu_t = gt; moe_info[il].gguf_dn_t = dt; }
             }
         }
+        cleanup_fast_upload();
         INK_CK(cudaSetDevice(primary_gpu));
         if (gguf_cold_fp) {
             std::fflush(gguf_cold_fp);
@@ -3483,6 +3606,8 @@ struct InkCudaRunner {
     int32_t* d_mc_n_acc       = nullptr;  // [max_slots]
     int      mc_cur_B         = 0;
     int      mc_cur_K         = 0;
+    bool     reuse_prefill_kv = true; // #7033: reuse packed global K/V history tiles across query blocks (default-ON; STRATA_INK_PREFILL_REUSE_KV=0 disables)
+    static std::atomic<uint64_t>& prefill_reuse_kv_hits() noexcept { static std::atomic<uint64_t> n{0}; return n; }
 
     // Optional per-stage profiler (active only when prof_enabled=true and graph disabled)
     bool prof_enabled = false;
@@ -3543,7 +3668,10 @@ struct InkCudaRunner {
         return (size_t)kInkKVDim * 2u + (size_t)(2 * kInkKVHeads * 4);  // FP8 or K8V8
     }
 
-    InkCudaRunner(InkCudaModel& model) : m(model) {}
+    InkCudaRunner(InkCudaModel& model) : m(model) {
+        const char* opt = std::getenv("STRATA_INK_PREFILL_REUSE_KV");
+        reuse_prefill_kv = !(opt && std::strcmp(opt, "0") == 0);
+    }
 
     void bind_stage(int s) {
         if (!m.ls_active || s == cur_stage) return;
@@ -3701,6 +3829,26 @@ struct InkCudaRunner {
 
         // Auto-fit max_ctx & split Global KV across VRAM + zero-copy mapped pinned host RAM (--kv-offload auto|on|off)!
         {
+            // #12579 (@cobra91): Init full FP8 trunk cache BEFORE Auto Host KV Offload so BF16/Q8ROW models get FP8 decode/PP
+            // even on tight cards, then #12546 (@cobra91): fall through to 40.5 MiB FP8 ctrl + FP16 router cache on GGUF sm_89+!
+            if (rtx5090::fp8_trunk_on() && !fp8_eng.cache_ready && !m.ls_active) {
+                size_t fp8_later = 0;
+                if (m.man.has_dspark && df2_replaces_dspark(m.path)) {
+                    size_t vf_l = 0, vt_l = 0;
+                    if (ink_cuda_mem_info(&vf_l, &vt_l, m.primary_gpu) == cudaSuccess)
+                        fp8_later = (df2_total_mib(df2_variant(vt_l < (24ull << 30)), max_slots, df2_planned_rings_here(max_slots, vt_l, m.all_sf4_vram)) + 256ull) << 20;
+                }
+                fp8_eng.init(m, max_batch, st, fp8_later);
+            }
+            if (!fp8_eng.cache_ready && !m.ls_active) {
+                size_t cr_later = 0;
+                if (m.man.has_dspark && df2_replaces_dspark(m.path)) {
+                    size_t vf_l = 0, vt_l = 0;
+                    if (ink_cuda_mem_info(&vf_l, &vt_l, m.primary_gpu) == cudaSuccess)
+                        cr_later = (df2_total_mib(df2_variant(vt_l < (24ull << 30)), max_slots, df2_planned_rings_here(max_slots, vt_l, m.all_sf4_vram)) + 256ull) << 20;
+                }
+                fp8_eng.init_ctrl_router_only(m, st, cr_later);
+            }
             size_t vfree = 0, vtot = 0;
             INK_CK(ink_cuda_mem_info(&vfree, &vtot, m.primary_gpu));
             tree_cap = (max_slots <= 4 && vfree > (700ull << 20)) ? kInkMaxTree : 16;
@@ -4191,7 +4339,7 @@ struct InkCudaRunner {
             }
             INK_CK(cudaStreamSynchronize(st));
         }
-        if (rtx5090::fp8_trunk_on() && !m.ls_active) {
+        if (rtx5090::fp8_trunk_on() && !fp8_eng.cache_ready && !m.ls_active) {
             // the FP8 copy is built only when what comes after it still fits: DFlash 2's weights, rings and scratch (the drafter is built after the runner) and a 256 MiB crash margin
             size_t fp8_later = 0;
             if (m.man.has_dspark && df2_replaces_dspark(m.path)) {
@@ -4803,7 +4951,7 @@ struct InkCudaRunner {
         constexpr int D = kInkHidden;
         constexpr int D2 = 2 * D;
         const bool use_fp8 = (fp8_ci >= 0 && fp8_ci < 12 && fp8_ck >= 0 && fp8_ck < 4 &&
-                              fp8_eng.cache_ready && !m.ls_active && fp8_eng.w_ctrl_dn[fp8_ci][fp8_ck] != nullptr);
+                              (fp8_eng.cache_ready || fp8_eng.ctrl_router_ready) && !m.ls_active && fp8_eng.w_ctrl_dn[fp8_ci][fp8_ck] != nullptr);
         if (M > 16 && use_fp8 && fp8_eng.lt_ok) {
             if (fp8_eng.run_ctrl_fp8(fp8_ci, fp8_ck, cur, msg, norm_w, out, d_ctrl_gate, d_ctrl_cat, M, cat_ready, st, nullptr, nullptr, bf16_cur_msg)) {
                 return;
@@ -5670,7 +5818,7 @@ struct InkCudaRunner {
                 in_q = d_inp0; in_k = d_inp1; in_v = d_inp2;
             } else {
                 const int ci = ip - m.man.c.core_start;
-                const bool use_fp8_c = (!m.ls_active && ci >= 0 && ci < 12 && fp8_eng.cache_ready && fp8_eng.w_ctrl_dn[ci][0] != nullptr);
+                const bool use_fp8_c = (!m.ls_active && ci >= 0 && ci < 12 && (fp8_eng.cache_ready || fp8_eng.ctrl_router_ready) && fp8_eng.w_ctrl_dn[ci][0] != nullptr);
                 const int M_pad = (M <= 32) ? 32 : ((M + 31) & ~31);
                 const bool fuse_cat3_fp8 = (M > 16 && use_fp8_c && fp8_eng.lt_ok && fp8_eng.d_cat3_fp8 != nullptr && M_pad <= max_batch && M_pad <= fp8_eng.max_m);
                 const bool need_cat3 = (M <= 16) && !fuse_cat3_fp8;
@@ -6404,39 +6552,76 @@ struct InkCudaRunner {
                             d_pf_q, d_pf_k, d_pf_v, d_pf_s, d_pf_p, d_pf_ot,
                             d_alpha_tmp, d_attn_out);
                     } else {
+                        // #7033: Full global-history tiles have identical bounds for every query block; pack each complete 2048-token tile once per chunk!
+                        static_assert(kInkQDim + 2 * kInkHeads <= 2 * kInkHidden);
+                        const int shared_end = (reuse_prefill_kv && !m.fp8_trunk.ready && !is_swa && M > Q_CH && M <= max_batch)
+                            ? (p0_val / kInkPfKvTile) * kInkPfKvTile : 0;
+                        auto pack_tile = [&](int kt, int K_t) {
+                            if (use_fp16_pf) k_ink_pf_pack_kv<true><<<dim3(kInkKVHeads, K_t), 128, 0, st>>>(kv_desc[visit], slot0, kt, K_t, d_pf_k, d_pf_v);
+                            else             k_ink_pf_pack_kv<false><<<dim3(kInkKVHeads, K_t), 128, 0, st>>>(kv_desc[visit], slot0, kt, K_t, d_pf_k, d_pf_v);
+                        };
+                        auto apply_tile = [&](int q0, int C, int kt, int K_t, bool is_last,
+                                              float* m_acc, float* l_acc, float* o_acc) {
+                            INK_CUBLAS_CK(cublasGemmStridedBatchedEx(
+                                cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                                K_t, C, kInkHeadDim, &sc_qk,
+                                d_pf_k, pf_dt, kInkHeadDim, (long long)K_t * kInkHeadDim,
+                                d_pf_q + (size_t)q0 * kInkHeadDim, pf_dt, kInkHeadDim, (long long)M * kInkHeadDim,
+                                &zero, d_pf_s, CUDA_R_32F, K_t, (long long)C * K_t,
+                                kInkHeads, CUBLAS_COMPUTE_32F, pf_algo));
+                            if (use_fp16_pf) {
+                                k_ink_pf_softmax_tile_online<true><<<dim3(C, kInkHeads), 256, 0, st>>>(
+                                    d_pf_s, d_rel_table, d_pf_p, m_acc, l_acc, d_alpha_tmp, q0, C, kt, K_t, p0_val, is_swa);
+                            } else {
+                                k_ink_pf_softmax_tile_online<false><<<dim3(C, kInkHeads), 256, 0, st>>>(
+                                    d_pf_s, d_rel_table, d_pf_p, m_acc, l_acc, d_alpha_tmp, q0, C, kt, K_t, p0_val, is_swa);
+                            }
+                            INK_CUBLAS_CK(cublasGemmStridedBatchedEx(
+                                cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+                                kInkHeadDim, C, K_t, &one,
+                                d_pf_v, pf_dt, kInkHeadDim, (long long)K_t * kInkHeadDim,
+                                d_pf_p, pf_dt, K_t, (long long)C * K_t,
+                                &zero, d_pf_ot, CUDA_R_32F, kInkHeadDim, (long long)C * kInkHeadDim,
+                                kInkHeads, CUBLAS_COMPUTE_32F, pf_algo));
+                            k_ink_pf_accum_tile<<<dim3(kInkHeads, C), 128, 0, st>>>(
+                                d_pf_ot, d_alpha_tmp, l_acc, o_acc, d_gate_attn, d_attn_out, q0, C, is_last);
+                        };
+                        float* history_out = d_ctrl_cat;
+                        float* history_max = shared_end ? (history_out + (size_t)M * kInkQDim) : nullptr;
+                        float* history_sum = shared_end ? (history_max + (size_t)M * kInkHeads) : nullptr;
+                        if (shared_end) {
+                            prefill_reuse_kv_hits().fetch_add(1, std::memory_order_relaxed);
+                            for (int q0 = 0; q0 < M; q0 += Q_CH) {
+                                const int C = std::min(Q_CH, M - q0);
+                                const size_t h = (size_t)q0 * kInkHeads;
+                                k_ink_pf_online_init<<<dim3(kInkHeads, C), 128, 0, st>>>(
+                                    d_sinks, history_max + h, history_sum + h, history_out + h * kInkHeadDim, q0, C);
+                            }
+                            for (int kt = 0; kt < shared_end; kt += kInkPfKvTile) {
+                                pack_tile(kt, kInkPfKvTile);
+                                for (int q0 = 0; q0 < M; q0 += Q_CH) {
+                                    const int C = std::min(Q_CH, M - q0);
+                                    const size_t h = (size_t)q0 * kInkHeads;
+                                    apply_tile(q0, C, kt, kInkPfKvTile, false,
+                                               history_max + h, history_sum + h, history_out + h * kInkHeadDim);
+                                }
+                            }
+                        }
                         for (int q0 = 0; q0 < M; q0 += Q_CH) {
                             const int C = std::min(Q_CH, M - q0);
-                            const int k_sub_beg = is_swa ? std::max(k_start, p0_val + q0 - kInkSwaWin + 1) : k_start;
-                            const int k_sub_end = p0_val + q0 + C;
-                            k_ink_pf_online_init<<<dim3(kInkHeads, C), 128, 0, st>>>(d_sinks, d_pf_m, d_pf_l, d_pf_o, q0, C);
-                            for (int kt = k_sub_beg; kt < k_sub_end; kt += kInkPfKvTile) {
-                                const int K_t = std::min(kInkPfKvTile, k_sub_end - kt);
-                                const bool is_last = (kt + K_t >= k_sub_end);
-                                if (use_fp16_pf) k_ink_pf_pack_kv<true><<<dim3(kInkKVHeads, K_t), 128, 0, st>>>(kv_desc[visit], slot0, kt, K_t, d_pf_k, d_pf_v);
-                                else             k_ink_pf_pack_kv<false><<<dim3(kInkKVHeads, K_t), 128, 0, st>>>(kv_desc[visit], slot0, kt, K_t, d_pf_k, d_pf_v);
-                                INK_CUBLAS_CK(cublasGemmStridedBatchedEx(
-                                    cublas, CUBLAS_OP_T, CUBLAS_OP_N,
-                                    K_t, C, kInkHeadDim, &sc_qk,
-                                    d_pf_k, pf_dt, kInkHeadDim, (long long)K_t * kInkHeadDim,
-                                    d_pf_q + (size_t)q0 * kInkHeadDim, pf_dt, kInkHeadDim, (long long)M * kInkHeadDim,
-                                    &zero, d_pf_s, CUDA_R_32F, K_t, (long long)C * K_t,
-                                    kInkHeads, CUBLAS_COMPUTE_32F, pf_algo));
-                                if (use_fp16_pf) {
-                                    k_ink_pf_softmax_tile_online<true><<<dim3(C, kInkHeads), 256, 0, st>>>(
-                                        d_pf_s, d_rel_table, d_pf_p, d_pf_m, d_pf_l, d_alpha_tmp, q0, C, kt, K_t, p0_val, is_swa);
-                                } else {
-                                    k_ink_pf_softmax_tile_online<false><<<dim3(C, kInkHeads), 256, 0, st>>>(
-                                        d_pf_s, d_rel_table, d_pf_p, d_pf_m, d_pf_l, d_alpha_tmp, q0, C, kt, K_t, p0_val, is_swa);
-                                }
-                                INK_CUBLAS_CK(cublasGemmStridedBatchedEx(
-                                    cublas, CUBLAS_OP_N, CUBLAS_OP_N,
-                                    kInkHeadDim, C, K_t, &one,
-                                    d_pf_v, pf_dt, kInkHeadDim, (long long)K_t * kInkHeadDim,
-                                    d_pf_p, pf_dt, K_t, (long long)C * K_t,
-                                    &zero, d_pf_ot, CUDA_R_32F, kInkHeadDim, (long long)C * kInkHeadDim,
-                                    kInkHeads, CUBLAS_COMPUTE_32F, pf_algo));
-                                k_ink_pf_accum_tile<<<dim3(kInkHeads, C), 128, 0, st>>>(
-                                    d_pf_ot, d_alpha_tmp, d_pf_l, d_pf_o, d_gate_attn, d_attn_out, q0, C, is_last);
+                            const size_t h = (size_t)q0 * kInkHeads;
+                            float* m_acc = shared_end ? (history_max + h) : d_pf_m;
+                            float* l_acc = shared_end ? (history_sum + h) : d_pf_l;
+                            float* o_acc = shared_end ? (history_out + h * kInkHeadDim) : d_pf_o;
+                            if (!shared_end) {
+                                k_ink_pf_online_init<<<dim3(kInkHeads, C), 128, 0, st>>>(d_sinks, m_acc, l_acc, o_acc, q0, C);
+                            }
+                            const int first = is_swa ? std::max(k_start, p0_val + q0 - kInkSwaWin + 1) : shared_end;
+                            const int end = p0_val + q0 + C;
+                            for (int kt = first; kt < end; kt += kInkPfKvTile) {
+                                const int K_t = std::min(kInkPfKvTile, end - kt);
+                                pack_tile(kt, K_t);
+                                apply_tile(q0, C, kt, K_t, (kt + K_t >= end), m_acc, l_acc, o_acc);
                             }
                         }
                     }
@@ -6745,7 +6930,7 @@ struct InkCudaRunner {
                     moe_in_ptr, d_moe_raw, M, *cur_moe_ws,
                     d_ctrl_gain, reinterpret_cast<__half2*>(d_x_bf16),
                     m.man.c.route_scale, (mode == 2), !fuse_moe_sconv && !atomic_pf_moe, atomic_pf_moe,
-                    fp8_eng.cache_ready ? fp8_eng.w_router_h2[ip] : nullptr, (max_slots == 1));
+                    (fp8_eng.cache_ready || fp8_eng.ctrl_router_ready) ? fp8_eng.w_router_h2[ip] : nullptr, (max_slots == 1));
             } else {
                 launch_ink_moe(
                     st, cublas, m.sec4_stage(cur_stage), m.d_experts[ip], m.moe_info[ip],
