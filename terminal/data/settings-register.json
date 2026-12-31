@@ -14994,6 +14994,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_DSV41_TREE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_main.cpp",
+     "line": 3033,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": "2026-12-25",
+   "since": null,
+   "last_commit": null,
+   "last_date": "2026-12-25",
+   "status": "opt-in",
+   "owner": "dsv41",
+   "note": "Opt-in lossless hybrid linear+tree speculative decoding budget for strata-dsv41 (0=off [default], 1=budget 8, 2..16=max verify nodes; CLI --draft-tree; PR #11617).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_DUMMY_NODES",
    "backends": [
     "cuda-hip"
@@ -106930,6 +106963,39 @@
    "status": "opt-in",
    "owner": "",
    "note": "Opt-in tuning / feature switch added in 0.2.45.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SPEC_STATS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_main.cpp",
+     "line": 3035,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": "2026-12-25",
+   "since": null,
+   "last_commit": null,
+   "last_date": "2026-12-25",
+   "status": "opt-in",
+   "owner": "dsv41",
+   "note": "Opt-in per-request speculative decoding telemetry emitted as [SPEC_STATS] JSON on stderr (0=off [default], non-zero=on; CLI --spec-stats; zero overhead when off; PR #11617).",
    "retire_after": "",
    "retired_in": ""
   },

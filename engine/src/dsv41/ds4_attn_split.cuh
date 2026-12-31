@@ -68,13 +68,18 @@ __global__ void __launch_bounds__(256) attn_part(const float* __restrict__ q, co
     uint2 cwv[RPW];
     uint32_t sbv[RPW];
     int rowoff[RPW];
+    const int n_hist = ar.tree_mode ? (ar.tree_win - ar.win0[t]) : n_win;
+    const uint64_t t_anc = ar.tree_anc[t];
 #pragma unroll
     for (int i = 0; i < RPW; ++i) {
         const int jj = wp + 8 * i, j = j0 + jj;
         rowoff[i] = -1;
         if (jj < nr) {
             if (j < n_win) {
-                const uint4* src = (const uint4*) (win + (size_t) (ar.win0[t] + j) * D + lane * 16);
+                const int wrow = (ar.tree_mode && j >= n_hist)
+                                     ? (ar.tree_win + (int) ((t_anc >> (4 * (j - n_hist))) & 0xfull))
+                                     : (ar.win0[t] + j);
+                const uint4* src = (const uint4*) (win + (size_t) wrow * D + lane * 16);
                 wa[i][0] = src[0];
                 wa[i][1] = src[1];
             } else {

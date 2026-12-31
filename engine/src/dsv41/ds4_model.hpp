@@ -13,6 +13,8 @@
 // compressed KV and index keys included, which a checkpoint leaves in place - through a file or a host buffer.
 #pragma once
 
+#include "ds4_spec_tree.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -62,6 +64,7 @@ struct Options {
     bool dspark = true;              // load the DSpark drafter (the checkpoint's mtp.* blocks) for speculative decoding
     int dspark_block = 0;             // at most this many drafts a round (--dspark-block N; 0: the pack's block size)
     float dspark_conf = 0.5f;         // a draft is verified while its confidence (sigmoid) is at least this
+    int draft_tree = 0;               // opt-in lossless hybrid linear+tree speculative decoding (0: off, 1: budget 8, 2..16: max T)
     // tensor parallelism: runs of tp GPUs of one kind (the same memory) take the same layers, each a share of the
     // heads, of the output projection and of every expert's FFN, summed through host-mapped memory (a GPU unlike the
     // next stays alone); tp > 1 runs with threads (--tp 1 --threads off: one host thread, layer split only)
@@ -176,6 +179,16 @@ public:
                float top_p = 1.0f, int top_k = 0, float min_p = 0.0f, uint64_t seed = 0, uint64_t counter = 0);
     bool verify(int y, const std::vector<int>& drafts, float temperature, float top_p, int top_k, float min_p,
                 uint64_t seed, uint64_t counter, int& accepted, int& next, std::string& err);
+    /// Opt-in lossless hybrid linear+tree speculative decoding (when Options::draft_tree > 0):
+    /// draft_tree_candidates runs one DSpark-3 pass and extracts spine Top-4 + Markov-conditioned fork continuations
+    /// in one sync; verify_tree verifies any TreePlan16 (bit-identical greedy & sampled) and commits the accepted path.
+    int draft_tree_budget() const;
+    bool draft_tree_candidates(int y, DsparkTreeCand& out, std::string& err, float temperature = 0.0f,
+                               float top_p = 1.0f, int top_k = 0, float min_p = 0.0f, uint64_t seed = 0,
+                               uint64_t counter = 0);
+    bool verify_tree(const TreePlan16& plan, float temperature, float top_p, int top_k, float min_p, uint64_t seed,
+                     uint64_t counter, int& accepted, int& next, std::vector<int>& out_tokens, TreeVerifyMeta& meta,
+                     std::string& err);
 
     /// Tokens a feed call takes at a time to use the chunked prompt path (all of a prompt: its chunks run as a
     /// pipeline; 16 without it).
