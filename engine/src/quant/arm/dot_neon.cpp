@@ -145,7 +145,7 @@ void dot_q8_0_q8_0_opt(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTR
         const uint8_t* w0 = w + 34 * ib;
         const uint8_t* a0 = a + 34 * ib;
         const int32_t i = vaddvq_s32(dn_dot32((const int8_t*) (w0 + 2), (const int8_t*) (a0 + 2)));
-        sum = std::fmaf(dn_h2f(w0) * dn_h2f(a0), (float) i, sum);
+        sum += (float) i * (dn_h2f(w0) * dn_h2f(a0));
     }
     *s = sum;
 }

@@ -99,6 +99,84 @@ static void fill(const Kernel& k, uint8_t* W, uint8_t* A, int nb, int wmode, int
     }
 }
 
+static int check_q8_0_scalar_tail() {
+    auto bit_eq = [](float a, float b) {
+        uint32_t ua, ub;
+        std::memcpy(&ua, &a, 4);
+        std::memcpy(&ub, &b, 4);
+        return ua == ub || (a != a && b != b);
+    };
+    int bad = 0;
+    // Regression for #12711: 3-block (96-element) scalar tail under -ffp-contract=off vs =on.
+    {
+        uint8_t W[3 * 34]{}, A[3 * 34]{};
+        const uint16_t scales[3] = {0x3c00, 0x3c00, 0x3555};
+        for (int b = 0; b < 3; ++b) {
+            std::memcpy(W + 34 * b, &scales[b], 2);
+            std::memcpy(A + 34 * b, &scales[b], 2);
+        }
+        W[2] = 1;
+        A[2] = 1;
+        W[34 * 2 + 2] = 1;
+        A[34 * 2 + 2] = 29;
+        float ref = 0.0f, opt = 0.0f;
+        neon::dot_q8_0_q8_0(96, &ref, W, A);
+        neon::dot_q8_0_q8_0_opt(96, &opt, W, A);
+        if (!bit_eq(ref, opt)) {
+            uint32_t ur, uo;
+            std::memcpy(&ur, &ref, 4);
+            std::memcpy(&uo, &opt, 4);
+            std::printf("  MISMATCH q8_0_q8_0 tail_3blk: oracle %a (%08x) opt %a (%08x)\n", ref, ur, opt, uo);
+            ++bad;
+        }
+    }
+    // Odd and even block counts covering signed zero, normal/subnormal, +/-inf, and NaN tail scales.
+    const uint16_t tail_scales[][2] = {
+        {0x8000, 0x3c00},   // -0.0 * 1.0 -> signed zero
+        {0xbc00, 0x3c00},   // -1.0 * 1.0 with zero quants -> signed zero
+        {0x3555, 0x3555},   // non-dyadic tail product against non-zero prefix sum
+        {0x0001, 0x3c00},   // smallest positive subnormal
+        {0x7bff, 0x7bff},   // max finite half
+        {0x7c00, 0x3c00},   // +inf scale (0 * inf -> NaN, 1 * inf -> +inf)
+        {0xfc00, 0x3c00},   // -inf scale
+        {0x7e00, 0x3c00},   // quiet NaN scale
+    };
+    const int nbs[] = {1, 2, 3, 5, 7, 9};
+    for (int nb : nbs) {
+        for (int prefix_mode : {0, 1}) {
+            for (const auto& ts : tail_scales) {
+                for (int tail_q : {0, 1, 29, -17}) {
+                    std::vector<uint8_t> W((size_t)34 * nb, 0), A((size_t)34 * nb, 0);
+                    const uint16_t one = 0x3c00;
+                    for (int b = 0; b < nb - 1; ++b) {
+                        std::memcpy(W.data() + 34 * b, &one, 2);
+                        std::memcpy(A.data() + 34 * b, &one, 2);
+                        W[34 * b + 2] = 1;
+                        A[34 * b + 2] = (uint8_t)(int8_t)(prefix_mode == 0 ? ((b & 1) ? -1 : 1) : 1);
+                    }
+                    std::memcpy(W.data() + 34 * (nb - 1), &ts[0], 2);
+                    std::memcpy(A.data() + 34 * (nb - 1), &ts[1], 2);
+                    W[34 * (nb - 1) + 2] = 1;
+                    A[34 * (nb - 1) + 2] = (uint8_t)(int8_t)tail_q;
+                    float ref = 0.0f, opt = 0.0f;
+                    neon::dot_q8_0_q8_0(nb * 32, &ref, W.data(), A.data());
+                    neon::dot_q8_0_q8_0_opt(nb * 32, &opt, W.data(), A.data());
+                    if (!bit_eq(ref, opt)) {
+                        uint32_t ur, uo;
+                        std::memcpy(&ur, &ref, 4);
+                        std::memcpy(&uo, &opt, 4);
+                        std::printf("  MISMATCH q8_0_q8_0 tail nb=%d pfx=%d ts=%04x/%04x q=%d: oracle %a (%08x) opt %a (%08x)\n",
+                                    nb, prefix_mode, ts[0], ts[1], tail_q, ref, ur, opt, uo);
+                        ++bad;
+                    }
+                }
+            }
+        }
+    }
+    std::printf("%s q8_0_q8_0 scalar-tail regression: %d mismatches\n", bad ? "FAIL" : "ok  ", bad);
+    return bad;
+}
+
 int main(int argc, char** argv) {
     const long rows = argc > 1 ? std::atol(argv[1]) : 1200000;
     for (int i = 2; i < argc; ++i) if (!std::strcmp(argv[i], "--nonfinite")) g_nonfinite = true;
@@ -108,7 +186,7 @@ int main(int argc, char** argv) {
         {"q5_K_q8_K", 176, 292, 256, neon::dot_q5_K_q8_K, neon::dot_q5_K_q8_K_opt, 2, true},
         {"iq4_xs_q8_K", 136, 292, 256, neon::dot_iq4_xs_q8_K, neon::dot_iq4_xs_q8_K_opt, 1, true},
     };
-    int failures = 0;
+    int failures = check_q8_0_scalar_tail() ? 1 : 0;
     for (const Kernel& k : ks) {
         long bad = 0, nan_both = 0, n_total = 0;
         for (long it = 0; it < rows; ++it) {
