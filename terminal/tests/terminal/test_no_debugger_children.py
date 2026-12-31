@@ -164,6 +164,7 @@ STRATA_PROGRAMS = {
     "serve/server.py": 9,              # the engine, the picture reader (env from child_env / vision_env), strata-device probes (hip_probe_devices + hip_resolve_card_devices #10245), before_load commands, Muse and shape --export-tokenizer (quiet_crash_env);
                                        # ldd on the HIP engine (which rocBLAS it loads: rocblas_library_dir, read-only, nothing of ours)
     "serve/server_parts/engines.py": 2,   # (moved out of serve/server.py unchanged, file split)
+    "serve/server_parts/glimmer_lora.py": 1,  # Glimmer attention worker (quiet_crash_env)
     "serve/images.py": 1,              # sd-cli (image_env)
     "serve/lifeline.py": 4,            # the wrapper every child goes through (ps, a watcher); no program of ours of its own
     "serve/winjob.py": 2,              # lifeline.popen's Windows start inside the job (suspended, then resumed) + the plain Popen off Windows: the caller's env as given

@@ -114,6 +114,7 @@ PAYLOAD = (
 TOOLS_SUBSET = (
     "strata_tokenizer.py",
     "gguf_reader.py",
+    "glimmer_inner_lora.py",   # optional Glimmer attention worker, also used without the installer
     "dflash2_pack.py",     # the DFlash2 drafter: strata_control/drafting_fetch.py packs the download with it (numpy only)
     "download_source.py",  # mirror / endpoint selection for strata_control/pictures.py & drafting_fetch.py (stdlib only)
 )
@@ -408,6 +409,12 @@ def local_imports(folder: Path, entry: tuple[str, ...]) -> list[str]:
     return sorted(seen)
 
 
+def runtime_tools() -> list[str]:
+    """The read-only Terminal needs the entry points and their local imports."""
+    entries = tuple(Path(item).stem for item in TOOLS_SUBSET)
+    return [f"{name}.py" for name in local_imports(ROOT, entries)]
+
+
 def setup_tool_imports(source: Path = ROOT) -> list[str]:
     """The `tools/<name>.py` modules that the installer files import (any import statement, at any depth: setup.py imports most of them
     inside functions after putting tools/ on sys.path). tools/hip and tools/image hold engine-install code that Control's mode never runs."""
@@ -561,7 +568,8 @@ def main() -> int:
                 shutil.copy2(src, dst)
         tools_dir = root / "tools"
         tools_dir.mkdir(exist_ok=True)
-        for item in TOOLS_SUBSET:
+        tools = runtime_tools()
+        for item in tools:
             src = ROOT / "tools" / item
             if not src.exists():
                 raise SystemExit(f"missing tools module: {item}")
@@ -628,7 +636,7 @@ def main() -> int:
             "launchers_removed": removed,
             "pip_removed": pip_removed,
             "payload": list(PAYLOAD),
-            "tools_subset": list(TOOLS_SUBSET),
+            "tools_subset": tools,
             "installer": installer,
             "excludes": ["engine binary", "model weights", "prepared data", "UI", "node_modules"],
             "deps_installed": not args.skip_deps,

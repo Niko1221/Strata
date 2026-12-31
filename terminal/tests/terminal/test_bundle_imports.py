@@ -44,13 +44,20 @@ class BundleImports(unittest.TestCase):
             else:
                 shutil.copy2(src, dst)
         (cls.root / "tools").mkdir(exist_ok=True)
-        for item in pt.TOOLS_SUBSET:
+        for item in pt.runtime_tools():
             shutil.copy2(ROOT / "tools" / item, cls.root / "tools" / item)
         cls.installer = pt.add_installer(cls.root, ROOT)
 
     @classmethod
     def tearDownClass(cls):
         cls.temp.cleanup()
+
+    def test_glimmer_worker_ships_without_the_installer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for item in pt.runtime_tools():
+                shutil.copy2(ROOT / "tools" / item, tmp)
+            code = "import sys; sys.path.insert(0, '.'); import glimmer_inner_lora"
+            subprocess.run([sys.executable, "-IB", "-c", code], cwd=tmp, check=True, timeout=30)
 
     def test_gguf_py_and_the_converter_are_in_the_bundle(self):
         """OWN-1B: the Terminal and Control packages carry third_party/strata-gguf-py (the preparation tools' gguf-py and llama.cpp's converter), so

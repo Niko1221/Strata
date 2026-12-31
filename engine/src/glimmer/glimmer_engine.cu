@@ -1359,10 +1359,12 @@ int32_t sample_from_logits(const float* logits, int vocab, const SampleOptions& 
 }
 
 // Pre-scan GGUF tensor byte counts so plan_glimmer_placement() gets exact per-layer sizes before GPU upload.
-void prescan_gguf_for_planner(const std::string& target_gguf, const std::string& draft_gguf,
+void prescan_gguf_for_planner(const GlimmerEngineOptions& opts,
                               GlimmerPlacementRequest& req, bool& out_selector_bf16_ok) {
     out_selector_bf16_ok = false;
-    auto gm = GgufReader::open(target_gguf);
+    if (!opts.projection_overlay.empty() && (opts.gpus != 1 || !opts.kv_spill_dir.empty()))
+        throw std::runtime_error("projection overlays require one GPU and no persistent KV spill");
+    auto gm = GgufReader::open_target(opts.target_gguf, opts.projection_overlay);
     const int n_layers = gm.get_i32("muse-glimmer.block_count", kGlimmerLayers);
     const int lim = std::min(n_layers, kGlimmerLayers);
     uint64_t total_active = 0;
@@ -1396,8 +1398,8 @@ void prescan_gguf_for_planner(const std::string& target_gguf, const std::string&
     req.head_and_norms_bytes = tbytes(gm, out_name) + 6656ull * sizeof(float);
     req.total_active_bytes = total_active + req.head_and_norms_bytes;
 
-    if (!draft_gguf.empty()) {
-        auto dm = GgufReader::open(draft_gguf);
+    if (!opts.draft_gguf.empty()) {
+        auto dm = GgufReader::open(opts.draft_gguf);
         const auto* tp = dm.find_tensor("selector_predecessor.weight");
         const auto* ts = dm.find_tensor("selector_successor.weight");
         out_selector_bf16_ok = (tp != nullptr && ts != nullptr);
@@ -2390,7 +2392,7 @@ struct GlimmerEngine::Impl {
         }
 
         bool selector_bf16_ok = false;
-        prescan_gguf_for_planner(opts.target_gguf, opts.draft_gguf, preq, selector_bf16_ok);
+        prescan_gguf_for_planner(opts, preq, selector_bf16_ok);
         const GlimmerPlacementPlan plan = plan_glimmer_placement(preq);
         arch_class = plan.arch;
         kv_resident_layers = std::clamp(plan.kv_resident_layers, 0, kGlimmerGlobalLayers);
@@ -2462,6 +2464,7 @@ struct GlimmerEngine::Impl {
 
         // Host-RAM DFlash-2 selector & CPU FFN load options.
         GlimmerLoadOptions load_opts{};
+        load_opts.projection_overlay = opts.projection_overlay;
         if (opts.host_selector == 1) {
             load_opts.host_selector = selector_bf16_ok;
         } else if (opts.host_selector == 0) {
