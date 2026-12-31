@@ -382,7 +382,7 @@ template <int MR = kGemvMR>
 __global__ void __launch_bounds__(64, 4) k_hdf2_gemv_q8_r9700(const int8_t* __restrict__ W, const float* __restrict__ wsc,
                                                               const int8_t* __restrict__ xq, const float* __restrict__ xs,
                                                               float* __restrict__ Y, int M, int N, int K, int n_chunks) {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1201__)
+#if defined(__HIP_DEVICE_COMPILE__) && INK_GFX12
     extern __shared__ __align__(16) uint8_t g_smem[];
     const int nb = K >> 5;
     int8_t* sq = reinterpret_cast<int8_t*>(g_smem);
@@ -440,7 +440,7 @@ __global__ void __launch_bounds__(64, 4) k_hdf2_gemv_q8_r9700(const int8_t* __re
 __global__ void __launch_bounds__(64, 4) k_hdf2_gemv_sf4_r9700(const uint8_t* __restrict__ Wp, const uint8_t* __restrict__ Ws, float w_outer,
                                                                const int8_t* __restrict__ xq, const float* __restrict__ xs, float* __restrict__ Y,
                                                                int M, int N, int K, int n_chunks) {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1201__)
+#if defined(__HIP_DEVICE_COMPILE__) && INK_GFX12
     extern __shared__ __align__(16) uint8_t g_smem[];
     const int nb = K >> 5;
     int8_t* sq = reinterpret_cast<int8_t*>(g_smem);
@@ -522,7 +522,7 @@ __global__ void __launch_bounds__(256) k_hdf2_gemv_sf4_gu_swiglu_r9700(
     const uint8_t* __restrict__ Wu_p, const uint8_t* __restrict__ Wu_s, float ou,
     const int8_t* __restrict__ xq, const float* __restrict__ xs, float* __restrict__ act_out,
     int M, int N, int K, int n_chunks) {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1201__)
+#if defined(__HIP_DEVICE_COMPILE__) && INK_GFX12
     extern __shared__ __align__(16) uint8_t g_smem[];
     __shared__ float s_gu[32][kGemvMR];
     const int nb = K >> 5;
@@ -618,7 +618,7 @@ __global__ void __launch_bounds__(256, 2) k_hdf2_wmma_q8_r9700(
     const int8_t* __restrict__ W, const float* __restrict__ wsc,
     const int8_t* __restrict__ xq, const float* __restrict__ xs,
     float* __restrict__ Y, int M, int N, int K) {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1201__)
+#if defined(__HIP_DEVICE_COMPILE__) && INK_GFX12
     constexpr int BM = 64, BN = 128, BK = 64;
     const int n_blk = blockIdx.x * BN;
     const int m_blk = blockIdx.y * BM;
@@ -702,7 +702,7 @@ __global__ void __launch_bounds__(256, 2) k_hdf2_wmma_sf4_r9700(
     const uint8_t* __restrict__ Wu_p, const uint8_t* __restrict__ Wu_s, float ou,
     const int8_t* __restrict__ xq, const float* __restrict__ xs,
     float* __restrict__ Y, int M, int N, int K) {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1201__)
+#if defined(__HIP_DEVICE_COMPILE__) && INK_GFX12
     constexpr int BM = 64, BN = 64, BK = 64, STR = 80;
     const int n_blk = blockIdx.x * BN;
     const int m_blk = blockIdx.y * BM;
@@ -854,7 +854,7 @@ __global__ void __launch_bounds__(64, 8) k_hdf2_wmma_q8_m16_r9700(
     const int8_t* __restrict__ W, const float* __restrict__ wsc,
     const int8_t* __restrict__ xq, const float* __restrict__ xs,
     float* __restrict__ Y, int M, int N, int K) {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1201__)
+#if defined(__HIP_DEVICE_COMPILE__) && INK_GFX12
     constexpr int BM = 16, BN = 32, BK = 64;
     const int n_blk = blockIdx.x * BN;
     const int m_blk = blockIdx.y * BM;
@@ -927,7 +927,7 @@ __global__ void __launch_bounds__(128, 8) k_hdf2_wmma_q8_m16_bn16_r9700(
     const int8_t* __restrict__ W, const float* __restrict__ wsc,
     const int8_t* __restrict__ xq, const float* __restrict__ xs,
     float* __restrict__ Y, int M, int N, int K) {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1201__)
+#if defined(__HIP_DEVICE_COMPILE__) && INK_GFX12
     constexpr int BM = 16, BN = 16, BK = 64;
     const int n_blk = blockIdx.x * BN;
     const int m_blk = blockIdx.y * BM;
@@ -1012,7 +1012,7 @@ __global__ void __launch_bounds__(128, 8) k_hdf2_wmma_sf4_m16_bn16_r9700(
     const uint8_t* __restrict__ Wg_p, const uint8_t* __restrict__ Wg_s, float og,
     const int8_t* __restrict__ xq, const float* __restrict__ xs,
     float* __restrict__ Y, int M, int N, int K) {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1201__)
+#if defined(__HIP_DEVICE_COMPILE__) && INK_GFX12
     constexpr int BM = 16, BN = 16, BK = 64, STR = 80;
     const int n_blk = blockIdx.x * BN;
     const int m_blk = blockIdx.y * BM;
@@ -1140,7 +1140,7 @@ __global__ void __launch_bounds__(128, 8) k_hdf2_wmma_sf4_m16_r9700(
     const int8_t* __restrict__ xq, const float* __restrict__ xs,
     float* __restrict__ Y, int M, int N, int K,
     int8_t* __restrict__ aq_out = nullptr, float* __restrict__ as_out = nullptr) {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1201__)
+#if defined(__HIP_DEVICE_COMPILE__) && INK_GFX12
     constexpr int BM = 16, BN = 32, BK = 64, STR = 80;
     const int n_blk = blockIdx.x * BN;
     const int m_blk = blockIdx.y * BM;
