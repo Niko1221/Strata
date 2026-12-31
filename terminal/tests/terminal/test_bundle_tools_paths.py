@@ -62,14 +62,18 @@ class ByPathToolsAreBundled(unittest.TestCase):
         cls.temp = tempfile.TemporaryDirectory()
         cls.root = Path(cls.temp.name) / "bundle"
         cls.root.mkdir()
-        (cls.root / "tools").mkdir()
-        for item in pt.TOOLS_SUBSET:
-            shutil.copy2(ROOT / "tools" / item, cls.root / "tools" / item)
+        pt.copy_runtime_tools(cls.root)
         pt.add_installer(cls.root, ROOT)
 
     @classmethod
     def tearDownClass(cls):
         cls.temp.cleanup()
+
+    def test_glimmer_attention_worker_ships_without_the_installer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pt.copy_runtime_tools(Path(tmp))
+            code = "import sys; sys.path.insert(0, 'tools'); import glimmer_inner_lora"
+            subprocess.run([sys.executable, "-IB", "-c", code], cwd=tmp, check=True, timeout=30)
 
     def test_the_scan_finds_the_by_path_tools(self):
         # (a scan that finds nothing would make the next test pass for the wrong reason)

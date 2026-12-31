@@ -43,9 +43,7 @@ class BundleImports(unittest.TestCase):
                 shutil.copytree(src, dst, ignore=ignore)
             else:
                 shutil.copy2(src, dst)
-        (cls.root / "tools").mkdir(exist_ok=True)
-        for item in pt.TOOLS_SUBSET:
-            shutil.copy2(ROOT / "tools" / item, cls.root / "tools" / item)
+        pt.copy_runtime_tools(cls.root)
         cls.installer = pt.add_installer(cls.root, ROOT)
 
     @classmethod

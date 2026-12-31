@@ -1,9 +1,12 @@
 """Prepare just Glimmer's adapted attention projections for a single CUDA engine."""
+import sys
+if sys.platform == "win32":
+    sys.modules["_wmi"] = None
+
 from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import re
-import sys
 
 import numpy as np
 from gguf_reader import GGUFFile
