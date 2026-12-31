@@ -114,6 +114,9 @@ GtcScratch gdn_tc_scratch() {
     GtcScratch r = {nullptr, nullptr, nullptr, nullptr, nullptr};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return r; }
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL) && defined(STRATA_SCRATCH_LANE_HPP)   // (a test that includes this file alone has one lane)
+    dev = strata::core::scratch_slot(dev);   // STRATA_PP_TWIN: two prompt units on one card, each with a scratch of its own
+#endif
     if (bufs[dev] == nullptr && cudaMalloc((void**) &bufs[dev], kTcTiBytes + kTcTeBytes + kTcScBytes + kTcKqBytes + kTcPiBytes) != cudaSuccess) {
         cudaGetLastError();
         bufs[dev] = nullptr;

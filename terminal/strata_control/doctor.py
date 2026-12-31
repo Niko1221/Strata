@@ -417,6 +417,12 @@ def inspect(config_path: Path | None, *, profile_id: str | None = None, live: bo
     intel_rt = _intel_runtime_issue(cfg.get("backend"))
     if intel_rt:
         report["issues"].append(intel_rt)
+    intel_order = _intel_device_order_issue(cfg.get("backend"), cfg)
+    if intel_order:
+        report["issues"].append(intel_order)
+    intel_choice = _intel_device_choice_issue(cfg.get("backend"), cfg)
+    if intel_choice:
+        report["issues"].append(intel_choice)
     cpu_pack = _cpu_pack_issue(cfg, config_path)
     if cpu_pack:
         report["issues"].append(cpu_pack)
@@ -536,6 +542,54 @@ def _intel_runtime_issue(backend: str | None, *, versions: dict[str, str] | None
         "severity": "warning",
         "message": "Intel GPU runtime package(s) are older than recommended for SYCL: " + ", ".join(old)
                    + ". Update libze1 (>= 1.34 avoids Level Zero error 44) and intel-opencl-icd (>= 26.44 for full Battlemage VRAM headroom).",
+    }
+
+
+def _intel_device_order_issue(backend: str | None, cfg: dict | None = None, *, environ: dict | None = None) -> dict | None:
+    """#12563: warn when ZE_ENABLE_PCI_ID_DEVICE_ORDER is set in the environment or config for a SYCL profile."""
+    if backend != "sycl":
+        return None
+    env = os.environ if environ is None else environ
+    cfg_env = (cfg.get("env") if isinstance(cfg, dict) and isinstance(cfg.get("env"), dict) else {})
+    val = cfg_env.get("ZE_ENABLE_PCI_ID_DEVICE_ORDER") or env.get("ZE_ENABLE_PCI_ID_DEVICE_ORDER")
+    if not val or str(val).strip() in ("", "0", "false", "no", "off"):
+        return None
+    return {
+        "code": "INTEL_DEVICE_ORDER_VARIABLE_SET",
+        "severity": "warning",
+        "message": "ZE_ENABLE_PCI_ID_DEVICE_ORDER is set, which can put built-in Intel graphics ahead of a discrete Arc card in Level Zero. "
+                   "Strata strips it on Windows launches; unset it in your shell to avoid device numbering mismatches.",
+    }
+
+
+def _intel_device_choice_issue(backend: str | None, cfg: dict | None = None, *, intel_count: int | None = None) -> dict | None:
+    """#12563: warn when two or more Intel GPUs are present and a SYCL run config does not select a card."""
+    if backend != "sycl" or not isinstance(cfg, dict):
+        return None
+    if cfg.get("gpu") is not None or cfg.get("gpu_roles") or cfg.get("gpu_none"):
+        return None
+    if intel_count is None:
+        try:
+            if sys.platform.startswith("win"):
+                from strata_control import engine_component as ec
+                intel_count = sum(1 for a in ec.windows_display_adapters() if str(a.get("vendor")) == "8086")
+            elif sys.platform.startswith("linux"):
+                intel_count = sum(
+                    1 for c in Path("/sys/class/drm").glob("card[0-9]*")
+                    if "-" not in c.name and (c / "device" / "vendor").is_file()
+                    and (c / "device" / "vendor").read_text(encoding="utf-8", errors="ignore").strip().lower() == "0x8086"
+                )
+            else:
+                intel_count = 0
+        except Exception:  # noqa: BLE001
+            intel_count = 0
+    if intel_count < 2:
+        return None
+    return {
+        "code": "INTEL_DEVICE_CHOICE_UNCLEAR",
+        "severity": "warning",
+        "message": f"{intel_count} Intel GPUs are detected and this SYCL profile selects no card; the engine may land on the built-in GPU. "
+                   "Select the discrete Arc card with --gpu 0 (or choose it as Main in Settings).",
     }
 
 

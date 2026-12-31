@@ -1,5 +1,6 @@
 #include "strata/core/conversation_cache.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <new>
@@ -1849,6 +1850,43 @@ int main() {
         check(conversation_checkpoints_prefixing(checks, live, true).empty(),
               "#2518: an image prompt carries no checkpoints (its tokens do not match again)");
     }
+#ifdef STRATA_Q4_LITE
+    {
+        // Two agents whose prompts start with the same system turns (tools, then a long system prompt).  The end of the first turn is a
+        // checkpoint both chains hold, and the part of its own is less than a quarter of each: neither is an old copy of the other.
+        constexpr int32_t turn = 248045, end = 248046, user = 846, assistant = 74455;   // (Qwen's tokenizer; "system" is 8678)
+        auto cp = [](const std::vector<int32_t>& ids, size_t n) {
+            ConversationCheckpoint c; c.ids.assign(ids.begin(), ids.begin() + (std::ptrdiff_t) n); return c; };
+        auto add = [&](std::vector<int32_t>& ids, int32_t role, size_t body, int32_t fill) {
+            ids.insert(ids.end(), {turn, role}); ids.insert(ids.end(), body, fill); ids.insert(ids.end(), {end, 198}); };
+        const size_t root = 3004, own = 3004 + 5004 + 1504;
+        auto agent = [&](int32_t task, int32_t reply) {
+            std::vector<int32_t> ids;
+            add(ids, 8678, 3000, 5); add(ids, 8678, 5000, 6); add(ids, user, 1500, task);
+            ids.insert(ids.end(), {turn, assistant}); ids.insert(ids.end(), 30, reply);
+            return ids;
+        };
+        auto saved = [&](const std::vector<int32_t>& ids, std::vector<size_t> at) {
+            SavedConversation s = image(ids);
+            for (const size_t n : at) s.checkpoints.push_back(cp(ids, n));
+            return s;
+        };
+        auto next = [&](std::vector<int32_t> ids, int32_t reply) {   // the agent's next prompt, its reply rendered anew
+            std::fill(ids.end() - 30, ids.end(), reply); ids.insert(ids.end(), {end, 198});
+            add(ids, user, 300, 9); ids.insert(ids.end(), {turn, assistant});
+            return ids;
+        };
+        const auto a = agent(100, 200), b = agent(101, 201);
+        ConversationCache cache(1 << 26, 8);
+        check(cache.put(saved(a, {root, own})) && cache.put(saved(b, {root, own})), "agents: both parked");
+        check(cache.superseded() == 0 && cache.size() == 2, "agents: another agent on the same system prompt is not an old copy");
+        check(cache.best(next(a, 300), {}, true).tokens == (int64_t) own, "agents: the first one still resumes at its own history");
+        // the same conversation a turn on, its reply rendered anew: the old copy goes, the other agent stays
+        const auto a2 = next(a, 300);
+        check(cache.put(saved(a2, {root, own, a2.size() - 2})) && cache.superseded() == 1 && cache.size() == 2 &&
+              cache.best(next(b, 301), {}, true).tokens == (int64_t) own, "agents: a conversation's own old copy still goes");
+    }
+#endif
     gdsf_eviction_policy();
     std::printf("conversation_cache_test: %d checks passed\n", checks);
 }
